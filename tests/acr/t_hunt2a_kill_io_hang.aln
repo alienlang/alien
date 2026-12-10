@@ -1,0 +1,50 @@
+;;; tests/acr/t_hunt2a_kill_io_hang.aln -- Prove force_exit hangs on actors in ST_WAITING_IO (infinite timeout)
+;;; rt_acr_otp_force_exit only wakes state 4 (recv park), never state 5 (ST_WAITING_IO).
+;;; An actor blocked on infinite-timeout acr-tcp-accept or acr-tcp-read is never woken,
+;;; so exit-actor / sup-kill-all / sup-stop hang forever waiting for (down child _).
+
+(import acr_supervisor :as sup)
+(import acr_net :as net)
+
+;; Victim: listens on TCP, then blocks in acr-tcp-accept with infinite timeout (-1).
+;; This puts the actor in ST_WAITING_IO permanently until an inbound connection arrives.
+(def- accept-victim ((parent pid)) (!io !net !actors)
+  (let ((lp (net/acr-tcp-listen 0)))
+    (if (null lp)
+      (send parent (list 'err "listen failed"))
+      (let ((lfd (car lp))
+            (bport (cdr lp)))
+        (send parent (list 'ready bport))
+        ;; Block forever in acr-tcp-accept with infinite timeout (-1).
+        ;; This parks the actor in ST_WAITING_IO (state 5) in the epoll reactor.
+        (let ((cfd (net/acr-tcp-accept lfd -1)))
+          ;; Should never reach here if force_exit works correctly.
+          (if (not (null cfd)) (net/acr-tcp-close cfd) nil)
+          (net/acr-tcp-close lfd)
+          'should-not-reach)))))
+
+;; Main: spawn victim, wait for it to park in ST_WAITING_IO, then force-kill and
+;; verify we get (down victim error) within 2 seconds (not hang forever).
+(def xa-cli-main () -> i64 (!io !net !actors)
+  (let* ((me (self))
+         (vic (spawn accept-victim (list me)))
+         (_mon (monitor vic))
+         (rm (recv)))
+    (if (not (and (pairp rm) (eq (car rm) 'ready)))
+      (progn (print-err (cat "FAIL t_hunt2a_kill_io_hang: setup: " (str rm))) 1)
+      (progn
+        ;; Wait 50ms so victim is parked inside ST_WAITING_IO in the reactor.
+        (recv-timeout 50)
+        ;; Force-kill the victim.
+        (sup/exit-actor vic 'kill)
+        ;; If force_exit correctly wakes ST_WAITING_IO actors, we get (down vic error) quickly.
+        ;; If not, this recv-timeout will expire after 2s proving the hang.
+        (let ((dm (recv-timeout 2000)))
+          (if (and (pairp dm)
+                   (eq (car dm) 'ok)
+                   (let ((ev (cdr dm)))
+                     (and (pairp ev) (eq (car ev) 'down) (eq (nth 2 ev) 'error))))
+            (progn (print "PASS t_hunt2a_kill_io_hang: force_exit woke ST_WAITING_IO actor") 0)
+            (progn
+              (print-err (cat "FAIL t_hunt2a_kill_io_hang: expected (down pid error) within 2s, got: " (str dm)))
+              1)))))))

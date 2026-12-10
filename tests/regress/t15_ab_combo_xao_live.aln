@@ -1,0 +1,98 @@
+;; regress: modes=o1,noa64
+;; Wave-T15 A+B integration across units, built through the incremental `--xao-cache` linker in both manifest
+;; orders (A B C and C B A). Unit A declares a module trait with an associated type, a two-parameter trait, a
+;; `:where` generic over the projection and a function with a structural record parameter; unit B binds the
+;; associated type to a record, provides both `Convert` instances and exports a record-returning constructor;
+;; unit C calls everything. Every interface carries at most one `(__xa_xif_feat "t15")` marker even when it
+;; publishes both meta2 trait records and record signatures. When unit B binds `Elem` to a narrower record, the
+;; caller's literal fails to typecheck in both orders with the same diagnostic.
+
+;; Unit A: traits, the generic over `(Elem c)` and a record-typed export.
+(def- ab-lib () -> str
+  (string-join
+    (list "(module t15ab (export Seq Elem seq-head Convert convert first-or ep-port)"
+      "  (trait (Seq c) (:type Elem) (seq-head ((xs c)) -> (? Elem)))"
+      "  (trait (Convert a b) (convert ((x a)) -> b))"
+      "  (def (first-or c :where (Seq c)) ((xs c) (d (Elem c))) -> (Elem c)"
+      "    (let ((h (seq-head xs))) (if (null h) d h)))"
+      "  (def ep-port ((e (record (:host str) (:port i64)))) -> i64 (get e ':port)))"
+      "")
+    "\n"))
+
+;; Unit B: the record binding (`wide` selects `(:k i64) (:v str)` or the narrower `(:k i64)`) and the instances.
+(def- ab-b ((wide bool)) -> str
+  (let ((r (if wide "(record (:k i64) (:v str))" "(record (:k i64))"))
+        (lit (if wide "(map ':k (len xs) ':v xs)" "(map ':k (len xs))")))
+    (string-join
+      (list "(import t15ab)"
+        (cat "(impl (Seq str) (:type Elem " (cat r (cat ") (def seq-head ((xs str)) -> (? " (cat r
+          (cat ") (if (fx= (len xs) 0) nil " (cat lit ")))"))))))
+        "(impl (Convert i64 str) (def convert ((x i64)) -> str (number-to-string x)))"
+        "(impl (Convert str i64) (def convert ((x str)) -> i64 (string-to-number x)))"
+        "(def mk-ep ((h str) (p i64)) -> (record (:host str) (:port i64)) (map ':host h ':port p))"
+        "")
+      "\n")))
+
+;; Unit C: the entry point.
+(def- ab-c () -> str
+  (string-join
+    (list "(import t15ab)"
+      "(def main () !io"
+      "  (progn (print (list (get (first-or \"abc\" (map ':k 0 ':v \"none\")) ':v)"
+      "                      (get (first-or \"\" (map ':k 0 ':v \"none\")) ':k)"
+      "                      (ep-port (mk-ep \"h\" 8080))"
+      "                      (let (((s str) (convert 42))) s)"
+      "                      (let (((n i64) (convert \"40\"))) (+ n 2))))"
+      "         0))"
+      "")
+    "\n"))
+
+;; True when `needle` occurs in `hay`.
+(def- ab-has ((hay str) (needle str)) -> bool
+  (>= (string-find hay needle 0) 0))
+
+;; Creates one private 0700 directory, the only shape the authenticated XAO cache accepts.
+(def- ab-mkpriv ((d str)) -> bool !exec
+  (fx= (car (sys-exec (list "/bin/mkdir" "-m" "700" "-p" d) "")) 0))
+
+;; Manifest lines for one unit order, with a trailing empty line.
+(def- ab-paths ((dir str) (order (list str)) (acc (list str))) -> (list str)
+  (if (null order) (reverse (cons "" acc)) (ab-paths dir (cdr order) (cons (cat dir (cat "/" (car order))) acc))))
+
+;; Feature-marker statistics of the cache's interface files, `10 * most-markers-in-one-file + files-with-a-marker`:
+;; 12..19 means no file repeats the marker and at least units A and B (both features) carry one.
+(def- ab-markers ((cache str)) -> i64 !exec
+  (let ((r (sys-exec (list "/bin/sh" "-c"
+                       (cat "m=0; n=0; for f in " (cat cache "/xif_*.xif; do c=$(grep -c '(__xa_xif_feat \"t15\")' \"$f\"); [ \"$c\" -gt \"$m\" ] && m=$c; [ \"$c\" -gt 0 ] && n=$((n+1)); done; printf %s $((m*10+n))")))
+             "")))
+    (string-to-number (cadr r))))
+
+;; Builds and runs one manifest order in a fresh directory, returning `(output . marker-stats)`.
+(def- ab-run ((tag str) (wide bool) (order (list str))) -> (pair str i64) (!io !fs !exec !try)
+  (let* ((dir (cat "/tmp/alien_t15_ab_xao_" (cat tag (str (sys-time-ns)))))
+         (_md (ab-mkpriv dir))
+         (_w1 (write-file (cat dir "/a.aln") (ab-lib)))
+         (_w2 (write-file (cat dir "/b.aln") (ab-b wide)))
+         (_w3 (write-file (cat dir "/c.aln") (ab-c)))
+         (man (cat dir "/m.txt"))
+         (_wm (write-file man (string-join (ab-paths dir order nil) "\n")))
+         (cache (cat dir "/cache"))
+         (_mc (ab-mkpriv cache))
+         (r (sys-exec (list "./build/alien" "--aln-manifest" man "--xao-cache" cache "--run" "main") ""))
+         (out (cat (cadr r) (nth 2 r)))
+         (mk (if wide (ab-markers cache) 12))
+         (_rm (sys-exec (list "/bin/rm" "-rf" dir) "")))
+    (cons out mk)))
+
+;; Both orders build and print the same result with one marker per interface; both narrow builds fail alike.
+(def main () -> (list bool) (!io !fs !exec !try)
+  (let* ((ok1 (ab-run "abc" t (list "a.aln" "b.aln" "c.aln")))
+         (ok2 (ab-run "cba" t (list "c.aln" "b.aln" "a.aln")))
+         (bad1 (ab-run "nabc" nil (list "a.aln" "b.aln" "c.aln")))
+         (bad2 (ab-run "ncba" nil (list "c.aln" "b.aln" "a.aln")))
+         (want "(\"abc\" 0 8080 \"42\" 42)")
+         (diag "closed record does not accept key :v"))
+    (list (ab-has (car ok1) want) (ab-has (car ok2) want)
+          (and (not (ab-has (car ok1) "rror")) (not (ab-has (car ok2) "rror")))
+          (and (fx>= (cdr ok1) 12) (fx< (cdr ok1) 20)) (and (fx>= (cdr ok2) 12) (fx< (cdr ok2) 20))
+          (ab-has (car bad1) diag) (ab-has (car bad2) diag))))

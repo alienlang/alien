@@ -1,0 +1,722 @@
+#!/usr/bin/env alien-run
+;;; bench/ml/bench_gpu_recsys_plan.aln -- Interleaved GPU RecSys benchmark: Alien PLAN_RUN (CUDA Graph
+;;; auto-capture + SHM transport) vs best-of-6 PyTorch CUDA (eager, manual CUDAGraph, compile default,
+;;; compile max-autotune-no-cudagraphs, compile reduce-overhead, and compile max-autotune + manual CUDAGraph).
+;;;
+;;; Workloads (identical data, written once by the PyTorch worker and uploaded byte for byte):
+;;;   DLRM  : 26 tables x rows x 64, multi-hot bags, bottom MLP 13-512-256-64, dot interaction,
+;;;           top MLP 415-512-256-1; inference f32 and INT8 (TBE_QUANT_FWD) plus a full train step
+;;;           (BCE, SGD MLP, sparse row-wise Adagrad tables) at B = 32 and 256.
+;;;   HSTU  : jagged 2-layer causal ranker (Dm 128, 2 heads x 64, SiLU attention, U gating, residual,
+;;;           sigmoid head) inference and train step at (B, S) = (16, 32) and (64, 128).
+;;; Every Alien sample is one synchronous PLAN_RUN RPC (inputs copied into the captured graph, outputs
+;;; returned as fresh handles); every PyTorch sample is one synchronized call. Rounds alternate
+;;; Alien / PyTorch eager / PyTorch compiled so background load hits all of them. Outputs of the first
+;;; run are checked against PyTorch before timing (f32 < 1e-4, INT8 < 1e-2).
+;;;
+;;; Run from the repo root on a CUDA host:
+;;;   build/alien-run -O2 bench/ml/bench_gpu_recsys_plan.aln \
+;;;       --py <python-with-torch> [--reps 5] [--iters 50] [--rows 20000] [--out results.json]
+;;; (or set ALIEN_BENCH_PY). --parity-only 1 runs just the PyTorch parity checks (used by
+;;; tests/ml/m12_gpu_plan_recsys_test.aln). The Alien daemon is built from this tree (rt-build-daemon).
+
+(import str :as strx)
+(import sh :as sh)
+(import ml.bin_codec :as bc)
+(import ml.runtime :as rt)
+
+;; Unwraps (ok . v) or raises with a label.
+(def- must-ok ((name str) (res any)) -> any
+  (if (and (pairp res) (eq (car res) 'ok))
+    (cdr res)
+    (error (cat "bench_gpu_recsys_plan: " name ": " (format-sexp res)))))
+
+;; Returns the value after key in argv, else the default.
+(def- flag-or ((argv (list str)) (key str) (dflt str)) -> str
+  (cond
+    ((or (null argv) (null (cdr argv))) dflt)
+    ((equal (car argv) key) (car (cdr argv)))
+    (t (flag-or (cdr argv) key dflt))))
+
+;; Parses a positive integer flag or raises.
+(def- flag-int ((argv (list str)) (key str) (dflt i64)) -> i64
+  (let* ((s (flag-or argv key (str dflt)))
+         (v (strx/parse-int-strict s)))
+    (if (or (null v) (fx<= v 0)) (error (cat "bad " key ": " s)) v)))
+
+;; Elapsed microseconds between two monotonic nanosecond stamps.
+(def- elapsed-us ((t0 i64) (t1 i64)) -> f64
+  (f64/ (f64 (fx- t1 t0)) 1000.0))
+
+;; ---------------------------------------------------------------------------
+;; PyTorch worker client
+;; ---------------------------------------------------------------------------
+
+;; Spawns the reference worker and connects to its socket; returns (proc . fd).
+(def- pt-start! ((py str) (sock str)) -> (pair i64 i64) (!io !net !exec !try)
+  (let* ((ph (proc-spawn (list py "bench/ml/bench_gpu_recsys_ref_pt.py" "--worker" sock)))
+         (line (strx/trim (proc-read-line ph))))
+    (if (not (strx/starts-with line "READY "))
+      (error (cat "PyTorch worker failed READY handshake: " line))
+      (let ((fd (unix-connect sock)))
+        (print (cat "  pytorch worker: " line))
+        (cons ph fd)))))
+
+;; Reads one worker reply, retrying the 60 s bounded read (torch.compile warm-ups can take minutes).
+(def- pt-read! ((fd i64) (tries i64)) -> str (!net)
+  (let ((line (unix-read-line-bounded fd 1048576 60000)))
+    (cond
+      ((stringp line) line)
+      ((fx<= tries 0) (error "PyTorch worker reply timed out"))
+      (t (pt-read! fd (fx- tries 1))))))
+
+;; Sends one command line and returns the payload after "OK".
+(def- pt-cmd! ((pt (pair i64 i64)) (cmd str)) -> str (!io !net !try)
+  (let* ((fd (cdr pt))
+         (_w (unix-write-bounded fd (cat cmd "\n") 60000))
+         (resp (strx/rstrip-nl (pt-read! fd 30))))
+    (cond
+      ((equal resp "OK") "")
+      ((strx/starts-with resp "OK ") (sub resp 3 (len resp)))
+      (t (error (cat "PyTorch worker error on [" cmd "]: " resp))))))
+
+;; Times one PyTorch variant for iters synchronized calls; returns microseconds per call.
+(def- pt-time! ((pt (pair i64 i64)) (variant str) (iters i64)) -> f64 (!io !net !try)
+  (f64 (strx/trim (pt-cmd! pt (cat "TIME " variant " " (str iters))))))
+
+;; Stops the worker.
+(def- pt-stop! ((pt (pair i64 i64))) -> bool (!io !net !exec !try)
+  (let* ((_q (xa-try (lambda () (pt-cmd! pt "QUIT"))))
+         (_c (xa-try (lambda () (unix-close (cdr pt)))))
+         (_w (xa-try (lambda () (proc-wait (car pt))))))
+    t))
+
+;; ---------------------------------------------------------------------------
+;; File / handle helpers
+;; ---------------------------------------------------------------------------
+
+;; Uploads a raw little-endian file of dtype elements (numel = bytes / elem) and returns the handle.
+(def- up-file! ((sess rt/RtSession) (path str) (dtype str) (esz i64)) -> i64 (!io !fs !fs-ro !net !try)
+  (let ((raw (read-file path)))
+    (must-ok (cat "upload " path) (rt/rt-upload-bytes sess dtype (fx/ (len raw) esz) raw))))
+
+;; Copies bytes [i, n) of raw into the affine u8 vector.
+(def- str-to-u8! ((raw str) (out !u8-vec) (i i64) (n i64)) -> !u8-vec
+  (if (fx>= i n)
+    out
+    (let (((o1 !u8-vec) (put out i (byte raw i))))
+      (str-to-u8! raw o1 (fx+ i 1) n))))
+
+;; Decodes a raw little-endian f32 byte string.
+(def- f32-of-bytes ((raw str)) -> f32-vec
+  (let (((u !u8-vec) (u8-vec-make (len raw) 0)))
+    (bc/unpack-f32-vec-le (str-to-u8! raw u 0 (len raw)))))
+
+;; Max over i of |a - b| / (1 + |b|) for equal-length vectors (1e30 on a length mismatch).
+(def- max-rel ((a f32-vec) (b f32-vec)) -> f64
+  (if (not (fx= (f32-vec-len a) (f32-vec-len b)))
+    1.0e30
+    (max-rel-at a b 0 (f32-vec-len a) 0.0)))
+
+;; Tail loop of max-rel.
+(def- max-rel-at ((a f32-vec) (b f32-vec) (i i64) (n i64) (best f64)) -> f64
+  (if (fx>= i n)
+    best
+    (let* ((x (f64 (f32-vec-ref a i)))
+           (y (f64 (f32-vec-ref b i)))
+           (d (f64/ (f64-abs (f64- x y)) (f64+ 1.0 (f64-abs y)))))
+      (max-rel-at a b (fx+ i 1) n (if (f64> d best) d best)))))
+
+;; Absolute value.
+(def- f64-abs ((x f64)) -> f64
+  (if (f64< x 0.0) (f64- 0.0 x) x))
+
+;; ---------------------------------------------------------------------------
+;; DLRM plan builders (same op sequence as the PyTorch model)
+;; ---------------------------------------------------------------------------
+
+;; MLP layer shapes: bottom (13 -> 512 -> 256 -> D) then top (D + P -> 512 -> 256 -> 1).
+(def- dlrm-layers ((nt i64) (d i64)) -> (list (pair i64 i64))
+  (let ((inter (fx+ d (fx/ (fx* nt (fx+ nt 1)) 2))))
+    (list (cons 13 512) (cons 512 256) (cons 256 d) (cons inter 512) (cons 512 256) (cons 256 1))))
+
+;; Forward op lines with the sparse front end `tbe-line`; weights are wref(i) / bref(i).
+;; Returns (ops . act-regs) where act-regs are the registers of every layer output and the interaction.
+(def- dlrm-fwd-ops ((b i64) (nt i64) (d i64) (tbe-line str) (wrefs (list str)) (brefs (list str)))
+  -> (pair (list str) (list i64))
+  (let* ((layers (dlrm-layers nt d))
+         (bot (dlrm-mlp-ops b layers 0 3 "p:0" wrefs brefs (list tbe-line) nil))
+         (ops1 (car bot))
+         (acts1 (cdr bot))
+         (dense-reg (car acts1))
+         (ops2 (append ops1 (list (cat "INTERACT_DOT_FWD r:" (str dense-reg) " r:0 " (str b) " " (str nt) " " (str d)))))
+         (inter-reg (fx- (length ops2) 1))
+         (top (dlrm-mlp-ops b layers 3 6 (cat "r:" (str inter-reg)) wrefs brefs ops2 (cons inter-reg acts1))))
+    (cons (car top) (reverse (cdr top)))))
+
+;; Appends GEMM_EPI layers [li, lend) to ops (relu, sigmoid on the final layer); acc collects regs (reversed).
+(def- dlrm-mlp-ops ((b i64) (layers (list (pair i64 i64))) (li i64) (lend i64) (prev str)
+                    (wrefs (list str)) (brefs (list str)) (ops (list str)) (acc (list i64)))
+  -> (pair (list str) (list i64))
+  (if (fx>= li lend)
+    (cons ops acc)
+    (let* ((ab (nth li layers))
+           (act (if (fx= li 5) "sigmoid" "relu"))
+           (line (cat "GEMM_EPI " act " " prev " " (nth li wrefs) " " (nth li brefs) " none "
+                      (str b) " " (str (cdr ab)) " " (str (car ab)) " 0 0"))
+           (ops2 (append ops (list line)))
+           (reg (fx- (length ops2) 1)))
+      (dlrm-mlp-ops b layers (fx+ li 1) lend (cat "r:" (str reg)) wrefs brefs ops2 (cons reg acc)))))
+
+;; Builds n refs "<pfx><start + step * i>".
+(def- refs-seq ((pfx str) (start i64) (step i64) (n i64)) -> (list str)
+  (refs-seq-at pfx start step 0 n nil))
+
+;; Tail loop of refs-seq.
+(def- refs-seq-at ((pfx str) (start i64) (step i64) (i i64) (n i64) (acc (list str))) -> (list str)
+  (if (fx>= i n)
+    (reverse acc)
+    (refs-seq-at pfx start step (fx+ i 1) n (cons (cat pfx (str (fx+ start (fx* step i)))) acc))))
+
+;; Prefixes every handle with "h:".
+(def- href-list ((hs (list i64))) -> (list str)
+  (if (null hs) nil (cons (cat "h:" (str (car hs))) (href-list (cdr hs)))))
+
+;; Op-line accumulator: appends line and returns (ops . "r:<new reg>").
+(def- emit ((ops (list str)) (line str)) -> (pair (list str) str)
+  (let ((o2 (append ops (list line))))
+    (cons o2 (cat "r:" (str (fx- (length o2) 1))))))
+
+;; DLRM train step (inputs p:0 dense, p:1 idx, p:2 offsets, p:3 -y/B, p:4.. MLP w/b interleaved);
+;; outputs (prob, updated w0, b0, ..., w5, b5). hs = (W acc RO I invB ones negLr) handles.
+(def- dlrm-train-ops ((b i64) (nt i64) (d i64) (hs (list i64)) (lr str) (mlp-lr str)) -> (pair (list str) (list i64))
+  (let* ((hw (nth 0 hs)) (hacc (nth 1 hs)) (hro (nth 2 hs)) (hid (nth 3 hs))
+         (hinv (nth 4 hs)) (hone (nth 5 hs)) (hneg (nth 6 hs))
+         (wrefs (refs-seq "p:" 4 2 6))
+         (brefs (refs-seq "p:" 5 2 6))
+         (tbe (cat "TBE_FWD h:" (str hw) " h:" (str hro) " p:1 p:2 none " (str b) " " (str nt) " " (str d) " 0"))
+         (fw (dlrm-fwd-ops b nt d tbe wrefs brefs))
+         (acts (cdr fw))
+         (layers (dlrm-layers nt d))
+         (prob (nth 6 acts))
+         (ins (list "p:0" (cat "r:" (str (nth 0 acts))) (cat "r:" (str (nth 1 acts)))
+                    (cat "r:" (str (nth 3 acts))) (cat "r:" (str (nth 4 acts))) (cat "r:" (str (nth 5 acts)))))
+         (g0 (emit (car fw) (cat "GEMM_EPI none r:" (str prob) " h:" (str hinv) " none p:3 " (str b) " 1 1 0 0")))
+         (top (dlrm-back-layers b layers 5 2 ins wrefs hone (car g0) (cdr g0) nil))
+         (ops-t (car top))
+         (g-inter (car (cdr top)))
+         (grads-top (cdr (cdr top)))
+         (pk (emit ops-t (cat "INTERACT_DOT_BWD " g-inter " r:" (str (nth 2 acts)) " r:0 "
+                              (str b) " " (str nt) " " (str d))))
+         (n-sp (fx* (fx* b nt) d))
+         (dsp (emit (car pk) (cat "COPY_STRIDED " (cdr pk) " 1 " (str (fx* b d)) " " (str n-sp) " 1 "
+                                  (str n-sp) " 0 1")))
+         (upd (emit (car dsp) (cat "TBE_BWD_ADAGRAD h:" (str hw) " h:" (str hacc) " " (cdr dsp) " h:" (str hro)
+                                   " p:1 p:2 none " (str b) " " (str nt) " " (str d) " " lr " 1e-8 0 0 1")))
+         (gd (emit (car upd) (cat "GEMM_EPI relu_bwd " (cdr pk) " h:" (str hid) " none r:" (str (nth 2 acts))
+                                  " " (str b) " " (str d) " " (str d) " 0 0")))
+         (bot (dlrm-back-layers b layers 2 -1 ins wrefs hone (car gd) (cdr gd) grads-top))
+         (all-grads (cdr (cdr bot)))
+         (up (dlrm-sgd (car bot) layers all-grads wrefs brefs hneg 0 nil)))
+    (cons (car up) (cons prob (reverse (cdr up))))))
+
+;; Backward through layers li down to (exclusive) lstop: dW, db per layer, then the input gradient
+;; (relu_bwd-masked by the previous activation, or plain for the first top layer / skipped for layer 0).
+;; Returns (ops . (g . grads)) where grads is an alist ((li . (dW . db)) ...).
+(def- dlrm-back-layers ((b i64) (layers (list (pair i64 i64))) (li i64) (lstop i64) (ins (list str))
+                        (wrefs (list str)) (hone i64) (ops (list str)) (g str) (grads (list any)))
+  -> (pair (list str) (pair str (list any)))
+  (if (fx<= li lstop)
+    (cons ops (cons g grads))
+    (let* ((ab (nth li layers))
+           (a (car ab))
+           (n (cdr ab))
+           (dw (emit ops (cat "GEMM_EPI none " (nth li ins) " " g " none none " (str a) " " (str n) " " (str b) " 1 0")))
+           (db (emit (car dw) (cat "GEMM_EPI none h:" (str hone) " " g " none none 1 " (str n) " " (str b) " 0 0")))
+           (grads2 (cons (cons li (cons (cdr dw) (cdr db))) grads))
+           (next (cond
+                   ((fx= li 3) (emit (car db) (cat "GEMM_EPI none " g " " (nth li wrefs) " none none "
+                                                   (str b) " " (str a) " " (str n) " 0 1")))
+                   ((fx= li 0) (cons (car db) g))
+                   (t (emit (car db) (cat "GEMM_EPI relu_bwd " g " " (nth li wrefs) " none " (nth li ins) " "
+                                          (str b) " " (str a) " " (str n) " 0 1"))))))
+      (dlrm-back-layers b layers (fx- li 1) lstop ins wrefs hone (car next) (cdr next) grads2))))
+
+;; SGD update ops W + dW @ [-lr] (a K = 1 GEMM_EPI) per layer; returns (ops . regs) with regs reversed.
+(def- dlrm-sgd ((ops (list str)) (layers (list (pair i64 i64))) (grads (list any)) (wrefs (list str))
+                (brefs (list str)) (hneg i64) (li i64) (acc (list i64))) -> (pair (list str) (list i64))
+  (if (fx>= li 6)
+    (cons ops acc)
+    (let* ((ab (nth li layers))
+           (gr (cdr (assv li grads)))
+           (nw (emit ops (cat "GEMM_EPI none " (car gr) " h:" (str hneg) " none " (nth li wrefs) " "
+                              (str (fx* (car ab) (cdr ab))) " 1 1 0 0")))
+           (nb (emit (car nw) (cat "GEMM_EPI none " (cdr gr) " h:" (str hneg) " none " (nth li brefs) " "
+                                   (str (cdr ab)) " 1 1 0 0")))
+           (rw (fx- (length (car nw)) 1))
+           (rb (fx- (length (car nb)) 1)))
+      (dlrm-sgd (car nb) layers grads wrefs brefs hneg (fx+ li 1) (cons rb (cons rw acc))))))
+
+;; Association lookup on integer keys.
+(def- assv ((k i64) (al (list any))) -> any
+  (cond
+    ((null al) (error (cat "assv: missing key " (str k))))
+    ((fx= (car (car al)) k) (car al))
+    (t (assv k (cdr al)))))
+
+;; ---------------------------------------------------------------------------
+;; HSTU plan builders
+;; ---------------------------------------------------------------------------
+
+;; Forward ops: p:0 padded X [B, S, Dm], p:1 offsets; wrefs = 12 weight refs. Returns (ops . saved),
+;; saved = per layer (x q k v u a g) refs in layer order, last element the final x ref, prob reg.
+(def- hstu-fwd-ops ((b i64) (s i64) (dm i64) (h i64) (d i64) (l i64) (wrefs (list str)))
+  -> (pair (list str) (list any))
+  (let* ((hd (fx* h d))
+         (ops0 (list (cat "PADDED_TO_JAGGED p:0 p:1 " (str b) " " (str s) " " (str dm) " " (str l))))
+         (r (hstu-layers b s dm h d l hd wrefs 0 ops0 "r:0" nil))
+         (ops (car r))
+         (x (car (cdr r)))
+         (saved (cdr (cdr r)))
+         (p (emit ops (cat "GEMM_EPI sigmoid " x " " (nth 10 wrefs) " " (nth 11 wrefs) " none "
+                           (str l) " 1 " (str dm) " 0 0"))))
+    (cons (car p) (list (reverse saved) x (fx- (length (car p)) 1)))))
+
+;; Emits the two HSTU layers starting at layer li.
+(def- hstu-layers ((b i64) (s i64) (dm i64) (h i64) (d i64) (l i64) (hd i64) (wrefs (list str))
+                   (li i64) (ops (list str)) (x str) (saved (list any))) -> (pair (list str) (pair str (list any)))
+  (if (fx>= li 2)
+    (cons ops (cons x saved))
+    (let* ((w0 (fx* 5 li))
+           (q (emit ops (cat "GEMM_EPI none " x " " (nth w0 wrefs) " none none " (str l) " " (str hd) " " (str dm) " 0 0")))
+           (k (emit (car q) (cat "GEMM_EPI none " x " " (nth (fx+ w0 1) wrefs) " none none " (str l) " " (str hd) " " (str dm) " 0 0")))
+           (v (emit (car k) (cat "GEMM_EPI none " x " " (nth (fx+ w0 2) wrefs) " none none " (str l) " " (str hd) " " (str dm) " 0 0")))
+           (u (emit (car v) (cat "GEMM_EPI none " x " " (nth (fx+ w0 3) wrefs) " none none " (str l) " " (str hd) " " (str dm) " 0 0")))
+           (a (emit (car u) (cat "HSTU_ATTN_FWD " (cdr q) " " (cdr k) " " (cdr v) " p:1 none " (str b) " " (str l) " "
+                                 (str h) " " (str d) " " (str s) " 0 " (hstu-scale d) " 0 1")))
+           (g (emit (car a) (cat "EW_BINARY mul " (cdr a) " " (cdr u))))
+           (y (emit (car g) (cat "GEMM_EPI none " (cdr g) " " (nth (fx+ w0 4) wrefs) " none " x " "
+                                 (str l) " " (str dm) " " (str hd) " 0 0"))))
+      (hstu-layers b s dm h d l hd wrefs (fx+ li 1) (car y) (cdr y)
+                   (cons (list x (cdr q) (cdr k) (cdr v) (cdr u) (cdr a) (cdr g)) saved)))))
+
+;; 1 / sqrt(d) for the supported head dims.
+(def- hstu-scale ((d i64)) -> str
+  (cond ((fx= d 64) "0.125") ((fx= d 16) "0.25") ((fx= d 256) "0.0625") (t (error "hstu-scale: d"))))
+
+;; Train step ops: inputs p:0 X, p:1 offsets, p:2 -y/L [L, 1], p:3.. 12 weights; outputs prob + 12 updates.
+(def- hstu-train-ops ((b i64) (s i64) (dm i64) (h i64) (d i64) (l i64) (hinv i64) (hone i64) (hneg i64))
+  -> (pair (list str) (list i64))
+  (let* ((hd (fx* h d))
+         (n (fx* l hd))
+         (wrefs (refs-seq "p:" 3 1 12))
+         (fw (hstu-fwd-ops b s dm h d l wrefs))
+         (saved (nth 0 (cdr fw)))
+         (xl (nth 1 (cdr fw)))
+         (prob (nth 2 (cdr fw)))
+         (dz (emit (car fw) (cat "GEMM_EPI none r:" (str prob) " h:" (str hinv) " none p:2 " (str l) " 1 1 0 0")))
+         (gwo (emit (car dz) (cat "GEMM_EPI none " xl " " (cdr dz) " none none " (str dm) " 1 " (str l) " 1 0")))
+         (gbo (emit (car gwo) (cat "GEMM_EPI none h:" (str hone) " " (cdr dz) " none none 1 1 " (str l) " 0 0")))
+         (dx (emit (car gbo) (cat "GEMM_EPI none " (cdr dz) " " (nth 10 wrefs) " none none " (str l) " " (str dm) " 1 0 1")))
+         (bk (hstu-back b s dm h d l hd n saved wrefs 1 (car dx) (cdr dx)
+                        (list (cons 10 (cdr gwo)) (cons 11 (cdr gbo)))))
+         (grads (cdr bk))
+         (up (hstu-sgd (car bk) grads wrefs hneg (hstu-sizes dm hd) 0 nil)))
+    (cons (car up) (cons prob (reverse (cdr up))))))
+
+;; Element counts of the 12 ranker weights.
+(def- hstu-sizes ((dm i64) (hd i64)) -> (list i64)
+  (let ((p (fx* dm hd)))
+    (list p p p p p p p p p p dm 1)))
+
+;; Backward through layer li down to 0; returns (ops . grads alist).
+(def- hstu-back ((b i64) (s i64) (dm i64) (h i64) (d i64) (l i64) (hd i64) (n i64) (saved (list any))
+                 (wrefs (list str)) (li i64) (ops (list str)) (dx str) (grads (list any))) -> (pair (list str) (list any))
+  (if (fx< li 0)
+    (cons ops grads)
+    (let* ((sv (nth li saved))
+           (x (nth 0 sv)) (q (nth 1 sv)) (k (nth 2 sv)) (v (nth 3 sv)) (u (nth 4 sv)) (a (nth 5 sv)) (g (nth 6 sv))
+           (w0 (fx* 5 li))
+           (gwo (emit ops (cat "GEMM_EPI none " g " " dx " none none " (str hd) " " (str dm) " " (str l) " 1 0")))
+           (dg (emit (car gwo) (cat "GEMM_EPI none " dx " " (nth (fx+ w0 4) wrefs) " none none " (str l) " " (str hd) " " (str dm) " 0 1")))
+           (da (emit (car dg) (cat "EW_BINARY mul " (cdr dg) " " u)))
+           (du (emit (car da) (cat "EW_BINARY mul " (cdr dg) " " a)))
+           (pk (emit (car du) (cat "HSTU_ATTN_BWD " (cdr da) " " q " " k " " v " p:1 none " (str b) " " (str l) " "
+                                   (str h) " " (str d) " " (str s) " 0 " (hstu-scale d) " 0 1")))
+           (dq (emit (car pk) (cat "COPY_STRIDED " (cdr pk) " 1 0 " (str n) " 1 " (str n) " 0 1")))
+           (dk (emit (car dq) (cat "COPY_STRIDED " (cdr pk) " 1 " (str n) " " (str n) " 1 " (str n) " 0 1")))
+           (dv (emit (car dk) (cat "COPY_STRIDED " (cdr pk) " 1 " (str (fx* 2 n)) " " (str n) " 1 " (str n) " 0 1")))
+           (dds (list (cdr dq) (cdr dk) (cdr dv) (cdr du)))
+           (gw (hstu-wgrads (car dv) x dds dm hd l 0 nil))
+           (t1 (emit (car gw) (cat "GEMM_EPI none " (cdr dq) " " (nth w0 wrefs) " none " dx " " (str l) " " (str dm) " " (str hd) " 0 1")))
+           (t2 (emit (car t1) (cat "GEMM_EPI none " (cdr dk) " " (nth (fx+ w0 1) wrefs) " none " (cdr t1) " " (str l) " " (str dm) " " (str hd) " 0 1")))
+           (t3 (emit (car t2) (cat "GEMM_EPI none " (cdr dv) " " (nth (fx+ w0 2) wrefs) " none " (cdr t2) " " (str l) " " (str dm) " " (str hd) " 0 1")))
+           (t4 (emit (car t3) (cat "GEMM_EPI none " (cdr du) " " (nth (fx+ w0 3) wrefs) " none " (cdr t3) " " (str l) " " (str dm) " " (str hd) " 0 1")))
+           (wg (cdr gw))
+           (grads2 (append (list (cons w0 (nth 0 wg)) (cons (fx+ w0 1) (nth 1 wg)) (cons (fx+ w0 2) (nth 2 wg))
+                                 (cons (fx+ w0 3) (nth 3 wg)) (cons (fx+ w0 4) (cdr gwo)))
+                           grads)))
+      (hstu-back b s dm h d l hd n saved wrefs (fx- li 1) (car t4) (cdr t4) grads2))))
+
+;; X^T @ dd for each projection gradient; returns (ops . refs in order).
+(def- hstu-wgrads ((ops (list str)) (x str) (dds (list str)) (dm i64) (hd i64) (l i64) (i i64) (acc (list str)))
+  -> (pair (list str) (list str))
+  (if (fx>= i 4)
+    (cons ops (reverse acc))
+    (let ((r (emit ops (cat "GEMM_EPI none " x " " (nth i dds) " none none " (str dm) " " (str hd) " " (str l) " 1 0"))))
+      (hstu-wgrads (car r) x dds dm hd l (fx+ i 1) (cons (cdr r) acc)))))
+
+;; SGD updates for the 12 weights in order; returns (ops . regs reversed).
+(def- hstu-sgd ((ops (list str)) (grads (list any)) (wrefs (list str)) (hneg i64) (sizes (list i64))
+                (i i64) (acc (list i64))) -> (pair (list str) (list i64))
+  (if (fx>= i 12)
+    (cons ops acc)
+    (let ((r (emit ops (cat "GEMM_EPI none " (cdr (assv i grads)) " h:" (str hneg) " none " (nth i wrefs) " "
+                            (str (nth i sizes)) " 1 1 0 0"))))
+      (hstu-sgd (car r) grads wrefs hneg sizes (fx+ i 1) (cons (fx- (length (car r)) 1) acc)))))
+
+;; ---------------------------------------------------------------------------
+;; Timing
+;; ---------------------------------------------------------------------------
+
+;; Runs the plan iters times, donating every previous output, and returns microseconds per run.
+;; feed(outs) gives the next run's inputs (training plans feed updated weights forward).
+(def- alien-time! ((sess rt/RtSession) (pid i64) (base (list i64)) (n-carry i64) (outs (list i64)) (iters i64))
+  -> (pair f64 (list i64)) (!io !net !try)
+  (let* ((t0 (sys-time-ns))
+         (o (alien-loop! sess pid base n-carry outs iters))
+         (t1 (sys-time-ns)))
+    (cons (f64/ (elapsed-us t0 t1) (f64 iters)) o)))
+
+;; Tail loop of alien-time!: inputs are base ++ (last n-carry outputs); the previous outputs are donated.
+(def- alien-loop! ((sess rt/RtSession) (pid i64) (base (list i64)) (n-carry i64) (outs (list i64)) (k i64))
+  -> (list i64) (!io !net !try)
+  (if (fx<= k 0)
+    outs
+    (let* ((carry (if (fx= n-carry 0) nil (cdr outs)))
+           (o (must-ok "PLAN_RUN" (rt/rt-plan-run sess pid (append base carry) outs))))
+      (alien-loop! sess pid base n-carry o (fx- k 1)))))
+
+;; Median of a list of f64 samples.
+(def- med ((xs (list f64))) -> f64
+  (let ((m (strx/median-f64 xs)))
+    (if (null m) 0.0 m)))
+
+;; Warms every PyTorch variant (torch.compile builds its graphs here, outside the timed rounds).
+(def- pt-warm! ((pt (pair i64 i64)) (variants (list str)) (iters i64)) -> bool (!io !net !try)
+  (if (null variants)
+    t
+    (let ((_r (xa-try (lambda () (pt-time! pt (car variants) iters)))))
+      (pt-warm! pt (cdr variants) iters))))
+
+;; Warms both sides, then interleaves timed rounds; returns (alien-us . pytorch-us list).
+(def- bench-pair! ((sess rt/RtSession) (pid i64) (base (list i64)) (n-carry i64) (outs (list i64))
+                   (pt (pair i64 i64)) (variants (list str)) (iters i64) (reps i64)) -> (pair f64 (list f64))
+  (!io !net !try)
+  (let* ((_pw (pt-warm! pt variants 5))
+         (aw (alien-time! sess pid base n-carry outs 5)))
+    (interleave! sess pid base n-carry (cdr aw) pt variants iters reps nil nil)))
+
+;; Interleaves rounds of the Alien plan and the PyTorch variants; returns (alien-us . pytorch-us list).
+(def- interleave! ((sess rt/RtSession) (pid i64) (base (list i64)) (n-carry i64) (outs (list i64))
+                   (pt (pair i64 i64)) (variants (list str)) (iters i64) (reps i64)
+                   (acc-a (list f64)) (acc-p (list (list f64)))) -> (pair f64 (list f64)) (!io !net !try)
+  (if (fx<= reps 0)
+    (let ((_f (free-all! sess outs)))
+      (cons (med acc-a) (map-meds acc-p)))
+    (let* ((ra (alien-time! sess pid base n-carry outs iters))
+           (ps (pt-round! pt variants iters)))
+      (interleave! sess pid base n-carry (cdr ra) pt variants iters (fx- reps 1)
+                   (cons (car ra) acc-a) (zip-cons ps acc-p)))))
+
+;; Times each PyTorch variant once (skipping failures as -1).
+(def- pt-round! ((pt (pair i64 i64)) (variants (list str)) (iters i64)) -> (list f64) (!io !net !try)
+  (if (null variants)
+    nil
+    (let ((r (xa-try (lambda () (pt-time! pt (car variants) iters)))))
+      (cons (if (eq (at r 0) 'ok) (at r 1) -1.0) (pt-round! pt (cdr variants) iters)))))
+
+;; Element-wise cons of a sample row onto per-variant sample lists.
+(def- zip-cons ((xs (list f64)) (acc (list (list f64)))) -> (list (list f64))
+  (cond
+    ((null xs) nil)
+    ((null acc) (cons (list (car xs)) (zip-cons (cdr xs) nil)))
+    (t (cons (cons (car xs) (car acc)) (zip-cons (cdr xs) (cdr acc))))))
+
+;; Medians of each per-variant sample list.
+(def- map-meds ((acc (list (list f64)))) -> (list f64)
+  (if (null acc) nil (cons (med (car acc)) (map-meds (cdr acc)))))
+
+;; Frees a list of handles, ignoring stale ones.
+(def- free-all! ((sess rt/RtSession) (hs (list i64))) -> bool (!io !net !try)
+  (if (null hs) t (let ((_f (rt/rt-free sess (car hs)))) (free-all! sess (cdr hs)))))
+
+;; Downloads output 0 of a plan run as f32.
+(def- dl-f32! ((sess rt/RtSession) (h i64)) -> f32-vec (!io !fs-ro !net !try)
+  (must-ok "download" (rt/rt-download-f32 sess h)))
+
+;; Prints one result row and returns it as a JSON object string.
+(def- report! ((name str) (alien f64) (pts (list f64)) (pt-names (list str)) (perr f64)) -> str (!io)
+  (let* ((best (best-pt pts -1.0))
+         (sp (if (f64> best 0.0) (f64/ best alien) 0.0))
+         (cells (pt-cells pts pt-names)))
+    (print (cat "  " (strx/pad-right name 34 " ") " alien " (strx/fmt-f64-1 alien) " us | " cells
+                " | best-pytorch/alien " (strx/fmt-f64-2 sp) "x"))
+    (cat "{\"name\": \"" name "\", \"alien_us\": " (strx/fmt-f64-2 alien) ", \"pytorch_us\": {" (pt-json pts pt-names)
+         "}, \"speedup_vs_best_pytorch\": " (strx/fmt-f64-2 sp) ", \"parity_max_rel\": " (str perr) "}")))
+
+;; Fastest positive PyTorch time.
+(def- best-pt ((pts (list f64)) (best f64)) -> f64
+  (cond
+    ((null pts) best)
+    ((and (f64> (car pts) 0.0) (or (f64< best 0.0) (f64< (car pts) best))) (best-pt (cdr pts) (car pts)))
+    (t (best-pt (cdr pts) best))))
+
+;; "name t us" cells for the PyTorch variants.
+(def- pt-cells ((pts (list f64)) (names (list str))) -> str
+  (if (null pts)
+    ""
+    (cat (car names) " " (if (f64> (car pts) 0.0) (strx/fmt-f64-1 (car pts)) "n/a") " us"
+         (if (null (cdr pts)) "" "; ") (pt-cells (cdr pts) (cdr names)))))
+
+;; JSON members for the PyTorch variants.
+(def- pt-json ((pts (list f64)) (names (list str))) -> str
+  (if (null pts)
+    ""
+    (cat "\"" (car names) "\": " (strx/fmt-f64-2 (car pts)) (if (null (cdr pts)) "" ", ") (pt-json (cdr pts) (cdr names)))))
+
+;; Checks a parity value against tol and prints it.
+(def- parity! ((name str) (err f64) (tol f64)) -> bool (!io)
+  (let ((ok (f64< err tol)))
+    (print (cat "  [" (if ok "PASS" "FAIL") "] parity " name ": max |a-b|/(1+|b|) = " (str err) " (tol " (str tol) ")"))
+    (if ok t (error (cat "parity failed: " name)))))
+
+;; ---------------------------------------------------------------------------
+;; DLRM workload
+;; ---------------------------------------------------------------------------
+
+;; Runs the DLRM suite at batch b; returns JSON rows.
+(def- run-dlrm! ((sess rt/RtSession) (pt (pair i64 i64)) (dir str) (b i64) (rows i64) (iters i64) (reps i64))
+  -> (list str) (!io !fs !fs-ro !net !try)
+  (let* ((nt 26) (d 64)
+         (_g (pt-cmd! pt (cat "GEN_DLRM " dir " " (str b) " " (str nt) " " (str rows) " " (str d) " 7")))
+         (hw (up-file! sess (sh/path-join dir "W.f32") "f32" 4))
+         (hro (up-file! sess (sh/path-join dir "ro.i64") "i64" 8))
+         (hx (up-file! sess (sh/path-join dir "x.f32") "f32" 4))
+         (hi (up-file! sess (sh/path-join dir "idx.i64") "i64" 8))
+         (hbo (up-file! sess (sh/path-join dir "bo.i64") "i64" 8))
+         (hny (up-file! sess (sh/path-join dir "negy.f32") "f32" 4))
+         (mw (up-mlp! sess dir 0 nil))
+         (wh (mlp-ws mw)) (bh (mlp-bs mw))
+         (qp (str-to-pair (must-ok "TBE_QUANT_PACK" (rt/rt-raw-rpc sess (cat "V1 77 TBE_QUANT_PACK " (str hw) " "
+                                                                            (str (fx* nt rows)) " " (str d) " 8")))))
+         (_dq (write-file (sh/path-join dir "q.u8") (must-ok "dl q" (rt/rt-download-bytes sess (car qp)))))
+         (_dp (write-file (sh/path-join dir "qp.f32") (must-ok "dl qp" (rt/rt-download-bytes sess (cdr qp)))))
+         (_s (pt-cmd! pt (cat "SETUP_DLRM " dir " " (str b) " " (str nt) " " (str rows) " " (str d))))
+         (tbe (cat "TBE_FWD h:" (str hw) " h:" (str hro) " p:1 p:2 none " (str b) " " (str nt) " " (str d) " 0"))
+         (tbeq (cat "TBE_QUANT_FWD h:" (str (car qp)) " h:" (str (cdr qp)) " h:" (str hro) " p:1 p:2 none "
+                    (str b) " " (str nt) " " (str d) " 8 0"))
+         (f-ops (dlrm-fwd-ops b nt d tbe (href-list wh) (href-list bh)))
+         (q-ops (dlrm-fwd-ops b nt d tbeq (href-list wh) (href-list bh)))
+         (pf (must-ok "plan fwd" (rt/rt-plan-create sess 3 (list (nth 6 (cdr f-ops))) (car f-ops))))
+         (pq (must-ok "plan int8" (rt/rt-plan-create sess 3 (list (nth 6 (cdr q-ops))) (car q-ops))))
+         (ins (list hx hi hbo))
+         ;; parity: fp32 and INT8 forward
+         (of (must-ok "run fwd" (rt/rt-plan-run sess pf ins nil)))
+         (_p1 (pt-cmd! pt (cat "DUMP dlrm_fwd_eager " (sh/path-join dir "pf.f32"))))
+         (e1 (max-rel (dl-f32! sess (car of)) (f32-of-bytes (read-file (sh/path-join dir "pf.f32")))))
+         (_c1 (parity! (cat "DLRM B=" (str b) " fwd f32 vs PyTorch") e1 1.0e-4))
+         (oq (must-ok "run int8" (rt/rt-plan-run sess pq ins nil)))
+         (_p2 (pt-cmd! pt (cat "DUMP dlrm_int8_eager " (sh/path-join dir "pq.f32"))))
+         (e2 (max-rel (dl-f32! sess (car oq)) (f32-of-bytes (read-file (sh/path-join dir "pq.f32")))))
+         (_c2 (parity! (cat "DLRM B=" (str b) " fwd int8 vs PyTorch") e2 1.0e-2))
+         ;; train step
+         (hacc (must-ok "acc" (rt/rt-fill sess 'f32 (fx* nt rows) 0.0)))
+         (hinv (must-ok "invB" (rt/rt-upload-f32 sess (f32-vec-of1 (f64/ 1.0 (f64 b))))))
+         (hone (must-ok "ones" (rt/rt-fill sess 'f32 b 1.0)))
+         (hneg (must-ok "neglr" (rt/rt-upload-f32 sess (f32-vec-of1 -0.01))))
+         (hid (must-ok "eye" (rt/rt-upload-f32 sess (eye-f32 d))))
+         (tr (dlrm-train-ops b nt d (list hw hacc hro hid hinv hone hneg) "0.05" "0.01"))
+         (pt-train (must-ok "plan train" (rt/rt-plan-create sess 16 (cdr tr) (car tr))))
+         (tbase (list hx hi hbo hny))
+         (ot0 (must-ok "run train" (rt/rt-plan-run sess pt-train (append tbase (interleave-wb wh bh)) nil)))
+         (ot (must-ok "run train 2" (rt/rt-plan-run sess pt-train (append tbase (cdr ot0)) ot0)))
+         (_p3 (pt-cmd! pt (cat "DUMP dlrm_train_eager " (sh/path-join dir "pt0.f32"))))
+         (_p4 (pt-cmd! pt (cat "DUMP dlrm_train_eager " (sh/path-join dir "pt.f32"))))
+         (e3 (max-rel (dl-f32! sess (car ot)) (f32-of-bytes (read-file (sh/path-join dir "pt.f32")))))
+         (_c3 (parity! (cat "DLRM B=" (str b) " step-2 prob after SGD + row-wise Adagrad vs PyTorch") e3 1.0e-4))
+         (tag (cat "dlrm_b" (str b))))
+    (if (fx<= reps 0)
+      (let ((_f (free-all! sess (append of (append oq ot))))) nil)
+      (let* ((names (list "eager" "cudagraph" "compile_default" "compile_max_autotune" "compile_reduce_overhead"
+                          "compile_cudagraph"))
+             (rf (bench-pair! sess pf ins 0 of pt
+                              (list "dlrm_fwd_eager" "dlrm_fwd_cudagraph" "dlrm_fwd_compile_default"
+                                    "dlrm_fwd_compile_max_autotune" "dlrm_fwd_compile_reduce_overhead"
+                                    "dlrm_fwd_compile_cudagraph")
+                              iters reps))
+             (rq (bench-pair! sess pq ins 0 oq pt
+                              (list "dlrm_int8_eager" "dlrm_int8_cudagraph" "dlrm_int8_compile_default"
+                                    "dlrm_int8_compile_max_autotune" "dlrm_int8_compile_reduce_overhead"
+                                    "dlrm_int8_compile_cudagraph")
+                              iters reps))
+             (rt-tr (bench-pair! sess pt-train tbase 12 ot pt (list "dlrm_train_eager") iters reps))
+             (j1 (report! (cat tag "_infer_f32") (car rf) (cdr rf) names e1))
+             (j2 (report! (cat tag "_infer_int8") (car rq) (cdr rq) names e2))
+             (j3 (report! (cat tag "_train_step") (car rt-tr) (cdr rt-tr) (list "eager") e3))
+             (_i (print (cat "    plan info fwd: " (must-ok "info" (rt/rt-plan-info sess pf))
+                             "\n    plan info train: " (must-ok "info" (rt/rt-plan-info sess pt-train))))))
+        (list j1 j2 j3)))))
+
+;; Parses "q p" handle pair payloads.
+(def- str-to-pair ((s str)) -> (pair i64 i64)
+  (let* ((parts (strx/split-ws (strx/trim s)))
+         (a (strx/parse-int-strict (nth 2 parts)))
+         (b (strx/parse-int-strict (nth 3 parts))))
+    (if (or (null a) (null b)) (error (cat "bad handle pair: " s)) (cons a b))))
+
+;; Uploads the 6 MLP (w . b) pairs.
+(def- up-mlp! ((sess rt/RtSession) (dir str) (i i64) (acc (list (pair i64 i64)))) -> (list (pair i64 i64))
+  (!io !fs !fs-ro !net !try)
+  (if (fx>= i 6)
+    (reverse acc)
+    (let* ((w (up-file! sess (sh/path-join dir (cat "mlp" (str i) "_w.f32")) "f32" 4))
+           (b (up-file! sess (sh/path-join dir (cat "mlp" (str i) "_b.f32")) "f32" 4)))
+      (up-mlp! sess dir (fx+ i 1) (cons (cons w b) acc)))))
+
+;; Weight handles of the MLP pairs.
+(def- mlp-ws ((ps (list (pair i64 i64)))) -> (list i64)
+  (if (null ps) nil (cons (car (car ps)) (mlp-ws (cdr ps)))))
+
+;; Bias handles of the MLP pairs.
+(def- mlp-bs ((ps (list (pair i64 i64)))) -> (list i64)
+  (if (null ps) nil (cons (cdr (car ps)) (mlp-bs (cdr ps)))))
+
+;; w0 b0 w1 b1 ... interleaving.
+(def- interleave-wb ((ws (list i64)) (bs (list i64))) -> (list i64)
+  (if (null ws) nil (cons (car ws) (cons (car bs) (interleave-wb (cdr ws) (cdr bs))))))
+
+;; One-element f32-vec.
+(def- f32-vec-of1 ((x f64)) -> f32-vec
+  (let (((v !f32-vec) (f32-vec-make 1 0.0)))
+    (put v 0 x)))
+
+;; Row-major identity [d, d] as f32-vec.
+(def- eye-f32 ((d i64)) -> f32-vec
+  (let (((v !f32-vec) (f32-vec-make (fx* d d) 0.0)))
+    (eye-fill! v 0 d)))
+
+;; Sets v[i, i] = 1 for i in [i, d).
+(def- eye-fill! ((v !f32-vec) (i i64) (d i64)) -> !f32-vec
+  (if (fx>= i d)
+    v
+    (let (((v1 !f32-vec) (put v (fx+ (fx* i d) i) 1.0)))
+      (eye-fill! v1 (fx+ i 1) d))))
+
+;; ---------------------------------------------------------------------------
+;; HSTU workload
+;; ---------------------------------------------------------------------------
+
+;; Runs the HSTU suite at (b, s); returns JSON rows.
+(def- run-hstu! ((sess rt/RtSession) (pt (pair i64 i64)) (dir str) (b i64) (s i64) (iters i64) (reps i64))
+  -> (list str) (!io !fs !fs-ro !net !try)
+  (let* ((dm 128) (h 2) (d 64)
+         (lv (strx/parse-int-strict (strx/trim (pt-cmd! pt (cat "GEN_HSTU " dir " " (str b) " " (str s) " "
+                                                                 (str dm) " " (str h) " " (str d) " 11")))))
+         (l (if (null lv) (error "GEN_HSTU: no L") lv))
+         (hx (up-file! sess (sh/path-join dir "xp.f32") "f32" 4))
+         (ho (up-file! sess (sh/path-join dir "offs.i64") "i64" 8))
+         (hny (up-file! sess (sh/path-join dir "negy.f32") "f32" 4))
+         (ws (up-hstu-w! sess dir 0 nil))
+         (_s (pt-cmd! pt (cat "SETUP_HSTU " dir " " (str b) " " (str s) " " (str dm) " " (str h) " " (str d))))
+         (fw (hstu-fwd-ops b s dm h d l (href-list ws)))
+         (pf (must-ok "plan hstu fwd" (rt/rt-plan-create sess 2 (list (nth 2 (cdr fw))) (car fw))))
+         (ins (list hx ho))
+         (of (must-ok "run hstu fwd" (rt/rt-plan-run sess pf ins nil)))
+         (_p1 (pt-cmd! pt (cat "DUMP hstu_fwd_eager " (sh/path-join dir "hf.f32"))))
+         (e1 (max-rel (dl-f32! sess (car of)) (f32-of-bytes (read-file (sh/path-join dir "hf.f32")))))
+         (_c1 (parity! (cat "HSTU B=" (str b) " S=" (str s) " fwd vs PyTorch") e1 1.0e-4))
+         (hinv (must-ok "invL" (rt/rt-upload-f32 sess (f32-vec-of1 (f64/ 1.0 (f64 l))))))
+         (hone (must-ok "onesL" (rt/rt-fill sess 'f32 l 1.0)))
+         (hneg (must-ok "neglr" (rt/rt-upload-f32 sess (f32-vec-of1 -0.01))))
+         (tr (hstu-train-ops b s dm h d l hinv hone hneg))
+         (ptr (must-ok "plan hstu train" (rt/rt-plan-create sess 15 (cdr tr) (car tr))))
+         (tbase (list hx ho hny))
+         (ot0 (must-ok "run hstu train" (rt/rt-plan-run sess ptr (append tbase ws) nil)))
+         (ot (must-ok "run hstu train 2" (rt/rt-plan-run sess ptr (append tbase (cdr ot0)) ot0)))
+         (_p2 (pt-cmd! pt (cat "DUMP hstu_train_eager " (sh/path-join dir "ht0.f32"))))
+         (_p3 (pt-cmd! pt (cat "DUMP hstu_train_eager " (sh/path-join dir "ht.f32"))))
+         (e2 (max-rel (dl-f32! sess (car ot)) (f32-of-bytes (read-file (sh/path-join dir "ht.f32")))))
+         (_c2 (parity! (cat "HSTU B=" (str b) " S=" (str s) " step-2 prob after SGD vs PyTorch") e2 1.0e-4))
+         (tag (cat "hstu_b" (str b) "_s" (str s))))
+    (if (fx<= reps 0)
+      (let ((_f (free-all! sess (append of ot)))) nil)
+      (let* ((names (list "eager" "cudagraph" "compile_default" "compile_max_autotune" "compile_reduce_overhead"
+                          "compile_cudagraph"))
+             (rf (bench-pair! sess pf ins 0 of pt
+                              (list "hstu_fwd_eager" "hstu_fwd_cudagraph" "hstu_fwd_compile_default"
+                                    "hstu_fwd_compile_max_autotune" "hstu_fwd_compile_reduce_overhead"
+                                    "hstu_fwd_compile_cudagraph")
+                              iters reps))
+             (rtr (bench-pair! sess ptr tbase 12 ot pt
+                               (list "hstu_train_eager" "hstu_train_cudagraph" "hstu_train_compile_default"
+                                     "hstu_train_compile_max_autotune" "hstu_train_compile_reduce_overhead"
+                                     "hstu_train_compile_cudagraph")
+                               iters reps))
+             (j1 (report! (cat tag "_infer") (car rf) (cdr rf) names e1))
+             (j2 (report! (cat tag "_train_step") (car rtr) (cdr rtr) names e2))
+             (_i (print (cat "    plan info fwd: " (must-ok "info" (rt/rt-plan-info sess pf))
+                             "\n    plan info train: " (must-ok "info" (rt/rt-plan-info sess ptr))))))
+        (list j1 j2)))))
+
+;; Uploads the 12 HSTU ranker weights.
+(def- up-hstu-w! ((sess rt/RtSession) (dir str) (i i64) (acc (list i64))) -> (list i64) (!io !fs !fs-ro !net !try)
+  (if (fx>= i 12)
+    (reverse acc)
+    (up-hstu-w! sess dir (fx+ i 1) (cons (up-file! sess (sh/path-join dir (cat "w" (str i) ".f32")) "f32" 4) acc))))
+
+;; ---------------------------------------------------------------------------
+;; Entry point
+;; ---------------------------------------------------------------------------
+
+;; Starts the CUDA daemon with CUDA Graph auto-capture enabled through a wrapper script.
+(def- start-cuda-daemon! ((rt-bin str) (tmpdir str)) -> rt/RtSession (!io !fs !fs-ro !net !exec !try)
+  (let* ((wrap (sh/path-join tmpdir "rt_cgraph.sh"))
+         (_w (write-file wrap (cat "#!/bin/sh\nALIEN_ML_PLAN_CGRAPH=1 exec " rt-bin " \"$@\"\n")))
+         (_c (sh/exec-cmd (list "chmod" "+x" wrap) "")))
+    (must-ok "start cuda daemon" (rt/rt-start wrap "cuda"))))
+
+;; Runs every workload and writes the JSON results.
+(def xa-cli-main () -> i64 (!io !fs !fs-ro !net !exec !try)
+  (let* ((argv (sys-argv))
+         (env-py (sh/getenv "ALIEN_BENCH_PY"))
+         (py (flag-or argv "--py" (if (stringp env-py) env-py "python3")))
+         (reps (flag-int argv "--reps" 5))
+         (iters (flag-int argv "--iters" 50))
+         (rows (flag-int argv "--rows" 20000))
+         (out (flag-or argv "--out" ""))
+         (parity-only (equal (flag-or argv "--parity-only" "0") "1"))
+         (reps (if parity-only 0 reps))
+         (tmpdir (sh/mktemp-dir "bench-gpu-recsys"))
+         (rt-bin (must-ok "build daemon" (rt/rt-build-daemon "." nil)))
+         (sess (start-cuda-daemon! rt-bin tmpdir))
+         (pt (pt-start! py (sh/path-join tmpdir "pt.sock")))
+         (r (xa-try
+              (lambda ()
+                (print (cat "=== GPU RecSys PLAN_RUN benchmark (reps " (str reps) ", iters " (str iters)
+                            ", rows/table " (str rows) ", backend " (rt/rtsession-backend sess) ") ==="))
+                (let* ((d1 (run-dlrm! sess pt (sh/path-join tmpdir "dlrm32") 32 rows iters reps))
+                       (d2 (run-dlrm! sess pt (sh/path-join tmpdir "dlrm256") 256 rows iters reps))
+                       (h1 (run-hstu! sess pt (sh/path-join tmpdir "hstu16") 16 32 iters reps))
+                       (h2 (run-hstu! sess pt (sh/path-join tmpdir "hstu64") 64 128 iters reps)))
+                  (append d1 (append d2 (append h1 h2))))))))
+    (pt-stop! pt)
+    (rt/rt-stop sess)
+    (sh/rm-rf tmpdir)
+    (if (not (eq (at r 0) 'ok))
+      (error (cat "BENCH_GPU_RECSYS_PLAN FAILED: " (str (at r 1))))
+      (let ((json (cat "{\"benchmark\": \"gpu_recsys_plan\", \"results\": [\n  "
+                       (string-join (at r 1) ",\n  ") "\n]}\n")))
+        (if (fx> (len out) 0) (write-file out json) nil)
+        (print (if parity-only "BENCH_GPU_RECSYS_PLAN_PARITY_PASSED" "BENCH_GPU_RECSYS_PLAN_DONE"))
+        0))))

@@ -1,0 +1,1472 @@
+;;; lib/ml/recsys_emb_cache.aln -- Pure-Alien 2-Tier CPU-DRAM / GPU-HBM Cached
+;;; Embedding Table Engine for 100M+ Row Terabyte-Scale RecSys (sm_80..sm_100, --caps none).
+;;;
+;;; Architecture:
+;;;   * 4-way set-associative deterministic LRU HBM cache manager with O(NNZ) open-addressed
+;;;     batch deduplication, O(1) backward-shift open-addressed key-to-slot hash index (zero
+;;;     tombstones, zero permanent probe degradation), hit-first pinning (zero same-batch
+;;;     self-eviction), overflow set probing when a single batch saturates a set, dirty-row
+;;;     writeback tracking, and exact per-batch + cumulative telemetry (hits, misses,
+;;;     evictions, dirty_writebacks, and unique-key hit_rate = hits / (hits + misses)).
+;;;   * Sparse host BackingStore supporting 1B+ virtual i64 row IDs with deterministic
+;;;     materialization, batched miss-fetch, dirty writeback, flush-all-dirty, and PyTorch-
+;;;     compatible .safetensors v1 checkpoint round-trip (weights + opt_state, 64 MiB single-
+;;;     shard image cap) via ml.recsys_metrics.
+;;;   * 7 fused GPU HBM PTX kernels (scatter/gather f32/bf16/f16 + in-HBM sparse rowwise
+;;;     Adagrad f32): 128-bit coalesced vector loops + exact scalar fallback for odd D and
+;;;     +2B/+4B misaligned pointers, 0 bra.uni, strict 64-bit mul.wide.u32 indexing, and
+;;;     719 traps before any global load/store. Adagrad requires unique update_slots
+;;;     (enforced via emb-cache-validate-unique-slots! or aggregated via emb-cache-dedup-grads).
+
+(module ml.recsys_emb_cache
+  (export EmbCacheCfg make-embcachecfg embcachecfg-dt embcachecfg-mode
+          embcachecfg-num-tables embcachecfg-cache-slots embcachecfg-dim
+          embcachecfg-lr-bits embcachecfg-eps-bits
+          EmbCacheState make-embcachestate embcachestate-num-tables
+          embcachestate-cache-slots embcachestate-num-sets embcachestate-max-probe
+          embcachestate-clock embcachestate-batch-seq
+          embcachestate-slot-tids embcachestate-slot-rids
+          embcachestate-slot-dirty embcachestate-slot-lru embcachestate-slot-pin
+          embcachestate-idx-cap embcachestate-idx-tids embcachestate-idx-rids
+          embcachestate-idx-slots
+          embcachestate-total-hits embcachestate-total-misses
+          embcachestate-total-evictions embcachestate-total-dirty-wb
+          EmbCacheStats make-embcachestats embcachestats-hits embcachestats-misses
+          embcachestats-evictions embcachestats-dirty-writebacks embcachestats-hit-rate
+          EmbBatchResult make-embbatchresult embbatchresult-state
+          embbatchresult-slot-indices embbatchresult-miss-tids
+          embbatchresult-miss-rids embbatchresult-miss-slots
+          embbatchresult-evict-tids embbatchresult-evict-rids embbatchresult-evict-slots
+          embbatchresult-uniq-slots embbatchresult-stats
+          EmbFlushResult make-embflushresult embflushresult-state
+          embflushresult-tids embflushresult-rids embflushresult-slots
+          BackingStore make-backingstore backingstore-num-tables backingstore-dim
+          backingstore-rows backingstore-opt-state
+          EmbCacheKSpec make-embcachekspec embcachekspec-name embcachekspec-ptx embcachekspec-threads
+          EmbCacheStepCfg make-embcachestepcfg embcachestepcfg-dt embcachestepcfg-mode
+          embcachestepcfg-cache-slots embcachestepcfg-dim embcachestepcfg-num-bags
+          embcachestepcfg-nnz embcachestepcfg-m-evict embcachestepcfg-m-miss
+          embcachestepcfg-m-update embcachestepcfg-include-opt
+          embcachestepcfg-lr-bits embcachestepcfg-eps-bits
+          EmbCachePlan make-embcacheplan embcacheplan-lines embcacheplan-out-regs
+          embcacheplan-out-names embcacheplan-regs
+          emb-cache-dt-ok-p emb-cache-mode-ok-p emb-cache-arch-ok-p emb-cache-cfg-ok-p
+          emb-cache-f32-bits-lr-default emb-cache-f32-bits-eps-default
+          emb-cache-state-init emb-cache-resolve-batch emb-cache-flush-dirty
+          emb-cache-mark-slots-dirty emb-cache-dirty-i32
+          emb-cache-validate-unique-slots! emb-cache-dedup-grads
+          backing-store-init backing-store-key backing-store-get-row backing-store-put-row
+          backing-store-get-opt backing-store-put-opt
+          backing-store-fetch-batch backing-store-writeback-batch
+          backing-store-fetch-opt-batch backing-store-writeback-opt-batch
+          emb-cache-safetensors-encode emb-cache-safetensors-decode
+          emb-cache-scatter-name emb-cache-gather-name emb-cache-adagrad-name
+          emb-cache-row-grid
+          emb-cache-scatter-ptx-for emb-cache-scatter-ptx
+          emb-cache-gather-ptx-for emb-cache-gather-ptx
+          emb-cache-adagrad-ptx-for emb-cache-adagrad-ptx
+          emb-cache-all-kernels-for emb-cache-step-kernels-for
+          emb-cache-step-input-keys emb-cache-step-plan-build)
+
+  (import ml.cuda_moe_route_fused :as mr)
+  (import ml.cuda_recsys_sparse_emb :as rse)
+  (import ml.recsys_metrics :as rm)
+
+  ;; Configuration for a 4-way set-associative HBM-cached embedding table pool.
+  (struct EmbCacheCfg
+    (dt sym) (mode sym) (num-tables i64) (cache-slots i64) (dim i64)
+    (lr-bits i64) (eps-bits i64))
+
+  ;; Persistent deterministic 4-way set-associative LRU cache metadata with O(1) hash index.
+  (struct EmbCacheState
+    (num-tables i64) (cache-slots i64) (num-sets i64) (max-probe i64)
+    (clock i64) (batch-seq i64)
+    (slot-tids i64-vec) (slot-rids i64-vec)
+    (slot-dirty i64-vec) (slot-lru i64-vec) (slot-pin i64-vec)
+    (idx-cap i64) (idx-tids i64-vec) (idx-rids i64-vec) (idx-slots i32-vec)
+    (total-hits i64) (total-misses i64) (total-evictions i64) (total-dirty-wb i64))
+
+  ;; Per-batch cache telemetry snapshot (hit-rate = hits / (hits + misses) over unique batch keys).
+  (struct EmbCacheStats
+    (hits i64) (misses i64) (evictions i64) (dirty-writebacks i64) (hit-rate f64))
+
+  ;; Result of resolving one multi-table lookup batch against the HBM cache.
+  (struct EmbBatchResult
+    (state EmbCacheState)
+    (slot-indices i32-vec)
+    (miss-tids i64-vec) (miss-rids i64-vec) (miss-slots i32-vec)
+    (evict-tids i64-vec) (evict-rids i64-vec) (evict-slots i32-vec)
+    (uniq-slots i32-vec)
+    (stats EmbCacheStats))
+
+  ;; Result of flushing all dirty resident HBM cache slots back to host storage.
+  (struct EmbFlushResult
+    (state EmbCacheState) (tids i64-vec) (rids i64-vec) (slots i32-vec))
+
+  ;; Sparse host backing store supporting 1B+ virtual i64 row IDs and optional optimizer state.
+  (struct BackingStore
+    (num-tables i64) (dim i64)
+    (rows (map str f32-vec))
+    (opt-state (map str f32-vec)))
+
+  ;; One PTX kernel module spec: entry symbol, PTX source, and block thread count.
+  (struct EmbCacheKSpec (name str) (ptx str) (threads i64))
+
+  ;; Configuration for building a fused HBM cache step PLAN_CREATE plan.
+  (struct EmbCacheStepCfg
+    (dt sym) (mode sym) (cache-slots i64) (dim i64)
+    (num-bags i64) (nnz i64) (m-evict i64) (m-miss i64) (m-update i64)
+    (include-opt bool) (lr-bits i64) (eps-bits i64))
+
+  ;; Pure PLAN_CREATE plan: lines, output registers, names, and named reg map.
+  (struct EmbCachePlan
+    (lines (list str)) (out-regs (list i64)) (out-names (list str)) (regs (map str i64)))
+
+  ;; ---------------------------------------------------------------------------
+  ;; 1. Validation, Constants & Naming
+  ;; ---------------------------------------------------------------------------
+
+  ;; IEEE-754 binary32 bit pattern for default Adagrad lr = 0.01 (0x3c23d70a).
+  (def emb-cache-f32-bits-lr-default () -> i64 1008981770)
+
+  ;; IEEE-754 binary32 bit pattern for default Adagrad eps = 1e-8 (0x322bcc77).
+  (def emb-cache-f32-bits-eps-default () -> i64 841731191)
+
+  ;; True when `dt` is a supported HBM cache dtype ('f32, 'bf16, or 'f16).
+  (def emb-cache-dt-ok-p ((dt sym)) -> bool
+    (or (eq dt 'f32) (eq dt 'bf16) (eq dt 'f16)))
+
+  ;; True when `mode` is a supported TBE pooling reducer ('sum or 'mean).
+  (def emb-cache-mode-ok-p ((mode sym)) -> bool
+    (or (eq mode 'sum) (eq mode 'mean)))
+
+  ;; True when `arch` is a supported PTX target ISA (sm_80..sm_100).
+  (def emb-cache-arch-ok-p ((arch str)) -> bool
+    (or (equal arch "sm_80") (equal arch "sm_86") (equal arch "sm_90") (equal arch "sm_100")))
+
+  ;; Validates EmbCacheCfg bounds (4-way set-associative slots <= 16M, 1 <= dim <= 65536, finite lr/eps).
+  (def emb-cache-cfg-ok-p ((c EmbCacheCfg)) -> bool
+    (match c
+      ((EmbCacheCfg dt mode nt cs d lr ep)
+       (and (or (eq dt 'f32) (eq dt 'bf16) (eq dt 'f16))
+            (or (eq mode 'sum) (eq mode 'mean))
+            (fx> nt 0) (fx<= nt 1048576)
+            (fx>= cs 4) (fx<= cs 16777216) (fx= (fxand cs 3) 0)
+            (fx> d 0) (fx<= d 65536)
+            (or (fx>= (fxor (fxor lr (fx- 2139095039 lr)) (fxor (fx- ep 1) (fx- 2139095039 ep))) 0)
+                (and (fx= lr 2147483648) (fx>= (fxor (fx- ep 1) (fx- 2139095039 ep)) 0)))))))
+
+  ;; Canonical PTX entry symbol for HBM cache scatter-insert.
+  (def emb-cache-scatter-name ((dt sym)) -> str
+    (if (emb-cache-dt-ok-p dt)
+      (cat "alien_emb_cache_scatter_" (str dt))
+      (error (cat "emb-cache-scatter-name: bad dt " (str dt)))))
+
+  ;; Canonical PTX entry symbol for HBM cache evict-gather.
+  (def emb-cache-gather-name ((dt sym)) -> str
+    (if (emb-cache-dt-ok-p dt)
+      (cat "alien_emb_cache_gather_" (str dt))
+      (error (cat "emb-cache-gather-name: bad dt " (str dt)))))
+
+  ;; Canonical PTX entry symbol for in-HBM sparse rowwise Adagrad update.
+  (def emb-cache-adagrad-name () -> str "alien_emb_cache_adagrad_update_f32")
+
+  ;; Launch grid `(m, 1, 1)` (one 256-thread CTA per row) for scatter/gather/adagrad.
+  (def emb-cache-row-grid ((m i64)) -> (list i64)
+    (if (and (fx> m 0) (fx<= m 16777216))
+      (list m 1 1)
+      (error (cat "emb-cache-row-grid: m out of range [1, 16777216]: " (str m)))))
+
+  ;; ---------------------------------------------------------------------------
+  ;; 2. 4-Way Set-Associative LRU HBM Cache Manager (--caps none, O(NNZ))
+  ;; ---------------------------------------------------------------------------
+
+  ;; Deterministic positive SplitMix64-style hash for (table_id, row_id) up to 1B+ rows.
+  (def- hash-key ((tid i64) (rid i64)) -> i64
+    (let* ((h0 (fxxor (fx* (fx+ tid 1) 1140071481932319848) (fx+ rid 704602925438635313)))
+           (h1 (fx* (fxxor h0 (fxshr h0 29)) 413583982123892351))
+           (h2 (fxxor h1 (fxshr h1 27))))
+      (fxand h2 1152921504606846975)))
+
+  ;; Next power of two >= max(8, n) for open-addressed deduplication table.
+  (def- next-pow2 ((n i64) (acc i64)) -> i64
+    (if (fx>= acc n) acc (next-pow2 n (fxshl acc 1))))
+
+  ;; Initializes an empty 4-way set-associative HBM cache state with an O(1) hash index.
+  (def emb-cache-state-init ((num-tables i64) (cache-slots i64)) -> EmbCacheState
+    (if (or (fx<= num-tables 0) (fx> num-tables 1048576) (fx< cache-slots 4) (fx> cache-slots 16777216)
+            (not (fx= (fxand cache-slots 3) 0)))
+      (error "emb-cache-state-init: invalid num-tables or cache-slots (must be >= 4, multiple of 4)")
+      (let ((icap (next-pow2 (if (fx> (fxshl cache-slots 1) 8) (fxshl cache-slots 1) 8) 8)))
+        (make-embcachestate num-tables cache-slots (fxshr cache-slots 2) 0 0 0
+                            (i64-vec-make cache-slots -1)
+                            (i64-vec-make cache-slots -1)
+                            (i64-vec-make cache-slots 0)
+                            (i64-vec-make cache-slots 0)
+                            (i64-vec-make cache-slots 0)
+                            icap
+                            (i64-vec-make icap -1)
+                            (i64-vec-make icap -1)
+                            (i32-vec-make icap -1)
+                            0 0 0 0))))
+
+  ;; Copies an i64-vec into a fresh affine !i64-vec for functional update.
+  (def- copy-i64v-loop! ((src i64-vec) (dst !i64-vec) (i i64) (n i64)) -> !i64-vec
+    (if (fx>= i n) dst
+      (copy-i64v-loop! src (put dst i (at src i)) (fx+ i 1) n)))
+
+  ;; Clones an i64-vec into an affine !i64-vec.
+  (def- clone-i64v ((src i64-vec)) -> !i64-vec
+    (let* ((n (len src))
+           ((dst !i64-vec) (i64-vec-make n 0)))
+      (copy-i64v-loop! src dst 0 n)))
+
+  ;; Copies an i32-vec into a fresh affine !i32-vec for functional update.
+  (def- copy-i32v-loop! ((src i32-vec) (dst !i32-vec) (i i64) (n i64)) -> !i32-vec
+    (if (fx>= i n) dst
+      (copy-i32v-loop! src (put dst i (at src i)) (fx+ i 1) n)))
+
+  ;; Clones an i32-vec into an affine !i32-vec.
+  (def- clone-i32v ((src i32-vec)) -> !i32-vec
+    (let* ((n (len src))
+           ((dst !i32-vec) (i32-vec-make n 0)))
+      (copy-i32v-loop! src dst 0 n)))
+
+  ;; Slices the first `m` elements of an i64-vec into a fresh compact i64-vec.
+  (def- slice-i64v-loop! ((src i64-vec) (dst !i64-vec) (i i64) (m i64)) -> i64-vec
+    (if (fx>= i m) dst
+      (slice-i64v-loop! src (put dst i (at src i)) (fx+ i 1) m)))
+
+  ;; Returns a compact i64-vec of length `m` copied from `src[0..m)`.
+  (def- take-i64v ((src i64-vec) (m i64)) -> i64-vec
+    (let (((dst !i64-vec) (i64-vec-make m 0)))
+      (slice-i64v-loop! src dst 0 m)))
+
+  ;; Slices the first `m` elements of an i32-vec into a fresh compact i32-vec.
+  (def- slice-i32v-loop! ((src i32-vec) (dst !i32-vec) (i i64) (m i64)) -> i32-vec
+    (if (fx>= i m) dst
+      (slice-i32v-loop! src (put dst i (at src i)) (fx+ i 1) m)))
+
+  ;; Returns a compact i32-vec of length `m` copied from `src[0..m)`.
+  (def- take-i32v ((src i32-vec) (m i64)) -> i32-vec
+    (let (((dst !i32-vec) (i32-vec-make m 0)))
+      (slice-i32v-loop! src dst 0 m)))
+
+  ;; Probes open-addressed table for `(tid, rid)`, inserts if absent, then continues `dedup-loop!`.
+  (def- dedup-probe! ((tids i64-vec) (rids i64-vec) (nt i64) (i i64) (nnz i64) (mask i64)
+                      (tid i64) (rid i64) (pos i64)
+                      (ht-t !i64-vec) (ht-r !i64-vec) (ht-u !i64-vec)
+                      (ut !i64-vec) (ur !i64-vec) (k2u !i64-vec) (u i64)) -> (list any)
+    (let ((et (at ht-t pos)))
+      (cond
+        ((fx< et 0)
+         (dedup-loop! tids rids nt (fx+ i 1) nnz mask
+                      (put ht-t pos tid) (put ht-r pos rid) (put ht-u pos u)
+                      (put ut u tid) (put ur u rid) (put k2u i u) (fx+ u 1)))
+        ((and (fx= et tid) (fx= (at ht-r pos) rid))
+         (let ((eu (at ht-u pos)))
+           (dedup-loop! tids rids nt (fx+ i 1) nnz mask
+                        ht-t ht-r ht-u ut ur (put k2u i eu) u)))
+        (t
+         (dedup-probe! tids rids nt i nnz mask tid rid (fxand (fx+ pos 1) mask)
+                       ht-t ht-r ht-u ut ur k2u u)))))
+
+  ;; Deduplicates `(tids, rids)` in O(NNZ) into compact unique arrays + `key-to-uniq` mapping.
+  (def- dedup-loop! ((tids i64-vec) (rids i64-vec) (nt i64) (i i64) (nnz i64) (mask i64)
+                     (ht-t !i64-vec) (ht-r !i64-vec) (ht-u !i64-vec)
+                     (ut !i64-vec) (ur !i64-vec) (k2u !i64-vec) (u i64)) -> (list any)
+    (if (fx>= i nnz)
+      (list u ut ur k2u)
+      (let ((tid (at tids i)) (rid (at rids i)))
+        (if (or (fx< tid 0) (fx>= tid nt) (fx< rid 0))
+          (error (cat "emb-cache-resolve-batch: invalid key (" (str tid) ", " (str rid) ")"))
+          (dedup-probe! tids rids nt i nnz mask tid rid (fxand (hash-key tid rid) mask)
+                        ht-t ht-r ht-u ut ur k2u u)))))
+
+  ;; O(1) open-addressed lookup for `(tid, rid)` returning `(cons slot-or-neg1 probe-count)`.
+  (def- idx-find-slot ((idx-t i64-vec) (idx-r i64-vec) (idx-s i32-vec) (mask i64)
+                       (pos i64) (tid i64) (rid i64) (prb i64)) -> (pair i64 i64)
+    (let ((et (at idx-t pos)))
+      (cond
+        ((fx< et 0) (cons -1 prb))
+        ((and (fx= et tid) (fx= (at idx-r pos) rid)) (cons (at idx-s pos) prb))
+        (t (idx-find-slot idx-t idx-r idx-s mask (fxand (fx+ pos 1) mask) tid rid (fx+ prb 1))))))
+
+  ;; Inserts `(tid, rid) -> sl` into the open-addressed hash index in-place, then resumes Phase B.
+  (def- idx-ins-loop! ((ut i64-vec) (ur i64-vec) (u i64) (nu i64) (ns i64) (imask i64) (bseq i64)
+                       (mark-dirty bool) (tid i64) (rid i64) (sl i64) (pos i64)
+                       (st-t !i64-vec) (st-r !i64-vec) (st-d !i64-vec)
+                       (st-l !i64-vec) (st-p !i64-vec)
+                       (idx-t !i64-vec) (idx-r !i64-vec) (idx-s !i32-vec)
+                       (uslot !i32-vec)
+                       (mt !i64-vec) (mr-v !i64-vec) (ms !i32-vec) (nm i64)
+                       (et !i64-vec) (er !i64-vec) (es !i32-vec) (ne i64)
+                       (ev-tot i64) (clk i64) (max-p i64) (hits i64)) -> (list any)
+    (if (fx< (at idx-t pos) 0)
+      (resolve-misses-loop! ut ur u nu ns imask bseq mark-dirty
+                            st-t st-r st-d st-l st-p
+                            (put idx-t pos tid) (put idx-r pos rid) (put idx-s pos sl)
+                            uslot mt mr-v ms nm et er es ne ev-tot clk max-p hits)
+      (idx-ins-loop! ut ur u nu ns imask bseq mark-dirty tid rid sl (fxand (fx+ pos 1) imask)
+                     st-t st-r st-d st-l st-p idx-t idx-r idx-s
+                     uslot mt mr-v ms nm et er es ne ev-tot clk max-p hits)))
+
+  ;; Backward-shift deletes at `hole`, then inserts `(tid, rid) -> sl` in-place and resumes Phase B.
+  (def- idx-del-then-ins! ((ut i64-vec) (ur i64-vec) (u i64) (nu i64) (ns i64) (imask i64) (bseq i64)
+                           (mark-dirty bool) (tid i64) (rid i64) (sl i64) (hole i64) (cur i64)
+                           (st-t !i64-vec) (st-r !i64-vec) (st-d !i64-vec)
+                           (st-l !i64-vec) (st-p !i64-vec)
+                           (idx-t !i64-vec) (idx-r !i64-vec) (idx-s !i32-vec)
+                           (uslot !i32-vec)
+                           (mt !i64-vec) (mr-v !i64-vec) (ms !i32-vec) (nm i64)
+                           (et !i64-vec) (er !i64-vec) (es !i32-vec) (ne i64)
+                           (ev-tot i64) (clk i64) (max-p i64) (hits i64)) -> (list any)
+    (let ((ct (at idx-t cur)))
+      (if (fx< ct 0)
+        (idx-ins-loop! ut ur u nu ns imask bseq mark-dirty tid rid sl
+                       (fxand (hash-key tid rid) imask)
+                       st-t st-r st-d st-l st-p
+                       (put idx-t hole -1) (put idx-r hole -1) (put idx-s hole -1)
+                       uslot mt mr-v ms nm et er es ne ev-tot clk max-p hits)
+        (let* ((cr (at idx-r cur))
+               (home (fxand (hash-key ct cr) imask))
+               (dh (fxand (fx- hole home) imask))
+               (dc (fxand (fx- cur home) imask))
+               (nxt (fxand (fx+ cur 1) imask)))
+          (if (fx< dh dc)
+            (idx-del-then-ins! ut ur u nu ns imask bseq mark-dirty tid rid sl cur nxt
+                               st-t st-r st-d st-l st-p
+                               (put idx-t hole ct) (put idx-r hole cr) (put idx-s hole (at idx-s cur))
+                               uslot mt mr-v ms nm et er es ne ev-tot clk max-p hits)
+            (idx-del-then-ins! ut ur u nu ns imask bseq mark-dirty tid rid sl hole nxt
+                               st-t st-r st-d st-l st-p idx-t idx-r idx-s
+                               uslot mt mr-v ms nm et er es ne ev-tot clk max-p hits))))))
+
+  ;; Locates evicted `(old-t, old-r)` in the hash index and deletes it before inserting `(tid, rid)`.
+  (def- idx-del-find! ((ut i64-vec) (ur i64-vec) (u i64) (nu i64) (ns i64) (imask i64) (bseq i64)
+                       (mark-dirty bool) (old-t i64) (old-r i64) (tid i64) (rid i64) (sl i64) (pos i64)
+                       (st-t !i64-vec) (st-r !i64-vec) (st-d !i64-vec)
+                       (st-l !i64-vec) (st-p !i64-vec)
+                       (idx-t !i64-vec) (idx-r !i64-vec) (idx-s !i32-vec)
+                       (uslot !i32-vec)
+                       (mt !i64-vec) (mr-v !i64-vec) (ms !i32-vec) (nm i64)
+                       (et !i64-vec) (er !i64-vec) (es !i32-vec) (ne i64)
+                       (ev-tot i64) (clk i64) (max-p i64) (hits i64)) -> (list any)
+    (let ((etk (at idx-t pos)))
+      (cond
+        ((fx< etk 0)
+         (idx-ins-loop! ut ur u nu ns imask bseq mark-dirty tid rid sl
+                        (fxand (hash-key tid rid) imask)
+                        st-t st-r st-d st-l st-p idx-t idx-r idx-s
+                        uslot mt mr-v ms nm et er es ne ev-tot clk max-p hits))
+        ((and (fx= etk old-t) (fx= (at idx-r pos) old-r))
+         (idx-del-then-ins! ut ur u nu ns imask bseq mark-dirty tid rid sl
+                            pos (fxand (fx+ pos 1) imask)
+                            st-t st-r st-d st-l st-p idx-t idx-r idx-s
+                            uslot mt mr-v ms nm et er es ne ev-tot clk max-p hits))
+        (t
+         (idx-del-find! ut ur u nu ns imask bseq mark-dirty old-t old-r tid rid sl
+                        (fxand (fx+ pos 1) imask)
+                        st-t st-r st-d st-l st-p idx-t idx-r idx-s
+                        uslot mt mr-v ms nm et er es ne ev-tot clk max-p hits)))))
+
+  ;; Phase A: resolves all cache hits via O(1) hash index, pins slots, then enters Phase B if needed.
+  (def- resolve-hits-loop! ((ut i64-vec) (ur i64-vec) (u i64) (nu i64)
+                            (ns i64) (imask i64) (bseq i64) (mark-dirty bool)
+                            (st-t i64-vec) (st-r i64-vec)
+                            (st-d !i64-vec) (st-l !i64-vec) (st-p !i64-vec)
+                            (idx-t i64-vec) (idx-r i64-vec) (idx-s i32-vec)
+                            (uslot !i32-vec) (clk i64) (max-p i64) (hits i64)) -> (list any)
+    (if (fx>= u nu)
+      (if (fx= hits nu)
+        (list st-t st-r st-d st-l st-p idx-t idx-r idx-s uslot
+              (i64-vec-make 0 0) (i64-vec-make 0 0) (i32-vec-make 0 0) 0
+              (i64-vec-make 0 0) (i64-vec-make 0 0) (i32-vec-make 0 0) 0
+              0 clk max-p hits)
+        (resolve-misses-loop! ut ur 0 nu ns imask bseq mark-dirty
+                              (clone-i64v st-t) (clone-i64v st-r)
+                              st-d st-l st-p
+                              (clone-i64v idx-t) (clone-i64v idx-r) (clone-i32v idx-s)
+                              uslot
+                              (i64-vec-make nu 0) (i64-vec-make nu 0) (i32-vec-make nu 0) 0
+                              (i64-vec-make nu 0) (i64-vec-make nu 0) (i32-vec-make nu 0) 0
+                              0 clk max-p hits))
+      (let* ((tid (at ut u)) (rid (at ur u))
+             (fp (idx-find-slot idx-t idx-r idx-s imask (fxand (hash-key tid rid) imask) tid rid 0))
+             (sl (car fp))
+             (prb (cdr fp))
+             (nmaxp (if (fx> prb max-p) prb max-p)))
+        (if (fx< sl 0)
+          (resolve-hits-loop! ut ur (fx+ u 1) nu ns imask bseq mark-dirty
+                              st-t st-r st-d st-l st-p idx-t idx-r idx-s
+                              (put uslot u -1) clk nmaxp hits)
+          (let ((nclk (fx+ clk 1))
+                ((st-d1 !i64-vec) (if mark-dirty (put st-d sl 1) st-d)))
+            (resolve-hits-loop! ut ur (fx+ u 1) nu ns imask bseq mark-dirty
+                                st-t st-r st-d1 (put st-l sl nclk) (put st-p sl bseq)
+                                idx-t idx-r idx-s
+                                (put uslot u sl) nclk nmaxp (fx+ hits 1)))))))
+
+  ;; Installs miss `(tid, rid)` into chosen slot `sl` (updating O(1) hash index) and continues Phase B.
+  (def- install-miss! ((ut i64-vec) (ur i64-vec) (u i64) (nu i64) (ns i64) (imask i64) (bseq i64)
+                       (mark-dirty bool) (tid i64) (rid i64) (sl i64)
+                       (st-t !i64-vec) (st-r !i64-vec) (st-d !i64-vec)
+                       (st-l !i64-vec) (st-p !i64-vec)
+                       (idx-t !i64-vec) (idx-r !i64-vec) (idx-s !i32-vec)
+                       (uslot !i32-vec)
+                       (mt !i64-vec) (mr-v !i64-vec) (ms !i32-vec) (nm i64)
+                       (et !i64-vec) (er !i64-vec) (es !i32-vec) (ne i64)
+                       (ev-tot i64) (clk i64) (max-p i64) (hits i64)) -> (list any)
+    (let* ((old-t (at st-t sl)) (old-r (at st-r sl)) (old-d (at st-d sl))
+           (is-ev (fx>= old-t 0))
+           (is-wb (and is-ev (fx> old-d 0)))
+           (nclk (fx+ clk 1))
+           ((et1 !i64-vec) (if is-wb (put et ne old-t) et))
+           ((er1 !i64-vec) (if is-wb (put er ne old-r) er))
+           ((es1 !i32-vec) (if is-wb (put es ne sl) es))
+           (ne1 (if is-wb (fx+ ne 1) ne))
+           (ev1 (if is-ev (fx+ ev-tot 1) ev-tot))
+           ((st-t1 !i64-vec) (put st-t sl tid))
+           ((st-r1 !i64-vec) (put st-r sl rid))
+           ((st-d1 !i64-vec) (put st-d sl (if mark-dirty 1 0)))
+           ((st-l1 !i64-vec) (put st-l sl nclk))
+           ((st-p1 !i64-vec) (put st-p sl bseq))
+           ((us1 !i32-vec) (put uslot u sl))
+           ((mt1 !i64-vec) (put mt nm tid))
+           ((mr1 !i64-vec) (put mr-v nm rid))
+           ((ms1 !i32-vec) (put ms nm sl)))
+      (if is-ev
+        (idx-del-find! ut ur (fx+ u 1) nu ns imask bseq mark-dirty old-t old-r tid rid sl
+                       (fxand (hash-key old-t old-r) imask)
+                       st-t1 st-r1 st-d1 st-l1 st-p1 idx-t idx-r idx-s
+                       us1 mt1 mr1 ms1 (fx+ nm 1) et1 er1 es1 ne1 ev1 nclk max-p hits)
+        (idx-ins-loop! ut ur (fx+ u 1) nu ns imask bseq mark-dirty tid rid sl
+                       (fxand (hash-key tid rid) imask)
+                       st-t1 st-r1 st-d1 st-l1 st-p1 idx-t idx-r idx-s
+                       us1 mt1 mr1 ms1 (fx+ nm 1) et1 er1 es1 ne1 ev1 nclk max-p hits))))
+
+  ;; Scans 4 ways of set `(base-set + p) % ns` for an empty or unpinned LRU victim, then installs.
+  (def- resolve-miss-probe! ((ut i64-vec) (ur i64-vec) (u i64) (nu i64) (ns i64) (imask i64) (bseq i64)
+                             (mark-dirty bool) (tid i64) (rid i64) (bset i64)
+                             (p i64) (w i64) (best-sl i64) (best-lru i64)
+                             (st-t !i64-vec) (st-r !i64-vec) (st-d !i64-vec)
+                             (st-l !i64-vec) (st-p !i64-vec)
+                             (idx-t !i64-vec) (idx-r !i64-vec) (idx-s !i32-vec)
+                             (uslot !i32-vec)
+                             (mt !i64-vec) (mr-v !i64-vec) (ms !i32-vec) (nm i64)
+                             (et !i64-vec) (er !i64-vec) (es !i32-vec) (ne i64)
+                             (ev-tot i64) (clk i64) (max-p i64) (hits i64)) -> (list any)
+    (cond
+      ((fx>= p ns) (error "emb-cache-resolve-batch: unique batch keys exceed cache_slots"))
+      ((fx>= w 4)
+       (if (fx>= best-sl 0)
+         (install-miss! ut ur u nu ns imask bseq mark-dirty tid rid best-sl
+                        st-t st-r st-d st-l st-p idx-t idx-r idx-s uslot
+                        mt mr-v ms nm et er es ne ev-tot clk max-p hits)
+         (resolve-miss-probe! ut ur u nu ns imask bseq mark-dirty tid rid bset (fx+ p 1) 0 -1 0
+                              st-t st-r st-d st-l st-p idx-t idx-r idx-s uslot
+                              mt mr-v ms nm et er es ne ev-tot clk max-p hits)))
+      (t
+       (let ((sl (fx+ (fxshl (fxmod (fx+ bset p) ns) 2) w)))
+         (cond
+           ((fx= (at st-p sl) bseq)
+            (resolve-miss-probe! ut ur u nu ns imask bseq mark-dirty tid rid bset p (fx+ w 1) best-sl best-lru
+                                 st-t st-r st-d st-l st-p idx-t idx-r idx-s uslot
+                                 mt mr-v ms nm et er es ne ev-tot clk max-p hits))
+           ((fx< (at st-t sl) 0)
+            (install-miss! ut ur u nu ns imask bseq mark-dirty tid rid sl
+                           st-t st-r st-d st-l st-p idx-t idx-r idx-s uslot
+                           mt mr-v ms nm et er es ne ev-tot clk max-p hits))
+           (t
+            (let* ((lu (at st-l sl))
+                   (take-it (or (fx< best-sl 0) (fx< lu best-lru))))
+              (resolve-miss-probe! ut ur u nu ns imask bseq mark-dirty tid rid bset p (fx+ w 1)
+                                   (if take-it sl best-sl) (if take-it lu best-lru)
+                                   st-t st-r st-d st-l st-p idx-t idx-r idx-s uslot
+                                   mt mr-v ms nm et er es ne ev-tot clk max-p hits))))))))
+
+  ;; Phase B: allocates slots for all misses, recording evictions, dirty writebacks, and fetches.
+  (def- resolve-misses-loop! ((ut i64-vec) (ur i64-vec) (u i64) (nu i64)
+                              (ns i64) (imask i64) (bseq i64) (mark-dirty bool)
+                              (st-t !i64-vec) (st-r !i64-vec) (st-d !i64-vec)
+                              (st-l !i64-vec) (st-p !i64-vec)
+                              (idx-t !i64-vec) (idx-r !i64-vec) (idx-s !i32-vec)
+                              (uslot !i32-vec)
+                              (mt !i64-vec) (mr-v !i64-vec) (ms !i32-vec) (nm i64)
+                              (et !i64-vec) (er !i64-vec) (es !i32-vec) (ne i64)
+                              (ev-tot i64) (clk i64) (max-p i64) (hits i64)) -> (list any)
+    (cond
+      ((fx>= u nu)
+       (list st-t st-r st-d st-l st-p idx-t idx-r idx-s uslot
+             mt mr-v ms nm et er es ne ev-tot clk max-p hits))
+      ((fx>= (at uslot u) 0)
+       (resolve-misses-loop! ut ur (fx+ u 1) nu ns imask bseq mark-dirty
+                             st-t st-r st-d st-l st-p idx-t idx-r idx-s uslot
+                             mt mr-v ms nm et er es ne ev-tot clk max-p hits))
+      (t
+       (let* ((tid (at ut u)) (rid (at ur u))
+              (bset (fxmod (hash-key tid rid) ns)))
+         (resolve-miss-probe! ut ur u nu ns imask bseq mark-dirty tid rid bset 0 0 -1 0
+                              st-t st-r st-d st-l st-p idx-t idx-r idx-s uslot
+                              mt mr-v ms nm et er es ne ev-tot clk max-p hits)))))
+
+  ;; Phase C: remaps every original lookup index `i in [0, nnz)` to its dense HBM slot index.
+  (def- remap-slots-loop! ((k2u i64-vec) (uslot i32-vec) (out !i32-vec) (i i64) (nnz i64)) -> i32-vec
+    (if (fx>= i nnz) out
+      (remap-slots-loop! k2u uslot (put out i (at uslot (at k2u i))) (fx+ i 1) nnz)))
+
+  ;; Resolves a multi-table lookup batch `(table-ids, row-ids)` against the 4-way LRU HBM cache.
+  ;; `EmbCacheStats.hit-rate` is `hits / (hits + misses)` over deduplicated unique batch keys.
+  (def emb-cache-resolve-batch ((st EmbCacheState) (table-ids i64-vec) (row-ids i64-vec)
+                                (mark-dirty bool)) -> EmbBatchResult
+    (let ((nnz (len table-ids)))
+      (cond
+        ((not (fx= nnz (len row-ids)))
+         (error "emb-cache-resolve-batch: table-ids and row-ids length mismatch"))
+        ((fx= nnz 0)
+         (make-embbatchresult st (i32-vec-make 0 0)
+                              (i64-vec-make 0 0) (i64-vec-make 0 0) (i32-vec-make 0 0)
+                              (i64-vec-make 0 0) (i64-vec-make 0 0) (i32-vec-make 0 0)
+                              (i32-vec-make 0 0)
+                              (make-embcachestats 0 0 0 0 1.0)))
+        (t
+         (let* ((nt (embcachestate-num-tables st))
+                (cs (embcachestate-cache-slots st))
+                (ns (embcachestate-num-sets st))
+                (icap (embcachestate-idx-cap st))
+                (imask (fx- icap 1))
+                (bseq (fx+ (embcachestate-batch-seq st) 1))
+                (cap (next-pow2 (if (fx> (fxshl nnz 1) 8) (fxshl nnz 1) 8) 8))
+                (mask (fx- cap 1))
+                (dd (dedup-loop! table-ids row-ids nt 0 nnz mask
+                                 (i64-vec-make cap -1) (i64-vec-make cap -1) (i64-vec-make cap -1)
+                                 (i64-vec-make nnz 0) (i64-vec-make nnz 0) (i64-vec-make nnz 0) 0))
+                (nu (car dd))
+                (ut (at dd 1)) (ur (at dd 2)) (k2u (at dd 3)))
+           (if (fx> nu cs)
+             (error "emb-cache-resolve-batch: unique batch keys exceed cache_slots")
+             (let* ((pb (resolve-hits-loop! ut ur 0 nu ns imask bseq mark-dirty
+                                            (embcachestate-slot-tids st) (embcachestate-slot-rids st)
+                                            (clone-i64v (embcachestate-slot-dirty st))
+                                            (clone-i64v (embcachestate-slot-lru st))
+                                            (clone-i64v (embcachestate-slot-pin st))
+                                            (embcachestate-idx-tids st) (embcachestate-idx-rids st)
+                                            (embcachestate-idx-slots st)
+                                            (i32-vec-make nu -1)
+                                            (embcachestate-clock st) 0 0))
+                    (st-t1 (at pb 0)) (st-r1 (at pb 1)) (st-d1 (at pb 2))
+                    (st-l1 (at pb 3)) (st-p1 (at pb 4))
+                    (idx-t1 (at pb 5)) (idx-r1 (at pb 6)) (idx-s1 (at pb 7))
+                    (uslot1 (at pb 8))
+                    (mt (at pb 9)) (mr-v (at pb 10)) (ms (at pb 11)) (nm (at pb 12))
+                    (et (at pb 13)) (er (at pb 14)) (es (at pb 15)) (ne (at pb 16))
+                    (evs (at pb 17)) (clk1 (at pb 18)) (maxp1 (at pb 19)) (hits (at pb 20))
+                    (slot-idx (remap-slots-loop! k2u uslot1 (i32-vec-make nnz 0) 0 nnz))
+                    (hr (f64/ (f64 hits) (f64 nu)))
+                    (nst (make-embcachestate nt cs ns maxp1 clk1 bseq
+                                             st-t1 st-r1 st-d1 st-l1 st-p1
+                                             icap idx-t1 idx-r1 idx-s1
+                                             (fx+ (embcachestate-total-hits st) hits)
+                                             (fx+ (embcachestate-total-misses st) nm)
+                                             (fx+ (embcachestate-total-evictions st) evs)
+                                             (fx+ (embcachestate-total-dirty-wb st) ne))))
+               (make-embbatchresult nst slot-idx
+                                    (take-i64v mt nm) (take-i64v mr-v nm) (take-i32v ms nm)
+                                    (take-i64v et ne) (take-i64v er ne) (take-i32v es ne)
+                                    uslot1
+                                    (make-embcachestats hits nm evs ne hr)))))))))
+
+  ;; Scans all resident slots, collecting dirty rows and clearing their dirty flags.
+  (def- flush-dirty-loop! ((st-t i64-vec) (st-r i64-vec) (st-d !i64-vec) (i i64) (cs i64)
+                            (ft !i64-vec) (fr !i64-vec) (fs !i32-vec) (nf i64)) -> (list any)
+    (cond
+      ((fx>= i cs) (list st-d ft fr fs nf))
+      ((and (fx>= (at st-t i) 0) (fx> (at st-d i) 0))
+       (flush-dirty-loop! st-t st-r (put st-d i 0) (fx+ i 1) cs
+                          (put ft nf (at st-t i)) (put fr nf (at st-r i)) (put fs nf i) (fx+ nf 1)))
+      (t (flush-dirty-loop! st-t st-r st-d (fx+ i 1) cs ft fr fs nf))))
+
+  ;; Flushes all dirty resident HBM cache slots, returning writeback lists and clean state.
+  (def emb-cache-flush-dirty ((st EmbCacheState)) -> EmbFlushResult
+    (let* ((cs (embcachestate-cache-slots st))
+           (res (flush-dirty-loop! (embcachestate-slot-tids st) (embcachestate-slot-rids st)
+                                   (clone-i64v (embcachestate-slot-dirty st)) 0 cs
+                                   (i64-vec-make cs 0) (i64-vec-make cs 0) (i32-vec-make cs 0) 0))
+           (st-d1 (at res 0)) (ft (at res 1)) (fr (at res 2)) (fs (at res 3)) (nf (at res 4))
+           (nst (make-embcachestate (embcachestate-num-tables st) cs
+                                    (embcachestate-num-sets st) (embcachestate-max-probe st)
+                                    (embcachestate-clock st) (embcachestate-batch-seq st)
+                                    (embcachestate-slot-tids st) (embcachestate-slot-rids st)
+                                    st-d1 (embcachestate-slot-lru st) (embcachestate-slot-pin st)
+                                    (embcachestate-idx-cap st) (embcachestate-idx-tids st)
+                                    (embcachestate-idx-rids st) (embcachestate-idx-slots st)
+                                    (embcachestate-total-hits st) (embcachestate-total-misses st)
+                                    (embcachestate-total-evictions st)
+                                    (fx+ (embcachestate-total-dirty-wb st) nf))))
+      (make-embflushresult nst (take-i64v ft nf) (take-i64v fr nf) (take-i32v fs nf))))
+
+  ;; Marks each slot in `slots` dirty in `st-d`, failing closed on OOB or unoccupied slots.
+  (def- mark-dirty-loop! ((st-t i64-vec) (st-d !i64-vec) (slots i32-vec)
+                          (i i64) (m i64) (cs i64)) -> i64-vec
+    (if (fx>= i m) st-d
+      (let ((sl (at slots i)))
+        (if (or (fx< sl 0) (fx>= sl cs) (fx< (at st-t sl) 0))
+          (error (cat "emb-cache-mark-slots-dirty: invalid or empty slot " (str sl)))
+          (mark-dirty-loop! st-t (put st-d sl 1) slots (fx+ i 1) m cs)))))
+
+  ;; Marks updated HBM cache slots dirty in host `EmbCacheState` to stay in sync with device `dirty_flags`.
+  (def emb-cache-mark-slots-dirty ((st EmbCacheState) (slots i32-vec)) -> EmbCacheState
+    (let* ((cs (embcachestate-cache-slots st))
+           (st-d1 (mark-dirty-loop! (embcachestate-slot-tids st)
+                                    (clone-i64v (embcachestate-slot-dirty st))
+                                    slots 0 (len slots) cs)))
+      (make-embcachestate (embcachestate-num-tables st) cs
+                          (embcachestate-num-sets st) (embcachestate-max-probe st)
+                          (embcachestate-clock st) (embcachestate-batch-seq st)
+                          (embcachestate-slot-tids st) (embcachestate-slot-rids st)
+                          st-d1 (embcachestate-slot-lru st) (embcachestate-slot-pin st)
+                          (embcachestate-idx-cap st) (embcachestate-idx-tids st)
+                          (embcachestate-idx-rids st) (embcachestate-idx-slots st)
+                          (embcachestate-total-hits st) (embcachestate-total-misses st)
+                          (embcachestate-total-evictions st) (embcachestate-total-dirty-wb st))))
+
+  ;; Converts host `slot-dirty` flags into an `i32-vec` (0/1) for syncing or comparing device `dirty_flags`.
+  (def- dirty-i32-loop! ((src i64-vec) (dst !i32-vec) (i i64) (n i64)) -> i32-vec
+    (if (fx>= i n) dst
+      (dirty-i32-loop! src (put dst i (if (fx> (at src i) 0) 1 0)) (fx+ i 1) n)))
+
+  ;; Returns an `i32-vec` mirror of host `EmbCacheState` dirty flags (`0` clean, `1` dirty).
+  (def emb-cache-dirty-i32 ((st EmbCacheState)) -> i32-vec
+    (let ((cs (embcachestate-cache-slots st)))
+      (dirty-i32-loop! (embcachestate-slot-dirty st) (i32-vec-make cs 0) 0 cs)))
+
+  ;; Probes an open-addressed set for duplicate `slot_id`, raising on any duplicate.
+  (def- uniq-slot-probe! ((slots i32-vec) (i i64) (m i64) (cs i64) (mask i64)
+                          (sl i64) (pos i64) (ht !i64-vec)) -> bool
+    (let ((cur (at ht pos)))
+      (cond
+        ((fx< cur 0) (uniq-slot-loop! slots (fx+ i 1) m cs mask (put ht pos sl)))
+        ((fx= cur sl)
+         (error (cat "emb-cache-validate-unique-slots!: duplicate update_slot " (str sl))))
+        (t (uniq-slot-probe! slots i m cs mask sl (fxand (fx+ pos 1) mask) ht)))))
+
+  ;; Iterates `slots[0..m)` verifying `0 <= slot < cache-slots` and strict uniqueness in O(M).
+  (def- uniq-slot-loop! ((slots i32-vec) (i i64) (m i64) (cs i64) (mask i64)
+                         (ht !i64-vec)) -> bool
+    (if (fx>= i m) t
+      (let ((sl (at slots i)))
+        (if (or (fx< sl 0) (fx>= sl cs))
+          (error (cat "emb-cache-validate-unique-slots!: slot out of range " (str sl)))
+          (uniq-slot-probe! slots i m cs mask sl (fxand (hash-key 0 sl) mask) ht)))))
+
+  ;; Fails closed if `slots` contains any out-of-range or duplicate `slot_id` (required by Adagrad).
+  (def emb-cache-validate-unique-slots! ((slots i32-vec) (cache-slots i64)) -> bool
+    (let ((m (len slots)))
+      (cond
+        ((or (fx<= cache-slots 0) (fx> cache-slots 16777216))
+         (error "emb-cache-validate-unique-slots!: invalid cache-slots"))
+        ((fx> m cache-slots)
+         (error "emb-cache-validate-unique-slots!: slots length exceeds cache-slots (duplicate or OOB)"))
+        (t
+         (let ((cap (next-pow2 (if (fx> (fxshl m 1) 8) (fxshl m 1) 8) 8)))
+           (uniq-slot-loop! slots 0 m cache-slots (fx- cap 1) (i64-vec-make cap -1)))))))
+
+  ;; Accumulates `grads[src-base..src-base+d)` into `out[dst-base..dst-base+d)`.
+  (def- add-grad-row! ((grads f32-vec) (src-base i64) (out !f32-vec) (dst-base i64)
+                       (c i64) (d i64)) -> !f32-vec
+    (if (fx>= c d) out
+      (let ((cur (at out (fx+ dst-base c))))
+        (add-grad-row! grads src-base
+                       (put out (fx+ dst-base c) (f64+ cur (at grads (fx+ src-base c))))
+                       dst-base (fx+ c 1) d))))
+
+  ;; Probes open-addressed `slot -> uniq_idx` map and sums gradient row into `ugrads`.
+  (def- dedup-grad-probe! ((slots i32-vec) (grads f32-vec) (i i64) (m i64) (cs i64) (d i64)
+                           (mask i64) (sl i64) (pos i64)
+                           (ht-s !i64-vec) (ht-u !i64-vec)
+                           (uslots !i32-vec) (ugrads !f32-vec) (nu i64)) -> (list any)
+    (let ((cur (at ht-s pos)))
+      (cond
+        ((fx< cur 0)
+         (let (((ug1 !f32-vec) (add-grad-row! grads (fx* i d) ugrads (fx* nu d) 0 d)))
+           (dedup-grad-loop! slots grads (fx+ i 1) m cs d mask
+                             (put ht-s pos sl) (put ht-u pos nu)
+                             (put uslots nu sl) ug1 (fx+ nu 1))))
+        ((fx= cur sl)
+         (let* ((uidx (at ht-u pos))
+                ((ug1 !f32-vec) (add-grad-row! grads (fx* i d) ugrads (fx* uidx d) 0 d)))
+           (dedup-grad-loop! slots grads (fx+ i 1) m cs d mask ht-s ht-u uslots ug1 nu)))
+        (t (dedup-grad-probe! slots grads i m cs d mask sl (fxand (fx+ pos 1) mask)
+                              ht-s ht-u uslots ugrads nu)))))
+
+  ;; Iterates `(slots, grads)` aggregating duplicate `slot_id` gradients in O(M * D).
+  (def- dedup-grad-loop! ((slots i32-vec) (grads f32-vec) (i i64) (m i64) (cs i64) (d i64)
+                          (mask i64) (ht-s !i64-vec) (ht-u !i64-vec)
+                          (uslots !i32-vec) (ugrads !f32-vec) (nu i64)) -> (list any)
+    (if (fx>= i m)
+      (list uslots ugrads nu)
+      (let ((sl (at slots i)))
+        (if (or (fx< sl 0) (fx>= sl cs))
+          (error (cat "emb-cache-dedup-grads: slot out of range " (str sl)))
+          (dedup-grad-probe! slots grads i m cs d mask sl (fxand (hash-key 0 sl) mask)
+                             ht-s ht-u uslots ugrads nu)))))
+
+  ;; Slices the first `m` elements of an f32-vec into a fresh compact f32-vec.
+  (def- slice-f32v-loop! ((src f32-vec) (dst !f32-vec) (i i64) (m i64)) -> f32-vec
+    (if (fx>= i m) dst
+      (slice-f32v-loop! src (put dst i (at src i)) (fx+ i 1) m)))
+
+  ;; Aggregates duplicate `slot_id` rows in `(slots, grads)` by summing gradients into unique slots.
+  (def emb-cache-dedup-grads ((slots i32-vec) (grads f32-vec) (cache-slots i64)
+                              (dim i64)) -> (pair i32-vec f32-vec)
+    (let ((m (len slots)))
+      (cond
+        ((or (fx<= cache-slots 0) (fx> cache-slots 16777216)
+             (fx<= dim 0) (fx> dim 65536) (fx> m 17592186044415)
+             (not (fx= (len grads) (fx* m dim))))
+         (error "emb-cache-dedup-grads: invalid cache-slots, dim, or grads length"))
+        ((fx= m 0) (cons (i32-vec-make 0 0) (f32-vec-make 0 0.0)))
+        (t
+         (let* ((cap (next-pow2 (if (fx> (fxshl m 1) 8) (fxshl m 1) 8) 8))
+                (res (dedup-grad-loop! slots grads 0 m cache-slots dim (fx- cap 1)
+                                       (i64-vec-make cap -1) (i64-vec-make cap -1)
+                                       (i32-vec-make m 0) (f32-vec-make (fx* m dim) 0.0) 0))
+                (us (at res 0)) (ug (at res 1)) (nu (at res 2)))
+           (cons (take-i32v us nu)
+                 (slice-f32v-loop! ug (f32-vec-make (fx* nu dim) 0.0) 0 (fx* nu dim))))))))
+
+  ;; ---------------------------------------------------------------------------
+  ;; 3. Sparse Host Backing Store (1B+ Virtual IDs) & .safetensors v1 Codec
+  ;; ---------------------------------------------------------------------------
+
+  ;; Initializes an empty sparse host BackingStore for `num-tables` tables of width `dim`.
+  (def backing-store-init ((num-tables i64) (dim i64)) -> BackingStore
+    (if (or (fx<= num-tables 0) (fx> num-tables 1048576) (fx<= dim 0) (fx> dim 65536))
+      (error "backing-store-init: invalid num-tables or dim")
+      (make-backingstore num-tables dim (map) (map))))
+
+  ;; Canonical map key for `(table_id, row_id)` in sparse host storage.
+  (def backing-store-key ((tid i64) (rid i64)) -> str
+    (cat (str tid) ":" (str rid)))
+
+  ;; Deterministic non-zero default row initializer for unmaterialized virtual IDs.
+  (def- init-row-loop! ((v !f32-vec) (c i64) (d i64) (seed i64)) -> f32-vec
+    (if (fx>= c d) v
+      (let* ((s1 (fxand (fx+ (fx* seed 1103515245) 12345) 2147483647))
+             (u (f64- (f64/ (f64 (fxand (fxshr s1 16) 32767)) 16384.0) 1.0)))
+        (init-row-loop! (put v c (f64* u 0.25)) (fx+ c 1) d s1))))
+
+  ;; Reads row `(tid, rid)` from BackingStore, materializing deterministic weights if absent.
+  (def backing-store-get-row ((bs BackingStore) (tid i64) (rid i64)) -> f32-vec
+    (if (or (fx< tid 0) (fx>= tid (backingstore-num-tables bs)) (fx< rid 0))
+      (error (cat "backing-store-get-row: key out of range (" (str tid) ", " (str rid) ")"))
+      (let* ((k (cat (str tid) ":" (str rid)))
+             (rows (backingstore-rows bs)))
+        (if (has rows k)
+          (get rows k)
+          (let ((d (backingstore-dim bs))
+                (seed (fxand (hash-key tid rid) 2147483647)))
+            (init-row-loop! (f32-vec-make d 0.0) 0 d seed))))))
+
+  ;; Stores row `(tid, rid)` into BackingStore (validating bounds and width == dim).
+  (def backing-store-put-row ((bs BackingStore) (tid i64) (rid i64) (row f32-vec)) -> BackingStore
+    (let ((nt (backingstore-num-tables bs)) (d (backingstore-dim bs)))
+      (cond
+        ((or (fx< tid 0) (fx>= tid nt) (fx< rid 0))
+         (error (cat "backing-store-put-row: key out of range (" (str tid) ", " (str rid) ")")))
+        ((not (fx= (len row) d))
+         (error "backing-store-put-row: row length mismatch"))
+        (t
+         (make-backingstore nt d
+                            (put (backingstore-rows bs) (cat (str tid) ":" (str rid)) row)
+                            (backingstore-opt-state bs))))))
+
+  ;; Reads optimizer state row `(tid, rid)` from BackingStore, defaulting to zeros if absent.
+  (def backing-store-get-opt ((bs BackingStore) (tid i64) (rid i64)) -> f32-vec
+    (if (or (fx< tid 0) (fx>= tid (backingstore-num-tables bs)) (fx< rid 0))
+      (error (cat "backing-store-get-opt: key out of range (" (str tid) ", " (str rid) ")"))
+      (let* ((k (cat (str tid) ":" (str rid)))
+             (opt (backingstore-opt-state bs)))
+        (if (has opt k) (get opt k) (f32-vec-make (backingstore-dim bs) 0.0)))))
+
+  ;; Stores optimizer state row `(tid, rid)` into BackingStore.
+  (def backing-store-put-opt ((bs BackingStore) (tid i64) (rid i64) (row f32-vec)) -> BackingStore
+    (let ((nt (backingstore-num-tables bs)) (d (backingstore-dim bs)))
+      (cond
+        ((or (fx< tid 0) (fx>= tid nt) (fx< rid 0))
+         (error (cat "backing-store-put-opt: key out of range (" (str tid) ", " (str rid) ")")))
+        ((not (fx= (len row) d))
+         (error "backing-store-put-opt: row length mismatch"))
+        (t
+         (make-backingstore nt d
+                            (backingstore-rows bs)
+                            (put (backingstore-opt-state bs) (cat (str tid) ":" (str rid)) row))))))
+
+  ;; Copies `row[0..d)` into flat `dst[base..base+d)`.
+  (def- copy-row-into! ((row f32-vec) (dst !f32-vec) (base i64) (c i64) (d i64)) -> !f32-vec
+    (if (fx>= c d) dst
+      (copy-row-into! row (put dst (fx+ base c) (at row c)) base (fx+ c 1) d)))
+
+  ;; Extracts `src[base..base+d)` into a fresh `f32-vec` of length `d`.
+  (def- extract-row-loop! ((src f32-vec) (dst !f32-vec) (base i64) (c i64) (d i64)) -> f32-vec
+    (if (fx>= c d) dst
+      (extract-row-loop! src (put dst c (at src (fx+ base c))) base (fx+ c 1) d)))
+
+  ;; Packs a batch of fetched miss rows `[M, D]` from BackingStore into a contiguous flat buffer.
+  (def- fetch-batch-loop! ((bs BackingStore) (tids i64-vec) (rids i64-vec)
+                           (i i64) (m i64) (d i64) (is-opt bool) (out !f32-vec)) -> f32-vec
+    (if (fx>= i m) out
+      (let ((row (if is-opt
+                   (backing-store-get-opt bs (at tids i) (at rids i))
+                   (backing-store-get-row bs (at tids i) (at rids i)))))
+        (fetch-batch-loop! bs tids rids (fx+ i 1) m d is-opt
+                           (copy-row-into! row out (fx* i d) 0 d)))))
+
+  ;; Fetches `M` rows `[M, D]` from BackingStore for miss scatter-insert.
+  (def backing-store-fetch-batch ((bs BackingStore) (tids i64-vec) (rids i64-vec)) -> f32-vec
+    (let ((m (len tids)) (d (backingstore-dim bs)))
+      (if (not (fx= m (len rids)))
+        (error "backing-store-fetch-batch: tids/rids length mismatch")
+        (fetch-batch-loop! bs tids rids 0 m d nil (f32-vec-make (fx* m d) 0.0)))))
+
+  ;; Fetches `M` optimizer state rows `[M, D]` from BackingStore for miss scatter-insert.
+  (def backing-store-fetch-opt-batch ((bs BackingStore) (tids i64-vec) (rids i64-vec)) -> f32-vec
+    (let ((m (len tids)) (d (backingstore-dim bs)))
+      (if (not (fx= m (len rids)))
+        (error "backing-store-fetch-opt-batch: tids/rids length mismatch")
+        (fetch-batch-loop! bs tids rids 0 m d t (f32-vec-make (fx* m d) 0.0)))))
+
+  ;; Writes a contiguous `[M, D]` evicted-row buffer back into BackingStore.
+  (def- wb-batch-loop! ((bs BackingStore) (tids i64-vec) (rids i64-vec) (buf f32-vec)
+                        (i i64) (m i64) (d i64) (is-opt bool)) -> BackingStore
+    (if (fx>= i m) bs
+      (let* ((row (extract-row-loop! buf (f32-vec-make d 0.0) (fx* i d) 0 d))
+             (bs1 (if is-opt
+                    (backing-store-put-opt bs (at tids i) (at rids i) row)
+                    (backing-store-put-row bs (at tids i) (at rids i) row))))
+        (wb-batch-loop! bs1 tids rids buf (fx+ i 1) m d is-opt))))
+
+  ;; Applies a batch of evicted dirty weight rows `[M, D]` back to BackingStore.
+  (def backing-store-writeback-batch ((bs BackingStore) (tids i64-vec) (rids i64-vec)
+                                      (buf f32-vec)) -> BackingStore
+    (let ((m (len tids)) (d (backingstore-dim bs)))
+      (if (or (not (fx= m (len rids))) (not (fx= (len buf) (fx* m d))))
+        (error "backing-store-writeback-batch: dimension mismatch")
+        (wb-batch-loop! bs tids rids buf 0 m d nil))))
+
+  ;; Applies a batch of evicted optimizer state rows `[M, D]` back to BackingStore.
+  (def backing-store-writeback-opt-batch ((bs BackingStore) (tids i64-vec) (rids i64-vec)
+                                          (buf f32-vec)) -> BackingStore
+    (let ((m (len tids)) (d (backingstore-dim bs)))
+      (if (or (not (fx= m (len rids))) (not (fx= (len buf) (fx* m d))))
+        (error "backing-store-writeback-opt-batch: dimension mismatch")
+        (wb-batch-loop! bs tids rids buf 0 m d t))))
+
+  ;; Parses `"tid:rid"` backing-store key into `(cons tid rid)`.
+  (def- parse-key ((k str)) -> (pair i64 i64)
+    (let ((col (string-find k ":" 0)))
+      (if (fx<= col 0)
+        (error (cat "emb-cache-safetensors: malformed key " k))
+        (cons (int (sub k 0 col)) (int (sub k (fx+ col 1) (len k)))))))
+
+  ;; Collects sorted union of keys from `rows` and `opt-state` into `(tids, rids, flat-w, flat-opt)`.
+  (def- collect-st-rows! ((bs BackingStore) (ks (list str)) (d i64) (idx i64)
+                          (tacc (list i64)) (racc (list i64))
+                          (fw !f32-vec) (fo !f32-vec)) -> (list any)
+    (if (null ks)
+      (list (reverse tacc) (reverse racc) fw fo)
+      (let* ((k (car ks))
+             (pr (parse-key k))
+             (tid (car pr)) (rid (cdr pr))
+             (row (backing-store-get-row bs tid rid))
+             (opt (backing-store-get-opt bs tid rid)))
+        (collect-st-rows! bs (cdr ks) d (fx+ idx 1)
+                          (cons tid tacc) (cons rid racc)
+                          (copy-row-into! row fw (fx* idx d) 0 d)
+                          (copy-row-into! opt fo (fx* idx d) 0 d)))))
+
+  ;; Inserts all keys from `ks` into `acc` map to form a deduplicated key union.
+  (def- add-key-set ((ks (list str)) (acc (map str i64))) -> (map str i64)
+    (if (null ks) acc (add-key-set (cdr ks) (put acc (car ks) 1))))
+
+  ;; Encodes a flushed BackingStore (weights + opt_state) into a .safetensors v1 image (64 MiB shard cap).
+  (def emb-cache-safetensors-encode ((bs BackingStore) (cache-slots i64)) -> (pair sym any)
+    (if (or (fx< cache-slots 4) (fx> cache-slots 16777216) (not (fx= (fxand cache-slots 3) 0)))
+      (cons 'err "emb-cache-safetensors-encode: invalid cache-slots (must be in [4, 16777216], multiple of 4)")
+      (let* ((kset (add-key-set (map-keys (backingstore-opt-state bs))
+                                (add-key-set (map-keys (backingstore-rows bs)) (map))))
+             (ks (map-keys kset))
+             (n (length ks))
+             (d (backingstore-dim bs))
+             (col (collect-st-rows! bs ks d 0 nil nil
+                                    (f32-vec-make (fx* n d) 0.0)
+                                    (f32-vec-make (fx* n d) 0.0)))
+             (tlist (car col)) (rlist (at col 1)) (fw (at col 2)) (fo (at col 3))
+             (entries (list (rm/make-stentry "opt_state" "F32" (list n d) (rm/st-pack-f32v fo))
+                            (rm/make-stentry "row_ids" "I64" (list n) (rm/st-pack-i64-list rlist))
+                            (rm/make-stentry "table_ids" "I64" (list n) (rm/st-pack-i64-list tlist))
+                            (rm/make-stentry "weights" "F32" (list n d) (rm/st-pack-f32v fw))))
+             (meta (put (put (put (put (map) "format" "alien_emb_cache_v1")
+                                  "num_tables" (str (backingstore-num-tables bs)))
+                             "dim" (str d))
+                        "cache_slots" (str cache-slots))))
+        (rm/st-encode entries meta))))
+
+  ;; Pure non-throwing parser for non-negative decimal integers (<= 18 digits); returns -1 if invalid.
+  (def- parse-uint-loop ((s str) (i i64) (n i64) (acc i64)) -> i64
+    (if (fx>= i n) acc
+      (let ((c (byte s i)))
+        (if (or (fx< c 48) (fx> c 57)) -1
+          (parse-uint-loop s (fx+ i 1) n (fx+ (fx* acc 10) (fx- c 48)))))))
+
+  ;; Safely parses a non-negative integer metadata string, returning -1 on malformed input.
+  (def- parse-meta-uint ((s str)) -> i64
+    (let ((n (len s)))
+      (if (or (fx<= n 0) (fx> n 18)) -1
+        (parse-uint-loop s 0 n 0))))
+
+  ;; True when tensor shape is 1D `[n]`.
+  (def- shape-1d-p ((sh (list i64)) (n i64)) -> bool
+    (and (fx= (length sh) 1) (fx= (car sh) n)))
+
+  ;; True when tensor shape is 2D `[n, d]`.
+  (def- shape-2d-p ((sh (list i64)) (n i64) (d i64)) -> bool
+    (and (fx= (length sh) 2) (fx= (car sh) n) (fx= (at sh 1) d)))
+
+  ;; Validates keys (0 <= tid < nt, rid >= 0, no duplicates) and populates BackingStore rows & opt_state.
+  (def- rebuild-bs-checked ((tids (list i64)) (rids (list i64)) (w f32-vec) (has-opt bool) (opt f32-vec)
+                            (i i64) (nt i64) (d i64) (seen (map str i64))
+                            (bs BackingStore)) -> (pair sym any)
+    (if (null tids)
+      (cons 'ok bs)
+      (let ((tid (car tids)) (rid (car rids)))
+        (cond
+          ((or (fx< tid 0) (fx>= tid nt) (fx< rid 0))
+           (cons 'err (cat "emb-cache-safetensors-decode: key out of range (" (str tid) ", " (str rid) ")")))
+          (t
+           (let ((k (backing-store-key tid rid)))
+             (if (has seen k)
+               (cons 'err (cat "emb-cache-safetensors-decode: duplicate key " k))
+               (let* ((row (extract-row-loop! w (f32-vec-make d 0.0) (fx* i d) 0 d))
+                      (bs1 (backing-store-put-row bs tid rid row))
+                      (bs2 (if has-opt
+                             (backing-store-put-opt bs1 tid rid
+                               (extract-row-loop! opt (f32-vec-make d 0.0) (fx* i d) 0 d))
+                             bs1)))
+                 (rebuild-bs-checked (cdr tids) (cdr rids) w has-opt opt (fx+ i 1) nt d
+                                     (put seen k 1) bs2)))))))))
+
+  ;; Validates tensor dtypes/shapes and unpacks weights + optional opt_state into BackingStore.
+  (def- decode-tensors-checked ((ts (map str rm/StTensor)) (nt i64) (d i64)) -> (pair sym any)
+    (let* ((tt (get ts "table_ids"))
+           (tr (get ts "row_ids"))
+           (tw (get ts "weights"))
+           (has-opt (has ts "opt_state")))
+      (cond
+        ((not (and (equal (rm/sttensor-dtype tt) "I64")
+                   (equal (rm/sttensor-dtype tr) "I64")
+                   (equal (rm/sttensor-dtype tw) "F32")))
+         (cons 'err "emb-cache-safetensors-decode: invalid tensor dtype (require I64 keys, F32 weights)"))
+        ((and has-opt (not (equal (rm/sttensor-dtype (get ts "opt_state")) "F32")))
+         (cons 'err "emb-cache-safetensors-decode: invalid opt_state dtype (require F32)"))
+        ((not (fx= (length (rm/sttensor-shape tt)) 1))
+         (cons 'err "emb-cache-safetensors-decode: table_ids must be 1D"))
+        (t
+         (let ((n (car (rm/sttensor-shape tt))))
+           (cond
+             ((fx< n 0) (cons 'err "emb-cache-safetensors-decode: negative row count"))
+             ((not (and (shape-1d-p (rm/sttensor-shape tr) n)
+                        (shape-2d-p (rm/sttensor-shape tw) n d)))
+              (cons 'err "emb-cache-safetensors-decode: mismatched tensor shapes"))
+             ((and has-opt (not (shape-2d-p (rm/sttensor-shape (get ts "opt_state")) n d)))
+              (cons 'err "emb-cache-safetensors-decode: mismatched opt_state shape"))
+             (t
+              (let* ((rt (rm/st-unpack-i64-list (rm/sttensor-raw tt)))
+                     (rr (rm/st-unpack-i64-list (rm/sttensor-raw tr)))
+                     (rw (rm/st-unpack-f32v (rm/sttensor-raw tw)))
+                     (ro (if has-opt
+                           (rm/st-unpack-f32v (rm/sttensor-raw (get ts "opt_state")))
+                           (cons 'ok (f32-vec-make 0 0.0)))))
+                (cond
+                  ((eq (car rt) 'err) rt)
+                  ((eq (car rr) 'err) rr)
+                  ((eq (car rw) 'err) rw)
+                  ((eq (car ro) 'err) ro)
+                  ((or (not (fx= (length (cdr rt)) n)) (not (fx= (length (cdr rr)) n))
+                       (not (fx= (len (cdr rw)) (fx* n d)))
+                       (and has-opt (not (fx= (len (cdr ro)) (fx* n d)))))
+                   (cons 'err "emb-cache-safetensors-decode: unpacked payload length mismatch"))
+                  (t (rebuild-bs-checked (cdr rt) (cdr rr) (cdr rw) has-opt (cdr ro)
+                                         0 nt d (map) (backing-store-init nt d))))))))))))
+
+  ;; Strictly decodes a .safetensors v1 byte image (64 MiB shard cap) into `(ok . BackingStore)` or `(err . msg)`.
+  (def emb-cache-safetensors-decode ((img str)) -> (pair sym any)
+    (let ((dr (rm/st-decode img)))
+      (if (eq (car dr) 'err) dr
+        (let* ((sf (cdr dr))
+               (meta (rm/stfile-metadata sf))
+               (ts (rm/stfile-tensors sf)))
+          (if (not (and (has meta "num_tables") (has meta "dim")
+                        (has ts "table_ids") (has ts "row_ids") (has ts "weights")))
+            (cons 'err "emb-cache-safetensors-decode: missing required metadata or tensors")
+            (let ((nt (parse-meta-uint (get meta "num_tables")))
+                  (d (parse-meta-uint (get meta "dim")))
+                  (cs-ok (if (has meta "cache_slots")
+                           (let ((cs (parse-meta-uint (get meta "cache_slots"))))
+                             (and (fx>= cs 4) (fx<= cs 16777216) (fx= (fxand cs 3) 0)))
+                           t)))
+              (if (or (fx<= nt 0) (fx> nt 1048576) (fx<= d 0) (fx> d 65536) (not cs-ok))
+                (cons 'err "emb-cache-safetensors-decode: invalid num_tables, dim, or cache_slots metadata")
+                (decode-tensors-checked ts nt d))))))))
+
+  ;; ---------------------------------------------------------------------------
+  ;; 4. Fused GPU HBM PTX Kernels (0 bra.uni, 719 Traps, 128-bit + Scalar)
+  ;; ---------------------------------------------------------------------------
+
+  ;; Returns PTX ISA version directive for target SM architecture.
+  (def- ptx-version ((arch str)) -> str
+    (cond ((equal arch "sm_100") ".version 8.6")
+          ((equal arch "sm_90") ".version 8.0")
+          (t ".version 7.8")))
+
+  ;; Joins PTX lines with newlines in O(N) via string-join (zero quadratic suffix copies).
+  (def- join-lines ((ls (list str))) -> str
+    (if (null ls) "" (cat (string-join ls "\n") "\n")))
+
+  ;; Emits common 256-thread 1-CTA-per-row grid/block + dimension upper-bound prologue.
+  (def- ptx-dim-guards () -> (list str)
+    (list "  mov.u32 %u0, %ntid.x; setp.ne.u32 %p_bad, %u0, 256; @%p_bad trap;"
+          "  mov.u32 %u0, %ntid.y; setp.ne.u32 %p_bad, %u0, 1; @%p_bad trap;"
+          "  mov.u32 %u0, %ntid.z; setp.ne.u32 %p_bad, %u0, 1; @%p_bad trap;"
+          "  mov.u32 %u0, %nctaid.y; setp.ne.u32 %p_bad, %u0, 1; @%p_bad trap;"
+          "  mov.u32 %u0, %nctaid.z; setp.ne.u32 %p_bad, %u0, 1; @%p_bad trap;"
+          "  ld.param.u32 %M, [p_M];"
+          "  ld.param.u32 %cslots, [p_cache_slots];"
+          "  ld.param.u32 %D, [p_D];"
+          "  setp.eq.u32 %p_bad, %M, 0; @%p_bad trap;"
+          "  setp.gt.u32 %p_bad, %M, 16777216; @%p_bad trap;"
+          "  setp.eq.u32 %p_bad, %cslots, 0; @%p_bad trap;"
+          "  setp.gt.u32 %p_bad, %cslots, 16777216; @%p_bad trap;"
+          "  setp.eq.u32 %p_bad, %D, 0; @%p_bad trap;"
+          "  setp.gt.u32 %p_bad, %D, 65536; @%p_bad trap;"
+          "  mov.u32 %u0, %nctaid.x; setp.ne.u32 %p_bad, %u0, %M; @%p_bad trap;"))
+
+  ;; Emits vectorized 128-bit + scalar copy body for scatter (`is-scatter=t`) or gather (`nil`).
+  (def- ptx-copy-body ((dt sym) (is-scatter bool)) -> (list str)
+    (let* ((is-f32 (eq dt 'f32))
+           (sh (if is-f32 "2" "1"))
+           (al-mask (if is-f32 "3" "1"))
+           (d-mask (if is-f32 "3" "7"))
+           (v-elems (if is-f32 "4" "8"))
+           (v-step (if is-f32 "1024" "2048"))
+           (ld-s (if is-f32 "ld.global.nc.u32 %r0, [%p_s];" "ld.global.nc.u16 %h0, [%p_s];"))
+           (st-s (if is-f32 "st.global.u32 [%p_d], %r0;" "st.global.u16 [%p_d], %h0;"))
+           (ptr-src (if is-scatter "%src" "%cache"))
+           (ptr-dst (if is-scatter "%cache" "%dst"))
+           (src-row-idx (if is-scatter "%r" "%slot"))
+           (dst-row-idx (if is-scatter "%slot" "%r"))
+           (m-guard (if is-scatter
+                      (list "  setp.gt.u32 %p_bad, %M, %cslots; @%p_bad trap;")
+                      nil)))
+      (append
+        m-guard
+        (list
+          "  setp.eq.u64 %p_bad, %slots, 0; @%p_bad trap;"
+          (cat "  setp.eq.u64 %p_bad, " ptr-src ", 0; @%p_bad trap;")
+          (cat "  setp.eq.u64 %p_bad, " ptr-dst ", 0; @%p_bad trap;")
+          (cat "  and.b64 %tmp64, %slots, 3; setp.ne.u64 %p_bad, %tmp64, 0; @%p_bad trap;")
+          (cat "  and.b64 %tmp64, " ptr-src ", " al-mask "; setp.ne.u64 %p_bad, %tmp64, 0; @%p_bad trap;")
+          (cat "  and.b64 %tmp64, " ptr-dst ", " al-mask "; setp.ne.u64 %p_bad, %tmp64, 0; @%p_bad trap;")
+          "  mov.u32 %r, %ctaid.x; mov.u32 %t, %tid.x;"
+          "  mul.wide.u32 %tmp64, %r, 4; add.u64 %p_s, %slots, %tmp64;"
+          "  ld.global.nc.u32 %slot, [%p_s];"
+          "  setp.ge.u32 %p_bad, %slot, %cslots; @%p_bad trap;"
+          (cat "  mul.wide.u32 %tmp64, " src-row-idx ", %D; shl.b64 %tmp64, %tmp64, " sh "; add.u64 %p_srow, " ptr-src ", %tmp64;")
+          (cat "  mul.wide.u32 %tmp64, " dst-row-idx ", %D; shl.b64 %tmp64, %tmp64, " sh "; add.u64 %p_drow, " ptr-dst ", %tmp64;")
+          (cat "  and.b32 %u0, %D, " d-mask "; setp.eq.u32 %p_fast, %u0, 0;")
+          "  and.b64 %tmp64, %p_srow, 15; setp.eq.and.u64 %p_fast, %tmp64, 0, %p_fast;"
+          "  and.b64 %tmp64, %p_drow, 15; setp.eq.and.u64 %p_fast, %tmp64, 0, %p_fast;"
+          "  @!%p_fast bra L_SCALAR;"
+          (cat "  mul.lo.u32 %col, %t, " v-elems ";")
+          "L_VEC:"
+          "  setp.ge.u32 %p_done, %col, %D; @%p_done bra L_EXIT;"
+          (cat "  cvt.u64.u32 %tmp64, %col; shl.b64 %tmp64, %tmp64, " sh ";")
+          "  add.u64 %p_s, %p_srow, %tmp64; add.u64 %p_d, %p_drow, %tmp64;"
+          "  ld.global.nc.v4.u32 {%r0, %r1, %r2, %r3}, [%p_s];"
+          "  st.global.v4.u32 [%p_d], {%r0, %r1, %r2, %r3};"
+          (cat "  add.u32 %col, %col, " v-step "; bra L_VEC;")
+          "L_SCALAR:"
+          "  mov.u32 %col, %t;"
+          "L_SC_LOOP:"
+          "  setp.ge.u32 %p_done, %col, %D; @%p_done bra L_EXIT;"
+          (cat "  cvt.u64.u32 %tmp64, %col; shl.b64 %tmp64, %tmp64, " sh ";")
+          "  add.u64 %p_s, %p_srow, %tmp64; add.u64 %p_d, %p_drow, %tmp64;"
+          (cat "  " ld-s)
+          (cat "  " st-s)
+          "  add.u32 %col, %col, 256; bra L_SC_LOOP;"
+          "L_EXIT:"
+          "  ret;"
+          "}"))))
+
+  ;; Emits fused HBM cache scatter-insert PTX for `arch` and `dt` ('f32/'bf16/'f16).
+  (def emb-cache-scatter-ptx-for ((arch str) (dt sym)) -> str
+    (if (not (and (emb-cache-arch-ok-p arch) (emb-cache-dt-ok-p dt)))
+      (error "emb-cache-scatter-ptx-for: invalid arch or dt")
+      (join-lines
+        (append
+          (list (ptx-version arch) (cat ".target " arch) ".address_size 64" ""
+                (cat ".visible .entry " (emb-cache-scatter-name dt) "(")
+                "  .param .u64 p_src," "  .param .u64 p_src_len,"
+                "  .param .u64 p_slots," "  .param .u64 p_slots_len,"
+                "  .param .u64 p_cache," "  .param .u64 p_cache_len,"
+                "  .param .u32 p_M," "  .param .u32 p_cache_slots," "  .param .u32 p_D"
+                ") {"
+                "  .reg .pred %p_bad, %p_fast, %p_done;"
+                "  .reg .u32 %u0, %M, %cslots, %D, %r, %t, %slot, %col, %r0, %r1, %r2, %r3;"
+                "  .reg .u64 %src, %slots, %cache, %len, %tmp64, %p_srow, %p_drow, %p_s, %p_d;")
+          (if (eq dt 'f32) nil (list "  .reg .u16 %h0;"))
+          (ptx-dim-guards)
+          (list "  ld.param.u64 %src, [p_src];"
+                "  ld.param.u64 %slots, [p_slots];"
+                "  ld.param.u64 %cache, [p_cache];"
+                "  ld.param.u64 %len, [p_src_len]; mul.wide.u32 %tmp64, %M, %D;"
+                "  setp.lt.u64 %p_bad, %len, %tmp64; @%p_bad trap;"
+                "  ld.param.u64 %len, [p_slots_len]; cvt.u64.u32 %tmp64, %M;"
+                "  setp.lt.u64 %p_bad, %len, %tmp64; @%p_bad trap;"
+                "  ld.param.u64 %len, [p_cache_len]; mul.wide.u32 %tmp64, %cslots, %D;"
+                "  setp.lt.u64 %p_bad, %len, %tmp64; @%p_bad trap;")
+          (ptx-copy-body dt t)))))
+
+  ;; Emits fused HBM cache scatter-insert PTX targeting sm_80.
+  (def emb-cache-scatter-ptx ((dt sym)) -> str (emb-cache-scatter-ptx-for "sm_80" dt))
+
+  ;; Emits fused HBM cache evict-gather PTX for `arch` and `dt` ('f32/'bf16/'f16).
+  (def emb-cache-gather-ptx-for ((arch str) (dt sym)) -> str
+    (if (not (and (emb-cache-arch-ok-p arch) (emb-cache-dt-ok-p dt)))
+      (error "emb-cache-gather-ptx-for: invalid arch or dt")
+      (join-lines
+        (append
+          (list (ptx-version arch) (cat ".target " arch) ".address_size 64" ""
+                (cat ".visible .entry " (emb-cache-gather-name dt) "(")
+                "  .param .u64 p_cache," "  .param .u64 p_cache_len,"
+                "  .param .u64 p_slots," "  .param .u64 p_slots_len,"
+                "  .param .u64 p_dst," "  .param .u64 p_dst_len,"
+                "  .param .u32 p_M," "  .param .u32 p_cache_slots," "  .param .u32 p_D"
+                ") {"
+                "  .reg .pred %p_bad, %p_fast, %p_done;"
+                "  .reg .u32 %u0, %M, %cslots, %D, %r, %t, %slot, %col, %r0, %r1, %r2, %r3;"
+                "  .reg .u64 %cache, %slots, %dst, %len, %tmp64, %p_srow, %p_drow, %p_s, %p_d;")
+          (if (eq dt 'f32) nil (list "  .reg .u16 %h0;"))
+          (ptx-dim-guards)
+          (list "  ld.param.u64 %cache, [p_cache];"
+                "  ld.param.u64 %slots, [p_slots];"
+                "  ld.param.u64 %dst, [p_dst];"
+                "  ld.param.u64 %len, [p_cache_len]; mul.wide.u32 %tmp64, %cslots, %D;"
+                "  setp.lt.u64 %p_bad, %len, %tmp64; @%p_bad trap;"
+                "  ld.param.u64 %len, [p_slots_len]; cvt.u64.u32 %tmp64, %M;"
+                "  setp.lt.u64 %p_bad, %len, %tmp64; @%p_bad trap;"
+                "  ld.param.u64 %len, [p_dst_len]; mul.wide.u32 %tmp64, %M, %D;"
+                "  setp.lt.u64 %p_bad, %len, %tmp64; @%p_bad trap;")
+          (ptx-copy-body dt nil)))))
+
+  ;; Emits fused HBM cache evict-gather PTX targeting sm_80.
+  (def emb-cache-gather-ptx ((dt sym)) -> str (emb-cache-gather-ptx-for "sm_80" dt))
+
+  ;; Emits one scalar Adagrad element update on registers `(g, m, w)`.
+  (def- ptx-ada-elem ((g str) (m str) (w str)) -> (list str)
+    (list (cat "  fma.rn.f32 " m ", " g ", " g ", " m ";")
+          (cat "  sqrt.rn.f32 %dn, " m ";")
+          "  add.rn.f32 %dn, %dn, %eps;"
+          (cat "  div.rn.f32 %step, " g ", %dn;")
+          (cat "  mul.rn.f32 %step, %step, %lr;")
+          (cat "  sub.rn.f32 " w ", " w ", %step;")))
+
+  ;; Emits fused in-HBM sparse rowwise Adagrad update PTX (f32) marking touched slots dirty.
+  ;; Precondition: `slots[0..M)` MUST be unique (validate via `emb-cache-validate-unique-slots!`
+  ;; or aggregate duplicates via `emb-cache-dedup-grads` before launch).
+  (def emb-cache-adagrad-ptx-for ((arch str)) -> str
+    (if (not (emb-cache-arch-ok-p arch))
+      (error (cat "emb-cache-adagrad-ptx-for: bad arch " arch))
+      (join-lines
+        (append
+          (list (ptx-version arch) (cat ".target " arch) ".address_size 64" ""
+                (cat ".visible .entry " (emb-cache-adagrad-name) "(")
+                "  .param .u64 p_slots," "  .param .u64 p_slots_len,"
+                "  .param .u64 p_grads," "  .param .u64 p_grads_len,"
+                "  .param .u64 p_cache," "  .param .u64 p_cache_len,"
+                "  .param .u64 p_state," "  .param .u64 p_state_len,"
+                "  .param .u64 p_dirty," "  .param .u64 p_dirty_len,"
+                "  .param .u32 p_M," "  .param .u32 p_cache_slots," "  .param .u32 p_D,"
+                "  .param .u32 p_lr_bits," "  .param .u32 p_eps_bits"
+                ") {"
+                "  .reg .pred %p_bad, %p_fast, %p_done, %p_t0;"
+                "  .reg .u32 %u0, %u1, %M, %cslots, %D, %r, %t, %slot, %col;"
+                "  .reg .u64 %slots, %grads, %cache, %state, %dirty, %len, %tmp64;"
+                "  .reg .u64 %p_grow, %p_crow, %p_strow, %p_g, %p_c, %p_st;"
+                "  .reg .f32 %lr, %eps, %dn, %step;"
+                "  .reg .f32 %g0, %g1, %g2, %g3, %m0, %m1, %m2, %m3, %w0, %w1, %w2, %w3;")
+          (ptx-dim-guards)
+          (list "  ld.param.u64 %slots, [p_slots];"
+                "  ld.param.u64 %grads, [p_grads];"
+                "  ld.param.u64 %cache, [p_cache];"
+                "  ld.param.u64 %state, [p_state];"
+                "  ld.param.u64 %dirty, [p_dirty];"
+                "  ld.param.u32 %u0, [p_lr_bits]; mov.b32 %lr, %u0;"
+                "  ld.param.u32 %u1, [p_eps_bits]; mov.b32 %eps, %u1;"
+                "  setp.gt.u32 %p_bad, %M, %cslots; @%p_bad trap;"
+                "  setp.ltu.f32 %p_bad, %lr, 0f00000000; @%p_bad trap;"
+                "  setp.gtu.f32 %p_bad, %lr, 0f7f7fffff; @%p_bad trap;"
+                "  setp.leu.f32 %p_bad, %eps, 0f00000000; @%p_bad trap;"
+                "  setp.gtu.f32 %p_bad, %eps, 0f7f7fffff; @%p_bad trap;"
+                "  ld.param.u64 %len, [p_slots_len]; cvt.u64.u32 %tmp64, %M;"
+                "  setp.lt.u64 %p_bad, %len, %tmp64; @%p_bad trap;"
+                "  ld.param.u64 %len, [p_grads_len]; mul.wide.u32 %tmp64, %M, %D;"
+                "  setp.lt.u64 %p_bad, %len, %tmp64; @%p_bad trap;"
+                "  ld.param.u64 %len, [p_cache_len]; mul.wide.u32 %tmp64, %cslots, %D;"
+                "  setp.lt.u64 %p_bad, %len, %tmp64; @%p_bad trap;"
+                "  ld.param.u64 %len, [p_state_len]; mul.wide.u32 %tmp64, %cslots, %D;"
+                "  setp.lt.u64 %p_bad, %len, %tmp64; @%p_bad trap;"
+                "  ld.param.u64 %len, [p_dirty_len]; cvt.u64.u32 %tmp64, %cslots;"
+                "  setp.lt.u64 %p_bad, %len, %tmp64; @%p_bad trap;"
+                "  setp.eq.u64 %p_bad, %slots, 0; @%p_bad trap;"
+                "  setp.eq.u64 %p_bad, %grads, 0; @%p_bad trap;"
+                "  setp.eq.u64 %p_bad, %cache, 0; @%p_bad trap;"
+                "  setp.eq.u64 %p_bad, %state, 0; @%p_bad trap;"
+                "  setp.eq.u64 %p_bad, %dirty, 0; @%p_bad trap;"
+                "  and.b64 %tmp64, %slots, 3; setp.ne.u64 %p_bad, %tmp64, 0; @%p_bad trap;"
+                "  and.b64 %tmp64, %grads, 3; setp.ne.u64 %p_bad, %tmp64, 0; @%p_bad trap;"
+                "  and.b64 %tmp64, %cache, 3; setp.ne.u64 %p_bad, %tmp64, 0; @%p_bad trap;"
+                "  and.b64 %tmp64, %state, 3; setp.ne.u64 %p_bad, %tmp64, 0; @%p_bad trap;"
+                "  and.b64 %tmp64, %dirty, 3; setp.ne.u64 %p_bad, %tmp64, 0; @%p_bad trap;"
+                "  mov.u32 %r, %ctaid.x; mov.u32 %t, %tid.x;"
+                "  mul.wide.u32 %tmp64, %r, 4; add.u64 %p_g, %slots, %tmp64;"
+                "  ld.global.nc.u32 %slot, [%p_g];"
+                "  setp.ge.u32 %p_bad, %slot, %cslots; @%p_bad trap;"
+                "  setp.eq.u32 %p_t0, %t, 0; @!%p_t0 bra L_AFTER_DIRTY;"
+                "  mul.wide.u32 %tmp64, %slot, 4; add.u64 %p_g, %dirty, %tmp64;"
+                "  mov.u32 %u0, 1; st.global.u32 [%p_g], %u0;"
+                "L_AFTER_DIRTY:"
+                "  mul.wide.u32 %tmp64, %r, %D; shl.b64 %tmp64, %tmp64, 2; add.u64 %p_grow, %grads, %tmp64;"
+                "  mul.wide.u32 %tmp64, %slot, %D; shl.b64 %tmp64, %tmp64, 2;"
+                "  add.u64 %p_crow, %cache, %tmp64; add.u64 %p_strow, %state, %tmp64;"
+                "  and.b32 %u0, %D, 3; setp.eq.u32 %p_fast, %u0, 0;"
+                "  and.b64 %tmp64, %p_grow, 15; setp.eq.and.u64 %p_fast, %tmp64, 0, %p_fast;"
+                "  and.b64 %tmp64, %p_crow, 15; setp.eq.and.u64 %p_fast, %tmp64, 0, %p_fast;"
+                "  and.b64 %tmp64, %p_strow, 15; setp.eq.and.u64 %p_fast, %tmp64, 0, %p_fast;"
+                "  @!%p_fast bra L_SCALAR;"
+                "  mul.lo.u32 %col, %t, 4;"
+                "L_VEC:"
+                "  setp.ge.u32 %p_done, %col, %D; @%p_done bra L_EXIT;"
+                "  cvt.u64.u32 %tmp64, %col; shl.b64 %tmp64, %tmp64, 2;"
+                "  add.u64 %p_g, %p_grow, %tmp64; add.u64 %p_c, %p_crow, %tmp64; add.u64 %p_st, %p_strow, %tmp64;"
+                "  ld.global.nc.v4.f32 {%g0, %g1, %g2, %g3}, [%p_g];"
+                "  ld.global.v4.f32 {%m0, %m1, %m2, %m3}, [%p_st];"
+                "  ld.global.v4.f32 {%w0, %w1, %w2, %w3}, [%p_c];")
+          (ptx-ada-elem "%g0" "%m0" "%w0")
+          (ptx-ada-elem "%g1" "%m1" "%w1")
+          (ptx-ada-elem "%g2" "%m2" "%w2")
+          (ptx-ada-elem "%g3" "%m3" "%w3")
+          (list "  st.global.v4.f32 [%p_st], {%m0, %m1, %m2, %m3};"
+                "  st.global.v4.f32 [%p_c], {%w0, %w1, %w2, %w3};"
+                "  add.u32 %col, %col, 1024; bra L_VEC;"
+                "L_SCALAR:"
+                "  mov.u32 %col, %t;"
+                "L_SC_LOOP:"
+                "  setp.ge.u32 %p_done, %col, %D; @%p_done bra L_EXIT;"
+                "  cvt.u64.u32 %tmp64, %col; shl.b64 %tmp64, %tmp64, 2;"
+                "  add.u64 %p_g, %p_grow, %tmp64; add.u64 %p_c, %p_crow, %tmp64; add.u64 %p_st, %p_strow, %tmp64;"
+                "  ld.global.nc.f32 %g0, [%p_g];"
+                "  ld.global.f32 %m0, [%p_st];"
+                "  ld.global.f32 %w0, [%p_c];")
+          (ptx-ada-elem "%g0" "%m0" "%w0")
+          (list "  st.global.f32 [%p_st], %m0;"
+                "  st.global.f32 [%p_c], %w0;"
+                "  add.u32 %col, %col, 256; bra L_SC_LOOP;"
+                "L_EXIT:"
+                "  ret;"
+                "}")))))
+
+  ;; Emits fused in-HBM sparse rowwise Adagrad update PTX targeting sm_80.
+  (def emb-cache-adagrad-ptx () -> str (emb-cache-adagrad-ptx-for "sm_80"))
+
+  ;; Complete 7-kernel catalog (scatter/gather x {f32,bf16,f16} + adagrad f32) for `arch`.
+  (def emb-cache-all-kernels-for ((arch str)) -> (list EmbCacheKSpec)
+    (if (not (emb-cache-arch-ok-p arch))
+      (error (cat "emb-cache-all-kernels-for: bad arch " arch))
+      (list (make-embcachekspec (emb-cache-scatter-name 'f32) (emb-cache-scatter-ptx-for arch 'f32) 256)
+            (make-embcachekspec (emb-cache-scatter-name 'bf16) (emb-cache-scatter-ptx-for arch 'bf16) 256)
+            (make-embcachekspec (emb-cache-scatter-name 'f16) (emb-cache-scatter-ptx-for arch 'f16) 256)
+            (make-embcachekspec (emb-cache-gather-name 'f32) (emb-cache-gather-ptx-for arch 'f32) 256)
+            (make-embcachekspec (emb-cache-gather-name 'bf16) (emb-cache-gather-ptx-for arch 'bf16) 256)
+            (make-embcachekspec (emb-cache-gather-name 'f16) (emb-cache-gather-ptx-for arch 'f16) 256)
+            (make-embcachekspec (emb-cache-adagrad-name) (emb-cache-adagrad-ptx-for arch) 256))))
+
+  ;; ---------------------------------------------------------------------------
+  ;; 5. Host-GPU Fused Step Plan Builder (gather -> scatter -> tbe-fwd -> adagrad)
+  ;; ---------------------------------------------------------------------------
+
+  ;; Formats read tensor arg for PLAN_CREATE.
+  (def- rd ((dt sym) (r str)) -> str (cat "r:" (str dt) ":" r))
+
+  ;; Formats write tensor arg for PLAN_CREATE.
+  (def- wr ((dt sym) (r str)) -> str (cat "w:" (str dt) ":" r))
+
+  ;; Formats u32 scalar arg for PLAN_CREATE.
+  (def- u32a ((v i64)) -> str (cat "s:u32:" (str v)))
+
+  ;; Validates EmbCacheStepCfg bounds and dtype/dim compatibility.
+  (def- check-step-cfg! ((who str) (c EmbCacheStepCfg)) -> EmbCacheStepCfg
+    (match c
+      ((EmbCacheStepCfg dt m cs d nb nnz me mm mu _inc lr ep)
+       (if (and (or (eq dt 'f32) (eq dt 'bf16) (eq dt 'f16))
+                (or (eq m 'sum) (eq m 'mean))
+                (fx> cs 0) (fx<= cs 16777216) (fx> d 0) (fx<= d 65536)
+                (fx>= nb 0) (fx<= nb 16777216)
+                (fx>= nnz 0) (fx<= nnz 2147483647)
+                (fx>= me 0) (fx<= me 16777216)
+                (fx>= mm 0) (fx<= mm cs)
+                (fx>= mu 0) (fx<= mu cs)
+                (or (fx= nb 0) (fx= d 32) (fx= d 64) (fx= d 128))
+                (or (fx= mu 0)
+                    (and (eq dt 'f32)
+                         (or (and (fx>= lr 0) (fx<= lr 2139095039)) (fx= lr 2147483648))
+                         (fx>= ep 1) (fx<= ep 2139095039)))
+                (or (fx> me 0) (fx> mm 0) (fx> nb 0) (fx> mu 0)))
+         c
+         (error (cat who ": invalid EmbCacheStepCfg"))))))
+
+  ;; True when optimizer state (`opt_state`) movement is active for this step config.
+  (def- step-opt-active-p ((c EmbCacheStepCfg)) -> bool
+    (or (embcachestepcfg-include-opt c) (fx> (embcachestepcfg-m-update c) 0)))
+
+  ;; Ordered input reference keys required by `emb-cache-step-plan-build`.
+  (def emb-cache-step-input-keys ((c EmbCacheStepCfg)) -> (list str)
+    (let* ((_ok (check-step-cfg! "emb-cache-step-input-keys" c))
+           (opt-on (step-opt-active-p c))
+           (k0 (if opt-on (list "hbm_cache" "opt_state") (list "hbm_cache")))
+           (k1 (if (fx> (embcachestepcfg-m-evict c) 0) (append k0 (list "evict_slots")) k0))
+           (k2 (if (fx> (embcachestepcfg-m-miss c) 0)
+                 (append k1 (if opt-on
+                              (list "miss_rows" "miss_opt_rows" "miss_slots")
+                              (list "miss_rows" "miss_slots")))
+                 k1))
+           (k3 (if (fx> (embcachestepcfg-num-bags c) 0) (append k2 (list "slot_indices" "offsets")) k2)))
+      (if (fx> (embcachestepcfg-m-update c) 0)
+        (append k3 (list "update_slots" "update_grads" "dirty_flags"))
+        k3)))
+
+  ;; Kernel specs required by one `EmbCacheStepCfg` step targeting `arch`.
+  (def emb-cache-step-kernels-for ((arch str) (c EmbCacheStepCfg)) -> (list EmbCacheKSpec)
+    (let* ((_ok (check-step-cfg! "emb-cache-step-kernels-for" c))
+           (dt (embcachestepcfg-dt c)) (m (embcachestepcfg-mode c)) (d (embcachestepcfg-dim c))
+           (opt-on (step-opt-active-p c))
+           (me (embcachestepcfg-m-evict c)) (mm (embcachestepcfg-m-miss c))
+           (k0 (if (fx> me 0)
+                 (let ((g0 (list (make-embcachekspec (emb-cache-gather-name dt)
+                                                     (emb-cache-gather-ptx-for arch dt) 256))))
+                   (if (and opt-on (not (eq dt 'f32)))
+                     (append g0 (list (make-embcachekspec (emb-cache-gather-name 'f32)
+                                                          (emb-cache-gather-ptx-for arch 'f32) 256)))
+                     g0))
+                 nil))
+           (k1 (if (fx> mm 0)
+                 (let ((s0 (append k0 (list (make-embcachekspec (emb-cache-scatter-name dt)
+                                                                (emb-cache-scatter-ptx-for arch dt) 256)))))
+                   (if (and opt-on (not (eq dt 'f32)))
+                     (append s0 (list (make-embcachekspec (emb-cache-scatter-name 'f32)
+                                                          (emb-cache-scatter-ptx-for arch 'f32) 256)))
+                     s0))
+                 k0))
+           (k2 (if (fx> (embcachestepcfg-num-bags c) 0)
+                 (append k1 (list (make-embcachekspec (rse/rse-fwd-name dt m d)
+                                                      (rse/rse-fwd-ptx-for arch dt m d) 256)))
+                 k1)))
+      (if (fx> (embcachestepcfg-m-update c) 0)
+        (append k2 (list (make-embcachekspec (emb-cache-adagrad-name)
+                                             (emb-cache-adagrad-ptx-for arch) 256)))
+        k2)))
+
+  ;; Emits stage 1 (eviction gather of weights + optional opt_state) for `emb-cache-step-plan-build`.
+  (def- emit-step-evict ((p0 mr/Mpe) (dt sym) (cs i64) (d i64) (me i64) (opt-on bool)
+                         (rc str) (refs (map str str)) (kids (map str i64))) -> (list any)
+    (if (fx<= me 0)
+      (list p0 nil nil (map))
+      (let* ((re (mr/pe-ref-of "emb-cache-plan" refs "evict_slots"))
+             (pa (mr/pe-alloc p0 dt (fx* me d) nil))
+             (er (mr/pe-last-reg pa))
+             (pb (mr/pe-klaunch "emb-cache-plan" pa kids (emb-cache-gather-name dt)
+                                (emb-cache-row-grid me) 256
+                                (list (rd dt rc) (rd 'i32 re) (wr dt (mr/pe-rref er))
+                                      (u32a me) (u32a cs) (u32a d)))))
+        (if (not opt-on)
+          (list pb (list er) (list "evict_out") (put (map) "evict_out" er))
+          (let* ((ro (mr/pe-ref-of "emb-cache-plan" refs "opt_state"))
+                 (pc (mr/pe-alloc pb 'f32 (fx* me d) nil))
+                 (eor (mr/pe-last-reg pc))
+                 (pd (mr/pe-klaunch "emb-cache-plan" pc kids (emb-cache-gather-name 'f32)
+                                    (emb-cache-row-grid me) 256
+                                    (list (rd 'f32 ro) (rd 'i32 re) (wr 'f32 (mr/pe-rref eor))
+                                          (u32a me) (u32a cs) (u32a d)))))
+            (list pd (list er eor) (list "evict_out" "evict_opt_out")
+                  (put (put (map) "evict_out" er) "evict_opt_out" eor)))))))
+
+  ;; Emits stage 2 (miss scatter of weights + optional opt_state) for `emb-cache-step-plan-build`.
+  (def- emit-step-miss ((p1 mr/Mpe) (dt sym) (cs i64) (d i64) (mm i64) (opt-on bool)
+                        (rc str) (refs (map str str)) (kids (map str i64))) -> mr/Mpe
+    (if (fx<= mm 0) p1
+      (let* ((rms (mr/pe-ref-of "emb-cache-plan" refs "miss_slots"))
+             (p2 (mr/pe-klaunch "emb-cache-plan" p1 kids (emb-cache-scatter-name dt)
+                                (emb-cache-row-grid mm) 256
+                                (list (rd dt (mr/pe-ref-of "emb-cache-plan" refs "miss_rows"))
+                                      (rd 'i32 rms) (wr dt rc)
+                                      (u32a mm) (u32a cs) (u32a d)))))
+        (if (not opt-on) p2
+          (mr/pe-klaunch "emb-cache-plan" p2 kids (emb-cache-scatter-name 'f32)
+                         (emb-cache-row-grid mm) 256
+                         (list (rd 'f32 (mr/pe-ref-of "emb-cache-plan" refs "miss_opt_rows"))
+                               (rd 'i32 rms) (wr 'f32 (mr/pe-ref-of "emb-cache-plan" refs "opt_state"))
+                               (u32a mm) (u32a cs) (u32a d)))))))
+
+  ;; Pure PLAN_CREATE builder composing gather -> scatter -> tbe-fwd -> optional adagrad.
+  ;; When `include-opt` is true or `m-update > 0`, eviction gather and miss scatter also move
+  ;; `opt_state` (`evict_opt_out`, `miss_opt_rows`). In training loops, `adagrad_update` applies
+  ;; prior-step gradients (pipelined) or runs in a separate post-backward plan with unique `update_slots`.
+  (def emb-cache-step-plan-build ((c EmbCacheStepCfg) (refs (map str str))
+                                  (kids (map str i64))) -> EmbCachePlan
+    (let* ((_ok (check-step-cfg! "emb-cache-step-plan-build" c))
+           (dt (embcachestepcfg-dt c)) (m (embcachestepcfg-mode c))
+           (cs (embcachestepcfg-cache-slots c)) (d (embcachestepcfg-dim c))
+           (nb (embcachestepcfg-num-bags c)) (nnz (embcachestepcfg-nnz c))
+           (me (embcachestepcfg-m-evict c)) (mm (embcachestepcfg-m-miss c))
+           (mu (embcachestepcfg-m-update c)) (opt-on (step-opt-active-p c))
+           (rc (mr/pe-ref-of "emb-cache-plan" refs "hbm_cache"))
+           (s1 (emit-step-evict (mr/make-mpe nil 0) dt cs d me opt-on rc refs kids))
+           (p1 (at s1 0)) (oregs1 (at s1 1)) (onames1 (at s1 2)) (rmap1 (at s1 3))
+           (p2 (emit-step-miss p1 dt cs d mm opt-on rc refs kids))
+           (s3 (if (fx> nb 0)
+                 (let* ((pa (mr/pe-alloc p2 dt (fx* nb d) nil))
+                        (tr (mr/pe-last-reg pa))
+                        (pb (mr/pe-klaunch "emb-cache-plan" pa kids (rse/rse-fwd-name dt m d)
+                                           (rse/rse-fwd-grid dt d nb) 256
+                                           (list (rd dt rc)
+                                                 (rd 'i32 (mr/pe-ref-of "emb-cache-plan" refs "slot_indices"))
+                                                 (rd 'i32 (mr/pe-ref-of "emb-cache-plan" refs "offsets"))
+                                                 (wr dt (mr/pe-rref tr))
+                                                 (u32a nb) (u32a cs) (u32a nnz)))))
+                   (list pb (append oregs1 (list tr)) (append onames1 (list "tbe_out"))
+                         (put rmap1 "tbe_out" tr)))
+                 (list p2 oregs1 onames1 rmap1)))
+           (p3 (at s3 0)) (oregs3 (at s3 1)) (onames3 (at s3 2)) (rmap3 (at s3 3))
+           (p4 (if (fx> mu 0)
+                 (mr/pe-klaunch "emb-cache-plan" p3 kids (emb-cache-adagrad-name)
+                                (emb-cache-row-grid mu) 256
+                                (list (rd 'i32 (mr/pe-ref-of "emb-cache-plan" refs "update_slots"))
+                                      (rd 'f32 (mr/pe-ref-of "emb-cache-plan" refs "update_grads"))
+                                      (wr 'f32 rc)
+                                      (wr 'f32 (mr/pe-ref-of "emb-cache-plan" refs "opt_state"))
+                                      (wr 'i32 (mr/pe-ref-of "emb-cache-plan" refs "dirty_flags"))
+                                      (u32a mu) (u32a cs) (u32a d)
+                                      (u32a (embcachestepcfg-lr-bits c))
+                                      (u32a (embcachestepcfg-eps-bits c))))
+                 p3)))
+      (make-embcacheplan (reverse (mr/mpe-rev p4)) oregs3 onames3 rmap3))))

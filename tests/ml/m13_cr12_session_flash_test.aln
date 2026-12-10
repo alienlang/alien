@@ -1,0 +1,1364 @@
+;;; tests/ml/m13_cr12_session_flash_test.aln -- CR12-W1 SRAM-resident FlashAttention-2 + fused Session Ranker plans.
+;;;
+;;; Gate 1 (pure, no GPU):
+;;;   * ml.cuda_flash_attn_plan and ml.plan_pattern_fuse compile under --caps none and contain zero !dyn.
+;;;   * Fail-closed shape / dtype / mode / plan checks (S > 64, D % 32, f32 D % 64, f64, a 16-bit fused bias, missing
+;;;     kernels or inputs, malformed SDPA windows).
+;;;   * plan-fuse-sdpa-lines rewrites a real ml-plan-compile! SDPA window (BMM -> softmax chain -> BMM) into one
+;;;     FlashAttention-2 launch with every later register renumbered; the fused session plans write plan registers only.
+;;;   * Fail-closed launch guards, evaluated GPU-free on each kernel's own PTX: every attention / Session kernel traps
+;;;     before its first global access when any slice is one element short, blockDim differs, a grid does not match
+;;;     the kernel layout, more than 2^32 rows or a 32-bit-overflowing row block is launched; element-aligned bases,
+;;;     strides or column offsets take the scalar path (which has no vector access) instead of faulting.
+;;;   * ptxas -v: every certified kernel group (16-bit / f32 forward + backward, Session kernels) has 0 stack, 0 spill
+;;;     and 0 warnings on sm_80 / sm_86 / sm_89 / sm_90 / sm_100 / sm_120 ([SKIP] without ptxas or for an unknown arch).
+;;; Gate 2 (live CUDA; [SKIP] without a CUDA daemon unless ALIEN_ML_REQUIRE_CUDA=1):
+;;;   * FlashAttention-2 forward (O, L, pooled mean, value pushdown) and backward (dO tensor and pooled) against the
+;;;     FP64 reference for bf16 / f16 / strict f32 (rel_l2 < 1e-2 / 1e-3 / 1e-5), B = 512, S = 64, D = 256 plus odd
+;;;     S = 33 / 17 and D = 64 / 96 / 128 / 192, with 7.0 canaries past every output.
+;;;   * Session Ranker (B = 512, S = 64, V = 20000, D = 256, fu = 16, hid = 512) fused plans, inference and training
+;;;     (loss + every gradient) in bf16 / f16 / f32, against the existing f32 graph path; per-call PLAN_RUN
+;;;     (CUDA Graph) wall times are printed next to the PyTorch A100 references.
+;;;   * MTML f32 batched (stacked) vs unbatched (per-expert) graphs: parity and timing; zero leaked handles.
+;;; Gate 3 (ALIEN_CR12_SANITIZE=1, which runs Gate 1 + Gate 3 only): compute-sanitizer memcheck (0 errors) and
+;;;   racecheck (0 hazards) over every attention kernel mode and the fused session plans on small shapes.
+;;;
+;;; Run from the repo root: build/alien -O1 --lib-dir lib --file tests/ml/m13_cr12_session_flash_test.aln --run main.
+;;; ALIEN_ML_RT_BIN selects a prebuilt daemon (else rt-build-daemon builds one).
+
+(import ml.runtime :as rt)
+(import ml.tensor :as ten)
+(import ml.ops :as ops)
+(import ml.autograd :as ag)
+(import ml.exec_rt :as xr)
+(import ml.recsys :as rec)
+(import ml.bf16_lower :as bl)
+(import ml.math_pure :as mp)
+(import ml.cuda_flash_attn_plan :as fa)
+(import ml.plan_pattern_fuse :as pf)
+(import sh :as sh)
+(import str :as s)
+
+;; Fails the test with a descriptive message.
+(def- check ((label str) (pass bool)) -> bool
+  (if pass t (error (cat "m13_cr12_session_flash_test: " label))))
+
+;; Unwraps (ok . v) or raises with the error payload.
+(def- ok ((label str) (r any)) -> any
+  (if (and (pairp r) (eq (car r) 'ok)) (cdr r) (error (cat "m13_cr12_session_flash_test " label ": " (format-sexp r)))))
+
+;; Deterministic LCG step.
+(def- lcg ((x i64)) -> i64
+  (fxand (fx+ (fx* x 1103515245) 12345) 2147483647))
+
+;; Fills v[i..n) with values in (-scale, scale).
+(def- fill-vec! ((v !f32-vec) (i i64) (n i64) (seed i64) (scale f64)) -> !f32-vec
+  (if (fx>= i n) v
+    (let* ((nx (lcg seed)) (u (f64- (f64* 2.0 (f64/ (f64 nx) 2147483647.0)) 1.0)) ((v1 !f32-vec) (put v i (f64* scale u))))
+      (fill-vec! v1 (fx+ i 1) n nx scale))))
+
+;; n deterministic values in (-scale, scale).
+(def- gen-vec ((n i64) (seed i64) (scale f64)) -> f32-vec
+  (fill-vec! (f32-vec-make n 0.0) 0 n (lcg (fx+ seed 17)) scale))
+
+;; n item ids in [0, m).
+(def- ids ((x i64) (n i64) (m i64) (acc (list i64))) -> (list i64)
+  (if (fx<= n 0) acc (ids (lcg x) (fx- n 1) m (cons (fxmod (fxshr x 5) m) acc))))
+
+;; n binary labels.
+(def- labels ((x i64) (n i64) (acc (list f64))) -> (list f64)
+  (if (fx<= n 0) acc (labels (lcg x) (fx- n 1) (cons (if (fx= 0 (fxand (fxshr x 9) 1)) 0.0 1.0) acc))))
+
+;; Number of non-overlapping occurrences of needle in hay.
+(def- count-sub ((hay str) (needle str) (pos i64) (acc i64)) -> i64
+  (let ((i (string-find hay needle pos)))
+    (if (fx< i 0) acc (count-sub hay needle (fx+ i (len needle)) (fx+ acc 1)))))
+
+;; ---------------------------------------------------------------------------
+;; Gate 1: purity, fail-closed checks, plan rewrites, ptxas
+;; ---------------------------------------------------------------------------
+
+;; Source of the --caps none probe for both modules.
+(def- caps-probe-src () -> str
+  (cat "(import ml.cuda_flash_attn_plan :as fa)\n(import ml.plan_pattern_fuse :as pf)\n"
+       "(def main () -> str\n"
+       "  (let* ((a (fa/fa-ptx-module (list (fa/fa-fwd-ptx 'bf16 64 256 'ml nil) (fa/fa-bwd-ptx 'f32 33 64 'p t))))\n"
+       "         (c (pf/make-sesscfg 'f16 t 8 16 64 50 4 32)) (k (pf/session-flash-kernels c)))\n"
+       "    (if (and (fx> (len a) 1000) (fx> (length k) 5)) \"CR12_W1_CAPS_NONE_OK\" (error \"probe\"))))\n"))
+
+;; Source text without its comment lines.
+(def- code-of ((src str)) -> str
+  (string-join (code-lines (s/split-lines src) nil) "\n"))
+
+;; Tail of code-of.
+(def- code-lines ((ls (list str)) (acc (list str))) -> (list str)
+  (cond ((null ls) (reverse acc)) ((s/starts-with (s/trim (car ls)) ";") (code-lines (cdr ls) acc)) (t (code-lines (cdr ls) (cons (car ls) acc)))))
+
+;; --caps none build of both modules (and zero !dyn in their code).
+(def- caps-none! ((dir str)) -> bool (!io !fs !fs-ro !exec !try)
+  (check "0 !dyn in cuda_flash_attn_plan" (fx= 0 (count-sub (code-of (read-file "lib/ml/cuda_flash_attn_plan.aln")) "!dyn" 0 0)))
+  (check "0 !dyn in plan_pattern_fuse" (fx= 0 (count-sub (code-of (read-file "lib/ml/plan_pattern_fuse.aln")) "!dyn" 0 0)))
+  (if (not (sh/exec-p "build/alien"))
+    (progn (print "[SKIP] --caps none probe: build/alien not found") t)
+    (let* ((src (sh/path-join dir "caps_probe.aln"))
+           (_w (check "write caps probe" (sh/write-atomic src (caps-probe-src) 384)))
+           (r (sh/exec-cmd (list "build/alien" "-O1" "--caps" "none" "--lib-dir" "lib" "--file" src "--run" "main") "")))
+      (check (cat "--caps none probe: " (at r 1) (at r 2)) (and (fx= 0 (at r 0)) (s/contains (at r 1) "CR12_W1_CAPS_NONE_OK")))
+      (print "[PASS] Gate 1a: ml.cuda_flash_attn_plan & ml.plan_pattern_fuse pass --caps none (0 !dyn)")
+      t)))
+
+;; True when thunk raises.
+(def- raises-p ((f (fn () any))) -> bool !try
+  (eq (at (xa-try f) 0) 'err))
+
+;; Fail-closed rejection of unsupported shapes, dtypes, modes and plans.
+(def- fail-closed! () -> bool (!io !try)
+  (let ((c-bad (pf/make-sesscfg 'bf16 nil 8 65 256 10 4 8)) (c-ok (pf/make-sesscfg 'bf16 nil 8 16 64 10 4 8)))
+    (check "fc S=65" (raises-p (lambda () (fa/fa16-fwd-ptx 'bf16 65 256 'ol))))
+    (check "fc D=48" (raises-p (lambda () (fa/fa16-bwd-ptx 'f16 64 48 'g))))
+    (check "fc D=288" (raises-p (lambda () (fa/fa16-fwd-ptx 'f16 64 288 'o))))
+    (check "fc f32 D=96" (raises-p (lambda () (fa/fa32-fwd-ptx 64 96 'o nil))))
+    (check "fc f64" (raises-p (lambda () (fa/fa-fwd-ptx 'f64 64 64 'o nil))))
+    (check "fc S=0" (raises-p (lambda () (fa/fa32-bwd-ptx 0 64 'g nil))))
+    (check "fc 16-bit bias" (raises-p (lambda () (fa/fa-fwd-ptx 'bf16 64 64 'ml t))))
+    (check "fc bad fwd mode" (raises-p (lambda () (fa/fa16-fwd-ptx 'bf16 64 64 'q))))
+    (check "fc f32 'mh" (raises-p (lambda () (fa/fa32-fwd-ptx 64 64 'mh nil))))
+    (check "fc bad bwd mode" (raises-p (lambda () (fa/fa16-bwd-ptx 'bf16 64 64 'ol))))
+    (check "fc emb-ln D=33" (raises-p (lambda () (fa/emb-ln-fwd-ptx 'bf16 64 33 'dt t))))
+    (check "fc emb-ln bad outs" (raises-p (lambda () (fa/emb-ln-fwd-ptx 'bf16 64 64 'bogus t))))
+    (check "fc colsum i32" (raises-p (lambda () (fa/colsum-ptx 'i32))))
+    (check "fc pack-qkv bad dt"
+           (and (raises-p (lambda () (fa/pack-qkv-ptx 'f64 'bf16)))
+                (raises-p (lambda () (fa/pack-qkv-ptx 'f32 'i32)))))
+    (check "fc emb-ln f32 'dt" (and (raises-p (lambda () (fa/emb-ln-fwd-ptx 'f32 64 64 'dt t))) (raises-p (lambda () (fa/emb-ln-fwd-ptx 'f32 64 64 'both nil)))))
+    (check "fc session S=65" (not (pf/session-cfg-ok-p c-bad)))
+    (check "fc session S=65 kernels" (raises-p (lambda () (pf/session-flash-kernels c-bad))))
+    (check "fc session missing kernel" (raises-p (lambda () (pf/session-flash-plan-compile! c-ok (map) (map)))))
+    (check "fc session legacy prec" (not (pf/session-cfg-ok-p (pf/make-sesscfg 'bf16-legacy nil 8 16 64 10 4 8))))
+    (check "fc 32-bit index range"
+           (and (fa/fa-index-ok-p 32768 768 512) (not (fa/fa-index-ok-p 6000000 768 0))
+                (fa/fa-index-ok-p 99999 42950 10245) (not (fa/fa-index-ok-p 99999 42950 10246))
+                (not (fa/fa-index-ok-p 1073741824 1073741824 0))
+                (not (fa/fa-index-ok-p 2147483648 1073741824 0))
+                (not (fa/fa-index-ok-p 4294967296 0 0))))
+    (check "fc session index range"
+           (and (not (pf/session-cfg-ok-p (pf/make-sesscfg 'bf16 t 100000 64 256 10 4 8)))
+                (not (pf/session-cfg-ok-p (pf/make-sesscfg 'bf16 nil 72057594037927936 64 64 10 4 8)))
+                (not (pf/session-cfg-ok-p (pf/make-sesscfg 'bf16 nil 10000 16 64 10 500000 8)))
+                (not (pf/session-cfg-ok-p (pf/make-sesscfg 'bf16 t 10000 16 64 10 4 500000)))
+                (not (pf/session-cfg-ok-p (pf/make-sesscfg 'bf16 nil 8 16 64 10 100000 50000)))
+                (not (pf/session-cfg-ok-p (pf/make-sesscfg 'bf16 t 8388607 1 32 20000 16 512)))
+                (pf/session-cfg-ok-p (pf/make-sesscfg 'bf16 t 8386559 1 32 20000 16 512))
+                (not (pf/session-cfg-ok-p (pf/make-sesscfg 'bf16 t 1 1 32 1 4294967263 1)))))
+    (print "[PASS] Gate 1b: unsupported S / D / dtype / mode / bias / session plans rejected fail-closed")
+    t))
+
+;; The SDPA window of a real ml-plan-compile! session plan (B = 8, S = 64, D = 256, bf16): q / k / v projections,
+;; BMM scores, the scale + softmax kernels (ids 9 .. 13) and the probs @ v BMM, then the O projection.
+(def- sdpa-fixture () -> (list str)
+  (list "CAST bf16 p:11" "LT_GEMM bias p:9 r:0 p:10 512 256 256 0 1 bf16" "CAST bf16 p:13"
+        "LT_GEMM bias p:9 r:2 p:12 512 256 256 0 1 bf16" "CAST bf16 p:15" "LT_GEMM bias p:9 r:4 p:14 512 256 256 0 1 bf16"
+        "BMM r:1 r:3 8 64 64 256 0 1" "ALLOC f32 32768"
+        "KERNEL_LAUNCH 11 256 1 1 128 1 1 0 4 r:bf16:r:6 w:f32:r:7 s:i64:32768 s:f32:0x3d800000"
+        "ALLOC f32 512" "KERNEL_LAUNCH 12 512 1 1 32 1 1 0 5 r:f32:r:7 w:f32:r:9 s:i64:512 s:i64:64 s:i64:1"
+        "ALLOC f32 32768" "KERNEL_LAUNCH 10 256 1 1 128 1 1 0 7 r:f32:r:7 r:f32:r:9 w:f32:r:11 s:i64:32768 s:i32:64 s:i32:1 s:i32:0"
+        "ALLOC f32 512" "KERNEL_LAUNCH 13 512 1 1 32 1 1 0 5 r:f32:r:11 w:f32:r:13 s:i64:512 s:i64:64 s:i64:1"
+        "ALLOC bf16 32768" "KERNEL_LAUNCH 9 128 1 1 128 1 1 0 7 r:f32:r:11 r:f32:r:13 w:bf16:r:15 s:i64:32768 s:i32:64 s:i32:1 s:i32:0"
+        "BMM r:15 r:5 8 64 256 64 0 0" "CAST bf16 p:17" "LT_GEMM bias r:17 r:18 p:16 512 256 256 0 1 f32"))
+
+;; Certifies the fixture's softmax chain (ALLOC lines and launches of kernels 9 .. 13).
+(def- sdpa-cert ((line str)) -> bool
+  (or (s/starts-with line "ALLOC ")
+      (s/starts-with line "KERNEL_LAUNCH 9 ") (s/starts-with line "KERNEL_LAUNCH 10 ") (s/starts-with line "KERNEL_LAUNCH 11 ")
+      (s/starts-with line "KERNEL_LAUNCH 12 ") (s/starts-with line "KERNEL_LAUNCH 13 ")))
+
+;; plan-fuse-sdpa-lines on the fixture: 12 window lines -> 2, later registers renumbered, fail-closed variants.
+(def- sdpa-rewrite! () -> bool (!io !try)
+  (let* ((ls (sdpa-fixture))
+         (r (pf/plan-fuse-sdpa-lines ls (list 19) 'bf16 77 0.0625 (lambda ((l str)) -> bool (sdpa-cert l))))
+         (out (cdr r)) (nl (car out)))
+    (check (cat "sdpa rewrite: " (format-sexp r)) (eq (car r) 'ok))
+    (check "sdpa unchanged prefix" (equal (nth 5 nl) (nth 5 ls)))
+    (check "sdpa line count" (fx= (length nl) 10))
+    (check "sdpa alloc" (equal (nth 6 nl) "ALLOC bf16 131072 UNINIT"))
+    (check (cat "sdpa launch: " (nth 7 nl))
+           (equal (nth 7 nl) "KERNEL_LAUNCH 77 8 1 1 128 1 1 0 10 r:bf16:r:1 r:bf16:r:3 r:bf16:r:5 w:bf16:r:6 s:u32:0 s:u32:0 s:u32:0 s:u32:256 s:u32:256 s:f32:0x3D800000"))
+    (check (cat "sdpa renumber: " (nth 9 nl)) (equal (nth 9 nl) "LT_GEMM bias r:6 r:8 p:16 512 256 256 0 1 f32"))
+    (check "sdpa out regs" (equal (cdr out) (list 9)))
+    (check "sdpa uncertified" (eq (car (pf/plan-fuse-sdpa-lines ls (list 19) 'bf16 77 0.0625 (lambda ((l str)) -> bool nil))) 'none))
+    (check "sdpa escaping intermediate" (eq (car (pf/plan-fuse-sdpa-lines ls (list 7 19) 'bf16 77 0.0625 (lambda ((l str)) -> bool (sdpa-cert l)))) 'none))
+    (check "sdpa renumber kernel arg" (equal (pf/plan-renumber-ref "w:f32:r:12" (lambda ((x i64)) -> i64 (fx+ x 5))) "w:f32:r:17"))
+    (check "sdpa renumber plain" (equal (pf/plan-renumber-ref "r:3" (lambda ((x i64)) -> i64 (fx* x 2))) "r:6"))
+    (check "sdpa keep handle" (equal (pf/plan-renumber-ref "r:f32:h:12" (lambda ((x i64)) -> i64 0)) "r:f32:h:12"))
+    (check "sdpa renumber read arg" (equal (pf/plan-renumber-ref "r:f32:r:12" (lambda ((x i64)) -> i64 (fx- x 4))) "r:f32:r:8"))
+    (check "sdpa renumber bf16 read arg" (equal (pf/plan-renumber-ref "r:bf16:r:7" (lambda ((x i64)) -> i64 (fx+ x 1))) "r:bf16:r:8"))
+    (sdpa-post-launch!)
+    (sdpa-fail-closed! ls)
+    (print "[PASS] Gate 1c: plan-fuse-sdpa-lines fuses a real BMM -> softmax -> BMM window (renumbered, fail-closed)")
+    t))
+
+;; A post-window KERNEL_LAUNCH reading an earlier register (kept) and a shifted register (renumbered) through
+;; "r:<dt>:r:<n>" arguments.
+(def- sdpa-post-launch! () -> bool (!io !try)
+  (let* ((ls (append (sdpa-fixture) (list "ALLOC f32 512" "KERNEL_LAUNCH 20 2 1 1 256 1 1 0 3 r:f32:r:3 r:f32:r:19 w:f32:r:20")))
+         (r (pf/plan-fuse-sdpa-lines ls (list 21) 'bf16 77 0.0625 (lambda ((l str)) -> bool (sdpa-cert l))))
+         (nl (car (cdr r))))
+    (check (cat "sdpa post-window rewrite: " (format-sexp r)) (eq (car r) 'ok))
+    (check "sdpa post-window line count" (fx= (length nl) 12))
+    (check (cat "sdpa post-window launch: " (nth 11 nl)) (equal (nth 11 nl) "KERNEL_LAUNCH 20 2 1 1 256 1 1 0 3 r:f32:r:3 r:f32:r:9 w:f32:r:10"))
+    (check "sdpa post-window out regs" (equal (cdr (cdr r)) (list 11)))
+    t))
+
+;; ls with line k replaced by line.
+(def- with-line ((ls (list str)) (k i64) (line str)) -> (list str)
+  (cond ((null ls) nil) ((fx= k 0) (cons line (cdr ls))) (t (cons (car ls) (with-line (cdr ls) (fx- k 1) line)))))
+
+;; The fixture with head / tail BMM shape (B, S, D).
+(def- sdpa-shaped ((ls (list str)) (b i64) (sl i64) (d i64)) -> (list str)
+  (with-line (with-line ls 6 (cat "BMM r:1 r:3 " (str b) " " (str sl) " " (str sl) " " (str d) " 0 1"))
+             17 (cat "BMM r:15 r:5 " (str b) " " (str sl) " " (str d) " " (str sl) " 0 0")))
+
+;; True when the rewrite of ls (dtype dt, kernel kid) fails closed.
+(def- sdpa-none-p ((ls (list str)) (dt sym) (kid i64)) -> bool
+  (eq (car (pf/plan-fuse-sdpa-lines ls (list 19) dt kid 0.0625 (lambda ((l str)) -> bool (sdpa-cert l)))) 'none))
+
+;; Shape, kernel id and external-write guards of plan-fuse-sdpa-lines.
+(def- sdpa-fail-closed! ((ls (list str))) -> bool (!io !try)
+  (check "sdpa reshaped fixture still fuses" (not (sdpa-none-p (sdpa-shaped ls 8 64 256) 'bf16 77)))
+  (check "sdpa S=65" (sdpa-none-p (sdpa-shaped ls 8 65 256) 'bf16 77))
+  (check "sdpa D=48" (sdpa-none-p (sdpa-shaped ls 8 64 48) 'bf16 77))
+  (check "sdpa f32 D=96" (sdpa-none-p (sdpa-shaped ls 8 64 96) 'f32 77))
+  (check "sdpa f64" (sdpa-none-p ls 'f64 77))
+  (check "sdpa B=0" (sdpa-none-p (sdpa-shaped ls 0 64 256) 'bf16 77))
+  (check "sdpa 32-bit index range" (sdpa-none-p (sdpa-shaped ls 300000 64 256) 'bf16 77))
+  (check "sdpa kid=0" (sdpa-none-p ls 'bf16 0))
+  (check "sdpa kid<0" (sdpa-none-p ls 'bf16 -3))
+  (check "sdpa bad scale"
+         (and (eq (car (pf/plan-fuse-sdpa-lines ls (list 19) 'bf16 77 0.0 (lambda ((l str)) -> bool (sdpa-cert l)))) 'none)
+              (eq (car (pf/plan-fuse-sdpa-lines ls (list 19) 'bf16 77 -0.0625 (lambda ((l str)) -> bool (sdpa-cert l)))) 'none)
+              (eq (car (pf/plan-fuse-sdpa-lines ls (list 19) 'bf16 77 1.0e-50 (lambda ((l str)) -> bool (sdpa-cert l)))) 'none)
+              (eq (car (pf/plan-fuse-sdpa-lines ls (list 19) 'bf16 77 (f64/ 0.0 0.0) (lambda ((l str)) -> bool (sdpa-cert l)))) 'none)
+              (eq (car (pf/plan-fuse-sdpa-lines ls (list 19) 'bf16 77 (f64/ 1.0 0.0) (lambda ((l str)) -> bool (sdpa-cert l)))) 'none)))
+  (check "sdpa huge reg no wrap"
+         (equal (pf/plan-renumber-ref "r:99999999999999999999" (lambda ((x i64)) -> i64 (fx+ x 1)))
+                "r:99999999999999999999"))
+  (check "sdpa handle write"
+         (sdpa-none-p (with-line ls 10 "KERNEL_LAUNCH 12 512 1 1 32 1 1 0 6 r:f32:r:7 w:f32:r:9 w:f32:h:44 s:i64:512 s:i64:64 s:i64:1") 'bf16 77))
+  (check "sdpa parameter write"
+         (sdpa-none-p (with-line ls 14 "KERNEL_LAUNCH 13 512 1 1 32 1 1 0 6 r:f32:r:11 w:f32:r:13 w:bf16:p:3 s:i64:512 s:i64:64 s:i64:1") 'bf16 77))
+  t)
+
+;; Name -> fake kernel id map of a kernel list.
+(def- fake-kids ((ks (list pf/KSpec)) (i i64) (acc (map str i64))) -> (map str i64)
+  (if (null ks) acc (fake-kids (cdr ks) (fx+ i 1) (put acc (pf/kspec-name (car ks)) i))))
+
+;; Key -> fake handle ref map.
+(def- fake-refs ((ks (list str)) (i i64) (acc (map str str))) -> (map str str)
+  (if (null ks) acc (fake-refs (cdr ks) (fx+ i 1) (put acc (car ks) (cat "h:" (str (fx+ 100 i)))))))
+
+;; True when every written kernel argument of every line is a plan register (CUDA Graph capturable).
+(def- writes-regs-p ((ls (list str))) -> bool
+  (cond ((null ls) t)
+        ((and (s/contains (car ls) ":h:") (writes-handle-p (s/split-ws (car ls)))) nil)
+        (t (writes-regs-p (cdr ls)))))
+
+;; True when a token list holds a "w:<dt>:h:" argument.
+(def- writes-handle-p ((ts (list str))) -> bool
+  (cond ((null ts) nil) ((and (s/starts-with (car ts) "w:") (s/contains (car ts) ":h:")) t) (t (writes-handle-p (cdr ts)))))
+
+;; True when every KERNEL_LAUNCH line keeps gridDim.y <= 65535 (CUDA hardware ceiling).
+(def- grid-y-ok-p ((ls (list str))) -> bool
+  (cond ((null ls) t)
+        ((not (s/starts-with (car ls) "KERNEL_LAUNCH ")) (grid-y-ok-p (cdr ls)))
+        (t (let* ((ts (s/split-ws (car ls))) (gy (s/parse-int-strict (at ts 3))))
+             (and (not (null gy)) (fx>= gy 1) (fx<= gy 65535) (grid-y-ok-p (cdr ls)))))))
+
+;; Structure of the fused session plans (kernel sets, outputs, register-only writes, PTX hygiene, gridDim.y bounds).
+(def- plan-structure! () -> bool (!io !try)
+  (check "session-dt" (and (eq (pf/session-dt 'bf16-pure) 'bf16) (eq (pf/session-dt 'f16) 'f16) (eq (pf/session-dt 'f32) 'f32)))
+  (plan-structure-one! (pf/make-sesscfg 'bf16 nil 512 64 256 20000 16 512) 3 1)
+  (plan-structure-one! (pf/make-sesscfg 'f16 t 512 64 256 20000 16 512) 11 13)
+  (plan-structure-one! (pf/make-sesscfg 'f32 t 512 64 256 20000 16 512) 10 13)
+  (let* ((c-big (pf/make-sesscfg 'bf16 t 70000 64 32 100 4 16))
+         (ks (pf/session-flash-kernels c-big))
+         (p (pf/session-flash-plan-compile! c-big (fake-kids ks 1 (map)) (fake-refs (pf/session-input-keys c-big) 0 (map)))))
+    (check "colsum-tree gridDim.y <= 65535 on 4.48M rows" (grid-y-ok-p (pf/sessplan-lines p))))
+  (let ((f32-ml (fa/fa-ptx-module (list (fa/fa32-fwd-ptx 64 256 'ml t))))
+        (f32-mx (fa/fa-ptx-module (list (fa/fa32-fwd-ptx 33 64 'mx t))))
+        (div-ptx (fa/fa-ptx-module (list (fa/pack-qkv-ptx 'f32 'bf16) (fa/res-mean-concat-ptx 'bf16 1 t)
+                                         (fa/bce-ptx) (fa/head-bwd-ptx) (fa/pool-bwd-ptx))))
+        (cs-ptx (fa/fa-ptx-module (list (fa/colsum-ptx 'f32)))))
+    (check "f32-pool ml uses un-clobbered %p14" (and (s/contains f32-ml "setp.lt.u32 %p14, %r0, 64;")
+                                                     (s/contains f32-ml "@%p14 st.global.f32 [%rd60+0], %f20;")
+                                                     (not (s/contains f32-ml "setp.lt.u32 %p8, %r0, 64;"))))
+    (check "f32-pool mx uses un-clobbered %p14" (and (s/contains f32-mx "setp.lt.u32 %p14, %r0, 64;")
+                                                     (s/contains f32-mx "@%p14 st.global.f32 [%rd60+0], %f20;")))
+    (check "zero divergent bra.uni in elementwise/bce/res kernels" (fx= 0 (count-sub div-ptx "bra.uni" 0 0)))
+    (check "colsum-ptx uses divergent bra for Lc_end" (and (s/contains cs-ptx "@%p1 bra Lc_end;")
+                                                           (not (s/contains cs-ptx "@%p1 bra.uni Lc_end;")))))
+  (print "[PASS] Gate 1d: fused Session plans (infer / train, bf16 / f16 / f32) write plan registers only")
+  t)
+
+;; One plan structure case: kernel count and output count.
+(def- plan-structure-one! ((c pf/SessCfg) (nk i64) (nout i64)) -> bool (!io !try)
+  (let* ((ks (pf/session-flash-kernels c))
+         (p (pf/session-flash-plan-compile! c (fake-kids ks 1 (map)) (fake-refs (pf/session-input-keys c) 0 (map)))))
+    (check (cat "kernel count " (str (length ks))) (fx= (length ks) nk))
+    (check "output count" (and (fx= (length (pf/sessplan-out-regs p)) nout) (fx= (length (pf/sessplan-out-names p)) nout)))
+    (check "register-only writes" (writes-regs-p (pf/sessplan-lines p)))
+    t))
+
+;; Finds ptxas in PATH or the standard CUDA toolkit directories.
+(def- find-ptxas () -> (? str) (!fs-ro !exec)
+  (let ((p (sh/which "ptxas")))
+    (cond ((not (null p)) p)
+          ((sh/exec-p "/usr/local/cuda-12.8/bin/ptxas") "/usr/local/cuda-12.8/bin/ptxas")
+          ((sh/exec-p "/usr/local/cuda/bin/ptxas") "/usr/local/cuda/bin/ptxas")
+          (t nil))))
+
+;; Certifies one PTX module of n entries on arch: every entry 0 stack / 0 spill, no warnings.
+(def- ptxas-arch! ((ptxas str) (ptx str) (dir str) (arch str) (n i64) (what str)) -> bool (!io !exec)
+  (let* ((r (sh/exec-cmd (list ptxas (cat "--gpu-name=" arch) "-v" ptx "-o" (sh/path-join dir (cat arch ".cubin"))) ""))
+         (txt (cat (at r 1) (at r 2)))
+         (zeros (count-sub txt "0 bytes stack frame, 0 bytes spill stores, 0 bytes spill loads" 0 0)))
+    (cond
+      ((and (not (fx= 0 (at r 0))) (s/contains txt "is not defined for option 'gpu-name'"))
+       (print (cat "[SKIP] ptxas " arch " " what ": target not supported")))
+      (t (check (cat "ptxas " what " " arch ": " txt) (fx= 0 (at r 0)))
+         (check (cat "ptxas warning " what " " arch ": " txt) (not (s/contains txt "arning")))
+         (check (cat "ptxas stack/spill " what " " arch ": " (str zeros) "/" (str n)) (fx= zeros n))))
+    t))
+
+;; Every attention / session kernel variant, grouped into PTX modules: (label . entries).
+(def- cert-groups () -> (list any)
+  (list (cons "fa16-fwd" (append (fwd16-variants 'bf16) (fwd16-variants 'f16)
+                                 (list (fa/fa16-fwd-ptx 'bf16 33 64 'ol) (fa/fa16-fwd-ptx 'f16 17 96 'mxh) (fa/fa16-fwd-ptx 'bf16 64 128 'mx)
+                                       (fa/fa16-fwd-ptx 'bf16 64 128 'o) (fa/fa16-fwd-ptx 'f16 64 128 'o))))
+        (cons "fa16-bwd" (list (fa/fa16-bwd-ptx 'bf16 64 256 'g) (fa/fa16-bwd-ptx 'bf16 64 256 'p) (fa/fa16-bwd-ptx 'f16 64 256 'g)
+                               (fa/fa16-bwd-ptx 'f16 64 256 'p) (fa/fa16-bwd-ptx 'bf16 33 64 'g) (fa/fa16-bwd-ptx 'f16 17 96 'p)
+                               (fa/fa16-bwd-ptx 'bf16 17 128 'g) (fa/fa16-bwd-ptx 'f16 24 128 'g) (fa/fa16-bwd-ptx 'bf16 33 128 'p)
+                               (fa/fa16-bwd-ptx 'f16 49 224 'p) (fa/fa16-bwd-ptx 'bf16 64 64 'p)))
+        (cons "fa32-fwd" (list (fa/fa32-fwd-ptx 64 256 'o nil) (fa/fa32-fwd-ptx 64 256 'ol t) (fa/fa32-fwd-ptx 64 256 'm nil)
+                               (fa/fa32-fwd-ptx 64 256 'ml t) (fa/fa32-fwd-ptx 64 256 'mx t) (fa/fa32-fwd-ptx 49 256 'o nil)
+                               (fa/fa32-fwd-ptx 49 192 'ol t) (fa/fa32-fwd-ptx 63 192 'ol t)
+                               (fa/fa32-fwd-ptx 49 128 'mx t) (fa/fa32-fwd-ptx 63 256 'ml t) (fa/fa32-fwd-ptx 33 128 'ol nil)
+                               (fa/fa32-fwd-ptx 17 192 'm t)))
+        (cons "fa32-bwd" (list (fa/fa32-bwd-ptx 64 256 'g nil) (fa/fa32-bwd-ptx 64 256 'p t) (fa/fa32-bwd-ptx 63 256 'g t)
+                               (fa/fa32-bwd-ptx 49 256 'g nil) (fa/fa32-bwd-ptx 49 256 'p t) (fa/fa32-bwd-ptx 49 64 'g nil)
+                               (fa/fa32-bwd-ptx 48 256 'g nil) (fa/fa32-bwd-ptx 48 64 'p t) (fa/fa32-bwd-ptx 35 192 'p t)
+                               (fa/fa32-bwd-ptx 33 64 'p t) (fa/fa32-bwd-ptx 33 256 'g nil) (fa/fa32-bwd-ptx 33 128 'g t)
+                               (fa/fa32-bwd-ptx 32 256 'g t) (fa/fa32-bwd-ptx 17 192 'p nil) (fa/fa32-bwd-ptx 16 128 'p t)
+                               (fa/fa32-bwd-ptx 1 64 'g t) (fa/fa32-bwd-ptx 1 64 'p t) (fa/fa32-bwd-ptx 16 64 'g t)
+                               (fa/fa32-bwd-ptx 16 64 'p t) (fa/fa32-bwd-ptx 32 64 'g t) (fa/fa32-bwd-ptx 32 128 'p nil)))
+        (cons "session" (list (fa/emb-ln-fwd-ptx 'bf16 64 256 'dt t) (fa/emb-ln-fwd-ptx 'f16 64 256 'both t) (fa/emb-ln-fwd-ptx 'f32 64 256 'f32 t)
+                              (fa/ln-bwd-emb-ptx 64 256 t) (fa/ln-bwd-emb-ptx 33 96 nil) (fa/colsum-ptx 'f32) (fa/colsum-ptx 'bf16)
+                              (fa/colsum-ptx 'f16) (fa/pack-qkv-ptx 'f32 'bf16) (fa/pack-qkv-ptx 'f32 'f32) (fa/res-mean-concat-ptx 'bf16 1 t)
+                              (fa/res-mean-concat-ptx 'f32 64 t) (fa/res-mean-concat-ptx 'f16 4 nil) (fa/bce-ptx) (fa/head-bwd-ptx) (fa/pool-bwd-ptx)))))
+
+;; The 16-bit forward modes at S = 64, D = 256.
+(def- fwd16-variants ((dt sym)) -> (list (list str))
+  (list (fa/fa16-fwd-ptx dt 64 256 'o) (fa/fa16-fwd-ptx dt 64 256 'ol) (fa/fa16-fwd-ptx dt 64 256 'm) (fa/fa16-fwd-ptx dt 64 256 'ml)
+        (fa/fa16-fwd-ptx dt 64 256 'mh) (fa/fa16-fwd-ptx dt 64 256 'mxh)))
+
+;; Writes and certifies every group on sm_80 / sm_86 / sm_89 / sm_90 / sm_100 / sm_120.
+(def- cert-all! ((ptxas str) (dir str) (gs (list any)) (n i64)) -> i64 (!io !fs !exec !try)
+  (if (null gs) n
+    (let* ((lbl (car (car gs))) (es (cdr (car gs))) (p (sh/path-join dir (cat lbl ".ptx")))
+           (_w (check (cat "write " lbl) (sh/write-atomic p (fa/fa-ptx-module es) 420))))
+      (ptxas-arch! ptxas p dir "sm_80" (length es) lbl) (ptxas-arch! ptxas p dir "sm_86" (length es) lbl)
+      (ptxas-arch! ptxas p dir "sm_89" (length es) lbl) (ptxas-arch! ptxas p dir "sm_90" (length es) lbl)
+      (ptxas-arch! ptxas p dir "sm_100" (length es) lbl) (ptxas-arch! ptxas p dir "sm_120" (length es) lbl)
+      (cert-all! ptxas dir (cdr gs) (fx+ n (length es))))))
+
+;; ---------------------------------------------------------------------------
+;; Gate 1f: fail-closed launch guards, evaluated GPU-free
+;; ---------------------------------------------------------------------------
+
+;; Lines of kernel entry e, one PTX line each.
+(def- klines ((e (list str))) -> (list str)
+  (s/split-lines (string-join e "\n")))
+
+;; Value of operand x in guard state m: a register or special register (unset reads 0) or a decimal immediate.
+(def- gval ((m (map str i64)) (x str)) -> i64
+  (if (fx= (byte x 0) 37) (get-or m x 0) (s/parse-int-strict x)))
+
+;; 1 when b holds, else 0.
+(def- b01 ((b bool)) -> i64
+  (if b 1 0))
+
+;; Guard state m after the instruction op with operands a (destination first), params read from env by name.
+(def- gstep ((m (map str i64)) (env (map str i64)) (op str) (a (list str))) -> (map str i64)
+  (let* ((d (car a))
+         (x1
+           (cond
+             ((null (cdr a)) 0)
+             ((s/starts-with (nth 1 a) "[") 0)
+             (t (gval m (nth 1 a)))))
+         (x2 (if (fx< (length a) 3) 0 (gval m (nth 2 a)))))
+    (cond
+      ((or (equal op "ld.param.u64") (equal op "ld.param.u32"))
+       (let ((p (sub (nth 1 a) 1 (fx- (len (nth 1 a)) 1))))
+         (check (cat "guard param " p " supplied") (has env p))
+         (put m d (get env p))))
+      ((or (equal op "ld.param.f32") (equal op "cvta.to.global.u64")) m)
+      ((or (equal op "mov.u32") (equal op "mov.u64") (equal op "cvt.u64.u32")) (put m d x1))
+      ((or (equal op "mul.wide.u32") (equal op "mul.lo.u64")) (put m d (fx* x1 x2)))
+      ((equal op "add.u64") (put m d (fx+ x1 x2)))
+      ((or (equal op "sub.u64") (equal op "sub.u32")) (put m d (fx- x1 x2)))
+      ((equal op "max.u32") (put m d (if (fx> x1 x2) x1 x2)))
+      ((equal op "selp.b64") (put m d (if (fx= 1 (gval m (nth 3 a))) x1 x2)))
+      ((or (equal op "setp.ne.u32") (equal op "setp.ne.u64")) (put m d (b01 (not (fx= x1 x2)))))
+      ((or (equal op "setp.eq.u32") (equal op "setp.eq.u64")) (put m d (b01 (fx= x1 x2))))
+      ((equal op "setp.lt.u64") (put m d (b01 (fx< x1 x2))))
+      ((equal op "setp.gt.u64") (put m d (b01 (fx> x1 x2))))
+      ((or (equal op "or.pred") (equal op "or.b64") (equal op "or.b32")) (put m d (fxor x1 x2)))
+      ((or (equal op "and.pred") (equal op "and.b64") (equal op "and.b32")) (put m d (fxand x1 x2)))
+      (t (error (cat "m13_cr12_session_flash_test: guard instruction outside the evaluated subset: " op))))))
+
+;; Runs a kernel's launch guard (parameter loads, checks, trap, then the %p127 lines up to the scalar-path branch)
+;; under env: 'trap when it traps, else 'vec / 'scalar by %p127, or 'ok for a kernel without a scalar path.
+(def- guard-eval ((ls (list str)) (env (map str i64)) (m (map str i64)) (on bool)) -> sym
+  (if (null ls) (error "m13_cr12_session_flash_test: kernel without a launch guard")
+    (let ((l (car ls)))
+      (cond
+        ((not on) (guard-eval (cdr ls) env m (equal l "{")))
+        ((s/starts-with l "  .") (guard-eval (cdr ls) env m t))
+        ((equal l "  @%p125 trap;")
+         (cond ((fx= 1 (get-or m "%p125" 0)) 'trap)
+               ((and (not (null (cdr ls))) (equal (cadr ls) "  mov.u64 %rd75, 0;")) (guard-eval (cdr ls) env m t))
+               (t 'ok)))
+        ((or (equal l "  @!%p127 bra.uni Lfa_scalar;") (equal l "  mov.u32 %r0, %tid.x;"))
+         (if (fx= 1 (get-or m "%p127" 0)) 'vec 'scalar))
+        (t (let* ((tl (s/trim l)) (body (sub tl 0 (fx- (len tl) 1))) (sp (s/index-of body " ")))
+             (guard-eval (cdr ls) env (gstep m env (sub body 0 sp) (s/split-str (sub body (fx+ sp 1) (len body)) ", ")) t)))))))
+
+;; Parameter names of kernel lines ls by kind: (slices . u32s), header order.
+(def- kparams ((ls (list str))) -> (pair (list str) (list str))
+  (let* ((hdr (string-join (take-until-brace ls nil) " ")) (ps (cdr (s/split-str hdr ".param ."))))
+    (kparams-loop ps nil nil)))
+
+;; Header lines of ls before the "{" line.
+(def- take-until-brace ((ls (list str)) (acc (list str))) -> (list str)
+  (if (or (null ls) (equal (car ls) "{")) (reverse acc) (take-until-brace (cdr ls) (cons (car ls) acc))))
+
+;; Splits ".param ." pieces ("u64 p_q, ") into slice and u32 names.
+(def- kparams-loop ((ps (list str)) (sl (list str)) (us (list str))) -> (pair (list str) (list str))
+  (if (null ps) (cons (reverse sl) (reverse us))
+    (let* ((p (car ps)) (ty (sub p 0 3)) (a (fx+ (s/index-of p "p_") 2))
+           (e (let ((c (string-find p "," a)) (r (string-find p ")" a)))
+                (cond ((fx< c 0) (if (fx< r 0) (len (s/trim-right p)) r)) ((fx< r 0) c) ((fx< c r) c) (t r))))
+           (nm (sub p a e)))
+      (cond ((and (equal ty "u64") (not (s/ends-with nm "_len"))) (kparams-loop (cdr ps) (cons nm sl) us))
+            ((equal ty "u32") (kparams-loop (cdr ps) sl (cons nm us)))
+            (t (kparams-loop (cdr ps) sl us))))))
+
+;; Launch env of a guard run: special registers (block, grid), slice bases (16-byte aligned plus bump) and lengths
+;; (need minus short), u32 values.
+(def- genv ((sl (list str)) (needs (map str i64)) (us (map str i64)) (bump (map str i64)) (short (map str i64))
+            (ntid i64) (gx i64) (gy i64) (gz i64)) -> (pair (map str i64) (map str i64))
+  (cons (genv-slices sl needs bump short 1 us)
+        (put (put (put (put (map) "%ntid.x" ntid) "%nctaid.x" gx) "%nctaid.y" gy) "%nctaid.z" gz)))
+
+;; Adds p_<slice> / p_<slice>_len entries to env.
+(def- genv-slices ((sl (list str)) (needs (map str i64)) (bump (map str i64)) (short (map str i64)) (i i64)
+                   (env (map str i64))) -> (map str i64)
+  (if (null sl) env
+    (let ((n (car sl)))
+      (check (cat "guard spec covers slice " n) (has needs n))
+      (genv-slices (cdr sl) needs bump short (fx+ i 1)
+                   (put (put env (cat "p_" n) (fx+ (fx* i 65536) (get-or bump n 0)))
+                        (cat "p_" n "_len") (fx- (get needs n) (get-or short n 0)))))))
+
+;; Prefixes every key of u32 value map us with "p_".
+(def- pfx-keys ((ks (list str)) (us (map str i64)) (acc (map str i64))) -> (map str i64)
+  (if (null ks) acc (pfx-keys (cdr ks) us (put acc (cat "p_" (car ks)) (get-or us (car ks) 0)))))
+
+;; One guard run of kernel ls (slices sl, u32 names un) under the case; returns the guard verdict.
+(def- grun ((ls (list str)) (sl (list str)) (un (list str)) (needs (map str i64)) (us (map str i64)) (bump (map str i64))
+            (short (map str i64)) (ntid i64) (gx i64) (gy i64) (gz i64)) -> sym
+  (let ((e (genv sl needs us bump short ntid gx gy gz)))
+    (guard-eval ls (merge-maps (car e) (pfx-keys un us (map))) (cdr e) nil)))
+
+;; Map a with every entry of b added.
+(def- merge-maps ((a (map str i64)) (b (map str i64))) -> (map str i64)
+  (merge-loop (map-keys b) b a))
+
+;; Copies keys ks of b into a.
+(def- merge-loop ((ks (list any)) (b (map str i64)) (a (map str i64))) -> (map str i64)
+  (if (null ks) a (merge-loop (cdr ks) b (put a (car ks) (get b (car ks))))))
+
+;; Map of the alist kvs.
+(def- amap ((kvs (list any))) -> (map str i64)
+  (if (null kvs) (map) (put (amap (cdr kvs)) (car (car kvs)) (cdr (car kvs)))))
+
+;; FlashAttention u32 argument values (strides / offsets, multiples of 8 elements) for head dim d.
+(def- fa-u32s ((d i64)) -> (map str i64)
+  (amap (list (cons "ld" (fx+ (fx* 3 d) 8)) (cons "ldv" (fx+ d 8)) (cons "ldo" (fx+ d 16)) (cons "ldd" (fx+ (fx* 3 d) 8))
+              (cons "qoff" 0) (cons "koff" d) (cons "voff" (fx* 2 d)) (cons "dooff" 8) (cons "dqoff" 0) (cons "dkoff" d)
+              (cons "dvoff" (fx* 2 d)))))
+
+;; Documented element counts of every FlashAttention slice at B heads: row blocks (B s - 1) ld + off + d of q / k / v /
+;; do / o / dqkv at their strides and offsets, l = B s, m / g = B d, bias = nb.
+(def- fa-needs ((sl (list str)) (un (list str)) (us (map str i64)) (b i64) (s i64) (d i64) (nb i64)) -> (map str i64)
+  (let* ((r1 (fx- (fx* b s) 1))
+         (u (lambda ((k str)) -> i64 (get-or us k 0)))
+         (row (lambda ((ld str) (off i64)) -> i64 (fx+ (fx+ (fx* r1 (funcall u ld)) off) d)))
+         (dmax
+           (let ((a (funcall u "dqoff"))
+                 (k (funcall u "dkoff"))
+                 (v (funcall u "dvoff")))
+             (cond
+               ((fx> a k) (if (fx> a v) a v))
+               ((fx> k v) k)
+               (t v)))))
+    (amap (map-list (lambda ((n str)) -> any
+                      (cons n (cond ((equal n "q") (funcall row "ld" (funcall u "qoff")))
+                                    ((equal n "k") (funcall row "ld" (funcall u "koff")))
+                                    ((equal n "v") (funcall row (if (member-str "ldv" un) "ldv" "ld") (funcall u "voff")))
+                                    ((equal n "do") (funcall row "ldo" (funcall u "dooff")))
+                                    ((equal n "o") (funcall row "ldo" 0))
+                                    ((equal n "dqkv") (funcall row "ldd" dmax))
+                                    ((equal n "l") (fx* b s))
+                                    ((equal n "bias") nb)
+                                    (t (fx* b d)))))
+                    sl))))
+
+;; True when x is in xs.
+(def- member-str ((x str) (xs (list str))) -> bool
+  (cond ((null xs) nil) ((equal (car xs) x) t) (t (member-str x (cdr xs)))))
+
+;; Maps f over xs.
+(def- map-list ((f (fn (str) any)) (xs (list str))) -> (list any)
+  (if (null xs) nil (cons (funcall f (car xs)) (map-list f (cdr xs)))))
+
+;; Guard cases of one FlashAttention kernel e (dtype dt, S, D, nb bias elements): exact sizes take the vector path;
+;; any slice one element short, a wrong blockDim, gridDim.y != 1, gridDim.z != 1, more than 2^32 rows or a
+;; 32-bit-overflowing row block traps; an element-aligned base or a stride / offset off the vector unit takes the
+;; scalar path. Returns the case count.
+(def- fa-guard-cases ((nm str) (e (list str)) (dt sym) (s i64) (d i64) (nb i64)) -> i64
+  (let* ((ls (klines e)) (kp (kparams ls)) (sl (car kp)) (un (cdr kp)) (us (fa-u32s d)) (th (fa/fa-threads dt s))
+         (nd (lambda ((u (map str i64)) (b i64)) -> (map str i64) (fa-needs sl un u b s d nb)))
+         (run (lambda ((u (map str i64)) (b i64) (bump (map str i64)) (short (map str i64)) (nt i64)) -> sym
+                (grun ls sl un (funcall nd u b) u bump short nt b 1 1)))
+         (big (fx+ (fx/ 4294967296 s) 1)))
+    (check (cat nm " exact sizes take the vector path") (eq 'vec (funcall run us 3 (map) (map) th)))
+    (check (cat nm " blockDim - 32 traps") (eq 'trap (funcall run us 3 (map) (map) (fx- th 32))))
+    (check (cat nm " blockDim + 32 traps") (eq 'trap (funcall run us 3 (map) (map) (fx+ th 32))))
+    (check (cat nm " gridDim.y == 2 traps") (eq 'trap (grun ls sl un (funcall nd us 3) us (map) (map) th 3 2 1)))
+    (check (cat nm " gridDim.z == 2 traps") (eq 'trap (grun ls sl un (funcall nd us 3) us (map) (map) th 3 1 2)))
+    (check (cat nm " more than 2^32 rows traps") (eq 'trap (funcall run us big (map) (map) th)))
+    (check (cat nm " a 32-bit-overflowing row block traps") (eq 'trap (funcall run (put us "ld" 2147483648) 3 (map) (map) th)))
+    (fx+ 7 (fx+ (fa-short-cases nm sl run us th) (fa-align-cases nm sl un run us th)))))
+
+;; Every slice one element short traps.
+(def- fa-short-cases ((nm str) (sl (list str)) (run (fn ((map str i64) i64 (map str i64) (map str i64) i64) sym))
+                      (us (map str i64)) (th i64)) -> i64
+  (if (null sl) 0
+    (progn (check (cat nm " " (car sl) " one element short traps") (eq 'trap (funcall run us 3 (map) (put (map) (car sl) 1) th)))
+           (fx+ 1 (fa-short-cases nm (cdr sl) run us th)))))
+
+;; Every vector-accessed base 4 bytes past 16-byte alignment, and every u32 argument plus one, takes the scalar path.
+(def- fa-align-cases ((nm str) (sl (list str)) (un (list str)) (run (fn ((map str i64) i64 (map str i64) (map str i64) i64) sym))
+                      (us (map str i64)) (th i64)) -> i64
+  (cond
+    ((not (null sl))
+     (let ((n (car sl)))
+       (if (or (equal n "l") (equal n "m"))
+         (fa-align-cases nm (cdr sl) un run us th)
+         (progn (check (cat nm " " n " at +4 bytes takes the scalar path") (eq 'scalar (funcall run us 3 (put (map) n 4) (map) th)))
+                (fx+ 1 (fa-align-cases nm (cdr sl) un run us th))))))
+    ((not (null un))
+     (let ((u (car un)))
+       (check (cat nm " " u " + 1 takes the scalar path") (eq 'scalar (funcall run (put us u (fx+ 1 (get-or us u 0))) 3 (map) (map) th)))
+       (fx+ 1 (fa-align-cases nm nil (cdr un) run us th))))
+    (t 0)))
+
+;; Index of the first line of ls containing any of pats, or -1.
+(def- first-line ((ls (list str)) (pats (list str)) (i i64)) -> i64
+  (cond ((null ls) -1) ((any-sub (car ls) pats) i) (t (first-line (cdr ls) pats (fx+ i 1)))))
+
+;; True when s contains any of pats.
+(def- any-sub ((s str) (pats (list str))) -> bool
+  (cond ((null pats) nil) ((s/contains s (car pats)) t) (t (any-sub s (cdr pats)))))
+
+;; True when no line of ls from the "Lfa_scalar:" label on is a vector global access or a cp.async copy (its empty
+;; commit / wait groups stay).
+(def- scalar-path-clean-p ((ls (list str)) (on bool)) -> bool
+  (cond ((null ls) t)
+        ((not on) (scalar-path-clean-p (cdr ls) (equal (car ls) "Lfa_scalar:")))
+        ((or (s/contains (car ls) "cp.async.ca") (s/contains (car ls) "cp.async.cg")) nil)
+        ((and (s/contains (car ls) ".global.") (or (s/contains (car ls) ".v2.") (s/contains (car ls) ".v4."))) nil)
+        (t (scalar-path-clean-p (cdr ls) t))))
+
+;; True when every global v2/v4 access in ls is immediately wrapped in an inline @!%p127 bra.uni Lfv_s<k> / bra.uni
+;; Lfv_e<k> scalar split and no cp.async appears unguarded.
+(def- inline-vec-clean-p ((ls (list str)) (prev str)) -> bool
+  (if (null ls) t
+    (let ((l (car ls)))
+      (cond
+        ((or (s/contains l "cp.async.ca") (s/contains l "cp.async.cg")) nil)
+        ((and (s/contains l ".global.") (or (s/contains l ".v2.") (s/contains l ".v4.")))
+         (and (s/starts-with prev "  @!%p127 bra.uni Lfv_s") (not (null (cdr ls)))
+              (s/starts-with (cadr ls) "  bra.uni Lfv_e") (inline-vec-clean-p (cdr ls) l)))
+        (t (inline-vec-clean-p (cdr ls) l))))))
+
+;; The trap of kernel lines ls precedes its first global access (and every scalar path is vector-free).
+(def- guard-static! ((nm str) (ls (list str))) -> bool
+  (let ((ti (first-line ls (list "  @%p125 trap;") 0))
+        (gi (first-line ls (list "ld.global" "st.global" "cp.async" "red.global" "atom.global") 0)))
+    (check (cat nm " traps before its first global access") (and (fx>= ti 0) (fx>= gi 0) (fx< ti gi)))
+    (check (cat nm " scalar path has no vector access")
+           (if (fx>= (first-line ls (list "Lfa_scalar:") 0) 0) (scalar-path-clean-p ls nil) (inline-vec-clean-p ls "")))))
+
+;; FlashAttention variants of Gate 1f: (name dt s d nb entry).
+(def- fa-guard-variants () -> (list any)
+  (append (map-modes (lambda ((m sym)) -> any (list (cat "fa16-fwd bf16 s33 d64 " (str m)) 'bf16 33 64 0 (fa/fa16-fwd-ptx 'bf16 33 64 m)))
+                     (list 'o 'ol 'm 'ml 'mh 'mx 'mxh))
+          (list (list "fa16-fwd f16 s17 d96 ol" 'f16 17 96 0 (fa/fa16-fwd-ptx 'f16 17 96 'ol))
+                (list "fa16-bwd bf16 s33 d64 g" 'bf16 33 64 0 (fa/fa16-bwd-ptx 'bf16 33 64 'g))
+                (list "fa16-bwd f16 s17 d96 p" 'f16 17 96 0 (fa/fa16-bwd-ptx 'f16 17 96 'p))
+                (list "fa32-fwd s33 d128 o" 'f32 33 128 0 (fa/fa32-fwd-ptx 33 128 'o nil))
+                (list "fa32-fwd s33 d128 ol bias" 'f32 33 128 384 (fa/fa32-fwd-ptx 33 128 'ol t))
+                (list "fa32-fwd s17 d64 ml bias" 'f32 17 64 192 (fa/fa32-fwd-ptx 17 64 'ml t))
+                (list "fa32-fwd s17 d64 mx bias" 'f32 17 64 128 (fa/fa32-fwd-ptx 17 64 'mx t))
+                (list "fa32-bwd s33 d64 g bias" 'f32 33 64 192 (fa/fa32-bwd-ptx 33 64 'g t))
+                (list "fa32-bwd s64 d64 p bias" 'f32 64 64 192 (fa/fa32-bwd-ptx 64 64 'p t))
+                (list "fa32-bwd s5 d64 p" 'f32 5 64 0 (fa/fa32-bwd-ptx 5 64 'p nil)))))
+
+;; Maps f over modes ms.
+(def- map-modes ((f (fn (sym) any)) (ms (list sym))) -> (list any)
+  (if (null ms) nil (cons (funcall f (car ms)) (map-modes f (cdr ms)))))
+
+;; Session kernel cases of Gate 1f: (name entry u32-alist needs-alist gx gy).
+(def- sess-guard-specs () -> (list any)
+  (list (list "emb-ln-fwd bf16 dt mean" (fa/emb-ln-fwd-ptx 'bf16 5 64 'dt t) (list (cons "vocab" 7))
+              (list (cons "ids" 15) (cons "items" 448) (cons "pos" 320) (cons "w" 64) (cons "b" 64) (cons "ydt" 960) (cons "xmean" 192)) 3 1)
+        (list "emb-ln-fwd f16 both" (fa/emb-ln-fwd-ptx 'f16 3 32 'both nil) (list (cons "vocab" 7))
+              (list (cons "ids" 9) (cons "items" 224) (cons "pos" 96) (cons "w" 32) (cons "b" 32) (cons "y" 288) (cons "ydt" 288)) 3 1)
+        (list "ln-bwd-emb rows" (fa/ln-bwd-emb-ptx 5 64 t) (list (cons "nbatch" 11) (cons "vocab" 7))
+              (list (cons "ids" 55) (cons "items" 448) (cons "pos" 320) (cons "w" 64) (cons "dy" 3520) (cons "gp" 704) (cons "ditems" 448)
+                    (cons "dpos" 2560) (cons "dw" 2560) (cons "db" 2560)) 5 8)
+        (list "ln-bwd-emb pooled" (fa/ln-bwd-emb-ptx 3 32 nil) (list (cons "nbatch" 11) (cons "vocab" 7))
+              (list (cons "ids" 33) (cons "items" 224) (cons "pos" 96) (cons "w" 32) (cons "gp" 352) (cons "ditems" 224) (cons "dpos" 768)
+                    (cons "dw" 768) (cons "db" 768)) 3 8)
+        (list "colsum f32" (fa/colsum-ptx 'f32) (list (cons "rows" 70) (cons "cols" 300) (cons "rps" 16))
+              (list (cons "x" 21000) (cons "out" 1500)) 2 5)
+        (list "colsum bf16" (fa/colsum-ptx 'bf16) (list (cons "rows" 9) (cons "cols" 40) (cons "rps" 64)) (list (cons "x" 360) (cons "out" 40)) 1 1)
+        (list "pack-qkv f32 bf16" (fa/pack-qkv-ptx 'f32 'bf16) (list (cons "n" 1024) (cons "nb" 32))
+              (list (cons "w0" 1024) (cons "w1" 1024) (cons "w2" 1024) (cons "b0" 32) (cons "b1" 32) (cons "b2" 32) (cons "wqkv" 3072)
+                    (cons "bqkv" 96)) 12 1)
+        (list "res-mean-concat bf16 s1 two" (fa/res-mean-concat-ptx 'bf16 1 t) (list (cons "d" 40) (cons "fu" 9))
+              (list (cons "xa" 120) (cons "xb" 120) (cons "user" 27) (cons "feat" 147)) 3 1)
+        (list "res-mean-concat f32 s3" (fa/res-mean-concat-ptx 'f32 3 nil) (list (cons "d" 40) (cons "fu" 9))
+              (list (cons "xa" 360) (cons "user" 27) (cons "feat" 147)) 3 1)
+        (list "bce" (fa/bce-ptx) (list (cons "n" 300)) (list (cons "z" 300) (cons "y" 300) (cons "dz" 300) (cons "loss" 1)) 1 1)
+        (list "head-bwd" (fa/head-bwd-ptx) (list (cons "nbatch" 13) (cons "hid" 37))
+              (list (cons "dl" 13) (cons "w1" 37) (cons "h1" 481) (cons "dz1" 481)) 2 1)
+        (list "pool-bwd" (fa/pool-bwd-ptx) (list (cons "rows" 11) (cons "w" 33) (cons "ldi" 45)) (list (cons "x" 483) (cons "out" 363)) 1 1)))
+
+;; Guard cases of one session kernel: exact sizes pass, any slice one element short, blockDim 128 and gridDim.z == 2
+;; trap; 1-D kernels enforce gridDim.y == 1, ln-bwd-emb enforces (s, 8, 1), bce enforces (1, 1, 1) and colsum covers
+;; every row and column. Returns the case count.
+(def- sess-guard-cases ((sp (list any))) -> i64
+  (let* ((nm (nth 0 sp)) (ls (klines (nth 1 sp))) (kp (kparams ls)) (sl (car kp)) (un (cdr kp)) (us (amap (nth 2 sp)))
+         (needs (amap (nth 3 sp))) (gx (nth 4 sp)) (gy (nth 5 sp))
+         (is-2d (or (s/starts-with nm "ln-bwd-emb") (s/starts-with nm "colsum")))
+         (run (lambda ((u (map str i64)) (short (map str i64)) (nt i64) (x i64) (y i64) (z i64)) -> sym
+                (grun ls sl un needs u (map) short nt x y z))))
+    (guard-static! nm ls)
+    (check (cat nm " exact sizes pass") (eq 'ok (funcall run us (map) 256 gx gy 1)))
+    (check (cat nm " blockDim 128 traps") (eq 'trap (funcall run us (map) 128 gx gy 1)))
+    (check (cat nm " gridDim.z == 2 traps") (eq 'trap (funcall run us (map) 256 gx gy 2)))
+    (check (cat nm " 1-D gridDim.y == 2 traps") (or is-2d (eq 'trap (funcall run us (map) 256 gx 2 1))))
+    (check (cat nm " ln-bwd-emb grid (s, 8, 1) enforced")
+           (or (not (s/starts-with nm "ln-bwd-emb"))
+               (and (eq 'trap (funcall run us (map) 256 (fx+ gx 1) gy 1)) (eq 'trap (funcall run us (map) 256 gx 4 1))
+                    (eq 'trap (funcall run us (map) 256 gx 9 1)) (eq 'trap (funcall run us (map) 256 gx gy 2)))))
+    (check (cat nm " colsum grid covers every row and column")
+           (or (not (equal nm "colsum f32"))
+               (and (eq 'trap (funcall run (put us "rps" 13) (map) 256 gx gy 1)) (eq 'trap (funcall run us (map) 256 1 gy 1))
+                    (eq 'trap (funcall run us (map) 256 gx gy 2))
+                    (eq 'ok (grun ls sl un (amap (list (cons "x" 4294967288) (cons "out" 1)))
+                                  (amap (list (cons "rows" 4294967288) (cons "cols" 1) (cons "rps" 4294967288))) (map) (map) 256 1 1 1))
+                    (eq 'trap (grun ls sl un (amap (list (cons "x" 4294967289) (cons "out" 1)))
+                                    (amap (list (cons "rows" 4294967289) (cons "cols" 1) (cons "rps" 4294967289))) (map) (map) 256 1 1 1))
+                    (eq 'trap (grun ls sl un (amap (list (cons "x" 4294967295) (cons "out" 858993459)))
+                                    (amap (list (cons "rows" 4294967295) (cons "cols" 1) (cons "rps" 5))) (map) (map) 256 1 858993459 1))
+                    (eq 'ok (grun ls sl un (amap (list (cons "x" 512) (cons "out" 256)))
+                                  (amap (list (cons "rows" 2) (cons "cols" 256) (cons "rps" 2))) (map) (map) 256 16777216 1 1))
+                    (eq 'trap (grun ls sl un (amap (list (cons "x" 512) (cons "out" 256)))
+                                    (amap (list (cons "rows" 2) (cons "cols" 256) (cons "rps" 2))) (map) (map) 256 16777217 1 1)))))
+    (check (cat nm " bce single-CTA grid (1, 1, 1) enforced")
+           (or (not (equal nm "bce"))
+               (and (eq 'trap (funcall run us (map) 256 2 1 1)) (eq 'trap (funcall run us (map) 256 1 2 1))
+                    (eq 'trap (funcall run us (map) 256 1 1 2)))))
+    (fx+ 7 (sess-short-cases nm sl run us gx gy))))
+
+;; Every session slice one element short traps.
+(def- sess-short-cases ((nm str) (sl (list str)) (run (fn ((map str i64) (map str i64) i64 i64 i64 i64) sym)) (us (map str i64))
+                        (gx i64) (gy i64)) -> i64
+  (if (null sl) 0
+    (progn (check (cat nm " " (car sl) " one element short traps") (eq 'trap (funcall run us (put (map) (car sl) 1) 256 gx gy 1)))
+           (fx+ 1 (sess-short-cases nm (cdr sl) run us gx gy)))))
+
+;; Sums the FlashAttention guard cases (static checks included) over vs.
+(def- fa-guard-all ((vs (list any)) (n i64)) -> i64
+  (if (null vs) n
+    (let* ((v (car vs)) (nm (nth 0 v)) (e (nth 5 v)))
+      (guard-static! nm (klines e))
+      (fa-guard-all (cdr vs) (fx+ n (fa-guard-cases nm e (nth 1 v) (nth 2 v) (nth 3 v) (nth 4 v)))))))
+
+;; Sums the session guard cases over sps.
+(def- sess-guard-all ((sps (list any)) (n i64)) -> i64
+  (if (null sps) n (sess-guard-all (cdr sps) (fx+ n (sess-guard-cases (car sps))))))
+
+;; Gate 1f: every FlashAttention and Session kernel guard, evaluated on its own PTX lines without a GPU.
+(def- gate1-guards! () -> bool !io
+  (let* ((fv (fa-guard-variants)) (nf (fa-guard-all fv 0)) (sps (sess-guard-specs)) (ns (sess-guard-all sps 0)))
+    (print (cat "[PASS] Gate 1f: fail-closed launch guards: " (str (length fv)) " attention kernels (" (str nf) " cases: exact / short / "
+                "blockDim / rows / 32-bit / element-aligned scalar path) and " (str (length sps)) " session kernels (" (str ns) " cases)"))
+    t))
+
+;; Gate 1.
+(def- gate1! ((dir str)) -> bool (!io !fs !fs-ro !exec !try)
+  (caps-none! dir)
+  (fail-closed!)
+  (sdpa-rewrite!)
+  (plan-structure!)
+  (gate1-guards!)
+  (let ((ptxas (find-ptxas)))
+    (if (null ptxas)
+      (print "[SKIP] Gate 1e: ptxas not found")
+      (print (cat "[PASS] Gate 1e: " (str (cert-all! ptxas dir (cert-groups) 0))
+                  " kernels 0-stack / 0-spill / 0-warning on sm_80 / sm_86 / sm_89 / sm_90 / sm_100 / sm_120"))))
+  t)
+
+;; ---------------------------------------------------------------------------
+;; Device helpers
+;; ---------------------------------------------------------------------------
+
+;; Uploads v in dtype dt.
+(def- up! ((sess rt/RtSession) (dt sym) (v f32-vec)) -> i64 (!io !fs !net !try)
+  (ok "up" (cond ((eq dt 'bf16) (rt/rt-upload-bf16 sess v)) ((eq dt 'f16) (rt/rt-upload-f16 sess v)) (t (rt/rt-upload-f32 sess v)))))
+
+;; Downloads a dtype-dt handle as f32.
+(def- down! ((sess rt/RtSession) (dt sym) (h i64)) -> f32-vec (!io !fs-ro !net !try)
+  (ok "down" (cond ((eq dt 'bf16) (rt/rt-download-bf16 sess h)) ((eq dt 'f16) (rt/rt-download-f16 sess h)) (t (rt/rt-download-f32 sess h)))))
+
+;; Frees handles.
+(def- free-all! ((sess rt/RtSession) (hs (list i64))) -> bool (!io !net !try)
+  (if (null hs) t (let ((_f (rt/rt-free sess (car hs)))) (free-all! sess (cdr hs)))))
+
+;; Live daemon handles.
+(def- live-handles ((sess rt/RtSession)) -> i64 (!io !net !try)
+  (let ((v (s/parse-int-strict (get (ok "INFO" (rt/rt-info sess)) "active_handles")))) (if (null v) -1 v)))
+
+;; Loads one PTX module through a code blob and KERNEL_LOAD (block bx).
+(def- load-ptx! ((sess rt/RtSession) (name str) (src str) (bx i64)) -> i64 (!io !fs !net !try)
+  (let* ((ra (ok "blob" (rt/rt-rpc sess (cat "BLOB_ALLOC " (str (len src))))))
+         (sp (s/index-of ra " ")) (bid (sub ra 0 sp)) (path (sub ra (fx+ sp 1) (len ra)))
+         (_w (write-file path src)))
+    (ok (cat "kernel load " name) (rt/rt-rpc-i64 sess (cat "KERNEL_LOAD ptx " name " " (str bx) " 1 1 0 0 " bid) "kload"))))
+
+;; v + per-column bias (period w).
+(def- add-bias ((x f32-vec) (b f32-vec) (w i64) (i i64) (out !f32-vec)) -> f32-vec
+  (if (fx>= i (f32-vec-len x)) out (add-bias x b w (fx+ i 1) (put out i (f64+ (f64 (at x i)) (f64 (at b (fxmod i w))))))))
+
+;; Normwise relative error from (sum d^2, sum r^2).
+(def- rel-of ((d2 f64) (r2 f64)) -> f64
+  (let ((e (f64/ (f64sqrt d2) (let ((dn (f64sqrt r2))) (if (f64< dn 1.0e-30) 1.0e-30 dn))))) (if (f64= e e) e 1.0e30)))
+
+;; Tolerance of dtype dt.
+(def- tol ((dt sym)) -> f64
+  (cond ((eq dt 'f32) 1.0e-5) ((eq dt 'f16) 1.0e-3) (t 1.0e-2)))
+
+;; ---------------------------------------------------------------------------
+;; FP64 attention references over packed [BH s, 3 d] rows (Q | K | V)
+;; ---------------------------------------------------------------------------
+
+;; Element (row i, column c) of head h.
+(def- xe ((x f32-vec) (h i64) (sl i64) (ld i64) (i i64) (c i64)) -> f64
+  (f64 (at x (fx+ (fx* (fx+ (fx* h sl) i) ld) c))))
+
+;; sum_{k < n} f(k) in order.
+(def- sum-k ((f (fn (i64) f64)) (k i64) (n i64) (acc f64)) -> f64
+  (if (fx>= k n) acc (sum-k f (fx+ k 1) n (f64+ acc (funcall f k)))))
+
+;; Fills v[i] = f(i) for i < n.
+(def- fill-v ((f (fn (i64) f64)) (i i64) (n i64) (v !f64-vec)) -> f64-vec
+  (if (fx>= i n) v (fill-v f (fx+ i 1) n (put v i (funcall f i)))))
+
+;; Row maximum of p[i * n + 0 .. n).
+(def- row-max ((p f64-vec) (i i64) (j i64) (n i64) (m f64)) -> f64
+  (if (fx>= j n) m (row-max p i (fx+ j 1) n (let ((v (at p (fx+ (fx* i n) j)))) (if (f64> v m) v m)))))
+
+;; (P [s * s], L [s]) of head h (natural-log logsumexp of the scaled scores).
+(def- ref-p ((x f32-vec) (h i64) (sl i64) (d i64) (scale f64)) -> (pair f64-vec f64-vec)
+  (let* ((ld (fx* 3 d))
+         (sc (fill-v (lambda ((idx i64)) -> f64
+                       (let ((i (fx/ idx sl)) (j (fxmod idx sl)))
+                         (f64* scale (sum-k (lambda ((c i64)) -> f64 (f64* (xe x h sl ld i c) (xe x h sl ld j (fx+ d c)))) 0 d 0.0))))
+                     0 (fx* sl sl) (f64-vec-make (fx* sl sl) 0.0)))
+         (l (fill-v (lambda ((i i64)) -> f64
+                      (let ((m (row-max sc i 0 sl -1.0e300)))
+                        (f64+ m (mp/log (sum-k (lambda ((j i64)) -> f64 (mp/exp (f64- (at sc (fx+ (fx* i sl) j)) m))) 0 sl 0.0)))))
+                    0 sl (f64-vec-make sl 0.0))))
+    (cons (fill-v (lambda ((idx i64)) -> f64 (mp/exp (f64- (at sc idx) (at l (fx/ idx sl))))) 0 (fx* sl sl) (f64-vec-make (fx* sl sl) 0.0)) l)))
+
+;; dO element (general: [BH s, d] rows; pooled: g[h, c] / s).
+(def- doe ((dov f32-vec) (pooled bool) (h i64) (sl i64) (d i64) (i i64) (c i64)) -> f64
+  (if pooled (f64/ (f64 (at dov (fx+ (fx* h d) c))) (f64 sl)) (f64 (at dov (fx+ (fx* (fx+ (fx* h sl) i) d) c)))))
+
+;; Forward references of head h: (O [s d], L [s], mean_s O [d], pbar @ X [d] for X = the unbiased Q block of xr).
+(def- ref-fwd ((x f32-vec) (xr f32-vec) (h i64) (sl i64) (d i64) (scale f64)) -> (list f64-vec)
+  (let* ((ld (fx* 3 d)) (pl (ref-p x h sl d scale)) (p (car pl))
+         (o (fill-v (lambda ((idx i64)) -> f64
+                      (let ((i (fx/ idx d)) (c (fxmod idx d)))
+                        (sum-k (lambda ((j i64)) -> f64 (f64* (at p (fx+ (fx* i sl) j)) (xe x h sl ld j (fx+ (fx* 2 d) c)))) 0 sl 0.0)))
+                    0 (fx* sl d) (f64-vec-make (fx* sl d) 0.0)))
+         (pbar (lambda ((j i64)) -> f64 (f64/ (sum-k (lambda ((i i64)) -> f64 (at p (fx+ (fx* i sl) j))) 0 sl 0.0) (f64 sl))))
+         (m (fill-v (lambda ((c i64)) -> f64 (f64/ (sum-k (lambda ((i i64)) -> f64 (at o (fx+ (fx* i d) c))) 0 sl 0.0) (f64 sl))) 0 d (f64-vec-make d 0.0)))
+         (mx (fill-v (lambda ((c i64)) -> f64 (sum-k (lambda ((j i64)) -> f64 (f64* (funcall pbar j) (xe xr h sl ld j c))) 0 sl 0.0)) 0 d (f64-vec-make d 0.0))))
+    (list o (cdr pl) m mx)))
+
+;; Backward references of head h: (dQ dK dV), each [s d].
+(def- ref-bwd ((x f32-vec) (dov f32-vec) (pooled bool) (h i64) (sl i64) (d i64) (scale f64)) -> (list f64-vec)
+  (let* ((ld (fx* 3 d)) (p (car (ref-p x h sl d scale))) (n2 (fx* sl sl)) (nd (fx* sl d))
+         (dp (fill-v (lambda ((idx i64)) -> f64
+                       (let ((i (fx/ idx sl)) (j (fxmod idx sl)))
+                         (sum-k (lambda ((c i64)) -> f64 (f64* (doe dov pooled h sl d i c) (xe x h sl ld j (fx+ (fx* 2 d) c)))) 0 d 0.0)))
+                     0 n2 (f64-vec-make n2 0.0)))
+         (delta (fill-v (lambda ((i i64)) -> f64 (sum-k (lambda ((j i64)) -> f64 (f64* (at p (fx+ (fx* i sl) j)) (at dp (fx+ (fx* i sl) j)))) 0 sl 0.0))
+                        0 sl (f64-vec-make sl 0.0)))
+         (ds (fill-v (lambda ((idx i64)) -> f64 (f64* (at p idx) (f64- (at dp idx) (at delta (fx/ idx sl))))) 0 n2 (f64-vec-make n2 0.0)))
+         (dq (fill-v (lambda ((idx i64)) -> f64
+                       (let ((i (fx/ idx d)) (c (fxmod idx d)))
+                         (f64* scale (sum-k (lambda ((j i64)) -> f64 (f64* (at ds (fx+ (fx* i sl) j)) (xe x h sl ld j (fx+ d c)))) 0 sl 0.0))))
+                     0 nd (f64-vec-make nd 0.0)))
+         (dk (fill-v (lambda ((idx i64)) -> f64
+                       (let ((j (fx/ idx d)) (c (fxmod idx d)))
+                         (f64* scale (sum-k (lambda ((i i64)) -> f64 (f64* (at ds (fx+ (fx* i sl) j)) (xe x h sl ld i c))) 0 sl 0.0))))
+                     0 nd (f64-vec-make nd 0.0)))
+         (dv (fill-v (lambda ((idx i64)) -> f64
+                       (let ((j (fx/ idx d)) (c (fxmod idx d)))
+                         (sum-k (lambda ((i i64)) -> f64 (f64* (at p (fx+ (fx* i sl) j)) (doe dov pooled h sl d i c))) 0 sl 0.0)))
+                     0 nd (f64-vec-make nd 0.0))))
+    (list dq dk dv)))
+
+;; (d2 . r2) of got[g0 + row * gld + c] (rows < nr, columns < nc) against ref[row * nc + c].
+(def- err2 ((got f32-vec) (g0 i64) (gld i64) (ref f64-vec) (nr i64) (nc i64) (i i64) (d2 f64) (r2 f64)) -> (pair f64 f64)
+  (if (fx>= i (fx* nr nc)) (cons d2 r2)
+    (let* ((g (f64 (at got (fx+ g0 (fx+ (fx* (fx/ i nc) gld) (fxmod i nc)))))) (rv (at ref i)) (dd (f64- g rv)))
+      (err2 got g0 gld ref nr nc (fx+ i 1) (f64+ d2 (f64* dd dd)) (f64+ r2 (f64* rv rv))))))
+
+;; ---------------------------------------------------------------------------
+;; Gate 2a: FlashAttention-2 kernels vs FP64
+;; ---------------------------------------------------------------------------
+
+;; Launch arguments of a forward test (q = k = v = packed x, outputs per mode).
+(def- fwd-args ((dt sym) (mode sym) (hx i64) (hb i64) (ho i64) (hl i64) (hm i64) (d i64)) -> (list any)
+  (let ((o (or (eq mode 'o) (eq mode 'ol))) (l (or (eq mode 'ol) (eq mode 'ml))) (px (or (eq mode 'mx) (eq mode 'mxh)))
+        (mdt (if (or (eq mode 'mh) (eq mode 'mxh)) dt 'f32)))
+    (append (list (list 'ro dt hx) (list 'ro dt hx) (list 'ro dt hx)) (if (eq dt 'f32) (list (list 'ro 'f32 hb)) nil)
+            (if o (list (list 'mut dt ho)) nil) (if l (list (list 'mut 'f32 hl)) nil)
+            (if o nil (list (list 'mut mdt hm)))
+            (list (list 's 'u32 0) (list 's 'u32 d) (list 's 'u32 (if px 0 (fx* 2 d))) (list 's 'u32 (fx* 3 d)))
+            (if px (list (list 's 'u32 (fx* 3 d))) nil) (if o (list (list 's 'u32 d)) nil)
+            (list (list 's 'f32 (f64/ 1.0 (f64sqrt (f64 d))))))))
+
+;; One forward case: launches (bh blocks), checks heads hs against FP64, canaries at every output end.
+(def- test-fwd! ((sess rt/RtSession) (dt sym) (bh i64) (sl i64) (d i64) (mode sym) (hs (list i64))) -> bool (!io !fs !fs-ro !net !try)
+  (let* ((n (fx* (fx* bh sl) (fx* 3 d))) (f32p (eq dt 'f32)) (scale (f64/ 1.0 (f64sqrt (f64 d))))
+         (hx (up! sess dt (gen-vec n (fx+ sl d) 1.0))) (bv (gen-vec (fx* 3 d) 77 0.5)) (hb (up! sess 'f32 bv))
+         (xr (down! sess dt hx)) (x (if f32p (add-bias xr bv (fx* 3 d) 0 (f32-vec-make n 0.0)) xr))
+         (mdt (if (or (eq mode 'mh) (eq mode 'mxh)) dt 'f32))
+         (ho (ok "fo" (rt/rt-fill sess (str dt) (fx+ 1 (fx* (fx* bh sl) d)) 7.0)))
+         (hl (ok "fl" (rt/rt-fill sess "f32" (fx+ 1 (fx* bh sl)) 7.0)))
+         (hm (ok "fm" (rt/rt-fill sess (str mdt) (fx+ 1 (fx* bh d)) 7.0)))
+         (name (fa/fa-fwd-name dt sl d mode f32p))
+         (kid (load-ptx! sess name (fa/fa-ptx-module (list (fa/fa-fwd-ptx dt sl d mode f32p))) (fa/fa-threads dt sl)))
+         (_l (ok "fwd" (rt/rt-kernel-launch sess kid (list bh 1 1) (list (fa/fa-threads dt sl) 1 1) nil (fwd-args dt mode hx hb ho hl hm d))))
+         (o (down! sess dt ho)) (l (down! sess 'f32 hl)) (m (down! sess mdt hm))
+         (acc (fwd-errs x xr o l m mode hs sl d scale (list 0.0 0.0 0.0 0.0))))
+    (free-all! sess (list hx hb ho hl hm))
+    (check-fwd! name mode dt acc o l m bh sl d)))
+
+;; Accumulates (O d2, O r2, L / mean d2, r2) over heads.
+(def- fwd-errs ((x f32-vec) (xr f32-vec) (o f32-vec) (l f32-vec) (m f32-vec) (mode sym) (hs (list i64)) (sl i64) (d i64) (scale f64)
+                 (acc (list f64))) -> (list f64)
+  (if (null hs) acc
+    (let* ((h (car hs)) (r (ref-fwd x xr h sl d scale))
+           (eo (err2 o (fx* h (fx* sl d)) d (at r 0) sl d 0 (at acc 0) (at acc 1)))
+           (e2 (cond ((or (eq mode 'mx) (eq mode 'mxh)) (err2 m (fx* h d) d (at r 3) 1 d 0 (at acc 2) (at acc 3)))
+                     ((or (eq mode 'o) (eq mode 'ol) (eq mode 'ml)) (err2 l (fx* h sl) sl (at r 1) 1 sl 0 (at acc 2) (at acc 3)))
+                     (t (err2 m (fx* h d) d (at r 2) 1 d 0 (at acc 2) (at acc 3)))))
+           (e3 (if (eq mode 'ml) (err2 m (fx* h d) d (at r 2) 1 d 0 0.0 0.0) (cons 0.0 0.0))))
+      (fwd-errs x xr o l m mode (cdr hs) sl d scale (list (car eo) (cdr eo) (f64+ (car e2) (car e3)) (f64+ (cdr e2) (cdr e3)))))))
+
+;; Checks a forward case's errors and canaries.
+(def- check-fwd! ((name str) (mode sym) (dt sym) (acc (list f64)) (o f32-vec) (l f32-vec) (m f32-vec) (bh i64) (sl i64) (d i64)) -> bool (!io)
+  (let* ((eo (rel-of (at acc 0) (at acc 1)))
+         (e2 (rel-of (at acc 2) (at acc 3)))
+         (op (or (eq mode 'o) (eq mode 'ol)))
+         (t2 (if (or (eq mode 'mh) (eq mode 'mxh)) (tol dt) 1.0e-5)))
+    (check (cat name " O rel=" (str eo)) (or (not op) (f64< eo (tol dt))))
+    (check (cat name " L/mean rel=" (str e2)) (or (eq mode 'o) (f64< e2 t2)))
+    (check (cat name " canaries") (and (f64= (at o (fx* (fx* bh sl) d)) 7.0) (f64= (at l (fx* bh sl)) 7.0) (f64= (at m (fx* bh d)) 7.0)))
+    (print (cat "  " name " bh=" (str bh) " O=" (str eo) " L/mean=" (str e2)))
+    t))
+
+;; One backward case (L from the forward kernel) against FP64 for heads hs, canary after dQKV.
+(def- test-bwd! ((sess rt/RtSession) (dt sym) (bh i64) (sl i64) (d i64) (mode sym) (hs (list i64))) -> bool (!io !fs !fs-ro !net !try)
+  (let* ((pooled (eq mode 'p)) (f32p (eq dt 'f32)) (n (fx* (fx* bh sl) (fx* 3 d))) (scale (f64/ 1.0 (f64sqrt (f64 d))))
+         (hx (up! sess dt (gen-vec n (fx+ sl d) 1.0))) (bv (gen-vec (fx* 3 d) 77 0.5)) (hb (up! sess 'f32 bv))
+         (x (if f32p (add-bias (down! sess dt hx) bv (fx* 3 d) 0 (f32-vec-make n 0.0)) (down! sess dt hx)))
+         (gdt (if pooled 'f32 dt))
+         (hdo (up! sess gdt (gen-vec (if pooled (fx* bh d) (fx* (fx* bh sl) d)) 9 1.0))) (dov (down! sess gdt hdo))
+         (ho (ok "fo" (rt/rt-fill sess (str dt) (fx* (fx* bh sl) d) 0.0)))
+         (hl (ok "fl" (rt/rt-fill sess "f32" (fx* bh sl) 0.0)))
+         (hg (ok "fg" (rt/rt-fill sess (str dt) (fx+ 1 n) 7.0)))
+         (kf (load-ptx! sess (fa/fa-fwd-name dt sl d 'ol f32p) (fa/fa-ptx-module (list (fa/fa-fwd-ptx dt sl d 'ol f32p))) (fa/fa-threads dt sl)))
+         (_f (ok "fwd" (rt/rt-kernel-launch sess kf (list bh 1 1) (list (fa/fa-threads dt sl) 1 1) nil (fwd-args dt 'ol hx hb ho hl 0 d))))
+         (name (fa/fa-bwd-name dt sl d mode f32p))
+         (kb (load-ptx! sess name (fa/fa-ptx-module (list (fa/fa-bwd-ptx dt sl d mode f32p))) (fa/fa-threads dt sl)))
+         (args (append (list (list 'ro dt hx) (list 'ro dt hx) (list 'ro dt hx) (list 'ro gdt hdo) (list 'ro 'f32 hl))
+                       (if f32p (list (list 'ro 'f32 hb)) nil)
+                       (list (list 'mut dt hg) (list 's 'u32 0) (list 's 'u32 d) (list 's 'u32 (fx* 2 d)) (list 's 'u32 (fx* 3 d)))
+                       (if pooled nil (list (list 's 'u32 0) (list 's 'u32 d)))
+                       (list (list 's 'u32 0) (list 's 'u32 d) (list 's 'u32 (fx* 2 d)) (list 's 'u32 (fx* 3 d)) (list 's 'f32 scale))))
+         (_b (ok "bwd" (rt/rt-kernel-launch sess kb (list bh 1 1) (list (fa/fa-threads dt sl) 1 1) nil args)))
+         (got (down! sess dt hg))
+         (acc (bwd-errs got x dov pooled hs sl d scale (list 0.0 0.0 0.0 0.0 0.0 0.0)))
+         (eq0 (rel-of (at acc 0) (at acc 1))) (ek (rel-of (at acc 2) (at acc 3))) (ev (rel-of (at acc 4) (at acc 5))))
+    (free-all! sess (list hx hb hdo ho hl hg))
+    (check (cat name " dQ=" (str eq0) " dK=" (str ek) " dV=" (str ev))
+           (and (f64< eq0 (tol dt)) (f64< ek (tol dt)) (f64< ev (tol dt))))
+    (check (cat name " canary") (f64= (at got n) 7.0))
+    (print (cat "  " name " bh=" (str bh) " dQ=" (str eq0) " dK=" (str ek) " dV=" (str ev)))
+    t))
+
+;; Accumulates dQ / dK / dV (d2, r2) over heads.
+(def- bwd-errs ((got f32-vec) (x f32-vec) (dov f32-vec) (pooled bool) (hs (list i64)) (sl i64) (d i64) (scale f64) (acc (list f64))) -> (list f64)
+  (if (null hs) acc
+    (let* ((h (car hs)) (r (ref-bwd x dov pooled h sl d scale)) (g0 (fx* (fx* h sl) (fx* 3 d)))
+           (e0 (err2 got g0 (fx* 3 d) (at r 0) sl d 0 (at acc 0) (at acc 1)))
+           (e1 (err2 got (fx+ g0 d) (fx* 3 d) (at r 1) sl d 0 (at acc 2) (at acc 3)))
+           (e2 (err2 got (fx+ g0 (fx* 2 d)) (fx* 3 d) (at r 2) sl d 0 (at acc 4) (at acc 5))))
+      (bwd-errs got x dov pooled (cdr hs) sl d scale (list (car e0) (cdr e0) (car e1) (cdr e1) (car e2) (cdr e2))))))
+
+;; Gate 2a cases: B = 512 heads (two checked), odd S, every D, every mode, all dtypes.
+(def- gate-attn! ((sess rt/RtSession)) -> bool (!io !fs !fs-ro !net !try)
+  (test-fwd! sess 'bf16 512 64 256 'ol (list 0 511)) (test-fwd! sess 'f16 512 64 256 'ol (list 7))
+  (test-fwd! sess 'bf16 512 64 256 'mxh (list 3)) (test-fwd! sess 'f16 6 64 256 'ml (list 2 5))
+  (test-fwd! sess 'bf16 5 33 64 'o (list 0 4)) (test-fwd! sess 'f16 4 17 96 'mh (list 1 3)) (test-fwd! sess 'bf16 3 33 128 'mx (list 2))
+  (test-fwd! sess 'f32 8 64 256 'ol (list 0 7)) (test-fwd! sess 'f32 6 64 256 'ml (list 1 4)) (test-fwd! sess 'f32 5 33 64 'mx (list 0 4))
+  (test-fwd! sess 'f32 4 17 192 'm (list 1)) (test-fwd! sess 'f32 3 33 128 'o (list 2))
+  (test-bwd! sess 'bf16 512 64 256 'p (list 0 511)) (test-bwd! sess 'f16 6 64 256 'g (list 1 5)) (test-bwd! sess 'bf16 4 64 256 'g (list 2))
+  (test-bwd! sess 'f16 4 33 64 'p (list 0 3)) (test-bwd! sess 'bf16 3 17 96 'g (list 2)) (test-bwd! sess 'f16 3 33 128 'g (list 1))
+  (test-bwd! sess 'f32 6 64 256 'g (list 0 5)) (test-bwd! sess 'f32 6 64 256 'p (list 2)) (test-bwd! sess 'f32 4 33 128 'g (list 1 3))
+  (test-bwd! sess 'f32 4 17 192 'p (list 2))
+  (test-bwd! sess 'f32 5 1 64 'g (list 0 4)) (test-bwd! sess 'f32 5 1 64 'p (list 1 3)) (test-bwd! sess 'f32 4 16 64 'g (list 0 3))
+  (test-bwd! sess 'f32 4 16 64 'p (list 1 2)) (test-bwd! sess 'f32 3 32 64 'g (list 0 2)) (test-bwd! sess 'f32 3 32 128 'p (list 1))
+  (test-emb-oob! sess)
+  (print "[PASS] Gate 2a: FlashAttention-2 fwd / bwd FP64 parity (bf16 < 1e-2, f16 < 1e-3, f32 < 1e-5) + canaries")
+  t)
+
+;; Item ids of the OOB case (V = 5): negative, >= V and a 2^32 + 1 id (low word 1) read a zero item row and scatter
+;; nothing; ids 2 and 4 are valid.
+(def- oob-ids () -> (list i64)
+  (list -1 5 2 -7 4294967297 2 4 -3))
+
+;; True when id is a valid item row.
+(def- id-ok-p ((id i64) (v i64)) -> bool
+  (and (fx>= id 0) (fx< id v)))
+
+;; x0[c] of global row r: items[id] (zero row for an out-of-range id) + pos[r % sl].
+(def- emb-x0 ((items f32-vec) (pos f32-vec) (id i64) (v i64) (sl i64) (d i64) (r i64) (c i64)) -> f64
+  (f64+ (if (id-ok-p id v) (f64 (at items (fx+ (fx* id d) c))) 0.0) (f64 (at pos (fx+ (fx* (fxmod r sl) d) c)))))
+
+;; xhat row of x0 (natural LayerNorm statistics, eps 1e-5) and its rstd: (xhat . rstd).
+(def- ln-row ((x0 (fn (i64) f64)) (d i64)) -> (pair f64-vec f64)
+  (let* ((mean (f64/ (sum-k x0 0 d 0.0) (f64 d)))
+         (var (f64/ (sum-k (lambda ((c i64)) -> f64 (let ((e (f64- (funcall x0 c) mean))) (f64* e e))) 0 d 0.0) (f64 d)))
+         (rstd (f64/ 1.0 (f64sqrt (f64+ var 1.0e-5)))))
+    (cons (fill-v (lambda ((c i64)) -> f64 (f64* (f64- (funcall x0 c) mean) rstd)) 0 d (f64-vec-make d 0.0)) rstd)))
+
+;; dx0 row of LayerNorm backward for upstream g = gscale gp[b] w: rstd (g - mean(g) - xhat mean(g xhat)).
+(def- ln-dx ((xr (pair f64-vec f64)) (gp f32-vec) (w f32-vec) (b i64) (gscale f64) (d i64)) -> f64-vec
+  (let* ((xh (car xr)) (g (lambda ((c i64)) -> f64 (f64* (f64* gscale (f64 (at gp (fx+ (fx* b d) c)))) (f64 (at w c)))))
+         (mg (f64/ (sum-k g 0 d 0.0) (f64 d)))
+         (mgx (f64/ (sum-k (lambda ((c i64)) -> f64 (f64* (funcall g c) (at xh c))) 0 d 0.0) (f64 d))))
+    (fill-v (lambda ((c i64)) -> f64 (f64* (cdr xr) (f64- (f64- (funcall g c) mg) (f64* (at xh c) mgx)))) 0 d (f64-vec-make d 0.0))))
+
+;; Live fused embedding + LayerNorm forward and LayerNorm backward + scatter with out-of-range item ids (B = 2,
+;; S = 4, D = 32, V = 5): y matches FP64 with a zero item row, ditems rows no valid id hits stay exactly zero.
+(def- test-emb-oob! ((sess rt/RtSession)) -> bool (!io !fs !fs-ro !net !try)
+  (let* ((b 2) (sl 4) (d 32) (v 5) (nr (fx* b sl)) (nb (fa/ln-bwd-nb)) (idl (oob-ids)) (gscale (f64/ 1.0 (f64 sl)))
+         (items (gen-vec (fx* v d) 31 1.0)) (pos (gen-vec (fx* sl d) 32 0.5)) (w (gen-vec d 33 1.0)) (bb (gen-vec d 34 0.2))
+         (gp (gen-vec (fx* b d) 35 1.0))
+         (tid (ok "ids" (xr/ml-upload-tensor! sess (ten/tensor-from-i64-list (list nr) idl)))) (hid (ten/tensor-rt-handle tid))
+         (hi (up! sess 'f32 items)) (hp (up! sess 'f32 pos)) (hw (up! sess 'f32 w)) (hb (up! sess 'f32 bb)) (hg (up! sess 'f32 gp))
+         (hy (ok "fy" (rt/rt-fill sess "f32" (fx+ 1 (fx* nr d)) 7.0)))
+         (hdi (up! sess 'f32 (put (f32-vec-make (fx+ 1 (fx* v d)) 0.0) (fx* v d) 7.0)))
+         (hdp (ok "fdp" (rt/rt-fill sess "f32" (fx* nb (fx* sl d)) 0.0)))
+         (hdw (ok "fdw" (rt/rt-fill sess "f32" (fx* (fx* sl nb) d) 0.0))) (hdb (ok "fdb" (rt/rt-fill sess "f32" (fx* (fx* sl nb) d) 0.0)))
+         (kf (load-ptx! sess (fa/emb-ln-fwd-name 'f32 sl d 'f32 nil) (fa/fa-ptx-module (list (fa/emb-ln-fwd-ptx 'f32 sl d 'f32 nil))) 256))
+         (_f (ok "emb fwd" (rt/rt-kernel-launch sess kf (list b 1 1) (list 256 1 1) nil
+                                                (list (list 'ro 'i64 hid) (list 'ro 'f32 hi) (list 'ro 'f32 hp) (list 'ro 'f32 hw) (list 'ro 'f32 hb)
+                                                      (list 'mut 'f32 hy) (list 's 'u32 v) (list 's 'f32 1.0e-5)))))
+         (kb (load-ptx! sess (fa/ln-bwd-emb-name sl d nil) (fa/fa-ptx-module (list (fa/ln-bwd-emb-ptx sl d nil))) 256))
+         (_b (ok "emb bwd" (rt/rt-kernel-launch sess kb (list sl nb 1) (list 256 1 1) nil
+                                                (list (list 'ro 'i64 hid) (list 'ro 'f32 hi) (list 'ro 'f32 hp) (list 'ro 'f32 hw) (list 'ro 'f32 hg)
+                                                      (list 'mut 'f32 hdi) (list 'mut 'f32 hdp) (list 'mut 'f32 hdw) (list 'mut 'f32 hdb)
+                                                      (list 's 'u32 b) (list 's 'u32 v) (list 's 'f32 1.0e-5) (list 's 'f32 gscale)))))
+         (y (down! sess 'f32 hy)) (di (down! sess 'f32 hdi))
+         (ids-v (apply vec idl))
+         (lnr (lambda ((r i64)) -> (pair f64-vec f64) (ln-row (lambda ((c i64)) -> f64 (emb-x0 items pos (at ids-v r) v sl d r c)) d)))
+         (yref (fill-v (lambda ((idx i64)) -> f64 (let ((c (fxmod idx d)))
+                                                     (f64+ (f64* (at (car (funcall lnr (fx/ idx d))) c) (f64 (at w c))) (f64 (at bb c)))))
+                       0 (fx* nr d) (f64-vec-make (fx* nr d) 0.0)))
+         (dref (fill-v (lambda ((idx i64)) -> f64
+                         (sum-k (lambda ((r i64)) -> f64 (if (fx= (at ids-v r) (fx/ idx d)) (at (ln-dx (funcall lnr r) gp w (fx/ r sl) gscale d) (fxmod idx d)) 0.0))
+                                0 nr 0.0))
+                       0 (fx* v d) (f64-vec-make (fx* v d) 0.0)))
+         (ey (let ((e (err2 y 0 d yref nr d 0 0.0 0.0))) (rel-of (car e) (cdr e))))
+         (ed (let ((e (err2 di 0 d dref v d 0 0.0 0.0))) (rel-of (car e) (cdr e)))))
+    (free-all! sess (list hid hi hp hw hb hg hy hdi hdp hdw hdb))
+    (check (cat "emb OOB fwd rel=" (str ey)) (f64< ey 1.0e-5))
+    (check (cat "emb OOB bwd ditems rel=" (str ed)) (f64< ed 1.0e-5))
+    (check "emb OOB untouched ditems rows exactly zero" (zero-rows-p di d (list 0 1 3)))
+    (check "emb OOB valid ditems rows nonzero" (not (zero-rows-p di d (list 2))))
+    (check "emb OOB canaries" (and (f64= (at y (fx* nr d)) 7.0) (f64= (at di (fx* v d)) 7.0)))
+    (print (cat "  emb-ln OOB item ids fwd rel=" (str ey) " bwd ditems rel=" (str ed)))
+    t))
+
+;; True when every element of rows rs (width d) of x is exactly zero.
+(def- zero-rows-p ((x f32-vec) (d i64) (rs (list i64))) -> bool
+  (cond ((null rs) t)
+        ((f64= (sum-k (lambda ((c i64)) -> f64 (let ((e (f64 (at x (fx+ (fx* (car rs) d) c))))) (f64* e e))) 0 d 0.0) 0.0) (zero-rows-p x d (cdr rs)))
+        (t nil)))
+
+;; ---------------------------------------------------------------------------
+;; Gate 2b: fused Session Ranker plans
+;; ---------------------------------------------------------------------------
+
+;; Uploads every tensor of a host map.
+(def- upload! ((sess rt/RtSession) (host (map str ten/Tensor)) (ks (list str)) (acc (map str ten/Tensor))) -> (map str ten/Tensor) (!io !fs !net !try)
+  (if (null ks) acc (upload! sess host (cdr ks) (put acc (car ks) (ok (car ks) (xr/ml-upload-tensor! sess (get host (car ks))))))))
+
+;; Values of keys ks.
+(def- at-keys ((m (map str ten/Tensor)) (ks (list str))) -> (list ten/Tensor)
+  (if (null ks) nil (cons (get m (car ks)) (at-keys m (cdr ks)))))
+
+;; Puts ks[i] -> xs[i].
+(def- zip-into ((ks (list str)) (xs (list ten/Tensor)) (acc (map str ten/Tensor))) -> (map str ten/Tensor)
+  (if (null ks) acc (zip-into (cdr ks) (cdr xs) (put acc (car ks) (car xs)))))
+
+;; a with b's values at ks.
+(def- merge-into ((a (map str ten/Tensor)) (b (map str ten/Tensor)) (ks (list str))) -> (map str ten/Tensor)
+  (if (null ks) a (merge-into (put a (car ks) (get b (car ks))) b (cdr ks))))
+
+;; Sub-map at ks.
+(def- pick ((m (map str ten/Tensor)) (ks (list str)) (acc (map str ten/Tensor))) -> (map str ten/Tensor)
+  (if (null ks) acc (pick m (cdr ks) (put acc (car ks) (get m (car ks))))))
+
+;; Realizes a lazy map into acc.
+(def- realize! ((sess rt/RtSession) (lazy (map str ten/Tensor)) (acc (map str ten/Tensor))) -> (map str ten/Tensor) (!io !fs !net !try)
+  (let* ((ks (map-keys lazy)) (outs (ok "realize" (xr/ml-run! sess (at-keys lazy ks) nil)))) (zip-into ks outs acc)))
+
+;; Handles of tensors.
+(def- handles ((ts (list ten/Tensor))) -> (list i64)
+  (if (null ts) nil (cons (ten/tensor-rt-handle (car ts)) (handles (cdr ts)))))
+
+;; Session parameters (f32 masters, the CR9 / CR11 model and data) and inputs on device.
+(def- session-data! ((sess rt/RtSession) (b i64) (sl i64) (v i64) (d i64) (fu i64) (hid i64)) -> (map str ten/Tensor) (!io !fs !net !try)
+  (let* ((params (bl/init-session 81 v sl d fu hid))
+         (host (put (put (put params "a.ids" (ten/tensor-from-i64-list (list b sl) (ids 15 (fx* b sl) v nil)))
+                         "a.u" (ten/tensor-from-f32-list (list b fu) (labels 17 (fx* b fu) nil)))
+                    "a.y" (ten/tensor-from-f32-list (list b 1) (labels 19 b nil)))))
+    (upload! sess host (map-keys host) (map))))
+
+;; Trained parameter keys of the session ranker.
+(def- pkeys () -> (list str)
+  (list "items" "pos" "ln.w" "ln.b" "proj.0.w" "proj.0.b" "proj.1.w" "proj.1.b" "proj.2.w" "proj.2.b" "proj.3.w" "proj.3.b"
+        "head.0.w" "head.0.b" "head.1.w" "head.1.b"))
+
+;; Reference outputs of the graph path at f32 (train: loss + pkeys gradients).
+(def- ref-outs ((train bool) (m (map str ten/Tensor))) -> (list ten/Tensor)
+  (if train
+    (let ((vg (ag/value-and-grad (lambda (q) (bl/session-loss 'f32 (merge-into m q (pkeys)) (get m "a.ids") (get m "a.u") (get m "a.y")))
+                                 (pick m (pkeys) (map)))))
+      (cons (car vg) (at-keys (cdr vg) (pkeys))))
+    (list (bl/session-forward 'f32 m (get m "a.ids") (get m "a.u")))))
+
+;; Inference map: packed Q | K, matrices and biases resident in the plan dtype (packed with session-pack-qkv-params).
+(def- infer-map! ((sess rt/RtSession) (m (map str ten/Tensor)) (dt sym)) -> (map str ten/Tensor) (!io !fs !net !try)
+  (let* ((pk (bl/session-pack-qkv-params m))
+         (ks (list "qk.w" "qk.b" "proj.2.w" "proj.2.b" "proj.3.w" "proj.3.b" "head.0.w" "head.0.b" "head.1.w" "head.1.b")))
+    (realize! sess (cast-keys pk ks dt (map)) m)))
+
+;; Casts the tensors at ks to dt.
+(def- cast-keys ((m (map str ten/Tensor)) (ks (list str)) (dt sym) (acc (map str ten/Tensor))) -> (map str ten/Tensor)
+  (if (null ks) acc (cast-keys m (cdr ks) dt (put acc (car ks) (bl/t-to (get m (car ks)) dt)))))
+
+;; Frees the tensors at ks of mm that are not the same handles as in m (fresh casts / packs).
+(def- free-new! ((sess rt/RtSession) (mm (map str ten/Tensor)) (m (map str ten/Tensor)) (ks (list str))) -> bool (!io !net !try)
+  (if (null ks) t
+    (let ((h (ten/tensor-rt-handle (get mm (car ks)))))
+      (if (and (has m (car ks)) (fx= h (ten/tensor-rt-handle (get m (car ks))))) t (rt/rt-free sess h))
+      (free-new! sess mm m (cdr ks)))))
+
+;; Loads every kernel of a session plan.
+(def- load-all! ((sess rt/RtSession) (ks (list pf/KSpec)) (acc (map str i64))) -> (map str i64) (!io !fs !net !try)
+  (if (null ks) acc
+    (load-all! sess (cdr ks) (put acc (pf/kspec-name (car ks)) (load-ptx! sess (pf/kspec-name (car ks)) (pf/kspec-ptx (car ks)) (pf/kspec-threads (car ks)))))))
+
+;; Handle refs of keys ks.
+(def- refs-of ((m (map str ten/Tensor)) (ks (list str)) (acc (map str str))) -> (map str str)
+  (if (null ks) acc (refs-of m (cdr ks) (put acc (car ks) (cat "h:" (str (ten/tensor-rt-handle (get m (car ks)))))))))
+
+;; Device rel-l2 of a against b (both reduced on the GPU).
+(def- rel! ((sess rt/RtSession) (a ten/Tensor) (b ten/Tensor)) -> f64 (!io !fs !fs-ro !net !try)
+  (let* ((af (ten/t-reshape (bl/t-to-f32 a) (list (ten/tensor-numel a)))) (bf (ten/t-reshape (bl/t-to-f32 b) (list (ten/tensor-numel b))))
+         (df (ops/t-sub af bf))
+         (outs (ok "rel" (xr/ml-run! sess (list (ops/t-sum (ops/t-mul df df) nil nil) (ops/t-sum (ops/t-mul bf bf) nil nil)) nil)))
+         (e2 (at (down! sess 'f32 (ten/tensor-rt-handle (car outs))) 0)) (r2 (at (down! sess 'f32 (ten/tensor-rt-handle (cadr outs))) 0)))
+    (free-all! sess (handles outs))
+    (rel-of (f64 e2) (f64 r2))))
+
+;; Per-call wall times (ns) of n PLAN_RUN calls (outputs freed after each).
+(def- plan-ns! ((sess rt/RtSession) (pid i64) (n i64) (acc (list i64))) -> (list i64) (!io !net !try)
+  (if (fx<= n 0) acc
+    (let* ((t0 (sys-time-ns)) (hs (ok "PLAN_RUN" (rt/rt-plan-run sess pid nil nil))) (t1 (sys-time-ns)))
+      (free-all! sess hs)
+      (plan-ns! sess pid (fx- n 1) (cons (fx- t1 t0) acc)))))
+
+;; Per-call wall times (ns) of n ml-plan-run! calls.
+(def- graph-ns! ((sess rt/RtSession) (pl xr/RtPlan) (ins (list ten/Tensor)) (n i64) (acc (list i64))) -> (list i64) (!io !fs !net !try)
+  (if (fx<= n 0) acc
+    (let* ((t0 (sys-time-ns)) (outs (ok "run" (xr/ml-plan-run! sess pl ins nil))) (t1 (sys-time-ns)))
+      (free-all! sess (handles outs))
+      (graph-ns! sess pl ins (fx- n 1) (cons (fx- t1 t0) acc)))))
+
+;; Median of ns samples in microseconds.
+(def- median-us ((xs (list i64))) -> f64
+  (let ((v (s/sort-f64s (to-f64s xs nil)))) (if (null v) 0.0 (f64/ (nth (fx/ (length v) 2) v) 1000.0))))
+
+;; i64 list as f64 list.
+(def- to-f64s ((xs (list i64)) (acc (list f64))) -> (list f64)
+  (if (null xs) acc (to-f64s (cdr xs) (cons (f64 (car xs)) acc))))
+
+;; Output tensors of a fused plan run (every output is f32).
+(def- wrap ((hs (list i64)) (names (list str)) (m (map str ten/Tensor)) (b i64)) -> (list ten/Tensor)
+  (if (null hs) nil (cons (ten/tensor-from-rt-handle (car hs) 'f32 (shape-of (car names) m b)) (wrap (cdr hs) (cdr names) m b))))
+
+;; Shape of a fused-plan output.
+(def- shape-of ((nm str) (m (map str ten/Tensor)) (b i64)) -> (list i64)
+  (cond ((equal nm "logits") (list b 1)) ((equal nm "loss") (list 1))
+        ((equal nm "qkv.w") (let ((sh (ten/tensor-shape (get m "proj.0.w")))) (list (fx* 3 (car sh)) (cadr sh))))
+        ((equal nm "qkv.b") (list (fx* 3 (car (ten/tensor-shape (get m "proj.0.b"))))))
+        (t (ten/tensor-shape (get m nm)))))
+
+;; Reference tensor of a fused-plan output (stacked gradients as concatenations).
+(def- ref-of ((nm str) (rmap (map str ten/Tensor))) -> ten/Tensor
+  (cond ((equal nm "qkv.w") (ops/t-concat (list (get rmap "proj.0.w") (get rmap "proj.1.w") (get rmap "proj.2.w")) 0))
+        ((equal nm "qkv.b") (ops/t-concat (list (get rmap "proj.0.b") (get rmap "proj.1.b") (get rmap "proj.2.b")) 0))
+        (t (get rmap nm))))
+
+;; Worst rel-l2 over the outputs.
+(def- cmp-all! ((sess rt/RtSession) (names (list str)) (got (list ten/Tensor)) (rmap (map str ten/Tensor)) (worst f64)) -> f64 (!io !fs !fs-ro !net !try)
+  (if (null names) worst
+    (let ((e (rel! sess (car got) (ref-of (car names) rmap))))
+      (cmp-all! sess (cdr names) (cdr got) rmap (if (f64> e worst) e worst)))))
+
+;; PyTorch A100 references of the cell (best gated arm, microseconds): 16-bit infer AOTInductor, 16-bit train
+;; torch.compile(max-autotune), f32 infer AOTInductor, f32 train torch.compile.
+(def- pytorch-us ((dt sym) (train bool)) -> f64
+  (cond ((and (eq dt 'f32) train) 5816.0) ((eq dt 'f32) 1668.3) (train 1616.1) (t 318.1)))
+
+;; Session parity tolerance against the f32 graph (16-bit inputs / weights round once more than the graph).
+(def- sess-tol ((dt sym) (train bool)) -> f64
+  (cond ((eq dt 'f32) 1.0e-5) (train 8.0e-2) ((eq dt 'f16) 3.0e-3) (t 2.0e-2)))
+
+;; One Session cell: fused plan vs the f32 graph (parity on the third CUDA Graph replay, so replayed zero-filled
+;; accumulators are covered), then timing of both.
+(def- session-cell! ((sess rt/RtSession) (m (map str ten/Tensor)) (p sym) (train bool) (dims (list i64)) (iters i64) (perf bool)) -> f64
+  (!io !fs !fs-ro !net !exec !try)
+  (let* ((b (at dims 0)) (dt (pf/session-dt p))
+         (c (pf/make-sesscfg p train b (at dims 1) (at dims 3) (at dims 2) (at dims 4) (at dims 5)))
+         (kids (load-all! sess (pf/session-flash-kernels c) (map)))
+         (mm (if train m (infer-map! sess m dt)))
+         (plan (pf/session-flash-plan-compile! c kids (refs-of mm (pf/session-input-keys c) (map))))
+         (pid (ok "plan-create" (rt/rt-plan-create sess 0 (pf/sessplan-out-regs plan) (pf/sessplan-lines plan))))
+         (_rep (free-all! sess (append (ok "replay 1" (rt/rt-plan-run sess pid nil nil)) (ok "replay 2" (rt/rt-plan-run sess pid nil nil)))))
+         (hs (ok "plan-run" (rt/rt-plan-run sess pid nil nil)))
+         (ins (at-keys m (map-keys m)))
+         (rpl (ok "ref compile" (xr/ml-plan-compile! sess ins (ref-outs train m))))
+         (routs (ok "ref run" (xr/ml-plan-run! sess rpl ins nil)))
+         (rmap (if train (zip-into (cons "loss" (pkeys)) routs (map)) (put (map) "logits" (car routs))))
+         (worst (cmp-all! sess (pf/sessplan-out-names plan) (wrap hs (pf/sessplan-out-names plan) m b) rmap 0.0))
+         (_f (free-all! sess (append hs (handles routs))))
+         (_w (plan-ns! sess pid 5 nil))
+         (us (median-us (plan-ns! sess pid iters nil)))
+         (gus (median-us (graph-ns! sess rpl ins 3 nil)))
+         (pt (pytorch-us dt train)))
+    (rt/rt-plan-free sess pid) (xr/ml-plan-free! sess rpl)
+    (if (not train) (free-new! sess mm m (list "qk.w" "qk.b" "proj.2.w" "proj.2.b" "proj.3.w" "proj.3.b" "head.0.w" "head.0.b" "head.1.w" "head.1.b")) t)
+    (check (cat "session " (str p) (if train " train" " infer") " worst rel=" (str worst)) (f64< worst (sess-tol dt train)))
+    (check (cat "session " (str p) " fused plan faster than the graph path") (or (not perf) (f64< us gus)))
+    (print (cat "  CR12_SESSION " (str p) (if train " train" " infer") " fused_us=" (str us) " graph_path_us=" (str gus)
+                " pytorch_a100_us=" (str pt) " vs_pytorch=" (str (f64/ pt us)) "x worst_rel=" (str worst)
+                " plan_lines=" (str (length (pf/sessplan-lines plan)))))
+    us))
+
+;; Gate 2b over bf16 / f16 / f32 x infer / train at the CR9 / CR11 Session Ranker shape.
+(def- gate-session! ((sess rt/RtSession)) -> bool (!io !fs !fs-ro !net !exec !try)
+  (let* ((dims (list 512 64 20000 256 16 512)) (m (session-data! sess 512 64 20000 256 16 512)))
+    (session-cell! sess m 'bf16 nil dims 30 t) (session-cell! sess m 'bf16 t dims 20 t)
+    (session-cell! sess m 'f16 nil dims 30 t) (session-cell! sess m 'f16 t dims 20 t)
+    (session-cell! sess m 'f32 nil dims 20 t) (session-cell! sess m 'f32 t dims 10 t)
+    (free-all! sess (handles (at-keys m (map-keys m))))
+    (print "[PASS] Gate 2b: fused Session Ranker infer / train (bf16, f16, f32) parity vs the f32 graph path")
+    t))
+
+;; ---------------------------------------------------------------------------
+;; Gate 2c: MTML f32 batched vs unbatched
+;; ---------------------------------------------------------------------------
+
+;; Mean BCE of task i's logits.
+(def- task-bce ((z ten/Tensor) (y ten/Tensor) (i i64)) -> ten/Tensor
+  (rec/bce-with-logits z (ten/t-slice y 1 i (fx+ i 1)) nil 'mean))
+
+;; Adds the BCE terms of tasks i, i + 1, ... to acc.
+(def- mtml-loss2 ((logits (list ten/Tensor)) (y ten/Tensor) (i i64) (acc ten/Tensor)) -> ten/Tensor
+  (if (null logits) acc (mtml-loss2 (cdr logits) y (fx+ i 1) (ops/t-add acc (task-bce (car logits) y i)))))
+
+;; MTML outputs (batched or unbatched f32 graph; train: loss + every gradient).
+(def- mtml-outs ((batched bool) (train bool) (m (map str ten/Tensor)) (pk (list str))) -> (list ten/Tensor)
+  (let ((fwd (lambda (q) (if batched (bl/mtml-forward 'f32 q 8 4 (get q "a.x")) (bl/mtml-forward-unbatched 'f32 q 8 4 (get q "a.x"))))))
+    (if train
+      (let ((vg (ag/value-and-grad (lambda (q) (let ((ls (funcall fwd (merge-into m q pk))))
+                                                 (mtml-loss2 (cdr ls) (get m "a.y") 1 (task-bce (car ls) (get m "a.y") 0))))
+                                   (pick m pk (map)))))
+        (cons (car vg) (at-keys (cdr vg) pk)))
+      (funcall fwd m))))
+
+;; Worst rel-l2 over paired outputs.
+(def- worst! ((sess rt/RtSession) (a (list ten/Tensor)) (b (list ten/Tensor)) (w f64)) -> f64 (!io !fs !fs-ro !net !try)
+  (if (null a) w (let ((e (rel! sess (car a) (car b)))) (worst! sess (cdr a) (cdr b) (if (f64> e w) e w)))))
+
+;; One MTML cell: batched vs unbatched parity and per-call timing.
+(def- mtml-cell! ((sess rt/RtSession) (m (map str ten/Tensor)) (pk (list str)) (train bool)) -> bool (!io !fs !fs-ro !net !exec !try)
+  (let* ((ins (at-keys m (map-keys m)))
+         (pu (ok "mtml unbatched" (xr/ml-plan-compile! sess ins (mtml-outs nil train m pk))))
+         (pb (ok "mtml batched" (xr/ml-plan-compile! sess ins (mtml-outs t train m pk))))
+         (ou (ok "run u" (xr/ml-plan-run! sess pu ins nil))) (ob (ok "run b" (xr/ml-plan-run! sess pb ins nil)))
+         (w (worst! sess ob ou 0.0))
+         (_f (free-all! sess (append (handles ou) (handles ob))))
+         (_w (graph-ns! sess pb ins 2 (graph-ns! sess pu ins 2 nil)))
+         (tu (median-us (graph-ns! sess pu ins 7 nil))) (tb (median-us (graph-ns! sess pb ins 7 nil))))
+    (xr/ml-plan-free! sess pu) (xr/ml-plan-free! sess pb)
+    (check (cat "mtml f32 batched vs unbatched rel=" (str w)) (f64< w (if train 1.0e-4 1.0e-5)))
+    (print (cat "  CR12_MTML f32 " (if train "train" "infer") " unbatched_us=" (str tu) " batched_us=" (str tb)
+                " speedup=" (str (f64/ tu tb)) "x pytorch_a100_us=" (if train "10738.0" "3825.9") " worst_rel=" (str w)))
+    t))
+
+;; Gate 2c at the CR9 / CR11 MTML shape (B = 4096, 8 experts, 4 tasks).
+(def- gate-mtml! ((sess rt/RtSession)) -> bool (!io !fs !fs-ro !net !exec !try)
+  (let* ((b 4096) (params (bl/init-mtml 71 512 1024 512 256 8 4))
+         (m0 (upload! sess params (map-keys params) (map)))
+         (m (upload! sess (put (put (map) "a.y" (ten/tensor-from-f32-list (list b 4) (labels 13 (fx* 4 b) nil)))
+                               "a.x" (ten/tensor-from-f32-list (list b 512) (labels 23 (fx* 512 b) nil))) (list "a.y" "a.x") m0)))
+    (check "mtml-batched-p f32" (and (bl/mtml-batched-p 'f32) (bl/mtml-batched-p 'bf16) (not (bl/mtml-batched-p 'bf16-legacy))))
+    (mtml-cell! sess m (map-keys params) nil)
+    (mtml-cell! sess m (map-keys params) t)
+    (free-all! sess (handles (at-keys m (map-keys m))))
+    (print "[PASS] Gate 2c: MTML f32 runs batched (stacked MMoE) with unbatched parity")
+    t))
+
+;; ---------------------------------------------------------------------------
+;; Gate 3: compute-sanitizer
+;; ---------------------------------------------------------------------------
+
+;; Small-shape attention + session workload run under a sanitizer daemon.
+(def- sanitize-work! ((sess rt/RtSession)) -> bool (!io !fs !fs-ro !net !exec !try)
+  (test-fwd! sess 'bf16 3 64 256 'ol (list 1)) (test-fwd! sess 'f16 3 33 64 'mxh (list 2)) (test-fwd! sess 'f32 2 64 128 'ml (list 1))
+  (test-fwd! sess 'bf16 2 17 96 'ml (list 0)) (test-fwd! sess 'f32 2 33 64 'mx (list 1)) (test-fwd! sess 'f16 2 64 128 'm (list 0))
+  (test-bwd! sess 'bf16 3 64 256 'p (list 1)) (test-bwd! sess 'f16 2 33 64 'g (list 0)) (test-bwd! sess 'f32 2 64 128 'g (list 1))
+  (test-bwd! sess 'f32 2 17 64 'p (list 0))
+  (test-bwd! sess 'f32 2 1 64 'g (list 1)) (test-bwd! sess 'f32 2 1 64 'p (list 0)) (test-bwd! sess 'f32 2 16 64 'g (list 1))
+  (test-bwd! sess 'f32 2 16 64 'p (list 0)) (test-bwd! sess 'f32 2 32 64 'g (list 1)) (test-bwd! sess 'f32 2 32 64 'p (list 0))
+  (test-emb-oob! sess)
+  (let* ((dims (list 8 64 50 64 4 32)) (m (session-data! sess 8 64 50 64 4 32)))
+    (session-cell! sess m 'bf16 nil dims 1 nil) (session-cell! sess m 'f16 t dims 1 nil) (session-cell! sess m 'f32 t dims 1 nil)
+    (free-all! sess (handles (at-keys m (map-keys m)))))
+  t)
+
+;; Runs the sanitizer workload with one compute-sanitizer tool; the log must report no errors / hazards.
+(def- sanitize-tool! ((dir str) (bin str) (cs str) (tool str)) -> bool (!io !fs !fs-ro !net !exec !try)
+  (let* ((log (sh/path-join dir (cat tool ".log"))) (path (sh/path-join dir (cat "cuda-" tool)))
+         (_w (check (cat "write " tool " launcher")
+                    (sh/write-atomic path (cat "#!/bin/sh\nexec '" cs "' --tool " tool " --log-file '" log "' '"
+                                               (s/replace-all bin "'" "'\"'\"'") "' \"$@\"\n") 448)))
+         (sess (ok (cat tool " daemon") (rt/rt-start path "cuda")))
+         (_r (sanitize-work! sess))
+         (_s (rt/rt-stop sess))
+         (txt (read-file log)))
+    (check (cat "compute-sanitizer " tool ": " txt)
+           (if (equal tool "racecheck") (s/contains txt "RACECHECK SUMMARY: 0 hazards") (s/contains txt "ERROR SUMMARY: 0 errors")))
+    (print (cat "[PASS] Gate 3: compute-sanitizer --tool " tool " clean over every attention kernel + both fused session plans"))
+    t))
+
+;; True for a sanitizer run (ALIEN_CR12_SANITIZE=1), which skips the full-size Gate 2.
+(def- sanitize-only-p () -> bool !exec
+  (equal (sh/getenv-or "ALIEN_CR12_SANITIZE" "") "1"))
+
+;; Gate 3 (opt-in: ALIEN_CR12_SANITIZE=1).
+(def- gate3! ((dir str) (bin str)) -> bool (!io !fs !fs-ro !net !exec !try)
+  (let* ((p0 (sh/which "compute-sanitizer"))
+         (cs (cond ((not (null p0)) p0) ((sh/exec-p "/usr/local/cuda-12.8/bin/compute-sanitizer") "/usr/local/cuda-12.8/bin/compute-sanitizer") (t ""))))
+    (cond ((not (equal (sh/getenv-or "ALIEN_CR12_SANITIZE" "") "1")) (print "[SKIP] Gate 3: compute-sanitizer (set ALIEN_CR12_SANITIZE=1)"))
+          ((equal cs "") (print "[SKIP] Gate 3: compute-sanitizer not found"))
+          (t (sanitize-tool! dir bin cs "memcheck") (sanitize-tool! dir bin cs "racecheck")))
+    t))
+
+;; ---------------------------------------------------------------------------
+;; Entry point
+;; ---------------------------------------------------------------------------
+
+;; ALIEN_ML_RT_BIN or the source-fingerprinted daemon.
+(def- daemon-bin () -> str (!io !fs !fs-ro !exec !try)
+  (let ((bin (sh/getenv-or "ALIEN_ML_RT_BIN" "")))
+    (if (equal bin "") (ok "rt-build-daemon" (rt/rt-build-daemon "." nil)) bin)))
+
+;; A launcher running the daemon with CUDA Graph plan replay (the North Star measurement mode).
+(def- cg-launcher! ((dir str) (bin str)) -> str (!fs !try)
+  (let ((path (sh/path-join dir "cuda-cr12")))
+    (check "write launcher" (sh/write-atomic path (cat "#!/bin/sh\nexport ALIEN_ML_PLAN_CGRAPH=1\nexec '" (s/replace-all bin "'" "'\"'\"'") "' \"$@\"\n") 448))
+    path))
+
+;; Main test entrypoint.
+(def main () -> i64 (!io !fs !fs-ro !net !exec !try)
+  (let* ((dir (sh/mktemp-dir "alien-cr12-w1"))
+         (_g1 (gate1! dir))
+         (bin (daemon-bin))
+         (gpu-r (rt/rt-start (cg-launcher! dir bin) "cuda")))
+    (if (or (not (eq (car gpu-r) 'ok)) (not (equal (rt/rtsession-backend (cdr gpu-r)) "cuda")))
+      (progn
+        (if (eq (car gpu-r) 'ok) (rt/rt-stop (cdr gpu-r)) t)
+        (if (equal (sh/getenv-or "ALIEN_ML_REQUIRE_CUDA" "") "1")
+          (error (cat "CR12-W1: CUDA daemon unavailable: " (format-sexp gpu-r)))
+          (print "[SKIP] Gate 2 / 3: CUDA daemon unavailable")))
+      (let* ((gpu (cdr gpu-r)) (h0 (live-handles gpu)))
+        (if (sanitize-only-p)
+          (progn (rt/rt-stop gpu) (print "[SKIP] Gate 2: ALIEN_CR12_SANITIZE=1 runs Gate 1 + Gate 3 only"))
+          (progn
+            (gate-attn! gpu) (gate-session! gpu) (gate-mtml! gpu)
+            (let ((h1 (live-handles gpu)))
+              (rt/rt-stop gpu)
+              (check (cat "GPU handle leak: " (str h0) " -> " (str h1)) (fx= h0 h1))
+              (print "[PASS] Gate 2: live CUDA FlashAttention-2 + fused Session Ranker + MTML f32 + 0 leaks"))))
+        (gate3! dir bin)))
+    (sh/rm-rf dir)
+    (print "M13_CR12_SESSION_FLASH_PASS")
+    0))

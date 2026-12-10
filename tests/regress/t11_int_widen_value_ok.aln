@@ -1,0 +1,15 @@
+;; regress: modes=o1,o2,gc64k
+;; Wave-T11 Feature 1: `i64 <: int <: num` and `f64 <: num` widen through parameters and returns, and the
+;; `num` runtime guard accepts a fixnum, a BigInt and an f64 alike (mixing exact and float operands in one
+;; arithmetic call, or computing on a `num` whose exactness is unknown, is a static type error since the
+;; Wave-T11 audit F3 fix).
+(def to-num-i ((x i64)) -> num x)
+(def to-num-f ((x f64)) -> num x)
+(def to-num-b ((x int)) -> num x)
+(def sum-int ((a int) (b int)) -> num (+ a b))
+
+(def main () -> i64 !io
+  (print (sum-int 2 3))
+  (print (to-num-f 0.5))
+  (print (to-num-i 7))
+  0)

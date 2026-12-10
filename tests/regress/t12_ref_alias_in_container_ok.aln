@@ -1,0 +1,6 @@
+;; regress: modes=o1,o2,gc64k,a64
+;; Wave-T12 feature 6: a refined alias used as a container element or map value is still just its base type
+;; there; only a directly refined binder, field or return carries the predicate.
+(type Port (i64 p (and (>= p 1) (<= p 65535))))
+(def total ((ps (vec Port))) -> i64 (+ (vec-ref ps 0) (vec-ref ps 1)))
+(def main () -> (list i64) (list (total (vec 80 443))))

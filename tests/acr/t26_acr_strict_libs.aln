@@ -1,0 +1,78 @@
+;;; tests/acr/t26_acr_strict_libs.aln -- ACR libraries end-to-end under --strict-types
+;;; Built by run-acr-tests.aln with --acr --strict-types (O1/O2, W=1/W=4): imports acr_net, acr_http and
+;;; acr_supervisor, serves HTTP/1.1 (exact, prefix and 404 routes, keep-alive and chunked streaming) to a
+;;; strict-typed client, and supervises a crashing child, so every typed library signature is exercised.
+
+(import acr_net :as net)
+(import acr_http :as http)
+(import acr_supervisor :as sup)
+
+;; Abort with label unless ok holds.
+(def- check ((label str) (ok bool)) -> bool
+  (if ok t (error (cat "t26_acr_strict_libs FAIL: " label))))
+
+;; GET /ping handler.
+(def- handle-ping ((req http/HttpReq)) -> http/HttpHandlerOut
+  (http/acr-http-text 200 "pong"))
+
+;; POST /echo handler echoing the request body as JSON.
+(def- handle-echo ((req http/HttpReq)) -> http/HttpHandlerOut
+  (http/acr-http-json 201 (cat "{\"echo\":\"" (get req ':body) "\"}")))
+
+;; Prefix handler reporting the matched path.
+(def- handle-api ((req http/HttpReq)) -> http/HttpHandlerOut !io
+  (http/acr-http-response 200 (map "x-route" "api") (cat "api:" (get req ':path))))
+
+;; Chunked streaming handler writing three chunks.
+(def- handle-stream ((req http/HttpReq)) -> http/HttpHandlerOut (!io !actors)
+  (let ((st (http/acr-http-stream-start req 200 (map "content-type" "text/plain"))))
+    (http/acr-http-stream-chunk st "a")
+    (http/acr-http-stream-chunk st "bb")
+    (http/acr-http-stream-chunk st "ccc")
+    (http/acr-http-stream-end st)))
+
+;; Child that crashes once its parent asks, so the supervisor restarts it.
+(def- crash-child () -> sym (!io !actors)
+  (let ((m (recv)))
+    (if (eq m 'crash) (error "t26 child crash") 'done)))
+
+;; Return the status code and body of a client response, or -1 and "" for nil.
+(def- resp-parts ((resp (? http/HttpClientResp))) -> (pair i64 str)
+  (if (null resp) (cons -1 "") (cons (get resp ':status) (get resp ':body))))
+
+;; Entry point: HTTP round trips and a supervised restart under --strict-types.
+(def xa-cli-main () -> i64 (!io !actors !dyn)
+  (let* ((router (http/acr-http-router
+                   (list (list "GET" "/ping" handle-ping)
+                         (list "POST" "/echo" handle-echo)
+                         (list 'prefix "GET" "/api/" handle-api)
+                         (list "GET" "/stream" handle-stream))))
+         (srv (http/acr-http-start 0 router (map ':read-timeout-ms 5000)))
+         (port (http/acr-http-port srv))
+         (r1 (resp-parts (http/acr-http-get "127.0.0.1" port "/ping")))
+         (r2 (resp-parts (http/acr-http-post "127.0.0.1" port "/echo" (map "content-type" "text/plain") "hi")))
+         (r3 (resp-parts (http/acr-http-get "127.0.0.1" port "/api/v1/items")))
+         (r4 (resp-parts (http/acr-http-get "127.0.0.1" port "/stream")))
+         (r5 (resp-parts (http/acr-http-get "127.0.0.1" port "/missing"))))
+    (check "ping" (and (fx= (car r1) 200) (equal (cdr r1) "pong")))
+    (check "echo" (and (fx= (car r2) 201) (equal (cdr r2) "{\"echo\":\"hi\"}")))
+    (check "prefix" (and (fx= (car r3) 200) (equal (cdr r3) "api:/api/v1/items")))
+    (check "stream" (and (fx= (car r4) 200) (equal (cdr r4) "abbccc")))
+    (check "404" (fx= (car r5) 404))
+    (check "stop" (http/acr-http-stop srv))
+    (let* ((sp (sup/start-supervisor-typed-opts 'one-for-one (list (sup/acr-child-spec 'kid crash-child)) 3 10))
+           (kids (recv-match ((list 'sup-ready p ks) :when (equal p sp) ks) ((:after 5000) nil)))
+           (kid (if (pairp kids) (nth 1 (car kids)) nil)))
+      (check "supervisor ready" (pidp kid))
+      (send kid 'crash)
+      (let ((restarted (recv-match
+                         ((list 'child-restarted 'kid old new n) (and (equal old kid) (pidp new)))
+                         ((:after 5000) nil))))
+        (check "supervisor restart" restarted)
+        (send sp 'stop)
+        (recv-match ((list 'sup-stopped p) :when (equal p sp) 'ok) ((:after 5000) 'timeout))
+        (let ((lp (net/acr-tcp-listen-opt 0)))
+          (check "acr_net typed listen" (not (null lp)))
+          (if (null lp) nil (net/acr-tcp-close (car lp)))
+          (print "PASS t26_acr_strict_libs: http=5/5 supervisor=restart net=ok")
+          0)))))

@@ -1,0 +1,4 @@
+;; regress: modes=o1,o2,gc64k
+;; N-19 review: branch-wrapped lambdas passed directly to a typed fn parameter are checked bidirectionally.
+(def take-fn ((f (fn (str) str))) -> str (funcall f "hi"))
+(def main () (take-fn (if t (lambda (x) (progn (+ x 1) "ok")) (lambda (x) x))))

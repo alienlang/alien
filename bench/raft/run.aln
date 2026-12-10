@@ -1,0 +1,279 @@
+#!/usr/bin/env alien-run
+;; Cross-language throughput benchmark runner for raft: in-memory 3-node Raft cluster
+;; committing 100,000 log entries (AppendEntries + CRC-32 wire encode/decode + quorum ack +
+;; commit + apply + deterministic commit-log SHA-256), comparing Alien -O2 against C -O3,
+;; Rust -O, Go, Node, and Python. Every arm's full canonical commit-log SHA-256 must match the
+;; Alien arm before any timing; runs are CPU-pinned with taskset in rotated interleaved rounds,
+;; measured with wait4 (wall, CPU, peak RSS) plus in-process best kernel time, recording uptime
+;; before and after.
+;; Usage: bench/raft/run.aln [--entries N] [--rounds R] [--reps K] [--cpu LIST] [--out FILE]
+(import bench :as bench)
+(import sh :as sh)
+(import sjson :as json)
+(import str :as s)
+
+;; Descriptor for one language comparator arm in the benchmark suite.
+(struct Arm (name str) (argv (list str)) (missing str) (version str) (reps-div i64))
+
+;; Parsed CLI options controlling output path, entry count, round count, kernel reps, and CPU pin.
+(struct Options (out str) (entries i64) (rounds i64) (reps i64) (cpu str))
+
+;; One measured run sample combining wait4 wall/CPU/RSS metrics with in-process best kernel time.
+(struct Sample (wall-ns i64) (cpu-us i64) (rss-kib i64) (kernel-ns i64))
+
+;; Parse a positive integer option value in [lo, hi], raising on invalid input.
+(def- int-opt ((v str) (lo i64) (hi i64) (flag str)) -> i64
+  (let ((x (s/parse-pos-int v)))
+    (if (and (numberp x) (fx>= x lo) (fx<= x hi))
+      x
+      (error (cat flag " requires an integer from " (str lo) " to " (str hi))))))
+
+;; Parse CLI flags --out, --entries, --rounds, --reps, and --cpu.
+(def- parse-opts ((args (list str)) (o Options)) -> Options
+  (let ((v (if (pairp (cdr args)) (cadr args) "")))
+    (cond
+      ((null args) o)
+      ((null (cdr args)) (error "missing option value"))
+      ((equal (car args) "--out")
+       (parse-opts (cddr args) (make-options v (options-entries o) (options-rounds o) (options-reps o) (options-cpu o))))
+      ((equal (car args) "--entries")
+       (parse-opts (cddr args) (make-options (options-out o) (int-opt v 1000 1000000 "--entries") (options-rounds o) (options-reps o) (options-cpu o))))
+      ((equal (car args) "--rounds")
+       (parse-opts (cddr args) (make-options (options-out o) (options-entries o) (int-opt v 3 51 "--rounds") (options-reps o) (options-cpu o))))
+      ((equal (car args) "--reps")
+       (parse-opts (cddr args) (make-options (options-out o) (options-entries o) (options-rounds o) (int-opt v 1 20 "--reps") (options-cpu o))))
+      ((equal (car args) "--cpu")
+       (parse-opts (cddr args) (make-options (options-out o) (options-entries o) (options-rounds o) (options-reps o) v)))
+      (t (error (cat "invalid option: " (car args)))))))
+
+;; Run a command and return trimmed stdout, raising on non-zero exit.
+(def- checked ((argv (list str)) (label str)) -> str !exec
+  (let ((r (sh/exec-cmd argv "")))
+    (if (fx= (at r 0) 0)
+      (s/trim (at r 1))
+      (error (cat label " failed (" (str (at r 0)) "): " (at r 2) " " (at r 1))))))
+
+;; Locate an executable by absolute path or PATH lookup ("" when missing).
+(def- locate ((tool str)) -> str (!fs-ro !exec)
+  (if (and (fx> (len tool) 0) (fx= (byte tool 0) 47))
+    (if (sh/exec-p tool) tool "")
+    (let ((p (sh/which tool))) (if (stringp p) p ""))))
+
+;; First line of a tool's version output.
+(def- probe-version ((bin str) (args (list str))) -> str !exec
+  (car (s/split-char (checked (cons bin args) "version probe") 10)))
+
+;; Build the Linux wait4 timing adapter from timer.c.
+(def- build-timer ((src str) (dir str)) -> str (!fs-ro !exec)
+  (let ((cc (locate "gcc")) (out (cat dir "/timer")))
+    (if (equal cc "")
+      (error "gcc is required to build timer.c")
+      (progn
+        (checked (list cc "-std=c11" "-O2" "-Wall" "-Wextra" "-Werror" "-o" out (cat src "/timer.c")) "timer build")
+        out))))
+
+;; Build one compiled comparator arm (C -O3, Rust -O, or Go stdlib) or return a skipped arm if absent.
+(def- compiled-arm ((name str) (tool str) (src-file str) (dir str)) -> Arm (!fs-ro !exec)
+  (let ((bin (locate tool)) (out (cat dir "/" name)))
+    (if (equal bin "")
+      (make-arm name nil (cat tool " not found") "" 1)
+      (progn
+        (checked (cond
+                   ((equal name "c") (list bin "-std=c11" "-O3" "-Wall" "-Wextra" "-Werror" "-o" out src-file))
+                   ((equal name "rust") (list bin "--edition=2021" "-O" "-D" "warnings" "-o" out src-file))
+                   (t (list "/usr/bin/env" "GOTOOLCHAIN=local" "GOFLAGS=" "GOPROXY=off" "GO111MODULE=off"
+                            "CGO_ENABLED=0" bin "build" "-o" out src-file)))
+                 (cat name " build"))
+        (make-arm name (list out) "" (probe-version bin (if (equal name "go") (list "version") (list "--version"))) 1)))))
+
+;; Build one interpreted comparator arm (Node or Python).
+(def- interp-arm ((name str) (bin str) (flags (list str)) (src-file str) (div i64)) -> Arm (!fs-ro !exec)
+  (if (equal (locate bin) "")
+    (make-arm name nil (cat bin " not found") "" div)
+    (make-arm name (append (list bin) flags (list src-file)) "" (probe-version bin (list "--version")) div)))
+
+;; Build the fresh Alien driver and all five comparator arms.
+(def- build-arms ((root str) (src str) (dir str)) -> (list Arm) (!fs-ro !exec)
+  (let* ((drv (cat dir "/alien-driver"))
+         (_b (checked (list (cat root "/build/alien") "-O2" "--lib-dir" (cat root "/lib")
+                            "--file" (cat src "/driver.aln") "--bin" drv)
+                      "Alien driver build"))
+         (argv (list drv "--call" "xa-cli-main" "--")))
+    (list (make-arm "alien" argv "" "-O2" 1)
+          (compiled-arm "c" "gcc" (cat src "/raft_c.c") dir)
+          (compiled-arm "rust" "rustc" (cat src "/raft_rs.rs") dir)
+          (compiled-arm "go" "go" (cat src "/raft_go.go") dir)
+          (interp-arm "node" "/usr/bin/node" nil (cat src "/raft_js.js") 1)
+          (interp-arm "python" "/usr/bin/python3" (list "-I") (cat src "/raft_py.py") 3))))
+
+;; Build the taskset-pinned command for one arm invocation.
+(def- arm-cmd ((a Arm) (n i64) (k i64) (verify str) (o Options) (timer (list str))) -> (list str)
+  (append (list "/usr/bin/taskset" "-c" (options-cpu o) "/usr/bin/env" "-u" "NODE_OPTIONS" "LC_ALL=C" "GOMAXPROCS=1"
+                "/usr/bin/timeout" "-k" "2" "600")
+          timer (arm-argv a) (list "commit100k" (str n) (str k)) (if (equal verify "") nil (list verify))))
+
+;; Run arm a once in verification mode and return the SHA-256 hex digest of its canonical output line.
+(def- precheck ((a Arm) (dir str) (o Options)) -> (values str str) (!fs-ro !exec)
+  (let ((path (cat dir "/commit100k." (arm-name a) ".out")))
+    (checked (arm-cmd a (options-entries o) 1 path o nil) (cat (arm-name a) " verification"))
+    (let ((txt (s/trim (read-file path))))
+      (values (s/bytes-to-hex (sha256 (read-file path))) txt))))
+
+;; Parse decimal digits of s starting at i.
+(def- digits ((s str) (i i64) (acc i64) (seen bool)) -> i64
+  (cond
+    ((and (fx< i (len s)) (fx>= (byte s i) 48) (fx<= (byte s i) 57))
+     (digits s (fx+ i 1) (fx+ (fx* acc 10) (fx- (byte s i) 48)) t))
+    (seen acc)
+    (t -1)))
+
+;; Parse integer immediately following key= in text, or -1.
+(def- field-after ((text str) (key str)) -> i64
+  (let ((p (string-find text key 0)))
+    (if (fx< p 0) -1 (digits text (fx+ p (len key)) 0 nil))))
+
+;; Run one timed sample of arm a through timer.c.
+(def- measure ((a Arm) (dir str) (timer str) (o Options)) -> Sample (!fs-ro !exec)
+  (let* ((stats (cat dir "/timing.stats"))
+         (k (let ((x (fx/ (options-reps o) (arm-reps-div a)))) (if (fx< x 1) 1 x)))
+         (out (checked (arm-cmd a (options-entries o) k "" o (list timer stats)) (cat (arm-name a) " sample")))
+         (fs (s/split-ws (read-file stats)))
+         (wall (s/parse-uint (car fs)))
+         (usr (s/parse-uint (cadr fs)))
+         (sys (s/parse-uint (nth 2 fs)))
+         (rss (s/parse-uint (nth 3 fs)))
+         (kern (field-after out "kernel_ns=")))
+    (if (and (fx= (len fs) 4) (numberp wall) (numberp usr) (numberp sys) (numberp rss) (fx> kern 0))
+      (make-sample wall (fx+ usr sys) rss kern)
+      (error (cat (arm-name a) " invalid sample: " out)))))
+
+;; Run one round across all eligible arms.
+(def- run-round ((as (list Arm)) (dir str) (timer str) (o Options) (acc (map str (list Sample))))
+  -> (map str (list Sample)) (!fs-ro !exec)
+  (if (null as)
+    acc
+    (let ((a (car as)))
+      (run-round (cdr as) dir timer o
+                 (put acc (arm-name a) (cons (measure a dir timer o) (get-or acc (arm-name a) nil)))))))
+
+;; Run left rotated interleaved rounds.
+(def- run-rounds ((as (list Arm)) (dir str) (timer str) (o Options) (left i64) (acc (map str (list Sample))))
+  -> (map str (list Sample)) (!fs-ro !exec)
+  (if (fx<= left 0)
+    acc
+    (run-rounds (append (cdr as) (list (car as))) dir timer o (fx- left 1) (run-round as dir timer o acc))))
+
+;; Project one integer field from each Sample.
+(def- vals ((f (fn (Sample) i64)) (xs (list Sample)) (acc (list i64))) -> (list i64)
+  (if (null xs) acc (vals f (cdr xs) (cons (funcall f (car xs)) acc))))
+
+;; Format nanoseconds as milliseconds with two decimal places.
+(def- fmt-ms ((ns i64)) -> str
+  (let* ((h (fx/ ns 10000)) (f (fxmod h 100)))
+    (cat (str (fx/ h 100)) "." (if (fx< f 10) "0" "") (str f))))
+
+;; Format x / y with two decimal places.
+(def- fmt-ratio ((x i64) (y i64)) -> str
+  (if (fx<= y 0) "-"
+    (let* ((h (fx/ (fx* x 100) y)) (f (fxmod h 100)))
+      (cat (str (fx/ h 100)) "." (if (fx< f 10) "0" "") (str f)))))
+
+;; Print and serialize one arm's median metrics.
+(def- summarize ((a Arm) (xs (list Sample)) (sha str) (n i64) (base-kern i64)) -> (map str any) !io
+  (let* ((wall (bench/median-i64 (vals sample-wall-ns xs nil)))
+         (cpu (bench/median-i64 (vals sample-cpu-us xs nil)))
+         (rss (bench/median-i64 (vals sample-rss-kib xs nil)))
+         (kern (bench/median-i64 (vals sample-kernel-ns xs nil)))
+         (kmin (bench/min-i64 (vals sample-kernel-ns xs nil)))
+         (eps (if (fx> kern 0) (fx/ (fx* n 1000000000) kern) 0)))
+    (print (cat "  " (s/pad-right (arm-name a) 8 " ")
+                " kernel=" (s/pad-left (fmt-ms kern) 8 " ") " ms (best " (fmt-ms kmin) ")"
+                "  throughput=" (s/pad-left (str eps) 8 " ") " entries/s"
+                "  wall=" (s/pad-left (fmt-ms wall) 8 " ") " ms"
+                "  rss=" (s/pad-left (str (fx/ rss 1024)) 4 " ") " MiB"
+                "  vs C=" (fmt-ratio kern base-kern) "x"))
+    (map "arm" (arm-name a) "version" (arm-version a) "runs" (len xs)
+         "kernel_ns_median" kern "kernel_ns_best" kmin "entries_per_sec" eps
+         "wall_ns_median" wall "cpu_us_median" cpu "max_rss_kib_median" rss
+         "output_sha256" sha)))
+
+;; Extract C's median kernel time for relative speedup ratios (0 when absent).
+(def- c-kernel ((timings (map str (list Sample)))) -> i64
+  (if (has timings "c") (bench/median-i64 (vals sample-kernel-ns (get timings "c") nil)) 0))
+
+;; Summarize all eligible arms in order.
+(def- rows ((as (list Arm)) (timings (map str (list Sample))) (shas (map str str)) (n i64) (base i64))
+  -> (list any) !io
+  (if (null as)
+    nil
+    (cons (summarize (car as) (get timings (arm-name (car as))) (get shas (arm-name (car as))) n base)
+          (rows (cdr as) timings shas n base))))
+
+;; Verify SHA-256 parity across every available arm against the first verified arm (Alien).
+(def- select-arms ((as (list Arm)) (dir str) (o Options) (ref str) (elig (list Arm))
+                   (skips (list any)) (shas (map str str)))
+  -> (values (list Arm) (list any) (map str str) str) (!io !fs-ro !exec)
+  (if (null as)
+    (values (reverse elig) (reverse skips) shas ref)
+    (let ((a (car as)))
+      (if (not (equal (arm-missing a) ""))
+        (progn
+          (print (cat "  [SKIP] " (arm-name a) ": " (arm-missing a)))
+          (select-arms (cdr as) dir o ref elig (cons (map "arm" (arm-name a) "reason" (arm-missing a)) skips) shas))
+        (bind ((sha str) (txt str)) (precheck a dir o)
+          (if (and (not (equal ref "")) (not (equal sha ref)))
+            (error (cat (arm-name a) " SHA-256 mismatch: " sha " expected " ref " line=" txt))
+            (progn
+              (print (cat "  [OK] " (arm-name a) " " txt))
+              (select-arms (cdr as) dir o (if (equal ref "") sha ref)
+                           (cons a elig) skips (put shas (arm-name a) sha)))))))))
+
+;; Read a field from /proc/cpuinfo without recording any hostnames or paths.
+(def- proc-field ((lines (list str)) (key str)) -> str
+  (cond
+    ((null lines) "unknown")
+    ((s/starts-with (car lines) key) (s/trim (cadr (s/split-char (car lines) 58))))
+    (t (proc-field (cdr lines) key))))
+
+;; Build arms, verify deterministic commit-log SHA-256 across all arms, run rounds, and write JSON results.
+(def- run-suite ((o Options) (root str) (src str) (dir str)) -> i64 (!io !fs-ro !fs !exec !try)
+  (let* ((timer (build-timer src dir))
+         (as (build-arms root src dir))
+         (up (locate "uptime"))
+         (up-start (if (equal up "") "unknown" (checked (list up) "uptime")))
+         (_i (print (cat "[INFO] entries=" (str (options-entries o)) " cpu=" (options-cpu o)
+                         " rounds=" (str (options-rounds o)) " reps=" (str (options-reps o))
+                         " uptime: " up-start))))
+    (bind ((elig (list Arm)) (skips (list any)) (shas (map str str)) (ref str))
+      (select-arms as dir o "" nil nil (map))
+      (let* ((timings (run-rounds elig dir timer o (options-rounds o) (map)))
+             (up-end (if (equal up "") "unknown" (checked (list up) "uptime")))
+             (arm-rows (rows elig timings shas (options-entries o) (c-kernel timings)))
+             (_e (print (cat "[INFO] uptime at end: " up-end))))
+        (if (not (sh/write-atomic
+                   (options-out o)
+                   (cat (json/encode-pretty
+                          (map "schema" 1 "workload" "3-node-raft-commit-100k"
+                               "entries" (options-entries o)
+                               "timing_method" "wait4 + in-process best kernel"
+                               "cpu" (proc-field (s/split-lines (read-file "/proc/cpuinfo")) "model name")
+                               "cpu_pin" (options-cpu o) "rounds" (options-rounds o) "reps" (options-reps o)
+                               "uptime_start" up-start "uptime_end" up-end
+                               "output_sha256" ref "skips" (apply vec skips) "arms" (apply vec arm-rows)))
+                        "\n")
+                   nil))
+          (error "could not write results")
+          (progn (print (cat "[OK] wrote " (options-out o))) 0))))))
+
+;; Entry point: check host tools and execute the 6-language Raft throughput benchmark in a temp dir.
+(def xa-cli-main () -> i64 (!io !fs-ro !fs !exec !try)
+  (let* ((src (sh/dirname (sh/getenv-or "ALIEN_SCRIPT_PATH" "")))
+         (root (sh/dirname (sh/dirname src)))
+         (n (sh/nproc))
+         (o (parse-opts (cdr (sys-argv))
+                        (make-options (cat src "/results.json") 100000 7 3 (if (fx> n 1) "1" "0")))))
+    (cond
+      ((equal (locate "/usr/bin/taskset") "") (progn (print "[SKIP] raft bench: /usr/bin/taskset not found") 77))
+      ((equal (locate "/usr/bin/timeout") "") (progn (print "[SKIP] raft bench: /usr/bin/timeout not found") 77))
+      ((equal (locate "gcc") "") (progn (print "[SKIP] raft bench: gcc not found") 77))
+      (t (sh/with-temp-dir "alien-bench-raft" (lambda (dir) (run-suite o root src dir)))))))

@@ -1,0 +1,4 @@
+;; regress: modes=o1,o2,gc64k
+(def caller-first () (takes-ivec (vec "wrong")))
+(def takes-ivec ((v (vec i64))) -> i64 (vec-len v))
+(def main () (caller-first))

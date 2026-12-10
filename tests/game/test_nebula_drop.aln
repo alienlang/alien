@@ -1,0 +1,109 @@
+;;; tests/game/test_nebula_drop.aln -- Pure (--caps none --strict-types) unit tests for Game #2 Nebula Drop:
+;;; schema hash drift, deterministic drop + 2D circle physics settling, same-tier Alien merge,
+;;; high-gravity velocity clamping & snapshot parity, AGOV v1 live mutation, and fail-closed AGST v1 restore.
+
+(import result :as r)
+(import game.core :as gcore)
+(import game.schema_hash :as gsh)
+(import nebula_drop :as nd)
+
+(def- make-agin ((kdown i64) (kpress i64)) -> str
+  (let* (((s0 !strbuf) (strbuf-new 64))
+         ((s1 !strbuf) (strbuf-push-u32! s0 1313425217)) ;; "AGIN"
+         ((s2 !strbuf) (strbuf-push-u16! (strbuf-push-u16! s1 1) 0))
+         ((s3 !strbuf) (strbuf-push-u32! (strbuf-push-u32! s2 kdown) kpress))
+         ((s4 !strbuf) (strbuf-push-f32! (strbuf-push-f32! s3 180.0) 90.0))
+         ((s5 !strbuf) (strbuf-push-u32! (strbuf-push-u32! (strbuf-push-u32! s4 0) 360) 640))
+         ((s6 !strbuf) (strbuf-push-u32! (strbuf-push-u32! s5 65536) 0))
+         ((s7 !strbuf) (strbuf-push-u32! (strbuf-push-u32! (strbuf-push-u32! (strbuf-push-u32! (strbuf-push-u32! s6 0) 0) 0) 0) 0)))
+    (strbuf-to-str s7)))
+
+(def- step-n ((st nd/NdState) (n i64) (kdown i64) (kpress i64)) -> nd/NdState
+  (if (fx<= n 0) st
+    (let* ((in (make-agin kdown kpress))
+           (res (nd/nd-step st in "" 16667)))
+      (step-n (cdr res) (fx- n 1) kdown 0))))
+
+(def- patch-u32-and-recrc ((snap str) (off i64) (val i64)) -> str
+  (let* ((n (len snap))
+         ((sb !strbuf) (strbuf-new n))
+         ((sb !strbuf) (strbuf-push-str! sb (sub snap 0 off)))
+         ((sb !strbuf) (strbuf-push-u32! sb (fxand val 4294967295)))
+         ((sb !strbuf) (strbuf-push-str! sb (sub snap (fx+ off 4) (fx- n 4))))
+         (pre (strbuf-to-str sb))
+         (crc (crc32-ieee-str 0 pre 0 (len pre)))
+         ((sb2 !strbuf) (strbuf-new n))
+         ((sb2 !strbuf) (strbuf-push-str! sb2 pre))
+         ((sb2 !strbuf) (strbuf-push-u32! sb2 crc)))
+    (strbuf-to-str sb2)))
+
+(def- check-high-grav-snap ((st nd/NdState) (ov str) (i i64) (n i64)) -> i64
+  (if (fx>= i n) 0
+    (let* ((in (make-agin 0 (if (fx= (fxmod i 25) 0) 16 0)))
+           (res (nd/nd-step st in (if (fx= i 0) ov "") 16667))
+           (st1 (cdr res))
+           (sn (nd/nd-snapshot st1)))
+      (if (fx< (len sn) 2200)
+        20
+        (match (nd/nd-restore sn)
+          ((r/Err _) 21)
+          ((r/Ok _) (check-high-grav-snap st1 "" (fx+ i 1) n)))))))
+
+(def- check-corrupt-saves ((snap str)) -> i64
+  (let* (;; Corrupt CRC trailer -> -7
+         ((sb !strbuf) (strbuf-new (len snap)))
+         ((sb !strbuf) (strbuf-push-str! sb (sub snap 0 (fx- (len snap) 1))))
+         ((sb !strbuf) (strbuf-push-byte! sb (fxxor (byte snap (fx- (len snap) 1)) 1)))
+         (bad-crc (strbuf-to-str sb))
+         ;; Valid CRC but invalid body rng == 0 (body starts at offset 68, rng at 68+4=72)
+         (bad-rng (patch-u32-and-recrc snap 72 0))
+         ;; Valid CRC but invalid header world_id == 6 (encoded via ag-encode-agst)
+         (body (gcore/ag-agst-body snap))
+         (bad-wid (gcore/ag-encode-agst (nd/nd-schema-hash) 10 0 6 0 0 0 (nd/nd-fixed-dt-us) 1 "" body))
+         ;; Valid CRC but invalid body combo == 2000000 or 0x80000000 (body combo at offset 68+12=80)
+         (bad-combo (patch-u32-and-recrc snap 80 2000000))
+         (bad-combo-hi (patch-u32-and-recrc snap 80 2147483648)))
+    (cond
+      ((match (nd/nd-restore bad-crc) ((r/Err rc) (not (fx= rc -7))) ((r/Ok _) t)) 11)
+      ((match (nd/nd-restore bad-rng) ((r/Err rc) (not (fx= rc -2))) ((r/Ok _) t)) 12)
+      ((match (nd/nd-restore bad-wid) ((r/Err rc) (not (fx= rc -2))) ((r/Ok _) t)) 13)
+      ((match (nd/nd-restore bad-combo) ((r/Err rc) (not (fx= rc -2))) ((r/Ok _) t)) 14)
+      ((match (nd/nd-restore bad-combo-hi) ((r/Err rc) (not (fx= rc -2))) ((r/Ok _) t)) 15)
+      (t 0))))
+
+(def main () -> i64
+  (let* ((computed (gsh/ag-compute-schema-hash (nd/nd-game-id) (nd/nd-fixed-dt-us) (nd/nd-param-contract) (nd/nd-body-desc)))
+         (embedded (nd/nd-schema-hash)))
+    (cond
+      ((not (gcore/ag-bytes-eq? computed embedded)) 1)
+      ((not (gcore/ag-param-contract-valid? (nd/nd-param-contract))) 2)
+      (t
+       (let* ((st0 (nd/nd-init 1337 360 640))
+              (st1 (step-n st0 50 0 16))
+              (st2 (step-n st1 35 0 16))
+              (st3 (step-n st2 35 0 16))
+              (st4 (step-n st3 35 0 16))
+              (st5 (step-n st4 35 0 16))
+              (st6 (step-n st5 60 0 16))
+              (dl (nd/nd-render st6))
+              (snap (nd/nd-snapshot st6))
+              (p0 (gcore/ag-param-contract-defaults (nd/nd-param-contract)))
+              (p1 (f64-vec-set (f64-vec-set p0 0 1600.0) 1 0.92))
+              (ov-hi (gcore/ag-encode-agov-params-only 1 p1)))
+         (cond
+           ((fx<= (nd/nd-state-active-orbs st6) 0) 3)
+           ((fx< (len dl) 40) 4)
+           ((fx< (len snap) 2200) 5)
+           (t
+            (match (nd/nd-restore snap)
+              ((r/Err _) 6)
+              ((r/Ok st-r)
+               (cond
+                 ((not (fx= (nd/nd-state-tick st-r) (nd/nd-state-tick st6))) 7)
+                 ((not (fx= (nd/nd-state-score st-r) (nd/nd-state-score st6))) 8)
+                 ((not (fx= (nd/nd-state-active-orbs st-r) (nd/nd-state-active-orbs st6))) 9)
+                 ((not (gcore/ag-bytes-eq? (nd/nd-snapshot st-r) snap)) 10)
+                 (t
+                  (let ((c-rc (check-corrupt-saves snap)))
+                    (if (not (fx= c-rc 0)) c-rc
+                      (check-high-grav-snap (nd/nd-init 1337 360 640) ov-hi 0 400))))))))))))))

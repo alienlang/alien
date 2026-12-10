@@ -1,0 +1,816 @@
+#!/usr/bin/env alien-run
+;;; bench/ml/bench_a100_recsys.aln -- OSS A100 GPU RecSys & 16-bit sequence-op benchmark.
+;;;
+;;; Measures batched steady-state GPU latency (median over windows of K synchronized replays)
+;;; on deterministic seeded random data (bit-identical to bench/ml/bench_a100_recsys_pt.py) for:
+;;;   1. DLRM fused infer & train (B=4096, 26 tables x 64, f32 / bf16 / f16)
+;;;   2. DCN-V2 fused infer & train (B=4096, D=512, 4 cross layers, f32 / bf16 / f16)
+;;;   3. MMoE packed fused infer & train (B=4096, D_in=1024, E_dim=512, TW=256, E=8, T=4, f32 / bf16 / f16)
+;;;   4. Jagged HSTU stack infer (B=64, S_max=128, L=4, Dm=256, H=4, Dh=64, f32 / bf16)
+;;;   5. Sparse MoE fused infer (T=4096, D=512, H=1024, E=8, K=2, SwiGLU, f32 / bf16 / f16)
+;;;   6. 16-bit sequence ops ([65536, 384], bf16 & f16): ln_fwd, colsum, bar_silu, ams_silu, ln_dwdb
+;;;
+;;; Usage:
+;;;   build/alien-run -O2 --lib-dir lib bench/ml/bench_a100_recsys.aln \
+;;;     --windows 15 --warmup 5 --k-model 10 --k-seq 50 \
+;;;     [--only dlrm,dcnv2,mmoe,hstu,sparse_moe,seq_ops] \
+;;;     [--parity-dir /tmp/recsys_parity] [--out /tmp/aln_recsys.json]
+;;;
+;;; Timing protocol:
+;;;   Each timed cell runs a 250 ms single-replay GPU boost-clock ramp followed by --warmup
+;;;   batched K-replay warmups, then --windows synchronized windows of K replays (median us/call).
+
+(import str :as s)
+(import sh :as sh)
+(import result :as r)
+(import ml.runtime :as rt)
+(import ml.bin_codec :as bc)
+(import ml.runtime_bulk :as rtb)
+(import ml.cuda_graph :as cg)
+(import ml.tensor :as ten)
+(import ml.ops :as ops)
+(import ml.exec_rt :as xr)
+(import ml.exec_rt_cuda :as erc)
+(import ml.exec_wire :as ew)
+(import ml.cuda_ln_warp :as lw)
+(import ml.cuda_split_row_vec8 :as v8)
+(import ml.cuda_dlrm_fused :as dl)
+(import ml.cuda_dlrm_train_fused :as dt)
+(import ml.cuda_dcn_tc_dyn :as dcn)
+(import ml.plan_dcn_fuse :as pdf)
+(import ml.cuda_mmoe_ple_fused :as ple)
+(import ml.plan_jagged_wire :as pw)
+(import ml.cuda_jagged_attn :as ja)
+(import ml.cuda_jagged_plan :as jp)
+(import ml.cuda_moe_route_fused :as mr)
+(import ml.cuda_moe_v2 :as mv2)
+
+;; Unwraps (ok . v) or raises with label.
+(def- ok ((lab str) (res any)) -> any
+  (if (and (pairp res) (eq (car res) 'ok))
+    (cdr res)
+    (error (cat "bench_a100_recsys: " lab ": " (format-sexp res)))))
+
+;; Unwraps Result Ok or raises with label.
+(def- ok-res ((lab str) (res any)) -> any
+  (match res
+    ((r/Ok v) v)
+    ((r/Err e) (error (cat "bench_a100_recsys: " lab ": " (str e))))))
+
+;; Returns value after key in argv or default.
+(def- flag-or ((argv (list str)) (key str) (dflt str)) -> str
+  (cond
+    ((or (null argv) (null (cdr argv))) dflt)
+    ((equal (car argv) key) (car (cdr argv)))
+    (t (flag-or (cdr argv) key dflt))))
+
+;; Parses positive integer flag or raises.
+(def- flag-int ((argv (list str)) (key str) (dflt i64)) -> i64
+  (let* ((sv (flag-or argv key (str dflt)))
+         (v (s/parse-int-strict sv)))
+    (if (or (null v) (fx<= v 0)) (error (cat "bad " key ": " sv)) v)))
+
+;; Formats f64 to 2 decimal places.
+(def- f2 ((x f64)) -> str
+  (let* ((sc (f64->int (f64+ (f64* x 100.0) 0.5)))
+         (w (fx/ sc 100))
+         (f (fxmod sc 100)))
+    (cat (str w) "." (if (fx< f 10) "0" "") (str f))))
+
+;; Inserts x into sorted ascending f64 list.
+(def- ins-f64 ((x f64) (xs (list f64))) -> (list f64)
+  (cond
+    ((null xs) (list x))
+    ((not (f64> x (car xs))) (cons x xs))
+    (t (cons (car xs) (ins-f64 x (cdr xs))))))
+
+;; Insertion-sorts a short f64 list.
+(def- sort-f64 ((xs (list f64)) (acc (list f64))) -> (list f64)
+  (if (null xs) acc (sort-f64 (cdr xs) (ins-f64 (car xs) acc))))
+
+;; Returns median of a non-empty f64 list.
+(def- median-f64 ((xs (list f64))) -> f64
+  (let* ((ys (sort-f64 xs nil))
+         (n (length ys))
+         (mid (fx/ n 2)))
+    (if (fx= (fxmod n 2) 1)
+      (nth mid ys)
+      (f64* 0.5 (f64+ (nth (fx- mid 1) ys) (nth mid ys))))))
+
+;; Formats one JSON row string.
+(def- json-row ((name str) (fam str) (mode str) (dtype str) (us f64) (k i64)) -> str
+  (cat "  {\"name\": \"" name "\", \"family\": \"" fam "\", \"mode\": \"" mode
+       "\", \"dtype\": \"" dtype "\", \"alien_us\": " (f2 us) ", \"batch_k\": " (str k) "}"))
+
+;; Frees every handle in hs.
+(def- free-hs! ((sess rt/RtSession) (hs (list i64))) -> bool (!io !net !try)
+  (if (null hs) t (let ((_f (rt/rt-free sess (car hs)))) (free-hs! sess (cdr hs)))))
+
+;; Frees every tensor handle in ts.
+(def- free-ts! ((sess rt/RtSession) (ts (list ten/Tensor))) -> bool (!io !net !try)
+  (if (null ts) t
+    (let ((_f (rt/rt-free sess (ten/tensor-rt-handle (car ts)))))
+      (free-ts! sess (cdr ts)))))
+
+;; ---------------------------------------------------------------------------
+;; Deterministic counter-based PRNG (bit-identical to bench_a100_recsys_pt.py)
+;; ---------------------------------------------------------------------------
+
+;; Stateless 31-bit hash h(seed, i) in [0, 2^31 - 1]; safe in 61-bit signed fixnums.
+(def- det-hash ((seed i64) (i i64)) -> i64
+  (let* ((x0 (fxand (fx+ i (fx* seed 2654435761)) 2147483647))
+         (x1 (fxand (fx* (fxxor x0 (fxshr x0 16)) 73244475) 2147483647))
+         (x2 (fxand (fx* (fxxor x1 (fxshr x1 16)) 73244475) 2147483647)))
+    (fxxor x2 (fxshr x2 16))))
+
+;; Fills an !f32-vec with deterministic values starting at element offset off.
+(def- fill-det-f32! ((v !f32-vec) (i i64) (n i64) (off i64) (seed i64) (mul f64) (bias f64)) -> !f32-vec
+  (if (fx>= i n) v
+    (let* ((h (det-hash seed (fx+ off i)))
+           (u (f64+ bias (f64* (f64 (fx- (fxmod h 2000001) 1000000)) mul))))
+      (fill-det-f32! (put v i u) (fx+ i 1) n off seed mul bias))))
+
+;; Streams n deterministic f32 elements to path in 4M-element (16 MB) chunks.
+(def- write-det-f32-chunks! ((path str) (off i64) (rem i64) (seed i64) (mul f64) (bias f64)) -> bool (!fs)
+  (if (fx<= rem 0) t
+    (let* ((ch (if (fx> rem 4000000) 4000000 rem))
+           (fv (fill-det-f32! (f32-vec-make ch 0.0) 0 ch off seed mul bias))
+           (raw (bc/u8-vec-to-bytes (bc/pack-f32-vec-le fv))))
+      (if (fx= off 0) (write-file path raw) (append-file path raw))
+      (write-det-f32-chunks! path (fx+ off ch) (fx- rem ch) seed mul bias))))
+
+;; Uploads a deterministic random GPU handle of dtype dt, numel n, scale and bias (chunked for large n).
+(def- rand-h! ((sess rt/RtSession) (dt sym) (n i64) (seed i64) (scale f64) (bias f64)) -> i64 (!io !fs !net !try)
+  (let* ((mul (f64/ scale 1000000.0))
+         (h32 (if (fx<= n 4000000)
+                (ok "up-f32" (rt/rt-upload-f32 sess (fill-det-f32! (f32-vec-make n 0.0) 0 n 0 seed mul bias)))
+                (let* ((ra (ok "balloc" (rt/rt-rpc sess (cat "BLOB_ALLOC " (str (fx* n 4))))))
+                       (sra (str ra))
+                       (sp (s/index-of sra " "))
+                       (bid (sub sra 0 sp))
+                       (path (sub sra (fx+ sp 1) (len sra)))
+                       (_w (write-det-f32-chunks! path 0 n seed mul bias)))
+                  (ok "up-blob" (rt/rt-rpc-i64 sess (cat "UPLOAD " bid " f32 " (str n)) "up-blob"))))))
+    (if (eq dt 'f32)
+      h32
+      (let ((hc (ok "cast" (rt/rt-cast sess dt h32))))
+        (rt/rt-free sess h32)
+        hc))))
+
+;; Fills an !f32-vec with deterministic binary targets (1.0 with p=0.3, else 0.0).
+(def- fill-det-bin! ((v !f32-vec) (i i64) (n i64) (seed i64)) -> !f32-vec
+  (if (fx>= i n) v
+    (let ((val (if (fx< (fxmod (det-hash seed i) 1000) 300) 1.0 0.0)))
+      (fill-det-bin! (put v i val) (fx+ i 1) n seed))))
+
+;; Uploads deterministic binary f32 targets (p=0.3).
+(def- rand-bin-h! ((sess rt/RtSession) (n i64) (seed i64)) -> i64 (!io !fs !net !try)
+  (ok "up-bin" (rt/rt-upload-f32 sess (fill-det-bin! (f32-vec-make n 0.0) 0 n seed))))
+
+;; Fills an !i64-vec with deterministic indices in [0, m).
+(def- fill-det-i64! ((v !i64-vec) (i i64) (n i64) (seed i64) (m i64)) -> !i64-vec
+  (if (fx>= i n) v
+    (fill-det-i64! (put v i (fxmod (det-hash seed i) m)) (fx+ i 1) n seed m)))
+
+;; Returns n deterministic indices in [0, m).
+(def- make-det-ids ((seed i64) (n i64) (m i64)) -> i64-vec
+  (fill-det-i64! (i64-vec-make n 0) 0 n seed m))
+
+;; Allocates a constant filled GPU handle (for zero biases and unit gammas).
+(def- fill-h! ((sess rt/RtSession) (dt sym) (n i64) (v f64)) -> i64 (!io !net !try)
+  (ok "fill" (rt/rt-fill sess dt n v)))
+
+;; Builds a ramp i64-vec [0, step, 2*step, ...].
+(def- fill-ramp! ((v !i64-vec) (i i64) (n i64) (step i64)) -> !i64-vec
+  (if (fx>= i n) v (fill-ramp! (put v i (fx* i step)) (fx+ i 1) n step)))
+
+;; Returns a ramp i64-vec of length n with stride step.
+(def- make-ramp ((n i64) (step i64)) -> i64-vec
+  (fill-ramp! (i64-vec-make n 0) 0 n step))
+
+;; ---------------------------------------------------------------------------
+;; Parity dump helper & batched steady-state timers
+;; ---------------------------------------------------------------------------
+
+;; Downloads handle h in its native dtype dt and writes raw bytes to <pdir>/<name>.<dt>.bin.
+(def- dump-parity! ((sess rt/RtSession) (pdir str) (name str) (dt sym) (h i64)) -> bool (!io !fs !fs-ro !net !try)
+  (if (equal pdir "")
+    t
+    (let ((raw (ok "pdl" (rt/rt-download-bytes sess h))))
+      (write-file (sh/path-join pdir (cat name "." (str dt) ".bin")) raw)
+      t)))
+
+;; Loads or reuses one PTX module into sess via BLOB_ALLOC and returns kernel id.
+(def- load-ptx! ((sess rt/RtSession) (nm str) (ptx str) (bx i64)) -> (pair sym any) (!io !fs !net !try)
+  (let* ((kl (rt/rt-kernel-list sess))
+         (dhit (if (eq (car kl) 'ok) (map-get-or (cdr kl) nm 0) 0)))
+    (if (fx> dhit 0)
+      (cons 'ok dhit)
+      (let ((ra (rt/rt-rpc sess (cat "BLOB_ALLOC " (str (len ptx))))))
+        (if (eq (car ra) 'err)
+          ra
+          (let* ((sra (str (cdr ra)))
+                 (sp (s/index-of sra " "))
+                 (bid (sub sra 0 sp))
+                 (path (sub sra (fx+ sp 1) (len sra)))
+                 (_w (write-file path ptx)))
+            (rt/rt-rpc-i64 sess (cat "KERNEL_LOAD ptx " nm " " (str bx) " 1 1 0 0 " bid) "kload")))))))
+
+;; Queues k async PLAN_RUN replays and accumulates all output handles for post-sync release.
+(def- queue-plan-k! ((sess rt/RtSession) (pid i64) (ins (list i64)) (k i64) (outs (list i64)))
+  -> (list i64) (!io !net !try)
+  (if (fx<= k 0)
+    outs
+    (let ((o (ok-res "plan-async" (rtb/rt-plan-run-async! sess pid ins))))
+      (queue-plan-k! sess pid ins (fx- k 1) (append o outs)))))
+
+;; Runs single sync replays until t-end so GPU Boost reaches max P0 clock without tripping board TDP.
+(def- warmup-plan-clock! ((sess rt/RtSession) (pid i64) (ins (list i64)) (t-end i64)) -> bool (!io !net !try)
+  (if (fx>= (sys-time-ns) t-end)
+    t
+    (let ((o (ok "wc" (rt/rt-plan-run sess pid ins nil))))
+      (free-hs! sess o)
+      (warmup-plan-clock! sess pid ins t-end))))
+
+;; Runs n batched k-replay warmups so the k-replay output allocator pool is warm before window 0.
+(def- warmup-plan-batches! ((sess rt/RtSession) (pid i64) (ins (list i64)) (k i64) (n i64))
+  -> bool (!io !net !try)
+  (if (fx<= n 0)
+    t
+    (let* ((outs (queue-plan-k! sess pid ins k nil))
+           (_s1 (ok "ws1" (rt/rt-sync sess)))
+           (_f (free-hs! sess outs)))
+      (warmup-plan-batches! sess pid ins k (fx- n 1)))))
+
+;; Measures median us per PLAN_RUN over windows of k steady-state async replays between syncs.
+(def- time-plan-batch! ((sess rt/RtSession) (pid i64) (ins (list i64))
+                        (warm i64) (wins i64) (k i64) (acc (list f64))) -> f64 (!io !net !try)
+  (cond
+    ((fx> warm 0)
+     (warmup-plan-clock! sess pid ins (fx+ (sys-time-ns) 250000000))
+     (warmup-plan-batches! sess pid ins k warm)
+     (time-plan-batch! sess pid ins 0 wins k acc))
+    ((fx<= wins 0) (median-f64 acc))
+    (t
+     (let* ((_s0 (ok "s0" (rt/rt-sync sess)))
+            (t0 (sys-time-ns))
+            (outs (queue-plan-k! sess pid ins k nil))
+            (_s1 (ok "s1" (rt/rt-sync sess)))
+            (t1 (sys-time-ns))
+            (_f (free-hs! sess outs))
+            (us (f64/ (f64 (fx- t1 t0)) (f64* 1000.0 (f64 k)))))
+       (time-plan-batch! sess pid ins 0 (fx- wins 1) k (cons us acc))))))
+
+;; Runs single sync CGRAPH replays until t-end so GPU Boost reaches max P0 clock.
+(def- warmup-cgraph-clock! ((sess rt/RtSession) (gid i64) (t-end i64)) -> bool (!io !net !try)
+  (if (fx>= (sys-time-ns) t-end)
+    t
+    (let ((_r (ok "cg-wc" (cg/cg-run-many! sess gid t 1))))
+      (warmup-cgraph-clock! sess gid t-end))))
+
+;; Runs n batched k-replay CGRAPH warmups before timed measurement windows.
+(def- warmup-cgraph-batches! ((sess rt/RtSession) (gid i64) (k i64) (n i64)) -> bool (!io !net !try)
+  (if (fx<= n 0)
+    t
+    (let ((_r (ok "cg-wb" (cg/cg-run-many! sess gid t k))))
+      (warmup-cgraph-batches! sess gid k (fx- n 1)))))
+
+;; Measures median us per CGRAPH_RUN_MANY replay over windows of k replays after 250 ms ramp + warm batches.
+(def- time-cgraph-batch! ((sess rt/RtSession) (gid i64) (warm i64) (wins i64) (k i64) (acc (list f64)))
+  -> f64 (!io !net !try)
+  (cond
+    ((fx> warm 0)
+     (warmup-cgraph-clock! sess gid (fx+ (sys-time-ns) 250000000))
+     (warmup-cgraph-batches! sess gid k warm)
+     (time-cgraph-batch! sess gid 0 wins k acc))
+    ((fx<= wins 0) (median-f64 acc))
+    (t
+     (let* ((_s0 (ok "cgs0" (rt/rt-sync sess)))
+            (t0 (sys-time-ns))
+            (_r (ok "cgr" (cg/cg-run-many! sess gid t k)))
+            (t1 (sys-time-ns))
+            (us (f64/ (f64 (fx- t1 t0)) (f64* 1000.0 (f64 k)))))
+       (time-cgraph-batch! sess gid 0 (fx- wins 1) k (cons us acc))))))
+
+;; Builds input ref map (key -> "p:idx") and aligned handle list from ordered keys.
+(def- bind-inputs ((ks (list str)) (hmap (map str i64)) (idx i64) (refs (map str str)) (hs (list i64)))
+  -> (pair (map str str) (list i64))
+  (if (null ks)
+    (cons refs (reverse hs))
+    (let ((k (car ks)))
+      (bind-inputs (cdr ks) hmap (fx+ idx 1) (put refs k (cat "p:" (str idx))) (cons (get hmap k) hs)))))
+
+;; ---------------------------------------------------------------------------
+;; 1. DLRM Fused Infer & Train (B=4096, 26 tables x 64)
+;; ---------------------------------------------------------------------------
+
+;; Loads DLRM forward kernel specs into sess and returns name -> kid map.
+(def- load-dlrm-ks! ((sess rt/RtSession) (ks (list dl/DlrmKSpec)) (acc (map str i64)))
+  -> (map str i64) (!io !fs !net !try)
+  (if (null ks) acc
+    (let* ((k (car ks))
+           (nm (dl/dlrmkspec-name k))
+           (kid (ok nm (load-ptx! sess nm (dl/dlrmkspec-ptx k) (dl/dlrmkspec-threads k)))))
+      (load-dlrm-ks! sess (cdr ks) (put acc nm kid)))))
+
+;; Allocates DLRM dense MLP seeded random weight and zero bias handles for a layer list.
+(def- alloc-mlp-hs! ((sess rt/RtSession) (pfx str) (in-d i64) (dims (list i64)) (li i64)
+                     (dt sym) (last-f32-b bool) (seed0 i64) (scales (list f64)) (hmap (map str i64)))
+  -> (map str i64) (!io !fs !net !try)
+  (if (null dims) hmap
+    (let* ((out-d (car dims))
+           (is-last (null (cdr dims)))
+           (bdt (if (and is-last last-f32-b) 'f32 dt))
+           (hw (rand-h! sess dt (fx* out-d in-d) (fx+ seed0 li) (car scales) 0.0))
+           (hb (fill-h! sess bdt out-d 0.0))
+           (k1 (cat pfx "." (str li) ".w"))
+           (k2 (cat pfx "." (str li) ".b")))
+      (alloc-mlp-hs! sess pfx out-d (cdr dims) (fx+ li 1) dt last-f32-b seed0 (cdr scales)
+                     (put (put hmap k1 hw) k2 hb)))))
+
+;; Benchmarks DLRM fused infer at B=4096 for prec in (f32, bf16, f16).
+(def- bench-dlrm-infer! ((sess rt/RtSession) (prec sym) (warm i64) (wins i64) (k i64) (pdir str))
+  -> str (!io !fs !fs-ro !net !try)
+  (let* ((b 4096) (nt 26) (r-rows 20000) (d 64)
+         (bot (list 512 256 64)) (top (list 512 256 1))
+         (pad-p (not (eq prec 'f32)))
+         (fcfg (dl/make-dlrmfusedcfg prec b 13 bot nt d top 'sum pad-p pad-p))
+         (kids (load-dlrm-ks! sess (dl/dlrm-fused-kernels fcfg) (map)))
+         (hw (rand-h! sess prec (fx* nt (fx* r-rows d)) 1001 0.05 0.0))
+         (hro (ok "ro" (rt/rt-upload-i64 sess (make-ramp (fx+ nt 1) r-rows))))
+         (hidx (ok "idx" (rt/rt-upload-i64 sess (make-det-ids 1002 (fx* 4 (fx* nt b)) r-rows))))
+         (hbo (ok "bo" (rt/rt-upload-i64 sess (make-ramp (fx+ 1 (fx* nt b)) 4))))
+         (hx (rand-h! sess prec (fx* b 13) 1003 0.5 0.0))
+         (inter-str (dl/dlrm-inter-stride nt d pad-p))
+         (m0 (put (put (put (put (put (map) "a.w" hw) "a.ro" hro) "a.idx" hidx) "a.bo" hbo) "a.x" hx))
+         (m1 (alloc-mlp-hs! sess "dense_arch" 13 bot 0 prec nil 1010 (list 0.1 0.05 0.06) m0))
+         (m2 (alloc-mlp-hs! sess "over_arch" inter-str top 0 prec t 1020 (list 0.05 0.05 0.06) m1))
+         (pin (bind-inputs (dl/dlrm-fused-input-keys fcfg) m2 0 (map) nil))
+         (plan (dl/dlrm-fused-plan-compile! fcfg kids (car pin)))
+         (pid (ok "pc" (rt/rt-plan-create sess (length (cdr pin)) (dl/dlrmplan-out-regs plan) (dl/dlrmplan-lines plan))))
+         (nm (cat "dlrm_b4096_infer_" (str prec)))
+         (po (ok "po" (rt/rt-plan-run sess pid (cdr pin) nil)))
+         (_dp (dump-parity! sess pdir nm 'f32 (car po)))
+         (_fp (free-hs! sess po))
+         (us (time-plan-batch! sess pid (cdr pin) warm wins k nil)))
+    (rt/rt-plan-free sess pid)
+    (free-hs! sess (cdr pin))
+    (print (cat "  " nm ": " (f2 us) " us"))
+    (json-row nm "dlrm" "infer" (str prec) us k)))
+
+;; Benchmarks DLRM fused train at B=4096 for dt-sym in (f32, bf16, f16).
+(def- bench-dlrm-train! ((sess rt/RtSession) (dt-sym sym) (warm i64) (wins i64) (k i64) (pdir str))
+  -> str (!io !fs !fs-ro !net !try)
+  (let* ((b 4096) (nt 26) (d 64)
+         (bot (list 512 256 64)) (top (list 512 256 1))
+         (inter (fx+ d (fx/ (fx* nt (fx+ nt 1)) 2)))
+         (cfg (dt/make-dlrmtraincfg dt-sym b 13 nt d bot top 'bce))
+         (hx (rand-h! sess dt-sym (fx* b 13) 1003 0.5 0.0))
+         (he (rand-h! sess dt-sym (fx* b (fx* nt d)) 1004 0.08 0.0))
+         (hy (rand-bin-h! sess b 1005))
+         (m0 (put (put (put (map) "a.x" hx) "a.emb" he) "a.target" hy))
+         (m1 (alloc-mlp-hs! sess "dense_arch" 13 bot 0 dt-sym nil 1010 (list 0.1 0.05 0.06) m0))
+         (m2 (alloc-mlp-hs! sess "over_arch" inter top 0 dt-sym t 1020 (list 0.05 0.05 0.06) m1))
+         (pin (bind-inputs (dt/dlrm-fused-train-input-keys cfg) m2 0 (map) nil))
+         (th (ok "dlrm-tr"
+                 (dt/dlrm-fused-train-plan-compile!
+                   (lambda ((nm str) (ptx str) (bx i64)) (load-ptx! sess nm ptx bx))
+                   (lambda ((ni i64) (or0 (list i64)) (ls (list str))) (rt/rt-plan-create sess ni or0 ls))
+                   cfg (car pin) (length (cdr pin)))))
+         (pid (dt/dlrmtrainhandle-pid th))
+         (nm (cat "dlrm_b4096_train_" (str dt-sym)))
+         (po (ok "po-tr" (rt/rt-plan-run sess pid (cdr pin) nil)))
+         (_dp (dump-parity! sess pdir nm dt-sym (at po 13)))
+         (_fp (free-hs! sess po))
+         (us (time-plan-batch! sess pid (cdr pin) warm wins k nil)))
+    (dt/dlrm-fused-train-plan-free! (lambda ((p0 i64)) (rt/rt-plan-free sess p0)) th)
+    (free-hs! sess (cdr pin))
+    (print (cat "  " nm ": " (f2 us) " us"))
+    (json-row nm "dlrm" "train" (str dt-sym) us k)))
+
+;; ---------------------------------------------------------------------------
+;; 2. DCN-V2 Fused Infer & Train (B=4096, D=512, L=4)
+;; ---------------------------------------------------------------------------
+
+;; Loads DCN-V2 dynamic-SMEM TensorCore kernel specs into sess.
+(def- load-dcn-ks! ((sess rt/RtSession) (ks (list dcn/DcnTcDynKSpec)) (acc (map str i64)))
+  -> (map str i64) (!io !fs !net !try)
+  (if (null ks) acc
+    (let* ((k (car ks))
+           (nm (dcn/dcntcdynkspec-name k))
+           (kid (ok nm (load-ptx! sess nm (dcn/dcntcdynkspec-ptx k) (dcn/dcntcdynkspec-block k)))))
+      (load-dcn-ks! sess (cdr ks) (put acc nm kid)))))
+
+;; Allocates L cross-layer seeded random weight and zero bias handles into hmap.
+(def- alloc-dcn-wb! ((sess rt/RtSession) (dt sym) (d i64) (i i64) (l i64) (hmap (map str i64)))
+  -> (map str i64) (!io !fs !net !try)
+  (if (fx>= i l) hmap
+    (let ((hw (rand-h! sess dt (fx* d d) (fx+ 2010 i) 0.044 0.0))
+          (hb (fill-h! sess dt d 0.0)))
+      (alloc-dcn-wb! sess dt d (fx+ i 1) l
+                     (put (put hmap (cat "w." (str i)) hw) (cat "b." (str i)) hb)))))
+
+;; Benchmarks 16-bit dynamic-SMEM TensorCore DCN-V2 (bf16/f16, infer or params-only train).
+(def- bench-dcn-16! ((sess rt/RtSession) (prec sym) (train bool) (warm i64) (wins i64) (k i64) (pdir str))
+  -> str (!io !fs !fs-ro !net !try)
+  (let* ((b 4096) (d 512) (l 4)
+         (cfg (dcn/make-dcntcdyncfg b d l prec train t prec))
+         (ks (if train (dcn/dcn-tc-dyn-kernels-params-only cfg) (dcn/dcn-tc-dyn-kernels cfg)))
+         (kids (load-dcn-ks! sess ks (map)))
+         (hx (rand-h! sess prec (fx* b d) 2001 0.5 0.0))
+         (m0 (alloc-dcn-wb! sess prec d 0 l (put (map) "x0" hx)))
+         (m1 (if train (put m0 "d_out" (rand-h! sess prec (fx* b d) 2020 0.1 0.0)) m0))
+         (pin (bind-inputs (dcn/dcn-tc-dyn-input-keys cfg) m1 0 (map) nil))
+         (plan (if train
+                 (dcn/dcn-tc-dyn-plan-compile-params-only! cfg kids (car pin))
+                 (dcn/dcn-tc-dyn-plan-compile! cfg kids (car pin))))
+         (pid (ok "dcn-pc" (rt/rt-plan-create sess (length (cdr pin)) (dcn/dcntcdynplan-out-regs plan) (dcn/dcntcdynplan-lines plan))))
+         (mstr (if train "train" "infer"))
+         (nm (cat "dcnv2_b4096_d512_l4_" mstr "_" (str prec)))
+         (po (ok "dcn-po" (rt/rt-plan-run sess pid (cdr pin) nil)))
+         (_dp (dump-parity! sess pdir nm prec (if train (at po 1) (car po))))
+         (_fp (free-hs! sess po))
+         (us (time-plan-batch! sess pid (cdr pin) warm wins k nil)))
+    (rt/rt-plan-free sess pid)
+    (free-hs! sess (cdr pin))
+    (print (cat "  " nm ": " (f2 us) " us"))
+    (json-row nm "dcnv2" mstr (str prec) us k)))
+
+;; Allocates L f32 cross-layer random weight tensors.
+(def- mk-dcn-f32-ws! ((sess rt/RtSession) (d i64) (i i64) (l i64) (acc (list ten/Tensor)))
+  -> (list ten/Tensor) (!io !fs !net !try)
+  (if (fx>= i l) (reverse acc)
+    (let ((h (rand-h! sess 'f32 (fx* d d) (fx+ 2010 i) 0.044 0.0)))
+      (mk-dcn-f32-ws! sess d (fx+ i 1) l (cons (ten/tensor-from-rt-handle h 'f32 (list d d)) acc)))))
+
+;; Allocates L f32 zero bias tensors.
+(def- mk-dcn-f32-bs! ((sess rt/RtSession) (d i64) (i i64) (l i64) (acc (list ten/Tensor)))
+  -> (list ten/Tensor) (!io !net !try)
+  (if (fx>= i l) (reverse acc)
+    (let ((h (fill-h! sess 'f32 d 0.0)))
+      (mk-dcn-f32-bs! sess d (fx+ i 1) l (cons (ten/tensor-from-rt-handle h 'f32 (list d)) acc)))))
+
+;; Extracts raw handle ids from a tensor list.
+(def- ts->hs ((ts (list ten/Tensor)) (acc (list i64))) -> (list i64)
+  (if (null ts) (reverse acc) (ts->hs (cdr ts) (cons (ten/tensor-rt-handle (car ts)) acc))))
+
+;; Benchmarks strict-f32 DCN-V2 (infer or train) via dcn-fused-plan-compile!.
+(def- bench-dcn-f32! ((sess rt/RtSession) (train bool) (warm i64) (wins i64) (k i64) (pdir str))
+  -> str (!io !fs !fs-ro !net !try)
+  (let* ((b 4096) (d 512) (l 4)
+         (tx (ten/tensor-from-rt-handle (rand-h! sess 'f32 (fx* b d) 2001 0.5 0.0) 'f32 (list b d)))
+         (ws (mk-dcn-f32-ws! sess d 0 l nil))
+         (bs (mk-dcn-f32-bs! sess d 0 l nil))
+         (hw (ten/tensor-from-rt-handle (rand-h! sess 'f32 d 2021 0.044 0.0) 'f32 (list 1 d)))
+         (hb (ten/tensor-from-rt-handle (fill-h! sess 'f32 1 0.0) 'f32 (list 1)))
+         (ys (if train (list (ten/tensor-from-rt-handle (rand-bin-h! sess b 2022) 'f32 (list b 1))) nil))
+         (ins (append (list tx) (append ws (append bs (append (list hw hb) ys)))))
+         (inhs (ts->hs ins nil))
+         (cfg (pdf/make-dcncfg 'f32 'f32 'f32 b d l train 'f32 nil))
+         (pl (ok "dcn-f32" (xr/dcn-fused-plan-compile! sess cfg)))
+         (pid (xr/rtplan-plan-id pl))
+         (mstr (if train "train" "infer"))
+         (nm (cat "dcnv2_b4096_d512_l4_" mstr "_f32"))
+         (po (ok "dcn-f32-po" (rt/rt-plan-run sess pid inhs nil)))
+         (_dp (dump-parity! sess pdir nm 'f32 (if train (at po 1) (car po))))
+         (_fp (free-hs! sess po))
+         (us (time-plan-batch! sess pid inhs warm wins k nil)))
+    (ok "dcn-free" (xr/ml-plan-free! sess pl))
+    (free-ts! sess ins)
+    (print (cat "  " nm ": " (f2 us) " us"))
+    (json-row nm "dcnv2" mstr "f32" us k)))
+
+;; ---------------------------------------------------------------------------
+;; 3. MMoE Packed Fused Infer & Train (B=4096, D_in=1024, E_dim=512, TW=256, E=8, T=4)
+;; ---------------------------------------------------------------------------
+
+;; Benchmarks packed MMoE serve or train for prec in (f32, bf16, f16).
+(def- bench-mmoe! ((sess rt/RtSession) (prec sym) (train bool) (warm i64) (wins i64) (k i64) (pdir str))
+  -> str (!io !fs !fs-ro !net !try)
+  (let* ((b 4096) (id 1024) (ed 512) (tw 256) (ne 8) (nt 4)
+         (cfg (ple/make-mmoeplecfg prec 'bce b id ed tw nt ne 0))
+         (m0 (put (put (put (put (put (map)
+               "x" (rand-h! sess prec (fx* b id) 3001 0.5 0.0))
+               "w_exp" (rand-h! sess prec (fx* (fx* ne ed) id) 3004 0.031 0.0))
+               "w_gate" (rand-h! sess prec (fx* (fx* nt ne) id) 3005 0.031 0.0))
+               "w_t0" (rand-h! sess prec (fx* nt (fx* tw ed)) 3006 0.044 0.0))
+               "w_t1" (rand-h! sess prec (fx* nt tw) 3007 0.062 0.0)))
+         (m1 (if train
+               (put (put m0 "targets" (rand-bin-h! sess (fx* nt b) 3008))
+                    "task_w" (fill-h! sess 'f32 nt 1024.0))
+               m0))
+         (ks (if train (ple/mmoe-ple-train-input-keys) (ple/mmoe-ple-input-keys)))
+         (pin (bind-inputs ks m1 0 (map) nil))
+         (ph (ok "mm-pc"
+                 (if train
+                   (ple/mmoe-ple-packed-train-plan-compile!
+                     (lambda ((nm str) (ptx str) (bx i64)) (load-ptx! sess nm ptx bx))
+                     (lambda ((ni i64) (or0 (list i64)) (ls (list str))) (rt/rt-plan-create sess ni or0 ls))
+                     cfg (car pin) (length (cdr pin)))
+                   (ple/mmoe-ple-packed-serve-plan-compile!
+                     (lambda ((nm str) (ptx str) (bx i64)) (load-ptx! sess nm ptx bx))
+                     (lambda ((ni i64) (or0 (list i64)) (ls (list str))) (rt/rt-plan-create sess ni or0 ls))
+                     cfg (car pin) (length (cdr pin))))))
+         (pid (ple/mmoeplehandle-pid ph))
+         (mstr (if train "train" "infer"))
+         (nm (cat "mmoe_b4096_e8_t4_" mstr "_" (str prec)))
+         (po (ok "mm-po" (rt/rt-plan-run sess pid (cdr pin) nil)))
+         (_dp (if train
+                (and (dump-parity! sess pdir (cat nm "__d_x") prec (at po 3))
+                     (dump-parity! sess pdir (cat nm "__d_w_exp") prec (at po 4))
+                     (dump-parity! sess pdir (cat nm "__d_w_gate") prec (at po 5))
+                     (dump-parity! sess pdir (cat nm "__d_w_t0") prec (at po 6))
+                     (dump-parity! sess pdir nm prec (at po 7)))
+                (dump-parity! sess pdir nm prec (car po))))
+         (_fp (free-hs! sess po))
+         (us (time-plan-batch! sess pid (cdr pin) warm wins k nil)))
+    (ok "mm-free" (ple/mmoe-ple-plan-free! (lambda ((p0 i64)) (rt/rt-plan-free sess p0)) ph))
+    (free-hs! sess (cdr pin))
+    (print (cat "  " nm ": " (f2 us) " us"))
+    (json-row nm "mmoe" mstr (str prec) us k)))
+
+;; ---------------------------------------------------------------------------
+;; 4. Jagged HSTU Stack Infer (B=64, S_max=128, L=4, Dm=256, H=4, Dh=64)
+;; ---------------------------------------------------------------------------
+
+;; Allocates L jagged HSTU layer weight structs with seeded random weights and tracks handles.
+(def- mk-hstu-layers! ((sess rt/RtSession) (dt sym) (dm i64) (i i64) (l i64)
+                       (ls (list jp/JaggedHstuLayerWeights)) (hs (list i64)))
+  -> (pair (list jp/JaggedHstuLayerWeights) (list i64)) (!io !fs !net !try)
+  (if (fx>= i l) (cons (reverse ls) hs)
+    (let* ((wq (rand-h! sess dt (fx* (fx* 4 dm) dm) (fx+ 4010 (fx* i 2)) 0.062 0.0))
+           (bq (fill-h! sess dt (fx* 4 dm) 0.0))
+           (gm (fill-h! sess 'f32 dm 1.0))
+           (bt (fill-h! sess 'f32 dm 0.0))
+           (wo (rand-h! sess dt (fx* dm dm) (fx+ 4011 (fx* i 2)) 0.062 0.0))
+           (bo (fill-h! sess dt dm 0.0))
+           (lw (jp/make-jaggedhstulayerweights wq bq 0 gm bt wo bo)))
+      (mk-hstu-layers! sess dt dm (fx+ i 1) l (cons lw ls)
+                       (append (list wq bq gm bt wo bo) hs)))))
+
+;; Builds a uniform length list of b copies of s.
+(def- unif-lens ((b i64) (s i64) (acc (list i64))) -> (list i64)
+  (if (fx<= b 0) acc (unif-lens (fx- b 1) s (cons s acc))))
+
+;; Benchmarks 4-layer Jagged HSTU Stack infer for dt in (f32, bf16).
+(def- bench-hstu! ((sess rt/RtSession) (dt sym) (warm i64) (wins i64) (k i64) (pdir str))
+  -> str (!io !fs !fs-ro !net !try)
+  (let* ((b 64) (s 128) (l 4) (h 4) (dh 64) (dm (fx* h dh))
+         (lens (unif-lens b s nil))
+         (tl (fx* b s))
+         (cfg (pw/make-jaggedhstucfg dt tl h dh l s t 0 1.0e-5 t t))
+         (lx (mk-hstu-layers! sess dt dm 0 l nil nil))
+         (hx (rand-h! sess dt (fx* tl dm) 4001 0.5 0.0))
+         (hcu (ok "cu" (ja/ja-upload-cu! sess lens)))
+         (cs (ok "hstu-comp" (jp/jagged-hstu-stack-compile! sess cfg (car lx) hx hcu (map))))
+         (st (car cs))
+         (nm (cat "hstu_jagged_b64_s128_l4_infer_" (str dt)))
+         (_r1 (ok "hstu-p1" (jp/jagged-hstu-stack-run! sess st t 1)))
+         (_dp (dump-parity! sess pdir nm dt (jp/jaggedhstustack-x-out st)))
+         (us (time-cgraph-batch! sess (jp/jaggedhstustack-gid st) warm wins k nil)))
+    (ok "hstu-free" (jp/jagged-hstu-stack-free! sess st))
+    (free-hs! sess (cons hx (cons hcu (cdr lx))))
+    (print (cat "  " nm ": " (f2 us) " us"))
+    (json-row nm "hstu" "infer" (str dt) us k)))
+
+;; ---------------------------------------------------------------------------
+;; 5. Sparse MoE Fused Infer (T=4096, D=512, H=1024, E=8, K=2, SwiGLU)
+;; ---------------------------------------------------------------------------
+
+;; Benchmarks count-skipping Sparse MoE v2 forward plan on seeded random logits and weights for dt in (f32, bf16, f16).
+(def- bench-moe-infer! ((sess rt/RtSession) (dt sym) (warm i64) (wins i64) (k i64) (pdir str))
+  -> str (!io !fs !fs-ro !net !try)
+  (let* ((t-tok 4096) (d 512) (h 1024) (e 8) (top-k 2)
+         (cfg (mr/make-moeroutecfg dt 'swiglu t-tok d e top-k h 0))
+         (hx (rand-h! sess dt (fx* t-tok d) 5001 0.5 0.0))
+         (hlog (rand-h! sess 'f32 (fx* t-tok e) 5002 1.0 0.0))
+         (hwu (rand-h! sess dt (fx* e (fx* d (fx* 2 h))) 5003 0.044 0.0))
+         (hwd (rand-h! sess dt (fx* e (fx* h d)) 5004 0.031 0.0))
+         (refs (put (put (put (put (map) "x" "p:0") "router_logits" "p:1") "w_gate_up" "p:2") "w_down" "p:3"))
+         (ph (ok "moe-comp"
+                 (mv2/moe-v2-plan-compile!
+                   (lambda ((nm str) (ptx str) (bx i64)) (load-ptx! sess nm ptx bx))
+                   (lambda ((ni i64) (or0 (list i64)) (ls (list str))) (rt/rt-plan-create sess ni or0 ls))
+                   cfg refs 4)))
+         (pid (mr/moeroutehandle-pid ph))
+         (ins (list hx hlog hwu hwd))
+         (nm (cat "sparse_moe_t4096_e8_k2_infer_" (str dt)))
+         (po (ok "moe-po" (rt/rt-plan-run sess pid ins nil)))
+         (_dp (dump-parity! sess pdir nm dt (car po)))
+         (_fp (free-hs! sess po))
+         (us (time-plan-batch! sess pid ins warm wins k nil)))
+    (ok "moe-free" (mr/moe-route-plan-free! (lambda ((p0 i64)) (rt/rt-plan-free sess p0)) ph))
+    (free-hs! sess ins)
+    (print (cat "  " nm ": " (f2 us) " us"))
+    (json-row nm "sparse_moe" "infer" (str dt) us k)))
+
+;; ---------------------------------------------------------------------------
+;; 6. 16-bit Sequence Ops ([65536, 384], bf16 & f16) via static CUDA Graphs
+;; ---------------------------------------------------------------------------
+
+;; Executes a list of raw RPC command strings sequentially on sess.
+(def- run-rpc-cmds! ((sess rt/RtSession) (nm str) (cs (list str))) -> bool (!io !net !try)
+  (if (null cs) t
+    (progn (ok nm (rt/rt-rpc sess (car cs))) (run-rpc-cmds! sess nm (cdr cs)))))
+
+;; Captures one or two KERNEL_LAUNCH RPCs into a static CUDA Graph, dumps parity, and times K replays.
+(def- bench-seq-cg! ((sess rt/RtSession) (nm str) (dt sym) (out-dt sym) (out-h i64)
+                     (cmds (list str)) (warm i64) (wins i64) (k i64) (pdir str))
+  -> str (!io !fs !fs-ro !net !try)
+  (let* ((_w1 (run-rpc-cmds! sess nm cmds))
+         (_s0 (ok "scgs0" (rt/rt-sync sess)))
+         (_cb (ok "scgb" (cg/cg-begin! sess)))
+         (_r2 (run-rpc-cmds! sess nm cmds))
+         (gid (ok "scge" (cg/cg-end! sess)))
+         (_p1 (ok "scgp" (cg/cg-run-many! sess gid t 1)))
+         (_dp (dump-parity! sess pdir nm out-dt out-h))
+         (us (time-cgraph-batch! sess gid warm wins k nil)))
+    (ok "scgf" (cg/cg-free! sess gid))
+    (print (cat "  " nm ": " (f2 us) " us"))
+    (json-row nm "seq_ops" "kernel" (str dt) us k)))
+
+;; Benchmarks the 5 wired 16-bit sequence ops at [65536, 384] using static CUDA Graphs.
+(def- bench-seq-ops! ((sess rt/RtSession) (dt sym) (warm i64) (wins i64) (k i64) (pdir str))
+  -> (list str) (!io !fs !fs-ro !net !try)
+  (let* ((rows 65536) (cols 384) (n (fx* rows cols)) (dts (str dt))
+         (ha (rand-h! sess dt n 6001 1.0 0.0))
+         (hb (rand-h! sess dt n 6002 1.0 0.0))
+         (hc (rand-h! sess dt n 6003 1.0 0.0))
+         (hw (rand-h! sess dt cols 6004 1.0 0.0))
+         (hbi (rand-h! sess dt cols 6005 0.5 0.0))
+         (hmu (rand-h! sess 'f32 rows 6006 0.2 0.0))
+         (hrs (rand-h! sess 'f32 rows 6007 0.5 1.0))
+         (ho-n (fill-h! sess dt n 0.0))
+         (ho-c (fill-h! sess 'f32 cols 0.0))
+         (ho-c2 (fill-h! sess 'f32 cols 0.0))
+         (cs-sp (v8/pk-sr-splits 'colsum rows cols))
+         (dw-sp (v8/pk-sr-splits 'dwdb rows cols))
+         (hp-cs (fill-h! sess 'f32 (fx* cs-sp cols) 0.0))
+         (hp-dw (fill-h! sess 'f32 (fx* dw-sp cols) 0.0))
+         (hp-db (fill-h! sess 'f32 (fx* dw-sp cols) 0.0))
+         (ln-w (lw/ln-pk-warp-ok-p dt cols))
+         (k-ln (ok "k-ln" (load-ptx! sess (if ln-w (lw/ln-pk-warp-name dt cols) (lw/ln-pk-name-for dt cols))
+                                     (if ln-w (lw/ln-pk-warp-module dt cols) (lw/ln-pk-module dt cols)) 256)))
+         (k-c1 (ok "k-c1" (load-ptx! sess (v8/pk-sr-s1-name 'colsum dt) (v8/pk-sr-s1-module 'colsum dt) 256)))
+         (k-c2 (ok "k-c2" (load-ptx! sess (v8/pk-sr-s2-name 'colsum) (v8/pk-sr-s2-module 'colsum) 512)))
+         (k-bs (ok "k-bs" (load-ptx! sess (v8/pk-ew-name 'bar 'silu dt) (v8/pk-ew-ptx-module 'bar 'silu dt rows cols) 256)))
+         (k-am (ok "k-am" (load-ptx! sess (v8/pk-ew-name 'ams 'none dt) (v8/pk-ew-ptx-module 'ams 'none dt 1 n) 256)))
+         (k-d1 (ok "k-d1" (load-ptx! sess (v8/pk-sr-s1-name 'dwdb dt) (v8/pk-sr-s1-module 'dwdb dt) 256)))
+         (k-d2 (ok "k-d2" (load-ptx! sess (v8/pk-sr-s2-name 'dwdb) (v8/pk-sr-s2-module 'dwdb) 512)))
+         (eps-s (cdr (ew/format-fill-scalar 'f32 1.0e-5)))
+         (c-ln (list (erc/fmt-cuda-launch k-ln (if ln-w (lw/ln-pk-warp-grid rows) (lw/ln-pk-grid rows)) '(256 1 1)
+                       (list (cat "r:" dts ":" (str ha)) (cat "r:" dts ":" (str hw)) (cat "r:" dts ":" (str hbi))
+                             (cat "w:" dts ":" (str ho-n)) (cat "s:u32:" (str rows)) (cat "s:u32:" (str cols))
+                             (cat "s:f32:" eps-s)))))
+         (c-cs (list (erc/fmt-cuda-launch k-c1 (v8/pk-sr-s1-grid 'colsum dt rows cols) '(256 1 1)
+                       (list (cat "r:" dts ":" (str ha)) (cat "w:f32:" (str hp-cs))
+                             (cat "s:u32:" (str rows)) (cat "s:u32:" (str cols))
+                             (cat "s:u32:" (str (v8/pk-sr-rows-per-split 'colsum rows cols)))
+                             (cat "s:u32:" (str (v8/pk-sr-vc)))))
+                     (erc/fmt-cuda-launch k-c2 (v8/pk-sr-s2-grid cols) '(512 1 1)
+                       (list (cat "r:f32:" (str hp-cs)) (cat "w:f32:" (str ho-c))
+                             (cat "s:u32:" (str cols)) (cat "s:u32:" (str cs-sp))))))
+         (c-bs (list (erc/fmt-cuda-launch k-bs (v8/pk-ew-grid 'bar dt rows cols) '(256 1 1)
+                       (list (cat "r:" dts ":" (str ha)) (cat "r:" dts ":" (str hc)) (cat "r:" dts ":" (str hbi))
+                             (cat "w:" dts ":" (str ho-n)) (cat "s:u32:" (str rows)) (cat "s:u32:" (str cols))))))
+         (c-am (list (erc/fmt-cuda-launch k-am (v8/pk-ew-grid 'ams dt 1 n) '(256 1 1)
+                       (list (cat "r:" dts ":" (str ha)) (cat "r:" dts ":" (str hb)) (cat "r:" dts ":" (str hc))
+                             (cat "w:" dts ":" (str ho-n)) (cat "s:u32:" (str n))))))
+         (c-dw (list (erc/fmt-cuda-launch k-d1 (v8/pk-sr-s1-grid 'dwdb dt rows cols) '(256 1 1)
+                       (list (cat "r:" dts ":" (str ha)) (cat "r:" dts ":" (str hb))
+                             (cat "r:f32:" (str hmu)) (cat "r:f32:" (str hrs))
+                             (cat "w:f32:" (str hp-dw)) (cat "w:f32:" (str hp-db))
+                             (cat "s:u32:" (str rows)) (cat "s:u32:" (str cols))
+                             (cat "s:u32:" (str (v8/pk-sr-rows-per-split 'dwdb rows cols)))
+                             (cat "s:u32:" (str (v8/pk-sr-vc)))))
+                     (erc/fmt-cuda-launch k-d2 (v8/pk-sr-s2-grid cols) '(512 1 1)
+                       (list (cat "r:f32:" (str hp-dw)) (cat "r:f32:" (str hp-db))
+                             (cat "w:f32:" (str ho-c)) (cat "w:f32:" (str ho-c2))
+                             (cat "s:u32:" (str cols)) (cat "s:u32:" (str dw-sp))))))
+         (r-ln (bench-seq-cg! sess (cat "seq_ln_fwd_" dts) dt dt ho-n c-ln warm wins k pdir))
+         (r-cs (bench-seq-cg! sess (cat "seq_colsum_" dts) dt 'f32 ho-c c-cs warm wins k pdir))
+         (r-bs (bench-seq-cg! sess (cat "seq_bar_silu_" dts) dt dt ho-n c-bs warm wins k pdir))
+         (r-am (bench-seq-cg! sess (cat "seq_ams_silu_" dts) dt dt ho-n c-am warm wins k pdir))
+         (r-dw (bench-seq-cg! sess (cat "seq_ln_dwdb_" dts) dt 'f32 ho-c c-dw warm wins k pdir)))
+    (free-hs! sess (list ha hb hc hw hbi hmu hrs ho-n ho-c ho-c2 hp-cs hp-dw hp-db))
+    (list r-ln r-cs r-bs r-am r-dw)))
+
+;; ---------------------------------------------------------------------------
+;; Entry point
+;; ---------------------------------------------------------------------------
+
+;; Starts CUDA daemon with CUDA-Graph plan capture and TF32 disabled.
+(def- start-cuda! ((rt-bin str) (dir str)) -> rt/RtSession (!io !fs !fs-ro !net !exec !try)
+  (let* ((wrap (sh/path-join dir "rt_cg.sh"))
+         (_w (write-file wrap (cat "#!/bin/sh\nexport ALIEN_ML_PLAN_CGRAPH=1\nexport ALIEN_ML_TF32=0\nexec '"
+                                   (s/replace-all rt-bin "'" "'\"'\"'") "' \"$@\"\n")))
+         (_c (sh/exec-cmd (list "chmod" "+x" wrap) "")))
+    (ok "start-cuda" (rt/rt-start wrap "cuda"))))
+
+;; True when fam is one of the 6 supported benchmark family names.
+(def- valid-fam-p ((fam str)) -> bool
+  (or (equal fam "dlrm")
+      (equal fam "dcnv2")
+      (equal fam "mmoe")
+      (equal fam "hstu")
+      (equal fam "sparse_moe")
+      (equal fam "seq_ops")))
+
+;; Validates and collects trimmed comma-separated --only family tokens, failing closed on any unknown token.
+(def- validate-only-toks ((toks (list str)) (acc (list str))) -> (pair sym any)
+  (if (null toks)
+    (cons 'ok (reverse acc))
+    (let ((tok (s/trim (car toks))))
+      (if (valid-fam-p tok)
+        (validate-only-toks (cdr toks) (cons tok acc))
+        (cons 'err tok)))))
+
+;; Parses --only into (ok . fams) where nil means all families, or (err . bad-token).
+(def- parse-only-fams ((only str)) -> (pair sym any)
+  (if (equal only "")
+    (cons 'ok nil)
+    (validate-only-toks (s/split-char only ",") nil)))
+
+;; True when string x occurs in list xs.
+(def- str-member-p ((x str) (xs (list str))) -> bool
+  (cond
+    ((null xs) nil)
+    ((equal x (car xs)) t)
+    (t (str-member-p x (cdr xs)))))
+
+;; True when fam is selected by the parsed --only family list (nil runs all families).
+(def- run-fam-p ((fams (list str)) (fam str)) -> bool
+  (or (null fams) (str-member-p fam fams)))
+
+;; Runs all 6 RecSys and sequence-op families (or comma-separated subset via --only) and writes JSON to --out.
+(def xa-cli-main () -> i64 (!io !fs !fs-ro !net !exec !try)
+  (let* ((argv (sys-argv))
+         (wins (flag-int argv "--windows" 15))
+         (warm (flag-int argv "--warmup" 5))
+         (km (flag-int argv "--k-model" 10))
+         (ks (flag-int argv "--k-seq" 50))
+         (only (flag-or argv "--only" ""))
+         (only-res (parse-only-fams only)))
+    (if (not (eq (car only-res) 'ok))
+      (progn
+        (print-err (cat "bench_a100_recsys: unknown --only family '" (str (cdr only-res))
+                        "' (valid: dlrm, dcnv2, mmoe, hstu, sparse_moe, seq_ops)"))
+        1)
+      (let* ((fams (cdr only-res))
+             (pdir (flag-or argv "--parity-dir" ""))
+             (out (flag-or argv "--out" ""))
+             (_mp (if (not (equal pdir "")) (sh/exec-cmd (list "mkdir" "-p" pdir) "") nil))
+             (dir (sh/mktemp-dir "bench-a100-recsys"))
+             (rt-bin (ok "rt-build-daemon" (rt/rt-build-daemon "." nil)))
+             (sess (start-cuda! rt-bin dir))
+             (r (xa-try
+                  (lambda ()
+                    (ok "no-tf32" (rt/rt-set-tf32 sess nil))
+                    (let* ((r1 (if (run-fam-p fams "dlrm")
+                                 (list (bench-dlrm-infer! sess 'f32 warm wins km pdir)
+                                       (bench-dlrm-train! sess 'f32 warm wins km pdir)
+                                       (bench-dlrm-infer! sess 'bf16 warm wins km pdir)
+                                       (bench-dlrm-train! sess 'bf16 warm wins km pdir)
+                                       (bench-dlrm-infer! sess 'f16 warm wins km pdir)
+                                       (bench-dlrm-train! sess 'f16 warm wins km pdir))
+                                 nil))
+                           (r2 (if (run-fam-p fams "dcnv2")
+                                 (list (bench-dcn-f32! sess nil warm wins km pdir)
+                                       (bench-dcn-f32! sess t warm wins km pdir)
+                                       (bench-dcn-16! sess 'bf16 nil warm wins km pdir)
+                                       (bench-dcn-16! sess 'bf16 t warm wins km pdir)
+                                       (bench-dcn-16! sess 'f16 nil warm wins km pdir)
+                                       (bench-dcn-16! sess 'f16 t warm wins km pdir))
+                                 nil))
+                           (r3 (if (run-fam-p fams "mmoe")
+                                 (list (bench-mmoe! sess 'f32 nil warm wins km pdir)
+                                       (bench-mmoe! sess 'f32 t warm wins km pdir)
+                                       (bench-mmoe! sess 'bf16 nil warm wins km pdir)
+                                       (bench-mmoe! sess 'bf16 t warm wins km pdir)
+                                       (bench-mmoe! sess 'f16 nil warm wins km pdir)
+                                       (bench-mmoe! sess 'f16 t warm wins km pdir))
+                                 nil))
+                           (r4 (if (run-fam-p fams "hstu")
+                                 (list (bench-hstu! sess 'f32 warm wins km pdir)
+                                       (bench-hstu! sess 'bf16 warm wins km pdir))
+                                 nil))
+                           (r5 (if (run-fam-p fams "sparse_moe")
+                                 (list (bench-moe-infer! sess 'f32 warm wins km pdir)
+                                       (bench-moe-infer! sess 'bf16 warm wins km pdir)
+                                       (bench-moe-infer! sess 'f16 warm wins km pdir))
+                                 nil))
+                           (r6 (if (run-fam-p fams "seq_ops")
+                                 (append (bench-seq-ops! sess 'bf16 warm wins ks pdir)
+                                         (bench-seq-ops! sess 'f16 warm wins ks pdir))
+                                 nil)))
+                      (append r1 (append r2 (append r3 (append r4 (append r5 r6))))))))))
+        (rt/rt-stop sess)
+        (sh/rm-rf dir)
+        (if (not (eq (at r 0) 'ok))
+          (error (cat "bench_a100_recsys failed: " (str (at r 1))))
+          (let ((js (cat "{\n\"windows\": " (str wins) ", \"k_model\": " (str km)
+                         ", \"k_seq\": " (str ks) ",\n\"rows\": [\n"
+                         (string-join (at r 1) ",\n") "\n]\n}\n")))
+            (if (not (equal out "")) (write-file out js) nil)
+            (print "BENCH_A100_RECSYS_DONE")
+            0))))))

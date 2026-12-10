@@ -1,0 +1,24 @@
+;; regress: modes=o1,o2,gc64k,eval,a64
+;; Opus-2 R61 (Neon R60 HIGH-3): quoted data, a vector literal and the template of a quasiquote are data, never code.
+;; The hygiene walker checked a `lambda` written inside `` `(...) `` as code (beside a local `even-p`), the alias
+;; free-variable and self-reference scans read the literal symbols of `` `(a b) `` and `'(Even b)` as references, and
+;; the lambda pass grafted the always-on guard onto constant `#((lambda ...))` / `` `(lambda ...) `` data (or rejected
+;; it as a malformed spec). A nested backquote keeps its inner holes as data too.
+(def even-p ((n i64)) -> bool (fx= (fxmod n 2) 0))
+(type Even (i64 p (even-p p)))
+(type NonEmptyStr (str s (> (len s) 0)))
+(type QOk (i64 p (and (> p 0) (pairp `(a b)))))
+(type QNest (i64 p (and (> p 0) (pairp `(a `(b ,c))))))
+(type QSelf (i64 p (equal `(a ,p) (list 'a p))))
+(type QData (i64 p (and (> p 0) (pairp '(Even b)) (pairp `(Even b)))))
+(def fq ((x QOk) (y QNest) (z QSelf) (w QData)) -> i64 (+ x y z w))
+(def main () -> (list any)
+  (let ((even-p 42))
+    (list (+ even-p (len `(lambda ((x Even)) -> i64 7)))
+      (+ even-p (len `(a `(b ,(lambda ((x Even)) -> i64 7)))))
+      (fq 1 2 3 4)
+      (len (at #((lambda ((s NonEmptyStr)) -> i64 7)) 0))
+      (len `(lambda ((s NonEmptyStr)) -> i64 7))
+      (len (at #((lambda ((s (i64 _ (> 1 0)))) -> i64 7)) 0))
+      (len `(lambda ((s (i64 _ (> 1 0)))) -> i64 7))
+      `(lambda ((s NonEmptyStr)) -> i64 7))))

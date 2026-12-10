@@ -1,0 +1,5 @@
+;; regress: modes=o1,o2,gc64k
+;; Wave-T12: a symbolic length name that the header never declared is a clear compile-time error, not a
+;; silently gradual vector.
+(def bad ((a (f64-vec N))) -> i64 (f64-vec-len a))
+(def main () -> i64 1)

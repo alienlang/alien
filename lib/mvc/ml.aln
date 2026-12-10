@@ -1,0 +1,500 @@
+;;; lib/mvc/ml.aln -- Level-4 Universal AlienMVC <-> Alien-ML Privacy-Gated Bridge
+;;; 100% pure (--caps none; zero explicit any in module, imports ml.recsys_serve), zero !dyn, Wave R0 compliant.
+;;; Implements Approved Design v4.2 Section 5:
+;;;   - MvcFeatureSpec validated against PrivacyPolicy (blocks VIS-OWNER/ROLE/DENY & wrong purpose)
+;;;   - Offline WH matrix export (mvc-ml-export-dw-matrix): applies WH analytics fence FIRST via
+;;;     mvc-dw-filter-table-rows, then enforces PURP-ML-TRAINING consent & resolves ordinals by name!
+;;;   - Online serving feature parity (mvc-ml-extract-row-features)
+;;;   - Consent- & erasure-filtered RecSys/ANN ranking (dw-ann-exact-simd-topk + recsys_serve)
+;;;     with shared authorized fallback & ML cache eviction helper for erasure/consent-withdrawal
+;;;   - Policy-checked record-field LLM prompt projection & UTF-8-safe SSE streaming (infer_openai)
+
+(module mvc.ml
+  (export
+    MvcFeatureSpec make-mvcfeaturespec mvcfeaturespec-name mvcfeaturespec-purpose
+    mvcfeaturespec-input-fields mvcfeaturespec-dim
+    MlExportedMatrix make-mlexportedmatrix mlexportedmatrix-policy-name
+    mlexportedmatrix-spec-name mlexportedmatrix-row-count mlexportedmatrix-tensor
+    MlCandidate make-mlcandidate mlcandidate-id mlcandidate-owner-id
+    mlcandidate-category mlcandidate-features
+    MlRankResult make-mlrankresult mlrankresult-ids mlrankresult-scores
+    mlrankresult-items mlrankresult-response-json mlrankresult-used-fallback
+    mvc-ml-validate-feature-spec
+    mvc-ml-export-dw-matrix
+    mvc-ml-extract-row-features
+    mvc-ml-build-candidates-from-rows
+    mvc-ml-rank-candidates
+    mvc-ml-evict-candidates-for-intent
+    mvc-ai-build-chat-prompt
+    mvc-ai-stream-tokens)
+
+  (import result :as res)
+  (import dw.schema :as dws)
+  (import dw.column :as dwc)
+  (import dw.ml_bridge :as dwml)
+  (import ml.recsys_serve :as rcs)
+  (import ml.infer_openai :as oai)
+  (import privacy.policy :as pol)
+  (import mvc.dw_proj :as dwpj)
+
+  ;; ---------------------------------------------------------------------------
+  ;; 1. Data Structures & Static Feature-Spec Privacy Validation
+  ;; ---------------------------------------------------------------------------
+
+  ;; Declarative feature extractor spec validated against PrivacyPolicy before any extraction.
+  (struct MvcFeatureSpec
+    (name str)
+    (purpose i64)
+    (input-fields (list str))
+    (dim i64))
+
+  ;; Provenance-stamped [N, D] f32 training tensor exported from a privacy-validated DwTable.
+  (struct MlExportedMatrix
+    (policy-name str)
+    (spec-name str)
+    (row-count i64)
+    (tensor dwml/DwMlTensor))
+
+  ;; Authoritative DB-loaded ranking candidate (owner-id bound from DB record, never client).
+  (struct MlCandidate
+    (id i64)
+    (owner-id i64)
+    (category i64)
+    (features f32-vec))
+
+  ;; Ranked feed result pairing IDs, scores, optional DLRM PredictItems, and OpenAI/RecSys wire JSON.
+  (struct MlRankResult
+    (ids (list i64))
+    (scores (list f64))
+    (items (list rcs/PredictItem))
+    (response-json str)
+    (used-fallback bool))
+
+  ;; Check every input field in spec against policy using extracted shared-export gate.
+  (def- validate-spec-fields-loop ((pol pol/PrivacyPolicy) (purp i64) (fs (list str)))
+      -> (res/Result bool str)
+    (if (null fs)
+      (res/Ok t)
+      (let* ((f (car fs))
+             (r (pol/privacy-policy-find-rule pol f)))
+        (if (null r)
+          (res/Err (cat "mvc-ml: undeclared feature field '" f "' in policy '"
+                        (pol/privacypolicy-name pol) "'"))
+          (let ((vis (pol/fieldprivacyrule-vis r))
+                (ap (pol/fieldprivacyrule-purposes r)))
+            (if (not (pol/privacy-shared-export-allowed-core vis ap 0 purp 0))
+              (res/Err (cat "mvc-ml: field '" f "' violates visibility or purpose for ML"))
+              (validate-spec-fields-loop pol purp (cdr fs))))))))
+
+  ;; Validate MvcFeatureSpec statically against PrivacyPolicy.
+  (def mvc-ml-validate-feature-spec ((policy pol/PrivacyPolicy) (spec MvcFeatureSpec))
+      -> (res/Result bool str)
+    (let ((purp (mvcfeaturespec-purpose spec))
+          (fs (mvcfeaturespec-input-fields spec))
+          (dim (mvcfeaturespec-dim spec)))
+      (cond
+        ((fx= (len (mvcfeaturespec-name spec)) 0) (res/Err "mvc-ml: empty feature spec name"))
+        ((not (or (fx= purp (pol/PURP-ML-RANKING)) (fx= purp (pol/PURP-ML-TRAINING))))
+         (res/Err "mvc-ml: feature spec purpose must be PURP-ML-RANKING (4) or PURP-ML-TRAINING (8)"))
+        ((fx<= dim 0) (res/Err "mvc-ml: feature spec dim must be > 0"))
+        ((null fs) (res/Err "mvc-ml: feature spec input-fields must be non-empty"))
+        (t (validate-spec-fields-loop policy purp fs)))))
+
+  ;; ---------------------------------------------------------------------------
+  ;; 2. Offline WH Matrix Export (Applies WH Fence FIRST + Internal Name Resolution)
+  ;; ---------------------------------------------------------------------------
+
+  ;; Resolve feature field names internally to column ordinals in DwSchema (fail closed on missing).
+  (def- resolve-feat-idxs-loop ((sc dws/DwSchema) (fs (list str)) (acc (pvec i64)))
+      -> (res/Result (pvec i64) str)
+    (if (null fs)
+      (res/Ok acc)
+      (let ((idx (dws/dw-schema-col-idx sc (car fs))))
+        (if (fx< idx 0)
+          (res/Err (cat "mvc-ml-export: feature column '" (car fs) "' absent from DwTable schema"))
+          (resolve-feat-idxs-loop sc (cdr fs) (pvec-push acc idx))))))
+
+  ;; Extract one DwTable row vector of DwVals at row r.
+  (def- ml-chunk-row->pvec ((sc-cols (pvec dws/DwColDef)) (cols (pvec dwc/DwColChunk))
+                            (ci i64) (nc i64) (r i64) (acc (pvec dws/DwVal))) -> (pvec dws/DwVal)
+    (if (fx>= ci nc)
+      acc
+      (let ((ty (dws/dwcoldef-type (pvec-ref sc-cols ci))))
+        (ml-chunk-row->pvec sc-cols cols (fx+ ci 1) nc r
+                            (pvec-push acc (dwc/dw-col-val-at ty (pvec-ref cols ci) r))))))
+
+  ;; Filter chunk rows by live PURP-ML-TRAINING consent when train-consent-req is true.
+  (def- filter-train-chunk ((sc-cols (pvec dws/DwColDef)) (ch dwc/DwChunk) (r i64) (nr i64)
+                            (oidx i64) (train-consent-req bool) (consent-lookup (fn (i64) i64))
+                            (acc (pvec (pvec dws/DwVal)))) -> (pvec (pvec dws/DwVal))
+    (if (fx>= r nr)
+      acc
+      (let* ((cols (dwc/dwchunk-cols ch))
+             (oid (dwc/dw-col-i64-at (pvec-ref cols oidx) r))
+             (cm (consent-lookup oid))
+             (ok (or (not train-consent-req)
+                     (and (pol/privacy-valid-purp-mask-p cm)
+                          (fx= (fxand cm (pol/PURP-ML-TRAINING)) (pol/PURP-ML-TRAINING))))))
+        (filter-train-chunk
+          sc-cols ch (fx+ r 1) nr oidx train-consent-req consent-lookup
+          (if ok (pvec-push acc (ml-chunk-row->pvec sc-cols cols 0 (pvec-len cols) r (pvec-empty))) acc)))))
+
+  ;; Filter stripe chunks by live PURP-ML-TRAINING consent.
+  (def- filter-train-stripe ((sc-cols (pvec dws/DwColDef)) (chs (pvec dwc/DwChunk)) (i i64) (n i64)
+                             (oidx i64) (train-consent-req bool) (consent-lookup (fn (i64) i64))
+                             (acc (pvec (pvec dws/DwVal)))) -> (pvec (pvec dws/DwVal))
+    (if (fx>= i n)
+      acc
+      (let ((ch (pvec-ref chs i)))
+        (filter-train-stripe
+          sc-cols chs (fx+ i 1) n oidx train-consent-req consent-lookup
+          (filter-train-chunk sc-cols ch 0 (dwc/dwchunk-rows ch) oidx train-consent-req
+                              consent-lookup acc)))))
+
+  ;; Filter all stripes of a DwTable by live PURP-ML-TRAINING consent.
+  (def- filter-train-stripes ((sc-cols (pvec dws/DwColDef)) (sts (pvec dwc/DwStripe)) (i i64) (n i64)
+                              (oidx i64) (train-consent-req bool) (consent-lookup (fn (i64) i64))
+                              (acc (pvec (pvec dws/DwVal)))) -> (pvec (pvec dws/DwVal))
+    (if (fx>= i n)
+      acc
+      (let ((st0 (pvec-ref sts i)))
+        (filter-train-stripes
+          sc-cols sts (fx+ i 1) n oidx train-consent-req consent-lookup
+          (filter-train-stripe sc-cols (dwc/dwstripe-chunks st0) 0 (pvec-len (dwc/dwstripe-chunks st0))
+                               oidx train-consent-req consent-lookup acc)))))
+
+  ;; Offline Warehouse-to-ML Matrix Export:
+  ;;   1. Forces spec.purpose == PURP-ML-TRAINING and validates spec against policy,
+  ;;   2. Applies WH live fence FIRST via mvc-dw-filter-table-rows (validates proj-spec, enforces
+  ;;      erased-lookup AND proj-spec.analytics-consent-req so pending analytics-revoke rows never leak),
+  ;;   3. Filters rows by live PURP-ML-TRAINING consent when any input field has req-consent = t,
+  ;;   4. Resolves feat-idxs internally by column name (never trusting caller indices),
+  ;;   5. Exports contiguous [N, D] DwMlTensor via dw.ml_bridge/dw-table-export-f32-matrix.
+  (def mvc-ml-export-dw-matrix ((policy pol/PrivacyPolicy) (proj dwpj/DwProjectionSpec)
+                                (spec MvcFeatureSpec) (dw-tbl dwc/DwTable)
+                                (consent-lookup (fn (i64) i64)) (erased-lookup (fn (i64) bool)))
+      -> (res/Result MlExportedMatrix str)
+    (cond
+      ((not (fx= (mvcfeaturespec-purpose spec) (pol/PURP-ML-TRAINING)))
+       (res/Err "mvc-ml-export: feature spec must declare PURP-ML-TRAINING (8)"))
+      ((not (fx= (len (mvcfeaturespec-input-fields spec)) (mvcfeaturespec-dim spec)))
+       (res/Err "mvc-ml-export: input-fields count must equal spec dim for direct WH column export"))
+      (t
+      (match (mvc-ml-validate-feature-spec policy spec)
+        ((res/Err e) (res/Err e))
+        ((res/Ok _)
+         (match (dwpj/mvc-dw-filter-table-rows policy proj dw-tbl 0 consent-lookup erased-lookup)
+           ((res/Err e) (res/Err e))
+           ((res/Ok wh-safe-tbl)
+            (let* ((sc (dwc/dwtable-schema wh-safe-tbl))
+                   (oidx (dwpj/dwprojectionspec-owner-col-idx proj))
+                   (train-creq (pol/privacy-any-field-requires-consent-p
+                                 policy (mvcfeaturespec-input-fields spec)))
+                   (final-tbl
+                     (if (not train-creq)
+                       wh-safe-tbl
+                       (let* ((sts (dwc/dwtable-stripes wh-safe-tbl))
+                              (rows (filter-train-stripes
+                                      (dws/dwschema-cols sc) sts 0 (pvec-len sts)
+                                      oidx t consent-lookup (pvec-empty))))
+                         (dwc/dw-build-table-from-rows (i64-vec-make 0 0) sc rows 0)))))
+              (match (resolve-feat-idxs-loop sc (mvcfeaturespec-input-fields spec) (pvec-empty))
+                ((res/Err e) (res/Err e))
+                ((res/Ok fidxs)
+                 (let ((mat (dwml/dw-table-export-f32-matrix final-tbl fidxs)))
+                   (res/Ok (make-mlexportedmatrix
+                             (pol/privacypolicy-name policy)
+                             (mvcfeaturespec-name spec)
+                             (dwml/dwmltensor-rows mat)
+                             mat)))))))))))))
+
+  ;; ---------------------------------------------------------------------------
+  ;; 3. Online Serving Feature Parity (Same Pure Transform on Live DB Rows)
+  ;; ---------------------------------------------------------------------------
+
+  ;; Project only spec.input-fields from a live row-map into a fresh map.
+  (def- project-spec-fields ((fs (list str)) (row-map (map str str)) (acc (map str str)))
+      -> (map str str)
+    (if (null fs)
+      acc
+      (let ((k (car fs)))
+        (project-spec-fields (cdr fs) row-map (if (has row-map k) (put acc k (get-or row-map k "")) acc)))))
+
+  ;; Extract live serving features for one authoritative DB row using the shared pure extractor.
+  (def mvc-ml-extract-row-features ((policy pol/PrivacyPolicy) (spec MvcFeatureSpec)
+                                    (smeta pol/SubjectMeta) (row-map (map str str))
+                                    (extractor (fn ((map str str)) f32-vec)))
+      -> (res/Result f32-vec str)
+    (match (mvc-ml-validate-feature-spec policy spec)
+      ((res/Err e) (res/Err e))
+      ((res/Ok _)
+       (let* ((row-oid (pol/privacy-extract-owner-id policy row-map))
+              (meta-oid (pol/subjectmeta-owner-id smeta))
+              (creq (pol/privacy-any-field-requires-consent-p policy (mvcfeaturespec-input-fields spec)))
+              (purp (mvcfeaturespec-purpose spec))
+              (cm (pol/subjectmeta-consent-mask smeta)))
+         (cond
+           ((pol/subjectmeta-erased smeta) (res/Err "mvc-ml: subject erased"))
+           ((or (not (pol/privacy-valid-id-p row-oid)) (not (fx= row-oid meta-oid)))
+            (res/Err "mvc-ml: authoritative row owner-field missing or mismatched"))
+           ((and creq (not (and (pol/privacy-valid-purp-mask-p cm) (fx= (fxand cm purp) purp))))
+            (res/Err "mvc-ml: subject lacks required ML consent"))
+           (t
+            (let* ((proj (project-spec-fields (mvcfeaturespec-input-fields spec) row-map (map)))
+                   (fv (extractor proj)))
+              (if (not (fx= (f32-vec-len fv) (mvcfeaturespec-dim spec)))
+                (res/Err "mvc-ml: extractor output dim mismatch")
+                (res/Ok fv)))))))))
+
+  ;; Build MlCandidates strictly through policy-checked mvc-ml-extract-row-features so feature
+  ;; vectors can ONLY be derived from spec.input-fields (closing feature-provenance bypasses).
+  (def- build-cands-rows-loop ((policy pol/PrivacyPolicy) (spec MvcFeatureSpec)
+                               (rows (list (tuple i64 i64 pol/SubjectMeta (map str str))))
+                               (extractor (fn ((map str str)) f32-vec))
+                               (acc (list MlCandidate))) -> (list MlCandidate)
+    (if (null rows)
+      (reverse acc)
+      (let* ((item (car rows))
+             (cid (at item 0))
+             (cat-id (at item 1))
+             (smeta (at item 2))
+             (rmap (at item 3)))
+        (match (mvc-ml-extract-row-features policy spec smeta rmap extractor)
+          ((res/Err _) (build-cands-rows-loop policy spec (cdr rows) extractor acc))
+          ((res/Ok fv)
+           (build-cands-rows-loop
+             policy spec (cdr rows) extractor
+             (cons (make-mlcandidate cid (pol/subjectmeta-owner-id smeta) cat-id fv) acc)))))))
+
+  ;; Authoritatively derive MlCandidates from DB-backed rows via validated spec + extractor.
+  (def mvc-ml-build-candidates-from-rows ((policy pol/PrivacyPolicy) (spec MvcFeatureSpec)
+                                          (rows (list (tuple i64 i64 pol/SubjectMeta (map str str))))
+                                          (extractor (fn ((map str str)) f32-vec)))
+      -> (res/Result (list MlCandidate) str)
+    (match (mvc-ml-validate-feature-spec policy spec)
+      ((res/Err e) (res/Err e))
+      ((res/Ok _) (res/Ok (build-cands-rows-loop policy spec rows extractor nil)))))
+
+  ;; ---------------------------------------------------------------------------
+  ;; 4. Consent- & Erasure-Filtered RecSys / ANN Ranking + Cache Eviction
+  ;; ---------------------------------------------------------------------------
+
+  ;; Pre-filter candidates by live erasure fence & (when required) PURP-ML-RANKING consent.
+  ;; Shared by BOTH ANN/RecSys ranking AND chronological fallback!
+  (def- filter-candidates-loop ((cs (list MlCandidate)) (dim i64) (rank-creq bool)
+                                (consent-lookup (fn (i64) i64)) (erased-lookup (fn (i64) bool))
+                                (acc (list MlCandidate))) -> (list MlCandidate)
+    (if (null cs)
+      (reverse acc)
+      (let* ((c (car cs))
+             (oid (mlcandidate-owner-id c))
+             (cm (consent-lookup oid))
+             (ok (and (pol/privacy-valid-id-p oid)
+                      (not (erased-lookup oid))
+                      (fx= (f32-vec-len (mlcandidate-features c)) dim)
+                      (or (not rank-creq)
+                          (and (pol/privacy-valid-purp-mask-p cm)
+                               (fx= (fxand cm (pol/PURP-ML-RANKING)) (pol/PURP-ML-RANKING)))))))
+        (filter-candidates-loop (cdr cs) dim rank-creq consent-lookup erased-lookup
+                                (if ok (cons c acc) acc)))))
+
+  ;; Copy one candidate's d float features into flat f32-vec at offset base.
+  (def- copy-feat-loop ((src f32-vec) (j i64) (d i64) (base i64) (dst f32-vec)) -> f32-vec
+    (if (fx>= j d)
+      dst
+      (copy-feat-loop src (fx+ j 1) d base (f32-vec-set dst (fx+ base j) (f32-vec-ref src j)))))
+
+  ;; Pack surviving MlCandidates into aligned (i64-vec ids, i32-vec cats, f32-vec flat).
+  (def- pack-cands-loop ((cs (list MlCandidate)) (idx i64) (d i64)
+                         (ids i64-vec) (cats i32-vec) (flat f32-vec))
+      -> (tuple i64-vec i32-vec f32-vec)
+    (if (null cs)
+      (vec ids cats flat)
+      (let* ((c (car cs))
+             (ids1 (i64-vec-set ids idx (mlcandidate-id c)))
+             (cats1 (i32-vec-set cats idx (mlcandidate-category c)))
+             (flat1 (copy-feat-loop (mlcandidate-features c) 0 d (fx* idx d) flat)))
+        (pack-cands-loop (cdr cs) (fx+ idx 1) d ids1 cats1 flat1))))
+
+  ;; Unpack ranked (list (pair i64 f64)) into aligned ((list i64) . (list f64)).
+  (def- unpack-ranked-loop ((ps (list (pair i64 f64))) (ids (list i64)) (scs (list f64)))
+      -> (pair (list i64) (list f64))
+    (if (null ps)
+      (cons (reverse ids) (reverse scs))
+      (unpack-ranked-loop (cdr ps) (cons (car (car ps)) ids) (cons (cdr (car ps)) scs))))
+
+  ;; Build chronological fallback IDs + zero scores over authorized candidates matching [cat-lo, cat-hi].
+  (def- fallback-cands-loop ((cs (list MlCandidate)) (cat-lo i64) (cat-hi i64)
+                             (rem i64) (ids (list i64)) (scs (list f64)))
+      -> (pair (list i64) (list f64))
+    (if (or (null cs) (fx<= rem 0))
+      (cons (reverse ids) (reverse scs))
+      (let* ((c (car cs)) (cat0 (mlcandidate-category c)))
+        (if (and (fx>= cat0 cat-lo) (fx<= cat0 cat-hi))
+          (fallback-cands-loop (cdr cs) cat-lo cat-hi (fx- rem 1) (cons (mlcandidate-id c) ids) (cons 0.0 scs))
+          (fallback-cands-loop (cdr cs) cat-lo cat-hi rem ids scs)))))
+
+  ;; Consent- and erasure-filtered RecSys/ANN candidate ranker bridging dw.ml_bridge
+  ;; (dw-ann-exact-simd-topk) and ml.recsys_serve (build-recommend-items & format-recommend-response).
+  (def mvc-ml-rank-candidates ((policy pol/PrivacyPolicy) (spec MvcFeatureSpec)
+                               (consent-lookup (fn (i64) i64)) (erased-lookup (fn (i64) bool))
+                               (query-vec f32-vec) (candidates (list MlCandidate))
+                               (cat-lo i64) (cat-hi i64) (top-k i64) (req-id str) (model-ver i64)
+                               (dense-ctx (list f64)) (sparse-bags (list (list i64)))
+                               (item-slot i64) (retrieval-us i64) (ranking-us i64))
+      -> (res/Result MlRankResult str)
+    (if (not (fx= (mvcfeaturespec-purpose spec) (pol/PURP-ML-RANKING)))
+      (res/Err "mvc-ml-rank: feature spec must declare PURP-ML-RANKING (4)")
+      (match (mvc-ml-validate-feature-spec policy spec)
+        ((res/Err e) (res/Err e))
+        ((res/Ok _)
+         (let* ((d (mvcfeaturespec-dim spec))
+                (rank-creq (pol/privacy-any-field-requires-consent-p policy (mvcfeaturespec-input-fields spec)))
+                (auth-cands (filter-candidates-loop candidates d rank-creq consent-lookup erased-lookup nil))
+                (n (len auth-cands))
+                (use-fb (or (fx<= top-k 0) (fx= n 0) (not (fx= (f32-vec-len query-vec) d)))))
+           (if use-fb
+             (let* ((fb (fallback-cands-loop auth-cands cat-lo cat-hi (if (fx> top-k 0) top-k 0) nil nil))
+                    (fids (car fb))
+                    (fscs (cdr fb))
+                    (resp (rcs/format-recommend-response
+                            req-id fids fscs fscs (len fids) model-ver retrieval-us ranking-us)))
+               (res/Ok (make-mlrankresult fids fscs nil resp t)))
+             (let* ((packed (pack-cands-loop auth-cands 0 d
+                                             (i64-vec-make n 0) (i32-vec-make n 0)
+                                             (f32-vec-make (fx* n d) 0.0)))
+                    (ranked (dwml/dw-ann-exact-simd-topk
+                              (at packed 0) (at packed 1) (at packed 2)
+                              d cat-lo cat-hi query-vec top-k))
+                    (up (unpack-ranked-loop ranked nil nil))
+                    (rids (car up))
+                    (rscs (cdr up))
+                    (items (if (and (not (null sparse-bags)) (fx>= item-slot 0))
+                             (rcs/build-recommend-items rids dense-ctx sparse-bags item-slot nil)
+                             nil))
+                    (resp (rcs/format-recommend-response
+                            req-id rids rscs rscs top-k model-ver retrieval-us ranking-us)))
+               (res/Ok (make-mlrankresult rids rscs items resp nil)))))))))
+
+  ;; Evict cached MlCandidates for a committed erasure or active ML consent-revoke intent.
+  (def- evict-loop ((cs (list MlCandidate)) (sid i64) (acc (list MlCandidate))) -> (list MlCandidate)
+    (if (null cs)
+      (reverse acc)
+      (evict-loop (cdr cs) sid
+                  (if (fx= (mlcandidate-owner-id (car cs)) sid) acc (cons (car cs) acc)))))
+
+  ;; Registered ML cleanup adapter: handles erasure & per-purpose-bit ML consent revocation.
+  (def mvc-ml-evict-candidates-for-intent ((candidates (list MlCandidate)) (subject-id i64)
+                                           (kind str) (revoked-purpose i64)
+                                           (live-consent-mask i64)) -> (list MlCandidate)
+    (let ((should-evict
+            (cond
+              ((equal kind "erasure") t)
+              ((equal kind "consent_revoke")
+               (and (or (fx= revoked-purpose (pol/PURP-ML-RANKING))
+                        (fx= revoked-purpose (pol/PURP-ML-TRAINING)))
+                    (or (not (pol/privacy-valid-purp-mask-p live-consent-mask))
+                        (fx= (fxand live-consent-mask revoked-purpose) 0))))
+              (t nil))))
+      (if should-evict (evict-loop candidates subject-id nil) candidates)))
+
+  ;; ---------------------------------------------------------------------------
+  ;; 5. Policy-Checked Record-Field Prompt Projection & SSE Streaming (infer_openai)
+  ;; ---------------------------------------------------------------------------
+
+  ;; Byte length of the UTF-8 line break U+0085 (C2 85), U+2028 (E2 80 A8) or U+2029 (E2 80 A9) at s[i], else 0.
+  (def- unicode-break-len ((s str) (i i64) (n i64) (b i64)) -> i64
+    (cond
+      ((and (fx= b 194) (fx< (fx+ i 1) n) (fx= (byte s (fx+ i 1)) 133)) 2)
+      ((and (fx= b 226) (fx< (fx+ i 2) n) (fx= (byte s (fx+ i 1)) 128)
+            (let ((b2 (byte s (fx+ i 2)))) (or (fx= b2 168) (fx= b2 169))))
+       3)
+      (t 0)))
+
+  ;; Breaks every "<|" special-token opener (all Llama-3 and ChatML delimiters start with it) and folds each C0 control
+  ;; byte (CR, LF, NUL, VT, FF, ...), DEL and the Unicode line breaks U+0085, U+2028 and U+2029 to one space while
+  ;; copying s[i..n), so record text can neither open a chat turn nor forge another "field: value" line for any line
+  ;; splitter or C-string tokenizer.
+  (def- prompt-safe-loop ((s str) (i i64) (n i64) (start i64) (acc (list str))) -> str
+    (if (fx>= i n)
+      (bytes-concat (reverse (cons (sub s start n) acc)))
+      (let* ((b (byte s i)) (k (if (or (fx< b 32) (fx= b 127)) 1 (unicode-break-len s i n b))))
+        (cond
+          ((fx> k 0) (prompt-safe-loop s (fx+ i k) n (fx+ i k) (cons " " (cons (sub s start i) acc))))
+          ((and (fx= b 60) (fx< (fx+ i 1) n) (fx= (byte s (fx+ i 1)) 124))
+           (prompt-safe-loop s (fx+ i 1) n (fx+ i 1) (cons "< " (cons (sub s start i) acc))))
+          (t (prompt-safe-loop s (fx+ i 1) n start acc))))))
+
+  ;; Neutralized copy of record-derived prompt text (see prompt-safe-loop).
+  (def- prompt-safe-text ((s str)) -> str
+    (prompt-safe-loop s 0 (len s) 0 nil))
+
+  ;; Build a context snippet from ONLY policy-admitted PURP-AI-ASSIST fields (names and values neutralized).
+  (def- build-field-context-loop ((pol pol/PrivacyPolicy) (viewer pol/ViewerAuth) (oid i64)
+                                  (cm i64) (row-map (map str str)) (fields (list str)) (acc str))
+      -> (res/Result str str)
+    (if (null fields)
+      (res/Ok acc)
+      (let ((f (car fields)))
+        (if (not (pol/privacy-can-read-field pol f viewer oid (pol/PURP-AI-ASSIST) cm))
+          (res/Err (cat "mvc-ai-prompt: field '" f "' is not allowed for PURP-AI-ASSIST"))
+          (let ((v (get-or row-map f "")))
+            (build-field-context-loop
+              pol viewer oid cm row-map (cdr fields)
+              (cat acc (if (fx= (len acc) 0) "" "\n") (prompt-safe-text f) ": " (prompt-safe-text v))))))))
+
+  ;; Build a formatted Llama-3 or ChatML prompt from ONLY privacy-checked record fields.
+  ;; Scope note: certifies record-field projection; free-text system/instruction strings are caller text.
+  ;; Record names and values cannot inject template delimiters or extra context lines (prompt-safe-text).
+  (def mvc-ai-build-chat-prompt ((policy pol/PrivacyPolicy) (viewer pol/ViewerAuth)
+                                 (smeta pol/SubjectMeta) (row-map (map str str))
+                                 (allowed-fields (list str)) (system-prompt str)
+                                 (user-instruction str) (template-style sym))
+      -> (res/Result str str)
+    (let ((row-oid (pol/privacy-extract-owner-id policy row-map))
+          (meta-oid (pol/subjectmeta-owner-id smeta)))
+      (cond
+        ((pol/subjectmeta-erased smeta) (res/Err "mvc-ai-prompt: subject erased"))
+        ((or (not (pol/privacy-valid-id-p row-oid)) (not (fx= row-oid meta-oid)))
+         (res/Err "mvc-ai-prompt: authoritative owner-field missing or mismatched"))
+        ((null allowed-fields) (res/Err "mvc-ai-prompt: allowed-fields must be non-empty"))
+        (t
+         (match (build-field-context-loop policy viewer meta-oid (pol/subjectmeta-consent-mask smeta)
+                                          row-map allowed-fields "")
+           ((res/Err e) (res/Err e))
+           ((res/Ok ctx-text)
+            (let ((msgs (list (oai/make-chatmessage "system" system-prompt)
+                              (oai/make-chatmessage "user" (cat user-instruction "\n\n" ctx-text)))))
+              (res/Ok (oai/format-chat-template template-style msgs)))))))))
+
+  ;; Stream generated token strings through ml.infer_openai UTF-8 stop-buffer -> OpenAI SSE chunks.
+  ;; The first content chunk carries role "assistant" even when the stop buffer held every token until the flush, and a
+  ;; stream with no content at all (no tokens, or a stop string at byte 0) opens with an empty assistant-role chunk.
+  (def- stream-tokens-loop ((req-id str) (created i64) (model str) (toks (list str))
+                            (sb oai/StopBufferState) (first bool) (acc (list str))) -> (list str)
+    (if (or (null toks) (oai/stopbufferstate-stopped sb))
+      (let* ((fl (oai/stop-buffer-flush sb))
+             (tail (cdr fl))
+             (acc1 (cond
+                     ((fx> (len tail) 0)
+                      (cons (oai/format-chat-sse-chunk req-id created model (if first "assistant" nil) tail nil) acc))
+                     (first (cons (oai/format-chat-sse-chunk req-id created model "assistant" "" nil) acc))
+                     (t acc)))
+             (fin (oai/format-chat-sse-chunk req-id created model nil nil "stop"))
+             (done (oai/format-sse-done)))
+        (reverse (cons done (cons fin acc1))))
+      (let* ((pr (oai/stop-buffer-push sb (car toks)))
+             (sb1 (car pr))
+             (emit (cdr pr))
+             (acc1 (if (fx> (len emit) 0)
+                     (cons (oai/format-chat-sse-chunk req-id created model
+                                                      (if first "assistant" nil) emit nil) acc)
+                     acc)))
+        (stream-tokens-loop req-id created model (cdr toks) sb1
+                            (if (fx> (len emit) 0) nil first) acc1))))
+
+  ;; Emit UTF-8-safe OpenAI SSE chunks (including stop-string handling and trailing [DONE]).
+  (def mvc-ai-stream-tokens ((req-id str) (created-unix i64) (model str)
+                             (tokens (list str)) (stop-strings (list str))) -> (list str)
+    (stream-tokens-loop req-id created-unix model tokens (oai/stop-buffer-init stop-strings) t nil))
+)

@@ -1,0 +1,124 @@
+;;; tests/acr/t04_recv_match_timers.aln -- Selective recv-match, :when guards, stashing, nil matching, and timer fairness
+;;; Run: alien --file tests/acr/t04_recv_match_timers.aln --bin /tmp/t04 && /tmp/t04
+
+;; Assert that cond-ok is truthy, aborting with a clear error message otherwise.
+(def- assert-ok ((label str) cond-ok)
+  (if cond-ok
+    t
+    (error (cat "t04 FAIL: " label))))
+
+;; Bounded busy loop used to saturate the runnable queue during timer fairness checks.
+(def- busy-spin ((n i64) (acc i64)) -> i64
+  (if (fx<= n 0)
+    acc
+    (busy-spin (fx- n 1) (fxxor (fx+ (fx* acc 1664525) 1013904223) n))))
+
+;; Sibling saturator actor that notifies parent on startup, spins, then signals completion.
+(def- runq-saturator ((parent pid) (iters i64)) !actors
+  (send parent 'sat-started)
+  (let ((v (busy-spin iters 7)))
+    (send parent (list 'sat-done v))))
+
+;; Green actor exercising :after and recv-timeout while a sibling saturates the runnable queue.
+(def- timer-waiter ((parent pid)) (!io !actors)
+  (let* ((t0 (sys-time-ns))
+         (r1 (recv-match
+               ('never-arrives 'bad)
+               ((:after 25) 'timer-ok)))
+         (r2 (recv-timeout 20))
+         (t1 (sys-time-ns))
+         (elapsed-ms (if (> t1 t0) (/ (- t1 t0) 1000000) 0)))
+    (send parent (list 'timer-done r1 r2 elapsed-ms))))
+
+;; Entry point testing selective receive, stashing, nil matching, recv-timeout, :after, and timer fairness.
+(def xa-cli-main () (!io !actors)
+  (let ((me (self)))
+    ;; Phase 1: Out-of-order selective receive, :when guards, arrival-order stashing, and nil matching.
+    (send me (list 'tag 1 "a"))
+    (send me (list 'tag 2 "b"))
+    (send me (list 'other 99))
+    (send me (list 'tag 3 "c"))
+    (send me nil)
+    (send me (list 'tag 4 "d"))
+    (let* ((m3 (recv-match
+                 ((list 'tag n s) :when (= n 3) s)
+                 ((:after 500) 'timeout-m3)))
+           (_c1 (assert-ok "when-eq-3" (equal m3 "c")))
+           ;; Stash order must return tag 2 before tag 4.
+           (m2 (recv-match
+                 ((list 'tag n s) :when (= (mod n 2) 0) s)
+                 ((:after 500) 'timeout-m2)))
+           (_c2 (assert-ok "stash-even-first" (equal m2 "b")))
+           (m4 (recv-match
+                 ((list 'tag n s) :when (= (mod n 2) 0) s)
+                 ((:after 500) 'timeout-m4)))
+           (_c3 (assert-ok "stash-even-second" (equal m4 "d")))
+           ;; Match literal nil message inside recv-match without confusing it for timeout/empty.
+           (mnil (recv-match
+                   (nil 'matched-nil)
+                   ((:after 500) 'timeout-nil)))
+           (_c4 (assert-ok "recv-match-nil" (eq mnil 'matched-nil)))
+           ;; Remaining stashed messages must arrive in exact FIFO arrival order.
+           (rem1 (recv))
+           (rem2 (recv)))
+      (assert-ok "stash-order-1" (equal rem1 (list 'tag 1 "a")))
+      (assert-ok "stash-order-2" (equal rem2 (list 'other 99))))
+    ;; Phase 2: recv-timeout contract (nil on timeout vs (ok . msg) on arrival, including nil payload).
+    (assert-ok "rt-empty-0" (null (recv-timeout 0)))
+    (assert-ok "rt-empty-10" (null (recv-timeout 10)))
+    (send me nil)
+    (let ((rn (recv-timeout 500)))
+      (assert-ok "rt-nil-ok-pair" (and (pairp rn) (eq (car rn) 'ok) (null (cdr rn)))))
+    (send me 'hello-rt)
+    (let ((rh (recv-timeout 500)))
+      (assert-ok "rt-val-ok-pair" (and (pairp rh) (eq (car rh) 'ok) (eq (cdr rh) 'hello-rt))))
+    ;; Phase 3: :after timeouts (0ms, 10ms, 30ms) and stash preservation across timeout.
+    (let ((to0 (recv-match
+                 ('nope 'bad0)
+                 ((:after 0) 'to0))))
+      (assert-ok "after-0" (eq to0 'to0)))
+    (let* ((t0 (sys-time-ns))
+           (to10 (recv-match
+                   ('nope 'bad10)
+                   ((:after 10) 'to10)))
+           (t1 (sys-time-ns))
+           (ms10 (if (> t1 t0) (/ (- t1 t0) 1000000) 0)))
+      (assert-ok "after-10-val" (eq to10 'to10))
+      (assert-ok "after-10-ms" (and (>= ms10 5) (< ms10 2000))))
+    (let* ((t2 (sys-time-ns))
+           (to30 (recv-match
+                   ('nope 'bad30)
+                   ((:after 30) 'to30)))
+           (t3 (sys-time-ns))
+           (ms30 (if (> t3 t2) (/ (- t3 t2) 1000000) 0)))
+      (assert-ok "after-30-val" (eq to30 'to30))
+      (assert-ok "after-30-ms" (and (>= ms30 20) (< ms30 2000))))
+    (send me (list 'keep 123))
+    (let ((to-s (recv-match
+                  ('missing 'bad-s)
+                  ((:after 10) 'to-stash))))
+      (assert-ok "after-stash-val" (eq to-s 'to-stash))
+      (assert-ok "after-stash-kept" (equal (recv) (list 'keep 123))))
+    ;; Phase 4: Timer fairness while a sibling saturates the runnable queue (~600ms spin).
+    ;; Fail immediately if sat-done arrives before timer-done (proving timer fired during saturation).
+    (spawn runq-saturator (list me 300000000))
+    (let ((st (recv-timeout 5000)))
+      (assert-ok "sat-started" (and (pairp st) (eq (cdr st) 'sat-started))))
+    (spawn timer-waiter (list me))
+    (let ((td (recv-match
+                ((list 'sat-done _) 'sat-finished-first)
+                ((list 'timer-done r1 r2 ms) (list r1 r2 ms))
+                ((:after 5000) 'timeout-fair))))
+      (assert-ok "fair-before-sat" (not (eq td 'sat-finished-first)))
+      (assert-ok "fair-not-timeout" (pairp td))
+      (assert-ok "fair-after-ok" (eq (nth 0 td) 'timer-ok))
+      (assert-ok "fair-rt-nil" (null (nth 1 td)))
+      (assert-ok "fair-elapsed" (and (>= (nth 2 td) 25) (< (nth 2 td) 2000))))
+    ;; Under qemu-aarch64 the 300M-iteration spin takes 6-15 s depending only on where the loop lands relative to a
+    ;; guest page boundary (padding user code alone moves it), so wait well past that before calling it lost.
+    (let ((sd (recv-match
+                ((list 'sat-done _) 'ok)
+                ((:after 45000) 'timeout-sat))))
+      (assert-ok "sat-finished" (eq sd 'ok)))
+    (print "PASS t04_recv_match_timers: selective=ok stash_order=ok nil_match=ok recv_timeout=ok after_timers=ok fairness=ok")
+    0))

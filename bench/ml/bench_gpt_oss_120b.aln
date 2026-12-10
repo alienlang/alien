@@ -1,0 +1,300 @@
+;;; bench/ml/bench_gpt_oss_120b.aln -- Native MXFP4 GptOss-120B parity, generation & throughput bench
+;;;
+;;; Run (controlled via env vars so it works identically with `build/alien --run main` or compiled ELF):
+;;;   GPTOSS_MODE=parity-4l|generate|bench
+;;;   GPTOSS_CKPT_DIR=/path/to/gpt_oss_120b
+;;;   GPTOSS_PROMPTS_IN=/tmp/gpt_oss_prompts_ids.txt   (generate mode)
+;;;   GPTOSS_TOKENS_OUT=/tmp/gpt_oss_gen_ids.txt       (generate mode)
+;;;   GPTOSS_MAX_NEW=384                               (generate mode)
+
+(import str :as s)
+(import sh :as sh)
+(import ml.runtime :as rt)
+(import ml.safetensors :as st)
+(import ml.cuda_xform_ops :as xf)
+(import ml.gpt_oss_serve :as go)
+
+(def must (name res)
+  (if (and (pairp res) (eq (car res) 'ok))
+    (cdr res)
+    (error (cat "FAILED [" name "]: " (format-sexp res)))))
+
+(def getenv-or (k defv) !exec
+  (let ((v (sh/getenv k))) (if (and (stringp v) (fx> (len v) 0)) v defv)))
+
+(def getenv-int (k defv) !exec
+  (let ((v (sh/getenv k)))
+    (if (and (stringp v) (fx> (len v) 0))
+      (let ((p (s/parse-int-strict (s/trim v)))) (if (null p) defv p))
+      defv)))
+
+(def resolve-rtbin () (!io !fs !fs-ro !exec !try)
+  (let ((e (sh/getenv "ALIEN_ML_RT_BIN")))
+    (cond
+      ((and (stringp e) (fx> (len e) 0) (sh/file-p e)) e)
+      ((sh/file-p "build/alien-ml-rt") "build/alien-ml-rt")
+      (t (must "build rtbin" (rt/rt-build-daemon "." nil))))))
+
+(def find-kv (toks pfx)
+  (cond
+    ((null toks) -1)
+    ((s/starts-with (car toks) pfx)
+     (let ((v (s/parse-int-strict (sub (car toks) (len pfx) (len (car toks))))))
+       (if (null v) -1 v)))
+    (t (find-kv (cdr toks) pfx))))
+
+(def info-bytes-gib (sess) (!io !net !try)
+  (let* ((txt (go/mx-call! sess "INFO"))
+         (toks (s/split-ws txt))
+         (vtot (find-kv toks "vram_total="))
+         (vfree (find-kv toks "vram_free=")))
+    (if (and (fx> vtot 0) (fx>= vfree 0))
+      (f64/ (f64 (fx- vtot vfree)) 1073741824.0)
+      0.0)))
+
+(def parse-csv-ints (line)
+  (parse-csv-go (s/split-str (s/trim line) ",") nil))
+
+(def parse-csv-go (xs acc)
+  (if (null xs)
+    (reverse acc)
+    (let ((t0 (s/trim (car xs))))
+      (if (fx= (len t0) 0)
+        (parse-csv-go (cdr xs) acc)
+        (let ((v (s/parse-int-strict t0)))
+          (if (null v)
+            (error (cat "bad int token: " t0))
+            (parse-csv-go (cdr xs) (cons v acc))))))))
+
+(def join-csv-ints (xs)
+  (string-join (map-ints-str xs nil) ","))
+
+(def map-ints-str (xs acc)
+  (if (null xs) (reverse acc) (map-ints-str (cdr xs) (cons (str (car xs)) acc))))
+
+(def f64-abs ((x f64)) -> f64 (if (f64< x 0.0) (f64- 0.0 x) x))
+
+(def max-vec-diff ((a f32-vec) (b f32-vec) (i i64) (n i64) (mx f64)) -> f64
+  (if (fx>= i n)
+    mx
+    (let ((d (f64-abs (f64- (f64 (f32-vec-ref a i)) (f64 (f32-vec-ref b i))))))
+      (max-vec-diff a b (fx+ i 1) n (if (f64> d mx) d mx)))))
+
+(def dump-logits-f32-raw! (sess eg path) (!io !fs !fs-ro !net !try)
+  (let* ((v (go/gptossconfig-vocab (go/gptossmodel-cfg (go/gptossengine-model eg))))
+         (tmp (go/mx-alloc! sess "f32" v))
+         (_c (must "cast lg" (xf/xf-cast! sess (go/gptossengine-logits eg) tmp v)))
+         (raw (must "dl lg raw" (rt/rt-download-bytes sess tmp)))
+         (_f (go/mx-call! sess (cat "FREE " (str tmp)))))
+    (write-file path raw)
+    v))
+
+;; ---------------------------------------------------------------------------
+;; Mode 1: Real-shard MXFP4 dequant + Real 4-Layer Parity & Head-to-Head Bench
+;; ---------------------------------------------------------------------------
+
+(def dump-real-shard-dequant! (sess ckpt-dir out-path) (!io !fs !fs-ro !net !try)
+  (let* ((idx-path (sh/path-join ckpt-dir "model.safetensors.index.json"))
+         (o (must "open idx" (st/st-open-index! sess idx-path)))
+         (fid (car o))
+         (blk-all (must "load dn blk" (st/st-load! sess fid "model.layers.0.mlp.experts.down_proj_blocks" "u8")))
+         (sc-all (must "load dn sc" (st/st-load! sess fid "model.layers.0.mlp.experts.down_proj_scales" "u8")))
+         (_cl (st/st-close! sess fid))
+         ;; Expert 0 is the first 2880 * 90 * 16 bytes of blk-all and first 2880 * 90 bytes of sc-all!
+         (out-bf (go/mx-alloc! sess "bf16" (fx* 2880 2880)))
+         (_dq (must "dequant real" (go/mx-dequant-bf16! sess blk-all sc-all out-bf 2880 2880)))
+         (raw (must "dl real dq" (rt/rt-download-bytes sess out-bf))))
+    (write-file out-path raw)
+    (go/mx-free-all! sess (list blk-all sc-all out-bf))
+    (print (cat "DUMPED_REAL_MXFP4_DEQUANT path=" out-path " bytes=" (str (len raw))))))
+
+(def make-diverse-toks (b i acc)
+  (if (fx>= i b) (reverse acc) (make-diverse-toks b (fx+ i 1) (cons (fx+ 500 (fx* i 137)) acc))))
+
+(def run-decode-n! (sess eg n) (!io !fs-ro !net !try)
+  (if (fx<= n 0)
+    t
+    (progn
+      (must "decode step" (go/gptoss-decode-step! sess eg))
+      (run-decode-n! sess eg (fx- n 1)))))
+
+(def map-singleton (xs acc)
+  (if (null xs) (reverse acc) (map-singleton (cdr xs) (cons (list (car xs)) acc))))
+
+(def set-i32-const! (sess dst b val) (!io !fs !net !try)
+  (let ((src (must "up i32" (rt/rt-upload-i32 sess (i32-vec-make b val)))))
+    (go/mx-call! sess (cat "COPY_INTO " (str src) " " (str dst)))
+    (go/mx-call! sess (cat "FREE " (str src)))
+    t))
+
+(def bench-one-cell-clean! (sess md tag b ctx steps) (!io !fs !fs-ro !net !try)
+  (let* ((max-ctx (fx+ ctx (fx+ steps 16)))
+         (er (go/gptoss-engine-new! sess md b max-ctx t)))
+    (if (eq (car er) 'err)
+      (print (cat tag " B=" (str b) " S=" (str ctx) " status=ERR msg=" (str (cdr er))))
+      (let* ((eg (cdr er))
+             (seed-toks (make-diverse-toks b 0 nil))
+             (_p0 (must "prefill seed" (go/gptoss-prefill! sess eg (map-singleton seed-toks nil))))
+             (_setp (set-i32-const! sess (go/gptossengine-pos eg) b (fx- ctx 1)))
+             (_sets (set-i32-const! sess (go/gptossengine-seq-lens eg) b ctx))
+             (_toks (go/gptoss-set-tokens! sess eg seed-toks))
+             (_w (run-decode-n! sess eg 4))
+             (_sy0 (go/mx-call! sess "SYNC"))
+             (t0 (sys-time-ns))
+             (_r (run-decode-n! sess eg steps))
+             (_sy1 (go/mx-call! sess "SYNC"))
+             (dt-s (f64/ (f64 (fx- (sys-time-ns) t0)) 1000000000.0))
+             (ms-step (f64/ (f64* dt-s 1000.0) (f64 steps)))
+             (tok-s (f64/ (f64 (fx* b steps)) dt-s))
+             (vram (info-bytes-gib sess)))
+        (print (cat tag " B=" (str b) " S=" (str ctx) " ms_step=" (str ms-step)
+                    " tok_s=" (str tok-s) " kv_gib=" (str (f64/ (f64 (go/gptossengine-kv-bytes eg)) 1073741824.0))
+                    " vram_gib=" (str vram)))
+        (go/gptoss-engine-free! sess eg)
+        (go/mx-call! sess "L3_TRIM_POOL")))))
+
+(def run-bench-matrix! (sess md tag batches contexts steps) (!io !fs !fs-ro !net !try)
+  (bm-b sess md tag batches contexts steps))
+
+(def bm-b (sess md tag bs ctxs steps) (!io !fs !fs-ro !net !try)
+  (if (null bs)
+    t
+    (progn (bm-s sess md tag (car bs) ctxs steps) (bm-b sess md tag (cdr bs) ctxs steps))))
+
+(def bm-s (sess md tag b ctxs steps) (!io !fs !fs-ro !net !try)
+  (if (null ctxs)
+    t
+    (progn (bench-one-cell-clean! sess md tag b (car ctxs) steps) (bm-s sess md tag b (cdr ctxs) steps))))
+
+(def run-parity-4l! (sess ckpt-dir) (!io !fs !fs-ro !net !exec !try)
+  (let* ((dq-out (getenv-or "GPTOSS_DQ_OUT" "/tmp/gpt_oss_dq_real.bin"))
+         (lg-out (getenv-or "GPTOSS_LOGITS_OUT" "/tmp/gpt_oss_4l_logits.bin"))
+         (prompt-csv (getenv-or "GPTOSS_PROMPT_IDS" "200006,17360,200008,3575,553,17554,162016,11"))
+         (pids (parse-csv-ints prompt-csv)))
+    (dump-real-shard-dequant! sess ckpt-dir dq-out)
+    (let* ((md (must "load 4L" (go/gptoss-load-slice! sess ckpt-dir 4)))
+           (_p (print (cat "ALIEN_4L_LOAD load_ms=" (str (go/gptossmodel-load-ms md))
+                           " weight_gib=" (str (f64/ (f64 (go/gptossmodel-weight-bytes md)) 1073741824.0))
+                           " vram_gib=" (str (info-bytes-gib sess)))))
+           (eg-g (must "eng 4L g" (go/gptoss-engine-new! sess md 1 128 t)))
+           (eg-e (must "eng 4L e" (go/gptoss-engine-new! sess md 1 128 nil)))
+           (f-g (must "pref g" (go/gptoss-prefill! sess eg-g (list pids))))
+           (f-e (must "pref e" (go/gptoss-prefill! sess eg-e (list pids))))
+           (dg (decode-collect! sess eg-g 4 t nil))
+           (de (decode-collect! sess eg-e 4 nil nil))
+           (lg-g (go/gptoss-download-logits-f32 sess eg-g))
+           (lg-e (go/gptoss-download-logits-f32 sess eg-e))
+           (diff (max-vec-diff lg-g lg-e 0 (f32-vec-len lg-g) 0.0)))
+      (print (cat "ALIEN_4L_TOKENS graph=" (format-sexp (cons (car f-g) dg))
+                  " eager=" (format-sexp (cons (car f-e) de))
+                  " graph_vs_eager_diff=" (str diff)))
+      (let ((ne (dump-logits-f32-raw! sess eg-g lg-out)))
+        (print (cat "DUMPED_ALIEN_4L_LOGITS path=" lg-out " elems=" (str ne))))
+      (go/gptoss-engine-free! sess eg-g)
+      (go/gptoss-engine-free! sess eg-e)
+      ;; Head-to-head 4L decode benchmark vs PyTorch 2.17
+      (run-bench-matrix! sess md "BENCH_ALIEN_4L" (list 1 4 8 16 32) (list 512 2048) 16)
+      (go/gptoss-model-free! sess md))))
+
+(def decode-collect! (sess eg n use-g acc) (!io !fs-ro !net !try)
+  (if (fx<= n 0)
+    (reverse acc)
+    (let ((toks (must "dec" (if use-g (go/gptoss-decode-step! sess eg) (go/gptoss-decode-eager! sess eg)))))
+      (decode-collect! sess eg (fx- n 1) use-g (cons (car toks) acc)))))
+
+;; ---------------------------------------------------------------------------
+;; Mode 2: Full 120B (36 Layers) Real Harmony Prompt Generation
+;; ---------------------------------------------------------------------------
+
+(def run-generate-120b! (sess ckpt-dir) (!io !fs !fs-ro !net !exec !try)
+  (let* ((in-path (getenv-or "GPTOSS_PROMPTS_IN" "/tmp/gpt_oss_prompts_ids.txt"))
+         (out-path (getenv-or "GPTOSS_TOKENS_OUT" "/tmp/gpt_oss_gen_ids.txt"))
+         (max-new (getenv-int "GPTOSS_MAX_NEW" 320))
+         (max-ctx (getenv-int "GPTOSS_MAX_CTX" 8704))
+         (txt (read-file in-path))
+         (raw-lines (s/split-lines txt))
+         (prompt-lists (parse-prompt-lines raw-lines nil))
+         (md (must "load 120B" (go/gptoss-load-dir! sess ckpt-dir)))
+         (_p (print (cat "ALIEN_120B_LOAD load_s=" (str (f64/ (go/gptossmodel-load-ms md) 1000.0))
+                         " weight_gib=" (str (f64/ (f64 (go/gptossmodel-weight-bytes md)) 1073741824.0))
+                         " vram_gib=" (str (info-bytes-gib sess)))))
+         (eg (must "eng 120B" (go/gptoss-engine-new! sess md 1 max-ctx t)))
+         (_p2 (print (cat "ALIEN_120B_ENGINE max_ctx=" (str max-ctx)
+                          " kv_gib=" (str (f64/ (f64 (go/gptossengine-kv-bytes eg)) 1073741824.0))
+                          " vram_gib=" (str (info-bytes-gib sess)))))
+         (outs (gen-prompts-loop! sess eg prompt-lists max-new 0 nil)))
+    (write-file out-path (cat (string-join outs "\n") "\n"))
+    (go/gptoss-engine-free! sess eg)
+    (go/gptoss-model-free! sess md)
+    (print (cat "GENERATE_120B_DONE count=" (str (length outs)) " out=" out-path))))
+
+(def parse-prompt-lines (lines acc)
+  (if (null lines)
+    (reverse acc)
+    (let ((ln (s/trim (car lines))))
+      (if (fx= (len ln) 0)
+        (parse-prompt-lines (cdr lines) acc)
+        (parse-prompt-lines (cdr lines) (cons (parse-csv-ints ln) acc))))))
+
+(def gen-prompts-loop! (sess eg prompts max-new idx acc) (!io !fs !fs-ro !net !try)
+  (if (null prompts)
+    (reverse acc)
+    (let* ((pids (car prompts))
+           (plen (length pids))
+           (t0 (sys-time-ns))
+           (firsts (must "prefill" (go/gptoss-prefill! sess eg (list pids))))
+           (t1 (sys-time-ns))
+           (t0-id (car firsts))
+           (stops (list 200002 199999))
+           (gen (if (or (fx<= max-new 1) (fx= t0-id 200002) (fx= t0-id 199999))
+                  (list t0-id)
+                  (gen-rest! sess eg (fx- max-new 1) stops (list t0-id))))
+           (t2 (sys-time-ns))
+           (ttft-ms (f64/ (f64 (fx- t1 t0)) 1000000.0))
+           (dec-n (fx- (length gen) 1))
+           (dec-s (f64/ (f64 (fx- t2 t1)) 1000000000.0))
+           (dec-tps (if (and (fx> dec-n 0) (f64> dec-s 0.0)) (f64/ (f64 dec-n) dec-s) 0.0)))
+      (print (cat "PROMPT_" (str idx) " prompt_toks=" (str plen) " gen_toks=" (str (length gen))
+                  " ttft_ms=" (str ttft-ms) " decode_tok_s=" (str dec-tps)))
+      (gen-prompts-loop! sess eg (cdr prompts) max-new (fx+ idx 1) (cons (join-csv-ints gen) acc)))))
+
+(def gen-rest! (sess eg rem stops acc) (!io !fs-ro !net !try)
+  (if (fx<= rem 0)
+    (reverse acc)
+    (let* ((toks (must "dec" (go/gptoss-decode-step! sess eg)))
+           (tid (car toks)))
+      (if (or (fx= tid 200002) (fx= tid 199999))
+        (reverse (cons tid acc))
+        (gen-rest! sess eg (fx- rem 1) stops (cons tid acc))))))
+
+;; ---------------------------------------------------------------------------
+;; Mode 3: Full 120B (36 Layers) CUDA-Graph Decode Throughput Matrix
+;; ---------------------------------------------------------------------------
+
+(def run-bench-120b! (sess ckpt-dir) (!io !fs !fs-ro !net !exec !try)
+  (let* ((steps (getenv-int "GPTOSS_BENCH_STEPS" 16))
+         (md (must "load 120B" (go/gptoss-load-dir! sess ckpt-dir))))
+    (print (cat "BENCH_120B_LOAD load_s=" (str (f64/ (go/gptossmodel-load-ms md) 1000.0))
+                " weight_gib=" (str (f64/ (f64 (go/gptossmodel-weight-bytes md)) 1073741824.0))
+                " vram_gib=" (str (info-bytes-gib sess))))
+    (run-bench-matrix! sess md "BENCH_ALIEN_120B" (list 1 4 8 16 32) (list 512 2048 8192) steps)
+    (go/gptoss-model-free! sess md)
+    (print "BENCH_120B_DONE")))
+
+(def main () (!io !fs !fs-ro !net !exec !try)
+  (let* ((mode (getenv-or "GPTOSS_MODE" "parity-4l"))
+         (ckpt-dir (getenv-or "GPTOSS_CKPT_DIR" "/tmp/gpt_oss_120b"))
+         (rtbin (resolve-rtbin))
+         (sess (must "start cuda" (rt/rt-start rtbin "cuda"))))
+    (must "fast ipc" (rt/rt-enable-fast-ipc! sess))
+    (go/mx-call! sess "MXFP4_PREPARE")
+    (let ((r (xa-try (lambda ()
+                       (cond
+                         ((equal mode "parity-4l") (run-parity-4l! sess ckpt-dir))
+                         ((equal mode "generate") (run-generate-120b! sess ckpt-dir))
+                         ((equal mode "bench") (run-bench-120b! sess ckpt-dir))
+                         (t (error (cat "unknown GPTOSS_MODE: " mode))))))))
+      (rt/rt-stop sess)
+      (if (eq (at r 0) 'ok)
+        0
+        (progn (print-err (cat "ERROR: " (str (at r 1)))) 1)))))

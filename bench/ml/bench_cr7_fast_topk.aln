@@ -1,0 +1,158 @@
+#!/usr/bin/env alien-run
+;;; bench/ml/bench_cr7_fast_topk.aln -- A100 ABBA benchmark for CR7-W2 2-pass multi-CTA TOPK_F32.
+;;; Compares ALIEN_ML_TOPK_FAST=0 (single-CTA radix baseline) vs ALIEN_ML_TOPK_FAST=1 (2-pass multi-CTA)
+;;; inside a CUDA Graph on N=100,000 x B={1, 12} x K={10, 100}, reporting per-op GPU time in us.
+
+(import ml.plan_opt_rt :as popt)
+(import ml.runtime :as rt)
+(import sh :as sh)
+
+;; Unwraps a tagged (ok . v) result or raises an error.
+(def- ok! ((label str) (r (pair sym any))) -> any
+  (if (eq (car r) 'ok) (cdr r) (error (cat "bench_cr7 " label ": " (format-sexp (cdr r))))))
+
+;; Frees a list of resident daemon handles.
+(def- free-hs! ((sess rt/RtSession) (hs (list i64))) -> bool (!io !net !try)
+  (if (null hs) t (let ((_f (ok! "free" (rt/rt-free sess (car hs))))) (free-hs! sess (cdr hs)))))
+
+;; Inserts an f64 value into a sorted ascending list.
+(def- insert-sorted ((x f64) (xs (list f64))) -> (list f64)
+  (cond
+    ((null xs) (list x))
+    ((f64< x (car xs)) (cons x xs))
+    (t (cons (car xs) (insert-sorted x (cdr xs))))))
+
+;; Sorts a list of f64 values ascending.
+(def- sort-f64 ((xs (list f64)) (acc (list f64))) -> (list f64)
+  (if (null xs) acc (sort-f64 (cdr xs) (insert-sorted (car xs) acc))))
+
+;; Computes the median of a non-empty list of f64 values.
+(def- median-f64 ((xs (list f64))) -> f64
+  (let* ((s (sort-f64 xs nil))
+         (n (length s)))
+    (nth (fx/ n 2) s)))
+
+;; Fills an f32-vec with realistic pseudo-random retrieval scores.
+(def- fill-scores-loop! ((v !f32-vec) (i i64) (tot i64)) -> f32-vec
+  (if (fx>= i tot)
+    v
+    (let* ((val (f64* 0.0001220703125 (f64 (fx- (fxmod (fx* (fx+ i 1) 2654435) 16381) 8190))))
+           ((v1 !f32-vec) (f32-vec-set v i val)))
+      (fill-scores-loop! v1 (fx+ i 1) tot))))
+
+;; Allocates and fills a B*N f32-vec of scores.
+(def- make-scores ((b i64) (n i64)) -> f32-vec
+  (let* (((v0 !f32-vec) (f32-vec-make (fx* b n) 0.0)))
+    (fill-scores-loop! v0 0 (fx* b n))))
+
+;; Builds a plan with reps back-to-back TOPK_F32 ops in one CUDA Graph to isolate pure GPU kernel time.
+(def- build-stacked-ops ((b i64) (n i64) (k i64) (reps i64) (i i64) (acc (list str))) -> (list str)
+  (if (fx>= i reps)
+    (reverse acc)
+    (let* ((r-idx (fx* i 2))
+           (op1 (cat "ALLOC i64 " (str (fx* b k))))
+           (op2 (cat "TOPK_F32 p:0 " (str b) " " (str n) " " (str k) " r:" (str r-idx))))
+      (build-stacked-ops b n k reps (fx+ i 1) (cons op2 (cons op1 acc))))))
+
+;; Runs n-iters of a compiled stacked plan + sync and returns per-TOPK GPU time in us.
+(def- run-timed-batch! ((gpu rt/RtSession) (pid i64) (hx i64) (reps i64) (n-iters i64)) -> f64 (!io !net !try)
+  (let* ((_s0 (ok! "sync0" (rt/rt-sync gpu)))
+         (t0 (sys-time-ns))
+         (_lp (run-iters-loop! gpu pid hx n-iters))
+         (_s1 (ok! "sync1" (rt/rt-sync gpu)))
+         (t1 (sys-time-ns))
+         (total-us (f64/ (f64 (fx- t1 t0)) 1000.0)))
+    (f64/ total-us (f64 (fx* reps n-iters)))))
+
+;; Executes n-iters plan runs and frees each output pair.
+(def- run-iters-loop! ((gpu rt/RtSession) (pid i64) (hx i64) (rem i64)) -> bool (!io !net !try)
+  (if (fx<= rem 0)
+    t
+    (let* ((outs (ok! "plan-run" (rt/rt-plan-run gpu pid (list hx) nil)))
+           (_fr (free-hs! gpu outs)))
+      (run-iters-loop! gpu pid hx (fx- rem 1)))))
+
+;; Collects n-samples median per-TOPK GPU us for one (session, B, N, K) configuration.
+(def- bench-one-config! ((gpu rt/RtSession) (xv f32-vec) (b i64) (n i64) (k i64)
+                         (reps i64) (n-iters i64) (n-samples i64)) -> f64 (!io !fs !net !try)
+  (let* ((hx (ok! "up" (rt/rt-upload-f32 gpu xv)))
+         (ops (build-stacked-ops b n k reps 0 nil))
+         (last-val (fx- (fx* reps 2) 1))
+         (last-idx (fx- (fx* reps 2) 2))
+         (pid (ok! "plan-create" (rt/rt-plan-create gpu 1 (list last-val last-idx) ops)))
+         ;; Warm up capture + 2 replays
+         (_w (run-iters-loop! gpu pid hx 4))
+         (samples (collect-samples! gpu pid hx reps n-iters n-samples nil))
+         (_fp (ok! "plan-free" (rt/rt-plan-free gpu pid)))
+         (_fx (ok! "free-x" (rt/rt-free gpu hx))))
+    (median-f64 samples)))
+
+;; Collects n-samples timed batches into a list of f64 per-op us measurements.
+(def- collect-samples! ((gpu rt/RtSession) (pid i64) (hx i64) (reps i64) (n-iters i64)
+                        (rem i64) (acc (list f64))) -> (list f64) (!io !net !try)
+  (if (fx<= rem 0)
+    acc
+    (collect-samples! gpu pid hx reps n-iters (fx- rem 1)
+                      (cons (run-timed-batch! gpu pid hx reps n-iters) acc))))
+
+;; Starts a CUDA daemon session with ALIEN_ML_PLAN_CGRAPH=1 and explicit ALIEN_ML_TOPK_FAST mode.
+(def- start-cuda! ((bin str) (wrap-dir str) (tag str) (fast-mode str)) -> rt/RtSession (!io !fs !net !exec !try)
+  (let* ((wp (cat wrap-dir "/bench_wrap_" tag ".sh"))
+         (body (cat "#!/bin/sh\nexport ALIEN_ML_PLAN_CGRAPH=1\nexport ALIEN_ML_TOPK_FAST="
+                    fast-mode "\nexec \"" bin "\" \"$@\"\n"))
+         (_w (sh/write-atomic wp body 448)))
+    (ok! (cat "start-" tag) (rt/rt-start wp "cuda"))))
+
+;; Benchmarks one (B, N, K) shape across baseline (radix) vs fast (2-pass multi-CTA) and prints summary.
+(def- bench-shape! ((gpu-base rt/RtSession) (gpu-fast rt/RtSession)
+                    (b i64) (n i64) (k i64)) -> bool (!io !fs !net !try)
+  (let* ((xv (make-scores b n))
+         (reps 20)
+         (n-iters 10)
+         (n-samples 7)
+         (base-us (bench-one-config! gpu-base xv b n k reps n-iters n-samples))
+         (fast-us (bench-one-config! gpu-fast xv b n k reps n-iters n-samples))
+         (speedup (if (f64> fast-us 0.0) (f64/ base-us fast-us) 0.0))
+         (_p (print (cat "B=" (str b) " N=" (str n) " K=" (str k)
+                         " | radix=" (str base-us) " us"
+                         " | fast2pass=" (str fast-us) " us"
+                         " | speedup=" (str speedup) "x"))))
+    t))
+
+;; Resolves ALIEN_ML_RT_BIN or builds a temporary alien-ml-rt binary.
+(def- resolve-daemon! () -> (pair str (? str)) (!io !fs !exec !try)
+  (let ((env (sh/getenv-or "ALIEN_ML_RT_BIN" "")))
+    (if (fx> (len env) 0)
+      (cons env nil)
+      (let* ((dir (sh/mktemp-dir "cr7_bench_rt"))
+             (bin (cat dir "/alien-ml-rt"))
+             (r (sh/exec-cmd (list "gcc" "-O3" "-march=native" "-ffp-contract=off" "-fno-fast-math"
+                                   "-std=c11" "-Wall" "-Wextra" "-Werror" "-pthread" "-Iext/ml"
+                                   "ext/ml/alien_ml_rt.c" "-lm" "-ldl" "-o" bin)
+                             "")))
+        (if (fx= (at r 0) 0)
+          (cons bin dir)
+          (error (cat "bench_cr7: failed to build alien-ml-rt: " (at r 2))))))))
+
+;; Entry point for alien-run or compiled binary execution.
+(def xa-cli-main () -> i64 (!io !fs !fs-ro !net !exec !try)
+  (let* ((resolved (resolve-daemon!))
+         (bin (car resolved))
+         (bin-tmp (cdr resolved))
+         (wrap-dir (sh/mktemp-dir "cr7_bench_wrap"))
+         (gpu-base (start-cuda! bin wrap-dir "radix" "0"))
+         (gpu-fast (start-cuda! bin wrap-dir "fast" "2"))
+         (_h (print "=== CR7-W2 CUDA Graph TOPK_F32 Benchmark (per-op GPU us, 20x stacked in 1 CGRAPH) ==="))
+         (_1 (bench-shape! gpu-base gpu-fast 1 100000 100))
+         (_2 (bench-shape! gpu-base gpu-fast 12 100000 100))
+         (_3 (bench-shape! gpu-base gpu-fast 1 100000 10))
+         (_4 (bench-shape! gpu-base gpu-fast 12 100000 10))
+         (_s1 (rt/rt-stop gpu-base))
+         (_s2 (rt/rt-stop gpu-fast))
+         (_cl1 (sh/rm-rf wrap-dir))
+         (_cl2 (if (null bin-tmp) t (sh/rm-rf bin-tmp))))
+    0))
+
+;; Alias entry point for --call main invocation.
+(def main () -> i64 (!io !fs !fs-ro !net !exec !try)
+  (xa-cli-main))

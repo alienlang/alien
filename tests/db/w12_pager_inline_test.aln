@@ -1,0 +1,464 @@
+;;; tests/db/w12_pager_inline_test.aln -- W12 pager floors: inline small-row leaves of db.pager_schema (codec
+;;; round trips, the 64-byte inline / heap boundary, updates crossing it, deletes, scans, exact indexes, crash and
+;;; reopen, mmap remap), the opt-in db.pager_schema_jsonb boundary, and the frame-local leaf gap of db.pager
+;;; over sequential, reverse, random, clustered and mixed workloads. Every check compares against an in-memory model.
+;;; Run: build/alien -O2 --strict-types --lib-dir lib --file tests/db/w12_pager_inline_test.aln --run main
+
+(import db.pager :as pg)
+(import db.pager_mmap :as mm)
+(import db.pager_schema :as ps)
+(import db.pager_schema_jsonb :as psj)
+(import db.pager_inline :as il)
+(import db.jsonb :as jb)
+(import db.types :as dbt)
+(import result :as res)
+
+;; Print a failure line for name when ok is false; returns ok.
+(def- chk ((name str) (ok bool)) -> bool !io
+  (if ok t (let ((_ (print (cat "[FAIL] " name)))) nil)))
+
+;; The i-th pseudo-random number in 0..n-1 (LCG with xorshift mixing).
+(def- rnd ((i i64) (n i64)) -> i64
+  (let* ((h1 (fxand (fx+ (fx* i 69069) 1) 4294967295))
+         (h2 (fxand (fx+ (fx* (fxxor h1 (fxshr h1 15)) 69069) 12345) 4294967295)))
+    (fxmod (fxxor h2 (fxshr h2 13)) n)))
+
+;; Create a unique mktemp -d scratch directory, or "" on failure.
+(def- scratch () -> str !exec
+  (let* ((mk (sys-exec (list "mktemp" "-d" "/tmp/aliendb_w12.XXXXXXXX") ""))
+         (raw (nth 1 mk))
+         (n (len raw)))
+    (if (and (fx= (nth 0 mk) 0) (fx> n 1)) (sub raw 0 (fx- n 1)) "")))
+
+;; ---------------------------------------------------------------------------
+;; 1. Inline codec
+;; ---------------------------------------------------------------------------
+
+;; Packed type codes of (i64, str, f64, bool, jsonb).
+(def- tys () -> i64 (fx+ (fx+ 1 (fx* 3 8)) (fx+ (fx* 2 64) (fx+ (fx* 4 512) (fx* 5 4096)))))
+
+;; Round trip of values vs through inl-encode / inl-head / inl-data / inl-decode at data base slot base.
+(def- rt-ok ((vs (vec dbt/DbVal)) (base i64)) -> bool
+  (let* ((bs (il/inl-encode vs))
+         (k (il/inl-count (len bs)))
+         (h (il/inl-head bs k base))
+         (ws (data-words bs 1 k nil))
+         (back (il/inl-decode h ws (tys) 5)))
+    (and (fx< h 0) (fx= (il/inl-head-count h) k) (fx= (il/inl-head-base h) base) (equal back vs))))
+
+;; Data words j .. k-1 of encoding bs, in order.
+(def- data-words ((bs str) (j i64) (k i64) (acc (list i64))) -> (list i64)
+  (if (fx>= j k) (reverse acc) (data-words bs (fx+ j 1) k (cons (il/inl-data bs j) acc))))
+
+;; A row value vector with i64 x, a str of n bytes, f64 r, bool b and jsonb bytes jb.
+(def- vals5 ((x i64) (n i64) (r f64) (b bool) (j str)) -> (vec dbt/DbVal)
+  (vec (dbt/DbInt x) (dbt/DbText (sub "abcdefghijklmnopqrstuvwxyz0123456789ABCDEFGHIJKLMNOPQRSTUVWXYZ!@#$%^&*" 0 n)) (dbt/DbReal r)
+       (dbt/DbBool b) (dbt/DbBytes j)))
+
+;; Codec round trips over extremes (fixnum bounds, -0.0, half-integers, full doubles, nulls, long strings), plus
+;; decoding failures for a non-zero pad byte, a missing data word and an out-of-range word.
+(def- codec-case () -> bool !io
+  (let* ((cases (list (vals5 0 0 0.0 nil "") (vals5 -1 3 -0.0 t "x") (vals5 1152921504606846975 10 0.5 t "")
+                      (vals5 -1152921504606846976 20 -12345.5 nil "ab") (vals5 63 1 0.1 t "") (vals5 -64 2 1.0e300 nil "")
+                      (vals5 64 30 -4503599627370495.5 t "") (vals5 8191 7 4503599627370496.0 nil "q")))
+         (all (rt-all cases 0))
+         (nul (rt-ok (vec (dbt/DbNull) (dbt/DbNull) (dbt/DbNull) (dbt/DbNull) (dbt/DbNull)) 31))
+         (bs (il/inl-encode (vals5 77 8 2.5 t "zz")))
+         (k (il/inl-count (len bs)))
+         (h (il/inl-head bs k 20))
+         (ws (data-words bs 1 k nil))
+         (pad (fx- (fx+ 6 (fx* 7 (fx- k 1))) (len bs)))
+         (torn (if (fx> pad 0) (il/inl-decode h (or-last ws 71776119061217280 nil) (tys) 5) nil))
+         (short (il/inl-decode h (cdr ws) (tys) 5))
+         (big (il/inl-decode h (or-all ws 72057594037927936 nil) (tys) 5))
+         (neg0 (match (at (rt-vals (vals5 0 0 -0.0 nil "")) 2) ((dbt/DbReal r) (f64< (f64/ 1.0 r) 0.0)) (_ nil))))
+    (chk "inline codec round trips and rejects torn words" (and all nul (null torn) (null short) (null big) neg0))))
+
+;; Words ws with bit mask m set in the last one, in order.
+(def- or-last ((ws (list i64)) (m i64) (acc (list i64))) -> (list i64)
+  (cond ((null ws) (reverse acc)) ((null (cdr ws)) (reverse (cons (fxor (car ws) m) acc))) (t (or-last (cdr ws) m (cons (car ws) acc)))))
+
+;; Words ws with bit mask m set in each, in order.
+(def- or-all ((ws (list i64)) (m i64) (acc (list i64))) -> (list i64)
+  (if (null ws) (reverse acc) (or-all (cdr ws) m (cons (fxor (car ws) m) acc))))
+
+;; True when every value vector of cs round-trips (data base slot varying).
+(def- rt-all ((cs (list (vec dbt/DbVal))) (i i64)) -> bool
+  (cond ((null cs) t) ((rt-ok (car cs) (fxmod (fx* i 5) 20)) (rt-all (cdr cs) (fx+ i 1))) (t nil)))
+
+;; The decoded values of vs after a round trip (or vs itself when it fails to decode).
+(def- rt-vals ((vs (vec dbt/DbVal))) -> (vec dbt/DbVal)
+  (let* ((bs (il/inl-encode vs))
+         (k (il/inl-count (len bs)))
+         (d (il/inl-decode (il/inl-head bs k 3) (data-words bs 1 k nil) (tys) 5)))
+    (if (null d) vs d)))
+
+;; ---------------------------------------------------------------------------
+;; 2. Inline tables against a model
+;; ---------------------------------------------------------------------------
+
+;; Columns: v (i64, covering index), name (str, standard index), score (f64), on (bool).
+(def- icols () -> (list ps/PCol)
+  (list (ps/make-pcol "v" 'i64) (ps/make-pcol "name" 'str) (ps/make-pcol "score" 'f64) (ps/make-pcol "on" 'bool)))
+
+;; Row pk of generation g: the name length steps through 0..80 so encodings cross the 64-byte inline limit both ways.
+(def- irow ((pk i64) (g i64)) -> dbt/DbRow
+  (let ((ln (fxmod (fx+ (fx* pk 7) (fx* g 13)) 81)))
+    (dbt/make-dbrow pk (vec (dbt/DbInt (fx- (fxmod (fx+ pk g) 41) 5))
+                            (dbt/DbText (cat "n" (str (fxmod (fx+ pk g) 9)) (sub (str-rep (fx+ 9 ln)) 0 ln)))
+                            (if (fx= (fxmod pk 5) 0) (dbt/DbNull) (dbt/DbReal (f64* 0.25 (f64 (fx+ pk g)))))
+                            (dbt/DbBool (fx= (fxmod (fx+ pk g) 2) 0))))))
+
+;; A string of n bytes ("xyz" repeated).
+(def- str-rep ((n i64)) -> str
+  (strbuf-to-str (rep-push (strbuf-new n) n)))
+
+;; Append n bytes cycling through "xyz".
+(def- rep-push ((sb !strbuf) (n i64)) -> !strbuf
+  (if (fx<= n 0) sb (rep-push (strbuf-push-byte! sb (fx+ 120 (fxmod n 3))) (fx- n 1))))
+
+;; m random rows of generation g over pks 0..np-1 (repeats included), with the model folded in (last write wins).
+(def- ibatch ((g i64) (j i64) (m i64) (np i64) (rows (list dbt/DbRow)) (acc (map i64 i64)))
+    -> (pair (list dbt/DbRow) (map i64 i64))
+  (if (fx>= j m)
+    (cons (reverse rows) acc)
+    (let ((pk (rnd (fx+ (fx* g 7919) j) np)))
+      (ibatch g (fx+ j 1) m np (cons (irow pk g) rows) (put acc pk g)))))
+
+;; Apply batches g .. cnt-1 (each committed).
+(def- iapply ((s !i64-vec) (g i64) (cnt i64) (m i64) (np i64)) -> !i64-vec (!fs !fs-ro !try)
+  (if (fx>= g cnt)
+    s
+    (iapply (ps/pschema-commit (ps/pschema-put-batch s (apply vec (car (ibatch g 0 m np nil (map)))))) (fx+ g 1) cnt m np)))
+
+;; Model (pk -> generation) after batches g .. cnt-1.
+(def- imodel ((g i64) (cnt i64) (m i64) (np i64) (acc (map i64 i64))) -> (map i64 i64)
+  (if (fx>= g cnt) acc (imodel (fx+ g 1) cnt m np (cdr (ibatch g 0 m np nil acc)))))
+
+;; Count pks 0..np-1 whose stored row (pschema-get + pschema-cur-row) differs from the model; inline / heap row counts
+;; go to the loc register as inline * 2^20 + heap.
+(def- rows-bad ((s !i64-vec) (pk i64) (np i64) (m (map i64 i64)) (bad i64) (inl i64) (heap i64)) -> !i64-vec
+  (!fs !fs-ro !try)
+  (if (fx>= pk np)
+    (i64-vec-set (i64-vec-set s (ps/pschema-ix-found) bad) (ps/pschema-ix-loc) (fx+ (fx* inl 1048576) heap))
+    (let* (((s1 !i64-vec) (ps/pschema-get s pk))
+           (loc (i64-vec-ref s1 (ps/pschema-ix-loc)))
+           (row (ps/pschema-cur-row s1 pk))
+           (g (get-or m pk -1))
+           (ok (if (fx< g 0) (null row) (equal row (irow pk g)))))
+      (rows-bad s1 (fx+ pk 1) np m (if ok bad (fx+ bad 1)) (if (fx< loc 0) (fx+ inl 1) inl) (if (fx> loc 0) (fx+ heap 1) heap)))))
+
+;; Signature (count * 2^40 + pk sum) of the model pks in lo..hi.
+(def- want-scan ((m (map i64 i64)) (pk i64) (hi i64) (cnt i64) (sum i64)) -> i64
+  (cond
+    ((fx> pk hi) (fx+ (fx* cnt 1099511627776) sum))
+    ((fx>= (get-or m pk -1) 0)
+     (want-scan m (fx+ pk 1) hi (fx+ cnt 1) (fx+ sum pk)))
+    (t (want-scan m (fx+ pk 1) hi cnt sum))))
+
+;; Signature of pschema-scan-range lo..hi in pages of lim rows (following the next register); lands in next.
+(def- got-scan ((s !i64-vec) (lo i64) (hi i64) (lim i64) (acc i64)) -> !i64-vec (!fs !fs-ro !try)
+  (let* (((s1 !i64-vec) (ps/pschema-scan-range s lo hi lim))
+         (n (i64-vec-ref s1 (ps/pschema-ix-count)))
+         (nx (i64-vec-ref s1 (ps/pschema-ix-next)))
+         (a2 (fx+ acc (fx+ (fx* n 1099511627776) (pair-sum s1 0 n 0)))))
+    (if (or (fx< nx 0) (not (fx= (i64-vec-ref s1 (ps/pschema-ix-err)) 0)))
+      (i64-vec-set s1 (ps/pschema-ix-next) a2)
+      (got-scan s1 nx hi lim a2))))
+
+;; Sum of scan buffer keys 0..n-1.
+(def- pair-sum ((s &i64-vec) (i i64) (n i64) (acc i64)) -> i64
+  (if (fx>= i n) acc (pair-sum s (fx+ i 1) n (fx+ acc (i64-vec-ref s (pg/pager-ix-scan-key i))))))
+
+;; Signature of the model pks whose v (column 0) lies in lo..hi, or whose name (column 1) equals nm when col is 1.
+(def- want-idx ((m (map i64 i64)) (ks (list i64)) (col i64) (lo i64) (hi i64) (nm str) (cnt i64) (sum i64)) -> i64
+  (if (null ks)
+    (fx+ (fx* cnt 1099511627776) sum)
+    (let* ((pk (car ks))
+           (vs (dbt/dbrow-vals (irow pk (get-or m pk 0))))
+           (hit (if (fx= col 0)
+                  (match (at vs 0) ((dbt/DbInt x) (and (fx>= x lo) (fx<= x hi))) (_ nil))
+                  (equal (at vs 1) (dbt/DbText nm)))))
+      (want-idx m (cdr ks) col lo hi nm (if hit (fx+ cnt 1) cnt) (if hit (fx+ sum pk) sum)))))
+
+;; Signature of an index query (v in lo..hi on column 0, name = nm on column 1) in pages of lim; lands in next.
+(def- got-idx ((s !i64-vec) (col i64) (lo i64) (hi i64) (nm str) (lim i64) (from i64) (acc i64)) -> !i64-vec
+  (!fs !fs-ro !try)
+  (let* (((s1 !i64-vec) (if (fx= col 0)
+                          (ps/pschema-idx-range s 0 (dbt/DbInt lo) (dbt/DbInt hi) lim from)
+                          (ps/pschema-idx-lookup s 1 (dbt/DbText nm) lim from)))
+         (n (i64-vec-ref s1 (ps/pschema-ix-count)))
+         (nx (i64-vec-ref s1 (ps/pschema-ix-next)))
+         (a2 (fx+ acc (fx+ (fx* n 1099511627776) (pair-sum s1 0 n 0)))))
+    (if (or (fx< nx 0) (not (fx= (i64-vec-ref s1 (ps/pschema-ix-err)) 0)))
+      (i64-vec-set s1 (ps/pschema-ix-next) a2)
+      (got-idx s1 col lo hi nm lim nx a2))))
+
+;; Count mismatching index queries (v ranges and name equalities, small and large pages) against model m; the count
+;; lands in found.
+(def- idx-bad ((s !i64-vec) (q i64) (m (map i64 i64)) (bad i64)) -> !i64-vec (!fs !fs-ro !try)
+  (if (fx>= q 12)
+    (i64-vec-set s (ps/pschema-ix-found) bad)
+    (let* ((lo (fx- (fxmod (fx* q 7) 40) 6))
+           (hi (fx+ lo (fxmod q 5)))
+           (nm (cat "n" (str (fxmod q 9))))
+           (ks (map-keys m))
+           ((s1 !i64-vec) (got-idx s 0 lo hi "" (if (fx= (fxmod q 2) 0) 7 512) -1 0))
+           (a (i64-vec-ref s1 (ps/pschema-ix-next)))
+           ((s2 !i64-vec) (got-idx s1 1 0 0 nm (if (fx= (fxmod q 3) 0) 5 512) -1 0))
+           (b (i64-vec-ref s2 (ps/pschema-ix-next)))
+           (ok (and (fx= a (want-idx m ks 0 lo hi "" 0 0)) (fx= b (want-idx m ks 1 0 0 nm 0 0)))))
+      (idx-bad s2 (fx+ q 1) m (if ok bad (fx+ bad 1))))))
+
+;; Delete pks i, i + step, .. below np.
+(def- idel ((s !i64-vec) (i i64) (np i64) (step i64)) -> !i64-vec (!fs !fs-ro !try)
+  (if (fx>= i np) s (idel (ps/pschema-del s i) (fx+ i step) np step)))
+
+;; Model after idel.
+(def- idel-model ((m (map i64 i64)) (i i64) (np i64) (step i64)) -> (map i64 i64)
+  (if (fx>= i np) m (idel-model (del m i) (fx+ i step) np step)))
+
+;; Single-row puts of pks i, i + step, .. below np at generation g.
+(def- iput ((s !i64-vec) (i i64) (np i64) (step i64) (g i64)) -> !i64-vec (!fs !fs-ro !try)
+  (if (fx>= i np) s (iput (ps/pschema-put s (irow i g)) (fx+ i step) np step g)))
+
+;; Model after iput.
+(def- iput-model ((m (map i64 i64)) (i i64) (np i64) (step i64) (g i64)) -> (map i64 i64)
+  (if (fx>= i np) m (iput-model (put m i g) (fx+ i step) np step g)))
+
+;; Full model check of an open inline table: rows, scans and index queries, and both inline and heap rows seen; the
+;; state comes back with 1 (all good) or 0 in the count register.
+(defmacro full-check (s m np)
+  `(let* (((c1 !i64-vec) (rows-bad ,s 0 ,np ,m 0 0 0))
+          (rb (i64-vec-ref c1 (ps/pschema-ix-found)))
+          (mix (i64-vec-ref c1 (ps/pschema-ix-loc)))
+          ((c2 !i64-vec) (got-scan c1 0 (fx- ,np 1) 37 0))
+          (sc (i64-vec-ref c2 (ps/pschema-ix-next)))
+          ((c3 !i64-vec) (got-scan c2 3 (fx- ,np 9) 512 0))
+          (sc2 (i64-vec-ref c3 (ps/pschema-ix-next)))
+          ((c4 !i64-vec) (idx-bad c3 0 ,m 0))
+          (ib (i64-vec-ref c4 (ps/pschema-ix-found))))
+     (i64-vec-set c4 (ps/pschema-ix-count)
+                  (if (and (fx= rb 0) (fx= ib 0) (fx= sc (want-scan ,m 0 (fx- ,np 1) 0 0)) (fx= sc2 (want-scan ,m 3 (fx- ,np 9) 0 0))
+                           (fx> (fxshr mix 20) 0) (fx> (fxand mix 1048575) 0))
+                    1 0))))
+
+;; Inline table lifecycle (mapped when mapped): batches with repeats crossing the inline limit, index creation over
+;; stored rows (covering and standard), more batches, deletes, single puts, crash-free reopen; the model must hold
+;; throughout, every row must be inline or heap as its size says, and reopening through pschema-open keeps the layout.
+(def- inline-case ((dir str) (mapped bool)) -> bool (!io !fs !fs-ro !exec !try)
+  (let* ((np 1500)
+         ((s0 !i64-vec) (iapply (ps/pschema-open-inline dir (icols) 24 0 mapped) 0 3 400 np))
+         ((s1 !i64-vec) (ps/pschema-idx-create (ps/pschema-add-covering-index s0 0) 1))
+         (m3 (imodel 0 3 400 np (map)))
+         ((r1 !i64-vec) (full-check s1 m3 np))
+         (ok1 (fx= (i64-vec-ref r1 (ps/pschema-ix-count)) 1))
+         ((s2 !i64-vec) (iapply r1 3 9 300 np))
+         (m9 (imodel 3 9 300 np m3))
+         ((s3 !i64-vec) (iput (idel s2 0 np 7) 1 np 11 20))
+         (m10 (iput-model (idel-model m9 0 np 7) 1 np 11 20))
+         ((r2 !i64-vec) (full-check (ps/pschema-commit s3) m10 np))
+         (ok2 (fx= (i64-vec-ref r2 (ps/pschema-ix-count)) 1))
+         (inl (ps/pschema-inline-p r2))
+         (rc (ps/pschema-close r2))
+         ((u0 !i64-vec) (ps/pschema-open dir (icols) 24 0))
+         (inl2 (ps/pschema-inline-p u0))
+         ((r3 !i64-vec) (full-check u0 m10 np))
+         (ok3 (fx= (i64-vec-ref r3 (ps/pschema-ix-count)) 1))
+         (rc2 (ps/pschema-close r3)))
+    (chk (cat "inline table lifecycle (mapped " (str mapped) ")")
+         (and ok1 ok2 ok3 inl inl2 (fx= rc 0) (fx= rc2 0)))))
+
+;; Crash safety: a committed state, then a large uncommitted batch whose WAL partly reaches the file (the staging buffer
+;; flushes mid-batch) and an uncommitted delete; after reopening every row must decode as either its committed version
+;; or its batch version (never torn), deleted rows may stay or go, and every index query must match the recovered rows.
+(def- crash-case ((dir str)) -> bool (!io !fs !fs-ro !exec !try)
+  (let* ((np 20000)
+         ((s0 !i64-vec) (ps/pschema-idx-create (ps/pschema-add-covering-index (iapply (ps/pschema-open-inline dir (icols) 24 0 nil) 0 2 3000 np) 0) 1))
+         (m2 (imodel 0 2 3000 np (map)))
+         (big (ibatch 40 0 9000 np nil m2))
+         ((s1 !i64-vec) (ps/pschema-del (ps/pschema-put-batch s0 (apply vec (car big))) 5))
+         (rc1 (ps/pschema-crash-close s1))
+         ((u0 !i64-vec) (ps/pschema-open dir (icols) 24 0))
+         ((u1 !i64-vec) (recovered u0 0 np m2 (cdr big) (map) 0))
+         (bad (i64-vec-ref u1 (ps/pschema-ix-loc)))
+         (ib (i64-vec-ref u1 (ps/pschema-ix-found)))
+         (err (i64-vec-ref u1 (ps/pschema-ix-err)))
+         (rc2 (ps/pschema-close u1)))
+    (chk "inline crash recovery: rows whole, indexes rebuilt" (and (fx= rc1 0) (fx= bad 0) (fx= ib 0) (fx= err 0) (fx= rc2 0)))))
+
+;; Check recovered rows pk..np-1: each must be absent where allowed, or the committed (old) or batch (new) version,
+;; folded into the model acc of what was recovered; at the end the bad-row count goes to loc and the index queries run
+;; against acc (their mismatch count in found).
+(def- recovered ((s !i64-vec) (pk i64) (np i64) (old (map i64 i64)) (new (map i64 i64)) (acc (map i64 i64)) (bad i64))
+    -> !i64-vec (!fs !fs-ro !try)
+  (if (fx>= pk np)
+    (i64-vec-set (idx-bad s 0 acc 0) (ps/pschema-ix-loc) bad)
+    (let* (((s1 !i64-vec) (ps/pschema-get s pk))
+           (row (ps/pschema-cur-row s1 pk))
+           (go (get-or old pk -1))
+           (gn (get-or new pk -1))
+           (is-old (and (not (null row)) (fx>= go 0) (equal row (irow pk go))))
+           (is-new (and (not (null row)) (fx>= gn 0) (equal row (irow pk gn))))
+           (ok (if (null row) (or (fx< go 0) (fx= pk 5)) (or is-old is-new)))
+           (acc2 (cond (is-new (put acc pk gn)) (is-old (put acc pk go)) (t acc))))
+      (recovered s1 (fx+ pk 1) np old new acc2 (if ok bad (fx+ bad 1))))))
+
+;; ---------------------------------------------------------------------------
+;; 3. pager_schema_jsonb opt-in boundary
+;; ---------------------------------------------------------------------------
+
+;; A Jsonb document parsed from s.
+(def- jdoc ((s str)) -> jb/Jsonb
+  (match (jb/jsonb-parse s) ((res/Ok j) j) ((res/Err _) (error "bad fixture"))))
+
+;; jsonb columns through the opt-in module: valid documents round-trip (inline table, reopen), invalid bytes are
+;; rejected by pschema-put-jsonb with PS-ERR-TYPE while the core module stores raw DbBytes as given.
+(def- jsonb-case ((dir str)) -> bool (!io !fs !fs-ro !exec !try)
+  (let* ((cols (list (ps/make-pcol "id" 'i64) (ps/make-pcol "doc" 'jsonb)))
+         (d1 (psj/pschema-jsonb (jdoc "{\"k\":1,\"t\":[1,\"x\"]}")))
+         (row1 (dbt/make-dbrow 1 (vec (dbt/DbInt 1) d1)))
+         (raw (dbt/make-dbrow 2 (vec (dbt/DbInt 2) (dbt/DbBytes "not ajnb"))))
+         ((s0 !i64-vec) (psj/pschema-put-jsonb (ps/pschema-open-inline dir cols 16 0 nil) row1))
+         ((s1 !i64-vec) (ps/pschema-put s0 raw))
+         (e1 (i64-vec-ref s1 (ps/pschema-ix-err)))
+         ((s2 !i64-vec) (ps/pschema-get s1 1))
+         (back (ps/pschema-cur-row s2 1))
+         (doc-ok (and (equal back row1) (not (null (psj/pschema-val-jsonb (at (dbt/dbrow-vals row1) 1))))
+                      (null (psj/pschema-val-jsonb (dbt/DbBytes "not ajnb"))) (psj/pschema-row-jsonb-ok-p row1)
+                      (not (psj/pschema-row-jsonb-ok-p raw))))
+         (rc (ps/pschema-close (ps/pschema-commit s2)))
+         ((u0 !i64-vec) (psj/pschema-put-jsonb (ps/pschema-open-inline dir cols 16 0 nil) raw))
+         (e2 (i64-vec-ref u0 (ps/pschema-ix-err)))
+         (_c (ps/pschema-crash-close u0)))
+    (chk "pager_schema_jsonb opt-in validation" (and (fx= e1 0) doc-ok (fx= rc 0) (fx= e2 (ps/PS-ERR-TYPE))))))
+
+;; ---------------------------------------------------------------------------
+;; 4. Frame-local leaf gap: pager workloads against a model
+;; ---------------------------------------------------------------------------
+
+;; Key i of workload mode over n keys: 0 sequential, 1 reverse, 2 random (repeats), 3 clustered (3 interleaved
+;; ascending streams, each inserting inside runs of 900 consecutive keys), 4 mixed.
+(def- gkey ((mode i64) (i i64) (n i64)) -> i64
+  (cond
+    ((fx= mode 0) i)
+    ((fx= mode 1) (fx- n i))
+    ((fx= mode 2) (rnd i (fx* n 3)))
+    ((fx= mode 3) (let ((c (fxmod i 3)) (j (fx/ i 3))) (fx+ (fx* c (fx* n 64)) (fx+ (fx* (fx/ j 900) 1000) (fx+ 1 (fxmod j 900))))))
+    (t (gkey (fxmod i 4) i n))))
+
+;; Puts i .. n-1 of mode (value key * 3 + i), with a get of an earlier key, a delete every 97th step, a scan every
+;; 501st, a commit every 900th and an update batch every 1,700th.
+(def- gload ((s !i64-vec) (mode i64) (i i64) (n i64)) -> !i64-vec (!fs !fs-ro !try)
+  (if (fx>= i n)
+    (pg/pager-commit s)
+    (let* ((k (gkey mode i n))
+           ((s1 !i64-vec) (pg/pager-put s k (fx+ (fx* k 3) i)))
+           (dk (gkey mode (rnd i (fx+ i 1)) n))
+           ((s2 !i64-vec) (if (fx= (fxmod i 97) 96) (pg/pager-del s1 dk) (pg/pager-get s1 dk)))
+           ((s3 !i64-vec) (if (fx= (fxmod i 501) 500) (pg/pager-scan-range s2 k (fx+ k 50) 30) s2))
+           (uk (gkey mode (fxshr i 1) n))
+           ((s4 !i64-vec) (if (fx= (fxmod i 1700) 1699) (pg/pager-update-batch s3 (i64-vec-from-list (list uk k)) (i64-vec-from-list (list 7 8))) s3)))
+      (gload (if (fx= (fxmod i 900) 899) (pg/pager-commit s4) s4) mode (fx+ i 1) n))))
+
+;; The model of gload over steps i .. n-1.
+(def- gmodel ((mode i64) (i i64) (n i64) (m (map i64 i64))) -> (map i64 i64)
+  (if (fx>= i n)
+    m
+    (let* ((k (gkey mode i n))
+           (m1 (put m k (fx+ (fx* k 3) i)))
+           (dk (gkey mode (rnd i (fx+ i 1)) n))
+           (m2 (if (fx= (fxmod i 97) 96) (del m1 dk) m1))
+           (uk (gkey mode (fxshr i 1) n))
+           (m3 (if (fx= (fxmod i 1700) 1699) (put (put m2 uk 7) k 8) m2)))
+      (gmodel mode (fx+ i 1) n m3))))
+
+;; Count keys of model m whose pager-get (mapped when mapped) disagrees, plus a full scan signature check; mismatches
+;; land in scan-n.
+(def- gbad ((s !i64-vec) (ks (list i64)) (m (map i64 i64)) (mapped bool) (bad i64)) -> !i64-vec (!fs !fs-ro !try)
+  (if (null ks)
+    (i64-vec-set s (pg/pager-ix-scan-n) bad)
+    (let* (((s1 !i64-vec) (if mapped (mm/pager-mmap-get s (car ks)) (pg/pager-get s (car ks))))
+           (got (if (fx= (i64-vec-ref s1 (pg/pager-ix-found)) 1) (i64-vec-ref s1 (pg/pager-ix-val)) -1)))
+      (gbad s1 (cdr ks) m mapped (if (fx= got (get-or m (car ks) -2)) bad (fx+ bad 1))))))
+
+;; Sum of the model values plus count * 2^40.
+(def- msig ((ks (list i64)) (m (map i64 i64)) (cnt i64) (sum i64)) -> i64
+  (if (null ks) (fx+ (fx* cnt 1099511627776) sum) (msig (cdr ks) m (fx+ cnt 1) (fx+ sum (get-or m (car ks) 0)))))
+
+;; One gap workload on a 12-frame pool (so gapped leaves are evicted, checkpointed and logged as images): every key, a
+;; full scan and the row count must match the model before and after a crash with a committed tail, and the mapped
+;; read path must agree after a checkpoint.
+(def- gap-case ((dir str) (mode i64)) -> bool (!io !fs !fs-ro !try)
+  (let* ((n 30000)
+         ((s0 !i64-vec) (gload (pg/pager-open dir 12 0) mode 0 n))
+         (m (gmodel mode 0 n (map)))
+         (ks (map-keys m))
+         ((s1 !i64-vec) (gbad s0 ks m nil 0))
+         (bad (i64-vec-ref s1 (pg/pager-ix-scan-n)))
+         ((s2 !i64-vec) (pg/pager-scan-range s1 -10 (fx* n 2000) 10000000))
+         (sig (fx+ (fx* (i64-vec-ref s2 (pg/pager-ix-scan-n)) 1099511627776) (i64-vec-ref s2 (pg/pager-ix-val))))
+         (rows (i64-vec-ref s2 (pg/pager-ix-rows)))
+         (rc1 (pg/pager-crash-close (pg/pager-commit s2)))
+         ((u0 !i64-vec) (mm/pager-mmap-checkpoint (mm/pager-mmap-attach (pg/pager-open dir 12 0))))
+         ((u1 !i64-vec) (gbad u0 ks m t 0))
+         (bad2 (i64-vec-ref u1 (pg/pager-ix-scan-n)))
+         (rc2 (mm/pager-mmap-close u1)))
+    (chk (cat "gap leaf workload " (str mode))
+         (and (fx= bad 0) (fx= bad2 0) (fx= sig (msig ks m 0 0)) (fx= rows (len ks)) (fx= rc1 0) (fx= rc2 0)))))
+
+;; Insert sequential keys i..stop-1 with value i.
+(def- seq-put ((s !i64-vec) (i i64) (stop i64)) -> !i64-vec (!fs !fs-ro !try)
+  (if (fx>= i stop) s (seq-put (pg/pager-put s i i) (fx+ i 1) stop)))
+
+;; Regression checks for pager-mmap-run (FIXMIN singleton after a prior scan, wide ranges exceeding 2^60) and
+;; pager-mmap-scan-mask (sparse mask with limit 1 across a 252-entry mapped leaf, plus negative mask).
+(def- mmap-edge-case ((dir str)) -> bool (!io !fs !fs-ro !try)
+  (let* ((fmin -1152921504606846976)
+         (fmax 1152921504606846975)
+         ((s0 !i64-vec) (pg/pager-put (pg/pager-put (seq-put (pg/pager-open dir 4 0) 0 800) fmin 111) fmax 333))
+         (rc0 (mm/pager-mmap-close (mm/pager-mmap-checkpoint (mm/pager-mmap-attach s0))))
+         ((u0 !i64-vec) (mm/pager-mmap-attach (pg/pager-open dir 4 0)))
+         ;; Warm the root via key 799 (last leaf) so leaf 0 stays mapped and non-resident for the sparse mask check.
+         ((u1 !i64-vec) (mm/pager-mmap-get (mm/pager-mmap-get u0 799) 799))
+         ((u2 !i64-vec) (mm/pager-mmap-scan-mask u1 0 799 1 1023))
+         (ok-sparse (and (fx= (i64-vec-ref u2 (pg/pager-ix-scan-n)) 0) (fx= (i64-vec-ref u2 (mm/pager-ix-mmap-served)) 1)))
+         ((u3 !i64-vec) (mm/pager-mmap-scan u2 0 0 10))
+         ((u4 !i64-vec) (mm/pager-mmap-run u3 fmin fmin))
+         (ok-min (and (fx= (i64-vec-ref u4 (pg/pager-ix-scan-n)) 1) (fx= (i64-vec-ref u4 (pg/pager-ix-scan-key 0)) fmin)
+                      (fx= (i64-vec-ref u4 (pg/pager-ix-scan-val 0)) 111)))
+         ((u5 !i64-vec) (mm/pager-mmap-run u4 -1000000000000000000 1000000000000000000))
+         (ok-wide (fx= (i64-vec-ref u5 (pg/pager-ix-scan-n)) 800))
+         ((u6 !i64-vec) (mm/pager-mmap-scan-mask (pg/pager-put u5 -1 77) -2 10 1 -1))
+         (ok-neg (and (fx= (i64-vec-ref u6 (pg/pager-ix-scan-n)) 1) (fx= (i64-vec-ref u6 (pg/pager-ix-scan-key 0)) -1)))
+         ((u7 !i64-vec) (mm/pager-mmap-checkpoint (pg/pager-del u6 fmin)))
+         ((u8 !i64-vec) (mm/pager-mmap-run (mm/pager-mmap-scan u7 0 5 10) fmin fmin))
+         (ok-miss (fx= (i64-vec-ref u8 (pg/pager-ix-scan-n)) 0))
+         (rc1 (mm/pager-mmap-close u8)))
+    (chk "pager_mmap run/scan-mask edges" (and (fx= rc0 0) (fx= rc1 0) ok-sparse ok-min ok-wide ok-neg ok-miss))))
+
+;; ---------------------------------------------------------------------------
+;; 5. Driver
+;; ---------------------------------------------------------------------------
+
+;; Run every case in its own mktemp -d directory (removed afterwards); 0 when all pass.
+(def main () -> i64 (!io !fs !fs-ro !exec !try)
+  (let* ((root (scratch))
+         (ok (if (fx= (len root) 0)
+               (chk "mktemp" nil)
+               (let* ((c0 (codec-case))
+                      (i0 (inline-case (cat root "/i0") nil))
+                      (i1 (inline-case (cat root "/i1") t))
+                      (cr (crash-case (cat root "/cr")))
+                      (jc (jsonb-case (cat root "/js")))
+                      (g0 (gap-case (cat root "/g0") 0))
+                      (g1 (gap-case (cat root "/g1") 1))
+                      (g2 (gap-case (cat root "/g2") 2))
+                      (g3 (gap-case (cat root "/g3") 3))
+                      (g4 (gap-case (cat root "/g4") 4))
+                      (me (mmap-edge-case (cat root "/me"))))
+                 (and c0 i0 i1 cr jc g0 g1 g2 g3 g4 me))))
+         (_rm (if (fx> (len root) 0) (sys-exec (list "rm" "-rf" "--" root) "") (list 0 "" ""))))
+    (if ok
+      (let ((_ (print "[PASS] w12_pager_inline_test: inline leaves, heap overflow, crash, jsonb opt-in, gap leaves"))) 0)
+      (let ((_ (print "[FAIL] w12_pager_inline_test"))) 1))))

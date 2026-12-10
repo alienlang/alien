@@ -1,0 +1,10 @@
+;; regress: modes=o1,o2,gc64k
+;; Wave-T15: a trait call inside a template must be entailed by the template's own constraints.
+(trait (Convert a b)
+  (convert ((x a)) -> b))
+(impl (Convert i64 str)
+  (def convert ((x i64)) -> str (number-to-string x)))
+(impl (Convert str i64)
+  (def convert ((x str)) -> i64 (string-to-number x)))
+(def (to-pair a b :where (Convert b a)) ((x a)) -> (pair a b) (cons x (convert x)))
+(def main () -> i64 0)

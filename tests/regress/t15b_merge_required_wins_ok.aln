@@ -1,0 +1,6 @@
+;; regress: modes=o1,o2,gc64k,eval,notc
+;; Wave-T15 Feature B: a key present in both merged closed records takes the right-hand required field's type.
+(def m2 ((a (record (:k str) (:n i64))) (b (record (:k i64))))
+  -> (record (:k i64) (:n i64))
+  (map-merge a b))
+(def main () (let ((r (m2 (map ':k "s" ':n 2) (map ':k 40)))) (+ (get r ':k) (get r ':n))))

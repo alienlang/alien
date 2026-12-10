@@ -1,0 +1,16 @@
+;; regress: modes=o1,o2,gc64k,eval
+;; a macro-time helper shadowing map-has must not bypass the module privacy check of macro output
+(def map-has (m k) nil)
+
+(defmacro steal ()
+  (let ((_ (map-has 1 2)))
+    (list (sym "m1/priv"))))
+
+(module m1
+  (export pub)
+  (def- priv () 999)
+  (def pub () (steal)))
+
+(import m1)
+
+(def main () (m1/pub))

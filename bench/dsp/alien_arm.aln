@@ -1,0 +1,130 @@
+;;; bench/dsp/alien_arm.aln -- Alien -O2 arm of the bench/dsp 6-language DSP benchmark
+;;; Usage: build/alien -O2 --strict-types --lib-dir lib --file bench/dsp/alien_arm.aln --bin <bin>
+;;;        <bin> --call gen --args '("<dir>")'                  ; writes the shared inputs every arm reads
+;;;        <bin> --call bench --args '("<workload>" "<dir>" <reps>)'
+;;;
+;;; Workloads on 1,048,576 samples (~21.8 s at 48 kHz): iir (8th-order Butterworth lowpass at 1 kHz as 4 SOS
+;;; biquads), fir (129-tap Hamming lowpass at 4 kHz), fftconv (full convolution with a 16,384-tap reverb IR),
+;;; resmel (44.1 kHz -> 48 kHz polyphase resampling, then a 2048/512/128-band Slaney mel spectrogram) and resmel8
+;;; (the same on 8 cores via pmap-vec). bench prints "RESULT <workload> <median-ms> <checksum>" and writes
+;;; out_alien_<workload>.bin for the cross-language parity check.
+
+(import result :as res)
+(import ml.math_pure :as mp)
+(import ml.bin_codec :as bc)
+(import dsp :as dsp)
+
+;; Unwraps an Ok vector or raises.
+(def- okv ((x (res/Result f64-vec str))) -> f64-vec (match x ((res/Ok v) v) ((res/Err e) (error e))))
+
+;; Unwraps an Ok cascade or raises.
+(def- oks ((x (res/Result dsp/Sos str))) -> dsp/Sos (match x ((res/Ok v) v) ((res/Err e) (error e))))
+
+;; Unwraps Ok frames or raises.
+(def- okm ((x (res/Result dsp/DspFrames str))) -> dsp/DspFrames (match x ((res/Ok v) v) ((res/Err e) (error e))))
+
+;; Benchmark signal length.
+(def- n-samples () -> i64 1048576)
+
+;; Deterministic LCG samples in [-1, 1) (the same generator every arm can reproduce).
+(def- gen-loop ((dst !f64-vec) (i i64) (n i64) (seed i64)) -> !f64-vec
+  (if (fx>= i n)
+    dst
+    (let* ((s1 (fxand (fx+ (fx* seed 1103515245) 12345) 2147483647))
+           (v (f64- (f64/ (f64 (fxmod s1 20000)) 10000.0) 1.0)))
+      (gen-loop (f64-vec-set dst i v) (fx+ i 1) n s1))))
+
+;; Writes v as raw little-endian doubles.
+(def- wr ((dir str) (name str) (v f64-vec)) -> bool !fs
+  (write-file (cat dir (cat "/" name)) (bc/u8-vec-to-bytes (bc/pack-f64-vec-le v))))
+
+;; Decodes the little-endian doubles of s into dst.
+(def- decode ((s str) (dst !f64-vec) (i i64) (n i64)) -> !f64-vec
+  (if (fx>= i n) dst (decode s (f64-vec-set dst i (bytes-f64-at s (fx* 8 i))) (fx+ i 1) n)))
+
+;; Reads raw little-endian doubles.
+(def- rd ((dir str) (name str)) -> f64-vec !fs-ro
+  (let* ((s (read-file (cat dir (cat "/" name)))) (n (fx/ (len s) 8)))
+    (decode s (f64-vec-make n 0.0) 0 n)))
+
+;; The 8th-order Butterworth lowpass at 1 kHz (48 kHz).
+(def- iir-sos () -> dsp/Sos (oks (dsp/dsp-butter-sos 8 1000.0 48000.0 'lowpass)))
+
+;; The 129-tap Hamming lowpass at 4 kHz.
+(def- fir-taps () -> f64-vec (okv (dsp/dsp-firwin 129 (list 4000.0) 48000.0 'hamming 0.0 t)))
+
+;; Periodic Hann window lanes 0.5 + 0.5 cos(i step - pi) (the mel spectrogram window).
+(def- hann ((dst !f64-vec) (i i64) (n i64) (step f64)) -> !f64-vec
+  (if (fx>= i n) dst (hann (f64-vec-set dst i (f64+ 0.5 (f64* 0.5 (mp/cos (f64- (f64* (f64 i) step) 3.141592653589793))))) (fx+ i 1) n step)))
+
+;; Smallest p with the upfirdn output length of len-h + pre + p taps >= need (scipy's post padding).
+(def- post-pad ((len-h i64) (pre i64) (p i64) (n-in i64) (up i64) (down i64) (need i64)) -> i64
+  (let* ((lh (fx+ (fx+ len-h pre) p))
+         (padded (fx+ lh (fxmod (fx- 0 lh) up)))
+         (nt (fx* (fx- (fx+ n-in (fx/ padded up)) 1) up))
+         (out (fx+ (fx/ nt down) (if (fx= (fxmod nt down) 0) 0 1))))
+    (if (fx>= out need) p (post-pad len-h pre (fx+ p 1) n-in up down need))))
+
+;; Writes the shared inputs: x, sos, fir taps, IR, the padded polyphase filter, its parameters, window and mel bank.
+(def gen ((dir str)) -> str (!io !fs)
+  (let* ((n (n-samples)) (up 160) (down 147) (half (fx* 32 160))
+         (h (f64-vec-scale (okv (dsp/dsp-firwin (fx+ (fx* 2 half) 1) (list (f64/ 1.0 160.0)) 2.0 'kaiser 14.0 t)) 160.0))
+         (pre-pad (fx- down (fxmod half down)))
+         (pre (fx/ (fx+ half pre-pad) down))
+         (n-out (fx+ (fx/ (fx* n up) down) (if (fx= (fxmod (fx* n up) down) 0) 0 1)))
+         (post (post-pad (f64-vec-len h) pre-pad 0 n up down (fx+ n-out pre)))
+         (hp (f64-vec-from-list (append (rep-zero pre-pad nil) (append (vlist h (fx- (f64-vec-len h) 1) nil) (rep-zero post nil))))))
+    (wr dir "x.bin" (gen-loop (f64-vec-make n 0.0) 0 n 20261206))
+    (wr dir "sos.bin" (dsp/dsp-sos-coefs (iir-sos)))
+    (wr dir "fir.bin" (fir-taps))
+    (wr dir "ir.bin" (f64-vec-scale (gen-loop (f64-vec-make 16384 0.0) 0 16384 7) 0.01))
+    (wr dir "hq.bin" hp)
+    (wr dir "params.bin" (f64-vec-from-list (list (f64 up) (f64 down) (f64 pre) (f64 n-out) 128.0)))
+    (wr dir "win.bin" (hann (f64-vec-make 2048 0.0) 0 2048 (f64/ 6.283185307179586 2048.0)))
+    (wr dir "melfb.bin" (dsp/dsp-frames-data (okm (dsp/dsp-mel-filterbank 48000.0 2048 128 0.0 24000.0 nil t))))
+    (print "GEN_OK")
+    "GEN_OK"))
+
+;; n zeros consed onto acc.
+(def- rep-zero ((n i64) (acc (list f64))) -> (list f64) (if (fx<= n 0) acc (rep-zero (fx- n 1) (cons 0.0 acc))))
+
+;; Lanes v[0..i] as a list.
+(def- vlist ((v f64-vec) (i i64) (acc (list f64))) -> (list f64) (if (fx< i 0) acc (vlist v (fx- i 1) (cons (f64-vec-ref v i) acc))))
+
+;; One run of workload wl on the shared inputs.
+(def- run-once ((wl str) (x f64-vec) (ir f64-vec) (s dsp/Sos) (h f64-vec)) -> f64-vec
+  (cond
+    ((equal wl "iir") (okv (dsp/dsp-sos-filter s x)))
+    ((equal wl "fir") (okv (dsp/dsp-fir-filter h x)))
+    ((equal wl "fftconv") (okv (dsp/dsp-fft-convolve x ir)))
+    ((equal wl "resmel")
+     (dsp/dsp-frames-data (okm (dsp/dsp-mel-spectrogram (okv (dsp/dsp-resample-poly x 160 147)) 48000.0 2048 512 128 0.0 24000.0 nil))))
+    ((equal wl "resmel8")
+     (dsp/dsp-frames-data (okm (dsp/dsp-mel-spectrogram-par (okv (dsp/dsp-resample-poly-par x 160 147 8)) 48000.0 2048 512 128 0.0 24000.0 nil 8))))
+    (t (error (cat "unknown workload " wl)))))
+
+;; Times reps runs (after the warm-up already done by the caller), collecting milliseconds.
+(def- time-loop ((wl str) (x f64-vec) (ir f64-vec) (s dsp/Sos) (h f64-vec) (k i64) (acc (list f64)) (last f64-vec))
+    -> (pair (list f64) f64-vec) !io
+  (if (fx<= k 0)
+    (cons acc last)
+    (let* ((t0 (sys-time-ns)) (y (run-once wl x ir s h)) (t1 (sys-time-ns)))
+      (time-loop wl x ir s h (fx- k 1) (cons (f64/ (f64 (fx- t1 t0)) 1000000.0) acc) y))))
+
+;; Inserts v into ascending xs.
+(def- ins ((v f64) (xs (list f64))) -> (list f64)
+  (cond ((null xs) (list v)) ((f64< v (car xs)) (cons v xs)) (t (cons (car xs) (ins v (cdr xs))))))
+
+;; Ascending copy of xs.
+(def- sorted ((xs (list f64)) (acc (list f64))) -> (list f64) (if (null xs) acc (sorted (cdr xs) (ins (car xs) acc))))
+
+;; Times workload wl reps times after one warm-up; prints RESULT and writes out_alien_<wl>.bin.
+(def bench ((wl str) (dir str) (reps i64)) -> str (!io !fs)
+  (let* ((x (rd dir "x.bin")) (ir (rd dir "ir.bin")) (s (iir-sos)) (h (fir-taps))
+         (warm (run-once wl x ir s h))
+         (r (time-loop wl x ir s h (if (fx< reps 1) 1 reps) nil warm))
+         (ts (sorted (car r) nil))
+         (med (nth (fx/ (len ts) 2) ts)))
+    (wr dir (cat "out_alien_" (cat wl ".bin")) (cdr r))
+    (print (cat "RESULT " (cat wl (cat " " (cat (f64->str med) (cat " " (f64->str (f64-vec-sum (cdr r)))))))))
+    "BENCH_OK"))

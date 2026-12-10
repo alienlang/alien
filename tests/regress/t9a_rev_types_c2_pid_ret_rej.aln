@@ -1,0 +1,6 @@
+;; regress: modes=o1,o2,gc64k
+;; Wave-T9A merge review C2: `pid` joins the 1-argument container heads, so `-> (pid <compound>)` is a
+;; message protocol and never a misparsed return refinement.
+(def mk ((p (pid i64))) -> (pid (? i64)) p)
+
+(def main () -> i64 0)

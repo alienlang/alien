@@ -1,0 +1,39 @@
+<svg xmlns="http://www.w3.org/2000/svg" viewBox="0 0 386 433" width="390" height="433" role="img" aria-label="AlienDB: 50k Secondary Index (ms)">
+  <title>AlienDB: 50k Secondary Index (ms)</title>
+  <desc>AlienDB vs 6 databases on 50k secondary index lookups.</desc>
+  <style>text { font-family: system-ui, -apple-system, 'Segoe UI', Helvetica, Arial, sans-serif; }</style>
+  <rect x="2.0" y="2.0" width="382.0" height="429.0" rx="10" fill="#f6f8fa" stroke="#d0d7de" stroke-width="1"/>
+  <text x="16.0" y="29.0" font-size="16.5" font-weight="700" fill="#1f2328">AlienDB: 50k Secondary Index (ms)</text>
+  <text x="16.0" y="48.0" font-size="13.5" fill="#57606a">Linear · Lower is better</text>
+  <text x="16.0" y="65.0" font-size="13.5" fill="#57606a">DuckDB as text (gap too large)</text>
+  <text x="16.0" y="89.0" font-size="14.5" font-weight="700" fill="#1f2328">AlienDB</text>
+  <text x="370.0" y="89.0" text-anchor="end" font-size="14.5" font-weight="700" fill="#0f766e">5.55 ms</text>
+  <rect x="16.0" y="96.0" width="354.0" height="11.0" rx="4" fill="#eaeef2"/>
+  <rect x="16.0" y="96.0" width="27.7" height="11.0" rx="4" fill="#0f766e"/>
+  <text x="16.0" y="127.0" font-size="14.5" font-weight="600" fill="#57606a">LMDB</text>
+  <text x="370.0" y="127.0" text-anchor="end" font-size="14.5" font-weight="700" fill="#1f2328">31.86 ms</text>
+  <rect x="16.0" y="134.0" width="354.0" height="11.0" rx="4" fill="#eaeef2"/>
+  <rect x="16.0" y="134.0" width="159.1" height="11.0" rx="4" fill="#0284c7"/>
+  <text x="16.0" y="165.0" font-size="14.5" font-weight="600" fill="#57606a">SQLite3 (:mem)</text>
+  <text x="370.0" y="165.0" text-anchor="end" font-size="14.5" font-weight="700" fill="#1f2328">43.18 ms</text>
+  <rect x="16.0" y="172.0" width="354.0" height="11.0" rx="4" fill="#eaeef2"/>
+  <rect x="16.0" y="172.0" width="215.7" height="11.0" rx="4" fill="#475569"/>
+  <text x="16.0" y="203.0" font-size="14.5" font-weight="600" fill="#57606a">LevelDB</text>
+  <text x="370.0" y="203.0" text-anchor="end" font-size="14.5" font-weight="700" fill="#1f2328">55.59 ms</text>
+  <rect x="16.0" y="210.0" width="354.0" height="11.0" rx="4" fill="#eaeef2"/>
+  <rect x="16.0" y="210.0" width="277.6" height="11.0" rx="4" fill="#4f46e5"/>
+  <text x="16.0" y="241.0" font-size="14.5" font-weight="600" fill="#57606a">RocksDB</text>
+  <text x="370.0" y="241.0" text-anchor="end" font-size="14.5" font-weight="700" fill="#1f2328">70.88 ms</text>
+  <rect x="16.0" y="248.0" width="354.0" height="11.0" rx="4" fill="#eaeef2"/>
+  <rect x="16.0" y="248.0" width="354.0" height="11.0" rx="4" fill="#b45309"/>
+  <text x="16.0" y="279.0" font-size="14.5" font-weight="600" fill="#57606a">Valkey (pipe)</text>
+  <text x="370.0" y="279.0" text-anchor="end" font-size="14.5" font-weight="700" fill="#1f2328">n/a</text>
+  <rect x="16.0" y="286.0" width="354.0" height="11.0" rx="4" fill="#eaeef2"/>
+  <text x="16.0" y="317.0" font-size="14.5" font-weight="600" fill="#57606a">DuckDB (:mem)</text>
+  <text x="370.0" y="317.0" text-anchor="end" font-size="14.5" font-weight="700" fill="#1f2328">6,606.99 ms</text>
+  <text x="16.0" y="335.0" font-size="13.0" font-style="italic" fill="#6e7781">1,190x slower than AlienDB</text>
+  <text x="16.0" y="351.5" font-size="13.0" font-style="italic" fill="#6e7781">gap too large for a linear chart</text>
+  <rect x="16.0" y="368.5" width="354.0" height="48.0" rx="6" fill="#ccfbf1" stroke="#5eead4" stroke-width="0.9"/>
+  <text x="193.0" y="388.0" text-anchor="middle" font-size="13.5" font-weight="700" fill="#0f766e">5.74x faster vs LMDB</text>
+  <text x="193.0" y="406.0" text-anchor="middle" font-size="13.5" font-weight="700" fill="#0f766e">7.78x vs SQLite3 · 1,190x vs DuckDB</text>
+</svg>

@@ -1,0 +1,29 @@
+;; regress: modes=o1,o2,gc64k,eval,a64
+;; Sol-3 R19: a fixnum zero divisor must not mask the dividend's type check. alien-eval rejects a non-integer dividend
+;; of / and mod with "Expected integer" before testing the divisor, while rt_divmod_big raised "Division by zero" first
+;; for (/ 1.5 0), (mod "12" 0), (mod nil 0) and the apply/funcall forms. An integer dividend still divides by zero.
+
+;; Hide a constant from compile-time specialization.
+(def id (x) x)
+
+;; Return an xa-try result's payload: the error message, or the value itself.
+(def- msg (r) (vec-ref r 1))
+
+;; Divide and reduce with the divisor hidden behind id, a literal zero, apply and a first-class call.
+(def- probe (a) !try
+  (list (msg (xa-try (lambda () (/ (id a) (id 0)))))
+        (msg (xa-try (lambda () (mod (id a) (id 0)))))
+        (msg (xa-try (lambda () (/ (id a) 0))))
+        (msg (xa-try (lambda () (mod (id a) 0))))
+        (msg (xa-try (lambda () (apply / (list a 0)))))
+        (msg (xa-try (lambda () (funcall (id mod) a 0))))))
+
+;; Probe non-integer, fixnum and BigInt dividends, plus the f64 and fx/ zero-divisor neighbours.
+(def main () !try
+  (list (probe (f64 "1.5")) (probe (f64 "nan")) (probe "12") (probe nil) (probe 'sym) (probe (list 1))
+        (probe 7) (probe (int "-123456789012345678901234567890"))
+        (msg (xa-try (lambda () (/ (id (f64 "1.5")) (id (f64 "0.0"))))))
+        (msg (xa-try (lambda () (/ (id 7) (id (f64 "0.0"))))))
+        (msg (xa-try (lambda () (mod (id (f64 "1.5")) (id (f64 "0.0"))))))
+        (msg (xa-try (lambda () (fx/ (id (f64 "1.5")) (id 0)))))
+        (msg (xa-try (lambda () (fxmod (id 7) (id 0)))))))

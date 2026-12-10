@@ -1,0 +1,224 @@
+#!/usr/bin/env alien-run
+;; Alien arm of bench/raft: in-memory 3-node Raft cluster committing 100,000 log entries
+;; (leader proposal + AppendEntries + CRC-32 wire encode/decode + follower append + quorum ack
+;; + commit + apply on all 3 nodes), emitting the SHA-256 of the deterministic commit log.
+;; Usage: driver.aln <commit100k> <n-entries> <reps> [verify-out]
+(import result :as r)
+(import raft_log :as rl)
+(import raft :as rf)
+
+;; Bundle of 3-node cluster state and per-node applied counts and state-machine hashes.
+(struct ClusterRun
+  (n1 rf/RaftNode) (n2 rf/RaftNode) (n3 rf/RaftNode)
+  (c1 i64) (h1a i64) (h1b i64)
+  (c2 i64) (h2a i64) (h2b i64)
+  (c3 i64) (h3a i64) (h3b i64))
+
+;; Lowercase hex encoding of a byte string.
+(def- hex-loop ((s str) (i i64) (n i64) (sb !strbuf)) -> str
+  (if (fx>= i n)
+    (strbuf-to-str sb)
+    (let ((b (byte s i)))
+      (hex-loop s (fx+ i 1) n
+                (strbuf-push-byte!
+                  (strbuf-push-byte! sb (byte "0123456789abcdef" (fxshr b 4)))
+                  (byte "0123456789abcdef" (fxand b 15)))))))
+
+;; Build the deterministic 16-byte command payload for 1-based command k:
+;; "CMD:" + u32 LE(k) + u32 LE(lo) + u32 LE(hi).
+(def- make-cmd ((k i64)) -> str
+  (let* ((lo (fxand (fx* k 2654435761) 4294967295))
+         (hi (fxand (fx* (fxxor k 3735928559) 2246822519) 4294967295)))
+    (strbuf-to-str
+      (strbuf-push-u32!
+        (strbuf-push-u32!
+          (strbuf-push-u32!
+            (strbuf-push-str! (strbuf-new 16) "CMD:")
+            k)
+          lo)
+        hi))))
+
+;; Map EntryKind to its canonical byte (0=Normal, 1=ConfChange, 2=Noop).
+(def- kind-byte ((k rl/EntryKind)) -> i64
+  (match k ((rl/EntryNormal) 0) ((rl/EntryConfChange) 1) ((rl/EntryNoop) 2)))
+
+;; Fold newly committed ReadyItem entries into running FNV-1a split hashes and applied count.
+(def- apply-ready ((items (list rf/ReadyItem)) (cnt i64) (h1 i64) (h2 i64)) -> (values i64 i64 i64)
+  (if (null items)
+    (values cnt h1 h2)
+    (match (car items)
+      ((rf/ReadyCommit e)
+       (let* ((idx (rl/logentry-index e))
+              (tm (rl/logentry-term e))
+              (kb (kind-byte (rl/logentry-kind e)))
+              (d (rl/logentry-data e))
+              (dl (len d))
+              (w0 (if (fx>= dl 8) (bytes-u32-at d 4) 0))
+              (w1 (if (fx>= dl 16) (bytes-u32-at d 12) 0))
+              (nh1 (fxand (fx* (fxxor h1 (fxxor idx (fxshl tm 20))) 16777619) 4294967295))
+              (nh2 (fxand (fx* (fxxor h2 (fxxor kb (fxxor w0 w1))) 16777619) 4294967295)))
+         (apply-ready (cdr items) (fx+ cnt 1) nh1 nh2)))
+      (_ (apply-ready (cdr items) cnt h1 h2)))))
+
+;; Encode and immediately decode an RPC through the CRC-32 wire codec.
+(def- wire-rt ((rpc rl/RaftRpc) (lim rl/RaftLimits)) -> rl/RaftRpc
+  (match (rl/raft-encode-rpc rpc lim)
+    ((r/Err e) (error (cat "encode failed: " e)))
+    ((r/Ok bs)
+     (match (rl/raft-decode-rpc bs lim)
+       ((r/Err e) (error (cat "decode failed: " e)))
+       ((r/Ok r2) r2)))))
+
+;; Extract the first RPC in rs addressed to target.
+(def- find-rpc-to ((rs (list rl/RaftRpc)) (target i64)) -> rl/RaftRpc
+  (cond
+    ((null rs) (error (cat "missing rpc to " (str target))))
+    ((fx= (rl/raftrpc-to (car rs)) target) (car rs))
+    (t (find-rpc-to (cdr rs) target))))
+
+;; Elect node 1 as Leader in a fresh 3-node cluster through wire-encoded VoteReq/VoteResp/AppendEntries.
+(def- boot-cluster ((cfg rf/RaftConfig) (lim rl/RaftLimits)) -> ClusterRun
+  (let* ((peers (list 1 2 3))
+         (n1 (match (rf/raft-new 1 peers cfg 11) ((r/Ok x) x) (_ (error "n1"))))
+         (n2 (match (rf/raft-new 2 peers cfg 22) ((r/Ok x) x) (_ (error "n2"))))
+         (n3 (match (rf/raft-new 3 peers cfg 33) ((r/Ok x) x) (_ (error "n3")))))
+    (bind ((n1a rf/RaftNode) (vrs (list rl/RaftRpc)) (_r0 (list rf/ReadyItem)) (_p0 (list rf/PersistAction)))
+      (rf/raft-step n1 (rf/InRpc (rl/make-raftrpc 2 1 (rl/BodyTimeoutNow (rl/make-timeoutnow 0 2)))))
+      (let ((vr2 (wire-rt (find-rpc-to vrs 2) lim))
+            (vr3 (wire-rt (find-rpc-to vrs 3) lim)))
+        (bind ((n2a rf/RaftNode) (rv2 (list rl/RaftRpc)) (_a (list rf/ReadyItem)) (_b (list rf/PersistAction)))
+          (rf/raft-step n2 (rf/InRpc vr2))
+          (bind ((n3a rf/RaftNode) (rv3 (list rl/RaftRpc)) (_c (list rf/ReadyItem)) (_d (list rf/PersistAction)))
+            (rf/raft-step n3 (rf/InRpc vr3))
+            (bind ((n1b rf/RaftNode) (ars (list rl/RaftRpc)) (_e (list rf/ReadyItem)) (_f (list rf/PersistAction)))
+              (rf/raft-step n1a (rf/InRpc (wire-rt (car rv2) lim)))
+              (bind ((n1c rf/RaftNode) (_x (list rl/RaftRpc)) (_y (list rf/ReadyItem)) (_z (list rf/PersistAction)))
+                (rf/raft-step n1b (rf/InRpc (wire-rt (car rv3) lim)))
+                (bind ((n2b rf/RaftNode) (ra2 (list rl/RaftRpc)) (rd2 (list rf/ReadyItem)) (_p2 (list rf/PersistAction)))
+                  (rf/raft-step n2a (rf/InRpc (wire-rt (find-rpc-to ars 2) lim)))
+                  (bind ((n3b rf/RaftNode) (ra3 (list rl/RaftRpc)) (rd3 (list rf/ReadyItem)) (_p3 (list rf/PersistAction)))
+                    (rf/raft-step n3a (rf/InRpc (wire-rt (find-rpc-to ars 3) lim)))
+                    (bind ((n1d rf/RaftNode) (_o1 (list rl/RaftRpc)) (rd1a (list rf/ReadyItem)) (_p1a (list rf/PersistAction)))
+                      (rf/raft-step n1c (rf/InRpc (wire-rt (car ra2) lim)))
+                      (bind ((n1e rf/RaftNode) (_o2 (list rl/RaftRpc)) (rd1b (list rf/ReadyItem)) (_p1b (list rf/PersistAction)))
+                        (rf/raft-step n1d (rf/InRpc (wire-rt (car ra3) lim)))
+                        (bind ((c1a i64) (h1a i64) (h1b i64)) (apply-ready rd1a 0 2166136261 2166136261)
+                          (bind ((c1 i64) (ha1 i64) (hb1 i64)) (apply-ready rd1b c1a h1a h1b)
+                            (bind ((c2 i64) (ha2 i64) (hb2 i64)) (apply-ready rd2 0 2166136261 2166136261)
+                              (bind ((c3 i64) (ha3 i64) (hb3 i64)) (apply-ready rd3 0 2166136261 2166136261)
+                                (make-clusterrun n1e n2b n3b c1 ha1 hb1 c2 ha2 hb2 c3 ha3 hb3)))))))))))))))))
+
+;; Commit entries k..n one-by-one across all 3 nodes with full CRC-32 wire encode/decode on every RPC.
+(def- commit-loop ((k i64) (n i64) (lim rl/RaftLimits)
+                   (n1 rf/RaftNode) (n2 rf/RaftNode) (n3 rf/RaftNode)
+                   (c1 i64) (h1a i64) (h1b i64)
+                   (c2 i64) (h2a i64) (h2b i64)
+                   (c3 i64) (h3a i64) (h3b i64)) -> ClusterRun
+  (if (fx> k n)
+    (make-clusterrun n1 n2 n3 c1 h1a h1b c2 h2a h2b c3 h3a h3b)
+    (bind ((n1a rf/RaftNode) (ars (list rl/RaftRpc)) (_r0 (list rf/ReadyItem)) (_p0 (list rf/PersistAction)))
+      (rf/raft-step n1 (rf/InPropose (make-cmd k)))
+      (let ((ae2 (wire-rt (find-rpc-to ars 2) lim))
+            (ae3 (wire-rt (find-rpc-to ars 3) lim)))
+        (bind ((n2a rf/RaftNode) (ra2 (list rl/RaftRpc)) (rd2 (list rf/ReadyItem)) (_p2 (list rf/PersistAction)))
+          (rf/raft-step n2 (rf/InRpc ae2))
+          (bind ((n3a rf/RaftNode) (ra3 (list rl/RaftRpc)) (rd3 (list rf/ReadyItem)) (_p3 (list rf/PersistAction)))
+            (rf/raft-step n3 (rf/InRpc ae3))
+            (bind ((n1b rf/RaftNode) (_o1 (list rl/RaftRpc)) (rd1a (list rf/ReadyItem)) (_p1a (list rf/PersistAction)))
+              (rf/raft-step n1a (rf/InRpc (wire-rt (car ra2) lim)))
+              (bind ((n1c rf/RaftNode) (_o2 (list rl/RaftRpc)) (rd1b (list rf/ReadyItem)) (_p1b (list rf/PersistAction)))
+                (rf/raft-step n1b (rf/InRpc (wire-rt (car ra3) lim)))
+                (bind ((nc1a i64) (nh1aa i64) (nh1ba i64)) (apply-ready rd1a c1 h1a h1b)
+                  (bind ((nc1 i64) (nh1a i64) (nh1b i64)) (apply-ready rd1b nc1a nh1aa nh1ba)
+                    (bind ((nc2 i64) (nh2a i64) (nh2b i64)) (apply-ready rd2 c2 h2a h2b)
+                      (bind ((nc3 i64) (nh3a i64) (nh3b i64)) (apply-ready rd3 c3 h3a h3b)
+                        (commit-loop (fx+ k 1) n lim n1c n2a n3a nc1 nh1a nh1b nc2 nh2a nh2b nc3 nh3a nh3b)))))))))))))
+
+;; Flush final commitIndex to followers via one heartbeat round so all 3 nodes apply all n+1 entries.
+(def- flush-final ((lim rl/RaftLimits) (cr ClusterRun)) -> ClusterRun
+  (let* ((n1 (clusterrun-n1 cr))
+         (hb2 (rl/make-raftrpc 1 2
+                (rl/BodyAppendReq (rl/make-appendreq (rf/raftnode-current-term n1) 1
+                                                     (rf/raft-last-index n1) (rf/raft-last-term n1)
+                                                     (rf/raftnode-commit-index n1) 999999 nil))))
+         (hb3 (rl/make-raftrpc 1 3
+                (rl/BodyAppendReq (rl/make-appendreq (rf/raftnode-current-term n1) 1
+                                                     (rf/raft-last-index n1) (rf/raft-last-term n1)
+                                                     (rf/raftnode-commit-index n1) 999999 nil)))))
+    (bind ((n2a rf/RaftNode) (_ra2 (list rl/RaftRpc)) (rd2 (list rf/ReadyItem)) (_p2 (list rf/PersistAction)))
+      (rf/raft-step (clusterrun-n2 cr) (rf/InRpc (wire-rt hb2 lim)))
+      (bind ((n3a rf/RaftNode) (_ra3 (list rl/RaftRpc)) (rd3 (list rf/ReadyItem)) (_p3 (list rf/PersistAction)))
+        (rf/raft-step (clusterrun-n3 cr) (rf/InRpc (wire-rt hb3 lim)))
+        (bind ((nc2 i64) (nh2a i64) (nh2b i64)) (apply-ready rd2 (clusterrun-c2 cr) (clusterrun-h2a cr) (clusterrun-h2b cr))
+          (bind ((nc3 i64) (nh3a i64) (nh3b i64)) (apply-ready rd3 (clusterrun-c3 cr) (clusterrun-h3a cr) (clusterrun-h3b cr))
+            (make-clusterrun n1 n2a n3a (clusterrun-c1 cr) (clusterrun-h1a cr) (clusterrun-h1b cr)
+                             nc2 nh2a nh2b nc3 nh3a nh3b)))))))
+
+;; Serialize committed log entries [1..end] from lg into canonical bytes and compute SHA-256 hex digest.
+(def- hash-log-loop ((lg rl/RaftLog) (idx i64) (end i64) (sb !strbuf)) -> str
+  (if (fx> idx end)
+    (hex-loop (sha256 (strbuf-to-str sb)) 0 32 (strbuf-new 64))
+    (match (rl/raft-log-entry lg idx)
+      ((r/None) (error (cat "missing log entry " (str idx))))
+      ((r/Some e)
+       (let ((d (rl/logentry-data e)))
+         (hash-log-loop lg (fx+ idx 1) end
+           (strbuf-push-str!
+             (strbuf-push-u32!
+               (strbuf-push-byte!
+                 (strbuf-push-u64!
+                   (strbuf-push-u64! sb (rl/logentry-index e))
+                   (rl/logentry-term e))
+                 (kind-byte (rl/logentry-kind e)))
+               (len d))
+             d)))))))
+
+;; Execute one full 3-node Raft benchmark run committing n client entries and verify all 3 nodes match.
+(def- run-once ((n i64)) -> str
+  (let* ((lim (rl/raft-default-limits))
+         (cfg (rf/make-raftconfig 10 20 3 64 nil nil lim))
+         (b (boot-cluster cfg lim))
+         (m (commit-loop 1 n lim (clusterrun-n1 b) (clusterrun-n2 b) (clusterrun-n3 b)
+                         (clusterrun-c1 b) (clusterrun-h1a b) (clusterrun-h1b b)
+                         (clusterrun-c2 b) (clusterrun-h2a b) (clusterrun-h2b b)
+                         (clusterrun-c3 b) (clusterrun-h3a b) (clusterrun-h3b b)))
+         (f (flush-final lim m)))
+    (if (or (not (fx= (clusterrun-c1 f) (fx+ n 1)))
+            (not (fx= (clusterrun-c2 f) (fx+ n 1)))
+            (not (fx= (clusterrun-c3 f) (fx+ n 1)))
+            (not (fx= (clusterrun-h1a f) (clusterrun-h2a f)))
+            (not (fx= (clusterrun-h1a f) (clusterrun-h3a f)))
+            (not (fx= (clusterrun-h1b f) (clusterrun-h2b f)))
+            (not (fx= (clusterrun-h1b f) (clusterrun-h3b f))))
+      (error "commit state mismatch across cluster nodes")
+      (let ((sha (hash-log-loop (rf/raftnode-log (clusterrun-n1 f)) 1 (fx+ n 1) (strbuf-new (fx* (fx+ n 1) 40)))))
+        (cat "entries=" (str n) " committed=" (str (clusterrun-c1 f))
+             " term=" (str (rf/raftnode-current-term (clusterrun-n1 f)))
+             " h1=" (str (clusterrun-h1a f)) " h2=" (str (clusterrun-h1b f))
+             " log_sha256=" sha "\n")))))
+
+;; Repeat the benchmark kernel k times and return (values best-ns canonical-line).
+(def- rep-run ((n i64) (k i64) (best i64) (out str)) -> (values i64 str) !io
+  (if (fx<= k 0)
+    (values best out)
+    (let* ((t0 (sys-time-ns))
+           (line (run-once n))
+           (dt (fx- (sys-time-ns) t0)))
+      (rep-run n (fx- k 1) (if (fx< dt best) dt best) line))))
+
+;; Extract CLI arguments after "--" (when run via --call), falling back to (cdr (sys-argv)).
+(def- after-dashes ((xs (list str))) -> (list str)
+  (cond ((null xs) nil) ((equal (car xs) "--") (cdr xs)) (t (after-dashes (cdr xs)))))
+
+;; Entry point: runs the 3-node Raft 100k-entry benchmark kernel.
+(def xa-cli-main () -> i64 (!io !fs)
+  (let* ((args (let ((a (after-dashes (sys-argv)))) (if (null a) (cdr (sys-argv)) a)))
+         (_wl (if (pairp args) (car args) "commit100k"))
+         (n (if (fx>= (len args) 2) (int (nth 1 args)) 100000))
+         (reps (if (fx>= (len args) 3) (int (nth 2 args)) 3))
+         (verify (if (fx>= (len args) 4) (nth 3 args) "")))
+    (bind ((best i64) (line str))
+      (rep-run (if (and (fixnump n) (fx> n 0)) n 100000) (if (and (fixnump reps) (fx> reps 0)) reps 1) 1000000000000 "")
+      (if (fx> (len verify) 0)
+        (progn (write-file verify line) 0)
+        (progn (print (cat (sub line 0 (fx- (len line) 1)) " kernel_ns=" (str best))) 0)))))

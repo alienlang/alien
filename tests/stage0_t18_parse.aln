@@ -1,0 +1,175 @@
+;; Wave-T18A Stage-0 parse and rejection smoke test (docs/WAVE-T18-DESIGN.md Section 10.3):
+;; verifies Stage-0 parsing of Wave-T18A forms, reserved names (if-some, when-some, if-match, when-match)
+;; for functions and ->> steps, unreached dead branches, quoted false-positive freedom, macro interaction,
+;; and exact Stage-0 rejection when reached forms are evaluated.
+;; Run: stage0_vm tests/stage0_t18_parse.aln '(main)'
+;; Expected output: see tests/stage0_t18_parse.expected
+
+(type Req (record (:method str) (:path str) (:timeout :opt i64)))
+(type Circle (record (:kind 'circle) (:r f64)))
+(type Square (record (:kind 'square) (:side f64)))
+
+;; Read a request map through a Wave-T15/T18 record type annotation.
+(def req-path-len ((q Req)) -> i64
+  (len (get q ':path)))
+
+;; Verify an ordinary function named `record` remains callable in expression position.
+(def record (x)
+  (+ x 1))
+
+;; Macro that must never fire inside an unsupported Wave-T18 binding form.
+(defmacro t18-boom (x)
+  '(error "MACRO-RAN"))
+
+;; Macro expanding into an unsupported Wave-T18A binding form.
+(defmacro t18-emit-if-some (v)
+  (list 'if-some (list 'x v) 'x 0))
+
+;; Section 2.1 worked record-pattern route function (rejected when reached in Stage-0).
+(def route ((q Req)) -> i64
+  (match q
+    ((record (:method "GET") (:path p) (:timeout :opt tmo 5000)) (+ (len p) tmo))
+    ((record (:method m) (:path _) (:timeout :opt _)) (len m))))
+
+;; Section 2.1 worked closed-union record-pattern area function (rejected when reached).
+(def area ((s (or Circle Square))) -> f64
+  (match s
+    ((record (:kind 'circle) (:r r)) (f64* 3.0 (f64* r r)))
+    ((record (:kind 'square) (:side x)) (f64* x x))))
+
+;; Section 2.1 worked type-pattern and open-record describe function (rejected when reached).
+(def describe ((v (or i64 str (? Req)))) -> i64
+  (match v
+    (nil 0)
+    ((: n i64) n)
+    ((: s str) (len s))
+    ((record (:path p) &open) (len p))))
+
+;; Nested record pattern inside a cons pattern (rejected when reached).
+(def nested-rec (v)
+  (match v
+    ((cons (record (:a x) &open) _) x)))
+
+;; Nested type pattern inside a vec pattern (rejected when reached).
+(def nested-ty (v)
+  (match v
+    ((vec (: n i64) _) n)))
+
+;; Record pattern inside recv-match after a timeout arm (rejected when reached).
+(def recv-rec ()
+  (recv-match
+    ((:after 1) 0)
+    ((record (:k v)) v)))
+
+;; Type pattern nested inside an or pattern in recv-match (rejected when reached).
+(def recv-ty ()
+  (recv-match
+    ((:after 1) 0)
+    ((or (: n i64) (: n str)) n)))
+
+;; Single-pair and binding-list if-some forms (rejected when reached).
+(def opt-if-some (a b)
+  (if-some ((x a) ((y i64) (+ x b))) (list x y) 'none))
+
+;; Optional binding when-some form (rejected when reached).
+(def opt-when-some (a)
+  (when-some (x a) (+ x 1)))
+
+;; Pattern-binding if-match form (rejected when reached).
+(def opt-if-match (v)
+  (if-match (record (:a (: x i64)) &open) v (* x 2) -1))
+
+;; Pattern-binding when-match form (rejected when reached).
+(def opt-when-match (v)
+  (when-match (: n i64) v n))
+
+;; Verify unreached branches containing Wave-T18A forms do not raise and do not trigger macros.
+(def unreached-checks (v)
+  (list
+    (if nil (if-some (x v) x 0) 1)
+    (if nil (when-some (x v) x) 2)
+    (if nil (if-match (record (:a x)) v x -1) 3)
+    (if nil (when-match (: n i64) v n) 4)
+    (if nil (match v ((record (:a x)) x)) 5)
+    (if nil (match v ((: n i64) n)) 6)
+    (if nil (recv-match ((record (:a x)) x) ((:after 1) 0)) 7)
+    (if nil (if-some (t18-boom 1) t18-boom) 8)))
+
+;; Assert that invoking thunk raises the exact Stage-0 unsupported-form message for `label`.
+(def- expect-stage0-err (label thunk)
+  (let ((want (cat "Stage-0: " (cat label " is not supported (compiler modules may not use Wave-T18 forms)")))
+        (got (xa-try thunk)))
+    (if (and (equal (at got 0) 'err) (equal (at got 1) want))
+      label
+      (error "unexpected result for" label (format-sexp got)))))
+
+;; Assert that compiling and running `forms` in a pure sandbox fails with exact error `want`.
+(def- expect-sb-err (forms fn-name want)
+  (let ((got (xa-jit-sandbox forms fn-name '() "none" 67108864 100000)))
+    (if (and (equal (at got 0) 'err) (equal (at got 1) want))
+      'ok
+      (error "unexpected sandbox result" fn-name (format-sexp got) "want" want))))
+
+;; Verify all four reserved names are rejected for function definitions and ->> threading steps.
+(def- check-reserved-fns-and-thread ()
+  (list
+    (expect-sb-err '((def if-some (x) x)) "if-some" "Cannot define function with reserved name if-some")
+    (expect-sb-err '((defun when-some (x) x)) "when-some" "Cannot define function with reserved name when-some")
+    (expect-sb-err '((def- if-match (x) x)) "if-match" "Cannot define function with reserved name if-match")
+    (expect-sb-err '((defun-local when-match (x) x)) "when-match" "Cannot define function with reserved name when-match")
+    (expect-sb-err '((def (if-some a) ((x a)) x)) "if-some" "Cannot define function with reserved name if-some")
+    (expect-sb-err '((def f (x) (->> x if-some))) "f" "Invalid ->> step: if-some")
+    (expect-sb-err '((def f (x) (->> x (when-some (y 1) y)))) "f" "Invalid ->> step: (when-some (y 1) y)")
+    (expect-sb-err '((def f (x) (->> x if-match))) "f" "Invalid ->> step: if-match")
+    (expect-sb-err '((def f (x) (->> x (when-match _ 1)))) "f" "Invalid ->> step: (when-match _ 1)")
+    (expect-sb-err '((defmacro if-some (x) x) (def f () 1)) "f" "defmacro is not allowed inside xa-jit-sandbox")))
+
+;; Verify quoted Wave-T18A forms in data and match-pattern positions are not falsely flagged.
+(def- check-quoted-false-positives ()
+  (let ((q-pat (xa-try (lambda () (match 1 ('(record (:a x)) 1) ('(: n i64) 2) (#((record (:b y))) 3))))))
+    (list
+      (car '(if-some (x 1) x))
+      (car '(record (:a x)))
+      (car '(: n i64))
+      (equal q-pat #(err "Unbound symbol: match")))))
+
+;; Verify ordinary global/lexical functions named match or recv-match keep call precedence.
+(def- check-shadowed-match-calls ()
+  (let ((g1 (xa-jit-sandbox
+              '((def match (v cl) (list v cl))
+                (def record (x) (lambda () x))
+                (def main () (match 7 ((record 42)))))
+              "main" '() "none" 67108864 100000))
+        (g2 (xa-jit-sandbox
+              '((def recv-match (cl) cl)
+                (def record (x) (lambda () x))
+                (def : (a b) (lambda () (+ a b)))
+                (def main () (list (recv-match ((record 42))) (recv-match ((: 40 2))))))
+              "main" '() "none" 67108864 100000))
+        (loc (let ((match (lambda (v cl) (list v cl)))
+                   (recv-match (lambda (cl) cl))
+                   (record (lambda (x) (lambda () (+ x 1)))))
+               (list (match 7 ((record 41))) ((lambda () (recv-match ((record 41)))))))))
+    (list g1 g2 loc)))
+
+;; Run all Wave-T18A Stage-0 checks and return the deterministic verification summary.
+(def main ()
+  (list
+    (req-path-len (map ':method "GET" ':path "/ab"))
+    (record 41)
+    (unreached-checks (map ':a 1))
+    (expect-stage0-err "record pattern" (lambda () (route (map ':method "GET" ':path "/ab"))))
+    (expect-stage0-err "record pattern" (lambda () (area (map ':kind 'circle ':r 2.0))))
+    (expect-stage0-err "type pattern" (lambda () (describe 7)))
+    (expect-stage0-err "record pattern" (lambda () (nested-rec (cons (map ':a 1) nil))))
+    (expect-stage0-err "type pattern" (lambda () (nested-ty #(7 8))))
+    (expect-stage0-err "record pattern" (lambda () (recv-rec)))
+    (expect-stage0-err "type pattern" (lambda () (recv-ty)))
+    (expect-stage0-err "if-some" (lambda () (opt-if-some 1 2)))
+    (expect-stage0-err "when-some" (lambda () (opt-when-some 1)))
+    (expect-stage0-err "if-match" (lambda () (opt-if-match (map ':a 4))))
+    (expect-stage0-err "when-match" (lambda () (opt-when-match 7)))
+    (expect-stage0-err "if-some" (lambda () (t18-emit-if-some 9)))
+    (check-reserved-fns-and-thread)
+    (check-quoted-false-positives)
+    (check-shadowed-match-calls)))

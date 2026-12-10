@@ -1,0 +1,536 @@
+#!/usr/bin/env alien-run
+;;; tests/ml/m11_kimi_k2_1t_test.aln -- Wave 6: Kimi-K2 (1.03T, blockwise FP8, 384-expert MoE) serving certification.
+;;;
+;;; Single GPU (skips cleanly without a CUDA device or without $PYTHON3 + numpy for the reference):
+;;;   FP8      DS_FP8_TO_BF16 (bf16 and f32 outputs) of every finite E4M3 code (+-0, subnormals, signed arbitrary
+;;;            scales, a [300, 520] matrix over partial 128-blocks), KIMI_LOAD_WINDOW of an unaligned window and
+;;;            DS_FP8_TO_W4T + DS_W4_UNPACK_F32 == NumPy bit for bit (max_abs_err 0.0).
+;;;   ROUTER   KIMI_ROUTE on 64 x 384 logits + bias, Kimi-K2's geometry (n_group 1, top-8, normalized x 2.827) and a
+;;;            grouped one (8 groups, top-4 groups) == the NumPy noaux_tc reference: identical sets, weights within 1e-5.
+;;;   W4       KIMI_LOAD_MOE_FP8_W4 of a full expert and of an expert-TP slice == NumPy's quantization of the FP8 expert
+;;;            (st_quant_w4's rule on the f32 product) with max_abs_err 0.0.
+;;;   1-GPU    a tiny Kimi-K2-format FP8 checkpoint (tests/ml/m11_kimi_k2_ref.py make: 64 heads, 384 experts top-8,
+;;;            n_group 1, routed_scaling_factor 2.827, first_k_dense_replace 1, Kimi's YaRN): chunked prefill + 8 greedy
+;;;            decode steps, CUDA Graph == eager bit for bit; the recorded routing and logits pass the float64
+;;;            reference (near-tie rule and mad <= 6e-2 of the DeepSeek certification). Same for a 2-layer dense fixture.
+;;;   HOSTILE  malformed KIMI_ / DS_FP8_ RPCs (arity, E > 512, unaligned or out-of-range windows, wrong dtypes, aliased
+;;;            outputs, stale handles, non-FP8 experts, non-finite FP8 weights, loaders inside a capture) are rejected
+;;;            and the session stays healthy with zero leaks.
+;;; Eight GPUs (skipped below 8):
+;;;   TP8      TP = 8 MLA (8 heads per rank) + expert-TP 8 (all 384 experts per rank, KIMI_ verbs): assembled
+;;;            vocab-parallel trace passes the reference, CUDA Graph == eager on 8 ranks, 8-rank bit-exact consensus,
+;;;            and the same greedy tokens as the single GPU with logits within 5e-2 (bf16 partial-sum floor).
+;;;   EP2xTP4  2 expert groups (192 local experts, Q3 verbs after Q3_EP_LOCALIZE) passes the reference.
+;;;   DENSE    dense fixture TP = 8 vs 1 GPU: same tokens, logits within 5e-2.
+;;;   every rank ends with zero live handles, blobs and graphs.
+;;; Optional live checkpoint: --ckpt-dir DIR (Kimi-K2-Instruct FP8, TP = 8): rank 0 checks a real FP8 window
+;;; (KIMI_LOAD_WINDOW) and a real expert's W4 quantization against NumPy exactly, then every rank loads the full model
+;;; and the greedy answer to "What is the capital of France?" (the checkpoint's chat template, bench/ml/w6/w6_tok.py
+;; --family kimi) contains " Paris" (17374) or "Paris" (113476).
+;;;   build/alien -O1 --lib-dir lib --file tests/ml/m11_kimi_k2_1t_test.aln --out-elf /tmp/m11_kimi
+;;;   PYTHON3=/path/to/python-with-numpy /tmp/m11_kimi --call main -- [--ckpt-dir DIR]
+;;; Prints M11_KIMI_K2_1T_PASSED (or M11_KIMI_K2_1T_SKIPPED without a CUDA device).
+
+(import str :as s)
+(import sh :as sh)
+(import sjson :as sj)
+(import ml.runtime :as rt)
+(import ml.dist_4gpu :as d4)
+(import ml.safetensors :as st)
+(import ml.cuda_graph :as cg)
+(import ml.cuda_quant_w4_turbo :as w4t)
+(import ml.llama3_serve :as l3)
+(import ml.deepseek_r1_tp8 :as ds)
+(import ml.kimi_k2_1t_tp8 :as km)
+
+;; ---------------------------------------------------------------------------
+;; Helpers
+;; ---------------------------------------------------------------------------
+
+;; Unwraps an (ok . v) reply or raises with its label.
+(def- must ((label str) (r (pair sym any))) -> any
+  (if (eq (car r) 'ok) (cdr r) (error (cat label " failed: " (str (cdr r))))))
+
+;; Stops the test at the first violated invariant.
+(def- check ((label str) (passed bool)) -> bool
+  (if passed t (error (cat "FAILED: " label))))
+
+;; Value after `key`, or `fallback`.
+(def- opt ((args (list str)) (key str) (fallback str)) -> str
+  (cond ((null args) fallback)
+        ((equal (car args) key) (if (null (cdr args)) (error (cat "missing value for " key)) (car (cdr args))))
+        (t (opt (cdr args) key fallback))))
+
+;; Strict integer in [lo, hi].
+(def- req-int ((label str) (v str) (lo i64) (hi i64)) -> i64
+  (let ((n (s/parse-int-strict v)))
+    (if (and (not (null n)) (fx<= lo n) (fx<= n hi)) n (error (cat "invalid " label " " v)))))
+
+;; Space-joined decimal strings of xs.
+(def- ints ((xs (list i64))) -> str
+  (string-join (int-strs xs nil) " "))
+
+;; Decimal strings of xs.
+(def- int-strs ((xs (list i64)) (acc (list str))) -> (list str)
+  (if (null xs) (reverse acc) (int-strs (cdr xs) (cons (str (car xs)) acc))))
+
+;; Lanes [0, n) of v as decimals.
+(def- f32-strs ((v f32-vec) (i i64) (acc (list str))) -> (list str)
+  (if (fx< i 0) acc (f32-strs v (fx- i 1) (cons (str (f32-vec-ref v i)) acc))))
+
+;; True when x is an element of xs.
+(def- member-p ((x i64) (xs (list i64))) -> bool
+  (cond ((null xs) nil) ((fx= x (car xs)) t) (t (member-p x (cdr xs)))))
+
+;; Milliseconds since t0.
+(def- ms-since ((t0 i64)) -> i64 !io
+  (fx/ (fx- (sys-time-ns) t0) 1000000))
+
+;; Writes `text` to dir/name (0600).
+(def- emit ((dir str) (name str) (text str)) -> bool (!fs !try)
+  (check (cat "write " name) (sh/write-atomic (sh/path-join dir name) text 384)))
+
+;; Zero live handles, blobs and graphs.
+(def- check-no-leaks ((sess rt/RtSession) (what str)) -> bool (!io !net !try)
+  (let ((info (must "info" (rt/rt-info sess))))
+    (check (cat what ": runtime leaked handles, blobs or graphs (" (get-or info "active_handles" "?") "/"
+                (get-or info "active_blobs" "?") "/" (get-or info "live_graphs" "?") ")")
+           (and (equal (get-or info "active_handles" "") "0") (equal (get-or info "active_blobs" "") "0")
+                (equal (get-or info "live_graphs" "") "0")))))
+
+;; Elements i..n-1 of a decoded JSON vector as integers.
+(def- vec-ints ((v any) (i i64) (n i64) (acc (list i64))) -> (list i64)
+  (if (fx>= i n) (reverse acc) (vec-ints v (fx+ i 1) n (cons (at v i) acc))))
+
+;; The synthetic prompt (prompt.json of the fixture).
+(def- fixture-prompt ((dir str)) -> (list i64) (!fs-ro !try)
+  (let* ((dec (must "prompt.json" (sj/decode (read-file (sh/path-join dir "prompt.json")))))
+         (pv (sj/jget-vec dec "prompt_ids" (vec))))
+    (vec-ints pv 0 (len pv) nil)))
+
+;; The reference interpreter ($PYTHON3, default /usr/bin/python3) when it has numpy, else "".
+(def- ref-python () -> str (!io !exec !try)
+  (let* ((py (sh/getenv-or "PYTHON3" "/usr/bin/python3"))
+         (probe (sh/exec-cmd (list py "-c" "import numpy") "")))
+    (if (fx= (at probe 0) 0) py "")))
+
+;; Runs a reference subcommand and requires its PASS / success line.
+(def- ref! ((py str) (args (list str)) (label str) (needle str)) -> str (!io !exec !try)
+  (let ((r (sh/exec-cmd (append (list py "-I" "tests/ml/m11_kimi_k2_ref.py") args) "")))
+    (check (cat label ":\n" (at r 1) (at r 2)) (and (fx= (at r 0) 0) (s/contains (at r 1) needle)))
+    (s/trim (at r 1))))
+
+;; Opens a checkpoint directory (index or single file).
+(def- open-ckpt! ((sess rt/RtSession) (dir str)) -> i64 (!io !fs-ro !net !try)
+  (let ((idx (sh/path-join dir "model.safetensors.index.json")))
+    (car (must "open checkpoint" (if (sh/file-p idx) (st/st-open-index! sess idx)
+                                     (st/st-open! sess (sh/path-join dir "model.safetensors")))))))
+
+;; ---------------------------------------------------------------------------
+;; Single-GPU sections
+;; ---------------------------------------------------------------------------
+
+;; DS_FP8_TO_BF16 / DS_FP8_TO_W4T / KIMI_LOAD_WINDOW on the FP8 fixture vs NumPy (bit for bit).
+(def- fp8-section! ((sess rt/RtSession) (py str) (dir str)) -> bool (!io !fs !fs-ro !net !exec !try)
+  (let* ((inp (sh/path-join dir "fp8_in.safetensors")) (got (sh/path-join dir "fp8_got.safetensors"))
+         (_m (ref! py (list "fp8-make" inp) "FP8 fixture" "FP8_MADE"))
+         (fid (car (must "open FP8 fixture" (st/st-open! sess inp))))
+         (w (must "w codes" (st/st-load! sess fid "w.weight" "raw")))
+         (ws (must "w scales" (st/st-load! sess fid "w.weight_scale_inv" "f32")))
+         (q (must "q codes" (st/st-load! sess fid "q.weight" "raw")))
+         (qs (must "q scales" (st/st-load! sess fid "q.weight_scale_inv" "f32")))
+         (deq (l3/l3-alloc! sess "bf16" 156000)) (deqf (l3/l3-alloc! sess "f32" 156000))
+         (qp (l3/l3-alloc! sess "u32" (w4t/w4t-packed-numel 256 384))) (qsc (l3/l3-alloc! sess "f32" 768))
+         (w4 (l3/l3-alloc! sess "f32" 98304)) (win (l3/l3-alloc! sess "bf16" 39000)))
+    (l3/l3-call! sess (cat "DS_FP8_TO_BF16 " (ints (list w ws deq 300 520))))
+    (l3/l3-call! sess (cat "DS_FP8_TO_BF16 " (ints (list w ws deqf 300 520))))
+    (l3/l3-call! sess (cat "DS_FP8_TO_W4T " (ints (list q qs qp qsc 256 384))))
+    (l3/l3-call! sess (cat "DS_W4_UNPACK_F32 " (ints (list qp qsc w4 256 384))))
+    (l3/l3-call! sess (cat "KIMI_LOAD_WINDOW " (str fid) " w.weight@37:150:132:260 " (str win) " 0"))
+    (must "save FP8 outputs" (st/st-save! sess got (list (list "deq" (list 300 520) deq) (list "deqf" (list 300 520) deqf)
+                                                       (list "w4" (list 256 384) w4) (list "win" (list 150 260) win))))
+    (st/st-close! sess fid)
+    (l3/l3-free-all! sess (list w ws q qs deq deqf qp qsc w4 win))
+    (print (cat "[PASS] " (ref! py (list "fp8-check" inp got "--window" "37:150:132:260") "FP8 vs NumPy" "FP8 PASS")))
+    t))
+
+;; KIMI_ROUTE vs the NumPy noaux_tc reference (Kimi-K2 geometry and a grouped one).
+(def- router-section! ((sess rt/RtSession) (py str) (dir str)) -> bool (!io !fs !fs-ro !net !exec !try)
+  (let* ((inp (sh/path-join dir "router_in.safetensors"))
+         (_m (ref! py (list "router-make" inp) "router fixture" "ROUTER_MADE"))
+         (fid (car (must "open router fixture" (st/st-open! sess inp))))
+         (lg (must "logits" (st/st-load! sess fid "logits" "f32")))
+         (bias (must "bias" (st/st-load! sess fid "bias" "f32")))
+         (ids (l3/l3-alloc! sess "i32" 512)) (wts (l3/l3-alloc! sess "f32" 512)))
+    (st/st-close! sess fid)
+    (router-case! sess py dir inp lg bias ids wts 1 1)
+    (router-case! sess py dir inp lg bias ids wts 8 4)
+    (l3/l3-free-all! sess (list lg bias ids wts))
+    t))
+
+;; One KIMI_ROUTE geometry (ngroup, topk_group) against the reference.
+(def- router-case! ((sess rt/RtSession) (py str) (dir str) (inp str) (lg i64) (bias i64) (ids i64) (wts i64) (ng i64)
+                    (tg i64)) -> bool (!io !fs !fs-ro !net !exec !try)
+  (let ((got (sh/path-join dir (cat "router_got_" (str ng) ".safetensors"))))
+    (l3/l3-call! sess (cat "KIMI_ROUTE " (ints (list lg bias ids wts 64 384 ng tg 8 1)) " 2.827"))
+    (must "save router output" (st/st-save! sess got (list (list "ids" (list 64 8) ids) (list "wts" (list 64 8) wts))))
+    (print (cat "[PASS] " (ref! py (list "router-check" inp got (str ng) (str tg)) "KIMI_ROUTE vs NumPy noaux_tc"
+                                "top8_agree=True")))
+    t))
+
+;; KIMI_LOAD_MOE_FP8_W4 + DS_W4_UNPACK_F32 of expert e (slice [i0, i0 + n) of ifull, hidden d) of layer l vs NumPy.
+(def- unpack-check! ((sess rt/RtSession) (py str) (ckpt str) (l i64) (e i64) (i0 i64) (n i64) (ifull i64) (d i64)
+                     (out str)) -> str (!io !fs !fs-ro !net !exec !try)
+  (let* ((fid (open-ckpt! sess ckpt))
+         (gup (l3/l3-alloc! sess "u32" (w4t/w4t-packed-numel (fx* 2 n) d)))
+         (gus (l3/l3-alloc! sess "f32" (fx* (fx* 2 n) (fx/ d 128))))
+         (dnp (l3/l3-alloc! sess "u32" (w4t/w4t-packed-numel d n)))
+         (dns (l3/l3-alloc! sess "f32" (fx* d (fx/ n 128))))
+         (gu (l3/l3-alloc! sess "f32" (fx* (fx* 2 n) d))) (dn (l3/l3-alloc! sess "f32" (fx* d n))))
+    (l3/l3-call! sess (cat "KIMI_LOAD_MOE_FP8_W4 " (ints (list fid l 1 e n i0 ifull d gup gus dnp dns))))
+    (l3/l3-call! sess (cat "DS_W4_UNPACK_F32 " (ints (list gup gus gu (fx* 2 n) d))))
+    (l3/l3-call! sess (cat "DS_W4_UNPACK_F32 " (ints (list dnp dns dn d n))))
+    (must "save unpack" (st/st-save! sess out (list (list "gu" (list (fx* 2 n) d) gu) (list "dn" (list d n) dn))))
+    (st/st-close! sess fid)
+    (l3/l3-free-all! sess (list gup gus dnp dns gu dn))
+    (ref! py (list "w4-check" ckpt (str l) (str e) (str i0) (str n) out) "FP8 -> W4T vs NumPy" "max_abs_err=0.0")))
+
+;; KIMI_LOAD_WINDOW (bf16) of rows [r0, r0 + nr) x [c0, c0 + nc) of checkpoint tensor name vs NumPy.
+(def- window-check! ((sess rt/RtSession) (py str) (ckpt str) (name str) (w (list i64)) (out str)) -> str
+  (!io !fs !fs-ro !net !exec !try)
+  (let* ((fid (open-ckpt! sess ckpt)) (nr (nth 1 w)) (nc (nth 3 w)) (spec (string-join (int-strs w nil) ":"))
+         (dst (l3/l3-alloc! sess "bf16" (fx* nr nc))))
+    (l3/l3-call! sess (cat "KIMI_LOAD_WINDOW " (str fid) " " (st/st-pct-encode name) "@" spec " " (str dst) " 0"))
+    (must "save window" (st/st-save! sess out (list (list "win" (list nr nc) dst))))
+    (st/st-close! sess fid)
+    (l3/l3-free-all! sess (list dst))
+    (ref! py (list "win-check" ckpt name spec out) "FP8 window vs NumPy" "mismatched_bits=0")))
+
+;; "ROUTE pos layer e0 .. ek-1" lines for rows [0, rows) of an i32 [layers, rows, k] routing record (positions p0 ..).
+(def- route-lines ((v i32-vec) (layers i64) (rows i64) (k i64) (p0 i64) (l i64) (r i64) (acc (list str))) -> (list str)
+  (cond ((fx>= l layers) acc)
+        ((fx>= r rows) (route-lines v layers rows k p0 (fx+ l 1) 0 acc))
+        (t (route-lines v layers rows k p0 l (fx+ r 1)
+                        (cons (cat "ROUTE " (str (fx+ p0 r)) " " (str l) " "
+                                   (ints (route-ids v (fx* (fx+ (fx* l rows) r) k) k nil)))
+                              acc)))))
+
+;; k consecutive record entries from index i.
+(def- route-ids ((v i32-vec) (i i64) (k i64) (acc (list i64))) -> (list i64)
+  (if (fx<= k 0) (reverse acc) (route-ids v (fx+ i 1) (fx- k 1) (cons (i32-vec-ref v i) acc))))
+
+;; One greedy trace: prefill logits of the prompt (step 0) then `steps` decode steps ("STEP k tok logits..." with this
+;; rank's vocab slice), then "ROUTE pos layer ids..." for every prompt and decoded position.
+(def- trace! ((sess rt/RtSession) (e ds/DsEngine) (md ds/DsModel) (prompt (list i64)) (steps i64) (chunk i64) (vl i64))
+  -> (list str) (!io !fs !fs-ro !net !try)
+  (let* ((c (ds/dsmodel-cfg md)) (k (ds/dsconfig-top-k c)) (sl (length prompt))
+         (nmoe (fx- (ds/dsconfig-n-layers c) (ds/dsconfig-first-dense c)))
+         (rec (if (fx> nmoe 0) (l3/l3-alloc! sess "i32" (fx* nmoe (fx* sl k))) 0))
+         (lh (ds/ds-prefill-logits! sess e prompt chunk rec))
+         (l0 (must "download prefill logits" (rt/rt-download-f32 sess lh)))
+         (r0 (if (fx> nmoe 0) (must "download prefill routing" (rt/rt-download-i32 sess rec)) (i32-vec-make 1 0)))
+         (_f (l3/l3-free-all! sess (if (fx> nmoe 0) (list lh rec) (list lh))))
+         (first (ds/ds-start! sess e prompt (fx+ steps 2) chunk))
+         (st (trace-steps sess e 1 steps vl nmoe k sl
+                          (list (cat "STEP 0 " (str first) " " (string-join (f32-strs l0 (fx- vl 1) nil) " "))) nil)))
+    (append (car st) (route-lines r0 nmoe sl k 0 0 0 (cdr st)))))
+
+;; Decode steps k..steps of trace!: (step lines . route lines); step k's input token sits at position sl + k - 1.
+(def- trace-steps ((sess rt/RtSession) (e ds/DsEngine) (k i64) (steps i64) (vl i64) (nmoe i64) (tk i64) (sl i64)
+                   (acc (list str)) (racc (list str))) -> (pair (list str) (list str))
+  (!io !fs-ro !net !try)
+  (if (fx> k steps)
+    (cons (reverse acc) racc)
+    (let* ((tok (car (ds/ds-decode-step! sess e 1)))
+           (lg (must "download logits" (rt/rt-download-f32 sess (ds/dsengine-logits e))))
+           (rv (if (fx> nmoe 0) (must "download routing" (rt/rt-download-i32 sess (ds/ds-engine-route-rec e)))
+                   (i32-vec-make 1 0))))
+      (trace-steps sess e (fx+ k 1) steps vl nmoe tk sl
+                   (cons (cat "STEP " (str k) " " (str tok) " " (string-join (f32-strs lg (fx- vl 1) nil) " ")) acc)
+                   (route-lines rv nmoe 1 tk (fx+ sl (fx- k 1)) 0 0 racc)))))
+
+;; Tokens of the STEP lines (field 2).
+(def- trace-tokens ((lines (list str)) (acc (list str))) -> (list str)
+  (cond ((null lines) (reverse acc))
+        ((s/starts-with (car lines) "STEP ") (trace-tokens (cdr lines) (cons (nth 2 (s/split-char (car lines) 32)) acc)))
+        (t (trace-tokens (cdr lines) acc))))
+
+;; Loads the fixture on one rank of world and runs the graph trace into dir/<name>.trace and, unless eager is "", an
+;; eager-engine trace into dir/<eager>.trace (bit-identical on one GPU; on several ranks the eager all-reduces take
+;; another reduction path, so the coordinator compares those within tolerance).
+(def- fixture-trace! ((sess rt/RtSession) (fx str) (rank i64) (world i64) (pg i64) (etp i64) (dir str) (name str)
+                      (eager str)) -> bool (!io !fs !fs-ro !net !try)
+  (let* ((md (must "load fixture" (km/kimi-load-dir! sess fx rank world pg etp)))
+         (vl (ds/dsshard-vl (ds/dsmodel-shard md))) (prompt (fixture-prompt fx))
+         (e (must "graph engine" (ds/ds-engine-new-ex! sess md 1 64 t t)))
+         (g (trace! sess e md prompt 8 16 vl)))
+    (ds/ds-engine-free! sess e)
+    (emit dir (cat name ".trace") (string-join g "\n"))
+    (emit dir (cat name ".tok") (string-join (trace-tokens g nil) " "))
+    (if (equal eager "")
+      nil
+      (let* ((e2 (must "eager engine" (ds/ds-engine-new-ex! sess md 1 64 nil t)))
+             (g2 (trace! sess e2 md prompt 8 16 vl)))
+        (ds/ds-engine-free! sess e2)
+        (emit dir (cat eager ".trace") (string-join g2 "\n"))
+        (emit dir (cat eager ".tok") (string-join (trace-tokens g2 nil) " "))
+        (if (fx= world 1) (check (cat name ": CUDA Graph trace == eager trace bit for bit") (equal g g2)) nil)))
+    (ds/ds-model-free! sess md)
+    (check-no-leaks sess name)))
+
+;; Requires that cmd is rejected with an error reply.
+(def- reject! ((sess rt/RtSession) (label str) (cmd str)) -> bool (!io !net !try)
+  (let ((r (l3/l3-x! sess cmd)))
+    (check (cat "hostile RPC accepted (" label "): " cmd) (eq (car r) 'err))))
+
+;; Malformed / hostile KIMI_ and DS_FP8_ RPCs on live slots: every one must be rejected, the daemon must keep serving.
+(def- hostile-section! ((sess rt/RtSession) (dir str) (fx str)) -> bool (!io !fs !fs-ro !net !exec !try)
+  (let* ((fid (open-ckpt! sess fx))
+         (u8 (l3/l3-alloc! sess "u8" 4096)) (sc (l3/l3-alloc! sess "f32" 16)) (bf (l3/l3-alloc! sess "bf16" 4096))
+         (f32 (l3/l3-alloc! sess "f32" 4096)) (i32 (l3/l3-alloc! sess "i32" 64)) (u32 (l3/l3-alloc! sess "u32" 4096))
+         (wq "model.layers.0.self_attn.q_a_proj.weight"))
+    (reject! sess "arity" (cat "DS_FP8_TO_BF16 " (ints (list u8 sc bf 64))))
+    (reject! sess "K % 4" (cat "DS_FP8_TO_BF16 " (ints (list u8 sc bf 2 6))))
+    (reject! sess "src too small" (cat "DS_FP8_TO_BF16 " (ints (list u8 sc bf 64 128))))
+    (reject! sess "out aliases src" (cat "DS_FP8_TO_BF16 " (ints (list u8 sc u8 16 64))))
+    (reject! sess "wrong src dtype" (cat "DS_FP8_TO_BF16 " (ints (list bf sc f32 16 64))))
+    (reject! sess "stale handle" (cat "DS_FP8_TO_BF16 " (ints (list 999999 sc bf 16 64))))
+    (reject! sess "N % 16" (cat "DS_FP8_TO_W4T " (ints (list u8 sc u32 f32 8 128))))
+    (reject! sess "overflow" (cat "DS_FP8_TO_W4T " (ints (list u8 sc u32 f32 16777216 1048576))))
+    (reject! sess "E > 512" (cat "KIMI_ROUTE " (ints (list f32 sc i32 f32 1 1024 1 1 8 1)) " 2.827"))
+    (reject! sess "route aliases" (cat "KIMI_ROUTE " (ints (list f32 sc i32 i32 1 384 1 1 8 1)) " 2.827"))
+    (reject! sess "rscale <= 0" (cat "KIMI_ROUTE " (ints (list f32 sc i32 f32 1 384 1 1 8 1)) " -1"))
+    (reject! sess "gemv E > 512" (cat "KIMI_ROUTER_GEMV " (ints (list bf bf f32 1 600 8))))
+    (reject! sess "gu E > 512" (cat "KIMI_MOE_GU_W4 " (ints (list bf u32 f32 i32 bf 1 8 128 513 8))))
+    (reject! sess "down one group buffer" (cat "KIMI_MOE_W4_DOWN_ACC " (ints (list bf u32 f32 i32 f32 u32 0 0 bf 4 16 128 2 8))))
+    (reject! sess "window c0 % 4" (cat "KIMI_LOAD_WINDOW " (str fid) " " wq "@0:4:2:8 " (ints (list bf 0))))
+    (reject! sess "window outside" (cat "KIMI_LOAD_WINDOW " (str fid) " " wq "@250:16:0:128 " (ints (list bf 0))))
+    (reject! sess "window too big for slot" (cat "KIMI_LOAD_WINDOW " (str fid) " " wq "@0:64:0:256 " (ints (list bf 0))))
+    (reject! sess "window into u32" (cat "KIMI_LOAD_WINDOW " (str fid) " " wq "@0:4:0:64 " (ints (list u32 0))))
+    (reject! sess "unknown tensor" (cat "KIMI_LOAD_WINDOW " (str fid) " model.nope.weight " (ints (list bf 0))))
+    (reject! sess "experts E > 512" (cat "KIMI_LOAD_MOE_FP8_W4 " (ints (list fid 1 513 0 128 0 1024 256 u32 f32 u32 f32))))
+    (reject! sess "experts slice outside" (cat "KIMI_LOAD_MOE_FP8_W4 " (ints (list fid 1 1 0 256 896 1024 256 u32 f32 u32 f32))))
+    (reject! sess "experts buffers small" (cat "KIMI_LOAD_MOE_FP8_W4 " (ints (list fid 1 1 0 1024 0 1024 256 u32 f32 u32 f32))))
+    (reject! sess "experts not FP8" (cat "KIMI_LOAD_MOE_FP8_W4 " (ints (list fid 0 1 0 128 0 1024 256 u32 f32 u32 f32))))
+    (reject! sess "unknown KIMI verb" "KIMI_NOPE 1 2")
+    (hostile-capture! sess fid wq bf)
+    (st/st-close! sess fid)
+    (l3/l3-free-all! sess (list u8 sc bf f32 i32 u32))
+    (hostile-nan! sess dir)
+    (check-no-leaks sess "hostile RPCs")
+    (print "[PASS] hostile KIMI_ / DS_FP8_ RPCs rejected (arity, bounds, dtypes, aliasing, stale handles, E > 512, capture, NaN); 0 leaks")
+    t))
+
+;; Loaders inside a CUDA Graph capture are rejected (and the capture still ends cleanly).
+(def- hostile-capture! ((sess rt/RtSession) (fid i64) (wq str) (bf i64)) -> bool (!io !net !try)
+  (must "graph begin" (cg/cg-begin! sess))
+  (let ((r (l3/l3-x! sess (cat "KIMI_LOAD_WINDOW " (str fid) " " wq "@0:4:0:256 " (str bf) " 0"))))
+    (let ((g (cg/cg-end! sess)))
+      (if (eq (car g) 'ok) (cg/cg-free! sess (cdr g)) nil))
+    (check "loader inside a capture rejected" (eq (car r) 'err))))
+
+;; Non-finite FP8 weights (the fixture's all-0x7f "nan" tensor) make DS_FP8_TO_W4T fail.
+(def- hostile-nan! ((sess rt/RtSession) (dir str)) -> bool (!io !fs !fs-ro !net !try)
+  (let* ((fid (car (must "open FP8 fixture" (st/st-open! sess (sh/path-join dir "fp8_in.safetensors")))))
+         (src (must "nan codes" (st/st-load! sess fid "nan.weight" "raw")))
+         (sc (must "nan scale" (st/st-load! sess fid "nan.weight_scale_inv" "f32")))
+         (p (l3/l3-alloc! sess "u32" (w4t/w4t-packed-numel 16 128))) (q (l3/l3-alloc! sess "f32" 16))
+         (r (l3/l3-x! sess (cat "DS_FP8_TO_W4T " (ints (list src sc p q 16 128))))))
+    (st/st-close! sess fid)
+    (l3/l3-free-all! sess (list src sc p q))
+    (check "NaN FP8 weights rejected by DS_FP8_TO_W4T" (eq (car r) 'err))))
+
+;; The single-GPU sections on device 0.
+(def- single-gpu! ((runtime str) (py str) (dir str) (fx str)) -> bool (!io !fs !fs-ro !net !exec !try)
+  (let ((sess (must "start CUDA device 0" (rt/rt-start-device runtime "cuda" 0))))
+    (l3/l3-call! sess "KIMI_PREPARE")
+    (fp8-section! sess py dir)
+    (router-section! sess py dir)
+    (print (cat "[PASS] " (unpack-check! sess py fx 1 5 0 1024 1024 256 (sh/path-join dir "u_full.safetensors"))))
+    (print (cat "[PASS] " (unpack-check! sess py fx 2 300 384 128 1024 256 (sh/path-join dir "u_slice.safetensors"))))
+    (print (cat "[PASS] " (window-check! sess py fx "model.layers.1.self_attn.kv_a_proj_with_mqa.weight"
+                                         (list 3 573 4 244) (sh/path-join dir "w_fx.safetensors"))))
+    (hostile-section! sess dir fx)
+    (fixture-trace! sess fx 0 1 0 0 dir "km1" "km1e")
+    (fixture-trace! sess (cat fx "-dense") 0 1 0 0 dir "dn1" "dn1e")
+    (print "[PASS] 1-GPU fixtures (MoE 384 experts, dense): CUDA Graph decode == eager bit for bit (prefill + 8 steps)")
+    (print (cat "[PASS] 1-GPU vs float64 reference: "
+                (ref! py (list "check" fx (sh/path-join dir "km1.trace") "--tol" "0.06") "1-GPU vs reference" "KIMI_REF PASS")))
+    (print (cat "[PASS] 1-GPU dense vs float64 reference: "
+                (ref! py (list "check" (cat fx "-dense") (sh/path-join dir "dn1.trace") "--tol" "0.06")
+                      "1-GPU dense vs reference" "KIMI_REF PASS")))
+    (check-no-leaks sess "single GPU")
+    (check "daemon shutdown" (fx= (must "stop" (rt/rt-stop sess)) 0))
+    t))
+
+;; ---------------------------------------------------------------------------
+;; Eight-rank sections
+;; ---------------------------------------------------------------------------
+
+;; Live checkpoint: rank 0's real-shard FP8 window and W4 checks, then the greedy "Paris" answer on every rank.
+(def- live! ((sess rt/RtSession) (pg i64) (rank i64) (dir str) (ckpt str) (py str)) -> bool
+  (!io !fs !fs-ro !net !exec !try)
+  (if (and (fx= rank 0) (not (equal py "")))
+    (progn
+      (print (cat "[PASS] real FP8 window: " (window-check! sess py ckpt "model.layers.7.self_attn.kv_b_proj.weight"
+                                                            (list 1000 2000 0 512) (sh/path-join dir "w_real.safetensors"))))
+      (print (cat "[PASS] real FP8 expert -> W4T: " (unpack-check! sess py ckpt 3 0 256 256 2048 7168
+                                                                   (sh/path-join dir "u_real.safetensors")))))
+    nil)
+  (let* ((t0 (sys-time-ns))
+         (md (must "load Kimi-K2" (km/kimi-load-dir! sess ckpt rank 8 pg 0)))
+         (load-ms (ms-since t0))
+         (e (must "Kimi engine" (ds/ds-engine-new! sess md 1 256 t)))
+         (pr (list 163594 14062 163601 3900 554 24980 72 11 519 22572 26626 5232 673 30218 10065 22572 13 163586 163587
+                   2482 163601 5376 387 276 10484 318 15383 30 163586 163588 69702 163601))
+         (r (must "Kimi generate" (ds/ds-generate! sess e pr 32 (list 163586 163585) 512)))
+         (ids (car r)))
+    (ds/ds-engine-free! sess e)
+    (ds/ds-model-free! sess md)
+    (emit dir (cat "live-" (str rank) ".txt") (ints ids))
+    (if (fx= rank 0) (print (cat "[INFO] live Kimi-K2 TP=8: load " (str load-ms) " ms, ids " (ints ids))) nil)
+    (check-no-leaks sess "live Kimi-K2")))
+
+;; One rank: daemon, the 8-rank group (pg 0), fixture TP8 / EP2xTP4 / dense traces, optional live checkpoint, teardown.
+(def- rank-main ((args (list str)) (rank i64) (port i64) (dir str)) -> i64 (!io !fs !fs-ro !net !exec !try)
+  (let* ((sess (must "start CUDA rank" (rt/rt-start-device (let ((c0 (opt args "--runtime" "")))
+             (if (fx> (len c0) 0) c0
+               (let ((ev (sh/getenv "ALIEN_ML_RT")))
+                 (if (and (stringp ev) (fx> (len ev) 0)) ev
+                   (let ((xb (rt/rt-build-daemon "." nil)))
+                     (if (eq (car xb) (quote ok)) (cdr xb) "")))))) "cuda" rank)))
+         (_shm (must "SHM ring" (rt/rt-enable-fast-ipc! sess)))
+         (pg (must "NCCL group" (rt/rt-dist-init sess 0 rank 8 "nccl" "127.0.0.1" port (cat "m11km_" (str port)) 600000)))
+         (_os (must "oneshot" (d4/rt-dist-oneshot! sess pg 1048576 "")))
+         (_ge (must "graph enable" (d4/rt-dist-graph-enable! sess pg t)))
+         (_ng (must "negotiate" (rt/rt-dist-barrier sess pg 1)))
+         (fx (opt args "--fixture" "")) (ck (opt args "--ckpt-dir" "")))
+    (fixture-trace! sess fx rank 8 pg 0 dir (cat "km8-" (str rank)) (cat "km8e-" (str rank)))
+    (fixture-trace! sess fx rank 8 pg 4 dir (cat "ep8-" (str rank)) "")
+    (fixture-trace! sess (cat fx "-dense") rank 8 pg 0 dir (cat "dn8-" (str rank)) "")
+    (if (equal ck "") nil (live! sess pg rank dir ck (opt args "--py" "")))
+    (must "destroy" (rt/rt-dist-destroy sess pg))
+    (check-no-leaks sess "teardown")
+    (check "daemon shutdown" (fx= (must "stop" (rt/rt-stop sess)) 0))
+    (print (cat "RANK " (str rank) " M11_KIMI_RANK_PASS handles=0 blobs=0 graphs=0"))
+    0))
+
+;; Spawns the 8 ranks.
+(def- spawn! ((args (list str)) (port i64) (dir str) (rank i64) (out (list i64))) -> (list i64) (!io !exec)
+  (if (fx= rank 8)
+    (reverse out)
+    (spawn! args port dir (fx+ rank 1)
+            (cons (proc-spawn (append (list (car (sys-argv)) "--call" "main" "--" "--rank" (str rank) "--port" (str port)
+                                            "--dir" dir) args)) out))))
+
+;; Relays a worker's output and returns its exit status.
+(def- relay! ((p i64)) -> i64 (!io !exec)
+  (let ((line (proc-read-line p)))
+    (if (null line) (proc-wait p) (progn (print line) (relay! p)))))
+
+;; Waits for every worker; t iff all exited 0.
+(def- collect! ((ps (list i64)) (failed bool)) -> bool (!io !exec)
+  (if (null ps) (not failed) (let ((rc (relay! (car ps)))) (collect! (cdr ps) (or failed (not (fx= rc 0)))))))
+
+;; t iff dir/<prefix><r><suffix> equals rank 0's for every rank r.
+(def- consensus ((dir str) (prefix str) (suffix str) (r i64)) -> bool (!fs-ro !try)
+  (cond ((fx>= r 8) t)
+        ((sh/files-equal-p (sh/path-join dir (cat prefix "0" suffix)) (sh/path-join dir (cat prefix (str r) suffix)))
+         (consensus dir prefix suffix (fx+ r 1)))
+        (t nil)))
+
+;; dir/<prefix><r>.trace for r = 0..7.
+(def- slices ((dir str) (prefix str) (r i64) (acc (list str))) -> (list str)
+  (if (fx>= r 8) (reverse acc) (slices dir prefix (fx+ r 1) (cons (sh/path-join dir (cat prefix (str r) ".trace")) acc))))
+
+;; Number of CUDA devices that start a daemon (stops at the first failure, at most 8).
+(def- gpu-count ((runtime str) (d i64)) -> i64 (!io !fs !net !exec !try)
+  (if (fx>= d 8)
+    8
+    (let ((r (rt/rt-start-device runtime "cuda" d)))
+      (if (eq (car r) 'ok) (progn (rt/rt-stop (cdr r)) (gpu-count runtime (fx+ d 1))) d))))
+
+;; Assembles dir/<name>.trace from the 8 vocab-parallel slices dir/<name>-<r>.trace.
+(def- assemble! ((py str) (dir str) (name str)) -> str (!io !exec !try)
+  (let ((out (sh/path-join dir (cat name ".trace"))))
+    (ref! py (append (list "assemble" out) (slices dir (cat name "-") 0 nil)) (cat "assemble " name) "ASSEMBLED")
+    out))
+
+;; Cross-rank, 1-GPU and reference checks of the eight-rank traces.
+(def- eight-checks! ((py str) (dir str) (fx str) (live bool)) -> bool (!io !fs-ro !exec !try)
+  (check "TP8 ranks agree on every token" (consensus dir "km8-" ".tok" 1))
+  (check "TP8 eager ranks agree on every token" (consensus dir "km8e-" ".tok" 1))
+  (check "EP2xTP4 ranks agree on every token" (consensus dir "ep8-" ".tok" 1))
+  (check "dense TP8 ranks agree on every token" (consensus dir "dn8-" ".tok" 1))
+  (if live (check "live ranks agree bit for bit" (consensus dir "live-" ".txt" 1)) nil)
+  (print "[PASS] 8-rank bit-exact consensus (TP8 graph / eager, EP2xTP4 and dense fixture tokens, live ids)")
+  (let ((tp8 (assemble! py dir "km8")) (tp8e (assemble! py dir "km8e")) (ep8 (assemble! py dir "ep8"))
+        (dn8 (assemble! py dir "dn8")) (fxd (cat fx "-dense")))
+    (print (cat "[PASS] TP8 CUDA Graph vs eager: " (ref! py (list "compare" tp8 tp8e) "TP8 graph vs eager" "COMPARE PASS")))
+    (print (cat "[PASS] TP8 vs 1-GPU (384 experts): "
+                (ref! py (list "parity" (sh/path-join dir "km1.trace") tp8 "--tol" "0.05" "--min-route" "0.9")
+                      "TP8 vs 1-GPU" "PARITY PASS")))
+    (print (cat "[PASS] EP2xTP4 vs 1-GPU (384 experts): "
+                (ref! py (list "parity" (sh/path-join dir "km1.trace") ep8 "--tol" "0.05" "--min-route" "0.9")
+                      "EP2xTP4 vs 1-GPU" "PARITY PASS")))
+    (print (cat "[PASS] TP8 vs float64 reference: "
+                (ref! py (list "check" fx tp8 "--tol" "0.06") "TP8 vs reference" "KIMI_REF PASS")))
+    (print (cat "[PASS] EP2xTP4 vs float64 reference: "
+                (ref! py (list "check" fx ep8 "--tol" "0.06") "EP2xTP4 vs reference" "KIMI_REF PASS")))
+    (print (cat "[PASS] dense TP8 vs 1-GPU: "
+                (ref! py (list "compare" (sh/path-join dir "dn1.trace") dn8 "--tol" "0.05") "dense TP8 vs 1-GPU"
+                      "COMPARE PASS")))
+    (print (cat "[PASS] dense TP8 vs float64 reference: "
+                (ref! py (list "check" fxd dn8 "--tol" "0.06") "dense TP8 vs reference" "KIMI_REF PASS"))))
+  (if live
+    (let ((ids (s/split-char (s/trim (read-file (sh/path-join dir "live-0.txt"))) 32)))
+      (check (cat "live Kimi-K2 TP=8 answers Paris (" (string-join ids " ") ")")
+             (or (member-p 17374 (map-int ids)) (member-p 113476 (map-int ids))))
+      (print (cat "[PASS] live Kimi-K2-Instruct (1.03T FP8 -> W4A16) TP=8 answers Paris: " (string-join ids " "))))
+    nil)
+  t)
+
+;; Parses decimal strings.
+(def- map-int ((xs (list str))) -> (list i64)
+  (if (null xs) nil (cons (req-int "id" (car xs) -1 1000000000) (map-int (cdr xs)))))
+
+;; Coordinator: fixtures, single-GPU sections, the 8 ranks, cross-rank checks.
+(def- coordinator ((args (list str)) (port i64) (dir str)) -> i64 (!io !fs !fs-ro !net !exec !try)
+  (let* ((runtime (let ((c0 (opt args "--runtime" "")))
+             (if (fx> (len c0) 0) c0
+               (let ((ev (sh/getenv "ALIEN_ML_RT")))
+                 (if (and (stringp ev) (fx> (len ev) 0)) ev
+                   (let ((xb (rt/rt-build-daemon "." nil)))
+                     (if (eq (car xb) (quote ok)) (cdr xb) ""))))))) (ngpu (gpu-count runtime 0)) (py (ref-python))
+         (fx (sh/path-join dir "fixture")))
+    (cond
+      ((fx< ngpu 1)
+       (progn (print "[SKIP] m11_kimi_k2_1t_test: a CUDA GPU is required") (print "M11_KIMI_K2_1T_SKIPPED") 0))
+      ((equal py "")
+       (progn (print "[SKIP] m11_kimi_k2_1t_test: the fixture generator needs $PYTHON3 with numpy")
+              (print "M11_KIMI_K2_1T_SKIPPED") 0))
+      (t
+       (let ((_m (ref! py (list "make" fx) "fixture" "KIMI_REF MADE"))
+             (_d (ref! py (list "make" (cat fx "-dense") "--dense") "dense fixture" "KIMI_REF MADE")))
+         (single-gpu! runtime py dir fx)
+         (if (fx< ngpu 8)
+           (print "[SKIP] TP8 / EP2xTP4 / live sections: 8 CUDA GPUs required")
+           (progn
+             (check "a CUDA rank failed"
+                    (collect! (spawn! (append args (list "--fixture" fx "--py" py)) port dir 0 nil) nil))
+             (eight-checks! py dir fx (not (equal (opt args "--ckpt-dir" "") "")))))
+         (print "M11_KIMI_K2_1T_PASSED")
+         0)))))
+
+;; Entry: coordinator without --rank, else one rank.
+(def main () -> i64 (!io !fs !fs-ro !net !exec !try)
+  (let* ((args (cdr (sys-argv)))
+         (rank (opt args "--rank" ""))
+         (port (req-int "port" (opt args "--port" (str (fx+ 21000 (fxmod (sys-time-ns) 20000)))) 1024 65000)))
+    (if (equal rank "")
+      (sh/with-temp-dir "m11-kimi1t" (lambda (dir) (coordinator args port dir)))
+      (rank-main args (req-int "rank" rank 0 7) port (opt args "--dir" "")))))
+
+;; Allows direct execution by alien-run.
+(def xa-cli-main () -> i64 (!io !fs !fs-ro !net !exec !try)
+  (main))

@@ -1,0 +1,125 @@
+;;; Pure descriptive statistics, probability distributions, regression, and hypothesis tests.
+(module stats
+  (import result :as res)
+  (import stats_sample :as s)
+  (import stats_dist :as d)
+  (import stats_regression :as r)
+  (import stats_hypothesis :as h)
+  (export Moments moments-count moments-mean moments-m2 moments-m3 moments-m4 summarize merge-moments mean variance stddev skewness kurtosis
+    median quantile percentile pearson spearman LinearModel linearmodel-intercept linearmodel-coefficients ols ridge
+    erf erfc lgamma beta-inc gamma-inc normal-pdf normal-cdf normal-ppf student-t-cdf student-t-ppf
+    chi2-cdf chi2-ppf gamma-cdf gamma-ppf beta-cdf beta-ppf poisson-pmf poisson-cdf binomial-pmf binomial-cdf
+    Test test-statistic test-pvalue test-df welch-t-test student-t-test paired-t-test chi-square-gof
+    chi-square-independence mann-whitney-u ks-2sample)
+
+  (type Moments s/Moments)
+  (type LinearModel r/LinearModel)
+  (type Test h/Test)
+
+  ;; Gives the number of observations represented by the accumulator.
+  (def moments-count ((x Moments)) -> i64 (s/moments-count x))
+  ;; Gives the mean already computed by the accumulator.
+  (def moments-mean ((x Moments)) -> f64 (s/moments-mean x))
+  ;; Gives the unnormalized second central moment for a merged sample.
+  (def moments-m2 ((x Moments)) -> f64 (s/moments-m2 x))
+  ;; Gives the unnormalized third central moment for a merged sample.
+  (def moments-m3 ((x Moments)) -> f64 (s/moments-m3 x))
+  ;; Gives the unnormalized fourth central moment for a merged sample.
+  (def moments-m4 ((x Moments)) -> f64 (s/moments-m4 x))
+  ;; Accumulates the first four moments in one Welford/Pebay scan.
+  (def summarize ((x f64-vec)) -> (res/Result Moments str) (s/summarize x))
+  ;; Combines disjoint samples without seeing the original observations again.
+  (def merge-moments ((x Moments) (y Moments)) -> (res/Result Moments str) (s/merge-moments x y))
+  ;; Computes the mean without requiring the variance to be representable.
+  (def mean ((x f64-vec)) -> (res/Result f64 str) (s/mean x))
+  ;; Returns the variance with a caller-specified degrees-of-freedom correction.
+  (def variance ((x f64-vec) (ddof i64)) -> (res/Result f64 str) (s/variance x ddof))
+  ;; Returns the square root of the corrected sample variance.
+  (def stddev ((x f64-vec) (ddof i64)) -> (res/Result f64 str) (s/stddev x ddof))
+  ;; Returns biased Fisher-Pearson skew, undefined for constant samples.
+  (def skewness ((x f64-vec)) -> (res/Result f64 str) (s/skewness x))
+  ;; Returns the population excess kurtosis, undefined for constant samples.
+  (def kurtosis ((x f64-vec)) -> (res/Result f64 str) (s/kurtosis x))
+  ;; Finds the central order statistic without sorting the whole sample.
+  (def median ((x f64-vec)) -> (res/Result f64 str) (s/median x))
+  ;; Interpolates adjacent order statistics, using q in [0,1].
+  (def quantile ((x f64-vec) (q f64)) -> (res/Result f64 str) (s/quantile x q))
+  ;; Gives the same interpolation on a 0 to 100 scale.
+  (def percentile ((x f64-vec) (p f64)) -> (res/Result f64 str) (s/percentile x p))
+  ;; Uses a simultaneous centered covariance scan.
+  (def pearson ((x f64-vec) (y f64-vec)) -> (res/Result f64 str) (s/pearson x y))
+  ;; Computes Pearson correlation of tie-aware average ranks.
+  (def spearman ((x f64-vec) (y f64-vec)) -> (res/Result f64 str) (s/spearman x y))
+
+  ;; Gives the fitted intercept, which is never penalized.
+  (def linearmodel-intercept ((x LinearModel)) -> f64 (r/linearmodel-intercept x))
+  ;; Gives fitted coefficients in input column order.
+  (def linearmodel-coefficients ((x LinearModel)) -> f64-vec (r/linearmodel-coefficients x))
+  ;; Fits an intercept and coefficients from a row-major design via Householder QR.
+  (def ols ((x f64-vec) (y f64-vec) (rows i64) (cols i64)) -> (res/Result LinearModel str) (r/ols x y rows cols))
+  ;; Fits with an L2 penalty on coefficients, not the intercept.
+  (def ridge ((x f64-vec) (y f64-vec) (rows i64) (cols i64) (penalty f64)) -> (res/Result LinearModel str)
+    (r/ridge x y rows cols penalty))
+
+  ;; Evaluates the Gaussian error function.
+  (def erf ((x f64)) -> (res/Result f64 str) (d/erf x))
+  ;; Evaluates the complementary error function without losing the positive tail.
+  (def erfc ((x f64)) -> (res/Result f64 str) (d/erfc x))
+  ;; Computes log absolute gamma, rejecting poles.
+  (def lgamma ((x f64)) -> (res/Result f64 str) (d/lgamma x))
+  ;; Evaluates the regularized lower incomplete beta function.
+  (def beta-inc ((a f64) (b f64) (x f64)) -> (res/Result f64 str) (d/beta-inc a b x))
+  ;; Evaluates the regularized lower incomplete gamma function.
+  (def gamma-inc ((a f64) (x f64)) -> (res/Result f64 str) (d/gamma-inc a x))
+  ;; Evaluates the standard Gaussian density.
+  (def normal-pdf ((x f64)) -> (res/Result f64 str) (d/normal-pdf x))
+  ;; Evaluates the standard Gaussian lower-tail probability.
+  (def normal-cdf ((x f64)) -> (res/Result f64 str) (d/normal-cdf x))
+  ;; Inverts the standard Gaussian CDF on the open probability interval.
+  (def normal-ppf ((p f64)) -> (res/Result f64 str) (d/normal-ppf p))
+  ;; Evaluates the Student-t probability for positive degrees of freedom.
+  (def student-t-cdf ((x f64) (df f64)) -> (res/Result f64 str) (d/student-t-cdf x df))
+  ;; Inverts the Student-t CDF in its smaller tail.
+  (def student-t-ppf ((p f64) (df f64)) -> (res/Result f64 str) (d/student-t-ppf p df))
+  ;; Evaluates the chi-squared lower-tail probability.
+  (def chi2-cdf ((x f64) (df f64)) -> (res/Result f64 str) (d/chi2-cdf x df))
+  ;; Inverts chi-squared as a special case of gamma.
+  (def chi2-ppf ((p f64) (df f64)) -> (res/Result f64 str) (d/chi2-ppf p df))
+  ;; Evaluates the gamma lower-tail probability in shape/scale form.
+  (def gamma-cdf ((x f64) (a f64) (scale f64)) -> (res/Result f64 str) (d/gamma-cdf x a scale))
+  ;; Inverts the gamma CDF, bracketed in its smaller tail.
+  (def gamma-ppf ((p f64) (a f64) (scale f64)) -> (res/Result f64 str) (d/gamma-ppf p a scale))
+  ;; Evaluates beta's lower-tail probability, including outside its support.
+  (def beta-cdf ((x f64) (a f64) (b f64)) -> (res/Result f64 str) (d/beta-cdf x a b))
+  ;; Inverts the beta CDF within [0,1].
+  (def beta-ppf ((p f64) (a f64) (b f64)) -> (res/Result f64 str) (d/beta-ppf p a b))
+  ;; Gives the Poisson point mass at an integer count.
+  (def poisson-pmf ((k i64) (rate f64)) -> (res/Result f64 str) (d/poisson-pmf k rate))
+  ;; Gives the probability of at most k Poisson events.
+  (def poisson-cdf ((k i64) (rate f64)) -> (res/Result f64 str) (d/poisson-cdf k rate))
+  ;; Gives the binomial point mass at an integer count.
+  (def binomial-pmf ((k i64) (trials i64) (p f64)) -> (res/Result f64 str) (d/binomial-pmf k trials p))
+  ;; Gives the probability of at most k binomial successes.
+  (def binomial-cdf ((k i64) (trials i64) (p f64)) -> (res/Result f64 str) (d/binomial-cdf k trials p))
+
+  ;; Gives the test's observed statistic, signed when applicable.
+  (def test-statistic ((x Test)) -> f64 (h/test-statistic x))
+  ;; Gives the probability under the null, using the two-sided alternative where applicable.
+  (def test-pvalue ((x Test)) -> f64 (h/test-pvalue x))
+  ;; Gives the degrees of freedom, or zero when not applicable.
+  (def test-df ((x Test)) -> f64 (h/test-df x))
+  ;; Compares two independent means with unequal variances.
+  (def welch-t-test ((x f64-vec) (y f64-vec)) -> (res/Result Test str) (h/welch-t-test x y))
+  ;; Compares two independent means with a common variance.
+  (def student-t-test ((x f64-vec) (y f64-vec)) -> (res/Result Test str) (h/student-t-test x y))
+  ;; Tests the mean of paired differences.
+  (def paired-t-test ((x f64-vec) (y f64-vec)) -> (res/Result Test str) (h/paired-t-test x y))
+  ;; Compares observed counts with positive expected counts of the same total.
+  (def chi-square-gof ((x f64-vec) (e f64-vec)) -> (res/Result Test str) (h/chi-square-gof x e))
+  ;; Tests independence of row and column categories, without Yates correction.
+  (def chi-square-independence ((x f64-vec) (rows i64) (cols i64)) -> (res/Result Test str)
+    (h/chi-square-independence x rows cols))
+  ;; Compares ranks with an exact small-sample or tie-corrected asymptotic null.
+  (def mann-whitney-u ((x f64-vec) (y f64-vec)) -> (res/Result Test str) (h/mann-whitney-u x y))
+  ;; Compares empirical CDFs with an exact small-sample or asymptotic continuous null.
+  (def ks-2sample ((x f64-vec) (y f64-vec)) -> (res/Result Test str) (h/ks-2sample x y)))

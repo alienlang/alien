@@ -1,0 +1,75 @@
+;; regress: modes=o1,noa64
+;; Wave-T18E live (Section 3.5, replacing the Wave-T15 rejection): an impl in unit B of a trait from unit A inherits
+;; A's default method. Unit A publishes a two-parameter trait's default as a `__xa_tdef_meta` template; unit B's impl
+;; omits the defaulted method and inherits it, unit C defines it itself and also calls B's inherited method, in both
+;; manifest orders. A default that calls a private top-level helper cannot be published (a `__xa_tdef_none`
+;; refusal), so an impl in another unit that omits it is still rejected, with the reason, in both orders.
+
+;; Unit A: the trait with a defaulted method.
+(def- t15-lib () -> str
+  (cat "(module t15ov (export Render render twice)\n"
+    "  (trait (Render a b) (render ((x a) (fmt b)) -> str)\n"
+    "    (def twice ((x a) (fmt b)) -> str (cat (render x fmt) (render x fmt)))))\n"))
+
+;; Unit B: an impl omitting the defaulted method, and the entry point calling it.
+(def- t15-b () -> str
+  (cat "(import t15ov)\n"
+    "(impl (Render i64 str) (def render ((x i64) (fmt str)) -> str fmt))\n"
+    "(def main () !io (progn (print (list (render 1 \"x\") (twice 1 \"ab\") (twice \"q\" 3) (c-run))) 0))\n"))
+
+;; Unit C: an impl defining every method, calling unit B's inherited one.
+(def- t15-c () -> str
+  (cat "(import t15ov)\n"
+    "(impl (Render str i64) (def render ((x str) (fmt i64)) -> str x) (def twice ((x str) (fmt i64)) -> str x))\n"
+    "(def c-run () -> str (twice 5 \"z\"))\n"))
+
+;; Unit A of the refusal case: a default calling a private top-level helper.
+(def- t15-hid-lib () -> str
+  (cat "(def- hid ((s str)) -> str (cat s \"!\"))\n"
+    "(trait (Loud a b) (loud ((x a) (fmt b)) -> str) (def louder ((x a) (fmt b)) -> str (hid (loud x fmt))))\n"
+    "(def lib-ready () -> i64 1)\n"))
+
+;; Unit B of the refusal case: an impl omitting the unpublishable default.
+(def- t15-hid-b () -> str
+  "(impl (Loud i64 str) (def loud ((x i64) (fmt str)) -> str fmt))\n(def main () !io (progn (print (louder 1 \"x\")) 0))\n")
+
+;; True when `needle` occurs in `hay`.
+(def- t15-has ((hay str) (needle str)) -> bool
+  (>= (string-find hay needle 0) 0))
+
+;; Creates one private 0700 directory, the only shape the authenticated XAO cache accepts.
+(def- t15-mkpriv ((d str)) -> bool !exec
+  (fx= (car (sys-exec (list "/bin/mkdir" "-m" "700" "-p" d) "")) 0))
+
+;; Manifest lines for one unit order, with a trailing empty line.
+(def- t15-paths ((dir str) (order (list str)) (acc (list str))) -> (list str)
+  (if (null order) (reverse (cons "" acc)) (t15-paths dir (cdr order) (cons (cat dir (cat "/" (car order))) acc))))
+
+;; Builds one manifest order of the given unit sources (`a.aln`, `b.aln`, `c.aln`) in a fresh directory, returning
+;; the combined output.
+(def- t15-run ((tag str) (srcs (list str)) (order (list str))) -> str (!io !fs !exec !try)
+  (let* ((dir (cat "/tmp/alien_t15a_dfl_" (cat tag (str (sys-time-ns)))))
+         (_md (t15-mkpriv dir))
+         (_w1 (write-file (cat dir "/a.aln") (nth 0 srcs)))
+         (_w2 (write-file (cat dir "/b.aln") (nth 1 srcs)))
+         (_w3 (if (pairp (cdr (cdr srcs))) (write-file (cat dir "/c.aln") (nth 2 srcs)) nil))
+         (man (cat dir "/m.txt"))
+         (_wm (write-file man (string-join (t15-paths dir order nil) "\n")))
+         (cache (cat dir "/cache"))
+         (_mc (t15-mkpriv cache))
+         (r (sys-exec (list "./build/alien" "--aln-manifest" man "--xao-cache" cache "--run" "main") ""))
+         (out (cat (cadr r) (nth 2 r)))
+         (_rm (sys-exec (list "/bin/rm" "-rf" dir) "")))
+    out))
+
+;; Both orders inherit the default; both orders of the refusal case report the reason.
+(def main () -> (list bool) (!io !fs !exec !try)
+  (let* ((srcs (list (t15-lib) (t15-b) (t15-c)))
+         (o1 (t15-run "abc" srcs (list "a.aln" "b.aln" "c.aln")))
+         (o2 (t15-run "cba" srcs (list "c.aln" "b.aln" "a.aln")))
+         (hs (list (t15-hid-lib) (t15-hid-b)))
+         (h1 (t15-run "hab" hs (list "a.aln" "b.aln")))
+         (h2 (t15-run "hba" hs (list "b.aln" "a.aln")))
+         (want "(\"x\" \"abab\" \"q\" \"zz\")")
+         (diag "default method louder of trait loud cannot be inherited from its separately compiled unit: it calls hid"))
+    (list (t15-has o1 want) (t15-has o2 want) (t15-has h1 diag) (t15-has h2 diag))))

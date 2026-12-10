@@ -1,0 +1,19 @@
+;; regress: modes=o1,o2,gc64k,eval,noa64
+(struct (Box a) (val a))
+(struct Row (n i64) (label str))
+
+;; Valid literal writes through the generated updaters preserve generic and concrete field types
+;; (Wave-T12 seals a direct `put` / `vec-set` into a statically typed struct value).
+(def update-box ((b (Box i64))) -> (Box i64) (box-with-val b 42))
+(def update-row ((r Row)) -> Row (row-with-label r "updated"))
+
+;; An unchecked slot of an untyped value only gives a plain vector; the original value is unchanged.
+(def rewrite ((b any) (i i64)) -> vec (put b i 'changed))
+(def rewrite-row ((r any) (i i64)) -> vec (vec-set r i "untyped"))
+(def main ()
+  (let* ((b (make-box 1))
+         (r (make-row 2 "original"))
+         (out (rewrite b 0))
+         (out-row (rewrite-row r 1)))
+    (list (box-val (update-box b)) (row-label (update-row r))
+      (vec-ref out 0) (vec-ref out-row 1) (box-val b) (row-n r))))

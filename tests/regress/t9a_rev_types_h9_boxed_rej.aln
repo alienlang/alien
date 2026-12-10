@@ -1,0 +1,9 @@
+;; regress: modes=o1,o2,gc64k
+;; Wave-T9A merge review H9: a boxed struct is a tagged vector, so an anonymous `(tuple ...)` member
+;; survives the `<Struct>-p` true branch instead of being dropped and trapping at runtime.
+(struct Box (s str))
+
+(def bad ((v (or Box (tuple sym i64)))) -> i64
+  (if (Box-p v) (len (Box-s v)) 0))
+
+(def main () -> i64 0)

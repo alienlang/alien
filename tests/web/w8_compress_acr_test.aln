@@ -1,0 +1,538 @@
+;;; tests/web/w8_compress_acr_test.aln -- ACR integration suite for RFC 7932 Brotli vectors, verified br,
+;;; 32 MiB O(1)-memory sidecar generation & admission, adversarial sidecar rejections, and real web.server serving.
+
+(import result :as res)
+(import crypto :as c)
+(import acr_net :as net)
+(import acr_tls :as tls)
+(import deflate :as df)
+(import brotli :as br)
+(import brotli_xform :as bx)
+(import web.types :as wt)
+(import web.http_cond :as hc)
+(import web.server :as srv)
+(import web.tls_split :as tsplit)
+(import web.static_bundle :as sb)
+(import web.compress_core :as cc)
+(import web.compress_static :as cstat)
+(import web.compress_req :as creq)
+(import web.compress_stream :as cs)
+(import web.compress_stream_io :as csio)
+
+;; Fail immediately with a descriptive label on any assertion failure.
+(def- chk ((label str) (ok bool)) -> bool (if ok t (error (cat "FAIL: " label))))
+
+;; Decode one ASCII hex nibble (0..15).
+(def- hex-nib ((b i64)) -> i64
+  (cond ((and (fx>= b 48) (fx<= b 57)) (fx- b 48))
+        ((and (fx>= b 97) (fx<= b 102)) (fx- b 87))
+        (t 0)))
+
+;; Decode lowercase hex string into raw bytes.
+(def- hx-loop ((s str) (i i64) (n i64) (sb !strbuf)) -> str
+  (if (fx>= i n) (strbuf-to-str sb)
+    (let ((hi (hex-nib (byte s i))) (lo (hex-nib (byte s (fx+ i 1)))))
+      (hx-loop s (fx+ i 2) n (strbuf-push-byte! sb (fxor (fxshl hi 4) lo))))))
+
+;; Convert lowercase hex fixture string into raw byte string.
+(def- hx ((s str)) -> str (hx-loop s 0 (len s) (strbuf-new (fxshr (len s) 1))))
+
+;; Read complete finite HTTP response from TCP socket up to 256 KiB.
+(def- read-all ((fd i64) (acc str)) -> str !io
+  (if (fx> (len acc) 262144) (error "oversized test response")
+    (let ((chunk (net/acr-tcp-read-opt fd 8192 2000)))
+      (if (or (null chunk) (equal chunk "")) acc (read-all fd (cat acc chunk))))))
+
+;; Issue one HTTP/1.1 request over a fresh loopback connection.
+(def- http-req ((port i64) (method str) (path str) (hdrs str) (body str)) -> str !io
+  (let ((fd (net/acr-tcp-connect-opt "127.0.0.1" port 2000)))
+    (if (null fd) (error "test connection failed")
+      (let* ((wire (cat method " " path " HTTP/1.1\r\nHost: localhost\r\nConnection: close\r\n" hdrs
+                        (if (fx> (len body) 0) (cat "Content-Length: " (str (len body)) "\r\n") "")
+                        "\r\n" body))
+             (sent (net/acr-tcp-write-opt fd wire 2000))
+             (resp (read-all fd "")))
+        (net/acr-tcp-close fd)
+        (if (and (not (null sent)) (fx= sent (len wire))) resp (error "test request write failed"))))))
+
+;; Extract HTTP response head portion (before \r\n\r\n).
+(def- resp-head ((wire str)) -> str
+  (let ((end (string-find wire "\r\n\r\n" 0))) (if (fx< end 0) wire (sub wire 0 end))))
+
+;; Extract HTTP response body portion (after \r\n\r\n).
+(def- resp-body ((wire str)) -> str
+  (let ((end (string-find wire "\r\n\r\n" 0))) (if (fx< end 0) "" (sub wire (fx+ end 4) (len wire)))))
+
+;; True iff status line starts with "HTTP/1.1 <code> ".
+(def- status-p ((wire str) (code i64)) -> bool (string-eq-at wire 0 (cat "HTTP/1.1 " (str code) " ")))
+
+;; Count occurrences of lowercase header field key in response head.
+(def- count-header-loop ((low-head str) (needle str) (pos i64) (n i64)) -> i64
+  (let ((hit (string-find low-head needle pos)))
+    (if (fx< hit 0) n (count-header-loop low-head needle (fx+ hit (len needle)) (fx+ n 1)))))
+
+;; Count how many times header key appears in HTTP response head.
+(def- header-count ((wire str) (key str)) -> i64
+  (count-header-loop (wt/ascii-lower (resp-head wire)) (cat "\r\n" key ":") 0 0))
+
+;; Return first header value matching lowercase key in wire response, or nil.
+(def- wire-field ((wire str) (key str)) -> (? str)
+  (let* ((hd (resp-head wire)) (pfx (cat "\r\n" key ":"))
+         (pos (string-find (wt/ascii-lower hd) pfx 0)))
+    (if (fx< pos 0) nil
+      (let* ((s (fx+ pos (len pfx))) (e (string-find hd "\r\n" s)))
+        (wt/trim-ows (sub hd s (if (fx< e 0) (len hd) e)))))))
+
+;; Parse decimal integer starting at index i in s.
+(def- parse-dec-loop ((s str) (i i64) (n i64) (acc i64)) -> i64
+  (if (fx>= i n) acc
+    (let ((b (byte s i)))
+      (if (and (fx>= b 48) (fx<= b 57))
+        (parse-dec-loop s (fx+ i 1) n (fx+ (fx* acc 10) (fx- b 48)))
+        acc))))
+
+;; Read VmHWM (peak RSS in KiB) from /proc/self/status, or -1 if unavailable.
+(def- read-vmhwm-kib () -> i64 (!fs-ro !try)
+  (match (res/from-try (xa-try (lambda () -> str (read-file "/proc/self/status"))))
+    ((res/Err _) -1)
+    ((res/Ok txt)
+     (let ((pos (string-find txt "VmHWM:" 0)))
+       (if (fx< pos 0) -1
+         (let* ((p0 (fx+ pos 6)) (n (len txt))
+                (p1 (skip-ws txt p0 n)))
+           (parse-dec-loop txt p1 n 0)))))))
+
+;; Skip ASCII spaces and tabs starting at i.
+(def- skip-ws ((s str) (i i64) (n i64)) -> i64
+  (if (and (fx< i n) (or (fx= (byte s i) 32) (fx= (byte s i) 9))) (skip-ws s (fx+ i 1) n) i))
+
+;; Parse non-negative integer from a parsed s-expression atom under --strict-types.
+(def- atom-int ((x (or sym str i64))) -> i64
+  (let ((s (str x))) (parse-dec-loop s 0 (len s) 0)))
+
+;; Verify all stream vectors in tests/web/w8_brotli_vectors.sexp against brotli-decompress-limits.
+(def- verify-disk-streams ((d br/BrotliDict) (xs (list (list (or sym str i64))))) -> bool
+  (if (null xs) t
+    (let* ((row (car xs))
+           (name (str (nth 0 row)))
+           (comp (hx (str (nth 1 row))))
+           (elen (atom-int (nth 2 row)))
+           (esha (str (nth 3 row))))
+      (match (br/brotli-decompress-limits d comp elen 16777216)
+        ((br/BrotliOk out)
+         (and (chk (cat "disk vector " name) (and (fx= (len out) elen) (equal (c/sha256-hex out) esha)))
+              (verify-disk-streams d (cdr xs))))
+        (_ (error (cat "FAIL: disk vector failed decode: " name)))))))
+
+;; Verify all 121 transform vectors in tests/web/w8_brotli_vectors.sexp against brotli-xform-apply.
+(def- verify-disk-xforms ((word str) (xs (list (list (or sym str i64))))) -> bool
+  (if (null xs) t
+    (let* ((row (car xs)) (tid (atom-int (nth 0 row))) (exp (hx (str (nth 1 row)))))
+      (and (chk (cat "disk xform " (str tid)) (equal (bx/brotli-xform-apply word tid) (res/Ok exp)))
+           (verify-disk-xforms word (cdr xs))))))
+
+;; Load and check every stream and transform fixture in tests/web/w8_brotli_vectors.sexp.
+(def- check-brotli-vectors-file ((d br/BrotliDict)) -> bool !fs-ro
+  (let* ((forms (parse-lisp (read-file "tests/web/w8_brotli_vectors.sexp")))
+         (root (car forms))
+         (streams-blk (nth 1 root))
+         (xforms-blk (nth 2 root)))
+    (and (chk "w8_brotli_vectors.sexp streams count >= 37" (fx>= (len (cdr streams-blk)) 37))
+         (chk "w8_brotli_vectors.sexp transforms count == 121" (fx= (len (cdr (cdr xforms-blk))) 121))
+         (verify-disk-streams d (cdr streams-blk))
+         (verify-disk-xforms (str (nth 1 xforms-blk)) (cdr (cdr xforms-blk))))))
+
+;; Repeat string s k times.
+(def- rep-loop ((s str) (k i64) (sb !strbuf)) -> str
+  (if (fx<= k 0) (strbuf-to-str sb) (rep-loop s (fx- k 1) (strbuf-push-str! sb s))))
+
+;; Repeat string s k times into one string.
+(def- rep-str ((s str) (k i64)) -> str (rep-loop s k (strbuf-new (fx* (len s) k))))
+
+;; Deterministic 64 KiB pseudorandom incompressible block for 32 MiB incompressible identity test.
+(def- prng-block-loop ((n i64) (i i64) (seed i64) (sb !strbuf)) -> str
+  (if (fx>= i n) (strbuf-to-str sb)
+    (let* ((x1 (fxxor seed (fxshl (fxand seed 65535) 13)))
+           (x2 (fxxor x1 (fxshr x1 7)))
+           (x3 (fxand (fx+ (fx* x2 2654435761) 1013904223) 4294967295)))
+      (prng-block-loop n (fx+ i 1) x3 (strbuf-push-byte! sb (fxand (fxshr x3 16) 255))))))
+
+;; Write k blocks of 64 KiB to fd sequentially (streaming 32 MiB without buffering in RAM).
+(def- write-blocks-loop ((fd i64) (i i64) (k i64) (off i64) (block str) (incomp bool)) -> bool !fs
+  (if (fx>= i k) t
+    (let* ((chunk (if incomp (prng-block-loop 65536 0 (fx+ 101 (fx* i 17)) (strbuf-new 65536)) block))
+           (wr (fd-pwrite fd chunk off)))
+      (if (fx= wr 65536) (write-blocks-loop fd (fx+ i 1) k (fx+ off 65536) block incomp) nil))))
+
+;; Write a 32 MiB file (512 * 64 KiB) to path in O(1) memory.
+(def- write-32mib-file ((path str) (incomp bool)) -> bool !fs
+  (let* ((fd (fd-open path 21 420))
+         (blk (if incomp "" (rep-str "AlienWeb Wave 8 32 MiB O(1) sidecar streaming compression line!\n" 1024)))
+         (ok (if (fx>= fd 0) (write-blocks-loop fd 0 512 0 blk incomp) nil)))
+    (if (fx>= fd 0) (fd-close fd) 0)
+    ok))
+
+;; Best-effort recursive removal of a flat test directory tree.
+(def- unlink-all ((dir str) (xs (list str))) -> bool (!fs !try)
+  (if (null xs) t
+    (progn (xa-try (lambda () (sys-unlink (cat dir "/" (car xs))))) (unlink-all dir (cdr xs)))))
+
+;; Remove files inside root/public and root, ignoring errors on cleanup.
+(def- cleanup-dir ((root str)) -> bool (!fs-ro !fs !try)
+  (let ((pub (cat root "/public")))
+    (match (res/from-try (xa-try (lambda () -> (list str) (sys-readdir pub))))
+      ((res/Ok xs) (unlink-all pub xs))
+      (_ nil))
+    (match (res/from-try (xa-try (lambda () -> (list str) (sys-readdir root))))
+      ((res/Ok xs) (unlink-all root xs))
+      (_ nil))
+    t))
+
+;; Generate n match-free bytes (every 3-byte window is unique) for exact 16,384-symbol H1 boundary pieces.
+(def- unique-3gram-loop ((n i64) (i i64) (sb !strbuf)) -> str
+  (if (fx>= i n) (strbuf-to-str sb)
+    (let* ((t0 (fx/ i 3)) (r (fxmod i 3))
+           (b (cond ((fx= r 0) (fx+ 64 (fxand t0 63)))
+                    ((fx= r 1) (fxand (fxshr t0 6) 63))
+                    (t (fx+ 128 (fxand (fxshr t0 12) 63))))))
+      (unique-3gram-loop n (fx+ i 1) (strbuf-push-byte! sb b)))))
+
+;; H1 end-to-end regression: 640 KiB (10 x 65,535 B) file where each piece emits exactly 16,384 DEFLATE symbols.
+(def- test-h1-640k-sidecar ((root str)) -> bool (!fs-ro !fs !try)
+  (let* ((piece (cat (rep-str "a" 49346) (unique-3gram-loop 16189 0 (strbuf-new 16189))))
+         (body (rep-str piece 10))
+         (rel "/public/h1_640k.js")
+         (_w (write-file (cat root rel) body))
+         (pol (csio/sidecar-policy-default (list "/public/")))
+         (pub-pol (cc/CompressPublic "public-static"))
+         (gen6 (match (csio/compress-stream-file root rel (cs/StreamGzip) 6 1048576)
+                 ((res/Ok info) info) ((res/Err m) (error (cat "FAIL: h1 640k gen lv6: " m)))))
+         (b0 (match (sb/static-bundle-add-manifest-asset (sb/static-bundle-empty) root rel (len body) "\"h1-640k\"" nil)
+               ((res/Ok b) b) ((res/Err m) (error m))))
+         (b1 (match (csio/compress-stream-register-sidecar b0 pol pub-pol rel (csio/sidecarinfo-rel-path gen6))
+               ((res/Ok b) b) ((res/Err m) (error (cat "FAIL: h1 640k admit lv6: " m)))))
+         (gen1 (match (csio/compress-stream-file root rel (cs/StreamGzip) 1 1048576)
+                 ((res/Ok info) info) ((res/Err m) (error (cat "FAIL: h1 640k gen lv1: " m)))))
+         (b2 (match (csio/compress-stream-register-sidecar b0 pol pub-pol rel (csio/sidecarinfo-rel-path gen1))
+               ((res/Ok b) b) ((res/Err m) (error (cat "FAIL: h1 640k admit lv1: " m))))))
+    (and (chk "H1 640k piece exact 65535 B" (fx= (len piece) 65535))
+         (chk "H1 640k body exact 655350 B" (fx= (len body) 655350))
+         (chk "H1 640k lv6 sidecar admitted" (match (csio/sidecar-server-assets b1) ((res/Ok _) t) (_ nil)))
+         (chk "H1 640k lv1 sidecar admitted" (match (csio/sidecar-server-assets b2) ((res/Ok _) t) (_ nil))))))
+
+;; Test 32 MiB compressible & 32 MiB incompressible sidecar generation, bounded VmHWM, and leftover .tmp cleanup.
+(def- test-32mib-sidecars ((root str)) -> bool (!io !fs-ro !fs !try)
+  (let* ((pub (cat root "/public"))
+         (stale-tmp (cat pub "/.aw8-0123456789abcdef.tmp"))
+         (_t0 (write-file stale-tmp "leftover"))
+         (big-path (cat pub "/big32m.js"))
+         (inc-path (cat pub "/incomp32m.js"))
+         (hwm-before (read-vmhwm-kib))
+         (_w1 (chk "write 32MiB compressible identity" (write-32mib-file big-path nil)))
+         (gen1 (match (csio/compress-stream-file root "/public/big32m.js" (cs/StreamGzip) 1 67108864)
+                 ((res/Ok info) info) ((res/Err m) (error (cat "FAIL: gen 32MiB: " m)))))
+         (b0 (match (sb/static-bundle-add-manifest-asset (sb/static-bundle-empty) root "/public/big32m.js"
+                      33554432 "\"big32\"" nil)
+               ((res/Ok b) b) ((res/Err m) (error m))))
+         (pol (csio/sidecar-policy-default (list "/public/")))
+         (pub-pol (cc/CompressPublic "public-static"))
+         (b1 (match (csio/compress-stream-register-sidecar b0 pol pub-pol "/public/big32m.js" (csio/sidecarinfo-rel-path gen1))
+               ((res/Ok b) b) ((res/Err m) (error (cat "FAIL: admit 32MiB: " m)))))
+         (hwm-after1 (read-vmhwm-kib))
+         (_w2 (chk "write 32MiB incompressible identity" (write-32mib-file inc-path t)))
+         (gen2 (match (csio/compress-stream-file root "/public/incomp32m.js" (cs/StreamGzip) 0 67108864)
+                 ((res/Ok info) info) ((res/Err m) (error (cat "FAIL: gen 32MiB incomp: " m)))))
+         (b2 (match (sb/static-bundle-add-manifest-asset b1 root "/public/incomp32m.js" 33554432 "\"inc32\"" nil)
+               ((res/Ok b) b) ((res/Err m) (error m))))
+         (b3 (match (csio/compress-stream-register-sidecar b2 pol pub-pol "/public/incomp32m.js" (csio/sidecarinfo-rel-path gen2))
+               ((res/Ok b) b) ((res/Err m) (error (cat "FAIL: admit 32MiB incomp: " m)))))
+         (hwm-after2 (read-vmhwm-kib))
+         (growth-kib (if (and (fx> hwm-before 0) (fx> hwm-after2 0)) (fx- hwm-after2 hwm-before) 0)))
+    (print (cat "INFO w8_compress_acr_test: 32MiB VmHWM before=" (str hwm-before) " KiB after1=" (str hwm-after1)
+                " KiB after2=" (str hwm-after2) " KiB growth=" (str growth-kib) " KiB"))
+    (and (chk "leftover .aw8-*.tmp removed" (null (sys-lstat stale-tmp)))
+         (chk "32MiB compressible sidecar size bounded" (fx<= (csio/sidecarinfo-sidecar-size gen1) (cs/sidecar-max-size 33554432)))
+         (chk "32MiB incompressible sidecar size bounded" (fx<= (csio/sidecarinfo-sidecar-size gen2) (cs/sidecar-max-size 33554432)))
+         (chk "32MiB VmHWM growth bounded (< 96 MiB)" (fx< growth-kib 98304))
+         (chk "both 32MiB variants registered in server assets"
+              (match (csio/sidecar-server-assets b3) ((res/Ok _) t) (_ nil))))))
+
+;; M2 explicit route-policy admission tests: CompressNever and CompressExplicitOptInNoSecrets refused even under public-prefixes.
+(def- test-m2-route-policy ((root str)) -> bool (!fs-ro !fs !try)
+  (let* ((pub (cat root "/public"))
+         (pub-priv (cat pub "/private-sub"))
+         (_mk (xa-try (lambda () (sys-mkdir pub-priv))))
+         (id-body (rep-str "Route policy admission verification payload!\n" 40))
+         (_w1 (write-file (cat pub "/pol.js") id-body))
+         (_w2 (write-file (cat pub-priv "/doc.js") id-body))
+         (gen-pub (match (csio/compress-stream-file root "/public/pol.js" (cs/StreamGzip) 6 1048576)
+                    ((res/Ok info) info) ((res/Err m) (error m))))
+         (gen-sub (match (csio/compress-stream-file root "/public/private-sub/doc.js" (cs/StreamGzip) 6 1048576)
+                    ((res/Ok info) info) ((res/Err m) (error m))))
+         (pol (csio/sidecar-policy-default (list "/public/")))
+         (b-pub (match (sb/static-bundle-add-manifest-asset (sb/static-bundle-empty) root "/public/pol.js"
+                         (len id-body) "\"pol\"" nil)
+                  ((res/Ok b) b) ((res/Err m) (error m))))
+         (b-sub (match (sb/static-bundle-add-manifest-asset (sb/static-bundle-empty) root "/public/private-sub/doc.js"
+                         (len id-body) "\"sub\"" nil)
+                  ((res/Ok b) b) ((res/Err m) (error m))))
+         (r-main-never (csio/compress-stream-register-sidecar b-pub pol (cc/CompressNever)
+                         "/public/pol.js" (csio/sidecarinfo-rel-path gen-pub)))
+         (r-main-optin (csio/compress-stream-register-sidecar b-pub pol (cc/CompressExplicitOptInNoSecrets "opt")
+                         "/public/pol.js" (csio/sidecarinfo-rel-path gen-pub)))
+         (inv (list (hc/make-routekey "GET" "/public/*") (hc/make-routekey "GET" "/public/private-sub/*")))
+         (rset (match (cc/compress-routes-validate
+                        (list (cc/make-compressroute "/public" (cc/CompressPublic "pub") inv)
+                              (cc/make-compressroute "/public/private-sub" (cc/CompressNever) nil))
+                        inv nil nil)
+                 ((res/Ok rs) rs) ((res/Err m) (error m))))
+         (r-rset-never (csio/compress-stream-register-sidecar-routes b-sub pol rset
+                         "/public/private-sub/doc.js" (csio/sidecarinfo-rel-path gen-sub)))
+         (r-rset-pub (csio/compress-stream-register-sidecar-routes b-pub pol rset
+                       "/public/pol.js" (csio/sidecarinfo-rel-path gen-pub))))
+    (unlink-all pub-priv (list "doc.js" (csio/sidecarinfo-rel-path gen-sub)))
+    (and (chk "M2: CompressNever under public-prefixes refused by main entrypoint"
+              (match r-main-never ((res/Err _) t) (_ nil)))
+         (chk "M2: CompressExplicitOptInNoSecrets under public-prefixes refused by main entrypoint"
+              (match r-main-optin ((res/Err _) t) (_ nil)))
+         (chk "M2: CompressRouteSet CompressNever sub-prefix refused" (match r-rset-never ((res/Err _) t) (_ nil)))
+         (chk "M2: CompressRouteSet CompressPublic admitted" (match r-rset-pub ((res/Ok _) t) (_ nil))))))
+
+;; Test adversarial sidecar admission rejections (stale, interrupted, forged trailer, unrelated, no-transform, .tmp).
+(def- test-sidecar-rejections ((root str)) -> bool (!fs-ro !fs !try)
+  (let* ((pub (cat root "/public"))
+         (priv (cat root "/private"))
+         (_mk1 (xa-try (lambda () (sys-mkdir priv))))
+         (id-body (rep-str "Adversarial sidecar admission verification content!\n" 40))
+         (_w1 (write-file (cat pub "/adv.js") id-body))
+         (_w2 (write-file (cat pub "/adv2.js") id-body))
+         (_w3 (write-file (cat priv "/secret.js") id-body))
+         (_w4 (write-file (cat pub "/img.png") id-body))
+         (gen (match (csio/compress-stream-file root "/public/adv.js" (cs/StreamGzip) 6 1048576)
+                ((res/Ok info) info) ((res/Err m) (error m))))
+         (sc-bytes (read-file (csio/sidecarinfo-path gen)))
+         (dig (csio/sidecarinfo-identity-digest gen))
+         (pol (csio/sidecar-policy-default (list "/public/")))
+         (pub-pol (cc/CompressPublic "public-static"))
+         (b0 (match (sb/static-bundle-add-manifest-asset (sb/static-bundle-empty) root "/public/adv.js"
+                      (len id-body) "\"adv\"" nil)
+               ((res/Ok b) b) ((res/Err m) (error m))))
+         ;; 1. Interrupted generation before cstream-finish! write (pushed bytes only, no final block/trailer)
+         ((si0 cs/CStream) (cs/cstream-new (cs/StreamGzip) 6))
+         ((si1 cs/CStream) (cs/cstream-push! si0 id-body))
+         (partial-bytes (match (cs/cstream-out si1) ((res/Ok b) b) ((res/Err m) (error m))))
+         (trunc-rel (cat "/public/adv2.js." dig ".gz"))
+         (_wt (write-file (cat root trunc-rel) partial-bytes))
+         (interrupted-tmp (cat pub "/.aw8-fedcba9876543210.tmp"))
+         (_wi (write-file interrupted-tmp partial-bytes))
+         (b-adv2 (match (sb/static-bundle-add-manifest-asset (sb/static-bundle-empty) root "/public/adv2.js"
+                          (len id-body) "\"adv2\"" nil)
+                   ((res/Ok b) b) ((res/Err m) (error m))))
+         (r-interrupted (csio/compress-stream-register-sidecar b-adv2 pol pub-pol "/public/adv2.js" trunc-rel))
+         ;; Next generation run cleans up the interrupted .aw8-*.tmp automatically
+         (_regen (match (csio/compress-stream-file root "/public/adv2.js" (cs/StreamGzip) 6 1048576)
+                   ((res/Ok info) info) ((res/Err m) (error m))))
+         (tmp-gone (null (sys-lstat interrupted-tmp)))
+         ;; 2. Forged CRC-32 trailer
+         (forged-tr (cat (sub sc-bytes 0 (fx- (len sc-bytes) 8)) (bytes-u32 305419896)
+                         (sub sc-bytes (fx- (len sc-bytes) 4) (len sc-bytes))))
+         (_wf (write-file (cat root trunc-rel) forged-tr))
+         (r-forged (csio/compress-stream-register-sidecar b-adv2 pol pub-pol "/public/adv2.js" trunc-rel))
+         ;; 3. Unrelated valid gzip file with same digest filename
+         (_wu (write-file (cat root trunc-rel) (df/gzip-compress "completely unrelated payload!")))
+         (r-unrel (csio/compress-stream-register-sidecar b-adv2 pol pub-pol "/public/adv2.js" trunc-rel))
+         ;; 4. Path outside SidecarPolicy.public-prefixes
+         (gen-priv (match (csio/compress-stream-file root "/private/secret.js" (cs/StreamGzip) 6 1048576)
+                     ((res/Ok info) info) ((res/Err m) (error m))))
+         (b-priv (match (sb/static-bundle-add-manifest-asset (sb/static-bundle-empty) root "/private/secret.js"
+                          (len id-body) "\"sec\"" nil)
+                   ((res/Ok b) b) ((res/Err m) (error m))))
+         (r-prefix (csio/compress-stream-register-sidecar b-priv pol pub-pol "/private/secret.js" (csio/sidecarinfo-rel-path gen-priv)))
+         ;; 5. no-transform header rejected
+         (r-notx (csio/compress-stream-register-sidecar-ex b0 pol pub-pol
+                   (list (cons "cache-control" "public, no-transform"))
+                   "/public/adv.js" (csio/sidecarinfo-rel-path gen)))
+         ;; 6. Uncompressible MIME (image/png)
+         (gen-png (match (csio/compress-stream-file root "/public/img.png" (cs/StreamGzip) 6 1048576)
+                    ((res/Ok info) info) ((res/Err m) (error m))))
+         (b-png (match (sb/static-bundle-add-manifest-asset (sb/static-bundle-empty) root "/public/img.png"
+                         (len id-body) "\"png\"" nil)
+                  ((res/Ok b) b) ((res/Err m) (error m))))
+         (r-png (csio/compress-stream-register-sidecar b-png pol pub-pol "/public/img.png" (csio/sidecarinfo-rel-path gen-png)))
+         ;; 7. Temporary .aw8-*.tmp refused
+         (tmp-rel "/public/.aw8-abcdef0123456789.tmp")
+         (_wtmp (write-file (cat root tmp-rel) sc-bytes))
+         (r-tmp (csio/compress-stream-register-sidecar b0 pol pub-pol "/public/adv.js" tmp-rel))
+         ;; 8. Stale sidecar after editing identity file
+         (_wedit (write-file (cat pub "/adv.js") (cat id-body "EDITED")))
+         (b-stale (match (sb/static-bundle-add-manifest-asset (sb/static-bundle-empty) root "/public/adv.js"
+                           (fx+ (len id-body) 6) "\"adv-new\"" nil)
+                    ((res/Ok b) b) ((res/Err m) (error m))))
+         (r-stale (csio/compress-stream-register-sidecar b-stale pol pub-pol "/public/adv.js" (csio/sidecarinfo-rel-path gen))))
+    (unlink-all priv (list "secret.js" (csio/sidecarinfo-rel-path gen-priv)))
+    (and (chk "interrupted pre-finish sidecar rejected" (match r-interrupted ((res/Err _) t) (_ nil)))
+         (chk "interrupted .aw8-*.tmp cleaned up by next run" tmp-gone)
+         (chk "forged CRC-32 trailer rejected" (match r-forged ((res/Err _) t) (_ nil)))
+         (chk "unrelated gzip sidecar rejected" (match r-unrel ((res/Err _) t) (_ nil)))
+         (chk "outside public-prefixes rejected" (match r-prefix ((res/Err _) t) (_ nil)))
+         (chk "no-transform asset rejected" (match r-notx ((res/Err _) t) (_ nil)))
+         (chk "uncompressible image/png rejected" (match r-png ((res/Err _) t) (_ nil)))
+         (chk ".aw8-*.tmp rejected" (match r-tmp ((res/Err _) t) (_ nil)))
+         (chk "stale sidecar after identity edit rejected" (match r-stale ((res/Err _) t) (_ nil))))))
+
+;; Verify TLS 1.3 frontend answers 501 Not Implemented for RespAssetId manifest sidecars (§6.5).
+(def- test-tls-asset-501 ((b sb/StaticBundle)) -> bool (!io !fs-ro !actors !try)
+  (let* ((ck (tls/acr-tls-self-signed-cert))
+         (cert (car ck)) (key (cdr ck))
+         (pub0 (tls/acr-tls-cert-pubkey cert))
+         (pub (if (null pub0) "" pub0)))
+    (match (tsplit/tls-web-server-start 0 1 cert key (sb/static-bundle-handler b))
+      ((res/Err msg) (error (cat "FAIL: tls start: " msg)))
+      ((res/Ok ts)
+       (let* ((port (tsplit/tls-web-server-port ts))
+              (conn (tls/acr-tls-connect-pinned "127.0.0.1" port pub 5000))
+              (ok (if (null conn) nil
+                    (let ((c1 (tls/acr-tls-write conn
+                                "GET /public/asset.js HTTP/1.1\r\nHost: localhost\r\nAccept-Encoding: gzip\r\nConnection: close\r\n\r\n")))
+                      (if (null c1) nil
+                        (let ((rd (tls/acr-tls-read c1 5000)))
+                          (if (null rd) nil
+                            (progn (tls/acr-tls-close (car rd))
+                                   (status-p (cdr rd) 501)))))))))
+         (tsplit/tls-web-server-stop ts)
+         (chk "TLS frontend answers 501 on RespAssetId manifest sidecar" ok))))))
+
+;; Compile-time affine uniqueness negative test: reusing a consumed CStream handle must fail compilation.
+(def- test-cstream-uniqueness-negative ((root str)) -> bool (!fs !exec !try)
+  (let* ((src-path (cat root "/neg_uniq.aln"))
+         (out-path (cat root "/neg_uniq.elf"))
+         (prog (cat "(import web.compress_stream :as cs)\n"
+                    "(def main () -> i64\n"
+                    "  (let* (((s cs/CStream) (cs/cstream-new (cs/StreamGzip) 6))\n"
+                    "         ((_a cs/CStream) (cs/cstream-finish! s))\n"
+                    "         ((_b cs/CStream) (cs/cstream-finish! s)))\n"
+                    "    0))\n"))
+         (_w (write-file src-path prog))
+         (r (sys-exec (list "./build/alien" "--strict-types" "--caps" "none" "--lib-dir" "lib"
+                            "--file" src-path "--out-elf" out-path) ""))
+         (rc (car r))
+         (out (cat (nth 1 r) (nth 2 r))))
+    (xa-try (lambda () (sys-unlink src-path)))
+    (xa-try (lambda () (sys-unlink out-path)))
+    (chk "CStream double-finish rejected at compile time by affine uniqueness"
+         (and (not (fx= rc 0))
+              (or (fx>= (string-find out "Uniqueness" 0) 0)
+                  (fx>= (string-find out "unique" 0) 0)
+                  (fx>= (string-find out "consumed" 0) 0))))))
+
+;; Verify real web.server GET/HEAD/304/412/If-Match-star on manifest sidecar, HTML sidecar, verified br, and br POST.
+(def- test-live-server ((root str) (d br/BrotliDict)) -> bool (!io !fs-ro !fs !actors !try)
+  (let* ((pub (cat root "/public"))
+         (txt-body (rep-str "Manifest sendfile sidecar public text asset line for Wave 8!\n" 64))
+         (html-body (cat "<!doctype html><html><body>" (rep-str "<p>Public static HTML sidecar!</p>" 40) "</body></html>"))
+         (br-plain (rep-str "AlienWeb Wave 8 pure RFC 7932 Brotli static and request body compression test payload! " 20))
+         (br-bytes (hx (cat "17cb0620c4f296ea7da804446cd61599edc36f3fccbe800d38705a029c701a0006e76163ecbc40e8"
+                            "792ab20aefc16b0d4d54d0d95b4548dea1bc632af8271415e0dacab0c077fe2a7f914006")))
+         (_w1 (write-file (cat pub "/asset.js") txt-body))
+         (_w2 (write-file (cat pub "/page.html") html-body))
+         (gen-txt (match (csio/compress-stream-file root "/public/asset.js" (cs/StreamGzip) 6 1048576)
+                    ((res/Ok info) info) ((res/Err m) (error m))))
+         (gen-html (match (csio/compress-stream-file root "/public/page.html" (cs/StreamGzip) 6 1048576)
+                     ((res/Ok info) info) ((res/Err m) (error m))))
+         (pol (csio/sidecar-policy-default (list "/public/")))
+         (pub-pol (cc/CompressPublic "public-static"))
+         (b0 (match (sb/static-bundle-add-manifest-asset (sb/static-bundle-empty) root "/public/asset.js"
+                      (len txt-body) "\"txt-v1\"" nil)
+               ((res/Ok b) b) ((res/Err m) (error m))))
+         (b1 (match (csio/compress-stream-register-sidecar b0 pol pub-pol "/public/asset.js" (csio/sidecarinfo-rel-path gen-txt))
+               ((res/Ok b) b) ((res/Err m) (error m))))
+         (b2 (match (sb/static-bundle-add-manifest-asset b1 root "/public/page.html"
+                      (len html-body) "\"html-v1\"" t)
+               ((res/Ok b) b) ((res/Err m) (error m))))
+         (b3 (match (csio/compress-stream-register-sidecar b2 pol pub-pol "/public/page.html" (csio/sidecarinfo-rel-path gen-html))
+               ((res/Ok b) b) ((res/Err m) (error m))))
+         (b4 (match (sb/static-bundle-add-asset b3 root "/public/br.js" br-plain "\"br-v1\"" nil)
+               ((res/Ok b) b) ((res/Err m) (error m))))
+         (b5 (match (cstat/static-bundle-add-precompressed-br b4 "/public/br.js" br-bytes d)
+               ((res/Ok b) b) ((res/Err m) (error m))))
+         (assets (match (csio/sidecar-server-assets b5) ((res/Ok m) m) ((res/Err m) (error m))))
+         (dp (match (creq/req-decode-cfg-validate
+                      (creq/make-reqdecodecfg 65536 65536 100 8 (list (hc/CodingGzip) (hc/CodingBr)) 8388608))
+               ((res/Ok p) p) ((res/Err m) (error m))))
+         (decode (creq/mw-decompress-req dp))
+         (inner (lambda ((req wt/WebReq) (env wt/ReqEnv)) -> wt/WebResp
+                  (if (equal (wt/webreq-path req) "/echo")
+                    (match (wt/webreq-body req) ((wt/ReqBytes s) (wt/resp-text 200 s)) (_ (wt/resp-text 200 "")))
+                    (sb/static-bundle-handle-req b5 req env))))
+         (opts (srv/web-opts-with-assets (srv/default-web-opts) assets)))
+    (match (srv/web-server-start-opts 0 (funcall decode inner) opts)
+      ((res/Err msg) (error (cat "FAIL: server start: " msg)))
+      ((res/Ok server)
+       (let* ((port (srv/web-server-port server))
+              (r-get (http-req port "GET" "/public/asset.js" "Accept-Encoding: gzip\r\n" ""))
+              (etag (let ((e (wire-field r-get "etag"))) (if (null e) "" e)))
+              (r-head (http-req port "HEAD" "/public/asset.js" "Accept-Encoding: gzip\r\n" ""))
+              (r-304 (http-req port "GET" "/public/asset.js"
+                       (cat "Accept-Encoding: gzip\r\nIf-None-Match: " etag "\r\n") ""))
+              (r-412 (http-req port "GET" "/public/asset.js"
+                       (cat "Accept-Encoding: gzip\r\nIf-Match: " etag "\r\n") ""))
+              (r-star (http-req port "GET" "/public/asset.js"
+                        "Accept-Encoding: gzip\r\nIf-Match: *\r\n" ""))
+              (r-html (http-req port "GET" "/public/page.html" "Accept-Encoding: gzip\r\n" ""))
+              (r-br (http-req port "GET" "/public/br.js" "Accept-Encoding: br\r\n" ""))
+              (r-post (http-req port "POST" "/echo" "Content-Encoding: br\r\n" br-bytes)))
+         (srv/web-server-stop server)
+         (and (chk "sidecar GET 200 gzip" (and (status-p r-get 200) (equal (wire-field r-get "content-encoding") "gzip")))
+              (chk "sidecar GET weak etag" (string-eq-at etag 0 "W/\""))
+              (chk "sidecar GET Vary Accept-Encoding" (equal (wire-field r-get "vary") "Accept-Encoding"))
+              (chk "sidecar GET exactly 1 content-type" (fx= (header-count r-get "content-type") 1))
+              (chk "sidecar GET exactly 1 etag" (fx= (header-count r-get "etag") 1))
+              (chk "sidecar GET policy headers all present once"
+                   (and (fx= (header-count r-get "cache-control") 1)
+                        (fx= (header-count r-get "x-content-type-options") 1)
+                        (fx= (header-count r-get "x-frame-options") 1)
+                        (fx= (header-count r-get "referrer-policy") 1)
+                        (fx= (header-count r-get "content-security-policy") 1)))
+              (chk "sidecar GET sendfile body inflates to exact identity"
+                   (equal (df/gzip-decompress-single (resp-body r-get) (fx+ (len txt-body) 64) 8) (res/Ok txt-body)))
+              (chk "sidecar HEAD 200 matches GET length and has empty body"
+                   (and (status-p r-head 200) (equal (wire-field r-head "content-encoding") "gzip")
+                        (equal (wire-field r-head "content-length") (wire-field r-get "content-length"))
+                        (equal (resp-body r-head) "")))
+              (chk "sidecar 304 keeps weak etag, Vary, policy headers, no Content-Encoding"
+                   (and (status-p r-304 304) (equal (wire-field r-304 "etag") etag)
+                        (equal (wire-field r-304 "vary") "Accept-Encoding")
+                        (null (wire-field r-304 "content-encoding"))
+                        (fx= (header-count r-304 "cache-control") 1)
+                        (fx= (header-count r-304 "content-security-policy") 1)))
+              (chk "concrete If-Match against weak variant etag -> 412" (status-p r-412 412))
+              (chk "If-Match: * against weak variant -> 200" (status-p r-star 200))
+              (chk "HTML manifest sidecar served with allow-html and gzip"
+                   (and (status-p r-html 200) (equal (wire-field r-html "content-encoding") "gzip")
+                        (equal (df/gzip-decompress-single (resp-body r-html) (fx+ (len html-body) 64) 8)
+                               (res/Ok html-body))))
+              (chk "verified br static variant served with Content-Encoding: br"
+                   (and (status-p r-br 200) (equal (wire-field r-br "content-encoding") "br")
+                        (equal (resp-body r-br) br-bytes)))
+              (chk "opt-in br POST request decoded on server"
+                   (and (status-p r-post 200) (equal (resp-body r-post) br-plain)))
+              (test-tls-asset-501 b5)))))))
+
+;; Run all Wave 8 E2 ACR integration checks in an isolated temp directory.
+(def main () -> str (!io !fs-ro !fs !exec !actors !try)
+  (match (br/brotli-dict-load)
+    ((res/Err msg) (error (cat "FAIL: brotli-dict-load: " msg)))
+    ((res/Ok d)
+     (let* ((rnd (cs/sidecar-bytes->hex (sys-random-bytes 6)))
+            (root (cat "/tmp/w8-compress-acr-" rnd))
+            (_m1 (sys-mkdir root))
+            (_m2 (sys-mkdir (cat root "/public")))
+            (ok (and (check-brotli-vectors-file d)
+                     (test-h1-640k-sidecar root)
+                     (test-32mib-sidecars root)
+                     (test-m2-route-policy root)
+                     (test-sidecar-rejections root)
+                     (test-cstream-uniqueness-negative root)
+                     (test-live-server root d))))
+       (cleanup-dir root)
+       (if ok "PASS w8_compress_acr_test" (error "FAIL: w8_compress_acr_test"))))))

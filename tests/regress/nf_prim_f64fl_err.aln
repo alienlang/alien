@@ -1,0 +1,3 @@
+;; regress: modes=o1,o2,gc64k,eval
+;; NF #16: a non-numeric element after a BigInt keeps the f64-vec-from-list type error (registers survive the BigInt path).
+(def main () (f64-vec-len (f64-vec-from-list (list 1 1152921504606846976 -18446744073709551617 "x" 2.0))))

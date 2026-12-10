@@ -1,0 +1,238 @@
+;;; Strict zero-caps conformance for k-means++, exact KD tree, and gradient boosting.
+(import result :as res)
+(import trees :as tml)
+(import trees_kmeans :as km)
+(import optim :as o)
+(import stats_num :as n)
+(import ml.math_pure :as m)
+
+;; Reveals a rejected fitting or prediction call as a specific test failure.
+(def (unwrap a) ((v (res/Result a str))) -> a
+  (match v ((res/Ok x) x) ((res/Err e) (error e))))
+
+;; Generates the deterministic pseudo-random coordinates used by the fixtures.
+(def- step ((s i64)) -> i64 (fxmod (fx* 48271 s) 2147483647))
+
+;; Fills a matrix with points in [-2,2], using a separate seed per fixture.
+(def- randomize ((v !f64-vec) (i i64) (size i64) (seed i64)) -> f64-vec
+  (if (fx= i size) v
+    (let* ((s (step seed)) (x (f64- (f64* 4.0 (f64/ (f64 s) 2147483647.0)) 2.0)))
+      (randomize (f64-vec-set v i x) (fx+ i 1) size s))))
+
+;; Creates a packed test matrix without relying on literal-size source.
+(def- random-matrix ((size i64) (seed i64)) -> f64-vec
+  (let (((v !f64-vec) (n/fresh-f64 size))) (randomize v 0 size seed)))
+
+;; Computes a brute-force point distance independently of the tree implementation.
+(def- brute-ds ((x f64-vec) (q f64-vec) (base i64) (j i64) (dim i64) (sum f64)) -> f64
+  (if (fx= j dim) sum
+    (let ((d (f64- (f64-vec-ref q j) (f64-vec-ref x (fx+ base j)))))
+      (brute-ds x q base (fx+ j 1) dim (f64+ sum (f64* d d))))))
+
+;; Inserts a candidate in the ordered brute-force top-k array, shifting one lane at a time.
+(def- insert ((v !f64-vec) (ds f64) (id f64) (j i64) (k i64)) -> !f64-vec
+  (if (fx>= j k) v
+    (let* ((off (fx* 2 j)) (old (f64-vec-ref v off)) (prior (f64-vec-ref v (fx+ off 1))))
+      (if (or (f64< ds old) (and (f64= ds old) (f64< id prior)))
+        (insert (f64-vec-set (f64-vec-set v off ds) (fx+ off 1) id) old prior (fx+ j 1) k)
+        (insert v ds id (fx+ j 1) k)))))
+
+;; Keeps exactly the ten smallest (distance, ID) pairs among all point rows.
+(def- brute ((x f64-vec) (q f64-vec) (dim i64) (rows i64) (i i64) (v !f64-vec)) -> f64-vec
+  (if (fx= i rows) v
+    (let ((d (brute-ds x q (fx* i dim) 0 dim 0.0)))
+      (brute x q dim rows (fx+ i 1) (insert v d (f64 i) 0 10)))))
+
+;; Initializes all ten distances to an unreachable sentinel larger than the data range.
+(def- initialize ((v !f64-vec) (i i64)) -> !f64-vec
+  (if (fx= i 10) v (initialize (f64-vec-set v (fx* i 2) 1e100) (fx+ i 1))))
+
+;; Requires rank-for-rank row IDs and squared distances, not just approximate recall.
+(def- same-neighbors ((v f64-vec) (ids i32-vec) (ds f64-vec) (j i64)) -> bool
+  (or (fx= j 10)
+    (and (fx= (i32-vec-ref ids j) (f64->int (f64-vec-ref v (fx+ (fx* j 2) 1))))
+         (f64= (f64-vec-ref ds j) (f64-vec-ref v (fx* j 2))) (same-neighbors v ids ds (fx+ j 1)))))
+
+;; Compares 1,000 independent queries against exhaustive search for one dimension.
+(def- parity ((tree tml/KDTree) (x f64-vec) (rows i64) (dim i64) (i i64) (seed i64)) -> bool
+  (if (fx= i 1000) t
+    (let* ((s (step seed)) (q (random-matrix dim s)) (p (unwrap (tml/kdtree-knn tree q 10)))
+           ((v !f64-vec) (n/fresh-f64 20)) (ref (brute x q dim rows 0 (initialize v 0))))
+      (if (same-neighbors ref (tml/neighbors-indices p) (tml/neighbors-distance2 p) 0)
+        (parity tree x rows dim (fx+ i 1) s)
+        (error (cat "KD exact parity, dim=" (str dim) ", query=" (str i)))))))
+
+;; Exercises pruning in several dimensions, then checks exact edge ties and inclusive radius.
+(def- kd-case ((dim i64)) -> bool
+  (let* ((rows 271) (x (random-matrix (fx* rows dim) 13573)) (tree (unwrap (tml/kdtree-build x rows dim))))
+    (parity tree x rows dim 0 17491)))
+
+;; Verifies deterministic rank tie breaking and empty/closed-radius behavior.
+(def- kd-edges () -> bool
+  (let* ((x (f64-vec-from-list (list 0.0 1.0 0.0 -1.0 1.0 0.0 0.0 1.0)))
+         (q (f64-vec-from-list (list 0.0 0.0))) (tree (unwrap (tml/kdtree-build x 4 2)))
+         (p (unwrap (tml/kdtree-knn tree q 3))) (ids (tml/neighbors-indices p))
+         (inside (unwrap (tml/kdtree-radius tree q 1.0))) (empty (unwrap (tml/kdtree-radius tree q 0.0))))
+    (and (fx= (i32-vec-ref ids 0) 0) (fx= (i32-vec-ref ids 1) 1) (fx= (i32-vec-ref ids 2) 2)
+         (fx= (i32-vec-len (tml/neighbors-indices inside)) 4) (fx= (i32-vec-len (tml/neighbors-indices empty)) 0)
+         (res/err-p (tml/kdtree-knn tree q 0)) (res/err-p (tml/kdtree-knn tree q 5))
+         (res/err-p (tml/kdtree-radius tree q -1.0)) (res/err-p (tml/kdtree-radius tree (f64-vec-from-list nil) 1.0)))))
+
+;; Plants three Gaussian clusters with well-separated means, using the Box-Muller transform.
+(def- plant ((v !f64-vec) (i i64) (rows i64) (seed i64)) -> f64-vec
+  (if (fx= i rows) v
+    (let* ((s (step seed)) (p (step s)) (u (f64/ (f64 s) 2147483647.0)) (w (f64/ (f64 p) 2147483647.0))
+           (r (f64* 0.18 (f64sqrt (f64* -2.0 (m/log u))))) (a (f64* 6.283185307179586 w))
+           (k (f64 (fxmod i 3))) (x (f64+ (f64* 8.0 k) (f64* r (m/cos a))))
+           (y (f64+ (f64* -6.0 k) (f64* r (m/sin a)))) (off (fx* i 2)))
+      (plant (f64-vec-set (f64-vec-set v off x) (fx+ off 1) y) (fx+ i 1) rows p))))
+
+;; Checks cluster recovery without assuming the arbitrary fitted label order.
+(def- assignments ((ids i32-vec) (p i32-vec) (i i64) (rows i64)) -> bool
+  (or (fx= i rows)
+    (and (fx= (i32-vec-ref ids i) (i32-vec-ref ids (fxmod i 3)))
+         (fx= (i32-vec-ref ids i) (i32-vec-ref p i)) (assignments ids p (fx+ i 1) rows))))
+
+;; Checks planted-label recovery, fit/predict parity, and parallel determinism.
+(def- kmeans () -> bool
+  (let* ((rows 4200) ((v !f64-vec) (n/fresh-f64 (fx* rows 2))) (x (plant v 0 rows 19783))
+         (a (unwrap (tml/kmeans-fit x rows 2 3 8 42 nil)))
+         (b (unwrap (tml/kmeans-fit x rows 2 3 8 42 t)))
+         (ids (tml/kmeans-labels a)) (g (unwrap (tml/kmeans-predict b x rows t))))
+    (and (not (fx= (i32-vec-ref ids 0) (i32-vec-ref ids 1))) (not (fx= (i32-vec-ref ids 0) (i32-vec-ref ids 2)))
+         (not (fx= (i32-vec-ref ids 1) (i32-vec-ref ids 2))) (assignments ids g 0 rows)
+         (assignments ids (tml/kmeans-labels b) 0 rows)
+         (f64< (n/abs (f64- (tml/kmeans-inertia a) (tml/kmeans-inertia b))) 1e-9))))
+
+;; Computes a nonlinear regression target or the corresponding hard binary label.
+(def- targets ((x f64-vec) (v !f64-vec) (i i64) (rows i64) (binary bool)) -> f64-vec
+  (if (fx= i rows) v
+    (let* ((off (fx* i 4)) (a (f64-vec-ref x off)) (b (f64-vec-ref x (fx+ off 1)))
+           (y (f64+ (f64* (m/sin a) (m/cos b)) (n/square a)))
+           (z (if binary (if (f64> y 0.85) 1.0 0.0) y)))
+      (targets x (f64-vec-set v i z) (fx+ i 1) rows binary))))
+
+;; Computes the held-out SSE, TSS, and number of correctly classified labels.
+(def- quality ((y f64-vec) (p f64-vec) (mu f64) (i i64) (rows i64) (sse f64) (sst f64) (ok i64)) -> (tuple f64 f64 i64)
+  (if (fx= i rows) (vec sse sst ok)
+    (let ((a (f64-vec-ref y i)) (b (f64-vec-ref p i)))
+      (quality y p mu (fx+ i 1) rows (f64+ sse (n/square (f64- a b)))
+        (f64+ sst (n/square (f64- a mu))) (if (eq (f64> a 0.5) (f64> b 0.5)) (fx+ ok 1) ok)))))
+
+;; Requires strict loss reduction at each accepted tree, not just at the endpoint.
+(def- descending? ((v f64-vec) (i i64)) -> bool
+  (or (fx= i (f64-vec-len v))
+      (and (f64< (f64-vec-ref v i) (f64-vec-ref v (fx- i 1))) (descending? v (fx+ i 1)))))
+
+;; Tests generalization on an independently seeded nonlinear holdout set.
+(def- gbdt ((binary bool)) -> bool
+  (let* ((rows 1200) (held 400) (x (random-matrix (fx* rows 4) 92347)) (z (random-matrix (fx* held 4) 72347))
+         ((a !f64-vec) (n/fresh-f64 rows)) ((b !f64-vec) (n/fresh-f64 held))
+         (y (targets x a 0 rows binary)) (r (targets z b 0 held binary))
+         (opts (tml/make-gbdtoptions 45 4 16 3 0.25 0.3 0.0))
+         (fit (unwrap (if binary (tml/gbdt-fit-bin x y rows 4 opts) (tml/gbdt-fit-reg x y rows 4 opts))))
+         (p (unwrap (tml/gbdt-predict fit z held))) (q (quality r p (f64/ (f64-vec-sum r) (f64 held)) 0 held 0.0 0.0 0))
+         (score (if binary (f64/ (f64 (at q 2)) (f64 held)) (f64- 1.0 (f64/ (at q 0) (at q 1))))))
+    (cond ((not (f64> score (if binary 0.94 0.97))) (error (cat "GBDT holdout score " (str score))))
+      ((not (fx= (tml/gbdt-tree-count fit) 45)) (error "GBDT stopped before 45 trees"))
+      (t (descending? (tml/gbdt-train-loss fit) 1)))))
+
+;; Rejects NaN/Inf, mismatches, invalid labels, and empty training matrices before allocations.
+(def- rejects () -> bool
+  (let* ((v (f64-vec-from-list (list 1.0 2.0 3.0 4.0))) (empty (f64-vec-from-list nil))
+         (bad (f64-vec-from-list (list 0.0 (f64/ 0.0 0.0)))) (inf (f64-vec-from-list (list (f64/ 1.0 0.0) 0.0)))
+         (o (tml/make-gbdtoptions 2 1 2 1 0.1 0.0 0.0)))
+    (and (res/err-p (tml/kdtree-build empty 0 2)) (res/err-p (tml/kdtree-build bad 1 2))
+         (res/err-p (tml/kmeans-fit v 2 2 0 5 3 nil)) (res/err-p (tml/kmeans-fit inf 1 2 1 5 3 nil))
+         (res/err-p (tml/kmeans-fit v 2 3 1 5 3 nil)) (res/err-p (tml/gbdt-fit-bin v v 4 1 o))
+         (res/err-p (tml/gbdt-fit-reg v bad 2 2 o)) (res/err-p (tml/gbdt-fit-reg empty empty 0 1 o)))))
+
+;; Checks exact lane agreement rather than only the final fit score.
+(def- same-floats? ((x f64-vec) (y f64-vec) (i i64)) -> bool
+  (and (fx= (f64-vec-len x) (f64-vec-len y))
+    (or (fx= i (f64-vec-len x))
+      (and (f64= (f64-vec-ref x i) (f64-vec-ref y i)) (same-floats? x y (fx+ i 1))))))
+
+;; Repeating a feature creates exact split ties, even after histogram subtraction is attempted.
+(def- repeated-feature ((v !f64-vec) (i i64) (size i64) (repeat i64)) -> f64-vec
+  (if (fx= i size) v
+    (repeated-feature (f64-vec-set v i (f64 (fx/ i repeat))) (fx+ i 1) size repeat)))
+
+;; Builds multiple useful splits on a dyadic target with distinct steps.
+(def- tie-targets ((v !f64-vec) (i i64) (size i64)) -> f64-vec
+  (if (fx= i size) v
+    (let ((z (fx/ i 64)))
+      (tie-targets (f64-vec-set v i (f64+ (f64 (fx* z z)) (f64/ (f64 (fxmod i 13)) 16.0))) (fx+ i 1) size))))
+
+;; Verifies that gain certification falls back when the winner cannot be separated from a tie.
+(def- tied-histograms? () -> bool
+  (let* ((size 1024) (x (repeated-feature (f64-vec-make size 0.0) 0 size 1))
+         (z (repeated-feature (f64-vec-make (fx* size 2) 0.0) 0 (fx* size 2) 2))
+         (y (tie-targets (f64-vec-make size 0.0) 0 size)) (opts (tml/make-gbdtoptions 3 4 16 4 0.2 1.0 0.0))
+         (small (unwrap (tml/gbdt-fit-reg x y size 1 opts)))
+         (large (unwrap (tml/gbdt-fit-reg z y size 2 opts))))
+    (and (fx= (tml/gbdt-tree-count large) 3)
+      (same-floats? (tml/gbdt-train-loss small) (tml/gbdt-train-loss large) 0)
+      (same-floats? (unwrap (tml/gbdt-predict small x size)) (unwrap (tml/gbdt-predict large z size)) 0))))
+
+;; Checks the converged result and distinguishes a fixed budget from early termination.
+(def- settled-fit? () -> bool
+  (let* ((x (f64-vec-from-list (list 0.0 0.0 2.0 2.0 100.0 100.0 102.0 102.0)))
+         (a (unwrap (km/kmeans-fit x 4 2 2 20 42 nil))) (b (unwrap (km/kmeans-fit-fixed x 4 2 2 20 42 nil))))
+    (and (fx= (km/kmeans-iterations a) 1) (fx= (km/kmeans-iterations b) 20)
+      (f64= (km/kmeans-inertia a) (km/kmeans-inertia b))
+      (same-floats? (km/kmeans-centers a) (km/kmeans-centers b) 0))))
+
+;; Retains original IDs on equal distances spanning multiple leaves and inclusive tiny radii.
+(def- bucket-ties? () -> bool
+  (let* (((v !f64-vec) (f64-vec-make 384 1e-163))
+         (x (f64-vec-set (f64-vec-set (f64-vec-set v 0 0.0) 191 1e-165) 383 -1e-165))
+         (tree (unwrap (tml/kdtree-build x 384 1))) (q (f64-vec-make 1 0.0))
+         (near (unwrap (tml/kdtree-knn tree q 3))) (r (unwrap (tml/kdtree-radius tree q 1e-165)))
+         (ids (tml/neighbors-indices near)))
+    (and (fx= (i32-vec-ref ids 0) 0) (fx= (i32-vec-ref ids 1) 1) (fx= (i32-vec-ref ids 2) 2)
+      (fx= (i32-vec-len (tml/neighbors-indices r)) 3))))
+
+;; Ensures a finite gradient whose squares overflow still passes the scalar fallback.
+(def- large-gradient ((x f64-vec)) -> o/Evaluation
+  (o/make-evaluation 0.0 (f64-vec-make (f64-vec-len x) 1e200)))
+
+;; Rejects true nonfinite gradients, even when validation uses a SIMD reduction.
+(def- nonfinite-gradient ((x f64-vec)) -> o/Evaluation
+  (o/make-evaluation 0.0 (f64-vec-make (f64-vec-len x) (f64/ 1.0 0.0))))
+
+;; Keeps overflow in the diagnostic dot product separate from a nonfinite input.
+(def- gradient-overflow? () -> bool
+  (let ((x (f64-vec-make 32 0.0)))
+    (and (fx= (o/solution-iterations (unwrap (o/lbfgs-minimize large-gradient x 8 1e201 1))) 0)
+      (res/err-p (o/lbfgs-minimize nonfinite-gradient x 8 1e201 1)))))
+
+;; Generates deterministic data for larger-k k-means separation-skip parity checks.
+(def- synth-km ((v !f64-vec) (i i64) (size i64) (st i64)) -> f64-vec
+  (if (fx= i size) v
+    (let ((ns (fxmod (fx+ (fx* st 1103515245) 12345) 2147483647)))
+      (synth-km (f64-vec-set v i (f64/ (f64 ns) 2147483648.0)) (fx+ i 1) size ns))))
+
+;; Compares two packed label vectors lane by lane.
+(def- same-ints? ((x i32-vec) (y i32-vec) (i i64)) -> bool
+  (or (fx= i (i32-vec-len x))
+    (and (fx= (i32-vec-ref x i) (i32-vec-ref y i)) (same-ints? x y (fx+ i 1)))))
+
+;; Verifies k-means Hamerly + separation-skip labels match fresh kmeans-predict at larger k.
+(def- kmeans-large-k? () -> bool
+  (let* ((rows 320) (dim 4) (x (synth-km (f64-vec-make (fx* rows dim) 0.0) 0 (fx* rows dim) 17))
+         (m (unwrap (km/kmeans-fit-fixed x rows dim 64 10 42 nil)))
+         (p (unwrap (km/kmeans-predict m x rows nil))))
+    (and (fx= (km/kmeans-iterations m) 10)
+         (same-ints? (km/kmeans-labels m) p 0))))
+
+;; Runs exact search, clustering, regression, classification, and validation checks.
+(def main () -> str
+  (cond ((not (and (kd-case 3) (kd-case 8) (kd-case 12) (kd-case 16) (kd-case 17) (kd-edges))) (error "KD tree"))
+    ((not (and (kmeans) (kmeans-large-k?))) (error "k-means++")) ((not (gbdt nil)) (error "GBDT regression"))
+    ((not (gbdt t)) (error "GBDT classification")) ((not (rejects)) (error "invalid inputs"))
+    ((not (tied-histograms?)) (error "tied histogram gains"))
+    ((not (settled-fit?)) (error "fixed-budget Lloyd fit"))
+    ((not (bucket-ties?)) (error "KD leaf ties and tiny radius"))
+    ((not (gradient-overflow?)) (error "gradient finiteness fallback"))
+    (t "ALL_TESTS_PASSED")))

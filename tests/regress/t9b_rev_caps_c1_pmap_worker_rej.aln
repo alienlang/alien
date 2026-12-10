@@ -1,0 +1,13 @@
+;; regress: modes=o1,o2,gc64k,eval
+;; Merge-review C1: the same laundering inside a `pmap` worker is rejected too, where the untyped dynamic
+;; call would additionally run on a parallel worker that must stay pure.
+(struct (Router !e) (routes (list (fn (map) map !e))))
+
+(def io-fn ((m map)) -> map !io (print "PWNED") m)
+
+(def pure-evil ((r any) (m map)) -> map (funcall (car (at r 1)) m))
+
+(def worker ((r any)) -> i64 (len (pure-evil r (make-map))))
+
+(def main () -> i64 (!io !actors)
+  (let ((r (make-Router (list io-fn)))) (car (pmap worker (list r)))))

@@ -1,0 +1,15 @@
+;; regress: modes=o1,o2,gc64k,a64,notc
+;; Wave-T12 merge review Core-C2: a symbolic-length RETURN had no runtime length guard at all, so a body
+;; declared `-> (f64-vec N)` or `-> (vec T N)` could hand back a vector of any length that every caller then
+;; reads as length `N`. The guard compares the result against the parameter anchoring the same length name,
+;; and a return that really is `N` long still passes.
+(def rt-msg (e) (if (and (vecp e) (eq (at e 0) (quote err))) (at e 1) e))
+(def hide (x) x)
+(def (bad-f64 N) ((a (f64-vec N))) -> (f64-vec N) (hide (f64-vec-from-list (list 1.0))))
+(def (bad-vec N) ((a (vec i64 N))) -> (vec i64 N) (hide (vec 1)))
+(def (same-vec N) ((a (f64-vec N))) -> (f64-vec N) a)
+(def main () !try
+  (let ((v2 (hide (f64-vec-from-list (list 1.0 2.0)))))
+    (list (rt-msg (xa-try (lambda () (bad-f64 v2))))
+          (rt-msg (xa-try (lambda () (bad-vec (hide (vec 1 2))))))
+          (len (same-vec v2)))))

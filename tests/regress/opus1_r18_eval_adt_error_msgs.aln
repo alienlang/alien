@@ -1,0 +1,25 @@
+;; regress: modes=o1,o2,gc64k,eval
+;; Opus-1 R18 alien-eval parity: an ADT `match` that no arm covers raises the user-level "Match failure" (no trailing
+;; newline), and a field accessor applied to another variant raises "ADT accessor tag mismatch: <variant>-<field>", as
+;; compiled code does; alien-eval returned "Match failure\n" and "<variant>-<field>: wrong variant".
+
+;; A generic option type whose `some-val` accessor checks the variant.
+(data (Opt a) (None) (Some (val a)))
+
+;; A closed two-variant shape type.
+(data Shape (Circle (r i64)) (Rect (w i64) (h i64)))
+
+;; Reads a datum at run time so the scrutinee can lie outside the ADT's domain.
+(def op (s) (car (parse-lisp s)))
+
+;; Captures a call's value or error message as data.
+(def tr (th) !try (xa-try th))
+
+;; Exhaustive over Shape, so only an out-of-domain value falls through every arm.
+(def- area (s) (match s ((Circle r) (* 3 r)) ((Rect w h) (* w h))))
+
+;; In-domain matches and accessors, then the two error paths.
+(def main () !try
+  (list (tr (lambda () (area (Circle 2)))) (tr (lambda () (area (Rect 2 5)))) (tr (lambda () (area (op "#(circle 1)"))))
+        (tr (lambda () (area (op "5")))) (tr (lambda () (some-val (Some 4)))) (tr (lambda () (some-val (None))))
+        (tr (lambda () (rect-w (Circle 1))))))

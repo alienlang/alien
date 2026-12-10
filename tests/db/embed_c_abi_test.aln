@@ -1,0 +1,116 @@
+#!/usr/bin/env alien-run
+;;; tests/db/embed_c_abi_test.aln -- Regression tests for the AlienDB embedded C-ABI exports (lib/db/embed_c.aln)
+;;;
+;;; R61-1: alndb_bench_pk_500k, alndb_bench_idx_50k and alndb_bench_graph_200k accepted any positive row or node count
+;;;        (only the two column exports capped n_rows at 33,554,432): a 33,554,433-row PK request grew the heap to
+;;;        4 GiB for about 20 s and then failed out of memory, and every later allocating call on that thread failed
+;;;        the same way. Counts above the bound must return 0 at once with no error, and small valid requests must
+;;;        still compute.
+;;; R61-2: The PK and AlienGraph probe key (i * 2654435761) mod n wrapped the 61-bit fixnum range from i = 434,337,693 on,
+;;;        so a long run probed other keys than the C baseline, whose bit-exact checksums are the module's contract.
+;;;        434,337,700 PK lookups over 3 rows must match the closed-form checksum.
+;;; The module's export-c forms only compile into a --lib object, so tests/db/fixtures/embed_c_abi_harness.c drives
+;;; that object through its generated header: both regressions, the 61-bit i64 parameter boundary,
+;;; alndb_validate_transfer edges, alndb_wal_crc32c against an independent CRC32C, the SQLite3-verified W1/W2/W3
+;;; checksums and 8 concurrent threads. When a compiler links -fsanitize=address,undefined ($ALIEN_CLANG_BIN, then
+;;; clang, then cc), the harness runs again (without the 434M-lookup case) under ASan, UBSan and LSan.
+;;; Run from the repository root: ./tests/db/embed_c_abi_test.aln
+
+(import sh :as sh)
+
+;; Records one check into the (pass fail skip) tally and prints PASS or FAIL.
+(def- ec-check ((st (list i64)) (name str) (ok bool)) -> (list i64) !io
+  (if ok
+    (progn (print (cat "  [PASS] " name)) (list (fx+ (nth 0 st) 1) (nth 1 st) (nth 2 st)))
+    (progn (print (cat "  [FAIL] " name)) (list (nth 0 st) (fx+ (nth 1 st) 1) (nth 2 st)))))
+
+;; Records one check skipped for a missing optional tool.
+(def- ec-skip ((st (list i64)) (name str) (tool str)) -> (list i64) !io
+  (progn
+    (print (cat "  [SKIP] " name ": " tool " not found"))
+    (list (nth 0 st) (nth 1 st) (fx+ (nth 2 st) 1))))
+
+;; First C compiler found (cc, gcc, clang), or "" when there is none.
+(def- find-cc () -> str (!fs-ro !exec)
+  (let ((c1 (sh/which "cc")))
+    (if (not (null c1))
+      c1
+      (let ((c2 (sh/which "gcc")))
+        (if (not (null c2))
+          c2
+          (let ((c3 (sh/which "clang"))) (if (not (null c3)) c3 "")))))))
+
+;; True when the run exited 0 and printed the harness marker.
+(def- harness-ok-p ((r any)) -> bool
+  (and (fx= (at r 0) 0) (fx>= (string-find (at r 1) "EMBED_C_ABI_HARNESS_OK" 0) 0)))
+
+;; Compiles the harness with cc and extra flags against obj, then runs it with args under timeout(1).
+(def- run-harness ((cc str) (flags (list str)) (tmp str) (obj str) (bin str) (args (list str))) -> any !exec
+  (let ((rc (sh/exec-cmd (append (cons cc (append (list "-std=c11" "-O1" "-Wall" "-Wextra" "-Werror" "-pedantic") flags))
+                                 (list "-I" tmp "tests/db/fixtures/embed_c_abi_harness.c" obj "-pthread" "-lm" "-o" bin))
+                         "")))
+    (if (fx= (at rc 0) 0)
+      (sh/exec-cmd (append (list "timeout" "600" bin) args) "")
+      (vec 1 "" (cat "compile failed: " (at rc 2))))))
+
+;; Prints the harness stderr when a run failed, so a FAIL names its checks.
+(def- show-failure ((r any)) -> bool !io
+  (if (harness-ok-p r) t (progn (print (at r 2)) nil)))
+
+;; True when cand (a compiler path, possibly empty) links a -fsanitize=address,undefined program.
+(def- san-cc-p ((cand str) (tmp str)) -> bool !exec
+  (and (fx> (len cand) 0)
+       (fx= (at (sh/exec-cmd (list cand "-fsanitize=address,undefined" "-x" "c" "-" "-o" (cat tmp "/probe"))
+                             "int main(void) { return 0; }\n") 0)
+            0)))
+
+;; First sanitizer-capable compiler among $ALIEN_CLANG_BIN, clang and cc, or "" when none links ASan + UBSan.
+(def- find-san-cc ((tmp str)) -> str (!fs-ro !exec)
+  (let* ((env (sh/getenv "ALIEN_CLANG_BIN"))
+         (c0 (if (stringp env) env ""))
+         (w1 (sh/which "clang"))
+         (c1 (if (null w1) "" w1))
+         (w2 (sh/which "cc"))
+         (c2 (if (null w2) "" w2)))
+    (cond
+      ((san-cc-p c0 tmp) c0)
+      ((san-cc-p c1 tmp) c1)
+      ((san-cc-p c2 tmp) c2)
+      (t ""))))
+
+;; ASan + UBSan + LSan pass (quick mode) with the first sanitizer-capable compiler, else [SKIP].
+(def- sanitizer-pass ((st (list i64)) (tmp str) (obj str)) -> (list i64) (!io !fs-ro !exec)
+  (let ((scc (find-san-cc tmp)))
+    (if (fx= (len scc) 0)
+      (ec-skip st "C ABI harness under ASan + UBSan + LSan" "compiler linking -fsanitize=address,undefined ($ALIEN_CLANG_BIN, clang, cc)")
+      (let* ((r (run-harness scc (list "-g" "-fsanitize=address,undefined" "-fno-sanitize-recover=all")
+                             tmp obj (cat tmp "/harness_asan") (list "quick")))
+             (_f (show-failure r)))
+        (ec-check st "C ABI harness under ASan + UBSan + LSan" (harness-ok-p r))))))
+
+;; Builds the --lib object and header, then runs the harness natively and under sanitizers.
+(def- c-abi-checks ((st (list i64)) (tmp str) (cc str)) -> (list i64) (!io !fs-ro !exec)
+  (let* ((obj (cat tmp "/embed_c.o"))
+         (hdr (cat tmp "/alndb.h"))
+         (r1 (sh/exec-cmd (list "build/alien" "-O2" "--lib" "--lib-dir" "lib" "--file" "lib/db/embed_c.aln"
+                                "--out-obj" obj "--emit-header" hdr) ""))
+         (built (and (fx= (at r1 0) 0) (sh/file-p obj) (sh/file-p hdr)))
+         (s1 (ec-check st "build lib/db/embed_c.aln as a --lib object with its C header" built))
+         (r2 (if built (run-harness cc nil tmp obj (cat tmp "/harness") nil) (vec 1 "" (at r1 2))))
+         (_f (show-failure r2))
+         (s2 (ec-check s1 "R61-1 size bounds, R61-2 exact probe keys, i64 boundary, transfers, CRC32C, golden checksums, 8 threads"
+               (harness-ok-p r2))))
+    (if built (sanitizer-pass s2 tmp obj) s2)))
+
+;; Entry point: runs the C-ABI checks (a [SKIP] without a C compiler); exits 1 on any failure.
+(def xa-cli-main () -> i64 (!io !fs !exec)
+  (let* ((tmp (sh/mktemp-dir "alien-embed-c-abi-"))
+         (_h (print "=== AlienDB embedded C-ABI exports (lib/db/embed_c.aln) ==="))
+         (cc (find-cc))
+         (st (if (fx= (len cc) 0)
+               (ec-skip (list 0 0 0) "embed_c C-ABI harness" "cc/gcc/clang")
+               (c-abi-checks (list 0 0 0) tmp cc)))
+         (_rm (sh/rm-rf tmp))
+         (fail (nth 1 st)))
+    (print (cat "=== Summary: " (str (nth 0 st)) " PASS, " (str fail) " FAIL, " (str (nth 2 st)) " SKIP ==="))
+    (if (fx> fail 0) 1 0)))

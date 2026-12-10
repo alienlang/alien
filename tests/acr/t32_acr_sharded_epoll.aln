@@ -1,0 +1,379 @@
+;;; tests/acr/t32_acr_sharded_epoll.aln -- Sharded multi-reactor epoll, SO_REUSEPORT, and
+;;; HTTP keep-alive connection pool test.
+;;; Exercises:
+;;;   a) Sharded reactor (ALIEN_ACR_REACTORS=1|3|4) with 64 concurrent TCP clients
+;;;   b) SO_REUSEPORT multi-listener binding on same port
+;;;   c) HTTP keep-alive connection pool proving hits >= 15 over 20 requests
+;;;   d) UDP loopback, cross-shard close/kill and earlier deadline preemption
+;;;   e) Pool smuggling, exclusive binds, stale reconnect and parallel per-origin I/O
+
+(import acr_net :as net)
+(import acr_http :as http)
+(import acr_supervisor :as sup)
+
+;; Simple echo server handler for connection pool testing.
+(def- echo-handler ((req http/HttpReq)) -> http/HttpHandlerOut !io
+  (http/acr-http-response 200
+    (map "content-type" "text/plain" "connection" "keep-alive")
+    (cat "echo:" (get req ':body))))
+
+;; TCP echo actor: reads one message, echoes it back, closes.
+(def- tcp-echo-actor ((lfd i64)) -> sym (!io !actors)
+  (let ((cfd (net/acr-tcp-accept lfd 3000)))
+    (if (null cfd)
+      'accept-failed
+      (let ((data (net/acr-tcp-read cfd 4096 2000)))
+        (if (and (not (null data)) (fx> (len data) 0))
+          (net/acr-tcp-write cfd data 2000)
+          nil)
+        (net/acr-tcp-close cfd)
+        'done))))
+
+;; Spawn n echo server actors on lfd.
+(def- spawn-echo-servers ((lfd i64) (n i64)) -> bool (!io !actors)
+  (if (fx<= n 0) t
+    (progn (spawn tcp-echo-actor (list lfd)) (spawn-echo-servers lfd (fx- n 1)))))
+
+;; Run one TCP echo client, returning 1 if round-trip succeeded.
+(def- tcp-echo-one ((port i64) (idx i64)) -> i64 !io
+  (let* ((msg (cat "hello-" (str idx)))
+         (fd (net/acr-tcp-connect "127.0.0.1" port 2000)))
+    (if (null fd) 0
+      (progn
+        (net/acr-tcp-write fd msg 2000)
+        (let ((resp (net/acr-tcp-read fd 4096 2000)))
+          (net/acr-tcp-close fd)
+          (if (and (not (null resp)) (equal resp msg)) 1 0))))))
+
+;; Starts independent TCP clients so several shards have waiters at the same time.
+(def- spawn-tcp-clients ((parent (pid i64)) (port i64) (i i64) (n i64)) -> bool (!io !actors)
+  (if (fx>= i n) t
+    (progn
+      (spawn (lambda () (send parent (tcp-echo-one port i))) nil)
+      (spawn-tcp-clients parent port (fx+ i 1) n))))
+
+;; Collects every client result, failing on a lost or unsuccessful exchange.
+(def- collect-tcp-clients ((n i64)) -> bool !actors
+  (if (fx= n 0) t
+    (let ((reply (recv-timeout 3000)))
+      (and (not (null reply)) (equal (cdr reply) 1) (collect-tcp-clients (fx- n 1))))))
+
+;; Test a) Sharded reactor with 64 concurrent TCP clients.
+(def- test-sharded-tcp () -> bool (!io !actors)
+  (let ((lp (net/acr-tcp-listen 0)))
+    (if (null lp) nil
+      (let* ((lfd (car lp))
+             (port (cdr lp)))
+        (spawn-echo-servers lfd 64)
+        (spawn-tcp-clients (self) port 0 64)
+        (let ((ok (collect-tcp-clients 64)))
+          (net/acr-tcp-close lfd)
+          ok)))))
+
+;; Probes both reuseport accept queues and requires actual accepts on each listener.
+(def- reuseport-accepts ((port i64) (a i64) (b i64) (n i64) (na i64) (nb i64)) -> bool !io
+  (if (fx= n 0) (and (fx> na 0) (fx> nb 0))
+    (let ((client (net/acr-tcp-connect-opt "127.0.0.1" port 1000)))
+      (if (null client) nil
+        (let* ((ca (net/acr-tcp-accept-opt a 0))
+               (cb (if (null ca) (net/acr-tcp-accept-opt b 0) nil))
+               (accepted (if (null ca) cb ca)))
+          (net/acr-tcp-close client)
+          (if (null accepted) nil
+            (progn
+              (net/acr-tcp-close accepted)
+              (reuseport-accepts port a b (fx- n 1)
+                (if (null ca) na (fx+ na 1)) (if (null cb) nb (fx+ nb 1))))))))))
+
+;; Test b) SO_REUSEPORT multi-listener binding and kernel accept sharding.
+(def- test-reuseport () -> bool !io
+  (let ((lp0 (net/acr-tcp-listen-reuseport-opt 0)))
+    (if (null lp0) nil
+      (let* ((port (cdr lp0))
+             (lfd0 (car lp0))
+             (lp1 (net/acr-tcp-listen-reuseport-opt port)))
+        (if (null lp1) (progn (net/acr-tcp-close lfd0) nil)
+          (let* ((lfd1 (car lp1))
+                 (ok (reuseport-accepts port lfd0 lfd1 64 0 0)))
+            (net/acr-tcp-close lfd0)
+            (net/acr-tcp-close lfd1)
+            ok))))))
+
+;; Send N pool requests and count successes.
+(def- pool-request-loop ((pool (pid http/HttpPoolCmd)) (port i64) (i i64) (n i64) (ok i64)) -> i64 (!io !actors)
+  (if (fx>= i n) ok
+    (let ((resp (http/acr-http-pool-request pool "127.0.0.1" port "POST" "/echo"
+                  (map "content-type" "text/plain") (cat "req-" (str i)) 5000)))
+      (pool-request-loop pool port (fx+ i 1) n
+        (if (and (not (null resp)) (mapp resp))
+          (let ((r (if (fx= 0 1) 'r resp)))
+            (if (and (has r ':status) (fx= (get r ':status) 200)
+                     (equal (get r ':body) (cat "echo:req-" (str i))))
+              (fx+ ok 1) ok))
+          ok)))))
+
+;; Test c) HTTP keep-alive connection pool.
+(def- test-http-pool () -> bool (!io !actors !dyn)
+  (let ((srv (http/acr-http-serve 0 echo-handler)))
+    (if (null srv)
+      nil
+      (let* ((port (http/acr-http-port srv))
+             (pool (http/acr-http-pool-start 4 5000))
+             (ok-count (pool-request-loop pool port 0 20 0))
+             (stats (http/acr-http-pool-stats pool))
+             (hits (if (has stats 'hits) (get stats 'hits) 0))
+             (pool-stopped (http/acr-http-pool-stop pool))
+             (server-stopped (http/acr-http-stop srv))
+             (rebound (net/acr-tcp-listen-opt port)))
+        (if (not (null rebound)) (net/acr-tcp-close (car rebound)) nil)
+        (and (fx= ok-count 20) (fx= hits 19) pool-stopped server-stopped (not (null rebound)))))))
+
+;; Test d) UDP clients exercise the sharded reactor.
+(def- test-udp-sharded () -> bool !io
+  (let ((bp (net/acr-udp-bind-opt "" 0)))
+    (if (null bp) nil
+      (let* ((fd (car bp))
+             (port (cdr bp))
+             (sent (net/acr-udp-send-to-opt fd "127.0.0.1" port "hello-udp" 2000)))
+        (if (null sent)
+          (progn (net/acr-udp-close fd) nil)
+          (let ((recv (net/acr-udp-recv-from-opt fd 4096 2000)))
+            (net/acr-udp-close fd)
+            (and (not (null recv)) (equal (car recv) "hello-udp"))))))))
+
+;; Rejects the exact chunked smuggling payload before it can poison the victim's pooled request.
+(def- test-smuggling () -> bool (!io !actors !dyn)
+  (let* ((srv (http/acr-http-start 0 echo-handler (map)))
+         (pool (http/acr-http-pool-start 4 5000)))
+    (if (null srv) (progn (http/acr-http-pool-stop pool) nil)
+      (let* ((port (http/acr-http-port srv))
+             (victim "GET /second HTTP/1.1\r\nAuthorization: secret\r\nHost: x\r\nConnection: keep-alive\r\n\r\n")
+             (attack (cat "0\r\n\r\nPOST /steal HTTP/1.1\r\nHost: x\r\nContent-Length: "
+                       (str (len victim)) "\r\n\r\n"))
+             (a (http/acr-http-pool-request pool "127.0.0.1" port "POST" "/first"
+                  (map "transfer-encoding" "chunked") attack 1000))
+             (ows (http/acr-http-pool-request pool "127.0.0.1" port "POST" "/first"
+                    (map " \tTransfer-Encoding\t " "chunked") attack 1000))
+             (cl (http/acr-http-pool-request pool "127.0.0.1" port "POST" "/first"
+                   (map "Content-Length" "0" "content-length" "100") attack 1000))
+             (conn (http/acr-http-pool-request pool "127.0.0.1" port "GET" "/first"
+                     (map "Connection" "upgrade") "" 1000))
+             (v (http/acr-http-pool-request pool "127.0.0.1" port "GET" "/second"
+                  (map "Authorization" "secret") "" 1000)))
+        (http/acr-http-pool-stop pool)
+        (http/acr-http-stop srv)
+        (and (null a) (null ows) (null cl) (null conn) (not (null v))
+             (equal (get v ':body) "echo:"))))))
+
+;; Default starts must fail closed on a taken port, even with multiple concurrent acceptors.
+(def- test-exclusive-port () -> bool (!io !actors !dyn)
+  (let ((a (http/acr-http-start 0 echo-handler (map))))
+    (if (null a) nil
+      (let ((b (http/acr-http-start (http/acr-http-port a) echo-handler (map))))
+        (if (not (null b)) (http/acr-http-stop b) nil)
+        (http/acr-http-stop a)
+        (null b)))))
+
+;; A raw upstream closes after the first framed response, leaving a stale socket in the pool.
+(def- stale-upstream ((lfd i64) (parent (pid sym))) -> sym (!io !actors)
+  (let ((fd (net/acr-tcp-accept-opt lfd 2000)))
+    (if (null fd) (send parent 'stale-failed)
+      (progn
+        ;; Leave request bytes unread so close resets the idle connection rather than just sending FIN.
+        (net/acr-tcp-read-opt fd 1 2000)
+        (net/acr-tcp-write-opt fd "HTTP/1.1 200 OK\r\nContent-Length: 3\r\n\r\none" 2000)
+        (recv-timeout 50)
+        (net/acr-tcp-close fd)
+        (send parent 'stale-closed)))
+    (let ((next (net/acr-tcp-accept-opt lfd 2000)))
+      (if (not (null next))
+        (progn
+          (net/acr-tcp-read-opt next 4096 2000)
+          (net/acr-tcp-write-opt next "HTTP/1.1 200 OK\r\nContent-Length: 3\r\nConnection: close\r\n\r\ntwo" 2000)
+          (net/acr-tcp-close next)) nil))
+    'done))
+
+;; Builds a request body large enough to leave unread data in the upstream receive queue.
+(def- unread-body ((n i64) (body str)) -> str
+  (if (fx= n 0) body (unread-body (fx- n 1) (cat body body))))
+
+;; Idempotent requests reconnect after EOF/reset without counting a stale socket as a hit.
+(def- test-stale-reconnect () -> bool (!io !actors)
+  (let ((lp (net/acr-tcp-listen-opt 0)))
+    (if (null lp) nil
+      (let* ((pool (http/acr-http-pool-start 4 5000))
+             (worker (spawn stale-upstream (list (car lp) (self))))
+             (a (http/acr-http-pool-request pool "127.0.0.1" (cdr lp) "GET" "/one" nil
+                  (unread-body 13 "x") 1000))
+             (closed (recv-match ('stale-closed t) ((:after 2000) nil)))
+             (b (http/acr-http-pool-request pool "127.0.0.1" (cdr lp) "GET" "/two" nil "" 1000))
+             (counts (http/acr-http-pool-stats pool)))
+        (http/acr-http-pool-stop pool)
+        (net/acr-tcp-close (car lp))
+        (and closed (not (null a)) (not (null b))
+             (equal (get a ':body) "one") (equal (get b ':body) "two")
+             (fx= (get counts 'hits) 0) (fx= (get counts 'misses) 2))))))
+
+;; Sends an upstream response with optional delayed forbidden data to test the pool reuse contract.
+(def- framing-upstream ((lfd i64) (wire str) (late str)) -> sym (!io !actors)
+  (let ((fd (net/acr-tcp-accept-opt lfd 2000)))
+    (if (null fd) 'failed
+      (progn
+        (net/acr-tcp-read-opt fd 4096 2000)
+        (net/acr-tcp-write-opt fd wire 2000)
+        (recv-timeout 100)
+        (if (fx> (len late) 0) (net/acr-tcp-write-opt fd late 2000) nil)
+        (net/acr-tcp-close fd)
+        'done))))
+
+;; Only exact Content-Length or terminated chunked responses may be returned to idle storage.
+(def- framing-case ((wire str) (late str) (expected-idle i64)) -> bool (!io !actors)
+  (let ((lp (net/acr-tcp-listen-opt 0)))
+    (if (null lp) nil
+      (let* ((pool (http/acr-http-pool-start 2 5000))
+             (worker (spawn framing-upstream (list (car lp) wire late)))
+             (r (http/acr-http-pool-request pool "127.0.0.1" (cdr lp) "GET" "/" nil "" 1000))
+             (stats (http/acr-http-pool-stats pool)))
+        (http/acr-http-pool-stop pool)
+        (net/acr-tcp-close (car lp))
+        (fx= (get stats 'idle) expected-idle)))))
+
+;; Covers exact framing, trailing garbage, duplicate lengths and delayed bodies on 204/304.
+(def- test-pool-framing () -> bool (!io !actors)
+  (and
+    (framing-case "HTTP/1.1 200 OK\r\nContent-Length: 2\r\n\r\nok" "" 1)
+    (framing-case "HTTP/1.1 200 OK\r\nTransfer-Encoding: chunked\r\n\r\n2\r\nok\r\n0\r\n\r\n" "" 1)
+    (framing-case "HTTP/1.1 200 OK\r\nContent-Length: 2\r\n\r\nokgarbage" "" 0)
+    (framing-case "HTTP/1.1 200 OK\r\nTransfer-Encoding: chunked\r\n\r\n2\r\nok\r\n0\r\n\r\ngarbage" "" 0)
+    (framing-case "HTTP/1.1 200 OK\r\nContent-Length: 2\r\nContent-Length: 2\r\n\r\nok" "" 0)
+    (framing-case "HTTP/1.1 200 OK\r\nContent-Length: 2\r\nConnection: close\r\n\r\nok" "" 0)
+    (framing-case "HTTP/1.1 204 No Content\r\n\r\n" "forbidden" 0)
+    (framing-case "HTTP/1.1 304 Not Modified\r\n\r\n" "forbidden" 0)))
+
+;; Each slow request announces entry so the test measures fast requests during real pending I/O.
+(def- slow-handler ((parent (pid sym)) (req http/HttpReq)) -> http/HttpHandlerOut (!io !actors)
+  (if (equal (get req ':path) "/slow")
+    (progn (send parent 'entered) (recv-timeout 1500)) nil)
+  (http/acr-http-response 200 (map) "parallel"))
+
+;; Launches a slow request without involving the pool manager in its TCP I/O.
+(def- slow-client ((parent (pid sym)) (pool (pid http/HttpPoolCmd)) (port i64)) -> sym (!io !actors)
+  (let ((r (http/acr-http-pool-request pool "127.0.0.1" port "GET" "/slow" nil "" 3000)))
+    (send parent (if (and (not (null r)) (equal (get r ':body) "parallel")) 'slow-ok 'slow-failed))
+    'done))
+
+;; A slow origin and two simultaneous requests to that origin must not block fast exchanges.
+(def- test-pool-parallel () -> bool (!io !actors !dyn)
+  (let* ((me (self))
+         (slow (http/acr-http-start 0 (lambda (req) (slow-handler me req)) (map)))
+         (fast (http/acr-http-start 0 echo-handler (map)))
+         (pool (http/acr-http-pool-start 2 5000)))
+    (if (or (null slow) (null fast))
+      (progn
+        (if (not (null slow)) (http/acr-http-stop slow) nil)
+        (if (not (null fast)) (http/acr-http-stop fast) nil)
+        (http/acr-http-pool-stop pool) nil)
+      (let* ((a (spawn slow-client (list me pool (http/acr-http-port slow))))
+             (entered (recv-match ('entered t) ((:after 1000) nil)))
+             (b (spawn slow-client (list me pool (http/acr-http-port slow))))
+             (entered2 (recv-match ('entered t) ((:after 500) nil)))
+             (start (net/acr-monotonic-ns))
+             (r1 (http/acr-http-pool-request pool "127.0.0.1" (http/acr-http-port fast) "GET" "/" nil "" 500))
+             (r2 (http/acr-http-pool-request pool "127.0.0.1" (http/acr-http-port slow) "GET" "/fast" nil "" 500))
+             (elapsed (fx- (net/acr-monotonic-ns) start))
+             (done1 (recv-match ('slow-ok t) ((:after 3000) nil)))
+             (done2 (recv-match ('slow-ok t) ((:after 3000) nil)))
+             (counts (http/acr-http-pool-stats pool)))
+        (http/acr-http-pool-stop pool)
+        (http/acr-http-stop slow)
+        (http/acr-http-stop fast)
+        (and entered entered2 done1 done2 (not (null r1)) (not (null r2))
+             (fx< elapsed 800000000) (fx= (get counts 'idle) 3))))))
+
+;; Parks a UDP waiter with an announced deadline and reports cancellation/timeout to its parent.
+(def- udp-waiter ((parent (pid sym)) (fd i64) (timeout i64)) -> sym (!io !actors)
+  (send parent 'park-ready)
+  (let ((r (net/acr-udp-recv-from-opt fd 64 timeout)))
+    (send parent (if (null r) 'park-woke 'park-data)))
+  'done)
+
+;; Closing and killing waiters sweeps all shards; repeated sockets cover distinct fd routes.
+(def- test-cancel-one () -> bool (!io !actors)
+  (let ((bp (net/acr-udp-bind-opt "" 0)))
+    (if (null bp) nil
+      (let* ((fd (car bp))
+             (p (spawn udp-waiter (list (self) fd 5000)))
+             (ready (recv-match ('park-ready t) ((:after 1000) nil)))
+             (pause (recv-timeout 30))
+             (closed (net/acr-udp-close fd))
+             (woke (recv-match ('park-woke t) ((:after 500) nil)))
+             (bp2 (net/acr-udp-bind-opt "" 0)))
+        (if (null bp2) nil
+          (let* ((victim (spawn udp-waiter (list (self) (car bp2) 5000)))
+                 (mon (monitor victim))
+                 (ready2 (recv-match ('park-ready t) ((:after 1000) nil)))
+                 (pause2 (recv-timeout 30))
+                 (kill (sup/exit-actor victim 'kill))
+                 (down (recv-match
+                         ((list 'down who reason) :when (equal who victim) (eq reason 'error))
+                         ((:after 500) nil))))
+            (net/acr-udp-close (car bp2))
+            (and ready closed woke ready2 down)))))))
+
+;; Exercises cancellation on enough freshly bound sockets to span non-power-of-two shard counts.
+(def- test-cancel-shards ((n i64)) -> bool (!io !actors)
+  (if (fx= n 0) t
+    (let ((reserve (net/acr-udp-bind-opt "" 0)))
+      (if (null reserve) nil
+        (let ((ok (and (test-cancel-one) (test-cancel-shards (fx- n 1)))))
+          (net/acr-udp-close (car reserve))
+          ok)))))
+
+;; A short deadline added behind a long waiter on the same fd must preempt the old hint.
+(def- test-deadline-hint () -> bool (!io !actors)
+  (let ((bp (net/acr-udp-bind-opt "" 0)))
+    (if (null bp) nil
+      (let* ((fd (car bp))
+             (long (spawn udp-waiter (list (self) fd 5000)))
+             (ready (recv-match ('park-ready t) ((:after 1000) nil)))
+             (pause (recv-timeout 30))
+             (start (net/acr-monotonic-ns))
+             (short (spawn udp-waiter (list (self) fd 40)))
+             (ready2 (recv-match ('park-ready t) ((:after 500) nil)))
+             (short-woke (recv-match ('park-woke t) ((:after 300) nil)))
+             (elapsed (fx- (net/acr-monotonic-ns) start)))
+        (net/acr-udp-close fd)
+        (let ((long-woke (recv-match ('park-woke t) ((:after 500) nil))))
+          (and ready ready2 short-woke long-woke (fx< elapsed 250000000)))))))
+
+;; Main test driver.
+(def xa-cli-main () -> i64 (!io !actors !dyn)
+  (let* ((tcp-ok (test-sharded-tcp))
+         (reuse-ok (test-reuseport))
+         (pool-ok (test-http-pool))
+         (udp-ok (test-udp-sharded))
+         (smuggle-ok (test-smuggling))
+         (exclusive-ok (test-exclusive-port))
+         (stale-ok (test-stale-reconnect))
+         (framing-ok (test-pool-framing))
+         (parallel-ok (test-pool-parallel))
+         (cancel-ok (test-cancel-shards 4))
+         (deadline-ok (test-deadline-hint)))
+    (if (and tcp-ok reuse-ok pool-ok udp-ok smuggle-ok exclusive-ok stale-ok framing-ok parallel-ok cancel-ok deadline-ok)
+      (progn
+        (print "PASS t32_acr_sharded_epoll: tcp reuseport pool udp smuggling exclusive reset parallel cancel deadline")
+        0)
+      (progn
+        (print-err (cat "FAIL t32_acr_sharded_epoll:"
+                     (if tcp-ok "" " tcp=FAIL")
+                     (if reuse-ok "" " reuseport=FAIL")
+                     (if pool-ok "" " pool=FAIL")
+                     (if udp-ok "" " udp=FAIL")
+                     (if smuggle-ok "" " smuggling=FAIL")
+                     (if exclusive-ok "" " exclusive-port=FAIL")
+                     (if stale-ok "" " stale-reconnect=FAIL")
+                     (if framing-ok "" " framing=FAIL")
+                     (if parallel-ok "" " parallel-pool=FAIL")
+                     (if cancel-ok "" " cancel=FAIL")
+                     (if deadline-ok "" " deadline=FAIL")))
+        1))))

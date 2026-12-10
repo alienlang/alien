@@ -1,0 +1,201 @@
+;;; Validate the JSON wire shape before the Wasm adapter hands a snapshot to the shell.
+;;; This is a caller-owned simulation snapshot, not authenticated kernel state.
+
+(module os_snapshot
+  (export os-valid-snapshot-p)
+
+  (import json :as json)
+  (import os_kernel :as k)
+  (import os_capstone_demo :as cap)
+
+  ;; Read a bounded i64 field from `m`, returning `-1` when absent or out of range.
+  (def- num-fld ((m (map str any)) (k str)) -> i64
+    (k/os-as-i64 (get-or m k nil) -1))
+
+  ;; True when field `k` in `m` equals `v`.
+  (def- eq-fld ((m (map str any)) (k str) (v any)) -> bool
+    (equal (get-or m k nil) v))
+
+  ;; Keep counters in the range understood by the pure demo kernel.
+  (def- counter-p ((v any) (lo i64)) -> bool
+    (fx>= (k/os-as-i64 v -1) lo))
+
+  ;; Look up an untyped JSON reference only after checking its key type.
+  (def- reference-p ((table (map str any)) (key any)) -> bool
+    (and (stringp key) (has table key)))
+
+  ;; Reject non-canonical numeric suffixes and bound identifier arithmetic.
+  (def- id-number-loop ((s str) (i i64) (n i64) (acc i64)) -> i64
+    (if (fx= i n)
+      acc
+      (let ((d (fx- (byte s i) 48)))
+        (if (or (fx< d 0) (fx> d 9)) -1
+          (id-number-loop s (fx+ i 1) n (fx+ (fx* acc 10) d))))))
+
+  ;; Match a canonical one-letter prefix followed by zero or a positive decimal ID.
+  (def- id-number ((v any) (prefix i64)) -> i64
+    (if (not (stringp v)) -1
+      (let ((n (len v)))
+        (if (or (fx< n 2) (fx> n 10) (not (fx= (byte v 0) prefix))
+                (and (fx> n 2) (fx= (byte v 1) 48))) -1
+          (id-number-loop v 1 n 0)))))
+
+  ;; Check the seven fixed domain records and immutable boot metadata in boot ID order.
+  (def- domains-p ((specs (vec any)) (doms (map str any)) (i i64)) -> bool
+    (if (fx= i (len specs)) t
+      (let* ((spec (at specs i)) (nm (at spec 0)) (d (get-or doms nm nil)))
+        (and (mapp d) (fx= (map-len d) 7)
+             (fx= (num-fld d "id") i) (eq-fld d "name" nm)
+             (eq-fld d "role" (at spec 1)) (eq-fld d "supervisor" (at spec 2))
+             (eq-fld d "status" "running")
+             (let ((rs (num-fld d "restarts")))
+               (if (or (equal nm "kernel") (equal nm "init")) (fx= rs 0) (fx>= rs 0)))
+             (fx= (num-fld d "heap_kb") (at spec 3))
+             (domains-p specs doms (fx+ i 1))))))
+
+  ;; Verify immutable object metadata and authoritative epoch; `invalidate-object` only retires at epoch 10^12.
+  (def- objects-p ((specs (vec any)) (objs (map str any)) (i i64)) -> bool
+    (if (fx= i (len specs)) t
+      (let* ((spec (at specs i)) (id (at spec 0)) (o (get-or objs id nil)))
+        (and (mapp o) (fx= (map-len o) 6) (eq-fld o "id" id)
+             (eq-fld o "kind" (at spec 1)) (eq-fld o "name" (at spec 2))
+             (eq-fld o "owner" (at spec 3)) (counter-p (get-or o "epoch" nil) 1)
+             (let ((active (get-or o "active" nil))
+                   (ep (num-fld o "epoch")))
+               (and (json/json-bool-p active) (or (json/json-true-p active) (fx= ep 1000000000000))))
+             (objects-p specs objs (fx+ i 1))))))
+
+  ;; Check root authority against boot; derived slots must follow earlier, attenuated GRANT parents.
+  (def- parent-p ((caps (map str any)) (c (map str any)) (num i64) (rights i64)) -> bool
+    (if (fx<= num 7)
+      (let ((spec (at (k/os-root-cap-specs) (fx- num 1))))
+        (and (fx= (map-len c) 7) (not (has c "parent"))
+             (equal (get c "obj_id") (at spec 1)) (equal (get c "owner") (at spec 2))
+             (fx= rights (at spec 3)) (fx= (get c "obj_epoch") 1)))
+      (let* ((pid (get-or c "parent" nil)) (pnum (id-number pid 99))
+             (p (if (fx>= pnum 1) (get-or caps pid nil) nil)))
+        (and (fx= (map-len c) 8) (fx>= pnum 1) (fx< pnum num) (mapp p)
+             (equal (get-or p "obj_id" nil) (get c "obj_id"))
+             (equal (get-or p "obj_epoch" nil) (get c "obj_epoch"))
+             (let ((pr (num-fld p "rights")))
+               (and (fx>= pr 0) (fx= (fxand pr 32) 32) (fx= (fxand pr rights) rights)))))))
+
+  ;; Check complete slot IDs, references, rights, and the acyclic delegation forest of depth at most 8.
+  (def- caps-p ((ids (list str)) (caps (map str any)) (objs (map str any)) (doms (map str any)) (limit i64)) -> bool
+    (if (null ids) t
+      (let* ((id (car ids)) (num (id-number id 99)) (c (get caps id)))
+        (and (fx>= num 1) (fx< num limit) (mapp c) (equal (get-or c "id" nil) id)
+             (reference-p doms (get-or c "owner" nil))
+             (let* ((oid (get-or c "obj_id" nil))
+                    (o (if (stringp oid) (get-or objs oid nil) nil))
+                    (ep (num-fld c "obj_epoch"))
+                    (rights (num-fld c "rights"))
+                    (slot-epoch (num-fld c "slot_epoch"))
+                    (active (get-or c "active" nil)))
+               (and (mapp o) (fx>= ep 1) (fx<= ep (get o "epoch"))
+                    (fx>= rights 0) (fx<= rights 255) (json/json-bool-p active)
+                    (if (json/json-true-p active) (fx= slot-epoch 1) (fx> slot-epoch 1))
+                    (parent-p caps c num rights)
+                    ;; The walk stops one hop past the limit, so a hostile chain costs O(8) per slot here too.
+                    (fx<= (k/os-cap-depth caps c) (k/os-max-derive-depth))))
+             (caps-p (cdr ids) caps objs doms limit)))))
+
+  ;; Find a domain among the earlier entries of a bounded tombstone vector.
+  (def- seen-owner-p ((xs (vec any)) (owner str) (end i64)) -> bool
+    (and (fx> end 0)
+         (let ((i (fx- end 1)))
+           (or (equal (at xs i) owner) (seen-owner-p xs owner i)))))
+
+  ;; Require unique former owners and a tombstone for the most recent owner.
+  (def- tombstones-p ((xs (vec any)) (doms (map str any)) (prev str) (i i64) (found bool)) -> bool
+    (if (fx= i (len xs)) found
+      (let ((owner (at xs i)))
+        (and (reference-p doms owner) (not (seen-owner-p xs owner i))
+             (tombstones-p xs doms prev (fx+ i 1) (or found (equal owner prev)))))))
+
+  ;; Check that frame states are compatible with move counts, tombstones, and reclamation.
+  (def- frame-history-p ((f (map str any)) (doms (map str any))) -> bool
+    (let ((state (get-or f "state" nil)) (owner (get f "owner")) (prev (get-or f "prev_owner" nil))
+          (moves (num-fld f "moves")) (ts (get-or f "tombstones" nil)))
+      (and (vecp ts) (fx<= (len ts) 7) (fx>= moves 0)
+           (cond
+             ((equal state "owned") (and (fx= moves 0) (fx= (len ts) 0) (equal prev "")))
+             ((equal state "moved")
+              (and (fx<= (len ts) moves) (not (equal owner prev)) (reference-p doms prev)
+                   (tombstones-p ts doms prev 0 nil)))
+             ((equal state "reclaimed")
+              (and (fx<= (len ts) (fx+ moves 1)) (equal owner "kernel") (equal (get f "data") "")
+                   (not (equal prev "kernel")) (not (equal prev "init"))
+                   (reference-p doms prev) (tombstones-p ts doms prev 0 nil)))
+             (t nil)))))
+
+  ;; Check one row per provisioned physical frame and verify total frame moves equal next_ipc - 1.
+  (def- frames-p ((ids (list str)) (frames (map str any)) (doms (map str any)) (limit i64) (budget i64) (acc i64)) -> bool
+    (if (null ids) (fx= acc budget)
+      (let* ((id (car ids)) (num (id-number id 102)) (f (get frames id)))
+        (and (fx>= num 0) (fx< num limit) (mapp f) (fx= (map-len f) 8)
+             (eq-fld f "id" id) (reference-p doms (get-or f "owner" nil))
+             (let ((label (get-or f "label" nil)) (data (get-or f "data" nil)))
+               (and (stringp label) (fx>= (len label) 1) (fx<= (len label) 64) (k/os-text-safe-p label nil)
+                    (stringp data) (fx<= (len data) 4096)))
+             (frame-history-p f doms)
+             (let ((mv (get f "moves")))
+               (and (fx<= mv (fx- budget acc))
+                    (frames-p (cdr ids) frames doms limit budget (fx+ acc mv))))))))
+
+  ;; Compare a retained move to the frame and enforce owner continuity across the retained suffix.
+  (def- ipc-history-p ((fr (map str any)) (src str) (dst str) (retained i64) (next-src str)) -> bool
+    (let ((ts (get fr "tombstones"))
+          (st (get fr "state")))
+      (and (fx>= (get fr "moves") retained)
+        (seen-owner-p ts src (len ts))
+        (cond
+          ((fx> retained 1) (equal dst next-src))
+          ((equal st "reclaimed") (equal dst (get fr "prev_owner")))
+          (t
+           (and (equal dst (get fr "owner")) (equal src (get fr "prev_owner"))))))))
+
+  ;; Validate the bounded IPC suffix backwards, counting retained moves and verifying per-frame transfer chains.
+  (def- ipc-p ((xs (vec any)) (i i64) (seq i64) (doms (map str any)) (frames (map str any))
+               (counts (map str i64)) (next-srcs (map str str))) -> bool
+    (if (fx< i 0) t
+      (let ((x (at xs i)))
+        (and (mapp x) (fx= (map-len x) 5) (fx>= seq 1) (fx= (num-fld x "seq") seq)
+             (fx= (num-fld x "bytes") 4096)
+             (let ((id (get-or x "frame" nil)) (src (get-or x "src" nil)) (dst (get-or x "dst" nil)))
+               (and (reference-p frames id) (reference-p doms src) (reference-p doms dst) (not (equal src dst))
+                    (let ((retained (fx+ (get-or counts id 0) 1)))
+                      (and (ipc-history-p (get frames id) src dst retained (get-or next-srcs id ""))
+                           (ipc-p xs (fx- i 1) (fx- seq 1) doms frames (put counts id retained) (put next-srcs id src))))))))))
+
+  ;; Enforce the same per-entry audit byte limit and display-safe text rule as the kernel producer.
+  (def- audit-p ((xs (vec any)) (i i64)) -> bool
+    (or (fx= i (len xs))
+        (let ((line (at xs i)))
+          (and (stringp line) (fx<= (len line) 256) (k/os-text-safe-p line nil) (audit-p xs (fx+ i 1))))))
+
+  ;; Check the fixed envelope, then the referenced tables in dependency order.
+  (def os-valid-snapshot-p ((st any)) -> bool
+    (and (mapp st)
+         (let ((has-cap (has st "capstone")))
+           (and (fx= (map-len st) (if has-cap 13 12))
+                (or (not has-cap) (cap/os-cap-valid-p (get st "capstone")))))
+         (let* ((doms (get-or st "domains" nil)) (objs (get-or st "objects" nil))
+                (caps (get-or st "caps" nil)) (frames (get-or st "frames" nil))
+                (fs (get-or st "fs" nil)) (ipc (get-or st "ipc" nil)) (audit (get-or st "audit" nil))
+                (nc (num-fld st "next_cap"))
+                (nf (num-fld st "next_frame"))
+                (ni (num-fld st "next_ipc")))
+           (and (counter-p (get-or st "tick" nil) 1) (fx= (num-fld st "next_obj") 5)
+                (mapp doms) (fx= (map-len doms) 7)
+                (domains-p (k/os-domain-specs) doms 0)
+                (mapp objs) (fx= (map-len objs) 4) (objects-p (k/os-object-specs) objs 0)
+                (mapp caps) (fx>= nc 8) (fx= (map-len caps) (fx- nc 1))
+                (caps-p (map-keys caps) caps objs doms nc)
+                (mapp frames) (fx>= nf 8) (fx= (map-len frames) nf)
+                (fx>= ni 1)
+                (frames-p (map-keys frames) frames doms nf (fx- ni 1) 0)
+                (k/os-valid-ramfs-p fs)
+                (vecp ipc) (fx= (len ipc) (if (fx> ni 20) 20 (fx- ni 1)))
+                (or (fx= (len ipc) 0) (ipc-p ipc (fx- (len ipc) 1) (fx- ni 1) doms frames (map) (map)))
+                (vecp audit) (fx<= (len audit) 40) (audit-p audit 0))))))

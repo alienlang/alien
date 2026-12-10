@@ -1,0 +1,62 @@
+;; regress: modes=o1,o2,gc64k,a64
+;; Rev-W2+W6 fixes: W2-1 lifted lambda BTBL attribution, W2-3 user __air_lam___air_top_init_0 not omitted, W2-4 parse-lisp newline parity.
+(def- has-all (s toks)
+  (cond
+    ((null toks) t)
+    ((< (string-find s (car toks) 0) 0) nil)
+    (t (has-all s (cdr toks)))))
+
+(def- count-sub (s sub pos acc)
+  (let ((i (string-find s sub pos)))
+    (if (< i 0)
+      acc
+      (count-sub s sub (+ i (len sub)) (+ acc 1)))))
+
+(def- run-self (fn) (!exec !io)
+  (let* ((bin (car (sys-argv)))
+         (cmd "bin=\"$1\"; fn=\"$2\"; if [ \"$(uname -m)\" != aarch64 ] && [ \"$(od -An -tx1 -j18 -N2 \"$bin\" | tr -d ' \\n')\" = b700 ]; then q=$(command -v qemu-aarch64 || command -v qemu-aarch64-static || true); [ -n \"$q\" ] && exec \"$q\" \"$bin\" --call \"$fn\"; fi; exec \"$bin\" --call \"$fn\"")
+         (r (sys-exec (list "/bin/sh" "-c" cmd "sh" bin fn) "")))
+    (list (car r) (nth 2 r))))
+
+;; W2-1: nested lifted lambdas must attribute frames to call-nested-lam, never after-lam-decoy
+;; Opaque call target (the never-taken self call keeps every inliner from cloning it and folding the vector read).
+(def- hide-fn (f) (if (null f) (hide-fn (list f)) (vec-ref (vec f) 0)))
+(def- leaf-car (n x) (if (> n 0) (cons n (leaf-car (- n 1) x)) (car x)))
+(def call-nested-lam () (!dyn)
+  (let ((f (hide-fn (lambda (x)
+             (let ((g (hide-fn (lambda (y) (cons 1 (leaf-car 0 y))))))
+               (cons 2 (funcall g x)))))))
+    (cons 3 (funcall f 99))))
+(def after-lam-decoy (x) (+ x 1))
+
+;; W2-3: user function named __air_lam___air_top_init_0 must stay in backtraces even with top-level forms
+(def __air_lam___air_top_init_0 (n)
+  (if (> n 0) (cons n (__air_lam___air_top_init_0 (- n 1))) (cons 1 (leaf-car 0 99))))
+(def call-shadow-top () (cons 2 (__air_lam___air_top_init_0 0)))
+
+;; W2-4: uncaught parse-lisp error must have newline before Backtrace:, while xa-try keeps no trailing newline
+(def test-parse-err () (parse-lisp ")"))
+
+;; Top-level form so synthetic __air_top_init is generated
+(let ((_top_init_touch 0)) _top_init_touch)
+
+(def main () (!exec !io !try)
+  (let* ((r1 (run-self "call-nested-lam"))
+         (r2 (run-self "call-shadow-top"))
+         (r3 (run-self "test-parse-err"))
+         (r4 (xa-try (lambda () (parse-lisp ")")))))
+    (list
+      ;; W2-1: >= 3 call-nested-lam frames (2 nested lambdas + outer), decoy absent
+      (and (= (car r1) 1)
+           (has-all (cadr r1) (list "LispError: Expected pair" "Backtrace:"))
+           (>= (count-sub (cadr r1) "  at call-nested-lam\n" 0 0) 3)
+           (< (string-find (cadr r1) "after-lam-decoy" 0) 0))
+      ;; W2-3: user __air_lam___air_top_init_0 + call-shadow-top present
+      (and (= (car r2) 1)
+           (has-all (cadr r2) (list "LispError: Expected pair" "Backtrace:" "  at __air_lam___air_top_init_0\n" "  at call-shadow-top\n")))
+      ;; W2-4: newline between parse-lisp error and Backtrace:, and no glued )Backtrace:
+      (and (= (car r3) 1)
+           (has-all (cadr r3) (list "LispError: Unexpected ')'\nBacktrace:\n" "  at test-parse-err\n"))
+           (< (string-find (cadr r3) "')'Backtrace:" 0) 0))
+      ;; W2-4: xa-try still carries no trailing newline
+      (equal r4 '#(err "Unexpected ')'")))))

@@ -1,0 +1,93 @@
+;; regress: modes=o1,o2,gc64k,eval,a64
+;; Wave-T9A merge review H2/H3: every closed-union member whose kind lives behind the tag-5 header subtag
+;; (`f64`, `(pid M)`, `(future T)`, raw and boxed structs, tuples) must lower to AIR the verifier accepts on
+;; `--sandbox`, `--safe-jit` and `--emit-air-l`, not only on the AOT path. The guard reads the header word at
+;; `-5` on a value whose dominating static fact can be a disjoint kind (a `str` constant returned from
+;; `-> (or f64 str)`), so the subtag probe and the raw-struct predicate both take their reads through an
+;; `h.refine` justified by the tag or kind test just branched on. Both parameter and return positions are
+;; covered, with matching values, non-matching values, and constant-known disjoint kinds.
+(struct RawPt (x f64) (y f64))
+
+(struct BoxedPt (x i64) (s str))
+
+;; A gradual hop laundering a value past static typing so a union guard has to trap at runtime.
+(def id ((x any)) -> any x)
+
+;; `1` when a guarded call trapped, `0` when it returned.
+(def trapped ((r vec)) -> i64
+  (if (equal (at r 0) 'err) 1 0))
+
+;; Union parameter guards, one per tag-5 member kind.
+(def p-f64 ((v (or f64 str))) -> i64
+  (if (f64p v) 1 (string-length v)))
+
+(def p-pid ((v (or (pid i64) str))) -> i64
+  (if (pidp v) 2 (string-length v)))
+
+(def p-fut ((v (or (future i64) str))) -> i64
+  (if (futurep v) 3 (string-length v)))
+
+(def p-raw ((v (or RawPt str))) -> i64
+  (if (RawPt-p v) 4 (string-length v)))
+
+(def p-box ((v (or BoxedPt str))) -> i64
+  (if (BoxedPt-p v) 5 (string-length v)))
+
+(def p-tup ((v (or (tuple i64 str) i64))) -> i64
+  (if (vecp v) 6 v))
+
+;; The constant-known disjoint return `-> (or RawPt i64)` feeds its own guarded parameter.
+(def p-rawi ((v (or RawPt i64))) -> i64
+  (if (RawPt-p v) 10 v))
+
+;; A nullable union mixing an unboxed-looking scalar, a raw struct, and a string.
+(def p-opt ((v (? (or f64 RawPt str)))) -> i64
+  (cond
+    ((null v) -1)
+    ((f64p v) 7)
+    ((RawPt-p v) 8)
+    (t (string-length v))))
+
+;; Return guards on the same unions. The constant bodies pin the disjoint-kind case: the guard tests the
+;; tag-5 member on a value the compiler already knows is a string or a fixnum.
+(def r-f64-str () -> (or f64 str) "hi")
+
+(def r-f64-num () -> (or f64 str) 1.5)
+
+(def r-raw-i64 () -> (or RawPt i64) 42)
+
+(def r-pid-str () -> (or (pid i64) str) "hi")
+
+(def r-fut-str () -> (or (future i64) str) "hi")
+
+(def r-box-str () -> (or BoxedPt str) "hi")
+
+(def r-tup-i64 () -> (or (tuple i64 str) i64) 9)
+
+(def r-opt-nil () -> (? (or f64 RawPt str)) nil)
+
+(def r-opt-str () -> (? (or f64 RawPt str)) "abc")
+
+(def r-opt-raw () -> (? (or f64 RawPt str)) (make-RawPt 1.0 2.0))
+
+;; A raw-struct return whose value really is the struct, exercising the refined header and slot-0 reads.
+(def r-raw-pt () -> (or RawPt str) (make-RawPt 3.0 4.0))
+
+(def main () -> (list i64) (!net !actors !try)
+  (list (p-f64 1.5) (p-f64 "abc")
+        (p-pid (make-pid 1 0)) (p-pid "ab")
+        (p-fut (future 1)) (p-fut "ab")
+        (p-raw (make-RawPt 1.0 2.0)) (p-raw "ab")
+        (p-box (make-BoxedPt 1 "q")) (p-box "ab")
+        (p-tup (vec 1 "a")) (p-tup 77)
+        (p-opt nil) (p-opt 2.5) (p-opt (make-RawPt 1.0 2.0)) (p-opt "abcd")
+        (p-f64 (r-f64-str)) (p-f64 (r-f64-num))
+        (p-raw (r-raw-pt))
+        (p-pid (r-pid-str)) (p-fut (r-fut-str)) (p-box (r-box-str))
+        (p-tup (r-tup-i64))
+        (p-opt (r-opt-nil)) (p-opt (r-opt-str)) (p-opt (r-opt-raw))
+        (p-rawi (r-raw-i64)) (p-rawi (make-RawPt 5.0 6.0))
+        (trapped (xa-try (lambda () (p-f64 (id (vec 1 2))))))
+        (trapped (xa-try (lambda () (p-raw (id 7)))))
+        (trapped (xa-try (lambda () (p-opt (id (vec 1 2))))))
+        (trapped (xa-try (lambda () (p-f64 (id "ok")))))))

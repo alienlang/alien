@@ -1,0 +1,4 @@
+;; regress: modes=o1,o2,gc64k,noa64
+;; The vector guard must not narrow the fallback arm.
+(def (f a) ((x a)) -> i64 (match x ((vec y) y) (_ (vec-ref x 0))))
+(def main () (f (vec 42)))

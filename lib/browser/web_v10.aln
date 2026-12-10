@@ -1,0 +1,530 @@
+;;; lib/browser/web_v10.aln -- Pure-Alien V10 Media (Zero-Cap PDF Viewer, WAV Audio Decoder) and
+;;; Interactive Ergonomics (Live Hover Hit-Testing, Password-Safe Canvas Text Selection) for AlienBrowser.
+;;; 100% pure (--caps none --strict-types), zero !dyn, Wasm32-clean.
+
+(module browser.web_v10
+  (export web-load-pdf-page-v10
+          web-decode-audio-wav-json
+          web-decode-audio-wav-pcm
+          web-hover-info-json
+          web-select-text-json
+          web-reader-mode-html
+          web-reader-mode-json)
+
+  (import result :as res)
+  (import ttf :as ttf)
+  (import wav :as wav)
+  (import flac :as flac)
+  (import flac_meta :as fm)
+  (import audio_pcm :as pcm)
+  (import browser.verify_sec :as vs)
+  (import browser.limits :as lim)
+  (import browser.sec_url :as u)
+  (import browser.glyph_atlas :as ga)
+  (import browser.pdf_view :as pv)
+  (import browser.legacy_html :as lh)
+  (import browser.reader :as rdr)
+  (import browser.web_style :as ws)
+  (import browser.web_media :as wm)
+  (import browser.web_engine_core :as we)
+
+  ;; --- Pure-Alien Zero-Cap PDF Viewer (`web-load-pdf-page-v10`) ---
+
+  ;; Hardened URL policy for PDF link validation (public HTTP/HTTPS only, SSRF blocked).
+  (def- pdf-url-policy () -> u/UrlPolicy
+    (u/make-urlpolicy t nil nil 524288))
+
+  ;; Find next LF/CR in s[i, end), returning -1 when absent.
+  (def- find-eol ((s str) (i i64) (end i64)) -> i64
+    (cond ((fx>= i end) -1)
+          ((or (fx= (byte s i) 10) (fx= (byte s i) 13)) i)
+          (t (find-eol s (fx+ i 1) end))))
+
+  ;; Split extracted PDF page text into bounded lines of at most max-cols chars (at most max-lines lines).
+  (def- wrap-pdf-lines ((s str) (pos i64) (n i64) (max-cols i64) (max-lines i64) (acc (list str))) -> (list str)
+    (if (or (fx>= pos n) (fx>= (len acc) max-lines))
+      (reverse acc)
+      (let* ((lim-end (let ((e (fx+ pos max-cols))) (if (fx< e n) e n)))
+             (nl (find-eol s pos lim-end)))
+        (if (fx>= nl 0)
+          (let ((nxt (if (and (fx= (byte s nl) 13) (fx< (fx+ nl 1) n) (fx= (byte s (fx+ nl 1)) 10)) (fx+ nl 2) (fx+ nl 1))))
+            (wrap-pdf-lines s nxt n max-cols max-lines (cons (sub s pos nl) acc)))
+          (wrap-pdf-lines s lim-end n max-cols max-lines (cons (sub s pos lim-end) acc))))))
+
+  ;; Emit text line WebBoxes for one PDF page card.
+  (def- emit-pdf-text-boxes ((ls (list str)) (x i64) (y i64) (w i64) (fg i64) (id i64) (acc (list we/WebBox)))
+      -> (tuple (list we/WebBox) i64 i64)
+    (if (null ls)
+      (vec acc y id)
+      (let* ((ln (car ls))
+             (a1 (if (fx= (len ln) 0)
+                   acc
+                   (cons (we/make-webbox id 1 x y w 20 0 fg 0 0 0 0 14 ln "" "" nil nil 255) acc))))
+        (emit-pdf-text-boxes (cdr ls) x (fx+ y 20) w fg (if (fx= (len ln) 0) id (fx+ id 1)) a1))))
+
+  ;; Emit stacked PDF page cards (strictly capped at <= 32 pages).
+  (def- emit-pdf-page-cards ((txts (list str)) (pidx i64) (total-p i64) (y i64) (cx i64) (cw i64) (cols i64)
+                             (surf i64) (bdr i64) (fg i64) (acc-c i64) (id i64) (acc (list we/WebBox)))
+      -> (tuple (list we/WebBox) i64 i64)
+    (if (or (null txts) (fx>= pidx 32))
+      (vec acc y id)
+      (let* ((txt (car txts))
+             (lines (wrap-pdf-lines txt 0 (len txt) cols 60 nil))
+             (nlines (if (null lines) 1 (len lines)))
+             (card-h (fx+ 52 (fx* nlines 20)))
+             (b-card (we/make-webbox id 0 cx y cw card-h surf 0 bdr 1 8 0 0 "" "" "" nil t 255))
+             (b-hdr (we/make-webbox (fx+ id 1) 1 (fx+ cx 16) (fx+ y 12) (fx- cw 32) 22 0 acc-c 0 0 0 1 13
+                                    (cat "Page " (str (fx+ pidx 1)) " of " (str total-p)) "" "" nil nil 255))
+             (res (emit-pdf-text-boxes lines (fx+ cx 16) (fx+ y 40) (fx- cw 32) fg (fx+ id 2) (cons b-hdr (cons b-card acc)))))
+        (emit-pdf-page-cards (cdr txts) (fx+ pidx 1) total-p (fx+ (fx+ y card-h) 16) cx cw cols
+                             surf bdr fg acc-c (at res 2) (at res 0)))))
+
+  ;; Emit clickable safe link WebBoxes at the bottom of the PDF viewer (at most 32 links).
+  (def- emit-pdf-link-boxes ((links (list str)) (cnt i64) (x i64) (y i64) (w i64) (link-c i64) (id i64)
+                             (acc (list we/WebBox))) -> (tuple (list we/WebBox) i64 i64)
+    (if (or (null links) (fx>= cnt 32))
+      (vec acc y id)
+      (let* ((u0 (car links))
+             (lbl (if (fx> (len u0) 96) (cat (sub u0 0 93) "...") u0))
+             (bx (we/make-webbox id 2 x y w 22 0 link-c 0 0 0 0 13 lbl u0 "" t nil 255)))
+        (emit-pdf-link-boxes (cdr links) (fx+ cnt 1) x (fx+ y 24) w link-c (fx+ id 1) (cons bx acc)))))
+
+  ;; Build a clean styled PDF error WebPage (zero HTML injection risk).
+  (def- make-pdf-error-page ((url str) (err-msg str) (vw i64) (vh i64) (dark bool)) -> we/WebPage
+    (let* ((bg (ws/c-bg dark)) (surf (ws/c-code dark)) (bdr (ws/c-bdr dark)) (fg (ws/c-text dark))
+           (err-c (if dark 4286611711 3224371455))
+           (cw (ws/imin (ws/imax 240 (fx- vw 48)) 640))
+           (cx (ws/imax 16 (fx/ (fx- vw cw) 2)))
+           (b0 (we/make-webbox 0 0 cx 32 cw 128 surf 0 bdr 1 8 0 0 "" "" "" nil t 255))
+           (b1 (we/make-webbox 1 1 (fx+ cx 20) 48 (fx- cw 40) 26 0 err-c 0 0 0 1 18 "PDF Viewer Error" "" "" nil nil 255))
+           (b2 (we/make-webbox 2 1 (fx+ cx 20) 84 (fx- cw 40) 22 0 fg 0 0 0 0 14
+                               (if (fx> (len err-msg) 160) (sub err-msg 0 160) err-msg) "" "" nil nil 255)))
+      (we/make-webpage-v9 url "PDF Error" bg (ws/imax vh 200) vw vh (vec b0 b1 b2) 0 0 0 nil (map) "" (vec) (vec))))
+
+  ;; Open untrusted `.pdf` bytes under strict bounds (<= 4 MiB, <= 32 pages) via `pdf_view` and build a scrollable
+  ;; WebPage with title, page count badge, rendered page cards, safe clickable links, or clean error page.
+  (def web-load-pdf-page-v10 ((url str) (raw-pdf str) (vw0 i64) (vh i64) (dark bool)
+                              (font-sans (? ttf/TtfFont)) (atlas-sans (? ga/GlyphAtlas))
+                              (font-bold (? ttf/TtfFont)) (atlas-bold (? ga/GlyphAtlas))
+                              (font-mono (? ttf/TtfFont)) (atlas-mono (? ga/GlyphAtlas))
+                              (limits lim/BrowserLimits)) -> we/WebPage
+    (let* ((vw (ws/clampi vw0 200 4096))
+           (vh1 (ws/clampi vh 160 4096))
+           (l0 (lim/browser-clamp-limits limits))
+           (max-b (let ((mb (lim/browserlimits-max-doc-bytes l0))) (if (fx< mb 4194304) mb 4194304))))
+      (cond
+        ((fx> (len raw-pdf) 4194304)
+         (make-pdf-error-page url "ERR_LIMIT: PDF exceeds 4 MiB input limit" vw vh1 dark))
+        ((or (fx> (len raw-pdf) max-b)
+             (not (fx= (vs/sec-pdf-page-budget-ok 1 (len raw-pdf) 32 max-b) 1)))
+         (make-pdf-error-page url "ERR_LIMIT: PDF exceeds max_doc_bytes" vw vh1 dark))
+        (t
+         (match (pv/pdf-open-and-lower raw-pdf (pdf-url-policy) l0)
+           ((res/Err e) (make-pdf-error-page url e vw vh1 dark))
+           ((res/Ok pdoc)
+            (let ((pc0 (pv/pdfviewdoc-page-count pdoc))
+                  (pr0 (pv/pdfviewdoc-pages-rendered pdoc)))
+              (if (not (fx= (vs/sec-pdf-page-budget-ok (ws/clampi pr0 0 1000) (len raw-pdf) 32 max-b) 1))
+                (make-pdf-error-page url "ERR_LIMIT: PDF page budget rejected" vw vh1 dark)
+                (match (pv/pdf-render-frame pdoc vw vh1 dark l0)
+                  ((res/Err fe) (make-pdf-error-page url fe vw vh1 dark))
+                  ((res/Ok _vf)
+                   (let* ((bg (ws/c-bg dark)) (surf (ws/c-code dark)) (bdr (ws/c-bdr dark))
+                          (fg (ws/c-text dark)) (link-c (ws/c-link dark)) (muted (ws/c-muted dark))
+                          (title (pv/pdfviewdoc-title pdoc))
+                          (pc pc0)
+                          (pr pr0)
+                  (badge (if (fx< pr pc)
+                           (cat "PDF | " (str pr) "/" (str pc) " pages")
+                           (cat "PDF | " (str pc) (if (fx= pc 1) " page" " pages"))))
+                  (cw (ws/imin (ws/imax 240 (fx- vw 32)) 860))
+                  (cx (ws/imax 16 (fx/ (fx- vw cw) 2)))
+                  (cols (ws/clampi (fx/ (fx- cw 32) 8) 28 110))
+                  (b-bar (we/make-webbox 0 0 0 0 vw 48 surf 0 bdr 1 0 0 0 "" "" "" nil nil 255))
+                  (b-ttl (we/make-webbox 1 1 16 12 (ws/imax 120 (fx- vw 220)) 24 0 fg 0 0 0 1 16 title "" "" nil nil 255))
+                  (b-bdg (we/make-webbox 2 3 (ws/imax 140 (fx- vw 186)) 10 170 28 bg link-c bdr 1 12 1 12 badge "" "" nil nil 255))
+                  (r-pages (emit-pdf-page-cards (pv/pdfviewdoc-page-texts pdoc) 0 pc 64 cx cw cols surf bdr fg link-c 3
+                                                (list b-bdg b-ttl b-bar)))
+                  (safe-links (pv/pdfviewdoc-safe-links pdoc))
+                  (r-fin (if (null safe-links)
+                           r-pages
+                           (let* ((ly (at r-pages 1)) (lid (at r-pages 2))
+                                  (lcnt (let ((n (len safe-links))) (if (fx> n 32) 32 n)))
+                                  (lh (fx+ 48 (fx* lcnt 24)))
+                                  (lc-card (we/make-webbox lid 0 cx ly cw lh surf 0 bdr 1 8 0 0 "" "" "" nil t 255))
+                                  (lc-hdr (we/make-webbox (fx+ lid 1) 1 (fx+ cx 16) (fx+ ly 12) (fx- cw 32) 22 0 muted 0 0 0 1 13
+                                                          "Safe Links" "" "" nil nil 255)))
+                             (emit-pdf-link-boxes safe-links 0 (fx+ cx 16) (fx+ ly 40) (fx- cw 32) link-c (fx+ lid 2)
+                                                  (cons lc-hdr (cons lc-card (at r-pages 0))))))))
+                     (we/make-webpage-v9 url title bg (ws/imax vh1 (fx+ (at r-fin 1) 24)) vw vh1
+                                         (apply vec (reverse (at r-fin 0))) 0 0 0 nil (map) "" (vec) (vec)))))))))))))
+
+  ;; --- Pure-Alien `<audio>` WAV Decoder (`web-decode-audio-wav-json` & `web-decode-audio-wav-pcm`) ---
+
+  ;; Strict V10 WAV AudioLimits: <= 2 channels, <= 4,800,000 frames, <= 9,600,000 samples.
+  (def- wav-v10-limits () -> pcm/AudioLimits
+    (pcm/make-audiolimits 2 4800000 9600000 65535))
+
+  ;; True when raw-bytes begins with the 4-byte RFC 9639 FLAC magic `"fLaC"`.
+  (def- flac-magic? ((raw-bytes str)) -> bool
+    (and (fx>= (len raw-bytes) 4) (equal (sub raw-bytes 0 4) "fLaC")))
+
+  ;; Inspect and decode untrusted WAV or RFC 9639 FLAC bytes under strict V10 limits
+  ;; (<= 8 MiB, rate 8000..96000 Hz, <= 2 ch, <= 4.8M frames, gated by Lean `sec-audio-pcm-ok`).
+  (def- decode-wav-strict ((raw-bytes str)) -> (res/Result pcm/Pcm str)
+    (if (fx> (len raw-bytes) 8388608)
+      (res/Err "ERR_AUDIO_LIMIT: audio input exceeds 8 MiB")
+      (let ((lim (wav-v10-limits)))
+        (if (flac-magic? raw-bytes)
+          (match (flac/flac-inspect raw-bytes)
+            ((res/Err e) (res/Err (cat "ERR_AUDIO_FLAC: " e)))
+            ((res/Ok meta)
+             (let* ((si (fm/flacmeta-info meta))
+                    (rate (fm/streaminfo-rate si))
+                    (ch (fm/streaminfo-channels si))
+                    (fr (fm/streaminfo-total si)))
+               (cond
+                 ((or (fx< rate 8000) (fx> rate 96000))
+                  (res/Err "ERR_AUDIO_LIMIT: FLAC sample rate must be 8000..96000 Hz"))
+                 ((or (fx< ch 1) (fx> ch 2))
+                  (res/Err "ERR_AUDIO_LIMIT: FLAC channel count must be 1..2"))
+                 ((or (fx< fr 0) (fx> fr 4800000)
+                      (not (fx= (vs/sec-audio-pcm-ok rate ch fr 4800000) 1)))
+                  (res/Err "ERR_AUDIO_LIMIT: FLAC PCM exceeds Lean budget"))
+                 (t (match (flac/flac-decode-opts raw-bytes (flac/flac-opts lim t 1))
+                      ((res/Err e) (res/Err (cat "ERR_AUDIO_FLAC: " e)))
+                      ((res/Ok p)
+                       (let ((pr (pcm/pcm-rate p)) (pc (pcm/pcm-channels p)) (pf (pcm/pcm-frames p)))
+                         (if (or (fx< pr 8000) (fx> pr 96000) (fx< pc 1) (fx> pc 2) (fx< pf 0) (fx> pf 4800000)
+                                 (not (fx= (vs/sec-audio-pcm-ok pr pc pf 4800000) 1)))
+                           (res/Err "ERR_AUDIO_LIMIT: FLAC decoded PCM exceeds Lean budget")
+                           (res/Ok p))))))))))
+          (match (wav/wav-inspect-limits raw-bytes lim)
+            ((res/Err e) (res/Err (cat "ERR_AUDIO_WAV: " e)))
+            ((res/Ok wi)
+             (let ((rate (wav/wavinfo-rate wi)) (ch (wav/wavinfo-channels wi)) (fr (wav/wavinfo-frames wi)))
+               (cond
+                 ((or (fx< rate 8000) (fx> rate 96000))
+                  (res/Err "ERR_AUDIO_LIMIT: sample rate must be 8000..96000 Hz"))
+                 ((or (fx< ch 1) (fx> ch 2))
+                  (res/Err "ERR_AUDIO_LIMIT: channel count must be 1..2"))
+                 ((or (fx< fr 0) (fx> fr 4800000)
+                      (not (fx= (vs/sec-audio-pcm-ok rate ch fr 4800000) 1)))
+                  (res/Err "ERR_AUDIO_LIMIT: audio PCM exceeds Lean budget"))
+                 (t (match (wav/wav-decode-limits raw-bytes lim)
+                      ((res/Err e) (res/Err (cat "ERR_AUDIO_WAV: " e)))
+                      ((res/Ok p) (res/Ok p))))))))))))
+
+  ;; Scale one integer PCM sample of bit-depth bits to signed 16-bit [-32768, 32767].
+  (def- int-to-s16 ((v i64) (bits i64)) -> i64
+    (let ((s (cond ((fx= bits 16) v)
+                   ((fx< bits 16) (fxshl v (fx- 16 bits)))
+                   (t (fxshr v (fx- bits 16))))))
+      (ws/clampi s -32768 32767)))
+
+  ;; Scale one float PCM sample in [-1.0, 1.0] to signed 16-bit [-32768, 32767] (NaN -> 0).
+  (def- float-to-s16 ((x f64)) -> i64
+    (if (not (f64= x x))
+      0
+      (let* ((c (cond ((f64< x -1.0) -1.0) ((f64> x 1.0) 1.0) (t x)))
+             (vi (f64->int (f64* c 32767.0))))
+        (if (fixnump vi) (ws/clampi vi -32768 32767) 0))))
+
+  ;; Pack integer PCM samples into contiguous little-endian signed 16-bit interleaved bytes.
+  (def- pack-int-s16-go ((vs i64-vec) (i i64) (n i64) (bits i64) (sb !strbuf)) -> str
+    (if (fx>= i n)
+      (strbuf-to-str sb)
+      (pack-int-s16-go vs (fx+ i 1) n bits (strbuf-push-u16! sb (fxand (int-to-s16 (i64-vec-ref vs i) bits) 65535)))))
+
+  ;; Pack float PCM samples into contiguous little-endian signed 16-bit interleaved bytes.
+  (def- pack-float-s16-go ((fs f64-vec) (i i64) (n i64) (sb !strbuf)) -> str
+    (if (fx>= i n)
+      (strbuf-to-str sb)
+      (pack-float-s16-go fs (fx+ i 1) n (strbuf-push-u16! sb (fxand (float-to-s16 (f64-vec-ref fs i)) 65535)))))
+
+  ;; Peak absolute integer sample amplitude normalized to [0.0, 1.0].
+  (def- peak-int-go ((vs i64-vec) (i i64) (n i64) (bits i64) (mx i64)) -> f64
+    (if (fx>= i n)
+      (f64/ (f64 mx) 32768.0)
+      (let* ((s (int-to-s16 (i64-vec-ref vs i) bits))
+             (a (if (fx< s 0) (fx- 0 s) s)))
+        (peak-int-go vs (fx+ i 1) n bits (if (fx> a mx) a mx)))))
+
+  ;; Peak absolute float sample amplitude clamped to [0.0, 1.0].
+  (def- peak-float-go ((fs f64-vec) (i i64) (n i64) (mx f64)) -> f64
+    (if (fx>= i n)
+      (if (f64> mx 1.0) 1.0 mx)
+      (let* ((x (f64-vec-ref fs i))
+             (a
+               (cond
+                 ((not (f64= x x)) 0.0)
+                 ((f64< x 0.0) (f64* x -1.0))
+                 (t x))))
+        (peak-float-go fs (fx+ i 1) n (if (f64> a mx) a mx)))))
+
+  ;; Pure range-reduced ln(x) for x in (0, 1] using halving/doubling + atanh series (no external libm needed).
+  (def- ln-reduce ((x f64) (k i64)) -> (pair f64 i64)
+    (if (or (not (f64< x 0.5)) (fx>= k 64)) (cons x k) (ln-reduce (f64* x 2.0) (fx+ k 1))))
+
+  ;; Convert normalized peak amplitude in [0.0, 1.0] to dBFS (clamped to [-120.0, 0.0]).
+  (def- peak-to-dbfs ((pk f64)) -> f64
+    (if (not (f64> pk 0.000001))
+      -120.0
+      (let* ((rk (ln-reduce pk 0)) (u (car rk)) (k (cdr rk))
+             (t1 (f64/ (f64- u 1.0) (f64+ u 1.0)))
+             (t2 (f64* t1 t1))
+             (t3 (f64* t1 t2))
+             (t5 (f64* t3 t2))
+             (t7 (f64* t5 t2))
+             (ln-u (f64* 2.0 (f64+ t1 (f64+ (f64/ t3 3.0) (f64+ (f64/ t5 5.0) (f64/ t7 7.0))))))
+             (ln-x (f64- ln-u (f64* (f64 k) 0.6931471805599453)))
+             (db (f64* 8.685889638065037 ln-x)))
+        (cond ((f64> db 0.0) 0.0) ((f64< db -120.0) -120.0) (t db)))))
+
+  ;; Format a dBFS value in [-120.0, 0.0] to 1 decimal place as valid JSON number text.
+  (def- fmt-dbfs ((db f64)) -> str
+    (let* ((t10 (let ((vi (f64->int (f64* db 10.0)))) (if (fixnump vi) vi -1200)))
+           (neg (fx< t10 0))
+           (a (if neg (fx- 0 t10) t10)))
+      (cat (if neg "-" "") (str (fx/ a 10)) "." (str (fxmod a 10)))))
+
+  ;; Decode untrusted WAV bytes under strict V10 AudioLimits and return metadata JSON:
+  ;; `{"ok":true,"format":"wav","rate":...,"channels":...,"frames":...,"duration_ms":...,"peak_dbfs":...}`.
+  (def web-decode-audio-wav-json ((raw-bytes str)) -> str
+    (match (decode-wav-strict raw-bytes)
+      ((res/Err e) (cat "{\"ok\":false,\"error\":\"" (wm/web-json-escape e) "\"}"))
+      ((res/Ok p)
+       (let* ((rate (pcm/pcm-rate p)) (ch (pcm/pcm-channels p)) (fr (pcm/pcm-frames p))
+              (n (pcm/pcm-count p))
+              (dur-ms (fx/ (fx* fr 1000) rate))
+              (pk (if (pcm/pcm-float p)
+                    (peak-float-go (pcm/pcm-fsamples p) 0 n 0.0)
+                    (peak-int-go (pcm/pcm-samples p) 0 n (pcm/pcm-bits p) 0)))
+              (dbfs (fmt-dbfs (peak-to-dbfs pk))))
+         (cat "{\"ok\":true,\"format\":\"" (if (flac-magic? raw-bytes) "flac" "wav") "\",\"rate\":" (str rate)
+              ",\"channels\":" (str ch)
+              ",\"frames\":" (str fr)
+              ",\"duration_ms\":" (str dur-ms)
+              ",\"peak_dbfs\":" dbfs "}")))))
+
+  ;; Decode untrusted WAV bytes under strict V10 AudioLimits into contiguous little-endian signed 16-bit
+  ;; interleaved PCM bytes (ready for a browser AudioWorklet with zero browser codec parsing).
+  (def web-decode-audio-wav-pcm ((raw-bytes str)) -> (res/Result str str)
+    (match (decode-wav-strict raw-bytes)
+      ((res/Err e) (res/Err e))
+      ((res/Ok p)
+       (let* ((n (pcm/pcm-count p))
+              (out (if (pcm/pcm-float p)
+                     (pack-float-s16-go (pcm/pcm-fsamples p) 0 n (strbuf-new (fx* n 2)))
+                     (pack-int-s16-go (pcm/pcm-samples p) 0 n (pcm/pcm-bits p) (strbuf-new (fx* n 2))))))
+         (res/Ok out)))))
+
+  ;; --- Live Hover Hit-Testing (`web-hover-info-json`) ---
+
+  ;; Index of topmost WebControl containing page coords (x, y), or -1.
+  (def- hit-ctl-rev ((cs (vec we/WebControl)) (i i64) (x i64) (y i64)) -> i64
+    (if (fx< i 0)
+      -1
+      (let ((c (at cs i)))
+        (if (and (fx>= x (we/webcontrol-x c)) (fx< x (fx+ (we/webcontrol-x c) (we/webcontrol-w c)))
+                 (fx>= y (we/webcontrol-y c)) (fx< y (fx+ (we/webcontrol-y c) (we/webcontrol-h c))))
+          i
+          (hit-ctl-rev cs (fx- i 1) x y)))))
+
+  ;; Index of topmost WebBox containing page coords (x, y), or -1.
+  (def- hit-box-rev ((bs (vec we/WebBox)) (i i64) (x i64) (y i64)) -> i64
+    (if (fx< i 0)
+      -1
+      (let ((b (at bs i)))
+        (if (and (fx>= x (we/webbox-x b)) (fx< x (fx+ (we/webbox-x b) (we/webbox-w b)))
+                 (fx>= y (we/webbox-y b)) (fx< y (fx+ (we/webbox-y b) (we/webbox-h b))))
+          i
+          (hit-box-rev bs (fx- i 1) x y)))))
+
+  ;; Format hover info JSON response with escaped fields.
+  (def- hover-json ((cursor str) (href str) (title str) (ctl str) (kind str)) -> str
+    (cat "{\"cursor\":\"" (wm/web-json-escape cursor)
+         "\",\"href\":\"" (wm/web-json-escape href)
+         "\",\"title\":\"" (wm/web-json-escape title)
+         "\",\"ctl\":\"" (wm/web-json-escape ctl)
+         "\",\"kind\":\"" (wm/web-json-escape kind) "\"}"))
+
+  ;; Hit-test controls and display boxes at page coords (x-px, y-px), returning cursor, link preview, title, ctl, kind.
+  (def web-hover-info-json ((pg we/WebPage) (x-px i64) (y-px i64)) -> str
+    (let* ((cs (we/webpage-controls pg)) (ci (hit-ctl-rev cs (fx- (len cs) 1) x-px y-px)))
+      (if (fx>= ci 0)
+        (let* ((c (at cs ci)) (kd (we/webcontrol-kind c))
+               (cur (if (or (equal kd "input") (equal kd "textarea") (equal kd "password")) "text" "pointer")))
+          (hover-json cur "" (we/webcontrol-placeholder c) (we/webcontrol-id c) kd))
+        (let* ((bs (we/webpage-boxes pg)) (bi (hit-box-rev bs (fx- (len bs) 1) x-px y-px)))
+          (if (fx< bi 0)
+            (hover-json "default" "" "" "" "none")
+            (let* ((b (at bs bi)) (href (we/webbox-href b)) (did (we/webbox-dom-id b)) (k (we/webbox-kind b)))
+              (cond
+                ((fx> (len href) 0) (hover-json "pointer" href (we/webbox-text b) "" "link"))
+                ((and (fx> (len did) 0) (has (we/webpage-js-state pg) (cat "c:" did)))
+                 (hover-json "pointer" "" (we/webbox-text b) did "js"))
+                ((fx= k 3) (hover-json "pointer" "" (we/webbox-text b) did "button"))
+                ((fx= k 4) (hover-json "text" "" "" did "input"))
+                ((or (fx= k 1) (fx= k 2)) (hover-json "text" "" "" "" "text"))
+                ((fx= k 7) (hover-json "default" "" "" "" "image"))
+                (t (hover-json "default" "" "" "" "box")))))))))
+
+  ;; --- Canvas Text Selection & Copy (`web-select-text-json`) ---
+
+  ;; True when box b overlaps any `kind="password"` WebControl (strictly blocks password selection/copy).
+  (def- overlaps-pwd? ((cs (vec we/WebControl)) (i i64) (n i64) (bx i64) (by i64) (bw i64) (bh i64)) -> bool
+    (cond
+      ((fx>= i n) nil)
+      (t (let ((c (at cs i)))
+           (if (and (equal (we/webcontrol-kind c) "password")
+                    (fx< bx (fx+ (we/webcontrol-x c) (we/webcontrol-w c))) (fx> (fx+ bx bw) (we/webcontrol-x c))
+                    (fx< by (fx+ (we/webcontrol-y c) (we/webcontrol-h c))) (fx> (fx+ by bh) (we/webcontrol-y c)))
+             t
+             (overlaps-pwd? cs (fx+ i 1) n bx by bw bh))))))
+
+  ;; Accumulator for selected text runs and bounding rects.
+  (struct SelAcc (texts (list str)) (rects (list str)) (cnt i64) (tbytes i64) (prev-y i64) (prev-h i64))
+
+  ;; Scan WebBoxes in document order collecting text runs intersecting [rx0, rx1) x [ry0, ry1), skipping password boxes.
+  (def- select-scan ((bs (vec we/WebBox)) (cs (vec we/WebControl)) (i i64) (n i64) (nc i64)
+                     (rx0 i64) (ry0 i64) (rx1 i64) (ry1 i64) (acc SelAcc)) -> SelAcc
+    (if (or (fx>= i n) (fx>= (selacc-cnt acc) 512) (fx>= (selacc-tbytes acc) 65536))
+      acc
+      (let* ((b (at bs i)) (k (we/webbox-kind b)) (txt (we/webbox-text b))
+             (bx (we/webbox-x b)) (by (we/webbox-y b)) (bw (we/webbox-w b)) (bh (we/webbox-h b)))
+        (if (or (not (or (fx= k 1) (fx= k 2) (fx= k 3) (fx= k 4)))
+                (fx= (len txt) 0)
+                (fx<= (fx+ bx bw) rx0) (fx>= bx rx1) (fx<= (fx+ by bh) ry0) (fx>= by ry1)
+                (overlaps-pwd? cs 0 nc bx by bw bh))
+          (select-scan bs cs (fx+ i 1) n nc rx0 ry0 rx1 ry1 acc)
+          (let* ((sep (cond ((fx= (selacc-cnt acc) 0) "")
+                            ((fx> by (fx+ (selacc-prev-y acc) (fxshr (selacc-prev-h acc) 1))) "\n")
+                            (t " ")))
+                 (rc (cat "{\"x\":" (str bx) ",\"y\":" (str by) ",\"w\":" (str bw) ",\"h\":" (str bh) "}"))
+                 (a1 (make-selacc (cons (cat sep txt) (selacc-texts acc)) (cons rc (selacc-rects acc))
+                                  (fx+ (selacc-cnt acc) 1) (fx+ (selacc-tbytes acc) (fx+ (len sep) (len txt)))
+                                  by bh)))
+            (select-scan bs cs (fx+ i 1) n nc rx0 ry0 rx1 ry1 a1))))))
+
+  ;; Join a string list into sb with optional comma separator.
+  (def- join-str-list ((xs (list str)) (comma bool) (first bool) (sb !strbuf)) -> str
+    (if (null xs)
+      (strbuf-to-str sb)
+      (let* (((s1 !strbuf) (if (and comma (not first)) (strbuf-push-byte! sb 44) sb))
+             ((s2 !strbuf) (strbuf-push-str! s1 (car xs))))
+        (join-str-list (cdr xs) comma nil s2))))
+
+  ;; Collect text runs intersecting normalized drag box (x0, y0)..(x1, y1) in document order, strictly skipping
+  ;; `kind="password"` masked boxes, and return JSON `{"text":"...","rects":[{"x":..,"y":..,"w":..,"h":..}, ...]}`.
+  (def web-select-text-json ((pg we/WebPage) (x0 i64) (y0 i64) (x1 i64) (y1 i64)) -> str
+    (let* ((rx0 (ws/imin x0 x1)) (rx1 (ws/imax x0 x1))
+           (ry0 (ws/imin y0 y1)) (ry1 (ws/imax y0 y1)))
+      (if (or (fx= rx0 rx1) (fx= ry0 ry1))
+        "{\"text\":\"\",\"rects\":[]}"
+        (let* ((bs (we/webpage-boxes pg)) (cs (we/webpage-controls pg))
+               (res (select-scan bs cs 0 (len bs) (len cs) rx0 ry0 rx1 ry1 (make-selacc nil nil 0 0 0 0)))
+               (txt (join-str-list (reverse (selacc-texts res)) nil t (strbuf-new 256)))
+               (rcs (join-str-list (reverse (selacc-rects res)) t t (strbuf-new 256))))
+          (cat "{\"text\":\"" (wm/web-json-escape txt) "\",\"rects\":[" rcs "]}")))))
+
+  ;; --- 1-Click Reader Mode Bridge (reusing `lib/browser/legacy_html.aln` + `lib/browser/reader.aln`) ---
+
+  ;; HTML-escape raw text into sb so Reader Mode HTML can never inject markup.
+  (def- html-esc-go ((s str) (i i64) (n i64) (sb !strbuf)) -> str
+    (if (fx>= i n)
+      (strbuf-to-str sb)
+      (let ((b (byte s i)))
+        (cond
+          ((fx= b 38) (html-esc-go s (fx+ i 1) n (strbuf-push-str! sb "&amp;")))
+          ((fx= b 60) (html-esc-go s (fx+ i 1) n (strbuf-push-str! sb "&lt;")))
+          ((fx= b 62) (html-esc-go s (fx+ i 1) n (strbuf-push-str! sb "&gt;")))
+          ((fx= b 34) (html-esc-go s (fx+ i 1) n (strbuf-push-str! sb "&quot;")))
+          (t (html-esc-go s (fx+ i 1) n (strbuf-push-byte! sb b)))))))
+
+  ;; HTML-escape string s.
+  (def- html-esc ((s str)) -> str (html-esc-go s 0 (len s) (strbuf-new (fx+ (len s) 16))))
+
+  ;; Parse one quoted AML string starting after opening '"' at pos: returns (unescaped-str . next-pos).
+  (def- parse-aml-str-go ((s str) (i i64) (n i64) (sb !strbuf)) -> (pair str i64)
+    (if (fx>= i n)
+      (cons (strbuf-to-str sb) n)
+      (let ((b (byte s i)))
+        (cond
+          ((fx= b 34) (cons (strbuf-to-str sb) (fx+ i 1)))
+          ((and (fx= b 92) (fx< (fx+ i 1) n))
+           (parse-aml-str-go s (fx+ i 2) n (strbuf-push-byte! sb (byte s (fx+ i 1)))))
+          (t (parse-aml-str-go s (fx+ i 1) n (strbuf-push-byte! sb b)))))))
+
+  ;; Convert extracted Reader Mode AML body blocks (`(h1 "...")`, `(p "...")`, `(box :style codebox (p "..."))`)
+  ;; into clean HTML-escaped `<article>` fragments without duplicating readability extraction.
+  (def- aml-blocks-to-html ((s str) (i i64) (n i64) (sb !strbuf)) -> str
+    (if (fx>= i n)
+      (strbuf-to-str sb)
+      (let ((q (bytes-find-byte s i 34)))
+        (if (fx< q 0)
+          (strbuf-to-str sb)
+          (let* ((pr (parse-aml-str-go s (fx+ q 1) n (strbuf-new 64)))
+                 (txt (html-esc (car pr)))
+                 (nxt (cdr pr))
+                 (tag (cond
+                        ((and (fx>= q 4) (equal (sub s (fx- q 4) q) "(h1 ")) "h1")
+                        ((and (fx>= q 4) (equal (sub s (fx- q 4) q) "(h2 ")) "h2")
+                        ((and (fx>= q 4) (equal (sub s (fx- q 4) q) "(h3 ")) "h3")
+                        ((and (fx>= q 23) (equal (sub s (fx- q 23) q) "(box :style codebox (p ")) "pre")
+                        (t "p")))
+                 ((s1 !strbuf) (strbuf-push-str! sb (cat "<" tag ">" txt "</" tag ">"))))
+            (aml-blocks-to-html s nxt n s1))))))
+
+  ;; Extract ReaderSummary from WebPage raw HTML by reusing `legacy-lower-to-aml-doc` + `reader-extract-aml`.
+  (def- extract-reader-summary ((pg we/WebPage) (dark? bool) (limits lim/BrowserLimits)) -> rdr/ReaderSummary
+    (let* ((lims (lim/browser-clamp-limits limits))
+           (ldoc0 (lh/legacy-parse-html-forgiving (we/webpage-raw-html pg) lims))
+           (ldoc (lh/make-legacydoc (lh/legacydoc-title ldoc0) (lh/legacydoc-root ldoc0) nil nil nil nil
+                                    (lh/legacydoc-raw-doc ldoc0))))
+      (match (lh/legacy-lower-to-aml-doc ldoc (we/webpage-vw pg) dark? lims)
+        ((res/Ok adoc) (rdr/reader-extract-aml adoc dark? lims))
+        ((res/Err _)
+         (rdr/make-readersummary (we/webpage-title pg) 0 0 0 0
+                                 "(aml 1 (head (title \"Reader\")) (view (page :style reader (p \"No readable content.\"))))")))))
+
+  ;; Build a clean, distraction-free HTML document from a `ReaderSummary`.
+  (def- summary-to-reader-html ((rs rdr/ReaderSummary) (dark? bool)) -> str
+    (let* ((aml (rdr/readersummary-aml-src rs))
+           (vpos (string-find aml "(page :style reader " 0))
+           (body (if (fx< vpos 0)
+                   "<p>No readable article content found.</p>"
+                   (aml-blocks-to-html aml (fx+ vpos 20) (len aml) (strbuf-new 512))))
+           (bg (if dark? "#0e1116" "#fafafa"))
+           (fg (if dark? "#e6edf3" "#1f2328"))
+           (muted (if dark? "#8b949e" "#57606a"))
+           (cbg (if dark? "#161b22" "#eef1f5"))
+           (wc (rdr/readersummary-word-count rs))
+           (sec (rdr/readersummary-est-read-sec rs))
+           (mins (ws/imax 1 (fx/ (fx+ sec 59) 60)))
+           (ttl (html-esc (rdr/readersummary-title rs))))
+      (cat "<!DOCTYPE html><html><head><title>" ttl " - Reader</title><style>"
+           "body{background:" bg ";color:" fg ";font-size:18px;line-height:1.65;max-width:700px;margin:0 auto;padding:28px 20px;}"
+           ".meta{color:" muted ";font-size:13px;margin-bottom:20px;}pre{background:" cbg ";padding:12px;border-radius:6px;}"
+           "</style></head><body><article><h1>" ttl "</h1><p class=\"meta\">"
+           (str wc) " words | " (str mins) " min read</p>" body "</article></body></html>")))
+
+  ;; Extract distraction-free Reader Mode HTML for `pg` by reusing `lib/browser/reader.aln`.
+  (def web-reader-mode-html ((pg we/WebPage) (dark? bool) (limits lim/BrowserLimits)) -> str
+    (summary-to-reader-html (extract-reader-summary pg dark? limits) dark?))
+
+  ;; Extract distraction-free Reader Mode JSON (`title`, `word_count`, `est_read_sec`, `est_read_min`,
+  ;; `heading_count`, `para_count`, `aml`, `html`) for `pg` by reusing `lib/browser/reader.aln`.
+  (def web-reader-mode-json ((pg we/WebPage) (dark? bool) (limits lim/BrowserLimits)) -> str
+    (let* ((rs (extract-reader-summary pg dark? limits))
+           (html (summary-to-reader-html rs dark?))
+           (sec (rdr/readersummary-est-read-sec rs))
+           (mins (if (fx> sec 0) (ws/imax 1 (fx/ (fx+ sec 59) 60)) 0)))
+      (cat "{\"ok\":true,\"title\":\"" (wm/web-json-escape (rdr/readersummary-title rs))
+           "\",\"word_count\":" (str (rdr/readersummary-word-count rs))
+           ",\"est_read_sec\":" (str sec)
+           ",\"est_read_min\":" (str mins)
+           ",\"heading_count\":" (str (rdr/readersummary-heading-count rs))
+           ",\"para_count\":" (str (rdr/readersummary-para-count rs))
+           ",\"aml\":\"" (wm/web-json-escape (rdr/readersummary-aml-src rs))
+           "\",\"html\":\"" (wm/web-json-escape html) "\"}"))))

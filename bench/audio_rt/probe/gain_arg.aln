@@ -1,0 +1,17 @@
+;;; bench/audio_rt/probe/gain_arg.aln -- ordinary Alien --lib FFI gain kernel taking an f64 gain argument.
+;;; Demonstrates thread-attach page faults and per-call rt_ffi_box_f64 nursery boxing
+;;; (docs/ALIEN-AUDIO-DSP-DESIGN.md section 3.2).
+
+;; Multiply n f32 samples from src into dst by g.
+(def- gain-loop ((src int) (dst int) (i i64) (n i64) (g f64)) -> i64 !ffi
+  (if (fx>= i n)
+    n
+    (progn
+      (ffi-write-f32 dst (fx* i 4) (f64* g (ffi-read-f32 src (fx* i 4))))
+      (gain-loop src dst (fx+ i 1) n g))))
+
+;; Entry point exported to C with an f64 gain argument.
+(def gain ((src int) (dst int) (n i64) (g f64)) -> i64 !ffi
+  (gain-loop src dst 0 n g))
+
+(export-c "probe_gain" gain ((src c-ptr) (dst c-ptr) (n i64) (g f64)) -> i64)

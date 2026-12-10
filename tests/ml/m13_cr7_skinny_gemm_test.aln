@@ -1,0 +1,554 @@
+;;; CR7-W4: strict-FP32 skinny-M GEMM (1 <= M <= 64, NT and NN) verification suite.
+;;; Build from repo root:
+;;;   build/alien -O1 --lib-dir lib --file tests/ml/m13_cr7_skinny_gemm_test.aln --bin /tmp/cr7-w4-test
+;;; Run:
+;;;   /tmp/cr7-w4-test --call main
+;;; Gates:
+;;;   (1) Extracts RT_CUDA_SKINNY_F32_PTX from ext/ml/rt_cuda_skinny_gemm.h and verifies ptxas -v
+;;;       reports 0 bytes stack, 0 spill stores, 0 spill loads, and 0 warnings on sm_80/86/90/100
+;;;       ([SKIP] if ptxas is absent).
+;;;   (2) Verifies pure CPU reference GEMM sanity and daemon startup.
+;;;   (3) When a CUDA GPU is available (or ALIEN_ML_CR7_CUDA=1), runs live GPU parity comparing
+;;;       ALIEN_ML_SKINNY_GEMM=0 (strict FP32 cuBLAS) against ALIEN_ML_SKINNY_GEMM=1 (auto) and
+;;;       ALIEN_ML_SKINNY_GEMM=2 (forced) across M=1..64, NN & NT, aligned & odd shapes,
+;;;       alpha/beta (including beta=0 with NaN in C and alpha=0), strided lda/ldb/ldc,
+;;;       NaN/Inf/-0.0 propagation, invalid M/N/K=0 rejection, and CUDA Graph capture/replay
+;;;       bitwise determinism.
+
+(import ml.cuda_graph :as cg)
+(import ml.cuda_xform_ops :as xf)
+(import ml.fuse_rt :as frt)
+(import ml.num :as num)
+(import ml.ops :as ops)
+(import ml.runtime :as rt)
+(import ml.tensor :as ten)
+(import sh :as sh)
+(import str :as s)
+
+;; Shape and dispatch descriptor for one FP32 GEMM parity case.
+(struct Gcase
+  (label str)
+  (m i64)
+  (n i64)
+  (k i64)
+  (tb bool)
+  (lda i64)
+  (ldb i64)
+  (ldc i64)
+  (alpha f64)
+  (beta f64))
+
+;; Fails the test immediately with a diagnostic message when pass is false.
+(def- check ((label str) (pass bool)) -> bool
+  (if pass t (error (cat "CR7-W4 FAIL: " label))))
+
+;; Unwraps an (ok . val) runtime result or raises with label and payload.
+(def- ok ((label str) (r any)) -> any
+  (if (and (pairp r) (eq (car r) 'ok)) (cdr r) (error (cat "CR7-W4 " label ": " (format-sexp r)))))
+
+;; Advances a deterministic 31-bit LCG state for reproducible test matrices.
+(def- lcg ((x i64)) -> i64
+  (fxand (fx+ (fx* x 1103515245) 12345) 2147483647))
+
+;; Fills an f32 vector with pseudo-random values in (-1, 1).
+(def- fill-rand! ((v !f32-vec) (i i64) (n i64) (x i64)) -> !f32-vec
+  (if (fx>= i n) v
+    (let* ((u (f64- (f64* 2.0 (f64/ (f64 x) 2147483647.0)) 1.0))
+           ((v1 !f32-vec) (put v i u)))
+      (fill-rand! v1 (fx+ i 1) n (lcg x)))))
+
+;; Allocates a deterministic pseudo-random f32 vector of length n.
+(def- gen-f32 ((n i64) (seed i64)) -> f32-vec
+  (fill-rand! (f32-vec-make n 0.0) 0 n (lcg seed)))
+
+;; Fills an f32 vector with a constant float value.
+(def- fill-const! ((v !f32-vec) (i i64) (n i64) (val f64)) -> !f32-vec
+  (if (fx>= i n) v
+    (let (((v1 !f32-vec) (put v i val)))
+      (fill-const! v1 (fx+ i 1) n val))))
+
+;; Computes NaN/Inf-safe max absolute difference and reference magnitude over the M x N submatrix.
+;; Any unexpected NaN or Inf mismatch returns sentinel (1e9 . 1.0) so callers never miss NaNs.
+(def- submat-err-loop ((a f32-vec) (b f32-vec) (m i64) (n i64) (ldc i64) (r i64) (c i64)
+                       (max-abs f64) (max-ref f64)) -> (pair f64 f64)
+  (cond
+    ((fx>= r m) (cons max-abs max-ref))
+    ((fx>= c n) (submat-err-loop a b m n ldc (fx+ r 1) 0 max-abs max-ref))
+    (t (let* ((idx (fx+ (fx* r ldc) c))
+              (va (at a idx))
+              (vb (at b idx))
+              (na-p (num/f64-nan-p va))
+              (nb-p (num/f64-nan-p vb)))
+         (cond
+           ((and na-p nb-p) (submat-err-loop a b m n ldc r (fx+ c 1) max-abs max-ref))
+           ((or na-p nb-p) (cons 1e9 1.0))
+           ((and (or (num/f64-inf-p va) (num/f64-inf-p vb)) (not (f64= va vb))) (cons 1e9 1.0))
+           (t (let* ((d (if (f64= va vb) 0.0 (num/f64-abs (f64- va vb))))
+                     (ar (if (num/f64-finite-p va) (num/f64-abs va) max-ref))
+                     (na (if (f64> d max-abs) d max-abs))
+                     (nr (if (f64> ar max-ref) ar max-ref)))
+                (submat-err-loop a b m n ldc r (fx+ c 1) na nr))))))))
+
+;; Computes NaN-safe relative L-infinity error max|a - b| / max(max|a|, 1e-6) over the M x N region.
+(def- submat-rel-err ((a f32-vec) (b f32-vec) (m i64) (n i64) (ldc i64)) -> f64
+  (let* ((res (submat-err-loop a b m n ldc 0 0 0.0 1e-6)))
+    (f64/ (car res) (cdr res))))
+
+;; Returns true iff no element in v[0..n) is NaN.
+(def- vec-no-nan-p ((v f32-vec) (i i64) (n i64)) -> bool
+  (cond
+    ((fx>= i n) t)
+    ((num/f64-nan-p (at v i)) nil)
+    (t (vec-no-nan-p v (fx+ i 1) n))))
+
+;; Reads an integer counter field from rt/rt-info.
+(def- info-int! ((sess rt/RtSession) (key str)) -> i64 (!io !net !try)
+  (let* ((info (ok (cat "info " key) (rt/rt-info sess)))
+         (raw (get-or info key "0")))
+    (s/parse-int-strict raw)))
+
+;; Verifies two f32 vectors are bitwise identical (including NaN and signed zero).
+(def- f32-vec-bitwise-eq ((a f32-vec) (b f32-vec) (i i64) (n i64)) -> bool
+  (if (fx>= i n) t
+    (let* ((va (at a i))
+           (vb (at b i))
+           (same (if (num/f64-nan-p va) (num/f64-nan-p vb)
+                   (and (f64= va vb) (fx= (num/f64-signbit va) (num/f64-signbit vb))))))
+      (if same (f32-vec-bitwise-eq a b (fx+ i 1) n) nil))))
+
+;; Pure CPU reference dot product for sanity checking a single (row, col) output element.
+(def- cpu-dot ((a f32-vec) (b f32-vec) (row i64) (col i64) (k i64) (tb bool)
+               (lda i64) (ldb i64) (j i64) (acc f64)) -> f64
+  (if (fx>= j k) acc
+    (let* ((va (at a (fx+ (fx* row lda) j)))
+           (vb (if tb (at b (fx+ (fx* col ldb) j)) (at b (fx+ (fx* j ldb) col)))))
+      (cpu-dot a b row col k tb lda ldb (fx+ j 1) (f64+ acc (f64* va vb))))))
+
+;; Resolves the runtime binary path via ALIEN_ML_RT_BIN or the source-fingerprinted cached build.
+(def- find-rt-bin! () -> str (!io !fs !exec !try)
+  (let ((env (sh/getenv-or "ALIEN_ML_RT_BIN" "")))
+    (if (fx> (len env) 0) env (ok "build-daemon" (rt/rt-build-daemon "." nil)))))
+
+;; Writes a temporary shell launcher that exports env-line before exec'ing bin.
+(def- make-launcher! ((dir str) (name str) (bin str) (env-line str)) -> str (!fs !try)
+  (let* ((path (cat dir "/" name))
+         (body (cat "#!/bin/sh\nexport " env-line "\nexec '" (s/replace-all bin "'" "'\"'\"'") "' \"$@\"\n")))
+    (check "write launcher" (sh/write-atomic path body 448))
+    path))
+
+;; Extracts RT_CUDA_SKINNY_F32_PTX from ext/ml/rt_cuda_skinny_gemm.h and runs ptxas -v on sm_80..100.
+(def- test-ptxas! ((dir str)) -> bool (!io !fs !exec !try)
+  (let* ((ptxas-w (sh/which "ptxas"))
+         (ptxas
+           (cond
+             ((not (null ptxas-w)) ptxas-w)
+             ((sh/file-p "/usr/local/cuda-12.8/bin/ptxas")
+              "/usr/local/cuda-12.8/bin/ptxas")
+             (t nil))))
+    (if (null ptxas)
+      (let ((_p (print "[SKIP] cr7-w4-ptxas: ptxas not found"))) t)
+      (let* ((hdr (sh/read-file-or "ext/ml/rt_cuda_skinny_gemm.h" ""))
+             (marker "static const char RT_CUDA_SKINNY_F32_PTX[] =")
+             (pos (string-find hdr marker 0)))
+        (check "RT_CUDA_SKINNY_F32_PTX present" (fx>= pos 0))
+        (let* ((tail (sub hdr (fx+ pos (len marker)) (len hdr)))
+               (semi (string-find tail ";\n" 0)))
+          (check "PTX terminator present" (fx>= semi 0))
+          (let* ((raw (sub tail 0 semi))
+                 (lines (s/split-lines raw))
+                 (ptx-txt (extract-ptx-lines lines ""))
+                 (ptx-path (cat dir "/cr7_f32.ptx")))
+            (check "write ptx" (sh/write-atomic ptx-path ptx-txt 384))
+            (check-ptxas-archs! ptxas ptx-path dir '("sm_80" "sm_86" "sm_90" "sm_100"))))))))
+
+;; Unescapes C string literal lines from the PTX array into raw PTX source text.
+(def- extract-ptx-lines ((lines (list str)) (acc str)) -> str
+  (if (null lines) acc
+    (let* ((ln (s/trim (car lines)))
+           (n (len ln)))
+      (if (and (fx>= n 2) (fx= (byte ln 0) 34) (fx= (byte ln (fx- n 1)) 34))
+        (let* ((inner (sub ln 1 (fx- n 1)))
+               (unesc (s/replace-all (s/replace-all inner "\\n" "\n") "\\\"" "\"")))
+          (extract-ptx-lines (cdr lines) (cat acc unesc)))
+        (extract-ptx-lines (cdr lines) acc)))))
+
+;; Counts non-overlapping occurrences of needle in hay starting at pos.
+(def- count-substr ((hay str) (needle str) (pos i64) (acc i64)) -> i64
+  (let ((idx (string-find hay needle pos)))
+    (if (fx< idx 0) acc
+      (count-substr hay needle (fx+ idx (len needle)) (fx+ acc 1)))))
+
+;; Runs ptxas -v for each target architecture and asserts 0 stack, 0 spills, and 0 warnings.
+(def- check-ptxas-archs! ((ptxas str) (ptx-path str) (dir str) (archs (list str))) -> bool (!io !exec !try)
+  (if (null archs)
+    (let ((_p (print "[PASS] cr7-w4-ptxas (sm_80/sm_86/sm_90/sm_100: 0 stack, 0 spills, 0 warnings)"))) t)
+    (let* ((sm (car archs))
+           (out (cat dir "/out_" sm ".cubin"))
+           (res (sh/exec-cmd (list ptxas (cat "-arch=" sm) "-v" ptx-path "-o" out) nil))
+           (code (at res 0))
+           (msg (cat (at res 1) (at res 2)))
+           (zero-ok (count-substr msg "0 bytes stack frame, 0 bytes spill stores, 0 bytes spill loads" 0 0)))
+      (check (cat "ptxas exit 0 on " sm ": " msg) (fx= code 0))
+      (check (cat "ptxas all 6 kernels 0 stack/spill on " sm " got=" (str zero-ok)) (fx= zero-ok 6))
+      (check (cat "ptxas no warning on " sm) (fx< (string-find msg "ptxas warning" 0) 0))
+      (check-ptxas-archs! ptxas ptx-path dir (cdr archs)))))
+
+;; Normalizes freshly compiled nvcc PTX: pins .version 7.4 and drops // comments and blank lines.
+(def- norm-ptx-lines ((lines (list str)) (acc (list str))) -> str
+  (if (null lines) (cat (string-join (reverse acc) "\n") "\n")
+    (let* ((ln (car lines))
+           (tr (s/trim ln)))
+      (cond
+        ((fx= (len tr) 0) (norm-ptx-lines (cdr lines) acc))
+        ((s/starts-with tr "//") (norm-ptx-lines (cdr lines) acc))
+        ((s/starts-with ln ".version ") (norm-ptx-lines (cdr lines) (cons ".version 7.4" acc)))
+        (t (norm-ptx-lines (cdr lines) (cons ln acc)))))))
+
+;; Writes a minimal cuda_runtime.h shim into dir/shim when the CUDA toolkit omits runtime headers.
+(def- write-cuda-shim! ((dir str)) -> str (!fs !try)
+  (let* ((sdir (cat dir "/shim"))
+         (hdr (cat "#pragma once\n"
+                   "#define __CUDA_INCLUDE_COMPILER_INTERNAL_HEADERS__\n"
+                   "#include <crt/host_defines.h>\n"
+                   "struct __align__(16) float4 { float x, y, z, w; };\n"
+                   "struct __align__(8) float2 { float x, y; };\n"
+                   "struct uint3 { unsigned int x, y, z; };\n"
+                   "struct dim3 { unsigned int x, y, z; };\n"
+                   "extern const __device_builtin__ uint3 threadIdx;\n"
+                   "extern const __device_builtin__ uint3 blockIdx;\n"
+                   "extern const __device_builtin__ dim3 blockDim;\n"
+                   "extern const __device_builtin__ dim3 gridDim;\n")))
+    (check "mkdir shim" (sh/mkdir-p sdir))
+    (check "write cuda_runtime.h shim" (sh/write-atomic (cat sdir "/cuda_runtime.h") hdr 384))
+    sdir))
+
+;; Recompiles the embedded CUDA C source with nvcc 12.8.93 and asserts 0-byte diff vs RT_CUDA_SKINNY_F32_PTX.
+(def- test-ptx-repro! ((dir str)) -> bool (!io !fs !exec !try)
+  (let* ((nvcc-w (sh/which "nvcc"))
+         (nvcc
+           (cond
+             ((not (null nvcc-w)) nvcc-w)
+             ((sh/file-p "/usr/local/cuda-12.8/bin/nvcc") "/usr/local/cuda-12.8/bin/nvcc")
+             (t nil))))
+    (if (null nvcc)
+      (let ((_p (print "[SKIP] cr7-w4-ptx-repro: nvcc not found"))) t)
+      (let* ((vr (sh/exec-cmd (list nvcc "--version") nil))
+             (vtxt (cat (at vr 1) (at vr 2))))
+        (if (fx< (string-find vtxt "V12.8.93" 0) 0)
+          (let ((_p (print "[SKIP] cr7-w4-ptx-repro: nvcc version != 12.8.93"))) t)
+          (let* ((hdr (sh/read-file-or "ext/ml/rt_cuda_skinny_gemm.h" ""))
+                 (m0 "/* BEGIN CUDA C SOURCE: RT_CUDA_SKINNY_F32_PTX\n")
+                 (m1 "\nEND CUDA C SOURCE: RT_CUDA_SKINNY_F32_PTX */")
+                 (p0 (string-find hdr m0 0))
+                 (p1 (string-find hdr m1 (if (fx>= p0 0) p0 0))))
+            (check "CUDA C source markers present" (and (fx>= p0 0) (fx> p1 p0)))
+            (let* ((cu-src (cat (sub hdr (fx+ p0 (len m0)) p1) "\n"))
+                   (cu-path (cat dir "/skinny_f32.cu"))
+                   (repro-path (cat dir "/repro.ptx"))
+                   (has-rt (sh/file-p "/usr/local/cuda-12.8/include/cuda_runtime.h"))
+                   (args
+                     (if has-rt
+                       (list nvcc "-arch=sm_80" "-ptx" "-O3" cu-path "-o" repro-path)
+                       (list nvcc "-arch=sm_80" "-ptx" "-O3" (cat "-I" (write-cuda-shim! dir))
+                             cu-path "-o" repro-path))))
+              (check "write skinny_f32.cu" (sh/write-atomic cu-path cu-src 384))
+              (let* ((cr (sh/exec-cmd args nil))
+                     (cmsg (cat (at cr 1) (at cr 2))))
+                (check (cat "nvcc exit 0: " cmsg) (fx= (at cr 0) 0))
+                (let* ((fresh (norm-ptx-lines (s/split-lines (sh/read-file-or repro-path "")) nil))
+                       (checked-in (sh/read-file-or (cat dir "/cr7_f32.ptx") "")))
+                  (check (cat "0-byte diff vs nvcc 12.8.93 (fresh=" (str (len fresh))
+                              " checked_in=" (str (len checked-in)) ")")
+                         (equal fresh checked-in))
+                  (print "[PASS] cr7-w4-ptx-repro (0-byte diff vs nvcc 12.8.93 from embedded CUDA C source)")
+                  t)))))))))
+
+;; Runs a single Gcase on one CUDA session and downloads the resulting C buffer.
+(def- run-gemm-case! ((sess rt/RtSession) (tc Gcase) (va f32-vec) (vb f32-vec) (vc f32-vec)) -> f32-vec
+  (!io !fs !net !try)
+  (let* ((ha (ok "up-a" (rt/rt-upload-f32 sess va)))
+         (hb (ok "up-b" (rt/rt-upload-f32 sess vb)))
+         (hc (ok "up-c" (rt/rt-upload-f32 sess vc)))
+         (_g (ok (cat "xf-gemm " (gcase-label tc))
+                 (xf/xf-gemm! sess ha hb hc 1 (gcase-m tc) (gcase-n tc) (gcase-k tc)
+                              nil (gcase-tb tc) (gcase-lda tc) (gcase-ldb tc) (gcase-ldc tc)
+                              -1 -1 -1 (gcase-alpha tc) (gcase-beta tc))))
+         (_s (ok "sync" (rt/rt-sync sess)))
+         (out (ok "dl-c" (rt/rt-download-f32 sess hc)))
+         (_fa (ok "free-a" (rt/rt-free sess ha)))
+         (_fb (ok "free-b" (rt/rt-free sess hb)))
+         (_fc (ok "free-c" (rt/rt-free sess hc))))
+    out))
+
+;; Runs all parity cases across cuBLAS (mode 0), auto (mode 1), and forced (mode 2) sessions.
+(def- test-parity-cases! ((s0 rt/RtSession) (s1 rt/RtSession) (s2 rt/RtSession) (cases (list Gcase))) -> bool
+  (!io !fs !net !try)
+  (if (null cases) t
+    (let* ((tc (car cases))
+           (m (gcase-m tc))
+           (n (gcase-n tc))
+           (k (gcase-k tc))
+           (tb (gcase-tb tc))
+           (lda (gcase-lda tc))
+           (ldb (gcase-ldb tc))
+           (ldc (gcase-ldc tc))
+           (na (fx* m lda))
+           (nb (fx* (if tb n k) ldb))
+           (nc (fx* m ldc))
+           (va (gen-f32 na (fx+ 17 (fx* m 31))))
+           (vb (gen-f32 nb (fx+ 53 (fx* n 19))))
+           (vc (gen-f32 nc (fx+ 97 (fx* k 13))))
+           (r0 (run-gemm-case! s0 tc va vb vc))
+           (r1 (run-gemm-case! s1 tc va vb vc))
+           (r2 (run-gemm-case! s2 tc va vb vc))
+           (e1 (submat-rel-err r0 r1 m n ldc))
+           (e2 (submat-rel-err r0 r2 m n ldc)))
+      (check (cat (gcase-label tc) " mode1 rel=" (str e1)) (num/f64-le e1 1e-5))
+      (check (cat (gcase-label tc) " mode2 rel=" (str e2)) (num/f64-le e2 1e-5))
+      (test-parity-cases! s0 s1 s2 (cdr cases)))))
+
+;; Verifies beta=0 never reads NaN from C, alpha=0 scales C by beta, and NaN/Inf/-0.0 propagate.
+(def- test-ieee-specials! ((s0 rt/RtSession) (s2 rt/RtSession)) -> bool (!io !fs !net !try)
+  (let* ((m 16) (n 32) (k 32)
+         (va (gen-f32 (fx* m k) 101))
+         (vb (gen-f32 (fx* n k) 202))
+         (vc-nan (fill-const! (f32-vec-make (fx* m n) 0.0) 0 (fx* m n) (num/f64-nan)))
+         (tc-b0 (make-gcase "beta0-nan-c" m n k t k k n 1.0 0.0))
+         (r0 (run-gemm-case! s0 tc-b0 va vb vc-nan))
+         (r2 (run-gemm-case! s2 tc-b0 va vb vc-nan))
+         (eb0 (submat-rel-err r0 r2 m n n)))
+    (check "beta=0 output has zero NaNs" (vec-no-nan-p r2 0 (fx* m n)))
+    (check (cat "beta=0 ignores NaN in C, rel=" (str eb0)) (num/f64-le eb0 1e-5))
+    (let* ((vc-ok (gen-f32 (fx* m n) 303))
+           (va-nan (fill-const! (f32-vec-make (fx* m k) 0.0) 0 (fx* m k) (num/f64-nan)))
+           (tc-a0 (make-gcase "alpha0-nan-a" m n k nil k n n 0.0 2.0))
+           (a0-r0 (run-gemm-case! s0 tc-a0 va-nan vb vc-ok))
+           (a0-r2 (run-gemm-case! s2 tc-a0 va-nan vb vc-ok)))
+      (check "alpha=0 ignores NaN in A" (f32-vec-bitwise-eq a0-r0 a0-r2 0 (fx* m n)))
+      (let* (((vsp !f32-vec) (f32-vec-make 16 1.0))
+             ((vsp1 !f32-vec) (put vsp 0 (num/f64-nan)))
+             ((vsp2 !f32-vec) (put vsp1 4 (num/f64-inf)))
+             ((vsp3 !f32-vec) (put vsp2 8 (num/f64-ninf)))
+             (vb1 (fill-const! (f32-vec-make 16 1.0) 0 16 1.0))
+             (vc0 (f32-vec-make 16 0.0))
+             (tc-sp (make-gcase "ieee-nan-inf" 4 4 4 t 4 4 4 1.0 0.0))
+             (sp2 (run-gemm-case! s2 tc-sp vsp3 vb1 vc0)))
+        (check "NaN propagates in row 0" (not (f64= (at sp2 0) (at sp2 0))))
+        (check "+Inf propagates in row 1" (f64= (at sp2 4) (num/f64-inf)))
+        (check "-Inf propagates in row 2" (f64= (at sp2 8) (num/f64-ninf)))
+        (print "[PASS] cr7-w4-ieee-specials (beta=0 NaN-safe, alpha=0, NaN/+Inf/-Inf)")
+        t))))
+
+;; Verifies M=0, N=0, and K=0 are rejected with ERR_INVALID_ARG.
+(def- test-zero-dims! ((s2 rt/RtSession)) -> bool (!io !fs !net !try)
+  (let* ((v (f32-vec-make 16 1.0))
+         (h (ok "up-z" (rt/rt-upload-f32 s2 v)))
+         (r-m0 (xf/xf-gemm! s2 h h h 1 0 4 4 nil t 4 4 4 -1 -1 -1 1.0 0.0))
+         (r-n0 (xf/xf-gemm! s2 h h h 1 4 0 4 nil t 4 4 4 -1 -1 -1 1.0 0.0))
+         (r-k0 (xf/xf-gemm! s2 h h h 1 4 4 0 nil t 4 4 4 -1 -1 -1 1.0 0.0))
+         (_f (ok "free-z" (rt/rt-free s2 h))))
+    (check "M=0 rejected" (eq (car r-m0) 'err))
+    (check "N=0 rejected" (eq (car r-n0) 'err))
+    (check "K=0 rejected" (eq (car r-k0) 'err))
+    (print "[PASS] cr7-w4-zero-dims (M=0/N=0/K=0 rejected cleanly)")
+    t))
+
+;; Captures GEMV + NT + NN skinny GEMMs into one CUDA Graph and verifies bitwise replay determinism.
+(def- test-cgraph-replay! ((s0 rt/RtSession) (s2 rt/RtSession)) -> bool (!io !fs !net !try)
+  (let* ((m 32) (k 256) (n 512)
+         (va (gen-f32 (fx* m k) 701))
+         (vb (gen-f32 (fx* n k) 702))
+         (vc (f32-vec-make (fx* m n) 0.0))
+         (ref (run-gemm-case! s0 (make-gcase "cg-ref" m n k t k k n 1.0 0.0) va vb vc))
+         (ha (ok "cg-a" (rt/rt-upload-f32 s2 va)))
+         (hb (ok "cg-b" (rt/rt-upload-f32 s2 vb)))
+         (hc (ok "cg-c" (rt/rt-upload-f32 s2 vc)))
+         (_warm (ok "cg-warm" (xf/xf-gemm! s2 ha hb hc 1 m n k nil t k k n -1 -1 -1 1.0 0.0)))
+         (_ws (ok "cg-wsync" (rt/rt-sync s2)))
+         (eager (ok "cg-eager" (rt/rt-download-f32 s2 hc)))
+         (_b (ok "cg-begin" (cg/cg-begin! s2)))
+         (_g1 (ok "cg-gemm-nt" (xf/xf-gemm! s2 ha hb hc 1 m n k nil t k k n -1 -1 -1 1.0 0.0)))
+         (_g2 (ok "cg-gemv-nt" (xf/xf-gemm! s2 ha hb hc 1 1 n k nil t k k n -1 -1 -1 1.0 0.0)))
+         (_g3 (ok "cg-gemm-nt2" (xf/xf-gemm! s2 ha hb hc 1 m n k nil t k k n -1 -1 -1 1.0 0.0)))
+         (gid (ok "cg-end" (cg/cg-end! s2))))
+    (ok "cg-run1" (cg/cg-run! s2 gid t 1))
+    (let ((rep1 (ok "cg-dl1" (rt/rt-download-f32 s2 hc))))
+      (ok "cg-run5" (cg/cg-run! s2 gid t 5))
+      (let ((rep5 (ok "cg-dl5" (rt/rt-download-f32 s2 hc))))
+        (check "cgraph replay1 == eager bitwise" (f32-vec-bitwise-eq eager rep1 0 (fx* m n)))
+        (check "cgraph replay5 == replay1 bitwise" (f32-vec-bitwise-eq rep1 rep5 0 (fx* m n)))
+        (check "cgraph rel err <= 1e-5" (num/f64-le (submat-rel-err ref rep5 m n n) 1e-5))
+        (ok "cg-free" (cg/cg-free! s2 gid))
+        (ok "cg-fa" (rt/rt-free s2 ha))
+        (ok "cg-fb" (rt/rt-free s2 hb))
+        (ok "cg-fc" (rt/rt-free s2 hc))
+        (print "[PASS] cr7-w4-cgraph-replay (bitwise deterministic across 5 replays)")
+        t))))
+
+;; Verifies a compiled RecSys plan emitting GEMM hits rt_sk_gemm_f32 (cublas_calls delta == 0)
+;; inside CUDA Graph execution and matches strict-FP32 cuBLAS within <= 1e-5.
+(def- test-recsys-plan-gemm! ((s0 rt/RtSession) (s1 rt/RtSession)) -> bool (!io !fs !net !try)
+  (let* ((m 16) (k 256) (h 512) (o 256)
+         (vx (gen-f32 (fx* m k) 801))
+         (vw1 (gen-f32 (fx* k h) 802))
+         (vw2 (gen-f32 (fx* h o) 803))
+         (specs (list (list "x" 'f32 (list m k)) (list "w1" 'f32 (list k h)) (list "w2" 'f32 (list h o))))
+         (build (lambda (ins) (ops/t-matmul (ops/t-matmul (nth 0 ins) (nth 1 ins)) (nth 2 ins))))
+         (p0 (ok "compile-p0" (frt/ml-compile-plan s0 "cr7_plan_gemm_0" 1 build specs nil)))
+         (p1 (ok "compile-p1" (frt/ml-compile-plan s1 "cr7_plan_gemm_1" 1 build specs nil)))
+         (hx0 (ok "up-x0" (rt/rt-upload-f32 s0 vx)))
+         (hw10 (ok "up-w10" (rt/rt-upload-f32 s0 vw1)))
+         (hw20 (ok "up-w20" (rt/rt-upload-f32 s0 vw2)))
+         (hx1 (ok "up-x1" (rt/rt-upload-f32 s1 vx)))
+         (hw11 (ok "up-w11" (rt/rt-upload-f32 s1 vw1)))
+         (hw21 (ok "up-w21" (rt/rt-upload-f32 s1 vw2)))
+         (x0 (ten/tensor-from-rt-handle hx0 'f32 (list m k)))
+         (w10 (ten/tensor-from-rt-handle hw10 'f32 (list k h)))
+         (w20 (ten/tensor-from-rt-handle hw20 'f32 (list h o)))
+         (x1 (ten/tensor-from-rt-handle hx1 'f32 (list m k)))
+         (w11 (ten/tensor-from-rt-handle hw11 'f32 (list k h)))
+         (w21 (ten/tensor-from-rt-handle hw21 'f32 (list h o)))
+         (cb0-a (info-int! s0 "cublas_calls"))
+         (cb1-a (info-int! s1 "cublas_calls"))
+         (la1-a (info-int! s1 "cuda_launches"))
+         (out0-w (ok "run-p0-warm" (frt/ml-exec-compiled! s0 p0 (list x0 w10 w20) nil)))
+         (out0 (ok "run-p0-rep" (frt/ml-exec-compiled! s0 p0 (list x0 w10 w20) nil)))
+         (out1-w (ok "run-p1-warm" (frt/ml-exec-compiled! s1 p1 (list x1 w11 w21) nil)))
+         (out1 (ok "run-p1-rep" (frt/ml-exec-compiled! s1 p1 (list x1 w11 w21) nil)))
+         (cb0-d (fx- (info-int! s0 "cublas_calls") cb0-a))
+         (cb1-d (fx- (info-int! s1 "cublas_calls") cb1-a))
+         (la1-d (fx- (info-int! s1 "cuda_launches") la1-a))
+         (v0 (ok "dl-p0" (rt/rt-download-f32 s0 (ten/tensor-rt-handle (car out0)))))
+         (v1 (ok "dl-p1" (rt/rt-download-f32 s1 (ten/tensor-rt-handle (car out1)))))
+         (rel (submat-rel-err v0 v1 m o o)))
+    (check (cat "plan mode0 used cuBLAS: delta=" (str cb0-d)) (fx>= cb0-d 2))
+    (check (cat "plan mode1 bypassed cuBLAS (cublas_calls delta=" (str cb1-d) ")") (fx= cb1-d 0))
+    (check (cat "plan mode1 launched skinny GEMM (cuda_launches delta=" (str la1-d) ")") (fx>= la1-d 2))
+    (check (cat "plan mode1 == mode0 within 1e-5, rel=" (str rel)) (num/f64-le rel 1e-5))
+    (ok "free-out0w" (rt/rt-free s0 (ten/tensor-rt-handle (car out0-w))))
+    (ok "free-out0" (rt/rt-free s0 (ten/tensor-rt-handle (car out0))))
+    (ok "free-out1w" (rt/rt-free s1 (ten/tensor-rt-handle (car out1-w))))
+    (ok "free-out1" (rt/rt-free s1 (ten/tensor-rt-handle (car out1))))
+    (ok "free-x0" (rt/rt-free s0 hx0))
+    (ok "free-w10" (rt/rt-free s0 hw10))
+    (ok "free-w20" (rt/rt-free s0 hw20))
+    (ok "free-x1" (rt/rt-free s1 hx1))
+    (ok "free-w11" (rt/rt-free s1 hw11))
+    (ok "free-w21" (rt/rt-free s1 hw21))
+    (ok "free-p0" (frt/ml-free-compiled! s0 p0))
+    (ok "free-p1" (frt/ml-free-compiled! s1 p1))
+    (print "[PASS] cr7-w4-recsys-plan-gemm (compiled RecSys plan GEMM hit rt_sk_gemm_f32, rel <= 1e-5)")
+    t))
+
+;; Verifies a fresh session whose very first FP32 GEMM occurs inside CUDA Graph capture still
+;; dispatches rt_sk_gemm_f32 (eager pre-load) and matches eager execution bitwise.
+(def- test-cold-capture-parity! ((l1 str)) -> bool (!io !fs !net !exec !try)
+  (let* ((sc (ok "start-cold" (rt/rt-start-device l1 "cuda" 0)))
+         (m 16) (k 256) (n 512)
+         (va (gen-f32 (fx* m k) 901))
+         (vb (gen-f32 (fx* k n) 902))
+         (vc (f32-vec-make (fx* m n) 0.0))
+         (ha (ok "cold-a" (rt/rt-upload-f32 sc va)))
+         (hb (ok "cold-b" (rt/rt-upload-f32 sc vb)))
+         (hc (ok "cold-c" (rt/rt-upload-f32 sc vc)))
+         (cb0 (info-int! sc "cublas_calls"))
+         (_b (ok "cold-begin" (cg/cg-begin! sc)))
+         (_g (ok "cold-gemm" (cg/cg-gemm-into! sc ha hb hc m n k nil nil)))
+         (gid (ok "cold-end" (cg/cg-end! sc))))
+    (ok "cold-run" (cg/cg-run! sc gid t 1))
+    (let* ((cb1 (info-int! sc "cublas_calls"))
+           (rep (ok "cold-dl-rep" (rt/rt-download-f32 sc hc)))
+           (_e (ok "cold-eager" (cg/cg-gemm-into! sc ha hb hc m n k nil nil)))
+           (_s (ok "cold-sync" (rt/rt-sync sc)))
+           (eag (ok "cold-dl-eag" (rt/rt-download-f32 sc hc))))
+      (check (cat "cold capture used skinny GEMM (cublas_calls delta=" (str (fx- cb1 cb0)) ")") (fx= cb1 cb0))
+      (check "cold capture replay == eager bitwise" (f32-vec-bitwise-eq rep eag 0 (fx* m n)))
+      (ok "cold-fg" (cg/cg-free! sc gid))
+      (ok "cold-fa" (rt/rt-free sc ha))
+      (ok "cold-fb" (rt/rt-free sc hb))
+      (ok "cold-fc" (rt/rt-free sc hc))
+      (rt/rt-stop sc)
+      (print "[PASS] cr7-w4-cold-capture (first-call-in-capture hits skinny GEMM, bitwise == eager)")
+      t)))
+
+;; Returns the standard parity test matrix covering M=1..64, NN & NT, odd dims, alpha/beta, strides.
+(def- build-parity-cases () -> (list Gcase)
+  (list
+    (make-gcase "1x256x512-NT" 1 512 256 t 256 256 512 1.0 0.0)
+    (make-gcase "1x256x512-NN" 1 512 256 nil 256 512 512 1.0 0.0)
+    (make-gcase "1x73x137-NT-odd" 1 137 73 t 73 73 137 1.25 -0.5)
+    (make-gcase "1x73x137-NN-odd" 1 137 73 nil 73 137 137 1.25 -0.5)
+    (make-gcase "1x3x5-NT-tiny" 1 5 3 t 3 3 5 1.0 0.0)
+    (make-gcase "1x3x5-NN-tiny" 1 5 3 nil 3 5 5 1.0 0.0)
+    (make-gcase "8x256x512-NT" 8 512 256 t 256 256 512 1.0 0.0)
+    (make-gcase "8x256x512-NN" 8 512 256 nil 256 512 512 1.0 0.0)
+    (make-gcase "12x384x768-NT" 12 768 384 t 384 384 768 1.0 0.0)
+    (make-gcase "12x384x768-NN" 12 768 384 nil 384 768 768 1.0 0.0)
+    (make-gcase "13x67x99-NT-odd" 13 99 67 t 71 71 103 2.5 -0.75)
+    (make-gcase "13x67x99-NN-odd" 13 99 67 nil 71 105 103 2.5 -0.75)
+    (make-gcase "16x256x512-NT" 16 512 256 t 256 256 512 1.0 0.0)
+    (make-gcase "16x256x512-NN" 16 512 256 nil 256 512 512 1.0 0.0)
+    (make-gcase "32x128x256-NT" 32 256 128 t 128 128 256 1.0 0.0)
+    (make-gcase "32x128x256-NN" 32 256 128 nil 128 256 256 1.0 0.0)
+    (make-gcase "32x512x512-NT" 32 512 512 t 512 512 512 1.0 0.0)
+    (make-gcase "32x512x512-NN" 32 512 512 nil 512 512 512 1.0 0.0)
+    (make-gcase "37x131x211-NT-strided" 37 211 131 t 136 136 216 0.5 0.25)
+    (make-gcase "37x131x211-NN-strided" 37 211 131 nil 136 216 216 0.5 0.25)
+    (make-gcase "64x256x1024-NT" 64 1024 256 t 256 256 1024 1.0 0.0)
+    (make-gcase "64x256x1024-NN" 64 1024 256 nil 256 1024 1024 1.0 0.0)))
+
+;; Runs the GPU test battery when CUDA is available; prints [SKIP] on CPU-only hosts.
+(def- test-gpu! ((dir str)) -> bool (!io !fs !net !exec !try)
+  (let* ((rtbin (find-rt-bin!))
+         (l0 (make-launcher! dir "rt_sk0.sh" rtbin "ALIEN_ML_SKINNY_GEMM=0"))
+         (l1 (make-launcher! dir "rt_sk1.sh" rtbin "ALIEN_ML_SKINNY_GEMM=1"))
+         (l2 (make-launcher! dir "rt_sk2.sh" rtbin "ALIEN_ML_SKINNY_GEMM=2"))
+         (r0 (rt/rt-start-device l0 "cuda" 0)))
+    (if (eq (car r0) 'err)
+      (if (equal (sh/getenv-or "ALIEN_ML_CR7_CUDA" "") "1")
+        (error (cat "CR7-W4 CUDA required but failed: " (str (cdr r0))))
+        (let ((_p (print (cat "[SKIP] cr7-w4-gpu: CUDA unavailable (" (str (cdr r0)) ")")))) t))
+      (let* ((s0 (cdr r0))
+             (s1 (ok "start-sk1" (rt/rt-start-device l1 "cuda" 0)))
+             (s2 (ok "start-sk2" (rt/rt-start-device l2 "cuda" 0))))
+        (test-parity-cases! s0 s1 s2 (build-parity-cases))
+        (print "[PASS] cr7-w4-parity (22 shapes: M=1..64, NN/NT, odd dims, alpha/beta, strided ld <= 1e-5)")
+        (test-ieee-specials! s0 s2)
+        (test-zero-dims! s2)
+        (test-cgraph-replay! s0 s2)
+        (test-recsys-plan-gemm! s0 s1)
+        (test-cold-capture-parity! l1)
+        (rt/rt-stop s0)
+        (rt/rt-stop s1)
+        (rt/rt-stop s2)
+        t))))
+
+;; Self-test verifying submat-rel-err catches unexpected NaNs in either reference or candidate.
+(def- test-nan-comparator-selftest () -> bool
+  (let* ((v-ok (f32-vec-make 4 1.0))
+         ((v-tmp !f32-vec) (f32-vec-make 4 1.0))
+         (v-nan (put v-tmp 2 (num/f64-nan)))
+         (e-got-nan (submat-rel-err v-ok v-nan 2 2 2))
+         (e-ref-nan (submat-rel-err v-nan v-ok 2 2 2))
+         (e-both-nan (submat-rel-err v-nan v-nan 2 2 2)))
+    (check (cat "got-NaN caught: err=" (str e-got-nan)) (f64> e-got-nan 1e8))
+    (check (cat "ref-NaN caught: err=" (str e-ref-nan)) (f64> e-ref-nan 1e8))
+    (check (cat "both-NaN matches: err=" (str e-both-nan)) (num/f64-le e-both-nan 1e-5))
+    t))
+
+;; Runs pure CPU sanity checks plus ptxas and optional live CUDA verification.
+(def main () -> i64 (!io !fs !net !exec !try)
+  (let* ((va (gen-f32 16 11))
+         (vb (gen-f32 16 22))
+         (d0 (cpu-dot va vb 0 0 4 t 4 4 0 0.0)))
+    (check "cpu-dot finite" (f64= d0 d0))
+    (test-nan-comparator-selftest)
+    (print "[PASS] cr7-w4-nan-comparator (NaN mismatch self-test verified)")
+    (let ((dir (sh/mktemp-dir "cr7-w4-test-")))
+      (check "mktemp-dir" (not (null dir)))
+      (test-ptxas! dir)
+      (test-ptx-repro! dir)
+      (test-gpu! dir)
+      (sh/rm-rf dir)
+      (print "[PASS] m13_cr7_skinny_gemm_test ALL GATES PASSED")
+      0)))

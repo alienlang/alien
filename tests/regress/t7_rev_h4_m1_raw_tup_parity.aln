@@ -1,0 +1,46 @@
+;; regress: modes=o1,o2,gc64k,a64
+;; H4 + M1: subtag-exact raw f64/i64 struct guards in typed lambdas and plain subtag-104 tuple guards across all backends.
+(struct t7r-pt (x f64) (y f64))
+(struct t7r-pt1 (x f64))
+(struct t7r-i2 (a i64) (b i64))
+
+(def dyn-id (x) x)
+(def dyn-call (f x) (f x))
+
+(def chk-tup3-param ((t (tuple f64 f64 f64))) -> f64 (at t 0))
+(def chk-otup2-param ((t (? (tuple f64 f64)))) -> f64 (if (null t) 0.0 (at t 0)))
+(def chk-tup3-ret (x) -> (tuple f64 f64 f64) (dyn-id x))
+(def chk-otup2-ret (x) -> (? (tuple f64 f64)) (dyn-id x))
+
+(def ok-or-err (th) !try
+  (let ((r (xa-try th)))
+    (if (and (vecp r) (eq (at r 0) 'ok)) 'ok 'err)))
+
+(def main () !try
+  (let* ((f-pt-p (lambda ((p t7r-pt)) -> f64 (t7r-pt-x p)))
+         (f-pt-r (lambda ((x any)) -> t7r-pt x))
+         (f-i2-p (lambda ((p t7r-i2)) -> i64 (t7r-i2-a p)))
+         (f-i2-r (lambda ((x any)) -> t7r-i2 x))
+         (f-t3-p (lambda ((t (tuple f64 f64 f64))) -> f64 (at t 0)))
+         (f-t2-r (lambda ((x any)) -> (tuple f64 f64) x))
+         (real-pt (make-t7r-pt 1.0 2.0))
+         (real-pt1 (make-t7r-pt1 1.0))
+         (real-i2 (make-t7r-i2 123 456))
+         (forge-pt (vec '__struct_t7r-pt 1.0 2.0))
+         (forge-i2 (vec '__struct_t7r-i2 123 456)))
+    (list
+      (ok-or-err (lambda () (dyn-call f-pt-p real-pt)))
+      (ok-or-err (lambda () (dyn-call f-i2-p real-i2)))
+      (ok-or-err (lambda () (dyn-call f-pt-p forge-pt)))
+      (ok-or-err (lambda () (dyn-call f-pt-r forge-pt)))
+      (ok-or-err (lambda () (dyn-call f-i2-p forge-i2)))
+      (ok-or-err (lambda () (dyn-call f-i2-r forge-i2)))
+      (ok-or-err (lambda () (chk-tup3-param (dyn-id real-pt))))
+      (ok-or-err (lambda () (chk-tup3-param (dyn-id real-i2))))
+      (ok-or-err (lambda () (chk-otup2-param (dyn-id real-pt1))))
+      (ok-or-err (lambda () (chk-tup3-ret real-pt)))
+      (ok-or-err (lambda () (chk-otup2-ret real-pt1)))
+      (ok-or-err (lambda () (dyn-call f-t3-p real-pt)))
+      (ok-or-err (lambda () (dyn-call f-t2-r real-pt1)))
+      (ok-or-err (lambda () (chk-tup3-param (vec 1.0 2.0 3.0))))
+      (ok-or-err (lambda () (chk-otup2-param nil))))))

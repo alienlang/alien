@@ -1,0 +1,671 @@
+;;; tests/acr/t_w11e_raft_wal_membership.aln -- Wave 11E Part 3: Durable Raft WAL/Snapshots & §6 Membership
+;;; Verifies end-to-end:
+;;;   1. 3-node persistent cluster commits + atomic disk snapshot compaction + post-snapshot WAL entries.
+;;;   2. Torn-tail WAL injection on killed follower -> clean truncation & recovery with zero data loss.
+;;;   3. Mid-file WAL corruption -> loud Err rejection by raft-store-recover-dir and failed restart.
+;;;   4. Leader kill & restart + full cluster cold restart from disk data-dir -> zero data loss.
+;;;   5. Raft §6 overlapping uncommitted config-change rejection (single-server safety).
+;;;   6. Dynamic AddVoter (4th & 5th voters) catching up via InstallSnapshot + dynamic quorum verification.
+;;;   7. Dynamic RemoveVoter of active leader -> clean step-down, new leader election, continued commits.
+
+(import acr_raft :as raft)
+(import acr_raft_store :as rs)
+(import result)
+
+;; Fail loudly with a diagnostic message when ok is nil.
+(def- check ((label str) (ok bool)) -> bool !io
+  (if ok t (error (cat "FAIL " label))))
+
+;; Sleep ms milliseconds without consuming mailbox messages.
+(def- sleep-ms ((ms i64)) -> bool !actors
+  (recv-match ((:after ms) t)))
+
+;; Return first node ID in vs not equal to skip-id, or -1.
+(def- pick-other ((vs (list i64)) (skip-id i64)) -> i64
+  (cond
+    ((null vs) -1)
+    ((not (fx= (car vs) skip-id)) (car vs))
+    (t (pick-other (cdr vs) skip-id))))
+
+;; True when id is in vs.
+(def- list-has-i64 ((vs (list i64)) (id i64)) -> bool
+  (cond ((null vs) nil) ((fx= (car vs) id) t) (t (list-has-i64 (cdr vs) id))))
+
+;; Poll until node id has key == expected-val in its state machine (up to timeout-ms).
+(def- await-node-kv ((c raft/RaftCluster) (id i64) (key str) (expected str) (tmo i64)) -> bool !actors
+  (let ((st (raft/raft-node-state c id)))
+    (cond
+      ((and (not (null st)) (raft/raftnodestate-alive st)
+            (equal (get-or (raft/raftnodestate-kv st) key "") expected))
+       t)
+      ((fx<= tmo 0) nil)
+      (t (sleep-ms 20) (await-node-kv c id key expected (fx- tmo 20))))))
+
+;; Poll until a leader distinct from old-lid is elected (up to timeout-ms), returning its id or -1.
+(def- await-new-leader ((c raft/RaftCluster) (old-lid i64) (tmo i64)) -> i64 !actors
+  (let ((lid (raft/raft-leader c)))
+    (cond
+      ((and (fx>= lid 0) (not (fx= lid old-lid))) lid)
+      ((fx<= tmo 0) -1)
+      (t (sleep-ms 20) (await-new-leader c old-lid (fx- tmo 20))))))
+
+;; Commit keys "k0".."k(n-1)" with values "v0".."v(n-1)".
+(def- put-range ((c raft/RaftCluster) (pfx str) (i i64) (n i64)) -> bool !actors
+  (cond
+    ((fx>= i n) t)
+    ((raft/raft-kv-put c (cat pfx (str i)) (cat "val-" pfx (str i)) 3000)
+     (put-range c pfx (fx+ i 1) n))
+    (t nil)))
+
+;; Verify keys "pfx0".."pfx(n-1)" read back their expected values.
+(def- verify-range ((c raft/RaftCluster) (pfx str) (i i64) (n i64)) -> bool !actors
+  (cond
+    ((fx>= i n) t)
+    ((equal (raft/raft-kv-get c (cat pfx (str i)) 3000) (cat "val-" pfx (str i)))
+     (verify-range c pfx (fx+ i 1) n))
+    (t nil)))
+
+;; Append raw bytes to an existing file (used to simulate torn trailing WAL records).
+(def- append-raw-bytes ((path str) (data str)) -> bool !fs
+  (let ((fd (fd-open path 102 420)))
+    (if (fx< fd 0) nil
+      (let* ((w (fd-write-append fd data))
+             (_ (fd-fdatasync fd))
+             (_ (fd-close fd)))
+        (fx= w (len data))))))
+
+;; Flip one byte at offset pos inside file path (used to simulate mid-file WAL corruption).
+(def- corrupt-byte-at ((path str) (pos i64)) -> bool (!fs !try)
+  (let* ((raw (read-file path))
+         (b (fxxor (byte raw pos) 255))
+         (bad (cat (sub raw 0 pos) (bytes-byte b) (sub raw (fx+ pos 1) (len raw))))
+         (fd (fd-open path 86 420)))
+    (if (fx< fd 0) nil
+      (let* ((w (fd-pwrite fd bad 0))
+             (_ (fd-fdatasync fd))
+             (_ (fd-close fd)))
+        (fx= w (len bad))))))
+
+;; Verify torn-tail WAL truncation AND loud mid-file corruption rejection on an isolated WAL directory.
+(def- test-wal-corruption-unit ((base-dir str)) -> bool (!io !fs !actors !try)
+  (let* ((dir (cat base-dir "/wal_unit"))
+         (_ (xa-try (lambda () (sys-mkdir dir))))
+         (c (raft/raft-start-persistent 1 dir)))
+    (check "wal-unit leader" (fx>= (raft/raft-await-leader c 3000) 0))
+    (check "wal-unit put 4" (put-range c "u" 0 4))
+    (check "wal-unit stop" (raft/raft-cluster-stop c))
+    (let* ((ndir (rs/raft-store-node-dir dir 0))
+           (wpath (cat ndir "/wal.bin"))
+           (orig (read-file wpath)))
+      ;; 1. Append an incomplete torn trailing frame (header says 120 bytes, only 5 payload bytes written).
+      (check "wal-unit orig > 40" (fx> (len orig) 40))
+      (check "wal-unit append torn tail"
+        (append-raw-bytes wpath (cat (bytes-byte 0) (bytes-byte 0) (bytes-byte 0) (bytes-byte 120)
+                                     (bytes-byte 1) (bytes-byte 2) (bytes-byte 3) (bytes-byte 4)
+                                     "torn!")))
+      (match (rs/raft-store-recover-dir ndir (list 0))
+        ((Ok rec)
+         (check "wal-unit torn tail flagged" (rs/raftrecovered-truncated-tail rec))
+         (check "wal-unit entries preserved" (fx>= (len (rs/raftrecovered-entries rec)) 4)))
+        ((Err e) (error (cat "FAIL wal-unit torn tail rejected: " e))))
+      ;; 2. Corrupt an earlier frame (byte inside record #1, well before subsequent records) -> MUST reject loudly!
+      (check "wal-unit flip earlier frame byte" (corrupt-byte-at wpath 17))
+      (match (rs/raft-store-recover-dir ndir (list 0))
+        ((Ok _) (error "FAIL wal-unit mid-file corruption silently accepted!"))
+        ((Err _) t)))
+    t))
+
+;; Test Raft §6 single-server safety: overlapping uncommitted config change must be rejected immediately.
+(def- test-overlapping-config-rejection () -> bool (!io !actors)
+  (let* ((c (raft/raft-cluster-start 3))
+         (lid (raft/raft-await-leader c 3000))
+         (f1 (pick-other (list 0 1 2) lid))
+         (f2 (pick-other (list 0 1 2) (if (fx= f1 0) (if (fx= lid 1) 0 1) 0)))
+         ;; Pick the two non-leader followers cleanly.
+         (others
+           (cond
+             ((fx= lid 0) (list 1 2))
+             ((fx= lid 1) (list 0 2))
+             (t (list 0 1))))
+         (o1 (car others))
+         (o2 (car (cdr others))))
+    (check "overlap initial put" (raft/raft-kv-put c "init" "ok" 3000))
+    ;; Kill both followers so leader cannot commit a pending config entry.
+    (check "overlap kill o1" (raft/raft-kill-node c o1))
+    (check "overlap kill o2" (raft/raft-kill-node c o2))
+    ;; Start an async AddVoter(3) on leader (will stay uncommitted while o1,o2 are down).
+    (let (((me (pid bool)) (self)))
+      (spawn (lambda () (send me (raft/raft-add-voter-on c lid 3 400))) nil)
+      (sleep-ms 60)
+      ;; While AddVoter(3) is uncommitted in leader's log, a second overlapping config change MUST fail!
+      (check "overlap second config rejected" (not (raft/raft-add-voter-on c lid 4 300)))
+      ;; Drain async first call result.
+      (recv-match (_ t) ((:after 1000) t)))
+    (check "overlap stop" (raft/raft-cluster-stop c))
+    t))
+
+;; Main end-to-end test: persistent 3-node cluster -> snapshot -> kill/restart follower (with torn tail)
+;; -> kill/restart leader -> full cold restart -> AddVoter 3 & 4 -> RemoveVoter leader -> step-down & commits.
+(def- test-persistent-and-membership ((base-dir str)) -> bool (!io !fs !actors !try)
+  (let* ((dir (cat base-dir "/cluster3"))
+         (_ (xa-try (lambda () (sys-mkdir dir))))
+         (c0 (raft/raft-start-persistent 3 dir))
+         (l0 (raft/raft-await-leader c0 3000)))
+    (check "c0 leader elected" (fx>= l0 0))
+    (check "c0 put 12 entries" (put-range c0 "k" 0 12))
+    (check "c0 cas k0" (raft/raft-kv-cas c0 "k0" "val-k0" "cas-k0" 3000))
+    (check "c0 snapshot ok" (raft/raft-snapshot c0))
+    (check "c0 put 4 post-snap entries" (put-range c0 "p" 0 4))
+
+    ;; Kill follower f1, inject a torn trailing WAL record on disk, restart f1 -> clean recovery!
+    (let* ((f1 (pick-other (list 0 1 2) l0))
+           (f1-wal (cat (rs/raft-store-node-dir dir f1) "/wal.bin")))
+      (check "kill follower f1" (raft/raft-kill-node c0 f1))
+      (check "commit while f1 down" (raft/raft-kv-put c0 "while-f1-down" "yes" 3000))
+      (check "inject torn tail on f1 wal" (append-raw-bytes f1-wal "X\x00\x01"))
+      (check "restart follower f1" (raft/raft-restart-node c0 f1))
+      (check "f1 caught up to while-f1-down" (await-node-kv c0 f1 "while-f1-down" "yes" 4000))
+      (check "f1 preserved cas-k0" (await-node-kv c0 f1 "k0" "cas-k0" 3000)))
+
+    ;; Kill leader l0, elect new leader, commit, restart l0 -> zero data loss!
+    (check "kill leader l0" (raft/raft-kill-node c0 l0))
+    (let ((l1 (await-new-leader c0 l0 4000)))
+      (check "new leader after l0 kill" (and (fx>= l1 0) (not (fx= l1 l0))))
+      (check "commit under l1" (raft/raft-kv-put c0 "after-l0-kill" "v1" 3000))
+      (check "restart old leader l0" (raft/raft-restart-node c0 l0))
+      (check "l0 caught up" (await-node-kv c0 l0 "after-l0-kill" "v1" 4000)))
+
+    ;; Full cluster stop + cold restart from exact same data-dir!
+    (check "c0 stop" (raft/raft-cluster-stop c0))
+    (let* ((c1 (raft/raft-start-persistent 3 dir))
+           (l2 (raft/raft-await-leader c1 4000)))
+      (check "cold-restart leader elected" (fx>= l2 0))
+      (check "cold-restart k0 preserved" (equal (raft/raft-kv-get c1 "k0" 3000) "cas-k0"))
+      (check "cold-restart k1..k11 preserved" (verify-range c1 "k" 1 12))
+      (check "cold-restart p0..p3 preserved" (verify-range c1 "p" 0 4))
+      (check "cold-restart while-f1-down preserved" (equal (raft/raft-kv-get c1 "while-f1-down" 3000) "yes"))
+      (check "cold-restart after-l0-kill preserved" (equal (raft/raft-kv-get c1 "after-l0-kill" 3000) "v1"))
+
+      ;; Compact snapshot on c1 so newly added voters catch up via InstallSnapshot!
+      (check "c1 snapshot before add-voter" (raft/raft-snapshot c1))
+      (check "c1 post-snap key" (raft/raft-kv-put c1 "pre-add" "ready" 3000))
+
+      ;; Add 4th voter (node 3) and 5th voter (node 4) one at a time per Raft §6!
+      (check "add voter 3" (raft/raft-add-voter c1 3 4000))
+      (check "voters has 4 members" (fx= (len (raft/raft-voters c1)) 4))
+      (check "voter 3 caught up via snapshot + log"
+        (and (await-node-kv c1 3 "k0" "cas-k0" 4000)
+             (await-node-kv c1 3 "pre-add" "ready" 4000)))
+      (let ((st3 (raft/raft-node-state c1 3)))
+        (check "voter 3 installed snapshot" (and (not (null st3)) (fx> (raft/raftnodestate-snapshot-index st3) 0))))
+      (check "add voter 4" (raft/raft-add-voter c1 4 4000))
+      (check "voters has 5 members" (equal (raft/raft-voters c1) (list 0 1 2 3 4)))
+      (check "commit on 5-voter cluster" (raft/raft-kv-put c1 "five-voters" "ok" 3000))
+      (check "voter 4 caught up" (await-node-kv c1 4 "five-voters" "ok" 4000))
+
+      ;; Verify dynamic 5-voter quorum (3 of 5): kill 2 non-leader voters and still commit!
+      (let* ((cur-l (raft/raft-await-leader c1 3000))
+             (k1 (pick-other (list 0 1 2 3 4) cur-l))
+             (k2 (pick-other (if (fx= k1 0) (list 1 2 3 4) (list 0 2 3 4)) cur-l)))
+        (check "kill 2 of 5" (and (raft/raft-kill-node c1 k1) (raft/raft-kill-node c1 k2)))
+        (check "3 of 5 still commits" (raft/raft-kv-put c1 "q3-of-5" "yes" 3000))
+        (check "restart 2 of 5" (and (raft/raft-restart-node c1 k1) (raft/raft-restart-node c1 k2)))
+        (check "restarted k1 caught up" (await-node-kv c1 k1 "q3-of-5" "yes" 4000)))
+
+      ;; Remove the CURRENT active leader -> must commit, step down cleanly, elect new leader, keep committing!
+      (let ((orig-l (raft/raft-await-leader c1 3000)))
+        (check "orig-l valid" (fx>= orig-l 0))
+        (check "remove active leader" (raft/raft-remove-voter c1 orig-l 4000))
+        (check "orig-l removed from voters" (not (list-has-i64 (raft/raft-voters c1) orig-l)))
+        (sleep-ms 50)
+        (let ((st-old (raft/raft-node-state c1 orig-l)))
+          (check "removed leader stepped down to follower"
+            (and (not (null st-old)) (eq (raft/raftnodestate-role st-old) 'follower))))
+        (let ((next-l (await-new-leader c1 orig-l 4000)))
+          (check "new leader elected after leader removal" (and (fx>= next-l 0) (not (fx= next-l orig-l))))
+          (check "commits continue after leader removal" (raft/raft-kv-put c1 "after-rem-leader" "still-going" 3000))
+          (check "read back after leader removal"
+            (equal (raft/raft-kv-get c1 "after-rem-leader" 3000) "still-going"))))
+      (check "c1 stop" (raft/raft-cluster-stop c1))
+      t)))
+
+;; Decode big-endian u32 at off in s.
+(def- dec-u32 ((s str) (off i64)) -> i64
+  (fxor (fxshl (byte s off) 24)
+        (fxor (fxshl (byte s (fx+ off 1)) 16)
+              (fxor (fxshl (byte s (fx+ off 2)) 8) (byte s (fx+ off 3))))))
+
+;; Collect WAL frame start offsets starting at off.
+(def- wal-frame-offs ((s str) (off i64) (acc (list i64))) -> (list i64)
+  (if (fx>= (fx+ off 8) (len s)) (reverse acc)
+    (wal-frame-offs s (fx+ (fx+ off 8) (dec-u32 s off)) (cons off acc))))
+
+;; Verify H2 (mid-WAL frame-length bit-flip loudly rejected, never truncated) and LOW #1 (unreadable meta.bin fails loudly).
+(def- test-h2-mid-wal-len-and-enoent ((base-dir str)) -> bool (!io !fs !actors !try)
+  (let* ((dir (cat base-dir "/h2_len"))
+         (_ (xa-try (lambda () (sys-mkdir dir))))
+         (c (raft/raft-start-persistent 1 dir)))
+    (check "h2 leader" (fx>= (raft/raft-await-leader c 3000) 0))
+    (check "h2 put 6" (put-range c "h" 0 6))
+    (check "h2 stop" (raft/raft-cluster-stop c))
+    (let* ((ndir (rs/raft-store-node-dir dir 0))
+           (wpath (cat ndir "/wal.bin"))
+           (raw (read-file wpath))
+           (orig-len (len raw))
+           (offs (wal-frame-offs raw 8 nil))
+           (victim (nth (fx- (len offs) 4) offs))
+           (bad (cat (sub raw 0 victim) (bytes-byte 255) (sub raw (fx+ victim 1) orig-len)))
+           (fd (fd-open wpath 86 420)))
+      (check "h2 open ok" (fx>= fd 0))
+      (fd-pwrite fd bad 0) (fd-fdatasync fd) (fd-close fd)
+      (match (rs/raft-store-recover-dir ndir (list 0))
+        ((Ok _) (error "FAIL h2 mid-wal length bit-flip silently recovered!"))
+        ((Err _) t))
+      (check "h2 wal not truncated" (fx= (len (read-file wpath)) orig-len)))
+    ;; LOW #1: directory at meta.bin must fail loudly instead of silently looking absent.
+    (let* ((bdir (cat base-dir "/bad_meta"))
+           (_ (xa-try (lambda () (sys-mkdir bdir))))
+           (_ (xa-try (lambda () (sys-mkdir (cat bdir "/meta.bin"))))))
+      (match (rs/raft-store-recover-dir bdir (list 0))
+        ((Ok _) (error "FAIL low1 unreadable meta.bin dir silently accepted!"))
+        ((Err _) t)))
+    t))
+
+;; Verify H1: failed snapshot WAL rewrite returns nil, keeps old WAL fd intact so later writes remain durable,
+;; and failed hard-state write (meta.bin.tmp blocked) refuses to acknowledge config mutations.
+(def- test-h1-durability-errors ((base-dir str)) -> bool (!io !fs !exec !actors !try)
+  (let* ((dir (cat base-dir "/h1_dur"))
+         (_ (xa-try (lambda () (sys-mkdir dir))))
+         (c (raft/raft-start-persistent 1 dir)))
+    (check "h1 leader" (fx>= (raft/raft-await-leader c 3000) 0))
+    (check "h1 put 4" (put-range c "d" 0 4))
+    (let ((ndir (rs/raft-store-node-dir dir 0)))
+      (xa-try (lambda () (sys-mkdir (cat ndir "/wal.bin.tmp"))))
+      (check "h1 snapshot reports nil on wal.bin.tmp failure" (not (raft/raft-snapshot c)))
+      (check "h1 subsequent put still durable on intact old fd"
+        (raft/raft-kv-put c "after-fail-snap" "durable-ok" 3000))
+      ;; Block meta.bin.tmp so StoreSaveMeta fails -> AddVoter config write must NOT be acknowledged!
+      (xa-try (lambda () (sys-mkdir (cat ndir "/meta.bin.tmp"))))
+      (check "h1 config write rejected when meta persist fails"
+        (not (raft/raft-add-voter c 9 500)))
+      ;; Unblock meta.bin.tmp so recovery & leader election can persist normally after restart.
+      (xa-try (lambda () (sys-exec (list "rm" "-rf" "--" (cat ndir "/meta.bin.tmp") (cat ndir "/wal.bin.tmp")) ""))))
+    (check "h1 stop c" (raft/raft-cluster-stop c))
+    (let ((c2 (raft/raft-start-persistent 1 dir)))
+      (check "h1 restart leader" (fx>= (raft/raft-await-leader c2 3000) 0))
+      (check "h1 after-fail-snap survived restart"
+        (equal (raft/raft-kv-get c2 "after-fail-snap" 3000) "durable-ok"))
+      (check "h1 d0 survived restart"
+        (equal (raft/raft-kv-get c2 "d0" 3000) "val-d0"))
+      (check "h1 stop c2" (raft/raft-cluster-stop c2)))
+    t))
+
+;; Verify H3: §6 uncommitted membership change rolls back cleanly even across crash + restart before healing.
+(def- test-h3-rollback-across-restart ((base-dir str)) -> bool (!io !fs !actors !try)
+  (let* ((dir (cat base-dir "/h3_rb"))
+         (_ (xa-try (lambda () (sys-mkdir dir))))
+         (c (raft/raft-start-persistent 3 dir))
+         (l (raft/raft-await-leader c 3000))
+         (others (cond ((fx= l 0) (list 1 2)) ((fx= l 1) (list 0 2)) (t (list 0 1))))
+         (victim (car (cdr others))))
+    (check "h3 leader ok" (fx>= l 0))
+    (check "h3 init put" (raft/raft-kv-put c "x" "1" 3000))
+    (check "h3 partition leader" (raft/raft-partition c (list l) others))
+    (sleep-ms 30)
+    (check "h3 uncommitted remove-voter times out" (not (raft/raft-remove-voter-on c l victim 200)))
+    (check "h3 old leader has 2 voters before crash" (fx= (len (raft/raft-node-voters c l)) 2))
+    (check "h3 kill old leader" (raft/raft-kill-node c l))
+    ;; Let the isolated majority elect a new leader at a higher term and commit y before healing l,
+    ;; so l's WAL-recovered uncommitted cfg-rem at the older term cannot legally win a post-heal
+    ;; election under Raft §5.4.1 and must roll back to (0 1 2).
+    (check "h3 new majority commits y" (raft/raft-kv-put c "y" "2" 4000))
+    (check "h3 restart old leader" (raft/raft-restart-node c l))
+    (check "h3 old leader recovered 2 voters after restart" (fx= (len (raft/raft-node-voters c l)) 2))
+    (check "h3 heal" (raft/raft-heal c))
+    (check "h3 old leader caught up to y" (await-node-kv c l "y" "2" 4000))
+    (check "h3 old leader rolled back to (0 1 2)" (equal (raft/raft-node-voters c l) (list 0 1 2)))
+    (check "h3 stop" (raft/raft-cluster-stop c))
+    t))
+
+;; Verify M4 (Ongaro §4.2.3): a partitioned & removed server bumping its term cannot disrupt the healthy leader.
+(def- test-m4-removed-server-no-disruption () -> bool (!io !actors)
+  (let* ((c (raft/raft-cluster-start 4))
+         (l0 (raft/raft-await-leader c 3000))
+         (victim (pick-other (list 0 1 2 3) l0))
+         (keep (cond
+                 ((fx= victim 0) (list 1 2 3))
+                 ((fx= victim 1) (list 0 2 3))
+                 ((fx= victim 2) (list 0 1 3))
+                 (t (list 0 1 2)))))
+    (check "m4 init leader" (fx>= l0 0))
+    (check "m4 init put" (raft/raft-kv-put c "before" "ok" 3000))
+    ;; Partition victim away, remove it on majority, let victim time out & bump its term in isolation.
+    (check "m4 partition victim" (raft/raft-partition c keep (list victim)))
+    (check "m4 remove victim on majority" (raft/raft-remove-voter c victim 4000))
+    (sleep-ms 600)
+    (let* ((st-before (raft/raft-node-state c (raft/raft-await-leader c 3000)))
+           (lid-before (if (null st-before) -1 (raft/raftnodestate-id st-before)))
+           (term-before (if (null st-before) -1 (raft/raftnodestate-term st-before))))
+      (check "m4 heal with higher-term removed node" (raft/raft-heal c))
+      (sleep-ms 400)
+      (let* ((st-after (raft/raft-node-state c lid-before))
+             (term-after (if (null st-after) -1 (raft/raftnodestate-term st-after))))
+        (check "m4 leader stayed leader"
+          (and (not (null st-after)) (eq (raft/raftnodestate-role st-after) 'leader)))
+        (check "m4 leader term undisturbed by removed node" (fx= term-after term-before))
+        (check "m4 commits continue smoothly" (raft/raft-kv-put c "after-heal" "ok" 3000))))
+    (check "m4 stop" (raft/raft-cluster-stop c))
+    t))
+
+;; Poll every millisecond until a leader other than old-lid is discovered (up to tmo ms), returning it or -1.
+(def- await-new-leader-fast ((c raft/RaftCluster) (old-lid i64) (tmo i64)) -> i64 !actors
+  (let ((lid (raft/raft-leader c)))
+    (cond
+      ((and (fx>= lid 0) (not (fx= lid old-lid))) lid)
+      ((fx<= tmo 0) -1)
+      (t (sleep-ms 1) (await-new-leader-fast c old-lid (fx- tmo 1))))))
+
+;; Run the i-th targeted first write (put-on, cas-on or del-on, rotating) against freshly elected leader l.
+(def- targeted-first-write ((c raft/RaftCluster) (l i64) (i i64) (key str)) -> bool !actors
+  (cond
+    ((fx= (fxmod i 3) 0) (raft/raft-kv-put-on c l key "b" 2000))
+    ((fx= (fxmod i 3) 1) (raft/raft-kv-cas-on c l key "a" "b" 2000))
+    (t (raft/raft-kv-del-on c l key 2000))))
+
+;; Kill the leader n times; the first write targeted at each new leader must commit even while that leader's
+;; current-term no-op is still uncommitted (it used to fail at once with a not-leader reply).
+(def- targeted-failovers ((c raft/RaftCluster) (i i64) (n i64)) -> bool (!io !actors)
+  (if (fx>= i n)
+    t
+    (let* ((key (cat "tw" (str i)))
+           (_p (check (cat "tw seed " key) (raft/raft-kv-put c key "a" 3000)))
+           (l0 (raft/raft-await-leader c 3000))
+           (_k (check "tw kill leader" (raft/raft-kill-node c l0)))
+           (l1 (await-new-leader-fast c l0 4000)))
+      (check (cat "tw new leader " (str i)) (fx>= l1 0))
+      (check (cat "tw first targeted write " (str i) " on fresh leader " (str l1)) (targeted-first-write c l1 i key))
+      (check "tw restart old leader" (raft/raft-restart-node c l0))
+      (targeted-failovers c (fx+ i 1) n))))
+
+;; Regression: writes targeted at a freshly elected persistent leader wait out its ReadIndex gate.
+(def- test-targeted-write-after-failover ((base-dir str)) -> bool (!io !fs !actors !try)
+  (let* ((dir (cat base-dir "/tw_failover"))
+         (_ (xa-try (lambda () (sys-mkdir dir))))
+         (c (raft/raft-start-persistent 3 dir)))
+    (check "tw leader" (fx>= (raft/raft-await-leader c 3000) 0))
+    (targeted-failovers c 0 3)
+    (check "tw stop" (raft/raft-cluster-stop c))
+    t))
+
+;; Encode an unsigned 32-bit integer as 4 big-endian bytes.
+(def- enc-u32 ((v i64)) -> str
+  (cat (bytes-byte (fxand (fxshr v 24) 255))
+       (bytes-byte (fxand (fxshr v 16) 255))
+       (bytes-byte (fxand (fxshr v 8) 255))
+       (bytes-byte (fxand v 255))))
+
+;; Build a forged header-covered-CRC WAL frame (type 3 truncate, 9-byte valid body) to embed inside a KV value.
+(def- forged-wal-frame () -> str
+  (let* ((body (cat (bytes-byte 3) "\x00\x00\x00\x00\x00\x00\x00\x01"))
+         (lbe (enc-u32 (len body)))
+         (buf (cat "RWLF" lbe body)))
+    (cat lbe (enc-u32 (bytes-crc32c buf 0 (len buf))) body)))
+
+;; Build an ASCII filler string of n 'a' bytes.
+(def- fill-a ((n i64) (acc str)) -> str
+  (if (fx<= n 0) acc (fill-a (fx- n 1) (cat acc "a"))))
+
+;; Verify N2 (forged CRC-valid WAL frame inside a torn KV value tail NEVER bricks recovery) and L4 (RWL2 header).
+(def- test-n2-torn-forged-frame-and-rwl2 ((base-dir str)) -> bool (!io !fs !actors !try)
+  (let* ((dir (cat base-dir "/n2_torn"))
+         (_ (xa-try (lambda () (sys-mkdir dir))))
+         (c (raft/raft-start-persistent 1 dir)))
+    (check "n2 leader" (fx>= (raft/raft-await-leader c 3000) 0))
+    (check "n2 put k0" (raft/raft-kv-put c "k0" "v0" 3000))
+    (check "n2 put k1" (raft/raft-kv-put c "k1" "v1" 3000))
+    (let ((evil-val (cat (fill-a 40 "") (forged-wal-frame) (fill-a 200 ""))))
+      (check "n2 put evil value" (raft/raft-kv-put c "evil" evil-val 3000)))
+    (check "n2 stop" (raft/raft-cluster-stop c))
+    (let* ((ndir (rs/raft-store-node-dir dir 0))
+           (wpath (cat ndir "/wal.bin"))
+           (raw (read-file wpath))
+           (n (len raw)))
+      ;; L4: verify WAL uses RWL2 v2 header.
+      (check "l4 wal header RWL2" (equal (sub raw 0 4) "RWL2"))
+      (check "l4 wal version == 2" (fx= (dec-u32 raw 4) 2))
+      ;; Tear the last 50 bytes of wal.bin: forged frame inside KV value must NOT form an exact-EOF chain!
+      (let ((fd (fd-open wpath 2 420)))
+        (check "n2 open wal" (fx>= fd 0))
+        (fd-ftruncate fd (fx- n 50))
+        (fd-fdatasync fd)
+        (fd-close fd))
+      (match (rs/raft-store-recover-dir ndir (list 0))
+        ((Ok rec) (check "n2 torn tail recovered cleanly" (rs/raftrecovered-truncated-tail rec)))
+        ((Err e) (error (cat "FAIL n2 forged frame bricked replica: " e))))
+      (let ((c2 (raft/raft-start-persistent 1 dir)))
+        (check "n2 restart leader == 0" (fx= (raft/raft-await-leader c2 2000) 0))
+        (check "n2 k1 preserved" (equal (raft/raft-kv-get c2 "k1" 2000) "v1"))
+        (check "n2 stop c2" (raft/raft-cluster-stop c2)))
+      ;; L4: verify legacy RWL1 v1 header is rejected loudly.
+      (let* ((v1dir (cat base-dir "/l4_v1"))
+             (_ (xa-try (lambda () (sys-mkdir v1dir))))
+             (v1fd (fd-open (cat v1dir "/wal.bin") 86 420)))
+        (fd-pwrite v1fd (cat "RWL1" (enc-u32 1)) 0)
+        (fd-fdatasync v1fd)
+        (fd-close v1fd)
+        (match (rs/raft-store-recover-dir v1dir (list 0))
+          ((Ok _) (error "FAIL l4 legacy RWL1 header silently accepted!"))
+          ((Err _) t))))
+    t))
+
+;; Build a string repeating chunk n times via binary doubling.
+(def- repeat-str ((chunk str) (n i64) (acc str)) -> str
+  (cond
+    ((fx<= n 0) acc)
+    ((fx= (fxand n 1) 1) (repeat-str (cat chunk chunk) (fxshr n 1) (cat acc chunk)))
+    (t (repeat-str (cat chunk chunk) (fxshr n 1) acc))))
+
+;; Return the largest offset in offs strictly less than lim, or best if none.
+(def- last-below ((offs (list i64)) (lim i64) (best i64)) -> i64
+  (if (null offs) best (last-below (cdr offs) lim (if (fx< (car offs) lim) (car offs) best))))
+
+;; Commit n puts with identical value val.
+(def- put-val-n ((c raft/RaftCluster) (pfx str) (i i64) (n i64) (val str)) -> bool !actors
+  (cond
+    ((fx>= i n) t)
+    ((raft/raft-kv-put c (cat pfx (str i)) val 20000) (put-val-n c pfx (fx+ i 1) n val))
+    (t nil)))
+
+;; Verify R3-2 (exact forged-frame boundary tear fails to brick recovery thanks to chained CRC)
+;; and R3-1 (scaled recovery scan catches B1 >4 MiB value flip and B2 >32 MiB suffix flip, and
+;; fails closed with Err on scan budget exhaustion).
+(def- test-r3-wal-chain-and-scale ((base-dir str)) -> bool (!io !fs !exec !actors !try)
+  ;; R3-2: spray 60 back-to-back forged type-3 frames inside a KV value and tear right on boundary #30.
+  (let* ((sdir (cat base-dir "/r3_spray"))
+         (_ (xa-try (lambda () (sys-mkdir sdir))))
+         (c (raft/raft-start-persistent 1 sdir))
+         (f3 (forged-wal-frame)))
+    (check "r3-spray leader" (fx>= (raft/raft-await-leader c 3000) 0))
+    (check "r3-spray put k0" (raft/raft-kv-put c "k0" "v0" 3000))
+    (check "r3-spray put evil"
+      (raft/raft-kv-put c "evil" (cat (repeat-str "a" 40 "") (repeat-str f3 60 "") (repeat-str "a" 200 "")) 3000))
+    (check "r3-spray stop" (raft/raft-cluster-stop c))
+    (let* ((ndir (rs/raft-store-node-dir sdir 0))
+           (wpath (cat ndir "/wal.bin"))
+           (raw (read-file wpath))
+           (sp (string-find raw f3 0))
+           (torn (sub raw 0 (fx+ sp (fx* (len f3) 30))))
+           (fd (fd-open wpath 2 420)))
+      (check "r3-spray found" (fx> sp 0))
+      (fd-pwrite fd torn 0) (fd-ftruncate fd (len torn)) (fd-fdatasync fd) (fd-close fd)
+      (match (rs/raft-store-recover-dir ndir (list 0))
+        ((Ok rec)
+         (check "r3-spray truncated-tail" (rs/raftrecovered-truncated-tail rec))
+         (check "r3-spray k0 preserved" (fx>= (len (rs/raftrecovered-entries rec)) 2)))
+        ((Err e) (error (cat "FAIL r3-spray bricked at forged boundary: " e)))))
+    (xa-try (lambda () (sys-exec (list "rm" "-rf" "--" sdir) ""))))
+  ;; R3-1 B1: mid-WAL length flip on a 5 MiB frame followed by 6 small puts must reject loudly.
+  (let* ((b1dir (cat base-dir "/r3_b1"))
+         (_ (xa-try (lambda () (sys-mkdir b1dir))))
+         (c (raft/raft-start-persistent 1 b1dir)))
+    (check "r3-b1 leader" (fx>= (raft/raft-await-leader c 3000) 0))
+    (check "r3-b1 put 5MiB" (raft/raft-kv-put c "big" (repeat-str "x" 5000000 "") 20000))
+    (check "r3-b1 put 6 small" (put-val-n c "s" 0 6 "small"))
+    (check "r3-b1 stop" (raft/raft-cluster-stop c))
+    (let* ((ndir (rs/raft-store-node-dir b1dir 0))
+           (wpath (cat ndir "/wal.bin"))
+           (raw (read-file wpath))
+           (orig-len (len raw))
+           (offs (wal-frame-offs raw 8 nil))
+           (big-pos (string-find raw "xxxxxxxx" 0))
+           (victim (last-below offs big-pos -1))
+           (bad (cat (sub raw 0 victim) (bytes-byte 255) (sub raw (fx+ victim 1) orig-len)))
+           (fd (fd-open wpath 86 420)))
+      (check "r3-b1 victim valid" (fx>= victim 8))
+      (fd-pwrite fd bad 0) (fd-fdatasync fd) (fd-close fd)
+      (match (rs/raft-store-recover-dir ndir (list 0))
+        ((Ok _) (error "FAIL r3-b1 5MiB mid-wal length flip silently truncated!"))
+        ((Err _) t))
+      (check "r3-b1 wal not truncated" (fx= (len (read-file wpath)) orig-len)))
+    (xa-try (lambda () (sys-exec (list "rm" "-rf" "--" b1dir) ""))))
+  ;; R3-1 B2: early frame length flip followed by >32 MiB of valid frames must reject loudly.
+  (let* ((b2dir (cat base-dir "/r3_b2"))
+         (_ (xa-try (lambda () (sys-mkdir b2dir))))
+         (c (raft/raft-start-persistent 1 b2dir)))
+    (check "r3-b2 leader" (fx>= (raft/raft-await-leader c 3000) 0))
+    (check "r3-b2 put early" (raft/raft-kv-put c "a" "b" 3000))
+    (check "r3-b2 put 9x4MiB" (put-val-n c "m" 0 9 (repeat-str "y" 4000000 "")))
+    (check "r3-b2 stop" (raft/raft-cluster-stop c))
+    (let* ((ndir (rs/raft-store-node-dir b2dir 0))
+           (wpath (cat ndir "/wal.bin"))
+           (raw (read-file wpath))
+           (orig-len (len raw))
+           (offs (wal-frame-offs raw 8 nil))
+           (ab-pos (string-find raw "yyyyyyyy" 0))
+           (victim (last-below offs (last-below offs ab-pos -1) -1))
+           (bad (cat (sub raw 0 victim) (bytes-byte 255) (sub raw (fx+ victim 1) orig-len)))
+           (fd (fd-open wpath 86 420)))
+      (check "r3-b2 victim valid" (fx>= victim 8))
+      (fd-pwrite fd bad 0) (fd-fdatasync fd) (fd-close fd)
+      (match (rs/raft-store-recover-dir ndir (list 0))
+        ((Ok _) (error "FAIL r3-b2 >32MiB suffix length flip silently truncated!"))
+        ((Err _) t))
+      (check "r3-b2 wal not truncated" (fx= (len (read-file wpath)) orig-len)))
+    (xa-try (lambda () (sys-exec (list "rm" "-rf" "--" b2dir) ""))))
+  ;; R3-1 budget fail-closed: dense plausible fake headers exhausting CRC budget must return Err.
+  (let* ((exdir (cat base-dir "/r3_budget"))
+         (_ (xa-try (lambda () (sys-mkdir exdir))))
+         (wpath (cat exdir "/wal.bin"))
+         (hdr16 (cat (enc-u32 32768) (enc-u32 0) (bytes-byte 2) (enc-u32 1) "\x00\x00\x00"))
+         (blob (cat "RWL2" (enc-u32 2) (enc-u32 99999999) (enc-u32 0)
+                    (repeat-str hdr16 1100 "") (repeat-str "z" 32776 "")))
+         (fd (fd-open wpath 86 420)))
+    (fd-pwrite fd blob 0) (fd-fdatasync fd) (fd-close fd)
+    (match (rs/raft-store-recover-dir exdir (list 0))
+      ((Ok _) (error "FAIL r3-budget exhausted scan silently truncated!"))
+      ((Err e) (check "r3-budget err msg" (equal e "wal recovery scan budget exhausted"))))
+    (xa-try (lambda () (sys-exec (list "rm" "-rf" "--" exdir) ""))))
+  t)
+
+;; Encode a big-endian 64-bit integer from explicit (hi, lo) u32 halves for raw WAL crafting.
+(def- enc-u64-halves ((hi i64) (lo i64)) -> str
+  (cat (enc-u32 hi) (enc-u32 lo)))
+
+;; Encode a big-endian 64-bit non-negative integer.
+(def- enc-i64-be ((v i64)) -> str
+  (enc-u64-halves (fxand (fxshr v 32) 4294967295) (fxand v 4294967295)))
+
+;; Encode a chained RWL2 WAL frame from prev-crc, returning (cons frame-bytes frame-crc).
+(def- chain-wal-frame ((prev-crc i64) (body str)) -> (pair str i64)
+  (let* ((lbe (enc-u32 (len body)))
+         (buf (cat "RWLF" (enc-u32 prev-crc) lbe body))
+         (crc (bytes-crc32c buf 0 (len buf))))
+    (cons (cat lbe (enc-u32 crc) body) crc)))
+
+;; Encode a single minimal WalEntry (tag "noop", empty key/v1/v2) at (term, idx).
+(def- enc-noop-wal-entry ((tm i64) (idx i64)) -> str
+  (cat (enc-i64-be tm) (enc-i64-be idx) (bytes-byte 0) (bytes-byte 4) "noop" (enc-u32 0) (enc-u32 0) (enc-u32 0)))
+
+;; Verify WAL recovery handles large index gaps in O(|m| log |m|) without O(index-gap) CPU hangs,
+;; and rejects wrapped high-bit u64 / zero-index fields in WAL-APPEND and WAL-TRUNCATE.
+(def- test-wal-index-gap-and-u60-hardening ((base-dir str)) -> bool (!io !fs !exec !try)
+  (let* ((icrc 1381452850)
+         (hdr (cat "RWL2" (enc-u32 2)))
+         (e1 (enc-noop-wal-entry 1 1))
+         (ehi (enc-noop-wal-entry 1 500000000))
+         (f1 (chain-wal-frame icrc (cat (bytes-byte 2) (enc-u32 2) e1 ehi)))
+         (f-tr (chain-wal-frame (cdr f1) (cat (bytes-byte 3) (enc-i64-be 1)))))
+    ;; Case 5a: WAL-APPEND with 500M index gap + WAL-TRUNCATE(keep=1) must finish in O(|m|) (< 500ms).
+    (let* ((d1 (cat base-dir "/gap_trunc"))
+           (_ (xa-try (lambda () (sys-mkdir d1))))
+           (fd (fd-open (cat d1 "/wal.bin") 86 420)))
+      (fd-pwrite fd (cat hdr (car f1) (car f-tr)) 0) (fd-fdatasync fd) (fd-close fd)
+      (let* ((t0 (sys-time-ns))
+             (r (rs/raft-store-recover-dir d1 (list 0)))
+             (ms (fx/ (fx- (sys-time-ns) t0) 1000000)))
+        (check "wal-gap-trunc fast (< 500ms)" (fx< ms 500))
+        (match r
+          ((Ok rec)
+           (check "wal-gap-trunc kept 1 entry" (fx= (len (rs/raftrecovered-entries rec)) 1))
+           (check "wal-gap-trunc entry idx == 1" (fx= (rs/walentry-index (car (rs/raftrecovered-entries rec))) 1)))
+          ((Err e) (error (cat "FAIL wal-gap-trunc: " e))))))
+    ;; Case 5b: WAL-APPEND with 500M index gap (no truncate) -> collect-post-snap in O(|m| log |m|).
+    (let* ((d2 (cat base-dir "/gap_collect"))
+           (_ (xa-try (lambda () (sys-mkdir d2))))
+           (fd (fd-open (cat d2 "/wal.bin") 86 420)))
+      (fd-pwrite fd (cat hdr (car f1)) 0) (fd-fdatasync fd) (fd-close fd)
+      (let* ((t0 (sys-time-ns))
+             (r (rs/raft-store-recover-dir d2 (list 0)))
+             (ms (fx/ (fx- (sys-time-ns) t0) 1000000)))
+        (check "wal-gap-collect fast (< 500ms)" (fx< ms 500))
+        (match r
+          ((Ok rec)
+           (let ((es (rs/raftrecovered-entries rec)))
+             (check "wal-gap-collect count == 2" (fx= (len es) 2))
+             (check "wal-gap-collect ascending order"
+               (and (fx= (rs/walentry-index (car es)) 1)
+                    (fx= (rs/walentry-index (car (cdr es))) 500000000)))))
+          ((Err e) (error (cat "FAIL wal-gap-collect: " e))))))
+    ;; Case 5c: mid-WAL WAL-TRUNCATE with high-bit u64 (0x8000000000000000) followed by valid frame -> Err.
+    (let* ((d3 (cat base-dir "/bad_u60_trunc"))
+           (_ (xa-try (lambda () (sys-mkdir d3))))
+           (f-bad (chain-wal-frame icrc (cat (bytes-byte 3) (enc-u64-halves 2147483648 0))))
+           (f-next (chain-wal-frame (cdr f-bad) (cat (bytes-byte 2) (enc-u32 1) e1)))
+           (fd (fd-open (cat d3 "/wal.bin") 86 420)))
+      (fd-pwrite fd (cat hdr (car f-bad) (car f-next)) 0) (fd-fdatasync fd) (fd-close fd)
+      (match (rs/raft-store-recover-dir d3 (list 0))
+        ((Ok _) (error "FAIL wal bad-u60 truncate silently accepted!"))
+        ((Err _) t)))
+    ;; Case 5d: mid-WAL WAL-APPEND with index == 0 followed by valid frame -> Err.
+    (let* ((d4 (cat base-dir "/bad_idx0"))
+           (_ (xa-try (lambda () (sys-mkdir d4))))
+           (e0 (enc-noop-wal-entry 1 0))
+           (f-bad (chain-wal-frame icrc (cat (bytes-byte 2) (enc-u32 1) e0)))
+           (f-next (chain-wal-frame (cdr f-bad) (cat (bytes-byte 2) (enc-u32 1) e1)))
+           (fd (fd-open (cat d4 "/wal.bin") 86 420)))
+      (fd-pwrite fd (cat hdr (car f-bad) (car f-next)) 0) (fd-fdatasync fd) (fd-close fd)
+      (match (rs/raft-store-recover-dir d4 (list 0))
+        ((Ok _) (error "FAIL wal index=0 entry silently accepted!"))
+        ((Err _) t)))
+    (xa-try (lambda () (sys-exec (list "rm" "-rf" "--" (cat base-dir "/gap_trunc") (cat base-dir "/gap_collect")
+                                       (cat base-dir "/bad_u60_trunc") (cat base-dir "/bad_idx0")) "")))
+    t))
+
+;; Entry point.
+(def xa-cli-main () -> i64 (!io !fs !exec !actors !try)
+  (let* ((base (cat "/tmp/alien_w11e_raft_" (str (sys-time-ns))))
+         (_ (xa-try (lambda () (sys-mkdir base)))))
+    (test-wal-corruption-unit base)
+    (test-h2-mid-wal-len-and-enoent base)
+    (test-n2-torn-forged-frame-and-rwl2 base)
+    (test-r3-wal-chain-and-scale base)
+    (test-wal-index-gap-and-u60-hardening base)
+    (test-h1-durability-errors base)
+    (test-h3-rollback-across-restart base)
+    (test-m4-removed-server-no-disruption)
+    (test-targeted-write-after-failover base)
+    (test-overlapping-config-rejection)
+    (test-persistent-and-membership base)
+    (xa-try (lambda () (sys-exec (list "rm" "-rf" "--" base) "")))
+    (print "PASS t_w11e_raft_wal_membership: wal+crc32c+rwl2+chained-crc+scaled-scan+torn-tail+forged-tail+mid-corrupt-reject+h1-durability+h3-rollback+m4-lease+targeted-failover+snapshot+cold-restart+overlap-reject+add-voters+remove-leader")
+    0))

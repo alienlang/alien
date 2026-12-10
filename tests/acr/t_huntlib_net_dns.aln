@@ -1,0 +1,122 @@
+;;; tests/acr/t_huntlib_net_dns.aln -- Reproducer for acr_net RFC-1035 DNS encoder/decoder bugs
+;;; Verifies:
+;;;   1. Malformed double-trailing-dot hostnames ("service.alien.test..", "a..") are rejected before querying.
+;;;   2. Truncated DNS responses (TC=1, flags bit 0x0200) are rejected instead of returning partial answers.
+;;;   3. Responses with a truncated/corrupted trailing Answer RR are rejected instead of returning partial IPs.
+;;;   4. Compression pointers targeting the 12-byte DNS header (offset < 12, e.g. 0xC0 0x08) are rejected.
+
+(import acr_net :as net)
+
+;; Record a check failure without aborting early so every failure is visible before fixing.
+(def- check-ok ((label str) (ok bool) (fails i64)) -> i64 !io
+  (if ok
+    fails
+    (progn
+      (print (cat "FAIL: " label))
+      (fx+ fails 1))))
+
+;; Encode unsigned 16-bit big-endian integer.
+(def- u16-be ((v i64)) -> str
+  (bytes-concat (list (bytes-byte (fxand (fxshr v 8) 255)) (bytes-byte (fxand v 255)))))
+
+;; Encode unsigned 32-bit big-endian integer.
+(def- u32-be ((v i64)) -> str
+  (bytes-concat (list (bytes-byte (fxand (fxshr v 24) 255))
+                      (bytes-byte (fxand (fxshr v 16) 255))
+                      (bytes-byte (fxand (fxshr v 8) 255))
+                      (bytes-byte (fxand v 255)))))
+
+;; Skip uncompressed QNAME in request starting at off.
+(def- skip-qname ((pkt str) (off i64) (plen i64)) -> i64
+  (if (fx>= off plen)
+    -1
+    (let ((b (char-code-at pkt off)))
+      (if (fx= b 0) (fx+ off 1) (skip-qname pkt (fx+ (fx+ off 1) b) plen)))))
+
+;; Build one valid A-record RR pointing to name-ptr with IPv4 a.b.c.d.
+(def- mk-a-rr ((name-ptr str) (a i64) (b i64) (c i64) (d i64)) -> str
+  (bytes-concat (list name-ptr (u16-be 1) (u16-be 1) (u32-be 60) (u16-be 4)
+                      (bytes-byte a) (bytes-byte b) (bytes-byte c) (bytes-byte d))))
+
+;; Mock DNS server replying according to scenario tag: 'normal, 'tc, 'trunc-rr2, 'hdr-ptr.
+(def- mock-dns-one ((sfd i64) (mode sym) (parent (pid (list sym)))) -> bool (!io !actors)
+  (let ((rec (net/acr-udp-recv-from-opt sfd 4096 2000)))
+    (if (null rec)
+      (progn (send parent (list 'srv-no-query mode)) nil)
+      (let* ((req (nth 0 rec))
+             (peer-ip (nth 1 rec))
+             (peer-port (nth 2 rec))
+             (plen (len req))
+             (txid (sub req 0 2))
+             (qend (skip-qname req 12 plen))
+             (question (sub req 12 (fx+ qend 4)))
+             (ptr12 (bytes-concat (list (bytes-byte 192) (bytes-byte 12))))
+             (ptr08 (bytes-concat (list (bytes-byte 192) (bytes-byte 8))))
+             (rep
+               (cond
+                 ((eq mode 'normal)
+                  (bytes-concat (list txid (u16-be 33152) (u16-be 1) (u16-be 1) (u16-be 0) (u16-be 0)
+                                      question (mk-a-rr ptr12 203 0 113 10))))
+                 ((eq mode 'tc)
+                  ;; QR=1, RD=1, RA=1, TC=1 (0x8380 = 33664)
+                  (bytes-concat (list txid (u16-be 33664) (u16-be 1) (u16-be 1) (u16-be 0) (u16-be 0)
+                                      question (mk-a-rr ptr12 203 0 113 11))))
+                 ((eq mode 'trunc-rr2)
+                  ;; ANCOUNT=2, RR1 valid, RR2 truncated mid-RDATA (declares rdlen=4 but only 1 byte follows)
+                  (let ((bad-rr2 (bytes-concat (list ptr12 (u16-be 1) (u16-be 1) (u32-be 60) (u16-be 4)
+                                                     (bytes-byte 99)))))
+                    (bytes-concat (list txid (u16-be 33152) (u16-be 1) (u16-be 2) (u16-be 0) (u16-be 0)
+                                        question (mk-a-rr ptr12 203 0 113 12) bad-rr2))))
+                 (t
+                  ;; hdr-ptr: Answer RR uses compression pointer 0xC0 0x08 into 12-byte DNS header (byte 8 = 0x00)
+                  (bytes-concat (list txid (u16-be 33152) (u16-be 1) (u16-be 1) (u16-be 0) (u16-be 0)
+                                      question (mk-a-rr ptr08 203 0 113 13)))))))
+        (net/acr-udp-send-to-opt sfd peer-ip peer-port rep 2000)
+        (send parent (list 'srv-replied mode))
+        t))))
+
+;; Entry point verifying all 4 RFC-1035 DNS edge-case bugs.
+(def xa-cli-main () -> i64 (!io !actors)
+  (let* ((me (self))
+         (fails 0)
+         (bp (net/acr-udp-bind-opt "127.0.0.1" 0)))
+    (if (null bp)
+      (error "t_huntlib_net_dns FAIL: bind-ok")
+      (let* ((sfd (car bp))
+             (sport (cdr bp))
+             ;; 1. Double trailing dot hostname MUST be rejected locally (returns nil, server gets no packet)
+             (_s1 (spawn mock-dns-one (list sfd 'normal me)))
+             (r1 (net/acr-dns-query-server "service.alien.test.." "127.0.0.1" sport 1 300))
+             (fails (check-ok "reject-double-trailing-dot" (null r1) fails))
+             ;; Drain mock-dns-one by sending a valid trailing-dot query if server did not reply yet
+             (s1-msg (recv-match ((list 'srv-replied 'normal) 'replied) ((:after 50) 'waiting)))
+             (r1b (if (eq s1-msg 'replied)
+                    (list "203.0.113.10")
+                    (let ((res (net/acr-dns-query-server "service.alien.test." "127.0.0.1" sport 1 2000)))
+                      (recv-match ((list 'srv-replied 'normal) t) ((:after 3000) nil))
+                      res)))
+             (fails (check-ok "valid-single-trailing-dot-ok" (equal r1b (list "203.0.113.10")) fails))
+
+             ;; 2. Truncated response (TC=1) MUST be rejected (returns nil)
+             (_s2 (spawn mock-dns-one (list sfd 'tc me)))
+             (r2 (net/acr-dns-query-server "tc.alien.test" "127.0.0.1" sport 1 400))
+             (fails (check-ok "reject-tc-truncated" (null r2) fails))
+             (_d2 (recv-match ((list 'srv-replied 'tc) t) ((:after 3000) nil)))
+
+             ;; 3. Truncated 2nd Answer RR MUST reject the whole malformed response (not return partial RR1)
+             (_s3 (spawn mock-dns-one (list sfd 'trunc-rr2 me)))
+             (r3 (net/acr-dns-query-server "trunc.alien.test" "127.0.0.1" sport 1 400))
+             (fails (check-ok "reject-truncated-rr2" (null r3) fails))
+             (_d3 (recv-match ((list 'srv-replied 'trunc-rr2) t) ((:after 3000) nil)))
+
+             ;; 4. Compression pointer into 12-byte DNS header (0xC0 0x08) MUST be rejected
+             (_s4 (spawn mock-dns-one (list sfd 'hdr-ptr me)))
+             (r4 (net/acr-dns-query-server "hdrptr.alien.test" "127.0.0.1" sport 1 400))
+             (fails (check-ok "reject-header-compression-ptr" (null r4) fails))
+             (_d4 (recv-match ((list 'srv-replied 'hdr-ptr) t) ((:after 3000) nil))))
+        (net/acr-udp-close sfd)
+        (if (fx= fails 0)
+          (progn
+            (print "PASS t_huntlib_net_dns: double_dot=ok tc_reject=ok trunc_rr2=ok hdr_ptr=ok")
+            0)
+          (error (cat "t_huntlib_net_dns FAIL: " (str fails) " check(s) failed")))))))

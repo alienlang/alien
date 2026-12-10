@@ -1,0 +1,536 @@
+;;; tests/db/w10_storage_floors_test.aln -- W10 storage floors: pager update batches, cascading redistribution,
+;;; WAL fast-path frames and torn-tail recovery, JSONB expression index parity, and db.pager_schema tables.
+;;; Run: build/alien -O2 --strict-types --lib-dir lib --file tests/db/w10_storage_floors_test.aln --run main
+
+(import db.pager :as pg)
+(import db.pager_schema :as ps)
+(import db.pager_schema_jsonb :as psj)
+(import db.jsonb :as jb)
+(import db.store :as st)
+(import db.storage :as stor)
+(import db.types :as dbt)
+(import db.wal :as wal)
+(import result :as res)
+
+;; Print a failure line for name when ok is false; returns ok.
+(def- chk ((name str) (ok bool)) -> bool !io
+  (if ok t (let ((_ (print (cat "[FAIL] " name)))) nil)))
+
+;; The i-th pseudo-random key in 0..n-1 (LCG with xorshift mixing).
+(def- rnd ((i i64) (n i64)) -> i64
+  (let* ((h1 (fxand (fx+ (fx* i 69069) 1) 4294967295))
+         (h2 (fxand (fx+ (fx* (fxxor h1 (fxshr h1 15)) 69069) 12345) 4294967295)))
+    (fxmod (fxxor h2 (fxshr h2 13)) n)))
+
+;; ---------------------------------------------------------------------------
+;; 1. Pager: scattered loads with cascading redistribution and key-sorted update batches
+;; ---------------------------------------------------------------------------
+
+;; Insert keys 0..n-1 in a scattered order with value k * 3, committing every 500.
+(def- p-load ((s !i64-vec) (i i64) (n i64)) -> !i64-vec (!fs !fs-ro !try)
+  (if (fx>= i n)
+    (pg/pager-commit s)
+    (let* ((k (fxmod (fx* i 7919) n))
+           ((s1 !i64-vec) (pg/pager-put s k (fx* k 3))))
+      (p-load (if (fx= (fxmod i 500) 499) (pg/pager-commit s1) s1) (fx+ i 1) n))))
+
+;; Count keys 0..n-1 whose value differs from model m (a key missing from m is k * 3 below base, else absent: -1).
+(def- p-bad ((s !i64-vec) (i i64) (n i64) (base i64) (m (map i64 i64)) (bad i64)) -> !i64-vec (!fs !fs-ro !try)
+  (if (fx>= i n)
+    (i64-vec-set s (pg/pager-ix-scan-n) bad)
+    (let* (((s1 !i64-vec) (pg/pager-get s i))
+           (want (get-or m i (if (fx< i base) (fx* i 3) -1)))
+           (got (if (fx= (i64-vec-ref s1 (pg/pager-ix-found)) 1) (i64-vec-ref s1 (pg/pager-ix-val)) -1)))
+      (p-bad s1 (fx+ i 1) n base m (if (fx= want got) bad (fx+ bad 1))))))
+
+;; Update batch number b: m keys drawn at random from 0..n+19 (so some are absent and some repeat), each to a
+;; value derived from its position, folded into model acc (last write wins).
+(def- upd-batch ((b i64) (j i64) (m i64) (n i64) (ks (list i64)) (vs (list i64)) (acc (map i64 i64)))
+    -> (pair (pair (list i64) (list i64)) (map i64 i64))
+  (if (fx>= j m)
+    (cons (cons (reverse ks) (reverse vs)) acc)
+    (let* ((k (if (fx= (fxmod j 7) 3) (car ks) (rnd (fx+ (fx* b 1000) j) (fx+ n 20))))
+           (v (fx+ (fx* b 100000) j)))
+      (upd-batch b (fx+ j 1) m n (cons k ks) (cons v vs) (put acc k v)))))
+
+;; Apply cnt update batches of m entries through pager-update-batch, committing each; returns the final model.
+(def- p-updates ((s !i64-vec) (b i64) (cnt i64) (m i64) (n i64) (model (map i64 i64))) -> !i64-vec
+    (!fs !fs-ro !try)
+  (if (fx>= b cnt)
+    s
+    (let* ((u (upd-batch b 0 m n nil nil model))
+           ((s1 !i64-vec) (pg/pager-commit (pg/pager-update-batch s (i64-vec-from-list (car (car u)))
+                                                                 (i64-vec-from-list (cdr (car u)))))))
+      (p-updates s1 (fx+ b 1) cnt m n (cdr u)))))
+
+;; Model after cnt batches (the same draws as p-updates).
+(def- p-model ((b i64) (cnt i64) (m i64) (n i64) (model (map i64 i64))) -> (map i64 i64)
+  (if (fx>= b cnt) model (p-model (fx+ b 1) cnt m n (cdr (upd-batch b 0 m n nil nil model)))))
+
+;; A 64-frame pager over 20,000 scattered rows (larger than the pool, so loads cascade and evict), then 40 update
+;; batches with duplicates and absent keys, a crash after the last commit, and a reopen that must match the model.
+(def- pager-case ((dir str)) -> bool (!io !fs !fs-ro !try)
+  (let* ((n 20000)
+         ((s0 !i64-vec) (p-load (pg/pager-open dir 64 0) 0 n))
+         (rows0 (i64-vec-ref s0 (pg/pager-ix-rows)))
+         ((s1 !i64-vec) (pg/pager-scan-range s0 -1 100000 1000000))
+         (scan0 (i64-vec-ref s1 (pg/pager-ix-scan-n)))
+         ((s2 !i64-vec) (p-bad s1 0 n n (map) 0))
+         (bad0 (i64-vec-ref s2 (pg/pager-ix-scan-n)))
+         (pages (i64-vec-ref s2 (pg/pager-ix-npages)))
+         ((s3 !i64-vec) (p-updates (pg/pager-checkpoint s2) 0 40 300 n (map)))
+         (model (p-model 0 40 300 n (map)))
+         (live (fx+ n (len (filter-new model n))))
+         (rows1 (i64-vec-ref s3 (pg/pager-ix-rows)))
+         ((s4 !i64-vec) (pg/pager-update-batch s3 (i64-vec-from-list (list 5 5)) (i64-vec-from-list (list 1 2))))
+         (crash (pg/pager-crash-close s4))
+         ((r0 !i64-vec) (p-bad (pg/pager-open dir 64 0) 0 (fx+ n 20) n model 0))
+         (bad1 (i64-vec-ref r0 (pg/pager-ix-scan-n)))
+         (rows2 (i64-vec-ref r0 (pg/pager-ix-rows)))
+         (err (i64-vec-ref r0 (pg/pager-ix-err)))
+         (rc (pg/pager-close r0)))
+    (and (chk "pager scattered load: every row present after cascading redistribution"
+              (and (fx= rows0 n) (fx= scan0 n) (fx= bad0 0)))
+         (chk "pager cascading redistribution keeps leaves at least 90% full" (fx<= (fx* (fx- pages 3) (fx* 252 90)) (fx* n 100)))
+         (chk "pager-update-batch row count counts only absent keys" (fx= rows1 live))
+         (chk "pager-update-batch last write wins with duplicates, recovered after a crash"
+              (and (fx= bad1 0) (fx= rows2 live) (fx= err 0) (fx= crash 0) (fx= rc 0))))))
+
+;; A 16-frame pager (whose cascades only use resident leaves) over 6,000 scattered rows: every row present, then
+;; pager-del of every third key and reopen.
+(def- pager-small-case ((dir str)) -> bool (!io !fs !fs-ro !try)
+  (let* ((n 6000)
+         ((s0 !i64-vec) (p-load (pg/pager-open dir 16 0) 0 n))
+         ((s1 !i64-vec) (p-bad s0 0 n n (map) 0))
+         (bad0 (i64-vec-ref s1 (pg/pager-ix-scan-n)))
+         ((s2 !i64-vec) (pg/pager-commit (p-del s1 0 n)))
+         (rc0 (pg/pager-close s2))
+         ((r0 !i64-vec) (pg/pager-scan-range (pg/pager-open dir 16 0) -1 100000 1000000))
+         (live (i64-vec-ref r0 (pg/pager-ix-scan-n)))
+         (rc (pg/pager-close r0)))
+    (chk "16-frame pager: resident-only cascades, deletes and reopen" (and (fx= bad0 0) (fx= rc0 0) (fx= rc 0) (fx= live (fx- n (fx/ n 3)))))))
+
+;; Delete every key k in i..n-1 with k mod 3 = 0.
+(def- p-del ((s !i64-vec) (i i64) (n i64)) -> !i64-vec (!fs !fs-ro !try)
+  (if (fx>= i n) s (p-del (if (fx= (fxmod i 3) 0) (pg/pager-del s i) s) (fx+ i 1) n)))
+
+;; Keys of the model at or past n (the absent keys the updates inserted).
+(def- filter-new ((m (map i64 i64)) (n i64)) -> (list i64)
+  (fnew (map-keys m) n nil))
+
+;; Keys of ks that are >= n.
+(def- fnew ((ks (list i64)) (n i64) (acc (list i64))) -> (list i64)
+  (cond ((null ks) acc) ((fx>= (car ks) n) (fnew (cdr ks) n (cons (car ks) acc))) (t (fnew (cdr ks) n acc))))
+
+;; ---------------------------------------------------------------------------
+;; 2. WAL: fast-path frame parity and torn-frame recovery
+;; ---------------------------------------------------------------------------
+
+;; The fast single-PUT frame must equal the validated encoder byte for byte for every value kind.
+(def- wal-parity () -> bool
+  (let* ((snap (st/dbengine-snap (st/db-empty-engine "0123456789abcdef" 0)))
+         (tbl (dbt/crc32c-make-table))
+         (rows (list (dbt/make-dbrow -7 (vec (dbt/DbInt -7) (dbt/DbText "test") (dbt/DbBytes (bytes-u32 65280)) (dbt/DbNull)))
+                     (dbt/make-dbrow 9 (vec (dbt/DbInt 9) (dbt/DbReal 2.5) (dbt/DbBool t) (dbt/DbBool nil)))
+                     (dbt/make-dbrow 1152921504606846975 (vec (dbt/DbInt 1152921504606846975) (dbt/DbText "")))))
+         (oks (map-frames tbl snap rows 51 nil)))
+    (and (not (null oks)) (all-true oks))))
+
+;; Frame parity of each row (lsn and tx id increase per row).
+(def- map-frames ((tbl i64-vec) (snap st/DbSnap) (rows (list dbt/DbRow)) (lsn i64) (acc (list bool))) -> (list bool)
+  (if (null rows)
+    acc
+    (let* ((row (car rows))
+           (pk (dbt/dbrow-pk row))
+           (total (wal/wal-put-frame-size pk row))
+           (ok (match (wal/wal-encode-txn-with-table tbl snap lsn (fx+ lsn 7) (list (st/TxnPut 4 pk row)))
+                 ((res/Err _) nil)
+                 ((res/Ok ref) (and (fx> total 0) (equal ref (wal/wal-encode-put-frame tbl snap lsn (fx+ lsn 7) 4 pk row total)))))))
+      (map-frames tbl snap (cdr rows) (fx+ lsn 1) (cons ok acc)))))
+
+;; True when every element is true.
+(def- all-true ((xs (list bool))) -> bool
+  (or (null xs) (and (car xs) (all-true (cdr xs)))))
+
+;; The one-column test row pk.
+(def- wrow ((pk i64)) -> dbt/DbRow (dbt/make-dbrow pk (vec (dbt/DbInt pk) (dbt/DbText (cat "v" (str pk))))))
+
+;; Commit rows i..k through disk-db-put-row-fast; nil on any failure.
+(def- wal-puts ((d stor/DiskDb) (i i64) (k i64)) -> (? stor/DiskDb) (!fs !try)
+  (if (fx> i k)
+    d
+    (match (stor/disk-db-put-row-fast d 1 (wrow i))
+      ((stor/DiskTxnOk d2 _) (wal-puts d2 (fx+ i 1) k))
+      ((stor/DiskTxnErr bad _) (let ((_ (stor/disk-db-close bad))) nil)))))
+
+;; True when the open handle holds exactly rows 1..k and not k+1.
+(def- wal-has ((d stor/DiskDb) (k i64)) -> bool
+  (and (wal-has-loop d 1 k)
+       (match (st/db-snap-get (stor/diskdb-snap d) 1 (fx+ k 1)) ((res/Ok _) nil) (_ t))))
+
+;; True when rows i..k are present with their values.
+(def- wal-has-loop ((d stor/DiskDb) (i i64) (k i64)) -> bool
+  (or (fx> i k)
+      (and (match (st/db-snap-get (stor/diskdb-snap d) 1 i) ((res/Ok r) (equal (dbt/dbrow-vals r) (dbt/dbrow-vals (wrow i)))) (_ nil))
+           (wal-has-loop d (fx+ i 1) k))))
+
+;; Ten fast-path commits per tier, then the last frame torn (the WAL file cut 5 bytes short): reopening must
+;; recover exactly the first nine rows and accept a new commit.
+(def- wal-torn ((dir str) (mode stor/DurabilityMode)) -> bool (!fs !fs-ro !try)
+  (let* ((schema (dbt/make-tableschema 1 "t" 1 "id" (list (dbt/make-coldef "id" 'i64 nil "") (dbt/make-coldef "v" 'str nil ""))
+                                       nil 'raft))
+         (made (match (stor/disk-db-create dir "0123456789abcdef" mode 1000 0)
+                 ((res/Err _) nil)
+                 ((res/Ok db)
+                  (match (stor/disk-db-exec-txn-checked db (lambda ((tx st/DbTxn))
+                           (match (st/db-txn-create-table tx schema)
+                             ((res/Err e) (res/Err e)) ((res/Ok tx1) (res/Ok (cons tx1 t))))))
+                    ((stor/DiskTxnErr d _) (let ((_ (stor/disk-db-close d))) nil))
+                    ((stor/DiskTxnOk d _)
+                     (let ((d2 (wal-puts d 1 10)))
+                       (if (null d2) nil (let ((wb (stor/diskdb-wal-bytes d2)) (_ (stor/disk-db-close d2))) wb))))))))
+         (path (cat dir "/wal.1.adbw"))
+         (fd (fd-open path 2 0))
+         (cut (and (not (null made)) (fx>= fd 0) (fx= (fd-ftruncate fd (fx- made 5)) 0)))
+         (_c (if (fx>= fd 0) (fd-close fd) 0)))
+    (and cut
+         (match (stor/disk-db-open-mode dir 1000 0 mode)
+           ((res/Err _) nil)
+           ((res/Ok d)
+            (let* ((nine (wal-has d 9))
+                   (d2 (wal-puts d 10 10))
+                   (ok (and nine (not (null d2)) (wal-has d2 10)))
+                   (_ (if (null d2) t (stor/disk-db-close d2))))
+              ok))))))
+
+;; ---------------------------------------------------------------------------
+;; 3. JSONB expression index: equality and range parity with a full scan
+;; ---------------------------------------------------------------------------
+
+;; Parse a fixture or fail.
+(def- jdoc ((s str)) -> jb/Jsonb
+  (match (jb/jsonb-parse s) ((res/Ok j) j) ((res/Err _) (error "bad fixture"))))
+
+;; Document i: a nested tier among 37 values, absent every 11th, JSON null every 13th.
+(def- tier-doc ((i i64)) -> jb/Jsonb
+  (cond
+    ((fx= (fxmod i 11) 0) (jdoc "{\"user\":{}}"))
+    ((fx= (fxmod i 13) 0) (jdoc "{\"user\":{\"tier\":null}}"))
+    (t (jdoc (cat "{\"user\":{\"tier\":\"t" (str (fx+ 100 (fxmod (fx* i 17) 37))) "\"}}")))))
+
+;; Documents 0..n-1.
+(def- tier-docs ((i i64) (acc (list jb/Jsonb))) -> (vec jb/Jsonb)
+  (if (fx< i 0) (apply vec acc) (tier-docs (fx- i 1) (cons (tier-doc i) acc))))
+
+;; Ids of documents whose #>> text lies in [lo, hi] (bytewise), ascending by (text, id).
+(def- scan-range ((docs (vec jb/Jsonb)) (path (list str)) (lo str) (hi str)) -> (list i64)
+  (let ((hits (scan-hits docs path lo hi 0 nil)))
+    (map-cdr (sort-pairs hits))))
+
+;; (text . id) pairs of documents i.. within [lo, hi].
+(def- scan-hits ((docs (vec jb/Jsonb)) (path (list str)) (lo str) (hi str) (i i64) (acc (list (pair str i64))))
+    -> (list (pair str i64))
+  (if (fx>= i (len docs))
+    acc
+    (let ((v (jb/jsonb-get-path-text (at docs i) path)))
+      (scan-hits docs path lo hi (fx+ i 1)
+                 (if (and (not (null v)) (not (str-lt v lo)) (not (str-lt hi v))) (cons (cons v i) acc) acc)))))
+
+;; Bytewise a < b.
+(def- str-lt ((a str) (b str)) -> bool
+  (fx< (dbt/dbval-compare (dbt/DbText a) (dbt/DbText b)) 0))
+
+;; Pairs sorted by (text, id), by insertion into a sorted list.
+(def- sort-pairs ((ps (list (pair str i64)))) -> (list (pair str i64))
+  (if (null ps) nil (ins-pair (car ps) (sort-pairs (cdr ps)))))
+
+;; Insert p into the sorted list xs.
+(def- ins-pair ((p (pair str i64)) (xs (list (pair str i64)))) -> (list (pair str i64))
+  (cond
+    ((null xs) (list p))
+    ((or (str-lt (car p) (car (car xs))) (and (equal (car p) (car (car xs))) (fx< (cdr p) (cdr (car xs))))) (cons p xs))
+    (t (cons (car xs) (ins-pair p (cdr xs))))))
+
+;; The ids of the pairs.
+(def- map-cdr ((ps (list (pair str i64)))) -> (list i64)
+  (if (null ps) nil (cons (cdr (car ps)) (map-cdr (cdr ps)))))
+
+;; Equality and range parity over 400 documents, before and after replacing and deleting documents.
+(def- jsonb-case () -> bool !io
+  (let* ((docs (tier-docs 399 nil))
+         (path (list "user" "tier"))
+         (idx (jb/jsonb-expr-idx-build docs path))
+         (eq-ok (and (equal (jb/jsonb-expr-idx-lookup idx "t117") (scan-range docs path "t117" "t117"))
+                     (equal (jb/jsonb-expr-idx-lookup idx "null") nil)
+                     (equal (jb/jsonb-expr-idx-lookup idx "t999") nil)))
+         (rg-ok (and (equal (jb/jsonb-expr-idx-range idx "t105" "t120" -1) (scan-range docs path "t105" "t120"))
+                     (equal (jb/jsonb-expr-idx-range idx "" "z" -1) (scan-range docs path "" "z"))
+                     (equal (jb/jsonb-expr-idx-range idx "t120" "t105" -1) nil)))
+         (docs2 (put (put docs 5 (tier-doc 0)) 6 (jdoc "{\"user\":{\"tier\":\"t117\"}}")))
+         (idx2 (jb/jsonb-expr-idx-del (jb/jsonb-expr-idx-put (jb/jsonb-expr-idx-put idx 5 (at docs2 5)) 6 (at docs2 6)) 7))
+         (docs3 (put docs2 7 (tier-doc 0)))
+         (upd-ok (and (equal (jb/jsonb-expr-idx-lookup idx2 "t117") (scan-range docs3 path "t117" "t117"))
+                      (equal (jb/jsonb-expr-idx-range idx2 "t100" "t136" -1) (scan-range docs3 path "t100" "t136")))))
+    (and (chk "jsonb-expr-idx equality matches a full #>> scan" eq-ok)
+         (chk "jsonb-expr-idx range matches a full #>> scan in (text, id) order" rg-ok)
+         (chk "jsonb-expr-idx put/del keep equality and range parity" upd-ok))))
+
+;; ---------------------------------------------------------------------------
+;; 4. pager_schema: multi-type CRUD, disk-backed secondary indexes and reopen recovery
+;; ---------------------------------------------------------------------------
+
+;; The table's columns.
+(def- pcols () -> (list ps/PCol)
+  (list (ps/make-pcol "name" 'str) (ps/make-pcol "age" 'i64) (ps/make-pcol "score" 'f64) (ps/make-pcol "active" 'bool)
+        (ps/make-pcol "doc" 'jsonb)))
+
+;; Test row pk with name and age (score, active and doc derived from pk; every 9th score is null).
+(def- prow ((pk i64) (name str) (age i64)) -> dbt/DbRow
+  (dbt/make-dbrow pk (vec (dbt/DbText name) (dbt/DbInt age)
+                          (if (fx= (fxmod pk 9) 0) (dbt/DbNull) (dbt/DbReal (f64* 0.25 (f64 pk))))
+                          (dbt/DbBool (fx= (fxmod pk 2) 0)) (psj/pschema-jsonb (jdoc (cat "{\"k\":" (str pk) ",\"tags\":[1,\"x\"]}"))))))
+
+;; Generated row pk (name "n" + pk mod 50, age pk mod 70).
+(def- grow ((pk i64)) -> dbt/DbRow (prow pk (cat "n" (str (fxmod pk 50))) (fxmod pk 70)))
+
+;; Sum and count of the count-register result pks in the scan buffer from slot i, stored as count * 2^40 + sum in the next register.
+(def- res-sig ((s !i64-vec) (i i64) (sum i64)) -> !i64-vec
+  (let ((n (i64-vec-ref s (ps/pschema-ix-count))))
+    (if (fx>= i n)
+      (i64-vec-set s (ps/pschema-ix-next) (fx+ (fx* n 1099511627776) sum))
+      (let ((k (i64-vec-ref s (pg/pager-ix-scan-key i))))
+        (res-sig s (fx+ i 1) (fx+ sum k))))))
+
+;; Signature (count * 2^40 + pk sum) of ages in [lo, hi] through the age index in pages of lim rows, resuming from
+;; the next register until it is -1 (exercises limits and the 512-candidate chunk boundary).
+(def- range-all ((s !i64-vec) (lo i64) (hi i64) (lim i64) (from i64) (acc i64)) -> !i64-vec (!fs !fs-ro !try)
+  (let* (((s1 !i64-vec) (ps/pschema-idx-range s 1 (dbt/DbInt lo) (dbt/DbInt hi) lim from))
+         (nx (i64-vec-ref s1 (ps/pschema-ix-next)))
+         ((s2 !i64-vec) (res-sig s1 0 0))
+         (a2 (fx+ acc (i64-vec-ref s2 (ps/pschema-ix-next)))))
+    (if (fx< nx 0) (i64-vec-set s2 (ps/pschema-ix-next) a2) (range-all s2 lo hi lim nx a2))))
+
+;; count * 2^40 + sum of pks in 0..n-1 that are not deleted (pk mod 10 = 3) and satisfy the model predicate.
+(def- want-sig ((i i64) (n i64) (lo i64) (hi i64) (cnt i64) (sum i64)) -> i64
+  (if (fx>= i n)
+    (fx+ (fx* cnt 1099511627776) sum)
+    (let ((age (fxmod i 70)))
+      (if (and (not (fx= (fxmod i 10) 3)) (fx>= age lo) (fx<= age hi))
+        (want-sig (fx+ i 1) n lo hi (fx+ cnt 1) (fx+ sum i))
+        (want-sig (fx+ i 1) n lo hi cnt sum)))))
+
+;; Rows 0..n-1 as one batch.
+(def- grows ((i i64) (acc (list dbt/DbRow))) -> (vec dbt/DbRow)
+  (if (fx< i 0) (apply vec acc) (grows (fx- i 1) (cons (grow i) acc))))
+
+;; Delete every pk in 0..n-1 with pk mod 10 = 3.
+(def- pdel ((s !i64-vec) (i i64) (n i64)) -> !i64-vec (!fs !fs-ro !try)
+  (if (fx>= i n) s (pdel (if (fx= (fxmod i 10) 3) (ps/pschema-del s i) s) (fx+ i 1) n)))
+
+;; Index signature (count * 2^40 + pk sum) of ages in [lo, hi] through the age index (at most 512 rows).
+(defmacro age-sig (s lo hi)
+  `(res-sig (ps/pschema-idx-range ,s 1 (dbt/DbInt ,lo) (dbt/DbInt ,hi) 512 -1) 0 0))
+
+;; The pager_schema case: typed CRUD, index maintenance across insert / update / delete, crash and reopen.
+(def- schema-case ((dir str)) -> bool (!io !fs !fs-ro !try)
+  (let* ((n 600)
+         ((s0 !i64-vec) (ps/pschema-open dir (pcols) 32 0))
+         ((s1 !i64-vec) (ps/pschema-put-batch s0 (grows (fx- n 1) nil)))
+         (new0 (i64-vec-ref s1 (ps/pschema-ix-count)))
+         ((s2 !i64-vec) (ps/pschema-idx-create (ps/pschema-idx-create s1 1) 0))
+         ((s3 !i64-vec) (ps/pschema-get s2 17))
+         (r17 (ps/pschema-row (i64-vec-ref s3 (ps/pschema-ix-fd)) (i64-vec-ref s3 (ps/pschema-ix-loc)) 17))
+         (crud-ok (and (fx= new0 n) (equal r17 (grow 17)) (not (null (psj/pschema-val-jsonb (at (dbt/dbrow-vals (grow 17)) 4))))))
+         ((s4 !i64-vec) (pdel s3 0 n))
+         ((s5 !i64-vec) (ps/pschema-put s4 (prow 20 "moved" 69)))
+         ((s6 !i64-vec) (ps/pschema-put s5 (prow 20 "n20" 20)))
+         ((s7 !i64-vec) (age-sig s6 20 20))
+         (eq-ok (fx= (i64-vec-ref s7 (ps/pschema-ix-next)) (want-sig 0 n 20 20 0 0)))
+         ((s8 !i64-vec) (age-sig s7 5 9))
+         (rg-ok0 (fx= (i64-vec-ref s8 (ps/pschema-ix-next)) (want-sig 0 n 5 9 0 0)))
+         ((s8b !i64-vec) (range-all s8 0 69 7 -1 0))
+         (all7 (i64-vec-ref s8b (ps/pschema-ix-next)))
+         ((s8c !i64-vec) (range-all s8b 0 69 512 -1 0))
+         (rg-ok (and rg-ok0 (fx= all7 (want-sig 0 n 0 69 0 0)) (fx= (i64-vec-ref s8c (ps/pschema-ix-next)) all7)))
+         ((s9 !i64-vec) (res-sig (ps/pschema-idx-lookup s8c 0 (dbt/DbText "n7") 512 -1) 0 0))
+         (nm-ok (fx= (i64-vec-ref s9 (ps/pschema-ix-next)) (name-sig 0 n 7 0 0)))
+         ((s10 !i64-vec) (ps/pschema-put (ps/pschema-commit s9) (prow 999 "ghost" 20)))
+         ((bad-put !i64-vec) (ps/pschema-put-batch s10 (vec (dbt/make-dbrow 5 (vec (dbt/DbInt 1))))))
+         (type-err (fx= (i64-vec-ref bad-put (ps/pschema-ix-err)) (ps/PS-ERR-TYPE)))
+         (crash (ps/pschema-crash-close bad-put))
+         ((u0 !i64-vec) (ps/pschema-open dir (pcols) 32 0))
+         ((u1 !i64-vec) (ps/pschema-get u0 999))
+         (ghost-gone (fx= (i64-vec-ref u1 (ps/pschema-ix-found)) 0))
+         ((u2 !i64-vec) (age-sig u1 20 20))
+         (re-eq (fx= (i64-vec-ref u2 (ps/pschema-ix-next)) (want-sig 0 n 20 20 0 0)))
+         ((u3 !i64-vec) (ps/pschema-scan-range u2 0 1000 1024))
+         (live (fx- n (fx/ n 10)))
+         (scan-ok (fx= (i64-vec-ref u3 (ps/pschema-ix-count)) live))
+         (rc (ps/pschema-close u3))
+         ((w0 !i64-vec) (ps/pschema-open dir (list (ps/make-pcol "name" 'str)) 32 0))
+         (schema-err (fx= (i64-vec-ref w0 (ps/pschema-ix-err)) (ps/PS-ERR-SCHEMA)))
+         (_w (ps/pschema-crash-close w0)))
+    (and (chk "pager_schema typed batch insert and row decode (i64/f64/str/bool/jsonb/null)" crud-ok)
+         (chk "pager_schema i64 index equality after update and delete" eq-ok)
+         (chk "pager_schema i64 index range after update and delete, paged by limit and resumed" rg-ok)
+         (chk "pager_schema str index equality" nm-ok)
+         (chk "pager_schema rejects a mistyped row without applying the batch" type-err)
+         (chk "pager_schema crash drops the uncommitted put" (and ghost-gone (fx= crash (ps/PS-ERR-TYPE))))
+         (chk "pager_schema index and rows recovered from disk after reopen" (and re-eq scan-ok (fx= rc 0)))
+         (chk "pager_schema refuses to reopen with different columns" schema-err))))
+
+;; count * 2^40 + sum of live pks in 0..n-1 whose name is "n" + m (pk mod 50 = m).
+(def- name-sig ((i i64) (n i64) (m i64) (cnt i64) (sum i64)) -> i64
+  (cond
+    ((fx>= i n) (fx+ (fx* cnt 1099511627776) sum))
+    ((and (fx= (fxmod i 50) m) (not (fx= (fxmod i 10) 3)))
+     (name-sig (fx+ i 1) n m (fx+ cnt 1) (fx+ sum i)))
+    (t (name-sig (fx+ i 1) n m cnt sum))))
+
+;; ---------------------------------------------------------------------------
+;; 5. pager_schema regressions: duplicate pks in one batch, open validation and fail-closed schema files
+;; ---------------------------------------------------------------------------
+
+;; Two-column rows for the regression cases.
+(def- dcols () -> (list ps/PCol)
+  (list (ps/make-pcol "name" 'str) (ps/make-pcol "age" 'i64)))
+
+;; Row pk with name and age.
+(def- drow ((pk i64) (name str) (age i64)) -> dbt/DbRow
+  (dbt/make-dbrow pk (vec (dbt/DbText name) (dbt/DbInt age))))
+
+;; An index expectation: column c equal to v has want matches.
+(struct Hit (c i64) (v dbt/DbVal) (want i64))
+
+;; Check every expectation of hs through pschema-idx-lookup; the found register is 1 when all hold, else 0.
+(def- hits-ok ((s !i64-vec) (hs (list Hit)) (ok bool)) -> !i64-vec (!fs !fs-ro !try)
+  (if (null hs)
+    (i64-vec-set s (ps/pschema-ix-found) (if ok 1 0))
+    (let* ((h (car hs))
+           ((s1 !i64-vec) (ps/pschema-idx-lookup s (hit-c h) (hit-v h) 512 -1))
+           (good (and ok (fx= (i64-vec-ref s1 (ps/pschema-ix-err)) 0) (fx= (i64-vec-ref s1 (ps/pschema-ix-count)) (hit-want h)))))
+      (hits-ok s1 (cdr hs) good))))
+
+;; The lowest free fd number (open and close a probe file): unchanged across opens that must not leak.
+(def- low-fd ((dir str)) -> i64 (!fs)
+  (let* ((fd (fd-open (cat dir "/probe") 6 420))
+         (_c (if (fx>= fd 0) (fd-close fd) 0)))
+    fd))
+
+;; True when path can be opened read-only.
+(def- exists-p ((path str)) -> bool (!fs)
+  (let* ((fd (fd-open path 0 0))
+         (_c (if (fx>= fd 0) (fd-close fd) 0)))
+    (fx>= fd 0)))
+
+;; Duplicate pks in one pschema-put-batch: the last row of each pk must own its index entries, both when the
+;; indexed value keeps its 26-bit prefix (same key, loc must be the last one) and when it changes prefix.
+(def- dup-case ((dir str)) -> bool (!io !fs !fs-ro !try)
+  (let* (((s0 !i64-vec) (ps/pschema-idx-create (ps/pschema-idx-create (ps/pschema-open dir (dcols) 32 0) 0) 1))
+         (batch (vec (drow 7 "x" 30) (drow 8 "abcdefgh1" 30) (drow 9 "q" 50) (drow 7 "y" 30) (drow 8 "abcdefgh2" 40)
+                     (drow 9 "q" 50) (drow 9 "q" 50)))
+         ((s1 !i64-vec) (ps/pschema-commit (ps/pschema-put-batch s0 batch)))
+         (new (i64-vec-ref s1 (ps/pschema-ix-count)))
+         ((s1a !i64-vec) (hits-ok s1 (list (make-hit 1 (dbt/DbInt 30) 1) (make-hit 1 (dbt/DbInt 50) 1) (make-hit 0 (dbt/DbText "q") 1)
+                                           (make-hit 0 (dbt/DbText "abcdefgh2") 1) (make-hit 0 (dbt/DbText "abcdefgh1") 0)) t))
+         (same (fx= (i64-vec-ref s1a (ps/pschema-ix-found)) 1))
+         ((s1b !i64-vec) (hits-ok s1a (list (make-hit 1 (dbt/DbInt 40) 1) (make-hit 0 (dbt/DbText "y") 1) (make-hit 0 (dbt/DbText "x") 0)) t))
+         (diff (fx= (i64-vec-ref s1b (ps/pschema-ix-found)) 1))
+         ((s2 !i64-vec) (ps/pschema-get s1b 7))
+         (r7 (ps/pschema-row (i64-vec-ref s2 (ps/pschema-ix-fd)) (i64-vec-ref s2 (ps/pschema-ix-loc)) 7))
+         (rc (ps/pschema-close s2))
+         ((u0 !i64-vec) (ps/pschema-open dir (dcols) 32 0))
+         (e0 (i64-vec-ref u0 (ps/pschema-ix-err)))
+         ((u1 !i64-vec) (hits-ok u0 (list (make-hit 1 (dbt/DbInt 30) 1) (make-hit 0 (dbt/DbText "abcdefgh2") 1) (make-hit 1 (dbt/DbInt 40) 1)) t))
+         (re (and (fx= e0 0) (fx= (i64-vec-ref u1 (ps/pschema-ix-found)) 1)))
+         (rc2 (ps/pschema-close u1)))
+    (and (chk "pager_schema batch with repeated pks: same-prefix index entries keep the last loc" (and (fx= new 3) same))
+         (chk "pager_schema batch with repeated pks: changed-prefix index entries follow the last row"
+              (and diff (equal r7 (drow 7 "y" 30)) (fx= rc 0)))
+         (chk "pager_schema batch with repeated pks: index entries survive reopen" (and re (fx= rc2 0))))))
+
+;; Invalid columns fail with PS-ERR-SCHEMA before any file exists; the closed state closes harmlessly.
+(def- shape-case ((dir str)) -> bool (!io !fs !fs-ro !exec !try)
+  (let* ((_m (sys-exec (list "mkdir" "-p" "--" dir) ""))
+         (fd0 (low-fd dir))
+         ((a !i64-vec) (ps/pschema-open (cat dir "/a") nil 32 0))
+         (ea (i64-vec-ref a (ps/pschema-ix-err)))
+         ((a1 !i64-vec) (ps/pschema-put a (drow 1 "z" 1)))
+         (ca (ps/pschema-close a1))
+         ((b !i64-vec) (ps/pschema-open (cat dir "/b") (list (ps/make-pcol "bad\nname" 'str)) 32 0))
+         (eb (i64-vec-ref b (ps/pschema-ix-err)))
+         (cb (ps/pschema-crash-close b))
+         ((c !i64-vec) (ps/pschema-open (cat dir "/c") (list (ps/make-pcol "v" 'nosuch)) 32 0))
+         (ec (ps/pschema-close c))
+         (none (not (or (exists-p (cat dir "/a/schema.aps")) (exists-p (cat dir "/a/pager.db")) (exists-p (cat dir "/b"))
+                        (exists-p (cat dir "/c"))))))
+    (chk "pager_schema invalid columns: PS-ERR-SCHEMA, no files created, no fd leaked"
+         (and (fx= ea (ps/PS-ERR-SCHEMA)) (fx= ca (ps/PS-ERR-SCHEMA)) (fx= eb (ps/PS-ERR-SCHEMA)) (fx= cb (ps/PS-ERR-SCHEMA))
+              (fx= ec (ps/PS-ERR-SCHEMA)) none (fx= (low-fd dir) fd0)))))
+
+;; Open dir with the regression columns and return its error code, closing the state.
+(def- open-err ((dir str)) -> i64 (!fs !fs-ro !try)
+  (let* (((s !i64-vec) (ps/pschema-open dir (dcols) 32 0))
+         (e (i64-vec-ref s (ps/pschema-ix-err)))
+         (_c (ps/pschema-close s)))
+    e))
+
+;; An existing table whose schema.aps is emptied, removed or unreadable must fail closed (PS-ERR-SCHEMA or
+;; PS-ERR-IO) without rewriting it, leak no fd or flock, and reopen with its indexes once the file is restored.
+(def- schema-file-case ((dir str)) -> bool (!io !fs !fs-ro !exec !try)
+  (let* (((s0 !i64-vec) (ps/pschema-idx-create (ps/pschema-open dir (dcols) 32 0) 1))
+         ((s1 !i64-vec) (ps/pschema-commit (ps/pschema-put-batch s0 (vec (drow 1 "a" 11) (drow 2 "b" 22)))))
+         (rc0 (ps/pschema-close s1))
+         (path (cat dir "/schema.aps"))
+         (orig (read-file path))
+         (fd0 (low-fd dir))
+         (_t (write-file path ""))
+         (e-empty (open-err dir))
+         (kept-empty (equal (read-file path) ""))
+         (_r (sys-exec (list "rm" "-f" "--" path) ""))
+         (e-missing (open-err dir))
+         (kept-missing (not (exists-p path)))
+         (_m (sys-exec (list "mkdir" "--" path) ""))
+         (_f (write-file (cat path "/entry-with-a-long-name") "x"))
+         (e-io (open-err dir))
+         (_d (sys-exec (list "rm" "-rf" "--" path) ""))
+         (_w (write-file path "APS1\nc str name\n"))
+         (e-cols (open-err dir))
+         (kept-cols (equal (read-file path) "APS1\nc str name\n"))
+         (fd1 (low-fd dir))
+         (_o (write-file path orig))
+         ((u0 !i64-vec) (ps/pschema-open dir (dcols) 32 0))
+         (eu (i64-vec-ref u0 (ps/pschema-ix-err)))
+         ((u1 !i64-vec) (hits-ok u0 (list (make-hit 1 (dbt/DbInt 22) 1) (make-hit 1 (dbt/DbInt 11) 1)) t))
+         (h22 (i64-vec-ref u1 (ps/pschema-ix-found)))
+         (rc1 (ps/pschema-close u1)))
+    (and (chk "pager_schema empty schema.aps on an existing table: PS-ERR-SCHEMA, file not rewritten"
+              (and (fx= rc0 0) (fx= e-empty (ps/PS-ERR-SCHEMA)) kept-empty))
+         (chk "pager_schema missing schema.aps beside stored rows: PS-ERR-SCHEMA, file not recreated"
+              (and (fx= e-missing (ps/PS-ERR-SCHEMA)) kept-missing))
+         (chk "pager_schema unreadable schema.aps (a directory): PS-ERR-IO" (fx= e-io (ps/PS-ERR-IO)))
+         (chk "pager_schema schema.aps with other columns: PS-ERR-SCHEMA, file kept" (and (fx= e-cols (ps/PS-ERR-SCHEMA)) kept-cols))
+         (chk "pager_schema failed opens leak no fd or flock" (fx= fd1 fd0))
+         (chk "pager_schema reopens with its index after schema.aps is restored" (and (fx= eu 0) (fx= h22 1) (fx= rc1 0))))))
+
+;; Run every case in a private mktemp -d directory, removing it afterwards.
+(def main () -> i64 (!io !fs !fs-ro !exec !try)
+  (let* ((mk (sys-exec (list "mktemp" "-d" "/tmp/alien-w10-floors.XXXXXXXX") ""))
+         (raw (nth 1 mk))
+         (ok0 (and (fx= (nth 0 mk) 0) (fx> (len raw) 1))))
+    (if (not ok0)
+      (error "mktemp -d failed")
+      (let* ((dir (sub raw 0 (fx- (len raw) 1)))
+             (p (xa-try (lambda () (and (pager-case (cat dir "/pager")) (pager-small-case (cat dir "/small"))))))
+             (w1 (chk "WAL fast-path frames are byte-identical to the validated encoder" (wal-parity)))
+             (w2 (xa-try (lambda () (wal-torn (cat dir "/wal1") (stor/DurableWalBuffered)))))
+             (w3 (xa-try (lambda () (wal-torn (cat dir "/wal2") (stor/DurableTier2Sync)))))
+             (j (jsonb-case))
+             (s (xa-try (lambda () (and (schema-case (cat dir "/schema")) (dup-case (cat dir "/dup")) (shape-case (cat dir "/shape"))
+                                        (schema-file-case (cat dir "/sfile"))))))
+             (rm (sys-exec (list "rm" "-rf" "--" dir) ""))
+             (wt (chk "WAL torn last frame recovers the committed prefix (Tier 1 and Tier 2)"
+                      (and (eq (at w2 0) 'ok) (at w2 1) (eq (at w3 0) 'ok) (at w3 1)))))
+        (if (and (eq (at p 0) 'ok) (at p 1) w1 wt j (eq (at s 0) 'ok) (at s 1) (fx= (nth 0 rm) 0))
+          (let ((_ (print "[PASS] W10 storage floors: pager update batches, WAL frames, JSONB expression index, pager_schema"))) 0)
+          (let ((_ (print (cat "[FAIL] W10 storage floors: " (str p) " " (str s))))) 1))))))

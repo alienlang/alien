@@ -1,0 +1,311 @@
+;;; tests/crypto/pqc_slhdsa_hpke_test.aln -- Pure regression suite for crypto_hpke
+;;; (RFC 9180 + PQC X-Wing / MLKEM768-X25519 0x647A).
+;;;
+;;; Runs with `--strict-types --caps none` at -O1, -O2, GC64K and on aarch64-linux (qemu-aarch64):
+;;;   build/alien -O2 --strict-types --caps none --lib-dir lib --file tests/crypto/pqc_slhdsa_hpke_test.aln --run main
+
+(import crypto :as c)
+(import crypto_hpke :as hpke)
+(import result :as res)
+
+;; ---------------------------------------------------------------------------
+;; 1. Tally and test fixtures
+;; ---------------------------------------------------------------------------
+
+;; Checks run so far and failure messages (newest first).
+(struct Tally (n i64) (fails (list str)))
+
+;; Record one boolean assertion result into tally tl.
+(def- record ((ok bool) (msg str) (tl Tally)) -> Tally
+  (make-tally (fx+ (tally-n tl) 1) (if ok (tally-fails tl) (cons msg (tally-fails tl)))))
+
+;; Assert string equality between want and got.
+(def- ck ((label str) (want str) (got str) (tl Tally)) -> Tally
+  (record (equal want got) (cat label ": want " want " got " got) tl))
+
+;; Assert boolean predicate ok holds.
+(def- ckb ((label str) (ok bool) (tl Tally)) -> Tally
+  (record ok label tl))
+
+;; Decode a hex fixture, raising on malformed literal.
+(def- hx ((s str)) -> str
+  (match (c/hex-decode s)
+    ((res/Ok v) v)
+    ((res/Err e) (error (cat "pqc_slhdsa_hpke_test: bad hex: " e)))))
+
+;; Encode bytes as lowercase hex.
+(def- he ((s str)) -> str
+  (c/hex-encode s))
+
+;; Build deterministic pattern bytes of length len0 from seed.
+(def- pat-loop ((sb !strbuf) (i i64) (n0 i64) (seed i64)) -> !strbuf
+  (if (fx>= i n0)
+    sb
+    (pat-loop (strbuf-push-byte! sb (fxand (fx+ (fx* i 167) seed) 255)) (fx+ i 1) n0 seed)))
+
+;; Return len0 deterministic bytes derived from seed.
+(def- pat ((len0 i64) (seed i64)) -> str
+  (strbuf-to-str (pat-loop (strbuf-new len0) 0 len0 seed)))
+
+;; Flip bit (1 << bit) at byte index i in s.
+(def- flip ((s str) (i i64) (bit i64)) -> str
+  (cat (sub s 0 i) (bytes-byte (fxxor (byte s i) (fxshl 1 bit))) (sub s (fx+ i 1) (len s))))
+
+;; True when a Result str str is Err.
+(def- str-err? ((r (res/Result str str))) -> bool
+  (match r ((res/Ok _v) nil) ((res/Err _e) t)))
+
+;; Unwrap Result str str or raise with label.
+(def- ok-str ((label str) (r (res/Result str str))) -> str
+  (match r ((res/Ok v) v) ((res/Err e) (error (cat label ": " e)))))
+
+;; Unwrap Result HpkeKeyPair str or raise.
+(def- ok-kp ((label str) (r (res/Result hpke/HpkeKeyPair str))) -> hpke/HpkeKeyPair
+  (match r ((res/Ok v) v) ((res/Err e) (error (cat label ": " e)))))
+
+;; Unwrap Result HpkeSenderSetup str or raise.
+(def- ok-setup ((label str) (r (res/Result hpke/HpkeSenderSetup str))) -> hpke/HpkeSenderSetup
+  (match r ((res/Ok v) v) ((res/Err e) (error (cat label ": " e)))))
+
+;; Unwrap Result HpkeContext str or raise.
+(def- ok-ctx ((label str) (r (res/Result hpke/HpkeContext str))) -> hpke/HpkeContext
+  (match r ((res/Ok v) v) ((res/Err e) (error (cat label ": " e)))))
+
+;; Unwrap Result (pair HpkeContext str) str or raise.
+(def- ok-step ((label str) (r (res/Result (pair hpke/HpkeContext str) str))) -> (pair hpke/HpkeContext str)
+  (match r ((res/Ok v) v) ((res/Err e) (error (cat label ": " e)))))
+
+;; Unwrap Result HpkeSealOut str or raise.
+(def- ok-seal ((label str) (r (res/Result hpke/HpkeSealOut str))) -> hpke/HpkeSealOut
+  (match r ((res/Ok v) v) ((res/Err e) (error (cat label ": " e)))))
+
+;; ---------------------------------------------------------------------------
+;; 3. RFC 9180 HPKE Appendix A.1 & A.2 KATs + PSK, Auth, Multi-Message & PQC
+;; ---------------------------------------------------------------------------
+
+;; RFC 9180 Appendix A.1.1: DHKEM(X25519, HKDF-SHA256) + HKDF-SHA256 + AES-128-GCM (mode_base, seq 0 & 1, Export).
+(def- t-hpke-rfc-a1-base ((tl Tally)) -> Tally
+  (let* ((s (hpke/hpke-suite (hpke/hpke-kem-x25519-sha256) (hpke/hpke-kdf-hkdf-sha256) (hpke/hpke-aead-aes-128-gcm)))
+         (ikm-e (hx "7268600d403fce431561aef583ee1613527cff655c1343f29812e66706df3234"))
+         (ikm-r (hx "6db9df30aa07dd42ee5e8181afdb977e538f5e1fec8a06223f33f7013e525037"))
+         (info (hx "4f6465206f6e2061204772656369616e2055726e"))
+         (aad0 (hx "436f756e742d30"))
+         (aad1 (hx "436f756e742d31"))
+         (pt (hx "4265617574792069732074727574682c20747275746820626561757479"))
+         (kpr (ok-kp "A.1.1 dkp" (hpke/hpke-derive-keypair (hpke/hpke-kem-x25519-sha256) ikm-r)))
+         (setup (ok-setup "A.1.1 setupS" (hpke/hpke-setup-base-s s (hpke/hpkekp-pk kpr) info ikm-e)))
+         (enc (hpke/hpkesetup-enc setup))
+         (cs0 (hpke/hpkesetup-ctx setup))
+         (cr0 (ok-ctx "A.1.1 setupR" (hpke/hpke-setup-base-r s enc (hpke/hpkekp-sk kpr) info)))
+         (st-s0 (ok-step "A.1.1 seal0" (hpke/hpke-ctx-seal cs0 aad0 pt)))
+         (st-s1 (ok-step "A.1.1 seal1" (hpke/hpke-ctx-seal (car st-s0) aad1 pt)))
+         (st-r0 (ok-step "A.1.1 open0" (hpke/hpke-ctx-open cr0 aad0 (cdr st-s0))))
+         (st-r1 (ok-step "A.1.1 open1" (hpke/hpke-ctx-open (car st-r0) aad1 (cdr st-s1))))
+         (exp0 (ok-str "A.1.1 exp0" (hpke/hpke-ctx-export cs0 "" 32)))
+         (exp1 (ok-str "A.1.1 exp1" (hpke/hpke-ctx-export cr0 "TestContext" 32))))
+    (->> tl
+      (ck "A.1.1 skR" "4612c550263fc8ad58375df3f557aac531d26850903e55a9f23f21d8534e8ac8" (he (hpke/hpkekp-sk kpr)))
+      (ck "A.1.1 pkR" "3948cfe0ad1ddb695d780e59077195da6c56506b027329794ab02bca80815c4d" (he (hpke/hpkekp-pk kpr)))
+      (ck "A.1.1 enc" "37fda3567bdbd628e88668c3c8d7e97d1d1253b6d4ea6d44c150f741f1bf4431" (he enc))
+      (ck "A.1.1 key" "4531685d41d65f03dc48f6b8302c05b0" (he (hpke/hpkectx-key cs0)))
+      (ck "A.1.1 base_nonce" "56d890e5accaaf011cff4b7d" (he (hpke/hpkectx-base-nonce cs0)))
+      (ck "A.1.1 exp_secret" "45ff1c2e220db587171952c0592d5f5ebe103f1561a2614e38f2ffd47e99e3f8" (he (hpke/hpkectx-exporter-secret cs0)))
+      (ck "A.1.1 ct0" "f938558b5d72f1a23810b4be2ab4f84331acc02fc97babc53a52ae8218a355a96d8770ac83d07bea87e13c512a" (he (cdr st-s0)))
+      (ck "A.1.1 ct1" "af2d7e9ac9ae7e270f46ba1f975be53c09f8d875bdc8535458c2494e8a6eab251c03d0c22a56b8ca42c2063b84" (he (cdr st-s1)))
+      (ck "A.1.1 open0" pt (cdr st-r0))
+      (ck "A.1.1 open1" pt (cdr st-r1))
+      (ck "A.1.1 export empty" "3853fe2b4035195a573ffc53856e77058e15d9ea064de3e59f4961d0095250ee" (he exp0))
+      (ck "A.1.1 export ctx" "e9e43065102c3836401bed8c3c3c75ae46be1639869391d62c61f1ec7af54931" (he exp1)))))
+
+;; RFC 9180 Appendix A.2.1: DHKEM(X25519, HKDF-SHA256) + HKDF-SHA256 + ChaCha20Poly1305 (mode_base, seq 0 & 1).
+(def- t-hpke-rfc-a2-base ((tl Tally)) -> Tally
+  (let* ((s (hpke/hpke-suite (hpke/hpke-kem-x25519-sha256) (hpke/hpke-kdf-hkdf-sha256) (hpke/hpke-aead-chacha20-poly1305)))
+         (ikm-e (hx "700b69593b89a31932e8d769b61a1e044d3808729d8d4a969f8c268548375074"))
+         (ikm-r (hx "b2f9909b798c5b6e840c02b922666e11653598f6d247f18b5f9e026e2704e0f0"))
+         (info (hx "4f6465206f6e2061204772656369616e2055726e"))
+         (aad0 (hx "436f756e742d30"))
+         (aad1 (hx "436f756e742d31"))
+         (pt (hx "4265617574792069732074727574682c20747275746820626561757479"))
+         (kpr (ok-kp "A.2.1 dkp" (hpke/hpke-derive-keypair (hpke/hpke-kem-x25519-sha256) ikm-r)))
+         (setup (ok-setup "A.2.1 setupS" (hpke/hpke-setup-base-s s (hpke/hpkekp-pk kpr) info ikm-e)))
+         (enc (hpke/hpkesetup-enc setup))
+         (cs0 (hpke/hpkesetup-ctx setup))
+         (cr0 (ok-ctx "A.2.1 setupR" (hpke/hpke-setup-base-r s enc (hpke/hpkekp-sk kpr) info)))
+         (st-s0 (ok-step "A.2.1 seal0" (hpke/hpke-ctx-seal cs0 aad0 pt)))
+         (st-s1 (ok-step "A.2.1 seal1" (hpke/hpke-ctx-seal (car st-s0) aad1 pt)))
+         (st-r0 (ok-step "A.2.1 open0" (hpke/hpke-ctx-open cr0 aad0 (cdr st-s0))))
+         (st-r1 (ok-step "A.2.1 open1" (hpke/hpke-ctx-open (car st-r0) aad1 (cdr st-s1))))
+         (exp0 (ok-str "A.2.1 exp0" (hpke/hpke-ctx-export cs0 "" 32)))
+         (exp1 (ok-str "A.2.1 exp1" (hpke/hpke-ctx-export cr0 "TestContext" 32))))
+    (->> tl
+      (ck "A.2.1 pkR" "286f7d373e54fbf7414006512fa48127e85509b079457eb331814c62b5b31c0d" (he (hpke/hpkekp-pk kpr)))
+      (ck "A.2.1 enc" "a8013694df810343f8ec406be2beeba56cf977ea849bcf1714122ea323fd3572" (he enc))
+      (ck "A.2.1 ct0" "739cc0e885fc0d4eece5db1cf1829fb264445faa62d0c4ba3a1b8b25e7489e39dd18a3f97ff6038ed5f76d708b" (he (cdr st-s0)))
+      (ck "A.2.1 ct1" "24fdb75edebc40eb54e4c0bdf84f1e294f3e0ccd49650dc18a9f17b6df04ebc3dfcd5d446bbc5012f58c19febb" (he (cdr st-s1)))
+      (ck "A.2.1 open0" pt (cdr st-r0))
+      (ck "A.2.1 open1" pt (cdr st-r1))
+      (ck "A.2.1 export empty" "ac737e22f79a64fae5e80e7ce39fcffd40add5c8bf47274832307eb110b9f97f" (he exp0))
+      (ck "A.2.1 export ctx" "2d3cb5e5f6f09d209da435d0c27b961e1acebcbf51e8f707fe44bca70fd8aa6d" (he exp1)))))
+
+;; Independently verified RFC 9180 mode_psk, mode_auth and mode_auth_psk KATs plus negative checks.
+(def- t-hpke-psk-auth ((tl Tally)) -> Tally
+  (let* ((s (hpke/hpke-suite (hpke/hpke-kem-x25519-sha256) (hpke/hpke-kdf-hkdf-sha256) (hpke/hpke-aead-aes-128-gcm)))
+         (ikm-e (hx "7268600d403fce431561aef583ee1613527cff655c1343f29812e66706df3234"))
+         (ikm-r (hx "6db9df30aa07dd42ee5e8181afdb977e538f5e1fec8a06223f33f7013e525037"))
+         (ikm-s (hx "5e018c2e3f6e49e8a8d8e6b4c3d2a1b09f8e7d6c5b4a39281706f5e4d3c2b1a0"))
+         (info (hx "4f6465206f6e2061204772656369616e2055726e"))
+         (aad0 (hx "436f756e742d30"))
+         (pt (hx "4265617574792069732074727574682c20747275746820626561757479"))
+         (psk (hx "0247fd33b913760fa1fa51e1892d9f307fbe65eb171e8132c2af18555a738b82"))
+         (psk-id (hx "456e6e796e20447572696e206172616e204d6f726961"))
+         (kpr (ok-kp "psk dkpR" (hpke/hpke-derive-keypair 32 ikm-r)))
+         (kps (ok-kp "auth dkpS" (hpke/hpke-derive-keypair 32 ikm-s)))
+         (so-psk (ok-seal "mode_psk seal" (hpke/hpke-seal-psk s (hpke/hpkekp-pk kpr) info aad0 pt psk psk-id ikm-e)))
+         (pt-psk (ok-str "mode_psk open" (hpke/hpke-open-psk s (hpke/hpkeseal-enc so-psk) (hpke/hpkekp-sk kpr) info aad0 (hpke/hpkeseal-ct so-psk) psk psk-id)))
+         (so-auth (ok-seal "mode_auth seal" (hpke/hpke-seal-auth s (hpke/hpkekp-pk kpr) info aad0 pt (hpke/hpkekp-sk kps) ikm-e)))
+         (pt-auth (ok-str "mode_auth open" (hpke/hpke-open-auth s (hpke/hpkeseal-enc so-auth) (hpke/hpkekp-sk kpr) info aad0 (hpke/hpkeseal-ct so-auth) (hpke/hpkekp-pk kps))))
+         (ap-s (ok-setup "auth_psk setupS" (hpke/hpke-setup-auth-psk-s s (hpke/hpkekp-pk kpr) info psk psk-id (hpke/hpkekp-sk kps) ikm-e)))
+         (ap-cs (hpke/hpkesetup-ctx ap-s))
+         (ap-cr (ok-ctx "auth_psk setupR" (hpke/hpke-setup-auth-psk-r s (hpke/hpkesetup-enc ap-s) (hpke/hpkekp-sk kpr) info psk psk-id (hpke/hpkekp-pk kps))))
+         (ap-s0 (ok-step "auth_psk seal0" (hpke/hpke-ctx-seal ap-cs aad0 pt)))
+         (ap-r0 (ok-step "auth_psk open0" (hpke/hpke-ctx-open ap-cr aad0 (cdr ap-s0))))
+         (ap-bad-psk (ok-ctx "auth_psk bad psk" (hpke/hpke-setup-auth-psk-r s (hpke/hpkesetup-enc ap-s) (hpke/hpkekp-sk kpr) info (flip psk 0 0) psk-id (hpke/hpkekp-pk kps)))))
+    (->> tl
+      (ck "mode_psk ct0" "f6662c9cff7bfb70e4c525fc49d03ee55b9d784f3a6922b7eb79865ea22c88fd22aa40af6a488a98242c79466a" (he (hpke/hpkeseal-ct so-psk)))
+      (ck "mode_psk open" pt pt-psk)
+      (ckb "mode_psk reject wrong psk" (str-err? (hpke/hpke-open-psk s (hpke/hpkeseal-enc so-psk) (hpke/hpkekp-sk kpr) info aad0 (hpke/hpkeseal-ct so-psk) (flip psk 0 0) psk-id)))
+      (ckb "mode_psk reject empty psk" (str-err? (hpke/hpke-open-psk s (hpke/hpkeseal-enc so-psk) (hpke/hpkekp-sk kpr) info aad0 (hpke/hpkeseal-ct so-psk) "" psk-id)))
+      (ckb "mode_psk reject short (<32B) psk" (match (hpke/hpke-setup-psk-s s (hpke/hpkekp-pk kpr) info (sub psk 0 31) psk-id ikm-e) ((res/Ok _v) nil) ((res/Err _e) t)))
+      (ckb "mode_auth_psk reject short (<32B) psk" (match (hpke/hpke-setup-auth-psk-s s (hpke/hpkekp-pk kpr) info "short" psk-id (hpke/hpkekp-sk kps) ikm-e) ((res/Ok _v) nil) ((res/Err _e) t)))
+      (ck "mode_auth pkS" "06a0dd46aa0b78166e1141a7164a9312c13917acf225ac061a0c48461eeef820" (he (hpke/hpkekp-pk kps)))
+      (ck "mode_auth ct0" "ceab9be69e889374decff0916c7fed3cea5b26592f583a08086c11d1b6e08fe1417a0e52ea26ad27f9527e58ed" (he (hpke/hpkeseal-ct so-auth)))
+      (ck "mode_auth open" pt pt-auth)
+      (ckb "mode_auth reject wrong pkS" (str-err? (hpke/hpke-open-auth s (hpke/hpkeseal-enc so-auth) (hpke/hpkekp-sk kpr) info aad0 (hpke/hpkeseal-ct so-auth) (hpke/hpkekp-pk kpr))))
+      (ck "mode_auth_psk key" "49dcb5be78d7754c8b5b3aa8446508de" (he (hpke/hpkectx-key ap-cs)))
+      (ck "mode_auth_psk base_nonce" "ce59b92c770eb777cf54a341" (he (hpke/hpkectx-base-nonce ap-cs)))
+      (ck "mode_auth_psk exp_secret" "b9e566feca50893c69a5ff68c542e89b2d815d1699556ab602bb6496413c085f" (he (hpke/hpkectx-exporter-secret ap-cs)))
+      (ck "mode_auth_psk ct0" "94fdcc63318c9fb1528ea28b84c7612a1aeacf074d6fcc68d4647983dee6d60f6fa3a0d243bbbb4abc6601408b" (he (cdr ap-s0)))
+      (ck "mode_auth_psk open0" pt (cdr ap-r0))
+      (ckb "mode_auth_psk reject wrong psk" (match (hpke/hpke-ctx-open ap-bad-psk aad0 (cdr ap-s0)) ((res/Ok _v) nil) ((res/Err _e) t))))))
+
+;; Sequence-number monotonicity, fail-closed overflow cap, role isolation, and Export-only mode.
+(def- t-hpke-seq-and-roles ((tl Tally)) -> Tally
+  (let* ((s (hpke/hpke-suite 32 1 3))
+         (s-exp (hpke/hpke-suite 32 1 65535))
+         (kpr (ok-kp "seq dkp" (hpke/hpke-derive-keypair 32 (pat 32 7))))
+         (setup (ok-setup "seq setupS" (hpke/hpke-setup-base-s s (hpke/hpkekp-pk kpr) "seq-test" (pat 32 13))))
+         (cs0 (ok-ctx "seq capS" (hpke/hpke-ctx-with-max-seq (hpke/hpkesetup-ctx setup) 2)))
+         (cr0 (ok-ctx "seq capR" (hpke/hpke-ctx-with-max-seq (ok-ctx "seq setupR" (hpke/hpke-setup-base-r s (hpke/hpkesetup-enc setup) (hpke/hpkekp-sk kpr) "seq-test")) 2)))
+         (s0 (ok-step "seq seal0" (hpke/hpke-ctx-seal cs0 "a0" "m0")))
+         (s1 (ok-step "seq seal1" (hpke/hpke-ctx-seal (car s0) "a1" "m1")))
+         (s2-res (hpke/hpke-ctx-seal (car s1) "a2" "m2"))
+         (bad-order (hpke/hpke-ctx-open cr0 "a1" (cdr s1)))
+         (r0 (ok-step "seq open0" (hpke/hpke-ctx-open cr0 "a0" (cdr s0))))
+         (r1 (ok-step "seq open1" (hpke/hpke-ctx-open (car r0) "a1" (cdr s1))))
+         (r2-res (hpke/hpke-ctx-open (car r1) "a2" (cdr s1)))
+         (exp-setup (ok-setup "exp setup" (hpke/hpke-setup-base-s s-exp (hpke/hpkekp-pk kpr) "exp-only" (pat 32 19))))
+         (exp-r (ok-ctx "exp setupR" (hpke/hpke-setup-base-r s-exp (hpke/hpkesetup-enc exp-setup) (hpke/hpkekp-sk kpr) "exp-only"))))
+    (->> tl
+      (ckb "seq advances to 2" (fx= (hpke/hpkectx-seq (car s1)) 2))
+      (ckb "max-seq may only be tightened" (match (hpke/hpke-ctx-with-max-seq cs0 3) ((res/Ok _v) nil) ((res/Err _e) t)))
+      (ckb "max-seq allows further tightening" (match (hpke/hpke-ctx-with-max-seq cs0 1) ((res/Ok _v) t) ((res/Err _e) nil)))
+      (ckb "sender fail-closed on seq overflow" (match s2-res ((res/Ok _v) nil) ((res/Err _e) t)))
+      (ckb "receiver rejects out-of-order" (match bad-order ((res/Ok _v) nil) ((res/Err _e) t)))
+      (ck "receiver recovers seq 0" "m0" (cdr r0))
+      (ck "receiver opens seq 1" "m1" (cdr r1))
+      (ckb "receiver fail-closed on seq overflow" (match r2-res ((res/Ok _v) nil) ((res/Err _e) t)))
+      (ckb "role confusion: Seal on receiver" (match (hpke/hpke-ctx-seal cr0 "" "x") ((res/Ok _v) nil) ((res/Err _e) t)))
+      (ckb "role confusion: Open on sender" (match (hpke/hpke-ctx-open cs0 "" (cdr s0)) ((res/Ok _v) nil) ((res/Err _e) t)))
+      (ck "export-only parity"
+          (ok-str "expS" (hpke/hpke-ctx-export (hpke/hpkesetup-ctx exp-setup) "label" 48))
+          (ok-str "expR" (hpke/hpke-ctx-export exp-r "label" 48)))
+      (ckb "export-only forbids Seal" (match (hpke/hpke-ctx-seal (hpke/hpkesetup-ctx exp-setup) "" "x") ((res/Ok _v) nil) ((res/Err _e) t))))))
+
+;; Build sequential bytes [lo..hi) into sb.
+(def- seq-bytes-loop ((sb !strbuf) (cur i64) (hi i64)) -> !strbuf
+  (if (fx>= cur hi) sb (seq-bytes-loop (strbuf-push-byte! sb (fxand cur 255)) (fx+ cur 1) hi)))
+
+;; Return byte string containing lo, lo+1, ..., hi-1.
+(def- seq-bytes ((lo i64) (hi i64)) -> str
+  (strbuf-to-str (seq-bytes-loop (strbuf-new (fx- hi lo)) lo hi)))
+
+;; PQC hybrid X-Wing / MLKEM768-X25519 (0x647A, draft-connolly-cfrg-xwing-kem) independent OpenSSL 3.5.9 +
+;; cryptography KATs (GenerateKeyPairDerand, DeriveKeyPair(ikm) = SHAKE256(ikm, 32), combiner, AES-GCM, ChaCha20 PSK).
+(def- t-hpke-pqc-hybrid ((tl Tally)) -> Tally
+  (let* ((s-aes (hpke/hpke-suite (hpke/hpke-kem-xwing) 1 (hpke/hpke-aead-aes-128-gcm)))
+         (s-chacha (hpke/hpke-suite (hpke/hpke-kem-xwing) 1 (hpke/hpke-aead-chacha20-poly1305)))
+         (sk-seed (seq-bytes 0 32))
+         (ikm-e (seq-bytes 32 96))
+         (kpr (ok-kp "pq keygen-derand" (hpke/hpke-xwing-keygen-derand sk-seed)))
+         (kp-dkp32 (ok-kp "pq dkp 32B" (hpke/hpke-derive-keypair (hpke/hpke-kem-xwing) sk-seed)))
+         (kp-dkp48 (ok-kp "pq dkp 48B" (hpke/hpke-derive-keypair (hpke/hpke-kem-xwing) "X-Wing HPKE DeriveKeyPair arbitrary length ikm!!")))
+         (pk-r (hpke/hpkekp-pk kpr))
+         (sk-r (hpke/hpkekp-sk kpr))
+         (info "X-Wing HPKE KAT")
+         (pt "post-quantum hybrid HPKE payload 2026")
+         (setup (ok-setup "pq setupS" (hpke/hpke-setup-base-s s-aes pk-r info ikm-e)))
+         (enc (hpke/hpkesetup-enc setup))
+         (cs0 (hpke/hpkesetup-ctx setup))
+         (cr0 (ok-ctx "pq setupR" (hpke/hpke-setup-base-r s-aes enc sk-r info)))
+         (st-s0 (ok-step "pq seal0" (hpke/hpke-ctx-seal cs0 "aad-0" pt)))
+         (st-s1 (ok-step "pq seal1" (hpke/hpke-ctx-seal (car st-s0) "aad-1" pt)))
+         (st-r0 (ok-step "pq open0" (hpke/hpke-ctx-open cr0 "aad-0" (cdr st-s0))))
+         (st-r1 (ok-step "pq open1" (hpke/hpke-ctx-open (car st-r0) "aad-1" (cdr st-s1))))
+         (exp0 (ok-str "pq exp" (hpke/hpke-ctx-export cs0 "xwing-export" 32)))
+         (ct (cdr st-s0))
+         (psk (seq-bytes 128 160))
+         (so-ch (ok-seal "pq chacha psk seal" (hpke/hpke-seal-psk s-chacha pk-r info "aad-0" pt psk "xwing-psk-id" ikm-e)))
+         (pt-ch (ok-str "pq chacha psk open" (hpke/hpke-open-psk s-chacha (hpke/hpkeseal-enc so-ch) sk-r info "aad-0" (hpke/hpkeseal-ct so-ch) psk "xwing-psk-id")))
+         (so-dkp48 (ok-seal "pq dkp48 seal" (hpke/hpke-seal-base s-aes (hpke/hpkekp-pk kp-dkp48) info "aad-48" pt ikm-e)))
+         (pt-dkp48 (ok-str "pq dkp48 open" (hpke/hpke-open-base s-aes (hpke/hpkeseal-enc so-dkp48) (hpke/hpkekp-sk kp-dkp48) info "aad-48" (hpke/hpkeseal-ct so-dkp48))))
+         (auth-res (hpke/hpke-setup-auth-s s-aes pk-r "info" sk-r ikm-e)))
+    (->> tl
+      (ckb "pq pk len 1216" (fx= (len pk-r) 1216))
+      (ckb "pq sk len 32" (fx= (len sk-r) 32))
+      (ckb "pq enc len 1120" (fx= (len enc) 1120))
+      (ck "pq KAT sha256(pkR)" "c9a3565ffde4f72b51661be391ee13e46378d7f06dd5c8bf5af9d2cfb5b8336b" (he (c/sha256 pk-r)))
+      (ck "pq KAT DKP(32B) sk" "69f07c8840ce80024db30939882c3d5bbc9c98b3e31e4513ebd2ca9b4503cdd3" (he (hpke/hpkekp-sk kp-dkp32)))
+      (ck "pq KAT DKP(32B) sha256(pk)" "e735f8e75ba7883aae5d6456ae03c14086b769d73502147370f2963b397e4d4a" (he (c/sha256 (hpke/hpkekp-pk kp-dkp32))))
+      (ck "pq KAT DKP(48B) sk" "e0e56ee12d06ae91797936c6a8a3c85f4b85e616fde092e49e902d942e57cea5" (he (hpke/hpkekp-sk kp-dkp48)))
+      (ck "pq KAT DKP(48B) sha256(pk)" "43b104dbac985466b593a12f7decf38aad40833656d1e31b9fba698b94bbf1cc" (he (c/sha256 (hpke/hpkekp-pk kp-dkp48))))
+      (ck "pq DKP(48B) roundtrip" pt pt-dkp48)
+      (ck "pq KAT sha256(enc)" "67eb40cd5d72deddbbfb5a6ff826a776b53e4406d46caea66412ebe1bbf6c5fb" (he (c/sha256 enc)))
+      (ck "pq KAT key" "64244a5265a32c30d542b93c7279accb" (he (hpke/hpkectx-key cs0)))
+      (ck "pq KAT base_nonce" "45e3db6b5b41954a4187fbfd" (he (hpke/hpkectx-base-nonce cs0)))
+      (ck "pq KAT exp_secret" "da8a7bfe054c55e40669d12c860c235cd5050a29d48c76639e61f881e09d0e01" (he (hpke/hpkectx-exporter-secret cs0)))
+      (ck "pq KAT AES ct0" "cb3c846ddf17fce1cf90fe0a59a698a25642bd715fbf013e60da9c18b76b7c6b5c8982a076e5056c79add8edde300a8908a46e5894" (he ct))
+      (ck "pq KAT AES ct1" "42901d4655fc9281c888928b4cb51e6c602a248449e2e0df00553885792955cd4724a1ca28610e62d503a9e7b61263106e0d5ca270" (he (cdr st-s1)))
+      (ck "pq KAT export" "d7929cb736f825a20f72190052e614c91fe0cb54da6b724b068216259fba86e7" (he exp0))
+      (ck "pq KAT ChaCha PSK ct0" "0cd9f438cf5baf3de6c7b96ab7de0de060bf59182f3b854ac3ae8473371a1e518ffe94c47f061e812ae0f88db7b7549f981ae5074f" (he (hpke/hpkeseal-ct so-ch)))
+      (ck "pq aes open0" pt (cdr st-r0))
+      (ck "pq aes open1" pt (cdr st-r1))
+      (ck "pq chacha psk roundtrip" pt pt-ch)
+      (ckb "pq reject tampered ML-KEM ct" (str-err? (hpke/hpke-open-base s-aes (flip enc 100 0) sk-r info "aad-0" ct)))
+      (ckb "pq reject tampered X25519 share" (str-err? (hpke/hpke-open-base s-aes (flip enc 1100 3) sk-r info "aad-0" ct)))
+      (ckb "pq reject tampered aead ct" (str-err? (hpke/hpke-open-base s-aes enc sk-r info "aad-0" (flip ct 0 0))))
+      (ckb "pq reject wrong aad" (str-err? (hpke/hpke-open-base s-aes enc sk-r info "wrong-aad" ct)))
+      (ckb "pq reject wrong info" (str-err? (hpke/hpke-open-base s-aes enc sk-r "wrong-info" "aad-0" ct)))
+      (ckb "pq reject wrong sk" (str-err? (hpke/hpke-open-base s-aes enc (flip sk-r 0 0) info "aad-0" ct)))
+      (ckb "pq forbid mode_auth" (match auth-res ((res/Ok _v) nil) ((res/Err _e) t))))))
+
+;; ---------------------------------------------------------------------------
+;; 4. Main entrypoint
+;; ---------------------------------------------------------------------------
+
+;; Join failure strings with "; " separator.
+(def- join-fails ((xs (list str)) (acc str)) -> str
+  (if (null xs)
+    acc
+    (join-fails (cdr xs) (if (fx= (len acc) 0) (car xs) (cat acc "; " (car xs))))))
+
+;; Run the full RFC 9180 HPKE + PQC hybrid test suite, returning ALL_TESTS_PASSED or FAIL.
+(def main () -> str
+  (let ((tl (->> (make-tally 0 nil)
+              (t-hpke-rfc-a1-base)
+              (t-hpke-rfc-a2-base)
+              (t-hpke-psk-auth)
+              (t-hpke-seq-and-roles)
+              (t-hpke-pqc-hybrid))))
+    (if (null (tally-fails tl))
+      (cat "ALL_TESTS_PASSED " (str (tally-n tl)) " checks")
+      (cat "FAIL: " (join-fails (reverse (tally-fails tl)) "")))))

@@ -1,0 +1,7 @@
+;; regress: modes=o1,o2,gc64k
+;; N-14 review: an 8-deep inferred chain converges in one postorder round, so its i64 result is checked statically.
+(def f1 () (f2)) (def f2 () (f3)) (def f3 () (f4)) (def f4 () (f5)) (def f5 () (f6)) (def f6 () (f7)) (def f7 () (f8))
+(def f8 () 5)
+(def want-str ((s str)) -> i64 (string-length s))
+(def (idf a) ((x a)) -> a x)
+(def main () -> i64 (want-str (f1)))

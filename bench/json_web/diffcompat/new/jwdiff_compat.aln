@@ -1,0 +1,19 @@
+;;; jwdiff_compat (candidate side): the range parser, streaming fold and JSON Lines writer added in this tree.
+(module jwdiff_compat
+  (export xparse-range xfold-count xstringify-lines)
+  (import json :as json)
+  (import jsonl :as jsonl)
+
+  ;; Parses s[a..b) with the range parser.
+  (def xparse-range ((s str) (a i64) (b i64)) -> any (json/parse-range s a b))
+
+  ;; Collects records with the streaming fold, in line order.
+  (def xfold-count ((text str)) -> any
+    (let ((res (jsonl/fold-lines text nil keep-all)))
+      (if (car res) (cons t (reverse (cdr res))) res)))
+
+  ;; Fold step keeping every record, newest first.
+  (def- keep-all ((acc (list any)) (v any) (line i64)) -> (list any) (cons v acc))
+
+  ;; Writes JSON Lines with the single-builder writer.
+  (def xstringify-lines ((vals (list any))) -> str (json/stringify-lines vals)))

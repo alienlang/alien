@@ -1,0 +1,11 @@
+;; regress: modes=o1,o2,gc64k,eval,a64
+;; Opus-2 R69 (R68 LOW-1): `result` in a module macro template's lambda return predicate stays `result` beside a
+;; private `(def- result ...)`, so alien-eval reports the type error every build reports; it rewrote `result` to the
+;; private `m/result` and failed "symbol result is not exported by module m" instead.
+(module m
+  (export mk)
+  (def- result ((x i64)) -> bool (fx= x 999))
+  (defmacro mk (nm) `(def ,nm ((x i64)) -> i64 (funcall (lambda ((y i64)) -> (i64 (< result 10)) y) x))))
+(import m :as ma)
+(ma/mk f)
+(def main () -> i64 (f 5))

@@ -1,0 +1,9 @@
+;; regress: modes=o1,o2,gc64k
+;; Wave-T21 Pillar C (S2-H4): an expected return type never binds a length variable from an any argument.
+(def (grow N) ((v (vec i64 N))) -> (vec i64 (+ N 1))
+  (vec-push v 0))
+
+(def bad ((x any)) -> (vec i64 5)
+  (grow x))
+
+(def main () -> i64 0)

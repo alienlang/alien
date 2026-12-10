@@ -1,0 +1,447 @@
+;;; WHATWG HTML tokenizer primitives (13.2.5): input-stream normalization, tag and attribute scanning, comments,
+;;; DOCTYPE, CDATA, RCDATA/RAWTEXT and script-data end detection. Every scanner is pure, allocation-free unless it
+;;; returns a string, and linear: no position is rescanned, so unclosed tags, comments and scripts cost O(N).
+(module html5_tok
+  (export tk DocTok doctok-name doctok-public doctok-system doctok-force-quirks doctok-next
+    tok-normalize tok-lt tok-attr tok-raw-end tok-script-end tok-doctype tok-doctype-quirks tok-fix-nul tok-name-string
+    tok-ws? tok-ci-at? tok-class)
+  (import html5_ent :as ent)
+
+  ;; Expands to the literal code of a token or attribute-scan kind.
+  (defmacro tk (name)
+    (let ((kinds '((start 1) (end 2) (comment 3) (doctype 4) (cdata 5) (text 6) (ignore 7)
+                   (attr 1) (gt 2) (sclose 3) (eof 4))))
+      (let ((go (lambda (self xs) (cond ((null xs) (error "html5_tok: unknown kind"))
+                                       ((eq (car (car xs)) name) (car (cdr (car xs)))) (t (self self (cdr xs)))))))
+        (go go kinds))))
+
+  ;; Builds the 256-byte class table: 1 whitespace, 2 tag-name end, 4 attribute-name end, 8 unquoted-value end,
+  ;; 16 byte a name must rewrite (ASCII upper case or NUL), 32 ASCII letter, 64 ASCII letter or digit.
+  (defmacro make-class-lut ()
+    (let ((go (lambda (self i acc)
+                (if (= i 256) (bytes-concat (reverse acc))
+                  (let* ((ws (or (= i 9) (= i 10) (= i 12) (= i 13) (= i 32)))
+                         (up (and (>= i 65) (<= i 90)))
+                         (alpha (or up (and (>= i 97) (<= i 122))))
+                         (digit (and (>= i 48) (<= i 57)))
+                         (v (+ (if ws 1 0) (if (or ws (= i 47) (= i 62)) 2 0) (if (or ws (= i 47) (= i 62) (= i 61)) 4 0)
+                               (if (or ws (= i 62)) 8 0) (if (or up (= i 0)) 16 0) (if alpha 32 0)
+                               (if (or alpha digit) 64 0))))
+                    (self self (+ i 1) (cons (bytes-byte v) acc)))))))
+      (go go 0 nil)))
+
+  ;; Returns the static byte class table.
+  (def- class-lut () -> str
+    (make-class-lut))
+
+  ;; Returns the class bits of byte b.
+  (def tok-class ((b i64)) -> i64
+    (byte (class-lut) b))
+
+  ;; True for the HTML tokenizer's whitespace bytes (tab, LF, FF, CR, space).
+  (def tok-ws? ((b i64)) -> bool
+    (fx= (fxand (byte (class-lut) b) 1) 1))
+
+  ;; Compares s[i..i+len(w)) with lowercase ASCII w ignoring case; false when the slice runs past n.
+  (def tok-ci-at? ((s str) (i i64) (n i64) (w str)) -> bool
+    (and (fx<= (fx+ i (len w)) n) (ci-loop s i w 0)))
+
+  ;; Compares the bytes of a bounded slice case-insensitively from index k.
+  (def- ci-loop ((s str) (i i64) (w str) (k i64)) -> bool
+    (or (fx>= k (len w))
+        (let ((b (byte s (fx+ i k))))
+          (and (fx= (if (and (fx>= b 65) (fx<= b 90)) (fx+ b 32) b) (byte w k)) (ci-loop s i w (fx+ k 1))))))
+
+  ;; True when byte i is a continuation byte within [lo, hi].
+  (def- cont? ((s str) (i i64) (n i64) (lo i64) (hi i64)) -> bool
+    (and (fx< i n) (let ((b (byte s i))) (and (fx>= b lo) (fx<= b hi)))))
+
+  ;; Measures the UTF-8 sequence at i: its length when well formed, else minus the bytes the WHATWG decoder replaces
+  ;; with one U+FFFD (the maximal valid prefix, at least one byte).
+  (def- utf8-seq ((s str) (i i64) (n i64)) -> i64
+    (let ((b (byte s i)))
+      (cond
+        ((fx< b 128) 1)
+        ((and (fx>= b 194) (fx<= b 223)) (if (cont? s (fx+ i 1) n 128 191) 2 -1))
+        ((and (fx>= b 224) (fx<= b 239))
+         (let ((lo (if (fx= b 224) 160 128)) (hi (if (fx= b 237) 159 191)))
+           (cond ((not (cont? s (fx+ i 1) n lo hi)) -1) ((not (cont? s (fx+ i 2) n 128 191)) -2) (t 3))))
+        ((and (fx>= b 240) (fx<= b 244))
+         (let ((lo (if (fx= b 240) 144 128)) (hi (if (fx= b 244) 143 191)))
+           (cond ((not (cont? s (fx+ i 1) n lo hi)) -1) ((not (cont? s (fx+ i 2) n 128 191)) -2)
+                 ((not (cont? s (fx+ i 3) n 128 191)) -3) (t 4))))
+        (t -1))))
+
+  ;; True when s[i..n) is well-formed UTF-8, jumping between non-ASCII bytes with the SIMD scanner.
+  (def- utf8-valid? ((s str) (i i64) (n i64)) -> bool
+    (let ((j (bytes-find-non-ascii s i)))
+      (or (fx>= j n)
+          (let ((k (utf8-seq s j n))) (and (fx> k 0) (utf8-valid? s (fx+ j k) n))))))
+
+  ;; Copies s[i..n) normalizing CR and CRLF to LF and replacing ill-formed UTF-8 with U+FFFD; run is the start of
+  ;; the pending verbatim run and cr the cached next CR (or n).
+  (def- norm-loop ((s str) (run i64) (i i64) (n i64) (cr i64) (sb !strbuf)) -> !strbuf
+    (let* ((na (bytes-find-non-ascii s i))
+           (j (if (fx< na cr) na cr)))
+      (cond
+        ((fx>= j n) (if (fx> n run) (strbuf-push-slice! sb s run n) sb))
+        ((fx= j cr)
+         (let* (((sb1 !strbuf) (strbuf-push-byte! (strbuf-push-slice! sb s run j) 10))
+                (nx (if (and (fx< (fx+ j 1) n) (fx= (byte s (fx+ j 1)) 10)) (fx+ j 2) (fx+ j 1)))
+                (c2 (bytes-find-byte s nx 13)))
+           (norm-loop s nx nx n (if (fx< c2 0) n c2) sb1)))
+        (t (let ((k (utf8-seq s j n)))
+             (if (fx> k 0) (norm-loop s run (fx+ j k) n cr sb)
+               (let (((sb1 !strbuf) (strbuf-push-slice! sb s run j)))
+                 (norm-loop s (fx- j k) (fx- j k) n cr (ent/html-push-utf8 sb1 65533)))))))))
+
+  ;; Applies WHATWG input-stream preprocessing: drops a UTF-8 BOM, normalizes newlines and repairs ill-formed UTF-8.
+  ;; Returns the argument itself when nothing changes.
+  (def tok-normalize ((src str)) -> str
+    (let* ((n (len src))
+           (start (if (and (fx>= n 3) (fx= (byte src 0) 239) (fx= (byte src 1) 187) (fx= (byte src 2) 191)) 3 0))
+           (cr (bytes-find-byte src start 13)))
+      (if (and (fx< cr 0) (utf8-valid? src start n))
+        (if (fx= start 0) src (sub src 3 n))
+        (strbuf-to-str (norm-loop src start start n (if (fx< cr 0) n cr) (strbuf-new (fx+ (fx- n start) 16)))))))
+
+  ;; Scans a tag name from i to whitespace, `/`, `>` or n, returning (values end needs-rewrite?).
+  (def- name-end ((s str) (i i64) (n i64) (fix bool)) -> (values i64 bool)
+    (if (fx>= i n) (values i fix)
+      (let ((c (byte (class-lut) (byte s i))))
+        (if (fx= (fxand c 2) 2) (values i fix) (name-end s (fx+ i 1) n (or fix (fx= (fxand c 16) 16)))))))
+
+  ;; Finds the first `>` at or after i, returning (values data-end next) with next = n at EOF.
+  (def- gt-end ((s str) (i i64) (n i64)) -> (values i64 i64)
+    (let ((k (if (fx< i n) (bytes-find-byte s i 62) -1)))
+      (if (fx< k 0) (values n n) (values k (fx+ k 1)))))
+
+  ;; Classifies a bogus comment whose data starts at i, returning (values kind a b next).
+  (def- bogus ((s str) (i i64) (n i64)) -> (values i64 i64 i64 i64)
+    (bind (e nx) (gt-end s i n) (values (tk comment) i e nx)))
+
+  ;; Finds the end of comment data starting at p (13.2.5.43-52), returning (values kind a b next). The data ends at
+  ;; the first `-->` or `--!>`; `<!-->`, `<!--->` are empty and EOF drops one or two trailing dashes or a `--!`.
+  (def- comment-data ((s str) (p i64) (n i64)) -> (values i64 i64 i64 i64)
+    (cond
+      ((and (fx< p n) (fx= (byte s p) 62)) (values (tk comment) p p (fx+ p 1)))
+      ((and (fx< (fx+ p 1) n) (fx= (byte s p) 45) (fx= (byte s (fx+ p 1)) 62)) (values (tk comment) p p (fx+ p 2)))
+      (t (comment-scan s p p n))))
+
+  ;; Searches for the closing double hyphen of a comment from cur without rescanning any byte.
+  (def- comment-scan ((s str) (p i64) (cur i64) (n i64)) -> (values i64 i64 i64 i64)
+    (let ((q (if (fx< cur n) (string-find s "--" cur) -1)))
+      (if (fx< q 0)
+        (values (tk comment) p (if (and (fx> n p) (fx= (byte s (fx- n 1)) 45)) (fx- n 1) n) n)
+        (let ((c2 (if (fx< (fx+ q 2) n) (byte s (fx+ q 2)) -1)))
+          (cond
+            ((fx= c2 62) (values (tk comment) p q (fx+ q 3)))
+            ((fx= c2 -1) (values (tk comment) p q n))
+            ((fx= c2 45) (comment-scan s p (fx+ q 1) n))
+            ((fx= c2 33)
+             (cond ((fx>= (fx+ q 3) n) (values (tk comment) p q n))
+                   ((fx= (byte s (fx+ q 3)) 62) (values (tk comment) p q (fx+ q 4)))
+                   (t (comment-scan s p (fx+ q 2) n))))
+            (t (comment-scan s p (fx+ q 2) n)))))))
+
+  ;; Dispatches `<!` markup declarations: comments, DOCTYPE, CDATA (only when cdata? holds) or a bogus comment.
+  (def- markup-decl ((s str) (pos i64) (n i64) (cdata? bool)) -> (values i64 i64 i64 i64)
+    (cond
+      ((string-eq-at s (fx+ pos 2) "--") (comment-data s (fx+ pos 4) n))
+      ((tok-ci-at? s (fx+ pos 2) n "doctype") (values (tk doctype) (fx+ pos 9) (fx+ pos 9) (fx+ pos 9)))
+      ((and cdata? (string-eq-at s (fx+ pos 2) "[CDATA["))
+       (let ((q (string-find s "]]>" (fx+ pos 9))))
+         (if (fx< q 0) (values (tk cdata) (fx+ pos 9) n n) (values (tk cdata) (fx+ pos 9) q (fx+ q 3)))))
+      (t (bogus s (fx+ pos 2) n))))
+
+  ;; Classifies the markup at a `<` (s[pos] = 60) in the data state, returning (values kind a b next): start and end
+  ;; tags give the name range [a, b) with next = b, comments and CDATA their raw data range, text a literal range,
+  ;; and `</>` is ignored. Name rewriting needs are recomputed by tok-name-string.
+  (def tok-lt ((s str) (pos i64) (n i64) (cdata? bool)) -> (values i64 i64 i64 i64)
+    (let ((p1 (fx+ pos 1)))
+      (if (fx>= p1 n) (values (tk text) pos p1 p1)
+        (let ((c (byte s p1)))
+          (cond
+            ((fx= (fxand (byte (class-lut) c) 32) 32)
+             (bind (e _) (name-end s p1 n nil) (values (tk start) p1 e e)))
+            ((fx= c 47)
+             (let ((p2 (fx+ pos 2)))
+               (cond
+                 ((fx>= p2 n) (values (tk text) pos p2 p2))
+                 ((fx= (fxand (byte (class-lut) (byte s p2)) 32) 32)
+                  (bind (e _) (name-end s p2 n nil) (values (tk end) p2 e e)))
+                 ((fx= (byte s p2) 62) (values (tk ignore) pos pos (fx+ pos 3)))
+                 (t (bogus s p2 n)))))
+            ((fx= c 33) (markup-decl s pos n cdata?))
+            ((fx= c 63) (bogus s p1 n))
+            (t (values (tk text) pos p1 p1)))))))
+
+  ;; Skips tokenizer whitespace from i.
+  (def- skip-ws ((s str) (i i64) (n i64)) -> i64
+    (if (and (fx< i n) (fx= (fxand (byte (class-lut) (byte s i)) 1) 1)) (skip-ws s (fx+ i 1) n) i))
+
+  ;; Scans an attribute name from i up to whitespace, `/`, `>` or `=`, returning (values end needs-rewrite?).
+  (def- attr-name-end ((s str) (i i64) (n i64) (fix bool)) -> (values i64 bool)
+    (if (fx>= i n) (values i fix)
+      (let ((c (byte (class-lut) (byte s i))))
+        (if (fx= (fxand c 4) 4) (values i fix) (attr-name-end s (fx+ i 1) n (or fix (fx= (fxand c 16) 16)))))))
+
+  ;; Scans an unquoted attribute value from i to whitespace, `>` or n.
+  (def- unquoted-end ((s str) (i i64) (n i64)) -> i64
+    (if (or (fx>= i n) (fx= (fxand (byte (class-lut) (byte s i)) 8) 8)) i (unquoted-end s (fx+ i 1) n)))
+
+  ;; Scans the value after `=` at eq, returning (values kind va vb next) where kind is (tk attr) or (tk eof).
+  (def- attr-value ((s str) (eq i64) (n i64)) -> (values i64 i64 i64 i64)
+    (let ((v (skip-ws s (fx+ eq 1) n)))
+      (if (fx>= v n) (values (tk eof) 0 0 n)
+        (let ((q (byte s v)))
+          (cond
+            ((or (fx= q 34) (fx= q 39))
+             (let ((close (bytes-find-byte s (fx+ v 1) q)))
+               (if (fx< close 0) (values (tk eof) 0 0 n) (values (tk attr) (fx+ v 1) close (fx+ close 1)))))
+            ((fx= q 62) (values (tk attr) v v v))
+            (t (let ((e (unquoted-end s v n)))
+                 (if (fx>= e n) (values (tk eof) 0 0 n) (values (tk attr) v e e)))))))))
+
+  ;; Scans the next attribute or tag end from i (13.2.5.32-42), returning (values kind na nb va vb fix next): kind
+  ;; (tk attr) yields name [na, nb) (fix when it needs lowercasing or NUL repair) and raw value [va, vb); (tk gt) and
+  ;; (tk sclose) end the tag before next; (tk eof) means the tag runs into EOF and is dropped.
+  (def tok-attr ((s str) (i i64) (n i64)) -> (values i64 i64 i64 i64 i64 bool i64)
+    (let ((j (skip-ws s i n)))
+      (if (fx>= j n) (values (tk eof) 0 0 0 0 nil n)
+        (let ((c (byte s j)))
+          (cond
+            ((fx= c 62) (values (tk gt) 0 0 0 0 nil (fx+ j 1)))
+            ((fx= c 47)
+             (cond ((fx>= (fx+ j 1) n) (values (tk eof) 0 0 0 0 nil n))
+                   ((fx= (byte s (fx+ j 1)) 62) (values (tk sclose) 0 0 0 0 nil (fx+ j 2)))
+                   (t (tok-attr s (fx+ j 1) n))))
+            (t (bind (k fix) (attr-name-end s (if (fx= c 61) (fx+ j 1) j) n nil)
+                 (let ((m (skip-ws s k n)))
+                   (cond
+                     ((fx>= m n) (values (tk eof) 0 0 0 0 nil n))
+                     ((fx= (byte s m) 61)
+                      (bind (kind va vb nx) (attr-value s m n)
+                        (if (fx= kind (tk eof)) (values (tk eof) 0 0 0 0 nil n)
+                          (values (tk attr) j k va vb fix nx))))
+                     (t (values (tk attr) j k m m fix m)))))))))))
+
+  ;; Returns the attribute or tag name s[a..b) lowercased with NUL replaced by U+FFFD.
+  (def tok-name-string ((s str) (a i64) (b i64)) -> str
+    (strbuf-to-str (lower-loop s a b (strbuf-new (fx+ (fx- b a) 4)))))
+
+  ;; Copies a name range byte by byte, folding ASCII upper case and repairing NUL.
+  (def- lower-loop ((s str) (i i64) (b i64) (sb !strbuf)) -> !strbuf
+    (if (fx>= i b) sb
+      (let ((c (byte s i)))
+        (cond ((fx= c 0) (lower-loop s (fx+ i 1) b (ent/html-push-utf8 sb 65533)))
+              ((and (fx>= c 65) (fx<= c 90)) (lower-loop s (fx+ i 1) b (strbuf-push-byte! sb (fx+ c 32))))
+              (t (lower-loop s (fx+ i 1) b (strbuf-push-byte! sb c)))))))
+
+  ;; Returns s[a..b) with every NUL replaced by U+FFFD (RAWTEXT, script data, comments and CDATA in foreign content).
+  (def tok-fix-nul ((s str) (a i64) (b i64)) -> str
+    (strbuf-to-str (nul-loop s a b (strbuf-new (fx+ (fx- b a) 8)))))
+
+  ;; Copies runs between NUL bytes, pushing U+FFFD for each NUL. The search stays inside [i, b), so a call costs
+  ;; O(b - a) even when no NUL follows in the rest of the input (one DOCTYPE identifier per call).
+  (def- nul-loop ((s str) (i i64) (b i64) (sb !strbuf)) -> !strbuf
+    (if (fx>= i b) sb
+      (let* ((k (bytes-find-byte-in s i b 0))
+             (j (if (fx< k 0) b k))
+             ((sb1 !strbuf) (strbuf-push-slice! sb s i j)))
+        (if (fx>= j b) sb1 (nul-loop s (fx+ j 1) b (ent/html-push-utf8 sb1 65533))))))
+
+  ;; True when the byte at i ends an appropriate end tag name (whitespace, `/` or `>`).
+  (def- tag-delim? ((s str) (i i64) (n i64)) -> bool
+    (and (fx< i n) (fx= (fxand (byte (class-lut) (byte s i)) 2) 2)))
+
+  ;; Finds the appropriate end tag `</name` (ASCII case-insensitive, then whitespace, `/` or `>`) that closes RCDATA
+  ;; or RAWTEXT text starting at i, returning (values text-end attrs-start); attrs-start is -1 when text runs to EOF.
+  (def tok-raw-end ((s str) (i i64) (n i64) (name str)) -> (values i64 i64)
+    (let ((k (if (fx< i n) (string-find s "</" i) -1)))
+      (cond
+        ((fx< k 0) (values n -1))
+        ((and (tok-ci-at? s (fx+ k 2) n name) (tag-delim? s (fx+ (fx+ k 2) (len name)) n))
+         (values k (fx+ (fx+ k 2) (len name))))
+        (t (tok-raw-end s (fx+ k 2) n name)))))
+
+  ;; True when `script` followed by whitespace, `/` or `>` starts at i.
+  (def- script-word? ((s str) (i i64) (n i64)) -> bool
+    (and (tok-ci-at? s i n "script") (tag-delim? s (fx+ i 6) n)))
+
+  ;; Measures the ASCII letter run at i.
+  (def- alpha-end ((s str) (i i64) (n i64)) -> i64
+    (if (and (fx< i n) (fx= (fxand (byte (class-lut) (byte s i)) 32) 32)) (alpha-end s (fx+ i 1) n) i))
+
+  ;; Runs the script-data escape automaton (13.2.5.15-31) from i in state st (0 data, 1 escaped, 2 escaped dash,
+  ;; 3 escaped dash dash, 4 double escaped, 5 double escaped dash, 6 double escaped dash dash), returning
+  ;; (values text-end attrs-start) for the closing `</script`, or (values n -1) at EOF.
+  (def- script-scan ((s str) (i i64) (n i64) (st i64)) -> (values i64 i64)
+    (if (fx>= i n) (values n -1)
+      (let ((c (byte s i)))
+        (cond
+          ((fx= st 0)
+           (let ((k (bytes-find-byte s i 60)))
+             (cond ((fx< k 0) (values n -1))
+                   ((and (fx< (fx+ k 1) n) (fx= (byte s (fx+ k 1)) 47) (script-word? s (fx+ k 2) n)) (values k (fx+ k 8)))
+                   ((string-eq-at s (fx+ k 1) "!--") (script-scan s (fx+ k 4) n 3))
+                   (t (script-scan s (fx+ k 1) n 0)))))
+          ((fx< st 4) (script-escaped s i n st c))
+          (t (script-double s i n st c))))))
+
+  ;; Handles one byte in the escaped states 1-3.
+  (def- script-escaped ((s str) (i i64) (n i64) (st i64) (c i64)) -> (values i64 i64)
+    (cond
+      ((fx= c 45) (script-scan s (fx+ i 1) n (if (fx= st 1) 2 3)))
+      ((fx= c 62) (script-scan s (fx+ i 1) n (if (fx= st 3) 0 1)))
+      ((fx= c 60)
+       (cond
+         ((and (fx< (fx+ i 1) n) (fx= (byte s (fx+ i 1)) 47) (script-word? s (fx+ i 2) n)) (values i (fx+ i 8)))
+         ((script-word? s (fx+ i 1) n) (script-scan s (fx+ i 8) n 4))
+         (t (script-scan s (alpha-end s (fx+ i 1) n) n 1))))
+      (t (script-scan s (fx+ i 1) n 1))))
+
+  ;; Handles one byte in the double-escaped states 4-6.
+  (def- script-double ((s str) (i i64) (n i64) (st i64) (c i64)) -> (values i64 i64)
+    (cond
+      ((fx= c 45) (script-scan s (fx+ i 1) n (if (fx= st 4) 5 6)))
+      ((fx= c 62) (script-scan s (fx+ i 1) n (if (fx= st 6) 0 4)))
+      ((fx= c 60)
+       (if (and (fx< (fx+ i 1) n) (fx= (byte s (fx+ i 1)) 47))
+         (if (script-word? s (fx+ i 2) n) (script-scan s (fx+ i 9) n 1) (script-scan s (alpha-end s (fx+ i 2) n) n 4))
+         (script-scan s (fx+ i 1) n 4)))
+      (t (script-scan s (fx+ i 1) n 4))))
+
+  ;; Finds the `</script` closing script data that starts at i, returning (values text-end attrs-start).
+  (def tok-script-end ((s str) (i i64) (n i64)) -> (values i64 i64)
+    (script-scan s i n 0))
+
+  ;; Holds a DOCTYPE token: lowercased name, public and system identifiers (nil when missing) and the next offset.
+  (struct DocTok (name (? str)) (public (? str)) (system (? str)) (force-quirks bool) (next i64))
+
+  ;; Builds a DOCTYPE token, dropping identifiers through the bogus-DOCTYPE skip to the next `>`.
+  (def- doc-bogus ((s str) (i i64) (n i64) (name (? str)) (pub (? str)) (sys (? str)) (fq bool)) -> DocTok
+    (bind (_ nx) (gt-end s i n) (make-doctok name pub sys fq nx)))
+
+  ;; Reads a quoted identifier opened at q, returning (values text end-offset abrupt?) where abrupt means a `>` or EOF
+  ;; cut it short (13.2.5.58-59 and 13.2.5.64-65: `>` ends the token with force-quirks). The closing quote is only
+  ;; searched for before that `>`, so no scan runs past the token.
+  (def- doc-quoted ((s str) (q i64) (n i64)) -> (values str i64 bool)
+    (let* ((qc (byte s q))
+           (gt (bytes-find-byte s (fx+ q 1) 62))
+           (lim (if (fx< gt 0) n gt))
+           (close (bytes-find-byte-in s (fx+ q 1) lim qc)))
+      (if (fx>= close 0)
+        (values (tok-fix-nul s (fx+ q 1) close) (fx+ close 1) nil)
+        (values (tok-fix-nul s (fx+ q 1) lim) (if (fx< gt 0) n (fx+ gt 1)) t))))
+
+  ;; Parses what follows a system identifier.
+  (def- doc-after-system ((s str) (i i64) (n i64) (name (? str)) (pub (? str)) (sys str)) -> DocTok
+    (let ((j (skip-ws s i n)))
+      (cond ((fx>= j n) (make-doctok name pub sys t n))
+            ((fx= (byte s j) 62) (make-doctok name pub sys nil (fx+ j 1)))
+            (t (doc-bogus s j n name pub sys nil)))))
+
+  ;; Parses a system identifier expected at i (after the keyword or the public identifier).
+  (def- doc-system ((s str) (i i64) (n i64) (name (? str)) (pub (? str))) -> DocTok
+    (let ((j (skip-ws s i n)))
+      (cond ((fx>= j n) (make-doctok name pub nil t n))
+            ((or (fx= (byte s j) 34) (fx= (byte s j) 39))
+             (bind (sys e abrupt) (doc-quoted s j n)
+               (if abrupt (make-doctok name pub sys t e) (doc-after-system s e n name pub sys))))
+            ((fx= (byte s j) 62) (make-doctok name pub nil t (fx+ j 1)))
+            (t (doc-bogus s j n name pub nil t)))))
+
+  ;; Parses what follows a public identifier: `>`, an optional system identifier or garbage.
+  (def- doc-after-public ((s str) (i i64) (n i64) (name (? str)) (pub str)) -> DocTok
+    (let ((j (skip-ws s i n)))
+      (cond ((fx>= j n) (make-doctok name pub nil t n))
+            ((fx= (byte s j) 62) (make-doctok name pub nil nil (fx+ j 1)))
+            ((or (fx= (byte s j) 34) (fx= (byte s j) 39)) (doc-system s j n name pub))
+            (t (doc-bogus s j n name pub nil t)))))
+
+  ;; Parses a public identifier expected at i.
+  (def- doc-public ((s str) (i i64) (n i64) (name (? str))) -> DocTok
+    (let ((j (skip-ws s i n)))
+      (cond ((fx>= j n) (make-doctok name nil nil t n))
+            ((or (fx= (byte s j) 34) (fx= (byte s j) 39))
+             (bind (pub e abrupt) (doc-quoted s j n)
+               (if abrupt (make-doctok name pub nil t e) (doc-after-public s e n name pub))))
+            ((fx= (byte s j) 62) (make-doctok name nil nil t (fx+ j 1)))
+            (t (doc-bogus s j n name nil nil t)))))
+
+  ;; Parses what follows the DOCTYPE name: `>`, PUBLIC, SYSTEM or garbage that forces quirks mode.
+  (def- doc-after-name ((s str) (i i64) (n i64) (name str)) -> DocTok
+    (let ((j (skip-ws s i n)))
+      (cond ((fx>= j n) (make-doctok name nil nil t n))
+            ((fx= (byte s j) 62) (make-doctok name nil nil nil (fx+ j 1)))
+            ((tok-ci-at? s j n "public") (doc-public s (fx+ j 6) n name))
+            ((tok-ci-at? s j n "system") (doc-system s (fx+ j 6) n name nil))
+            (t (doc-bogus s j n name nil nil t)))))
+
+  ;; Scans a DOCTYPE name up to whitespace, `>` or n.
+  (def- doc-name-end ((s str) (i i64) (n i64)) -> i64
+    (if (or (fx>= i n) (fx= (byte s i) 62) (tok-ws? (byte s i))) i (doc-name-end s (fx+ i 1) n)))
+
+  ;; Parses a DOCTYPE token after `<!DOCTYPE` (13.2.5.53-68).
+  (def tok-doctype ((s str) (i i64) (n i64)) -> DocTok
+    (let ((j (skip-ws s i n)))
+      (cond ((fx>= j n) (make-doctok nil nil nil t n))
+            ((fx= (byte s j) 62) (make-doctok nil nil nil t (fx+ j 1)))
+            (t (let ((e (doc-name-end s j n)))
+                 (if (fx>= e n) (make-doctok (tok-name-string s j e) nil nil t n)
+                   (doc-after-name s e n (tok-name-string s j e))))))))
+
+  ;; Public identifier prefixes that put a document in quirks mode (13.2.6.4.1).
+  (def- quirk-prefixes () -> (list str)
+    '("+//silmaril//dtd html pro v0r11 19970101//" "-//as//dtd html 3.0 aswedit + extensions//"
+      "-//advasoft ltd//dtd html 3.0 aswedit + extensions//" "-//ietf//dtd html 2.0 level 1//"
+      "-//ietf//dtd html 2.0 level 2//" "-//ietf//dtd html 2.0 strict level 1//" "-//ietf//dtd html 2.0 strict level 2//"
+      "-//ietf//dtd html 2.0 strict//" "-//ietf//dtd html 2.0//" "-//ietf//dtd html 2.1e//" "-//ietf//dtd html 3.0//"
+      "-//ietf//dtd html 3.2 final//" "-//ietf//dtd html 3.2//" "-//ietf//dtd html 3//" "-//ietf//dtd html level 0//"
+      "-//ietf//dtd html level 1//" "-//ietf//dtd html level 2//" "-//ietf//dtd html level 3//"
+      "-//ietf//dtd html strict level 0//" "-//ietf//dtd html strict level 1//" "-//ietf//dtd html strict level 2//"
+      "-//ietf//dtd html strict level 3//" "-//ietf//dtd html strict//" "-//ietf//dtd html//"
+      "-//metrius//dtd metrius presentational//" "-//microsoft//dtd internet explorer 2.0 html strict//"
+      "-//microsoft//dtd internet explorer 2.0 html//" "-//microsoft//dtd internet explorer 2.0 tables//"
+      "-//microsoft//dtd internet explorer 3.0 html strict//" "-//microsoft//dtd internet explorer 3.0 html//"
+      "-//microsoft//dtd internet explorer 3.0 tables//" "-//netscape comm. corp.//dtd html//"
+      "-//netscape comm. corp.//dtd strict html//" "-//o'reilly and associates//dtd html 2.0//"
+      "-//o'reilly and associates//dtd html extended 1.0//" "-//o'reilly and associates//dtd html extended relaxed 1.0//"
+      "-//sq//dtd html 2.0 hotmetal + extensions//"
+      "-//softquad software//dtd hotmetal pro 6.0::19990601::extensions to html 4.0//"
+      "-//softquad//dtd hotmetal pro 4.0::19970916::extensions to html 4.0//" "-//spyglass//dtd html 2.0 extended//"
+      "-//sun microsystems corp.//dtd hotjava html//" "-//sun microsystems corp.//dtd hotjava strict html//"
+      "-//w3c//dtd html 3 1995-03-24//" "-//w3c//dtd html 3.2 draft//" "-//w3c//dtd html 3.2 final//"
+      "-//w3c//dtd html 3.2//" "-//w3c//dtd html 3.2s draft//" "-//w3c//dtd html 4.0 frameset//"
+      "-//w3c//dtd html 4.0 transitional//" "-//w3c//dtd html experimental 19960712//"
+      "-//w3c//dtd html experimental 970421//" "-//w3c//dtd w3 html//" "-//w3o//dtd w3 html 3.0//"
+      "-//webtechs//dtd mozilla html 2.0//" "-//webtechs//dtd mozilla html//"))
+
+  ;; True when lowercase s starts with any prefix in ps.
+  (def- any-prefix? ((s str) (ps (list str))) -> bool
+    (and (not (null ps)) (or (string-eq-at s 0 (car ps)) (any-prefix? s (cdr ps)))))
+
+  ;; Lowercases an optional identifier for comparison; nil stays nil.
+  (def- lower-opt ((x (? str))) -> (? str)
+    (if (null x) nil (bytes-ascii-downcase x)))
+
+  ;; Determines the document mode of a DOCTYPE token: 0 no-quirks, 1 quirks, 2 limited-quirks (13.2.6.4.1).
+  (def tok-doctype-quirks ((d DocTok)) -> i64
+    (let ((name (doctok-name d)) (pub (lower-opt (doctok-public d))) (sys (lower-opt (doctok-system d))))
+      (cond
+        ((or (doctok-force-quirks d) (null name) (not (equal name "html"))) 1)
+        ((and pub (or (equal pub "-//w3o//dtd w3 html strict 3.0//en//") (equal pub "-/w3c/dtd html 4.0 transitional/en")
+                      (equal pub "html") (any-prefix? pub (quirk-prefixes))))
+         1)
+        ((and sys (equal sys "http://www.ibm.com/data/dtd/v11/ibmxhtml1-transitional.dtd")) 1)
+        ((and pub (null sys) (or (string-eq-at pub 0 "-//w3c//dtd html 4.01 frameset//")
+                                 (string-eq-at pub 0 "-//w3c//dtd html 4.01 transitional//")))
+         1)
+        ((and pub (or (string-eq-at pub 0 "-//w3c//dtd xhtml 1.0 frameset//")
+                      (string-eq-at pub 0 "-//w3c//dtd xhtml 1.0 transitional//")))
+         2)
+        ((and pub sys (or (string-eq-at pub 0 "-//w3c//dtd html 4.01 frameset//")
+                          (string-eq-at pub 0 "-//w3c//dtd html 4.01 transitional//")))
+         2)
+        (t 0)))))

@@ -1,0 +1,23 @@
+;; regress: modes=o1,o2,gc64k
+;; Exercises per-form vec/f64 normalization, typed let-annotation stripping, and -O2 BCE/fixparam/rw fast paths.
+(def- sum-vec ((v vec) (i i64) (n i64) (acc i64)) -> i64
+  (if (fx< i n)
+    (sum-vec v (fx+ i 1) n (fx+ acc (vec-ref v i)))
+    acc))
+
+;; Tail-recursive arithmetic loop exercising -O2 fixparam and atomic-arg call rewriting.
+(def- count-tri ((i i64) (n i64) (acc i64)) -> i64
+  (if (fx< i n)
+    (count-tri (fx+ i 1) n (fx+ acc i))
+    acc))
+
+;; Uses typed `let` binding annotations to verify `" ?let_ann_fns"` selective stripping and f64/vec literal normalization.
+(def let-ann-and-lit () -> i64
+  (let (((x i64) 7)
+        (v #(10 20 30))
+        (f 1.5))
+    (fx+ x (fx+ (sum-vec v 0 (vec-len v) 0) (if (f64> f 1.0) 1 0)))))
+
+;; Entry returning results across -O1, -O2, and GC64K.
+(def main () -> (list i64)
+  (list (let-ann-and-lit) (count-tri 0 6 0)))

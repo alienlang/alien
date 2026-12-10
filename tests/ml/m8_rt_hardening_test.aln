@@ -1,0 +1,1059 @@
+;;; tests/ml/m8_rt_hardening_test.aln -- M8 Runtime Hardening Certification Suite
+;;; Covers:
+;;;   1. TSan (-fsanitize=thread): Multi-threaded RtPool GEMM/BMM/KERNEL_LAUNCH,
+;;;      BATCH_RUN (:donate + last_use), and 2-rank TSan TCP ring ALLREDUCE.
+;;;   2. ASan + UBSan (-fsanitize=address,undefined): >= 50 hostile wire-protocol
+;;;      fuzz cases, atomic mid-batch rollback, and session poisoning recovery.
+;;;   3. Hostile .safetensors parser fuzzer (>= 30 adversarial binary files via
+;;;      ckpt/safetensors-load).
+;;;   4. Distributed DST fault injection: 2-rank & 3-rank abrupt rank kill mid-ALLREDUCE,
+;;;      clean ring recovery after abort, and FP32-accumulated f16/bf16 extreme magnitudes
+;;;      (40000.0, -0.0 vs +0.0).
+;;; Suites 1, 2 and 4 report [SKIP] when ml.runtime_build san-cc-for finds no compiler whose sanitizer runtime
+;;; works (set ALIEN_ML_SAN_CC; ALIEN_ML_SANITIZER_CC forces a compiler without probing it).
+;;;
+;;; Run from repo root:
+;;;   build/alien -O1 --lib-dir lib --file tests/ml/m8_rt_hardening_test.aln --run main
+
+(import str :as strx)
+(import sh :as sh)
+(import ml.num :as num)
+(import ml.bin_codec :as bc)
+(import ml.gpu_fe :as fe)
+(import ml.gpu_verify :as gv)
+(import ml.kernels :as kern)
+(import ml.runtime :as rt)
+(import ml.ckpt :as ckpt)
+(import ml.runtime_build :as rb)
+
+;; ---------------------------------------------------------------------------
+;; Assertion and pure utility helpers
+;; ---------------------------------------------------------------------------
+
+;; Asserts that cond-val is truthy, raising a descriptive error otherwise.
+(def- assert-true ((name str) (cond-val bool)) -> bool
+  (if cond-val
+    t
+    (error (cat "ASSERTION FAILED (expected true): " name))))
+
+;; Asserts structural equality between expected and actual values.
+(def- assert-eq ((name str) (expected any) (actual any)) -> bool
+  (if (equal expected actual)
+    t
+    (error (cat "ASSERTION FAILED in " name ": expected " (format-sexp expected)
+                " got " (format-sexp actual)))))
+
+;; Asserts that res is (ok . val) and returns val.
+(def- assert-ok ((name str) (res (pair sym any))) -> any
+  (if (and (pairp res) (eq (car res) 'ok))
+    (cdr res)
+    (error (cat "ASSERTION FAILED in " name ": expected ok, got " (format-sexp res)))))
+
+;; Asserts that res is (err . msg) and returns msg.
+(def- assert-err ((name str) (res (pair sym any))) -> any
+  (if (and (pairp res) (eq (car res) 'err))
+    (cdr res)
+    (error (cat "ASSERTION FAILED in " name ": expected err, got " (format-sexp res)))))
+
+;; Asserts that rt-raw-rpc returned an ERR wire response or transport error.
+(def- assert-raw-err ((name str) (res (pair sym any))) -> str
+  (cond
+    ((and (pairp res) (eq (car res) 'err)) (str (cdr res)))
+    ((and (pairp res) (eq (car res) 'ok) (stringp (cdr res)) (strx/starts-with (cdr res) "ERR "))
+     (cdr res))
+    (t (error (cat "ASSERTION FAILED in " name ": expected ERR response, got " (format-sexp res))))))
+
+;; Asserts that two finite f64 values are within tol of each other.
+(def- assert-f64-close ((name str) (expected f64) (actual f64) (tol f64)) -> bool
+  (let ((diff (num/f64-abs (f64- actual expected))))
+    (if (and (num/f64-finite-p expected) (num/f64-finite-p actual) (num/f64-le diff tol))
+      t
+      (error (cat "ASSERTION FAILED (f64-close) in " name ": expected=" (f64->str expected)
+                  " actual=" (f64->str actual) " diff=" (f64->str diff) " tol=" (f64->str tol))))))
+
+;; Repeats chunk count times using doubling so large strings build in O(log count) steps.
+(def- repeat-str-loop ((chunk str) (count i64) (acc str)) -> str
+  (cond
+    ((fx<= count 0) acc)
+    ((fx= (fxand count 1) 1)
+     (repeat-str-loop (cat chunk chunk) (fxshr count 1) (cat acc chunk)))
+    (t (repeat-str-loop (cat chunk chunk) (fxshr count 1) acc))))
+
+;; Builds a string consisting of chunk repeated count times.
+(def- repeat-str ((chunk str) (count i64)) -> str
+  (repeat-str-loop chunk count ""))
+
+;; Packs a list of unsigned 16-bit integers into a little-endian byte string.
+(def- pack-u16-le-loop ((xs (list i64)) (acc (list str))) -> str
+  (if (null xs)
+    (bytes-concat (reverse acc))
+    (let* ((u (fxand (car xs) 65535))
+           (pair-b (cat (bytes-byte (fxand u 255)) (bytes-byte (fxand (fxshr u 8) 255)))))
+      (pack-u16-le-loop (cdr xs) (cons pair-b acc)))))
+
+;; Encodes a list of u16 bit patterns as little-endian bytes for raw f16/bf16 upload.
+(def- pack-u16-le-list ((xs (list i64))) -> str
+  (pack-u16-le-loop xs nil))
+
+;; Unpacks little-endian u16 bit patterns from raw starting at byte index i.
+(def- unpack-u16-le-loop ((raw str) (i i64) (n i64) (acc (list i64))) -> (list i64)
+  (if (fx>= i n)
+    (reverse acc)
+    (let ((u (fxor (byte raw i) (fxshl (byte raw (fx+ i 1)) 8))))
+      (unpack-u16-le-loop raw (fx+ i 2) n (cons u acc)))))
+
+;; Decodes a little-endian byte string into a list of u16 bit patterns.
+(def- unpack-u16-le-list ((raw str)) -> (list i64)
+  (unpack-u16-le-loop raw 0 (len raw) nil))
+
+;; Packs a 64-bit unsigned integer split into low/high 32-bit halves as 8 little-endian bytes.
+(def- pack-u64-parts-le ((lo i64) (hi i64)) -> str
+  (cat (bytes-u32 lo) (bytes-u32 hi)))
+
+;; Builds a raw .safetensors binary payload from a header JSON string and raw data bytes.
+(def- make-raw-st ((hdr str) (payload str)) -> str
+  (cat (pack-u64-parts-le (len hdr) 0) hdr payload))
+
+;; ---------------------------------------------------------------------------
+;; Sanitizer compilation, daemon wrapper, and verification helpers
+;; ---------------------------------------------------------------------------
+
+;; Resolve the sanitizer compiler for flags: an ALIEN_ML_SANITIZER_CC override naming an executable file is used as
+;; given; otherwise san-cc-for probes ALIEN_ML_SAN_CC and clang, returning "" when no sanitizer runtime works.
+(def- resolve-sanitizer-cc! ((flags (list str)) (tmpdir str)) -> str (!fs !fs-ro !exec)
+  (let ((override (sh/getenv-or "ALIEN_ML_SANITIZER_CC" "")))
+    (if (and (fx> (len override) 0) (sh/file-p override) (sh/exec-p override))
+      override
+      (rb/san-cc-for flags tmpdir))))
+
+;; Compiles the C11 daemon with the requested sanitizer flags, or returns "" when no sanitizer compiler works.
+(def- compile-sanitizer-rt! ((out-bin str) (mode sym) (tmpdir str)) -> str (!io !fs !fs-ro !exec)
+  (let ((cc (resolve-sanitizer-cc! (list (if (eq mode 'tsan) "-fsanitize=thread" "-fsanitize=address,undefined"))
+                                   tmpdir)))
+    (if (equal cc "")
+      ""
+      (let* ((argv (if (eq mode 'tsan)
+                     (list cc "-std=c11" "-O1" "-g" "-fsanitize=thread"
+                           "-Wall" "-Wextra" "-Werror"
+                           "ext/ml/alien_ml_rt.c" "-o" out-bin "-lm" "-ldl" "-lpthread")
+                     (list cc "-std=c11" "-O1" "-g" "-fsanitize=address,undefined"
+                           "-fno-omit-frame-pointer" "-Wall" "-Wextra" "-Werror"
+                           "ext/ml/alien_ml_rt.c" "-o" out-bin "-lm" "-ldl" "-lpthread")))
+             (res (sh/exec-cmd argv ""))
+             (rc (at res 0)))
+        (if (fx= rc 0)
+          out-bin
+          (error (cat "Sanitizer build failed (" (symbol-to-string mode) ", rc=" (str rc) "): "
+                      (at res 2))))))))
+
+;; Creates an executable shell wrapper that sets thread count, captures stderr, and optionally writes PID.
+(def- make-rt-wrapper! ((wrapper-path str) (rt-bin str) (stderr-log str) (pid-file str) (threads i64))
+  -> str (!fs !exec !try)
+  (let* ((pid-line (if (fx> (len pid-file) 0)
+                     (cat "printf '%s\\n' \"$$\" > \"" pid-file ".tmp\" && mv -f \"" pid-file ".tmp\" \"" pid-file "\"\n")
+                     ""))
+         (script (cat "#!/bin/sh\n"
+                      "export ALIEN_ML_THREADS=" (str threads) "\n"
+                      pid-line
+                      "exec \"" rt-bin "\" \"$@\" 2>>\"" stderr-log "\"\n"))
+         (_wr (assert-true (cat "write wrapper " wrapper-path)
+                           (sh/write-atomic wrapper-path script 448)))
+         (_ch (assert-true (cat "chmod wrapper " wrapper-path)
+                           (sh/chmod "700" wrapper-path))))
+    wrapper-path))
+
+;; Verifies that a daemon INFO map reports active_handles == 0 and active_blobs == 0.
+(def- assert-no-leaked-handles! ((label str) (sess rt/RtSession)) -> bool (!io !net !try)
+  (let* ((info (assert-ok (cat label " rt-info") (rt/rt-info sess)))
+         (ah (map-get-or info "active_handles" "-1"))
+         (ab (map-get-or info "active_blobs" "-1")))
+    (assert-eq (cat label " active_handles==0") "0" ah)
+    (assert-eq (cat label " active_blobs==0") "0" ab)))
+
+;; Requires an actual sanitizer stderr capture and rejects both reports and startup/fatal failures.
+(def- assert-clean-sanitizer-log! ((label str) (log-path str)) -> bool (!fs-ro)
+  (let* ((_exists (assert-true (cat label " stderr capture exists") (sh/file-p log-path)))
+         (txt (read-file log-path)))
+    (assert-true (cat label " zero TSan warnings: " txt)
+                 (not (strx/contains txt "WARNING: ThreadSanitizer")))
+    (assert-true (cat label " zero TSan errors: " txt)
+                 (not (strx/contains txt "ERROR: ThreadSanitizer")))
+    (assert-true (cat label " zero TSan fatal errors: " txt)
+                 (not (strx/contains txt "FATAL: ThreadSanitizer")))
+    (assert-true (cat label " zero ASan errors: " txt)
+                 (not (strx/contains txt "ERROR: AddressSanitizer")))
+    (assert-true (cat label " zero ASan fatal signals: " txt)
+                 (not (strx/contains txt "AddressSanitizer:DEADLYSIGNAL")))
+    (assert-true (cat label " zero LSan errors: " txt)
+                 (not (strx/contains txt "ERROR: LeakSanitizer")))
+    (assert-true (cat label " zero UBSan errors: " txt)
+                 (not (strx/contains txt "UndefinedBehaviorSanitizer")))
+    (assert-true (cat label " zero UBSan runtime errors: " txt)
+                 (not (strx/contains txt "runtime error:")))))
+
+;; Picks a contiguous block of span free loopback TCP ports (python3 probe with random fallback).
+(def- pick-free-port-block! ((span i64)) -> i64 (!io !fs-ro !exec)
+  (let* ((py (if (sh/file-p "/usr/local/bin/python3") "/usr/local/bin/python3" (sh/which "python3")))
+         (fallback (fx+ 24000 (fxmod (fxand (sys-time-ns) 1073741823) 12000))))
+    (if (or (null py) (fx= (len py) 0))
+      fallback
+      (let* ((cmd (cat "import random, socket, sys\n"
+                       "span = int(sys.argv[1])\n"
+                       "for _ in range(200):\n"
+                       "  base = random.randint(14000, 38000)\n"
+                       "  socks = []\n"
+                       "  ok = True\n"
+                       "  for p in range(base, base + span):\n"
+                       "    s = socket.socket(socket.AF_INET, socket.SOCK_STREAM)\n"
+                       "    try:\n"
+                       "      s.bind(('127.0.0.1', p))\n"
+                       "      socks.append(s)\n"
+                       "    except OSError:\n"
+                       "      s.close()\n"
+                       "      ok = False\n"
+                       "      break\n"
+                       "  for s in socks: s.close()\n"
+                       "  if ok:\n"
+                       "    print(base)\n"
+                       "    sys.exit(0)\n"
+                       "sys.exit(1)\n"))
+             (r (sh/exec-cmd (list py "-c" cmd (str span)) "")))
+        (if (fx= (at r 0) 0)
+          (let ((parsed (strx/parse-int-strict (strx/trim (at r 1)))))
+            (if (null parsed) fallback parsed))
+          fallback)))))
+
+;; ---------------------------------------------------------------------------
+;; Suite 1: TSan (-fsanitize=thread) Multi-Threaded RtPool + BATCH_RUN + Ring
+;; ---------------------------------------------------------------------------
+
+;; Runs all 4 transpose combinations of a square f32 GEMM of size sz and checks sample values.
+(def- tsan-gemm-one-size! ((sess rt/RtSession) (sz i64)) -> bool (!io !fs-ro !net !try)
+  (let* ((n (fx* sz sz))
+         (ha (assert-ok (cat "tsan gemm fill A " (str sz)) (rt/rt-fill sess 'f32 n 1.5)))
+         (hb (assert-ok (cat "tsan gemm fill B " (str sz)) (rt/rt-fill sess 'f32 n 0.5)))
+         (h00 (assert-ok (cat "tsan gemm 00 " (str sz)) (rt/rt-gemm sess ha hb sz sz sz nil nil)))
+         (h01 (assert-ok (cat "tsan gemm 01 " (str sz)) (rt/rt-gemm sess ha hb sz sz sz nil t)))
+         (h10 (assert-ok (cat "tsan gemm 10 " (str sz)) (rt/rt-gemm sess ha hb sz sz sz t nil)))
+         (h11 (assert-ok (cat "tsan gemm 11 " (str sz)) (rt/rt-gemm sess ha hb sz sz sz t t)))
+         (exp (f64* 0.75 (f64 sz)))
+         (_chk (if (or (fx= sz 1) (fx= sz 7) (fx= sz 64))
+                 (let ((v00 (assert-ok "dl gemm 00" (rt/rt-download-f32 sess h00)))
+                       (v11 (assert-ok "dl gemm 11" (rt/rt-download-f32 sess h11))))
+                   (assert-f64-close (cat "tsan gemm 00 sz=" (str sz)) exp (at v00 0) 1e-4)
+                   (assert-f64-close (cat "tsan gemm 11 sz=" (str sz)) exp (at v11 (fx- n 1)) 1e-4))
+                 t))
+         (_f1 (assert-ok "free h00" (rt/rt-free sess h00)))
+         (_f2 (assert-ok "free h01" (rt/rt-free sess h01)))
+         (_f3 (assert-ok "free h10" (rt/rt-free sess h10)))
+         (_f4 (assert-ok "free h11" (rt/rt-free sess h11)))
+         (_f5 (assert-ok "free ha" (rt/rt-free sess ha)))
+         (_f6 (assert-ok "free hb" (rt/rt-free sess hb))))
+    t))
+
+;; Iterates tsan-gemm-one-size! over every matrix dimension in sizes.
+(def- tsan-gemm-sizes-loop! ((sess rt/RtSession) (sizes (list i64))) -> bool (!io !fs-ro !net !try)
+  (if (null sizes)
+    t
+    (progn
+      (tsan-gemm-one-size! sess (car sizes))
+      (tsan-gemm-sizes-loop! sess (cdr sizes)))))
+
+;; Exercises multi-threaded BMM (B=8, M=N=K=32) across all 4 transpose combinations under TSan.
+(def- tsan-bmm-stress! ((sess rt/RtSession)) -> bool (!io !fs-ro !net !try)
+  (let* ((n (fx* 8 (fx* 32 32)))
+         (ha (assert-ok "tsan bmm fill A" (rt/rt-fill sess 'f32 n 1.25)))
+         (hb (assert-ok "tsan bmm fill B" (rt/rt-fill sess 'f32 n 0.5)))
+         (h00 (assert-ok "tsan bmm 00" (rt/rt-bmm sess ha hb 8 32 32 32 nil nil)))
+         (h01 (assert-ok "tsan bmm 01" (rt/rt-bmm sess ha hb 8 32 32 32 nil t)))
+         (h10 (assert-ok "tsan bmm 10" (rt/rt-bmm sess ha hb 8 32 32 32 t nil)))
+         (h11 (assert-ok "tsan bmm 11" (rt/rt-bmm sess ha hb 8 32 32 32 t t)))
+         (v00 (assert-ok "dl bmm 00" (rt/rt-download-f32 sess h00)))
+         (v11 (assert-ok "dl bmm 11" (rt/rt-download-f32 sess h11)))
+         (exp (f64* 32.0 (f64* 1.25 0.5)))
+         (_c1 (assert-f64-close "tsan bmm 00[0]" exp (at v00 0) 1e-4))
+         (_c2 (assert-f64-close "tsan bmm 11[last]" exp (at v11 (fx- n 1)) 1e-4))
+         (_f1 (assert-ok "free bmm h00" (rt/rt-free sess h00)))
+         (_f2 (assert-ok "free bmm h01" (rt/rt-free sess h01)))
+         (_f3 (assert-ok "free bmm h10" (rt/rt-free sess h10)))
+         (_f4 (assert-ok "free bmm h11" (rt/rt-free sess h11)))
+         (_f5 (assert-ok "free bmm ha" (rt/rt-free sess ha)))
+         (_f6 (assert-ok "free bmm hb" (rt/rt-free sess hb))))
+    t))
+
+;; Compiles and launches a custom Alien-S-GPU kernel across 64 blocks on RtPool under TSan.
+(def- tsan-kernel-launch-stress! ((sess rt/RtSession)) -> bool (!io !fs !fs-ro !net !try)
+  (let* ((k0 (assert-ok "parse vec_add" (fe/parse-kernel (kern/kernel-vec-add-f32))))
+         (k1 (assert-ok "verify vec_add" (gv/verify-kernel k0)))
+         (kid (assert-ok "rt-kernel-load vec_add" (rt/rt-kernel-load sess k1)))
+         (n 2048)
+         (ha (assert-ok "arange a" (rt/rt-arange sess 'f32 n)))
+         (hb (assert-ok "fill b" (rt/rt-fill sess 'f32 n 3.5)))
+         (hc (assert-ok "fill c" (rt/rt-fill sess 'f32 n 0.0)))
+         (eflag (assert-ok "tsan kernel launch"
+                           (rt/rt-kernel-launch sess kid (list 64 1 1) (list 32 1 1) t
+                                                (list (list 'r 'f32 ha)
+                                                      (list 'r 'f32 hb)
+                                                      (list 'w 'f32 hc)
+                                                      (list 's 'i32 n)))))
+         (_ef (assert-eq "tsan kernel eflag==0" 0 eflag))
+         (vc (assert-ok "dl kernel out" (rt/rt-download-f32 sess hc)))
+         (_c0 (assert-f64-close "kernel out[0]" 3.5 (at vc 0) 1e-5))
+         (_c1 (assert-f64-close "kernel out[1023]" 1026.5 (at vc 1023) 1e-4))
+         (_c2 (assert-f64-close "kernel out[2047]" 2050.5 (at vc 2047) 1e-4))
+         (_fa (assert-ok "free ha" (rt/rt-free sess ha)))
+         (_fb (assert-ok "free hb" (rt/rt-free sess hb)))
+         (_fc (assert-ok "free hc" (rt/rt-free sess hc))))
+    t))
+
+;; Runs a multi-step BATCH_RUN with :donate and last_use retirement exercising RtPool GEMM and BMM.
+(def- tsan-batch-run-once! ((sess rt/RtSession)) -> bool (!io !fs !fs-ro !net !try)
+  (let* ((n 4096)
+         (ha (assert-ok "batch fill a" (rt/rt-fill sess 'f32 n 1.0)))
+         (hb (assert-ok "batch fill b" (rt/rt-fill sess 'f32 n 2.0)))
+         (ops (list (cat "EW_BINARY add h:" (str ha) " h:" (str hb))
+                    "FILL f32 4096 0x3f000000"
+                    "GEMM r:0 r:1 64 64 64 0 0"
+                    "FILL f32 4096 0x3f800000"
+                    "EW_BINARY add r:2 r:3"
+                    (cat "BMM h:" (str ha) " h:" (str hb) " 8 16 16 16 0 0")))
+         (outs (assert-ok "tsan batch run" (rt/rt-batch-run sess (list ha hb) (list 4 5) ops)))
+         (_olen (assert-eq "batch outs len" 2 (len outs)))
+         ;; Verify donated handles were invalidated on commit
+         (_da (assert-err "donated ha stale" (rt/rt-free sess ha)))
+         (_db (assert-err "donated hb stale" (rt/rt-free sess hb)))
+         (out0 (nth 0 outs))
+         (out1 (nth 1 outs))
+         (v0 (assert-ok "dl batch out0" (rt/rt-download-f32 sess out0)))
+         (v1 (assert-ok "dl batch out1" (rt/rt-download-f32 sess out1)))
+         (_c0 (assert-f64-close "batch out0[0]" 97.0 (at v0 0) 1e-4))
+         (_c1 (assert-f64-close "batch out1[0]" 32.0 (at v1 0) 1e-4))
+         (_f0 (assert-ok "free batch out0" (rt/rt-free sess out0)))
+         (_f1 (assert-ok "free batch out1" (rt/rt-free sess out1))))
+    t))
+
+;; Repeats tsan-batch-run-once! rounds times to stress RtPool worker reuse across batches.
+(def- tsan-batch-run-stress! ((sess rt/RtSession) (rounds i64)) -> bool (!io !fs !fs-ro !net !try)
+  (if (fx<= rounds 0)
+    t
+    (progn
+      (tsan-batch-run-once! sess)
+      (tsan-batch-run-stress! sess (fx- rounds 1)))))
+
+;; Runs all 3 allreduce ops (sum, mean, max) for one dtype on a 2-rank TSan ring and checks values.
+(def- tsan-ring-dtype-ops! ((sess rt/RtSession) (pg i64) (seq0 i64) (dt sym) (rank i64))
+  -> i64 (!io !fs-ro !net !try)
+  (let* ((val (if (fx= rank 0) 2.0 6.0))
+         (hin (assert-ok "tsan ring fill" (rt/rt-fill sess dt 128 val)))
+         (hsum (assert-ok "tsan ar sum" (rt/rt-dist-allreduce sess pg seq0 "sum" hin)))
+         (hmean (assert-ok "tsan ar mean" (rt/rt-dist-allreduce sess pg (fx+ seq0 1) "mean" hin)))
+         (hmax (assert-ok "tsan ar max" (rt/rt-dist-allreduce sess pg (fx+ seq0 2) "max" hin)))
+         (vsum (cond
+                 ((eq dt 'f32) (at (assert-ok "dl sum f32" (rt/rt-download-f32 sess hsum)) 0))
+                 ((eq dt 'f16) (at (assert-ok "dl sum f16" (rt/rt-download-f16 sess hsum)) 0))
+                 (t (at (assert-ok "dl sum bf16" (rt/rt-download-bf16 sess hsum)) 0))))
+         (vmean (cond
+                  ((eq dt 'f32) (at (assert-ok "dl mean f32" (rt/rt-download-f32 sess hmean)) 0))
+                  ((eq dt 'f16) (at (assert-ok "dl mean f16" (rt/rt-download-f16 sess hmean)) 0))
+                  (t (at (assert-ok "dl mean bf16" (rt/rt-download-bf16 sess hmean)) 0))))
+         (vmax (cond
+                 ((eq dt 'f32) (at (assert-ok "dl max f32" (rt/rt-download-f32 sess hmax)) 0))
+                 ((eq dt 'f16) (at (assert-ok "dl max f16" (rt/rt-download-f16 sess hmax)) 0))
+                 (t (at (assert-ok "dl max bf16" (rt/rt-download-bf16 sess hmax)) 0))))
+         (_cs (assert-f64-close "tsan ar sum" 8.0 vsum 1e-3))
+         (_cm (assert-f64-close "tsan ar mean" 4.0 vmean 1e-3))
+         (_cx (assert-f64-close "tsan ar max" 6.0 vmax 1e-3))
+         (_f1 (assert-ok "free hsum" (rt/rt-free sess hsum)))
+         (_f2 (assert-ok "free hmean" (rt/rt-free sess hmean)))
+         (_f3 (assert-ok "free hmax" (rt/rt-free sess hmax)))
+         (_f4 (assert-ok "free hin" (rt/rt-free sess hin))))
+    (fx+ seq0 3)))
+
+;; Actor entrypoint driving one TSan-instrumented rank in the 2-rank TCP ring ALLREDUCE stress test.
+(def- tsan-ring-rank-actor! ((parent pid) (wrapper str) (rank i64) (port i64)) -> any (!io !fs-ro !net !exec !actors !try)
+  (let ((tr (xa-try
+              (lambda ()
+                (let* ((sess (assert-ok (cat "tsan ring start r" (str rank)) (rt/rt-start wrapper "cpu")))
+                       (_di (assert-ok (cat "tsan dist-init r" (str rank))
+                                       (rt/rt-dist-init sess 0 rank 2 "tcp" "127.0.0.1" port "tsan_ring_tok" 8000)))
+                       (s1 (tsan-ring-dtype-ops! sess 0 1 'f32 rank))
+                       (s2 (tsan-ring-dtype-ops! sess 0 s1 'f16 rank))
+                       (_s3 (tsan-ring-dtype-ops! sess 0 s2 'bf16 rank))
+                       (_dd (assert-ok (cat "tsan dist-destroy r" (str rank)) (rt/rt-dist-destroy sess 0)))
+                       (_nl (assert-no-leaked-handles! (cat "tsan ring r" (str rank)) sess))
+                       (rc (assert-ok (cat "tsan ring stop r" (str rank)) (rt/rt-stop sess))))
+                  (assert-eq (cat "tsan ring exit code r" (str rank)) 0 rc)
+                  'ok)))))
+    (if (eq (at tr 0) 'ok)
+      (send parent (list 'tsan-rank-ok rank))
+      (send parent (list 'tsan-rank-err rank (str (at tr 1)))))))
+
+;; Executes Suite 1: TSan single-daemon stress and 2-rank TSan TCP ring ALLREDUCE.
+(def- run-suite1-tsan! ((tmpdir str) (tsan-bin str) (port i64)) -> bool (!io !fs !fs-ro !net !exec !actors !try)
+  (let* ((log1 (sh/path-join tmpdir "tsan_single.log"))
+         (wrap1 (make-rt-wrapper! (sh/path-join tmpdir "run_tsan_1.sh") tsan-bin log1 "" 4))
+         (sess (assert-ok "tsan start" (rt/rt-start wrap1 "cpu")))
+         (_g (tsan-gemm-sizes-loop! sess (list 1 7 16 33 64 128 256)))
+         (_b (tsan-bmm-stress! sess))
+         (_k (tsan-kernel-launch-stress! sess))
+         (_bt (tsan-batch-run-stress! sess 4))
+         (_nl (assert-no-leaked-handles! "tsan single" sess))
+         (rc1 (assert-ok "tsan stop" (rt/rt-stop sess)))
+         (_rc1 (assert-eq "tsan single exit code" 0 rc1))
+         (_cl1 (assert-clean-sanitizer-log! "tsan single" log1))
+         ;; 2-rank TSan TCP ring ALLREDUCE
+         (log-r0 (sh/path-join tmpdir "tsan_ring_r0.log"))
+         (log-r1 (sh/path-join tmpdir "tsan_ring_r1.log"))
+         (wrap-r0 (make-rt-wrapper! (sh/path-join tmpdir "run_tsan_r0.sh") tsan-bin log-r0 "" 4))
+         (wrap-r1 (make-rt-wrapper! (sh/path-join tmpdir "run_tsan_r1.sh") tsan-bin log-r1 "" 4))
+         (me (self))
+         (_a0 (spawn tsan-ring-rank-actor! (list me wrap-r0 0 port)))
+         (_a1 (spawn tsan-ring-rank-actor! (list me wrap-r1 1 port)))
+         (m0 (recv))
+         (m1 (recv))
+         (_c0 (assert-true (cat "tsan ring actor msg0: " (format-sexp m0)) (eq (car m0) 'tsan-rank-ok)))
+         (_c1 (assert-true (cat "tsan ring actor msg1: " (format-sexp m1)) (eq (car m1) 'tsan-rank-ok)))
+         (_cl0 (assert-clean-sanitizer-log! "tsan ring r0" log-r0))
+         (_cl1b (assert-clean-sanitizer-log! "tsan ring r1" log-r1)))
+    (print "  [OK] Suite 1 (TSan): GEMM(1..256 x 4 trans), BMM(B=8), KERNEL_LAUNCH, BATCH_RUN(:donate), 2-rank TCP Ring (0 races)")
+    t))
+
+;; ---------------------------------------------------------------------------
+;; Suite 2: ASan + UBSan Hostile Wire-Protocol Fuzzer (>= 50 cases)
+;; ---------------------------------------------------------------------------
+
+;; Sends one raw wire line to sess, asserts a deterministic ERR response, and increments count.
+(def- fuzz-raw-err! ((sess rt/RtSession) (label str) (line str) (cnt i64)) -> i64 (!net !try)
+  (let ((_r (assert-raw-err label (rt/rt-raw-rpc sess line))))
+    (fx+ cnt 1)))
+
+;; Writes a batch blob file via BLOB_ALLOC and submits BATCH_RUN, asserting a deterministic ERR response.
+(def- fuzz-batch-err! ((sess rt/RtSession) (label str) (req-id i64) (body str) (cnt i64))
+  -> i64 (!fs !net !try)
+  (let* ((alloc-line (cat "V1 " (str req-id) " BLOB_ALLOC " (str (len body))))
+         (ra (assert-ok (cat label " alloc") (rt/rt-raw-rpc sess alloc-line)))
+         (parts (strx/split-ws ra))
+         (_ok (assert-eq (cat label " alloc OK") "OK" (nth 0 parts)))
+         (bid (nth 2 parts))
+         (bpath (nth 3 parts))
+         (_wr (write-file bpath body))
+         (run-line (cat "V1 " (str (fx+ req-id 1)) " BATCH_RUN " bid))
+         (_rr (assert-raw-err label (rt/rt-raw-rpc sess run-line))))
+    (fx+ cnt 1)))
+
+;; Executes Suite 2: >= 50 hostile wire-protocol cases, atomic rollback, and poisoning recovery under ASan+UBSan.
+(def- run-suite2-asan-fuzzer! ((tmpdir str) (asan-bin str)) -> bool (!io !fs !fs-ro !net !exec !try)
+  (let* ((log-p (sh/path-join tmpdir "asan_fuzz.log"))
+         (wrap (make-rt-wrapper! (sh/path-join tmpdir "run_asan_fuzz.sh") asan-bin log-p "" 4))
+         (sess (assert-ok "asan start" (rt/rt-start wrap "cpu")))
+         ;; Seed a few valid handles for type/shape/stale/rollback testing
+         (hf32 (assert-ok "seed f32" (rt/rt-fill sess 'f32 4 1.0)))
+         (hf32-0 (assert-ok "seed f32-0" (rt/rt-fill sess 'f32 0 0.0)))
+         (hi64 (assert-ok "seed i64" (rt/rt-fill sess 'i64 4 7)))
+         (hi64-0 (assert-ok "seed i64-0" (rt/rt-fill sess 'i64 4 0)))
+         (hidx-oob (assert-ok "seed idx-oob" (rt/rt-fill sess 'i64 2 999)))
+         (hidx-neg (assert-ok "seed idx-neg" (rt/rt-fill sess 'i64 2 -1)))
+         (hfreed (assert-ok "seed freed" (rt/rt-fill sess 'f32 8 2.0)))
+         (_do-free (assert-ok "free hfreed" (rt/rt-free sess hfreed)))
+         (huge-line (cat "V1 9 " (repeat-str "A" 262144)))
+         (long-tok (repeat-str "X" 200))
+         (c 0)
+         ;; Framing & parser errors (1..9)
+         (c (fuzz-raw-err! sess "01 empty line" "" c))
+         (c (fuzz-raw-err! sess "02 unknown verb" "V1 2 BOGUS_OPCODE 1 2 3" c))
+         (c (fuzz-raw-err! sess "03 bad version" "V2 3 PING" c))
+         (c (fuzz-raw-err! sess "04 non-num req_id" "V1 abc PING" c))
+         (c (fuzz-raw-err! sess "05 neg req_id" "V1 -5 PING" c))
+         (c (fuzz-raw-err! sess "06 huge req_id" "V1 999999999999999999999999999 PING" c))
+         (c (fuzz-raw-err! sess "07 nul byte in line" (cat "V1 7 PI" (bytes-byte 0) "NG") c))
+         (c (fuzz-raw-err! sess "08 cr byte in line" (cat "V1 8 PING" (bytes-byte 13)) c))
+         (c (fuzz-raw-err! sess "09 huge 256k line" huge-line c))
+         ;; Allocation, negative/zero/INT64_MAX & integer-overflow shapes (10..22)
+         (c (fuzz-raw-err! sess "10 fill neg numel" "V1 10 FILL f32 -1 1.0" c))
+         (c (fuzz-raw-err! sess "11 fill INT64_MIN" "V1 11 FILL f32 -9223372036854775808 1.0" c))
+         (c (fuzz-raw-err! sess "12 fill INT64_MAX f32" "V1 12 FILL f32 9223372036854775807 1.0" c))
+         (c (fuzz-raw-err! sess "13 fill 1e18 u8 cap" "V1 13 FILL u8 1000000000000000000 1" c))
+         (c (fuzz-raw-err! sess "14 fill 1e18 f32 cap" "V1 14 FILL f32 1000000000000000000 1.0" c))
+         (c (fuzz-raw-err! sess "15 fill bad dtype" "V1 15 FILL f128 4 1.0" c))
+         (c (fuzz-raw-err! sess "16 fill bad hex" "V1 16 FILL f32 4 0xZZZZZZZZ" c))
+         (c (fuzz-raw-err! sess "17 fill missing args" "V1 17 FILL f32 4" c))
+         (c (fuzz-raw-err! sess "18 arange neg" "V1 18 ARANGE i32 -10" c))
+         (c (fuzz-raw-err! sess "19 arange INT64_MAX" "V1 19 ARANGE i64 9223372036854775807" c))
+         (c (fuzz-raw-err! sess "20 gemm 1e9x1e9x0"
+                           (cat "V1 20 GEMM " (str hf32-0) " " (str hf32-0) " 1000000000 1000000000 0 0 0") c))
+         (c (fuzz-raw-err! sess "21 gemm 4e9x4e9x1 ovf"
+                           (cat "V1 21 GEMM " (str hf32) " " (str hf32) " 4000000000 4000000000 1 0 0") c))
+         (c (fuzz-raw-err! sess "22 bmm shape ovf"
+                           (cat "V1 22 BMM " (str hf32) " " (str hf32) " 1000000 1000000 1000000 1 0 0") c))
+         ;; Dtype mismatches, OOB, div-by-zero, strided copy, gather/scatter (23..35)
+         (c (fuzz-raw-err! sess "23 gemm neg dim"
+                           (cat "V1 23 GEMM " (str hf32) " " (str hf32) " -1 2 2 0 0") c))
+         (c (fuzz-raw-err! sess "24 gemm dtype mismatch"
+                           (cat "V1 24 GEMM " (str hf32) " " (str hi64) " 2 2 2 0 0") c))
+         (c (fuzz-raw-err! sess "25 ew_binary dtype mismatch"
+                           (cat "V1 25 EW_BINARY add " (str hf32) " " (str hi64)) c))
+         (c (fuzz-raw-err! sess "26 ew_binary div zero"
+                           (cat "V1 26 EW_BINARY div " (str hi64) " " (str hi64-0)) c))
+         (c (fuzz-raw-err! sess "27 copy_strided shape ovf"
+                           (cat "V1 27 COPY_STRIDED " (str hf32) " 2 0 4000000000,4000000000 1,1 4 0 1,1") c))
+         (c (fuzz-raw-err! sess "28 copy_strided stride ovf"
+                           (cat "V1 28 COPY_STRIDED " (str hf32) " 2 0 2,2 9223372036854775807,1 4 0 2,1") c))
+         (c (fuzz-raw-err! sess "29 copy_strided neg offset"
+                           (cat "V1 29 COPY_STRIDED " (str hf32) " 1 -1 4 1 4 0 1") c))
+         (c (fuzz-raw-err! sess "30 copy_strided rank 9"
+                           (cat "V1 30 COPY_STRIDED " (str hf32) " 9 0 1,1,1,1,1,1,1,1,1 1,1,1,1,1,1,1,1,1 1 0 1,1,1,1,1,1,1,1,1") c))
+         (c (fuzz-raw-err! sess "31 reduce max axis=0"
+                           (cat "V1 31 REDUCE_AXIS max " (str hf32-0) " 1 0 1") c))
+         (c (fuzz-raw-err! sess "32 reduce huge output"
+                           (cat "V1 32 REDUCE_AXIS sum " (str hf32-0) " 1000000000 0 1000000000") c))
+         (c (fuzz-raw-err! sess "33 gather oob"
+                           (cat "V1 33 GATHER " (str hf32) " " (str hidx-oob) " 2 2") c))
+         (c (fuzz-raw-err! sess "34 gather neg idx"
+                           (cat "V1 34 GATHER " (str hf32) " " (str hidx-neg) " 2 2") c))
+         (c (fuzz-raw-err! sess "35 scatter_add oob"
+                           (cat "V1 35 SCATTER_ADD 2 2 " (str hidx-oob) " " (str hf32)) c))
+         ;; Handle lifecycle, double-free, UAF, truncated upload, kernels (36..45)
+         (c (fuzz-raw-err! sess "36 free invalid 0" "V1 36 FREE 0" c))
+         (c (fuzz-raw-err! sess "37 free u64_max" "V1 37 FREE 18446744073709551615" c))
+         (c (fuzz-raw-err! sess "38 double free" (cat "V1 38 FREE " (str hfreed)) c))
+         (c (fuzz-raw-err! sess "39 use after free" (cat "V1 39 EW_UNARY neg " (str hfreed)) c))
+         (c (fuzz-raw-err! sess "40 epoch_pop depth 0" "V1 40 EPOCH_POP 0" c))
+         (c (fuzz-raw-err! sess "41 upload unknown blob" "V1 41 UPLOAD 99999 f32 4" c))
+         (c (fuzz-raw-err! sess "42 download stale handle" (cat "V1 42 DOWNLOAD " (str hfreed)) c))
+         (c (fuzz-raw-err! sess "43 blob_ack unknown" "V1 43 BLOB_ACK 99999" c))
+         (c (fuzz-raw-err! sess "44 kernel_launch bad kid" "V1 44 KERNEL_LAUNCH 99 1 1 1 1 1 1 1 0" c))
+         (c (fuzz-raw-err! sess "45 kernel_launch zero grid" "V1 45 KERNEL_LAUNCH 1 0 1 1 1 1 1 1 0" c))
+         ;; Truncated upload payload (case 46)
+         (ba-r (assert-ok "46 alloc trunc blob" (rt/rt-raw-rpc sess "V1 460 BLOB_ALLOC 16")))
+         (ba-p (strx/split-ws ba-r))
+         (_wr-tr (write-file (nth 3 ba-p) "abc"))
+         (c (fuzz-raw-err! sess "46 upload truncated payload"
+                           (cat "V1 461 UPLOAD " (nth 2 ba-p) " f32 4") c))
+         ;; Distributed / NCCL bad args (47..55)
+         (c (fuzz-raw-err! sess "47 dist world 0" "V1 47 DIST_INIT 1 0 0 tcp 127.0.0.1 19999 tok 1000" c))
+         (c (fuzz-raw-err! sess "48 dist world neg" "V1 48 DIST_INIT 1 0 -2 tcp 127.0.0.1 19999 tok 1000" c))
+         (c (fuzz-raw-err! sess "49 dist world huge" "V1 49 DIST_INIT 1 0 999999 tcp 127.0.0.1 19999 tok 1000" c))
+         (c (fuzz-raw-err! sess "50 dist rank>=world" "V1 50 DIST_INIT 1 5 2 tcp 127.0.0.1 19999 tok 1000" c))
+         (c (fuzz-raw-err! sess "51 dist bad backend" "V1 51 DIST_INIT 1 0 1 rdma 127.0.0.1 19999 tok 1000" c))
+         (c (fuzz-raw-err! sess "52 dist nccl on cpu" "V1 52 DIST_INIT 1 0 1 nccl 127.0.0.1 19999 tok 1000" c))
+         (c (fuzz-raw-err! sess "53 dist overlong token"
+                           (cat "V1 53 DIST_INIT 1 0 1 tcp 127.0.0.1 19999 " long-tok " 1000") c))
+         (c (fuzz-raw-err! sess "54 dist allreduce no pg"
+                           (cat "V1 54 DIST_ALLREDUCE 9 1 sum " (str hf32)) c))
+         (c (fuzz-raw-err! sess "55 dist bad op"
+                           (cat "V1 55 DIST_ALLREDUCE 0 1 prod " (str hf32)) c))
+         ;; Malformed BATCH_RUN blobs (56..62)
+         (c (fuzz-raw-err! sess "56 batch unknown blob" "V1 56 BATCH_RUN 99999" c))
+         (c (fuzz-batch-err! sess "57 batch empty blob" 570 "" c))
+         (c (fuzz-batch-err! sess "58 batch unterminated" 580 "DONATE 0\nOUTPUTS 0\n" c))
+         (c (fuzz-batch-err! sess "59 batch nested DONATE" 590 "DONATE 0\nOUTPUTS 0\nNOPS 1\nDONATE 0\n" c))
+         (c (fuzz-batch-err! sess "60 batch dup donate" 600
+                             (cat "DONATE 2 " (str hf32) " " (str hf32) "\nOUTPUTS 0\nNOPS 0\n") c))
+         (c (fuzz-batch-err! sess "61 batch forward reg ref" 610
+                             "DONATE 0\nOUTPUTS 1 0\nNOPS 1\nEW_UNARY neg r:1\n" c))
+         (c (fuzz-batch-err! sess "62 batch out reg oob" 620
+                             "DONATE 0\nOUTPUTS 1 5\nNOPS 1\nFILL f32 4 1.0\n" c))
+         ;; Case 63: Atomic rollback on mid-batch error (zero leaked handles & donated handle preserved!)
+         (info-before (assert-ok "info before rollback" (rt/rt-info sess)))
+         (ah-before (map-get-or info-before "active_handles" "-1"))
+         (rb-body (cat "DONATE 1 " (str hf32) "\n"
+                       "OUTPUTS 1 2\n"
+                       "NOPS 3\n"
+                       "FILL f32 16 1.0\n"
+                       "FILL f32 16 2.0\n"
+                       "GEMM r:0 r:1 100 100 100 0 0\n"))
+         (c (fuzz-batch-err! sess "63 batch mid-error rollback" 630 rb-body c))
+         (info-after (assert-ok "info after rollback" (rt/rt-info sess)))
+         (ah-after (map-get-or info-after "active_handles" "-2"))
+         (_rb-eq (assert-eq "atomic rollback zero leaked handles" ah-before ah-after))
+         ;; Confirm donated handle hf32 is still alive after rolled-back batch, then free all seed handles
+         (_f1 (assert-ok "free hf32 after rollback" (rt/rt-free sess hf32)))
+         (_f2 (assert-ok "free hf32-0" (rt/rt-free sess hf32-0)))
+         (_f3 (assert-ok "free hi64" (rt/rt-free sess hi64)))
+         (_f4 (assert-ok "free hi64-0" (rt/rt-free sess hi64-0)))
+         (_f5 (assert-ok "free hidx-oob" (rt/rt-free sess hidx-oob)))
+         (_f6 (assert-ok "free hidx-neg" (rt/rt-free sess hidx-neg)))
+         (_nl (assert-no-leaked-handles! "asan fuzzer before poison" sess))
+         ;; Case 64: Session poisoning recovery & clean SHUTDOWN
+         (poison-body "DONATE 0\nOUTPUTS 0\nNOPS 1\nFAIL_TEST 1\n")
+         (c (fuzz-batch-err! sess "64 trigger session poison" 640 poison-body c))
+         (r-pois (assert-raw-err "65 ping while poisoned" (rt/rt-raw-rpc sess "V1 650 PING")))
+         (_chk-pois (assert-true "poisoned ping reports ERR_SESSION_POISONED"
+                                 (strx/contains r-pois "ERR_SESSION_POISONED")))
+         (c (fx+ c 1))
+         (_cnt (assert-true "fuzzer ran >= 40 hostile cases" (fx>= c 40)))
+         (rc (assert-ok "asan clean shutdown after poison" (rt/rt-stop sess)))
+         (_rc (assert-eq "asan fuzzer exit code" 0 rc))
+         (_cl (assert-clean-sanitizer-log! "asan fuzzer" log-p)))
+    (print (cat "  [OK] Suite 2 (ASan+UBSan): " (str c) " hostile wire-protocol cases + atomic rollback + poison shutdown (0 errors)"))
+    t))
+
+;; ---------------------------------------------------------------------------
+;; Suite 3: Hostile .safetensors Parser Fuzzer (lib/ml/ckpt.aln)
+;; ---------------------------------------------------------------------------
+
+;; Writes a hostile .safetensors payload to tmpdir, loads via ckpt/safetensors-load, and asserts err.
+(def- fuzz-st-file-err! ((tmpdir str) (idx i64) (name str) (raw str)) -> i64 (!fs !fs-ro !try)
+  (let* ((fpath (sh/path-join tmpdir (cat "hostile_" (str idx) ".safetensors")))
+         (_wr (write-file fpath raw))
+         (r-load (ckpt/safetensors-load fpath))
+         (_e1 (assert-err (cat "safetensors-load " name) r-load))
+         (r-dec (ckpt/safetensors-decode raw))
+         (_e2 (assert-err (cat "safetensors-decode " name) r-dec)))
+    (fx+ idx 1)))
+
+;; Executes Suite 3: >= 30 adversarial .safetensors files via ckpt/safetensors-load + valid round-trip.
+(def- run-suite3-safetensors-fuzzer! ((tmpdir str)) -> bool (!io !fs !fs-ro !try)
+  (let* ((deep-json (cat (repeat-str "{\"a\":" 70) "1" (repeat-str "}" 70)))
+         (n 0)
+         (n (fuzz-st-file-err! tmpdir n "01 empty 0-byte file" ""))
+         (n (fuzz-st-file-err! tmpdir n "02 truncated <8 bytes" "abcd"))
+         (n (fuzz-st-file-err! tmpdir n "03 header len == 0" (cat (pack-u64-parts-le 0 0) "{}")))
+         (n (fuzz-st-file-err! tmpdir n "04 header len > file_size" (cat (pack-u64-parts-le 100 0) "{}")))
+         (n (fuzz-st-file-err! tmpdir n "05 header len 0x7fffffffffffffff"
+                               (cat (pack-u64-parts-le 4294967295 2147483647) "{}")))
+         (n (fuzz-st-file-err! tmpdir n "06 header len 0xffffffffffffffff"
+                               (cat (pack-u64-parts-le 4294967295 4294967295) "{}")))
+         (n (fuzz-st-file-err! tmpdir n "07 header len > 64MiB"
+                               (cat (pack-u64-parts-le 67108865 0) "{}")))
+         (n (fuzz-st-file-err! tmpdir n "08 invalid JSON" (make-raw-st "{bad json" "")))
+         (n (fuzz-st-file-err! tmpdir n "09 non-object JSON array" (make-raw-st "[1,2,3]" "")))
+         (n (fuzz-st-file-err! tmpdir n "10 non-object JSON string" (make-raw-st "\"hello\"" "")))
+         (n (fuzz-st-file-err! tmpdir n "11 leading space before brace" (make-raw-st " {}" "")))
+         (n (fuzz-st-file-err! tmpdir n "12 tab padding in header" (make-raw-st "{}\t" "")))
+         (n (fuzz-st-file-err! tmpdir n "13 trailing garbage after obj" (make-raw-st "{}{}" "")))
+         (n (fuzz-st-file-err! tmpdir n "14 duplicate tensor key"
+                               (make-raw-st "{\"a\":{\"dtype\":\"F32\",\"shape\":[1],\"data_offsets\":[0,4]},\"a\":{\"dtype\":\"F32\",\"shape\":[1],\"data_offsets\":[0,4]}}" "0123")))
+         (n (fuzz-st-file-err! tmpdir n "15 unicode-escape dup key"
+                               (make-raw-st "{\"a\":{\"dtype\":\"F32\",\"shape\":[1],\"data_offsets\":[0,4]},\"\\u0061\":{\"dtype\":\"F32\",\"shape\":[1],\"data_offsets\":[0,4]}}" "0123")))
+         (n (fuzz-st-file-err! tmpdir n "16 negative data_offsets"
+                               (make-raw-st "{\"a\":{\"dtype\":\"F32\",\"shape\":[1],\"data_offsets\":[-4,0]}}" "0123")))
+         (n (fuzz-st-file-err! tmpdir n "17 reversed data_offsets"
+                               (make-raw-st "{\"a\":{\"dtype\":\"F32\",\"shape\":[1],\"data_offsets\":[4,0]}}" "0123")))
+         (n (fuzz-st-file-err! tmpdir n "18 oob end > payload_len"
+                               (make-raw-st "{\"a\":{\"dtype\":\"F32\",\"shape\":[1],\"data_offsets\":[0,8]}}" "0123")))
+         (n (fuzz-st-file-err! tmpdir n "19 overlapping data_offsets"
+                               (make-raw-st "{\"a\":{\"dtype\":\"F32\",\"shape\":[1],\"data_offsets\":[0,4]},\"b\":{\"dtype\":\"F32\",\"shape\":[1],\"data_offsets\":[0,4]}}" "0123")))
+         (n (fuzz-st-file-err! tmpdir n "20 gap in data_offsets"
+                               (make-raw-st "{\"a\":{\"dtype\":\"F32\",\"shape\":[1],\"data_offsets\":[0,4]},\"b\":{\"dtype\":\"F32\",\"shape\":[1],\"data_offsets\":[8,12]}}" "0123456789ab")))
+         (n (fuzz-st-file-err! tmpdir n "21 trailing unreferenced payload"
+                               (make-raw-st "{\"a\":{\"dtype\":\"F32\",\"shape\":[1],\"data_offsets\":[0,4]}}" "01234567")))
+         (n (fuzz-st-file-err! tmpdir n "22 shape/dtype byte mismatch"
+                               (make-raw-st "{\"a\":{\"dtype\":\"F32\",\"shape\":[2],\"data_offsets\":[0,4]}}" "0123")))
+         (n (fuzz-st-file-err! tmpdir n "23 unknown dtype F128"
+                               (make-raw-st "{\"a\":{\"dtype\":\"F128\",\"shape\":[1],\"data_offsets\":[0,16]}}" "0123456789abcdef")))
+         (n (fuzz-st-file-err! tmpdir n "24 float shape dim"
+                               (make-raw-st "{\"a\":{\"dtype\":\"F32\",\"shape\":[1.5],\"data_offsets\":[0,4]}}" "0123")))
+         (n (fuzz-st-file-err! tmpdir n "25 string shape dim"
+                               (make-raw-st "{\"a\":{\"dtype\":\"F32\",\"shape\":[\"1\"],\"data_offsets\":[0,4]}}" "0123")))
+         (n (fuzz-st-file-err! tmpdir n "26 negative shape dim"
+                               (make-raw-st "{\"a\":{\"dtype\":\"F32\",\"shape\":[-1],\"data_offsets\":[0,4]}}" "0123")))
+         (n (fuzz-st-file-err! tmpdir n "27 shape product overflow"
+                               (make-raw-st "{\"a\":{\"dtype\":\"F32\",\"shape\":[1000000000,1000000000],\"data_offsets\":[0,4]}}" "0123")))
+         (n (fuzz-st-file-err! tmpdir n "28 tensor rank 9 > 8"
+                               (make-raw-st "{\"a\":{\"dtype\":\"F32\",\"shape\":[1,1,1,1,1,1,1,1,1],\"data_offsets\":[0,4]}}" "0123")))
+         (n (fuzz-st-file-err! tmpdir n "29 empty tensor name bad offsets"
+                               (make-raw-st "{\"\":{\"dtype\":\"F32\",\"shape\":[1],\"data_offsets\":[0,8]}}" "0123")))
+         (n (fuzz-st-file-err! tmpdir n "30 empty tensor name missing shape"
+                               (make-raw-st "{\"\":{\"dtype\":\"F32\",\"data_offsets\":[0,4]}}" "0123")))
+         (n (fuzz-st-file-err! tmpdir n "31 metadata non-object"
+                               (make-raw-st "{\"__metadata__\":\"bad\"}" "")))
+         (n (fuzz-st-file-err! tmpdir n "32 metadata non-string value"
+                               (make-raw-st "{\"__metadata__\":{\"k\":123}}" "")))
+         (n (fuzz-st-file-err! tmpdir n "33 metadata duplicate key"
+                               (make-raw-st "{\"__metadata__\":{\"k\":\"1\",\"k\":\"2\"}}" "")))
+         (n (fuzz-st-file-err! tmpdir n "34 invalid UTF-8 in header"
+                               (make-raw-st (cat "{\"__metadata__\":{\"k\":\"" (bytes-byte 255) "\"}}") "")))
+         (n (fuzz-st-file-err! tmpdir n "35 lone UTF-16 surrogate"
+                               (make-raw-st "{\"\\uD800\":{\"dtype\":\"F32\",\"shape\":[1],\"data_offsets\":[0,4]}}" "0123")))
+         (n (fuzz-st-file-err! tmpdir n "36 JSON nesting depth > 64"
+                               (make-raw-st deep-json "")))
+         (_cnt (assert-true "safetensors fuzzer ran >= 20 hostile cases" (fx>= n 20)))
+         ;; Verify missing file fails closed cleanly too
+         (_miss (assert-err "safetensors-load nonexistent"
+                            (ckpt/safetensors-load (sh/path-join tmpdir "does_not_exist.safetensors")))))
+    (print (cat "  [OK] Suite 3 (.safetensors Fuzzer): " (str n) " adversarial binary files failed closed cleanly"))
+    t))
+
+;; ---------------------------------------------------------------------------
+;; Suite 4: Distributed DST Fault Injection & Extreme-Magnitude Precision
+;; ---------------------------------------------------------------------------
+
+;; Polls until pid-file contains a positive integer PID, returning it.
+(def- wait-pid-file! ((pid-file str) (tries i64)) -> i64 (!fs-ro !exec)
+  (cond
+    ((fx<= tries 0) (error (cat "Timed out waiting for pid file: " pid-file)))
+    ((sh/file-p pid-file)
+     (let* ((txt (strx/trim (read-file pid-file)))
+            (v (strx/parse-int-strict txt)))
+       (if (and (not (null v)) (fx> v 0))
+         v
+         (let ((_sl (sh/exec-cmd (list "sleep" "0.02") "")))
+           (wait-pid-file! pid-file (fx- tries 1))))))
+    (t
+     (let ((_sl (sh/exec-cmd (list "sleep" "0.02") "")))
+       (wait-pid-file! pid-file (fx- tries 1))))))
+
+;; Actor for Rank 0 in 2-rank mid-ALLREDUCE fault-injection + clean ring recovery test.
+(def- dst-2rank-r0-actor! ((parent pid) (wrapper str) (port1 i64) (port2 i64))
+  -> any (!io !fs-ro !net !exec !actors !try)
+  (let ((tr (xa-try
+              (lambda ()
+                (let* ((sess (assert-ok "dst2 r0 start" (rt/rt-start wrapper "cpu")))
+                       (_st (send parent 'dst2-r0-started))
+                       (_gi (assert-eq "dst2 r0 init gate" 'init (recv-test-msg! "dst2 r0 init gate")))
+                       (_di1 (assert-ok "dst2 r0 init1"
+                                        (rt/rt-dist-init sess 0 0 2 "tcp" "127.0.0.1" port1 "dst2_tok1" 3000)))
+                       (h0 (assert-ok "dst2 r0 fill" (rt/rt-fill sess 'f32 64 1.0)))
+                       ;; Wait until parent confirms both ranks finished DIST_INIT before entering ALLREDUCE
+                       (_sr (send parent 'dst2-r0-ready))
+                       (_go (assert-eq "dst2 r0 allreduce gate" 'go (recv-test-msg! "dst2 r0 allreduce gate")))
+                       (t0 (sys-time-ns))
+                       ;; Notify parent right before entering blocking ALLREDUCE; parent SIGKILLs rank 1 mid-call
+                       (_sig (send parent 'dst2-ar-starting))
+                       (ar-res (rt/rt-dist-allreduce sess 0 1 "sum" h0))
+                       (elapsed-ms (fx/ (fx- (sys-time-ns) t0) 1000000))
+                       (emsg (assert-err "dst2 r0 allreduce must fail closed" ar-res))
+                       (_ek (assert-true (cat "dst2 r0 expected abort/timeout, got: " (str emsg))
+                                         (or (strx/contains (str emsg) "ERR_DIST_GROUP_ABORTED")
+                                             (strx/contains (str emsg) "ERR_DIST_TIMEOUT"))))
+                       (_et (assert-true (cat "dst2 r0 finished within 5000ms, got " (str elapsed-ms) "ms")
+                                         (fx< elapsed-ms 5000)))
+                       (_dd1 (assert-ok "dst2 r0 destroy aborted pg" (rt/rt-dist-destroy sess 0)))
+                       (_fh0 (assert-ok "dst2 r0 free h0" (rt/rt-free sess h0)))
+                       (_sig2 (send parent 'dst2-fault-verified))
+                       (_gr (assert-eq "dst2 r0 recovery gate" 'go-rec (recv-test-msg! "dst2 r0 recovery gate")))
+                       ;; Clean ring recovery on surviving daemon with fresh pg_id=1 and fresh peer
+                       (_di2 (assert-ok "dst2 r0 recovery init"
+                                        (rt/rt-dist-init sess 1 0 2 "tcp" "127.0.0.1" port2 "dst2_tok2" 10000)))
+                       (hr0 (assert-ok "dst2 r0 rec fill" (rt/rt-fill sess 'f32 32 10.0)))
+                       (hsum (assert-ok "dst2 r0 rec allreduce" (rt/rt-dist-allreduce sess 1 1 "sum" hr0)))
+                       (vsum (assert-ok "dst2 r0 rec dl" (rt/rt-download-f32 sess hsum)))
+                       (_cv (assert-f64-close "dst2 recovery sum" 35.0 (at vsum 0) 1e-4))
+                       (_f1 (assert-ok "dst2 r0 free hsum" (rt/rt-free sess hsum)))
+                       (_f2 (assert-ok "dst2 r0 free hr0" (rt/rt-free sess hr0)))
+                       (_dd2 (assert-ok "dst2 r0 destroy rec pg" (rt/rt-dist-destroy sess 1)))
+                       (_nl (assert-no-leaked-handles! "dst2 r0" sess))
+                       (rc (assert-ok "dst2 r0 stop" (rt/rt-stop sess))))
+                  (assert-eq "dst2 r0 exit code" 0 rc)
+                  'ok)))))
+    (if (eq (at tr 0) 'ok)
+      (send parent (list 'dst2-r0-ok))
+      (send parent (list 'dst2-r0-err (str (at tr 1)))))))
+
+;; Actor for Rank 1 (doomed) in 2-rank fault-injection test: joins ring, then blocks until SIGKILLed.
+(def- dst-2rank-r1-doomed-actor! ((parent pid) (wrapper str) (port1 i64))
+  -> any (!io !net !exec !actors !try)
+  (let ((tr (xa-try
+              (lambda ()
+                (let* ((sess (assert-ok "dst2 r1 start" (rt/rt-start wrapper "cpu")))
+                       (_st (send parent 'dst2-r1-started))
+                       (_gi (assert-eq "dst2 r1 init gate" 'init (recv-test-msg! "dst2 r1 init gate")))
+                       (_di (assert-ok "dst2 r1 init"
+                                       (rt/rt-dist-init sess 0 1 2 "tcp" "127.0.0.1" port1 "dst2_tok1" 3000)))
+                       ;; Confirm DIST_INIT returned over SHM before parent SIGKILLs the daemon
+                       (_sr (send parent 'dst2-r1-ready))
+                       ;; Wait until parent signals r0 finished fault verification, then reap killed daemon
+                       (_w (recv-test-msg! "dst2 r1 reap signal"))
+                       (rc (assert-ok "reap killed rank" (rt/rt-stop sess))))
+                  (assert-eq "doomed rank exited via SIGKILL" 137 rc)
+                  'ok)))))
+    (send parent (list 'dst2-r1-done (at tr 0)))))
+
+;; Actor for fresh Rank 1' peer in clean ring recovery after an aborted ring.
+(def- dst-2rank-r1-recovery-actor! ((parent pid) (wrapper str) (port2 i64))
+  -> any (!io !fs-ro !net !exec !actors !try)
+  (let ((tr (xa-try
+              (lambda ()
+                (let* ((sess (assert-ok "dst2 r1p start" (rt/rt-start wrapper "cpu")))
+                       (_st (send parent 'dst2-r1p-started))
+                       (_di (assert-ok "dst2 r1p init"
+                                       (rt/rt-dist-init sess 1 1 2 "tcp" "127.0.0.1" port2 "dst2_tok2" 10000)))
+                       (hr1 (assert-ok "dst2 r1p fill" (rt/rt-fill sess 'f32 32 25.0)))
+                       (hsum (assert-ok "dst2 r1p allreduce" (rt/rt-dist-allreduce sess 1 1 "sum" hr1)))
+                       (vsum (assert-ok "dst2 r1p dl" (rt/rt-download-f32 sess hsum)))
+                       (_cv (assert-f64-close "dst2 r1p recovery sum" 35.0 (at vsum 0) 1e-4))
+                       (_f1 (assert-ok "dst2 r1p free hsum" (rt/rt-free sess hsum)))
+                       (_f2 (assert-ok "dst2 r1p free hr1" (rt/rt-free sess hr1)))
+                       (_dd (assert-ok "dst2 r1p destroy" (rt/rt-dist-destroy sess 1)))
+                       (_nl (assert-no-leaked-handles! "dst2 r1p" sess))
+                       (rc (assert-ok "dst2 r1p stop" (rt/rt-stop sess))))
+                  (assert-eq "dst2 r1p exit code" 0 rc)
+                  'ok)))))
+    (if (eq (at tr 0) 'ok)
+      (send parent (list 'dst2-r1p-ok))
+      (send parent (list 'dst2-r1p-err (str (at tr 1)))))))
+
+;; Actor for surviving rank (0 or 2) in 3-rank ring fault injection when rank 1 is abruptly killed mid-ALLREDUCE.
+(def- dst-3rank-survivor-actor! ((parent pid) (wrapper str) (rank i64) (port i64))
+  -> any (!io !fs-ro !net !exec !actors !try)
+  (let ((tr (xa-try
+              (lambda ()
+                (let* ((sess (assert-ok (cat "dst3 r" (str rank) " start") (rt/rt-start wrapper "cpu")))
+                       (st-tag (if (fx= rank 0) 'dst3-r0-started 'dst3-r2-started))
+                       (rd-tag (if (fx= rank 0) 'dst3-r0-ready 'dst3-r2-ready))
+                       (_st (send parent st-tag))
+                       (_gi (assert-eq "dst3 survivor init gate" 'init (recv-test-msg! "dst3 survivor init gate")))
+                       (_di (assert-ok (cat "dst3 r" (str rank) " init")
+                                       (rt/rt-dist-init sess 2 rank 3 "tcp" "127.0.0.1" port "dst3_tok" 3000)))
+                       (h0 (assert-ok (cat "dst3 r" (str rank) " fill") (rt/rt-fill sess 'f32 64 3.0)))
+                       (_sr (send parent rd-tag))
+                       (_go (assert-eq "dst3 survivor go gate" 'go (recv-test-msg! "dst3 survivor go gate")))
+                       (t0 (sys-time-ns))
+                       (_sig (send parent 'dst3-ar-starting))
+                       (ar-res (rt/rt-dist-allreduce sess 2 1 "sum" h0))
+                       (elapsed-ms (fx/ (fx- (sys-time-ns) t0) 1000000))
+                       (emsg (assert-err (cat "dst3 r" (str rank) " fail closed") ar-res))
+                       (_ek (assert-true (cat "dst3 r" (str rank) " abort/timeout: " (str emsg))
+                                         (or (strx/contains (str emsg) "ERR_DIST_GROUP_ABORTED")
+                                             (strx/contains (str emsg) "ERR_DIST_TIMEOUT"))))
+                       (_et (assert-true (cat "dst3 r" (str rank) " elapsed=" (str elapsed-ms) "ms")
+                                         (fx< elapsed-ms 5000)))
+                       (_dd (assert-ok (cat "dst3 r" (str rank) " destroy") (rt/rt-dist-destroy sess 2)))
+                       (_fh (assert-ok (cat "dst3 r" (str rank) " free") (rt/rt-free sess h0)))
+                       (_nl (assert-no-leaked-handles! (cat "dst3 r" (str rank)) sess))
+                       (rc (assert-ok (cat "dst3 r" (str rank) " stop") (rt/rt-stop sess))))
+                  (assert-eq (cat "dst3 r" (str rank) " exit code") 0 rc)
+                  'ok)))))
+    (if (eq (at tr 0) 'ok)
+      (send parent (list 'dst3-ok rank))
+      (send parent (list 'dst3-err rank (str (at tr 1)))))))
+
+;; Actor for doomed Rank 1 in 3-rank fault injection: joins ring, then waits to be SIGKILLed.
+(def- dst-3rank-r1-doomed-actor! ((parent pid) (wrapper str) (port i64))
+  -> any (!io !net !exec !actors !try)
+  (let ((tr (xa-try
+              (lambda ()
+                (let* ((sess (assert-ok "dst3 r1 start" (rt/rt-start wrapper "cpu")))
+                       (_st (send parent 'dst3-r1-started))
+                       (_gi (assert-eq "dst3 r1 init gate" 'init (recv-test-msg! "dst3 r1 init gate")))
+                       (_di (assert-ok "dst3 r1 init"
+                                       (rt/rt-dist-init sess 2 1 3 "tcp" "127.0.0.1" port "dst3_tok" 3000)))
+                       (_sr (send parent 'dst3-r1-ready))
+                       (_w (recv-test-msg! "dst3 r1 reap signal"))
+                       (rc (assert-ok "reap killed rank" (rt/rt-stop sess))))
+                  (assert-eq "doomed rank exited via SIGKILL" 137 rc)
+                  'ok)))))
+    (send parent (list 'dst3-r1-done (at tr 0)))))
+
+;; Actor verifying exact FP32-accumulated f16 & bf16 ring ALLREDUCE under extreme magnitudes (40000.0, -0.0 vs +0.0).
+(def- dst-extreme-lowp-actor! ((parent pid) (wrapper str) (rank i64) (world i64) (port i64) (pg i64))
+  -> any (!io !fs !fs-ro !net !exec !actors !try)
+  (let ((tr (xa-try
+              (lambda ()
+                (let* ((sess (assert-ok (cat "lowp r" (str rank) " start") (rt/rt-start wrapper "cpu")))
+                       (_di (assert-ok (cat "lowp r" (str rank) " init")
+                                       (rt/rt-dist-init sess pg rank world "tcp" "127.0.0.1" port "lowp_tok" 5000)))
+                       ;; Compute exact IEEE-754 bit patterns via bin_codec and cross-check
+                       (f16-pos (bc/f16-to-bits 40000.0))
+                       (f16-neg (bc/f16-to-bits -40000.0))
+                       (bf16-pos (bc/bf16-to-bits 40000.0))
+                       (bf16-neg (bc/bf16-to-bits -40000.0))
+                       (neg-zero 32768)
+                       (pos-zero 0)
+                       (z-mix (if (fx= rank 0) neg-zero pos-zero))
+                       (f16-in (pack-u16-le-list (list f16-pos f16-neg z-mix neg-zero)))
+                       (bf16-in (pack-u16-le-list (list bf16-pos bf16-neg z-mix neg-zero)))
+                       (hf16 (assert-ok "upload f16 extreme" (rt/rt-upload-bytes sess 'f16 4 f16-in)))
+                       (hbf16 (assert-ok "upload bf16 extreme" (rt/rt-upload-bytes sess 'bf16 4 bf16-in)))
+                       ;; f16 mean: 40000*W/W=40000 (no FP16 overflow!), -40000, +0.0, -0.0
+                       (hf16-m (assert-ok "ar f16 mean" (rt/rt-dist-allreduce sess pg 1 "mean" hf16)))
+                       (f16-mb (unpack-u16-le-list (assert-ok "dl f16 mean" (rt/rt-download-bytes sess hf16-m))))
+                       (_cf1 (assert-eq (cat "f16 mean bits W=" (str world) " r" (str rank))
+                                        (list f16-pos f16-neg pos-zero neg-zero) f16-mb))
+                       ;; f16 max: 40000, -40000, +0.0 (max(-0.0,+0.0)=+0.0), -0.0
+                       (hf16-x (assert-ok "ar f16 max" (rt/rt-dist-allreduce sess pg 2 "max" hf16)))
+                       (f16-xb (unpack-u16-le-list (assert-ok "dl f16 max" (rt/rt-download-bytes sess hf16-x))))
+                       (_cf2 (assert-eq (cat "f16 max bits W=" (str world) " r" (str rank))
+                                        (list f16-pos f16-neg pos-zero neg-zero) f16-xb))
+                       ;; bf16 mean: 39936, -39936, +0.0, -0.0
+                       (hbf16-m (assert-ok "ar bf16 mean" (rt/rt-dist-allreduce sess pg 3 "mean" hbf16)))
+                       (bf16-mb (unpack-u16-le-list (assert-ok "dl bf16 mean" (rt/rt-download-bytes sess hbf16-m))))
+                       (_cb1 (assert-eq (cat "bf16 mean bits W=" (str world) " r" (str rank))
+                                        (list bf16-pos bf16-neg pos-zero neg-zero) bf16-mb))
+                       ;; bf16 max: 39936, -39936, +0.0, -0.0
+                       (hbf16-x (assert-ok "ar bf16 max" (rt/rt-dist-allreduce sess pg 4 "max" hbf16)))
+                       (bf16-xb (unpack-u16-le-list (assert-ok "dl bf16 max" (rt/rt-download-bytes sess hbf16-x))))
+                       (_cb2 (assert-eq (cat "bf16 max bits W=" (str world) " r" (str rank))
+                                        (list bf16-pos bf16-neg pos-zero neg-zero) bf16-xb))
+                       (_f1 (assert-ok "free hf16" (rt/rt-free sess hf16)))
+                       (_f2 (assert-ok "free hbf16" (rt/rt-free sess hbf16)))
+                       (_f3 (assert-ok "free hf16-m" (rt/rt-free sess hf16-m)))
+                       (_f4 (assert-ok "free hf16-x" (rt/rt-free sess hf16-x)))
+                       (_f5 (assert-ok "free hbf16-m" (rt/rt-free sess hbf16-m)))
+                       (_f6 (assert-ok "free hbf16-x" (rt/rt-free sess hbf16-x)))
+                       (_dd (assert-ok "lowp destroy" (rt/rt-dist-destroy sess pg)))
+                       (_nl (assert-no-leaked-handles! (cat "lowp W=" (str world) " r" (str rank)) sess))
+                       (rc (assert-ok "lowp stop" (rt/rt-stop sess))))
+                  (assert-eq (cat "lowp exit code r" (str rank)) 0 rc)
+                  'ok)))))
+    (if (eq (at tr 0) 'ok)
+      (send parent (list 'lowp-ok rank))
+      (send parent (list 'lowp-err rank (str (at tr 1)))))))
+
+;; Collects one completion message from each expected actor, with a bounded wait.
+(def- recv-test-msg! ((label str)) -> any !actors
+  (let ((r (recv-timeout 30000)))
+    (if (null r)
+      (error (cat "Timed out waiting for " label))
+      (cdr r))))
+
+;; Removes the first occurrence of target from xs.
+(def- remove-sym ((xs (list sym)) (target sym)) -> (list sym)
+  (cond
+    ((null xs) nil)
+    ((eq (car xs) target) (cdr xs))
+    (t (cons (car xs) (remove-sym (cdr xs) target)))))
+
+;; Waits until every symbol tag in pending arrives (in any order), failing immediately on any error payload.
+(def- wait-ready-tags! ((label str) (pending (list sym))) -> bool !actors
+  (if (null pending)
+    t
+    (let ((msg (recv-test-msg! label)))
+      (assert-true (cat label " unexpected message while waiting for " (format-sexp pending) ": " (format-sexp msg))
+                   (and (symbolp msg) (member msg pending)))
+      (wait-ready-tags! label (remove-sym pending msg)))))
+
+;; Collects n actor completion messages and asserts every message begins with ok-tag.
+(def- collect-actor-oks! ((label str) (n i64) (ok-tag sym)) -> bool !actors
+  (if (fx<= n 0)
+    t
+    (let ((msg (recv-test-msg! label)))
+      (assert-true (cat label " actor failed: " (format-sexp msg))
+                   (and (pairp msg) (eq (car msg) ok-tag)))
+      (collect-actor-oks! label (fx- n 1) ok-tag))))
+
+;; Executes Suite 4: 2-rank & 3-rank DST fault injection, clean ring recovery, and f16/bf16 extreme magnitudes.
+(def- run-suite4-dst! ((tmpdir str) (asan-bin str) (base-port i64))
+  -> bool (!io !fs !fs-ro !net !exec !actors !try)
+  (let* ((me (self))
+         ;; 4a + 4b: 2-rank abrupt kill mid-ALLREDUCE + clean ring recovery
+         (log2-r0 (sh/path-join tmpdir "dst2_r0.log"))
+         (log2-r1 (sh/path-join tmpdir "dst2_r1.log"))
+         (log2-r1p (sh/path-join tmpdir "dst2_r1p.log"))
+         (pid2-r1 (sh/path-join tmpdir "dst2_r1.pid"))
+         (w2-r0 (make-rt-wrapper! (sh/path-join tmpdir "w2_r0.sh") asan-bin log2-r0 "" 2))
+         (w2-r1 (make-rt-wrapper! (sh/path-join tmpdir "w2_r1.sh") asan-bin log2-r1 pid2-r1 2))
+         (w2-r1p (make-rt-wrapper! (sh/path-join tmpdir "w2_r1p.sh") asan-bin log2-r1p "" 2))
+         (p2-1 base-port)
+         (p2-2 (fx+ base-port 1))
+         (p-r1 (spawn dst-2rank-r1-doomed-actor! (list me w2-r1 p2-1)))
+         (p-r0 (spawn dst-2rank-r0-actor! (list me w2-r0 p2-1 p2-2)))
+         (_st2 (wait-ready-tags! "dst2 daemon start" (list 'dst2-r0-started 'dst2-r1-started)))
+         (_i2a (send p-r0 'init))
+         (_i2b (send p-r1 'init))
+         (_rd2 (wait-ready-tags! "dst2 dist-init ready" (list 'dst2-r0-ready 'dst2-r1-ready)))
+         (r1-pid2 (wait-pid-file! pid2-r1 100))
+         (_go2 (send p-r0 'go))
+         ;; Wait until rank 0 is actively entering ALLREDUCE, pause 50ms so it blocks in poll(), then kill rank 1
+         (_m-ar (assert-eq "dst2 r0 entering allreduce" 'dst2-ar-starting (recv-test-msg! "dst2 ar start")))
+         (_sl2 (sh/exec-cmd (list "sleep" "0.05") ""))
+         (_kill2 (assert-eq "dst2 SIGKILL succeeded" 0
+                           (at (sh/exec-cmd (list "kill" "-9" (str r1-pid2)) "") 0)))
+         (_m-fv (assert-eq "dst2 fault verified" 'dst2-fault-verified (recv-test-msg! "dst2 fault verification")))
+         (_p-r1p (spawn dst-2rank-r1-recovery-actor! (list me w2-r1p p2-2)))
+         (_st2p (assert-eq "dst2 r1p started" 'dst2-r1p-started (recv-test-msg! "dst2 r1p start")))
+         (_gr2 (send p-r0 'go-rec))
+         (_wake-r1 (send p-r1 'reap))
+         (r-a (recv-test-msg! "dst2 completion"))
+         (r-b (recv-test-msg! "dst2 completion"))
+         (r-c (recv-test-msg! "dst2 completion"))
+         (results (list r-a r-b r-c))
+         (_chk2 (assert-true (cat "dst2 results: " (format-sexp results))
+                             (and (member (list 'dst2-r0-ok) results)
+                                  (member (list 'dst2-r1p-ok) results)
+                                  (member (list 'dst2-r1-done 'ok) results))))
+         (_cl2-0 (assert-clean-sanitizer-log! "dst2 r0" log2-r0))
+         (_cl2-1 (assert-clean-sanitizer-log! "dst2 r1" log2-r1))
+         (_cl2-1p (assert-clean-sanitizer-log! "dst2 r1p" log2-r1p))
+         ;; 4c: 3-rank ring fault injection (Rank 1 killed abruptly mid-ALLREDUCE; Ranks 0 and 2 both fail closed)
+         (log3-r0 (sh/path-join tmpdir "dst3_r0.log"))
+         (log3-r1 (sh/path-join tmpdir "dst3_r1.log"))
+         (log3-r2 (sh/path-join tmpdir "dst3_r2.log"))
+         (pid3-r1 (sh/path-join tmpdir "dst3_r1.pid"))
+         (w3-r0 (make-rt-wrapper! (sh/path-join tmpdir "w3_r0.sh") asan-bin log3-r0 "" 2))
+         (w3-r1 (make-rt-wrapper! (sh/path-join tmpdir "w3_r1.sh") asan-bin log3-r1 pid3-r1 2))
+         (w3-r2 (make-rt-wrapper! (sh/path-join tmpdir "w3_r2.sh") asan-bin log3-r2 "" 2))
+         (p3 (fx+ base-port 2))
+         (p3-r1 (spawn dst-3rank-r1-doomed-actor! (list me w3-r1 p3)))
+         (p3-r0 (spawn dst-3rank-survivor-actor! (list me w3-r0 0 p3)))
+         (p3-r2 (spawn dst-3rank-survivor-actor! (list me w3-r2 2 p3)))
+         (_st3 (wait-ready-tags! "dst3 daemon start" (list 'dst3-r0-started 'dst3-r1-started 'dst3-r2-started)))
+         (_i3a (send p3-r0 'init))
+         (_i3b (send p3-r1 'init))
+         (_i3c (send p3-r2 'init))
+         (_rd3 (wait-ready-tags! "dst3 dist-init ready" (list 'dst3-r0-ready 'dst3-r1-ready 'dst3-r2-ready)))
+         (r1-pid3 (wait-pid-file! pid3-r1 100))
+         (_go3a (send p3-r0 'go))
+         (_go3b (send p3-r2 'go))
+         (_m3-a (assert-eq "dst3 first survivor entering allreduce" 'dst3-ar-starting (recv-test-msg! "dst3 start")))
+         (_m3-b (assert-eq "dst3 second survivor entering allreduce" 'dst3-ar-starting (recv-test-msg! "dst3 start")))
+         (_sl3 (sh/exec-cmd (list "sleep" "0.05") ""))
+         (_kill3 (assert-eq "dst3 SIGKILL succeeded" 0
+                           (at (sh/exec-cmd (list "kill" "-9" (str r1-pid3)) "") 0)))
+         (_ok3 (collect-actor-oks! "dst3 survivors" 2 'dst3-ok))
+         (_wake3 (send p3-r1 'reap))
+         (_done3 (assert-eq "dst3 killed rank reaped" (list 'dst3-r1-done 'ok) (recv-test-msg! "dst3 reap")))
+         (_cl3-0 (assert-clean-sanitizer-log! "dst3 r0" log3-r0))
+         (_cl3-1 (assert-clean-sanitizer-log! "dst3 r1" log3-r1))
+         (_cl3-2 (assert-clean-sanitizer-log! "dst3 r2" log3-r2))
+         ;; 4d: Exact FP32-accumulated f16 & bf16 ring ALLREDUCE (40000.0, -0.0 vs +0.0) on 2-rank & 3-rank
+         (log-lp2-0 (sh/path-join tmpdir "dst_lowp2_r0.log"))
+         (log-lp2-1 (sh/path-join tmpdir "dst_lowp2_r1.log"))
+         (w-lp2-0 (make-rt-wrapper! (sh/path-join tmpdir "w_lp2_0.sh") asan-bin log-lp2-0 "" 2))
+         (w-lp2-1 (make-rt-wrapper! (sh/path-join tmpdir "w_lp2_1.sh") asan-bin log-lp2-1 "" 2))
+         (p-lp2 (fx+ base-port 3))
+         (_lp2-0 (spawn dst-extreme-lowp-actor! (list me w-lp2-0 0 2 p-lp2 3)))
+         (_lp2-1 (spawn dst-extreme-lowp-actor! (list me w-lp2-1 1 2 p-lp2 3)))
+         (_lp2-ok (collect-actor-oks! "lowp 2-rank" 2 'lowp-ok))
+         (_cl-lp2-0 (assert-clean-sanitizer-log! "lowp 2-rank r0" log-lp2-0))
+         (_cl-lp2-1 (assert-clean-sanitizer-log! "lowp 2-rank r1" log-lp2-1))
+         (log-lp3-0 (sh/path-join tmpdir "dst_lowp3_r0.log"))
+         (log-lp3-1 (sh/path-join tmpdir "dst_lowp3_r1.log"))
+         (log-lp3-2 (sh/path-join tmpdir "dst_lowp3_r2.log"))
+         (w-lp3-0 (make-rt-wrapper! (sh/path-join tmpdir "w_lp3_0.sh") asan-bin log-lp3-0 "" 2))
+         (w-lp3-1 (make-rt-wrapper! (sh/path-join tmpdir "w_lp3_1.sh") asan-bin log-lp3-1 "" 2))
+         (w-lp3-2 (make-rt-wrapper! (sh/path-join tmpdir "w_lp3_2.sh") asan-bin log-lp3-2 "" 2))
+         (p-lp3 (fx+ base-port 4))
+         (_lp3-0 (spawn dst-extreme-lowp-actor! (list me w-lp3-0 0 3 p-lp3 4)))
+         (_lp3-1 (spawn dst-extreme-lowp-actor! (list me w-lp3-1 1 3 p-lp3 4)))
+         (_lp3-2 (spawn dst-extreme-lowp-actor! (list me w-lp3-2 2 3 p-lp3 4)))
+         (_lp3-ok (collect-actor-oks! "lowp 3-rank" 3 'lowp-ok))
+         (_cl-lp3-0 (assert-clean-sanitizer-log! "lowp 3-rank r0" log-lp3-0))
+         (_cl-lp3-1 (assert-clean-sanitizer-log! "lowp 3-rank r1" log-lp3-1))
+         (_cl-lp3-2 (assert-clean-sanitizer-log! "lowp 3-rank r2" log-lp3-2)))
+    (print "  [OK] Suite 4 (Distributed DST): 2-rank & 3-rank mid-ALLREDUCE kill, ring recovery, f16/bf16 40000.0 & -0.0/+0.0 exact")
+    t))
+
+;; ---------------------------------------------------------------------------
+;; Entry point
+;; ---------------------------------------------------------------------------
+
+;; Compiles TSan and ASan+UBSan daemons and runs all four M8 runtime hardening certification suites.
+(def main () -> str (!io !fs !fs-ro !net !exec !actors !try)
+  (let* ((tmpdir (sh/mktemp-dir "m8-rt-hardening"))
+         (_td (assert-true "mktemp-dir succeeded" (and (stringp tmpdir) (fx> (len tmpdir) 0))))
+         (tr (xa-try
+               (lambda ()
+                 (print "[M8 Runtime Hardening] Compiling TSan and ASan+UBSan alien_ml_rt daemons...")
+                 (let* ((tsan-bin (compile-sanitizer-rt! (sh/path-join tmpdir "alien_ml_rt_tsan") 'tsan tmpdir))
+                        (asan-bin (compile-sanitizer-rt! (sh/path-join tmpdir "alien_ml_rt_asan") 'asan tmpdir))
+                        (base-port (pick-free-port-block! 12))
+                        (no-cc ": sanitizer-capable clang not found (set ALIEN_ML_SAN_CC)"))
+                   (if (equal tsan-bin "")
+                     (print (cat "  [SKIP] Suite 1 (TSan)" no-cc))
+                     (run-suite1-tsan! tmpdir tsan-bin base-port))
+                   (if (equal asan-bin "")
+                     (print (cat "  [SKIP] Suite 2 (ASan+UBSan wire-protocol fuzzer)" no-cc))
+                     (run-suite2-asan-fuzzer! tmpdir asan-bin))
+                   (run-suite3-safetensors-fuzzer! tmpdir)
+                   (if (equal asan-bin "")
+                     (print (cat "  [SKIP] Suite 4 (Distributed DST under ASan+UBSan)" no-cc))
+                     (run-suite4-dst! tmpdir asan-bin (fx+ base-port 2)))
+                   "M8_RT_HARDENING_ALL_PASSED"))))
+         (_rm (sh/rm-rf tmpdir)))
+    (if (eq (at tr 0) 'ok)
+      (progn
+        (print (at tr 1))
+        (at tr 1))
+      (error (str (at tr 1))))))

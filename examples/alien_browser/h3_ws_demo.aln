@@ -1,0 +1,140 @@
+;;; examples/alien_browser/h3_ws_demo.aln -- Live Loopback HTTP/3 (QUIC) + WebSocket + CSP + Download Quarantine E2E
+;;; Build & run: build/alien --acr --lib-dir lib -O2 --file examples/alien_browser/h3_ws_demo.aln --bin /tmp/ab_h3ws && /tmp/ab_h3ws --call main
+;;; Exercises live end-to-end:
+;;;   1. Real loopback RFC 9000/9114 HTTP/3 over QUIC (`acr_h3` server <-> `net_live/net-live-fetch-h3`) with
+;;;      32-byte Ed25519 peer public key pin, RFC 9114 `:authority` verification, and AML + CSP headers!
+;;;   2. Wrong-key QUIC pin rejection and non-HTTPS scheme rejection (`ERR_H3_SCHEME`).
+;;;   3. Real loopback RFC 6455 WebSocket (`acr_ws` server <-> `net_live/net-live-ws-exchange`) with
+;;;      CAP_NET + origin-allowlist enforcement, live text frame echo, and fail-closed cap/origin denial.
+;;;   4. Live CSP Level 3 header parsing + strictest intersection + `frame-ancestors 'none'` + `nosniff` +
+;;;      one-shot `CAP_DOWNLOAD` quarantine staging with traversal sanitization & replay denial.
+
+(import result :as res)
+(import acr_quic :as q)
+(import acr_h3 :as h3)
+(import acr_ws :as ws)
+(import browser.verify_sec :as vs)
+(import browser.limits :as lim)
+(import browser.sec_url :as u)
+(import browser.net_cache :as nc)
+(import browser.csp :as csp)
+(import browser.net_live :as nl)
+
+(def- sample-h3-aml () -> str
+  "(aml 1 (head (title \"HTTP/3 Live\") (caps none)) (view (page (h1 \"AlienBrowser HTTP/3\") (p \"QUIC 0-RTT verified.\"))))")
+
+(def- h3-handler ((r h3/H3Request)) -> h3/H3Response
+  (let ((p (h3/h3request-path r))
+        (auth (h3/h3request-authority r)))
+    (if (equal p "/app")
+      (h3/make-h3response 200
+        (list (cons "content-type" "application/vnd.alien.aml")
+              (cons "content-security-policy" "default-src 'self'; script-src 'none'; frame-ancestors 'none'")
+              (cons "x-content-type-options" "nosniff")
+              (cons "referrer-policy" "no-referrer")
+              (cons "x-seen-authority" auth))
+        (sample-h3-aml))
+      (h3/make-h3response 404 (list (cons "content-type" "text/plain")) "not found"))))
+
+(def- ws-echo-handler ((conn ws/WsConn)) -> bool !actors
+  (let ((msg (ws/acr-ws-recv-timeout conn 3000)))
+    (if (null msg)
+      nil
+      (let ((_ (ws/acr-ws-send-text conn (cat "echo:" (ws/wsmessage-data msg)))))
+        (ws/acr-ws-close conn 1000 "bye")))))
+
+(def- check ((ok bool) (msg str)) -> i64 !io
+  (if ok
+    0
+    (progn (print (cat "[FAIL] h3_ws_demo: " msg "\n")) 1)))
+
+(def- flip-first-byte ((s str)) -> str
+  (if (= (len s) 0)
+    ""
+    (let* ((b0 (fxxor (byte s 0) 255))
+           ((sb !strbuf) (strbuf-new (len s)))
+           ((sb1 !strbuf) (strbuf-push-byte! sb b0)))
+      (strbuf-to-str (strbuf-push-str! sb1 (sub s 1 (len s)))))))
+
+(def main () -> i64 (!io !fs-ro !actors !try !dyn)
+  (let* ((lims (lim/browser-default-limits))
+         (upol (u/make-urlpolicy t t t 2048))
+         ;; 1. Boot live loopback HTTP/3 QUIC server with freshly minted Ed25519 identity.
+         (id (q/quic-new-identity))
+         (pub (q/quicidentity-pub id))
+         (bad-pub (flip-first-byte pub))
+         (scfg (q/quic-server-config id "h3"))
+         (hsrv (h3/acr-h3-start "127.0.0.1" 0 scfg h3-handler)))
+    (if (null hsrv)
+      (progn (print "[FAIL] h3_ws_demo: acr-h3-start failed\n") 1)
+      (let* ((hport (h3/acr-h3-port hsrv))
+             (hurl (cat "https://127.0.0.1:" (str hport) "/app"))
+             (f0 0)
+             ;; Live H3 fetch with valid 32B pinned peer public key!
+             (h3-res (nl/net-live-fetch-h3 hurl pub upol lims 10000))
+             (f1 (+ f0 (match h3-res
+                         ((res/Err e) (progn (print (cat "[FAIL] H3 fetch: " e "\n")) 1))
+                         ((res/Ok resp)
+                          (let* ((hdrs (nl/livefetchresp-headers resp))
+                                 (pol (csp/csp-from-headers hdrs))
+                                 (orig (nl/livefetchresp-final-origin resp))
+                                 (evil (u/make-origin (vs/SCHEME-HTTPS) "https" "evil.invalid" 443 nil))
+                                 (ok-all (and (= (nl/livefetchresp-status resp) 200)
+                                              (equal (nl/livefetchresp-body resp) (sample-h3-aml))
+                                              (equal (get-or hdrs "x-seen-authority" "") (cat "127.0.0.1:" (str hport)))
+                                              (not (csp/csp-allows-framing? pol orig evil))
+                                              (not (csp/csp-allows-resource? pol (csp/RES-SCRIPT) orig "https://evil.invalid/x.js" "" ""))
+                                              (csp/csp-nosniff-mime-ok? pol (csp/RES-IMG) "image/png")
+                                              (not (csp/csp-nosniff-mime-ok? pol (csp/RES-SCRIPT) "text/plain")))))
+                            (check ok-all "H3 200 + authority + CSP3 + nosniff"))))))
+             ;; Live H3 wrong-key pin rejection (fail-closed!)
+             (h3-bad (nl/net-live-fetch-h3 hurl bad-pub upol lims 3000))
+             (f2 (+ f1 (check (match h3-bad ((res/Err _) t) ((res/Ok _) nil)) "H3 wrong-key pin rejected")))
+             ;; H3 scheme rejection (http:// refused)
+             (h3-http (nl/net-live-fetch-h3 (cat "http://127.0.0.1:" (str hport) "/app") pub upol lims 1000))
+             (f3 (+ f2 (check (match h3-http ((res/Err _) t) ((res/Ok _) nil)) "H3 http:// scheme rejected")))
+             (_ (h3/acr-h3-stop hsrv))
+             ;; 2. Boot live loopback WebSocket server & exercise net-live-ws-exchange!
+             (wsrv (ws/acr-ws-serve 0 ws-echo-handler)))
+        (if (null wsrv)
+          (progn (print "[FAIL] h3_ws_demo: acr-ws-serve failed\n") 1)
+          (let* ((wport (ws/acr-ws-port wsrv))
+                 (wurl (cat "http://127.0.0.1:" (str wport) "/ws"))
+                 (orig (u/make-origin (vs/SCHEME-HTTP) "http" "127.0.0.1" wport nil))
+                 (other-orig (u/make-origin (vs/SCHEME-HTTP) "http" "other.invalid" 80 nil))
+                 (https-orig (u/make-origin (vs/SCHEME-HTTPS) "https" "127.0.0.1" 443 nil))
+                 (allow (list (u/origin-to-str orig)))
+                 (ws-cap (fxor (nc/CAP-NET-WS) (lim/CAP-NET-SAME-ORIGIN)))
+                 (ws-ok (nl/net-live-ws-exchange wurl ws-cap orig allow "hello-v5" upol 5000))
+                 (f4 (+ f3 (match ws-ok
+                             ((res/Ok s) (check (equal s "echo:hello-v5") (cat "WS echo mismatch: " s)))
+                             ((res/Err e) (progn (print (cat "[FAIL] WS err: " e "\n")) 1)))))
+                 (ws-nocap (nl/net-live-ws-exchange wurl (lim/CAP-NET-SAME-ORIGIN) orig allow "blocked" upol 2000))
+                 (f5 (+ f4 (check (match ws-nocap ((res/Err _) t) ((res/Ok _) nil)) "WS denied without CAP_NET_WS")))
+                 (ws-badorg (nl/net-live-ws-exchange wurl (fxor (nc/CAP-NET-WS) (lim/CAP-NET-ALLOWLIST))
+                              other-orig (list "http://nope.invalid") "blocked" upol 2000))
+                 (ws-mixed (nl/net-live-ws-exchange wurl (fxor (nc/CAP-NET-WS) (lim/CAP-NET-ALLOWLIST))
+                             https-orig allow "blocked" upol 2000))
+                 (f6 (+ f5 (check (and (match ws-badorg ((res/Err _) t) ((res/Ok _) nil))
+                                       (match ws-mixed ((res/Err _) t) ((res/Ok _) nil)))
+                             "WS denied cross-origin & HTTPS->HTTP mixed-content")))
+                 (_ (ws/acr-ws-stop wsrv))
+                 ;; 3. Download quarantine staging: traversal sanitize, exec block, one-shot replay denial!
+                 (dg0 (csp/download-grant-new orig 4096))
+                 (dq-exec (csp/download-stage-quarantined dg0 "run.elf" "application/x-elf" "ELF"))
+                 (f7 (+ f6 (check (match dq-exec ((res/Err _) t) ((res/Ok _) nil)) "Download executable MIME blocked")))
+                 (dq-ok (csp/download-stage-quarantined dg0 "../../etc/passwd" "text/plain" "safe-data"))
+                 (f8 (+ f7 (match dq-ok
+                             ((res/Err e) (progn (print (cat "[FAIL] download stage: " e "\n")) 1))
+                             ((res/Ok out)
+                              (let* ((art (csp/downloadoutcome-artifact out))
+                                     (dg1 (csp/downloadoutcome-grant out))
+                                     (replay (csp/download-stage-quarantined dg1 "again.txt" "text/plain" "x")))
+                                (check (and (equal (csp/downloadartifact-safe-name art) "passwd")
+                                            (not (csp/downloadartifact-exec-allowed art))
+                                            (equal (csp/downloadartifact-sha256 art) (sha256 "safe-data"))
+                                            (match replay ((res/Err _) t) ((res/Ok _) nil)))
+                                  "Download sanitize + non-exec + SHA-256 + one-shot replay denied")))))))
+            (if (= f8 0)
+              (progn (print "[PASS] h3_ws_demo: Live HTTP/3 QUIC + WebSocket + CSP3 + Download Quarantine E2E PASSED!\n") 0)
+              f8)))))))

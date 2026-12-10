@@ -1,0 +1,161 @@
+;;; tests/acr/t_perf_acr_http_home_rr.aln -- Accepted connections home round-robin across worker epoll shards.
+;;; One acceptor spawns every connection actor on its own worker. A connection's first wait homes its socket on a
+;;; worker shard chosen round-robin (rt_acr_reactor_lock_route); homing it on the waiting worker's own shard instead
+;;; puts every connection on one shard and leaves the other workers' pollers idle (keep-alive HTTP lost about a fifth
+;;; of its throughput that way). Native main opens 8 keep-alive connections one at a time, each served once, then
+;;; maps every established server-side socket (by inode, from /proc/net/tcp) to the epoll instance that registered it
+;;; (/proc/self/fdinfo). Every socket must be registered, and with 4 or more workers the 8 must span at least 3
+;;; instances with at most 3 on any one.
+;;; Run: ALIEN_ACR_WORKERS=4 /tmp/t_perf_acr_http_home_rr (Linux /proc).
+
+(import acr_net :as net)
+(import acr_http :as http)
+
+;; Value of hex digit byte b (0-9, A-F, a-f), or -1.
+(def- hex-val ((b i64)) -> i64
+  (cond
+    ((and (fx>= b 48) (fx<= b 57)) (fx- b 48))
+    ((and (fx>= b 65) (fx<= b 70)) (fx- b 55))
+    ((and (fx>= b 97) (fx<= b 102)) (fx- b 87))
+    (t -1)))
+
+;; Hex value of s[i..n) accumulated onto acc.
+(def- hex-loop ((s str) (i i64) (n i64) (acc i64)) -> i64
+  (if (fx>= i n) acc (hex-loop s (fx+ i 1) n (fx+ (fx* acc 16) (hex-val (byte s i))))))
+
+;; True for the space and tab bytes that separate /proc table fields.
+(def- blank-p ((b i64)) -> bool
+  (or (fx= b 32) (fx= b 9)))
+
+;; Index just past the field of s starting at i.
+(def- field-end ((s str) (i i64)) -> i64
+  (if (or (fx>= i (len s)) (blank-p (byte s i))) i (field-end s (fx+ i 1))))
+
+;; Blank-separated fields of s from i on, in order.
+(def- fields-loop ((s str) (i i64) (acc (list str))) -> (list str)
+  (cond
+    ((fx>= i (len s)) (reverse acc))
+    ((blank-p (byte s i)) (fields-loop s (fx+ i 1) acc))
+    (t (let ((e (field-end s i))) (fields-loop s e (cons (sub s i e) acc))))))
+
+;; Lines of s from i on, without their newlines.
+(def- lines-loop ((s str) (i i64) (acc (list str))) -> (list str)
+  (if (fx>= i (len s))
+    (reverse acc)
+    (let* ((nl (string-find s "\n" i)) (e (if (fx< nl 0) (len s) nl)))
+      (lines-loop s (fx+ e 1) (cons (sub s i e) acc)))))
+
+;; True when x is an element of xs.
+(def- int-member-p ((x i64) (xs (list i64))) -> bool
+  (and (not (null xs)) (or (fx= x (car xs)) (int-member-p x (cdr xs)))))
+
+;; Inodes of the established TCP sockets bound locally to port, from the lines of /proc/net/tcp.
+(def- server-inodes ((lines (list str)) (port i64) (acc (list i64))) -> (list i64)
+  (if (null lines)
+    acc
+    (let* ((f (fields-loop (car lines) 0 nil))
+           (local (if (fx>= (len f) 10) (nth 1 f) ""))
+           (colon (string-find local ":" 0)))
+      (server-inodes (cdr lines) port
+        (if (and (fx> colon 0) (equal (nth 3 f) "01") (fx= (hex-loop local (fx+ colon 1) (len local) 0) port))
+          (cons (int (nth 9 f)) acc)
+          acc)))))
+
+;; Socket inode behind this process's fd n, or -1 when n is not a socket.
+(def- fd-socket-inode ((n i64)) -> i64 !fs-ro
+  (let ((target (sys-readlink (cat "/proc/self/fd/" (str n)))))
+    (if (and (not (null target)) (fx> (len target) 9) (string-eq-at target 0 "socket:["))
+      (int (sub target 8 (fx- (len target) 1)))
+      -1)))
+
+;; Target fds registered in an epoll instance, from the tfd lines of its fdinfo.
+(def- epoll-targets ((lines (list str)) (acc (list i64))) -> (list i64)
+  (if (null lines)
+    acc
+    (let ((f (fields-loop (car lines) 0 nil)))
+      (epoll-targets (cdr lines) (if (and (fx>= (len f) 2) (equal (car f) "tfd:")) (cons (int (nth 1 f)) acc) acc)))))
+
+;; Number of target fds whose socket inode is in server.
+(def- count-server ((tfds (list i64)) (server (list i64)) (k i64)) -> i64 !fs-ro
+  (if (null tfds)
+    k
+    (count-server (cdr tfds) server (if (int-member-p (fd-socket-inode (car tfds)) server) (fx+ k 1) k))))
+
+;; For each epoll instance among fds n..limit that registered any socket in server, how many it registered.
+(def- shard-counts ((n i64) (limit i64) (server (list i64)) (acc (list i64))) -> (list i64) !fs-ro
+  (if (fx> n limit)
+    acc
+    (let ((target (sys-readlink (cat "/proc/self/fd/" (str n)))))
+      (if (and (not (null target)) (equal target "anon_inode:[eventpoll]"))
+        (let ((k (count-server (epoll-targets (lines-loop (read-file (cat "/proc/self/fdinfo/" (str n))) 0 nil) nil)
+                   server 0)))
+          (shard-counts (fx+ n 1) limit server (if (fx> k 0) (cons k acc) acc)))
+        (shard-counts (fx+ n 1) limit server acc)))))
+
+;; Reads fd until the response so far ends with the "ok" body (t) or a read fails (nil).
+(def- read-until-ok ((fd i64) (acc str)) -> bool !io
+  (let ((chunk (net/acr-tcp-read fd 4096 2000)))
+    (if (or (null chunk) (fx= (len chunk) 0))
+      nil
+      (let ((all (cat acc chunk)))
+        (or (and (fx>= (len all) 2) (string-eq-at all (fx- (len all) 2) "ok")) (read-until-ok fd all))))))
+
+;; Opens one keep-alive connection to port and completes one request on it, returning the client socket or nil.
+(def- open-served-conn ((port i64)) -> (? i64) !io
+  (let ((fd (net/acr-tcp-connect "127.0.0.1" port 2000)))
+    (if (null fd)
+      nil
+      (progn
+        (net/acr-tcp-write fd (cat "GET /rr HTTP/1.1\r\nHost: 127.0.0.1:" (str port) "\r\nConnection: keep-alive\r\n\r\n")
+          2000)
+        (if (read-until-ok fd "") fd nil)))))
+
+;; Opens n served connections one after another, returning the client sockets that succeeded.
+(def- open-conns ((port i64) (n i64) (acc (list i64))) -> (list i64) !io
+  (if (fx<= n 0)
+    acc
+    (let ((fd (open-served-conn port)))
+      (open-conns port (fx- n 1) (if (null fd) acc (cons fd acc))))))
+
+;; Closes every client socket in fds.
+(def- close-conns ((fds (list i64))) -> bool !io
+  (if (null fds) t (progn (net/acr-tcp-close (car fds)) (close-conns (cdr fds)))))
+
+;; ALIEN_ACR_WORKERS from this process's NUL-separated environment, or 0 when unset.
+(def- env-workers () -> i64 !fs-ro
+  (let* ((env (read-file "/proc/self/environ"))
+         (key "ALIEN_ACR_WORKERS=")
+         (i (string-find env key 0)))
+    (cond
+      ((fx< i 0) 0)
+      ((and (fx> i 0) (not (fx= (byte env (fx- i 1)) 0))) 0)
+      (t (let* ((lo (fx+ i (len key))) (nul (bytes-find-byte env lo 0)) (hi (if (fx< nul 0) (len env) nul)))
+           (int (sub env lo hi)))))))
+
+;; Largest element of xs (at least m).
+(def- max-loop ((xs (list i64)) (m i64)) -> i64
+  (if (null xs) m (max-loop (cdr xs) (if (fx> (car xs) m) (car xs) m))))
+
+;; Sum of the elements of xs plus k.
+(def- sum-loop ((xs (list i64)) (k i64)) -> i64
+  (if (null xs) k (sum-loop (cdr xs) (fx+ k (car xs)))))
+
+(def xa-cli-main () (!io !fs-ro !actors !dyn)
+  (let ((srv (http/acr-http-start 0 (lambda ((req http/HttpReq)) -> http/HttpHandlerOut (http/acr-http-text 200 "ok"))
+               (map ':acceptors 1))))
+    (if (not (mapp srv))
+      (progn (print-err "FAIL t_perf_acr_http_home_rr: server did not start") 1)
+      (let* ((port (http/acr-http-port srv))
+             (conns (open-conns port 8 nil))
+             (_settle (recv-timeout 100))
+             (server (server-inodes (lines-loop (read-file "/proc/net/tcp") 0 nil) port nil))
+             (counts (shard-counts 3 1023 server nil))
+             (w (env-workers))
+             (spread-ok (or (fx< w 4) (and (fx>= (len counts) 3) (fx<= (max-loop counts 0) 3))))
+             (detail (cat "conns=" (str (len conns)) " server=" (str (len server)) " workers=" (str w)
+                          " per-shard=" (format-sexp counts))))
+        (close-conns conns)
+        (http/acr-http-stop srv)
+        (if (and (fx= (len conns) 8) (fx= (len server) 8) (fx= (sum-loop counts 0) 8) spread-ok)
+          (progn (print (cat "PASS t_perf_acr_http_home_rr: " detail)) 0)
+          (progn (print-err (cat "FAIL t_perf_acr_http_home_rr: " detail)) 1))))))

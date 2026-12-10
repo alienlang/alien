@@ -1,0 +1,432 @@
+;;; bench/dw/bench_w8a_tpch22_aql.aln -- Wave 8A Full 22-Query TPC-H SF1 Benchmark in Pure Dynamic AlienQL (T=8)
+;;; Executes ALL 22 TPC-H SF1 queries (Q1..Q22) as dynamic AlienQL S-expressions through:
+;;;   aql/dw-aql-parse-plan -> plan/dw-optimize-plan -> aql_exec_par/dw-par-eval-plan (T=8)!
+;;; Dataset is bit-identical to bench/dw/bench_w5b_rivals.py (6M lineitem, 1.5M orders, 150K customer,
+;;; 200K part, 800K partsupp, 10K supplier, 25 nation, 5 region).
+
+(import result :as res)
+(import str :as xs)
+(import dw.schema :as s)
+(import dw.column :as c)
+(import dw.aql :as aql)
+(import dw.aql_exec_par :as spar)
+
+(def- mk-schema ((nm str) (cols (list s/DwColDef))) -> s/DwSchema
+  (match (s/dw-make-schema nm (s/dw-pvec-from-list cols) (pvec-empty))
+    ((res/Ok sc) sc) ((res/Err _) (error (cat "schema err: " nm)))))
+
+(def- chunks->stripes ((sc s/DwSchema) (chs (pvec c/DwChunk)) (i i64) (n i64) (acc (pvec c/DwStripe))) -> (pvec c/DwStripe)
+  (if (fx>= i n) acc
+    (let* ((end (let ((e (fx+ i 32))) (if (fx> e n) n e)))
+           (sub (slice-pvec chs i end (pvec-empty))))
+      (chunks->stripes sc chs end n (pvec-push acc (c/dw-stripe-from-chunks (i64-vec-make 0 0) sc sub 0))))))
+
+(def- slice-pvec ((v (pvec c/DwChunk)) (i i64) (hi i64) (acc (pvec c/DwChunk))) -> (pvec c/DwChunk)
+  (if (fx>= i hi) acc (slice-pvec v (fx+ i 1) hi (pvec-push acc (pvec-ref v i)))))
+
+;; 1. region (5)
+(def- build-region () -> c/DwTable
+  (let* ((sc (mk-schema "region" (list (s/make-dwcoldef "r_regionkey" (s/DwI64) nil))))
+         (rk (i64-vec-make 5 0))
+         (rk1 (i64-vec-set (i64-vec-set (i64-vec-set (i64-vec-set (i64-vec-set rk 0 0) 1 1) 2 2) 3 3) 4 4))
+         (ch (c/make-dwchunk 5 (pvec-push (pvec-empty) (c/ChunkI64 rk1 nil)))))
+    (c/dw-table-from-stripes sc (pvec-push (pvec-empty) (c/dw-stripe-from-chunks (i64-vec-make 0 0) sc (pvec-push (pvec-empty) ch) 0)))))
+
+;; 2. nation (25)
+(def- fill-nat ((i i64) (nk !i64-vec) (rk !i64-vec)) -> c/DwChunk
+  (if (fx>= i 25)
+    (c/make-dwchunk 25 (pvec-push (pvec-push (pvec-empty) (c/ChunkI64 nk nil)) (c/ChunkI64 rk nil)))
+    (fill-nat (fx+ i 1) (i64-vec-set nk i i) (i64-vec-set rk i (fxmod i 5)))))
+
+(def- build-nation () -> c/DwTable
+  (let* ((sc (mk-schema "nation" (list (s/make-dwcoldef "n_nationkey" (s/DwI64) nil)
+                                       (s/make-dwcoldef "n_regionkey" (s/DwI64) nil))))
+         (ch (fill-nat 0 (i64-vec-make 25 0) (i64-vec-make 25 0))))
+    (c/dw-table-from-stripes sc (pvec-push (pvec-empty) (c/dw-stripe-from-chunks (i64-vec-make 0 0) sc (pvec-push (pvec-empty) ch) 0)))))
+
+;; 3. supplier (10,000)
+(def- fill-supp-ch ((base i64) (nr i64) (i i64) (sk !i64-vec) (nk !i64-vec) (bal !f64-vec) (cmp !i32-vec)) -> c/DwChunk
+  (if (fx>= i nr)
+    (c/make-dwchunk nr (s/dw-pvec-from-list (list (c/ChunkI64 sk nil) (c/ChunkI64 nk nil) (c/ChunkF64 bal nil) (c/ChunkI32 cmp nil))))
+    (let ((g (fx+ base i)))
+      (fill-supp-ch base nr (fx+ i 1)
+                    (i64-vec-set sk i g)
+                    (i64-vec-set nk i (fxmod (fx+ (fx+ (fx* g 7) (fx* (fx/ g 25) 3)) 3) 25))
+                    (f64-vec-set bal i (f64 (fx- (fxmod (fx* g 37) 10000) 1000)))
+                    (i32-vec-set cmp i (if (fx= (fxmod g 97) 17) 1 0))))))
+
+(def- build-supp-chs ((base i64) (n i64) (acc (pvec c/DwChunk))) -> (pvec c/DwChunk)
+  (if (fx>= base n) acc
+    (let ((nr (let ((r (fx- n base))) (if (fx> r 2048) 2048 r))))
+      (build-supp-chs (fx+ base nr) n
+                      (pvec-push acc (fill-supp-ch base nr 0 (i64-vec-make nr 0) (i64-vec-make nr 0)
+                                                   (f64-vec-make nr 0.0) (i32-vec-make nr 0)))))))
+
+(def- build-supplier () -> c/DwTable
+  (let* ((sc (mk-schema "supplier" (list (s/make-dwcoldef "s_suppkey" (s/DwI64) nil)
+                                         (s/make-dwcoldef "s_nationkey" (s/DwI64) nil)
+                                         (s/make-dwcoldef "s_acctbal" (s/DwF64) nil)
+                                         (s/make-dwcoldef "s_complaint" (s/DwI32) nil))))
+         (chs (build-supp-chs 0 10000 (pvec-empty))))
+    (c/dw-table-from-stripes sc (chunks->stripes sc chs 0 (pvec-len chs) (pvec-empty)))))
+
+;; 4. customer (150,000)
+(def- fill-cust-ch ((base i64) (nr i64) (i i64) (ck !i64-vec) (nk !i64-vec) (seg !i32-vec) (bal !f64-vec) (cc !i32-vec)) -> c/DwChunk
+  (if (fx>= i nr)
+    (c/make-dwchunk nr (s/dw-pvec-from-list (list (c/ChunkI64 ck nil) (c/ChunkI64 nk nil) (c/ChunkI32 seg nil)
+                                                  (c/ChunkF64 bal nil) (c/ChunkI32 cc nil))))
+    (let ((g (fx+ base i)))
+      (fill-cust-ch base nr (fx+ i 1)
+                    (i64-vec-set ck i g)
+                    (i64-vec-set nk i (fxmod (fx+ (fx+ (fx* g 13) (fx* (fx/ g 25) 7)) 5) 25))
+                    (i32-vec-set seg i (fxmod (fx+ (fx* g 3) (fx/ g 5)) 5))
+                    (f64-vec-set bal i (f64 (fx- (fxmod (fx* g 53) 11000) 1000)))
+                    (i32-vec-set cc i (fx+ 10 (fxmod (fx+ (fx* g 11) (fx/ g 25)) 25)))))))
+
+(def- build-cust-chs ((base i64) (n i64) (acc (pvec c/DwChunk))) -> (pvec c/DwChunk)
+  (if (fx>= base n) acc
+    (let ((nr (let ((r (fx- n base))) (if (fx> r 2048) 2048 r))))
+      (build-cust-chs (fx+ base nr) n
+                      (pvec-push acc (fill-cust-ch base nr 0 (i64-vec-make nr 0) (i64-vec-make nr 0)
+                                                   (i32-vec-make nr 0) (f64-vec-make nr 0.0) (i32-vec-make nr 0)))))))
+
+(def- build-customer () -> c/DwTable
+  (let* ((sc (mk-schema "customer" (list (s/make-dwcoldef "c_custkey" (s/DwI64) nil)
+                                         (s/make-dwcoldef "c_nationkey" (s/DwI64) nil)
+                                         (s/make-dwcoldef "c_mktsegment" (s/DwI32) nil)
+                                         (s/make-dwcoldef "c_acctbal" (s/DwF64) nil)
+                                         (s/make-dwcoldef "c_phone_cc" (s/DwI32) nil))))
+         (chs (build-cust-chs 0 150000 (pvec-empty))))
+    (c/dw-table-from-stripes sc (chunks->stripes sc chs 0 (pvec-len chs) (pvec-empty)))))
+
+;; 5. part (200,000)
+(def- fill-part-ch ((base i64) (nr i64) (i i64) (pk !i64-vec) (sz !i32-vec) (ty !i32-vec)
+                    (br !i32-vec) (cn !i32-vec) (gr !i32-vec) (fo !i32-vec)) -> c/DwChunk
+  (if (fx>= i nr)
+    (c/make-dwchunk nr (s/dw-pvec-from-list (list (c/ChunkI64 pk nil) (c/ChunkI32 sz nil) (c/ChunkI32 ty nil)
+                                                  (c/ChunkI32 br nil) (c/ChunkI32 cn nil) (c/ChunkI32 gr nil) (c/ChunkI32 fo nil))))
+    (let ((g (fx+ base i)))
+      (fill-part-ch base nr (fx+ i 1)
+                    (i64-vec-set pk i g)
+                    (i32-vec-set sz i (fx+ 1 (fxmod (fx/ g 40) 50)))
+                    (i32-vec-set ty i (fxmod (fx+ (fx* g 17) (fx/ g 50)) 150))
+                    (i32-vec-set br i (fxmod (fx+ (fx* (fx/ g 40) 11) (fx/ g 2000)) 25))
+                    (i32-vec-set cn i (fxmod g 40))
+                    (i32-vec-set gr i (if (fx= (fxmod g 19) 7) 1 0))
+                    (i32-vec-set fo i (if (fx= (fxmod g 23) 3) 1 0))))))
+
+(def- build-part-chs ((base i64) (n i64) (acc (pvec c/DwChunk))) -> (pvec c/DwChunk)
+  (if (fx>= base n) acc
+    (let ((nr (let ((r (fx- n base))) (if (fx> r 2048) 2048 r))))
+      (build-part-chs (fx+ base nr) n
+                      (pvec-push acc (fill-part-ch base nr 0 (i64-vec-make nr 0) (i32-vec-make nr 0) (i32-vec-make nr 0)
+                                                   (i32-vec-make nr 0) (i32-vec-make nr 0) (i32-vec-make nr 0) (i32-vec-make nr 0)))))))
+
+(def- build-part () -> c/DwTable
+  (let* ((sc (mk-schema "part" (list (s/make-dwcoldef "p_partkey" (s/DwI64) nil)
+                                     (s/make-dwcoldef "p_size" (s/DwI32) nil)
+                                     (s/make-dwcoldef "p_type" (s/DwI32) nil)
+                                     (s/make-dwcoldef "p_brand" (s/DwI32) nil)
+                                     (s/make-dwcoldef "p_container" (s/DwI32) nil)
+                                     (s/make-dwcoldef "p_green" (s/DwI32) nil)
+                                     (s/make-dwcoldef "p_forest" (s/DwI32) nil))))
+         (chs (build-part-chs 0 200000 (pvec-empty))))
+    (c/dw-table-from-stripes sc (chunks->stripes sc chs 0 (pvec-len chs) (pvec-empty)))))
+
+;; 6. partsupp (800,000)
+(def- fill-ps-ch ((base i64) (nr i64) (i i64) (pk !i64-vec) (sk !i64-vec) (qty !i32-vec) (cost !f64-vec)) -> c/DwChunk
+  (if (fx>= i nr)
+    (c/make-dwchunk nr (s/dw-pvec-from-list (list (c/ChunkI64 pk nil) (c/ChunkI64 sk nil) (c/ChunkI32 qty nil) (c/ChunkF64 cost nil))))
+    (let* ((g (fx+ base i)) (p (fx/ g 4)))
+      (fill-ps-ch base nr (fx+ i 1)
+                  (i64-vec-set pk i p)
+                  (i64-vec-set sk i (fxmod (fx+ (fx* p 3) (fx* (fxmod g 4) 2503)) 10000))
+                  (i32-vec-set qty i (fx+ 1 (fxmod (fx* g 19) 9999)))
+                  (f64-vec-set cost i (f64+ 1.0 (f64* (f64 (fxmod (fx* g 29) 100000)) 0.01)))))))
+
+(def- build-ps-chs ((base i64) (n i64) (acc (pvec c/DwChunk))) -> (pvec c/DwChunk)
+  (if (fx>= base n) acc
+    (let ((nr (let ((r (fx- n base))) (if (fx> r 2048) 2048 r))))
+      (build-ps-chs (fx+ base nr) n
+                    (pvec-push acc (fill-ps-ch base nr 0 (i64-vec-make nr 0) (i64-vec-make nr 0)
+                                               (i32-vec-make nr 0) (f64-vec-make nr 0.0)))))))
+
+(def- build-partsupp () -> c/DwTable
+  (let* ((sc (mk-schema "partsupp" (list (s/make-dwcoldef "ps_partkey" (s/DwI64) nil)
+                                         (s/make-dwcoldef "ps_suppkey" (s/DwI64) nil)
+                                         (s/make-dwcoldef "ps_availqty" (s/DwI32) nil)
+                                         (s/make-dwcoldef "ps_supplycost" (s/DwF64) nil))))
+         (chs (build-ps-chs 0 800000 (pvec-empty))))
+    (c/dw-table-from-stripes sc (chunks->stripes sc chs 0 (pvec-len chs) (pvec-empty)))))
+
+;; 7. orders (1,500,000)
+(def- fill-ord-ch ((base i64) (nr i64) (i i64) (ok !i64-vec) (ck !i64-vec) (st !i32-vec)
+                   (dt !i32-vec) (pr !i32-vec) (tp !f64-vec) (sp !i32-vec)) -> c/DwChunk
+  (if (fx>= i nr)
+    (c/make-dwchunk nr (s/dw-pvec-from-list (list (c/ChunkI64 ok nil) (c/ChunkI64 ck nil) (c/ChunkI32 st nil)
+                                                  (c/ChunkI32 dt nil) (c/ChunkI32 pr nil) (c/ChunkF64 tp nil) (c/ChunkI32 sp nil))))
+    (let ((g (fx+ base i)))
+      (fill-ord-ch base nr (fx+ i 1)
+                   (i64-vec-set ok i g)
+                   (i64-vec-set ck i (fxmod (fx+ (fx* g 17) 13) 100000))
+                   (i32-vec-set st i (fxmod g 3))
+                   (i32-vec-set dt i (fxmod (fx* g 37) 2500))
+                   (i32-vec-set pr i (fxmod g 5))
+                   (f64-vec-set tp i (f64+ 1000.0 (f64* (f64 (fxmod (fx* g 41) 300000)) 0.5)))
+                   (i32-vec-set sp i (if (fx= (fxmod g 11) 4) 1 0))))))
+
+(def- build-ord-chs ((base i64) (n i64) (acc (pvec c/DwChunk))) -> (pvec c/DwChunk)
+  (if (fx>= base n) acc
+    (let ((nr (let ((r (fx- n base))) (if (fx> r 2048) 2048 r))))
+      (build-ord-chs (fx+ base nr) n
+                     (pvec-push acc (fill-ord-ch base nr 0 (i64-vec-make nr 0) (i64-vec-make nr 0)
+                                                 (i32-vec-make nr 0) (i32-vec-make nr 0) (i32-vec-make nr 0)
+                                                 (f64-vec-make nr 0.0) (i32-vec-make nr 0)))))))
+
+(def- build-orders () -> c/DwTable
+  (let* ((sc (mk-schema "orders" (list (s/make-dwcoldef "o_orderkey" (s/DwI64) nil)
+                                       (s/make-dwcoldef "o_custkey" (s/DwI64) nil)
+                                       (s/make-dwcoldef "o_orderstatus" (s/DwI32) nil)
+                                       (s/make-dwcoldef "o_orderdate" (s/DwI32) nil)
+                                       (s/make-dwcoldef "o_orderpriority" (s/DwI32) nil)
+                                       (s/make-dwcoldef "o_totalprice" (s/DwF64) nil)
+                                       (s/make-dwcoldef "o_special" (s/DwI32) nil))))
+         (chs (build-ord-chs 0 1500000 (pvec-empty))))
+    (c/dw-table-from-stripes sc (chunks->stripes sc chs 0 (pvec-len chs) (pvec-empty)))))
+
+;; 8. lineitem (6,000,000)
+(def- fill-li-ch-a ((base i64) (nr i64) (i i64) (ok !i64-vec) (pk !i64-vec) (sk !i64-vec)
+                    (qt !i32-vec) (ep !f64-vec) (dc !f64-vec) (tx !f64-vec))
+                   -> (tuple i64-vec i64-vec i64-vec i32-vec f64-vec f64-vec f64-vec)
+  (if (fx>= i nr) (vec ok pk sk qt ep dc tx)
+    (let* ((g (fx+ base i)) (o (fx/ g 4)) (m4 (fxmod g 4))
+           (p (fxmod (fx+ (fx+ (fx* g 31) (fx* o 7)) 7) 200000))
+           (s (fxmod (fx+ (fx* p 3) (fx* m4 2503)) 10000))
+           (q (fx+ 1 (fxmod (fx+ (fx* o 7) (fx* m4 3)) 50))))
+      (fill-li-ch-a base nr (fx+ i 1)
+                    (i64-vec-set ok i o) (i64-vec-set pk i p) (i64-vec-set sk i s)
+                    (i32-vec-set qt i q)
+                    (f64-vec-set ep i (f64* (f64 q) (f64+ 100.0 (f64* (f64 (fxmod p 1000)) 0.5))))
+                    (f64-vec-set dc i (f64* (f64 (fxmod (fx* g 3) 11)) 0.01))
+                    (f64-vec-set tx i (f64* (f64 (fxmod g 9)) 0.01))))))
+
+(def- fill-li-ch-b ((base i64) (nr i64) (i i64) (rf !i32-vec) (ls !i32-vec) (sd !i32-vec)
+                    (cd !i32-vec) (rd !i32-vec) (ins !i32-vec) (md !i32-vec))
+                   -> (tuple i32-vec i32-vec i32-vec i32-vec i32-vec i32-vec i32-vec)
+  (if (fx>= i nr) (vec rf ls sd cd rd ins md)
+    (let* ((g (fx+ base i)) (o (fx/ g 4)) (od (fxmod (fx* o 37) 2500))
+           (s (fx+ (fx+ od 1) (fxmod (fx* g 13) 120))))
+      (fill-li-ch-b base nr (fx+ i 1)
+                    (i32-vec-set rf i (fxmod g 3))
+                    (i32-vec-set ls i (fxmod g 2))
+                    (i32-vec-set sd i s)
+                    (i32-vec-set cd i (fx+ (fx+ od 30) (fxmod (fx* g 17) 60)))
+                    (i32-vec-set rd i (fx+ (fx+ s 1) (fxmod (fx* g 5) 30)))
+                    (i32-vec-set ins i (fxmod (fx+ o g) 4))
+                    (i32-vec-set md i (fxmod (fx+ (fx* o 3) g) 7))))))
+
+(def- build-li-chs ((base i64) (n i64) (acc (pvec c/DwChunk))) -> (pvec c/DwChunk)
+  (if (fx>= base n) acc
+    (let* ((nr (let ((r (fx- n base))) (if (fx> r 2048) 2048 r)))
+           (a (fill-li-ch-a base nr 0 (i64-vec-make nr 0) (i64-vec-make nr 0) (i64-vec-make nr 0)
+                            (i32-vec-make nr 0) (f64-vec-make nr 0.0) (f64-vec-make nr 0.0) (f64-vec-make nr 0.0)))
+           (b (fill-li-ch-b base nr 0 (i32-vec-make nr 0) (i32-vec-make nr 0) (i32-vec-make nr 0)
+                            (i32-vec-make nr 0) (i32-vec-make nr 0) (i32-vec-make nr 0) (i32-vec-make nr 0)))
+           (ch (c/make-dwchunk nr
+                 (s/dw-pvec-from-list
+                   (list (c/ChunkI64 (vec-ref a 0) nil) (c/ChunkI64 (vec-ref a 1) nil) (c/ChunkI64 (vec-ref a 2) nil)
+                         (c/ChunkI32 (vec-ref a 3) nil) (c/ChunkF64 (vec-ref a 4) nil) (c/ChunkF64 (vec-ref a 5) nil)
+                         (c/ChunkF64 (vec-ref a 6) nil) (c/ChunkI32 (vec-ref b 0) nil) (c/ChunkI32 (vec-ref b 1) nil)
+                         (c/ChunkI32 (vec-ref b 2) nil) (c/ChunkI32 (vec-ref b 3) nil) (c/ChunkI32 (vec-ref b 4) nil)
+                         (c/ChunkI32 (vec-ref b 5) nil) (c/ChunkI32 (vec-ref b 6) nil))))))
+      (build-li-chs (fx+ base nr) n (pvec-push acc ch)))))
+
+(def- build-lineitem () -> c/DwTable
+  (let* ((sc (mk-schema "lineitem" (list (s/make-dwcoldef "l_orderkey" (s/DwI64) nil)
+                                         (s/make-dwcoldef "l_partkey" (s/DwI64) nil)
+                                         (s/make-dwcoldef "l_suppkey" (s/DwI64) nil)
+                                         (s/make-dwcoldef "l_quantity" (s/DwI32) nil)
+                                         (s/make-dwcoldef "l_extendedprice" (s/DwF64) nil)
+                                         (s/make-dwcoldef "l_discount" (s/DwF64) nil)
+                                         (s/make-dwcoldef "l_tax" (s/DwF64) nil)
+                                         (s/make-dwcoldef "l_returnflag" (s/DwI32) nil)
+                                         (s/make-dwcoldef "l_linestatus" (s/DwI32) nil)
+                                         (s/make-dwcoldef "l_shipdate" (s/DwI32) nil)
+                                         (s/make-dwcoldef "l_commitdate" (s/DwI32) nil)
+                                         (s/make-dwcoldef "l_receiptdate" (s/DwI32) nil)
+                                         (s/make-dwcoldef "l_shipinstruct" (s/DwI32) nil)
+                                         (s/make-dwcoldef "l_shipmode" (s/DwI32) nil))))
+         (chs (build-li-chs 0 6000000 (pvec-empty))))
+    (c/dw-table-from-stripes sc (chunks->stripes sc chs 0 (pvec-len chs) (pvec-empty)))))
+
+;; Timing & Checksum formatting helpers
+(def- ins-f64 ((x f64) (xs (list f64))) -> (list f64)
+  (cond ((null xs) (list x)) ((f64< x (car xs)) (cons x xs)) (t (cons (car xs) (ins-f64 x (cdr xs))))))
+
+(def- sort-f64 ((xs (list f64)) (acc (list f64))) -> (list f64)
+  (if (null xs) acc (sort-f64 (cdr xs) (ins-f64 (car xs) acc))))
+
+(def- med-f64 ((xs (list f64))) -> f64 (let ((s (sort-f64 xs nil))) (nth (fx/ (length s) 2) s)))
+
+(def- fmt-val ((v s/DwVal)) -> str
+  (match v
+    (s/DwValNull "NULL")
+    ((s/DwValI64 x) (str x))
+    ((s/DwValI32 x) (str x))
+    ((s/DwValF64 x) (str x))
+    ((s/DwValF32 x) (str x))
+    ((s/DwValBool b) (if b "t" "f"))
+    ((s/DwValStr st) st)
+    (_ "?")))
+
+(def- fmt-row ((r (pvec s/DwVal)) (i i64) (n i64) (acc (list str))) -> str
+  (if (fx>= i n) (bytes-concat (reverse acc))
+    (fmt-row r (fx+ i 1) n (cons (cat (if (fx> i 0) "," "") (fmt-val (pvec-ref r i))) acc))))
+
+(def- run-aql-reps ((nw i64) (cfg s/DwExecConfig) (cat0 (map str c/DwTable)) (q str)
+                    (reps i64) (ts (list f64)) (last (list (pvec s/DwVal))))
+                   -> (pair (list f64) (list (pvec s/DwVal))) (!io !actors)
+  (if (fx<= reps 0) (cons ts last)
+    (let ((t0 (sys-time-ns)))
+      (match (spar/dw-aql-exec-par nw cfg cat0 q)
+        ((res/Err e) (error (cat "AQL err: " (str e))))
+        ((res/Ok rs)
+         (let ((dt (f64/ (f64 (fx- (sys-time-ns) t0)) 1000000.0)))
+           (run-aql-reps nw cfg cat0 q (fx- reps 1) (cons dt ts) rs)))))))
+
+;; Frame each logical value by kind and length. Integers are exact across I32/I64 storage widths;
+;; floats retain their IEEE-754 bits, including signed zero.
+(def- exact-cell ((v s/DwVal)) -> str
+  (let ((payload (match v
+                   ((s/DwValF64 x) (cat "f64:" (str (f64->bits x))))
+                   ((s/DwValF32 x) (cat "f32:" (str (f64->bits (f64 x)))))
+                   ((s/DwValI64 x) (cat "int:" (str x)))
+                   ((s/DwValI32 x) (cat "int:" (str x)))
+                   ((s/DwValBool x) (if x "true" "false"))
+                   ((s/DwValStr x) (cat "str:" x))
+                   (s/DwValNull "null")
+                   (_ (str v)))))
+    (cat (str (len payload)) ":" payload)))
+
+;; Keep result ordering and row boundaries in the digest, including when there are no rows.
+(def- digest-row ((r (pvec s/DwVal)) (i i64) (acc (list str))) -> (list str)
+  (if (fx>= i (pvec-len r)) acc
+    (digest-row r (fx+ i 1) (cons (exact-cell (pvec-ref r i)) acc))))
+
+;; Digest the full result outside the timed section, not just the displayed first row.
+(def- digest-rows ((rs (list (pvec s/DwVal))) (acc (list str))) -> str
+  (if (null rs) (xs/bytes-to-hex (sha256 (bytes-concat (reverse acc))))
+    (digest-rows (cdr rs) (digest-row (car rs) 0 (cons (cat (str (pvec-len (car rs))) ";") acc)))))
+
+(def- bench-q ((qname str) (cat0 (map str c/DwTable)) (q str)) -> i64 (!io !actors)
+  (let* ((cfg (s/dw-default-config))
+         (_w (match (spar/dw-aql-exec-par 8 cfg cat0 q) ((res/Ok _) 0) ((res/Err e) (error (cat qname " err: " (str e))))))
+         (pr (run-aql-reps 8 cfg cat0 q 3 nil nil))
+         (ms (med-f64 (car pr)))
+         (rs (cdr pr))
+         (chk (if (null rs) "n=0" (cat "n=" (str (length rs)) ",r0=" (fmt-row (car rs) 0 (pvec-len (car rs)) nil)))))
+    (print "TPCH22_AQL_DYN|" qname "|T8_ms=" ms "|chk=" chk "|sha256=" (digest-rows rs nil))
+    0))
+
+(def main () -> i64 (!io !actors)
+  (let* ((t0 (sys-time-ns))
+         (cat0 (map-put (map-put (map-put (map-put (map-put (map-put (map-put (map-put (make-map)
+                 "region" (build-region))
+                 "nation" (build-nation))
+                 "supplier" (build-supplier))
+                 "customer" (build-customer))
+                 "part" (build-part))
+                 "partsupp" (build-partsupp))
+                 "orders" (build-orders))
+                 "lineitem" (build-lineitem)))
+         (load-ms (f64/ (f64 (fx- (sys-time-ns) t0)) 1000000.0)))
+    (print "TPCH22_SF1_LOADED_MS=" load-ms)
+
+    ;; Q1: Pricing Summary Report
+    (bench-q "Q1" cat0
+      "(query :from lineitem :where (<= l_shipdate 2400) :group (l_returnflag l_linestatus) :select ((count *) (as (sum (* l_extendedprice (- 1.0 l_discount))) rev) (as (sum l_quantity) sq)) :order ((asc l_returnflag) (asc l_linestatus)))")
+
+    ;; Q2: Minimum Cost Supplier (5-way join + correlated MIN CTE!)
+    (bench-q "Q2" cat0
+      "(with ((r3 (query :from region :where (= r_regionkey 3) :select (r_regionkey))) (n3 (query :from nation :join ((inner r3 :on (= nation.n_regionkey r3.r_regionkey))) :select (n_nationkey))) (s3 (query :from supplier :join ((inner n3 :on (= supplier.s_nationkey n3.n_nationkey))) :select (s_suppkey s_acctbal))) (p15 (query :from part :where (and (= p_size 15) (>= p_type 30) (< p_type 60)) :select (p_partkey))) (ps_r3 (query :from partsupp :join ((inner p15 :on (= partsupp.ps_partkey p15.p_partkey)) (inner s3 :on (= partsupp.ps_suppkey s3.s_suppkey))) :select (ps_partkey ps_suppkey ps_supplycost s_acctbal))) (min_c (query :from ps_r3 :group (ps_partkey) :select ((as (min ps_supplycost) mc))))) (query :from ps_r3 :join ((inner min_c :on (= ps_r3.ps_partkey min_c.ps_partkey))) :where (= ps_r3.ps_supplycost min_c.mc) :select (s_acctbal ps_suppkey ps_partkey) :order ((desc s_acctbal) (asc ps_suppkey)) :limit 100))")
+
+    ;; Q3: Shipping Priority (3-way join + 2-key group + Top-10!)
+    (bench-q "Q3" cat0
+      "(with ((c1 (query :from customer :where (= c_mktsegment 1) :select (c_custkey))) (co (query :from orders :where (< o_orderdate 1150) :join ((inner c1 :on (= orders.o_custkey c1.c_custkey))) :select (o_orderkey o_orderdate)))) (query :from lineitem :where (> l_shipdate 1150) :join ((inner co :on (= lineitem.l_orderkey co.o_orderkey))) :group (l_orderkey o_orderdate) :select ((as (sum (* l_extendedprice (- 1.0 l_discount))) rev)) :order ((desc rev) (asc o_orderdate)) :limit 10))")
+
+    ;; Q4: Order Priority Checking (EXISTS retains each qualifying order at most once).
+    (bench-q "Q4" cat0
+      "(with ((late (query :from lineitem :where (< l_commitdate l_receiptdate) :select (l_orderkey)))) (query :from orders :where (and (>= o_orderdate 550) (< o_orderdate 640)) :join ((semi late :on (= orders.o_orderkey late.l_orderkey))) :group (o_orderpriority) :select ((as (count *) cnt)) :order ((asc o_orderpriority))))")
+
+    ;; Q5: Local Supplier Volume (6-way join + nation equality!)
+    (bench-q "Q5" cat0
+      "(with ((n2 (query :from nation :where (= n_regionkey 2) :select (n_nationkey))) (s2 (query :from supplier :join ((inner n2 :on (= supplier.s_nationkey n2.n_nationkey))) :select (s_suppkey s_nationkey))) (c2 (query :from customer :join ((inner n2 :on (= customer.c_nationkey n2.n_nationkey))) :select (c_custkey c_nationkey))) (co (query :from orders :where (and (>= o_orderdate 730) (< o_orderdate 1095)) :join ((inner c2 :on (= orders.o_custkey c2.c_custkey))) :select (o_orderkey c_nationkey)))) (query :from lineitem :join ((inner co :on (= lineitem.l_orderkey co.o_orderkey)) (inner s2 :on (= lineitem.l_suppkey s2.s_suppkey))) :where (= co.c_nationkey s2.s_nationkey) :group (s_nationkey) :select ((as (sum (* l_extendedprice (- 1.0 l_discount))) rev)) :order ((desc rev))))")
+
+    ;; Q6: Forecasting Revenue Change (4-predicate range + dot product!)
+    (bench-q "Q6" cat0
+      "(query :from lineitem :where (and (>= l_shipdate 730) (< l_shipdate 1095) (>= l_discount 0.05) (<= l_discount 0.07) (< l_quantity 24)) :select ((as (sum (* l_extendedprice l_discount)) rev)))")
+
+    ;; Q7: Volume Shipping (6-way join + bidirectional nation pair!)
+    (bench-q "Q7" cat0
+      "(with ((s67 (query :from supplier :where (or (= s_nationkey 6) (= s_nationkey 7)) :select (s_suppkey s_nationkey))) (c67 (query :from customer :where (or (= c_nationkey 6) (= c_nationkey 7)) :select (c_custkey c_nationkey))) (oc (query :from orders :join ((inner c67 :on (= orders.o_custkey c67.c_custkey))) :select (o_orderkey c_nationkey)))) (query :from lineitem :join ((inner s67 :on (= lineitem.l_suppkey s67.s_suppkey)) (inner oc :on (= lineitem.l_orderkey oc.o_orderkey))) :where (and (>= l_shipdate 1095) (<= l_shipdate 1825) (or (and (= s_nationkey 6) (= c_nationkey 7)) (and (= s_nationkey 7) (= c_nationkey 6)))) :group (s_nationkey c_nationkey) :select ((as (sum (* l_extendedprice (- 1.0 l_discount))) rev)) :order ((asc s_nationkey) (asc c_nationkey))))")
+
+    ;; Q8: National Market Share (8-way join + CASE ratio!)
+    (bench-q "Q8" cat0
+      "(with ((p60 (query :from part :where (= p_type 60) :select (p_partkey))) (n1r (query :from nation :where (= n_regionkey 1) :select (n_nationkey))) (c1r (query :from customer :join ((inner n1r :on (= customer.c_nationkey n1r.n_nationkey))) :select (c_custkey))) (o1r (query :from orders :where (and (>= o_orderdate 1095) (<= o_orderdate 1825)) :join ((inner c1r :on (= orders.o_custkey c1r.c_custkey))) :select (o_orderkey))) (agg (query :from lineitem :join ((inner p60 :on (= lineitem.l_partkey p60.p_partkey)) (inner o1r :on (= lineitem.l_orderkey o1r.o_orderkey)) (inner supplier :on (= lineitem.l_suppkey supplier.s_suppkey))) :select ((as (sum (case (= s_nationkey 2) (* l_extendedprice (- 1.0 l_discount)) 0.0)) num) (as (sum (* l_extendedprice (- 1.0 l_discount))) den))))) (query :from agg :select ((as (/ num den) share))))")
+
+    ;; Q9: Product Type Profit Measure (6-way multi-key join!)
+    (bench-q "Q9" cat0
+      "(with ((pg (query :from part :where (= p_green 1) :select (p_partkey))) (psg (query :from partsupp :join ((inner pg :on (= partsupp.ps_partkey pg.p_partkey))) :select (ps_partkey ps_suppkey ps_supplycost))) (lg (query :from lineitem :join ((inner pg :on (= lineitem.l_partkey pg.p_partkey))) :select (l_partkey l_suppkey l_quantity l_extendedprice l_discount)))) (query :from lg :join ((inner psg :on (and (= lg.l_partkey psg.ps_partkey) (= lg.l_suppkey psg.ps_suppkey))) (inner supplier :on (= lg.l_suppkey supplier.s_suppkey))) :group (s_nationkey) :select ((as (sum (- (* l_extendedprice (- 1.0 l_discount)) (* ps_supplycost (cast l_quantity f64)))) amt)) :order ((asc s_nationkey))))")
+
+    ;; Q10: Returned Item Reporting (4-way join + Top-20!)
+    (bench-q "Q10" cat0
+      "(with ((oq (query :from orders :where (and (>= o_orderdate 640) (< o_orderdate 730)) :select (o_orderkey o_custkey)))) (query :from lineitem :where (= l_returnflag 2) :join ((inner oq :on (= lineitem.l_orderkey oq.o_orderkey))) :group (o_custkey) :select ((as (sum (* l_extendedprice (- 1.0 l_discount))) rev)) :order ((desc rev) (asc o_custkey)) :limit 20))")
+
+    ;; Q11: Important Stock Identification (HAVING > 0.0001 * global SUM CTE!)
+    (bench-q "Q11" cat0
+      "(with ((s7 (query :from supplier :where (= s_nationkey 7) :select (s_suppkey))) (ps7 (query :from partsupp :join ((inner s7 :on (= partsupp.ps_suppkey s7.s_suppkey))) :select (ps_partkey ps_supplycost ps_availqty))) (tot (query :from ps7 :select ((as (sum (* ps_supplycost (cast ps_availqty f64))) tot_v)))) (by_p (query :from ps7 :group (ps_partkey) :select ((as (sum (* ps_supplycost (cast ps_availqty f64))) val)))) (by_pk (query :from by_p :select ((as 1 _k) ps_partkey val))) (totk (query :from tot :select ((as 1 _k) (as (* 0.0001 tot_v) thresh))))) (query :from by_pk :join ((inner totk :on (= by_pk._k totk._k))) :where (> val thresh) :select (ps_partkey val) :order ((desc val)) :limit 20))")
+
+    ;; Q12: Shipping Modes and Order Priority (CASE conditional SUM!)
+    (bench-q "Q12" cat0
+      "(with ((lf (query :from lineitem :where (and (or (= l_shipmode 2) (= l_shipmode 3)) (< l_commitdate l_receiptdate) (< l_shipdate l_commitdate) (>= l_receiptdate 730) (< l_receiptdate 1095)) :select (l_orderkey l_shipmode)))) (query :from lf :join ((inner orders :on (= lf.l_orderkey orders.o_orderkey))) :group (l_shipmode) :select ((as (sum (case (or (= o_orderpriority 0) (= o_orderpriority 1)) 1 0)) hi) (as (sum (case (and (!= o_orderpriority 0) (!= o_orderpriority 1)) 1 0)) lo)) :order ((asc l_shipmode))))")
+
+    ;; Q13: Customer Distribution (LEFT OUTER JOIN + nested GROUP BY!)
+    (bench-q "Q13" cat0
+      "(with ((o_ok (query :from orders :where (= o_special 0) :select (o_orderkey o_custkey))) (sub (query :from customer :join ((left o_ok :on (= customer.c_custkey o_ok.o_custkey))) :group (c_custkey) :select ((as (count o_orderkey) c_count))))) (query :from sub :group (c_count) :select ((as (count *) custdist)) :order ((desc custdist) (desc c_count)) :limit 20))")
+
+    ;; Q14: Promotion Effect (CASE ratio!)
+    (bench-q "Q14" cat0
+      "(with ((agg (query :from lineitem :where (and (>= l_shipdate 1340) (< l_shipdate 1370)) :join ((inner part :on (= lineitem.l_partkey part.p_partkey))) :select ((as (sum (case (< p_type 30) (* l_extendedprice (- 1.0 l_discount)) 0.0)) promo) (as (sum (* l_extendedprice (- 1.0 l_discount))) tot))))) (query :from agg :select ((as (/ (* 100.0 promo) tot) pct))))")
+
+    ;; Q15: Top Supplier (CTE + MAX join!)
+    (bench-q "Q15" cat0
+      "(with ((rev (query :from lineitem :where (and (>= l_shipdate 1460) (< l_shipdate 1550)) :group (l_suppkey) :select ((as (sum (* l_extendedprice (- 1.0 l_discount))) total_rev)))) (mx (query :from rev :select ((as (max total_rev) mrev)))) (revk (query :from rev :select ((as 1 _k) l_suppkey total_rev))) (mxk (query :from mx :select ((as 1 _k) mrev)))) (query :from revk :join ((inner mxk :on (= revk._k mxk._k))) :where (= total_rev mrev) :select (l_suppkey total_rev) :order ((asc l_suppkey))))")
+
+    ;; Q16: Parts/Supplier Relationship (ANTI JOIN + IN + COUNT DISTINCT!)
+    (bench-q "Q16" cat0
+      "(with ((bad_s (query :from supplier :where (= s_complaint 1) :select (s_suppkey))) (pf (query :from part :where (and (!= p_brand 10) (>= p_type 30) (in p_size (3 9 14 19 23 36 45 49))) :select (p_partkey p_brand p_type p_size)))) (query :from partsupp :join ((inner pf :on (= partsupp.ps_partkey pf.p_partkey)) (anti bad_s :on (= partsupp.ps_suppkey bad_s.s_suppkey))) :group (p_brand p_type p_size) :select ((as (count-distinct ps_suppkey) scnt)) :order ((desc scnt) (asc p_brand) (asc p_type) (asc p_size)) :limit 20))")
+
+    ;; Q17: Small-Quantity-Order Revenue (CTE avg threshold + filtered join!)
+    (bench-q "Q17" cat0
+      "(with ((pf (query :from part :where (and (= p_brand 7) (= p_container 12)) :select (p_partkey))) (lp (query :from lineitem :join ((inner pf :on (= lineitem.l_partkey pf.p_partkey))) :select (l_partkey l_quantity l_extendedprice))) (avg_q (query :from lp :group (l_partkey) :select ((as (avg l_quantity) aq)))) (s0 (query :from lp :join ((inner avg_q :on (= lp.l_partkey avg_q.l_partkey))) :where (< (cast l_quantity f64) (* 0.2 aq)) :select ((as (sum l_extendedprice) tot))))) (query :from s0 :select ((as (/ tot 7.0) avg_yearly))))")
+
+    ;; Q18: Large Volume Customer (GROUP BY + HAVING > 175 + join orders!)
+    (bench-q "Q18" cat0
+      "(with ((big_o (query :from lineitem :group (l_orderkey) :select ((as (sum l_quantity) sq)) :having (> sq 175)))) (query :from orders :join ((inner big_o :on (= orders.o_orderkey big_o.l_orderkey))) :select (o_orderkey o_totalprice sq) :order ((desc o_totalprice) (asc o_orderkey)) :limit 20))")
+
+    ;; Q19: Discounted Revenue (disjunctive 3-branch brand/container/qty/size filter!)
+    (bench-q "Q19" cat0
+      "(with ((lf (query :from lineitem :where (and (or (= l_shipmode 0) (= l_shipmode 1)) (= l_shipinstruct 0) (>= l_quantity 1) (<= l_quantity 30)) :select (l_partkey l_quantity l_extendedprice l_discount)))) (query :from lf :join ((inner part :on (= lf.l_partkey part.p_partkey))) :where (or (and (= p_brand 2) (<= p_container 3) (>= l_quantity 1) (<= l_quantity 11) (between p_size 1 5)) (and (= p_brand 7) (>= p_container 4) (<= p_container 7) (>= l_quantity 10) (<= l_quantity 20) (between p_size 1 10)) (and (= p_brand 12) (>= p_container 8) (<= p_container 11) (>= l_quantity 20) (<= l_quantity 30) (between p_size 1 15))) :select ((as (sum (* l_extendedprice (- 1.0 l_discount))) rev))))")
+
+    ;; Q20: Potential Part Promotion (5-way join + multi-key CTE + COUNT DISTINCT!)
+    (bench-q "Q20" cat0
+      "(with ((pf (query :from part :where (= p_forest 1) :select (p_partkey))) (s3 (query :from supplier :where (= s_nationkey 3) :select (s_suppkey))) (psf (query :from partsupp :join ((inner pf :on (= partsupp.ps_partkey pf.p_partkey)) (inner s3 :on (= partsupp.ps_suppkey s3.s_suppkey))) :select (ps_partkey ps_suppkey ps_availqty))) (lsum (query :from lineitem :where (and (>= l_shipdate 730) (< l_shipdate 1095)) :join ((inner s3 :on (= lineitem.l_suppkey s3.s_suppkey)) (inner pf :on (= lineitem.l_partkey pf.p_partkey))) :group (l_partkey l_suppkey) :select ((as (sum l_quantity) sq))))) (query :from psf :join ((inner lsum :on (and (= psf.ps_partkey lsum.l_partkey) (= psf.ps_suppkey lsum.l_suppkey)))) :where (> (cast ps_availqty f64) (* 0.5 (cast sq f64))) :select ((as (count-distinct ps_suppkey) scnt))))")
+
+    ;; Q21: Suppliers Who Kept Orders Waiting (CTE + multi-supplier late-order filter!)
+    (bench-q "Q21" cat0
+      "(with ((s20 (query :from supplier :where (= s_nationkey 20) :select (s_suppkey))) (o1 (query :from orders :where (= o_orderstatus 1) :select (o_orderkey))) (cand (query :from lineitem :where (> l_receiptdate l_commitdate) :join ((inner s20 :on (= lineitem.l_suppkey s20.s_suppkey)) (inner o1 :on (= lineitem.l_orderkey o1.o_orderkey))) :select (l_orderkey l_suppkey))) (bad_o (query :from lineitem :join ((semi cand :on (= lineitem.l_orderkey cand.l_orderkey))) :group (l_orderkey) :select ((as (count-distinct l_suppkey) nsup) (as (sum (case (> l_receiptdate l_commitdate) 1 0)) nlate)) :having (and (> nsup 1) (= nlate 1))))) (query :from cand :join ((semi bad_o :on (= cand.l_orderkey bad_o.l_orderkey))) :group (l_suppkey) :select ((as (count *) numwait)) :order ((desc numwait) (asc l_suppkey)) :limit 20))")
+
+    ;; Q22: Global Sales Opportunity (ANTI JOIN + AVG CTE + IN!)
+    (bench-q "Q22" cat0
+      "(with ((cf (query :from customer :where (in c_phone_cc (13 17 18 23 29 30 31)) :select (c_custkey c_phone_cc c_acctbal))) (avg_b (query :from cf :where (> c_acctbal 0.0) :select ((as (avg c_acctbal) ab)))) (cfk (query :from cf :select ((as 1 _k) c_custkey c_phone_cc c_acctbal))) (abk (query :from avg_b :select ((as 1 _k) ab)))) (query :from cfk :join ((inner abk :on (= cfk._k abk._k)) (anti orders :on (= cfk.c_custkey orders.o_custkey))) :where (> c_acctbal ab) :group (c_phone_cc) :select ((as (count *) numcust) (as (sum c_acctbal) totacctbal)) :order ((asc c_phone_cc))))")
+    0))

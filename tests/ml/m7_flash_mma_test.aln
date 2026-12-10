@@ -1,0 +1,989 @@
+;;; tests/ml/m7_flash_mma_test.aln -- M7b verification suite for FlashAttention-2, BF16/F16 casts, and Tensor Core MMA
+;;; Run from repo root:
+;;;   build/alien -O1 --lib-dir lib --file tests/ml/m7_flash_mma_test.aln --run main
+
+(import str :as strx)
+(import sh :as sh)
+(import ml.num :as num)
+(import ml.math_pure :as mp)
+(import ml.bin_codec :as bc)
+(import ml.gpu_ir :as ir)
+(import ml.gpu_fe :as fe)
+(import ml.gpu_verify :as gv)
+(import ml.simt_sim :as sim)
+(import ml.ptx_emit :as pe)
+(import ml.ptx_interp :as pi)
+(import ml.cpu_emit :as ce)
+(import ml.runtime :as rt)
+(import ml.flash_attn :as fa)
+(import ml.kernels :as kern)
+
+;; ---------------------------------------------------------------------------
+;; Assertion and collection helpers
+;; ---------------------------------------------------------------------------
+
+;; Assert that cond-val is truthy, raising a descriptive error otherwise.
+(def assert-true (name cond-val)
+  (if cond-val
+    t
+    (error (cat "ASSERTION FAILED (expected true): " name))))
+
+;; Assert that expected equals actual structurally, raising a formatted error otherwise.
+(def assert-eq (name expected actual)
+  (if (equal expected actual)
+    t
+    (error (cat "ASSERTION FAILED in " name ": expected " (format-sexp expected) " got " (format-sexp actual)))))
+
+;; Assert that result pair res is (ok . val) and return val.
+(def assert-ok (name res)
+  (if (and (pairp res) (eq (car res) 'ok))
+    (cdr res)
+    (error (cat "ASSERTION FAILED in " name ": expected ok, got " (format-sexp res)))))
+
+;; Assert that haystack string contains needle substring.
+(def assert-contains (name haystack needle)
+  (if (and (stringp haystack) (strx/contains haystack needle))
+    t
+    (error (cat "ASSERTION FAILED in " name ": expected substring \"" needle "\" not found"))))
+
+;; Parse a quoted Alien-S-GPU kernel AST and run static verification, returning the verified GirKernel.
+(def parse-and-verify (name ast)
+  (let* ((k0 (assert-ok (cat name " parse") (fe/parse-kernel ast)))
+         (k1 (assert-ok (cat name " verify") (gv/verify-kernel k0))))
+    k1))
+
+;; Emit PTX for target ('sm_80 or 'sm_90), verify header directives and ptx-parse, and return the PTX string.
+(def emit-and-check-ptx (name k target)
+  (let* ((ptx (assert-ok (cat name " emit-ptx " (str target)) (pe/emit-ptx k target)))
+         (ver-str (if (eq target 'sm_80) ".version 7.0" ".version 7.8"))
+         (tgt-str (if (eq target 'sm_80) ".target sm_80" ".target sm_90")))
+    (assert-contains (cat name " header version") ptx ver-str)
+    (assert-contains (cat name " header target") ptx tgt-str)
+    (assert-ok (cat name " ptx-parse " (str target)) (pi/ptx-parse ptx))
+    ptx))
+
+;; Emit PTX for both sm_80 and sm_90, verify headers and ptx-parse, and return a (ident ptx-80 ptx-90) spec.
+(def emit-pair-spec (name k)
+  (let* ((p80 (emit-and-check-ptx name k 'sm_80))
+         (p90 (emit-and-check-ptx name k 'sm_90)))
+    (list (pe/ptx-ident name) p80 p90)))
+
+;; Fill a persistent vector with n copies of val.
+(def pvec-fill-n (n val pv)
+  (if (fx<= n 0)
+    pv
+    (pvec-fill-n (fx- n 1) val (pvec-push pv val))))
+
+;; Convert a list into a persistent vector.
+(def list-to-pvec (xs pv)
+  (if (null xs)
+    pv
+    (list-to-pvec (cdr xs) (pvec-push pv (car xs)))))
+
+;; Convert a persistent vector into a list in index order.
+(def pvec-to-list-rev (pv i acc)
+  (if (fx< i 0)
+    acc
+    (pvec-to-list-rev pv (fx- i 1) (cons (pvec-ref pv i) acc))))
+
+;; Convert a persistent vector to a list.
+(def pvec-to-list-all (pv)
+  (pvec-to-list-rev pv (fx- (pvec-len pv) 1) nil))
+
+;; Map function f over list xs in order.
+(def map-list-loop (f xs acc)
+  (if (null xs)
+    (reverse acc)
+    (map-list-loop f (cdr xs) (cons (f (car xs)) acc))))
+
+;; Map function f over list xs.
+(def map-list (f xs)
+  (map-list-loop f xs nil))
+
+;; Build an f32 SimBuf from a list of floats.
+(def buf-f32-from-list (xs)
+  (sim/make-simbuf -1 'f32 (list-to-pvec (map-list (lambda (x) (num/f32-round x)) xs) (pvec-empty))))
+
+;; Extract all elements of an f32 SimBuf as a list.
+(def buf-f32-to-list (buf)
+  (pvec-to-list-all (sim/simbuf-data buf)))
+
+;; Build a u32 SimBuf of length n filled with val masked to 32 bits.
+(def buf-u32-make (n val)
+  (sim/make-simbuf -1 'u32 (pvec-fill-n n (num/u32-mask val) (pvec-empty))))
+
+;; Build a u32 SimBuf from a list of integers masked to 32 bits.
+(def buf-u32-from-list (xs)
+  (sim/make-simbuf -1 'u32 (list-to-pvec (map-list (lambda (x) (num/u32-mask x)) xs) (pvec-empty))))
+
+;; Extract all elements of a u32 SimBuf as a list.
+(def buf-u32-to-list (buf)
+  (pvec-to-list-all (sim/simbuf-data buf)))
+
+;; Return absolute difference |a - b| for two f64 numbers.
+(def abs-diff (a b)
+  (let ((d (f64- a b)))
+    (if (f64< d 0.0) (f64- 0.0 d) d)))
+
+;; Assert two f32 lists match bit-for-bit via IEEE-754 f32-to-bits.
+(def assert-f32-bits-eq-loop (name xs ys idx)
+  (cond
+    ((and (null xs) (null ys)) t)
+    ((or (null xs) (null ys))
+     (error (cat "ASSERTION FAILED in " name ": length mismatch")))
+    (t
+     (let ((bx (bc/f32-to-bits (car xs)))
+           (by (bc/f32-to-bits (car ys))))
+       (if (fx= bx by)
+         (assert-f32-bits-eq-loop name (cdr xs) (cdr ys) (fx+ idx 1))
+         (error (cat "ASSERTION FAILED in " name " at idx " (str idx)
+                     ": bits " (str bx) " (" (str (car xs)) ") != " (str by) " (" (str (car ys)) ")")))))))
+
+;; Assert two f32 lists match bit-for-bit.
+(def assert-f32-bits-eq (name expected actual)
+  (assert-f32-bits-eq-loop name expected actual 0))
+
+;; Assert two float lists agree within max absolute error tol.
+(def assert-f32-close-loop (name xs ys tol idx)
+  (cond
+    ((and (null xs) (null ys)) t)
+    ((or (null xs) (null ys))
+     (error (cat "ASSERTION FAILED in " name ": length mismatch")))
+    (t
+     (let ((d (abs-diff (car xs) (car ys))))
+       (if (and (num/f64-finite-p d) (not (f64> d tol)))
+         (assert-f32-close-loop name (cdr xs) (cdr ys) tol (fx+ idx 1))
+         (error (cat "ASSERTION FAILED in " name " at idx " (str idx)
+                     ": expected " (str (car xs)) " got " (str (car ys))
+                     " (diff=" (str d) " > tol=" (str tol) ")")))))))
+
+;; Assert two float lists agree within max absolute error tol.
+(def assert-f32-close (name expected actual tol)
+  (assert-f32-close-loop name expected actual tol 0))
+
+;; Generate n deterministic pseudo-random floats in [-scale, scale] from integer seed.
+(def gen-f32-list-loop (i n seed scale acc)
+  (if (fx>= i n)
+    (reverse acc)
+    (let* ((s0 (fxmod (fx+ (fx* seed 1664525) 1013904223) 2147483647))
+           (s1 (if (fx< s0 0) (fx- 0 s0) s0))
+           (u (f64/ (f64 (fxmod s1 2001)) 1000.0))
+           (v (num/f32-round (f64* (f64- u 1.0) scale))))
+      (gen-f32-list-loop (fx+ i 1) n s1 scale (cons v acc)))))
+
+;; Generate n deterministic pseudo-random f32 floats in [-scale, scale].
+(def gen-f32-list (n seed scale)
+  (gen-f32-list-loop 0 n seed scale nil))
+
+;; Build a list of n zeros.
+(def zero-list-loop (n acc)
+  (if (fx<= n 0) acc (zero-list-loop (fx- n 1) (cons 0.0 acc))))
+
+;; Allocate an f64-vec of length n initialized to 0.0.
+(def f64-vec-zeros (n)
+  (f64-vec-from-list (zero-list-loop n nil)))
+
+;; Convert a list of f64 values to an f64-vec.
+(def list-to-vec (xs)
+  (f64-vec-from-list xs))
+
+;; Convert a vector to a list from index i upward.
+(def vec-to-list-loop (v i n acc)
+  (if (fx>= i n)
+    (reverse acc)
+    (vec-to-list-loop v (fx+ i 1) n (cons (at v i) acc))))
+
+;; Convert a vector to a list.
+(def vec-to-list (v)
+  (vec-to-list-loop v 0 (len v) nil))
+
+;; ---------------------------------------------------------------------------
+;; 1. BF16 / F16 conversion ops: bit-exact ptx_interp == simt_sim == bin_codec
+;; ---------------------------------------------------------------------------
+
+;; Extract a named output buffer from a launch out-bufs-map, failing if missing.
+(def get-out-buf (name out-map param-name)
+  (let ((b (map-get-or out-map param-name nil)))
+    (assert-true (cat name " has out buf " param-name) (not (null b)))
+    b))
+
+;; Build a test kernel exercising all 4 BF16/F16 conversion ops in parallel.
+(def cvt-bf16-f16-kernel ()
+  '(def-kernel cvt-bf16-f16-ops
+     ((in-f32 (slice f32 global))
+      (in-u32 (slice u32 global))
+      (out-bf16 (slice u32 global mut))
+      (out-f16 (slice u32 global mut))
+      (out-from-bf16 (slice f32 global mut))
+      (out-from-f16 (slice f32 global mut))
+      (n i32))
+     (:block (32 1 1))
+     (let ((tid i32 (tid-x)))
+       (if (< tid n)
+         (let ((idx i64 (cast i64 tid)))
+           (put! out-bf16 idx (f32-to-bf16-u32 (at in-f32 idx)))
+           (put! out-f16 idx (f32-to-f16-u32 (at in-f32 idx)))
+           (put! out-from-bf16 idx (bf16-u32-to-f32 (at in-u32 idx)))
+           (put! out-from-f16 idx (f16-u32-to-f32 (at in-u32 idx))))))))
+
+;; Verify all 4 BF16/F16 conversion ops bit-exact across simt_sim, ptx_interp (sm_80/sm_90), and bin_codec.
+(def test-cvt-ops ()
+  (let* ((k (parse-and-verify "cvt-bf16-f16" (cvt-bf16-f16-kernel)))
+         (spec (emit-pair-spec "cvt-bf16-f16" k))
+         (ptx-80 (cadr spec))
+         (ptx-90 (nth 2 spec))
+         (in-f32 (list 0.0 -0.0 1.0 -1.0 0.5 -2.25 3.1415927 100.5
+                       65504.0 65520.0 -65504.0 1.0e-5 6.103515625e-5 5.960464477539063e-8
+                       0.00390625 1234.5
+                       (bc/bits-to-f32 65536) (bc/bits-to-f32 2147549184)
+                       (num/f64-inf) (num/f64-ninf) (num/f64-nan)))
+         (in-u32 (list 0 32768 16256 49024 15360 48128 16457 16968
+                       31743 1024 1 13653 22080 50176 32639 128
+                       32769 31744 64512 32640 65535))
+         (n (len in-f32))
+         (exp-bf16 (map-list (lambda (x) (bc/bf16-to-bits (num/f32-round x))) in-f32))
+         (exp-f16 (map-list (lambda (x) (bc/f16-to-bits (num/f32-round x))) in-f32))
+         (exp-from-bf16 (map-list (lambda (u) (bc/bits-to-bf16 u)) in-u32))
+         (exp-from-f16 (map-list (lambda (u) (bc/bits-to-f16 u)) in-u32))
+         (mk-args (lambda ()
+                    (list (sim/sim-arg-slice 'f32 (buf-f32-from-list in-f32))
+                          (sim/sim-arg-slice 'u32 (buf-u32-from-list in-u32))
+                          (sim/sim-arg-slice 'u32 (buf-u32-make n 0))
+                          (sim/sim-arg-slice 'u32 (buf-u32-make n 0))
+                          (sim/sim-arg-slice 'f32 (sim/buf-f32-make n 0.0))
+                          (sim/sim-arg-slice 'f32 (sim/buf-f32-make n 0.0))
+                          (sim/sim-arg-scalar 'i32 n))))
+         (r-sim (assert-ok "cvt simt_sim" (sim/sim-launch k (list 1 1 1) (mk-args) 200000)))
+         (r-p80 (assert-ok "cvt ptx_interp sm_80" (pi/ptx-launch-for-kernel ptx-80 k (list 1 1 1) (mk-args) 200000)))
+         (r-p90 (assert-ok "cvt ptx_interp sm_90" (pi/ptx-launch-for-kernel ptx-90 k (list 1 1 1) (mk-args) 200000)))
+         (m-sim (cadr r-sim))
+         (m-p80 (cadr r-p80))
+         (m-p90 (cadr r-p90))
+         (s-bf16 (buf-u32-to-list (get-out-buf "cvt sim" m-sim "out-bf16")))
+         (s-f16 (buf-u32-to-list (get-out-buf "cvt sim" m-sim "out-f16")))
+         (s-fbf16 (buf-f32-to-list (get-out-buf "cvt sim" m-sim "out-from-bf16")))
+         (s-ff16 (buf-f32-to-list (get-out-buf "cvt sim" m-sim "out-from-f16"))))
+    (assert-eq "cvt sim err-flag" 0 (car r-sim))
+    (assert-eq "cvt ptx80 err-flag" 0 (car r-p80))
+    (assert-eq "cvt ptx90 err-flag" 0 (car r-p90))
+    (assert-eq "f32-to-bf16-u32 simt == bin_codec" exp-bf16 s-bf16)
+    (assert-eq "f32-to-f16-u32 simt == bin_codec" exp-f16 s-f16)
+    (assert-f32-bits-eq "bf16-u32-to-f32 simt == bin_codec" exp-from-bf16 s-fbf16)
+    (assert-f32-bits-eq "f16-u32-to-f32 simt == bin_codec" exp-from-f16 s-ff16)
+    (assert-eq "f32-to-bf16-u32 ptx80 == simt" s-bf16 (buf-u32-to-list (get-out-buf "cvt ptx80" m-p80 "out-bf16")))
+    (assert-eq "f32-to-f16-u32 ptx80 == simt" s-f16 (buf-u32-to-list (get-out-buf "cvt ptx80" m-p80 "out-f16")))
+    (assert-f32-bits-eq "bf16-u32-to-f32 ptx80 == simt" s-fbf16 (buf-f32-to-list (get-out-buf "cvt ptx80" m-p80 "out-from-bf16")))
+    (assert-f32-bits-eq "f16-u32-to-f32 ptx80 == simt" s-ff16 (buf-f32-to-list (get-out-buf "cvt ptx80" m-p80 "out-from-f16")))
+    (assert-eq "f32-to-bf16-u32 ptx90 == simt" s-bf16 (buf-u32-to-list (get-out-buf "cvt ptx90" m-p90 "out-bf16")))
+    (assert-eq "f32-to-f16-u32 ptx90 == simt" s-f16 (buf-u32-to-list (get-out-buf "cvt ptx90" m-p90 "out-f16")))
+    (assert-f32-bits-eq "bf16-u32-to-f32 ptx90 == simt" s-fbf16 (buf-f32-to-list (get-out-buf "cvt ptx90" m-p90 "out-from-bf16")))
+    (assert-f32-bits-eq "f16-u32-to-f32 ptx90 == simt" s-ff16 (buf-f32-to-list (get-out-buf "cvt ptx90" m-p90 "out-from-f16")))
+    spec))
+
+;; ---------------------------------------------------------------------------
+;; 2. Reference SDPA forward and backward in pure f64
+;; ---------------------------------------------------------------------------
+
+;; Compute dot product of two rows at offsets off-a and off-b of length d.
+(def row-dot-loop (va off-a vb off-b d k acc)
+  (if (fx>= k d)
+    acc
+    (row-dot-loop va off-a vb off-b d (fx+ k 1)
+                  (f64+ acc (f64* (at va (fx+ off-a k)) (at vb (fx+ off-b k)))))))
+
+;; Compute scaled attention scores for query row (b, i) over j in 0..j-end-1.
+(def sdpa-scores-loop (qv kv bh-off q-off d scale j j-end scores)
+  (if (fx>= j j-end)
+    scores
+    (let* ((k-off (fx+ bh-off (fx* j d)))
+           (s (f64* (row-dot-loop qv q-off kv k-off d 0 0.0) scale)))
+      (sdpa-scores-loop qv kv bh-off q-off d scale (fx+ j 1) j-end (put scores j s)))))
+
+;; Find max over scores[0..j-end-1].
+(def vec-max-loop (v j j-end best)
+  (if (fx>= j j-end)
+    best
+    (let ((x (at v j)))
+      (vec-max-loop v (fx+ j 1) j-end (if (f64> x best) x best)))))
+
+;; Compute unnormalized exp(scores[j] - m) into probs and return sum.
+(def softmax-exp-loop (scores probs m j j-end acc)
+  (if (fx>= j j-end)
+    (cons acc probs)
+    (let ((p (mp/exp (f64- (at scores j) m))))
+      (softmax-exp-loop scores (put probs j p) m (fx+ j 1) j-end (f64+ acc p)))))
+
+;; Accumulate out[q-off + d-idx] = sum_{j<j-end} (probs[j] / sum-p) * V[bh-off + j*d + d-idx].
+(def sdpa-weighted-v-loop (probs sum-p vv bh-off j j-end d d-idx acc)
+  (if (fx>= j j-end)
+    (f64/ acc sum-p)
+    (let ((v-val (at vv (fx+ bh-off (fx+ (fx* j d) d-idx)))))
+      (sdpa-weighted-v-loop probs sum-p vv bh-off (fx+ j 1) j-end d d-idx
+                            (f64+ acc (f64* (at probs j) v-val))))))
+
+;; Write all head-dim outputs for query row (b, i).
+(def sdpa-write-row-loop (probs sum-p vv bh-off q-off j-end d d-idx outv)
+  (if (fx>= d-idx d)
+    outv
+    (let ((val (sdpa-weighted-v-loop probs sum-p vv bh-off 0 j-end d d-idx 0.0)))
+      (sdpa-write-row-loop probs sum-p vv bh-off q-off j-end d (fx+ d-idx 1)
+                           (put outv (fx+ q-off d-idx) val)))))
+
+;; Compute naive SDPA forward over all (b, i) rows, returning (out-list lse-list).
+(def sdpa-fwd-rows-loop (qv kv vv bh seq-len d scale causal-p b i outv lsev)
+  (cond
+    ((fx>= b bh) (list (vec-to-list outv) (vec-to-list lsev)))
+    ((fx>= i seq-len) (sdpa-fwd-rows-loop qv kv vv bh seq-len d scale causal-p (fx+ b 1) 0 outv lsev))
+    (t
+     (let* ((bh-off (fx* (fx* b seq-len) d))
+            (q-off (fx+ bh-off (fx* i d)))
+            (j-end (if causal-p (fx+ i 1) seq-len))
+            (scores (sdpa-scores-loop qv kv bh-off q-off d scale 0 j-end (f64-vec-zeros j-end)))
+            (m (vec-max-loop scores 1 j-end (at scores 0)))
+            (ep (softmax-exp-loop scores (f64-vec-zeros j-end) m 0 j-end 0.0))
+            (sum-p (car ep))
+            (probs (cdr ep))
+            (lse-val (f64+ m (mp/log sum-p)))
+            (outv1 (sdpa-write-row-loop probs sum-p vv bh-off q-off j-end d 0 outv))
+            (lsev1 (put lsev (fx+ (fx* b seq-len) i) lse-val)))
+       (sdpa-fwd-rows-loop qv kv vv bh seq-len d scale causal-p b (fx+ i 1) outv1 lsev1)))))
+
+;; Compute reference naive SDPA forward (O, LSE) in pure f64.
+(def ref-sdpa-fwd (q-list k-list v-list bh seq-len d scale causal-p)
+  (let ((qv (list-to-vec q-list))
+        (kv (list-to-vec k-list))
+        (vv (list-to-vec v-list))
+        (outv (f64-vec-zeros (fx* (fx* bh seq-len) d)))
+        (lsev (f64-vec-zeros (fx* bh seq-len))))
+    (sdpa-fwd-rows-loop qv kv vv bh seq-len d scale causal-p 0 0 outv lsev)))
+
+;; Accumulate dQ, dK, dV for one (b, i, j) pair in reference SDPA backward.
+(def sdpa-bwd-d-loop (qv kv dov q-off k-off p ds d k dqv dkv dvv)
+  (if (fx>= k d)
+    (list dqv dkv dvv)
+    (let* ((qi (fx+ q-off k))
+           (ki (fx+ k-off k))
+           (dqv1 (put dqv qi (f64+ (at dqv qi) (f64* ds (at kv ki)))))
+           (dkv1 (put dkv ki (f64+ (at dkv ki) (f64* ds (at qv qi)))))
+           (dvv1 (put dvv ki (f64+ (at dvv ki) (f64* p (at dov qi))))))
+      (sdpa-bwd-d-loop qv kv dov q-off k-off p ds d (fx+ k 1) dqv1 dkv1 dvv1))))
+
+;; Inner loop over key index j for query row (b, i) in reference SDPA backward.
+(def sdpa-bwd-j-loop (qv kv vv dov lse-val di-val bh-off q-off d scale j j-end dqv dkv dvv)
+  (if (fx>= j j-end)
+    (list dqv dkv dvv)
+    (let* ((k-off (fx+ bh-off (fx* j d)))
+           (s (f64* (row-dot-loop qv q-off kv k-off d 0 0.0) scale))
+           (p (mp/exp (f64- s lse-val)))
+           (dp (row-dot-loop dov q-off vv k-off d 0 0.0))
+           (ds (f64* (f64* p (f64- dp di-val)) scale))
+           (upd (sdpa-bwd-d-loop qv kv dov q-off k-off p ds d 0 dqv dkv dvv)))
+      (sdpa-bwd-j-loop qv kv vv dov lse-val di-val bh-off q-off d scale (fx+ j 1) j-end
+                       (nth 0 upd) (nth 1 upd) (nth 2 upd)))))
+
+;; Outer loop over (b, i) for reference SDPA backward.
+(def sdpa-bwd-rows-loop (qv kv vv ov dov lsev bh seq-len d scale causal-p b i dqv dkv dvv)
+  (cond
+    ((fx>= b bh) (list (vec-to-list dqv) (vec-to-list dkv) (vec-to-list dvv)))
+    ((fx>= i seq-len) (sdpa-bwd-rows-loop qv kv vv ov dov lsev bh seq-len d scale causal-p (fx+ b 1) 0 dqv dkv dvv))
+    (t
+     (let* ((bh-off (fx* (fx* b seq-len) d))
+            (q-off (fx+ bh-off (fx* i d)))
+            (j-end (if causal-p (fx+ i 1) seq-len))
+            (lse-val (at lsev (fx+ (fx* b seq-len) i)))
+            (di-val (row-dot-loop dov q-off ov q-off d 0 0.0))
+            (upd (sdpa-bwd-j-loop qv kv vv dov lse-val di-val bh-off q-off d scale 0 j-end dqv dkv dvv)))
+       (sdpa-bwd-rows-loop qv kv vv ov dov lsev bh seq-len d scale causal-p b (fx+ i 1)
+                           (nth 0 upd) (nth 1 upd) (nth 2 upd))))))
+
+;; Compute reference naive SDPA backward (dQ, dK, dV) in pure f64.
+(def ref-sdpa-bwd (q-list k-list v-list o-list do-list lse-list bh seq-len d scale causal-p)
+  (let ((n (fx* (fx* bh seq-len) d)))
+    (sdpa-bwd-rows-loop (list-to-vec q-list) (list-to-vec k-list) (list-to-vec v-list)
+                        (list-to-vec o-list) (list-to-vec do-list) (list-to-vec lse-list)
+                        bh seq-len d scale causal-p 0 0
+                        (f64-vec-zeros n) (f64-vec-zeros n) (f64-vec-zeros n))))
+
+;; ---------------------------------------------------------------------------
+;; 3. FlashAttention-2 forward & backward tests (causal and non-causal)
+;; ---------------------------------------------------------------------------
+
+;; Run FlashAttention-2 forward test for one causality mode; returns (spec k sim-out sim-lse).
+(def test-flash-fwd-one (causal-p q-list k-list v-list bh seq-len br bc d scale)
+  (let* ((lbl (if causal-p "flash-attn-fwd-causal" "flash-attn-fwd"))
+         (k (parse-and-verify lbl (fa/flash-attn-fwd-kernel br bc d causal-p)))
+         (spec (emit-pair-spec lbl k))
+         (ptx-80 (cadr spec))
+         (ptx-90 (nth 2 spec))
+         (grid (fa/flash-attn-fwd-grid bh seq-len br))
+         (blk (list br 1 1))
+         (n-elem (fx* (fx* bh seq-len) d))
+         (n-lse (fx* bh seq-len))
+         (mk-args (lambda ()
+                    (list (sim/sim-arg-slice 'f32 (buf-f32-from-list q-list))
+                          (sim/sim-arg-slice 'f32 (buf-f32-from-list k-list))
+                          (sim/sim-arg-slice 'f32 (buf-f32-from-list v-list))
+                          (sim/sim-arg-slice 'f32 (sim/buf-f32-make n-elem 0.0))
+                          (sim/sim-arg-slice 'f32 (sim/buf-f32-make n-lse 0.0))
+                          (sim/sim-arg-scalar 'i32 seq-len)
+                          (sim/sim-arg-scalar 'f32 (num/f32-round scale)))))
+         (r-sim (assert-ok (cat lbl " simt_sim") (sim/sim-launch k grid (mk-args) 2000000)))
+         (r-p80 (assert-ok (cat lbl " ptx_interp sm_80") (pi/ptx-launch-for-kernel ptx-80 k grid (mk-args) 2000000)))
+         (r-p90 (assert-ok (cat lbl " ptx_interp sm_90") (pi/ptx-launch-for-kernel ptx-90 k grid (mk-args) 2000000)))
+         (m-sim (cadr r-sim))
+         (m-p80 (cadr r-p80))
+         (m-p90 (cadr r-p90))
+         (sim-out (buf-f32-to-list (get-out-buf (cat lbl " sim") m-sim "out")))
+         (sim-lse (buf-f32-to-list (get-out-buf (cat lbl " sim") m-sim "lse")))
+         (ref (ref-sdpa-fwd q-list k-list v-list bh seq-len d scale causal-p))
+         (ref-out (nth 0 ref))
+         (ref-lse (nth 1 ref)))
+    (assert-eq (cat lbl " sim err-flag") 0 (car r-sim))
+    (assert-eq (cat lbl " ptx80 err-flag") 0 (car r-p80))
+    (assert-eq (cat lbl " ptx90 err-flag") 0 (car r-p90))
+    (assert-f32-bits-eq (cat lbl " out ptx80 == simt") sim-out (buf-f32-to-list (get-out-buf (cat lbl " ptx80") m-p80 "out")))
+    (assert-f32-bits-eq (cat lbl " lse ptx80 == simt") sim-lse (buf-f32-to-list (get-out-buf (cat lbl " ptx80") m-p80 "lse")))
+    (assert-f32-bits-eq (cat lbl " out ptx90 == simt") sim-out (buf-f32-to-list (get-out-buf (cat lbl " ptx90") m-p90 "out")))
+    (assert-f32-bits-eq (cat lbl " lse ptx90 == simt") sim-lse (buf-f32-to-list (get-out-buf (cat lbl " ptx90") m-p90 "lse")))
+    (assert-f32-close (cat lbl " out vs ref SDPA") ref-out sim-out 1.0e-4)
+    (assert-f32-close (cat lbl " lse vs ref SDPA") ref-lse sim-lse 1.0e-4)
+    (list spec k sim-out sim-lse)))
+
+;; Checks that all-negative finite scores still normalize, including partial causal tiles.
+(def test-flash-large-negative () -> bool
+  (let* ((score (num/f32-round -3.0e38))
+         (qs '(1.0 1.0 1.0))
+         (ks (list score score score))
+         (vs '(2.0 -4.0 8.0)))
+    (test-flash-fwd-one nil qs ks vs 1 3 2 2 1 1.0)
+    (test-flash-fwd-one t qs ks vs 1 3 2 2 1 1.0)
+    t))
+
+;; Runs FlashAttention-2 forward on custom Q/K/V, checking ptx80 == ptx90 == simt bit-for-bit.
+(def- run-flash-fwd-custom (lbl qs ks vs seq-len br bc d scale)
+  (let* ((k (parse-and-verify lbl (fa/flash-attn-fwd-kernel br bc d nil)))
+         (spec (emit-pair-spec lbl k))
+         (ptx-80 (cadr spec))
+         (ptx-90 (nth 2 spec))
+         (grid (fa/flash-attn-fwd-grid 1 seq-len br))
+         (blk (list br 1 1))
+         (mk-args (lambda ()
+                    (list (sim/sim-arg-slice 'f32 (buf-f32-from-list qs))
+                          (sim/sim-arg-slice 'f32 (buf-f32-from-list ks))
+                          (sim/sim-arg-slice 'f32 (buf-f32-from-list vs))
+                          (sim/sim-arg-slice 'f32 (sim/buf-f32-make (fx* seq-len d) 0.0))
+                          (sim/sim-arg-slice 'f32 (sim/buf-f32-make seq-len 0.0))
+                          (sim/sim-arg-scalar 'i32 seq-len)
+                          (sim/sim-arg-scalar 'f32 scale))))
+         (r-sim (assert-ok (cat lbl " sim") (sim/sim-launch k grid (mk-args) 200000)))
+         (r-p80 (assert-ok (cat lbl " ptx80") (pi/ptx-launch ptx-80 grid blk (mk-args) 200000)))
+         (r-p90 (assert-ok (cat lbl " ptx90") (pi/ptx-launch ptx-90 grid blk (mk-args) 200000)))
+         (sim-out (buf-f32-to-list (get-out-buf (cat lbl " sim") (cadr r-sim) "out")))
+         (sim-lse (buf-f32-to-list (get-out-buf (cat lbl " sim") (cadr r-sim) "lse"))))
+    (assert-eq (cat lbl " sim err-flag") 0 (car r-sim))
+    (assert-f32-bits-eq (cat lbl " out ptx80 == simt") sim-out (buf-f32-to-list (get-out-buf (cat lbl " ptx80") (cadr r-p80) "out")))
+    (assert-f32-bits-eq (cat lbl " lse ptx80 == simt") sim-lse (buf-f32-to-list (get-out-buf (cat lbl " ptx80") (cadr r-p80) "lse")))
+    (assert-f32-bits-eq (cat lbl " out ptx90 == simt") sim-out (buf-f32-to-list (get-out-buf (cat lbl " ptx90") (cadr r-p90) "out")))
+    (assert-f32-bits-eq (cat lbl " lse ptx90 == simt") sim-lse (buf-f32-to-list (get-out-buf (cat lbl " ptx90") (cadr r-p90) "lse")))
+    (list sim-out sim-lse)))
+
+;; Checks that leading -Inf or finite dot*scale overflow to -Inf does not poison later finite keys.
+(def test-flash-leading-neg-inf () -> bool
+  (let* ((r-lead (run-flash-fwd-custom "flash-ninf-lead" '(1.0 1.0) (list (num/f64-ninf) 0.0) '(10.0 42.0) 2 2 2 1 1.0))
+         (r-trail (run-flash-fwd-custom "flash-ninf-trail" '(1.0 1.0) (list 0.0 (num/f64-ninf)) '(42.0 10.0) 2 2 2 1 1.0))
+         (r-ovf (run-flash-fwd-custom "flash-ninf-ovf" '(1.0 1.0) (list (num/f32-round -3.0e38) 0.0) '(10.0 99.0) 2 2 2 1 2.0))
+         (r-all (run-flash-fwd-custom "flash-ninf-all" '(1.0 1.0) (list (num/f64-ninf) (num/f64-ninf)) '(10.0 20.0) 2 2 2 1 1.0)))
+    (assert-f32-close "[-Inf, 0] out" '(42.0 42.0) (nth 0 r-lead) 1.0e-5)
+    (assert-f32-close "[-Inf, 0] lse" '(0.0 0.0) (nth 1 r-lead) 1.0e-5)
+    (assert-f32-bits-eq "[-Inf, 0] == [0, -Inf] out" (nth 0 r-lead) (nth 0 r-trail))
+    (assert-f32-bits-eq "[-Inf, 0] == [0, -Inf] lse" (nth 1 r-lead) (nth 1 r-trail))
+    (assert-f32-close "finite overflow -Inf then 0 out" '(99.0 99.0) (nth 0 r-ovf) 1.0e-5)
+    (assert-f32-close "finite overflow -Inf then 0 lse" '(0.0 0.0) (nth 1 r-ovf) 1.0e-5)
+    (assert-f32-close "all -Inf row yields zero out" '(0.0 0.0) (nth 0 r-all) 0.0)
+    (assert-true "all -Inf row yields -Inf lse" (and (num/f64-inf-p (car (nth 1 r-all))) (f64< (car (nth 1 r-all)) 0.0)))
+    t))
+
+;; Run FlashAttention-2 backward test for one causality mode; returns PTX spec.
+(def test-flash-bwd-one (causal-p q-list k-list v-list o-list do-list lse-list bh seq-len br bc d scale)
+  (let* ((lbl (if causal-p "flash-attn-bwd-causal" "flash-attn-bwd"))
+         (k (parse-and-verify lbl (fa/flash-attn-bwd-kernel br bc d causal-p)))
+         (spec (emit-pair-spec lbl k))
+         (ptx-80 (cadr spec))
+         (ptx-90 (nth 2 spec))
+         (grid (fa/flash-attn-bwd-grid bh seq-len bc))
+         (blk (list bc 1 1))
+         (n-elem (fx* (fx* bh seq-len) d))
+         (mk-args (lambda ()
+                    (list (sim/sim-arg-slice 'f32 (buf-f32-from-list q-list))
+                          (sim/sim-arg-slice 'f32 (buf-f32-from-list k-list))
+                          (sim/sim-arg-slice 'f32 (buf-f32-from-list v-list))
+                          (sim/sim-arg-slice 'f32 (buf-f32-from-list o-list))
+                          (sim/sim-arg-slice 'f32 (buf-f32-from-list do-list))
+                          (sim/sim-arg-slice 'f32 (buf-f32-from-list lse-list))
+                          (sim/sim-arg-slice 'f32 (sim/buf-f32-make n-elem 0.0))
+                          (sim/sim-arg-slice 'f32 (sim/buf-f32-make n-elem 0.0))
+                          (sim/sim-arg-slice 'f32 (sim/buf-f32-make n-elem 0.0))
+                          (sim/sim-arg-scalar 'i32 seq-len)
+                          (sim/sim-arg-scalar 'f32 (num/f32-round scale)))))
+         (r-sim (assert-ok (cat lbl " simt_sim") (sim/sim-launch k grid (mk-args) 3000000)))
+         (r-p80 (assert-ok (cat lbl " ptx_interp sm_80") (pi/ptx-launch-for-kernel ptx-80 k grid (mk-args) 3000000)))
+         (r-p90 (assert-ok (cat lbl " ptx_interp sm_90") (pi/ptx-launch-for-kernel ptx-90 k grid (mk-args) 3000000)))
+         (m-sim (cadr r-sim))
+         (m-p80 (cadr r-p80))
+         (m-p90 (cadr r-p90))
+         (sim-dq (buf-f32-to-list (get-out-buf (cat lbl " sim") m-sim "dq")))
+         (sim-dk (buf-f32-to-list (get-out-buf (cat lbl " sim") m-sim "dk")))
+         (sim-dv (buf-f32-to-list (get-out-buf (cat lbl " sim") m-sim "dv")))
+         (ref (ref-sdpa-bwd q-list k-list v-list o-list do-list lse-list bh seq-len d scale causal-p))
+         (ref-dq (nth 0 ref))
+         (ref-dk (nth 1 ref))
+         (ref-dv (nth 2 ref)))
+    (assert-eq (cat lbl " sim err-flag") 0 (car r-sim))
+    (assert-eq (cat lbl " ptx80 err-flag") 0 (car r-p80))
+    (assert-eq (cat lbl " ptx90 err-flag") 0 (car r-p90))
+    (assert-f32-close (cat lbl " dQ ptx80 == simt") sim-dq (buf-f32-to-list (get-out-buf (cat lbl " ptx80") m-p80 "dq")) 1.0e-6)
+    (assert-f32-bits-eq (cat lbl " dK ptx80 == simt") sim-dk (buf-f32-to-list (get-out-buf (cat lbl " ptx80") m-p80 "dk")))
+    (assert-f32-bits-eq (cat lbl " dV ptx80 == simt") sim-dv (buf-f32-to-list (get-out-buf (cat lbl " ptx80") m-p80 "dv")))
+    (assert-f32-close (cat lbl " dQ ptx90 == simt") sim-dq (buf-f32-to-list (get-out-buf (cat lbl " ptx90") m-p90 "dq")) 1.0e-6)
+    (assert-f32-bits-eq (cat lbl " dQ ptx80 == ptx90")
+                        (buf-f32-to-list (get-out-buf (cat lbl " ptx80") m-p80 "dq"))
+                        (buf-f32-to-list (get-out-buf (cat lbl " ptx90") m-p90 "dq")))
+    (assert-f32-bits-eq (cat lbl " dK ptx90 == simt") sim-dk (buf-f32-to-list (get-out-buf (cat lbl " ptx90") m-p90 "dk")))
+    (assert-f32-bits-eq (cat lbl " dV ptx90 == simt") sim-dv (buf-f32-to-list (get-out-buf (cat lbl " ptx90") m-p90 "dv")))
+    (assert-f32-close (cat lbl " dQ vs ref SDPA") ref-dq sim-dq 1.0e-3)
+    (assert-f32-close (cat lbl " dK vs ref SDPA") ref-dk sim-dk 1.0e-3)
+    (assert-f32-close (cat lbl " dV vs ref SDPA") ref-dv sim-dv 1.0e-3)
+    spec))
+
+;; ---------------------------------------------------------------------------
+;; 4. BF16 Tensor Core MMA GEMM (16x8x16) test
+;; ---------------------------------------------------------------------------
+
+;; Compute one exact BF16->FP32 dot product + C[i, j] for mma.sync.aligned.m16n8k16.
+(def ref-mma-cell-loop (av bv i j k acc)
+  (if (fx>= k 16)
+    acc
+    (let* ((a-bf (bc/bits-to-bf16 (bc/bf16-to-bits (at av (fx+ (fx* i 16) k)))))
+           (b-bf (bc/bits-to-bf16 (bc/bf16-to-bits (at bv (fx+ (fx* k 8) j)))))
+           (acc1 (num/f32-round (f64+ acc (num/f32-round (f64* a-bf b-bf))))))
+      (ref-mma-cell-loop av bv i j (fx+ k 1) acc1))))
+
+;; Compute exact 16x8x16 BF16->FP32 matmul D = bf16(A) * bf16(B) + C.
+(def ref-mma-16x8x16-loop (av bv cv i j outv)
+  (cond
+    ((fx>= i 16) (vec-to-list outv))
+    ((fx>= j 8) (ref-mma-16x8x16-loop av bv cv (fx+ i 1) 0 outv))
+    (t
+     (let* ((idx (fx+ (fx* i 8) j))
+            (c0 (num/f32-round (at cv idx)))
+            (val (ref-mma-cell-loop av bv i j 0 c0)))
+       (ref-mma-16x8x16-loop av bv cv i (fx+ j 1) (put outv idx val))))))
+
+;; Compute exact 16x8x16 BF16->FP32 matmul reference.
+(def ref-mma-16x8x16 (a-list b-list c-list)
+  (ref-mma-16x8x16-loop (list-to-vec a-list) (list-to-vec b-list) (list-to-vec c-list)
+                        0 0 (f64-vec-zeros 128)))
+
+;; Verify mma-bf16-gemm-kernel across gpu_verify, simt_sim, ptx_interp (sm_80/sm_90), and exact reference.
+(def test-mma-bf16-gemm ()
+  (let* ((k (parse-and-verify "mma-bf16-gemm-16x8x16" (fa/mma-bf16-gemm-kernel)))
+         (spec (emit-pair-spec "mma-bf16-gemm-16x8x16" k))
+         (ptx-80 (cadr spec))
+         (ptx-90 (nth 2 spec))
+         (a-list (gen-f32-list 256 101 1.5))
+         (b-list (gen-f32-list 128 202 1.5))
+         (c-list (gen-f32-list 128 303 2.0))
+         (ref-d (ref-mma-16x8x16 a-list b-list c-list))
+         (mk-args (lambda ()
+                    (list (sim/sim-arg-slice 'f32 (buf-f32-from-list a-list))
+                          (sim/sim-arg-slice 'f32 (buf-f32-from-list b-list))
+                          (sim/sim-arg-slice 'f32 (buf-f32-from-list c-list))
+                          (sim/sim-arg-slice 'f32 (sim/buf-f32-make 128 0.0)))))
+         (r-sim (assert-ok "mma simt_sim" (sim/sim-launch k (list 1 1 1) (mk-args) 500000)))
+         (r-p80 (assert-ok "mma ptx_interp sm_80" (pi/ptx-launch-for-kernel ptx-80 k (list 1 1 1) (mk-args) 500000)))
+         (r-p90 (assert-ok "mma ptx_interp sm_90" (pi/ptx-launch-for-kernel ptx-90 k (list 1 1 1) (mk-args) 500000)))
+         (sim-d (buf-f32-to-list (get-out-buf "mma sim" (cadr r-sim) "d"))))
+    (assert-eq "mma sim err-flag" 0 (car r-sim))
+    (assert-eq "mma ptx80 err-flag" 0 (car r-p80))
+    (assert-eq "mma ptx90 err-flag" 0 (car r-p90))
+    (assert-f32-bits-eq "mma ptx80 == simt" sim-d (buf-f32-to-list (get-out-buf "mma ptx80" (cadr r-p80) "d")))
+    (assert-f32-bits-eq "mma ptx90 == simt" sim-d (buf-f32-to-list (get-out-buf "mma ptx90" (cadr r-p90) "d")))
+    (assert-f32-close "mma simt == exact 16x8x16 BF16->FP32" ref-d sim-d 1.0e-5)
+    (list spec k a-list b-list c-list sim-d)))
+
+;; ---------------------------------------------------------------------------
+;; 5. Real NVIDIA ptxas (sm_80/sm_90, 0 spills) + nvdisasm (HMMA, LDGSTS)
+;; ---------------------------------------------------------------------------
+
+;; Return t iff bin is a non-nil path to an executable file.
+(def exe-path-p (bin) !fs-ro
+  (and (stringp bin) (sh/file-p bin) (sh/exec-p bin)))
+
+;; Resolve a CUDA tool via ALIEN_ML_CUDA_BIN, sh/which, and /usr/local/cuda/bin.
+(def resolve-cuda-tool (tool-name) (!fs-ro !exec)
+  (let ((p0 (let ((cb (sh/getenv-or "ALIEN_ML_CUDA_BIN" ""))) (if (fx> (len cb) 0) (cat cb "/" tool-name) "")))
+        (p1 (sh/which tool-name))
+        (p2 (cat "/usr/local/cuda/bin/" tool-name)))
+    (cond
+      ((exe-path-p p0) p0)
+      ((exe-path-p p1) p1)
+      ((exe-path-p p2) p2)
+      (t nil))))
+
+;; Assemble one PTX file with ptxas --verbose, asserting rc == 0 and zero register spills; return cubin path.
+(def run-ptxas-one (ptxas-bin gpu-name tmpdir ident ptx-str) (!fs !exec)
+  (let* ((base (cat ident "_" gpu-name))
+         (ptx-path (sh/path-join tmpdir (cat base ".ptx")))
+         (cubin-path (sh/path-join tmpdir (cat base ".cubin")))
+         (_wr (bytes-write-file ptx-str ptx-path 420))
+         (res (sh/exec-cmd (list ptxas-bin (cat "--gpu-name=" gpu-name) "--verbose" ptx-path "-o" cubin-path) ""))
+         (rc (at res 0))
+         (combined (cat (at res 1) "\n" (at res 2))))
+    (cond
+      ((not (fx= rc 0))
+       (error (cat "ptxas FAILED for " base " (rc=" (str rc) "):\n" combined)))
+      ((not (strx/contains combined "0 bytes spill stores, 0 bytes spill loads"))
+       (error (cat "ptxas SPILL DETECTED for " base ":\n" combined)))
+      (t cubin-path))))
+
+;; Loop over PTX specs, running ptxas for sm_80 and sm_90 and collecting cubin paths in acc-map.
+(def run-ptxas-loop (ptxas-bin tmpdir specs acc-map) (!fs !exec)
+  (if (null specs)
+    acc-map
+    (let* ((spec (car specs))
+           (ident (car spec))
+           (ptx-80 (cadr spec))
+           (ptx-90 (nth 2 spec))
+           (c80 (run-ptxas-one ptxas-bin "sm_80" tmpdir ident ptx-80))
+           (c90 (run-ptxas-one ptxas-bin "sm_90" tmpdir ident ptx-90))
+           (m1 (put acc-map (cat ident "_sm_80") c80))
+           (m2 (put m1 (cat ident "_sm_90") c90)))
+      (run-ptxas-loop ptxas-bin tmpdir (cdr specs) m2))))
+
+;; Disassemble one cubin with nvdisasm, asserting rc == 0 and returning SASS stdout.
+(def run-nvdisasm-one (nvdisasm-bin name cubin-path) !exec
+  (let* ((res (sh/exec-cmd (list nvdisasm-bin cubin-path) ""))
+         (rc (at res 0))
+         (out-s (at res 1))
+         (err-s (at res 2)))
+    (if (not (fx= rc 0))
+      (error (cat "nvdisasm FAILED for " name " (rc=" (str rc) "):\n" out-s "\n" err-s))
+      out-s)))
+
+;; Run ptxas on all specs (sm_80 & sm_90, 0 spills) and nvdisasm SASS check for HMMA + LDGSTS.
+(def test-ptxas-and-nvdisasm (tmpdir specs) (!io !fs !fs-ro !exec)
+  (let ((ptxas-bin (resolve-cuda-tool "ptxas"))
+        (nvdisasm-bin (resolve-cuda-tool "nvdisasm")))
+    (if (null ptxas-bin)
+      (print "[SKIP] ptxas not found")
+      (let ((cubins (run-ptxas-loop ptxas-bin tmpdir specs (map))))
+        (print (cat "  [OK] ptxas (" ptxas-bin "): " (str (len specs)) " kernels x sm_80 & sm_90 compiled with 0 spills"))
+        (if (null nvdisasm-bin)
+          (print "[SKIP] nvdisasm not found")
+          (let* ((sass-80 (run-nvdisasm-one nvdisasm-bin "mma_sm_80"
+                            (map-get-or cubins "mma_bf16_gemm_16x8x16_sm_80" "")))
+                 (sass-90 (run-nvdisasm-one nvdisasm-bin "mma_sm_90"
+                            (map-get-or cubins "mma_bf16_gemm_16x8x16_sm_90" ""))))
+            (assert-contains "mma sm_80 HMMA" sass-80 "HMMA")
+            (assert-contains "mma sm_80 LDGSTS" sass-80 "LDGSTS")
+            (assert-contains "mma sm_90 HMMA" sass-90 "HMMA")
+            (assert-contains "mma sm_90 LDGSTS" sass-90 "LDGSTS")
+            (print (cat "  [OK] nvdisasm (" nvdisasm-bin "): real SASS verified (HMMA, LDGSTS on sm_80 & sm_90)"))))))))
+
+;; ---------------------------------------------------------------------------
+;; 6. cpu_emit native CPU execution on alien-ml-rt vs simt_sim
+;; ---------------------------------------------------------------------------
+
+;; Resolves ALIEN_ML_RT_BIN or the source-hash verified rt-build-daemon cache, never an unchecked prebuilt
+;; binary that may predate the current ext/ml sources (tmpdir is kept for the call sites).
+(def ensure-rt-bin (tmpdir) (!fs !fs-ro !exec)
+  (let ((env-bin (sh/getenv "ALIEN_ML_RT_BIN")))
+    (if (and (stringp env-bin) (fx> (len env-bin) 0))
+      env-bin
+      (let ((r (rt/rt-build-daemon "." nil)))
+        (if (eq (car r) 'ok) (cdr r) (error (cat "rt-build-daemon failed: " (str (cdr r)))))))))
+
+;; Convert a list of f64 values into an f32-vec.
+(def list->f32-vec-loop ((xs (list f64)) (out !f32-vec) (i i64)) -> f32-vec
+  (if (null xs)
+    out
+    (let (((out1 !f32-vec) (put out i (car xs))))
+      (list->f32-vec-loop (cdr xs) out1 (fx+ i 1)))))
+
+;; Convert a list of f64 values into an f32-vec.
+(def list->f32-vec ((xs (list f64))) -> f32-vec
+  (let (((out !f32-vec) (f32-vec-make (len xs) 0.0)))
+    (list->f32-vec-loop xs out 0)))
+
+;; Upload an f32 list into an alien-ml-rt session, returning (ok . handle).
+(def upload-f32 (sess xs) (!io !fs !net !try)
+  (rt/rt-upload-f32 sess (list->f32-vec xs)))
+
+;; Build a read-only slice kernel argument descriptor (kind dtype handle) for rt-kernel-launch.
+(def arg-ro (dtype handle)
+  (list 'r dtype handle))
+
+;; Build a mutable slice kernel argument descriptor (kind dtype handle) for rt-kernel-launch.
+(def arg-mut (dtype handle)
+  (list 'w dtype handle))
+
+;; Build a scalar kernel argument descriptor (kind dtype value) for rt-kernel-launch.
+(def arg-scalar (dtype val)
+  (list 's dtype val))
+
+;; Checks one batch of exact sums against SIMT, PTX, and native CPU executions.
+(def- check-reduce-lengths! ((sess rt/RtSession) (k ir/GirKernel) (ptx str) (kid i64)
+                            (h-out i64) (ns (list i64))) -> bool (!io !fs !fs-ro !net !try)
+  (if (null ns)
+    t
+    (let* ((n (car ns))
+           (grid '(1 1 1))
+           (buf (sim/buf-f32-make n 2.0))
+           (args (list (sim/sim-arg-slice 'f32 buf)
+                       (sim/sim-arg-slice 'f32 (sim/buf-f32-make 1 0.0))
+                       (sim/sim-arg-scalar 'i32 n)))
+           (s (assert-ok "simt reduce" (sim/sim-launch k grid args 200000)))
+           (p (assert-ok "PTX reduce" (pi/ptx-launch-for-kernel ptx k grid args 200000)))
+           (h-in (assert-ok "upload reduction input" (upload-f32 sess (sim/buf-f32-to-list buf))))
+           (err (assert-ok "launch CPU reduction"
+                  (rt/rt-kernel-launch sess kid grid '(64 1 1) nil
+                    (list (arg-ro 'f32 h-in) (arg-mut 'f32 h-out) (arg-scalar 'i32 n)))))
+           (cpu (assert-ok "download CPU reduction" (rt/rt-download-f32 sess h-out)))
+           (expected (list (f64 (fx* n 2))))
+           (label (cat "reduce N=" (str n))))
+      (assert-eq (cat label " fault flags") '(0 0 0) (list (car s) (car p) err))
+      (assert-f32-bits-eq (cat label " SIMT") expected (sim/buf-f32-to-list (get (cadr s) "out")))
+      (assert-f32-bits-eq (cat label " PTX") expected (sim/buf-f32-to-list (get (cadr p) "out")))
+      (assert-f32-bits-eq (cat label " CPU") expected (vec-to-list cpu))
+      (check-reduce-lengths! sess k ptx kid h-out (cdr ns)))))
+
+;; Runs the strided reduction at boundaries around each warp and block size.
+(def- test-reduce-lengths! ((sess rt/RtSession)) -> any (!io !fs !fs-ro !net !try)
+  (let* ((k (parse-and-verify "reduce-lengths" (kern/kernel-reduce-sum-f32)))
+         (ptx (assert-ok "emit reduction PTX" (pe/emit-ptx k 'sm_80)))
+         (kid (assert-ok "load CPU reduction" (rt/rt-kernel-load sess k))))
+    (assert-ok "reduction parity epoch" (rt/with-ml-epoch sess
+      (lambda ()
+        (let ((h-out (assert-ok "allocate reduction output" (rt/rt-fill sess 'f32 1 0.0))))
+          (check-reduce-lengths! sess k ptx kid h-out '(1 2 3 31 33 65))))
+      nil))))
+
+;; Execute flash-attn-fwd-kernel and mma-bf16-gemm-kernel natively via cpu_emit on alien-ml-rt and compare to simt_sim.
+(def test-cpu-emit-rt (tmpdir k-fwd-nc k-fwd-c q-list k-list v-list bh seq-len br d scale
+                       sim-out-nc sim-lse-nc sim-out-c sim-lse-c
+                       k-mma a-list b-list c-list sim-mma-d) (!io !fs !fs-ro !net !exec !try !dyn)
+  (assert-contains "cpu_emit flash-attn-fwd" (assert-ok "emit-c11 fwd-nc" (ce/emit-c11 k-fwd-nc)) "alien_kernel_block")
+  (assert-contains "cpu_emit flash-attn-fwd-causal" (assert-ok "emit-c11 fwd-c" (ce/emit-c11 k-fwd-c)) "alien_kernel_block")
+  (assert-contains "cpu_emit mma-bf16-gemm" (assert-ok "emit-c11 mma" (ce/emit-c11 k-mma)) "alien_kernel_block")
+  (let* ((rt-bin (ensure-rt-bin tmpdir))
+         (sess (assert-ok "rt-start cpu" (rt/rt-start rt-bin "cpu"))))
+    (let ((tr (xa-try
+                (lambda ()
+                  (test-reduce-lengths! sess)
+                  (let ((kid-nc (assert-ok "load fwd-nc" (rt/rt-kernel-load sess k-fwd-nc)))
+                        (kid-c (assert-ok "load fwd-c" (rt/rt-kernel-load sess k-fwd-c)))
+                        (kid-mma (assert-ok "load mma" (rt/rt-kernel-load sess k-mma)))
+                        (grid-fwd (fa/flash-attn-fwd-grid bh seq-len br))
+                        (blk-fwd (list br 1 1))
+                        (n-elem (fx* (fx* bh seq-len) d))
+                        (n-lse (fx* bh seq-len)))
+                    (assert-ok "cpu_emit rt epoch" (rt/with-ml-epoch sess
+                      (lambda ()
+                        ;; FlashAttention-2 forward non-causal on CPU
+                        (let* ((hq (assert-ok "up q" (upload-f32 sess q-list)))
+                               (hk (assert-ok "up k" (upload-f32 sess k-list)))
+                               (hv (assert-ok "up v" (upload-f32 sess v-list)))
+                               (ho (assert-ok "alloc out nc" (rt/rt-fill sess "f32" n-elem 0.0)))
+                               (hl (assert-ok "alloc lse nc" (rt/rt-fill sess "f32" n-lse 0.0)))
+                               (ef-nc (assert-ok "launch fwd-nc"
+                                        (rt/rt-kernel-launch sess kid-nc grid-fwd blk-fwd nil
+                                                             (list (arg-ro 'f32 hq)
+                                                                   (arg-ro 'f32 hk)
+                                                                   (arg-ro 'f32 hv)
+                                                                   (arg-mut 'f32 ho)
+                                                                   (arg-mut 'f32 hl)
+                                                                   (arg-scalar 'i32 seq-len)
+                                                                   (arg-scalar 'f32 (num/f32-round scale))))))
+                               (cpu-out-nc (vec-to-list (assert-ok "dl out nc" (rt/rt-download-f32 sess ho))))
+                               (cpu-lse-nc (vec-to-list (assert-ok "dl lse nc" (rt/rt-download-f32 sess hl))))
+                               ;; FlashAttention-2 forward causal on CPU
+                               (hoc (assert-ok "alloc out c" (rt/rt-fill sess "f32" n-elem 0.0)))
+                               (hlc (assert-ok "alloc lse c" (rt/rt-fill sess "f32" n-lse 0.0)))
+                               (ef-c (assert-ok "launch fwd-c"
+                                       (rt/rt-kernel-launch sess kid-c grid-fwd blk-fwd nil
+                                                            (list (arg-ro 'f32 hq)
+                                                                  (arg-ro 'f32 hk)
+                                                                  (arg-ro 'f32 hv)
+                                                                  (arg-mut 'f32 hoc)
+                                                                  (arg-mut 'f32 hlc)
+                                                                  (arg-scalar 'i32 seq-len)
+                                                                  (arg-scalar 'f32 (num/f32-round scale))))))
+                               (cpu-out-c (vec-to-list (assert-ok "dl out c" (rt/rt-download-f32 sess hoc))))
+                               (cpu-lse-c (vec-to-list (assert-ok "dl lse c" (rt/rt-download-f32 sess hlc))))
+                               ;; MMA BF16 GEMM on CPU
+                               (ha (assert-ok "up a" (upload-f32 sess a-list)))
+                               (hb (assert-ok "up b" (upload-f32 sess b-list)))
+                               (hc (assert-ok "up c" (upload-f32 sess c-list)))
+                               (hd (assert-ok "alloc d" (rt/rt-fill sess "f32" 128 0.0)))
+                               (ef-mma (assert-ok "launch mma"
+                                         (rt/rt-kernel-launch sess kid-mma (list 1 1 1) (list 32 1 1) nil
+                                                              (list (arg-ro 'f32 ha)
+                                                                    (arg-ro 'f32 hb)
+                                                                    (arg-ro 'f32 hc)
+                                                                    (arg-mut 'f32 hd)))))
+                               (cpu-mma-d (vec-to-list (assert-ok "dl d" (rt/rt-download-f32 sess hd)))))
+                          (assert-eq "cpu fwd-nc err-flag" 0 ef-nc)
+                          (assert-eq "cpu fwd-c err-flag" 0 ef-c)
+                          (assert-eq "cpu mma err-flag" 0 ef-mma)
+                          (assert-f32-close "cpu fwd-nc out == simt" sim-out-nc cpu-out-nc 1.0e-5)
+                          (assert-f32-close "cpu fwd-nc lse == simt" sim-lse-nc cpu-lse-nc 1.0e-5)
+                          (assert-f32-close "cpu fwd-c out == simt" sim-out-c cpu-out-c 1.0e-5)
+                          (assert-f32-close "cpu fwd-c lse == simt" sim-lse-c cpu-lse-c 1.0e-5)
+                          (assert-f32-close "cpu mma d == simt" sim-mma-d cpu-mma-d 1.0e-5)
+                          t))
+                      (lambda (_r) nil)))
+                    t))))
+          (stop-res (rt/rt-stop sess)))
+      (assert-ok "rt-stop cpu" stop-res)
+      (if (and (vecp tr) (eq (at tr 0) 'ok))
+        (print "  [OK] cpu_emit native execution on alien-ml-rt matched simt_sim (flash-attn-fwd + mma-bf16-gemm)")
+        (error (cat "cpu_emit RT test failed: " (format-sexp tr)))))))
+
+;; ---------------------------------------------------------------------------
+;; 7. Regressions (Hunter 2): un-awaited cp-async rejection + non-aligned N=7,13 FlashAttention
+;; ---------------------------------------------------------------------------
+
+;; Verify that gpu_verify rejects kernels with un-awaited cp-async operations while accepting awaited ones.
+(def test-cp-async-unawaited-rejected ()
+  (let* ((ast-no-wait
+          '(def-kernel cp-async-no-wait
+             ((a (slice f32 global))
+              (out (slice f32 global mut)))
+             (:block (32 1 1)
+              :smem ((sa f32 32)))
+             (let ((tid i32 (tid-x)))
+               (cp-async sa tid a (cast i64 tid))
+               (put! out (cast i64 tid) (shared-at sa tid)))))
+         (ast-commit-only
+          '(def-kernel cp-async-commit-no-wait
+             ((a (slice f32 global))
+              (out (slice f32 global mut)))
+             (:block (32 1 1)
+              :smem ((sa f32 32)))
+             (let ((tid i32 (tid-x)))
+               (cp-async sa tid a (cast i64 tid))
+               (cp-async-commit)
+               (put! out (cast i64 tid) (shared-at sa tid)))))
+         (ast-valid
+          '(def-kernel cp-async-awaited-ok
+             ((a (slice f32 global))
+              (out (slice f32 global mut)))
+             (:block (32 1 1)
+              :smem ((sa f32 32)))
+             (let ((tid i32 (tid-x)))
+               (cp-async sa tid a (cast i64 tid))
+               (cp-async-commit)
+               (cp-async-wait 0)
+               (sync-threads)
+               (put! out (cast i64 tid) (shared-at sa tid)))))
+         (k-nw (assert-ok "parse cp-async-no-wait" (fe/parse-kernel ast-no-wait)))
+         (k-co (assert-ok "parse cp-async-commit-no-wait" (fe/parse-kernel ast-commit-only)))
+         (k-ok (assert-ok "parse cp-async-awaited-ok" (fe/parse-kernel ast-valid)))
+         (v-nw (gv/verify-kernel k-nw))
+         (v-co (gv/verify-kernel k-co))
+         (v-ok (gv/verify-kernel k-ok)))
+    (assert-true "cp-async without commit/wait rejected by gpu_verify" (and (pairp v-nw) (eq (car v-nw) 'err)))
+    (assert-true "cp-async commit without wait rejected by gpu_verify" (and (pairp v-co) (eq (car v-co) 'err)))
+    (assert-ok "cp-async with commit + wait 0 accepted by gpu_verify" v-ok)
+    t))
+
+;; Verify FlashAttention-2 forward and backward (non-causal and causal) for a non-aligned sequence length.
+(def test-flash-nonaligned-one (seq-len seed-base)
+  (let* ((bh 1)
+         (br 4)
+         (bc 4)
+         (d 8)
+         (scale (mp/rsqrt (f64 d)))
+         (n-elem (fx* (fx* bh seq-len) d))
+         (q-list (gen-f32-list n-elem (fx+ seed-base 1) 1.0))
+         (k-list (gen-f32-list n-elem (fx+ seed-base 2) 1.0))
+         (v-list (gen-f32-list n-elem (fx+ seed-base 3) 1.0))
+         (do-list (gen-f32-list n-elem (fx+ seed-base 4) 1.0))
+         (fwd-nc (test-flash-fwd-one nil q-list k-list v-list bh seq-len br bc d scale))
+         (fwd-c (test-flash-fwd-one t q-list k-list v-list bh seq-len br bc d scale)))
+    (test-flash-bwd-one nil q-list k-list v-list (nth 2 fwd-nc) do-list (nth 3 fwd-nc)
+                        bh seq-len br bc d scale)
+    (test-flash-bwd-one t q-list k-list v-list (nth 2 fwd-c) do-list (nth 3 fwd-c)
+                        bh seq-len br bc d scale)
+    t))
+
+;; ---------------------------------------------------------------------------
+;; Entry point
+;; ---------------------------------------------------------------------------
+
+;; Run all M7b FlashAttention-2, BF16/F16 conversion, Tensor Core MMA, ptxas/nvdisasm, and cpu_emit tests.
+(def main () (!io !fs !fs-ro !net !exec !try !dyn)
+  (let* ((tmpdir (sh/mktemp-dir "m7-flash-mma"))
+         (_chk (assert-true "mktemp-dir succeeded" (and (stringp tmpdir) (fx> (len tmpdir) 0))))
+         (run-res
+          (xa-try
+            (lambda ()
+              (print "M7b-1: BF16/F16 conversion ops (ptx_interp == simt_sim == bin_codec)...")
+              (test-flash-large-negative)
+              (test-flash-leading-neg-inf)
+              ;; Odd tile sizes exercise barrier participation by lanes outside the final tile.
+              (let* ((spec-cvt (test-cvt-ops))
+                     (bh 2)
+                     (seq-len 7)
+                     (br 3)
+                     (bc 5)
+                     (d 8)
+                     (scale (mp/rsqrt (f64 d)))
+                     (n-elem (fx* (fx* bh seq-len) d))
+                     (q-list (gen-f32-list n-elem 11 1.0))
+                     (k-list (gen-f32-list n-elem 23 1.0))
+                     (v-list (gen-f32-list n-elem 37 1.0))
+                     (do-list (gen-f32-list n-elem 53 1.0)))
+                (print "M7b-2: flash-attn-fwd-kernel (non-causal & causal, simt == ptx_interp == naive SDPA)...")
+                (let* ((fwd-nc (test-flash-fwd-one nil q-list k-list v-list bh seq-len br bc d scale))
+                       (fwd-c (test-flash-fwd-one t q-list k-list v-list bh seq-len br bc d scale))
+                       (spec-fwd-nc (nth 0 fwd-nc))
+                       (k-fwd-nc (nth 1 fwd-nc))
+                       (sim-out-nc (nth 2 fwd-nc))
+                       (sim-lse-nc (nth 3 fwd-nc))
+                       (spec-fwd-c (nth 0 fwd-c))
+                       (k-fwd-c (nth 1 fwd-c))
+                       (sim-out-c (nth 2 fwd-c))
+                       (sim-lse-c (nth 3 fwd-c)))
+                  (print "M7b-3: flash-attn-bwd-kernel (non-causal & causal, simt == ptx_interp == ref dQ/dK/dV)...")
+                  (let* ((spec-bwd-nc (test-flash-bwd-one nil q-list k-list v-list sim-out-nc do-list sim-lse-nc
+                                                          bh seq-len br bc d scale))
+                         (spec-bwd-c (test-flash-bwd-one t q-list k-list v-list sim-out-c do-list sim-lse-c
+                                                         bh seq-len br bc d scale)))
+                    (print "M7b-4: mma-bf16-gemm-kernel (cp.async + mma.sync m16n8k16, simt == ptx_interp == exact)...")
+                    (let* ((mma-res (test-mma-bf16-gemm))
+                           (spec-mma (nth 0 mma-res))
+                           (k-mma (nth 1 mma-res))
+                           (a-list (nth 2 mma-res))
+                           (b-list (nth 3 mma-res))
+                           (c-list (nth 4 mma-res))
+                           (sim-mma-d (nth 5 mma-res))
+                           (all-specs (list spec-cvt spec-fwd-nc spec-fwd-c spec-bwd-nc spec-bwd-c spec-mma)))
+                      (print "M7b-5: ptxas (sm_80 & sm_90, 0 spills) + nvdisasm (HMMA & LDGSTS)...")
+                      (test-ptxas-and-nvdisasm tmpdir all-specs)
+                      (print "M7b-6: cpu_emit native execution on alien-ml-rt vs simt_sim...")
+                      (test-cpu-emit-rt tmpdir k-fwd-nc k-fwd-c q-list k-list v-list bh seq-len br d scale
+                                        sim-out-nc sim-lse-nc sim-out-c sim-lse-c
+                                        k-mma a-list b-list c-list sim-mma-d)
+                      (print "M7b-7: regression (Hunter 2) un-awaited cp-async rejection...")
+                      (test-cp-async-unawaited-rejected)
+                      (print "M7b-8: regression (Hunter 2) non-aligned N=7,13 FlashAttention fwd/bwd...")
+                      (test-flash-nonaligned-one 7 700)
+                      (test-flash-nonaligned-one 13 1300)
+                      0))))))))
+    (sh/rm-rf tmpdir)
+    (if (and (vecp run-res) (eq (at run-res 0) 'ok))
+      (progn
+        (print "M7_FLASH_MMA_ALL_PASSED")
+        0)
+      (error (cat "M7_FLASH_MMA TEST FAILED: " (format-sexp run-res))))))

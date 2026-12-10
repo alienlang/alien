@@ -1,0 +1,23 @@
+;; regress: modes=o1,o2,gc64k,eval,a64
+;; Opus r15 audit C1: the shared naming contract, called directly with z-encoded components: `?` is `z3f`, `-` is
+;; `z2d`, and a type spelled `My-Pt` instantiates `<fn>__xat_myz2dpt`. The compiler and the evaluator resolve the
+;; same names to the same functions.
+(struct My-Pt (v i64))
+
+(trait (P a)
+  (pos? ((x a)) -> i64)
+  (pos- ((x a)) -> i64))
+
+(impl (P i64)
+  (def pos? ((x i64)) -> i64 1)
+  (def pos- ((x i64)) -> i64 2))
+
+(impl (P My-Pt)
+  (def pos? ((x My-Pt)) -> i64 (my-pt-v x))
+  (def pos- ((x My-Pt)) -> i64 (- 0 (my-pt-v x))))
+
+(def (both (a P)) ((x a)) -> i64 (+ (* 10 (pos? x)) (pos- x)))
+
+(def main () -> (list i64)
+  (list (__xat_impl_p_i64_posz3f 5) (__xat_impl_p_i64_posz2d 5) (both 5) (both (make-my-pt 3))
+        (both__xat_i64 5) (both__xat_myz2dpt (make-my-pt 4)) (__xat_impl_p_myz2dpt_posz3f (make-my-pt 9))))

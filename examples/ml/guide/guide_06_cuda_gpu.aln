@@ -1,0 +1,101 @@
+;;; examples/ml/guide/guide_06_cuda_gpu.aln -- Portable CPU/CUDA runtime, rt-info & with-ml-epoch
+
+(import str :as strx)
+(import ml.tensor :as ten)
+(import ml.gpu_fe :as gpu)
+(import ml.gpu_verify :as gv)
+(import ml.simt_sim :as sim)
+(import ml.runtime :as rt)
+(import ml.exec_rt :as xrt)
+
+;; Unwraps an (ok . val) pair or fails with a contextual error.
+(def unwrap (label res)
+  (if (and (pairp res) (eq (car res) 'ok))
+    (cdr res)
+    (error (cat label ": " (format-sexp res)))))
+
+;; Checks elementwise float parity between two lists within tolerance tol.
+(def allclose (xs ys tol)
+  (cond
+    ((and (null xs) (null ys)) t)
+    ((or (null xs) (null ys)) nil)
+    (t
+     (let ((d (f64- (car xs) (car ys))))
+       (and (f64< (if (f64< d 0.0) (f64- 0.0 d) d) tol)
+            (allclose (cdr xs) (cdr ys) tol))))))
+
+;; Custom Alien-S-GPU kernel: fused scaled residual out[i] = alpha * x[i] + y[i].
+(def axpy-kernel () -> any
+  '(def-kernel scaled-residual
+     ((alpha f32)
+      (x (slice f32 global))
+      (y (slice f32 global))
+      (out (slice f32 global mut))
+      (n i32))
+     (:block (32 1 1))
+     (let* ((idx i64 (+ (* (cast i64 (bid-x)) (cast i64 (bdim-x))) (cast i64 (tid-x))))
+            (n64 i64 (cast i64 n)))
+       (if (< idx n64)
+         (put! out idx (fma alpha (at x idx) (at y idx)))))))
+
+;; Defaults to auto (CUDA if present, else CPU); an explicit --backend requires a value.
+(def- pick-backend ((args (list str))) -> str
+  (cond
+    ((null args) "auto")
+    ((equal (car args) "--backend")
+     (if (null (cdr args))
+       (error "Missing value for --backend")
+       (car (cdr args))))
+    (t (pick-backend (cdr args)))))
+
+;; Uploads inputs, launches the compiled kernel on sess, and downloads outputs.
+(def run-axpy-step! (sess kid alpha x-vals y-vals n) (!io !fs !fs-ro !net !try)
+  (let* ((tx (unwrap "up-x" (xrt/ml-upload-tensor! sess (ten/tensor-from-f32-list '(8) x-vals))))
+         (ty (unwrap "up-y" (xrt/ml-upload-tensor! sess (ten/tensor-from-f32-list '(8) y-vals))))
+         (ho (unwrap "fill-o" (rt/rt-fill sess "f32" n 0.0)))
+         (args (list (list 's 'f32 alpha)
+                     (list 'r 'f32 (ten/tensor-rt-handle tx))
+                     (list 'r 'f32 (ten/tensor-rt-handle ty))
+                     (list 'w 'f32 ho)
+                     (list 's 'i32 n)))
+         (ef (unwrap "launch" (rt/rt-kernel-launch sess kid '(1 1 1) '(32 1 1) t args)))
+         (to (ten/tensor-from-rt-handle ho 'f32 '(8)))
+         (vals (unwrap "dl-o" (xrt/ml-to-host-list! sess to))))
+    (if (= ef 0) vals (error "kernel fault"))))
+
+;; Launches a verified custom kernel on CPU or CUDA inside with-ml-epoch and verifies parity.
+(def main () -> i64 (!io !fs !fs-ro !net !exec !try)
+  (let* ((backend-req (pick-backend (cdr (sys-argv))))
+         (rt-bin (unwrap "build-rt" (rt/rt-build-daemon "." nil)))
+         ;; Same code runs unchanged on CUDA ("cuda") or auto-detected CPU/CUDA ("auto").
+         (sess (unwrap "rt-start" (rt/rt-start rt-bin backend-req)))
+         (k (unwrap "parse-kernel" (gpu/parse-kernel (axpy-kernel))))
+         (_verified (unwrap "verify-kernel" (gv/verify-kernel k)))
+         ;; Automatically emits PTX (sm_80) on CUDA or headerless C11 on CPU.
+         (kid (unwrap "rt-kernel-load" (rt/rt-kernel-load sess k)))
+         (x-vals '(1.0 2.0 3.0 4.0 5.0 6.0 7.0 8.0))
+         (y-vals '(0.5 -1.0 1.5 -2.0 2.5 -3.0 3.5 -4.0))
+         (n 8)
+         (alpha 2.5)
+         ;; All device allocations created inside with-ml-epoch are freed on scope exit.
+         (rt-out
+           (unwrap "with-ml-epoch"
+             (rt/with-ml-epoch sess
+               (lambda () (run-axpy-step! sess kid alpha x-vals y-vals n))
+               (lambda (_res) nil))))
+         (info (unwrap "rt-info" (rt/rt-info sess)))
+         (active (strx/parse-int-strict (get info "active_handles")))
+         (_log (print (cat "backend=" (get info "backend")
+                           " active_handles=" (get info "active_handles")
+                           " cuda_reuses=" (get info "cuda_reuses"))))
+         (sim-args (list (sim/sim-arg-scalar 'f32 alpha)
+                         (sim/sim-arg-slice 'f32 (sim/buf-f32-from-list x-vals))
+                         (sim/sim-arg-slice 'f32 (sim/buf-f32-from-list y-vals))
+                         (sim/sim-arg-slice 'f32 (sim/buf-f32-make n 0.0))
+                         (sim/sim-arg-scalar 'i32 n)))
+         (sim-res (unwrap "sim-launch" (sim/sim-launch k '(1 1 1) sim-args 100000)))
+         (sim-out (sim/buf-f32-to-list (get (cadr sim-res) "out")))
+         (_stop (rt/rt-stop sess)))
+    (if (and (= active 0) (allclose rt-out sim-out 1e-6))
+      (progn (print "GUIDE_06_OK") 0)
+      (error "GUIDE_06_FAILED"))))

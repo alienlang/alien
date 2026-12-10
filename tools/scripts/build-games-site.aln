@@ -1,0 +1,140 @@
+#!/usr/bin/env alien-run
+;;; tools/scripts/build-games-site.aln -- Builds zero-server AlienGames Wasm32 showcase site
+;;; into build/games-site/ (or custom output dir via --out <dir>).
+;;; Compiles all 7 games (plasma_rift, hyperion_3d, saucer_breaker, nebula_drop, swarm_gliese,
+;;; kepler_dash, titan_defense), alien_games_livec.wasm, and audited adsp_game_sfx.unshared.wasm.
+
+(import sh :as sh)
+
+(def- parse-out-dir ((args (list str)) (def-out str)) -> str
+  (cond
+    ((null args) def-out)
+    ((and (equal (car args) "--out") (not (null (cdr args)))) (car (cdr args)))
+    (t (parse-out-dir (cdr args) def-out))))
+
+(def- copy-file-checked ((src str) (dst str)) -> bool (!fs !fs-ro)
+  (if (not (sh/file-p src))
+    nil
+    (progn (write-file dst (read-file src)) t)))
+
+(def- copy-file-optional ((src str) (dst str)) -> bool (!fs !fs-ro)
+  (if (sh/file-p src) (progn (write-file dst (read-file src)) t) t))
+
+(def- build-wasm ((alien-bin str) (entry str) (out-wasm str)) -> bool (!io !exec !try)
+  (let ((r (sh/exec-cmd (list alien-bin "--target" "wasm32-web" "-O2" "--lib"
+                              "--strict-types" "--wasm-compact" "--wasm-strip" "--wasm-no-eh"
+                              "--wasm-min-pages" "16" "--wasm-max-pages" "512"
+                              "--lib-dir" "lib"
+                              "--file" entry
+                              "--out-obj" out-wasm) "")))
+    (if (fx= (at r 0) 0)
+      t
+      (progn (print (cat "[FAIL] build-games-site: compile failed for " entry ":\n" (at r 2))) nil))))
+
+(def xa-cli-main () -> i64 (!io !fs !fs-ro !exec !try)
+  (let* ((args (cli-args))
+         (out-dir (parse-out-dir args "build/games-site"))
+         (alien-bin (sh/abs-path "build/alien"))
+         (alien-run (sh/abs-path "build/alien-run"))
+         (wasm-dir "build/games")
+         (sb-wasm (cat wasm-dir "/saucer_breaker.wasm"))
+         (nd-wasm (cat wasm-dir "/nebula_drop.wasm"))
+         (sg-wasm (cat wasm-dir "/swarm_gliese.wasm"))
+         (kd-wasm (cat wasm-dir "/kepler_dash.wasm"))
+         (td-wasm (cat wasm-dir "/titan_defense.wasm"))
+         (pr-wasm (cat wasm-dir "/plasma_rift.wasm"))
+         (h3-wasm (cat wasm-dir "/hyperion_3d.wasm"))
+         (livec-wasm (cat wasm-dir "/alien_games_livec.wasm"))
+         (sfx-wasm (cat wasm-dir "/adsp_game_sfx.unshared.wasm")))
+    (if (not (sh/exec-p alien-bin))
+      (progn (print "[FAIL] build-games-site: build/alien not found") 1)
+      (progn
+        (sh/mkdir-p wasm-dir)
+        (sh/mkdir-p (cat out-dir "/assets"))
+        (sh/mkdir-p (cat out-dir "/saucer_breaker"))
+        (sh/mkdir-p (cat out-dir "/nebula_drop"))
+        (sh/mkdir-p (cat out-dir "/swarm_gliese"))
+        (sh/mkdir-p (cat out-dir "/kepler_dash"))
+        (sh/mkdir-p (cat out-dir "/titan_defense"))
+        (sh/mkdir-p (cat out-dir "/plasma_rift"))
+        (sh/mkdir-p (cat out-dir "/hyperion_3d"))
+        (sh/mkdir-p (cat out-dir "/live-remote"))
+        (let* ((b1 (build-wasm alien-bin "examples/games/saucer_breaker/saucer_breaker_wasm.aln" sb-wasm))
+               (b2 (if b1 (build-wasm alien-bin "examples/games/nebula_drop/nebula_drop_wasm.aln" nd-wasm) nil))
+               (b2b (if b2 (build-wasm alien-bin "examples/games/swarm_gliese/swarm_gliese_wasm.aln" sg-wasm) nil))
+               (b2c (if b2b (build-wasm alien-bin "examples/games/kepler_dash/kepler_dash_wasm.aln" kd-wasm) nil))
+               (b2d (if b2c (build-wasm alien-bin "examples/games/titan_defense/titan_defense_wasm.aln" td-wasm) nil))
+               (b2e (if b2d (build-wasm alien-bin "examples/games/plasma_rift/plasma_rift_wasm.aln" pr-wasm) nil))
+               (b2f (if b2e (build-wasm alien-bin "examples/games/hyperion_3d/hyperion_3d_wasm.aln" h3-wasm) nil))
+               (b3 (if b2f (build-wasm alien-bin "examples/games/livec/agmp_livec_wasm.aln" livec-wasm) nil))
+               (rsfx (if b3 (sh/exec-cmd (list alien-run "tools/scripts/emit-game-sfx.aln" sfx-wasm) "") (list 1 "" "skipped")))
+               (b4 (and b3 (fx= (at rsfx 0) 0))))
+          (if (not b4)
+            (progn (print (cat "[FAIL] build-games-site: build/sfx step failed:\n" (at rsfx 2))) 1)
+            (let* ((ok1 (copy-file-checked "ext/game/web/games_hub.html" (cat out-dir "/index.html")))
+                   (ok2 (copy-file-checked "ext/game/web/saucer_breaker.html" (cat out-dir "/saucer_breaker/index.html")))
+                   (ok2b (copy-file-checked "ext/game/web/nebula_drop.html" (cat out-dir "/nebula_drop/index.html")))
+                   (ok2c (copy-file-checked "ext/game/web/swarm_gliese.html" (cat out-dir "/swarm_gliese/index.html")))
+                   (ok2d (copy-file-checked "ext/game/web/kepler_dash.html" (cat out-dir "/kepler_dash/index.html")))
+                   (ok2e (copy-file-checked "ext/game/web/titan_defense.html" (cat out-dir "/titan_defense/index.html")))
+                   (ok2f (copy-file-checked "ext/game/web/plasma_rift.html" (cat out-dir "/plasma_rift/index.html")))
+                   (ok2g (copy-file-checked "ext/game/web/hyperion_3d.html" (cat out-dir "/hyperion_3d/index.html")))
+                   (ok2h (copy-file-checked "ext/game/web/live_remote.html" (cat out-dir "/live-remote/index.html")))
+                   (ok3 (copy-file-checked "ext/game/web/alien_game_host.mjs" (cat out-dir "/assets/alien_game_host.mjs")))
+                   (ok3b (copy-file-checked "ext/game/web/game_audio.mjs" (cat out-dir "/assets/game_audio.mjs")))
+                   (ok3c (copy-file-checked "ext/game/web/game_store.mjs" (cat out-dir "/assets/game_store.mjs")))
+                   (ok3d (copy-file-checked "ext/game/web/game_render_gl.mjs" (cat out-dir "/assets/game_render_gl.mjs")))
+                   (ok3e (copy-file-checked "ext/game/web/game_remote_stream.mjs" (cat out-dir "/assets/game_remote_stream.mjs")))
+                   (ok4 (copy-file-checked "ext/game/web/alien_game_ui.css" (cat out-dir "/assets/alien_game_ui.css")))
+                   (ok5 (copy-file-checked "docs/assets/alien-games-icon-dark.svg" (cat out-dir "/assets/alien-games-icon-dark.svg")))
+                   (ok6 (copy-file-checked "docs/assets/alien-games-icon.svg" (cat out-dir "/assets/alien-games-icon.svg")))
+                   (ok7 (copy-file-checked "docs/assets/alien-games-banner-dark.svg" (cat out-dir "/assets/alien-games-banner-dark.svg")))
+                   (ok8 (copy-file-checked "docs/assets/alien-games-banner.svg" (cat out-dir "/assets/alien-games-banner.svg")))
+                   (ok8a (copy-file-checked "docs/assets/alien-games-card-saucer.svg" (cat out-dir "/assets/alien-games-card-saucer.svg")))
+                   (ok8b (copy-file-checked "docs/assets/alien-games-card-nebula.svg" (cat out-dir "/assets/alien-games-card-nebula.svg")))
+                   (ok8c (copy-file-checked "docs/assets/alien-games-card-swarm.svg" (cat out-dir "/assets/alien-games-card-swarm.svg")))
+                   (ok8d (copy-file-checked "docs/assets/alien-games-card-kepler.svg" (cat out-dir "/assets/alien-games-card-kepler.svg")))
+                   (ok8e (copy-file-checked "docs/assets/alien-games-card-titan.svg" (cat out-dir "/assets/alien-games-card-titan.svg")))
+                   (ok8f (copy-file-checked "docs/assets/alien-games-2d-plasma-rift.gif" (cat out-dir "/assets/alien-games-2d-plasma-rift.gif")))
+                   (ok8g (copy-file-checked "docs/assets/alien-games-3d-hyperion.gif" (cat out-dir "/assets/alien-games-3d-hyperion.gif")))
+                   (ok8h (copy-file-checked "docs/assets/alien-games-showcase.gif" (cat out-dir "/assets/alien-games-showcase.gif")))
+                   (_ (copy-file-optional "docs/assets/alien-games-card-plasma.svg" (cat out-dir "/assets/alien-games-card-plasma.svg")))
+                   (_ (copy-file-optional "docs/assets/alien-games-card-hyperion.svg" (cat out-dir "/assets/alien-games-card-hyperion.svg")))
+                   (ok9 (copy-file-checked sb-wasm (cat out-dir "/saucer_breaker/saucer_breaker.wasm")))
+                   (ok9b (copy-file-checked nd-wasm (cat out-dir "/nebula_drop/nebula_drop.wasm")))
+                   (ok9c (copy-file-checked sg-wasm (cat out-dir "/swarm_gliese/swarm_gliese.wasm")))
+                   (ok9d (copy-file-checked kd-wasm (cat out-dir "/kepler_dash/kepler_dash.wasm")))
+                   (ok9e (copy-file-checked td-wasm (cat out-dir "/titan_defense/titan_defense.wasm")))
+                   (ok9f (copy-file-checked pr-wasm (cat out-dir "/plasma_rift/plasma_rift.wasm")))
+                   (ok9g (copy-file-checked h3-wasm (cat out-dir "/hyperion_3d/hyperion_3d.wasm")))
+                   (ok10 (copy-file-checked livec-wasm (cat out-dir "/assets/alien_games_livec.wasm")))
+                   (ok11 (copy-file-checked "ext/game/web/game_mutator_worker.mjs" (cat out-dir "/assets/game_mutator_worker.mjs")))
+                   (ok12 (copy-file-checked sfx-wasm (cat out-dir "/assets/adsp_game_sfx.unshared.wasm"))))
+              (if (not (and ok1 ok2 ok2b ok2c ok2d ok2e ok2f ok2g ok2h ok3 ok3b ok3c ok3d ok3e ok4 ok5 ok6 ok7 ok8 ok8a ok8b ok8c ok8d ok8e ok8f ok8g ok8h ok9 ok9b ok9c ok9d ok9e ok9f ok9g ok10 ok11 ok12))
+                (progn (print "[FAIL] build-games-site: missing required asset file") 1)
+                (let ((sb-b (len (read-file sb-wasm)))
+                      (nd-b (len (read-file nd-wasm)))
+                      (sg-b (len (read-file sg-wasm)))
+                      (kd-b (len (read-file kd-wasm)))
+                      (td-b (len (read-file td-wasm)))
+                      (pr-b (len (read-file pr-wasm)))
+                      (h3-b (len (read-file h3-wasm)))
+                      (l-b (len (read-file livec-wasm)))
+                      (a-b (len (read-file sfx-wasm))))
+                  (write-file (cat out-dir "/manifest.json")
+                    (cat "{\"abi_version\":1,\"livec_bytes\":" (str l-b)
+                         ",\"audio_rt_sfx_bytes\":" (str a-b)
+                         ",\"games\":[{\"id\":\"plasma_rift\",\"title\":\"Plasma Rift (2D HDR)\",\"path\":\"./plasma_rift/\",\"wasm_bytes\":"
+                         (str pr-b) "},{\"id\":\"hyperion_3d\",\"title\":\"Hyperion 3D\",\"path\":\"./hyperion_3d/\",\"wasm_bytes\":"
+                         (str h3-b) "},{\"id\":\"saucer_breaker\",\"title\":\"Saucer Breaker\",\"path\":\"./saucer_breaker/\",\"wasm_bytes\":"
+                         (str sb-b) "},{\"id\":\"nebula_drop\",\"title\":\"Nebula Drop\",\"path\":\"./nebula_drop/\",\"wasm_bytes\":"
+                         (str nd-b) "},{\"id\":\"swarm_gliese\",\"title\":\"Swarm of Gliese\",\"path\":\"./swarm_gliese/\",\"wasm_bytes\":"
+                         (str sg-b) "},{\"id\":\"kepler_dash\",\"title\":\"Kepler Dash\",\"path\":\"./kepler_dash/\",\"wasm_bytes\":"
+                         (str kd-b) "},{\"id\":\"titan_defense\",\"title\":\"Titan Defense\",\"path\":\"./titan_defense/\",\"wasm_bytes\":"
+                         (str td-b) "}]}\n"))
+                  (print (cat "[PASS] build-games-site: built " out-dir
+                              " (plasma_rift=" (str pr-b) " B, hyperion_3d=" (str h3-b)
+                              " B, saucer_breaker=" (str sb-b) " B, nebula_drop=" (str nd-b)
+                              " B, swarm_gliese=" (str sg-b) " B, kepler_dash=" (str kd-b)
+                              " B, titan_defense=" (str td-b) " B, livec=" (str l-b) " B, audio_rt_sfx=" (str a-b) " B)"))
+                  0)))))))))

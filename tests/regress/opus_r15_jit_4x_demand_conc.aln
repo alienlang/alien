@@ -1,0 +1,71 @@
+;; regress: modes=o1,o2,gc64k,noa64
+;; Demand-driven `--jit-aln --call` under concurrency: the top-level unit reaches 40+ functions (parallel chunked x86-64
+;; codegen with its deterministic merge), three actors and the main thread JIT-compile 31-function units through
+;; `xa-jit-call` at the same time (no compile state is shared between threads), and the entry also runs `pmap`;
+;; results match alien-eval on the default and a 64 KiB heap.
+
+;; Line `i` of the program: helper `r15q-f<i>`.
+(def r15q-helper-src (i)
+  (cat "(def- r15q-f" (str i) " (x) (+ (* x " (str (+ i 1)) ") " (str i) "))"))
+
+;; Helper definitions `r15q-f<i>` for i in [i, n), newest first.
+(def r15q-helpers (i n acc)
+  (if (fx>= i n) acc (r15q-helpers (fx+ i 1) n (cons (r15q-helper-src i) acc))))
+
+;; Space-separated references `r15q-f<i>` for i in [i, n).
+(def r15q-refs (i n acc)
+  (if (fx>= i n) (string-join (reverse acc) " ") (r15q-refs (fx+ i 1) n (cons (cat "r15q-f" (str i)) acc))))
+
+;; Entry source: `r15q-entry` JIT-compiles on the main thread while the three actors compile; `r15q-entry-seq` waits for
+;; the actors first. Both also run on a 64 KiB heap (the concurrent one used to corrupt the actors' quoted forms there
+;; until the unit's constants were frozen before the first spawn).
+(def r15q-entry-src (name seq-p)
+  (cat "(def " name " () (!actors !jit)"
+       "  (let* ((me (self))"
+       "         (_a (spawn r15q-worker (list me 1)))"
+       "         (_b (spawn r15q-worker (list me 2)))"
+       "         (_c (spawn r15q-worker (list me 3)))"
+       (if seq-p "" "         (m0 (r15q-jit 0))")
+       "         (rs (list (recv) (recv) (recv)))"
+       (if seq-p "         (m0 (r15q-jit 0))" "")
+       "         (s (r15q-sum-fs (list " (r15q-refs 0 40 nil) ") 7 0))"
+       "         (pm (pmap r15q-f5 (list 1 2 3 4 5 6 7 8))))"
+       "    (list m0 (r15q-pick 1 rs) (r15q-pick 2 rs) (r15q-pick 3 rs) s pm)))"))
+
+;; Source of the program under test (entries `r15q-entry` and `r15q-entry-seq`).
+(def r15q-src ()
+  (string-join
+    (append
+      (reverse (r15q-helpers 0 40 nil))
+      (list
+        "(def- r15q-sum-fs (fs x acc) (if (null fs) acc (r15q-sum-fs (cdr fs) x (+ acc (funcall (car fs) x)))))"
+        "(def- r15q-gen-def (i k) (list 'def- (sym (cat \"r15q-g\" (str i))) '(x) (list '+ (list '* 'x (+ i 1)) (+ i k))))"
+        "(def- r15q-gen-defs (i n k acc) (if (fx>= i n) acc (r15q-gen-defs (fx+ i 1) n k (cons (r15q-gen-def i k) acc))))"
+        "(def- r15q-gen-calls (i n acc) (if (fx>= i n) acc (r15q-gen-calls (fx+ i 1) n (cons (list (sym (cat \"r15q-g\" (str i))) 'x) acc))))"
+        "(def- r15q-gen (k n) (cons (list 'def 'r15q-gen-entry '(x) (cons '+ (r15q-gen-calls 0 n nil))) (r15q-gen-defs 0 n k nil)))"
+        "(def- r15q-jit (k) !jit (xa-jit-call (r15q-gen k 30) \"r15q-gen-entry\" (list k)))"
+        "(def- r15q-worker (parent k) (!actors !jit) (send parent (list k (r15q-jit k))))"
+        "(def- r15q-pick (k rs) (cond ((null rs) nil) ((eq (car (car rs)) k) (cadr (car rs))) (t (r15q-pick k (cdr rs)))))"
+        (r15q-entry-src "r15q-entry" nil)
+        (r15q-entry-src "r15q-entry-seq" t)
+        ""))
+    "\n"))
+
+;; Runs argv and returns `(rc stdout)`.
+(def r15q-exec (argv) !exec
+  (let ((r (sys-exec argv "")))
+    (list (car r) (cadr r))))
+
+;; Runs the concurrent demand JIT (default and 64 KiB heap), the sequential-main demand JIT (default and 64 KiB heap) and
+;; alien-eval, comparing every JIT run with alien-eval.
+(def main () (!io !fs !exec)
+  (let* ((p (cat "/tmp/alien_r15q_" (str (sys-time-ns)) ".aln"))
+         (_w (write-file p (r15q-src)))
+         (rd (r15q-exec (list "./build/alien-compiler" "--jit-aln" p "--call" "r15q-entry")))
+         (rs (r15q-exec (list "./build/alien-compiler" "--jit-aln" p "--call" "r15q-entry-seq")))
+         (rg (r15q-exec (list "./build/alien-compiler" "--gc-size" "65536" "--jit-aln" p "--call" "r15q-entry-seq")))
+         (rgc (r15q-exec (list "/usr/bin/timeout" "120" "./build/alien-compiler" "--gc-size" "65536" "--jit-aln" p "--call"
+                               "r15q-entry")))
+         (re (r15q-exec (list "./build/alien-eval" "--eval-file" p "--call" "r15q-entry")))
+         (_u (sys-unlink p)))
+    (list (equal rd re) (equal rs re) (and (equal rg re) (equal rgc re)) (car re) (cadr rd))))

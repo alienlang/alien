@@ -1,0 +1,20 @@
+;; regress: modes=o1,o2,gc64k,eval,a64
+;; Opus-2 R65 (R64 HIGH-1): a `(fn (P ...) R)` parameter list is a list of types. alien-eval's R63 type-parameter walk
+;; read `(i64 str (list i64))` as a refinement spec `(Base binder pred)` and rejected every `fn` type with three or more
+;; parameters (atomic first, a symbol second, compound rest) in parameters, returns, fields, aliases, typed binders,
+;; generic definitions and behind `(? ...)`.
+(struct Pt (x i64))
+(type F (fn (i64 str (list i64)) i64))
+(struct S (g (fn (i64 str (list i64)) i64)))
+(def f ((g (fn (i64 str (list i64)) i64))) -> i64 (funcall g 1 "a" (list 2)))
+(def mk () -> (fn (i64 str (list i64)) i64) (lambda ((a i64) (b str) (c (list i64))) -> i64 (+ a (car c))))
+(def ga ((g F)) -> i64 (funcall g 1 "a" (list 2)))
+(def (gen E) ((g (fn (E str (list E)) E)) (x E)) -> E (funcall g x "a" (list x)))
+(def pt ((g (fn (Pt str (map str i64) (vec i64)) i64))) -> i64 (funcall g (make-Pt 1) "a" (map "k" 2) (vec 3)))
+(def opt ((g (? (fn (i64 str (list i64)) i64)))) -> i64 (if (null g) 0 (funcall g 1 "a" (list 2))))
+(def main () -> i64
+  (let* ((h (lambda ((a i64) (b str) (c (list i64))) -> i64 (+ a (car c))))
+         ((k (fn (i64 str (list i64)) i64)) h))
+    (+ (f h) (funcall (mk) 1 "a" (list 2)) (ga h) (funcall (S-g (make-S h)) 1 "a" (list 2)) (gen h 1)
+       (pt (lambda ((a Pt) (b str) (c (map str i64)) (d (vec i64))) -> i64 (+ (Pt-x a) (at d 0))))
+       (opt k) (opt nil) (funcall k 1 "a" (list 2)))))

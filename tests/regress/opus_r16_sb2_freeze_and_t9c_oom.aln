@@ -1,0 +1,80 @@
+;; regress: modes=o1,noa64
+;; Opus r16 CRITICAL-1 (Neon 63a31239): an out-of-memory trap inside the freeze window of the first `send` from a Tier-1
+;; xa-jit-sandbox (mode 2) used to unwind into the sandbox boundary after heap symbols and the CLI unit's constants had
+;; been forwarded to the perm heap but before the forced major GC redirected the host heap, so the host went on with
+;; half-forwarded objects (a quoted vector read back as `#<i64-vec:5>`, a quoted symbol no longer `eq`, SIGSEGV). With
+;; the window run at sandbox mode 0 such a trap ends the process cleanly instead. A binary search finds the smallest
+;; `ulimit -v` at which the 2,000,000-element host run succeeds; every probe below it must either end the process with
+;; a clean "Out of memory" (inside the sandbox: `at f`), fail before the window with the host intact, or succeed, and at
+;; least one probe must land in the window.
+
+;; The --jit-aln program: a live host heap, one `send` inside a Tier-1 sandbox, then host-heap integrity checks.
+(def- oom-src () -> str
+  (string-join
+    (list
+      "(def- build (n acc) (if (fx= n 0) acc (build (fx- n 1) (cons (vec n (str n)) acc))))"
+      "(def- churn (k acc) (if (fx= k 0) acc (churn (fx- k 1) (fx+ acc (len (build 20000 nil))))))"
+      "(def- phase1 (n) (!jit !actors)"
+      "  (let* ((host-big (build n nil))"
+      "         (r (xa-jit-sandbox '((def f () (!actors) (send (self) 'ping) (recv))) \"f\" nil \"actors\" 67108864"
+      "                            100000000)))"
+      "    (list (at r 0) (len host-big))))"
+      "(def entry () (!jit !actors)"
+      "  (let* ((qv '#(10 20 30 40 (deep \"q\" 7)))"
+      "         (host-vec (vec 1 2 (list 'alpha \"beta\") qv))"
+      "         (p1 (phase1 2000000))"
+      "         (c (churn 10 0)))"
+      "    (list p1 c (format-sexp qv) (eq (at (at host-vec 2) 0) 'alpha) (format-sexp host-vec))))"
+      "")
+    "\n"))
+
+;; True when needle occurs in hay.
+(def- has-sub ((hay str) (needle str)) -> bool
+  (fx>= (string-find hay needle 0) 0))
+
+;; Host-heap checks the program prints on every run that returns: the quoted vector, the quoted symbol and the vector
+;; holding both all read back intact.
+(def- intact-p ((out str)) -> bool
+  (has-sub out " \"#(10 20 30 40 (deep \\\"q\\\" 7))\" t \"#(1 2 (alpha \\\"beta\\\") #(10 20 30 40 (deep \\\"q\\\" 7)))\")"))
+
+;; Classifies one run under `ulimit -v kb`: ok (sandbox and host succeed), early (an OOM before the window, returned
+;; as a sandbox error with the host intact), window (clean OOM exit inside the sandbox), host (clean OOM exit in host
+;; code), or bad (anything else, a corrupted host heap or a crash included).
+(def- run-at ((p str) (kb i64)) -> sym !exec
+  (let* ((r (sys-exec (list "/bin/sh" "-c"
+                        (cat "ulimit -v " (str kb) " && exec /usr/bin/timeout 120 ./build/alien-compiler --jit-aln "
+                             p " --call entry"))
+                      ""))
+         (rc (car r))
+         (out (cadr r))
+         (err (nth 2 r)))
+    (cond
+      ((and (fx= rc 0) (has-sub out "((ok 2000000) 200000 ") (intact-p out)) 'ok)
+      ((and (fx= rc 0) (has-sub out "((err 2000000) 200000 ") (intact-p out)) 'early)
+      ((and (fx= rc 1) (equal out "") (has-sub err "Out of memory") (has-sub err "at f")) 'window)
+      ((and (fx= rc 1) (equal out "") (has-sub err "Out of memory")) 'host)
+      (t 'bad))))
+
+;; Smallest limit in (lo, hi] (KiB, 8 MiB resolution) whose run is ok, given that hi is ok and lo is not.
+(def- find-ok ((p str) (lo i64) (hi i64)) -> i64 !exec
+  (if (fx<= (fx- hi lo) 8192)
+    hi
+    (let ((mid (fx+ lo (fx/ (fx- hi lo) 2))))
+      (if (eq (run-at p mid) 'ok) (find-ok p lo mid) (find-ok p mid hi)))))
+
+;; Outcomes of the probes 16, 32 and 64 MiB below the smallest succeeding limit.
+(def- probes ((p str) (v i64)) -> (list sym) !exec
+  (list (run-at p (fx- v 16384)) (run-at p (fx- v 32768)) (run-at p (fx- v 65536))))
+
+;; Writes the program, locates the success threshold and checks every probe below it; prints (top-ok no-bad window).
+(def main () (!io !fs !exec)
+  (let* ((p (cat "/tmp/alien_r16_sb2_oom_" (str (sys-time-ns)) ".aln"))
+         (_w (write-file p (oom-src)))
+         (top (run-at p 3145728))
+         (res (if (eq top 'ok)
+                (let* ((v (find-ok p 131072 3145728))
+                       (ps (probes p v)))
+                  (list t (null (member 'bad ps)) (not (null (member 'window ps)))))
+                (list top nil nil)))
+         (_u (sys-unlink p)))
+    res))

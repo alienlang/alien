@@ -1,0 +1,996 @@
+;;; lib/deflate_stream.aln -- Consolidated slice-aware 32 KiB sliding-history resumable zlib inflater
+;;; Pure --caps none --strict-types, wasm32-clean, single-owner !record handle (ZlibStream).
+;;; Shares one !strbuf + 5-level 8-way bounded history decode core across zlib-stream-step! and
+;;; zlib-stream-inflate-chunks (O(1) lookup <= 40 hops, O(1) copy volume, GC64K + sandbox mode-2 safe).
+
+(module deflate_stream
+  (export
+    ZlibStep make-zlibstep zlibstep-bytes zlibstep-produced zlibstep-consumed zlibstep-status zlibstep-err-msg
+    Hist8 ZlibSt ZlibStream
+    zlib-stream-init-slices zlib-stream-init-slices-with-cap zlib-stream-init
+    zlib-stream-step! zlib-stream-out zlib-stream-inflate-chunks)
+
+  (import result :as res)
+
+  ;; Immutable result of one resumable zlib decode step (status: 0=NeedMore, 1=Done, 2=NeedOut, -1=Err).
+  (struct ZlibStep
+    (bytes str)
+    (produced i64)
+    (consumed i64)
+    (status i64)
+    (err-msg str))
+
+  ;; 5-level 8-way bounded sliding history (prev <= 32768 B flat, l0..l4 each 0..7 newest-first strings, cur-len < 32768).
+  (struct Hist8
+    (prev str)
+    (cur-len i64)
+    (l0 (list str)) (k0 i64)
+    (l1 (list str)) (k1 i64)
+    (l2 (list str)) (k2 i64)
+    (l3 (list str)) (k3 i64)
+    (l4 (list str)) (k4 i64))
+
+  ;; Immutable stream configuration shared across every ZlibSt transition.
+  (struct ZlibCfg
+    (src str) (starts i64-vec) (ends i64-vec) (ns i64) (tot-in i64) (max-out i64) (large-compat bool))
+
+  ;; Resumable RFC 1950/1951 decoder state: phase 0=block-hdr, 1=stored-hdr, 2=stored-data, 3=dyn-hdr,
+  ;; 4=dyn-cl-lens, 5=dyn-sym-lens, 6=codes, 7=match-copy, 8=trailer, 9=done, 10=err.
+  (struct ZlibSt
+    (cfg ZlibCfg)
+    (si i64) (pos i64) (raw-pos i64) (bb i64) (bc i64) (phase i64) (bfinal bool)
+    (rem-stored i64) (rem-len i64) (rem-dist i64)
+    (hlit i64) (hdist i64) (hclen i64) (cl-idx i64) (cl-lens i32-vec) (cl-tb i32-vec)
+    (sym-idx i64) (sym-lens i32-vec) (lt i32-vec) (dt i32-vec) (flt i32-vec) (fdt i32-vec)
+    (hist Hist8) (total-out i64) (adler i64)
+    (work-left i64) (empty-left i64) (blk-start i64) (blk-dynamic bool) (err-msg str))
+
+  ;; Top-level affine streaming zlib handle; :out holds the latest ZlibStep without nesting !T in Result.
+  (type ZlibStream (!record (:st ZlibSt) (:out ZlibStep)))
+
+  ;; Internal Huffman table construction result.
+  (data HTab (HOk (tab i32-vec)) (HErr (msg str)))
+
+  ;; ---------------------------------------------------------------------------
+  ;; RFC 1951 tables and small numeric helpers
+  ;; ---------------------------------------------------------------------------
+
+  ;; Smaller of two fixnums.
+  (def- imin ((a i64) (b i64)) -> i64 (if (fx< a b) a b))
+
+  ;; Base lengths for DEFLATE length codes 257..285.
+  (def- len-base () -> (vec i64)
+    #(3 4 5 6 7 8 9 10 11 13 15 17 19 23 27 31 35 43 51 59 67 83 99 115 131 163 195 227 258))
+
+  ;; Extra bits for DEFLATE length codes 257..285.
+  (def- len-extra () -> (vec i64)
+    #(0 0 0 0 0 0 0 0 1 1 1 1 2 2 2 2 3 3 3 3 4 4 4 4 5 5 5 5 0))
+
+  ;; Base distances for DEFLATE distance codes 0..29.
+  (def- dist-base () -> (vec i64)
+    #(1 2 3 4 5 7 9 13 17 25 33 49 65 97 129 193 257 385 513 769 1025 1537 2049 3073 4097 6145 8193 12289 16385 24577))
+
+  ;; Extra bits for DEFLATE distance codes 0..29.
+  (def- dist-extra () -> (vec i64)
+    #(0 0 0 0 1 1 2 2 3 3 4 4 5 5 6 6 7 7 8 8 9 9 10 10 11 11 12 12 13 13))
+
+  ;; Dynamic block code-length code transmission order.
+  (def- cl-order () -> (vec i64)
+    #(16 17 18 0 8 7 9 6 10 5 11 4 12 3 13 2 14 1 15))
+
+  ;; Reverses the low k bits of x.
+  (def- rev-bits ((x i64) (k i64) (acc i64)) -> i64
+    (if (fx<= k 0) acc (rev-bits (fxshr x 1) (fx- k 1) (fxor (fxshl acc 1) (fxand x 1)))))
+
+  ;; Returns truncated-input error message according to compatibility policy.
+  (def- eof-msg ((lc bool)) -> str
+    (if lc "deflate: truncated input" "deflate: unexpected end of stream"))
+
+  ;; Returns tree validation error message according to compatibility policy and table kind.
+  (def- hb-msg ((kind i64) (lc bool)) -> str
+    (cond
+      (lc "deflate: invalid code lengths")
+      ((fx= kind 0) "deflate: invalid literal/length code lengths")
+      ((fx= kind 1) "deflate: invalid distance code lengths")
+      (t "deflate: invalid code length code lengths")))
+
+  ;; ---------------------------------------------------------------------------
+  ;; 5-level 8-way bounded history & page fragment aggregator (O(1) lookup & copy)
+  ;; ---------------------------------------------------------------------------
+
+  ;; Empty 5-level 8-way history / aggregator.
+  (def- empty-hist () -> Hist8
+    (make-hist8 "" 0 nil 0 nil 0 nil 0 nil 0 nil 0))
+
+  ;; Appends newest-first bucket list xs onto acc in oldest-first order.
+  (def- push-rev-list ((xs (list str)) (acc (list str))) -> (list str)
+    (if (null xs) acc (push-rev-list (cdr xs) (cons (car xs) acc))))
+
+  ;; Flattens l0..l4 into an oldest-first list of strings (at most 35 entries) with optional tail string.
+  (def- hist8-to-list ((h Hist8) (tail (list str))) -> (list str)
+    (let* ((a0 (push-rev-list (hist8-l0 h) tail))
+           (a1 (push-rev-list (hist8-l1 h) a0))
+           (a2 (push-rev-list (hist8-l2 h) a1))
+           (a3 (push-rev-list (hist8-l3 h) a2)))
+      (push-rev-list (hist8-l4 h) a3)))
+
+  ;; Compacts a newest-first list of strings into a single flat string via one bytes-concat call.
+  (def- compact-bucket ((xs (list str))) -> str
+    (bytes-concat (push-rev-list xs nil)))
+
+  ;; Inserts string s (len m > 0) into 5-level 8-way bucket without rotating prev (used by both history & page agg).
+  (def- hist8-carry ((prev str) (clen i64) (l0 (list str)) (k0 i64) (l1 (list str)) (k1 i64)
+                      (l2 (list str)) (k2 i64) (l3 (list str)) (k3 i64) (l4 (list str)) (k4 i64)) -> Hist8
+    (if (fx< k0 8)
+      (make-hist8 prev clen l0 k0 l1 k1 l2 k2 l3 k3 l4 k4)
+      (let ((l1n (cons (compact-bucket l0) l1)) (k1n (fx+ k1 1)))
+        (if (fx< k1n 8)
+          (make-hist8 prev clen nil 0 l1n k1n l2 k2 l3 k3 l4 k4)
+          (let ((l2n (cons (compact-bucket l1n) l2)) (k2n (fx+ k2 1)))
+            (if (fx< k2n 8)
+              (make-hist8 prev clen nil 0 nil 0 l2n k2n l3 k3 l4 k4)
+              (let ((l3n (cons (compact-bucket l2n) l3)) (k3n (fx+ k3 1)))
+                (if (fx< k3n 8)
+                  (make-hist8 prev clen nil 0 nil 0 nil 0 l3n k3n l4 k4)
+                  (make-hist8 prev clen nil 0 nil 0 nil 0 nil 0 (cons (compact-bucket l3n) l4) (fx+ k4 1))))))))))
+
+  ;; Appends step-bytes (0 < m <= 16384) into 32 KiB sliding history, rotating into flat prev at 32,768 B.
+  (def- hist8-push ((h Hist8) (s str) (m i64)) -> Hist8
+    (if (fx<= m 0)
+      h
+      (let* ((clen (hist8-cur-len h))
+             (tot (fx+ clen m)))
+        (if (fx>= tot 32768)
+          (let* ((take (fx- 32768 clen))
+                 (head (if (fx= take m) s (sub s 0 take)))
+                 (new-prev (bytes-concat (hist8-to-list h (list head))))
+                 (rem (fx- m take)))
+            (if (fx> rem 0)
+              (make-hist8 new-prev rem (list (sub s take m)) 1 nil 0 nil 0 nil 0 nil 0)
+              (make-hist8 new-prev 0 nil 0 nil 0 nil 0 nil 0 nil 0)))
+          (hist8-carry (hist8-prev h) tot
+                       (cons s (hist8-l0 h)) (fx+ (hist8-k0 h) 1)
+                       (hist8-l1 h) (hist8-k1 h) (hist8-l2 h) (hist8-k2 h)
+                       (hist8-l3 h) (hist8-k3 h) (hist8-l4 h) (hist8-k4 h))))))
+
+  ;; Appends fragment s (len m > 0) into bounded 5-level page aggregator (never rotates prev; max 32 KiB).
+  (def- agg8-push ((h Hist8) (s str) (m i64)) -> Hist8
+    (if (fx<= m 0)
+      h
+      (hist8-carry "" (fx+ (hist8-cur-len h) m)
+                   (cons s (hist8-l0 h)) (fx+ (hist8-k0 h) 1)
+                   (hist8-l1 h) (hist8-k1 h) (hist8-l2 h) (hist8-k2 h)
+                   (hist8-l3 h) (hist8-k3 h) (hist8-l4 h) (hist8-k4 h))))
+
+  ;; Materializes bounded page aggregator into one flat string (zero-copy when exactly 1 fragment).
+  (def- agg8-finish ((h Hist8)) -> str
+    (let ((xs (hist8-to-list h nil)))
+      (cond
+        ((null xs) "")
+        ((null (cdr xs)) (car xs))
+        (t (bytes-concat xs)))))
+
+  ;; Finds the string chunk containing the byte at distance dh back from the end of newest-first list xs.
+  ;; Returns (values chunk start-off avail) when found, or (values "" 0 remaining-dh) when dh exceeds list total.
+  (def- find-in-list ((xs (list str)) (dh i64)) -> (values str i64 i64)
+    (if (null xs)
+      (values "" 0 dh)
+      (let* ((s (car xs)) (sl (len s)))
+        (if (fx<= dh sl)
+          (values s (fx- sl dh) dh)
+          (find-in-list (cdr xs) (fx- dh sl))))))
+
+  ;; Locates the chunk containing distance dh (1 <= dh <= cur-len + len(prev)) in Hist8 (O(1) <= 36 hops).
+  ;; Returns (values chunk-str start-off avail-bytes).
+  (def- find-in-hist8 ((h Hist8) (dh i64)) -> (values str i64 i64)
+    (let ((clen (hist8-cur-len h)))
+      (if (fx> dh clen)
+        (let* ((prev (hist8-prev h))
+               (dp (fx- dh clen)))
+          (values prev (fx- (len prev) dp) dp))
+        (bind ((s0 str) (o0 i64) (a0 i64)) (find-in-list (hist8-l0 h) dh)
+          (if (fx> (len s0) 0) (values s0 o0 a0)
+            (bind ((s1 str) (o1 i64) (a1 i64)) (find-in-list (hist8-l1 h) a0)
+              (if (fx> (len s1) 0) (values s1 o1 a1)
+                (bind ((s2 str) (o2 i64) (a2 i64)) (find-in-list (hist8-l2 h) a1)
+                  (if (fx> (len s2) 0) (values s2 o2 a2)
+                    (bind ((s3 str) (o3 i64) (a3 i64)) (find-in-list (hist8-l3 h) a2)
+                      (if (fx> (len s3) 0) (values s3 o3 a3)
+                        (find-in-list (hist8-l4 h) a3))))))))))))
+
+  ;; ---------------------------------------------------------------------------
+  ;; Canonical 2-level Huffman table builder (uniform fb = 10 litlen, 9 dist, 7 cl)
+  ;; ---------------------------------------------------------------------------
+
+  ;; Counts occurrences of each code length in lens[off .. off+n).
+  (def- hb-counts ((lens i32-vec) (off i64) (i i64) (n i64) (cnt !i32-vec)) -> !i32-vec
+    (if (fx>= i n) cnt
+      (let ((l (i32-vec-ref lens (fx+ off i))))
+        (hb-counts lens off (fx+ i 1) n (i32-vec-set cnt l (fx+ (i32-vec-ref cnt l) 1))))))
+
+  ;; Highest non-zero code length in cnt[1..15].
+  (def- hb-max ((cnt i32-vec) (l i64) (mx i64)) -> i64
+    (if (fx> l 15) mx (hb-max cnt (fx+ l 1) (if (fx> (i32-vec-ref cnt l) 0) l mx))))
+
+  ;; Computes canonical starting code for each bit length; returns remaining Kraft space.
+  (def- hb-codes ((cnt i32-vec) (l i64) (mx i64) (code i64) (left i64) (nc !i32-vec)) -> (pair i64 i32-vec)
+    (if (fx> l mx)
+      (cons left nc)
+      (let ((c (i32-vec-ref cnt l)))
+        (hb-codes cnt (fx+ l 1) mx (fxshl (fx+ code c) 1) (fx- (fxshl left 1) c) (i32-vec-set nc l code)))))
+
+  ;; Packs Huffman decode table entry (same layout as lib/deflate.aln).
+  (def- pack-entry ((sym i64) (l i64) (kind i64)) -> i64
+    (cond
+      ((and (fx= kind 0) (fx>= sym 257) (fx<= sym 285))
+       (let ((idx (fx- sym 257)))
+         (fxor (fxor l (fxshl sym 4))
+               (fxor (fxshl (vec-ref (len-base) idx) 13) (fxshl (vec-ref (len-extra) idx) 22)))))
+      ((and (fx= kind 1) (fx<= sym 29))
+       (fxor (fxor l (fxshl sym 4))
+             (fxor (fxshl (vec-ref (dist-base) sym) 9) (fxshl (vec-ref (dist-extra) sym) 24))))
+      (t (fxor l (fxshl sym 4)))))
+
+  ;; Replicates entry val into tab at stride step across [idx .. end).
+  (def- hb-rep ((tab !i32-vec) (idx i64) (step i64) (end i64) (val i64)) -> !i32-vec
+    (if (fx>= idx end) tab (hb-rep (i32-vec-set tab idx val) (fx+ idx step) step end val)))
+
+  ;; Computes maximum subtable depth per root prefix for symbols with length > fb.
+  (def- hb-sub-max ((lens i32-vec) (off i64) (i i64) (n i64) (fb i64) (nc !i32-vec) (sb !i32-vec)) -> i32-vec
+    (if (fx>= i n)
+      sb
+      (let ((l (i32-vec-ref lens (fx+ off i))))
+        (if (fx= l 0)
+          (hb-sub-max lens off (fx+ i 1) n fb nc sb)
+          (let* ((code (i32-vec-ref nc l))
+                 ((nc1 !i32-vec) (i32-vec-set nc l (fx+ code 1))))
+            (if (fx<= l fb)
+              (hb-sub-max lens off (fx+ i 1) n fb nc1 sb)
+              (let* ((root (fxand (rev-bits code l 0) (fx- (fxshl 1 fb) 1)))
+                     (need (fx- l fb))
+                     (cur (i32-vec-ref sb root)))
+                (hb-sub-max lens off (fx+ i 1) n fb nc1 (if (fx> need cur) (i32-vec-set sb root need) sb)))))))))
+
+  ;; Computes total table size including all subtables for sb[0..rsz).
+  (def- hb-sub-total ((sb i32-vec) (r i64) (rsz i64) (tot i64)) -> i64
+    (if (fx>= r rsz)
+      tot
+      (let ((b (i32-vec-ref sb r)))
+        (hb-sub-total sb (fx+ r 1) rsz (if (fx= b 0) tot (fx+ tot (fxshl 1 b)))))))
+
+  ;; Assigns contiguous subtable pointers into root slots [0..rsz) of tab.
+  (def- hb-sub-alloc ((sb i32-vec) (r i64) (rsz i64) (off i64) (tab !i32-vec)) -> !i32-vec
+    (if (fx>= r rsz)
+      tab
+      (let ((b (i32-vec-ref sb r)))
+        (if (fx= b 0)
+          (hb-sub-alloc sb (fx+ r 1) rsz off tab)
+          (hb-sub-alloc sb (fx+ r 1) rsz (fx+ off (fxshl 1 b))
+                        (i32-vec-set tab r (fx- 0 (fxor b (fxshl off 4)))))))))
+
+  ;; Copies root pointers into a full-size table of length tot.
+  (def- copy-i32 ((src i32-vec) (i i64) (n i64) (dst !i32-vec)) -> !i32-vec
+    (if (fx>= i n) dst (copy-i32 src (fx+ i 1) n (i32-vec-set dst i (i32-vec-ref src i)))))
+
+  ;; Populates root and subtable entries for all non-zero code lengths in lens[off .. off+n).
+  (def- hb-fill ((lens i32-vec) (off i64) (i i64) (n i64) (fb i64) (kind i64)
+                 (nc !i32-vec) (tab !i32-vec)) -> i32-vec
+    (if (fx>= i n)
+      tab
+      (let ((l (i32-vec-ref lens (fx+ off i))))
+        (if (fx= l 0)
+          (hb-fill lens off (fx+ i 1) n fb kind nc tab)
+          (let* ((code (i32-vec-ref nc l))
+                 ((nc1 !i32-vec) (i32-vec-set nc l (fx+ code 1)))
+                 (rc (rev-bits code l 0))
+                 (val (pack-entry i l kind)))
+            (if (fx<= l fb)
+              (hb-fill lens off (fx+ i 1) n fb kind nc1 (hb-rep tab rc (fxshl 1 l) (fxshl 1 fb) val))
+              (let* ((root (fxand rc (fx- (fxshl 1 fb) 1)))
+                     (re (fx- 0 (i32-vec-ref tab root)))
+                     (sub-b (fxand re 15))
+                     (sub-off (fxshr re 4))
+                     (sub-idx (fx+ sub-off (fxshr rc fb)))
+                     (sub-step (fxshl 1 (fx- l fb))))
+                (hb-fill lens off (fx+ i 1) n fb kind nc1
+                         (hb-rep tab sub-idx sub-step (fx+ sub-off (fxshl 1 sub-b)) val)))))))))
+
+  ;; Builds a validated canonical 2-level Huffman table with fb root bits.
+  (def- hb-build ((lens i32-vec) (off i64) (n i64) (fb i64) (kind i64) (lc bool)) -> HTab
+    (let* ((cnt (hb-counts lens off 0 n (i32-vec-make 16 0)))
+           (mx (hb-max cnt 1 0)))
+      (if (fx= mx 0)
+        (if (fx= kind 1) (HOk (i32-vec-make (fxshl 1 fb) 0)) (HErr (hb-msg kind lc)))
+        (let* ((res (hb-codes cnt 1 mx 0 1 (i32-vec-make 16 0)))
+               (left (car res))
+               (nc0 (cdr res)))
+          (cond
+            ((fx< left 0) (HErr (hb-msg kind lc)))
+            ((and (fx> left 0) (or (fx= kind 2) (fx> mx 1))) (HErr (hb-msg kind lc)))
+            (t
+             (let* ((rsz (fxshl 1 fb))
+                    ((nc1 !i32-vec) (copy-i32 nc0 0 16 (i32-vec-make 16 0))))
+               (if (fx<= mx fb)
+                 (HOk (hb-fill lens off 0 n fb kind nc1 (i32-vec-make rsz 0)))
+                 (let* ((sb (hb-sub-max lens off 0 n fb (copy-i32 nc0 0 16 (i32-vec-make 16 0)) (i32-vec-make rsz 0)))
+                        (tot (hb-sub-total sb 0 rsz rsz))
+                        ((full !i32-vec) (hb-sub-alloc sb 0 rsz rsz (i32-vec-make tot 0))))
+                   (HOk (hb-fill lens off 0 n fb kind nc1 full)))))))))))
+
+  ;; Decodes one symbol from 2-level table tab with root bits fb; returns 0 on invalid code.
+  (def- huff-dec ((tab i32-vec) (bb i64) (fb i64)) -> i64
+    (let ((e (i32-vec-ref tab (fxand bb (fx- (fxshl 1 fb) 1)))))
+      (if (fx>= e 0) e
+        (let* ((neg (fx- 0 e))
+               (sb (fxand neg 15))
+               (off (fxshr neg 4)))
+          (i32-vec-ref tab (fx+ off (fxand (fxshr bb fb) (fx- (fxshl 1 sb) 1))))))))
+
+  ;; Fills lens[i .. i+k) with v.
+  (def- fill-i32 ((v !i32-vec) (i i64) (k i64) (x i64)) -> !i32-vec
+    (if (fx<= k 0) v (fill-i32 (i32-vec-set v i x) (fx+ i 1) (fx- k 1) x)))
+
+  ;; Builds RFC 1951 fixed literal/length (fb=10) or distance (fb=9) table.
+  (def- build-fixed ((dist? bool)) -> i32-vec
+    (if dist?
+      (match (hb-build (fill-i32 (i32-vec-make 32 0) 0 32 5) 0 32 9 1 nil)
+        ((HOk t0) t0) ((HErr _) (i32-vec-make 512 0)))
+      (let* (((v0 !i32-vec) (fill-i32 (i32-vec-make 288 0) 0 144 8))
+             ((v1 !i32-vec) (fill-i32 v0 144 112 9))
+             ((v2 !i32-vec) (fill-i32 v1 256 24 7))
+             ((v3 !i32-vec) (fill-i32 v2 280 8 8)))
+        (match (hb-build v3 0 288 10 0 nil)
+          ((HOk t0) t0) ((HErr _) (i32-vec-make 1024 0))))))
+
+  ;; ---------------------------------------------------------------------------
+  ;; Slice validation, packing, and bounded bit-buffer refill
+  ;; ---------------------------------------------------------------------------
+
+  ;; Validates every (start . end) slice against slen, checking overflow and packed-span cap.
+  ;; Returns Ok (ne . tot-in) or Err message.
+  (def- validate-slices ((xs (list (pair i64 i64))) (slen i64) (cap i64) (ne i64) (tot i64)) -> (res/Result (pair i64 i64) str)
+    (if (null xs)
+      (res/Ok (cons ne tot))
+      (let* ((sl (car xs)) (a (car sl)) (b (cdr sl)))
+        (cond
+          ((or (fx< a 0) (fx< b a) (fx> b slen)) (res/Err "deflate-stream: invalid slice bounds"))
+          ((fx= a b) (validate-slices (cdr xs) slen cap ne tot))
+          (t (let ((d (fx- b a)))
+               (cond
+                 ((fx>= ne cap) (res/Err "deflate-stream: slice count exceeds limit"))
+                 ((fx> d (fx- 1152921504606846975 tot)) (res/Err "deflate-stream: total input length overflow"))
+                 (t (validate-slices (cdr xs) slen cap (fx+ ne 1) (fx+ tot d))))))))))
+
+  ;; Packs all non-empty slices into parallel starts/ends i64-vecs.
+  (def- pack-slices ((xs (list (pair i64 i64))) (k i64) (st !i64-vec) (en !i64-vec)) -> (pair i64-vec i64-vec)
+    (if (null xs)
+      (cons st en)
+      (let* ((sl (car xs)) (a (car sl)) (b (cdr sl)))
+        (if (fx> b a)
+          (pack-slices (cdr xs) (fx+ k 1) (i64-vec-set st k a) (i64-vec-set en k b))
+          (pack-slices (cdr xs) k st en)))))
+
+  ;; Advances (si, pos) to the next non-empty byte if pos == ends[si].
+  (def- norm-cursor ((starts i64-vec) (ends i64-vec) (ns i64) (si i64) (pos i64)) -> (pair i64 i64)
+    (if (or (fx>= si ns) (fx< pos (i64-vec-ref ends si)))
+      (cons si pos)
+      (let ((si1 (fx+ si 1)))
+        (if (fx>= si1 ns) (cons ns 0) (cons si1 (i64-vec-ref starts si1))))))
+
+  ;; Refills bit buffer (bb, bc) up to bc > 48 while in-rem > 0 and input remains.
+  ;; Returns (values si pos raw-pos bb bc in-rem consumed).
+  (def- refill-step ((src str) (starts i64-vec) (ends i64-vec) (ns i64) (si i64) (pos i64)
+                     (rpos i64) (bb i64) (bc i64) (in-rem i64) (cons-in i64))
+    -> (values i64 i64 i64 i64 i64 i64 i64)
+    (if (or (fx> bc 48) (fx<= in-rem 0) (fx>= si ns))
+      (values si pos rpos bb bc in-rem cons-in)
+      (let ((e (i64-vec-ref ends si)))
+        (if (fx>= pos e)
+          (let ((si1 (fx+ si 1)))
+            (if (fx>= si1 ns)
+              (values ns 0 rpos bb bc in-rem cons-in)
+              (refill-step src starts ends ns si1 (i64-vec-ref starts si1) rpos bb bc in-rem cons-in)))
+          (let ((b (byte src pos)))
+            (refill-step src starts ends ns si (fx+ pos 1) (fx+ rpos 1)
+                         (fxor bb (fxshl b bc)) (fx+ bc 8) (fx- in-rem 1) (fx+ cons-in 1)))))))
+
+  ;; ---------------------------------------------------------------------------
+  ;; Stream construction & borrowed output accessor
+  ;; ---------------------------------------------------------------------------
+
+  ;; Wraps an immutable ZlibSt + ZlibStep into the affine ZlibStream handle.
+  (def- wrap-stream ((st ZlibSt) (out ZlibStep)) -> ZlibStream
+    (map ':st st ':out out))
+
+  ;; Builds a terminal error ZlibStream with zero allocated tables.
+  (def- init-err-stream ((msg str)) -> ZlibStream
+    (let* ((e0 (i64-vec-make 0 0)) (v0 (i32-vec-make 0 0))
+           (cfg (make-zlibcfg "" e0 e0 0 0 0 nil))
+           (st (make-zlibst cfg 0 0 0 0 0 10 nil 0 0 0 0 0 0 0 v0 v0 0 v0 v0 v0 v0 v0
+                            (empty-hist) 0 1 -1 -1 0 nil msg)))
+      (wrap-stream st (make-zlibstep "" 0 0 -1 msg))))
+
+  ;; Initializes a slice-aware resumable zlib stream with explicit packed-span cap (1..33,554,432).
+  ;; Validates slices, limits, and 2-byte RFC 1950 header before returning; errors return terminal phase=10 stream.
+  (def zlib-stream-init-slices-with-cap ((src str) (slices (list (pair i64 i64))) (max-out i64)
+                                         (work-limit i64) (empty-limit i64) (large-compat? bool)
+                                         (span-cap i64)) -> ZlibStream
+    (cond
+      ((or (fx< max-out 0) (fx< work-limit -1) (fx< empty-limit -1) (fx< span-cap 1) (fx> span-cap 33554432))
+       (init-err-stream "deflate-stream: invalid init bounds"))
+      (t
+       (match (validate-slices slices (len src) span-cap 0 0)
+         ((res/Err e) (init-err-stream e))
+         ((res/Ok nt)
+          (let ((ne (car nt)) (tot (cdr nt)))
+            (if (or (fx<= ne 0) (fx< tot 2))
+              (init-err-stream "zlib: truncated header")
+              (let* ((se (pack-slices slices 0 (i64-vec-make ne 0) (i64-vec-make ne 0)))
+                     (starts (car se)) (ends (cdr se))
+                     (p0 (i64-vec-ref starts 0)) (cmf (byte src p0))
+                     (c1 (norm-cursor starts ends ne 0 (fx+ p0 1))) (flg (byte src (cdr c1)))
+                     (c2 (norm-cursor starts ends ne (car c1) (fx+ (cdr c1) 1))))
+                (cond
+                  ((not (fx= (fxand cmf 15) 8)) (init-err-stream "zlib: unsupported compression method"))
+                  ((fx> (fxshr cmf 4) 7) (init-err-stream "zlib: invalid window size"))
+                  ((not (fx= (fxmod (fx+ (fx* cmf 256) flg) 31) 0)) (init-err-stream "zlib: header check failed"))
+                  ((fx= (fxand flg 32) 32) (init-err-stream "zlib: preset dictionary not supported"))
+                  (t
+                   (let* ((v0 (i32-vec-make 0 0))
+                          (cfg (make-zlibcfg src starts ends ne tot max-out large-compat?))
+                          (st (make-zlibst cfg (car c2) (cdr c2) 2 0 0 0 nil 0 0 0 0 0 0 0 v0 v0 0 v0 v0 v0 v0 v0
+                                           (empty-hist) 0 1 work-limit empty-limit 0 nil "")))
+                     (wrap-stream st (make-zlibstep "" 0 0 0 "")))))))))))))
+
+  ;; Initializes a slice-aware resumable zlib stream with standard 33,554,432 packed-span cap.
+  (def zlib-stream-init-slices ((src str) (slices (list (pair i64 i64))) (max-out i64)
+                                (work-limit i64) (empty-limit i64) (large-compat? bool)) -> ZlibStream
+    (zlib-stream-init-slices-with-cap src slices max-out work-limit empty-limit large-compat? 33554432))
+
+  ;; Initializes a resumable zlib stream over a single slice src[start..end) with default InflateWork budgets.
+  (def zlib-stream-init ((src str) (start i64) (end i64) (max-out i64)) -> ZlibStream
+    (zlib-stream-init-slices src (list (cons start end)) max-out 65536 1024 nil))
+
+  ;; Borrowed read-only accessor for the latest ZlibStep without consuming the affine handle.
+  (def zlib-stream-out ((st (&record (:st ZlibSt) (:out ZlibStep)))) -> ZlibStep
+    (get st ':out))
+
+  ;; ---------------------------------------------------------------------------
+  ;; State update helpers and block completion
+  ;; ---------------------------------------------------------------------------
+
+  ;; Transitions ZlibSt to terminal error state and packages ZlibStream.
+  (def- fail-st ((st ZlibSt) (cons-in i64) (msg str)) -> ZlibStream
+    (let ((st1 (make-zlibst (zlibst-cfg st) (zlibst-si st) (zlibst-pos st) (zlibst-raw-pos st)
+                            (zlibst-bb st) (zlibst-bc st) 10 (zlibst-bfinal st) 0 0 0
+                            (zlibst-hlit st) (zlibst-hdist st) (zlibst-hclen st) (zlibst-cl-idx st)
+                            (zlibst-cl-lens st) (zlibst-cl-tb st) (zlibst-sym-idx st) (zlibst-sym-lens st)
+                            (zlibst-lt st) (zlibst-dt st) (zlibst-flt st) (zlibst-fdt st)
+                            (zlibst-hist st) (zlibst-total-out st) (zlibst-adler st)
+                            (zlibst-work-left st) (zlibst-empty-left st) (zlibst-blk-start st) (zlibst-blk-dynamic st) msg)))
+      (wrap-stream st1 (make-zlibstep "" 0 cons-in -1 msg))))
+
+  ;; Finalizes a step that produced >= 0 bytes in sb, updating Adler-32 and 8-way bounded history.
+  (def- finish-step ((st ZlibSt) (sb !strbuf) (prod i64) (cons-in i64) (status i64)
+                     (si i64) (pos i64) (rpos i64) (bb i64) (bc i64) (phase i64)
+                     (rem-s i64) (rem-l i64) (rem-d i64) (tot-out i64)) -> ZlibStream
+    (let* ((bs (if (fx> prod 0) (strbuf-to-str sb) ""))
+           (ad1 (if (fx> prod 0) (adler32-update (zlibst-adler st) bs 0 prod) (zlibst-adler st)))
+           (h1 (if (fx> prod 0) (hist8-push (zlibst-hist st) bs prod) (zlibst-hist st)))
+           (st1 (make-zlibst (zlibst-cfg st) si pos rpos bb bc phase (zlibst-bfinal st) rem-s rem-l rem-d
+                             (zlibst-hlit st) (zlibst-hdist st) (zlibst-hclen st) (zlibst-cl-idx st)
+                             (zlibst-cl-lens st) (zlibst-cl-tb st) (zlibst-sym-idx st) (zlibst-sym-lens st)
+                             (zlibst-lt st) (zlibst-dt st) (zlibst-flt st) (zlibst-fdt st)
+                             h1 tot-out ad1 (zlibst-work-left st) (zlibst-empty-left st)
+                             (zlibst-blk-start st) (zlibst-blk-dynamic st) "")))
+      (wrap-stream st1 (make-zlibstep bs prod cons-in status ""))))
+
+  ;; Charges InflateWork budgets on block completion (exact 1:1 parity with lib/deflate.aln#L369).
+  ;; Returns updated ZlibSt at phase 8 (trailer) if bfinal, phase 0 (block-hdr) if non-final, or phase 10 (err).
+  (def- complete-block ((st ZlibSt) (si i64) (pos i64) (rpos i64) (bb i64) (bc i64) (tot-out i64)) -> ZlibSt
+    (let* ((data? (fx> tot-out (zlibst-blk-start st)))
+           (wl0 (zlibst-work-left st)) (el0 (zlibst-empty-left st))
+           (wl1 (if (and (fx>= wl0 0) data?) (fx- wl0 1) wl0))
+           (el1 (if (and (fx>= el0 0) (not data?) (zlibst-blk-dynamic st)) (fx- el0 1) el0))
+           (over? (or (and (fx>= wl0 0) (fx< wl1 0)) (and (fx>= el0 0) (fx< el1 0))))
+           (nph (cond (over? 10) ((zlibst-bfinal st) 8) (t 0)))
+           (msg (if over? "deflate: block budget exceeded" "")))
+      (make-zlibst (zlibst-cfg st) si pos rpos bb bc nph (zlibst-bfinal st) 0 0 0
+                   (zlibst-hlit st) (zlibst-hdist st) (zlibst-hclen st) (zlibst-cl-idx st)
+                   (zlibst-cl-lens st) (zlibst-cl-tb st) (zlibst-sym-idx st) (zlibst-sym-lens st)
+                   (zlibst-lt st) (zlibst-dt st) (zlibst-flt st) (zlibst-fdt st)
+                   (zlibst-hist st) tot-out (zlibst-adler st) wl1 el1 tot-out nil msg)))
+
+  ;; ---------------------------------------------------------------------------
+  ;; Output-producing phases (2=stored-data, 6=codes, 7=match-copy) sharing !strbuf
+  ;; ---------------------------------------------------------------------------
+
+  ;; Copies stored block bytes from bb and active slices into sb up to min(rem-stored, out-rem, in-rem).
+  (def- step-stored-data ((st ZlibSt) (si i64) (pos i64) (rpos i64) (bb i64) (bc i64)
+                          (rem-s i64) (tot-out i64) (in-rem i64) (cons-in i64)
+                          (out-rem i64) (prod i64) (sb !strbuf)) -> ZlibStream
+    (let ((cfg (zlibst-cfg st)))
+      (cond
+        ((fx= rem-s 0)
+         (let ((st1 (complete-block st si pos rpos bb bc tot-out)))
+           (cond
+             ((fx= (zlibst-phase st1) 10)
+              (fail-st st1 cons-in (zlibst-err-msg st1)))
+             ((fx> prod 0)
+              (finish-step st1 sb prod cons-in 0 si pos rpos bb bc (zlibst-phase st1) 0 0 0 tot-out))
+             (t (step-control st1 in-rem cons-in out-rem)))))
+        ((fx<= out-rem 0)
+         (cond
+           ((fx> prod 0)
+            (finish-step st sb prod cons-in 0 si pos rpos bb bc 2 rem-s 0 0 tot-out))
+           ((fx> cons-in 0)
+            (wrap-stream st (make-zlibstep "" 0 cons-in 0 "")))
+           (t (wrap-stream st (make-zlibstep "" 0 0 2 "")))))
+        ((fx>= bc 8)
+         (let (((sb1 !strbuf) (strbuf-push-byte! sb (fxand bb 255))))
+           (step-stored-data st si pos rpos (fxshr bb 8) (fx- bc 8)
+                             (fx- rem-s 1) (fx+ tot-out 1) in-rem cons-in (fx- out-rem 1) (fx+ prod 1) sb1)))
+        ((fx<= in-rem 0)
+         (finish-step st sb prod cons-in 0 si pos rpos bb bc 2 rem-s 0 0 tot-out))
+        ((fx>= si (zlibcfg-ns cfg))
+         (fail-st st cons-in (eof-msg (zlibcfg-large-compat cfg))))
+        (t
+         (let ((e (i64-vec-ref (zlibcfg-ends cfg) si)))
+           (if (fx>= pos e)
+             (let ((si1 (fx+ si 1)))
+               (if (fx>= si1 (zlibcfg-ns cfg))
+                 (fail-st st cons-in (eof-msg (zlibcfg-large-compat cfg)))
+                 (step-stored-data st si1 (i64-vec-ref (zlibcfg-starts cfg) si1) rpos bb bc
+                                   rem-s tot-out in-rem cons-in out-rem prod sb)))
+             (let* ((take (imin (imin rem-s out-rem) (imin in-rem (fx- e pos))))
+                    ((sb1 !strbuf) (strbuf-push-slice! sb (zlibcfg-src cfg) pos (fx+ pos take))))
+               (step-stored-data st si (fx+ pos take) (fx+ rpos take) bb bc
+                                 (fx- rem-s take) (fx+ tot-out take) (fx- in-rem take) (fx+ cons-in take)
+                                 (fx- out-rem take) (fx+ prod take) sb1))))))))
+
+  ;; Copies up to min(rem-len, out-rem) bytes of an active backreference from Hist8 and/or sb.
+  (def- step-match-copy ((st ZlibSt) (si i64) (pos i64) (rpos i64) (bb i64) (bc i64)
+                         (rem-l i64) (rem-d i64) (tot-out i64) (in-rem i64) (cons-in i64)
+                         (out-rem i64) (prod i64) (sb !strbuf)) -> ZlibStream
+    (cond
+      ((fx= rem-l 0)
+       (step-codes st si pos rpos bb bc tot-out in-rem cons-in out-rem prod sb))
+      ((fx<= out-rem 0)
+       (cond
+         ((fx> prod 0)
+          (finish-step st sb prod cons-in 0 si pos rpos bb bc 7 0 rem-l rem-d tot-out))
+         ((fx> cons-in 0)
+          (finish-step st sb 0 cons-in 0 si pos rpos bb bc 7 0 rem-l rem-d tot-out))
+         (t (wrap-stream st (make-zlibstep "" 0 0 2 "")))))
+      ((fx<= rem-d prod)
+       (let* ((take (imin rem-l out-rem))
+              ((sb1 !strbuf) (strbuf-push-backref! sb rem-d take)))
+         (step-match-copy st si pos rpos bb bc (fx- rem-l take) rem-d (fx+ tot-out take)
+                          in-rem cons-in (fx- out-rem take) (fx+ prod take) sb1)))
+      (t
+       (let ((need (imin rem-l out-rem)))
+         (bind ((cs str) (coff i64) (avail i64)) (find-in-hist8 (zlibst-hist st) (fx- rem-d prod))
+           (let* ((take (imin need avail))
+                  ((sb1 !strbuf) (strbuf-push-slice! sb cs coff (fx+ coff take))))
+             (step-match-copy st si pos rpos bb bc (fx- rem-l take) rem-d (fx+ tot-out take)
+                              in-rem cons-in (fx- out-rem take) (fx+ prod take) sb1)))))))
+
+  ;; Decodes a backreference match in phase 6 after length symbol e0 (257..285) has been decoded.
+  ;; Enforces exact baseline error precedence before checking output cap or entering match-copy.
+  (def- step-codes-match ((st ZlibSt) (si i64) (pos i64) (rpos i64) (bb i64) (bc i64)
+                          (tot-out i64) (in-rem i64) (cons-in i64) (out-rem i64) (prod i64)
+                          (sb !strbuf) (e0 i64) (l0 i64)) -> ZlibStream
+    (let* ((cfg (zlibst-cfg st)) (lc (zlibcfg-large-compat cfg)) (tin (zlibcfg-tot-in cfg))
+           (sym (fxand (fxshr e0 4) 511)))
+      (if (fx> sym 285)
+        (fail-st st cons-in "deflate: invalid literal/length code")
+        (let ((lx (fxshr e0 22)))
+          (if (fx> (fx+ l0 lx) bc)
+            (if (and (fx<= in-rem 0) (fx< rpos tin))
+              (finish-step st sb prod cons-in 0 si pos rpos bb bc 6 0 0 0 tot-out)
+              (fail-st st cons-in (eof-msg lc)))
+            (let* ((b1 (fxshr bb l0))
+                   (ln (fx+ (fxand (fxshr e0 13) 511) (fxand b1 (fx- (fxshl 1 lx) 1))))
+                   (b2 (fxshr b1 lx)) (c2 (fx- bc (fx+ l0 lx)))
+                   (de (huff-dec (zlibst-dt st) b2 9))
+                   (dl (fxand de 15)) (ds (fxand (fxshr de 4) 31))
+                   (dx (fxshr de 24)) (need-bits (fx+ dl dx)))
+              (cond
+                ((and (fx= de 0) (fx< c2 15) (fx<= in-rem 0) (fx< rpos tin))
+                 (finish-step st sb prod cons-in 0 si pos rpos bb bc 6 0 0 0 tot-out))
+                ((fx= de 0) (fail-st st cons-in "deflate: invalid distance code"))
+                ((fx> dl c2)
+                 (if (and (fx<= in-rem 0) (fx< rpos tin))
+                   (finish-step st sb prod cons-in 0 si pos rpos bb bc 6 0 0 0 tot-out)
+                   (fail-st st cons-in (eof-msg lc))))
+                ((fx> ds 29) (fail-st st cons-in "deflate: invalid distance code"))
+                ((fx> need-bits c2)
+                 (if (and (fx<= in-rem 0) (fx< rpos tin))
+                   (finish-step st sb prod cons-in 0 si pos rpos bb bc 6 0 0 0 tot-out)
+                   (fail-st st cons-in (eof-msg lc))))
+                (t
+                 (let* ((b3 (fxshr b2 dl))
+                        (dist (fx+ (fxand (fxshr de 9) 32767) (fxand b3 (fx- (fxshl 1 dx) 1))))
+                        (b4 (fxshr b3 dx)) (c4 (fx- c2 need-bits)))
+                   (cond
+                     ((fx> dist tot-out) (fail-st st cons-in "deflate: invalid distance too far back"))
+                     ((fx> ln (fx- (zlibcfg-max-out cfg) tot-out)) (fail-st st cons-in "deflate: output exceeds limit"))
+                     ((and (fx<= out-rem 0) (fx= prod 0))
+                      (if (fx> cons-in 0)
+                        (wrap-stream (with-phase st si pos rpos bb bc 6) (make-zlibstep "" 0 cons-in 0 ""))
+                        (wrap-stream st (make-zlibstep "" 0 0 2 ""))))
+                     (t (step-match-copy st si pos rpos b4 c4 ln dist tot-out in-rem cons-in out-rem prod sb))))))))))))
+
+  ;; Main Huffman symbol decode loop (phase 6), handling literals, EOB, matches, NeedOut, and step-in/step-out caps.
+  (def- step-codes ((st ZlibSt) (si i64) (pos i64) (rpos i64) (bb i64) (bc i64)
+                    (tot-out i64) (in-rem i64) (cons-in i64) (out-rem i64) (prod i64)
+                    (sb !strbuf)) -> ZlibStream
+    (if (and (fx<= out-rem 0) (fx> prod 0))
+      (finish-step st sb prod cons-in 0 si pos rpos bb bc 6 0 0 0 tot-out)
+      (let ((cfg (zlibst-cfg st)))
+        (bind ((s1 i64) (p1 i64) (r1 i64) (b1 i64) (c1 i64) (ir1 i64) (ci1 i64))
+          (refill-step (zlibcfg-src cfg) (zlibcfg-starts cfg) (zlibcfg-ends cfg) (zlibcfg-ns cfg)
+                       si pos rpos bb bc in-rem cons-in)
+          (let* ((lc (zlibcfg-large-compat cfg))
+                 (tin (zlibcfg-tot-in cfg))
+                 (e (huff-dec (zlibst-lt st) b1 10))
+                 (l (fxand e 15))
+                 (sym (fxand (fxshr e 4) 511)))
+            (cond
+              ((and (fx= e 0) (fx< c1 15) (fx<= ir1 0) (fx< r1 tin))
+               (finish-step st sb prod ci1 0 s1 p1 r1 b1 c1 6 0 0 0 tot-out))
+              ((fx= e 0) (fail-st st ci1 "deflate: invalid literal/length code"))
+              ((fx> l c1)
+               (if (and (fx<= ir1 0) (fx< r1 tin))
+                 (finish-step st sb prod ci1 0 s1 p1 r1 b1 c1 6 0 0 0 tot-out)
+                 (fail-st st ci1 (eof-msg lc))))
+              ((fx< sym 256)
+               (cond
+                 ((fx>= tot-out (zlibcfg-max-out cfg)) (fail-st st ci1 "deflate: output exceeds limit"))
+                 ((fx<= out-rem 0)
+                  (if (fx> ci1 0)
+                    (wrap-stream (with-phase st s1 p1 r1 b1 c1 6) (make-zlibstep "" 0 ci1 0 ""))
+                    (wrap-stream st (make-zlibstep "" 0 0 2 ""))))
+                 (t
+                  (let (((sb1 !strbuf) (strbuf-push-byte! sb sym)))
+                    (step-codes st s1 p1 r1 (fxshr b1 l) (fx- c1 l)
+                                (fx+ tot-out 1) ir1 ci1 (fx- out-rem 1) (fx+ prod 1) sb1)))))
+              ((fx= sym 256)
+               (let ((st1 (complete-block st s1 p1 r1 (fxshr b1 l) (fx- c1 l) tot-out)))
+                 (cond
+                   ((fx= (zlibst-phase st1) 10)
+                    (fail-st st1 ci1 (zlibst-err-msg st1)))
+                   ((fx> prod 0)
+                    (finish-step st1 sb prod ci1 0 s1 p1 r1 (fxshr b1 l) (fx- c1 l) (zlibst-phase st1) 0 0 0 tot-out))
+                   (t (step-control st1 ir1 ci1 out-rem)))))
+              (t (step-codes-match st s1 p1 r1 b1 c1 tot-out ir1 ci1 out-rem prod sb e l))))))))
+
+  ;; ---------------------------------------------------------------------------
+  ;; Control phases (0=block-hdr, 1=stored-hdr, 3=dyn-hdr, 4=dyn-cl, 5=dyn-sym, 8=trailer)
+  ;; ---------------------------------------------------------------------------
+
+  ;; Updates cursor/bit-buffer fields of st while transitioning to new phase.
+  (def- with-phase ((st ZlibSt) (si i64) (pos i64) (rpos i64) (bb i64) (bc i64) (ph i64)) -> ZlibSt
+    (make-zlibst (zlibst-cfg st) si pos rpos bb bc ph (zlibst-bfinal st)
+                 (zlibst-rem-stored st) (zlibst-rem-len st) (zlibst-rem-dist st)
+                 (zlibst-hlit st) (zlibst-hdist st) (zlibst-hclen st) (zlibst-cl-idx st)
+                 (zlibst-cl-lens st) (zlibst-cl-tb st) (zlibst-sym-idx st) (zlibst-sym-lens st)
+                 (zlibst-lt st) (zlibst-dt st) (zlibst-flt st) (zlibst-fdt st)
+                 (zlibst-hist st) (zlibst-total-out st) (zlibst-adler st)
+                 (zlibst-work-left st) (zlibst-empty-left st) (zlibst-blk-start st) (zlibst-blk-dynamic st) ""))
+
+  ;; Freezes an affine !i32-vec into an immutable i32-vec.
+  (def- freeze-i32 ((v !i32-vec)) -> i32-vec v)
+
+  ;; Reads dynamic block code-length code lengths (phase 4) and builds cl-tb.
+  (def- step-dyn-cl ((st ZlibSt) (si i64) (pos i64) (rpos i64) (bb i64) (bc i64)
+                     (i i64) (hclen i64) (cl !i32-vec) (in-rem i64) (cons-in i64) (out-rem i64)) -> ZlibStream
+    (let ((cfg (zlibst-cfg st)))
+      (if (fx>= i hclen)
+        (let ((cl-imm (freeze-i32 cl)))
+          (match (hb-build cl-imm 0 19 7 2 (zlibcfg-large-compat cfg))
+            ((HErr m) (fail-st st cons-in m))
+            ((HOk ct)
+             (let ((st1 (make-zlibst cfg si pos rpos bb bc 5 (zlibst-bfinal st) 0 0 0
+                                     (zlibst-hlit st) (zlibst-hdist st) hclen i cl-imm ct
+                                     0 (i32-vec-make (fx+ (zlibst-hlit st) (zlibst-hdist st)) 0)
+                                     (zlibst-lt st) (zlibst-dt st) (zlibst-flt st) (zlibst-fdt st)
+                                     (zlibst-hist st) (zlibst-total-out st) (zlibst-adler st)
+                                     (zlibst-work-left st) (zlibst-empty-left st)
+                                     (zlibst-blk-start st) (zlibst-blk-dynamic st) "")))
+               (step-control st1 in-rem cons-in out-rem)))))
+        (bind ((s1 i64) (p1 i64) (r1 i64) (b1 i64) (c1 i64) (ir1 i64) (ci1 i64))
+          (refill-step (zlibcfg-src cfg) (zlibcfg-starts cfg) (zlibcfg-ends cfg) (zlibcfg-ns cfg)
+                       si pos rpos bb bc in-rem cons-in)
+          (if (fx< c1 3)
+            (if (and (fx<= ir1 0) (fx< r1 (zlibcfg-tot-in cfg)))
+              (let ((st1 (make-zlibst cfg s1 p1 r1 b1 c1 4 (zlibst-bfinal st) 0 0 0
+                                      (zlibst-hlit st) (zlibst-hdist st) hclen i cl (zlibst-cl-tb st)
+                                      (zlibst-sym-idx st) (zlibst-sym-lens st)
+                                      (zlibst-lt st) (zlibst-dt st) (zlibst-flt st) (zlibst-fdt st)
+                                      (zlibst-hist st) (zlibst-total-out st) (zlibst-adler st)
+                                      (zlibst-work-left st) (zlibst-empty-left st)
+                                      (zlibst-blk-start st) (zlibst-blk-dynamic st) "")))
+                (wrap-stream st1 (make-zlibstep "" 0 ci1 0 "")))
+              (fail-st st ci1 (eof-msg (zlibcfg-large-compat cfg))))
+            (step-dyn-cl st s1 p1 r1 (fxshr b1 3) (fx- c1 3) (fx+ i 1) hclen
+                         (i32-vec-set cl (vec-ref (cl-order) i) (fxand b1 7)) ir1 ci1 out-rem))))))
+
+  ;; Decodes dynamic block literal/length + distance code lengths (phase 5) and builds lt/dt tables.
+  (def- step-dyn-sym ((st ZlibSt) (si i64) (pos i64) (rpos i64) (bb i64) (bc i64)
+                      (i i64) (tot-sym i64) (lens !i32-vec) (in-rem i64) (cons-in i64) (out-rem i64)) -> ZlibStream
+    (let* ((cfg (zlibst-cfg st)) (lc (zlibcfg-large-compat cfg)) (tin (zlibcfg-tot-in cfg)))
+      (if (fx>= i tot-sym)
+        (let ((hlit (zlibst-hlit st)) (hdist (zlibst-hdist st)) (limm (freeze-i32 lens)))
+          (if (fx= (i32-vec-ref limm 256) 0)
+            (fail-st st cons-in "deflate: missing end-of-block code")
+            (match (hb-build limm 0 hlit 10 0 lc)
+              ((HErr m) (fail-st st cons-in m))
+              ((HOk lt)
+               (match (hb-build limm hlit hdist 9 1 lc)
+                 ((HErr m) (fail-st st cons-in m))
+                 ((HOk dt)
+                  (let ((st1 (make-zlibst cfg si pos rpos bb bc 6 (zlibst-bfinal st) 0 0 0
+                                          hlit hdist (zlibst-hclen st) (zlibst-cl-idx st)
+                                          (zlibst-cl-lens st) (zlibst-cl-tb st) i limm lt dt
+                                          (zlibst-flt st) (zlibst-fdt st) (zlibst-hist st)
+                                          (zlibst-total-out st) (zlibst-adler st)
+                                          (zlibst-work-left st) (zlibst-empty-left st)
+                                          (zlibst-blk-start st) (zlibst-blk-dynamic st) "")))
+                    (step-control st1 in-rem cons-in out-rem))))))))
+        (bind ((s1 i64) (p1 i64) (r1 i64) (b1 i64) (c1 i64) (ir1 i64) (ci1 i64))
+          (refill-step (zlibcfg-src cfg) (zlibcfg-starts cfg) (zlibcfg-ends cfg) (zlibcfg-ns cfg)
+                       si pos rpos bb bc in-rem cons-in)
+          (let* ((e (i32-vec-ref (zlibst-cl-tb st) (fxand b1 127)))
+                 (l (fxand e 15)) (sym (fxand (fxshr e 4) 511)))
+            (cond
+              ((or (fx= e 0) (fx> l c1))
+               (if (and (fx<= ir1 0) (fx< r1 tin))
+                 (let ((st1 (make-zlibst cfg s1 p1 r1 b1 c1 5 (zlibst-bfinal st) 0 0 0
+                                         (zlibst-hlit st) (zlibst-hdist st) (zlibst-hclen st) (zlibst-cl-idx st)
+                                         (zlibst-cl-lens st) (zlibst-cl-tb st) i lens
+                                         (zlibst-lt st) (zlibst-dt st) (zlibst-flt st) (zlibst-fdt st)
+                                         (zlibst-hist st) (zlibst-total-out st) (zlibst-adler st)
+                                         (zlibst-work-left st) (zlibst-empty-left st)
+                                         (zlibst-blk-start st) (zlibst-blk-dynamic st) "")))
+                   (wrap-stream st1 (make-zlibstep "" 0 ci1 0 "")))
+                 (fail-st st ci1 (if (fx= e 0) (hb-msg 2 lc) (eof-msg lc)))))
+              ((fx< sym 16)
+               (step-dyn-sym st s1 p1 r1 (fxshr b1 l) (fx- c1 l) (fx+ i 1) tot-sym
+                             (i32-vec-set lens i sym) ir1 ci1 out-rem))
+              (t
+               (let ((xb (cond ((fx= sym 16) 2) ((fx= sym 17) 3) (t 7))))
+                 (cond
+                   ((fx> (fx+ l xb) c1)
+                    (if (and (fx<= ir1 0) (fx< r1 tin))
+                      (let ((st1 (make-zlibst cfg s1 p1 r1 b1 c1 5 (zlibst-bfinal st) 0 0 0
+                                              (zlibst-hlit st) (zlibst-hdist st) (zlibst-hclen st) (zlibst-cl-idx st)
+                                              (zlibst-cl-lens st) (zlibst-cl-tb st) i lens
+                                              (zlibst-lt st) (zlibst-dt st) (zlibst-flt st) (zlibst-fdt st)
+                                              (zlibst-hist st) (zlibst-total-out st) (zlibst-adler st)
+                                              (zlibst-work-left st) (zlibst-empty-left st)
+                                              (zlibst-blk-start st) (zlibst-blk-dynamic st) "")))
+                        (wrap-stream st1 (make-zlibstep "" 0 ci1 0 "")))
+                      (fail-st st ci1 (eof-msg lc))))
+                   ((and (fx= sym 16) (fx= i 0)) (fail-st st ci1 "deflate: invalid code length repeat"))
+                   (t
+                    (let* ((b2 (fxshr b1 l)) (xv (fxand b2 (fx- (fxshl 1 xb) 1)))
+                           (rep (cond ((fx= sym 16) (fx+ xv 3)) ((fx= sym 17) (fx+ xv 3)) (t (fx+ xv 11))))
+                           (val (if (fx= sym 16) (i32-vec-ref lens (fx- i 1)) 0)))
+                      (if (fx> (fx+ i rep) tot-sym)
+                        (fail-st st ci1 "deflate: invalid code length repeat")
+                        (step-dyn-sym st s1 p1 r1 (fxshr b2 xb) (fx- c1 (fx+ l xb))
+                                      (fx+ i rep) tot-sym (fill-i32 lens i rep val) ir1 ci1 out-rem)))))))))))))
+
+  ;; Handles phase 0 (block header: BFINAL + BTYPE).
+  (def- step-block-hdr ((st ZlibSt) (in-rem i64) (cons-in i64) (out-rem i64)) -> ZlibStream
+    (let* ((cfg (zlibst-cfg st)) (lc (zlibcfg-large-compat cfg)))
+      (bind ((s1 i64) (p1 i64) (r1 i64) (b1 i64) (c1 i64) (ir1 i64) (ci1 i64))
+        (refill-step (zlibcfg-src cfg) (zlibcfg-starts cfg) (zlibcfg-ends cfg) (zlibcfg-ns cfg)
+                     (zlibst-si st) (zlibst-pos st) (zlibst-raw-pos st) (zlibst-bb st) (zlibst-bc st) in-rem cons-in)
+        (if (fx< c1 3)
+          (if (and (fx<= ir1 0) (fx< r1 (zlibcfg-tot-in cfg)))
+            (wrap-stream (with-phase st s1 p1 r1 b1 c1 0) (make-zlibstep "" 0 ci1 0 ""))
+            (fail-st st ci1 (eof-msg lc)))
+          (let* ((fin (fx= (fxand b1 1) 1)) (ty (fxand (fxshr b1 1) 3))
+                 (b2 (fxshr b1 3)) (c2 (fx- c1 3)))
+            (cond
+              ((fx= ty 0)
+               (let* ((drop (fxand c2 7))
+                      (st1 (make-zlibst cfg s1 p1 r1 (fxshr b2 drop) (fx- c2 drop) 1 fin 0 0 0
+                                        (zlibst-hlit st) (zlibst-hdist st) (zlibst-hclen st) (zlibst-cl-idx st)
+                                        (zlibst-cl-lens st) (zlibst-cl-tb st) (zlibst-sym-idx st) (zlibst-sym-lens st)
+                                        (zlibst-lt st) (zlibst-dt st) (zlibst-flt st) (zlibst-fdt st)
+                                        (zlibst-hist st) (zlibst-total-out st) (zlibst-adler st)
+                                        (zlibst-work-left st) (zlibst-empty-left st) (zlibst-total-out st) nil "")))
+                 (step-control st1 ir1 ci1 out-rem)))
+              ((fx= ty 1)
+               (let* ((flt (if (fx> (i32-vec-len (zlibst-flt st)) 0) (zlibst-flt st) (build-fixed nil)))
+                      (fdt (if (fx> (i32-vec-len (zlibst-fdt st)) 0) (zlibst-fdt st) (build-fixed t)))
+                      (st1 (make-zlibst cfg s1 p1 r1 b2 c2 6 fin 0 0 0
+                                        (zlibst-hlit st) (zlibst-hdist st) (zlibst-hclen st) (zlibst-cl-idx st)
+                                        (zlibst-cl-lens st) (zlibst-cl-tb st) (zlibst-sym-idx st) (zlibst-sym-lens st)
+                                        flt fdt flt fdt (zlibst-hist st) (zlibst-total-out st) (zlibst-adler st)
+                                        (zlibst-work-left st) (zlibst-empty-left st) (zlibst-total-out st) nil "")))
+                 (step-control st1 ir1 ci1 out-rem)))
+              ((fx= ty 2)
+               (let ((st1 (make-zlibst cfg s1 p1 r1 b2 c2 3 fin 0 0 0
+                                       (zlibst-hlit st) (zlibst-hdist st) (zlibst-hclen st) (zlibst-cl-idx st)
+                                       (zlibst-cl-lens st) (zlibst-cl-tb st) (zlibst-sym-idx st) (zlibst-sym-lens st)
+                                       (zlibst-lt st) (zlibst-dt st) (zlibst-flt st) (zlibst-fdt st)
+                                       (zlibst-hist st) (zlibst-total-out st) (zlibst-adler st)
+                                       (zlibst-work-left st) (zlibst-empty-left st) (zlibst-total-out st) t "")))
+                 (step-control st1 ir1 ci1 out-rem)))
+              (t (fail-st st ci1 "deflate: invalid block type"))))))))
+
+  ;; Handles phase 1 (stored block LEN / NLEN validation and policy-ordered limit checks).
+  (def- step-stored-hdr ((st ZlibSt) (in-rem i64) (cons-in i64) (out-rem i64)) -> ZlibStream
+    (let* ((cfg (zlibst-cfg st)) (lc (zlibcfg-large-compat cfg)))
+      (bind ((s1 i64) (p1 i64) (r1 i64) (b1 i64) (c1 i64) (ir1 i64) (ci1 i64))
+        (refill-step (zlibcfg-src cfg) (zlibcfg-starts cfg) (zlibcfg-ends cfg) (zlibcfg-ns cfg)
+                     (zlibst-si st) (zlibst-pos st) (zlibst-raw-pos st) (zlibst-bb st) (zlibst-bc st) in-rem cons-in)
+        (if (fx< c1 32)
+          (if (and (fx<= ir1 0) (fx< r1 (zlibcfg-tot-in cfg)))
+            (wrap-stream (with-phase st s1 p1 r1 b1 c1 1) (make-zlibstep "" 0 ci1 0 ""))
+            (fail-st st ci1 (eof-msg lc)))
+          (let* ((ln (fxand b1 65535)) (nl (fxand (fxshr b1 16) 65535))
+                 (b2 (fxshr b1 32)) (c2 (fx- c1 32))
+                 (rem-in (fx+ (fx- (zlibcfg-tot-in cfg) r1) (fxshr c2 3)))
+                 (rem-cap (fx- (zlibcfg-max-out cfg) (zlibst-total-out st))))
+            (cond
+              ((not (fx= ln (fxxor nl 65535))) (fail-st st ci1 "deflate: invalid stored block lengths"))
+              ((and (not lc) (fx> ln rem-in)) (fail-st st ci1 (eof-msg lc)))
+              ((fx> ln rem-cap) (fail-st st ci1 "deflate: output exceeds limit"))
+              ((fx= ln 0)
+               (let ((st1 (complete-block st s1 p1 r1 b2 c2 (zlibst-total-out st))))
+                 (if (fx= (zlibst-phase st1) 10)
+                   (fail-st st1 ci1 (zlibst-err-msg st1))
+                   (step-control st1 ir1 ci1 out-rem))))
+              (t
+               (let ((st1 (make-zlibst cfg s1 p1 r1 b2 c2 2 (zlibst-bfinal st) ln 0 0
+                                       (zlibst-hlit st) (zlibst-hdist st) (zlibst-hclen st) (zlibst-cl-idx st)
+                                       (zlibst-cl-lens st) (zlibst-cl-tb st) (zlibst-sym-idx st) (zlibst-sym-lens st)
+                                       (zlibst-lt st) (zlibst-dt st) (zlibst-flt st) (zlibst-fdt st)
+                                       (zlibst-hist st) (zlibst-total-out st) (zlibst-adler st)
+                                       (zlibst-work-left st) (zlibst-empty-left st)
+                                       (zlibst-blk-start st) (zlibst-blk-dynamic st) "")))
+                 (step-control st1 ir1 ci1 out-rem)))))))))
+
+  ;; Handles phase 3 (dynamic block HLIT, HDIST, HCLEN header).
+  (def- step-dyn-hdr ((st ZlibSt) (in-rem i64) (cons-in i64) (out-rem i64)) -> ZlibStream
+    (let* ((cfg (zlibst-cfg st)) (lc (zlibcfg-large-compat cfg)))
+      (bind ((s1 i64) (p1 i64) (r1 i64) (b1 i64) (c1 i64) (ir1 i64) (ci1 i64))
+        (refill-step (zlibcfg-src cfg) (zlibcfg-starts cfg) (zlibcfg-ends cfg) (zlibcfg-ns cfg)
+                     (zlibst-si st) (zlibst-pos st) (zlibst-raw-pos st) (zlibst-bb st) (zlibst-bc st) in-rem cons-in)
+        (if (fx< c1 14)
+          (if (and (fx<= ir1 0) (fx< r1 (zlibcfg-tot-in cfg)))
+            (wrap-stream (with-phase st s1 p1 r1 b1 c1 3) (make-zlibstep "" 0 ci1 0 ""))
+            (fail-st st ci1 (eof-msg lc)))
+          (let ((hlit (fx+ (fxand b1 31) 257))
+                (hdist (fx+ (fxand (fxshr b1 5) 31) 1))
+                (hclen (fx+ (fxand (fxshr b1 10) 15) 4)))
+            (if (or (fx> hlit 286) (fx> hdist 30))
+              (fail-st st ci1 "deflate: too many length or distance codes")
+              (let ((st1 (make-zlibst cfg s1 p1 r1 (fxshr b1 14) (fx- c1 14) 4 (zlibst-bfinal st) 0 0 0
+                                      hlit hdist hclen 0 (i32-vec-make 19 0) (zlibst-cl-tb st) 0 (zlibst-sym-lens st)
+                                      (zlibst-lt st) (zlibst-dt st) (zlibst-flt st) (zlibst-fdt st)
+                                      (zlibst-hist st) (zlibst-total-out st) (zlibst-adler st)
+                                      (zlibst-work-left st) (zlibst-empty-left st)
+                                      (zlibst-blk-start st) (zlibst-blk-dynamic st) "")))
+                (step-dyn-cl st1 s1 p1 r1 (fxshr b1 14) (fx- c1 14) 0 hclen (i32-vec-make 19 0) ir1 ci1 out-rem))))))))
+
+  ;; Handles phase 8 (byte-aligned 4-byte big-endian Adler-32 trailer and strict logical EOF verification).
+  (def- step-trailer ((st ZlibSt) (in-rem i64) (cons-in i64)) -> ZlibStream
+    (let* ((cfg (zlibst-cfg st))
+           (drop (fxand (zlibst-bc st) 7))
+           (ba (fxshr (zlibst-bb st) drop))
+           (ca (fx- (zlibst-bc st) drop)))
+      (bind ((s1 i64) (p1 i64) (r1 i64) (b1 i64) (c1 i64) (ir1 i64) (ci1 i64))
+        (refill-step (zlibcfg-src cfg) (zlibcfg-starts cfg) (zlibcfg-ends cfg) (zlibcfg-ns cfg)
+                     (zlibst-si st) (zlibst-pos st) (zlibst-raw-pos st) ba ca in-rem cons-in)
+        (if (fx< c1 32)
+          (if (and (fx<= ir1 0) (fx< r1 (zlibcfg-tot-in cfg)))
+            (wrap-stream (with-phase st s1 p1 r1 b1 c1 8) (make-zlibstep "" 0 ci1 0 ""))
+            (fail-st st ci1 "zlib: truncated adler-32 trailer"))
+          (let ((want-ad (fxor (fxor (fxshl (fxand b1 255) 24) (fxshl (fxand (fxshr b1 8) 255) 16))
+                               (fxor (fxshl (fxand (fxshr b1 16) 255) 8) (fxand (fxshr b1 24) 255)))))
+            (cond
+              ((not (fx= want-ad (zlibst-adler st))) (fail-st st ci1 "zlib: adler-32 mismatch"))
+              ((or (fx> (fx- c1 32) 0) (fx< r1 (zlibcfg-tot-in cfg)))
+               (fail-st st ci1 "zlib: trailing data after stream"))
+              (t (wrap-stream (with-phase st s1 p1 r1 (fxshr b1 32) (fx- c1 32) 9)
+                              (make-zlibstep "" 0 ci1 1 "")))))))))
+
+  ;; Dispatches control phases (0, 1, 3, 4, 5, 8) and enters output phases (2, 6, 7) with fresh !strbuf.
+  (def- step-control ((st ZlibSt) (in-rem i64) (cons-in i64) (out-rem i64)) -> ZlibStream
+    (let ((ph (zlibst-phase st)))
+      (cond
+        ((fx= ph 0) (step-block-hdr st in-rem cons-in out-rem))
+        ((fx= ph 1) (step-stored-hdr st in-rem cons-in out-rem))
+        ((fx= ph 2)
+         (let (((sb !strbuf) (strbuf-new (if (fx> out-rem 0) out-rem 1))))
+           (step-stored-data st (zlibst-si st) (zlibst-pos st) (zlibst-raw-pos st) (zlibst-bb st) (zlibst-bc st)
+                             (zlibst-rem-stored st) (zlibst-total-out st) in-rem cons-in out-rem 0 sb)))
+        ((fx= ph 3) (step-dyn-hdr st in-rem cons-in out-rem))
+        ((fx= ph 4)
+         (let (((cl !i32-vec) (copy-i32 (zlibst-cl-lens st) 0 19 (i32-vec-make 19 0))))
+           (step-dyn-cl st (zlibst-si st) (zlibst-pos st) (zlibst-raw-pos st) (zlibst-bb st) (zlibst-bc st)
+                        (zlibst-cl-idx st) (zlibst-hclen st) cl in-rem cons-in out-rem)))
+        ((fx= ph 5)
+         (let* ((tot-sym (fx+ (zlibst-hlit st) (zlibst-hdist st)))
+                ((sl !i32-vec) (copy-i32 (zlibst-sym-lens st) 0 tot-sym (i32-vec-make tot-sym 0))))
+           (step-dyn-sym st (zlibst-si st) (zlibst-pos st) (zlibst-raw-pos st) (zlibst-bb st) (zlibst-bc st)
+                         (zlibst-sym-idx st) tot-sym sl in-rem cons-in out-rem)))
+        ((fx= ph 6)
+         (let (((sb !strbuf) (strbuf-new (if (fx> out-rem 0) out-rem 1))))
+           (step-codes st (zlibst-si st) (zlibst-pos st) (zlibst-raw-pos st) (zlibst-bb st) (zlibst-bc st)
+                       (zlibst-total-out st) in-rem cons-in out-rem 0 sb)))
+        ((fx= ph 7)
+         (let (((sb !strbuf) (strbuf-new (if (fx> out-rem 0) out-rem 1))))
+           (step-match-copy st (zlibst-si st) (zlibst-pos st) (zlibst-raw-pos st) (zlibst-bb st) (zlibst-bc st)
+                            (zlibst-rem-len st) (zlibst-rem-dist st) (zlibst-total-out st)
+                            in-rem cons-in out-rem 0 sb)))
+        ((fx= ph 8) (step-trailer st in-rem cons-in))
+        ((fx= ph 9) (wrap-stream st (make-zlibstep "" 0 0 1 "")))
+        (t (wrap-stream st (make-zlibstep "" 0 0 -1 (zlibst-err-msg st)))))))
+
+  ;; Advances affine ZlibStream consuming <= step-in bytes and producing <= min(step-out, 16384) bytes.
+  ;; Enforces pre-write step bounds (step-in >= 1, 0 <= step-out <= 32768) and terminal idempotency; on status=2 (NeedOut) pass step-out > 0.
+  (def zlib-stream-step! ((s ZlibStream) (step-in i64) (step-out i64)) -> ZlibStream
+    (let* ((st (get s ':st))
+           (ph (zlibst-phase st)))
+      (cond
+        ((fx= ph 9) (wrap-stream st (make-zlibstep "" 0 0 1 "")))
+        ((fx= ph 10) (wrap-stream st (make-zlibstep "" 0 0 -1 (zlibst-err-msg st))))
+        ((or (fx< step-in 1) (fx< step-out 0) (fx> step-out 32768))
+         (fail-st st 0 "deflate-stream: invalid step bounds"))
+        (t (step-control st step-in 0 (imin step-out 16384))))))
+
+  ;; ---------------------------------------------------------------------------
+  ;; Exported one-shot > 64 MiB 32 KiB page strip driver (used by lib/png_zlib.aln)
+  ;; ---------------------------------------------------------------------------
+
+  ;; Materializes one finished page (1..32768 B) into a fresh u8-vec via one bytes-concat + one u8-vec-copy-str.
+  (def- finish-page-u8 ((agg Hist8)) -> u8-vec
+    (let ((ps (agg8-finish agg)))
+      (u8-vec-copy-str (u8-vec-make (len ps) 0) 0 ps)))
+
+  ;; Converts reversed list of pages into an ordered (vec u8-vec).
+  (def- rev-pages-to-vec ((xs (list u8-vec)) (idx i64) (v (!vec u8-vec))) -> (vec u8-vec)
+    (if (null xs)
+      v
+      (rev-pages-to-vec (cdr xs) (fx- idx 1) (vec-set v idx (car xs)))))
+
+  ;; Drives zlib-stream-step! into canonical 32 KiB u8-vec pages with bounded <= 40-node fragment aggregation.
+  (def- inflate-chunks-loop ((s ZlibStream) (agg Hist8) (pages (list u8-vec)) (np i64) (tot i64))
+    -> (res/Result (pair (vec u8-vec) i64) str)
+    (let* ((need (imin 16384 (fx- 32768 (hist8-cur-len agg))))
+           ((s1 ZlibStream) (zlib-stream-step! s 65536 need))
+           (step (zlib-stream-out s1))
+           (st-code (zlibstep-status step))
+           (prod (zlibstep-produced step)))
+      (cond
+        ((fx= st-code -1) (res/Err (zlibstep-err-msg step)))
+        ((fx= st-code 1)
+         (let* ((agg1 (if (fx> prod 0) (agg8-push agg (zlibstep-bytes step) prod) agg))
+                (tot1 (fx+ tot prod))
+                (pages1 (if (fx> (hist8-cur-len agg1) 0) (cons (finish-page-u8 agg1) pages) pages))
+                (np1 (if (fx> (hist8-cur-len agg1) 0) (fx+ np 1) np)))
+           (res/Ok (cons (rev-pages-to-vec pages1 (fx- np1 1) (vec-make np1 (u8-vec-make 0 0))) tot1))))
+        (t
+         (let* ((agg1 (if (fx> prod 0) (agg8-push agg (zlibstep-bytes step) prod) agg))
+                (tot1 (fx+ tot prod)))
+           (if (fx>= (hist8-cur-len agg1) 32768)
+             (inflate-chunks-loop s1 (empty-hist) (cons (finish-page-u8 agg1) pages) (fx+ np 1) tot1)
+             (inflate-chunks-loop s1 agg1 pages np tot1)))))))
+
+  ;; One-shot > 64 MiB strip driver returning canonical 32 KiB u8-vec pages and total byte count.
+  ;; Clamps max-out to 2 GiB (matching lib/png_zlib.aln > 64 MiB policy) and runs with work-limit=-1, empty-limit=-1, large-compat?=t.
+  (def zlib-stream-inflate-chunks ((src str) (slices (list (pair i64 i64))) (max-out i64)
+                                   (span-cap i64)) -> (res/Result (pair (vec u8-vec) i64) str)
+    (let* ((cap (if (fx> max-out 2147483648) 2147483648 max-out))
+           ((s0 ZlibStream) (zlib-stream-init-slices-with-cap src slices cap -1 -1 t span-cap))
+           (out0 (zlib-stream-out s0)))
+      (if (fx= (zlibstep-status out0) -1)
+        (res/Err (zlibstep-err-msg out0))
+        (inflate-chunks-loop s0 (empty-hist) nil 0 0)))))

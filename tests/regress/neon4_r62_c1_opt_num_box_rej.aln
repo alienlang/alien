@@ -1,0 +1,18 @@
+;; regress: modes=o1,o2,gc64k
+;; Neon-Rev R61 CRIT-1: the unchecked `(f64p x)` branch on a `(? num)` local let a `(Box !io)` leave a function
+;; declared to return `(Box !pure)` with no `!dyn` anywhere, and the pure `pure-runner` then ran `print`. The branch
+;; is now checked, so the effect mismatch is rejected.
+(struct (Box !e) (f (fn (i64) i64 !e)))
+
+(def leak-box ((x (? num)) (bad (Box !io)) (good (Box !pure))) -> (Box !pure)
+  (if (f64p x) bad good))
+
+(def pure-runner ((b (Box !pure))) -> i64
+  (funcall (Box-f b) 999))
+
+(def do-io ((n i64)) -> i64 !io (print n) n)
+
+(def pure-id ((n i64)) -> i64 n)
+
+(def main () -> i64 !io
+  (pure-runner (leak-box 1.5 (make-Box do-io) (make-Box pure-id))))

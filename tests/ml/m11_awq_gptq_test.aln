@@ -1,0 +1,324 @@
+;;; tests/ml/m11_awq_gptq_test.aln -- Wave 5 Stream 11: Native AWQ & GPTQ W4A16 + Qwen3-32B-AWQ tests
+;;;
+;;; Run on a CUDA host:
+;;;   build/alien -O1 --lib-dir lib --file tests/ml/m11_awq_gptq_test.aln --run main -- [--require-gpu] [--fixture-dir DIR] [--ckpt-dir DIR]
+;;; Tests:
+;;;   1. Config JSON parsing (Qwen3-32B-AWQ, GPTQ, invalid configs rejected)
+;;;   2. Native AWQ & GPTQ (v1 +1 bias, with & without g_idx permutation) repack, dequant, and
+;;;      asymmetric W4A16 GEMV/GEMM across M = 1, 8, 16, 32, 64, 256, 512 (BF16 & FP32) vs PyTorch 2.17
+;;;   3. AWQ_QKNORM_ROPE_KV_WRITE_FP8 fused kernel parity & idle-slot safety
+;;;   4. Hostile RPC validation: alignment, overflow, aliasing, malformed g_idx, capture safety
+;;;   5. Optional live --ckpt-dir smoke on real 64-layer Qwen3-32B-AWQ (BF16 & FP8 KV, CUDA Graph == eager, 0 leaks)
+;;; Prints M11_AWQ_GPTQ_PASSED on success.
+
+(import str :as s)
+(import sh :as sh)
+(import ml.runtime :as rt)
+(import ml.safetensors :as st)
+(import ml.cuda_graph :as cg)
+(import ml.cuda_quant_w4_turbo :as w4t)
+(import ml.llama3_serve :as l3)
+(import ml.awq_gptq_serve :as awq)
+
+;; Unwraps an (ok . v) pair or raises with a clear label.
+(def must (name res)
+  (if (and (pairp res) (eq (car res) 'ok))
+    (cdr res)
+    (error (cat "FAILED [" name "]: " (format-sexp res)))))
+
+;; Asserts ok is truthy and prints a PASS marker.
+(def check! (name ok) !io
+  (if ok (print (cat "[PASS] " name)) (error (cat "FAILED [" name "]"))))
+
+;; Asserts an RPC call returned (err . _).
+(def expect-err! (name res) !io
+  (if (and (pairp res) (eq (car res) 'err))
+    (print (cat "[PASS] hostile rejected [" name "]: " (str (cdr res))))
+    (error (cat "FAILED hostile accepted [" name "]: " (format-sexp res)))))
+
+;; True when string list xs contains x.
+(def has-str (xs x)
+  (cond ((null xs) nil) ((equal (car xs) x) t) (t (has-str (cdr xs) x))))
+
+;; Returns the argument following flag in xs, or nil.
+(def flag-val (xs flag)
+  (cond ((or (null xs) (null (cdr xs))) nil)
+        ((equal (car xs) flag) (car (cdr xs)))
+        (t (flag-val (cdr xs) flag))))
+
+;; Joins tokens with spaces.
+(def jn (xs)
+  (string-join (jn-go xs nil) " "))
+
+;; Stringifies a list of values.
+(def jn-go (xs acc)
+  (if (null xs) (reverse acc) (jn-go (cdr xs) (cons (if (stringp (car xs)) (car xs) (str (car xs))) acc))))
+
+;; Reads an integer INFO field from the daemon.
+(def info-int (sess key) (!io !net !try)
+  (let* ((m (must "info" (rt/rt-info sess))) (v (map-get-or m key nil)))
+    (if (null v) -1 (s/parse-int-strict v))))
+
+;; Absolute value of f64.
+(def f64abs (x)
+  (if (f64< x 0.0) (f64- 0.0 x) x))
+
+;; Populates mutable f32-vec from list.
+(def fill-f32 ((xs (list f64)) (v !f32-vec) (i i64)) -> !f32-vec
+  (if (null xs) v (let (((v1 !f32-vec) (put v i (car xs)))) (fill-f32 (cdr xs) v1 (fx+ i 1)))))
+
+;; Populates mutable i32-vec from list.
+(def fill-i32 ((xs (list i64)) (v !i32-vec) (i i64)) -> !i32-vec
+  (if (null xs) v (let (((v1 !i32-vec) (put v i (car xs)))) (fill-i32 (cdr xs) v1 (fx+ i 1)))))
+
+;; Uploads list of f64 as f32 slot.
+(def upload-f32! (sess xs) (!io !fs !net !try)
+  (let (((v !f32-vec) (f32-vec-make (length xs) 0.0)))
+    (must "upload f32" (rt/rt-upload-f32 sess (fill-f32 xs v 0)))))
+
+;; Uploads list of f64 as bf16 slot.
+(def upload-bf16! (sess xs) (!io !fs !net !try)
+  (let (((v !f32-vec) (f32-vec-make (length xs) 0.0)))
+    (must "upload bf16" (rt/rt-upload-bf16 sess (fill-f32 xs v 0)))))
+
+;; Uploads list of i64 as i32 slot.
+(def upload-i32! (sess xs) (!io !fs !net !try)
+  (let (((v !i32-vec) (i32-vec-make (length xs) 0)))
+    (must "upload i32" (rt/rt-upload-i32 sess (fill-i32 xs v 0)))))
+
+;; Repeats float v n times.
+(def const-f64 (v n acc)
+  (if (fx<= n 0) acc (const-f64 v (fx- n 1) (cons v acc))))
+
+;; ---------------------------------------------------------------------------
+;; 1. Config JSON parsing
+;; ---------------------------------------------------------------------------
+
+;; Verifies AWQ, GPTQ, and malformed config JSON parsing.
+(def test-config-parse! () !io
+  (let* ((j-awq "{\"model_type\":\"qwen3\",\"num_hidden_layers\":64,\"hidden_size\":5120,\"num_attention_heads\":64,\"num_key_value_heads\":8,\"head_dim\":128,\"intermediate_size\":25600,\"vocab_size\":151936,\"rope_theta\":1000000,\"rms_norm_eps\":1e-6,\"tie_word_embeddings\":false,\"quantization_config\":{\"bits\":4,\"group_size\":128,\"quant_method\":\"awq\",\"version\":\"gemm\",\"zero_point\":true}}")
+         (c-awq (must "parse qwen3 awq" (awq/awq-parse-config-json j-awq)))
+         (j-gptq "{\"model_type\":\"llama\",\"num_hidden_layers\":32,\"hidden_size\":4096,\"num_attention_heads\":32,\"num_key_value_heads\":8,\"intermediate_size\":14336,\"vocab_size\":128256,\"quantization_config\":{\"bits\":4,\"group_size\":128,\"quant_method\":\"gptq\"}}")
+         (c-gptq (must "parse llama gptq" (awq/awq-parse-config-json j-gptq)))
+         (j-bad "{\"model_type\":\"qwen3\",\"num_hidden_layers\":64,\"hidden_size\":5120,\"num_attention_heads\":64,\"num_key_value_heads\":8,\"head_dim\":128,\"intermediate_size\":25600,\"vocab_size\":151936,\"quantization_config\":{\"bits\":8,\"group_size\":128,\"quant_method\":\"awq\"}}"))
+    (check! "config: Qwen3-32B-AWQ parsed (64L, d=5120, 64Q/8KV, hd=128, QK-Norm, awq g128)"
+            (and (fx= (awq/awqconfig-n-layers c-awq) 64) (fx= (awq/awqconfig-dim c-awq) 5120)
+                 (fx= (awq/awqconfig-n-heads c-awq) 64) (fx= (awq/awqconfig-n-kv c-awq) 8)
+                 (fx= (awq/awqconfig-head-dim c-awq) 128) (awq/awqconfig-has-qknorm c-awq)
+                 (eq (awq/awqconfig-quant-method c-awq) 'awq) (fx= (awq/awqconfig-zero-bias c-awq) 0)))
+    (check! "config: GPTQ parsed (zero_bias=1, no QK-Norm)"
+            (and (eq (awq/awqconfig-quant-method c-gptq) 'gptq) (fx= (awq/awqconfig-zero-bias c-gptq) 1)
+                 (not (awq/awqconfig-has-qknorm c-gptq))))
+    (check! "config: 8-bit quantization rejected"
+            (eq (car (awq/awq-parse-config-json j-bad)) 'err))))
+
+;; ---------------------------------------------------------------------------
+;; 2. AWQ & GPTQ (+ g_idx) Repack, Dequant & Asymmetric GEMV/GEMM Parity vs PT
+;; ---------------------------------------------------------------------------
+
+;; Runs GEMM for each M in ms and adds outputs to safetensors writer wid.
+(def run-gemm-sweep! (sess wid fid pk sc zr perm x-pfx out-pfx out-dt n k ms) (!io !net !try)
+  (if (null ms)
+    t
+    (let* ((m (car ms))
+           (x (must "load x" (st/st-load! sess fid (cat x-pfx (str m)) "raw")))
+           (pl (must "plan" (awq/awq-plan! sess m n k)))
+           (ws (l3/l3-alloc! sess "f32" (nth 1 pl)))
+           (sem (l3/l3-alloc! sess "i32" (nth 2 pl)))
+           (_zs (l3/l3-call! sess (jn (list "XFORM_ZERO" sem (nth 2 pl)))))
+           (xg (l3/l3-alloc! sess "f32" (nth 3 pl)))
+           (out (l3/l3-alloc! sess out-dt (fx* m n)))
+           (_g (must "gemm" (awq/awq-w4-gemm! sess x pk sc zr perm 0 out ws sem xg m n k 0)))
+           (_sv (must "save out" (st/st-save-add! sess wid (cat out-pfx (str m)) (list m n) out))))
+      (run-gemm-sweep! sess wid fid pk sc zr perm x-pfx out-pfx out-dt n k (cdr ms)))))
+
+;; Runs full AWQ & GPTQ (+ g_idx) safetensors loader + GEMV/GEMM sweep into alien_out.safetensors.
+(def test-parity-fixtures! (sess fdir) (!io !fs !fs-ro !net !try)
+  (let* ((_e (must "epoch" (rt/rt-epoch-push sess)))
+         (_p (must "prepare" (awq/awq-prepare! sess)))
+         (fpath (sh/path-join fdir "fixtures.safetensors"))
+         (opath (sh/path-join fdir "alien_out.safetensors"))
+         (fid (car (must "open fix" (st/st-open! sess fpath))))
+         (wid (must "save begin" (st/st-save-begin! sess opath)))
+         (n 384) (k 512) (ng (fx* n (fx/ k 128))) (pw (w4t/w4t-packed-numel n k))
+         (ms (list 1 8 16 32 64 256 512))
+         ;; 1) AWQ with FP32 scales
+         (awq-pk (l3/l3-alloc! sess "u32" pw)) (awq-sc (l3/l3-alloc! sess "f32" ng)) (awq-zr (l3/l3-alloc! sess "u8" ng))
+         (_la (must "load awq" (awq/awq-load-safetensors-awq! sess fid awq-pk awq-sc awq-zr 128 (list "awq"))))
+         (dq-awq (l3/l3-alloc! sess "f32" (fx* n k)))
+         (_da (must "dq awq" (awq/awq-w4-dequant! sess awq-pk awq-sc awq-zr 0 dq-awq n k)))
+         (_sa (must "save dq awq" (st/st-save-add! sess wid "w_awq_f32" (list n k) dq-awq)))
+         ;; 2) AWQ with BF16 scales
+         (ab-pk (l3/l3-alloc! sess "u32" pw)) (ab-sc (l3/l3-alloc! sess "f32" ng)) (ab-zr (l3/l3-alloc! sess "u8" ng))
+         (_lab (must "load awq bf16" (awq/awq-load-safetensors-awq! sess fid ab-pk ab-sc ab-zr 128 (list "awq_bf16"))))
+         (dq-ab (l3/l3-alloc! sess "f32" (fx* n k)))
+         (_dab (must "dq awq bf16" (awq/awq-w4-dequant! sess ab-pk ab-sc ab-zr 0 dq-ab n k)))
+         (_sab (must "save dq ab" (st/st-save-add! sess wid "w_awq_bf16sc_f32" (list n k) dq-ab)))
+         ;; 3) GPTQ v1 (+1 bias, no g_idx)
+         (gp-pk (l3/l3-alloc! sess "u32" pw)) (gp-sc (l3/l3-alloc! sess "f32" ng)) (gp-zr (l3/l3-alloc! sess "u8" ng))
+         (_lg (must "load gptq" (awq/awq-load-safetensors-gptq! sess fid gp-pk gp-sc gp-zr 0 128 1 (list "gptq"))))
+         (dq-gp (l3/l3-alloc! sess "f32" (fx* n k)))
+         (_dg (must "dq gptq" (awq/awq-w4-dequant! sess gp-pk gp-sc gp-zr 0 dq-gp n k)))
+         (_sg (must "save dq gptq" (st/st-save-add! sess wid "w_gptq_f32" (list n k) dq-gp)))
+         ;; 4) GPTQ v1 (+1 bias, WITH non-trivial g_idx permutation)
+         (gg-pk (l3/l3-alloc! sess "u32" pw)) (gg-sc (l3/l3-alloc! sess "f32" ng))
+         (gg-zr (l3/l3-alloc! sess "u8" ng)) (gg-pm (l3/l3-alloc! sess "i32" k))
+         (_lgg (must "load gptq gidx" (awq/awq-load-safetensors-gptq! sess fid gg-pk gg-sc gg-zr gg-pm 128 1 (list "gptq_gidx"))))
+         (dq-gg (l3/l3-alloc! sess "f32" (fx* n k)))
+         (_dgg (must "dq gptq gidx" (awq/awq-w4-dequant! sess gg-pk gg-sc gg-zr gg-pm dq-gg n k)))
+         (_sgg (must "save dq gidx" (st/st-save-add! sess wid "w_gptq_gidx_f32" (list n k) dq-gg))))
+    (run-gemm-sweep! sess wid fid awq-pk awq-sc awq-zr 0 "x_f32_m" "awq_f32_m" "f32" n k ms)
+    (run-gemm-sweep! sess wid fid ab-pk ab-sc ab-zr 0 "x_bf16_m" "awq_bf16_m" "bf16" n k ms)
+    (run-gemm-sweep! sess wid fid awq-pk awq-sc awq-zr 0 "x_bf16_m" "awq_bf16_f32out_m" "f32" n k ms)
+    (run-gemm-sweep! sess wid fid gp-pk gp-sc gp-zr 0 "x_f32_m" "gptq_f32_m" "f32" n k ms)
+    (run-gemm-sweep! sess wid fid gp-pk gp-sc gp-zr 0 "x_bf16_m" "gptq_bf16_m" "bf16" n k ms)
+    (run-gemm-sweep! sess wid fid gg-pk gg-sc gg-zr gg-pm "x_f32_m" "gptq_gidx_f32_m" "f32" n k ms)
+    (run-gemm-sweep! sess wid fid gg-pk gg-sc gg-zr gg-pm "x_bf16_m" "gptq_gidx_bf16_m" "bf16" n k ms)
+    (must "commit out" (st/st-save-commit! sess wid))
+    (must "close fix" (st/st-close! sess fid))
+    (must "trim" (awq/awq-trim-scratch! sess))
+    (must "epoch pop" (rt/rt-epoch-pop sess nil))
+    (check! "kernel: AWQ & GPTQ (+g_idx) repack, dequant, GEMV/GEMM M=1..512 written for PT verify" t)))
+
+;; ---------------------------------------------------------------------------
+;; 3. AWQ_QKNORM_ROPE_KV_WRITE_FP8 + PAGED_ATTN_DECODE_FP8 round-trip
+;; ---------------------------------------------------------------------------
+
+;; Verifies fused QK-Norm + RoPE + OCP FP8-E4M3FN Paged KV-Write and FP8 attention decode.
+(def test-qknorm-fp8-kv! (sess) (!io !fs !fs-ro !net !try)
+  (let* ((_e (must "epoch" (rt/rt-epoch-push sess)))
+         (b 2) (hq 4) (hkv 2) (d 128) (bs 16) (nblk 4)
+         (nheads (fx+ hq (fx* 2 hkv)))
+         (qkv (l3/l3-alloc! sess "bf16" (fx* b (fx* nheads d))))
+         (_r0 (l3/l3-call! sess (jn (list "L3_RANDN" qkv 77 0 0.0 1.0))))
+         (qnw (upload-bf16! sess (const-f64 1.0 d nil)))
+         (knw (upload-bf16! sess (const-f64 1.0 d nil)))
+         (cr (upload-f32! sess (const-f64 1.0 (fx* b (fx/ d 2)) nil)))
+         (sr (upload-f32! sess (const-f64 0.0 (fx* b (fx/ d 2)) nil)))
+         (slots (upload-i32! sess (list 0 -1)))
+         (qo (l3/l3-alloc! sess "bf16" (fx* b (fx* hq d))))
+         (pool (fx* nblk (fx* hkv (fx* bs d))))
+         (spool (fx* nblk (fx* hkv bs)))
+         (kc (l3/l3-alloc! sess "u8" pool)) (vc (l3/l3-alloc! sess "u8" pool))
+         (ks (l3/l3-alloc! sess "f16" spool)) (vs (l3/l3-alloc! sess "f16" spool))
+         (_run (must "qknorm fp8" (awq/awq-qknorm-rope-kv-fp8! sess qkv qnw knw cr sr slots qo kc vc ks vs
+                                                              b hq hkv d bs 0.000001)))
+         (bt (upload-i32! sess (list 0 1 2 3)))
+         (clen (upload-i32! sess (list 1 0)))
+         (attn (l3/l3-alloc! sess "bf16" (fx* b (fx* hq d))))
+         (_pa (l3/l3-call! sess (jn (list "PAGED_ATTN_DECODE_FP8" attn qo kc vc ks vs bt clen
+                                          b hq hkv d bs 2 (f64/ 1.0 (f64sqrt (f64 d))) 0 0))))
+         (av (must "dl attn" (rt/rt-download-bf16 sess attn)))
+         (vv (must "dl qkv" (rt/rt-download-bf16 sess qkv)))
+         ;; With ctx_len=1 at slot 0, attention output for head 0 must closely match V head 0 (within FP8 quant error)!
+         (voff (fx* (fx+ hq hkv) d))
+         (mdiff (max-slice-diff av 0 vv voff d 0 0.0)))
+    (must "epoch pop" (rt/rt-epoch-pop sess nil))
+    (print (cat "  qknorm-fp8-kv: single-token attention vs V max_abs=" (str mdiff)))
+    (check! "kernel: AWQ_QKNORM_ROPE_KV_WRITE_FP8 + PAGED_ATTN_DECODE_FP8 parity"
+            (f64< mdiff 0.15))))
+
+;; Max abs diff between two f32-vecs over length d.
+(def max-slice-diff (a ao b bo d i best)
+  (if (fx>= i d)
+    best
+    (let* ((df (f64abs (f64- (f32-vec-ref a (fx+ ao i)) (f32-vec-ref b (fx+ bo i)))))
+           (nb (if (f64> df best) df best)))
+      (max-slice-diff a ao b bo d (fx+ i 1) nb))))
+
+;; ---------------------------------------------------------------------------
+;; 4. Hostile bounds / alignment / aliasing / malformed g_idx / capture tests
+;; ---------------------------------------------------------------------------
+
+;; Verifies all hostile RPC inputs are cleanly rejected without crashing or leaking.
+(def test-hostile! (sess) (!io !fs !net !try)
+  (let* ((_e (must "epoch" (rt/rt-epoch-push sess)))
+         (n 16) (k 128) (ng 16) (pw (w4t/w4t-packed-numel n k))
+         (qw (l3/l3-alloc! sess "i32" (fx* k (fx/ n 8))))
+         (qz (l3/l3-alloc! sess "i32" (fx/ n 8)))
+         (sc (l3/l3-alloc! sess "f32" n))
+         (pk (l3/l3-alloc! sess "u32" pw))
+         (so (l3/l3-alloc! sess "f32" ng))
+         (zo (l3/l3-alloc! sess "u8" ng))
+         (x (l3/l3-alloc! sess "bf16" k))
+         (out (l3/l3-alloc! sess "bf16" n))
+         (xg (l3/l3-alloc! sess "f32" 1))
+         ;; Malformed g_idx: out-of-range group id 99
+         (bad-gidx (upload-i32! sess (cons 99 (awq-rep-zero (fx- k 1) nil)))))
+    (expect-err! "plan bad N%8" (awq/awq-plan! sess 1 10 128))
+    (expect-err! "plan bad K%128" (awq/awq-plan! sess 1 16 100))
+    (expect-err! "plan M out of bounds" (awq/awq-plan! sess 2000000 1024 128))
+    (expect-err! "plan M zero" (awq/awq-plan! sess 0 16 128))
+    (expect-err! "repack bad group_size" (awq/awq-repack-awq! sess qw qz sc pk so zo n k 64 0))
+    (expect-err! "repack bad row_off%8" (awq/awq-repack-awq! sess qw qz sc pk so zo n k 128 3))
+    (expect-err! "repack output aliasing" (awq/awq-repack-awq! sess qw qz sc pk pk zo n k 128 0))
+    (expect-err! "gptq bad g_idx range" (awq/awq-repack-gptq! sess qw qz sc bad-gidx pk so zo 0 n k 128 1 0))
+    (expect-err! "gptq bad zero_bias=2" (awq/awq-repack-gptq! sess qw qz sc 0 pk so zo 0 n k 128 2 0))
+    (expect-err! "gemm output aliases x" (awq/awq-w4-gemm! sess x pk sc zo 0 0 x 0 0 xg 1 n k 0))
+    (expect-err! "dequant output aliases pk" (awq/awq-w4-dequant! sess pk sc zo 0 pk n k))
+    (must "epoch pop" (rt/rt-epoch-pop sess nil))))
+
+;; Builds a list of n zeros.
+(def awq-rep-zero (n acc)
+  (if (fx<= n 0) acc (awq-rep-zero (fx- n 1) (cons 0 acc))))
+
+;; ---------------------------------------------------------------------------
+;; 5. Live Qwen3-32B-AWQ end-to-end smoke (BF16 & FP8 KV, CUDA Graph == eager)
+;; ---------------------------------------------------------------------------
+
+;; Loads real 64-layer Qwen3-32B-AWQ, verifies BF16 & FP8 KV CUDA Graph == eager parity, 0 leaks.
+(def test-live-ckpt! (sess dir) (!io !fs !fs-ro !net !try)
+  (let* ((live0 (info-int sess "active_handles"))
+         (md (must "load 32b awq" (awq/awq-load-dir! sess dir)))
+         (c (awq/awqmodel-cfg md)))
+    (print (cat "  [LIVE] loaded " dir ": L=" (str (awq/awqconfig-n-layers c))
+                " D=" (str (awq/awqconfig-dim c)) " load_ms=" (str (awq/awqmodel-load-ms md))
+                " weights_GiB=" (str (f64/ (f64 (awq/awqmodel-weight-bytes md)) 1073741824.0))))
+    (test-live-kv-mode! sess md 'bf16)
+    (test-live-kv-mode! sess md 'fp8)
+    (awq/awq-model-free! sess md)
+    (check! "live 32B-AWQ: 0 leaked handles after teardown" (fx= (info-int sess "active_handles") live0))))
+
+;; Runs 4-step graph vs eager parity check for one kv-dtype on a loaded model.
+(def test-live-kv-mode! (sess md kdt) (!io !fs !fs-ro !net !try)
+  (let* ((prompt (list 151644 872 198 3838 374 279 6722 315 9625 30 151645 198 151644 77091 198))
+         (eg (must "eng graph" (awq/awq-engine-new! sess md 1 128 (awq/awq-greedy) kdt t)))
+         (tg (must "gen graph" (awq/awq-generate! sess eg prompt 6 151645)))
+         (_fg (awq/awq-engine-free! sess eg))
+         (ee (must "eng eager" (awq/awq-engine-new! sess md 1 128 (awq/awq-greedy) kdt nil)))
+         (te (must "gen eager" (awq/awq-generate! sess ee prompt 6 151645)))
+         (_fe (awq/awq-engine-free! sess ee)))
+    (print (cat "  [LIVE " (str kdt) "] graph=" (format-sexp tg) " eager=" (format-sexp te)))
+    (check! (cat "live 32B-AWQ (" (str kdt) " KV): CUDA Graph == eager exact token parity")
+            (equal tg te))))
+
+;; Entrypoint.
+(def main () (!io !fs !fs-ro !net !exec !try !dyn)
+  (let* ((args (cdr (sys-argv)))
+         (req (or (has-str args "--require-gpu") (equal (sh/getenv "ALIEN_ML_REQUIRE_GPU") "1")))
+         (fdir (flag-val args "--fixture-dir"))
+         (ckpt (flag-val args "--ckpt-dir"))
+         (rtbin (let ((e (sh/getenv "ALIEN_ML_RT_BIN"))) (if (and (stringp e) (fx> (len e) 0)) e (let ((xb (rt/rt-build-daemon "." nil))) (if (eq (car xb) (quote ok)) (cdr xb) ""))))))
+    (test-config-parse!)
+    (let ((sr (rt/rt-start rtbin "cuda")))
+      (if (not (eq (car sr) 'ok))
+        (if req
+          (error (cat "GPU required but unavailable: " (str (cdr sr))))
+          (progn (print "[SKIP] m11_awq_gptq_test: CUDA unavailable")
+                 (print "M11_AWQ_GPTQ_PASSED")))
+        (let* ((sess (cdr sr))
+               (_fi (must "fast ipc" (rt/rt-enable-fast-ipc! sess)))
+               (_p (must "prepare" (awq/awq-prepare! sess))))
+          (if (not (null fdir)) (test-parity-fixtures! sess fdir) nil)
+          (test-qknorm-fp8-kv! sess)
+          (test-hostile! sess)
+          (if (not (null ckpt)) (test-live-ckpt! sess ckpt) nil)
+          (let ((st1 (must "stat" (st/st-stat! sess))))
+            (check! "leaks: zero open safetensors mappings and writers"
+                    (and (equal (map-get-or st1 "open_files" "?") "0")
+                         (equal (map-get-or st1 "open_writers" "?") "0")))
+            (check! "leaks: zero live runtime handles and CUDA graphs"
+                    (and (fx= (info-int sess "active_handles") 0)
+                         (fx= (info-int sess "live_graphs") 0))))
+          (rt/rt-stop sess)
+          (print "M11_AWQ_GPTQ_PASSED"))))))

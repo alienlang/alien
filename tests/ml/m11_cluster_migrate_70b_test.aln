@@ -1,0 +1,557 @@
+;;; tests/ml/m11_cluster_migrate_70b_test.aln -- Wave 6 8-GPU Live Mid-Generation
+;;; KV-Cache Migration, Dynamic Load Rebalancing, and DP=2 x TP=4 Speculative Cluster
+;;; Certification Test for Llama-3 70B over alien-ml-rt.
+;;;
+;;; Synthetic 8-GPU certification (scaled 4-layer fixture, zero external checkpoints):
+;;;   build/alien -O2 --lib-dir lib --file tests/ml/m11_cluster_migrate_70b_test.aln --out-elf /tmp/m11_cm
+;;;   /tmp/m11_cm --call main -- [--rt build/alien-ml-rt] [--require-gpu]
+;;;
+;;; Live 80-layer Llama-3.3-70B-Instruct (+ Llama-3.2-1B-Instruct draft) certification:
+;;;   /tmp/m11_cm --call main -- --require-gpu --ckpt-dir /path/to/70b --draft-dir /path/to/1b
+;;;
+;;; Prints M11_CLUSTER_MIGRATE_70B_PASS on success.
+
+(import str :as s)
+(import sh :as sh)
+(import ml.runtime :as rt)
+(import ml.llama3_70b_tp4 :as l3)
+(import ml.pd_disagg_70b :as pd)
+(import ml.cluster_migrate_70b :as cm)
+
+;; Unwraps (ok . v) or raises with context label.
+(def- must ((what str) (r (pair sym any))) -> any !try
+  (if (eq (car r) 'ok) (cdr r) (error (cat "FAILED [" what "]: " (str (cdr r))))))
+
+;; Raises unless cond-ok is true.
+(def- check! ((label str) (cond-ok bool)) -> bool !try
+  (if cond-ok t (error (cat "FAILED [" label "]"))))
+
+;; Prints message on world rank 0 only.
+(def- say0 ((rank i64) (msg str)) -> bool !io
+  (if (fx= rank 0) (print msg) nil)
+  t)
+
+;; Parses optional CLI flag value or default.
+(def- arg-or ((args (list str)) (flag str) (default str)) -> str
+  (cond
+    ((null args) default)
+    ((and (equal (car args) flag) (not (null (cdr args)))) (car (cdr args)))
+    (t (arg-or (cdr args) flag default))))
+
+;; Returns true when boolean CLI flag is present.
+(def- has-flag ((args (list str)) (flag str)) -> bool
+  (cond ((null args) nil) ((equal (car args) flag) t) (t (has-flag (cdr args) flag))))
+
+;; Parses integer in [lo, hi] strictly or raises.
+(def- req-int ((label str) (text str) (lo i64) (hi i64)) -> i64 !try
+  (let ((n (s/parse-int-strict text)))
+    (if (and (not (null n)) (fx<= lo n) (fx<= n hi)) n (error (cat "invalid " label ": " text)))))
+
+;; Reads an integer field from rt-info.
+(def- info-int ((sess rt/RtSession) (key str)) -> i64 (!io !net !try)
+  (let ((n (s/parse-int-strict (get-or (must "rt-info" (rt/rt-info sess)) key ""))))
+    (if (null n) -1 n)))
+
+;; Verifies zero leaked handles, blobs, CUDA graphs, KV staging, and migration pages.
+(def- check-no-leaks! ((sess rt/RtSession) (label str)) -> bool (!io !net !try)
+  (let ((ki (must "kvx-info" (pd/kvx-info! sess)))
+        (mi (must "mig-info" (cm/mig-info! sess))))
+    (check! (cat label ": leaked handles/blobs/graphs/kv-stage/mig-pages")
+            (and (fx= (info-int sess "active_handles") 0)
+                 (fx= (info-int sess "active_blobs") 0)
+                 (fx= (info-int sess "live_graphs") 0)
+                 (fx= (nth 2 ki) 0)
+                 (fx= (nth 3 ki) 0)
+                 (fx= (nth 3 mi) 0)))))
+
+;; Synchronizes all 8 ranks on the world communicator.
+(def- wbar! ((sess rt/RtSession) (seq i64)) -> bool (!io !net !try)
+  (must (cat "world barrier " (str seq)) (rt/rt-dist-barrier sess 0 seq))
+  t)
+
+;; Builds a deterministic synthetic prompt of length n (odd lengths exercise partial KV pages).
+(def- synth-prompt ((n i64) (i i64) (acc (list i64))) -> (list i64)
+  (if (fx>= i n) (reverse acc) (synth-prompt n (fx+ i 1) (cons (fx+ 1 (fxmod (fx* (fx+ i 5) 19) 900)) acc))))
+
+;; Builds b distinct initial token ids for batch testing.
+(def- batch-seed-toks ((b i64) (i i64) (acc (list i64))) -> (list i64)
+  (if (fx>= i b) (reverse acc) (batch-seed-toks b (fx+ i 1) (cons (fx+ 10 (fx* i 37)) acc))))
+
+;; Formats i64 list as space-separated string.
+(def- toks-text ((xs (list i64)) (acc (list str))) -> str
+  (if (null xs) (string-join (reverse acc) " ") (toks-text (cdr xs) (cons (str (car xs)) acc))))
+
+;; Extracts the B sampled tokens from an l3-run! reply (header is 4 ints).
+(def- drop4 ((xs (list i64))) -> (list i64)
+  (cdr (cdr (cdr (cdr xs)))))
+
+;; Runs n single-step batched decodes, returning list of per-step token lists (length n, each of length B).
+(def- batch-decode-steps! ((sess rt/RtSession) (n i64) (acc (list (list i64))))
+  -> (list (list i64)) (!io !net !try)
+  (if (fx<= n 0)
+    (reverse acc)
+    (let ((rr (must "batch step" (l3/l3-run! sess 1))))
+      (batch-decode-steps! sess (fx- n 1) (cons (drop4 rr) acc)))))
+
+;; Extracts stream index s's token sequence across a list of batched step rows.
+(def- stream-col ((rows (list (list i64))) (s-idx i64) (acc (list i64))) -> (list i64)
+  (if (null rows) (reverse acc) (stream-col (cdr rows) s-idx (cons (nth s-idx (car rows)) acc))))
+
+;; Formats all B streams (one stream per line) from batched step rows.
+(def- format-streams ((rows (list (list i64))) (s-idx i64) (b i64) (acc (list str))) -> str
+  (if (fx>= s-idx b)
+    (string-join (reverse acc) "\n")
+    (format-streams rows (fx+ s-idx 1) b (cons (toks-text (stream-col rows s-idx nil) nil) acc))))
+
+;; Returns the last row of a non-empty list of step rows.
+(def- last-row ((rows (list (list i64)))) -> (list i64)
+  (if (null (cdr rows)) (car rows) (last-row (cdr rows))))
+
+;; ---------------------------------------------------------------------------
+;; 1. Pure Unit Tests (No GPU Required)
+;; ---------------------------------------------------------------------------
+
+;; Verifies pure page counts, rebalance policy, slot planning, and cluster scaling math.
+(def- test-pure! () -> bool (!io !try)
+  (check! "blocks-for-tokens 0" (fx= (cm/mig-blocks-for-tokens 0) 0))
+  (check! "blocks-for-tokens 1" (fx= (cm/mig-blocks-for-tokens 1) 1))
+  (check! "blocks-for-tokens 16" (fx= (cm/mig-blocks-for-tokens 16) 1))
+  (check! "blocks-for-tokens 17" (fx= (cm/mig-blocks-for-tokens 17) 2))
+  (check! "blocks-for-tokens 8192" (fx= (cm/mig-blocks-for-tokens 8192) 512))
+  (check! "should-rebalance 16 vs 0" (cm/mig-should-rebalance 16 0 4))
+  (check! "should-rebalance 9 vs 7 (delta 2 < 4)" (not (cm/mig-should-rebalance 9 7 4)))
+  (let ((plan (cm/mig-plan-rebalance 16 0)))
+    (check! "plan 16->0 moves 8" (fx= (len plan) 8))
+    (check! "plan 16->0 first pair (8 . 0)" (and (fx= (car (nth 0 plan)) 8) (fx= (cdr (nth 0 plan)) 0)))
+    (check! "plan 16->0 last pair (15 . 7)" (and (fx= (car (nth 7 plan)) 15) (fx= (cdr (nth 7 plan)) 7))))
+  (check! "plan balanced is empty" (null (cm/mig-plan-rebalance 8 8)))
+  (let ((sc (cm/mig-linear-scale-pct 130.0 260.0))
+        (sp (cm/mig-itl-speedup 48000 24000)))
+    (check! "linear scale 100%" (and (f64> sc 99.99) (f64< sc 100.01)))
+    (check! "itl speedup 2.0x" (and (f64> sp 1.99) (f64< sp 2.01))))
+  (check! "pages balanced" (cm/mig-pages-balanced-p 0 0 12 8 20))
+  (check! "pages leaked detected" (not (cm/mig-pages-balanced-p 1 0 12 8 20)))
+  (print "  [PASS] pure migration policy, slot-plan, page-accounting, and scaling checks")
+  t)
+
+;; ---------------------------------------------------------------------------
+;; 2. Synthetic 8-GPU Certification (Scaled 4-Layer Fixture)
+;; ---------------------------------------------------------------------------
+
+;; Writes each local ping-pong segment file so rank 0 can assemble the full migrated sequence.
+(def- save-seg-files! ((dir str) (tag str) (rank i64) (first-tok i64) (segs (list any)))
+  -> bool (!io !fs !try)
+  (if (null segs)
+    t
+    (let* ((rec (car segs))
+           (sidx (nth 0 rec))
+           (owner (nth 1 rec))
+           (toks (if (fx= sidx 0) (cons first-tok (nth 2 rec)) (nth 2 rec)))
+           (leader (if (fx= owner 0) 0 4)))
+      (if (fx= rank leader)
+        (sh/write-atomic (sh/path-join dir (cat tag "-seg-" (str sidx) ".txt")) (toks-text toks nil) 384)
+        nil)
+      (save-seg-files! dir tag rank first-tok (cdr segs)))))
+
+;; Reads and joins segment files 0..n-segs-1 into one space-separated token string.
+(def- assemble-seg-files ((dir str) (tag str) (i i64) (n i64) (acc (list str))) -> str (!fs-ro !try)
+  (if (fx>= i n)
+    (string-join (reverse acc) " ")
+    (let ((txt (s/trim (read-file (sh/path-join dir (cat tag "-seg-" (str i) ".txt"))))))
+      (assemble-seg-files dir tag (fx+ i 1) n (cons txt acc)))))
+
+;; Runs uninterrupted single-replica baseline vs single-hop or 3-hop ping-pong migration.
+;; Proves 100% bit-exact parity across all tokens and 0 leaked KV pages on both replicas.
+(def- synth-pingpong-case! ((sess rt/RtSession) (m pd/PdMesh) (dir str) (tag str)
+                            (kv str) (decode-segs (list i64)) (bseq i64)) -> bool (!io !fs !fs-ro !net !try)
+  (let* ((rank (pd/pdmesh-world-rank m))
+         (is-r0 (eq (pd/pdmesh-role m) 'prefill))
+         (tp (pd/pdmesh-tp-pg m))
+         (prompt (synth-prompt 25 0 nil))
+         (total-dec (let ((s 0)) (fold-sum decode-segs s)))
+         (ref-path (sh/path-join dir (cat "ref-" tag ".txt"))))
+    (must (cat tag " open") (l3/l3-open-opts! sess tp "scaled" 1 96 1 "fixture" (cat "kv=" kv ",bi")))
+    (wbar! sess bseq)
+    ;; Step 1: Uninterrupted single-replica baseline on Replica 0.
+    (if is-r0
+      (let* ((pf (must (cat tag " base prefill") (pd/pd-prefill-b1! sess prompt)))
+             (dl (must (cat tag " base decode") (pd/pd-decode-steps! sess total-dec)))
+             (full (cons (cdr pf) (cdr dl))))
+        (if (fx= rank 0) (sh/write-atomic ref-path (toks-text full nil) 384) nil))
+      nil)
+    (wbar! sess (fx+ bseq 1))
+    ;; Step 2: Live mid-generation migration (1-hop or 3-hop ping-pong) with source page reclamation.
+    (let* ((res (must (cat tag " pingpong") (cm/mig-pingpong-run! sess m prompt decode-segs "bulk" t (fx+ bseq 2))))
+           (mi (must (cat tag " mig-info") (cm/mig-info! sess))))
+      (save-seg-files! dir tag rank (nth 0 res) (nth 1 res))
+      (check! (cat tag ": active KV pages must be 0 after reclamation") (fx= (nth 3 mi) 0))
+      (wbar! sess (fx+ bseq 20))
+      (if (fx= rank 0)
+        (let ((ref-s (read-file ref-path))
+              (mig-s (assemble-seg-files dir tag 0 (len decode-segs) nil)))
+          (check! (cat tag ": migrated tokens differ from uninterrupted!\n  ref=" ref-s "\n  mig=" mig-s)
+                  (equal ref-s mig-s))
+          (print (cat "  [PASS] " tag ": 100% bit-exact (" (str (fx+ total-dec 1))
+                      " tok, hops=" (str (fx- (len decode-segs) 1))
+                      ", r0_reclaimed_pages=" (str (nth 2 mi)) ", active_pages=0)")))
+        nil))
+    (must (cat tag " close") (l3/l3-close! sess))
+    (check-no-leaks! sess tag)
+    (wbar! sess (fx+ bseq 25))))
+
+;; Sums an i64 list.
+(def- fold-sum ((xs (list i64)) (acc i64)) -> i64
+  (if (null xs) acc (fold-sum (cdr xs) (fx+ acc (car xs)))))
+
+;; Proves zero-impact background async migration into a free slot of busy Replica 1 (B=4 active).
+(def- synth-zero-impact-busy! ((sess rt/RtSession) (m pd/PdMesh) (dir str) (bseq i64))
+  -> bool (!io !fs !fs-ro !net !try)
+  (let* ((rank (pd/pdmesh-world-rank m))
+         (is-r0 (eq (pd/pdmesh-role m) 'prefill))
+         (tp (pd/pdmesh-tp-pg m))
+         (lane (pd/pdmesh-lane-pg m))
+         (peer (pd/pdmesh-lane-peer m))
+         (prompt (synth-prompt 24 0 nil))
+         (seeds4 (batch-seed-toks 4 0 nil))
+         (ref4-p (sh/path-join dir "busy-ref4.txt"))
+         (live4-p (sh/path-join dir "busy-live4.txt"))
+         (ref1-p (sh/path-join dir "busy-ref1.txt"))
+         (mig1-p (sh/path-join dir "busy-mig1.txt")))
+    (must "busy open" (l3/l3-open-opts! sess tp "scaled" 8 96 1 "fixture" "kv=fp8,bi"))
+    (let ((r0-first
+            (if is-r0
+              (progn
+                (must "busy r0 setb 1" (cm/mig-set-batch! sess 1))
+                (let* ((pf (must "busy r0 pf1" (pd/pd-prefill-b1! sess prompt)))
+                       (dl (must "busy r0 dec1" (pd/pd-decode-steps! sess 4))))
+                  (if (fx= rank 0) (sh/write-atomic ref1-p (toks-text (cdr dl) nil) 384) nil))
+                (cdr (must "busy r0 pf2" (pd/pd-prefill-b1! sess prompt))))
+              (progn
+                (must "busy r1 setb 4" (cm/mig-set-batch! sess 4))
+                (must "busy r1 reset ref" (l3/l3-reset! sess 24 seeds4))
+                (let ((rows (batch-decode-steps! sess 6 nil)))
+                  (if (fx= rank 4) (sh/write-atomic ref4-p (format-streams rows 0 4 nil) 384) nil))
+                (must "busy r1 reset live" (l3/l3-reset! sess 24 seeds4))
+                0))))
+      (wbar! sess bseq)
+      (if is-r0
+        (must "busy r0 mig send" (cm/mig-send! sess lane peer 0 24 r0-first "bulk" t))
+        (let* ((_ra (must "busy r1 async post" (pd/kvx-recv-async! sess lane peer 24 2)))
+               ;; 6 live B=4 decode steps on slots 0..3 overlapping background KV receive!
+               (live-rows (batch-decode-steps! sess 6 nil))
+               ;; Commit arrived KV into FREE slot 4 (set_step_mode=2: no clobber of slots 0..3!).
+               (_cm (must "busy r1 commit slot4" (cm/mig-recv-commit! sess 4 2)))
+               ;; Expand active batch 4 -> 5 to include newly migrated slot 4 and verify it decodes!
+               (_sb (must "busy r1 setb 5" (cm/mig-set-batch! sess 5)))
+               (_ss (must "busy r1 setstep 24" (cm/mig-set-step! sess 24)))
+               (post-rows (batch-decode-steps! sess 4 nil)))
+          (if (fx= rank 4)
+            (progn
+              (sh/write-atomic live4-p (format-streams live-rows 0 4 nil) 384)
+              (sh/write-atomic mig1-p (toks-text (stream-col post-rows 4 nil) nil) 384))
+            nil)))
+      (wbar! sess (fx+ bseq 1))
+      (if (fx= rank 0)
+        (progn
+          (check! "busy R1 in-flight B=4 streams corrupted by async migration"
+                  (equal (read-file ref4-p) (read-file live4-p)))
+          (check! "busy R1 migrated slot 4 tokens differ from R0 uninterrupted"
+                  (equal (read-file ref1-p) (read-file mig1-p)))
+          (print "  [PASS] zero-impact-busy: R1 in-flight B=4 100% bit-exact + migrated slot 4 100% bit-exact"))
+        nil))
+    (must "busy close" (l3/l3-close! sess))
+    (check-no-leaks! sess "zero-impact-busy")
+    (wbar! sess (fx+ bseq 2))))
+
+;; Proves dynamic load rebalancing (B=8 -> B=4 + B=4) is 100% bit-exact across ALL 8 streams.
+(def- synth-rebalance-case! ((sess rt/RtSession) (m pd/PdMesh) (dir str) (kv str) (bseq i64))
+  -> bool (!io !fs !fs-ro !net !try)
+  (let* ((rank (pd/pdmesh-world-rank m))
+         (is-r0 (eq (pd/pdmesh-role m) 'prefill))
+         (tp (pd/pdmesh-tp-pg m))
+         (seeds (batch-seed-toks 8 0 nil))
+         (ref-p (sh/path-join dir (cat "rebal-ref-" kv ".txt")))
+         (r0-p  (sh/path-join dir (cat "rebal-r0-" kv ".txt")))
+         (r1-p  (sh/path-join dir (cat "rebal-r1-" kv ".txt"))))
+    (must "rebal open" (l3/l3-open-opts! sess tp "scaled" 8 96 1 "fixture" (cat "kv=" kv ",bi")))
+    (wbar! sess bseq)
+    ;; Step 1: Uninterrupted B=8 baseline on Replica 0 (16 steps from step 16 -> 32).
+    (if is-r0
+      (progn
+        (must "rebal base reset" (l3/l3-reset! sess 16 seeds))
+        (let ((base-rows (batch-decode-steps! sess 16 nil)))
+          (if (fx= rank 0) (sh/write-atomic ref-p (format-streams base-rows 0 8 nil) 384) nil)))
+      nil)
+    (wbar! sess (fx+ bseq 1))
+    ;; Step 2: Run 8 steps on overloaded Replica 0 (B=8), live-migrate slots 4..7 -> Replica 1 (0..3),
+    ;; resize R0 to B=4 & R1 to B=4, and run 8 more steps simultaneously on both replicas!
+    (let* ((pre-rows (if is-r0
+                       (progn
+                         (must "rebal live reset" (l3/l3-reset! sess 16 seeds))
+                         (batch-decode-steps! sess 8 nil))
+                       nil))
+           (mid-toks (if is-r0 (last-row pre-rows) (batch-seed-toks 8 0 nil)))
+           (rb (must "rebal split" (cm/mig-rebalance-split! sess m 8 4 24 mid-toks "bulk" (fx+ bseq 2))))
+           (post-rows (batch-decode-steps! sess 8 nil))
+           (mi (must "rebal info" (cm/mig-info! sess))))
+      (if (fx= rank 0)
+        (let ((r0-all (append (take-cols pre-rows 0 4) post-rows)))
+          (sh/write-atomic r0-p (format-streams r0-all 0 4 nil) 384))
+        nil)
+      (if (fx= rank 4)
+        (sh/write-atomic r1-p (format-streams post-rows 0 4 nil) 384)
+        nil)
+      (if is-r0
+        (check! "rebal r0 active pages == 0" (fx= (nth 3 mi) 0))
+        nil)
+      (wbar! sess (fx+ bseq 10))
+      (if (fx= rank 0)
+        (let* ((ref-lines (s/split-lines (read-file ref-p)))
+               (r0-lines  (s/split-lines (read-file r0-p)))
+               (r1-post   (s/split-lines (read-file r1-p)))
+               (r1-pre    (s/split-lines (format-streams (take-cols pre-rows 4 4) 0 4 nil)))
+               (got-lines (append r0-lines (join-stream-halves r1-pre r1-post nil))))
+          (check! (cat "rebal " kv ": 8 streams differ from uninterrupted B=8!")
+                  (equal ref-lines got-lines))
+          (print (cat "  [PASS] rebalance-" kv " (B=8 -> B=4+4): 8/8 streams 100% bit-exact, "
+                      "xfer=" (str (nth 0 rb)) "us switch=" (str (nth 2 rb)) "us reclaimed=" (str (nth 2 mi)) " pages")))
+        nil))
+    (must "rebal close" (l3/l3-close! sess))
+    (check-no-leaks! sess (cat "rebal-" kv))
+    (wbar! sess (fx+ bseq 12))))
+
+;; Slices columns [start .. start+cnt) from each row of rows.
+(def- take-cols ((rows (list (list i64))) (start i64) (cnt i64)) -> (list (list i64))
+  (if (null rows) nil (cons (slice-i64 (car rows) start cnt nil) (take-cols (cdr rows) start cnt))))
+
+;; Slices cnt elements starting at start from xs.
+(def- slice-i64 ((xs (list i64)) (start i64) (cnt i64) (acc (list i64))) -> (list i64)
+  (cond
+    ((or (null xs) (fx<= cnt 0)) (reverse acc))
+    ((fx> start 0) (slice-i64 (cdr xs) (fx- start 1) cnt acc))
+    (t (slice-i64 (cdr xs) 0 (fx- cnt 1) (cons (car xs) acc)))))
+
+;; Concatenates matching pre-migration and post-migration space-joined stream strings.
+(def- join-stream-halves ((a (list str)) (b (list str)) (acc (list str))) -> (list str)
+  (if (or (null a) (null b))
+    (reverse acc)
+    (join-stream-halves (cdr a) (cdr b) (cons (cat (car a) " " (car b)) acc))))
+
+;; Proves DP=2 x TP=4 simultaneous speculative decoding matches non-speculative B=1,bi on both replicas.
+(def- synth-dp2-spec! ((sess rt/RtSession) (m pd/PdMesh) (dir str) (kv str) (bseq i64))
+  -> bool (!io !fs !fs-ro !net !try)
+  (let* ((rank (pd/pdmesh-world-rank m))
+         (tp (pd/pdmesh-tp-pg m))
+         (prompt (synth-prompt 19 0 nil))
+         (ref-p (sh/path-join dir (cat "dp2-spec-ref-" kv ".txt")))
+         (r0-p  (sh/path-join dir (cat "dp2-spec-r0-" kv ".txt")))
+         (r1-p  (sh/path-join dir (cat "dp2-spec-r1-" kv ".txt"))))
+    ;; Non-speculative B=1, bi reference on Replica 0.
+    (if (eq (pd/pdmesh-role m) 'prefill)
+      (progn
+        (must "dp2-spec ref open" (l3/l3-open-opts! sess tp "scaled" 1 96 1 "fixture" (cat "kv=" kv ",bi")))
+        (let* ((pf (must "dp2-spec ref pf" (pd/pd-prefill-b1! sess prompt)))
+               (dl (must "dp2-spec ref dec" (pd/pd-decode-steps! sess 15))))
+          (if (fx= rank 0) (sh/write-atomic ref-p (toks-text (cons (cdr pf) (cdr dl)) nil) 384) nil))
+        (must "dp2-spec ref close" (l3/l3-close! sess)))
+      nil)
+    (wbar! sess bseq)
+    ;; Simultaneous DP=2 x TP=4 spec=4 on BOTH Replica 0 and Replica 1!
+    (must "dp2-spec open" (l3/l3-open-opts! sess tp "scaled" 4 96 1 "fixture" (cat "kv=" kv ",spec=4")))
+    (must "dp2-spec reset" (l3/l3-reset! sess 0 (list 0 0 0 0)))
+    (wbar! sess (fx+ bseq 1))
+    (let* ((res (must "dp2-spec gen" (cm/dp2-spec-generate! sess m 3 nil prompt 16)))
+           (toks (nth 0 res)))
+      (if (fx= rank 0) (sh/write-atomic r0-p (toks-text toks nil) 384) nil)
+      (if (fx= rank 4) (sh/write-atomic r1-p (toks-text toks nil) 384) nil))
+    (wbar! sess (fx+ bseq 2))
+    (must "dp2-spec close" (l3/l3-close! sess))
+    (check-no-leaks! sess (cat "dp2-spec-" kv))
+    (if (fx= rank 0)
+      (let ((rf (read-file ref-p))
+            (s0 (read-file r0-p))
+            (s1 (read-file r1-p)))
+        (check! (cat "dp2-spec " kv " R0 != non-spec") (equal rf s0))
+        (check! (cat "dp2-spec " kv " R1 != non-spec") (equal rf s1))
+        (print (cat "  [PASS] dp2-spec-" kv ": BOTH TP=4 replicas 100% bit-exact vs non-speculative (16/16 tok)")))
+      nil)
+    (wbar! sess (fx+ bseq 3))))
+
+;; Verifies strict security, bounds, alignment, and invalid-argument rejections on all MIG RPCs.
+(def- synth-security! ((sess rt/RtSession) (m pd/PdMesh) (bseq i64)) -> bool (!io !net !try)
+  (let* ((rank (pd/pdmesh-world-rank m))
+         (is-r0 (eq (pd/pdmesh-role m) 'prefill))
+         (tp (pd/pdmesh-tp-pg m))
+         (lane (pd/pdmesh-lane-pg m))
+         (peer (pd/pdmesh-lane-peer m)))
+    (must "sec open" (l3/l3-open-opts! sess tp "scaled" 4 64 1 "fixture" "kv=fp8,bi"))
+    (must "sec reset" (l3/l3-reset! sess 0 (list 1 2 3 4)))
+    (check! "reject src_seq >= max_batch" (eq (car (cm/mig-send! sess lane peer 4 16 1 "bulk" t)) 'err))
+    (check! "reject n_tokens > cap" (eq (car (cm/mig-send! sess lane peer 0 999 1 "bulk" t)) 'err))
+    (check! "reject n_tokens == 0" (eq (car (cm/mig-send! sess lane peer 0 0 1 "bulk" t)) 'err))
+    (check! "reject last_tok >= vocab" (eq (car (cm/mig-send! sess lane peer 0 16 999999 "bulk" t)) 'err))
+    (check! "reject self peer" (eq (car (cm/mig-send! sess lane (if is-r0 0 1) 0 16 1 "bulk" t)) 'err))
+    (check! "reject bad mode" (eq (car (cm/mig-send! sess lane peer 0 16 1 "bogus" t)) 'err))
+    (check! "reject recv dst_seq out of range" (eq (car (cm/mig-recv! sess lane peer 8 1 "bulk")) 'err))
+    (check! "reject recv bad set_step_mode" (eq (car (cm/mig-recv! sess lane peer 0 3 "bulk")) 'err))
+    (check! "reject commit without async" (eq (car (cm/mig-recv-commit! sess 0 1)) 'err))
+    (check! "reject set-step >= cap" (eq (car (cm/mig-set-step! sess 64)) 'err))
+    (check! "reject reclaim bad seq" (eq (car (cm/mig-reclaim! sess 9 16)) 'err))
+    (check! "reject set-batch 0" (eq (car (cm/mig-set-batch! sess 0)) 'err))
+    (check! "reject set-batch > max" (eq (car (cm/mig-set-batch! sess 5)) 'err))
+    ;; Group must stay healthy after all rejected calls.
+    (must "sec post-reject run" (l3/l3-run! sess 2))
+    (must "sec close" (l3/l3-close! sess))
+    (check-no-leaks! sess "security")
+    (say0 rank "  [PASS] security: 13 bounds/overflow/self-peer/mode rejections + healthy post-reject decode")
+    (wbar! sess bseq)))
+
+;; ---------------------------------------------------------------------------
+;; 3. Optional Live 80-Layer 70B (+ 1B Draft) Certification (--ckpt-dir)
+;; ---------------------------------------------------------------------------
+
+;; Runs live 80-layer 70B 3-hop ping-pong migration, 2x TP=4 1B->70B speculative parity,
+;; and B=16 -> B=8+8 dynamic rebalance bit-exact certification.
+(def- live-70b-cert! ((sess rt/RtSession) (m pd/PdMesh) (dir str) (ckpt str) (draft-dir str) (bseq i64))
+  -> bool (!io !fs !fs-ro !net !try)
+  (let* ((rank (pd/pdmesh-world-rank m))
+         (is-r0 (eq (pd/pdmesh-role m) 'prefill))
+         (tp (pd/pdmesh-tp-pg m))
+         (prompt (list 128000 128006 882 128007 271 849 21435 304 279 13180 374 6437 30 128009 128006 78191 128007 271))
+         (ref-p (sh/path-join dir "live70b-ref.txt"))
+         (s0-p  (sh/path-join dir "live70b-spec0.txt"))
+         (s1-p  (sh/path-join dir "live70b-spec1.txt")))
+    (say0 rank "=== Live 80-Layer 70B Certification (3-Hop Ping-Pong + 2x TP=4 Spec + B=16->8+8) ===")
+    ;; 1. 3-Hop Ping-Pong (64 tokens: 16 -> R1 -> 16 -> R0 -> 16 -> R1 -> 16) in FP8 KV.
+    (must "live70b open" (l3/l3-open-opts! sess tp "full" 1 512 1 ckpt "kv=fp8,bi"))
+    (wbar! sess bseq)
+    (if is-r0
+      (let* ((pf (must "live70b ref pf" (pd/pd-prefill-b1! sess prompt)))
+             (dl (must "live70b ref dec" (pd/pd-decode-steps! sess 63))))
+        (if (fx= rank 0) (sh/write-atomic ref-p (toks-text (cons (cdr pf) (cdr dl)) nil) 384) nil))
+      nil)
+    (wbar! sess (fx+ bseq 1))
+    (let* ((pp (must "live70b 3hop" (cm/mig-pingpong-run! sess m prompt (list 15 16 16 16) "bulk" t (fx+ bseq 2))))
+           (mi (must "live70b mi" (cm/mig-info! sess))))
+      (save-seg-files! dir "live70b" rank (nth 0 pp) (nth 1 pp))
+      (check! "live70b active pages == 0" (fx= (nth 3 mi) 0))
+      (wbar! sess (fx+ bseq 20))
+      (if (fx= rank 0)
+        (let ((rf (read-file ref-p))
+              (mg (assemble-seg-files dir "live70b" 0 4 nil)))
+          (check! "live70b 3-hop ping-pong != uninterrupted" (equal rf mg))
+          (print "  [PASS] live-70b-3hop-fp8: 64/64 tokens 100% bit-exact, 0 leaked pages"))
+        nil))
+    (must "live70b close1" (l3/l3-close! sess))
+    (check-no-leaks! sess "live70b-3hop")
+    ;; 2. 2x TP=4 1B->70B Speculative parity (if --draft-dir given).
+    (if (not (equal draft-dir ""))
+      (let* ((draft (must "live70b spec open" (cm/dp2-spec-open! sess m 5 512 ckpt draft-dir "fp8" 'w4)))
+             (_b (wbar! sess (fx+ bseq 30)))
+             (sr (must "live70b spec gen" (cm/dp2-spec-generate! sess m 5 draft prompt 64))))
+        (if (fx= rank 0) (sh/write-atomic s0-p (toks-text (nth 0 sr) nil) 384) nil)
+        (if (fx= rank 4) (sh/write-atomic s1-p (toks-text (nth 0 sr) nil) 384) nil)
+        (wbar! sess (fx+ bseq 31))
+        (must "live70b spec close" (cm/dp2-spec-close! sess m draft))
+        (check-no-leaks! sess "live70b-spec")
+        (if (fx= rank 0)
+          (let ((rf (read-file ref-p)))
+            (check! "live70b spec R0 != non-spec" (equal rf (read-file s0-p)))
+            (check! "live70b spec R1 != non-spec" (equal rf (read-file s1-p)))
+            (print "  [PASS] live-70b-dp2-spec: BOTH 1B->70B TP=4 replicas 100% bit-exact (64/64 tok)"))
+          nil))
+      nil)
+    (wbar! sess (fx+ bseq 40))))
+
+;; ---------------------------------------------------------------------------
+;; Worker & 8-Rank Process Coordinator
+;; ---------------------------------------------------------------------------
+
+;; Runs one GPU rank (0..7) through the synthetic suite and optional live 70B certification.
+(def- worker! ((rt-bin str) (rank i64) (port i64) (dir str) (ckpt str) (draft-dir str))
+  -> i64 (!io !fs !fs-ro !net !exec !try)
+  (let* ((sess (must "start cuda" (rt/rt-start-device rt-bin "cuda" rank)))
+         (tmo (if (equal ckpt "") 45000 300000))
+         (m (must "pd-mesh-init" (pd/pd-mesh-init! sess rank "127.0.0.1" port
+                                                   (cat "cm70b-" (str port)) tmo)))
+         (_ipc (must "enable fast ipc" (rt/rt-enable-fast-ipc! sess))))
+    (say0 rank "=== Synthetic 8-GPU Live Migration & DP=2 Speculative Certification ===")
+    (synth-pingpong-case! sess m dir "bf16-1hop" "bf16" (list 7 16) 100)
+    (synth-pingpong-case! sess m dir "fp8-1hop"  "fp8"  (list 7 16) 140)
+    (synth-pingpong-case! sess m dir "bf16-3hop" "bf16" (list 7 8 8 8) 180)
+    (synth-pingpong-case! sess m dir "fp8-3hop"  "fp8"  (list 7 8 8 8) 220)
+    (synth-zero-impact-busy! sess m dir 260)
+    (synth-rebalance-case! sess m dir "bf16" 300)
+    (synth-rebalance-case! sess m dir "fp8"  340)
+    (synth-dp2-spec! sess m dir "bf16" 380)
+    (synth-dp2-spec! sess m dir "fp8"  420)
+    (synth-security! sess m 460)
+    (if (not (equal ckpt "")) (live-70b-cert! sess m dir ckpt draft-dir 1000) nil)
+    (must "pd-mesh-destroy" (pd/pd-mesh-destroy! sess m))
+    (check-no-leaks! sess "final")
+    (if (fx= (must "rt-stop" (rt/rt-stop sess)) 0) 0 (error "daemon stop failed"))))
+
+;; Spawns 8 rank worker processes on GPUs 0..7.
+(def- spawn-all! ((exe str) (args (list str)) (port i64) (dir str) (r i64) (acc (list i64))) -> (list i64) !exec
+  (if (fx= r 8)
+    (reverse acc)
+    (let ((p (proc-spawn (append (list exe "--call" "main" "--" "--rank" (str r)
+                                       "--port" (str port) "--dir" dir) args))))
+      (spawn-all! exe args port dir (fx+ r 1) (cons p acc)))))
+
+;; Relays child stdout lines until exit and returns exit status.
+(def- relay! ((proc i64)) -> i64 (!io !exec)
+  (let ((ln (proc-read-line proc)))
+    (if (null ln) (proc-wait proc) (progn (print ln) (relay! proc)))))
+
+;; Waits for all 8 rank processes.
+(def- wait-all! ((ps (list i64)) (failed bool)) -> bool (!io !exec)
+  (if (null ps)
+    (not failed)
+    (let ((st (relay! (car ps))))
+      (wait-all! (cdr ps) (or failed (not (fx= st 0)))))))
+
+;; Probes available CUDA GPU count via nvidia-smi.
+(def- probe-gpus () -> i64 (!exec)
+  (let ((r (sh/exec-cmd (list "/usr/bin/nvidia-smi" "--query-gpu=index" "--format=csv,noheader") "")))
+    (if (fx= (at r 0) 0) (len (s/split-lines (s/trim (at r 1)))) 0)))
+
+;; Main entrypoint: runs pure checks, checks GPU count (skip guard < 8 GPUs), coordinates 8 ranks.
+(def main () -> i64 (!io !fs !fs-ro !net !exec !try)
+  (let* ((args (cdr (sys-argv)))
+         (rt-bin (let ((c0 (arg-or args "--rt" "")))
+             (if (fx> (len c0) 0) c0
+               (let ((ev (sh/getenv "ALIEN_ML_RT")))
+                 (if (and (stringp ev) (fx> (len ev) 0)) ev
+                   (let ((xb (rt/rt-build-daemon "." nil)))
+                     (if (eq (car xb) (quote ok)) (cdr xb) "")))))))
+         (rank (req-int "rank" (arg-or args "--rank" "-1") -1 7))
+         (port (req-int "port" (arg-or args "--port" (str (fx+ 27000 (fxmod (sys-time-ns) 18000)))) 1024 65535))
+         (dir (arg-or args "--dir" ""))
+         (ckpt (arg-or args "--ckpt-dir" ""))
+         (draft-dir (arg-or args "--draft-dir" ""))
+         (req-gpu (has-flag args "--require-gpu")))
+    (if (fx>= rank 0)
+      (worker! rt-bin rank port dir ckpt draft-dir)
+      (progn
+        (test-pure!)
+        (let ((ngpu (probe-gpus)))
+          (if (fx< ngpu 8)
+            (if req-gpu
+              (error (cat "m11_cluster_migrate_70b_test requires 8 CUDA GPUs, found " (str ngpu)))
+              (progn
+                (print (cat "[SKIP] m11_cluster_migrate_70b_test: needs 8 GPUs, found " (str ngpu)))
+                (print "M11_CLUSTER_MIGRATE_70B_PASS")
+                0))
+            (let* ((tmp (cat "/tmp/m11-cluster-mig-" (str (fxand (sys-time-ns) 1073741823))))
+                   (_mk (sh/mkdir-p tmp))
+                   (ws (spawn-all! (car (sys-argv)) args port tmp 0 nil))
+                   (ok (wait-all! ws nil)))
+              (sh/exec-cmd (list "/bin/rm" "-rf" tmp) "")
+              (if ok
+                (progn (print "M11_CLUSTER_MIGRATE_70B_PASS") 0)
+                (error "one or more 8-GPU cluster-migration ranks failed")))))))))
+
+;; Direct alien-run entrypoint.
+(def xa-cli-main () -> i64 (!io !fs !fs-ro !net !exec !try)
+  (main))

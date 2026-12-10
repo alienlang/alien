@@ -1,0 +1,42 @@
+;; regress: modes=o1,o2,gc64k
+;; Finding #3 (Fix-Neon-CompGC): requests over half the nursery are allocated directly in old space (legacy
+;; rt_alloc_large; the portable runtime now does the same instead of growing the nursery). Such a vector is filled with
+;; plain stores while its elements may still be young, so the next minor GC must find them through the remembered set
+;; (legacy rt_vec_rem_chk, portable whole-object entries), and a with-arena scope that returns one must not reset the
+;; arena objects it references. The vectors are large under GC64K on the main thread (5000 slots) and in every mode
+;; inside the spawned actor (150000 slots against a 64 KiB legacy / 2 MiB portable actor nursery); junk forces minor
+;; and major GCs before every element is checked.
+;; List of n fresh (i . "s<i>") pairs, last first.
+(def fresh (i n acc)
+  (if (>= i n) acc (fresh (+ i 1) n (cons (cons i (cat "s" (str i))) acc))))
+;; Allocate n short-lived vectors; returns n.
+(def junk (n acc) (if (<= n 0) (length acc) (junk (- n 1) (cons (vec n n) acc))))
+;; t when e is the pair (i . "s<i>").
+(def okp (e i) (and (= (car e) i) (equal (cdr e) (cat "s" (str i)))))
+;; Count the slots of v that do not hold the pair fresh put there.
+(def check (v i n bad)
+  (if (>= i n) bad
+    (check v (+ i 1) n (if (okp (at v i) (- (- n 1) i)) bad (+ bad 1)))))
+;; k rounds of junk: minor GCs, and major GCs once old space fills.
+(def churn (k acc) (if (<= k 0) acc (churn (- k 1) (+ acc (junk 3000 nil)))))
+;; Copy a with put inside with-arena (a fresh pair escapes into the copy), churn, and count lost pairs.
+(def esc (a k n bad)
+  (if (> k n) bad
+    (let* ((b (with-arena (put a 3 (cons k (cat "s" (str k))))))
+           (j (junk 2000 nil)))
+      (esc a (+ k 1) n (if (okp (at b 3) k) bad (+ bad 1))))))
+;; Build n-slot vectors of young pairs (apply vec, put, with-arena), churn, and count wrong slots in each.
+(def run (n)
+  (let* ((v (apply vec (fresh 0 n nil)))
+         (w (put v 7 (cons (- (- n 1) 7) (cat "s" (str (- (- n 1) 7))))))
+         (a (with-arena (apply vec (fresh 0 n nil))))
+         (e (esc v 1 12 0))
+         (j (churn 30 0)))
+    (list (len v) (check v 0 n 0) (check w 0 n 0) (check a 0 n 0) e j)))
+;; Main thread (large under GC64K), then a spawned actor (large in every mode).
+(def main () !actors
+  (let* ((r1 (run 5000))
+         (me (self))
+         (_p (spawn (lambda () (send me (run 150000))) nil))
+         (r2 (recv)))
+    (list r1 r2)))

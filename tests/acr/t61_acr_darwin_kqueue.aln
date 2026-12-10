@@ -1,0 +1,270 @@
+;;; ACR socket readiness and slab regression, shared by kqueue and epoll.
+;;; Run with ALIEN_ACR_REACTORS=4 ALIEN_ACR_IO_URING=0 ALIEN_ACR_TC_CACHE=2
+;;; to exercise dedicated reactor shards and force receive-park detachment.
+
+(import acr_net :as net)
+(import acr_http :as http)
+(import acr_linear :as lin)
+(import str :as s)
+
+;; Fail the fixture at the first broken protocol invariant.
+(def- check ((label str) (ok bool)) -> bool
+  (if ok t (error (cat "t61: " label))))
+
+;; Give actor handshakes a bounded wait, including failures in a child actor.
+(def- reply () -> any !actors
+  (let ((r (recv-timeout 10000)))
+    (if (null r) (error "t61: actor reply timed out") (cdr r))))
+
+;; Narrow a socket operation's optional handle without passing nil into the reactor.
+(def- socket ((fd (? i64)) (label str)) -> i64
+  (if (null fd) (error (cat "t61: " label)) fd))
+
+;; Require a listener and its assigned ephemeral port before spawning clients.
+(def- listener () -> (pair i64 i64) !io
+  (let ((lp (net/acr-tcp-listen-opt 0)))
+    (if (null lp) (error "t61: listen failed") lp)))
+
+;; Keep the peer open and silent until the driver has checked the read deadline and local cancellation.
+(def- silent-peer ((parent pid) (lfd i64)) (!io !actors)
+  (let ((fd (socket (net/acr-tcp-accept-opt lfd 5000) "silent peer accept")))
+    (send parent 'accepted)
+    (check "silent peer stop" (eq (reply) 'stop))
+    (check "silent peer close" (net/acr-tcp-close fd))
+    (send parent 'silent-closed)))
+
+;; Closing the same local handle must wake this reader with nil, not a peer EOF string.
+(def- local-reader ((parent pid) (fd i64)) (!io !actors)
+  (send parent 'reading)
+  (let* ((start (net/acr-monotonic-ns))
+         (data (net/acr-tcp-read-opt fd 32 8000)))
+    (send parent (list 'closed data start))))
+
+;; Check a finite deadline against the monotonic nanosecond clock, then cancel a separate read by local close.
+(def- test-timeout-and-close () (!io !actors)
+  (let ((lp (listener)) (me (self)))
+    (let* ((peer (spawn silent-peer (list me (car lp))))
+           (fd (socket (net/acr-tcp-connect-opt "127.0.0.1" (cdr lp) 5000) "silent connect")))
+      (check "silent peer ready" (eq (reply) 'accepted))
+      (let* ((start (net/acr-monotonic-ns))
+             (data (net/acr-tcp-read-opt fd 32 17))
+             (elapsed (- (net/acr-monotonic-ns) start)))
+        (check "read timeout stays in bounds" (and (null data) (>= elapsed 17000000) (< elapsed 2000000000))))
+      (spawn local-reader (list me fd))
+      (check "local reader ready" (eq (reply) 'reading))
+      ;; The silent peer cannot send anything here; give the reader a chance to arm its wait.
+      (recv-timeout 25)
+      (let ((close-start (net/acr-monotonic-ns)))
+        (check "local close" (net/acr-tcp-close fd))
+        (let* ((r (recv-timeout 2000))
+               (msg (if (pairp r) (cdr r) nil)))
+          (check "local close wakes read with nil"
+            (and (pairp msg) (eq (car msg) 'closed) (null (nth 1 msg))))
+          (check "read began before close" (>= (- close-start (nth 2 msg)) 1000000))))
+      (send peer 'stop)
+      (check "silent peer finished" (eq (reply) 'silent-closed))
+      (check "silent listener close" (net/acr-tcp-close (car lp))))))
+
+;; Check each received chunk without accumulating a second full-size stream buffer.
+(def- read-pattern ((fd i64) (expected str) (off i64)) -> bool !io
+  (if (fx= off (len expected))
+    t
+    (let* ((left (fx- (len expected) off))
+           (chunk (net/acr-tcp-read-opt fd (if (fx< left 32768) left 32768) 5000)))
+      (check "data before FIN" (and (stringp chunk) (fx> (len chunk) 0)))
+      (let ((end (fx+ off (len chunk))))
+        (check "stream contents" (equal chunk (sub expected off end)))
+        (read-pattern fd expected end)))))
+
+;; Reuse the same 8 MiB source across four writes to exceed default loopback socket buffers.
+(def- bulk-write ((fd i64) (data str) (left i64)) -> bool !io
+  (if (fx= left 0) t
+    (progn
+      (check "bulk write completed" (equal (net/acr-tcp-write-opt fd data 8000) (len data)))
+      (bulk-write fd data (fx- left 1)))))
+
+;; Drain four source-sized regions and validate their complete contents in order.
+(def- bulk-read ((fd i64) (data str) (left i64)) -> bool !io
+  (if (fx= left 0) t
+    (progn (read-pattern fd data 0) (bulk-read fd data (fx- left 1)))))
+
+;; Write while the driver initially withholds reads, then wait for its explicit FIN trigger.
+(def- bulk-peer ((parent pid) (lfd i64) (data str)) (!io !actors)
+  (let ((fd (socket (net/acr-tcp-accept-opt lfd 5000) "bulk accept")))
+    (send parent 'writing)
+    (bulk-write fd data 4)
+    (send parent 'written)
+    (check "bulk peer release" (eq (reply) 'finish))
+    ;; Allow the client to arm its read before generating EOF on an otherwise idle stream.
+    (recv-timeout 25)
+    (check "bulk peer FIN" (net/acr-tcp-close fd))
+    (send parent 'bulk-closed)))
+
+;; Drain a parked writer, verify every byte and distinguish its eventual peer FIN from a timeout.
+(def- test-write-and-fin () (!io !actors)
+  (let* ((lp (listener))
+         (data (s/repeat "0123456789abcdef" 524288))
+         (me (self)))
+    (let ((peer (spawn bulk-peer (list me (car lp) data)))
+          (fd (socket (net/acr-tcp-connect-opt "127.0.0.1" (cdr lp) 5000) "bulk connect")))
+      (check "bulk writer ready" (eq (reply) 'writing))
+      (check "32 MiB write did not complete before peer drained" (null (recv-timeout 25)))
+      (bulk-read fd data 4)
+      (check "bulk write report" (eq (reply) 'written))
+      (send peer 'finish)
+      (check "peer FIN returns empty string" (equal (net/acr-tcp-read-opt fd 32 5000) ""))
+      (check "bulk peer finished" (eq (reply) 'bulk-closed))
+      (check "bulk client close" (net/acr-tcp-close fd))
+      (check "bulk listener close" (net/acr-tcp-close (car lp))))))
+
+;; Echo one socket's full message, tolerating arbitrary TCP fragmentation.
+(def- echo-peer ((fd i64) (left i64)) (!io !actors)
+  (if (fx= left 0)
+    (check "echo peer close" (net/acr-tcp-close fd))
+    (let ((chunk (net/acr-tcp-read-opt fd left 5000)))
+      (if (or (null chunk) (fx= (len chunk) 0))
+        (error "t61: echo peer read failed")
+        (progn
+          (check "echo peer write" (equal (net/acr-tcp-write-opt fd chunk 5000) (len chunk)))
+          (echo-peer fd (fx- left (len chunk))))))))
+
+;; Accept clients into independent actors so parked reads can coexist on the reactor shards.
+(def- echo-accept ((parent pid) (lfd i64) (left i64)) (!io !actors)
+  (if (fx= left 0)
+    (progn (check "echo listener close" (net/acr-tcp-close lfd)) (send parent 'accepted-all))
+    (let ((fd (socket (net/acr-tcp-accept-opt lfd 5000) "echo accept")))
+      (spawn echo-peer (list fd 16385))
+      (echo-accept parent lfd (fx- left 1)))))
+
+;; Keep a distinct page-crossing payload live across a receive park, then verify the echo and FIN.
+(def- echo-client ((parent pid) (port i64) (id i64)) (!io !actors)
+  (let* ((fd (socket (net/acr-tcp-connect-opt "127.0.0.1" port 5000) "echo connect"))
+         (data (cat (str (fx+ id 1000)) (s/repeat "z" 16381))))
+    (send parent 'connected)
+    (check "echo release" (eq (reply) 'go))
+    (check "echo client write" (equal (net/acr-tcp-write-opt fd data 5000) (len data)))
+    (read-pattern fd data 0)
+    (check "echo EOF" (equal (net/acr-tcp-read-opt fd 1 5000) ""))
+    (check "echo client close" (net/acr-tcp-close fd))
+    (send parent (list 'echo id))))
+
+;; Launch a wave and hold all clients until the driver has observed every connection.
+(def- launch-clients ((parent pid) (port i64) (left i64) (acc (list pid))) -> (list pid) (!io !actors)
+  (if (fx= left 0) acc
+    (launch-clients parent port (fx- left 1) (cons (spawn echo-client (list parent port left)) acc))))
+
+;; Release each parked client after the accept and connect handshakes.
+(def- release-clients ((clients (list pid))) !actors
+  (if (null clients) t
+    (progn (send (car clients) 'go) (release-clients (cdr clients)))))
+
+;; Verify every client completed once, not merely that the expected number of replies arrived.
+(def- collect-echoes ((left i64) (n i64) (seen (map i64 bool))) -> bool !actors
+  (if (fx= left 0) t
+    (let* ((r (reply))
+           (_shape (check "echo reply" (and (pairp r) (eq (car r) 'echo))))
+           (id (nth 1 r)))
+      (check "unique echo id" (and (fx>= id 1) (fx<= id n) (not (has seen id))))
+      (collect-echoes (fx- left 1) n (put seen id t)))))
+
+;; Run ordered rounds of concurrent connect, readiness, EOF and descriptor reuse.
+(def- echo-waves ((rounds i64)) (!io !actors)
+  (if (fx= rounds 0) t
+    (let* ((me (self))
+           (lp (listener))
+           (n 32)
+           (_a (spawn echo-accept (list me (car lp) n)))
+           (clients (launch-clients me (cdr lp) n nil)))
+      (collect-connections n nil)
+      (release-clients clients)
+      (collect-echoes n n (map))
+      (echo-waves (fx- rounds 1)))))
+
+;; Accept the listener's completion marker in either order relative to the clients' connect replies.
+(def- collect-connections ((left i64) (accepted bool)) -> bool !actors
+  (if (and (fx= left 0) accepted) t
+    (let ((r (reply)))
+      (cond
+        ((and (eq r 'connected) (fx> left 0)) (collect-connections (fx- left 1) accepted))
+        ((and (eq r 'accepted-all) (not accepted)) (collect-connections left t))
+        (t (error "t61: unexpected connection report"))))))
+
+;; Consume a queued batch in exact FIFO order after a selective release message.
+(def- drain-backlog ((left i64) (i i64)) -> bool !actors
+  (if (fx= left 0) t
+    (progn
+      (check "mailbox slab FIFO" (equal (reply) (list 'item i)))
+      (drain-backlog (fx- left 1) (fx+ i 1)))))
+
+;; Park with a live page-sized string; after reattachment, drain and verify the slab backlog.
+(def- slab-reader ((parent pid) (n i64)) !actors
+  (let ((kept (cat "L" (s/repeat "x" 16383) "R")))
+    (send parent 'parked-next)
+    (recv-match
+      ('drain (drain-backlog n 0))
+      ((:after 8000) (error "t61: slab release timed out")))
+    (check "detached payload" (and (fx= (len kept) 16385) (equal kept (cat "L" (s/repeat "x" 16383) "R"))))
+    (send parent 'drained)))
+
+;; Queue enough heap messages to span several mailbox slabs before releasing the receiver.
+(def- queue-backlog ((p pid) (i i64) (n i64)) !actors
+  (if (fx= i n) (send p 'drain)
+    (progn (send p (list 'item i)) (queue-backlog p (fx+ i 1) n))))
+
+;; Repeat allocation and reclamation of the mailbox pages, checking that adjacent data survives.
+(def- slab-waves ((rounds i64)) !actors
+  (if (fx= rounds 0) t
+    (let* ((n 2048) (p (spawn slab-reader (list (self) n))))
+      (check "slab reader ready" (eq (reply) 'parked-next))
+      ;; The child cannot reply again until we have queued the batch and its release marker.
+      (recv-timeout 10)
+      (queue-backlog p 0 n)
+      (check "slab reader finished" (eq (reply) 'drained))
+      (slab-waves (fx- rounds 1)))))
+
+;; Route each request through the real HTTP server and reflect its body.
+(def- echo-handler ((req http/HttpReq)) -> http/HttpHandlerOut
+  (http/acr-http-text 200 (get req ':body)))
+
+;; Check status and exact content per request rather than trusting the pool hit counter alone.
+(def- http-requests ((pool (pid http/HttpPoolCmd)) (port i64) (left i64)) -> bool (!io !actors)
+  (if (fx= left 0) t
+    (let* ((data (cat "echo-" (str left)))
+           (r (http/acr-http-pool-request pool "127.0.0.1" port "POST" "/echo" (map) data 5000)))
+      (check "HTTP status/body" (and (mapp r) (equal (get r ':status) 200) (equal (get r ':body) data)))
+      (http-requests pool port (fx- left 1)))))
+
+;; Require later requests to reuse the first TCP connection, then shut down both sides.
+(def- test-http () (!io !actors !dyn)
+  (let* ((srv (http/acr-http-serve 0 echo-handler))
+         (_srv (check "HTTP listen" (mapp srv)))
+         (pool (http/acr-http-pool-start 1 5000)))
+    (http-requests pool (http/acr-http-port srv) 16)
+    (check "HTTP keep-alive reused" (equal (get-or (http/acr-http-pool-stats pool) 'hits 0) 15))
+    (check "HTTP pool stop" (http/acr-http-pool-stop pool))
+    (check "HTTP server stop" (http/acr-http-stop srv))))
+
+;; Check the copied affine vector in another actor, including its payload rather than just the length.
+(def- linear-reader ((parent (pid sym))) !actors
+  (let ((data (lin/recv-i64-vec 5000)))
+    (check "linear fallback data" (equal data (i64-vec-make 100 73)))
+    (send parent 'linear-copied)))
+
+;; A small uniquely owned vector takes the portable copy path, not the large-buffer move path.
+(def- test-linear-fallback () !actors
+  (let* ((p (spawn linear-reader (list (self))))
+         ((payload !i64-vec) (i64-vec-make 100 73)))
+    ;; The move path returns an empty vector; the copy path returns the full original payload.
+    (check "small-vector send returns the original data" (equal (send p payload) (i64-vec-make 100 73)))
+    (check "linear receiver finished" (eq (reply) 'linear-copied))))
+
+;; Exercise readiness, shard kicks, deadline conversion and slab reuse through public ACR APIs.
+(def xa-cli-main () -> i64 (!io !actors !dyn)
+  (test-timeout-and-close)
+  (test-write-and-fin)
+  (echo-waves 4)
+  (test-http)
+  (slab-waves 3)
+  (test-linear-fallback)
+  (print "PASS t61_acr_darwin_kqueue: timeout local-close backpressure FIN echo HTTP-keepalive slabs linear-fallback")
+  0)

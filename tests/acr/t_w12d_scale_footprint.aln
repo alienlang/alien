@@ -1,0 +1,491 @@
+;;; tests/acr/t_w12d_scale_footprint.aln -- Wave 12D template-delta parked images and native main's fan-in lane
+;;; A stack-detached recv parker stores only the TC and stack words that differ from a per-worker template of the
+;;; same image shape (rt_acr_dimg_store), and green senders push immediate words to native main through a lock-free
+;;; lane (rt_acr_mlane_push). The parent re-executes itself with ALIEN_ACR_TC_CACHE=0 (every clean recv park
+;;; detaches) and ALIEN_ACR_WAKE_STATS=1, plain, under --gc-size 65536 and at 4 workers, and checks:
+;;;   - values: two detach/re-attach rounds of receivers holding fixnums, symbols, t, nil, pairs, lists, closures,
+;;;     strings, vectors and floats (direct and minor-GC heap restores), with exact checksums after every wake;
+;;;   - kill: monitors and links across detached actors, exit-actor 'kill of a detached actor whose linked partner
+;;;     must die with it, and an exit-trapping partner that receives the exit instead, over repeated rounds;
+;;;   - lane: per-sender FIFO across lane words, immediate pairs and heap messages, selective receive and a timed
+;;;     receive on native main, and the locked-path fallback below a 65,536-message mailbox cap;
+;;;   - mbox-cap: under ALIEN_ACR_MAX_MBOX=65536, 62 unread words in main's private lane batch count toward the cap,
+;;;     so a sender of 65,535 more is rejected exactly at 65,536 unread messages (and main is never left asleep);
+;;;   - footprint: under ALIEN_ACR_OLD_POOL_CAP=0, 20,000 parked actors cost well under the old sparse-image layout,
+;;;     and a second spawn/park/wake/exit round adds no resident memory (no leaked blocks, nodes or templates).
+;;; Build: build/alien --acr --lib-dir lib --file tests/acr/t_w12d_scale_footprint.aln --bin <out>
+
+(import acr_supervisor :as sup)
+
+;; Fail immediately with a test-specific diagnostic.
+(def- fail ((msg str)) -> i64
+  (error (cat "FAIL t_w12d_scale_footprint: " msg)))
+
+;; Abort with a test-specific diagnostic unless ok is truthy.
+(def- check ((label str) ok)
+  (if ok t (error (cat "FAIL t_w12d_scale_footprint: " label))))
+
+;; Parse the first non-negative decimal integer in s[i..n), or -1 when absent.
+(def- first-int ((s str) (i i64) (n i64) (acc i64) (seen bool)) -> i64
+  (if (fx>= i n)
+    (if seen acc -1)
+    (let ((c (byte s i)))
+      (cond
+        ((and (fx>= c 48) (fx<= c 57)) (first-int s (fx+ i 1) n (fx+ (fx* acc 10) (fx- c 48)) t))
+        (seen acc)
+        (t (first-int s (fx+ i 1) n acc nil))))))
+
+;; Integer following marker in s (e.g. "VALUES="), or -1 when the marker is absent.
+(def- marker-int ((s str) (marker str)) -> i64
+  (let ((i (string-find s marker 0)))
+    (if (fx< i 0) -1 (first-int s (fx+ i (len marker)) (len s) 0 nil))))
+
+;; Resident set size of this process in KiB, from /proc/self/status VmRSS.
+(def- rss-kb () -> i64 !fs-ro
+  (let* ((s (read-file "/proc/self/status"))
+         (i (string-find s "VmRSS:" 0)))
+    (if (fx< i 0) 0 (first-int s (fx+ i 6) (len s) 0 nil))))
+
+;; True when path is an executable regular file.
+(def- exec-file-p ((path str)) -> bool !fs-ro
+  (let ((st (sys-stat path)))
+    (and (not (null st)) (fx= (fxand (nth 2 st) 61440) 32768) (not (fx= (fxand (nth 2 st) 73) 0)))))
+
+;; One NUL byte, the /proc/self/environ record separator.
+(def- nul-str () -> str
+  (sub (bytes-patch-u32 "...." 0 0) 0 1))
+
+;; Value of name in /proc/self/environ, or "".
+(def- env-of ((name str)) -> str !fs-ro
+  (if (null (sys-stat "/proc/self/environ"))
+    ""
+    (let* ((env (cat (nul-str) (read-file "/proc/self/environ")))
+           (k (string-find env (cat (nul-str) name "=") 0))
+           (s (fx+ k (fx+ (len name) 2)))
+           (e (if (fx< k 0) -1 (string-find env (nul-str) s))))
+      (cond ((fx< k 0) "") ((fx< e 0) (sub env s (len env))) (t (sub env s e))))))
+
+;; Locate qemu-aarch64 for an AArch64 child run without binfmt_misc ($QEMU_AARCH64, then the standard paths).
+(def- find-qemu () -> (? str) !fs-ro
+  (let ((q (env-of "QEMU_AARCH64")))
+    (cond
+      ((and (fx> (len q) 0) (fx= (byte q 0) 47) (exec-file-p q)) q)
+      ((exec-file-p "/usr/local/bin/qemu-aarch64") "/usr/local/bin/qemu-aarch64")
+      ((exec-file-p "/usr/bin/qemu-aarch64") "/usr/bin/qemu-aarch64")
+      (t nil))))
+
+;; Re-exec self with extra env bindings, runtime flags and a mode flag, through qemu-aarch64 when needed.
+(def- reexec-self ((env-kvs (list str)) (rt-flags (list str)) (mode str)) -> (list any) (!io !fs-ro !exec)
+  (let* ((exe (nth 0 (sys-argv)))
+         (pre (append (list "/usr/bin/timeout" "180" "/usr/bin/env") env-kvs))
+         (tail (append rt-flags (list "--" mode)))
+         (r0 (sys-exec (append pre (cons exe tail)) ""))
+         (q (if (or (fx= (nth 0 r0) 126) (fx= (nth 0 r0) 127)) (find-qemu) nil)))
+    (if (null q) r0 (sys-exec (append pre (cons q (cons exe tail))) ""))))
+
+;; Send msg to every pid of ps.
+(def- send-all (ps msg) !actors
+  (if (null ps) t (progn (send (car ps) msg) (send-all (cdr ps) msg))))
+
+;; Consume n messages equal to tag.
+(def- await-n ((tag sym) (n i64)) !actors
+  (if (fx<= n 0) t
+    (recv-match
+      (m :when (eq m tag) (await-n tag (fx- n 1)))
+      ((:after 30000) (fail (cat "timeout awaiting " (str tag)))))))
+
+;; ---------------------------------------------------------------------------
+;; values: detach/re-attach correctness across value kinds
+;; ---------------------------------------------------------------------------
+
+;; Checksum of every value a holder keeps live across its parks; any lost or moved field changes it.
+(def- holder-sum ((i i64) (pr any) (xs any) (f any) (s str) (v any) (x f64) (sy any) (tv any) (nv any)) -> i64
+  (fx+ (fx+ (fx+ (car pr) (cdr pr)) (fx+ (car xs) (nth 1 xs)))
+       (fx+ (fx+ (funcall f 3) (len s))
+            (fx+ (fx+ (vec-ref v 0) (vec-ref v 2))
+                 (fx+ (int x) (fx+ (if (eq sy 'blue) 5 0) (fx+ (if tv 7 0) (if (null nv) 11 0))))))))
+
+;; Expected holder-sum for id i.
+(def- holder-expect ((i i64)) -> i64
+  (fx+ (fx+ (fx+ i (fx* 2 i)) (fx+ i (fx+ i 1)))
+       (fx+ (fx+ (fx+ (fx+ 3 i) 9) (len (cat "h-" (str i))))
+            (fx+ (fx+ i (fx+ i 2)) (fx+ (fx* 2 i) 23)))))
+
+;; Even ids keep only immediates and pid boxes, odd ids a mixed heap; both park twice and report after each wake.
+(def- holder ((parent pid) (i i64)) !actors
+  (if (fx= (fxand i 1) 0)
+    (progn
+      (send parent 'ready)
+      (recv-match
+        ((cons 'go k)
+         (send parent (list 'v1 i (fx+ k (fx* 3 i))))
+         (recv-match
+           ((cons 'go2 k2) (send parent (list 'v2 i (fx+ k2 (fx* 3 i)))) 0)
+           ((:after 30000) (fail "holder go2"))))
+        ((:after 30000) (fail "holder go"))))
+    (let* ((pr (cons i (fx* 2 i)))
+           (xs (list i (fx+ i 1) 'x))
+           (f (lambda (y) (fx+ (fx+ y i) 9)))
+           (s (cat "h-" (str i)))
+           (v (vec i (fx+ i 1) (fx+ i 2)))
+           (x (f64* 2.0 (f64 i)))
+           (sy 'blue)
+           (tv t)
+           (nv nil))
+      (send parent 'ready)
+      (recv-match
+        ((cons 'go k)
+         (send parent (list 'v1 i (fx+ k (holder-sum i pr xs f s v x sy tv nv))))
+         (recv-match
+           ((cons 'go2 k2) (send parent (list 'v2 i (fx+ k2 (holder-sum i pr xs f s v x sy tv nv)))) 0)
+           ((:after 30000) (fail "holder go2"))))
+        ((:after 30000) (fail "holder go"))))))
+
+;; Spawn holders 1..n.
+(def- spawn-holders ((me pid) (i i64) (n i64) acc) !actors
+  (if (fx> i n) acc (spawn-holders me (fx+ i 1) n (cons (spawn holder (list me i)) acc))))
+
+;; Expected report of holder i released with k.
+(def- holder-want ((i i64) (k i64)) -> i64
+  (fx+ k (if (fx= (fxand i 1) 0) (fx* 3 i) (holder-expect i))))
+
+;; Collect n (tag i v) reports released with k, checking each value exactly; returns the id sum.
+(def- collect-holders ((tag sym) (n i64) (k i64) (acc i64)) -> i64 !actors
+  (if (fx<= n 0) acc
+    (recv-match
+      ((list t0 i v) :when (eq t0 tag)
+       (check (cat "holder " (str i) " " (str tag) " value " (str v)) (fx= v (holder-want i k)))
+       (collect-holders tag (fx- n 1) k (fx+ acc i)))
+      ((:after 30000) (fail (cat "timeout collecting " (str tag)))))))
+
+;; Child mode --values: two detach/re-attach rounds over 2,000 holders.
+(def- run-values () (!io !actors)
+  (let* ((me (self))
+         (n 2000)
+         (ps (spawn-holders me 1 n nil))
+         (_r (await-n 'ready n))
+         (_g (send-all ps (cons 'go 1000)))
+         (s1 (collect-holders 'v1 n 1000 0))
+         (_g2 (send-all ps (cons 'go2 7)))
+         (s2 (collect-holders 'v2 n 7 0)))
+    (check "values id sums" (and (fx= s1 (fx/ (fx* n (fx+ n 1)) 2)) (fx= s1 s2)))
+    (print (cat "VALUES=" (str (fx+ s1 s2))))
+    0))
+
+;; ---------------------------------------------------------------------------
+;; kill: links, monitors and force-kill of detached actors
+;; ---------------------------------------------------------------------------
+
+;; Parked victim: announces itself and waits for a message it never gets.
+(def- victim ((parent pid)) !actors
+  (send parent 'ready)
+  (recv-match ('never 0) ((:after 60000) 0)))
+
+;; Partner linked to victim v; with trap set it reports the exit signal it receives, else it dies with v.
+(def- partner ((parent pid) (v pid) (trap bool)) !actors
+  (if trap (sup/trap-exit t) nil)
+  (sup/link v)
+  (send parent 'ready)
+  (recv-match
+    ((list 'EXIT who _reason) (send parent (list 'trapped (equal who v))) 0)
+    ((:after 60000) 0)))
+
+;; Wait for the (down p reason) notice of p and return the reason ('timeout after 30 s).
+(def- down-reason ((p pid)) !actors
+  (recv-match
+    ((list 'down who reason) :when (equal who p) reason)
+    ((:after 30000) 'timeout)))
+
+;; One round: k victims, each with a plain linked partner and a trapping one, all parked (and detached) before
+;; the victims are killed. Returns the number of trapped exit notices.
+(def- kill-round ((me pid) (k i64) (acc i64)) (!io !actors)
+  (if (fx<= k 0) acc
+    (let* ((v (spawn victim (list me)))
+           (_rv (await-n 'ready 1))
+           (pa (spawn partner (list me v nil)))
+           (pb (spawn partner (list me v t)))
+           (_rp (await-n 'ready 2)))
+      (monitor v)
+      (monitor pa)
+      (monitor pb)
+      (sup/exit-actor v 'kill)
+      (check "killed detached victim exits with error" (eq (down-reason v) 'error))
+      (check "linked partner dies with the victim" (eq (down-reason pa) 'error))
+      (let ((tr (recv-match ((list 'trapped ok) ok) ((:after 30000) nil))))
+        (check "trapping partner receives the exit" tr)
+        (check "trapping partner exits normally" (eq (down-reason pb) 'normal))
+        (kill-round me (fx- k 1) (fx+ acc 1))))))
+
+;; Child mode --kill: three rounds of 60 victims; resident memory must not grow after the first round.
+(def- run-kill () (!io !fs-ro !actors)
+  (let* ((me (self))
+         (a (kill-round me 60 0))
+         (r1 (rss-kb))
+         (b (kill-round me 60 0))
+         (c (kill-round me 60 0))
+         (r3 (rss-kb)))
+    (check "kill rounds" (fx= (fx+ a (fx+ b c)) 180))
+    (check (cat "kill rounds RSS growth " (str (fx- r3 r1)) " KiB") (fx< (fx- r3 r1) 2048))
+    (print (cat "KILL=" (str (fx+ a (fx+ b c)))))
+    0))
+
+;; ---------------------------------------------------------------------------
+;; lane: native main fan-in ordering
+;; ---------------------------------------------------------------------------
+
+;; Message j of sender i: mostly lane fixnums, every 5th a heap string, every 7th an immediate pair.
+(def- lane-msg ((i i64) (j i64))
+  (cond
+    ((fx= (fxand j 7) 5) (cat "s" (str i) "/" (str j)))
+    ((fx= (fxand j 7) 6) (cons i j))
+    (t (fx+ (fx* i 100000) j))))
+
+;; Decode a lane-msg back to (i . j).
+(def- lane-decode (m)
+  (cond
+    ((stringp m)
+     (let ((sl (string-find m "/" 0)))
+       (cons (int (sub m 1 sl)) (int (sub m (fx+ sl 1) (len m))))))
+    ((pairp m) m)
+    (t (cons (fx/ m 100000) (fx- m (fx* (fx/ m 100000) 100000))))))
+
+;; Sender i: waits for 'go, sends m messages to parent in order, then (fin . i).
+(def- lane-sender ((parent pid) (i i64) (m i64)) !actors
+  (send parent 'ready)
+  (recv-match ('go t) ((:after 30000) (fail "lane go")))
+  (lane-send parent i 1 m)
+  (send parent (cons 'fin i)))
+
+;; Send messages j..m of sender i.
+(def- lane-send ((parent pid) (i i64) (j i64) (m i64)) !actors
+  (if (fx> j m) t (progn (send parent (lane-msg i j)) (lane-send parent i (fx+ j 1) m))))
+
+;; Spawn senders 1..k.
+(def- spawn-senders ((me pid) (i i64) (k i64) (m i64) acc) !actors
+  (if (fx> i k) acc (spawn-senders me (fx+ i 1) k m (cons (spawn lane-sender (list me i m)) acc))))
+
+;; Receive left messages, requiring each sender's sequence numbers to arrive strictly in order; fin notices are
+;; checked against the count seen so far. Returns (fins . last).
+(def- lane-drain ((left i64) last (m i64) (fins i64)) !actors
+  (if (fx<= left 0) (cons fins last)
+    (let ((x (recv-timeout 30000)))
+      (check "lane receive" (pairp x))
+      (let ((msg (cdr x)))
+        (if (and (pairp msg) (eq (car msg) 'fin))
+          (progn
+            (check (cat "fin of sender " (str (cdr msg)) " after all its messages")
+              (fx= (vec-ref last (cdr msg)) m))
+            (lane-drain (fx- left 1) last m (fx+ fins 1)))
+          (let ((d (lane-decode msg)))
+            (check (cat "per-sender FIFO for sender " (str (car d)))
+              (fx= (cdr d) (fx+ (vec-ref last (car d)) 1)))
+            (lane-drain (fx- left 1) (vec-set last (car d) (cdr d)) m fins)))))))
+
+;; Child mode --lane: 64 senders x 200 messages to native main; one fin is picked out of order first.
+(def- run-lane () (!io !actors)
+  (let* ((me (self))
+         (k 64)
+         (m 200)
+         (none (recv-timeout 20))
+         (ps (spawn-senders me 1 k m nil))
+         (_r (await-n 'ready k))
+         (_g (send-all ps 'go))
+         (first-fin (recv-match ((cons 'fin i) i) ((:after 30000) -1)))
+         (a (lane-drain (fx* k m) (vec-make (fx+ k 1) 0) m 0))
+         (b (lane-drain (fx- k 1) (cdr a) m 0)))
+    (check "timed receive on an empty mailbox" (null none))
+    (check "selective fin" (fx> first-fin 0))
+    (check "selective fin after its messages" (fx= (vec-ref (cdr b) first-fin) m))
+    (check "every message and fin" (fx= (fx+ (car a) (fx+ (car b) 1)) k))
+    (print (cat "LANE=" (str (fx* k m))))
+    0))
+
+;; ---------------------------------------------------------------------------
+;; mbox-cap: native main's private lane batch counts toward ALIEN_ACR_MAX_MBOX
+;; ---------------------------------------------------------------------------
+
+;; Per-process completion flag path under $TMPDIR (default /tmp), so native main can wait without receiving.
+(def- flag-path ((tag str)) -> str !fs-ro
+  (let ((d (env-of "TMPDIR"))
+        (st (read-file "/proc/self/stat")))
+    (cat (if (fx> (len d) 0) d "/tmp") "/t_w12d_" tag "." (str (first-int st 0 (len st) 0 nil)))))
+
+;; Remove path when it exists.
+(def- drop-file ((path str)) !fs
+  (if (null (sys-stat path)) t (sys-unlink path)))
+
+;; Poll every 10 ms (up to k times) until path holds a complete record (ending in END); returns it.
+(def- await-flag ((path str) (k i64)) -> str (!fs-ro !exec)
+  (let ((s (if (null (sys-stat path)) "" (read-file path))))
+    (cond
+      ((fx>= (string-find s "END" 0) 0) s)
+      ((fx<= k 0) (progn (fail (cat "timeout awaiting " path)) ""))
+      (t (progn (sys-exec (list "/bin/sleep" "0.01") "") (await-flag path (fx- k 1)))))))
+
+;; Send fixnums j..m to parent, then publish the flag file.
+(def- burst-sender ((parent pid) (flag str) (j i64) (m i64)) (!fs !actors)
+  (if (fx> j m)
+    (write-file flag "BURST END")
+    (progn (send parent j) (burst-sender parent flag (fx+ j 1) m))))
+
+;; True when sending v to dst succeeded (a full mailbox raises).
+(def- try-send-ok ((dst pid) v) -> bool (!actors !try)
+  (eq (at (xa-try (lambda () (send dst v))) 0) 'ok))
+
+;; Try sending base+j for j in j..m to parent, counting accepted sends and those accepted after a rejection.
+(def- cap-send ((parent pid) (base i64) (j i64) (m i64) (acc i64) (late i64) (rejected bool)) -> (list i64)
+  (!actors !try)
+  (cond
+    ((fx> j m) (list acc late))
+    ((try-send-ok parent (fx+ base j)) (cap-send parent base (fx+ j 1) m (fx+ acc 1) (if rejected (fx+ late 1) late) rejected))
+    (t (cap-send parent base (fx+ j 1) m acc late t))))
+
+;; Sender of m messages base+1.. that records its accepted counts in the flag file.
+(def- cap-sender ((parent pid) (flag str) (base i64) (m i64)) (!fs !actors !try)
+  (let ((r (cap-send parent base 1 m 0 0 nil)))
+    (write-file flag (cat "ACC=" (str (nth 0 r)) " LATE=" (str (nth 1 r)) " END"))))
+
+;; Receive exactly the fixnums j..m in order.
+(def- expect-seq ((j i64) (m i64)) !actors
+  (if (fx> j m) t
+    (let ((x (recv-timeout 30000)))
+      (check (cat "mbox-cap message " (str j) " got " (format-sexp x)) (and (pairp x) (equal (cdr x) j)))
+      (expect-seq (fx+ j 1) m))))
+
+;; Child mode --mbox-cap: 63 lane words, one popped (62 left in main's private lane batch), then 65,535 more sends
+;; must stop exactly at ALIEN_ACR_MAX_MBOX=65536 unread messages.
+(def- run-mbox-cap () (!io !fs-ro !fs !exec !actors !try)
+  (let* ((me (self))
+         (f1 (flag-path "burst"))
+         (f2 (flag-path "cap"))
+         (_d (progn (drop-file f1) (drop-file f2)))
+         (_s1 (spawn burst-sender (list me f1 1 63)))
+         (_w1 (await-flag f1 12000))
+         (x1 (recv-timeout 30000))
+         (_s2 (spawn cap-sender (list me f2 1000 65535)))
+         (rec (await-flag f2 12000))
+         (acc (marker-int rec "ACC="))
+         (late (marker-int rec "LATE=")))
+    (drop-file f1)
+    (drop-file f2)
+    (check (cat "mbox-cap first word " (format-sexp x1)) (and (pairp x1) (equal (cdr x1) 1)))
+    (check (cat "mbox-cap accepted " (str acc) " (want 65474) late " (str late)) (and (fx= acc 65474) (fx= late 0)))
+    (expect-seq 2 63)
+    (expect-seq 1001 (fx+ 1000 acc))
+    (check "mbox-cap nothing beyond the cap" (null (recv-timeout 200)))
+    (print (cat "MBOXCAP=" (str (fx+ 62 acc))))
+    0))
+
+;; ---------------------------------------------------------------------------
+;; footprint: parked memory per actor and leak check
+;; ---------------------------------------------------------------------------
+
+;; Barrier child: one parent pid box plus its id, parked until 'go.
+(def- fp-child ((parent pid) (id i64)) !actors
+  (send parent 0)
+  (recv-match ('go (send parent id) t) ((:after 30000) (fail "fp go"))))
+
+;; Spawn n barrier children.
+(def- fp-spawn ((me pid) (i i64) (n i64) acc) !actors
+  (if (fx> i n) acc (fp-spawn me (fx+ i 1) n (cons (spawn fp-child (list me i)) acc))))
+
+;; Receive n fixnum messages and sum them.
+(def- fp-sum ((n i64) (acc i64)) !actors
+  (if (fx<= n 0) acc
+    (recv-match
+      (v :when (numberp v) (fp-sum (fx- n 1) (fx+ acc v)))
+      ((:after 30000) (fail "fp sum timeout")))))
+
+;; One footprint round run by a coordinator actor (so its pid list and replies die with it, not in native main's
+;; heap): reports the parked bytes per actor to parent and exits.
+(def- fp-coordinator ((parent pid) (n i64)) (!fs-ro !actors)
+  (let* ((me (self))
+         (r0 (rss-kb))
+         (ps (fp-spawn me 1 n nil))
+         (_ready (fp-sum n 0))
+         (r1 (rss-kb))
+         (_go (send-all ps 'go))
+         (total (fp-sum n 0)))
+    (check "footprint checksum" (fx= total (fx/ (fx* n (fx+ n 1)) 2)))
+    (send parent (list 'fp (fx/ (fx* (fx- r1 r0) 1024) n)))))
+
+;; Run one coordinated round and wait until the coordinator is reaped; returns its per-actor bytes.
+(def- fp-round ((me pid) (n i64)) (!fs-ro !actors)
+  (let ((c (spawn fp-coordinator (list me n))))
+    (monitor c)
+    (let ((per (recv-match ((list 'fp v) v) ((:after 60000) (fail "footprint round timeout")))))
+      (check "coordinator exits normally" (eq (down-reason c) 'normal))
+      per)))
+
+;; Run rounds k..1 of n actors, returning the per-actor bytes of the first round run and the RSS after each round
+;; (newest first).
+(def- fp-rounds ((me pid) (n i64) (k i64) (first i64) (rss (list i64))) (!fs-ro !actors)
+  (if (fx<= k 0) (cons first rss)
+    (let ((per (fp-round me n)))
+      (fp-rounds me n (fx- k 1) (if (fx< first 0) per first) (cons (rss-kb) rss)))))
+
+;; Child mode --footprint: 20,000 parked actors stay well under the 1,472-byte sparse layout (a 256-byte descriptor
+;; plus a 1,216-byte block); over eight rounds the block classes settle, after which a round reuses every block,
+;; node and template of the last, so the final three rounds add almost no resident memory.
+(def- run-footprint () (!io !fs-ro !actors)
+  (let* ((me (self))
+         (r (fp-rounds me 20000 8 -1 nil))
+         (p1 (car r))
+         (grow (fx- (nth 0 (cdr r)) (nth 3 (cdr r)))))
+    (check (cat "parked bytes per actor " (str p1)) (fx< p1 1100))
+    (check (cat "RSS growth over the last three rounds " (str grow) " KiB") (fx< grow 2048))
+    (print (cat "FOOTPRINT=" (str p1) " growth=" (str grow)))
+    0))
+
+;; ---------------------------------------------------------------------------
+;; Parent
+;; ---------------------------------------------------------------------------
+
+;; Fail unless every named counter has its first-event line in err, and none of the absent ones does.
+(def- require-stats ((err str) (names (list str)) (absent (list str)) (label str))
+  (cond
+    ((not (null names))
+     (check (cat label ": counter " (car names) " stayed 0 (" err ")")
+       (fx>= (string-find err (cat "ACR-WAKE-STAT " (car names)) 0) 0))
+     (require-stats err (cdr names) absent label))
+    ((not (null absent))
+     (check (cat label ": counter " (car absent) " counted") (fx< (string-find err (cat "ACR-WAKE-STAT " (car absent)) 0) 0))
+     (require-stats err nil (cdr absent) label))
+    (t t)))
+
+;; Run one child mode with every recv park detaching; checks rc, marker and counters, returns the marker value.
+(def- child ((env (list str)) (flags (list str)) (mode str) (marker str) (names (list str)) (absent (list str)))
+  (!io !fs-ro !exec)
+  (let* ((r (reexec-self (append (list "ALIEN_ACR_TC_CACHE=0" "ALIEN_ACR_WAKE_STATS=1") env) flags mode))
+         (v (marker-int (nth 1 r) marker))
+         (label (cat mode " " (string-join env " ") " " (string-join flags " "))))
+    (check (cat label " rc=" (str (nth 0 r)) " out=" (nth 1 r) " err=" (nth 2 r)) (and (fx= (nth 0 r) 0) (fx>= v 0)))
+    (require-stats (nth 2 r) names absent label)
+    v))
+
+;; Run every child mode (or one of them) and print the canonical PASS line.
+(def xa-cli-main () -> i64 (!io !fs-ro !fs !exec !actors !try)
+  (let ((args (cli-args))
+        (delta (list "delta_img" "delta_wake")))
+    (cond
+      ((and (pairp args) (equal (car args) "--values")) (run-values))
+      ((and (pairp args) (equal (car args) "--kill")) (run-kill))
+      ((and (pairp args) (equal (car args) "--lane")) (run-lane))
+      ((and (pairp args) (equal (car args) "--mbox-cap")) (run-mbox-cap))
+      ((and (pairp args) (equal (car args) "--footprint")) (run-footprint))
+      (t
+       (let* ((v1 (child nil nil "--values" "VALUES=" (cons "direct_ok" (cons "fallback_gc" delta)) nil))
+              (v2 (child nil (list "--gc-size" "65536") "--values" "VALUES=" delta nil))
+              (v3 (child (list "ALIEN_ACR_WORKERS=4") nil "--values" "VALUES=" delta nil))
+              (k (child nil nil "--kill" "KILL=" delta nil))
+              (l1 (child nil nil "--lane" "LANE=" (list "lane_push") nil))
+              (l2 (child (list "ALIEN_ACR_MAX_MBOX=60000") nil "--lane" "LANE=" nil (list "lane_push")))
+              (mc (child (list "ALIEN_ACR_WORKERS=4" "ALIEN_ACR_MAX_MBOX=65536") nil "--mbox-cap" "MBOXCAP="
+                         (list "lane_push") nil))
+              (f (child (list "ALIEN_ACR_OLD_POOL_CAP=0") nil "--footprint" "FOOTPRINT=" delta nil)))
+         (check "values checksums agree" (and (fx= v1 v2) (fx= v1 v3)))
+         (check "lane counts agree" (fx= l1 l2))
+         (check "mailbox cap exact with a private lane batch" (fx= mc 65536))
+         (print (cat "PASS t_w12d_scale_footprint values=" (str v1) " kill=" (str k) " lane=" (str l1)
+                     " mbox_cap=" (str mc) " parked_bytes=" (str f)))
+         0)))))

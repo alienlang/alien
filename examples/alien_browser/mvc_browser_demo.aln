@@ -1,0 +1,158 @@
+;;; examples/alien_browser/mvc_browser_demo.aln -- Live AlienMVC + AlienWeb Dual-Serve + AlienBrowser V3 E2E
+;;; Boots a loopback HTTP server serving an AlienMVC-backed interactive AML/HTML dual-serve app with:
+;;;   - ETag + Cache-Control: max-age=60 + Vary: Accept + Set-Cookie (first-party partitioned!)
+;;;   - SSE /events stream (CAP_NET_SSE gated)
+;;;   - Live AlienBrowser V3 client using net_live/net-live-fetch-cached (verifying 0-RTT cache hit,
+;;;     cross-origin cache isolation, 1st-party cookie acceptance vs 3rd-party cookie block,
+;;;     live interactive AMLV1 click + dirty-tile repaint, and SSE event parsing!)
+;;; Build & run:
+;;;   build/alien --acr --lib-dir lib -O2 --file examples/alien_browser/mvc_browser_demo.aln --bin /tmp/ab_mvc && /tmp/ab_mvc --call main
+
+(import result :as res)
+(import acr_http :as http)
+(import web.types :as wt)
+(import web.html :as html)
+(import web.aml :as waml)
+(import browser.verify_sec :as vs)
+(import browser.limits :as lim)
+(import browser.sec_url :as u)
+(import browser.aml_ast :as ast)
+(import browser.aml_bin :as ab)
+(import browser.aml_vm :as vm)
+(import browser.sec_validate :as sv)
+(import browser.net_cache :as nc)
+(import browser.net_live :as nl)
+
+;; Build interactive AlienMVC-rendered AML dashboard page (zero ambient authority, Tier-1 AMLV1 button).
+(def- mvc-aml-page () -> str
+  (cat "(aml 1 (head (title \"AlienMVC Tasks\") (caps none) (theme "
+       "(style root (bg #0e1116) (fg #e6edf3) (pad 16px) (gap 8px)) "
+       "(style btn (bg #238636) (fg #ffffff) (pad 8px) (radius 6px)))) "
+       "(state (tasks i64 3)) "
+       "(update (on (AddTask) (set tasks (+ tasks 1)))) "
+       "(view (page :style root (h1 \"AlienMVC + AlienBrowser V3\") "
+       "(p (bind-text (cat \"Open tasks: \" (int->str tasks)))) "
+       "(btn :style btn :on-tap (AddTask) \"+ Add Task\"))))"))
+
+;; Build matching AlienMVC SafeHtml fallback for legacy browsers.
+(def- mvc-html-page () -> html/SafeHtml
+  (let* ((b0 (html/html-builder-new))
+         (b1 (html/html-sb-leaf b0 (quote h1) "AlienMVC Tasks"))
+         (b2 (html/html-sb-leaf b1 (quote p) "Open tasks: 3")))
+    (html/html-sb-finish b2)))
+
+;; Extract raw body string from web.types RespBody ADT.
+(def- respbody-str ((b wt/RespBody)) -> str
+  (match b
+    ((wt/RespBytes s) s)
+    ((wt/RespHtml sh) (html/safehtml-bytes sh))
+    (_ "")))
+
+;; Convert WebResp header pair list into map.
+(def- web-hdrs-map ((hs (list (pair str str))) (acc (map str str))) -> (map str str)
+  (if (null hs) acc (web-hdrs-map (cdr hs) (put acc (bytes-ascii-downcase (car (car hs))) (cdr (car hs))))))
+
+(def main () -> i64 (!io !fs-ro !actors !try !dyn)
+  (let* ((lims (lim/browser-default-limits))
+         (dev-pol (u/url-dev-policy))
+         (dev-apol (sv/audit-dev-policy))
+         (orig-seal (u/make-origin (vs/SCHEME-HTTP) "http" "127.0.0.1" 80 nil))
+         (other-orig (u/make-origin (vs/SCHEME-HTTPS) "https" "evil.example" 443 nil))
+         (safe-aml (match (waml/safe-aml-seal (mvc-aml-page) orig-seal dev-apol)
+                     ((res/Ok sa) sa)
+                     ((res/Err e) (error (cat "safe-aml-seal failed: " e)))))
+         (safe-html (mvc-html-page))
+         (mvc-handler
+           (lambda (req)
+             (let* ((path (get req (quote :path)))
+                    (rh (get req (quote :headers)))
+                    (acc
+                      (cond
+                        ((and (mapp rh) (has rh "accept")) (get rh "accept"))
+                        ((and (mapp rh) (has rh "Accept")) (get rh "Accept"))
+                        (t "text/html"))))
+               (cond
+                 ((equal path "/events")
+                  (http/acr-http-response 200
+                    (map "Content-Type" "text/event-stream" "Cache-Control" "no-store")
+                    "id: 1\nevent: task_added\ndata: task#4\n\n"))
+                 ((equal path "/tasks")
+                  (let* ((wreq (wt/make-webreq (wt/ProtoH1) "GET" "/tasks" "" "127.0.0.1"
+                                 (list (cons "accept" acc)) (vec) (wt/ReqEmpty) "127.0.0.1" "" 0 "req-mvc"))
+                         (wresp (waml/web-negotiate-aml wreq 200 nil safe-aml safe-html))
+                         (wh (web-hdrs-map (wt/webresp-headers wresp) (map)))
+                         (ct (get-or wh "content-type" "text/html; charset=utf-8"))
+                         (vary (get-or wh "vary" "Accept")))
+                    (http/acr-http-response (wt/webresp-status wresp)
+                      (map "Content-Type" ct "Vary" vary
+                           "ETag" "\"mvc-v3-1\""
+                           "Cache-Control" "max-age=60"
+                           "Set-Cookie" "mvc_sid=ok123; HttpOnly; Path=/; SameSite=Strict")
+                      (respbody-str (wt/webresp-body wresp)))))
+                 (t (http/acr-http-response 404 (map "Content-Type" "text/plain") "not found"))))))
+         (srv (http/acr-http-listen 0 mvc-handler))
+         (_ (if (null srv) (error "FAIL: could not start AlienMVC loopback server") 0))
+         (port (http/acr-http-port srv))
+         (top-orig (u/make-origin (vs/SCHEME-HTTP) "http" "127.0.0.1" port nil))
+         (url (cat "http://127.0.0.1:" (str port) "/tasks"))
+         (sse-url (cat "http://127.0.0.1:" (str port) "/events"))
+         (c0 (nc/http-cache-new 64 1048576))
+         (j0 (nc/cookie-jar-new))
+         ;; 1. Live dual-serve fetch -> receives canonical .amlb, caches it, stores 1P cookie!
+         (f1 (match (nl/net-live-fetch-cached url top-orig c0 j0 1000 dev-pol lims 5000)
+               ((res/Err e) (progn (http/acr-http-stop srv) (error e)))
+               ((res/Ok o) o)))
+         (r1 (nl/cachedfetchoutcome-resp f1))
+         (c1 (nl/cachedfetchoutcome-cache f1))
+         (j1 (nl/cachedfetchoutcome-jar f1))
+         ;; 2. Second fetch on SAME origin -> 0-RTT cache hit (from-cache=t)!
+         (f2 (match (nl/net-live-fetch-cached url top-orig c1 j1 2000 dev-pol lims 5000)
+               ((res/Err e) (progn (http/acr-http-stop srv) (error e)))
+               ((res/Ok o) o)))
+         ;; 3. Exact Accept probe: SAME origin hits cache, CROSS origin misses, and 3P cookie is unconditionally denied!
+         (acc-live (nl/net-live-accept-header))
+         (same-hit (not (null (nc/http-cache-lookup c1 top-orig url acc-live 2000))))
+         (xmiss (null (nc/http-cache-lookup c1 other-orig url acc-live 2000)))
+         (su-evil (match (u/sec-url-parse "https://evil.example/trk" dev-pol) ((res/Ok x) x) ((res/Err e) (error e))))
+         (ck-3p-deny (match (nc/cookie-jar-set-header j1 top-orig su-evil "trk=1; Secure; Path=/")
+                       ((res/Err _) t) ((res/Ok _) nil)))
+         ;; 4. Live SSE fetch gated by CAP_NET_SSE + CAP_NET_SAME_ORIGIN (denied without cap, allowed with cap!)
+         (sse-deny (match (nl/net-live-fetch-sse sse-url 0 top-orig nil dev-pol lims 5000)
+                     ((res/Err _) t) ((res/Ok _) nil)))
+         (sse-evs (match (nl/net-live-fetch-sse sse-url (fxor (lim/CAP-NET-SAME-ORIGIN) (nc/CAP-NET-SSE))
+                           top-orig nil dev-pol lims 5000)
+                    ((res/Err e) (progn (http/acr-http-stop srv) (error e)))
+                    ((res/Ok xs) xs)))
+         ;; 5. Decode live .amlb, security-audit, and run transactional AMLV1 AddTask handler (tasks: 3 -> 4)!
+         (doc (match (ab/aml-decode-bin-opts (nl/livefetchresp-body r1) lims)
+                ((res/Err e) (progn (http/acr-http-stop srv) (error e)))
+                ((res/Ok d) d)))
+         (actn (ast/amldoc-actn doc))
+         (st1 (if (null actn)
+                (progn (http/acr-http-stop srv) (error "FAIL: missing ACTN in live .amlb"))
+                (match (vm/aml-vm-run-handler actn (vm/aml-vm-init-state actn) 0 (vm/VI64 0) nil lims)
+                  ((res/Err e) (progn (http/acr-http-stop srv) (error e)))
+                  ((res/Ok ro) (vm/vmrunok-state ro)))))
+         (new-tasks (match (at (vm/vmstate-fields st1) 0) ((vm/VI64 v) v) (_ -1)))
+         (_ (http/acr-http-stop srv)))
+    (if (not (and (= (nl/livefetchresp-status r1) 200)
+                  (equal (nl/livefetchresp-content-type r1) "application/vnd.alien.aml+bin")
+                  (not (nl/cachedfetchoutcome-from-cache f1))
+                  (nl/cachedfetchoutcome-from-cache f2)
+                  same-hit
+                  xmiss
+                  ck-3p-deny
+                  (= (nc/cookiejar-count j1) 1)
+                  sse-deny
+                  (= (len sse-evs) 1)
+                  (equal (nc/sseevent-event (car sse-evs)) "task_added")
+                  (= new-tasks 4)))
+      (error "FAIL: AlienMVC + AlienBrowser V3 E2E invariant failed")
+      (print (cat "[PASS] AlienMVC + AlienWeb Dual-Serve + AlienBrowser V3 E2E:\n"
+                  "  1st fetch: HTTP 200 .amlb (" (str (len (nl/livefetchresp-body r1))) " B, 1P cookies="
+                  (str (nc/cookiejar-count j1)) ")\n"
+                  "  2nd fetch: 0-RTT origin-partitioned cache HIT (cross-origin probe MISS)\n"
+                  "  Live SSE : CAP_NET_SSE denied without cap, allowed with cap (event="
+                  (nc/sseevent-event (car sse-evs)) ", data=" (nc/sseevent-data (car sse-evs)) ")\n"
+                  "  AMLV1 Act: live .amlb AddTask handler executed (tasks: 3 -> " (str new-tasks) ")\n")))
+    0))

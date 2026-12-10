@@ -1,0 +1,156 @@
+;;; Standalone ALNR benchmark binary for persistent TCP and one-shot TLS RPC.
+;;; Servers advertise ephemeral loopback ports. Clients synchronize on stdin before timing
+;;; and report raw ns samples only after the timed interval.
+(import acr_net :as net)
+(import acr_tls :as tls)
+(import crypto :as crypto)
+(import db.acr_mtls :as mtls)
+(import db.acr_alnr_srv :as rpc)
+(import db.storage :as disk)
+(import db.store :as st)
+(import db.types :as dbt)
+(import result :as res)
+
+;; Propagate the embedded storage diagnostic to the benchmark harness.
+(def- (db-ok a) ((r (res/Result a dbt/DbErr))) -> a
+  (match r ((res/Ok a) a) ((res/Err e) (error (dbt/db-err-msg e)))))
+
+;; Use integer columns corresponding exactly to the companion PostgreSQL tables.
+(def- col ((name str)) -> dbt/ColDef (dbt/make-coldef name 'i64 nil ""))
+
+;; Table ids and column order agree with TRANSFER on the wire.
+(def- schema ((id i64) (name str)) -> dbt/TableSchema
+  (dbt/make-tableschema id name 1 "id"
+    (if (fx= id 4) (list (col "id") (col "aid") (col "bid") (col "tid") (col "delta"))
+      (list (col "id") (col "balance"))) nil 'full))
+
+;; Populate a private snapshot with exactly N rows, each starting at zero.
+(def- rows ((snap st/DbSnap) (tid i64) (i i64) (n i64)) -> st/DbSnap
+  (if (fx> i n) snap
+    (rows (db-ok (st/db-snap-put-direct snap tid (dbt/make-dbrow i (vec (dbt/DbInt i) (dbt/DbInt 0))) 0) ) tid (fx+ i 1) n)))
+
+;; Publish the untimed seed snapshot as a durable checkpoint, not as measured transactions.
+(def- seed ((dir str)) -> i64 (!fs !fs-ro !try)
+  (let* ((d (db-ok (disk/disk-db-create dir "ALNR-bench-seed1" (disk/DurableTier2Sync) 0 0)))
+         (s0 (disk/diskdb-snap d))
+         (s1 (db-ok (st/db-create-table s0 (schema 1 "accounts"))))
+         (s2 (db-ok (st/db-create-table s1 (schema 2 "branches"))))
+         (s3 (db-ok (st/db-create-table s2 (schema 3 "tellers"))))
+         (s4 (db-ok (st/db-create-table s3 (schema 4 "history"))))
+         (snap (rows (rows (rows s4 1 1 100000) 2 1 10) 3 1 100))
+         (eng (st/make-dbengine snap nil 0 (map) 1 nil 0))
+         (staged (disk/make-diskdb dir (disk/diskdb-mode d) (disk/diskdb-epoch d) (disk/diskdb-wal-bytes d) 0 eng
+                   (disk/diskdb-crc-tbl d) (disk/diskdb-wal-fd d) (disk/diskdb-lock-fd d) (disk/diskdb-wal-scratch d) 0 ""))
+         (saved (db-ok (disk/disk-db-checkpoint staged)))
+         (_ (disk/disk-db-close saved))) (if (disk/diskdb-fenced-p saved) 1 0)))
+
+;; Advertise readiness and gracefully flush on the harness's stdin signal.
+(def- serve ((dir str)) -> i64 (!fs !fs-ro !try !io !actors)
+  (match (rpc/alnr-srv-start dir nil 0 0)
+    ((res/Err e) (error e))
+    ((res/Ok srv)
+     (let* ((_ (print (rpc/alnrserver-port srv))) (_ (read-line))) (if (rpc/alnr-srv-stop srv) 0 1)))))
+
+;; Mirror the pgbench arithmetic for every transport and pipeline width.
+(def- transfer-body ((worker i64) (n i64) (i i64)) -> str
+  (let ((x (fx+ (fx* worker 1009) (fx* i 7919))))
+    (rpc/alnr-transfer-body (fx+ 1 (fxmod x 100000)) (fx+ 1 (fxmod x 10))
+      (fx+ 1 (fxmod x 100)) (if (fx= (fxmod i 2) 0) -1 1) (fx+ (fx* worker n) i))))
+
+;; Build transfer entries in order; their fixed-size fields let the verifier check each status.
+(def- pipe-entries ((worker i64) (n i64) (i i64) (left i64) (acc (list str))) -> (list str)
+  (if (fx= left 0) (reverse acc)
+    (pipe-entries worker n (fx+ i 1) (fx- left 1)
+      (cons (cat (bytes-byte 7) (bytes-u32 40) (transfer-body worker n i)) acc))))
+
+;; Insist on one successful typed result per submitted transfer.
+(def- pipe-ok ((b str) (i i64) (left i64)) -> bool
+  (or (fx= left 0) (and (fx= (byte b i) 7) (fx= (bytes-u32-at b (fx+ i 1)) 1)
+    (fx= (byte b (fx+ i 5)) 0) (pipe-ok b (fx+ i 6) (fx- left 1)))))
+
+;; Depth zero is the head-to-head opcode 7 path, never opcode 12 even for a single transaction.
+(def- exchange ((fd i64) (worker i64) (n i64) (i i64) (depth i64) (count i64)) -> bool !io
+  (if (fx= depth 0)
+    (equal (rpc/alnr-client-call fd 7 i (transfer-body worker n i)) (bytes-byte 0))
+    (let* ((b (bytes-concat (cons (bytes-u32 count) (pipe-entries worker n i count nil))))
+           (r (rpc/alnr-client-call fd 12 i b)))
+      (and (not (null r)) (fx= (len r) (fx+ 5 (fx* 6 count))) (fx= (byte r 0) 0)
+        (fx= (bytes-u32-at r 1) count) (pipe-ok r 5 count)))))
+
+;; Capture one raw RTT per exchange in memory; reporting is outside the timed interval.
+(def- drive ((fd i64) (worker i64) (n i64) (i i64) (depth i64) (acc (list i64))) -> (list i64) !io
+  (if (fx> i n) acc
+    (let* ((left (fx+ (fx- n i) 1)) (count (cond ((fx= depth 0) 1) ((fx< left depth) left) (t depth)))
+           (begin (net/acr-monotonic-ns)) (ok (exchange fd worker n i depth count)) (end (net/acr-monotonic-ns)))
+      (if ok (drive fd worker n (fx+ i count) depth (cons (fx- end begin) acc)) (error "ALNR transfer failed")))))
+
+;; Stream one sample per line after the run has ended.
+(def- report ((samples (list i64))) -> i64 !io
+  (if (null samples) 0 (let ((_ (print (car samples)))) (report (cdr samples)))))
+
+;; One persistent loopback connection, primed before synchronization with other clients.
+(def- client ((port i64) (id i64) (n i64) (depth i64)) -> i64 (!io !try)
+  (let ((fd (net/acr-tcp-connect-opt "127.0.0.1" port 5000)))
+    (if (null fd) (error "ALNR benchmark connect failed")
+      (let* ((result (xa-try (lambda ()
+                       (let* ((ping (rpc/alnr-client-call fd 1 0 ""))
+                              (_ (if (equal ping (bytes-byte 0)) (print "ready") (error "ALNR benchmark PING failed")))
+                              (_ (read-line)) (begin (net/acr-monotonic-ns)) (samples (drive fd id n 1 depth nil))
+                              (end (net/acr-monotonic-ns)) (_ (print (cat (str begin) " " (str end)))))
+                         (report samples)))))
+             (_ (net/acr-tcp-close fd)))
+        (if (and (vecp result) (eq (at result 0) 'ok)) 0 (error (str result)))))))
+
+;; Serve one authenticated connection per transaction; neither session reuse nor handshake exclusion applies.
+(def- tls-loop ((fd i64) (cert (pair str str)) (keys (map str str)) (srv rpc/AlnrServer) (n i64))
+    -> bool (!io !actors !try !fs-ro)
+  (or (fx= n 0)
+    (and (mtls/mtls-serve-once fd (car cert) (cdr cert) keys 15000
+           (lambda ((_peer str) (payload str)) -> str (rpc/alnr-srv-dispatch srv payload)))
+      (tls-loop fd cert keys srv (fx- n 1)))))
+
+;; Keep an ordinary admin socket for common untimed row and durability verification.
+(def- serve-tls ((dir str) (n i64)) -> i64 (!io !actors !fs !fs-ro !try)
+  (let* ((cert (tls/acr-tls-self-signed-cert)) (pin (tls/acr-tls-cert-pubkey (car cert)))
+         (key (sys-random-bytes 32)) (lp (net/acr-tcp-listen-opt 0)))
+    (if (or (null pin) (null lp) (not (fx= (len key) 32))) (error "TLS benchmark setup failed")
+      (match (rpc/alnr-srv-start dir nil 0 0)
+        ((res/Err e) (let ((_ (net/acr-tcp-close (car lp)))) (error e)))
+        ((res/Ok srv)
+         (let* ((_ (print (cat (str (rpc/alnrserver-port srv)) " " (str (cdr lp)) " "
+                             (crypto/hex-encode pin) " " (crypto/hex-encode key))))
+                (ok (tls-loop (car lp) cert (put (map) "bench" key) srv n))
+                (_ (net/acr-tcp-close (car lp))) (_ (read-line)) (stopped (rpc/alnr-srv-stop srv)))
+           (if (and ok stopped) 0 1)))))))
+
+;; Time each complete authenticated TLS exchange, including fresh TCP and TLS handshakes.
+(def- drive-tls ((port i64) (pin str) (key str) (n i64) (i i64) (acc (list i64))) -> (list i64) (!io !fs-ro)
+  (if (fx> i n) acc
+    (let* ((begin (net/acr-monotonic-ns))
+           (r (mtls/mtls-call "127.0.0.1" port pin "bench" key (rpc/alnr-frame 7 i (transfer-body 0 n i)) 15000))
+           (end (net/acr-monotonic-ns)))
+      (if (equal r (res/Ok (rpc/alnr-frame 7 i (bytes-byte 0))))
+        (drive-tls port pin key n (fx+ i 1) (cons (fx- end begin) acc)) (error "TLS ALNR transfer failed")))))
+
+;; Read credentials over private stdin before opening the first timed connection.
+(def- credential () -> str !io
+  (match (crypto/hex-decode (read-line)) ((res/Ok b) b) ((res/Err e) (error e))))
+
+;; Match the raw timing format used by persistent TCP clients.
+(def- client-tls ((port i64) (n i64)) -> i64 (!io !fs-ro)
+  (let* ((pin (credential)) (key (credential)) (begin (net/acr-monotonic-ns))
+         (samples (drive-tls port pin key n 1 nil)) (end (net/acr-monotonic-ns))
+         (_ (print (cat (str begin) " " (str end)))))
+    (report samples)))
+
+;; Mode-specific argv keeps the measured server and client independent processes.
+(def xa-cli-main () -> i64 (!io !fs !fs-ro !try !actors)
+  (let* ((args (cdr (sys-argv))) (mode (nth 0 args)))
+    (cond
+      ((and (equal mode "seed") (fx= (len args) 2)) (seed (nth 1 args)))
+      ((and (equal mode "serve") (fx= (len args) 2)) (serve (nth 1 args)))
+      ((and (equal mode "client") (fx= (len args) 5))
+       (client (int (nth 1 args)) (int (nth 2 args)) (int (nth 3 args)) (int (nth 4 args))))
+      ((and (equal mode "serve-tls") (fx= (len args) 3)) (serve-tls (nth 1 args) (int (nth 2 args))))
+      ((and (equal mode "client-tls") (fx= (len args) 3)) (client-tls (int (nth 1 args)) (int (nth 2 args))))
+      (t (error "usage: seed|serve DIR | client PORT ID TXNS DEPTH | serve-tls DIR TXNS | client-tls PORT TXNS")))))

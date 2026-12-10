@@ -1,0 +1,8 @@
+;; regress: modes=o1,o2,gc64k,eval
+;; Wave-T18 Pillar A: An arm with two record patterns whose second structural test fails runs neither default.
+(def tick () -> i64 !io (write-stdout "D") 1)
+(def f (v) !io
+  (match v
+    ((cons (record (:a :opt a (tick)) &open) (cons (record (:b b) &open) _)) (list a b))
+    (_ 'no)))
+(def main () !io (list (f (list (map) (map ':c 1))) (f (list (map) (map ':b 2)))))

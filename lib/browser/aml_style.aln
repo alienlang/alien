@@ -1,0 +1,349 @@
+;;; lib/browser/aml_style.aln -- Lexical token resolution, color/unit parsing, and cycle-checked
+;;; single-inheritance ComputedStyle flattening for Alien Markup Language (.aml).
+;;; 100% pure (--caps none --strict-types), zero !dyn. Specification: docs/ALIEN-BROWSER-DESIGN.md §3.2.
+
+(module browser.aml_style
+  (export StyleEnv make-styleenv styleenv-p styleenv-tokens styleenv-styles
+          empty-style-env parse-color-rgba parse-px-q4 parse-byte-quota
+          parse-theme-form apply-style-kv-pair style-with-w style-with-h
+          style-with-min-w style-with-max-w style-with-pad-all style-with-margin-all style-with-margin-lr
+          style-with-bg style-with-fg style-with-border style-with-gap
+          style-with-radius style-with-font-size style-with-opacity
+          style-with-align style-with-justify style-with-text-flags style-with-grid-cols)
+
+  (import result :as res)
+  (import browser.verify_sec :as vs)
+  (import browser.limits :as lim)
+  (import browser.aml_ast :as ast)
+  (import browser.aml_sexp :as sx)
+
+  ;; Flattened lexical theme environment (tokens -> SxVal, named styles -> ComputedStyle).
+  (struct StyleEnv
+    (tokens (map str sx/SxVal))
+    (styles (map str ast/ComputedStyle)))
+
+  ;; Empty lexical theme environment.
+  (def empty-style-env () -> StyleEnv
+    (make-styleenv (map) (map)))
+
+  ;; Hex digit decode (0..15 or -1).
+  (def- hex-nibble ((b i64)) -> i64
+    (cond
+      ((and (fx>= b 48) (fx<= b 57)) (fx- b 48))
+      ((and (fx>= b 65) (fx<= b 70)) (fx+ (fx- b 65) 10))
+      ((and (fx>= b 97) (fx<= b 102)) (fx+ (fx- b 97) 10))
+      (t -1)))
+
+  ;; Parse two hex characters into 0..255 or -1.
+  (def- hex-byte ((s str) (i i64)) -> i64
+    (let ((hi (hex-nibble (byte s i))) (lo (hex-nibble (byte s (+ i 1)))))
+      (if (or (< hi 0) (< lo 0)) -1 (+ (* hi 16) lo))))
+
+  ;; Pack R, G, B, A bytes into unsigned 32-bit RGBA integer (0xRRGGBBAA).
+  (def- pack-rgba ((r i64) (g i64) (b i64) (a i64)) -> i64
+    (fxor (fxor (fxshl r 24) (fxshl g 16)) (fxor (fxshl b 8) a)))
+
+  ;; Parse #RGB, #RRGGBB, or #RRGGBBAA color atom into u32 RGBA.
+  (def parse-color-rgba ((tok str)) -> (res/Result i64 str)
+    (let ((n (len tok)))
+      (cond
+        ((or (= n 0) (not (= (byte tok 0) 35)))
+         (res/Err (cat "ERR_STYLE: expected #hex color, got " tok)))
+        ((= n 4)
+         (let ((r (hex-nibble (byte tok 1))) (g (hex-nibble (byte tok 2))) (b (hex-nibble (byte tok 3))))
+           (if (or (< r 0) (< g 0) (< b 0))
+             (res/Err "ERR_STYLE: invalid #RGB color")
+             (res/Ok (pack-rgba (* r 17) (* g 17) (* b 17) 255)))))
+        ((= n 7)
+         (let ((r (hex-byte tok 1)) (g (hex-byte tok 3)) (b (hex-byte tok 5)))
+           (if (or (< r 0) (< g 0) (< b 0))
+             (res/Err "ERR_STYLE: invalid #RRGGBB color")
+             (res/Ok (pack-rgba r g b 255)))))
+        ((= n 9)
+         (let ((r (hex-byte tok 1)) (g (hex-byte tok 3)) (b (hex-byte tok 5)) (a (hex-byte tok 7)))
+           (if (or (< r 0) (< g 0) (< b 0) (< a 0))
+             (res/Err "ERR_STYLE: invalid #RRGGBBAA color")
+             (res/Ok (pack-rgba r g b a)))))
+        (t (res/Err "ERR_STYLE: color must be #RGB, #RRGGBB, or #RRGGBBAA")))))
+
+  ;; Parse unsigned decimal digits in s[i..end) up to hi, or -1 on error.
+  (def- parse-uint ((s str) (i i64) (end i64) (acc i64) (hi i64)) -> i64
+    (if (fx>= i end)
+      acc
+      (let ((b (byte s i)))
+        (if (or (fx< b 48) (fx> b 57))
+          -1
+          (let ((nxt (+ (* acc 10) (fx- b 48))))
+            (if (> nxt hi) -1 (parse-uint s (fx+ i 1) end nxt hi)))))))
+
+  ;; Parse a pixel/rem/integer dimension into Q4 logical units (1 px = 16 Q4, 1 rem = 256 Q4).
+  (def parse-px-q4 ((v sx/SxVal)) -> (res/Result i64 str)
+    (match v
+      ((sx/SxInt x) (res/Ok (vs/sec-q4-clamp (* x 16))))
+      ((sx/SxAtom s)
+        (let ((n (len s)))
+          (cond
+            ((equal s "auto") (res/Ok -1))
+            ((and (>= n 3) (equal (sub s (- n 2) n) "px"))
+             (let* ((neg (= (byte s 0) 45))
+                    (mag (parse-uint s (if neg 1 0) (- n 2) 0 33554431)))
+               (if (< mag 0)
+                 (res/Err (cat "ERR_STYLE: invalid px value " s))
+                 (res/Ok (vs/sec-q4-clamp (* (if neg (- 0 mag) mag) 16))))))
+            ((and (>= n 4) (equal (sub s (- n 3) n) "rem"))
+             (let ((mag (parse-uint s 0 (- n 3) 0 2097151)))
+               (if (< mag 0)
+                 (res/Err (cat "ERR_STYLE: invalid rem value " s))
+                 (res/Ok (vs/sec-q4-clamp (* mag 256))))))
+            (t (res/Err (cat "ERR_STYLE: invalid dimension " s))))))
+      (_ (res/Err "ERR_STYLE: dimension expects integer or px/rem unit"))))
+
+  ;; Parse byte quota atom like 64KiB, 1MiB, or plain integer bytes (clamped <= 64 MiB).
+  (def parse-byte-quota ((v sx/SxVal)) -> (res/Result i64 str)
+    (match v
+      ((sx/SxInt x)
+       (if (or (< x 0) (> x 67108864)) (res/Err "ERR_LIMIT: quota out of range") (res/Ok x)))
+      ((sx/SxAtom s)
+       (let ((n (len s)))
+         (cond
+           ((and (>= n 4) (equal (sub s (- n 3) n) "KiB"))
+            (let ((m (parse-uint s 0 (- n 3) 0 65536)))
+              (if (< m 0) (res/Err "ERR_LIMIT: invalid KiB quota") (res/Ok (* m 1024)))))
+           ((and (>= n 4) (equal (sub s (- n 3) n) "MiB"))
+            (let ((m (parse-uint s 0 (- n 3) 0 64)))
+              (if (< m 0) (res/Err "ERR_LIMIT: invalid MiB quota") (res/Ok (* m 1048576)))))
+           ((and (>= n 2) (equal (sub s (- n 1) n) "B"))
+            (let ((m (parse-uint s 0 (- n 1) 0 67108864)))
+              (if (< m 0) (res/Err "ERR_LIMIT: invalid byte quota") (res/Ok m))))
+           (t (res/Err (cat "ERR_LIMIT: unknown quota unit " s))))))
+      (_ (res/Err "ERR_LIMIT: quota expects integer or KiB/MiB"))))
+
+  ;; Clamp v into [lo, hi].
+  (def- clampi ((v i64) (lo i64) (hi i64)) -> i64 (cond ((< v lo) lo) ((> v hi) hi) (t v)))
+
+  ;; Single shared ComputedStyle builder (slots: 0=w, 1=h, 2=min-w, 4=max-w, 14=bg, 15=fg, 17=gap, 19=radius,
+  ;; 20=font-size, 21=opacity, 22=align-justify, 23=text-flags, 24=grid-cols, 30=pad-all, 31=margin-all,
+  ;; 32=margin-lr(v=ml,v2=mr), 33=border(v=bw,v2=bc)).
+  (def- style-set ((st ast/ComputedStyle) (slot i64) (v i64) (v2 i64)) -> ast/ComputedStyle
+    (ast/make-computedstyle
+      (if (fx= slot 0) v (ast/computedstyle-w-q4 st))
+      (if (fx= slot 1) v (ast/computedstyle-h-q4 st))
+      (if (fx= slot 2) v (ast/computedstyle-min-w-q4 st))
+      (ast/computedstyle-min-h-q4 st)
+      (if (fx= slot 4) v (ast/computedstyle-max-w-q4 st))
+      (ast/computedstyle-max-h-q4 st)
+      (if (fx= slot 30) v (ast/computedstyle-pad-t-q4 st))
+      (if (fx= slot 30) v (ast/computedstyle-pad-r-q4 st))
+      (if (fx= slot 30) v (ast/computedstyle-pad-b-q4 st))
+      (if (fx= slot 30) v (ast/computedstyle-pad-l-q4 st))
+      (if (fx= slot 31) v (ast/computedstyle-margin-t-q4 st))
+      (cond ((fx= slot 31) v) ((fx= slot 32) v2) (t (ast/computedstyle-margin-r-q4 st)))
+      (if (fx= slot 31) v (ast/computedstyle-margin-b-q4 st))
+      (cond ((fx= slot 31) v) ((fx= slot 32) v) (t (ast/computedstyle-margin-l-q4 st)))
+      (if (fx= slot 14) v (ast/computedstyle-bg-rgba st))
+      (if (fx= slot 15) v (ast/computedstyle-fg-rgba st))
+      (if (fx= slot 33) v2 (ast/computedstyle-border-rgba st))
+      (if (fx= slot 17) v (ast/computedstyle-gap-q4 st))
+      (if (fx= slot 33) v (ast/computedstyle-border-w-q4 st))
+      (if (fx= slot 19) v (ast/computedstyle-radius-q4 st))
+      (if (fx= slot 20) v (ast/computedstyle-font-size-q4 st))
+      (if (fx= slot 21) v (ast/computedstyle-opacity-q8 st))
+      (if (fx= slot 22) v (ast/computedstyle-align-justify st))
+      (if (fx= slot 23) v (ast/computedstyle-text-weight-flags st))
+      (if (fx= slot 24) v (ast/computedstyle-grid-cols st))))
+
+  ;; Immutable ComputedStyle field updaters (thin wrappers over shared `style-set`).
+  (def style-with-w ((st ast/ComputedStyle) (v i64)) -> ast/ComputedStyle (style-set st 0 v 0))
+  (def style-with-h ((st ast/ComputedStyle) (v i64)) -> ast/ComputedStyle (style-set st 1 v 0))
+  (def style-with-min-w ((st ast/ComputedStyle) (v i64)) -> ast/ComputedStyle (style-set st 2 v 0))
+  (def style-with-max-w ((st ast/ComputedStyle) (v i64)) -> ast/ComputedStyle (style-set st 4 v 0))
+  (def style-with-pad-all ((st ast/ComputedStyle) (v0 i64)) -> ast/ComputedStyle (style-set st 30 (clampi v0 0 32767) 0))
+  (def style-with-margin-all ((st ast/ComputedStyle) (v0 i64)) -> ast/ComputedStyle (style-set st 31 (clampi v0 -32768 32767) 0))
+  ;; Set horizontal margins (margin-l-q4 and margin-r-q4; -1 encodes auto horizontal centering).
+  (def style-with-margin-lr ((st ast/ComputedStyle) (ml0 i64) (mr0 i64)) -> ast/ComputedStyle
+    (style-set st 32 (clampi ml0 -32768 32767) (clampi mr0 -32768 32767)))
+  (def style-with-bg ((st ast/ComputedStyle) (c i64)) -> ast/ComputedStyle (style-set st 14 c 0))
+  (def style-with-fg ((st ast/ComputedStyle) (c i64)) -> ast/ComputedStyle (style-set st 15 c 0))
+  (def style-with-border ((st ast/ComputedStyle) (bw i64) (bc i64)) -> ast/ComputedStyle (style-set st 33 (clampi bw 0 65535) bc))
+  (def style-with-gap ((st ast/ComputedStyle) (v i64)) -> ast/ComputedStyle (style-set st 17 (clampi v 0 65535) 0))
+  (def style-with-radius ((st ast/ComputedStyle) (v i64)) -> ast/ComputedStyle (style-set st 19 (clampi v 0 65535) 0))
+  (def style-with-font-size ((st ast/ComputedStyle) (v i64)) -> ast/ComputedStyle (style-set st 20 (clampi v 0 65535) 0))
+  (def style-with-opacity ((st ast/ComputedStyle) (v0 i64)) -> ast/ComputedStyle (style-set st 21 (clampi v0 0 255) 0))
+  (def style-with-align ((st ast/ComputedStyle) (a i64)) -> ast/ComputedStyle
+    (style-set st 22 (fxor (fxand (ast/computedstyle-align-justify st) 240) (fxand a 15)) 0))
+  (def style-with-justify ((st ast/ComputedStyle) (j i64)) -> ast/ComputedStyle
+    (style-set st 22 (fxor (fxand (ast/computedstyle-align-justify st) 15) (fxshl (fxand j 15) 4)) 0))
+  (def style-with-text-flags ((st ast/ComputedStyle) (twf i64)) -> ast/ComputedStyle (style-set st 23 (fxand twf 63) 0))
+  (def style-with-grid-cols ((st ast/ComputedStyle) (c i64)) -> ast/ComputedStyle (style-set st 24 (clampi c 0 64) 0))
+
+  ;; Resolve a @token reference once (rejects unknown or chained/cyclic tokens).
+  (def- resolve-tok ((v sx/SxVal) (toks (map str sx/SxVal))) -> (res/Result sx/SxVal str)
+    (match v
+      ((sx/SxAtom s)
+       (if (and (> (len s) 1) (= (byte s 0) 64))
+         (let ((k (sub s 1 (len s))))
+           (if (has toks k) (res/Ok (get toks k)) (res/Err (cat "ERR_STYLE_CYCLE: unknown or forward token @" k))))
+         (res/Ok v)))
+      (_ (res/Ok v))))
+
+  ;; Apply one style key/value pair (e.g. "bg" #0e1116, "pad" 16px, "cols" (auto-fit 240px)) onto ComputedStyle.
+  (def apply-style-kv-pair ((st ast/ComputedStyle) (key str) (val sx/SxVal) (env StyleEnv))
+      -> (res/Result ast/ComputedStyle str)
+    (match (resolve-tok val (styleenv-tokens env))
+      ((res/Err e) (res/Err e))
+      ((res/Ok rv)
+       (cond
+         ((equal key "w") (match (parse-px-q4 rv) ((res/Err e) (res/Err e)) ((res/Ok q) (res/Ok (style-with-w st q)))))
+         ((equal key "h") (match (parse-px-q4 rv) ((res/Err e) (res/Err e)) ((res/Ok q) (res/Ok (style-with-h st q)))))
+         ((equal key "min-w") (match (parse-px-q4 rv) ((res/Err e) (res/Err e)) ((res/Ok q) (res/Ok (style-with-min-w st q)))))
+         ((equal key "max-w") (match (parse-px-q4 rv) ((res/Err e) (res/Err e)) ((res/Ok q) (res/Ok (style-with-max-w st q)))))
+         ((equal key "pad") (match (parse-px-q4 rv) ((res/Err e) (res/Err e)) ((res/Ok q) (res/Ok (style-with-pad-all st q)))))
+         ((equal key "margin") (match (parse-px-q4 rv) ((res/Err e) (res/Err e)) ((res/Ok q) (res/Ok (style-with-margin-all st q)))))
+         ((equal key "margin-x") (match (parse-px-q4 rv) ((res/Err e) (res/Err e)) ((res/Ok q) (res/Ok (style-with-margin-lr st q q)))))
+         ((equal key "margin-auto")
+          (let ((on? (equal (sx/sx-atom-str rv) "true")))
+            (res/Ok (style-with-margin-lr st (if on? -1 0) (if on? -1 0)))))
+         ((equal key "gap") (match (parse-px-q4 rv) ((res/Err e) (res/Err e)) ((res/Ok q) (res/Ok (style-with-gap st q)))))
+         ((equal key "radius") (match (parse-px-q4 rv) ((res/Err e) (res/Err e)) ((res/Ok q) (res/Ok (style-with-radius st q)))))
+         ((equal key "font-size") (match (parse-px-q4 rv) ((res/Err e) (res/Err e)) ((res/Ok q) (res/Ok (style-with-font-size st q)))))
+         ((equal key "bg") (match (parse-color-rgba (sx/sx-atom-str rv)) ((res/Err e) (res/Err e)) ((res/Ok c) (res/Ok (style-with-bg st c)))))
+         ((equal key "fg") (match (parse-color-rgba (sx/sx-atom-str rv)) ((res/Err e) (res/Err e)) ((res/Ok c) (res/Ok (style-with-fg st c)))))
+         ((equal key "opacity")
+          (match rv ((sx/SxInt x) (res/Ok (style-with-opacity st x))) (_ (res/Err "ERR_STYLE: opacity expects 0..255"))))
+         ((equal key "align")
+          (let ((a (sx/sx-atom-str rv)))
+            (cond
+              ((equal a "start") (res/Ok (style-with-align st 0)))
+              ((equal a "center") (res/Ok (style-with-align st 1)))
+              ((equal a "end") (res/Ok (style-with-align st 2)))
+              ((equal a "stretch") (res/Ok (style-with-align st 3)))
+              (t (res/Err (cat "ERR_STYLE: invalid align " a))))))
+         ((equal key "justify")
+          (let ((j (sx/sx-atom-str rv)))
+            (cond
+              ((equal j "start") (res/Ok (style-with-justify st 0)))
+              ((equal j "center") (res/Ok (style-with-justify st 1)))
+              ((equal j "end") (res/Ok (style-with-justify st 2)))
+              ((equal j "between") (res/Ok (style-with-justify st 3)))
+              ((equal j "around") (res/Ok (style-with-justify st 4)))
+              (t (res/Err (cat "ERR_STYLE: invalid justify " j))))))
+         ((equal key "text-align")
+          (let* ((ta (sx/sx-atom-str rv))
+                 (cur (fxand (ast/computedstyle-text-weight-flags st) 60)))
+            (cond
+              ((equal ta "left") (res/Ok (style-with-text-flags st cur)))
+              ((equal ta "center") (res/Ok (style-with-text-flags st (fxor cur 1))))
+              ((equal ta "right") (res/Ok (style-with-text-flags st (fxor cur 2))))
+              (t (res/Err (cat "ERR_STYLE: invalid text-align " ta))))))
+         ((equal key "bold")
+          (let ((cur (ast/computedstyle-text-weight-flags st)))
+            (res/Ok (style-with-text-flags st (if (equal (sx/sx-atom-str rv) "true") (fxor cur 4) (fxand cur 59))))))
+         ((equal key "italic")
+          (let ((cur (ast/computedstyle-text-weight-flags st)))
+            (res/Ok (style-with-text-flags st (if (equal (sx/sx-atom-str rv) "true") (fxor cur 8) (fxand cur 55))))))
+         ((equal key "clip")
+          (let ((cur (ast/computedstyle-text-weight-flags st)))
+            (res/Ok (style-with-text-flags st (if (equal (sx/sx-atom-str rv) "true") (fxor cur 16) (fxand cur 47))))))
+         ((equal key "cols")
+          (match rv
+            ((sx/SxInt c) (res/Ok (style-with-grid-cols st c)))
+            ((sx/SxList xs)
+             (cond
+               ((and (= (len xs) 2) (equal (sx/sx-atom-str (car xs)) "auto-fit"))
+                (match (parse-px-q4 (car (cdr xs)))
+                  ((res/Err e) (res/Err e))
+                  ((res/Ok mw) (res/Ok (style-with-min-w (style-with-grid-cols st 0) mw)))))
+               ((and (= (len xs) 3) (equal (sx/sx-atom-str (car xs)) "repeat"))
+                (match (car (cdr xs))
+                  ((sx/SxInt c) (res/Ok (style-with-grid-cols st c)))
+                  (_ (res/Err "ERR_STYLE: repeat expects integer column count"))))
+               (t (res/Err "ERR_STYLE: invalid cols spec"))))
+            (_ (res/Err "ERR_STYLE: invalid cols value"))))
+         (t (res/Err (cat "ERR_UNKNOWN_KEY: unknown style key " key)))))))
+
+  ;; Apply style declaration list items (e.g. (bg @bg) (border 1px #30363d)) onto a ComputedStyle.
+  (def- apply-style-props ((st ast/ComputedStyle) (ps (list sx/SxVal)) (env StyleEnv)) -> (res/Result ast/ComputedStyle str)
+    (if (null ps)
+      (res/Ok st)
+      (let ((xs (sx/sx-list-vals (car ps))))
+        (if (< (len xs) 2)
+          (res/Err "ERR_STYLE: malformed style property form")
+          (let ((k (sx/sx-atom-str (car xs))))
+            (cond
+              ((equal k "border")
+               (if (not (= (len xs) 3))
+                 (res/Err "ERR_STYLE: (border <w> <color>) expects 2 args")
+                 (match (resolve-tok (car (cdr xs)) (styleenv-tokens env))
+                   ((res/Err e) (res/Err e))
+                   ((res/Ok rw)
+                    (match (parse-px-q4 rw)
+                      ((res/Err e) (res/Err e))
+                      ((res/Ok bw)
+                       (match (resolve-tok (car (cdr (cdr xs))) (styleenv-tokens env))
+                         ((res/Err e) (res/Err e))
+                         ((res/Ok rc)
+                          (match (parse-color-rgba (sx/sx-atom-str rc))
+                            ((res/Err e) (res/Err e))
+                            ((res/Ok bc) (apply-style-props (style-with-border st bw bc) (cdr ps) env)))))))))))
+              ((not (= (len xs) 2))
+               (res/Err (cat "ERR_STYLE: property expects 1 value: " k)))
+              (t
+               (match (apply-style-kv-pair st k (car (cdr xs)) env)
+                 ((res/Err e) (res/Err e))
+                 ((res/Ok st1) (apply-style-props st1 (cdr ps) env))))))))))
+
+  ;; Parse (theme (token ...) (style ...)) with single-inheritance DAG depth check (<= 8, no cycles/forward refs).
+  (def- parse-theme-items ((items (list sx/SxVal)) (env StyleEnv) (depths (map str i64)) (cnt i64) (max-styles i64))
+      -> (res/Result StyleEnv str)
+    (if (null items)
+      (res/Ok env)
+      (let ((xs (sx/sx-list-vals (car items))))
+        (if (< (len xs) 2)
+          (res/Err "ERR_STYLE: malformed theme entry")
+          (let ((tag (sx/sx-atom-str (car xs))))
+            (cond
+              ((equal tag "token")
+               (if (not (= (len xs) 3))
+                 (res/Err "ERR_STYLE: (token name val) expects 2 args")
+                 (let ((nm (sx/sx-atom-str (car (cdr xs)))) (v (car (cdr (cdr xs)))))
+                   (if (or (= (len nm) 0) (has (styleenv-tokens env) nm))
+                     (res/Err (cat "ERR_STYLE: duplicate or empty token " nm))
+                     (match (resolve-tok v (styleenv-tokens env))
+                       ((res/Err e) (res/Err e))
+                       ((res/Ok rv)
+                        (parse-theme-items (cdr items)
+                                           (make-styleenv (put (styleenv-tokens env) nm rv) (styleenv-styles env))
+                                           depths cnt max-styles)))))))
+              ((equal tag "style")
+               (if (>= cnt max-styles)
+                 (res/Err "ERR_LIMIT: style count exceeds max_styles")
+                 (let ((nm (sx/sx-atom-str (car (cdr xs)))) (rest (cdr (cdr xs))))
+                   (if (or (= (len nm) 0) (has (styleenv-styles env) nm))
+                     (res/Err (cat "ERR_STYLE: duplicate or empty style " nm))
+                     (let* ((first-xs (if (null rest) nil (sx/sx-list-vals (car rest))))
+                            (has-ext (and (= (len first-xs) 2) (equal (sx/sx-atom-str (car first-xs)) ":extends"))))
+                       (if has-ext
+                         (let ((par (sx/sx-atom-str (car (cdr first-xs)))))
+                           (if (not (has (styleenv-styles env) par))
+                             (res/Err (cat "ERR_STYLE_CYCLE: unknown or cyclic parent style " par))
+                             (let ((d (+ (get depths par) 1)))
+                               (if (> d 8)
+                                 (res/Err "ERR_STYLE_CYCLE: style inheritance depth exceeds 8")
+                                 (match (apply-style-props (get (styleenv-styles env) par) (cdr rest) env)
+                                   ((res/Err e) (res/Err e))
+                                   ((res/Ok st)
+                                    (parse-theme-items (cdr items)
+                                      (make-styleenv (styleenv-tokens env) (put (styleenv-styles env) nm st))
+                                      (put depths nm d) (+ cnt 1) max-styles)))))))
+                         (match (apply-style-props (ast/default-computed-style) rest env)
+                           ((res/Err e) (res/Err e))
+                           ((res/Ok st)
+                            (parse-theme-items (cdr items)
+                              (make-styleenv (styleenv-tokens env) (put (styleenv-styles env) nm st))
+                              (put depths nm 1) (+ cnt 1) max-styles)))))))))
+              (t (res/Err (cat "ERR_STYLE: unknown theme entry " tag)))))))))
+
+  ;; Parse a top-level (theme ...) form.
+  (def parse-theme-form ((xs (list sx/SxVal)) (limits lim/BrowserLimits)) -> (res/Result StyleEnv str)
+    (let ((l (lim/browser-clamp-limits limits)))
+      (parse-theme-items xs (empty-style-env) (map) 0 (lim/browserlimits-max-styles l)))))

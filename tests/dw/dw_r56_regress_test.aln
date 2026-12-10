@@ -1,0 +1,550 @@
+;;; tests/dw/dw_r56_regress_test.aln -- Round-56 AlienDW regressions: zone-map literal kinds and the vectorized
+;;; filter checked against the 3VL row oracle, SEMI/ANTI join scope, ASOF fail-closed, -2^60 and -0.0 literals and
+;;; ORDER BY name resolution. Pure: runs with --strict-types --caps none; main returns its marker.
+(import result :as res)
+(import dw.schema :as s)
+(import dw.column :as c)
+(import dw.plan :as p)
+(import dw.exec_scan :as es)
+(import dw.ref_eval :as re)
+(import dw.aql :as aql)
+(import dw.aql_exec_agg :as av)
+(import dw.aql_exec_ext :as ext)
+(import dw.aql_exec_semi :as sj)
+(import dw.aql_exec_util :as au)
+(import dw.aql_exec_vec :as vec)
+(import dw.sql_render :as sr)
+
+;; ---------------------------------------------------------------------------
+;; Vectorized scan vs row oracle
+;; ---------------------------------------------------------------------------
+
+;; Sum of chunk row counts chs[i..).
+(def- chunk-rows ((chs (pvec c/DwChunk)) (i i64) (acc i64)) -> i64
+  (if (fx>= i (pvec-len chs)) acc (chunk-rows chs (fx+ i 1) (fx+ acc (c/dwchunk-rows (pvec-ref chs i))))))
+
+;; Rows the vectorized scan (stripe zone pruning plus SelVec filters) keeps, or ERR <message>.
+(def- vec-count ((tbl c/DwTable) (pred p/DwPred)) -> str
+  (match (es/dw-scan-table-filtered tbl (s/dw-pvec-from-list (list 0)) pred)
+    ((res/Ok chs) (str (chunk-rows chs 0 0)))
+    ((res/Err e) (cat "ERR " (s/dw-err-msg e)))))
+
+;; Rows the row-at-a-time 3VL evaluator keeps, or ERR <message> for the first failing row.
+(def- ref-count ((rows (list (pvec s/DwVal))) (pred p/DwPred) (acc i64)) -> str
+  (if (null rows)
+    (str acc)
+    (match (es/dw-eval-pred-row pred (car rows))
+      ((res/Err e) (cat "ERR " (s/dw-err-msg e)))
+      ((res/Ok t3) (ref-count (cdr rows) pred (if (es/dw-tri-true-p t3) (fx+ acc 1) acc))))))
+
+;; SQL spelling of a comparison operator.
+(def- op-name ((op p/DwCmpOp)) -> str
+  (match op (p/CmpEq "=") (p/CmpNe "<>") (p/CmpLt "<") (p/CmpLe "<=") (p/CmpGt ">") (p/CmpGe ">=")))
+
+;; Literal label naming its DwVal kind.
+(def- lit-label ((v s/DwVal)) -> str
+  (match v
+    (s/DwValNull "NULL")
+    ((s/DwValI64 x) (str x))
+    ((s/DwValI32 x) (cat "i32:" (str x)))
+    ((s/DwValF64 x) (cat "f64:" (str x)))
+    ((s/DwValF32 x) (cat "f32:" (str x)))
+    ((s/DwValBool b) (if b "TRUE" "FALSE"))
+    ((s/DwValDec64 x sc) (cat "dec:" (str x) "e-" (str sc)))
+    ((s/DwValStr st) (cat "'" st "'"))
+    ((s/DwValBytes st) (cat "x'" st "'"))))
+
+;; Label of a column or literal operand.
+(def- expr-label ((e p/DwExpr)) -> str
+  (match e ((p/ExprCol i) (cat "c" (str i))) ((p/ExprLit v) (lit-label v)) (_ "expr")))
+
+;; Readable form of a differential predicate for failure messages.
+(def- pred-label ((pr p/DwPred)) -> str
+  (match pr
+    ((p/PredCmp op l r) (cat (expr-label l) " " (op-name op) " " (expr-label r)))
+    ((p/PredBetween e lo hi) (cat (expr-label e) " BETWEEN " (expr-label lo) " AND " (expr-label hi)))
+    ((p/PredIsNull e) (cat (expr-label e) " IS NULL"))
+    ((p/PredIsNotNull e) (cat (expr-label e) " IS NOT NULL"))
+    ((p/PredLike col pat _) (cat "c" (str col) " LIKE '" pat "'"))
+    ((p/PredPrefix col pfx) (cat "c" (str col) " PREFIX '" pfx "'"))
+    ((p/PredAnd l r) (cat "(" (pred-label l) ") AND (" (pred-label r) ")"))
+    (_ "pred")))
+
+;; Schema of the differential table: every scalar column type, all nullable.
+(def- z-schema () -> s/DwSchema
+  (match (s/dw-make-schema "z"
+           (s/dw-pvec-from-list
+             (list (s/make-dwcoldef "c_i64" (s/DwI64) t) (s/make-dwcoldef "c_i32" (s/DwI32) t)
+                   (s/make-dwcoldef "c_f64" (s/DwF64) t) (s/make-dwcoldef "c_f32" (s/DwF32) t)
+                   (s/make-dwcoldef "c_bool" (s/DwBool) t) (s/make-dwcoldef "c_date" (s/DwDate32) t)
+                   (s/make-dwcoldef "c_ts" (s/DwTsUs) t) (s/make-dwcoldef "c_dec" (s/DwDec64 2) t)
+                   (s/make-dwcoldef "c_sdict" (s/DwStrDict) t) (s/make-dwcoldef "c_sview" (s/DwStrView) t)
+                   (s/make-dwcoldef "c_bytes" (s/DwBytes) t)))
+           (pvec-empty))
+    ((res/Ok x) x)
+    ((res/Err _) (error "schema z"))))
+
+;; One differential row: the same scalar in every numeric column type and the same text in the string columns.
+(def- zrow ((i i64) (n i64) (f f64) (b bool) (d i64) (ts i64) (dec i64) (st str)) -> (pvec s/DwVal)
+  (s/dw-pvec-from-list
+    (list (s/DwValI64 i) (s/DwValI32 n) (s/DwValF64 f) (s/DwValF32 f) (s/DwValBool b) (s/DwValI32 d)
+          (s/DwValI64 ts) (s/DwValDec64 dec 2) (s/DwValStr st) (s/DwValStr st) (s/DwValBytes st))))
+
+;; A differential row of NULLs.
+(def- znull () -> (pvec s/DwVal)
+  (s/dw-pvec-from-list
+    (list (s/DwValNull) (s/DwValNull) (s/DwValNull) (s/DwValNull) (s/DwValNull) (s/DwValNull) (s/DwValNull)
+          (s/DwValNull) (s/DwValNull) (s/DwValNull) (s/DwValNull))))
+
+;; The single stripe built from rows.
+(def- one-stripe ((rows (list (pvec s/DwVal)))) -> c/DwStripe
+  (pvec-ref (c/dwtable-stripes (c/dw-build-table-from-rows (i64-vec-make 0 0) (z-schema) (s/dw-pvec-from-list rows) 0)) 0))
+
+;; Stripe A: negatives, -0.0, FALSE and a NULL row.
+(def- stripe-a () -> c/DwStripe
+  (one-stripe (list (zrow -5 -3 -1.5 nil 10 100 -150 "alpha") (zrow 0 0 (s/dw-f64-neg-zero) t 20 200 0 "beta")
+                    (zrow 7 4 2.5 t 30 300 250 "gamma") (znull))))
+
+;; Stripe B: 61-bit and i32 extremes, NaN and infinities, only TRUE, no NULLs.
+(def- stripe-b () -> c/DwStripe
+  (one-stripe (list (zrow 1 1 (s/dw-f64-nan) t 1 1 100 "x") (zrow 2 2 (s/dw-f64-inf) t 2 2 200 "y")
+                    (zrow 1152921504606846975 2147483647 (s/dw-f64-ninf) t 3 3 300 "z")
+                    (zrow (s/DW-I61-MIN) -2147483648 1.0 t 4 4 -100 "zz"))))
+
+;; Stripe C: one value between two NULL rows.
+(def- stripe-c () -> c/DwStripe
+  (one-stripe (list (znull) (zrow 3 3 0.5 nil 5 5 50 "m") (znull))))
+
+;; Three-stripe table, so each stripe's zone map can prune independently.
+(def- z-table () -> c/DwTable
+  (c/dw-table-from-stripes (z-schema) (s/dw-pvec-from-list (list (stripe-a) (stripe-b) (stripe-c)))))
+
+;; Literals of every DwVal kind, including values on and between the stripes' bounds.
+(def- z-lits () -> (list s/DwVal)
+  (list (s/DwValNull) (s/DwValI64 -6) (s/DwValI64 -5) (s/DwValI64 0) (s/DwValI64 1) (s/DwValI64 2) (s/DwValI64 7)
+        (s/DwValI64 1152921504606846975) (s/DwValI64 (s/DW-I61-MIN)) (s/DwValI32 0) (s/DwValI32 3)
+        (s/DwValF64 (s/dw-f64-neg-zero)) (s/DwValF64 0.5) (s/DwValF64 2.5) (s/DwValF64 (s/dw-f64-nan))
+        (s/DwValF64 (s/dw-f64-inf)) (s/DwValF64 (s/dw-f64-ninf)) (s/DwValF32 1.0)
+        (s/DwValDec64 150 2) (s/DwValDec64 25 1) (s/DwValDec64 100 2) (s/DwValBool t) (s/DwValBool nil)
+        (s/DwValStr "") (s/DwValStr "a") (s/DwValStr "beta") (s/DwValStr "m") (s/DwValStr "z") (s/DwValStr "zzz")
+        (s/DwValBytes "") (s/DwValBytes "a") (s/DwValBytes "bb") (s/DwValBytes "m") (s/DwValBytes "z")))
+
+;; BETWEEN bound pairs: same-kind, mixed-kind and NULL bounds.
+(def- z-pairs () -> (list (pair s/DwVal s/DwVal))
+  (list (cons (s/DwValI64 -5) (s/DwValI64 7)) (cons (s/DwValI64 0) (s/DwValI64 2)) (cons (s/DwValI64 1) (s/DwValI64 2))
+        (cons (s/DwValI64 100) (s/DwValI64 300)) (cons (s/DwValI64 -1) (s/DwValI64 1))
+        (cons (s/DwValF64 (s/dw-f64-neg-zero)) (s/DwValF64 2.5)) (cons (s/DwValDec64 100 2) (s/DwValDec64 300 2))
+        (cons (s/DwValStr "a") (s/DwValStr "m")) (cons (s/DwValBytes "a") (s/DwValBytes "m"))
+        (cons (s/DwValStr "a") (s/DwValBytes "m")) (cons (s/DwValBytes "a") (s/DwValStr "m"))
+        (cons (s/DwValI64 0) (s/DwValF64 2.5)) (cons (s/DwValNull) (s/DwValI64 5)) (cons (s/DwValI64 0) (s/DwValNull))
+        (cons (s/DwValBool nil) (s/DwValBool t)) (cons (s/DwValI64 1) (s/DwValDec64 150 2))))
+
+;; col op lit and lit op col for every literal in lits and operator in ops (all-ops restarts each literal).
+(def- cmp-preds ((col i64) (lits (list s/DwVal)) (ops (list p/DwCmpOp)) (all-ops (list p/DwCmpOp))
+                 (acc (list p/DwPred))) -> (list p/DwPred)
+  (cond
+    ((null lits) acc)
+    ((null ops) (cmp-preds col (cdr lits) all-ops all-ops acc))
+    (t (cmp-preds col lits (cdr ops) all-ops
+                  (cons (p/PredCmp (car ops) (p/ExprCol col) (p/ExprLit (car lits)))
+                        (cons (p/PredCmp (car ops) (p/ExprLit (car lits)) (p/ExprCol col)) acc))))))
+
+;; col BETWEEN lo AND hi for every pair, plus the same bounds as an AND of comparisons behind IS NOT NULL.
+(def- between-preds ((col i64) (prs (list (pair s/DwVal s/DwVal))) (acc (list p/DwPred))) -> (list p/DwPred)
+  (if (null prs)
+    acc
+    (let* ((lo (p/ExprLit (car (car prs))))
+           (hi (p/ExprLit (cdr (car prs))))
+           (cmp2 (p/PredAnd (p/PredCmp (p/CmpGe) (p/ExprCol col) lo) (p/PredCmp (p/CmpLe) (p/ExprCol col) hi))))
+      (between-preds col (cdr prs)
+                     (cons (p/PredBetween (p/ExprCol col) lo hi)
+                           (cons (p/PredAnd (p/PredIsNotNull (p/ExprCol col)) cmp2) acc))))))
+
+;; Every differential predicate on column col.
+(def- col-preds ((col i64)) -> (list p/DwPred)
+  (let ((ops (list (p/CmpEq) (p/CmpNe) (p/CmpLt) (p/CmpLe) (p/CmpGt) (p/CmpGe))))
+    (append (cmp-preds col (z-lits) ops ops nil)
+            (between-preds col (z-pairs)
+                           (list (p/PredLike col "a%" -1) (p/PredLike col "%a" -1) (p/PredPrefix col "b")
+                                 (p/PredIsNull (p/ExprCol col)) (p/PredIsNotNull (p/ExprCol col)))))))
+
+;; Differential predicates for columns [col..n).
+(def- all-preds ((col i64) (n i64) (acc (list p/DwPred))) -> (list p/DwPred)
+  (if (fx>= col n) acc (all-preds (fx+ col 1) n (append (col-preds col) acc))))
+
+;; Runs preds through the scan and the oracle: (cases checked . first mismatch, or "" when every case agrees).
+(def- diff-loop ((tbl c/DwTable) (rows (list (pvec s/DwVal))) (preds (list p/DwPred)) (n i64)) -> (pair i64 str)
+  (if (null preds)
+    (cons n "")
+    (let* ((pr (car preds))
+           (v (vec-count tbl pr))
+           (r (ref-count rows pr 0)))
+      (if (equal v r)
+        (diff-loop tbl rows (cdr preds) (fx+ n 1))
+        (cons n (cat (pred-label pr) ": vec=" v " ref=" r))))))
+
+;; Stripe zone maps pruned stripes whose rows satisfy the predicate under dw-val-cmp (BOOL vs integer, STR vs BYTES,
+;; FixedF32 placeholder zones), and BETWEEN on a Dec64 column crashed the integer lane loop: scan == oracle everywhere.
+(def zone-differential () -> bool
+  (let* ((tbl (z-table))
+         (r (diff-loop tbl (re/dw-table->rows tbl) (all-preds 0 11 nil) 0)))
+    (cond
+      ((not (equal (cdr r) "")) (error (cat "zone/vectorized differential: " (cdr r))))
+      ((fx< (car r) 4000) (error (cat "zone/vectorized differential ran only " (str (car r)) " cases")))
+      (t t))))
+
+;; True iff stripe st of the differential table is pruned for pred.
+(def- pruned-p ((st c/DwStripe) (pr p/DwPred)) -> bool
+  (es/dw-stripe-pruned-p (z-schema) st pr))
+
+;; c<col> op lit.
+(def- cmp ((op p/DwCmpOp) (col i64) (v s/DwVal)) -> p/DwPred
+  (p/PredCmp op (p/ExprCol col) (p/ExprLit v)))
+
+;; Same-kind literals still prune; foreign kinds that dw-val-cmp orders by kind keep the stripe.
+(def zone-prunes () -> bool
+  (let ((a (stripe-a)) (b (stripe-b)))
+    (and (pruned-p a (cmp (p/CmpGt) 0 (s/DwValI64 100)))
+         (pruned-p a (cmp (p/CmpGt) 1 (s/DwValI32 100)))
+         (pruned-p a (cmp (p/CmpGt) 2 (s/DwValF64 10.0)))
+         (pruned-p a (cmp (p/CmpLt) 7 (s/DwValDec64 -200 2)))
+         (pruned-p b (cmp (p/CmpLt) 9 (s/DwValStr "a")))
+         (pruned-p b (cmp (p/CmpLt) 10 (s/DwValBytes "a")))
+         (pruned-p b (p/PredIsNull (p/ExprCol 4)))
+         (pruned-p a (cmp (p/CmpEq) 4 (s/DwValNull)))
+         (not (pruned-p b (cmp (p/CmpLt) 4 (s/DwValI64 0))))
+         (not (pruned-p b (cmp (p/CmpNe) 4 (s/DwValI64 1))))
+         (not (pruned-p b (cmp (p/CmpLt) 9 (s/DwValBytes "a"))))
+         (not (pruned-p b (cmp (p/CmpGt) 10 (s/DwValStr "zzz"))))
+         (not (pruned-p b (p/PredBetween (p/ExprCol 8) (p/ExprLit (s/DwValStr "zz")) (p/ExprLit (s/DwValBytes "a"))))))))
+
+;; Table d(price dec64(scale)) holding one value.
+(def- table-dec ((scale i64) (v i64)) -> c/DwTable
+  (let ((sc (match (s/dw-make-schema "d" (s/dw-pvec-from-list (list (s/make-dwcoldef "price" (s/DwDec64 scale) nil)))
+                                     (pvec-empty))
+              ((res/Ok x) x) ((res/Err _) (error "schema d")))))
+    (c/dw-build-table-from-rows (i64-vec-make 0 0) sc
+      (s/dw-pvec-from-list (list (s/dw-pvec-from-list (list (s/DwValDec64 v scale))))) 0)))
+
+;; price BETWEEN lo AND hi with integer bounds.
+(def- between-i64 ((lo i64) (hi i64)) -> p/DwPred
+  (p/PredBetween (p/ExprCol 0) (p/ExprLit (s/DwValI64 lo)) (p/ExprLit (s/DwValI64 hi))))
+
+;; R54's guard handed Dec64 columns an empty ChunkI64 that still matched the lane loop (index out of bounds).
+(def between-dec64 () -> bool
+  (let ((d2 (table-dec 2 150)) (d4 (table-dec 4 15000)))
+    (and (equal (vec-count d2 (between-i64 1 2)) "1")
+         (equal (vec-count d2 (between-i64 100 200)) "0")
+         (equal (vec-count d4 (between-i64 1 2)) "1")
+         (equal (vec-count d4 (between-i64 2 3)) "0"))))
+
+;; A FixedF32 chunk has a placeholder zone (no counts), which made IS NULL prune every stripe.
+(def fixed-f32-zone () -> bool
+  (let* ((sc (match (s/dw-make-schema "f" (s/dw-pvec-from-list (list (s/make-dwcoldef "emb" (s/DwFixedF32 2) t)))
+                                      (pvec-empty))
+               ((res/Ok x) x) ((res/Err _) (error "schema f"))))
+         (ch (c/make-dwchunk 2 (s/dw-pvec-from-list (list (c/ChunkFixedF32 2 (f32-vec-make 4 1.0) nil)))))
+         (tbl (c/dw-table-from-stripes sc (s/dw-pvec-from-list
+                                            (list (c/dw-stripe-from-chunks (i64-vec-make 0 0) sc
+                                                                           (s/dw-pvec-from-list (list ch)) 0)))))
+         (pred (p/PredIsNull (p/ExprCol 0))))
+    (equal (vec-count tbl pred) (ref-count (re/dw-table->rows tbl) pred 0))))
+
+;; ---------------------------------------------------------------------------
+;; SQL frontend
+;; ---------------------------------------------------------------------------
+
+;; Formats one result row as comma-separated values.
+(def- row-str ((r (pvec s/DwVal)) (i i64) (acc str)) -> str
+  (if (fx>= i (pvec-len r)) acc
+    (row-str r (fx+ i 1) (cat acc (if (fx= i 0) "" ",") (s/dw-val-to-str (pvec-ref r i))))))
+
+;; Formats a result as [row][row]... .
+(def- rows-str ((rs (list (pvec s/DwVal))) (acc str)) -> str
+  (if (null rs) acc (rows-str (cdr rs) (cat acc "[" (row-str (car rs) 0 "") "]"))))
+
+;; Builds a three-column row.
+(def- row3 ((a s/DwVal) (b s/DwVal) (d s/DwVal)) -> (pvec s/DwVal)
+  (s/dw-pvec-from-list (list a b d)))
+
+;; Table t(id i64, g i32 nullable, v f64 nullable), as in the round-54 regressions.
+(def- table-t () -> c/DwTable
+  (let ((sc (match (s/dw-make-schema "t"
+                     (s/dw-pvec-from-list
+                       (list (s/make-dwcoldef "id" (s/DwI64) nil)
+                             (s/make-dwcoldef "g" (s/DwI32) t)
+                             (s/make-dwcoldef "v" (s/DwF64) t)))
+                     (pvec-empty))
+              ((res/Ok x) x) ((res/Err _) (error "schema t")))))
+    (c/dw-build-table-from-rows (i64-vec-make 0 0) sc
+      (s/dw-pvec-from-list
+        (list (row3 (s/DwValI64 1) (s/DwValI32 1) (s/DwValF64 1.5))
+              (row3 (s/DwValI64 2) (s/DwValI32 1) (s/DwValF64 2.5))
+              (row3 (s/DwValI64 3) (s/DwValI32 2) (s/DwValNull))
+              (row3 (s/DwValI64 4) (s/DwValNull) (s/DwValF64 4.0))
+              (row3 (s/DwValI64 5) (s/DwValI32 2) (s/DwValF64 0.5))
+              (row3 (s/DwValI64 -1152921504606846975) (s/DwValI32 1) (s/DwValF64 3.71871))))
+      0)))
+
+;; Catalog: t plus d(price dec64(2)) holding 1.50 and 2.50.
+(def- tables () -> (map str c/DwTable)
+  (let ((sc (match (s/dw-make-schema "d" (s/dw-pvec-from-list (list (s/make-dwcoldef "price" (s/DwDec64 2) nil)))
+                                     (pvec-empty))
+              ((res/Ok x) x) ((res/Err _) (error "schema d")))))
+    (map-put (map-put (make-map) "t" (table-t)) "d"
+             (c/dw-build-table-from-rows (i64-vec-make 0 0) sc
+               (s/dw-pvec-from-list (list (s/dw-pvec-from-list (list (s/DwValDec64 150 2)))
+                                          (s/dw-pvec-from-list (list (s/DwValDec64 250 2)))))
+               0))))
+
+;; Runs one AlienQL query against the catalog.
+(def- q ((aql-str str)) -> str
+  (match (aql/dw-aql-query (s/dw-default-config) (tables) aql-str)
+    ((res/Ok qr) (rows-str (aql/dwaqlresult-rows qr) ""))
+    ((res/Err e) (cat "ERR " (s/dw-err-msg e)))))
+
+;; Asserts one query result string.
+(def- expect ((label str) (aql-str str) (want str)) -> bool
+  (let ((got (q aql-str)))
+    (if (equal got want) t (error (cat label ": " aql-str " => " got " (want " want ")")))))
+
+;; Asserts that a query fails closed with a message starting with prefix.
+(def- reject ((label str) (aql-str str) (prefix str)) -> bool
+  (let ((got (q aql-str)))
+    (if (and (fx>= (len got) (len prefix)) (equal (sub got 0 (len prefix)) prefix)) t
+      (error (cat label ": " aql-str " => " got " (want " prefix "...)")))))
+
+;; SEMI/ANTI joins emit left rows only (right columns are never exposed after semi/anti join).
+(def join-scope () -> bool
+  (and (expect "self semi join unqualified left column"
+               "(query :from t :join ((semi t :on (= g g))) :select (id) :order ((asc id)))"
+               "[-1152921504606846975][1][2][3][5]")
+       (expect "self anti join unqualified left column"
+               "(query :from t :join ((anti t :on (= g g))) :select (id) :order ((asc id)))"
+               "[4]")
+       (reject "unknown column in ORDER BY fails closed"
+               "(query :from t :select (id) :order ((asc nonexistent_col)))"
+               "ERR corrupt:")))
+
+;; OFFSET without LIMIT must preserve offset (both ordered and unordered); negative LIMIT/OFFSET must fail closed.
+(def offset-and-neg-limit () -> bool
+  (let ((r-nlim (aql/dw-aql-parse-plan (tables) "(query :from t :select (id) :limit -1)"))
+        (r-noff (aql/dw-aql-parse-plan (tables) "(query :from t :select (id) :offset -2)")))
+    (and (expect "ordered OFFSET without LIMIT"
+                 "(query :from t :select (id) :order ((asc id)) :offset 4)"
+                 "[4][5]")
+         (expect "unordered OFFSET without LIMIT"
+                 "(query :from t :select (id) :offset 5)"
+                 "[-1152921504606846975]")
+         (match r-nlim ((res/Err (s/DwErrInvalidArg _)) t) (_ (error "negative :limit not rejected")))
+         (match r-noff ((res/Err (s/DwErrInvalidArg _)) t) (_ (error "negative :offset not rejected"))))))
+
+;; Fallible projection (division by zero on discarded group) must fail identically in ref_eval and vec_eval,
+;; and dw-simple-col-proj-p must reject both non-column expressions and out-of-bounds ExprCol ordinals.
+(def topn-fallible-proj () -> bool
+  (let* ((sc (match (s/dw-make-schema "gdiv"
+                      (s/dw-pvec-from-list
+                        (list (s/make-dwcoldef "k" (s/DwI64) nil)
+                              (s/make-dwcoldef "x" (s/DwI64) nil)))
+                      (pvec-empty))
+               ((res/Ok x) x) ((res/Err _) (error "schema gdiv"))))
+         (tbl (c/dw-build-table-from-rows (i64-vec-make 0 0) sc
+                (s/dw-pvec-from-list
+                  (list (s/dw-pvec-from-list (list (s/DwValI64 1) (s/DwValI64 10)))
+                        (s/dw-pvec-from-list (list (s/DwValI64 2) (s/DwValI64 0)))))
+                0))
+         (cat1 (map-put (make-map) "gdiv" tbl))
+         (scan (p/PlanScan "gdiv" (s/dw-pvec-from-list (list 0 1)) nil))
+         (agg (p/PlanHashAgg scan (s/dw-pvec-from-list (list 0))
+                             (s/dw-pvec-from-list (list (p/make-dwaggspec (p/AggSum) 1 nil "sx")))))
+         (srt (p/PlanSort agg (s/dw-pvec-from-list (list (p/make-dwsortkey 1 t nil)))))
+         (es-div (s/dw-pvec-from-list (list (p/ExprCol 0) (p/ExprBin (p/BinDivChecked) (p/ExprLit (s/DwValI64 100)) (p/ExprCol 1)))))
+         (es-oob (s/dw-pvec-from-list (list (p/ExprCol 0) (p/ExprCol 9))))
+         (es-ok (s/dw-pvec-from-list (list (p/ExprCol 0) (p/ExprCol 1))))
+         (pl (p/PlanLimit (p/PlanProject srt es-div (s/dw-pvec-from-list (list "k" "q"))) 1 0))
+         (cfg (s/dw-default-config))
+         (r-ref (re/dw-ref-eval-plan cfg cat1 pl))
+         (r-vec (vec/dw-vec-eval-plan cfg cat1 pl)))
+    (and (not (au/dw-simple-col-proj-p es-div 2 0 2))
+         (not (au/dw-simple-col-proj-p es-oob 2 0 2))
+         (au/dw-simple-col-proj-p es-ok 2 0 2)
+         (res/err-p r-ref)
+         (res/err-p r-vec))))
+
+;; SQL renderer regressions: explicit aliased join cols, literal "_l.x" col, OOB col idx, ESCAPE '!',
+;; high escape byte rejection, and unlimited-with-offset dialect rendering.
+(def sql-render-regress () -> bool
+  (let* ((sc-q (match (s/dw-make-schema "q"
+                        (s/dw-pvec-from-list
+                          (list (s/make-dwcoldef "_l.x" (s/DwStrView) nil)
+                                (s/make-dwcoldef "id" (s/DwI64) nil)))
+                        (pvec-empty))
+                 ((res/Ok x) x) ((res/Err _) (error "schema q"))))
+         (tq (c/dw-table-from-stripes sc-q (pvec-empty)))
+         (catq (map-put (tables) "q" tq))
+         ;; 1. Inner join with colliding column names emits explicit aliases (_l.id AS id, _r.id AS id_1).
+         (j-sql (match (aql/dw-aql-parse-plan catq
+                         "(query :from t :join ((inner (as t t2) :on (= t.id t2.id))) :select (t.id t2.id))")
+                  ((res/Err e) (error (cat "join parse: " (s/dw-err-msg e))))
+                  ((res/Ok b)
+                   (match (sr/dw-render-query (sr/DialectPostgres) catq (aql/dwaqlbound-plan b))
+                     ((res/Err e) (error (cat "join render: " (s/dw-err-msg e))))
+                     ((res/Ok r) (sr/renderedsql-sql r))))))
+         ;; 2. Literal column named "_l.x" outside a join is quoted as "\"_l.x\"", not _l."x".
+         (lit-col-sql (match (sr/dw-render-query (sr/DialectPostgres) catq
+                               (p/PlanScan "q" (s/dw-pvec-from-list (list 0)) nil))
+                        ((res/Err e) (error (cat "lit-col render: " (s/dw-err-msg e))))
+                        ((res/Ok r) (sr/renderedsql-sql r))))
+         ;; 3. OOB column indices in PlanScan proj, PlanHashAgg group col, and PlanProject ExprCol fail closed.
+         (oob-scan (sr/dw-render-query (sr/DialectPostgres) catq (p/PlanScan "q" (s/dw-pvec-from-list (list 9)) nil)))
+         (oob-agg (sr/dw-render-query (sr/DialectPostgres) catq
+                    (p/PlanHashAgg (p/PlanScan "q" (pvec-empty) nil) (s/dw-pvec-from-list (list 9)) (pvec-empty))))
+         (oob-proj (sr/dw-render-query (sr/DialectPostgres) catq
+                     (p/PlanProject (p/PlanScan "q" (pvec-empty) nil)
+                                    (s/dw-pvec-from-list (list (p/ExprCol 9)))
+                                    (s/dw-pvec-from-list (list "bad")))))
+         ;; 4. PredPrefix uses ESCAPE '!' on Postgres/DuckDB and bytewise GLOB on SQLite.
+         (pfx-res (match (sr/dw-render-query (sr/DialectPostgres) catq
+                           (p/PlanScan "q" (s/dw-pvec-from-list (list 0)) (p/PredPrefix 0 "a!%_b")))
+                    ((res/Err e) (error (cat "pfx render: " (s/dw-err-msg e))))
+                    ((res/Ok r) r)))
+         (pfx-sq (match (sr/dw-render-query (sr/DialectSqlite) catq
+                          (p/PlanScan "q" (s/dw-pvec-from-list (list 0)) (p/PredPrefix 0 "a*?[b")))
+                   ((res/Err e) (error (cat "pfx sq render: " (s/dw-err-msg e))))
+                   ((res/Ok r) r)))
+         ;; 5. PredLike rejects escape bytes > 127; no-escape on Postgres emits ESCAPE ''.
+         (hi-esc (sr/dw-render-query (sr/DialectPostgres) catq
+                   (p/PlanScan "q" (s/dw-pvec-from-list (list 0)) (p/PredLike 0 "a%" 200))))
+         (like-pg (match (sr/dw-render-query (sr/DialectPostgres) catq
+                           (p/PlanScan "q" (s/dw-pvec-from-list (list 0)) (p/PredLike 0 "a\\b%" -1)))
+                    ((res/Err e) (error (cat "like pg render: " (s/dw-err-msg e))))
+                    ((res/Ok r) (sr/renderedsql-sql r))))
+         (like-sq (match (sr/dw-render-query (sr/DialectSqlite) catq
+                           (p/PlanScan "q" (s/dw-pvec-from-list (list 0)) (p/PredLike 0 "a\\b%" -1)))
+                    ((res/Err e) (error (cat "like sq render: " (s/dw-err-msg e))))
+                    ((res/Ok r) (sr/renderedsql-sql r))))
+         ;; 6. OFFSET without LIMIT renders LIMIT ALL OFFSET N (Postgres/DuckDB) and LIMIT -1 OFFSET N (SQLite).
+         (off-bnd (match (aql/dw-aql-parse-plan catq "(query :from t :select (id) :order ((asc id)) :offset 2)")
+                    ((res/Err e) (error (cat "off parse: " (s/dw-err-msg e))))
+                    ((res/Ok b) b)))
+         (off-pg (match (sr/dw-render-query (sr/DialectPostgres) catq (aql/dwaqlbound-plan off-bnd))
+                   ((res/Err e) (error (cat "off pg: " (s/dw-err-msg e))))
+                   ((res/Ok r) (sr/renderedsql-sql r))))
+         (off-sq (match (sr/dw-render-query (sr/DialectSqlite) catq (aql/dwaqlbound-plan off-bnd))
+                   ((res/Err e) (error (cat "off sq: " (s/dw-err-msg e))))
+                   ((res/Ok r) (sr/renderedsql-sql r)))))
+    (and (fx>= (string-find j-sql "_l.id AS id" 0) 0)
+      (fx>= (string-find j-sql "_r.id AS id_1" 0) 0)
+      (fx< (string-find j-sql "SELECT * FROM" 0) 0)
+      (equal lit-col-sql "SELECT \"_l.x\" FROM q")
+      (match oob-scan ((res/Err (s/DwErrCorrupt _)) t) (_ nil))
+      (match oob-agg ((res/Err (s/DwErrCorrupt _)) t) (_ nil))
+      (match oob-proj ((res/Err (s/DwErrCorrupt _)) t) (_ nil))
+      (fx>= (string-find (sr/renderedsql-sql pfx-res) "ESCAPE '!'" 0) 0)
+      (match (car (sr/renderedsql-params pfx-res))
+        ((s/DwValStr pv) (equal pv "a!!!%!_b%"))
+        (_ nil))
+      (fx>= (string-find (sr/renderedsql-sql pfx-sq) "GLOB ?1" 0) 0)
+      (match (car (sr/renderedsql-params pfx-sq))
+        ((s/DwValStr pv) (equal pv "a[*][?][[]b*"))
+        (_ nil))
+      (match hi-esc ((res/Err (s/DwErrInvalidArg _)) t) (_ nil))
+      (fx>= (string-find like-pg "LIKE $1 ESCAPE ''" 0) 0)
+      (fx>= (string-find like-sq "LIKE ?1" 0) 0)
+      (fx< (string-find like-sq "ESCAPE ''" 0) 0)
+      (fx>= (string-find off-pg "LIMIT ALL OFFSET 2" 0) 0)
+      (fx>= (string-find off-sq "LIMIT -1 OFFSET 2" 0) 0))))
+
+;; Verify disjunctive/conjunctive side-predicate extraction, multi-way unique-key join slice, and partitioned COUNT(DISTINCT).
+(def p2-multijoin-regress () -> bool
+  (let* (;; 1. Disjunctive OR / conjunctive AND side-predicate extraction (soundness + non-total rejection).
+         (b1 (p/PredAnd (p/PredCmp (p/CmpEq) (p/ExprCol 4) (p/ExprLit (s/DwValI64 2)))
+                        (p/PredCmp (p/CmpGe) (p/ExprCol 1) (p/ExprLit (s/DwValI64 10)))))
+         (b2 (p/PredAnd (p/PredCmp (p/CmpEq) (p/ExprCol 5) (p/ExprLit (s/DwValI64 7)))
+                        (p/PredCmp (p/CmpLe) (p/ExprCol 1) (p/ExprLit (s/DwValI64 20)))))
+         (or-both (p/PredOr b1 b2))
+         (rp (au/dw-extract-side-pred or-both 3 7 3))
+         (lp (au/dw-extract-side-pred or-both 0 3 0))
+         ;; Mixed OR where one branch has no right-side conjunct must return nil (cannot drop rows).
+         (or-partial (p/PredOr b1 (p/PredCmp (p/CmpEq) (p/ExprCol 1) (p/ExprLit (s/DwValI64 5)))))
+         (rp-nil (au/dw-extract-side-pred or-partial 3 7 3))
+         ;; Non-total predicate (BinDivChecked) must NOT be extracted.
+         (impure-p (p/PredCmp (p/CmpEq) (p/ExprBin (p/BinDivChecked) (p/ExprCol 4) (p/ExprLit (s/DwValI64 0)))
+                              (p/ExprLit (s/DwValI64 1))))
+         (rp-impure (au/dw-extract-side-pred impure-p 3 7 3))
+         ;; 2. Multi-way unique-key INNER join with payload gather + post-filter vs 3VL reference.
+         (lsc (match (s/dw-make-schema "lf" (s/dw-pvec-from-list (list (s/make-dwcoldef "k1" (s/DwI64) nil)
+                                                                       (s/make-dwcoldef "k2" (s/DwI64) nil)
+                                                                       (s/make-dwcoldef "v" (s/DwI64) nil))) (pvec-empty))
+                ((res/Ok sc) sc) ((res/Err _) (error "lsc"))))
+         (r1sc (match (s/dw-make-schema "r1" (s/dw-pvec-from-list (list (s/make-dwcoldef "rk1" (s/DwI64) nil)
+                                                                        (s/make-dwcoldef "a" (s/DwI32) nil))) (pvec-empty))
+                 ((res/Ok sc) sc) ((res/Err _) (error "r1sc"))))
+         (r2sc (match (s/dw-make-schema "r2" (s/dw-pvec-from-list (list (s/make-dwcoldef "rk2" (s/DwI64) nil)
+                                                                        (s/make-dwcoldef "b" (s/DwI32) nil))) (pvec-empty))
+                 ((res/Ok sc) sc) ((res/Err _) (error "r2sc"))))
+         (ltbl (re/dw-rows->table "lf" (s/dw-pvec-from-list (list "k1" "k2" "v"))
+                 (list (s/dw-pvec-from-list (list (s/DwValI64 1) (s/DwValI64 10) (s/DwValI64 100)))
+                       (s/dw-pvec-from-list (list (s/DwValI64 2) (s/DwValI64 20) (s/DwValI64 200)))
+                       (s/dw-pvec-from-list (list (s/DwValI64 3) (s/DwValI64 10) (s/DwValI64 300))))))
+         (r1tbl (re/dw-rows->table "r1" (s/dw-pvec-from-list (list "rk1" "a"))
+                  (list (s/dw-pvec-from-list (list (s/DwValI64 1) (s/DwValI32 7)))
+                        (s/dw-pvec-from-list (list (s/DwValI64 2) (s/DwValI32 8))))))
+         (r2tbl (re/dw-rows->table "r2" (s/dw-pvec-from-list (list "rk2" "b"))
+                  (list (s/dw-pvec-from-list (list (s/DwValI64 10) (s/DwValI32 7)))
+                        (s/dw-pvec-from-list (list (s/DwValI64 20) (s/DwValI32 9))))))
+         (dup-tbl (re/dw-rows->table "dup" (s/dw-pvec-from-list (list "rk1" "a"))
+                    (list (s/dw-pvec-from-list (list (s/DwValI64 1) (s/DwValI32 7)))
+                          (s/dw-pvec-from-list (list (s/DwValI64 1) (s/DwValI32 8))))))
+         (mb1 (sj/dw-mp-build r1tbl 0 0))
+         (mb2 (sj/dw-mp-build r2tbl 1 0))
+         (mb-dup (sj/dw-mp-build dup-tbl 0 0))
+         (mp-ok (if (or (null mb1) (null mb2)) nil
+                  (let* ((bs (list mb1 mb2))
+                         (po (sj/dw-mp-sort-probe-order bs))
+                         (jsc (sj/dw-mp-join-schema lsc bs))
+                         (bpv (pvec-push (pvec-push (pvec-empty) mb1) mb2))
+                         (work (vec/dw-vec-collect-stripe-work ltbl nil))
+                         ;; Post-filter: r1.a == r2.b (cols 4 and 6 in joined schema [k1,k2,v,rk1,a,rk2,b]) -> only row 0!
+                         (post (p/PredCmp (p/CmpEq) (p/ExprCol 4) (p/ExprCol 6))))
+                    (match (sj/dw-mp-join-slice lsc jsc work (car po) (cdr po) bpv post 0 (pvec-len work))
+                      ((res/Err _) nil)
+                      ((res/Ok chs) (fx= (chunk-rows chs 0 0) 1))))))
+         ;; 3. Partitioned COUNT(DISTINCT) p-only slice + merge-part parity with full merge.
+         (cdtbl (re/dw-rows->table "cd" (s/dw-pvec-from-list (list "g0" "g1" "g2" "v"))
+                  (list (s/dw-pvec-from-list (list (s/DwValI32 1) (s/DwValI32 2) (s/DwValI32 3) (s/DwValI64 10)))
+                        (s/dw-pvec-from-list (list (s/DwValI32 1) (s/DwValI32 2) (s/DwValI32 3) (s/DwValI64 10)))
+                        (s/dw-pvec-from-list (list (s/DwValI32 1) (s/DwValI32 2) (s/DwValI32 3) (s/DwValI64 20)))
+                        (s/dw-pvec-from-list (list (s/DwValI32 2) (s/DwValI32 2) (s/DwValI32 3) (s/DwValI64 30))))))
+         (cdpl (ext/dw-ext-plan-grp-cd cdtbl (s/dw-pvec-from-list (list 0 1 2))
+                 (s/dw-pvec-from-list (list (p/make-dwaggspec (p/AggCountDistinct) 3 nil "cnt")))))
+         (cd-ok (if (null cdpl) nil
+                  (let* ((sc (c/dwtable-schema cdtbl))
+                         (its (au/dw-tbl-all-items-st (c/dwtable-stripes cdtbl) 0 (pvec-len (c/dwtable-stripes cdtbl)) (pvec-empty))))
+                    (match (ext/dw-ext-grp-cd-slice-ponly sc cdpl its 0 (pvec-len its))
+                      ((res/Err _) nil)
+                      ((res/Ok st)
+                       (let* ((sts (list st))
+                              (r0 (ext/dw-ext-grp-cd-finalize cdpl (ext/dw-ext-grp-cd-merge-part sts 0 2)))
+                              (r1 (ext/dw-ext-grp-cd-finalize cdpl (ext/dw-ext-grp-cd-merge-part sts 1 2))))
+                         (fx= (fx+ (length r0) (length r1)) 2))))))))
+    (and (not (null rp)) (not (null lp)) (null rp-nil) (null rp-impure)
+         (null mb-dup) mp-ok cd-ok)))
+
+;; Direct smoke checks on dw.aql_exec_agg, dw.aql_exec_semi, and dw.aql_exec_util.
+(def exec-helper-smoke () -> bool
+  (let ((fk (av/dw-match-f64-expr (p/ExprCol 2)))
+        (inl (sj/dw-semi-inline-build (tables) "c0" 1 (p/PlanScan "t" (pvec-empty) nil) (p/PlanScan "t" (pvec-empty) nil)))
+        (sl (au/dw-hash-i64-slot 42 63)))
+    (and (match fk ((av/F64Col 2) t) (_ nil))
+      (null inl)
+      (fx>= sl 0)
+      (fx<= sl 63))))
+
+;; Runs every group; any failure raises with its label.
+(def main () -> str
+  (if (and (zone-differential) (zone-prunes) (between-dec64) (fixed-f32-zone)
+           (join-scope) (offset-and-neg-limit) (topn-fallible-proj)
+           (sql-render-regress) (exec-helper-smoke) (p2-multijoin-regress))
+    "DW_R56_OK ALL_TESTS_PASSED"
+    "FAIL dw r56"))

@@ -1,0 +1,3 @@
+;; regress: modes=eval
+(def |__xa_f64_str| (x) x)
+(def main () 7)

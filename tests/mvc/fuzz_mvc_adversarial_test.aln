@@ -1,0 +1,1061 @@
+;;; tests/mvc/fuzz_mvc_adversarial_test.aln -- Deterministic adversarial fuzz + hardening suite for AlienMVC
+;;; Covers mvc.{core,router,params,session,controller,stream,job,app,model} + web.html SafeHtmlFragment:
+;;;   1. Path traversal, percent-encoding, slug/id boundaries & bearer-scope consistency (seeded + targeted)
+;;;   2. Oversized/deeply-nested forms & JSON, NUL/empty keys, method-override & fixnum boundary strings (>2^60, <-2^60, -0)
+;;;   3. Duplicate Cookie smuggling, PreVerified cross-config/method/path/cookie/clock replay, CSRF Origin/Fetch-Metadata
+;;;      edge cases (Origin: null, subdomain spoofs, mixed-case, duplicate headers), and 64-byte BREACH mask tampering
+;;;   4. SafeHtmlFragment injection attempts, StreamOp validation & SSE/WS header/query smuggling
+;;;   5. Cron malformed expressions (*/0, 60, inverted 5-2, impossible Feb 31) & seeded parser fuzzing
+;;;   6. Live ACR SSE StreamBroker topic auth/hijack/revoke/disconnect/cap-reclaim stress
+;;;   7. Live ACR job lease-epoch expiry fencing & multi-worker concurrent claim/complete races
+;;;   8. Live ACR TCP HTTP/1.1 keep-alive pipelining, pre-body upload-DoS (413/403/401/501/417) & live cookie smuggling
+;;; Run with:
+;;;   build/alien --acr --strict-types -O2 --lib-dir lib --file tests/mvc/fuzz_mvc_adversarial_test.aln --run main
+;;; main prints "PASS fuzz_mvc_adversarial_test (...)" and returns 42 when every check passes.
+
+(import result :as res)
+(import acr_net :as net)
+(import crypto :as crypto)
+(import json :as json)
+(import json_scan :as scan)
+(import mvc.app :as app)
+(import mvc.changeset :as cs)
+(import mvc.controller :as ctrl)
+(import mvc.core :as core)
+(import mvc.job :as job)
+(import mvc.migrate :as mig)
+(import mvc.model :as mdl)
+(import mvc.params :as params)
+(import mvc.router :as routes)
+(import mvc.session :as sess)
+(import mvc.stream :as stream)
+(import mvc.test_acr :as http)
+(import mvc.types :as mvc)
+(import web.html :as html)
+(import web.mw :as mw)
+(import web.proxy :as proxy)
+(import web.types :as wt)
+(import webauth :as jwt)
+
+;; ---------------------------------------------------------------------------
+;; 0. Helpers & Deterministic PRNG
+;; ---------------------------------------------------------------------------
+
+;; Abort immediately with the failing probe label.
+(def- chk ((label str) (ok bool)) -> bool
+  (if ok t (error (cat "FAIL: " label))))
+
+;; Unwrap Result or fail with label.
+(def- (must a b) ((label str) (r (res/Result a b))) -> a
+  (match r ((res/Ok v) v) ((res/Err e) (error (cat "FAIL: " label ": " (str e))))))
+
+;; True iff r is Err.
+(def- (err-p a b) ((r (res/Result a b))) -> bool
+  (match r ((res/Err _) t) (_ nil)))
+
+;; True iff needle occurs inside hay.
+(def- has-p ((hay str) (needle str)) -> bool
+  (fx>= (string-find hay needle 0) 0))
+
+;; True iff pred holds for at least one element of xs.
+(def- (any-p a) ((xs (list a)) (pred (fn (a) bool))) -> bool
+  (cond ((null xs) nil) ((funcall pred (car xs)) t) (t (any-p (cdr xs) pred))))
+
+;; Repeat string s n times.
+(def- rep ((s str) (n i64)) -> str
+  (rep-loop s n (strbuf-new (fx* (len s) (if (fx> n 0) n 0)))))
+
+;; Accumulator loop for rep.
+(def- rep-loop ((s str) (n i64) (sb !strbuf)) -> str
+  (if (fx<= n 0) (strbuf-to-str sb) (rep-loop s (fx- n 1) (strbuf-push-str! sb s))))
+
+;; One xorshift step kept inside 48 positive fixnum bits.
+(def- rng-next ((x i64)) -> i64
+  (let* ((a (fxand (fxxor x (fxshl x 13)) 281474976710655))
+         (b (fxxor a (fxshr a 7)))
+         (c (fxand (fxxor b (fxshl b 17)) 281474976710655)))
+    (if (fx= c 0) 88172645463325252 c)))
+
+;; Index in 0..n-1 derived from PRNG state x.
+(def- rng-pick ((x i64) (n i64)) -> i64
+  (fxmod (fxshr x 5) n))
+
+;; Hostile MVC token alphabet: traversal, escapes, delimiters, controls, JSON, HTML and bad UTF-8.
+(def- mvc-tokens () -> (vec str)
+  (vec ".." "." "%2e" "%2E" "%2f" "%2F" "%5c" "%00" "%zz" "%" "%2" "/" "\\" (bytes-byte 0) (bytes-byte 1) "\r" "\n"
+       "\t" " " "&" "=" "+" ";" "\"" "'" "<" ">" "<script>" "javascript:" "u-" "_csrf" "_method" "{" "}" "[" "]" ":"
+       "," "-" "*" "0" "60" "99999999999999999999" "a" "b" "null" (bytes-byte 255) (bytes-byte 192)))
+
+;; Build a random string of k tokens from tv, returning (string . next-state).
+(def- rand-str ((x i64) (k i64) (tv (vec str)) (sb !strbuf)) -> (pair str i64)
+  (if (fx<= k 0)
+    (cons (strbuf-to-str sb) x)
+    (let ((x1 (rng-next x)))
+      (rand-str x1 (fx- k 1) tv (strbuf-push-str! sb (at tv (rng-pick x1 (len tv))))))))
+
+;; Synthetic HTTP/1.1 WebReq for pure router, params, session and controller tests.
+(def- mk-req ((method str) (path str) (query str) (hs (list (pair str str))) (body str)) -> wt/WebReq
+  (wt/make-webreq (wt/ProtoH1) method path query "app.example" hs #()
+    (if (equal body "") (wt/ReqEmpty) (wt/ReqBytes body)) "" "" 0 ""))
+
+;; ---------------------------------------------------------------------------
+;; 1. Router, Path Traversal, Percent-Encoding & Bearer-Scope Isolation
+;; ---------------------------------------------------------------------------
+
+;; Compile a test route table with static, slug, i64 and bearer-scoped routes.
+(def- fuzz-routes () -> routes/MvcRoutes
+  (must "build fuzz routes"
+    (routes/mvc__build-routes
+      (list (core/make-routedoc "GET" "/" "f/home" 'session 'html "home")
+            (core/make-routedoc "POST" "/posts" "f/create" 'session 'html "create")
+            (core/make-routedoc "PUT" "/posts" "f/put" 'session 'html "put")
+            (core/make-routedoc "DELETE" "/posts" "f/del" 'session 'html "del")
+            (core/make-routedoc "GET" "/items/:slug<str>" "f/slug" 'session 'html "slug")
+            (core/make-routedoc "GET" "/num/:id<i64>" "f/num" 'session 'html "num")
+            (core/make-routedoc "POST" "/api/items" "f/api-create" 'bearer 'json "api-create")
+            (core/make-routedoc "GET" "/api/items/:slug<str>" "f/api-slug" 'bearer 'json "api-slug"))
+      (routes/mvc__bearer-scopes (list "/api")))))
+
+;; True iff a route match returned MvcRouteHit.
+(def- route-hit-p ((o routes/MvcRouteOutcome)) -> bool
+  (match o ((routes/MvcRouteHit _ _) t) (_ nil)))
+
+;; True iff a route match returned MvcRouteBad.
+(def- route-bad-p ((o routes/MvcRouteOutcome)) -> bool
+  (match o ((routes/MvcRouteBad _) t) (_ nil)))
+
+;; Path traversal, invalid percent-encoding, slug/id builders and bearer-scope prefix checks.
+(def- test-router-adversarial () -> i64
+  (let* ((rt (fuzz-routes))
+         (sc (routes/mvcroutes-scopes rt))
+         (bad-captures (list "/items/%2e" "/items/%2e%2e" "/items/%2E%2E" "/items/%2f" "/items/%2F" "/items/a%2fb"
+                             "/items/%5c" "/items/a\\b" "/items/%00" (cat "/items/a" (bytes-byte 0) "b")
+                             "/items/%zz" "/items/%" "/items/%2" "/items/%g0" "/items/%ff"
+                             "/api/items/%2e%2e" "/api/items/%2f" "/api/items/%00" "/api/items/%zz"))
+         (miss-paths (list "" "items/ok" "/items/." "/items/.." "/items/../posts" "/items//ok" "/items/ok/"
+                           "/%61pi/items" "/api/../posts" "/num/-1" "/num/1000000000000000000" "/num/abc")))
+    (chk "route-bad-captures-all-400"
+      (not (any-p bad-captures (lambda ((p str)) -> bool (not (route-bad-p (routes/mvc-route-match rt "GET" p)))))))
+    (chk "route-traversal-never-hits"
+      (not (any-p miss-paths (lambda ((p str)) -> bool (route-hit-p (routes/mvc-route-match rt "GET" p))))))
+    (chk "route-trace-405"
+      (match (routes/mvc-route-match rt "TRACE" "/") ((routes/MvcRouteMethod _) t) (_ nil)))
+    (chk "route-valid-slug-decodes"
+      (match (routes/mvc-route-match rt "GET" "/items/hello%20world")
+        ((routes/MvcRouteHit _ caps) (equal (get-or caps "slug" "") "hello world"))
+        (_ nil)))
+    (chk "slug-rejects-traversal-and-siblings"
+      (and (err-p (routes/mvc__slug "" nil)) (err-p (routes/mvc__slug "." nil)) (err-p (routes/mvc__slug ".." nil))
+           (err-p (routes/mvc__slug "a/b" nil)) (err-p (routes/mvc__slug "a\\b" nil))
+           (err-p (routes/mvc__slug (cat "a" (bytes-byte 0)) nil))
+           (err-p (routes/mvc__slug (bytes-byte 255) nil))
+           (err-p (routes/mvc__slug "new" (list "new" "edit")))))
+    (chk "id-rejects-neg-overflow-and-sibling"
+      (and (err-p (routes/mvc__id -1 nil)) (err-p (routes/mvc__id 1000000000000000000 nil))
+           (err-p (routes/mvc__id 7 (list "7"))) (not (err-p (routes/mvc__id 0 nil)))
+           (not (err-p (routes/mvc__id 999999999999999999 nil)))))
+    (chk "bearer-scope-boundary"
+      (and (eq (routes/bearer-scope-lookup sc "/api") 'bearer)
+           (eq (routes/bearer-scope-lookup sc "/api/items") 'bearer)
+           (eq (routes/bearer-scope-lookup sc "/api-evil") 'session)
+           (eq (routes/bearer-scope-lookup sc "/%61pi/items") 'session)))
+    7))
+
+;; Seeded fuzz over route matching: any hit must have a safe, valid-UTF8 capture free of /, \, NUL, . and ..
+(def- fuzz-router ((rt routes/MvcRoutes) (x i64) (n i64) (tv (vec str)) (acc i64)) -> i64
+  (if (fx<= n 0)
+    acc
+    (let* ((r (rand-str x 4 tv (strbuf-new 16)))
+           (path (cat "/items/" (car r)))
+           (ok (match (routes/mvc-route-match rt "GET" path)
+                 ((routes/MvcRouteHit _ caps)
+                  (let ((v (get-or caps "slug" "")))
+                    (and (fx> (len v) 0) (not (equal v ".")) (not (equal v ".."))
+                         (fx< (bytes-find-byte v 0 47) 0) (fx< (bytes-find-byte v 0 92) 0)
+                         (fx< (bytes-find-byte v 0 0) 0) (scan/valid-utf8-p v))))
+                 (_ t))))
+      (chk (cat "fuzz-router-" (str n)) ok)
+      (fuzz-router rt (cdr r) (fx- n 1) tv (fx+ acc 1)))))
+
+;; ---------------------------------------------------------------------------
+;; 2. Params, Oversized/Deeply-Nested Forms & Fixnum Boundaries
+;; ---------------------------------------------------------------------------
+
+;; Build a form body "k0=1&k1=1&..." with n distinct fields.
+(def- many-fields ((i i64) (n i64) (sb !strbuf)) -> str
+  (if (fx>= i n)
+    (strbuf-to-str sb)
+    (let* (((s1 !strbuf) (if (fx= i 0) sb (strbuf-push-byte! sb 38)))
+           ((s2 !strbuf) (strbuf-push-str! s1 (cat "k" (str i) "=1"))))
+      (many-fields (fx+ i 1) n s2))))
+
+;; Build a JSON object {"k0":0,"k1":1,...} with n distinct keys.
+(def- many-json-keys ((i i64) (n i64) (sb !strbuf)) -> str
+  (if (fx>= i n)
+    (strbuf-to-str (strbuf-push-byte! sb 125))
+    (let* (((s1 !strbuf) (if (fx= i 0) (strbuf-push-byte! sb 123) (strbuf-push-byte! sb 44)))
+           ((s2 !strbuf) (strbuf-push-str! s1 (cat "\"k" (str i) "\":" (str i)))))
+      (many-json-keys (fx+ i 1) n s2))))
+
+;; Invalid percent-encoding, oversized/deeply-nested payloads, NUL/empty keys, method overrides & fixnum edges.
+(def- test-params-and-fixnums () -> i64
+  (let* ((bad-ints (list "" "-" "+" "+0" "+1" "-0" "-00" "-01" "00" "01" " 1" "1 " "1\n" (cat "1" (bytes-byte 0))
+                         "1.0" "0x10" "1e5" "1000000000000000000" "-1000000000000000000"
+                         "1152921504606846976" "1152921504606846977" "-1152921504606846977"
+                         "2305843009213693952" "-2305843009213693952" "9223372036854775807" "-9223372036854775808"
+                         "99999999999999999999999"))
+         (bad-esc (list "a=%2" "a=%" "a=%zz" "%zz=1" "a%00b=1" "=val" "u-=val" (cat "a" (bytes-byte 255) "=1")
+                        (cat "a=" (bytes-byte 255))))
+         (deep33 (cat (rep "[" 33) "0" (rep "]" 33)))
+         (deep120 (cat (rep "{\"a\":" 120) "1" (rep "}" 120)))
+         (over-q (cat "a=" (rep "x" (wt/WEB-MAX-REQ-LINE))))
+         (over-f (cat "a=" (rep "x" (wt/WEB-DEFAULT-BODY-BYTES))))
+         (mp-file "--b\r\nContent-Disposition: form-data; name=\"f\"; filename=\"a.txt\"\r\n\r\nhi\r\n--b--\r\n")
+         (mp-bad-esc "--b\r\nContent-Disposition: form-data; name=\"a%zz\"\r\n\r\nhi\r\n--b--\r\n")
+         (mp-nul "--b\r\nContent-Disposition: form-data; name=\"a%00b\"\r\n\r\nhi\r\n--b--\r\n"))
+    (chk "fixnum-bad-all-rejected" (not (any-p bad-ints (lambda ((s str)) -> bool (not (null (core/parse-i64-strict s)))))))
+    (chk "fixnum-good-edges"
+      (and (equal (core/parse-i64-strict "0") 0) (equal (core/parse-i64-strict "1") 1)
+           (equal (core/parse-i64-strict "-1") -1)
+           (equal (core/parse-i64-strict "999999999999999999") 999999999999999999)
+           (equal (core/parse-i64-strict "-999999999999999999") -999999999999999999)))
+    (chk "params-bad-escapes-rejected"
+      (not (any-p bad-esc (lambda ((q str)) -> bool (not (err-p (params/params-parse-query q)))))))
+    (chk "params-over-query-413"
+      (match (params/params-parse-query over-q) ((res/Err e) (fx= (params/params-error-status e) 413)) (_ nil)))
+    (chk "params-over-form-413"
+      (match (params/params-parse-form over-f) ((res/Err e) (fx= (params/params-error-status e) 413)) (_ nil)))
+    (chk "params-over-256-fields" (err-p (params/params-parse-form (many-fields 0 257 (strbuf-new 2048)))))
+    (chk "params-256-fields-ok" (not (err-p (params/params-parse-form (many-fields 0 256 (strbuf-new 2048))))))
+    (chk "params-key-over-128" (err-p (params/params-parse-form (cat (rep "k" 129) "=1"))))
+    (chk "params-u-spelling-conflict" (err-p (params/params-parse-form "title=a&u-title=b")))
+    (chk "params-dup-csrf-rejected" (err-p (params/params-parse-form "_csrf=a&_csrf=b")))
+    (chk "params-dup-method-rejected" (err-p (params/params-parse-form "_method=PUT&_method=DELETE")))
+    (chk "params-method-override-hardened"
+      (let ((bad-m (must "bad-m" (params/params-parse-form "_method=TRACE")))
+            (ok-m (must "ok-m" (params/params-parse-form "_method=DELETE"))))
+        (and (err-p (params/params-effective-method 'session "POST" 'form bad-m))
+             (equal (params/params-effective-method 'session "POST" 'form ok-m) (res/Ok "DELETE"))
+             (equal (params/params-effective-method 'bearer "POST" 'form ok-m) (res/Ok "POST"))
+             (equal (params/params-effective-method 'session "POST" 'json ok-m) (res/Ok "POST")))))
+    (chk "params-multipart-file-and-escapes"
+      (and (err-p (params/params-parse-multipart "multipart/form-data; boundary=b" mp-file))
+           (err-p (params/params-parse-multipart "multipart/form-data; boundary=b" mp-bad-esc))
+           (err-p (params/params-parse-multipart "multipart/form-data; boundary=b" mp-nul))))
+    (chk "params-json-depth-and-size"
+      (and (err-p (params/params-parse-json deep33)) (err-p (params/params-parse-json deep120))
+           (err-p (params/params-parse-json (cat "\"" (rep "x" (wt/WEB-DEFAULT-BODY-BYTES)) "\"")))
+           (err-p (params/params-parse-body (mk-req "POST" "/" "" (list (cons "Content-Type" "application/json"))
+                                              (many-json-keys 0 257 (strbuf-new 4096)))))))
+    (chk "params-json-empty-and-nul-key-rejected"
+      (and (err-p (params/params-parse-body (mk-req "POST" "/" "" (list (cons "Content-Type" "application/json"))
+                                              "{\"\":\"v\"}")))
+           (err-p (params/params-parse-body (mk-req "POST" "/" "" (list (cons "Content-Type" "application/json"))
+                                              "{\"a\\u0000b\":\"v\"}")))
+           (err-p (params/params-parse-body (mk-req "POST" "/" "" (list (cons "Content-Type" "application/json"))
+                                              (cat "{\"" (rep "k" 129) "\":1}"))))))
+    (chk "changeset-utf8-and-format-caps"
+      (let* ((c0 (cs/cs-for-create 'item 1))
+             (c1 (cs/validate-utf8-length c0 "name" (bytes-byte 255) 1 10))
+             (c2 (cs/validate-format c0 "name" "a" (rep "a" 257)))
+             (c3 (cs/validate-format c0 "name" (rep "a" 16385) "a+")))
+        (and (not (cs/cs-valid-p c1)) (not (cs/cs-valid-p c2)) (not (cs/cs-valid-p c3)))))
+    16))
+
+;; Seeded fuzz over params parsers and parse-i64-strict: never crashes and accepted keys are non-empty NUL-free UTF-8.
+(def- fuzz-params ((x i64) (n i64) (tv (vec str)) (acc i64)) -> i64
+  (if (fx<= n 0)
+    acc
+    (let* ((r (rand-str x 5 tv (strbuf-new 24)))
+           (s (car r))
+           (q-ok (match (params/params-parse-query s)
+                   ((res/Err _) t)
+                   ((res/Ok rp)
+                    (not (any-p (core/rawparams-keys rp)
+                           (lambda ((k str)) -> bool
+                             (or (equal k "") (fx>= (bytes-find-byte k 0 0) 0) (not (scan/valid-utf8-p k)))))))))
+           (i-ok (let ((v (core/parse-i64-strict s)))
+                   (or (null v) (and (fx>= v -999999999999999999) (fx<= v 999999999999999999) (not (equal s "-0"))))))
+           (j-ok (match (params/params-parse-json s) ((res/Err _) t) ((res/Ok _) t))))
+      (chk (cat "fuzz-params-" (str n)) (and q-ok i-ok j-ok))
+      (fuzz-params (cdr r) (fx- n 1) tv (fx+ acc 1)))))
+
+;; ---------------------------------------------------------------------------
+;; 3. Session, Duplicate Cookie Smuggling, PreVerified Replay, CSRF & BREACH Mask Tampering
+;; ---------------------------------------------------------------------------
+
+;; Build a deterministic SessionCfg (TLS or plain) from a distinct master secret and origin.
+(def- mk-sess-cfg ((master str) (origin str) (tls bool)) -> sess/SessionCfg
+  (let* ((ks (must "derive keys" (sess/session-derive-keys master "db-fuzz-1" "k1")))
+         (cc (mw/make-cookiecfg "session" "k1" (put (map) "k1" (sess/sessionkeys-cookie-aead-key ks))
+               "app.example" tls 3600 "Lax")))
+    (sess/make-sessioncfg cc (sess/sessionkeys-csrf-hmac-key ks) origin 86400)))
+
+;; Build a deterministic MvcEntropy with a specific 32-byte CSRF mask byte mbyte.
+(def- mk-entropy ((sid-tag str) (mbyte i64)) -> mvc/MvcEntropy
+  (let ((sid (crypto/base64url-nopad-encode (sub (cat sid-tag "0123456789abcdef") 0 16))))
+    (must "mk-entropy" (mvc/mvc-entropy-make "nonce0123456789abcdef" sid (rep (bytes-byte mbyte) 32)))))
+
+;; Extract cookie value from a Set-Cookie header ("name=val; ...").
+(def- cookie-val ((set-cookie str)) -> str
+  (sub set-cookie (fx+ (bytes-find-byte set-cookie 0 61) 1) (bytes-find-byte set-cookie 0 59)))
+
+;; Flip bit 0 of byte idx inside raw 64-byte token, returning a fresh 86-char base64url string.
+(def- flip-byte-b64 ((raw str) (idx i64)) -> str
+  (let* ((b (fxxor (byte raw idx) 1))
+         (mut (cat (sub raw 0 idx) (bytes-byte b) (sub raw (fx+ idx 1) (len raw)))))
+    (crypto/base64url-nopad-encode mut)))
+
+;; Verify that flipping any single byte i..63 of a BREACH-masked CSRF token fails verification.
+(def- test-breach-flips ((cfg sess/SessionCfg) (sd mvc/SessionData) (origin str) (raw str) (i i64)) -> i64
+  (if (fx>= i 64)
+    64
+    (let* ((tampered (flip-byte-b64 raw i))
+           (rq (mk-req "POST" "/posts" ""
+                 (list (cons "Origin" origin) (cons "Sec-Fetch-Site" "same-origin") (cons "X-CSRF-Token" tampered))
+                 "")))
+      (chk (cat "breach-flip-byte-" (str i)) (err-p (sess/session-csrf-check cfg sd rq (core/rawparams-empty))))
+      (test-breach-flips cfg sd origin raw (fx+ i 1)))))
+
+;; Duplicate Cookie smuggling, CSRF Origin/Fetch-Metadata edge cases and BREACH mask tampering.
+(def- test-session-csrf-and-cookies () -> i64
+  (let* ((origin "https://app.example")
+         (cfg (mk-sess-cfg "0123456789abcdef0123456789abcdef" origin t))
+         (cc (sess/sessioncfg-cookie cfg))
+         (ent1 (mk-entropy "sid-alpha-000001" 65))
+         (ent2 (mk-entropy "sid-alpha-000001" 90))
+         (sd (must "start session" (sess/session-start cfg ent1 1000)))
+         (n0 (must "nonce0" (sess/mvc-nonce-encode 1 0 1)))
+         (n1 (must "nonce1" (sess/mvc-nonce-encode 1 0 2)))
+         (c1 (cookie-val (must "seal c1" (sess/session-cookie-seal cc n0 sd 1000))))
+         (sd2 (must "start session 2" (sess/session-start cfg (mk-entropy "sid-bravo-000002" 66) 1000)))
+         (c2 (cookie-val (must "seal c2" (sess/session-cookie-seal cc n1 sd2 1000))))
+         (tok1 (must "csrf tok1" (sess/session-csrf-token (sess/sessioncfg-csrf-key cfg) (mvc/sessiondata-sid sd) ent1)))
+         (tok2 (must "csrf tok2" (sess/session-csrf-token (sess/sessioncfg-csrf-key cfg) (mvc/sessiondata-sid sd) ent2)))
+         (raw1 (must "decode tok1" (crypto/base64url-nopad-decode tok1)))
+         (bad-origins (list (list (cons "Origin" "null"))
+                            (list (cons "Origin" "null") (cons "Sec-Fetch-Site" "same-origin"))
+                            (list (cons "Origin" "https://app.example.evil.com"))
+                            (list (cons "Origin" "https://evil-app.example"))
+                            (list (cons "Origin" "https://app.example:443"))
+                            (list (cons "Origin" "http://app.example"))
+                            (list (cons "Origin" "https://app.example/"))
+                            (list (cons "Origin" "https://APP.EXAMPLE"))
+                            (list (cons "Origin" "https://app.example "))
+                            (list (cons "Sec-Fetch-Site" "Same-Origin"))
+                            (list (cons "Sec-Fetch-Site" "SAME-ORIGIN"))
+                            (list (cons "Sec-Fetch-Site" "cross-site"))
+                            (list (cons "Sec-Fetch-Site" "same-site"))
+                            (list (cons "Sec-Fetch-Site" "none"))
+                            (list (cons "Origin" origin) (cons "Sec-Fetch-Site" "cross-site"))
+                            (list (cons "Origin" origin) (cons "Origin" "https://evil.example"))
+                            (list (cons "Sec-Fetch-Site" "same-origin") (cons "Sec-Fetch-Site" "cross-site"))
+                            nil)))
+    ;; Duplicate Cookie smuggling (single header and split headers) rejected; distinct split cookies allowed.
+    (chk "cookie-dup-same-hdr-rejected"
+      (err-p (sess/session-read cc (mk-req "POST" "/posts" ""
+               (list (cons "Cookie" (cat "__Host-session=" c1 "; __Host-session=" c2))) "") 1001)))
+    (chk "cookie-dup-identical-rejected"
+      (err-p (sess/session-read cc (mk-req "POST" "/posts" ""
+               (list (cons "Cookie" (cat "__Host-session=" c1 "; __Host-session=" c1))) "") 1001)))
+    (chk "cookie-dup-split-hdr-rejected"
+      (err-p (sess/session-read cc (mk-req "POST" "/posts" ""
+               (list (cons "Cookie" (cat "__Host-session=" c1)) (cons "cookie" (cat "__Host-session=" c2))) "") 1001)))
+    (chk "cookie-split-distinct-allowed"
+      (match (sess/session-read cc (mk-req "POST" "/posts" ""
+               (list (cons "Cookie" "theme=dark") (cons "cookie" (cat "__Host-session=" c1))) "") 1001)
+        ((res/Ok s) (and (not (null s)) (equal (mvc/sessiondata-sid s) (mvc/sessiondata-sid sd))))
+        (_ nil)))
+    ;; Origin and Fetch Metadata edge cases.
+    (chk "csrf-bad-origins-all-rejected"
+      (not (any-p bad-origins (lambda ((hs (list (pair str str)))) -> bool
+                                (sess/session-origin-ok-p (mk-req "POST" "/posts" "" hs "") origin)))))
+    (chk "csrf-mixed-case-header-names-ok"
+      (not (err-p (sess/session-csrf-check cfg sd
+                    (mk-req "POST" "/posts" ""
+                      (list (cons "oRiGiN" origin) (cons "sEc-FeTcH-sItE" "same-origin") (cons "x-CsRf-ToKeN" tok1)) "")
+                    (core/rawparams-empty)))))
+    (chk "csrf-dup-x-csrf-token-rejected"
+      (err-p (sess/session-csrf-check cfg sd
+               (mk-req "POST" "/posts" ""
+                 (list (cons "Origin" origin) (cons "X-CSRF-Token" tok1) (cons "x-csrf-token" tok1)) "")
+               (core/rawparams-empty))))
+    ;; BREACH randomization & tampering.
+    (chk "breach-distinct-masks-differ" (and (not (equal tok1 tok2)) (fx= (len tok1) 86) (fx= (len tok2) 86)))
+    (chk "breach-second-mask-verifies"
+      (not (err-p (sess/session-csrf-check cfg sd
+                    (mk-req "POST" "/posts" "" (list (cons "Origin" origin) (cons "X-CSRF-Token" tok2)) "")
+                    (core/rawparams-empty)))))
+    (chk "breach-wrong-sid-fails"
+      (err-p (sess/session-csrf-check cfg sd2
+               (mk-req "POST" "/posts" "" (list (cons "Origin" origin) (cons "X-CSRF-Token" tok1)) "")
+               (core/rawparams-empty))))
+    (chk "breach-truncated-and-padded-fail"
+      (and (err-p (sess/session-csrf-check cfg sd
+                    (mk-req "POST" "/posts" "" (list (cons "Origin" origin) (cons "X-CSRF-Token" (sub tok1 0 85))) "")
+                    (core/rawparams-empty)))
+           (err-p (sess/session-csrf-check cfg sd
+                    (mk-req "POST" "/posts" "" (list (cons "Origin" origin) (cons "X-CSRF-Token" (cat tok1 "A"))) "")
+                    (core/rawparams-empty)))
+           (err-p (sess/session-csrf-check cfg sd
+                    (mk-req "POST" "/posts" "" (list (cons "Origin" origin) (cons "X-CSRF-Token" (cat tok1 ",x"))) "")
+                    (core/rawparams-empty)))))
+    (chk "breach-header-vs-hidden-conflict"
+      (err-p (sess/session-csrf-check cfg sd
+               (mk-req "POST" "/posts" "" (list (cons "Origin" origin) (cons "X-CSRF-Token" tok1)) "")
+               (core/rawparams-from-pairs (list (cons "_csrf" tok2))))))
+    (fx+ 12 (test-breach-flips cfg sd origin raw1 0))))
+
+;; PreVerified cross-config, cross-method, cross-path, cross-cookie, cross-clock and bearer replay rejection.
+(def- test-preverified-replay () -> i64
+  (let* ((rt (fuzz-routes))
+         (origin "https://app.example")
+         (scfg1 (mk-sess-cfg "0123456789abcdef0123456789abcdef" origin t))
+         (scfg2 (mk-sess-cfg "fedcba9876543210fedcba9876543210" origin t))
+         (jkey1 "jwt-secret-key-0123456789abcdef!")
+         (jkey2 "jwt-secret-key-fedcba9876543210!")
+         (jp1 (mw/make-jwtprofile (mw/PinHs256) jkey1 "iss-1" "aud-1" 3600))
+         (jp2 (mw/make-jwtprofile (mw/PinHs256) jkey2 "iss-1" "aud-1" 3600))
+         (dcfg1 (ctrl/make-mvcdispatchcfg scfg1 'stateless jp1))
+         (dcfg2 (ctrl/make-mvcdispatchcfg scfg2 'stateless jp2))
+         (ent (mk-entropy "sid-preverify-01" 42))
+         (sd (must "pv start" (sess/session-start scfg1 ent 1000)))
+         (n0 (must "pv nonce0" (sess/mvc-nonce-encode 1 1 1)))
+         (n1 (must "pv nonce1" (sess/mvc-nonce-encode 1 1 2)))
+         (ck (cookie-val (must "pv seal" (sess/session-cookie-seal (sess/sessioncfg-cookie scfg1) n0 sd 1000))))
+         (tok (must "pv csrf" (sess/session-csrf-token (sess/sessioncfg-csrf-key scfg1) (mvc/sessiondata-sid sd) ent)))
+         (hs-ok (list (cons "Origin" origin) (cons "Sec-Fetch-Site" "same-origin")
+                      (cons "Content-Type" "application/x-www-form-urlencoded")
+                      (cons "Cookie" (cat "__Host-session=" ck)) (cons "X-CSRF-Token" tok)))
+         (req-s (mk-req "POST" "/posts" "" hs-ok "title=ok"))
+         (pv-s (must "pre-verify session" (ctrl/mvc-pre-verify-session dcfg1 req-s 1001)))
+         (jtok (must "sign jwt" (jwt/jwt-sign-hs256 jkey1 "{\"iss\":\"iss-1\",\"aud\":\"aud-1\",\"sub\":\"u42\",\"iat\":1000,\"exp\":1600}")))
+         (req-b (mk-req "POST" "/api/items" "" (list (cons "Authorization" (cat "Bearer " jtok))
+                                                    (cons "Content-Type" "application/json")) "{\"x\":1}"))
+         (pv-b (ctrl/mvc-pre-verify-bearer dcfg1 req-b 1001))
+         (env-at (lambda ((ts i64)) -> wt/ReqEnv (wt/make-reqenv ts (fx* ts 1000) "nonce0123456789abcdef" nil "" "")))
+         (lookup (lambda ((_s mvc/SessionData)) -> (res/Result mvc/AuthUser wt/WebErr)
+                   (res/Ok (mvc/make-authuser 0 'none 0))))
+         (act (lambda ((_id i64) (ctx mvc/MvcCtx)) -> mvc/MvcResp
+                (ctrl/render-status 200 (cat (mvc/mvcctx-effective-method ctx) ":" (wt/reqenv-principal (mvc/mvcctx-env ctx)))))))
+    ;; Baseline valid PreVerified dispatches succeed.
+    (chk "pv-session-baseline"
+      (fx= 200 (wt/webresp-status (ctrl/mvc-dispatch-pure-pre dcfg1 rt req-s (funcall env-at 1001) ent n1 pv-s lookup act))))
+    (chk "pv-bearer-baseline"
+      (and (not (null pv-b))
+           (fx= 200 (wt/webresp-status (ctrl/mvc-dispatch-pure-pre dcfg1 rt req-b (funcall env-at 1001) ent n1 pv-b lookup act)))))
+    ;; Cross-config replay: pv-s minted under dcfg1 must NOT authorize dcfg2 (different cookie key).
+    (chk "pv-session-cross-cfg-403"
+      (fx= 403 (wt/webresp-status (ctrl/mvc-dispatch-pure-pre dcfg2 rt req-s (funcall env-at 1001) ent n1 pv-s lookup act))))
+    ;; Cross-cookie replay: removing or mutating the Cookie header must NOT reuse pv-s.
+    (chk "pv-session-cross-cookie-403"
+      (let ((req-tamper (mk-req "POST" "/posts" ""
+                          (list (cons "Origin" origin) (cons "Content-Type" "application/x-www-form-urlencoded")
+                                (cons "Cookie" "__Host-session=forged") (cons "X-CSRF-Token" tok))
+                          "title=ok")))
+        (fx= 403 (wt/webresp-status (ctrl/mvc-dispatch-pure-pre dcfg1 rt req-tamper (funcall env-at 1001) ent n1 pv-s lookup act)))))
+    ;; Cross-method replay: pv-s minted for POST must NOT bypass verification on PUT with forged cookie.
+    (chk "pv-session-cross-method-403"
+      (let ((req-put (mk-req "PUT" "/posts" ""
+                       (list (cons "Origin" origin) (cons "Content-Type" "application/x-www-form-urlencoded")
+                             (cons "Cookie" "__Host-session=bad") (cons "X-CSRF-Token" tok))
+                       "title=ok")))
+        (fx= 403 (wt/webresp-status (ctrl/mvc-dispatch-pure-pre dcfg1 rt req-put (funcall env-at 1001) ent n1 pv-s lookup act)))))
+    ;; Cross-path replay: pv-s minted for /posts must NOT reuse on /other.
+    (chk "pv-session-cross-path-403"
+      (let ((req-p2 (mk-req "POST" "/other" ""
+                      (list (cons "Origin" origin) (cons "Content-Type" "application/x-www-form-urlencoded")
+                            (cons "Cookie" "__Host-session=bad") (cons "X-CSRF-Token" tok))
+                      "title=ok")))
+        (fx= 403 (wt/webresp-status (ctrl/mvc-dispatch-pure-pre dcfg1 rt req-p2 (funcall env-at 1001) ent n1 pv-s lookup act)))))
+    ;; Cross-clock replay: expired cookie at now=999999 must NOT be accepted via stale pv-s from now=1001.
+    (chk "pv-session-cross-clock-403"
+      (fx= 403 (wt/webresp-status (ctrl/mvc-dispatch-pure-pre dcfg1 rt req-s (funcall env-at 999999) ent n1 pv-s lookup act))))
+    ;; Duplicate Cookie smuggling even via mvc-pre-verify-session fails closed with 403.
+    (chk "pv-session-dup-cookie-403"
+      (let ((req-dup (mk-req "POST" "/posts" ""
+                       (list (cons "Origin" origin) (cons "Content-Type" "application/x-www-form-urlencoded")
+                             (cons "Cookie" (cat "__Host-session=" ck "; __Host-session=evil")) (cons "X-CSRF-Token" tok))
+                       "title=ok")))
+        (and (err-p (ctrl/mvc-pre-verify-session dcfg1 req-dup 1001))
+             (fx= 403 (wt/webresp-status (ctrl/mvc-dispatch-pure-pre dcfg1 rt req-dup (funcall env-at 1001) ent n1 pv-s lookup act))))))
+    ;; Bearer PreVerified cross-config, cross-header, cross-clock, cross-method and cross-path replay.
+    (chk "pv-bearer-cross-cfg-401"
+      (fx= 401 (wt/webresp-status (ctrl/mvc-dispatch-pure-pre dcfg2 rt req-b (funcall env-at 1001) ent n1 pv-b lookup act))))
+    (chk "pv-bearer-cross-header-401"
+      (let ((req-b2 (mk-req "POST" "/api/items" "" (list (cons "Authorization" "Bearer forged.jwt.sig")) "{}")))
+        (fx= 401 (wt/webresp-status (ctrl/mvc-dispatch-pure-pre dcfg1 rt req-b2 (funcall env-at 1001) ent n1 pv-b lookup act)))))
+    (chk "pv-bearer-cross-clock-401"
+      (fx= 401 (wt/webresp-status (ctrl/mvc-dispatch-pure-pre dcfg1 rt req-b (funcall env-at 999999) ent n1 pv-b lookup act))))
+    (chk "pv-bearer-dup-auth-400"
+      (let ((req-b3 (mk-req "POST" "/api/items" ""
+                      (list (cons "Authorization" (cat "Bearer " jtok)) (cons "authorization" "Bearer other")) "{}")))
+        (and (null (ctrl/mvc-pre-verify-bearer dcfg1 req-b3 1001))
+             (fx= 400 (wt/webresp-status (ctrl/mvc-dispatch-pure-pre dcfg1 rt req-b3 (funcall env-at 1001) ent n1 pv-b lookup act))))))
+    12))
+
+;; ---------------------------------------------------------------------------
+;; 4. SafeHtmlFragment Injection Attempts & Stream Wire Gates
+;; ---------------------------------------------------------------------------
+
+;; Open n nested <div> elements on builder b.
+(def- nest-divs ((b html/SafeHtmlBuilder) (n i64)) -> html/SafeHtmlBuilder
+  (if (fx<= n 0) b (nest-divs (html/html-sb-open b 'div) (fx- n 1))))
+
+;; SafeHtmlFragment rejects structural bypasses and escapes hostile markup; StreamOp & SSE gates fail closed.
+(def- test-fragment-and-stream-gates () -> i64
+  (let* ((hostile-b (html/html-sb-close
+                      (html/html-sb-text
+                        (html/html-sb-attr-url
+                          (html/html-sb-attr
+                            (html/html-sb-attr-id (html/html-sb-open (html/html-builder-new) 'a) "aw-live-root")
+                            'onclick "alert(1)")
+                          'href "javascript:alert(1)")
+                        "<script>alert(1)</script><img src=x onerror=alert(1)>")))
+         (frag-ok (must "hostile-b converts safely" (html/safehtml-to-fragment (html/html-sb-finish hostile-b))))
+         (fbytes (html/safehtml-fragment-bytes frag-ok))
+         (script-b (html/html-sb-text (html/html-sb-open (html/html-builder-new) 'script) "alert(1)"))
+         (script-bytes (html/safehtml-bytes (html/html-sb-finish script-b)))
+         (deep129 (html/html-sb-finish (nest-divs (html/html-builder-new) 129)))
+         (deep128 (html/html-sb-finish (nest-divs (html/html-builder-new) 128)))
+         (deep64 (html/html-sb-finish (nest-divs (html/html-builder-new) 64)))
+         (bad-chans (list "" "UPPER" "../etc" "ch/1" "ch 1" "ch\n" (rep "a" 65)))
+         (bad-tgts (list "" "aw-live-root" "div" "u-" "u-UPPER" "u-a b" "u-a/b" (cat "u-" (rep "a" 65))))
+         (tok "abcdefghijklmnopqrstuvwxyz012345"))
+    (chk "frag-escapes-script-and-drops-onclick"
+      (and (not (has-p fbytes "<script>")) (not (has-p fbytes "onclick")) (not (has-p fbytes "javascript:"))
+           (has-p fbytes "href=\"#blocked-url\"") (has-p fbytes "id=\"u-aw-live-root\"")
+           (has-p fbytes "&lt;script&gt;")))
+    (chk "frag-disallowed-script-tag-ignored" (not (has-p (wt/ascii-lower script-bytes) "<script")))
+    (chk "frag-depth-128-cap-and-embed-refusal"
+      (and (not (err-p (html/safehtml-to-fragment deep128)))
+           (equal (html/safehtml-bytes deep129) (html/safehtml-bytes deep128))
+           (err-p (html/html-sb-embed-checked (nest-divs (html/html-builder-new) 65) deep64))))
+    (chk "frag-doc-live-oversize-refused"
+      (and (err-p (html/safehtml-to-fragment (html/html-sb-finish (html/html-sb-open (html/html-builder-new) 'html))))
+           (err-p (html/safehtml-to-fragment (html/html-sb-finish (html/html-sb-open (html/html-builder-new) 'body))))
+           (err-p (html/safehtml-to-fragment (html/html-sb-finish (html/html-sb-live-root-open (html/html-builder-new)))))
+           (err-p (html/safehtml-to-fragment (html/html-sb-finish (html/html-sb-text (html/html-builder-new) (rep "a" 262145)))))))
+    (chk "stream-op-bad-channels-refused"
+      (not (any-p bad-chans (lambda ((c str)) -> bool (not (err-p (mvc/stream-op-make c 1 (mvc/StreamAppend) "u-list" frag-ok)))))))
+    (chk "stream-op-bad-targets-refused"
+      (not (any-p bad-tgts (lambda ((tg str)) -> bool (not (err-p (mvc/stream-op-make "chan:1" 1 (mvc/StreamAppend) tg frag-ok)))))))
+    (chk "stream-op-seq-and-frag-invariants"
+      (and (err-p (mvc/stream-op-make "chan:1" 0 (mvc/StreamAppend) "u-list" frag-ok))
+           (err-p (mvc/stream-op-make "chan:1" -5 (mvc/StreamAppend) "u-list" frag-ok))
+           (err-p (mvc/stream-op-make "chan:1" 1 (mvc/StreamAppend) "u-list" nil))
+           (err-p (mvc/stream-op-make "chan:1" 1 (mvc/StreamRemove) "u-list" frag-ok))
+           (not (err-p (mvc/stream-op-make "chan:1" 1 (mvc/StreamRemove) "u-list" nil)))))
+    (chk "sse-ws-headers-and-query-hardened"
+      (let ((origin "https://app.example")
+            (host "app.example"))
+        (and (not (stream/stream-sse-headers-ok-p (mk-req "POST" "/mvc/stream" "" (list (cons "Host" host)) "") origin host))
+             (not (stream/stream-sse-headers-ok-p (mk-req "GET" "/mvc/stream" "" (list (cons "Host" "evil.example")) "") origin host))
+             (not (stream/stream-sse-headers-ok-p (mk-req "GET" "/mvc/stream" ""
+                    (list (cons "Host" host) (cons "Host" host)) "") origin host))
+             (not (stream/stream-sse-headers-ok-p (mk-req "GET" "/mvc/stream" ""
+                    (list (cons "Host" host) (cons "Origin" "null")) "") origin host))
+             (not (stream/stream-sse-headers-ok-p (mk-req "GET" "/mvc/stream" ""
+                    (list (cons "Host" host) (cons "Sec-Fetch-Site" "cross-site")) "") origin host))
+             (not (stream/stream-ws-headers-ok-p (mk-req "GET" "/ws" "" (list (cons "Host" host)) "") origin host))
+             (stream/stream-ws-headers-ok-p (mk-req "GET" "/ws" ""
+               (list (cons "Host" host) (cons "Origin" origin) (cons "Sec-Fetch-Site" "same-origin")) "") origin host)
+             (err-p (stream/stream-sse-query (mk-req "GET" "/mvc/stream" (cat "grant=" tok "&grant=" tok "&channel=ch1") nil "")))
+             (err-p (stream/stream-sse-query (mk-req "GET" "/mvc/stream" (cat "grant=" tok "&channel=../x") nil "")))
+             (not (err-p (stream/stream-sse-query (mk-req "GET" "/mvc/stream" (cat "grant=" tok "&channel=ch:1") nil "")))))))
+    8))
+
+;; ---------------------------------------------------------------------------
+;; 5. Cron Malformed Expressions & Seeded Cron Fuzzing
+;; ---------------------------------------------------------------------------
+
+;; Malformed cron expressions fail closed; valid boundary expressions and impossible dates behave deterministically.
+(def- test-cron-adversarial () -> i64
+  (let ((bad (list "" "   " "* * * *" "* * * * * *" "*/0 * * * *" "5/0 * * * *" "1-5/0 * * * *" "*/-1 * * * *"
+                   "60 * * * *" "0 24 * * *" "0 0 0 * *" "0 0 32 * *" "0 0 * 0 *" "0 0 * 13 *" "0 0 * * 8"
+                   "5-2 * * * *" "0 10-1 * * *" "0 0 15-3 * * *" "0 0 1 6-2 *" "0 0 * * 7-0"
+                   "*/2/3 * * * *" "1-2-3 * * * *" "1, * * * *" ",1 * * * *" "1,,2 * * * *" "-1 * * * *"
+                   "00001 * * * *" "abc * * * *" "@bogus" " @daily " "0 0 * * *\n" "*/99999 * * * *"))
+        (feb31 (must "parse feb31" (job/cron-parse "0 0 31 2 *")))
+        (leap (must "parse leap" (job/cron-parse "0 0 29 2 *")))
+        (sun7 (must "parse dow 7" (job/cron-parse "0 0 * * 7")))
+        (vix (must "parse vixie or" (job/cron-parse "0 0 15 * 1"))))
+    (chk "cron-bad-all-rejected" (not (any-p bad (lambda ((e str)) -> bool (not (err-p (job/cron-parse e)))))))
+    (chk "cron-feb31-bounded-err" (err-p (job/cron-next feb31 1700000000)))
+    (chk "cron-leap-2024-found" (equal (job/cron-next leap 1704067200) (res/Ok 1709164800)))
+    (chk "cron-dow-7-matches-sunday" (job/cron-matches-p sun7 1704585600))
+    (chk "cron-vixie-or-matches-either"
+      (and (job/cron-matches-p vix 1705276800) (job/cron-matches-p vix 1704672000)))
+    (chk "cron-negative-time-rejected" (and (err-p (job/cron-next sun7 -1)) (err-p (job/cron-prev sun7 0))))
+    (chk "cron-schedule-validation"
+      (and (err-p (job/cron-schedule-make "" "* * * * *" "q" "j" "{}" 3))
+           (err-p (job/cron-schedule-make "s" "*/0 * * * *" "q" "j" "{}" 3))
+           (err-p (job/cron-schedule-make "s" "* * * * *" "bad|q" "j" "{}" 3))
+           (err-p (job/cron-schedule-make "s" "* * * * *" "q" "j" (rep "x" 65537) 3))
+           (err-p (job/cron-schedule-make "s" "* * * * *" "q" "j" "{}" 0))))
+    7))
+
+;; Seeded fuzz over cron-parse: random 5-token expressions never crash and valid parses evaluate cleanly.
+(def- fuzz-cron ((x i64) (n i64) (tv (vec str)) (acc i64)) -> i64
+  (if (fx<= n 0)
+    acc
+    (let* ((f0 (rand-str x 2 tv (strbuf-new 8)))
+           (f1 (rand-str (cdr f0) 2 tv (strbuf-new 8)))
+           (f2 (rand-str (cdr f1) 2 tv (strbuf-new 8)))
+           (f3 (rand-str (cdr f2) 2 tv (strbuf-new 8)))
+           (f4 (rand-str (cdr f3) 2 tv (strbuf-new 8)))
+           (expr (cat (car f0) " " (car f1) " " (car f2) " " (car f3) " " (car f4)))
+           (ok (match (job/cron-parse expr)
+                 ((res/Err _) t)
+                 ((res/Ok ce) (or (job/cron-matches-p ce 1700000040) (not (job/cron-matches-p ce 1700000040)))))))
+      (chk (cat "fuzz-cron-" (str n)) ok)
+      (fuzz-cron (cdr f4) (fx- n 1) tv (fx+ acc 1)))))
+
+;; ---------------------------------------------------------------------------
+;; 6. Live ACR: SSE Topic Auth / Hijack / Revoke / Disconnect Stress
+;; ---------------------------------------------------------------------------
+
+;; Coordination messages for live SSE subscriber stress actors.
+(data SseStressMsg
+  (SseResult (id i64) (attached bool) (ops i64) (revoked bool)))
+
+;; Build one valid StreamOp for channel ch at sequence seq.
+(def- mk-op ((ch str) (seq i64)) -> mvc/StreamOp
+  (let ((fr (must "mk-op frag" (html/safehtml-to-fragment
+              (html/html-sb-finish (html/html-sb-leaf (html/html-builder-new) 'li (cat "item-" (str seq))))))))
+    (must "mk-op" (mvc/stream-op-make ch seq (mvc/StreamAppend) "u-list" fr))))
+
+;; Drain SubOp events until SubRevoked, SubStop or timeout; returns (ops . revoked?).
+(def- sub-drain ((ops i64)) -> (pair i64 bool) !actors
+  (recv-match
+    ((stream/SubOp _) (sub-drain (fx+ ops 1)))
+    ((stream/SubResync _) (sub-drain ops))
+    ((stream/SubRevoked) (cons ops t))
+    ((stream/SubStop) (cons ops nil))
+    ((:after 1500) (cons ops nil))))
+
+;; Subscriber worker: attach with grant, either crash immediately (crash-p) or drain until revoke/stop.
+(def- sse-worker ((brk stream/StreamBroker) (rq stream/StreamAttachReq) (wid i64) (crash-p bool)
+                  (main (pid SseStressMsg))) -> bool (!io !actors)
+  (let (((me (pid stream/StreamSubEvent)) (self)))
+    (match (stream/stream-attach brk rq me)
+      ((res/Err _) (progn (send main (SseResult wid nil 0 nil)) nil))
+      ((res/Ok _sid)
+       (if crash-p
+         (progn (send main (SseResult wid t 0 nil)) (error "sse-worker: deliberate crash"))
+         (let ((res0 (sub-drain 0)))
+           (send main (SseResult wid t (car res0) (cdr res0)))
+           t))))))
+
+;; Wait for k SseResult messages, returning (attached-count . revoked-count).
+(def- await-sse ((k i64) (att i64) (rev i64)) -> (pair i64 i64) !actors
+  (if (fx<= k 0)
+    (cons att rev)
+    (recv-match
+      ((SseResult _ a _ rv) (await-sse (fx- k 1) (if a (fx+ att 1) att) (if rv (fx+ rev 1) rev)))
+      ((:after 4000) (cons att rev)))))
+
+;; Poll broker until total subscribers equals want (tries x 20 ms).
+(def- await-broker-total ((brk stream/StreamBroker) (ch str) (want i64) (tries i64)) -> i64 (!io !actors)
+  (let ((info (stream/stream-broker-info brk ch 0)))
+    (cond
+      ((null info) -1)
+      ((or (fx= (stream/streaminfo-total-subs info) want) (fx<= tries 0)) (stream/streaminfo-total-subs info))
+      (t (recv-match ((:after 20) (await-broker-total brk ch want (fx- tries 1))))))))
+
+;; Mint & spawn k crashing subscribers to verify monitor DOWN slot reclamation under a tight cap.
+(def- spawn-crash-subs ((brk stream/StreamBroker) (main (pid SseStressMsg)) (i i64) (k i64) (now i64)) -> bool (!io !actors)
+  (if (fx>= i k)
+    t
+    (let* ((tok (cat "crashtoken0123456789_" (str i)))
+           (g (must "crash grant" (stream/stream-grant-make tok 90 1 "sid-crash-90" "room:crash" 0 now 30)))
+           (rq (stream/make-streamattachreq tok 90 1 "sid-crash-90" "room:crash" now)))
+      (chk (cat "mint-crash-" (str i)) (stream/stream-grant-mint brk g now))
+      (spawn (lambda () -> bool (sse-worker brk rq i t main)) nil)
+      (spawn-crash-subs brk main (fx+ i 1) k now))))
+
+;; Live SSE topic auth/hijack, single-use grants, cap reclamation on crash and synchronous revocation stress.
+(def- test-live-sse-stress () -> i64 (!io !actors !try)
+  (let* ((brk (stream/stream-broker-start 4 12))
+         ((me (pid SseStressMsg)) (self))
+         (now 2000)
+         (g1 (must "g1" (stream/stream-grant-make "granttoken_victim_0001" 10 2 "sid-v10" "room:alpha" 0 now 30)))
+         (g2 (must "g2" (stream/stream-grant-make "granttoken_victim_0002" 10 2 "sid-v10" "room:alpha" 0 now 30)))
+         (g3 (must "g3" (stream/stream-grant-make "granttoken_other_00003" 20 1 "sid-u20" "room:alpha" 0 now 30)))
+         (g4 (must "g4" (stream/stream-grant-make "granttoken_anon_000004" 0 0 "sid-anon-4" "room:alpha" 0 now 30))))
+    (chk "sse-mint-all" (and (stream/stream-grant-mint brk g1 now) (stream/stream-grant-mint brk g2 now)
+                             (stream/stream-grant-mint brk g3 now) (stream/stream-grant-mint brk g4 now)))
+    ;; Hijack attempts with wrong uid, wrong epoch, wrong sid, wrong channel must fail WITHOUT burning g1.
+    (chk "sse-hijack-wrong-uid"
+      (err-p (stream/stream-attach brk (stream/make-streamattachreq "granttoken_victim_0001" 99 2 "sid-v10" "room:alpha" now) (self))))
+    (chk "sse-hijack-wrong-epoch"
+      (err-p (stream/stream-attach brk (stream/make-streamattachreq "granttoken_victim_0001" 10 1 "sid-v10" "room:alpha" now) (self))))
+    (chk "sse-hijack-wrong-sid"
+      (err-p (stream/stream-attach brk (stream/make-streamattachreq "granttoken_victim_0001" 10 2 "sid-evil" "room:alpha" now) (self))))
+    (chk "sse-hijack-wrong-chan"
+      (err-p (stream/stream-attach brk (stream/make-streamattachreq "granttoken_victim_0001" 10 2 "sid-v10" "room:beta" now) (self))))
+    ;; Victim attaches with g1, g2; other user with g3; anonymous with g4.
+    (spawn (lambda () -> bool (sse-worker brk (stream/make-streamattachreq "granttoken_victim_0001" 10 2 "sid-v10" "room:alpha" now) 1 nil me)) nil)
+    (spawn (lambda () -> bool (sse-worker brk (stream/make-streamattachreq "granttoken_victim_0002" 10 2 "sid-v10" "room:alpha" now) 2 nil me)) nil)
+    (spawn (lambda () -> bool (sse-worker brk (stream/make-streamattachreq "granttoken_other_00003" 20 1 "sid-u20" "room:alpha" now) 3 nil me)) nil)
+    (spawn (lambda () -> bool (sse-worker brk (stream/make-streamattachreq "granttoken_anon_000004" 0 0 "sid-anon-4" "room:alpha" now) 4 nil me)) nil)
+    (chk "sse-four-attached" (fx= (await-broker-total brk "room:alpha" 4 100) 4))
+    ;; Replay of spent grant g1 fails closed.
+    (chk "sse-spent-grant-refused"
+      (err-p (stream/stream-attach brk (stream/make-streamattachreq "granttoken_victim_0001" 10 2 "sid-v10" "room:alpha" now) (self))))
+    ;; Publish 3 contiguous ops + revoke uid 10 (min-epoch 3) and anon sid-anon-4.
+    (stream/stream-publish brk (mk-op "room:alpha" 1))
+    (stream/stream-publish brk (mk-op "room:alpha" 2))
+    (stream/stream-publish brk (mk-op "room:alpha" 3))
+    (chk "sse-revoke-uid10-ok" (stream/stream-revoke brk 10 3 nil (fx+ now 3600)))
+    (chk "sse-revoke-anon-ok" (stream/stream-revoke brk 0 0 "sid-anon-4" (fx+ now 3600)))
+    ;; Minting a new grant for revoked uid 10 epoch 2 or revoked sid-anon-4 fails closed.
+    (let ((g-rev1 (must "g-rev1" (stream/stream-grant-make "granttoken_revoked_001" 10 2 "sid-v10" "room:alpha" 3 now 30)))
+          (g-rev2 (must "g-rev2" (stream/stream-grant-make "granttoken_revoked_002" 0 0 "sid-anon-4" "room:alpha" 3 now 30))))
+      (chk "sse-mint-revoked-uid-refused" (not (stream/stream-grant-mint brk g-rev1 now)))
+      (chk "sse-mint-revoked-sid-refused" (not (stream/stream-grant-mint brk g-rev2 now))))
+    ;; Only uid 20 remains subscribed; collect the 3 revoked workers first so crash results stay separate.
+    (chk "sse-only-unrevoked-left" (fx= (await-broker-total brk "room:alpha" 1 100) 1))
+    (let ((rev-res (await-sse 3 0 0)))
+      (chk "sse-three-revoked-cleanly" (and (fx= (car rev-res) 3) (fx= (cdr rev-res) 3))))
+    ;; Crash 4 subscribers for uid 90 (at the exact per-principal cap 4), verify monitor DOWN reclaims all 4 slots.
+    (spawn-crash-subs brk me 0 4 now)
+    (let* ((crash-res (await-sse 4 0 0))
+           (reclaimed (await-broker-total brk "room:crash" 1 100)))
+      (chk "sse-crash-reclaimed" (and (fx= (car crash-res) 4) (fx= reclaimed 1))))
+    ;; Stop broker so remaining uid 20 exits cleanly via SubStop.
+    (stream/stream-broker-stop brk)
+    (let ((done (await-sse 1 0 0)))
+      (chk "sse-remaining-worker-stopped" (and (fx= (car done) 1) (fx= (cdr done) 0))))
+    15))
+
+;; ---------------------------------------------------------------------------
+;; 7. Live ACR: Job Lease-Epoch Expiry Fencing & Multi-Worker Races
+;; ---------------------------------------------------------------------------
+
+;; Result message from one concurrent job-race worker.
+(data JobRaceMsg
+  (JrDone (claimed i64) (completed i64) (fenced i64)))
+
+;; Enqueue one job into queue q with max-attempts ma.
+(def- enq-job ((repo mdl/MvcRepo) (q str) (name str) (idem str) (ma i64)) -> i64 (!io !actors)
+  (let ((ji (must "mk-ji" (job/make-job-insert q name "{}" idem ma 0))))
+    (must "enq-job" (job/enqueue-job! repo ji))))
+
+;; Worker racing to claim and complete jobs in queue q, also probing stale epoch 0 fencing.
+(def- race-worker ((repo mdl/MvcRepo) (q str) (steps i64) (cl i64) (co i64) (fe i64)
+                   (main (pid JobRaceMsg))) -> bool (!io !actors)
+  (if (fx<= steps 0)
+    (progn (send main (JrDone cl co fe)) t)
+    (match (job/job-claim-next! repo q 5000)
+      ((res/Ok j)
+       (if (null j)
+         (progn (send main (JrDone cl co fe)) t)
+         (let* ((jid (job/mvcjob-id j))
+                (ep (job/mvcjob-lease-epoch j))
+                (stale-ok (match (job/job-complete! repo jid (fx- ep 1)) ((res/Err (core/RepoErrConflict _)) 1) (_ 0)))
+                (done-ok (match (job/job-complete! repo jid ep) ((res/Ok _) 1) (_ 0))))
+           (race-worker repo q (fx- steps 1) (fx+ cl 1) (fx+ co done-ok) (fx+ fe stale-ok) main))))
+      ((res/Err _) (race-worker repo q (fx- steps 1) cl co fe main)))))
+
+;; Spawn k concurrent job-race workers.
+(def- spawn-race-workers ((repo mdl/MvcRepo) (q str) (k i64) (main (pid JobRaceMsg))) -> bool (!io !actors)
+  (if (fx<= k 0)
+    t
+    (progn
+      (spawn (lambda () -> bool (race-worker repo q 20 0 0 0 main)) nil)
+      (spawn-race-workers repo q (fx- k 1) main))))
+
+;; Collect k JobRaceMsg replies into (claimed . (completed . fenced)).
+(def- await-race ((k i64) (cl i64) (co i64) (fe i64)) -> (tuple i64 i64 i64) !actors
+  (if (fx<= k 0)
+    (vec cl co fe)
+    (recv-match
+      ((JrDone a b c) (await-race (fx- k 1) (fx+ cl a) (fx+ co b) (fx+ fe c)))
+      ((:after 5000) (vec cl co fe)))))
+
+;; Enqueue n jobs into queue q.
+(def- enq-many ((repo mdl/MvcRepo) (q str) (i i64) (n i64)) -> bool (!io !actors)
+  (if (fx>= i n) t (progn (enq-job repo q (cat "j" (str i)) "" 2) (enq-many repo q (fx+ i 1) n))))
+
+;; Deterministic lease-epoch expiry races, DLQ exhaustion and concurrent multi-worker claim/complete race.
+(def- test-live-job-lease-races () -> i64 (!io !actors !try !fs-ro !fs)
+  (let* ((repo (must "start job repo" (http/test-job-repo-start 10000)))
+         (r (res/from-try
+              (xa-try
+                (lambda () -> i64
+                  ;; Input validation & duplicate idempotency rejection.
+                  (chk "job-bad-inputs"
+                    (and (err-p (job/make-job-insert "" "j" "{}" "" 1 0))
+                         (err-p (job/make-job-insert "a|b" "j" "{}" "" 1 0))
+                         (err-p (job/make-job-insert "q" "" "{}" "" 1 0))
+                         (err-p (job/make-job-insert "q" "j" (rep "x" 65537) "" 1 0))
+                         (err-p (job/make-job-insert "q" "j" "{}" "" 0 0))))
+                  (let* ((jid1 (enq-job repo "leaseq" "work" "idem-1" 2))
+                         (dup-r (job/enqueue-job! repo (must "dup ji" (job/make-job-insert "leaseq" "work" "{}" "idem-1" 2 0))))
+                         (c1 (must "claim 1" (job/job-claim-next! repo "leaseq" 500))))
+                    (chk "job-dup-idem-conflict" (match dup-r ((res/Err (core/RepoErrConflict _)) t) (_ nil)))
+                    (if (null c1)
+                      (error "FAIL: job-claim1-ok")
+                      (let ((ep1 (job/mvcjob-lease-epoch c1)))
+                        (chk "job-claim1-ok" (fx= (job/mvcjob-id c1) jid1))
+                        ;; Expire epoch 1 -> every mutation under ep1 is fenced before and after reclaim!
+                        (must "expire ep1" (http/test-expire-job-lease! repo c1))
+                        (chk "job-ep1-renew-fenced"
+                          (match (job/job-renew-lease! repo jid1 ep1 500) ((res/Err (core/RepoErrConflict _)) t) (_ nil)))
+                        (chk "job-ep1-complete-fenced"
+                          (match (job/job-complete! repo jid1 ep1) ((res/Err (core/RepoErrConflict _)) t) (_ nil)))
+                        (chk "job-ep1-fail-fenced"
+                          (match (job/job-fail-or-retry! repo jid1 ep1 "late" 100) ((res/Err (core/RepoErrConflict _)) t) (_ nil)))
+                        ;; Reclaim advances epoch to ep2 > ep1; ep2 fails at max-attempts=2 -> moves to DLQ.
+                        (let ((c2 (must "claim 2" (job/job-claim-next! repo "leaseq" 500))))
+                          (if (null c2)
+                            (error "FAIL: job-claim2-epoch-bumped")
+                            (let ((ep2 (job/mvcjob-lease-epoch c2)))
+                              (chk "job-claim2-epoch-bumped" (fx> ep2 ep1))
+                              (chk "job-ep1-still-fenced-after-reclaim"
+                                (match (job/job-complete! repo jid1 ep1) ((res/Err (core/RepoErrConflict _)) t) (_ nil)))
+                              (chk "job-ep2-renew-ok" (not (err-p (job/job-renew-lease! repo jid1 ep2 500))))
+                              (chk "job-ep2-fail-to-dlq" (not (err-p (job/job-fail-or-retry! repo jid1 ep2 "boom" 100))))
+                              (chk "job-gone-from-active" (null (must "job-get" (job/job-get repo jid1))))
+                              (chk "job-in-dlq" (fx= (len (must "dlq" (job/job-list-dlq repo "leaseq" 10))) 1))))))))
+                  ;; 8 concurrent workers racing over 16 jobs: every job claimed and completed exactly once.
+                  (enq-many repo "raceq" 0 16)
+                  (let* (((me (pid JobRaceMsg)) (self))
+                         (_sp (spawn-race-workers repo "raceq" 8 me))
+                         (tot (await-race 8 0 0 0)))
+                    (chk "job-race-exact-once"
+                      (and (fx= (at tot 0) 16) (fx= (at tot 1) 16) (fx= (at tot 2) 16)))
+                    (chk "job-race-queue-empty" (null (must "empty raceq" (job/job-claim-next! repo "raceq" 500))))
+                    13)))))
+         (stopped (mdl/mvc-repo-stop repo)))
+    (chk "job-repo-stopped" stopped)
+    (must "job lease races" r)))
+
+;; ---------------------------------------------------------------------------
+;; 8. Live ACR TCP: HTTP/1.1 Keep-Alive Pipelining & Pre-Body Upload-DoS Enforcement
+;; ---------------------------------------------------------------------------
+
+;; Build routes for the live HTTP/1.1 pipelining & upload-DoS server.
+(def- live-routes () -> routes/MvcRoutes
+  (must "live routes"
+    (routes/mvc__build-routes
+      (list (core/make-routedoc "GET" "/" "live/home" 'session 'html "home")
+            (core/make-routedoc "POST" "/submit" "live/submit" 'session 'html "submit")
+            (core/make-routedoc "POST" "/api/ping" "live/api" 'bearer 'json "api"))
+      (routes/mvc__bearer-scopes (list "/api")))))
+
+;; Minimal action handler for live pipelining and cookie-smuggling probes.
+(def- live-action ((_svc app/MvcServices) (id i64) (ctx mvc/MvcCtx)) -> mvc/MvcResp (!io !actors !try !fs-ro !fs)
+  (case id
+    (0 (ctrl/render-status 200 (cat "OK:" (mvc/ctx-csrf ctx))))
+    (1 (ctrl/render-status 200 "SUBMITTED"))
+    (2 (ctrl/render-json 200 "{\"ok\":true}"))
+    (else (ctrl/render-status 500 "bad route"))))
+
+;; Read all bytes from fd until EOF or deadline-ms.
+(def- read-all-eof ((fd i64) (dl-ms i64) (acc (list str))) -> str !io
+  (let ((left (fx- dl-ms (fx/ (net/acr-monotonic-ns) 1000000))))
+    (if (fx<= left 0)
+      (bytes-concat (reverse acc))
+      (let ((chunk (net/acr-tcp-read-opt fd 8192 left)))
+        (if (or (null chunk) (equal chunk ""))
+          (bytes-concat (reverse acc))
+          (read-all-eof fd dl-ms (cons chunk acc)))))))
+
+;; Count non-overlapping occurrences of needle in hay.
+(def- count-substr ((hay str) (needle str) (pos i64) (acc i64)) -> i64
+  (let ((j (string-find hay needle pos)))
+    (if (fx< j 0) acc (count-substr hay needle (fx+ j (len needle)) (fx+ acc 1)))))
+
+;; Send a raw wire payload over a fresh loopback TCP connection, read until EOF, and return (elapsed-ms . wire).
+(def- raw-tcp-roundtrip ((port i64) (wire str) (timeout-ms i64)) -> (pair i64 str) !io
+  (let ((fd (net/acr-tcp-connect-opt "127.0.0.1" port 2000)))
+    (if (null fd)
+      (cons -1 "")
+      (let* ((t0 (fx/ (net/acr-monotonic-ns) 1000000))
+             (_w (net/acr-tcp-write-opt fd wire 2000))
+             (resp (read-all-eof fd (fx+ t0 timeout-ms) nil))
+             (ms (fx- (fx/ (net/acr-monotonic-ns) 1000000) t0)))
+        (net/acr-tcp-close fd)
+        (cons ms resp)))))
+
+;; Extract the first "sid=..." pair from a Set-Cookie response header.
+(def- first-cookie-pair ((hdr str)) -> str
+  (let ((semi (bytes-find-byte hdr 0 59)))
+    (if (fx< semi 0) hdr (sub hdr 0 semi))))
+
+;; Live TCP tests: keep-alive pipelining, pre-body upload-DoS (413/403/401/501/417) and live duplicate-cookie rejection.
+(def- test-live-http-pipelining-and-dos () -> i64 (!io !actors !try !fs-ro !fs)
+  (let* ((jkey "live-jwt-secret-0123456789abcdef")
+         (jp (mw/make-jwtprofile (mw/PinHs256) jkey "live-iss" "live-aud" 3600))
+         (cfg (app/make-mvcappcfg 0 "" "" (mig/DurableMemory) "live-master-secret-0123456789abcdef" nil "k1" nil
+                1 1 nil nil jp nil nil (proxy/trusted-proxy-empty-cfg) nil nil nil))
+         (h (must "boot live server" (app/mvc-serve cfg (live-routes) live-action)))
+         (port (app/mvc-app-port h))
+         (host (cat "127.0.0.1:" (str port)))
+         (origin (app/mvc-app-origin h))
+         (r (res/from-try
+              (xa-try
+                (lambda () -> i64
+                  ;; 1. Keep-alive pipelining: 4 requests in one TCP write -> 4 responses in order (200, 200, 401, 200).
+                  (let* ((pipe (cat "GET / HTTP/1.1\r\nHost: " host "\r\n\r\n"
+                                    "GET / HTTP/1.1\r\nHost: " host "\r\n\r\n"
+                                    "POST /api/ping HTTP/1.1\r\nHost: " host "\r\nContent-Length: 0\r\n\r\n"
+                                    "GET / HTTP/1.1\r\nHost: " host "\r\nConnection: close\r\n\r\n"))
+                         (pr (raw-tcp-roundtrip port pipe 4000))
+                         (w (cdr pr)))
+                    (chk "pipe-4-responses" (fx= (count-substr w "HTTP/1.1 " 0 0) 4))
+                    (chk "pipe-3-ok-1-401" (and (fx= (count-substr w "HTTP/1.1 200 OK" 0 0) 3)
+                                                (fx= (count-substr w "HTTP/1.1 401 Unauthorized" 0 0) 1))))
+                  ;; 2. Pipelined 400 closes connection immediately and drops trailing pipelined GET.
+                  (let* ((bad-pipe (cat "GET / HTTP/1.1\r\nHost: evil.invalid\r\n\r\n"
+                                        "GET / HTTP/1.1\r\nHost: " host "\r\nConnection: close\r\n\r\n"))
+                         (pr (raw-tcp-roundtrip port bad-pipe 4000)))
+                    (chk "pipe-400-drops-tail" (and (fx= (count-substr (cdr pr) "HTTP/1.1 " 0 0) 1)
+                                                    (has-p (cdr pr) "HTTP/1.1 400 "))))
+                  ;; 3. Pre-body upload-DoS: headers ONLY (no body bytes sent!) -> immediate 413/403/401/501/417 < 5000ms.
+                  (let* ((dos-413 (raw-tcp-roundtrip port
+                                    (cat "POST /submit HTTP/1.1\r\nHost: " host "\r\nContent-Type: application/x-www-form-urlencoded\r\n"
+                                         "Content-Length: 50000000\r\n\r\n") 6000))
+                         (dos-403 (raw-tcp-roundtrip port
+                                    (cat "POST /submit HTTP/1.1\r\nHost: " host "\r\nOrigin: " origin "\r\n"
+                                         "Content-Type: application/x-www-form-urlencoded\r\nContent-Length: 500000\r\n\r\n") 6000))
+                         (dos-401 (raw-tcp-roundtrip port
+                                    (cat "POST /api/ping HTTP/1.1\r\nHost: " host "\r\nContent-Type: application/json\r\n"
+                                         "Content-Length: 500000\r\n\r\n") 6000))
+                         (dos-501 (raw-tcp-roundtrip port
+                                    (cat "POST /submit HTTP/1.1\r\nHost: " host "\r\nTransfer-Encoding: chunked\r\n\r\n") 6000))
+                         (dos-417 (raw-tcp-roundtrip port
+                                    (cat "POST /submit HTTP/1.1\r\nHost: " host "\r\nExpect: 100-continue\r\nContent-Length: 10\r\n\r\n") 6000)))
+                    (chk "dos-prebody-413-fast" (and (fx< (car dos-413) 5000) (has-p (cdr dos-413) "HTTP/1.1 413 ")))
+                    (chk "dos-prebody-403-fast" (and (fx< (car dos-403) 5000) (has-p (cdr dos-403) "HTTP/1.1 403 ")))
+                    (chk "dos-prebody-401-fast" (and (fx< (car dos-401) 5000) (has-p (cdr dos-401) "HTTP/1.1 401 ")))
+                    (chk "dos-prebody-501-fast" (and (fx< (car dos-501) 5000) (has-p (cdr dos-501) "HTTP/1.1 501 ")))
+                    (chk "dos-prebody-417-fast" (and (fx< (car dos-417) 5000) (has-p (cdr dos-417) "HTTP/1.1 417 "))))
+                  ;; 4. Live TCP duplicate-cookie smuggling vs legitimate single cookie.
+                  (let* ((c0 (http/http-client port))
+                         (g (http/http-request c0 "GET" "/" nil ""))
+                         (tok (sub (http/httpreply-body g) 3 (len (http/httpreply-body g))))
+                         (ck (first-cookie-pair (or (http/http-header g "set-cookie") "")))
+                         (body (cat "u-_csrf=" tok "&x=1"))
+                         (hs-base (list (cons "Origin" origin) (cons "Sec-Fetch-Site" "same-origin")
+                                        (cons "Content-Type" "application/x-www-form-urlencoded")))
+                         (dup-r (http/http-request c0 "POST" "/submit"
+                                  (cons (cons "Cookie" (cat ck "; sid=smuggled")) hs-base) body))
+                         (ok-r (http/http-request c0 "POST" "/submit" (cons (cons "Cookie" ck) hs-base) body)))
+                    (chk "live-dup-cookie-403" (fx= (http/httpreply-status dup-r) 403))
+                    (chk "live-single-cookie-200" (fx= (http/httpreply-status ok-r) 200))
+                    10)))))
+         (stopped (app/mvc-drain-stop h 2000)))
+    (chk "live-server-stopped" (and stopped (app/mvc-app-stopped-p h)))
+    (must "live pipelining and dos" r)))
+
+;; Remove all files inside an isolated temporary database directory.
+(def- clean-dir-files ((dir str) (names (list str)) (ok bool)) -> bool !fs
+  (if (null names)
+    ok
+    (let ((name (car names)))
+      (if (or (equal name ".") (equal name ".."))
+        (clean-dir-files dir (cdr names) ok)
+        (clean-dir-files dir (cdr names) (and (sys-unlink (cat dir "/" name)) ok))))))
+
+;; Minimal stream configuration authorizing channel "live" with a static safe snapshot fragment.
+(def- root-stream-cfg () -> app/MvcStreamCfg
+  (app/make-mvcstreamcfg 2 4
+    (lambda ((_svc app/MvcServices) (_s mvc/SessionData) (ch str)) -> bool (equal ch "live"))
+    (lambda ((_ch str)) -> (list mdl/ReadSubOp) nil)
+    (lambda ((_ch str) (_vals (list mdl/ReadSubVal))) -> (? html/SafeHtmlFragment)
+      (match (html/safehtml-to-fragment
+               (html/html-sb-finish (html/html-sb-text (html/html-sb-open (html/html-builder-new) 'span) "snap-ok")))
+        ((res/Ok f) f)
+        ((res/Err _) nil)))))
+
+;; Mint a real sealed session cookie on a durable fixture DB before rebooting under bearer scope "/".
+(def- mint-durable-session-cookie ((dir str) (origin str) (auth str) (secret str) (jp mw/JwtProfile))
+    -> str (!io !actors !try !fs-ro !fs)
+  (let* ((rt (must "session-mint routes"
+               (routes/mvc__build-routes
+                 (list (core/make-routedoc "GET" "/" "live/home" 'session 'html "home"))
+                 (routes/mvc__bearer-scopes nil))))
+         (cfg (app/make-mvcappcfg 0 origin dir (mig/DurableTier2Sync) secret nil "k1" t
+                1 1 nil nil jp nil nil (proxy/trusted-proxy-empty-cfg) nil nil nil))
+         (h (must "boot session-mint server" (app/mvc-serve cfg rt live-action)))
+         (r (res/from-try
+              (xa-try
+                (lambda () -> str
+                  (let* ((c (http/http-client (app/mvc-app-port h)))
+                         (g (http/http-request c "GET" "/" (list (cons "Host" auth)) ""))
+                         (ck (first-cookie-pair (or (http/http-header g "set-cookie") ""))))
+                    (chk "root-scope-mint-200" (fx= (http/httpreply-status g) 200))
+                    (chk "root-scope-mint-cookie" (not (equal ck "")))
+                    ck)))))
+         (stopped (app/mvc-drain-stop h 2000)))
+    (chk "root-scope-mint-stopped" (and stopped (app/mvc-app-stopped-p h)))
+    (must "mint durable session cookie" r)))
+
+;; Regression test for app.aln admit-request: bearer scope "/" must not intercept /mvc/stream or /mvc/stream/snapshot.
+(def- test-live-bearer-root-stream-scope () -> i64 (!io !actors !try !fs-ro !fs)
+  (let* ((root (app/mvc-app-secret-env "ALIEN_MVC_TEST_DIR"))
+         (dir (cat (if (equal root "") "/tmp" root) "/alienmvc-fuzz-rootscope-"
+                   (crypto/base64url-nopad-encode (sys-random-bytes 16))))
+         (_mk (chk "root-scope-mkdir" (and (null (sys-stat dir)) (sys-mkdir dir))))
+         (auth "127.0.0.1:65001")
+         (origin (cat "http://" auth))
+         (secret "root-scope-stream-master-secret-0123")
+         (jp (mw/make-jwtprofile (mw/PinHs256) "live-jwt-secret-0123456789abcdef" "live-iss" "live-aud" 3600))
+         (out (res/from-try
+                (xa-try
+                  (lambda () -> i64
+                    (let* ((ck (mint-durable-session-cookie dir origin auth secret jp))
+                           (rt (must "root-bearer routes"
+                                 (routes/mvc__build-routes
+                                   (list (core/make-routedoc "POST" "/api/ping" "live/api" 'bearer 'json "api"))
+                                   (routes/mvc__bearer-scopes (list "/")))))
+                           (cfg (app/make-mvcappcfg 0 origin dir (mig/DurableTier2Sync) secret nil "k1" nil
+                                  1 1 nil nil jp (root-stream-cfg) nil (proxy/trusted-proxy-empty-cfg) nil nil nil))
+                           (h (must "boot root-bearer stream server" (app/mvc-serve cfg rt live-action)))
+                           (r (res/from-try
+                                (xa-try
+                                  (lambda () -> i64
+                                    (let* ((c (http/http-client (app/mvc-app-port h)))
+                                           (host-h (list (cons "Host" auth)))
+                                           (api-r (http/http-request c "POST" "/api/ping" host-h ""))
+                                           (unauth-snap (http/http-request c "GET" "/mvc/stream/snapshot?channel=live&min_seq=0" host-h ""))
+                                           (unauth-sse (http/http-request c "GET" "/mvc/stream?grant=0123456789abcdef012345&channel=live" host-h ""))
+                                           (auth-snap (http/http-request c "GET" "/mvc/stream/snapshot?channel=live&min_seq=0"
+                                                        (cons (cons "Cookie" ck) host-h) "")))
+                                      (chk "root-scope-bearer-active-401" (fx= (http/httpreply-status api-r) 401))
+                                      (chk "root-scope-snapshot-unauth-403" (fx= (http/httpreply-status unauth-snap) 403))
+                                      (chk "root-scope-sse-unauth-403" (fx= (http/httpreply-status unauth-sse) 403))
+                                      (chk "root-scope-snapshot-auth-200"
+                                        (and (fx= (http/httpreply-status auth-snap) 200)
+                                             (has-p (http/httpreply-body auth-snap) "\"snap_seq\":0")
+                                             (has-p (http/httpreply-body auth-snap) "snap-ok")))
+                                      9)))))
+                           (stopped (app/mvc-drain-stop h 2000)))
+                      (chk "root-scope-server-stopped" (and stopped (app/mvc-app-stopped-p h)))
+                      (must "root-bearer stream assertions" r))))))
+         (cleaned (and (clean-dir-files dir (sys-readdir dir) t) (null (sys-readdir dir)))))
+    (chk "root-scope-dir-cleaned" cleaned)
+    (must "live bearer root stream scope" out)))
+
+;; ---------------------------------------------------------------------------
+;; Entry point
+;; ---------------------------------------------------------------------------
+
+;; Run every adversarial MVC section and return 42 on full pass.
+(def main () -> i64 (!io !actors !try !fs-ro !fs)
+  (let* ((tv (mvc-tokens))
+         (t0 (net/acr-monotonic-ns))
+         (rt (fuzz-routes))
+         (p1 (fx+ (test-router-adversarial) (test-params-and-fixnums)))
+         (p2 (fx+ (test-session-csrf-and-cookies) (test-preverified-replay)))
+         (p3 (fx+ (test-fragment-and-stream-gates) (test-cron-adversarial)))
+         (fz (fx+ (fuzz-router rt 31 400 tv 0) (fx+ (fuzz-params 37 500 tv 0) (fuzz-cron 41 400 tv 0))))
+         (live (fx+ (fx+ (test-live-sse-stress) (test-live-job-lease-races))
+                    (fx+ (test-live-http-pipelining-and-dos) (test-live-bearer-root-stream-scope))))
+         (tot (fx+ (fx+ p1 p2) (fx+ p3 (fx+ fz live)))))
+    (print (cat "PASS fuzz_mvc_adversarial_test (" (str tot) " checks, "
+                (str (fx/ (fx- (net/acr-monotonic-ns) t0) 1000000)) " ms)"))
+    42))

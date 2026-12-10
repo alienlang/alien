@@ -1,0 +1,601 @@
+;;; tools/xao_linker/xa_xao_abi_entry.aln -- XIF1 `abi-entry` link checks for guard-eliding workers (W13-C shard).
+;;; Implements the Section 7.4 rules of docs/AIR-PARETO-W13-DESIGN.md over the final consumed relocation stream of
+;;; every linked object (fresh or decoded from packed XAO7 / XAO8): each `__air_w_<h16>_<name>` alias is pinned to one
+;;; defining object, and a relocation against one is accepted only as a checked direct call or jump. On x86-64 the shard
+;;; decodes the object's whole `.text` linearly from offset 0 with its own length decoder (no skip mechanism: the bytes
+;;; alone decide), requires every text definition and local text target on a decoded boundary, every `text-rel32`
+;;; field inside the trailing displacement or immediate of one instruction, and every `__air_w_` field to be the `rel32`
+;;; of a 5-byte `E8` / `E9` starting at `off - 1`. On AArch64 the packed relocation kind must be `CALL26` on a `bl`
+;;; word or `JUMP26` on a `b` word. A `cdata-rel64` (data or address) reference is always rejected, and so is any
+;;; reference whose provider carries no emitter `abi-desc` for the alias (none exists before W13-Z), so the check fails
+;;; closed. The check reads objects and writes nothing.
+
+;;; ----------------------------------------------------------------------------
+;;; x86-64 linear length decoder
+;;; ----------------------------------------------------------------------------
+;;; An instruction is `(vec start len disp-off disp-len imm-off imm-len op)` (offsets absolute, -1 when absent);
+;;; `op` is the primary opcode byte (256 + byte for `0F`, 768 / 1024 + byte for `0F38` / `0F3A`, 512 + byte for VEX,
+;;; 1280 + byte for EVEX), so a direct call is `op` 232 or 233 with no prefix and length 5.
+
+;; True for an accepted legacy prefix byte (lock, rep, segment and operand size). The address-size prefix `67` is
+;; rejected: no emitter uses it and it changes the length of `moffs` and ModRM forms, so accepting it could desync.
+(def xa-xao-ae-legacy-pfx-p ((b i64)) -> bool
+  (or (fx= b 240) (fx= b 242) (fx= b 243) (fx= b 46) (fx= b 54) (fx= b 62) (fx= b 38) (fx= b 100) (fx= b 101)
+      (fx= b 102)))
+
+;; Byte length of the ModRM operand (ModRM, SIB and displacement) at `p` of `t` bounded by `n`, as `(vec len dlen)`
+;; with the displacement length, or nil when truncated.
+(def xa-xao-ae-modrm ((tx str) (p i64) (n i64)) -> any
+  (if (fx>= p n)
+    nil
+    (let* ((m (at tx p))
+           (md (fxshr m 6))
+           (rm (fxand m 7))
+           (sib (and (not (fx= md 3)) (fx= rm 4)))
+           (base (if (and sib (fx< (fx+ p 1) n)) (fxand (at tx (fx+ p 1)) 7) -1))
+           (dl (cond
+                 ((fx= md 3) 0)
+                 ((fx= md 1) 1)
+                 ((fx= md 2) 4)
+                 ((and (fx= md 0) (fx= rm 5)) 4)
+                 ((and (fx= md 0) sib (fx= base 5)) 4)
+                 (t 0)))
+           (ln (fx+ 1 (fx+ (if sib 1 0) dl))))
+      (if (or (and sib (fx>= (fx+ p 1) n)) (fx> (fx+ p ln) n)) nil (vec ln dl)))))
+
+;; Operand shape of one-byte opcode `b` as `(vec modrm-p imm-len)` given REX.W `w` and an operand-size prefix `o16`,
+;; or nil for an opcode invalid in 64-bit mode. A negative immediate length `-k` marks `F6`/`F7`, whose `/0` and `/1`
+;; (`test`) carry a `k`-byte immediate. REX.W overrides `66`, so a 16-bit immediate needs `66` without REX.W; a
+;; `66`-prefixed `E8`/`E9` (a `rel16` form) is rejected outright.
+(def xa-xao-ae-op1 ((b i64) (w bool) (o16 bool)) -> any
+  (let ((iz (if (and o16 (not w)) 2 4)))
+    (cond
+      ((fx< b 64)
+       (let ((lo (fxand b 7)))
+         (cond
+           ((or (fx= b 6) (fx= b 7) (fx= b 14) (fx= b 22) (fx= b 23) (fx= b 30) (fx= b 31) (fx= b 39) (fx= b 47)
+                (fx= b 55) (fx= b 63) (fx= b 15))
+            nil)
+           ((fx< lo 4) (vec t 0))
+           ((fx= lo 4) (vec nil 1))
+           ((fx= lo 5) (vec nil iz))
+           (t nil))))
+      ((fx< b 80) nil)
+      ((fx< b 96) (vec nil 0))
+      ((fx= b 99) (vec t 0))
+      ((fx= b 104) (vec nil iz))
+      ((fx= b 105) (vec t iz))
+      ((fx= b 106) (vec nil 1))
+      ((fx= b 107) (vec t 1))
+      ((and (fx>= b 108) (fx<= b 111)) (vec nil 0))
+      ((and (fx>= b 112) (fx<= b 127)) (vec nil 1))
+      ((or (fx= b 128) (fx= b 131)) (vec t 1))
+      ((fx= b 129) (vec t iz))
+      ((and (fx>= b 132) (fx<= b 143)) (vec t 0))
+      ((and (fx>= b 144) (fx<= b 153)) (vec nil 0))
+      ((and (fx>= b 155) (fx<= b 159)) (vec nil 0))
+      ((and (fx>= b 160) (fx<= b 163)) (vec nil 8))
+      ((and (fx>= b 164) (fx<= b 167)) (vec nil 0))
+      ((fx= b 168) (vec nil 1))
+      ((fx= b 169) (vec nil iz))
+      ((and (fx>= b 170) (fx<= b 175)) (vec nil 0))
+      ((and (fx>= b 176) (fx<= b 183)) (vec nil 1))
+      ((and (fx>= b 184) (fx<= b 191)) (vec nil (if w 8 iz)))
+      ((or (fx= b 192) (fx= b 193) (fx= b 198)) (vec t 1))
+      ((fx= b 194) (vec nil 2))
+      ((fx= b 195) (vec nil 0))
+      ((fx= b 199) (vec t iz))
+      ((fx= b 200) (vec nil 3))
+      ((or (fx= b 201) (fx= b 203) (fx= b 204) (fx= b 207)) (vec nil 0))
+      ((fx= b 202) (vec nil 2))
+      ((fx= b 205) (vec nil 1))
+      ((and (fx>= b 208) (fx<= b 211)) (vec t 0))
+      ((fx= b 215) (vec nil 0))
+      ((and (fx>= b 216) (fx<= b 223)) (vec t 0))
+      ((and (fx>= b 224) (fx<= b 231)) (vec nil 1))
+      ((or (fx= b 232) (fx= b 233)) (if o16 nil (vec nil 4)))
+      ((fx= b 235) (vec nil 1))
+      ((and (fx>= b 236) (fx<= b 239)) (vec nil 0))
+      ((or (fx= b 241) (fx= b 244) (fx= b 245)) (vec nil 0))
+      ((fx= b 246) (vec t -1))
+      ((fx= b 247) (vec t (fx- 0 iz)))
+      ((and (fx>= b 248) (fx<= b 253)) (vec nil 0))
+      ((or (fx= b 254) (fx= b 255)) (vec t 0))
+      (t nil))))
+
+;; Operand shape of two-byte opcode `0F b` (as xa-xao-ae-op1; 0F 38 / 0F 3A are handled by the caller), or nil for
+;; an opcode outside the accepted set (system, invalid or unused encodings) or a `66`-prefixed `jcc rel16`.
+(def xa-xao-ae-op2 ((b i64) (o16 bool)) -> any
+  (cond
+    ((and o16 (fx>= b 128) (fx<= b 143)) nil)
+    ((or (fx= b 5) (fx= b 11) (fx= b 49) (fx= b 162) (fx= b 119)) (vec nil 0))
+    ((fx= b 1) (vec t 0))
+    ((fx= b 13) (vec t 0))
+    ((and (fx>= b 16) (fx<= b 31)) (vec t 0))
+    ((and (fx>= b 40) (fx<= b 47)) (vec t 0))
+    ((and (fx>= b 64) (fx<= b 79)) (vec t 0))
+    ((and (fx>= b 80) (fx<= b 111)) (vec t 0))
+    ((and (fx>= b 112) (fx<= b 115)) (vec t 1))
+    ((and (fx>= b 116) (fx<= b 118)) (vec t 0))
+    ((and (fx>= b 124) (fx<= b 127)) (vec t 0))
+    ((and (fx>= b 128) (fx<= b 143)) (vec nil 4))
+    ((and (fx>= b 144) (fx<= b 159)) (vec t 0))
+    ((or (fx= b 163) (fx= b 165) (fx= b 171) (fx= b 173) (fx= b 174) (fx= b 175)) (vec t 0))
+    ((or (fx= b 164) (fx= b 172) (fx= b 186) (fx= b 194) (fx= b 196) (fx= b 197) (fx= b 198)) (vec t 1))
+    ((or (fx= b 176) (fx= b 177) (fx= b 179) (fx= b 182) (fx= b 183) (fx= b 184)) (vec t 0))
+    ((and (fx>= b 187) (fx<= b 193)) (vec t 0))
+    ((or (fx= b 195) (fx= b 199)) (vec t 0))
+    ((and (fx>= b 200) (fx<= b 207)) (vec nil 0))
+    ((and (fx>= b 208) (fx<= b 254)) (vec t 0))
+    (t nil)))
+
+;; Decoded instruction (see the section comment) from the operand shape `sh` of the opcode whose last byte sits at
+;; `q - 1` (`op` its class), the instruction starting at `s`; nil when truncated, past 15 bytes, or invalid (`FF /7`,
+;; `FE /2..7`, `8F /1..7`, `C6`/`C7` with a nonzero reg).
+(def xa-xao-ae-finish ((tx str) (s i64) (q i64) (n i64) sh (op i64)) -> any
+  (if (null sh)
+    nil
+    (let* ((mr (if (at sh 0) (xa-xao-ae-modrm tx q n) nil))
+           (reg (if (and (at sh 0) (fx< q n)) (fxand (fxshr (at tx q) 3) 7) 0))
+           (bad (or (and (at sh 0) (null mr))
+                    (and (fx= op 255) (fx= reg 7)) (and (fx= op 254) (fx> reg 1)) (and (fx= op 143) (fx> reg 0))
+                    (and (or (fx= op 198) (fx= op 199)) (fx> reg 0))))
+           (ml (if (null mr) 0 (at mr 0)))
+           (il0 (at sh 1))
+           (il (if (fx< il0 0) (if (fx<= reg 1) (fx- 0 il0) 0) il0))
+           (e (fx+ q (fx+ ml il))))
+      (if (or bad (fx> e n) (fx> (fx- e s) 15))
+        nil
+        (vec s (fx- e s)
+          (if (or (null mr) (fx= (at mr 1) 0)) -1 (fx- (fx+ q ml) (at mr 1))) (if (null mr) 0 (at mr 1))
+          (if (fx= il 0) -1 (fx+ q ml)) il op)))))
+
+;; Decoded VEX instruction at `s` whose VEX prefix byte (`C4` or `C5`) sits at `p`, or nil.
+(def xa-xao-ae-vex ((tx str) (s i64) (p i64) (n i64)) -> any
+  (let* ((c4 (fx= (at tx p) 196))
+         (mp (cond
+               ((not c4) 1)
+               ((fx< (fx+ p 1) n) (fxand (at tx (fx+ p 1)) 31))
+               (t -1)))
+         (o (fx+ p (if c4 3 2))))
+    (if (or (fx< mp 1) (fx> mp 3) (fx>= o n))
+      nil
+      (let* ((b (at tx o))
+             (nomr (and (fx= mp 1) (fx= b 119)))
+             (imm (or (fx= mp 3) (and (fx= mp 1) (or (and (fx>= b 112) (fx<= b 115)) (fx= b 194) (fx= b 196) (fx= b 197) (fx= b 198))))))
+        (xa-xao-ae-finish tx s (fx+ o 1) n (vec (not nomr) (if imm 1 0)) (fx+ 512 b))))))
+
+;; Decoded EVEX (AVX-512) instruction at `s` whose `62` prefix byte sits at `p`: three payload bytes, an opcode in map
+;; 1, 2 or 3 (`0F`, `0F38`, `0F3A`), a ModRM operand (a compressed `disp8*N` is still one byte), and an `imm8` for map 3
+;; and the immediate forms of map 1 (map 2 has none); nil otherwise, so the unused `MAP5`/`MAP6` fail closed.
+(def xa-xao-ae-evex ((tx str) (s i64) (p i64) (n i64)) -> any
+  (if (fx>= (fx+ p 4) n)
+    nil
+    (let* ((mp (fxand (at tx (fx+ p 1)) 7))
+           (b (at tx (fx+ p 4)))
+           (imm (or (fx= mp 3) (and (fx= mp 1) (or (and (fx>= b 112) (fx<= b 115)) (fx= b 194) (fx= b 196) (fx= b 197) (fx= b 198))))))
+      (if (not (or (fx= mp 1) (fx= mp 2) (fx= mp 3)))
+        nil
+        (xa-xao-ae-finish tx s (fx+ p 5) n (vec t (if imm 1 0)) (fx+ 1280 b))))))
+
+;; Decoded instruction at offset `s` of text `t` (length `n`), or nil for an unknown, invalid or truncated encoding.
+(def xa-xao-ae-decode ((tx str) (s i64) (n i64)) -> any
+  (xa-xao-ae-decode-pfx tx s s n nil nil 0))
+
+;; Prefix scan of xa-xao-ae-decode at `p` (`o16` operand-size prefix seen, `rex` the REX byte or nil, `k` prefixes).
+(def xa-xao-ae-decode-pfx ((tx str) (s i64) (p i64) (n i64) (o16 bool) rex (k i64)) -> any
+  (if (or (fx>= p n) (fx> k 14))
+    nil
+    (let ((b (at tx p)))
+      (cond
+        ((and (null rex) (xa-xao-ae-legacy-pfx-p b)) (xa-xao-ae-decode-pfx tx s (fx+ p 1) n (or o16 (fx= b 102)) nil (fx+ k 1)))
+        ((and (null rex) (fx>= b 64) (fx<= b 79)) (xa-xao-ae-decode-pfx tx s (fx+ p 1) n o16 b (fx+ k 1)))
+        ((or (fx= b 196) (fx= b 197)) (if (or (not (null rex)) (fx> k 0)) nil (xa-xao-ae-vex tx s p n)))
+        ((fx= b 98) (if (or (not (null rex)) (fx> k 0)) nil (xa-xao-ae-evex tx s p n)))
+        ((fx= b 15) (xa-xao-ae-decode-0f tx s (fx+ p 1) n o16))
+        (t (xa-xao-ae-finish tx s (fx+ p 1) n
+             (xa-xao-ae-op1 b (and (not (null rex)) (fx= (fxand rex 8) 8)) o16) b))))))
+
+;; Two- and three-byte (`0F 38`, `0F 3A`) opcodes whose `0F` escape ends at `p` (`o16`: a `66` prefix was seen).
+(def xa-xao-ae-decode-0f ((tx str) (s i64) (p i64) (n i64) (o16 bool)) -> any
+  (if (fx>= p n)
+    nil
+    (let ((b (at tx p)))
+      (cond
+        ((fx= b 56) (if (fx>= (fx+ p 1) n) nil (xa-xao-ae-finish tx s (fx+ p 2) n (vec t 0) (fx+ 768 (at tx (fx+ p 1))))))
+        ((fx= b 58) (if (fx>= (fx+ p 1) n) nil (xa-xao-ae-finish tx s (fx+ p 2) n (vec t 1) (fx+ 1024 (at tx (fx+ p 1))))))
+        (t (xa-xao-ae-finish tx s (fx+ p 1) n (xa-xao-ae-op2 b o16) (fx+ 256 b)))))))
+
+;; Linear decode of `t` from offset `s` to exactly `n`: `(vec insts nil)` with the instructions in order (a vector), or
+;; `(vec nil off)` with the offset of the first byte no valid instruction covers.
+(def xa-xao-ae-decode-all ((tx str) (s i64) (n i64) (acc list)) -> vec
+  (if (fx>= s n)
+    (vec (apply vec (reverse acc)) nil)
+    (let ((ins (xa-xao-ae-decode tx s n)))
+      (if (null ins)
+        (vec nil s)
+        (xa-xao-ae-decode-all tx (fx+ s (at ins 1)) n (cons ins acc))))))
+
+;; Index of the decoded instruction (of `iv`, sorted by start) containing byte offset `off`, else -1.
+(def xa-xao-ae-find ((iv vec) (off i64) (lo i64) (hi i64)) -> i64
+  (if (fx> lo hi)
+    -1
+    (let* ((mid (fx/ (fx+ lo hi) 2))
+           (ins (at iv mid))
+           (s (at ins 0)))
+      (cond
+        ((fx< off s) (xa-xao-ae-find iv off lo (fx- mid 1)))
+        ((fx>= off (fx+ s (at ins 1))) (xa-xao-ae-find iv off (fx+ mid 1) hi))
+        (t mid)))))
+
+;; True when `off` is the start of a decoded instruction of `iv`.
+(def xa-xao-ae-boundary-p ((iv vec) (off i64)) -> bool
+  (let ((k (xa-xao-ae-find iv off 0 (fx- (vec-len iv) 1))))
+    (and (fx>= k 0) (fx= (at (at iv k) 0) off))))
+
+;; True when the 4-byte field at `off` is exactly the displacement or the 32-bit immediate of one decoded instruction.
+(def xa-xao-ae-field-ok-p ((iv vec) (off i64)) -> bool
+  (let ((k (xa-xao-ae-find iv off 0 (fx- (vec-len iv) 1))))
+    (and (fx>= k 0)
+         (let ((ins (at iv k)))
+           (or (and (fx= (at ins 2) off) (fx= (at ins 3) 4)) (and (fx= (at ins 4) off) (fx= (at ins 5) 4)))))))
+
+;; True when the field at `off` is the `rel32` of a 5-byte unprefixed `E8` / `E9` that starts at `off - 1`.
+(def xa-xao-ae-direct-p ((iv vec) (off i64)) -> bool
+  (let ((k (xa-xao-ae-find iv off 0 (fx- (vec-len iv) 1))))
+    (and (fx>= k 0)
+         (let ((ins (at iv k)))
+           (and (fx= (at ins 0) (fx- off 1)) (fx= (at ins 1) 5) (or (fx= (at ins 6) 232) (fx= (at ins 6) 233)))))))
+
+;;; ----------------------------------------------------------------------------
+;;; Per-object checks over the final consumed relocation tables
+;;; ----------------------------------------------------------------------------
+
+;; Index of `sym` in the packed external symbol table `bin` (`[u32 slen, bytes]*`) from position `pos`, else -1.
+(def xa-xao-ae-sym-idx ((bin str) (pos i64) (n i64) (k i64) (sym str)) -> i64
+  (if (fx>= pos n)
+    -1
+    (bind (s npos) (xal-read-str-at bin pos)
+      (if (equal s sym) k (xa-xao-ae-sym-idx bin npos n (fx+ k 1) sym)))))
+
+;; Offsets (raw packed offset words) of the `[u32 off, u32 target]` relocations of `rbin` (from `pos`) whose target
+;; code is the external symbol index `k`.
+(def xa-xao-ae-rels-to ((rbin str) (pos i64) (k i64) (acc list)) -> list
+  (if (fx> (fx+ pos 8) (len rbin))
+    (reverse acc)
+    (xa-xao-ae-rels-to rbin (fx+ pos 8) k
+      (if (fx= (bytes-u32-at rbin (fx+ pos 4)) k) (cons (bytes-u32-at rbin pos) acc) acc))))
+
+;; Every relocation field offset of the packed text relocation table `rbin` (x86-64: raw offsets).
+(def xa-xao-ae-all-offs ((rbin str) (pos i64) (acc list)) -> list
+  (if (fx> (fx+ pos 8) (len rbin)) (reverse acc) (xa-xao-ae-all-offs rbin (fx+ pos 8) (cons (bytes-u32-at rbin pos) acc))))
+
+;; Local `.text` targets (`bit31` set, section 0) of the relocations of `rbin` (text or cdata), as offsets.
+(def xa-xao-ae-local-text-tgts ((rbin str) (pos i64) (acc list)) -> list
+  (if (fx> (fx+ pos 8) (len rbin))
+    acc
+    (let ((tc (bytes-u32-at rbin (fx+ pos 4))))
+      (xa-xao-ae-local-text-tgts rbin (fx+ pos 8)
+        (if (and (fx= (fxand (fxshr tc 31) 1) 1) (fx= (fxand (fxshr tc 29) 3) 0)) (cons (fxand tc 536870911) acc) acc)))))
+
+;; Offsets of the global definitions of the packed table `bin` (`[u32 off, u32 slen, sym]*`).
+(def xa-xao-ae-def-offs ((bin str) (pos i64) (acc list)) -> list
+  (if (fx> (fx+ pos 8) (len bin))
+    acc
+    (let ((slen (bytes-u32-at bin (fx+ pos 4))))
+      (xa-xao-ae-def-offs bin (fx+ (fx+ pos 8) slen) (cons (bytes-u32-at bin pos) acc)))))
+
+;; First offset of `offs` that is not a decoded instruction boundary of `iv`, else -1.
+(def xa-xao-ae-off-not-boundary ((iv vec) (offs list)) -> i64
+  (cond
+    ((null offs) -1)
+    ((xa-xao-ae-boundary-p iv (car offs)) (xa-xao-ae-off-not-boundary iv (cdr offs)))
+    (t (car offs))))
+
+;; First relocation field offset of `offs` not lying on a decoded displacement or 32-bit immediate, else -1.
+(def xa-xao-ae-field-bad ((iv vec) (offs list)) -> i64
+  (cond
+    ((null offs) -1)
+    ((xa-xao-ae-field-ok-p iv (car offs)) (xa-xao-ae-field-bad iv (cdr offs)))
+    (t (car offs))))
+
+;; Diagnostic (or nil) of the x86-64 text layout of object `obj` (steps 1 to 3 of Section 7.4): one uninterrupted
+;; linear decode of `[0, |text|)`, every text definition and local text target on a decoded boundary, and every
+;; `text-rel32` field wholly inside one instruction's displacement or immediate. Also returns the decode: `(vec err iv)`.
+(def xa-xao-ae-x64-layout ((obj vec)) -> vec
+  (let* ((tx (at obj 3))
+         (d (xa-xao-ae-decode-all tx 0 (len tx) nil))
+         (oid (str (at obj 0))))
+    (if (null (at d 0))
+      (vec (cat "Link error: " (cat oid (cat ": .text does not decode as one linear instruction chain at offset " (str (at d 1))))) nil)
+      (let* ((iv (at d 0))
+             (defs (xa-xao-ae-def-offs (at obj 7) 0
+                     (xa-xao-ae-local-text-tgts (at obj 11) 0 (xa-xao-ae-local-text-tgts (at obj 12) 0 nil))))
+             (nb (xa-xao-ae-off-not-boundary iv defs))
+             (fb (if (fx>= nb 0) -1 (xa-xao-ae-field-bad iv (xa-xao-ae-all-offs (at obj 11) 0 nil)))))
+        (cond
+          ((fx>= nb 0) (vec (cat "Link error: " (cat oid (cat ": text definition at " (cat (str nb) " is not on a decoded instruction boundary")))) iv))
+          ((fx>= fb 0) (vec (cat "Link error: " (cat oid (cat ": text relocation at " (cat (str fb) " splits a decoded instruction")))) iv))
+          (t (vec nil iv)))))))
+
+;; Diagnostic (or nil) for the relocation fields `offs` of `obj` against a worker alias on x86-64 (step 4).
+(def xa-xao-ae-x64-direct ((iv vec) (offs list) (oid str) (sym str)) -> any
+  (cond
+    ((null offs) nil)
+    ((xa-xao-ae-direct-p iv (car offs)) (xa-xao-ae-x64-direct iv (cdr offs) oid sym))
+    (t (cat "Link error: relocation against guard-eliding worker alias " (cat sym (cat " in " (cat oid (cat " at " (cat (str (car offs)) " is not the rel32 of a direct call or jump")))))))))
+
+;; Diagnostic (or nil) for the packed AArch64 relocations `raws` of `obj` against a worker alias: kind `CALL26` (0) on
+;; a `bl` word or `JUMP26` (1) on a `b` word, 4-aligned and inside `.text`; `ADR21`, `ABS64` and mismatches fail.
+(def xa-xao-ae-a64-direct ((tx str) (raws list) (oid str) (sym str)) -> any
+  (if (null raws)
+    nil
+    (let* ((raw (car raws))
+           (kind (fxshr raw 29))
+           (off (fxand raw 536870911))
+           (w (if (and (fx= (fxand off 3) 0) (fx<= (fx+ off 4) (len tx))) (bytes-u32-at tx off) -1))
+           (top (if (fx< w 0) -1 (fxand w 4227858432)))
+           (ok (or (and (fx= kind 0) (fx= top 2483027968)) (and (fx= kind 1) (fx= top 335544320)))))
+      (if ok
+        (xa-xao-ae-a64-direct tx (cdr raws) oid sym)
+        (cat "Link error: AArch64 relocation against guard-eliding worker alias " (cat sym (cat " in " (cat oid " is not a CALL26 bl or JUMP26 b"))))))))
+
+;; Emitter descriptor (`abi-desc`) the provider object `prov` carries for worker alias `sym`, or nil. The object
+;; format has no descriptor slot before W13-Z (B's `xa-air-dual-abi-desc` emits none), so every lookup fails closed.
+(def xa-xao-ae-provider-desc ((prov vec) (sym str)) -> any
+  nil)
+
+;; Cached x86-64 layout lookup for object `obj` (index `oi`), decoding `.text` at most once per object index.
+(def xa-xao-ae-x64-layout-cached ((oi i64) (obj vec) (lcache (map i64 vec))) -> (values vec (map i64 vec))
+  (if (has lcache oi)
+    (values (get lcache oi) lcache)
+    (let ((lay (xa-xao-ae-x64-layout obj)))
+      (values lay (put lcache oi lay)))))
+
+;; Memoized diagnostic (or nil) plus updated layout cache for relocations against worker alias `sym` in `obj` (`oi`).
+(def xa-xao-ae-rel-diag-cached ((sym str) (oi i64) (obj vec) (ctx vec) (lcache (map i64 vec))) -> (values any (map i64 vec))
+  (let* ((k (xa-xao-ae-sym-idx (at obj 13) 0 (len (at obj 13)) 0 sym))
+         (trels (if (fx< k 0) nil (xa-xao-ae-rels-to (at obj 11) 0 k nil)))
+         (crels (if (fx< k 0) nil (xa-xao-ae-rels-to (at obj 12) 0 k nil)))
+         (owner (get (at ctx 2) sym))
+         (oid (str (at obj 0)))
+         (is-a64 (at ctx 1)))
+    (cond
+      ((pairp crels)
+       (values (cat "Link error: data relocation against guard-eliding worker alias " (cat sym (cat " in " oid))) lcache))
+      ((null owner)
+       (values (cat "Link error: guard-eliding worker alias " (cat sym " has no defining object")) lcache))
+      ((fx= owner oi)
+       (values (cat "Link error: object " (cat oid (cat " references its own worker alias " sym))) lcache))
+      (is-a64
+       (let ((derr (xa-xao-ae-a64-direct (at obj 3) trels oid sym)))
+         (if derr (values derr lcache) (xa-xao-ae-provider-diag-cached sym owner ctx lcache))))
+      (t
+       (bind (lay lc1) (xa-xao-ae-x64-layout-cached oi obj lcache)
+         (let ((derr (or (at lay 0) (xa-xao-ae-x64-direct (at lay 1) trels oid sym))))
+           (if derr (values derr lc1) (xa-xao-ae-provider-diag-cached sym owner ctx lc1))))))))
+
+;; Memoized diagnostic (or nil) plus updated layout cache for the provider object `owner` of worker alias `sym`.
+(def xa-xao-ae-provider-diag-cached ((sym str) (owner i64) (ctx vec) (lcache (map i64 vec))) -> (values any (map i64 vec))
+  (let ((prov (xa-xao-ae-obj-at (at ctx 0) owner)))
+    (cond
+      ((null prov)
+       (values (cat "Link error: provider of guard-eliding worker alias " (cat sym " is not linked")) lcache))
+      ((not (at ctx 1))
+       (bind (lay lc1) (xa-xao-ae-x64-layout-cached owner prov lcache)
+         (cond
+           ((stringp (at lay 0)) (values (at lay 0) lc1))
+           ((null (xa-xao-ae-provider-desc prov sym))
+            (values (cat "Link error: stale abi-entry for " (cat sym (cat "; rebuild " (cat (str (at prov 0)) " importers (provider has no abi-desc)")))) lc1))
+           (t (values nil lc1)))))
+      ((null (xa-xao-ae-provider-desc prov sym))
+       (values (cat "Link error: stale abi-entry for " (cat sym (cat "; rebuild " (cat (str (at prov 0)) " importers (provider has no abi-desc)")))) lcache))
+      (t (values nil lcache)))))
+
+;; Diagnostic (or nil) for the relocations against worker alias `sym` in object `obj` (index `oi`) of the link
+;; `(vec iobjs is-a64 owners)`: a defining owner other than the importer, no data reference, the direct-call shape on
+;; the importer's verified text, the provider's alias on a decoded boundary, and a provider descriptor.
+(def xa-xao-ae-rel-diag ((sym str) (oi i64) (obj vec) (ctx vec)) -> any
+  (bind (err _lc) (xa-xao-ae-rel-diag-cached sym oi obj ctx (map)) err))
+
+;; Diagnostic (or nil) for the provider object of worker alias `sym` (index `owner` of the link's objects): on x86-64
+;; its own text must decode with the alias on a boundary (xa-xao-ae-x64-layout covers every global definition), and
+;; it must carry the emitter descriptor of the alias.
+(def xa-xao-ae-provider-diag ((sym str) (owner i64) (ctx vec)) -> any
+  (bind (err _lc) (xa-xao-ae-provider-diag-cached sym owner ctx (map)) err))
+
+;; Linked object with index `oi` among `iobjs`, else nil.
+(def xa-xao-ae-obj-at ((iobjs (list xal-IdxObjPair)) (oi i64)) -> any
+  (cond
+    ((null iobjs) nil)
+    ((fx= (car (car iobjs)) oi) (cdr (car iobjs)))
+    (t (xa-xao-ae-obj-at (cdr iobjs) oi))))
+
+;;; ----------------------------------------------------------------------------
+;;; Link pass entry points (called through the W13-0 hooks)
+;;; ----------------------------------------------------------------------------
+
+;; True when every `M` line of the XIF1 interface `text` from position `pos` that holds an `abi-entry` form (head in
+;; any case, any spacing) is exactly one well-formed current record (xa-xao-abi-entry-form-ok-p); other lines are left
+;; to the interface parser.
+(def xa-xao-abi-entry-check-at ((text str) (pos i64)) -> bool
+  (if (fx>= pos (len text))
+    t
+    (let* ((le0 (string-find text "\n" pos))
+           (le (if (fx< le0 0) (len text) le0)))
+      (and (xa-xao-ae-line-ok-p text pos le) (xa-xao-abi-entry-check-at text (fx+ le 1))))))
+
+;; True unless line `[s, e)` of an interface is an `M` line naming an `abi-entry` that is not one valid record.
+(def xa-xao-ae-line-ok-p ((text str) (s i64) (e i64)) -> bool
+  (let* ((m-p (and (fx> (fx- e s) 2) (string-eq-at text s "M ")))
+         (body (if m-p (xal-xif-unesc-line text (fx+ s 2) e) nil))
+         (r (if (stringp body) (try-parse-lisp body) nil))
+         (fs (if (and (vecp r) (eq (at r 0) 'ok)) (at r 1) nil)))
+    (cond
+      ((not (xa-xao-ae-any-entry-p fs)) t)
+      ((pairp (cdr fs)) nil)
+      (t (xa-xao-abi-entry-form-ok-p (car fs))))))
+
+;; True when a form of `fs` is a list whose head symbol is `abi-entry` in any case.
+(def xa-xao-ae-any-entry-p (fs) -> bool
+  (cond
+    ((not (pairp fs)) nil)
+    ((and (pairp (car fs)) (symbolp (car (car fs))) (equal (string-downcase (str (car (car fs)))) "abi-entry")) t)
+    (t (xa-xao-ae-any-entry-p (cdr fs)))))
+
+;; Field `(k ...)` (head compared in lower case) of the record field list `fs`, else nil.
+(def xa-xao-ae-field (fs (k str)) -> any
+  (cond
+    ((not (pairp fs)) nil)
+    ((and (pairp (car fs)) (symbolp (car (car fs))) (equal (string-downcase (str (car (car fs)))) k)) (car fs))
+    (t (xa-xao-ae-field (cdr fs) k))))
+
+;; True when every field of `fs` is a proper list with one of the nine record heads and no head repeats.
+(def xa-xao-ae-fields-ok-p (fs seen) -> bool
+  (cond
+    ((null fs) (fx= (map-len seen) 9))
+    ((not (and (pairp fs) (pairp (car fs)) (xal-xif-proper-list-p (car fs)) (symbolp (car (car fs))))) nil)
+    (t (let ((h (string-downcase (str (car (car fs))))))
+         (and (not (has seen h))
+              (or (equal h "abi") (equal h "provider") (equal h "target") (equal h "opts") (equal h "obj")
+                  (equal h "worker-kind") (equal h "params") (equal h "rets") (equal h "dropped-guards"))
+              (xa-xao-ae-fields-ok-p (cdr fs) (put seen h t)))))))
+
+;; True when field `f` is `(k "<non-empty string>")`.
+(def xa-xao-ae-str1-p (f) -> bool
+  (and (pairp f) (pairp (cdr f)) (null (cdr (cdr f))) (stringp (nth 1 f)) (fx> (len (nth 1 f)) 0)))
+
+;; True when every element of `xs` is a rep symbol `val`, `i64` or `f64`.
+(def xa-xao-ae-reps-p (xs) -> bool
+  (cond
+    ((null xs) t)
+    ((not (and (pairp xs) (symbolp (car xs)))) nil)
+    ((let ((r (str (car xs)))) (or (equal r "val") (equal r "i64") (equal r "f64"))) (xa-xao-ae-reps-p (cdr xs)))
+    (t nil)))
+
+;; True when every element of `xs` is a dropped guard `(I FACT)` with a fixnum `I >= 0`.
+(def xa-xao-ae-guards-p (xs) -> bool
+  (cond
+    ((null xs) t)
+    ((not (and (pairp xs) (pairp (car xs)) (pairp (cdr (car xs))) (null (cdr (cdr (car xs)))))) nil)
+    ((and (numberp (car (car xs))) (not (f64p (car (car xs)))) (>= (car (car xs)) 0)) (xa-xao-ae-guards-p (cdr xs)))
+    (t nil)))
+
+;; True when `s` is 64 lowercase hex digits.
+(def xa-xao-ae-hex64-p (s) -> bool
+  (and (stringp s) (fx= (len s) 64) (xa-xao-ae-hex-from-p s 0)))
+
+;; True when bytes `i..` of `s` are lowercase hex digits.
+(def xa-xao-ae-hex-from-p ((s str) (i i64)) -> bool
+  (cond
+    ((fx>= i (len s)) t)
+    ((let ((c (at s i))) (or (and (fx>= c 48) (fx<= c 57)) (and (fx>= c 97) (fx<= c 102)))) (xa-xao-ae-hex-from-p s (fx+ i 1)))
+    (t nil)))
+
+;; Lowercase hex text of bytes `[i, n)` of the byte string `b`.
+(def xa-xao-ae-hex ((b str) (i i64) (n i64) (acc list)) -> str
+  (if (fx>= i n)
+    (bytes-concat (reverse acc))
+    (xa-xao-ae-hex b (fx+ i 1) n (cons (sub "0123456789abcdef" (fxand (at b i) 15) (fx+ (fxand (at b i) 15) 1))
+                                     (cons (sub "0123456789abcdef" (fxshr (at b i) 4) (fx+ (fxshr (at b i) 4) 1)) acc)))))
+
+;; Record fields `fs` without the `obj` field, in order.
+(def xa-xao-ae-no-obj (fs (acc list)) -> list
+  (cond
+    ((null fs) (reverse acc))
+    ((and (pairp (car fs)) (equal (string-downcase (str (car (car fs)))) "obj")) (xa-xao-ae-no-obj (cdr fs) acc))
+    (t (xa-xao-ae-no-obj (cdr fs) (cons (car fs) acc)))))
+
+;; Alias `__air_w_<h16>_<name>` recomputed from record `f` with the builtin `sha256` over the same canonical text the
+;; compiler hashes (xa-xif-abi-entry-h16: the record without its worker symbol and `obj`, provider identity included).
+(def xa-xao-ae-alias (f) -> str
+  (let ((d (sha256 (format-sexp (cons 'abi-entry (cons (nth 1 f) (xa-xao-ae-no-obj (cdr (cdr (cdr f))) nil)))))))
+    (cat "__air_w_" (cat (xa-xao-ae-hex d 0 8 nil) (cat "_" (nth 1 f))))))
+
+;; True for a well-formed current `(abi-entry "<name>" "<worker-sym>" FIELD ...)` record: the full schema (each of the
+;; nine fields exactly once, ABI 1, non-empty provider, target and opts, a 64-hex `obj`, a known worker kind, rep lists,
+;; dropped guards) and a worker symbol equal to the recomputed alias.
+(def xa-xao-abi-entry-form-ok-p (f) -> bool
+  (and (pairp f) (xal-xif-proper-list-p f) (pairp (cdr f)) (pairp (cdr (cdr f))) (stringp (nth 1 f)) (stringp (nth 2 f))
+       (fx> (len (nth 1 f)) 0)
+       (let* ((fs (cdr (cdr (cdr f))))
+              (ab (xa-xao-ae-field fs "abi"))
+              (ob (xa-xao-ae-field fs "obj"))
+              (wk (xa-xao-ae-field fs "worker-kind"))
+              (k (if (and (pairp wk) (pairp (cdr wk)) (symbolp (nth 1 wk))) (str (nth 1 wk)) "")))
+         (and (xa-xao-ae-fields-ok-p fs (map))
+              (pairp ab) (pairp (cdr ab)) (equal (nth 1 ab) 1) (null (cdr (cdr ab)))
+              (xa-xao-ae-str1-p (xa-xao-ae-field fs "provider")) (xa-xao-ae-str1-p (xa-xao-ae-field fs "target"))
+              (xa-xao-ae-str1-p (xa-xao-ae-field fs "opts")) (xa-xao-ae-str1-p ob) (xa-xao-ae-hex64-p (nth 1 ob))
+              (null (cdr (cdr wk))) (or (equal k "raw-f64") (equal k "unchecked") (equal k "raw-f64+unchecked"))
+              (xa-xao-ae-reps-p (cdr (xa-xao-ae-field fs "params"))) (xa-xao-ae-reps-p (cdr (xa-xao-ae-field fs "rets")))
+              (xa-xao-ae-guards-p (cdr (xa-xao-ae-field fs "dropped-guards")))
+              (equal (nth 2 f) (xa-xao-ae-alias f))))))
+
+;; Vet the `abi-entry` records of one XIF1 interface text before it is parsed.
+(def xa-xao-abi-entry-check ((text str)) -> bool
+  (xa-xao-abi-entry-check-at text 0))
+
+;; True when the relocation against worker alias `sym` in linked object `obj` (index `oi`) is a checked direct call
+;; or jump with a pinned provider and descriptor, given every linked object `iobjs`, the target (`is-a64`) and the
+;; alias owners `owners` (alias -> defining object index).
+(def xa-xao-abi-entry-rel-ok-p ((sym str) (oi i64) (obj vec) (iobjs (list xal-IdxObjPair)) (is-a64 bool)
+                                (owners xal-IntMap)) -> bool
+  (null (xa-xao-ae-rel-diag sym oi obj (vec iobjs is-a64 owners))))
+
+;; `(vec owners err)` after recording every `__air_w_*` definition of the packed `[u32 off, u32 slen, sym]*` table
+;; `bin` of object `oi` in `owners`; `err` names an alias a second object defines (no COMDAT folding), else nil.
+(def xa-xao-abi-entry-owners-bin ((bin str) (pos i64) (n i64) (oi i64) (owners xal-IntMap)) -> vec
+  (if (fx>= pos n)
+    (vec owners nil)
+    (let* ((slen (xal-read-u32-at bin (fx+ pos 4)))
+           (s0 (fx+ pos 8))
+           (sym (xal-read-slice-at bin s0 slen "def sym"))
+           (w-p (string-eq-at sym 0 "__air_w_"))
+           (prev (if w-p (get owners sym) nil)))
+      (cond
+        ((not w-p) (xa-xao-abi-entry-owners-bin bin (fx+ s0 slen) n oi owners))
+        ((and (not (null prev)) (not (fx= prev oi)))
+         (vec owners (cat "Link error: guard-eliding worker alias " sym " is defined twice or by a foreign object")))
+        (t (xa-xao-abi-entry-owners-bin bin (fx+ s0 slen) n oi (put owners sym oi)))))))
+
+;; `(vec owners err)` over the global text and deferred closure definition tables of every user object of `iobjs`
+;; (the objects xal-check-dup-syms walks), pinning each worker alias to its one defining object.
+(def xa-xao-abi-entry-owners ((iobjs (list xal-IdxObjPair)) (owners xal-IntMap)) -> vec
+  (if (null iobjs)
+    (vec owners nil)
+    (let ((oi (car (car iobjs)))
+          (obj (cdr (car iobjs))))
+      (if (or (at obj 2) (not (xal-obj-has-local-pfx (at obj 0))))
+        (xa-xao-abi-entry-owners (cdr iobjs) owners)
+        (let* ((r1 (xa-xao-abi-entry-owners-bin (at obj 7) 0 (len (at obj 7)) oi owners))
+               (r2 (if (at r1 1) r1 (xa-xao-abi-entry-owners-bin (at obj 15) 0 (len (at obj 15)) oi (at r1 0)))))
+          (if (at r2 1) r2 (xa-xao-abi-entry-owners (cdr iobjs) (at r2 0))))))))
+
+;; First diagnostic (plus updated layout cache) for a relocation of object `obj` (`oi`) against a worker alias.
+(def xa-xao-abi-entry-obj-rels ((rbin str) (pos i64) (n i64) (oi i64) (obj vec) (ctx vec) (lcache (map i64 vec)))
+  -> (values any (map i64 vec))
+  (if (fx>= pos n)
+    (values nil lcache)
+    (bind (sym npos) (xal-read-str-at rbin pos)
+      (if (string-eq-at sym 0 "__air_w_")
+        (bind (err lc1) (xa-xao-ae-rel-diag-cached sym oi obj ctx lcache)
+          (if err
+            (values err lc1)
+            (xa-xao-abi-entry-obj-rels rbin npos n oi obj ctx lc1)))
+        (xa-xao-abi-entry-obj-rels rbin npos n oi obj ctx lcache)))))
+
+;; First relocation diagnostic over the final packed relocation tables of the objects `xs` (fresh or decoded), or nil.
+(def xa-xao-abi-entry-rels-loop ((xs (list xal-IdxObjPair)) (ctx vec) (lcache (map i64 vec))) -> any
+  (if (null xs)
+    nil
+    (let ((oi (car (car xs)))
+          (obj (cdr (car xs))))
+      (bind (err lc1) (xa-xao-abi-entry-obj-rels (at obj 13) 0 (len (at obj 13)) oi obj ctx lcache)
+        (if err err (xa-xao-abi-entry-rels-loop (cdr xs) ctx lc1))))))
+
+;; Full `abi-entry` link check over every linked object `iobjs` for the target `is-a64`: pin each worker alias to one
+;; defining object, then check every relocation against one; returns the first diagnostic or nil.
+(def xa-xao-abi-entry-verify-links ((iobjs (list xal-IdxObjPair)) (is-a64 bool)) -> any
+  (let ((ow (xa-xao-abi-entry-owners iobjs (map))))
+    (if (at ow 1) (at ow 1) (xa-xao-abi-entry-rels-loop iobjs (vec iobjs is-a64 (at ow 0)) (map)))))

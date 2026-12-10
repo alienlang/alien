@@ -1,0 +1,9 @@
+;; regress: modes=o1,o2,gc64k,a64
+;; Opus R16 (Neon review 702923da CRITICAL): a bare `fn` names every function type, so collapsing a
+;; higher-order type whose parameter carries a definite effect contract into it drops that contract exactly as
+;; collapsing into `any` does. `(funcall f io-cb)` then ran `!io` inside the statically pure `pure-g`.
+(def pure-g ((cb (fn (i64) i64 !pure))) -> i64 (funcall cb 41))
+
+(def io-cb ((x i64)) -> i64 !io (progn (print "LIVE-IO-IN-PURE") (+ x 1)))
+
+(def main () -> i64 (!io !dyn) (let (((f fn) pure-g)) (funcall f io-cb)))

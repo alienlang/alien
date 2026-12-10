@@ -1,0 +1,27 @@
+;; regress: modes=o1,o2,gc64k
+;; Wave-T21 Pillar C: higher-order calls via funcall, apply (exact and unknown list),
+;; and let-polymorphic local callable variables, with unresolved lengths widening to unindexed.
+(def (plus1 N) ((v (vec i64 N))) -> (vec i64 (+ N 1))
+  (vec-make (+ (len v) 1) 1))
+
+(def as-any (x) x)
+
+(def widen-funcall ((x any)) -> (vec i64)
+  (funcall plus1 x))
+
+(def widen-apply ((xs list)) -> (vec i64)
+  (apply plus1 xs))
+
+(def main () -> i64
+  (let* ((g plus1)
+         (r1 (g (vec 1 2)))
+         (r2 (g (vec 1 2 3 4 5)))
+         (r3 (funcall plus1 (vec 7 8 9)))
+         (r4 (apply plus1 (list (vec 4 5))))
+         (r5 (widen-funcall (as-any (vec 1))))
+         (r6 (widen-apply (list (vec 1 2))))
+         ((c1 (vec i64 3)) r1)
+         ((c2 (vec i64 6)) r2)
+         ((c3 (vec i64 4)) r3)
+         ((c4 (vec i64 3)) r4))
+    (+ (len c1) (+ (len c2) (+ (len c3) (+ (len c4) (+ (len r5) (len r6))))))))

@@ -1,0 +1,211 @@
+;;; bench/ml/bench_qwen3_next_80b.aln -- Real 80B Qwen3-Next-80B-A3B-Instruct 1x80GB Benchmark & Live Generation
+;;;
+;;; Modes:
+;;;   --real4 --ckpt-dir DIR      4-layer real-weight CUDA-Graph decode bench (B=1,4,8,16 at S=512)
+;;;   --full80b --ckpt-dir DIR    Full 48-layer 80B (36 DeltaNet + 12 Full-Attn + 24,576 experts) on 1x 80GB GPU:
+;;;                                 1) Cold stream-load + on-GPU W4A16 quantization timing & VRAM
+;;;                                 2) Live 80B generation on 6 prompts (Coding, Math, Factual, Reasoning,
+;;;                                    2K Passkey Needle, 8K Passkey Needle)
+;;;                                 3) Hybrid speed & constant-memory decode matrix:
+;;;                                    B = 1, 4, 8, 16, 32 x S = 512, 2048, 8192, 32768
+
+(import str :as s)
+(import sh :as sh)
+(import ml.runtime :as rt)
+(import ml.llama3_serve :as l3)
+(import ml.qwen3_next_serve :as qn)
+
+;; Unwraps (ok . v) or aborts with context.
+(def must (name res)
+  (if (and (pairp res) (eq (car res) 'ok))
+    (cdr res)
+    (error (cat "FAILED [" name "]: " (format-sexp res)))))
+
+;; True when string list xs contains x.
+(def has-str (xs x)
+  (cond ((null xs) nil) ((equal (car xs) x) t) (t (has-str (cdr xs) x))))
+
+;; Returns the argument following flag in xs, or nil.
+(def flag-val (xs flag)
+  (cond ((or (null xs) (null (cdr xs))) nil)
+        ((equal (car xs) flag) (car (cdr xs)))
+        (t (flag-val (cdr xs) flag))))
+
+;; Converts list elements to strings.
+(def map-s (xs acc)
+  (if (null xs) (reverse acc) (map-s (cdr xs) (cons (if (stringp (car xs)) (car xs) (str (car xs))) acc))))
+
+;; Joins an i64 list with commas.
+(def csv-i64 (xs)
+  (string-join (map-s xs nil) ","))
+
+;; Splits a comma-separated string of integers into a list of i64.
+(def parse-csv-i64 (txt)
+  (parse-csv-scan (s/trim txt) 0 (len (s/trim txt)) 0 nil))
+
+;; Character scanner for parse-csv-i64.
+(def parse-csv-scan (st i n start acc)
+  (cond
+    ((fx>= i n)
+     (let ((acc1 (if (fx> n start) (cons (s/parse-int-strict (s/trim (sub st start n))) acc) acc)))
+       (reverse acc1)))
+    ((fx= (byte st i) 44)
+     (let ((acc1 (if (fx> i start) (cons (s/parse-int-strict (s/trim (sub st start i))) acc) acc)))
+       (parse-csv-scan st (fx+ i 1) n (fx+ i 1) acc1)))
+    (t (parse-csv-scan st (fx+ i 1) n start acc))))
+
+;; Reads live GPU VRAM used in GiB from runtime INFO.
+(def vram-used-gib (sess) (!io !net !try)
+  (let* ((m (must "info" (rt/rt-info sess)))
+         (tot (s/parse-int-strict (map-get-or m "vram_total" "0")))
+         (fre (s/parse-int-strict (map-get-or m "vram_free" "0"))))
+    (f64/ (f64 (fx- tot fre)) 1073741824.0)))
+
+;; Finds python interpreter for BPE encode/decode helper.
+(def find-py () (!fs-ro !exec)
+  (let ((env (sh/getenv "PYTHON3")))
+    (cond
+      ((and (stringp env) (fx> (len env) 0) (sh/exists-p env)) env)
+      ((sh/exists-p "/usr/bin/python3") "/usr/bin/python3")
+      (t "/tmp/torch_python"))))
+
+;; Encodes a user prompt into ChatML token IDs via bench_qwen3_next_ref.py.
+(def encode-chat! (py tok-path text) (!io !fs-ro !exec)
+  (let ((res (sh/exec-in-dir "." nil (list py "bench/ml/bench_qwen3_next_ref.py" "encode"
+                                           "--tokenizer" tok-path "--text" text "--chat") "")))
+    (if (not (fx= (at res 0) 0))
+      (error (cat "encode failed: " (at res 2)))
+      (parse-csv-i64 (at res 1)))))
+
+;; Builds a passkey-needle ChatML prompt of roughly target-tokens length.
+(def make-needle! (py tok-path target-tokens passkey) (!io !fs-ro !exec)
+  (let ((res (sh/exec-in-dir "." nil (list py "bench/ml/bench_qwen3_next_ref.py" "make-needle"
+                                           "--tokenizer" tok-path "--target-tokens" (str target-tokens)
+                                           "--passkey" passkey) "")))
+    (if (not (fx= (at res 0) 0))
+      (error (cat "make-needle failed: " (at res 2)))
+      (parse-csv-i64 (at res 1)))))
+
+;; Decodes token IDs into text via bench_qwen3_next_ref.py.
+(def decode-ids! (py tok-path ids) (!io !fs-ro !exec)
+  (let ((res (sh/exec-in-dir "." nil (list py "bench/ml/bench_qwen3_next_ref.py" "decode"
+                                           "--tokenizer" tok-path "--ids" (csv-i64 ids)) "")))
+    (if (not (fx= (at res 0) 0))
+      (error (cat "decode failed: " (at res 2)))
+      (s/trim (at res 1)))))
+
+;; Formats an f64 to 3 decimal places.
+(def fmt3 (x)
+  (let* ((sc (int (f64+ (f64* x 1000.0) 0.5)))
+         (whole (fx/ sc 1000))
+         (frac (fxmod sc 1000))
+         (fs (cond ((fx< frac 10) (cat "00" (str frac)))
+                   ((fx< frac 100) (cat "0" (str frac)))
+                   (t (str frac)))))
+    (cat (str whole) "." fs)))
+
+;; Runs one prompt on engine eg, prints timing and decoded text.
+(def run-one-prompt! (sess eg py tok-path label ids max-new) (!io !fs !fs-ro !net !exec !try)
+  (let* ((t0 (sys-time-ns))
+         (out-ids (must (cat "gen " label) (qn/qn-generate! sess eg ids max-new 151645)))
+         (t1 (sys-time-ns))
+         (ms (f64/ (f64 (fx- t1 t0)) 1000000.0))
+         (txt (decode-ids! py tok-path out-ids)))
+    (print (cat "=== PROMPT [" label "] prompt_toks=" (str (length ids)) " gen_toks=" (str (length out-ids))
+                " wall_ms=" (fmt3 ms) " ==="))
+    (print txt)
+    (print "")
+    txt))
+
+;; Benchmarks one (B, S) point on loaded model md.
+(def bench-one-bs! (sess md b ctx-len warmup steps tag) (!io !fs !fs-ro !net !try)
+  (let* ((max-ctx (fx+ ctx-len (fx+ warmup (fx+ steps 16))))
+         (eg (must "eng" (qn/qn-engine-new! sess md b max-ctx (qn/qn-greedy) t)))
+         (res (must "bench" (qn/qn-bench-decode! sess eg b ctx-len warmup steps)))
+         (ns (car res))
+         (ms-step (f64/ (f64 ns) (f64* (f64 steps) 1000000.0)))
+         (tok-s (f64/ (f64* (f64 b) 1000.0) ms-step))
+         (vram (vram-used-gib sess))
+         (kv-gb (f64/ (f64 (qn/qnengine-kv-bytes eg)) 1073741824.0))
+         (st-gb (f64/ (f64 (qn/qnengine-state-bytes eg)) 1073741824.0)))
+    (print (cat tag " B=" (str b) " S=" (str ctx-len) " ms_step=" (fmt3 ms-step) " tok_s=" (fmt3 tok-s)
+                " kv_gib=" (fmt3 kv-gb) " dn_state_gib=" (fmt3 st-gb) " peak_vram_gib=" (fmt3 vram)))
+    (qn/qn-engine-free! sess eg)
+    t))
+
+;; Runs a list of (B . S) benchmark points.
+(def bench-matrix! (sess md pts warmup steps tag) (!io !fs !fs-ro !net !try)
+  (if (null pts)
+    t
+    (let ((p (car pts)))
+      (bench-one-bs! sess md (car p) (cdr p) warmup steps tag)
+      (bench-matrix! sess md (cdr pts) warmup steps tag))))
+
+;; Runs the 4-layer real-weight benchmark (matching bench_qwen3_next_ref.py real4-parity).
+(def run-real4! (sess ckpt-dir) (!io !fs !fs-ro !net !try)
+  (let* ((md (must "load real4" (qn/qn-load-dir-layers! sess ckpt-dir 'bf16 4)))
+         (wgb (f64/ (f64 (qn/qnmodel-weight-bytes md)) 1073741824.0))
+         (vram (vram-used-gib sess)))
+    (print (cat "ALIEN_REAL4_LOADED layers=4 load_ms=" (fmt3 (qn/qnmodel-load-ms md))
+                " weight_gib=" (fmt3 wgb) " vram_gib=" (fmt3 vram)))
+    (bench-matrix! sess md (list (cons 1 512) (cons 4 512) (cons 8 512) (cons 16 512)) 5 30 "ALIEN_REAL4_BENCH")
+    (qn/qn-model-free! sess md)
+    t))
+
+;; Runs the full 48-layer 80B live generation (6 prompts incl. 2K & 8K needles) + S=512..32K matrix.
+(def run-full80b! (sess ckpt-dir py skip-gen skip-matrix) (!io !fs !fs-ro !net !exec !try)
+  (let* ((tok-path (sh/path-join ckpt-dir "tokenizer.json"))
+         (md (must "load 80b" (qn/qn-load-dir! sess ckpt-dir 'bf16)))
+         (wgb (f64/ (f64 (qn/qnmodel-weight-bytes md)) 1073741824.0))
+         (agb (f64/ (f64 (qn/qnmodel-active-bytes md)) 1073741824.0))
+         (vram0 (vram-used-gib sess)))
+    (print (cat "ALIEN_80B_LOADED layers=48 experts=512x48=24576 load_s="
+                (fmt3 (f64/ (qn/qnmodel-load-ms md) 1000.0))
+                " weight_gib=" (fmt3 wgb) " active_gib=" (fmt3 agb) " vram_gib=" (fmt3 vram0)))
+    (if (not skip-gen)
+      (let* ((eg1 (must "eng gen" (qn/qn-engine-new! sess md 1 9216 (qn/qn-greedy) t)))
+             (p1 (encode-chat! py tok-path "Write a clean Python function is_balanced(root) that checks if a binary tree is height-balanced in O(n) time."))
+             (p2 (encode-chat! py tok-path "Compute 17 * 23 + 19 step by step, and solve: A train travels at 60 mph for 2.5 hours. How far does it travel? Be concise."))
+             (p3 (encode-chat! py tok-path "What is the capital of Australia, and in what year did Apollo 11 land on the Moon? Answer in one sentence."))
+             (p4 (encode-chat! py tok-path "Logic puzzle: Alice is taller than Bob. Charlie is shorter than Bob. Diana is taller than Alice. Order all four people from tallest to shortest."))
+             (p5 (make-needle! py tok-path 2048 "ORBIT-7492-DELTA"))
+             (p6 (make-needle! py tok-path 8192 "QUASAR-9183-NEXT")))
+        (run-one-prompt! sess eg1 py tok-path "1-Coding" p1 240)
+        (run-one-prompt! sess eg1 py tok-path "2-Math" p2 128)
+        (run-one-prompt! sess eg1 py tok-path "3-Factual" p3 64)
+        (run-one-prompt! sess eg1 py tok-path "4-Reasoning" p4 140)
+        (run-one-prompt! sess eg1 py tok-path "5-Needle-2K" p5 32)
+        (run-one-prompt! sess eg1 py tok-path "6-Needle-8K" p6 32)
+        (qn/qn-engine-free! sess eg1))
+      nil)
+    (if (not skip-matrix)
+      (bench-matrix! sess md
+                     (list (cons 1 512) (cons 1 2048) (cons 1 8192) (cons 1 32768)
+                           (cons 4 512) (cons 4 2048) (cons 4 8192) (cons 4 32768)
+                           (cons 8 512) (cons 8 2048) (cons 8 8192) (cons 8 32768)
+                           (cons 16 512) (cons 16 2048) (cons 16 8192) (cons 16 32768)
+                           (cons 32 512) (cons 32 2048) (cons 32 8192) (cons 32 32768))
+                     3 15 "ALIEN_80B_BENCH")
+      nil)
+    (qn/qn-model-free! sess md)
+    t))
+
+;; CLI entrypoint.
+(def main () (!io !fs !fs-ro !net !exec !try !dyn)
+  (let* ((args (cdr (sys-argv)))
+         (ckpt-dir (flag-val args "--ckpt-dir"))
+         (do-real4 (has-str args "--real4"))
+         (do-80b (has-str args "--full80b"))
+         (skip-gen (has-str args "--skip-gen"))
+         (skip-matrix (has-str args "--skip-matrix"))
+         (py (find-py)))
+    (if (not (stringp ckpt-dir))
+      (error "usage: bench_qwen3_next_80b --ckpt-dir DIR [--real4] [--full80b]")
+      nil)
+    (let ((sess (must "rt-start" (rt/rt-start "build/alien-ml-rt" "cuda"))))
+      (must "fast ipc" (rt/rt-enable-fast-ipc! sess))
+      (l3/l3-call! sess "DN_PREPARE")
+      (if do-real4 (run-real4! sess ckpt-dir) nil)
+      (if do-80b (run-full80b! sess ckpt-dir py skip-gen skip-matrix) nil)
+      (rt/rt-stop sess)
+      (print "BENCH_QWEN3_NEXT_80B_DONE"))))

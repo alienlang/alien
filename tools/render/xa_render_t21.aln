@@ -1,0 +1,386 @@
+;;; xa_render_t21.aln -- Wave-T21 Pillar B: idiomatic `&T` read-only borrow views in alien-render
+
+;;; ============================================================================
+;;; Section 1: Borrow Type Predicates & Erasure
+;;; ============================================================================
+
+;; True for any `&`-prefixed borrow head (built-in or user type), excluding `&rest` and `&open`.
+(def xar-t21-bor-head-p ((s str)) -> bool
+  (and (stringp s) (fx> (len s) 1) (fx= (at s 0) 38)
+       (not (equal s "&rest")) (not (equal s "&open"))))
+
+;; True when a raw Alien type expression is a read-only borrow type (`&i64-vec`, `(&vec T)`, `&Buf`, ...).
+(def xar-t21-bor-type-p (ty) -> bool
+  (cond
+    ((and (symbolp ty) (not (null ty))) (xar-t21-bor-head-p (string-downcase (str ty))))
+    ((and (pairp ty) (symbolp (car ty)) (not (null (car ty))))
+     (xar-t21-bor-head-p (string-downcase (str (car ty)))))
+    (t nil)))
+
+;; Lowercased base head name of a borrow type with its leading `&` removed (`(&vec i64)` -> `"vec"`).
+(def xar-t21-bor-base-head (ty) -> str
+  (let ((s (string-downcase (str (if (pairp ty) (car ty) ty)))))
+    (if (xar-t21-bor-head-p s) (sub s 1 (len s)) s)))
+
+;; Strip the leading `&` from a borrow type while preserving original symbol casing (`&Buf` -> `Buf`).
+(def xar-t21-bor-erase (ty)
+  (cond
+    ((and (symbolp ty) (not (null ty)) (xar-t21-bor-head-p (string-downcase (str ty))))
+     (let ((s (str ty))) (sym (sub s 1 (len s)))))
+    ((and (pairp ty) (symbolp (car ty)) (not (null (car ty))) (xar-t21-bor-head-p (string-downcase (str (car ty)))))
+     (let ((s (str (car ty)))) (cons (sym (sub s 1 (len s))) (cdr ty))))
+    (t ty)))
+
+;;; ============================================================================
+;;; Section 2: Per-Target Idiomatic Borrow Views (Section 3.5)
+;;; ============================================================================
+
+;; Wrap a Python borrowed sequence type with `Annotated[..., N]` when a vector length annotation is present.
+(def- xar-t21-py-sized ((base str) (vlen i64) (slen str)) -> str
+  (cond
+    ((fx> (len slen) 0) (xar-t12-sym-len-str base "" "" slen "py" t))
+    ((fx>= vlen 0) (cat "Annotated[" base ", " (str vlen) "]"))
+    (t base)))
+
+;; Render a borrowed parameter type in Python (`Sequence[T]`, `Mapping[K, V]`, `Strbuf`, record/newtype).
+(def- xar-t21-bor-view-py (ety (head str) kw env stbl) -> str
+  (let ((stbl-sub (xar-stbl-rust-dyn stbl "py")))
+    (cond
+      ((equal head "vec")
+       (if (pairp ety)
+         (let* ((args (xar-strip-eff-type-args (cdr ety) "vec" stbl (xar-env-to-mod-ctx env)))
+                (elem (if (pairp args) (xar-render-type-in (car args) "py" kw env stbl-sub) "Any"))
+                (vlen (xar-vec-tail-len args))
+                (slen (xar-t12-len-ident (xar-t12-vec-tail-len-sym args stbl (xar-eff-tpset nil stbl)) kw)))
+           (xar-t21-py-sized (cat "Sequence[" elem "]") vlen slen))
+         "Sequence[Any]"))
+      ((equal head "map")
+       (if (pairp ety)
+         (let* ((args (xar-strip-eff-type-args (cdr ety) "map" stbl (xar-env-to-mod-ctx env)))
+                (kt (if (pairp args) (xar-render-type-in (car args) "py" kw env stbl-sub) "Any"))
+                (vt (if (and (pairp args) (pairp (cdr args))) (xar-render-type-in (cadr args) "py" kw env stbl-sub) "Any")))
+           (cat "Mapping[" kt ", " vt "]"))
+         "Mapping[Any, Any]"))
+      ((or (equal head "i64-vec") (equal head "i32-vec") (equal head "u8-vec")
+           (equal head "f64-vec") (equal head "f32-vec"))
+       (let* ((base (if (or (equal head "f64-vec") (equal head "f32-vec")) "Sequence[float]" "Sequence[int]"))
+              (args (if (pairp ety) (cdr ety) nil))
+              (vlen (if (pairp ety) (xar-prim-vec-len args) -1))
+              (slen (if (pairp ety) (xar-t12-len-ident (xar-t12-prim-vec-len-sym args stbl (xar-eff-tpset nil stbl)) kw) "")))
+         (xar-t21-py-sized base vlen slen)))
+      (t (xar-render-type-in ety "py" kw env stbl)))))
+
+;; Append an optional length comment to a TypeScript borrowed packed-vector view.
+(def- xar-t21-ts-sized ((base str) ety kw stbl) -> str
+  (if (not (pairp ety))
+    base
+    (let* ((args (cdr ety))
+           (vlen (xar-prim-vec-len args))
+           (slen (xar-t12-len-ident (xar-t12-prim-vec-len-sym args stbl (xar-eff-tpset nil stbl)) kw)))
+      (cond
+        ((fx> (len slen) 0) (xar-t12-sym-len-str base "" "" slen "ts" t))
+        ((fx>= vlen 0) (cat base (xar-len-cmt vlen)))
+        (t base)))))
+
+;; Render a borrowed parameter type in TypeScript (`readonly T[]`, `ReadonlyMap<K, V>`, `Readonly<...>`).
+(def- xar-t21-bor-view-ts (ety (head str) kw env stbl) -> str
+  (cond
+    ((or (equal head "vec") (equal head "map"))
+     (xar-render-type-in ety "ts" kw env stbl))
+    ((equal head "i64-vec")
+     (xar-t21-ts-sized "readonly bigint[]" ety kw stbl))
+    ((equal head "u8-vec") (xar-t21-ts-sized "Readonly<Uint8Array>" ety kw stbl))
+    ((equal head "i32-vec") (xar-t21-ts-sized "Readonly<Int32Array>" ety kw stbl))
+    ((equal head "f64-vec") (xar-t21-ts-sized "Readonly<Float64Array>" ety kw stbl))
+    ((equal head "f32-vec") (xar-t21-ts-sized "Readonly<Float32Array>" ety kw stbl))
+    ((equal head "record")
+     (let ((r (xar-render-type-in ety "ts" kw env stbl)))
+       (if (and (fx>= (len r) 12) (equal (sub r 0 12) "ReadonlyMap<")) r (cat "Readonly<" r ">"))))
+    (t (cat "Readonly<" (xar-render-type-in ety "ts" kw env stbl) ">"))))
+
+;; Render a borrowed parameter type in Rust (`&[T]`, `&HashMap<K, V>`, `&HashMap<Val, Val>`, `&Strbuf`, `&Buf`).
+(def- xar-t21-bor-view-rust (ety (head str) kw env stbl) -> str
+  (let ((stbl-sub (xar-stbl-rust-dyn stbl "rust")))
+    (cond
+      ((equal head "vec")
+       (if (pairp ety)
+         (let* ((args (xar-strip-eff-type-args (cdr ety) "vec" stbl (xar-env-to-mod-ctx env)))
+                (elem (if (pairp args) (xar-render-type-in (car args) "rust" kw env stbl-sub) "Val")))
+           (cat "&[" elem "]"))
+         "&[Val]"))
+      ((equal head "i64-vec") "&[i64]")
+      ((equal head "u8-vec") "&[u8]")
+      ((equal head "i32-vec") "&[i32]")
+      ((equal head "f64-vec") "&[f64]")
+      ((equal head "f32-vec") "&[f32]")
+      (t (cat "&" (xar-render-type-in ety "rust" kw env stbl))))))
+
+;; Render a parameter type for shared targets (`py`, `js`, `ts`, `rust`), applying idiomatic borrow views for `&T`.
+(def xar-t21-bor-view (ty (lang str) kw env stbl) -> str
+  (if (not (xar-t21-bor-type-p ty))
+    (xar-render-type-in ty lang kw env stbl)
+    (let ((ety (xar-t21-bor-erase ty))
+          (head (xar-t21-bor-base-head ty)))
+      (cond
+        ((equal lang "py") (xar-t21-bor-view-py ety head kw env stbl))
+        ((equal lang "ts") (xar-t21-bor-view-ts ety head kw env stbl))
+        ((equal lang "rust") (xar-t21-bor-view-rust ety head kw env stbl))
+        (t (xar-render-type-in ety lang kw env stbl))))))
+
+;; Index of the first ` /* ` comment outside every `<...>` and `(...)` of rendered C++ type `b` (the trailing record
+;; or length note that must follow the `&`), or -1. Element comments such as `std::vector<AlMap /* record */>` stay put.
+(def- xar-t21-cpp-top-cmt ((b str) (i i64) (depth i64)) -> i64
+  (cond
+    ((fx>= (fx+ i 1) (len b)) -1)
+    ((and (fx= (at b i) 47) (fx= (at b (fx+ i 1)) 42))
+     (if (fx= depth 0)
+       (if (and (fx> i 0) (fx= (at b (fx- i 1)) 32)) (fx- i 1) i)
+       (let ((e (string-find b "*/" (fx+ i 2))))
+         (if (fx< e 0) -1 (xar-t21-cpp-top-cmt b (fx+ e 2) depth)))))
+    ((or (fx= (at b i) 60) (fx= (at b i) 40)) (xar-t21-cpp-top-cmt b (fx+ i 1) (fx+ depth 1)))
+    ((or (and (fx= (at b i) 62) (not (and (fx> i 0) (fx= (at b (fx- i 1)) 45)))) (fx= (at b i) 41))
+     (xar-t21-cpp-top-cmt b (fx+ i 1) (fx- depth 1)))
+    (t (xar-t21-cpp-top-cmt b (fx+ i 1) depth))))
+
+;; Render a borrowed C++20 parameter type as `const T&`, keeping a trailing top-level block comment outside `&`.
+(def xar-t21-bor-view-cpp (ty kw env stbl) -> str
+  (let* ((b (xar-cpp-render-type (xar-t21-bor-erase ty) kw env stbl))
+         (cpos (xar-t21-cpp-top-cmt b 0 0)))
+    (if (fx>= cpos 0)
+      (cat "const " (sub b 0 cpos) "&" (sub b cpos (len b)))
+      (cat "const " b "&"))))
+
+;;; ============================================================================
+;;; Section 3: Python Imports & Go/Erlang Borrow Comments
+;;; ============================================================================
+
+;; Emit Python `from collections.abc import ...` line when rendered output uses `Sequence[` or `Mapping[`.
+(def xar-t21-py-bor-imports ((body str)) -> str
+  (let ((has-seq (xar-str-contains-p body "Sequence["))
+        (has-map (xar-str-contains-p body "Mapping[")))
+    (cond
+      ((and has-seq has-map) "from collections.abc import Mapping, Sequence\n")
+      (has-seq "from collections.abc import Sequence\n")
+      (has-map "from collections.abc import Mapping\n")
+      (t ""))))
+
+;; Collect `"name: &type"` labels for every borrowed parameter of a `def` parameter list.
+(def- xar-t21-bor-param-notes (params pnames acc)
+  (cond
+    ((or (not (pairp params)) (not (pairp pnames))) (reverse acc))
+    ((and (symbolp (car params)) (equal (string-downcase (str (car params))) "&rest"))
+     (xar-t21-bor-param-notes (cdr params) pnames acc))
+    (t
+     (bind (_sym has-ty ty _hp _pr) (xar-split-typed-param (car params))
+       (xar-t21-bor-param-notes (cdr params) (cdr pnames)
+         (if (and has-ty (xar-t21-bor-type-p ty))
+           (cons (cat (car pnames) ": " (format-sexp ty)) acc)
+           acc))))))
+
+;; Build one comment line naming borrowed parameters for Go (`// &borrow: ...`) or Erlang (`% &borrow: ...`), or `""`.
+(def xar-t21-bor-comment (params pnames (pfx str)) -> str
+  (let ((notes (xar-t21-bor-param-notes params pnames nil)))
+    (if (null notes)
+      ""
+      (cat pfx (xar-sanitize-comment (string-join notes ", ") nil) "\n"))))
+
+;;; ============================================================================
+;;; Section 4: Rust Call-Site `&arg` Borrowing & Slice Indexing
+;;; ============================================================================
+
+;; Build the per-parameter boolean list indicating which parameter positions of a `def` are `&` borrows.
+(def- xar-t21-param-bor-flags (ps acc)
+  (cond
+    ((not (pairp ps)) (reverse acc))
+    ((and (symbolp (car ps)) (equal (string-downcase (str (car ps))) "&rest"))
+     (xar-t21-param-bor-flags (cdr ps) acc))
+    (t
+     (bind (_sym has-ty ty _hp _pr) (xar-split-typed-param (car ps))
+       (xar-t21-param-bor-flags (cdr ps) (cons (and has-ty (xar-t21-bor-type-p ty)) acc))))))
+
+;; True when any entry in boolean list `xs` is non-nil.
+(def- xar-t21-any-true-p (xs) -> bool
+  (cond
+    ((null xs) nil)
+    ((car xs) t)
+    (t (xar-t21-any-true-p (cdr xs)))))
+
+;; Prescan all top-level and module definitions to record `__borfn_<key>` borrow-slot flags in `stbl`.
+(def xar-t21-prescan-borfns (forms stbl mod-pfx)
+  (if (not (pairp forms))
+    stbl
+    (let ((f (car forms))
+          (rem (cdr forms)))
+      (if (not (and (pairp f) (symbolp (car f))))
+        (xar-t21-prescan-borfns rem stbl mod-pfx)
+        (let ((hn (string-downcase (str (car f))))
+              (flen (xar-proper-list-len f)))
+          (cond
+            ((and (equal hn "module") (fx>= flen 2) (symbolp (cadr f)))
+             (xar-t21-prescan-borfns rem
+               (xar-t21-prescan-borfns (cddr f) stbl (string-downcase (str (cadr f))))
+               mod-pfx))
+            ((and (fx>= flen 3)
+                  (or (equal hn "def") (equal hn "defun") (equal hn "def-") (equal hn "defun-local"))
+                  (xar-fn-hdr-p (cadr f))
+                  (pairp (car (cddr f))))
+             (bind (_fsym fraw _tps) (xar-split-fn-hdr (cadr f))
+               (let* ((flags (xar-t21-param-bor-flags (car (cddr f)) nil))
+                      (low (string-downcase fraw))
+                      (key (if (null mod-pfx) low (cat mod-pfx "/" low))))
+                 (xar-t21-prescan-borfns rem
+                   (if (xar-t21-any-true-p flags) (put stbl (cat "__borfn_" key) flags) stbl)
+                   mod-pfx))))
+            (t (xar-t21-prescan-borfns rem stbl mod-pfx))))))))
+
+;; Resolve the `__borfn_<key>` borrow-slot list for callee `raw` in `env`/`stbl`, or `nil` if none or locally shadowed.
+(def xar-t21-rust-bor-slots ((raw str) env stbl)
+  (if (or (null stbl) (not (stringp raw))
+          (and (not (null env)) (let ((u (xar-env-used env))) (and (not (null u)) (has u (cat "__xar_loc_" raw))))))
+    nil
+    (let* ((low (string-downcase raw))
+           (sl (xar-last-slash-loop low 0 (len low) -1)))
+      (if (fx> sl 0)
+        (let* ((pfx (sub low 0 sl))
+               (mem (sub low (fx+ sl 1) (len low)))
+               (al (if (null env) nil (xar-env-aliases env)))
+               (tm (if (null al) pfx (get-or al pfx pfx))))
+          (or (get stbl (cat "__borfn_" tm "/" mem)) (get stbl (cat "__borfn_" low))))
+        (let* ((cm (if (null env) nil (xar-env-curmod env)))
+               (hcm (if (null cm) nil (get stbl (cat "__borfn_" cm "/" low)))))
+          (if (not (null hcm))
+            hcm
+            (let* ((uq (if (null env) nil (xar-env-unqual env)))
+                   (tm (if (null uq) nil (get uq low)))
+                   (huq (if (null tm) nil (get stbl (cat "__borfn_" tm "/" low)))))
+              (if (not (null huq)) huq (get stbl (cat "__borfn_" low))))))))))
+
+;; Build the initial `__cur_bor_vars` map (`low-name -> base-head`) from a Rust function's parameters.
+(def- xar-t21-bor-vars-loop (ps acc)
+  (cond
+    ((not (pairp ps)) acc)
+    ((and (symbolp (car ps)) (equal (string-downcase (str (car ps))) "&rest"))
+     (xar-t21-bor-vars-loop (cdr ps) acc))
+    (t
+     (bind (sym has-ty ty _hp _pr) (xar-split-typed-param (car ps))
+       (let ((nm (string-downcase (str sym))))
+         (xar-t21-bor-vars-loop (cdr ps)
+           (if (and has-ty (xar-t21-bor-type-p ty))
+             (put acc nm (xar-t21-bor-base-head ty))
+             acc)))))))
+
+;; Attach `__cur_bor_vars` to `stbl` for a Rust function body (clearing any enclosing borrow-var map).
+(def xar-t21-rust-bor-vars (params stbl)
+  (let ((bm (xar-t21-bor-vars-loop params (map))))
+    (put (if (null stbl) (map) stbl) "__cur_bor_vars" bm)))
+
+;; Update `__cur_bor_vars` across a Rust `let` or `par-let` binding list (propagating borrow aliases, clearing shadows).
+(def- xar-t21-bor-let-loop (bnds outer-bm acc)
+  (if (not (pairp bnds))
+    acc
+    (let* ((b (car bnds))
+           (lhs (if (pairp b) (car b) b))
+           (rhs (if (and (pairp b) (pairp (cdr b))) (cadr b) nil)))
+      (bind (sym _ht _ty) (xar-split-let-lhs lhs)
+        (let* ((nm (string-downcase (str sym)))
+               (rtag (if (and (symbolp rhs) (not (null rhs))) (get outer-bm (string-downcase (str rhs))) nil)))
+          (xar-t21-bor-let-loop (cdr bnds) outer-bm
+            (if (stringp rtag) (put acc nm rtag) (del acc nm))))))))
+
+;; Update `__cur_bor_vars` sequentially across a Rust `let*` binding list.
+(def- xar-t21-bor-letstar-loop (bnds bm)
+  (if (not (pairp bnds))
+    bm
+    (let* ((b (car bnds))
+           (lhs (if (pairp b) (car b) b))
+           (rhs (if (and (pairp b) (pairp (cdr b))) (cadr b) nil)))
+      (bind (sym _ht _ty) (xar-split-let-lhs lhs)
+        (let* ((nm (string-downcase (str sym)))
+               (rtag (if (and (symbolp rhs) (not (null rhs))) (get bm (string-downcase (str rhs))) nil)))
+          (xar-t21-bor-letstar-loop (cdr bnds)
+            (if (stringp rtag) (put bm nm rtag) (del bm nm))))))))
+
+;; Propagate or shadow `__cur_bor_vars` in `stbl` for Rust `let` / `par-let` / `let*` scopes.
+(def xar-t21-rust-bor-let-vars (stbl bnds (is-star bool))
+  (if (or (null stbl) (not (has stbl "__cur_bor_vars")))
+    stbl
+    (let ((bm (get stbl "__cur_bor_vars")))
+      (if (or (null bm) (fx= (map-len bm) 0))
+        stbl
+        (put stbl "__cur_bor_vars"
+          (if is-star (xar-t21-bor-letstar-loop bnds bm) (xar-t21-bor-let-loop bnds bm bm)))))))
+
+;; Clear shadowed parameter names from `__cur_bor_vars` inside a Rust `lambda` or `mv-let`.
+(def- xar-t21-bor-del-params (ps bm)
+  (cond
+    ((not (pairp ps)) bm)
+    ((and (symbolp (car ps)) (equal (string-downcase (str (car ps))) "&rest"))
+     (xar-t21-bor-del-params (cdr ps) bm))
+    (t
+     (bind (sym _ht _ty) (xar-split-typed-item (car ps))
+       (xar-t21-bor-del-params (cdr ps) (del bm (string-downcase (str sym))))))))
+
+;; Remove shadowed binder names from `__cur_bor_vars` in `stbl`.
+(def xar-t21-rust-bor-shadow (stbl ps)
+  (if (or (null stbl) (not (has stbl "__cur_bor_vars")))
+    stbl
+    (let ((bm (get stbl "__cur_bor_vars")))
+      (if (or (null bm) (fx= (map-len bm) 0)) stbl (put stbl "__cur_bor_vars" (xar-t21-bor-del-params ps bm))))))
+
+;; Collect binder variable symbols from a list of match sub-patterns.
+(def- xar-t21-pat-binders-list (ps acc)
+  (if (not (pairp ps))
+    acc
+    (xar-t21-pat-binders-list (cdr ps) (xar-t21-pat-binders (car ps) acc))))
+
+;; Collect binder variable symbols from `(record ...)` pattern fields (supporting `(:k pat)` and punned `:k`).
+(def- xar-t21-pat-rec-binders (fs acc)
+  (if (not (pairp fs))
+    acc
+    (let ((f (car fs)))
+      (xar-t21-pat-rec-binders (cdr fs)
+        (cond
+          ((and (symbolp f) (fx> (len (str f)) 1) (fx= (at (str f) 0) 58))
+           (cons (sym (sub (str f) 1 (len (str f)))) acc))
+          ((and (pairp f) (pairp (cdr f))) (xar-t21-pat-binders (cadr f) acc))
+          (t acc))))))
+
+;; Collect all binder variable symbols introduced by a `match`/`recv-match` pattern so shadowed Rust borrows are cleared.
+(def xar-t21-pat-binders (pat acc)
+  (cond
+    ((or (null pat) (eq pat t) (numberp pat) (stringp pat)) acc)
+    ((symbolp pat)
+     (let ((s (str pat)))
+       (if (or (equal s "_") (equal s "else") (equal s "nil") (equal s "t")
+               (and (fx> (len s) 0) (fx= (at s 0) 58)))
+         acc
+         (cons pat acc))))
+    ((and (pairp pat) (symbolp (car pat)))
+     (let ((hn (string-downcase (str (car pat))))
+           (args (cdr pat)))
+       (cond
+         ((or (equal hn "quote") (equal hn "quasiquote")) acc)
+         ((equal hn ":") (if (pairp args) (xar-t21-pat-binders (car args) acc) acc))
+         ((equal hn "record") (xar-t21-pat-rec-binders args acc))
+         (t (xar-t21-pat-binders-list args acc)))))
+    ((pairp pat) (xar-t21-pat-binders-list pat acc))
+    (t acc)))
+
+;; True when raw expression `arg` is a borrowed variable in the current Rust function (`__cur_bor_vars`).
+(def xar-t21-rust-is-bor-var-p (arg stbl) -> bool
+  (and (symbolp arg) (not (null arg)) (not (null stbl))
+       (let ((bm (get stbl "__cur_bor_vars")))
+         (and (not (null bm)) (stringp (get bm (string-downcase (str arg))))))))
+
+;; Wrap Rust call arguments in `&arg` for `&` borrow slots, leaving re-lent borrowed variables bare.
+(def xar-t21-rust-bor-call-args (raw-args vals slots stbl acc)
+  (if (null vals)
+    (reverse acc)
+    (let* ((raw (if (pairp raw-args) (car raw-args) nil))
+           (v (car vals))
+           (is-bor (and (pairp slots) (car slots)))
+           (nv (if (and is-bor (not (xar-t21-rust-is-bor-var-p raw stbl)))
+                 (cat "&" (xar-wrap-recv v))
+                 v)))
+      (xar-t21-rust-bor-call-args (if (pairp raw-args) (cdr raw-args) nil)
+        (cdr vals) (if (pairp slots) (cdr slots) nil) stbl (cons nv acc)))))

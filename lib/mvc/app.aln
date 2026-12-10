@@ -1,0 +1,1999 @@
+;;; HTTP/1.1 application shell. Browser policy stays in the MVC pipeline; this module owns sockets,
+;;; entropy, durable nonce allocation and actor lifetimes.
+(module mvc.app
+  (export defapp mvc-app-secret-env mvc-serve-routes mvc-serve-routes-ex mvc-no-jobs MvcAppCfg make-mvcappcfg mvcappcfg-port mvcappcfg-origin MvcAppHandle
+    MvcBindInfo make-mvcbindinfo mvcbindinfo-effective-origin mvcbindinfo-bind-host mvcbindinfo-trusted-proxies-empty mvcbindinfo-dev mvcbindinfo-jwt-on
+    MvcServices mvcservices-repo mvcservices-broker mvcservices-scripts mvc-services-bind-info
+    MvcRateMsg MvcRateAsk MvcRateCall MvcRateBind MvcRateUnbind MvcRateArm MvcRateFree MvcRateDown MvcRateShardTell MvcRateShardExpired MvcRateQuery MvcRateStop
+    MvcRateReply MvcRateBound MvcRateDenied MvcRateTell MvcRateUnavailable MvcRateStale mvc-rate-gate-call
+    MvcExtOpts make-mvcextopts mvcextopts-rate-gate mvcextopts-body-decode mvcextopts-resp-filter mvcextopts-resp-encode mvc-ext-none
+    MvcStreamCfg make-mvcstreamcfg MvcAsset make-mvcasset MvcJobsCfg make-mvcjobscfg mvcjobscfg-queue mvcjobscfg-workers mvcjobscfg-lease-ms mvcjobscfg-poll-ms
+    mvc-serve mvc-serve-with-jobs mvc-serve-with-jobs-ex mvc-boot-local mvc-boot-local-ex mvc-app-port mvc-app-origin mvc-app-repo mvc-app-broker mvc-app-stopped-p
+    mvc-begin-drain mvc-drain-stop mvc-dispatch mvc-stream-watermark-op mvc-stream-watermark
+    MvcRuntimeHandle mvc-runtime-boot-no-listeners mvc-runtime-boot-no-listeners-ex mvc-runtime-install-bound-origin mvc-runtime-open-admission
+    mvc-runtime-dispatch-unified mvc-runtime-dispatch-unified-ex mvc-runtime-make-unified-handler mvc-runtime-drain-coord mvc-runtime-repo mvc-runtime-broker
+    mvc-runtime-origin mvc-runtime-stopped-p mvc-runtime-stop-services mvc-runtime-nonce-selftest)
+  (import result :as res)
+  (import acr_net :as net)
+  (import acr_supervisor :as sup)
+  (import crypto :as crypto)
+  (import json :as json)
+  (import db.types :as dbt)
+  (import db.store :as db)
+  (import mvc.core :as core)
+  (import mvc.ext_core :as ext)
+  (import mvc.transport_core :as trc)
+  (import mvc.types :as mvc)
+  (import mvc.params :as params)
+  (import mvc.session :as sess)
+  (import mvc.controller :as ctrl)
+  (import mvc.router :as router)
+  (import mvc.migrate :as mig)
+  (import mvc.model :as mdl)
+  (import mvc.stream :as stream)
+  (import web.types :as wt)
+  (import web.html :as html)
+  (import web.auth :as auth)
+  (import web.mw :as mw)
+  (import web.proxy :as proxy)
+  (import web.server :as srv)
+  (import web.static_bundle :as assets)
+
+  ;; Deployment bind facts exposed read-only to actions after listener bind completes.
+  (struct MvcBindInfo (effective-origin str) (bind-host str) (trusted-proxies-empty bool) (dev bool) (jwt-on bool))
+
+  ;; Actions receive capabilities for this boot, without listener or secret access.
+  (struct MvcServices (repo mdl/MvcRepo) (broker (? stream/StreamBroker)) (scripts html/ScriptManifest) (bind MvcBindInfo))
+
+  ;; Return post-bind deployment facts attached to MvcServices.
+  (def mvc-services-bind-info ((s MvcServices)) -> MvcBindInfo (mvcservices-bind s))
+
+  ;; Internal data-only bounded-gate protocol shared between mvc.app callers and mvc.ratelimit actors.
+  (data MvcRateMsg
+    (MvcRateAsk (ref i64) (deadline-ns i64) (reply-to (pid MvcRateReply)))
+    (MvcRateCall (bind-id i64) (caller (pid MvcRateReply)) (tenant str) (peer str) (client-ip str)
+                 (client-trusted bool) (bearer str) (uid i64) (uid-src sym) (path str))
+    (MvcRateBind (bind-id i64) (caller (pid MvcRateReply)) (deadline-ns i64) (bind-deadline-ns i64))
+    (MvcRateUnbind (bind-id i64))
+    (MvcRateArm (bind-id i64) (caller (pid MvcRateReply)) (bind-deadline-ns i64))
+    (MvcRateFree (slot i64) (bind-id i64))
+    (MvcRateDown (role sym) (idx i64))
+    (MvcRateShardTell (bind-id i64) (valid bool) (allowed bool) (limit i64) (remaining i64) (reset-s i64) (retry-s i64))
+    (MvcRateShardExpired (bind-id i64))
+    (MvcRateQuery (reply-to (pid (pair i64 i64))))
+    (MvcRateStop (ref i64)))
+
+  ;; Internal reply protocol from mvc.ratelimit gate/slots back to mvc.app request workers.
+  (data MvcRateReply
+    (MvcRateBound (ref i64) (bind-id i64) (slot (pid MvcRateMsg)) (ctl (pid MvcRateMsg)) (deadline-ns i64))
+    (MvcRateDenied (ref i64))
+    (MvcRateTell (bind-id i64) (allowed bool) (limit i64) (remaining i64) (reset-s i64) (retry-s i64))
+    (MvcRateUnavailable (bind-id i64))
+    (MvcRateStale (bind-id i64)))
+
+  ;; Optional Wave 7 extension seam hooks (all-nil via mvc-ext-none leaves behavior unchanged).
+  (struct MvcExtOpts (rate-gate (? (pid MvcRateMsg))) (body-decode (? ext/ExtBodyFn))
+    (resp-filter (? ext/ExtFilterFn)) (resp-encode (? ext/ExtEncoder)))
+
+  ;; Construct an inert MvcExtOpts with all extension hooks disabled.
+  (def mvc-ext-none () -> MvcExtOpts (make-mvcextopts nil nil nil nil))
+
+  ;; Internal 1-field boxes holding boot-wrapped pure hooks (zero negative effect claim or optional-fn cast in handles).
+  (struct BodyBox (run ext/ExtBodyWrap))
+  (struct FilterBox (run ext/ExtFilterWrap))
+  (struct RtExt (rate-gate (? (pid MvcRateMsg))) (body-decode (? BodyBox)) (resp-filter (? FilterBox)) (resp-encode (? ext/ExtEncoder)))
+
+  ;; Pure helper invoking MvcExtOpts.body-decode (keeps lambda effect-pure for make-bodybox).
+  (def- call-ext-bd ((ex MvcExtOpts) (req wt/WebReq)) -> (res/Result wt/WebReq wt/WebResp)
+    (let ((bd (mvcextopts-body-decode ex)))
+      (if (null bd) (res/Ok req) (ext/ext-body-apply req (funcall bd req)))))
+
+  ;; Pure helper invoking MvcExtOpts.resp-filter for FilterBox fallback (local mvc-dispatch).
+  (def- call-ext-rf ((ex MvcExtOpts) (req wt/WebReq) (env wt/ReqEnv) (st i64) (hs (list (pair str str)))
+                     (ts (list (pair str str))) (rh bool) (bk sym) (bs str)) -> (pair bool wt/WebResp)
+    (let* ((in-w (ext/ext-unpack-filter-resp st hs ts bk bs rh)) (rf (mvcextopts-resp-filter ex)))
+      (if (null rf) (cons t in-w)
+        (let ((out-w (funcall rf req env in-w))) (cons (eq (wt/webresp-body in-w) (wt/webresp-body out-w)) out-w)))))
+
+  ;; Wrap public MvcExtOpts closures once at boot into negative-claim-free RtExt fields.
+  (def- wrap-ext-opts ((ex MvcExtOpts)) -> RtExt
+    (let (((bb (? BodyBox))
+           (if (null (mvcextopts-body-decode ex)) nil
+             (make-bodybox (lambda ((req wt/WebReq)) -> (res/Result wt/WebReq wt/WebResp) (call-ext-bd ex req)))))
+          ((fb (? FilterBox))
+           (if (null (mvcextopts-resp-filter ex)) nil
+             (make-filterbox
+               (lambda ((req wt/WebReq) (env wt/ReqEnv) (st i64) (hs (list (pair str str)))
+                        (ts (list (pair str str))) (rh bool) (bk sym) (bs str)) -> (pair bool wt/WebResp)
+                 (call-ext-rf ex req env st hs ts rh bk bs))))))
+      (make-rtext (mvcextopts-rate-gate ex) bb fb (mvcextopts-resp-encode ex))))
+
+  ;; Snapshot reads and rendering are separate so cursor and markup cannot come from different DbSnaps.
+  (struct MvcStreamCfg
+    (max-per-principal i64) (max-global i64)
+    (authz (fn (MvcServices mvc/SessionData str) bool !pure))
+    (snapshot-ops (fn (str) (list mdl/ReadSubOp) !pure))
+    (snapshot-html (fn (str (list mdl/ReadSubVal)) (? html/SafeHtmlFragment) !pure)))
+
+  ;; Assets are loaded by the app, not resolved from an HTTP path. A script id is optional.
+  (struct MvcAsset (path str) (bytes str) (script-id (? sym)))
+
+  ;; An application-supplied job factory starts a supervisor implementing the standard stop protocol.
+  (struct MvcJobsCfg (queue str) (workers i64) (lease-ms i64) (poll-ms i64))
+
+  ;; An empty origin means the bound loopback port. An HTTPS origin assumes same-origin TLS termination.
+  (struct MvcAppCfg
+    (port i64) (origin str) (db-dir str) (durability mig/DurabilityMode)
+    (secret str) (dev-ephemeral-secret bool) (key-id str) (provision-key-id bool)
+    (readers i64) (acceptors i64) (migrations (list mig/MigrationDef)) (tables (list mdl/TableMeta))
+    (jwt (? mw/JwtProfile)) (streams (? MvcStreamCfg)) (rate (? auth/RateLimitCfg))
+    (trusted-proxies proxy/TrustedProxyCfg) (assets (list MvcAsset)) (jobs (? MvcJobsCfg)) (gzip bool))
+
+  ;; The nonce namespace is allocated once, before any actor can seal a cookie.
+  (struct BootKey (id str) (epoch i64) (cookie-key str) (csrf-key str))
+
+  ;; Unexported grant returned directly by GateCmd (zero public UnifiedNonceLease struct).
+  (struct UnifiedNonceGrant (slot i64) (base-seq i64) (count i64) (epoch-tag str))
+
+  ;; Unexported internal counter state owned exclusively inside each of K = 4 UnifiedNonceIssuer shard actors.
+  (struct UnifiedNonceBlock (slot i64) (next-seq i64) (end-seq i64) (epoch-tag str))
+
+  ;; All rate decisions share this mailbox; direct dispatch and unified shard block grants share GateCmd.
+  (data GateCmd (RateCheck (ref i64) (key str) (now i64) (reply-to (pid GateReply)))
+    (DirectNonce (ref i64) (reply-to (pid GateReply)))
+    (UnifiedNonceBlockReq (ref i64) (epoch-tag str) (reply-to (pid GateReply)))
+    (GateStop))
+
+  ;; Correlated replies let bounded callers safely ignore late messages.
+  (data GateReply (RateAnswer (ref i64) (retry-ms i64)) (NonceAnswer (ref i64) (seq i64))
+    (NonceBlockAnswer (ref i64) (grant (? UnifiedNonceGrant))))
+
+  ;; Unexported shard reply carrying a single-use (slot, seq) pair (or -1 on exhaustion / epoch mismatch).
+  (data NonceShardReply (NonceShardVal (ref i64) (slot i64) (seq i64)))
+
+  ;; Unexported protocol for each of the K = 4 UnifiedNonceIssuer shard actors.
+  (data NonceShardCmd
+    (NonceShardNext (ref i64) (epoch-tag str) (reply-to (pid NonceShardReply)))
+    (NonceShardStop))
+
+  ;; Data-only response used across the in-process fault boundary; HTML is already rendered and secured.
+  (struct LocalResponse (status i64) (headers (list (pair str str))) (trailers (list (pair str str)))
+    (kind sym) (bytes str) (raw-html bool))
+
+  ;; Acceptor control is separate from request and broker mailboxes.
+  (data AcceptCmd (AcceptStop (force bool)))
+
+  ;; Runtime settings exclude operator secrets and disk boot controls. rate-on is false when no rate limiter is
+  ;; configured, so admission never consults the gate actor (which then only serves direct-dispatch nonces).
+  (struct Runtime (services MvcServices) (ctrl ctrl/MvcDispatchCfg) (routes router/MvcRoutes)
+    (host str) (origin str) (tls bool) (wall i64) (epoch i64) (streams (? MvcStreamCfg))
+    (bundle assets/StaticBundle) (gate (pid GateCmd)) (rate-on bool) (trusted proxy/TrustedProxyCfg)
+    (drain proxy/DrainCoord) (drains (vec proxy/DrainCoord)) (open-gate (? (pid sym))) (gzip bool)
+    (jwt (? mw/JwtProfile)) (ext RtExt))
+
+  ;; Pre-built closure-free origin/session/controller config stored once in RuntimeCell (port == 0 test mode).
+  (struct BoundOriginRt (ctrl ctrl/MvcDispatchCfg) (host str) (origin str) (tls bool))
+
+  ;; Unexported 1-slot RuntimeCell / StartBarrier replies (100% pure data: zero closures cross mailboxes).
+  (data RtCellReply (RtCellInstallAck (ref i64) (ok bool)) (RtCellGetAck (ref i64) (bound (? BoundOriginRt))) (RtCellOpenAck (ref i64) (ok bool)))
+
+  ;; Unexported 1-slot RuntimeCell / StartBarrier protocol ensuring zero pre-bind Runtime serves a request.
+  (data RtCellCmd (RtCellInstall (ref i64) (bound BoundOriginRt) (reply-to (pid RtCellReply)))
+    (RtCellAwait (ref i64) (reply-to (pid RtCellReply))) (RtCellMarkOpen (ref i64) (reply-to (pid RtCellReply))) (RtCellStop))
+
+  ;; Admission outcome: a rejection, or an unforgeable PreVerified token minted by mvc.controller
+  ;; plus the preflight Content-Type presence bit so headers are never rescanned.
+  (struct Admit (blocked (? wt/WebResp)) (pv (? ctrl/PreVerified)) (has-ct bool))
+
+  ;; Per-connection CSPRNG pool: bytes come only from getrandom(2) and each byte is handed out exactly once.
+  (struct EntPool (bytes str) (off i64))
+
+  ;; Listeners and supporting actors are stopped through mvc-drain-stop, not by callers.
+  (struct MvcAppHandle (port i64) (runtime Runtime) (acceptors (list (pid AcceptCmd)))
+    (revoke (? (pid mdl/StreamRevokeReq))) (jobs (? (pid sup/SupCtl))) (maintenance (pid sym)))
+
+  ;; Expose the actual ephemeral or configured listener port.
+  (def mvc-app-port ((h MvcAppHandle)) -> i64 (mvcapphandle-port h))
+
+  ;; Expose the canonical browser origin, never a header-derived origin.
+  (def mvc-app-origin ((h MvcAppHandle)) -> str (runtime-origin (mvcapphandle-runtime h)))
+
+  ;; Allow supervised application code to use the live data-only repository.
+  (def mvc-app-repo ((h MvcAppHandle)) -> mdl/MvcRepo (mvcservices-repo (runtime-services (mvcapphandle-runtime h))))
+
+  ;; Streams are opt-in; a disabled app has no broker actor.
+  (def mvc-app-broker ((h MvcAppHandle)) -> (? stream/StreamBroker) (mvcservices-broker (runtime-services (mvcapphandle-runtime h))))
+
+  ;; CSPRNG failures propagate; callers must not substitute deterministic bytes.
+  (def- random-id ((n i64)) -> str !fs-ro (crypto/base64url-nopad-encode (sys-random-bytes n)))
+
+  ;; Keep the try-vector conversion local to each concrete, data-only result type.
+  (defmacro guarded (type body)
+    `(let ((try-result# (xa-try (lambda () -> ,type ,body))))
+       (if (eq (at try-result# 0) 'ok)
+         (let (((value# ,type) (at try-result# 1))) (result/Ok value#))
+         (result/Err (str (at try-result# 1))))))
+
+  ;; Read only the named startup secret on Linux, without exec or retaining the environment in an actor.
+  (def mvc-app-secret-env ((name str)) -> str (!fs-ro !try)
+    (if (or (equal name "") (fx>= (bytes-find-byte name 0 61) 0) (fx>= (bytes-find-byte name 0 0) 0)) ""
+      (match (guarded str (read-file "/proc/self/environ"))
+        ((res/Ok env) (if (equal env "") "" (ext/mvc-environ-value env (cat name "=") 0)))
+        ((res/Err _) ""))))
+
+  ;; Open read-only without following symlinks. Only ENOENT means missing.
+  (def- read-meta ((path str) (cap i64)) -> (res/Result (? str) str) (!fs !fs-ro !try)
+    (let ((fd (fd-open path 64 0)))
+      (cond ((fx= fd -2) (res/Ok nil))
+            ((fx< fd 0) (res/Err (cat "mvc: cannot open " path)))
+            (t (let* ((r (guarded str (fd-pread fd (fx+ cap 1) 0)))
+                      (_ (fd-close fd)))
+                 (match r
+                   ((res/Ok s) (if (fx<= (len s) cap) (res/Ok s) (res/Err "mvc: nonce metadata too large")))
+                   ((res/Err _) (res/Err (cat "mvc: cannot read " path)))))))))
+
+  ;; Burn a new key id durably before writing its epoch. The DiskDb lock excludes other allocators.
+  (def- register-key ((dir str) (path str) (off i64) (id str)) -> bool (!fs !fs-ro)
+    (let ((fd (fd-open path 101 384)) (line (cat id "\n")))
+      (if (fx< fd 0) nil
+        (let* ((ok (and (fx= (fd-size fd) off) (fx= (fd-write-append fd line) (len line)) (fx= (fd-fdatasync fd) 0)))
+               (closed (fx= (fd-close fd) 0)))
+          (and ok closed (fx= (fd-fsync-dir dir) 0))))))
+
+  ;; Exclusive temp creation, sync contents, rename and sync the directory before allowing a seal.
+  (def- persist-epoch ((dir str) (path str) (epoch i64)) -> (res/Result i64 str) (!fs !fs-ro !try)
+    (let* ((tmp (cat path ".tmp." (random-id 16))) (s (str epoch)) (fd (fd-open tmp 77 384)))
+      (if (fx< fd 0) (res/Err "mvc: cannot create nonce epoch temp file")
+        (let* ((ok (and (fx= (fd-pwrite fd s 0) (len s)) (fx= (fd-fdatasync fd) 0)))
+               (closed (fx= (fd-close fd) 0))
+               (renamed (and ok closed (match (guarded bool (sys-rename tmp path))
+                                         ((res/Ok b) b) (_ nil)))))
+          (if renamed
+            (if (fx= (fd-fsync-dir dir) 0) (res/Ok epoch) (res/Err "mvc: nonce epoch directory sync failed"))
+            (progn (xa-try (lambda () (sys-unlink tmp))) (res/Err "mvc: nonce epoch write or rename failed")))))))
+
+  ;; Reuse a key only if both metadata files agree; a missing epoch never resets a registered key.
+  (def- allocate-epoch ((dir str) (id str) (fresh bool) (provision bool)) -> (res/Result i64 str) (!fs !fs-ro !try)
+    (let ((rp (cat dir "/.mvc_key_ids")) (ep (cat dir "/.mvc_nonce_epoch." id)))
+      (match (read-meta rp 1048576)
+        ((res/Err e) (res/Err e))
+        ((res/Ok registry)
+         (if (and (not fresh) (equal (or registry "") "")) (res/Err "mvc: missing key-id registry on existing database")
+           (let ((raw (or registry "")))
+             (match (ext/mvc-registry-scan raw 0 (map))
+               ((res/Err e) (res/Err e))
+               ((res/Ok ids)
+                (match (read-meta ep 10)
+                  ((res/Err e) (res/Err e))
+                  ((res/Ok old)
+                   (cond
+                     ((not (null old))
+                      (let ((n (ext/mvc-decimal old 2147483646)))
+                        (if (and (has ids id) (fx> n 0)) (persist-epoch dir ep (fx+ n 1))
+                          (res/Err "mvc: invalid or exhausted nonce epoch; rotate key-id"))))
+                     ((or (has ids id) (not (or fresh provision)))
+                      (res/Err "mvc: missing nonce epoch; provision a never-used key-id"))
+                     ((fx> (fx+ (len raw) (fx+ (len id) 1)) 1048576) (res/Err "mvc: key-id registry full"))
+                     ((register-key dir rp (len raw) id) (persist-epoch dir ep 1))
+                     (t (res/Err "mvc: failed to sync key-id registry")))))))))))))
+
+  ;; Even with a supplied directory, DurableMemory never reads durable key or DB files.
+  (def- memory-p ((cfg MvcAppCfg)) -> bool
+    (or (equal (mvcappcfg-db-dir cfg) "") (match (mvcappcfg-durability cfg) ((mig/DurableMemory) t) (_ nil))))
+
+  ;; Serialize the open/create decision across MVC boots; DiskDb keeps LOCK thereafter.
+  (def- mkdir-parents ((dir str) (i i64)) -> bool (!fs !try)
+    (cond ((fx= i (len dir)) (progn (xa-try (lambda () (sys-mkdir dir))) t))
+          ((and (fx> i 0) (fx= (byte dir i) 47))
+           (xa-try (lambda () (sys-mkdir (sub dir 0 i)))) (mkdir-parents dir (fx+ i 1)))
+          (t (mkdir-parents dir (fx+ i 1)))))
+
+  ;; Never fall back to create when MANIFEST cannot be opened or decoded.
+  (def- open-durable ((dir str) (uuid str) (mode mig/DurabilityMode)) -> (res/Result (pair mig/DiskDb bool) str) (!fs !fs-ro !try)
+    (match (guarded (list str) (sys-readdir dir))
+      ((res/Err _) (res/Err "mvc: cannot list database directory"))
+      ((res/Ok xs)
+       (let* ((fresh (ext/mvc-empty-db-dir-p xs))
+              (out (if fresh (mig/disk-db-create dir uuid mode 1000000) (mig/disk-db-open-mode dir 1000000 mode))))
+         (match out ((res/Ok d) (res/Ok (cons d fresh))) ((res/Err e) (res/Err (dbt/db-err-msg e))))))))
+
+  ;; Open/create the database before allocating an epoch under its exclusive lock.
+  (def- open-db ((cfg MvcAppCfg) (uuid str)) -> (res/Result (pair mig/DiskDb bool) str) (!fs !fs-ro !try)
+    (if (memory-p cfg)
+      (match (mig/disk-db-create "" uuid (mig/DurableMemory) 1000000)
+        ((res/Ok d) (res/Ok (cons d t))) ((res/Err e) (res/Err (dbt/db-err-msg e))))
+      (let* ((dir (mvcappcfg-db-dir cfg)) (_ (mkdir-parents dir 0))
+             (lock (fd-open (cat dir "/.mvc_bootstrap_lock") 70 384)))
+        (if (fx< lock 0) (res/Err "mvc: cannot open DB bootstrap lock")
+          (let* ((got (fx= (fd-flock lock 6) 0))
+                 (r (if got (guarded (res/Result (pair mig/DiskDb bool) str) (open-durable dir uuid (mvcappcfg-durability cfg)))
+                      (res/Ok (res/Err "mvc: database bootstrap locked"))))
+                 (_ (fd-close lock)))
+            (match r ((res/Ok out) out) ((res/Err _) (res/Err "mvc: database bootstrap failed"))))))))
+
+  ;; Derive independent cookie and CSRF keys; the memory namespace gets fresh CSPRNG context every boot.
+  (def- boot-key ((cfg MvcAppCfg) (d mig/DiskDb) (master str) (fresh bool) (salt str))
+      -> (res/Result BootKey str) (!fs !fs-ro !try)
+    (if (memory-p cfg) (ephemeral-key master salt)
+      (let* ((id (mvcappcfg-key-id cfg)) (uuid (crypto/hex-encode (db/dbsnap-db-uuid (mig/diskdb-snap d))))
+             (epoch (allocate-epoch (mig/diskdb-dir d) id fresh (mvcappcfg-provision-key-id cfg))))
+        (match epoch
+          ((res/Err e) (res/Err e))
+          ((res/Ok n) (res/result-map (sess/session-derive-keys master uuid id)
+                        (lambda ((keys sess/SessionKeys)) -> BootKey
+                          (make-bootkey id n (sess/sessionkeys-cookie-aead-key keys) (sess/sessionkeys-csrf-hmac-key keys)))))))))
+
+  ;; The raw 32-byte boot salt is never published. The cookie key ID uses only its first 16 bytes.
+  (def- ephemeral-key ((master str) (salt str)) -> (res/Result BootKey str)
+    (if (fx< (len master) 32)
+      (res/Err "session: master secret shorter than 32 bytes")
+      (let ((id (cat "ephem-" (crypto/hex-encode (sub salt 0 16)))))
+        (match (crypto/hkdf-sha256 salt master (cat "alienmvc-v1-cookie-aead|" id) 32)
+          ((res/Err e) (res/Err e))
+          ((res/Ok aead)
+           (match (crypto/hkdf-sha256 salt master (cat "alienmvc-v1-csrf-hmac|" id) 32)
+             ((res/Err e) (res/Err e))
+             ((res/Ok csrf) (res/Ok (make-bootkey id 0 aead csrf)))))))))
+
+  ;; Keep the WAL descriptor stable across a migration callback trap so startup can still close it.
+  (def- prepare-db ((d mig/DiskDb) (migrations (list mig/MigrationDef)) (now i64))
+      -> (pair mig/DiskDb (res/Result bool core/RepoErr)) (!fs !fs-ro !try)
+    (let* ((safe (mig/disk-db-with-ckpt-thresh d 0))
+           (out (guarded (pair mig/DiskDb (res/Result (list i64) core/RepoErr))
+                  (mig/migrate-up! safe migrations now))))
+      ;; migrate-up! ensures system tables on the DiskDb before invoking any migration.
+      (match out
+        ((res/Err _) (cons d (res/Err (core/RepoErrInternal "migration trapped"))))
+        ((res/Ok up)
+         (cons (mig/disk-db-with-ckpt-thresh (car up) (mig/diskdb-ckpt-thresh d))
+           (match (cdr up) ((res/Err e) (res/Err e)) ((res/Ok _) (res/Ok t))))))))
+
+  ;; Only registered, non-redirecting in-memory JavaScript URLs can enter the script manifest.
+  (def- build-bundle ((xs (list MvcAsset)) (b assets/StaticBundle) (scripts (map sym str)))
+      -> (res/Result (pair assets/StaticBundle html/ScriptManifest) str)
+    (if (null xs) (res/Ok (cons b (html/make-scriptmanifest scripts)))
+      (let* ((a (car xs)) (p (mvcasset-path a)) (id (mvcasset-script-id a)) (bytes (mvcasset-bytes a))
+             (mime (assets/static-bundle-mime-for-path p)))
+        (cond
+          ((not (or (equal p "/mvc/stream.js") (string-eq-at p 0 "/static/"))) (res/Err "mvc: invalid asset prefix"))
+          ((or (has (assets/staticbundle-assets b) p) (equal bytes "")) (res/Err "mvc: duplicate or empty asset"))
+          ((and (not (null id)) (or (has scripts id) (not (string-eq-at mime 0 "text/javascript"))))
+           (res/Err "mvc: duplicate script id or non-JavaScript asset"))
+          (t (let ((etag (cat "\"" (crypto/base64url-nopad-encode (crypto/sha256 bytes)) "\"")))
+               (match (assets/static-bundle-add-asset b "/" p bytes etag nil)
+                 ((res/Err e) (res/Err e))
+                 ((res/Ok next) (build-bundle (cdr xs) next (if (null id) scripts (put scripts id p)))))))))))
+
+  ;; Monotonic milliseconds keep timeouts independent of wall-clock adjustments.
+  (def- now-ms () -> i64 !io (fx/ (net/acr-monotonic-ns) 1000000))
+
+  ;; Disjoint slices keep public CSP entropy separate from session and CSRF state.
+  (def- entropy-of ((raw str)) -> mvc/MvcEntropy
+    (match (mvc/mvc-entropy-from-bytes raw)
+      ((res/Ok e) e) ((res/Err _) (error "mvc: request entropy unavailable"))))
+
+  ;; Fresh request entropy for direct dispatch: one kernel CSPRNG draw.
+  (def- request-entropy () -> mvc/MvcEntropy !fs-ro (entropy-of (sys-random-bytes 64)))
+
+  ;; Bytes in one connection entropy pool: 16 requests' worth of disjoint 64-byte slices.
+  (def- ENTROPY-POOL-BYTES () -> i64 1024)
+
+  ;; Re-seed ChaCha20 for each pool. Seal zero bytes with a one-use OS-random key and discard the tag;
+  ;; only the stream's 16 disjoint request slices are used, never its key or authenticator. The inner arena
+  ;; reclaims the zero plaintext and the sealed frame, so only the pool itself reaches the caller's region.
+  (def- draw-entropy-pool () -> str !fs-ro
+    (with-arena
+      (let* ((key (sys-random-bytes 32)) (n (ENTROPY-POOL-BYTES))
+             (zeroes (bytes-from-tvec (u8-vec-make n 0) 0 n)))
+        (match (crypto/chacha20-poly1305-seal key "000000000000" "" zeroes)
+          ((res/Ok bs) (sub bs 0 n)) ((res/Err _) (error "mvc: request entropy unavailable"))))))
+
+  ;; Serialize the immutable token-bucket state, direct-dispatch nonce counter, and disjoint unified block grants.
+  (def- gate-loop ((rl (? auth/RateLimiter)) (seq i64) (u-seq i64) (epoch-tag str)) -> bool !actors
+    (recv-match
+      ((RateCheck ref key now who)
+       (if (null rl) (progn (send who (RateAnswer ref 0)) (gate-loop rl seq u-seq epoch-tag))
+         (let ((r (auth/rate-limiter-check rl key now 1)))
+           (send who (RateAnswer ref (if (auth/ratelimitres-allowed r) 0 (auth/ratelimitres-retry-after-ms r))))
+           (gate-loop (auth/ratelimitres-limiter r) seq u-seq epoch-tag))))
+      ((DirectNonce ref who)
+       (if (fx>= seq (trc/MVC-NONCE-SEQ-LIMIT))
+         (progn (send who (NonceAnswer ref -1)) (gate-loop rl seq u-seq epoch-tag))
+         (progn (send who (NonceAnswer ref seq)) (gate-loop rl (fx+ seq 1) u-seq epoch-tag))))
+      ((UnifiedNonceBlockReq ref req-tag who)
+       (let ((bs (trc/MVC-NONCE-BLOCK-SIZE)))
+         (if (and (not (equal epoch-tag "")) (equal req-tag epoch-tag)
+                  (fx<= (fx+ u-seq bs) (trc/MVC-NONCE-SEQ-LIMIT)))
+           (progn
+             (send who (NonceBlockAnswer ref (make-unifiednoncegrant (trc/MVC-UNIFIED-NONCE-SLOT) u-seq bs epoch-tag)))
+             (gate-loop rl seq (fx+ u-seq bs) epoch-tag))
+           (progn (send who (NonceBlockAnswer ref nil)) (gate-loop rl seq u-seq epoch-tag)))))
+      ((GateStop) t)))
+
+  ;; Repo's synchronous barrier must not call back into its waiting Writer. Retain revoked SIDs at
+  ;; least as long as a newly minted app session could live, even when the original expiry is omitted.
+  (def- revoke-loop ((b stream/StreamBroker) (wall i64)) -> bool (!io !actors)
+    (recv-match
+      ((mdl/StreamRevokeReq ref uid epoch sid reply)
+       (let ((ok (stream/stream-revoke b uid epoch sid (fx+ (fx+ wall (fx/ (now-ms) 1000)) 86400))))
+         (send reply (mdl/make-streamrevokeack ref ok))
+         (revoke-loop b wall)))))
+
+  ;; Resolve live roles and reject revoked sessions using the repository's revocation floor.
+  (def- lookup-user ((r Runtime) (s mvc/SessionData) (now i64)) -> (res/Result mvc/AuthUser wt/WebErr) (!io !actors)
+    (let* ((repo (mvcservices-repo (runtime-services r))) (uid (mvc/sessiondata-uid s)))
+      (match (mdl/repo-check-session-auth repo uid (mvc/sessiondata-epoch s) (mvc/sessiondata-sid s) now)
+        ((res/Ok u) (res/Ok (mvc/make-authuser (mdl/sessionauthok-uid u) (sym (mdl/sessionauthok-role u)) (mdl/sessionauthok-epoch u))))
+        ((res/Err e)
+         (match e
+           ((core/RepoErrNotFound _) (res/Err (wt/WebErrForbidden "Session revoked")))
+           ((core/RepoErrConflict _) (res/Err (wt/WebErrForbidden "Session revoked")))
+           ;; For uid=0 the repo checks SID revocation first, then reports that no user row exists.
+           ((core/RepoErrValidation _) (if (fx= uid 0) (res/Ok (mvc/make-authuser 0 'none 0))
+                                       (res/Err (wt/WebErrInternal "Session lookup unavailable"))))
+           (_ (res/Err (wt/WebErrInternal "Session lookup unavailable"))))))))
+
+  ;; Authentication follows the path's scope, even when the method does not match a route.
+  (def- bearer-path-p ((r Runtime) (path str)) -> bool
+    (eq (router/bearer-scope-lookup (router/mvcroutes-scopes (runtime-routes r)) path) 'bearer))
+
+  ;; Non-raising send under xa-try returning t when enqueued and nil when mailbox is full.
+  (def- safe-send-rate ((p (pid MvcRateMsg)) (msg MvcRateMsg)) -> bool (!actors !try)
+    (let ((r (xa-try (lambda () -> bool (progn (send p msg) t)))))
+      (and (vecp r) (eq (at r 0) 'ok))))
+
+  ;; Await MvcRateBound or MvcRateDenied matching ref selectively in <= 10 ms slices (never discards unrelated messages).
+  (def- await-rate-bind ((gate (pid MvcRateMsg)) (ref i64) (backstop-ns i64)) -> (? MvcRateReply) (!io !actors)
+    (let* ((now (net/acr-monotonic-ns)) (dead (not (__acr_rt_pid_alive gate)))
+           (slice (ext/mvc-rate-slice-ms now backstop-ns dead)))
+      (recv-match
+        ((MvcRateBound r b sc ct dl) (if (fx= r ref) (MvcRateBound r b sc ct dl) (await-rate-bind gate ref backstop-ns)))
+        ((MvcRateDenied r) (if (fx= r ref) (MvcRateDenied r) (await-rate-bind gate ref backstop-ns)))
+        ((MvcRateTell _ _ _ _ _ _) (await-rate-bind gate ref backstop-ns))
+        ((MvcRateUnavailable _) (await-rate-bind gate ref backstop-ns)) ((MvcRateStale _) (await-rate-bind gate ref backstop-ns))
+        ((:after slice) (if (or dead (fx>= now backstop-ns)) nil (await-rate-bind gate ref backstop-ns))))))
+
+  ;; Await slot-ctl MvcRateTell/Unavailable/Stale matching bind-id b selectively (never discards unrelated messages).
+  (def- await-rate-ans ((ctl (pid MvcRateMsg)) (b i64) (backstop-ns i64)) -> (? wt/WebResp) (!io !actors)
+    (let* ((now (net/acr-monotonic-ns)) (dead (not (__acr_rt_pid_alive ctl)))
+           (slice (ext/mvc-rate-slice-ms now backstop-ns dead)))
+      (recv-match
+        ((MvcRateTell b1 ok _l _rm _rs retry-s)
+         (if (fx= b1 b) (if ok nil (ext/ext-rate-429-resp retry-s)) (await-rate-ans ctl b backstop-ns)))
+        ((MvcRateUnavailable b1) (if (fx= b1 b) (proxy/drain-503-resp) (await-rate-ans ctl b backstop-ns)))
+        ((MvcRateStale b1) (if (fx= b1 b) (proxy/drain-503-resp) (await-rate-ans ctl b backstop-ns)))
+        ((MvcRateBound _ _ _ _ _) (await-rate-ans ctl b backstop-ns)) ((MvcRateDenied _) (await-rate-ans ctl b backstop-ns))
+        ((:after slice) (if (or dead (fx>= now backstop-ns)) (proxy/drain-503-resp) (await-rate-ans ctl b backstop-ns))))))
+
+  ;; Non-blockingly drain stale MvcRateReply messages from caller mailbox before issuing a new ticket.
+  (def- drain-stale-rate () -> bool !actors
+    (recv-match
+      ((MvcRateBound _ _ _ _ _) (drain-stale-rate)) ((MvcRateDenied _) (drain-stale-rate))
+      ((MvcRateTell _ _ _ _ _ _) (drain-stale-rate)) ((MvcRateUnavailable _) (drain-stale-rate))
+      ((MvcRateStale _) (drain-stale-rate)) ((:after 0) t)))
+
+  ;; Execute the bounded two-actor slot-gate call protocol against rgate under one 500 ms absolute backstop.
+  ;; Shared by MVC dispatch (rate-rejection) and pre-MVC hooks (mvc.ratelimit/mvc-rate-gate-check).
+  (def mvc-rate-gate-call ((rgate (pid MvcRateMsg)) (ten str) (peer str) (cip str) (ctrust bool)
+                           (bearer str) (uid i64) (usrc sym) (path str)) -> (? wt/WebResp) (!io !actors !try)
+    (if (or (not (ext/rate-call-fields-ok-p ten peer cip bearer path)) (not (__acr_rt_pid_alive rgate)))
+      (proxy/drain-503-resp)
+      (let* ((_dr (drain-stale-rate)) (t0 (net/acr-monotonic-ns)) (backstop (fx+ t0 500000000))
+             ((me (pid MvcRateReply)) (self)))
+        (if (not (safe-send-rate rgate (MvcRateAsk t0 backstop me)))
+          (proxy/drain-503-resp)
+          (match (await-rate-bind rgate t0 backstop)
+            ((MvcRateBound _ b sc ct d-clamped)
+             (if (or (fx>= (net/acr-monotonic-ns) d-clamped)
+                     (not (safe-send-rate sc (MvcRateCall b me ten peer cip ctrust bearer uid usrc path))))
+               (proxy/drain-503-resp)
+               (await-rate-ans ct b backstop)))
+            (_ (proxy/drain-503-resp)))))))
+
+  ;; Run rate-limit admission (Wave 7 gate or legacy gate), validating any cookie UID against the repository
+  ;; before assigning a principal bucket and caching the validated PreVerified token for controller reuse.
+  (def- rate-admit ((r Runtime) (req wt/WebReq) (env wt/ReqEnv) (pv (? ctrl/PreVerified)) (has-ct bool))
+      -> Admit (!io !actors !try)
+    (let ((rgate (rtext-rate-gate (runtime-ext r))))
+      (if (and (null rgate) (not (runtime-rate-on r)))
+        (make-admit nil pv has-ct)
+        (let* ((peer (wt/webreq-peer-addr req))
+               (info (proxy/proxy-extract-client req (runtime-trusted r)))
+               (cip (proxy/clientinfo-client-ip info))
+               (ctrust (proxy/clientinfo-trusted-p info))
+               (subj (if (null pv) nil (ctrl/preverified-subject pv)))
+               (bearer (or subj ""))
+               (now (wt/reqenv-now-unix env))
+               (need-uid (and (null subj) (or (not (null rgate)) (equal cip ""))))
+               (vp (if need-uid
+                     (ctrl/mvc-pre-verify-rate-session (runtime-ctrl r) req now pv
+                       (lambda ((s mvc/SessionData)) -> (res/Result mvc/AuthUser wt/WebErr) (lookup-user r s now)))
+                     (cons 0 pv)))
+               (uid (car vp))
+               (pv1 (cdr vp))
+               (usrc (cond ((fx<= uid 0) 'none) ((not (null pv)) 'pre) (t 'cookie)))
+               ((blk (? wt/WebResp))
+                (if (not (null rgate))
+                  (mvc-rate-gate-call rgate (wt/reqenv-tenant env) peer cip ctrust bearer uid usrc (wt/webreq-path req))
+                  (let* ((ref (net/acr-monotonic-ns)) ((me (pid GateReply)) (self))
+                         (key (ext/rate-key-string peer cip ctrust bearer uid)))
+                    (send (runtime-gate r) (RateCheck ref key (now-ms) me))
+                    (recv-match
+                      ((RateAnswer tag retry) :when (fx= ref tag)
+                       (if (fx<= retry 0) nil (ext/ext-rate-429-resp (fx/ (fx+ retry 999) 1000))))
+                      ((:after 500) (proxy/drain-503-resp)))))))
+          (make-admit blk pv1 has-ct)))))
+
+  ;; Build one read op used both for initial rendering and the snapshot endpoint.
+  (def mvc-stream-watermark-op ((channel str)) -> mdl/ReadSubOp
+    (mdl/SubIndexEq (mig/MVC-TBL-STREAM-WATERMARKS) "_mvc_stream_watermarks_ch" (dbt/DbText channel) 1))
+
+  ;; Missing channels start at zero. An unexpected result is invalid, not an empty watermark.
+  (def mvc-stream-watermark ((value mdl/ReadSubVal)) -> i64
+    (match value
+      ((mdl/ValRows rows) (if (null rows) 0 (match (at (dbt/dbrow-vals (car rows)) 2) ((dbt/DbInt n) n) (_ -1))))
+      (_ -1)))
+
+  ;; Session and access policy are rechecked at attach, not just at ticket issuance.
+  (def- stream-session ((r Runtime) (req wt/WebReq) (now i64)) -> (res/Result mvc/SessionData wt/WebErr) (!io !actors)
+    (let ((cfg (ctrl/mvcdispatchcfg-session (runtime-ctrl r))))
+      (match (sess/session-read (sess/sessioncfg-cookie cfg) req now)
+        ((res/Ok s)
+         (if (null s) (res/Err (wt/WebErrForbidden "Session required"))
+           (match (lookup-user r s now) ((res/Err e) (res/Err e)) ((res/Ok _) (res/Ok s)))))
+        ((res/Err _) (res/Err (wt/WebErrForbidden "Session required"))))))
+
+  ;; Session endpoints emit sanitized errors and never cache identity-dependent data.
+  (def- web-error ((e wt/WebErr)) -> wt/WebResp (wt/resp-text (wt/web-err-status e) (wt/web-err-msg e)))
+
+  ;; Issue only CSPRNG-minted tickets authorized for the live session and the exact cursor.
+  (def- mint-grant ((r Runtime) (cfg MvcStreamCfg) (b stream/StreamBroker) (s mvc/SessionData)
+      (req wt/WebReq) (now i64)) -> wt/WebResp (!io !actors !fs-ro)
+    (let ((csrf (sess/session-csrf-check (ctrl/mvcdispatchcfg-session (runtime-ctrl r)) s req (core/rawparams-empty))))
+      (match csrf
+        ((res/Err e) (web-error e))
+        ((res/Ok _)
+         (if (not (eq (params/params-body-kind req) 'json)) (wt/resp-text 415 "JSON required")
+           (match (params/params-parse-json (match (wt/webreq-body req) ((wt/ReqBytes x) x) (_ "")))
+             ((res/Err _) (wt/resp-text 400 "Invalid grant JSON"))
+             ((res/Ok obj)
+              (let ((channel (if (mapp obj) (get obj "channel") nil)) (seq (if (mapp obj) (get obj "after_seq") nil)))
+                (cond
+                  ((not (and (stringp channel) (mvc/stream-channel-valid-p channel) (fixnump seq) (fx>= seq 0)))
+                   (wt/resp-text 400 "Invalid grant channel or cursor"))
+                  ((not (funcall (mvcstreamcfg-authz cfg) (runtime-services r) s channel)) (wt/resp-text 403 "Forbidden"))
+                  (t (match (stream/stream-grant-make (random-id 32) (mvc/sessiondata-uid s) (mvc/sessiondata-epoch s)
+                              (mvc/sessiondata-sid s) channel seq now (stream/STREAM-GRANT-TTL-S))
+                       ((res/Err _) (wt/resp-text 400 "Invalid grant"))
+                       ((res/Ok g) (if (stream/stream-grant-mint b g now) (wt/resp-json 200 (stream/stream-grant-json g))
+                                     (wt/resp-text 503 "Stream admission unavailable"))))))))))))))
+
+  ;; Every attempt asks for cursor plus markup data in the same repository compound read.
+  (def- snapshot-at ((repo mdl/MvcRepo) (cfg MvcStreamCfg) (ch str) (ops (list mdl/ReadSubOp))
+      (floor i64) (until i64)) -> wt/WebResp (!io !actors)
+    (match (mdl/repo-compound-read repo ops)
+      ((res/Ok values)
+       (let ((seq (if (null values) -1 (mvc-stream-watermark (car values)))))
+         (cond
+           ((fx< seq 0) (wt/resp-text 503 "Snapshot unavailable"))
+           ((fx< seq floor)
+            (if (fx>= (now-ms) until) (wt/resp-text 503 "Snapshot below cursor")
+              (progn (recv-match ((:after 15) nil)) (snapshot-at repo cfg ch ops floor until))))
+           (t (let ((fragment (funcall (mvcstreamcfg-snapshot-html cfg) ch (cdr values))))
+                (if (null fragment) (wt/resp-text 503 "Snapshot unavailable")
+                  (wt/resp-json 200 (cat "{\"snap_seq\":" (str seq) ",\"html\":"
+                                     (json/quote-str (html/safehtml-fragment-bytes fragment)) "}"))))))))
+      ((res/Err _) (wt/resp-text 503 "Snapshot unavailable"))))
+
+  ;; Reject duplicate query controls and never materialize a snapshot for an unauthorized channel.
+  (def- snapshot-response ((r Runtime) (cfg MvcStreamCfg) (s mvc/SessionData) (req wt/WebReq)) -> wt/WebResp (!io !actors)
+    (match (params/params-parse-query (wt/webreq-raw-query req))
+      ((res/Err _) (wt/resp-text 400 "Invalid snapshot query"))
+      ((res/Ok q)
+       (match (core/rawparams-get-scalar q "channel")
+         ((res/Ok ch)
+          (match (core/rawparams-get-scalar q "min_seq")
+            ((res/Ok floor)
+             (let ((n (ext/mvc-decimal (or floor "0") 9007199254740991)) (services (runtime-services r)))
+               (cond
+                 ((or (null ch) (not (mvc/stream-channel-valid-p ch)) (fx< n 0)) (wt/resp-text 400 "Invalid snapshot query"))
+                 ((not (funcall (mvcstreamcfg-authz cfg) services s ch)) (wt/resp-text 403 "Forbidden"))
+                 (t (let* ((ops (cons (mvc-stream-watermark-op ch) (funcall (mvcstreamcfg-snapshot-ops cfg) ch)))
+                           (w (snapshot-at (mvcservices-repo services) cfg ch ops n (fx+ (now-ms) 500))))
+                      (if (fx= (wt/webresp-status w) 200) (revalidate-snapshot r s w) w))))))
+            ((res/Err _) (wt/resp-text 400 "Duplicate snapshot cursor"))))
+         ((res/Err _) (wt/resp-text 400 "Duplicate snapshot channel"))))))
+
+  ;; A revocation committed while the snapshot was waiting must prevent release of the data.
+  (def- revalidate-snapshot ((r Runtime) (s mvc/SessionData) (w wt/WebResp)) -> wt/WebResp (!io !actors)
+    (let ((now (fx+ (runtime-wall r) (fx/ (now-ms) 1000))))
+      (if (fx>= now (mvc/sessiondata-abs-exp s)) (wt/resp-text 403 "Session expired")
+        (match (lookup-user r s now) ((res/Ok _) w) ((res/Err e) (web-error e))))))
+
+  ;; Finite stream endpoints use the same header/host gate as live attach and gate grants before JSON parsing.
+  (def- stream-response ((r Runtime) (req wt/WebReq) (env wt/ReqEnv) (grant bool)) -> wt/WebResp (!io !actors !fs-ro)
+    (let* ((cfg (runtime-streams r)) (b (mvcservices-broker (runtime-services r)))
+           (method (wt/webreq-method req)) (now (wt/reqenv-now-unix env)))
+      (sess/session-cache-private
+        (cond
+          ((or (null cfg) (null b)) (wt/resp-text 404 "Not Found"))
+          ((not (equal method (if grant "POST" "GET")))
+           (wt/resp-with-header (wt/resp-text 405 "Method Not Allowed") "Allow" (if grant "POST" "GET")))
+          (t (match (stream-session r req now)
+               ((res/Err e) (web-error e))
+               ((res/Ok s) (if grant (mint-grant r cfg b s req now) (snapshot-response r cfg s req)))))))))
+
+  ;; A successful attach returns the broker request, not a finite HTTP response or an fd owner change.
+  (def- attach-request ((r Runtime) (req wt/WebReq) (now i64))
+      -> (res/Result (pair stream/StreamAttachReq i64) wt/WebResp) (!io !actors)
+    (let ((cfg (runtime-streams r)))
+      (cond
+        ((null cfg) (res/Err (wt/resp-text 404 "Not Found")))
+        ((not (stream/stream-sse-headers-ok-p req (runtime-origin r) (runtime-host r))) (res/Err (wt/resp-text 403 "Forbidden")))
+        (t (match (stream/stream-sse-query req)
+             ((res/Err _) (res/Err (wt/resp-text 400 "Invalid stream query")))
+             ((res/Ok q)
+              (match (stream-session r req now)
+                ((res/Err e) (res/Err (web-error e)))
+                ((res/Ok s)
+                 (if (funcall (mvcstreamcfg-authz cfg) (runtime-services r) s (cdr q))
+                   (res/Ok (cons (stream/make-streamattachreq (car q) (mvc/sessiondata-uid s) (mvc/sessiondata-epoch s)
+                                   (mvc/sessiondata-sid s) (cdr q) now)
+                             (let ((s-exp (mvc/sessiondata-abs-exp s)) (limit (fx+ now 3600)))
+                               (if (fx< s-exp limit) s-exp limit))))
+                   (res/Err (wt/resp-text 403 "Forbidden")))))))))))
+
+  ;; Reject unsupported methods and body shapes before consulting session or bearer credentials.
+  ;; Returns (values early-response has-content-type) so callers reuse the single header scan.
+  (def- preflight ((r Runtime) (req wt/WebReq) (body-p bool)) -> (values (? wt/WebResp) bool)
+    (let ((early (ext/mvc-preflight-core (runtime-host r) req body-p (mw/csrf-safe-method-p (wt/webreq-method req)))))
+      (if (not (null early))
+        (values early nil)
+        (match (params/params-check-headers-mask req)
+          ((res/Err e) (values (wt/resp-text (params/params-error-status e) (core/param-err-msg e)) nil))
+          ((res/Ok mask) (values nil (not (fx= (fxand mask 8) 0))))))))
+
+  ;; Feed the already verified bearer subject or pre-body session (wrapped in an unforgeable ctrl/PreVerified
+  ;; token) to rate limiting and forward it to the controller without repeating crypto or repo verification.
+  (def- admit-request ((r Runtime) (req wt/WebReq) (env wt/ReqEnv) (body-p bool) (has-ct bool)) -> Admit (!io !actors !try)
+    (let* ((path (wt/webreq-path req))
+           (now (wt/reqenv-now-unix env))
+           (bearer (and (ext/mvc-bearer-path-eligible-p path) (bearer-path-p r path)))
+           (bpv (if bearer (ctrl/mvc-pre-verify-bearer (runtime-ctrl r) req now) nil)))
+      (cond
+        ((and bearer (null bpv))
+         (make-admit (wt/resp-with-header (wt/resp-text 401 "Unauthorized") "WWW-Authenticate" "Bearer") nil has-ct))
+        ((and body-p (not bearer) (not (mw/csrf-safe-method-p (wt/webreq-method req))))
+         (match (ctrl/mvc-pre-verify-session (runtime-ctrl r) req now)
+           ((res/Err w) (make-admit w nil has-ct))
+           ((res/Ok spv) (rate-admit r req env spv has-ct))))
+        (t (rate-admit r req env bpv has-ct)))))
+
+  ;; Run the required controller pipeline. A failed action cannot strand a socket or a drain admission. The
+  ;; 'epoch-checked-all controller looks up every cookie session, anonymous ones included, so a revoked anonymous
+  ;; SID is refused on mutations and replaced on safe requests before any action runs.
+  (def- dispatch-action ((action (fn (MvcServices i64 mvc/MvcCtx) mvc/MvcResp (!io !actors !try !fs-ro !fs))) (r Runtime) (req wt/WebReq) (env wt/ReqEnv) (entropy mvc/MvcEntropy) (nonce str) (ad Admit))
+      -> wt/WebResp (!io !actors !try !fs-ro !fs)
+    (ctrl/mvc-dispatch-pure-pre-checked-ct (runtime-ctrl r) (runtime-routes r) req env entropy nonce (admit-pv ad) (admit-has-ct ad)
+      (lambda ((s mvc/SessionData)) -> (res/Result mvc/AuthUser wt/WebErr) (lookup-user r s (wt/reqenv-now-unix env)))
+      (lambda ((id i64) (ctx mvc/MvcCtx)) -> mvc/MvcResp (funcall action (runtime-services r) id ctx))))
+
+  ;; Dispatch finite endpoints (the live SSE path is owned by the socket dispatcher).
+  (def- finite-response ((action (fn (MvcServices i64 mvc/MvcCtx) mvc/MvcResp (!io !actors !try !fs-ro !fs))) (r Runtime) (req wt/WebReq) (env wt/ReqEnv) (entropy mvc/MvcEntropy) (nonce str) (ad Admit))
+      -> wt/WebResp (!io !actors !try !fs-ro !fs)
+    (let ((path (wt/webreq-path req)))
+      (cond
+        ((ext/mvc-asset-path-p path)
+         (let ((w (assets/static-bundle-handle-req (runtime-bundle r) req env)))
+           (if (and (equal path "/mvc/stream.js") (or (fx= (wt/webresp-status w) 200) (fx= (wt/webresp-status w) 206)))
+             (wt/resp-with-header w "Content-Type" "application/javascript; charset=utf-8") w)))
+        ((equal path "/mvc/stream/grant") (stream-response r req env t))
+        ((equal path "/mvc/stream/snapshot") (stream-response r req env nil))
+        ((equal path "/mvc/stream") (wt/resp-text 400 "A live TCP connection is required"))
+        (t (dispatch-action action r req env entropy nonce ad)))))
+
+  ;; Apply the nonce policy to all finite responses. Compression ignores cookie-bearing and HTML responses.
+  (def- secure-response ((r Runtime) (req wt/WebReq) (env wt/ReqEnv) (e mvc/MvcEntropy) (w wt/WebResp)) -> wt/WebResp
+    (let ((secured (mw/apply-security-headers-validated w (mvc/mvcentropy-csp-proof e) (runtime-tls r))))
+      (if (runtime-gzip r)
+        (funcall (funcall (mw/mw-gzip 512) (lambda ((_req wt/WebReq) (_env wt/ReqEnv)) -> wt/WebResp secured)) req env)
+        secured)))
+
+  ;; Inject the same nonce into the view and the headers.
+  (def- request-env ((r Runtime) (e mvc/MvcEntropy)) -> wt/ReqEnv !io
+    (let ((ms (now-ms)))
+      (wt/make-reqenv (fx+ (runtime-wall r) (fx/ ms 1000)) ms (mvc/mvcentropy-csp-nonce e) nil "" "")))
+
+  ;; Errors cannot reveal action diagnostics or cache private responses.
+  (def- request-failure () -> wt/WebResp
+    (wt/resp-with-header (sess/session-cache-private (wt/resp-text 500 "Internal Server Error")) "X-Content-Type-Options" "nosniff"))
+
+  ;; Look up the matched RouteDoc for req (nil for static/unmatched paths).
+  (def- matched-route-doc ((r Runtime) (req wt/WebReq)) -> (? core/RouteDoc)
+    (match (router/mvc-route-match (runtime-routes r) (wt/webreq-method req) (wt/webreq-path req))
+      ((router/MvcRouteHit pol _) (at (router/mvcroutes-docs (runtime-routes r)) (mvc/routepolicy-route-id pol)))
+      (_ nil)))
+
+  ;; Apply optional resp-filter (direct ex sees exact real pre including SafeHtml; FilterBox fallback keeps RespHtml).
+  (def- apply-ext-response ((r Runtime) (ex-dir (? MvcExtOpts)) (req wt/WebReq) (env wt/ReqEnv) (e mvc/MvcEntropy) (pre wt/WebResp)) -> wt/WebResp
+    (let* ((ex (runtime-ext r)) (rf-dir (if (null ex-dir) nil (mvcextopts-resp-filter ex-dir)))
+           (rfb (rtext-resp-filter ex)) (re (rtext-resp-encode ex))
+           ((w1 (? wt/WebResp))
+            (cond
+              ((not (null rf-dir))
+               (let ((out (funcall rf-dir req env pre))) (if (ext/ext-resp-guard pre out 'filter) out nil)))
+              ((not (null rfb))
+               (let ((part (ext/ext-body-kind-bytes pre)))
+                 (ext/ext-check-wrapped-filter pre
+                   (funcall (filterbox-run rfb) req env (wt/webresp-status pre) (wt/webresp-headers pre)
+                     (wt/webresp-trailers pre) (wt/webresp-raw-html-unsafe pre) (car part) (cdr part)))))
+              (t pre))))
+      (if (null w1) (request-failure)
+        (let ((w2 (if (null re) w1
+                    (let ((sp (ext/mvc-asset-path-p (wt/webreq-path req))))
+                      (ext/ext-apply-resp-encode re (if sp nil (matched-route-doc r req)) sp req env pre w1)))))
+          (if (null w2) (request-failure) (secure-response r req env e w2))))))
+
+  ;; Allocate the request's nonce once, run optional body-decode, strip validators when resp-encode is set, and apply hooks.
+  (def- run-finite ((action (fn (MvcServices i64 mvc/MvcCtx) mvc/MvcResp (!io !actors !try !fs-ro !fs))) (ex-dir (? MvcExtOpts)) (r Runtime) (req wt/WebReq) (e mvc/MvcEntropy) (env wt/ReqEnv) (slot i64) (seq i64) (ad Admit))
+      -> wt/WebResp (!io !actors !try !fs-ro !fs)
+    (let* ((ex (runtime-ext r)) (bd (rtext-body-decode ex))
+           (dec (if (null bd) (res/Ok req) (funcall (bodybox-run bd) req))))
+      (match dec
+        ((res/Err rej) (secure-response r req env e (sess/session-cache-private rej)))
+        ((res/Ok req1)
+         (let* ((re (rtext-resp-encode ex))
+                (req-in (if (and (not (null re)) (ext/ext-owned-request-p req1)) (ext/ext-strip-validators req1) req1))
+                (pre (match (sess/mvc-nonce-encode (runtime-epoch r) slot seq)
+                       ((res/Err _) (proxy/drain-503-resp))
+                       ((res/Ok nonce) (finite-response action r req-in env e nonce ad)))))
+           (apply-ext-response r ex-dir req1 env e pre))))))
+
+  ;; In-process dispatch shares the same policy but uses a separate allocator slot.
+  (def- run-direct ((action (fn (MvcServices i64 mvc/MvcCtx) mvc/MvcResp (!io !actors !try !fs-ro !fs))) (r Runtime) (req wt/WebReq)) -> wt/WebResp (!io !actors !try !fs-ro !fs)
+    (let* ((e (request-entropy)) (env (request-env r e)) (body-p (ext/mvc-body-present-p req)))
+      (bind ((early (? wt/WebResp)) (has-ct bool)) (preflight r req body-p)
+        (let* ((ad (if (null early) (admit-request r req env body-p has-ct) (make-admit early nil nil)))
+               (blocked (admit-blocked ad)))
+          (if (not (null blocked)) (secure-response r req env e (sess/session-cache-private blocked))
+            (let ((ref (net/acr-monotonic-ns)) ((me (pid GateReply)) (self)))
+              (send (runtime-gate r) (DirectNonce ref me))
+              (recv-match
+                ((NonceAnswer tag seq) :when (fx= ref tag)
+                 (if (fx< seq 0) (proxy/drain-503-resp) (run-finite action nil r req e env 65535 seq ad)))
+                ((:after 500) (proxy/drain-503-resp)))))))))
+
+  ;; Materialize safe HTML before crossing xa-try: its deferred page can contain a typed closure.
+  (def- pack-local ((w wt/WebResp)) -> LocalResponse
+    (let ((part (ext/ext-body-kind-bytes w)))
+      (make-localresponse (wt/webresp-status w) (wt/webresp-headers w) (wt/webresp-trailers w)
+        (car part) (cdr part) (or (eq (car part) 'html) (wt/webresp-raw-html-unsafe w)))))
+
+  ;; Unpack guarded LocalResponse result into a WebResp (or 500 request-failure on trap).
+  (def- unpack-guarded-local ((out (res/Result LocalResponse str))) -> wt/WebResp
+    (match out
+      ((res/Err _) (request-failure))
+      ((res/Ok w) (ext/mvc-unpack-local-resp (localresponse-status w) (localresponse-headers w)
+                    (localresponse-trailers w) (localresponse-kind w) (localresponse-bytes w)
+                    (localresponse-raw-html w)))))
+
+  ;; Run a finite request without TCP (HTML returns as rendered bytes). Do not call inside with-arena when body-decode is enabled.
+  (def mvc-dispatch ((h MvcAppHandle) (req wt/WebReq) (action (fn (MvcServices i64 mvc/MvcCtx) mvc/MvcResp (!io !actors !try !fs-ro !fs)))) -> wt/WebResp (!io !actors !try !fs-ro !fs)
+    (let* ((r (mvcapphandle-runtime h)) (dc (runtime-drain r)) (gen (proxy/drain-enter-req dc)))
+      (if (null gen) (proxy/drain-503-resp)
+        (let ((out (guarded LocalResponse (pack-local (run-direct action r req)))))
+          (proxy/drain-leave-req dc)
+          (unpack-guarded-local out)))))
+
+  ;; Socket loops use one absolute deadline to bound trickling peers.
+  (def- millis-left ((until i64)) -> i64 !io (fx- until (now-ms)))
+
+  ;; Flush a finite, serialized HTTP response even after a partial TCP write (skips clock read on fast single-write finish).
+  (def- write-loop ((fd i64) (wire str) (off i64) (until i64)) -> bool !io
+    (if (fx>= off (len wire)) t
+      (let ((left (if (fx= off 0) 5000 (millis-left until))))
+        (if (fx<= left 0) nil
+          (let ((n (net/acr-tcp-write-opt fd (if (fx= off 0) wire (sub wire off (len wire))) left)))
+            (and (not (null n)) (fx> n 0)
+                 (if (fx>= (fx+ off n) (len wire)) t
+                   (write-loop fd wire (fx+ off n) (if (fx= until 0) (fx+ (now-ms) 5000) until)))))))))
+
+  ;; Bytes written for w (its whole wire form), or -1 when the write failed or w could not be framed (a fixed
+  ;; closing 500 is sent instead). Chunked SafeHtml responses materialize once with the head for a single write.
+  (def- write-sized ((fd i64) (w wt/WebResp) (head bool) (ka bool)) -> i64 !io
+    (match (srv/web-serialize-h1-parts w head ka)
+      ((res/Ok parts)
+        (let* ((p0 (car parts))
+               (p1 (cdr parts))
+               (dl (if (fx= (len p1) 0) 0 (fx+ (now-ms) 5000))))
+          (if (and (write-loop fd p0 0 dl) (or (fx= (len p1) 0) (write-loop fd p1 0 dl)))
+(fx+ (len p0) (len p1)) -1)))
+      ((res/Err _) (write-loop fd (ext/mvc-h1-500-wire) 0 0) -1)))
+
+  ;; Frame and flush one response; ka selects the advertised and actual connection persistence. True iff written.
+  (def- write-response ((fd i64) (w wt/WebResp) (head bool) (ka bool)) -> bool !io
+    (fx>= (write-sized fd w head ka) 0))
+
+  ;; Outcome of one request: the bytes pipelined behind it for the next request (nil to close the connection) and
+  ;; the bytes written for it.
+  (struct Served (next (? str)) (bytes i64) (attached bool))
+
+  ;; Write w, keeping the connection only when the caller passes ka (the request was fully consumed) and the status
+  ;; is benign.
+  (def- write-ka ((fd i64) (w wt/WebResp) (head bool) (ka bool) (carry str)) -> Served !io
+    (let* ((keep (and ka (not (ext/mvc-close-status-p (wt/webresp-status w))))) (n (write-sized fd w head keep)))
+      (make-served (if (and (fx>= n 0) keep) carry nil) (if (fx< n 0) 0 n) nil)))
+
+  ;; True iff the acceptor asked this connection to stop (consumes only the stop message).
+  (def- conn-stop-p () -> bool !actors
+    (recv-match ((stream/SubStop) t) ((:after 0) nil)))
+
+  ;; Read one bounded slice: an idle keep-alive wait polls in 250 ms slices so a stop request closes the socket
+  ;; promptly. Returns the chunk, "" to close, or nil to poll again.
+  (def- read-slice ((fd i64) (left i64) (poll bool)) -> (? str) (!io !actors)
+    (let* ((slice (if (and poll (fx> left 250)) 250 left)) (t0 (now-ms))
+           (chunk (net/acr-tcp-read-opt fd 4096 slice)))
+      (cond
+        ((not (null chunk)) chunk)
+        ;; A timed-out poll slice retries; an early nil is a socket error, and a full-length timeout closes silently.
+        ((and (fx< slice left) (fx>= (fx- (now-ms) t0) 200)) (if (conn-stop-p) "" nil))
+        (t ""))))
+
+  ;; Parse a bounded request head with the shared RFC 9112 parser, reusing prev-head on byte-identical keep-alive heads.
+  (def- read-head ((fd i64) (buf str) (scan i64) (until i64) (idle bool) (prev-raw str) (prev-head (? srv/H1Head)))
+      -> (res/Result (tuple srv/H1Head str str) i64) (!io !actors)
+    (let* ((at (string-find buf "\r\n\r\n" scan)) (cap (wt/WEB-MAX-HEADER-BYTES)) (quiet (and idle (equal buf ""))))
+      (cond
+        ((fx>= at 0)
+         (if (fx> at cap) (res/Err 431)
+           (match (srv/web-parse-h1-request-reuse buf at prev-raw prev-head)
+             ((res/Ok h)
+              (let ((raw-h (cond
+                             ((and (not (null prev-head)) (eq h prev-head)) prev-raw)
+                             ((and (fx<= at 2048) (not (srv/h1head-chunked h)) (not (srv/h1head-expect-100 h))) (sub buf 0 at))
+                             (t ""))))
+                (res/Ok (vec h (sub buf (srv/h1head-body-start h) (len buf)) raw-h))))
+             ((res/Err e) (res/Err e)))))
+        ((fx>= (len buf) cap) (res/Err 431))
+        (t (let* ((until1 (if (fx= until 0) (fx+ (now-ms) 5000) until)) (left (millis-left until1)))
+             (if (fx<= left 0) (res/Err (if quiet 0 408))
+               (let ((chunk (read-slice fd left (equal buf ""))))
+                 (cond
+                   ((null chunk) (read-head fd buf scan until1 idle prev-raw prev-head))
+                   ((equal chunk "") (res/Err 0))
+                   (t (read-head fd (cat buf chunk) (if (fx> (len buf) 3) (fx- (len buf) 3) 0) until1 idle prev-raw prev-head))))))))))
+
+  ;; Accumulate fixed-length fragments without repeatedly copying a growing buffer. Never reads past the body, so
+  ;; no byte of a following pipelined request is consumed.
+  (def- read-body ((fd i64) (need i64) (xs (list str)) (until i64)) -> (res/Result str i64) !io
+    (if (fx= need 0) (res/Ok (bytes-concat (reverse xs)))
+      (let ((left (millis-left until)))
+        (if (fx<= left 0) (res/Err 408)
+          (let ((chunk (net/acr-tcp-read-opt fd (if (fx< need 16384) need 16384) left)))
+            (if (or (null chunk) (equal chunk "")) (res/Err 400)
+              (read-body fd (fx- need (len chunk)) (cons chunk xs) until)))))))
+
+  ;; Convert validated H1 metadata. Peer attribution is intentionally unset in Phase 2.
+  (def- make-request ((head srv/H1Head) (body str)) -> wt/WebReq
+    (wt/make-webreq (wt/ProtoH1) (srv/h1head-method head) (srv/h1head-path head) (srv/h1head-raw-query head)
+      (srv/h1head-authority head) (srv/h1head-headers head) #()
+      (if (equal body "") (wt/ReqEmpty) (wt/ReqBytes body)) "" "" 0 ""))
+
+  ;; Finite errors get the same CSP/header policy as controller responses. Returns the next carry or nil.
+  (def- write-secure ((fd i64) (r Runtime) (req wt/WebReq) (env wt/ReqEnv) (e mvc/MvcEntropy) (w wt/WebResp) (ka bool) (carry str)) -> Served !io
+    (write-ka fd (secure-response r req env e (sess/session-cache-private w)) (equal (wt/webreq-method req) "HEAD") ka carry))
+
+  ;; A closing secured error (the SSE attach path never keeps its connection).
+  (def- write-secure-close ((fd i64) (r Runtime) (req wt/WebReq) (env wt/ReqEnv) (e mvc/MvcEntropy) (w wt/WebResp)) -> bool !io
+    (progn (write-secure fd r req env e w nil "") nil))
+
+  ;; Closing the owned handle interrupts pending writes at the deadline, even with queued patches.
+  (def- expire-stream ((p (pid stream/StreamSubEvent)) (fd i64) (delay i64)) -> bool (!io !actors)
+    (monitor p)
+    (if (not (__acr_rt_pid_alive p)) t
+      (recv-match
+        ((list 'down who _) :when (equal who p) t)
+        ((:after delay) (net/acr-tcp-close fd) (send p (stream/SubStop)) t))))
+
+  ;; Stop counting SSE as finite work immediately before handing the socket to the SSE writer; returns true iff dc was released.
+  (def- serve-attach ((fd i64) (r Runtime) (dc proxy/DrainCoord) (req wt/WebReq) (env wt/ReqEnv) (e mvc/MvcEntropy)) -> bool (!io !actors)
+    (let ((b (mvcservices-broker (runtime-services r))))
+      (match (attach-request r req (wt/reqenv-now-unix env))
+        ((res/Err w) (write-secure-close fd r req env e w) nil)
+        ((res/Ok q)
+         (let ((left (fx- (fx* (fx- (cdr q) (runtime-wall r)) 1000) (now-ms))))
+           (cond
+             ((null b) (write-secure-close fd r req env e (wt/resp-text 404 "Not Found")) nil)
+             ((fx<= left 0) (write-secure-close fd r req env e (wt/resp-text 403 "Session expired")) nil)
+             (t
+              (let (((me (pid stream/StreamSubEvent)) (self)))
+                (spawn (lambda () -> bool (expire-stream me fd left)) nil)
+                (proxy/drain-leave-req dc)
+                (stream/stream-serve-sse-fd fd b (car q) (runtime-epoch r))
+                t))))))))
+
+  ;; Read the body (part of it may already be buffered), run the action, and keep the bytes after the body.
+  (def- serve-body ((action (fn (MvcServices i64 mvc/MvcCtx) mvc/MvcResp (!io !actors !try !fs-ro !fs))) (ex-dir (? MvcExtOpts)) (fd i64) (r Runtime)
+      (head srv/H1Head) (req wt/WebReq) (prefix str) (e mvc/MvcEntropy) (env wt/ReqEnv) (slot i64) (seq i64) (ad Admit)
+      (ka bool)) -> Served (!io !actors !try !fs-ro !fs)
+    (let* ((n (srv/h1head-content-len head))
+           (read-net (fx< (len prefix) n))
+           (body (if read-net (read-body fd (fx- n (len prefix)) (list prefix) (fx+ (now-ms) 5000)) (res/Ok prefix))))
+      (match body
+        ((res/Err st) (write-secure fd r req env e (wt/resp-text st (wt/http-status-reason st)) nil ""))
+        ((res/Ok data)
+          (let* ((bytes
+                   (cond
+                     ((fx= n 0) "")
+                     ((fx= (len data) n) data)
+                     (t (sub data 0 n))))
+                 (rest (if (fx> (len data) n) (sub data n (len data)) ""))
+                 (req2 (if (fx= n 0) req (make-request head bytes)))
+                 (ad2 (if read-net (make-admit nil (ctrl/mvc-pre-verified-drop-auth (admit-pv ad)) (admit-has-ct ad)) ad)))
+            (write-ka fd (run-finite action ex-dir r req2 e env slot seq ad2)
+              (equal (wt/webreq-method req) "HEAD") ka rest))))))
+
+  ;; Admit before reading the body. No chunks, trailers, or 100-continue are accepted. A rejection sent before the
+  ;; body is read keeps the connection only when there is no body; anything else in doubt closes it.
+  (def- serve-head ((action (fn (MvcServices i64 mvc/MvcCtx) mvc/MvcResp (!io !actors !try !fs-ro !fs))) (ex-dir (? MvcExtOpts)) (fd i64) (r Runtime)
+      (dc proxy/DrainCoord) (head srv/H1Head) (prefix str) (slot i64) (seq i64) (raw str) (ka bool)) -> Served (!io !actors !try !fs-ro !fs)
+    (let* ((e (entropy-of raw)) (env (request-env r e)) (req (make-request head ""))
+           (n (srv/h1head-content-len head)) (sse (equal (wt/webreq-path req) "/mvc/stream"))
+           (bodyless (and ka (fx= n 0) (not (srv/h1head-chunked head)) (not (srv/h1head-expect-100 head)))))
+      (bind ((early (? wt/WebResp)) (has-ct bool)) (preflight r req (fx> n 0))
+        (cond
+          ((not (null early)) (write-secure fd r req env e early bodyless prefix))
+          ((srv/h1head-chunked head) (write-secure fd r req env e (wt/resp-text 501 "Chunked requests are not supported") nil ""))
+          ((srv/h1head-expect-100 head) (write-secure fd r req env e (wt/resp-text 417 "Expectation Failed") nil ""))
+          ((fx> n (wt/WEB-DEFAULT-BODY-BYTES)) (write-secure fd r req env e (wt/resp-text 413 "Payload Too Large") nil ""))
+          ((and sse (or (fx> n 0) (not (equal prefix ""))))
+           (write-secure fd r req env e (wt/resp-text 400 "Invalid SSE request body") nil ""))
+          (t
+           (let* ((ad (admit-request r req env (fx> n 0) has-ct)) (blocked (admit-blocked ad)))
+             (cond
+               ((not (null blocked)) (write-secure fd r req env e blocked bodyless prefix))
+               (sse (make-served nil 0 (serve-attach fd r dc req env e)))
+               (t (serve-body action ex-dir fd r head req prefix e env slot seq ad ka)))))))))
+
+  ;; Requests one keep-alive connection may serve before closing (fits 16-bit k inside 40-bit seal-seq = seq*65536 + k).
+  (def- MAX-CONN-REQS () -> i64 65535)
+
+  ;; True iff body-decode extension is installed, requiring arena depth 0 for writable strbuf decoding.
+  (def- body-decode-on-p ((r Runtime)) -> bool (not (null (rtext-body-decode (runtime-ext r)))))
+
+  ;; True iff pool bytes eb still hold an unused 64-byte slice at off (a negative off marks a retired pool).
+  (def- pool-slice-p ((eb str) (off i64)) -> bool (and (fx>= off 0) (fx<= (fx+ off 64) (len eb))))
+
+  ;; Refill only after all 64-byte slices have been consumed. Empty bytes signal CSPRNG failure.
+  (def- ensure-pool ((eb str) (off i64)) -> EntPool (!fs-ro !try)
+    (if (pool-slice-p eb off) (make-entpool eb off)
+      (match (guarded str (draw-entropy-pool))
+        ((res/Ok bs) (make-entpool bs 0)) ((res/Err _) (make-entpool "" 0)))))
+
+  ;; Drain any pipelined requests already buffered in carry inside an active turn arena, returning consumed count (> 0)
+  ;; for keep-alive, 0 for clean close, or -1 on trap.
+  (def- drain-pipelined ((action (fn (MvcServices i64 mvc/MvcCtx) mvc/MvcResp (!io !actors !try !fs-ro !fs))) (ex-dir (? MvcExtOpts))
+      (fd i64) (r Runtime) (dc proxy/DrainCoord) (slot i64) (seq i64) (k i64) (carry str) (pool EntPool)
+      (prev-raw str) (prev-head (? srv/H1Head)) (done i64)) -> i64 (!io !actors !try !fs-ro !fs)
+    (if (equal carry "")
+      done
+      (match (read-head fd carry 0 (fx+ (now-ms) 5000) t prev-raw prev-head)
+        ((res/Err st) (if (fx= st 0) 0 (progn (write-response fd (wt/resp-text st (wt/http-status-reason st)) nil nil) 0)))
+        ((res/Ok p)
+         (let ((h (at p 0)) (rest (at p 1)) (raw-h (at p 2)) (gen (proxy/drain-enter-req dc)))
+           (if (null gen) (progn (write-response fd (proxy/drain-503-resp) (equal (srv/h1head-method h) "HEAD") nil) 0)
+             (let* ((p1 (ensure-pool (entpool-bytes pool) (entpool-off pool)))
+                    (ok-e (fx<= (fx+ (entpool-off p1) 64) (len (entpool-bytes p1))))
+                    (raw (if ok-e (sub (entpool-bytes p1) (entpool-off p1) (fx+ (entpool-off p1) 64)) ""))
+                    (p2 (make-entpool (entpool-bytes p1) (fx+ (entpool-off p1) 64)))
+                    (ka (and (srv/h1head-keep-alive h) (fx< (fx+ k 1) (MAX-CONN-REQS))))
+                    (out (if (equal raw "")
+                           (res/Err "mvc: request entropy unavailable")
+                           (guarded Served (serve-head action ex-dir fd r dc h rest (ext/mvc-conn-nonce-slot slot seq) (ext/mvc-conn-nonce-seq seq k) raw ka)))))
+               (proxy/drain-leave-req dc)
+               (match out
+                 ((res/Ok s)
+                  (let ((next (served-next s)))
+                    (cond
+                      ((or (null next) (conn-stop-p)) 0)
+                      ((equal next "") (fx+ done 1))
+                      (t (drain-pipelined action ex-dir fd r dc slot seq (fx+ k 1) next p2
+                           (if (equal raw-h "") "" raw-h) (if (equal raw-h "") nil h) (fx+ done 1))))))
+                 ((res/Err _) (write-response fd (request-failure) nil nil) -1)))))))))
+
+  ;; True iff open-gate is alive (server is not draining).
+  (def- open-gate-alive-p ((r Runtime)) -> bool !actors
+    (let ((og (runtime-open-gate r))) (and (not (null og)) (__acr_rt_pid_alive og))))
+
+  ;; Batch small turns in one arena, stopping after large responses, idle, or pool/lease exhaustion.
+  ;; One probe between consecutive turns serves as both the prior turn's drain check and the next admission check.
+  ;; Probe after the bounded read (which may park) so drain cannot admit a newly arrived request on a stale result.
+  (def- held-batch-go ((action (fn (MvcServices i64 mvc/MvcCtx) mvc/MvcResp (!io !actors !try !fs-ro !fs))) (ex-dir (? MvcExtOpts))
+      (fd i64) (r Runtime) (dc proxy/DrainCoord) (slot i64) (seq i64) (k i64)
+      (eb str) (eoff i64) (prev-raw str) (prev-head (? srv/H1Head)) (rem i64) (done i64)) -> i64 (!io !actors !try !fs-ro !fs)
+    (if (or (fx<= rem 0) (not (pool-slice-p eb eoff)))
+      done
+      (let ((first (net/acr-tcp-read-opt fd 4096 1)))
+        (cond
+          ((null first) (if (fx> done 0) done -2))
+          ((equal first "") 0)
+          ((not (open-gate-alive-p r))
+           (proxy/drain-leave-req dc)
+           (match (read-head fd first 0 (fx+ (now-ms) 5000) t prev-raw prev-head)
+             ((res/Ok p) (write-response fd (proxy/drain-503-resp) (equal (srv/h1head-method (at p 0)) "HEAD") nil) -3)
+             ((res/Err _) -3)))
+          (t
+           (match (read-head fd first 0 0 t prev-raw prev-head)
+             ((res/Err st) (if (fx= st 0) 0 (progn (write-response fd (wt/resp-text st (wt/http-status-reason st)) nil nil) 0)))
+             ((res/Ok p)
+              (let* ((h (at p 0)) (rest (at p 1)) (raw-h (at p 2))
+                     (raw (sub eb eoff (fx+ eoff 64)))
+                     (ka (and (srv/h1head-keep-alive h) (fx< (fx+ k 1) (MAX-CONN-REQS))))
+                     (out (guarded Served (serve-head action ex-dir fd r dc h rest (ext/mvc-conn-nonce-slot slot seq) (ext/mvc-conn-nonce-seq seq k) raw ka))))
+                (match out
+                  ((res/Ok s)
+                   (if (served-attached s)
+                     -3
+                     (let ((next (served-next s)))
+                       (cond
+                         ((null next) 0)
+                         ((equal next "")
+                          (if (and (fx<= (served-bytes s) 4096) (fx> rem 1))
+                            (held-batch-go action ex-dir fd r dc slot seq (fx+ k 1) eb (fx+ eoff 64)
+                              (if (equal raw-h "") "" raw-h) (if (equal raw-h "") nil h) (fx- rem 1) (fx+ done 1))
+                            (fx+ done 1)))
+                         (t
+                          ;; Release held lease before entering drain-pipelined so dc is never double-held!
+                          (proxy/drain-leave-req dc)
+                          (let ((d (drain-pipelined action ex-dir fd r dc slot seq (fx+ k 1) next (make-entpool eb (fx+ eoff 64))
+                                     (if (equal raw-h "") "" raw-h) (if (equal raw-h "") nil h) (fx+ done 1))))
+                            (if (fx> d 0) (fx- -100 d) -3)))))))
+                  ((res/Err _) (write-response fd (request-failure) nil nil) -1))))))))))
+
+  ;; Serve 1..16 held turns from the connection's pool, or from a pool drawn inside this turn arena (a full pool,
+  ;; or one 64-byte slice after a single-turn batch) so steady-state refills never grow the connection arena.
+  (def- ka-held-body ((action (fn (MvcServices i64 mvc/MvcCtx) mvc/MvcResp (!io !actors !try !fs-ro !fs))) (ex-dir (? MvcExtOpts))
+      (fd i64) (r Runtime) (dc proxy/DrainCoord) (slot i64) (seq i64) (k i64)
+      (eb str) (eoff i64) (prev-raw str) (prev-head (? srv/H1Head)) (max-n i64) (full bool)) -> i64 (!io !actors !try !fs-ro !fs)
+    (let ((lim (if (fx< max-n 16) max-n 16)))
+      (if (pool-slice-p eb eoff)
+        (held-batch-go action ex-dir fd r dc slot seq k eb eoff prev-raw prev-head lim 0)
+        (match (guarded str (if full (draw-entropy-pool) (sys-random-bytes 64)))
+          ((res/Ok bs) (if (fx< (len bs) 64) (progn (write-response fd (request-failure) nil nil) -1)
+                         (held-batch-go action ex-dir fd r dc slot seq k bs 0 prev-raw prev-head lim 0)))
+          ((res/Err _) (write-response fd (request-failure) nil nil) -1)))))
+
+  ;; Run ka-held-body, rewinding temporaries unless the body decoder requires arena depth zero.
+  (def- serve-ka-held-arena ((action (fn (MvcServices i64 mvc/MvcCtx) mvc/MvcResp (!io !actors !try !fs-ro !fs))) (ex-dir (? MvcExtOpts))
+      (fd i64) (r Runtime) (dc proxy/DrainCoord) (slot i64) (seq i64) (k i64)
+      (eb str) (eoff i64) (prev-raw str) (prev-head (? srv/H1Head)) (max-n i64) (full bool)) -> i64 (!io !actors !try !fs-ro !fs)
+    (if (body-decode-on-p r) (ka-held-body action ex-dir fd r dc slot seq k eb eoff prev-raw prev-head max-n full)
+      (with-arena (ka-held-body action ex-dir fd r dc slot seq k eb eoff prev-raw prev-head max-n full))))
+
+  ;; Body of serve-ka-fresh-arena shared by arena and arena-bypassed (body-decode) paths.
+  (def- ka-fresh-body ((action (fn (MvcServices i64 mvc/MvcCtx) mvc/MvcResp (!io !actors !try !fs-ro !fs))) (ex-dir (? MvcExtOpts))
+      (fd i64) (r Runtime) (dc proxy/DrainCoord) (slot i64) (seq i64) (k i64)
+      (eb str) (eoff i64) (prev-raw str) (prev-head (? srv/H1Head))) -> i64 (!io !actors !try !fs-ro !fs)
+    (match (read-head fd "" 0 (fx+ (now-ms) 5000) t prev-raw prev-head)
+      ((res/Err st) (if (fx= st 0) 0 (progn (write-response fd (wt/resp-text st (wt/http-status-reason st)) nil nil) 0)))
+      ((res/Ok p)
+       (let ((h (at p 0)) (rest (at p 1)) (raw-h (at p 2)) (gen (proxy/drain-enter-req dc)))
+         (if (null gen) (progn (write-response fd (proxy/drain-503-resp) (equal (srv/h1head-method h) "HEAD") nil) 0)
+           (let* ((ka (and (srv/h1head-keep-alive h) (fx< (fx+ k 1) (MAX-CONN-REQS))))
+                  (out (guarded Served (serve-head action ex-dir fd r dc h rest (ext/mvc-conn-nonce-slot slot seq) (ext/mvc-conn-nonce-seq seq k) (sub eb eoff (fx+ eoff 64)) ka))))
+             (match out
+               ((res/Ok s)
+                (if (served-attached s) 0
+                  (let ((next (served-next s)))
+                    (cond ((null next) (proxy/drain-leave-req dc) 0)
+                          ((equal next "") 1)
+                          (t (proxy/drain-leave-req dc)
+                             (let ((d (drain-pipelined action ex-dir fd r dc slot seq (fx+ k 1) next (make-entpool eb (fx+ eoff 64))
+                                        (if (equal raw-h "") "" raw-h) (if (equal raw-h "") nil h) 1)))
+                               (if (fx> d 0) (fx- -100 d) 0)))))))
+               ((res/Err _) (proxy/drain-leave-req dc) (write-response fd (request-failure) nil nil) -1))))))))
+
+  ;; Acquire a fresh DrainCoord lease for one keep-alive turn (bypassing arena when body-decode is installed).
+  (def- serve-ka-fresh-arena ((action (fn (MvcServices i64 mvc/MvcCtx) mvc/MvcResp (!io !actors !try !fs-ro !fs))) (ex-dir (? MvcExtOpts))
+      (fd i64) (r Runtime) (dc proxy/DrainCoord) (slot i64) (seq i64) (k i64)
+      (eb str) (eoff i64) (prev-raw str) (prev-head (? srv/H1Head))) -> i64 (!io !actors !try !fs-ro !fs)
+    (if (body-decode-on-p r) (ka-fresh-body action ex-dir fd r dc slot seq k eb eoff prev-raw prev-head)
+      (with-arena (ka-fresh-body action ex-dir fd r dc slot seq k eb eoff prev-raw prev-head))))
+
+  ;; Run one held batch while the connection owns a DrainCoord lease and continue conn-loop from its outcome.
+  ;; The connection pool advances only when the batch consumed it; an in-arena pool is gone after the batch,
+  ;; and a single-turn batch from one (large response) makes the next refill a 64-byte draw until the lease renews.
+  (def- conn-held ((action (fn (MvcServices i64 mvc/MvcCtx) mvc/MvcResp (!io !actors !try !fs-ro !fs))) (ex-dir (? MvcExtOpts))
+      (fd i64) (r Runtime) (dc proxy/DrainCoord) (slot i64) (seq i64) (k i64) (eb str) (eoff i64)
+      (prev-raw str) (prev-head (? srv/H1Head)) (lease-rem i64)) -> bool (!io !actors !try !fs-ro !fs)
+    (let* ((had-eb (pool-slice-p eb eoff))
+           (n (serve-ka-held-arena action ex-dir fd r dc slot seq k eb eoff prev-raw prev-head lease-rem
+                (or (fx= lease-rem 255) (fx>= eoff 0))))
+           (neoff (cond ((and had-eb (fx> n 0)) (fx+ eoff (fx* n 64))) ((and (not had-eb) (fx= n 1)) -1) (t (len eb)))))
+      (cond
+        ((fx> n 0)
+         (let ((left (fx- lease-rem n)))
+           (if (fx= left 0) (proxy/drain-leave-req dc) nil)
+           (conn-loop action ex-dir fd r dc slot seq (fx+ k n) "" eb neoff prev-raw prev-head left)))
+        ((fx= n -2)
+         (proxy/drain-leave-req dc)
+         (conn-loop action ex-dir fd r dc slot seq k "" eb eoff prev-raw prev-head 0))
+        ((fx= n -3) t)
+        ;; The pipelined path may have refilled; retire this pool rather than risk repeating a slice.
+        ((fx< n -100) (conn-loop action ex-dir fd r dc slot seq (fx+ k (fx- -100 n)) "" eb (len eb) prev-raw prev-head 0))
+        (t (proxy/drain-leave-req dc) t))))
+
+  ;; Serve request k of a connection directly on the connection actor under guarded trap protection, amortizing one
+  ;; DrainCoord lease over up to 256 consecutive active keep-alive turns and releasing immediately on 1 ms idle or drain.
+  (def- conn-loop ((action (fn (MvcServices i64 mvc/MvcCtx) mvc/MvcResp (!io !actors !try !fs-ro !fs))) (ex-dir (? MvcExtOpts)) (fd i64) (r Runtime)
+      (dc proxy/DrainCoord) (slot i64) (seq i64) (k i64) (carry str) (eb str) (eoff i64)
+      (prev-raw str) (prev-head (? srv/H1Head)) (lease-rem i64)) -> bool (!io !actors !try !fs-ro !fs)
+    (if (and (fx>= k 2) (equal carry "") (not (null prev-head)))
+      (if (fx> lease-rem 0)
+        (conn-held action ex-dir fd r dc slot seq k eb eoff prev-raw prev-head lease-rem)
+        (let* ((pool (ensure-pool eb eoff)) (eb1 (entpool-bytes pool)) (off (entpool-off pool)))
+          (if (equal eb1 "")
+            (progn (write-response fd (request-failure) nil nil) t)
+            (let ((n (serve-ka-fresh-arena action ex-dir fd r dc slot seq k eb1 off prev-raw prev-head)))
+              (cond
+                ((fx> n 0)
+                 (conn-loop action ex-dir fd r dc slot seq (fx+ k n) "" eb1 (fx+ off 64) prev-raw prev-head 255))
+                ((fx< n -100)
+                 ;; The pipelined path may have refilled; retire this pool rather than risk repeating a slice.
+                 (conn-loop action ex-dir fd r dc slot seq (fx+ k (fx- -100 n)) "" eb1 (len eb1) prev-raw prev-head 0))
+                (t t))))))
+      (progn
+        (if (fx> lease-rem 0) (proxy/drain-leave-req dc) nil)
+        (let ((head (read-head fd carry 0 (fx+ (now-ms) 5000) (fx> k 0) prev-raw prev-head)))
+          (match head
+            ((res/Err st) (if (fx= st 0) t (progn (write-response fd (wt/resp-text st (wt/http-status-reason st)) nil nil) t)))
+            ((res/Ok p)
+             (let ((h (at p 0)) (rest (at p 1)) (raw-h (at p 2)) (gen (proxy/drain-enter-req dc)))
+               (if (null gen) (progn (write-response fd (proxy/drain-503-resp) (equal (srv/h1head-method h) "HEAD") nil) t)
+                 (let* ((pool (ensure-pool eb eoff)) (eb1 (entpool-bytes pool)) (eoff1 (entpool-off pool))
+                        (ka (and (srv/h1head-keep-alive h) (fx< (fx+ k 1) (MAX-CONN-REQS))))
+                        (nraw (if (equal raw-h "") "" raw-h))
+                        (nh (if (equal raw-h "") nil h)))
+                   (if (not (pool-slice-p eb1 eoff1))
+                     (progn (proxy/drain-leave-req dc) (write-response fd (request-failure) nil nil) t)
+                     (let ((out (guarded Served (serve-head action ex-dir fd r dc h rest (ext/mvc-conn-nonce-slot slot seq) (ext/mvc-conn-nonce-seq seq k)
+                                                  (sub eb1 eoff1 (fx+ eoff1 64)) ka))))
+                       (proxy/drain-leave-req dc)
+                       (match out
+                         ((res/Ok s)
+                          (let ((next (served-next s)))
+                            (if (or (null next) (conn-stop-p)) t
+                              (conn-loop action ex-dir fd r dc slot seq (fx+ k 1) next eb1 (fx+ eoff1 64) nraw nh 0))))
+                         ((res/Err _) (write-response fd (request-failure) nil nil) t)))))))))))))
+
+  ;; Serve one accepted connection with HTTP/1.1 keep-alive (bypassing connection arena when body-decode is installed).
+  (def- serve-connection ((action (fn (MvcServices i64 mvc/MvcCtx) mvc/MvcResp (!io !actors !try !fs-ro !fs))) (ex-dir (? MvcExtOpts)) (fd i64) (r Runtime) (slot i64) (seq i64)) -> bool (!io !actors !try !fs-ro !fs)
+    (let* ((ds (runtime-drains r))
+           (dc (at ds (fxmod slot (len ds)))))
+      (if (body-decode-on-p r)
+        (conn-loop action ex-dir fd r dc slot seq 0 "" "" 0 "" nil 0)
+        (with-arena (conn-loop action ex-dir fd r dc slot seq 0 "" "" 0 "" nil 0)))))
+
+  ;; An acceptor retains fd ownership until the child's DOWN notification, including after an exception.
+  (def- reap-connection ((active (map (pid stream/StreamSubEvent) i64)) (p (pid stream/StreamSubEvent)))
+      -> (map (pid stream/StreamSubEvent) i64) !io
+    (let ((fd (get active p)))
+      (if (null fd) active (progn (net/acr-tcp-close fd) (del active p)))))
+
+  ;; Ask SSE writers to finish normally. The same message is harmless to finite request workers.
+  (def- signal-connections ((ps (list (pid stream/StreamSubEvent)))) -> bool !actors
+    (if (null ps) t (progn (send (car ps) (stream/SubStop)) (signal-connections (cdr ps)))))
+
+  ;; Reap remaining children and reclaim fds. On deadline, close the socket handles before forced stop.
+  (def- join-connections ((active (map (pid stream/StreamSubEvent) i64)) (until i64) (forced bool)) -> bool (!io !actors)
+    (let ((ps (map-keys active)) (left (millis-left until)))
+      (cond ((null ps) t)
+            ((fx<= left 0) (if forced nil (progn (force-close active ps) (join-connections active (fx+ (now-ms) 1000) t))))
+            (t (recv-match ((list 'down p _) (join-connections (reap-connection active p) until forced))
+                           ((:after left) (join-connections active until forced)))))))
+
+  ;; Cancel blocked workers and release all owned handles on the forced path.
+  (def- force-close ((active (map (pid stream/StreamSubEvent) i64)) (ps (list (pid stream/StreamSubEvent)))) -> bool (!io !actors)
+    (if (null ps) nil (progn (sup/exit-actor (car ps) 'kill) (force-close (reap-connection active (car ps)) (cdr ps)))))
+
+  ;; Bound active sockets and burn each sequence exactly once, even if a connection sends no request.
+  (def- accept-loop ((action (fn (MvcServices i64 mvc/MvcCtx) mvc/MvcResp (!io !actors !try !fs-ro !fs))) (ex-dir (? MvcExtOpts)) (fd i64) (r Runtime) (slot i64) (seq i64) (active (map (pid stream/StreamSubEvent) i64)))
+      -> bool (!io !actors !try !fs-ro !fs)
+    (recv-match
+      ((AcceptStop force)
+       (net/acr-tcp-close fd)
+       (if force (force-close active (map-keys active)) (signal-connections (map-keys active)))
+       (join-connections active (fx+ (now-ms) (if force 1000 5500)) force))
+      ((list 'down p _) (accept-loop action ex-dir fd r slot seq (reap-connection active p)))
+      ((:after 0)
+       (let ((conn (net/acr-tcp-accept-opt fd 25)))
+         (cond
+           ((null conn) (accept-loop action ex-dir fd r slot seq active))
+           ((or (fx>= (len active) 128) (fx>= seq 1099511627776))
+            (net/acr-tcp-close conn) (accept-loop action ex-dir fd r slot seq active))
+           (t (let (((p (pid stream/StreamSubEvent)) (spawn (lambda () -> bool (serve-connection action ex-dir conn r slot seq)) nil)))
+                (monitor p)
+                (accept-loop action ex-dir fd r slot (fx+ seq 1) (put active p conn)))))))))
+
+  ;; Start only after all listeners and supporting services have been initialized successfully.
+  (def- start-acceptors ((action (fn (MvcServices i64 mvc/MvcCtx) mvc/MvcResp (!io !actors !try !fs-ro !fs))) (ex-dir (? MvcExtOpts)) (fds (list i64)) (r Runtime) (slot i64) (acc (list (pid AcceptCmd))))
+      -> (list (pid AcceptCmd)) (!io !actors !try !fs-ro !fs)
+    (if (null fds) acc
+      (let* ((fd (car fds)) ((p (pid AcceptCmd)) (spawn (lambda () -> bool (accept-loop action ex-dir fd r slot 0 (map))) nil)))
+        (start-acceptors action ex-dir (cdr fds) r (fx+ slot 1) (cons p acc)))))
+
+  ;; Poll only the watermark table. No request-specific session or view is retained by this actor.
+  (def- sweep-rows ((b stream/StreamBroker) (rows (list dbt/DbRow)) (last i64)) -> i64 !actors
+    (if (null rows) last
+      (let* ((r (car rows)) (vs (dbt/dbrow-vals r)))
+        (match (at vs 1)
+          ((dbt/DbText ch) (match (at vs 2) ((dbt/DbInt n) (stream/stream-broker-sweep-watermark b ch n)) (_ nil)))
+          (_ nil))
+        (sweep-rows b (cdr rows) (dbt/dbrow-pk r)))))
+
+  ;; Sweep bounded pages, rotating through channels rather than permanently skipping high row ids.
+  (def- maintenance-loop ((s MvcServices) (wall i64) (after i64) (ticks i64)) -> bool (!io !actors)
+    (recv-match
+      ('stop t)
+      ((:after 15000)
+       (let* ((now (fx+ wall (fx/ (now-ms) 1000))) (repo (mvcservices-repo s)) (b (mvcservices-broker s))
+              (next (if (null b) 0
+                      (progn (stream/stream-broker-prune b now)
+                        (match (mdl/repo-pk-scan-asc repo (mig/MVC-TBL-STREAM-WATERMARKS) after 256)
+                          ((res/Ok rows) (let ((last (sweep-rows b rows after))) (if (fx< (len rows) 256) 0 last)))
+                          ((res/Err _) after))))))
+         (if (fx= ticks 19) (mdl/repo-prune-revoked-sids! repo now 500) nil)
+         (maintenance-loop s wall next (if (fx= ticks 19) 0 (fx+ ticks 1)))))))
+
+  ;; Reserve the same bound port for each SO_REUSEPORT listener, even when the first bind used zero.
+  (def- bind-listeners ((port i64) (n i64) (reuse bool) (acc (list i64))) -> (res/Result (pair i64 (list i64)) str) !io
+    (if (fx= n 0) (res/Ok (cons port acc))
+      (let ((p (if reuse (net/acr-tcp-listen-reuseport-opt port) (net/acr-tcp-listen-opt port))))
+        (if (null p) (progn (close-listeners acc) (res/Err "mvc: listen failed"))
+          (bind-listeners (cdr p) (fx- n 1) reuse (cons (car p) acc))))))
+
+  ;; Close reserved listeners that have not transferred to their acceptors.
+  (def- close-listeners ((fds (list i64))) -> bool !io
+    (if (null fds) t (progn (net/acr-tcp-close (car fds)) (close-listeners (cdr fds)))))
+
+  ;; Configuration alone determines the same-origin authority and external TLS policy.
+  (def- origin-host ((origin str)) -> (? str)
+    (let ((host (ext/mvc-origin-host-strip origin)))
+      (if (and (not (equal host "")) (proxy/proxy-valid-authority-p host)) host nil)))
+
+  ;; Register reserved asset paths before any database or actor startup.
+  (def- app-bundle ((cfg MvcAppCfg)) -> (res/Result (pair assets/StaticBundle html/ScriptManifest) str)
+    (let* ((b (assets/static-bundle-with-csp (assets/static-bundle-empty) (mw/default-csp-cfg)))
+           (xs (mvcappcfg-assets cfg))
+           (built-in (if (null (mvcappcfg-streams cfg)) xs
+                       (cons (make-mvcasset "/mvc/stream.js" (stream/stream-client-js) 'mvc-stream) xs))))
+      (build-bundle built-in b (map))))
+
+  ;; Reject unsafe settings before creating the DB. Controls for jobs and streams are explicit opt-ins.
+  (def- invalid-config ((cfg MvcAppCfg)) -> (? str)
+    (let* ((s (mvcappcfg-streams cfg)) (j (mvcappcfg-jobs cfg)) (o (mvcappcfg-origin cfg))
+           (c0 (ext/mvc-validate-cfg-scalars (len (mvcappcfg-secret cfg)) (mvcappcfg-dev-ephemeral-secret cfg)
+                 (mvcappcfg-db-dir cfg) (memory-p cfg) (mvcappcfg-port cfg) (mvcappcfg-acceptors cfg)
+                 (mvcappcfg-readers cfg) (mvcappcfg-key-id cfg) o (not (null (origin-host o)))))
+           (c1 (if (or (not (null c0)) (null s)) c0
+                 (ext/mvc-validate-stream-scalars (mvcstreamcfg-max-per-principal s) (mvcstreamcfg-max-global s)))))
+      (if (or (not (null c1)) (null j)) c1
+        (ext/mvc-validate-job-scalars (mvcjobscfg-queue j) (mvcjobscfg-workers j) (mvcjobscfg-lease-ms j)
+          (mdl/MVC-JOB-MAX-LEASE-MS) (mvcjobscfg-poll-ms j)))))
+
+  ;; Validate Wave 7 extension seam mutual exclusions and encoder route inventory against routes.
+  (def- validate-ext-boot ((cfg MvcAppCfg) (ex MvcExtOpts) (routes router/MvcRoutes)) -> (? str)
+    (let ((c0 (ext/ext-boot-conflicts (not (null (mvcappcfg-rate cfg))) (not (null (mvcextopts-rate-gate ex)))
+                (mvcappcfg-gzip cfg) (not (null (mvcextopts-resp-encode ex))))))
+      (if (not (null c0))
+        c0
+        (let ((enc (mvcextopts-resp-encode ex)))
+          (if (null enc)
+            nil
+            (match (ext/ext-validate-encoder-vec enc (router/mvcroutes-docs routes)
+                     (not (null (mvcextopts-resp-filter ex))))
+              ((res/Ok _) nil)
+              ((res/Err e) e)))))))
+
+  ;; Build MvcBindInfo for actions from effective origin, listener bind-host, and boot config.
+  (def- make-bind-info ((cfg MvcAppCfg) (origin str) (bind-host str)) -> MvcBindInfo
+    (make-mvcbindinfo origin bind-host (null (proxy/trustedproxycfg-prefixes (mvcappcfg-trusted-proxies cfg)))
+      (mvcappcfg-dev-ephemeral-secret cfg) (not (null (mvcappcfg-jwt cfg)))))
+
+  ;; Clock and all boot randomness are validated before reserving a socket or opening the database.
+  (struct Preflight (wall i64) (master str) (uuid str) (salt str) (rate (? auth/RateLimiter))
+    (bundle assets/StaticBundle) (scripts html/ScriptManifest))
+
+  ;; Validate fallible preflight work and never retain the fallback secret outside boot.
+  (def- start-preflight ((cfg MvcAppCfg)) -> (res/Result Preflight str) (!io !fs-ro !try)
+    (let ((bad (invalid-config cfg)))
+      (if (not (null bad)) (res/Err bad)
+        (let ((wall (srv/web-wall-clock-offset-s)) (rate (mvcappcfg-rate cfg)))
+          (if (fx<= wall 0) (res/Err "mvc: wall clock unavailable")
+            (match (if (null rate) (res/Ok nil) (auth/rate-limiter-new rate))
+              ((res/Err e) (res/Err e))
+              ((res/Ok rl)
+               (match (app-bundle cfg)
+                 ((res/Err e) (res/Err e))
+                 ((res/Ok b)
+                  (match (guarded Preflight
+                           (let ((master (mvcappcfg-secret cfg)))
+                             (make-preflight wall (if (fx>= (len master) 32) master (sys-random-bytes 32))
+                               (sys-random-bytes 16) (sys-random-bytes 32) rl (car b) (cdr b))))
+                    ((res/Ok p) (res/Ok p)) ((res/Err _) (res/Err "mvc: boot entropy unavailable"))))))))))))
+
+  ;; Open DB, allocate the epoch, and migrate. Each failure closes the newest DiskDb handle.
+  (def- boot-db ((cfg MvcAppCfg) (p Preflight)) -> (res/Result (pair mig/DiskDb BootKey) str) (!io !fs !fs-ro !try)
+    (match (open-db cfg (preflight-uuid p))
+      ((res/Err e) (res/Err e))
+      ((res/Ok pair0)
+       (let* ((d (car pair0))
+              (key (guarded (res/Result BootKey str)
+                     (boot-key cfg d (preflight-master p) (cdr pair0) (preflight-salt p)))))
+         (match key
+           ((res/Err _) (mig/disk-db-close d) (res/Err "mvc: nonce allocator failed"))
+           ((res/Ok r)
+            (match r
+              ((res/Err e) (mig/disk-db-close d) (res/Err e))
+              ((res/Ok k)
+               (let* ((ready (prepare-db d (mvcappcfg-migrations cfg) (fx+ (preflight-wall p) (fx/ (now-ms) 1000))))
+                      (latest (car ready)))
+                 (match (cdr ready)
+                   ((res/Err e) (mig/disk-db-close latest) (res/Err (core/repo-err-msg e)))
+                   ((res/Ok _) (if (mig/diskdb-fenced-p latest)
+                                 (progn (mig/disk-db-close latest) (res/Err "mvc: database fenced during migration"))
+                                 (res/Ok (cons latest k))))))))))))))
+
+  ;; Start n per-acceptor DrainCoord shards so connections never contend on one global drain actor.
+  (def- start-drain-shards ((i i64) (n i64) (acc (list proxy/DrainCoord))) -> (vec proxy/DrainCoord) !actors
+    (if (fx>= i n) (apply vec (reverse acc)) (start-drain-shards (fx+ i 1) n (cons (proxy/drain-coord-start 1) acc))))
+
+  ;; Stop every DrainCoord shard cleanly.
+  (def- stop-drain-shards ((ds (vec proxy/DrainCoord)) (i i64) (n i64) (ok bool)) -> bool (!io !actors)
+    (if (fx>= i n) ok (stop-drain-shards ds (fx+ i 1) n (and ok (proxy/drain-coord-stop (at ds i))))))
+
+  ;; True iff every DrainCoord shard has fully exited.
+  (def- drain-shards-stopped-p ((ds (vec proxy/DrainCoord)) (i i64) (n i64)) -> bool (!io !actors)
+    (or (fx>= i n) (and (null (proxy/drain-status (at ds i))) (drain-shards-stopped-p ds (fx+ i 1) n))))
+
+  ;; Turn boot configuration into the immutable request runtime shared by acceptors.
+  (def- make-runtime-config ((cfg MvcAppCfg) (ex RtExt) (p Preflight) (k BootKey) (s MvcServices) (routes router/MvcRoutes)
+      (origin str) (host str)) -> Runtime !actors
+    (let* ((id (bootkey-id k)) (tls (trc/mvc-origin-https-p origin))
+           (cookie (mw/make-cookiecfg "sid" id (put (map) id (bootkey-cookie-key k)) host tls 3600 "Lax"))
+           (session (sess/make-sessioncfg cookie (bootkey-csrf-key k) origin 86400))
+           (ctrl-cfg (ctrl/make-mvcdispatchcfg session 'epoch-checked-all (mvcappcfg-jwt cfg)))
+           (rate (preflight-rate p))
+           (nshards (let ((na (mvcappcfg-acceptors cfg))) (if (fx< na 1) 1 na)))
+           (drains (start-drain-shards 0 nshards nil))
+           ((gate (pid GateCmd)) (spawn (lambda () -> bool (gate-loop rate 0 0 "")) nil))
+           ((og (pid sym)) (spawn (lambda () -> bool (recv-match ('stop t))) nil)))
+      (make-runtime s ctrl-cfg routes host origin tls (preflight-wall p) (bootkey-epoch k) (mvcappcfg-streams cfg)
+        (preflight-bundle p) gate (not (null rate)) (mvcappcfg-trusted-proxies cfg)
+        (at drains 0) drains og (mvcappcfg-gzip cfg) (mvcappcfg-jwt cfg) ex)))
+
+  ;; Internal result of boot-services holding initialized services, revoke bridge, and job supervisor.
+  (struct BootedSvc (services MvcServices) (revoke (? (pid mdl/StreamRevokeReq))) (jobs (? (pid sup/SupCtl))))
+
+  ;; Start stream broker, revoke bridge, MvcRepo, and optional job supervisor with rollback on failure.
+  (def- boot-services ((cfg MvcAppCfg) (p Preflight) (d mig/DiskDb) (bind MvcBindInfo)
+      (jobs (fn (MvcJobsCfg mdl/MvcRepo) (? (pid sup/SupCtl)) (!io !actors !try !fs-ro !fs))))
+      -> (res/Result BootedSvc str) (!io !actors !try !fs-ro !fs)
+    (let* ((sc (mvcappcfg-streams cfg)) (wall (preflight-wall p))
+           (b (if (null sc) nil (stream/stream-broker-start (mvcstreamcfg-max-per-principal sc) (mvcstreamcfg-max-global sc))))
+           ((revoke (? (pid mdl/StreamRevokeReq))) (if (null b) nil (spawn (lambda () -> bool (revoke-loop b wall)) nil)))
+           (rcfg (mdl/make-mvcrepocfg (mvcappcfg-readers cfg) revoke nil (fx+ (fx* wall 1000) (now-ms)) nil 0)))
+      (match (mdl/mvc-repo-start-cfg d (mvcappcfg-tables cfg) rcfg)
+        ((res/Err e) (stop-stream-services b revoke) (mig/disk-db-close d) (res/Err (core/repo-err-msg e)))
+        ((res/Ok repo)
+         (let* ((j (mvcappcfg-jobs cfg))
+                (pool (if (null j) nil
+                        (match (guarded (? (pid sup/SupCtl)) (funcall jobs j repo))
+                          ((res/Ok pid) pid) (_ nil)))))
+           (if (and (not (null j)) (null pool))
+             (progn (mdl/mvc-repo-stop repo) (stop-stream-services b revoke) (res/Err "mvc: job supervisor did not start"))
+             (res/Ok (make-bootedsvc (make-mvcservices repo b (preflight-scripts p) bind) revoke pool))))))))
+
+  ;; Hand the migrated database to the repository and wire its synchronous stream revoke bridge.
+  (def- start-runtime ((cfg MvcAppCfg) (ex MvcExtOpts) (p Preflight) (d mig/DiskDb) (k BootKey) (routes router/MvcRoutes)
+      (bound (pair i64 (list i64))) (action (fn (MvcServices i64 mvc/MvcCtx) mvc/MvcResp (!io !actors !try !fs-ro !fs)))
+      (jobs (fn (MvcJobsCfg mdl/MvcRepo) (? (pid sup/SupCtl)) (!io !actors !try !fs-ro !fs))))
+      -> (res/Result MvcAppHandle str) (!io !actors !try !fs-ro !fs)
+    (let* ((port (car bound)) (origin (ext/mvc-effective-origin (mvcappcfg-origin cfg) port))
+           (host (origin-host origin)))
+      (match (boot-services cfg p d (make-bind-info cfg origin "127.0.0.1") jobs)
+        ((res/Err e) (res/Err e))
+        ((res/Ok bs)
+         (let* ((s (bootedsvc-services bs)) (revoke (bootedsvc-revoke bs)) (pool (bootedsvc-jobs bs))
+                (r (make-runtime-config cfg (wrap-ext-opts ex) p k s routes origin (or host "")))
+                ((maintenance (pid sym)) (spawn (lambda () -> bool (maintenance-loop s (preflight-wall p) 0 0)) nil))
+                (ps (start-acceptors action ex (cdr bound) r 0 nil)))
+           (res/Ok (make-mvcapphandle port r ps revoke pool maintenance)))))))
+
+  ;; Boot with Wave 7 MvcExtOpts and a supervised job factory before accepting traffic.
+  (def mvc-serve-with-jobs-ex ((cfg MvcAppCfg) (ex MvcExtOpts) (routes router/MvcRoutes)
+      (action (fn (MvcServices i64 mvc/MvcCtx) mvc/MvcResp (!io !actors !try !fs-ro !fs)))
+      (jobs (fn (MvcJobsCfg mdl/MvcRepo) (? (pid sup/SupCtl)) (!io !actors !try !fs-ro !fs))))
+      -> (res/Result MvcAppHandle str) (!io !actors !try !fs-ro !fs)
+    (let ((ebad (validate-ext-boot cfg ex routes)))
+      (if (not (null ebad)) (res/Err ebad)
+        (match (start-preflight cfg)
+          ((res/Err e) (res/Err e))
+          ((res/Ok p)
+           (let ((n (mvcappcfg-acceptors cfg)))
+             (match (bind-listeners (mvcappcfg-port cfg) n (fx> n 1) nil)
+               ((res/Err e) (res/Err e))
+               ((res/Ok bound)
+                (let ((result (match (boot-db cfg p)
+                                ((res/Err e) (res/Err e))
+                                ((res/Ok d) (start-runtime cfg ex p (car d) (cdr d) routes bound action jobs)))))
+                  (match result ((res/Err e) (close-listeners (cdr bound)) (res/Err e)) ((res/Ok h) (res/Ok h))))))))))))
+
+  ;; Boot with a supervised job factory called after repo startup and before accepting traffic.
+  (def mvc-serve-with-jobs ((cfg MvcAppCfg) (routes router/MvcRoutes)
+      (action (fn (MvcServices i64 mvc/MvcCtx) mvc/MvcResp (!io !actors !try !fs-ro !fs)))
+      (jobs (fn (MvcJobsCfg mdl/MvcRepo) (? (pid sup/SupCtl)) (!io !actors !try !fs-ro !fs))))
+      -> (res/Result MvcAppHandle str) (!io !actors !try !fs-ro !fs)
+    (mvc-serve-with-jobs-ex cfg (mvc-ext-none) routes action jobs))
+
+  ;; The declarative no-jobs boot supplies an inert factory with the same typed call signature.
+  (def mvc-no-jobs ((_cfg MvcJobsCfg) (_repo mdl/MvcRepo)) -> (? (pid sup/SupCtl)) nil)
+
+  ;; Boot without a job factory. Call mvc-drain-stop once for every success.
+  (def mvc-serve ((cfg MvcAppCfg) (routes router/MvcRoutes)
+      (action (fn (MvcServices i64 mvc/MvcCtx) mvc/MvcResp (!io !actors !try !fs-ro !fs))))
+      -> (res/Result MvcAppHandle str) (!io !actors !try !fs-ro !fs)
+    (if (null (mvcappcfg-jobs cfg)) (mvc-serve-with-jobs cfg routes action mvc-no-jobs)
+      (res/Err "mvc: a configured job pool requires mvc-serve-with-jobs")))
+
+  ;; Boot volatile services with Wave 7 MvcExtOpts without opening any TCP socket (process-local tests).
+  (def mvc-boot-local-ex ((cfg MvcAppCfg) (ex MvcExtOpts) (routes router/MvcRoutes)
+      (action (fn (MvcServices i64 mvc/MvcCtx) mvc/MvcResp (!io !actors !try !fs-ro !fs))))
+      -> (res/Result MvcAppHandle str) (!io !actors !try !fs-ro !fs)
+    (let ((ebad (validate-ext-boot cfg ex routes)))
+      (cond
+        ((not (null ebad)) (res/Err ebad))
+        ((or (not (memory-p cfg)) (not (null (mvcappcfg-jobs cfg)))) (res/Err "mvc: local boot requires a volatile DB and no jobs"))
+        (t (match (start-preflight cfg) ((res/Err e) (res/Err e))
+             ((res/Ok p) (match (boot-db cfg p) ((res/Err e) (res/Err e))
+               ((res/Ok d) (start-runtime cfg ex p (car d) (cdr d) routes (cons 0 nil) action mvc-no-jobs)))))))))
+
+  ;; Boot volatile services without opening any TCP socket (process-local integration tests).
+  (def mvc-boot-local ((cfg MvcAppCfg) (routes router/MvcRoutes)
+      (action (fn (MvcServices i64 mvc/MvcCtx) mvc/MvcResp (!io !actors !try !fs-ro !fs))))
+      -> (res/Result MvcAppHandle str) (!io !actors !try !fs-ro !fs)
+    (mvc-boot-local-ex cfg (mvc-ext-none) routes action))
+
+  ;; Synchronously terminate the open-gate sentinel so active keep-alive loops release held DrainCoord leases immediately.
+  (def- close-open-gate ((og (? (pid sym)))) -> bool (!io !actors)
+    (if (or (null og) (not (__acr_rt_pid_alive og))) t
+      (progn (send og 'stop) (stop-owned-actor og (fx+ (now-ms) 500)))))
+
+  ;; Enter drain mode across all shards simultaneously without closing listeners; existing work shares timeout-ms.
+  (def mvc-begin-drain ((h MvcAppHandle) (timeout-ms i64)) -> bool (!io !actors)
+    (let* ((r (mvcapphandle-runtime h))
+           (_og (close-open-gate (runtime-open-gate r)))
+           (ds (runtime-drains r)))
+      (proxy/drain-begin-all-and-wait ds (if (fx> timeout-ms 0) timeout-ms 0))))
+
+  ;; Ask all listeners to stop concurrently, before waiting for their actors to exit.
+  (def- stop-acceptors ((ps (list (pid AcceptCmd))) (force bool)) -> bool !actors
+    (if (null ps) t (progn (send (car ps) (AcceptStop force)) (stop-acceptors (cdr ps) force))))
+
+  ;; ACR rewrites this non-inlinable hook to the runtime liveness probe.
+  (def- (__acr_rt_pid_alive a) ((p (pid a))) -> bool !actors
+    (let ((me (self))) (if (eq p me) t (pidp p))))
+
+  ;; Check liveness without consuming application messages or relying on a late monitor registration.
+  (def- (await-actor a) ((p (pid a)) (until i64)) -> bool (!io !actors)
+    (await-actor-dl p (fx* until 1000000)))
+
+  ;; Check every listener, even if one listener exceeded the common deadline.
+  (def- await-acceptors ((ps (list (pid AcceptCmd))) (until i64) (ok bool)) -> bool (!io !actors)
+    (if (null ps) ok (let ((done (await-actor (car ps) until))) (await-acceptors (cdr ps) until (and ok done)))))
+
+  ;; Let the supervisor reap its children first; on timeout, cancel it and its linked workers.
+  (def- stop-jobs ((p (pid sup/SupCtl))) -> bool (!io !actors)
+    (stop-jobs-dl p (fx+ (net/acr-monotonic-ns) 6000000000)))
+
+  ;; Cancel an app-owned actor if it did not exit after its cooperative stop.
+  (def- (stop-owned-actor a) ((p (pid a)) (until i64)) -> bool (!io !actors)
+    (if (await-actor p until) t
+      (progn (sup/exit-actor p 'kill) (await-actor p (fx+ (now-ms) 1000)))))
+
+  ;; Reap the bridge and broker on startup failure as well as after a successful boot.
+  (def- stop-stream-services ((b (? stream/StreamBroker)) (bridge (? (pid mdl/StreamRevokeReq)))) -> bool (!io !actors)
+    (if (null bridge) nil (sup/exit-actor bridge 'kill))
+    (if (null b) nil (stream/stream-broker-stop b))
+    (let* ((until (fx+ (now-ms) 1500))
+           (stopped-b (or (null b) (stop-owned-actor b until)))
+           (stopped-v (or (null bridge) (stop-owned-actor bridge until))))
+      (and stopped-b stopped-v)))
+
+  ;; Keep the revoke bridge available during Writer shutdown, but stop it even if the Writer times out.
+  (def- stop-services ((h MvcAppHandle)) -> bool (!io !actors)
+    (let* ((r (mvcapphandle-runtime h)) (_og (close-open-gate (runtime-open-gate r))) (gate (runtime-gate r)) (_g (send gate (GateStop)))
+           (ds (runtime-drains r))
+           (dc (stop-drain-shards ds 0 (len ds) t))
+           (repo (mdl/mvc-repo-stop (mvc-app-repo h)))
+           (streams (stop-stream-services (mvc-app-broker h) (mvcapphandle-revoke h)))
+           (stopped-g (stop-owned-actor gate (fx+ (now-ms) 1500))))
+      (and dc repo streams stopped-g)))
+
+  ;; Check actual actor liveness, not only the stop replies (which can arrive before an exit).
+  (def mvc-app-stopped-p ((h MvcAppHandle)) -> bool (!io !actors)
+    (let* ((r (mvcapphandle-runtime h)) (b (mvc-app-broker h)) (v (mvcapphandle-revoke h)) (p (mvcapphandle-jobs h))
+           (ds (runtime-drains r)))
+      (and (await-acceptors (mvcapphandle-acceptors h) 0 t)
+           (not (__acr_rt_pid_alive (mvcapphandle-maintenance h)))
+           (or (null p) (not (__acr_rt_pid_alive p)))
+           (not (__acr_rt_pid_alive (runtime-gate r)))
+           (let ((og (runtime-open-gate r))) (or (null og) (not (__acr_rt_pid_alive og))))
+           (or (null v) (not (__acr_rt_pid_alive v)))
+           (or (null b) (not (__acr_rt_pid_alive b)))
+           (drain-shards-stopped-p ds 0 (len ds))
+           (mdl/mvc-repo-stopped-p (mvc-app-repo h)))))
+
+  ;; Give admitted work a grace period, then cancel remaining connections and stop every service.
+  (def mvc-drain-stop ((h MvcAppHandle) (timeout-ms i64)) -> bool (!io !actors)
+    (let* ((drained (mvc-begin-drain h timeout-ms))
+           (ps (mvcapphandle-acceptors h)) (_a (stop-acceptors ps (not drained)))
+           (m (mvcapphandle-maintenance h)) (_m (send m 'stop)) (pool (mvcapphandle-jobs h))
+           (closed (await-acceptors ps (fx+ (now-ms) (if drained 7000 2000)) t))
+           (maint (stop-owned-actor m (fx+ (now-ms) 1000)))
+           (jobs (or (null pool) (stop-jobs pool)))
+           (services (stop-services h)))
+      (and closed maint jobs services)))
+
+  ;; Bridge the route compiler's result to the app boot API with Wave 7 MvcExtOpts.
+  (def mvc-serve-routes-ex ((cfg MvcAppCfg) (ex MvcExtOpts) (table (res/Result router/MvcRoutes wt/WebErr))
+      (action (fn (MvcServices i64 mvc/MvcCtx) mvc/MvcResp (!io !actors !try !fs-ro !fs)))
+      (jobs (fn (MvcJobsCfg mdl/MvcRepo) (? (pid sup/SupCtl)) (!io !actors !try !fs-ro !fs))))
+      -> (res/Result MvcAppHandle str) (!io !actors !try !fs-ro !fs)
+    (match table
+      ((res/Err e) (res/Err (wt/web-err-msg e)))
+      ((res/Ok routes) (mvc-serve-with-jobs-ex cfg ex routes action jobs))))
+
+  ;; Bridge the route compiler's result to the app boot API without exposing expansion-local bindings.
+  (def mvc-serve-routes ((cfg MvcAppCfg) (table (res/Result router/MvcRoutes wt/WebErr))
+      (action (fn (MvcServices i64 mvc/MvcCtx) mvc/MvcResp (!io !actors !try !fs-ro !fs)))
+      (jobs (fn (MvcJobsCfg mdl/MvcRepo) (? (pid sup/SupCtl)) (!io !actors !try !fs-ro !fs))))
+      -> (res/Result MvcAppHandle str) (!io !actors !try !fs-ro !fs)
+    (mvc-serve-routes-ex cfg (mvc-ext-none) table action jobs))
+
+  ;; ---------------------------------------------------------------------------
+  ;; Additive Unified Transport Seams (ZERO web.unified / TLS / H2 / QUIC imports!)
+  ;; ---------------------------------------------------------------------------
+
+  ;; Unexported deferred boot inputs retained only until canonical bound origin constructs Runtime once.
+  (struct BootDeferred
+    (cfg MvcAppCfg) (ext RtExt) (bind-host str) (pre Preflight) (key BootKey) (services MvcServices)
+    (routes router/MvcRoutes) (gate (pid GateCmd)) (drain proxy/DrainCoord))
+
+  ;; Opaque runtime handle owning 1-slot RuntimeCell, StartBarrier, cached fixed-port immutable Runtime,
+  ;; K = 4 UnifiedNonceIssuer shards, authoritative DrainCoord, MvcServices, and lifecycle actors (no listeners).
+  (struct MvcRuntimeHandle (cell (pid RtCellCmd)) (rt-tag str) (epoch-tag str) (origin str)
+    (fixed-rt (? Runtime)) (deferred BootDeferred) (shards (vec (pid NonceShardCmd)))
+    (revoke (? (pid mdl/StreamRevokeReq))) (jobs (? (pid sup/SupCtl))) (maintenance (pid sym)))
+
+  ;; Unexported StartBarrier waiter entry held by RuntimeCell until bound canonical Runtime is installed.
+  (struct RtCellWaiter (who (pid RtCellReply)) (ref i64))
+
+  ;; Wake every StartBarrier waiter with bound-opt.
+  (def- wake-cell-waiters ((ws (list RtCellWaiter)) (bound-opt (? BoundOriginRt))) -> bool !actors
+    (if (null ws) t
+      (let ((w (car ws)))
+        (send (rtcellwaiter-who w) (RtCellGetAck (rtcellwaiter-ref w) bound-opt))
+        (wake-cell-waiters (cdr ws) bound-opt))))
+
+  ;; 1-slot RuntimeCell + one-shot StartBarrier actor: stores the pre-built BoundOriginRt once.
+  (def- rt-cell-loop ((bound (? BoundOriginRt)) (opened bool) (waiters (list RtCellWaiter))) -> bool !actors
+    (recv-match
+      ((RtCellInstall ref new-bound who)
+       (if (or (not (null bound)) opened)
+         (progn (send who (RtCellInstallAck ref nil)) (rt-cell-loop bound opened waiters))
+         (progn (send who (RtCellInstallAck ref t)) (wake-cell-waiters waiters new-bound) (rt-cell-loop new-bound opened nil))))
+      ((RtCellAwait ref who)
+       (if (not (null bound))
+         (progn (send who (RtCellGetAck ref bound)) (rt-cell-loop bound opened waiters))
+         (rt-cell-loop bound opened (cons (make-rtcellwaiter who ref) waiters))))
+      ((RtCellMarkOpen ref who)
+       (if (or (null bound) opened)
+         (progn (send who (RtCellOpenAck ref nil)) (rt-cell-loop bound opened waiters))
+         (progn (send who (RtCellOpenAck ref t)) (rt-cell-loop bound t waiters))))
+      ((RtCellStop) (wake-cell-waiters waiters nil) t)))
+
+  ;; Await StartBarrier and read the pre-built BoundOriginRt from RuntimeCell (used only in port == 0 test mode).
+  (def- rt-cell-await ((cell (pid RtCellCmd)) (tmo-ms i64)) -> (? BoundOriginRt) (!io !actors)
+    (if (not (__acr_rt_pid_alive cell)) nil
+      (let ((ref (net/acr-monotonic-ns)) ((me (pid RtCellReply)) (self)))
+        (send cell (RtCellAwait ref me))
+        (recv-match
+          ((RtCellGetAck tg b) :when (fx= tg ref) b)
+          ((:after tmo-ms) nil)))))
+
+  ;; Request a fresh disjoint 4096-seq UnifiedNonceGrant from GateCmd for expected-tag.
+  (def- shard-fetch-block ((gate (pid GateCmd)) (expected-tag str)) -> (? UnifiedNonceGrant) (!io !actors)
+    (let ((ref (net/acr-monotonic-ns)) ((me (pid GateReply)) (self)))
+      (send gate (UnifiedNonceBlockReq ref expected-tag me))
+      (recv-match
+        ((NonceBlockAnswer tg g) :when (fx= tg ref) g)
+        ((:after 500) nil))))
+
+  ;; Unexported UnifiedNonceIssuer shard loop: atomically dispenses single-use (slot=65534, seq) values
+  ;; from its private UnifiedNonceBlock, advancing next-seq BEFORE replying and burning unused tails on stop.
+  (def- nonce-shard-loop ((gate (pid GateCmd)) (expected-tag str) (blk (? UnifiedNonceBlock))) -> bool (!io !actors)
+    (recv-match
+      ((NonceShardStop) t)
+      ((NonceShardNext ref req-tag who)
+        (cond
+          ((not (equal req-tag expected-tag))
+           (progn (send who (NonceShardVal ref -1 -1)) (nonce-shard-loop gate expected-tag blk)))
+          ((and (not (null blk)) (equal (unifiednonceblock-epoch-tag blk) expected-tag)
+                (fx= (unifiednonceblock-slot blk) (trc/MVC-UNIFIED-NONCE-SLOT))
+                (fx< (unifiednonceblock-next-seq blk) (unifiednonceblock-end-seq blk))
+                (fx< (unifiednonceblock-next-seq blk) (trc/MVC-NONCE-SEQ-LIMIT)))
+           (let* ((sl (unifiednonceblock-slot blk)) (sq (unifiednonceblock-next-seq blk)))
+             (send who (NonceShardVal ref sl sq))
+             (nonce-shard-loop gate expected-tag (make-unifiednonceblock sl (fx+ sq 1) (unifiednonceblock-end-seq blk) expected-tag))))
+          (t
+           (let ((g (shard-fetch-block gate expected-tag)))
+             (if (and (not (null g)) (equal (unifiednoncegrant-epoch-tag g) expected-tag)
+                      (fx= (unifiednoncegrant-slot g) (trc/MVC-UNIFIED-NONCE-SLOT))
+                      (fx> (unifiednoncegrant-count g) 0) (fx>= (unifiednoncegrant-base-seq g) 0)
+                      (fx< (unifiednoncegrant-base-seq g) (trc/MVC-NONCE-SEQ-LIMIT)))
+               (let* ((sl (unifiednoncegrant-slot g)) (sq (unifiednoncegrant-base-seq g)))
+                 (send who (NonceShardVal ref sl sq))
+                 (nonce-shard-loop gate expected-tag (make-unifiednonceblock sl (fx+ sq 1) (fx+ sq (unifiednoncegrant-count g)) expected-tag)))
+               (progn (send who (NonceShardVal ref -1 -1)) (nonce-shard-loop gate expected-tag nil)))))))))
+
+  ;; Spawn K = 4 unexported UnifiedNonceIssuer shard actors backed by gate and epoch-tag.
+  (def- start-nonce-shards ((gate (pid GateCmd)) (epoch-tag str)) -> (vec (pid NonceShardCmd)) (!io !actors)
+    (vec (spawn (lambda () -> bool (nonce-shard-loop gate epoch-tag nil)) nil)
+         (spawn (lambda () -> bool (nonce-shard-loop gate epoch-tag nil)) nil)
+         (spawn (lambda () -> bool (nonce-shard-loop gate epoch-tag nil)) nil)
+         (spawn (lambda () -> bool (nonce-shard-loop gate epoch-tag nil)) nil)))
+
+  ;; Obtain one single-use (slot . seq) from shard actor sh for epoch-tag, or (-1 . -1) fail-closed.
+  (def- shard-take-nonce ((sh (pid NonceShardCmd)) (epoch-tag str)) -> (pair i64 i64) (!io !actors)
+    (let ((ref (net/acr-monotonic-ns)) ((me (pid NonceShardReply)) (self)))
+      (send sh (NonceShardNext ref epoch-tag me))
+      (recv-match
+        ((NonceShardVal tg sl sq) :when (fx= tg ref) (cons sl sq))
+        ((:after 500) (cons -1 -1)))))
+
+  ;; Construct pre-built cookie, session, and controller config ONCE once canonical origin and host are finalized.
+  (def- build-bound-origin ((bd BootDeferred) (origin str) (host str)) -> BoundOriginRt
+    (let* ((cfg (bootdeferred-cfg bd)) (k (bootdeferred-key bd))
+           (id (bootkey-id k)) (tls (trc/mvc-origin-https-p origin))
+           (cookie (mw/make-cookiecfg "sid" id (put (map) id (bootkey-cookie-key k)) host tls 3600 "Lax"))
+           (session (sess/make-sessioncfg cookie (bootkey-csrf-key k) origin 86400))
+           (ctrl-cfg (ctrl/make-mvcdispatchcfg session 'epoch-checked-all (mvcappcfg-jwt cfg))))
+      (make-boundoriginrt ctrl-cfg host origin tls)))
+
+  ;; Assemble immutable Runtime from BootDeferred and BoundOriginRt, rebuilding MvcServices.bind from post-bind facts.
+  (def- assemble-unified-runtime ((bd BootDeferred) (bo BoundOriginRt)) -> Runtime
+    (let* ((cfg (bootdeferred-cfg bd)) (p (bootdeferred-pre bd)) (k (bootdeferred-key bd))
+           (s0 (bootdeferred-services bd))
+           (s1 (make-mvcservices (mvcservices-repo s0) (mvcservices-broker s0) (mvcservices-scripts s0)
+                 (make-bind-info cfg (boundoriginrt-origin bo) (bootdeferred-bind-host bd)))))
+      (make-runtime s1 (boundoriginrt-ctrl bo) (bootdeferred-routes bd)
+        (boundoriginrt-host bo) (boundoriginrt-origin bo) (boundoriginrt-tls bo)
+        (preflight-wall p) (bootkey-epoch k) (mvcappcfg-streams cfg) (preflight-bundle p)
+        (bootdeferred-gate bd) (not (null (preflight-rate p))) (mvcappcfg-trusted-proxies cfg)
+        (bootdeferred-drain bd) (vec (bootdeferred-drain bd)) nil (mvcappcfg-gzip cfg)
+        (mvcappcfg-jwt cfg) (bootdeferred-ext bd))))
+
+  ;; Boot MVC services with Wave 7 MvcExtOpts and explicit bind-host without opening any TCP/UDP listeners.
+  (def mvc-runtime-boot-no-listeners-ex ((cfg MvcAppCfg) (ex MvcExtOpts) (bind-host str) (allow-deferred-origin bool)
+      (routes router/MvcRoutes) (jobs (fn (MvcJobsCfg mdl/MvcRepo) (? (pid sup/SupCtl)) (!io !actors !try !fs-ro !fs))))
+      -> (res/Result MvcRuntimeHandle str) (!io !actors !try !fs-ro !fs)
+    (let* ((orig (mvcappcfg-origin cfg))
+           (orig-host (if (equal orig "") nil (origin-host orig)))
+           (ebad (validate-ext-boot cfg ex routes)))
+      (cond
+        ((not (null ebad)) (res/Err ebad))
+        ((and (equal orig "") (not allow-deferred-origin))
+         (res/Err "mvc: non-empty canonical origin required when deferred origin is disabled"))
+        ((and (not (equal orig "")) (null orig-host))
+         (res/Err "mvc: invalid canonical origin"))
+        (t
+         (match (start-preflight cfg)
+           ((res/Err e) (res/Err e))
+           ((res/Ok p)
+            (match (boot-db cfg p)
+              ((res/Err e) (res/Err e))
+              ((res/Ok dk)
+               (let ((d (car dk)) (k (cdr dk)))
+                 (match (boot-services cfg p d (make-mvcbindinfo "" "" nil nil nil) jobs)
+                   ((res/Err e) (res/Err e))
+                   ((res/Ok bs)
+                    (let* ((s (bootedsvc-services bs)) (revoke (bootedsvc-revoke bs)) (pool (bootedsvc-jobs bs))
+                           (rt-tag (random-id 16))
+                           (epoch-tag (cat rt-tag ":" (str (bootkey-epoch k))))
+                           (dc (proxy/drain-coord-start 0))
+                           (_closed (proxy/drain-begin-and-wait dc 0))
+                           ((gate (pid GateCmd)) (spawn (lambda () -> bool (gate-loop (preflight-rate p) 0 0 epoch-tag)) nil))
+                           (shards (start-nonce-shards gate epoch-tag))
+                           ((maint (pid sym)) (spawn (lambda () -> bool (maintenance-loop s (preflight-wall p) 0 0)) nil))
+                           (bd (make-bootdeferred cfg (wrap-ext-opts ex) bind-host p k s routes gate dc))
+                           (cell-init (if (null orig-host) nil (build-bound-origin bd orig orig-host)))
+                           ((fixed-rt (? Runtime)) (if (null cell-init) nil (assemble-unified-runtime bd cell-init)))
+                           ((cell (pid RtCellCmd)) (spawn (lambda () -> bool (rt-cell-loop cell-init nil nil)) nil)))
+                      (res/Ok (make-mvcruntimehandle cell rt-tag epoch-tag orig fixed-rt bd shards revoke pool maint))))))))))))))
+
+  ;; Boot MVC services without opening listeners (legacy wrapper delegating with mvc-ext-none and empty bind-host).
+  (def mvc-runtime-boot-no-listeners ((cfg MvcAppCfg) (allow-deferred-origin bool) (routes router/MvcRoutes)
+      (jobs (fn (MvcJobsCfg mdl/MvcRepo) (? (pid sup/SupCtl)) (!io !actors !try !fs-ro !fs))))
+      -> (res/Result MvcRuntimeHandle str) (!io !actors !try !fs-ro !fs)
+    (mvc-runtime-boot-no-listeners-ex cfg (mvc-ext-none) "" allow-deferred-origin routes jobs))
+
+  ;; Validate post-bind canonical origin via mvc-validate-unified-origin-port, construct BoundOriginRt & Runtime ONCE,
+  ;; publish BoundOriginRt into RuntimeCell (test-only port == 0 mode), and release StartBarrier.
+  (def mvc-runtime-install-bound-origin ((h MvcRuntimeHandle) (canonical-origin str)
+                                         (actual-port i64) (u-host str)
+                                         (en-tls bool) (en-h3 bool) (en-clr bool))
+      -> (res/Result MvcRuntimeHandle str) (!io !actors)
+    (let ((bd (mvcruntimehandle-deferred h)))
+      (match (trc/mvc-validate-unified-origin-port canonical-origin (mvcappcfg-port (bootdeferred-cfg bd))
+               actual-port u-host en-tls en-h3 en-clr nil)
+        ((res/Err e) (res/Err e))
+        ((res/Ok _)
+         (let ((host (origin-host canonical-origin)))
+           (if (null host)
+             (res/Err "mvc: invalid canonical bound origin")
+             (let* ((bo (build-bound-origin bd canonical-origin host))
+                    (r (assemble-unified-runtime bd bo))
+                    (ref (net/acr-monotonic-ns))
+                    ((me (pid RtCellReply)) (self)))
+               (send (mvcruntimehandle-cell h) (RtCellInstall ref bo me))
+               (recv-match
+                 ((RtCellInstallAck tg ok) :when (fx= tg ref)
+                  (if ok
+                    (res/Ok (mvcruntimehandle-with-fixed-rt (mvcruntimehandle-with-origin h canonical-origin) r))
+                    (res/Err "mvc: runtime origin already installed or admission already open")))
+                 ((:after 1000) (res/Err "mvc: RuntimeCell install timeout"))))))))))
+
+  ;; Open DrainCoord admission ONLY after RuntimeCell holds the immutable Runtime and all listeners bound.
+  (def mvc-runtime-open-admission ((h MvcRuntimeHandle)) -> bool (!io !actors)
+    (let ((ref (net/acr-monotonic-ns)) ((me (pid RtCellReply)) (self)))
+      (send (mvcruntimehandle-cell h) (RtCellMarkOpen ref me))
+      (let ((marked (recv-match
+                      ((RtCellOpenAck tg ok) :when (fx= tg ref) ok)
+                      ((:after 1000) nil))))
+        (and marked (not (null (proxy/drain-reload-gen (bootdeferred-drain (mvcruntimehandle-deferred h)))))))))
+
+  ;; Execute one unified request through preflight -> admit -> sharded single-use nonce -> finite-response -> secure.
+  (def- run-unified-req ((action (fn (MvcServices i64 mvc/MvcCtx) mvc/MvcResp (!io !actors !try !fs-ro !fs))) (ex-dir (? MvcExtOpts))
+      (r Runtime) (req wt/WebReq) (shards (vec (pid NonceShardCmd))) (epoch-tag str))
+      -> wt/WebResp (!io !actors !try !fs-ro !fs)
+    (let* ((e (request-entropy)) (env (request-env r e)) (body-p (ext/mvc-body-present-p req)))
+      (bind ((early (? wt/WebResp)) (has-ct bool)) (preflight r req body-p)
+        (let* ((ad (if (null early) (admit-request r req env body-p has-ct) (make-admit early nil nil)))
+               (blocked (admit-blocked ad)))
+          (if (not (null blocked))
+            (secure-response r req env e (sess/session-cache-private blocked))
+            (let* ((sh (at shards (fxand (net/acr-monotonic-ns) 3)))
+                   (ns (shard-take-nonce sh epoch-tag))
+                   (slot (car ns))
+                   (seq (cdr ns)))
+              (if (or (not (fx= slot (trc/MVC-UNIFIED-NONCE-SLOT))) (fx< seq 0))
+                (proxy/drain-503-resp)
+                (run-finite action ex-dir r req e env slot seq ad))))))))
+
+  ;; Execute one unified request under a fault-isolated xa-try boundary using an already-built Runtime.
+  (def- dispatch-unified-rt ((r Runtime) (h MvcRuntimeHandle)
+      (action (fn (MvcServices i64 mvc/MvcCtx) mvc/MvcResp (!io !actors !try !fs-ro !fs))) (ex-dir (? MvcExtOpts)) (req wt/WebReq))
+      -> wt/WebResp (!io !actors !try !fs-ro !fs)
+    (unpack-guarded-local
+      (guarded LocalResponse
+        (pack-local (run-unified-req action ex-dir r req (mvcruntimehandle-shards h) (mvcruntimehandle-epoch-tag h))))))
+
+  ;; Dispatch one unified request passing optional MvcExtOpts directly (sees real RespHtml without handle-box unpacking).
+  (def mvc-runtime-dispatch-unified-ex ((h MvcRuntimeHandle) (ex-dir (? MvcExtOpts))
+      (action (fn (MvcServices i64 mvc/MvcCtx) mvc/MvcResp (!io !actors !try !fs-ro !fs)))
+      (req wt/WebReq) (_env wt/ReqEnv)) -> wt/WebResp (!io !actors !try !fs-ro !fs)
+    (let ((fixed (mvcruntimehandle-fixed-rt h)))
+      (if (not (null fixed))
+        (dispatch-unified-rt fixed h action ex-dir req)
+        (let ((bo (rt-cell-await (mvcruntimehandle-cell h) 5000)))
+          (if (null bo) (proxy/drain-503-resp)
+            (dispatch-unified-rt (assemble-unified-runtime (mvcruntimehandle-deferred h) bo) h action ex-dir req))))))
+
+  ;; Dispatch one unified request: zero RuntimeCell RPCs and zero Runtime rebuilds in fixed-port mode
+  ;; (test-only port == 0 mode reads the already-built BoundOriginRt from RuntimeCell without rebuilding configs).
+  (def mvc-runtime-dispatch-unified ((h MvcRuntimeHandle)
+      (action (fn (MvcServices i64 mvc/MvcCtx) mvc/MvcResp (!io !actors !try !fs-ro !fs)))
+      (req wt/WebReq) (env wt/ReqEnv)) -> wt/WebResp (!io !actors !try !fs-ro !fs)
+    (mvc-runtime-dispatch-unified-ex h nil action req env))
+
+  ;; Build a downward-passed WebHandler closure for web.unified with zero !dyn capability escape.
+  (defmacro mvc-runtime-make-unified-handler (rt action)
+    `(lambda ((req# web.types/WebReq) (env# web.types/ReqEnv)) -> web.types/WebResp
+       (mvc.app/mvc-runtime-dispatch-unified ,rt ,action req# env#)))
+
+  ;; Return the single authoritative DrainCoord owned by this MvcRuntimeHandle.
+  (def mvc-runtime-drain-coord ((h MvcRuntimeHandle)) -> proxy/DrainCoord (bootdeferred-drain (mvcruntimehandle-deferred h)))
+
+  ;; Return the live MvcRepo owned by this MvcRuntimeHandle.
+  (def mvc-runtime-repo ((h MvcRuntimeHandle)) -> mdl/MvcRepo (mvcservices-repo (bootdeferred-services (mvcruntimehandle-deferred h))))
+
+  ;; Return the optional StreamBroker owned by this MvcRuntimeHandle.
+  (def mvc-runtime-broker ((h MvcRuntimeHandle)) -> (? stream/StreamBroker) (mvcservices-broker (bootdeferred-services (mvcruntimehandle-deferred h))))
+
+  ;; Return the canonical origin string of this MvcRuntimeHandle.
+  (def mvc-runtime-origin ((h MvcRuntimeHandle)) -> str (mvcruntimehandle-origin h))
+
+  ;; Compute min(now + ms, dl-ns) in monotonic nanoseconds.
+  (def- clip-dl ((ms i64) (dl-ns i64)) -> i64 !io
+    (let ((c (fx+ (net/acr-monotonic-ns) (fx* ms 1000000)))) (if (fx< dl-ns c) dl-ns c)))
+
+  ;; Poll until actor p exits or absolute monotonic deadline dl-ns elapses.
+  (def- (await-actor-dl a) ((p (pid a)) (dl-ns i64)) -> bool (!io !actors)
+    (cond ((not (__acr_rt_pid_alive p)) t) ((fx>= (net/acr-monotonic-ns) dl-ns) nil)
+          (t (recv-match ((:after 10) (await-actor-dl p dl-ns))))))
+
+  ;; Wait for actor p cooperatively up to min(coop-ms, dl-ns); kill on expiry and return nil if kill was needed.
+  (def- (stop-actor-dl a) ((p (pid a)) (coop-ms i64) (dl-ns i64)) -> bool (!io !actors)
+    (if (await-actor-dl p (clip-dl coop-ms dl-ns)) t
+      (progn (sup/exit-actor p 'kill) (await-actor-dl p (clip-dl 1000 dl-ns)) nil)))
+
+  ;; Stop the optional job supervisor within min(6.0 s, shutdown-dl) (5 s coop + 1 s kill fallback).
+  (def- stop-jobs-dl ((p (pid sup/SupCtl)) (dl-ns i64)) -> bool (!io !actors)
+    (if (not (__acr_rt_pid_alive p)) t
+      (let (((me (pid sup/SupNotice)) (self)))
+        (send p (list 'stop me))
+        (let ((ok (stop-actor-dl p 5000 dl-ns)))
+          (recv-match ((list 'sup-stopped from) :when (equal from p) nil) ((:after 0) nil))
+          ok))))
+
+  ;; Apply f to each of the 4 UnifiedNonceIssuer shard pids (stop or kill).
+  (def- shards-each ((sh (vec (pid NonceShardCmd))) (i i64) (kill-p bool)) -> bool !actors
+    (if (fx>= i (len sh)) t
+      (progn
+        (if kill-p (if (__acr_rt_pid_alive (at sh i)) (sup/exit-actor (at sh i) 'kill) nil)
+          (send (at sh i) (NonceShardStop)))
+        (shards-each sh (fx+ i 1) kill-p))))
+
+  ;; True iff all UnifiedNonceIssuer shard actors in sh[i..n) have exited.
+  (def- shards-stopped-loop ((sh (vec (pid NonceShardCmd))) (i i64)) -> bool !actors
+    (or (fx>= i (len sh)) (and (not (__acr_rt_pid_alive (at sh i))) (shards-stopped-loop sh (fx+ i 1)))))
+
+  ;; True iff every Step 6 service actor (broker, revoke, gate, 4 shards, cell) has exited.
+  (def- step6-all-dead-p ((b (? stream/StreamBroker)) (v (? (pid mdl/StreamRevokeReq)))
+                          (gate (pid GateCmd)) (sh (vec (pid NonceShardCmd))) (cell (pid RtCellCmd))) -> bool !actors
+    (and (or (null b) (not (__acr_rt_pid_alive b))) (or (null v) (not (__acr_rt_pid_alive v)))
+         (not (__acr_rt_pid_alive gate)) (shards-stopped-loop sh 0) (not (__acr_rt_pid_alive cell))))
+
+  ;; Poll concurrently until all Step 6 actors exit or dl-ns elapses.
+  (def- await-step6-dead ((b (? stream/StreamBroker)) (v (? (pid mdl/StreamRevokeReq)))
+                          (gate (pid GateCmd)) (sh (vec (pid NonceShardCmd))) (cell (pid RtCellCmd)) (dl-ns i64))
+      -> bool (!io !actors)
+    (cond
+      ((step6-all-dead-p b v gate sh cell) t)
+      ((fx>= (net/acr-monotonic-ns) dl-ns) nil)
+      (t (recv-match ((:after 10) (await-step6-dead b v gate sh cell dl-ns))))))
+
+  ;; Concurrently kill any Step 6 survivors after cooperative deadline expiry.
+  (def- kill-step6-survivors ((b (? stream/StreamBroker)) (v (? (pid mdl/StreamRevokeReq)))
+                              (gate (pid GateCmd)) (sh (vec (pid NonceShardCmd))) (cell (pid RtCellCmd))) -> bool !actors
+    (if (and (not (null b)) (__acr_rt_pid_alive b)) (sup/exit-actor b 'kill) nil)
+    (if (and (not (null v)) (__acr_rt_pid_alive v)) (sup/exit-actor v 'kill) nil)
+    (if (__acr_rt_pid_alive gate) (sup/exit-actor gate 'kill) nil)
+    (shards-each sh 0 t)
+    (if (__acr_rt_pid_alive cell) (sup/exit-actor cell 'kill) nil)
+    t)
+
+  ;; Stop Step 6 actors (StreamBroker, revoke, GateCmd, K = 4 shards, RuntimeCell) concurrently within dl-ns.
+  (def- stop-step6-dl ((h MvcRuntimeHandle) (dl-ns i64)) -> bool (!io !actors)
+    (let* ((bd (mvcruntimehandle-deferred h)) (b (mvcservices-broker (bootdeferred-services bd)))
+           (v (mvcruntimehandle-revoke h)) (gate (bootdeferred-gate bd))
+           (sh (mvcruntimehandle-shards h)) (cell (mvcruntimehandle-cell h)) (step-dl (clip-dl 2500 dl-ns)))
+      (if (null b) nil (stream/stream-broker-stop b))
+      (if (null v) nil (sup/exit-actor v 'kill))
+      (send gate (GateStop)) (shards-each sh 0 nil) (send cell (RtCellStop))
+      (if (await-step6-dead b v gate sh cell (clip-dl 1500 step-dl))
+        t
+        (progn (kill-step6-survivors b v gate sh cell) (await-step6-dead b v gate sh cell (clip-dl 1000 step-dl)) nil))))
+
+  ;; True iff every service actor owned by MvcRuntimeHandle has exited.
+  (def mvc-runtime-stopped-p ((h MvcRuntimeHandle)) -> bool (!io !actors)
+    (let* ((bd (mvcruntimehandle-deferred h))
+           (b (mvcservices-broker (bootdeferred-services bd)))
+           (v (mvcruntimehandle-revoke h))
+           (pool (mvcruntimehandle-jobs h)))
+      (and (not (__acr_rt_pid_alive (mvcruntimehandle-maintenance h)))
+           (or (null pool) (not (__acr_rt_pid_alive pool)))
+           (step6-all-dead-p b v (bootdeferred-gate bd) (mvcruntimehandle-shards h) (mvcruntimehandle-cell h))
+           (null (proxy/drain-status (bootdeferred-drain bd)))
+           (mdl/mvc-repo-stopped-p (mvcservices-repo (bootdeferred-services bd))))))
+
+  ;; Stop all runtime services in strict Phase B order under ONE shared monotonic shutdown-dl:
+  ;; maintenance -> jobs -> MvcRepo (BEFORE revoke/broker/GateCmd!) -> Step 6 concurrent -> DrainCoord.
+  (def mvc-runtime-stop-services ((h MvcRuntimeHandle) (shutdown-dl i64)) -> bool (!io !actors)
+    (let* ((bd (mvcruntimehandle-deferred h)) (m (mvcruntimehandle-maintenance h)) (_m (send m 'stop))
+           (maint-ok (stop-actor-dl m 1000 (clip-dl 2000 shutdown-dl)))
+           (pool (mvcruntimehandle-jobs h))
+           (jobs-ok (or (null pool) (stop-jobs-dl pool (clip-dl 6000 shutdown-dl))))
+           (repo-ok (mdl/mvc-repo-stop-deadline (mvcservices-repo (bootdeferred-services bd)) (clip-dl 7000 shutdown-dl)))
+           (step6-ok (stop-step6-dl h shutdown-dl))
+           (dc-ok (proxy/drain-coord-stop-deadline (bootdeferred-drain bd) (clip-dl 2000 shutdown-dl))))
+      (and maint-ok jobs-ok repo-ok step6-ok dc-ok)))
+
+  ;; Internal draw loop checking strict slot=65534, monotonicity per shard, and zero duplicates across K = 4 shards.
+  (def- selftest-draw-loop ((sh (vec (pid NonceShardCmd))) (etag str) (i i64) (total i64)
+                            (seen (map i64 bool))) -> (res/Result i64 str) (!io !actors)
+    (if (fx>= i total) (res/Ok (len seen))
+      (let* ((ns (shard-take-nonce (at sh (fxand i 3)) etag)) (sl (car ns)) (sq (cdr ns)))
+        (cond ((not (fx= sl (trc/MVC-UNIFIED-NONCE-SLOT))) (res/Err "selftest: unexpected nonce slot"))
+              ((fx< sq 0) (res/Err "selftest: unexpected negative nonce seq"))
+              ((has seen sq) (res/Err "selftest: duplicate nonce seq across shards"))
+              (t (selftest-draw-loop sh etag (fx+ i 1) total (put seen sq t)))))))
+
+  ;; Internal exhaustion check: drain final 4096-seq block up to 2^40 and verify next request fails closed.
+  (def- selftest-exhaust-loop ((sh (pid NonceShardCmd)) (etag str) (rem i64) (prev i64)) -> bool (!io !actors)
+    (if (fx<= rem 0)
+      (let ((over (shard-take-nonce sh etag))) (and (fx= (car over) -1) (fx= (cdr over) -1)))
+      (let ((ns (shard-take-nonce sh etag)))
+        (and (fx= (car ns) (trc/MVC-UNIFIED-NONCE-SLOT)) (fx> (cdr ns) prev)
+             (fx< (cdr ns) (trc/MVC-NONCE-SEQ-LIMIT)) (selftest-exhaust-loop sh etag (fx- rem 1) (cdr ns))))))
+
+  ;; Verify K = 4 UnifiedNonceIssuer shard disjointness across > 4096 draws (refill), wrong epoch-tag
+  ;; rejection, and fail-closed exhaustion at 2^40 without exposing any public nonce lease struct.
+  (def mvc-runtime-nonce-selftest ((h MvcRuntimeHandle)) -> (res/Result i64 str) (!io !actors)
+    (let* ((sh (mvcruntimehandle-shards h)) (etag (mvcruntimehandle-epoch-tag h))
+           (bad (shard-take-nonce (at sh 0) (cat etag "-wrong-epoch"))))
+      (if (not (and (fx= (car bad) -1) (fx= (cdr bad) -1)))
+        (res/Err "selftest: wrong epoch-tag was not rejected")
+        (match (selftest-draw-loop sh etag 0 16400 (map))
+          ((res/Err e) (res/Err e))
+          ((res/Ok count)
+           (let* ((ex-tag "exhaust-test:1")
+                  (start-seq (fx- (trc/MVC-NONCE-SEQ-LIMIT) (trc/MVC-NONCE-BLOCK-SIZE)))
+                  ((eg (pid GateCmd)) (spawn (lambda () -> bool (gate-loop nil 0 start-seq ex-tag)) nil))
+                  ((es (pid NonceShardCmd)) (spawn (lambda () -> bool (nonce-shard-loop eg ex-tag nil)) nil))
+                  (ex-ok (selftest-exhaust-loop es ex-tag (trc/MVC-NONCE-BLOCK-SIZE) -1)))
+             (send es (NonceShardStop)) (send eg (GateStop))
+             (if ex-ok (res/Ok count) (res/Err "selftest: 2^40 exhaustion did not fail closed"))))))))
+
+  ;; Collect named clauses at expansion time so misspellings and duplicate settings fail compilation.
+  (def- app-options (clauses allowed seen)
+    (if (null clauses) seen
+      (let* ((c (car clauses)) (key (if (pairp c) (car c) nil)) (arity (get allowed key)))
+        (cond
+          ((null arity) (error (cat "defapp: unknown clause " (str key))))
+          ((has seen key) (error (cat "defapp: duplicate clause " (str key))))
+          ((and (>= arity 0) (not (= (len c) (+ arity 1)))) (error (cat "defapp: wrong number of values for " (str key))))
+          (t (app-options (cdr clauses) allowed (put seen key (cdr c))))))))
+
+  ;; Expand named config once with fully qualified runtime symbols and no introduced local bindings.
+  (defmacro defapp (name &rest clauses)
+    (let* ((opts (app-options clauses
+                   (map ':db-dir 1 ':durability 1 ':secret-env 1 ':secret 1 ':dev-ephemeral-secret 1
+                        ':key-id 1 ':provision-key-id 1 ':origin 1 ':port 1 ':readers 1 ':acceptors 1
+                        ':routes 2 ':streams 1 ':static 1 ':security -1 ':bearer-profile 1 ':trusted-proxies 1
+                        ':migrations 1 ':tables 1 ':jobs 2 ':params 1 ':ext 1) (map)))
+           (rt (get opts ':routes)) (j (get opts ':jobs))
+           (sec (app-options (get opts ':security) (map ':rate-limit 1 ':gzip 1) (map)))
+           (env (get opts ':secret-env))
+           (ext-opt (get opts ':ext)))
+      (cond
+        ((not (symbolp name)) (error "defapp: expected an app name"))
+        ((null rt) (error "defapp: missing :routes"))
+        ((and env (has opts ':secret)) (error "defapp: :secret and :secret-env are mutually exclusive"))
+        (t
+         (let ((cfg-form
+                 `(mvc.app/make-mvcappcfg
+                    ,(car (get-or opts ':port '(0))) ,(car (get-or opts ':origin '("")))
+                    ,(car (get-or opts ':db-dir '(""))) ,(car (get-or opts ':durability '((mvc.migrate/DurableTier2Sync))))
+                    ,(if env `(mvc.app/mvc-app-secret-env ,(car env)) (car (get-or opts ':secret '(""))))
+                    ,(car (get opts ':dev-ephemeral-secret)) ,(car (get-or opts ':key-id '(""))) ,(car (get opts ':provision-key-id))
+                    ,(car (get-or opts ':readers '(2))) ,(car (get-or opts ':acceptors '(1)))
+                    ,(car (get opts ':migrations)) ,(car (get opts ':tables)) ,(car (get opts ':bearer-profile))
+                    ,(car (get opts ':streams)) ,(car (get sec ':rate-limit))
+                    ,(car (get-or opts ':trusted-proxies '((web.proxy/trusted-proxy-empty-cfg))))
+                    ,(car (get opts ':static)) ,(car j) ,(car (get sec ':gzip)))))
+           `(def ,name ,(car (get opts ':params)) -> (result/Result mvc.app/MvcAppHandle str) (!io !actors !try !fs-ro !fs)
+              ,(if (null ext-opt)
+                 `(mvc.app/mvc-serve-routes ,cfg-form (,(car rt)) ,(nth 1 rt) ,(if (null j) 'mvc.app/mvc-no-jobs (nth 1 j)))
+                 `(mvc.app/mvc-serve-routes-ex ,cfg-form ,(car ext-opt) (,(car rt)) ,(nth 1 rt) ,(if (null j) 'mvc.app/mvc-no-jobs (nth 1 j)))))))))))

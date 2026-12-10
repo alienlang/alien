@@ -1,0 +1,24 @@
+;; regress: modes=o1,o2,gc64k,eval,noa64
+;; A top-level 1-field struct referencing an imported type (via plain or :only import) must not be misparsed
+;; as an untyped 2-field struct whose type name collides with an imported function of the same name.
+(module a
+  (export Score)
+  (type Score i64))
+(module b
+  (export wrap-score)
+  ;; Function whose name matches the bogus accessor that misparsing `(x Score)` used to register.
+  (def wrap-score () 99))
+(module c
+  (export Tag box-tag)
+  (type Tag str)
+  ;; Same-module export of both the imported type and the function matching `<struct>-<type>`.
+  (def box-tag () "ok"))
+(import a)
+(import b)
+(import c :only (Tag box-tag))
+(struct Wrap (x Score))
+(struct Box (v Tag))
+
+;; Both 1-field structs use their imported field types while the imported functions remain callable.
+(def main ()
+  (list (wrap-x (make-wrap 7)) (wrap-score) (box-v (make-box "hi")) (box-tag)))

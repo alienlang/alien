@@ -1,0 +1,299 @@
+;;; tests/web/static_bundle_range_test.aln -- Pure (--caps none --strict-types) tests for Range & br/gzip in web.static_bundle
+;;; Run with:
+;;;   build/alien --lib-dir lib --caps none --strict-types -O1 --file tests/web/static_bundle_range_test.aln --run main
+;;;   build/alien --lib-dir lib --caps none --strict-types -O2 --file tests/web/static_bundle_range_test.aln --run main
+
+(import result :as res)
+(import web.types :as wt)
+(import web.static_bundle :as sb)
+
+;; Fail loudly with label if ok is nil.
+(def- chk ((label str) (ok bool)) -> bool
+  (if ok t (error (cat "FAIL: " label))))
+
+;; Unwrap Result StaticBundle or fail loudly.
+(def- ok-b ((r (res/Result sb/StaticBundle str))) -> sb/StaticBundle
+  (match r
+    ((res/Ok b) b)
+    ((res/Err e) (error (cat "bundle error: " e)))))
+
+;; Lookup response header case-insensitively.
+(def- resp-hdr ((resp wt/WebResp) (key str)) -> (? str)
+  (resp-hdr-loop (wt/webresp-headers resp) (wt/ascii-lower key)))
+
+;; Scan response header list for lowercase key lk.
+(def- resp-hdr-loop ((hs (list (pair str str))) (lk str)) -> (? str)
+  (cond
+    ((null hs) nil)
+    ((equal (wt/ascii-lower (car (car hs))) lk) (cdr (car hs)))
+    (t (resp-hdr-loop (cdr hs) lk))))
+
+;; Extract raw body string from a RespBytes WebResp.
+(def- resp-body-str ((resp wt/WebResp)) -> str
+  (match (wt/webresp-body resp)
+    ((wt/RespBytes s) s)
+    (_ "")))
+
+;; Construct a synthetic WebReq with explicit method.
+(def- mk-req-m ((meth str) (path str) (hdrs (list (pair str str)))) -> wt/WebReq
+  (wt/make-webreq (wt/ProtoH1) meth path "" "cdn.example.com" hdrs (vec) (wt/ReqEmpty) "127.0.0.1" "" 0 "req-r"))
+
+;; Construct a synthetic GET WebReq.
+(def- mk-req ((path str) (hdrs (list (pair str str)))) -> wt/WebReq
+  (mk-req-m "GET" path hdrs))
+
+;; Construct a synthetic ReqEnv.
+(def- mk-env () -> wt/ReqEnv
+  (wt/make-reqenv 1700000000 1700000000000 "nonce-sb-1234" nil "" ""))
+
+;; 1. Unit tests for static-parse-byte-range covering RFC 9110 single byte-range forms.
+(def- test-parse-byte-range () -> bool
+  (and
+    (chk "rng-start-end"
+      (match (sb/static-parse-byte-range "bytes=0-3" 10)
+        ((sb/RangeValid s e) (and (fx= s 0) (fx= e 3))) (_ nil)))
+    (chk "rng-open-end"
+      (match (sb/static-parse-byte-range "bytes=6-" 10)
+        ((sb/RangeValid s e) (and (fx= s 6) (fx= e 9))) (_ nil)))
+    (chk "rng-suffix"
+      (match (sb/static-parse-byte-range "bytes=-4" 10)
+        ((sb/RangeValid s e) (and (fx= s 6) (fx= e 9))) (_ nil)))
+    (chk "rng-suffix-clamp"
+      (match (sb/static-parse-byte-range "bytes=-999" 10)
+        ((sb/RangeValid s e) (and (fx= s 0) (fx= e 9))) (_ nil)))
+    (chk "rng-end-clamp"
+      (match (sb/static-parse-byte-range "bytes=5-999" 10)
+        ((sb/RangeValid s e) (and (fx= s 5) (fx= e 9))) (_ nil)))
+    (chk "rng-oob-416"
+      (match (sb/static-parse-byte-range "bytes=10-12" 10)
+        ((sb/RangeUnsatisfiable) t) (_ nil)))
+    (chk "rng-inverted-ignore"
+      (match (sb/static-parse-byte-range "bytes=5-2" 10)
+        ((sb/RangeIgnore) t) (_ nil)))
+    (chk "rng-zero-suffix-416"
+      (match (sb/static-parse-byte-range "bytes=-0" 10)
+        ((sb/RangeUnsatisfiable) t) (_ nil)))
+    (chk "rng-multi-ignore"
+      (match (sb/static-parse-byte-range "bytes=0-1, 3-4" 10)
+        ((sb/RangeIgnore) t) (_ nil)))
+    (chk "rng-non-bytes-ignore"
+      (match (sb/static-parse-byte-range "items=0-3" 10)
+        ((sb/RangeIgnore) t) (_ nil)))
+    ;; Opus-Rev1 R85: RFC 9110 14.1.2 makes a non-zero suffix-range the one satisfiable form on an empty body; no 206
+    ;; can express it, so it is ignored (full 200, as 14.2 allows), while bytes=-0 and any int-range stay 416.
+    (chk "rng-empty-suffix-ignore"
+      (match (sb/static-parse-byte-range "bytes=-5" 0)
+        ((sb/RangeIgnore) t) (_ nil)))
+    (chk "rng-empty-zero-suffix-416"
+      (match (sb/static-parse-byte-range "bytes=-0" 0)
+        ((sb/RangeUnsatisfiable) t) (_ nil)))
+    (chk "rng-empty-int-range-416"
+      (match (sb/static-parse-byte-range "bytes=0-" 0)
+        ((sb/RangeUnsatisfiable) t) (_ nil)))))
+
+;; 2. Integration tests for 206 Partial Content, 416 Range Not Satisfiable, and If-Range fallback.
+(def- test-range-serving () -> bool
+  (let* ((b0 (sb/static-bundle-new))
+         (b1 (ok-b (sb/static-bundle-add-asset b0 "/srv/dist" "/app.js" "0123456789" "\"app-1\"" nil)))
+         (env (mk-env))
+         (r-206 (sb/static-bundle-serve b1 (mk-req "/app.js" (list (cons "range" "bytes=2-5"))) env))
+         (r-suf (sb/static-bundle-serve b1 (mk-req "/app.js" (list (cons "range" "bytes=-3"))) env))
+         (r-416 (sb/static-bundle-serve b1 (mk-req "/app.js" (list (cons "range" "bytes=20-30"))) env))
+         (r-multi (sb/static-bundle-serve b1 (mk-req "/app.js" (list (cons "range" "bytes=0-1, 4-5"))) env))
+         (r-ir-ok (sb/static-bundle-serve b1 (mk-req "/app.js" (list (cons "range" "bytes=0-2") (cons "if-range" "\"app-1\""))) env))
+         (r-ir-bad (sb/static-bundle-serve b1 (mk-req "/app.js" (list (cons "range" "bytes=0-2") (cons "if-range" "\"other\""))) env))
+         (r-ir-weak (sb/static-bundle-serve b1 (mk-req "/app.js" (list (cons "range" "bytes=0-2") (cons "if-range" "W/\"app-1\""))) env))
+         (r-inv (sb/static-bundle-serve b1 (mk-req "/app.js" (list (cons "range" "bytes=5-2"))) env))
+         (r-head-rng (sb/static-bundle-serve b1 (mk-req-m "HEAD" "/app.js" (list (cons "range" "bytes=0-2"))) env))
+         (b-empty (ok-b (sb/static-bundle-add-asset b1 "/srv/dist" "/empty.txt" "" "\"e-0\"" nil)))
+         (r-empty-suf (sb/static-bundle-serve b-empty (mk-req "/empty.txt" (list (cons "range" "bytes=-5"))) env))
+         (r-empty-int (sb/static-bundle-serve b-empty (mk-req "/empty.txt" (list (cons "range" "bytes=0-"))) env)))
+    (and
+      (chk "serve-206-status" (fx= (wt/webresp-status r-206) 206))
+      (chk "serve-206-body" (equal (resp-body-str r-206) "2345"))
+      (chk "serve-206-content-range" (equal (resp-hdr r-206 "content-range") "bytes 2-5/10"))
+      (chk "serve-206-accept-ranges" (equal (resp-hdr r-206 "accept-ranges") "bytes"))
+      (chk "serve-suf-206" (and (fx= (wt/webresp-status r-suf) 206)
+                                (equal (resp-body-str r-suf) "789")
+                                (equal (resp-hdr r-suf "content-range") "bytes 7-9/10")))
+      (chk "serve-416-status" (fx= (wt/webresp-status r-416) 416))
+      (chk "serve-416-content-range" (equal (resp-hdr r-416 "content-range") "bytes */10"))
+      (chk "serve-multi-fallback-200" (and (fx= (wt/webresp-status r-multi) 200)
+                                           (equal (resp-body-str r-multi) "0123456789")))
+      (chk "serve-if-range-match-206" (and (fx= (wt/webresp-status r-ir-ok) 206)
+                                           (equal (resp-body-str r-ir-ok) "012")))
+      (chk "serve-if-range-mismatch-200" (and (fx= (wt/webresp-status r-ir-bad) 200)
+                                              (equal (resp-body-str r-ir-bad) "0123456789")))
+      (chk "serve-if-range-weak-200" (and (fx= (wt/webresp-status r-ir-weak) 200)
+                                          (equal (resp-body-str r-ir-weak) "0123456789")))
+      (chk "serve-inverted-range-200" (and (fx= (wt/webresp-status r-inv) 200)
+                                           (equal (resp-body-str r-inv) "0123456789")))
+      (chk "serve-head-ignores-range-200" (fx= (wt/webresp-status r-head-rng) 200))
+      (chk "serve-empty-suffix-200" (and (fx= (wt/webresp-status r-empty-suf) 200)
+                                         (equal (resp-body-str r-empty-suf) "")
+                                         (null (resp-hdr r-empty-suf "content-range"))))
+      (chk "serve-empty-int-range-416" (and (fx= (wt/webresp-status r-empty-int) 416)
+                                            (equal (resp-hdr r-empty-int "content-range") "bytes */0"))))))
+
+;; 3. Pre-compressed br/gzip variant registration, qvalue negotiation, Vary, and distinct ETag tests.
+(def- test-compressed-negotiation () -> bool
+  (let* ((b0 (sb/static-bundle-new))
+         (b1 (ok-b (sb/static-bundle-add-asset b0 "/srv/dist" "/bundle.wasm" "RAW-WASM-PAYLOAD" "\"w1\"" nil)))
+         (bad-enc (sb/static-bundle-add-encoded b1 "/bundle.wasm" "deflate" "x"))
+         (bad-path (sb/static-bundle-add-encoded b1 "/missing.wasm" "br" "x"))
+         (b2 (ok-b (sb/static-bundle-add-encoded b1 "/bundle.wasm" "br" "BR-BYTES")))
+         (b3 (ok-b (sb/static-bundle-add-encoded b2 "/bundle.wasm" "gzip" "GZ-BYTES")))
+         (env (mk-env))
+         (r-br (sb/static-bundle-serve b3 (mk-req "/bundle.wasm" (list (cons "accept-encoding" "gzip, deflate, br"))) env))
+         (r-q0 (sb/static-bundle-serve b3 (mk-req "/bundle.wasm" (list (cons "accept-encoding" "br;q=0, gzip;q=1"))) env))
+         (r-q0-star (sb/static-bundle-serve b3 (mk-req "/bundle.wasm" (list (cons "accept-encoding" "br;q=0, *"))) env))
+         (r-qpref (sb/static-bundle-serve b3 (mk-req "/bundle.wasm" (list (cons "accept-encoding" "br;q=0.5, gzip;q=0.9"))) env))
+         (r-raw (sb/static-bundle-serve b3 (mk-req "/bundle.wasm" (list (cons "accept-encoding" "identity"))) env))
+         ;; Raw ETag must NOT trigger 304 when client negotiates br!
+         (r-etag-miss (sb/static-bundle-serve b3 (mk-req "/bundle.wasm"
+                                                   (list (cons "accept-encoding" "br")
+                                                         (cons "if-none-match" "\"w1\""))) env))
+         ;; Distinct br ETag triggers 304 cleanly!
+         (r-etag-hit (sb/static-bundle-serve b3 (mk-req "/bundle.wasm"
+                                                  (list (cons "accept-encoding" "br")
+                                                        (cons "if-none-match" "\"w1-br\""))) env))
+         ;; Range on br variant slices compressed representation cleanly
+         (r-br-206 (sb/static-bundle-serve b3 (mk-req "/bundle.wasm"
+                                                (list (cons "accept-encoding" "br")
+                                                      (cons "range" "bytes=0-1"))) env))
+         ;; Pre-compressed HTML must preserve raw-html-unsafe=t for both 200 and 206
+         (bh1 (ok-b (sb/static-bundle-add-asset b0 "/srv/dist" "/index.html" "<h1>Hi</h1>" "\"h1\"" t)))
+         (bh2 (ok-b (sb/static-bundle-add-encoded bh1 "/index.html" "br" "BR-HTML-BYTES")))
+         (r-html-br-200 (sb/static-bundle-serve bh2 (mk-req "/index.html" (list (cons "accept-encoding" "br"))) env))
+         (r-html-br-206 (sb/static-bundle-serve bh2 (mk-req "/index.html"
+                                                      (list (cons "accept-encoding" "br")
+                                                            (cons "range" "bytes=0-3"))) env)))
+    (and
+      (chk "enc-reject-unknown" (match bad-enc ((res/Err _) t) (_ nil)))
+      (chk "enc-reject-missing-base" (match bad-path ((res/Err _) t) (_ nil)))
+      (chk "enc-prefer-br" (and (fx= (wt/webresp-status r-br) 200)
+                                (equal (resp-hdr r-br "content-encoding") "br")
+                                (equal (resp-hdr r-br "vary") "Accept-Encoding")
+                                (equal (resp-hdr r-br "etag") "W/\"w1-br\"")
+                                (equal (resp-body-str r-br) "BR-BYTES")))
+      (chk "enc-respect-q0" (and (equal (resp-hdr r-q0 "content-encoding") "gzip")
+                                 (equal (resp-hdr r-q0 "etag") "W/\"w1-gzip\"")
+                                 (equal (resp-body-str r-q0) "GZ-BYTES")))
+      (chk "enc-q0-over-wildcard" (and (equal (resp-hdr r-q0-star "content-encoding") "gzip")
+                                       (equal (resp-body-str r-q0-star) "GZ-BYTES")))
+      (chk "enc-higher-q-wins" (and (equal (resp-hdr r-qpref "content-encoding") "gzip")
+                                    (equal (resp-body-str r-qpref) "GZ-BYTES")))
+      (chk "enc-identity-raw" (and (null (resp-hdr r-raw "content-encoding"))
+                                   (equal (resp-hdr r-raw "vary") "Accept-Encoding")
+                                   (equal (resp-hdr r-raw "etag") "\"w1\"")
+                                   (equal (resp-body-str r-raw) "RAW-WASM-PAYLOAD")))
+      (chk "enc-distinct-etag-no-304-corruption" (fx= (wt/webresp-status r-etag-miss) 200))
+      (chk "enc-variant-etag-304" (and (fx= (wt/webresp-status r-etag-hit) 304)
+                                       (null (resp-hdr r-etag-hit "content-encoding"))
+                                       (equal (resp-hdr r-etag-hit "vary") "Accept-Encoding")))
+      (chk "enc-br-range-206" (and (fx= (wt/webresp-status r-br-206) 206)
+                                   (equal (resp-hdr r-br-206 "content-encoding") "br")
+                                   (equal (resp-hdr r-br-206 "content-range") "bytes 0-1/8")
+                                   (equal (resp-body-str r-br-206) "BR")))
+      (chk "enc-br-html-200-raw-flag" (and (fx= (wt/webresp-status r-html-br-200) 200)
+                                           (equal (resp-hdr r-html-br-200 "content-encoding") "br")
+                                           (equal (resp-hdr r-html-br-200 "content-type") "text/html; charset=utf-8")
+                                           (wt/webresp-raw-html-unsafe r-html-br-200)))
+      (chk "enc-br-html-206-raw-flag" (and (fx= (wt/webresp-status r-html-br-206) 206)
+                                           (equal (resp-hdr r-html-br-206 "content-encoding") "br")
+                                           (equal (resp-hdr r-html-br-206 "content-type") "text/html; charset=utf-8")
+                                           (wt/webresp-raw-html-unsafe r-html-br-206))))))
+
+;; Negotiated encoding for accept-enc against both br and gzip variants ("" for identity).
+(def- neg ((accept-enc str)) -> str
+  (let ((e (sb/static-negotiate-encoding accept-enc (map "br" "B" "gzip" "G")))) (if (null e) "" e)))
+
+;; 4. Wave-4: RFC 9110 qvalue grammar ("0." / "1."), malformed weights, and case-insensitive codings.
+(def- test-w4-negotiation () -> bool
+  (and
+    (chk "w4-q0-dot-excludes-br" (equal (neg "*;q=1, br;q=0.") "gzip"))
+    (chk "w4-q0-000-excludes-br" (equal (neg "br;q=0.000, *") "gzip"))
+    (chk "w4-q1-dot-accepted" (equal (neg "br;q=1., gzip;q=0.5") "br"))
+    (chk "w4-bad-q-excludes-not-wildcard" (equal (neg "br;q=abc, *") "gzip"))
+    (chk "w4-q-over-1-excluded" (equal (neg "br;q=1.001, *") "gzip"))
+    (chk "w4-q-4-digits-excluded" (equal (neg "gzip;q=0.0001, br;q=0.0005, *;q=0.5") ""))
+    (chk "w4-star-q0-identity" (equal (neg "*;q=0") ""))
+    (chk "w4-all-q0-identity" (equal (neg "gzip;q=0, br;q=0") ""))
+    (chk "w4-upper-coding" (equal (neg "BR, GZIP;q=0.1") "br"))
+    (chk "w4-upper-q" (equal (neg "br;Q=0, gzip") "gzip"))
+    (chk "w4-ows-around" (equal (neg " gzip ; q=0.7 ,br;q=0.6 ") "gzip"))
+    (chk "w4-empty-header" (equal (neg "") ""))
+    (chk "w4-only-commas" (equal (neg ",,,") ""))
+    (chk "w4-ext-param-excluded" (equal (neg "br;level=5, gzip") "gzip"))))
+
+;; Deterministic 31-bit LCG step for the range fuzzer.
+(def- lcg ((x i64)) -> i64
+  (fxand (fx+ (fx* x 1103515245) 12345) 2147483647))
+
+;; Check k random Range headers against random totals: a RangeValid result always satisfies 0 <= s <= e < total.
+(def- fuzz-range-loop ((x i64) (k i64)) -> bool
+  (if (fx<= k 0)
+    t
+    (let* ((x1 (lcg x))
+           (x2 (lcg x1))
+           (x3 (lcg x2))
+           (total (fxand x1 63))
+           (a (fxand x2 127))
+           (b (fxand x3 127))
+           (form (fxand (fxshr x3 8) 3))
+           (hdr (case form
+                  (0 (cat "bytes=" (str a) "-" (str b)))
+                  (1 (cat "bytes=" (str a) "-"))
+                  (2 (cat "bytes=-" (str b)))
+                  (else (cat "bytes=" (str a) "-" (str b) "," (str b) "-")))))
+      (match (sb/static-parse-byte-range hdr total)
+        ((sb/RangeValid st en)
+         (if (and (fx<= 0 st) (fx<= st en) (fx< en total) (fx< form 3))
+           (fuzz-range-loop x3 (fx- k 1))
+           (chk (cat "fuzz-range " hdr " total " (str total)) nil)))
+        (_ (fuzz-range-loop x3 (fx- k 1)))))))
+
+;; 5. Wave-4: Range overflow/invalid forms, quoted-comma ETags, Vary on every negotiable branch, and range fuzz.
+(def- test-w4-range-etag () -> bool
+  (let* ((b0 (sb/static-bundle-new))
+         (b1 (ok-b (sb/static-bundle-add-asset b0 "/srv/dist" "/app.js" "0123456789" "\"v1,2\"" nil)))
+         (b2 (ok-b (sb/static-bundle-add-encoded b1 "/app.js" "gzip" "GZ")))
+         (env (mk-env))
+         (inm (lambda ((v str)) -> i64
+                (wt/webresp-status (sb/static-bundle-serve b1 (mk-req "/app.js" (list (cons "if-none-match" v))) env))))
+         (r-416 (sb/static-bundle-serve b2 (mk-req "/app.js" (list (cons "range" "bytes=50-"))) env))
+         (r-304 (sb/static-bundle-serve b2 (mk-req "/app.js" (list (cons "accept-encoding" "gzip")
+                                                                  (cons "if-none-match" "W/\"v1,2-gzip\""))) env))
+         (r-head (sb/static-bundle-serve b1 (mk-req-m "HEAD" "/app.js" (list (cons "range" "bytes=0-1"))) env))
+         (r-ir-weak (sb/static-bundle-serve b1 (mk-req "/app.js" (list (cons "range" "bytes=0-1")
+                                                                      (cons "if-range" "W/\"v1,2\""))) env)))
+    (and
+      (chk "w4-range-overflow-ignored"
+        (match (sb/static-parse-byte-range "bytes=0-99999999999999999999" 10) ((sb/RangeIgnore) t) (_ nil)))
+      (chk "w4-range-start-overflow-ignored"
+        (match (sb/static-parse-byte-range "bytes=99999999999999999999-" 10) ((sb/RangeIgnore) t) (_ nil)))
+      (chk "w4-range-suffix-zero-416" (match (sb/static-parse-byte-range "bytes=-0" 10) ((sb/RangeUnsatisfiable) t) (_ nil)))
+      (chk "w4-range-reversed-ignored" (match (sb/static-parse-byte-range "bytes=10-5" 20) ((sb/RangeIgnore) t) (_ nil)))
+      (chk "w4-range-multi-ignored" (match (sb/static-parse-byte-range "bytes=0-1, 2-3" 20) ((sb/RangeIgnore) t) (_ nil)))
+      (chk "w4-range-plus-ignored" (match (sb/static-parse-byte-range "bytes=+1-2" 20) ((sb/RangeIgnore) t) (_ nil)))
+      (chk "w4-range-neg-start-ignored" (match (sb/static-parse-byte-range "bytes=-1-2" 20) ((sb/RangeIgnore) t) (_ nil)))
+      (chk "w4-range-units-ignored" (match (sb/static-parse-byte-range "items=0-1" 20) ((sb/RangeIgnore) t) (_ nil)))
+      (chk "w4-range-clamp-end" (match (sb/static-parse-byte-range "bytes=5-999" 10) ((sb/RangeValid 5 9) t) (_ nil)))
+      (chk "w4-inm-quoted-comma-304" (fx= (funcall inm "\"v1,2\"") 304))
+      (chk "w4-inm-list-quoted-comma-304" (fx= (funcall inm "\"a\", W/\"v1,2\"") 304))
+      (chk "w4-inm-split-piece-200" (fx= (funcall inm "\"v1") 200))
+      (chk "w4-inm-other-200" (fx= (funcall inm "\"v1\", \"2\"") 200))
+      (chk "w4-vary-on-416" (and (fx= (wt/webresp-status r-416) 416) (equal (resp-hdr r-416 "vary") "Accept-Encoding")))
+      (chk "w4-vary-on-304" (and (fx= (wt/webresp-status r-304) 304) (equal (resp-hdr r-304 "vary") "Accept-Encoding")
+                                 (equal (resp-hdr r-304 "etag") "W/\"v1,2-gzip\"")))
+      (chk "w4-no-vary-without-variants" (null (resp-hdr (sb/static-bundle-serve b1 (mk-req "/app.js" nil) env) "vary")))
+      (chk "w4-head-range-ignored" (fx= (wt/webresp-status r-head) 200))
+      (chk "w4-if-range-weak-full" (and (fx= (wt/webresp-status r-ir-weak) 200) (equal (resp-body-str r-ir-weak) "0123456789")))
+      (chk "w4-range-fuzz-4000" (fuzz-range-loop 4242 4000)))))
+
+;; Run all Range and compression tests for web.static_bundle.
+(def main () -> i64
+  (if (and (test-parse-byte-range) (test-range-serving) (test-compressed-negotiation)
+           (test-w4-negotiation) (test-w4-range-etag))
+    0
+    1))

@@ -1,0 +1,69 @@
+;; regress: modes=o1,o2,gc64k,eval,a64
+;; Unrolled symbol bucket-head probe (xa-air-rt-w2p-sym-probe, 88facad): 24000 names over every length class (1..4B
+;; one-imul, 5..7B overlapping halves, 8..16B two-qword, 17..24B three-qword, 25B+ hashed loop) fill the 16384
+;; buckets so lookups hit both chain heads and later chain nodes. Each name re-interned through string->symbol in
+;; upper case (case-folding twin), the fused (sym (slice ...)) entry and the reader must return the same symbol,
+;; whose name is the lowercase spelling; a second sweep after allocation churn repeats the checks.
+
+;; Base-36 digit k (0..35) of the given alphabet as a one-byte string.
+(def- syp-ch (alpha k) (sub alpha k (+ k 1)))
+
+;; Base-36 spelling of i (>= 1) in alphabet, most significant digit first.
+(def- syp-b36 (alpha i acc)
+  (if (<= i 0) acc (syp-b36 alpha (/ i 36) (cat (syp-ch alpha (mod i 36)) acc))))
+
+;; n copies of the one-byte string c.
+(def- syp-rep (c n acc) (if (<= n 0) acc (syp-rep c (- n 1) (cat c acc))))
+
+;; Name i in alphabet: a letter, then base-36 digits of i, left-padded with a letter to a length of 1..40 bytes.
+(def- syp-name (alpha i)
+  (let* ((l (+ 1 (mod i 40)))
+         (d (syp-b36 alpha (+ i 1) ""))
+         (head (syp-ch alpha (mod i 26)))
+         (pad (syp-ch alpha (mod (* i 7) 26)))
+         (body (if (>= (len d) l)
+                 (sub d (- (len d) (- l 1)) (len d))
+                 (cat (syp-rep pad (- (- l 1) (len d)) "") d))))
+    (cat head body)))
+
+;; Lower-case alphabet (digits are case-invariant).
+(def- syp-lo () "abcdefghijklmnopqrstuvwxyz0123456789")
+
+;; Upper-case twin of syp-lo: the same name spelled for the case-folding lookups.
+(def- syp-up () "ABCDEFGHIJKLMNOPQRSTUVWXYZ0123456789")
+
+;; True iff every interning route agrees on name i; otherwise returns the failing description.
+(def- syp-one (i)
+  (let* ((lo (syp-name (syp-lo) i))
+         (up (syp-name (syp-up) i))
+         (s0 (string-to-symbol lo))
+         (s1 (string-to-symbol up))
+         (s2 (sym (slice (cat "((" up "))") 2 (+ 2 (len up)))))
+         (s3 (if (or (equal lo "t") (equal lo "nil")) s0 (car (parse-lisp up)))))
+    (cond
+      ((not (eq s0 s1)) (list 'fold i lo))
+      ((not (eq s0 s2)) (list 'slice i lo))
+      ((not (eq s0 s3)) (list 'reader i lo))
+      ((and (symbolp s0) (not (eq s0 t)) (not (equal (symbol-to-string s0) lo))) (list 'name i lo))
+      (t nil))))
+
+;; First failing name in [i, n), else nil.
+(def- syp-sweep (i n)
+  (if (>= i n)
+    nil
+    (let ((r (syp-one i)))
+      (if (null r) (syp-sweep (+ i 1) n) r))))
+
+;; Allocation churn between sweeps (forces GC under --gc-size 65536).
+(def- syp-churn (i junk)
+  (if (<= i 0) (length junk) (syp-churn (- i 1) (cons (cat "junk-" (str i)) (if (> (length junk) 64) nil junk)))))
+
+;; Two full sweeps around allocation churn.
+(def main ()
+  (let* ((a (syp-sweep 0 24000))
+         (c (syp-churn 20000 nil))
+         (b (syp-sweep 0 24000)))
+    (cond
+      ((not (null a)) a)
+      ((not (null b)) (cons 'second b))
+      (t (cat "sym probe ok " (str c))))))

@@ -1,0 +1,359 @@
+;;; bench/ml/bench_qwen3_vl_235b.aln -- Wave 6: Qwen3-VL-235B-A22B-Instruct multimodal serving on W CUDA ranks (default 8)
+;;;
+;;;   --mode gen   --weights DIR --cases cases.json --out OUT.json
+;;;       Every image case of cases.json (bench/ml/w6/w6_vl_cases.py render): RGB upload, per-resolution ViT CUDA Graph
+;;;       (replicated on every rank), timed vision encode, multimodal prefill (3D MRoPE + DeepStack) and greedy
+;;;       CUDA-Graph decode on a B = 1 engine. Each rank writes its generated IDs and the raw bytes of its visual tokens
+;;;       + DeepStack tensors; the coordinator requires all of them bit-identical across ranks. Rank 0 writes OUT.json
+;;;       (load time, weight / KV / device bytes, per-case vision ms, TTFT, decode speed, generated IDs).
+;;;   --mode bench --weights DIR [--batches 1,4,8,16,32] [--contexts 512,2048] [--steps 32] [--warmup 4]
+;;;       Vision encode latency (224x224, 448x448, 768x512, 1024x1024: median of 10 graph replays), multimodal TTFT
+;;;       (vision + prefill to the first token, median of 3, same resolutions) and CUDA-Graph decode throughput: one
+;;;       engine per batch, every row at context S with an image-prompt MRoPE delta (synthetic KV history, real
+;;;       weights and routing).
+;;; Compile from the repository root, then run under every GPU lock:
+;;;   build/alien --lib-dir lib --file bench/ml/bench_qwen3_vl_235b.aln --out-elf /tmp/bvl
+;;;   /tmp/bvl --call main -- --mode gen --weights /abs/ckpt --cases /abs/cases.json --out /abs/out.json
+
+(import str :as s)
+(import sh :as sh)
+(import sjson :as sj)
+(import ml.runtime :as rt)
+(import ml.dist_4gpu :as d4)
+(import ml.qwen3_vl_serve :as vlm)
+(import ml.qwen3_vl_235b_tp8 :as v8)
+
+;; Unwraps an (ok . v) reply or raises with the phase name.
+(def- must ((what str) (answer (pair sym any))) -> any
+  (if (eq (car answer) 'ok) (cdr answer) (error (cat what ": " (str (cdr answer))))))
+
+;; Value after `flag`, or `default`.
+(def- option ((args (list str)) (flag str) (default str)) -> str
+  (cond
+    ((null args) default)
+    ((equal (car args) flag)
+     (if (null (cdr args)) (error (cat flag " requires a value")) (car (cdr args))))
+    (t (option (cdr args) flag default))))
+
+;; Strict integer in [lo, hi].
+(def- number ((text str) (lo i64) (hi i64)) -> i64
+  (let ((n (s/parse-int-strict text)))
+    (if (or (null n) (fx< n lo) (fx> n hi)) (error (cat "invalid integer: " text)) n)))
+
+;; Parses strict integers of `xs` in [lo, hi] onto acc (reversed).
+(def- parse-ints ((xs (list str)) (lo i64) (hi i64) (acc (list i64))) -> (list i64)
+  (if (null xs) (reverse acc) (parse-ints (cdr xs) lo hi (cons (number (car xs) lo hi) acc))))
+
+;; Parses a comma-separated integer list.
+(def- int-list ((text str) (lo i64) (hi i64)) -> (list i64)
+  (parse-ints (s/split-char text 44) lo hi nil))
+
+;; Decimal strings of xs.
+(def- int-strs ((xs (list i64)) (acc (list str))) -> (list str)
+  (if (null xs) (reverse acc) (int-strs (cdr xs) (cons (str (car xs)) acc))))
+
+;; Formats integers as a JSON array.
+(def- ints-json ((xs (list i64))) -> str
+  (cat "[" (string-join (int-strs xs nil) ",") "]"))
+
+;; Elements i..n-1 of a decoded JSON vector as integers.
+(def- vec-ints ((v any) (i i64) (n i64) (acc (list i64))) -> (list i64)
+  (if (fx>= i n) (reverse acc) (vec-ints v (fx+ i 1) n (cons (at v i) acc))))
+
+;; Repeats v n times.
+(def- rep-i ((v i64) (n i64) (acc (list i64))) -> (list i64)
+  (if (fx<= n 0) acc (rep-i v (fx- n 1) (cons v acc))))
+
+;; Milliseconds of ns.
+(def- ms ((ns i64)) -> f64
+  (f64/ (f64 ns) 1000000.0))
+
+;; Inserts x into ascending xs.
+(def- insert-f ((x f64) (xs (list f64))) -> (list f64)
+  (cond ((null xs) (list x)) ((not (f64> x (car xs))) (cons x xs)) (t (cons (car xs) (insert-f x (cdr xs))))))
+
+;; Median of a non-empty list.
+(def- median ((xs (list f64)) (acc (list f64))) -> f64
+  (if (null xs) (nth (fx/ (length acc) 2) acc) (median (cdr xs) (insert-f (car xs) acc))))
+
+;; Integer INFO field (0 when absent).
+(def- info-int ((sess rt/RtSession) (key str)) -> i64 (!io !net !try)
+  (let ((n (s/parse-int-strict (get-or (must "info" (rt/rt-info sess)) key "0")))) (if (null n) 0 n)))
+
+;; Device bytes in use now (total - free).
+(def- vram-used ((sess rt/RtSession)) -> i64 (!io !net !try)
+  (fx- (info-int sess "vram_total") (info-int sess "vram_free")))
+
+;; GiB with two decimals.
+(def- gib ((b i64)) -> str
+  (s/fmt-f64-2 (f64/ (f64 b) 1073741824.0)))
+
+;; ---------------------------------------------------------------------------
+;; Images
+;; ---------------------------------------------------------------------------
+
+;; Pseudo-random image byte i (benchmark inputs).
+(def- noise-byte ((i i64)) -> i64
+  (fxmod (fx+ (fx* i 37) (fx+ 13 (fx/ i 97))) 256))
+
+;; Fills v[i..n) with noise bytes.
+(def- fill-noise ((v !u8-vec) (i i64) (n i64)) -> !u8-vec
+  (if (fx>= i n) v (let (((v1 !u8-vec) (put v i (noise-byte i)))) (fill-noise v1 (fx+ i 1) n))))
+
+;; Uploads a noise RGB image of h x w.
+(def- upload-noise! ((sess rt/RtSession) (h i64) (w i64)) -> i64 (!io !fs !net !try)
+  (let* ((n (fx* h (fx* w 3))) ((v !u8-vec) (u8-vec-make n 0)))
+    (must "upload rgb" (rt/rt-upload-bytes sess "u8" n (fill-noise v 0 n)))))
+
+;; Uploads a raw RGB file of h x w (size checked).
+(def- upload-file! ((sess rt/RtSession) (path str) (h i64) (w i64)) -> i64 (!io !fs !fs-ro !net !try)
+  (let ((raw (read-file path)) (n (fx* h (fx* w 3))))
+    (if (not (fx= (len raw) n)) (error (cat path ": expected " (str n) " RGB bytes")) nil)
+    (must "upload rgb" (rt/rt-upload-bytes sess "u8" n raw))))
+
+;; Raw bytes of the plan's visual tokens followed by its DeepStack tensors.
+(def- vis-bytes ((sess rt/RtSession) (p vlm/VlmVitPlan)) -> str (!io !fs-ro !net !try)
+  (string-join (map-bytes sess (cons (vlm/vlmvitplan-vis-out p) (vlm/vlmvitplan-ds-outs p)) nil) ""))
+
+;; Downloads each handle's bytes.
+(def- map-bytes ((sess rt/RtSession) (hs (list i64)) (acc (list str))) -> (list str) (!io !fs-ro !net !try)
+  (if (null hs) (reverse acc) (map-bytes sess (cdr hs) (cons (must "download" (rt/rt-download-bytes sess (car hs))) acc))))
+
+;; Times n graph replays of the plan's vision encoder (input already in place): list of ms.
+(def- vit-times ((sess rt/RtSession) (p vlm/VlmVitPlan) (n i64) (acc (list f64))) -> (list f64) (!io !net !try)
+  (if (fx<= n 0) acc (vit-times sess p (fx- n 1) (cons (ms (v8/v8-vit-encode! sess p 0)) acc))))
+
+;; ---------------------------------------------------------------------------
+;; Generation mode
+;; ---------------------------------------------------------------------------
+
+;; Longest prompt + max_new over the cases (+ slack): the B = 1 engine capacity.
+(def- cases-capacity ((cv any) (i i64) (best i64)) -> i64
+  (if (fx>= i (len cv))
+    best
+    (let* ((c (at cv i)) (need (fx+ 16 (fx+ (len (sj/jget-vec c "prompt_ids" (vec))) (sj/jget-int c "max_new" 64)))))
+      (cases-capacity cv (fx+ i 1) (if (fx> need best) need best)))))
+
+;; One image case: (json-record . consensus-line). Writes dir/vis-<id>-<rank>.bin.
+(def- gen-case! ((sess rt/RtSession) (md v8/V8Model) (e v8/V8Engine) (c any) (stops (list i64)) (rank i64) (dir str))
+  -> (pair str str) (!io !fs !fs-ro !net !try)
+  (let* ((id (sj/jget-str c "id" "case")) (w (sj/jget-int c "width" 0)) (h (sj/jget-int c "height" 0))
+         (pv (sj/jget-vec c "prompt_ids" (vec))) (ids (vec-ints pv 0 (len pv) nil))
+         (rgb (upload-file! sess (sj/jget-str c "rgb" "") h w))
+         (p (must "vit plan" (v8/v8-vit-plan-new! sess md h w t)))
+         (_w (v8/v8-vit-encode! sess p rgb))
+         (vit-ns (v8/v8-vit-encode! sess p 0))
+         (_vb (sh/write-atomic (sh/path-join dir (cat "vis-" id "-" (str rank) ".bin")) (vis-bytes sess p) 384))
+         (r (must "generate" (v8/v8-generate! sess e ids (vlm/vlmvitplan-vis-out p) (vlm/vlmvitplan-ds-outs p)
+                                              (vlm/vlmvitplan-grid-h p) (vlm/vlmvitplan-grid-w p)
+                                              (sj/jget-int c "max_new" 64) stops)))
+         (gen (nth 0 r)) (pre-ms (ms (nth 1 r))) (dec-ms (ms (nth 2 r))) (ndec (fx- (length gen) 1)))
+    (rt/rt-free sess rgb)
+    (vlm/vlm-vit-plan-free! sess p)
+    (cons (cat "{\"id\":\"" id "\",\"width\":" (str w) ",\"height\":" (str h) ",\"n_vis\":" (str (fx* (fx/ h 32) (fx/ w 32)))
+               ",\"prompt_len\":" (str (length ids)) ",\"vit_ms\":" (s/fmt-f64-2 (ms vit-ns))
+               ",\"prefill_ms\":" (s/fmt-f64-1 pre-ms) ",\"ttft_ms\":" (s/fmt-f64-1 (f64+ (ms vit-ns) pre-ms))
+               ",\"decode_ms\":" (s/fmt-f64-1 dec-ms)
+               ",\"decode_tok_s\":" (s/fmt-f64-1 (if (fx> ndec 0) (f64/ (f64* 1000.0 (f64 ndec)) dec-ms) 0.0))
+               ",\"gen_ids\":" (ints-json gen) "}")
+          (cat id ":" (ints-json gen)))))
+
+;; Every case in order.
+(def- gen-all! ((sess rt/RtSession) (md v8/V8Model) (e v8/V8Engine) (cv any) (i i64) (stops (list i64)) (rank i64)
+                (dir str) (acc (list any))) -> (list any) (!io !fs !fs-ro !net !try)
+  (if (fx>= i (len cv))
+    (reverse acc)
+    (let ((r (gen-case! sess md e (at cv i) stops rank dir)))
+      (if (fx= rank 0) (print (cat "VL_CASE " (car r))) nil)
+      (gen-all! sess md e cv (fx+ i 1) stops rank dir (cons r acc)))))
+
+;; The car (json record) or cdr (consensus line) of every result pair.
+(def- res-part ((rs (list any)) (first bool) (acc (list str))) -> (list str)
+  (if (null rs) (reverse acc) (res-part (cdr rs) first (cons (if first (car (car rs)) (cdr (car rs))) acc))))
+
+;; Generation worker for one rank.
+(def- gen-rank! ((sess rt/RtSession) (md v8/V8Model) (rank i64) (args (list str)) (dir str) (load-ms f64) (load-used i64))
+  -> i64 (!io !fs !fs-ro !net !try)
+  (let* ((dec (must "cases" (sj/decode (read-file (option args "--cases" "")))))
+         (cv (sj/jget-vec dec "cases" (vec))) (sv (sj/jget-vec dec "stop_ids" (vec)))
+         (e (must "engine" (v8/v8-engine-new! sess md 1 (cases-capacity cv 0 64) t)))
+         (res (gen-all! sess md e cv 0 (vec-ints sv 0 (len sv) nil) rank dir nil))
+         (used (vram-used sess)))
+    (sh/write-atomic (sh/path-join dir (cat "gen-rank-" (str rank) ".txt")) (string-join (res-part res nil nil) "\n") 384)
+    (if (fx= rank 0)
+      (sh/write-atomic (option args "--out" "/tmp/w6_vl235_gen.json")
+                       (cat "{\"load_ms\":" (s/fmt-f64-1 load-ms) ",\"weight_bytes\":" (str (v8/v8model-weight-bytes md))
+                            ",\"vit_bytes\":" (str (v8/v8model-vit-bytes md)) ",\"kv_bytes\":" (str (v8/v8engine-kv-bytes e))
+                            ",\"vram_after_load_bytes\":" (str load-used) ",\"vram_used_bytes\":" (str used)
+                            ",\"rt_peak_bytes\":" (str (info-int sess "peak_bytes"))
+                            ",\"results\":[" (string-join (res-part res t nil) ",") "]}") 420)
+      nil)
+    (v8/v8-engine-free! sess e)
+    0))
+
+;; ---------------------------------------------------------------------------
+;; Benchmark mode
+;; ---------------------------------------------------------------------------
+
+;; Benchmark resolutions (h w).
+(def- resolutions () -> (list any)
+  (list (list 224 224) (list 448 448) (list 512 768) (list 1024 1024)))
+
+;; Multimodal prompt for an h x w image: user turn with the image and a short question, then the assistant header.
+(def- mm-prompt ((h i64) (w i64)) -> (list i64)
+  (append (list 151644 872 198 151652)
+          (append (rep-i 151655 (fx* (fx/ h 32) (fx/ w 32)) nil)
+                  (list 151653 3838 1894 374 279 9334 304 419 2168 30 21806 448 825 3409 13 151645 198 151644 77091 198))))
+
+;; n TTFT samples (vision encode + prefill to the first token), each in a fresh slot 0: list of ms.
+(def- ttft-samples ((sess rt/RtSession) (e v8/V8Engine) (p vlm/VlmVitPlan) (pr (list i64)) (n i64) (acc (list f64)))
+  -> (list f64) (!io !fs !fs-ro !net !try)
+  (if (fx<= n 0)
+    acc
+    (let* ((t0 (sys-time-ns))
+           (_v (v8/v8-vit-encode! sess p 0))
+           (_f (v8/v8-start! sess e pr (vlm/vlmvitplan-vis-out p) (vlm/vlmvitplan-ds-outs p) (vlm/vlmvitplan-grid-h p)
+                             (vlm/vlmvitplan-grid-w p) 1)))
+      (ttft-samples sess e p pr (fx- n 1) (cons (ms (fx- (sys-time-ns) t0)) acc)))))
+
+;; Vision encode and TTFT at every resolution: prints VL_VIT / VL_TTFT rows (rank 0).
+(def- vision-bench! ((sess rt/RtSession) (md v8/V8Model) (rank i64) (rs (list any)) (e v8/V8Engine)) -> bool
+  (!io !fs !fs-ro !net !try)
+  (if (null rs)
+    t
+    (let* ((h (nth 0 (car rs))) (w (nth 1 (car rs)))
+           (rgb (upload-noise! sess h w))
+           (p (must "vit plan" (v8/v8-vit-plan-new! sess md h w t)))
+           (_c (v8/v8-vit-encode! sess p rgb))
+           (vt (median (vit-times sess p 10 nil) nil))
+           (tt (median (ttft-samples sess e p (mm-prompt h w) 3 nil) nil)))
+      (if (fx= rank 0)
+        (print (cat "VL_VIT " (str w) "x" (str h) " n_vis=" (str (vlm/vlmvitplan-n-vis p)) " vit_ms=" (s/fmt-f64-2 vt)
+                    " ttft_ms=" (s/fmt-f64-1 tt) " prompt=" (str (length (mm-prompt h w)))))
+        nil)
+      (rt/rt-free sess rgb)
+      (vlm/vlm-vit-plan-free! sess p)
+      (vision-bench! sess md rank (cdr rs) e))))
+
+;; Decode rows of one engine: prints VL_ROW batch ctx steps decode_us tok_s (rank 0).
+(def- ctx-points! ((sess rt/RtSession) (e v8/V8Engine) (rank i64) (b i64) (ctxs (list i64)) (steps i64) (warmup i64))
+  -> bool (!io !fs !fs-ro !net !try)
+  (if (null ctxs)
+    t
+    (let* ((r (must "bench" (v8/v8-bench-preseed! sess e (car ctxs) -182 warmup steps))) (ns (nth 0 r)))
+      (if (fx= rank 0)
+        (print (cat "VL_ROW " (str b) " " (str (car ctxs)) " " (str steps) " " (str (fx/ ns 1000)) " "
+                    (s/fmt-f64-1 (f64/ (f64* 1000000000.0 (f64 (fx* b steps))) (f64 ns))) " ms_step="
+                    (s/fmt-f64-2 (f64/ (ms ns) (f64 steps))) " vram_gib=" (gib (vram-used sess))))
+        nil)
+      (ctx-points! sess e rank b (cdr ctxs) steps warmup))))
+
+;; One engine per batch.
+(def- decode-bench! ((sess rt/RtSession) (md v8/V8Model) (rank i64) (bs (list i64)) (ctxs (list i64)) (steps i64)
+                     (warmup i64) (cap i64)) -> bool (!io !fs !fs-ro !net !try)
+  (if (null bs)
+    t
+    (let ((e (must "engine" (v8/v8-engine-new! sess md (car bs) cap t))))
+      (ctx-points! sess e rank (car bs) ctxs steps warmup)
+      (v8/v8-engine-free! sess e)
+      (decode-bench! sess md rank (cdr bs) ctxs steps warmup cap))))
+
+;; Largest of xs.
+(def- maxi ((xs (list i64)) (best i64)) -> i64
+  (if (null xs) best (maxi (cdr xs) (if (fx> (car xs) best) (car xs) best))))
+
+;; Benchmark worker for one rank.
+(def- bench-rank! ((sess rt/RtSession) (md v8/V8Model) (rank i64) (args (list str))) -> i64 (!io !fs !fs-ro !net !try)
+  (let* ((ctxs (int-list (option args "--contexts" "512,2048") 16 32000))
+         (steps (number (option args "--steps" "32") 1 1000)) (warmup (number (option args "--warmup" "4") 1 100))
+         (e (must "ttft engine" (v8/v8-engine-new! sess md 1 1200 t))))
+    (vision-bench! sess md rank (resolutions) e)
+    (v8/v8-engine-free! sess e)
+    (decode-bench! sess md rank (int-list (option args "--batches" "1,4,8,16,32") 1 64) ctxs steps warmup
+                   (fx+ (maxi ctxs 0) (fx+ steps (fx+ warmup 2))))
+    (if (fx= rank 0) (print (cat "VL_PEAK rt_peak_gib=" (gib (info-int sess "peak_bytes")))) nil)
+    0))
+
+;; ---------------------------------------------------------------------------
+;; Driver
+;; ---------------------------------------------------------------------------
+
+;; One rank: daemon, NCCL group with the host channel, model load, then the requested mode.
+(def- rank-main ((args (list str)) (rank i64) (world i64) (port i64)) -> i64 (!io !fs !fs-ro !net !exec !try)
+  (let* ((sess (must "start CUDA rank" (rt/rt-start-device (option args "--rt" "build/alien-ml-rt") "cuda" rank)))
+         (_shm (must "SHM ring" (rt/rt-enable-fast-ipc! sess)))
+         (pg (must "NCCL group" (rt/rt-dist-init sess 0 rank world "nccl" "127.0.0.1" port (cat "w6-vl235-" (str port)) 600000)))
+         (_os (must "oneshot" (d4/rt-dist-oneshot! sess pg 1048576 "")))
+         (_ge (must "graph enable" (d4/rt-dist-graph-enable! sess pg t)))
+         (_ng (must "negotiate" (rt/rt-dist-barrier sess pg 1)))
+         (t0 (sys-time-ns))
+         (md (must "load" (v8/v8-load-dir! sess (option args "--weights" "") rank world pg 0)))
+         (load-ms (ms (fx- (sys-time-ns) t0)))
+         (used (vram-used sess))
+         (_p (if (fx= rank 0)
+               (print (cat "VL_LOADED load_ms=" (s/fmt-f64-1 load-ms) " weight_gib=" (gib (v8/v8model-weight-bytes md))
+                           " vit_gib=" (gib (v8/v8model-vit-bytes md)) " vram_gib=" (gib used)))
+               nil))
+         (rc (if (equal (option args "--mode" "bench") "gen")
+               (gen-rank! sess md rank args (option args "--dir" "/tmp") load-ms used)
+               (bench-rank! sess md rank args))))
+    (v8/v8-model-free! sess md)
+    (must "destroy" (rt/rt-dist-destroy sess pg))
+    (if (fx= (must "stop" (rt/rt-stop sess)) 0) rc (error "daemon shutdown failed"))))
+
+;; Spawns `world` rank processes.
+(def- spawn! ((exe str) (args (list str)) (world i64) (port i64) (dir str) (rank i64) (out (list i64))) -> (list i64) !exec
+  (if (fx= rank world)
+    (reverse out)
+    (spawn! exe args world port dir (fx+ rank 1)
+            (cons (proc-spawn (append (list exe "--call" "main" "--" "--rank" (str rank) "--port" (str port) "--dir" dir) args))
+                  out))))
+
+;; Relays a worker's output and returns its exit status.
+(def- relay! ((p i64)) -> i64 (!io !exec)
+  (let ((line (proc-read-line p)))
+    (if (null line) (proc-wait p) (progn (print line) (relay! p)))))
+
+;; Waits for every worker; t iff all exited 0.
+(def- collect! ((ps (list i64)) (failed bool)) -> bool (!io !exec)
+  (if (null ps) (not failed) (let ((rc (relay! (car ps)))) (collect! (cdr ps) (or failed (not (fx= rc 0)))))))
+
+;; t iff dir/<prefix><r><suffix> equals rank 0's for every rank r < world.
+(def- consensus ((dir str) (prefix str) (suffix str) (r i64) (world i64)) -> bool (!fs-ro !try)
+  (cond ((fx>= r world) t)
+        ((sh/files-equal-p (sh/path-join dir (cat prefix "0" suffix)) (sh/path-join dir (cat prefix (str r) suffix)))
+         (consensus dir prefix suffix (fx+ r 1) world))
+        (t nil)))
+
+;; Every case's visual bytes agree across ranks.
+(def- vis-consensus ((dir str) (cv any) (i i64) (world i64)) -> bool (!fs-ro !try)
+  (cond ((fx>= i (len cv)) t)
+        ((consensus dir (cat "vis-" (sj/jget-str (at cv i) "id" "case") "-") ".bin" 1 world) (vis-consensus dir cv (fx+ i 1) world))
+        (t nil)))
+
+;; Coordinator: spawns the ranks, checks the generation-mode consensus.
+(def- coordinator ((args (list str)) (world i64) (port i64)) -> i64 (!io !fs !fs-ro !net !exec !try)
+  (sh/with-temp-dir "w6-vl235"
+    (lambda (dir)
+      (print "VL_COLUMNS VL_ROW batch context steps decode_us tok_s")
+      (if (not (collect! (spawn! (car (sys-argv)) args world port dir 0 nil) nil)) (error "a CUDA rank failed") nil)
+      (if (equal (option args "--mode" "bench") "gen")
+        (let ((cv (sj/jget-vec (must "cases" (sj/decode (read-file (option args "--cases" "")))) "cases" (vec))))
+          (if (and (consensus dir "gen-rank-" ".txt" 1 world) (vis-consensus dir cv 0 world))
+            (print (cat "W6_VL_CONSENSUS PASS ranks=" (str world) " (generated IDs + visual tokens + DeepStack bytes bit-identical)"))
+            (error "W6_VL_CONSENSUS FAIL")))
+        nil)
+      (print "W6_VL235_TP8_PASS")
+      0)))
+
+;; Entry: coordinator without --rank, else one rank.
+(def main () -> i64 (!io !fs !fs-ro !net !exec !try)
+  (let* ((args (cdr (sys-argv)))
+         (world (number (option args "--world" "8") 2 8))
+         (rank (number (option args "--rank" "-1") -1 7))
+         (port (number (option args "--port" (str (fx+ 20000 (fxmod (sys-time-ns) 23000)))) 1024 65535)))
+    (if (fx>= rank 0) (rank-main args rank world port) (coordinator args world port))))
+
+;; Allows direct execution by alien-run.
+(def xa-cli-main () -> i64 (!io !fs !fs-ro !net !exec !try)
+  (main))

@@ -1,0 +1,8 @@
+;; regress: modes=o1,o2,gc64k,eval,a64
+;; Opus-2 R67 (R66 HIGH-2): the refined head of a two-element `-> (T pred)` return is conjoined into its predicate, so a
+;; typed `let` nested in that head runs beside the parameter `even-p`. alien-eval's walk pushed only `pred`, so `Even`
+;; called the local there and an odd 3 passed.
+(def even-p ((n i64)) -> bool (fx= (fxmod n 2) 0))
+(type Even (i64 p (even-p p)))
+(def f ((even-p (fn (i64) bool)) (x i64)) -> ((i64 q (= (let (((w Even) q)) w) q)) (> result 0)) x)
+(def main () -> i64 (f (lambda ((z i64)) -> bool t) 3))

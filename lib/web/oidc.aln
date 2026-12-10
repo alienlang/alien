@@ -1,0 +1,851 @@
+;;; lib/web/oidc.aln -- Pure OAuth2 Authorization Code + PKCE S256 + OpenID Connect Core 1.0 relying party
+;;; 100% pure (--caps none --strict-types). Strict discovery parsing (duplicate-key rejecting, exact issuer match,
+;;; https-only endpoints), PKCE S256 authorization URLs, constant-time state callbacks, token response parsing and
+;;; ID Token validation (OIDC Core 1.0 section 3.1.3.7) over pinned webauth JWS verification, a parsed
+;;; webauth JWKS (RS/PS/ES 256/384/512, EdDSA) or a caller-supplied signature verifier hook. No cryptographic
+;;; primitive is implemented here.
+
+(module web.oidc
+  (export
+    OIDC-MAX-ID-TOKEN-BYTES OIDC-MAX-DOC-BYTES
+    OidcProviderCfg make-oidcprovidercfg oidcprovidercfg-issuer oidcprovidercfg-allow-loopback-http
+    OidcDiscovery oidcdiscovery-issuer oidcdiscovery-authorization-endpoint oidcdiscovery-token-endpoint
+    oidcdiscovery-jwks-uri oidcdiscovery-userinfo-endpoint oidcdiscovery-end-session-endpoint
+    oidcdiscovery-response-types oidcdiscovery-code-challenge-methods oidcdiscovery-id-token-algs
+    oidcdiscovery-scopes oidcdiscovery-iss-param-supported
+    oidc-url-error oidc-parse-discovery oidc-parse-discovery-cfg
+    OidcClientCfg oidcclientcfg-client-id oidcclientcfg-redirect-uri oidcclientcfg-scopes oidc-client-cfg-build
+    oidc-state-valid-p oidc-nonce-valid-p oidc-build-auth-url
+    OidcCallback oidccallback-code oidccallback-state oidccallback-iss
+    oidc-validate-callback oidc-validate-callback-disc
+    OidcTokenResp oidctokenresp-access-token oidctokenresp-token-type oidctokenresp-expires-in
+    oidctokenresp-id-token oidctokenresp-refresh-token oidctokenresp-scope oidc-parse-token-response
+    OidcKey OidcKeyHs256 OidcKeyHs512 OidcKeyEd25519
+    OidcVerifyCfg make-oidcverifycfg oidcverifycfg-issuer oidcverifycfg-client-id oidcverifycfg-nonce
+    oidcverifycfg-now-unix oidcverifycfg-leeway-secs oidcverifycfg-max-age oidcverifycfg-max-token-age-secs
+    oidc-verify-cfg
+    OidcIdTokenClaims oidcidtokenclaims-iss oidcidtokenclaims-sub oidcidtokenclaims-aud oidcidtokenclaims-azp
+    oidcidtokenclaims-exp oidcidtokenclaims-iat oidcidtokenclaims-nbf oidcidtokenclaims-auth-time
+    oidcidtokenclaims-nonce oidcidtokenclaims-acr oidcidtokenclaims-raw-json
+    OidcSigVerifier oidc-verify-id-token oidc-verify-id-token-with-hook
+    oidc-verify-id-token-jwks oidc-verify-id-token-jwks-json)
+
+  (import result :as res)
+  (import json :as json)
+  (import crypto :as crypto)
+  (import webauth :as webauth)
+  (import web.types :as wt)
+  (import web.mw :as mw)
+  (import web.auth :as auth)
+
+  ;; ---------------------------------------------------------------------------
+  ;; 1. Limits, Types & Byte-Class Helpers
+  ;; ---------------------------------------------------------------------------
+
+  ;; Hard ceiling on compact ID Token size before any decoding or signature work.
+  (def OIDC-MAX-ID-TOKEN-BYTES () -> i64 16384)
+
+  ;; Hard ceiling on discovery and token response JSON documents.
+  (def OIDC-MAX-DOC-BYTES () -> i64 65536)
+
+  ;; Largest NumericDate accepted (2^53 - 1, lossless in binary64 JSON consumers).
+  (def- max-date () -> i64 9007199254740991)
+
+  ;; Provider trust anchor: the exact expected issuer and an opt-in loopback-only http:// flag for local tests.
+  (struct OidcProviderCfg
+    (issuer str)
+    (allow-loopback-http bool))
+
+  ;; Validated provider metadata (OpenID Connect Discovery 1.0); minted only by oidc-parse-discovery-cfg.
+  (struct OidcDiscovery
+    (issuer str)
+    (authorization-endpoint str)
+    (token-endpoint str)
+    (jwks-uri str)
+    (userinfo-endpoint (? str))
+    (end-session-endpoint (? str))
+    (response-types (list str))
+    (code-challenge-methods (list str))
+    (id-token-algs (list str))
+    (scopes (list str))
+    (iss-param-supported bool))
+
+  ;; Validated relying-party registration; minted only by oidc-client-cfg-build ("openid" scope always present).
+  (struct OidcClientCfg
+    (client-id str)
+    (redirect-uri str)
+    (scopes (list str)))
+
+  ;; Authenticated authorization response after state verification.
+  (struct OidcCallback
+    (code str)
+    (state str)
+    (iss (? str)))
+
+  ;; Parsed token endpoint response (RFC 6749 section 5.1 + OIDC Core section 3.1.3.3).
+  (struct OidcTokenResp
+    (access-token str)
+    (token-type str)
+    (expires-in (? i64))
+    (id-token str)
+    (refresh-token (? str))
+    (scope (? str)))
+
+  ;; Typed verification key: the variant pins the JWS algorithm, so token headers never select it.
+  (data OidcKey
+    (OidcKeyHs256 (secret str))
+    (OidcKeyHs512 (secret str))
+    (OidcKeyEd25519 (public-key str)))
+
+  ;; ID Token validation policy: exact issuer, client_id audience, expected nonce, trusted clock, leeway,
+  ;; optional max_age (requires auth_time) and maximum iat age.
+  (struct OidcVerifyCfg
+    (issuer str)
+    (client-id str)
+    (nonce str)
+    (now-unix i64)
+    (leeway-secs i64)
+    (max-age (? i64))
+    (max-token-age-secs i64))
+
+  ;; Validated ID Token claims.
+  (struct OidcIdTokenClaims
+    (iss str)
+    (sub str)
+    (aud (list str))
+    (azp (? str))
+    (exp i64)
+    (iat i64)
+    (nbf (? i64))
+    (auth-time (? i64))
+    (nonce str)
+    (acr (? str))
+    (raw-json str))
+
+  ;; Custom signature verifier hook: (alg kid signing-input sig-bytes) -> (Ok t) only for a valid signature.
+  (type OidcSigVerifier (fn (str (? str) str str) (res/Result bool str) !pure))
+
+  ;; Erase the declared type of a value already narrowed by a runtime predicate (raw JSON nodes).
+  (def- (erase a b) ((x a)) -> b
+    (let ((k 1)) (vec-ref (vec 0 x) k)))
+
+  ;; Byte classes: 0 unreserved [A-Za-z0-9-._~], 1 VSCHAR, 2 RFC 6749 scope-token, 3 compact JWS, 4 URL-safe VSCHAR,
+  ;; 5 space-delimited scope list.
+  (def- byte-ok-p ((b i64) (kind i64)) -> bool
+    (let ((alnum (or (and (fx>= b 65) (fx<= b 90)) (and (fx>= b 97) (fx<= b 122)) (and (fx>= b 48) (fx<= b 57))))
+          (vschar (and (fx>= b 33) (fx<= b 126))))
+      (cond
+        ((fx= kind 0) (or alnum (fx= b 45) (fx= b 46) (fx= b 95) (fx= b 126)))
+        ((fx= kind 1) vschar)
+        ((fx= kind 2) (and vschar (not (fx= b 34)) (not (fx= b 92))))
+        ((fx= kind 3) (or alnum (fx= b 45) (fx= b 95) (fx= b 46)))
+        ((fx= kind 5) (or (fx= b 32) (and vschar (not (fx= b 34)) (not (fx= b 92)))))
+        (t (and vschar (not (fx= b 92)))))))
+
+  ;; True iff every byte of s[i..n) belongs to byte class kind.
+  (def- bytes-all-p ((s str) (i i64) (n i64) (kind i64)) -> bool
+    (cond
+      ((fx>= i n) t)
+      ((byte-ok-p (byte s i) kind) (bytes-all-p s (fx+ i 1) n kind))
+      (t nil)))
+
+  ;; True iff s has 1..max-len bytes, all in byte class kind.
+  (def- token-ok-p ((s str) (max-len i64) (kind i64)) -> bool
+    (let ((n (len s)))
+      (and (fx> n 0) (fx<= n max-len) (bytes-all-p s 0 n kind))))
+
+  ;; Copy provider-supplied diagnostic text keeping RFC 6749 error charset bytes (others become '?'), max 200 B.
+  (def- sanitize-loop ((s str) (i i64) (n i64) (sb !strbuf)) -> str
+    (if (fx>= i n)
+      (strbuf-to-str sb)
+      (let ((b (byte s i)))
+        (sanitize-loop s (fx+ i 1) n
+          (strbuf-push-byte! sb (if (or (fx= b 32) (and (byte-ok-p b 2) (not (fx= b 60)) (not (fx= b 62)))) b 63))))))
+
+  ;; Neutralize untrusted provider error text before it reaches logs or UIs.
+  (def- sanitize-text ((s str)) -> str
+    (let ((n (if (fx> (len s) 200) 200 (len s))))
+      (sanitize-loop s 0 n (strbuf-new n))))
+
+  ;; True iff xs contains the exact string x.
+  (def- list-has-p ((xs (list str)) (x str)) -> bool
+    (cond
+      ((null xs) nil)
+      ((equal (car xs) x) t)
+      (t (list-has-p (cdr xs) x))))
+
+  ;; True iff s is a state value: 16..512 RFC 3986 unreserved bytes.
+  (def oidc-state-valid-p ((s str)) -> bool
+    (and (fx>= (len s) 16) (token-ok-p s 512 0)))
+
+  ;; True iff s is a nonce value: 16..512 RFC 3986 unreserved bytes.
+  (def oidc-nonce-valid-p ((s str)) -> bool
+    (and (fx>= (len s) 16) (token-ok-p s 512 0)))
+
+  ;; ---------------------------------------------------------------------------
+  ;; 2. JSON Field Accessors (raw json nodes)
+  ;; ---------------------------------------------------------------------------
+
+  ;; String field: nil when absent; "" sentinel never collides because callers test has first.
+  (def- (obj-str v) ((obj (map str v)) (k str)) -> (? str)
+    (let ((x (get obj k)))
+      (if (stringp x) (erase x) nil)))
+
+  ;; True iff key k is present but not a JSON string.
+  (def- (obj-non-str-p v) ((obj (map str v)) (k str)) -> bool
+    (and (has obj k) (not (stringp (get obj k)))))
+
+  ;; Exact non-negative integer field <= 2^53-1: -2 when absent, -1 when present with any other shape.
+  (def- (obj-int v) ((obj (map str v)) (k str)) -> i64
+    (let ((x (get obj k)))
+      (cond
+        ((not (has obj k)) -2)
+        ((and (numberp x) (>= x 0) (<= x (max-date))) (erase x))
+        (t -1))))
+
+  ;; Collect a JSON array of strings (at most 256 entries) into a list.
+  (def- (str-vec-loop v) ((xs (vec v)) (i i64) (acc (list str))) -> (res/Result (list str) str)
+    (cond
+      ((fx>= i (len xs)) (res/Ok (reverse acc)))
+      ((stringp (at xs i)) (str-vec-loop xs (fx+ i 1) (cons (erase (at xs i)) acc)))
+      (t (res/Err "non-string array entry"))))
+
+  ;; Optional string-array field: Ok nil when absent, Err on any other JSON shape.
+  (def- (obj-str-list v) ((obj (map str v)) (k str)) -> (res/Result (list str) str)
+    (let ((x (get obj k)))
+      (cond
+        ((not (has obj k)) (res/Ok nil))
+        ((and (vecp x) (fx<= (len (erase x)) 256))
+         (match (str-vec-loop (erase x) 0 nil)
+           ((res/Ok xs) (res/Ok xs))
+           ((res/Err e) (res/Err (cat "oidc: " k ": " e)))))
+        (t (res/Err (cat "oidc: " k " must be an array of strings"))))))
+
+  ;; ---------------------------------------------------------------------------
+  ;; 3. Endpoint URL Gate & Discovery (mix-up and downgrade protection)
+  ;; ---------------------------------------------------------------------------
+
+  ;; True iff host is a literal loopback name or address.
+  (def- loopback-host-p ((host str)) -> bool
+    (or (equal host "127.0.0.1") (equal host "[::1]") (equal host "localhost")))
+
+  ;; Policy checks on a parsed absolute URL: https (or opt-in loopback http), authority, no userinfo or fragment.
+  (def- parsed-url-error ((p webauth/Url) (allow-loopback bool) (allow-query bool) (what str)) -> (? str)
+    (let ((scheme (webauth/url-scheme p))
+          (host (webauth/url-host p)))
+      (cond
+        ((not (or (equal scheme "https") (equal scheme "http"))) (cat "oidc: " what " must use https://"))
+        ((or (null host) (fx= (len host) 0)) (cat "oidc: " what " must have a host"))
+        ((and (equal scheme "http") (not (and allow-loopback (loopback-host-p host))))
+         (cat "oidc: " what " must use https://"))
+        ((not (null (webauth/url-userinfo p))) (cat "oidc: " what " must not contain userinfo"))
+        ((not (null (webauth/url-fragment p))) (cat "oidc: " what " must not contain a fragment"))
+        ((and (not allow-query) (not (null (webauth/url-query p)))) (cat "oidc: " what " must not contain a query"))
+        (t nil))))
+
+  ;; Error text for an unacceptable endpoint URL (nil when acceptable): 1..2048 printable ASCII without backslash,
+  ;; strict RFC 3986 parse, then parsed-url-error policy. Rejects javascript:, data:, //host and http:// downgrades.
+  (def oidc-url-error ((u str) (allow-loopback bool) (allow-query bool) (what str)) -> (? str)
+    (cond
+      ((fx= (len u) 0) (cat "oidc: " what " is missing"))
+      ((not (token-ok-p u 2048 4)) (cat "oidc: " what " contains forbidden bytes or is too long"))
+      (t
+       (match (webauth/url-parse u)
+         ((res/Err _) (cat "oidc: " what " is not a valid URL"))
+         ((res/Ok p) (parsed-url-error p allow-loopback allow-query what))))))
+
+  ;; Required endpoint field: present JSON string that passes the URL gate.
+  (def- (endpoint-field v) ((obj (map str v)) (k str) (loop-ok bool) (query-ok bool)) -> (res/Result str str)
+    (let ((u (obj-str obj k)))
+      (if (null u)
+        (res/Err (cat "oidc: discovery " k " is missing or not a string"))
+        (let ((err (oidc-url-error u loop-ok query-ok k)))
+          (if (null err) (res/Ok u) (res/Err err))))))
+
+  ;; Optional endpoint field: Ok nil when absent, Err when present but invalid.
+  (def- (opt-endpoint-field v) ((obj (map str v)) (k str) (loop-ok bool)) -> (res/Result (? str) str)
+    (cond
+      ((not (has obj k)) (res/Ok nil))
+      (t
+       (match (endpoint-field obj k loop-ok t)
+         ((res/Ok u) (res/Ok u))
+         ((res/Err e) (res/Err e))))))
+
+  ;; Validate advertised capability arrays: response types must offer "code" and PKCE methods must offer S256.
+  (def- (discovery-lists v) ((obj (map str v))) -> (res/Result (list (list str)) str)
+    (match (obj-str-list obj "response_types_supported")
+      ((res/Err e) (res/Err e))
+      ((res/Ok rts)
+       (match (obj-str-list obj "code_challenge_methods_supported")
+         ((res/Err e) (res/Err e))
+         ((res/Ok ccm)
+          (match (obj-str-list obj "id_token_signing_alg_values_supported")
+            ((res/Err e) (res/Err e))
+            ((res/Ok algs)
+             (match (obj-str-list obj "scopes_supported")
+               ((res/Err e) (res/Err e))
+               ((res/Ok scopes)
+                (cond
+                  ((and (has obj "response_types_supported") (not (list-has-p rts "code")))
+                   (res/Err "oidc: provider does not support response_type=code"))
+                  ((and (has obj "code_challenge_methods_supported") (not (list-has-p ccm "S256")))
+                   (res/Err "oidc: provider does not support PKCE S256 (downgrade refused)"))
+                  (t (res/Ok (list rts ccm algs scopes)))))))))))))
+
+  ;; Validate the endpoint set of a parsed discovery object and mint OidcDiscovery.
+  (def- (discovery-build v) ((obj (map str v)) (iss str) (lb bool)) -> (res/Result OidcDiscovery str)
+    (match (endpoint-field obj "authorization_endpoint" lb t)
+      ((res/Err e) (res/Err e))
+      ((res/Ok authz)
+       (match (endpoint-field obj "token_endpoint" lb t)
+         ((res/Err e) (res/Err e))
+         ((res/Ok tok)
+          (match (endpoint-field obj "jwks_uri" lb t)
+            ((res/Err e) (res/Err e))
+            ((res/Ok jwks)
+             (match (opt-endpoint-field obj "userinfo_endpoint" lb)
+               ((res/Err e) (res/Err e))
+               ((res/Ok ui)
+                (match (opt-endpoint-field obj "end_session_endpoint" lb)
+                  ((res/Err e) (res/Err e))
+                  ((res/Ok es)
+                   (match (discovery-lists obj)
+                     ((res/Err e) (res/Err e))
+                     ((res/Ok ls)
+                      (res/Ok (make-oidcdiscovery iss authz tok jwks ui es (car ls) (car (cdr ls))
+                                (car (cdr (cdr ls))) (car (cdr (cdr (cdr ls))))
+                                (json/json-true-p (get obj "authorization_response_iss_parameter_supported")))))))))))))))))
+
+  ;; Strictly parse a discovery document against a provider trust anchor (exact issuer match, https endpoints).
+  (def oidc-parse-discovery-cfg ((json-str str) (cfg OidcProviderCfg)) -> (res/Result OidcDiscovery str)
+    (let* ((expected (oidcprovidercfg-issuer cfg))
+           (lb (oidcprovidercfg-allow-loopback-http cfg))
+           (iss-err (oidc-url-error expected lb nil "expected issuer")))
+      (cond
+        ((not (null iss-err)) (res/Err iss-err))
+        ((fx> (len json-str) (OIDC-MAX-DOC-BYTES)) (res/Err "oidc: discovery document too large"))
+        (t
+         (let ((parsed (json/parse-unique json-str)))
+           (cond
+             ((not (car parsed)) (res/Err "oidc: discovery is not strict RFC 8259 JSON (or has duplicate keys)"))
+             ((not (mapp (cdr parsed))) (res/Err "oidc: discovery must be a JSON object"))
+             (t
+              (let* ((obj (cdr parsed))
+                     (iss (obj-str obj "issuer")))
+                (cond
+                  ((null iss) (res/Err "oidc: discovery issuer is missing or not a string"))
+                  ((not (equal iss expected)) (res/Err "oidc: discovery issuer mismatch (mix-up attack refused)"))
+                  (t (discovery-build obj iss lb)))))))))))
+
+  ;; Strict default discovery parse: https-only, exact issuer.
+  (def oidc-parse-discovery ((json-str str) (expected-issuer str)) -> (res/Result OidcDiscovery str)
+    (oidc-parse-discovery-cfg json-str (make-oidcprovidercfg expected-issuer nil)))
+
+  ;; ---------------------------------------------------------------------------
+  ;; 4. Client Registration & Authorization Request (PKCE S256)
+  ;; ---------------------------------------------------------------------------
+
+  ;; Validate every scope as an RFC 6749 scope-token (1..128 bytes).
+  (def- scopes-error ((xs (list str))) -> (? str)
+    (cond
+      ((null xs) nil)
+      ((not (token-ok-p (car xs) 128 2)) "oidc: invalid scope token")
+      (t (scopes-error (cdr xs)))))
+
+  ;; Validate client_id (1..256 VSCHAR), redirect_uri (https or RFC 8252 loopback http, no fragment) and scopes.
+  (def oidc-client-cfg-build ((client-id str) (redirect-uri str) (scopes (list str))) -> (res/Result OidcClientCfg str)
+    (let ((ru-err (oidc-url-error redirect-uri t t "redirect_uri"))
+          (sc-err (scopes-error scopes)))
+      (cond
+        ((not (token-ok-p client-id 256 1)) (res/Err "oidc: client_id must be 1..256 visible ASCII bytes"))
+        ((not (null ru-err)) (res/Err ru-err))
+        ((not (null sc-err)) (res/Err sc-err))
+        ((fx> (length scopes) 32) (res/Err "oidc: too many scopes"))
+        (t (res/Ok (make-oidcclientcfg client-id redirect-uri
+                     (if (list-has-p scopes "openid") scopes (cons "openid" scopes))))))))
+
+  ;; Query parameter names owned by this module; a pre-existing endpoint query may not smuggle them.
+  (def- reserved-param-p ((k str)) -> bool
+    (or (equal k "response_type") (equal k "client_id") (equal k "redirect_uri") (equal k "scope")
+        (equal k "state") (equal k "nonce") (equal k "code_challenge") (equal k "code_challenge_method")
+        (equal k "request") (equal k "request_uri") (equal k "response_mode")))
+
+  ;; True iff any parsed query pair uses a reserved name.
+  (def- pairs-reserved-p ((ps (list (pair str (? str))))) -> bool
+    (cond
+      ((null ps) nil)
+      ((reserved-param-p (car (car ps))) t)
+      (t (pairs-reserved-p (cdr ps)))))
+
+  ;; Separator to append parameters to the authorization endpoint, or nil when its query is unusable (reserved
+  ;; names, malformed, or any ';' that legacy ';'-splitting parsers could use to smuggle parameters).
+  (def- auth-url-sep ((endpoint str)) -> (? str)
+    (match (webauth/url-parse endpoint)
+      ((res/Err _) nil)
+      ((res/Ok u)
+       (let ((q (webauth/url-query u)))
+         (cond
+           ((null q) "?")
+           ((fx= (len q) 0) "")
+           ((fx>= (bytes-find-byte q 0 59) 0) nil)
+           (t
+            (match (webauth/query-parse q)
+              ((res/Err _) nil)
+              ((res/Ok ps) (if (pairs-reserved-p ps) nil "&")))))))))
+
+  ;; Append name=pct-encode(value) pairs to sb in order.
+  (def- push-params-loop ((ps (list (pair str str))) (first bool) (sb !strbuf)) -> (res/Result str str)
+    (if (null ps)
+      (res/Ok (strbuf-to-str sb))
+      (match (webauth/pct-encode (cdr (car ps)))
+        ((res/Err e) (res/Err e))
+        ((res/Ok enc)
+         (let* (((sb1 !strbuf) (if first sb (strbuf-push-byte! sb 38)))
+                ((sb2 !strbuf) (strbuf-push-str! sb1 (car (car ps))))
+                ((sb3 !strbuf) (strbuf-push-byte! sb2 61)))
+           (push-params-loop (cdr ps) nil (strbuf-push-str! sb3 enc)))))))
+
+  ;; Build the authorization request URL (response_type=code, S256 PKCE challenge, state, nonce); the verifier
+  ;; itself never enters the URL and must differ from state and nonce, and state must differ from nonce (the nonce
+  ;; must never leak into front-channel callback URLs).
+  (def oidc-build-auth-url ((cfg OidcClientCfg) (disc OidcDiscovery) (state str) (nonce str) (pkce-verifier str))
+    -> (res/Result str str)
+    (let* ((ep (oidcdiscovery-authorization-endpoint disc))
+           (sep (auth-url-sep ep)))
+      (cond
+        ((not (oidc-state-valid-p state)) (res/Err "oidc: state must be 16..512 unreserved characters"))
+        ((not (oidc-nonce-valid-p nonce)) (res/Err "oidc: nonce must be 16..512 unreserved characters"))
+        ((not (auth/pkce-verifier-valid-p pkce-verifier)) (res/Err "oidc: invalid PKCE code_verifier"))
+        ((or (equal pkce-verifier state) (equal pkce-verifier nonce))
+         (res/Err "oidc: PKCE code_verifier must not be reused as state or nonce"))
+        ((equal state nonce) (res/Err "oidc: state must not be reused as nonce"))
+        ((null sep) (res/Err "oidc: authorization_endpoint query conflicts with request parameters"))
+        (t
+         (match (auth/pkce-code-challenge-s256 pkce-verifier)
+           ((res/Err e) (res/Err e))
+           ((res/Ok challenge)
+            (let (((params (list (pair str str)))
+                   (list (cons "response_type" "code")
+                         (cons "client_id" (oidcclientcfg-client-id cfg))
+                         (cons "redirect_uri" (oidcclientcfg-redirect-uri cfg))
+                         (cons "scope" (string-join (oidcclientcfg-scopes cfg) " "))
+                         (cons "state" state)
+                         (cons "nonce" nonce)
+                         (cons "code_challenge" challenge)
+                         (cons "code_challenge_method" "S256"))))
+              (push-params-loop params t (strbuf-push-str! (strbuf-push-str! (strbuf-new 512) ep) sep)))))))))
+
+  ;; ---------------------------------------------------------------------------
+  ;; 5. Authorization Response (Callback) Validation
+  ;; ---------------------------------------------------------------------------
+
+  ;; Parameter names tracked for duplicate rejection.
+  (def- tracked-param-p ((k str)) -> bool
+    (or (equal k "state") (equal k "code") (equal k "error") (equal k "error_description")
+        (equal k "error_uri") (equal k "iss")))
+
+  ;; Fold tracked parameters into a map, failing on any repeated tracked name.
+  (def- callback-fold ((ps (list (pair str (? str)))) (acc (map str str))) -> (res/Result (map str str) str)
+    (if (null ps)
+      (res/Ok acc)
+      (let* ((k (car (car ps)))
+             (v (cdr (car ps))))
+        (cond
+          ((not (tracked-param-p k)) (callback-fold (cdr ps) acc))
+          ((has acc k) (res/Err (cat "oidc: duplicate callback parameter " k)))
+          (t (callback-fold (cdr ps) (put acc k (if (null v) "" v))))))))
+
+  ;; Check a folded callback against the expected state (constant time), surfaced errors, iss and code shape.
+  (def- callback-check ((m (map str str)) (expected-state str) (expected-iss (? str)) (iss-required bool))
+    -> (res/Result OidcCallback str)
+    (let ((st (get m "state"))
+          (code (get m "code"))
+          (err (get m "error"))
+          (desc (get m "error_description"))
+          (iss (get m "iss")))
+      (cond
+        ((null st) (res/Err "oidc: callback state is missing"))
+        ((not (auth/auth-ct-eq st expected-state)) (res/Err "oidc: callback state mismatch (CSRF refused)"))
+        ((not (null err))
+         (res/Err (cat "oidc: authorization error: " (sanitize-text err)
+                       (if (null desc) "" (cat ": " (sanitize-text desc))))))
+        ((and iss-required (null iss)) (res/Err "oidc: callback iss parameter is missing"))
+        ((and (not (null iss)) (not (null expected-iss)) (not (equal iss expected-iss)))
+         (res/Err "oidc: callback iss mismatch (mix-up attack refused)"))
+        ((null code) (res/Err "oidc: callback code is missing"))
+        ((not (token-ok-p code 4096 1)) (res/Err "oidc: callback code is empty or malformed"))
+        (t (res/Ok (make-oidccallback code st iss))))))
+
+  ;; Shared callback parser: optional leading '?', 8 KiB cap, strict RFC 3986 query, duplicate rejection.
+  (def- callback-core ((raw-query str) (expected-state str) (expected-iss (? str)) (iss-required bool))
+    -> (res/Result OidcCallback str)
+    (let ((q (if (and (fx> (len raw-query) 0) (fx= (byte raw-query 0) 63)) (sub raw-query 1 (len raw-query)) raw-query)))
+      (cond
+        ((not (oidc-state-valid-p expected-state)) (res/Err "oidc: expected state is invalid (fail-closed)"))
+        ((fx> (len q) 8192) (res/Err "oidc: callback query too large"))
+        (t
+         (match (webauth/query-parse q)
+           ((res/Err _) (res/Err "oidc: malformed callback query"))
+           ((res/Ok ps)
+            (match (callback-fold ps (map))
+              ((res/Err e) (res/Err e))
+              ((res/Ok m) (callback-check m expected-state expected-iss iss-required)))))))))
+
+  ;; Validate an authorization callback query against the expected state.
+  (def oidc-validate-callback ((raw-query str) (expected-state str)) -> (res/Result OidcCallback str)
+    (callback-core raw-query expected-state nil nil))
+
+  ;; Validate a callback and its RFC 9207 iss parameter against the discovered issuer (required when advertised).
+  (def oidc-validate-callback-disc ((raw-query str) (expected-state str) (disc OidcDiscovery))
+    -> (res/Result OidcCallback str)
+    (callback-core raw-query expected-state (oidcdiscovery-issuer disc) (oidcdiscovery-iss-param-supported disc)))
+
+  ;; ---------------------------------------------------------------------------
+  ;; 6. Token Endpoint Response
+  ;; ---------------------------------------------------------------------------
+
+  ;; Optional VSCHAR string field: Ok nil when absent, Err on wrong shape or bytes.
+  (def- (opt-token-field v) ((obj (map str v)) (k str) (max-len i64) (kind i64)) -> (res/Result (? str) str)
+    (let ((s (obj-str obj k)))
+      (cond
+        ((not (has obj k)) (res/Ok nil))
+        ((null s) (res/Err (cat "oidc: " k " must be a string")))
+        ((not (token-ok-p s max-len kind)) (res/Err (cat "oidc: " k " is empty or malformed")))
+        (t (res/Ok s)))))
+
+  ;; Validate the token fields of a parsed token response object.
+  (def- (token-resp-build v) ((obj (map str v))) -> (res/Result OidcTokenResp str)
+    (let ((at (obj-str obj "access_token"))
+          (tt (obj-str obj "token_type"))
+          (idt (obj-str obj "id_token"))
+          (ei (obj-int obj "expires_in")))
+      (cond
+        ((or (null at) (not (token-ok-p at 16384 1))) (res/Err "oidc: access_token missing or malformed"))
+        ((or (null tt) (not (equal (wt/ascii-lower tt) "bearer"))) (res/Err "oidc: token_type must be Bearer"))
+        ((fx= ei -1) (res/Err "oidc: expires_in must be a non-negative integer"))
+        ((or (null idt) (not (token-ok-p idt (OIDC-MAX-ID-TOKEN-BYTES) 3)))
+         (res/Err "oidc: id_token missing, oversized or malformed"))
+        (t
+         (match (opt-token-field obj "refresh_token" 16384 1)
+           ((res/Err e) (res/Err e))
+           ((res/Ok rt)
+            (match (opt-token-field obj "scope" 4096 5)
+              ((res/Err e) (res/Err e))
+              ((res/Ok sc)
+               (res/Ok (make-oidctokenresp at tt (if (fx< ei 0) nil ei) idt rt sc))))))))))
+
+  ;; Strictly parse a token endpoint JSON response (duplicate keys rejected; OAuth2 error objects surfaced).
+  (def oidc-parse-token-response ((json-str str)) -> (res/Result OidcTokenResp str)
+    (if (fx> (len json-str) (OIDC-MAX-DOC-BYTES))
+      (res/Err "oidc: token response too large")
+      (let ((parsed (json/parse-unique json-str)))
+        (cond
+          ((not (car parsed)) (res/Err "oidc: token response is not strict RFC 8259 JSON (or has duplicate keys)"))
+          ((not (mapp (cdr parsed))) (res/Err "oidc: token response must be a JSON object"))
+          (t
+           (let ((obj (cdr parsed)))
+             (if (has obj "error")
+               (res/Err (cat "oidc: token error: " (sanitize-text (json/json-get-str obj "error" "invalid"))
+                             (let ((d (obj-str obj "error_description"))) (if (null d) "" (cat ": " (sanitize-text d))))))
+               (token-resp-build obj))))))))
+
+  ;; ---------------------------------------------------------------------------
+  ;; 7. ID Token Validation (OIDC Core 1.0 section 3.1.3.7)
+  ;; ---------------------------------------------------------------------------
+
+  ;; Convenience policy from discovery + client registration: 30 s leeway (the web.mw profile leeway), no
+  ;; max_age, 1 h iat window.
+  (def oidc-verify-cfg ((disc OidcDiscovery) (client OidcClientCfg) (nonce str) (now-unix i64)) -> OidcVerifyCfg
+    (make-oidcverifycfg (oidcdiscovery-issuer disc) (oidcclientcfg-client-id client) nonce now-unix 30 nil 3600))
+
+  ;; Fail-closed policy sanity checks (nil when usable).
+  (def- verify-cfg-error ((cfg OidcVerifyCfg)) -> (? str)
+    (let ((lw (oidcverifycfg-leeway-secs cfg))
+          (ma (oidcverifycfg-max-age cfg))
+          (mta (oidcverifycfg-max-token-age-secs cfg)))
+      (cond
+        ((fx<= (oidcverifycfg-now-unix cfg) 0) "oidc: trusted wall-clock time unavailable (fail-closed)")
+        ((fx> (oidcverifycfg-now-unix cfg) (max-date)) "oidc: clock out of range")
+        ((fx= (len (oidcverifycfg-issuer cfg)) 0) "oidc: expected issuer is empty")
+        ((not (token-ok-p (oidcverifycfg-client-id cfg) 256 1)) "oidc: client_id is invalid")
+        ((not (oidc-nonce-valid-p (oidcverifycfg-nonce cfg))) "oidc: expected nonce is invalid (fail-closed)")
+        ((or (fx< lw 0) (fx> lw 300)) "oidc: leeway must be 0..300 seconds")
+        ((and (not (null ma)) (or (fx< ma 0) (fx> ma 31536000))) "oidc: max_age out of range")
+        ((or (fx<= mta 0) (fx> mta 31536000)) "oidc: max token age out of range")
+        (t nil))))
+
+  ;; Token-level pre-checks shared by both verification paths.
+  (def- token-pre-error ((token str) (cfg OidcVerifyCfg)) -> (? str)
+    (let ((ce (verify-cfg-error cfg)))
+      (cond
+        ((not (null ce)) ce)
+        ((fx> (len token) (OIDC-MAX-ID-TOKEN-BYTES)) "oidc: id_token exceeds 16384 bytes")
+        ((not (token-ok-p token (OIDC-MAX-ID-TOKEN-BYTES) 3)) "oidc: id_token is not a compact JWS")
+        (t nil))))
+
+  ;; Dot positions (d1 . d2) of a three-segment compact JWS with nonempty segments, or nil.
+  (def- jws-dots ((token str)) -> (? (pair i64 i64))
+    (let* ((n (len token))
+           (d1 (bytes-find-byte token 0 46))
+           (d2 (if (fx> d1 0) (bytes-find-byte token (fx+ d1 1) 46) -1)))
+      (if (or (fx<= d1 0) (fx<= d2 (fx+ d1 1)) (fx>= (fx+ d2 1) n) (fx>= (bytes-find-byte token (fx+ d2 1) 46) 0))
+        nil
+        (cons d1 d2))))
+
+  ;; True iff alg names an HMAC (shared-secret) algorithm, case-insensitively so "hs256" cannot pass as asymmetric.
+  (def- hmac-alg-p ((alg str)) -> bool
+    (and (fx>= (len alg) 2) (equal (wt/ascii-lower (sub alg 0 2)) "hs")))
+
+  ;; Count HMAC algorithms in an allow-list; also rejects "none" and empty names by returning -1.
+  (def- algs-hmac-count ((xs (list str)) (acc i64)) -> i64
+    (cond
+      ((null xs) acc)
+      ((or (fx= (len (car xs)) 0) (equal (wt/ascii-lower (car xs)) "none")) -1)
+      (t (algs-hmac-count (cdr xs) (if (hmac-alg-p (car xs)) (fx+ acc 1) acc)))))
+
+  ;; Allow-list policy: non-empty, no "none", and never mixing HMAC with asymmetric algorithms (key confusion).
+  (def- algs-error ((algs (list str))) -> (? str)
+    (let ((h (algs-hmac-count algs 0))
+          (n (length algs)))
+      (cond
+        ((fx= n 0) "oidc: allowed-algs must not be empty")
+        ((fx< h 0) "oidc: allowed-algs must not contain none")
+        ((and (fx> h 0) (fx< h n)) "oidc: allowed-algs mixes HMAC and asymmetric algorithms (key confusion refused)")
+        (t nil))))
+
+  ;; True iff an optional JOSE typ is absent or names a plain JWT ("JWT" / "application/jwt", case-insensitive).
+  (def- typ-ok-p ((typ (? str))) -> bool
+    (or (null typ) (equal (wt/ascii-lower typ) "jwt") (equal (wt/ascii-lower typ) "application/jwt")))
+
+  ;; Decode and police the protected header; returns (alg . kid) for an allowed, non-critical, plain-JWT-typed JWS
+  ;; that carries no untrusted key material (jku, jwk, x5u, x5c).
+  (def- header-check ((hdr-b64 str) (algs (list str))) -> (res/Result (pair str (? str)) str)
+    (match (crypto/base64url-nopad-decode hdr-b64)
+      ((res/Err _) (res/Err "oidc: invalid JOSE header encoding"))
+      ((res/Ok text)
+       (let ((parsed (json/parse-unique text)))
+         (if (not (and (car parsed) (mapp (cdr parsed))))
+           (res/Err "oidc: JOSE header is not a strict JSON object")
+           (let* ((hdr (cdr parsed))
+                  (alg (obj-str hdr "alg"))
+                  (kid (obj-str hdr "kid"))
+                  (typ (obj-str hdr "typ")))
+             (cond
+               ((null alg) (res/Err "oidc: JOSE header alg missing"))
+               ((equal (wt/ascii-lower alg) "none") (res/Err "oidc: alg=none refused"))
+               ((not (list-has-p algs alg)) (res/Err (cat "oidc: alg not allowed: " (sanitize-text alg))))
+               ((or (has hdr "crit") (has hdr "b64") (has hdr "jku") (has hdr "jwk") (has hdr "x5u") (has hdr "x5c"))
+                (res/Err "oidc: unsupported or untrusted JOSE header parameter"))
+               ((or (obj-non-str-p hdr "kid") (obj-non-str-p hdr "typ")) (res/Err "oidc: malformed kid/typ"))
+               ((and (not (null kid)) (not (token-ok-p kid 256 1))) (res/Err "oidc: malformed kid"))
+               ((not (typ-ok-p typ))
+                (res/Err "oidc: typ is not JWT (access token or other typed JWT presented as id_token)"))
+               (t (res/Ok (cons alg kid))))))))))
+
+  ;; Audience: string or non-empty array of strings containing client_id; multi-aud requires azp == client_id.
+  (def- (aud-check v) ((obj (map str v)) (client-id str)) -> (res/Result (list str) str)
+    (let ((raw (get obj "aud"))
+          (azp (obj-str obj "azp")))
+      (cond
+        ((obj-non-str-p obj "azp") (res/Err "oidc: azp must be a string"))
+        ((and (not (null azp)) (not (equal azp client-id))) (res/Err "oidc: azp does not match client_id"))
+        ((stringp raw)
+         (if (equal (erase raw) client-id) (res/Ok (list client-id)) (res/Err "oidc: aud does not contain client_id")))
+        ((and (vecp raw) (fx> (len (erase raw)) 0) (fx<= (len (erase raw)) 64))
+         (match (str-vec-loop (erase raw) 0 nil)
+           ((res/Err _) (res/Err "oidc: aud array must contain only strings"))
+           ((res/Ok auds)
+            (cond
+              ((not (list-has-p auds client-id)) (res/Err "oidc: aud does not contain client_id"))
+              ((and (fx> (length auds) 1) (null azp)) (res/Err "oidc: multiple audiences require azp"))
+              (t (res/Ok auds))))))
+        (t (res/Err "oidc: aud missing or malformed")))))
+
+  ;; Temporal claims: exp (required, > now - leeway), iat (required, within window), nbf, auth_time / max_age.
+  (def- (time-error v) ((obj (map str v)) (cfg OidcVerifyCfg)) -> (? str)
+    (let* ((now (oidcverifycfg-now-unix cfg))
+           (lw (oidcverifycfg-leeway-secs cfg))
+           (ma (oidcverifycfg-max-age cfg))
+           (exp (obj-int obj "exp"))
+           (iat (obj-int obj "iat"))
+           (nbf (obj-int obj "nbf"))
+           (at (obj-int obj "auth_time")))
+      (cond
+        ((fx= exp -2) "oidc: exp claim is required")
+        ((fx= exp -1) "oidc: exp claim malformed")
+        ((fx<= exp (fx- now lw)) "oidc: id_token expired")
+        ((fx= iat -2) "oidc: iat claim is required")
+        ((fx= iat -1) "oidc: iat claim malformed")
+        ((fx> iat (fx+ now lw)) "oidc: iat is in the future")
+        ((fx< iat (fx- (fx- now lw) (oidcverifycfg-max-token-age-secs cfg))) "oidc: id_token issued too long ago")
+        ((fx= nbf -1) "oidc: nbf claim malformed")
+        ((and (fx>= nbf 0) (fx> nbf (fx+ now lw))) "oidc: id_token not yet valid (nbf)")
+        ((fx= at -1) "oidc: auth_time claim malformed")
+        ((and (fx>= at 0) (fx> at (fx+ now lw))) "oidc: auth_time is in the future")
+        ((and (not (null ma)) (fx= at -2)) "oidc: auth_time required when max_age is requested")
+        ((and (not (null ma)) (fx< (fx+ at ma) (fx- now lw))) "oidc: max_age exceeded (re-authentication required)")
+        (t nil))))
+
+  ;; Optional non-negative integer claim as (? i64) (absence already distinguished by obj-int).
+  (def- opt-time ((x i64)) -> (? i64)
+    (if (fx>= x 0) x nil))
+
+  ;; Validate decoded claims JSON against cfg and mint OidcIdTokenClaims (nonce compared in constant time).
+  (def- claims-check ((payload str) (cfg OidcVerifyCfg)) -> (res/Result OidcIdTokenClaims str)
+    (let ((parsed (json/parse-unique payload)))
+      (if (not (and (car parsed) (mapp (cdr parsed))))
+        (res/Err "oidc: id_token claims are not a strict JSON object")
+        (let* ((obj (cdr parsed))
+               (iss (obj-str obj "iss"))
+               (sub-c (obj-str obj "sub"))
+               (nonce (obj-str obj "nonce"))
+               (acr (obj-str obj "acr"))
+               (terr (time-error obj cfg)))
+          (cond
+            ((or (null iss) (not (equal iss (oidcverifycfg-issuer cfg)))) (res/Err "oidc: iss mismatch"))
+            ((or (null sub-c) (not (token-ok-p sub-c 255 1))) (res/Err "oidc: sub missing or malformed"))
+            ((not (null terr)) (res/Err terr))
+            ((null nonce) (res/Err "oidc: nonce claim missing"))
+            ((not (auth/auth-ct-eq nonce (oidcverifycfg-nonce cfg))) (res/Err "oidc: nonce mismatch (replay refused)"))
+            ((obj-non-str-p obj "acr") (res/Err "oidc: acr must be a string"))
+            (t
+             (match (aud-check obj (oidcverifycfg-client-id cfg))
+               ((res/Err e) (res/Err e))
+               ((res/Ok auds)
+                (res/Ok (make-oidcidtokenclaims iss sub-c auds (obj-str obj "azp") (obj-int obj "exp")
+                          (obj-int obj "iat") (opt-time (obj-int obj "nbf")) (opt-time (obj-int obj "auth_time"))
+                          nonce acr payload))))))))))
+
+  ;; Decode the payload segment of a signature-verified compact JWS and run the OIDC claim checks.
+  (def- payload-check ((token str) (dots (pair i64 i64)) (cfg OidcVerifyCfg)) -> (res/Result OidcIdTokenClaims str)
+    (match (crypto/base64url-nopad-decode (sub token (fx+ (car dots) 1) (cdr dots)))
+      ((res/Err _) (res/Err "oidc: invalid id_token payload encoding"))
+      ((res/Ok text) (claims-check text cfg))))
+
+  ;; Verify via the custom signature hook: header policy, then hook(alg kid signing-input sig-bytes) must be (Ok t).
+  (def- hook-verify ((token str) (dots (pair i64 i64)) (algs (list str)) (verifier OidcSigVerifier)
+                     (cfg OidcVerifyCfg)) -> (res/Result OidcIdTokenClaims str)
+    (match (header-check (sub token 0 (car dots)) algs)
+      ((res/Err e) (res/Err e))
+      ((res/Ok ak)
+       (match (crypto/base64url-nopad-decode (sub token (fx+ (cdr dots) 1) (len token)))
+         ((res/Err _) (res/Err "oidc: invalid signature encoding"))
+         ((res/Ok sig)
+          (if (fx= (len sig) 0)
+            (res/Err "oidc: empty signature")
+            (match (funcall verifier (car ak) (cdr ak) (sub token 0 (cdr dots)) sig)
+              ((res/Err e) (res/Err (cat "oidc: signature verifier rejected token: " (sanitize-text e))))
+              ((res/Ok ok)
+               (if ok (payload-check token dots cfg) (res/Err "oidc: signature verification failed"))))))))))
+
+  ;; Verify an ID Token with a caller-supplied signature verifier (e.g. a JWKS RS256/PS256/ES256 verifier) and a
+  ;; pinned algorithm allow-list, then enforce every OIDC Core 1.0 section 3.1.3.7 claim rule.
+  (def oidc-verify-id-token-with-hook ((token str) (allowed-algs (list str)) (verifier OidcSigVerifier)
+                                       (cfg OidcVerifyCfg)) -> (res/Result OidcIdTokenClaims str)
+    (let ((pre (token-pre-error token cfg))
+          (ae (algs-error allowed-algs)))
+      (cond
+        ((not (null pre)) (res/Err pre))
+        ((not (null ae)) (res/Err ae))
+        (t
+         (let ((dots (jws-dots token)))
+           (if (null dots)
+             (res/Err "oidc: id_token must have three nonempty segments")
+             (hook-verify token dots allowed-algs verifier cfg)))))))
+
+  ;; Map a typed key to (pin . (jose-alg . key-bytes)).
+  (def- key-pin ((key OidcKey)) -> (pair mw/JwtAlgPin (pair str str))
+    (match key
+      ((OidcKeyHs256 s) (cons (mw/PinHs256) (cons "HS256" s)))
+      ((OidcKeyHs512 s) (cons (mw/PinHs512) (cons "HS512" s)))
+      ((OidcKeyEd25519 pk) (cons (mw/PinEd25519) (cons "EdDSA" pk)))))
+
+  ;; Built-in verification: header policy, then ONE pinned webauth signature + registered-claim check under the
+  ;; caller leeway, iat age and the 16 KiB ID Token cap, then the full OIDC claim checks.
+  (def- builtin-verify ((token str) (dots (pair i64 i64)) (key OidcKey) (cfg OidcVerifyCfg))
+    -> (res/Result OidcIdTokenClaims str)
+    (let* ((kp (key-pin key))
+           (alg (car (cdr kp)))
+           (kbytes (cdr (cdr kp)))
+           (opts (webauth/make-jwtverifyopts (oidcverifycfg-now-unix cfg) (oidcverifycfg-leeway-secs cfg)
+                   (oidcverifycfg-issuer cfg) nil (oidcverifycfg-client-id cfg)
+                   (oidcverifycfg-max-token-age-secs cfg) (OIDC-MAX-ID-TOKEN-BYTES))))
+      (match (header-check (sub token 0 (car dots)) (list alg))
+        ((res/Err e) (res/Err e))
+        ((res/Ok _)
+         (match (webauth/jwt-verify-opts alg kbytes token opts)
+           ((res/Err e) (res/Err (cat "oidc: id_token rejected: " e)))
+           ((res/Ok payload) (claims-check payload cfg)))))))
+
+  ;; Verify an ID Token with a typed, algorithm-pinned key (HS256, HS512 or Ed25519) and enforce OIDC claims.
+  (def oidc-verify-id-token ((token str) (key OidcKey) (cfg OidcVerifyCfg)) -> (res/Result OidcIdTokenClaims str)
+    (let ((pre (token-pre-error token cfg)))
+      (if (not (null pre))
+        (res/Err pre)
+        (let ((dots (jws-dots token)))
+          (if (null dots)
+            (res/Err "oidc: id_token must have three nonempty segments")
+            (builtin-verify token dots key cfg))))))
+
+  ;; ---------------------------------------------------------------------------
+  ;; 8. ID Token Validation over a JWKS (RFC 7517 / 7518 / 8037, OIDC Core 1.0 section 10.1)
+  ;; ---------------------------------------------------------------------------
+
+  ;; True iff alg is one of the asymmetric JWS algorithms webauth verifies against a JWKS.
+  (def- jwks-alg-p ((alg str)) -> bool
+    (or (equal alg "RS256") (equal alg "RS384") (equal alg "RS512") (equal alg "PS256") (equal alg "PS384")
+        (equal alg "PS512") (equal alg "ES256") (equal alg "ES384") (equal alg "ES512") (equal alg "EdDSA")))
+
+  ;; JWKS allow-list policy (nil when usable): non-empty, never none, never HMAC (a public JWK must never be usable
+  ;; as an HMAC secret), and only algorithms webauth can verify against a public key.
+  (def- jwks-algs-error ((algs (list str))) -> (? str)
+    (cond
+      ((null algs) "oidc: allowed-algs must not be empty")
+      ((equal (wt/ascii-lower (car algs)) "none") "oidc: allowed-algs must not contain none")
+      ((and (fx>= (len (car algs)) 2) (equal (wt/ascii-lower (sub (car algs) 0 2)) "hs"))
+       "oidc: allowed-algs must not contain HMAC algorithms for JWKS verification (key confusion refused)")
+      ((not (jwks-alg-p (car algs))) (cat "oidc: unsupported JWKS algorithm: " (sanitize-text (car algs))))
+      ((null (cdr algs)) nil)
+      (t (jwks-algs-error (cdr algs)))))
+
+  ;; OIDC Core 1.0 section 10.1: a JWKS holding more than one key requires a JOSE kid. Malformed tokens yield nil
+  ;; here so the shared hook path reports the precise structural error.
+  (def- jwks-kid-error ((token str) (ks webauth/Jwks) (algs (list str))) -> (? str)
+    (if (fx<= (webauth/jwks-key-count ks) 1)
+      nil
+      (let ((dots (jws-dots token)))
+        (if (null dots)
+          nil
+          (match (header-check (sub token 0 (car dots)) algs)
+            ((res/Err _) nil)
+            ((res/Ok ak) (if (null (cdr ak)) "oidc: kid is required when the JWKS holds more than one key" nil)))))))
+
+  ;; Verify an ID Token against a parsed JWKS and a pinned asymmetric allow-list: the JOSE header never selects the
+  ;; key type, untrusted header key material is refused, then every OIDC Core 1.0 section 3.1.3.7 claim is enforced.
+  (def oidc-verify-id-token-jwks ((token str) (ks webauth/Jwks) (allowed-algs (list str)) (cfg OidcVerifyCfg))
+    -> (res/Result OidcIdTokenClaims str)
+    (let ((pre (token-pre-error token cfg))
+          (ae (jwks-algs-error allowed-algs)))
+      (cond
+        ((not (null pre)) (res/Err pre))
+        ((not (null ae)) (res/Err ae))
+        ((fx< (webauth/jwks-key-count ks) 1) (res/Err "oidc: JWKS holds no usable signing key"))
+        (t
+         (let ((ke (jwks-kid-error token ks allowed-algs)))
+           (if (not (null ke))
+             (res/Err ke)
+             (let (((verify OidcSigVerifier)
+                    (lambda ((alg str) (kid (? str)) (inp str) (sig str)) -> (res/Result bool str)
+                      (webauth/jwks-verify-sig ks allowed-algs alg kid inp sig))))
+               (oidc-verify-id-token-with-hook token allowed-algs verify cfg))))))))
+
+  ;; Parse a strict RFC 7517 JWKS JSON document (fail closed on any malformed, private or symmetric key) and verify
+  ;; an ID Token against it with oidc-verify-id-token-jwks.
+  (def oidc-verify-id-token-jwks-json ((token str) (jwks-json str) (allowed-algs (list str)) (cfg OidcVerifyCfg))
+    -> (res/Result OidcIdTokenClaims str)
+    (let ((ae (jwks-algs-error allowed-algs)))
+      (if (not (null ae))
+        (res/Err ae)
+        (match (webauth/jwks-parse jwks-json)
+          ((res/Err e) (res/Err (cat "oidc: malformed JWKS: " (sanitize-text e))))
+          ((res/Ok ks) (oidc-verify-id-token-jwks token ks allowed-algs cfg)))))))

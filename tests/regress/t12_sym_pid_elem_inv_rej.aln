@@ -1,0 +1,6 @@
+;; regress: modes=o1,o2,gc64k,eval
+;; Wave-T12 soundness: wrapping a typed actor handle in a container does not widen its invariant protocol, so
+;; `(pid 'get)` never becomes `(pid sym)` and sending `'post` through it stays a static error.
+(def bad-send ((p (pid 'get))) -> bool !actors
+  (let ((ps (list p))) (send (car ps) 'post)))
+(def main () -> i64 0)

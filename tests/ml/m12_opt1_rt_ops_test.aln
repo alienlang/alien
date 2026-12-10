@@ -1,0 +1,144 @@
+#!/usr/bin/env alien-run
+;;; Checks native SIMD quantization against a scalar build, including exact rounding ties,
+;;; subnormal scales, and layouts around the multi-row VNNI tile boundaries.
+;;; Usage: build/alien-run -O2 tests/ml/m12_opt1_rt_ops_test.aln SCALAR_DAEMON NATIVE_DAEMON
+;;; Repeat with ALIEN_ML_THREADS=1 and 8, and ALIEN_ML_QGEMM_IMPL=avx2 and avx512.
+
+(import ml.runtime :as rt)
+
+;; Unwraps an RPC result or reports the failing operation.
+(def- ok! ((label str) (r (pair sym any))) -> any
+  (if (eq (car r) 'ok)
+    (cdr r)
+    (error (cat label ": " (format-sexp r)))))
+
+;; Fails at the first differing tensor or hygiene check.
+(def- same! ((label str) (want any) (got any)) -> bool
+  (if (equal want got)
+    t
+    (error (cat "Mismatch: " label))))
+
+;; Exercises unit scale with signed ties, subnormal clamping, signed zero, and non-unit scales.
+(def- pack-values ((v !f32-vec) (i i64) (n i64) (span i64) (qmax f64)) -> !f32-vec
+  (if (fx= i n)
+    v
+    (let* ((j (fxmod i span))
+           (p (fxmod (fx/ i span) 4))
+           (neg (fx= (fxmod j 2) 0))
+           (center (fx- (fxmod (fx* j 7) 13) 6))
+           (edge (if (f64= qmax 127.0) 190.0 10.0))
+           (x (cond
+                ((fx= p 1) (f64* (if neg (f64- 0.0 edge) edge) 1.401298464324817e-45))
+                ((fx= p 2) (if neg -0.0 0.0))
+                ((fx= p 3) (f64* (f64 center) 0.125))
+                ((fx= j 0) qmax)
+                ((fx= j 1) (f64- qmax 0.5))
+                ((fx= j 2) (f64- 0.5 qmax))
+                (t (f64+ (f64 center) 0.5)))))
+      (pack-values (put v i x) (fx+ i 1) n span qmax))))
+
+;; Fills rows with binary fractions, alternating extremes, or an all-zero fallback row.
+(def- activations ((v !f32-vec) (i i64) (n i64) (k i64) (zero bool) (extreme bool)) -> !f32-vec
+  (if (fx= i n)
+    v
+    (let* ((row (fx/ i k))
+           (x (cond
+                ((and zero (fx= row 1)) 0.0)
+                (extreme (if (fx= (fxmod row 2) 0) 1.0 -1.0))
+                (t (f64* 0.03125 (f64 (fx- (fxmod (fx* i 13) 251) 125)))))))
+      (activations (put v i x) (fx+ i 1) n k zero extreme))))
+
+;; Varies both K lanes and weight rows so the VNNI dot and column routing cannot pass on zeroes.
+(def- weight-values ((v !u8-vec) (i i64) (n i64) (k i64)) -> !u8-vec
+  (if (fx= i n)
+    v
+    (let* ((col (fx/ i k))
+           (j (fxmod i k))
+           (w (fxmod (fx+ (fx* col 53) (fx* j 13)) 256)))
+      (weight-values (put v i w) (fx+ i 1) n k))))
+
+;; Downloads packed bytes and f32 scale bytes, releasing all inputs and outputs.
+(def- pack-case! ((s rt/RtSession) (scheme sym) (g i64) (n i64) (k i64)) -> (pair str str) (!io !fs !net !try)
+  (let* ((size (fx* n k))
+         (data (pack-values (f32-vec-make size 0.0) 0 size (if (fx= g 0) k g) (if (fx= g 0) 127.0 7.0)))
+         (a (ok! "upload weights" (rt/rt-upload-f32 s data)))
+         (w (ok! "pack weights" (rt/rt-quant-pack-w! s scheme a n k g)))
+         (sc (ok! "pack scales" (rt/rt-quant-pack-s! s scheme a n k g)))
+         (wb (ok! "packed weights" (rt/rt-download-bytes s w)))
+         (sb (ok! "packed scales" (rt/rt-download-bytes s sc))))
+    (ok! "free weight input" (rt/rt-free s a))
+    (ok! "free packed weights" (rt/rt-free s w))
+    (ok! "free packed scales" (rt/rt-free s sc))
+    (cons wb sb)))
+
+;; Exercises signed weight bytes and scales; all 0x7f weights reach the raw accumulator bound.
+(def- vnni-case! ((s rt/RtSession) (m i64) (n i64) (k i64) (zero bool) (extreme bool)) -> str (!io !fs !net !try)
+  (let* ((mk (fx* m k))
+         (nk (fx* n k))
+         (a (ok! "upload activations" (rt/rt-upload-f32 s (activations (f32-vec-make mk 0.0) 0 mk k zero extreme))))
+         (w (ok! "weight bytes" (if extreme
+                                 (rt/rt-fill s 'u8 nk 127)
+                                 (rt/rt-upload-bytes s 'u8 nk (weight-values (u8-vec-make nk 0) 0 nk k)))))
+         (sc (ok! "weight scales" (rt/rt-upload-f32 s (activations (f32-vec-make n 0.0) 0 n n nil nil))))
+         (y (ok! "q8_vnni output" (rt/rt-qgemm! s 'q8_vnni a w sc m n k)))
+         (data (ok! "download output" (rt/rt-download-bytes s y))))
+    (ok! "free activations" (rt/rt-free s a))
+    (ok! "free weight bytes" (rt/rt-free s w))
+    (ok! "free weight scales" (rt/rt-free s sc))
+    (ok! "free output" (rt/rt-free s y))
+    data))
+
+;; Compares all tile sizes, M=1, and the M=33 generic fallback using fixed K and N.
+(def- vnni-shapes! ((scalar rt/RtSession) (native rt/RtSession) (k i64) (n i64) (rows (list i64))) -> bool (!io !fs !net !try)
+  (if (null rows)
+    t
+    (let* ((m (car rows))
+           (tag (cat "q8_vnni M=" (str m) " N=" (str n) " K=" (str k))))
+      (same! tag (vnni-case! scalar m n k nil nil) (vnni-case! native m n k nil nil))
+      (vnni-shapes! scalar native k n (cdr rows)))))
+
+;; Asserts all test-owned handles were released before shutting down the daemon.
+(def- check-handles! ((s rt/RtSession)) -> bool (!io !net !try)
+  (same! "active_handles == 0" "0" (get-or (ok! "INFO" (rt/rt-info s)) "active_handles" "missing")))
+
+;; Drops runtime entrypoint and heap flags, retaining positional arguments after --.
+(def- test-args ((args (list str))) -> (list str)
+  (cond
+    ((null args) nil)
+    ((equal (car args) "--") (cdr args))
+    ((and (pairp (cdr args)) (or (equal (car args) "--call") (equal (car args) "--gc-size")))
+     (test-args (cdr (cdr args))))
+    (t args)))
+
+;; Runs the full matrix on externally supplied, separately built runtime binaries.
+(def xa-cli-main () -> i64 (!io !fs !net !exec !try)
+  (let ((args (test-args (cdr (sys-argv)))))
+    (if (not (fx= (length args) 2))
+      (error "Expected paths to scalar and native runtime daemons")
+      (let* ((scalar (ok! "start scalar" (rt/rt-start (car args) "cpu")))
+             (native (ok! "start native" (rt/rt-start (car (cdr args)) "cpu")))
+             (result
+               (xa-try
+                 (lambda ()
+                   (same! "q8 packed vector and scalar tail" (pack-case! scalar 'q8_0 0 29 97) (pack-case! native 'q8_0 0 29 97))
+                   (same! "q4_g32 packed nibbles" (pack-case! scalar 'q4_g32 32 29 128) (pack-case! native 'q4_g32 32 29 128))
+                   (same! "q4_g64 packed nibbles" (pack-case! scalar 'q4_g64 64 29 128) (pack-case! native 'q4_g64 64 29 128))
+                   (same! "q4_g128 packed nibbles" (pack-case! scalar 'q4_g128 128 29 128) (pack-case! native 'q4_g128 128 29 128))
+                   (vnni-shapes! scalar native 128 19 '(1 2 3 4 5 6 7 8 9 13 31 32 33))
+                   (vnni-shapes! scalar native 129 19 '(2 5))
+                   (vnni-shapes! scalar native 16384 67 '(5))
+                   (vnni-shapes! scalar native 16448 19 '(2))
+                   (same! "q8_vnni max positive and negative raw dots"
+                          (vnni-case! scalar 5 67 16384 nil t) (vnni-case! native 5 67 16384 nil t))
+                   ;; Large enough for eight workers, with one final tail column.
+                   (vnni-shapes! scalar native 2048 513 '(5))
+                   (same! "q8_vnni mixed zero rows" (vnni-case! scalar 5 513 2048 t nil) (vnni-case! native 5 513 2048 t nil))
+                   (check-handles! scalar)
+                   (check-handles! native)))))
+        (ok! "stop scalar" (rt/rt-stop scalar))
+        (ok! "stop native" (rt/rt-stop native))
+        (if (eq (at result 0) 'ok)
+          (progn
+            (print "[PASS] m12_opt1_rt_ops_test: packed bytes and VNNI bit-exact, active_handles=0")
+            0)
+          (error (format-sexp (at result 1))))))))

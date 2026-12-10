@@ -1,0 +1,213 @@
+;;; tests/ml/m12_recsys_bug_c1_test.aln -- RecSys bug-hunt cycle 1 deterministic regressions
+;;;
+;;; Each check reproduces a bug found by the cycle-1 adversarial hunt and fails on the
+;;; pre-fix code. ALIEN_M12_RT_BIN overrides the alien-ml-rt daemon (e.g. a sanitizer build).
+
+(import sh :as sh)
+(import str :as strx)
+(import ml.ann :as ann)
+(import ml.featprep :as fp)
+(import ml.featprep_rt :as prep)
+(import ml.runtime :as rt)
+(import ml.tensor :as ten)
+(import ml.ops :as ops)
+(import ml.recsys :as rec)
+
+;; Fails with both sides when a regression value differs from the fixed behavior.
+(def- same ((where str) (expected any) (actual any)) -> bool
+  (if (equal expected actual) t
+    (error (cat where ": expected " (str expected) ", got " (str actual)))))
+
+;; Unwraps an RPC result, turning a daemon failure into a test failure.
+(def- ok ((r (pair sym any))) -> any
+  (if (eq (car r) 'ok) (cdr r) (error (str (cdr r)))))
+
+;; Builds an i64-vec from a list literal.
+(def- iv ((xs (list i64))) -> i64-vec
+  (i64-vec-from-list xs))
+
+;; ANN metrics: a query whose truth is the -1 padding (no neighbor survives a filter) must not
+;; count as a hit or a rank-1 reciprocal rank against a padded result row, and a truth id
+;; repeated by duplicate external ids counts once in k-recall@k (set intersection).
+(def- test-ann-metrics () -> bool
+  (let* ((pad (iv (list -1 -1)))
+         (dup-labels (iv (list 5 7)))
+         (dup-truth (iv (list 5 5)))
+         (labels (iv (list 3 4 9 -1)))
+         (truth (iv (list 4 9 9 3))))
+    (same "hit-rate ignores -1 truth" 0.0 (ann/ann-hit-rate-at-k pad 2 pad 2 1 2))
+    (same "mrr ignores -1 truth" 0.0 (ann/ann-mrr pad 2 pad 2 1))
+    (same "recall ignores -1 truth" 0.0 (ann/ann-recall-at-k pad 2 pad 2 1 2))
+    (same "recall counts a duplicated truth id once" 0.5 (ann/ann-recall-at-k dup-labels 2 dup-truth 2 1 2))
+    (same "hit-rate on valid rows" 1.0 (ann/ann-hit-rate-at-k labels 2 truth 2 2 2))
+    (same "mrr on valid rows" 0.75 (ann/ann-mrr labels 2 truth 2 2))
+    (same "recall on valid rows" 0.5 (ann/ann-recall-at-k labels 2 truth 2 2 2))
+    (same "mixed padded and valid queries" 0.5
+          (ann/ann-hit-rate-at-k (iv (list 4 -1 -1 -1)) 2 (iv (list 4 -1 -1 -1)) 2 2 2))))
+
+;; True when thunk raises, so a truncated backing vector is rejected instead of read past its end.
+(def- raises ((where str) (thunk (fn () any))) -> bool (!try)
+  (if (eq (at (xa-try thunk) 0) 'err) t (error (cat where ": expected an error"))))
+
+;; ANN metric shape edges: k, lk or gk <= 0 gives 0.0 instead of indexing an empty row, a scan never
+;; crosses into the next query's row when k exceeds a row stride, and truncated vectors raise.
+(def- test-ann-edges () -> bool (!try)
+  (let* ((empty (iv nil))
+         (v2 (iv (list 1 2)))
+         (q2-labels (iv (list 10 20 30 40 10 99)))
+         (q2-gt (iv (list 30 99 10 99 10 99)))
+         (wide-labels (iv (list 1 2 3 9 9 9)))
+         (narrow-gt (iv (list 1 2 3 0)))
+         (short (iv (list 1 2 3))))
+    (same "hit-rate k=0 on empty rows" 0.0 (ann/ann-hit-rate-at-k empty 0 empty 0 1 0))
+    (same "hit-rate k=0" 0.0 (ann/ann-hit-rate-at-k v2 2 v2 2 1 0))
+    (same "recall k=0" 0.0 (ann/ann-recall-at-k v2 2 v2 2 1 0))
+    (same "recall gk=0" 0.0 (ann/ann-recall-at-k v2 2 empty 0 1 2))
+    (same "hit-rate gk=0" 0.0 (ann/ann-hit-rate-at-k v2 2 empty 0 1 2))
+    (same "mrr gk=0" 0.0 (ann/ann-mrr v2 2 empty 0 1))
+    (same "hit-rate lk=0" 0.0 (ann/ann-hit-rate-at-k empty 0 v2 2 1 1))
+    (same "recall lk=0" 0.0 (ann/ann-recall-at-k empty 0 v2 2 1 1))
+    (same "mrr lk=0" 0.0 (ann/ann-mrr empty 0 v2 2 1))
+    (same "hit-rate k > lk stays in its row" 0.0 (ann/ann-hit-rate-at-k q2-labels 2 q2-gt 2 2 3))
+    (same "recall k > lk stays in its row" 0.0 (ann/ann-recall-at-k q2-labels 2 q2-gt 2 2 3))
+    (same "recall k > lk keeps the nq*k denominator" (f64/ 2.0 3.0) (ann/ann-recall-at-k v2 2 v2 2 1 3))
+    (same "recall k > gk stays in its truth row" (f64/ 1.0 6.0) (ann/ann-recall-at-k wide-labels 3 narrow-gt 1 2 3))
+    (same "hit-rate k > gk" 0.5 (ann/ann-hit-rate-at-k wide-labels 3 narrow-gt 1 2 3))
+    (same "recall last row k > lk and k > gk" 0.5 (ann/ann-recall-at-k v2 1 v2 1 2 2))
+    (raises "recall truncated labels" (lambda () (ann/ann-recall-at-k short 2 q2-gt 2 2 2)))
+    (raises "recall truncated gt" (lambda () (ann/ann-recall-at-k q2-labels 2 short 2 2 2)))
+    (raises "hit-rate truncated labels" (lambda () (ann/ann-hit-rate-at-k short 2 q2-gt 2 2 2)))
+    (raises "hit-rate truncated gt" (lambda () (ann/ann-hit-rate-at-k q2-labels 2 short 2 2 2)))
+    (raises "mrr truncated labels" (lambda () (ann/ann-mrr short 2 q2-gt 2 2)))
+    (raises "mrr truncated gt" (lambda () (ann/ann-mrr q2-labels 2 short 2 2)))))
+
+;; Parses a decimal INFO field.
+(def- s-int ((x str)) -> i64
+  (let ((v (strx/parse-int-strict x))) (if (null v) (error (cat "bad INFO integer: " x)) v)))
+
+;; Collects v[i..] into a list, building it backwards.
+(def- ivec-list ((v i64-vec) (i i64) (acc (list i64))) -> (list i64)
+  (if (fx< i 0) acc (ivec-list v (fx- i 1) (cons (i64-vec-ref v i) acc))))
+
+;; Reads the i64 elements of a whole daemon buffer as a list.
+(def- handle-i64s ((sess rt/RtSession) (h i64)) -> (list i64) (!io !fs-ro !net !try)
+  (let ((v (ok (rt/rt-download-i64 sess h))))
+    (ivec-list v (fx- (i64-vec-len v) 1) nil)))
+
+;; FeatureSpec inputs that are row-prefix views of larger daemon buffers (a contiguous t-slice at
+;; offset 0 keeps the parent handle) must be read as exactly the viewed elements. The pre-fix
+;; executor borrowed the parent handle: a sliced CsrBag returned offset words as list values, and
+;; a sliced ID or dense column produced outputs sized by the parent buffer.
+(def- test-featprep-views ((sess rt/RtSession)) -> bool (!io !fs !fs-ro !net !try)
+  (let* ((seed (cons 23 0))
+         (full-off (ten/tensor-from-rt-handle (ok (rt/rt-upload-i64 sess (iv (list 0 2 4 6)))) 'i64 (list 4)))
+         (full-val (ten/tensor-from-rt-handle (ok (rt/rt-upload-i64 sess (iv (list 11 12 13 14 15 16)))) 'i64 (list 6)))
+         (ids (ten/tensor-from-rt-handle (ok (rt/rt-arange sess 'i64 10)) 'i64 (list 10)))
+         (dense (ten/tensor-from-rt-handle (ok (rt/rt-arange sess 'f32 10)) 'f32 (list 10)))
+         (bag (rec/make-csrbag 2 (ten/t-slice full-val 0 0 4) (ten/t-slice full-off 0 0 3) nil))
+         (cfg (f64-vec-from-list (list 0.0 -100.0 100.0 0.0 0.0 0.0 0.0 1.0)))
+         (spec (fp/make-featurespec
+                 (list (fp/make-densefeature "x" cfg))
+                 (list (fp/make-sparsefeature 'list (list "l") 'xxh64 seed 0 0 3 nil nil)
+                       (fp/make-sparsefeature 'ids (list "id") 'xxh64 seed 1000 0 0 nil nil))))
+         (cols (put (put (put (map) "x" (ten/t-slice dense 0 0 2)) "id" (ten/t-slice ids 0 0 2)) "l" bag))
+         (n0 (s-int (get (ok (rt/rt-info sess)) "active_handles")))
+         (batch (ok (prep/featprep-run! sess spec cols 2)))
+         (n1 (s-int (get (ok (rt/rt-info sess)) "active_handles")))
+         (lbag (car (prep/featurebatch-sparse batch)))
+         (ibag (car (cdr (prep/featurebatch-sparse batch))))
+         (dvals (ok (rt/rt-download-f32 sess (ten/tensor-rt-handle (prep/featurebatch-dense batch)))))
+         (ref-ids (list (fp/hash-bucket-ref (fp/hash-id-ref 'xxh64 (cons 0 0) seed) 1000)
+                        (fp/hash-bucket-ref (fp/hash-id-ref 'xxh64 (cons 1 0) seed) 1000))))
+    (same "materialized view temporaries are reclaimed" (len (prep/featurebatch-handles batch)) (fx- n1 n0))
+    (same "sliced CSR list offsets" (list 0 2 4)
+          (handle-i64s sess (ten/tensor-rt-handle (rec/csrbag-offsets lbag))))
+    (same "sliced CSR list values" (list 11 12 13 14)
+          (handle-i64s sess (ten/tensor-rt-handle (rec/csrbag-values lbag))))
+    (same "sliced ID column hashes exactly its rows" ref-ids
+          (handle-i64s sess (ten/tensor-rt-handle (rec/csrbag-values ibag))))
+    (same "sliced dense column transforms exactly its rows" (list 0.0 1.0) (list (at dvals 0) (at dvals 1)))
+    (same "sliced dense output length" 2 (f32-vec-len dvals))))
+
+;; Lists the f32 elements of a downloaded vector.
+(def- f32-list ((v f32-vec) (i i64) (acc (list f64))) -> (list f64)
+  (if (fx< i 0) acc (f32-list v (fx- i 1) (cons (at v i) acc))))
+
+;; Runs a one-column dense FeatureSpec over x and returns its output values, checking that only
+;; the batch's own handles survive (every materialized view temporary is reclaimed).
+(def- dense-values ((sess rt/RtSession) (where str) (x ten/Tensor) (rows i64)) -> (list f64) (!io !fs !fs-ro !net !try)
+  (let* ((cfg (f64-vec-from-list (list 0.0 -100.0 100.0 0.0 0.0 0.0 0.0 1.0)))
+         (spec (fp/make-featurespec (list (fp/make-densefeature "x" cfg)) nil))
+         (n0 (s-int (get (ok (rt/rt-info sess)) "active_handles")))
+         (batch (ok (prep/featprep-run! sess spec (put (map) "x" x) rows)))
+         (n1 (s-int (get (ok (rt/rt-info sess)) "active_handles")))
+         (h (ten/tensor-rt-handle (prep/featurebatch-dense batch)))
+         (vals (f32-list (ok (rt/rt-download-f32 sess h)) (fx- rows 1) nil))
+         (kept (len (prep/featurebatch-handles batch))))
+    (same (cat where ": leaked handles") kept (fx- n1 n0))
+    (ok (rt/rt-free sess h))
+    vals))
+
+;; Daemon views that are not plain row-prefix slices reach tensor-handle! as lazy nodes with no
+;; storage (t-contiguous of an offset slice, t-reshape of a column slice, an op over daemon
+;; handles). The pre-fix executor sent them to ml-upload-tensor!, which failed in ml-eval-pure.
+(def- test-featprep-lazy-views ((sess rt/RtSession)) -> bool (!io !fs !fs-ro !net !try)
+  (let* ((seed (cons 23 0))
+         (h10 (ok (rt/rt-arange sess 'f32 10)))
+         (h8 (ok (rt/rt-arange sess 'f32 8)))
+         (hid (ok (rt/rt-arange sess 'i64 10)))
+         (f10 (ten/tensor-from-rt-handle h10 'f32 (list 10)))
+         (f2d (ten/tensor-from-rt-handle h8 'f32 (list 4 2)))
+         (ids (ten/tensor-from-rt-handle hid 'i64 (list 10)))
+         (s3 (ten/t-slice f10 0 0 3))
+         (ispec (fp/make-featurespec nil (list (fp/make-sparsefeature 'ids (list "id") 'xxh64 seed 1000 0 0 nil nil))))
+         (fail-spec (fp/make-featurespec
+                      (list (fp/make-densefeature "x" (f64-vec-from-list (list 0.0 -100.0 100.0 0.0 0.0 0.0 0.0 1.0))))
+                      (list (fp/make-sparsefeature 'ids (list "missing") 'xxh64 seed 1000 0 0 nil nil)))))
+    (same "t-contiguous of an offset daemon slice" (list 2.0 3.0 4.0)
+          (dense-values sess "contiguous" (ten/t-contiguous (ten/t-slice f10 0 2 5)) 3))
+    (same "t-reshape of a daemon column slice" (list 1.0 3.0 5.0 7.0)
+          (dense-values sess "reshape" (ten/t-reshape (ten/t-slice f2d 1 1 2) (list 4)) 4))
+    (same "lazy op over daemon views" (list 0.0 2.0 4.0) (dense-values sess "lazy" (ops/t-add s3 s3) 3))
+    (let* ((n0 (s-int (get (ok (rt/rt-info sess)) "active_handles")))
+           (batch (ok (prep/featprep-run! sess ispec (put (map) "id" (ten/t-contiguous (ten/t-slice ids 0 3 5))) 2)))
+           (n1 (s-int (get (ok (rt/rt-info sess)) "active_handles")))
+           (ibag (car (prep/featurebatch-sparse batch))))
+      (same "offset ID view leaked handles" (len (prep/featurebatch-handles batch)) (fx- n1 n0))
+      (same "t-contiguous of an offset ID slice hashes exactly its rows"
+            (list (fp/hash-bucket-ref (fp/hash-id-ref 'xxh64 (cons 3 0) seed) 1000)
+                  (fp/hash-bucket-ref (fp/hash-id-ref 'xxh64 (cons 4 0) seed) 1000))
+            (handle-i64s sess (ten/tensor-rt-handle (rec/csrbag-values ibag)))))
+    (let* ((n0 (s-int (get (ok (rt/rt-info sess)) "active_handles")))
+           (r (prep/featprep-run! sess fail-spec (put (map) "x" (ten/t-contiguous (ten/t-slice f10 0 2 5))) 3))
+           (n1 (s-int (get (ok (rt/rt-info sess)) "active_handles"))))
+      (same "error after view materialization" 'err (car r))
+      (same "error path reclaims materialized views" 0 (fx- n1 n0)))))
+
+;; Resolves the daemon from ALIEN_M12_RT_BIN or builds ext/ml/build/alien-ml-rt.
+(def- daemon-bin () -> str (!fs !fs-ro !exec)
+  (let ((override (sh/getenv "ALIEN_M12_RT_BIN")))
+    (if (null override) (ok (rt/rt-build-daemon "." nil)) override)))
+
+;; Runs every cycle-1 regression and prints the suite marker on success.
+(def main () -> str (!io !fs !fs-ro !net !exec !try)
+  (let* ((r1 (xa-try (lambda () (test-ann-metrics))))
+         (_p1 (if (eq (at r1 0) 'ok)
+                (print "  [OK] C1-1 ANN hit-rate/MRR/recall padding and duplicate-id semantics")
+                (error (str (at r1 1)))))
+         (r1b (xa-try (lambda () (test-ann-edges))))
+         (_p1b (if (eq (at r1b 0) 'ok)
+                 (print "  [OK] C1-3 ANN metric k/lk/gk edges, row clamping and truncated vectors")
+                 (error (str (at r1b 1)))))
+         (sess (ok (rt/rt-start (daemon-bin) "cpu")))
+         (r2 (xa-try (lambda () (test-featprep-views sess))))
+         (r3 (xa-try (lambda () (test-featprep-lazy-views sess))))
+         (_stop (rt/rt-stop sess)))
+    (if (eq (at r2 0) 'ok)
+      (progn
+        (print "  [OK] C1-2 FeatureSpec row-prefix views of larger daemon buffers")
+        (if (eq (at r3 0) 'ok) nil (error (str (at r3 1))))
+        (print "  [OK] C1-4 FeatureSpec lazy daemon views (t-contiguous, t-reshape, ops)")
+        (print "M12_RECSYS_BUG_C1_ALL_PASSED")
+        "M12_RECSYS_BUG_C1_ALL_PASSED")
+      (error (str (at r2 1))))))

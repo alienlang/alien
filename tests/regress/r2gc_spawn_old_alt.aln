@@ -1,0 +1,19 @@
+;; regress: modes=o1,o2,gc64k,eval
+;; R2-1: a spawned actor's capture region becomes its old-gen and old-alt (TC+64/72) must stay empty. When old-alt
+;; aliased the capture region, the child's first major GC unmapped it while old-alt still named it, and the next GC
+;; swapped the dead mapping in as the nursery (portable runtime SIGSEGV). The capture (~2.5 MB) exceeds the 2 MiB child
+;; nursery, so the stale alias would always be swapped in at the default heap size.
+(def make-junk (n acc)
+  (if (<= n 0) acc (make-junk (- n 1) (cons (vec n (+ n 1) (+ n 2)) acc))))
+(def alloc-junk (n acc)
+  (if (<= n 0) acc (alloc-junk (- n 1) (cons n acc))))
+(def main () !actors
+  (let* ((big (make-junk 40000 nil))
+         (me (self))
+         (_p (spawn
+               (lambda ()
+                 (let* ((a (make-junk 40000 nil)) (b (make-junk 40000 nil))
+                        (c (alloc-junk 100000 nil)) (d (alloc-junk 100000 nil)))
+                   (send me (list (length big) (length a) (length b) (length c) (length d)))))
+               nil)))
+    (recv)))

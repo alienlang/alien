@@ -1,0 +1,172 @@
+;;; bench/db/bench_vector_alndb.aln -- AlienDB Vector Search Benchmark
+;;; Measures HNSW, IVF-SQ8 and Flat SIMD build time, QPS and Recall@10 on the same LCG dataset as
+;;; bench/db/bench_vector_oss.cpp (Flat is reported for the batch API and for one query per call). Timed regions
+;;; contain only index work: exact ground truth is computed once, outside every timer, exactly like the C++ side.
+;;; Run with: build/alien --lib-dir lib --file bench/db/bench_vector_alndb.aln --run main -O2 --caps io --strict-types
+;;; Use --run main-clustered for the clustered dataset variant (64 Gaussian-like blobs).
+
+(import db.vector :as vec)
+
+;; LCG step matching the C++ benchmark for identical datasets.
+(def- lcg-next ((state i64)) -> i64
+  (fxand (fx+ (fx* state 1103515245) 12345) 1073741823))
+
+;; Fill lanes i..dim-1 of a fresh vector with uniform [-1, 1) values; returns (vec . state).
+(def- gv-loop ((dim i64) (i i64) (st i64) (v !f32-vec)) -> (pair f32-vec i64)
+  (if (>= i dim) (cons v st)
+    (let* ((ns (lcg-next st)))
+      (gv-loop dim (+ i 1) ns (f32-vec-set v i (- (/ (f64 ns) 536870912.0) 1.0))))))
+
+;; Generate n uniform vectors in order; returns (list . final-state).
+(def- gvs-loop ((n i64) (dim i64) (st i64) (acc (list f32-vec))) -> (pair (list f32-vec) i64)
+  (if (<= n 0) (cons (reverse acc) st)
+    (let* ((vp (gv-loop dim 0 st (f32-vec-make dim 0.0))))
+      (gvs-loop (- n 1) dim (cdr vp) (cons (car vp) acc)))))
+
+;; Clustered variant: 64 uniform centers, each point = center + 0.15 * uniform noise.
+(def- clustered ((pts (list f32-vec)) (centers (vec f32-vec)) (i i64) (acc (list f32-vec)))
+    -> (list f32-vec)
+  (if (null pts) (reverse acc)
+    (clustered (cdr pts) centers (+ i 1)
+      (cons (f32-vec-add (vec-ref centers (fxand (fx* i 2654435761) 63)) (f32-vec-scale (car pts) 0.15))
+            acc))))
+
+;; Exact top-k ground truth ids (row-major nq*k) from the flat index; never timed.
+(def- ground-truth ((flat vec/FlatVecIndex) (qs (vec f32-vec)) (k i64) (i i64) (acc (list i64)))
+    -> i64-vec
+  (if (>= i (len qs)) (i64-vec-from-list (reverse acc))
+    (ground-truth flat qs k (+ i 1) (take-ids (vec/flat-vec-search flat (vec-ref qs i) k) k acc))))
+
+;; Push exactly k ids (padding with -1) onto acc in order.
+(def- take-ids ((xs (list (pair i64 f64))) (k i64) (acc (list i64))) -> (list i64)
+  (cond
+    ((<= k 0) acc)
+    ((null xs) (take-ids nil (- k 1) (cons -1 acc)))
+    (t (take-ids (cdr xs) (- k 1) (cons (car (car xs)) acc)))))
+
+;; Recall@k of row-major approximate ids against ground truth.
+(def- recall ((got i64-vec) (gt i64-vec) (nq i64) (k i64)) -> f64
+  (/ (f64 (hits got gt k 0 (* nq k) 0)) (f64 (* nq k))))
+
+;; Count approximate ids that appear in the same query's exact row.
+(def- hits ((got i64-vec) (gt i64-vec) (k i64) (i i64) (n i64) (acc i64)) -> i64
+  (if (>= i n) acc
+    (let* ((row (* (fx/ i k) k))
+           (u (i64-vec-ref got i)))
+      (hits got gt k (+ i 1) n (if (and (>= u 0) (in-row gt row k u 0)) (+ acc 1) acc)))))
+
+;; True when u is among the k ids of the row starting at row.
+(def- in-row ((gt i64-vec) (row i64) (k i64) (u i64) (j i64)) -> bool
+  (cond ((>= j k) nil) ((= (i64-vec-ref gt (+ row j)) u) t) (t (in-row gt row k u (+ j 1)))))
+
+;; Single-shot HNSW search loop (one fresh scratch per query), returning ids row-major.
+(def- hnsw-single ((h vec/HnswIndex) (qs (vec f32-vec)) (k i64) (ef i64) (i i64) (acc (list i64)))
+    -> i64-vec
+  (if (>= i (len qs)) (i64-vec-from-list (reverse acc))
+    (hnsw-single h qs k ef (+ i 1) (take-ids (vec/hnsw-search h (vec-ref qs i) k ef) k acc))))
+
+;; Flat exact search loop returning ids row-major.
+(def- flat-loop ((f vec/FlatVecIndex) (qs (vec f32-vec)) (k i64) (i i64) (acc (list i64))) -> i64-vec
+  (if (>= i (len qs)) (i64-vec-from-list (reverse acc))
+    (flat-loop f qs k (+ i 1) (take-ids (vec/flat-vec-search f (vec-ref qs i) k) k acc))))
+
+;; Filtered (10% selectivity) HNSW loop; returns the number of results.
+(def- filt-loop ((h vec/HnswIndex) (qs (vec f32-vec)) (k i64) (ef i64) (i i64) (acc i64)) -> i64
+  (if (>= i (len qs)) acc
+    (filt-loop h qs k ef (+ i 1)
+      (+ acc (length (vec/hnsw-search-filtered h (vec-ref qs i) k ef
+                       (lambda ((nid i64)) (= (fxand nid 9) 0))))))))
+
+;; Elapsed milliseconds since t0.
+(def- ms-since ((t0 i64)) -> f64 !io
+  (/ (f64 (- (sys-time-ns) t0)) 1000000.0))
+
+;; Print one result line: label, ms, QPS, recall.
+(def- report ((label str) (ms f64) (nq i64) (r f64)) -> i64 !io
+  (progn
+    (print (cat label (f64->str ms) " ms, " (f64->str (/ (f64 nq) (/ ms 1000.0))) " QPS, "
+             (f64->str (/ ms (f64 nq))) " ms/query, Recall@10=" (f64->str r) "\n"))
+    0))
+
+;; Run every index over one dataset.
+(def- run-suite ((data (vec f32-vec)) (qs (vec f32-vec)) (n i64) (dim i64)) -> i64 !io
+  (let* ((nq (len qs)) (k 10) (m 16) (ef-con 100) (ef-search 64) (nlist 32) (nprobe 8)
+         (ids (i64-vec-from-list (id-list (- n 1) nil)))
+         (t0 (sys-time-ns))
+         (flat (vec/flat-vec-build (vec/VecDistL2) dim ids data))
+         (_ (print (cat "Flat build: " (f64->str (ms-since t0)) " ms\n")))
+         (gt (ground-truth flat qs k 0 nil))
+         (t1 (sys-time-ns))
+         (hnsw (vec/hnsw-build-batch (vec/VecDistL2) dim m ef-con data))
+         (_ (print (cat "HNSW build: " (f64->str (ms-since t1)) " ms\n")))
+         (t2 (sys-time-ns))
+         (ivf (vec/ivfsq8-build (vec/VecDistL2) dim nlist ids data 20))
+         (_ (print (cat "IVF-SQ8 build: " (f64->str (ms-since t2)) " ms\n")))
+         (_ (print "\n--- Query Benchmarks (search only; ground truth untimed) ---\n"))
+         (t3 (sys-time-ns))
+         (fr (vec/flat-vec-search-batch flat qs k))
+         (_ (report "Flat exact batch:  " (ms-since t3) nq (recall fr gt nq k)))
+         (t3s (sys-time-ns))
+         (frs (flat-loop flat qs k 0 nil))
+         (_ (report "Flat exact single: " (ms-since t3s) nq (recall frs gt nq k)))
+         (_ (vec/hnsw-search-batch hnsw qs k ef-search))
+         (t4 (sys-time-ns))
+         (hr (vec/hnsw-search-batch hnsw qs k ef-search))
+         (_ (report "HNSW batch ef=64:  " (ms-since t4) nq (recall hr gt nq k)))
+         (t5 (sys-time-ns))
+         (hs (hnsw-single hnsw qs k ef-search 0 nil))
+         (_ (report "HNSW single ef=64: " (ms-since t5) nq (recall hs gt nq k)))
+         (_ (sweep-ef hnsw qs gt k (list 16 24 32 48 96 128)))
+         (t6 (sys-time-ns))
+         (ir (vec/ivfsq8-search-batch ivf qs k nprobe))
+         (_ (report "IVF-SQ8 nprobe=8:  " (ms-since t6) nq (recall ir gt nq k)))
+         (_ (sweep-probe ivf qs gt k (list 4 12 16 20 24)))
+         (t7 (sys-time-ns))
+         (fc (filt-loop hnsw qs k ef-search 0 0)))
+    (report "HNSW filtered 10%: " (ms-since t7) nq (/ (f64 fc) (f64 (* nq k))))))
+
+;; HNSW ef sweep (batch path) for the recall/QPS curve.
+(def- sweep-ef ((h vec/HnswIndex) (qs (vec f32-vec)) (gt i64-vec) (k i64) (efs (list i64))) -> i64 !io
+  (if (null efs) 0
+    (let* ((t0 (sys-time-ns))
+           (r (vec/hnsw-search-batch h qs k (car efs)))
+           (_ (report (cat "HNSW batch ef=" (str (car efs)) ": ") (ms-since t0) (len qs)
+                (recall r gt (len qs) k))))
+      (sweep-ef h qs gt k (cdr efs)))))
+
+;; IVF nprobe sweep for the recall/QPS curve.
+(def- sweep-probe ((ix vec/IvfSq8Index) (qs (vec f32-vec)) (gt i64-vec) (k i64) (ps (list i64)))
+    -> i64 !io
+  (if (null ps) 0
+    (let* ((t0 (sys-time-ns))
+           (r (vec/ivfsq8-search-batch ix qs k (car ps)))
+           (_ (report (cat "IVF-SQ8 nprobe=" (str (car ps)) ": ") (ms-since t0) (len qs)
+                (recall r gt (len qs) k))))
+      (sweep-probe ix qs gt k (cdr ps)))))
+
+;; Ids 0..i in order.
+(def- id-list ((i i64) (acc (list i64))) -> (list i64)
+  (if (< i 0) acc (id-list (- i 1) (cons i acc))))
+
+;; Generate the dataset for mode and run the full suite.
+(def- bench ((mode str)) -> i64 !io
+  (let* ((n 10000) (dim 128) (nq 1000)
+         (_ (print "=== AlienDB Vector Search Benchmark ===\n"))
+         (_ (print (cat "dataset=" mode " N=" (str n) " dim=" (str dim) " queries=" (str nq)
+                     " K=10 M=16 ef_con=100 ef_search=64\n")))
+         (dp (gvs-loop n dim 42 nil))
+         (qp (gvs-loop nq dim (cdr dp) nil))
+         (cp (gvs-loop 64 dim 7777 nil))
+         (centers (apply vec (car cp)))
+         (cl (equal mode "clustered"))
+         (data (apply vec (if cl (clustered (car dp) centers 0 nil) (car dp))))
+         (qs (apply vec (if cl (clustered (car qp) centers 5 nil) (car qp)))))
+    (run-suite data qs n dim)
+    (print "\n=== AlienDB Benchmark Complete ===\n")
+    0))
+
+;; Uniform [-1, 1)^128 dataset (identical to bench_vector_oss.cpp).
+(def main () -> i64 !io (bench "uniform"))
+
+;; Clustered dataset variant.
+(def main-clustered () -> i64 !io (bench "clustered"))

@@ -1,0 +1,5 @@
+#!/bin/sh
+# macOS userland emulation stub (tests/multi_target/macos_host_test.aln): BSD mv has no -T; -fh maps to GNU -fT.
+if [ "${1-}" = -fh ]; then shift; exec /opt/gnu/mv -fT "$@"; fi
+for a in "$@"; do case $a in --) break;; -*T*) echo "mv: illegal option -- T" >&2; exit 64;; esac; done
+exec /opt/gnu/mv "$@"

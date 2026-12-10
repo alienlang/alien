@@ -1,0 +1,45 @@
+;; regress: modes=o1,o2,gc64k
+;; 3000-deep car-nested quote plus a 200-pair wide vector: on a 64 KiB heap, constant init allocates past the nursery,
+;; so rt_freeze_const_globals cannot retire the init prefix and deep-copies through rt_w1s_freeze_val_nolock. Verifies
+;; O(1)-stack iterative freezing and worklist growth past 128 entries on both x86-64 and AArch64 (via implicit a64 mode).
+
+;; Expand to an n-deep car-nested quoted list wrapping leaf.
+(defmacro r40-deep-car (n leaf)
+  (let ((loop (lambda (self k acc)
+                (if (fx<= k 0) acc (self self (fx- k 1) (list acc))))))
+    (list 'quote (loop loop (fx- n 1) leaf))))
+
+;; Expand to a quoted vector of n pairs `(i . (+ i 1))` exercising worklist growth past 128 entries.
+(defmacro r40-wide-pairs (n)
+  (let ((loop (lambda (self i acc)
+                (if (fx< i 0) acc (self self (fx- i 1) (cons (cons i (fx+ i 1)) acc))))))
+    (list 'quote (apply vec (loop loop (fx- n 1) nil)))))
+
+;; 3000-deep car-nested quote (>64 KiB alone in nursery).
+(def- dq ()
+  (r40-deep-car 3000 (alpha beta #(1 2 3))))
+
+;; 200-pair quoted vector (>128 inline worklist capacity).
+(def- wvec ()
+  (r40-wide-pairs 200))
+
+;; Count car-nesting depth iteratively.
+(def- uc (x n)
+  (if (pairp x) (uc (car x) (fx+ n 1)) n))
+
+;; Return the innermost non-pair-car list.
+(def- inner (x)
+  (if (pairp (car x)) (inner (car x)) x))
+
+;; Sum all `(car p) + (cdr p)` elements of vector v.
+(def- sum-pairs (v i n acc)
+  (if (fx>= i n)
+    acc
+    (let ((p (at v i)))
+      (sum-pairs v (fx+ i 1) n (fx+ acc (fx+ (car p) (cdr p)))))))
+
+;; Verify depth, payload, wide-vector sum, and constant identity across x86-64 and AArch64.
+(def main ()
+  (let ((d (dq))
+        (w (wvec)))
+    (list (uc d 0) (format-sexp (inner d)) (sum-pairs w 0 (len w) 0) (eq d (dq)) (eq w (wvec)))))

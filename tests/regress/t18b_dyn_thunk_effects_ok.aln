@@ -1,0 +1,10 @@
+;; regress: modes=o1,o2,gc64k,eval
+;; Wave-T18 B2: each thunk carries only its own method's effects: the pure method of an !fs instance is callable
+;; from a pure function through a (dyn (Store !fs)) value; the !fs method needs !fs.
+(trait (Store s !e) (size ((x s)) -> i64) (load ((x s) (k str)) -> str !e))
+(struct Dsk (dir str))
+(impl (Store Dsk !fs)
+  (def size ((x Dsk)) -> i64 (len (Dsk-dir x)))
+  (def load ((x Dsk) (k str)) -> str !fs (read-file (cat (Dsk-dir x) "/" k))))
+(def sz ((d (dyn (Store !fs)))) -> i64 (size d))
+(def main () -> i64 (sz (pack-dyn (Store !fs) (make-Dsk "/tmp"))))

@@ -1,0 +1,72 @@
+;; regress: modes=o1,o2,gc64k,eval
+;;; Bounds-check window coalescing parity (f64-vec): windows of constant offsets from one index, read ascending,
+;;; descending, sparse, six wide, at stride 3 and across two vectors, from in-bounds, negative (rebased),
+;;; straddling, out-of-bounds and wrapping (near 2^60) bases. Every result and every error must match -O1.
+
+;; Three ascending lanes from base `b` (an XYZ read); the weights tell which lanes were read.
+(def- asc3 ((v f64-vec) (b i64)) -> f64
+  (f64+ (f64-vec-ref v b) (f64+ (f64* 100.0 (f64-vec-ref v (fx+ b 1))) (f64* 10000.0 (f64-vec-ref v (fx+ b 2))))))
+
+;; The same lanes, top lane first.
+(def- desc3 ((v f64-vec) (b i64)) -> f64
+  (let* ((z (f64-vec-ref v (fx+ b 2))) (y (f64-vec-ref v (fx+ b 1))) (x (f64-vec-ref v b)))
+    (f64+ x (f64+ (f64* 100.0 y) (f64* 10000.0 z)))))
+
+;; Lanes 1 and 3 of a record whose lane 2 is read through another index.
+(def- sparse ((v f64-vec) (b i64) (j i64)) -> f64
+  (let* ((p (f64-vec-ref v (fx+ b 1))) (q (f64-vec-ref v j)) (r (f64-vec-ref v (fx+ b 3))))
+    (f64+ p (f64+ (f64* 100.0 q) (f64* 10000.0 r)))))
+
+;; Six lanes (two interleaved XYZ points) from base `b`.
+(def- six ((v f64-vec) (b i64)) -> f64
+  (let* ((a (f64-vec-ref v b)) (c (f64-vec-ref v (fx+ b 1))) (d (f64-vec-ref v (fx+ b 2)))
+         (e (f64-vec-ref v (fx+ b 3))) (f (f64-vec-ref v (fx+ b 4))) (g (f64-vec-ref v (fx+ b 5))))
+    (f64+ (f64+ a (f64* 10.0 c)) (f64+ (f64* 100.0 d) (f64+ (f64* 1000.0 e) (f64+ (f64* 10000.0 f) (f64* 100000.0 g)))))))
+
+;; Point `i` of an interleaved XYZ array.
+(def- pt3 ((v f64-vec) (i i64)) -> f64
+  (let ((j (fx* i 3)))
+    (f64+ (f64-vec-ref v j) (f64+ (f64* 100.0 (f64-vec-ref v (fx+ j 1))) (f64* 10000.0 (f64-vec-ref v (fx+ j 2)))))))
+
+;; Positions `p` and velocities `q` (different lengths) read through one base.
+(def- pv ((p f64-vec) (q f64-vec) (b i64)) -> f64
+  (let* ((x (f64-vec-ref p b)) (u (f64-vec-ref q b)) (y (f64-vec-ref p (fx+ b 1))) (w (f64-vec-ref q (fx+ b 1)))
+         (z (f64-vec-ref p (fx+ b 2))) (s (f64-vec-ref q (fx+ b 2))))
+    (f64+ (f64+ x (f64* 10.0 u)) (f64+ (f64* 100.0 y) (f64+ (f64* 1000.0 w) (f64+ (f64* 10000.0 z) (f64* 100000.0 s)))))))
+
+;; Kernel `k` (0 asc3, 1 desc3, 2 sparse, 3 six, 4 pt3, 5 pv) at base or point `b`.
+(def- kern ((k i64) (v f64-vec) (q f64-vec) (b i64)) -> f64
+  (cond
+    ((fx= k 0) (asc3 v b))
+    ((fx= k 1) (desc3 v b))
+    ((fx= k 2) (sparse v b 4))
+    ((fx= k 3) (six v b))
+    ((fx= k 4) (pt3 v b))
+    (t (pv v q b))))
+
+;; Kernel `k` at `b`, or `E:` and the error message it raised.
+(def- probe ((k i64) (v f64-vec) (q f64-vec) (b i64)) -> str !try
+  (let ((r (xa-try (lambda () (kern k v q b)))))
+    (if (equal (at r 0) 'ok) (str (at r 1)) (cat "E:" (str (at r 1))))))
+
+;; Probes of kernel `k` over the bases `bs`, in order.
+(def- sweep ((k i64) (v f64-vec) (q f64-vec) (bs (list i64)) acc) -> (list str) !try
+  (if (null bs) (reverse acc) (sweep k v q (cdr bs) (cons (probe k v q (car bs)) acc))))
+
+;; Lane values 1..n, so every window sum names its lanes.
+(def- ramp ((n i64) (i i64) (v !f64-vec)) -> !f64-vec
+  (if (fx= i n) v (ramp n (fx+ i 1) (f64-vec-set v i (f64 (fx+ i 1))))))
+
+;; Bases around both ends of a 12-lane vector and at the fixnum limits.
+(def- bases () -> (list i64)
+  (list -16 -15 -14 -13 -12 -11 -10 -3 -2 -1 0 1 5 8 9 10 11 12 13 1152921504606846975 1152921504606846974
+    1152921504606846973 -1152921504606846976 -1152921504606846975 -1152921504606846974))
+
+;; Every kernel over every base (points for pt3, wrapping `3i` near 2^60), joined into one line.
+(def main () -> str !try
+  (let* ((v (ramp 12 0 (f64-vec-make 12 0.0)))
+         (q (ramp 9 0 (f64-vec-make 9 0.0)))
+         (bs (bases))
+         (ix (list -6 -5 -4 -1 0 1 3 4 384307168202282325 384307168202282326 -384307168202282325 -384307168202282326)))
+    (str (list (sweep 0 v q bs nil) (sweep 1 v q bs nil) (sweep 2 v q bs nil) (sweep 3 v q bs nil) (sweep 4 v q ix nil)
+           (sweep 5 v q bs nil)))))

@@ -1,0 +1,12 @@
+;; regress: modes=o1,o2,gc64k,eval
+;; Wave-T15 merge-review OM4(c): a record type returned through an associated-type trait method keeps static key checks.
+(trait (Box c) (:type Elem) (unbox ((x c)) -> Elem))
+(type R (record (:a i64) (:b :opt str)))
+
+(impl (Box i64)
+  (:type Elem R)
+  ;; Returns a structural record bound to the associated type Elem.
+  (def unbox ((x i64)) -> R (map ':a x)))
+
+;; Reading an undeclared key from (unbox 5) must fail statically.
+(def main () (get (unbox 5) ':zz))

@@ -1,0 +1,760 @@
+;;; tests/acr/t_r15_acr_readfile_pipe_fifo.aln -- Live regressions for ACR read-file/write-file on pipes and FIFOs
+;;; Verifies:
+;;;   a) Slow pipe `(sleep 1; echo hello) | ./bin` and multi-chunk slow pipe read full data via read-file
+;;;   b) Late-writer FIFOs (<= 4 KiB scratch path, > 4 KiB mmap escalation, empty late writer) return full data
+;;;   c) Killing actors stuck on writerless FIFOs (and mid-stream stalled FIFO > 4 KiB with bounded proc-wait)
+;;;      exits cleanly with 'error while sibling fast-lane read-file keeps serving without HOL blocking or fd leaks
+;;;   d) Late-reader FIFO write-file/append-file/bytes-write-file (300 ms late reader, stock blocking-open parity)
+;;;      stay off the fast lane (even under ALIEN_ACR_DIRTY_WORKERS=1 with 4 concurrent writers), cancel cleanly on
+;;;      kill, hand off connected > 64 KiB writes to slow-lane OP 22, and handle stalled-reader kills + EPIPE
+;;;   e) Killing a 57th FIFO reader queued behind 56 active slow-lane blocking jobs cancels promptly and closes its fd
+;;;      without unblocking any of the 56, preserving exact fd equality (fds-after == fds-before)
+;;;   f) Deadlock freedom at and above the 56-job cap: 56 & 64 concurrent FIFO reader/writer pairs (128 KiB, both
+;;;      reader-first reverse-order and writer-first) plus 56 subprocesses reading FIFOs + 1 MiB write + proc-wait
+
+(import acr_supervisor :as sup)
+
+;; Typed notifications sent by reader, writer, waiter, and victim actors to the test coordinator.
+(data FifoNote
+  (ReaderReady (tag sym))
+  (ReaderDone (tag sym) (ok bool) (payload str))
+  (WriterDone (tag sym) (ok bool) (ms i64))
+  (PairDone (kind sym) (idx i64) (ok bool))
+  (ProcWaited (rc i64))
+  (VictimReady (who (pid sym)))
+  (VictimUnexpected (who (pid sym)) (n i64)))
+
+;; Abort with a test-specific diagnostic unless cond-ok is truthy.
+(def- assert-ok ((label str) (cond-ok bool)) -> bool
+  (if cond-ok t (error (cat "t_r15_acr_readfile_pipe_fifo FAIL: " label))))
+
+;; Build a string of exact length n by doubling seed.
+(def- repeat-to ((acc str) (n i64)) -> str
+  (if (fx>= (len acc) n) (sub acc 0 n) (repeat-to (cat acc acc) n)))
+
+;; True when path is an executable regular file.
+(def- exec-file-p ((path str)) -> bool !fs-ro
+  (let ((st (sys-stat path)))
+    (and (not (null st)) (fx= (fxand (nth 2 st) 61440) 32768) (not (fx= (fxand (nth 2 st) 73) 0)))))
+
+;; Return the absolute qemu-aarch64 path (checking QEMU_AARCH64, PATH, and standard dirs), or nil.
+(def- qemu-path () -> (? str) (!fs-ro !exec)
+  (let ((via-sh (if (exec-file-p "/bin/sh")
+                  (let* ((script (cat "q=${QEMU_AARCH64-}; "
+                                      "if ! { [ -f \"$q\" ] && [ -x \"$q\" ]; }; then q=$(command -v qemu-aarch64) || exit 1; fi; "
+                                      "case $q in /*) printf '%s' \"$q\";; *) printf './%s' \"$q\";; esac"))
+                         (r (sys-exec (list "/bin/sh" "-c" script) "")))
+                    (if (and (fx= (nth 0 r) 0) (fx> (len (nth 1 r)) 0)) (nth 1 r) nil))
+                  nil)))
+    (cond
+      ((not (null via-sh)) via-sh)
+      ((exec-file-p "/usr/local/bin/qemu-aarch64") "/usr/local/bin/qemu-aarch64")
+      ((exec-file-p "/usr/bin/qemu-aarch64") "/usr/bin/qemu-aarch64")
+      (t nil))))
+
+;; Decide how this executable re-executes itself: directly, or via qemu-aarch64 when direct execve returns 127.
+(def- exec-prefix ((exe str)) -> (list str) (!exec !fs-ro)
+  (let ((r (sys-exec (list exe "--" "--probe") "")))
+    (cond
+      ((and (fx= (nth 0 r) 0) (fx>= (string-find (nth 1 r) "PROBE-OK" 0) 0)) nil)
+      ((and (fx= (nth 0 r) 127) (fx>= (string-find (nth 2 r) "cannot execute" 0) 0))
+       (let ((qp (qemu-path)))
+         (if (null qp)
+           (error "t_r15_acr_readfile_pipe_fifo FAIL: qemu-aarch64 not found for AArch64 self re-exec")
+           (list qp))))
+      (t (error (cat "t_r15_acr_readfile_pipe_fifo FAIL: self probe rc=" (str (nth 0 r)) " " (nth 2 r)))))))
+
+;; Run a shell pipeline feeding stdin into this executable's --read-stdin child mode and assert exact output.
+(def- check-pipe-case ((label str) (sh-cmd str) (pre (list str)) (exe str) (want str)) -> bool !exec
+  (let* ((argv (append (list "/usr/bin/timeout" "30" "/bin/sh" "-c" sh-cmd "sh") pre (list exe "--" "--read-stdin")))
+         (r (sys-exec argv ""))
+         (rc (nth 0 r))
+         (out (nth 1 r))
+         (err (nth 2 r))
+         (expected (cat "STDIN_BEGIN:" want ":STDIN_END\n")))
+    (assert-ok (cat label " rc=" (str rc) " out=" (format-sexp out) " err=" (format-sexp err))
+      (and (fx= rc 0) (equal out expected)))))
+
+;; Actor reading path via read-file and sending its full contents (or error) back to parent.
+(def- fifo-reader-actor ((parent (pid FifoNote)) (tag sym) (path str)) -> bool (!fs-ro !actors !try)
+  (send parent (ReaderReady tag))
+  (let ((res (xa-try (lambda () -> str (read-file path)))))
+    (if (eq (at res 0) 'ok)
+      (send parent (ReaderDone tag t (at res 1)))
+      (send parent (ReaderDone tag nil (format-sexp (at res 1)))))
+    t))
+
+;; Actor stuck on a writerless (or stalled) FIFO that reports readiness then parks in read-file until killed.
+(def- fifo-kill-victim ((parent (pid FifoNote)) (path str)) -> bool (!fs-ro !actors)
+  (let (((me (pid sym)) (self)))
+    (send parent (VictimReady me))
+    (let ((s (read-file path)))
+      (send parent (VictimUnexpected me (len s)))
+      t)))
+
+;; Actor attempting write-file (kind=0), append-file (kind=1), or bytes-write-file (kind=2) and reporting ok + ms.
+(def- fifo-writer-probe ((parent (pid FifoNote)) (tag sym) (kind i64) (path str) (payload str)) -> bool (!io !fs !actors !try)
+  (let* ((t0 (sys-time-ns))
+         (res (xa-try (lambda () -> bool
+                        (cond
+                          ((fx= kind 0) (write-file path payload))
+                          ((fx= kind 1) (append-file path payload))
+                          (t (bytes-write-file payload path 420))))))
+         (t1 (sys-time-ns))
+         (ms (if (> t1 t0) (/ (- t1 t0) 1000000) 0)))
+    (send parent (WriterDone tag (eq (at res 0) 'ok) ms))
+    t))
+
+;; Actor parked writing a payload to a readerless or stalled FIFO via kind (0=write 1=append 2=bytes-write) until killed.
+(def- fifo-write-kill-victim ((parent (pid FifoNote)) (kind i64) (path str) (payload str)) -> bool (!fs !actors)
+  (let (((me (pid sym)) (self)))
+    (send parent (VictimReady me))
+    (cond
+      ((fx= kind 0) (write-file path payload))
+      ((fx= kind 1) (append-file path payload))
+      (t (bytes-write-file payload path 420)))
+    (send parent (VictimUnexpected me (len payload)))
+    t))
+
+;; Pair reader actor: reads path via read-file, verifies exact match against expected, and reports PairDone.
+(def- pair-reader-actor ((parent (pid FifoNote)) (idx i64) (path str) (expected str)) -> bool (!fs-ro !actors !try)
+  (let ((res (xa-try (lambda () -> str (read-file path)))))
+    (send parent (PairDone 'rd idx (and (eq (at res 0) 'ok) (equal (at res 1) expected))))
+    t))
+
+;; Pair writer actor: writes payload via kind (0=write 1=append 2=bytes-write) and reports PairDone.
+(def- pair-writer-actor ((parent (pid FifoNote)) (idx i64) (kind i64) (path str) (payload str)) -> bool (!fs !actors !try)
+  (let ((res (xa-try (lambda () -> bool
+                       (cond
+                         ((fx= kind 0) (write-file path payload))
+                         ((fx= kind 1) (append-file path payload))
+                         (t (bytes-write-file payload path 420)))))))
+    (send parent (PairDone 'wr idx (and (eq (at res 0) 'ok) (at res 1))))
+    t))
+
+;; Actor waiting on subprocess handle wh via proc-wait and reporting whether exit code was 0.
+(def- pair-proc-wait-actor ((parent (pid FifoNote)) (idx i64) (wh i64)) -> bool (!exec !actors !try)
+  (let ((res (xa-try (lambda () -> i64 (proc-wait wh)))))
+    (send parent (PairDone 'pw idx (and (eq (at res 0) 'ok) (fx= (at res 1) 0))))
+    t))
+
+;; Helper actor calling proc-wait so the coordinator can bound waiting with a clean timeout.
+(def- proc-wait-actor ((parent (pid FifoNote)) (wh i64)) -> bool (!exec !actors)
+  (let ((rc (proc-wait wh)))
+    (send parent (ProcWaited rc))
+    t))
+
+;; Wait for subprocess handle wh with a hard timeout-ms bound, killing and reaping on timeout.
+(def- proc-wait-with-timeout ((me (pid FifoNote)) (wh i64) (timeout-ms i64)) -> i64 (!exec !actors)
+  (let* (((wp (pid sym)) (spawn proc-wait-actor (list me wh)))
+         (_m (monitor wp))
+         (res (recv-match
+                ((ProcWaited rc) rc)
+                ((list 'down who _) :when (equal who wp) -2)
+                ((:after timeout-ms) -1))))
+    (if (fx< res 0)
+      (progn
+        (sup/exit-actor wp 'kill)
+        (recv-match
+          ((list 'down who _) :when (equal who wp) t)
+          ((:after 5000) nil))
+        res)
+      (progn
+        (recv-match
+          ((list 'down who _) :when (equal who wp) t)
+          ((:after 5000) nil))
+        res))))
+
+;; Run n regular-file read-file + sys-stat checks on reg-path and verify exact expected bytes and size.
+(def- sibling-read-loop ((reg-path str) (expected str) (i i64) (n i64) (acc i64)) -> i64 !fs-ro
+  (if (fx>= i n)
+    acc
+    (let* ((st (sys-stat reg-path))
+           (_st (assert-ok "sibling-stat" (and (not (null st)) (fx= (car st) (len expected)))))
+           (s (read-file reg-path)))
+      (assert-ok "sibling-read-content" (equal s expected))
+      (sibling-read-loop reg-path expected (fx+ i 1) n (fx+ acc (len s))))))
+
+;; Spawn k monitored FIFO kill-victim actors over fifo paths and collect their PIDs.
+(def- spawn-fifo-victims ((me (pid FifoNote)) (paths (list str)) (acc (list (pid sym)))) -> (list (pid sym)) (!fs-ro !actors)
+  (if (null paths)
+    (reverse acc)
+    (let (((p (pid sym)) (spawn fifo-kill-victim (list me (car paths)))))
+      (monitor p)
+      (spawn-fifo-victims me (cdr paths) (cons p acc)))))
+
+;; Spawn n monitored FIFO kill-victim actors all reading the same writerless FIFO path.
+(def- spawn-n-fifo-victims ((me (pid FifoNote)) (path str) (n i64) (acc (list (pid sym)))) -> (list (pid sym)) (!fs-ro !actors)
+  (if (fx<= n 0)
+    (reverse acc)
+    (let (((p (pid sym)) (spawn fifo-kill-victim (list me path))))
+      (monitor p)
+      (spawn-n-fifo-victims me path (fx- n 1) (cons p acc)))))
+
+;; Spawn 4 monitored readerless FIFO write victims (write-file, append-file, bytes-write-file, write-file "").
+(def- spawn-4-write-victims ((me (pid FifoNote)) (fifo str)) -> (list (pid sym)) (!fs !actors)
+  (let* (((p0 (pid sym)) (spawn fifo-write-kill-victim (list me 0 fifo "write-fifo-payload")))
+         ((p1 (pid sym)) (spawn fifo-write-kill-victim (list me 1 fifo "append-fifo-payload")))
+         ((p2 (pid sym)) (spawn fifo-write-kill-victim (list me 2 fifo "bytes-fifo-payload")))
+         ((p3 (pid sym)) (spawn fifo-write-kill-victim (list me 0 fifo ""))))
+    (monitor p0)
+    (monitor p1)
+    (monitor p2)
+    (monitor p3)
+    (list p0 p1 p2 p3)))
+
+;; Wait for n VictimReady notifications.
+(def- await-victims-ready ((n i64)) -> bool !actors
+  (if (fx<= n 0)
+    t
+    (let ((ok (recv-match ((VictimReady _) t) ((:after 5000) nil))))
+      (assert-ok "victim-ready" ok)
+      (await-victims-ready (fx- n 1)))))
+
+;; Kill every actor in ps with 'kill.
+(def- kill-all ((ps (list (pid sym)))) -> bool !actors
+  (if (null ps)
+    t
+    (progn
+      (sup/exit-actor (car ps) 'kill)
+      (kill-all (cdr ps)))))
+
+;; Wait for every actor in ps to report (down p 'error) within 5 s.
+(def- await-all-down-error ((ps (list (pid sym)))) -> bool !actors
+  (if (null ps)
+    t
+    (let* ((target (car ps))
+           (why (recv-match
+                  ((list 'down who r) :when (equal who target) r)
+                  ((:after 5000) 'timeout))))
+      (assert-ok (cat "victim-down-error why=" (format-sexp why)) (eq why 'error))
+      (await-all-down-error (cdr ps)))))
+
+;; Create one FIFO at path via /usr/bin/mkfifo.
+(def- make-fifo ((path str)) -> bool !exec
+  (let ((r (sys-exec (list "/usr/bin/mkfifo" path) "")))
+    (assert-ok (cat "mkfifo " path) (fx= (car r) 0))))
+
+;; Create n FIFOs named dir/prefix_0.fifo .. dir/prefix_(n-1).fifo in one shell call.
+(def- make-many-fifos ((dir str) (pfx str) (n i64)) -> bool !exec
+  (let* ((cmd "i=0; while [ \"$i\" -lt \"$3\" ]; do /usr/bin/mkfifo \"$1/$2_$i.fifo\" || exit 1; i=$((i+1)); done")
+         (r (sys-exec (list "/bin/sh" "-c" cmd "sh" dir pfx (str n)) "")))
+    (assert-ok (cat "mkfifo-batch " pfx " n=" (str n) " err=" (nth 2 r)) (fx= (car r) 0))))
+
+;; Unlink n FIFOs named dir/prefix_0.fifo .. dir/prefix_(n-1).fifo.
+(def- unlink-many-fifos ((dir str) (pfx str) (i i64) (n i64)) -> bool !fs
+  (if (fx>= i n)
+    t
+    (progn
+      (sys-unlink (cat dir "/" pfx "_" (str i) ".fifo"))
+      (unlink-many-fifos dir pfx (fx+ i 1) n))))
+
+;; Poll /proc/self/fd and /proc/self/task until counts reach at least min-fds and min-tasks, or timeout.
+(def- wait-fd-and-tasks ((min-fds i64) (min-tasks i64) (tries i64)) -> bool (!fs-ro !actors)
+  (let ((fds (length (sys-readdir "/proc/self/fd")))
+        (tasks (length (sys-readdir "/proc/self/task"))))
+    (cond
+      ((and (fx>= fds min-fds) (fx>= tasks min-tasks)) t)
+      ((fx<= tries 0) nil)
+      (t
+       (recv-timeout 25)
+       (wait-fd-and-tasks min-fds min-tasks (fx- tries 1))))))
+
+;; Wait for ReaderReady for tag, then after writer runs, assert ReaderDone returned ok with exact want.
+(def- check-late-fifo ((me (pid FifoNote)) (fifo str) (tag sym) (writer-argv (list str)) (want str)) -> bool (!exec !fs-ro !actors !try)
+  (spawn fifo-reader-actor (list me tag fifo))
+  (assert-ok (cat "ready-" (str tag))
+    (recv-match ((ReaderReady t1) :when (eq t1 tag) t) ((:after 5000) nil)))
+  ;; Park reader in slow-lane rt_acr_dio_wait_fd with no writer yet.
+  (recv-timeout 150)
+  (let ((wr (sys-exec writer-argv "")))
+    (assert-ok (cat "writer-" (str tag) " rc=" (str (nth 0 wr)) " err=" (nth 2 wr)) (fx= (nth 0 wr) 0)))
+  (let ((res (recv-match
+               ((ReaderDone t1 ok payload) :when (eq t1 tag) (cons ok payload))
+               ((:after 10000) (cons nil "timeout")))))
+    (assert-ok (cat "ok-" (str tag) " ok=" (if (car res) "true" "false") " got=" (format-sexp (cdr res)))
+      (and (car res) (equal (cdr res) want)))))
+
+;; Verify stock-parity late-reader FIFO write: writer starts with no reader yet, fast-lane sibling ops stay
+;; unblocked while writer parks 300 ms in slow-lane OP 22, then late reader opens FIFO and receives exact bytes.
+(def- check-late-reader-write ((me (pid FifoNote)) (label str) (tag sym) (kind i64) (fifo str) (payload str)
+                               (reg-path str) (reg-body str) (fast-budget-ms i64)) -> bool (!io !fs !actors !try)
+  (spawn fifo-writer-probe (list me tag kind fifo payload))
+  ;; Let writer hit -ENXIO on fast lane and park in slow-lane OP 22.
+  (recv-timeout 80)
+  (let* ((t0 (sys-time-ns))
+         (sib-bytes (sibling-read-loop reg-path reg-body 0 10 0))
+         (sib-ms (if (> (sys-time-ns) t0) (/ (- (sys-time-ns) t0) 1000000) 0)))
+    (assert-ok (cat label "-sib-bytes") (fx= sib-bytes (fx* 10 (len reg-body))))
+    (assert-ok (cat label "-sib-fast (" (str sib-ms) " ms < " (str fast-budget-ms) " ms)") (< sib-ms fast-budget-ms)))
+  ;; Wait the rest of 300 ms before opening the FIFO on the reader side.
+  (recv-timeout 220)
+  (spawn fifo-reader-actor (list me tag fifo))
+  (assert-ok (cat label "-reader-ready")
+    (recv-match ((ReaderReady t1) :when (eq t1 tag) t) ((:after 5000) nil)))
+  (let ((wr (recv-match
+              ((WriterDone t1 ok ms) :when (eq t1 tag) (cons ok ms))
+              ((:after 10000) (cons nil 99999))))
+        (rd (recv-match
+              ((ReaderDone t1 ok got) :when (eq t1 tag) (cons ok got))
+              ((:after 10000) (cons nil "timeout")))))
+    (assert-ok (cat label "-writer-ok ok=" (if (car wr) "true" "false") " ms=" (str (cdr wr)))
+      (and (car wr) (>= (cdr wr) 200)))
+    (assert-ok (cat label "-reader-exact ok=" (if (car rd) "true" "false") " len=" (str (len (cdr rd))))
+      (and (car rd) (equal (cdr rd) payload)))))
+
+;; Assert a connected FIFO large write (> 64 KiB pipe buffer) hands off cleanly to slow-lane OP 22 and delivers exact bytes.
+(def- check-connected-large-write ((me (pid FifoNote)) (fifo str) (tag sym) (kind i64) (payload str)) -> bool (!fs !actors !try)
+  (spawn fifo-reader-actor (list me tag fifo))
+  (assert-ok (cat "conn-ready-" (str tag))
+    (recv-match ((ReaderReady t1) :when (eq t1 tag) t) ((:after 5000) nil)))
+  (recv-timeout 60)
+  (let ((ok (cond
+              ((fx= kind 0) (write-file fifo payload))
+              ((fx= kind 1) (append-file fifo payload))
+              (t (bytes-write-file payload fifo 420)))))
+    (assert-ok (cat "conn-write-ok-" (str tag)) ok))
+  (let ((res (recv-match
+               ((ReaderDone t1 ok got) :when (eq t1 tag) (cons ok got))
+               ((:after 10000) (cons nil "timeout")))))
+    (assert-ok (cat "conn-recv-" (str tag) " ok=" (if (car res) "true" "false") " len=" (str (len (cdr res))))
+      (and (car res) (equal (cdr res) payload)))))
+
+;; Child mode: under ALIEN_ACR_DIRTY_WORKERS=1, park 4 concurrent readerless FIFO writers (write/append/bytes/empty)
+;; on slow-lane OP 22 while sibling fast-lane read-file/sys-stat stays unblocked, then kill all 4 cleanly (exact fds)
+;; and also verify a 300 ms late-reader write succeeds with zero fast-lane stall.
+(def- run-write-fifo-w1-child ((fifo str) (reg-path str) (fast-budget-ms i64)) -> i64 (!io !fs !actors !try)
+  (let* (((me (pid FifoNote)) (self))
+         (reg-body (read-file reg-path))
+         (fds0 (length (sys-readdir "/proc/self/fd")))
+         (victims (spawn-4-write-victims me fifo)))
+    (await-victims-ready 4)
+    (recv-timeout 80)
+    (let* ((t0 (sys-time-ns))
+           (sib-bytes (sibling-read-loop reg-path reg-body 0 10 0))
+           (sib-ms (if (> (sys-time-ns) t0) (/ (- (sys-time-ns) t0) 1000000) 0)))
+      (assert-ok "w1-sib-bytes" (fx= sib-bytes (fx* 10 (len reg-body))))
+      (assert-ok (cat "w1-sib-fast (" (str sib-ms) " ms < " (str fast-budget-ms) " ms)") (< sib-ms fast-budget-ms)))
+    (let ((tk0 (sys-time-ns)))
+      (kill-all victims)
+      (await-all-down-error victims)
+      (let ((kill-ms (if (> (sys-time-ns) tk0) (/ (- (sys-time-ns) tk0) 1000000) 0)))
+        (assert-ok (cat "w1-kill-4-writers (" (str kill-ms) " ms)") (< kill-ms 2000))))
+    ;; Also confirm a 300 ms late-reader write works under ALIEN_ACR_DIRTY_WORKERS=1 with unblocked fast lane.
+    (check-late-reader-write me "w1-late" 'w1-late 0 fifo "w1-late-reader-payload-ok" reg-path reg-body fast-budget-ms)
+    (let ((fds1 (length (sys-readdir "/proc/self/fd"))))
+      (assert-ok (cat "w1-exact-fd before=" (str fds0) " after=" (str fds1)) (fx= fds1 fds0)))
+    (print "WRITE-FIFO-W1-OK")
+    0))
+
+;; Run the 57-actor slow-lane cap regression: saturate all 56 blocking slots, queue a 57th FIFO reader,
+;; kill ONLY the 57th actor while all 56 remain blocked, assert prompt exit and immediate fd release,
+;; then kill the remaining 56 and assert exact fd equality.
+(def- check-57-actor-cap-kill ((me (pid FifoNote)) (fifo str)) -> bool (!io !fs-ro !actors)
+  (let* ((fd0 (length (sys-readdir "/proc/self/fd")))
+         (victims56 (spawn-n-fifo-victims me fifo 56 nil)))
+    (await-victims-ready 56)
+    (assert-ok "cap56-saturate" (wait-fd-and-tasks (fx+ fd0 56) 58 240))
+    (recv-timeout 120)
+    (let* (((v57 (pid sym)) (spawn fifo-kill-victim (list me fifo)))
+           (_m57 (monitor v57)))
+      (await-victims-ready 1)
+      (assert-ok "cap57-fd-open" (wait-fd-and-tasks (fx+ fd0 57) 59 120))
+      (recv-timeout 60)
+      (let ((tk0 (sys-time-ns)))
+        (sup/exit-actor v57 'kill)
+        (let* ((why (recv-match
+                      ((list 'down who r) :when (equal who v57) r)
+                      ((:after 2000) 'timeout)))
+               (kill-ms (if (> (sys-time-ns) tk0) (/ (- (sys-time-ns) tk0) 1000000) 0))
+               (fd-mid (length (sys-readdir "/proc/self/fd"))))
+          (assert-ok (cat "cap57-kill-error why=" (format-sexp why)) (eq why 'error))
+          (assert-ok (cat "cap57-kill-fast (" (str kill-ms) " ms)") (< kill-ms 2000))
+          (assert-ok (cat "cap57-fd-closed want=" (str (fx+ fd0 56)) " got=" (str fd-mid))
+            (fx= fd-mid (fx+ fd0 56))))))
+    (kill-all victims56)
+    (await-all-down-error victims56)
+    (let ((fd-end (length (sys-readdir "/proc/self/fd"))))
+      (assert-ok (cat "cap56-fd-cleanup before=" (str fd0) " after=" (str fd-end)) (fx= fd-end fd0)))))
+
+;; Spawn n pair-reader actors on dir/pfx_0.fifo .. dir/pfx_(n-1).fifo.
+(def- spawn-pair-readers ((me (pid FifoNote)) (dir str) (pfx str) (i i64) (n i64) (expected str)) -> bool (!fs-ro !actors !try)
+  (if (fx>= i n)
+    t
+    (progn
+      (spawn pair-reader-actor (list me i (cat dir "/" pfx "_" (str i) ".fifo") expected))
+      (spawn-pair-readers me dir pfx (fx+ i 1) n expected))))
+
+;; Spawn n pair-writer actors in reverse index order (i = n-1 down to 0) to stress worst-case queue pairing.
+(def- spawn-pair-writers-rev ((me (pid FifoNote)) (dir str) (pfx str) (i i64) (payload str)) -> bool (!fs !actors !try)
+  (if (fx< i 0)
+    t
+    (progn
+      (spawn pair-writer-actor (list me i (fxmod i 3) (cat dir "/" pfx "_" (str i) ".fifo") payload))
+      (spawn-pair-writers-rev me dir pfx (fx- i 1) payload))))
+
+;; Wait for remaining PairDone notifications (2*n total) within 30 s, asserting every actor succeeded.
+(def- await-pair-done ((label str) (rem i64)) -> bool !actors
+  (if (fx<= rem 0)
+    t
+    (let ((res (recv-match
+                 ((PairDone k idx ok) (list k idx ok))
+                 ((:after 30000) (list 'timeout rem nil)))))
+      (assert-ok (cat label " pair-done kind=" (str (nth 0 res)) " idx=" (str (nth 1 res))
+                      " ok=" (if (nth 2 res) "true" "false"))
+        (and (not (eq (nth 0 res) 'timeout)) (nth 2 res)))
+      (await-pair-done label (fx- rem 1)))))
+
+;; Run n concurrent 128 KiB FIFO reader/writer pairs in either reader-first (reverse writers) or writer-first order.
+(def- check-fifo-pairs ((me (pid FifoNote)) (dir str) (pfx str) (n i64) (writer-first bool) (payload str)) -> bool (!fs !exec !actors !try)
+  (make-many-fifos dir pfx n)
+  (let ((fd0 (length (sys-readdir "/proc/self/fd"))))
+    (if writer-first
+      (progn
+        (spawn-pair-writers-rev me dir pfx (fx- n 1) payload)
+        (recv-timeout 80)
+        (spawn-pair-readers me dir pfx 0 n payload))
+      (progn
+        (spawn-pair-readers me dir pfx 0 n payload)
+        (assert-ok (cat pfx "-readers-open") (wait-fd-and-tasks (fx+ fd0 n) 58 240))
+        (recv-timeout 40)
+        (spawn-pair-writers-rev me dir pfx (fx- n 1) payload)))
+    (await-pair-done pfx (fx* 2 n))
+    (unlink-many-fifos dir pfx 0 n)
+    (let ((fd1 (length (sys-readdir "/proc/self/fd"))))
+      (assert-ok (cat pfx "-exact-fd before=" (str fd0) " after=" (str fd1)) (fx= fd1 fd0)))))
+
+;; Spawn n subprocesses reading dir/pfx_i.fifo and asserting exact 1 MiB byte count, returning their handles.
+(def- spawn-fifo-reader-procs ((dir str) (pfx str) (i i64) (n i64) (acc (list i64))) -> (list i64) !exec
+  (if (fx>= i n)
+    (reverse acc)
+    (let* ((fifo (cat dir "/" pfx "_" (str i) ".fifo"))
+           (h (proc-spawn (list "/bin/sh" "-c" "n=$(wc -c < \"$1\"); [ \"$n\" -eq 1048576 ]" "sh" fifo))))
+      (spawn-fifo-reader-procs dir pfx (fx+ i 1) n (cons h acc)))))
+
+;; Spawn pair-proc-wait-actor for every handle in hs.
+(def- spawn-proc-waiters ((me (pid FifoNote)) (hs (list i64)) (idx i64)) -> bool (!exec !actors !try)
+  (if (null hs)
+    t
+    (progn
+      (spawn pair-proc-wait-actor (list me idx (car hs)))
+      (spawn-proc-waiters me (cdr hs) (fx+ idx 1)))))
+
+;; Run 56 subprocesses reading FIFOs + 56 proc-wait actors (saturating all 56 blocking slots) + 56x 1 MiB writers.
+(def- check-56-procs-1m-write ((me (pid FifoNote)) (dir str) (payload1m str)) -> bool (!fs !exec !actors !try)
+  (let ((pfx "proc56")
+        (fd0 (length (sys-readdir "/proc/self/fd"))))
+    (make-many-fifos dir pfx 56)
+    (let ((hs (spawn-fifo-reader-procs dir pfx 0 56 nil)))
+      (spawn-proc-waiters me hs 0)
+      ;; Wait until all 56 proc-wait actors are parked in the slow lane (filling the 56-cap).
+      (assert-ok "proc56-cap-sat" (wait-fd-and-tasks fd0 58 240))
+      (recv-timeout 100)
+      (spawn-pair-writers-rev me dir pfx 55 payload1m)
+      (await-pair-done "proc56-1m" 112)
+      (unlink-many-fifos dir pfx 0 56)
+      (let ((fd1 (length (sys-readdir "/proc/self/fd"))))
+        (assert-ok (cat "proc56-exact-fd before=" (str fd0) " after=" (str fd1)) (fx= fd1 fd0))))))
+
+;; Run all FIFO regressions (late writers, kills, late-reader stock-parity writes, connected OP 22 writes,
+;; stalled-reader kill, EPIPE, 57-actor cap kill, 56 & 64 pairs reader-first/writer-first, and 56 procs + 1 MiB).
+(def- run-fifo-suite ((dir str) (reg-path str) (reg-body str) (pre (list str)) (exe str)) -> i64 (!io !fs !exec !actors !try)
+  (let* (((me (pid FifoNote)) (self))
+         (fast-budget-ms (if (null pre) 15 150))
+         (f-small (cat dir "/late_small.fifo"))
+         (f-big (cat dir "/late_big.fifo"))
+         (f-empty (cat dir "/late_empty.fifo"))
+         (f-mid (cat dir "/partial_kill.fifo"))
+         (fk0 (cat dir "/writerless_0.fifo"))
+         (fk1 (cat dir "/writerless_1.fifo"))
+         (fk2 (cat dir "/writerless_2.fifo"))
+         (fk3 (cat dir "/writerless_3.fifo"))
+         (f-lr0 (cat dir "/late_rd_w.fifo"))
+         (f-lr1 (cat dir "/late_rd_a.fifo"))
+         (f-lr2 (cat dir "/late_rd_b.fifo"))
+         (f-lr3 (cat dir "/late_rd_e.fifo"))
+         (f-wr-none (cat dir "/readerless_wr.fifo"))
+         (f-wr-big0 (cat dir "/conn_wr_0.fifo"))
+         (f-wr-big1 (cat dir "/conn_wr_1.fifo"))
+         (f-wr-big2 (cat dir "/conn_wr_2.fifo"))
+         (f-wr-stall (cat dir "/stall_wr.fifo"))
+         (f-wr-epipe (cat dir "/epipe_wr.fifo"))
+         (f-cap57 (cat dir "/cap57.fifo"))
+         (half-path (cat dir "/half8k.dat"))
+         (half8k (repeat-to "0123456789abcdef" 8192))
+         (full16k (cat half8k half8k))
+         (big128k (repeat-to "0123456789abcdef" 131072))
+         (big256k (cat big128k big128k))
+         (big1m (repeat-to big256k 1048576)))
+    (write-file half-path half8k)
+    (make-fifo f-small)
+    (make-fifo f-big)
+    (make-fifo f-empty)
+    (make-fifo f-mid)
+    (make-fifo fk0)
+    (make-fifo fk1)
+    (make-fifo fk2)
+    (make-fifo fk3)
+    (make-fifo f-lr0)
+    (make-fifo f-lr1)
+    (make-fifo f-lr2)
+    (make-fifo f-lr3)
+    (make-fifo f-wr-none)
+    (make-fifo f-wr-big0)
+    (make-fifo f-wr-big1)
+    (make-fifo f-wr-big2)
+    (make-fifo f-wr-stall)
+    (make-fifo f-wr-epipe)
+    (make-fifo f-cap57)
+    ;; b1) Small late-writer FIFO (<= 4 KiB scratch path, two chunks across a pause)
+    (check-late-fifo me f-small 'small
+      (list "/bin/sh" "-c" "{ printf 'hello-late-fifo-'; sleep 0.1; printf 'complete\\n'; } > \"$1\"" "sh" f-small)
+      "hello-late-fifo-complete\n")
+    ;; b2) Large late-writer FIFO (16 KiB across two 8 KiB chunks, exercises mmap escalation)
+    (check-late-fifo me f-big 'big
+      (list "/bin/sh" "-c" "{ cat \"$2\"; sleep 0.1; cat \"$2\"; } > \"$1\"" "sh" f-big half-path)
+      full16k)
+    ;; b3) Empty late-writer FIFO (writer opens and closes without writing -> "")
+    (check-late-fifo me f-empty 'empty
+      (list "/bin/sh" "-c" ": > \"$1\"" "sh" f-empty)
+      "")
+    ;; c1) 4 writerless FIFO actors (> default 2 dirty workers) parked on slow lane while sibling fast-lane
+    ;;     read-file runs 40x without blocking, then all 4 FIFO actors cancel cleanly with 'error on kill.
+    (let* ((victims (spawn-fifo-victims me (list fk0 fk1 fk2 fk3) nil)))
+      (await-victims-ready 4)
+      (recv-timeout 80)
+      (let* ((t0 (sys-time-ns))
+             (sib-bytes (sibling-read-loop reg-path reg-body 0 40 0))
+             (sib-ms (/ (- (sys-time-ns) t0) 1000000)))
+        (assert-ok "sibling-bytes" (fx= sib-bytes (fx* 40 (len reg-body))))
+        (assert-ok (cat "sibling-fast-lane (" (str sib-ms) " ms)") (< sib-ms 1500)))
+      (let ((tk0 (sys-time-ns)))
+        (kill-all victims)
+        (await-all-down-error victims)
+        (let ((kill-ms (/ (- (sys-time-ns) tk0) 1000000)))
+          (assert-ok (cat "kill-4-fifos-fast (" (str kill-ms) " ms)") (< kill-ms 2000)))))
+    ;; c2) Kill an actor stuck mid-stream on a FIFO AFTER reading 8 KiB (escalated mmap buffer),
+    ;;     with a bounded timeout on the final proc-wait.
+    (let* (((vp (pid sym)) (spawn fifo-kill-victim (list me f-mid)))
+           (_mv (monitor vp)))
+      (await-victims-ready 1)
+      (let ((wh (proc-spawn (list "/bin/sh" "-c" "exec >\"$1\"; cat \"$2\"; read x" "sh" f-mid half-path))))
+        (recv-timeout 150)
+        (let ((tk0 (sys-time-ns)))
+          (sup/exit-actor vp 'kill)
+          (let* ((why (recv-match
+                        ((list 'down who r) :when (equal who vp) r)
+                        ((:after 5000) 'timeout)))
+                 (kill-ms (/ (- (sys-time-ns) tk0) 1000000)))
+            (proc-write wh nil)
+            (let ((wrc (proc-wait-with-timeout me wh 5000)))
+              (assert-ok (cat "midstream-proc-wait rc=" (str wrc)) (fx>= wrc 0)))
+            (assert-ok (cat "midstream-fifo-kill why=" (format-sexp why)) (eq why 'error))
+            (assert-ok (cat "midstream-fifo-kill-fast (" (str kill-ms) " ms)") (< kill-ms 2000))))))
+    ;; d1) Stock-parity late-reader FIFO writes (reader arrives 300 ms later) across write-file, append-file,
+    ;;     bytes-write-file, and empty write-file while fast-lane sibling read-file/sys-stat stays unblocked.
+    (check-late-reader-write me "late-rd-write" 'lr0 0 f-lr0 big128k reg-path reg-body fast-budget-ms)
+    (check-late-reader-write me "late-rd-append" 'lr1 1 f-lr1 "late-reader-append-payload-ok\n" reg-path reg-body fast-budget-ms)
+    (check-late-reader-write me "late-rd-bytes" 'lr2 2 f-lr2 "late-reader-bytes-payload-ok\n" reg-path reg-body fast-budget-ms)
+    (check-late-reader-write me "late-rd-empty" 'lr3 0 f-lr3 "" reg-path reg-body fast-budget-ms)
+    ;; d2) Subprocess under ALIEN_ACR_DIRTY_WORKERS=1: 4 concurrent readerless FIFO writers stay off the fast lane
+    ;;     (< 15 ms native), cancel cleanly on kill with exact fd equality, and pass a 300 ms late-reader write.
+    (let* ((w1-argv (append (list "/usr/bin/timeout" "30" "/usr/bin/env" "ALIEN_ACR_DIRTY_WORKERS=1")
+                            pre (list exe "--" "--write-fifo-w1" f-wr-none reg-path (str fast-budget-ms))))
+           (w1-res (sys-exec w1-argv ""))
+           (w1-rc (nth 0 w1-res))
+           (w1-out (nth 1 w1-res))
+           (w1-err (nth 2 w1-res)))
+      (assert-ok (cat "write-fifo-w1 rc=" (str w1-rc) " out=" (format-sexp w1-out) " err=" (format-sexp w1-err))
+        (and (fx= w1-rc 0) (fx>= (string-find w1-out "WRITE-FIFO-W1-OK" 0) 0))))
+    ;; d3) Connected FIFO large writes (128 KiB > 64 KiB pipe buffer) hand off on -EAGAIN to slow-lane OP 22.
+    (check-connected-large-write me f-wr-big0 'conn-w0 0 big128k)
+    (check-connected-large-write me f-wr-big1 'conn-w1 1 big128k)
+    (check-connected-large-write me f-wr-big2 'conn-w2 2 big128k)
+    ;; d4) Connected FIFO with a stalled reader: 256 KiB write hands off to OP 22, never stalls fast lane,
+    ;;     and cancels cleanly with 'error on kill without leaking fds or mmap buffers.
+    (let* ((rh (proc-spawn (list "/bin/sh" "-c" "exec 3<>\"$1\"; printf 'OPEN\\n'; read x" "sh" f-wr-stall)))
+           (open-line (proc-read-line rh)))
+      (assert-ok (cat "stall-reader-open got=" (format-sexp open-line)) (equal open-line "OPEN"))
+      (let* (((wv (pid sym)) (spawn fifo-write-kill-victim (list me 0 f-wr-stall big256k)))
+             (_mw (monitor wv)))
+        (await-victims-ready 1)
+        (recv-timeout 80)
+        (let* ((t0 (sys-time-ns))
+               (sib-bytes (sibling-read-loop reg-path reg-body 0 40 0))
+               (sib-ms (/ (- (sys-time-ns) t0) 1000000)))
+          (assert-ok "stall-wr-sib-bytes" (fx= sib-bytes (fx* 40 (len reg-body))))
+          (assert-ok (cat "stall-wr-sib-fast (" (str sib-ms) " ms)") (< sib-ms 1500)))
+        (let ((tk0 (sys-time-ns)))
+          (sup/exit-actor wv 'kill)
+          (let* ((why (recv-match
+                        ((list 'down who r) :when (equal who wv) r)
+                        ((:after 5000) 'timeout)))
+                 (kill-ms (/ (- (sys-time-ns) tk0) 1000000)))
+            (proc-write rh nil)
+            (let ((wrc (proc-wait-with-timeout me rh 5000)))
+              (assert-ok (cat "stall-reader-wait rc=" (str wrc)) (fx>= wrc 0)))
+            (assert-ok (cat "stall-wr-kill why=" (format-sexp why)) (eq why 'error))
+            (assert-ok (cat "stall-wr-kill-fast (" (str kill-ms) " ms)") (< kill-ms 2000))))))
+    ;; d5) Connected FIFO where the reader closes mid-write (> 64 KiB -> OP 22 -> -EPIPE): fails cleanly with
+    ;;     an I/O error (zero SIGPIPE crash, zero fd leak).
+    (let* ((eh (proc-spawn (list "/bin/sh" "-c" "exec 3<>\"$1\"; printf 'OPEN\\n'; read x; exec 3<&- 3>&-" "sh" f-wr-epipe)))
+           (open-line (proc-read-line eh)))
+      (assert-ok (cat "epipe-reader-open got=" (format-sexp open-line)) (equal open-line "OPEN"))
+      (spawn fifo-writer-probe (list me 'epipe 0 f-wr-epipe big256k))
+      (recv-timeout 60)
+      (proc-write eh nil)
+      (let ((wrc (proc-wait-with-timeout me eh 5000)))
+        (assert-ok (cat "epipe-reader-wait rc=" (str wrc)) (fx>= wrc 0)))
+      (let ((ep (recv-match
+                  ((WriterDone t1 ok _ms) :when (eq t1 'epipe) ok)
+                  ((:after 5000) t))))
+        (assert-ok "epipe-write-must-err" (not ep))))
+    ;; e1) 57-actor slow-lane blocking cap kill regression (56 active + kill 57th without unblocking the 56).
+    (check-57-actor-cap-kill me f-cap57)
+    ;; f1) 56 concurrent FIFO reader/writer pairs (128 KiB, reader-first, reverse-order writers -> 112/112).
+    (check-fifo-pairs me dir "pair56rf" 56 nil big128k)
+    ;; f2) 64 concurrent FIFO reader/writer pairs (128 KiB, both reader-first & writer-first -> 128/128 each).
+    (check-fifo-pairs me dir "pair64rf" 64 nil big128k)
+    (check-fifo-pairs me dir "pair64wf" 64 t big128k)
+    ;; f3) 56 subprocesses reading FIFOs + 56 proc-wait (cap saturated) + 56x 1 MiB writers -> 112/112.
+    (check-56-procs-1m-write me dir big1m)
+    ;; f4) Fresh-process slow-lane growth under closed-stdout proc-wait (waitid) + open-stdout sys-exec (ppoll)
+    ;;     for both default dirty workers and ALIEN_ACR_DIRTY_WORKERS=1.
+    (make-many-fifos dir "csw" 6)
+    (let* ((csw-def (sys-exec (append (list "/usr/bin/timeout" "30") pre (list exe "--" "--closed-stdout-wait" dir)) ""))
+           (csw-w1 (sys-exec (append (list "/usr/bin/timeout" "30" "/usr/bin/env" "ALIEN_ACR_DIRTY_WORKERS=1")
+                                     pre (list exe "--" "--closed-stdout-wait" dir)) "")))
+      (unlink-many-fifos dir "csw" 0 6)
+      (assert-ok (cat "closed-stdout-wait-default rc=" (str (nth 0 csw-def)) " out=" (format-sexp (nth 1 csw-def))
+                      " err=" (format-sexp (nth 2 csw-def)))
+        (and (fx= (nth 0 csw-def) 0) (fx>= (string-find (nth 1 csw-def) "CLOSED-STDOUT-WAIT-OK" 0) 0)))
+      (assert-ok (cat "closed-stdout-wait-w1 rc=" (str (nth 0 csw-w1)) " out=" (format-sexp (nth 1 csw-w1))
+                      " err=" (format-sexp (nth 2 csw-w1)))
+        (and (fx= (nth 0 csw-w1) 0) (fx>= (string-find (nth 1 csw-w1) "CLOSED-STDOUT-WAIT-OK" 0) 0))))
+    ;; Unlink all single FIFO files and helper file.
+    (sys-unlink half-path)
+    (sys-unlink f-small)
+    (sys-unlink f-big)
+    (sys-unlink f-empty)
+    (sys-unlink f-mid)
+    (sys-unlink fk0)
+    (sys-unlink fk1)
+    (sys-unlink fk2)
+    (sys-unlink fk3)
+    (sys-unlink f-lr0)
+    (sys-unlink f-lr1)
+    (sys-unlink f-lr2)
+    (sys-unlink f-lr3)
+    (sys-unlink f-wr-none)
+    (sys-unlink f-wr-big0)
+    (sys-unlink f-wr-big1)
+    (sys-unlink f-wr-big2)
+    (sys-unlink f-wr-stall)
+    (sys-unlink f-wr-epipe)
+    (sys-unlink f-cap57)
+    15))
+
+;; Wait for a subprocess handle in a child actor and report ProcWaited(rc) to parent.
+(def- closed-stdout-wait-actor ((parent (pid FifoNote)) (h i64)) -> bool (!exec !actors)
+  (send parent (ProcWaited (proc-wait h)))
+  t)
+
+;; Run sys-exec reading a late-written FIFO in a child actor and report ProcWaited(rc) to parent.
+(def- sysexec-fifo-actor ((parent (pid FifoNote)) (fifo str)) -> bool (!exec !actors)
+  (let ((res (sys-exec (list "/bin/sh" "-c" "sleep 0.12; cat \"$1\" >/dev/null" "sh" fifo) "")))
+    (send parent (ProcWaited (nth 0 res)))
+    t))
+
+;; Write a small wakeup token to a readerless FIFO (hands off to slow-lane OP 22).
+(def- fifo-wake-writer ((fifo str)) -> bool (!fs !actors)
+  (write-file fifo "wake-ok"))
+
+;; Collect n ProcWaited notifications, asserting every child exited 0 within 10 s.
+(def- await-proc-waited-ok ((label str) (rem i64)) -> bool !actors
+  (if (fx<= rem 0)
+    t
+    (let ((rc (recv-match
+                ((ProcWaited c) c)
+                ((:after 10000) -999))))
+      (assert-ok (cat label " rc=" (str rc)) (fx= rc 0))
+      (await-proc-waited-ok label (fx- rem 1)))))
+
+;; Fresh-process regression: 4 closed-stdout proc-wait children (immediate EOF -> blocking waitid) and
+;; 2 open-stdout sys-exec children (ppoll idle slices) must grow the slow lane instead of deadlocking OP 22 writers.
+(def- run-closed-stdout-wait-child ((dir str)) -> i64 (!io !fs !exec !actors !try)
+  (let* (((me (pid FifoNote)) (self))
+         (fd0 (length (sys-readdir "/proc/self/fd")))
+         (f0 (cat dir "/csw_0.fifo"))
+         (f1 (cat dir "/csw_1.fifo"))
+         (f2 (cat dir "/csw_2.fifo"))
+         (f3 (cat dir "/csw_3.fifo"))
+         (f4 (cat dir "/csw_4.fifo"))
+         (f5 (cat dir "/csw_5.fifo"))
+         (h0 (proc-spawn (list "/bin/sh" "-c" "exec >&- 2>&-; sleep 0.12; cat \"$1\" >/dev/null" "sh" f0)))
+         (h1 (proc-spawn (list "/bin/sh" "-c" "exec >&- 2>&-; sleep 0.12; cat \"$1\" >/dev/null" "sh" f1)))
+         (h2 (proc-spawn (list "/bin/sh" "-c" "exec >&- 2>&-; sleep 0.12; cat \"$1\" >/dev/null" "sh" f2)))
+         (h3 (proc-spawn (list "/bin/sh" "-c" "exec >&- 2>&-; sleep 0.12; cat \"$1\" >/dev/null" "sh" f3))))
+    (recv-timeout 50)
+    (spawn closed-stdout-wait-actor (list me h0))
+    (spawn closed-stdout-wait-actor (list me h1))
+    (spawn closed-stdout-wait-actor (list me h2))
+    (spawn closed-stdout-wait-actor (list me h3))
+    (spawn sysexec-fifo-actor (list me f4))
+    (spawn sysexec-fifo-actor (list me f5))
+    (recv-timeout 40)
+    (spawn fifo-wake-writer (list f0))
+    (spawn fifo-wake-writer (list f1))
+    (spawn fifo-wake-writer (list f2))
+    (spawn fifo-wake-writer (list f3))
+    (spawn fifo-wake-writer (list f4))
+    (spawn fifo-wake-writer (list f5))
+    (await-proc-waited-ok "closed-stdout-wait" 6)
+    (let ((fd1 (length (sys-readdir "/proc/self/fd"))))
+      (assert-ok (cat "closed-stdout-wait fds=" (str fd0) "->" (str fd1)) (fx= fd1 fd0)))
+    (print "CLOSED-STDOUT-WAIT-OK")
+    0))
+
+;; Entry point: dispatch --probe/--read-stdin/--write-fifo-w1/--closed-stdout-wait child modes or run the full suite.
+(def xa-cli-main () -> i64 (!io !fs !exec !actors !try)
+  (let ((args (cli-args)))
+    (cond
+      ((and (not (null args)) (equal (car args) "--probe"))
+       (progn (print "PROBE-OK") 0))
+      ((and (not (null args)) (equal (car args) "--read-stdin"))
+       (progn (print (cat "STDIN_BEGIN:" (read-file "/dev/stdin") ":STDIN_END")) 0))
+      ((and (not (null args)) (equal (car args) "--write-fifo-w1"))
+       (run-write-fifo-w1-child (nth 1 args) (nth 2 args) (int (nth 3 args))))
+      ((and (not (null args)) (equal (car args) "--closed-stdout-wait"))
+       (run-closed-stdout-wait-child (nth 1 args)))
+      (t
+       (let* ((exe (nth 0 (sys-argv)))
+              (pre (exec-prefix exe))
+              (dir (cat "/tmp/acr-r15-pipefifo-" (str (sys-time-ns))))
+              (_mk (assert-ok "mkdir-tmp" (not (null (sys-mkdir dir)))))
+              (reg-path (cat dir "/sibling.txt"))
+              (reg-body "sibling-fast-lane-regular-file-payload-ok\n")
+              (_wr (write-file reg-path reg-body))
+              (fds-before (length (sys-readdir "/proc/self/fd"))))
+         ;; a) Slow pipe `(sleep 1; echo hello) | ./bin`, multi-chunk slow pipe, and /dev/null stdin
+         (check-pipe-case "slow-pipe-1s" "(sleep 1; printf 'hello\\n') | \"$@\"" pre exe "hello\n")
+         (check-pipe-case "slow-pipe-multi"
+           "(sleep 0.15; printf 'chunkA-'; sleep 0.15; printf 'chunkB\\n') | \"$@\"" pre exe "chunkA-chunkB\n")
+         (check-pipe-case "devnull-stdin" "\"$@\" </dev/null" pre exe "")
+         ;; Char device & /proc regular 0-size pseudofile sanity
+         (assert-ok "read-dev-null" (equal (read-file "/dev/null") ""))
+         (assert-ok "read-proc-stat" (fx> (len (read-file "/proc/self/stat")) 20))
+         ;; b..f) Full FIFO read/write/kill/cap/64-pair/56-proc regressions
+         (let* ((have-mkfifo (not (null (sys-stat "/usr/bin/mkfifo"))))
+                (fifo-cnt (if have-mkfifo
+                            (run-fifo-suite dir reg-path reg-body pre exe)
+                            (progn (print "  [SKIP] FIFO cases: /usr/bin/mkfifo not found") 0)))
+                (fds-after (length (sys-readdir "/proc/self/fd"))))
+           (sys-unlink reg-path)
+           (sys-exec (list "/bin/rmdir" dir) "")
+           (assert-ok (cat "exact-fd-eq before=" (str fds-before) " after=" (str fds-after))
+             (fx= fds-after fds-before))
+           (print (cat "PASS t_r15_acr_readfile_pipe_fifo: pipe=3 devnull=ok proc=ok fifo="
+                       (if have-mkfifo (str fifo-cnt) "skip")
+                       " fds=" (str fds-before) "->" (str fds-after)))
+           0))))))

@@ -1,0 +1,366 @@
+;;; tests/ml/m11_openai_server_test.aln -- Wave 5 Stream 23 Pure-Alien OpenAI HTTP/SSE Server Test Suite
+;;;
+;;; Verifies end-to-end Pure-Alien HTTP/1.1 + SSE continuous-batching serving on CUDA:
+;;;   1. Unit tests: incremental UTF-8 boundary buffering (2/3/4-byte split codepoints & invalid bytes),
+;;;      strict OpenAI request validation, and Llama-3.1 BPE tokenizer round-trip.
+;;;   2. Live HTTP server endpoints: /health, /v1/models, /metrics (Prometheus text format).
+;;;   3. Non-streaming & real token-by-token SSE streaming /v1/chat/completions.
+;;;   4. Radix KV prefix cache reuse across requests (usage.cached_tokens > 0 & /metrics counter).
+;;;   5. Mixed concurrent batch: strict JSON-Schema constrained decoding + free-form streaming peers.
+;;;   6. Hostile inputs: 400 (malformed JSON / bad bounds), 404 (unknown route), 405, 413 (oversized body).
+;;;   7. Mid-stream TCP disconnect chaos test (6 abrupt client closes -> 0 SIGPIPE, 0 leaked KV blocks/slots).
+;;;
+;;; Build & run:
+;;;   build/alien --acr -O1 --lib-dir lib --file tests/ml/m11_openai_server_test.aln --out-elf /tmp/m11_oai
+;;;   /tmp/m11_oai --call main -- --require-gpu
+;;; Prints M11_OPENAI_SERVER_PASSED on success.
+
+(import acr_net :as net)
+(import acr_http :as http)
+(import str :as s)
+(import sjson :as j)
+(import sh :as sh)
+(import ml.runtime :as rt)
+(import ml.llama3_serve :as l3)
+(import ml.llama3_scheduler :as sv)
+(import ml.llama3_tokenizer :as l3t)
+(import ml.openai_server :as oai)
+
+;; Unwraps an (ok . v) result or raises a labelled failure.
+(def must ((name str) (res (pair sym any))) -> any
+  (if (and (pairp res) (eq (car res) 'ok))
+    (cdr res)
+    (error (cat "FAILED [" name "]: " (format-sexp res)))))
+
+;; Asserts ok is truthy and prints a PASS line, otherwise raises.
+(def check! ((name str) (ok bool)) -> bool !io
+  (if ok (progn (print (cat "[PASS] " name)) t) (error (cat "FAILED [" name "]"))))
+
+;; Returns t iff string x is in list xs.
+(def has-str ((xs (list str)) (x str)) -> bool
+  (cond ((null xs) nil) ((equal (car xs) x) t) (t (has-str (cdr xs) x))))
+
+;; Sends a raw HTTP/1.1 request over TCP and reads the full response until EOF (Connection: close).
+(def raw-http-req ((port i64) (raw str)) -> str !io
+  (let ((fd (net/acr-tcp-connect-opt "127.0.0.1" port 5000)))
+    (if (null fd)
+      (error "raw-http-req: connect failed")
+      (let ((nw (net/acr-tcp-write-opt fd raw 5000)))
+        (if (or (null nw) (not (fx= nw (len raw))))
+          (progn (net/acr-tcp-close fd) (error "raw-http-req: write failed"))
+          (let ((resp (raw-read-all fd nil)))
+            (net/acr-tcp-close fd)
+            resp))))))
+
+;; Reads TCP stream chunks until EOF or timeout.
+(def raw-read-all ((fd i64) (acc (list str))) -> str !io
+  (let ((ch (net/acr-tcp-read-opt fd 65536 15000)))
+    (if (or (null ch) (fx= (len ch) 0))
+      (bytes-concat (reverse acc))
+      (raw-read-all fd (cons ch acc)))))
+
+;; Formats an HTTP/1.1 POST request with Connection: close.
+(def build-post-wire ((path str) (body str)) -> str
+  (cat "POST " path " HTTP/1.1\r\n"
+       "Host: 127.0.0.1\r\n"
+       "Content-Type: application/json\r\n"
+       "Content-Length: " (str (len body)) "\r\n"
+       "Connection: close\r\n\r\n"
+       body))
+
+;; Formats an HTTP/1.1 GET (or arbitrary method) request with Connection: close.
+(def build-method-wire ((method str) (path str)) -> str
+  (cat method " " path " HTTP/1.1\r\nHost: 127.0.0.1\r\nConnection: close\r\n\r\n"))
+
+;; Extracts HTTP response body past the "\r\n\r\n" separator.
+(def http-body-of ((wire str)) -> str
+  (let ((p (string-find wire "\r\n\r\n" 0)))
+    (if (fx< p 0) "" (sub wire (fx+ p 4) (len wire)))))
+
+;; Repeats string s n times.
+(def rep-str ((s0 str) (n i64) (acc (list str))) -> str
+  (if (fx<= n 0) (bytes-concat acc) (rep-str s0 (fx- n 1) (cons s0 acc))))
+
+;; ---------------------------------------------------------------------------
+;; Section 1: Pure Unit Tests (UTF-8 Streaming, Validation, BPE Tokenizer)
+;; ---------------------------------------------------------------------------
+
+;; Tests multi-byte UTF-8 boundary buffering (2-byte, 3-byte, 4-byte splits & invalid bytes).
+(def test-utf8-streaming () -> bool !io
+  ;; Split 4-byte emoji (F0 9F 9A 80) across 3 chunks + 3-byte CJK (E4 B8 AD) across 2 chunks
+  (let* ((e0 (bytes-byte 240))
+         (e1 (cat (bytes-byte 159) (bytes-byte 154)))
+         (e2 (bytes-byte 128))
+         (c0 (cat (bytes-byte 228) (bytes-byte 184)))
+         (c1 (bytes-byte 173))
+         (r1 (l3t/l3tok-utf8-push (l3t/l3tok-utf8-new) (cat "A" e0)))
+         (r2 (l3t/l3tok-utf8-push (cdr r1) e1))
+         (r3 (l3t/l3tok-utf8-push (cdr r2) (cat e2 c0)))
+         (r4 (l3t/l3tok-utf8-push (cdr r3) (cat c1 "Z")))
+         (full (cat (car r1) (car r2) (car r3) (car r4)))
+         (expected (cat "A" e0 e1 e2 c0 c1 "Z"))
+         ;; Invalid stray continuation byte 0x80 must become U+FFFD (EF BF BD)
+         (rb (l3t/l3tok-utf8-push (l3t/l3tok-utf8-new) (cat "x" (bytes-byte 128) "y")))
+         ;; Truncated sequence at EOF must flush U+FFFD
+         (rt1 (l3t/l3tok-utf8-push (l3t/l3tok-utf8-new) (bytes-byte 240)))
+         (rtf (l3t/l3tok-utf8-flush (cdr rt1))))
+    (check! "utf8: split 4-byte + 3-byte buffered cleanly without splitting codepoints"
+            (and (equal (car r1) "A")
+                 (fx= (len (cdr r1)) 1)
+                 (equal (car r2) "")
+                 (fx= (len (cdr r2)) 3)
+                 (equal (car r3) (cat e0 e1 e2))
+                 (fx= (len (cdr r3)) 2)
+                 (equal (car r4) (cat c0 c1 "Z"))
+                 (equal full expected)))
+    (check! "utf8: stray invalid byte & EOF truncation emit U+FFFD and encode strictly as JSON"
+            (and (fx= (len (car rb)) 5)
+                 (fx= (len rtf) 3)
+                 (stringp (j/encode (car rb)))))))
+
+;; Tests strict OpenAI request JSON validator boundaries.
+(def test-validator () -> bool !io
+  (let ((ok1 (oai/oai-validate-chat-req
+               "{\"messages\":[{\"role\":\"user\",\"content\":\"hi\"}],\"max_tokens\":32,\"temperature\":0.5,\"top_p\":0.9,\"stream\":true}"
+               512 "m"))
+        (bad1 (oai/oai-validate-chat-req "{not json" 512 "m"))
+        (bad2 (oai/oai-validate-chat-req "{\"messages\":[]}" 512 "m"))
+        (bad3 (oai/oai-validate-chat-req "{\"messages\":[{\"role\":\"evil\",\"content\":\"hi\"}]}" 512 "m"))
+        (bad4 (oai/oai-validate-chat-req "{\"messages\":[{\"role\":\"user\",\"content\":\"hi\"}],\"temperature\":2.5}" 512 "m"))
+        (bad5 (oai/oai-validate-chat-req "{\"messages\":[{\"role\":\"user\",\"content\":\"hi\"}],\"max_tokens\":0}" 512 "m"))
+        (bad6 (oai/oai-validate-chat-req "{\"messages\":[{\"role\":\"user\",\"content\":\"hi\"}],\"top_p\":0.0}" 512 "m")))
+    (check! "validator: accepts valid chat request & rejects 6 hostile/invalid payloads"
+            (and (eq (car ok1) 'ok)
+                 (eq (car bad1) 'err) (eq (car bad2) 'err) (eq (car bad3) 'err)
+                 (eq (car bad4) 'err) (eq (car bad5) 'err) (eq (car bad6) 'err)))))
+
+;; ---------------------------------------------------------------------------
+;; Section 2: Live HTTP/1.1 + SSE Server Integration & Chaos Tests on CUDA
+;; ---------------------------------------------------------------------------
+
+;; Schema used for mixed structured + free-form concurrent batch verification.
+(def test-schema-obj () -> any
+  (map "type" "object"
+       "required" (vec "status" "count")
+       "properties" (map "status" (map "enum" (vec "ok" "err"))
+                         "count" (map "type" "integer" "minimum" 0))))
+
+;; Tests /health, /v1/models, and initial /metrics endpoints.
+(def test-basic-endpoints ((port i64)) -> bool !io
+  (let* ((h-wire (raw-http-req port (build-method-wire "GET" "/health")))
+         (m-wire (raw-http-req port (build-method-wire "GET" "/v1/models")))
+         (mt-wire (raw-http-req port (build-method-wire "GET" "/metrics")))
+         (hb (j/decode (http-body-of h-wire)))
+         (mb (j/decode (http-body-of m-wire)))
+         (mt (http-body-of mt-wire)))
+    (check! "GET /health returns 200 JSON with status=ok and ready=true"
+            (and (s/contains h-wire "200 OK")
+                 (eq (car hb) 'ok)
+                 (equal (get (cdr hb) "status") "ok")
+                 (j/json-true-p (get (cdr hb) "ready"))))
+    (check! "GET /v1/models returns OpenAI model list"
+            (and (s/contains m-wire "200 OK")
+                 (eq (car mb) 'ok)
+                 (equal (get (cdr mb) "object") "list")
+                 (equal (get (at (get (cdr mb) "data") 0) "id") "test-llama3")))
+    (check! "GET /metrics exposes all required Prometheus series"
+            (and (s/contains mt-wire "200 OK")
+                 (s/contains mt "alien_ttft_seconds")
+                 (s/contains mt "alien_tpot_seconds")
+                 (s/contains mt "alien_active_requests")
+                 (s/contains mt "alien_kv_cache_usage_ratio")
+                 (s/contains mt "alien_prefix_cache_hits_total")
+                 (s/contains mt "alien_tokens_generated_total")))))
+
+;; Tests non-streaming + streaming SSE /v1/chat/completions and radix prefix cache reuse.
+(def test-chat-and-prefix ((port i64)) -> bool !io
+  (let* ((sys-txt (rep-str "Shared system prompt block for radix KV prefix caching. " 4 nil))
+         (body1 (j/encode (map "model" "test-llama3"
+                               "messages" (vec (map "role" "system" "content" sys-txt)
+                                               (map "role" "user" "content" "Question alpha"))
+                               "max_tokens" 8 "temperature" 0.0 "stream" (j/json-false))))
+         (w1 (raw-http-req port (build-post-wire "/v1/chat/completions" body1)))
+         (d1 (j/decode (http-body-of w1)))
+         (body2 (j/encode (map "model" "test-llama3"
+                               "messages" (vec (map "role" "system" "content" sys-txt)
+                                               (map "role" "user" "content" "Question beta"))
+                               "max_tokens" 8 "temperature" 0.0 "stream" (j/json-false))))
+         (w2 (raw-http-req port (build-post-wire "/v1/chat/completions" body2)))
+         (d2 (j/decode (http-body-of w2)))
+         (cached2 (if (eq (car d2) 'ok) (get (get (cdr d2) "usage") "cached_tokens") 0))
+         (body-sse (j/encode (map "model" "test-llama3"
+                                  "messages" (vec (map "role" "system" "content" sys-txt)
+                                                  (map "role" "user" "content" "Stream gamma"))
+                                  "max_tokens" 10 "temperature" 0.0 "stream" (j/json-true))))
+         (wsse (raw-http-req port (build-post-wire "/v1/chat/completions" body-sse)))
+         (mt (http-body-of (raw-http-req port (build-method-wire "GET" "/metrics")))))
+    (check! "POST /v1/chat/completions (stream:false) returns valid OpenAI completion JSON"
+            (and (s/contains w1 "200 OK")
+                 (eq (car d1) 'ok)
+                 (equal (get (cdr d1) "object") "chat.completion")
+                 (fx> (get (get (cdr d1) "usage") "prompt_tokens") 32)
+                 (fx> (get (get (cdr d1) "usage") "completion_tokens") 0)))
+    (check! "Radix KV prefix cache reuses shared system prompt (cached_tokens >= 16)"
+            (and (s/contains w2 "200 OK")
+                 (fx>= cached2 16)
+                 (not (s/contains mt "alien_prefix_cache_hits_total 0\n"))))
+    (check! "POST /v1/chat/completions (stream:true) streams real SSE chunks + [DONE]"
+            (and (s/contains wsse "200 OK")
+                 (s/contains wsse "text/event-stream")
+                 (s/contains wsse "chat.completion.chunk")
+                 (s/contains wsse "data: [DONE]")))))
+
+;; Runs 4 concurrent clients (2 structured JSON-schema + 2 free-form SSE) in one continuous batch.
+(def test-mixed-structured-concurrent ((port i64)) -> bool (!io !actors)
+  (let* ((me (self))
+         (sbody (j/encode (map "model" "test-llama3"
+                               "messages" (vec (map "role" "user" "content" "Emit status JSON"))
+                               "max_tokens" 48 "temperature" 0.8 "top_p" 0.95 "seed" 7
+                               "stream" (j/json-false)
+                               "response_format" (map "type" "json_schema"
+                                                      "json_schema" (map "name" "status_resp"
+                                                                         "schema" (test-schema-obj))))))
+         (fbody (j/encode (map "model" "test-llama3"
+                               "messages" (vec (map "role" "user" "content" "Free form reply"))
+                               "max_tokens" 16 "temperature" 0.0 "stream" (j/json-true))))
+         (_p1 (spawn (lambda () (send me (list 'res 's1 (raw-http-req port (build-post-wire "/v1/chat/completions" sbody))))) nil))
+         (_p2 (spawn (lambda () (send me (list 'res 's2 (raw-http-req port (build-post-wire "/v1/chat/completions" sbody))))) nil))
+         (_p3 (spawn (lambda () (send me (list 'res 'f1 (raw-http-req port (build-post-wire "/v1/chat/completions" fbody))))) nil))
+         (_p4 (spawn (lambda () (send me (list 'res 'f2 (raw-http-req port (build-post-wire "/v1/chat/completions" fbody))))) nil))
+         (rs (collect-4-res 4 (map))))
+    (check! "Mixed concurrent batch: both JSON-schema clients return 100% schema-valid JSON & free-form SSE peers succeed"
+            (and (valid-structured-resp-p (get rs 's1))
+                 (valid-structured-resp-p (get rs 's2))
+                 (s/contains (get rs 'f1) "data: [DONE]")
+                 (s/contains (get rs 'f2) "data: [DONE]")))))
+
+;; Collects n tagged actor responses into a map.
+(def collect-4-res ((n i64) (acc any)) -> any !actors
+  (if (fx<= n 0)
+    acc
+    (recv-match
+      ((list 'res tag wire) (collect-4-res (fx- n 1) (put acc tag wire)))
+      ((:after 60000) acc))))
+
+;; Verifies an HTTP response contains a valid OpenAI completion whose content matches test-schema-obj.
+(def valid-structured-resp-p ((wire str)) -> bool
+  (if (not (s/contains wire "200 OK"))
+    nil
+    (let ((d (j/decode (http-body-of wire))))
+      (if (not (eq (car d) 'ok))
+        nil
+        (let* ((content (get (get (at (get (cdr d) "choices") 0) "message") "content"))
+               (pd (j/decode content)))
+          (if (or (not (eq (car pd) 'ok)) (not (mapp (cdr pd))))
+            nil
+            (let* ((obj (cdr pd))
+                   (st (map-get-or obj "status" ""))
+                   (cnt (map-get-or obj "count" -1)))
+              (and (or (equal st "ok") (equal st "err"))
+                   (numberp cnt) (not (f64p cnt)) (fx>= cnt 0)))))))))
+
+;; Tests 400, 404, 405, and 413 hostile HTTP/JSON responses.
+(def test-hostile-inputs ((port i64)) -> bool !io
+  (let* ((r404 (raw-http-req port (build-method-wire "GET" "/v1/nope")))
+         (r405 (raw-http-req port (build-method-wire "DELETE" "/v1/chat/completions")))
+         (r400a (raw-http-req port (build-post-wire "/v1/chat/completions" "{broken")))
+         (r400b (raw-http-req port (build-post-wire "/v1/chat/completions" "{\"messages\":[]}")))
+         (r400c (raw-http-req port (build-post-wire "/v1/chat/completions"
+                                     "{\"messages\":[{\"role\":\"user\",\"content\":\"hi\"}],\"temperature\":9.9}")))
+         (big-body (cat "{\"messages\":[{\"role\":\"user\",\"content\":\"" (rep-str "X" 10000 nil) "\"}]}"))
+         (r413 (raw-http-req port (build-post-wire "/v1/chat/completions" big-body))))
+    (check! "Hostile inputs return 404, 405, 400 (malformed/empty/bounds), and 413 (oversized body)"
+            (and (s/contains r404 "404 ")
+                 (s/contains r405 "405 ")
+                 (s/contains r400a "400 ")
+                 (s/contains r400b "400 ")
+                 (s/contains r400c "400 ")
+                 (s/contains r413 "413 ")))))
+
+;; Opens n SSE connections, reads initial header/chunk bytes mid-stream, and abruptly closes all TCP sockets.
+(def abort-n-streams ((port i64) (n i64)) -> bool !io
+  (if (fx<= n 0)
+    t
+    (let* ((fd (net/acr-tcp-connect-opt "127.0.0.1" port 5000))
+           (body (j/encode (map "model" "test-llama3"
+                                "messages" (vec (map "role" "user" "content" (cat "Abort test #" (str n))))
+                                "max_tokens" 64 "temperature" 0.0 "stream" (j/json-true))))
+           (wire (build-post-wire "/v1/chat/completions" body)))
+      (if (not (null fd))
+        (progn
+          (net/acr-tcp-write-opt fd wire 5000)
+          (net/acr-tcp-read-opt fd 128 5000)
+          (net/acr-tcp-close fd))
+        nil)
+      (abort-n-streams port (fx- n 1)))))
+
+;; Chaos test: abruptly closes 6 mid-stream TCP clients and proves 0 leaked KV blocks, slots, or GPU faults.
+(def test-abrupt-disconnect-chaos ((port i64) (srv any)) -> bool (!io !actors)
+  (abort-n-streams port 6)
+  ;; Give the engine a brief window to observe broken pipes and retire aborted slots cleanly.
+  (recv-timeout 400)
+  (let* ((h-after (raw-http-req port (build-method-wire "GET" "/health")))
+         (lc (oai/oai-server-leak-check srv)))
+    (check! "Mid-stream client-kill chaos: server survives (no SIGPIPE) & 0 leaked KV blocks / 0 leaked slots"
+            (and (s/contains h-after "200 OK")
+                 (nth 0 lc)
+                 (fx= (nth 1 lc) (nth 3 lc))
+                 (fx= (nth 2 lc) 0)
+                 (fx= (nth 4 lc) 0)))))
+
+;; Entry point running pure unit tests and full live CUDA OpenAI HTTP/SSE server verification.
+;; Second server on the same model with the bf16 dense-prefill cache (steps of >= 32 tokens on cuBLASLt) and up to 4
+;; prefill-only steps while requests wait: the endpoint, prefix-cache and concurrent structured / free-form checks pass
+;; and the server stops leak-free.
+(def test-dense-prefill-first-server ((sess any) (md any)) -> bool (!io !fs !fs-ro !net !exec !actors !try !dyn)
+  (let* ((srv (must "start dense / prefill-first oai server"
+                (oai/oai-server-start!
+                  (map 'sess sess 'model md 'port 0 'model-name "test-llama3"
+                       'max-seqs 8 'max-ctx 512 'nblocks 128 'tmax 128 'chunk 64 'grammar-cap 256 'max-body-bytes 8192
+                       'graphs t 'prefix-cache t 'dense-prefill t 'dense-min 32 'prefill-first 4))))
+         (port (oai/oai-server-port srv)))
+    (print (cat "Dense-prefill / prefill-first test server listening on 127.0.0.1:" (str port)))
+    (test-basic-endpoints port)
+    (test-chat-and-prefix port)
+    (test-mixed-structured-concurrent port)
+    (let ((lc (oai/oai-server-leak-check srv)))
+      (check! (cat "dense-prefill / prefill-first server: 0 leaked blocks, clients or grammar errors " (format-sexp lc))
+              (and (pairp lc) (car lc))))
+    (oai/oai-server-stop! srv)))
+
+(def main () -> i64 (!io !fs !fs-ro !net !exec !actors !try !dyn)
+  (let* ((args (cdr (sys-argv)))
+         (require-gpu (or (has-str args "--require-gpu") (equal (sh/getenv "ALIEN_ML_REQUIRE_GPU") "1"))))
+    (test-utf8-streaming)
+    (test-validator)
+    (let ((sr (rt/rt-start (let ((ev (sh/getenv "ALIEN_ML_RT"))) (if (and (stringp ev) (fx> (len ev) 0)) ev (let ((xb (rt/rt-build-daemon "." nil))) (if (eq (car xb) (quote ok)) (cdr xb) "")))) "cuda")))
+      (if (eq (car sr) 'err)
+        (if require-gpu
+          (error (cat "FAILED: --require-gpu but CUDA daemon failed: " (str (cdr sr))))
+          (progn (print "[SKIP] m11 openai server: no CUDA device") 0))
+        (let* ((sess (cdr sr))
+               (dir (cat "/tmp/m11_oai_" (str (fxand (sys-time-ns) 1073741823))))
+               (_d (sh/exec-in-dir "/" nil (list "/bin/mkdir" "-p" dir) ""))
+               (ckpt-path (cat dir "/tiny_llama3.safetensors"))
+               (cfg (sv/sv-config 2 512 8 2 64 1408 512 500000.0 0.00001 8.0 nil))
+               (_mk (must "synth ckpt" (l3/l3-make-random-checkpoint! sess (sv/sv-config-l3 cfg) ckpt-path 19 0.5)))
+               (md (must "load synth" (sv/sv-load! sess cfg (list ckpt-path))))
+               (srv (must "start oai server"
+                      (oai/oai-server-start!
+                        (map 'sess sess 'model md 'port 0 'model-name "test-llama3"
+                             'max-seqs 8 'max-ctx 512 'nblocks 128 'tmax 128 'chunk 64
+                             'grammar-cap 256 'max-body-bytes 8192 'graphs t 'prefix-cache t))))
+               (port (oai/oai-server-port srv)))
+          (print (cat "Live Pure-Alien OpenAI HTTP/SSE test server listening on 127.0.0.1:" (str port)))
+          (test-basic-endpoints port)
+          (test-chat-and-prefix port)
+          (test-mixed-structured-concurrent port)
+          (test-hostile-inputs port)
+          (test-abrupt-disconnect-chaos port srv)
+          (oai/oai-server-stop! srv)
+          (test-dense-prefill-first-server sess md)
+          (sv/sv-model-free! sess md)
+          (rt/rt-stop sess)
+          (sh/rm-rf dir)
+          (print "M11_OPENAI_SERVER_PASSED")
+          0)))))

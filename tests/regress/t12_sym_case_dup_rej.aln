@@ -1,0 +1,6 @@
+;; regress: modes=o1,o2,gc64k
+;; Wave-T12 Feature 4: a duplicate arm is rejected. The raw-form duplicate-key scan runs before type
+;; checking, so it owns the message; `xa-sym-case-keys-scan` enforces the same rule on expanded forms.
+(def route ((m (or 'get 'post))) -> i64
+  (case m ((get) 1) ((post) 2) ((get) 3)))
+(def main () -> i64 0)

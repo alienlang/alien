@@ -1,0 +1,10 @@
+;; regress: modes=o1,o2,gc64k,eval,notc
+;; Wave-T18 Pillar A: a nested record sub-pattern and a nested type pattern cover their field types (exhaustive).
+(type Inner (record (:id i64) (:lbl :opt str)))
+(type Outer (record (:sub Inner) (:tag str)))
+(def f ((r Outer)) -> i64
+  (match r
+    ((record (:sub (record (:id 0) (:lbl :opt s "z"))) (:tag t1)) (+ (len s) (len t1)))
+    ((record (:sub (record (:id id) (:lbl :opt s))) (:tag (: t1 str)))
+      (+ id (+ (len t1) (if-some (ls s) (len ls) 0))))))
+(def main () (list (f (map ':sub (map ':id 0) ':tag "ab")) (f (map ':sub (map ':id 5 ':lbl "xyz") ':tag "q"))))

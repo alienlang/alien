@@ -1,0 +1,281 @@
+;;; tests/acr/t_r28_acr_idle_reclaim.aln -- Regressions for the #236 / Wave 4I idle RSS reclamation:
+;;;   1) dropping a pooled TC's cold pages (tc_put under ALIEN_ACR_POOL_CAP <= 16 and the idle trim of spilled TC
+;;;      batches) keeps its permanent-heap slab cursor, so ALIEN_ACR_POOL_CAP=0 churn of 20k actors that each intern a
+;;;      unique symbol stays compact (82 MB RSS before the fix, ~4 MB after);
+;;;   2) idle slab reclamation yields to a due timer at a 32-slot or one-TC-batch step, so a mass exit of 20k actors that
+;;;      keep their slots and TCs no longer stalls a 2 ms timer on a reclaiming worker by the whole drain (70-220 ms
+;;;      overshoot before the fix);
+;;;   3) the idle trim of spilled TC batches never drops the page with a pooled TC's links (TC+122944/122952), so the
+;;;      next wave reuses all 32 TCs of every trimmed batch: a drop rounded up to the whole TC (a 16 or 64 KiB page
+;;;      kernel before the fix) leaked 31 of them per batch, about +480 MB VmSize per wave of 4000 actors.
+
+;; Abort with label unless ok holds.
+(def- assert-ok ((label str) (ok bool)) -> bool
+  (if ok t (error (cat "t_r28_acr_idle_reclaim FAIL: " label))))
+
+;; Parse the first non-negative decimal integer in s[i..n), or -1 when there is none.
+(def- first-int ((s str) (i i64) (n i64) (acc i64) (seen bool)) -> i64
+  (if (fx>= i n)
+    (if seen acc -1)
+    (let ((c (byte s i)))
+      (cond
+        ((and (fx>= c 48) (fx<= c 57))
+         (first-int s (fx+ i 1) n (fx+ (fx* acc 10) (fx- c 48)) t))
+        (seen acc)
+        (t (first-int s (fx+ i 1) n acc nil))))))
+
+;; Read a KiB field such as "VmRSS:" from /proc/self/status, or -1 if unavailable.
+(def- read-status-kb ((key str)) -> i64 (!io !fs-ro)
+  (let* ((s (read-file "/proc/self/status"))
+         (i (string-find s key 0)))
+    (if (fx< i 0)
+      -1
+      (let ((j (string-find s "\n" i)))
+        (first-int s (fx+ i (len key)) (if (fx> j i) j (len s)) 0 nil)))))
+
+;; Read VmRSS in KiB from /proc/self/status, or -1 if unavailable.
+(def- read-vmrss-kb () -> i64 (!io !fs-ro)
+  (read-status-kb "VmRSS:"))
+
+;; True when path is an executable regular file.
+(def- exec-file-p ((path str)) -> bool !fs-ro
+  (let ((st (sys-stat path)))
+    (and (not (null st)) (fx= (fxand (nth 2 st) 61440) 32768) (not (fx= (fxand (nth 2 st) 73) 0)))))
+
+;; One NUL byte, the /proc/self/environ record separator.
+(def- nul-str () -> str
+  (sub (bytes-patch-u32 "...." 0 0) 0 1))
+
+;; Value of name in this process's environment (/proc/self/environ, which qemu-user presents too), or "".
+(def- env-of ((name str)) -> str !fs-ro
+  (if (null (sys-stat "/proc/self/environ"))
+    ""
+    (let* ((env (cat (nul-str) (read-file "/proc/self/environ")))
+           (k (string-find env (cat (nul-str) name "=") 0))
+           (s (fx+ k (fx+ (len name) 2)))
+           (e (if (fx< k 0) -1 (string-find env (nul-str) s))))
+      (cond ((fx< k 0) "") ((fx< e 0) (sub env s (len env))) (t (sub env s e))))))
+
+;; True when dir/name is an executable regular file and neither it nor dir is group- or other-writable.
+(def- private-exec-p ((dir str) (name str)) -> bool !fs-ro
+  (let ((d (sys-stat dir))
+        (p (cat dir "/" name)))
+    (and (not (null d)) (fx= (fxand (nth 2 d) 18) 0) (exec-file-p p) (fx= (fxand (nth 2 (sys-stat p)) 18) 0))))
+
+;; qemu-aarch64 for an AArch64 child on a host without binfmt_misc: an absolute executable $QEMU_AARCH64 (the a64
+;; runner passes its own), else /usr/local/bin, /usr/bin, $HOME/.local/bin or $HOME/bin (the last two only when neither
+;; the file nor its directory is group- or other-writable), else nil.
+(def- find-qemu () -> (? str) !fs-ro
+  (let ((q (env-of "QEMU_AARCH64"))
+        (home (env-of "HOME")))
+    (cond
+      ((and (fx> (len q) 0) (fx= (byte q 0) 47) (exec-file-p q)) q)
+      ((exec-file-p "/usr/local/bin/qemu-aarch64") "/usr/local/bin/qemu-aarch64")
+      ((exec-file-p "/usr/bin/qemu-aarch64") "/usr/bin/qemu-aarch64")
+      ((not (and (fx> (len home) 0) (fx= (byte home 0) 47))) nil)
+      ((private-exec-p (cat home "/.local/bin") "qemu-aarch64") (cat home "/.local/bin/qemu-aarch64"))
+      ((private-exec-p (cat home "/bin") "qemu-aarch64") (cat home "/bin/qemu-aarch64"))
+      (t nil))))
+
+;; Re-exec self with extra env bindings and a CLI mode flag, handling qemu-aarch64 transparently: env exits 127 when
+;; exec fails with ENOENT and 126 for a foreign-arch ELF on a host without binfmt_misc (ENOEXEC, then /bin/sh).
+(def- reexec-self ((env-kvs (list str)) (mode-flag str) (tmo-s str)) -> (list any) (!io !fs-ro !exec)
+  (let* ((exe (nth 0 (sys-argv)))
+         (pre (append (list "/usr/bin/timeout" tmo-s "/usr/bin/env") env-kvs))
+         (r0 (sys-exec (append pre (list exe "--" mode-flag)) ""))
+         (q (if (or (fx= (nth 0 r0) 126) (fx= (nth 0 r0) 127)) (find-qemu) nil)))
+    (if (null q) r0 (sys-exec (append pre (list q exe "--" mode-flag)) ""))))
+
+;; ---------------------------------------------------------------------------
+;; Phase 1: ALIEN_ACR_POOL_CAP=0 Unique-Symbol Churn Keeps Pooled TCs' Perm Slabs
+;; ---------------------------------------------------------------------------
+
+;; Intern one unique symbol (a permanent-heap allocation on the actor's pooled TC) and report back.
+(def- perm-worker ((parent pid) (i i64)) -> sym !actors
+  (let ((s (sym (cat "t-r28-perm-" (str i) "-" (str (fx* i 7919))))))
+    (send parent (if (symbolp s) i -1))
+    'ok))
+
+;; Spawn perm workers i..end-1.
+(def- spawn-perm ((me pid) (i i64) (end i64)) -> bool !actors
+  (if (fx>= i end)
+    t
+    (progn (spawn perm-worker (list me i)) (spawn-perm me (fx+ i 1) end))))
+
+;; Receive n replies, failing on a 10 s gap.
+(def- collect-n ((n i64)) -> bool !actors
+  (if (fx<= n 0)
+    t
+    (let ((got (recv-timeout 10000)))
+      (assert-ok "perm-reply-timeout" (not (null got)))
+      (collect-n (fx- n 1)))))
+
+;; Run nw waves of per perm workers with a short idle gap after each.
+(def- perm-waves ((w i64) (nw i64) (per i64)) -> bool (!actors)
+  (if (fx>= w nw)
+    t
+    (progn
+      (spawn-perm (self) (fx* w per) (fx* (fx+ w 1) per))
+      (collect-n per)
+      (recv-timeout 5)
+      (perm-waves (fx+ w 1) nw per))))
+
+;; Child mode (--perm, run under ALIEN_ACR_POOL_CAP=0): churn 20k unique-symbol actors and print the RSS delta.
+(def- run-perm-mode () -> i64 (!io !fs-ro !actors)
+  (let ((r0 (read-vmrss-kb)))
+    (perm-waves 0 20 1000)
+    (recv-timeout 50)
+    (print (cat "PERM-DRSS=" (str (fx- (read-vmrss-kb) r0))))
+    0))
+
+;; Parse the KiB value after "PERM-DRSS=" in out, or -1.
+(def- parse-perm-drss ((out str)) -> i64
+  (let ((i (string-find out "PERM-DRSS=" 0)))
+    (if (fx< i 0) -1 (first-int out (fx+ i 10) (len out) 0 nil))))
+
+;; Execute Phase 1: re-exec under ALIEN_ACR_POOL_CAP=0 and bound the churn RSS delta.
+(def- phase1-perm-slab-cursor () -> bool (!io !fs-ro !exec)
+  (let* ((r (reexec-self (list "ALIEN_ACR_POOL_CAP=0") "--perm" "60"))
+         (drss (parse-perm-drss (nth 1 r))))
+    (assert-ok (cat "perm child rc=" (str (nth 0 r)) " out=" (nth 1 r) " err=" (nth 2 r))
+      (and (fx= (nth 0 r) 0) (fx>= drss 0)))
+    ;; Every reuse used to abandon its 32 KiB perm slab: ~4 KiB RSS per actor (~82 MB for 20k).
+    (assert-ok (cat "POOL_CAP=0 unique-symbol churn RSS delta " (str drss) " KiB < 30000 KiB") (fx< drss 30000))
+    t))
+
+;; ---------------------------------------------------------------------------
+;; Phase 2: Idle Slab Reclamation Yields to a Due Timer
+;; ---------------------------------------------------------------------------
+
+;; Report up, then block until 'die and exit.
+(def- sleeper ((parent pid)) -> sym !actors
+  (send parent 'up)
+  (recv-match ('die 'ok)))
+
+;; Spawn n sleepers, returning their pids.
+(def- spawn-sleepers ((n i64) (me pid) (acc (list pid))) -> (list pid) !actors
+  (if (fx<= n 0) acc (spawn-sleepers (fx- n 1) me (cons (spawn sleeper (list me)) acc))))
+
+;; Await n 'up messages.
+(def- await-up ((n i64)) -> bool !actors
+  (if (fx<= n 0) t (progn (recv-match ('up t)) (await-up (fx- n 1)))))
+
+;; Send 'die to every pid.
+(def- kill-all ((ps (list pid))) -> bool !actors
+  (if (null ps) t (progn (send (car ps) 'die) (kill-all (cdr ps)))))
+
+;; Sleep 2 ms rounds until end-ns, tracking the maximum overshoot in microseconds, then report it.
+(def- ticker-loop ((parent pid) (end-ns i64) (maxo i64)) -> sym (!io !actors)
+  (let ((t0 (sys-time-ns)))
+    (if (fx>= t0 end-ns)
+      (progn (send parent (list 'tick maxo)) 'done)
+      (progn
+        (recv-timeout 2)
+        (let ((o (fx- (/ (fx- (sys-time-ns) t0) 1000) 2000)))
+          (ticker-loop parent end-ns (if (fx> o maxo) o maxo)))))))
+
+;; Ticker entry running for dur-ms.
+(def- ticker ((parent pid) (dur-ms i64)) -> sym (!io !actors)
+  (ticker-loop parent (fx+ (sys-time-ns) (fx* dur-ms 1000000)) 0))
+
+;; One trial with 20k live sleepers: a 300 ms control ticker (scheduling noise with no exit), then a 600 ms ticker
+;; across a mass exit. Returns (overshoot control) in microseconds.
+(def- reclaim-trial () -> (list i64) (!io !actors)
+  (let* ((me (self))
+         (ps (spawn-sleepers 20000 me nil))
+         (_u (await-up 20000))
+         (_c (spawn ticker (list me 300)))
+         (c (recv-match ((list 'tick maxo) maxo)))
+         (_t (spawn ticker (list me 600)))
+         (_w (recv-timeout 50))
+         (_k (kill-all ps)))
+    (list (recv-match ((list 'tick maxo) maxo)) c)))
+
+;; Allowed overshoot: 25 ms plus twice the control noise, so a loaded host (or qemu-user) does not fail a fixed runtime.
+(def- reclaim-bound ((control i64)) -> i64
+  (fx+ 25000 (fx* 2 (if (fx> control 0) control 0))))
+
+;; Run up to n trials, returning the first (overshoot control) within reclaim-bound, else the one with the least excess.
+(def- best-trial ((n i64) (best (list i64))) -> (list i64) (!io !actors)
+  (if (fx<= n 0)
+    best
+    (let* ((r (reclaim-trial))
+           (ex (fx- (nth 0 r) (reclaim-bound (nth 1 r))))
+           (b (if (or (null best) (fx< ex (fx- (nth 0 best) (reclaim-bound (nth 1 best))))) r best)))
+      (if (fx< ex 0) r (best-trial (fx- n 1) b)))))
+
+;; Child mode (--reclaim): print the best-of-3 timer overshoot and its control in microseconds.
+(def- run-reclaim-mode () -> i64 (!io !actors)
+  (let ((r (best-trial 3 nil)))
+    (print (cat "RECLAIM-OVERSHOOT-US=" (str (nth 0 r)) " CONTROL-US=" (str (nth 1 r))))
+    0))
+
+;; Execute Phase 2: re-exec with four workers (so other workers never absorb the drain) and a TC cache above 20k (so
+;; recv-parked sleepers keep their TCs and slots, like actors parked outside recv), then bound the timer overshoot
+;; caused by the post-exit slab and TC drain.
+(def- phase2-reclaim-yields-to-timer () -> bool (!io !fs-ro !exec)
+  (let* ((r (reexec-self (list "ALIEN_ACR_WORKERS=4" "ALIEN_ACR_TC_CACHE=1000000") "--reclaim" "120"))
+         (out (nth 1 r))
+         (i (string-find out "RECLAIM-OVERSHOOT-US=" 0))
+         (o (if (fx< i 0) -1 (first-int out (fx+ i 21) (len out) 0 nil)))
+         (j (string-find out "CONTROL-US=" 0))
+         (c (if (fx< j 0) -1 (first-int out (fx+ j 11) (len out) 0 nil))))
+    (assert-ok (cat "reclaim child rc=" (str (nth 0 r)) " out=" out " err=" (nth 2 r))
+      (and (fx= (nth 0 r) 0) (fx>= o 0) (fx>= c 0)))
+    ;; Before the fix the drain stalled the timer 70-220 ms on x86-64 and 275-480 ms under qemu-aarch64.
+    (assert-ok (cat "max 2 ms timer overshoot " (str o) " us during the 20k-slot reclaim < " (str (reclaim-bound c))
+                    " us (25 ms + 2 x control " (str c) " us)")
+      (fx< o (reclaim-bound c)))
+    t))
+
+;; ---------------------------------------------------------------------------
+;; Phase 3: Idle-Trimmed TC Batches Are Reused Whole
+;; ---------------------------------------------------------------------------
+
+;; Run waves w..nw-1 of per sleepers killed together, each followed by an 80 ms idle gap in which idle reclaim drops
+;; the cold pages of the spilled TC batches beyond the two warm ones; the next wave reuses those batches.
+(def- cold-waves ((w i64) (nw i64) (per i64)) -> bool !actors
+  (if (fx>= w nw)
+    t
+    (let ((ps (spawn-sleepers per (self) nil)))
+      (await-up per)
+      (kill-all ps)
+      (recv-timeout 80)
+      (cold-waves (fx+ w 1) nw per))))
+
+;; Child mode (--cold, with recv-parked sleepers keeping their TCs): print the VmSize growth over waves 3-6 of 4000
+;; sleepers, measured after waves 0-2 have sized the pools (0 when VmSize shrank).
+(def- run-cold-mode () -> i64 (!io !fs-ro !actors)
+  (cold-waves 0 3 4000)
+  (let ((v0 (read-status-kb "VmSize:")))
+    (cold-waves 3 7 4000)
+    (let ((d (fx- (read-status-kb "VmSize:") v0)))
+      (print (cat "COLD-DVMSIZE=" (str (if (fx< d 0) 0 d))))
+      0)))
+
+;; Execute Phase 3: re-exec with a TC cache above the wave size (so every sleeper holds a pooled TC) and bound the
+;; VmSize growth across reused idle-trimmed batches. A leaked batch costs 31 x 128 KiB of fresh TC mappings, about
+;; 480 MB per wave; pool sizing late in warm-up (one more 256-slot slab region) stays below 256 MiB.
+(def- phase3-cold-tc-batches-reused () -> bool (!io !fs-ro !exec)
+  (let* ((r (reexec-self (list "ALIEN_ACR_TC_CACHE=1000000") "--cold" "120"))
+         (out (nth 1 r))
+         (i (string-find out "COLD-DVMSIZE=" 0))
+         (d (if (fx< i 0) -1 (first-int out (fx+ i 13) (len out) 0 nil))))
+    (assert-ok (cat "cold child rc=" (str (nth 0 r)) " out=" out " err=" (nth 2 r)) (and (fx= (nth 0 r) 0) (fx>= d 0)))
+    (assert-ok (cat "VmSize growth " (str d) " KiB over 4 waves reusing idle-trimmed TC batches < 262144 KiB")
+      (fx< d 262144))
+    t))
+
+;; Main test driver (or the --perm / --reclaim / --cold child modes).
+(def xa-cli-main () -> i64 (!io !fs-ro !exec !actors)
+  (let ((args (cli-args)))
+    (cond
+      ((and (pairp args) (equal (car args) "--perm")) (run-perm-mode))
+      ((and (pairp args) (equal (car args) "--reclaim")) (run-reclaim-mode))
+      ((and (pairp args) (equal (car args) "--cold")) (run-cold-mode))
+      (t
+       (assert-ok "phase1-perm-slab-cursor" (phase1-perm-slab-cursor))
+       (assert-ok "phase2-reclaim-yields-to-timer" (phase2-reclaim-yields-to-timer))
+       (assert-ok "phase3-cold-tc-batches-reused" (phase3-cold-tc-batches-reused))
+       (print "PASS t_r28_acr_idle_reclaim: perm_cursor=ok reclaim_yield=ok cold_batches=ok")
+       0))))

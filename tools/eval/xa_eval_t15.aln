@@ -1,0 +1,2978 @@
+;;; xa_eval_t15.aln -- Wave-T15 multi-parameter traits, associated types, and typed structural records
+;;; for the reference evaluator (alien-eval). Covers Feature A1 (multi-parameter traits, :where constraints,
+;;; N-ary concrete and parameterized impls, coherence/overlap, return-only resolution and stamping),
+;;; Feature A2 (associated types, bindings, projections, equality constraints), and Feature B (typed
+;;; structural record maps, canonical runtime guards, record-alias refinements, and static record audits).
+
+;;; ============================================================================
+;;; T15.0 Shared predicates, hardening, and :where header parsing
+;;; ============================================================================
+
+;; True when `s` is a keyword symbol name (`:foo`, length >= 2).
+(def xae-t15-kw-sym-p ((s str)) -> bool
+  (and (fx> (len s) 1) (fx= (at s 0) 58)))
+
+;; True when `s` is a structural record type head (`record` or `!record`).
+(def xae-t15-record-head-p ((s str)) -> bool
+  (or (equal s "record") (equal s "!record")))
+
+;; True when `texpr` is a `(record ...)` or `(!record ...)` list form.
+(def xae-t15-record-form-p (texpr) -> bool
+  (and (pairp texpr)
+       (symbolp (car texpr))
+       (not (null (car texpr)))
+       (xae-t15-record-head-p (string-downcase (str (car texpr))))))
+
+;; True when `x` is a `(:type ...)` associated-type declaration or binding entry.
+(def xae-t15-assoc-form-p (x) -> bool
+  (and (pairp x)
+       (symbolp (car x))
+       (not (null (car x)))
+       (equal (string-downcase (str (car x))) ":type")))
+
+;; Rejects a declared type, trait, or associated-type name whose raw spelling (or module base name) starts with a space.
+(def xae-t15-chk-no-lead-space ((raw str)) -> bool
+  (let ((base (cdr (xae-split-mod-prefix raw))))
+    (if (or (and (fx> (len raw) 0) (fx= (at raw 0) 32))
+            (and (fx> (len base) 0) (fx= (at base 0) 32)))
+      (xae-raise (cat "Type error: type name |" raw "| is reserved: names may not start with a space"))
+      t)))
+
+;; Validates a struct/data declared type name against leading spaces, keywords, and the reserved `record` builtin.
+(def xae-t15-chk-decl-type-name ((raw str) (errpfx str)) -> bool
+  (let* ((_sp (xae-t15-chk-no-lead-space raw))
+         (low (string-downcase raw))
+         (base (cdr (xae-split-mod-prefix low))))
+    (cond
+      ((or (equal base "record") (equal base "dyn") (xae-t15-kw-sym-p base))
+       (xae-raise (cat errpfx ": invalid type name " raw)))
+      (t t))))
+
+;; Shared Section 2.2 parameterized-impl predicate: parameterized iff the second element is a proper list
+;; whose head is a symbol whose base name is none of def/defun/def-/defun-local and is not a keyword.
+(def xae-t15-impl-par-form-p (args) -> bool
+  (and (pairp args)
+       (pairp (cdr args))
+       (xae-proper-list-p args)
+       (xae-proper-list-p (car args))
+       (let ((y (cadr args)))
+         (and (pairp y)
+              (xae-proper-list-p y)
+              (pairp (cdr y))
+              (symbolp (car y))
+              (not (null (car y)))
+              (let ((bn (xae-base-name (string-downcase (str (car y))))))
+                (and (not (xae-impl-def-head-p (sym bn)))
+                     (not (xae-t15-kw-sym-p bn))))))))
+
+;; Parses one constraint inside a `:where` tail: `(Trait T1 ... Tn)` or `(= (Assoc T1 ... Tn) T)`.
+(def- xae-t15-parse-where-one (c (nstr str))
+  (if (not (and (pairp c) (xae-proper-list-p c) (symbolp (car c)) (not (null (car c)))))
+    (xae-raise (cat "Type error: malformed :where constraint " (xae-format-sexp c) " in " nstr))
+    (let ((hd (string-downcase (str (car c))))
+          (n (xae-proper-list-len-loop c 0)))
+      (cond
+        ((equal hd "=")
+         (if (and (fx= n 3) (pairp (cadr c)) (xae-proper-list-p (cadr c))
+                  (symbolp (car (cadr c))) (not (null (car (cadr c))))
+                  (pairp (cdr (cadr c))))
+           (vec 'eq (string-downcase (str (car (cadr c)))) (cdr (cadr c)) (nth 2 c))
+           (xae-raise (cat "Type error: malformed equality constraint " (xae-format-sexp c) " in " nstr))))
+        ((or (fx< n 2) (xae-sym-bang-p (car c)) (xae-t15-kw-sym-p hd))
+         (xae-raise (cat "Type error: malformed :where constraint " (xae-format-sexp c) " in " nstr)))
+        (t (vec 'trait hd (cdr c)))))))
+
+;; Parses a non-empty `:where` tail inside a generic function header.
+(def xae-t15-parse-where-tail (ps (nstr str) seen)
+  (if (not (pairp ps))
+    (xae-raise "Type error: :where needs at least one constraint")
+    (xae-t15-parse-where-loop ps nstr nil)))
+
+;; Merges single-parameter `:where (Trait a)` constraints on header type variables into the shorthand constraint alist `cns`.
+(def xae-t15-merge-unary-wcons (wcons tpset cns)
+  (if (not (pairp wcons))
+    cns
+    (let* ((w (car wcons))
+           (tp (xae-t18b-unary-wcon-tp w tpset)))
+      (xae-t15-merge-unary-wcons (cdr wcons) tpset
+        (if (null tp) cns (xae-t15-add-cns-trait tp (at w 1) cns))))))
+
+;; Adds trait `tr` to `tp`'s constraint list inside `cns`.
+(def- xae-t15-add-cns-trait ((tp str) (tr str) cns)
+  (cond
+    ((not (pairp cns)) (list (list tp tr)))
+    ((equal (car (car cns)) tp)
+     (if (xae-eff-member-p tr (cdr (car cns)))
+       cns
+       (cons (cons tp (cons tr (cdr (car cns)))) (cdr cns))))
+    (t (cons (car cns) (xae-t15-add-cns-trait tp tr (cdr cns))))))
+;; Accumulates parsed `:where` constraints in declaration order.
+(def- xae-t15-parse-where-loop (ps (nstr str) acc)
+  (if (not (pairp ps))
+    (reverse acc)
+    (xae-t15-parse-where-loop (cdr ps) nstr (cons (xae-t15-parse-where-one (car ps) nstr) acc))))
+
+;;; ============================================================================
+;;; T15.1 Structural Record Types: parsing, validation, expansion, guards
+;;; ============================================================================
+
+;; Lexicographic byte comparison `a < b` on strings.
+(def- xae-t15-str-lt-loop ((a str) (b str) (i i64) (na i64) (nb i64)) -> bool
+  (cond
+    ((fx>= i na) (fx< i nb))
+    ((fx>= i nb) nil)
+    ((fx= (byte a i) (byte b i)) (xae-t15-str-lt-loop a b (fx+ i 1) na nb))
+    (t (fx< (byte a i) (byte b i)))))
+
+;; True when string `a` sorts lexicographically before string `b`.
+(def- xae-t15-str-lt-p ((a str) (b str)) -> bool
+  (xae-t15-str-lt-loop a b 0 (len a) (len b)))
+
+;; Inserts one parsed field `#(key opt-p ftype)` into an ascending-by-key sorted list.
+(def- xae-t15-insert-field (fld sorted)
+  (cond
+    ((null sorted) (list fld))
+    ((xae-t15-str-lt-p (at fld 0) (at (car sorted) 0)) (cons fld sorted))
+    (t (cons (car sorted) (xae-t15-insert-field fld (cdr sorted))))))
+
+;; Parses one field spec `(:key T)` or `(:key :opt T)` into `#(key-str opt-p ftype)`.
+(def- xae-t15-parse-rec-field (f)
+  (let ((n (if (pairp f) (xae-proper-list-len-loop f 0) -1)))
+    (cond
+      ((and (fx= n 2) (symbolp (car f)) (not (null (car f))))
+       (let ((ks (string-downcase (str (car f)))))
+         (if (not (xae-t15-kw-sym-p ks))
+           (xae-raise (cat "Type error: record key must be a keyword symbol, got " (str (car f))))
+           (vec ks nil (cadr f)))))
+      ((and (fx= n 3) (symbolp (car f)) (not (null (car f)))
+            (symbolp (cadr f)) (not (null (cadr f)))
+            (equal (string-downcase (str (cadr f))) ":opt"))
+       (let ((ks (string-downcase (str (car f)))))
+         (if (not (xae-t15-kw-sym-p ks))
+           (xae-raise (cat "Type error: record key must be a keyword symbol, got " (str (car f))))
+           (vec ks t (nth 2 f)))))
+      (t
+       (xae-raise (cat "Type error: malformed record field " (xae-format-sexp f)
+                       ", expected (:key T) or (:key :opt T)"))))))
+
+;; Walks record arguments after `record`/`!record`, collecting sorted fields, openness, and optional row variable.
+(def- xae-t15-parse-rec-args (args seen sorted)
+  (if (null args)
+    (values t sorted nil)
+    (let ((a (car args))
+          (rest (cdr args)))
+      (cond
+        ((and (symbolp a) (not (null a)) (equal (string-downcase (str a)) "&open"))
+         (cond
+           ((null rest) (values nil sorted nil))
+           ((and (null (cdr rest)) (symbolp (car rest)) (not (null (car rest))))
+            (values nil sorted (string-downcase (str (car rest)))))
+           (t (xae-raise "Type error: &open must end a record type"))))
+        ((pairp a)
+         (let* ((fld (xae-t15-parse-rec-field a))
+                (ks (at fld 0)))
+           (if (has seen ks)
+             (xae-raise (cat "Type error: duplicate record key " ks))
+             (xae-t15-parse-rec-args rest (put seen ks t) (xae-t15-insert-field fld sorted)))))
+        (t
+         (xae-raise (cat "Type error: malformed record field " (xae-format-sexp a)
+                         ", expected (:key T) or (:key :opt T)")))))))
+
+;; Parses a `(record ...)` or `(!record ...)` form into `#(closed fields rowvar is-bang)`.
+(def xae-t15-parse-record (texpr)
+  (let* ((hd (car texpr))
+         (isb (xae-sym-bang-p hd)))
+    (bind (closed fields rvar) (xae-t15-parse-rec-args (cdr texpr) (map) nil)
+      (vec closed fields rvar isb))))
+
+;; Checks record nesting depth (including through expanded aliases) against the 16-level cap.
+(def- xae-t15-chk-rec-depth (texpr smap tpset (depth i64)) -> bool
+  (if (fx> depth 16)
+    (xae-raise "Type error: record type nests deeper than 16 levels")
+    (let ((et (xae-expand-type texpr smap tpset (map) (map))))
+      (cond
+        ((xae-t15-record-form-p et)
+         (if (fx>= depth 16)
+           (xae-raise "Type error: record type nests deeper than 16 levels")
+           (let ((rec (xae-t15-parse-record et)))
+             (xae-t15-chk-rec-fields-depth (at rec 1) smap tpset (fx+ depth 1)))))
+        ((xae-t12-refine-p et smap tpset)
+         (xae-t15-chk-rec-depth (car et) smap tpset depth))
+        ((xae-t12-quote-type-p et) t)
+        ((and (pairp et) (xae-proper-list-p et) (symbolp (car et)) (not (null (car et)))
+              (let ((hs (string-downcase (str (car et))))) (or (equal hs "fn") (equal hs "function"))))
+         (if (and (pairp (cdr et)) (pairp (cddr et)))
+           (progn
+             (if (and (pairp (cadr et)) (xae-proper-list-p (cadr et)))
+               (xae-t15-chk-list-depth (cadr et) smap tpset depth)
+               t)
+             (xae-t15-chk-rec-depth (nth 2 et) smap tpset depth))
+           t))
+        ((and (pairp et) (xae-proper-list-p et))
+         (xae-t15-chk-list-depth (cdr et) smap tpset depth))
+        (t t)))))
+
+;; Checks nesting depth across all parsed field types of a record.
+(def- xae-t15-chk-rec-fields-depth (fields smap tpset (depth i64)) -> bool
+  (if (null fields)
+    t
+    (progn
+      (xae-t15-chk-rec-depth (at (car fields) 2) smap tpset depth)
+      (xae-t15-chk-rec-fields-depth (cdr fields) smap tpset depth))))
+
+;; Checks nesting depth across elements of a compound non-record type expression.
+(def- xae-t15-chk-list-depth (xs smap tpset (depth i64)) -> bool
+  (if (null xs)
+    t
+    (progn
+      (xae-t15-chk-rec-depth (car xs) smap tpset depth)
+      (xae-t15-chk-list-depth (cdr xs) smap tpset depth))))
+
+;; Validates every field type inside a parsed record field list.
+(def- xae-t15-validate-rec-fields (fields smap tpset effset (depth i64)) -> bool
+  (if (null fields)
+    t
+    (let ((ft (at (car fields) 2)))
+      (xae-t21-chk-rec-field-no-lin ft)
+      (xae-validate-type-expr ft smap tpset effset t nil)
+      (xae-t15-chk-rec-depth ft smap tpset (fx+ depth 1))
+      (xae-t15-validate-rec-fields (cdr fields) smap tpset effset depth))))
+
+;; Validates `(record ...)` and `(!record ...)` syntax, uniqueness placement, row variable scope, field types, and depth.
+(def xae-t15-validate-record (texpr smap tpset effset intarg isb (depth i64)) -> bool
+  (if (and isb intarg)
+    (xae-raise "Type error: uniqueness annotation ! is only allowed at top level")
+    (let* ((rec (xae-t15-parse-record texpr))
+           (fields (at rec 1))
+           (rvar (at rec 2)))
+      (if (and (not (null rvar)) (not (xae-lr-tp-p tpset rvar)))
+        (xae-raise (cat "Type error: row variable " rvar " is not declared in the header"))
+        (xae-t15-validate-rec-fields fields smap tpset effset depth)))))
+
+;; Shape predicate for `xae-type-expr-p` recognizing `(record ...)` and `(!record ...)` without raising.
+(def xae-t15-record-type-expr-p (expr smap tpset) -> bool
+  (xae-t15-rec-args-shape-p (cdr expr)))
+
+;; Checks whether record argument items have the syntactic shape of field specs plus optional trailing `&open [r]`.
+(def- xae-t15-rec-args-shape-p (args) -> bool
+  (cond
+    ((null args) t)
+    ((and (symbolp (car args)) (not (null (car args)))
+          (equal (string-downcase (str (car args))) "&open"))
+     (or (null (cdr args))
+         (and (null (cddr args)) (symbolp (cadr args)) (not (null (cadr args))))))
+    ((and (pairp (car args)) (xae-proper-list-p (car args))
+          (symbolp (car (car args))) (not (null (car (car args))))
+          (xae-t15-kw-sym-p (string-downcase (str (car (car args))))))
+     (let ((n (xae-proper-list-len-loop (car args) 0)))
+       (and (or (fx= n 2)
+                (and (fx= n 3) (symbolp (cadr (car args)))
+                     (equal (string-downcase (str (cadr (car args)))) ":opt")))
+            (xae-t15-rec-args-shape-p (cdr args)))))
+    (t nil)))
+
+;; Collects alias references inside a `(record ...)` / `(!record ...)` type expression for cycle checks.
+(def xae-t15-alias-refs-record (texpr tpset smap acc)
+  (xae-t15-alias-refs-rec-args (cdr texpr) tpset smap acc))
+
+;; Walks record field specs collecting alias names from field value types.
+(def- xae-t15-alias-refs-rec-args (args tpset smap acc)
+  (if (not (pairp args))
+    acc
+    (let ((a (car args)))
+      (if (and (pairp a) (xae-proper-list-p a))
+        (let ((n (xae-proper-list-len-loop a 0)))
+          (cond
+            ((fx= n 2) (xae-t15-alias-refs-rec-args (cdr args) tpset smap (xae-alias-refs-loop (cadr a) tpset smap acc)))
+            ((fx= n 3) (xae-t15-alias-refs-rec-args (cdr args) tpset smap (xae-alias-refs-loop (nth 2 a) tpset smap acc)))
+            (t (xae-t15-alias-refs-rec-args (cdr args) tpset smap acc))))
+        (xae-t15-alias-refs-rec-args (cdr args) tpset smap acc)))))
+
+;; Expands type aliases inside the field types of `(record ...)` / `(!record ...)` while keeping keys and `&open` intact.
+(def xae-t15-expand-record-in (texpr smap tpset submap visiting budget)
+  (bind (eargs asz b1) (xae-t15-expand-rec-args (cdr texpr) smap tpset submap visiting budget nil 0)
+    (values (cons (car texpr) eargs) (fx+ 1 asz) b1)))
+
+;; Expands field types across the argument list of a record type expression.
+(def- xae-t15-expand-rec-args (args smap tpset submap visiting budget acc sz)
+  (if (not (pairp args))
+    (values (reverse acc) sz budget)
+    (let ((a (car args)))
+      (if (and (pairp a) (xae-proper-list-p a) (symbolp (car a)) (not (null (car a)))
+               (xae-t15-kw-sym-p (string-downcase (str (car a)))))
+        (let ((n (xae-proper-list-len-loop a 0)))
+          (cond
+            ((fx= n 2)
+             (bind (et esz b1) (xae-expand-type-in (cadr a) smap tpset submap visiting budget)
+               (xae-t15-expand-rec-args (cdr args) smap tpset submap visiting b1
+                 (cons (list (car a) et) acc) (fx+ sz (fx+ 1 esz)))))
+            ((and (fx= n 3) (symbolp (cadr a)) (equal (string-downcase (str (cadr a))) ":opt"))
+             (bind (et esz b1) (xae-expand-type-in (nth 2 a) smap tpset submap visiting budget)
+               (xae-t15-expand-rec-args (cdr args) smap tpset submap visiting b1
+                 (cons (list (car a) (cadr a) et) acc) (fx+ sz (fx+ 2 esz)))))
+            (t (xae-t15-expand-rec-args (cdr args) smap tpset submap visiting budget (cons a acc) (fx+ sz 1)))))
+        (xae-t15-expand-rec-args (cdr args) smap tpset submap visiting budget (cons a acc) (fx+ sz 1))))))
+
+;; Converts a normalized field descriptor into a canonical printable type token for `"rec:..."` encoding.
+(def- xae-t15-pt-to-sexp (pt)
+  (cond
+    ((equal pt 0) 'any)
+    ((equal pt 1) 'i64)
+    ((xae-or-pt-p pt) (cons 'or (xae-t15-pts-to-sexp (cdr pt) nil)))
+    ((xae-opt-pt-p pt) (list '? (xae-t15-pt-to-sexp (cdr pt))))
+    ((pairp pt) (list 'struct (car pt)))
+    ((xae-str-pfx-p pt "rec:") (car (parse-lisp (sub pt 4 (len pt)))))
+    ((xae-str-pfx-p pt "sym:") (list 'quote (sym (sub pt 4 (len pt)))))
+    ((xae-str-pfx-p pt "tup:")
+     (cons 'tuple (xae-t15-repeat-any (xae-parse-uint-loop pt 4 (len pt) 0) nil)))
+    ((xae-str-pfx-p pt "vecn:")
+     (list 'vec 'any (xae-parse-uint-loop pt 5 (len pt) 0)))
+    ((xae-str-pfx-p pt "f64vn:")
+     (list 'f64-vec (xae-parse-uint-loop pt 6 (len pt) 0)))
+    ((xae-str-pfx-p pt "i64vn:")
+     (list 'i64-vec (xae-parse-uint-loop pt 6 (len pt) 0)))
+    ((xae-str-pfx-p pt "f32vn:")
+     (list 'f32-vec (xae-parse-uint-loop pt 6 (len pt) 0)))
+    ((xae-str-pfx-p pt "i32vn:")
+     (list 'i32-vec (xae-parse-uint-loop pt 6 (len pt) 0)))
+    ((xae-str-pfx-p pt "u8vn:")
+     (list 'u8-vec (xae-parse-uint-loop pt 5 (len pt) 0)))
+    ((xae-t12-lenvar-pt-p pt) (xae-t21-lenvar-to-sexp pt))
+    ((xae-str-pfx-p pt "opt:")
+     (let ((inn (xae-opt-inner-pt pt)))
+       (list '? (xae-t15-pt-to-sexp inn))))
+    ((stringp pt) (sym pt))
+    (t 'any)))
+
+;; Builds a list of `n` `'any` symbols for canonical `(tuple any ...)` field guard reconstruction.
+(def- xae-t15-repeat-any ((n i64) acc)
+  (if (fx<= n 0) acc (xae-t15-repeat-any (fx- n 1) (cons 'any acc))))
+
+;; Maps `xae-t15-pt-to-sexp` over a list of union member descriptors.
+(def- xae-t15-pts-to-sexp (pts acc)
+  (if (null pts)
+    (reverse acc)
+    (xae-t15-pts-to-sexp (cdr pts) (cons (xae-t15-pt-to-sexp (car pts)) acc))))
+
+;; Builds canonical sorted field sexps from parsed record fields for `"rec:<canon>"` runtime guard descriptors.
+(def- xae-t15-norm-rec-fields (fields tpset smap acc)
+  (if (null fields)
+    (reverse acc)
+    (let* ((f (car fields))
+           (ksym (sym (at f 0)))
+           (optp (at f 1))
+           (fpt (xae-norm-type (at f 2) tpset smap))
+           (fsexp (xae-t15-pt-to-sexp fpt))
+           (entry (if optp (list ksym ':opt fsexp) (list ksym fsexp))))
+      (xae-t15-norm-rec-fields (cdr fields) tpset smap (cons entry acc)))))
+
+;; Normalizes `(record ...)` / `(!record ...)` to its canonical runtime guard descriptor `"rec:(record ...)"`.
+(def xae-t15-norm-record (typ tpset smap) -> str
+  (let* ((rec (xae-t15-parse-record typ))
+         (closed (at rec 0))
+         (fsexps (xae-t15-norm-rec-fields (at rec 1) tpset smap nil))
+         (body (if closed fsexps (append fsexps (list '&open)))))
+    (cat "rec:" (xae-format-sexp (cons 'record body)))))
+
+;; Checks all fields of a canonical record guard against map value `v`, counting required and present optional keys.
+(def- xae-t15-rec-fields-ok-p (fields v smap (nreq i64) (nopt i64))
+  (if (null fields)
+    (values t nreq nopt)
+    (let* ((f (car fields))
+           (ksym (sym (at f 0)))
+           (optp (at f 1))
+           (fpt (xae-norm-type (at f 2) (map) smap))
+           (present (has v ksym)))
+      (cond
+        ((and (not optp) (not present)) (values nil 0 0))
+        ((not present) (xae-t15-rec-fields-ok-p (cdr fields) v smap nreq nopt))
+        ((not (xae-type-ok-p fpt (get v ksym) smap)) (values nil 0 0))
+        (optp (xae-t15-rec-fields-ok-p (cdr fields) v smap nreq (fx+ nopt 1)))
+        (t (xae-t15-rec-fields-ok-p (cdr fields) v smap (fx+ nreq 1) nopt))))))
+
+;; Evaluates a `"rec:(record ...)"` runtime guard against `v`: checks `mapp`, required keys, present optional keys,
+;; and exact key count for closed records.
+(def xae-t15-rec-ok-p ((pt str) v smap) -> bool
+  (if (not (xae-mapp v))
+    nil
+    (let* ((parsed (parse-lisp (sub pt 4 (len pt))))
+           (rec (if (and (pairp parsed) (xae-t15-record-form-p (car parsed)))
+                  (xae-t15-parse-record (car parsed))
+                  nil)))
+      (if (null rec)
+        nil
+        (bind (ok nreq nopt) (xae-t15-rec-fields-ok-p (at rec 1) v smap 0 0)
+          (and ok (or (not (at rec 0)) (fx= (map-len v) (fx+ nreq nopt)))))))))
+
+;; Collects refinement predicates for every required and optional field of a record type bound to expression `to`.
+(def- xae-t15-rec-field-preds (fields smap tpset to acc)
+  (if (null fields)
+    (reverse acc)
+    (let* ((f (car fields))
+           (ksym (sym (at f 0)))
+           (optp (at f 1))
+           (ft (at f 2))
+           (get-e (list 'map-get to (list 'quote ksym)))
+           (fps (xae-t12-preds-for ft smap tpset get-e)))
+      (cond
+        ((null fps) (xae-t15-rec-field-preds (cdr fields) smap tpset to acc))
+        (optp
+         (let ((guarded (list 'or (list 'not (list 'map-has to (list 'quote ksym))) (xae-t12-conj fps))))
+           (xae-t15-rec-field-preds (cdr fields) smap tpset to (cons guarded acc))))
+        (t
+         (xae-t15-rec-field-preds (cdr fields) smap tpset to (xae-rev-append fps acc)))))))
+
+;; True when `texpr` can expand to a record type without raising on an under-applied generic alias.
+(def- xae-t15-maybe-rec-p (texpr smap tpset) -> bool
+  (cond
+    ((xae-t15-record-form-p texpr) t)
+    ((and (symbolp texpr) (not (null texpr)))
+     (let* ((low (string-downcase (str texpr)))
+            (arec (if (has tpset low) nil (xae-lookup-alias low smap))))
+       (and (not (null arec)) (null (at arec 0)))))
+    ((and (pairp texpr) (symbolp (car texpr)) (not (null (car texpr))) (xae-proper-list-p texpr))
+     (let* ((low (string-downcase (str (car texpr))))
+            (arec (xae-lookup-alias low smap)))
+       (and (not (null arec))
+            (fx= (xae-proper-list-len-loop (at arec 0) 0) (xae-proper-list-len-loop (cdr texpr) 0)))))
+    (t nil)))
+
+;; Extracts `--check-contracts` refinement predicates from a record type (including plain and nullable record aliases).
+(def xae-t15-rec-refine-preds (texpr smap tpset to)
+  (if (not (xae-t15-maybe-rec-p texpr smap tpset))
+    nil
+    (let ((et (xae-expand-type texpr smap tpset (map) (map))))
+      (cond
+        ((xae-t15-record-form-p et)
+         (let ((rec (xae-t15-parse-record et)))
+           (xae-t15-rec-field-preds (at rec 1) smap tpset to nil)))
+        ((and (xae-t12-opt-type-p et) (xae-t15-record-form-p (xae-t12-unwrap-opt et)))
+         (let* ((rec (xae-t15-parse-record (xae-t12-unwrap-opt et)))
+                (fps (xae-t15-rec-field-preds (at rec 1) smap tpset to nil)))
+           (if (null fps) nil (list (list 'if (list 'null to) t (xae-t12-conj fps))))))
+        (t nil)))))
+
+;;; ============================================================================
+;;; T15.2 Module flattening helpers for Wave-T15 forms
+;;; ============================================================================
+
+;; Registers a module trait's associated type names in `typmap` (with the trait's arity) so module type rewriting
+;; qualifies both bare `Elem` and `(Elem c)` projections to `m/Elem` inside and outside the module.
+(def xae-t15-mod-add-trait-assocs (f typmap)
+  (let* ((hdr (if (pairp (cdr f)) (cadr f) nil))
+         (ar (if (and (pairp hdr) (xae-proper-list-p hdr)) (xae-t18b-hdr-tp-count (cdr hdr)) 1))
+         (items (if (pairp (cdr f)) (xae-trait-body-items (cddr f)) nil)))
+    (xae-t15-mod-add-assocs-loop items ar typmap)))
+
+;; Spine loop registering each `(:type Name ...)` entry into `typmap`.
+(def- xae-t15-mod-add-assocs-loop (items (ar i64) typmap)
+  (if (not (pairp items))
+    typmap
+    (let ((it (car items)))
+      (if (and (xae-t15-assoc-form-p it) (pairp (cdr it)) (symbolp (cadr it)) (not (null (cadr it))))
+        (xae-t15-mod-add-assocs-loop (cdr items) ar (put typmap (string-downcase (str (cadr it))) ar))
+        (xae-t15-mod-add-assocs-loop (cdr items) ar typmap)))))
+
+;; Rewrites field types inside `(record ...)` / `(!record ...)` during module flattening, each through
+;; `xae-mod-rw-type-lex` under the lexical scope `lex` the record's own check sees (a parameter `lim` stays the local).
+(def xae-t15-mod-rw-record (texpr tpset env lex)
+  (cons (car texpr) (xae-t15-mod-rw-rec-args (cdr texpr) tpset env lex nil)))
+
+;; Rewrites each record field entry while leaving keyword names, `:opt`, `&open`, and row variables unqualified.
+(def- xae-t15-mod-rw-rec-args (args tpset env lex acc)
+  (if (not (pairp args))
+    (reverse acc)
+    (let ((a (car args)))
+      (if (and (pairp a) (xae-proper-list-p a))
+        (let ((n (xae-proper-list-len-loop a 0)))
+          (cond
+            ((fx= n 2)
+             (xae-t15-mod-rw-rec-args (cdr args) tpset env lex
+               (cons (list (car a) (xae-mod-rw-type-lex (cadr a) tpset env lex)) acc)))
+            ((and (fx= n 3) (symbolp (cadr a)) (equal (string-downcase (str (cadr a))) ":opt"))
+             (xae-t15-mod-rw-rec-args (cdr args) tpset env lex
+               (cons (list (car a) (cadr a) (xae-mod-rw-type-lex (nth 2 a) tpset env lex)) acc)))
+            (t (xae-t15-mod-rw-rec-args (cdr args) tpset env lex (cons a acc)))))
+        (xae-t15-mod-rw-rec-args (cdr args) tpset env lex (cons a acc))))))
+
+;; Rewrites a trait associated-type declaration `(:type Name Bound ...)` in module scope.
+(def xae-t15-mod-rw-assoc-decl (m curmod env (tdisp str))
+  (if (not (and (xae-proper-list-p m) (pairp (cdr m)) (symbolp (cadr m)) (not (null (cadr m)))))
+    m
+    (let ((nm (xae-mod-qualify-trait-binder (cadr m) curmod tdisp))
+          (bnds (xae-mod-rw-hdr-tnames (cddr m) env nil)))
+      (cons (car m) (cons nm bnds)))))
+
+;; Rewrites an impl associated-type binding `(:type Name T)` in module scope.
+(def xae-t15-mod-rw-assoc-bind (d env)
+  (if (not (and (xae-proper-list-p d) (fx= (xae-proper-list-len-loop d 0) 3)
+                (symbolp (cadr d)) (not (null (cadr d)))))
+    d
+    (let ((nm (xae-mod-rw-sym (cadr d) (map) nil env))
+          (ty (xae-mod-rw-type (nth 2 d) (xae-mod-env-tpset env) env)))
+      (list (car d) nm ty))))
+
+;; Rewrites constraints after `:where` in a generic `def` header during module flattening.
+(def xae-t15-mod-rw-where-list (cs env acc)
+  (if (not (pairp cs))
+    (reverse acc)
+    (let ((c (car cs)))
+      (xae-t15-mod-rw-where-list (cdr cs) env
+        (cons
+          (if (and (pairp c) (xae-proper-list-p c) (symbolp (car c)) (not (null (car c))))
+            (let ((h (string-downcase (str (car c)))))
+              (if (and (equal h "=") (fx= (xae-proper-list-len-loop c 0) 3)
+                       (pairp (cadr c)) (symbolp (car (cadr c))))
+                (list (car c)
+                      (cons (xae-mod-rw-sym (car (cadr c)) (map) nil env)
+                            (xae-mod-rw-type-list (cdr (cadr c)) (xae-mod-env-tpset env) env nil))
+                      (xae-mod-rw-type (nth 2 c) (xae-mod-env-tpset env) env))
+                (cons (xae-mod-rw-sym (car c) (map) nil env)
+                      (xae-mod-rw-type-list (cdr c) (xae-mod-env-tpset env) env nil))))
+            c)
+          acc)))))
+
+;;; ============================================================================
+;;; T15.3 Feature A1 & A2: Multi-Parameter Traits, Associated Types, Coherence
+;;; ============================================================================
+
+;; True when a trait record has >= 2 type parameters (multi-parameter trait).
+(def xae-t15-mp-trait-p (trec) -> bool
+  (and (fx>= (len trec) 5) (pairp (at trec 4)) (pairp (cdr (at trec 4)))))
+
+;; Returns the full type parameter list of a trait record (compatible with Wave-T11 4-slot records).
+(def xae-t15-trec-tps (trec)
+  (if (fx>= (len trec) 5) (at trec 4) (list (at trec 1))))
+
+;; Returns the associated type declarations list of a trait record, or nil.
+(def xae-t15-trec-assocs (trec)
+  (if (fx>= (len trec) 6) (at trec 5) nil))
+
+;; Returns true when a trait body list contains any `(:type ...)` entry.
+(def- xae-t15-has-assoc-entry-p (xs) -> bool
+  (cond
+    ((not (pairp xs)) nil)
+    ((xae-t15-assoc-form-p (car xs)) t)
+    (t (xae-t15-has-assoc-entry-p (cdr xs)))))
+
+;; True when a `(trait ...)` declaration uses Wave-T15 features (N >= 2 params, `(:type ...)`, or N-ary supertraits).
+(def xae-t15-trait-needs-mp-p (args) -> bool
+  (let* ((hdr (if (pairp args) (car args) nil))
+         (body (if (pairp args) (cdr args) nil))
+         (has-sup (and (pairp body) (xae-super-kw-p (car body)) (pairp (cdr body))))
+         (items (if has-sup (cddr body) body)))
+    (or (and (pairp hdr) (xae-proper-list-p hdr) (fx>= (xae-proper-list-len-loop hdr 0) 3))
+        (xae-t15-has-assoc-entry-p items))))
+
+;; True when an `(impl ...)` declaration must be handled by the Wave-T15 N-ary / associated-type impl evaluator.
+(def xae-t15-impl-needs-mp-p (args smap) -> bool
+  (if (not (and (pairp args) (xae-proper-list-p args)))
+    nil
+    (let* ((isp (and (xae-t15-impl-par-form-p args) (not (xae-impl-plain-hdr-p (car args) smap))))
+           (hdr (if isp (cadr args) (car args)))
+           (body (if isp (cddr args) (cdr args)))
+           (tname (if (and (pairp hdr) (symbolp (car hdr)) (not (null (car hdr))))
+                    (string-downcase (str (car hdr)))
+                    ""))
+           (trec (if (equal tname "") nil (xae-lookup-trait tname smap))))
+      (or (and (pairp hdr) (xae-proper-list-p hdr) (fx>= (xae-proper-list-len-loop hdr 0) 3))
+          (xae-t15-has-assoc-entry-p body)
+          (and (not (null trec))
+               (or (xae-t15-mp-trait-p trec) (not (null (xae-t15-trec-assocs trec)))))
+          (and (not isp) (pairp hdr) (pairp (cdr hdr))
+               (let ((et (xae-expand-type (cadr hdr) smap (map) (map) (map))))
+                 (xae-t15-record-form-p et)))))))
+
+;; Prescans all `(:type Name ...)` declarations inside top-level traits so type validation knows projection heads.
+(def xae-t15-prescan-assocs (forms smap)
+  (if (not (pairp forms))
+    smap
+    (let ((f (car forms)))
+      (if (and (pairp f) (symbolp (car f)) (equal (string-downcase (str (car f))) "trait")
+               (pairp (cdr f)) (pairp (cadr f)) (symbolp (car (cadr f))))
+        (let* ((tname (string-downcase (str (car (cadr f)))))
+               (ar (xae-t18b-hdr-tp-count (cdr (cadr f))))
+               (items (xae-trait-body-items (cddr f))))
+          (xae-t15-prescan-assocs (cdr forms) (xae-t15-prescan-trait-assocs items tname ar smap)))
+        (xae-t15-prescan-assocs (cdr forms) smap)))))
+
+;; Registers prescanned associated-type projection arities in `smap` under `__trait_at_pre:<name>`.
+(def- xae-t15-prescan-trait-assocs (items (tname str) (ar i64) smap)
+  (if (not (pairp items))
+    smap
+    (let ((it (car items)))
+      (if (and (xae-t15-assoc-form-p it) (pairp (cdr it)) (symbolp (cadr it)) (not (null (cadr it))))
+        (let ((anm (string-downcase (str (cadr it)))))
+          (xae-t15-prescan-trait-assocs (cdr items) tname ar
+            (put smap (sym (cat "__trait_at_pre:" anm)) (vec tname ar))))
+        (xae-t15-prescan-trait-assocs (cdr items) tname ar smap)))))
+
+;; Looks up an associated-type projection record from live or prescanned metadata.
+(def xae-t15-lookup-assoc ((nm str) smap)
+  (let ((r (get smap (sym (cat "__trait_at:" nm)))))
+    (if (not (null r)) r (get smap (sym (cat "__trait_at_pre:" nm))))))
+
+;; Validates an associated-type projection `(Assoc T1 ... Tn)` in `xae-validate-type-expr`.
+(def xae-t15-assoc-proj-valid-p ((s str) args smap tpset effset) -> bool
+  (let ((arec (xae-t15-lookup-assoc s smap)))
+    (if (null arec)
+      nil
+      (let ((ar (at arec 1))
+            (n (xae-proper-list-len-loop args 0)))
+        (cond
+          ((not (fx= n ar))
+           (xae-raise (cat "Type error: associated type " s " expects " (str ar) " arguments, got " (str n))))
+          ((fx= (len tpset) 0)
+           (xae-raise (cat "Type error: projection " (xae-format-sexp (cons (sym s) args))
+                           " used outside a trait-constrained scope")))
+          (t (progn (xae-validate-type-list args smap tpset effset t) t)))))))
+
+;; Shape check for associated-type projections inside `xae-type-expr-p`.
+(def xae-t15-assoc-proj-shape-p ((s str) args smap tpset) -> bool
+  (let ((arec (xae-t15-lookup-assoc s smap)))
+    (and (not (null arec))
+         (fx= (xae-proper-list-len-loop args 0) (at arec 1))
+         (xae-type-expr-list-p args smap tpset))))
+
+;; Parses N >= 1 trait type parameters, rejecting duplicates, keywords, `!`-effects, builtins, and slashes.
+(def- xae-t15-parse-trait-tparams (ps (tname str) seen acc)
+  (if (not (pairp ps))
+    (reverse acc)
+    (let ((p (car ps)))
+      (if (not (and (symbolp p) (not (null p))))
+        (xae-raise (cat "Trait error: invalid type parameter in trait " tname))
+        (let* ((raw (str p))
+               (low (string-downcase raw)))
+          (cond
+            ((xae-sym-bang-p p)
+             (xae-raise (cat "Trait error: effect parameters are not supported in the header of trait " tname)))
+            ((xae-t15-kw-sym-p low)
+             (xae-raise (cat "Type error: keyword " low " is not a type parameter")))
+            ((or (xae-known-type-sym-p p) (fx>= (string-find raw "/" 0) 0))
+             (xae-raise (cat "Trait error: invalid type parameter " low " in trait " tname)))
+            ((has seen low)
+             (xae-raise (cat "Trait error: trait " tname " declares type parameter " low " twice")))
+            (t (xae-t15-parse-trait-tparams (cdr ps) tname (put seen low t) (cons low acc)))))))))
+
+;; Parses a multi-parameter trait header `(Name tp1 tp2 ...)` into `(values tname tps)`.
+(def- xae-t15-parse-trait-hdr (hdr smap)
+  (if (or (not (pairp hdr)) (not (xae-proper-list-p hdr))
+          (not (symbolp (car hdr))) (null (car hdr))
+          (not (pairp (cdr hdr))))
+    (xae-raise "Trait error: expected (trait (Name a ...) ...)")
+    (let* ((raw (str (car hdr)))
+           (_sp (xae-t15-chk-no-lead-space raw))
+           (low (string-downcase raw)))
+      (cond
+        ((or (xae-sym-bang-p (car hdr)) (xae-user-type-name-clash-p (sym (xae-base-name low)))
+             (xae-t15-kw-sym-p (xae-base-name low)) (not (xae-qual-name-ok-p low)))
+         (xae-raise (cat "Trait error: invalid trait name " low)))
+        ((not (null (xae-lookup-trait low smap)))
+         (xae-raise (cat "Trait error: duplicate trait " low)))
+        ((or (not (null (get smap (sym (cat "__stype:" low)))))
+             (not (null (get smap (sym (cat "__dtype:" low)))))
+             (not (null (xae-lookup-alias low smap))))
+         (xae-raise (cat "Trait error: trait " low " conflicts with an existing type")))
+        (t (values low (xae-t15-parse-trait-tparams (cdr hdr) low (map) nil)))))))
+
+;; Maps each argument symbol of a supertrait entry `(Super tp1 ...)` to its 0-based index in `tps`.
+(def- xae-t15-super-arg-idxs (args tps (sn str) (tname str) acc)
+  (if (not (pairp args))
+    (reverse acc)
+    (let* ((a (car args))
+           (alow (if (and (symbolp a) (not (null a))) (string-downcase (str a)) ""))
+           (idx (xae-str-index alow tps 0)))
+      (if (fx< idx 0)
+        (xae-raise (cat "Trait error: supertrait " sn " of trait " tname
+                        " must be applied to type parameters of " tname))
+        (xae-t15-super-arg-idxs (cdr args) tps sn tname (cons idx acc))))))
+
+;; Parses multi-parameter `:super` entries into `(values super-names super-maps)` where each map is `(super . idx-list)`.
+(def- xae-t15-parse-supers (es (tname str) tps smap seen nacc macc)
+  (if (not (pairp es))
+    (values (reverse nacc) (reverse macc))
+    (let ((e (car es)))
+      (if (not (and (pairp e) (xae-proper-list-p e) (symbolp (car e)) (not (null (car e))) (pairp (cdr e))))
+        (xae-raise (cat "Trait error: malformed supertrait " (xae-format-sexp e) " in trait " tname))
+        (let* ((sn (string-downcase (str (car e))))
+               (strec (xae-lookup-trait sn smap))
+               (want (if (null strec) 0 (xae-proper-list-len-loop (xae-t15-trec-tps strec) 0)))
+               (got (xae-proper-list-len-loop (cdr e) 0)))
+          (cond
+            ((equal sn tname) (xae-raise (cat "Trait error: supertrait cycle: " tname " -> " tname)))
+            ((null strec) (xae-raise (cat "Trait error: unknown supertrait " sn " of trait " tname)))
+            ((not (fx= want got))
+             (xae-raise (cat "Type error: trait " sn " expects " (str want) " type arguments, got " (str got))))
+            (t
+             (let* ((idxs (xae-t15-super-arg-idxs (cdr e) tps sn tname nil))
+                    (skey (cat sn ":" (xae-format-sexp idxs))))
+               (if (has seen skey)
+                 (xae-raise (cat "Trait error: duplicate supertrait " sn " in trait " tname))
+                 (xae-t15-parse-supers (cdr es) tname tps smap (put seen skey t)
+                   (if (xae-eff-member-p sn nacc) nacc (cons sn nacc))
+                   (cons (cons sn idxs) macc)))))))))))
+
+;; Splits a trait's body items into `(values assoc-entries method-entries)`.
+(def- xae-t15-split-trait-items (items aacc macc)
+  (cond
+    ((not (pairp items)) (values (reverse aacc) (reverse macc)))
+    ((xae-t15-assoc-form-p (car items))
+     (xae-t15-split-trait-items (cdr items) (cons (car items) aacc) macc))
+    (t (xae-t15-split-trait-items (cdr items) aacc (cons (car items) macc)))))
+
+;; Parses and validates `(:type Name Bound ...)` entries against the program-wide trait member namespace.
+(def- xae-t15-parse-assocs (aes (tname str) tps tpset smap seen acc)
+  (if (not (pairp aes))
+    (reverse acc)
+    (let ((a (car aes)))
+      (if (not (and (xae-proper-list-p a) (pairp (cdr a)) (symbolp (cadr a)) (not (null (cadr a)))))
+        (xae-raise (cat "Trait error: malformed associated type " (xae-format-sexp a) " in trait " tname))
+        (let* ((raw (str (cadr a)))
+               (_sp (xae-t15-chk-no-lead-space raw))
+               (anm (string-downcase raw))
+               (base (xae-base-name anm))
+               (bnds (xae-t15-parse-assoc-bounds (cddr a) anm tname smap nil)))
+          (cond
+            ((or (xae-sym-bang-p (cadr a)) (xae-t15-kw-sym-p base) (not (xae-qual-name-ok-p anm)))
+             (xae-raise (cat "Trait error: invalid associated type name " anm " in trait " tname)))
+            ((not (xae-t15r-assoc-clash anm tname tpset smap seen)) nil)
+            (t (xae-t15-parse-assocs (cdr aes) tname tps tpset smap (put seen anm t) (cons (vec anm bnds) acc)))))))))
+
+;; Validates single-parameter trait bounds listed on `(:type Name Bound ...)`.
+(def- xae-t15-parse-assoc-bounds (bs (anm str) (tname str) smap acc)
+  (if (not (pairp bs))
+    (reverse acc)
+    (let ((b (car bs)))
+      (if (not (and (symbolp b) (not (null b))))
+        (xae-raise (cat "Trait error: invalid bound on associated type " anm " in trait " tname))
+        (let* ((bn (string-downcase (str b)))
+               (btrec (xae-lookup-trait bn smap)))
+          (if (or (null btrec) (xae-t15-mp-trait-p btrec))
+            (xae-raise (cat "Trait error: associated type bound " bn " on " anm " must be a 1-parameter trait"))
+            (xae-t15-parse-assoc-bounds (cdr bs) anm tname smap (cons bn acc))))))))
+
+;; Rewrites bare associated type names `Elem` inside a trait into explicit projections `(Elem tp1 ... tpN)`.
+(def- xae-t15-expand-bare-assoc (texpr amap tps)
+  (cond
+    ((and (symbolp texpr) (not (null texpr)) (has amap (string-downcase (str texpr))))
+     (cons texpr (xae-t15-syms-of-strs tps nil)))
+    ((and (pairp texpr) (xae-proper-list-p texpr))
+     (let ((h (car texpr)))
+       (if (and (symbolp h) (not (null h)) (has amap (string-downcase (str h))))
+         (cons h (xae-t15-expand-bare-assoc-list (cdr texpr) amap tps nil))
+         (cons (xae-t15-expand-bare-assoc h amap tps)
+               (xae-t15-expand-bare-assoc-list (cdr texpr) amap tps nil)))))
+    (t texpr)))
+
+;; Helper mapping `xae-t15-expand-bare-assoc` over a list.
+(def- xae-t15-expand-bare-assoc-list (xs amap tps acc)
+  (if (not (pairp xs))
+    (reverse acc)
+    (xae-t15-expand-bare-assoc-list (cdr xs) amap tps
+      (cons (xae-t15-expand-bare-assoc (car xs) amap tps) acc))))
+
+;; Converts a list of lowercase strings into symbols.
+(def- xae-t15-syms-of-strs (ss acc)
+  (if (null ss) (reverse acc) (xae-t15-syms-of-strs (cdr ss) (cons (sym (car ss)) acc))))
+
+;; Builds a lowercase-name map of associated types declared by a trait (plus its supertraits).
+(def- xae-t15-assoc-map (assocs acc)
+  (if (not (pairp assocs))
+    acc
+    (xae-t15-assoc-map (cdr assocs) (put acc (at (car assocs) 0) t))))
+
+;; True when `tp` appears in `texpr` outside associated-type projection arguments.
+(def- xae-t15-mentions-tp-outside-proj-p (texpr (tp str) smap) -> bool
+  (cond
+    ((and (symbolp texpr) (not (null texpr))) (equal (string-downcase (str texpr)) tp))
+    ((xae-t15-quote-or-eff-p texpr) nil)
+    ((and (pairp texpr) (symbolp (car texpr)) (not (null (car texpr))))
+     (let ((hs (string-downcase (str (car texpr)))))
+       (cond
+         ((not (null (xae-t15-lookup-assoc hs smap))) nil)
+         ((xae-t15-record-head-p hs)
+          (xae-t15-rec-fields-mention-tp-p (at (xae-t15-parse-record texpr) 1) tp smap))
+         (t (xae-t15-list-mentions-tp-p (cdr texpr) tp smap)))))
+    ((pairp texpr)
+     (or (xae-t15-mentions-tp-outside-proj-p (car texpr) tp smap)
+         (xae-t15-mentions-tp-outside-proj-p (cdr texpr) tp smap)))
+    (t nil)))
+
+;; True for a quoted singleton or capability list that carries no type variables.
+(def- xae-t15-quote-or-eff-p (x) -> bool
+  (or (xae-t12-quote-type-p x) (xae-sym-bang-p x)))
+
+;; Checks whether any field type of a parsed record mentions `tp` outside projections.
+(def- xae-t15-rec-fields-mention-tp-p (fields (tp str) smap) -> bool
+  (cond
+    ((null fields) nil)
+    ((xae-t15-mentions-tp-outside-proj-p (at (car fields) 2) tp smap) t)
+    (t (xae-t15-rec-fields-mention-tp-p (cdr fields) tp smap))))
+
+;; Checks whether any element of `xs` mentions `tp` outside projections.
+(def- xae-t15-list-mentions-tp-p (xs (tp str) smap) -> bool
+  (cond
+    ((not (pairp xs)) nil)
+    ((xae-t15-mentions-tp-outside-proj-p (car xs) tp smap) t)
+    (t (xae-t15-list-mentions-tp-p (cdr xs) tp smap))))
+
+;; Checks that a trait method mentions every trait type parameter outside projection arguments.
+(def- xae-t15-chk-method-mentions-all (tps params ret (mlow str) (tname str) smap) -> bool
+  (if (not (pairp tps))
+    t
+    (let* ((tp (car tps))
+           (ptys (xae-t15-param-tys params nil))
+           (ok (or (xae-t15-list-mentions-tp-p ptys tp smap)
+                   (xae-t15-mentions-tp-outside-proj-p ret tp smap))))
+      (if (not ok)
+        (xae-raise (cat "Trait error: method " mlow " of trait " tname " does not mention type parameter " tp))
+        (xae-t15-chk-method-mentions-all (cdr tps) params ret mlow tname smap)))))
+
+;; Extracts raw parameter type expressions from `((x T) ...)`.
+(def- xae-t15-param-tys (ps acc)
+  (if (not (pairp ps))
+    (reverse acc)
+    (xae-t15-param-tys (cdr ps) (cons (if (and (pairp (car ps)) (pairp (cdr (car ps)))) (cadr (car ps)) 'any) acc))))
+
+;; Rewrites bare associated type names across a `((x T) ...)` parameter list.
+(def- xae-t15-expand-params-assoc (ps amap tps acc)
+  (if (not (pairp ps))
+    (reverse acc)
+    (let ((p (car ps)))
+      (xae-t15-expand-params-assoc (cdr ps) amap tps
+        (cons (if (and (pairp p) (pairp (cdr p)))
+                (list (car p) (xae-t15-expand-bare-assoc (cadr p) amap tps))
+                p)
+              acc)))))
+
+;; Parses one Wave-T15 trait method (signature or default body) under N >= 1 type parameters and associated types.
+(def- xae-t15-parse-trait-method (item (tname str) tps tpset amap seen smap)
+  (let* ((is-def (and (pairp item) (xae-impl-def-head-p (car item))))
+         (msig (if is-def (cdr item) item))
+         (n (if (pairp msig) (xae-proper-list-len-loop msig 0) -1)))
+    (if (or (not (pairp msig)) (not (symbolp (car msig))) (null (car msig)))
+      (xae-raise (cat "Trait error: malformed method signature in trait " tname))
+      (let* ((mraw (str (car msig)))
+             (mlow (string-downcase mraw))
+             (params0 (if (fx>= n 2) (cadr msig) nil))
+             (arrow (if (fx>= n 3) (nth 2 msig) nil))
+             (ret0 (if (fx>= n 4) (nth 3 msig) nil))
+             (tail (if (fx>= n 4) (cddr (cddr msig)) nil))
+             (has-eff (and (pairp tail) (xae-trait-cap-form-p (car tail))))
+             (eff (if has-eff (car tail) nil))
+             (rest (if has-eff (cdr tail) tail))
+             (owner (xae-trait-of-method mlow smap)))
+        (cond
+          ((or (fx= (len mraw) 0) (not (xae-qual-name-ok-p mlow)) (xae-sym-bang-p (car msig)))
+           (xae-raise (cat "Trait error: invalid method name " mlow " in trait " tname)))
+          ((or (has seen mlow) (not (null owner)) (not (null (get smap (sym (cat "__trait_at:" mlow))))))
+           (xae-raise (cat "Trait error: method " mlow " of trait " tname " collides with an existing trait member")))
+          ((or (fx< n 4) (not (symbolp arrow)) (not (equal (string-downcase (str arrow)) "->")))
+           (xae-raise (cat "Trait error: method " mlow " of trait " tname " must declare a return type")))
+          ((fx< (xae-proper-list-len-loop params0 0) 1)
+           (xae-raise (cat "Trait error: method " mlow " of trait " tname " requires at least 1 parameter")))
+          ((xae-params-bind-result-p params0)
+           (xae-raise (cat "Trait error: method " mlow " of trait " tname " may not name a parameter result")))
+          (t
+           (let* ((_rn (xae-chk-reserved-name (sym mlow)))
+                  (_ef (xae-t18b-chk-method-eff eff (map) mlow tname))
+                  (params (xae-t15-expand-params-assoc params0 amap tps nil))
+                  (ret (xae-t15-expand-bare-assoc ret0 amap tps))
+                  (_pc (xae-trait-chk-params params mlow tname smap tpset))
+                  (_rc (xae-validate-and-expand-ret-type ret smap tpset (map)))
+                  (_uq (xae-trait-chk-unique params ret mlow tname))
+                  (_mn (xae-t15-chk-method-mentions-all tps params ret mlow tname smap))
+                  (self (let ((si (xae-trait-self-idx params (car tps) 0))) (if (fx< si 0) 0 si)))
+                  (ar (xae-proper-list-len-loop params 0)))
+             (if is-def
+               (bind (ctrs body) (xae-trait-split-ctrs rest nil)
+                 (if (not (pairp body))
+                   (xae-raise (cat "Trait error: default method " mlow " of trait " tname " has an empty body"))
+                   (vec mlow params ret eff self ar ctrs (vec (car item) body))))
+               (progn
+                 (xae-trait-chk-contracts rest mlow tname)
+                 (vec mlow params ret eff self ar rest))))))))))
+
+;; Parses all method entries of a Wave-T15 trait.
+(def- xae-t15-parse-trait-methods (ms (tname str) tps tpset amap seen smap acc)
+  (if (not (pairp ms))
+    (reverse acc)
+    (let ((rec (xae-t15-parse-trait-method (car ms) tname tps tpset amap seen smap)))
+      (xae-t15-parse-trait-methods (cdr ms) tname tps tpset amap (put seen (at rec 0) t) smap (cons rec acc)))))
+
+;; Registers each associated type of a trait in `smap` under `__trait_at:<name>`.
+(def- xae-t15-reg-assocs (assocs (tname str) (ar i64) smap)
+  (if (not (pairp assocs))
+    smap
+    (let ((a (car assocs)))
+      (xae-t15-reg-assocs (cdr assocs) tname ar
+        (put smap (sym (cat "__trait_at:" (at a 0))) (vec tname ar (at a 1)))))))
+
+;; Evaluates a Wave-T15 multi-parameter or associated-type `(trait (Name tp1 ...) [:super ...] ...)` declaration.
+(def xae-t15-eval-trait (args genv)
+  (let ((smap (xae-genv-structs genv)))
+    (bind (tname tps) (xae-t15-parse-trait-hdr (car args) smap)
+      (let* ((tpset (xae-tparam-set tps (map)))
+             (body (cdr args))
+             (has-sup (and (pairp body) (xae-super-kw-p (car body))))
+             (sup-es (if has-sup
+                       (if (not (pairp (cdr body)))
+                         (xae-raise (cat "Trait error: :super of trait " tname " names no supertrait"))
+                         (let ((es (xae-super-spec-entries (cadr body))))
+                           (if (null es) (xae-raise (cat "Trait error: malformed :super clause in trait " tname)) es)))
+                       nil))
+             (raw-items (if has-sup (cddr body) body)))
+        (bind (sups smaps) (xae-t15-parse-supers sup-es tname tps smap (map) nil nil)
+          (bind (aes mitems) (xae-t15-split-trait-items raw-items nil nil)
+            (if (and (null mitems) (null sups) (null aes))
+              (xae-raise (cat "Trait error: trait " tname " declares no methods"))
+              (let* ((assocs (xae-t15-parse-assocs aes tname tps tpset smap (map) nil))
+                     (smap1 (xae-t15-reg-assocs assocs tname (xae-proper-list-len-loop tps 0) smap))
+                     (amap (xae-t15-assoc-map assocs (map)))
+                     (ms (xae-t15-parse-trait-methods mitems tname tps tpset amap (map) smap1 nil))
+                     (_mm (xae-trait-chk-method-mods ms tname))
+                     (_fr (xae-trait-chk-free ms tname genv))
+                     (trec (vec tname (car tps) ms sups tps assocs smaps))
+                     (g1 (xae-genv-with-structs genv
+                           (put (put smap1 '__xat_any_trait t) (xae-trait-key tname) trec)))
+                     (g2 (xae-trait-register-methods ms tname g1)))
+                (values (sym tname) g2)))))))))
+
+;;; ============================================================================
+;;; T15.4 Multi-parameter & associated-type impl evaluation, overlap, dispatch
+;;; ============================================================================
+
+;; Canonical tuple key string for an N-ary concrete impl target tuple (`(i64 str)` -> `"(i64 str)"`).
+(def xae-t15-tuple-key (tys) -> str
+  (if (and (pairp tys) (null (cdr tys)))
+    (car tys)
+    (cat "(" (string-join tys " ") ")")))
+
+;; Splits an impl's member forms into `(values assoc-bindings def-forms)`.
+(def- xae-t15-split-impl-items (items bacc dacc)
+  (cond
+    ((not (pairp items)) (values (reverse bacc) (reverse dacc)))
+    ((xae-t15-assoc-form-p (car items))
+     (xae-t15-split-impl-items (cdr items) (cons (car items) bacc) dacc))
+    (t (xae-t15-split-impl-items (cdr items) bacc (cons (car items) dacc)))))
+
+;; True when `texpr` contains any `!`-prefixed uniqueness annotation (ignoring concrete effects in `(fn ... eff)`).
+(def- xae-t15-has-uniq-bang-p (texpr) -> bool
+  (cond
+    ((symbolp texpr)
+     (and (xae-sym-bang-p texpr) (not (xae-cap-name-valid-p (sub (string-downcase (str texpr)) 1 (len (str texpr)))))
+          (not (equal (string-downcase (str texpr)) "!pure"))))
+    ((and (pairp texpr) (symbolp (car texpr)) (not (null (car texpr))))
+     (let ((hs (string-downcase (str (car texpr)))))
+       (cond
+         ((xae-sym-bang-p (car texpr)) t)
+         ((or (equal hs "fn") (equal hs "function"))
+          (and (pairp (cdr texpr)) (pairp (cddr texpr))
+               (or (xae-t15-list-has-uniq-p (cadr texpr))
+                   (xae-t15-has-uniq-bang-p (nth 2 texpr)))))
+         ((equal hs "quote") nil)
+         (t (xae-t15-list-has-uniq-p (cdr texpr))))))
+    ((pairp texpr) (or (xae-t15-has-uniq-bang-p (car texpr)) (xae-t15-has-uniq-bang-p (cdr texpr))))
+    (t nil)))
+
+;; Checks `xae-t15-has-uniq-bang-p` over a list of type expressions.
+(def- xae-t15-list-has-uniq-p (xs) -> bool
+  (cond
+    ((not (pairp xs)) nil)
+    ((xae-t15-has-uniq-bang-p (car xs)) t)
+    (t (xae-t15-list-has-uniq-p (cdr xs)))))
+
+;; Rejects any refined alias or inline refinement inside an associated type binding.
+(def- xae-t15-chk-assoc-no-refine (texpr (anm str) smap tpset) -> bool
+  (cond
+    ((symbolp texpr)
+     (let ((low (string-downcase (str texpr))))
+       (if (and (not (has tpset low)) (not (null (xae-t12-refine-of texpr smap tpset))))
+         (xae-raise (cat "Type error: associated type " anm " cannot be bound to the refined alias "
+                         (str texpr) "; bind its base type"))
+         t)))
+    ((xae-t12-refine-p texpr smap tpset)
+     (xae-raise (cat "Type error: associated type " anm " cannot be bound to a refined type; bind its base type")))
+    ((pairp texpr)
+     (progn (xae-t15-chk-assoc-no-refine (car texpr) anm smap tpset)
+            (xae-t15-chk-assoc-no-refine (cdr texpr) anm smap tpset)))
+    (t t)))
+
+;; Validates and collects `(:type Name T)` bindings for an impl, checking completeness, no `!`, no undeclared vars, no refinements.
+(def- xae-t15-parse-impl-assocs (bs trec (tname str) (key str) tpset smap acc)
+  (if (not (pairp bs))
+    (xae-t15-chk-all-assocs-bound (xae-t15-trec-assocs trec) acc tname key)
+    (let ((b (car bs)))
+      (if (not (and (xae-proper-list-p b) (fx= (xae-proper-list-len-loop b 0) 3)
+                    (symbolp (cadr b)) (not (null (cadr b)))))
+        (xae-raise (cat "Impl error: malformed associated type binding " (xae-format-sexp b) " in impl " tname))
+        (let* ((anm (string-downcase (str (cadr b))))
+               (ty (nth 2 b))
+               (decl (xae-t15-find-assoc (xae-t15-trec-assocs trec) anm)))
+          (cond
+            ((null decl)
+             (xae-raise (cat "Impl error: trait " tname " has no associated type " anm)))
+            ((has acc anm)
+             (xae-raise (cat "Impl error: duplicate binding for associated type " anm " in impl " tname)))
+            ((and (xae-t15r-chk-binding ty ty smap) (xae-t15-has-uniq-bang-p ty))
+             (xae-raise (cat "Type error: associated type " anm " cannot be bound to a unique type")))
+            (t
+             (progn
+               (xae-validate-type-expr ty smap tpset (map) nil nil)
+               (xae-t15-chk-assoc-no-refine ty anm smap tpset)
+               (xae-t15-parse-impl-assocs (cdr bs) trec tname key tpset smap (put acc anm ty))))))))))
+
+;; Finds an associated type record `#(name bounds)` in a trait's assoc list, or nil.
+(def- xae-t15-find-assoc (assocs (nm str))
+  (cond
+    ((not (pairp assocs)) nil)
+    ((or (equal (at (car assocs) 0) nm) (equal (xae-base-name (at (car assocs) 0)) (xae-base-name nm))) (car assocs))
+    (t (xae-t15-find-assoc (cdr assocs) nm))))
+
+;; Verifies every associated type declared by `tname` is bound in `bmap`.
+(def- xae-t15-chk-all-assocs-bound (assocs bmap (tname str) (key str))
+  (if (not (pairp assocs))
+    bmap
+    (let ((anm (at (car assocs) 0)))
+      (if (or (has bmap anm) (has bmap (xae-base-name anm)))
+        (xae-t15-chk-all-assocs-bound (cdr assocs) bmap tname key)
+        (xae-raise (cat "Impl error: impl of trait " tname " for " key " does not bind associated type " anm))))))
+
+;; Validates concrete impl target types `T1 ... Tn`, rejecting structural records and unknown types.
+(def- xae-t15-chk-conc-targets (ts (tname str) smap acc)
+  (if (not (pairp ts))
+    (reverse acc)
+    (let* ((t0 (car ts))
+           (et (xae-expand-type t0 smap (map) (map) (map))))
+      (cond
+        ((xae-t15-record-form-p et)
+         (xae-raise "Impl error: a structural record type cannot be an impl target; wrap it in a struct"))
+        ((not (and (symbolp t0) (not (null t0))))
+         (xae-raise (cat "Impl error: invalid target type " (xae-format-sexp t0) " for trait " tname)))
+        (t
+         (let ((ty (string-downcase (str t0))))
+           (if (not (xae-impl-target-ok-p ty smap))
+             (xae-raise (cat "Impl error: invalid target type " ty " for trait " tname))
+             (xae-t15-chk-conc-targets (cdr ts) tname smap (cons ty acc)))))))))
+
+;; Parses one position of a parameterized impl target tuple into `(conc ty)`, `(ctor head vars)`, or `(var v)`.
+(def- xae-t15-parse-pat-pos (p tpset (tname str) smap seen)
+  (cond
+    ((and (symbolp p) (not (null p)))
+     (let ((low (string-downcase (str p))))
+       (cond
+         ((has tpset low)
+          (if (has seen low)
+            (xae-raise (cat "Impl error: impl variable " low " occurs twice in the target of trait " tname))
+            (values (vec 'var low) (put seen low t) nil)))
+         ((xae-t15-record-form-p (xae-expand-type p smap (map) (map) (map)))
+          (xae-raise "Impl error: a structural record type cannot be an impl target; wrap it in a struct"))
+         ((xae-impl-target-ok-p low smap)
+          (values (vec 'conc low) seen t))
+         (t (xae-raise (cat "Impl error: invalid target type " low " for trait " tname))))))
+    ((and (pairp p) (xae-proper-list-p p) (symbolp (car p)) (not (null (car p))))
+     (let ((ctor (string-downcase (str (car p)))))
+       (if (xae-t15-record-head-p ctor)
+         (xae-raise "Impl error: a structural record type cannot be an impl target; wrap it in a struct")
+         (bind (kind arity) (xae-impl-par-ctor ctor smap)
+           (cond
+             ((equal kind "")
+              (xae-raise (cat "Impl error: invalid target type " (xae-format-sexp p) " for trait " tname)))
+             ((not (fx= (xae-proper-list-len-loop (cdr p) 0) arity))
+              (xae-raise (cat "Impl error: target type " (xae-format-sexp p) " of impl " tname
+                              " expects " (str arity) " type arguments")))
+             (t
+              (bind (vars seen2) (xae-t15-parse-ctor-vars (cdr p) tpset tname seen nil)
+                (values (vec 'ctor ctor vars) seen2 t))))))))
+    (t (xae-raise (cat "Impl error: invalid target type " (xae-format-sexp p) " for trait " tname)))))
+
+;; Validates constructor pattern arguments are distinct impl type variables.
+(def- xae-t15-parse-ctor-vars (args tpset (tname str) seen acc)
+  (if (not (pairp args))
+    (values (reverse acc) seen)
+    (let ((a (car args)))
+      (if (not (and (symbolp a) (not (null a))))
+        (xae-raise (cat "Impl error: invalid pattern argument " (xae-format-sexp a) " in impl " tname))
+        (let ((low (string-downcase (str a))))
+          (cond
+            ((not (has tpset low))
+             (xae-raise (cat "Impl error: undeclared impl variable " low " in target of trait " tname)))
+            ((has seen low)
+             (xae-raise (cat "Impl error: impl variable " low " occurs twice in the target of trait " tname)))
+            (t (xae-t15-parse-ctor-vars (cdr args) tpset tname (put seen low t) (cons low acc)))))))))
+
+;; Parses all target positions of a parameterized impl, verifying linearity and at least one anchored position.
+(def- xae-t15-parse-pat-tuple (ps tpset (tname str) smap seen anchored acc)
+  (if (not (pairp ps))
+    (if (not anchored)
+      (xae-raise (cat "Impl error: impl of " tname " must anchor at least one position"))
+      (values (reverse acc) seen))
+    (bind (pat seen2 anch2) (xae-t15-parse-pat-pos (car ps) tpset tname smap seen)
+      (xae-t15-parse-pat-tuple (cdr ps) tpset tname smap seen2 (or anchored anch2) (cons pat acc)))))
+
+;; True when two target pattern positions unify (var with anything, conc with equal conc, ctor with equal head).
+(def- xae-t15-pat-pos-overlap-p (p1 p2) -> bool
+  (let ((k1 (at p1 0))
+        (k2 (at p2 0)))
+    (cond
+      ((or (eq k1 'var) (eq k2 'var)) t)
+      ((and (eq k1 'conc) (eq k2 'conc)) (equal (at p1 1) (at p2 1)))
+      ((and (eq k1 'ctor) (eq k2 'ctor)) (equal (at p1 1) (at p2 1)))
+      (t nil))))
+
+;; True when two target pattern tuples of equal arity overlap position-wise.
+(def- xae-t15-pat-tuple-overlap-p (ts1 ts2) -> bool
+  (cond
+    ((and (null ts1) (null ts2)) t)
+    ((or (null ts1) (null ts2)) nil)
+    ((xae-t15-pat-pos-overlap-p (car ts1) (car ts2)) (xae-t15-pat-tuple-overlap-p (cdr ts1) (cdr ts2)))
+    (t nil)))
+
+;; Checks that a new impl's pattern tuple does not overlap any previously registered impl of `tname` (`key` is the
+;; new impl's target display, used only in the diagnostic).
+(def- xae-t15-chk-overlap (pats (key str) (tname str) smap) -> bool
+  (xae-t15-chk-overlap-loop (get-or smap (sym (cat "__impl_pats:" tname)) nil) pats key tname))
+
+;; Walks existing registered impl entries `#(key pats ...)` checking for position-wise overlap.
+(def- xae-t15-chk-overlap-loop (entries pats (key str) (tname str)) -> bool
+  (if (not (pairp entries))
+    t
+    (let ((e (car entries)))
+      (if (xae-t15-pat-tuple-overlap-p pats (at e 1))
+        (xae-raise (cat "Impl error: overlapping impls of trait " tname " for " (xae-t15r-tgt-disp (at e 4)) " and " key))
+        (xae-t15-chk-overlap-loop (cdr entries) pats key tname)))))
+
+;; Formats a pattern tuple into a unique canonical key string (N = 1 constructor uses bare head for Wave-T11 parity).
+(def- xae-t15-pat-key (pats acc) -> str
+  (cond
+    ((and (null acc) (pairp pats) (null (cdr pats)) (eq (at (car pats) 0) 'ctor))
+     (at (car pats) 1))
+    ((not (pairp pats)) (xae-t15-tuple-key (reverse acc)))
+    (t
+     (let ((p (car pats)))
+       (xae-t15-pat-key (cdr pats)
+         (cons (cond
+                 ((eq (at p 0) 'conc) (at p 1))
+                 ((eq (at p 0) 'var) "_")
+                 (t (cat "(" (at p 1) ")")))
+               acc))))))
+
+;; Substitutes multiple trait type parameters and associated type bindings inside a surface type expression.
+(def- xae-t15-subst-many (texpr submap)
+  (cond
+    ((and (symbolp texpr) (not (null texpr)))
+     (let ((low (string-downcase (str texpr))))
+       (if (has submap low) (get submap low) texpr)))
+    ((and (pairp texpr) (symbolp (car texpr)) (not (null (car texpr))))
+     (let ((h (string-downcase (str (car texpr)))))
+       (if (has submap (cat "at:" h))
+         (get submap (cat "at:" h))
+         (cons (car texpr) (xae-t15-subst-many-list (cdr texpr) submap nil)))))
+    ((pairp texpr) (cons (xae-t15-subst-many (car texpr) submap) (xae-t15-subst-many (cdr texpr) submap)))
+    (t texpr)))
+
+;; Helper mapping `xae-t15-subst-many` over a list.
+(def- xae-t15-subst-many-list (xs submap acc)
+  (if (not (pairp xs))
+    (reverse acc)
+    (xae-t15-subst-many-list (cdr xs) submap (cons (xae-t15-subst-many (car xs) submap) acc))))
+
+;; Builds a substitution map from trait parameter names + associated type bindings to target types.
+(def- xae-t15-build-submap (tps targets abinds acc)
+  (if (or (not (pairp tps)) (not (pairp targets)))
+    (xae-t15-add-assoc-subs (map-keys abinds) abinds acc)
+    (xae-t15-build-submap (cdr tps) (cdr targets) abinds (put acc (car tps) (car targets)))))
+
+;; Adds `at:<assoc>` and bare `<assoc>` entries from an impl's associated type binding map.
+(def- xae-t15-add-assoc-subs (ks abinds acc)
+  (if (not (pairp ks))
+    acc
+    (let* ((k (car ks))
+           (v (get abinds k))
+           (b (xae-base-name k)))
+      (xae-t15-add-assoc-subs (cdr ks) abinds
+        (put (put (put (put acc k v) (cat "at:" k) v) b v) (cat "at:" b) v)))))
+
+;; Compiles and installs each `(def m ...)` method of a Wave-T15 impl into `genv`, returning `(values tbl genv)`.
+(def- xae-t15-install-impl-defs (dfs trec (tname str) (key str) btp abinds genv tbl)
+  (if (not (pairp dfs))
+    (values tbl genv)
+    (let ((d (car dfs)))
+      (if (not (and (pairp d) (xae-proper-list-p d) (xae-impl-def-head-p (car d))
+                    (pairp (cdr d)) (symbolp (cadr d)) (not (null (cadr d)))))
+        (xae-raise (cat "Impl error: malformed method definition in impl of trait " tname))
+        (let* ((mlow (string-downcase (str (cadr d))))
+               (rec (xae-trait-method-rec (at trec 2) mlow)))
+          (if (null rec)
+            (xae-raise (cat "Impl error: trait " tname " has no method " mlow))
+            (let* ((mnm (at rec 0))
+                   (params-raw (nth 2 d))
+                   (after (cdr (cddr d)))
+                   (has-ret (xae-return-arrow-p after))
+                   (rawret (if has-ret (xae-return-type-with-body after "impl") nil))
+                   (after1 (if has-ret (cddr after) after))
+                   (rem (xae-split-defun-cap after1 (map)))
+                   (cinfo (xae-split-contracts-loop rem nil nil nil))
+                   (body (at cinfo 3))
+                   (smap (xae-genv-structs genv))
+                   (pinfo (xae-parse-params-with-reqs params-raw "impl" smap btp (map)))
+                   (params (at pinfo 0))
+                   (preqs (append (at pinfo 1) (at cinfo 0)))
+                   (clo (xae-make-clo-trc params body nil genv (cat tname ":" key ":" mnm)
+                          preqs (at cinfo 1) (at cinfo 2)
+                          (xae-opt-pts (xae-params-ptypes params-raw btp smap))
+                          (if has-ret (xae-ret-marker rawret btp smap) nil)
+                          (at pinfo 2)
+                          (xae-caps-of-def after1 (map) nil (or has-ret (xae-caps-typed-params-p params-raw)) params-raw nil)))
+                   (ng (xae-env-define-global (xae-impl-fn-sym tname key mnm) clo genv)))
+              (xae-t15-install-impl-defs (cdr dfs) trec tname key btp abinds ng (put tbl (sym mnm) t)))))))))
+
+;; Installs trait default methods omitted by a Wave-T15 impl after substituting target types and associated bindings.
+(def- xae-t15-fill-defaults (ms (tname str) (key str) submap btp genv tbl)
+  (if (not (pairp ms))
+    (values tbl genv)
+    (let* ((rec (car ms))
+           (mnm (at rec 0)))
+      (if (or (not (null (get tbl (sym mnm)))) (fx< (len rec) 8) (not (vecp (at rec 7))))
+        (xae-t15-fill-defaults (cdr ms) tname key submap btp genv tbl)
+        (let* ((dvec (at rec 7))
+               (params-raw (xae-t15-subst-many (at rec 1) submap))
+               (ret-raw (xae-t15-subst-many (at rec 2) submap))
+               (smap (xae-genv-structs genv))
+               (pinfo (xae-parse-params-with-reqs params-raw "impl" smap btp (map)))
+               (clo (xae-make-clo-trc (at pinfo 0) (at dvec 1) nil genv (cat tname ":" key ":" mnm)
+                      (at pinfo 1) nil nil
+                      (xae-opt-pts (xae-params-ptypes params-raw btp smap))
+                      (xae-ret-marker ret-raw btp smap)
+                      (at pinfo 2)
+                      (xae-caps-spec-mask (if (pairp (at dvec 0)) (car (at dvec 0)) nil) (map) t)))
+               (ng (xae-env-define-global (xae-impl-fn-sym tname key mnm) clo genv)))
+          (xae-t15-fill-defaults (cdr ms) tname key submap btp ng (put tbl (sym mnm) t)))))))
+
+;; Evaluates a Wave-T15 concrete or parameterized N-ary / associated-type `(impl ...)` declaration.
+(def xae-t15-eval-impl (args genv)
+  (let* ((smap (xae-genv-structs genv))
+         (isp (and (xae-t15-impl-par-form-p args) (not (xae-impl-plain-hdr-p (car args) smap))))
+         (hdr (if isp (cadr args) (car args)))
+         (items (if isp (cddr args) (cdr args))))
+    (if (not (and (pairp hdr) (xae-proper-list-p hdr) (symbolp (car hdr)) (not (null (car hdr)))))
+      (xae-raise "Impl error: expected (impl (Trait Type ...) ...)")
+      (let* ((tname (string-downcase (str (car hdr))))
+             (trec (xae-lookup-trait tname smap)))
+        (if (null trec)
+          (xae-raise (cat "Impl error: unknown trait " tname))
+          (let* ((tps (xae-t15-trec-tps trec))
+                 (want (xae-proper-list-len-loop tps 0))
+                 (got (xae-proper-list-len-loop (cdr hdr) 0)))
+            (cond
+              ((not (fx= want got))
+               (xae-raise (cat "Type error: trait " tname " expects " (str want) " type arguments, got " (str got))))
+              (isp
+               (xae-t15-eval-impl-par (car args) (cdr hdr) items trec tname smap genv))
+              (t
+               (xae-t15-eval-impl-conc (cdr hdr) items trec tname smap genv)))))))))
+
+;; Evaluates a concrete Wave-T15 impl `(impl (Trait T1 ... Tn) [:type ...] (def ...) ...)`.
+(def- xae-t15-eval-impl-conc (targets items trec (tname str) smap genv)
+  (let* ((tys (xae-t15-chk-conc-targets targets tname smap nil))
+         (key (xae-t15-tuple-key tys))
+         (pats (xae-t15-conc-pats tys nil))
+         (_ov (xae-t15-chk-overlap pats (xae-t15r-tgt-disp targets) tname smap)))
+    (bind (abs dfs) (xae-t15-split-impl-items items nil nil)
+      (let* ((abinds (xae-t15-parse-impl-assocs abs trec tname key (map) smap (map)))
+             (submap (xae-t15-build-submap (xae-t15-trec-tps trec) targets abinds (map)))
+             (_sg (xae-t15r-chk-mp-sigs dfs trec tname (xae-t15r-tgt-disp targets) submap (map) smap)))
+        (bind (tbl1 g1) (xae-t15-install-impl-defs dfs trec tname key (map) abinds genv (map))
+          (bind (tbl2 g2) (xae-t15-fill-defaults (at trec 2) tname key submap (map) g1 tbl1)
+            (let* ((_cm (xae-impl-chk-complete (at trec 2) tbl2 tname key))
+                   (sm0 (xae-genv-structs g2))
+                   (old-ps (get-or sm0 (sym (cat "__impl_pats:" tname)) nil))
+                   (ent (vec key pats nil abinds targets))
+                   (pend (vec tname key targets (map) nil abinds trec))
+                   (sm1 (put (put (put (put sm0 (xae-impl-key tname key) tbl2)
+                                       (sym (cat "__impl_pats:" tname)) (cons ent old-ps))
+                                  (sym (cat "__impl_at:" tname ":" key)) abinds)
+                             '__xat_t15_pending (cons pend (get-or sm0 '__xat_t15_pending nil)))))
+              (values (sym (cat tname ":" key)) (xae-genv-with-structs g2 sm1)))))))))
+
+;; Wraps each concrete type name as a `(conc ty)` pattern entry for overlap checking.
+(def- xae-t15-conc-pats (tys acc)
+  (if (not (pairp tys)) (reverse acc) (xae-t15-conc-pats (cdr tys) (cons (vec 'conc (car tys)) acc))))
+
+;; Evaluates a parameterized Wave-T15 impl `(impl (tpdecl ...) (Trait P1 ... Pn) [:type ...] (def ...) ...)`.
+(def- xae-t15-eval-impl-par (tpdecls targets items trec (tname str) smap genv)
+  (bind (tps eps cns _wc) (xae-parse-fn-tparams-loop tpdecls (cat "impl " tname) (map) nil nil nil)
+    (cond
+      ((pairp eps) (xae-raise (cat "Impl error: effect parameters are not supported in impl " tname)))
+      ((null tps) (xae-raise (cat "Impl error: parameterized impl of trait " tname " declares no type parameters")))
+      (t
+       (let ((tpset (xae-tparam-set tps (map))))
+         (bind (pats _seen) (xae-t15-parse-pat-tuple targets tpset tname smap (map) nil nil)
+           (let* ((key (xae-t15-pat-key pats nil))
+                  (_ov (xae-t15-chk-overlap pats (xae-t15r-tgt-disp targets) tname smap))
+                  (_cv (xae-impl-par-chk-cons cns tname key smap)))
+             (bind (abs dfs) (xae-t15-split-impl-items items nil nil)
+               (let* ((abinds (xae-t15-parse-impl-assocs abs trec tname (xae-t15r-tgt-disp targets) tpset smap (map)))
+                      (submap (xae-t15-build-submap (xae-t15-trec-tps trec) targets abinds (map)))
+                      (_sg (xae-t15r-chk-mp-sigs dfs trec tname (xae-t15r-tgt-disp targets) submap tpset smap)))
+                 (bind (tbl1 g1) (xae-t15-install-impl-defs dfs trec tname key tpset abinds genv (map))
+                   (bind (tbl2 g2) (xae-t15-fill-defaults (at trec 2) tname key submap tpset g1 tbl1)
+                     (let* ((_cm (xae-impl-chk-complete (at trec 2) tbl2 tname key))
+                            (sm0 (xae-genv-structs g2))
+                            (old-ps (get-or sm0 (sym (cat "__impl_pats:" tname)) nil))
+                            (ent (vec key pats cns abinds targets))
+                            (pend (vec tname key targets tpset cns abinds trec))
+                            (sm1 (put (put (put (put sm0 (xae-impl-key tname key) tbl2)
+                                                (sym (cat "__impl_pats:" tname)) (cons ent old-ps))
+                                           (sym (cat "__impl_at:" tname ":" key)) abinds)
+                                      '__xat_t15_pending (cons pend (get-or sm0 '__xat_t15_pending nil)))))
+                       (values (sym (cat tname ":" key)) (xae-genv-with-structs g2 sm1))))))))))))))
+
+;; Runtime dispatch for multi-parameter trait methods whose trait parameters are determined by argument values.
+(def xae-t15-disp-mp (trec (tr str) (m str) arg-vals smap genv (d i64)) (!io !fs !net !exec !actors !jit !try)
+  (let* ((tps (xae-t15-trec-tps trec))
+         (mrec (xae-trait-method-rec (at trec 2) m))
+         (ps (if (null mrec) nil (at mrec 1)))
+         (vmap (xae-t15-rt-bind-args ps arg-vals tps smap (map)))
+         (entries (get-or smap (sym (cat "__impl_pats:" tr)) nil))
+         (hit (xae-t15-rt-find-impl entries tps vmap smap)))
+    (if (null hit)
+      (xae-raise (cat "Type error: types " (xae-t15-rt-tuple-str tps vmap smap nil)
+                      " do not implement trait " tr))
+      (let* ((key (at hit 0))
+             (fn (get (xae-genv-bindings genv) (xae-impl-fn-sym tr key m))))
+        (if (not (functionp fn))
+          (xae-raise (cat "Type error: impl of trait " tr " for " key " defines no method " m))
+          (xae-apply-tail-d fn arg-vals genv d))))))
+
+;; Maps each trait type parameter that directly types a parameter to its runtime argument value.
+(def- xae-t15-rt-bind-args (ps args tps smap acc)
+  (if (or (not (pairp ps)) (not (pairp args)))
+    acc
+    (let* ((pty (cadr (car ps)))
+           (v (car args)))
+      (if (and (symbolp pty) (not (null pty)) (xae-eff-member-p (string-downcase (str pty)) tps))
+        (xae-t15-rt-bind-args (cdr ps) (cdr args) tps smap (put acc (string-downcase (str pty)) v))
+        (xae-t15-rt-bind-args (cdr ps) (cdr args) tps smap acc)))))
+
+;; Formats runtime argument type names for a multi-parameter missing-impl diagnostic.
+(def- xae-t15-rt-tuple-str (tps vmap smap acc) -> str
+  (if (not (pairp tps))
+    (cat "(" (string-join (reverse acc) " ") ")")
+    (let ((tp (car tps)))
+      (xae-t15-rt-tuple-str (cdr tps) vmap smap
+        (cons (if (has vmap tp) (xae-trait-val-tyname (get vmap tp) smap) "?") acc)))))
+
+;; Scores how specifically runtime value `v` matches pattern position `pat` (-1 = no match, higher = more specific:
+;; exact concrete 4 > proper list/vec/pvec/struct 3 > pair 2 > nullable `?` 1 > blanket var 0).
+(def- xae-t15-rt-pos-score (pat v smap) -> i64
+  (let ((k (at pat 0)))
+    (cond
+      ((eq k 'var) 0)
+      ((eq k 'conc) (if (equal (xae-trait-val-tyname v smap) (at pat 1)) 4 -1))
+      ((eq k 'ctor)
+       (let ((c (at pat 1)))
+         (cond
+           ((equal c "list") (if (or (null v) (and (pairp v) (xae-proper-list-p v))) 3 -1))
+           ((equal c "pair") (if (pairp v) 2 -1))
+           ((equal c "vec") (if (xae-vecp v) 3 -1))
+           ((equal c "pvec") (if (and (xae-plain-vec-p v) (pvecp v)) 3 -1))
+           ((equal c "?") 1)
+           (t (if (equal (xae-trait-val-tyname v smap) c) 3 -1)))))
+      (t -1))))
+
+;; Sums per-position specificity scores for an impl entry, returning -1 if any position fails to match.
+(def- xae-t15-rt-entry-score (pats tps vmap smap (acc i64)) -> i64
+  (cond
+    ((or (not (pairp pats)) (not (pairp tps))) acc)
+    ((not (has vmap (car tps))) -1)
+    (t
+     (let ((sc (xae-t15-rt-pos-score (car pats) (get vmap (car tps)) smap)))
+       (if (fx< sc 0) -1 (xae-t15-rt-entry-score (cdr pats) (cdr tps) vmap smap (fx+ acc sc)))))))
+
+;; Finds the most-specific registered impl entry matching all bound argument positions of a multi-parameter call.
+(def- xae-t15-rt-find-impl (entries tps vmap smap)
+  (xae-t15-rt-find-best entries tps vmap smap nil -1))
+
+;; Tracks the highest-scoring matching impl entry across `entries`.
+(def- xae-t15-rt-find-best (entries tps vmap smap best (best-sc i64))
+  (if (not (pairp entries))
+    best
+    (let ((sc (xae-t15-rt-entry-score (at (car entries) 1) tps vmap smap 0)))
+      (if (fx> sc best-sc)
+        (xae-t15-rt-find-best (cdr entries) tps vmap smap (car entries) sc)
+        (xae-t15-rt-find-best (cdr entries) tps vmap smap best best-sc)))))
+
+;;; ============================================================================
+;;; T15.5 Static Checks: :where validation, Header Ambiguity, Record Audit, Stamping
+;;; ============================================================================
+
+;; Validates `:where` constraints of a `def` header against declared traits and associated types in `smap`.
+(def xae-t15-validate-where-cons (wcons (fname str) tpset smap) -> bool
+  (if (not (pairp wcons))
+    t
+    (let ((c (car wcons)))
+      (if (eq (at c 0) 'trait)
+        (let* ((tr (at c 1))
+               (args (at c 2))
+               (trec (xae-lookup-trait tr smap)))
+          (cond
+            ((null trec) (xae-raise (cat "Type error: unknown trait " tr " in :where of " fname)))
+            ((not (fx= (xae-proper-list-len-loop args 0) (xae-proper-list-len-loop (xae-t15-trec-tps trec) 0)))
+             (xae-raise (cat "Type error: trait " tr " expects "
+                             (str (xae-proper-list-len-loop (xae-t15-trec-tps trec) 0))
+                             " type arguments, got " (str (xae-proper-list-len-loop args 0)))))
+            (t (xae-t15-validate-where-cons (cdr wcons) fname tpset smap))))
+        (let* ((anm (at c 1))
+               (arec (xae-t15-lookup-assoc anm smap)))
+          (if (null arec)
+            (xae-raise (cat "Type error: unknown associated type " anm " in :where of " fname))
+            (xae-t15-validate-where-cons (cdr wcons) fname tpset smap)))))))
+
+;; Rejects any constrained generic header variable that appears only in `:where` or inside projection arguments.
+(def xae-t15-chk-def-hdr-and-body ((fname str) tps cns wcons params has-ret rawret body smap) -> bool
+  (let ((ptys (xae-t15-param-tys params nil)))
+    (xae-t15-chk-hdr-det-loop tps fname ptys (if has-ret rawret nil) smap)))
+
+;; Checks each header type variable is determined by parameter types or return type outside projections.
+(def- xae-t15-chk-hdr-det-loop (tps (fname str) ptys rawret smap) -> bool
+  (if (not (pairp tps))
+    t
+    (let ((tp (car tps)))
+      (if (or (xae-t15-list-mentions-tp-p ptys tp smap)
+              (and (not (null rawret)) (xae-t15-mentions-tp-outside-proj-p rawret tp smap)))
+        (xae-t15-chk-hdr-det-loop (cdr tps) fname ptys rawret smap)
+        (xae-raise (cat "Type error: type parameter " tp " of " fname
+                        " is not determined by its parameters or result (it appears only in :where or inside projections)"))))))
+
+;; Fast-path gate: true only when the program contains Wave-T15 traits, `:where`, `:type`, or `record`/`!record`.
+(def- xae-t15-forms-need-p (forms) -> bool
+  (cond
+    ((not (pairp forms)) nil)
+    ((xae-t15-form-uses-p (car forms)) t)
+    (t (xae-t15-forms-need-p (cdr forms)))))
+
+;; Bounded recursive scan for any Wave-T15 construct in one top-level form.
+(def- xae-t15-form-uses-p (x) -> bool
+  (cond
+    ((symbolp x)
+     (let ((low (string-downcase (str x))))
+       (or (equal low "record") (equal low "!record") (equal low ":where") (equal low ":type"))))
+    ((pairp x)
+     (let ((h (if (and (symbolp (car x)) (not (null (car x)))) (string-downcase (str (car x))) "")))
+       (cond
+         ((and (equal h "trait") (pairp (cdr x)) (pairp (cadr x))
+               (fx>= (xae-proper-list-len-loop (cadr x) 0) 3))
+          t)
+         ((or (equal h "quote") (equal h "quasiquote")) nil)
+         (t (or (xae-t15-form-uses-p (car x)) (xae-t15-form-uses-p (cdr x)))))))
+    (t nil)))
+
+;; Runs the Wave-T15 static record audit and return-only trait call resolution / stamping pass.
+;; Programs using no Wave-T15 features bypass this pass immediately with zero overhead.
+(def xae-t15-static-and-rewrite (forms smap)
+  (if (not (xae-t15-forms-need-p forms))
+    forms
+    (let* ((ctx (xae-t15-collect-prog-ctx forms smap))
+           (_ra (xae-t15-rec-audit-forms forms ctx))
+           (rw (xae-t15-stamp-forms forms ctx nil)))
+      rw)))
+
+;; Indexes traits, impls, associated-type bindings, and function signatures for the Wave-T15 static pass.
+(def- xae-t15-collect-prog-ctx (forms smap)
+  (xae-t15-collect-loop forms smap (map) (map) (map) (map)))
+
+;; Spine walk collecting top-level traits, impls, and typed function signatures into `#(smap traits impls methods fsigs)`.
+(def- xae-t15-collect-loop (forms smap traits impls methods fsigs)
+  (if (not (pairp forms))
+    (vec smap traits impls methods fsigs)
+    (let* ((f (car forms))
+           (h (if (and (pairp f) (symbolp (car f)) (not (null (car f)))) (string-downcase (str (car f))) "")))
+      (cond
+        ((and (equal h "trait") (pairp (cdr f)) (pairp (cadr f)) (symbolp (car (cadr f))))
+         (let* ((tnm (string-downcase (str (car (cadr f)))))
+                (tps (xae-t18b-strip-eff-syms (cdr (cadr f))))
+                (body (cddr f))
+                (has-sup (and (pairp body) (xae-super-kw-p (car body)) (pairp (cdr body))))
+                (sup-es (if has-sup (xae-super-spec-entries (cadr body)) nil))
+                (items (if has-sup (cddr body) body))
+                (amap (xae-t15-scan-trait-assocs items (map)))
+                (ms (xae-t15-scan-trait-ms items tnm tps amap nil))
+                (dflts (xae-t15-scan-trait-dflts items nil))
+                (mm2 (xae-t15-reg-method-sigs ms tnm methods)))
+           (xae-t15-collect-loop (cdr forms) smap (put traits tnm (vec tnm tps ms sup-es dflts)) impls mm2 fsigs)))
+        ((and (equal h "impl") (pairp (cdr f)))
+         (let ((ni (xae-t15-scan-impl-rec (xae-t15r-chk-rec-targets (cdr f) smap) smap impls)))
+           (xae-t15-collect-loop (cdr forms) smap traits ni methods fsigs)))
+        ((and (or (equal h "struct") (equal h "defstruct")) (pairp (cdr f)))
+         (xae-t15-collect-loop (cdr forms) (xae-t15r-reg-struct f (xae-t18b-reg-struct-ctor f smap)) traits impls methods fsigs))
+        ((and (equal h "data") (pairp (cdr f)) (symbolp (cadr f)) (not (null (cadr f))))
+         (let* ((dn (string-downcase (str (cadr f))))
+                (smap2 (xae-t15-reg-data-ctors (cddr f) dn smap)))
+           (xae-t15-collect-loop (cdr forms) smap2 traits impls methods fsigs)))
+        ((and (xae-impl-def-head-p (if (pairp f) (car f) nil)) (pairp (cdr f)) (pairp (cddr f)))
+         (let* ((hinfo (xae-parse-fn-hdr (cadr f)))
+                (fnm (string-downcase (str (at hinfo 0))))
+                (ptys (xae-t15-param-tys (nth 2 f) nil))
+                (after (cdr (cddr f)))
+                (rty (if (xae-return-arrow-p after) (cadr after) nil)))
+           (xae-t15-collect-loop (cdr forms) smap traits impls methods
+             (put fsigs fnm (vec fnm (at hinfo 1) ptys rty (vec-get-or hinfo 6 nil) f (at hinfo 5))))))
+        (t (xae-t15-collect-loop (cdr forms) smap traits impls methods fsigs))))))
+
+;; Registers non-generic ADT variant constructors into `smap` under `__t15_ctor:<vname>` for raw type inference.
+(def- xae-t15-reg-data-ctors (vs (dn str) smap)
+  (if (not (pairp vs))
+    smap
+    (let* ((v (car vs))
+           (vsym (cond ((and (pairp v) (symbolp (car v)) (not (null (car v)))) (car v))
+                       ((and (symbolp v) (not (null v))) v)
+                       (t nil)))
+           (sm2 (if (null vsym) smap (put smap (sym (cat "__t15_ctor:" (string-downcase (str vsym)))) (sym dn)))))
+      (xae-t15-reg-data-ctors (cdr vs) dn sm2))))
+
+;; Collects lowercase associated-type names declared by `(:type Name ...)` in a raw trait body.
+(def- xae-t15-scan-trait-assocs (items acc)
+  (if (not (pairp items))
+    acc
+    (let ((it (car items)))
+      (xae-t15-scan-trait-assocs (cdr items)
+        (if (and (xae-t15-assoc-form-p it) (pairp (cdr it)) (symbolp (cadr it)) (not (null (cadr it))))
+          (put acc (string-downcase (str (cadr it))) t)
+          acc)))))
+
+;; Lowercases a list of symbols into strings.
+(def- xae-t15-syms-low (xs acc)
+  (if (not (pairp xs))
+    (reverse acc)
+    (xae-t15-syms-low (cdr xs) (if (and (symbolp (car xs)) (not (null (car xs))))
+                                 (cons (string-downcase (str (car xs))) acc) acc))))
+
+;; Extracts lightweight `#(mname ptys ret)` method descriptors from raw trait body items, expanding bare assocs.
+(def- xae-t15-scan-trait-ms (items (tnm str) tps amap acc)
+  (if (not (pairp items))
+    (reverse acc)
+    (let ((it (car items)))
+      (cond
+        ((xae-t15-assoc-form-p it) (xae-t15-scan-trait-ms (cdr items) tnm tps amap acc))
+        ((and (pairp it) (xae-impl-def-head-p (car it)) (pairp (cdr it)) (pairp (cddr it)))
+         (let* ((mlow (string-downcase (str (cadr it))))
+                (ptys (xae-t15-expand-bare-assoc-list (xae-t15-param-tys (nth 2 it) nil) amap tps nil))
+                (after (cdr (cddr it)))
+                (rty (if (xae-return-arrow-p after) (xae-t15-expand-bare-assoc (cadr after) amap tps) nil)))
+           (xae-t15-scan-trait-ms (cdr items) tnm tps amap (cons (vec mlow ptys rty) acc))))
+        ((and (pairp it) (symbolp (car it)) (not (null (car it))) (pairp (cdr it)))
+         (let* ((mlow (string-downcase (str (car it))))
+                (ptys (xae-t15-expand-bare-assoc-list (xae-t15-param-tys (cadr it) nil) amap tps nil))
+                (after (cddr it))
+                (rty (if (xae-return-arrow-p after) (xae-t15-expand-bare-assoc (cadr after) amap tps) nil)))
+           (xae-t15-scan-trait-ms (cdr items) tnm tps amap (cons (vec mlow ptys rty) acc))))
+        (t (xae-t15-scan-trait-ms (cdr items) tnm tps amap acc))))))
+
+;; Collects raw default `(def ...)` method forms from a trait's body items for impl-time stamping.
+(def- xae-t15-scan-trait-dflts (items acc)
+  (if (not (pairp items))
+    (reverse acc)
+    (let ((it (car items)))
+      (xae-t15-scan-trait-dflts (cdr items)
+        (if (and (pairp it) (xae-impl-def-head-p (car it))) (cons it acc) acc)))))
+
+;; Registers each method descriptor under its lowercase method name in `methods`.
+(def- xae-t15-reg-method-sigs (ms (tnm str) methods)
+  (if (not (pairp ms))
+    methods
+    (let ((m (car ms)))
+      (xae-t15-reg-method-sigs (cdr ms) tnm (put methods (at m 0) (vec tnm (at m 0) (at m 1) (at m 2)))))))
+
+;; Indexes one raw `(impl ...)` form into `impls` under its lowercase trait name, recording its exact impl tyvar set.
+(def- xae-t15-scan-impl-rec (args smap impls)
+  (let* ((isp (xae-t15-impl-par-form-p args))
+         (hdr (if isp (cadr args) (car args)))
+         (items (if isp (cddr args) (cdr args)))
+         (itpset (if isp (xae-mod-cs-tp-set (car args) (map)) (map))))
+    (if (not (and (pairp hdr) (symbolp (car hdr)) (not (null (car hdr)))))
+      impls
+      (let* ((tnm (string-downcase (str (car hdr))))
+             (targs (xae-t18b-strip-eff-args (cdr hdr)))
+             (abinds (xae-t15-scan-assoc-binds items (map)))
+             (key (xae-t15-raw-impl-key targs itpset nil))
+             (old (get-or impls tnm nil)))
+        (put impls tnm (cons (vec key targs isp abinds itpset) old))))))
+
+;; Computes the canonical key string for a scanned impl target tuple (matching `xae-t15-eval-impl` exactly).
+(def- xae-t15-raw-impl-key (targs itpset acc) -> str
+  (cond
+    ((and (null acc) (pairp targs) (null (cdr targs)) (pairp (car targs)) (symbolp (car (car targs))))
+     (string-downcase (str (car (car targs)))))
+    ((not (pairp targs)) (xae-t15-tuple-key (reverse acc)))
+    (t
+     (let ((a (car targs)))
+       (xae-t15-raw-impl-key (cdr targs) itpset
+         (cons (cond
+                 ((and (pairp a) (symbolp (car a))) (cat "(" (string-downcase (str (car a))) ")"))
+                 ((and (symbolp a) (not (null a)))
+                  (let ((low (string-downcase (str a))))
+                    (if (has itpset low) "_" low)))
+                 (t "_"))
+               acc))))))
+
+;; Extracts `(:type Name T)` bindings from raw impl items into a lowercase map.
+(def- xae-t15-scan-assoc-binds (items acc)
+  (if (not (pairp items))
+    acc
+    (let ((it (car items)))
+      (if (and (xae-t15-assoc-form-p it) (fx= (xae-proper-list-len-loop it 0) 3) (symbolp (cadr it)))
+        (xae-t15-scan-assoc-binds (cdr items) (put acc (string-downcase (str (cadr it))) (nth 2 it)))
+        (xae-t15-scan-assoc-binds (cdr items) acc)))))
+
+;;; ============================================================================
+;;; T15.6 Static Record Audit (literal inference, operations, unguarded casts)
+;;; ============================================================================
+
+;; Audits top-level forms for Feature B structural record typing rules (R-list and Section 4.8 diagnostics).
+(def- xae-t15-rec-audit-forms (forms ctx) -> bool
+  (if (not (pairp forms))
+    t
+    (progn
+      (xae-t15-rec-audit-top (car forms) ctx)
+      (xae-t15-rec-audit-forms (cdr forms) ctx))))
+
+;; Audits one top-level form under an empty local type environment.
+(def- xae-t15-rec-audit-top (f ctx) -> bool
+  (if (not (and (pairp f) (symbolp (car f)) (not (null (car f)))))
+    (progn (xae-t15-rec-expr-ty f (map) nil ctx) t)
+    (let ((h (string-downcase (str (car f)))))
+      (cond
+        ((or (equal h "type") (equal h "struct") (equal h "defstruct") (equal h "data") (equal h "trait")) t)
+        ((equal h "impl")
+         (let* ((isp (xae-t15-impl-par-form-p (cdr f)))
+                (items (if isp (cdr (cddr f)) (cddr f))))
+           (xae-t15-rec-audit-impl-items items (xae-t15r-ctx-ivs ctx (if isp (cadr f) nil)))))
+        ((xae-impl-def-head-p (car f))
+         (xae-t15-rec-audit-def f ctx))
+        (t (progn (xae-t15-rec-expr-ty f (map) nil ctx) t))))))
+
+;; Audits method bodies inside an `impl` form.
+(def- xae-t15-rec-audit-impl-items (items ctx) -> bool
+  (if (not (pairp items))
+    t
+    (progn
+      (if (and (pairp (car items)) (xae-impl-def-head-p (car (car items))))
+        (xae-t15-rec-audit-def (car items) ctx)
+        t)
+      (xae-t15-rec-audit-impl-items (cdr items) ctx))))
+
+;; Converts a surface type expression into a lightweight static record/map/scalar descriptor.
+;; Records become `#(rec closed fields-map rowvar rigidp)`; maps become `#(map k v)`; unknown/any is `'any`.
+(def- xae-t15-static-ty (texpr smap tpset)
+  (if (null texpr)
+    'any
+    (let ((et (xae-expand-type texpr smap tpset (map) (map))))
+      (cond
+        ((xae-t15-record-form-p et)
+         (let* ((r (xae-t15-parse-record et))
+                (fmap (xae-t15-fields-to-map (at r 1) smap tpset (map))))
+           (vec 'rec (at r 0) fmap (at r 2) t)))
+        ((and (pairp et) (symbolp (car et)) (not (null (car et))))
+         (let ((hs (xae-unbang-type-str (car et))))
+           (cond
+             ((xae-t12-refine-p et smap tpset) (xae-t15-static-ty (car et) smap tpset))
+             ((and (equal hs "map") (fx= (xae-proper-list-len-loop (cdr et) 0) 2))
+              (vec 'map (xae-t15-static-ty (cadr et) smap tpset) (xae-t15-static-ty (nth 2 et) smap tpset)))
+             ((or (equal hs "list") (equal hs "vec") (equal hs "pvec"))
+              (vec 'cont hs (if (pairp (cdr et)) (xae-t15-static-ty (cadr et) smap tpset) 'any)))
+             ((equal hs "?")
+              (vec 'opt (if (pairp (cdr et)) (xae-t15-static-ty (cadr et) smap tpset) 'any)))
+             ((or (equal hs "fn") (equal hs "function"))
+              (vec 'fn (and (fx= (xae-proper-list-len-loop (cdr et) 0) 3) (not (null (nth 3 et))))))
+             (t 'any))))
+        ((symbolp et)
+         (let ((s (string-downcase (str et))))
+           (cond
+             ((equal s "map") 'bare-map)
+             ((equal s "any") 'any)
+             ((or (equal s "i64") (equal s "int") (equal s "f64") (equal s "num")
+                  (equal s "str") (equal s "bool") (equal s "sym"))
+              s)
+             (t 'any))))
+        (t 'any)))))
+
+;; Builds a key -> `#(optp fty)` map from parsed record field records.
+(def- xae-t15-fields-to-map (fields smap tpset acc)
+  (if (null fields)
+    acc
+    (let ((f (car fields)))
+      (xae-t15-fields-to-map (cdr fields) smap tpset
+        (put acc (at f 0) (vec (at f 1) (xae-t15-static-ty (at f 2) smap tpset)))))))
+
+;; True when `st` is a static record type `#(rec ...)`.
+(def- xae-t15-rec-ty-p (st) -> bool
+  (and (vecp st) (fx>= (len st) 5) (eq (at st 0) 'rec)))
+
+;; True when `st` (or any field of `st`) carries a definite function effect claim (`!pure`, `!io`, ...).
+(def- xae-t15-ty-has-eff-claim-p (st) -> bool
+  (cond
+    ((and (vecp st) (eq (at st 0) 'fn)) (at st 1))
+    ((xae-t15-rec-ty-p st) (xae-t15-rec-fields-have-eff-p (map-keys (at st 2)) (at st 2)))
+    (t nil)))
+
+;; Checks whether any field in a record's field map has an effect claim.
+(def- xae-t15-rec-fields-have-eff-p (ks fmap) -> bool
+  (cond
+    ((null ks) nil)
+    ((xae-t15-ty-has-eff-claim-p (at (get fmap (car ks)) 1)) t)
+    (t (xae-t15-rec-fields-have-eff-p (cdr ks) fmap))))
+
+;; True when `st` is a container `(list ...)` / `(vec ...)` / `(pvec ...)` / `(map K V)` containing a record type.
+(def- xae-t15-nested-rec-cont-p (st) -> bool
+  (cond
+    ((and (vecp st) (eq (at st 0) 'cont))
+     (or (xae-t15-rec-ty-p (at st 2)) (xae-t15-nested-rec-cont-p (at st 2))))
+    ((and (vecp st) (eq (at st 0) 'map))
+     (or (xae-t15-rec-ty-p (at st 2)) (xae-t15-nested-rec-cont-p (at st 2))))
+    (t nil)))
+
+;; Formats declared keys of a record field map as `:a, :b, :c`.
+(def- xae-t15-declared-keys-str (fmap) -> str
+  (string-join (map-keys fmap) ", "))
+
+;; Checks whether static type `act` flows into expected type `exp` (`ctx-kind` is `'let`, `'setq`, or `'boundary`).
+(def- xae-t15-chk-flow (act exp (ctx-kind sym)) -> bool
+  (cond
+    ((or (null exp) (eq exp 'any)) t)
+    ((xae-t15-nested-rec-cont-p exp)
+     (if (or (eq act 'any) (eq act 'bare-map))
+       (xae-raise "Type error: cannot cast an untyped value into a container holding a record")
+       t))
+    ((xae-t15-rec-ty-p exp)
+     (cond
+       ((xae-t15-rec-ty-p act) (xae-t15-chk-rec-sub act exp))
+       ((and (vecp act) (eq (at act 0) 'map))
+        (xae-raise "Type error: (map ...) does not prove the keys of (record ...)"))
+       ((or (eq act 'any) (eq act 'bare-map))
+        (cond
+          ((or (eq ctx-kind 'let) (eq ctx-kind 'setq) (eq ctx-kind 'bind))
+           (xae-raise (cat "Type error: cannot cast an untyped value into (record ...) at a " (xae-t15r-binder-word ctx-kind)
+                           "; pass it through a typed function parameter")))
+          ((not (null (at exp 3)))
+           (xae-raise "Type error: cannot cast an untyped value into a record with a named row variable"))
+          ((xae-t15-ty-has-eff-claim-p exp)
+           (xae-raise "Type error: cannot cast an untyped value into (record ...), whose fields make an effect claim"))
+          (t t)))
+       (t (xae-raise "Type error: expected (record ...)"))))
+    ((and (stringp act) (stringp exp))
+     (if (or (equal act exp)
+             (and (equal act "i64") (or (equal exp "int") (equal exp "num")))
+             (and (equal act "int") (equal exp "num"))
+             (and (equal act "f64") (equal exp "num")))
+       t
+       (xae-raise (cat "Type error: expected " exp ", got " act))))
+    (t t)))
+
+;; Checks record subtyping `act <: exp` per Section 4.3 (closed/open, required/optional, field covariance), raising
+;; the first failure in the compiler's order (`xa-gtrec-why-rr`): optional-for-required, missing or open-ambiguous keys,
+;; extra keys of a closed expectation, an open actual into a closed expectation, then field types.
+(def- xae-t15-chk-rec-sub (act exp) -> bool
+  (let* ((a-cl (at act 1))
+         (a-fm (at act 2))
+         (e-cl (at exp 1))
+         (e-fm (at exp 2)))
+    (xae-t15r-chk-optreq (map-keys e-fm) a-fm e-fm)
+    (xae-t15r-chk-missing (map-keys e-fm) a-cl a-fm e-fm)
+    (if e-cl (xae-t15-chk-rec-no-extra (map-keys a-fm) e-fm) t)
+    (if (and e-cl (not a-cl)) (xae-raise "Type error: open record does not fit a closed record") t)
+    (xae-t15-chk-rec-exp-keys (map-keys e-fm) a-cl a-fm e-fm)))
+
+;; Checks every expected key against actual record `a-fm` (requiredness, optional absent-on-open, field types).
+(def- xae-t15-chk-rec-exp-keys (ks a-cl a-fm e-fm) -> bool
+  (if (null ks)
+    t
+    (let* ((k (car ks))
+           (ef (get e-fm k))
+           (e-opt (at ef 0))
+           (e-ty (at ef 1))
+           (af (get a-fm k)))
+      (cond
+        ((null af)
+         (cond
+           ((not e-opt) (xae-raise (cat "Type error: record is missing required key " k)))
+           ((not a-cl) (xae-raise (cat "Type error: open record may hold key " k " at another type")))
+           (t (xae-t15-chk-rec-exp-keys (cdr ks) a-cl a-fm e-fm))))
+        ((and (at af 0) (not e-opt))
+         (xae-raise (cat "Type error: optional record key " k " cannot satisfy required key " k)))
+        (t
+         (progn
+           (let ((aty (at af 1)))
+             (if (and (stringp aty) (stringp e-ty)
+                      (not (or (equal aty e-ty)
+                               (and (equal aty "i64") (or (equal e-ty "int") (equal e-ty "num")))
+                               (and (equal aty "int") (equal e-ty "num"))
+                               (and (equal aty "f64") (equal e-ty "num")))))
+               (xae-raise (cat "Type error: record key " k " expects " e-ty ", got " aty))
+               (xae-t15-chk-flow aty e-ty 'boundary)))
+           (xae-t15-chk-rec-exp-keys (cdr ks) a-cl a-fm e-fm)))))))
+
+;; Rejects any extra key present in `a-fm` that is not declared in closed expected record `e-fm`.
+(def- xae-t15-chk-rec-no-extra (ks e-fm) -> bool
+  (cond
+    ((null ks) t)
+    ((not (has e-fm (car ks)))
+     (xae-raise (cat "Type error: closed record does not accept key " (car ks))))
+    (t (xae-t15-chk-rec-no-extra (cdr ks) e-fm))))
+
+;; Extracts a lowercase keyword string from a quoted literal key `':kw`, or nil if not a literal keyword.
+(def- xae-t15-lit-kw (e)
+  (if (and (pairp e) (symbolp (car e)) (equal (string-downcase (str (car e))) "quote")
+           (pairp (cdr e)) (null (cddr e)) (symbolp (cadr e)) (not (null (cadr e))))
+    (let ((ks (string-downcase (str (cadr e)))))
+      (if (xae-t15-kw-sym-p ks) ks nil))
+    nil))
+
+;; Infers a closed literal-mode record type for `(map ':k1 v1 ... ':kn vn)` when all keys are distinct quoted keywords.
+(def- xae-t15-infer-map-lit (args env want ctx)
+  (if (not (pairp args))
+    'bare-map
+    (xae-t15-infer-map-lit-loop args env (if (xae-t15-rec-ty-p want) (at want 2) nil) ctx (map))))
+
+;; Walks key/value pairs of a `map` literal, building a literal-mode record field map or falling back to `'bare-map`.
+(def- xae-t15-infer-map-lit-loop (args env wfmap ctx acc)
+  (cond
+    ((null args) (vec 'rec t acc nil nil))
+    ((not (pairp (cdr args))) 'bare-map)
+    (t
+     (let ((k (xae-t15-lit-kw (car args))))
+       (if (or (null k) (has acc k))
+         'bare-map
+         (let* ((fwant (if (and (not (null wfmap)) (has wfmap k)) (at (get wfmap k) 1) nil))
+                (vty (xae-t15-rec-expr-ty (cadr args) env fwant ctx)))
+           (xae-t15-infer-map-lit-loop (cddr args) env wfmap ctx (put acc k (vec nil vty)))))))))
+
+;; Audits one `def` form's body with its declared parameter types and expected return type.
+(def- xae-t15-rec-audit-def (f ctx) -> bool
+  (let* ((smap (at ctx 0))
+         (hinfo (xae-parse-fn-hdr (cadr f)))
+         (tpset (xae-t15r-def-tpset (at hinfo 2) ctx))
+         (ps (nth 2 f))
+         (env0 (xae-t15-bind-rec-params ps smap tpset (map)))
+         (after (cdr (cddr f)))
+         (has-ret (xae-return-arrow-p after))
+         (want (if has-ret (xae-t15-static-ty (cadr after) smap tpset) nil))
+         (after1 (if has-ret (cddr after) after))
+         (rem (if (and (pairp after1) (pairp (cdr after1)) (xae-trait-cap-form-p (car after1))) (cdr after1) after1))
+         (cinfo (xae-split-contracts-loop rem nil nil nil))
+         (body (at cinfo 3)))
+    (let ((bty (xae-t15-rec-seq-ty body env0 want ctx)))
+      (if (and (xae-t15-rec-ty-p want) (xae-t15-rec-ty-p bty))
+        (xae-t15-chk-flow bty want 'boundary)
+        (xae-t15r-chk-rigid-ret want body env0 tpset ctx)))
+    t))
+
+;; Records `vn -> rty` (or deletes `vn` when `rty` is nil) in the shadow-safe raw-type map stored inside `env`.
+(def- xae-t15-env-put-raw (env (vn str) rty)
+  (let ((re (get-or env '__raw_env (map))))
+    (put env '__raw_env (if (null rty) (del re vn) (put re vn rty)))))
+
+;; Binds parameter static types and declared raw surface types from `((x T) ...)` into `env`.
+(def- xae-t15-bind-rec-params (ps smap tpset env)
+  (if (not (pairp ps))
+    env
+    (let ((p (car ps)))
+      (if (and (pairp p) (symbolp (car p)) (not (null (car p))) (pairp (cdr p)))
+        (let ((vn (string-downcase (str (car p)))))
+          (xae-t15-bind-rec-params (cdr ps) smap tpset
+            (xae-t15-env-put-raw (put env vn (xae-t15-static-ty (cadr p) smap tpset)) vn (cadr p))))
+        (xae-t15-bind-rec-params (cdr ps) smap tpset
+          (if (and (symbolp p) (not (null p)))
+            (let ((vn (string-downcase (str p))))
+              (xae-t15-env-put-raw (put env vn 'any) vn nil))
+            env))))))
+
+;; Audits a sequence of expressions, threading expected type `want` only to the final expression.
+(def- xae-t15-rec-seq-ty (es env want ctx)
+  (cond
+    ((not (pairp es)) 'any)
+    ((null (cdr es)) (xae-t15-rec-expr-ty (car es) env want ctx))
+    (t (progn (xae-t15-rec-expr-ty (car es) env nil ctx)
+              (xae-t15-rec-seq-ty (cdr es) env want ctx)))))
+
+;; Detects `(has r ':k)` / `(map-has r ':k)` on a local record binder `r`, returning `(r-name . key-str)` or nil.
+(def- xae-t15-has-cond-pair (c env)
+  (if (and (pairp c) (fx= (xae-proper-list-len-loop c 0) 3) (symbolp (car c))
+           (let ((h (string-downcase (str (car c))))) (or (equal h "has") (equal h "map-has")))
+           (symbolp (cadr c)) (not (null (cadr c))))
+    (let* ((rn (string-downcase (str (cadr c))))
+           (rt (get-or env rn 'any))
+           (ks (xae-t15-lit-kw (nth 2 c))))
+      (if (and (xae-t15-rec-ty-p rt) (not (null ks)) (has (at rt 2) ks))
+        (cons rn ks)
+        nil))
+    nil))
+
+;; Narrows optional key `ks` on local record binder `rn` to required inside the true branch of `(if (has r ':k) ...)`.
+(def- xae-t15-narrow-has-env (pair env)
+  (if (null pair)
+    env
+    (let* ((rn (car pair))
+           (ks (cdr pair))
+           (rt (get env rn))
+           (fmap (at rt 2))
+           (fld (get fmap ks)))
+      (put env rn (vec 'rec (at rt 1) (put fmap ks (vec nil (at fld 1))) (at rt 3) (at rt 4))))))
+
+;; Audits one expression for structural record rules, returning its lightweight static type.
+(def- xae-t15-rec-expr-ty (e env want ctx)
+  (cond
+    ((null e) "bool")
+    ((eq e t) "bool")
+    ((stringp e) "str")
+    ((f64p e) "f64")
+    ((numberp e) (if (xae-fix61p e) "i64" "int"))
+    ((symbolp e) (get-or env (string-downcase (str e)) 'any))
+    ((not (and (pairp e) (xae-proper-list-p e) (symbolp (car e)) (not (null (car e))))) 'any)
+    (t
+     (let ((h (string-downcase (str (car e))))
+           (args (cdr e)))
+       (cond
+         ((equal h "quote") "sym")
+         ((equal h "pack-dyn") (progn (if (and (pairp args) (pairp (cdr args))) (xae-t15-rec-expr-ty (cadr args) env nil ctx) 'any) 'any))
+         ((or (equal h "quasiquote") (equal h "__xa_vec_lit")) 'any)
+         ((equal h "map")
+          (let ((lt (xae-t15-infer-map-lit args env want ctx)))
+            (if (and (xae-t15-rec-ty-p want) (xae-t15-rec-ty-p lt))
+              (progn (xae-t15-chk-flow lt want 'boundary) lt)
+              lt)))
+         ((or (equal h "let") (equal h "let*") (equal h "par-let"))
+          (if (pairp args)
+            (let ((env2 (xae-t15-rec-let-bnds (car args) env env (equal h "let*") ctx)))
+              (xae-t15-rec-seq-ty (cdr args) env2 want ctx))
+            'any))
+         ((or (equal h "bind") (equal h "mv-let"))
+          (if (and (pairp args) (pairp (cdr args)))
+            (let* ((vs (car args))
+                   (prod (cadr args))
+                   (ptys (xae-t15-rec-mv-prod-tys prod env ctx))
+                   (env2 (xae-t15-rec-bind-vars vs ptys env ctx)))
+              (xae-t15-rec-seq-ty (cddr args) env2 want ctx))
+            'any))
+         ((equal h "setq")
+          (if (fx= (xae-proper-list-len-loop args 0) 2)
+            (let* ((vn (if (symbolp (car args)) (string-downcase (str (car args))) ""))
+                   (vt (get-or env vn 'any))
+                   (rt (xae-t15-rec-expr-ty (cadr args) env vt ctx)))
+              (if (xae-t15-rec-ty-p vt) (xae-t15-chk-flow rt vt 'setq) t)
+              rt)
+            'any))
+         ((equal h "if")
+          (if (fx>= (xae-proper-list-len-loop args 0) 2)
+            (let* ((_c (xae-t15-rec-expr-ty (car args) env nil ctx))
+                   (hp (xae-t15-has-cond-pair (car args) env))
+                   (t-ty (xae-t15-rec-expr-ty (cadr args) (xae-t15-narrow-has-env hp env) want ctx))
+                   (e-ty (if (pairp (cddr args)) (xae-t15-rec-expr-ty (nth 2 args) env want ctx) "bool")))
+              (if (equal t-ty e-ty) t-ty 'any))
+            'any))
+         ((equal h "progn") (xae-t15-rec-seq-ty args env want ctx))
+         ((or (equal h "get") (equal h "map-get")) (xae-t15-rec-op-get args env ctx))
+         ((or (equal h "get-or") (equal h "map-get-or")) (xae-t15-rec-op-get-or args env ctx))
+         ((or (equal h "put") (equal h "map-put")) (xae-t15-rec-op-put args env ctx))
+         ((or (equal h "del") (equal h "map-del")) (xae-t15-rec-op-del args env ctx))
+         ((equal h "map-merge") (xae-t15-rec-op-merge args env ctx))
+         ((or (equal h "has") (equal h "map-has"))
+          (progn (xae-t15-rec-walk-args args env ctx) "bool"))
+         ((or (equal h "len") (equal h "map-len"))
+          (progn (xae-t15-rec-walk-args args env ctx) "i64"))
+         ((and (or (equal h "list") (equal h "vec") (equal h "pvec")) (vecp want) (eq (at want 0) 'cont)
+               (equal (at want 1) h) (xae-t15-rec-ty-p (at want 2)) (xae-t15-builtin-head-p h env ctx))
+          (xae-t15-rec-cont-lit args env want ctx))
+         ((xae-t15r-static-hook-p h env ctx) (xae-t15r-static-hook h args env ctx))
+         (t (xae-t15-rec-audit-call h args env ctx)))))))
+
+;; True when a call head names the builtin itself: neither a local binding nor a user definition shadows it.
+(def- xae-t15-builtin-head-p ((h str) env ctx) -> bool
+  (and (not (has env h)) (not (has (at ctx 4) h))))
+
+;; A `(list e ...)` / `(vec ...)` / `(pvec ...)` literal checked against an expected container of records: every
+;; element must itself be a record that flows into the element type (as the compiler's bidirectional check reads
+;; it), giving the expected container type; any untyped element leaves the literal untyped (`'any`), which the
+;; caller's container flow check then rejects.
+(def- xae-t15-rec-cont-lit (args env want ctx)
+  (cond
+    ((not (pairp args)) want)
+    (t
+     (let ((aty (xae-t15-rec-expr-ty (car args) env (at want 2) ctx)))
+       (if (xae-t15-rec-ty-p aty)
+         (progn (xae-t15-chk-flow aty (at want 2) 'boundary) (xae-t15-rec-cont-lit (cdr args) env want ctx))
+         (progn (xae-t15-rec-walk-args (cdr args) env ctx) 'any))))))
+
+;; Infers per-slot static types for a `bind`/`mv-let` producer (`(values e1 e2 ...)` or single expression).
+(def- xae-t15-rec-mv-prod-tys (prod env ctx)
+  (if (and (pairp prod) (symbolp (car prod)) (equal (string-downcase (str (car prod))) "values"))
+    (xae-t15-rec-expr-list-tys (cdr prod) env ctx nil)
+    (list (xae-t15-rec-expr-ty prod env nil ctx))))
+
+;; Audits a list of expressions returning their static types in order.
+(def- xae-t15-rec-expr-list-tys (es env ctx acc)
+  (if (not (pairp es))
+    (reverse acc)
+    (xae-t15-rec-expr-list-tys (cdr es) env ctx (cons (xae-t15-rec-expr-ty (car es) env nil ctx) acc))))
+
+;; Checks each `bind`/`mv-let` binder against its producer slot type using `'let` (no-unguarded-cast) context.
+(def- xae-t15-rec-bind-vars (vs ptys env ctx)
+  (if (not (pairp vs))
+    env
+    (let* ((v (car vs))
+           (pty (if (pairp ptys) (car ptys) 'any))
+           (rest-ptys (if (pairp ptys) (cdr ptys) nil)))
+      (if (and (pairp v) (symbolp (car v)) (pairp (cdr v)))
+        (let* ((vn (string-downcase (str (car v))))
+               (want (xae-t15-static-ty (cadr v) (at ctx 0) (map))))
+          (xae-t15-chk-flow pty want 'bind)
+          (xae-t15-rec-bind-vars (cdr vs) rest-ptys (xae-t15-env-put-raw (put env vn want) vn (cadr v)) ctx))
+        (let ((vn (if (and (symbolp v) (not (null v))) (string-downcase (str v)) "")))
+          (xae-t15-rec-bind-vars (cdr vs) rest-ptys
+            (if (equal vn "") env (xae-t15-env-put-raw (put env vn pty) vn nil)) ctx))))))
+
+;; Audits `let`/`let*`/`par-let` binders, enforcing the Section 4.3 no-unguarded-cast rule on typed record binders.
+(def- xae-t15-rec-let-bnds (bnds outer cur (is-star bool) ctx)
+  (if (not (pairp bnds))
+    cur
+    (let ((b (car bnds))
+          (rhs-env (if is-star cur outer)))
+      (if (not (and (pairp b) (pairp (cdr b))))
+        (xae-t15-rec-let-bnds (cdr bnds) outer cur is-star ctx)
+        (let* ((lhs (car b))
+               (rhs (cadr b)))
+          (if (and (pairp lhs) (symbolp (car lhs)) (pairp (cdr lhs)))
+            (let* ((vn (string-downcase (str (car lhs))))
+                   (want (xae-t15-static-ty (cadr lhs) (at ctx 0) (map)))
+                   (rty (xae-t15-rec-expr-ty rhs rhs-env want ctx)))
+              (xae-t15-chk-flow rty want 'let)
+              (xae-t15-rec-let-bnds (cdr bnds) outer
+                (xae-t15-env-put-raw (put cur vn want) vn (cadr lhs)) is-star ctx))
+            (let* ((vn (if (symbolp lhs) (string-downcase (str lhs)) ""))
+                   (rty (xae-t15-rec-expr-ty rhs rhs-env nil ctx))
+                   (raw-ty (if (equal vn "") nil (xae-t15-infer-raw-ty rhs (get-or rhs-env '__raw_env (map)) ctx))))
+              (xae-t15-rec-let-bnds (cdr bnds) outer
+                (if (equal vn "") cur (xae-t15-env-put-raw (put cur vn rty) vn raw-ty))
+                is-star ctx))))))))
+
+;; Audits `(get r k)` / `(map-get r k)` on rigid and literal record types.
+(def- xae-t15-rec-op-get (args env ctx)
+  (if (not (fx= (xae-proper-list-len-loop args 0) 2))
+    'any
+    (let ((rt (xae-t15-rec-expr-ty (car args) env nil ctx))
+          (k (xae-t15-lit-kw (cadr args))))
+      (if (and (xae-t15-rec-ty-p rt) (not (null k)))
+        (let ((fmap (at rt 2)))
+          (cond
+            ((has fmap k)
+             (let ((fld (get fmap k)))
+               (if (at fld 0) (vec 'opt (at fld 1)) (at fld 1))))
+            ((at rt 4)
+             (xae-raise (cat "Type error: record has no key " k " (declared keys: " (xae-t15-declared-keys-str fmap) ")")))
+            (t "bool")))
+        'any))))
+
+;; Audits `(get-or r k d)` / `(map-get-or r k d)` on rigid and literal record types.
+(def- xae-t15-rec-op-get-or (args env ctx)
+  (if (not (fx= (xae-proper-list-len-loop args 0) 3))
+    'any
+    (let ((rt (xae-t15-rec-expr-ty (car args) env nil ctx))
+          (k (xae-t15-lit-kw (cadr args)))
+          (dty (xae-t15-rec-expr-ty (nth 2 args) env nil ctx)))
+      (if (and (xae-t15-rec-ty-p rt) (not (null k)))
+        (let ((fmap (at rt 2)))
+          (cond
+            ((has fmap k)
+             (let ((fty (at (get fmap k) 1)))
+               (if (and (not (null (nth 2 args))) (stringp fty) (stringp dty) (not (equal fty dty)))
+                 (xae-raise (cat "Type error: default for record key " k " expects " fty ", got " dty))
+                 fty)))
+            ((at rt 4)
+             (xae-raise (cat "Type error: record has no key " k " (declared keys: " (xae-t15-declared-keys-str fmap) ")")))
+            (t dty)))
+        'any))))
+
+;; Audits `(put r k v)` / `(map-put r k v)` on rigid and literal record types.
+(def- xae-t15-rec-op-put (args env ctx)
+  (if (not (fx= (xae-proper-list-len-loop args 0) 3))
+    'any
+    (let ((rt (xae-t15-rec-expr-ty (car args) env nil ctx))
+          (k (xae-t15-lit-kw (cadr args)))
+          (vty (xae-t15-rec-expr-ty (nth 2 args) env nil ctx)))
+      (if (and (xae-t15-rec-ty-p rt) (not (null k)))
+        (let ((fmap (at rt 2)))
+          (cond
+            ((has fmap k)
+             (let ((fty (at (get fmap k) 1)))
+               (if (at rt 4)
+                 (progn
+                   (if (and (stringp fty) (stringp vty) (not (equal fty vty)))
+                     (xae-raise (cat "Type error: record key " k " expects " fty ", got " vty))
+                     (xae-t15-chk-flow vty fty 'boundary))
+                   rt)
+                 (vec 'rec (at rt 1) (put fmap k (vec nil vty)) (at rt 3) nil))))
+            ((at rt 4)
+             (xae-raise (cat "Type error: record has no key " k " (declared keys: " (xae-t15-declared-keys-str fmap) ")")))
+            (t (vec 'rec (at rt 1) (put fmap k (vec nil vty)) (at rt 3) nil))))
+        'any))))
+
+;; Audits `(del r k)` / `(map-del r k)` on rigid and literal record types, rejecting deletion of required rigid keys.
+(def- xae-t15-rec-op-del (args env ctx)
+  (if (not (fx= (xae-proper-list-len-loop args 0) 2))
+    'any
+    (let ((rt (xae-t15-rec-expr-ty (car args) env nil ctx))
+          (k (xae-t15-lit-kw (cadr args))))
+      (if (and (xae-t15-rec-ty-p rt) (not (null k)))
+        (let ((fmap (at rt 2)))
+          (cond
+            ((not (has fmap k))
+             (if (at rt 4)
+               (xae-raise (cat "Type error: record has no key " k " (declared keys: " (xae-t15-declared-keys-str fmap) ")"))
+               rt))
+            ((and (at rt 4) (not (at (get fmap k) 0)))
+             (xae-raise (cat "Type error: cannot delete required record key " k)))
+            ((at rt 4) rt)
+            (t (vec 'rec (at rt 1) (del fmap k) (at rt 3) nil))))
+        'any))))
+
+;; Audits `(map-merge r1 r2)` on two closed records per Section 4.4.
+(def- xae-t15-rec-op-merge (args env ctx)
+  (if (not (fx= (xae-proper-list-len-loop args 0) 2))
+    'any
+    (let ((r1 (xae-t15-rec-expr-ty (car args) env nil ctx))
+          (r2 (xae-t15-rec-expr-ty (cadr args) env nil ctx)))
+      (if (and (xae-t15-rec-ty-p r1) (xae-t15-rec-ty-p r2) (at r1 1) (at r2 1))
+        (vec 'rec t (xae-t15-merge-fmaps (map-keys (at r2 2)) (at r1 2) (at r2 2)) nil (and (at r1 4) (at r2 4)))
+        'bare-map))))
+
+;; Merges two closed record field maps with right-hand precedence for required keys and join for optional right keys.
+(def- xae-t15-merge-fmaps (ks f1 f2)
+  (if (null ks)
+    f1
+    (let* ((k (car ks))
+           (fld2 (get f2 k)))
+      (if (or (not (has f1 k)) (not (at fld2 0)))
+        (xae-t15-merge-fmaps (cdr ks) (put f1 k fld2) f2)
+        (let* ((fld1 (get f1 k))
+               (opt (and (at fld1 0) (at fld2 0)))
+               (ty (if (equal (at fld1 1) (at fld2 1)) (at fld1 1) 'any)))
+          (xae-t15-merge-fmaps (cdr ks) (put f1 k (vec opt ty)) f2))))))
+
+;; Walks argument expressions without expecting a specific record type.
+(def- xae-t15-rec-walk-args (args env ctx)
+  (if (not (pairp args))
+    t
+    (progn (xae-t15-rec-expr-ty (car args) env nil ctx) (xae-t15-rec-walk-args (cdr args) env ctx))))
+
+;; Removes bound keys of `binds` from `tpset`, leaving only still-open variables (such as row variables).
+(def- xae-t15-rem-tpset (tpset binds)
+  (xae-t15-rem-keys (map-keys binds) tpset))
+
+;; Deletes each key of `ks` from map `m`.
+(def- xae-t15-rem-keys (ks m)
+  (if (not (pairp ks)) m (xae-t15-rem-keys (cdr ks) (del m (car ks)))))
+
+;; Audits a call to a known top-level function or trait method, substituting type vars and associated-type
+;; projections in formal parameter and return types before checking record flows and instantiating row variables.
+(def- xae-t15-rec-audit-call ((h str) args env ctx)
+  (if (has env h)
+    (progn (xae-t15-rec-walk-args args env ctx) 'any)
+    (let* ((smap (at ctx 0))
+           (renv (get-or env '__raw_env (map)))
+           (sig (get (at ctx 4) h))
+           (msig (if (null sig) (get (at ctx 3) h) nil)))
+      (cond
+        ((not (null sig))
+         (let* ((tps (at sig 1))
+                (tpset (xae-tparam-set tps (map)))
+                (ptys (at sig 2))
+                (rty-raw (at sig 3)))
+           (if (not (pairp tps))
+             (let* ((rmap (xae-t15-rec-audit-call-args args ptys env smap tpset ctx (map)))
+                    (rty (xae-t15-static-ty rty-raw smap tpset)))
+               (xae-t15-subst-row-ret rty rmap))
+             (let ((atys (xae-t15-infer-arg-tys args renv ctx nil)))
+               (bind (_ok b1) (xae-t15-match-ty-list ptys atys tpset smap (map))
+                 (let* ((ptys2 (if (fx> (len b1) 0) (xae-t15-subst-proj-list ptys b1 ctx 0 nil) ptys))
+                        (rty2 (if (and (not (null rty-raw)) (fx> (len b1) 0))
+                                (xae-t15-subst-and-proj rty-raw b1 ctx 0)
+                                rty-raw))
+                        (tpset2 (xae-t15-rem-tpset tpset b1))
+                        (rmap (xae-t15-rec-audit-call-args args ptys2 env smap tpset2 ctx (map)))
+                        (rty (xae-t15-static-ty rty2 smap tpset2)))
+                   (xae-t15-subst-row-ret rty rmap)))))))
+        ((not (null msig))
+         (let* ((trec (get (at ctx 1) (at msig 0)))
+                (tps (if (null trec) nil (at trec 1)))
+                (tpset (xae-tparam-set tps (map)))
+                (ptys (at msig 2))
+                (rty-raw (at msig 3))
+                (atys (xae-t15-infer-arg-tys args renv ctx nil)))
+           (bind (_ok b1) (xae-t15-match-ty-list ptys atys tpset smap (map))
+             (let* ((ptys2 (if (fx> (len b1) 0) (xae-t15-subst-proj-list ptys b1 ctx 0 nil) ptys))
+                    (rty2 (if (and (not (null rty-raw)) (fx> (len b1) 0))
+                            (xae-t15-subst-and-proj rty-raw b1 ctx 0)
+                            rty-raw))
+                    (tpset2 (xae-t15-rem-tpset tpset b1)))
+               (xae-t15-rec-audit-call-args args ptys2 env smap tpset2 ctx (map))
+               (xae-t15-static-ty rty2 smap tpset2)))))
+        (t (progn (xae-t15-rec-walk-args args env ctx) 'any))))))
+
+;; Collects fields of `a-fm` not declared in `e-fm` into a row binding `#(closed rem-fmap)` for row variable `rvar`.
+(def- xae-t15-row-rem-fields (ks a-fm e-fm acc)
+  (if (null ks)
+    acc
+    (let ((k (car ks)))
+      (xae-t15-row-rem-fields (cdr ks) a-fm e-fm (if (has e-fm k) acc (put acc k (get a-fm k)))))))
+
+;; Instantiates a row variable on a record return type from `rmap`, reconstructing the caller's exact record shape.
+(def- xae-t15-subst-row-ret (rty rmap)
+  (if (and (xae-t15-rec-ty-p rty) (not (null (at rty 3))) (has rmap (at rty 3)))
+    (let* ((rb (get rmap (at rty 3)))
+           (r-cl (at rb 0))
+           (r-fm (at rb 1))
+           (merged (xae-t15-add-row-fields (map-keys r-fm) r-fm (at rty 2))))
+      (vec 'rec r-cl merged nil (at rty 4)))
+    rty))
+
+;; Copies disjoint row fields `r-fm` into declared output record field map `out-fm`.
+(def- xae-t15-add-row-fields (ks r-fm out-fm)
+  (if (null ks)
+    out-fm
+    (let ((k (car ks)))
+      (xae-t15-add-row-fields (cdr ks) r-fm (if (has out-fm k) out-fm (put out-fm k (get r-fm k)))))))
+
+;; Checks each actual argument against its formal parameter static type and records row variable bindings in `rmap`.
+(def- xae-t15-rec-audit-call-args (args ptys env smap tpset ctx rmap)
+  (if (not (pairp args))
+    rmap
+    (let* ((want (if (pairp ptys) (xae-t15-static-ty (car ptys) smap tpset) nil))
+           (aty (xae-t15-rec-expr-ty (car args) env want ctx))
+           (_ok (if (not (null want)) (xae-t15-chk-flow aty want 'boundary) t))
+           (rmap2 (if (and (xae-t15-rec-ty-p want) (not (null (at want 3))) (xae-t15-rec-ty-p aty))
+                    (put rmap (at want 3)
+                      (vec (at aty 1) (xae-t15-row-rem-fields (map-keys (at aty 2)) (at aty 2) (at want 2) (map))))
+                    rmap)))
+      (xae-t15-rec-audit-call-args (cdr args) (if (pairp ptys) (cdr ptys) nil) env smap tpset ctx rmap2))))
+
+;;; ============================================================================
+;;; T15.7 Return-Only Multi-Parameter Trait Resolution & Call-Site Stamping
+;;; ============================================================================
+
+;; Walks top-level forms stamping resolved multi-parameter / return-only trait calls with their `__xae_b_impl:` helper.
+(def- xae-t15-stamp-forms (forms ctx acc)
+  (if (not (pairp forms))
+    (reverse acc)
+    (xae-t15-stamp-forms (cdr forms) ctx (cons (xae-t15-stamp-top (car forms) ctx) acc))))
+
+;; Stamps calls inside one top-level form (skipping type/trait declarations and rewriting def/impl bodies).
+(def- xae-t15-stamp-top (f ctx)
+  (if (not (and (pairp f) (symbolp (car f)) (not (null (car f)))))
+    (xae-t15-stamp-expr f (map) nil nil ctx)
+    (let ((h (string-downcase (str (car f)))))
+      (cond
+        ((or (equal h "type") (equal h "struct") (equal h "defstruct") (equal h "data") (equal h "trait")) f)
+        ((equal h "impl")
+         (let* ((isp (xae-t15-impl-par-form-p (cdr f)))
+                (hdr-part (if isp (list (car f) (cadr f) (nth 2 f)) (list (car f) (cadr f))))
+                (ihdr (if isp (nth 2 f) (cadr f)))
+                (items (if isp (cdr (cddr f)) (cddr f)))
+                (dflts (if (not isp) (xae-t15-impl-synth-dflts ihdr items ctx) nil)))
+           (if isp f (append hdr-part (xae-t15-stamp-impl-items (append items dflts) ctx nil)))))
+        ((xae-impl-def-head-p (car f)) (xae-t15-stamp-def f ctx))
+        (t (xae-t15-stamp-expr f (map) nil nil ctx))))))
+
+;; Synthesizes stamped concrete default methods omitted by a concrete multi-parameter impl (e.g. Bijection).
+(def- xae-t15-impl-synth-dflts (ihdr items ctx)
+  (if (not (and (pairp ihdr) (symbolp (car ihdr)) (not (null (car ihdr)))))
+    nil
+    (let* ((tnm (string-downcase (str (car ihdr))))
+           (trec (get (at ctx 1) tnm)))
+      (if (or (null trec) (not (pairp (cdr (at trec 1)))) (null (at trec 4)))
+        nil
+        (let* ((tps (at trec 1))
+               (submap (xae-t15-build-submap tps (cdr ihdr) (xae-t15-scan-assoc-binds items (map)) (map)))
+               (scope (xae-t15-subst-supers (at trec 3) submap nil))
+               (defined (xae-t15-impl-def-names items (map))))
+          (xae-t15-synth-dflts-loop (at trec 4) defined submap scope ctx nil))))))
+
+;; Collects lowercase names of `def` members already present in an impl body.
+(def- xae-t15-impl-def-names (items acc)
+  (if (not (pairp items))
+    acc
+    (let ((it (car items)))
+      (xae-t15-impl-def-names (cdr items)
+        (if (and (pairp it) (xae-impl-def-head-p (car it)) (pairp (cdr it)) (symbolp (cadr it)))
+          (put acc (string-downcase (str (cadr it))) t)
+          acc)))))
+
+;; Substitutes target types into a trait's `:super` specs to build concrete in-scope `(trait name args)` entries.
+(def- xae-t15-subst-supers (sups submap acc)
+  (if (not (pairp sups))
+    (reverse acc)
+    (let ((s (car sups)))
+      (if (and (pairp s) (symbolp (car s)))
+        (xae-t15-subst-supers (cdr sups) submap
+          (cons (vec 'trait (string-downcase (str (car s))) (xae-t15-subst-many-list (cdr s) submap nil)) acc))
+        (xae-t15-subst-supers (cdr sups) submap acc)))))
+
+;; Instantiates each omitted default method with concrete parameter/return types and stamped body.
+(def- xae-t15-synth-dflts-loop (dflts defined submap scope ctx acc)
+  (if (not (pairp dflts))
+    (reverse acc)
+    (let* ((d (car dflts))
+           (mnm (string-downcase (str (cadr d)))))
+      (if (has defined mnm)
+        (xae-t15-synth-dflts-loop (cdr dflts) defined submap scope ctx acc)
+        (let* ((ps (xae-t15-subst-param-specs (nth 2 d) submap nil))
+               (after (cdr (cddr d)))
+               (has-ret (xae-return-arrow-p after))
+               (ret (if has-ret (xae-t15-subst-many (cadr after) submap) nil))
+               (body (if has-ret (cddr after) after))
+               (env0 (xae-t15-stamp-bind-params ps (map)))
+               (sbody (xae-t15-stamp-seq body env0 ret scope ctx nil))
+               (nd (cons (car d) (cons (cadr d) (cons ps (if has-ret (cons '-> (cons ret sbody)) sbody))))))
+          (xae-t15-synth-dflts-loop (cdr dflts) defined submap scope ctx (cons nd acc)))))))
+
+;; Substitutes type variables inside a `((x T) ...)` parameter list without renaming parameter identifiers.
+(def- xae-t15-subst-param-specs (ps submap acc)
+  (if (not (pairp ps))
+    (reverse acc)
+    (let ((p (car ps)))
+      (xae-t15-subst-param-specs (cdr ps) submap
+        (cons (if (and (pairp p) (pairp (cdr p)))
+                (list (car p) (xae-t15-subst-many (cadr p) submap))
+                p)
+              acc)))))
+
+;; Splits raw `(requires ...)` / `(ensures ...)` / `(decreases ...)` contract forms without stripping their heads.
+(def- xae-t15-split-raw-contracts (forms cacc)
+  (if (and (pairp forms) (pairp (cdr forms)) (pairp (car forms)) (symbolp (car (car forms)))
+           (let ((h (string-downcase (str (car (car forms))))))
+             (or (equal h "requires") (equal h "ensures") (equal h "decreases"))))
+    (xae-t15-split-raw-contracts (cdr forms) (cons (car forms) cacc))
+    (values (reverse cacc) forms)))
+
+;; Stamps calls inside each `def` member of an `impl` form.
+(def- xae-t15-stamp-impl-items (items ctx acc)
+  (if (not (pairp items))
+    (reverse acc)
+    (let ((it (car items)))
+      (xae-t15-stamp-impl-items (cdr items) ctx
+        (cons (if (and (pairp it) (xae-impl-def-head-p (car it))) (xae-t15-stamp-def it ctx) it) acc)))))
+
+;; Stamps calls inside a `def` body using its parameter types and declared return type as `" ?want"`,
+;; preserving all `(requires ...)` / `(ensures ...)` / `(decreases ...)` contract wrappers intact.
+(def- xae-t15-stamp-def (f ctx)
+  (let* ((hinfo (xae-parse-fn-hdr (cadr f)))
+         (tps (at hinfo 1))
+         (wcons (vec-get-or hinfo 6 nil))
+         (ps (nth 2 f))
+         (env0 (xae-t15-stamp-bind-params ps (map)))
+         (after (cdr (cddr f)))
+         (has-ret (xae-return-arrow-p after))
+         (want (if has-ret (cadr after) nil))
+         (after1 (if has-ret (cddr after) after))
+         (has-cap (and (pairp after1) (pairp (cdr after1)) (xae-trait-cap-form-p (car after1))))
+         (rem (if has-cap (cdr after1) after1)))
+    (if (pairp tps)
+      f
+      (bind (raw-ctrs body) (xae-t15-split-raw-contracts rem nil)
+        (let* ((nbody (xae-t15-stamp-seq body env0 want wcons ctx nil))
+               (tail (append raw-ctrs nbody))
+               (tail2 (if has-cap (cons (car after1) tail) tail))
+               (tail3 (if has-ret (cons (car after) (cons want tail2)) tail2)))
+          (cons (car f) (cons (cadr f) (cons ps tail3))))))))
+
+;; Binds parameter raw surface type expressions into `env` (mapping untyped params to nil so they still shadow globals).
+(def- xae-t15-stamp-bind-params (ps env)
+  (if (not (pairp ps))
+    env
+    (let ((p (car ps)))
+      (cond
+        ((xae-rest-marker-p p) (xae-t15-stamp-bind-params (cdr ps) env))
+        ((and (pairp p) (symbolp (car p)) (not (null (car p))) (pairp (cdr p)))
+         (xae-t15-stamp-bind-params (cdr ps) (put env (string-downcase (str (car p))) (cadr p))))
+        ((and (symbolp p) (not (null p)))
+         (xae-t15-stamp-bind-params (cdr ps) (put env (string-downcase (str p)) nil)))
+        (t (xae-t15-stamp-bind-params (cdr ps) env))))))
+
+;; Threads expected type `want` through a sequence of expressions.
+(def- xae-t15-stamp-seq (es env want scope ctx acc)
+  (cond
+    ((not (pairp es)) (reverse acc))
+    ((null (cdr es)) (reverse (cons (xae-t15-stamp-expr (car es) env want scope ctx) acc)))
+    (t (xae-t15-stamp-seq (cdr es) env want scope ctx
+         (cons (xae-t15-stamp-expr (car es) env nil scope ctx) acc)))))
+
+;; Lowercase normalized string key for comparing two surface type expressions.
+(def xae-t15-ty-norm-str (t0) -> str
+  (string-downcase (xae-format-sexp (xae-t15-canon-ty t0))))
+
+;; Canonical spelling of a type for comparison: every `(record ...)` / `(!record ...)` inside it lists its fields
+;; sorted by key (records are field-order insensitive, as in the compiler), keeping `&open` and its row variable last.
+(def- xae-t15-canon-ty (t0)
+  (cond
+    ((xae-t15-record-form-p t0)
+     (let ((r (xae-t15-parse-record t0)))
+       (cons (car t0)
+         (append (xae-t15-canon-fields (at r 1) nil)
+           (cond ((at r 0) nil) ((null (at r 2)) (list '&open)) (t (list '&open (sym (at r 2)))))))))
+    ((and (pairp t0) (xae-proper-list-p t0)) (xae-t15-canon-list t0 nil))
+    (t t0)))
+
+;; Canonicalizes each element of a proper list type form.
+(def- xae-t15-canon-list (xs acc)
+  (if (null xs) (reverse acc) (xae-t15-canon-list (cdr xs) (cons (xae-t15-canon-ty (car xs)) acc))))
+
+;; Rebuilds sorted parsed record fields `#(key opt-p ftype)` as `(:key [:opt] T)` forms with canonical field types.
+(def- xae-t15-canon-fields (fields acc)
+  (if (null fields)
+    (reverse acc)
+    (let* ((f (car fields))
+           (ft (xae-t15-canon-ty (at f 2)))
+           (form (if (at f 1) (list (sym (at f 0)) ':opt ft) (list (sym (at f 0)) ft))))
+      (xae-t15-canon-fields (cdr fields) (cons form acc)))))
+
+;; Finds the unique registered impl matching concrete type tuple `targets` for `tnm` (with 1-arg numeric widening).
+(def- xae-t15-select-impl (tnm targets ctx)
+  (let* ((entries (get-or (at ctx 2) tnm nil))
+         (hit (xae-t15-select-impl-loop entries targets)))
+    (if (or (not (null hit)) (not (pairp targets)) (not (null (cdr targets))) (not (symbolp (car targets))))
+      hit
+      (let ((s (string-downcase (str (car targets)))))
+        (cond
+          ((equal s "i64")
+           (let ((h1 (xae-t15-select-impl-loop entries '(int))))
+             (if (not (null h1)) h1 (xae-t15-select-impl-loop entries '(num)))))
+          ((or (equal s "int") (equal s "f64"))
+           (xae-t15-select-impl-loop entries '(num)))
+          (t nil))))))
+
+;; Searches scanned impl entries for an exact concrete or parameterized pattern match using each impl's exact `itpset`.
+(def- xae-t15-select-impl-loop (entries targets)
+  (if (not (pairp entries))
+    nil
+    (let* ((e (car entries))
+           (itargs (at e 1))
+           (itpset (at e 4)))
+      (if (xae-t15-impl-tuple-match-p itargs targets itpset)
+        e
+        (xae-t15-select-impl-loop (cdr entries) targets)))))
+
+;; True when impl target tuple `itargs` matches concrete tuple `targets` (only declared impl tyvars act as wildcards).
+(def- xae-t15-impl-tuple-match-p (itargs targets itpset) -> bool
+  (cond
+    ((and (null itargs) (null targets)) t)
+    ((or (null itargs) (null targets)) nil)
+    (t
+     (let ((p (car itargs))
+           (a (car targets)))
+       (cond
+         ((and (pairp p) (pairp a) (symbolp (car p)) (symbolp (car a))
+               (equal (string-downcase (str (car p))) (string-downcase (str (car a)))))
+          (xae-t15-impl-tuple-match-p (cdr itargs) (cdr targets) itpset))
+         ((and (symbolp p) (symbolp a) (equal (string-downcase (str p)) (string-downcase (str a))))
+          (xae-t15-impl-tuple-match-p (cdr itargs) (cdr targets) itpset))
+         ((and (symbolp p) (not (null p)) (has itpset (string-downcase (str p))))
+          (xae-t15-impl-tuple-match-p (cdr itargs) (cdr targets) itpset))
+         (t nil))))))
+
+;; Resolves still-unbound trait parameters from a unique matching in-scope constraint (Section 2.6 step 3).
+(def- xae-t15-scope-fill-binds (scope (tnm str) tps binds)
+  (let ((hits (xae-t15-scope-matches scope tnm tps binds nil)))
+    (if (and (pairp hits) (null (cdr hits)))
+      (xae-t15-bind-tuple tps (car hits) binds)
+      binds)))
+
+;; Collects all in-scope constraint tuples for `tnm` whose already-bound positions agree with `binds`.
+(def- xae-t15-scope-matches (scope (tnm str) tps binds acc)
+  (if (not (pairp scope))
+    acc
+    (let ((c (car scope)))
+      (if (and (eq (at c 0) 'trait) (equal (at c 1) tnm)
+               (xae-t15-tuple-agrees-p tps (at c 2) binds))
+        (xae-t15-scope-matches (cdr scope) tnm tps binds (cons (at c 2) acc))
+        (xae-t15-scope-matches (cdr scope) tnm tps binds acc)))))
+
+;; True when every already-bound parameter in `tps` matches the corresponding position of `cargs`.
+(def- xae-t15-tuple-agrees-p (tps cargs binds) -> bool
+  (cond
+    ((and (null tps) (null cargs)) t)
+    ((or (null tps) (null cargs)) nil)
+    ((and (has binds (car tps))
+          (not (equal (xae-t15-ty-norm-str (get binds (car tps))) (xae-t15-ty-norm-str (car cargs)))))
+     nil)
+    (t (xae-t15-tuple-agrees-p (cdr tps) (cdr cargs) binds))))
+
+;; Copies all positions of `cargs` into `binds` for each parameter in `tps`.
+(def- xae-t15-bind-tuple (tps cargs binds)
+  (if (or (not (pairp tps)) (not (pairp cargs)))
+    binds
+    (xae-t15-bind-tuple (cdr tps) (cdr cargs) (put binds (car tps) (car cargs)))))
+
+;; Collects bound types for each trait parameter in `tps`, reporting the Section 2.9 determinacy error if any is unbound.
+(def- xae-t15-extract-bound-tuple (tps binds (tnm str) (m str) acc)
+  (if (not (pairp tps))
+    (reverse acc)
+    (let ((tp (car tps)))
+      (if (not (has binds tp))
+        (xae-raise (cat "Type error: cannot determine type parameter " tp " of trait " tnm
+                        " at call to " m "; annotate the expected result type"))
+        (xae-t15-extract-bound-tuple (cdr tps) binds tnm m (cons (get binds tp) acc))))))
+
+;; Resolves a multi-parameter trait call using argument types, expected type `want`, and in-scope constraints,
+;; stamping the selected impl helper.
+(def- xae-t15-stamp-trait-call ((h str) args env want scope ctx)
+  (let* ((smap (at ctx 0))
+         (msig (get (at ctx 3) h))
+         (tnm (at msig 0))
+         (trec (get (at ctx 1) tnm))
+         (tps (at trec 1))
+         (tpset (xae-tparam-set tps (map)))
+         (ptys (at msig 2))
+         (rty (at msig 3))
+         (sargs (xae-t15-stamp-call-args args nil env scope ctx nil))
+         (atys (xae-t15-infer-arg-tys sargs env ctx nil)))
+    (bind (ok1 b1) (xae-t15-match-ty-list ptys atys tpset smap (map))
+      (if (not ok1)
+        (xae-raise (cat "Type error: argument mismatch in call to trait method " h))
+        (bind (ok2 b2) (if (and (not (null want)) (not (null rty)))
+                         (xae-t15-match-ty rty want tpset smap b1)
+                         (values t b1))
+          (if (not ok2)
+            (xae-raise (cat "Type error: expected result type " (xae-format-sexp want)
+                            " does not match trait method " h))
+            (let* ((b3 (xae-t15-scope-fill-binds scope tnm tps b2))
+                   (targets (xae-t15-extract-bound-tuple tps b3 tnm h nil))
+                   (hit (xae-t15-select-impl tnm targets ctx)))
+              (if (null hit)
+                (xae-raise (cat "Type error: types " (xae-format-sexp targets) " do not implement trait " tnm))
+                (cons (xae-impl-fn-sym tnm (at hit 0) h) sargs)))))))))
+
+;; Infers surface types for a list of stamped call argument expressions.
+(def xae-t15-infer-arg-tys (args env ctx acc)
+  (if (not (pairp args))
+    (reverse acc)
+    (xae-t15-infer-arg-tys (cdr args) env ctx (cons (xae-t15-infer-raw-ty (car args) env ctx) acc))))
+
+;; Stamps call arguments, threading declared callee parameter types as expected types.
+(def- xae-t15-stamp-call-args (args ptys env scope ctx acc)
+  (if (not (pairp args))
+    (reverse acc)
+    (let ((w (if (pairp ptys) (car ptys) nil)))
+      (xae-t15-stamp-call-args (cdr args) (if (pairp ptys) (cdr ptys) nil) env scope ctx
+        (cons (xae-t15-stamp-expr (car args) env w scope ctx) acc)))))
+
+;; Extracts element expected type from `(? T)` or `(list T)` or `(vec T)`.
+(def- xae-t15-unwrap-opt-want (want)
+  (if (and (pairp want) (symbolp (car want)) (equal (string-downcase (str (car want))) "?") (pairp (cdr want)))
+    (cadr want)
+    want))
+
+;; Stamps `cond` clauses, threading expected type `want` into each clause's tail expression.
+(def- xae-t15-stamp-cond-cls (cls env want scope ctx acc)
+  (if (not (pairp cls))
+    (reverse acc)
+    (let ((cl (car cls)))
+      (xae-t15-stamp-cond-cls (cdr cls) env want scope ctx
+        (cons (if (and (pairp cl) (pairp (cdr cl)))
+                (cons (xae-t15-stamp-expr (car cl) env nil scope ctx)
+                      (xae-t15-stamp-seq (cdr cl) env want scope ctx nil))
+                cl)
+              acc)))))
+
+;; Stamps `case` arms, threading expected type `want` into each arm's body while leaving key heads untouched.
+(def- xae-t15-stamp-case-cls (cls env want scope ctx acc)
+  (if (not (pairp cls))
+    (reverse acc)
+    (let ((cl (car cls)))
+      (xae-t15-stamp-case-cls (cdr cls) env want scope ctx
+        (cons (if (and (pairp cl) (pairp (cdr cl)))
+                (cons (car cl) (xae-t15-stamp-seq (cdr cl) env want scope ctx nil))
+                cl)
+              acc)))))
+
+;; Stamps `match`/`recv-match` arms, shadowing pattern variables and threading `want` into each arm body.
+(def- xae-t15-stamp-match-cls (cls env want scope ctx acc)
+  (if (not (pairp cls))
+    (reverse acc)
+    (let ((cl (car cls)))
+      (xae-t15-stamp-match-cls (cdr cls) env want scope ctx
+        (cons (if (and (pairp cl) (pairp (cdr cl)))
+                (let ((env2 (xae-t15-shadow-pat-vars (car cl) env)))
+                  (cons (car cl) (xae-t15-stamp-seq (cdr cl) env2 want scope ctx nil)))
+                cl)
+              acc)))))
+
+;; Shadows pattern-bound variable names in `env` as untyped so outer types or globals do not leak inside match arms.
+(def- xae-t15-shadow-pat-vars (pat env)
+  (cond
+    ((and (symbolp pat) (not (null pat))) (put env (string-downcase (str pat)) nil))
+    ((pairp pat) (xae-t15-shadow-pat-vars (cdr pat) (xae-t15-shadow-pat-vars (car pat) env)))
+    (t env)))
+
+;; Extracts `(values T1 ...)` expected producer type and extended `env` from `bind`/`mv-let` binders.
+(def- xae-t15-stamp-bind-vars (vs env tacc)
+  (if (not (pairp vs))
+    (values (cons 'values (reverse tacc)) env)
+    (let ((v (car vs)))
+      (if (and (pairp v) (symbolp (car v)) (pairp (cdr v)))
+        (xae-t15-stamp-bind-vars (cdr vs) (put env (string-downcase (str (car v))) (cadr v)) (cons (cadr v) tacc))
+        (let ((vn (if (and (symbolp v) (not (null v))) (string-downcase (str v)) "")))
+          (xae-t15-stamp-bind-vars (cdr vs) (if (equal vn "") env (put env vn nil)) (cons 'any tacc)))))))
+
+;; Evaluates a projection `(Assoc T1 ... Tn)` at concrete argument tuple `cargs`, returning the bound type or nil.
+(def xae-t15-eval-assoc-proj ((anm str) cargs ctx)
+  (let* ((smap (at ctx 0))
+         (arec (xae-t15-lookup-assoc anm smap)))
+    (if (null arec)
+      nil
+      (let* ((tnm (at arec 0))
+             (hit (xae-t15-select-impl tnm cargs ctx)))
+        (if (null hit)
+          nil
+          (let* ((abinds (at hit 3))
+                 (raw-b (if (has abinds anm) (get abinds anm) (get abinds (xae-base-name anm))))
+                 (itpset (at hit 4)))
+            (cond
+              ((null raw-b) nil)
+              ((fx= (len itpset) 0) raw-b)
+              (t
+               (bind (_ok sub) (xae-t15-match-ty-list (at hit 1) cargs itpset smap (map))
+                 (xae-t15-subst-many raw-b sub))))))))))
+
+;; Checks all `:where` equality constraints `(= (Assoc ...) T)` and trait constraints for a concrete generic call.
+(def- xae-t15-chk-where-call (wcons binds (fnm str) ctx) -> bool
+  (if (not (pairp wcons))
+    t
+    (let ((c (car wcons)))
+      (if (eq (at c 0) 'eq)
+        (let* ((anm (at c 1))
+               (cargs (xae-t15-subst-proj-list (at c 2) binds ctx 0 nil))
+               (want-ty (xae-t15-subst-and-proj (at c 3) binds ctx 0))
+               (got-ty (xae-t15-eval-assoc-proj anm cargs ctx)))
+          (if (and (not (null got-ty))
+                   (not (equal (xae-t15-ty-norm-str got-ty) (xae-t15-ty-norm-str want-ty))))
+            (xae-raise (cat "Type error: (" anm " " (xae-format-sexp (car cargs)) ") is "
+                            (xae-format-sexp got-ty) ", but " fnm " requires " (xae-format-sexp want-ty)))
+            (xae-t15-chk-where-call (cdr wcons) binds fnm ctx)))
+        (let* ((tnm (at c 1))
+               (cargs (xae-t15-subst-proj-list (xae-t18b-strip-eff-args (at c 2)) binds ctx 0 nil))
+               (hit (xae-t15-select-impl tnm cargs ctx)))
+          (if (null hit)
+            (xae-raise (cat "Type error: types " (xae-format-sexp cargs) " do not implement trait " tnm))
+            (xae-t15-chk-where-call (cdr wcons) binds fnm ctx)))))))
+
+;; Checks shorthand `(tp Trait ...)` constraints against concrete bindings in `binds`.
+(def- xae-t15-chk-cns-call (cns binds ctx) -> bool
+  (if (not (pairp cns))
+    t
+    (let* ((tp (car (car cns)))
+           (trs (cdr (car cns)))
+           (ty (get binds tp)))
+      (progn
+        (if (not (null ty)) (xae-t15-chk-cns-traits trs ty ctx) t)
+        (xae-t15-chk-cns-call (cdr cns) binds ctx)))))
+
+;; Checks each single-parameter trait in `trs` has an impl for `ty`.
+(def- xae-t15-chk-cns-traits (trs ty ctx) -> bool
+  (cond
+    ((not (pairp trs)) t)
+    ((null (xae-t15-select-impl (car trs) (list ty) ctx))
+     (xae-raise (cat "Type error: type " (xae-format-sexp ty) " does not implement trait " (car trs))))
+    (t (xae-t15-chk-cns-traits (cdr trs) ty ctx))))
+
+;; True when `tp` appears in `cns` or in any constraint of `wcons`.
+(def- xae-t15-tp-constrained-p ((tp str) cns wcons) -> bool
+  (or (not (null (xae-tcon-traits-of cns tp))) (xae-t15-wcons-mentions-tp-p wcons tp)))
+
+;; Checks whether any constraint in `wcons` mentions lowercase symbol `tp`.
+(def- xae-t15-wcons-mentions-tp-p (wcons (tp str)) -> bool
+  (cond
+    ((not (pairp wcons)) nil)
+    ((let ((c (car wcons)))
+       (if (eq (at c 0) 'eq)
+         (or (xae-t15-sexp-has-sym-p (at c 2) tp) (xae-t15-sexp-has-sym-p (at c 3) tp))
+         (xae-t15-sexp-has-sym-p (at c 2) tp)))
+     t)
+    (t (xae-t15-wcons-mentions-tp-p (cdr wcons) tp))))
+
+;; True when `x` contains a symbol matching lowercase `tp`.
+(def- xae-t15-sexp-has-sym-p (x (tp str)) -> bool
+  (cond
+    ((and (symbolp x) (not (null x))) (equal (string-downcase (str x)) tp))
+    ((pairp x) (or (xae-t15-sexp-has-sym-p (car x) tp) (xae-t15-sexp-has-sym-p (cdr x) tp)))
+    (t nil)))
+
+;; Returns the first constrained type parameter in `tps` that `binds` leaves unbound, or nil.
+(def- xae-t15-first-unbound-ctps (tps cns wcons binds)
+  (cond
+    ((not (pairp tps)) nil)
+    ((and (xae-t15-tp-constrained-p (car tps) cns wcons) (not (has binds (car tps)))) (car tps))
+    (t (xae-t15-first-unbound-ctps (cdr tps) cns wcons binds))))
+
+;; True when `wcons` carries any equality constraint or non-unary trait constraint (allowing full expected-type fixing).
+(def- xae-t15-wcons-has-multi-or-eq-p (wcons tpset) -> bool
+  (cond
+    ((not (pairp wcons)) nil)
+    ((let ((c (car wcons)))
+       (or (eq (at c 0) 'eq)
+           (not (and (pairp (at c 2)) (null (cdr (at c 2))) (symbolp (car (at c 2)))
+                     (not (null (car (at c 2)))) (has tpset (string-downcase (str (car (at c 2)))))))))
+     t)
+    (t (xae-t15-wcons-has-multi-or-eq-p (cdr wcons) tpset))))
+
+;; Builds the set of return-only type parameters in `tps` (not mentioned in `ptys` outside projections).
+(def- xae-t15-ret-only-tpset (tps ptys smap acc)
+  (if (not (pairp tps))
+    acc
+    (xae-t15-ret-only-tpset (cdr tps) ptys smap
+      (if (xae-t15-list-mentions-tp-p ptys (car tps) smap) acc (put acc (car tps) t)))))
+
+;; True when parameter list `ps` includes `&rest`.
+(def- xae-t15-has-rest-p (ps) -> bool
+  (cond
+    ((not (pairp ps)) nil)
+    ((xae-rest-marker-p (car ps)) t)
+    (t (xae-t15-has-rest-p (cdr ps)))))
+
+;; Substitutes and projects parameter specs `((x T) ...)` using `b2`, optionally renaming to fresh `__xat_p<i>` binders.
+(def- xae-t15-guard-param-specs (ps b2 tpset ctx (fresh bool) (idx i64) acc nacc)
+  (if (not (pairp ps))
+    (values (reverse acc) (reverse nacc))
+    (let* ((p (car ps))
+           (nm
+             (cond
+               (fresh (sym (cat "__xae_g" (str idx))))
+               ((pairp p) (car p))
+               (t p)))
+           (raw-t (if (and (pairp p) (pairp (cdr p))) (cadr p) nil))
+           (sub-t (if (null raw-t) nil (xae-t15-subst-and-proj raw-t b2 ctx 0)))
+           (smap (at ctx 0))
+           (ok-t (and (not (null sub-t)) (not (xae-t15-has-open-ty-p sub-t tpset smap))))
+           (spec (if ok-t (list nm (xae-t15-strip-bang-ty sub-t)) nm)))
+      (xae-t15-guard-param-specs (cdr ps) b2 tpset ctx fresh (fx+ idx 1) (cons spec acc) (cons nm nacc)))))
+
+;; Builds a typed `(funcall (lambda <gsps> [-> <gret>] <body...>) <sargs...>)` enforcing specialized runtime guards.
+(def- xae-t15-make-guard-call (gsps has-ret ret-sub body-forms sargs tpset smap)
+  (let* ((ok-r (and has-ret (not (null ret-sub)) (not (xae-t15-has-open-ty-p ret-sub tpset smap))))
+         (lam-tail (if ok-r (cons '-> (cons (xae-t15-strip-bang-ty ret-sub) body-forms)) body-forms)))
+    (cons 'funcall (cons (cons 'lambda (cons gsps lam-tail)) sargs))))
+
+;; Resolves and specializes a call to a constrained generic, rejecting undetermined type arguments, checking `:where`
+;; constraints, stamping multi-param calls, and enforcing specialized record/projection runtime guards.
+(def- xae-t15-stamp-where-call ((h str) sig args env want scope ctx)
+  (let* ((smap (at ctx 0))
+         (tps (at sig 1))
+         (tpset (xae-tparam-set tps (map)))
+         (ptys (at sig 2))
+         (rty (at sig 3))
+         (wcons (at sig 4))
+         (def-f (at sig 5))
+         (cns (at sig 6))
+         (want-ar (xae-proper-list-len-loop ptys 0))
+         (got-ar (xae-proper-list-len-loop args 0)))
+    (if (not (fx= want-ar got-ar))
+      (xae-raise (cat "Type error: constrained generic " h " expects " (str want-ar) " arguments"))
+      (let* ((sargs (xae-t15-stamp-call-args args nil env scope ctx nil))
+             (atys (xae-t15-infer-arg-tys sargs env ctx nil)))
+        (bind (ok1 b1) (xae-t15-match-ty-list ptys atys tpset smap (map))
+          (if (not ok1)
+            (xae-raise (cat "Type error: argument mismatch in call to constrained generic " h))
+            (let ((wset (if (xae-t15-wcons-has-multi-or-eq-p wcons tpset)
+                          tpset
+                          (xae-t15-ret-only-tpset tps ptys smap (map)))))
+              (bind (_ok2 b2) (if (and (not (null want)) (not (null rty)) (fx> (len wset) 0))
+                                (xae-t15-match-ty rty want wset smap b1)
+                                (values t b1))
+                (let ((miss (xae-t15-first-unbound-ctps tps cns wcons b2)))
+                  (if (not (null miss))
+                    (xae-raise (cat "Type error: cannot infer type argument " miss " of constrained generic " h))
+                    (let* ((_wc (xae-t15-chk-where-call wcons b2 h ctx))
+                           (_cc (xae-t15-chk-cns-call cns b2 ctx))
+                           (ps (nth 2 def-f))
+                           (after (cdr (cddr def-f)))
+                           (has-ret (xae-return-arrow-p after))
+                           (raw-ret (if has-ret (cadr after) nil))
+                           (ret-sub (if has-ret (xae-t15-subst-and-proj raw-ret b2 ctx 0) nil))
+                           (after1 (if has-ret (cddr after) after))
+                           (has-cap (and (pairp after1) (pairp (cdr after1)) (xae-trait-cap-form-p (car after1))))
+                           (rem (if has-cap (cdr after1) after1))
+                           (need-g (and (not (xae-t15-has-rest-p ps))
+                                        (or (xae-t15-list-needs-guard-p ptys tpset smap)
+                                            (and has-ret (xae-t15-needs-guard-ty-p raw-ret tpset smap))))))
+                      (bind (raw-ctrs body) (xae-t15-split-raw-contracts rem nil)
+                        (cond
+                          ((and (xae-t15-body-has-mp-call-p body ctx) (not (xae-t15-body-calls-fn-p body h)))
+                           (bind (sps _pns) (xae-t15-guard-param-specs ps b2 tpset ctx nil 0 nil nil)
+                             (let* ((benv (xae-t15-stamp-bind-params sps (map)))
+                                    (cscope (xae-t15-subst-wcons-scope wcons b2 nil))
+                                    (sbody (xae-t15-stamp-seq body benv ret-sub cscope ctx nil)))
+                               (if (and need-g (null raw-ctrs))
+                                 (xae-t15-make-guard-call sps has-ret ret-sub sbody sargs tpset smap)
+                                 (cons 'let (cons (xae-t15-zip-let-bnds ps sargs nil) sbody))))))
+                          (need-g
+                           (bind (gsps gpns) (xae-t15-guard-param-specs ps b2 tpset ctx t 0 nil nil)
+                             (xae-t15-make-guard-call gsps has-ret ret-sub (list (cons (sym h) gpns)) sargs tpset smap)))
+                          (t (cons (sym h) sargs)))))))))))))))
+
+;; True when every type parameter in `tps` has a concrete binding in `binds`.
+(def xae-t15-all-tps-bound-p (tps binds) -> bool
+  (cond
+    ((not (pairp tps)) t)
+    ((has binds (car tps)) (xae-t15-all-tps-bound-p (cdr tps) binds))
+    (t nil)))
+
+;; Substitutes concrete bindings into `:where` trait constraints for in-body scope resolution.
+(def- xae-t15-subst-wcons-scope (wcons binds acc)
+  (if (not (pairp wcons))
+    (reverse acc)
+    (let ((c (car wcons)))
+      (xae-t15-subst-wcons-scope (cdr wcons) binds
+        (if (eq (at c 0) 'trait)
+          (cons (vec 'trait (at c 1) (xae-t15-subst-many-list (at c 2) binds nil)) acc)
+          acc)))))
+
+;; True when `expr` mentions any multi-parameter trait method in `ctx`.
+(def- xae-t15-body-has-mp-call-p (expr ctx) -> bool
+  (cond
+    ((and (pairp expr) (symbolp (car expr)) (not (null (car expr))))
+     (let ((h (string-downcase (str (car expr)))))
+       (or (and (has (at ctx 3) h)
+                (let ((tr (get (at ctx 1) (at (get (at ctx 3) h) 0))))
+                  (and (not (null tr)) (pairp (cdr (at tr 1))))))
+           (xae-t15-body-has-mp-call-p (cdr expr) ctx))))
+    ((pairp expr) (or (xae-t15-body-has-mp-call-p (car expr) ctx) (xae-t15-body-has-mp-call-p (cdr expr) ctx)))
+    (t nil)))
+
+;; True when `expr` calls `fnm` recursively.
+(def- xae-t15-body-calls-fn-p (expr (fnm str)) -> bool
+  (cond
+    ((and (symbolp expr) (not (null expr))) (equal (string-downcase (str expr)) fnm))
+    ((pairp expr) (or (xae-t15-body-calls-fn-p (car expr) fnm) (xae-t15-body-calls-fn-p (cdr expr) fnm)))
+    (t nil)))
+
+;; Pairs parameter binder names from `ps` with evaluated argument expressions `sargs` into `let` bindings.
+(def- xae-t15-zip-let-bnds (ps sargs acc)
+  (if (or (not (pairp ps)) (not (pairp sargs)))
+    (reverse acc)
+    (let* ((p (car ps))
+           (nm (if (pairp p) (car p) p)))
+      (xae-t15-zip-let-bnds (cdr ps) (cdr sargs) (cons (list nm (car sargs)) acc)))))
+
+;; Stamps expressions, threading `" ?want"` through `let`/`let*`, `bind`/`mv-let`, `if`, `cond`, `case`, `match`, `when`, `progn`, `cons`, `list`, `vec`, `values`, and calls.
+(def- xae-t15-stamp-expr (e env want scope ctx)
+  (if (not (and (pairp e) (xae-proper-list-p e) (symbolp (car e)) (not (null (car e)))))
+    e
+    (let* ((h (string-downcase (str (car e))))
+           (args (cdr e))
+           (w (xae-t15-unwrap-opt-want want)))
+      (cond
+        ((or (equal h "quote") (equal h "quasiquote") (equal h "__xa_vec_lit")) e)
+        ((and (equal h "pack-dyn") (pairp args) (pairp (cdr args)))
+         (list (car e) (car args) (xae-t15-stamp-expr (cadr args) env nil scope ctx)))
+        ((or (equal h "let") (equal h "let*") (equal h "par-let"))
+         (if (pairp args)
+           (bind (nb env2) (xae-t15-stamp-let-bnds (car args) env env (equal h "let*") scope ctx nil)
+             (cons (car e) (cons nb (xae-t15-stamp-seq (cdr args) env2 want scope ctx nil))))
+           e))
+        ((or (equal h "bind") (equal h "mv-let"))
+         (if (and (pairp args) (pairp (cdr args)))
+           (bind (pwant env2) (xae-t15-stamp-bind-vars (car args) env nil)
+             (cons (car e) (cons (car args)
+                                 (cons (xae-t15-stamp-expr (cadr args) env pwant scope ctx)
+                                       (xae-t15-stamp-seq (cddr args) env2 want scope ctx nil)))))
+           e))
+        ((equal h "if")
+         (if (fx>= (xae-proper-list-len-loop args 0) 2)
+           (let ((c2 (xae-t15-stamp-expr (car args) env nil scope ctx))
+                 (t2 (xae-t15-stamp-expr (cadr args) env want scope ctx)))
+             (if (pairp (cddr args))
+               (list (car e) c2 t2 (xae-t15-stamp-expr (nth 2 args) env want scope ctx))
+               (list (car e) c2 t2)))
+           e))
+        ((equal h "cond") (cons (car e) (xae-t15-stamp-cond-cls args env want scope ctx nil)))
+        ((equal h "case")
+         (if (pairp args)
+           (cons (car e) (cons (xae-t15-stamp-expr (car args) env nil scope ctx)
+                               (xae-t15-stamp-case-cls (cdr args) env want scope ctx nil)))
+           e))
+        ((equal h "match")
+         (if (pairp args)
+           (cons (car e) (cons (xae-t15-stamp-expr (car args) env nil scope ctx)
+                               (xae-t15-stamp-match-cls (cdr args) env want scope ctx nil)))
+           e))
+        ((equal h "recv-match") (cons (car e) (xae-t15-stamp-match-cls args env want scope ctx nil)))
+        ((or (equal h "when") (equal h "unless"))
+         (if (pairp args)
+           (cons (car e) (cons (xae-t15-stamp-expr (car args) env nil scope ctx)
+                               (xae-t15-stamp-seq (cdr args) env want scope ctx nil)))
+           e))
+        ((equal h "progn") (cons (car e) (xae-t15-stamp-seq args env want scope ctx nil)))
+        ((and (equal h "cons") (fx= (xae-proper-list-len-loop args 0) 2) (pairp w) (symbolp (car w)))
+         (let ((wh (string-downcase (str (car w)))))
+           (cond
+             ((and (equal wh "pair") (fx= (xae-proper-list-len-loop (cdr w) 0) 2))
+              (list (car e) (xae-t15-stamp-expr (car args) env (cadr w) scope ctx)
+                    (xae-t15-stamp-expr (cadr args) env (nth 2 w) scope ctx)))
+             ((and (equal wh "list") (pairp (cdr w)))
+              (list (car e) (xae-t15-stamp-expr (car args) env (cadr w) scope ctx)
+                    (xae-t15-stamp-expr (cadr args) env w scope ctx)))
+             (t (cons (car e) (xae-t15-stamp-call-args args nil env scope ctx nil))))))
+        ((and (or (equal h "list") (equal h "vec")) (pairp w) (symbolp (car w))
+              (or (equal (string-downcase (str (car w))) "list") (equal (string-downcase (str (car w))) "vec"))
+              (pairp (cdr w)))
+         (cons (car e) (xae-t15-stamp-all-want args (cadr w) env scope ctx nil)))
+        ((and (equal h "values") (pairp w) (symbolp (car w)) (equal (string-downcase (str (car w))) "values"))
+         (cons (car e) (xae-t15-stamp-call-args args (cdr w) env scope ctx nil)))
+        ((and (equal h "lambda") (pairp args))
+         (let* ((ps (car args))
+                (after (cdr args))
+                (has-ret (xae-return-arrow-p after))
+                (lwant (if has-ret (cadr after) nil))
+                (body (if has-ret (cddr after) after))
+                (env2 (xae-t15-stamp-bind-params ps env))
+                (nbody (xae-t15-stamp-seq body env2 lwant scope ctx nil)))
+           (cons (car e) (cons ps (if has-ret (cons (car after) (cons lwant nbody)) nbody)))))
+        ((and (not (has env h)) (has (at ctx 3) h)
+              (let ((tr (get (at ctx 1) (at (get (at ctx 3) h) 0))))
+                (and (not (null tr)) (pairp (cdr (at tr 1))))))
+         (xae-t15-stamp-trait-call h args env w scope ctx))
+        (t
+         (let ((sig (if (has env h) nil (get (at ctx 4) h))))
+           (cond
+             ((and (not (null sig)) (or (pairp (at sig 4)) (pairp (at sig 6))))
+              (xae-t15-stamp-where-call h sig args env w scope ctx))
+             (t
+              (let ((ptys (if (and (not (null sig)) (null (at sig 1))) (at sig 2) nil)))
+                (cons (car e) (xae-t15-stamp-call-args args ptys env scope ctx nil)))))))))))
+
+;; Stamps all items in a list with one shared expected element type `ewant`.
+(def- xae-t15-stamp-all-want (args ewant env scope ctx acc)
+  (if (not (pairp args))
+    (reverse acc)
+    (xae-t15-stamp-all-want (cdr args) ewant env scope ctx
+      (cons (xae-t15-stamp-expr (car args) env ewant scope ctx) acc))))
+
+;; Stamps `let`/`let*` bindings, threading annotated binder types as expected types into their initializers.
+(def- xae-t15-stamp-let-bnds (bnds outer cur (is-star bool) scope ctx acc)
+  (if (not (pairp bnds))
+    (values (reverse acc) cur)
+    (let ((b (car bnds))
+          (rhs-env (if is-star cur outer)))
+      (if (not (and (pairp b) (pairp (cdr b))))
+        (xae-t15-stamp-let-bnds (cdr bnds) outer cur is-star scope ctx (cons b acc))
+        (let* ((lhs (car b))
+               (rhs (cadr b)))
+          (if (and (pairp lhs) (symbolp (car lhs)) (pairp (cdr lhs)))
+            (let* ((vn (string-downcase (str (car lhs))))
+                   (bty (cadr lhs))
+                   (nrhs (xae-t15-stamp-expr rhs rhs-env bty scope ctx)))
+              (xae-t15-stamp-let-bnds (cdr bnds) outer (put cur vn bty) is-star scope ctx (cons (list lhs nrhs) acc)))
+            (let* ((vn (if (and (symbolp lhs) (not (null lhs))) (string-downcase (str lhs)) ""))
+                   (nrhs (xae-t15-stamp-expr rhs rhs-env nil scope ctx))
+                   (ity (if (equal vn "") nil (xae-t15-infer-raw-ty nrhs rhs-env ctx))))
+              (xae-t15-stamp-let-bnds (cdr bnds) outer
+                (if (equal vn "") cur (put cur vn ity))
+                is-star scope ctx (cons (list lhs nrhs) acc)))))))))

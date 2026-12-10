@@ -1,0 +1,77 @@
+;; regress: modes=o1,o2,gc64k
+;; Arena-exit root scrubs must survive the backend peepholes. A value born inside `with-arena` and dead at its exit
+;; can sit in a callee-saved GC root register (x86-64 rbx/r14/r15, AArch64 x19..x22). The register allocator scrubs it
+;; to nil before `rt_arena_exit`, because the next callee saves that register into a GC-scanned frame slot after the
+;; exit has reset the region. Both backend liveness passes treated a call as not reading the root registers and deleted
+;; the scrub as a dead def, so a later minor GC copied a freed arena object (SIGBUS/SIGSEGV under --gc-size 65536).
+;; This case re-executes itself with --gc-size 65536, so every mode that runs it (a64 included) checks the same work
+;; with a 64 KiB nursery, at many heap offsets.
+
+;; Builds the f64 list (n .. 1) onto acc.
+(def fl (i n acc) (if (>= i n) acc (fl (+ i 1) n (cons (f64 (+ i 1)) acc))))
+
+;; Builds an n-element f64 vector holding 1.0 .. n.
+(def fv (n) (f64-vec-from-list (fl 0 n nil)))
+
+;; Builds the fixnum list (base .. base+n-1).
+(def mk (n base acc) (if (<= n 0) acc (mk (- n 1) base (cons (+ base (- n 1)) acc))))
+
+;; Sums a list of fixnums.
+(def sm (xs acc) (if (null xs) acc (sm (cdr xs) (+ acc (car xs)))))
+
+;; Allocates short-lived vectors so the nursery turns over (each minor GC scans every saved root) after a region.
+(def churn (i n acc) (if (>= i n) acc (churn (+ i 1) n (cons (fv (+ 1 (fxmod i 37))) nil))))
+
+;; Two arena-born vectors: the first stays in a root register across the second call and is dead at the exit.
+(def shape-add (k)
+  (let* ((_p (mk k 0 nil))
+         (r (with-arena (cons 1 (f64-vec-add (fv 100) (fv 100)))))
+         (_c (churn 0 300 nil)))
+    (+ (car r) (f64->int (f64-vec-sum (cdr r))))))
+
+;; Five arena-born vectors live across calls (root registers and GC slots), all dead at the exit.
+(def shape-five (k)
+  (let* ((_p (mk k 0 nil))
+         (r (with-arena
+              (let* ((a (fv 50))
+                     (b (fv 50))
+                     (c (fv 50))
+                     (d (fv 50))
+                     (e (fv 50)))
+                (cons 2 (f64-vec-add (f64-vec-add a b) (f64-vec-add c (f64-vec-add d e)))))))
+         (_c (churn 0 300 nil)))
+    (+ (car r) (f64->int (f64-vec-sum (cdr r))))))
+
+;; A dead arena-born list in a root register next to an escaping list (not specific to f64 vectors).
+(def shape-list (k)
+  (let* ((_p (mk k 0 nil))
+         (r (with-arena
+              (let* ((a (mk 40 1 nil))
+                     (b (mk 30 100 nil)))
+                (vec (len a) (cons (car a) b)))))
+         (_c (churn 0 300 nil)))
+    (+ (vec-ref r 0) (sm (vec-ref r 1) 0))))
+
+;; Runs every shape at heap offsets k .. n-1 and folds the results into one checksum.
+(def sweep (k n acc)
+  (if (>= k n)
+    acc
+    (sweep (+ k 1) n (+ acc (shape-add k) (shape-five k) (shape-list k)))))
+
+;; GC64K entry point of the re-execution (one count for every architecture, so the expected line is arch-independent).
+(def stress () (sweep 0 48 0))
+
+;; Re-executes this binary as `bin extra --call fn` (through qemu-aarch64 when it is an AArch64 ELF on an
+;; x86-64 host); returns (rc stdout-first-line).
+(def- run-self-args (extra fn) (!exec !io)
+  (let* ((bin (car (sys-argv)))
+         (cmd "bin=\"$1\"; extra=\"$2\"; fn=\"$3\"; if [ \"$(od -An -tx1 -j18 -N2 \"$bin\" | tr -d ' \\n')\" = b700 ] && [ \"$(uname -m)\" != aarch64 ]; then q=$(command -v qemu-aarch64 || command -v qemu-aarch64-static || true); [ -n \"$q\" ] && exec \"$q\" \"$bin\" $extra --call \"$fn\"; fi; exec \"$bin\" $extra --call \"$fn\"")
+         (r (sys-exec (list "/bin/sh" "-c" cmd "sh" bin extra fn) ""))
+         (out (nth 1 r))
+         (nl (string-find out "\n" 0)))
+    (list (car r) (if (< nl 0) out (sub out 0 nl)))))
+
+;; Prints (re-exec-rc re-exec-checksum in-process-checksum).
+(def main () (!exec !io)
+  (let ((r (run-self-args "--gc-size 65536" "stress")))
+    (list (car r) (cadr r) (sweep 0 4 0))))

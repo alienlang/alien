@@ -1,0 +1,685 @@
+import GameExtracted
+
+/-
+  Formal safety and correctness proofs directly over shipped AlienGames leaf modules
+  mechanically extracted by `alien-lean` from:
+    - `lib/game/core_step.aln`
+    - `lib/game/agin_frame.aln`
+    - `lib/game/agdl_frame.aln`
+    - `lib/game/agst_frame.aln`
+    - `lib/game/agmp_guard.aln`
+  (design `docs/ALIEN-GAMES-DESIGN.md` Section 8, obligations G-P1 through G-P4).
+
+  Init-only, complete proofs, zero custom declarations; every public theorem is audited via #print axioms.
+-/
+
+set_option maxRecDepth 4096
+set_option linter.unusedSimpArgs false
+set_option linter.unusedSectionVars false
+
+namespace GameProofs
+
+open AlienPrelude
+open GameExtracted
+
+-- ===========================================================================
+-- Private 61-bit fixnum wrap/arithmetic lemmas
+-- ===========================================================================
+
+private theorem wrap_id (n : Int) (h1 : -1152921504606846976 ≤ n) (h2 : n < 1152921504606846976) :
+    aFxWrap n = n := by
+  unfold aFxWrap
+  simp only [aFxModVal, aFxHalf]
+  have e : Int.emod n 2305843009213693952 = n % 2305843009213693952 := rfl
+  rw [e]
+  split <;> omega
+
+private theorem add_id (a b : Int) (ha : -1152921504606846976 ≤ a) (ha2 : a < 1152921504606846976)
+    (hb : -1152921504606846976 ≤ b) (hb2 : b < 1152921504606846976)
+    (hp1 : -1152921504606846976 ≤ a + b) (hp2 : a + b < 1152921504606846976) :
+    aFxAddInt a b = a + b := by
+  unfold aFxAddInt
+  rw [wrap_id a ha ha2, wrap_id b hb hb2, wrap_id (a + b) hp1 hp2]
+
+private theorem sub_id (a b : Int) (ha : -1152921504606846976 ≤ a) (ha2 : a < 1152921504606846976)
+    (hb : -1152921504606846976 ≤ b) (hb2 : b < 1152921504606846976)
+    (hp1 : -1152921504606846976 ≤ a - b) (hp2 : a - b < 1152921504606846976) :
+    aFxSubInt a b = a - b := by
+  unfold aFxSubInt
+  rw [wrap_id a ha ha2, wrap_id b hb hb2, wrap_id (a - b) hp1 hp2]
+
+private theorem mul_id (a b : Int) (ha : -1152921504606846976 ≤ a) (ha2 : a < 1152921504606846976)
+    (hb : -1152921504606846976 ≤ b) (hb2 : b < 1152921504606846976)
+    (hp1 : -1152921504606846976 ≤ a * b) (hp2 : a * b < 1152921504606846976) :
+    aFxMulInt a b = a * b := by
+  unfold aFxMulInt
+  rw [wrap_id a ha ha2, wrap_id b hb hb2, wrap_id (a * b) hp1 hp2]
+
+private theorem div_id (a b : Int) (ha0 : 0 ≤ a) (ha2 : a < 1152921504606846976)
+    (hb0 : 0 < b) (hb2 : b < 1152921504606846976) :
+    aFxDivInt a b = a / b := by
+  unfold aFxDivInt
+  rw [wrap_id a (by omega) ha2, wrap_id b (by omega) hb2]
+  dsimp only
+  have hne : (b == 0) = false := by
+    simp [beq_eq_false_iff_ne]
+    omega
+  rw [hne]
+  simp only [Bool.false_eq_true, ↓reduceIte]
+  rw [Int.fdiv_eq_ediv_of_nonneg a (by omega)]
+  have q0 : 0 ≤ a / b := Int.ediv_nonneg ha0 (by omega)
+  have q1 : a / b ≤ a := Int.ediv_le_self b ha0
+  exact wrap_id _ (by omega) (by omega)
+
+private theorem and3_eq_mod4 (n : Int) (h0 : 0 ≤ n) (h1 : n < 1152921504606846976) :
+    aFxAndInt n 3 = n % 4 := by
+  unfold aFxAndInt
+  simp only [aFxModVal]
+  have hm : Int.emod n 2305843009213693952 = n := Int.emod_eq_of_lt h0 (by omega)
+  have hm3 : Int.emod 3 2305843009213693952 = 3 := by decide
+  rw [hm, hm3]
+  have hnat : (n.toNat &&& (3 : Int).toNat) = n.toNat % 4 := by
+    have h3 : (3 : Int).toNat = 2 ^ 2 - 1 := by decide
+    rw [h3, Nat.and_two_pow_sub_one_eq_mod]
+  rw [hnat]
+  have heq : Int.ofNat (n.toNat % 4) = n % 4 := by
+    change ((n.toNat % 4 : Nat) : Int) = n % 4
+    omega
+  rw [heq]
+  exact wrap_id (n % 4) (by omega) (by omega)
+
+private theorem nat_and_align4_le131 : ∀ m : Nat, m ≤ 131 → (m &&& 1073741820) = (m / 4) * 4 := by
+  intro m hm
+  have h : ∀ k : Fin 132, (k.val &&& 1073741820) = (k.val / 4) * 4 := by decide
+  exact h ⟨m, by omega⟩
+
+-- ===========================================================================
+-- G-P1: Fixed-Timestep Simulation Laws (lib/game/core_step.aln)
+-- ===========================================================================
+
+theorem gp1_clamp_dt_bounds (dt : Int)
+    (hlo : -1152921504606846976 ≤ dt) (hhi : dt < 1152921504606846976) :
+    0 ≤ game_core_step_ag_clamp_dt_typed dt ∧
+    game_core_step_ag_clamp_dt_typed dt ≤ 100000 := by
+  unfold game_core_step_ag_clamp_dt_typed
+  rw [wrap_id dt hlo hhi, wrap_id 0 (by decide) (by decide), wrap_id 100000 (by decide) (by decide)]
+  split
+  · omega
+  · split <;> omega
+
+theorem gp1_step_count_bounded (accum dt fixedDt maxSub : Int)
+    (ha : 0 ≤ accum) (ha2 : accum ≤ 100000)
+    (hd : 0 ≤ dt) (hd2 : dt ≤ 100000)
+    (hf : 4167 ≤ fixedDt) (hf2 : fixedDt ≤ 33333)
+    (hm : 1 ≤ maxSub) (hm2 : maxSub ≤ 4) :
+    0 ≤ game_core_step_ag_step_count_typed accum dt fixedDt maxSub ∧
+    game_core_step_ag_step_count_typed accum dt fixedDt maxSub ≤ maxSub := by
+  unfold game_core_step_ag_step_count_typed
+  rw [wrap_id accum (by omega) (by omega), wrap_id dt (by omega) (by omega),
+      wrap_id fixedDt (by omega) (by omega), wrap_id maxSub (by omega) (by omega),
+      wrap_id 0 (by decide) (by decide)]
+  have hcond : (decide (accum < 0) || decide (dt < 0) || decide (fixedDt ≤ 0) || decide (maxSub ≤ 0)) = false := by
+    simp [show ¬ (accum < 0) by omega, show ¬ (dt < 0) by omega,
+          show ¬ (fixedDt ≤ 0) by omega, show ¬ (maxSub ≤ 0) by omega]
+  rw [hcond]
+  simp only [Bool.false_eq_true, ↓reduceDIte]
+  rw [add_id accum dt (by omega) (by omega) (by omega) (by omega) (by omega) (by omega)]
+  rw [div_id (accum + dt) fixedDt (by omega) (by omega) (by omega) (by omega)]
+  have q0 : 0 ≤ (accum + dt) / fixedDt := Int.ediv_nonneg (by omega) (by omega)
+  have q1 : (accum + dt) / fixedDt ≤ accum + dt := Int.ediv_le_self fixedDt (by omega)
+  rw [wrap_id ((accum + dt) / fixedDt) (by omega) (by omega)]
+  by_cases hgt : (accum + dt) / fixedDt > maxSub
+  · simp only [hgt, ↓reduceDIte]; omega
+  · simp only [hgt, ↓reduceDIte]; omega
+
+theorem gp1_next_accum_bounded (accum dt fixedDt maxSub : Int)
+    (ha : 0 ≤ accum) (ha2 : accum < fixedDt)
+    (hd : 0 ≤ dt) (hd2 : dt ≤ 100000)
+    (hf : 4167 ≤ fixedDt) (hf2 : fixedDt ≤ 33333)
+    (hm : 1 ≤ maxSub) (hm2 : maxSub ≤ 4) :
+    0 ≤ game_core_step_ag_next_accum_typed accum dt fixedDt maxSub ∧
+    game_core_step_ag_next_accum_typed accum dt fixedDt maxSub < fixedDt := by
+  have hsc := gp1_step_count_bounded accum dt fixedDt maxSub ha (by omega) hd hd2 hf hf2 hm hm2
+  have hcond : (decide (accum < 0) || decide (dt < 0) || decide (fixedDt ≤ 0) || decide (maxSub ≤ 0)) = false := by
+    simp [show ¬ (accum < 0) by omega, show ¬ (dt < 0) by omega,
+          show ¬ (fixedDt ≤ 0) by omega, show ¬ (maxSub ≤ 0) by omega]
+  have hs_le_q : game_core_step_ag_step_count_typed accum dt fixedDt maxSub ≤ (accum + dt) / fixedDt := by
+    unfold game_core_step_ag_step_count_typed
+    rw [wrap_id accum (by omega) (by omega), wrap_id dt (by omega) (by omega),
+        wrap_id fixedDt (by omega) (by omega), wrap_id maxSub (by omega) (by omega),
+        wrap_id 0 (by decide) (by decide), hcond]
+    simp only [Bool.false_eq_true, ↓reduceDIte]
+    rw [add_id accum dt (by omega) (by omega) (by omega) (by omega) (by omega) (by omega)]
+    rw [div_id (accum + dt) fixedDt (by omega) (by omega) (by omega) (by omega)]
+    have q0 : 0 ≤ (accum + dt) / fixedDt := Int.ediv_nonneg (by omega) (by omega)
+    have q1 : (accum + dt) / fixedDt ≤ accum + dt := Int.ediv_le_self fixedDt (by omega)
+    rw [wrap_id ((accum + dt) / fixedDt) (by omega) (by omega)]
+    by_cases hgt : (accum + dt) / fixedDt > maxSub <;> simp only [hgt, ↓reduceDIte] <;> omega
+  have hmul_le : game_core_step_ag_step_count_typed accum dt fixedDt maxSub * fixedDt ≤ accum + dt := by
+    have h1 : ((accum + dt) / fixedDt) * fixedDt ≤ accum + dt := by
+      have hrem : 0 ≤ (accum + dt) % fixedDt := Int.emod_nonneg (accum + dt) (by omega)
+      have hdiv := Int.mul_ediv_add_emod (accum + dt) fixedDt
+      have hcomm : fixedDt * ((accum + dt) / fixedDt) = ((accum + dt) / fixedDt) * fixedDt := Int.mul_comm _ _
+      omega
+    have h2 : game_core_step_ag_step_count_typed accum dt fixedDt maxSub * fixedDt ≤ ((accum + dt) / fixedDt) * fixedDt :=
+      Int.mul_le_mul_of_nonneg_right hs_le_q (by omega)
+    omega
+  have hmul_nonneg : 0 ≤ game_core_step_ag_step_count_typed accum dt fixedDt maxSub * fixedDt :=
+    Int.mul_nonneg hsc.1 (by omega)
+  have hprod_hi : game_core_step_ag_step_count_typed accum dt fixedDt maxSub * fixedDt ≤ 4 * 33333 := by
+    have h1 : game_core_step_ag_step_count_typed accum dt fixedDt maxSub * fixedDt ≤ maxSub * fixedDt :=
+      Int.mul_le_mul_of_nonneg_right hsc.2 (by omega)
+    have h2 : maxSub * fixedDt ≤ 4 * fixedDt := Int.mul_le_mul_of_nonneg_right hm2 (by omega)
+    omega
+  unfold game_core_step_ag_next_accum_typed
+  rw [wrap_id accum (by omega) (by omega), wrap_id dt (by omega) (by omega),
+      wrap_id fixedDt (by omega) (by omega), wrap_id maxSub (by omega) (by omega),
+      wrap_id 0 (by decide) (by decide), hcond]
+  simp only [Bool.false_eq_true, ↓reduceDIte]
+  rw [add_id accum dt (by omega) (by omega) (by omega) (by omega) (by omega) (by omega)]
+  rw [mul_id (game_core_step_ag_step_count_typed accum dt fixedDt maxSub) fixedDt
+        (by omega) (by omega) (by omega) (by omega) (by omega) (by omega)]
+  rw [sub_id (accum + dt) (game_core_step_ag_step_count_typed accum dt fixedDt maxSub * fixedDt)
+        (by omega) (by omega) (by omega) (by omega) (by omega) (by omega)]
+  rw [wrap_id (accum + dt - game_core_step_ag_step_count_typed accum dt fixedDt maxSub * fixedDt) (by omega) (by omega)]
+  by_cases hge : accum + dt - game_core_step_ag_step_count_typed accum dt fixedDt maxSub * fixedDt ≥ fixedDt
+  · simp only [hge, ↓reduceDIte]
+    rw [sub_id fixedDt 1 (by omega) (by omega) (by decide) (by decide) (by omega) (by omega)]
+    omega
+  · simp only [hge, ↓reduceDIte]
+    omega
+
+theorem gp1_alpha_q16_bounds (accum fixedDt : Int)
+    (ha : 0 ≤ accum) (ha2 : accum < fixedDt)
+    (hf : 4167 ≤ fixedDt) (hf2 : fixedDt ≤ 33333) :
+    0 ≤ game_core_step_ag_alpha_q16_typed accum fixedDt ∧
+    game_core_step_ag_alpha_q16_typed accum fixedDt ≤ 65535 := by
+  unfold game_core_step_ag_alpha_q16_typed
+  rw [wrap_id accum (by omega) (by omega), wrap_id fixedDt (by omega) (by omega),
+      wrap_id 0 (by decide) (by decide)]
+  have hcond : (decide (accum < 0) || decide (fixedDt ≤ 0)) = false := by
+    simp [show ¬ (accum < 0) by omega, show ¬ (fixedDt ≤ 0) by omega]
+  rw [hcond]
+  simp only [Bool.false_eq_true, ↓reduceDIte]
+  rw [mul_id accum 65536 (by omega) (by omega) (by decide) (by decide) (by omega) (by omega)]
+  rw [div_id (accum * 65536) fixedDt (by omega) (by omega) (by omega) (by omega)]
+  have q0 : 0 ≤ (accum * 65536) / fixedDt := Int.ediv_nonneg (by omega) (by omega)
+  have q1 : (accum * 65536) / fixedDt ≤ accum * 65536 := Int.ediv_le_self fixedDt (by omega)
+  rw [wrap_id ((accum * 65536) / fixedDt) (by omega) (by omega), wrap_id 65535 (by decide) (by decide)]
+  by_cases hgt : (accum * 65536) / fixedDt > 65535
+  · simp only [hgt, ↓reduceDIte]; omega
+  · simp only [hgt, ↓reduceDIte]; omega
+
+theorem gp1_step_return_mode_switch_rejected (crem dt steps : Int)
+    (hc : 1 ≤ crem) (hc2 : crem ≤ 4) :
+    game_core_step_ag_step_return_code_typed crem 0 dt steps = -2 := by
+  unfold game_core_step_ag_step_return_code_typed
+  rw [wrap_id crem (by omega) (by omega), wrap_id 0 (by decide) (by decide)]
+  have h1 : ¬ (crem < 0) := by omega
+  have h2 : crem > 0 := by omega
+  simp [h1, h2]
+
+theorem gp1_u32_wrap_checkpoint :
+    game_core_step_ag_u32_delta_typed 44 4294967280 = 60 ∧
+    game_core_step_ag_checkpoint_due_p_typed 44 4294967280 60 = true := by
+  decide
+
+-- ===========================================================================
+-- G-P2: AGIN v1 & AGDL v1 Binary Framing Bounds (agin_frame, agdl_frame)
+-- ===========================================================================
+
+theorem gp2_agin_expected_bytes_valid (tc : Int) (h0 : 0 ≤ tc) (h1 : tc ≤ 4) :
+    64 ≤ game_agin_frame_agin_expected_bytes_typed tc ∧
+    game_agin_frame_agin_expected_bytes_typed tc ≤ 128 ∧
+    game_agin_frame_agin_expected_bytes_typed tc % 4 = 0 := by
+  have hcases : tc = 0 ∨ tc = 1 ∨ tc = 2 ∨ tc = 3 ∨ tc = 4 := by omega
+  rcases hcases with rfl | rfl | rfl | rfl | rfl <;> decide
+
+theorem gp2_agin_continuation_drops_ended_and_cancelled (pf : Int)
+    (h0 : 0 ≤ pf) (h1 : pf ≤ 7) (hdrop : pf % 4 = 2 ∨ pf % 4 = 3) :
+    game_agin_frame_agin_continuation_phase_typed pf = -1 := by
+  have hcases : pf = 2 ∨ pf = 3 ∨ pf = 6 ∨ pf = 7 := by omega
+  rcases hcases with rfl | rfl | rfl | rfl <;> decide
+
+theorem gp2_agin_continuation_rewrites_active_to_moved (pf : Int)
+    (h0 : 0 ≤ pf) (h1 : pf ≤ 7) (hkeep : pf % 4 = 0 ∨ pf % 4 = 1) :
+    game_agin_frame_agin_continuation_phase_typed pf = 1 := by
+  have hcases : pf = 0 ∨ pf = 1 ∨ pf = 4 ∨ pf = 5 := by omega
+  rcases hcases with rfl | rfl | rfl | rfl <;> decide
+
+theorem gp2_agdl_fixed_op_bounds (op : Int)
+    (hvalid : op = 1 ∨ op = 2 ∨ op = 3 ∨ op = 4 ∨ op = 5 ∨
+              op = 7 ∨ op = 8 ∨ op = 9 ∨ op = 10 ∨ op = 11 ∨ op = 12) :
+    8 ≤ game_agdl_frame_agdl_op_fixed_bytes_typed op ∧
+    game_agdl_frame_agdl_op_fixed_bytes_typed op ≤ 36 ∧
+    game_agdl_frame_agdl_op_fixed_bytes_typed op % 4 = 0 := by
+  rcases hvalid with rfl | rfl | rfl | rfl | rfl | rfl | rfl | rfl | rfl | rfl | rfl <;> decide
+
+theorem gp2_agdl_text_record_bounds (tlen : Int) (h0 : 0 ≤ tlen) (h1 : tlen ≤ 128) :
+    24 ≤ game_agdl_frame_agdl_text_record_bytes_typed tlen ∧
+    game_agdl_frame_agdl_text_record_bytes_typed tlen ≤ 152 ∧
+    game_agdl_frame_agdl_text_record_bytes_typed tlen % 4 = 0 := by
+  unfold game_agdl_frame_agdl_text_record_bytes_typed game_agdl_frame_agdl_align4_typed
+  rw [wrap_id tlen (by omega) (by omega), wrap_id 0 (by decide) (by decide), wrap_id 128 (by decide) (by decide)]
+  have hcond : (decide (0 ≤ tlen) && decide (tlen ≤ 128)) = true := by
+    simp [show 0 ≤ tlen by omega, show tlen ≤ 128 by omega]
+  have hnotneg : ¬ (tlen < 0) := by omega
+  simp only [hcond, ↓reduceDIte, hnotneg]
+  rw [add_id tlen 3 (by omega) (by omega) (by decide) (by decide) (by omega) (by omega)]
+  have hand : aFxAndInt (tlen + 3) 1073741820 = ((tlen + 3) / 4) * 4 := by
+    unfold aFxAndInt
+    simp only [aFxModVal]
+    have hm1 : Int.emod (tlen + 3) 2305843009213693952 = tlen + 3 := Int.emod_eq_of_lt (by omega) (by omega)
+    have hm2 : Int.emod 1073741820 2305843009213693952 = 1073741820 := by decide
+    rw [hm1, hm2]
+    have hnat : ((tlen + 3).toNat &&& (1073741820 : Int).toNat) = ((tlen + 3).toNat / 4) * 4 :=
+      nat_and_align4_le131 (tlen + 3).toNat (by omega)
+    rw [hnat]
+    have heq : Int.ofNat (((tlen + 3).toNat / 4) * 4) = ((tlen + 3) / 4) * 4 := by
+      change ((((tlen + 3).toNat / 4) * 4 : Nat) : Int) = ((tlen + 3) / 4) * 4
+      omega
+    rw [heq]
+    exact wrap_id (((tlen + 3) / 4) * 4) (by omega) (by omega)
+  rw [hand]
+  rw [add_id 24 (((tlen + 3) / 4) * 4) (by decide) (by decide) (by omega) (by omega) (by omega) (by omega)]
+  omega
+
+theorem gp2_agdl_can_append_preserves_cap (cur cmds rec : Int)
+    (hcur : 0 ≤ cur) (hcur2 : cur ≤ 131072)
+    (hcmd : 0 ≤ cmds) (hcmd2 : cmds ≤ 4096)
+    (hrec : 0 ≤ rec) (hrec2 : rec ≤ 1024)
+    (hok : game_agdl_frame_agdl_can_append_p_typed cur cmds rec = true) :
+    cur + rec ≤ 131072 ∧ cmds + 1 ≤ 4096 ∧ (cur + rec) % 4 = 0 := by
+  unfold game_agdl_frame_agdl_can_append_p_typed game_agdl_frame_agdl_aligned4_p_typed at hok
+  rw [wrap_id cur (by omega) (by omega), wrap_id cmds (by omega) (by omega),
+      wrap_id rec (by omega) (by omega),
+      wrap_id 40 (by decide) (by decide), wrap_id 131072 (by decide) (by decide),
+      wrap_id 0 (by decide) (by decide), wrap_id 4096 (by decide) (by decide),
+      wrap_id 8 (by decide) (by decide), wrap_id 152 (by decide) (by decide),
+      and3_eq_mod4 cur hcur (by omega), and3_eq_mod4 rec hrec (by omega),
+      add_id cur rec (by omega) (by omega) (by omega) (by omega) (by omega) (by omega),
+      wrap_id (cur % 4) (by omega) (by omega), wrap_id (rec % 4) (by omega) (by omega),
+      wrap_id (cur + rec) (by omega) (by omega)] at hok
+  simp only [Bool.and_eq_true, decide_eq_true_eq] at hok
+  repeat (split at hok <;> try exact absurd hok Bool.false_ne_true)
+  simp only [decide_eq_true_eq] at hok
+  omega
+
+-- ===========================================================================
+-- G-P3: AGMP v1 Fuel/Depth Termination & IEEE-754 Canonicalizer (agmp_guard)
+-- ===========================================================================
+
+theorem gp3_fuel_step_strict_descent (fuel w : Int)
+    (hf : 0 ≤ fuel) (hf2 : fuel ≤ 250000) (hw : 1 ≤ w) (hw2 : w ≤ 250000)
+    (hpos : 0 ≤ game_agmp_guard_agmp_fuel_step_typed fuel w) :
+    0 < game_agmp_guard_agmp_fuel_step_typed fuel w ∧
+    game_agmp_guard_agmp_fuel_step_typed fuel w < fuel := by
+  unfold game_agmp_guard_agmp_fuel_step_typed at hpos ⊢
+  rw [wrap_id fuel (by omega) (by omega), wrap_id w (by omega) (by omega),
+      wrap_id 0 (by decide) (by decide), wrap_id 250000 (by decide) (by decide),
+      sub_id fuel w (by omega) (by omega) (by omega) (by omega) (by omega) (by omega),
+      wrap_id (fuel - w) (by omega) (by omega)] at hpos ⊢
+  have hbad : (decide (w ≤ 0) || decide (fuel < 0) || decide (fuel > 250000)) = false := by
+    simp [show ¬ (w ≤ 0) by omega, show ¬ (fuel < 0) by omega, show ¬ (fuel > 250000) by omega]
+  rw [hbad] at hpos ⊢
+  simp only [Bool.false_eq_true, ↓reduceDIte] at hpos ⊢
+  by_cases hle : fuel - w ≤ 0
+  · simp only [hle, ↓reduceDIte] at hpos; omega
+  · simp only [hle, ↓reduceDIte] at hpos ⊢; omega
+
+theorem gp3_fuel_exhaustion_traps (fuel w : Int)
+    (hf : 0 ≤ fuel) (hf2 : fuel ≤ 250000) (hw : 1 ≤ w) (hw2 : w ≤ 250000)
+    (hex : fuel ≤ w) :
+    game_agmp_guard_agmp_fuel_step_typed fuel w = -10 := by
+  unfold game_agmp_guard_agmp_fuel_step_typed
+  rw [wrap_id fuel (by omega) (by omega), wrap_id w (by omega) (by omega),
+      wrap_id 0 (by decide) (by decide), wrap_id 250000 (by decide) (by decide),
+      sub_id fuel w (by omega) (by omega) (by omega) (by omega) (by omega) (by omega),
+      wrap_id (fuel - w) (by omega) (by omega)]
+  have hbad : (decide (w ≤ 0) || decide (fuel < 0) || decide (fuel > 250000)) = false := by
+    simp [show ¬ (w ≤ 0) by omega, show ¬ (fuel < 0) by omega, show ¬ (fuel > 250000) by omega]
+  have hle : fuel - w ≤ 0 := by omega
+  simp [hbad, hle]
+
+theorem gp3_depth_enter_fail_closed (depth : Int)
+    (hd : 32 ≤ depth) (hd2 : depth ≤ 1000000) :
+    game_agmp_guard_agmp_depth_enter_typed depth = -11 := by
+  unfold game_agmp_guard_agmp_depth_enter_typed
+  rw [wrap_id depth (by omega) (by omega), wrap_id 0 (by decide) (by decide), wrap_id 32 (by decide) (by decide)]
+  have hge : depth ≥ 32 := hd
+  simp [hge]
+
+theorem gp3_total_ops_ceiling (spent : Int) (h0 : 0 ≤ spent) (h1 : spent ≤ 250000) :
+    game_agmp_guard_agmp_total_ops_bound_typed spent ≤ 250038 := by
+  unfold game_agmp_guard_agmp_total_ops_bound_typed
+  rw [wrap_id spent (by omega) (by omega), wrap_id 0 (by decide) (by decide), wrap_id 250000 (by decide) (by decide)]
+  have hbad : (decide (spent < 0) || decide (spent > 250000)) = false := by
+    simp [show ¬ (spent < 0) by omega, show ¬ (spent > 250000) by omega]
+  rw [hbad]
+  simp only [Bool.false_eq_true, ↓reduceDIte]
+  rw [add_id spent 14 (by omega) (by omega) (by decide) (by decide) (by omega) (by omega),
+      add_id (spent + 14) 24 (by omega) (by omega) (by decide) (by decide) (by omega) (by omega)]
+  omega
+
+theorem gp3_canon_rejects_neg_zero_and_nonfinite :
+    game_agmp_guard_agmp_sanitize_f64_unchanged_p_typed 2147483648 0 = false ∧
+    game_agmp_guard_agmp_sanitize_f64_unchanged_p_typed 2146435072 0 = false ∧
+    game_agmp_guard_agmp_sanitize_f64_unchanged_p_typed 4293918720 0 = false ∧
+    game_agmp_guard_agmp_sanitize_f64_unchanged_p_typed 2146959360 0 = false ∧
+    game_agmp_guard_agmp_f64_canon_hi_typed 2147483648 0 = 0 ∧
+    game_agmp_guard_agmp_f64_canon_lo_typed 2147483648 0 = 0 ∧
+    game_agmp_guard_agmp_sanitize_f64_unchanged_p_typed 0 0 = true := by
+  decide
+
+theorem gp3_canon_idempotent (hi lo : Int) :
+    game_agmp_guard_agmp_sanitize_f64_unchanged_p_typed
+      (game_agmp_guard_agmp_f64_canon_hi_typed hi lo)
+      (game_agmp_guard_agmp_f64_canon_lo_typed hi lo) = true := by
+  unfold game_agmp_guard_agmp_f64_canon_hi_typed game_agmp_guard_agmp_f64_canon_lo_typed
+  by_cases h : game_agmp_guard_agmp_sanitize_f64_unchanged_p_typed hi lo = true
+  · have h' : (if h1 : game_agmp_guard_agmp_f64_finite_p_typed hi = true then
+                 if h2 : game_agmp_guard_agmp_u32_p_typed lo = true then
+                   !game_agmp_guard_agmp_f64_neg_zero_p_typed hi lo
+                 else false
+               else false) = true := h
+    simp only [h', ↓reduceDIte]
+    exact h
+  · have h' : (if h1 : game_agmp_guard_agmp_f64_finite_p_typed hi = true then
+                 if h2 : game_agmp_guard_agmp_u32_p_typed lo = true then
+                   !game_agmp_guard_agmp_f64_neg_zero_p_typed hi lo
+                 else false
+               else false) = false := by
+      cases hc : game_agmp_guard_agmp_sanitize_f64_unchanged_p_typed hi lo
+      · exact hc
+      · exact absurd hc h
+    simp only [h', Bool.false_eq_true, ↓reduceDIte]
+    decide
+
+-- ===========================================================================
+-- G-P4: AGST v1 Snapshot Envelope Bounds & Round-Trip Framing (agst_frame)
+-- ===========================================================================
+
+theorem gp4_agst_expected_bytes_exact (hasAgov bodyLen : Int)
+    (hflag : hasAgov = 0 ∨ hasAgov = 1)
+    (hb0 : 0 ≤ bodyLen) (hb4 : bodyLen % 4 = 0)
+    (hbcap : bodyLen ≤ 262144 - (game_agst_frame_agst_body_offset_typed hasAgov + 4)) :
+    game_agst_frame_agst_expected_bytes_typed hasAgov bodyLen =
+      game_agst_frame_agst_body_offset_typed hasAgov + bodyLen + 4 ∧
+    game_agst_frame_agst_expected_bytes_typed hasAgov bodyLen ≤ 262144 ∧
+    game_agst_frame_agst_expected_bytes_typed hasAgov bodyLen % 4 = 0 := by
+  rcases hflag with rfl | rfl
+  · have hoff : game_agst_frame_agst_body_offset_typed 0 = 68 := by decide
+    rw [hoff] at hbcap ⊢
+    unfold game_agst_frame_agst_expected_bytes_typed
+    rw [hoff]
+    dsimp only
+    have h72 : aFxAddInt 68 4 = 72 := by decide
+    have hlim : aFxSubInt 262144 72 = 262072 := by decide
+    rw [h72, hlim, wrap_id 68 (by decide) (by decide), wrap_id 0 (by decide) (by decide),
+        wrap_id bodyLen (by omega) (by omega), and3_eq_mod4 bodyLen hb0 (by omega),
+        wrap_id (bodyLen % 4) (by omega) (by omega), wrap_id 262072 (by decide) (by decide)]
+    have c1 : ¬ ((68 : Int) < 0) := by omega
+    have c2 : (decide (bodyLen < 0) || !decide (bodyLen % 4 = 0)) = false := by
+      simp [hb4, show ¬ (bodyLen < 0) by omega]
+    have c3 : ¬ (bodyLen > 262072) := by omega
+    simp only [c1, c2, c3, Bool.false_eq_true, ↓reduceDIte]
+    rw [add_id 68 bodyLen (by decide) (by decide) (by omega) (by omega) (by omega) (by omega),
+        add_id (68 + bodyLen) 4 (by omega) (by omega) (by decide) (by decide) (by omega) (by omega)]
+    omega
+  · have hoff : game_agst_frame_agst_body_offset_typed 1 = 596 := by decide
+    rw [hoff] at hbcap ⊢
+    unfold game_agst_frame_agst_expected_bytes_typed
+    rw [hoff]
+    dsimp only
+    have h600 : aFxAddInt 596 4 = 600 := by decide
+    have hlim : aFxSubInt 262144 600 = 261544 := by decide
+    rw [h600, hlim, wrap_id 596 (by decide) (by decide), wrap_id 0 (by decide) (by decide),
+        wrap_id bodyLen (by omega) (by omega), and3_eq_mod4 bodyLen hb0 (by omega),
+        wrap_id (bodyLen % 4) (by omega) (by omega), wrap_id 261544 (by decide) (by decide)]
+    have c1 : ¬ ((596 : Int) < 0) := by omega
+    have c2 : (decide (bodyLen < 0) || !decide (bodyLen % 4 = 0)) = false := by
+      simp [hb4, show ¬ (bodyLen < 0) by omega]
+    have c3 : ¬ (bodyLen > 261544) := by omega
+    simp only [c1, c2, c3, Bool.false_eq_true, ↓reduceDIte]
+    rw [add_id 596 bodyLen (by decide) (by decide) (by omega) (by omega) (by omega) (by omega),
+        add_id (596 + bodyLen) 4 (by omega) (by omega) (by decide) (by decide) (by omega) (by omega)]
+    omega
+
+theorem gp4_agst_oversize_returns_limit :
+    game_agst_frame_agst_expected_bytes_typed 0 262076 = -4 ∧
+    game_agst_frame_agst_expected_bytes_typed 1 261548 = -4 := by
+  decide
+
+theorem gp4_agst_saucer_breaker_sizes :
+    game_agst_frame_agst_expected_bytes_typed 0 1128 = 1200 ∧
+    game_agst_frame_agst_expected_bytes_typed 1 1128 = 1728 := by
+  decide
+
+theorem gp1_valid_dt_rejects_negative :
+    game_core_step_ag_valid_dt_p_typed (-1) = false ∧
+    game_core_step_ag_valid_dt_p_typed (-16667) = false ∧
+    game_core_step_ag_valid_dt_p_typed 0 = true ∧
+    game_core_step_ag_valid_dt_p_typed 16667 = true := by
+  decide
+
+theorem gp1_valid_fixed_dt_range :
+    game_core_step_ag_valid_fixed_dt_p_typed 0 = false ∧
+    game_core_step_ag_valid_fixed_dt_p_typed 4166 = false ∧
+    game_core_step_ag_valid_fixed_dt_p_typed 8333 = true ∧
+    game_core_step_ag_valid_fixed_dt_p_typed 16667 = true ∧
+    game_core_step_ag_valid_fixed_dt_p_typed 33334 = false := by
+  decide
+
+theorem gp1_latch_edges_idempotent :
+    game_core_step_ag_latch_edges_typed 5 5 = 5 ∧
+    game_core_step_ag_latch_edges_typed 0 16 = 16 ∧
+    game_core_step_ag_latch_edges_typed 16 1 = 17 := by
+  decide
+
+theorem gp2_agin_rejects_out_of_range_touches :
+    game_agin_frame_agin_expected_bytes_typed (-1) = -2 ∧
+    game_agin_frame_agin_expected_bytes_typed 5 = -2 ∧
+    game_agin_frame_agin_expected_bytes_typed 64 = -2 := by
+  decide
+
+theorem gp2_agdl_rejects_invalid_opcodes :
+    game_agdl_frame_agdl_op_fixed_bytes_typed 0 = -2 ∧
+    game_agdl_frame_agdl_op_fixed_bytes_typed 6 = -2 ∧
+    game_agdl_frame_agdl_op_fixed_bytes_typed 13 = -2 ∧
+    game_agdl_frame_agdl_op_fixed_bytes_typed 99 = -2 := by
+  decide
+
+theorem gp3_fuel_zero_immediate_trap :
+    game_agmp_guard_agmp_fuel_step_typed 0 1 = -10 ∧
+    game_agmp_guard_agmp_fuel_step_typed 0 4 = -10 ∧
+    game_agmp_guard_agmp_fuel_step_typed 1 2 = -10 := by
+  decide
+
+theorem gp4_agst_rejects_unaligned_body :
+    game_agst_frame_agst_expected_bytes_typed 0 1 = -2 ∧
+    game_agst_frame_agst_expected_bytes_typed 0 3 = -2 ∧
+    game_agst_frame_agst_expected_bytes_typed 1 5 = -2 := by
+  decide
+
+theorem gp4_agst_kepler_dash_sizes :
+    game_agst_frame_agst_expected_bytes_typed 0 468 = 540 ∧
+    game_agst_frame_agst_expected_bytes_typed 1 468 = 1068 := by
+  decide
+
+theorem gp4_agst_titan_defense_sizes :
+    game_agst_frame_agst_expected_bytes_typed 0 1960 = 2032 ∧
+    game_agst_frame_agst_expected_bytes_typed 1 1960 = 2560 := by
+  decide
+
+-- ===========================================================================
+-- G-P5: Deterministic Rollback Netcode & Ghost Replay Safety (lib/game/rollback.aln)
+-- ===========================================================================
+
+theorem gp5_rb_window_positive :
+    game_rollback_rb_window_typed = 16 ∧ 0 < game_rollback_rb_window_typed := by
+  decide
+
+theorem gp5_rb_slot_negative_safe (tick : Int) (h0 : -1000000 ≤ tick) (h1 : tick < 0) :
+    game_rollback_rb_slot_typed tick = 0 := by
+  unfold game_rollback_rb_slot_typed
+  rw [wrap_id tick (by omega) (by omega), wrap_id 0 (by decide) (by decide)]
+  simp [h1]
+
+theorem gp5_rb_slot_window_bijective (t1 t2 : Int)
+    (h0 : 0 ≤ t1) (h1 : t1 < 16) (h2 : 0 ≤ t2) (h3 : t2 < 16)
+    (heq : game_rollback_rb_slot_typed t1 = game_rollback_rb_slot_typed t2) :
+    t1 = t2 := by
+  have ht1 : t1 = 0 ∨ t1 = 1 ∨ t1 = 2 ∨ t1 = 3 ∨ t1 = 4 ∨ t1 = 5 ∨ t1 = 6 ∨ t1 = 7 ∨
+             t1 = 8 ∨ t1 = 9 ∨ t1 = 10 ∨ t1 = 11 ∨ t1 = 12 ∨ t1 = 13 ∨ t1 = 14 ∨ t1 = 15 := by omega
+  have ht2 : t2 = 0 ∨ t2 = 1 ∨ t2 = 2 ∨ t2 = 3 ∨ t2 = 4 ∨ t2 = 5 ∨ t2 = 6 ∨ t2 = 7 ∨
+             t2 = 8 ∨ t2 = 9 ∨ t2 = 10 ∨ t2 = 11 ∨ t2 = 12 ∨ t2 = 13 ∨ t2 = 14 ∨ t2 = 15 := by omega
+  rcases ht1 with rfl | rfl | rfl | rfl | rfl | rfl | rfl | rfl |
+                  rfl | rfl | rfl | rfl | rfl | rfl | rfl | rfl <;>
+  rcases ht2 with rfl | rfl | rfl | rfl | rfl | rfl | rfl | rfl |
+                  rfl | rfl | rfl | rfl | rfl | rfl | rfl | rfl <;>
+  first | rfl | (exfalso; revert heq; decide)
+
+theorem gp5_rb_clamp_target_bounded (cur conf req : Int)
+    (hc0 : 0 ≤ cur) (hc1 : cur ≤ 100000000)
+    (hf0 : 0 ≤ conf) (hf1 : conf ≤ cur)
+    (hr0 : -1000000 ≤ req) (hr1 : req ≤ 100000000) :
+    conf ≤ game_rollback_rb_clamp_rollback_target_typed cur conf req ∧
+    game_rollback_rb_clamp_rollback_target_typed cur conf req ≤ cur ∧
+    cur - game_rollback_rb_clamp_rollback_target_typed cur conf req ≤ 16 := by
+  unfold game_rollback_rb_clamp_rollback_target_typed
+  dsimp only
+  have wc := wrap_id cur (by omega) (by omega)
+  have w16 := wrap_id 16 (by decide) (by decide)
+  have wf := wrap_id conf (by omega) (by omega)
+  have wr := wrap_id req (by omega) (by omega)
+  have w0 := wrap_id 0 (by decide) (by decide)
+  by_cases h16 : aFxWrap cur > aFxWrap 16
+  · simp only [h16, ↓reduceDIte]
+    have hgt : cur > 16 := by omega
+    rw [sub_id cur 16 (by omega) (by omega) (by decide) (by decide) (by omega) (by omega)]
+    have wm := wrap_id (cur - 16) (by omega) (by omega)
+    split <;> split <;> split <;> (try split) <;> omega
+  · simp only [h16, ↓reduceDIte]
+    have hle : cur ≤ 16 := by omega
+    split <;> split <;> split <;> (try split) <;> omega
+
+theorem gp5_rb_next_confirmed_monotonic (cur conf ack : Int)
+    (hc0 : 0 ≤ cur) (hc1 : cur ≤ 100000000)
+    (hf0 : 0 ≤ conf) (hf1 : conf ≤ cur)
+    (ha0 : -1000000 ≤ ack) (ha1 : ack ≤ 100000000) :
+    conf ≤ game_rollback_rb_next_confirmed_typed cur conf ack ∧
+    game_rollback_rb_next_confirmed_typed cur conf ack ≤ cur := by
+  unfold game_rollback_rb_next_confirmed_typed
+  dsimp only
+  have wc := wrap_id cur (by omega) (by omega)
+  have wf := wrap_id conf (by omega) (by omega)
+  have wa := wrap_id ack (by omega) (by omega)
+  by_cases h1 : aFxWrap ack > aFxWrap cur
+  · simp only [h1, ↓reduceDIte]
+    split <;> omega
+  · simp only [h1, ↓reduceDIte]
+    split <;> omega
+
+theorem gp5_rb_no_mispredict_zero_resim (cur conf req : Int) :
+    game_rollback_rb_resim_steps_typed cur conf req 0 = 0 := by
+  unfold game_rollback_rb_resim_steps_typed
+  simp
+
+theorem gp5_rb_resim_steps_bounded (cur conf req : Int)
+    (hc0 : 0 ≤ cur) (hc1 : cur ≤ 100000000)
+    (hf0 : 0 ≤ conf) (hf1 : conf ≤ cur)
+    (hr0 : -1000000 ≤ req) (hr1 : req ≤ 100000000) :
+    0 ≤ game_rollback_rb_resim_steps_typed cur conf req 1 ∧
+    game_rollback_rb_resim_steps_typed cur conf req 1 ≤ 16 := by
+  have hb := gp5_rb_clamp_target_bounded cur conf req hc0 hc1 hf0 hf1 hr0 hr1
+  unfold game_rollback_rb_resim_steps_typed
+  have h10 : ¬ (aFxWrap 1 = aFxWrap 0) := by decide
+  simp only [h10, ↓reduceDIte]
+  have hlo : 0 ≤ game_rollback_rb_clamp_rollback_target_typed cur conf req := by omega
+  have hhi : game_rollback_rb_clamp_rollback_target_typed cur conf req ≤ cur := hb.2.1
+  have hdiff : cur - game_rollback_rb_clamp_rollback_target_typed cur conf req ≤ 16 := hb.2.2
+  rw [wrap_id cur (by omega) (by omega),
+      wrap_id (game_rollback_rb_clamp_rollback_target_typed cur conf req) (by omega) (by omega)]
+  by_cases hgt : cur > game_rollback_rb_clamp_rollback_target_typed cur conf req
+  · simp only [hgt, ↓reduceDIte]
+    rw [sub_id cur (game_rollback_rb_clamp_rollback_target_typed cur conf req)
+        (by omega) (by omega) (by omega) (by omega) (by omega) (by omega)]
+    omega
+  · simp only [hgt, ↓reduceDIte]; omega
+
+theorem gp5_rb_mispredict_reflexive_false (k px : Int) :
+    game_rollback_rb_mispredict_p_typed k k px px = false := by
+  unfold game_rollback_rb_mispredict_p_typed
+  simp
+
+theorem gp5_rb_ghost_next_idx_bounded (idx total : Int)
+    (ht0 : 0 ≤ total) (ht1 : total ≤ 100000)
+    (hi0 : -1000 ≤ idx) (hi1 : idx ≤ 100000) :
+    0 ≤ game_rollback_rb_ghost_next_idx_typed idx total ∧
+    game_rollback_rb_ghost_next_idx_typed idx total ≤ total := by
+  unfold game_rollback_rb_ghost_next_idx_typed
+  rw [wrap_id total (by omega) (by omega), wrap_id idx (by omega) (by omega),
+      wrap_id 0 (by decide) (by decide)]
+  by_cases hle : total ≤ 0
+  · simp only [hle, ↓reduceDIte]; omega
+  · simp only [hle, ↓reduceDIte]
+    by_cases hneg : idx < 0
+    · simp only [hneg, ↓reduceDIte]; omega
+    · simp only [hneg, ↓reduceDIte]
+      by_cases hlt : idx < total
+      · simp only [hlt, ↓reduceDIte]
+        rw [add_id idx 1 (by omega) (by omega) (by decide) (by decide) (by omega) (by omega)]
+        omega
+      · simp only [hlt, ↓reduceDIte]; omega
+
+theorem gp5_rb_valid_window_rejects_excess_horizon :
+    game_rollback_rb_valid_window_p_typed 100 84 = true ∧
+    game_rollback_rb_valid_window_p_typed 100 83 = false ∧
+    game_rollback_rb_valid_window_p_typed 10 11 = false := by
+  decide
+
+end GameProofs
+
+-- ===========================================================================
+-- Axiom Audit Manifest (standard Lean axioms only: propext, Classical.choice, Quot.sound)
+-- ===========================================================================
+#print axioms GameProofs.gp1_clamp_dt_bounds
+#print axioms GameProofs.gp1_step_count_bounded
+#print axioms GameProofs.gp1_next_accum_bounded
+#print axioms GameProofs.gp1_alpha_q16_bounds
+#print axioms GameProofs.gp1_step_return_mode_switch_rejected
+#print axioms GameProofs.gp1_u32_wrap_checkpoint
+#print axioms GameProofs.gp2_agin_expected_bytes_valid
+#print axioms GameProofs.gp2_agin_continuation_drops_ended_and_cancelled
+#print axioms GameProofs.gp2_agin_continuation_rewrites_active_to_moved
+#print axioms GameProofs.gp2_agdl_fixed_op_bounds
+#print axioms GameProofs.gp2_agdl_text_record_bounds
+#print axioms GameProofs.gp2_agdl_can_append_preserves_cap
+#print axioms GameProofs.gp3_fuel_step_strict_descent
+#print axioms GameProofs.gp3_fuel_exhaustion_traps
+#print axioms GameProofs.gp3_depth_enter_fail_closed
+#print axioms GameProofs.gp3_total_ops_ceiling
+#print axioms GameProofs.gp3_canon_rejects_neg_zero_and_nonfinite
+#print axioms GameProofs.gp3_canon_idempotent
+#print axioms GameProofs.gp4_agst_expected_bytes_exact
+#print axioms GameProofs.gp4_agst_oversize_returns_limit
+#print axioms GameProofs.gp4_agst_saucer_breaker_sizes
+#print axioms GameProofs.gp1_valid_dt_rejects_negative
+#print axioms GameProofs.gp1_valid_fixed_dt_range
+#print axioms GameProofs.gp1_latch_edges_idempotent
+#print axioms GameProofs.gp2_agin_rejects_out_of_range_touches
+#print axioms GameProofs.gp2_agdl_rejects_invalid_opcodes
+#print axioms GameProofs.gp3_fuel_zero_immediate_trap
+#print axioms GameProofs.gp4_agst_rejects_unaligned_body
+#print axioms GameProofs.gp4_agst_kepler_dash_sizes
+#print axioms GameProofs.gp4_agst_titan_defense_sizes
+#print axioms GameProofs.gp5_rb_window_positive
+#print axioms GameProofs.gp5_rb_slot_negative_safe
+#print axioms GameProofs.gp5_rb_slot_window_bijective
+#print axioms GameProofs.gp5_rb_clamp_target_bounded
+#print axioms GameProofs.gp5_rb_next_confirmed_monotonic
+#print axioms GameProofs.gp5_rb_no_mispredict_zero_resim
+#print axioms GameProofs.gp5_rb_resim_steps_bounded
+#print axioms GameProofs.gp5_rb_mispredict_reflexive_false
+#print axioms GameProofs.gp5_rb_ghost_next_idx_bounded
+#print axioms GameProofs.gp5_rb_valid_window_rejects_excess_horizon

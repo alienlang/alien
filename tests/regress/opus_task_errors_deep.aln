@@ -1,0 +1,16 @@
+;; regress:
+;; Opus-AdvRev #1: task errors still reach the caller with their own message in every tier (future forced twice,
+;; par-let, pmap, pfold), also when the sibling tasks return values nested past the old 256-level wire cap.
+(def nest ((n i64) acc) (if (= n 0) acc (nest (- n 1) (list acc))))
+(def depth (x (d i64)) (if (pairp x) (depth (car x) (+ d 1)) d))
+(def main () (!actors !try)
+  (let* ((f (future (if (> (depth (nest 300 nil) 0) 299) (error "fut-boom") 1)))
+         (e1 (xa-try (lambda () (force f))))
+         (e2 (xa-try (lambda () (force f))))
+         (e3 (xa-try (lambda () (par-let ((a (nest 300 nil)) (b (error "plet-boom"))) (list a b)))))
+         (e4 (xa-try (lambda () (pmap (lambda (x) (if (= x 2) (error "pmap-boom") (nest 300 nil))) (list 1 2 3)))))
+         (e5 (xa-try (lambda () (pfold (lambda (x) (if (= x 50) (error "pfold-boom") (nest 300 nil)))
+                                       (lambda (a b) b) nil (apply vec (nest-iota 64 nil))))))
+         (ok (xa-try (lambda () (depth (car (pmap (lambda (x) (nest 300 nil)) (list 1 2))) 0)))))
+    (list e1 e2 e3 e4 e5 ok)))
+(def nest-iota ((i i64) acc) (if (= i 0) acc (nest-iota (- i 1) (cons i acc))))

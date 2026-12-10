@@ -1,0 +1,580 @@
+;;; lib/ml/recsys_serve_pool.aln -- Pure rollback-safe LRU bucketed CUDA-Graph serving pool for RecSys.
+;;;
+;;; 100% pure (--caps none, zero !dyn). Routes dynamic online serving batch sizes B (1..max_bucket)
+;;; to the smallest configured bucket B_cap >= B, manages a deterministic LRU plan-handle cache with
+;;; post-compile victim eviction (preserving the existing cache intact if plan compilation fails),
+;;; tracks serving telemetry and bounded-window latency percentiles (p50/p95/p99/mean/serial_qps),
+;;; and provides zero-pad dense/offset/index packers and active output slicers.
+
+(module ml.recsys_serve_pool
+  (export BucketRoute make-bucketroute bucketroute-p
+          bucketroute-bucket-cap bucketroute-actual-b bucketroute-pad-rows
+          bucketroute-slice-start bucketroute-slice-end
+          ServePoolEntry make-servepoolentry servepoolentry-p
+          servepoolentry-bucket servepoolentry-handle
+          servepoolentry-last-used servepoolentry-use-count
+          ServeLookupRes make-servelookupres servelookupres-p
+          servelookupres-hit servelookupres-route servelookupres-handle servelookupres-pool
+          ServePoolLatencyStats make-servepoollatencystats servepoollatencystats-p
+          servepoollatencystats-count servepoollatencystats-p50-us servepoollatencystats-p95-us
+          servepoollatencystats-p99-us servepoollatencystats-mean-us servepoollatencystats-serial-qps
+          ServePool make-servepool servepool-p
+          servepool-buckets servepool-max-entries servepool-entries servepool-clock
+          servepool-hits servepool-misses servepool-evictions servepool-compile-failures
+          servepool-padded-rows-total servepool-latencies-us servepool-lat-back servepool-lat-count
+          serve-pool-default-buckets serve-pool-max-latency-samples
+          serve-pool-validate-buckets serve-pool-select-bucket
+          serve-pool-init serve-pool-active-entries serve-pool-contains-p serve-pool-cached-buckets
+          serve-pool-lookup serve-pool-evict-plan serve-pool-plan-admit serve-pool-admit
+          serve-pool-record-compile-failure serve-pool-destroy-list
+          serve-pool-latency-sample-count serve-pool-record-latency serve-pool-latency-stats
+          serve-pool-pad-dense-f32 serve-pool-pad-offsets-i32
+          serve-pool-pad-offsets-i64 serve-pool-pad-indices-i64 serve-pool-slice-out-f32)
+
+  ;; ---------------------------------------------------------------------------
+  ;; Data Structures
+  ;; ---------------------------------------------------------------------------
+
+  ;; Routing decision mapping live batch actual-b onto bucket-cap with exact pad count and slice [0, actual-b).
+  (struct BucketRoute
+    (bucket-cap i64)
+    (actual-b i64)
+    (pad-rows i64)
+    (slice-start i64)
+    (slice-end i64))
+
+  ;; One cached bucket plan entry with its daemon plan handle and LRU access metadata.
+  (struct ServePoolEntry
+    (bucket i64)
+    (handle i64)
+    (last-used i64)
+    (use-count i64))
+
+  ;; Lookup outcome pairing hit flag, bucket route, cached plan handle (0 on miss), and updated pool.
+  (struct ServeLookupRes
+    (hit bool)
+    (route BucketRoute)
+    (handle i64)
+    (pool ServePool))
+
+  ;; Latency distribution summary over recorded serving requests in microseconds.
+  ;; serial-qps reports serial per-stream throughput (1e6 / mean-us).
+  (struct ServePoolLatencyStats
+    (count i64)
+    (p50-us f64)
+    (p95-us f64)
+    (p99-us f64)
+    (mean-us f64)
+    (serial-qps f64))
+
+  ;; Immutable LRU serving pool state holding MRU-ordered entries, counters, and bounded FIFO latency ring.
+  (struct ServePool
+    (buckets (list i64))
+    (max-entries i64)
+    (entries (list ServePoolEntry))
+    (clock i64)
+    (hits i64)
+    (misses i64)
+    (evictions i64)
+    (compile-failures i64)
+    (padded-rows-total i64)
+    (latencies-us (list f64))
+    (lat-back (list f64))
+    (lat-count i64))
+
+  ;; ---------------------------------------------------------------------------
+  ;; Bucket Validation & Routing
+  ;; ---------------------------------------------------------------------------
+
+  ;; Standard power-of-two serving bucket ladder covering B = 1..4096.
+  (def serve-pool-default-buckets () -> (list i64)
+    (list 1 2 4 8 16 32 64 128 256 512 1024 2048 4096))
+
+  ;; Maximum retained latency samples in the bounded FIFO ring window for O(1) memory and stats.
+  (def serve-pool-max-latency-samples () -> i64
+    4096)
+
+  ;; Checks that remaining buckets are positive and strictly greater than prev.
+  (def- validate-buckets-loop ((bs (list i64)) (prev i64)) -> str
+    (cond
+      ((null bs) "")
+      ((fx<= (car bs) 0) "bucket sizes must be >= 1")
+      ((fx<= (car bs) prev) "buckets must be strictly ascending and unique")
+      (t (validate-buckets-loop (cdr bs) (car bs)))))
+
+  ;; Validates a bucket list, returning "" when valid or a descriptive error message.
+  (def serve-pool-validate-buckets ((buckets (list i64))) -> str
+    (if (null buckets)
+      "buckets must be non-empty"
+      (validate-buckets-loop buckets 0)))
+
+  ;; Finds the smallest bucket >= b in a validated strictly ascending list, or 0 if b exceeds max.
+  (def- find-bucket-loop ((bs (list i64)) (b i64)) -> i64
+    (cond
+      ((null bs) 0)
+      ((fx>= (car bs) b) (car bs))
+      (t (find-bucket-loop (cdr bs) b))))
+
+  ;; Returns t when target appears in a sorted bucket list.
+  (def- bucket-member-p ((bs (list i64)) (target i64)) -> bool
+    (cond
+      ((null bs) nil)
+      ((fx= (car bs) target) t)
+      ((fx> (car bs) target) nil)
+      (t (bucket-member-p (cdr bs) target))))
+
+  ;; Maps live batch b to the smallest configured bucket B_cap >= b with pad count and active slice [0, b).
+  (def serve-pool-select-bucket ((buckets (list i64)) (b i64)) -> (pair sym any)
+    (let ((berr (serve-pool-validate-buckets buckets)))
+      (cond
+        ((not (equal berr "")) (cons 'err (cat "serve-pool-select-bucket: " berr)))
+        ((fx< b 1) (cons 'err (cat "serve-pool-select-bucket: batch size must be >= 1, got " (str b))))
+        (t
+         (let ((cap (find-bucket-loop buckets b)))
+           (if (fx= cap 0)
+             (cons 'err (cat "serve-pool-select-bucket: batch size " (str b) " exceeds max bucket"))
+             (cons 'ok (make-bucketroute cap b (fx- cap b) 0 b))))))))
+
+  ;; ---------------------------------------------------------------------------
+  ;; Pool Construction & Queries
+  ;; ---------------------------------------------------------------------------
+
+  ;; Initializes an empty rollback-safe LRU ServePool after validating buckets and capacity.
+  (def serve-pool-init ((buckets (list i64)) (max-entries i64)) -> (pair sym any)
+    (let ((berr (serve-pool-validate-buckets buckets)))
+      (cond
+        ((not (equal berr "")) (cons 'err (cat "serve-pool-init: " berr)))
+        ((fx< max-entries 1) (cons 'err "serve-pool-init: max-entries must be >= 1"))
+        (t (cons 'ok (make-servepool buckets max-entries nil 0 0 0 0 0 0 nil nil 0))))))
+
+  ;; Clones pool with updated entry list, clock, and telemetry counters while preserving latency ring.
+  (def- with-pool-state ((pool ServePool) (entries (list ServePoolEntry)) (clk i64)
+                         (hits i64) (misses i64) (evictions i64)
+                         (compile-failures i64) (pad-tot i64)) -> ServePool
+    (make-servepool (servepool-buckets pool)
+                    (servepool-max-entries pool)
+                    entries clk hits misses evictions compile-failures pad-tot
+                    (servepool-latencies-us pool)
+                    (servepool-lat-back pool)
+                    (servepool-lat-count pool)))
+
+  ;; Number of currently cached bucket plans in the pool.
+  (def serve-pool-active-entries ((pool ServePool)) -> i64
+    (length (servepool-entries pool)))
+
+  ;; Finds the entry for bucket in entries, or nil when absent.
+  (def- find-entry ((es (list ServePoolEntry)) (bucket i64)) -> (? ServePoolEntry)
+    (cond
+      ((null es) nil)
+      ((fx= (servepoolentry-bucket (car es)) bucket) (car es))
+      (t (find-entry (cdr es) bucket))))
+
+  ;; Returns the bucket owning handle in entries, or 0 when no entry holds handle.
+  (def- find-handle-bucket ((es (list ServePoolEntry)) (handle i64)) -> i64
+    (cond
+      ((null es) 0)
+      ((fx= (servepoolentry-handle (car es)) handle) (servepoolentry-bucket (car es)))
+      (t (find-handle-bucket (cdr es) handle))))
+
+  ;; Returns t when bucket currently has a cached plan in pool.
+  (def serve-pool-contains-p ((pool ServePool) (bucket i64)) -> bool
+    (not (null (find-entry (servepool-entries pool) bucket))))
+
+  ;; Returns the list of cached bucket capacities in MRU-to-LRU order.
+  (def- entry-buckets-loop ((es (list ServePoolEntry)) (acc (list i64))) -> (list i64)
+    (if (null es) (reverse acc)
+      (entry-buckets-loop (cdr es) (cons (servepoolentry-bucket (car es)) acc))))
+
+  ;; Returns all currently cached bucket capacities in MRU-to-LRU order.
+  (def serve-pool-cached-buckets ((pool ServePool)) -> (list i64)
+    (entry-buckets-loop (servepool-entries pool) nil))
+
+  ;; Removes the first entry matching bucket while preserving relative order of all other entries.
+  (def- remove-entry ((es (list ServePoolEntry)) (bucket i64)
+                      (acc (list ServePoolEntry))) -> (list ServePoolEntry)
+    (cond
+      ((null es) (reverse acc))
+      ((fx= (servepoolentry-bucket (car es)) bucket)
+       (append (reverse acc) (cdr es)))
+      (t (remove-entry (cdr es) bucket (cons (car es) acc)))))
+
+  ;; Drops the last (LRU) entry from a non-empty MRU-ordered list, returning (victim . remaining).
+  (def- drop-lru-tail ((es (list ServePoolEntry))
+                       (acc (list ServePoolEntry))) -> (pair ServePoolEntry (list ServePoolEntry))
+    (if (null (cdr es))
+      (cons (car es) (reverse acc))
+      (drop-lru-tail (cdr es) (cons (car es) acc))))
+
+  ;; Returns the last (LRU) entry from a non-empty MRU-ordered list without modifying the list.
+  (def- peek-lru-tail ((es (list ServePoolEntry))) -> ServePoolEntry
+    (if (null (cdr es)) (car es) (peek-lru-tail (cdr es))))
+
+  ;; ---------------------------------------------------------------------------
+  ;; Rollback-Safe LRU Lookup, Eviction Preview, Post-Compile Admit & Teardown
+  ;; ---------------------------------------------------------------------------
+
+  ;; Routes live batch b and checks the LRU cache without ever pre-evicting on miss.
+  ;; On hit, promotes the entry to MRU and records hit + padded rows; on miss, increments misses only.
+  (def serve-pool-lookup ((pool ServePool) (b i64)) -> (pair sym any)
+    (let ((rr (serve-pool-select-bucket (servepool-buckets pool) b)))
+      (if (eq (car rr) 'err)
+        rr
+        (let* ((route (cdr rr))
+               (cap (bucketroute-bucket-cap route))
+               (pad (bucketroute-pad-rows route))
+               (found (find-entry (servepool-entries pool) cap))
+               (clk (fx+ (servepool-clock pool) 1)))
+          (if (null found)
+            (let ((p1 (with-pool-state pool (servepool-entries pool) clk
+                                       (servepool-hits pool) (fx+ (servepool-misses pool) 1)
+                                       (servepool-evictions pool) (servepool-compile-failures pool)
+                                       (servepool-padded-rows-total pool))))
+              (cons 'ok (make-servelookupres nil route 0 p1)))
+            (let* ((touched (make-servepoolentry cap
+                                                 (servepoolentry-handle found)
+                                                 clk
+                                                 (fx+ (servepoolentry-use-count found) 1)))
+                   (rest (remove-entry (servepool-entries pool) cap nil))
+                   (p1 (with-pool-state pool (cons touched rest) clk
+                                        (fx+ (servepool-hits pool) 1) (servepool-misses pool)
+                                        (servepool-evictions pool) (servepool-compile-failures pool)
+                                        (fx+ (servepool-padded-rows-total pool) pad))))
+              (cons 'ok (make-servelookupres t route (servepoolentry-handle found) p1))))))))
+
+  ;; Non-mutating eviction preview: returns the LRU victim entry that admitting bucket would displace, or nil.
+  (def serve-pool-evict-plan ((pool ServePool) (bucket i64)) -> (pair sym any)
+    (cond
+      ((fx< (servepool-max-entries pool) 1)
+       (cons 'err "serve-pool-evict-plan: pool max-entries must be >= 1"))
+      ((not (bucket-member-p (servepool-buckets pool) bucket))
+       (cons 'err (cat "serve-pool-evict-plan: bucket " (str bucket) " not configured")))
+      ((not (null (find-entry (servepool-entries pool) bucket)))
+       (cons 'ok nil))
+      ((fx< (length (servepool-entries pool)) (servepool-max-entries pool))
+       (cons 'ok nil))
+      (t (cons 'ok (peek-lru-tail (servepool-entries pool))))))
+
+  ;; Admits a newly compiled plan handle after compilation succeeds, returning (ok . (victim-handle-or-nil . new-pool)).
+  ;; Callers only invoke this after PLAN_CREATE succeeds, so compile failures never evict cached plans.
+  (def serve-pool-plan-admit ((pool ServePool) (bucket i64) (handle i64) (pad-rows i64)) -> (pair sym any)
+    (let ((owner-b (find-handle-bucket (servepool-entries pool) handle)))
+      (cond
+        ((fx< (servepool-max-entries pool) 1)
+         (cons 'err "serve-pool-plan-admit: pool max-entries must be >= 1"))
+        ((not (bucket-member-p (servepool-buckets pool) bucket))
+         (cons 'err (cat "serve-pool-plan-admit: bucket " (str bucket) " not configured")))
+        ((fx<= handle 0)
+         (cons 'err "serve-pool-plan-admit: handle must be > 0"))
+        ((fx< pad-rows 0)
+         (cons 'err "serve-pool-plan-admit: pad-rows must be >= 0"))
+        ((and (fx> owner-b 0) (not (fx= owner-b bucket)))
+         (cons 'err (cat "serve-pool-plan-admit: handle " (str handle)
+                         " already cached under bucket " (str owner-b))))
+        (t
+         (let* ((es (servepool-entries pool))
+                (clk (fx+ (servepool-clock pool) 1))
+                (existing (find-entry es bucket))
+                (new-entry (make-servepoolentry bucket handle clk 1))
+                (pad-tot (fx+ (servepool-padded-rows-total pool) pad-rows)))
+           (cond
+             ((not (null existing))
+              (let* ((old-h (servepoolentry-handle existing))
+                     (victim (if (fx= old-h handle) nil old-h))
+                     (rest (remove-entry es bucket nil))
+                     (p1 (with-pool-state pool (cons new-entry rest) clk
+                                          (servepool-hits pool) (servepool-misses pool)
+                                          (servepool-evictions pool) (servepool-compile-failures pool)
+                                          pad-tot)))
+                (cons 'ok (cons victim p1))))
+             ((fx< (length es) (servepool-max-entries pool))
+              (let ((p1 (with-pool-state pool (cons new-entry es) clk
+                                         (servepool-hits pool) (servepool-misses pool)
+                                         (servepool-evictions pool) (servepool-compile-failures pool)
+                                         pad-tot)))
+                (cons 'ok (cons nil p1))))
+             (t
+              (let* ((ev (drop-lru-tail es nil))
+                     (victim-h (servepoolentry-handle (car ev)))
+                     (kept (cdr ev))
+                     (p1 (with-pool-state pool (cons new-entry kept) clk
+                                          (servepool-hits pool) (servepool-misses pool)
+                                          (fx+ (servepool-evictions pool) 1)
+                                          (servepool-compile-failures pool) pad-tot)))
+                (cons 'ok (cons victim-h p1))))))))))
+
+  ;; Admits a newly compiled plan handle with zero pad-row increment, returning (ok . (victim-handle-or-nil . new-pool)).
+  (def serve-pool-admit ((pool ServePool) (bucket i64) (handle i64)) -> (pair sym any)
+    (serve-pool-plan-admit pool bucket handle 0))
+
+  ;; Records a plan compilation failure while keeping all cached entries untouched for rollback safety.
+  (def serve-pool-record-compile-failure ((pool ServePool)) -> ServePool
+    (with-pool-state pool (servepool-entries pool) (fx+ (servepool-clock pool) 1)
+                     (servepool-hits pool) (servepool-misses pool)
+                     (servepool-evictions pool) (fx+ (servepool-compile-failures pool) 1)
+                     (servepool-padded-rows-total pool)))
+
+  ;; Collects all active plan handles from entries in deterministic MRU-to-LRU order.
+  (def- collect-handles-loop ((es (list ServePoolEntry)) (acc (list i64))) -> (list i64)
+    (if (null es) (reverse acc)
+      (collect-handles-loop (cdr es) (cons (servepoolentry-handle (car es)) acc))))
+
+  ;; Extracts all live plan handles to free and returns (handles . emptied-pool).
+  (def serve-pool-destroy-list ((pool ServePool)) -> (pair (list i64) ServePool)
+    (let ((hs (collect-handles-loop (servepool-entries pool) nil))
+          (empty (with-pool-state pool nil (fx+ (servepool-clock pool) 1)
+                                  (servepool-hits pool) (servepool-misses pool)
+                                  (servepool-evictions pool) (servepool-compile-failures pool)
+                                  (servepool-padded-rows-total pool))))
+      (cons hs empty)))
+
+  ;; ---------------------------------------------------------------------------
+  ;; Bounded Latency Ring & Percentile Statistics (p50 / p95 / p99 / mean / serial_qps)
+  ;; ---------------------------------------------------------------------------
+
+  ;; True when x is finite (neither NaN nor +/-Inf).
+  (def- f64-finite-p ((x f64)) -> bool
+    (and (f64= x x) (f64= (f64- x x) 0.0)))
+
+  ;; Number of latency samples currently retained in the bounded FIFO ring window.
+  (def serve-pool-latency-sample-count ((pool ServePool)) -> i64
+    (servepool-lat-count pool))
+
+  ;; Records one non-negative finite serving latency sample in microseconds into the bounded FIFO ring.
+  ;; Evicts the oldest sample in amortized O(1) once serve-pool-max-latency-samples is reached.
+  (def serve-pool-record-latency ((pool ServePool) (lat-us f64)) -> (pair sym any)
+    (if (or (not (f64-finite-p lat-us)) (f64< lat-us 0.0))
+      (cons 'err "serve-pool-record-latency: latency must be finite and >= 0")
+      (let* ((front (servepool-latencies-us pool))
+             (back (servepool-lat-back pool))
+             (cnt (servepool-lat-count pool))
+             (cap (serve-pool-max-latency-samples)))
+        (cond
+          ((fx< cnt cap)
+           (cons 'ok (make-servepool (servepool-buckets pool) (servepool-max-entries pool)
+                                     (servepool-entries pool) (servepool-clock pool)
+                                     (servepool-hits pool) (servepool-misses pool)
+                                     (servepool-evictions pool) (servepool-compile-failures pool)
+                                     (servepool-padded-rows-total pool)
+                                     (cons lat-us front) back (fx+ cnt 1))))
+          ((not (null back))
+           (cons 'ok (make-servepool (servepool-buckets pool) (servepool-max-entries pool)
+                                     (servepool-entries pool) (servepool-clock pool)
+                                     (servepool-hits pool) (servepool-misses pool)
+                                     (servepool-evictions pool) (servepool-compile-failures pool)
+                                     (servepool-padded-rows-total pool)
+                                     (cons lat-us front) (cdr back) cnt)))
+          (t
+           (let ((rev-back (cdr (reverse front))))
+             (cons 'ok (make-servepool (servepool-buckets pool) (servepool-max-entries pool)
+                                       (servepool-entries pool) (servepool-clock pool)
+                                       (servepool-hits pool) (servepool-misses pool)
+                                       (servepool-evictions pool) (servepool-compile-failures pool)
+                                       (servepool-padded-rows-total pool)
+                                       (list lat-us) rev-back cnt))))))))
+
+  ;; Merges two ascending f64 lists into one ascending list.
+  (def- merge-f64 ((a (list f64)) (b (list f64)) (acc (list f64))) -> (list f64)
+    (cond
+      ((null a) (append (reverse acc) b))
+      ((null b) (append (reverse acc) a))
+      ((not (f64> (car a) (car b))) (merge-f64 (cdr a) b (cons (car a) acc)))
+      (t (merge-f64 a (cdr b) (cons (car b) acc)))))
+
+  ;; Splits a list into two halves for bottom-up/top-down merge sort.
+  (def- split-f64 ((xs (list f64)) (a (list f64)) (b (list f64))) -> (pair (list f64) (list f64))
+    (if (null xs)
+      (cons a b)
+      (split-f64 (cdr xs) b (cons (car xs) a))))
+
+  ;; Sorts a list of finite f64 values in ascending order.
+  (def- sort-f64 ((xs (list f64))) -> (list f64)
+    (if (or (null xs) (null (cdr xs)))
+      xs
+      (let ((sp (split-f64 xs nil nil)))
+        (merge-f64 (sort-f64 (car sp)) (sort-f64 (cdr sp)) nil))))
+
+  ;; Copies a list of f64 values into a packed f64-vec while summing all values.
+  (def- fill-sorted-f64v ((xs (list f64)) (v !f64-vec) (i i64) (sum f64)) -> (pair f64-vec f64)
+    (if (null xs)
+      (cons v sum)
+      (let* ((x (car xs))
+             ((v1 !f64-vec) (put v i x)))
+        (fill-sorted-f64v (cdr xs) v1 (fx+ i 1) (f64+ sum x)))))
+
+  ;; Computes nearest-rank percentile index in [0, n - 1] for integer percentage pct (1..100).
+  (def- pct-index ((n i64) (pct i64)) -> i64
+    (let* ((num (fx+ (fx* n pct) 99))
+           (rank (fx/ num 100))
+           (idx (fx- rank 1)))
+      (cond
+        ((fx< idx 0) 0)
+        ((fx>= idx n) (fx- n 1))
+        (t idx))))
+
+  ;; Computes exact p50, p95, p99, mean_us, and serial_qps (1e6 / mean_us) over retained ring samples.
+  (def serve-pool-latency-stats ((pool ServePool)) -> (pair sym any)
+    (let* ((xs (append (servepool-latencies-us pool) (servepool-lat-back pool)))
+           (n (length xs)))
+      (if (fx<= n 0)
+        (cons 'err "serve-pool-latency-stats: no latency samples recorded")
+        (let* ((sorted (sort-f64 xs))
+               (packed (fill-sorted-f64v sorted (f64-vec-make n 0.0) 0 0.0))
+               (sv (car packed))
+               (sum (cdr packed))
+               (mean (f64/ sum (f64 n)))
+               (p50 (at sv (pct-index n 50)))
+               (p95 (at sv (pct-index n 95)))
+               (p99 (at sv (pct-index n 99)))
+               (serial-qps (if (f64> mean 0.0) (f64/ 1000000.0 mean) 0.0)))
+          (cons 'ok (make-servepoollatencystats n p50 p95 p99 mean serial-qps))))))
+
+  ;; ---------------------------------------------------------------------------
+  ;; Zero-Pad Request Packing & Active Output Slicing Helpers
+  ;; ---------------------------------------------------------------------------
+
+  ;; True when a * b fits safely below 2^31 for packed vector lengths.
+  (def- safe-mul-p ((a i64) (b i64)) -> bool
+    (and (fx>= a 0) (fx>= b 0)
+         (or (fx= b 0) (fx<= a (fx/ 2147483647 b)))))
+
+  ;; Copies n f32 elements from src[0..n) into dst[0..n).
+  (def- copy-f32-loop ((src f32-vec) (dst !f32-vec) (i i64) (n i64)) -> f32-vec
+    (if (fx>= i n)
+      dst
+      (let (((d1 !f32-vec) (put dst i (at src i))))
+        (copy-f32-loop src d1 (fx+ i 1) n))))
+
+  ;; Zero-pads dense feature matrix [b, dense-in] to [b-cap, dense-in] (zero-copy when b == b-cap).
+  (def serve-pool-pad-dense-f32 ((x f32-vec) (b i64) (b-cap i64) (dense-in i64)) -> (pair sym any)
+    (cond
+      ((or (fx< b 1) (fx< b-cap b) (fx< dense-in 1))
+       (cons 'err "serve-pool-pad-dense-f32: require 1 <= b <= b-cap and dense-in >= 1"))
+      ((not (safe-mul-p b-cap dense-in))
+       (cons 'err "serve-pool-pad-dense-f32: padded element count overflow"))
+      ((not (fx= (len x) (fx* b dense-in)))
+       (cons 'err (cat "serve-pool-pad-dense-f32: expected len " (str (fx* b dense-in))
+                       ", got " (str (len x)))))
+      ((fx= b b-cap) (cons 'ok x))
+      (t
+       (let ((out (copy-f32-loop x (f32-vec-make (fx* b-cap dense-in) 0.0) 0 (fx* b dense-in))))
+         (cons 'ok out)))))
+
+  ;; Validates non-negative monotonic i32 offsets over [0, n).
+  (def- offsets-i32-ok-p ((offs i32-vec) (i i64) (n i64) (prev i64)) -> bool
+    (if (fx>= i n) t
+      (let ((cur (at offs i)))
+        (if (fx< cur prev) nil (offsets-i32-ok-p offs (fx+ i 1) n cur)))))
+
+  ;; Copies b live offsets and b-cap - b empty trailing bag offsets for one table t in i32-vec.
+  (def- pad-table-i32-loop ((src i32-vec) (dst !i32-vec) (sbase i64) (dbase i64)
+                            (j i64) (b i64) (b-cap i64) (end-val i64)) -> !i32-vec
+    (if (fx>= j b-cap)
+      dst
+      (let* ((v (if (fx< j b) (at src (fx+ sbase j)) end-val))
+             ((d1 !i32-vec) (put dst (fx+ dbase j) v)))
+        (pad-table-i32-loop src d1 sbase dbase (fx+ j 1) b b-cap end-val))))
+
+  ;; Pads all n-tables segments from table-major [T, B] + 1 to [T, B_cap] + 1 in i32-vec.
+  (def- pad-offsets-i32-tables ((src i32-vec) (dst !i32-vec) (t-idx i64)
+                                (n-tables i64) (b i64) (b-cap i64)) -> i32-vec
+    (if (fx>= t-idx n-tables)
+      (put dst (fx* n-tables b-cap) (at src (fx* n-tables b)))
+      (let* ((sbase (fx* t-idx b))
+             (dbase (fx* t-idx b-cap))
+             (end-val (at src (fx+ sbase b)))
+             ((d1 !i32-vec) (pad-table-i32-loop src dst sbase dbase 0 b b-cap end-val)))
+        (pad-offsets-i32-tables src d1 (fx+ t-idx 1) n-tables b b-cap))))
+
+  ;; Extends table-major TBE i32 offsets [T*B + 1] to [T*B_cap + 1] with empty trailing bags per table.
+  (def serve-pool-pad-offsets-i32 ((offsets i32-vec) (n-tables i64) (b i64) (b-cap i64)) -> (pair sym any)
+    (cond
+      ((or (fx< n-tables 1) (fx< b 1) (fx< b-cap b))
+       (cons 'err "serve-pool-pad-offsets-i32: require n-tables >= 1 and 1 <= b <= b-cap"))
+      ((not (safe-mul-p n-tables b-cap))
+       (cons 'err "serve-pool-pad-offsets-i32: padded offset count overflow"))
+      ((not (fx= (len offsets) (fx+ (fx* n-tables b) 1)))
+       (cons 'err (cat "serve-pool-pad-offsets-i32: expected len " (str (fx+ (fx* n-tables b) 1))
+                       ", got " (str (len offsets)))))
+      ((not (offsets-i32-ok-p offsets 0 (len offsets) 0))
+       (cons 'err "serve-pool-pad-offsets-i32: offsets must be non-negative and monotonic"))
+      ((fx= b b-cap) (cons 'ok offsets))
+      (t
+       (let (((dst !i32-vec) (i32-vec-make (fx+ (fx* n-tables b-cap) 1) 0)))
+         (cons 'ok (pad-offsets-i32-tables offsets dst 0 n-tables b b-cap))))))
+
+  ;; Validates non-negative monotonic i64 offsets over [0, n).
+  (def- offsets-i64-ok-p ((offs i64-vec) (i i64) (n i64) (prev i64)) -> bool
+    (if (fx>= i n) t
+      (let ((cur (at offs i)))
+        (if (fx< cur prev) nil (offsets-i64-ok-p offs (fx+ i 1) n cur)))))
+
+  ;; Copies b live offsets and b-cap - b empty trailing bag offsets for one table t in i64-vec.
+  (def- pad-table-i64-loop ((src i64-vec) (dst !i64-vec) (sbase i64) (dbase i64)
+                            (j i64) (b i64) (b-cap i64) (end-val i64)) -> !i64-vec
+    (if (fx>= j b-cap)
+      dst
+      (let* ((v (if (fx< j b) (at src (fx+ sbase j)) end-val))
+             ((d1 !i64-vec) (put dst (fx+ dbase j) v)))
+        (pad-table-i64-loop src d1 sbase dbase (fx+ j 1) b b-cap end-val))))
+
+  ;; Pads all n-tables segments from table-major [T, B] + 1 to [T, B_cap] + 1 in i64-vec.
+  (def- pad-offsets-i64-tables ((src i64-vec) (dst !i64-vec) (t-idx i64)
+                                (n-tables i64) (b i64) (b-cap i64)) -> i64-vec
+    (if (fx>= t-idx n-tables)
+      (put dst (fx* n-tables b-cap) (at src (fx* n-tables b)))
+      (let* ((sbase (fx* t-idx b))
+             (dbase (fx* t-idx b-cap))
+             (end-val (at src (fx+ sbase b)))
+             ((d1 !i64-vec) (pad-table-i64-loop src dst sbase dbase 0 b b-cap end-val)))
+        (pad-offsets-i64-tables src d1 (fx+ t-idx 1) n-tables b b-cap))))
+
+  ;; Extends table-major TBE i64 offsets [T*B + 1] to [T*B_cap + 1] with empty trailing bags per table.
+  (def serve-pool-pad-offsets-i64 ((offsets i64-vec) (n-tables i64) (b i64) (b-cap i64)) -> (pair sym any)
+    (cond
+      ((or (fx< n-tables 1) (fx< b 1) (fx< b-cap b))
+       (cons 'err "serve-pool-pad-offsets-i64: require n-tables >= 1 and 1 <= b <= b-cap"))
+      ((not (safe-mul-p n-tables b-cap))
+       (cons 'err "serve-pool-pad-offsets-i64: padded offset count overflow"))
+      ((not (fx= (len offsets) (fx+ (fx* n-tables b) 1)))
+       (cons 'err (cat "serve-pool-pad-offsets-i64: expected len " (str (fx+ (fx* n-tables b) 1))
+                       ", got " (str (len offsets)))))
+      ((not (offsets-i64-ok-p offsets 0 (len offsets) 0))
+       (cons 'err "serve-pool-pad-offsets-i64: offsets must be non-negative and monotonic"))
+      ((fx= b b-cap) (cons 'ok offsets))
+      (t
+       (let (((dst !i64-vec) (i64-vec-make (fx+ (fx* n-tables b-cap) 1) 0)))
+         (cons 'ok (pad-offsets-i64-tables offsets dst 0 n-tables b b-cap))))))
+
+  ;; Copies n i64 elements from src[0..n) into dst[0..n).
+  (def- copy-i64-loop ((src i64-vec) (dst !i64-vec) (i i64) (n i64)) -> i64-vec
+    (if (fx>= i n)
+      dst
+      (let (((d1 !i64-vec) (put dst i (at src i))))
+        (copy-i64-loop src d1 (fx+ i 1) n))))
+
+  ;; Zero-pads sparse embedding indices i64-vec of length nnz to fixed bucket capacity nnz-cap
+  ;; (zero-copy when nnz == nnz-cap) so CUDA-Graph input signatures stay fixed across hits.
+  (def serve-pool-pad-indices-i64 ((indices i64-vec) (nnz-cap i64)) -> (pair sym any)
+    (let ((nnz (len indices)))
+      (cond
+        ((or (fx< nnz-cap 1) (fx< nnz-cap nnz))
+         (cons 'err "serve-pool-pad-indices-i64: require nnz-cap >= max(1, len(indices))"))
+        ((fx= nnz nnz-cap) (cons 'ok indices))
+        (t
+         (let ((out (copy-i64-loop indices (i64-vec-make nnz-cap 0) 0 nnz)))
+           (cons 'ok out))))))
+
+  ;; Slices the active [0, b) output rows out of a bucket-padded [b-cap, out-cols] f32-vec.
+  (def serve-pool-slice-out-f32 ((y f32-vec) (b i64) (b-cap i64) (out-cols i64)) -> (pair sym any)
+    (cond
+      ((or (fx< b 1) (fx< b-cap b) (fx< out-cols 1))
+       (cons 'err "serve-pool-slice-out-f32: require 1 <= b <= b-cap and out-cols >= 1"))
+      ((not (safe-mul-p b-cap out-cols))
+       (cons 'err "serve-pool-slice-out-f32: padded element count overflow"))
+      ((not (fx= (len y) (fx* b-cap out-cols)))
+       (cons 'err (cat "serve-pool-slice-out-f32: expected len " (str (fx* b-cap out-cols))
+                       ", got " (str (len y)))))
+      ((fx= b b-cap) (cons 'ok y))
+      (t
+       (let ((out (copy-f32-loop y (f32-vec-make (fx* b out-cols) 0.0) 0 (fx* b out-cols))))
+         (cons 'ok out))))))

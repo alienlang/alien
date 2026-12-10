@@ -1,0 +1,1 @@
+COMPILE-ERROR: argument to want-str expected str, got i64

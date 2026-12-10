@@ -1,0 +1,379 @@
+#!/usr/bin/env alien-run
+;;; bench/touch/render_iteration_gif.aln -- Alien-First driver for rendering
+;;; and verifying AlienTouch vs Native side-by-side 1:1 iteration GIFs
+;;; (including 50 FPS high-FPS README GIFs transcoded from 60 FPS MP4 captures).
+;;;
+;;; Usage:
+;;;   build/alien-run --lib-dir lib bench/touch/render_iteration_gif.aln --check
+;;;   build/alien-run --lib-dir lib bench/touch/render_iteration_gif.aln --combine \
+;;;       [--top <ios.gif>] [--bottom <android.gif>] [--out <combined.gif>] \
+;;;       [--layout <3pane|stack>] [--timings-ios <json>] [--timings-android <json>] [--step <N>]
+;;;   build/alien-run --lib-dir lib bench/touch/render_iteration_gif.aln \
+;;;       [--frames-ios <dir>] [--timings-ios <json>] \
+;;;       [--frames-android <dir>] [--timings-android <json>]
+;;;   build/alien-run --lib-dir lib bench/touch/render_iteration_gif.aln \
+;;;       [--mp4-ios <file.mp4>] [--mp4-android <file.mp4>] [--ffmpeg <bin>]
+
+(import sh :as sh)
+(import str :as s)
+
+;; Walk upward from dir to locate the Alien repo root containing Makefile and bench/touch/.
+(def- find-repo-root ((dir (? str))) -> (? str) !fs-ro
+  (cond
+    ((or (null dir) (equal dir "")) nil)
+    ((and (sh/file-p (sh/path-join dir "Makefile"))
+          (sh/dir-p (sh/path-join dir "bench/touch")))
+     dir)
+    (t (let ((p (sh/dirname dir)))
+         (if (or (equal p dir) (equal p "")) nil (find-repo-root p))))))
+
+;; Resolve the repo root from ALIEN_SCRIPT_PATH first, falling back to cwd.
+(def- resolve-repo-root () -> str (!fs-ro !exec)
+  (let* ((script (sh/getenv "ALIEN_SCRIPT_PATH"))
+         (from-script (if (null script) nil (find-repo-root (sh/dirname script))))
+         (cwd (sh/cwd))
+         (from-cwd (find-repo-root cwd)))
+    (cond
+      ((not (null from-script)) from-script)
+      ((not (null from-cwd)) from-cwd)
+      ((not (null cwd)) cwd)
+      (t "."))))
+
+;; Check whether a file starts with the GIF89a header and ends with trailer ';'.
+(def- valid-gif-p ((path str)) -> bool (!fs-ro !try)
+  (if (not (sh/file-p path))
+      nil
+      (let* ((data (sh/read-file-or path ""))
+             (n (len data)))
+        (and (> n 64)
+             (s/starts-with data "GIF89a")
+             (= (byte data (- n 1)) 59)))))
+
+;; Validate that a timing JSON file exists and carries required schema keys.
+(def- valid-timings-p ((path str) (native-key str)) -> bool (!fs-ro !try)
+  (if (not (sh/file-p path))
+      nil
+      (let ((txt (sh/read-file-or path "")))
+        (and (s/contains txt "\"alien\"")
+             (s/contains txt "\"edit_to_patch_ms\"")
+             (s/contains txt native-key)
+             (s/contains txt "\"total_ms\"")))))
+
+;; Resolve an available C11 compiler for building the zlib PNG/GIF helper.
+(def- pick-cc () -> (? str) (!fs-ro !exec)
+  (let ((c1 (sh/which "clang")))
+    (if (not (null c1))
+        c1
+        (let ((c2 (sh/which "cc")))
+          (if (not (null c2)) c2 (sh/which "gcc"))))))
+
+;; Compile bench/touch/render_iteration_gif.c into a session-unique binary path.
+(def- build-renderer ((root str) (bin str)) -> bool (!io !fs-ro !exec)
+  (let ((cc (pick-cc)))
+    (if (null cc)
+        (progn
+          (print "[FAIL] render_iteration_gif: no C compiler (clang/cc/gcc) found")
+          nil)
+        (let* ((argv (list cc "-std=c11" "-O2" "-Wall" "-Wextra" "-Werror"
+                           (sh/path-join root "bench/touch/render_iteration_gif.c") "-lz" "-lm" "-o" bin))
+               (res (sh/exec-cmd argv "")))
+          (if (= (at res 0) 0)
+              t
+              (progn
+                (print (cat "[FAIL] compile renderer: " (at res 2)))
+                nil))))))
+
+;; Render one platform GIF from real captured frames and verified JSON timings.
+(def- render-one ((bin str) (plat str) (timings str) (frames-dir str) (out-gif str)) -> bool (!io !fs-ro !exec)
+  (if (not (sh/file-p timings))
+      (progn
+        (print (cat "[FAIL] missing timings JSON: " timings))
+        nil)
+      (let* ((argv (list bin "--platform" plat "--timings" timings
+                         "--frames-dir" frames-dir "--out" out-gif))
+             (res (sh/exec-cmd argv "")))
+        (if (= (at res 0) 0)
+            (progn
+              (print (s/trim (at res 1)))
+              t)
+            (progn
+              (print (cat "[FAIL] render " plat ": " (at res 2)))
+              nil)))))
+
+;; Copy an updated timing JSON into bench/touch/ after validation when source differs.
+(def- sync-timings ((src str) (dst str)) -> bool (!fs-ro !fs !try)
+  (cond
+    ((equal src dst) (sh/file-p dst))
+    ((not (sh/file-p src)) nil)
+    (t
+     (let ((txt (sh/read-file-or src "")))
+       (if (= (len txt) 0) nil (sh/write-atomic dst txt nil))))))
+
+;; Extract a numeric JSON field value (e.g. "edit_to_patch_ms": 13.42 -> "13.42").
+(def- json-num-field ((txt str) (key str)) -> str
+  (let* ((pat (cat "\"" key "\""))
+         (pos (s/index-of txt pat)))
+    (if (< pos 0)
+        ""
+        (let* ((after (sub txt (+ pos (len pat)) (len txt)))
+               (colon (s/index-of after ":")))
+          (if (< colon 0)
+              ""
+              (let ((rest (s/trim (sub after (+ colon 1) (len after)))))
+                (json-num-scan rest 0)))))))
+
+;; Scan a numeric JSON literal prefix (optional sign, digits, decimal point) and require a JSON delimiter after it.
+(def- json-num-scan ((txt str) (i i64)) -> str
+  (if (>= i (len txt))
+      (sub txt 0 i)
+      (let ((ch (byte txt i)))
+        (cond
+          ((or (and (>= ch 48) (<= ch 57)) (= ch 46) (= ch 45))
+           (json-num-scan txt (+ i 1)))
+          ((or (= ch 32) (= ch 9) (= ch 10) (= ch 13) (= ch 44) (= ch 125) (= ch 93))
+           (sub txt 0 i))
+          (t "")))))
+
+;; Validate that s[i..n) is a well-formed decimal number with at least one digit and at most one dot.
+(def- numeric-field-loop ((txt str) (i i64) (n i64) (digits i64) (dots i64)) -> bool
+  (if (>= i n)
+      (> digits 0)
+      (let ((ch (byte txt i)))
+        (cond
+          ((and (>= ch 48) (<= ch 57))
+           (numeric-field-loop txt (+ i 1) n (+ digits 1) dots))
+          ((and (= ch 46) (= dots 0))
+           (numeric-field-loop txt (+ i 1) n digits (+ dots 1)))
+          (t nil)))))
+
+;; Return t iff v is a non-empty valid numeric timing string (rejecting empty/malformed values).
+(def- numeric-field-p ((v str)) -> bool
+  (let ((n (len v)))
+    (cond
+      ((= n 0) nil)
+      ((= (byte v 0) 45) (numeric-field-loop v 1 n 0 0))
+      (t (numeric-field-loop v 0 n 0 0)))))
+
+;; Compute the deterministic README combined-GIF freshness signature; returns "" if any field is invalid.
+(def- timings-signature ((t-ios str) (t-and str)) -> str (!fs-ro !try)
+  (let* ((ji (sh/read-file-or t-ios ""))
+         (ja (sh/read-file-or t-and ""))
+         (i1 (json-num-field ji "edit_to_patch_ms"))
+         (i2 (json-num-field ji "gesture_p50_us"))
+         (i3 (json-num-field ji "scroll_p50_us"))
+         (a1 (json-num-field ja "edit_to_patch_ms"))
+         (a2 (json-num-field ja "gesture_p50_us"))
+         (a3 (json-num-field ja "scroll_p50_us")))
+    (if (and (numeric-field-p i1) (numeric-field-p i2) (numeric-field-p i3)
+             (numeric-field-p a1) (numeric-field-p a2) (numeric-field-p a3))
+        (cat "ALIENTOUCH_SIG:ios=" i1 "/" i2 "/" i3 ";and=" a1 "/" a2 "/" a3)
+        "")))
+
+;; Verify that the committed README combined GIF carries a non-empty, valid timings signature.
+(def- combined-fresh-p ((path str) (t-ios str) (t-and str)) -> bool (!fs-ro !try)
+  (if (not (valid-gif-p path))
+      nil
+      (let ((sig (timings-signature t-ios t-and))
+            (data (sh/read-file-or path "")))
+        (and (> (len sig) 0)
+             (s/contains data sig)))))
+
+;; Verify committed GIFs and timing JSON files under --check mode relative to repo root.
+(def- run-check ((root str)) -> i64 (!io !fs-ro !try)
+  (let* ((ios-g (sh/path-join root "docs/assets/touch-iteration-ios.gif"))
+         (and-g (sh/path-join root "docs/assets/touch-iteration-android.gif"))
+         (cmb-g (sh/path-join root "docs/assets/touch-iteration-combined.gif"))
+         (ios-j (sh/path-join root "bench/touch/iteration_timings_ios.json"))
+         (and-j (sh/path-join root "bench/touch/iteration_timings_android.json"))
+         (ok-ios-g (valid-gif-p ios-g))
+         (ok-and-g (valid-gif-p and-g))
+         (ok-cmb-g (valid-gif-p cmb-g))
+         (ok-cmb-f (combined-fresh-p cmb-g ios-j and-j))
+         (ok-ios-j (valid-timings-p ios-j "\"swiftui\""))
+         (ok-and-j (valid-timings-p and-j "\"native\"")))
+    (print (cat "ios gif:      " (if ok-ios-g "OK" "FAIL")))
+    (print (cat "android gif:  " (if ok-and-g "OK" "FAIL")))
+    (print (cat "combined gif: " (if ok-cmb-g "OK" "FAIL")))
+    (print (cat "combined sig: " (if ok-cmb-f "OK" "FAIL (run --combine to refresh README GIF)")))
+    (print (cat "ios json:     " (if ok-ios-j "OK" "FAIL")))
+    (print (cat "android json: " (if ok-and-j "OK" "FAIL")))
+    (if (and ok-ios-g ok-and-g ok-cmb-g ok-cmb-f ok-ios-j ok-and-j) 0 1)))
+
+;; Parse CLI flag value following flag name, or return fallback when absent.
+(def- arg-val ((args (list str)) (flag str) (fallback str)) -> str
+  (cond
+    ((null args) fallback)
+    ((and (equal (car args) flag) (not (null (cdr args))))
+     (car (cdr args)))
+    (t (arg-val (cdr args) flag fallback))))
+
+;; Check whether a boolean flag is present in argv.
+(def- has-flag-p ((args (list str)) (flag str)) -> bool
+  (cond
+    ((null args) nil)
+    ((equal (car args) flag) t)
+    (t (has-flag-p (cdr args) flag))))
+
+;; Resolve combined layout (--stack vs --layout <v>) using last-flag-wins order to match the C CLI.
+(def- resolve-layout ((args (list str)) (cur str)) -> str
+  (cond
+    ((null args) cur)
+    ((equal (car args) "--stack") (resolve-layout (cdr args) "stack"))
+    ((and (equal (car args) "--layout") (not (null (cdr args))))
+     (resolve-layout (cdr (cdr args)) (car (cdr args))))
+    (t (resolve-layout (cdr args) cur))))
+
+;; Combine iOS and Android GIFs into the README stacked (or 3-pane) GIF with freshness tag.
+(def- run-combine ((root str) (top-gif str) (bot-gif str) (out-gif str) (step str) (layout str)
+                   (width str) (gap str) (t-ios str) (t-and str)) -> i64 (!io !fs-ro !fs !exec !try)
+  (let ((sig (timings-signature t-ios t-and)))
+    (cond
+      ((or (not (sh/file-p top-gif)) (not (sh/file-p bot-gif)))
+       (progn (print (cat "[FAIL] missing source GIF(s): " top-gif " / " bot-gif)) 1))
+      ((= (len sig) 0)
+       (progn (print "[FAIL] missing or non-numeric timing fields for ALIENTOUCH_SIG") 1))
+      (t
+       (sh/with-temp-dir "alien-gif-"
+         (lambda (tmp)
+           (let* ((bin (sh/path-join tmp "render_iteration_gif"))
+                  (built (build-renderer root bin)))
+             (if (not built)
+                 1
+                 (let* ((argv (if (equal layout "stack")
+                                  (list bin "--combine" top-gif bot-gif
+                                        "--out" out-gif "--layout" "stack"
+                                        "--width" width "--gap" gap
+                                        "--step" step "--comment" sig)
+                                  (list bin "--combine" top-gif bot-gif
+                                        "--out" out-gif "--layout" layout
+                                        "--timings-ios" t-ios
+                                        "--timings-android" t-and
+                                        "--step" step "--comment" sig)))
+                        (res (sh/exec-cmd argv "")))
+                   (if (= (at res 0) 0)
+                       (progn
+                         (print (s/trim (at res 1)))
+                         (if (valid-gif-p out-gif) 0 1))
+                       (progn
+                         (print (cat "[FAIL] combine gifs: " (at res 2)))
+                         1)))))))))))
+
+;; Render requested platform GIFs and automatically refresh the combined README GIF.
+(def- render-all ((root str) (frames-ios str) (t-ios str) (frames-and str) (t-and str)) -> i64 (!io !fs-ro !fs !exec !try)
+  (let* ((ios-g (sh/path-join root "docs/assets/touch-iteration-ios.gif"))
+         (and-g (sh/path-join root "docs/assets/touch-iteration-android.gif"))
+         (cmb-g (sh/path-join root "docs/assets/touch-iteration-combined.gif"))
+         (ios-j (sh/path-join root "bench/touch/iteration_timings_ios.json"))
+         (and-j (sh/path-join root "bench/touch/iteration_timings_android.json"))
+         (rendered
+           (sh/with-temp-dir "alien-gif-"
+             (lambda (tmp)
+               (let* ((bin (sh/path-join tmp "render_iteration_gif"))
+                      (built (build-renderer root bin))
+                      (ok-i
+                        (cond
+                          ((not built) nil)
+                          ((= (len frames-ios) 0) t)
+                          (t (and (render-one bin "ios" t-ios frames-ios ios-g)
+                                  (sync-timings t-ios ios-j)))))
+                      (ok-a
+                        (cond
+                          ((not built) nil)
+                          ((= (len frames-and) 0) t)
+                          (t (and (render-one bin "android" t-and frames-and and-g)
+                                  (sync-timings t-and and-j))))))
+                 (and built ok-i ok-a))))))
+    (if (not rendered)
+        1
+        (let ((comb (run-combine root ios-g and-g cmb-g "2" "stack" "800" "16" ios-j and-j)))
+          (if (and (= comb 0) (= (run-check root) 0)) 0 1)))))
+
+;; Transcode a 60 FPS studio MP4 side-by-side capture into a 50 FPS high-FPS
+;; README GIF (840x630, 20 ms frame delay, deterministic bayer_scale=5 palette).
+(def- transcode-mp4-gif ((ffmpeg str) (in-mp4 str) (out-gif str)) -> bool (!io !fs-ro !exec)
+  (if (not (sh/file-p in-mp4))
+      (progn
+        (print (cat "[FAIL] missing input mp4: " in-mp4))
+        nil)
+      (let* ((vf "fps=50,scale=840:-1:flags=lanczos,split[s0][s1];[s0]palettegen=max_colors=256:stats_mode=diff[p];[s1][p]paletteuse=dither=bayer:bayer_scale=5:diff_mode=rectangle")
+             (argv (list ffmpeg "-y" "-v" "error" "-i" in-mp4 "-vf" vf "-loop" "0" out-gif))
+             (res (sh/exec-cmd argv "")))
+        (if (= (at res 0) 0)
+            (progn
+              (print (cat "[OK] transcoded 50 FPS GIF -> " out-gif))
+              t)
+            (progn
+              (print (cat "[FAIL] ffmpeg transcode: " (at res 2)))
+              nil)))))
+
+;; Verify that render_iteration_video.c compiles cleanly with -Wall -Wextra -Werror.
+(def- check-video-compositor ((root str)) -> bool (!io !fs-ro !fs !exec !try)
+  (let ((cc (pick-cc)))
+    (if (null cc)
+        t
+        (sh/with-temp-dir "alien-vid-"
+          (lambda (tmp)
+            (let* ((bin (sh/path-join tmp "render_iteration_video"))
+                   (argv (list cc "-std=c11" "-O2" "-Wall" "-Wextra" "-Werror"
+                               (sh/path-join root "bench/touch/render_iteration_video.c") "-lz" "-lm" "-o" bin))
+                   (res (sh/exec-cmd argv "")))
+              (if (= (at res 0) 0)
+                  t
+                  (progn
+                    (print (cat "[FAIL] compile render_iteration_video.c: " (at res 2)))
+                    nil))))))))
+
+;; Transcode requested 60 FPS MP4 recordings into 50 FPS GIFs and refresh the combined README GIF.
+(def- render-mp4-all ((root str) (ff-arg str) (mp4-ios str) (t-ios str) (mp4-and str) (t-and str)) -> i64 (!io !fs-ro !fs !exec !try)
+  (let* ((ff-opt (if (> (len ff-arg) 0) ff-arg (sh/which "ffmpeg")))
+         (vid-ok (check-video-compositor root))
+         (ios-g (sh/path-join root "docs/assets/touch-iteration-ios.gif"))
+         (and-g (sh/path-join root "docs/assets/touch-iteration-android.gif"))
+         (cmb-g (sh/path-join root "docs/assets/touch-iteration-combined.gif"))
+         (ios-j (sh/path-join root "bench/touch/iteration_timings_ios.json"))
+         (and-j (sh/path-join root "bench/touch/iteration_timings_android.json")))
+    (if (or (null ff-opt) (not vid-ok))
+        (progn
+          (if (null ff-opt) (print "[FAIL] ffmpeg not found (pass --ffmpeg PATH)") nil)
+          1)
+        (let* ((ok-i (if (= (len mp4-ios) 0) t
+                         (and (transcode-mp4-gif ff-opt mp4-ios ios-g)
+                              (sync-timings t-ios ios-j))))
+               (ok-a (if (= (len mp4-and) 0) t
+                         (and (transcode-mp4-gif ff-opt mp4-and and-g)
+                              (sync-timings t-and and-j)))))
+          (if (not (and ok-i ok-a))
+              1
+              (let ((comb (run-combine root ios-g and-g cmb-g "2" "stack" "800" "16" ios-j and-j)))
+                (if (and (= comb 0) (= (run-check root) 0)) 0 1)))))))
+
+;; CLI entry point: verifies GIFs under --check, combines, or re-renders platforms.
+(def xa-cli-main () -> i64 (!io !fs-ro !fs !exec !try)
+  (let* ((root (resolve-repo-root))
+         (args (cdr (sys-argv)))
+         (check-only (has-flag-p args "--check"))
+         (do-combine (has-flag-p args "--combine"))
+         (top-gif (arg-val args "--top" (sh/path-join root "docs/assets/touch-iteration-ios.gif")))
+         (bot-gif (arg-val args "--bottom" (sh/path-join root "docs/assets/touch-iteration-android.gif")))
+         (out-gif (arg-val args "--out" (sh/path-join root "docs/assets/touch-iteration-combined.gif")))
+         (layout (resolve-layout args "stack"))
+         (width (arg-val args "--width" "800"))
+         (gap (arg-val args "--gap" "16"))
+         (step (arg-val args "--step" "2"))
+         (frames-ios (arg-val args "--frames-ios" ""))
+         (frames-and (arg-val args "--frames-android" ""))
+         (mp4-ios (arg-val args "--mp4-ios" ""))
+         (mp4-and (arg-val args "--mp4-android" ""))
+         (ff-bin (arg-val args "--ffmpeg" ""))
+         (t-ios (arg-val args "--timings-ios" (sh/path-join root "bench/touch/iteration_timings_ios.json")))
+         (t-and (arg-val args "--timings-android" (sh/path-join root "bench/touch/iteration_timings_android.json"))))
+    (cond
+      (check-only (run-check root))
+      (do-combine (run-combine root top-gif bot-gif out-gif step layout width gap t-ios t-and))
+      ((or (> (len mp4-ios) 0) (> (len mp4-and) 0))
+       (render-mp4-all root ff-bin mp4-ios t-ios mp4-and t-and))
+      ((and (= (len frames-ios) 0) (= (len frames-and) 0))
+       (progn
+         (print "usage: render_iteration_gif.aln --check | --combine | [--frames-ios DIR] [--frames-android DIR] | [--mp4-ios FILE] [--mp4-android FILE]")
+         2))
+      (t (render-all root frames-ios t-ios frames-and t-and)))))

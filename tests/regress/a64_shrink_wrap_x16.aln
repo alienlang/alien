@@ -1,0 +1,30 @@
+;; regress: modes=o1,o2,gc64k,eval
+;; Regression for AArch64 Round 3 shrink-wrapping x16 hazards:
+;; (1) multi-insn movz/movk x16 entry constants must not split across prologue,
+;; (2) pro -> pfx RAW reads of CSE'd x16 (e.g. mul by nil-tag 7) must not hoist above prologue.
+(def side (n acc)
+  (if (fx<= n 0) acc (side (fx- n 1) (fx+ acc n))))
+
+(def hit1a-untyped (x y)
+  (if (eq x 305419896)
+    777
+    (if (eq y 876543210)
+      888
+      (fx+ (side 3 y) 1))))
+
+(def box-side (a b) (cons a b))
+
+(def hit1b-mul (x y z)
+  (if (eq (fx* x 7) 21)
+    999
+    (let ((p (box-side y z)) (q (box-side z x)))
+      (fx+ (car p) (car q)))))
+
+(def main ()
+  (list (hit1a-untyped 305419896 1)
+        (hit1a-untyped 1 876543210)
+        (hit1a-untyped 1 2)
+        (hit1b-mul 3 10 20)
+        (hit1b-mul 4 10 20)))
+
+(print (main))

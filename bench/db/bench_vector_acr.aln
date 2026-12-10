@@ -1,0 +1,175 @@
+;;; bench/db/bench_vector_acr.aln -- AlienDB 100k-scale vector benchmark: single core, stock zero-copy shared-slab
+;;; pool, --acr replicated dynamic micro-batch actor pool, sharded parallel builds, and BQ1 / PQ8.
+;;; Same deterministic LCG dataset as bench/db/bench_vector_oss_mt.cpp (N=100000, dim=128, 10000 queries, K=10, M=16,
+;;; ef_con=100, ef_search=64). Ground truth is untimed.
+;;;
+;;; Two honest multi-core runtime modes:
+;;;   (a) Stock -O2 (zero-copy shared-slab pmap, 1x 67.6 MB index in RAM, bounded to w concurrent OS worker tasks):
+;;;         build/alien --lib-dir lib --file bench/db/bench_vector_acr.aln -O2 --strict-types \
+;;;           --bin /tmp/bench_vector_stock && taskset -c 0-7 /tmp/bench_vector_stock --call main-stock
+;;;         (or --call main-stock-clustered)
+;;;   (b) --acr -O2 (replicated dynamic micro-batch work-stealing actor pool, chunked >64 MiB transfer, zero per-query copy):
+;;;         build/alien --acr --acr-workers 8 --lib-dir lib --file bench/db/bench_vector_acr.aln -O2 --strict-types \
+;;;           --bin /tmp/bench_vector_acr && ALIEN_ACR_WORKERS=8 taskset -c 0-7 /tmp/bench_vector_acr --call main-acr
+;;;         (or --call main-acr-clustered)
+;;;   (c) --call main / --call main-clustered runs both pools plus sharded builds and BQ1/PQ8 in one run.
+
+(import db.vector :as vec)
+(import db.vector_quant :as vq)
+(import db.vector_acr :as va)
+
+;; LCG step matching the C++ benchmark.
+(def- lcg-next ((state i64)) -> i64
+  (fxand (fx+ (fx* state 1103515245) 12345) 1073741823))
+
+;; Fill lanes i..dim-1 with uniform [-1, 1) values; returns (vec . state).
+(def- gv-loop ((dim i64) (i i64) (st i64) (v !f32-vec)) -> (pair f32-vec i64)
+  (if (>= i dim) (cons v st)
+    (let* ((ns (lcg-next st)))
+      (gv-loop dim (+ i 1) ns (f32-vec-set v i (- (/ (f64 ns) 536870912.0) 1.0))))))
+
+;; n uniform vectors in order; returns (list . final-state).
+(def- gvs-loop ((n i64) (dim i64) (st i64) (acc (list f32-vec))) -> (pair (list f32-vec) i64)
+  (if (<= n 0) (cons (reverse acc) st)
+    (let* ((vp (gv-loop dim 0 st (f32-vec-make dim 0.0))))
+      (gvs-loop (- n 1) dim (cdr vp) (cons (car vp) acc)))))
+
+;; Clustered variant: point i = center[(first + i) * 2654435761 & 63] + 0.15 * uniform noise.
+(def- clustered ((pts (list f32-vec)) (centers (vec f32-vec)) (i i64) (acc (list f32-vec))) -> (list f32-vec)
+  (if (null pts) (reverse acc)
+    (clustered (cdr pts) centers (+ i 1)
+      (cons (f32-vec-add (vec-ref centers (fxand (fx* i 2654435761) 63)) (f32-vec-scale (car pts) 0.15)) acc))))
+
+;; Elapsed milliseconds since t0.
+(def- ms-since ((t0 i64)) -> f64 !io
+  (/ (f64 (- (sys-time-ns) t0)) 1000000.0))
+
+;; Count result ids found in the same query's exact row.
+(def- hits ((got i64-vec) (gt i64-vec) (k i64) (i i64) (n i64) (acc i64)) -> i64
+  (if (>= i n) acc
+    (let* ((row (* (fx/ i k) k))
+           (u (i64-vec-ref got i)))
+      (hits got gt k (+ i 1) n (if (and (>= u 0) (in-row gt row k u 0)) (+ acc 1) acc)))))
+
+;; True when u is among the k ids of the row starting at row.
+(def- in-row ((gt i64-vec) (row i64) (k i64) (u i64) (j i64)) -> bool
+  (cond ((>= j k) nil) ((= (i64-vec-ref gt (+ row j)) u) t) (t (in-row gt row k u (+ j 1)))))
+
+;; Recall@k of the first nq rows.
+(def- recall ((got i64-vec) (gt i64-vec) (nq i64) (k i64)) -> f64
+  (/ (f64 (hits got gt k 0 (* nq k) 0)) (f64 (* nq k))))
+
+;; Print one result line.
+(def- report ((label str) (ms f64) (nq i64) (r f64)) -> i64 !io
+  (progn
+    (print (cat label (f64->str ms) " ms, " (f64->str (/ (f64 nq) (/ ms 1000.0))) " QPS, Recall@10=" (f64->str r) "\n"))
+    0))
+
+;; Queries 0..n-1 as a vector.
+(def- prefix ((qs (vec f32-vec)) (n i64) (i i64) (acc (list f32-vec))) -> (vec f32-vec)
+  (if (>= i n) (apply vec (reverse acc)) (prefix qs n (+ i 1) (cons (vec-ref qs i) acc))))
+
+;; Replicated --acr actor pool search with w workers (chunked >64 MiB transfer + dynamic micro-batch work-stealing).
+(def- acr-pool-run ((h vec/HnswIndex) (qs (vec f32-vec)) (gt i64-vec) (w i64)) -> i64 (!io !actors)
+  (let* ((t0 (sys-time-ns))
+         (p (va/vec-acr-pool-start h w))
+         (_w (va/vec-acr-pool-search p (prefix qs (if (> w 1) (* w 8) 1) 0 nil) 10 64))
+         (_ (print (cat "ACR replicated pool w=" (str w) " start (chunked): " (f64->str (ms-since t0)) " ms\n")))
+         (t1 (sys-time-ns))
+         (r (va/vec-acr-pool-search p qs 10 64))
+         (_ (report (cat "ACR replicated pool w=" (str w) " search: ") (ms-since t1) (len qs) (recall r gt (len qs) 10))))
+    (if (va/vec-acr-pool-stop p) 0 1)))
+
+;; Stock zero-copy shared-slab pool search with w concurrent pmap tasks (1x 67.6 MB index in RAM).
+(def- shared-pool-run ((h vec/HnswIndex) (qs (vec f32-vec)) (gt i64-vec) (w i64)) -> i64 (!io !actors)
+  (let* ((t0 (sys-time-ns))
+         (p (va/vec-shared-pool-start h w))
+         (_w (va/vec-shared-pool-search p (prefix qs w 0 nil) 10 64))
+         (_ (print (cat "Stock shared-slab pool w=" (str w) " start (zero-copy): " (f64->str (ms-since t0)) " ms\n")))
+         (t1 (sys-time-ns))
+         (r (va/vec-shared-pool-search p qs 10 64)))
+    (report (cat "Stock shared-slab pool w=" (str w) " search: ") (ms-since t1) (len qs) (recall r gt (len qs) 10))))
+
+;; Sharded parallel build with s builders, then the parallel shard-pool search.
+(def- shard-run ((data (vec f32-vec)) (qs (vec f32-vec)) (gt i64-vec) (s i64)) -> i64 (!io !actors)
+  (let* ((t0 (sys-time-ns))
+         (sh (va/hnsw-build-parallel (vec/VecDistL2) 128 16 100 data s))
+         (_ (print (cat "ACR sharded build s=" (str s) ": " (f64->str (ms-since t0)) " ms\n")))
+         (p (va/vec-acr-shard-pool-start sh))
+         (_w (va/vec-acr-shard-pool-search p (prefix qs s 0 nil) 10 64))
+         (t1 (sys-time-ns))
+         (r (va/vec-acr-shard-pool-search p qs 10 64))
+         (_ (report (cat "ACR shard pool s=" (str s) " search: ") (ms-since t1) (len qs) (recall r gt (len qs) 10))))
+    (if (va/vec-acr-pool-stop p) 0 1)))
+
+;; One BQ1 configuration (nl coarse lists, np probed, oversample os) over the first nq queries.
+(def- bq1-run ((data (vec f32-vec)) (q1 (vec f32-vec)) (gt i64-vec) (nq i64) (nl i64) (np i64) (os i64)) -> i64 !io
+  (let* ((t0 (sys-time-ns))
+         (b (vq/bq1-build (vec/VecDistL2) 128 (i64-vec-make 0 0) data nl np os))
+         (lbl (cat "BQ1 lists=" (str nl) " probes=" (str np) " oversample=" (str os)))
+         (_ (print (cat lbl " build: " (f64->str (ms-since t0)) " ms, codes " (str (vq/bq1-code-bytes b)) " B (f32: "
+                     (str (* (len data) 512)) " B, 32x)\n")))
+         (t1 (sys-time-ns))
+         (br (vq/bq1-search-batch b q1 10)))
+    (report (cat lbl " + f32 rerank: ") (ms-since t1) nq (recall br gt nq 10))))
+
+;; BQ1 and PQ8 over the first nq queries.
+(def- quant-run ((data (vec f32-vec)) (qs (vec f32-vec)) (gt i64-vec) (nq i64)) -> i64 !io
+  (let* ((e (i64-vec-make 0 0))
+         (q1 (prefix qs nq 0 nil))
+         (_ (bq1-run data q1 gt nq 1 1 20))
+         (_ (bq1-run data q1 gt nq 64 8 20))
+         (t2 (sys-time-ns))
+         (p (vq/pq8-build (vec/VecDistL2) 128 32 e data 8 10))
+         (_ (print (cat "PQ8 m=32 build (20k-sample k-means): " (f64->str (ms-since t2)) " ms, codes " (str (vq/pq8-code-bytes p))
+                     " B (16x)\n")))
+         (t3 (sys-time-ns))
+         (pr (vq/pq8-search-batch p q1 10)))
+    (report "PQ8 m=32 ADC + rerank=10: " (ms-since t3) nq (recall pr gt nq 10))))
+
+;; Run selected pool modes: run-acr = replicated actor pool, run-shared = zero-copy shared-slab pool.
+(def- bench ((cl bool) (run-acr bool) (run-shared bool)) -> i64 (!io !actors)
+  (let* ((n 100000) (dim 128) (nq 10000)
+         (_ (print (cat "=== AlienDB 100k Vector Benchmark ===\ndataset=" (if cl "clustered" "uniform") " N=" (str n) " dim="
+                     (str dim) " queries=" (str nq) " K=10 M=16 ef_con=100 ef_search=64\n")))
+         (dp (gvs-loop n dim 42 nil))
+         (qp (gvs-loop nq dim (cdr dp) nil))
+         (cp (gvs-loop 64 dim 7777 nil))
+         (centers (apply vec (car cp)))
+         (data (apply vec (if cl (clustered (car dp) centers 0 nil) (car dp))))
+         (qs (apply vec (if cl (clustered (car qp) centers 5 nil) (car qp))))
+         (gt (vec/flat-vec-search-batch (vec/flat-vec-build (vec/VecDistL2) dim (i64-vec-make 0 0) data) qs 10))
+         (t0 (sys-time-ns))
+         (h (vec/hnsw-build-batch (vec/VecDistL2) dim 16 100 data))
+         (_ (print (cat "HNSW single-core build: " (f64->str (ms-since t0)) " ms\n")))
+         (_w (vec/hnsw-search-batch h (prefix qs 100 0 nil) 10 64))
+         (t1 (sys-time-ns))
+         (r (vec/hnsw-search-batch h qs 10 64))
+         (_ (report "HNSW single-core search: " (ms-since t1) nq (recall r gt nq 10)))
+         (_ (if run-acr
+              (progn (acr-pool-run h qs gt 1) (acr-pool-run h qs gt 4) (acr-pool-run h qs gt 8))
+              0))
+         (_ (if run-shared
+              (progn (shared-pool-run h qs gt 1) (shared-pool-run h qs gt 4) (shared-pool-run h qs gt 8))
+              0))
+         (_ (shard-run data qs gt 4))
+         (_ (shard-run data qs gt 8)))
+    (quant-run data qs gt 1000)))
+
+;; Uniform [-1, 1)^128 dataset (both pools).
+(def main () -> i64 (!io !actors) (bench nil t t))
+
+;; Clustered dataset (both pools).
+(def main-clustered () -> i64 (!io !actors) (bench t t t))
+
+;; Uniform [-1, 1)^128 dataset: stock zero-copy shared-slab pool only.
+(def main-stock () -> i64 (!io !actors) (bench nil nil t))
+
+;; Clustered dataset: stock zero-copy shared-slab pool only.
+(def main-stock-clustered () -> i64 (!io !actors) (bench t nil t))
+
+;; Uniform [-1, 1)^128 dataset: --acr replicated dynamic micro-batch actor pool only.
+(def main-acr () -> i64 (!io !actors) (bench nil t nil))
+
+;; Clustered dataset: --acr replicated dynamic micro-batch actor pool only.
+(def main-acr-clustered () -> i64 (!io !actors) (bench t t nil))

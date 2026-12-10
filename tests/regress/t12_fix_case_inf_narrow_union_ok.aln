@@ -1,0 +1,6 @@
+;; regress: modes=o1,o2,gc64k,eval,a64
+;; Wave-T12 fix (Opus-2 R55): the false branch of `(eq x 'get)` narrows a declared union to `(or 'post 'put)`;
+;; a catch-all `case` there may still name the declared member `get`, in statement and expression position.
+(def s ((x (or 'get 'post 'put))) -> i64 (if (eq x 'get) 0 (case x ((get) 1) ((post) 2) (t 3))))
+(def e ((x (or 'get 'post 'put))) -> i64 (if (eq x 'get) 0 (+ 0 (case x ((get) 1) ((post) 2) (t 3)))))
+(def main () -> (list i64) (list (s 'get) (s 'post) (s 'put) (e 'post) (e 'put)))

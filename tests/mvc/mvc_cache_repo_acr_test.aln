@@ -1,0 +1,748 @@
+;;; tests/mvc/mvc_cache_repo_acr_test.aln -- Comprehensive Wave 7 §4.5 & §9.2 persistence suite
+;;; Covers: effective DurableTier2Sync check (incl. db-dir=""), schema/index/unique verification,
+;;; binary DbBytes NUL/invalid-UTF-8/flags=0 round-trip & WAL replay, staged <= 16 MiB WAL split
+;;; (8x2 MiB -> 7+1), eviction-then-purge resurrection trace, cross-shard purge isolation,
+;;; warm-start ckey decode + mismatched stns repair + salt/shard migration, exclusive lease +
+;;; serialized attach + cache-stop vs cache-repo-stop, WriterInjectFence terminal error handling,
+;;; dead writer on BOTH idle and busy shards (ms-converted :after + 50 ms top-of-turn probe),
+;;; supervisor death orderings + 'stopped straddling delete, and DB-I61-MIN / DB-I61-MAX boundaries.
+
+(import result :as res)
+(import acr_net :as net)
+(import acr_supervisor :as sup)
+(import crypto :as crypto)
+(import db.types :as dbt)
+(import db.store :as st)
+(import web.types :as wt)
+(import web.cache_core :as cc)
+(import web.cache :as wc)
+(import web.cache_http :as ch)
+(import mvc.core :as core)
+(import mvc.migrate :as mig)
+(import mvc.model :as mdl)
+(import mvc.cache_repo :as cr)
+
+;; Assert condition with descriptive failure label.
+(def- chk ((label str) (ok bool)) -> bool
+  (if ok t (error (cat "FAIL: " label))))
+
+;; Sleep ms milliseconds cooperatively.
+(def- sleep-ms ((ms i64)) -> bool !actors
+  (recv-match ((:after ms) t)))
+
+;; Fixed 32-byte salts for deterministic shard placement and migration tests.
+(def- salt-a () -> str "0123456789abcdef0123456789abcdef")
+(def- salt-b () -> str "fedcba9876543210fedcba9876543210")
+
+;; Resolve scratch root directory from ALIEN_MVC_TEST_DIR or fallback /tmp.
+(def- test-root () -> str (!io !fs !fs-ro !try)
+  (let* ((env-r (xa-try (lambda () -> str (read-file "/proc/self/environ"))))
+         (base (cat "/tmp/w7_cache_repo_" (str (net/acr-monotonic-ns)))))
+    (xa-try (lambda () (sys-mkdir base)))
+    base))
+
+;; Create a unique subdirectory under root for one test database.
+(def- mk-sub-dir ((root str) (name str)) -> str (!fs !try)
+  (let ((p (cat root "/" name)))
+    (xa-try (lambda () (sys-mkdir p)))
+    p))
+
+;; Build a table-creation migration for TableSchema sc.
+(def- mk-mig ((ver i64) (name str) (sc dbt/TableSchema)) -> mig/MigrationDef
+  (mig/make-migrationdef ver name (crypto/sha256-hex (cat name ":" (str ver)))
+    (lambda ((tx st/DbTxn)) -> (res/Result st/DbTxn dbt/DbErr) (st/db-txn-create-table tx sc))))
+
+;; Open or reopen a DiskDb + MvcRepo at dir with mode, migrations, and table metas.
+(def- open-repo-at ((dir str) (mode mig/DurabilityMode) (fresh bool)
+                    (migs (list mig/MigrationDef)) (metas (list mdl/TableMeta))) -> mdl/MvcRepo (!io !actors !fs !fs-ro !try)
+  (let ((db-r (if fresh
+                (mig/disk-db-create dir "0123456789abcdef" mode 1000000)
+                (mig/disk-db-open-mode dir 1000000 mode))))
+    (match db-r
+      ((res/Err e) (error (cat "FAIL: disk-db open: " (dbt/db-err-msg e))))
+      ((res/Ok d0)
+       (let ((up (mig/migrate-up! d0 migs 1700000000)))
+         (match (cdr up)
+           ((res/Err e) (error (cat "FAIL: migrate-up: " (core/repo-err-msg e))))
+           ((res/Ok _)
+            (match (mdl/mvc-repo-start (car up) metas 0 nil)
+              ((res/Err e) (error (cat "FAIL: mvc-repo-start: " (core/repo-err-msg e))))
+              ((res/Ok repo) repo)))))))))
+
+;; Start a persistent CacheHandle with custom shards, slots, max-bytes, and salt.
+(def- start-persist-cache ((shards i64) (slots i64) (max-bytes i64) (max-val i64)
+                           (persist-max-val i64) (persist bool) (salt str)) -> wc/CacheHandle (!io !actors !fs-ro !try)
+  (let* ((cfg (cc/make-cachecfg 256 max-bytes max-val 512 25 64 60000 300000 16))
+         (sh (wc/make-cacheshellcfg slots 100 16777216 persist 5000 persist-max-val)))
+    (match (wc/cache-start cfg sh shards salt)
+      ((res/Err e) (error (cat "FAIL: cache-start: " e)))
+      ((res/Ok h) h))))
+
+;; Unwrap cache-repo-table-meta for table-id >= 10.
+(def- must-meta ((tid i64)) -> mdl/TableMeta
+  (match (cr/cache-repo-table-meta tid) ((res/Ok tm) tm) ((res/Err e) (error e))))
+
+;; ---------------------------------------------------------------------------
+;; 1. Config, Effective Durability & Schema Verification Tests
+;; ---------------------------------------------------------------------------
+
+;; Verify preconditions, effective DurableTier2Sync enforcement, and schema/index/unique verification.
+(def- test-preconds-durability-schema ((root str)) -> bool (!io !actors !fs !fs-ro !try)
+  (let* ((tm10 (must-meta 10))
+         (sc10 (mdl/tablemeta-schema tm10))
+         ;; Bad schemas for schema verification:
+         (sc-no-stns (dbt/make-tableschema 11 "no_stns" 1 "id" (dbt/tableschema-cols sc10)
+                       (list (dbt/make-indexdef "_cache_ckey" "ckey" nil)) 'raft))
+         (sc-unord-stns (dbt/make-tableschema 12 "unord_stns" 1 "id" (dbt/tableschema-cols sc10)
+                          (list (dbt/make-indexdef "_cache_ckey" "ckey" nil)
+                                (dbt/make-indexdef "_cache_stns" "stns" nil)) 'raft))
+         (sc-text-cols (dbt/make-tableschema 13 "text_cols" 1 "id"
+                         (list (dbt/make-coldef "id" 'i64 nil "") (dbt/make-coldef "ckey" 'str nil "")
+                               (dbt/make-coldef "stns" 'str nil "") (dbt/make-coldef "value" 'str nil "")
+                               (dbt/make-coldef "expires-unix-ms" 'i64 nil "") (dbt/make-coldef "row-ver" 'i64 nil ""))
+                         (dbt/tableschema-indexes sc10) 'raft))
+         (tm-no-uniq (mdl/make-tablemeta (dbt/make-tableschema 14 "no_uniq" 1 "id"
+                                           (dbt/tableschema-cols sc10) (dbt/tableschema-indexes sc10) 'raft)
+                       nil nil))
+         (migs (list (mk-mig 1 "c10" sc10) (mk-mig 2 "c11" sc-no-stns) (mk-mig 3 "c12" sc-unord-stns)
+                     (mk-mig 4 "c13" sc-text-cols) (mk-mig 5 "c14" (mdl/tablemeta-schema tm-no-uniq))))
+         (metas (list tm10 (mdl/make-tablemeta sc-no-stns (list "ckey") nil)
+                      (mdl/make-tablemeta sc-unord-stns (list "ckey") nil)
+                      (mdl/make-tablemeta sc-text-cols (list "ckey") nil) tm-no-uniq))
+         ;; Effective DurableMemory (db-dir=""):
+         (repo-mem (open-repo-at "" (mig/DurableMemory) t (list (mk-mig 1 "c10" sc10)) (list tm10)))
+         ;; Effective DurableWalBuffered on disk:
+         (repo-buf (open-repo-at (mk-sub-dir root "wal_buf") (mig/DurableWalBuffered) t (list (mk-mig 1 "c10" sc10)) (list tm10)))
+         ;; Effective DurableTier2Sync on disk with all test tables:
+         (repo-sync (open-repo-at (mk-sub-dir root "schema_chk") (mig/DurableTier2Sync) t migs metas))
+         (h-nopers (start-persist-cache 2 4 131072 4096 4096 nil (salt-a)))
+         (h-p (start-persist-cache 2 4 131072 4096 4096 t (salt-a))))
+    (chk "table-meta rejects tid < 10" (res/err-p (cr/cache-repo-table-meta 9)))
+    (chk "rejects wal-sync=nil" (res/err-p (cr/cache-repo-start (cr/make-cacherepocfg 10 nil 100 50 1000 200) repo-sync h-p)))
+    (chk "rejects tid < 10" (res/err-p (cr/cache-repo-start (cr/cache-repo-cfg-default 9) repo-sync h-p)))
+    (chk "rejects flush-batch > 200" (res/err-p (cr/cache-repo-start (cr/make-cacherepocfg 10 t 201 50 1000 200) repo-sync h-p)))
+    (chk "rejects persist-timeout > max" (res/err-p (cr/cache-repo-start (cr/make-cacherepocfg 10 t 100 50 9000 200) repo-sync h-p)))
+    (chk "rejects handle with persist=nil" (res/err-p (cr/cache-repo-start (cr/cache-repo-cfg-default 10) repo-sync h-nopers)))
+    (chk "rejects effective DurableMemory" (res/err-p (cr/cache-repo-start (cr/cache-repo-cfg-default 10) repo-mem h-p)))
+    (chk "rejects effective DurableWalBuffered" (res/err-p (cr/cache-repo-start (cr/cache-repo-cfg-default 10) repo-buf h-p)))
+    (chk "rejects missing table 99" (res/err-p (cr/cache-repo-start (cr/cache-repo-cfg-default 99) repo-sync h-p)))
+    (chk "rejects missing _cache_stns" (res/err-p (cr/cache-repo-start (cr/cache-repo-cfg-default 11) repo-sync h-p)))
+    (chk "rejects non-ordered _cache_stns" (res/err-p (cr/cache-repo-start (cr/cache-repo-cfg-default 12) repo-sync h-p)))
+    (chk "rejects DbText columns" (res/err-p (cr/cache-repo-start (cr/cache-repo-cfg-default 13) repo-sync h-p)))
+    (chk "rejects non-unique ckey" (res/err-p (cr/cache-repo-start (cr/cache-repo-cfg-default 14) repo-sync h-p)))
+    ;; After all those pre-load failures, gate returned to 'unattached so valid table 10 STILL attaches!
+    (match (cr/cache-repo-start (cr/cache-repo-cfg-default 10) repo-sync h-p)
+      ((res/Err e) (error (cat "FAIL: valid attach after aborts: " e)))
+      ((res/Ok rh)
+       (chk "stop releases lease cleanly" (cr/cache-repo-stop rh (fx+ (net/acr-monotonic-ns) 3000000000)))))
+    (wc/cache-stop h-nopers (fx+ (net/acr-monotonic-ns) 2000000000))
+    (wc/cache-stop h-p (fx+ (net/acr-monotonic-ns) 2000000000))
+    (mdl/mvc-repo-stop repo-mem)
+    (mdl/mvc-repo-stop repo-buf)
+    (mdl/mvc-repo-stop repo-sync)
+    t))
+
+;; ---------------------------------------------------------------------------
+;; 2. Binary DbBytes Round-Trip, WAL Split, Eviction-Then-Purge, & Migration
+;; ---------------------------------------------------------------------------
+
+;; Verify binary NUL/UTF-8 round-trip, WAL replay, 8x2 MiB split, eviction-then-purge, and warm-start repair/migration.
+(def- test-binary-wal-resurrection-migration ((root str)) -> bool (!io !actors !fs !fs-ro !try)
+  ;; Pure staged WAL split check: 8 x 2 MiB updates (1 frame) -> (7 1), 8 x 2 MiB inserts (2 frames) -> (7 1)!
+  (let ((sz8 (list 2097152 2097152 2097152 2097152 2097152 2097152 2097152 2097152)))
+    (chk "8x2MiB updates split 7+1" (equal (cr/cache-repo-test-wal-split-counts sz8 1 100) (list 7 1)))
+    (chk "8x2MiB inserts split 7+1" (equal (cr/cache-repo-test-wal-split-counts sz8 2 100) (list 7 1))))
+  (let* ((dir (mk-sub-dir root "bin_mig"))
+         (tm10 (must-meta 10))
+         (migs (list (mk-mig 1 "c10" (mdl/tablemeta-schema tm10))))
+         (metas (list tm10))
+         (repo1 (open-repo-at dir (mig/DurableTier2Sync) t migs metas))
+         (h1 (start-persist-cache 2 4 262144 4096 4096 t (salt-a)))
+         ;; Gate MUST deny tickets before CacheAttachOpen!
+         (pre-open (wc/cache-get! h1 (cc/make-cachekey "t" "n" "k")))
+         (rh1 (match (cr/cache-repo-start (cr/make-cacherepocfg 10 t 100 20 3000 200) repo1 h1)
+                ((res/Ok r) r) ((res/Err e) (error (cat "FAIL: rh1 start: " e)))))
+         ;; Binary key + namespace + value with NUL byte and invalid UTF-8 + flags=0 AWC1 envelope!
+         (nul (bytes-byte 0))
+         (badutf (cat (bytes-byte 255) (bytes-byte 254)))
+         (k-bin (cc/make-cachekey (cat "t" nul "1") (cat "ns" badutf) (cat "k" nul badutf)))
+         (env-val (let ((e (ch/resp-envelope-encode (wt/resp-text 200 (cat "body" nul badutf))))) (if (null e) "" e)))
+         (k-del (cc/make-cachekey "" "ns-del" "d1"))
+         (k-keep (cc/make-cachekey "" "ns-keep" "keep1")))
+    (chk "gate denies before attach open" (match pre-open ((wc/CacheUnavailable) t) (_ nil)))
+    ;; Persist puts:
+    (chk "put binary envelope ok" (match (wc/cache-put! h1 k-bin env-val 120000 t) ((wc/CachePutDone (cc/CachePutOk)) t) (_ nil)))
+    (chk "put k-del ok" (match (wc/cache-put! h1 k-del "to-delete" 120000 t) ((wc/CachePutDone (cc/CachePutOk)) t) (_ nil)))
+    (chk "put k-keep ok" (match (wc/cache-put! h1 k-keep "stay-alive" 120000 t) ((wc/CachePutDone (cc/CachePutOk)) t) (_ nil)))
+    ;; Wait for periodic 20 ms flush to commit to WAL:
+    (sleep-ms 120)
+    ;; Delete k-del durably -> CacheWriteDone:
+    (chk "durable del returns CacheWriteDone" (match (wc/cache-del! h1 k-del) ((wc/CacheWriteDone) t) (_ nil)))
+    ;; Eviction-then-purge resurrection trace:
+    (let* ((k-ev1 (cc/make-cachekey "t" "ns-ev" "k1"))
+           (k-ev2 (cc/make-cachekey "t" "ns-ev" "k2")))
+      (wc/cache-put! h1 k-ev1 "v1" 120000 t)
+      (wc/cache-del! h1 k-ev1)
+      (wc/cache-put! h1 k-ev1 "v1-again" 120000 t)
+      (wc/cache-put! h1 k-ev2 "v2" 120000 t)
+      ;; Immediately purge ns-ev BEFORE flush completes: drops BOTH buffered puts unconditionally!
+      (chk "eviction-then-purge returns CacheWriteDone" (match (wc/cache-purge! h1 "t" "ns-ev") ((wc/CacheWriteDone) t) (_ nil))))
+    ;; Exclusive lease & cache-stop vs cache-repo-stop test:
+    (let ((h-dup (start-persist-cache 2 4 262144 4096 4096 t (salt-a))))
+      (chk "second handle rejected while leased" (res/err-p (cr/cache-repo-start (cr/cache-repo-cfg-default 10) repo1 h-dup)))
+      (wc/cache-stop h1 (fx+ (net/acr-monotonic-ns) 2000000000))
+      ;; After cache-stop ALONE, lease is STILL held!
+      (chk "lease still held after cache-stop alone" (res/err-p (cr/cache-repo-start (cr/cache-repo-cfg-default 10) repo1 h-dup)))
+      ;; After cache-repo-stop, lease is released!
+      (chk "cache-repo-stop releases lease" (cr/cache-repo-stop rh1 (fx+ (net/acr-monotonic-ns) 3000000000)))
+      (wc/cache-stop h-dup (fx+ (net/acr-monotonic-ns) 2000000000)))
+    ;; Inject raw warm-start edge rows before reopening: malformed ckey, oversized value, wrong stns, expired row!
+    (let* ((now-ms (match (mdl/repo-now-ms repo1) ((res/Ok n) n) (_ 1700000000000)))
+           (fut (fx+ now-ms 120000))
+           (past (fx- now-ms 5000))
+           (bad-ck-row (dbt/make-dbrow 500 (vec (dbt/DbInt 500) (dbt/DbBytes "01:bad") (dbt/DbBytes "0:0:0:")
+                                                (dbt/DbBytes "v") (dbt/DbInt fut) (dbt/DbInt 1))))
+           (big-v (let* ((a "0123456789abcdef") (b (cat a a a a)) (c (cat b b b b)) (d (cat c c c c))) (cat d d d d d)))
+           (k-big (cc/make-cachekey "" "ns-big" "big"))
+           (big-row (dbt/make-dbrow 501 (vec (dbt/DbInt 501) (dbt/DbBytes (cc/cache-key-encode k-big))
+                                             (dbt/DbBytes "0:0:6:ns-big") (dbt/DbBytes big-v) (dbt/DbInt fut) (dbt/DbInt 1))))
+           (k-fix (cc/make-cachekey "" "nsA" "fixme"))
+           (wrong-stns-row (dbt/make-dbrow 502 (vec (dbt/DbInt 502) (dbt/DbBytes (cc/cache-key-encode k-fix))
+                                                    (dbt/DbBytes "0:0:3:nsB") (dbt/DbBytes "repaired") (dbt/DbInt fut) (dbt/DbInt 1))))
+           (k-exp (cc/make-cachekey "" "ns-exp" "old"))
+           (exp-row (dbt/make-dbrow 503 (vec (dbt/DbInt 503) (dbt/DbBytes (cc/cache-key-encode k-exp))
+                                             (dbt/DbBytes "0:0:6:ns-exp") (dbt/DbBytes "expired") (dbt/DbInt past) (dbt/DbInt 1)))))
+      (mdl/repo-write-batch-solo repo1 nil
+        (list (mdl/OpPutRow 10 bad-ck-row 0) (mdl/OpPutRow 10 big-row 0)
+              (mdl/OpPutRow 10 wrong-stns-row 0) (mdl/OpPutRow 10 exp-row 0))))
+    (mdl/mvc-repo-stop repo1)
+    ;; Reopen DB with WAL replay + attach with DIFFERENT salt (salt-b) and shard count (3 shards)!
+    (let* ((repo2 (open-repo-at dir (mig/DurableTier2Sync) nil migs metas))
+           (h2 (start-persist-cache 3 4 262144 4096 4096 t (salt-b)))
+           (rh2 (match (cr/cache-repo-start (cr/make-cacherepocfg 10 t 100 20 3000 200) repo2 h2)
+                  ((res/Ok r) r) ((res/Err e) (error (cat "FAIL: rh2 warm start: " e)))))
+           (k-fix (cc/make-cachekey "" "nsA" "fixme"))
+           (k-exp (cc/make-cachekey "" "ns-exp" "old"))
+           (k-ev1 (cc/make-cachekey "t" "ns-ev" "k1"))
+           (k-ev2 (cc/make-cachekey "t" "ns-ev" "k2")))
+      (chk "binary NUL/UTF-8 envelope survived restart" (match (wc/cache-get! h2 k-bin) ((wc/CacheGetHit v) (equal v env-val)) (_ nil)))
+      (chk "k-keep (empty tenant) survived restart" (match (wc/cache-get! h2 k-keep) ((wc/CacheGetHit v) (equal v "stay-alive")) (_ nil)))
+      (chk "deleted k-del stayed absent" (match (wc/cache-get! h2 k-del) ((wc/CacheGetMiss) t) (_ nil)))
+      (chk "purged ns-ev k1 stayed absent" (match (wc/cache-get! h2 k-ev1) ((wc/CacheGetMiss) t) (_ nil)))
+      (chk "purged ns-ev k2 stayed absent" (match (wc/cache-get! h2 k-ev2) ((wc/CacheGetMiss) t) (_ nil)))
+      (chk "expired row skipped on warm start" (match (wc/cache-get! h2 k-exp) ((wc/CacheGetMiss) t) (_ nil)))
+      ;; M5 verification: expired row (pk=503) AND malformed/oversized rows (pk=500,501) MUST be deleted on disk!
+      (match (mdl/repo-compound-read-writer repo2 (list (mdl/SubGet 10 500) (mdl/SubGet 10 501) (mdl/SubGet 10 503)))
+        ((res/Ok vs)
+         (chk "M5 malformed row 500 deleted on disk" (match (nth 0 vs) ((mdl/ValOptRow r) (null r)) (_ nil)))
+         (chk "M5 oversized row 501 deleted on disk" (match (nth 1 vs) ((mdl/ValOptRow r) (null r)) (_ nil)))
+         (chk "M5 expired row 503 deleted on disk during warm start" (match (nth 2 vs) ((mdl/ValOptRow r) (null r)) (_ nil))))
+        ((res/Err e) (error (core/repo-err-msg e))))
+      (chk "mismatched stns row loaded & repaired" (match (wc/cache-get! h2 k-fix) ((wc/CacheGetHit v) (equal v "repaired")) (_ nil)))
+      ;; Purge nsA after repair + shard migration: must delete k-fix durably while leaving k-keep intact!
+      (chk "purge repaired nsA returns Done" (match (wc/cache-purge! h2 "" "nsA") ((wc/CacheWriteDone) t) (_ nil)))
+      (chk "k-fix gone after purge" (match (wc/cache-get! h2 k-fix) ((wc/CacheGetMiss) t) (_ nil)))
+      (chk "k-keep untouched by nsA purge" (match (wc/cache-get! h2 k-keep) ((wc/CacheGetHit v) (equal v "stay-alive")) (_ nil)))
+      (wc/cache-stop h2 (fx+ (net/acr-monotonic-ns) 2000000000))
+      (cr/cache-repo-stop rh2 (fx+ (net/acr-monotonic-ns) 3000000000))
+      (mdl/mvc-repo-stop repo2))
+    t))
+
+;; ---------------------------------------------------------------------------
+;; 3. Idle & Busy Shard Dead-Writer Probes, Fence, Supervisor Death, & PK Bounds
+;; ---------------------------------------------------------------------------
+
+;; Feed continuous cache-get! calls for duration-ms so shard mailbox stays busy (no :after fires).
+(def- busy-get-loop ((h wc/CacheHandle) (k cc/CacheKey) (until-ns i64)) -> bool (!io !actors !try)
+  (if (fx>= (net/acr-monotonic-ns) until-ns)
+    t
+    (progn (wc/cache-get! h k) (busy-get-loop h k until-ns))))
+
+;; Verify dead writer on idle & busy shards, WriterInjectFence, supervisor death, and DB-I61-MIN/MAX bounds.
+(def- test-faults-and-pk-bounds ((root str)) -> bool (!io !actors !fs !fs-ro !try)
+  (let* ((tm10 (must-meta 10))
+         (migs (list (mk-mig 1 "c10" (mdl/tablemeta-schema tm10))))
+         (metas (list tm10)))
+    ;; (A) Dead writer on IDLE shard (ms-converted :after wakes <= 250 ms, pocc -> 0, next put -> Unavailable):
+    (let* ((repo-i (open-repo-at (mk-sub-dir root "idle_w") (mig/DurableTier2Sync) t migs metas))
+           (h-i (start-persist-cache 1 4 131072 4096 4096 t (salt-a)))
+           ;; Long flush interval (5000 ms) keeps puts buffered in writer so shard window pocc > 0!
+           (rh-i (match (cr/cache-repo-start (cr/make-cacherepocfg 10 t 100 5000 3000 200) repo-i h-i)
+                   ((res/Ok r) r) ((res/Err e) (error e)))))
+      (wc/cache-put! h-i (cc/make-cachekey "" "n" "k1") "v1" 60000 t)
+      (cr/cache-repo-test-kill-writer! rh-i 0)
+      ;; Zero incoming messages for 200 ms -> idle shard wakes via ms-converted :after and fails writer!
+      (sleep-ms 200)
+      (match (wc/cache-test-shard-stats h-i 0)
+        ((res/Ok pr)
+         (chk "idle shard writer failed" (eq (car (cdr pr)) 'failed))
+         (chk "idle shard persist window released to 0" (fx= (cdr (cdr pr)) 0)))
+        ((res/Err e) (error e)))
+      (chk "idle shard next persistent put -> Unavailable"
+        (match (wc/cache-put! h-i (cc/make-cachekey "" "n" "k2") "v2" 60000 t) ((wc/CachePutUnavailable) t) (_ nil)))
+      (chk "idle shard del still invalidates memory -> MemoryOnly"
+        (match (wc/cache-del! h-i (cc/make-cachekey "" "n" "k1")) ((wc/CacheWriteMemoryOnly) t) (_ nil)))
+      (chk "idle shard k1 misses after del" (match (wc/cache-get! h-i (cc/make-cachekey "" "n" "k1")) ((wc/CacheGetMiss) t) (_ nil)))
+      (wc/cache-stop h-i (fx+ (net/acr-monotonic-ns) 2000000000))
+      (cr/cache-repo-stop rh-i (fx+ (net/acr-monotonic-ns) 3000000000))
+      (mdl/mvc-repo-stop repo-i))
+    ;; (B) Dead writer on BUSY shard (continuous cache-get! stream -> top-of-turn 50 ms probe releases window):
+    (let* ((repo-b (open-repo-at (mk-sub-dir root "busy_w") (mig/DurableTier2Sync) t migs metas))
+           (h-b (start-persist-cache 1 4 131072 4096 4096 t (salt-a)))
+           (rh-b (match (cr/cache-repo-start (cr/make-cacherepocfg 10 t 100 5000 3000 200) repo-b h-b)
+                   ((res/Ok r) r) ((res/Err e) (error e))))
+           (kb (cc/make-cachekey "" "n" "kb")))
+      (wc/cache-put! h-b kb "vb" 60000 t)
+      (cr/cache-repo-test-kill-writer! rh-b 0)
+      (busy-get-loop h-b kb (fx+ (net/acr-monotonic-ns) 120000000))
+      (match (wc/cache-test-shard-stats h-b 0)
+        ((res/Ok pr)
+         (chk "busy shard writer failed" (eq (car (cdr pr)) 'failed))
+         (chk "busy shard persist window released to 0" (fx= (cdr (cdr pr)) 0)))
+        ((res/Err e) (error e)))
+      (chk "busy shard next persistent put -> Unavailable"
+        (match (wc/cache-put! h-b (cc/make-cachekey "" "n" "kb2") "v2" 60000 t) ((wc/CachePutUnavailable) t) (_ nil)))
+      (wc/cache-stop h-b (fx+ (net/acr-monotonic-ns) 2000000000))
+      (cr/cache-repo-stop rh-b (fx+ (net/acr-monotonic-ns) 3000000000))
+      (mdl/mvc-repo-stop repo-b))
+    ;; (C) Terminal repository error (WriterInjectFence) + straddling 'stopped detach + supervisor death:
+    (let* ((repo-f (open-repo-at (mk-sub-dir root "fence_w") (mig/DurableTier2Sync) t migs metas))
+           (h-f (start-persist-cache 2 2 131072 4096 4096 t (salt-a)))
+           (rh-f (match (cr/cache-repo-start (cr/make-cacherepocfg 10 t 100 50 3000 200) repo-f h-f)
+                   ((res/Ok r) r) ((res/Err e) (error e))))
+           (kf1 (cc/make-cachekey "" "nf" "k1"))
+           (kf2 (cc/make-cachekey "" "nf" "k2")))
+      (wc/cache-put! h-f kf1 "v1" 60000 t)
+      (wc/cache-put! h-f kf2 "v2" 60000 t)
+      ;; Supervisor killed after 'attached: attach stays committed, killing slot-call 0 with K=2 retires it while slot 1 serves!
+      (wc/cache-test-kill-supervisor! h-f)
+      (sleep-ms 20)
+      (wc/cache-test-kill-slot-call! h-f 0)
+      (sleep-ms 20)
+      (chk "supervisor-then-slot-call keeps healthy slot serving"
+        (match (wc/cache-get! h-f kf1) ((wc/CacheGetHit v) (equal v "v1")) (_ nil)))
+      ;; Fence repository -> del returns CacheWriteMemoryOnly and invalidates memory immediately!
+      (mdl/repo-inject-fence-for-test! repo-f)
+      (sleep-ms 10)
+      (chk "fenced del -> MemoryOnly" (match (wc/cache-del! h-f kf1) ((wc/CacheWriteMemoryOnly) t) (_ nil)))
+      ;; Wait briefly for sole remaining slot 1's CacheFree to reach gate before next call.
+      (sleep-ms 10)
+      (chk "fenced kf1 misses immediately" (match (wc/cache-get! h-f kf1) ((wc/CacheGetMiss) t) (_ nil)))
+      (sleep-ms 10)
+      (chk "fenced kf2 still hits in memory" (match (wc/cache-get! h-f kf2) ((wc/CacheGetHit v) (equal v "v2")) (_ nil)))
+      ;; Detach shards -> every shard moves to 'stopped -> straddling delete returns MemoryOnly:
+      (wc/cache-detach-shards! h-f (fx+ (net/acr-monotonic-ns) 2000000000))
+      (sleep-ms 10)
+      (chk "post-detach straddling del -> MemoryOnly" (match (wc/cache-del! h-f kf2) ((wc/CacheWriteMemoryOnly) t) (_ nil)))
+      (wc/cache-stop h-f (fx+ (net/acr-monotonic-ns) 2000000000))
+      (cr/cache-repo-stop rh-f (fx+ (net/acr-monotonic-ns) 3000000000))
+      (mdl/mvc-repo-stop repo-f))
+    ;; (D) Supervisor killed BEFORE attach -> CacheAttachWriter gets 'sup-dead, rollback releases lease:
+    (let* ((repo-s (open-repo-at (mk-sub-dir root "sup_dead") (mig/DurableTier2Sync) t migs metas))
+           (h-s (start-persist-cache 1 2 131072 4096 4096 t (salt-a))))
+      (wc/cache-test-kill-supervisor! h-s)
+      (sleep-ms 20)
+      (chk "attach with dead supervisor fails closed" (res/err-p (cr/cache-repo-start (cr/cache-repo-cfg-default 10) repo-s h-s)))
+      ;; Lease was released by rollback so a healthy handle attaches cleanly!
+      (let* ((h-ok (start-persist-cache 1 2 131072 4096 4096 t (salt-a)))
+             (rh-ok (cr/cache-repo-start (cr/cache-repo-cfg-default 10) repo-s h-ok)))
+        (chk "fresh handle attaches after sup-dead rollback" (res/ok-p rh-ok))
+        (match rh-ok ((res/Ok r) (cr/cache-repo-stop r (fx+ (net/acr-monotonic-ns) 3000000000))) (_ nil))
+        (wc/cache-stop h-ok (fx+ (net/acr-monotonic-ns) 2000000000)))
+      (wc/cache-stop h-s (fx+ (net/acr-monotonic-ns) 2000000000))
+      (mdl/mvc-repo-stop repo-s))
+    ;; (E) DB-I61-MIN & DB-I61-MAX pk boundaries & allocator exhaustion:
+    (let* ((repo-p1 (open-repo-at (mk-sub-dir root "pk_max") (mig/DurableTier2Sync) t migs metas))
+           (now-ms (match (mdl/repo-now-ms repo-p1) ((res/Ok n) n) (_ 1700000000000)))
+           (fut (fx+ now-ms 120000))
+           (k-max (cc/make-cachekey "" "pm" "kmax"))
+           (row-max (dbt/make-dbrow (dbt/DB-I61-MAX)
+                      (vec (dbt/DbInt (dbt/DB-I61-MAX)) (dbt/DbBytes (cc/cache-key-encode k-max))
+                           (dbt/DbBytes (cr/cache-repo-canonical-stns 0 "" "pm")) (dbt/DbBytes "vmax")
+                           (dbt/DbInt fut) (dbt/DbInt 1))))
+           (h-p1 (start-persist-cache 1 2 131072 4096 4096 t (salt-a))))
+      (mdl/repo-write-batch-solo repo-p1 nil (list (mdl/OpPutRow 10 row-max 0)))
+      (chk "row at DB-I61-MAX fails attach before spawning writers"
+        (res/err-p (cr/cache-repo-start (cr/cache-repo-cfg-default 10) repo-p1 h-p1)))
+      (wc/cache-stop h-p1 (fx+ (net/acr-monotonic-ns) 2000000000))
+      (mdl/mvc-repo-stop repo-p1))
+    (let* ((repo-p2 (open-repo-at (mk-sub-dir root "pk_min_exh") (mig/DurableTier2Sync) t migs metas))
+           (now-ms (match (mdl/repo-now-ms repo-p2) ((res/Ok n) n) (_ 1700000000000)))
+           (fut (fx+ now-ms 120000))
+           (k-min (cc/make-cachekey "" "pmin" "kmin"))
+           (k-near (cc/make-cachekey "" "pnear" "knear"))
+           (near-pk (fx- (dbt/DB-I61-MAX) 1))
+           (row-min (dbt/make-dbrow (dbt/DB-I61-MIN)
+                      (vec (dbt/DbInt (dbt/DB-I61-MIN)) (dbt/DbBytes (cc/cache-key-encode k-min))
+                           (dbt/DbBytes (cr/cache-repo-canonical-stns 0 "" "pmin")) (dbt/DbBytes "vmin")
+                           (dbt/DbInt fut) (dbt/DbInt 1))))
+           (row-near (dbt/make-dbrow near-pk
+                       (vec (dbt/DbInt near-pk) (dbt/DbBytes (cc/cache-key-encode k-near))
+                            (dbt/DbBytes (cr/cache-repo-canonical-stns 0 "" "pnear")) (dbt/DbBytes "vnear")
+                            (dbt/DbInt fut) (dbt/DbInt 1))))
+           (h-p2 (start-persist-cache 1 2 131072 4096 4096 t (salt-a))))
+      (mdl/repo-write-batch-solo repo-p2 nil (list (mdl/OpPutRow 10 row-min 0) (mdl/OpPutRow 10 row-near 0)))
+      (match (cr/cache-repo-start (cr/make-cacherepocfg 10 t 1 20 3000 200) repo-p2 h-p2)
+        ((res/Err e) (error (cat "FAIL: attach at DB-I61-MIN + MAX-1: " e)))
+        ((res/Ok rh-p2)
+         ;; Row at DB-I61-MIN was read via SubGet and loaded!
+         (chk "DB-I61-MIN row loaded via SubGet" (match (wc/cache-get! h-p2 k-min) ((wc/CacheGetHit v) (equal v "vmin")) (_ nil)))
+         ;; First new insert takes pk = DB-I61-MAX (flush-batch=1 flushes immediately!):
+         (wc/cache-put! h-p2 (cc/make-cachekey "" "pnew" "k1") "v1" 60000 t)
+         (sleep-ms 80)
+         ;; Second new insert hits DbErrRange (writer turns terminal, never wraps into DB-I61-MIN!):
+         (wc/cache-put! h-p2 (cc/make-cachekey "" "pnew" "k2") "v2" 60000 t)
+         (sleep-ms 80)
+         ;; Verify DB-I61-MIN row is completely untouched on disk!
+         (match (mdl/repo-compound-read-writer repo-p2 (list (mdl/SubGet 10 (dbt/DB-I61-MIN))))
+           ((res/Ok vs)
+            (chk "DB-I61-MIN row untouched after exhaustion"
+              (match (car vs)
+                ((mdl/ValOptRow r) (and (not (null r)) (equal (match (at (dbt/dbrow-vals r) 3) ((dbt/DbBytes s) s) (_ "")) "vmin")))
+                (_ nil))))
+           ((res/Err e) (error (core/repo-err-msg e))))
+         (wc/cache-stop h-p2 (fx+ (net/acr-monotonic-ns) 2000000000))
+         (cr/cache-repo-stop rh-p2 (fx+ (net/acr-monotonic-ns) 3000000000))))
+      (mdl/mvc-repo-stop repo-p2))
+    t))
+
+;; ---------------------------------------------------------------------------
+;; 4. M4 Expanded Matrix: Concurrent Attach, Token Staleness, Lost Acks,
+;;    Supervisor Death (a)-(e), Two-Handle Correlation, Raw pk=1 Floor, & Malformed ckey Vectors
+;; ---------------------------------------------------------------------------
+
+;; Mock writer replying idempotently to PersistWriterStart without starting twice (counts starts in state).
+(def- idemp-mock-writer ((gref wc/CacheGateRef) (tok i64) (sid i64) (started bool)) -> bool (!actors !try)
+  (let (((me (pid wc/CachePersistMsg)) (self)))
+    (recv-match
+      ((wc/PersistStop) t)
+      ((wc/PersistWriterStart t1 rto)
+       (if (fx= t1 tok) (wc/cache-writer-reply-started! rto gref tok sid me) nil)
+       (idemp-mock-writer gref tok sid t))
+      ((wc/PersistPut seq _k _t _v _ttl sh)
+       (wc/cache-persist-reply-done! sh seq)
+       (idemp-mock-writer gref tok sid started))
+      ((wc/PersistDel seq _k sh)
+       (wc/cache-persist-reply-done! sh seq)
+       (idemp-mock-writer gref tok sid started))
+      ((wc/PersistPurge seq _t sh)
+       (wc/cache-persist-reply-done! sh seq)
+       (idemp-mock-writer gref tok sid started)))))
+
+;; Verify concurrent attach serialization (same table & different tables), token staleness, lost acks,
+;; supervisor death (a)-(e), two-handle correlation, raw pk=1 seq-floor, and all malformed ckey deletion vectors.
+(def- test-m4-protocol-and-warm-vectors ((root str)) -> bool (!io !actors !fs !fs-ro !try)
+  (let* ((tm10 (must-meta 10))
+         (tm11 (must-meta 11))
+         (migs2 (list (mk-mig 1 "c10" (mdl/tablemeta-schema tm10)) (mk-mig 2 "c11" (mdl/tablemeta-schema tm11))))
+         (metas2 (list tm10 tm11)))
+    ;; 1. Concurrent attach serialization on ONE handle (same table 10, then different tables 10 & 11):
+    (let* ((repo-ser (open-repo-at (mk-sub-dir root "ser_att") (mig/DurableTier2Sync) t migs2 metas2))
+           (h-same (start-persist-cache 1 2 131072 4096 4096 t (salt-a)))
+           ((me-r (pid (res/Result cr/CacheRepoHandle str))) (self)))
+      (spawn (lambda () -> bool (send me-r (cr/cache-repo-start (cr/cache-repo-cfg-default 10) repo-ser h-same)) t) nil)
+      (spawn (lambda () -> bool (send me-r (cr/cache-repo-start (cr/cache-repo-cfg-default 10) repo-ser h-same)) t) nil)
+      (let* ((r1 (recv-match (x x))) (r2 (recv-match (x x)))
+             (okc (fx+ (if (res/ok-p r1) 1 0) (if (res/ok-p r2) 1 0)))
+             (errc (fx+ (if (res/err-p r1) 1 0) (if (res/err-p r2) 1 0))))
+        (chk "M4 concurrent attach same table: exactly 1 Ok + 1 Err" (and (fx= okc 1) (fx= errc 1)))
+        (match r1 ((res/Ok rh) (cr/cache-repo-stop rh (fx+ (net/acr-monotonic-ns) 2000000000))) (_ nil))
+        (match r2 ((res/Ok rh) (cr/cache-repo-stop rh (fx+ (net/acr-monotonic-ns) 2000000000))) (_ nil)))
+      (wc/cache-stop h-same (fx+ (net/acr-monotonic-ns) 2000000000))
+      (let ((h-diff (start-persist-cache 1 2 131072 4096 4096 t (salt-a))))
+        (spawn (lambda () -> bool (send me-r (cr/cache-repo-start (cr/cache-repo-cfg-default 10) repo-ser h-diff)) t) nil)
+        (spawn (lambda () -> bool (send me-r (cr/cache-repo-start (cr/cache-repo-cfg-default 11) repo-ser h-diff)) t) nil)
+        (let* ((r1 (recv-match (x x))) (r2 (recv-match (x x)))
+               (okc (fx+ (if (res/ok-p r1) 1 0) (if (res/ok-p r2) 1 0)))
+               (errc (fx+ (if (res/err-p r1) 1 0) (if (res/err-p r2) 1 0))))
+          (chk "M4 concurrent attach diff tables: exactly 1 Ok + 1 Err" (and (fx= okc 1) (fx= errc 1)))
+          (match r1 ((res/Ok rh) (cr/cache-repo-stop rh (fx+ (net/acr-monotonic-ns) 2000000000))) (_ nil))
+          (match r2 ((res/Ok rh) (cr/cache-repo-stop rh (fx+ (net/acr-monotonic-ns) 2000000000))) (_ nil)))
+        (wc/cache-stop h-diff (fx+ (net/acr-monotonic-ns) 2000000000)))
+      (mdl/mvc-repo-stop repo-ser))
+    ;; 2. Token staleness (Abort tok1 vs tok2) & lost Begin / PersistWriterStart idempotency:
+    (let* ((h-tok (start-persist-cache 1 2 131072 4096 4096 t (salt-a)))
+           (dl (fx+ (net/acr-monotonic-ns) 5000000000))
+           ;; Lost Begin ack: calling Begin twice with the same bid returns the EXACT same tok1!
+           (b1a (wc/cache-attach-begin! h-tok 1001 dl))
+           (b1b (wc/cache-attach-begin! h-tok 1001 dl))
+           (tok1 (match b1a ((wc/AttachOkTok t1) t1) (_ -1)))
+           (tok1b (match b1b ((wc/AttachOkTok t1) t1) (_ -2)))
+           (_ab1 (wc/cache-attach-abort! h-tok tok1))
+           ;; Second attach acquires tok2 > tok1:
+           (b2 (wc/cache-attach-begin! h-tok 1002 dl))
+           (tok2 (match b2 ((wc/AttachOkTok t2) t2) (_ -1)))
+           ;; Stale Abort tok1 MUST NOT disturb tok2!
+           (stale-ab (wc/cache-attach-abort! h-tok tok1))
+           ;; Third Begin from a DIFFERENT caller MUST still be refused because tok2 is active!
+           ((me-b3 (pid wc/CacheAttachAttempt)) (self))
+           (_sp3 (spawn (lambda () -> bool (send me-b3 (wc/cache-attach-begin! h-tok 1003 dl)) t) nil))
+           (b3 (recv-match (x x)))
+           ;; Lost PersistWriterStart ack: calling writer-start twice returns AttachOkStarted both times!
+           (gref (wc/cache-handle-gate-ref h-tok))
+           ((w0 (pid wc/CachePersistMsg)) (spawn (lambda () -> bool (idemp-mock-writer gref tok2 0 nil)) nil))
+           (reg2 (wc/cache-attach-writer! h-tok tok2 0 w0))
+           (ws2a (wc/cache-attach-writer-start! h-tok tok2 0 w0))
+           (ws2b (wc/cache-attach-writer-start! h-tok tok2 0 w0))
+           (att2 (wc/cache-attach-persist! h-tok 0 w0 500 16))
+           (opn2 (wc/cache-attach-open! h-tok tok2)))
+      (chk "M4 Begin idempotent retry returns exact same tok1" (and (fx> tok1 0) (fx= tok1 tok1b)))
+      (chk "M4 second Begin gets fresh tok2 > tok1" (fx> tok2 tok1))
+      (chk "M4 stale Abort tok1 rejected as 'stale" (match stale-ab ((wc/AttachErr rsn) (eq rsn 'stale)) (_ nil)))
+      (chk "M4 third Begin still refused while tok2 active" (match b3 ((wc/AttachErr _) t) (_ nil)))
+      (chk "M4 writer reg ok" (match reg2 ((wc/AttachOkWriter) t) (_ nil)))
+      (chk "M4 PersistWriterStart retry idempotent (both AttachOkStarted)"
+        (and (match ws2a ((wc/AttachOkStarted) t) (_ nil)) (match ws2b ((wc/AttachOkStarted) t) (_ nil))))
+      (chk "M4 tok2 attach & open succeeded despite stale Abort tok1"
+        (and att2 (match opn2 ((wc/AttachOkState st) (eq st 'attached)) (_ nil))))
+      (wc/cache-stop h-tok (fx+ (net/acr-monotonic-ns) 2000000000))
+      (sup/exit-actor w0 'kill))
+    ;; 3. Supervisor-death cases (a), (b)/(c), (d), (e):
+    (let* ((dl (fx+ (net/acr-monotonic-ns) 5000000000))
+           ;; Case (a)/(b)/(c): supervisor killed before CacheAttachWriter -> 'sup-dead, nothing recorded!
+           (h-sa (start-persist-cache 1 2 131072 4096 4096 t (salt-a)))
+           (ta (match (wc/cache-attach-begin! h-sa 2001 dl) ((wc/AttachOkTok t1) t1) (_ -1)))
+           (ga (wc/cache-handle-gate-ref h-sa))
+           ((wa (pid wc/CachePersistMsg)) (spawn (lambda () -> bool (idemp-mock-writer ga ta 0 nil)) nil))
+           (_ksa (wc/cache-test-kill-supervisor! h-sa))
+           (_sla (sleep-ms 20))
+           (ra (wc/cache-attach-writer! h-sa ta 0 wa))
+           ;; Case (d): supervisor killed AFTER writer 0 recorded -> retried CacheAttachWriter returns 'sup-dead, NEVER Ok!
+           (h-sd (start-persist-cache 1 2 131072 4096 4096 t (salt-a)))
+           (td (match (wc/cache-attach-begin! h-sd 2002 dl) ((wc/AttachOkTok t1) t1) (_ -1)))
+           (gd (wc/cache-handle-gate-ref h-sd))
+           ((wd (pid wc/CachePersistMsg)) (spawn (lambda () -> bool (idemp-mock-writer gd td 0 nil)) nil))
+           (rd1 (wc/cache-attach-writer! h-sd td 0 wd))
+           (_ksd (wc/cache-test-kill-supervisor! h-sd))
+           (_sld (sleep-ms 20))
+           (rd2 (wc/cache-attach-writer! h-sd td 0 wd))
+           ;; Case (e): supervisor killed AFTER all writers recorded & BEFORE CacheAttachOpen -> 'sup-dead & never opens!
+           (h-se (start-persist-cache 1 2 131072 4096 4096 t (salt-a)))
+           (te (match (wc/cache-attach-begin! h-se 2003 dl) ((wc/AttachOkTok t1) t1) (_ -1)))
+           (ge (wc/cache-handle-gate-ref h-se))
+           ((we (pid wc/CachePersistMsg)) (spawn (lambda () -> bool (idemp-mock-writer ge te 0 nil)) nil))
+           (re1 (wc/cache-attach-writer! h-se te 0 we))
+           (_wse (wc/cache-attach-writer-start! h-se te 0 we))
+           (_ate (wc/cache-attach-persist! h-se 0 we 500 16))
+           (_kse (wc/cache-test-kill-supervisor! h-se))
+           (_sle (sleep-ms 20))
+           (oe1 (wc/cache-attach-open! h-se te))
+           (oe2 (wc/cache-attach-open! h-se te))
+           (ge-after (wc/cache-get! h-se (cc/make-cachekey "" "n" "k"))))
+      (chk "M4 sup-death (a)-(c) CacheAttachWriter -> 'sup-dead" (match ra ((wc/AttachErr rsn) (eq rsn 'sup-dead)) (_ nil)))
+      (chk "M4 sup-death (d) initial reg ok, retry after sup death -> 'sup-dead"
+        (and (match rd1 ((wc/AttachOkWriter) t) (_ nil)) (match rd2 ((wc/AttachErr rsn) (eq rsn 'sup-dead)) (_ nil))))
+      (chk "M4 sup-death (e) Open -> 'sup-dead, retry -> 'sup-dead, gate never opens"
+        (and (match re1 ((wc/AttachOkWriter) t) (_ nil))
+             (match oe1 ((wc/AttachErr rsn) (eq rsn 'sup-dead)) (_ nil))
+             (match oe2 ((wc/AttachErr rsn) (eq rsn 'sup-dead)) (_ nil))
+             (match ge-after ((wc/CacheUnavailable) t) (_ nil))))
+      (wc/cache-stop h-sa (fx+ (net/acr-monotonic-ns) 1000000000))
+      (wc/cache-stop h-sd (fx+ (net/acr-monotonic-ns) 1000000000))
+      (wc/cache-stop h-se (fx+ (net/acr-monotonic-ns) 1000000000))
+      (sup/exit-actor wa 'kill) (sup/exit-actor wd 'kill) (sup/exit-actor we 'kill))
+    ;; 4. Two-handle reply correlation (handle A & handle B both issue tok=1, isolated by gate pid):
+    (let* ((repo-2h (open-repo-at (mk-sub-dir root "two_hdl") (mig/DurableTier2Sync) t migs2 metas2))
+           (h-a (start-persist-cache 1 2 131072 4096 4096 t (salt-a)))
+           (h-b (start-persist-cache 1 2 131072 4096 4096 t (salt-a)))
+           (dl (fx+ (net/acr-monotonic-ns) 5000000000))
+           (ta (match (wc/cache-attach-begin! h-a 3001 dl) ((wc/AttachOkTok t1) t1) (_ -1)))
+           (tb (match (wc/cache-attach-begin! h-b 3002 dl) ((wc/AttachOkTok t1) t1) (_ -1)))
+           ;; Fail handle A while handle B is attaching with the SAME tok value (both tok == 1):
+           (_fa (wc/cache-attach-failed! h-a ta))
+           (_ab-b (wc/cache-attach-abort! h-b tb))
+           ;; Handle B now attaches cleanly via cache-repo-start while handle A stays permanently 'attach-failed!
+           (rh-b (cr/cache-repo-start (cr/cache-repo-cfg-default 10) repo-2h h-b))
+           (ra-fail (cr/cache-repo-start (cr/cache-repo-cfg-default 11) repo-2h h-a)))
+      (chk "M4 two-handle both issued tok=1" (and (fx= ta 1) (fx= tb 1)))
+      (chk "M4 handle A failed does not affect handle B attach" (res/ok-p rh-b))
+      (chk "M4 handle A remains failed" (res/err-p ra-fail))
+      (match rh-b ((res/Ok r) (cr/cache-repo-stop r (fx+ (net/acr-monotonic-ns) 2000000000))) (_ nil))
+      (wc/cache-stop h-a (fx+ (net/acr-monotonic-ns) 1000000000))
+      (wc/cache-stop h-b (fx+ (net/acr-monotonic-ns) 1000000000))
+      (mdl/mvc-repo-stop repo-2h))
+    ;; 5. Raw-row seq-floor at pk 1 + malformed ckey deletion vectors + multi-page M5 streaming/expired GC:
+    (let* ((dir-v (mk-sub-dir root "pk1_mal"))
+           (migs1 (list (mk-mig 1 "c10" (mdl/tablemeta-schema tm10))))
+           (metas1 (list tm10))
+           (repo-v1 (open-repo-at dir-v (mig/DurableTier2Sync) t migs1 metas1))
+           (now-ms (match (mdl/repo-now-ms repo-v1) ((res/Ok n) n) (_ 1700000000000)))
+           (fut (fx+ now-ms 120000))
+           (past (fx- now-ms 5000))
+           (k-pk1 (cc/make-cachekey "" "pk1" "first"))
+           (r-pk1 (dbt/make-dbrow 1 (vec (dbt/DbInt 1) (dbt/DbBytes (cc/cache-key-encode k-pk1))
+                                         (dbt/DbBytes (cr/cache-repo-canonical-stns 0 "" "pk1"))
+                                         (dbt/DbBytes "from-pk1") (dbt/DbInt fut) (dbt/DbInt 1))))
+           ;; Malformed ckey vectors: leading zero, truncated component, trailing bytes, oversized key (> 512 B):
+           (r-lz (dbt/make-dbrow 2 (vec (dbt/DbInt 2) (dbt/DbBytes "01:a0:1:k") (dbt/DbBytes "0:0:0:")
+                                        (dbt/DbBytes "v") (dbt/DbInt fut) (dbt/DbInt 1))))
+           (r-tr (dbt/make-dbrow 3 (vec (dbt/DbInt 3) (dbt/DbBytes "5:abc") (dbt/DbBytes "0:0:0:")
+                                        (dbt/DbBytes "v") (dbt/DbInt fut) (dbt/DbInt 1))))
+           (r-tl (dbt/make-dbrow 4 (vec (dbt/DbInt 4) (dbt/DbBytes "0:1:a1:bEXTRA") (dbt/DbBytes "0:0:0:")
+                                        (dbt/DbBytes "v") (dbt/DbInt fut) (dbt/DbInt 1))))
+           (big-k (let* ((a "0123456789abcdef") (b (cat a a a a)) (c (cat b b b b))) (cat c c c)))
+           (r-ovk (dbt/make-dbrow 5 (vec (dbt/DbInt 5) (dbt/DbBytes (cc/cache-key-encode (cc/make-cachekey "" "ok" big-k)))
+                                         (dbt/DbBytes "0:0:2:ok") (dbt/DbBytes "v") (dbt/DbInt fut) (dbt/DbInt 1))))
+           ;; Oversized stns -> MUST be repaired to canonical stns and loaded!
+           (k-ovs (cc/make-cachekey "" "ovs" "keep-me"))
+           (r-ovs (dbt/make-dbrow 6 (vec (dbt/DbInt 6) (dbt/DbBytes (cc/cache-key-encode k-ovs))
+                                         (dbt/DbBytes (cat "0:0:3:ovs" big-k)) (dbt/DbBytes "repaired-ovs")
+                                         (dbt/DbInt fut) (dbt/DbInt 1))))
+           ;; Expired rows across page boundaries (pk 7, 8) + another live row (pk 9) -> forces 3 pages of 3 rows!
+           (k-e7 (cc/make-cachekey "" "exp" "e7"))
+           (r-e7 (dbt/make-dbrow 7 (vec (dbt/DbInt 7) (dbt/DbBytes (cc/cache-key-encode k-e7))
+                                        (dbt/DbBytes (cr/cache-repo-canonical-stns 0 "" "exp"))
+                                        (dbt/DbBytes "old7") (dbt/DbInt past) (dbt/DbInt 1))))
+           (k-e8 (cc/make-cachekey "" "exp" "e8"))
+           (r-e8 (dbt/make-dbrow 8 (vec (dbt/DbInt 8) (dbt/DbBytes (cc/cache-key-encode k-e8))
+                                        (dbt/DbBytes (cr/cache-repo-canonical-stns 0 "" "exp"))
+                                        (dbt/DbBytes "old8") (dbt/DbInt past) (dbt/DbInt 1))))
+           (k-l9 (cc/make-cachekey "" "live" "l9"))
+           (r-l9 (dbt/make-dbrow 9 (vec (dbt/DbInt 9) (dbt/DbBytes (cc/cache-key-encode k-l9))
+                                        (dbt/DbBytes (cr/cache-repo-canonical-stns 0 "" "live"))
+                                        (dbt/DbBytes "live9") (dbt/DbInt fut) (dbt/DbInt 1)))))
+      ;; Verify seq-floor without lease fails with RepoErrConflict and on system table 1 fails with RepoErrValidation!
+      (chk "M4 seq-floor without lease -> Conflict" (match (mdl/repo-table-seq-floor repo-v1 10 999 5) ((res/Err (core/RepoErrConflict _)) t) (_ nil)))
+      (chk "LOW seq-floor system table 1 -> Validation" (match (mdl/repo-table-seq-floor repo-v1 1 1 5) ((res/Err (core/RepoErrValidation _)) t) (_ nil)))
+      (mdl/repo-write-batch-solo repo-v1 nil (list (mdl/OpPutRow 10 r-pk1 0) (mdl/OpPutRow 10 r-lz 0) (mdl/OpPutRow 10 r-tr 0)
+                                                   (mdl/OpPutRow 10 r-tl 0) (mdl/OpPutRow 10 r-ovk 0) (mdl/OpPutRow 10 r-ovs 0)
+                                                   (mdl/OpPutRow 10 r-e7 0) (mdl/OpPutRow 10 r-e8 0) (mdl/OpPutRow 10 r-l9 0)))
+      (let* ((h-v1 (start-persist-cache 1 2 262144 4096 4096 t (salt-a)))
+             (rh-v1 (match (cr/cache-repo-start (cr/make-cacherepocfg 10 t 100 20 3000 200) repo-v1 h-v1)
+                      ((res/Ok r) r) ((res/Err e) (error (cat "FAIL: pk1/mal start: " e)))))
+             (k-new (cc/make-cachekey "" "pk1" "second")))
+        (chk "M4 pk=1 row loaded" (match (wc/cache-get! h-v1 k-pk1) ((wc/CacheGetHit v) (equal v "from-pk1")) (_ nil)))
+        (chk "M4 oversized-stns row repaired & loaded" (match (wc/cache-get! h-v1 k-ovs) ((wc/CacheGetHit v) (equal v "repaired-ovs")) (_ nil)))
+        (chk "M5 multi-page live row 9 streamed & loaded" (match (wc/cache-get! h-v1 k-l9) ((wc/CacheGetHit v) (equal v "live9")) (_ nil)))
+        ;; Verify malformed (2,3,4,5) and expired (7,8) rows were ALL deleted on disk!
+        (match (mdl/repo-compound-read-writer repo-v1
+                 (list (mdl/SubGet 10 2) (mdl/SubGet 10 3) (mdl/SubGet 10 4) (mdl/SubGet 10 5) (mdl/SubGet 10 7) (mdl/SubGet 10 8)))
+          ((res/Ok vs)
+           (chk "M4 leading-zero ckey row 2 deleted" (match (nth 0 vs) ((mdl/ValOptRow r) (null r)) (_ nil)))
+           (chk "M4 truncated ckey row 3 deleted" (match (nth 1 vs) ((mdl/ValOptRow r) (null r)) (_ nil)))
+           (chk "M4 trailing-bytes ckey row 4 deleted" (match (nth 2 vs) ((mdl/ValOptRow r) (null r)) (_ nil)))
+           (chk "M4 oversized-key row 5 deleted" (match (nth 3 vs) ((mdl/ValOptRow r) (null r)) (_ nil)))
+           (chk "M5 expired row 7 deleted on disk" (match (nth 4 vs) ((mdl/ValOptRow r) (null r)) (_ nil)))
+           (chk "M5 expired row 8 deleted on disk" (match (nth 5 vs) ((mdl/ValOptRow r) (null r)) (_ nil))))
+          ((res/Err e) (error (core/repo-err-msg e))))
+        ;; Subsequent persistent put of k-new MUST NOT collide with raw pk=1 (seq-floor raised >= 9)!
+        (chk "M4 put k-new after raw pk=1 ok" (match (wc/cache-put! h-v1 k-new "second-val" 120000 t) ((wc/CachePutDone (cc/CachePutOk)) t) (_ nil)))
+        (sleep-ms 100)
+        (wc/cache-stop h-v1 (fx+ (net/acr-monotonic-ns) 2000000000))
+        (cr/cache-repo-stop rh-v1 (fx+ (net/acr-monotonic-ns) 2000000000))
+        (mdl/mvc-repo-stop repo-v1))
+      ;; Reopen DB and verify BOTH pk=1 AND k-new survived restart!
+      (let* ((repo-v2 (open-repo-at dir-v (mig/DurableTier2Sync) nil migs1 metas1))
+             (h-v2 (start-persist-cache 1 2 262144 4096 4096 t (salt-a)))
+             (rh-v2 (match (cr/cache-repo-start (cr/make-cacherepocfg 10 t 100 20 3000 200) repo-v2 h-v2)
+                      ((res/Ok r) r) ((res/Err e) (error (cat "FAIL: pk1 reopen: " e)))))
+             (k-new (cc/make-cachekey "" "pk1" "second")))
+        (chk "M4 pk=1 survived restart" (match (wc/cache-get! h-v2 k-pk1) ((wc/CacheGetHit v) (equal v "from-pk1")) (_ nil)))
+        (chk "M4 k-new survived restart (no pk=1 conflict)" (match (wc/cache-get! h-v2 k-new) ((wc/CacheGetHit v) (equal v "second-val")) (_ nil)))
+        (wc/cache-stop h-v2 (fx+ (net/acr-monotonic-ns) 2000000000))
+        (cr/cache-repo-stop rh-v2 (fx+ (net/acr-monotonic-ns) 2000000000))
+        (mdl/mvc-repo-stop repo-v2)))
+    t))
+
+;; Continuously put key k every 10 ms for n iterations, returning t as soon as the row commits on disk mid-stream.
+(def- continuous-put-commits-p ((repo mdl/MvcRepo) (h wc/CacheHandle) (k cc/CacheKey) (ekey str) (i i64) (n i64))
+    -> bool (!io !actors !try)
+  (if (fx>= i n)
+    nil
+    (let* ((_p (wc/cache-put! h k (cat "v-" (str i)) 120000 t))
+           (_s (sleep-ms 10))
+           (hit (match (mdl/repo-compound-read-writer repo (list (mdl/SubIndexEq 10 "_cache_ckey" (dbt/DbBytes ekey) 2)))
+                  ((res/Ok vs) (and (not (null vs)) (match (car vs) ((mdl/ValRows rs) (not (null rs))) (_ nil))))
+                  (_ nil))))
+      (if hit t (continuous-put-commits-p repo h k ekey (fx+ i 1) n)))))
+
+;; Run n put+del churn cycles and m put+purge churn cycles while keeping survivor key buffered.
+(def- churn-del-purge ((h wc/CacheHandle) (i i64) (n i64)) -> bool (!io !actors !try)
+  (if (fx>= i n)
+    t
+    (let ((kd (cc/make-cachekey "" "churn" (cat "d-" (str i))))
+          (kp (cc/make-cachekey "" "tmp" (cat "p-" (str i)))))
+      (wc/cache-put! h kd "dv" 120000 t)
+      (wc/cache-del! h kd)
+      (wc/cache-put! h kp "pv" 120000 t)
+      (wc/cache-purge! h "" "tmp")
+      (churn-del-purge h (fx+ i 1) n))))
+
+;; B-M1 regression: order clearing/compaction under del/purge churn and non-starvation of flush-interval-ms under traffic.
+(def- test-bm1-order-compaction-and-flush-deadline ((root str)) -> bool (!io !actors !fs !fs-ro !try)
+  (let* (((empty-m (map str bool)) (map))
+         (live1 (put empty-m "k0" t))
+         (live2 (put live1 "k1" t)))
+    (chk "b-m1 empty buf clears order to nil"
+      (null (cr/cache-repo-test-compact-order empty-m (list "a" "b" "c"))))
+    (chk "b-m1 order > 2*len(buf) compacts stale and duplicate keys"
+      (equal (cr/cache-repo-test-compact-order live1 (list "stale1" "k0" "stale2" "k0")) (list "k0")))
+    (chk "b-m1 order <= 2*len(buf) stays untouched"
+      (equal (cr/cache-repo-test-compact-order live2 (list "k1" "s1" "k0" "s2")) (list "k1" "s1" "k0" "s2"))))
+  (let* ((tm10 (must-meta 10))
+         (migs1 (list (mk-mig 1 "c10" (mdl/tablemeta-schema tm10))))
+         (metas1 (list tm10))
+         (dir (cat root "/bm1"))
+         (repo (open-repo-at dir (mig/DurableTier2Sync) t migs1 metas1))
+         (h (start-persist-cache 1 2 262144 4096 4096 t (salt-a)))
+         (rh (match (cr/cache-repo-start (cr/make-cacherepocfg 10 t 100 50 3000 200) repo h)
+               ((res/Ok r) r) ((res/Err e) (error (cat "FAIL: bm1 start: " e)))))
+         (k-hot (cc/make-cachekey "" "hot" "k"))
+         (ek-hot (cc/cache-key-encode k-hot))
+         (flushed-under-load (continuous-put-commits-p repo h k-hot ek-hot 0 25))
+         (k-keep (cc/make-cachekey "" "keep" "survivor"))
+         (ek-keep (cc/cache-key-encode k-keep))
+         (_pk (wc/cache-put! h k-keep "alive" 120000 t))
+         (_ch (churn-del-purge h 0 15))
+         (_w (sleep-ms 120))
+         (keep-on-disk (match (mdl/repo-compound-read-writer repo (list (mdl/SubIndexEq 10 "_cache_ckey" (dbt/DbBytes ek-keep) 2)))
+                         ((res/Ok vs) (and (not (null vs)) (match (car vs) ((mdl/ValRows rs) (not (null rs))) (_ nil))))
+                         (_ nil))))
+    (chk "b-m1 continuous 10ms puts flush within flush-interval-ms (no starvation)" flushed-under-load)
+    (chk "b-m1 survivor commits cleanly after put+del and put+purge churn" keep-on-disk)
+    (wc/cache-stop h (fx+ (net/acr-monotonic-ns) 2000000000))
+    (cr/cache-repo-stop rh (fx+ (net/acr-monotonic-ns) 2000000000))
+    (mdl/mvc-repo-stop repo)
+    t))
+
+;; Fetch one durable cache row by key for deadline checks against the authoritative Writer clock.
+(def- durable-cache-row ((repo mdl/MvcRepo) (k cc/CacheKey)) -> (? dbt/DbRow) (!io !actors)
+  (match (mdl/repo-compound-read-writer repo (list (mdl/SubIndexEq 10 "_cache_ckey" (dbt/DbBytes (cc/cache-key-encode k)) 1)))
+    ((res/Ok vs) (match (car vs) ((mdl/ValRows rs) (if (null rs) nil (car rs))) (_ (error "FAIL: bad cache row reply"))))
+    ((res/Err _) (error "FAIL: cache row read"))))
+
+;; A delayed flush must not renew a live TTL or write an expired insert. A delayed shard install must also skip expiry.
+(def- test-absolute-ttl ((root str)) -> bool (!io !actors !fs !fs-ro !try)
+  (let* ((meta (must-meta 10)) (migs (list (mk-mig 1 "c10" (mdl/tablemeta-schema meta))))
+         (repo (open-repo-at (cat root "/absolute-ttl") (mig/DurableTier2Sync) t migs (list meta)))
+         (h (start-persist-cache 1 2 262144 4096 4096 t (salt-a)))
+         (rh (match (cr/cache-repo-start (cr/make-cacherepocfg 10 t 100 350 3000 200) repo h)
+               ((res/Ok r) r) ((res/Err e) (error (cat "FAIL: deadline cache start: " e)))))
+         (short (cc/make-cachekey "" "ttl" "short")) (live (cc/make-cachekey "" "ttl" "live"))
+         (warm (cc/make-cachekey "" "ttl" "warm")))
+    (chk "buffered short put accepted" (match (wc/cache-put! h short "short" 15 t) ((wc/CachePutDone (cc/CachePutOk)) t) (_ nil)))
+    (chk "buffered live put accepted" (match (wc/cache-put! h live "live" 60000 t) ((wc/CachePutDone (cc/CachePutOk)) t) (_ nil)))
+    (let ((up-to (match (mdl/repo-now-ms repo) ((res/Ok ms) (fx+ ms 60000)) (_ (error "FAIL: Writer clock")))))
+      (sleep-ms 600)
+      (chk "the flushed live row retained its original expiry"
+        (let ((row (durable-cache-row repo live)))
+          (and (not (null row)) (match (at (dbt/dbrow-vals row) 4) ((dbt/DbInt expiry) (fx<= expiry up-to)) (_ nil)))))
+      (chk "expired buffered put did not produce a durable row" (null (durable-cache-row repo short))))
+    (chk "stall shard before warm-load" (wc/cache-test-stall-shard! h 0 300))
+    (chk "shard acknowledged expired warm-load" (wc/cache-warm-load! h 0 warm "expired" 25))
+    (chk "a queued warm-load cannot renew the TTL" (match (wc/cache-get! h warm) ((wc/CacheGetMiss) t) (_ nil)))
+    (cr/cache-repo-stop rh (fx+ (net/acr-monotonic-ns) 2000000000))
+    (wc/cache-stop h (fx+ (net/acr-monotonic-ns) 2000000000))
+    (mdl/mvc-repo-stop repo)
+    t))
+
+;; Run all Wave 7 §4.5 & §9.2 durable persistence adapter tests.
+(def main () -> i64 (!io !actors !fs !fs-ro !try)
+  (let ((root (test-root)))
+    (test-preconds-durability-schema root)
+    (test-binary-wal-resurrection-migration root)
+    (test-faults-and-pk-bounds root)
+    (test-m4-protocol-and-warm-vectors root)
+    (test-bm1-order-compaction-and-flush-deadline root)
+    (test-absolute-ttl root)
+    42))

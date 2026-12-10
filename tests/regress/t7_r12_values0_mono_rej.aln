@@ -1,0 +1,4 @@
+;; regress: modes=o1,o2,gc64k,a64
+;; R12: 0-arg (values) returns nil and must not coerce to i64 in mono or generic typecheckers.
+(def bad-v0 () -> i64 (values))
+(def main () -> i64 (bad-v0))

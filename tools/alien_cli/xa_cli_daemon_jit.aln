@@ -1,0 +1,1130 @@
+;; ---------------------------------------------------------------------------
+;; Mode 1: --assemble <dir> (40 modular .aln files -> xa_compiler_all.aln)
+;; ---------------------------------------------------------------------------
+
+;; Read all compiler module files in order, inserting newline separators and verifying each exists.
+(def xac-read-modules-loop ((dir str) (mods xac-StrList) (first bool) (acc-rev xac-StrList)) -> (xac-Result any) (!fs-ro !try)
+  (if (null mods)
+    (cons t (reverse acc-rev))
+    (let* ((mfile (car mods))
+           (mpath (xac-path-join dir mfile)))
+      (if (not (xac-regular-file-p mpath))
+        (cons nil (cat "missing compiler module: " mpath))
+        (let* ((txt (read-file mpath))
+               (acc1 (if first acc-rev (cons "\n" acc-rev)))
+               (acc2 (cons txt acc1))
+               (rem (cdr mods)))
+          (if (null rem)
+            (let* ((n (len txt))
+                   (acc3 (if (and (fx> n 0) (fx= (at txt -1) 10))
+                           acc2
+                           (cons "\n" acc2))))
+              (cons t (reverse acc3)))
+            (xac-read-modules-loop dir rem nil acc2)))))))
+
+;; Concatenate modular compiler sources and atomically publish xa_compiler_all.aln via temp-file rename.
+(def xac-do-assemble ((dir str) (opts xac-Opts) (emit-ok bool) (t0 i64)) -> i64 (!io !fs !exec !try)
+  (xac-let-ok-with (e (xac-err-opts opts "assemble" e 1 t0))
+    ((parts (xac-read-modules-loop dir (xac-compiler-modules) t nil)))
+    (let* ((prog (bytes-concat parts))
+           (out-path (xac-path-join dir "xa_compiler_all.aln"))
+           (script (cat
+                     "set -eu; PATH=/usr/bin:/bin; " (xac-sh-portable-fns) "t=$(mktemp -- \"$1/.xa_compiler_all.XXXXXXXX\"); "
+                     "trap 'rm -f -- \"$t\"' EXIT; cat > \"$t\"; chmod -- 644 \"$t\"; "
+                     "mv_t \"$t\" \"$2\""))
+           (run (sys-exec (list "/bin/sh" "-c" script "_" dir out-path) prog)))
+      (if (not (fx= (car run) 0))
+        (xac-err-opts opts "assemble" "failed to publish assembled compiler source" 1 t0)
+        (progn
+          (if emit-ok
+            (let* ((t1 (sys-time-ns))
+                   (ms (xac-format-ms (- t1 t0))))
+              (if (get opts "json")
+                (print
+                  (bytes-concat
+                    (list
+                      "{\"ok\":true,\"stage\":\"assemble\",\"out\":"
+                      (xac-json-str out-path)
+                      ",\"bytes\":" (str (len prog))
+                      ",\"ms\":" ms
+                      "}")))
+                (print
+                  (cat
+                    "Assembled "
+                    (str (length (xac-compiler-modules)))
+                    " modules -> "
+                    out-path
+                    " ("
+                    (str (len prog))
+                    " B) in "
+                    ms
+                    " ms"))))
+            nil)
+          0)))))
+
+;; ---------------------------------------------------------------------------
+;; Mode 2: --compile-daemon & Persistent Background Daemon
+;; ---------------------------------------------------------------------------
+
+;; Resolve and ownership/mode-verify (0700, non-symlink) the background compile daemon directory.
+(def xac-resolve-daemon-dir ((opts xac-Opts) (create-p bool)) -> (xac-Result str) (!fs-ro !exec !try)
+  (let* ((d (get opts "daemon-dir"))
+         (xdg (if (null d) (xac-getenv "XDG_RUNTIME_DIR") nil))
+         (xdg-ne (and (not (null xdg)) (fx> (len xdg) 0))))
+    (cond
+      ((and (not (null d)) (or (fx= (len d) 0) (xac-has-bad-path-ctrl-p d)))
+       (cons nil "invalid --daemon-dir path"))
+      ((and (not (null d)) (not (null (xac-path-symlink-hit d))))
+       (cons nil (cat "Security error: refusing symlinked --daemon-dir path: " (xac-path-symlink-hit d))))
+      ((and xdg-ne (xac-has-bad-path-ctrl-p xdg))
+       (cons nil "invalid XDG_RUNTIME_DIR path"))
+      ((and xdg-ne (not (null (xac-path-symlink-hit xdg))))
+       (cons nil (cat "Security error: refusing symlinked daemon runtime directory: " (xac-path-symlink-hit xdg))))
+      (t
+       (let* ((sh-pfx (cat (xac-sh-portable-fns) "chk_pfx() { p=\"$1\"; "
+                           "while [ \"${#p}\" -gt 1 ]; do case \"$p\" in */) p=\"${p%/}\";; *) break;; esac; done; "
+                           "case \"$p\" in /*) ;; *) lp=$(pwd -L 2>/dev/null) || return 1; case \"$lp\" in /) p=\"/$p\";; *) p=\"$lp/$p\";; esac ;; esac; "
+                           "cur=\"/\"; p=\"${p#/}\"; "
+                           "while [ -n \"$p\" ]; do seg=\"${p%%/*}\"; if [ \"$seg\" = \"$p\" ]; then p=\"\"; else p=\"${p#*/}\"; fi; "
+                           "case \"$seg\" in ''|.) continue ;; ..) if [ \"$cur\" != \"/\" ]; then cur=\"${cur%/*}\"; [ -n \"$cur\" ] || cur=\"/\"; fi; continue ;; esac; "
+                           "if [ \"$cur\" = \"/\" ]; then cur=\"/$seg\"; else cur=\"$cur/$seg\"; fi; "
+                           "if [ -L \"$cur\" ]; then os_lnk \"$cur\" || return 1; cur=\"/private$cur\"; fi; done; return 0; }; "
+                           "while [ \"${#d}\" -gt 1 ]; do case \"$d\" in */) d=\"${d%/}\";; *) break;; esac; done; "
+                           "chk_pfx \"$d\" || exit 1; "))
+              (sh-def "PATH=/usr/bin:/bin; d=\"${XDG_RUNTIME_DIR:-/tmp}/alien_daemon_$(id -u)\"")
+              (sh-chk (if create-p
+                        (cat sh-pfx "if [ -e \"$d\" ] || [ -L \"$d\" ]; then [ -d \"$d\" ] && [ ! -L \"$d\" ] || exit 1; me=$(id -u); ow=$(st '%u' -- \"$d\" 2>/dev/null) || exit 1; [ \"$ow\" = \"$me\" ] || exit 1; else (umask 077 && mkdir -p -- \"$d\") || exit 1; chk_pfx \"$d\" || exit 1; [ -d \"$d\" ] && [ ! -L \"$d\" ] || exit 1; fi; cm_d 0700 \"$d\" || exit 1; [ \"$(st '%u:%a' -- \"$d\" 2>/dev/null)\" = \"$(id -u):700\" ] || exit 1; printf %s \"$d\"")
+                        (cat sh-pfx "if [ -e \"$d\" ] || [ -L \"$d\" ]; then [ -d \"$d\" ] && [ ! -L \"$d\" ] || exit 1; me=$(id -u); [ \"$(st '%u:%a' -- \"$d\" 2>/dev/null)\" = \"$me:700\" ] || exit 1; fi; printf %s \"$d\"")))
+              (ex (if (null d)
+                    (sys-exec (list "/bin/sh" "-c" (cat sh-def "; " sh-chk)) "")
+                    (sys-exec (list "/bin/sh" "-c" (cat "PATH=/usr/bin:/bin; d=\"$1\"; [ -n \"$d\" ] || exit 1; " sh-chk) "_" d) "")))
+              (rc (nth 0 ex))
+              (out (nth 1 ex)))
+         (if (and (fx= rc 0) (fx> (len out) 0))
+           (let ((cwd (if (xac-abs-path-p out) nil (xac-current-dir))))
+             (if (or (xac-abs-path-p out) cwd)
+               (cons t (xac-caller-path cwd out))
+               (cons nil "could not resolve daemon directory")))
+           (cons nil "untrusted or inaccessible daemon directory")))))))
+
+;; Classify the daemon AF_UNIX socket path as ok, missing, or untrusted based on owner and non-symlink checks.
+(def xac-check-daemon-sock ((ddir str) (sock str)) -> str !exec
+  (let* ((sh-cmd (cat "PATH=/usr/bin:/bin; " (xac-sh-portable-fns) "if [ -e \"$2\" ] || [ -L \"$2\" ]; then [ -d \"$1\" ] && [ ! -L \"$1\" ] && [ -S \"$2\" ] && [ ! -L \"$2\" ] || exit 2; me=$(id -u); owners=$(st '%u' -- \"$1\" \"$2\" 2>/dev/null) || exit 2; [ \"$owners\" = \"$me
+$me\" ] || exit 2; exit 0; fi; exit 1"))
+         (ex (sys-exec (list "/bin/sh" "-c" sh-cmd "_" ddir sock) ""))
+         (rc (nth 0 ex)))
+    (cond
+      ((fx= rc 0) "ok")
+      ((fx= rc 1) "missing")
+      (t "untrusted"))))
+
+;; Resolve the client endpoint without a shell, keeping the managed start/stop path separate.
+(def- xac-daemon-client-dir ((opts xac-Opts) (uid str)) -> (xac-Result str) (!fs-ro !exec !try)
+  (let* ((explicit (get opts "daemon-dir"))
+         (xdg (if explicit nil (xac-getenv "XDG_RUNTIME_DIR")))
+         (runtime (if (and xdg (fx> (len xdg) 0)) xdg nil))
+         (raw (or explicit (xac-path-join (or runtime "/tmp") (cat "alien_daemon_" uid)))))
+    (cond
+      ((and explicit (or (fx= (len explicit) 0) (xac-has-bad-path-ctrl-p explicit)))
+       (cons nil "invalid --daemon-dir path"))
+      ((and runtime (xac-has-bad-path-ctrl-p runtime))
+       (cons nil "invalid XDG_RUNTIME_DIR path"))
+      (t
+       (let* ((xdg-link (if runtime (xac-path-symlink-hit runtime) nil))
+              (link (if xdg-link nil (xac-path-symlink-hit raw)))
+              (cwd (if (xac-abs-path-p raw) nil (xac-current-dir))))
+         (cond
+           (xdg-link (cons nil (cat "Security error: refusing symlinked daemon runtime directory: " xdg-link)))
+           (link (cons nil (if explicit
+                            (cat "Security error: refusing symlinked --daemon-dir path: " link)
+                            "untrusted or inaccessible daemon directory")))
+           ((or cwd (xac-abs-path-p raw))
+            (cons t (xac-caller-path cwd (xac-strip-trailing-slashes raw))))
+           (t (cons nil "could not resolve daemon directory"))))))))
+
+;; Fetch ownership, socket mode and the compiler identity in one no-follow stat batch.
+;; sys-lstat lacks uid/dev/ino; canonicalize only the compiler, never the endpoint entries.
+(def- xac-daemon-client-endpoint ((opts xac-Opts) (compiler any)) -> (xac-Result any) (!fs-ro !exec !try)
+  (let* ((uid (or (xac-proc-euid)
+                  (let ((r (sys-exec (list "/usr/bin/id" "-u") "")))
+                    (if (fx= (car r) 0) (xac-trim (cadr r)) nil))))
+         (comp (if compiler (xac-realpath compiler) nil)))
+    (if (or (null uid) (and compiler (null comp)))
+      (cons nil "could not determine daemon client identity")
+      (xac-let-ok ((dir (xac-daemon-client-dir opts uid)))
+        (let* ((sock (xac-path-join dir "alien.sock"))
+               (paths (if comp (list dir sock comp) (list dir sock)))
+               (res (sys-exec (append (list "/usr/bin/stat" "-c" "%u:%f:%d:%i:%s:%Y" "--") paths) ""))
+               (out (cadr res))
+               (nl1 (bytes-find-byte out 0 10))
+               (nl2 (if (fx< nl1 0) -1 (bytes-find-byte out (fx+ nl1 1) 10))))
+          (cond
+            ((or (fx< nl1 0) (not (string-eq-at out 0 (cat uid ":41c0:"))))
+             (cons nil (if (null (xac-try-lstat dir)) "daemon not running" "untrusted or inaccessible daemon directory")))
+            ;; With a compiler the second line belongs to it when alien.sock is absent, so ask lstat which case it is.
+            ((or (fx< nl2 0) (not (string-eq-at out (fx+ nl1 1) (cat uid ":c180:"))))
+             (cons nil (if (null (xac-try-lstat sock)) "daemon not running" "untrusted daemon socket ownership or symlink")))
+            ((not (fx= (car res) 0)) (cons nil "could not fingerprint compiler"))
+            ((null comp) (cons t (cons sock nil)))
+            (t
+             (let* ((owner-end (bytes-find-byte out (fx+ nl2 1) 58))
+                    (mode-end (if (fx< owner-end 0) -1 (bytes-find-byte out (fx+ owner-end 1) 58)))
+                    (end (fx- (len out) 1)))
+               (if (and (fx>= owner-end 0) (fx>= mode-end 0) (fx< (fx+ mode-end 1) end)
+                        (fx= (at out end) 10))
+                 (cons t (cons sock (sub out (fx+ mode-end 1) end)))
+                 (cons nil "could not fingerprint compiler"))))))))))
+
+;; Read a numeric daemon PID only from a regular, non-symlink, user-owned pidfile.
+(def xac-read-trusted-pid ((pidfile str)) -> str !exec
+  (let* ((sh-cmd (cat "PATH=/usr/bin:/bin; " (xac-sh-portable-fns) "[ -f \"$1\" ] && [ ! -L \"$1\" ] && [ \"$(st '%u' \"$1\" 2>/dev/null)\" = \"$(id -u)\" ] && cat \"$1\""))
+         (ex (sys-exec (list "/bin/sh" "-c" sh-cmd "_" pidfile) ""))
+         (rc (nth 0 ex))
+         (raw (xac-trim (nth 1 ex)))
+         (pv (xac-parse-uint raw)))
+    (if (and (fx= rc 0) (not (null pv))) raw "0")))
+
+;; Invoke the native compiler's one-shot --compile-daemon mode with optional --daemon-input batch stdin.
+(def xac-do-daemon ((opts xac-Opts) (self-dir str) (t0 i64)) -> i64 (!io !fs !exec !try)
+  (xac-let-ok-with (e (xac-err-opts opts "compile-daemon" e 1 t0))
+    ((compiler (xac-resolve-compiler opts self-dir)))
+    (let ((din-path (get opts "daemon-input")))
+      (if (and (not (null din-path)) (not (xac-regular-file-p din-path)))
+        (xac-err-opts opts "compile-daemon" (cat "daemon input file not found: " din-path) 1 t0)
+        (let* ((in-str (if (null din-path) "" (read-file din-path)))
+               (r0 (list "--compile-daemon" compiler))
+               (r1 (xac-push-opt-flag r0 "--gc-stats" (get opts "gc-stats")))
+               (gcsz-s (get opts "gc-size"))
+               (r2 (if (xac-pos-uint-str gcsz-s) (xac-push-opt-kv r1 "--gc-size" gcsz-s) r1))
+               (r3 (xac-push-opt-flag r2 "--no-typecheck" (get opts "no-typecheck")))
+               (r4 (xac-push-opt-flag r3 "--strict-types" (get opts "strict-types")))
+               (cmd (reverse r4))
+               (ex (sys-exec cmd in-str))
+               (rc (nth 0 ex))
+               (out (nth 1 ex))
+               (err (nth 2 ex))
+               (nrc (xac-norm-rc rc)))
+          (if (get opts "json")
+            (if (fx= rc 0)
+              (progn
+                (print
+                  (bytes-concat
+                    (list
+                      "{\"ok\":true,\"stage\":\"compile-daemon\",\"stdout\":"
+                      (xac-json-str out)
+                      ",\"stderr\":" (xac-json-str err)
+                      ",\"rc\":0,\"ms\":"
+                      (xac-format-ms (- (sys-time-ns) t0))
+                      "}")))
+                0)
+              (xac-emit-json-err "compile-daemon"
+                (xac-pick-err-msg out err "compile-daemon failed") nrc t0))
+            (progn
+              (xac-forward-io out err)
+              (if (and (null din-path) (fx= rc 0) (fx= (len out) 0))
+                (xac-write-stderr
+                  "Note: --compile-daemon invoked with empty stdin; pass --daemon-input <file> for batch requests.\n")
+                nil)
+              nrc)))))))
+
+;; Read the private pipe in chunks, avoiding one syscall per byte of RPC frame.
+(def- xac-ux-rpc-read-request ((pipe-p bool)) -> any (!io !fs-ro !try)
+  (if pipe-p
+    (let ((r (xa-try (lambda () (read-file "/proc/self/fd/0")))))
+      (if (eq (at r 0) 'ok)
+        (let* ((frame (at r 1))
+               (n (len frame)))
+          (if (and (fx> n 0) (fx<= n 65536) (fx= (bytes-find-byte frame 0 10) (fx- n 1)))
+            frame
+            nil))
+        nil))
+    (cat (read-line) "\n")))
+
+;; The watchdog covers connect, send and receive together. A full accept queue
+;; can block unix-connect even before the bounded read and write operations.
+(def xac-ux-rpc-worker ((sock str) (wait-ms i64) (pipe-p bool)) -> i64 (!io !fs-ro !net !try)
+  (let* ((frame (xac-ux-rpc-read-request pipe-p))
+         (fd (if frame (unix-connect sock) nil)))
+    (if (null fd)
+      2
+      (let* ((sent (unix-write-bounded fd frame wait-ms))
+             (reply (if sent (unix-read-line-bounded fd 262144 wait-ms) nil)))
+        (unix-close fd)
+        (if (null reply)
+          3
+          (progn (print reply) 0))))))
+
+;; Keep the watchdog and the running executable, resolving its procfs path without a shell when possible.
+(def xac-ux-rpc ((sock str) (req-str str) (deadline str) (wait-ms str)) -> (xac-Result str) (!fs-ro !exec)
+  (cond
+    ((or (xac-has-bad-ctrl-p req-str)
+         (xac-str-contains-p req-str "\n")
+         (xac-str-contains-p req-str "\r"))
+     (cons nil "unsafe control character in daemon request"))
+    ((fx> (len req-str) 65535)
+     (cons nil "daemon request too large"))
+    (t
+       (let* ((self (sys-readlink "/proc/self"))
+              (ex (sys-exec
+                    (if (and self (xac-pos-uint-str self))
+                      (list "/usr/bin/timeout" "--kill-after=0.1s" deadline
+                            (cat "/proc/" self "/exe") "--internal-daemon-rpc" sock wait-ms "pipe")
+                      (list "/bin/sh" "-c"
+                        "exec /usr/bin/timeout --kill-after=0.1s \"$1\" \"/proc/$PPID/exe\" --internal-daemon-rpc \"$2\" \"$3\""
+                        "_" deadline sock wait-ms))
+                    (cat req-str "\n")))
+              (rc (car ex)))
+       (cond
+         ((fx= rc 0)
+          (let ((out (cadr ex)))
+            (cons t (sub out 0 (fx- (len out) 1)))))
+         ((fx= rc 2) (cons nil "daemon not running"))
+         ((or (fx= rc 124) (fx= rc 137)) (cons nil "daemon RPC deadline exceeded"))
+         (t (cons nil "daemon closed connection or timed out")))))))
+
+;; Send a short-timeout (0.5s) daemon control RPC such as (ping), (identity), or (quit).
+(def xac-ux-rpc-control ((sock str) (req str)) -> (xac-Result str) (!fs-ro !exec)
+  (xac-ux-rpc sock req "0.5s" "500"))
+
+;; Fingerprint a compiler binary via stat device/inode/size/mtime to detect stale daemons.
+(def xac-compiler-fingerprint ((compiler str)) -> any !exec
+  (let* ((ex (sys-exec (list "/usr/bin/stat" "-Lc" "%d:%i:%s:%Y" "--" compiler) ""))
+         (fingerprint (xac-trim (cadr ex))))
+    (if (and (fx= (car ex) 0) (fx> (len fingerprint) 0)) fingerprint nil)))
+
+;; Compare an identity RPC reply with the selected compiler fingerprint.
+(def xac-daemon-identity-matches-p ((reply (xac-Result str)) (fingerprint str)) -> bool
+  (and (car reply) (equal (cdr reply) (cat "PONG " fingerprint))))
+
+;; Confirm the selected compiler fingerprint before sending a build request.
+(def xac-daemon-matches-p ((sock str) (fingerprint str)) -> bool (!fs-ro !exec)
+  (xac-daemon-identity-matches-p (xac-ux-rpc-control sock "(identity)") fingerprint))
+
+;; Poll briefly until a newly spawned compile daemon binds, listens, and reports the expected compiler identity.
+(def xac-wait-daemon-loop ((ddir str) (sock str) (fingerprint str) (tries i64)) -> bool (!fs-ro !exec)
+  (let ((st (xac-check-daemon-sock ddir sock)))
+    (cond
+      ((equal st "ok")
+       ;; bind publishes the path before listen completes.
+       (or (xac-daemon-matches-p sock fingerprint)
+           (progn
+             (sys-exec (list "/bin/sleep" "0.02") "")
+             (xac-daemon-matches-p sock fingerprint))))
+      ((or (equal st "untrusted") (fx<= tries 0)) nil)
+      (t
+       (sys-exec (list "/bin/sleep" "0.02") "")
+       (xac-wait-daemon-loop ddir sock fingerprint (fx- tries 1))))))
+
+;; Print the --daemon-start success summary in either JSON or human-readable format.
+(def xac-emit-daemon-start-ok ((opts xac-Opts) (pid-val str) (sock str) (ddir str) (t0 i64)) -> i64 !io
+  (let ((ms (xac-format-ms (- (sys-time-ns) t0))))
+    (progn
+      (if (get opts "json")
+        (print
+          (bytes-concat
+            (list
+              "{\"ok\":true,\"stage\":\"daemon-start\",\"pid\":" pid-val
+              ",\"sock\":" (xac-json-str sock)
+              ",\"dir\":" (xac-json-str ddir)
+              ",\"ms\":" ms
+              "}")))
+        (print (cat "Daemon started (pid=" pid-val ", sock=" sock ", dir=" ddir ") in " ms " ms")))
+      0)))
+
+;; Acquire an atomic mkdir lock directory for daemon start/stop, reaping locks stale for >= 10 seconds.
+(def xac-acquire-start-lock ((lockdir str) (tries i64)) -> bool !exec
+  (let* ((ex (sys-exec (list "/bin/mkdir" lockdir) ""))
+         (rc (nth 0 ex)))
+    (cond
+      ((fx= rc 0) t)
+      ((fx<= tries 0)
+       (let* ((sh-stale (cat "PATH=/usr/bin:/bin; " (xac-sh-portable-fns) "if [ -d \"$1\" ] && [ ! -L \"$1\" ]; then mt=$(st '%Y' \"$1\" 2>/dev/null || echo 0); now=$(date +%s 2>/dev/null || echo 0); if [ \"$((now - mt))\" -ge 10 ]; then rmdir \"$1\" 2>/dev/null || true; fi; fi; mkdir \"$1\" 2>/dev/null"))
+              (ex2 (sys-exec (list "/bin/sh" "-c" sh-stale "_" lockdir) "")))
+         (fx= (nth 0 ex2) 0)))
+      (t
+       (let ((_ (sys-exec (list "/bin/sleep" "0.02") "")))
+         (xac-acquire-start-lock lockdir (fx- tries 1)))))))
+
+;; Release the daemon start/stop mkdir lock directory.
+(def xac-release-start-lock ((lockdir str)) !exec
+  (let ((_ (sys-exec (list "/bin/rmdir" lockdir) "")))
+    nil))
+
+;; Compiler entry `--daemon-start` launches: the warm AIR x86-64 compile daemon.
+(def xac-daemon-entry () -> str
+  "xa-unix-daemon-serve-air")
+
+;; Start the compile daemon (`xac-daemon-entry`) detached in the background, record its PID, and await identity readiness.
+(def xac-launch-daemon ((ddir str) (sock str) (pidfile str) (compiler str) (fingerprint str)) -> (xac-Result any)
+  (!fs !exec)
+  (let* ((sh-cmd "\"$1\" --call \"$4\" --arg \"$2\" </dev/null >/dev/null 2>&1 & pid=$!; /bin/rm -f -- \"$3\" && printf '%s\\n' \"$pid\" > \"$3\"")
+         (ex (sys-exec (list "/bin/sh" "-c" sh-cmd "_" compiler sock pidfile (xac-daemon-entry)) "")))
+    (cond
+      ((not (fx= (car ex) 0))
+       (cons nil (xac-pick-err-msg (cadr ex) (nth 2 ex) "failed to launch compile daemon")))
+      ((xac-wait-daemon-loop ddir sock fingerprint 40) (cons t nil))
+      (t (cons nil "compile daemon failed to report its compiler identity")))))
+
+;; The start lock serializes CLI writers. Recheck the socket inode before unlinking it.
+(def xac-daemon-socket-id ((sock str)) -> any !exec
+  (let ((r (sys-exec (list "/bin/sh" "-c" (cat "PATH=/usr/bin:/bin; " (xac-sh-portable-fns) "st '%d:%i:%u:%f' -- \"$1\"") "_" sock) "")))
+    (if (fx= (car r) 0) (cadr r) nil)))
+
+;; A failed unix-connect conflates several errors. Also require the trusted inode to have no
+;; bound socket in the kernel table (including a daemon that has bound but not called listen).
+(def xac-reap-stale-daemon-sock ((sock str) (socket-id str)) -> bool !exec
+  (let* ((cmd (cat "set -eu; PATH=/usr/bin:/bin; " (xac-sh-portable-fns)
+                   "[ -S \"$1\" ] && [ ! -L \"$1\" ] && [ -w \"$1\" ] || exit 1; "
+                   "[ \"$(st '%u' -- \"$1\")\" = \"$(id -u)\" ] || exit 1; "
+                   "paths=$(awk 'NR>1 && index($0,\"alien.sock\") && NF>=8 {for(i=0;i<7;i++) sub(/^[^[:space:]]+[[:space:]]+/,\"\"); print}' /proc/net/unix) || exit 1; "
+                   "while IFS= read -r p; do case \"$p\" in "
+                   "/*) if [ \"$p\" = \"$1\" ] || [ \"$p\" -ef \"$1\" ]; then exit 1; fi ;; "
+                   "alien.sock|*/alien.sock) exit 1 ;; esac; done <<EOF\n$paths\nEOF\n"
+                   "[ \"$(st '%d:%i:%u:%f' -- \"$1\")\" = \"$2\" ] && [ ! -L \"$1\" ] && [ -S \"$1\" ] && rm -- \"$1\""))
+         (ex (sys-exec (list "/bin/sh" "-c" cmd "_" sock (xac-trim socket-id)) "")))
+    (fx= (car ex) 0)))
+
+;; Under the start lock, reuse a matching daemon or replace only a confirmed stale socket.
+(def xac-daemon-start-locked ((ddir str) (sock str) (pidfile str) (compiler str) (fingerprint str)) -> (xac-Result any) (!fs !exec)
+  (let ((sock-st (xac-check-daemon-sock ddir sock)))
+    (cond
+      ((equal sock-st "untrusted")
+       (cons nil "untrusted daemon socket ownership or symlink"))
+      ((equal sock-st "missing")
+       (xac-launch-daemon ddir sock pidfile compiler fingerprint))
+      (t
+       (let* ((socket-id (xac-daemon-socket-id sock))
+              (reply (xac-ux-rpc-control sock "(identity)")))
+         (cond
+           ((xac-daemon-identity-matches-p reply fingerprint) (cons t nil))
+           ((and (null (car reply)) (equal (cdr reply) "daemon not running")
+                 socket-id (xac-reap-stale-daemon-sock sock socket-id))
+            (xac-launch-daemon ddir sock pidfile compiler fingerprint))
+           (t
+            (cons nil "daemon identity mismatch or daemon unresponsive (use --daemon-stop before retrying)"))))))))
+
+;; Handle --daemon-start: validate AF_UNIX sun_path length, acquire start lock, launch daemon, and report status.
+(def xac-do-daemon-start ((opts xac-Opts) (self-dir str) (t0 i64)) -> i64 (!io !fs !exec !try)
+  (xac-let-ok-with (e (xac-err-opts opts "daemon-start" e 1 t0))
+    ((compiler (xac-resolve-compiler opts self-dir))
+     (ddir (xac-resolve-daemon-dir opts t)))
+    (let* ((fingerprint (xac-compiler-fingerprint compiler))
+           (sock (xac-path-join ddir "alien.sock"))
+           (pidfile (xac-path-join ddir "daemon.pid"))
+           (lockdir (xac-path-join ddir "start.lock")))
+      (cond
+        ((fx> (len sock) 107)
+         (xac-err-opts opts "daemon-start"
+           (cat "daemon socket path is " (str (len sock)) " bytes, over the 107-byte AF_UNIX sun_path limit: " sock
+                " -- pass a shorter --daemon-dir or a shorter XDG_RUNTIME_DIR")
+           1 t0))
+        ((null fingerprint)
+         (xac-err-opts opts "daemon-start" "could not fingerprint compiler" 1 t0))
+        ((not (xac-acquire-start-lock lockdir 100))
+         (xac-err-opts opts "daemon-start" "timeout waiting for daemon start lock" 1 t0))
+        (t
+         (let ((res (xac-daemon-start-locked ddir sock pidfile compiler fingerprint)))
+           (xac-release-start-lock lockdir)
+           (if (car res)
+             (xac-emit-daemon-start-ok opts (xac-read-trusted-pid pidfile) sock ddir t0)
+             (xac-err-opts opts "daemon-start" (cdr res) 1 t0))))))))
+
+;; Confirm /proc/<pid>/cmdline is the managed daemon on this socket before waiting for exit or sending SIGTERM.
+(def xac-stop-managed-daemon ((pid-str str) (sock str)) -> bool !exec
+  (let ((pid (xac-parse-uint pid-str)))
+    (and pid (> pid 1)
+         (let* ((sh-cmd (cat
+                  "PATH=/usr/bin:/bin; "
+                  "is_daemon() { ALIEN_DAEMON_SOCKET=\"$2\" awk 'BEGIN {RS=\"\\0\"} "
+                  "NR==2 {a=$0} NR==3 {b=$0} NR==4 {c=$0} NR==5 {d=$0} "
+                  "END {exit !(NR==5 && a==\"--call\" && b==\"xa-unix-daemon-serve-air\" && c==\"--arg\" && d==ENVIRON[\"ALIEN_DAEMON_SOCKET\"])}' \"/proc/$1/cmdline\" 2>/dev/null; }; "
+                  "wait_daemon() { i=0; while is_daemon \"$1\" \"$2\"; do "
+                  "[ \"$i\" -lt 15 ] || return 1; sleep 0.02; i=$((i+1)); done; }; "
+                  "is_daemon \"$1\" \"$2\" || exit 1; "
+                  "wait_daemon \"$1\" \"$2\" || { is_daemon \"$1\" \"$2\" && kill \"$1\" 2>/dev/null; wait_daemon \"$1\" \"$2\"; }"))
+                (ex (sys-exec (list "/bin/sh" "-c" sh-cmd "_" pid-str sock) "")))
+           (fx= (car ex) 0)))))
+
+;; Under the start lock, send (quit), stop any managed daemon process, and unlink pidfile and socket.
+(def xac-daemon-stop-locked ((ddir str) (sock str) (pidfile str)) -> (xac-Result any) (!fs !exec)
+  (let ((sock-st (xac-check-daemon-sock ddir sock)))
+    (cond
+      ((equal sock-st "untrusted")
+       (cons nil "untrusted daemon socket ownership or symlink"))
+      (t
+       (let* ((pid (xac-read-trusted-pid pidfile))
+              (reply (if (equal sock-st "ok") (xac-ux-rpc-control sock "(quit)") nil))
+              (managed-stopped (xac-stop-managed-daemon pid sock)))
+         (cond
+           ((or managed-stopped
+                (equal (xac-check-daemon-sock ddir sock) "missing")
+                (and reply (null (car reply)) (equal (cdr reply) "daemon not running")))
+            (sys-unlink pidfile)
+            (sys-unlink sock)
+            (cons t nil))
+           (t
+            (cons nil "daemon did not stop before the RPC deadline"))))))))
+
+;; Handle --daemon-stop: lock the daemon directory, shut down the managed daemon cleanly, and report result.
+(def xac-do-daemon-stop ((opts xac-Opts) (t0 i64)) -> i64 (!io !fs !exec !try)
+  (xac-let-ok-with (e (xac-err-opts opts "daemon-stop" e 1 t0))
+    ((ddir (xac-resolve-daemon-dir opts nil)))
+    (let* ((sock (xac-path-join ddir "alien.sock"))
+           (pidfile (xac-path-join ddir "daemon.pid"))
+           (lockdir (xac-path-join ddir "start.lock"))
+           (locked (and (xac-try-stat ddir) (xac-acquire-start-lock lockdir 100)))
+           (res (cond
+                  (locked (xac-daemon-stop-locked ddir sock pidfile))
+                  ((null (xac-try-stat ddir)) (cons t nil))
+                  (t (cons nil "timeout waiting for daemon start lock"))))
+           (ms (xac-format-ms (- (sys-time-ns) t0))))
+      (if locked (xac-release-start-lock lockdir) nil)
+      (if (null (car res))
+        (xac-err-opts opts "daemon-stop" (cdr res) 1 t0)
+        (progn
+          (if (get opts "json")
+            (print
+              (bytes-concat
+                (list
+                  "{\"ok\":true,\"stage\":\"daemon-stop\",\"dir\":"
+                  (xac-json-str ddir)
+                  ",\"ms\":" ms
+                  "}")))
+            (print (cat "Daemon stopped (dir=" ddir ") in " ms " ms")))
+          0)))))
+
+;; Handle --daemon-status: verify socket ownership, probe (ping), and report running/stopped status.
+(def xac-do-daemon-status ((opts xac-Opts) (t0 i64)) -> i64 (!io !fs !net !exec !try)
+  (xac-let-ok-with (e (xac-err-opts opts "daemon-status" e 1 t0))
+    ((ddir (xac-resolve-daemon-dir opts nil)))
+    (let* ((sock (xac-path-join ddir "alien.sock"))
+           (sock-st (xac-check-daemon-sock ddir sock)))
+      (if (equal sock-st "untrusted")
+        (xac-err-opts opts "daemon-status" "untrusted daemon socket ownership or symlink" 1 t0)
+        (let* ((r (if (equal sock-st "ok") (xac-ux-rpc-control sock "(ping)") (cons nil "missing")))
+               (running (and (car r) (equal (cdr r) "PONG"))))
+          (progn
+            (cond
+              ((get opts "json")
+               (print
+                 (bytes-concat
+                   (list
+                     "{\"ok\":true,\"stage\":\"daemon-status\",\"running\":"
+                     (if running "true" "false")
+                     ",\"sock\":" (xac-json-str sock)
+                     ",\"dir\":" (xac-json-str ddir)
+                     "}"))))
+              (running
+               (print (cat "Daemon running (sock=" sock ", dir=" ddir ")")))
+              (t (print (cat "Daemon stopped (dir=" ddir ")"))))
+            0))))))
+
+;; ---------------------------------------------------------------------------
+;; Mode 2b: --setup-git-diff <py|js|ts|rust|go|erl> [--dry-run]
+;; ---------------------------------------------------------------------------
+
+;; True when .gitattributes exists via lstat but is a symlink or not a regular file.
+(def xac-gitattributes-unsafe-p () -> bool (!fs-ro !try)
+  (let ((st (xac-try-lstat ".gitattributes")))
+    (and (not (null st))
+         (not (fx= (fxand (nth 2 st) 61440) 32768)))))
+
+;; The new content is built in a fresh O_EXCL temp file (mktemp) in the same directory and
+;; rename(2)d over .gitattributes, so a symlink/hardlink swapped in at .gitattributes is
+;; replaced, never written through.  Preserves the original mode; refuses a read-only file.
+;; Returns the sys-exec result (rc out err); rc 0 = success.
+(def xac-ensure-gitattributes ((attr-line str)) -> (list any) !exec
+  (let ((ex (sys-exec (list "/bin/sh" "-c"
+                            (cat "PATH=/usr/bin:/bin; " (xac-sh-portable-fns) "if [ -L .gitattributes ]; then exit 1; fi; if [ -e .gitattributes ] && grep -qxF -- \"$1\" .gitattributes 2>/dev/null; then exit 0; fi; if [ -e .gitattributes ] && [ ! -w .gitattributes ]; then echo \".gitattributes is not writable\" >&2; exit 1; fi; t=$(mktemp ./.gitattributes.XXXXXX) || exit 1; if [ -f .gitattributes ]; then cat .gitattributes > \"$t\" || { rm -f \"$t\"; exit 1; }; if [ -s \"$t\" ] && [ \"$(tail -c 1 \"$t\" | od -An -tx1 | tr -d ' ')\" != 0a ]; then printf '\\n' >> \"$t\"; fi; fi; printf '%s\\n' \"$1\" >> \"$t\" && { if [ -f .gitattributes ]; then cp_mode .gitattributes \"$t\"; else chmod -- 644 \"$t\"; fi; } && mv_t \"$t\" .gitattributes || { rm -f \"$t\"; exit 1; }")
+                            "_" attr-line)
+                      "")))
+    ex))
+
+;; Check whether the current working directory is inside a Git work tree.
+(def xac-in-git-work-tree-p () -> bool !exec
+  (let ((ex (sys-exec (list "/bin/sh" "-c" "PATH=/usr/bin:/bin; [ \"$(git rev-parse --is-inside-work-tree 2>/dev/null)\" = true ]") "")))
+    (fx= (nth 0 ex) 0)))
+
+;; Handle --setup-git-diff: configure diff.alien.textconv with a canonical render path and safely update .gitattributes.
+(def xac-do-setup-git-diff ((opts xac-Opts) (self-dir str) (t0 i64)) -> i64 (!io !fs !exec !try)
+  (xac-let-ok-with (e (xac-err-opts opts "setup-git-diff" e 1 t0))
+    ((render-bin0 (xac-resolve-render-bin opts self-dir)))
+    (let* (;; Security: git resolves a relative textconv path inside the work tree
+           ;; (attacker-controllable); only a canonical absolute path may be stored.
+           (render-bin (xac-realpath render-bin0))
+           (lang (get opts "setup-git-diff"))
+           (textconv (cat (xac-sh-quote render-bin) " --lang " (xac-sh-quote lang) " --file"))
+           (attr-line "*.aln diff=alien")
+           (dry (not (null (get opts "dry-run")))))
+      (cond
+        ((or (null render-bin) (not (xac-abs-path-p render-bin)))
+         (xac-err-opts opts "setup-git-diff"
+           (cat "refusing to store a non-absolute render path in git config: " render-bin0) 1 t0))
+        ((xac-gitattributes-unsafe-p)
+         (xac-err-opts opts "setup-git-diff"
+           ".gitattributes is a symlink or not a regular file; refusing to modify it" 1 t0))
+        ((and (not dry) (not (xac-in-git-work-tree-p)))
+         (xac-err-opts opts "setup-git-diff"
+           "not inside a git work tree (run --setup-git-diff from within a git repository); nothing was written" 1 t0))
+        (dry
+         (let ((ms (xac-format-ms (- (sys-time-ns) t0))))
+           (if (get opts "json")
+             (print
+               (bytes-concat
+                 (list
+                   "{\"ok\":true,\"stage\":\"setup-git-diff\",\"dry_run\":true,\"lang\":"
+                   (xac-json-str lang)
+                   ",\"config_key\":\"diff.alien.textconv\""
+                   ",\"textconv\":" (xac-json-str textconv)
+                   ",\"attr\":" (xac-json-str attr-line)
+                   ",\"ms\":" ms
+                   "}")))
+             (progn
+               (print (cat "Would run: git config diff.alien.textconv \"" textconv "\""))
+               (print (cat "Would ensure .gitattributes contains: " attr-line))))
+           0))
+        (t
+         (let ((ga (xac-ensure-gitattributes attr-line)))
+           (if (not (fx= (nth 0 ga) 0))
+             (xac-err-opts opts "setup-git-diff"
+               (xac-pick-err-msg (nth 1 ga) (nth 2 ga) "failed to update .gitattributes") 1 t0)
+             (let* ((ex (sys-exec (list "git" "config" "diff.alien.textconv" textconv) ""))
+                    (rc (nth 0 ex))
+                    (out (nth 1 ex))
+                    (err (nth 2 ex)))
+               (if (not (fx= rc 0))
+                 (xac-err-opts opts "setup-git-diff"
+                   (xac-pick-err-msg out err "git config diff.alien.textconv failed")
+                   (xac-norm-rc rc) t0)
+                 (let ((ms (xac-format-ms (- (sys-time-ns) t0))))
+                   (if (get opts "json")
+                     (print
+                       (bytes-concat
+                         (list
+                           "{\"ok\":true,\"stage\":\"setup-git-diff\",\"dry_run\":false,\"lang\":"
+                           (xac-json-str lang)
+                           ",\"config_key\":\"diff.alien.textconv\""
+                           ",\"textconv\":" (xac-json-str textconv)
+                           ",\"attr\":" (xac-json-str attr-line)
+                           ",\"ms\":" ms
+                           "}")))
+                     (progn
+                       (print (cat "Configured git diff.alien.textconv -> " textconv))
+                       (print (cat "Ensured .gitattributes contains: " attr-line))))
+                   0))))))))))
+
+;; ---------------------------------------------------------------------------
+;; Mode 3: --jit-aln <path> [--sandbox | --safe-jit]
+;; ---------------------------------------------------------------------------
+
+;; Reject --caps and --check-contracts when invoked in a mode that does not enforce them.
+(def xac-unsupported-sec-flags-err ((opts xac-Opts) (mode str)) -> any
+  (cond
+    ((not (null (get opts "caps")))
+     (cat mode " does not support --caps"))
+    ((get opts "check-contracts")
+     (cat mode " does not support --check-contracts"))
+    (t nil)))
+
+;; Reject compiler flags (--caps, --check-contracts, --shake, --profile, --trace, or AArch64 --acr) unsupported by
+;; XAO linker mode (AIR XAO7 objects for x86-64 or aarch64-linux).
+(def xac-unsupported-xao-flags-err ((opts xac-Opts) (mode str)) -> any
+  (let ((sec-err (xac-unsupported-sec-flags-err opts mode)))
+    (cond
+      ((not (null sec-err)) sec-err)
+      ((and (get opts "acr") (xac-a64-target-p opts))
+       (cat mode " does not support --acr for aarch64-linux yet"))
+      ((and (get opts "acr") (get opts "acr-rt-qos"))
+       (cat mode " does not support --acr-rt-qos"))
+      ((get opts "shake") (cat mode " does not support --shake"))
+      ((get opts "profile") (cat mode " does not support --profile / --profile-json"))
+      ((not (null (get opts "trace"))) (cat mode " does not support --trace"))
+      (t nil))))
+
+;; Build the Alien expression that unpacks validated --args and appends optional --file-arg/--aln-file-arg values.
+(def xac-sjit-args-expr ((farg-snap any) (has-lfarg bool)) -> str
+  (let* ((e0 "(if (and (pairp raw-args) (null (cdr raw-args)) (let ((a0 (car raw-args))) (or (null a0) (and (pairp a0) (xac-proper-list-p a0))))) (car raw-args) (error \"invalid --args: expected single proper list\"))")
+         (e1 (if (null farg-snap)
+               e0
+               (cat "(append " e0 " (list (read-file " (xac-lisp-str farg-snap) ")))")))
+         (e2 (if (null has-lfarg)
+               e1
+               (cat "(append " e1 " (list lfval))"))))
+    e2))
+
+;; Generate the temporary Alien driver module invoking xa-jit-sandbox or xa-jit-sandbox-isolated (Tier-2 seccomp).
+(def xac-sjit-driver-src ((farg-snap any) (has-lfarg bool) (fn-name str) (caps-str str) (max-bytes str) (max-steps str) (timeout-ms str) (safe-jit bool)) -> str
+  (let* ((args-expr (xac-sjit-args-expr farg-snap has-lfarg))
+         (hdr (cond
+                ((and safe-jit has-lfarg) "(xac-safe-jit-run b c r)")
+                (safe-jit "(xac-safe-jit-run b r)")
+                (has-lfarg "(xac-safe-jit-run a b c r)")
+                (t "(xac-safe-jit-run a b r)")))
+         (prog-param (if safe-jit "(src-str str)" "(forms (list a))"))
+         (params (if has-lfarg
+                   (cat "(" prog-param " (raw-args (list (list b))) (lfval (list c)))")
+                   (cat "(" prog-param " (raw-args (list (list b))))")))
+         (caps-ann (if (null farg-snap) "!jit" "(!jit !fs-ro)"))
+         (sb-call (if safe-jit
+                    (cat "(xa-jit-sandbox-isolated src-str " (xac-lisp-str fn-name)
+                         " args \"none\" " max-bytes " " max-steps " " timeout-ms ")")
+                    (cat "(xa-jit-sandbox forms " (xac-lisp-str fn-name)
+                         " args " (xac-lisp-str caps-str) " " max-bytes " " max-steps ")"))))
+    (bytes-concat
+      (list
+        "(def (xac-proper-list-p a) ((xs (list a))) -> bool\n"
+        "  (if (null xs) t (let ((tl (cdr xs))) (if (null tl) t (if (pairp tl) (xac-proper-list-p tl) nil)))))\n"
+        "(def " hdr " " params " -> r " caps-ann "\n"
+        "  (let* ((args " args-expr ")\n"
+        "         (res " sb-call "))\n"
+        "    (if (and (vecp res) (fx>= (len res) 2) (eq (at res 0) 'ok))\n"
+        "      (at res 1)\n"
+        "      (let ((emsg (if (and (vecp res) (fx>= (len res) 2)) (at res 1) \"sandbox execution failed\")))\n"
+        "        (error (if (stringp emsg) emsg (format-sexp emsg)))))))\n"))))
+
+;; Report whether the host kernel runs natively on AArch64 (`uname -m` is aarch64 or arm64).
+(def xac-jit-host-a64-p () -> bool !exec
+  (let* ((ex (sys-exec (list "uname" "-m") ""))
+         (m (if (fx= (nth 0 ex) 0) (xac-trim (nth 1 ex)) "")))
+    (or (equal m "aarch64") (equal m "arm64"))))
+
+;; Report whether the host OS kernel is Darwin (`uname -s` is Darwin).
+(def xac-host-darwin-p () -> bool !exec
+  (let* ((ex (sys-exec (list "uname" "-s") ""))
+         (s (if (fx= (nth 0 ex) 0) (xac-trim (nth 1 ex)) "")))
+    (equal s "Darwin")))
+
+;; Report whether this CLI runs on a macOS Apple Silicon host: a zero-fork stat of the macOS SystemVersion.plist
+;; gates the `uname -sm` check, so a Linux host only pays one failed stat and never forks.
+(def xac-host-macos-arm64-p () -> bool (!fs-ro !exec !try)
+  (and (xac-regular-file-p "/System/Library/CoreServices/SystemVersion.plist")
+       (let ((ex (sys-exec (list "uname" "-sm") "")))
+         (and (fx= (nth 0 ex) 0) (equal (xac-trim (nth 1 ex)) "Darwin arm64")))))
+
+;; True when opts describe a source build (a --file/--aln-manifest input with no non-compile mode such as --fmt,
+;; --lean, --verify, --emit-air or --jit-aln), the only invocations whose default target follows the host.
+(def- xac-source-build-p ((opts xac-Opts)) -> bool
+  (and (or (not (null (get opts "file"))) (not (null (get opts "manifest"))))
+       (null (get opts "help"))
+       (null (xac-active-non-compile-flag opts))))
+
+;; Native macOS Apple Silicon host defaults: a source build without --target targets aarch64-apple-darwin, and an
+;; aarch64-apple-darwin build links through host clang: --bin/--out-elf <path> becomes --link-exe <path>, and a build
+;; without any output flag links a private temporary executable (`darwin-tmp-link`; run under --run or --acr, then
+;; removed). Linux hosts and explicit non-Darwin targets keep their options unchanged.
+(def xac-host-darwin-opts ((opts xac-Opts)) -> xac-Opts (!fs-ro !exec !try)
+  (let ((tgt (get opts "target")))
+    (if (or (not (xac-source-build-p opts))
+            (not (or (null tgt) (equal tgt "aarch64-apple-darwin")))
+            (not (xac-host-macos-arm64-p)))
+      opts
+      (let ((o1 (if (null tgt) (put opts "target" "aarch64-apple-darwin") opts)))
+        (cond
+          ((get o1 "lib") o1)
+          ((and (not (null (get o1 "bin"))) (fx= (xac-output-mode-count o1) 1))
+           (put (del o1 "bin") "link-exe" (get o1 "bin")))
+          ((fx= (xac-output-mode-count o1) 0) (put o1 "darwin-tmp-link" t))
+          (t o1))))))
+
+;; Apply `xac-host-darwin-opts` to a successful option parse, passing parse errors through unchanged.
+(def xac-host-darwin-result ((r (xac-Result any))) -> (xac-Result any) (!fs-ro !exec !try)
+  (if (car r) (cons t (xac-host-darwin-opts (cdr r))) r))
+
+;; Validate a PATH-discovered helper before exec: absolute, regular, executable and free of control characters, then
+;; `chk_hit`: neither it nor its directory is world-writable, every ancestor of the path and of its readlink -f target
+;; passes `anc_ok`, and entries under $HOME are owned by the current user.
+(def xac-jit-safe-exec-p ((path any)) -> bool (!fs-ro !exec !try)
+  (if (or (not (stringp path)) (not (xac-abs-path-p path))
+          (not (xac-regular-file-p path)) (not (xac-executable-p path))
+          (xac-has-bad-path-ctrl-p path))
+    nil
+    (fx= (nth 0 (sys-exec (list "/bin/sh" "-c" (cat (xac-sh-trust-fns) "; chk_hit \"$1\"") "_" path) "")) 0)))
+
+;; Locate one qemu binary: a system bin dir or verified ~/.local/bin first, else the first vetted absolute-$PATH hit
+;; (`path_hit`) that also passes `xac-jit-safe-exec-p`; nil when absent or unsafe.
+(def xac-jit-find-qemu-one ((name str)) -> any (!fs-ro !exec !try)
+  (let ((q1 (xac-resolve-ext-bin name)))
+    (if (and (xac-abs-path-p q1) (xac-regular-file-p q1) (xac-executable-p q1))
+      q1
+      (let* ((ex (sys-exec (list "/bin/sh" "-c" (cat (xac-sh-trust-fns) "; path_hit \"$1\"") "_" name) ""))
+             (q2 (if (fx= (nth 0 ex) 0) (nth 1 ex) nil)))
+        (if (xac-jit-safe-exec-p q2) q2 nil)))))
+
+;; Locate qemu-aarch64 (or qemu-aarch64-static) used to run AArch64 compiler binaries on non-AArch64 hosts.
+(def xac-jit-find-qemu () -> any (!fs-ro !exec !try)
+  (let ((q1 (xac-jit-find-qemu-one "qemu-aarch64")))
+    (if (not (null q1)) q1 (xac-jit-find-qemu-one "qemu-aarch64-static"))))
+
+;; Read a little-endian u16 at `off` of a raw byte string.
+(def xac-jit-u16-at (raw (off i64)) -> i64
+  (fxor (at raw off) (fxshl (at raw (fx+ off 1)) 8)))
+
+;; Read a little-endian u64 at `off`, returning -1 for values >= 2^60 (never valid ELF offsets or sizes here).
+(def xac-jit-u64-at (raw (off i64)) -> i64
+  (let ((lo (bytes-u32-at raw off))
+        (hi (bytes-u32-at raw (fx+ off 4))))
+    (if (fx< hi 268435456)
+      (fx+ lo (fxshl hi 32))
+      -1)))
+
+;; Round a note field size up to the ELF 4-byte note alignment.
+(def xac-jit-align4 ((n i64)) -> i64
+  (let ((r (fxand n 3)))
+    (if (fx= r 0) n (fx+ n (fx- 4 r)))))
+
+;; Collect `(file-start . file-end)` ranges of non-empty PT_LOAD segments, or 'invalid when any PT_LOAD lies
+;; outside the file or has memsz < filesz.
+(def xac-jit-collect-loads (raw (flen i64) (phoff i64) (i i64) (phnum i64) acc)
+  (if (fx>= i phnum)
+    acc
+    (let* ((ph (fx+ phoff (fx* i 56)))
+           (pty (bytes-u32-at raw ph)))
+      (if (fx= pty 1)
+        (let ((poff (xac-jit-u64-at raw (fx+ ph 8)))
+              (pfsz (xac-jit-u64-at raw (fx+ ph 32)))
+              (pmsz (xac-jit-u64-at raw (fx+ ph 40))))
+          (if (or (fx< poff 0) (fx< pfsz 0) (fx< pmsz pfsz)
+                  (fx> poff flen) (fx> pfsz (fx- flen poff)))
+            'invalid
+            (xac-jit-collect-loads raw flen phoff (fx+ i 1) phnum
+              (if (fx> pfsz 0) (cons (cons poff (fx+ poff pfsz)) acc) acc))))
+        (xac-jit-collect-loads raw flen phoff (fx+ i 1) phnum acc)))))
+
+;; True iff the file range [lo, hi) lies entirely inside one collected PT_LOAD range.
+(def xac-jit-in-loads-p ((lo i64) (hi i64) loads) -> bool
+  (cond
+    ((null loads) nil)
+    ((and (fx>= lo (car (car loads))) (fx<= hi (cdr (car loads)))) t)
+    (t (xac-jit-in-loads-p lo hi (cdr loads)))))
+
+;; Walk the ELF notes in [pos, end) for the `ALIEN_AIR_1` JIT capability note (type 0x41495201) whose descriptor
+;; matches the ELF machine: 'm4b-x64-jit (EM_X86_64) or 'a64-air-jit (EM_AARCH64); nil if none is present.
+(def xac-jit-scan-note-entries (raw (pos i64) (end i64) (emach i64)) -> any
+  (if (fx> (fx+ pos 12) end)
+    nil
+    (let ((nsz (bytes-u32-at raw pos))
+          (dsz (bytes-u32-at raw (fx+ pos 4)))
+          (nty (bytes-u32-at raw (fx+ pos 8))))
+      (if (or (fx> nsz 1024) (fx> dsz 4096))
+        nil
+        (let* ((npad (xac-jit-align4 nsz))
+               (dpad (xac-jit-align4 dsz))
+               (nxt (fx+ (fx+ pos 12) (fx+ npad dpad))))
+          (cond
+            ((or (fx<= nxt pos) (fx> nxt end)) nil)
+            ((and (fx= nty 1095324161)
+                  (fx= nsz 12)
+                  (fx= dsz 16)
+                  (equal (sub raw (fx+ pos 12) (fx+ pos 24)) (cat "ALIEN_" "AIR_1" (bytes-byte 0))))
+             (let ((desc (sub raw (fx+ pos 24) (fx+ pos 40))))
+               (cond
+                 ((and (fx= emach 62) (equal desc (cat "M4B_X64_" "JIT_V01" (bytes-byte 0)))) 'm4b-x64-jit)
+                 ((and (fx= emach 183) (equal desc (cat "A64_AIR_" "JIT_V01" (bytes-byte 0)))) 'a64-air-jit)
+                 (t (xac-jit-scan-note-entries raw nxt end emach)))))
+            (t (xac-jit-scan-note-entries raw nxt end emach))))))))
+
+;; Scan every PT_NOTE program header lying inside a PT_LOAD segment for the AIR JIT capability note.
+(def xac-jit-scan-note-phdrs (raw (flen i64) (phoff i64) (i i64) (phnum i64) loads (emach i64)) -> any
+  (if (fx>= i phnum)
+    nil
+    (let* ((ph (fx+ phoff (fx* i 56)))
+           (pty (bytes-u32-at raw ph)))
+      (if (fx= pty 4)
+        (let* ((poff (xac-jit-u64-at raw (fx+ ph 8)))
+               (pfsz (xac-jit-u64-at raw (fx+ ph 32)))
+               (pmsz (xac-jit-u64-at raw (fx+ ph 40)))
+               (hit (if (and (fx>= poff 64) (fx>= pfsz 12) (fx<= pfsz 65536) (fx>= pmsz pfsz)
+                             (fx<= poff flen) (fx<= pfsz (fx- flen poff))
+                             (xac-jit-in-loads-p poff (fx+ poff pfsz) loads))
+                      (xac-jit-scan-note-entries raw poff (fx+ poff pfsz) emach)
+                      nil)))
+          (if (not (null hit))
+            hit
+            (xac-jit-scan-note-phdrs raw flen phoff (fx+ i 1) phnum loads emach)))
+        (xac-jit-scan-note-phdrs raw flen phoff (fx+ i 1) phnum loads emach)))))
+
+;; Structurally inspect a static ELF64 LE executable (ET_EXEC, EV_CURRENT, 64-byte header) and return (e_machine .
+;; note-kind) where note-kind is the AIR JIT capability found via PT_NOTE (or nil); (0 . nil) for unreadable, non-ELF
+;; or malformed files. Marker bytes appended to a file or stored in user data never count: only a bounded PT_NOTE
+;; inside a PT_LOAD does.
+(def xac-jit-inspect-bin ((path str)) -> (pair i64 any) (!fs-ro !try)
+  (if (or (not (xac-regular-file-p path)) (> (xac-file-size path) 268435456))
+    (cons 0 nil)
+    (let ((tr (xa-try (lambda () (mmap-file path)))))
+      (if (and (vecp tr) (fx>= (len tr) 2) (eq (at tr 0) 'ok))
+        (let* ((raw (at tr 1))
+               (flen (if (stringp raw) (len raw) 0)))
+          (if (and (fx>= flen 64)
+                   (fx= (at raw 0) 127) (fx= (at raw 1) 69)
+                   (fx= (at raw 2) 76) (fx= (at raw 3) 70)
+                   (fx= (at raw 4) 2) (fx= (at raw 5) 1) (fx= (at raw 6) 1))
+            (let* ((etype (xac-jit-u16-at raw 16))
+                   (emach (xac-jit-u16-at raw 18))
+                   (phoff (xac-jit-u64-at raw 32))
+                   (phent (xac-jit-u16-at raw 54))
+                   (phnum (xac-jit-u16-at raw 56)))
+              (if (and (fx= etype 2) (fx= (bytes-u32-at raw 20) 1) (fx= (xac-jit-u16-at raw 52) 64)
+                       (fx= phent 56) (fx>= phnum 1) (fx<= phnum 128)
+                       (fx>= phoff 64) (fx<= phoff flen)
+                       (fx<= (fx* phnum 56) (fx- flen phoff)))
+                (let ((loads (xac-jit-collect-loads raw flen phoff 0 phnum nil)))
+                  (if (or (eq loads 'invalid) (null loads))
+                    (cons 0 nil)
+                    (cons emach (xac-jit-scan-note-phdrs raw flen phoff 0 phnum loads emach))))
+                (cons 0 nil)))
+            (cons 0 nil)))
+        (cons 0 nil)))))
+
+;; Resolve the JIT compiler: an explicit --compiler wins; otherwise prefer an `alt-name` build (e.g.
+;; alien-compiler-a64) next to the CLI's real executable, or on an absolute $PATH entry when it passes
+;; `xac-jit-safe-exec-p`, before the default alien-compiler.
+(def xac-jit-resolve-comp-for ((opts xac-Opts) (self-dir str) (alt-name any)) -> (xac-Result str) (!fs-ro !exec !try)
+  (if (and (null (get opts "compiler")) (stringp alt-name))
+    (let* ((sib (xac-probe-exec (xac-join-all (xac-real-self-dir self-dir) (list alt-name))))
+           (hit (if (null sib)
+                  (let ((ph (xac-which alt-name)))
+                    (if (xac-jit-safe-exec-p ph) ph nil))
+                  sib)))
+      (if (null hit)
+        (xac-resolve-compiler opts self-dir)
+        (cons t hit)))
+    (xac-resolve-compiler opts self-dir)))
+
+;; Absolute, symlink-resolved form of a compiler path for running it under qemu-aarch64, whose option parser would
+;; otherwise take a relative path such as `-x/comp` for a flag; the path itself when it cannot be resolved.
+(def xac-jit-abs-comp ((comp str)) -> str (!fs-ro !try)
+  (let ((rp (xac-realpath comp)))
+    (if (and (stringp rp) (xac-abs-path-p rp)) rp comp)))
+
+;; Resolve how to run a --jit-aln compiler as (exec-prefix . compiler): AArch64 targets need an AArch64 AIR binary
+;; carrying the A64 JIT note (through qemu-aarch64 off-host); x86-64 needs a compiler carrying the M4B x86-64 JIT note.
+(def xac-jit-resolve-runner ((opts xac-Opts) (self-dir str)) -> (xac-Result any) (!fs-ro !exec !try)
+  (cond
+    ((xac-a64-target-p opts)
+     (let* ((host-a64 (xac-jit-host-a64-p))
+            (qbin (if host-a64 nil (xac-jit-find-qemu))))
+       (if (and (not host-a64) (null qbin))
+         (cons nil "--jit-aln --target aarch64-linux requires qemu-aarch64 on this host (not found)")
+         (let ((cr (xac-jit-resolve-comp-for opts self-dir "alien-compiler-a64")))
+           (if (null (car cr))
+             cr
+             (let* ((comp (cdr cr))
+                    (info (xac-jit-inspect-bin comp)))
+               (cond
+                 ((eq (cdr info) 'a64-air-jit)
+                  (if (null qbin)
+                    (cons t (cons nil comp))
+                    (cons t (cons (list qbin) (xac-jit-abs-comp comp)))))
+                 ((fx= (car info) 183)
+                  (cons nil (cat "--jit-aln --target aarch64-linux requires a JIT-capable AArch64 AIR compiler binary (missing A64 AIR JIT ELF note in: " comp ")")))
+                 (t
+                  (cons nil (cat "--jit-aln --target aarch64-linux requires an AArch64 AIR compiler binary (pass --compiler <aarch64-compiler>; got non-AArch64 binary: " comp ")"))))))))))
+    (t
+     (let ((cr (xac-resolve-compiler opts self-dir)))
+       (if (null (car cr))
+         cr
+         (let ((comp (cdr cr)))
+           (if (eq (cdr (xac-jit-inspect-bin comp)) 'm4b-x64-jit)
+             (cons t (cons nil comp))
+             (cons nil (cat "--jit-aln requires a JIT-capable x86-64 compiler binary (missing M4B x86-64 JIT ELF note in: " comp ")")))))))))
+
+;; Snapshot inputs into a private temp dir, execute the generated Tier-1/Tier-2 JIT sandbox driver (behind `exec-pfx`,
+;; e.g. qemu-aarch64, when non-nil), and format output.
+(def xac-sjit-run-driver ((opts xac-Opts) (exec-pfx xac-StrList) (compiler str) (jit-path str) (io-pack (list any)) (fn-name str) (caps-str str) (max-bytes str) (max-steps str) (timeout-ms str) (safe-jit bool) (t0 i64)) -> i64 (!io !fs !exec !try)
+  (xac-let-ok-with (e (xac-err-opts opts "jit" e 1 t0))
+    ((tmp-dir (xac-mktemp-dir "xa_cli_sjit")))
+    (let* ((input-path (xac-path-join tmp-dir "input.aln"))
+           (driver-path (xac-path-join tmp-dir "driver.aln"))
+           (src (nth 0 io-pack))
+           (args-src (nth 1 io-pack))
+           (args-body (if args-src
+                        (let ((sb (xac-skip-shebang args-src (len args-src))))
+                          (if (fx> sb 0) (sub args-src sb (len args-src)) args-src))
+                        nil))
+           (farg-data (nth 2 io-pack))
+           (lfarg-data (nth 3 io-pack))
+           (wrapped-args (if args-body (cat "((" args-body "\n))") "((nil))"))
+           (has-farg (not (null farg-data)))
+           (has-lfarg (not (null lfarg-data)))
+           (farg-snap (if has-farg (xac-path-join tmp-dir "file_arg.dat") nil))
+           (lfarg-snap (if has-lfarg (xac-path-join tmp-dir "aln_file_arg.aln") nil))
+           (_w1 (write-file input-path src))
+           (_w1b (if has-farg (write-file farg-snap farg-data) nil))
+           (_w1c (if has-lfarg (write-file lfarg-snap lfarg-data) nil))
+           (drv (xac-sjit-driver-src farg-snap has-lfarg fn-name caps-str max-bytes max-steps timeout-ms safe-jit))
+           (_w3 (write-file driver-path drv))
+           (in-flag (if safe-jit "--file-arg" "--aln-file-arg"))
+           (r0 (reverse (append exec-pfx (list compiler "--jit-aln" driver-path "--call" "xac-safe-jit-run"
+                                                 in-flag input-path "--args" wrapped-args))))
+           (r0b (if has-lfarg (xac-push-opt-kv r0 "--aln-file-arg" lfarg-snap) r0))
+           (r1 (xac-push-opt-flag r0b "--raw" (get opts "raw")))
+           (r2 (xac-push-opt-flag r1 "--format-program" (get opts "format-program")))
+           (r3 (xac-push-opt-flag r2 "--gc-stats" (get opts "gc-stats")))
+           (gcsz-s (get opts "gc-size"))
+           (r4 (if (xac-pos-uint-str gcsz-s) (xac-push-opt-kv r3 "--gc-size" gcsz-s) r3))
+           (r5 (xac-push-opt-flag r4 "--no-typecheck" (get opts "no-typecheck")))
+           (r6 (xac-push-opt-flag r5 "--strict-types" (get opts "strict-types")))
+           (cmd (reverse r6))
+           (ex (sys-exec cmd ""))
+           (_rm (xac-rm-temp-dir tmp-dir))
+           (rc (nth 0 ex))
+           (out (nth 1 ex))
+           (err (nth 2 ex))
+           (nrc (xac-norm-rc rc))
+           (mode-s (if safe-jit "safe-jit" "sandbox")))
+      (if (get opts "json")
+        (if (fx= rc 0)
+          (progn
+            (print
+              (bytes-concat
+                (list
+                  "{\"ok\":true,\"stage\":\"jit\",\"mode\":"
+                  (xac-json-str mode-s)
+                  ",\"file\":" (xac-json-str jit-path)
+                  ",\"fn\":" (xac-json-str fn-name)
+                  ",\"stdout\":" (xac-json-str out)
+                  ",\"stderr\":" (xac-json-str err)
+                  ",\"rc\":0,\"ms\":"
+                  (xac-format-ms (- (sys-time-ns) t0))
+                  "}")))
+            0)
+          (xac-emit-json-err-fn "jit"
+            (xac-pick-err-msg out err "JIT sandbox execution failed") fn-name nrc t0))
+        (progn
+          (xac-forward-io out err)
+          nrc)))))
+
+;; Handle --jit-aln with --sandbox or --safe-jit: enforce size/limit/caps guards, read inputs, and launch the sandbox driver.
+(def xac-do-jit-sandboxed ((opts xac-Opts) (self-dir str) (safe-jit bool) (t0 i64)) -> i64 (!io !fs !exec !try)
+  (let* ((caps-str (map-get-or opts "caps" "none"))
+         (max-bytes (map-get-or opts "max-bytes" "4194304"))
+         (max-steps (map-get-or opts "max-steps" "1000000"))
+         (timeout-ms (map-get-or opts "timeout-ms" "5000"))
+         (fn-name (map-get-or opts "run" "main"))
+         (jit-path (get opts "jit-aln"))
+         (args-raw (get opts "args"))
+         (farg (get opts "file-arg"))
+         (lfarg (get opts "aln-file-arg")))
+    (cond
+      ((get opts "check-contracts")
+       (xac-err-opts opts "jit" "--jit-aln --sandbox/--safe-jit does not support --check-contracts" 1 t0))
+      ((and safe-jit (not (equal caps-str "none")))
+       (xac-err-opts opts "jit" "--safe-jit requires --caps none (fail closed)" 1 t0))
+      ((not (and (xac-eval-limit-ok-p max-bytes)
+                 (xac-eval-limit-ok-p max-steps)
+                 (xac-eval-limit-ok-p timeout-ms)))
+       (xac-err-opts opts "jit" "--max-bytes, --max-steps, and --timeout-ms must be positive decimal integers (at most 18 digits)" 1 t0))
+      ((or (fx= (len fn-name) 0)
+           (xac-has-bad-ctrl-p fn-name)
+           (xac-has-bad-ctrl-p caps-str)
+           (xac-has-bad-ctrl-p jit-path)
+           (xac-has-bad-ctrl-p args-raw)
+           (xac-has-bad-ctrl-p farg)
+           (xac-has-bad-ctrl-p lfarg))
+       (xac-err-opts opts "jit" "unsafe control character or empty function name in safe-jit input" 1 t0))
+      ((and (not (null args-raw)) (> (len args-raw) 1048576))
+       (xac-err-opts opts "jit" "--args exceeds 1048576 byte limit" 1 t0))
+      ((not (xac-regular-file-p jit-path))
+       (xac-err-opts opts "jit" (cat "JIT input file not found: " jit-path) 1 t0))
+      ((> (xac-file-size jit-path) 1048576)
+       (xac-err-opts opts "jit" (cat "JIT input file exceeds 1048576 byte limit: " jit-path) 1 t0))
+      ((and (not (null farg)) (or (not (xac-regular-file-p farg)) (> (xac-file-size farg) 1048576)))
+       (xac-err-opts opts "jit" (cat "--file-arg missing or exceeds 1048576 byte limit: " farg) 1 t0))
+      ((and (not (null lfarg)) (or (not (xac-regular-file-p lfarg)) (> (xac-file-size lfarg) 1048576)))
+       (xac-err-opts opts "jit" (cat "--aln-file-arg missing or exceeds 1048576 byte limit: " lfarg) 1 t0))
+      (t
+       (xac-let-ok-with (e (xac-err-opts opts "jit" e 1 t0))
+         ((args-src (xac-validate-args args-raw))
+          (runner (xac-jit-resolve-runner opts self-dir)))
+         (let* ((src (read-file jit-path))
+                (farg-data (if (null farg) nil (read-file farg)))
+                (lfarg-data (if (null lfarg) nil (read-file lfarg))))
+           (cond
+             ((> (len src) 1048576)
+              (xac-err-opts opts "jit" (cat "JIT input file exceeds 1048576 byte limit: " jit-path) 1 t0))
+             ((and (not (null farg-data)) (> (len farg-data) 1048576))
+              (xac-err-opts opts "jit" (cat "--file-arg exceeds 1048576 byte limit: " farg) 1 t0))
+             ((and (not (null lfarg-data)) (> (len lfarg-data) 1048576))
+              (xac-err-opts opts "jit" (cat "--aln-file-arg exceeds 1048576 byte limit: " lfarg) 1 t0))
+             (t
+              (xac-sjit-run-driver opts (car runner) (cdr runner) jit-path
+                (list src args-src farg-data lfarg-data)
+                fn-name caps-str max-bytes max-steps timeout-ms safe-jit t0)))))))))
+
+;; Handle --jit-aln: validate the target (x86-64, or aarch64-linux through qemu off-host), then route --sandbox/--safe-jit to the
+;; sandboxed driver or direct JIT; --fp-contract=fast is rejected for every JIT mode (no JIT frontend stamps it; off is its behavior).
+(def xac-do-jit ((opts xac-Opts) (self-dir str) (t0 i64)) -> i64 (!io !fs !exec !try)
+  (let* ((safe-jit (not (null (get opts "safe-jit"))))
+         (sandbox (not (null (get opts "sandbox"))))
+         (a64 (xac-a64-target-p opts)))
+    (cond
+      ((equal (get opts "fp-contract") "fast")
+       (xac-err-opts opts "jit"
+         "--jit-aln does not support --fp-contract=fast (including --sandbox, --safe-jit, and --target aarch64-linux); use --fp-contract=off, or compile an ELF, XAO, or object build"
+         1 t0))
+      ((not (null (get opts "bench")))
+       (xac-err-opts opts "jit" "--jit-aln does not support --bench" 1 t0))
+      ((get opts "profile")
+       (xac-err-opts opts "jit" "--jit-aln does not support --profile / --profile-json" 1 t0))
+      ((not (null (get opts "trace")))
+       (xac-err-opts opts "jit" "--jit-aln does not support --trace" 1 t0))
+      ((get opts "format-program")
+       (xac-err-opts opts "jit" "--jit-aln does not support --format-program" 1 t0))
+      ((and a64 safe-jit (not (xac-jit-host-a64-p)))
+       (xac-err-opts opts "jit"
+         "--jit-aln --target aarch64-linux --safe-jit requires a native aarch64 host (seccomp-bpf is unsupported under qemu-aarch64; use --sandbox for Tier-1 in-process sandboxing)"
+         1 t0))
+      ((or safe-jit sandbox)
+       (xac-do-jit-sandboxed opts self-dir safe-jit t0))
+      (t
+       (let ((sec-err (xac-unsupported-sec-flags-err opts "--jit-aln")))
+        (if (not (null sec-err))
+          (xac-err-opts opts "jit" sec-err 1 t0)
+          (let ((jit-path (get opts "jit-aln")))
+            (if (not (xac-regular-file-p jit-path))
+              (xac-err-opts opts "jit" (cat "JIT input file not found: " jit-path) 1 t0)
+              (xac-let-ok-with (e (xac-err-opts opts "jit" e 1 t0))
+                ((runner (xac-jit-resolve-runner opts self-dir)))
+                (xac-let-tagged (e (xac-err-opts opts "jit" e 1 t0))
+                  'bundled bundled-path bpair (xac-prepare-bundled-file-ex opts jit-path nil self-dir runner)
+                  (let* ((mac (xac-macro-compile-input opts runner bundled-path bpair))
+                         (mpair (if (eq (car mac) 'expanded) (cdr mac) nil))
+                         (work-path (if mpair (cdr mpair) bundled-path))
+                         (compiler (cdr runner))
+                         (run-fn (get opts "run"))
+                         (base0 (append (car runner)
+                                        (cond
+                                          ((get opts "no-typecheck")
+                                           (list compiler "--no-typecheck" "--jit-aln" work-path))
+                                          ((get opts "strict-types")
+                                           (list compiler "--strict-types" "--jit-aln" work-path))
+                                          (t (list compiler "--jit-aln" work-path)))))
+                         (base1 (if (null run-fn) base0 (append base0 (list "--call" run-fn))))
+                         (cmd (xac-append-run-flags base1 opts))
+                         (ex (sys-exec cmd ""))
+                         (rc (nth 0 ex))
+                         (out (nth 1 ex))
+                         (err (nth 2 ex))
+                         (nrc (xac-norm-rc rc)))
+                    (progn
+                      (xac-cleanup-mac mpair)
+                      (xac-cleanup-bundle bpair)
+                      (if (get opts "json")
+                        (if (fx= rc 0)
+                          (progn
+                            (print
+                              (bytes-concat
+                                (list
+                                  "{\"ok\":true,\"stage\":\"jit\",\"file\":"
+                                  (xac-json-str jit-path)
+                                  ",\"stdout\":" (xac-json-str out)
+                                  ",\"stderr\":" (xac-json-str err)
+                                  ",\"rc\":0,\"ms\":"
+                                  (xac-format-ms (- (sys-time-ns) t0))
+                                  "}")))
+                            0)
+                          (xac-emit-json-err "jit"
+                            (xac-pick-err-msg out err "JIT execution failed") nrc t0))
+                        (progn
+                          (xac-forward-io out err)
+                          nrc))))))))))))))

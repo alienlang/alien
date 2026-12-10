@@ -1,0 +1,20 @@
+;; regress: modes=o1,o2,gc64k,a64
+;; C-05 & H-01: struct/generic types inside typed lambdas and strict fixnum/pvec/raw-struct runtime guards.
+(struct t7-pt (x i64) (y i64))
+(struct (t7-box a) (val a))
+(def dyn-call (f x) (f x))
+
+(def main () !try
+  (let* ((f-opt (lambda ((p (? t7-pt))) -> i64 (if p (t7-pt-x p) -1)))
+         (f-box (lambda ((b (t7-box i64))) -> i64 (t7-box-val b)))
+         (big (* 1000000000000 1000000000000))
+         (fpv (vec '__pvec "bad" 999 "bad" "bad"))
+         (fpt (vec '__struct_t7-pt "not-i64" "evil"))
+         (ok1 (f-opt (make-t7-pt 10 20)))
+         (ok2 (f-opt nil))
+         (ok3 (f-box (make-t7-box 77)))
+         (ok4 ((lambda ((p (pvec i64))) -> i64 (pvec-len p)) (pvec-push (pvec-empty) 5)))
+         (e-big (at (xa-try (lambda () (dyn-call (lambda ((x i64)) -> i64 x) big))) 0))
+         (e-pv (at (xa-try (lambda () (dyn-call (lambda ((p (pvec i64))) -> i64 1) fpv))) 0))
+         (e-pt (at (xa-try (lambda () (dyn-call (lambda ((p t7-pt)) -> i64 42) fpt))) 0)))
+    (list ok1 ok2 ok3 ok4 e-big e-pv e-pt)))

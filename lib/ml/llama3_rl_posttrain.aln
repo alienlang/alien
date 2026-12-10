@@ -1,0 +1,1277 @@
+;;; lib/ml/llama3_rl_posttrain.aln -- Single-process zero-copy Llama-3 DPO & GRPO RL post-training engine
+;;;
+;;; Runs full 32-layer Llama-3.1-8B-Instruct DPO and GRPO RL post-training in-process on top of
+;;; frozen W4A16 base weights (~5.41 GiB) and FP32/BF16 LoRA adapters from ml.llama3_qlora:
+;;;   1. Zero-extra-VRAM reference policy: computes exact ref_logprobs by bypassing LoRA (alpha=0)
+;;;      on the exact same frozen W4A16 base weights with two ping-pong activation buffers.
+;;;   2. DPO engine: prompt-masked chosen/rejected log-probabilities, exact numerically stable
+;;;      -log sigmoid(beta * ((pi_w - ref_w) - (pi_l - ref_l))), weighted cross-entropy backward,
+;;;      global L2 grad-norm clipping, and fused multi-tensor AdamW.
+;;;   3. GRPO engine: fast batched shared-prefix group rollouts (CUDA-Graph captured 32L decode
+;;;      with warp-vectorized fused W4+LoRA projections and Philox seeded top-p/temperature sampling),
+;;;      group-relative advantage normalization, and single-pass fused clipped surrogate + Schulman
+;;;      unbiased KL loss/backward with zero second LM-head GEMM.
+
+(module ml.llama3_rl_posttrain
+  (import str :as s)
+  (import ml.num :as num)
+  (import ml.math_pure :as mp)
+  (import ml.runtime :as rt)
+  (import ml.cuda_graph :as cg)
+  (import ml.cuda_streams :as stream)
+  (import ml.cuda_xform_ops :as xf)
+  (import ml.cuda_flash_attn :as flash)
+  (import ml.cuda_optim :as opt)
+  (import ml.cuda_lora :as lora)
+  (import ml.cuda_quant :as quant)
+  (import ml.cuda_sampling :as cs)
+  (import ml.cuda_rl :as crl)
+  (import ml.llama3_serve :as l3)
+  (import ml.llama3_qlora :as ql)
+  (export RlEngine rlengine-model rlengine-batch rlengine-seq rlengine-buf rlengine-lm-chunk
+          RlRolloutEngine rlrolloutengine-model rlrolloutengine-p-batch rlrolloutengine-g-size
+          rlrolloutengine-max-seq
+          rl-engine-new! rl-engine-free!
+          rl-compute-ref-logprobs! rl-compute-policy-logprobs! rl-set-old-logprobs! rl-set-ref-logprobs!
+          rl-dpo-pair-weights rl-dpo-fwd-bwd! rl-dpo-step!
+          rl-grpo-advantages rl-expand-seq-adv rl-grpo-fwd-bwd! rl-grpo-step!
+          rl-rollout-new! rl-rollout-free! rl-rollout-generate!
+          rl-pack-rollout-batch rl-truncate-at-stop)
+
+  ;; ---------------------------------------------------------------------------
+  ;; Engine state structs
+  ;; ---------------------------------------------------------------------------
+
+  ;; Fixed-shape (batch x seq) RL post-training workspace bound to a live QloraModel.
+  (struct RlEngine
+    (model ql/QloraModel)
+    (batch i64)
+    (seq i64)
+    (lm-chunk i64)
+    (n-chunks i64)
+    (use-graphs bool)
+    (bounds (list i64))
+    (buf (map str i64))
+    (ref-graphs (list i64))
+    (fwd-graphs (list i64))
+    (bwd-graphs (list i64))
+    (opt-graph i64)
+    (events (pair i64 i64))
+    (handles (list i64)))
+
+  ;; Batched shared-prefix rollout generator for P prompts x G completions with captured 32L decode graphs.
+  (struct RlRolloutEngine
+    (model ql/QloraModel)
+    (p-batch i64)
+    (g-size i64)
+    (max-seq i64)
+    (use-graphs bool)
+    (kcs (list i64))
+    (vcs (list i64))
+    (buf (map str i64))
+    (dec-graphs (list i64))
+    (handles (list i64)))
+
+  ;; ---------------------------------------------------------------------------
+  ;; Low-level runtime & math helpers
+  ;; ---------------------------------------------------------------------------
+
+  ;; Raises a labelled error when a runtime result pair is not (ok . val).
+  (def- must ((label str) (r (pair sym any))) -> any
+    (if (eq (car r) 'ok) (cdr r) (error (cat "llama3_rl: " label ": " (str (cdr r))))))
+
+  ;; Smaller of two integers.
+  (def- min2 ((a i64) (b i64)) -> i64
+    (if (fx< a b) a b))
+
+  ;; Larger of two integers.
+  (def- max2 ((a i64) (b i64)) -> i64
+    (if (fx> a b) a b))
+
+  ;; Monotonic wall clock in milliseconds.
+  (def- now-ms () -> f64 !io
+    (f64/ (f64 (sys-time-ns)) 1000000.0))
+
+  ;; Allocates an uninitialized CUDA slot via cg-alloc!.
+  (def- alloc! ((sess rt/RtSession) (dt str) (n i64)) -> i64 (!io !net !try)
+    (must (cat "alloc " dt " " (str n)) (cg/cg-alloc! sess dt n)))
+
+  ;; Frees every positive handle in xs.
+  (def- free-handles! ((sess rt/RtSession) (xs (list i64))) -> bool (!io !net !try)
+    (if (null xs)
+      t
+      (let ((h (car xs)))
+        (if (fx> h 0) (let ((_r (rt/rt-free sess h))) nil) nil)
+        (free-handles! sess (cdr xs)))))
+
+  ;; Frees a list of CUDA Graph handles.
+  (def- free-graphs! ((sess rt/RtSession) (gs (list i64))) -> bool (!io !net !try)
+    (if (null gs)
+      t
+      (let ((g (car gs)))
+        (if (fx> g 0) (must "cg free" (cg/cg-free! sess g)) nil)
+        (free-graphs! sess (cdr gs)))))
+
+  ;; Space-joins stringified values for L3 raw RPCs.
+  (def- jn ((xs (list any))) -> str
+    (string-join (jn-go xs nil) " "))
+
+  ;; Tail-recursive stringifier for jn.
+  (def- jn-go ((xs (list any)) (acc (list str))) -> (list str)
+    (if (null xs) (reverse acc) (jn-go (cdr xs) (cons (if (stringp (car xs)) (car xs) (str (car xs))) acc))))
+
+  ;; Hidden query projection width n_heads * head_dim.
+  (def- q-width ((c l3/L3Config)) -> i64
+    (fx* (l3/l3config-n-heads c) (l3/l3config-head-dim c)))
+
+  ;; Hidden KV projection width n_kv * head_dim.
+  (def- kv-width ((c l3/L3Config)) -> i64
+    (fx* (l3/l3config-n-kv c) (l3/l3config-head-dim c)))
+
+  ;; Fills a mutable i32-vec from an i64 list.
+  (def- fill-i32 ((xs (list i64)) (v !i32-vec) (i i64)) -> !i32-vec
+    (if (null xs) v (let (((v1 !i32-vec) (put v i (car xs)))) (fill-i32 (cdr xs) v1 (fx+ i 1)))))
+
+  ;; Fills a mutable f32-vec from an f64 list.
+  (def- fill-f32 ((xs (list f64)) (v !f32-vec) (i i64)) -> !f32-vec
+    (if (null xs) v (let (((v1 !f32-vec) (put v i (car xs)))) (fill-f32 (cdr xs) v1 (fx+ i 1)))))
+
+  ;; Overwrites an existing i32 GPU slot in place without changing its device pointer.
+  (def- update-i32! ((sess rt/RtSession) (dst i64) (xs (list i64))) -> bool (!io !fs !net !try)
+    (let* (((v !i32-vec) (i32-vec-make (length xs) 0))
+           (src (must "up i32" (rt/rt-upload-i32 sess (fill-i32 xs v 0)))))
+      (must "cp i32" (cg/cg-copy-into! sess src dst))
+      (must "free tmp i32" (rt/rt-free sess src))
+      t))
+
+  ;; Overwrites an existing f32 GPU slot in place from an f64 list.
+  (def- update-f32! ((sess rt/RtSession) (dst i64) (xs (list f64))) -> bool (!io !fs !net !try)
+    (let* (((v !f32-vec) (f32-vec-make (length xs) 0.0))
+           (src (must "up f32" (rt/rt-upload-f32 sess (fill-f32 xs v 0)))))
+      (must "cp f32" (cg/cg-copy-into! sess src dst))
+      (must "free tmp f32" (rt/rt-free sess src))
+      t))
+
+  ;; Allocates n bf16 boundary slots of size md.
+  (def- alloc-bounds! ((sess rt/RtSession) (n i64) (md i64) (acc (list i64))) -> (list i64) (!io !net !try)
+    (if (fx<= n 0) acc (alloc-bounds! sess (fx- n 1) md (cons (alloc! sess "bf16" md) acc))))
+
+  ;; Allocates named workspace slots from (key dtype count) specs.
+  (def- alloc-ws! ((sess rt/RtSession) (specs (list (list any))) (m (map str i64)) (hs (list i64)))
+    -> (pair (map str i64) (list i64)) (!io !net !try)
+    (if (null specs)
+      (cons m hs)
+      (let* ((sp (car specs)) (h (alloc! sess (nth 1 sp) (nth 2 sp))))
+        (alloc-ws! sess (cdr specs) (put m (nth 0 sp) h) (cons h hs)))))
+
+  ;; Generates Llama-3.1 scaled or standard RoPE cos/sin tables [max-pos, dh/2].
+  (def- make-rope-tables! ((sess rt/RtSession) (c l3/L3Config) (rs any) (max-pos i64)) -> (pair i64 i64) (!io !net !try)
+    (let* ((half (fx/ (l3/l3config-head-dim c) 2))
+           (cos-h (alloc! sess "f32" (fx* max-pos half)))
+           (sin-h (alloc! sess "f32" (fx* max-pos half))))
+      (if (null rs)
+        (l3/l3-call! sess (jn (list "L3_ROPE_TABLE" cos-h sin-h max-pos half (l3/l3config-theta c))))
+        (l3/l3-call! sess (jn (list "L3_ROPE_TABLE_LLAMA3" cos-h sin-h max-pos half (l3/l3config-theta c)
+                                    (l3/l3ropescaling-factor rs) (l3/l3ropescaling-low-freq rs)
+                                    (l3/l3ropescaling-high-freq rs) (l3/l3ropescaling-orig-max-pos rs)))))
+      (cons cos-h sin-h)))
+
+  ;; Warms up RL, LoRA, FA2, and L3 modules and reserves QLoRA Tensor Core scratch before capture.
+  (def- warmup-rl! ((sess rt/RtSession) (c l3/L3Config) (qcfg ql/QloraConfig) (max-m i64)) -> bool (!io !net !try)
+    (let* ((d (l3/l3config-dim c)) (f (l3/l3config-ffn c)) (r (ql/qloraconfig-rank qcfg))
+           (big (max2 d f))
+           (w-bytes (fx* 2 (fx* d big)))
+           (r-bytes (fx* (fx* 18 r) (max2 max-m big)))
+           (need (max2 65536 (min2 123731968 (max2 w-bytes r-bytes)))))
+      (l3/l3-call! sess "L3_PREPARE")
+      (must "flash warmup" (flash/flash-attn-prepare! sess))
+      (must "quant warmup" (quant/quant-warmup! sess))
+      (must "lora warmup" (lora/lora-warmup! sess))
+      (must "qlora scratch" (lora/qlora-warmup! sess need))
+      (must "rl warmup" (crl/rl-warmup! sess))
+      t))
+
+  ;; Captures body into one CUDA Graph and returns its handle.
+  (def- capture! ((sess rt/RtSession) (body (fn () any (!io !net !try)))) -> i64 (!io !net !try)
+    (must "cg begin" (cg/cg-begin! sess))
+    (funcall body)
+    (must "cg end" (cg/cg-end! sess)))
+
+  ;; Replays a list of CUDA Graphs asynchronously, syncing on the last only when sync-last is true.
+  (def- run-graphs! ((sess rt/RtSession) (gs (list i64)) (sync-last bool)) -> bool (!io !net !try)
+    (cond
+      ((null gs) t)
+      ((null (cdr gs)) (progn (must "cg run" (cg/cg-run-many! sess (car gs) sync-last 1)) t))
+      (t (progn (must "cg run" (cg/cg-run-many! sess (car gs) nil 1)) (run-graphs! sess (cdr gs) sync-last)))))
+
+  ;; ---------------------------------------------------------------------------
+  ;; Shared Transformer block forward (policy / ref-bypass) & rematerialized backward
+  ;; ---------------------------------------------------------------------------
+
+  ;; Enqueues one QLoRA forward projection; bypass-lora=t sets alpha=0 for zero-copy reference policy.
+  (def- proj-fwd! ((sess rt/RtSession) (buf (map str i64)) (qcfg ql/QloraConfig) (p ql/QloraProj)
+                   (x i64) (y i64) (m i64) (bypass-lora bool)) -> bool (!io !net !try)
+    (let ((alpha (if (or bypass-lora (not (ql/qloraproj-trainable p))) 0.0 (ql/qloraconfig-alpha qcfg))))
+      (must "qlora fwd" (lora/qlora-linear-fwd! sess x (ql/qloraproj-packed p) (ql/qloraproj-scales p)
+                                                (ql/qloraproj-zeros p) (ql/qloraproj-a-bf16 p) (ql/qloraproj-b-bf16 p)
+                                                (get buf "h") y m (ql/qloraproj-n p) (ql/qloraproj-k p)
+                                                (ql/qloraconfig-group qcfg) (ql/qloraconfig-rank qcfg) alpha))
+      t))
+
+  ;; Enqueues one QLoRA backward projection (dX, FP32 dA, FP32 dB) with frozen W4 weights.
+  (def- proj-bwd! ((sess rt/RtSession) (buf (map str i64)) (qcfg ql/QloraConfig) (p ql/QloraProj)
+                   (x i64) (dy i64) (dx i64) (m i64)) -> bool (!io !net !try)
+    (let ((alpha (if (ql/qloraproj-trainable p) (ql/qloraconfig-alpha qcfg) 0.0)))
+      (must "qlora bwd" (lora/qlora-linear-bwd! sess x dy (ql/qloraproj-packed p) (ql/qloraproj-scales p)
+                                                (ql/qloraproj-zeros p) (ql/qloraproj-a-bf16 p) (ql/qloraproj-b-bf16 p)
+                                                (get buf "h") (get buf "g") dx (ql/qloraproj-da p) (ql/qloraproj-db p)
+                                                m (ql/qloraproj-n p) (ql/qloraproj-k p)
+                                                (ql/qloraconfig-group qcfg) (ql/qloraconfig-rank qcfg) alpha))
+      t))
+
+  ;; Elementwise residual sum y = a + b over [m, d].
+  (def- add! ((sess rt/RtSession) (a i64) (b i64) (y i64) (m i64) (d i64)) -> bool (!io !net !try)
+    (must "add" (xf/xf-bias-act! sess a nil b y m d 0))
+    t)
+
+  ;; Permutes attention tensors between [B, H, S, D] and token-major [B, S, H, D].
+  (def- relayout! ((sess rt/RtSession) (c l3/L3Config) (b i64) (seq i64) (src i64) (dst i64) (to-tok bool))
+    -> bool (!io !net !try)
+    (let ((qd (q-width c)))
+      (must "relayout" (xf/xf-rope-fwd! sess (list src nil nil) (list dst nil nil) nil nil
+                                        b seq (l3/l3config-n-heads c) (l3/l3config-head-dim c)
+                                        0 (if to-tok 1 0) (if to-tok 0 qd)
+                                        (if to-tok 0 1) (if to-tok qd 0) nil 0))
+      t))
+
+  ;; Applies NeoX RoPE forward or backward to Q or paired (K, V) while converting BSHD <-> BHSD.
+  (def- rotate! ((sess rt/RtSession) (c l3/L3Config) (b i64) (seq i64) (buf (map str i64)) (bwd bool) (kv bool))
+    -> bool (!io !net !try)
+    (let* ((h (if kv (l3/l3config-n-kv c) (l3/l3config-n-heads c)))
+           (dh (l3/l3config-head-dim c)) (ld (fx* h dh))
+           (src (if kv (if bwd (list (get buf "dk") (get buf "dv") nil) (list (get buf "k0") (get buf "v0") nil))
+                       (list (get buf (if bwd "dq" "q0")) nil nil)))
+           (dst (if kv (if bwd (list (get buf "dk0") (get buf "dv0") nil) (list (get buf "k") (get buf "v") nil))
+                       (list (get buf (if bwd "dq0" "q")) nil nil))))
+      (must "rope" (if bwd
+                     (xf/xf-rope-bwd! sess src dst (get buf "cos") (get buf "sin") b seq h dh 1 1 0 0 ld nil 0)
+                     (xf/xf-rope-fwd! sess src dst (get buf "cos") (get buf "sin") b seq h dh 1 0 ld 1 0 nil 0)))
+      t))
+
+  ;; Runs one Llama-3 block forward; bypass-lora=t runs frozen base reference policy; dst=0 rematerializes for bwd.
+  (def- block-fwd! ((sess rt/RtSession) (eng RlEngine) (ly ql/QloraLayer) (x i64) (dst i64) (bypass-lora bool))
+    -> bool (!io !net !try)
+    (let* ((model (rlengine-model eng))
+           (c (ql/qloramodel-cfg model)) (qcfg (ql/qloramodel-qcfg model))
+           (b (rlengine-batch eng)) (seq (rlengine-seq eng)) (m (fx* b seq))
+           (d (l3/l3config-dim c)) (f (l3/l3config-ffn c)) (dh (l3/l3config-head-dim c))
+           (eps (l3/l3config-eps c)) (buf (rlengine-buf eng)) (ps (ql/qloralayer-projs ly))
+           (z1 (get buf "z1")) (z2 (get buf "z2")))
+      (must "attn rmsnorm" (xf/xf-rmsnorm-fwd! sess x (ql/qloralayer-attn-norm ly) z1 (get buf "inv1") m d eps))
+      (proj-fwd! sess buf qcfg (nth 0 ps) z1 (get buf "q0") m bypass-lora)
+      (proj-fwd! sess buf qcfg (nth 1 ps) z1 (get buf "k0") m bypass-lora)
+      (proj-fwd! sess buf qcfg (nth 2 ps) z1 (get buf "v0") m bypass-lora)
+      (rotate! sess c b seq buf nil nil)
+      (rotate! sess c b seq buf nil t)
+      (let ((sc (f64/ 1.0 (f64sqrt (f64 dh)))))
+        (must "flash fwd"
+              (if (or (fx= dh 64) (fx= dh 128))
+                (flash/flash-attn-train-fwd! sess (get buf "q") (get buf "k") (get buf "v")
+                                             (get buf "attn") (get buf "lse") (get buf "attn-norm")
+                                             b (l3/l3config-n-heads c) (l3/l3config-n-kv c)
+                                             seq seq dh sc t)
+                (flash/flash-attn-fwd! sess (get buf "q") (get buf "k") (get buf "v")
+                                       (get buf "attn") (get buf "lse")
+                                       (if bypass-lora 0 (get buf "attn-norm"))
+                                       b (l3/l3config-n-heads c) (l3/l3config-n-kv c)
+                                       seq seq dh sc t))))
+      (relayout! sess c b seq (get buf "attn") (get buf "merged") t)
+      (proj-fwd! sess buf qcfg (nth 3 ps) (get buf "merged") (get buf "o") m bypass-lora)
+      (add! sess x (get buf "o") (get buf "resid") m d)
+      (must "ffn rmsnorm" (xf/xf-rmsnorm-fwd! sess (get buf "resid") (ql/qloralayer-ffn-norm ly) z2 (get buf "inv2") m d eps))
+      (proj-fwd! sess buf qcfg (nth 4 ps) z2 (get buf "gate") m bypass-lora)
+      (proj-fwd! sess buf qcfg (nth 5 ps) z2 (get buf "up") m bypass-lora)
+      (must "swiglu fwd" (xf/xf-swiglu-fwd! sess (get buf "gate") (get buf "up") (get buf "act") m f f))
+      (if (fx= dst 0)
+        t
+        (progn
+          (proj-fwd! sess buf qcfg (nth 6 ps) (get buf "act") (get buf "mlp") m bypass-lora)
+          (add! sess (get buf "mlp") (get buf "resid") dst m d)))))
+
+  ;; Rematerializes layer ly from boundary x and overwrites buf["dx"] with its input gradient.
+  (def- block-bwd! ((sess rt/RtSession) (eng RlEngine) (ly ql/QloraLayer) (x i64)) -> bool (!io !net !try)
+    (let* ((model (rlengine-model eng))
+           (c (ql/qloramodel-cfg model)) (qcfg (ql/qloramodel-qcfg model))
+           (b (rlengine-batch eng)) (seq (rlengine-seq eng)) (m (fx* b seq))
+           (d (l3/l3config-dim c)) (f (l3/l3config-ffn c)) (dh (l3/l3config-head-dim c))
+           (buf (rlengine-buf eng)) (ps (ql/qloralayer-projs ly))
+           (dy (get buf "dx")) (d1 (get buf "d1")) (d2 (get buf "d2"))
+           (dsum (get buf "dsum")) (dres (get buf "dres"))
+           (z1 (get buf "z1")) (z2 (get buf "z2")))
+      (block-fwd! sess eng ly x 0 nil)
+      (proj-bwd! sess buf qcfg (nth 6 ps) (get buf "act") dy (get buf "dact") m)
+      (must "swiglu bwd" (xf/xf-swiglu-bwd! sess (get buf "gate") (get buf "up") (get buf "dact")
+                                            (get buf "dgate") (get buf "dup") m f f f))
+      (proj-bwd! sess buf qcfg (nth 4 ps) z2 (get buf "dgate") d1 m)
+      (proj-bwd! sess buf qcfg (nth 5 ps) z2 (get buf "dup") d2 m)
+      (add! sess d1 d2 dsum m d)
+      (must "ffn rmsnorm bwd"
+            (xf/xf-rmsnorm-bwd! sess dsum (get buf "resid") (ql/qloralayer-ffn-norm ly)
+                                (get buf "inv2") dy dres d1 nil m d nil))
+      (proj-bwd! sess buf qcfg (nth 3 ps) (get buf "merged") d1 (get buf "dmerged") m)
+      (relayout! sess c b seq (get buf "dmerged") (get buf "dattn") nil)
+      (let ((sc (f64/ 1.0 (f64sqrt (f64 dh)))))
+        (must "flash bwd"
+              (if (or (fx= dh 64) (fx= dh 128))
+                (flash/flash-attn-train-bwd! sess (get buf "q") (get buf "k") (get buf "v") (get buf "attn")
+                                             (get buf "dattn") (get buf "attn-norm") (get buf "delta")
+                                             (get buf "dq") (get buf "dk") (get buf "dv")
+                                             b (l3/l3config-n-heads c) (l3/l3config-n-kv c)
+                                             seq seq dh sc t)
+                (flash/flash-attn-bwd! sess (get buf "q") (get buf "k") (get buf "v") (get buf "attn")
+                                       (get buf "dattn") (get buf "attn-norm") (get buf "delta")
+                                       (get buf "dq") (get buf "dk") (get buf "dv")
+                                       b (l3/l3config-n-heads c) (l3/l3config-n-kv c)
+                                       seq seq dh sc t))))
+      (rotate! sess c b seq buf t nil)
+      (rotate! sess c b seq buf t t)
+      (proj-bwd! sess buf qcfg (nth 0 ps) z1 (get buf "dq0") d1 m)
+      (proj-bwd! sess buf qcfg (nth 1 ps) z1 (get buf "dk0") d2 m)
+      (proj-bwd! sess buf qcfg (nth 2 ps) z1 (get buf "dv0") (get buf "d3") m)
+      (add! sess d1 d2 dsum m d)
+      (add! sess dsum (get buf "d3") dsum m d)
+      (must "attn rmsnorm bwd"
+            (xf/xf-rmsnorm-bwd! sess dsum x (ql/qloralayer-attn-norm ly) (get buf "inv1") dres dy nil nil m d nil))
+      t))
+
+  ;; Syncs BF16 compute shadows from FP32 masters for one layer's trainable projections.
+  (def- sync-layer-shadows! ((sess rt/RtSession) (ps (list ql/QloraProj)) (r i64)) -> bool (!io !net !try)
+    (if (null ps)
+      t
+      (let ((p (car ps)))
+        (if (ql/qloraproj-trainable p)
+          (progn
+            (must "sync A16" (xf/xf-cast! sess (ql/qloraproj-a p) (ql/qloraproj-a-bf16 p) (fx* r (ql/qloraproj-k p))))
+            (must "sync B16" (xf/xf-cast! sess (ql/qloraproj-b p) (ql/qloraproj-b-bf16 p) (fx* (ql/qloraproj-n p) r))))
+          nil)
+        (sync-layer-shadows! sess (cdr ps) r))))
+
+  ;; Syncs BF16 compute shadows across all layers (CUDA-Graph capturable).
+  (def- sync-all-shadows! ((sess rt/RtSession) (ls (list ql/QloraLayer)) (r i64)) -> bool (!io !net !try)
+    (if (null ls)
+      t
+      (progn (sync-layer-shadows! sess (ql/qloralayer-projs (car ls)) r) (sync-all-shadows! sess (cdr ls) r))))
+
+  ;; Emits global L2 grad-norm clipping + fused multi-tensor AdamW + BF16 shadow refresh.
+  (def- emit-optim-step! ((sess rt/RtSession) (model ql/QloraModel)) -> bool (!io !net !try)
+    (let* ((qcfg (ql/qloramodel-qcfg model))
+           (optim (ql/qloramodel-optim model))
+           (ostate (ql/qloramodel-optim-state model))
+           (clip (ql/qloraconfig-max-grad-norm qcfg))
+           (use-clip (f64> clip 0.0)))
+      (if use-clip (must "grad norm" (opt/optim-grad-norm! sess optim ostate clip 0)) nil)
+      (must "adamw" (opt/optim-adamw! sess optim ostate (ql/qloraconfig-lr qcfg)
+                                      (ql/qloraconfig-beta1 qcfg) (ql/qloraconfig-beta2 qcfg)
+                                      (ql/qloraconfig-eps qcfg) (ql/qloraconfig-wd qcfg)
+                                      (opt/optim-flags (if use-clip
+                                                         (list 'use-norm 'decoupled 'lr-from-state)
+                                                         (list 'decoupled 'lr-from-state)))))
+      (sync-all-shadows! sess (ql/qloramodel-layers model) (ql/qloraconfig-rank qcfg))))
+
+  ;; ---------------------------------------------------------------------------
+  ;; Segmented CUDA Graph capture & RlEngine lifecycle
+  ;; ---------------------------------------------------------------------------
+
+  ;; Emits layers [i, end) for mode: 'ref (ping-pong bounds 0/1, alpha=0), 'fwd, or 'bwd.
+  (def- emit-segment! ((sess rt/RtSession) (eng RlEngine) (i i64) (end i64) (mode sym)) -> bool (!io !net !try)
+    (if (fx>= i end)
+      t
+      (let* ((layers (ql/qloramodel-layers (rlengine-model eng)))
+             (ln (length layers))
+             (bnds (rlengine-bounds eng))
+             (lidx (if (eq mode 'bwd) (fx- (fx- ln 1) i) i))
+             (ly (nth lidx layers)))
+        (cond
+          ((eq mode 'ref)
+           (let ((src (nth (fxmod lidx 2) bnds))
+                 (dst (nth (fxmod (fx+ lidx 1) 2) bnds)))
+             (block-fwd! sess eng ly src dst t)))
+          ((eq mode 'fwd)
+           (block-fwd! sess eng ly (nth lidx bnds) (nth (fx+ lidx 1) bnds) nil))
+          (t
+           (block-bwd! sess eng ly (nth lidx bnds))))
+        (emit-segment! sess eng (fx+ i 1) end mode))))
+
+  ;; Captures all layers in 8-layer CUDA Graph segments for mode ('ref, 'fwd, or 'bwd).
+  (def- capture-segments! ((sess rt/RtSession) (eng RlEngine) (i i64) (ln i64) (mode sym) (acc (list i64)))
+    -> (list i64) (!io !net !try)
+    (if (fx>= i ln)
+      (reverse acc)
+      (let* ((end (min2 ln (fx+ i 8)))
+             (gid (capture! sess (lambda () (emit-segment! sess eng i end mode)))))
+        (capture-segments! sess eng end ln mode (cons gid acc)))))
+
+  ;; Allocates an RlEngine bound to model for (batch x seq), optionally capturing segmented CUDA Graphs.
+  (def rl-engine-new! ((sess rt/RtSession) (model ql/QloraModel) (batch i64) (seq i64) (use-graphs bool))
+    -> (pair sym any) (!io !net !try)
+    (let* ((c (ql/qloramodel-cfg model)) (qcfg (ql/qloramodel-qcfg model))
+           (m (fx* batch seq)) (d (l3/l3config-dim c)) (qd (q-width c)) (kv (kv-width c))
+           (f (l3/l3config-ffn c)) (v (l3/l3config-vocab c)) (r (ql/qloraconfig-rank qcfg))
+           (ln (l3/l3config-n-layers c))
+           (lm-ch (min2 m (max2 1 (ql/qloraconfig-lm-chunk qcfg))))
+           (n-ch (fx/ (fx+ m (fx- lm-ch 1)) lm-ch))
+           (_e (must "epoch push" (rt/rt-epoch-push sess)))
+           (res (xa-try (lambda ()
+                          (warmup-rl! sess c qcfg m)
+                          (let* ((rope (make-rope-tables! sess c (ql/qloramodel-rope-scaling model) (max2 seq 256)))
+                                 (bounds (alloc-bounds! sess (fx+ ln 1) (fx* m d) nil))
+                                 (toks (alloc! sess "i32" m)) (tgts (alloc! sess "i32" m))
+                                 (_zt (must "zero toks" (xf/xf-zero! sess toks m)))
+                                 (_zg (must "zero tgts" (xf/xf-zero! sess tgts m)))
+                                 (md (fx* m d)) (mq (fx* m qd)) (mk (fx* m kv)) (mf (fx* m f))
+                                 (mh (fx* m (l3/l3config-n-heads c)))
+                                 (ws (alloc-ws! sess
+                                       (list (list "h" "f32" (fx* m r)) (list "g" "f32" (fx* m r))
+                                             (list "z1" "bf16" md) (list "inv1" "f32" m)
+                                             (list "q0" "bf16" mq) (list "k0" "bf16" mk) (list "v0" "bf16" mk)
+                                             (list "q" "bf16" mq) (list "k" "bf16" mk) (list "v" "bf16" mk)
+                                             (list "attn" "bf16" mq) (list "lse" "f32" mh) (list "attn-norm" "f32" (fx* 2 mh))
+                                             (list "merged" "bf16" mq) (list "o" "bf16" md)
+                                             (list "resid" "bf16" md) (list "z2" "bf16" md) (list "inv2" "f32" m)
+                                             (list "gate" "bf16" mf) (list "up" "bf16" mf) (list "act" "bf16" mf)
+                                             (list "mlp" "bf16" md) (list "dx" "bf16" md) (list "dact" "bf16" mf)
+                                             (list "dgate" "bf16" mf) (list "dup" "bf16" mf)
+                                             (list "d1" "bf16" md) (list "d2" "bf16" md) (list "d3" "bf16" md)
+                                             (list "dsum" "f32" md) (list "dres" "f32" md)
+                                             (list "dmerged" "bf16" mq) (list "dattn" "bf16" mq) (list "delta" "f32" mh)
+                                             (list "dq" "f32" mq) (list "dk" "f32" mk) (list "dv" "f32" mk)
+                                             (list "dq0" "bf16" mq) (list "dk0" "bf16" mk) (list "dv0" "bf16" mk)
+                                             (list "logits" "bf16" (fx* lm-ch v))
+                                             (list "lp-theta" "f32" m) (list "lp-ref" "f32" m) (list "lp-old" "f32" m)
+                                             (list "adv" "f32" m) (list "weights" "f32" m) (list "metrics" "f32" 4))
+                                       (put (put (put (put (map) "tokens" toks) "targets" tgts) "cos" (car rope)) "sin" (cdr rope))
+                                       (append (list (car rope) (cdr rope) toks tgts) bounds)))
+                                 (buf (car ws))
+                                 (_zlp0 (must "zero lp-theta" (xf/xf-zero! sess (get buf "lp-theta") m)))
+                                 (_zlp1 (must "zero lp-ref" (xf/xf-zero! sess (get buf "lp-ref") m)))
+                                 (_zlp2 (must "zero lp-old" (xf/xf-zero! sess (get buf "lp-old") m)))
+                                 (ev (cons (must "ev0" (stream/event-create! sess)) (must "ev1" (stream/event-create! sess))))
+                                 (e0 (make-rlengine model batch seq lm-ch n-ch use-graphs bounds buf nil nil nil 0 ev (cdr ws))))
+                            (if use-graphs
+                              (progn
+                                (must "zero d1" (xf/xf-zero! sess (get buf "d1") 1))
+                                (must "warm xf" (xf/xf-cast! sess (get buf "d1") (get buf "d2") 1))
+                                (must "warm gemm" (xf/xf-gemm! sess (ql/qloramodel-embed model) (ql/qloramodel-lm-head model)
+                                                               (get buf "logits") 1 1 1 d nil t -1 -1 -1 -1 -1 -1 1.0 0.0))
+                                (must "sync pre-cap" (rt/rt-sync sess))
+                                (let ((rg (capture-segments! sess e0 0 ln 'ref nil))
+                                      (fg (capture-segments! sess e0 0 ln 'fwd nil))
+                                      (bg (capture-segments! sess e0 0 ln 'bwd nil))
+                                      (og (capture! sess (lambda () (emit-optim-step! sess model)))))
+                                  (make-rlengine model batch seq lm-ch n-ch t bounds buf rg fg bg og ev (cdr ws))))
+                              e0))))))
+      (if (eq (at res 0) 'ok)
+        (let* ((eng (at res 1))
+               (p (rt/rt-epoch-pop sess (rlengine-handles eng))))
+          (if (eq (car p) 'err) p (cons 'ok eng)))
+        (let ((_p (rt/rt-epoch-pop sess nil)))
+          (cons 'err (str (at res 1)))))))
+
+  ;; Releases all CUDA Graphs, events, and GPU workspace slots owned by eng.
+  (def rl-engine-free! ((sess rt/RtSession) (eng RlEngine)) -> bool (!io !net !try)
+    (free-graphs! sess (rlengine-ref-graphs eng))
+    (free-graphs! sess (rlengine-fwd-graphs eng))
+    (free-graphs! sess (rlengine-bwd-graphs eng))
+    (if (fx> (rlengine-opt-graph eng) 0) (must "free opt-g" (cg/cg-free! sess (rlengine-opt-graph eng))) nil)
+    (must "ev0 free" (stream/event-free! sess (car (rlengine-events eng))))
+    (must "ev1 free" (stream/event-free! sess (cdr (rlengine-events eng))))
+    (free-handles! sess (rlengine-handles eng)))
+
+  ;; ---------------------------------------------------------------------------
+  ;; Chunked LM head log-probabilities & Zero-Extra-VRAM Reference Policy
+  ;; ---------------------------------------------------------------------------
+
+  ;; Runs chunked LM head forward + per-token log-probabilities into out-lp[0..M).
+  (def- lm-logprob-chunks! ((sess rt/RtSession) (eng RlEngine) (out-lp i64) (off i64) (m i64)) -> bool (!io !net !try)
+    (if (fx>= off m)
+      t
+      (let* ((model (rlengine-model eng)) (c (ql/qloramodel-cfg model))
+             (d (l3/l3config-dim c)) (v (l3/l3config-vocab c))
+             (clen (min2 (rlengine-lm-chunk eng) (fx- m off)))
+             (buf (rlengine-buf eng)) (logits (get buf "logits")))
+        (must "lm logits" (xf/xf-gemm! sess (xf/xf-at (get buf "z1") (fx* off d)) (ql/qloramodel-lm-head model)
+                                       logits 1 clen v d nil t -1 -1 -1 -1 -1 -1 1.0 0.0))
+        (must "rl lp fwd" (crl/rl-logprob-fwd! sess logits (xf/xf-at (get buf "targets") off)
+                                               (xf/xf-at out-lp off) clen v -100))
+        (lm-logprob-chunks! sess eng out-lp (fx+ off clen) m))))
+
+  ;; Runs forward pass across all layers (ref=t bypasses LoRA on frozen W4A16 base weights with 0 extra VRAM).
+  (def- run-backbone-fwd! ((sess rt/RtSession) (eng RlEngine) (ref bool)) -> bool (!io !net !try)
+    (let* ((model (rlengine-model eng)) (c (ql/qloramodel-cfg model))
+           (m (fx* (rlengine-batch eng) (rlengine-seq eng)))
+           (d (l3/l3config-dim c)) (v (l3/l3config-vocab c)) (ln (l3/l3config-n-layers c))
+           (buf (rlengine-buf eng)) (bnds (rlengine-bounds eng))
+           (gs (if ref (rlengine-ref-graphs eng) (rlengine-fwd-graphs eng)))
+           (x-final (if ref (nth (fxmod ln 2) bnds) (nth ln bnds))))
+      (must "embed" (xf/xf-embed-fwd-v! sess (ql/qloramodel-embed model) (get buf "tokens") nil
+                                        (car bnds) m d (rlengine-seq eng) (rlengine-seq eng) nil v 0))
+      (if (and (rlengine-use-graphs eng) (not (null gs)))
+        (run-graphs! sess gs nil)
+        (emit-segment! sess eng 0 ln (if ref 'ref 'fwd)))
+      (must "final rmsnorm" (xf/xf-rmsnorm-fwd! sess x-final (ql/qloramodel-final-norm model)
+                                                (get buf "z1") (get buf "inv1") m d (l3/l3config-eps c)))
+      t))
+
+  ;; Computes exact reference log-probabilities into buf["lp-ref"] by bypassing LoRA (alpha=0) on frozen W4A16 weights.
+  (def rl-compute-ref-logprobs! ((sess rt/RtSession) (eng RlEngine)) -> (pair sym any) (!io !net !try)
+    (let ((r (xa-try (lambda ()
+                       (let* ((m (fx* (rlengine-batch eng) (rlengine-seq eng)))
+                              (t0 (now-ms)))
+                         (run-backbone-fwd! sess eng t)
+                         (lm-logprob-chunks! sess eng (get (rlengine-buf eng) "lp-ref") 0 m)
+                         (must "sync ref" (rt/rt-sync sess))
+                         (f64- (now-ms) t0))))))
+      (if (eq (at r 0) 'ok) (cons 'ok (at r 1)) (cons 'err (str (at r 1))))))
+
+  ;; Computes current live policy log-probabilities into buf[dst-key] ("lp-old" or "lp-theta").
+  (def rl-compute-policy-logprobs! ((sess rt/RtSession) (eng RlEngine) (dst-key str)) -> (pair sym any) (!io !net !try)
+    (let ((r (xa-try (lambda ()
+                       (let* ((m (fx* (rlengine-batch eng) (rlengine-seq eng)))
+                              (t0 (now-ms)))
+                         (run-backbone-fwd! sess eng nil)
+                         (lm-logprob-chunks! sess eng (get (rlengine-buf eng) dst-key) 0 m)
+                         (must "sync pol lp" (rt/rt-sync sess))
+                         (f64- (now-ms) t0))))))
+      (if (eq (at r 0) 'ok) (cons 'ok (at r 1)) (cons 'err (str (at r 1))))))
+
+  ;; Uploads explicit FP32 old log-probabilities into buf["lp-old"] (for offline/multi-epoch PPO & parity tests).
+  (def rl-set-old-logprobs! ((sess rt/RtSession) (eng RlEngine) (vals (list f64))) -> bool (!io !fs !net !try)
+    (update-f32! sess (get (rlengine-buf eng) "lp-old") vals))
+
+  ;; Uploads explicit FP32 reference log-probabilities into buf["lp-ref"] (for parity tests or cached refs).
+  (def rl-set-ref-logprobs! ((sess rt/RtSession) (eng RlEngine) (vals (list f64))) -> bool (!io !fs !net !try)
+    (update-f32! sess (get (rlengine-buf eng) "lp-ref") vals))
+
+  ;; ---------------------------------------------------------------------------
+  ;; DPO (Direct Preference Optimization) Engine
+  ;; ---------------------------------------------------------------------------
+
+  ;; Numerically stable softplus(x) = log(1 + exp(x)).
+  (def- softplus ((x f64)) -> f64
+    (if (f64> x 0.0)
+      (f64+ x (mp/log (f64+ 1.0 (mp/exp (f64- 0.0 x)))))
+      (mp/log (f64+ 1.0 (mp/exp x)))))
+
+  ;; Numerically stable sigmoid(x) = 1 / (1 + exp(-x)).
+  (def- sigmoid ((x f64)) -> f64
+    (if (not (f64< x 0.0))
+      (f64/ 1.0 (f64+ 1.0 (mp/exp (f64- 0.0 x))))
+      (let ((ex (mp/exp x))) (f64/ ex (f64+ 1.0 ex)))))
+
+  ;; Sums (lp-theta[i] - lp-ref[i]) across one sequence [start, end) ignoring target == -100.
+  (def- sum-seq-diff ((lpt f32-vec) (lpr f32-vec) (tgts i64-vec) (i i64) (end i64) (acc f64)) -> f64
+    (if (fx>= i end)
+      acc
+      (let ((d (if (fx= (i64-vec-ref tgts i) -100) 0.0 (f64- (f64 (at lpt i)) (f64 (at lpr i))))))
+        (sum-seq-diff lpt lpr tgts (fx+ i 1) end (f64+ acc d)))))
+
+  ;; Writes scalar weight w into wvec[start..end) for all non-ignored target tokens.
+  (def- fill-seq-weight ((tgts i64-vec) (wvec !f32-vec) (i i64) (end i64) (w f64)) -> !f32-vec
+    (if (fx>= i end)
+      wvec
+      (let (((w1 !f32-vec) (put wvec i (if (fx= (i64-vec-ref tgts i) -100) 0.0 w))))
+        (fill-seq-weight tgts w1 (fx+ i 1) end w))))
+
+  ;; Converts an i64 list into an immutable i64-vec for O(1) unboxed indexing.
+  (def- list-to-vec-i64 ((xs (list i64))) -> i64-vec
+    (let (((v !i64-vec) (i64-vec-make (length xs) 0)))
+      (fill-vec-i64 xs v 0)))
+
+  ;; Tail-recursive filler for list-to-vec-i64.
+  (def- fill-vec-i64 ((xs (list i64)) (v !i64-vec) (i i64)) -> !i64-vec
+    (if (null xs) v (let (((v1 !i64-vec) (put v i (car xs)))) (fill-vec-i64 (cdr xs) v1 (fx+ i 1)))))
+
+  ;; Computes exact DPO loss, chosen/rejected rewards, margin, accuracy, and per-token gradient weights.
+  (def rl-dpo-pair-weights ((lpt f32-vec) (lpr f32-vec) (targets (list i64)) (seq i64) (n-pairs i64) (beta f64))
+    -> (list any)
+    (if (or (fx<= n-pairs 0) (fx<= seq 0) (not (num/f64-finite-p beta)) (f64< beta 0.0))
+      (error "rl-dpo-pair-weights: n-pairs and seq must be positive and beta finite non-negative")
+      (let* ((need (fx* (fx* 2 n-pairs) seq))
+             (tv (list-to-vec-i64 targets)))
+        (if (or (fx< (len lpt) need) (fx< (len lpr) need) (fx< (len tv) need))
+          (error "rl-dpo-pair-weights: input length smaller than 2*n-pairs*seq")
+          (let (((wv !f32-vec) (f32-vec-make need 0.0)))
+            (dpo-pairs-go lpt lpr tv wv 0 n-pairs seq beta 0.0 0.0 0.0 0.0 0.0))))))
+
+  ;; Tail-recursive accumulator over preference pairs p in [0, n-pairs).
+  (def- dpo-pairs-go ((lpt f32-vec) (lpr f32-vec) (tv i64-vec) (wv !f32-vec) (p i64) (n-pairs i64)
+                      (seq i64) (beta f64) (sloss f64) (srw f64) (srl f64) (smarg f64) (sacc f64)) -> (list any)
+    (if (fx>= p n-pairs)
+      (let ((inv (f64/ 1.0 (f64 (max2 1 n-pairs)))))
+        (list (f64* sloss inv) (f64* srw inv) (f64* srl inv) (f64* smarg inv) (f64* sacc inv) wv))
+      (let* ((w0 (fx* (fx* 2 p) seq)) (w1 (fx+ w0 seq))
+             (l0 w1) (l1 (fx+ l0 seq))
+             (dw (sum-seq-diff lpt lpr tv w0 w1 0.0))
+             (dl (sum-seq-diff lpt lpr tv l0 l1 0.0))
+             (rw (f64* beta dw)) (rl (f64* beta dl))
+             (u (f64- rw rl))
+             (lp (softplus (f64- 0.0 u)))
+             (pw (f64* (f64/ beta (f64 n-pairs)) (sigmoid (f64- 0.0 u))))
+             ((wv1 !f32-vec) (fill-seq-weight tv wv w0 w1 pw))
+             ((wv2 !f32-vec) (fill-seq-weight tv wv1 l0 l1 (f64- 0.0 pw))))
+        (dpo-pairs-go lpt lpr tv wv2 (fx+ p 1) n-pairs seq beta
+                      (f64+ sloss lp) (f64+ srw rw) (f64+ srl rl) (f64+ smarg u)
+                      (f64+ sacc (if (f64> u 0.0) 1.0 0.0))))))
+
+  ;; Runs chunked LM head weighted cross-entropy backward into buf["d1"]; reuses hot logits when n-chunks == 1.
+  (def- lm-dpo-bwd-chunks! ((sess rt/RtSession) (eng RlEngine) (off i64) (m i64) (reuse-logits bool)) -> bool (!io !net !try)
+    (if (fx>= off m)
+      t
+      (let* ((model (rlengine-model eng)) (c (ql/qloramodel-cfg model))
+             (d (l3/l3config-dim c)) (v (l3/l3config-vocab c))
+             (clen (min2 (rlengine-lm-chunk eng) (fx- m off)))
+             (buf (rlengine-buf eng)) (logits (get buf "logits")))
+        (if reuse-logits
+          nil
+          (must "lm logits bwd-fwd" (xf/xf-gemm! sess (xf/xf-at (get buf "z1") (fx* off d))
+                                                 (ql/qloramodel-lm-head model) logits 1 clen v d nil t
+                                                 -1 -1 -1 -1 -1 -1 1.0 0.0)))
+        (must "wxent bwd" (crl/rl-weighted-xent-bwd! sess logits (xf/xf-at (get buf "targets") off)
+                                                     (xf/xf-at (get buf "weights") off) logits clen v -100))
+        (must "lm head bwd" (xf/xf-gemm! sess logits (ql/qloramodel-lm-head model)
+                                         (xf/xf-at (get buf "d1") (fx* off d)) 1 clen d v nil nil
+                                         -1 -1 -1 -1 -1 -1 1.0 0.0))
+        (lm-dpo-bwd-chunks! sess eng (fx+ off clen) m nil))))
+
+  ;; Runs final RMSNorm backward, 32L rematerialized backward, and optional fused AdamW optimizer step.
+  (def- run-backbone-bwd-opt! ((sess rt/RtSession) (eng RlEngine) (do-step bool) (lr f64)) -> f64 (!io !fs-ro !net !try)
+    (let* ((model (rlengine-model eng)) (c (ql/qloramodel-cfg model))
+           (m (fx* (rlengine-batch eng) (rlengine-seq eng)))
+           (d (l3/l3config-dim c)) (ln (l3/l3config-n-layers c))
+           (buf (rlengine-buf eng)) (ostate (ql/qloramodel-optim-state model))
+           (x-final (nth ln (rlengine-bounds eng))))
+      (must "final rmsnorm bwd"
+            (xf/xf-rmsnorm-bwd! sess (get buf "d1") x-final (ql/qloramodel-final-norm model)
+                                (get buf "inv1") nil (get buf "dx") nil nil m d nil))
+      (if (and (rlengine-use-graphs eng) (not (null (rlengine-bwd-graphs eng))))
+        (run-graphs! sess (rlengine-bwd-graphs eng) nil)
+        (emit-segment! sess eng 0 ln 'bwd))
+      (if do-step
+        (progn
+          (if (not (f64< lr 0.0)) (must "set lr" (opt/optim-state-set! sess ostate "lr" lr)) nil)
+          (if (and (rlengine-use-graphs eng) (fx> (rlengine-opt-graph eng) 0))
+            (must "run opt-g" (cg/cg-run-many! sess (rlengine-opt-graph eng) t 1))
+            (progn (emit-optim-step! sess model) (must "sync opt" (rt/rt-sync sess))))
+          (car (must "optim read" (opt/optim-state-read! sess ostate))))
+        (progn (must "sync bwd" (rt/rt-sync sess)) 0.0))))
+
+  ;; Executes DPO forward + backward (and optional AdamW update) on paired [chosen_0, rejected_0, ...] batch.
+  (def rl-dpo-fwd-bwd! ((sess rt/RtSession) (eng RlEngine) (tokens (list i64)) (targets (list i64))
+                        (beta f64) (compute-ref bool) (do-step bool) (lr f64))
+    -> (pair sym any) (!io !fs !fs-ro !net !try)
+    (let ((r (xa-try (lambda ()
+                       (let* ((b (rlengine-batch eng)) (seq (rlengine-seq eng)) (m (fx* b seq))
+                              (buf (rlengine-buf eng)))
+                         (if (and (fx= (fxmod b 2) 0) (fx= (length tokens) m) (fx= (length targets) m))
+                           nil
+                           (error "dpo batch must have even batch size and exact B*S tokens/targets"))
+                         (update-i32! sess (get buf "tokens") tokens)
+                         (update-i32! sess (get buf "targets") targets)
+                         (let* ((t-ref0 (now-ms))
+                                (_ref (if compute-ref
+                                        (progn (run-backbone-fwd! sess eng t)
+                                               (lm-logprob-chunks! sess eng (get buf "lp-ref") 0 m)
+                                               (must "sync dpo ref" (rt/rt-sync sess)))
+                                        nil))
+                                (ref-ms (if compute-ref (f64- (now-ms) t-ref0) 0.0))
+                                (t-pol0 (now-ms)))
+                           (run-backbone-fwd! sess eng nil)
+                           (lm-logprob-chunks! sess eng (get buf "lp-theta") 0 m)
+                           (let* ((lpt (must "dl lpt" (rt/rt-download-f32 sess (get buf "lp-theta"))))
+                                  (lpr (must "dl lpr" (rt/rt-download-f32 sess (get buf "lp-ref"))))
+                                  (dw (rl-dpo-pair-weights lpt lpr targets seq (fx/ b 2) beta))
+                                  (wsrc (must "up dpo w" (rt/rt-upload-f32 sess (nth 5 dw))))
+                                  (cp-res (cg/cg-copy-into! sess wsrc (get buf "weights")))
+                                  (fr-res (rt/rt-free sess wsrc)))
+                             (must "cp dpo w" cp-res)
+                             (must "free dpo w" fr-res)
+                             (lm-dpo-bwd-chunks! sess eng 0 m (fx= (rlengine-n-chunks eng) 1))
+                             (let* ((gnorm (run-backbone-bwd-opt! sess eng do-step lr))
+                                    (pol-ms (f64- (now-ms) t-pol0))
+                                    (loss (nth 0 dw)))
+                               (if (num/f64-finite-p loss) nil (error "non-finite DPO loss"))
+                               (put (put (put (put (put (put (put (put (map)
+                                  "loss" loss) "reward_chosen" (nth 1 dw)) "reward_rejected" (nth 2 dw))
+                                  "margin" (nth 3 dw)) "accuracy" (nth 4 dw)) "grad_norm" gnorm)
+                                  "ref_ms" ref-ms) "pol_ms" pol-ms)))))))))
+      (if (eq (at r 0) 'ok) (cons 'ok (at r 1)) (cons 'err (str (at r 1))))))
+
+  ;; Convenience wrapper running one full DPO optimization step (compute-ref=t, do-step=t).
+  (def rl-dpo-step! ((sess rt/RtSession) (eng RlEngine) (tokens (list i64)) (targets (list i64))
+                     (beta f64) (lr f64)) -> (pair sym any) (!io !fs !fs-ro !net !try)
+    (rl-dpo-fwd-bwd! sess eng tokens targets beta t t lr))
+
+  ;; ---------------------------------------------------------------------------
+  ;; GRPO (Group Relative Policy Optimization) Advantages & Single-Pass Engine
+  ;; ---------------------------------------------------------------------------
+
+  ;; Sums a list of f64 values.
+  (def- sum-f64 ((xs (list f64)) (acc f64)) -> f64
+    (if (null xs) acc (sum-f64 (cdr xs) (f64+ acc (car xs)))))
+
+  ;; Takes the first n elements of xs.
+  (def- take-f64 ((xs (list f64)) (n i64) (acc (list f64))) -> (list f64)
+    (if (or (fx<= n 0) (null xs)) (reverse acc) (take-f64 (cdr xs) (fx- n 1) (cons (car xs) acc))))
+
+  ;; Drops the first n elements of xs.
+  (def- drop-f64 ((xs (list f64)) (n i64)) -> (list f64)
+    (if (or (fx<= n 0) (null xs)) xs (drop-f64 (cdr xs) (fx- n 1))))
+
+  ;; Sums squared deviations (x - mean)^2.
+  (def- sum-sq-dev ((xs (list f64)) (mean f64) (acc f64)) -> f64
+    (if (null xs)
+      acc
+      (let ((d (f64- (car xs) mean)))
+        (sum-sq-dev (cdr xs) mean (f64+ acc (f64* d d))))))
+
+  ;; Maximum absolute value |x| across xs (propagates non-finite entries).
+  (def- max-abs-f64 ((xs (list f64)) (mx f64)) -> f64
+    (if (null xs)
+      mx
+      (let* ((x (car xs))
+             (ax (if (f64< x 0.0) (f64- 0.0 x) x)))
+        (cond
+          ((not (num/f64-finite-p ax)) ax)
+          ((f64> ax mx) (max-abs-f64 (cdr xs) ax))
+          (t (max-abs-f64 (cdr xs) mx))))))
+
+  ;; Scales every element of xs by 1/scale for overflow-safe mean and std computation.
+  (def- scale-f64-list ((xs (list f64)) (scale f64) (acc (list f64))) -> (list f64)
+    (if (null xs)
+      (reverse acc)
+      (scale-f64-list (cdr xs) scale (cons (f64/ (car xs) scale) acc))))
+
+  ;; Overflow-safe normalization when plain sum-sq-dev overflows or a non-finite reward is present.
+  (def- norm-group-slow ((grp (list f64)) (n f64) (acc (list f64))) -> (list f64)
+    (let ((mval (max-abs-f64 grp 0.0)))
+      (if (or (not (num/f64-finite-p mval)) (f64= mval 0.0))
+        (let* ((mean (f64/ (sum-f64 grp 0.0) n))
+               (std (f64sqrt (f64/ (sum-sq-dev grp mean 0.0) n))))
+          (norm-group-rev grp mean (f64+ std 0.000001) acc))
+        (let* ((u (scale-f64-list grp mval nil))
+               (mean-u (f64/ (sum-f64 u 0.0) n))
+               (std-u (f64sqrt (f64/ (sum-sq-dev u mean-u 0.0) n)))
+               (denom0 (f64+ std-u (f64/ 0.000001 mval)))
+               (denom (if (f64> denom0 0.0) denom0 1.0)))
+          (norm-group-rev u mean-u denom acc)))))
+
+  ;; Normalizes one group of rewards: (r_i - mean) / (std + 1e-6), prepending in reverse onto acc.
+  (def- norm-group-rev ((grp (list f64)) (mean f64) (denom f64) (acc (list f64))) -> (list f64)
+    (if (null grp)
+      acc
+      (norm-group-rev (cdr grp) mean denom (cons (f64/ (f64- (car grp) mean) denom) acc))))
+
+  ;; Computes group-relative normalized advantages A_i = (r_i - mean_g) / (std_g + 1e-6) per group of size g.
+  (def rl-grpo-advantages ((rewards (list f64)) (g i64)) -> (list f64)
+    (if (fx<= g 0) nil (grpo-adv-go rewards g nil)))
+
+  ;; Tail-recursive group splitter for rl-grpo-advantages with fast finite path and overflow-safe scaling.
+  (def- grpo-adv-go ((rem (list f64)) (g i64) (acc (list f64))) -> (list f64)
+    (if (null rem)
+      (reverse acc)
+      (let* ((grp (take-f64 rem g nil))
+             (n (f64 (max2 1 (length grp))))
+             (mean (f64/ (sum-f64 grp 0.0) n))
+             (ss (sum-sq-dev grp mean 0.0))
+             (acc2 (if (f64< ss 1.7976931348623157e308)
+                     (norm-group-rev grp mean (f64+ (f64sqrt (f64/ ss n)) 0.000001) acc)
+                     (norm-group-slow grp n acc))))
+        (grpo-adv-go (drop-f64 rem g) g acc2))))
+
+  ;; Expands per-sequence advantages [B] into per-token advantages [B * seq].
+  (def rl-expand-seq-adv ((seq-advs (list f64)) (seq i64)) -> (list f64)
+    (expand-adv-go seq-advs seq nil))
+
+  ;; Tail-recursive expander repeating each sequence advantage seq times.
+  (def- expand-adv-go ((xs (list f64)) (seq i64) (acc (list f64))) -> (list f64)
+    (if (null xs)
+      (reverse acc)
+      (expand-adv-go (cdr xs) seq (repeat-prepend (car xs) seq acc))))
+
+  ;; Prepends v onto acc k times.
+  (def- repeat-prepend ((v f64) (k i64) (acc (list f64))) -> (list f64)
+    (if (fx<= k 0) acc (repeat-prepend v (fx- k 1) (cons v acc))))
+
+  ;; Counts non-ignored (!= -100) targets.
+  (def- count-valid ((ts (list i64)) (acc i64)) -> i64
+    (if (null ts) acc (count-valid (cdr ts) (if (fx= (car ts) -100) acc (fx+ acc 1)))))
+
+  ;; Runs single-pass chunked LM head + fused GRPO clipped surrogate + Schulman KL + LM head backward.
+  (def- lm-grpo-chunks! ((sess rt/RtSession) (eng RlEngine) (off i64) (m i64) (use-old bool)
+                         (clip-eps f64) (beta-kl f64) (inv-nv f64)) -> bool (!io !net !try)
+    (if (fx>= off m)
+      t
+      (let* ((model (rlengine-model eng)) (c (ql/qloramodel-cfg model))
+             (d (l3/l3config-dim c)) (v (l3/l3config-vocab c))
+             (clen (min2 (rlengine-lm-chunk eng) (fx- m off)))
+             (buf (rlengine-buf eng)) (logits (get buf "logits"))
+             (lpo (if use-old (xf/xf-at (get buf "lp-old") off) nil)))
+        (must "grpo lm logits" (xf/xf-gemm! sess (xf/xf-at (get buf "z1") (fx* off d))
+                                            (ql/qloramodel-lm-head model) logits 1 clen v d nil t
+                                            -1 -1 -1 -1 -1 -1 1.0 0.0))
+        (must "grpo fused" (crl/rl-grpo-fwd-bwd! sess logits (xf/xf-at (get buf "targets") off)
+                                                 lpo (xf/xf-at (get buf "lp-ref") off)
+                                                 (xf/xf-at (get buf "adv") off)
+                                                 (xf/xf-at (get buf "lp-theta") off)
+                                                 (get buf "metrics") logits clen v -100
+                                                 clip-eps beta-kl inv-nv))
+        (must "grpo lm bwd" (xf/xf-gemm! sess logits (ql/qloramodel-lm-head model)
+                                         (xf/xf-at (get buf "d1") (fx* off d)) 1 clen d v nil nil
+                                         -1 -1 -1 -1 -1 -1 1.0 0.0))
+        (lm-grpo-chunks! sess eng (fx+ off clen) m use-old clip-eps beta-kl inv-nv))))
+
+  ;; Executes single-pass GRPO forward + backward (and optional AdamW update).
+  ;; old-mode: 'on-policy (lp_old=lp_theta, 0 extra pass), 'compute (snapshot live policy), or 'stored (use buf["lp-old"]).
+  (def rl-grpo-fwd-bwd! ((sess rt/RtSession) (eng RlEngine) (tokens (list i64)) (targets (list i64))
+                         (adv-per-tok (list f64)) (clip-eps f64) (beta-kl f64)
+                         (compute-ref bool) (old-mode sym) (do-step bool) (lr f64))
+    -> (pair sym any) (!io !fs !fs-ro !net !try)
+    (let ((r (xa-try (lambda ()
+                       (let* ((m (fx* (rlengine-batch eng) (rlengine-seq eng)))
+                              (buf (rlengine-buf eng))
+                              (nv (count-valid targets 0))
+                              (inv-nv (if (fx> nv 0) (f64/ 1.0 (f64 nv)) 0.0)))
+                         (if (and (fx= (length tokens) m) (fx= (length targets) m) (fx= (length adv-per-tok) m))
+                           nil
+                           (error "grpo batch size mismatch"))
+                         (update-i32! sess (get buf "tokens") tokens)
+                         (update-i32! sess (get buf "targets") targets)
+                         (update-f32! sess (get buf "adv") adv-per-tok)
+                         (let* ((t-ref0 (now-ms))
+                                (_ref (if compute-ref
+                                        (progn (run-backbone-fwd! sess eng t)
+                                               (lm-logprob-chunks! sess eng (get buf "lp-ref") 0 m)
+                                               (must "sync grpo ref" (rt/rt-sync sess)))
+                                        nil))
+                                (ref-ms (if compute-ref (f64- (now-ms) t-ref0) 0.0))
+                                (t-pol0 (now-ms))
+                                (_old (if (eq old-mode 'compute)
+                                        (progn (run-backbone-fwd! sess eng nil)
+                                               (lm-logprob-chunks! sess eng (get buf "lp-old") 0 m))
+                                        nil))
+                                (use-old (not (eq old-mode 'on-policy))))
+                           (must "zero metrics" (xf/xf-zero! sess (get buf "metrics") 4))
+                           (run-backbone-fwd! sess eng nil)
+                           (lm-grpo-chunks! sess eng 0 m use-old clip-eps beta-kl inv-nv)
+                           (let* ((gnorm (run-backbone-bwd-opt! sess eng do-step lr))
+                                  (pol-ms (f64- (now-ms) t-pol0))
+                                  (mv (must "dl metrics" (rt/rt-download-f32 sess (get buf "metrics"))))
+                                  (loss (f64 (at mv 0))))
+                             (if (num/f64-finite-p loss) nil (error "non-finite GRPO loss"))
+                             (put (put (put (put (put (put (put (map)
+                                "loss" loss) "kl" (f64 (at mv 1))) "pg_loss" (f64 (at mv 2)))
+                                "clip_frac" (f64 (at mv 3))) "grad_norm" gnorm)
+                                "ref_ms" ref-ms) "pol_ms" pol-ms))))))))
+      (if (eq (at r 0) 'ok) (cons 'ok (at r 1)) (cons 'err (str (at r 1))))))
+
+  ;; Runs ppo-epochs inner GRPO updates on one rollout batch (computes ref_logprobs once, lp_old once if ppo-epochs > 1).
+  (def rl-grpo-step! ((sess rt/RtSession) (eng RlEngine) (tokens (list i64)) (targets (list i64))
+                      (adv-per-tok (list f64)) (clip-eps f64) (beta-kl f64) (ppo-epochs i64) (lr f64))
+    -> (pair sym any) (!io !fs !fs-ro !net !try)
+    (let ((ep (max2 1 ppo-epochs)))
+      (if (fx= ep 1)
+        (rl-grpo-fwd-bwd! sess eng tokens targets adv-per-tok clip-eps beta-kl t 'on-policy t lr)
+        (let ((r0 (rl-grpo-fwd-bwd! sess eng tokens targets adv-per-tok clip-eps beta-kl t 'compute t lr)))
+          (if (eq (car r0) 'err)
+            r0
+            (grpo-epochs-go! sess eng tokens targets adv-per-tok clip-eps beta-kl lr (fx- ep 1)
+                             (cdr r0) (get (cdr r0) "ref_ms") (get (cdr r0) "pol_ms")))))))
+
+  ;; Tail-recursive inner PPO epoch loop accumulating total policy wall time.
+  (def- grpo-epochs-go! ((sess rt/RtSession) (eng RlEngine) (tokens (list i64)) (targets (list i64))
+                         (adv (list f64)) (clip-eps f64) (beta-kl f64) (lr f64) (rem i64)
+                         (last (map str f64)) (ref-ms f64) (pol-acc f64))
+    -> (pair sym any) (!io !fs !fs-ro !net !try)
+    (if (fx<= rem 0)
+      (cons 'ok (put (put last "ref_ms" ref-ms) "pol_ms" pol-acc))
+      (let ((rk (rl-grpo-fwd-bwd! sess eng tokens targets adv clip-eps beta-kl nil 'stored t lr)))
+        (if (eq (car rk) 'err)
+          rk
+          (let ((m (cdr rk)))
+            (grpo-epochs-go! sess eng tokens targets adv clip-eps beta-kl lr (fx- rem 1)
+                             m ref-ms (f64+ pol-acc (get m "pol_ms"))))))))
+
+  ;; ---------------------------------------------------------------------------
+  ;; Fast Batched Shared-Prefix Rollout Generator (CUDA-Graph Captured 32L Decode)
+  ;; ---------------------------------------------------------------------------
+
+  ;; Allocates n per-layer KV cache slots of bf16 [elems].
+  (def- alloc-kv-list! ((sess rt/RtSession) (n i64) (elems i64) (acc (list i64))) -> (list i64) (!io !net !try)
+    (if (fx<= n 0) acc (alloc-kv-list! sess (fx- n 1) elems (cons (alloc! sess "bf16" elems) acc))))
+
+  ;; Runs one Tensor-Core W4A16+LoRA decode projection y[M, N] = x @ W4^T + alpha * (x @ A^T) @ B^T.
+  ;; Uses quant_w4a16_mma8 (on-the-fly W4 Tensor Cores, 0 BF16 scratch) when K%128==0 and group==128.
+  (def- dec-proj! ((sess rt/RtSession) (buf (map str i64)) (qcfg ql/QloraConfig) (p ql/QloraProj)
+                   (x i64) (y i64) (yf i64) (b-gen i64)) -> bool (!io !net !try)
+    (let* ((tr (ql/qloraproj-trainable p))
+           (r (ql/qloraconfig-rank qcfg)) (g (ql/qloraconfig-group qcfg))
+           (n (ql/qloraproj-n p)) (k (ql/qloraproj-k p))
+           (alpha (if tr (ql/qloraconfig-alpha qcfg) 0.0)))
+      (if (and (fx= g 128) (fx= (fxmod k 128) 0))
+        (progn
+          (must "dec w4 mma" (quant/quant-linear-w4-into! sess x (ql/qloraproj-packed p) (ql/qloraproj-scales p)
+                                                          (ql/qloraproj-zeros p) yf b-gen n k g 0 0))
+          (if tr
+            (let ((h16 (get buf "h16")))
+              (must "dec lora shrink" (xf/xf-gemm! sess x (ql/qloraproj-a-bf16 p) h16 1 b-gen r k
+                                                   nil t -1 -1 -1 -1 -1 -1 1.0 0.0))
+              (must "dec lora expand" (xf/xf-gemm! sess h16 (ql/qloraproj-b-bf16 p) yf 1 b-gen n r
+                                                   nil t -1 -1 -1 -1 -1 -1 alpha 1.0)))
+            nil)
+          (must "dec y cast" (xf/xf-cast! sess yf y (fx* b-gen n)))
+          t)
+        (let ((h (get buf "h")))
+          (if tr
+            (must "dec lora shrink" (xf/xf-gemm! sess x (ql/qloraproj-a-bf16 p) h 1 b-gen r k
+                                                 nil t -1 -1 -1 -1 -1 -1 1.0 0.0))
+            nil)
+          (must "dec w4 gemm" (crl/rl-w4-decode-gemm! sess x (ql/qloraproj-packed p) (ql/qloraproj-scales p)
+                                                      (if tr h nil) (if tr (ql/qloraproj-b-bf16 p) nil) y
+                                                      b-gen n k g r alpha))
+          t))))
+
+  ;; Runs one batched decode layer across b-gen rollouts using fused W4+LoRA decode + GQA cache attention.
+  (def- rollout-dec-layer! ((sess rt/RtSession) (ro RlRolloutEngine) (ly ql/QloraLayer) (kc i64) (vc i64))
+    -> bool (!io !net !try)
+    (let* ((model (rlrolloutengine-model ro)) (c (ql/qloramodel-cfg model)) (qcfg (ql/qloramodel-qcfg model))
+           (b-gen (fx* (rlrolloutengine-p-batch ro) (rlrolloutengine-g-size ro)))
+           (mseq (rlrolloutengine-max-seq ro)) (buf (rlrolloutengine-buf ro)) (ps (ql/qloralayer-projs ly))
+           (d (l3/l3config-dim c)) (qd (q-width c)) (kv (kv-width c)) (f (l3/l3config-ffn c))
+           (dh (l3/l3config-head-dim c)) (eps (l3/l3config-eps c))
+           (x (get buf "dx")) (z1 (get buf "dz")) (qkv (get buf "qkv")))
+      (must "dec norm1" (xf/xf-rmsnorm-fwd! sess x (ql/qloralayer-attn-norm ly) z1 nil b-gen d eps))
+      (dec-proj! sess buf qcfg (nth 0 ps) z1 (get buf "dq") (get buf "yf-qd") b-gen)
+      (dec-proj! sess buf qcfg (nth 1 ps) z1 (get buf "dk") (get buf "yf-kv") b-gen)
+      (dec-proj! sess buf qcfg (nth 2 ps) z1 (get buf "dv") (get buf "yf-kv") b-gen)
+      (must "pack qkv" (crl/rl-pack-qkv! sess (get buf "dq") (get buf "dk") (get buf "dv") qkv b-gen qd kv))
+      (must "kv append" (xf/xf-kv-append! sess qkv nil (get buf "qrot") kc vc (get buf "cos") (get buf "sin")
+                                          (get buf "pos") b-gen 1 (l3/l3config-n-heads c) (l3/l3config-n-kv c)
+                                          dh mseq (fx+ qd (fx* 2 kv)) t))
+      (must "dec attn" (xf/xf-decode-attn! sess (get buf "qrot") kc vc (get buf "mrg") (get buf "pos")
+                                           b-gen 1 (l3/l3config-n-heads c) (l3/l3config-n-kv c)
+                                           dh mseq (f64/ 1.0 (f64sqrt (f64 dh)))))
+      (dec-proj! sess buf qcfg (nth 3 ps) (get buf "mrg") (get buf "do") (get buf "yf-d") b-gen)
+      (add! sess x (get buf "do") (get buf "dres") b-gen d)
+      (must "dec norm2" (xf/xf-rmsnorm-fwd! sess (get buf "dres") (ql/qloralayer-ffn-norm ly) z1 nil b-gen d eps))
+      (dec-proj! sess buf qcfg (nth 4 ps) z1 (get buf "dg") (get buf "yf-f") b-gen)
+      (dec-proj! sess buf qcfg (nth 5 ps) z1 (get buf "du") (get buf "yf-f") b-gen)
+      (must "dec swiglu" (xf/xf-swiglu-fwd! sess (get buf "dg") (get buf "du") (get buf "da") b-gen f f))
+      (dec-proj! sess buf qcfg (nth 6 ps) (get buf "da") (get buf "do") (get buf "yf-d") b-gen)
+      (add! sess (get buf "dres") (get buf "do") x b-gen d)))
+
+  ;; Emits batched decode layers [i, end).
+  (def- emit-dec-seg! ((sess rt/RtSession) (ro RlRolloutEngine) (i i64) (end i64)) -> bool (!io !net !try)
+    (if (fx>= i end)
+      t
+      (let ((ls (ql/qloramodel-layers (rlrolloutengine-model ro))))
+        (rollout-dec-layer! sess ro (nth i ls) (nth i (rlrolloutengine-kcs ro)) (nth i (rlrolloutengine-vcs ro)))
+        (emit-dec-seg! sess ro (fx+ i 1) end))))
+
+  ;; Captures batched decode layers in 8-layer CUDA Graph segments.
+  (def- capture-dec-segs! ((sess rt/RtSession) (ro RlRolloutEngine) (i i64) (ln i64) (acc (list i64)))
+    -> (list i64) (!io !net !try)
+    (if (fx>= i ln)
+      (reverse acc)
+      (let* ((end (min2 ln (fx+ i 8)))
+             (gid (capture! sess (lambda () (emit-dec-seg! sess ro i end)))))
+        (capture-dec-segs! sess ro end ln (cons gid acc)))))
+
+  ;; Allocates a reusable batched shared-prefix rollout engine for P prompts x G rollouts up to max-seq tokens.
+  (def rl-rollout-new! ((sess rt/RtSession) (model ql/QloraModel) (p-batch i64) (g-size i64)
+                        (max-seq i64) (use-graphs bool)) -> (pair sym any) (!io !fs !net !try)
+    (let* ((c (ql/qloramodel-cfg model)) (qcfg (ql/qloramodel-qcfg model))
+           (b-gen (fx* p-batch g-size)) (d (l3/l3config-dim c)) (qd (q-width c)) (kv (kv-width c))
+           (f (l3/l3config-ffn c)) (v (l3/l3config-vocab c)) (r (ql/qloraconfig-rank qcfg))
+           (ln (l3/l3config-n-layers c))
+           (_e (must "ro epoch push" (rt/rt-epoch-push sess)))
+           (res (xa-try (lambda ()
+                          (warmup-rl! sess c qcfg (max2 b-gen max-seq))
+                          (let* ((rope (make-rope-tables! sess c (ql/qloramodel-rope-scaling model) max-seq))
+                                 (pos (alloc! sess "i32" 1))
+                                 (_sp (must "ro pos0" (xf/xf-pos-set! sess pos 1)))
+                                 (step (must "ro step" (cs/cs-new-step! sess 0)))
+                                 (kcs (alloc-kv-list! sess ln (fx* b-gen (fx* kv max-seq)) nil))
+                                 (vcs (alloc-kv-list! sess ln (fx* b-gen (fx* kv max-seq)) nil))
+                                 (ws (alloc-ws! sess
+                                       (list (list "h" "f32" (fx* b-gen r)) (list "h16" "bf16" (fx* b-gen r))
+                                             (list "yf-d" "f32" (fx* b-gen d)) (list "yf-qd" "f32" (fx* b-gen qd))
+                                             (list "yf-kv" "f32" (fx* b-gen kv)) (list "yf-f" "f32" (fx* b-gen f))
+                                             (list "dx" "bf16" (fx* b-gen d)) (list "dz" "bf16" (fx* b-gen d))
+                                             (list "dres" "bf16" (fx* b-gen d)) (list "do" "bf16" (fx* b-gen d))
+                                             (list "dq" "bf16" (fx* b-gen qd)) (list "dk" "bf16" (fx* b-gen kv))
+                                             (list "dv" "bf16" (fx* b-gen kv))
+                                             (list "qkv" "bf16" (fx* b-gen (fx+ qd (fx* 2 kv))))
+                                             (list "qrot" "bf16" (fx* b-gen qd)) (list "mrg" "bf16" (fx* b-gen qd))
+                                             (list "dg" "bf16" (fx* b-gen f)) (list "du" "bf16" (fx* b-gen f))
+                                             (list "da" "bf16" (fx* b-gen f))
+                                             (list "logits" "bf16" (fx* b-gen v))
+                                             (list "toks" "i32" b-gen) (list "gen-ids" "i32" (fx* max-seq b-gen)))
+                                       (put (put (put (put (map) "cos" (car rope)) "sin" (cdr rope)) "pos" pos) "step" step)
+                                       (append (list (car rope) (cdr rope) pos step) (append kcs vcs))))
+                                 (buf (car ws))
+                                 (_zgi (must "zero gen-ids" (xf/xf-zero! sess (get buf "gen-ids") (fx* max-seq b-gen))))
+                                 (ro0 (make-rlrolloutengine model p-batch g-size max-seq use-graphs kcs vcs buf nil (cdr ws))))
+                            (if use-graphs
+                              (progn
+                                (must "zero dx" (xf/xf-zero! sess (get buf "dx") 1))
+                                (must "warm ro xf" (xf/xf-cast! sess (get buf "dx") (get buf "dz") 1))
+                                (must "warm ro gemm" (xf/xf-gemm! sess (ql/qloramodel-embed model) (ql/qloramodel-lm-head model)
+                                                                  (get buf "logits") 1 1 1 d nil t -1 -1 -1 -1 -1 -1 1.0 0.0))
+                                (must "sync ro cap" (rt/rt-sync sess))
+                                (make-rlrolloutengine model p-batch g-size max-seq t kcs vcs buf
+                                                      (capture-dec-segs! sess ro0 0 ln nil) (cdr ws)))
+                              ro0))))))
+      (if (eq (at res 0) 'ok)
+        (let* ((ro (at res 1))
+               (p (rt/rt-epoch-pop sess (rlrolloutengine-handles ro))))
+          (if (eq (car p) 'err) p (cons 'ok ro)))
+        (let ((_p (rt/rt-epoch-pop sess nil)))
+          (cons 'err (str (at res 1)))))))
+
+  ;; Releases all decode CUDA Graphs and KV/workspace handles owned by ro.
+  (def rl-rollout-free! ((sess rt/RtSession) (ro RlRolloutEngine)) -> bool (!io !net !try)
+    (free-graphs! sess (rlrolloutengine-dec-graphs ro))
+    (free-handles! sess (rlrolloutengine-handles ro)))
+
+  ;; Runs one prefill layer over P unique prompts of length plen and broadcasts its KV prefix to P*G rollouts.
+  (def- prefill-bcast-layer! ((sess rt/RtSession) (ro RlRolloutEngine) (ly ql/QloraLayer) (kc i64) (vc i64)
+                             (pbuf (map str i64)) (plen i64)) -> bool (!io !net !try)
+    (let* ((model (rlrolloutengine-model ro)) (c (ql/qloramodel-cfg model)) (qcfg (ql/qloramodel-qcfg model))
+           (p (rlrolloutengine-p-batch ro)) (g (rlrolloutengine-g-size ro))
+           (m (fx* p plen)) (mseq (rlrolloutengine-max-seq ro))
+           (d (l3/l3config-dim c)) (f (l3/l3config-ffn c)) (dh (l3/l3config-head-dim c))
+           (eps (l3/l3config-eps c)) (ps (ql/qloralayer-projs ly))
+           (x (get pbuf "x")) (z1 (get pbuf "z1")))
+      (must "pf norm1" (xf/xf-rmsnorm-fwd! sess x (ql/qloralayer-attn-norm ly) z1 nil m d eps))
+      (proj-fwd! sess pbuf qcfg (nth 0 ps) z1 (get pbuf "q0") m nil)
+      (proj-fwd! sess pbuf qcfg (nth 1 ps) z1 (get pbuf "k0") m nil)
+      (proj-fwd! sess pbuf qcfg (nth 2 ps) z1 (get pbuf "v0") m nil)
+      (rotate! sess c p plen pbuf nil nil)
+      (rotate! sess c p plen pbuf nil t)
+      (must "kv bcast k" (crl/rl-kv-broadcast! sess (get pbuf "k") kc p g (l3/l3config-n-kv c) plen mseq dh))
+      (must "kv bcast v" (crl/rl-kv-broadcast! sess (get pbuf "v") vc p g (l3/l3config-n-kv c) plen mseq dh))
+      (let ((sc (f64/ 1.0 (f64sqrt (f64 dh)))))
+        (must "pf flash"
+              (if (or (fx= dh 64) (fx= dh 128))
+                (flash/flash-attn-train-fwd! sess (get pbuf "q") (get pbuf "k") (get pbuf "v")
+                                             (get pbuf "attn") (get pbuf "lse") (get pbuf "attn-norm")
+                                             p (l3/l3config-n-heads c) (l3/l3config-n-kv c)
+                                             plen plen dh sc t)
+                (flash/flash-attn-fwd! sess (get pbuf "q") (get pbuf "k") (get pbuf "v")
+                                       (get pbuf "attn") (get pbuf "lse") 0
+                                       p (l3/l3config-n-heads c) (l3/l3config-n-kv c)
+                                       plen plen dh sc t))))
+      (relayout! sess c p plen (get pbuf "attn") (get pbuf "merged") t)
+      (proj-fwd! sess pbuf qcfg (nth 3 ps) (get pbuf "merged") (get pbuf "o") m nil)
+      (add! sess x (get pbuf "o") (get pbuf "resid") m d)
+      (must "pf norm2" (xf/xf-rmsnorm-fwd! sess (get pbuf "resid") (ql/qloralayer-ffn-norm ly) z1 nil m d eps))
+      (proj-fwd! sess pbuf qcfg (nth 4 ps) z1 (get pbuf "gate") m nil)
+      (proj-fwd! sess pbuf qcfg (nth 5 ps) z1 (get pbuf "up") m nil)
+      (must "pf swiglu" (xf/xf-swiglu-fwd! sess (get pbuf "gate") (get pbuf "up") (get pbuf "act") m f f))
+      (proj-fwd! sess pbuf qcfg (nth 6 ps) (get pbuf "act") (get pbuf "o") m nil)
+      (add! sess (get pbuf "resid") (get pbuf "o") x m d)))
+
+  ;; Runs shared-prefix prefill across all layers.
+  (def- prefill-bcast-all! ((sess rt/RtSession) (ro RlRolloutEngine) (ls (list ql/QloraLayer))
+                           (kcs (list i64)) (vcs (list i64)) (pbuf (map str i64)) (plen i64)) -> bool (!io !net !try)
+    (if (null ls)
+      t
+      (progn
+        (prefill-bcast-layer! sess ro (car ls) (car kcs) (car vcs) pbuf plen)
+        (prefill-bcast-all! sess ro (cdr ls) (cdr kcs) (cdr vcs) pbuf plen))))
+
+  ;; Copies the last prompt hidden state of each prompt p into all g rollout rows of dx[p*g + k].
+  (def- bcast-last-hidden! ((sess rt/RtSession) (x i64) (dx i64) (p i64) (p-batch i64) (g i64)
+                            (k i64) (plen i64) (d i64)) -> bool (!io !net !try)
+    (cond
+      ((fx>= p p-batch) t)
+      ((fx>= k g) (bcast-last-hidden! sess x dx (fx+ p 1) p-batch g 0 plen d))
+      (t
+       (let ((soff (fx* (fx+ (fx* p plen) (fx- plen 1)) d))
+             (doff (fx* (fx+ (fx* p g) k) d)))
+         (must "bcast last h" (xf/xf-cast! sess (xf/xf-at x soff) (xf/xf-at dx doff) d))
+         (bcast-last-hidden! sess x dx p p-batch g (fx+ k 1) plen d)))))
+
+  ;; Samples next tokens for all b-gen rollouts and appends them into gen-ids[t * b-gen ..].
+  (def- sample-store! ((sess rt/RtSession) (ro RlRolloutEngine) (t-idx i64) (temp f64) (top-p f64)
+                       (top-k i64) (seed i64)) -> bool (!io !net !try)
+    (let* ((model (rlrolloutengine-model ro)) (c (ql/qloramodel-cfg model))
+           (b-gen (fx* (rlrolloutengine-p-batch ro) (rlrolloutengine-g-size ro)))
+           (d (l3/l3config-dim c)) (v (l3/l3config-vocab c)) (buf (rlrolloutengine-buf ro)))
+      (must "ro fnorm" (xf/xf-rmsnorm-fwd! sess (get buf "dx") (ql/qloramodel-final-norm model)
+                                           (get buf "dz") nil b-gen d (l3/l3config-eps c)))
+      (must "ro lmhead" (xf/xf-gemm! sess (get buf "dz") (ql/qloramodel-lm-head model) (get buf "logits")
+                                     1 b-gen v d nil t -1 -1 -1 -1 -1 -1 1.0 0.0))
+      (must "ro sample" (cs/cs-topk-topp! sess (get buf "logits") (get buf "toks") (get buf "step")
+                                          b-gen v top-k top-p temp seed t))
+      (l3/l3-call! sess (jn (list "L3_COPY_I32" (get buf "toks") (get buf "gen-ids") (fx* t-idx b-gen) b-gen)))
+      t))
+
+  ;; Runs asynchronous GPU-pipelined decode loop for steps [t-idx, max-new) with zero per-token host sync.
+  (def- rollout-dec-loop! ((sess rt/RtSession) (ro RlRolloutEngine) (t-idx i64) (max-new i64)
+                          (temp f64) (top-p f64) (top-k i64) (seed i64)) -> bool (!io !net !try)
+    (if (fx>= t-idx max-new)
+      t
+      (let* ((model (rlrolloutengine-model ro)) (c (ql/qloramodel-cfg model))
+             (b-gen (fx* (rlrolloutengine-p-batch ro) (rlrolloutengine-g-size ro)))
+             (d (l3/l3config-dim c)) (v (l3/l3config-vocab c)) (ln (l3/l3config-n-layers c))
+             (buf (rlrolloutengine-buf ro)))
+        (must "ro embed" (xf/xf-embed-fwd-v! sess (ql/qloramodel-embed model) (get buf "toks") nil
+                                             (get buf "dx") b-gen d 1 1 nil v 0))
+        (if (and (rlrolloutengine-use-graphs ro) (not (null (rlrolloutengine-dec-graphs ro))))
+          (run-graphs! sess (rlrolloutengine-dec-graphs ro) nil)
+          (emit-dec-seg! sess ro 0 ln))
+        (must "ro pos++" (xf/xf-pos-advance! sess (get buf "pos") 1))
+        (sample-store! sess ro t-idx temp top-p top-k seed)
+        (rollout-dec-loop! sess ro (fx+ t-idx 1) max-new temp top-p top-k seed))))
+
+  ;; Flattens a list of equal-length token lists into one flat list.
+  (def- flatten-i64 ((xss (list (list i64))) (acc (list i64))) -> (list i64)
+    (if (null xss) (reverse acc) (flatten-i64 (cdr xss) (rev-prepend (car xss) acc))))
+
+  ;; Prepends elements of xs onto acc in reverse order.
+  (def- rev-prepend ((xs (list i64)) (acc (list i64))) -> (list i64)
+    (if (null xs) acc (rev-prepend (cdr xs) (cons (car xs) acc))))
+
+  ;; Extracts one rollout sequence b from time-major i32-vec [max-new, b-gen].
+  (def- extract-one-rollout ((v i32-vec) (b i64) (b-gen i64) (t-idx i64) (max-new i64) (acc (list i64))) -> (list i64)
+    (if (fx>= t-idx max-new)
+      (reverse acc)
+      (extract-one-rollout v b b-gen (fx+ t-idx 1) max-new (cons (i32-vec-ref v (fx+ (fx* t-idx b-gen) b)) acc))))
+
+  ;; Reshapes time-major generated ids [max-new, b-gen] into a list of b-gen completion lists.
+  (def- extract-all-rollouts ((v i32-vec) (b i64) (b-gen i64) (max-new i64) (acc (list (list i64)))) -> (list (list i64))
+    (if (fx>= b b-gen)
+      (reverse acc)
+      (extract-all-rollouts v (fx+ b 1) b-gen max-new (cons (extract-one-rollout v b b-gen 0 max-new nil) acc))))
+
+  ;; True when every prompt in prompts has exact length plen.
+  (def- prompts-len-ok-p ((prompts (list (list i64))) (plen i64)) -> bool
+    (cond
+      ((null prompts) t)
+      ((not (fx= (length (car prompts)) plen)) nil)
+      (t (prompts-len-ok-p (cdr prompts) plen))))
+
+  ;; Generates P*G completions from P equal-length prompts sharing prompt KV prefixes: (ok . (completions . rollout-ms)).
+  (def rl-rollout-generate! ((sess rt/RtSession) (ro RlRolloutEngine) (prompts (list (list i64)))
+                             (max-new i64) (temp f64) (top-p f64) (top-k i64) (seed i64))
+    -> (pair sym any) (!io !fs !fs-ro !net !try)
+    (let* ((p (rlrolloutengine-p-batch ro)) (g (rlrolloutengine-g-size ro)) (b-gen (fx* p g))
+           (plen (if (null prompts) 0 (length (car prompts))))
+           (mseq (rlrolloutengine-max-seq ro))
+           (model (rlrolloutengine-model ro)) (c (ql/qloramodel-cfg model))
+           (r (ql/qloraconfig-rank (ql/qloramodel-qcfg model)))
+           (d (l3/l3config-dim c)) (qd (q-width c)) (kv (kv-width c)) (f (l3/l3config-ffn c))
+           (v (l3/l3config-vocab c)) (m (fx* p plen))
+           (_e (must "pf epoch push" (rt/rt-epoch-push sess)))
+           (res (xa-try (lambda ()
+                          (if (and (fx= (length prompts) p) (fx>= plen 1) (prompts-len-ok-p prompts plen)
+                                   (fx>= max-new 1) (fx<= (fx+ plen max-new) mseq))
+                            nil
+                            (error "rollout prompt count, equal length, or max-seq check failed"))
+                          (let* ((t0 (now-ms))
+                                 (buf (rlrolloutengine-buf ro))
+                                 (ids (let (((iv !i32-vec) (i32-vec-make m 0)))
+                                        (must "up pf ids" (rt/rt-upload-i32 sess (fill-i32 (flatten-i64 prompts nil) iv 0)))))
+                                 (pws (alloc-ws! sess
+                                        (list (list "h" "f32" (fx* m r))
+                                              (list "x" "bf16" (fx* m d)) (list "z1" "bf16" (fx* m d))
+                                              (list "q0" "bf16" (fx* m qd)) (list "k0" "bf16" (fx* m kv))
+                                              (list "v0" "bf16" (fx* m kv)) (list "q" "bf16" (fx* m qd))
+                                              (list "k" "bf16" (fx* m kv)) (list "v" "bf16" (fx* m kv))
+                                              (list "attn" "bf16" (fx* m qd))
+                                              (list "lse" "f32" (fx* m (l3/l3config-n-heads c)))
+                                              (list "attn-norm" "f32" (fx* 2 (fx* m (l3/l3config-n-heads c))))
+                                              (list "merged" "bf16" (fx* m qd)) (list "o" "bf16" (fx* m d))
+                                              (list "resid" "bf16" (fx* m d)) (list "gate" "bf16" (fx* m f))
+                                              (list "up" "bf16" (fx* m f)) (list "act" "bf16" (fx* m f)))
+                                        (put (put (map) "cos" (get buf "cos")) "sin" (get buf "sin")) nil))
+                                 (pbuf (car pws)))
+                            (must "pf embed" (xf/xf-embed-fwd-v! sess (ql/qloramodel-embed model) ids nil
+                                                                 (get pbuf "x") m d plen plen nil v 0))
+                            (prefill-bcast-all! sess ro (ql/qloramodel-layers model)
+                                                (rlrolloutengine-kcs ro) (rlrolloutengine-vcs ro) pbuf plen)
+                            (must "ro set pos" (xf/xf-pos-set! sess (get buf "pos") plen))
+                            (bcast-last-hidden! sess (get pbuf "x") (get buf "dx") 0 p g 0 plen d)
+                            (sample-store! sess ro 0 temp top-p top-k seed)
+                            (rollout-dec-loop! sess ro 1 max-new temp top-p top-k seed)
+                            (let* ((raw (must "dl gen" (rt/rt-download-i32 sess (get buf "gen-ids"))))
+                                   (ms (f64- (now-ms) t0)))
+                              (cons (extract-all-rollouts raw 0 b-gen max-new nil) ms))))))
+           (_p (rt/rt-epoch-pop sess nil)))
+      (if (eq (at res 0) 'ok) (cons 'ok (at res 1)) (cons 'err (str (at res 1))))))
+
+  ;; ---------------------------------------------------------------------------
+  ;; Rollout post-processing & causal training batch packer (pure Alien)
+  ;; ---------------------------------------------------------------------------
+
+  ;; True when tok is present in stop-tokens.
+  (def- stop-p ((tok i64) (stops (list i64))) -> bool
+    (cond ((null stops) nil) ((fx= tok (car stops)) t) (t (stop-p tok (cdr stops)))))
+
+  ;; Truncates a generated completion immediately after its first stop token (keeping the stop token).
+  (def rl-truncate-at-stop ((ids (list i64)) (stops (list i64))) -> (list i64)
+    (trunc-go ids stops nil))
+
+  ;; Tail-recursive stop-token truncator.
+  (def- trunc-go ((ids (list i64)) (stops (list i64)) (acc (list i64))) -> (list i64)
+    (cond
+      ((null ids) (reverse acc))
+      ((stop-p (car ids) stops) (reverse (cons (car ids) acc)))
+      (t (trunc-go (cdr ids) stops (cons (car ids) acc)))))
+
+  ;; Pads or trims xs to exact length target-len using pad-val.
+  (def- pad-list-i64 ((xs (list i64)) (target-len i64) (pad-val i64)) -> (list i64)
+    (pad-go xs target-len pad-val nil))
+
+  ;; Tail-recursive fixed-length padder/trimmer.
+  (def- pad-go ((xs (list i64)) (rem i64) (pad i64) (acc (list i64))) -> (list i64)
+    (cond
+      ((fx<= rem 0) (reverse acc))
+      ((null xs) (pad-go nil (fx- rem 1) pad (cons pad acc)))
+      (t (pad-go (cdr xs) (fx- rem 1) pad (cons (car xs) acc)))))
+
+  ;; Builds one (tokens . targets) pair of exact length seq with prompt and post-completion tokens masked to -100.
+  (def- pack-one-seq ((prompt (list i64)) (comp (list i64)) (seq i64) (pad-id i64)) -> (pair (list i64) (list i64))
+    (let* ((plen (length prompt))
+           (full (append prompt comp))
+           (clen (length comp))
+           (toks (pad-list-i64 full seq pad-id))
+           (shifted (if (null full) nil (cdr full)))
+           (tgts (mask-targets shifted 0 seq (fx- plen 1) (fx+ (fx- plen 1) clen) nil)))
+      (cons toks tgts)))
+
+  ;; Masks target indices outside [valid-start, valid-end) to -100.
+  (def- mask-targets ((shifted (list i64)) (i i64) (seq i64) (vstart i64) (vend i64) (acc (list i64))) -> (list i64)
+    (if (fx>= i seq)
+      (reverse acc)
+      (let ((tok (if (null shifted) -100 (car shifted)))
+            (rest (if (null shifted) nil (cdr shifted))))
+        (mask-targets rest (fx+ i 1) seq vstart vend
+                      (cons (if (and (fx>= i vstart) (fx< i vend)) tok -100) acc)))))
+
+  ;; Packs P prompts (replicated G times) and P*G truncated completions into flat (tokens . targets) of length P*G*seq.
+  (def rl-pack-rollout-batch ((prompts (list (list i64))) (comps (list (list i64))) (g i64) (seq i64) (pad-id i64))
+    -> (pair (list i64) (list i64))
+    (pack-batch-go prompts comps 0 g seq pad-id nil nil))
+
+  ;; Tail-recursive packer over prompts x G rollouts.
+  (def- pack-batch-go ((ps (list (list i64))) (cs (list (list i64))) (k i64) (g i64) (seq i64) (pad-id i64)
+                       (tok-acc (list i64)) (tgt-acc (list i64))) -> (pair (list i64) (list i64))
+    (cond
+      ((or (null ps) (null cs)) (cons (reverse tok-acc) (reverse tgt-acc)))
+      ((fx>= k g) (pack-batch-go (cdr ps) cs 0 g seq pad-id tok-acc tgt-acc))
+      (t
+       (let ((pair1 (pack-one-seq (car ps) (car cs) seq pad-id)))
+         (pack-batch-go ps (cdr cs) (fx+ k 1) g seq pad-id
+                        (rev-prepend (car pair1) tok-acc) (rev-prepend (cdr pair1) tgt-acc)))))))

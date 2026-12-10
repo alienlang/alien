@@ -1,0 +1,54 @@
+;; regress: modes=o1,o2,gc64k,eval
+;; NF #16: f64-vec-from-list accepts BigInt elements (round-to-nearest-even, +-inf past f64 max) bit-identically to
+;; f64-vec-set and the portable runtime, mixed with fixnum and f64 elements and across a long BigInt list.
+
+;; Returns acc * 2^n for building BigInt test values.
+(def pow2 (n acc) (if (<= n 0) acc (pow2 (- n 1) (* acc 2))))
+
+;; Converts b through the single-element f64-vec-set path (the reference BigInt to f64 rounding).
+(def via-set (b) (f64-vec-ref (f64-vec-set (f64-vec-from-list (list 0.0)) 0 b) 0))
+
+;; Collects (f64-vec-ref v i) for i in [i, n) in order.
+(def fv-items (v i n acc) (if (>= i n) (reverse acc) (fv-items v (+ i 1) n (cons (f64-vec-ref v i) acc))))
+
+;; Returns t iff every from-list element equals the f64-vec-set conversion of the matching input, else the first bad index.
+(def all-match (v i xs)
+  (cond
+    ((null xs) t)
+    ((equal (f64-vec-ref v i) (via-set (car xs)))
+     (all-match v (+ i 1) (cdr xs)))
+    (t i)))
+
+;; Builds 2n alternating positive (needs rounding) and negative BigInts plus fixnum and f64 fillers.
+(def mk-bigs (n base acc)
+  (if (<= n 0)
+    acc
+    (mk-bigs (- n 1) base (cons (+ base (* n 123456789)) (cons (* n -1180591620717411303424) (cons n (cons 0.25 acc)))))))
+
+(def main ()
+  (let* ((p62 (pow2 62 1))
+         (top (- (pow2 1024 1) (pow2 970 1)))
+         (bigs (list 1152921504606846976
+                     -1152921504606846977
+                     18446744073709551615
+                     -18446744073709551617
+                     (+ p62 512)
+                     (+ p62 1536)
+                     (+ p62 513)
+                     (- 0 (+ p62 1536))
+                     (pow2 1023 1)
+                     top
+                     (- top 1)
+                     (- 0 (- top 1))
+                     (pow2 1024 1)
+                     (- 0 (pow2 1024 1))))
+         (v (f64-vec-from-list bigs))
+         (mixed (f64-vec-from-list (list 1 2.5 1152921504606846976 -3 -18446744073709551617 0.5)))
+         (long (mk-bigs 1500 (pow2 61 1) nil))
+         (lv (f64-vec-from-list long)))
+    (list (fv-items v 0 (f64-vec-len v) nil)
+          (all-match v 0 bigs)
+          (fv-items mixed 0 (f64-vec-len mixed) nil)
+          (f64-vec-sum mixed)
+          (f64-vec-len lv)
+          (all-match lv 0 long))))

@@ -1,0 +1,694 @@
+#!/usr/bin/env alien-run
+;;; tests/browser/test_browser_anet5_mock.aln -- V12 Lane 1 verification suite:
+;;;   (a) browser.omnibox_search: 54-doc BM25 prefix search, ranking, SearchCache hit, delete, escaped JSON.
+;;;   (b) browser.storage_sync: 2-peer & 3-peer Merkle convergence, LWW conflict resolution, fail-closed checks.
+;;;   (c) AlienNet anet-5 bridge: broker-owned header stripping, redirect_limit=0 nav gate, and deterministic
+;;;       os_net_mock HTTP 200 + TLS bad-pin rejection + DNS private-zone rejection end-to-end.
+
+(import result :as res)
+(import str :as s)
+(import json :as json)
+(import os_net_wasm_port :as wp)
+(import os_net_abi :as abi)
+(import os_net_profiles :as prof)
+(import os_net_core_state :as cs)
+(import os_net_mock :as nm)
+(import os_sys :as osy)
+(import os_ref :as osr)
+(import db_mobile.registers :as rg)
+(import db_mobile.sync_tree :as ft)
+(import db_mobile.sync :as dbsync)
+(import db_mobile.sync_codec :as sc)
+(import browser.omnibox_search :as ob)
+(import browser.storage_sync :as bsync)
+(import browser.os_browser :as osb)
+
+;; Build a named boolean check entry.
+(def- ck ((name str) (ok bool)) -> (pair str bool)
+  (cons name ok))
+
+;; Count failed checks in a section, printing each failure to stderr.
+(def- tally ((sect str) (xs (list (pair str bool))) (fails i64)) -> i64 !io
+  (cond
+    ((null xs) fails)
+    ((cdr (car xs)) (tally sect (cdr xs) fails))
+    (t
+     (progn
+       (print-err (cat "[FAIL] " sect ": " (car (car xs))))
+       (tally sect (cdr xs) (fx+ fails 1))))))
+
+;; Run and report one named check section, returning (vec total failed).
+(def- section ((name str) (xs (list (pair str bool)))) -> (vec i64) !io
+  (let ((f (tally name xs 0)))
+    (print (cat (if (fx= f 0) "[OK] " "[FAIL] ") name ": " (str (len xs)) " checks, " (str f) " failed"))
+    (vec (len xs) f)))
+
+;; Repeat ASCII byte b n times into a string (tail-recursive).
+(def- repeat-byte ((b i64) (n i64) (sb !strbuf)) -> str
+  (if (fx<= n 0)
+    (strbuf-to-str sb)
+    (repeat-byte b (fx- n 1) (strbuf-push-byte! sb b))))
+
+;; True iff any OmniboxHit in hs has document id == target.
+(def- hits-have-id? ((hs (list ob/OmniboxHit)) (target i64)) -> bool
+  (cond
+    ((null hs) nil)
+    ((fx= (ob/omniboxdoc-id (ob/omniboxhit-doc (car hs))) target) t)
+    (t (hits-have-id? (cdr hs) target))))
+
+;; Build 54 diverse omnibox documents (bookmarks, history, tabs) for BM25 and cache tests.
+(def- build-54-docs ((i i64) (acc (list ob/OmniboxDoc))) -> (list ob/OmniboxDoc)
+  (if (fx> i 54)
+    (reverse acc)
+    (let* ((rem (fx- i (fx* (fx/ i 3) 3)))
+           (kind (cond ((fx= rem 0) "bookmark") ((fx= rem 1) "history") (t "tab")))
+           (doc
+             (cond
+               ((fx= i 1)
+                (ob/make-omniboxdoc 1 "bookmark" "https://alien-lang.org/docs"
+                                    "Alien Compiler Language Guide" 120))
+               ((fx= i 2)
+                (ob/make-omniboxdoc 2 "history" "https://alien-lang.org/browser"
+                                    "AlienBrowser Architecture" 80))
+               ((fx= i 3)
+                (ob/make-omniboxdoc 3 "tab" "https://docs.example.org/alien-notes"
+                                    "Misc Notes" 10))
+               ((fx= i 4)
+                (ob/make-omniboxdoc 4 "bookmark" "https://rust-lang.org/learn"
+                                    "Rust Systems Programming Guide" 95))
+               ((fx= i 5)
+                (ob/make-omniboxdoc 5 "history" "https://crates.io/rust-async"
+                                    "Rust Async Runtime Comparison" 45))
+               ((fx= i 6)
+                (ob/make-omniboxdoc 6 "bookmark" "https://security.example.org/tls"
+                                    "Security Hardening & TLS Pinning" 110))
+               ((fx= i 7)
+                (ob/make-omniboxdoc 7 "tab" "https://security.example.org/quote"
+                                    "Security \"Quoted\" \\Path\nLine" 30))
+               (t
+                (ob/make-omniboxdoc i kind
+                                    (cat "https://site" (str i) ".example.org/page/" (str i))
+                                    (cat "Catalog Entry Number " (str i) " Topic")
+                                    (fx+ 1 i))))))
+      (build-54-docs (fx+ i 1) (cons doc acc)))))
+
+;; Section (a): browser.omnibox_search tests.
+(def- run-omnibox-suite () -> (vec i64) !io
+  (let* ((docs (build-54-docs 1 nil))
+         (idx0 (res/ok-val (ob/omnibox-index-build docs)))
+         (cnt0 (ob/omniboxindex-doc-count idx0))
+         ;; Prefix search "ali" (3-cp, populates SearchCache).
+         (r-ali (res/ok-val (ob/omnibox-search idx0 "ali" 12)))
+         (h-ali (car r-ali))
+         (idx1 (cdr r-ali))
+         ;; Keystroke extension "alie" -> exact SearchCache hit!
+         (r-alie (res/ok-val (ob/omnibox-search idx1 "alie" 12)))
+         (h-alie (car r-alie))
+         (idx2 (cdr r-alie))
+         ;; Keystroke extension "alien" -> second SearchCache hit!
+         (r-alien (res/ok-val (ob/omnibox-search idx2 "alien" 12)))
+         (h-alien (car r-alien))
+         (idx3 (cdr r-alien))
+         ;; Prefix searches "rust" and "sec".
+         (h-rust (car (res/ok-val (ob/omnibox-search idx0 "rust" 12))))
+         (h-sec (car (res/ok-val (ob/omnibox-search idx0 "sec" 12))))
+         ;; Title match (id=1 "Alien Compiler...") should outrank url-only match (id=3).
+         (top-ali-id (if (null h-ali) -1 (ob/omniboxdoc-id (ob/omniboxhit-doc (car h-ali)))))
+         (top-ali-score (if (null h-ali) 0.0 (ob/omniboxhit-score (car h-ali))))
+         ;; JSON output with escaped quotes, backslashes, and newline in doc 7.
+         (j-sec (car (res/ok-val (ob/omnibox-search-json idx0 "sec" 12))))
+         (j-parsed (json/json-parse j-sec))
+         ;; Delete doc 1 and verify removal from index and search results.
+         (idx-del (ob/omnibox-index-remove idx0 1))
+         (h-after-del (car (res/ok-val (ob/omnibox-search idx-del "alien" 12))))
+         ;; Fail-closed validation checks.
+         (bad-kind (ob/omnibox-index-add idx0 (ob/make-omniboxdoc 99 "invalid" "https://x.org" "x" 1)))
+         (bad-id (ob/omnibox-index-add idx0 (ob/make-omniboxdoc 0 "tab" "https://x.org" "x" 1)))
+         (big-url (repeat-byte 97 2049 (strbuf-new 2050)))
+         (bad-url (ob/omnibox-index-add idx0 (ob/make-omniboxdoc 99 "tab" big-url "x" 1))))
+    (section "browser.omnibox_search"
+             (list
+               (ck "indexed 54 docs" (fx= cnt0 54))
+               (ck "prefix 'ali' returns >= 3 hits" (fx>= (len h-ali) 3))
+               (ck "title match id=1 ranks #1 for 'ali'" (fx= top-ali-id 1))
+               (ck "BM25 score > 0.0 for 'ali'" (f64> top-ali-score 0.0))
+               (ck "first query 'ali' misses cache & populates last-prefix"
+                   (and (not (ob/omniboxindex-cache-hit idx1))
+                        (equal (ob/omniboxindex-last-prefix idx1) "ali")))
+               (ck "keystroke extension 'alie' hits SearchCache"
+                   (and (ob/omniboxindex-cache-hit idx2) (fx>= (len h-alie) 3)))
+               (ck "keystroke extension 'alien' hits SearchCache"
+                   (and (ob/omniboxindex-cache-hit idx3) (fx>= (len h-alien) 2)))
+               (ck "prefix 'rust' matches docs 4 and 5"
+                   (and (hits-have-id? h-rust 4) (hits-have-id? h-rust 5)))
+               (ck "prefix 'sec' matches docs 6 and 7"
+                   (and (hits-have-id? h-sec 6) (hits-have-id? h-sec 7)))
+               (ck "omnibox-search-json escapes quotes/backslash/newline into valid JSON"
+                   (and (s/contains j-sec "\\\"Quoted\\\"")
+                        (s/contains j-sec "\\\\Path\\nLine")
+                        (not (null j-parsed))))
+               (ck "delete removes doc 1 and decrements count to 53"
+                   (and (fx= (ob/omniboxindex-doc-count idx-del) 53)
+                        (not (hits-have-id? h-after-del 1))))
+               (ck "invalid kind rejected fail-closed" (res/err-p bad-kind))
+               (ck "doc id < 1 rejected fail-closed" (res/err-p bad-id))
+               (ck "oversized url (> 2048 B) rejected fail-closed" (res/err-p bad-url))))))
+
+;; Lookup title by url in exported bookmark pairs.
+(def- find-bm-title ((xs (list (pair str str))) (url str)) -> str
+  (cond
+    ((null xs) "")
+    ((equal (car (car xs)) url) (cdr (car xs)))
+    (t (find-bm-title (cdr xs) url))))
+
+;; True iff two exported bookmark pair lists are identical.
+(def- bms-eq? ((a (list (pair str str))) (b (list (pair str str)))) -> bool
+  (cond
+    ((and (null a) (null b)) t)
+    ((or (null a) (null b)) nil)
+    ((and (equal (car (car a)) (car (car b))) (equal (cdr (car a)) (cdr (car b))))
+     (bms-eq? (cdr a) (cdr b)))
+    (t nil)))
+
+;; Section (b): browser.storage_sync tests.
+(def- run-storage-sync-suite () -> (vec i64) !io
+  (let* ((gid 777)
+         ;; Fail-closed checks: unbound, pending, read-only, oversized.
+         (u0 (res/ok-val (bsync/browser-sync-new 10 nil)))
+         (err-unbound (bsync/browser-sync-upsert-bookmark u0 1 "https://a.org" "A" "bar" 1000))
+         (p0 (res/ok-val (bsync/browser-sync-create-group u0 gid)))
+         (err-pending (bsync/browser-sync-upsert-bookmark p0 1 "https://a.org" "A" "bar" 1000))
+         (ro0 (res/ok-val (bsync/browser-sync-new 11 t)))
+         (err-ro (bsync/browser-sync-upsert-bookmark ro0 1 "https://a.org" "A" "bar" 1000))
+         ;; Confirmed 3 peers: A (id=1), B (id=2), C (id=3).
+         (a0 (res/ok-val (bsync/browser-sync-confirm-group
+                           (res/ok-val (bsync/browser-sync-create-group
+                                         (res/ok-val (bsync/browser-sync-new 1 nil)) gid)))))
+         (b0 (res/ok-val (bsync/browser-sync-confirm-group
+                           (res/ok-val (bsync/browser-sync-join-group
+                                         (res/ok-val (bsync/browser-sync-new 2 nil)) gid)))))
+         (c0 (res/ok-val (bsync/browser-sync-confirm-group
+                           (res/ok-val (bsync/browser-sync-join-group
+                                         (res/ok-val (bsync/browser-sync-new 3 nil)) gid)))))
+         ;; Oversized URL and title fail closed.
+         (big-u (repeat-byte 117 2049 (strbuf-new 2050)))
+         (big-t (repeat-byte 116 513 (strbuf-new 514)))
+         (err-big-url (bsync/browser-sync-upsert-bookmark a0 1 big-u "ok" "" 1000))
+         (err-big-title (bsync/browser-sync-upsert-bookmark a0 1 "https://a.org" big-t "" 1000))
+         ;; Peer A writes bookmarks 1, 2, 3 and history 10.
+         (a1 (res/ok-val (bsync/browser-sync-upsert-bookmark a0 1 "https://alien.org" "Alien Old" "dev" 1000)))
+         (a2 (res/ok-val (bsync/browser-sync-upsert-bookmark a1 2 "https://delete-me.org" "Temp" "dev" 1100)))
+         (a3 (res/ok-val (bsync/browser-sync-upsert-bookmark a2 3 "https://docs.alien.org" "Docs" "ref" 1200)))
+         (a4 (res/ok-val (bsync/browser-sync-upsert-history a3 10 "https://alien.org/news" "News" 1200 5 1250)))
+         ;; Peer B concurrently updates bookmark 1 at later pt=2000 (LWW winner!) and adds bookmark 4.
+         (b1 (res/ok-val (bsync/browser-sync-upsert-bookmark b0 1 "https://alien.org" "Alien New LWW" "dev" 2000)))
+         (b2 (res/ok-val (bsync/browser-sync-upsert-bookmark b1 4 "https://mobile.alien.org" "Mobile" "dev" 2100)))
+         ;; 2-peer sync A <-> B.
+         (s-ab (res/ok-val (bsync/browser-sync-step-pair a4 b2 "peer-b" 2500 64)))
+         (a5 (bsync/browsersyncstepresult-requester s-ab))
+         (b3 (bsync/browsersyncstepresult-responder s-ab))
+         ;; Peer A deletes bookmark 2 at pt=3000, then syncs to B and C (3-peer convergence!).
+         (a6 (res/ok-val (bsync/browser-sync-delete-bookmark a5 2 3000)))
+         (c1 (res/ok-val (bsync/browser-sync-upsert-history c0 11 "https://wasm.alien.org" "Wasm" 3100 2 3100)))
+         (s-ab2 (res/ok-val (bsync/browser-sync-step-pair a6 b3 "peer-b" 3200 64)))
+         (a7 (bsync/browsersyncstepresult-requester s-ab2))
+         (b4 (bsync/browsersyncstepresult-responder s-ab2))
+         (s-bc (res/ok-val (bsync/browser-sync-step-pair b4 c1 "peer-c" 3300 64)))
+         (b5 (bsync/browsersyncstepresult-requester s-bc))
+         (c2 (bsync/browsersyncstepresult-responder s-bc))
+         (s-ac (res/ok-val (bsync/browser-sync-step-pair a7 c2 "peer-c" 3400 64)))
+         (a8 (bsync/browsersyncstepresult-requester s-ac))
+         (c3 (bsync/browsersyncstepresult-responder s-ac))
+         (bms-a (bsync/browser-sync-export-bookmarks a8))
+         (bms-b (bsync/browser-sync-export-bookmarks b5))
+         (bms-c (bsync/browser-sync-export-bookmarks c3)))
+    (section "browser.storage_sync"
+             (list
+               (ck "unbound write rejected fail-closed" (res/err-p err-unbound))
+               (ck "pending (unconfirmed) write rejected fail-closed" (res/err-p err-pending))
+               (ck "read-only write rejected fail-closed" (res/err-p err-ro))
+               (ck "oversized url (> 2048 B) rejected fail-closed" (res/err-p err-big-url))
+               (ck "oversized title (> 512 B) rejected fail-closed" (res/err-p err-big-title))
+               (ck "2-peer A<->B exchange converges with changes > 0"
+                   (and (bsync/browsersyncstepresult-converged s-ab)
+                        (fx> (bsync/browsersyncstepresult-changed-count s-ab) 0)))
+               (ck "LWW conflict resolution keeps pt=2000 title on both A and B"
+                   (and (equal (find-bm-title (bsync/browser-sync-export-bookmarks a5) "https://alien.org")
+                               "Alien New LWW")
+                        (equal (find-bm-title (bsync/browser-sync-export-bookmarks b3) "https://alien.org")
+                               "Alien New LWW")))
+               (ck "3-peer sync (A, B, C) converges with delete propagation"
+                   (and (bsync/browsersyncstepresult-converged s-ab2)
+                        (bsync/browsersyncstepresult-converged s-bc)
+                        (bsync/browsersyncstepresult-converged s-ac)
+                        (fx= (len bms-a) 3)
+                        (equal (find-bm-title bms-a "https://delete-me.org") "")))
+               (ck "all 3 peers export identical bookmarks and live row count (3 bms + 2 hist = 5)"
+                   (and (bms-eq? bms-a bms-b)
+                        (bms-eq? bms-b bms-c)
+                        (fx= (bsync/browser-sync-row-count a8) 5)
+                        (fx= (bsync/browser-sync-row-count b5) 5)
+                        (fx= (bsync/browser-sync-row-count c3) 5)))))))
+
+;; Build a minimal WasmFsState with kernel, files, alien-browser, and alien-pic domains.
+(def- make-test-fs () -> wp/WasmFsState
+  (let* ((st0 (wp/os-net-wasm-fs-new))
+         (st1 (wp/os-net-wasm-fs-register-domain st0 1 "kernel" nil))
+         (st2 (wp/os-net-wasm-fs-register-domain st1 3 "files" nil))
+         (st3 (wp/os-net-wasm-fs-register-domain st2 5 "alien-browser" nil)))
+    (wp/os-net-wasm-fs-register-domain st3 6 "alien-pic" nil)))
+
+;; True iff any pair in hs has key equal to target (case-insensitive).
+(def- hdrs-has-lc? ((hs (list (pair str str))) (want-lc str)) -> bool
+  (cond
+    ((null hs) nil)
+    ((equal (bytes-ascii-downcase (car (car hs))) want-lc) t)
+    (t (hdrs-has-lc? (cdr hs) want-lc))))
+
+;; True iff NetOutcome carries NetOk.
+(def- net-ok-p ((out abi/NetOutcome)) -> bool
+  (match (abi/netoutcome-res out) ((abi/NetOk) t) (_ nil)))
+
+;; True iff NetOutcome carries NetErrClean.
+(def- net-clean-err-p ((out abi/NetOutcome)) -> bool
+  (match (abi/netoutcome-res out) ((abi/NetErrClean) t) (_ nil)))
+
+;; True iff NetOutcome carries NetErrReset with ERR_NET_RESET (e.g. TLS pin/SAN/session failure).
+(def- net-reset-err-p ((out abi/NetOutcome)) -> bool
+  (match (abi/netoutcome-res out)
+    ((abi/NetErrReset) (equal (abi/netoutcome-code out) "ERR_NET_RESET"))
+    (_ nil)))
+
+;; Extend canonical demo policy with a TLS-pinned (cap-tls=2, pin-set-id=1) browser grant (slot 4)
+;; inserted in sorted (dom-id, grant-id) order so TLS SPKI pin rejection (MOCK-FAULT-TLS-BAD-PIN)
+;; is exercised end-to-end on os_net_mock.
+(def- make-pinned-demo-policy () -> prof/NetPolicy
+  (let* ((base (prof/os-net-demo-policy-t2h))
+         (gs (prof/netpolicy-grants base))
+         (g-pin (prof/make-netgrantspec 5 2 0 1 16 4 1 2 0 1 1 3 0 443 443 16 0
+                                        4194304 33554432 0 63 0 "" "badpin.alienos.example"))
+         (grants (cons (car gs) (cons g-pin (cdr gs)))))
+    (prof/make-netpolicy (prof/netpolicy-profile base) (prof/netpolicy-backend base)
+                         (prof/netpolicy-global-flags base) (prof/netpolicy-aosp1-digest base)
+                         (prof/netpolicy-ca-bundle-digest base) (prof/netpolicy-domains base)
+                         (prof/netpolicy-interfaces base) (prof/netpolicy-resolvers base)
+                         (prof/netpolicy-pinsets base) (prof/netpolicy-hostmap base) grants)))
+
+;; Section (c): AlienNet anet-5 header stripping, nav-req gate & os_net_mock E2E tests.
+(def- run-anet5-mock-suite () -> (vec i64) !io
+  (let* (;; 1. Section 6.4 broker-owned header stripping.
+         (dirty-hdrs
+           (list (cons "Accept" "text/html")
+                 (cons "Host" "evil.attacker")
+                 (cons "Proxy-Authorization" "Basic secret")
+                 (cons "Proxy-Connection" "keep-alive")
+                 (cons "Transfer-Encoding" "chunked")
+                 (cons "Idempotency-Key" "forged-key")
+                 (cons "Accept-Encoding" "gzip")
+                 (cons "Content-Length" "9999")
+                 (cons "Connection" "close")
+                 (cons "X-App-Trace" "trace-123")))
+         (clean-hdrs (osb/os-browser-anet5-strip-headers dirty-hdrs))
+         ;; 2. Section 8.2 navigation request validation (methods + redirect_limit=0 + non-private).
+         (nav-get-ok (osb/os-browser-anet5-nav-req-ok? "https://example.com/page" "GET" 0 nil))
+         (nav-head-ok (osb/os-browser-anet5-nav-req-ok? "https://example.com/page" "HEAD" 0 nil))
+         (nav-post-ok (osb/os-browser-anet5-nav-req-ok? "https://example.com/submit" "POST" 0 nil))
+         (nav-bad-redir (osb/os-browser-anet5-nav-req-ok? "https://example.com/" "GET" 1 nil))
+         (nav-bad-meth (osb/os-browser-anet5-nav-req-ok? "https://example.com/" "DELETE" 0 nil))
+         (nav-imds-deny (osb/os-browser-anet5-nav-req-ok? "http://169.254.169.254/latest/meta-data" "GET" 0 nil))
+         (nav-lan-deny (osb/os-browser-anet5-nav-req-ok? "https://10.0.0.5/admin" "GET" 0 nil))
+         (nav-lo-deny (osb/os-browser-anet5-nav-req-ok? "http://127.0.0.1:8080/" "GET" 0 nil))
+         (nav-lo-allow (osb/os-browser-anet5-nav-req-ok? "http://127.0.0.1:8080/" "GET" 0 t))
+         ;; 3. Deterministic os_net_mock E2E (HTTP 200, TLS bad-pin rejection, DNS private-zone rejection).
+         (pol (make-pinned-demo-policy))
+         (ca-dig (prof/netpolicy-ca-bundle-digest pol))
+         (ms-boot (res/ok-val (nm/os-net-mock-boot 1 1000 pol (make-test-fs) nil nil (cs/net-boot-prereqs-ok))))
+         (ms0 (nm/os-net-mock-seed-demo-t2h ms-boot ca-dig "PHOTO" "0123456789abcdef0123456789abcdef"))
+         ;; Add a virtual host with MOCK-FAULT-TLS-BAD-PIN for TLS bad-pin rejection check on pinned slot 4.
+         (tls-bp (nm/make-mocktlsidentity 13 ca-dig (list "badpin.alienos.example") "" t "http/1.1" nil t))
+         (vh-bp (nm/make-mockvhost "badpin.alienos.example" 443 tls-bp
+                                   (put (map) "GET /"
+                                        (nm/make-mockhttproute 200 nil "never" (nm/MOCK-FAULT-TLS-BAD-PIN)))))
+         (ms1 (nm/os-net-mock-add-dns (nm/os-net-mock-add-vhost ms0 vh-bp)
+                                      "badpin.alienos.example"
+                                      (nm/make-mockdnsfixture (list "93.184.216.34") 60 nil nil)))
+         (browser (cs/make-netcaller 1 5 1))
+         ;; 3a. Live deterministic HTTP 200 over os_net_mock (with stripped headers & redirect_limit=0).
+         (r200 (nm/os-net-mock-request ms1 browser 3 "https://example.com/" "GET" clean-hdrs "" 0))
+         (ms2 (nm/mockstepresult-state r200))
+         (out200 (nm/mockstepresult-outcome r200))
+         (head200 (nm/mockstepresult-head r200))
+         (rx200 (nm/os-net-mock-recv ms2 browser (abi/netoutcome-handle out200)
+                                     (abi/netoutcome-handle-gen out200) 4096))
+         (body200 (nm/mockstepresult-bytes rx200))
+         ;; 3b. TLS bad-pin rejection on badpin.alienos.example via pinned slot 4.
+         (r-badpin (nm/os-net-mock-request ms1 browser 4 "https://badpin.alienos.example/" "GET" clean-hdrs "" 0))
+         ;; 3c. DNS private-zone rejections (IMDS, LAN, mixed public+LAN).
+         (r-imds (nm/os-net-mock-request ms1 browser 3 "https://imds.alienos.example/" "GET" clean-hdrs "" 0))
+         (r-lan (nm/os-net-mock-request ms1 browser 3 "https://lan.alienos.example/" "GET" clean-hdrs "" 0))
+         (r-mix (nm/os-net-mock-request ms1 browser 3 "https://mixed.alienos.example/" "GET" clean-hdrs "" 0)))
+    (section "AlienNet anet-5 & os_net_mock E2E"
+             (list
+               (ck "broker-owned headers stripped (only Accept & X-App-Trace remain)"
+                   (and (fx= (len clean-hdrs) 2)
+                        (hdrs-has-lc? clean-hdrs "accept")
+                        (hdrs-has-lc? clean-hdrs "x-app-trace")
+                        (not (hdrs-has-lc? clean-hdrs "host"))
+                        (not (hdrs-has-lc? clean-hdrs "proxy-authorization"))
+                        (not (hdrs-has-lc? clean-hdrs "transfer-encoding"))
+                        (not (hdrs-has-lc? clean-hdrs "idempotency-key"))
+                        (not (hdrs-has-lc? clean-hdrs "accept-encoding"))))
+               (ck "nav-req allows GET/HEAD/POST with redirect_limit=0 to public HTTPS"
+                   (and nav-get-ok nav-head-ok nav-post-ok))
+               (ck "nav-req rejects redirect_limit != 0 and unsupported methods"
+                   (and (not nav-bad-redir) (not nav-bad-meth)))
+               (ck "nav-req rejects IMDS/LAN/loopback unless allow-loopback=t"
+                   (and (not nav-imds-deny) (not nav-lan-deny) (not nav-lo-deny) nav-lo-allow))
+               (ck "os_net_mock GET https://example.com/ returns HTTP 200 + 'hello-alien'"
+                   (and (net-ok-p out200)
+                        (not (null head200))
+                        (fx= (abi/netresponsehead-status head200) 200)
+                        (equal body200 "hello-alien")))
+               (ck "os_net_mock rejects TLS bad-pin host with ERR_NET_RESET"
+                   (net-reset-err-p (nm/mockstepresult-outcome r-badpin)))
+               (ck "os_net_mock rejects DNS IMDS (169.254.169.254) cleanly"
+                   (net-clean-err-p (nm/mockstepresult-outcome r-imds)))
+               (ck "os_net_mock rejects DNS LAN (10.0.0.5) cleanly"
+                   (net-clean-err-p (nm/mockstepresult-outcome r-lan)))
+               (ck "os_net_mock rejects DNS mixed public+LAN cleanly"
+                   (net-clean-err-p (nm/mockstepresult-outcome r-mix)))))))
+
+;; Build `n` minimal deleted SyncRowGran tombstones for ADMC v1 4096/4097 row-cap boundary tests.
+(def- make-tombstone-rows ((i i64) (n i64) (acc (list dbsync/SyncRow))) -> (list dbsync/SyncRow)
+  (if (fx> i n)
+    (reverse acc)
+    (make-tombstone-rows (fx+ i 1) n
+      (cons (dbsync/SyncRowGran (rg/make-rowgranrow i (rg/make-regver 65536 1) (rg/RowRegDeleted))) acc))))
+
+;; Build a list of `n` consecutive primary keys starting at `pk`.
+(def- make-pks ((pk i64) (n i64) (acc (list i64))) -> (list i64)
+  (if (fx<= n 0) (reverse acc) (make-pks (fx+ pk 1) (fx- n 1) (cons pk acc))))
+
+;; Build ReqRowsFor items of up to 64 PKs each totaling `rem` fingerprint/key entries.
+(def- make-pk-items ((rem i64) (pk i64) (acc (list dbsync/SyncReqItem))) -> (list dbsync/SyncReqItem)
+  (if (fx<= rem 0)
+    (reverse acc)
+    (let ((chunk (if (fx> rem 64) 64 rem)))
+      (make-pk-items (fx- rem chunk) (fx+ pk chunk)
+                     (cons (dbsync/ReqRowsFor 1 (make-pks pk chunk nil)) acc)))))
+
+;; Populate `n` bookmarks with ~1900-byte URLs so a full sync exceeds the 256 KiB per-exchange ceiling.
+(def- seed-large-bms ((bsr bsync/BrowserSyncReplica) (i i64) (n i64) (pad str)) -> bsync/BrowserSyncReplica
+  (if (fx> i n)
+    bsr
+    (let ((url (cat "https://bulk.alien.dev/p/" (str i) "/" pad)))
+      (seed-large-bms (res/ok-val (bsync/browser-sync-upsert-bookmark bsr i url (cat "BM " (str i)) "bulk" (fx+ 1000 i)))
+                      (fx+ i 1) n pad))))
+
+;; Section (d): V13 ADMC v1 binary wire codec, 4096/4097 cap boundaries, and multi-step pause tests.
+(def- run-admc-wire-suite () -> (vec i64) !io
+  (let* ((gid 909)
+         (u0 (res/ok-val (bsync/browser-sync-new 50 nil)))
+         (p0 (res/ok-val (bsync/browser-sync-create-group u0 gid)))
+         (a0 (res/ok-val (bsync/browser-sync-confirm-group
+                           (res/ok-val (bsync/browser-sync-create-group
+                                         (res/ok-val (bsync/browser-sync-new 101 nil)) gid)))))
+         (b0 (res/ok-val (bsync/browser-sync-confirm-group
+                           (res/ok-val (bsync/browser-sync-join-group
+                                         (res/ok-val (bsync/browser-sync-new 102 nil)) gid)))))
+         ;; Build a real SyncReq and SyncResp from db_mobile.sync for direct ADMC v1 wire round-trip.
+         (fp (dbsync/syncreplica-schema-fp (bsync/browsersyncreplica-rep a0)))
+         (hdr (dbsync/make-syncmsghdr 1 gid fp 7 1))
+         (req0 (dbsync/make-syncreq hdr (list (dbsync/ReqRoots))))
+         (req-enc (bsync/browser-sync-encode-req-admc req0))
+         (req-raw (res/ok-val req-enc))
+         (req-dec (bsync/browser-sync-decode-req-admc req-raw))
+         (resp0 (dbsync/make-syncresp hdr (dbsync/RespOk) nil))
+         (resp-enc (bsync/browser-sync-encode-resp-admc resp0))
+         (resp-raw (res/ok-val resp-enc))
+         (resp-dec (bsync/browser-sync-decode-resp-admc resp-raw))
+         ;; Hostile frames: bad magic, truncated (< 64 B), oversized (> 256 KiB), bad CRC.
+         (bad-magic (cat "XXXX" (sub req-raw 4 (len req-raw))))
+         (trunc-raw (sub req-raw 0 32))
+         (over-raw (cat "ADMC" (repeat-byte 65 262141 (strbuf-new 262142))))
+         (bad-crc (cat (sub req-raw 0 (fx- (len req-raw) 1))
+                       (if (fx= (byte req-raw (fx- (len req-raw) 1)) 0) "A" "\0")))
+         (bad-resp-crc (cat (sub resp-raw 0 (fx- (len resp-raw) 1))
+                            (if (fx= (byte resp-raw (fx- (len resp-raw) 1)) 0) "A" "\0")))
+         ;; Explicit 4096 vs 4097 row & fingerprint boundary tests (both encode and decode).
+         (rows-4096 (make-tombstone-rows 1 4096 nil))
+         (rows-4097 (cons (dbsync/SyncRowGran (rg/make-rowgranrow 4097 (rg/make-regver 65536 1) (rg/RowRegDeleted))) rows-4096))
+         (pref0 (ft/make-prefix 0 (rg/make-mixedkey 0 0)))
+         (req-r4096 (dbsync/make-syncreq hdr (list (dbsync/ReqPush 2 rows-4096))))
+         (req-r4097 (dbsync/make-syncreq hdr (list (dbsync/ReqPush 2 rows-4097))))
+         (resp-r4096 (dbsync/make-syncresp hdr (dbsync/RespOk) (list (dbsync/AnsRows 2 pref0 rows-4096 nil))))
+         (resp-r4097 (dbsync/make-syncresp hdr (dbsync/RespOk) (list (dbsync/AnsRows 2 pref0 rows-4097 nil))))
+         (enc-req-4096 (bsync/browser-sync-encode-req-admc req-r4096))
+         (dec-req-4096 (if (res/ok-p enc-req-4096) (bsync/browser-sync-decode-req-admc (res/ok-val enc-req-4096)) (res/Err "enc")))
+         (enc-resp-4096 (bsync/browser-sync-encode-resp-admc resp-r4096))
+         (dec-resp-4096 (if (res/ok-p enc-resp-4096) (bsync/browser-sync-decode-resp-admc (res/ok-val enc-resp-4096)) (res/Err "enc")))
+         ;; Raw valid ADMC v1 wire frames with 4097 rows encoded via db_mobile.sync_codec must be rejected on decode.
+         (raw-req-4097 (res/ok-val (sc/admc-encode-req req-r4097)))
+         (raw-resp-4097 (res/ok-val (sc/admc-encode-resp resp-r4097)))
+         (req-fp-4096 (dbsync/make-syncreq hdr (make-pk-items 4096 1 nil)))
+         (req-fp-4097 (dbsync/make-syncreq hdr (make-pk-items 4097 1 nil)))
+         (enc-fp-4096 (bsync/browser-sync-encode-req-admc req-fp-4096))
+         (dec-fp-4096 (if (res/ok-p enc-fp-4096) (bsync/browser-sync-decode-req-admc (res/ok-val enc-fp-4096)) (res/Err "enc")))
+         ;; Populate two replicas with bookmarks + history + LWW conflict, then sync over ADMC v1 wire.
+         (a1 (res/ok-val (bsync/browser-sync-upsert-bookmark a0 1 "https://admc.alien.dev" "Old Title" "sync" 1000)))
+         (a2 (res/ok-val (bsync/browser-sync-upsert-bookmark a1 2 "https://drop.alien.dev" "DropMe" "sync" 1100)))
+         (a3 (res/ok-val (bsync/browser-sync-upsert-history a2 20 "https://admc.alien.dev/h1" "Hist1" 1200 3 1200)))
+         (b1 (res/ok-val (bsync/browser-sync-upsert-bookmark b0 1 "https://admc.alien.dev" "LWW ADMC Winner" "sync" 2000)))
+         (b2 (res/ok-val (bsync/browser-sync-upsert-bookmark b1 3 "https://wire.alien.dev" "Wire" "sync" 2100)))
+         (s1 (res/ok-val (bsync/browser-sync-step-pair-admc a3 b2 2500 64)))
+         (a4 (bsync/browsersyncstepresult-requester s1))
+         (b3 (bsync/browsersyncstepresult-responder s1))
+         ;; Delete propagation over ADMC v1 binary wire.
+         (a5 (res/ok-val (bsync/browser-sync-delete-bookmark a4 2 3000)))
+         (s2 (res/ok-val (bsync/browser-sync-step-pair-admc a5 b3 3200 64)))
+         (a6 (bsync/browsersyncstepresult-requester s2))
+         (b4 (bsync/browsersyncstepresult-responder s2))
+         (bms-a6 (bsync/browser-sync-export-bookmarks a6))
+         (bms-b4 (bsync/browser-sync-export-bookmarks b4))
+         ;; Multi-step pause on 256 KiB per-exchange ceiling: 160 x ~1900 B bookmarks (> 300 KiB total).
+         (pad1850 (repeat-byte 120 1850 (strbuf-new 1850)))
+         (pa0 (seed-large-bms (res/ok-val (bsync/browser-sync-confirm-group
+                                            (res/ok-val (bsync/browser-sync-create-group
+                                                          (res/ok-val (bsync/browser-sync-new 111 nil)) 910))))
+                              1 160 pad1850))
+         (pb0 (res/ok-val (bsync/browser-sync-confirm-group
+                            (res/ok-val (bsync/browser-sync-join-group
+                                          (res/ok-val (bsync/browser-sync-new 112 nil)) 910)))))
+         (ps1-res (bsync/browser-sync-step-pair-admc pa0 pb0 4000 64))
+         (ps1 (res/ok-val ps1-res))
+         (pb1-rows (bsync/browser-sync-row-count (bsync/browsersyncstepresult-responder ps1)))
+         (ps2-res (bsync/browser-sync-step-pair-admc (bsync/browsersyncstepresult-requester ps1)
+                                                    (bsync/browsersyncstepresult-responder ps1) 4100 64))
+         (ps2 (res/ok-val ps2-res))
+         ;; Reverse-direction 160-bookmark pull: empty requester pulling from populated responder over ADMC v1.
+         (ra0 (seed-large-bms (res/ok-val (bsync/browser-sync-confirm-group
+                                            (res/ok-val (bsync/browser-sync-create-group
+                                                          (res/ok-val (bsync/browser-sync-new 113 nil)) 911))))
+                              1 160 pad1850))
+         (rb0 (res/ok-val (bsync/browser-sync-confirm-group
+                            (res/ok-val (bsync/browser-sync-join-group
+                                          (res/ok-val (bsync/browser-sync-new 114 nil)) 911)))))
+         (rs1-res (bsync/browser-sync-step-pair-admc rb0 ra0 4200 64))
+         (rs1 (res/ok-val rs1-res))
+         (rb1-rows (bsync/browser-sync-row-count (bsync/browsersyncstepresult-requester rs1)))
+         (rs2-res (bsync/browser-sync-step-pair-admc (bsync/browsersyncstepresult-requester rs1)
+                                                    (bsync/browsersyncstepresult-responder rs1) 4300 64))
+         (rs2 (res/ok-val rs2-res))
+         ;; Exact ReqRoots & AnsRowsFor present/absent wire-count accounting checks.
+         (cnt-roots (bsync/sync-req-counts req0))
+         (row-sample (dbsync/SyncRowGran (rg/make-rowgranrow 1 (rg/make-regver 65536 1) (rg/RowRegDeleted))))
+         (resp-rf (dbsync/make-syncresp hdr (dbsync/RespOk)
+                    (list (dbsync/AnsRowsFor 2
+                            (list (dbsync/SyncGotRow row-sample)
+                                  (dbsync/SyncGotAbsent 2)
+                                  (dbsync/SyncGotAbsent 3))
+                            nil))))
+         (cnt-rf (bsync/sync-resp-counts resp-rf))
+         ;; Unconfirmed replica and negative pt rejected fail-closed.
+         (err-unconf (bsync/browser-sync-step-pair-admc p0 b0 2500 32))
+         (err-neg-pt (bsync/browser-sync-step-pair-admc a0 b0 -1 32)))
+    (section "browser.storage_sync ADMC v1 wire"
+             (list
+               (ck "BROWSER-SYNC-ADMC-MAX-BYTES equals 262144 (256 KiB)"
+                   (fx= (bsync/BROWSER-SYNC-ADMC-MAX-BYTES) 262144))
+               (ck "ADMC v1 SyncReq encode produces >= 64 B frame with ADMC magic"
+                   (and (res/ok-p req-enc) (fx>= (len req-raw) 64) (fx<= (len req-raw) 262144)
+                        (equal (sub req-raw 0 4) "ADMC")))
+               (ck "ADMC v1 SyncReq decode round-trips header fields"
+                   (and (res/ok-p req-dec)
+                        (fx= (dbsync/syncmsghdr-group-id (dbsync/syncreq-hdr (res/ok-val req-dec))) gid)
+                        (fx= (dbsync/syncmsghdr-pass-id (dbsync/syncreq-hdr (res/ok-val req-dec))) 7)))
+               (ck "ADMC v1 SyncResp encode/decode round-trip preserves header and RespOk"
+                   (and (res/ok-p resp-enc) (fx>= (len resp-raw) 64) (equal (sub resp-raw 0 4) "ADMC")
+                        (res/ok-p resp-dec)
+                        (fx= (dbsync/syncmsghdr-group-id (dbsync/syncresp-hdr (res/ok-val resp-dec))) gid)))
+               (ck "corrupt ADMC magic rejected fail-closed on both req and resp decoders"
+                   (and (res/err-p (bsync/browser-sync-decode-req-admc bad-magic))
+                        (res/err-p (bsync/browser-sync-decode-resp-admc bad-magic))))
+               (ck "truncated ADMC frame (< 64 B) rejected fail-closed on both decoders"
+                   (and (res/err-p (bsync/browser-sync-decode-req-admc trunc-raw))
+                        (res/err-p (bsync/browser-sync-decode-resp-admc trunc-raw))))
+               (ck "oversized ADMC frame (> 256 KiB) rejected fail-closed on both decoders"
+                   (and (res/err-p (bsync/browser-sync-decode-req-admc over-raw))
+                        (res/err-p (bsync/browser-sync-decode-resp-admc over-raw))))
+               (ck "corrupted CRC32C rejected fail-closed on both req and resp decoders"
+                   (and (res/err-p (bsync/browser-sync-decode-req-admc bad-crc))
+                        (res/err-p (bsync/browser-sync-decode-resp-admc bad-resp-crc))))
+               (ck "exact 4096-row req and resp pass ADMC encode and decode"
+                   (and (res/ok-p enc-req-4096) (res/ok-p dec-req-4096)
+                        (res/ok-p enc-resp-4096) (res/ok-p dec-resp-4096)
+                        (fx= (car (bsync/sync-req-counts (res/ok-val dec-req-4096))) 4096)
+                        (fx= (car (bsync/sync-resp-counts (res/ok-val dec-resp-4096))) 4096)))
+               (ck "4097-row req and resp rejected by both ADMC encode and decode"
+                   (and (res/err-p (bsync/browser-sync-encode-req-admc req-r4097))
+                        (res/err-p (bsync/browser-sync-decode-req-admc raw-req-4097))
+                        (res/err-p (bsync/browser-sync-encode-resp-admc resp-r4097))
+                        (res/err-p (bsync/browser-sync-decode-resp-admc raw-resp-4097))))
+               (ck "4096-fp req passes ADMC encode/decode while 4097-fp req is rejected"
+                   (and (res/ok-p enc-fp-4096) (res/ok-p dec-fp-4096)
+                        (fx= (cdr (bsync/sync-req-counts (res/ok-val dec-fp-4096))) 4096)
+                        (res/err-p (bsync/browser-sync-encode-req-admc req-fp-4097))))
+               (ck "256 KiB per-exchange budget pauses cleanly preserving progress and resumes to convergence"
+                   (and (res/ok-p ps1-res)
+                        (not (bsync/browsersyncstepresult-converged ps1))
+                        (fx> pb1-rows 0) (fx< pb1-rows 160)
+                        (res/ok-p ps2-res)
+                        (bsync/browsersyncstepresult-converged ps2)
+                        (fx= (bsync/browser-sync-row-count (bsync/browsersyncstepresult-responder ps2)) 160)))
+               (ck "reverse 160-bookmark pull (empty requester <- populated responder) pauses and converges over ADMC v1"
+                   (and (res/ok-p rs1-res)
+                        (not (bsync/browsersyncstepresult-converged rs1))
+                        (fx> rb1-rows 0) (fx< rb1-rows 160)
+                        (res/ok-p rs2-res)
+                        (bsync/browsersyncstepresult-converged rs2)
+                        (fx= (bsync/browser-sync-row-count (bsync/browsersyncstepresult-requester rs2)) 160)))
+               (ck "ReqRoots charges 1 fp and AnsRowsFor counts SyncGotRow as rows and SyncGotAbsent as fps"
+                   (and (fx= (car cnt-roots) 0) (fx= (cdr cnt-roots) 1)
+                        (fx= (car cnt-rf) 1) (fx= (cdr cnt-rf) 2)))
+               (ck "browser-sync-step-pair-admc converges 2 replicas with LWW winner"
+                   (and (bsync/browsersyncstepresult-converged s1)
+                        (fx> (bsync/browsersyncstepresult-changed-count s1) 0)
+                        (equal (find-bm-title (bsync/browser-sync-export-bookmarks a4) "https://admc.alien.dev")
+                               "LWW ADMC Winner")
+                        (equal (find-bm-title (bsync/browser-sync-export-bookmarks b3) "https://admc.alien.dev")
+                               "LWW ADMC Winner")))
+               (ck "browser-sync-step-pair-admc propagates deletes to identical bookmark sets & row counts"
+                   (and (bsync/browsersyncstepresult-converged s2)
+                        (bms-eq? bms-a6 bms-b4)
+                        (fx= (len bms-a6) 2)
+                        (equal (find-bm-title bms-a6 "https://drop.alien.dev") "")
+                        (fx= (bsync/browser-sync-row-count a6) 3)
+                        (fx= (bsync/browser-sync-row-count b4) 3)))
+               (ck "unconfirmed replica rejected fail-closed by browser-sync-step-pair-admc"
+                   (res/err-p err-unconf))
+               (ck "negative pt rejected fail-closed by browser-sync-step-pair-admc"
+                   (res/err-p err-neg-pt))))))
+
+;; Count non-free frames remaining in kernel state `kst`.
+(def- count-live-frames ((kst (map str any))) -> i64
+  (map-fold (lambda ((acc i64) (_fid any) (fr any)) -> i64
+              (if (and (mapp fr) (not (equal (get-or fr "state" "free") "free")))
+                (fx+ acc 1)
+                acc))
+            0 (get kst "frames")))
+
+;; Allocate `n` frames for privileged domain `dom` to saturate its per-domain custody quota.
+(def- fill-dom-frames ((bs osb/BrowserOsState) (dom str) (n i64)) -> osb/BrowserOsState
+  (if (fx<= n 0)
+    bs
+    (let ((r (res/ok-val (osb/os-browser-alloc-frame bs dom "fill" "x"))))
+      (fill-dom-frames (car r) dom (fx- n 1)))))
+
+;; Section (e): V13 anet-5 CSP connect-src + Wave 7 os-browser-recycle-slot invariants.
+(def- run-csp-recycle-suite () -> (vec i64) !io
+  (let* (;; 1. CSP connect-src tests.
+         (csp-empty (osb/os-browser-anet5-csp-connect-src nil nil))
+         (csp-empty-m (osb/os-browser-anet5-csp-connect-src nil t))
+         (csp-valid (osb/os-browser-anet5-csp-connect-src
+                      (list "https://example.com" "https://api.example.com:8443" "https://example.com") nil))
+         (csp-no-http (osb/os-browser-anet5-csp-connect-src
+                        (list "http://127.0.0.1:8080" "http://localhost:3000" "http://example.com") nil))
+         (csp-mock (osb/os-browser-anet5-csp-connect-src
+                     (list "https://example.com" "http://127.0.0.1:8080" "http://localhost:3000" "http://example.com") t))
+         (csp-hostile (osb/os-browser-anet5-csp-connect-src
+                        (list "https://example.com; script-src 'unsafe-inline'"
+                              "https://example.com bad"
+                              "https://example.com\r\nX: 1"
+                              "https://*"
+                              "https://169.254.169.254"
+                              "https://10.0.0.1"
+                              "javascript:alert(1)") nil))
+         ;; 2. os-browser-recycle-slot fast path (empty queues) + slow path (queued IPC frame drain).
+         (bs0 (res/ok-val (osb/browser-os-boot 1 "v13-seed")))
+         (g0 (osy/principal-gen (osr/ref-principal-of (osb/browserosstate-kst bs0) "tab-0")))
+         (bs1 (res/ok-val (osb/os-browser-recycle-slot bs0 "tab-0")))
+         (g1 (osy/principal-gen (osr/ref-principal-of (osb/browserosstate-kst bs1) "tab-0")))
+         (bs2 (res/ok-val (osb/os-browser-recycle-slot bs1 "tab-0")))
+         (g2 (osy/principal-gen (osr/ref-principal-of (osb/browserosstate-kst bs2) "tab-0")))
+         ;; Allocate and send frames from tab-0 on BOTH ch-tab-0-svc (to chrome) and ch-tab-0-comp (to compositor).
+         (al-svc (res/ok-val (osb/os-browser-alloc-frame bs2 "tab-0" "v13-svc" "payload-svc")))
+         (bs3 (res/ok-val (osb/os-browser-send-frame (car al-svc) "tab-0" "ch-tab-0-svc" (cdr al-svc) "chrome")))
+         (al-comp (res/ok-val (osb/os-browser-alloc-frame bs3 "tab-0" "v13-comp" "payload-comp")))
+         (bs4 (res/ok-val (osb/os-browser-send-frame (car al-comp) "tab-0" "ch-tab-0-comp" (cdr al-comp) "compositor")))
+         (q-svc-before (get-or (get (osb/browserosstate-kst bs4) "queues") "ch-tab-0-svc" (vec)))
+         (q-comp-before (get-or (get (osb/browserosstate-kst bs4) "queues") "ch-tab-0-comp" (vec)))
+         (live-before (count-live-frames (osb/browserosstate-kst bs4)))
+         (bs5 (res/ok-val (osb/os-browser-recycle-slot bs4 "tab-0")))
+         (g3 (osy/principal-gen (osr/ref-principal-of (osb/browserosstate-kst bs5) "tab-0")))
+         (q-svc-after (get-or (get (osb/browserosstate-kst bs5) "queues") "ch-tab-0-svc" (vec)))
+         (q-comp-after (get-or (get (osb/browserosstate-kst bs5) "queues") "ch-tab-0-comp" (vec)))
+         (live-after (count-live-frames (osb/browserosstate-kst bs5)))
+         (inf-after (get-or (osb/browserosstate-inflight bs5) "tab-0" -1))
+         ;; 3. Blocked-receive fail-closed test: saturate compositor's 128-frame custody quota so ipc_recv fails with ERR_LIMIT.
+         (bs-blk0 (fill-dom-frames bs5 "compositor" 128))
+         (al-blk (res/ok-val (osb/os-browser-alloc-frame bs-blk0 "tab-0" "v13-blk" "stuck")))
+         (bs-blk1 (res/ok-val (osb/os-browser-send-frame (car al-blk) "tab-0" "ch-tab-0-comp" (cdr al-blk) "compositor")))
+         (res-blk (osb/os-browser-recycle-slot bs-blk1 "tab-0"))
+         ;; Unknown / privileged slots rejected fail-closed.
+         (err-chrome (osb/os-browser-recycle-slot bs5 "chrome"))
+         (err-oob (osb/os-browser-recycle-slot bs5 "tab-9"))
+         (err-emb (osb/os-browser-recycle-slot bs5 "embed-4")))
+    (section "anet-5 CSP connect-src & recycle-slot"
+             (list
+               (ck "empty grants produce \"connect-src 'none'\" in prod and mock modes"
+                   (and (equal csp-empty "connect-src 'none'")
+                        (equal csp-empty-m "connect-src 'none'")))
+               (ck "valid https:// origins emit deduplicated connect-src preserving custom ports"
+                   (equal csp-valid "connect-src https://example.com https://api.example.com:8443"))
+               (ck "production mode (mock=nil) rejects all http:// origins including loopback"
+                   (equal csp-no-http "connect-src 'none'"))
+               (ck "mock mode allows http://127.0.0.1 and http://localhost while rejecting http://example.com"
+                   (equal csp-mock "connect-src https://example.com http://127.0.0.1:8080 http://localhost:3000"))
+               (ck "hostile CSP grants (semicolon/whitespace/CTL/wildcard/IMDS/LAN/js) all rejected"
+                   (equal csp-hostile "connect-src 'none'"))
+               (ck "empty-queue fast-path recycle bumps tab-0 generation monotonically (g0 < g1 < g2)"
+                   (and (fx< g0 g1) (fx< g1 g2)))
+               (ck "queued-frame recycle sees len==1 on BOTH ch-tab-0-svc & ch-tab-0-comp before, then drains to 0 and releases custody"
+                   (and (fx= (len q-svc-before) 1) (fx= (len q-comp-before) 1) (fx= live-before 2)
+                        (fx= (len q-svc-after) 0) (fx= (len q-comp-after) 0)
+                        (fx= live-after 0) (fx= inf-after 0) (fx< g2 g3)))
+               (ck "blocked recipient custody quota causes recycle-slot to fail closed with ERR_DRAIN_INCOMPLETE"
+                   (match res-blk
+                     ((res/Err e) (s/contains e "ERR_DRAIN_INCOMPLETE"))
+                     (_ nil)))
+               (ck "recycle-slot rejects privileged or out-of-range slots fail-closed"
+                   (and (res/err-p err-chrome) (res/err-p err-oob) (res/err-p err-emb)))
+               (ck "20-domain manifest remains intact after repeated recycles"
+                   (fx= (len (get (osb/browserosstate-kst bs5) "doms")) 20))))))
+
+;; Script entrypoint executing all five V13 Lane 1 test suites.
+(def xa-cli-main () -> i64 !io
+  (let* ((s1 (run-omnibox-suite))
+         (s2 (run-storage-sync-suite))
+         (s3 (run-anet5-mock-suite))
+         (s4 (run-admc-wire-suite))
+         (s5 (run-csp-recycle-suite))
+         (tot (fx+ (at s1 0) (fx+ (at s2 0) (fx+ (at s3 0) (fx+ (at s4 0) (at s5 0))))))
+         (fails (fx+ (at s1 1) (fx+ (at s2 1) (fx+ (at s3 1) (fx+ (at s4 1) (at s5 1)))))))
+    (print (cat "V13 Lane 1 total: " (str tot) " checks, " (str fails) " failed"))
+    (if (fx= fails 0) 0 1)))

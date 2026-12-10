@@ -1,0 +1,291 @@
+;;; lib/ml/kimi_k2_1t_tp8.aln -- Kimi-K2 serving: 1.03T-parameter DeepSeek-V3-architecture MoE from blockwise FP8
+;;; checkpoints on W CUDA ranks (Wave 6)
+;;;
+;;; Kimi-K2 (DeepseekV3ForCausalLM, model_type kimi_k2) is DeepSeek-V3's MLA + sigmoid-routed MoE with 64 heads,
+;;; 384 routed experts (top-8, n_group = 1, routed_scaling_factor 2.827), first_k_dense_replace = 1, a 163840-token
+;;; vocabulary, YaRN (factor 64, beta_fast = beta_slow = 1, theta 50000) and every projection stored as blockwise
+;;; FP8-E4M3 (weight_block_size [128, 128], F32 weight_scale_inv). This module turns such a checkpoint into the
+;;; deepseek_r1_tp8 engine's model (ds/DsModel), so prefill, the CUDA-Graph decode with captured all-reduces, the
+;;; vocab-parallel argmax and the paged latent cache are the same code as DeepSeek-R1:
+;;;   attention / shared expert / dense FFN   KIMI_LOAD_WINDOW streams each rank's FP8 window and its covering
+;;;                                           weight_scale_inv blocks to the GPU and dequantizes them there into the
+;;;                                           BF16 layout deepseek_r1_tp8 uses (fused q_a | kv_a rows, q_b head rows,
+;;;                                           per-head W_UK / W_UV halves of kv_b, o_proj columns, SwiGLU slices)
+;;;   routed experts                          KIMI_LOAD_MOE_FP8_W4 quantizes FP8 straight to W4T (group 128, f32
+;;;                                           scales; a W4 group lies inside one FP8 block, so each group reads one
+;;;                                           scale) for the rank's expert slice: at TP = 8 every rank holds all 384
+;;;                                           experts with a 256-wide intermediate slice (2048 / 8), no localization
+;;;   router / norms / LM head                BF16 (F32 e_score_correction_bias) as in the checkpoint
+;;;   embedding                               vocab parallel on several ranks (rows [v0, v0 + vl), KIMI_EMBED_VP + one
+;;;                                           exact sum all-reduce): 0.29 GB instead of a 2.35 GB replicated table
+;;; With more than 256 (local) experts the engine switches to the KIMI_ router and expert verbs (E <= 512).
+;;; Per rank at TP = 8: 60 x 384 x (W4T [512, 7168] + [7168, 256]) = 62.75 GiB of routed experts plus 4.5 GiB of BF16
+;;; (replicated q_a / kv_a, routers and norms; sliced attention, shared expert, dense FFN, embedding and LM head).
+
+(module ml.kimi_k2_1t_tp8
+  (import str :as s)
+  (import sh :as sh)
+  (import sjson :as sj)
+  (import ml.runtime :as rt)
+  (import ml.safetensors :as st)
+  (import ml.cuda_quant_w4_turbo :as w4t)
+  (import ml.llama3_serve :as l3)
+  (import ml.deepseek_r1_tp8 :as ds)
+  (export KimiCkpt kimickpt-cfg kimickpt-fp8 kimickpt-model-type kimi-parse-config-json kimi-read-config
+          KimiPlan kimiplan-routed kimiplan-dense kimiplan-total kimiplan-kv-per-token kimiplan-kv8-per-token kimi-plan
+          kimi-load! kimi-load-dir! kimi-max-ctx kimi-max-ctx-kv kimi-layer-name)
+
+  ;; ---------------------------------------------------------------------------
+  ;; Helpers
+  ;; ---------------------------------------------------------------------------
+
+  ;; Formats each element with str.
+  (def- map-str ((xs (list any))) -> (list str)
+    (if (null xs) nil (cons (if (stringp (car xs)) (car xs) (str (car xs))) (map-str (cdr xs)))))
+
+  ;; Joins command tokens with spaces.
+  (def- j ((xs (list any))) -> str
+    (string-join (map-str xs) " "))
+
+  ;; Unwraps an (ok . v) result or raises with context.
+  (def- ok! ((what str) (r (pair sym any))) -> any
+    (if (eq (car r) 'ok) (cdr r) (error (cat "kimi_k2_1t_tp8: " what ": " (str (cdr r))))))
+
+  ;; Layer tensor name.
+  (def kimi-layer-name ((l i64) (suffix str)) -> str
+    (cat "model.layers." (str l) "." suffix))
+
+  ;; Bytes of one W4T packed [n, k] matrix with f32 group-128 scales.
+  (def- w4-bytes ((n i64) (k i64)) -> i64
+    (fx+ (fx* 4 (w4t/w4t-packed-numel n k)) (fx* 4 (fx* n (fx/ k 128)))))
+
+  ;; ---------------------------------------------------------------------------
+  ;; Configuration
+  ;; ---------------------------------------------------------------------------
+
+  ;; A parsed checkpoint configuration: the DeepSeek-V3 architecture, whether the projections are blockwise FP8, and
+  ;; the declared model type.
+  (struct KimiCkpt (cfg ds/DsConfig) (fp8 bool) (model-type str))
+
+  ;; Problem with a quantization_config map (nil: none), or "" when the loader supports it. Only blockwise FP8-E4M3
+  ;; with [128, 128] blocks (or unquantized BF16) is accepted: other formats belong to deepseek_r1_tp8's loader.
+  (def- quant-problem ((q any)) -> str
+    (if (null q)
+      ""
+      (let ((bs (sj/jget-vec q "weight_block_size" (vec))))
+        (cond
+          ((not (equal (sj/jget-str q "quant_method" "") "fp8"))
+           "only quant_method fp8 (blockwise E4M3) checkpoints load here; use deepseek_r1_tp8 for compressed-tensors")
+          ((not (equal (sj/jget-str q "fmt" "e4m3") "e4m3")) "FP8 checkpoints must use fmt e4m3")
+          ((or (not (fx= (len bs) 2)) (not (equal (at bs 0) 128)) (not (equal (at bs 1) 128)))
+           "FP8 weight_block_size must be [128, 128]")
+          (t "")))))
+
+  ;; Parses a Kimi-K2 / DeepSeek-V3 config.json: (ok . KimiCkpt) or (err . msg). The architecture checks are
+  ;; deepseek_r1_tp8's (MLA geometry, noaux_tc sigmoid routing, E <= 512); this adds the FP8 format checks.
+  (def kimi-parse-config-json ((src str)) -> (pair sym any)
+    (let ((pc (ds/ds-parse-config-json src)) (dec (sj/decode src)))
+      (if (or (eq (car pc) 'err) (not (eq (car dec) 'ok)))
+        (if (eq (car pc) 'err) pc dec)
+        (let* ((m (cdr dec)) (q (sj/jget-map m "quantization_config" nil)) (why (quant-problem q)))
+          (if (fx> (len why) 0)
+            (cons 'err (cat "kimi_k2_1t_tp8: " why))
+            (cons 'ok (make-kimickpt (cdr pc) (not (null q)) (sj/jget-str m "model_type" ""))))))))
+
+  ;; Reads and parses dir/config.json.
+  (def kimi-read-config ((dir str)) -> (pair sym any) (!fs-ro !try)
+    (let ((raw (xa-try (lambda () (read-file (sh/path-join dir "config.json"))))))
+      (if (eq (at raw 0) 'ok) (kimi-parse-config-json (at raw 1)) (cons 'err "kimi_k2_1t_tp8: missing config.json"))))
+
+  ;; ---------------------------------------------------------------------------
+  ;; Memory plan
+  ;; ---------------------------------------------------------------------------
+
+  ;; Resident bytes of one rank: W4T routed experts, the BF16 rest, their total and the latent-cache bytes per token
+  ;; (576 bf16 values per layer, replicated on every rank), and with the opt-in FP8 latent cache (644 bytes per layer:
+  ;; E4M3 c_kv + f32 scale + bf16 k_pe, ds-engine-new-opts! kv8).
+  (struct KimiPlan (routed i64) (dense i64) (total i64) (kv-per-token i64) (kv8-per-token i64))
+
+  ;; True when shard sh holds a vocab-parallel embedding (rows [v0, v0 + vl) instead of the replicated table).
+  (def- embed-vp-p ((sh ds/DsShard)) -> bool
+    (fx> (ds/dsshard-world sh) 1))
+
+  ;; Resident weight bytes of shard sh (deepseek_r1_tp8's count with this loader's vocab-parallel embedding).
+  (def- weight-bytes ((c ds/DsConfig) (sh ds/DsShard)) -> i64
+    (fx- (ds/ds-rank-bytes c sh)
+         (if (embed-vp-p sh) (fx* 2 (fx* (fx- (ds/dsconfig-vocab c) (ds/dsshard-vl sh)) (ds/dsconfig-dim c))) 0)))
+
+  ;; The memory plan of shard sh.
+  (def kimi-plan ((c ds/DsConfig) (sh ds/DsShard)) -> KimiPlan
+    (let* ((nmoe (if (fx> (ds/dsconfig-n-experts c) 0)
+                   (fx- (ds/dsconfig-n-layers c) (if (fx< (ds/dsconfig-first-dense c) (ds/dsconfig-n-layers c))
+                                                   (ds/dsconfig-first-dense c)
+                                                   (ds/dsconfig-n-layers c)))
+                   0))
+           (d (ds/dsconfig-dim c)) (il (ds/dsshard-il sh))
+           (routed (fx* nmoe (fx* (ds/dsshard-el sh) (fx+ (w4-bytes (fx* 2 il) d) (w4-bytes d il)))))
+           (total (weight-bytes c sh)))
+      (make-kimiplan routed (fx- total routed) total (fx* (ds/ds-kv-row-bytes nil) (ds/dsconfig-n-layers c))
+                     (fx* (ds/ds-kv-row-bytes t) (ds/dsconfig-n-layers c)))))
+
+  ;; Largest engine context (multiple of 16) whose latent cache for b sequences fits budget bytes.
+  (def kimi-max-ctx ((c ds/DsConfig) (b i64) (budget i64)) -> i64
+    (kimi-max-ctx-kv c b budget nil))
+
+  ;; kimi-max-ctx for the bf16 (kv8 nil) or FP8 (kv8 t) latent cache.
+  (def kimi-max-ctx-kv ((c ds/DsConfig) (b i64) (budget i64) (kv8 bool)) -> i64
+    (let ((per (fx* b (fx* (ds/ds-kv-row-bytes kv8) (ds/dsconfig-n-layers c)))))
+      (if (fx<= per 0) 0 (fx* 16 (fx/ (fx/ budget per) 16)))))
+
+  ;; ---------------------------------------------------------------------------
+  ;; Loading (FP8 windows dequantized on the GPU, FP8 experts quantized to W4T on the GPU)
+  ;; ---------------------------------------------------------------------------
+
+  ;; KIMI_LOAD_WINDOW of rows [r0, r0 + nr) x columns [c0, c0 + nc) of tensor name into dst at element offset off.
+  (def- window! ((sess rt/RtSession) (fid i64) (name str) (r0 i64) (nr i64) (c0 i64) (nc i64) (dst i64) (off i64))
+    -> bool (!io !net !try)
+    (l3/l3-call! sess (j (list "KIMI_LOAD_WINDOW" fid (cat (st/st-pct-encode name) "@" (str r0) ":" (str nr) ":"
+                                                           (str c0) ":" (str nc))
+                               dst off)))
+    t)
+
+  ;; Fresh bf16 slot holding the given window.
+  (def- window-new! ((sess rt/RtSession) (fid i64) (name str) (r0 i64) (nr i64) (c0 i64) (nc i64)) -> i64
+    (!io !net !try)
+    (let ((h (l3/l3-alloc! sess "bf16" (fx* nr nc))))
+      (window! sess fid name r0 nr c0 nc h 0)
+      h))
+
+  ;; Loads a replicated (unquantized) tensor whole.
+  (def- whole! ((sess rt/RtSession) (fid i64) (name str) (dt str)) -> i64 (!io !net !try)
+    (ok! name (st/st-load! sess fid name dt)))
+
+  ;; W_UK (rows h*256 .. +128) and W_UV (rows h*256+128 .. +128) of kv_b for local heads i..hl-1.
+  (def- load-kvb-heads! ((sess rt/RtSession) (fid i64) (l i64) (h0 i64) (hl i64) (i i64) (wuk i64) (wuv i64))
+    -> bool (!io !net !try)
+    (if (fx>= i hl)
+      t
+      (let ((name (kimi-layer-name l "self_attn.kv_b_proj.weight")) (h (fx+ h0 i)))
+        (window! sess fid name (fx* h 256) 128 0 512 wuk (fx* i 65536))
+        (window! sess fid name (fx+ (fx* h 256) 128) 128 0 512 wuv (fx* i 65536))
+        (load-kvb-heads! sess fid l h0 hl (fx+ i 1) wuk wuv))))
+
+  ;; Attention tensors of layer l: (an fn qan kvn wa wqb wuk wuv wo) in deepseek_r1_tp8's layout.
+  (def- load-attn! ((sess rt/RtSession) (fid i64) (c ds/DsConfig) (sh ds/DsShard) (l i64)) -> (list i64)
+    (!io !net !try)
+    (let* ((d (ds/dsconfig-dim c)) (rq (ds/dsconfig-q-rank c)) (hl (ds/dsshard-hl sh)) (h0 (ds/dsshard-h0 sh))
+           (wa (l3/l3-alloc! sess "bf16" (fx* (fx+ rq 576) d)))
+           (_q (window! sess fid (kimi-layer-name l "self_attn.q_a_proj.weight") 0 rq 0 d wa 0))
+           (_k (window! sess fid (kimi-layer-name l "self_attn.kv_a_proj_with_mqa.weight") 0 576 0 d wa (fx* rq d)))
+           (wqb (window-new! sess fid (kimi-layer-name l "self_attn.q_b_proj.weight") (fx* h0 192) (fx* hl 192) 0 rq))
+           (wuk (l3/l3-alloc! sess "bf16" (fx* hl 65536)))
+           (wuv (l3/l3-alloc! sess "bf16" (fx* hl 65536)))
+           (_b (load-kvb-heads! sess fid l h0 hl 0 wuk wuv))
+           (wo (window-new! sess fid (kimi-layer-name l "self_attn.o_proj.weight") 0 d (fx* h0 128) (fx* hl 128))))
+      (list (whole! sess fid (kimi-layer-name l "input_layernorm.weight") "bf16")
+            (whole! sess fid (kimi-layer-name l "post_attention_layernorm.weight") "bf16")
+            (whole! sess fid (kimi-layer-name l "self_attn.q_a_layernorm.weight") "bf16")
+            (whole! sess fid (kimi-layer-name l "self_attn.kv_a_layernorm.weight") "bf16")
+            wa wqb wuk wuv wo)))
+
+  ;; SwiGLU slice under prefix ("mlp" or "mlp.shared_experts"): gate rows then up rows [r0, r0 + n) as one [2n, D]
+  ;; matrix and down columns [r0, r0 + n) as [D, n]: (gu . dn).
+  (def- load-mlp! ((sess rt/RtSession) (fid i64) (l i64) (prefix str) (r0 i64) (n i64) (d i64)) -> (pair i64 i64)
+    (!io !net !try)
+    (let ((gu (l3/l3-alloc! sess "bf16" (fx* (fx* 2 n) d))))
+      (window! sess fid (kimi-layer-name l (cat prefix ".gate_proj.weight")) r0 n 0 d gu 0)
+      (window! sess fid (kimi-layer-name l (cat prefix ".up_proj.weight")) r0 n 0 d gu (fx* n d))
+      (cons gu (window-new! sess fid (kimi-layer-name l (cat prefix ".down_proj.weight")) 0 d r0 n))))
+
+  ;; W4T experts of layer l: (gu-p gu-s dn-p dn-s), quantized on the GPU from the FP8 shards.
+  (def- load-experts! ((sess rt/RtSession) (fid i64) (c ds/DsConfig) (sh ds/DsShard) (l i64)) -> (list i64)
+    (!io !net !try)
+    (let* ((d (ds/dsconfig-dim c)) (el (ds/dsshard-el sh)) (il (ds/dsshard-il sh))
+           (gup (l3/l3-alloc! sess "u32" (fx* el (w4t/w4t-packed-numel (fx* 2 il) d))))
+           (gus (l3/l3-alloc! sess "f32" (fx* el (fx* (fx* 2 il) (fx/ d 128)))))
+           (dnp (l3/l3-alloc! sess "u32" (fx* el (w4t/w4t-packed-numel d il))))
+           (dns (l3/l3-alloc! sess "f32" (fx* el (fx* d (fx/ il 128))))))
+      (l3/l3-call! sess (j (list "KIMI_LOAD_MOE_FP8_W4" fid l el (ds/dsshard-e0 sh) il (ds/dsshard-i0 sh)
+                                 (ds/dsconfig-moe-ffn c) d gup gus dnp dns)))
+      (list gup gus dnp dns)))
+
+  ;; True for the MoE layers.
+  (def- moe-layer-p ((c ds/DsConfig) (l i64)) -> bool
+    (and (fx>= l (ds/dsconfig-first-dense c)) (fx> (ds/dsconfig-n-experts c) 0)))
+
+  ;; Loads one layer's replicated, sliced and expert-local tensors.
+  (def- load-layer! ((sess rt/RtSession) (fid i64) (c ds/DsConfig) (sh ds/DsShard) (l i64)) -> ds/DsLayer
+    (!io !net !try)
+    (let* ((a (load-attn! sess fid c sh l)) (d (ds/dsconfig-dim c)))
+      (if (moe-layer-p c l)
+        (let* ((router (whole! sess fid (kimi-layer-name l "mlp.gate.weight") "bf16"))
+               (bias (whole! sess fid (kimi-layer-name l "mlp.gate.e_score_correction_bias") "f32"))
+               (ex (load-experts! sess fid c sh l))
+               (mlp (load-mlp! sess fid l "mlp.shared_experts" (ds/dsshard-s0 sh) (ds/dsshard-sl sh) d)))
+          (ds/make-dslayer (nth 0 a) (nth 1 a) (nth 2 a) (nth 3 a) (nth 4 a) (nth 5 a) (nth 6 a) (nth 7 a) (nth 8 a)
+                           t router bias (nth 0 ex) (nth 1 ex) (nth 2 ex) (nth 3 ex) (car mlp) (cdr mlp)
+                           (ds/dsshard-sl sh)))
+        (let ((mlp (load-mlp! sess fid l "mlp" (ds/dsshard-f0 sh) (ds/dsshard-fl sh) d)))
+          (ds/make-dslayer (nth 0 a) (nth 1 a) (nth 2 a) (nth 3 a) (nth 4 a) (nth 5 a) (nth 6 a) (nth 7 a) (nth 8 a)
+                           nil 0 0 0 0 0 0 (car mlp) (cdr mlp) (ds/dsshard-fl sh))))))
+
+  ;; Loads layers l..n-1.
+  (def- load-layers ((sess rt/RtSession) (fid i64) (c ds/DsConfig) (sh ds/DsShard) (l i64) (acc (list ds/DsLayer)))
+    -> (list ds/DsLayer) (!io !net !try)
+    (if (fx>= l (ds/dsconfig-n-layers c))
+      (reverse acc)
+      (load-layers sess fid c sh (fx+ l 1) (cons (load-layer! sess fid c sh l) acc))))
+
+  ;; Load body inside an open epoch: (ok . DsModel) or (err . msg).
+  (def- load-body ((sess rt/RtSession) (c ds/DsConfig) (sh ds/DsShard) (fid i64)) -> (pair sym any) (!io !net !try)
+    (let ((r (xa-try (lambda ()
+                       (let* ((t0 (sys-time-ns))
+                              (_p (l3/l3-call! sess "Q3_PREPARE"))
+                              (_e (l3/l3-call! sess "DS_PREPARE"))
+                              (_x (l3/l3-call! sess "Q3_EP_PREPARE"))
+                              (_k (l3/l3-call! sess "KIMI_PREPARE"))
+                              (emb (if (embed-vp-p sh)
+                                     (window-new! sess fid "model.embed_tokens.weight" (ds/dsshard-v0 sh) (ds/dsshard-vl sh)
+                                                  0 (ds/dsconfig-dim c))
+                                     (whole! sess fid "model.embed_tokens.weight" "bf16")))
+                              (layers (load-layers sess fid c sh 0 nil))
+                              (fnorm (whole! sess fid "model.norm.weight" "bf16"))
+                              (lm (window-new! sess fid "lm_head.weight" (ds/dsshard-v0 sh) (ds/dsshard-vl sh) 0
+                                               (ds/dsconfig-dim c)))
+                              (_s (l3/l3-call! sess "SYNC"))
+                              (hs (append (list emb fnorm lm) (ds/ds-layer-handles layers))))
+                         (ds/make-dsmodel c sh emb fnorm lm layers hs (f64/ (f64 (fx- (sys-time-ns) t0)) 1000000.0)
+                                          (weight-bytes c sh) (embed-vp-p sh)))))))
+      (if (eq (at r 0) 'ok) (cons 'ok (at r 1)) (cons 'err (str (at r 1))))))
+
+  ;; Loads this rank's slice of a Kimi-K2 checkpoint (one .safetensors file or a .index.json) whose configuration k
+  ;; was parsed with kimi-parse-config-json: (ok . ds/DsModel). FP8 projections are dequantized (and FP8 experts
+  ;; quantized to W4T) on the GPU; BF16 windows take DS_LOAD_WINDOW's path.
+  (def kimi-load! ((sess rt/RtSession) (k KimiCkpt) (sh ds/DsShard) (path str)) -> (pair sym any) (!io !net !try)
+    (let ((o (if (s/ends-with path ".index.json") (st/st-open-index! sess path) (st/st-open! sess path))))
+      (cond
+        ((eq (car o) 'err) o)
+        ((and (fx> (ds/dsconfig-n-experts (kimickpt-cfg k)) 0) (not (kimickpt-fp8 k)))
+         (progn (st/st-close! sess (car (cdr o)))
+                (cons 'err "kimi_k2_1t_tp8: routed experts must be blockwise FP8 (quant_method fp8)")))
+        (t (let* ((fid (car (cdr o)))
+                  (_e (rt/rt-epoch-push sess))
+                  (r (load-body sess (kimickpt-cfg k) sh fid))
+                  (_c (st/st-close! sess fid)))
+             (if (eq (car r) 'ok)
+               (let ((p (rt/rt-epoch-pop sess (ds/dsmodel-handles (cdr r))))) (if (eq (car p) 'err) p r))
+               (let ((_p (rt/rt-epoch-pop sess nil))) r)))))))
+
+  ;; Loads a Hugging Face Kimi-K2 directory for rank `rank` of `world` on process group pg (expert-TP width <= etp-max,
+  ;; 0 = automatic: 8 on Kimi-K2, every rank holding a 256-wide slice of all 384 experts): (ok . ds/DsModel).
+  (def kimi-load-dir! ((sess rt/RtSession) (dir str) (rank i64) (world i64) (pg i64) (etp-max i64)) -> (pair sym any)
+    (!io !fs-ro !net !try)
+    (let* ((idx (sh/path-join dir "model.safetensors.index.json"))
+           (one (sh/path-join dir "model.safetensors"))
+           (ckpt (cond ((sh/file-p idx) idx) ((sh/file-p one) one) (t "")))
+           (pc (kimi-read-config dir)))
+      (cond
+        ((eq (car pc) 'err) pc)
+        ((fx= (len ckpt) 0) (cons 'err (cat "kimi_k2_1t_tp8: no safetensors in " dir)))
+        (t (let ((sp (ds/ds-shard (kimickpt-cfg (cdr pc)) rank world pg etp-max)))
+             (if (eq (car sp) 'err) sp (kimi-load! sess (cdr pc) (cdr sp) ckpt))))))))

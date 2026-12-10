@@ -1,0 +1,381 @@
+;;; lib/ml/cuda_dcn_tc_bwd.aln -- CR16-W1 8-Warp SMEM-Reduced 128-Bit DCN-V2 Backward Prep Kernel.
+;;;
+;;; 100% pure (--caps none, zero !dyn). Emits sm_80 PTX 8.0 for the fused DCN-V2 backward prep kernel:
+;;;   dy = g * x0,  dx0 (+)= g * yb,  db += colsum(dy)
+;;; Each 256-thread CTA (8 warps) covers 256 columns (32 lanes x 8 halves/lane via 128-bit v4.b32)
+;;; across a row stripe striding by 8 rows/iter, accumulates db in registers, reduces across the
+;;; 8 warps in 8 KiB static SMEM, and issues one red.global.add.f32 per output column from warp 0.
+;;; Uses .cs streaming hints on g/yb/dy to reduce L2 cache eviction of x0/dx0, and caps grid.y at
+;;; 16 stripes for N >= 2048 or N < 1024 (28 for 1024 <= N < 2048 at M >= 4096, 14 for smaller M)
+;;; to saturate 108 SMs while bounding atomic contention.
+;;; Launch safety: traps fail-closed before any global/shared access or barrier on bad %ntid.x,
+;;; invalid grid dims, M/N outside [1, 2^30-1], undersized p_*_len (64-bit mul.wide), or sub-element
+;;; pointer misalignment. Unaligned N (N%8!=0) or 2B-aligned bases fall back to a scalar loop.
+
+(module ml.cuda_dcn_tc_bwd
+  (export dcn-tc-bwd-prep8w-name dcn-tc-bwd-prep8w-grid-x dcn-tc-bwd-prep8w-grid-y
+          dcn-tc-bwd-prep8w-block dcn-tc-bwd-prep8w-ptx
+          dcn-tc-bwd-prep8w-nodx0-name dcn-tc-bwd-prep8w-nodx0-ptx)
+
+  ;; Ceiling integer division for positive integers.
+  (def- ceil-div ((a i64) (b i64)) -> i64
+    (fx/ (fx+ a (fx- b 1)) b))
+
+  ;; Formats one indented PTX instruction line.
+  (def- ins ((s str)) -> str (cat "  " s ";"))
+
+  ;; Register name formatters.
+  (def- rg ((i i64)) -> str (cat "%r" (str i)))
+  (def- fg ((i i64)) -> str (cat "%f" (str i)))
+
+  ;; Prepends elements of ys in reverse order onto acc.
+  (def- rev-prepend ((ys (list str)) (acc (list str))) -> (list str)
+    (if (null ys) acc (rev-prepend (cdr ys) (cons (car ys) acc))))
+
+  ;; Tail-recursive accumulator for cat-lines.
+  (def- cat-lines-go ((xs (list (list str))) (acc (list str))) -> (list str)
+    (if (null xs) acc (cat-lines-go (cdr xs) (rev-prepend (car xs) acc))))
+
+  ;; Concatenates a list of line lists in order.
+  (def- cat-lines ((xs (list (list str)))) -> (list str)
+    (reverse (cat-lines-go xs nil)))
+
+  ;; Collects (gen i) for i in [i, n).
+  (def- for-range ((i i64) (n i64) (gen (fn (i64) (list str))) (acc (list (list str)))) -> (list str)
+    (if (fx>= i n) (cat-lines (reverse acc))
+      (for-range (fx+ i 1) n gen (cons (funcall gen i) acc))))
+
+  ;; Fails closed when dt is not bf16 or f16.
+  (def- check-dt! ((who str) (dt sym)) -> bool
+    (if (or (eq dt 'bf16) (eq dt 'f16)) t (error (cat who ": unsupported dtype " (str dt)))))
+
+  ;; Kernel entry name for 8-warp SMEM-reduced backward prep.
+  (def dcn-tc-bwd-prep8w-name ((dt sym) (accum-dx0 bool)) -> str
+    (let ((_1 (check-dt! "dcn-tc-bwd-prep8w-name" dt)))
+      (cat "alien_dcn_tc_dyn_bwd_prep8w_" (str dt) (if accum-dx0 "_acc" "_set"))))
+
+  ;; Kernel entry name for params-only (no dx0/yb) 8-warp backward prep: dy = g * x0, db += colsum(dy).
+  (def dcn-tc-bwd-prep8w-nodx0-name ((dt sym)) -> str
+    (let ((_1 (check-dt! "dcn-tc-bwd-prep8w-nodx0-name" dt)))
+      (cat "alien_dcn_tc_dyn_bwd_prep8w_" (str dt) "_nodx0")))
+
+  ;; Grid X for 8-warp backward prep (256 columns per CTA).
+  (def dcn-tc-bwd-prep8w-grid-x ((n i64)) -> i64
+    (let ((g (ceil-div n 256))) (if (fx< g 1) 1 g)))
+
+  ;; Grid Y for 8-warp backward prep (16 stripes for N >= 2048 give exact 128-row stripes at M = 2048;
+  ;; for 1024 <= N < 2048, uses 28 stripes at M >= 4096 for full 108-SM saturation and 14 for smaller M;
+  ;; for 512 <= N < 1024 at M >= 4096, uses 54 stripes -> 2*54 = 108 CTAs for exact 1-wave A100 saturation).
+  (def dcn-tc-bwd-prep8w-grid-y ((m i64) (n i64)) -> i64
+    (let* ((cap (cond ((fx>= n 2048) 16)
+                      ((and (fx>= n 1024) (fx>= m 4096)) 28)
+                      ((fx>= n 1024) 14)
+                      ((and (fx>= n 512) (fx>= m 4096)) 54)
+                      (t 16)))
+           (step (cond ((fx>= n 2048) 64) ((fx>= n 1024) 128) (t 32)))
+           (g (ceil-div m step)))
+      (cond ((fx> g cap) cap) ((fx< g 1) 1) (t g))))
+
+  ;; Block size for 8-warp backward prep (256 threads = 8 warps).
+  (def dcn-tc-bwd-prep8w-block () -> i64 256)
+
+  ;; Accumulates a dimension range check (reg == 0 || reg > 2^30 - 1) into trap predicate pt.
+  (def- guard-dim ((reg str) (pt str) (ps str)) -> (list str)
+    (list (ins (cat "setp.eq.u32 " ps ", " reg ", 0")) (ins (cat "or.pred " pt ", " pt ", " ps))
+          (ins (cat "setp.gt.u32 " ps ", " reg ", 1073741823")) (ins (cat "or.pred " pt ", " pt ", " ps))))
+
+  ;; Accumulates a buffer-length check (param_len < need_rd) into trap predicate pt.
+  (def- guard-len ((pname str) (need-rd str) (pt str) (ps str) (tmp-rd str)) -> (list str)
+    (list (ins (cat "ld.param.u64 " tmp-rd ", [" pname "]"))
+          (ins (cat "setp.lt.u64 " ps ", " tmp-rd ", " need-rd))
+          (ins (cat "or.pred " pt ", " pt ", " ps))))
+
+  ;; Accumulates a pointer alignment check ((ptr & mask) != 0) into trap predicate pt.
+  (def- guard-align ((pname str) (mask i64) (pt str) (ps str) (tmp-rd str)) -> (list str)
+    (list (ins (cat "ld.param.u64 " tmp-rd ", [" pname "]"))
+          (ins (cat "and.b64 " tmp-rd ", " tmp-rd ", " (str mask)))
+          (ins (cat "setp.ne.u64 " ps ", " tmp-rd ", 0"))
+          (ins (cat "or.pred " pt ", " pt ", " ps))))
+
+  ;; Traps fail-closed if any pointer parameter in pnames is NULL (0); emitted post-trap for 0 register overhead.
+  (def- guard-nonnull-ptrs ((pnames (list str)) (ps str) (tmp-rd str)) -> (list str)
+    (if (null pnames) nil
+      (cons (ins (cat "ld.param.u64 " tmp-rd ", [" (car pnames) "]"))
+            (cons (ins (cat "setp.eq.u64 " ps ", " tmp-rd ", 0"))
+                  (cons (ins (cat "@" ps " trap"))
+                        (guard-nonnull-ptrs (cdr pnames) ps tmp-rd))))))
+
+  ;; Bitwise-ORs pointer parameters pnames into acc-rd using tmp-rd.
+  (def- or-ptrs ((pnames (list str)) (acc-rd str) (tmp-rd str) (first bool)) -> (list str)
+    (if (null pnames) nil
+      (append (if first
+                (list (ins (cat "ld.param.u64 " acc-rd ", [" (car pnames) "]")))
+                (list (ins (cat "ld.param.u64 " tmp-rd ", [" (car pnames) "]"))
+                      (ins (cat "or.b64 " acc-rd ", " acc-rd ", " tmp-rd))))
+              (or-ptrs (cdr pnames) acc-rd tmp-rd nil))))
+
+  ;; Converts one 16-bit half register (b16) of dtype dt to an f32 register (uses %r40).
+  (def- half-to-f32 ((dt sym) (dst str) (hsrc str)) -> (list str)
+    (if (eq dt 'bf16)
+      (list (ins (cat "cvt.u32.u16 %r40, " hsrc))
+            (ins "shl.b32 %r40, %r40, 16")
+            (ins (cat "mov.b32 " dst ", %r40")))
+      (list (ins (cat "cvt.f32.f16 " dst ", " hsrc)))))
+
+  ;; Converts one f32 register to a 16-bit half register (b16) of dtype dt.
+  (def- f32-to-half ((dt sym) (hdst str) (src str)) -> str
+    (ins (if (eq dt 'bf16)
+           (cat "cvt.rn.bf16.f32 " hdst ", " src)
+           (cat "cvt.rn.f16.f32 " hdst ", " src))))
+
+  ;; Unpacks a packed b32 register holding two dt halves into two f32 registers (uses %r40/%r41 or %h0/%h1).
+  (def- unpack2-to-f32 ((dt sym) (src-b32 str) (f0 str) (f1 str)) -> (list str)
+    (if (eq dt 'bf16)
+      (list (ins (cat "shl.b32 %r40, " src-b32 ", 16"))
+            (ins (cat "mov.b32 " f0 ", %r40"))
+            (ins (cat "and.b32 %r41, " src-b32 ", 0xffff0000"))
+            (ins (cat "mov.b32 " f1 ", %r41")))
+      (list (ins (cat "mov.b32 {%h0, %h1}, " src-b32))
+            (ins (cat "cvt.f32.f16 " f0 ", %h0"))
+            (ins (cat "cvt.f32.f16 " f1 ", %h1")))))
+
+  ;; Packs two f32 registers (f0, f1) into one b32 register holding two dt halves.
+  (def- pack2-from-f32 ((dt sym) (dst-b32 str) (f0 str) (f1 str)) -> (list str)
+    (if (eq dt 'bf16)
+      (list (ins (cat "cvt.rn.bf16x2.f32 " dst-b32 ", " f1 ", " f0)))
+      (list (ins (cat "cvt.rn.f16x2.f32 " dst-b32 ", " f1 ", " f0)))))
+
+  ;; Emits fail-closed launch guards for 8-warp bwd-prep (full or nodx0); sets %r16 = required grid.x, %p4 = scalar flag.
+  (def- prep8w-guards ((has-dx0 bool)) -> (list str)
+    (let ((pt "%p2") (ps "%p3") (tr "%rd13") (ao "%rd12")
+          (ptrs (if has-dx0 (list "p_dout" "p_x0" "p_yb" "p_dy" "p_dx0")
+                  (list "p_dout" "p_x0" "p_dy"))))
+      (append
+       (list (ins "mov.u32 %r3, %ntid.x") (ins (cat "setp.ne.u32 " pt ", %r3, 256"))
+             (ins "mov.u32 %r3, %ntid.y") (ins (cat "setp.ne.u32 " ps ", %r3, 1"))
+             (ins (cat "or.pred " pt ", " pt ", " ps))
+             (ins "mov.u32 %r3, %ntid.z") (ins (cat "setp.ne.u32 " ps ", %r3, 1"))
+             (ins (cat "or.pred " pt ", " pt ", " ps))
+             (ins "mov.u32 %r3, %nctaid.z") (ins (cat "setp.ne.u32 " ps ", %r3, 1"))
+             (ins (cat "or.pred " pt ", " pt ", " ps))
+             (ins "mov.u32 %r3, %nctaid.y") (ins (cat "setp.eq.u32 " ps ", %r3, 0"))
+             (ins (cat "or.pred " pt ", " pt ", " ps))
+             (ins (cat "setp.gt.u32 " ps ", %r3, 65535")) (ins (cat "or.pred " pt ", " pt ", " ps))
+             (ins "ld.param.u32 %r1, [p_m]") (ins "ld.param.u32 %r2, [p_n]"))
+       (guard-dim "%r1" pt ps) (guard-dim "%r2" pt ps)
+       (list (ins "sub.u32 %r16, %r2, 1") (ins "shr.u32 %r16, %r16, 8") (ins "add.u32 %r16, %r16, 1")
+             (ins "mov.u32 %r3, %nctaid.x") (ins (cat "setp.lt.u32 " ps ", %r3, %r16"))
+             (ins (cat "or.pred " pt ", " pt ", " ps))
+             (ins "mul.wide.u32 %rd8, %r1, %r2") (ins "cvt.u64.u32 %rd9, %r2"))
+       (guard-len "p_dout_len" "%rd8" pt ps tr) (guard-len "p_x0_len" "%rd8" pt ps tr)
+       (if has-dx0 (guard-len "p_yb_len" "%rd8" pt ps tr) nil)
+       (guard-len "p_dy_len" "%rd8" pt ps tr)
+       (if has-dx0 (guard-len "p_dx0_len" "%rd8" pt ps tr) nil)
+       (guard-len "p_db_len" "%rd9" pt ps tr)
+       (or-ptrs ptrs ao tr t)
+       (list (ins (cat "and.b64 " tr ", " ao ", 1"))
+             (ins (cat "setp.ne.u64 " ps ", " tr ", 0"))
+             (ins (cat "or.pred " pt ", " pt ", " ps)))
+       (guard-align "p_db" 3 pt ps tr)
+       (list (ins (cat "@" pt " trap")))
+       (guard-nonnull-ptrs (append ptrs (list "p_db")) ps tr)
+       (list (ins (cat "and.b64 " tr ", " ao ", 15"))
+             (ins (cat "setp.ne.u64 %p4, " tr ", 0"))
+             (ins "and.b32 %r3, %r2, 7") (ins (cat "setp.ne.u32 " ps ", %r3, 0"))
+             (ins (cat "or.pred %p4, %p4, " ps))))))
+
+  ;; Emits the 4x-packed math + pack for 8 elements of one prep8w row (full or nodx0).
+  (def- prep8w-row-math ((dt sym) (has-dx0 bool) (accum-dx0 bool) (rg-base i64) (rx-base i64)
+                         (ry-base i64) (rdy-base i64) (rdx-base i64)) -> (list str)
+    (for-range 0 4
+      (lambda ((i i64))
+        (let ((rg-g (rg (fx+ rg-base i))) (rg-x0 (rg (fx+ rx-base i))) (rg-yb (rg (fx+ ry-base i)))
+              (rg-dy (rg (fx+ rdy-base i))) (rg-dx (rg (fx+ rdx-base i)))
+              (fa0 (fg (fx* i 2))) (fa1 (fg (fx+ (fx* i 2) 1))))
+          (append
+           (unpack2-to-f32 dt rg-g "%f8" "%f9")
+           (unpack2-to-f32 dt rg-x0 "%f10" "%f11")
+           (if has-dx0 (unpack2-to-f32 dt rg-yb "%f12" "%f13") nil)
+           (list (ins "mul.f32 %f14, %f8, %f10") (ins "mul.f32 %f15, %f9, %f11")
+                 (ins (cat "add.f32 " fa0 ", " fa0 ", %f14"))
+                 (ins (cat "add.f32 " fa1 ", " fa1 ", %f15")))
+           (pack2-from-f32 dt rg-dy "%f14" "%f15")
+           (if has-dx0
+             (append
+              (if accum-dx0
+                (append (unpack2-to-f32 dt rg-dx "%f16" "%f17")
+                        (list (ins "fma.rn.f32 %f16, %f8, %f12, %f16")
+                              (ins "fma.rn.f32 %f17, %f9, %f13, %f17")))
+                (list (ins "mul.f32 %f16, %f8, %f12") (ins "mul.f32 %f17, %f9, %f13")))
+              (pack2-from-f32 dt rg-dx "%f16" "%f17"))
+             nil))))
+      nil))
+
+  ;; Emits the shared 8 KiB SMEM warp reduction and warp-0 red.global.add.f32 block.
+  (def- prep8w-smem-red ((pfx str)) -> (list str)
+    (append
+     (list (cat pfx "red:")
+           (ins "shl.b32 %r15, %r5, 8") (ins "add.u32 %r15, %r15, %r7")
+           (ins "shl.b32 %r15, %r15, 2") (ins "mov.u32 %r17, sm_db")
+           (ins "add.u32 %r15, %r15, %r17")
+           (ins "st.shared.v4.f32 [%r15], {%f0, %f1, %f2, %f3}")
+           (ins "st.shared.v4.f32 [%r15+16], {%f4, %f5, %f6, %f7}")
+           (ins "bar.sync 0")
+           (ins "setp.ne.u32 %p1, %r5, 0")
+           (ins (cat "@%p1 bra " pfx "done")) (ins (cat "@%p0 bra " pfx "done"))
+           (ins "mov.u32 %r18, 1")
+           (cat pfx "sred:")
+           (ins "shl.b32 %r19, %r18, 10") (ins "add.u32 %r19, %r15, %r19")
+           (ins "ld.shared.v4.f32 {%f8, %f9, %f10, %f11}, [%r19]")
+           (ins "ld.shared.v4.f32 {%f12, %f13, %f14, %f15}, [%r19+16]")
+           (ins "add.f32 %f0, %f0, %f8") (ins "add.f32 %f1, %f1, %f9")
+           (ins "add.f32 %f2, %f2, %f10") (ins "add.f32 %f3, %f3, %f11")
+           (ins "add.f32 %f4, %f4, %f12") (ins "add.f32 %f5, %f5, %f13")
+           (ins "add.f32 %f6, %f6, %f14") (ins "add.f32 %f7, %f7, %f15")
+           (ins "add.u32 %r18, %r18, 1") (ins "setp.lt.u32 %p2, %r18, 8")
+           (ins (cat "@%p2 bra " pfx "sred"))
+           (ins "mul.wide.u32 %rd11, %r8, 4") (ins "add.u64 %rd11, %rd6, %rd11"))
+     (for-range 0 8
+       (lambda ((i i64))
+         (list (ins (cat "red.global.add.f32 [%rd11" (if (fx= i 0) "" (cat "+" (str (fx* i 4)))) "], " (fg i)))))
+       nil)
+     (list (ins (cat "bra " pfx "done")))))
+
+  ;; Emits the 8-warp vectorized inner loop (2x-unrolled with hoisted base pointers + 1-row tail)
+  ;; plus 8 KiB SMEM warp reduction and warp-0 red.global.add.f32.
+  (def- prep8w-vec-body ((dt sym) (has-dx0 bool) (accum-dx0 bool) (pfx str)) -> (list str)
+    (let ((do-acc (and has-dx0 accum-dx0)))
+      (append
+       (list (ins "shl.b32 %r7, %r4, 3") (ins "add.u32 %r8, %r6, %r7")
+             (ins "setp.ge.u32 %p0, %r8, %r2"))
+       (for-range 0 8 (lambda ((i i64)) (list (ins (cat "mov.f32 " (fg i) ", 0f00000000")))) nil)
+       (list (ins (cat "@%p0 bra " pfx "red"))
+             (ins "add.u32 %r14, %r12, %r5")
+             (ins "mul.wide.u32 %rd8, %r14, %r2") (ins "cvt.u64.u32 %rd9, %r8")
+             (ins "add.u64 %rd8, %rd8, %rd9") (ins "shl.b64 %rd8, %rd8, 1")
+             (ins "add.u64 %rd1, %rd1, %rd8") (ins "add.u64 %rd2, %rd2, %rd8")
+             (ins "add.u64 %rd4, %rd4, %rd8"))
+       (if has-dx0 (list (ins "add.u64 %rd3, %rd3, %rd8") (ins "add.u64 %rd5, %rd5, %rd8")) nil)
+       (list (ins "cvt.u64.u32 %rd7, %r2") (ins "shl.b64 %rd7, %rd7, 4")
+             (ins "shl.b64 %rd15, %rd7, 1")
+             (cat pfx "loop2:")
+             (ins "add.u32 %r19, %r14, 8")
+             (ins "setp.ge.u32 %p1, %r19, %r13") (ins (cat "@%p1 bra " pfx "tail"))
+             ;; Issue loads for both row 0 and row 1 before compute to hide HBM latency.
+             (ins "ld.global.cs.v4.b32 {%r20, %r21, %r22, %r23}, [%rd1]")
+             (ins "ld.global.v4.b32 {%r24, %r25, %r26, %r27}, [%rd2]"))
+       (if has-dx0 (list (ins "ld.global.cs.v4.b32 {%r28, %r29, %r30, %r31}, [%rd3]")) nil)
+       (if do-acc (list (ins "ld.global.v4.b32 {%r36, %r37, %r38, %r39}, [%rd5]")) nil)
+       (list (ins "add.u64 %rd10, %rd1, %rd7") (ins "ld.global.cs.v4.b32 {%r44, %r45, %r46, %r47}, [%rd10]")
+             (ins "add.u64 %rd10, %rd2, %rd7") (ins "ld.global.v4.b32 {%r48, %r49, %r50, %r51}, [%rd10]"))
+       (if has-dx0 (list (ins "add.u64 %rd10, %rd3, %rd7") (ins "ld.global.cs.v4.b32 {%r52, %r53, %r54, %r55}, [%rd10]")) nil)
+       (if do-acc (list (ins "add.u64 %rd10, %rd5, %rd7") (ins "ld.global.v4.b32 {%r60, %r61, %r62, %r63}, [%rd10]")) nil)
+       (prep8w-row-math dt has-dx0 accum-dx0 20 24 28 32 36)
+       (list (ins "st.global.v4.b32 [%rd4], {%r32, %r33, %r34, %r35}"))
+       (if has-dx0 (list (ins "st.global.v4.b32 [%rd5], {%r36, %r37, %r38, %r39}")) nil)
+       (prep8w-row-math dt has-dx0 accum-dx0 44 48 52 56 60)
+       (list (ins "add.u64 %rd10, %rd4, %rd7") (ins "st.global.v4.b32 [%rd10], {%r56, %r57, %r58, %r59}"))
+       (if has-dx0 (list (ins "add.u64 %rd10, %rd5, %rd7") (ins "st.global.v4.b32 [%rd10], {%r60, %r61, %r62, %r63}")) nil)
+       (list (ins "add.u32 %r14, %r14, 16")
+             (ins "add.u64 %rd1, %rd1, %rd15") (ins "add.u64 %rd2, %rd2, %rd15")
+             (ins "add.u64 %rd4, %rd4, %rd15"))
+       (if has-dx0 (list (ins "add.u64 %rd3, %rd3, %rd15") (ins "add.u64 %rd5, %rd5, %rd15")) nil)
+       (list (ins (cat "bra " pfx "loop2"))
+             (cat pfx "tail:")
+             (ins "setp.ge.u32 %p1, %r14, %r13") (ins (cat "@%p1 bra " pfx "red"))
+             (ins "ld.global.cs.v4.b32 {%r20, %r21, %r22, %r23}, [%rd1]")
+             (ins "ld.global.v4.b32 {%r24, %r25, %r26, %r27}, [%rd2]"))
+       (if has-dx0 (list (ins "ld.global.cs.v4.b32 {%r28, %r29, %r30, %r31}, [%rd3]")) nil)
+       (if do-acc (list (ins "ld.global.v4.b32 {%r36, %r37, %r38, %r39}, [%rd5]")) nil)
+       (prep8w-row-math dt has-dx0 accum-dx0 20 24 28 32 36)
+       (list (ins "st.global.v4.b32 [%rd4], {%r32, %r33, %r34, %r35}"))
+       (if has-dx0 (list (ins "st.global.v4.b32 [%rd5], {%r36, %r37, %r38, %r39}")) nil)
+       (prep8w-smem-red pfx))))
+
+  ;; Emits the CTA-uniform scalar fallback (1 column per thread across ctaid.x*256..+255) for unaligned N/bases.
+  (def- prep8w-scalar-body ((dt sym) (has-dx0 bool) (accum-dx0 bool) (pfx str)) -> (list str)
+    (append
+     (list (cat pfx "scalar:")
+           (ins "add.u32 %r8, %r6, %r3")
+           (ins "setp.ge.u32 %p0, %r8, %r2") (ins (cat "@%p0 bra " pfx "done"))
+           (ins "mov.f32 %f0, 0f00000000") (ins "mov.u32 %r14, %r12")
+           (cat pfx "sloop:")
+           (ins ".pragma \"nounroll\"")
+           (ins "setp.ge.u32 %p1, %r14, %r13") (ins (cat "@%p1 bra " pfx "sred1"))
+           (ins "mul.wide.u32 %rd8, %r14, %r2") (ins "cvt.u64.u32 %rd9, %r8")
+           (ins "add.u64 %rd8, %rd8, %rd9") (ins "shl.b64 %rd8, %rd8, 1")
+           (ins "add.u64 %rd10, %rd1, %rd8") (ins "ld.global.b16 %h0, [%rd10]")
+           (ins "add.u64 %rd10, %rd2, %rd8") (ins "ld.global.b16 %h1, [%rd10]"))
+     (if has-dx0 (list (ins "add.u64 %rd10, %rd3, %rd8") (ins "ld.global.b16 %h2, [%rd10]")) nil)
+     (half-to-f32 dt "%f8" "%h0") (half-to-f32 dt "%f10" "%h1")
+     (if has-dx0 (half-to-f32 dt "%f12" "%h2") nil)
+     (list (ins "mul.f32 %f14, %f8, %f10") (ins "add.f32 %f0, %f0, %f14")
+           (f32-to-half dt "%h3" "%f14")
+           (ins "add.u64 %rd10, %rd4, %rd8") (ins "st.global.b16 [%rd10], %h3"))
+     (if has-dx0
+       (append
+        (if accum-dx0
+          (append (list (ins "add.u64 %rd10, %rd5, %rd8") (ins "ld.global.b16 %h3, [%rd10]"))
+                  (half-to-f32 dt "%f16" "%h3") (list (ins "fma.rn.f32 %f16, %f8, %f12, %f16")))
+          (list (ins "mul.f32 %f16, %f8, %f12")))
+        (list (f32-to-half dt "%h3" "%f16")
+              (ins "add.u64 %rd10, %rd5, %rd8") (ins "st.global.b16 [%rd10], %h3")))
+       nil)
+     (list (ins "add.u32 %r14, %r14, 1") (ins (cat "bra " pfx "sloop"))
+           (cat pfx "sred1:")
+           (ins "mul.wide.u32 %rd11, %r8, 4") (ins "add.u64 %rd11, %rd6, %rd11")
+           (ins "red.global.add.f32 [%rd11], %f0")
+           (cat pfx "done:"))))
+
+  ;; Emits a complete 8-warp SMEM-reduced backward prep PTX entry (full or params-only nodx0).
+  (def- prep8w-entry-ptx ((name str) (dt sym) (has-dx0 bool) (accum-dx0 bool) (pfx str)) -> (list str)
+    (let ((params (if has-dx0
+                    (list "  .param .u64 p_dout, .param .u64 p_dout_len, .param .u64 p_x0, .param .u64 p_x0_len,"
+                          "  .param .u64 p_yb, .param .u64 p_yb_len, .param .u64 p_dy, .param .u64 p_dy_len,"
+                          "  .param .u64 p_dx0, .param .u64 p_dx0_len, .param .u64 p_db, .param .u64 p_db_len,"
+                          "  .param .u32 p_m, .param .u32 p_n)")
+                    (list "  .param .u64 p_dout, .param .u64 p_dout_len, .param .u64 p_x0, .param .u64 p_x0_len,"
+                          "  .param .u64 p_dy, .param .u64 p_dy_len, .param .u64 p_db, .param .u64 p_db_len,"
+                          "  .param .u32 p_m, .param .u32 p_n)"))))
+      (cat-lines
+       (list
+        (append (list (cat ".visible .entry " name "("))
+                params
+                (list ".maxntid 256, 1, 1"
+                      "{"
+                      "  .shared .align 16 .f32 sm_db[2048];"
+                      "  .reg .pred %p<6>;"
+                      "  .reg .b16 %h<4>;"
+                      "  .reg .b32 %r<68>;"
+                      "  .reg .b64 %rd<16>;"
+                      "  .reg .f32 %f<20>;"))
+        (prep8w-guards has-dx0)
+        (append
+         (list (ins "ld.param.u64 %rd1, [p_dout]") (ins "ld.param.u64 %rd2, [p_x0]")
+               (ins "ld.param.u64 %rd4, [p_dy]") (ins "ld.param.u64 %rd6, [p_db]")
+               (ins "cvta.to.global.u64 %rd1, %rd1") (ins "cvta.to.global.u64 %rd2, %rd2")
+               (ins "cvta.to.global.u64 %rd4, %rd4") (ins "cvta.to.global.u64 %rd6, %rd6"))
+         (if has-dx0
+           (list (ins "ld.param.u64 %rd3, [p_yb]") (ins "ld.param.u64 %rd5, [p_dx0]")
+                 (ins "cvta.to.global.u64 %rd3, %rd3") (ins "cvta.to.global.u64 %rd5, %rd5"))
+           nil)
+         (list (ins "mov.u32 %r6, %ctaid.x")
+               (ins "setp.ge.u32 %p0, %r6, %r16") (ins (cat "@%p0 bra " pfx "done"))
+               (ins "shl.b32 %r6, %r6, 8")
+               (ins "mov.u32 %r3, %tid.x") (ins "and.b32 %r4, %r3, 31") (ins "shr.u32 %r5, %r3, 5")
+               (ins "mov.u32 %r9, %nctaid.y")
+               (ins "add.u32 %r10, %r1, %r9") (ins "sub.u32 %r10, %r10, 1") (ins "div.u32 %r10, %r10, %r9")
+               (ins "mov.u32 %r11, %ctaid.y") (ins "mul.lo.u32 %r12, %r11, %r10")
+               (ins "add.u32 %r13, %r12, %r10") (ins "min.u32 %r13, %r13, %r1")
+               (ins (cat "@%p4 bra " pfx "scalar"))))
+        (prep8w-vec-body dt has-dx0 accum-dx0 pfx)
+        (prep8w-scalar-body dt has-dx0 accum-dx0 pfx)
+        (list (ins "ret") "}" "")))))
+
+  ;; Emits PTX entry lines for the 8-warp SMEM-reduced backward prep kernel.
+  (def dcn-tc-bwd-prep8w-ptx ((dt sym) (accum-dx0 bool)) -> (list str)
+    (prep8w-entry-ptx (dcn-tc-bwd-prep8w-name dt accum-dx0) dt t accum-dx0 "L_p8w_"))
+
+  ;; Emits PTX entry lines for params-only (no dx0/yb) 8-warp SMEM-reduced backward prep kernel.
+  (def dcn-tc-bwd-prep8w-nodx0-ptx ((dt sym)) -> (list str)
+    (prep8w-entry-ptx (dcn-tc-bwd-prep8w-nodx0-name dt) dt nil nil "L_p8n_")))

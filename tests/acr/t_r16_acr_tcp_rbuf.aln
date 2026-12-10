@@ -1,0 +1,313 @@
+;;; tests/acr/t_r16_acr_tcp_rbuf.aln -- Regression suite for the per-worker TCP receive scratch regions
+;;; (src/xa_acr_reactor_tcp.aln) and the keep-alive repeated-request path that reads through them.
+;;; Exercises:
+;;;   1. Handlers returning shared response objects: alternating same-length routes on one keep-alive connection
+;;;      each get their own framing, and every request still reaches its handler
+;;;   2. A repeated request that changes one byte (same length) is reparsed, never served from the cached head
+;;;   3. Pipelined identical requests in one segment and a head split across two segments on the repeated path
+;;;   4. Concurrent echo pairs on every worker (and native main, which reads into its own stack) read payloads of
+;;;      1 .. 66000 bytes, scratch-backed and mmap-backed reads, and never see another reader's bytes
+;;;   5. Readers that park mid-echo while CPU-bound actors force preemption and work stealing: a read resumed on
+;;;      another worker must re-derive that worker's region (random payloads up to 120000 bytes, random maxima)
+;;; Host threads of --acr --lib libraries are covered by tests/multi_target/acr_lib_mobile/rbuf_lib.aln.
+;;; Run: alien --acr --lib-dir lib --file tests/acr/t_r16_acr_tcp_rbuf.aln --bin /tmp/t_r16 && /tmp/t_r16
+
+(import acr_net :as net)
+(import acr_http :as http)
+
+;; Abort with a clear label when cond-ok is false.
+(def- assert-ok ((label str) cond-ok)
+  (if cond-ok
+    t
+    (error (cat "t_r16_acr_tcp_rbuf FAIL: " label))))
+
+;; Counter actor answering each query with the number of hits recorded so far.
+(def- hits-loop (n) !actors
+  (let ((m (recv)))
+    (cond
+      ((eq m 'hit) (hits-loop (+ n 1)))
+      (t (send m n) (hits-loop n)))))
+
+;; Number of handler hits recorded by counter.
+(def- hits-of (counter) !actors
+  (send counter (self))
+  (recv))
+
+;; Read one framed response (headers plus content-length body) from fd, returning (status-line body rest).
+(def- read-response (fd buf) !io
+  (if (< (string-find buf "\r\n\r\n" 0) 0)
+    (let ((chunk (net/acr-tcp-read fd 4096 3000)))
+      (assert-ok "response-chunk" (and (not (null chunk)) (> (len chunk) 0)))
+      (read-response fd (cat buf chunk)))
+    (let* ((sep (string-find buf "\r\n\r\n" 0))
+           (hdrs (sub buf 0 sep))
+           (ci (string-find hdrs "content-length: " 0))
+           (eol (string-find hdrs "\r\n" ci))
+           (cl (int (sub hdrs (+ ci 16) (if (< eol 0) (len hdrs) eol))))
+           (have (sub buf (+ sep 4) (len buf))))
+      (if (< (len have) cl)
+        (let ((chunk (net/acr-tcp-read fd 4096 3000)))
+          (assert-ok "body-chunk" (and (not (null chunk)) (> (len chunk) 0)))
+          (read-response fd (cat buf chunk)))
+        (list (sub hdrs 0 (string-find hdrs "\r\n" 0)) (sub have 0 cl) (sub have cl (len have)))))))
+
+;; Send each (wire line body) step of steps on keep-alive fd, checking every response; returns leftover bytes.
+(def- run-steps (fd steps buf i) !io
+  (if (null steps)
+    buf
+    (let ((st (car steps)))
+      (net/acr-tcp-write fd (nth 0 st) 2000)
+      (let ((r (read-response fd buf)))
+        (assert-ok (cat "step " (str i) " status " (nth 0 r)) (equal (nth 0 r) (nth 1 st)))
+        (assert-ok (cat "step " (str i) " body " (nth 1 r)) (equal (nth 1 r) (nth 2 st)))
+        (run-steps fd (cdr steps) (nth 2 r) (+ i 1))))))
+
+;; Request wire for path with host.
+(def- get-wire (path host)
+  (cat "GET " path " HTTP/1.1\r\nHost: " host "\r\n\r\n"))
+
+;; Steps alternating the shared /a and /b responses (same request length) in pattern.
+(def- ab-steps (pattern acc)
+  (if (null pattern)
+    (reverse acc)
+    (ab-steps (cdr pattern)
+      (cons (if (eq (car pattern) 'a)
+              (list (get-wire "/a" "x") "HTTP/1.1 200 OK" "alpha")
+              (list (get-wire "/b" "x") "HTTP/1.1 404 Not Found" "bravo"))
+            acc))))
+
+;; Shared response objects, a one-byte change, pipelining and split heads on one keep-alive connection.
+(def- check-repeated-path () (!io !actors !dyn)
+  (let* ((counter (spawn (lambda () (hits-loop 0)) nil))
+         (ra (http/acr-http-text 200 "alpha"))
+         (rb (http/acr-http-text 404 "bravo"))
+         (srv (http/acr-http-start 0
+                (http/acr-http-router
+                  (list (list "GET" "/a" (lambda (req) (send counter 'hit) ra))
+                        (list "GET" "/b" (lambda (req) (send counter 'hit) rb))
+                        (list "GET" "/h" (lambda (req) (send counter 'hit)
+                                           (http/acr-http-text 200 (get (get req ':headers) "host"))))))
+                (map)))
+         (port (http/acr-http-port srv))
+         (fd (net/acr-tcp-connect "127.0.0.1" port 3000))
+         (pattern (list 'a 'a 'a 'b 'b 'a 'b 'a 'a 'b 'a 'a 'a 'b 'b 'b 'a)))
+    (assert-ok "connect" (not (null fd)))
+    (let* ((rest1 (run-steps fd (ab-steps pattern nil) "" 0))
+           ;; Same length, one changed byte in the Host value: the cached head must not match.
+           (rest2 (run-steps fd (list (list (get-wire "/h" "x") "HTTP/1.1 200 OK" "x")
+                                      (list (get-wire "/h" "x") "HTTP/1.1 200 OK" "x")
+                                      (list (get-wire "/h" "x") "HTTP/1.1 200 OK" "x")
+                                      (list (get-wire "/h" "y") "HTTP/1.1 200 OK" "y")
+                                      (list (get-wire "/h" "y") "HTTP/1.1 200 OK" "y")
+                                      (list (get-wire "/h" "x") "HTTP/1.1 200 OK" "x"))
+                    rest1 100)))
+      ;; Two identical heads in one segment, then one head split across two segments, on the repeated path.
+      (net/acr-tcp-write fd (cat (get-wire "/a" "x") (get-wire "/a" "x")) 2000)
+      (let* ((p1 (read-response fd rest2))
+             (p2 (read-response fd (nth 2 p1))))
+        (assert-ok "pipelined first" (and (equal (nth 0 p1) "HTTP/1.1 200 OK") (equal (nth 1 p1) "alpha")))
+        (assert-ok "pipelined second" (and (equal (nth 0 p2) "HTTP/1.1 200 OK") (equal (nth 1 p2) "alpha")))
+        (net/acr-tcp-write fd "GET /a HTTP/1.1\r\nHo" 2000)
+        (recv-timeout 20)
+        (net/acr-tcp-write fd "st: x\r\n\r\n" 2000)
+        (let ((s1 (read-response fd (nth 2 p2))))
+          (assert-ok "split head" (and (equal (nth 0 s1) "HTTP/1.1 200 OK") (equal (nth 1 s1) "alpha")))
+          (assert-ok "split leftover" (equal (nth 2 s1) ""))
+          (let ((expected (+ (len pattern) 6 3)))
+            (assert-ok (cat "every request reached its handler: " (str (hits-of counter)))
+                       (= (hits-of counter) expected))))))
+    (net/acr-tcp-close fd)
+    (http/acr-http-stop srv)
+    t))
+
+;; Payload of n bytes unique to client id: byte i is alphabet[(id * 31 + i * 7) mod 62].
+(def- pattern-bytes (id n)
+  (bytes-concat (pattern-list id 0 n nil)))
+
+;; Single-byte strings of the pattern from i to n, in order.
+(def- pattern-list (id i n acc)
+  (if (>= i n)
+    (reverse acc)
+    (pattern-list id (+ i 1) n
+      (cons (string-ref "abcdefghijklmnopqrstuvwxyzABCDEFGHIJKLMNOPQRSTUVWXYZ0123456789" (mod (+ (* id 31) (* i 7)) 62))
+            acc))))
+
+;; Echo server for one connection, reading with rotating maximum sizes (1, 4096, 9000 and an mmap-backed 70000).
+(def- echo-serve (fd k) !io
+  (let ((chunk (net/acr-tcp-read fd (nth (mod k 4) (list 4096 9000 1 70000)) 5000)))
+    (if (or (null chunk) (= (len chunk) 0))
+      (net/acr-tcp-close fd)
+      (progn
+        (net/acr-tcp-write fd chunk 5000)
+        (echo-serve fd (+ k 1))))))
+
+;; Accept n connections on lfd, spawning one echo server actor per connection.
+(def- echo-accept (lfd n) (!io !actors)
+  (if (<= n 0)
+    t
+    (let ((c (net/acr-tcp-accept lfd 5000)))
+      (assert-ok "echo accept" (not (null c)))
+      (spawn (lambda () (echo-serve c 0)) nil)
+      (echo-accept lfd (- n 1)))))
+
+;; Read exactly want bytes from fd into acc.
+(def- read-exact (fd want acc) !io
+  (if (>= (len acc) want)
+    acc
+    (let ((chunk (net/acr-tcp-read fd 4096 5000)))
+      (assert-ok "echo read" (and (not (null chunk)) (> (len chunk) 0)))
+      (read-exact fd want (cat acc chunk)))))
+
+;; Send each size's unique payload and check its exact echo.
+(def- echo-rounds (fd id sizes) !io
+  (if (null sizes)
+    t
+    (let* ((p (pattern-bytes id (car sizes)))
+           (_w (net/acr-tcp-write fd p 5000))
+           (got (read-exact fd (len p) "")))
+      (assert-ok (cat "echo bytes client " (str id) " size " (str (car sizes))) (equal got p))
+      (echo-rounds fd id (cdr sizes)))))
+
+;; One echo client: connect, run every size twice, close, report to parent.
+(def- echo-client (parent port id sizes) (!io !actors)
+  (let ((fd (net/acr-tcp-connect "127.0.0.1" port 5000)))
+    (assert-ok "echo connect" (not (null fd)))
+    (echo-rounds fd id sizes)
+    (echo-rounds fd (+ id 1000) sizes)
+    (net/acr-tcp-close fd)
+    (send parent (cons 'echo-done id))))
+
+;; Spawn clients ids [i, n) against port.
+(def- spawn-echo-clients (parent port i n sizes) (!io !actors)
+  (if (>= i n)
+    t
+    (progn
+      (spawn (lambda () (echo-client parent port i sizes)) nil)
+      (spawn-echo-clients parent port (+ i 1) n sizes))))
+
+;; Collect n echo completions.
+(def- await-echo (n) (!io !actors)
+  (if (<= n 0)
+    t
+    (let ((m (recv-timeout 20000)))
+      (assert-ok "echo completion" (and (pairp m) (eq (car (cdr m)) 'echo-done)))
+      (await-echo (- n 1)))))
+
+;; Concurrent readers on every worker and native main never observe another reader's scratch-region bytes.
+(def- check-rbuf-isolation () (!io !actors)
+  (let* ((lp (net/acr-tcp-listen 0))
+         (lfd (car lp))
+         (port (cdr lp))
+         (n 40)
+         (sizes (list 1 7 8 9 79 1000 4095 4096 4097 8192 3 64 20000 66000))
+         (me (self)))
+    (spawn (lambda () (echo-accept lfd (+ n 1))) nil)
+    (spawn-echo-clients me port 0 n sizes)
+    ;; Native main is a reader too: it reads into its own stack, never a worker's region.
+    (echo-client me port 777 sizes)
+    (await-echo (+ n 1))
+    (net/acr-tcp-close lfd)
+    t))
+
+;; Park-Miller minimal standard step for the deterministic migration stress.
+(def- lcg ((x i64)) -> i64
+  (fxmod (fx* x 48271) 2147483647))
+
+;; s doubled until it holds at least n bytes, cut to n.
+(def- fill-to ((s str) (n i64)) -> str
+  (if (fx>= (len s) n) (sub s 0 n) (fill-to (cat s s) n)))
+
+;; Echo actor for the migration stress: a random read maximum, then the chunk written back in two pieces with a 1 ms
+;; timer park between them on every other read, so the next read often resumes on another worker.
+(def- park-echo ((fd i64) (seed i64)) (!io !actors)
+  (let* ((s1 (lcg seed))
+         (chunk (net/acr-tcp-read fd (fx+ 1 (fxmod s1 100000)) 30000)))
+    (if (or (null chunk) (fx= (len chunk) 0))
+      (net/acr-tcp-close fd)
+      (let* ((s2 (lcg s1))
+             (cut (if (fx> (len chunk) 1) (fxmod s2 (len chunk)) 0)))
+        (if (fx> cut 0) (net/acr-tcp-write fd (sub chunk 0 cut) 30000) nil)
+        (if (fx= (fxmod s2 2) 0) (recv-timeout 1) nil)
+        (net/acr-tcp-write fd (sub chunk cut (len chunk)) 30000)
+        (park-echo fd s2)))))
+
+;; Accept n connections on lfd, one park-echo actor each.
+(def- park-accept ((lfd i64) (n i64) (seed i64)) (!io !actors)
+  (if (fx<= n 0)
+    t
+    (let ((c (net/acr-tcp-accept lfd 30000)))
+      (assert-ok "stress accept" (not (null c)))
+      (spawn (lambda () (park-echo c (fx+ seed n))) nil)
+      (park-accept lfd (fx- n 1) (lcg seed)))))
+
+;; Read exactly want bytes with random read maxima up to 70000.
+(def- read-exact-rand ((fd i64) (want i64) (acc str) (seed i64)) -> (? str) !io
+  (if (fx>= (len acc) want)
+    acc
+    (let* ((s (lcg seed))
+           (c (net/acr-tcp-read fd (fx+ 1 (fxmod s 70000)) 30000)))
+      (if (or (null c) (fx= (len c) 0)) nil (read-exact-rand fd want (cat acc c) s)))))
+
+;; Client rounds i..n-1 of payloads unique to (cid, round); returns how many echoes came back wrong.
+(def- stress-rounds ((fd i64) (cid i64) (i i64) (n i64) (seed i64) (bad i64)) -> i64 !io
+  (if (fx>= i n)
+    bad
+    (let* ((s (lcg seed))
+           (sz (fx+ 1 (fxmod s 120000)))
+           (p (fill-to (cat "<" (str cid) ":" (str i) ">") sz))
+           (w (net/acr-tcp-write fd p 30000))
+           (got (if (null w) nil (read-exact-rand fd sz "" s))))
+      (assert-ok (cat "stress io client " (str cid)) (not (null got)))
+      (stress-rounds fd cid (fx+ i 1) n s (if (equal got p) bad (fx+ bad 1))))))
+
+;; One stress client: connect, run its rounds, report (stress cid bad) to parent.
+(def- stress-client ((parent pid) (port i64) (cid i64) (rounds i64)) (!io !actors)
+  (let ((fd (net/acr-tcp-connect "127.0.0.1" port 30000)))
+    (assert-ok "stress connect" (not (null fd)))
+    (let ((bad (stress-rounds fd cid 0 rounds (fx+ 7 (fx* cid 7919)) 0)))
+      (net/acr-tcp-close fd)
+      (send parent (list 'stress cid bad)))))
+
+;; CPU-bound slices that keep every worker preempting and stealing.
+(def- spin ((n i64) (acc i64)) -> i64
+  (if (fx<= n 0) acc (spin (fx- n 1) (fxmod (fx+ (fx* acc 31) n) 1000003))))
+
+;; Spawn k busy actors of 30 spin slices each.
+(def- spawn-busy ((k i64)) !actors
+  (if (fx<= k 0) t (progn (spawn (lambda () (spin (fx* 30 200000) k)) nil) (spawn-busy (fx- k 1)))))
+
+;; Spawn stress clients [i, n).
+(def- spawn-stress ((me pid) (port i64) (i i64) (n i64) (rounds i64)) (!io !actors)
+  (if (fx>= i n)
+    t
+    (progn
+      (spawn (lambda () (stress-client me port i rounds)) nil)
+      (spawn-stress me port (fx+ i 1) n rounds))))
+
+;; Sum the corrupted-echo counts of n stress reports (recv-timeout yields (sender . message)).
+(def- collect-stress ((n i64) (bad i64)) -> i64 !actors
+  (if (fx<= n 0)
+    bad
+    (let ((m (recv-timeout 120000)))
+      (assert-ok "stress completion" (and (pairp m) (pairp (cdr m)) (eq (car (cdr m)) 'stress)))
+      (collect-stress (fx- n 1) (fx+ bad (nth 2 (cdr m)))))))
+
+;; Readers parked mid-echo resume on other workers and still never see another reader's bytes.
+(def- check-rbuf-migration () (!io !actors)
+  (let* ((lp (net/acr-tcp-listen 0))
+         (nc 64)
+         (me (self)))
+    (spawn (lambda () (park-accept (car lp) nc 12345)) nil)
+    (spawn-busy 8)
+    (spawn-stress me (cdr lp) 0 nc 4)
+    (let ((bad (collect-stress nc 0)))
+      (net/acr-tcp-close (car lp))
+      (assert-ok (cat "migrated readers got foreign bytes in " (str bad) " echoes") (fx= bad 0)))))
+
+;; Entry point running every check.
+(def xa-cli-main () -> i64 (!io !actors !dyn)
+  (check-repeated-path)
+  (check-rbuf-isolation)
+  (check-rbuf-migration)
+  (print "PASS t_r16_acr_tcp_rbuf")
+  0)

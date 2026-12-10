@@ -1,0 +1,45 @@
+;;; BH11 regressions for GPU lowering and verified shape math.
+;;; Run with: build/alien -O1 --lib-dir lib --file tests/ml/m12_bh11_gpu_verify_ptx_emit_test.aln --run main
+
+(import ml.gpu_fe :as fe)
+(import ml.gpu_verify :as gv)
+(import ml.ptx_emit :as pe)
+(import ml.shape :as sh)
+
+;; Fail with a case name rather than hiding a regression behind a success sentinel.
+(def- check ((name str) (pass bool)) -> bool
+  (if pass t (error (cat "BH11 regression: " name))))
+
+;; Check that finite f32 rounding is accepted all the way through PTX emission.
+(def- check-f32-literals () -> bool
+  (let* ((parsed (fe/parse-kernel
+                   '(def-kernel f32_edge ((out (slice f32 global mut))) (:block (1 1 1))
+                      (put! out 0 3.40282355e38)
+                      (put! out 1 -3.40282355e38))))
+         (_ (check "literals that round to +/- max finite f32 parse" (eq (car parsed) 'ok)))
+         (verified (gv/verify-kernel (cdr parsed)))
+         (_ (check "max finite f32 passes static verification" (eq (car verified) 'ok)))
+         (emitted (pe/emit-ptx (cdr verified) 'sm_80))
+         (text (cdr emitted)))
+    (check "PTX materializes both rounded IEEE-754 values"
+           (and (eq (car emitted) 'ok) (stringp text)
+                (>= (string-find text "0f7F7FFFFF" 0) 0)
+                (>= (string-find text "0fFF7FFFFF" 0) 0))))
+  (check "literals that round to infinity still fail"
+         (eq (car (fe/parse-kernel
+                    '(def-kernel f32_overflow ((out (slice f32 global mut))) (:block (1 1 1))
+                       (put! out 0 3.40282357e38))))
+             'err)))
+
+;; Treat empty half-open intervals as disjoint even when their cut lies inside a shard.
+(def- check-shards () -> bool
+  (check "empty first shard" (= (sh/shard-disjoint-p 2 2 0 4) 1))
+  (check "empty second shard" (= (sh/shard-disjoint-p 0 4 2 2) 1))
+  (check "touching shards" (= (sh/shard-disjoint-p 0 2 2 4) 1))
+  (check "nonempty intersection" (= (sh/shard-disjoint-p 0 3 2 4) 0)))
+
+;; Run both regressions without a CUDA dependency.
+(def main () -> str
+  (check-f32-literals)
+  (check-shards)
+  "M12_BH11_GPU_VERIFY_PTX_EMIT_ALL_PASSED")

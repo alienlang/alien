@@ -1,0 +1,940 @@
+;;; lib/ml/tp4_70b_grpo.aln -- Unified Single-Process Zero-Copy 4x A100 70B GRPO & DPO Engine
+;;;
+;;; Phases 2 & 3 of MSL-16 over ml.tp4_70b_grpo_model & ml.tp4_70b_grpo_rollout:
+;;;   * Zero-extra-VRAM frozen reference logprobs (alpha=0 bypass on in-place resident base weights)
+;;;   * mb=2 microbatch compute/comm overlap hiding PCIe AllReduce behind GEMM + FlashAttn + dequant
+;;;   * Zero activation rematerialization (saving compact QKV/Attn/GU intermediates; still <32 GiB/GPU)
+;;;   * 4x faster TP4 vocab-parallel LM head + RL_TP_LOGPROB_* / RL_TP_GRPO_WEIGHTS / RL_TP_SOFTMAX_BWD
+;;;   * Bucketed async LoRA grad AllReduce + TP4 global L2 norm clip + fused multi-tensor AdamW +
+;;;     instant in-place BF16 shadow sync (0.00 ms weight sync to next-step CUDA-Graphed rollout).
+
+(module ml.tp4_70b_grpo
+  (import str :as s)
+  (import ml.num :as num)
+  (import ml.math_pure :as mp)
+  (import ml.runtime :as rt)
+  (import ml.tp4_awq_engine :as tp4)
+  (import ml.tp4_70b_grpo_model :as gm)
+  (export grpo70-train-new! grpo70-train-free!
+          grpo70-ref-logprobs! grpo70-actor-logprobs!
+          grpo70-dpo-step! grpo70-grpo-step!
+          grpo70-advantages grpo70-expand-adv grpo70-dpo-weights grpo70-pack-batch)
+
+  ;; Expands body for ranks 0..3 into a 4-element command list.
+  (defmacro cmds4 (r body)
+    (list 'list
+          (list 'let (list (list r 0)) body)
+          (list 'let (list (list r 1)) body)
+          (list 'let (list (list r 2)) body)
+          (list 'let (list (list r 3)) body)))
+
+  ;; Returns minimum of two fixnums.
+  (def- imin ((a i64) (b i64)) -> i64 (if (fx< a b) a b))
+
+  ;; Returns maximum of two fixnums.
+  (def- imax ((a i64) (b i64)) -> i64 (if (fx> a b) a b))
+
+  ;; Monotonic wall clock in milliseconds.
+  (def- now-ms () -> f64 !io (f64/ (f64 (sys-time-ns)) 1000000.0))
+
+  ;; Unwraps (ok . v) or raises with context.
+  (def- ok! ((lbl str) (r (pair sym any))) -> any
+    (if (eq (car r) 'ok) (cdr r) (error (cat "tp4_70b_grpo [" lbl "]: " (str (cdr r))))))
+
+  ;; Fills mutable i32-vec from i64 list.
+  (def- fill-i32 ((xs (list i64)) (v !i32-vec) (i i64)) -> !i32-vec
+    (if (null xs) v (let (((v1 !i32-vec) (put v i (car xs)))) (fill-i32 (cdr xs) v1 (fx+ i 1)))))
+
+  ;; Fills mutable f32-vec from f64 list.
+  (def- fill-f32 ((xs (list f64)) (v !f32-vec) (i i64)) -> !f32-vec
+    (if (null xs) v (let (((v1 !f32-vec) (put v i (car xs)))) (fill-f32 (cdr xs) v1 (fx+ i 1)))))
+
+  ;; Uploads an i32-vec into preallocated 4-rank slot dst on all 4 ranks.
+  (def- upload-i32-all! ((ss (list rt/RtSession)) (dst (list i64)) (xs (list i64))) -> bool (!io !fs !net !try)
+    (let* (((v0 !i32-vec) (i32-vec-make (length xs) 0))
+           (iv (fill-i32 xs v0 0)))
+      (upload-i32-go! ss dst iv)))
+
+  ;; Tail helper copying iv into each rank's dst handle.
+  (def- upload-i32-go! ((ss (list rt/RtSession)) (dst (list i64)) (iv i32-vec)) -> bool (!io !fs !net !try)
+    (if (null ss) t
+      (let* ((s0 (car ss)) (tmp (ok! "up i32" (rt/rt-upload-i32 s0 iv))))
+        (ok! "cp i32" (rt/rt-rpc s0 (cat "COPY_INTO " (str tmp) " " (str (car dst)))))
+        (ok! "free tmp" (rt/rt-free s0 tmp))
+        (upload-i32-go! (cdr ss) (cdr dst) iv))))
+
+  ;; Uploads an f32-vec into preallocated 4-rank slot dst on all 4 ranks.
+  (def- upload-f32-vec-all! ((ss (list rt/RtSession)) (dst (list i64)) (fv f32-vec)) -> bool (!io !fs !net !try)
+    (if (null ss) t
+      (let* ((s0 (car ss)) (tmp (ok! "up f32" (rt/rt-upload-f32 s0 fv))))
+        (ok! "cp f32" (rt/rt-rpc s0 (cat "COPY_INTO " (str tmp) " " (str (car dst)))))
+        (ok! "free tmp" (rt/rt-free s0 tmp))
+        (upload-f32-vec-all! (cdr ss) (cdr dst) fv))))
+
+  ;; Uploads an f64 list as f32 into preallocated 4-rank slot dst.
+  (def- upload-f32-all! ((ss (list rt/RtSession)) (dst (list i64)) (xs (list f64))) -> bool (!io !fs !net !try)
+    (let* (((v0 !f32-vec) (f32-vec-make (length xs) 0.0))
+           (fv (fill-f32 xs v0 0)))
+      (upload-f32-vec-all! ss dst fv)))
+
+  ;; ---------------------------------------------------------------------------
+  ;; Training Workspace Allocation (mb=2 Zero-Rematerialization Saved Activations)
+  ;; ---------------------------------------------------------------------------
+
+  ;; Allocates saved activation slots for one layer and one microbatch half (hm tokens).
+  (def- alloc-save-layer! ((ss (list rt/RtSession)) (c any) (hm i64)) -> any (!io !net !try)
+    (let* ((d (get c 'dim)) (hd (get c 'head-dim))
+           (hq (fx/ (get c 'n-heads) 4)) (hkv (fx/ (get c 'n-kv) 4))
+           (ql (fx* hq hd)) (kvl (fx* hkv hd)) (fl (fx/ (get c 'ffn) 4))
+           (x (tp4/tp4-alloc4! ss "bf16" (fx* hm d)))
+           (res (tp4/tp4-alloc4! ss "bf16" (fx* hm d)))
+           (q (tp4/tp4-alloc4! ss "bf16" (fx* hm ql)))
+           (k (tp4/tp4-alloc4! ss "bf16" (fx* hm kvl)))
+           (v (tp4/tp4-alloc4! ss "bf16" (fx* hm kvl)))
+           (attn (tp4/tp4-alloc4! ss "bf16" (fx* hm ql)))
+           (anorm (tp4/tp4-alloc4! ss "f32" (fx* 2 (fx* hm hq))))
+           (gu (tp4/tp4-alloc4! ss "bf16" (fx* hm (fx* 2 fl)))))
+      (map 'x x 'res res 'q q 'k k 'v v 'attn attn 'anorm anorm 'gu gu
+           'handles (list x res q k v attn anorm gu))))
+
+  ;; Allocates nl per-layer saved activation maps for one microbatch half.
+  (def- alloc-save-layers! ((ss (list rt/RtSession)) (c any) (hm i64) (nl i64) (acc (list any)))
+    -> (list any) (!io !net !try)
+    (if (fx<= nl 0) (reverse acc)
+      (alloc-save-layers! ss c hm (fx- nl 1) (cons (alloc-save-layer! ss c hm) acc))))
+
+  ;; Collects all handle tuples from saved layer list onto acc.
+  (def- save-hlist ((sl (list any)) (acc (list (list i64)))) -> (list (list i64))
+    (if (null sl) acc (save-hlist (cdr sl) (append (get (car sl) 'handles) acc))))
+
+  ;; Allocates per-half ephemeral forward/backward scratch for hm tokens.
+  (def- alloc-tr-half! ((ss (list rt/RtSession)) (c any) (hm i64) (r i64)) -> any (!io !net !try)
+    (let* ((d (get c 'dim)) (hd (get c 'head-dim))
+           (hq (fx/ (get c 'n-heads) 4)) (hkv (fx/ (get c 'n-kv) 4))
+           (ql (fx* hq hd)) (kvl (fx* hkv hd)) (qw (fx+ ql (fx* 2 kvl))) (fl (fx/ (get c 'ffn) 4))
+           (z (tp4/tp4-alloc4! ss "bf16" (fx* hm d))) (inv (tp4/tp4-alloc4! ss "f32" hm))
+           (qkv (tp4/tp4-alloc4! ss "bf16" (fx* hm qw))) (mrg (tp4/tp4-alloc4! ss "bf16" (fx* hm ql)))
+           (o (tp4/tp4-alloc4! ss "bf16" (fx* hm d))) (act (tp4/tp4-alloc4! ss "bf16" (fx* hm fl)))
+           (lse (tp4/tp4-alloc4! ss "f32" (fx* hm hq))) (delta (tp4/tp4-alloc4! ss "f32" (fx* hm hq)))
+           (dy (tp4/tp4-alloc4! ss "bf16" (fx* hm d))) (dres (tp4/tp4-alloc4! ss "bf16" (fx* hm d)))
+           (dz (tp4/tp4-alloc4! ss "bf16" (fx* hm d))) (dact (tp4/tp4-alloc4! ss "bf16" (fx* hm fl)))
+           (dgu (tp4/tp4-alloc4! ss "bf16" (fx* hm (fx* 2 fl)))) (dmrg (tp4/tp4-alloc4! ss "bf16" (fx* hm ql)))
+           (dattn (tp4/tp4-alloc4! ss "bf16" (fx* hm ql)))
+           (dq (tp4/tp4-alloc4! ss "f32" (fx* hm ql))) (dk (tp4/tp4-alloc4! ss "f32" (fx* hm kvl)))
+           (dv (tp4/tp4-alloc4! ss "f32" (fx* hm kvl))) (dqkv (tp4/tp4-alloc4! ss "bf16" (fx* hm qw)))
+           (h16 (tp4/tp4-alloc4! ss "bf16" (fx* hm r))) (g16 (tp4/tp4-alloc4! ss "bf16" (fx* hm r))))
+      (map 'z z 'inv inv 'qkv qkv 'mrg mrg 'o o 'act act 'lse lse 'delta delta
+           'dy dy 'dres dres 'dz dz 'dact dact 'dgu dgu 'dmrg dmrg 'dattn dattn
+           'dq dq 'dk dk 'dv dv 'dqkv dqkv 'h16 h16 'g16 g16
+           'handles (list z inv qkv mrg o act lse delta dy dres dz dact dgu dmrg dattn dq dk dv dqkv h16 g16))))
+
+  ;; Allocates a reusable mb=2 zero-remat training engine bound to resident model md for (batch x seq).
+  ;; Supports any batch >= 1 (including odd batch via uneven halves hb0 = ceil(batch/2), hb1 = floor(batch/2)).
+  (def grpo70-train-new! ((ss (list rt/RtSession)) (md any) (batch i64) (seq i64)) -> any (!io !net !try)
+    (if (fx< batch 1) (error "grpo70-train-new!: batch must be >= 1") nil)
+    (if (fx< seq 1) (error "grpo70-train-new!: seq must be >= 1") nil)
+    (let* ((c (get md 'cfg)) (d (get c 'dim)) (hd (get c 'head-dim)) (half (fx/ hd 2))
+           (hq (fx/ (get c 'n-heads) 4)) (hkv (fx/ (get c 'n-kv) 4))
+           (ql (fx* hq hd)) (kvl (fx* hkv hd)) (qw (fx+ ql (fx* 2 kvl)))
+           (fl (fx/ (get c 'ffn) 4)) (vl (fx/ (get c 'vocab) 4)) (nl (get c 'n-layers))
+           (hb0 (fx/ (fx+ batch 1) 2)) (hb1 (fx- batch hb0))
+           (hm0 (fx* hb0 seq)) (hm1 (fx* hb1 seq)) (has-h1 (fx> hb1 0)) (m (fx* batch seq))
+           (lm-ch (imin m 256)) (n-ch (fx/ (fx+ m (fx- lm-ch 1)) lm-ch))
+           (cos (tp4/tp4-alloc4! ss "f32" (fx* (imax seq 256) half)))
+           (sin (tp4/tp4-alloc4! ss "f32" (fx* (imax seq 256) half)))
+           (_rt (tp4/tp4-rpc-each! ss (cmds4 r
+             (tp4/tp4-j (list "SV_ROPE_TABLE" (nth r cos) (nth r sin) (imax seq 256) half
+                              (get c 'theta) (get c 'rope-factor) (get c 'rope-low)
+                              (get c 'rope-high) (get c 'rope-orig)))) 60000))
+           (wbuf (if (get md 'bf16-base) (list 0 0 0 0) (tp4/tp4-alloc4! ss "bf16" (fx* (imax (fx* 2 fl) qw) d))))
+           (s0 (alloc-save-layers! ss c hm0 nl nil))
+           (s1 (if has-h1 (alloc-save-layers! ss c hm1 nl nil) nil))
+           (xfin0 (tp4/tp4-alloc4! ss "bf16" (fx* hm0 d)))
+           (xfin1 (if has-h1 (tp4/tp4-alloc4! ss "bf16" (fx* hm1 d)) nil))
+           (h0 (alloc-tr-half! ss c hm0 (get md 'r)))
+           (h1 (if has-h1 (alloc-tr-half! ss c hm1 (get md 'r)) nil))
+           (toks (tp4/tp4-zalloc4! ss "i32" m)) (tgts (tp4/tp4-zalloc4! ss "i32" m))
+           (zfin (tp4/tp4-alloc4! ss "bf16" (fx* m d))) (invf (tp4/tp4-alloc4! ss "f32" m))
+           (dzfin (tp4/tp4-alloc4! ss "bf16" (fx* m d)))
+           (logits (tp4/tp4-alloc4! ss "bf16" (fx* lm-ch vl)))
+           (llse (tp4/tp4-alloc4! ss "f32" m)) (gmax (tp4/tp4-alloc4! ss "f32" m))
+           (gse (tp4/tp4-alloc4! ss "f32" m)) (ltgt (tp4/tp4-alloc4! ss "f32" m))
+           (glse (tp4/tp4-alloc4! ss "f32" m))
+           (lpt (tp4/tp4-zalloc4! ss "f32" m)) (lpr (tp4/tp4-zalloc4! ss "f32" m))
+           (lpo (tp4/tp4-zalloc4! ss "f32" m)) (adv (tp4/tp4-zalloc4! ss "f32" m))
+           (wts (tp4/tp4-zalloc4! ss "f32" m)) (met (tp4/tp4-zalloc4! ss "f32" 4))
+           (evs (alloc-evs4! ss 9 nil))
+           (hlist (append (save-hlist s0 nil)
+                    (append (if has-h1 (save-hlist s1 nil) nil)
+                      (append (get h0 'handles)
+                        (append (if has-h1 (get h1 'handles) nil)
+                          (append (if (get md 'bf16-base) nil (list wbuf))
+                            (append (if has-h1 (list xfin1) nil)
+                              (list cos sin xfin0 toks tgts zfin invf dzfin logits
+                                    llse gmax gse ltgt glse lpt lpr lpo adv wts met)))))))))
+      (map 'model md 'cfg c 'batch batch 'seq seq 'hb0 hb0 'hb1 hb1 'hm0 hm0 'hm1 hm1 'has-h1 has-h1
+           'm m 'lm-ch lm-ch 'n-ch n-ch
+           'cos cos 'sin sin 'wbuf wbuf 's0 s0 's1 s1 'xfin0 xfin0 'xfin1 xfin1
+           'h0 h0 'h1 h1 'toks toks 'tgts tgts 'zfin zfin 'invf invf 'dzfin dzfin 'logits logits
+           'llse llse 'gmax gmax 'gse gse 'ltgt ltgt 'glse glse
+           'lpt lpt 'lpr lpr 'lpo lpo 'adv adv 'wts wts 'met met
+           'evs evs 'handles hlist)))
+
+  ;; Allocates n disable-timing events across all 4 ranks.
+  (def- alloc-evs4! ((ss (list rt/RtSession)) (n i64) (acc (list (list i64))))
+    -> (list (list i64)) (!io !net !try)
+    (if (fx<= n 0) (reverse acc)
+      (alloc-evs4! ss (fx- n 1) (cons (tp4/tp4-map-parse-i (tp4/tp4-rpc-all! ss "EVENT_CREATE 2" 30000) "ev") acc))))
+
+  ;; Frees a list of 4-rank event tuples.
+  (def- free-evs4! ((ss (list rt/RtSession)) (evs (list (list i64)))) -> bool (!io !net !try)
+    (if (null evs) t
+      (progn
+        (tp4/tp4-rpc-each! ss (cmds4 r (cat "EVENT_FREE " (str (nth r (car evs))))) 30000)
+        (free-evs4! ss (cdr evs)))))
+
+  ;; Releases all events and GPU buffers owned by training engine tr.
+  (def grpo70-train-free! ((ss (list rt/RtSession)) (tr any)) -> bool (!io !net !try)
+    (free-evs4! ss (get tr 'evs))
+    (tp4/tp4-free4-list! ss (get tr 'handles)))
+
+  ;; ---------------------------------------------------------------------------
+  ;; Async Overlapped Layer Forward (ref bypass or policy with saved activations) & Backward
+  ;; ---------------------------------------------------------------------------
+
+  ;; Returns base BF16 weight (direct if bf16-base, else dequantizes AWQ W4 once into tr['wbuf]).
+  (def- layer-w! ((ss (list rt/RtSession)) (tr any) (ly any) (pk sym) (sc sym) (zr sym) (bw sym)
+                  (n i64) (k i64)) -> (list i64) (!io !net !try)
+    (if (get (get tr 'model) 'bf16-base)
+      (get ly bw)
+      (let ((wb (get tr 'wbuf)))
+        (tp4/tp4-rpc-each! ss (cmds4 rk
+          (tp4/tp4-j (list "AWQ_W4_DEQUANT" (nth rk (get ly pk)) (nth rk (get ly sc))
+                           (nth rk (get ly zr)) 0 (nth rk wb) n k))) 60000)
+        wb)))
+
+  ;; Emits one training linear forward: cuBLASLt tuned base GEMM + optional LoRA (skipped when ref-p=t).
+  (def- lin-fwd! ((ss (list rt/RtSession)) (md any) (w (list i64)) (lo any) (x (list i64))
+                  (h16 (list i64)) (y (list i64)) (m i64) (n i64) (k i64) (ref-p bool)) -> bool (!io !net !try)
+    (tp4/tp4-rpc-each! ss (cmds4 rk
+      (tp4/tp4-j (list "LT_GEMM" "none" (nth rk x) (nth rk w) (nth rk y) m n k 0 1 0 0))) 60000)
+    (if ref-p t
+      (let ((r (get md 'r)) (scale (get md 'scale)))
+        (tp4/tp4-rpc-each! ss (cmds4 rk
+          (tp4/tp4-j (list "XFORM_GEMM" (nth rk x) (nth rk (get lo 'a16)) (nth rk h16)
+                           1 m r k 0 1 -1 -1 -1 -1 -1 -1 1.0 0.0))) 60000)
+        (tp4/tp4-rpc-each! ss (cmds4 rk
+          (tp4/tp4-j (list "XFORM_GEMM" (nth rk h16) (nth rk (get lo 'b16)) (nth rk y)
+                           1 m n r 0 1 -1 -1 -1 -1 -1 -1 scale 1.0))) 60000)
+        t)))
+
+  ;; Emits one training linear backward: cuBLASLt dX = dY@W + scale*(dY@B)@A, accumulating FP32 dA & dB.
+  (def- lin-bwd! ((ss (list rt/RtSession)) (md any) (w (list i64)) (lo any) (x (list i64))
+                  (dy (list i64)) (h16 (list i64)) (g16 (list i64)) (dx (list i64))
+                  (m i64) (n i64) (k i64)) -> bool (!io !net !try)
+    (let ((r (get md 'r)) (scale (get md 'scale)))
+      (tp4/tp4-rpc-each! ss (cmds4 rk
+        (tp4/tp4-j (list "LT_GEMM" "none" (nth rk dy) (nth rk w) (nth rk dx) m k n 0 0 0 0))) 60000)
+      (tp4/tp4-rpc-each! ss (cmds4 rk
+        (tp4/tp4-j (list "XFORM_GEMM" (nth rk dy) (nth rk (get lo 'b16)) (nth rk g16)
+                         1 m r n 0 0 -1 -1 -1 -1 -1 -1 1.0 0.0))) 60000)
+      (tp4/tp4-rpc-each! ss (cmds4 rk
+        (tp4/tp4-j (list "XFORM_GEMM" (nth rk g16) (nth rk (get lo 'a16)) (nth rk dx)
+                         1 m k r 0 0 -1 -1 -1 -1 -1 -1 scale 1.0))) 60000)
+      (tp4/tp4-rpc-each! ss (cmds4 rk
+        (tp4/tp4-j (list "XFORM_GEMM" (nth rk x) (nth rk (get lo 'a16)) (nth rk h16)
+                         1 m r k 0 1 -1 -1 -1 -1 -1 -1 1.0 0.0))) 60000)
+      (tp4/tp4-rpc-each! ss (cmds4 rk
+        (tp4/tp4-j (list "XFORM_GEMM" (nth rk dy) (nth rk h16) (nth rk (get lo 'db))
+                         1 n r m 1 0 -1 -1 -1 -1 -1 -1 scale 1.0))) 60000)
+      (tp4/tp4-rpc-each! ss (cmds4 rk
+        (tp4/tp4-j (list "XFORM_GEMM" (nth rk g16) (nth rk x) (nth rk (get lo 'da))
+                         1 r k m 1 0 -1 -1 -1 -1 -1 -1 scale 1.0))) 60000)
+      t))
+
+  ;; Launches non-blocking TP4 AllReduce(op) on comm lane ordered after stream 0 via evr -> evd.
+  (def- ar-async-op! ((ss (list rt/RtSession)) (op str) (h (list i64)) (evr (list i64)) (evd (list i64)))
+    -> bool (!io !net !try)
+    (tp4/tp4-rpc-each! ss (cmds4 r (cat "EVENT_RECORD " (str (nth r evr)) " 0")) 30000)
+    (tp4/tp4-rpc-each! ss (cmds4 r
+      (tp4/tp4-j (list "NCCL_ALLREDUCE_ASYNC" 0 (nth r h) (nth r h) op (nth r evr) (nth r evd)))) 60000)
+    t)
+
+  ;; Launches non-blocking TP4 AllReduce(SUM) on comm lane ordered after stream 0 via evr -> evd.
+  (def- ar-async! ((ss (list rt/RtSession)) (h (list i64)) (evr (list i64)) (evd (list i64))) -> bool (!io !net !try)
+    (ar-async-op! ss "sum" h evr evd))
+
+  ;; Runs stream-ordered TP4 AllReduce(op) on comm lane and joins stream 0 cleanly.
+  (def- ar-sync-op! ((ss (list rt/RtSession)) (tr any) (op str) (h (list i64))) -> bool (!io !net !try)
+    (let ((evr (nth 0 (get tr 'evs))) (evd (nth 1 (get tr 'evs))))
+      (ar-async-op! ss op h evr evd)
+      (ar-wait! ss evd)))
+
+  ;; Makes stream 0 wait on async collective event evd.
+  (def- ar-wait! ((ss (list rt/RtSession)) (evd (list i64))) -> bool (!io !net !try)
+    (tp4/tp4-rpc-each! ss (cmds4 r (cat "STREAM_WAIT_EVENT 0 " (str (nth r evd)))) 30000)
+    t)
+
+  ;; Emits attention QKV+RoPE+FlashAttn for one microbatch half (hb-cur x seq = hm-cur tokens).
+  (def- tr-attn-half! ((ss (list rt/RtSession)) (tr any) (ly any) (wq (list i64))
+                       (hh any) (sv any) (hb-cur i64) (hm-cur i64) (ref-p bool)) -> bool (!io !net !try)
+    (let* ((md (get tr 'model)) (c (get tr 'cfg)) (d (get c 'dim)) (hd (get c 'head-dim))
+           (hq (fx/ (get c 'n-heads) 4)) (hkv (fx/ (get c 'n-kv) 4))
+           (ql (fx* hq hd)) (kvl (fx* hkv hd)) (qw (fx+ ql (fx* 2 kvl)))
+           (sl (get tr 'seq)) (sc (f64/ 1.0 (f64sqrt (f64 hd)))))
+      (tp4/tp4-rpc-each! ss (cmds4 r
+        (tp4/tp4-j (list "XFORM_RMSNORM_FWD" (nth r (get sv 'x)) (nth r (get ly 'n1))
+                         (nth r (get hh 'z)) (nth r (get hh 'inv)) hm-cur d (get c 'eps)))) 60000)
+      (lin-fwd! ss md wq (get ly 'lq) (get hh 'z) (get hh 'h16) (get hh 'qkv) hm-cur qw d ref-p)
+      (tp4/tp4-rpc-each! ss (cmds4 r
+        (tp4/tp4-j (list "XFORM_ROPE_FWD" (nth r (get hh 'qkv)) 0 0 (nth r (get sv 'q)) 0 0
+                         (nth r (get tr 'cos)) (nth r (get tr 'sin)) hb-cur sl hq hd 1 0 qw 1 0 0 0))) 60000)
+      (tp4/tp4-rpc-each! ss (cmds4 r
+        (tp4/tp4-j (list "XFORM_ROPE_FWD" (tp4/tp4-hoff (nth r (get hh 'qkv)) ql)
+                         (tp4/tp4-hoff (nth r (get hh 'qkv)) (fx+ ql kvl)) 0
+                         (nth r (get sv 'k)) (nth r (get sv 'v)) 0
+                         (nth r (get tr 'cos)) (nth r (get tr 'sin)) hb-cur sl hkv hd 1 0 qw 1 0 0 0))) 60000)
+      (tp4/tp4-rpc-each! ss (cmds4 r
+        (tp4/tp4-j (list "FLASH_ATTN_TRAIN_FWD" (nth r (get sv 'q)) (nth r (get sv 'k)) (nth r (get sv 'v))
+                         (nth r (get sv 'attn)) (nth r (get hh 'lse)) (nth r (get sv 'anorm))
+                         hb-cur hq hkv sl sl hd sc 1))) 60000)
+      (tp4/tp4-rpc-each! ss (cmds4 r
+        (tp4/tp4-j (list "XFORM_ROPE_FWD" (nth r (get sv 'attn)) 0 0 (nth r (get hh 'mrg)) 0 0 0 0
+                         hb-cur sl hq hd 0 1 0 0 ql 0 0))) 60000)
+      t))
+
+  ;; Runs one layer forward across microbatch 0 (and microbatch 1 when has-h1) with cross-layer overlap.
+  (def- tr-fwd-layer! ((ss (list rt/RtSession)) (tr any) (ly any) (sv0 any) (sv1 any)
+                       (prev0 any) (prev1 any) (first-p bool) (ref-p bool)) -> bool (!io !net !try)
+    (let* ((md (get tr 'model)) (c (get tr 'cfg)) (d (get c 'dim)) (hd (get c 'head-dim))
+           (ql (fx* (fx/ (get c 'n-heads) 4) hd)) (kvl (fx* (fx/ (get c 'n-kv) 4) hd))
+           (qw (fx+ ql (fx* 2 kvl))) (fl (fx/ (get c 'ffn) 4)) (eps (get c 'eps))
+           (hb0 (get tr 'hb0)) (hb1 (get tr 'hb1)) (hm0 (get tr 'hm0)) (hm1 (get tr 'hm1))
+           (has-h1 (get tr 'has-h1))
+           (h0 (get tr 'h0)) (h1 (get tr 'h1)) (evs (get tr 'evs))
+           (ec0 (nth 0 evs)) (ea0 (nth 1 evs)) (ec1 (nth 2 evs)) (ea1 (nth 3 evs))
+           (em0 (nth 4 evs)) (eb0 (nth 5 evs)) (em1 (nth 6 evs)) (eb1 (nth 7 evs))
+           (wq (layer-w! ss tr ly 'qkv-p 'qkv-s 'qkv-z 'qkv-w qw d)))
+      (if (not first-p)
+        (progn
+          (ar-wait! ss eb0)
+          (tp4/tp4-rpc-each! ss (cmds4 r
+            (tp4/tp4-j (list "XFORM_BIAS_ACT" (nth r (get prev0 'res)) 0 (nth r (get h0 'o))
+                             (nth r (get sv0 'x)) hm0 d 0))) 60000))
+        nil)
+      (tr-attn-half! ss tr ly wq h0 sv0 hb0 hm0 ref-p)
+      (if has-h1
+        (progn
+          (if (not first-p)
+            (progn
+              (ar-wait! ss eb1)
+              (tp4/tp4-rpc-each! ss (cmds4 r
+                (tp4/tp4-j (list "XFORM_BIAS_ACT" (nth r (get prev1 'res)) 0 (nth r (get h1 'o))
+                                 (nth r (get sv1 'x)) hm1 d 0))) 60000))
+            nil)
+          (tr-attn-half! ss tr ly wq h1 sv1 hb1 hm1 ref-p))
+        nil)
+      (let ((wo (layer-w! ss tr ly 'o-p 'o-s 'o-z 'o-w d ql)))
+        (lin-fwd! ss md wo (get ly 'lo) (get h0 'mrg) (get h0 'h16) (get h0 'o) hm0 d ql ref-p)
+        (ar-async! ss (get h0 'o) ec0 ea0)
+        (if has-h1
+          (progn
+            (lin-fwd! ss md wo (get ly 'lo) (get h1 'mrg) (get h1 'h16) (get h1 'o) hm1 d ql ref-p)
+            (ar-async! ss (get h1 'o) ec1 ea1))
+          nil))
+      (let ((wg (layer-w! ss tr ly 'gu-p 'gu-s 'gu-z 'gu-w (fx* 2 fl) d)))
+        (ar-wait! ss ea0)
+        (tp4/tp4-rpc-each! ss (cmds4 r
+          (tp4/tp4-j (list "XFORM_RESIDUAL_RMSNORM_FWD" (nth r (get h0 'o)) (nth r (get sv0 'x)) 0
+                           (nth r (get ly 'n2)) (nth r (get sv0 'res)) (nth r (get h0 'z)) 0 hm0 d eps))) 60000)
+        (lin-fwd! ss md wg (get ly 'lg) (get h0 'z) (get h0 'h16) (get sv0 'gu) hm0 (fx* 2 fl) d ref-p)
+        (tp4/tp4-rpc-each! ss (cmds4 r
+          (tp4/tp4-j (list "XFORM_SWIGLU_FWD" (nth r (get sv0 'gu)) (tp4/tp4-hoff (nth r (get sv0 'gu)) fl)
+                           (nth r (get h0 'act)) hm0 fl (fx* 2 fl)))) 60000)
+        (if has-h1
+          (progn
+            (ar-wait! ss ea1)
+            (tp4/tp4-rpc-each! ss (cmds4 r
+              (tp4/tp4-j (list "XFORM_RESIDUAL_RMSNORM_FWD" (nth r (get h1 'o)) (nth r (get sv1 'x)) 0
+                               (nth r (get ly 'n2)) (nth r (get sv1 'res)) (nth r (get h1 'z)) 0 hm1 d eps))) 60000)
+            (lin-fwd! ss md wg (get ly 'lg) (get h1 'z) (get h1 'h16) (get sv1 'gu) hm1 (fx* 2 fl) d ref-p)
+            (tp4/tp4-rpc-each! ss (cmds4 r
+              (tp4/tp4-j (list "XFORM_SWIGLU_FWD" (nth r (get sv1 'gu)) (tp4/tp4-hoff (nth r (get sv1 'gu)) fl)
+                               (nth r (get h1 'act)) hm1 fl (fx* 2 fl)))) 60000))
+          nil))
+      (let ((wd (layer-w! ss tr ly 'dn-p 'dn-s 'dn-z 'dn-w d fl)))
+        (lin-fwd! ss md wd (get ly 'ld) (get h0 'act) (get h0 'h16) (get h0 'o) hm0 d fl ref-p)
+        (ar-async! ss (get h0 'o) em0 eb0)
+        (if has-h1
+          (progn
+            (lin-fwd! ss md wd (get ly 'ld) (get h1 'act) (get h1 'h16) (get h1 'o) hm1 d fl ref-p)
+            (ar-async! ss (get h1 'o) em1 eb1))
+          nil))
+      t))
+
+  ;; Runs backbone forward across layers i..nl-1 leaving final residual ARs on eb0 (and eb1 if has-h1).
+  (def- tr-fwd-layers! ((ss (list rt/RtSession)) (tr any) (i i64) (nl i64) (ref-p bool)) -> bool (!io !net !try)
+    (if (fx>= i nl) t
+      (let* ((ls (get (get tr 'model) 'layers))
+             (has-h1 (get tr 'has-h1))
+             (s0 (get tr 's0)) (s1 (get tr 's1))
+             (sv0 (nth (if ref-p 0 i) s0))
+             (sv1 (if has-h1 (nth (if ref-p 0 i) s1) nil))
+             (p0 (if (fx= i 0) nil (nth (if ref-p 0 (fx- i 1)) s0)))
+             (p1 (if (or (not has-h1) (fx= i 0)) nil (nth (if ref-p 0 (fx- i 1)) s1))))
+        (tr-fwd-layer! ss tr (nth i ls) sv0 sv1 p0 p1 (fx= i 0) ref-p)
+        (tr-fwd-layers! ss tr (fx+ i 1) nl ref-p))))
+
+  ;; Runs embedding + all layers + fused final residual add & RMSNorm (into contiguous zfin[0..m*d]).
+  (def- run-backbone-fwd! ((ss (list rt/RtSession)) (tr any) (ref-p bool)) -> bool (!io !net !try)
+    (let* ((md (get tr 'model)) (c (get tr 'cfg)) (d (get c 'dim)) (v (get c 'vocab))
+           (nl (get c 'n-layers)) (hm0 (get tr 'hm0)) (hm1 (get tr 'hm1))
+           (has-h1 (get tr 'has-h1)) (sl (get tr 'seq)) (eps (get c 'eps))
+           (x0 (get (nth 0 (get tr 's0)) 'x))
+           (lsv0 (nth (if ref-p 0 (fx- nl 1)) (get tr 's0)))
+           (evs (get tr 'evs)) (eb0 (nth 5 evs)) (eb1 (nth 7 evs)))
+      (tp4/tp4-rpc-each! ss (cmds4 r
+        (tp4/tp4-j (list "XFORM_EMBED_FWD" (nth r (get md 'embed)) (nth r (get tr 'toks)) 0
+                         (nth r x0) hm0 d sl sl 0 v 0))) 60000)
+      (if has-h1
+        (let ((x1 (get (nth 0 (get tr 's1)) 'x)))
+          (tp4/tp4-rpc-each! ss (cmds4 r
+            (tp4/tp4-j (list "XFORM_EMBED_FWD" (nth r (get md 'embed)) (tp4/tp4-hoff (nth r (get tr 'toks)) hm0) 0
+                             (nth r x1) hm1 d sl sl 0 v 0))) 60000))
+        nil)
+      (tr-fwd-layers! ss tr 0 nl ref-p)
+      (ar-wait! ss eb0)
+      (tp4/tp4-rpc-each! ss (cmds4 r
+        (tp4/tp4-j (list "XFORM_RESIDUAL_RMSNORM_FWD" (nth r (get (get tr 'h0) 'o)) (nth r (get lsv0 'res)) 0
+                         (nth r (get md 'fnorm)) (nth r (get tr 'xfin0)) (nth r (get tr 'zfin))
+                         (nth r (get tr 'invf)) hm0 d eps))) 60000)
+      (if has-h1
+        (let ((lsv1 (nth (if ref-p 0 (fx- nl 1)) (get tr 's1))))
+          (ar-wait! ss eb1)
+          (tp4/tp4-rpc-each! ss (cmds4 r
+            (tp4/tp4-j (list "XFORM_RESIDUAL_RMSNORM_FWD" (nth r (get (get tr 'h1) 'o)) (nth r (get lsv1 'res)) 0
+                             (nth r (get md 'fnorm)) (nth r (get tr 'xfin1))
+                             (tp4/tp4-hoff (nth r (get tr 'zfin)) (fx* hm0 d))
+                             (tp4/tp4-hoff (nth r (get tr 'invf)) hm0) hm1 d eps))) 60000))
+        nil)
+      t))
+
+  ;; Runs vocab-parallel TP4 chunked LM head forward -> exact global per-token logprobs into out-lp.
+  (def- lm-tp4-logprobs! ((ss (list rt/RtSession)) (tr any) (out-lp (list i64)) (seq i64)) -> i64 (!io !net !try)
+    (let ((m (get tr 'm)))
+      (lm-tp4-chunks! ss tr 0 m)
+      (tp4/tp4-rpc-each! ss (cmds4 r
+        (tp4/tp4-j (list "COPY_INTO" (nth r (get tr 'llse)) (nth r (get tr 'gmax))))) 30000)
+      (ar-sync-op! ss tr "max" (get tr 'gmax))
+      (tp4/tp4-rpc-each! ss (cmds4 r
+        (tp4/tp4-j (list "RL_TP_LOGPROB_FINISH" 0 (nth r (get tr 'llse)) (nth r (get tr 'gmax))
+                         (nth r (get tr 'gse)) 0 0 0 0 m -100))) 60000)
+      (ar-sync-op! ss tr "sum" (get tr 'gse))
+      (ar-sync-op! ss tr "sum" (get tr 'ltgt))
+      (tp4/tp4-rpc-each! ss (cmds4 r
+        (tp4/tp4-j (list "RL_TP_LOGPROB_FINISH" 1 0 (nth r (get tr 'gmax)) (nth r (get tr 'gse))
+                         (nth r (get tr 'ltgt)) (nth r (get tr 'tgts)) (nth r (get tr 'glse))
+                         (nth r out-lp) m -100))) 60000)
+      (fx+ seq 3)))
+
+  ;; Chunk loop computing local sharded logits & local (lse, tgt) partials.
+  (def- lm-tp4-chunks! ((ss (list rt/RtSession)) (tr any) (off i64) (m i64)) -> bool (!io !net !try)
+    (if (fx>= off m) t
+      (let* ((md (get tr 'model)) (c (get tr 'cfg)) (d (get c 'dim)) (vl (fx/ (get c 'vocab) 4))
+             (clen (imin (get tr 'lm-ch) (fx- m off))))
+        (tp4/tp4-rpc-each! ss (cmds4 r
+          (tp4/tp4-j (list "XFORM_GEMM" (tp4/tp4-hoff (nth r (get tr 'zfin)) (fx* off d))
+                           (nth r (get md 'lm)) (nth r (get tr 'logits))
+                           1 clen vl d 0 1 -1 -1 -1 -1 -1 -1 1.0 0.0))) 60000)
+        (tp4/tp4-rpc-each! ss (cmds4 r
+          (tp4/tp4-j (list "RL_TP_LOGPROB_PART" (nth r (get tr 'logits))
+                           (tp4/tp4-hoff (nth r (get tr 'tgts)) off)
+                           (tp4/tp4-hoff (nth r (get tr 'llse)) off)
+                           (tp4/tp4-hoff (nth r (get tr 'ltgt)) off) clen vl (fx* r vl) -100))) 60000)
+        (lm-tp4-chunks! ss tr (fx+ off clen) m))))
+
+  ;; Runs vocab-parallel TP4 chunked softmax+LM-head backward into dzfin + TP4 AllReduce + final RMSNorm bwd.
+  (def- lm-tp4-bwd! ((ss (list rt/RtSession)) (tr any) (seq i64)) -> i64 (!io !net !try)
+    (let* ((md (get tr 'model)) (c (get tr 'cfg)) (d (get c 'dim))
+           (hm0 (get tr 'hm0)) (hm1 (get tr 'hm1)) (has-h1 (get tr 'has-h1))
+           (m (get tr 'm)) (h0 (get tr 'h0)) (h1 (get tr 'h1)))
+      (lm-tp4-bwd-chunks! ss tr 0 m (fx= (get tr 'n-ch) 1))
+      (ar-sync-op! ss tr "sum" (get tr 'dzfin))
+      (tp4/tp4-rpc-each! ss (cmds4 r
+        (tp4/tp4-j (list "XFORM_RMSNORM_BWD" (nth r (get tr 'dzfin)) (nth r (get tr 'xfin0))
+                         (nth r (get md 'fnorm)) (nth r (get tr 'invf)) 0 (nth r (get h0 'dy)) 0 0 hm0 d 0))) 60000)
+      (if has-h1
+        (tp4/tp4-rpc-each! ss (cmds4 r
+          (tp4/tp4-j (list "XFORM_RMSNORM_BWD" (tp4/tp4-hoff (nth r (get tr 'dzfin)) (fx* hm0 d))
+                           (nth r (get tr 'xfin1)) (nth r (get md 'fnorm))
+                           (tp4/tp4-hoff (nth r (get tr 'invf)) hm0) 0 (nth r (get h1 'dy)) 0 0 hm1 d 0))) 60000)
+        nil)
+      (fx+ seq 1)))
+
+  ;; Chunk loop computing local RL_TP_SOFTMAX_BWD + local LM-head dX partial.
+  (def- lm-tp4-bwd-chunks! ((ss (list rt/RtSession)) (tr any) (off i64) (m i64) (reuse bool))
+    -> bool (!io !net !try)
+    (if (fx>= off m) t
+      (let* ((md (get tr 'model)) (c (get tr 'cfg)) (d (get c 'dim)) (vl (fx/ (get c 'vocab) 4))
+             (clen (imin (get tr 'lm-ch) (fx- m off))))
+        (if reuse nil
+          (tp4/tp4-rpc-each! ss (cmds4 r
+            (tp4/tp4-j (list "XFORM_GEMM" (tp4/tp4-hoff (nth r (get tr 'zfin)) (fx* off d))
+                             (nth r (get md 'lm)) (nth r (get tr 'logits))
+                             1 clen vl d 0 1 -1 -1 -1 -1 -1 -1 1.0 0.0))) 60000))
+        (tp4/tp4-rpc-each! ss (cmds4 r
+          (tp4/tp4-j (list "RL_TP_SOFTMAX_BWD" (nth r (get tr 'logits))
+                           (tp4/tp4-hoff (nth r (get tr 'tgts)) off)
+                           (tp4/tp4-hoff (nth r (get tr 'glse)) off)
+                           (tp4/tp4-hoff (nth r (get tr 'wts)) off)
+                           (nth r (get tr 'logits)) clen vl (fx* r vl) -100))) 60000)
+        (tp4/tp4-rpc-each! ss (cmds4 r
+          (tp4/tp4-j (list "XFORM_GEMM" (nth r (get tr 'logits)) (nth r (get md 'lm))
+                           (tp4/tp4-hoff (nth r (get tr 'dzfin)) (fx* off d))
+                           1 clen d vl 0 0 -1 -1 -1 -1 -1 -1 1.0 0.0))) 60000)
+        (lm-tp4-bwd-chunks! ss tr (fx+ off clen) m nil))))
+
+  ;; Runs zero-rematerialization attention backward for one half (hb-cur x seq = hm-cur) from dres -> dqkv.
+  (def- tr-attn-bwd-half! ((ss (list rt/RtSession)) (tr any) (ly any) (wo (list i64))
+                           (hh any) (sv any) (hb-cur i64) (hm-cur i64)) -> bool (!io !net !try)
+    (let* ((md (get tr 'model)) (c (get tr 'cfg)) (d (get c 'dim)) (hd (get c 'head-dim))
+           (hq (fx/ (get c 'n-heads) 4)) (hkv (fx/ (get c 'n-kv) 4))
+           (ql (fx* hq hd)) (kvl (fx* hkv hd)) (qw (fx+ ql (fx* 2 kvl)))
+           (sl (get tr 'seq)) (sc (f64/ 1.0 (f64sqrt (f64 hd)))))
+      (tp4/tp4-rpc-each! ss (cmds4 r
+        (tp4/tp4-j (list "XFORM_ROPE_FWD" (nth r (get sv 'attn)) 0 0 (nth r (get hh 'mrg)) 0 0 0 0
+                         hb-cur sl hq hd 0 1 0 0 ql 0 0))) 60000)
+      (lin-bwd! ss md wo (get ly 'lo) (get hh 'mrg) (get hh 'dres) (get hh 'h16) (get hh 'g16) (get hh 'dmrg) hm-cur d ql)
+      (tp4/tp4-rpc-each! ss (cmds4 r
+        (tp4/tp4-j (list "XFORM_ROPE_FWD" (nth r (get hh 'dmrg)) 0 0 (nth r (get hh 'dattn)) 0 0 0 0
+                         hb-cur sl hq hd 0 0 ql 1 0 0 0))) 60000)
+      (tp4/tp4-rpc-each! ss (cmds4 r
+        (tp4/tp4-j (list "FLASH_ATTN_TRAIN_BWD" (nth r (get sv 'q)) (nth r (get sv 'k)) (nth r (get sv 'v))
+                         (nth r (get sv 'attn)) (nth r (get hh 'dattn)) (nth r (get sv 'anorm))
+                         (nth r (get hh 'delta)) (nth r (get hh 'dq)) (nth r (get hh 'dk)) (nth r (get hh 'dv))
+                         hb-cur hq hkv sl sl hd sc 1))) 60000)
+      (tp4/tp4-rpc-each! ss (cmds4 r
+        (tp4/tp4-j (list "XFORM_ROPE_BWD" (nth r (get hh 'dq)) 0 0 (nth r (get hh 'dqkv)) 0 0
+                         (nth r (get tr 'cos)) (nth r (get tr 'sin)) hb-cur sl hq hd 1 1 0 0 qw 0 0))) 60000)
+      (tp4/tp4-rpc-each! ss (cmds4 r
+        (tp4/tp4-j (list "XFORM_ROPE_BWD" (nth r (get hh 'dk)) (nth r (get hh 'dv)) 0
+                         (tp4/tp4-hoff (nth r (get hh 'dqkv)) ql)
+                         (tp4/tp4-hoff (nth r (get hh 'dqkv)) (fx+ ql kvl)) 0
+                         (nth r (get tr 'cos)) (nth r (get tr 'sin)) hb-cur sl hkv hd 1 1 0 0 qw 0 0))) 60000)
+      t))
+
+  ;; Runs one layer backward across microbatch 0 (and microbatch 1 when has-h1) with cross-layer overlap.
+  (def- tr-bwd-layer! ((ss (list rt/RtSession)) (tr any) (ly any) (sv0 any) (sv1 any)
+                       (prev-ly any) (prev0 any) (prev1 any) (first-p bool)) -> bool (!io !net !try)
+    (let* ((md (get tr 'model)) (c (get tr 'cfg)) (d (get c 'dim)) (hd (get c 'head-dim))
+           (ql (fx* (fx/ (get c 'n-heads) 4) hd)) (kvl (fx* (fx/ (get c 'n-kv) 4) hd))
+           (qw (fx+ ql (fx* 2 kvl))) (fl (fx/ (get c 'ffn) 4)) (eps (get c 'eps))
+           (hb0 (get tr 'hb0)) (hb1 (get tr 'hb1)) (hm0 (get tr 'hm0)) (hm1 (get tr 'hm1))
+           (has-h1 (get tr 'has-h1))
+           (h0 (get tr 'h0)) (h1 (get tr 'h1)) (evs (get tr 'evs))
+           (ec0 (nth 0 evs)) (ea0 (nth 1 evs)) (ec1 (nth 2 evs)) (ea1 (nth 3 evs))
+           (em0 (nth 4 evs)) (eb0 (nth 5 evs)) (em1 (nth 6 evs)) (eb1 (nth 7 evs)))
+      (let ((wd (layer-w! ss tr ly 'dn-p 'dn-s 'dn-z 'dn-w d fl)))
+        (if (not first-p)
+          (progn
+            (ar-wait! ss eb0)
+            (tp4/tp4-rpc-each! ss (cmds4 r
+              (tp4/tp4-j (list "XFORM_RMSNORM_BWD" (nth r (get h0 'dz)) (nth r (get prev0 'x))
+                               (nth r (get prev-ly 'n1)) (nth r (get h0 'inv))
+                               (nth r (get h0 'dres)) (nth r (get h0 'dy)) 0 0 hm0 d 0))) 60000))
+          nil)
+        (tp4/tp4-rpc-each! ss (cmds4 r
+          (tp4/tp4-j (list "XFORM_SWIGLU_FWD" (nth r (get sv0 'gu)) (tp4/tp4-hoff (nth r (get sv0 'gu)) fl)
+                           (nth r (get h0 'act)) hm0 fl (fx* 2 fl)))) 60000)
+        (lin-bwd! ss md wd (get ly 'ld) (get h0 'act) (get h0 'dy) (get h0 'h16) (get h0 'g16) (get h0 'dact) hm0 d fl)
+        (tp4/tp4-rpc-each! ss (cmds4 r
+          (tp4/tp4-j (list "XFORM_SWIGLU_BWD" (nth r (get sv0 'gu)) (tp4/tp4-hoff (nth r (get sv0 'gu)) fl)
+                           (nth r (get h0 'dact)) (nth r (get h0 'dgu)) (tp4/tp4-hoff (nth r (get h0 'dgu)) fl)
+                           hm0 fl (fx* 2 fl) (fx* 2 fl)))) 60000)
+        (if has-h1
+          (progn
+            (if (not first-p)
+              (progn
+                (ar-wait! ss eb1)
+                (tp4/tp4-rpc-each! ss (cmds4 r
+                  (tp4/tp4-j (list "XFORM_RMSNORM_BWD" (nth r (get h1 'dz)) (nth r (get prev1 'x))
+                                   (nth r (get prev-ly 'n1)) (nth r (get h1 'inv))
+                                   (nth r (get h1 'dres)) (nth r (get h1 'dy)) 0 0 hm1 d 0))) 60000))
+              nil)
+            (tp4/tp4-rpc-each! ss (cmds4 r
+              (tp4/tp4-j (list "XFORM_SWIGLU_FWD" (nth r (get sv1 'gu)) (tp4/tp4-hoff (nth r (get sv1 'gu)) fl)
+                               (nth r (get h1 'act)) hm1 fl (fx* 2 fl)))) 60000)
+            (lin-bwd! ss md wd (get ly 'ld) (get h1 'act) (get h1 'dy) (get h1 'h16) (get h1 'g16) (get h1 'dact) hm1 d fl)
+            (tp4/tp4-rpc-each! ss (cmds4 r
+              (tp4/tp4-j (list "XFORM_SWIGLU_BWD" (nth r (get sv1 'gu)) (tp4/tp4-hoff (nth r (get sv1 'gu)) fl)
+                               (nth r (get h1 'dact)) (nth r (get h1 'dgu)) (tp4/tp4-hoff (nth r (get h1 'dgu)) fl)
+                               hm1 fl (fx* 2 fl) (fx* 2 fl)))) 60000))
+          nil))
+      (let ((wg (layer-w! ss tr ly 'gu-p 'gu-s 'gu-z 'gu-w (fx* 2 fl) d)))
+        (tp4/tp4-rpc-each! ss (cmds4 r
+          (tp4/tp4-j (list "XFORM_RMSNORM_FWD" (nth r (get sv0 'res)) (nth r (get ly 'n2))
+                           (nth r (get h0 'z)) (nth r (get h0 'inv)) hm0 d eps))) 60000)
+        (lin-bwd! ss md wg (get ly 'lg) (get h0 'z) (get h0 'dgu) (get h0 'h16) (get h0 'g16) (get h0 'dz) hm0 (fx* 2 fl) d)
+        (ar-async! ss (get h0 'dz) ec0 ea0)
+        (if has-h1
+          (progn
+            (tp4/tp4-rpc-each! ss (cmds4 r
+              (tp4/tp4-j (list "XFORM_RMSNORM_FWD" (nth r (get sv1 'res)) (nth r (get ly 'n2))
+                               (nth r (get h1 'z)) (nth r (get h1 'inv)) hm1 d eps))) 60000)
+            (lin-bwd! ss md wg (get ly 'lg) (get h1 'z) (get h1 'dgu) (get h1 'h16) (get h1 'g16) (get h1 'dz) hm1 (fx* 2 fl) d)
+            (ar-async! ss (get h1 'dz) ec1 ea1))
+          nil))
+      (let ((wo (layer-w! ss tr ly 'o-p 'o-s 'o-z 'o-w d ql)))
+        (ar-wait! ss ea0)
+        (tp4/tp4-rpc-each! ss (cmds4 r
+          (tp4/tp4-j (list "XFORM_RMSNORM_BWD" (nth r (get h0 'dz)) (nth r (get sv0 'res)) (nth r (get ly 'n2))
+                           (nth r (get h0 'inv)) (nth r (get h0 'dy)) (nth r (get h0 'dres)) 0 0 hm0 d 0))) 60000)
+        (tr-attn-bwd-half! ss tr ly wo h0 sv0 hb0 hm0)
+        (if has-h1
+          (progn
+            (ar-wait! ss ea1)
+            (tp4/tp4-rpc-each! ss (cmds4 r
+              (tp4/tp4-j (list "XFORM_RMSNORM_BWD" (nth r (get h1 'dz)) (nth r (get sv1 'res)) (nth r (get ly 'n2))
+                               (nth r (get h1 'inv)) (nth r (get h1 'dy)) (nth r (get h1 'dres)) 0 0 hm1 d 0))) 60000)
+            (tr-attn-bwd-half! ss tr ly wo h1 sv1 hb1 hm1))
+          nil))
+      (let ((wq (layer-w! ss tr ly 'qkv-p 'qkv-s 'qkv-z 'qkv-w qw d)))
+        (tp4/tp4-rpc-each! ss (cmds4 r
+          (tp4/tp4-j (list "XFORM_RMSNORM_FWD" (nth r (get sv0 'x)) (nth r (get ly 'n1))
+                           (nth r (get h0 'z)) (nth r (get h0 'inv)) hm0 d eps))) 60000)
+        (lin-bwd! ss md wq (get ly 'lq) (get h0 'z) (get h0 'dqkv) (get h0 'h16) (get h0 'g16) (get h0 'dz) hm0 qw d)
+        (ar-async! ss (get h0 'dz) em0 eb0)
+        (if has-h1
+          (progn
+            (tp4/tp4-rpc-each! ss (cmds4 r
+              (tp4/tp4-j (list "XFORM_RMSNORM_FWD" (nth r (get sv1 'x)) (nth r (get ly 'n1))
+                               (nth r (get h1 'z)) (nth r (get h1 'inv)) hm1 d eps))) 60000)
+            (lin-bwd! ss md wq (get ly 'lq) (get h1 'z) (get h1 'dqkv) (get h1 'h16) (get h1 'g16) (get h1 'dz) hm1 qw d)
+            (ar-async! ss (get h1 'dz) em1 eb1))
+          nil))
+      t))
+
+  ;; Collects rank rk's handle IDs from list of 4-rank handle tuples as CSV.
+  (def- rank-csv ((hs (list (list i64))) (rk i64) (acc (list i64))) -> str
+    (if (null hs) (tp4/tp4-csv (reverse acc))
+      (rank-csv (cdr hs) rk (cons (nth rk (car hs)) acc))))
+
+  ;; Flushes accumulated replicated LoRA grad handles via fused NCCL_BUCKET_ALLREDUCE_ASYNC.
+  (def- flush-rep-bucket! ((ss (list rt/RtSession)) (tr any) (rep (list (list i64)))) -> bool (!io !net !try)
+    (if (null rep) t
+      (let ((evr (nth 8 (get tr 'evs))) (n (length rep)))
+        (tp4/tp4-rpc-each! ss (cmds4 r (cat "EVENT_RECORD " (str (nth r evr)) " 0")) 30000)
+        (tp4/tp4-rpc-each! ss (cmds4 r
+          (tp4/tp4-j (list "NCCL_BUCKET_ALLREDUCE_ASYNC" 0 "sum" (nth r evr) 0 n (rank-csv rep r nil)))) 60000)
+        t)))
+
+  ;; Runs backward from layer idx down to 0, flushing async replicated LoRA grad buckets every 8 layers.
+  ;; Note: embed is frozen, so layer 0's final dz1 ARs are skipped cleanly via comm-join!
+  (def- tr-bwd-layers! ((ss (list rt/RtSession)) (tr any) (idx i64) (nl i64) (cnt i64) (rep (list (list i64))))
+    -> bool (!io !net !try)
+    (if (fx< idx 0)
+      (flush-rep-bucket! ss tr rep)
+      (let* ((ls (get (get tr 'model) 'layers)) (ly (nth idx ls)) (has-h1 (get tr 'has-h1))
+             (sv0 (nth idx (get tr 's0)))
+             (sv1 (if has-h1 (nth idx (get tr 's1)) nil))
+             (first-p (fx= idx (fx- nl 1)))
+             (ply (if first-p nil (nth (fx+ idx 1) ls)))
+             (p0 (if first-p nil (nth (fx+ idx 1) (get tr 's0))))
+             (p1 (if (or first-p (not has-h1)) nil (nth (fx+ idx 1) (get tr 's1)))))
+        (tr-bwd-layer! ss tr ly sv0 sv1 ply p0 p1 first-p)
+        (let ((rep1 (append (gm/grpo70-layer-rep-grads ly) rep)) (cnt1 (fx+ cnt 1)))
+          (if (or (fx>= cnt1 8) (fx= idx 0))
+            (progn (flush-rep-bucket! ss tr rep1) (tr-bwd-layers! ss tr (fx- idx 1) nl 0 nil))
+            (tr-bwd-layers! ss tr (fx- idx 1) nl cnt1 rep1))))))
+
+  ;; Orders stream 0 after all pending async LoRA gradient collectives on comm_stream (-1).
+  (def- comm-join! ((ss (list rt/RtSession)) (tr any)) -> bool (!io !net !try)
+    (let ((evj (nth 7 (get tr 'evs))))
+      (tp4/tp4-rpc-each! ss (cmds4 r (cat "EVENT_RECORD " (str (nth r evj)) " -1")) 30000)
+      (tp4/tp4-rpc-each! ss (cmds4 r (cat "STREAM_WAIT_EVENT 0 " (str (nth r evj)))) 30000)
+      t))
+
+  ;; ---------------------------------------------------------------------------
+  ;; High-Level Public APIs: Ref/Actor Logprobs, DPO Step, GRPO Step & Pure-Host Math
+  ;; ---------------------------------------------------------------------------
+
+  ;; Computes exact TP4 vocab-parallel reference logprobs (alpha=0 bypass): returns (f32-vec . ref-ms).
+  (def grpo70-ref-logprobs! ((ss (list rt/RtSession)) (tr any) (tokens (list i64)) (targets (list i64)))
+    -> (pair f32-vec f64) (!io !fs !fs-ro !net !try)
+    (let ((t0 (now-ms)))
+      (upload-i32-all! ss (get tr 'toks) tokens)
+      (upload-i32-all! ss (get tr 'tgts) targets)
+      (run-backbone-fwd! ss tr t)
+      (lm-tp4-logprobs! ss tr (get tr 'lpr) 70000)
+      (tp4/tp4-rpc-all! ss "SYNC" 60000)
+      (let ((ms (f64- (now-ms) t0))
+            (v (ok! "dl lpr" (rt/rt-download-f32 (nth 0 ss) (nth 0 (get tr 'lpr))))))
+        (cons v ms))))
+
+  ;; Computes exact TP4 vocab-parallel actor logprobs (live LoRA active): returns (f32-vec . act-ms).
+  (def grpo70-actor-logprobs! ((ss (list rt/RtSession)) (tr any) (tokens (list i64)) (targets (list i64)))
+    -> (pair f32-vec f64) (!io !fs !fs-ro !net !try)
+    (let ((t0 (now-ms)))
+      (upload-i32-all! ss (get tr 'toks) tokens)
+      (upload-i32-all! ss (get tr 'tgts) targets)
+      (run-backbone-fwd! ss tr nil)
+      (lm-tp4-logprobs! ss tr (get tr 'lpt) 71000)
+      (tp4/tp4-rpc-all! ss "SYNC" 60000)
+      (let ((ms (f64- (now-ms) t0))
+            (v (ok! "dl lpt" (rt/rt-download-f32 (nth 0 ss) (nth 0 (get tr 'lpt))))))
+        (cons v ms))))
+
+  ;; Runs one complete 4-GPU TP4 DPO step (H2D upload + ref bypass + policy fwd/bwd + global clip + AdamW + shadow sync).
+  (def grpo70-dpo-step! ((ss (list rt/RtSession)) (tr any) (tokens (list i64)) (targets (list i64))
+                         (beta f64) (lr f64)) -> (map str f64) (!io !fs !fs-ro !net !try)
+    (let ((m (get tr 'm)))
+      (if (not (fx= (fxmod (get tr 'batch) 2) 0))
+        (error "grpo70-dpo-step!: batch must be even (2 * n_pairs)")
+        nil)
+      (if (or (not (fx= (length tokens) m)) (not (fx= (length targets) m)))
+        (error "grpo70-dpo-step!: tokens/targets length mismatch")
+        nil)
+      (if (or (not (num/f64-finite-p beta)) (f64< beta 0.0)
+              (not (num/f64-finite-p lr)) (f64< lr 0.0))
+        (error "grpo70-dpo-step!: beta and lr must be finite and >= 0")
+        nil))
+    (let ((t-ref0 (now-ms)))
+      (upload-i32-all! ss (get tr 'toks) tokens)
+      (upload-i32-all! ss (get tr 'tgts) targets)
+      (run-backbone-fwd! ss tr t)
+      (lm-tp4-logprobs! ss tr (get tr 'lpr) 72000)
+      (tp4/tp4-rpc-all! ss "SYNC" 60000)
+      (let ((ref-ms (f64- (now-ms) t-ref0)) (t-pol0 (now-ms)) (md (get tr 'model)))
+        (gm/grpo70-zero-grads! ss md)
+        (run-backbone-fwd! ss tr nil)
+        (lm-tp4-logprobs! ss tr (get tr 'lpt) 73000)
+        (let* ((lpt (ok! "dl lpt" (rt/rt-download-f32 (nth 0 ss) (nth 0 (get tr 'lpt)))))
+               (lpr (ok! "dl lpr" (rt/rt-download-f32 (nth 0 ss) (nth 0 (get tr 'lpr)))))
+               (dw (grpo70-dpo-weights lpt lpr targets (get tr 'seq) (fx/ (get tr 'batch) 2) beta)))
+          (upload-f32-vec-all! ss (get tr 'wts) (nth 5 dw))
+          (lm-tp4-bwd! ss tr 74000)
+          (let ((nl (get (get tr 'cfg) 'n-layers)))
+            (tr-bwd-layers! ss tr (fx- nl 1) nl 0 nil))
+          (comm-join! ss tr)
+          (gm/grpo70-optim-step! ss md lr 0.01 1.0)
+          (tp4/tp4-rpc-all! ss "SYNC" 60000)
+          (let ((pol-ms (f64- (now-ms) t-pol0)))
+            (map "loss" (nth 0 dw) "margin" (nth 3 dw) "accuracy" (nth 4 dw)
+                 "ref_ms" ref-ms "pol_ms" pol-ms))))))
+
+  ;; Counts valid (>= 0) target tokens, matching GPU RL_TP_* ignore semantics (y == ignore_idx || y < 0).
+  (def- count-valid ((ts (list i64)) (acc i64)) -> i64
+    (if (null ts) acc (count-valid (cdr ts) (if (fx< (car ts) 0) acc (fx+ acc 1)))))
+
+  ;; Runs one complete 4-GPU TP4 GRPO step (H2D upload + ref bypass + policy fwd + fused GRPO/KL + zero-remat bwd + AdamW).
+  (def grpo70-grpo-step! ((ss (list rt/RtSession)) (tr any) (tokens (list i64)) (targets (list i64))
+                          (adv-per-tok (list f64)) (clip-eps f64) (beta-kl f64) (lr f64))
+    -> (map str f64) (!io !fs !fs-ro !net !try)
+    (let* ((m (get tr 'm))
+           (_len (if (and (fx= (length tokens) m) (fx= (length targets) m) (fx= (length adv-per-tok) m)) t
+                   (error "grpo70-grpo-step!: tokens/targets/adv-per-tok length mismatch")))
+           (_sc (if (and (num/f64-finite-p clip-eps) (not (f64< clip-eps 0.0))
+                         (num/f64-finite-p beta-kl) (not (f64< beta-kl 0.0))
+                         (num/f64-finite-p lr) (not (f64< lr 0.0))) t
+                  (error "grpo70-grpo-step!: clip-eps, beta-kl, and lr must be finite and >= 0")))
+           (t-ref0 (now-ms))
+           (nv (count-valid targets 0))
+           (inv-nv (if (fx> nv 0) (f64/ 1.0 (f64 nv)) 0.0)))
+      (upload-i32-all! ss (get tr 'toks) tokens)
+      (upload-i32-all! ss (get tr 'tgts) targets)
+      (upload-f32-all! ss (get tr 'adv) adv-per-tok)
+      (run-backbone-fwd! ss tr t)
+      (lm-tp4-logprobs! ss tr (get tr 'lpr) 75000)
+      (tp4/tp4-rpc-all! ss "SYNC" 60000)
+      (let ((ref-ms (f64- (now-ms) t-ref0)) (t-pol0 (now-ms)) (md (get tr 'model)))
+        (gm/grpo70-zero-grads! ss md)
+        (run-backbone-fwd! ss tr nil)
+        (lm-tp4-logprobs! ss tr (get tr 'lpt) 76000)
+        (tp4/tp4-rpc-each! ss (cmds4 r (tp4/tp4-j (list "SV_ZERO" (nth r (get tr 'met)) 4))) 30000)
+        (tp4/tp4-rpc-each! ss (cmds4 r
+          (tp4/tp4-j (list "RL_TP_GRPO_WEIGHTS" (nth r (get tr 'lpt)) 0 (nth r (get tr 'lpr))
+                           (nth r (get tr 'adv)) (nth r (get tr 'tgts)) (nth r (get tr 'wts))
+                           (nth r (get tr 'met)) m -100 clip-eps beta-kl inv-nv))) 60000)
+        (lm-tp4-bwd! ss tr 77000)
+        (let ((nl (get (get tr 'cfg) 'n-layers)))
+          (tr-bwd-layers! ss tr (fx- nl 1) nl 0 nil))
+        (comm-join! ss tr)
+        (gm/grpo70-optim-step! ss md lr 0.01 1.0)
+        (tp4/tp4-rpc-all! ss "SYNC" 60000)
+        (let* ((pol-ms (f64- (now-ms) t-pol0))
+               (mv (ok! "dl met" (rt/rt-download-f32 (nth 0 ss) (nth 0 (get tr 'met))))))
+          (map "loss" (f64 (at mv 0)) "kl" (f64 (at mv 1)) "pg_loss" (f64 (at mv 2))
+               "clip_frac" (f64 (at mv 3)) "ref_ms" ref-ms "pol_ms" pol-ms)))))
+
+  ;; ---------------------------------------------------------------------------
+  ;; Pure-Host GRPO Advantage Normalization, DPO Pair Weighting & Batch Packer
+  ;; ---------------------------------------------------------------------------
+
+  ;; Sums a list of f64 values (non-finite inputs propagate into the sum and trigger the cold handler).
+  (def- sum-f64 ((xs (list f64)) (acc f64)) -> f64
+    (if (null xs) acc (sum-f64 (cdr xs) (f64+ acc (car xs)))))
+
+  ;; Takes first n f64 elements.
+  (def- take-f64 ((xs (list f64)) (n i64) (acc (list f64))) -> (list f64)
+    (if (or (fx<= n 0) (null xs)) (reverse acc) (take-f64 (cdr xs) (fx- n 1) (cons (car xs) acc))))
+
+  ;; Drops first n f64 elements.
+  (def- drop-f64 ((xs (list f64)) (n i64)) -> (list f64)
+    (if (or (fx<= n 0) (null xs)) xs (drop-f64 (cdr xs) (fx- n 1))))
+
+  ;; Sums squared deviations (x - mean)^2.
+  (def- sum-sq ((xs (list f64)) (mu f64) (acc f64)) -> f64
+    (if (null xs) acc (let ((d (f64- (car xs) mu))) (sum-sq (cdr xs) mu (f64+ acc (f64* d d))))))
+
+  ;; Max absolute value across a finite f64 list, failing closed on any NaN/Inf element.
+  (def- max-abs-finite-f64 ((xs (list f64)) (mx f64)) -> f64
+    (if (null xs) mx
+      (let ((x (car xs)))
+        (if (not (f64= (f64- x x) 0.0))
+          (error "grpo70-advantages: non-finite reward")
+          (let ((ax (if (f64< x 0.0) (f64- 0.0 x) x)))
+            (max-abs-finite-f64 (cdr xs) (if (f64> ax mx) ax mx)))))))
+
+  ;; Scales every element of xs by inv into a fresh list.
+  (def- scale-f64 ((xs (list f64)) (inv f64) (acc (list f64))) -> (list f64)
+    (if (null xs) (reverse acc) (scale-f64 (cdr xs) inv (cons (f64* (car xs) inv) acc))))
+
+  ;; Normalizes one group of rewards onto reversed accumulator acc: (r_i - mean) / den.
+  (def- norm-grp-rev ((grp (list f64)) (mu f64) (den f64) (acc (list f64))) -> (list f64)
+    (if (null grp) acc (norm-grp-rev (cdr grp) mu den (cons (f64/ (f64- (car grp) mu) den) acc))))
+
+  ;; Cold overflow-safe scaled normalization for large-magnitude finite reward groups (rejects NaN/Inf).
+  (def- norm-grp-scaled-rev ((grp (list f64)) (n f64) (acc (list f64))) -> (list f64)
+    (let ((mx (max-abs-finite-f64 grp 0.0)))
+      (if (f64= mx 0.0)
+        (rep-f64 0.0 (length grp) acc)
+        (let* ((us (scale-f64 grp (f64/ 1.0 mx) nil))
+               (mu (f64/ (sum-f64 us 0.0) n))
+               (sd (f64sqrt (f64/ (sum-sq us mu 0.0) n))))
+          (if (f64= sd 0.0)
+            (rep-f64 0.0 (length grp) acc)
+            (norm-grp-rev us mu (f64+ sd (f64/ 0.000001 mx)) acc))))))
+
+  ;; Computes group-relative normalized GRPO advantages A_i = (r_i - mean_g) / (std_g + 1e-6).
+  (def grpo70-advantages ((rewards (list f64)) (g i64)) -> (list f64)
+    (if (fx<= g 0) nil (reverse (adv-go rewards g nil))))
+
+  ;; Tail-recursive O(N) group splitter for grpo70-advantages (zero hot-path overhead, overflow-safe & NaN-checked).
+  (def- adv-go ((rem (list f64)) (g i64) (acc (list f64))) -> (list f64)
+    (if (null rem) acc
+      (let* ((grp (take-f64 rem g nil)) (n (f64 (imax 1 (length grp))))
+             (mu (f64/ (sum-f64 grp 0.0) n))
+             (ssq (sum-sq grp mu 0.0))
+             (acc1 (if (f64= (f64- ssq ssq) 0.0)
+                     (norm-grp-rev grp mu (f64+ (f64sqrt (f64/ ssq n)) 0.000001) acc)
+                     (norm-grp-scaled-rev grp n acc))))
+        (adv-go (drop-f64 rem g) g acc1))))
+
+  ;; Expands per-sequence advantages [B] into per-token advantages [B * seq].
+  (def grpo70-expand-adv ((seq-advs (list f64)) (seq i64)) -> (list f64)
+    (if (fx<= seq 0) nil (exp-adv-go seq-advs seq nil)))
+
+  ;; Tail expander repeating each sequence advantage seq times.
+  (def- exp-adv-go ((xs (list f64)) (seq i64) (acc (list f64))) -> (list f64)
+    (if (null xs) (reverse acc) (exp-adv-go (cdr xs) seq (rep-f64 (car xs) seq acc))))
+
+  ;; Prepends f64 v k times onto acc.
+  (def- rep-f64 ((v f64) (k i64) (acc (list f64))) -> (list f64)
+    (if (fx<= k 0) acc (rep-f64 v (fx- k 1) (cons v acc))))
+
+  ;; Numerically stable softplus(x) = log(1 + exp(x)).
+  (def- softplus ((x f64)) -> f64
+    (if (f64> x 0.0) (f64+ x (mp/log (f64+ 1.0 (mp/exp (f64- 0.0 x))))) (mp/log (f64+ 1.0 (mp/exp x)))))
+
+  ;; Numerically stable sigmoid(x) = 1 / (1 + exp(-x)).
+  (def- sigmoid ((x f64)) -> f64
+    (if (not (f64< x 0.0)) (f64/ 1.0 (f64+ 1.0 (mp/exp (f64- 0.0 x))))
+      (let ((ex (mp/exp x))) (f64/ ex (f64+ 1.0 ex)))))
+
+  ;; Converts i64 list into i64-vec.
+  (def- list->i64v ((xs (list i64))) -> i64-vec
+    (let (((v !i64-vec) (i64-vec-make (length xs) 0))) (fill-i64v xs v 0)))
+
+  ;; Tail filler for list->i64v.
+  (def- fill-i64v ((xs (list i64)) (v !i64-vec) (i i64)) -> !i64-vec
+    (if (null xs) v (let (((v1 !i64-vec) (put v i (car xs)))) (fill-i64v (cdr xs) v1 (fx+ i 1)))))
+
+  ;; Sums (lpt[i] - lpr[i]) over [i, end) ignoring negative targets (y < 0); non-finite values propagate to margin check.
+  (def- sum-diff ((lpt f32-vec) (lpr f32-vec) (tv i64-vec) (i i64) (end i64) (acc f64)) -> f64
+    (if (fx>= i end) acc
+      (let ((d (if (fx< (i64-vec-ref tv i) 0) 0.0 (f64- (f64 (at lpt i)) (f64 (at lpr i))))))
+        (sum-diff lpt lpr tv (fx+ i 1) end (f64+ acc d)))))
+
+  ;; Writes scalar weight w into wv[i..end) for non-ignored (y >= 0) tokens.
+  (def- fill-w ((tv i64-vec) (wv !f32-vec) (i i64) (end i64) (w f64)) -> !f32-vec
+    (if (fx>= i end) wv
+      (let (((w1 !f32-vec) (put wv i (if (fx< (i64-vec-ref tv i) 0) 0.0 w))))
+        (fill-w tv w1 (fx+ i 1) end w))))
+
+  ;; Computes exact DPO loss, rewards, margin, accuracy, and per-token weights for n-pairs.
+  (def grpo70-dpo-weights ((lpt f32-vec) (lpr f32-vec) (targets (list i64)) (seq i64)
+                           (n-pairs i64) (beta f64)) -> (list any)
+    (if (or (fx<= n-pairs 0) (fx<= seq 0) (not (f64= (f64- beta beta) 0.0)) (f64< beta 0.0))
+      (error "grpo70-dpo-weights: invalid n-pairs, seq, or beta")
+      nil)
+    (let* ((need (fx* (fx* 2 n-pairs) seq))
+           (tv (list->i64v targets))
+           (_sz (if (and (fx>= (len lpt) need) (fx>= (len lpr) need) (fx>= (len tv) need)) t
+                  (error "grpo70-dpo-weights: lpt/lpr/targets length smaller than 2*n-pairs*seq")))
+           ((wv !f32-vec) (f32-vec-make need 0.0)))
+      (dpo-w-go lpt lpr tv wv 0 n-pairs seq beta 0.0 0.0 0.0 0.0 0.0)))
+
+  ;; Tail accumulator over preference pairs.
+  (def- dpo-w-go ((lpt f32-vec) (lpr f32-vec) (tv i64-vec) (wv !f32-vec) (p i64) (np i64) (seq i64)
+                  (beta f64) (sl f64) (srw f64) (srl f64) (sm f64) (sa f64)) -> (list any)
+    (if (fx>= p np)
+      (let ((inv (f64/ 1.0 (f64 (imax 1 np)))))
+        (list (f64* sl inv) (f64* srw inv) (f64* srl inv) (f64* sm inv) (f64* sa inv) wv))
+      (let* ((w0 (fx* (fx* 2 p) seq)) (w1 (fx+ w0 seq)) (l0 w1) (l1 (fx+ l0 seq))
+             (rw (f64* beta (sum-diff lpt lpr tv w0 w1 0.0)))
+             (rl (f64* beta (sum-diff lpt lpr tv l0 l1 0.0)))
+             (u (f64- rw rl))
+             (_fu (if (f64= (f64- u u) 0.0) t (error "grpo70-dpo-weights: non-finite logprob or reward margin")))
+             (lp (softplus (f64- 0.0 u)))
+             (pw (f64* (f64/ beta (f64 np)) (sigmoid (f64- 0.0 u))))
+             ((wv1 !f32-vec) (fill-w tv wv w0 w1 pw))
+             ((wv2 !f32-vec) (fill-w tv wv1 l0 l1 (f64- 0.0 pw))))
+        (dpo-w-go lpt lpr tv wv2 (fx+ p 1) np seq beta (f64+ sl lp) (f64+ srw rw) (f64+ srl rl)
+                  (f64+ sm u) (f64+ sa (if (f64> u 0.0) 1.0 0.0))))))
+
+  ;; Pads or trims xs to target-len with pad-val.
+  (def- pad-i64 ((xs (list i64)) (rem i64) (pad i64) (acc (list i64))) -> (list i64)
+    (cond ((fx<= rem 0) (reverse acc))
+          ((null xs) (pad-i64 nil (fx- rem 1) pad (cons pad acc)))
+          (t (pad-i64 (cdr xs) (fx- rem 1) pad (cons (car xs) acc)))))
+
+  ;; Masks target indices outside [vstart, vend) to -100.
+  (def- mask-tgts ((xs (list i64)) (i i64) (seq i64) (vs i64) (ve i64) (acc (list i64))) -> (list i64)
+    (if (fx>= i seq) (reverse acc)
+      (let ((tk (if (null xs) -100 (car xs))) (rs (if (null xs) nil (cdr xs))))
+        (mask-tgts rs (fx+ i 1) seq vs ve (cons (if (and (fx>= i vs) (fx< i ve)) tk -100) acc)))))
+
+  ;; Reverses xs onto acc.
+  (def- rev-onto ((xs (list i64)) (acc (list i64))) -> (list i64)
+    (if (null xs) acc (rev-onto (cdr xs) (cons (car xs) acc))))
+
+  ;; Packs P non-empty prompts (replicated G times) and P*G completions into flat (tokens . targets) of length P*G*seq.
+  (def grpo70-pack-batch ((prompts (list (list i64))) (comps (list (list i64))) (g i64) (seq i64) (pad i64))
+    -> (pair (list i64) (list i64))
+    (cond
+      ((or (fx<= g 0) (fx<= seq 0)) (cons nil nil))
+      ((not (fx= (length comps) (fx* (length prompts) g)))
+       (error "grpo70-pack-batch: completions count must equal prompts * g"))
+      (t (pack-go prompts comps 0 g seq pad nil nil))))
+
+  ;; Tail packer over prompts x G rollouts, rejecting empty prompts fail-closed.
+  (def- pack-go ((ps (list (list i64))) (cs (list (list i64))) (k i64) (g i64) (seq i64) (pad i64)
+                 (ta (list i64)) (ga (list i64))) -> (pair (list i64) (list i64))
+    (cond ((or (null ps) (null cs)) (cons (reverse ta) (reverse ga)))
+          ((fx>= k g) (pack-go (cdr ps) cs 0 g seq pad ta ga))
+          (t (let* ((pr (car ps)) (co (car cs)) (plen (length pr)) (clen (length co))
+                    (_ep (if (fx> plen 0) t (error "grpo70-pack-batch: empty prompt")))
+                    (full (append pr co))
+                    (toks (pad-i64 full seq pad nil))
+                    (tgts (mask-tgts (if (null full) nil (cdr full)) 0 seq (fx- plen 1) (fx+ (fx- plen 1) clen) nil)))
+               (pack-go ps (cdr cs) (fx+ k 1) g seq pad (rev-onto toks ta) (rev-onto tgts ga)))))))

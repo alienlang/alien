@@ -1,0 +1,648 @@
+#!/usr/bin/env alien-run
+;;; AlienOS multi-domain /dev/kvm hardware-MMU microkernel benchmark driver (Linux x86-64; run from the repo root).
+;;; Usage: alien-run --lib-dir lib bench/alien_os/run_kvm_md_bench.aln WORK [ROUNDS [ITERS [CPU0 [CPU1 [OUT_JSON [OUT_SVG]]]]]]
+;;; Builds the Typed Alien-S kernel image and the C VMM (kvm_md/) in WORK, runs ALIEN_KVM_MD_PROCS (default 3)
+;;; independent VMM processes (vCPU 0 and the host Linux arms on CPU0, vCPU 1 and cross-core peers on CPU1),
+;;; runs the AlienOS Layer-2 ACR actor arms on the same CPUs, checks that every arm of a workload agrees on its
+;;; checksum, prints the tables and optionally writes OUT_JSON and OUT_SVG. Without /dev/kvm (or with
+;;; ALIEN_KVM_MD_NO_KVM=1) the guest arms report [SKIP]; the single-address-space and host arms still run.
+
+(import sh :as sh)
+(import str :as s)
+(import sjson :as j)
+
+;; Workloads in report order.
+(def- workloads () -> (list str)
+  (list "cr3_pcid_ipc" "pf_demand_page" "fault_respawn" "virtio_mmio_io" "virtio_mmio_io_poll"
+        "smp_tlb_shootdown" "smp_ipc" "smp_ipc_poll"))
+
+;; One-line description of what one iteration of a workload does.
+(def- wl-desc ((wl str)) -> str
+  (cond
+    ((equal wl "cr3_pcid_ipc") "A->B->A call: 2 SYSCALL+CapSlot+IpcRing+CR3 switch+SYSRET")
+    ((equal wl "pf_demand_page") "Ring-3 #PF -> frame alloc+PTE+zero -> IRETQ, unmap+INVLPG")
+    ((equal wl "fault_respawn") "B faults (#PF/#GP) -> revoke caps, reclaim frames, rebuild, respawn")
+    ((equal wl "virtio_mmio_io") "512 B write+read, doorbell + InterruptStatus read/ACK (6 exits)")
+    ((equal wl "virtio_mmio_io_poll") "512 B write+read, doorbell + used-ring poll (2 exits)")
+    ((equal wl "smp_tlb_shootdown") "PTE retarget + xAPIC IPI, remote INVLPG + ack")
+    ((equal wl "smp_ipc") "cross-core request via ring + xAPIC IPI, reply ring")
+    (t "cross-core request/reply via shared rings, polling server")))
+
+;; Hardware arms of a workload: floor (\"\" when none), AlienOS, C.
+(def- hw-arms ((wl str)) -> (list str)
+  (cond
+    ((equal wl "cr3_pcid_ipc") (list "floor_pcid" "aos_pcid" "c_pcid"))
+    ((equal wl "pf_demand_page") (list "floor_exc" "aos" "c"))
+    ((equal wl "fault_respawn") (list "" "aos" "c"))
+    ((equal wl "smp_ipc_poll") (list "floor_poll" "aos" "c"))
+    ((s/starts-with wl "virtio") (list "floor_mmio" "aos" "c"))
+    (t (list "floor_ipi" "aos" "c"))))
+
+;; Linux sample workloads pooled as the comparison set of a workload.
+(def- linux-set ((wl str)) -> (list str)
+  (cond
+    ((equal wl "smp_ipc_poll") (list "smp_ipc" "smp_ipc_poll"))
+    ((s/starts-with wl "virtio") (list "virtio_mmio_io"))
+    (t (list wl))))
+
+;; The host Linux arm doing the closest equivalent work: the virtio device is a RAM disk, so its analog is
+;; the page cache (tmpfs); the TLB analog performs a real remote shootdown. Other columns add context.
+(def- linux-matched ((wl str)) -> str
+  (cond
+    ((equal wl "cr3_pcid_ipc") "pipe2_1core")
+    ((equal wl "pf_demand_page") "mmap_touch_munmap")
+    ((equal wl "fault_respawn") "fork_segv_waitpid")
+    ((s/starts-with wl "virtio") "pwrite_pread_tmpfs")
+    ((equal wl "smp_tlb_shootdown") "mprotect_ro_xcore")
+    ((equal wl "smp_ipc") "futex_2core")
+    (t "shm_spin_2core")))
+
+;; Runs a bounded subprocess, returning stdout or raising with its diagnostics.
+(def- run ((secs i64) (argv (list str))) -> str (!fs-ro !exec !io)
+  (let ((r (sh/exec-timeout secs nil argv "")))
+    (if (= (at r 0) 0)
+      (at r 1)
+      (progn
+        (print-err (cat (str argv) ": " (at r 1) (at r 2)))
+        (error (cat "benchmark subprocess exited " (str (at r 0))))))))
+
+;; Emits the Typed Alien-S multi-domain kernel image with the assembled compiler; returns the image path.
+(def- build-aos ((work str)) -> str (!fs-ro !fs !exec !io)
+  (let* ((src (cat work "/emit.aln"))
+         (driver (cat work "/emit"))
+         (elf (cat work "/aos.elf"))
+         (offsets (cat work "/offsets.txt")))
+    (write-file src (bytes-concat (list (read-file "src/xa_compiler_all.aln") "\n"
+                                       (read-file "tests/alien_s_os_selftest.aln") "\n"
+                                       (read-file "bench/alien_os/kvm/kvm_os_inline.aln") "\n"
+                                       (read-file "bench/alien_os/kvm/kvm_os_kernels.aln") "\n"
+                                       (read-file "bench/alien_os/kvm_md/kvm_md_kernels.aln"))))
+    (run 900 (list "./build/alien-compiler" "--call" "xa-compile-air-m4b-elf-packed"
+                   "--aln-file-arg" src "--out-elf" driver))
+    (if (not (equal (s/trim (run 300 (list driver "--call" "xa-os-kmd-emit" "--args"
+                                           (str (list elf offsets "inline-opt-align")))))
+                    "\"ok\""))
+      (error "could not emit the Alien-S kernel image"))
+    elf))
+
+;; Compiles the VMM, the Ring-0 stubs, the C kernel twin and the Linux arms with gcc -O3.
+(def- build-vmm ((work str) (gcc str)) -> str (!fs-ro !exec !io)
+  (let ((vmm (cat work "/kvm_md_bench"))
+        (d "bench/alien_os/kvm_md/"))
+    (run 300 (list gcc "-std=gnu11" "-O3" "-Wall" "-Wextra" "-Werror" "-no-pie" "-fno-stack-protector" "-pthread"
+                   (cat d "kvm_md_bench.c") (cat d "kvm_md_linux.c") (cat d "kvm_md_stubs.S") "-o" vmm))
+    vmm))
+
+;; Builds the Layer-2 ACR actor workloads (bench/alien_os/actors.aln), or nil with a [SKIP] line.
+(def- build-acr ((work str)) -> (? str) (!fs-ro !exec !io)
+  (if (not (sh/exec-p "./build/alien"))
+    (progn (print "[SKIP] AlienOS Layer-2 ACR arms: build/alien not found") nil)
+    (let ((out (cat work "/acr")))
+      (run 600 (list "./build/alien" "--acr" "-O2" "--target" "x86-64-linux" "--lib-dir" "lib"
+                     "--file" "bench/alien_os/actors.aln" "--out-elf" out))
+      out)))
+
+;; One parsed sample: raw cycles and wall nanoseconds keyed by "group workload arm".
+(struct Sample (key str) (group str) (wl str) (arm str) (iters i64) (ops i64) (cycles i64) (ns i64) (sum str))
+
+;; Parses one SAMPLE line, raising on any malformed field.
+(def- parse-sample ((line str) (w (list str))) -> Sample
+  (let* ((ok (= (length w) 10))
+         (iters (if ok (s/parse-uint (nth 5 w)) nil))
+         (ops (if ok (s/parse-uint (nth 6 w)) nil))
+         (cycles (if ok (s/parse-uint (nth 7 w)) nil))
+         (ns (if ok (s/parse-uint (nth 8 w)) nil)))
+    (if (or (null iters) (null ops) (null cycles) (null ns) (< iters 1))
+      (error (cat "malformed VMM line: " line))
+      (make-sample (cat (nth 1 w) " " (nth 2 w) " " (nth 3 w)) (nth 1 w) (nth 2 w) (nth 3 w)
+                   iters ops cycles ns (nth 9 w)))))
+
+;; Accumulated output: metadata, skip reasons, first-seen sample keys and samples by key.
+(struct Parsed (meta map) (skips (list str)) (keys (list str)) (samples map))
+
+;; True when `x` occurs in `xs` (skip reasons repeat once per VMM process).
+(def- has-str ((xs (list str)) (x str)) -> bool
+  (cond
+    ((null xs) nil)
+    ((equal (car xs) x) t)
+    (t (has-str (cdr xs) x))))
+
+;; Adds one sample under its key, remembering first-seen key order.
+(def- add-sample ((p Parsed) (smp Sample)) -> Parsed
+  (let* ((key (Sample-key smp))
+         (prev (get-or (Parsed-samples p) key nil)))
+    (make-parsed (Parsed-meta p) (Parsed-skips p) (if (null prev) (cons key (Parsed-keys p)) (Parsed-keys p))
+                 (put (Parsed-samples p) key (cons smp prev)))))
+
+;; Folds every output line into a Parsed record, rejecting malformed SAMPLE lines (keys stay reversed).
+(def- parse-lines ((lines (list str)) (p Parsed)) -> Parsed
+  (if (null lines)
+    p
+    (let* ((w (s/split-ws (car lines)))
+           (tag (if (pairp w) (car w) "")))
+      (cond
+        ((and (equal tag "META") (>= (length w) 3))
+         (parse-lines (cdr lines) (make-parsed (put (Parsed-meta p) (nth 1 w) (string-join (cddr w) " "))
+                                          (Parsed-skips p) (Parsed-keys p) (Parsed-samples p))))
+        ((equal tag "SKIP")
+         (let ((why (string-join (cdr w) " ")))
+           (parse-lines (cdr lines) (if (has-str (Parsed-skips p) why)
+                                      p
+                                      (make-parsed (Parsed-meta p) (cons why (Parsed-skips p)) (Parsed-keys p)
+                                                   (Parsed-samples p))))))
+        ((equal tag "SAMPLE") (parse-lines (cdr lines) (add-sample p (parse-sample (car lines) w))))
+        (t (parse-lines (cdr lines) p))))))
+
+;; Optional Layer-2 ACR arms run between VMM processes: binary, taskset, arms and rounds per process.
+(struct AcrPlan (acr str) (taskset str) (arms (list AcrArm)) (rounds i64))
+
+;; Collect stdout without withholding stderr progress or interpreting partial results.
+(def- read-vmm ((h i64) (lines (list str))) -> (list str) !exec
+  (let ((line (proc-read-line h)))
+    (if (null line) (reverse lines) (read-vmm h (cons line lines)))))
+
+;; Keep stderr live and always reap the bounded child. Runtime proc-wait drains unread stdout
+;; while the child runs, even after proc-read-line fails on an oversized line.
+(def- run-vmm ((argv (list str)) (p Parsed)) -> Parsed (!fs-ro !exec !try)
+  (let* ((timeout (or (sh/sys-which "timeout") (error "timeout not found")))
+         (h (proc-spawn (append (list timeout "-k" "2" "--" "7200") argv)))
+         (result (xa-try (lambda () -> (list str) (proc-write h nil) (read-vmm h nil))))
+         (rc (proc-wait h)))
+    (cond ((eq (at result 0) 'err) (error "KVM multi-domain output:" (at result 1)))
+          ((not (= rc 0)) (error "KVM multi-domain subprocess exited" rc))
+          (t (parse-lines (at result 1) p)))))
+
+;; Interleave independent VMM processes with the Layer-2 arm rounds.
+(def- run-procs ((argv (list str)) (procs i64) (k i64) (plan (? AcrPlan)) (p Parsed)) -> Parsed (!fs-ro !exec !io !try)
+  (if (>= k procs)
+    p
+    (let* ((_ (print-err (cat "KVM multi-domain VMM " (str (+ k 1)) "/" (str procs))))
+           (p1 (run-vmm argv p))
+           (p2 (if (null plan)
+                 p1
+                 (run-acr (AcrPlan-acr plan) (AcrPlan-taskset plan) (AcrPlan-arms plan) (* k (AcrPlan-rounds plan))
+                          (* (+ k 1) (AcrPlan-rounds plan)) p1))))
+      (run-procs argv procs (+ k 1) plan p2))))
+
+;; One ACR arm: workload tag, arm name, actors.aln mode, iterations, worker count and CPU list.
+(struct AcrArm (wl str) (arm str) (mode str) (n i64) (workers i64) (cpus str))
+
+;; Smaller of two integers.
+(def- imin ((a i64) (b i64)) -> i64
+  (if (< a b) a b))
+
+;; Larger of two integers.
+(def- imax ((a i64) (b i64)) -> i64
+  (if (> a b) a b))
+
+;; Natural logarithm of a positive value: range reduction by powers of two, then an atanh series.
+(def- ln ((m f64) (e i64)) -> f64
+  (cond
+    ((f64> m 2.0) (ln (f64/ m 2.0) (+ e 1)))
+    ((f64< m 1.0) (ln (f64* m 2.0) (- e 1)))
+    (t (let* ((u (f64/ (f64- m 1.0) (f64+ m 1.0)))
+              (u2 (f64* u u))
+              (series (f64+ 1.0 (f64* u2 (f64+ 0.3333333333333333
+                                                   (f64* u2 (f64+ 0.2 (f64* u2 (f64+ 0.14285714285714285
+                                                                                    (f64* u2 0.1111111111111111))))))))))
+         (f64+ (f64* (f64 e) 0.6931471805599453) (f64* 2.0 (f64* u series)))))))
+
+;; The first `k` ACR arms.
+(def- take-n ((xs (list AcrArm)) (k i64) (acc (list AcrArm))) -> (list AcrArm)
+  (if (or (<= k 0) (null xs)) (reverse acc) (take-n (cdr xs) (- k 1) (cons (car xs) acc))))
+
+;; The ACR arms after the first `k`.
+(def- drop-n ((xs (list AcrArm)) (k i64)) -> (list AcrArm)
+  (if (or (<= k 0) (null xs)) xs (drop-n (cdr xs) (- k 1))))
+
+;; The Layer-2 arms: one-core and two-core actor ping-pong, and one-for-one supervisor restart.
+(def- acr-arms ((iters i64) (cpu0 i64) (cpu1 i64)) -> (list AcrArm)
+  (let ((ping (imin 1000000 (imax 1000 (/ iters 2))))
+        (both (cat (str cpu0) "," (str cpu1))))
+    (list (make-acrarm "cr3_pcid_ipc" "acr_actor_ping_1core" "ping" ping 1 (str cpu0))
+          (make-acrarm "smp_ipc" "acr_actor_ping_2workers" "ping" ping 2 both)
+          (make-acrarm "fault_respawn" "acr_supervisor_restart" "recover" (imin 10000 (imax 100 (/ iters 100))) 1
+                       (str cpu0)))))
+
+;; Runs one ACR sample pinned with taskset and converts its "ns digest" line into a Sample.
+(def- acr-sample ((acr str) (taskset str) (a AcrArm) (round i64)) -> Sample (!fs-ro !exec !io)
+  (let* ((out (run 600 (list taskset "-c" (AcrArm-cpus a) "/usr/bin/env" "-i" "LC_ALL=C"
+                             (cat "ALIEN_ACR_WORKERS=" (str (AcrArm-workers a))) acr (AcrArm-mode a)
+                             (str (AcrArm-n a)))))
+         (w (s/split-ws out))
+         (ns (if (= (length w) 2) (s/parse-uint (car w)) nil))
+         (digest (if (= (length w) 2) (s/parse-uint (cadr w)) nil)))
+    (if (or (null ns) (null digest) (not (= digest (AcrArm-n a))))
+      (error (cat "ACR arm " (AcrArm-arm a) " returned " out))
+      (make-sample (cat "acr " (AcrArm-wl a) " " (AcrArm-arm a)) "acr" (AcrArm-wl a) (AcrArm-arm a)
+                   (AcrArm-n a) 2 ns ns (str digest)))))
+
+;; Runs ACR rounds `round`..`end`-1, rotating the arm order each round.
+(def- run-acr ((acr str) (taskset str) (arms (list AcrArm)) (round i64) (end i64) (p Parsed))
+  -> Parsed (!fs-ro !exec !io)
+  (if (>= round end)
+    p
+    (let* ((k (length arms))
+           (rot (append (drop-n arms (mod round k)) (take-n arms (mod round k) nil)))
+           (p2 (run-acr-arms acr taskset rot round p)))
+      (run-acr acr taskset arms (+ round 1) end p2))))
+
+;; One round of ACR arms.
+(def- run-acr-arms ((acr str) (taskset str) (arms (list AcrArm)) (round i64) (p Parsed)) -> Parsed (!fs-ro !exec !io)
+  (if (null arms)
+    p
+    (run-acr-arms acr taskset (cdr arms) round (add-sample p (acr-sample acr taskset (car arms) round)))))
+
+;; Summary of one arm: medians per iteration in TSC cycles and nanoseconds.
+(struct Summary (group str) (wl str) (arm str) (iters i64) (ops i64) (rounds i64)
+  (cyc f64) (ns f64) (min-cyc f64) (wall-ns f64) (sum str) (raw (list i64)))
+
+;; Raw per-sample values (wall-ns when `wall` is set), oldest first.
+(def- sample-vals ((xs (list Sample)) (wall bool) (acc (list i64))) -> (list i64)
+  (if (null xs)
+    acc
+    (sample-vals (cdr xs) wall (cons (if wall (Sample-ns (car xs)) (Sample-cycles (car xs))) acc))))
+
+;; Converts wall-clock nanoseconds to TSC cycles at `khz`.
+(def- ns-to-cycles ((xs (list i64)) (khz i64) (acc (list i64))) -> (list i64)
+  (if (null xs) (reverse acc) (ns-to-cycles (cdr xs) khz (cons (/ (* (car xs) khz) 1000000) acc))))
+
+;; Reduces the samples of one key to per-iteration medians; guest cycles use the guest TSC rate, others
+;; the host rate. ACR samples are wall-clock: their cycle fields (median, minimum, raw) are converted from
+;; ns at the host rate so every cycle field of a summary has the same unit.
+(def- summarize ((xs (list Sample)) (gkhz i64) (hkhz i64)) -> Summary
+  (let* ((x (car xs))
+         (iters (f64 (Sample-iters x)))
+         (khz (if (equal (Sample-group x) "guest") gkhz hkhz))
+         (acr (equal (Sample-group x) "acr"))
+         (cycles (if acr (ns-to-cycles (sample-vals xs nil nil) khz nil) (sample-vals xs nil nil)))
+         (wall (f64/ (f64 (s/median-i64 (sample-vals xs t nil))) iters))
+         (med (f64/ (f64 (s/median-i64 cycles)) iters)))
+    (make-summary (Sample-group x) (Sample-wl x) (Sample-arm x) (Sample-iters x) (Sample-ops x) (length xs)
+                  med (if acr wall (f64/ (f64* med 1000000.0) (f64 khz)))
+                  (f64/ (f64 (s/min-i64 cycles)) iters) wall (Sample-sum x) cycles)))
+
+;; Summarizes every sample key in first-seen order.
+(def- summarize-all ((keys (list str)) (samples map) (gkhz i64) (hkhz i64) (acc (list Summary))) -> (list Summary)
+  (if (null keys)
+    (reverse acc)
+    (summarize-all (cdr keys) samples gkhz hkhz (cons (summarize (get samples (car keys)) gkhz hkhz) acc))))
+
+;; True for arms that must reproduce the workload checksum (AlienOS and C kernels, in guest or one address space).
+(def- checked-arm-p ((x Summary)) -> bool
+  (and (or (equal (Summary-group x) "guest") (equal (Summary-group x) "sip"))
+       (not (s/starts-with (Summary-arm x) "floor"))))
+
+;; Every checked arm of a workload must report one checksum, in every pooled process.
+(def- check-sums ((sums (list Summary)) (samples map) (seen map)) -> bool
+  (if (null sums)
+    t
+    (let* ((x (car sums))
+           (k (Summary-wl x))
+           (want (get-or seen k nil)))
+      (cond
+        ((not (checked-arm-p x)) (check-sums (cdr sums) samples seen))
+        ((and want (not (equal want (Summary-sum x))))
+         (error (cat "checksum mismatch for " k ": " (Summary-arm x) " " (Summary-sum x) " != " want)))
+        ((not (same-sum-p (get samples (cat (Summary-group x) " " k " " (Summary-arm x))) (Summary-sum x)))
+         (error (cat "checksum differs between processes for " k "/" (Summary-arm x))))
+        (t (check-sums (cdr sums) samples (put seen k (Summary-sum x))))))))
+
+;; True when every sample carries checksum `sum`.
+(def- same-sum-p ((xs (list Sample)) (sum str)) -> bool
+  (cond
+    ((null xs) t)
+    ((not (equal (Sample-sum (car xs)) sum)) nil)
+    (t (same-sum-p (cdr xs) sum))))
+
+;; Finds the summary for one group/workload/arm, or nil when that arm did not run.
+(def- find-sum ((sums (list Summary)) (group str) (wl str) (arm str)) -> (? Summary)
+  (cond
+    ((null sums) nil)
+    ((and (equal (Summary-group (car sums)) group) (equal (Summary-wl (car sums)) wl)
+          (equal (Summary-arm (car sums)) arm))
+     (car sums))
+    (t (find-sum (cdr sums) group wl arm))))
+
+;; Summaries of one group whose workload is in `wls`, in order.
+(def- in-group ((sums (list Summary)) (group str) (wls (? (list str))) (acc (list Summary))) -> (list Summary)
+  (cond
+    ((null sums) (reverse acc))
+    ((and (equal (Summary-group (car sums)) group) (or (null wls) (has-str wls (Summary-wl (car sums)))))
+     (in-group (cdr sums) group wls (cons (car sums) acc)))
+    (t (in-group (cdr sums) group wls acc))))
+
+;; The fastest (lowest ns) summary of a list, or nil.
+(def- fastest ((xs (list Summary)) (best (? Summary))) -> (? Summary)
+  (cond
+    ((null xs) best)
+    ((or (null best) (f64< (Summary-ns (car xs)) (Summary-ns best))) (fastest (cdr xs) (car xs)))
+    (t (fastest (cdr xs) best))))
+
+;; Formats "cycles (ns)" per iteration for a table cell, or a skip marker.
+(def- cell ((x (? Summary))) -> str
+  (if (null x) "[SKIP]" (cat (s/fmt-f64-1 (Summary-cyc x)) " (" (s/fmt-f64-1 (Summary-ns x)) ")")))
+
+;; Formats a ratio of two medians (ns) as "1.23x", or "n/a".
+(def- ratio ((num (? Summary)) (den (? Summary))) -> str
+  (if (or (null num) (null den)) "n/a" (cat (s/fmt-f64-2 (f64/ (Summary-ns num) (Summary-ns den))) "x")))
+
+;; Guest summary of the hardware arm at `idx` (0 floor, 1 AlienOS, 2 C) of a workload.
+(def- hw ((sums (list Summary)) (wl str) (idx i64)) -> (? Summary)
+  (let ((arm (nth idx (hw-arms wl))))
+    (if (equal arm "") nil (find-sum sums "guest" wl arm))))
+
+;; Hardware table row: floor, AlienOS, C, AlienOS/C and AlienOS/floor.
+(def- hw-row ((sums (list Summary)) (wl str)) -> (list str)
+  (let ((f (hw sums wl 0)) (a (hw sums wl 1)) (c (hw sums wl 2)))
+    (list wl (if (null f) "-" (cell f)) (cell a) (cell c) (ratio a c) (if (null f) "-" (ratio a f)))))
+
+;; Drops the local-only baselines (`*_local`), which do not perform the workload's cross-core work.
+(def- drop-local ((xs (list Summary)) (acc (list Summary))) -> (list Summary)
+  (cond
+    ((null xs) (reverse acc))
+    ((s/ends-with (Summary-arm (car xs)) "_local") (drop-local (cdr xs) acc))
+    (t (drop-local (cdr xs) (cons (car xs) acc)))))
+
+;; Linux summaries of a workload's comparison set.
+(def- linux-cands ((sums (list Summary)) (wl str)) -> (list Summary)
+  (drop-local (in-group sums "linux" (linux-set wl) nil) nil))
+
+;; The matched Linux summary of a workload, looked up in every workload of its comparison set.
+(def- matched-sum ((sums (list Summary)) (wls (list str)) (arm str)) -> (? Summary)
+  (cond
+    ((null wls) nil)
+    ((find-sum sums "linux" (car wls) arm) (find-sum sums "linux" (car wls) arm))
+    (t (matched-sum sums (cdr wls) arm))))
+
+;; AlienOS against the matched Linux analog and against the fastest pooled Linux arm of the workload.
+(def- linux-row ((sums (list Summary)) (wl str)) -> (list str)
+  (let* ((a (hw sums wl 1))
+         (mx (matched-sum sums (linux-set wl) (linux-matched wl)))
+         (lx (fastest (linux-cands sums wl) nil)))
+    (list wl (cell a) (linux-matched wl) (cell mx) (ratio mx a) (if (null lx) "[SKIP]" (Summary-arm lx)) (cell lx)
+          (ratio lx a))))
+
+;; Isolation spectrum row: one address space (Alien-S / C direct calls), Layer-2 ACR, hardware MMU, Linux.
+(def- spectrum-row ((sums (list Summary)) (wl str) (acr-wl str)) -> (list str)
+  (let ((acr (fastest (in-group sums "acr" (list acr-wl) nil) nil)))
+    (list wl (cell (find-sum sums "sip" wl "aos_sip")) (cell (find-sum sums "sip" wl "c_sip"))
+          (cond ((equal acr-wl "") "-") ((null acr) "[SKIP]") (t (cell acr))) (cell (hw sums wl 1))
+          (if (equal wl "cr3_pcid_ipc") (cell (find-sum sums "guest" wl "aos_nopcid")) "-")
+          (cell (fastest (in-group sums "linux" (list wl) nil) nil)))))
+
+;; Rows comparing each Linux storage arm with both virtio workloads.
+(def- storage-rows ((sums (list Summary)) (xs (list Summary)) (acc (list (list str)))) -> (list (list str))
+  (if (null xs)
+    (reverse acc)
+    (storage-rows sums (cdr xs)
+                  (cons (list (Summary-arm (car xs)) (cell (car xs)) (ratio (car xs) (hw sums "virtio_mmio_io_poll" 1))
+                              (ratio (car xs) (hw sums "virtio_mmio_io" 1)))
+                        acc))))
+
+;; Maps `f` over the workloads into table rows.
+(def- wl-rows ((wls (list str)) (f (fn (str) (list str))) (acc (list (list str)))) -> (list (list str))
+  (if (null wls) (reverse acc) (wl-rows (cdr wls) f (cons (funcall f (car wls)) acc))))
+
+;; Generic rows: group/workload/arm/cell for a list of summaries.
+(def- plain-rows ((xs (list Summary)) (acc (list (list str)))) -> (list (list str))
+  (if (null xs)
+    (reverse acc)
+    (plain-rows (cdr xs) (cons (list (Summary-wl (car xs)) (Summary-arm (car xs)) (str (Summary-ops (car xs)))
+                                     (cell (car xs)))
+                               acc))))
+
+;; Prints every result table; cells are median TSC cycles (ns) per iteration.
+(def- print-tables ((sums (list Summary))) -> nil !io
+  (print "A. Hardware-isolated microkernel in /dev/kvm, median TSC cycles (ns) per iteration:")
+  (print (s/fmt-table (list "workload" "floor" "alienos (Alien-S)" "bare-metal C -O3" "aos/c" "aos/floor")
+                      (wl-rows (workloads) (lambda (wl) (hw-row sums wl)) nil)))
+  (print "")
+  (print "A2. Cross-address-space IPC without PCID (every CR3 write flushes the user TLB):")
+  (print (s/fmt-table (list "workload" "floor_nopcid" "aos_nopcid" "c_nopcid" "aos/c")
+                      (list (let ((f (find-sum sums "guest" "cr3_pcid_ipc" "floor_nopcid"))
+                                  (a (find-sum sums "guest" "cr3_pcid_ipc" "aos_nopcid"))
+                                  (c (find-sum sums "guest" "cr3_pcid_ipc" "c_nopcid")))
+                              (list "cr3_pcid_ipc" (cell f) (cell a) (cell c) (ratio a c))))))
+  (print "")
+  (print "B. AlienOS against host Linux processes on the same pinned cores [speedup = linux ns / aos ns]:")
+  (print (s/fmt-table (list "workload" "alienos" "matched linux" "linux" "speedup" "fastest linux" "linux" "speedup")
+                      (wl-rows (workloads) (lambda (wl) (linux-row sums wl)) nil)))
+  (print "")
+  (print "B2. Virtio block I/O (RAM-disk device) against Linux storage paths [speedup = linux ns / aos ns]:")
+  (print (s/fmt-table (list "linux arm" "linux" "vs virtio_mmio_io_poll" "vs virtio_mmio_io")
+                      (storage-rows sums (in-group sums "linux" (list "virtio_mmio_io") nil) nil)))
+  (print "")
+  (print "C. Isolation-cost spectrum (one address space -> Layer-2 ACR -> hardware MMU -> Linux processes):")
+  (print (s/fmt-table (list "workload" "aos_sip" "c_sip" "acr" "aos (pcid)" "aos (no pcid)" "fastest linux")
+                      (list (spectrum-row sums "cr3_pcid_ipc" "cr3_pcid_ipc")
+                            (spectrum-row sums "pf_demand_page" "")
+                            (spectrum-row sums "fault_respawn" "fault_respawn"))))
+  (print "")
+  (print "D. Host Linux and Layer-2 ACR arms:")
+  (print (s/fmt-table (list "workload" "arm" "ops/iter" "cycles (ns)")
+                      (append (plain-rows (in-group sums "linux" nil nil) nil) (plain-rows (in-group sums "acr" nil nil) nil))))
+  nil)
+
+;; Builds a JSON object from a flat key/value list.
+(def- jobj ((kvs (list any)) (m map)) -> map
+  (if (pairp kvs) (jobj (cddr kvs) (put m (car kvs) (cadr kvs))) m))
+
+;; Rounds to 0.01 for stable diffs.
+(def- r2 ((v f64)) -> f64
+  (f64/ (f64 (int (f64+ (f64* v 100.0) 0.5))) 100.0))
+
+;; JSON object for one arm summary.
+(def- summary-json ((x Summary)) -> map
+  (jobj (list "workload" (Summary-wl x)
+              "arm" (Summary-arm x)
+              "iters_per_sample" (Summary-iters x)
+              "ops_per_iter" (Summary-ops x)
+              "samples" (Summary-rounds x)
+              "median_cycles_per_iter" (r2 (Summary-cyc x))
+              "median_ns_per_iter" (r2 (Summary-ns x))
+              "min_cycles_per_iter" (r2 (Summary-min-cyc x))
+              "median_wall_ns_per_iter" (r2 (Summary-wall-ns x))
+              "checksum" (Summary-sum x)
+              "samples_cycles" (apply vec (Summary-raw x)))
+        (map)))
+
+;; JSON array of summaries.
+(def- group-json ((xs (list Summary)) (acc (list map))) -> vec
+  (if (null xs) (apply vec (reverse acc)) (group-json (cdr xs) (cons (summary-json (car xs)) acc))))
+
+;; Full machine-readable result document.
+(def- result-json ((p Parsed) (sums (list Summary)) (rounds i64) (iters i64)) -> map
+  (jobj (list "schema" "alien-os-kvm-md-bench/1"
+              "harness" "bench/alien_os/run_kvm_md_bench.aln + bench/alien_os/kvm_md/"
+              "rounds" rounds
+              "base_iters" iters
+              "units" "TSC cycles and ns per iteration; ns = cycles * 1e6 / meta.tsc_khz (KVM_GET_TSC_KHZ; host groups use meta.host_tsc_khz only if it differs by more than 0.5%); acr is wall clock"
+              "meta" (Parsed-meta p)
+              "skips" (apply vec (Parsed-skips p))
+              "guest" (group-json (in-group sums "guest" nil nil) nil)
+              "sip" (group-json (in-group sums "sip" nil nil) nil)
+              "acr" (group-json (in-group sums "acr" nil nil) nil)
+              "linux" (group-json (in-group sums "linux" nil nil) nil))
+        (map)))
+
+;; Escapes data-derived SVG text.
+(def- xml ((x str)) -> str
+  (s/replace-all (s/replace-all (s/replace-all x "&" "&amp;") "<" "&lt;") ">" "&gt;"))
+
+;; One SVG text element (right-aligned when `right`).
+(def- svg-text ((kind str) (x i64) (y i64) (right bool) (v str)) -> str
+  (cat "  <text class=\"" kind "\" x=\"" (str x) "\" y=\"" (str y) "\"" (if right " text-anchor=\"end\"" "") ">"
+       (xml v) "</text>\n"))
+
+;; One SVG rectangle.
+(def- svg-rect ((kind str) (x i64) (y i64) (w i64) (h i64)) -> str
+  (cat "  <rect class=\"" kind "\" x=\"" (str x) "\" y=\"" (str y) "\" width=\"" (str w) "\" height=\"" (str h)
+       "\" rx=\"2\"/>\n"))
+
+;; Log-scale bar length for `ns` between 10 ns and 1 ms over 430 px.
+(def- bar-len ((ns f64)) -> i64
+  (let ((v (f64/ (f64* 430.0 (f64- (ln (if (f64< ns 10.0) 10.0 ns) 0) (ln 10.0 0))) (ln 100000.0 0))))
+    (imax 2 (imin 430 (f64->int v)))))
+
+;; Human-readable latency label.
+(def- fmt-ns ((ns f64)) -> str
+  (cond
+    ((f64< ns 1000.0) (cat (s/fmt-f64-1 ns) " ns"))
+    ((f64< ns 1000000.0) (cat (s/fmt-f64-2 (f64/ ns 1000.0)) " us"))
+    (t (cat (s/fmt-f64-2 (f64/ ns 1000000.0)) " ms"))))
+
+;; One labelled bar (or a skip marker) for a chart row.
+(def- svg-bar ((kind str) (name str) (x (? Summary)) (y i64)) -> str
+  (cat (svg-text "name" 250 (+ y 9) t name)
+       (if (null x)
+         (svg-text "muted" 262 (+ y 9) nil (if (equal kind "fl") "none (no hardware-only equivalent)" "[SKIP]"))
+         (cat (svg-rect kind 258 y (bar-len (Summary-ns x)) 11)
+              (svg-text "val" (+ 264 (bar-len (Summary-ns x))) (+ y 9) nil (fmt-ns (Summary-ns x)))))))
+
+;; Chart rows: per workload a heading line, then AlienOS, C, the hardware floor (when the workload has one)
+;; and the matched Linux arm.
+(def- svg-rows ((sums (list Summary)) (wls (list str)) (y i64)) -> str
+  (if (null wls)
+    ""
+    (let* ((wl (car wls))
+           (lx (matched-sum sums (linux-set wl) (linux-matched wl))))
+      (cat (svg-text "heading" 24 (+ y 12) nil wl)
+           (svg-text "muted" 190 (+ y 12) nil (wl-desc wl))
+           (svg-bar "aos" "AlienOS (Typed Alien-S, Ring 0)" (hw sums wl 1) (+ y 18))
+           (svg-bar "c" "bare-metal C -O3 (same VMM/stubs)" (hw sums wl 2) (+ y 32))
+           (svg-bar "fl" "hardware floor (no kernel work)" (hw sums wl 0) (+ y 46))
+           (svg-bar "lx" (if (null lx) "Linux" (cat "Linux " (Summary-arm lx))) lx (+ y 60))
+           (svg-rows sums (cdr wls) (+ y 80))))))
+
+;; Theme-aware chart comparing AlienOS, bare-metal C, the floor and host Linux per workload (log scale).
+(def- chart-svg ((p Parsed) (sums (list Summary)) (rounds i64) (procs str)) -> str
+  (let ((h (+ 96 (* 80 (length (workloads))))))
+    (cat "<svg xmlns=\"http://www.w3.org/2000/svg\" viewBox=\"0 0 860 " (str h) "\" width=\"860\" height=\"" (str h)
+         "\" role=\"img\" aria-labelledby=\"title desc\">\n"
+         "  <title id=\"title\">AlienOS multi-domain KVM microkernel vs bare-metal C and Linux</title>\n"
+         "  <desc id=\"desc\">Median latency per iteration, log scale, lower is better, for eight hardware-isolated workloads.</desc>\n"
+         "  <style>\n"
+         "    svg{--bg:#fff;--line:#d0d7de;--ink:#1f2328;--muted:#57606a;--aos:#0f766e;--c:#64748b;--fl:#cbd5e1;--lx:#c2410c}\n"
+         "    @media(prefers-color-scheme:dark){svg{--bg:#0d1117;--line:#30363d;--ink:#e6edf3;--muted:#aab4be;--aos:#2dd4bf;--c:#94a3b8;--fl:#475569;--lx:#fb923c}}\n"
+         "    text{font-family:system-ui,-apple-system,Segoe UI,sans-serif;fill:var(--ink)}\n"
+         "    .bg{fill:var(--bg);stroke:var(--line)}.aos{fill:var(--aos)}.c{fill:var(--c)}.fl{fill:var(--fl)}.lx{fill:var(--lx)}\n"
+         "    .title{font-size:16px;font-weight:700}.heading{font-size:12px;font-weight:700}\n"
+         "    .muted{fill:var(--muted);font-size:10px}.name{font-size:10px}.val{font-size:10px}\n"
+         "  </style>\n"
+         "  <rect class=\"bg\" x=\"1\" y=\"1\" width=\"858\" height=\"" (str (- h 2)) "\" rx=\"10\"/>\n"
+         (svg-text "title" 24 30 nil "AlienOS hardware-MMU microkernel in /dev/kvm vs bare-metal C -O3 vs Linux")
+         (svg-text "muted" 24 48 nil (cat (get-or (Parsed-meta p) "cpu_model" "?") " | pinned CPUs "
+                                           (get-or (Parsed-meta p) "cpu0" "?") "," (get-or (Parsed-meta p) "cpu1" "?")
+                                           " | medians of " procs " processes x " (str rounds)
+                                           " rounds | log scale 10 ns to 1 ms, lower is better"))
+         (svg-rows sums (workloads) 60)
+         (svg-text "muted" 24 (- h 12) nil
+                   (if (equal (get-or (Parsed-meta p) "host_is_vm" "0") "1")
+                     "Host is itself a KVM guest: the AlienOS/C VM is nested, so MMIO and IPI exits cross two hypervisors. Method: bench/alien_os/kvm_md/."
+                     "Method, probes and raw samples: bench/alien_os/kvm_md/ and bench/alien_os/kvm_md_results.json."))
+         "</svg>\n")))
+
+;; Reports every arm the VMM could not run, in the required "[SKIP] <check>: <reason>" form.
+(def- print-skips ((xs (list str))) -> nil !io
+  (if (pairp xs)
+    (progn (print (cat "[SKIP] AlienOS multi-domain KVM arms: " (car xs))) (print-skips (cdr xs)))
+    nil))
+
+;; Counts metadata keys starting with `pfx` (the VMM fails before timing if any probe misbehaves).
+(def- count-prefix ((keys (list any)) (pfx str) (n i64)) -> i64
+  (cond
+    ((null keys) n)
+    ((s/starts-with (str (car keys)) pfx) (count-prefix (cdr keys) pfx (+ n 1)))
+    (t (count-prefix (cdr keys) pfx n))))
+
+;; Prints the environment line and the correctness-probe summary.
+(def- print-header ((p Parsed) (khz i64) (cpu0 i64) (cpu1 i64) (procs i64) (rounds i64) (iters i64)) -> nil !io
+  (let ((m (Parsed-meta p)))
+    (print (cat "CPU " (get-or m "cpu_model" "?") ", pinned cpus " (str cpu0) "," (str cpu1) ", guest TSC " (str khz)
+                " kHz, host is a VM: " (get-or m "host_is_vm" "?") ", guest PCID/INVPCID/SMEP: "
+                (get-or m "guest_pcid" "-") "/" (get-or m "guest_invpcid" "-") "/" (get-or m "guest_smep" "-")))
+    (print (cat (str procs) " VMM processes x " (str rounds) " interleaved rounds, base " (str iters) " iterations"))
+    (print (cat "Probes: " (str (count-prefix (map-keys m) "trap_probe_" 0)) " Ring-0 S1/S2 trap probes, "
+                (str (count-prefix (map-keys m) "probe_" 0)) " isolation probe sets passed; differential fuzz of "
+                (get-or m "fuzz_steps" "0") " handler calls agreed (hash " (get-or m "fuzz_hash" "-")
+                "); shootdown without INVLPG read stale frames " (get-or m "shootdown_control_noinvlpg_stale" "-")))
+    nil))
+
+;; Builds everything, runs the VMM processes and the ACR arms, checks and reports; returns the exit code.
+(def- benchmark ((work str) (rounds i64) (iters i64) (cpu0 i64) (cpu1 i64) (out (? str)) (svg (? str))) -> i64
+  (!fs-ro !fs !exec !io !try)
+  (let* ((vmm (build-vmm work (or (sh/which "gcc") "gcc")))
+         (aos (build-aos work))
+         (acr (build-acr work))
+         (taskset (sh/which "taskset"))
+         (no-kvm (if (equal (sh/getenv-or "ALIEN_KVM_MD_NO_KVM" "") "1") (list "--no-kvm") nil))
+         (argv (append (list vmm aos (cat work "/offsets.txt") (str rounds) (str iters) (str cpu0) (str cpu1)) no-kvm))
+         (procs (or (s/parse-pos-int (sh/getenv-or "ALIEN_KVM_MD_PROCS" "3")) 3))
+         (_ (if (and acr (null taskset)) (print "[SKIP] AlienOS Layer-2 ACR arms: taskset not found")))
+         (plan (if (and acr taskset) (make-acrplan acr taskset (acr-arms iters cpu0 cpu1) rounds) nil))
+         (p1 (run-procs argv procs 0 plan (make-parsed (map) nil nil (map))))
+         (gkhz (s/parse-pos-int (get-or (Parsed-meta p1) "tsc_khz" "")))
+         (hcal (s/parse-pos-int (get-or (Parsed-meta p1) "host_tsc_khz" "")))
+         (_ (if (or (null gkhz) (null hcal)) (error "VMM did not report its TSC rates")))
+         ;; KVM_GET_TSC_KHZ is exact; the 50 ms host calibration only replaces it if the rates really differ.
+         (hkhz (if (< (if (< hcal gkhz) (- gkhz hcal) (- hcal gkhz)) (/ gkhz 200)) gkhz hcal))
+         (p (make-parsed (put (Parsed-meta p1) "processes" (str procs)) (reverse (Parsed-skips p1))
+                         (reverse (Parsed-keys p1)) (Parsed-samples p1)))
+         (sums (summarize-all (Parsed-keys p) (Parsed-samples p) gkhz hkhz nil)))
+    (check-sums sums (Parsed-samples p) (map))
+    (print-skips (Parsed-skips p))
+    (print-header p gkhz cpu0 cpu1 procs rounds iters)
+    (print-tables sums)
+    (if out
+      (progn
+        (write-file out (cat (j/encode-pretty (result-json p sums rounds iters)) "\n"))
+        (print (cat "wrote " out))))
+    (if svg
+      (progn
+        (write-file svg (chart-svg p sums rounds (str procs)))
+        (print (cat "wrote " svg))))
+    0))
+
+;; Checks the arguments and required tools, then runs the benchmark in the caller's scratch directory.
+(def xa-cli-main () -> i64 (!fs-ro !fs !exec !io !try)
+  (let* ((args (cdr (sys-argv)))
+         (count (length args))
+         (num (lambda (i d) (if (> count i) (s/parse-uint (nth i args)) d)))
+         (rounds (funcall num 1 9))
+         (iters (funcall num 2 200000))
+         (cpu0 (funcall num 3 20))
+         (cpu1 (funcall num 4 21))
+         (out (if (> count 5) (nth 5 args) nil))
+         (svg (if (> count 6) (nth 6 args) nil)))
+    (cond
+      ((or (< count 1) (> count 7) (null rounds) (< rounds 1) (> rounds 99) (null iters) (< iters 1000)
+           (> iters 50000000) (null cpu0) (null cpu1) (= cpu0 cpu1))
+       (print-err "Usage: alien-run --lib-dir lib bench/alien_os/run_kvm_md_bench.aln WORK [ROUNDS [ITERS [CPU0 [CPU1 [OUT_JSON [OUT_SVG]]]]]]")
+       2)
+      ((null (sh/which "gcc")) (print "[SKIP] AlienOS multi-domain KVM benchmark: gcc not found") 0)
+      ((null (sh/sys-which "timeout")) (print "[SKIP] AlienOS multi-domain KVM benchmark: timeout not found") 0)
+      ((not (sh/exec-p "./build/alien-compiler"))
+       (print "[SKIP] AlienOS multi-domain KVM benchmark: build/alien-compiler not found") 0)
+      ((not (sh/mkdir-p (car args))) (print-err (cat "cannot create " (car args))) 2)
+      (t (benchmark (sh/realpath (car args)) rounds iters cpu0 cpu1 out svg)))))

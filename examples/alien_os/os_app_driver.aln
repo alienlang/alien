@@ -1,0 +1,373 @@
+;;; examples/alien_os/os_app_driver.aln -- AlienOS Layer-1 demo kernel driver for the App SDK (pure, --caps none)
+;;; Binds the Tier 2 trap interface (`os_sys`) to `os_kernel` transitions after its own principal,
+;;; owner and rights checks. Implements conformance profile 1 (docs/ALIEN-OS-API.md section 11.2); every
+;;; resulting kernel state stays a valid `os_snapshot` wire state. Driver state wraps the kernel snapshot
+;;; with per-run receive bookkeeping that never enters the snapshot.
+
+(module os_app_driver
+  (export aod-driver aod-wrap aod-unwrap aod-principal aod-launch-rows aod-trap aod-drain)
+
+  (import os_sys :as y)
+  (import os_vfs :as v)
+  (import os_kernel :as k)
+
+  ;; True when string `x` starts with prefix `p`.
+  (def- starts-p ((x str) (p str)) -> bool
+    (and (fx>= (len x) (len p)) (string-eq-at x 0 p)))
+
+  ;; True when string `x` contains substring `needle`.
+  (def- has-sub-p ((x str) (needle str)) -> bool
+    (fx>= (string-find x needle 0) 0))
+
+  ;; Lexicographic byte comparison `a <= b` on strings.
+  (def- str-le-loop ((a str) (b str) (i i64) (na i64) (nb i64)) -> bool
+    (cond ((fx>= i na) t)
+          ((fx>= i nb) nil)
+          (t (let ((ca (byte a i)) (cb (byte b i)))
+               (if (fx= ca cb) (str-le-loop a b (fx+ i 1) na nb) (fx< ca cb))))))
+
+  ;; Insert `x` into ascending string list `xs`.
+  (def- ins-str ((x str) (xs (list str))) -> (list str)
+    (if (or (null xs) (str-le-loop x (car xs) 0 (len x) (len (car xs))))
+      (cons x xs)
+      (cons (car xs) (ins-str x (cdr xs)))))
+
+  ;; Sort a small list of strings lexicographically without importing `str`.
+  (def- sort-strs ((xs (list str)) (acc (list str))) -> (list str)
+    (if (null xs) acc (sort-strs (cdr xs) (ins-str (car xs) acc))))
+
+  ;; ---------------------------------------------------------------------------
+  ;; Wrapper state and principals
+  ;; ---------------------------------------------------------------------------
+
+  ;; Wrap a kernel snapshot for one app run: IPC start sequence, run domains, seen handles, effects.
+  (def aod-wrap ((st (map str any)) (run-doms (list str))) -> (map str any)
+    (map "kernel" st "ipc_start" (get st "next_ipc") "run_doms" run-doms "seen" (map) "effects" (vec) "next_eff" 1))
+
+  ;; The kernel snapshot inside a wrapper.
+  (def aod-unwrap ((w any)) -> (map str any)
+    (get w "kernel"))
+
+  ;; Current principal of a demo domain (boot id 1, generation = restart count).
+  (def aod-principal ((st (map str any)) (dom str)) -> y/Principal
+    (y/make-principal 1 dom (k/os-as-i64 (get-or (get-or (get st "domains") dom (map)) "restarts" 0) 0)))
+
+  ;; "" when the principal names a live demo domain instance.
+  (def- principal-err ((st (map str any)) (p y/Principal)) -> str
+    (let ((d (get-or (get st "domains") (y/principal-dom p) nil)))
+      (cond ((not (fx= (y/principal-boot-id p) 1)) "ERR_PRINCIPAL: boot id mismatch")
+            ((null d) "ERR_PRINCIPAL: unknown domain")
+            ((not (fx= (y/principal-gen p) (get d "restarts"))) "ERR_PRINCIPAL: stale domain generation")
+            (t ""))))
+
+  ;; Map a demo kernel diagnostic onto the registry, preserving already-canonical Tier 2 error codes.
+  (def- map-err ((msg str)) -> str
+    (if (y/os-err-known-p msg) msg
+      (let ((code (cond ((starts-p msg "ERR_CAP_REVOKED_SLOT") "ERR_REVOKED")
+                        ((or (starts-p msg "ERR_CAP_STALE_EPOCH") (starts-p msg "ERR_OBJ")) "ERR_STALE")
+                        ((starts-p msg "ERR_CAP_RIGHTS") "ERR_RIGHTS")
+                        ((starts-p msg "ERR_CAP_UNKNOWN") "ERR_REVOKED")
+                        ((has-sub-p msg "ERR_SELF_SEND") "ERR_ARG")
+                        ((has-sub-p msg "ERR_MOVED") "ERR_MOVED")
+                        (t "ERR_PERM"))))
+        (y/os-err code msg))))
+
+  ;; Validate slot `cid` for the caller: owner first, then the kernel check: `#(ok slot-or-error)`.
+  (def- slot-check ((st (map str any)) (p y/Principal) (cid str) (req i64)) -> (vec any)
+    (let ((c (get-or (get st "caps") cid nil)))
+      (cond ((null c) (vec nil "ERR_REVOKED: unknown slot"))
+            ((not (equal (get c "owner") (y/principal-dom p))) (vec nil (cat "ERR_PERM: slot " cid " not owned by caller")))
+            (t (let ((r (k/os-cap-check st cid req))) (if (at r 0) (vec t c) (vec nil (map-err (at r 1)))))))))
+
+  ;; Wrapper result helpers (failures always return the input wrapper).
+  (def- ok ((w (map str any)) (st (map str any)) (val any)) -> (vec any) (vec (put w "kernel" st) t val))
+  ;; Failure with the wrapper unchanged.
+  (def- no ((w (map str any)) (e str)) -> (vec any) (vec w nil e))
+
+  ;; Append an effect record to the wrapper.
+  (def- effect ((w (map str any)) (kind str) (kvs (list any))) -> (map str any)
+    (let ((n (get w "next_eff")))
+      (put (put w "effects" (y/os-vec-push (get w "effects") (y/os-effect kind (cons "id" (cons (cat "1." (str n)) kvs))))) "next_eff" (fx+ n 1))))
+
+  ;; Content-derived revision: 1 + FNV-1a-32(text) (section 11.2).
+  (def- rev-of ((text str)) -> i64
+    (fx+ 1 (fnv-loop text 0 2166136261)))
+
+  ;; 32-bit FNV-1a over bytes (products stay below 2^56, exact in fixnums).
+  (def- fnv-loop ((x str) (i i64) (h i64)) -> i64
+    (if (fx>= i (len x)) h
+      (fnv-loop x (fx+ i 1) (fxand (fx* (fxxor h (byte x i)) 16777619) 4294967295))))
+
+  ;; ---------------------------------------------------------------------------
+  ;; VFS (object o1, prefix "/")
+  ;; ---------------------------------------------------------------------------
+
+  ;; Gate a VFS op on slot rights and a canonical non-root path.
+  (def- fs-gate ((st (map str any)) (p y/Principal) (args (vec any)) (n i64) (req i64)) -> (vec any)
+    (let ((path (if (and (fx= (len args) n) (stringp (at args 1))) (at args 1) "")))
+      (cond ((not (and (fx= (len args) n) (stringp (at args 0)))) (vec nil "ERR_ARG: bad VFS arguments"))
+            ((not (v/os-vfs-canon-p path)) (vec nil "ERR_PATH: non-canonical path"))
+            (t (let ((chk (slot-check st p (at args 0) req)))
+                 (cond ((not (at chk 0)) chk)
+                       ((not (equal (get (at chk 1) "obj_id") "o1")) (vec nil "ERR_KIND: slot is not a VFS slot"))
+                       (t (vec t path))))))))
+
+  ;; fs_read / fs_stat.
+  (def- fs-read ((w (map str any)) (st (map str any)) (p y/Principal) (args (vec any)) (stat bool)) -> (vec any)
+    (let* ((g0 (fs-gate st p args 2 1)) (g (if (and stat (not (at g0 0)) (equal (y/os-err-code (at g0 1)) "ERR_RIGHTS")) (fs-gate st p args 2 2) g0)))
+      (cond ((not (at g 0)) (no w (at g 1)))
+            ((equal (at g 1) "/") (no w "ERR_ARG: root is list-only"))
+            (t (let ((txt (get-or (get st "fs") (at g 1) nil)))
+                 (cond ((not (stringp txt)) (no w (cat "ERR_ENOENT: " (at g 1))))
+                       (stat (ok w st (map "rev" (rev-of txt) "size" (len txt))))
+                       (t (ok w st txt))))))))
+
+  ;; Pre-write CAS, quota, and shape validation for `fs-write`; returns "" when valid.
+  (def- fs-write-err ((fs (map str any)) (path str) (data any) (boot any) (rev any) (create bool) (cur any)) -> str
+    (cond ((or (not (stringp data)) (not (fixnump boot)) (not (fixnump rev))) "ERR_ARG: bad write arguments")
+          ((equal path "/") "ERR_ARG: root is list-only")
+          ((fx> (len data) 65536) "ERR_QUOTA: file quota 65536")
+          ((not (fx= boot 1)) "ERR_CAS: boot id mismatch")
+          ((and create (stringp cur)) (cat "ERR_EXIST: " path))
+          ((and (not create) (not (stringp cur))) (cat "ERR_ENOENT: " path))
+          ((and create (not (fx= rev 0))) "ERR_CAS: create requires expected_rev 0")
+          ((shape-conflict-p (map-keys fs) path) (cat "ERR_EXIST: " path " conflicts with a directory or file"))
+          ((and (not create) (not (fx= rev (rev-of cur)))) (cat "ERR_CAS: " path " changed"))
+          (t "")))
+
+  ;; fs_write slot path data boot rev create: content-derived CAS, then `os-fs-write`.
+  (def- fs-write ((w (map str any)) (st (map str any)) (p y/Principal) (args (vec any))) -> (vec any)
+    (let ((g (fs-gate st p args 6 2)))
+      (if (not (at g 0)) (no w (at g 1))
+        (let* ((path (at g 1)) (data (at args 2)) (fs (get st "fs"))
+               (cur (get-or fs path nil)) (create (eq (at args 5) t))
+               (err (fs-write-err fs path data (at args 3) (at args 4) create cur)))
+          (if (not (equal err "")) (no w err)
+            (let ((r (k/os-fs-write st (y/principal-dom p) path data)))
+              (if (not (starts-p (at r 1) "RAMFS WRITE OK")) (no w (map-err (at r 1)))
+                (let ((rv (rev-of data)))
+                  (ok (effect w "vfs_write" (list "path" path "rev" rv "size" (len data))) (at r 0) rv)))))))))
+
+  ;; True when `path` is a proper directory prefix of an existing file or an existing file is a proper ancestor of `path`.
+  (def- shape-conflict-p ((ks (list str)) (path str)) -> bool
+    (and (not (null ks))
+         (let ((k (car ks)))
+           (or (and (not (equal k path)) (or (v/os-vfs-under-p k path) (v/os-vfs-under-p path k)))
+               (shape-conflict-p (cdr ks) path)))))
+
+  ;; Collect child names of a directory from the RamFS key set.
+  (def- children ((ks (list str)) (prefix str) (acc (map str bool))) -> (map str bool)
+    (if (null ks) acc
+      (let ((p (car ks)))
+        (if (and (v/os-vfs-canon-p p) (fx> (len p) (len prefix)) (starts-p p prefix))
+          (let* ((sl (string-find p "/" (len prefix))) (e (if (fx< sl 0) (len p) sl)))
+            (children (cdr ks) prefix (put acc (sub p (len prefix) e) t)))
+          (children (cdr ks) prefix acc)))))
+
+  ;; fs_list slot path.
+  (def- fs-list ((w (map str any)) (st (map str any)) (p y/Principal) (args (vec any))) -> (vec any)
+    (let ((g (fs-gate st p args 2 1)))
+      (if (not (at g 0)) (no w (at g 1))
+        (let* ((dir (at g 1)) (fs (get st "fs")) (prefix (if (equal dir "/") "/" (cat dir "/")))
+               (names (sort-strs (map-keys (children (map-keys fs) prefix (map))) nil)))
+          (cond ((has fs dir) (no w (cat "ERR_ARG: " dir " is a file")))
+                ((and (null names) (not (equal dir "/"))) (no w (cat "ERR_ENOENT: " dir)))
+                (t (ok w st names)))))))
+
+  ;; ---------------------------------------------------------------------------
+  ;; Capabilities
+  ;; ---------------------------------------------------------------------------
+
+  ;; cap_derive slot to mask flags arg prefix (durable, prefix "/" only).
+  (def- cap-derive ((w (map str any)) (st (map str any)) (p y/Principal) (args (vec any))) -> (vec any)
+    (cond ((not (and (fx= (len args) 6) (stringp (at args 0)) (stringp (at args 1)) (y/os-rights-p (at args 2)) (fixnump (at args 3))))
+           (no w "ERR_ARG: cap_derive slot to mask flags arg prefix"))
+          ((or (not (fx= (at args 3) 0)) (not (member (at args 5) '("" "/"))))
+           (no w "ERR_NOSYS: demo kernel has no one-shot or prefixed slots"))
+          (t (let ((chk (slot-check st p (at args 0) 32)))
+               (if (not (at chk 0)) (no w (at chk 1))
+                 (let* ((nid (cat "c" (str (get st "next_cap")))) (r (k/os-cap-derive st (at args 0) (at args 1) (at args 2))))
+                   (if (has (get (at r 0) "caps") nid) (ok w (at r 0) nid) (no w (map-err (at r 1))))))))))
+
+  ;; True when a *valid* ancestor of `cid` is owned by `dom`.
+  (def- valid-grantor-p ((st (map str any)) (cid str) (dom str) (budget i64)) -> bool
+    (let* ((caps (get st "caps")) (c (get-or caps cid nil)) (par (if (mapp c) (get-or c "parent" "") "")))
+      (and (not (equal par "")) (fx> budget 0) (has caps par)
+           (or (and (equal (get (get caps par) "owner") dom) (at (k/os-cap-check st par 0) 0))
+               (valid-grantor-p st par dom (fx- budget 1))))))
+
+  ;; cap_revoke slot slot|obj.
+  (def- cap-revoke ((w (map str any)) (st (map str any)) (p y/Principal) (args (vec any))) -> (vec any)
+    (let* ((cid (if (and (fx= (len args) 2) (stringp (at args 0))) (at args 0) "")) (mode (if (fx= (len args) 2) (at args 1) ""))
+           (c (get-or (get st "caps") cid nil)) (dom (y/principal-dom p)))
+      (cond ((null c) (no w "ERR_REVOKED: unknown slot"))
+            ((equal mode "slot")
+             (if (or (equal (get c "owner") dom) (equal dom "init") (equal dom "kernel") (valid-grantor-p st cid dom 16))
+               (ok w (at (k/os-cap-revoke-slot st cid) 0) t)
+               (no w "ERR_PERM: not owner, operator or grantor")))
+            ((equal mode "obj")
+             (let ((chk (slot-check st p cid 64)))
+               (if (at chk 0) (ok w (at (k/os-cap-revoke-obj st (get c "obj_id")) 0) t) (no w (at chk 1)))))
+            (t (no w "ERR_ARG: mode must be slot or obj")))))
+
+  ;; cap_inspect slot.
+  (def- cap-inspect ((w (map str any)) (st (map str any)) (p y/Principal) (args (vec any))) -> (vec any)
+    (let* ((cid (if (and (fx= (len args) 1) (stringp (at args 0))) (at args 0) "")) (c (get-or (get st "caps") cid nil)))
+      (cond ((null c) (no w "ERR_REVOKED: unknown slot"))
+            ((not (equal (get c "owner") (y/principal-dom p))) (no w "ERR_PERM: slot not owned by caller"))
+            (t (let ((r (k/os-cap-check st cid 0)))
+                 (ok w st (map "slot" cid "obj" (get c "obj_id") "rights" (get c "rights") "prefix" (if (equal (get c "obj_id") "o1") "/" "")
+                               "flags" 0 "epoch" (get c "obj_epoch") "gen" (y/principal-gen p) "valid" (at r 0)
+                               "reason" (if (at r 0) "OK" (y/os-err-code (map-err (at r 1)))))))))))
+
+  ;; ---------------------------------------------------------------------------
+  ;; Frames and IPC
+  ;; ---------------------------------------------------------------------------
+
+  ;; Resolve a handle for the caller: `#(ok frame-or-error)` (`fid@moves` from the demo frame table).
+  (def- handle-check ((st (map str any)) (p y/Principal) (h any)) -> (vec any)
+    (let* ((hs (if (stringp h) h "")) (fid (y/os-handle-fid hs)) (kk (y/os-handle-gen hs))
+           (fr (get-or (get st "frames") fid nil)) (dom (y/principal-dom p))
+           (err (cond ((or (fx< kk 0) (null fr)) "ERR_PERM: unknown frame handle")
+                      ((equal (get fr "state") "reclaimed") (cat "ERR_MOVED: frame " fid " reclaimed"))
+                      ((fx< kk (get fr "moves")) (cat "ERR_MOVED: handle " hs " used after move"))
+                      ((fx> kk (get fr "moves")) (cat "ERR_PERM: " hs " was never issued"))
+                      ((not (equal (get fr "owner") dom)) (cat "ERR_PERM: frame " fid " not owned by caller"))
+                      (t ""))))
+      (if (equal err "") (vec t fr) (vec nil err))))
+
+  ;; Allocate `n` frames through `os-frame-alloc`, stopping on the first failure so `mem-alloc` can roll back atomically.
+  (def- alloc-loop ((st (map str any)) (dom str) (n i64) (label str) (data str) (acc (list str))) -> (vec any)
+    (if (fx= n 0) (vec t st (apply vec (reverse acc)))
+      (let* ((fid (cat "f" (str (get st "next_frame")))) (r (k/os-frame-alloc st dom label data)))
+        (if (not (starts-p (at r 1) "ALLOC "))
+          (vec nil st (at r 1))
+          (alloc-loop (at r 0) dom (fx- n 1) label data (cons (y/os-handle-id fid 0) acc))))))
+
+  ;; mem_alloc_pages n label data.
+  (def- mem-alloc ((w (map str any)) (st (map str any)) (p y/Principal) (args (vec any))) -> (vec any)
+    (cond
+      ((not (and (fx= (len args) 3) (fixnump (at args 0)) (fx>= (at args 0) 1) (fx<= (at args 0) 16) (stringp (at args 1))
+                 (fx>= (len (at args 1)) 1) (fx<= (len (at args 1)) 64) (stringp (at args 2))))
+       (no w "ERR_ARG: mem_alloc_pages n label data"))
+      ((fx> (len (at args 2)) 4096)
+       (no w "ERR_SIZE: payload exceeds 4096 bytes"))
+      (t
+       (let ((a (alloc-loop st (y/principal-dom p) (at args 0) (at args 1) (at args 2) nil)))
+         (if (at a 0) (ok w (at a 1) (at a 2)) (no w (map-err (at a 2))))))))
+
+  ;; frame_read handle.
+  (def- frame-read ((w (map str any)) (st (map str any)) (p y/Principal) (args (vec any))) -> (vec any)
+    (let ((chk (if (fx= (len args) 1) (handle-check st p (at args 0)) (vec nil "ERR_ARG: frame_read handle"))))
+      (if (at chk 0) (ok w st (get (at chk 1) "data")) (no w (at chk 1)))))
+
+  ;; ipc_send_move slot handle dst through `os-ipc-send-move`.
+  (def- send-move ((w (map str any)) (st (map str any)) (p y/Principal) (args (vec any))) -> (vec any)
+    (let ((chk (if (and (fx= (len args) 3) (stringp (at args 0)) (stringp (at args 2))) (slot-check st p (at args 0) 8) (vec nil "ERR_ARG: send slot handle dst"))))
+      (cond ((not (at chk 0)) (no w (at chk 1)))
+            ((not (equal (get (at chk 1) "obj_id") "o2")) (no w "ERR_KIND: slot is not a channel slot"))
+            (t (let ((fc (handle-check st p (at args 1))))
+                 (if (not (at fc 0)) (no w (at fc 1))
+                   (let* ((seq (get st "next_ipc")) (r (k/os-ipc-send-move st (y/principal-dom p) (at args 2) (get (at fc 1) "id"))))
+                     (if (starts-p (at r 1) "IPC MOVE #") (ok w (at r 0) seq) (no w (map-err (at r 1)))))))))))
+
+  ;; Return FIFO arrivals using only the delivery that created each frame's current handle.
+  (def- run-arrivals ((w (map str any)) (st (map str any)) (dom str)) -> (list str)
+    (arrivals-loop (reverse (y/os-vec-list (get st "ipc"))) w (get st "frames") dom (map) nil))
+
+  ;; Scan newest first so a later move always supersedes the earlier delivery, even when not eligible itself.
+  (def- arrivals-loop ((xs (list any)) (w (map str any)) (frames (map str any)) (dom str)
+                       (visited (map str bool)) (acc (list str))) -> (list str)
+    (if (or (null xs) (fx< (get (car xs) "seq") (get w "ipc_start")))
+      acc
+      (let* ((x (car xs))
+             (id (get x "frame"))
+             (fr (get-or frames id nil))
+             (eligible (and (not (has visited id)) (mapp fr) (equal (get x "dst") dom)
+                            (equal (get fr "owner") dom) (not (equal (get fr "state") "reclaimed"))
+                            (not (null (member (get x "src") (get w "run_doms"))))))
+             (h (if eligible (y/os-handle-id id (get fr "moves")) ""))
+             (next (if (and eligible (not (has (get w "seen") h))) (cons h acc) acc)))
+        (arrivals-loop (cdr xs) w frames dom (put visited id t) next))))
+
+  ;; ipc_recv / ipc_wait slot.
+  (def- recv ((w (map str any)) (st (map str any)) (p y/Principal) (args (vec any)) (wait bool)) -> (vec any)
+    (let ((chk (if (and (fx= (len args) 1) (stringp (at args 0))) (slot-check st p (at args 0) 16) (vec nil "ERR_ARG: recv slot"))))
+      (cond
+        ((not (at chk 0)) (no w (at chk 1)))
+        ((not (equal (get (at chk 1) "obj_id") "o2")) (no w "ERR_KIND: slot is not a channel slot"))
+        (t
+        (let ((hs (run-arrivals w st (y/principal-dom p))))
+          (cond (wait (ok w st (len hs)))
+                ((null hs) (ok w st nil))
+                (t (ok (put w "seen" (put (get w "seen") (car hs) t)) st (car hs)))))))))
+
+  ;; ---------------------------------------------------------------------------
+  ;; Health, clock, lifecycle and dispatch
+  ;; ---------------------------------------------------------------------------
+
+  ;; dom_info: API-level inspect token over the demo domain table.
+  (def- dom-info ((w (map str any)) (st (map str any)) (ks (list str)) (acc (list any))) -> (vec any)
+    (if (null ks) (ok w st (apply vec (reverse acc)))
+      (let ((d (get (get st "domains") (car ks))))
+        (dom-info w st (cdr ks) (cons (map "name" (car ks) "state" "RUNNING" "gen" (get d "restarts") "restarts" (get d "restarts")
+                                           "sup" (get d "supervisor")) acc)))))
+
+  ;; domain_kill name: the supervisor crashes a domain; the demo restarts it immediately.
+  (def- domain-kill ((w (map str any)) (st (map str any)) (p y/Principal) (args (vec any))) -> (vec any)
+    (let* ((name (if (and (fx= (len args) 1) (stringp (at args 0))) (at args 0) "")) (d (get-or (get st "domains") name nil)))
+      (cond ((null d) (no w "ERR_ARG: unknown domain"))
+            ((not (equal (get d "supervisor") (y/principal-dom p))) (no w "ERR_PERM: caller does not supervise target"))
+            (t (let ((r (k/os-crash-domain st name)))
+                 (if (starts-p (at r 1) "CRASH+RECOVERY OK")
+                   (ok (effect (effect w "crash_domain" (list "dom" name)) "respawn_domain" (list "dom" name)) (at r 0) t)
+                   (no w (map-err (at r 1)))))))))
+
+  ;; Route a verified call (unsupported ops are ERR_NOSYS).
+  (def- dispatch ((w (map str any)) (st (map str any)) (p y/Principal) (op str) (args (vec any))) -> (vec any)
+    (cond ((equal op "fs_read") (fs-read w st p args nil))
+          ((equal op "fs_stat") (fs-read w st p args t))
+          ((equal op "fs_write") (fs-write w st p args))
+          ((equal op "fs_list") (fs-list w st p args))
+          ((equal op "cap_derive") (cap-derive w st p args))
+          ((equal op "cap_revoke") (cap-revoke w st p args))
+          ((equal op "cap_inspect") (cap-inspect w st p args))
+          ((equal op "mem_alloc_pages") (mem-alloc w st p args))
+          ((equal op "frame_read") (frame-read w st p args))
+          ((equal op "ipc_send_move") (send-move w st p args))
+          ((equal op "ipc_recv") (recv w st p args nil))
+          ((equal op "ipc_wait") (recv w st p args t))
+          ((equal op "dom_info") (dom-info w st (sort-strs (map-keys (get st "domains")) nil) nil))
+          ((equal op "clock_ns") (let ((tk (k/os-as-i64 (get st "tick") 1))) (ok w st (if (fx> tk 4503599627) (y/os-ctr-max) (fx* tk 1000000)))))
+          ((equal op "yield")
+           (if (and (fx= (len args) 1) (fixnump (at args 0)) (fx>= (at args 0) 1) (fx<= (at args 0) 1000000))
+             (let ((r (k/os-tick st (at args 0)))) (ok w (at r 0) (get (at r 0) "tick")))
+             (no w "ERR_ARG: yield n in 1..1000000")))
+          ((equal op "domain_kill") (domain-kill w st p args))
+          (t (no w (cat "ERR_NOSYS: " op " is not supported by the demo kernel")))))
+
+  ;; Demo trap: wrapper and principal first, then the op.
+  (def aod-trap ((w any) (p y/Principal) (op str) (args (vec any))) -> (vec any)
+    (if (not (and (mapp w) (mapp (get-or w "kernel" nil)))) (vec w nil "ERR_STATE: not a demo driver state")
+      (let* ((st (get w "kernel")) (e (principal-err st p)))
+        (if (not (equal e "")) (vec w nil e) (dispatch w st p op args)))))
+
+  ;; Return and clear the wrapper's effects.
+  (def aod-drain ((w any)) -> (vec any)
+    (if (and (mapp w) (has w "effects")) (vec (put w "effects" (vec)) (get w "effects")) (vec w (vec))))
+
+  ;; The demo driver (conformance profile 1).
+  (def aod-driver () -> y/OsDriver
+    (y/make-osdriver "alienos-l1" 1 aod-trap aod-drain))
+
+  ;; Launch rows for an app: `main` runs in `shell` with loader-derived slots, `worker` in `ramfs` on `c4`.
+  (def aod-launch-rows ((st (map str any)) (roles (list str))) -> (list any)
+    (if (null roles) nil
+      (cons (map "role" (car roles) "principal" (aod-principal st "shell")
+                 "grants" (vec (map "name" "root" "kind" "dir" "slot" "c1" "mask" 35 "path" "/" "derive" t)
+                               (map "name" "tx" "kind" "tx" "slot" "c7" "mask" 8 "dst" "ramfs" "derive" t)
+                               (map "name" "inspect" "kind" "inspect" "slot" "" "mask" 1)
+                               (map "name" "clock" "kind" "clock" "mask" 5) (map "name" "console" "kind" "console" "mask" 2)))
+            (if (null (cdr roles)) nil
+              (list (map "role" (car (cdr roles)) "principal" (aod-principal st "ramfs")
+                         "grants" (vec (map "name" "rx" "kind" "rx" "slot" "c4" "mask" 16) (map "name" "console" "kind" "console" "mask" 2)))))))))

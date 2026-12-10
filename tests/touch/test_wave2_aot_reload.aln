@@ -1,0 +1,435 @@
+#!/usr/bin/env alien-run
+;;; tests/touch/test_wave2_aot_reload.aln -- Wave 2 integrated test runner.
+;;; Drives:
+;;;   1. AOT C11 emission of counter/pulse/spacer + edge-case + inftail/fib
+;;;      fixtures via touch.aot_c11 and AMBC v1 via touch.bc_emit.
+;;;   2. clang host + arm64-apple-ios17.0 + aarch64-linux-android29 compile
+;;;      of each generated AOT C11 module with -Wall -Wextra -Werror -O2.
+;;;   3. One aggregated C11 harness that verifies 3-way (VM == AOT) AMBP
+;;;      byte-for-byte parity, metered release-AOT fuel/stack traps, and
+;;;      mutual-HMAC hot-reload authentication (AM_OK + host_mac + replay +
+;;;      tamper + wrong key + oversized prebody).
+;;;   4. Release-build symbol-exclusion audit via `nm` (zero am_reload_*).
+
+(import touch.bc_emit :as bc)
+(import touch.aot_c11 :as aot)
+(import touch.dev_server :as ds)
+(import result :as res)
+
+;; Core C11 sources compiled alongside every C harness.
+(def- core-srcs () -> (list str)
+  (list "ext/touch/core/am_codec.c" "ext/touch/core/am_layout.c"
+        "ext/touch/core/am_reconcile.c" "ext/touch/core/am_reload.c"
+        "ext/touch/core/am_runtime.c" "ext/touch/core/am_vm.c"))
+
+;; Emit one line of diagnostic output.
+(def- diag ((label str) (ok bool)) -> i64 !io
+  (if ok
+    (progn (print (cat "[PASS] " label)) 0)
+    (progn (print (cat "[FAIL] " label)) 1)))
+
+;; Run shell cmd and surface its stdout/stderr; return exit code.
+(def- shell ((argv (list str))) -> i64 (!io !exec)
+  (let* ((r (sys-exec argv ""))
+         (rc (car r))
+         (out (car (cdr r)))
+         (err (car (cdr (cdr r)))))
+    (if (> (len out) 0) (print out) nil)
+    (if (> (len err) 0) (print-err err) nil)
+    rc))
+
+;; Write bytes to `path` returning 0 on success.
+(def- write-bin ((path str) (bs str)) -> i64 (!fs !io)
+  (progn (write-file path bs) 0))
+
+;; Compile `src` with both bc_emit (AMBC v1) and aot_c11 (C11), writing both to
+;; scratch. Returns 0 on success, non-zero on compile failure.
+(def- emit-fixture ((src str) (ambc-path str) (c-path str) (prefix str)) -> i64 (!fs !io)
+  (let ((bc-r (bc/bc-compile-src src))
+        (aot-r (aot/aot-compile-src src prefix)))
+    (cond
+      ((bc/bc-err? bc-r)
+       (progn (print (cat "bc " prefix ": " (bc/bc-err-msg bc-r))) 1))
+      ((aot/aot-err? aot-r)
+       (progn (print (cat "aot " prefix ": " (aot/aot-err-msg aot-r))) 1))
+      (t
+       (progn (write-file ambc-path (bc/bc-ok-bytes bc-r))
+              (write-file c-path (aot/aot-ok-c aot-r))
+              0)))))
+
+;; --- Fixture source strings (identical to the reference inputs) ---
+
+;; Edge-case app exercising ADT match, vec/list ops, str-slice/str-cat/int->str
+;; and arithmetic boundary values (shift, mod, div-trunc).
+(def- src-edge () -> str
+  (cat
+    "(data Step (Add (d i64)) (Reset))\n"
+    "(struct State (s str) (sum i64) (last-step Step))\n"
+    "(def init () -> State\n"
+    "  (let* ((a \"hello\")\n"
+    "         (b (str-cat \"X\" (str-slice-bytes a 1 4)))\n"
+    "         (v (vec 10 20 30))\n"
+    "         (v1 (vec-push v 5))\n"
+    "         (shifted (mob-shr-arith (mob-shl 3 2) 1))\n"
+    "         (sum (+ (vec-get v1 0) (+ (vec-get v1 1) (+ (vec-get v1 2) (+ (vec-get v1 3) shifted))))))\n"
+    "    (make-State b sum (Reset))))\n"
+    "(def- apply-step ((st Step) (x i64)) -> i64\n"
+    "  (match st ((Add d) (+ x d)) ((Reset) 0)))\n"
+    "(def update ((s State) (ev Event))\n"
+    "  (let* ((nid (ev-target-node-id ev))\n"
+    "         (ns (if (= nid 3)\n"
+    "               (make-State (State-s s) (apply-step (Add 7) (State-sum s)) (Add 7))\n"
+    "               s)))\n"
+    "    (cons ns nil)))\n"
+    "(def view ((s State))\n"
+    "  (v-vstack 1 (default-style)\n"
+    "    (vec (v-text 2 (default-style) (str-cat \"s=\" (int->str (State-sum s))))\n"
+    "         (v-button 3 (default-style) \"Bump\" 7))))\n"))
+
+;; Infinite tail-recursive loop (traps AM_ERR_FUEL).
+(def- src-inftail () -> str
+  (cat
+    "(def- spin ((n i64)) -> i64 (spin (+ n 1)))\n"
+    "(def init () -> i64 (spin 0))\n"
+    "(def update ((s i64) (ev Event)) (cons s nil))\n"
+    "(def view ((s i64)) (v-text 1 (default-style) (int->str s)))\n"))
+
+;; Exponential fib(28) (traps AM_ERR_FUEL; 28 is enough at the 500k budget).
+(def- src-fib () -> str
+  (cat
+    "(struct State (ans i64))\n"
+    "(def- fib ((n i64)) -> i64\n"
+    "  (if (<= n 1) n (+ (fib (- n 1)) (fib (- n 2)))))\n"
+    "(def init () -> State (make-State (fib 28)))\n"
+    "(def update ((s State) (ev Event)) (cons s nil))\n"
+    "(def view ((s State)) (v-text 1 (default-style) (int->str (State-ans s))))\n"))
+
+;; Deep non-tail-recursive counter (depth > AM_MAX_CALL_DEPTH=256) that traps
+;; AM_ERR_STACK during init under BOTH the AOT and the AMBC VM so the harness
+;; can confirm the metered call-depth guard still fires after remediation
+;; (Opus M-4: real AOT stack trap, not just VM).
+(def- src-stack () -> str
+  (cat
+    "(def- rec ((n i64)) -> i64\n"
+    "  (if (<= n 0) 0 (+ 1 (rec (- n 1)))))\n"
+    "(def init () -> i64 (rec 400))\n"
+    "(def update ((s i64) (ev Event)) (cons s nil))\n"
+    "(def view ((s i64)) (v-text 1 (default-style) (int->str s)))\n"))
+
+;; mob-abs applied to AM_I_MOB_MIN at init time must trap AM_ERR_OVERFLOW
+;; in the AOT runtime (byte-for-byte parity with the AMBC VM's PRIM_MOB_ABS
+;; MIN special case). Validates that aot-c11 now evaluates the operand ONCE
+;; via am_val_get_i64 and performs the explicit MIN check instead of the
+;; previous unchecked `am_val_to_i59(...)` double evaluation (Opus H-1).
+(def- src-trap-abs () -> str
+  (cat
+    "(def init () -> i64 (mob-abs -288230376151711744))\n"
+    "(def update ((s i64) (ev Event)) (cons s nil))\n"
+    "(def view ((s i64)) (v-text 1 (default-style) (int->str s)))\n"))
+
+;; mob-clamp(5, 10, 2) traps AM_ERR_INVALID at init because the AOT lowering
+;; now explicitly rejects lo > hi (and extracts every operand with
+;; am_val_get_i64 instead of am_val_to_i59, matching the VM's PRIM_MOB_CLAMP).
+(def- src-trap-clamp () -> str
+  (cat
+    "(def init () -> i64 (mob-clamp 5 10 2))\n"
+    "(def update ((s i64) (ev Event)) (cons s nil))\n"
+    "(def view ((s i64)) (v-text 1 (default-style) (int->str s)))\n"))
+
+;; let*/match pattern that stress-tests the AOT's fresh unique C naming and
+;; injective identifier mangling. `(let* ((x 1) (x 2)) (let* ((x (+ x 10))
+;; (a-b x) (a_b 3)) (+ a-b a_b)))` previously hit TWO C compile errors:
+;;   (a) duplicate declaration of `v_x` from adjacent shadowing (Opus M-3)
+;;   (b) `a-b` and `a_b` both collapsing to `v_a_b` (Opus M-2)
+;; After remediation it compiles cleanly with `-std=c11 -Wall -Wextra -Werror
+;; -O2` and parity-evaluates to 15 under BOTH VM and AOT.
+(def- src-shadow () -> str
+  (cat
+    "(def init () -> i64\n"
+    "  (let* ((x 1) (x 2))\n"
+    "    (let* ((x (+ x 10)) (a-b x) (a_b 3))\n"
+    "      (+ a-b a_b))))\n"
+    "(def update ((s i64) (ev Event)) (cons s nil))\n"
+    "(def view ((s i64)) (v-text 1 (default-style) (int->str s)))\n"))
+
+;; R15 scoping fixture: a later match arm must see the OUTER binding of a name
+;; an earlier arm bound (H-3: aot_c11 used to resolve it to the earlier arm's
+;; out-of-scope C local, a compile error), parallel lets must bind against the
+;; outer scope including a nested parallel let whose `__let_tmp_*` names
+;; repeat the outer ones (H-4), plus multi-key case, a bare nullary
+;; constructor pattern and a struct-name pattern. init evaluates to 1083 in
+;; BOTH the AMBC VM and the release AOT.
+(def- src-r15scope () -> str
+  (cat
+    "(data Opt (None) (Some (v i64)))\n"
+    "(struct Pt (x i64) (y i64))\n"
+    "(def- pick ((o Opt) (x i64)) -> i64\n"
+    "  (match o ((Some x) (+ x 1000)) ((None) x)))\n"
+    "(def- swap-diff ((a i64) (b i64)) -> i64 (let ((a b) (b a)) (- a b)))\n"
+    "(def- nested ((a i64)) -> i64\n"
+    "  (let ((a (let ((a (+ a 1))) (* a 10))) (b a)) (+ a b)))\n"
+    "(def- kase ((k i64)) -> i64 (case k (1 10) ((2 3) 20) (else 30)))\n"
+    "(def- bare ((o Opt)) -> i64 (match o (None 5) (_ 6)))\n"
+    "(def- spat ((p Pt)) -> i64 (match p ((Pt px py) (- px py))))\n"
+    "(def init () -> i64\n"
+    "  (+ (pick (Some 1) 7) (+ (pick (None) 7) (+ (swap-diff 3 10) (+ (nested 2)\n"
+    "     (+ (kase 3) (+ (bare (Some 1)) (+ (bare (None)) (spat (make-Pt 9 4))))))))))\n"
+    "(def update ((s i64) (ev Event)) (cons s nil))\n"
+    "(def view ((s i64)) (v-text 1 (default-style) (int->str s)))\n"))
+
+;; Reload v2 of counter adding a label field (schema change -> migrate).
+(def- src-reload-v2 () -> str
+  (cat
+    "(struct State (count i64) (label str))\n"
+    "(def init () -> State (make-State 0 \"v2-ready\"))\n"
+    "(def update ((s State) (ev Event))\n"
+    "  (cons (if (= (ev-handler-id ev) 1)\n"
+    "          (make-State (+ (State-count s) 1) (State-label s))\n"
+    "          s)\n"
+    "        nil))\n"
+    "(def view ((s State))\n"
+    "  (v-vstack 1 (default-style)\n"
+    "    (vec (v-text 2 (default-style) (State-label s))\n"
+    "         (v-button 3 (default-style) \"Inc\" 1))))\n"
+    "(def migrate ((old AmstVal) (hex str)) -> State\n"
+    "  (match old\n"
+    "    ((AmstStruct _ _) (make-State 0 \"migrated\"))\n"
+    "    (_ (make-State 0 \"fresh\"))))\n"))
+
+;; --- Fixture emission driver ---
+
+;; Emit all AMBC and AOT C11 artifacts for every fixture into scratch dir.
+(def- emit-all-fixtures ((dir str)) -> i64 (!fs !io)
+  (let* ((counter-src (read-file "examples/touch/counter.aln"))
+         (pulse-src (read-file "examples/touch/pulse_feed.aln"))
+         (spacer-src (read-file "examples/touch/spacer.aln"))
+         (r1 (emit-fixture counter-src (cat dir "/app_counter.ambc") (cat dir "/app_counter.c") "counter"))
+         (r2 (emit-fixture pulse-src (cat dir "/app_pulse.ambc") (cat dir "/app_pulse.c") "pulse"))
+         (r3 (emit-fixture spacer-src (cat dir "/app_spacer.ambc") (cat dir "/app_spacer.c") "spacer"))
+         (r4 (emit-fixture (src-edge) (cat dir "/app_edge.ambc") (cat dir "/app_edge.c") "edge"))
+         (r5 (emit-fixture (src-inftail) (cat dir "/app_inftail.ambc") (cat dir "/app_inftail.c") "inftail"))
+         (r6 (emit-fixture (src-fib) (cat dir "/app_fib.ambc") (cat dir "/app_fib.c") "fib"))
+         (r7 (emit-fixture (src-reload-v2) (cat dir "/reload_v2.ambc") (cat dir "/reload_v2.c") "reload_v2"))
+         (r8 (emit-fixture (src-stack) (cat dir "/app_stack.ambc") (cat dir "/app_stack.c") "stack"))
+         (r9 (emit-fixture (src-trap-abs) (cat dir "/app_trap_abs.ambc") (cat dir "/app_trap_abs.c") "trap_abs"))
+         (r10 (emit-fixture (src-trap-clamp) (cat dir "/app_trap_clamp.ambc") (cat dir "/app_trap_clamp.c") "trap_clamp"))
+         (r11 (emit-fixture (src-shadow) (cat dir "/app_shadow.ambc") (cat dir "/app_shadow.c") "shadow"))
+         (r12 (emit-fixture (src-r15scope) (cat dir "/app_r15scope.ambc") (cat dir "/app_r15scope.c") "r15scope")))
+    (+ r1 (+ r2 (+ r3 (+ r4 (+ r5 (+ r6 (+ r7 (+ r8 (+ r9 (+ r10 (+ r11 r12)))))))))))))
+
+;; Build the authenticated hot-reload request packet using dev_server.aln.
+;; Writes reload_key.bin (32 random bytes), reload_nonce.bin (16 random
+;; bytes), reload_req.bin (full 60 + ambc_len wire packet).
+(def- build-reload-artifacts ((dir str)) -> i64 (!fs !io)
+  (let* ((key (make-random-bytes 32 1515870810))
+         (nonce-h (make-random-bytes 16 1442840575))
+         (nonce-c (make-random-bytes 16 305419896))
+         (v2-ambc (read-file (cat dir "/reload_v2.ambc")))
+         (pkt (ds/reload-build-request key nonce-h nonce-c 1 v2-ambc)))
+    (match pkt
+      ((ds/ReloadErr code msg)
+       (progn (print (cat "reload pack err (" (str code) "): " msg)) 1))
+      ((ds/ReloadOk bytes)
+       (progn (write-file (cat dir "/reload_key.bin") key)
+              (write-file (cat dir "/reload_nonce.bin") nonce-h)
+              (write-file (cat dir "/reload_req.bin") bytes)
+              0)))))
+
+;; Deterministic PRNG for reproducible test key/nonce generation.
+(def- make-random-bytes ((n i64) (seed i64)) -> str
+  (make-random-bytes-loop n seed nil))
+
+;; Tail-recursive PRNG inner loop: appends one deterministic byte per step
+;; using a simple 32-bit mix, returning the concatenated byte string once n
+;; reaches 0. Called indirectly via make-random-bytes.
+(def- make-random-bytes-loop ((n i64) (seed i64) (acc (list str))) -> str
+  (if (<= n 0)
+    (bytes-concat (reverse acc))
+    (let* ((lo (fxand seed 65535))
+           (hi (fxshr seed 16))
+           (mix (fxand (+ (* lo 1103) (+ hi 12345)) 65535))
+           (next (fxand (fxor (fxshl mix 16) hi) 2147483647)))
+      (make-random-bytes-loop (- n 1) next (cons (bytes-byte (fxand next 255)) acc)))))
+
+;; --- C compile + run drivers ---
+
+;; Compile the aggregated harness linking all AOT C modules and the core
+;; C11 kernels with host -O2 -Wall -Wextra -Werror; returns 0 on success.
+(def- compile-harness ((cc str) (dir str) (bin str) (release bool)) -> i64 (!exec !io)
+  (let* ((rel-flag (if release (list "-DALIEN_TOUCH_RELEASE") nil))
+         ;; Trap fixtures (inftail/fib/stack/trap_abs/trap_clamp) + the
+         ;; shadowing-parity fixture link into BOTH DEV and RELEASE harnesses
+         ;; so the metered AOT fuel/stack/overflow/invalid traps and the
+         ;; mangler-collision regression are exercised in both build modes
+         ;; (Opus M-4 + M-3 + Neon L1).
+         (trap-cs (list (cat dir "/app_inftail.c") (cat dir "/app_fib.c")
+                        (cat dir "/app_stack.c")
+                        (cat dir "/app_trap_abs.c") (cat dir "/app_trap_clamp.c")
+                        (cat dir "/app_shadow.c") (cat dir "/app_r15scope.c")))
+         (aot-cs (append (list (cat dir "/app_counter.c") (cat dir "/app_pulse.c")
+                               (cat dir "/app_spacer.c") (cat dir "/app_edge.c"))
+                         trap-cs))
+         (aot-cs-full (if release
+                        aot-cs
+                        (append aot-cs (list (cat dir "/reload_v2.c")))))
+         (argv (append (list cc "-std=c11" "-Wall" "-Wextra" "-Werror" "-O2"
+                             "-Iext/touch/core"
+                             "tests/touch/test_wave2_aot_harness.c")
+                       (append aot-cs-full
+                               (append rel-flag
+                                       (append (core-srcs)
+                                               (list "-o" bin)))))))
+    (shell argv)))
+
+;; Cross-compile one AOT C module only (no linking) to verify portable code.
+(def- cross-compile ((target str) (extra-flags (list str)) (c-path str) (o-path str))
+  -> i64 (!exec !io)
+  (let* ((clang-inc (clang-resource-include))
+         (base (list "clang" (cat "--target=" target)
+                     "-nostdinc" "-ffreestanding"
+                     "-isystem" clang-inc
+                     "-std=c11" "-Wall" "-Wextra" "-Werror" "-O2"
+                     "-DALIEN_TOUCH_RELEASE"
+                     "-Iext/touch/core"))
+         (argv (append base (append extra-flags (list "-c" c-path "-o" o-path)))))
+    (shell argv)))
+
+;; Discover clang's freestanding header include directory.
+(def- clang-resource-include () -> str (!exec !io)
+  (let* ((r (sys-exec (list "clang" "-print-resource-dir") ""))
+         (rc (car r))
+         (out (car (cdr r))))
+    (if (= rc 0)
+      (cat (strip-newline out) "/include")
+      "/usr/include")))
+
+;; Strip trailing newline/CR from a captured command output.
+(def- strip-newline ((s str)) -> str
+  (let* ((n (len s)))
+    (cond
+      ((= n 0) "")
+      ((= (byte s (- n 1)) 10) (strip-newline (sub s 0 (- n 1))))
+      ((= (byte s (- n 1)) 13) (strip-newline (sub s 0 (- n 1))))
+      (t s))))
+
+;; Run the compiled harness and assert it prints HARNESS_ALL_PASS on stdout.
+(def- run-harness ((bin str) (dir str)) -> i64 (!exec !io)
+  (let* ((r (sys-exec (list bin dir) ""))
+         (rc (car r))
+         (out (car (cdr r)))
+         (err (car (cdr (cdr r)))))
+    (if (> (len out) 0) (print out) nil)
+    (if (and (= rc 0) (contains-substr? out "HARNESS_ALL_PASS"))
+      0
+      (progn (if (> (len err) 0) (print-err err) nil)
+             (if (= rc 0) 1 rc)))))
+
+;; Return true iff `needle` appears as a substring of `hay`.
+(def- contains-substr? ((hay str) (needle str)) -> bool
+  (let ((h (len hay))
+        (n (len needle)))
+    (if (or (= n 0) (> n h))
+      (= n 0)
+      (contains-substr-loop hay needle 0 (- h n) n))))
+
+;; Tail-recursive scanner driving contains-substr? across every starting
+;; index in [0, limit] until a needle match is found (or the range is empty).
+(def- contains-substr-loop ((hay str) (needle str) (i i64) (limit i64) (n i64)) -> bool
+  (cond
+    ((> i limit) nil)
+    ((equal (sub hay i (+ i n)) needle) t)
+    (t (contains-substr-loop hay needle (+ i 1) limit n))))
+
+;; Inspect the release-build binary with `nm`; fail if any am_reload symbol exists.
+(def- audit-release-symbols ((bin str)) -> i64 (!exec !io)
+  (let* ((r (sys-exec (list "nm" bin) ""))
+         (rc (car r))
+         (out (car (cdr r))))
+    (cond
+      ((not (= rc 0))
+       (progn (print (cat "nm failed rc=" (str rc))) 1))
+      ((or (contains-substr? out "am_reload_") (contains-substr? out "am_app_hot_reload"))
+       (progn (print "release binary contains am_reload_* or am_app_hot_reload symbols")
+              (print out) 1))
+      (t 0))))
+
+;; Check for valgrind binary and run harness under it if available.
+(def- run-under-valgrind ((bin str) (dir str)) -> i64 (!exec !io)
+  (let* ((probe (sys-exec (list "sh" "-c" "command -v valgrind >/dev/null") ""))
+         (rc (car probe)))
+    (if (not (= rc 0))
+      (progn (print "[SKIP] valgrind: not found") 0)
+      (shell (list "valgrind" "--error-exitcode=1" "--leak-check=full" "-q" bin dir)))))
+
+;; --- Orchestration ---
+
+;; Full orchestration: emit every AMBC/AOT fixture, cross-compile a
+;; representative module for iOS/Android, build the authenticated reload
+;; packet, compile and run the DEV harness (with reload_v2) under valgrind,
+;; then compile the RELEASE harness and audit it for excluded hot-reload
+;; symbols. Returns the aggregated failure count (0 == all PASS).
+(def- run-all ((dir str)) -> i64 (!io !fs !exec)
+  (let* ((fails 0)
+         (_ (print "=== Wave 2 AOT test runner ==="))
+         (rc-emit (emit-all-fixtures dir))
+         (fails (+ fails (diag "emit-all-fixtures" (= rc-emit 0))))
+         ;; Compile each AOT C module standalone with host clang to catch
+         ;; any warning-escalation issues before the aggregated harness link.
+         (indiv-labels (list "counter" "pulse" "spacer" "edge" "reload_v2"
+                             "inftail" "fib" "stack" "trap_abs" "trap_clamp" "shadow" "r15scope"))
+         (fails (+ fails (check-each-aot-compiles dir indiv-labels 0)))
+         ;; Cross-compile check for iOS arm64 and Android aarch64 PIC.
+         (fails (+ fails (cross-compile-check dir)))
+         ;; Build hot-reload artifacts (deterministic key/nonce/request packet).
+         (rc-reload (build-reload-artifacts dir))
+         (fails (+ fails (diag "build-reload-artifacts" (= rc-reload 0))))
+         ;; Build the DEV-mode harness (includes reload_v2) and run it.
+         (dev-bin (cat dir "/harness_dev"))
+         (rc-dev (compile-harness "cc" dir dev-bin nil))
+         (fails (+ fails (diag "compile-harness-dev" (= rc-dev 0))))
+         (rc-run (if (= rc-dev 0) (run-harness dev-bin dir) 1))
+         (fails (+ fails (diag "run-harness-dev" (= rc-run 0))))
+         (rc-vg (if (= rc-dev 0) (run-under-valgrind dev-bin dir) 0))
+         (fails (+ fails (diag "harness-under-valgrind" (= rc-vg 0))))
+         ;; Build the RELEASE-mode harness and audit symbols.
+         (rel-bin (cat dir "/harness_release"))
+         (rc-rel (compile-harness "cc" dir rel-bin t))
+         (fails (+ fails (diag "compile-harness-release" (= rc-rel 0))))
+         (rc-aud (if (= rc-rel 0) (audit-release-symbols rel-bin) 1))
+         (fails (+ fails (diag "audit-release-symbols" (= rc-aud 0)))))
+    fails))
+
+;; Compile each AOT C module standalone with host clang to catch warnings.
+(def- check-each-aot-compiles ((dir str) (labels (list str)) (fails i64)) -> i64 (!io !exec !fs)
+  (if (null labels)
+    fails
+    (let* ((label (car labels))
+           (c (cat dir "/app_" label ".c"))
+           (o (cat dir "/app_" label ".o"))
+           ;; reload_v2 is named reload_v2.c, not app_reload_v2.c
+           (c2 (if (equal label "reload_v2") (cat dir "/reload_v2.c") c))
+           (rc (shell (list "cc" "-std=c11" "-Wall" "-Wextra" "-Werror" "-O2"
+                            "-Iext/touch/core" "-c" c2 "-o" o)))
+           (fails1 (+ fails (diag (cat "host-compile-" label) (= rc 0)))))
+      (check-each-aot-compiles dir (cdr labels) fails1))))
+
+;; Cross-compile a representative AOT C module for both mobile targets.
+(def- cross-compile-check ((dir str)) -> i64 (!exec !io)
+  (let* ((counter-c (cat dir "/app_counter.c"))
+         (ios-o (cat dir "/app_counter.ios.o"))
+         (and-o (cat dir "/app_counter.android.o"))
+         (ios-rc (cross-compile "arm64-apple-ios17.0" nil counter-c ios-o))
+         (and-rc (cross-compile "aarch64-linux-android29" (list "-fPIC") counter-c and-o))
+         (f1 (diag "cross-compile-ios-arm64" (= ios-rc 0)))
+         (f2 (diag "cross-compile-android-aarch64" (= and-rc 0))))
+    (+ f1 f2)))
+
+;; CLI entrypoint. Usage: test_wave2_aot_reload.aln SCRATCH_DIR
+(def xa-cli-main () -> i64 (!io !fs !exec)
+  (let ((args (cdr (sys-argv))))
+    (if (not (= (len args) 1))
+      (progn (print "usage: test_wave2_aot_reload.aln SCRATCH_DIR") 2)
+      (let ((fails (run-all (car args))))
+        (if (= fails 0)
+          (progn (print "[PASS] test_wave2_aot_reload: all 3-way parity + hot-reload + release audit checks passed") 0)
+          (progn (print (cat "[FAIL] test_wave2_aot_reload: " (str fails) " failure(s)")) 1))))))

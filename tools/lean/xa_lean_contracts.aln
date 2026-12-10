@@ -1,0 +1,2578 @@
+
+;; Runtime `equal` compares maps order-insensitively and floats numerically, but Lean's derived structural `=` does not.
+;; A typed `equal` may therefore be emitted as `=` only when the compared kind contains no AVal / float / generic
+;; payload (those compare through aEqual/aValEq in the untyped path instead).
+;; Checks whether a type expression contains no `AVal`, float, or generic payload so Lean `=` matches runtime `equal`.
+(def xal-type-avalfree-p-with (ty tpset smap dmap depth)
+  (cond
+    ((fx<= depth 0) nil)
+    ((null ty) nil)
+    ((symbolp ty)
+     (if (and (not (null tpset)) (not (null (member ty tpset))))
+       nil
+       (let ((s (xal-unbang-type-str ty)))
+         (cond
+           ((or (equal s "i64") (equal s "int") (equal s "integer") (equal s "fixnum") (equal s "bool")
+                (equal s "str") (equal s "string")
+                (equal s "i64-vec") (equal s "i32-vec") (equal s "u8-vec")) t)
+           ((and (not (null smap)) (has smap ty) (at (get smap ty) 3) (null (at (get smap ty) 4)))
+            (xal-all-avalfree-p-with (at (get smap ty) 2) nil smap dmap (fx- depth 1)))
+           ((and (not (null dmap)) (has dmap ty) (null (at (get dmap ty) 2)))
+            (xal-data-avalfree-p-with (at (get dmap ty) 1) nil smap dmap (fx- depth 1)))
+           (t nil)))))
+    ((and (pairp ty) (xal-proper-list-p ty) (symbolp (car ty)))
+     (let ((hd (car ty))
+           (targs (cdr ty))
+           (tlen (xal-proper-list-len (cdr ty)))
+           (hs (xal-unbang-type-str (car ty))))
+       (cond
+         ((and (equal (string-downcase (str hd)) "list") (fx= tlen 1))
+          (xal-type-avalfree-p-with (car targs) tpset smap dmap (fx- depth 1)))
+         ((or (and (or (equal hs "vec") (equal hs "pvec") (equal hs "?") (equal hs "pid")) (fx= tlen 1))
+              (and (or (equal hs "map") (equal hs "pair")) (fx= tlen 2))
+              (and (or (equal hs "tuple") (equal hs "values")) (fx>= tlen 1))
+              (and (equal hs "or") (fx>= tlen 2)))
+          nil)
+         ((and (not (null smap)) (has smap hd) (at (get smap hd) 3)
+               (fx= tlen (xal-proper-list-len (at (get smap hd) 4))))
+          (and (xal-all-avalfree-p-with (at (get smap hd) 2) (at (get smap hd) 4) smap dmap (fx- depth 1))
+               (xal-all-avalfree-p-with targs tpset smap dmap (fx- depth 1))))
+         ((and (not (null dmap)) (has dmap hd)
+               (fx= tlen (xal-proper-list-len (at (get dmap hd) 2))))
+          (and (xal-data-avalfree-p-with (at (get dmap hd) 1) (at (get dmap hd) 2) smap dmap (fx- depth 1))
+               (xal-all-avalfree-p-with targs tpset smap dmap (fx- depth 1))))
+         (t nil))))
+    (t nil)))
+
+;; Verifies `AVal`/float-freedom across all field types of a struct or variant.
+(def xal-all-avalfree-p-with (ftypes tpset smap dmap depth)
+  (cond
+    ((null ftypes) t)
+    ((xal-type-avalfree-p-with (car ftypes) tpset smap dmap depth)
+     (xal-all-avalfree-p-with (cdr ftypes) tpset smap dmap depth))
+    (t nil)))
+
+;; Verifies `AVal`/float-freedom across all variants of a `data` declaration.
+(def xal-data-avalfree-p-with (vs tpset smap dmap depth)
+  (cond
+    ((null vs) t)
+    ((xal-all-avalfree-p-with (at (car vs) 2) tpset smap dmap depth)
+     (xal-data-avalfree-p-with (cdr vs) tpset smap dmap depth))
+    (t nil)))
+
+;; Checks that every instantiated type-argument kind in a list is free of `AVal` and floats.
+(def xal-kind-list-avalfree-p (ks smap dmap)
+  (cond
+    ((null ks) t)
+    ((xal-kind-avalfree-p (car ks) smap dmap)
+     (xal-kind-list-avalfree-p (cdr ks) smap dmap))
+    (t nil)))
+
+;; Determines whether an internal type kind is free of `AVal`/float payloads for sound Lean `=` lowering.
+(def xal-kind-avalfree-p (k smap dmap)
+  (cond
+    ((or (eq k 'int) (eq k 'bool) (eq k 'str)
+         (eq k 'i64vec) (eq k 'i32vec) (eq k 'u8vec)) t)
+    ((xal-list-kind-p k)
+     (xal-kind-avalfree-p (cadr k) smap dmap))
+    ((and (pairp k) (eq (car k) 'struct))
+     (let ((sn (cadr k))
+           (targs (xal-kind-targs k)))
+       (if (and (not (null smap)) (has smap sn))
+         (and (xal-all-avalfree-p-with (at (get smap sn) 2) (at (get smap sn) 4) smap dmap 16)
+              (xal-kind-list-avalfree-p targs smap dmap))
+         nil)))
+    ((and (pairp k) (eq (car k) 'data))
+     (let ((tn (cadr k))
+           (targs (xal-kind-targs k)))
+       (if (and (not (null dmap)) (has dmap tn))
+         (and (xal-data-avalfree-p-with (at (get dmap tn) 1) (at (get dmap tn) 2) smap dmap 16)
+              (xal-kind-list-avalfree-p targs smap dmap))
+         nil)))
+    (t nil)))
+
+;; Checks whether `eq`, `equal` or a numeric comparison is faithfully modelled by Lean's relation on a kind; `equal`
+;; on lists/structs/ADTs is excluded (unchecked elements and payloads can make it non-reflexive, V-01/V-05), except a
+;; newtype over an `i64`, `str` or `bool` base (`xal-t21a-nt-cmp-kind-p`).
+(def xal-comparison-kind-p (op kind tenv)
+  (case op
+    (eq (eq kind 'bool))
+    (equal (or (and (or (eq kind 'int) (eq kind 'str) (eq kind 'bool)
+                        (eq kind 'i64vec) (eq kind 'i32vec) (eq kind 'u8vec))
+                    (xal-kind-decidable-eq-p kind (xal-tenv-smap tenv) (xal-tenv-dmap tenv))
+                    (xal-kind-avalfree-p kind (xal-tenv-smap tenv) (xal-tenv-dmap tenv)))
+               (xal-t21a-nt-cmp-kind-p 'equal kind tenv)))
+    (else (eq kind 'int))))
+
+;; Maps Alien comparison and equality operators to Lean `Prop` relation symbols (`≤`, `<`, `≥`, `>`, `=`).
+(def xal-contract-cmp-prop-op (op)
+  (case op
+    (<= "≤") (fx<= "≤")
+    (< "<") (fx< "<")
+    (>= "≥") (fx>= "≥")
+    (> ">") (fx> ">")
+    (= "=") (fx= "=") (eq "=") (equal "=")
+    (else nil)))
+
+;; Translates a list of contract subterms, optionally checking each against an expected kind.
+(def xal-contract-term-list (args vt tsigs tenv expected-k acc)
+  (if (null args)
+    (cons t (reverse acc))
+    (let ((r (xal-contract-term (car args) vt tsigs tenv expected-k)))
+      (if (or (null r) (and (not (null expected-k)) (not (equal (car r) expected-k))))
+        (cons nil nil)
+        (xal-contract-term-list (cdr args) vt tsigs tenv expected-k (cons (cdr r) acc))))))
+
+;; Translates int-operator operands inside a contract (same admissibility as xal-int-args-typed).
+(def xal-int-args-contract (args vt tsigs tenv ks ss)
+  (if (null args)
+    (cons t (cons (reverse ks) (reverse ss)))
+    (let ((r (xal-contract-term (car args) vt tsigs tenv 'int)))
+      (if (or (null r) (not (or (eq (car r) 'int) (xal-utd-int-p (car r)))))
+        (cons nil nil)
+        (xal-int-args-contract (cdr args) vt tsigs tenv (cons (car r) ks) (cons (cdr r) ss))))))
+
+;; Translates function call arguments inside a contract against a typed callee's parameter kinds.
+(def xal-contract-call-args (args param-kinds vt tsigs tenv acc)
+  (cond
+    ((and (null args) (null param-kinds)) (cons t (reverse acc)))
+    ((or (null args) (null param-kinds)) (cons nil nil))
+    (t
+     (let* ((storage (car param-kinds))
+            (base (xal-t14-value-kind storage))
+            (r (xal-contract-term (car args) vt tsigs tenv base)))
+       (if (or (null r) (not (xal-kind-boundary-ok-p (car r) base t)))
+         (cons nil nil)
+         (xal-contract-call-args (cdr args) (cdr param-kinds) vt tsigs tenv (cons (xal-t14-pack storage (cdr r)) acc)))))))
+
+;; Translates `let`/`let*` bindings inside contracts, handling shadowing of the special `result` postcondition symbol.
+(def xal-contract-let-binds-in (binds vt tsigs tenv seq-p bound-set pnames vstrs vt-cur)
+  (if (null binds)
+    (cons t (vec (reverse pnames) (reverse vstrs) vt-cur))
+    (let* ((b (car binds))
+           (lp (if (and (pairp b) (fx= (xal-proper-list-len b) 2))
+                 (xal-let-lhs-parts (car b))
+                 nil)))
+      (if (not (null lp))
+        (let* ((vsym (at lp 0))
+               (has-ty (at lp 1))
+               (vty (at lp 2))
+               (ek (if (null has-ty) nil (xal-type-kind vty (xal-tenv-smap tenv) (xal-tenv-dmap tenv)))))
+          (if (and has-ty (null ek))
+            (cons nil nil)
+            (let* ((ev-vt (if seq-p vt-cur vt))
+                   (r (xal-contract-term (cadr b) ev-vt tsigs tenv ek)))
+              (if (or (null r) (and (not (null ek)) (not (equal (car r) ek))))
+                (cons nil nil)
+                (let* ((vt1 (xal-vt-put-var vt-cur vsym (car r)))
+                       (vt1f
+                         (if (and (xaln-tag-p r 'int)
+                               (xal-fix61-expr-p (cadr b) ev-vt))
+                           (xal-vt-mark-fix vt1 vsym)
+                           vt1))
+                       (vt1v (xal-vt-bind-i64vec-info-in vt1f vsym (cadr b) ev-vt bound-set))
+                       (vt2 (if (eq vsym 'result) (put vt1v 8 (xal-lean-var vsym)) vt1v)))
+                  (xal-contract-let-binds-in (cdr binds) vt tsigs tenv seq-p bound-set
+                    (cons (xal-lean-var vsym) pnames)
+                    (cons (cdr r) vstrs)
+                    vt2))))))
+        (cons nil nil)))))
+
+;; Evaluates a non-empty sequence of pure contract body expressions, returning the final term and discarding prefixes.
+(def xal-contract-progn-term (exprs vt tsigs tenv expected-k)
+  (cond
+    ((null exprs) nil)
+    ((null (cdr exprs))
+     (xal-contract-term (car exprs) vt tsigs tenv expected-k))
+    (t
+     (let ((r0 (xal-contract-term (car exprs) vt tsigs tenv nil)))
+       (if (null r0)
+         nil
+         (let ((rr (xal-contract-progn-term (cdr exprs) vt tsigs tenv expected-k)))
+           (if (null rr)
+             nil
+             (cons (car rr) (cat "(let _ := " (cdr r0) "; " (cdr rr) ")")))))))))
+
+;; Evaluates a non-empty sequence of pure contract body expressions, returning the final Prop and discarding prefixes.
+(def xal-contract-progn-prop (exprs vt tsigs tenv)
+  (cond
+    ((null exprs) nil)
+    ((null (cdr exprs))
+     (xal-contract-prop (car exprs) vt tsigs tenv))
+    (t
+     (let ((r0 (xal-contract-term (car exprs) vt tsigs tenv nil)))
+       (if (null r0)
+         nil
+         (let ((pr (xal-contract-progn-prop (cdr exprs) vt tsigs tenv)))
+           (if (null pr)
+             nil
+             (cat "(let _ := " (cdr r0) "; " pr ")"))))))))
+
+;; Wrapper around `xal-contract-let-binds-in` collecting the bound-variable set for parallel `let` blocks.
+(def xal-contract-let-binds (binds vt tsigs tenv seq-p pnames vstrs vt-cur)
+  (let ((bound-set (if seq-p nil (xal-collect-let-bound-set binds (map)))))
+    (xal-contract-let-binds-in binds vt tsigs tenv seq-p bound-set pnames vstrs vt-cur)))
+
+;; Resolves a variable name in contract context, mapping `result` to the theorem's `_xa_result` binding unless shadowed.
+(def xal-contract-var (sym vt)
+  (let ((result-name (get vt 8)))
+    (if (and (eq sym 'result) (not (null result-name)))
+      result-name
+      (xal-lean-var sym))))
+
+;; Translates a contract's f32 input using the same direct integer rounding as the runtime model.
+(def xal-contract-as-float (expr vt tsigs tenv)
+  (let ((r (xal-contract-term expr vt tsigs tenv 'float)))
+    (cond
+      ((null r) nil)
+      ((xaln-tag-p r 'float) (cdr r))
+      ((xaln-tag-p r 'int) (cat "(aIntToF32Float " (cdr r) ")"))
+      (t nil))))
+
+;; Translates literal float-vector element terms inside contracts, rounding each with `aF32Cast`.
+(def xal-contract-float-list (xs vt tsigs tenv acc)
+  (if (null xs)
+    (cons t (reverse acc))
+    (let ((s (xal-contract-as-float (car xs) vt tsigs tenv)))
+      (if (null s)
+        (cons nil nil)
+        (xal-contract-float-list (cdr xs) vt tsigs tenv (cons (cat "(aF32Cast " s ")") acc))))))
+
+;; Translates literal `i32`/`u8` vector element terms inside contracts with optional width wrapping.
+(def xal-contract-int-list (xs vt tsigs tenv wrap-fn acc)
+  (if (null xs)
+    (cons t (reverse acc))
+    (let ((r (xal-contract-term (car xs) vt tsigs tenv 'int)))
+      (if (or (null r) (not (xaln-tag-p r 'int)))
+        (cons nil nil)
+        (xal-contract-int-list (cdr xs) vt tsigs tenv wrap-fn
+          (cons (if (null wrap-fn) (cdr r) (cat "(" wrap-fn " " (cdr r) ")")) acc))))))
+
+;; Translates an Alien expression inside a contract (`requires`/`ensures`/`decreases`) and taints untrusted bools.
+(def xal-contract-term (expr vt tsigs tenv expected-k)
+  (let ((ek (xal-strip-utd expected-k)))
+    (xal-opt-coerce-res
+      (xal-taint-result expr tsigs (xal-contract-term-core expr vt tsigs tenv ek))
+      ek)))
+
+;; Verify argument kinds and emit the selected ADT constructor.
+(def- xal-contract-term-adt (hd args len vt tsigs tenv expected-k vmap smap dmap)
+  (let* ((vi (get vmap hd))
+         (tname (at vi 0))
+         (vname (at vi 1))
+         (ftypes (at vi 3))
+         (tps (at vi 4))
+         (cname (cat (xal-lean-type-ident tname) "." (xal-lean-variant-ident vname))))
+    (cond
+      ((not (fx= len (xal-proper-list-len ftypes))) nil)
+      ((null tps)
+       (if (xal-any-aval-field-guarded-p ftypes nil nil smap dmap)
+         nil
+         (let ((fkinds (xal-field-kinds-list ftypes smap dmap nil)))
+           (xal-let-ok-nil ((astrs (xal-contract-call-args args fkinds vt tsigs tenv nil)))
+             (cons (list 'data tname nil)
+                   (if (null astrs) cname (cat "(" cname " " (xal-join astrs " ") ")")))))))
+      (t
+       (let ((exp-targs
+               (if (and (pairp expected-k)
+                     (xaln-tag-p expected-k 'data)
+                     (eq (cadr expected-k) tname))
+                 (xal-kind-targs expected-k)
+                 nil)))
+         (if (not (null exp-targs))
+           (let ((tp-env (xal-make-tp-env tps exp-targs (map))))
+             (if (xal-any-aval-field-guarded-p ftypes tps tp-env smap dmap)
+               nil
+               (let ((fkinds (xal-field-kinds-list-in ftypes tp-env smap dmap nil)))
+                 (xal-let-ok-nil ((astrs (xal-contract-call-args args fkinds vt tsigs tenv nil)))
+                   (let ((app (if (null astrs) cname (cat cname " " (xal-join astrs " ")))))
+                     (cons expected-k (cat "(" app " : " (xal-kind-lean-type expected-k) ")")))))))
+           (let ((ir (xal-contract-infer-ctor-args args ftypes tps (map) vt tsigs tenv nil)))
+             (if (null (car ir))
+               nil
+               (let* ((tp-env (cadr ir))
+                      (astrs (cddr ir)))
+                 (if (xal-any-aval-field-guarded-p ftypes tps tp-env smap dmap)
+                   nil
+                   (xal-let-ok-nil ((tr (xal-resolve-targs-from-map tps tp-env nil)))
+                     (let* ((rk (list 'data tname tr))
+                            (app (if (null astrs) cname (cat cname " " (xal-join astrs " ")))))
+                       (cons rk (cat "(" app " : " (xal-kind-lean-type rk) ")"))))))))))))))
+
+;; Check and emit structure construction, field reads, and functional updates.
+(def- xal-contract-term-struct (hd args len vt tsigs tenv expected-k sop smap dmap)
+  (let* ((opinfo (get sop hd))
+         (okind (at opinfo 0))
+         (sn (at opinfo 1))
+         (tps (at opinfo 4)))
+    (cond
+      ((eq okind 'make)
+       (let ((ftypes (at opinfo 3))
+             (mkname (cat (xal-lean-type-ident sn) ".mk")))
+         (cond
+           ((not (fx= len (xal-proper-list-len ftypes))) nil)
+           ((null tps)
+            (if (xal-any-aval-field-guarded-p ftypes nil nil smap dmap)
+              nil
+              (let ((fkinds (xal-field-kinds-list ftypes smap dmap nil)))
+                (xal-let-ok-nil ((astrs (xal-contract-call-args args fkinds vt tsigs tenv nil)))
+                  (cons (list 'struct sn nil)
+                        (if (null astrs) mkname (cat "(" mkname " " (xal-join astrs " ") ")")))))))
+           (t
+            (let ((exp-targs
+                    (if (and (pairp expected-k)
+                          (xaln-tag-p expected-k 'struct)
+                          (eq (cadr expected-k) sn))
+                      (xal-kind-targs expected-k)
+                      nil)))
+              (if (not (null exp-targs))
+                (let ((tp-env (xal-make-tp-env tps exp-targs (map))))
+                  (if (xal-any-aval-field-guarded-p ftypes tps tp-env smap dmap)
+                    nil
+                    (let ((fkinds (xal-field-kinds-list-in ftypes tp-env smap dmap nil)))
+                      (xal-let-ok-nil ((astrs (xal-contract-call-args args fkinds vt tsigs tenv nil)))
+                        (let ((app (if (null astrs) mkname (cat mkname " " (xal-join astrs " ")))))
+                          (cons expected-k (cat "(" app " : " (xal-kind-lean-type expected-k) ")")))))))
+                (let ((ir (xal-contract-infer-ctor-args args ftypes tps (map) vt tsigs tenv nil)))
+                  (if (null (car ir))
+                    nil
+                    (let* ((tp-env (cadr ir))
+                           (astrs (cddr ir)))
+                      (if (xal-any-aval-field-guarded-p ftypes tps tp-env smap dmap)
+                        nil
+                        (xal-let-ok-nil ((tr (xal-resolve-targs-from-map tps tp-env nil)))
+                          (let* ((rk (list 'struct sn tr))
+                                 (app (if (null astrs) mkname (cat mkname " " (xal-join astrs " ")))))
+                            (cons rk (cat "(" app " : " (xal-kind-lean-type rk) ")"))))))))))))))
+      ((and (eq okind 'get) (fx= len 1))
+       (let ((r0 (xal-contract-term (car args) vt tsigs tenv nil)))
+         ;; Same field-trust rule as the typed accessor: generic struct fields are unvalidated.
+         (if (or (null r0)
+               (not (pairp (xal-strip-utd (car r0))))
+               (not (xaln-tag-p (xal-strip-utd (car r0)) 'struct))
+               (not (eq (cadr (xal-strip-utd (car r0))) sn)))
+           nil
+           (let ((tp-env (xal-make-tp-env tps (xal-kind-targs (xal-strip-utd (car r0))) (map))))
+             (if (xal-aval-field-guarded-p (at opinfo 3) tps tp-env smap dmap)
+               nil
+               (let* ((fk0 (xal-field-type-kind-in (at opinfo 3) tp-env smap dmap))
+                      (fk (if (null tps) fk0 (xal-utd-kind fk0))))
+                 (cons fk (cat (cdr r0) "." (xal-lean-ident (at opinfo 2))))))))))
+      ((and (eq okind 'set) (fx= len 2))
+       (let ((r0 (xal-contract-term (nth 0 args) vt tsigs tenv nil)))
+         (if (or (null r0)
+               (not (pairp (xal-strip-utd (car r0))))
+               (not (xaln-tag-p (xal-strip-utd (car r0)) 'struct))
+               (not (eq (cadr (xal-strip-utd (car r0))) sn)))
+           nil
+           (let ((tp-env (xal-make-tp-env tps (xal-kind-targs (xal-strip-utd (car r0))) (map))))
+             (if (xal-aval-field-guarded-p (at opinfo 3) tps tp-env smap dmap)
+               nil
+               (let* ((fk (xal-field-type-kind-in (at opinfo 3) tp-env smap dmap))
+                      (r1 (xal-contract-term (nth 1 args) vt tsigs tenv fk)))
+                 (if (and (not (null r1)) (xal-kind-boundary-ok-p (car r1) fk t))
+                   (cons (xal-strip-utd (car r0))
+                         (cat "{ " (cdr r0) " with " (xal-lean-ident (at opinfo 2)) " := " (cdr r1) " }"))
+                   nil)))))))
+      (t nil))))
+
+;; Check i64-vector operations against index, length, and element facts in contracts.
+(def- xal-contract-term-i64-vectors (hd args len vt tsigs tenv expected-k vmap sop smap dmap)
+  (cond
+    ((xal-t21c-vecx-op-p hd)
+     (xal-t21c-typed-expr hd args len vt tsigs tenv t))
+    ((and (eq hd 'i64-vec-len) (fx= len 1))
+     (let ((r (xal-contract-term (car args) vt tsigs tenv 'i64vec)))
+       (if (and (not (null r)) (xaln-tag-p r 'i64vec))
+         (cons 'int (cat "(aI64VecLenTyped " (cdr r) ")"))
+         nil)))
+    ((and (eq hd 'i64-vec-make) (fx= len 2))
+     (if (not (xal-i64vec-safe-p 'i64-vec-make args vt))
+       nil
+       (let ((r0 (xal-contract-term (nth 0 args) vt tsigs tenv 'int))
+             (r1 (xal-contract-term (nth 1 args) vt tsigs tenv 'int)))
+         (if (and (not (null r0))
+               (not (null r1))
+               (xaln-tag-p r0 'int)
+               (xaln-tag-p r1 'int))
+           (cons 'i64vec (cat "(aI64VecMakeTyped " (cdr r0) " " (cdr r1) ")"))
+           nil))))
+    ((and (eq hd 'i64-vec-ref) (fx= len 2))
+     (if (not (xal-i64vec-safe-p 'i64-vec-ref args vt))
+       nil
+       (let ((r0 (xal-contract-term (nth 0 args) vt tsigs tenv 'i64vec))
+             (r1 (xal-contract-term (nth 1 args) vt tsigs tenv 'int)))
+         (if (and (not (null r0))
+               (not (null r1))
+               (xaln-tag-p r0 'i64vec)
+               (xaln-tag-p r1 'int))
+           (cons 'int (cat "(aI64VecRefTyped " (cdr r0) " " (cdr r1) ")"))
+           nil))))
+    ((and (eq hd 'i64-vec-set) (fx= len 3))
+     (if (not (xal-i64vec-safe-p 'i64-vec-set args vt))
+       nil
+       (let ((r0 (xal-contract-term (nth 0 args) vt tsigs tenv 'i64vec))
+             (r1 (xal-contract-term (nth 1 args) vt tsigs tenv 'int))
+             (r2 (xal-contract-term (nth 2 args) vt tsigs tenv 'int)))
+         (if (and (not (null r0))
+               (not (null r1))
+               (not (null r2))
+               (xaln-tag-p r0 'i64vec)
+               (xaln-tag-p r1 'int)
+               (xaln-tag-p r2 'int))
+           (cons 'i64vec (cat "(aI64VecSetTyped " (cdr r0) " " (cdr r1) " " (cdr r2) ")"))
+           nil))))
+    ((and (eq hd 'i64-vec-sum) (fx= len 1))
+     (let ((r (xal-contract-term (car args) vt tsigs tenv 'i64vec)))
+       (if (and (not (null r)) (xaln-tag-p r 'i64vec))
+         (cons 'int (cat "(aSumInts " (cdr r) ")"))
+         nil)))
+    (t (xal-contract-term-f32-vectors hd args len vt tsigs tenv expected-k vmap sop smap dmap))))
+
+;; Check f32-vector construction and typed lane operations in contracts.
+(def- xal-contract-term-f32-vectors (hd args len vt tsigs tenv expected-k vmap sop smap dmap)
+  (cond
+    ((and (eq hd 'f32-vec-len) (fx= len 1))
+     (let ((r (xal-contract-term (car args) vt tsigs tenv 'f32vec)))
+       (if (and (not (null r)) (xaln-tag-p r 'f32vec))
+         (cons 'int (cat "(aF32VecLenTyped " (cdr r) ")"))
+         nil)))
+    ((and (eq hd 'f32-vec-make) (fx= len 2))
+     (if (not (xal-vec-safe-p 'f32-vec-make args vt))
+       nil
+       (let* ((r0 (xal-contract-term (nth 0 args) vt tsigs tenv 'int))
+              (s1 (xal-contract-as-float (nth 1 args) vt tsigs tenv)))
+         (if (and (not (null r0)) (xaln-tag-p r0 'int) (not (null s1)))
+           (cons 'f32vec (cat "(aF32VecMakeTyped " (cdr r0) " " s1 ")"))
+           nil))))
+    ((and (eq hd 'f32-vec-from-list) (fx= len 1))
+     (if (not (xal-vec-safe-p 'f32-vec-from-list args vt))
+       nil
+       (xal-let-ok-nil ((lr (xal-literal-list-elems (car args)))
+                        (fr (xal-contract-float-list lr vt tsigs tenv nil)))
+         (cons 'f32vec (cat "[" (xal-join fr ", ") "]")))))
+    ((and (eq hd 'f32-vec-ref) (fx= len 2))
+     (if (not (xal-vec-safe-p 'f32-vec-ref args vt))
+       nil
+       (xaln-emit-binop
+         (xal-contract-term (nth 0 args) vt tsigs tenv 'f32vec)
+         (xal-contract-term (nth 1 args) vt tsigs tenv 'int)
+         'f32vec
+         'int
+         'float
+         "(aF32VecRefTyped ")))
+    ((and (eq hd 'f32-vec-set) (fx= len 3))
+     (if (not (xal-vec-safe-p 'f32-vec-set args vt))
+       nil
+       (let* ((r0 (xal-contract-term (nth 0 args) vt tsigs tenv 'f32vec))
+              (r1 (xal-contract-term (nth 1 args) vt tsigs tenv 'int))
+              (s2 (xal-contract-as-float (nth 2 args) vt tsigs tenv)))
+         (if (and (not (null r0))
+               (not (null r1))
+               (not (null s2))
+               (xaln-tag-p r0 'f32vec)
+               (xaln-tag-p r1 'int))
+           (cons 'f32vec (cat "(aF32VecSetTyped " (cdr r0) " " (cdr r1) " " s2 ")"))
+           nil))))
+    ((and (eq hd 'f32-vec-add) (fx= len 2))
+     (if (not (xal-vec-safe-p 'f32-vec-add args vt))
+       nil
+       (xaln-emit-binop
+         (xal-contract-term (nth 0 args) vt tsigs tenv 'f32vec)
+         (xal-contract-term (nth 1 args) vt tsigs tenv 'f32vec)
+         'f32vec
+         'f32vec
+         'f32vec
+         "(aF32VecAddTyped ")))
+    ((and (eq hd 'f32-vec-scale) (fx= len 2))
+     (if (not (xal-vec-safe-p 'f32-vec-scale args vt))
+       nil
+       (let* ((r0 (xal-contract-term (nth 0 args) vt tsigs tenv 'f32vec))
+              (s1 (xal-contract-as-float (nth 1 args) vt tsigs tenv)))
+         (if (and (not (null r0)) (xaln-tag-p r0 'f32vec) (not (null s1)))
+           (cons 'f32vec (cat "(aF32VecScaleTyped " (cdr r0) " " s1 ")"))
+           nil))))
+    ((and (eq hd 'f32-vec-dot) (fx= len 2))
+     (if (not (xal-vec-safe-p 'f32-vec-dot args vt))
+       nil
+       (xaln-emit-binop
+         (xal-contract-term (nth 0 args) vt tsigs tenv 'f32vec)
+         (xal-contract-term (nth 1 args) vt tsigs tenv 'f32vec)
+         'f32vec
+         'f32vec
+         'float
+         "(aF32VecDotTyped ")))
+    ((and (eq hd 'f32-vec-sum) (fx= len 1))
+     (let ((r (xal-contract-term (car args) vt tsigs tenv 'f32vec)))
+       (if (and (not (null r)) (xaln-tag-p r 'f32vec))
+         (cons 'float (cat "(aF32VecSumTyped " (cdr r) ")"))
+         nil)))
+    (t (xal-contract-term-i32-vectors hd args len vt tsigs tenv expected-k vmap sop smap dmap))))
+
+;; Check signed narrow-vector operations in the contract model.
+(def- xal-contract-term-i32-vectors (hd args len vt tsigs tenv expected-k vmap sop smap dmap)
+  (cond
+    ((and (eq hd 'i32-vec-len) (fx= len 1))
+     (let ((r (xal-contract-term (car args) vt tsigs tenv 'i32vec)))
+       (if (and (not (null r)) (xaln-tag-p r 'i32vec))
+         (cons 'int (cat "(aI32VecLenTyped " (cdr r) ")"))
+         nil)))
+    ((and (eq hd 'i32-vec-make) (fx= len 2))
+     (if (not (xal-vec-safe-p 'i32-vec-make args vt))
+       nil
+       (xaln-emit-binop
+         (xal-contract-term (nth 0 args) vt tsigs tenv 'int)
+         (xal-contract-term (nth 1 args) vt tsigs tenv 'int)
+         'int
+         'int
+         'i32vec
+         "(aI32VecMakeTyped ")))
+    ((and (eq hd 'i32-vec-from-list) (fx= len 1))
+     (if (not (xal-vec-safe-p 'i32-vec-from-list args vt))
+       nil
+       (xal-let-ok-nil ((lr (xal-literal-list-elems (car args)))
+                        (ir (xal-contract-int-list lr vt tsigs tenv "aI32Wrap" nil)))
+         (cons 'i32vec (cat "[" (xal-join ir ", ") "]")))))
+    ((and (eq hd 'i32-vec-ref) (fx= len 2))
+     (if (not (xal-vec-safe-p 'i32-vec-ref args vt))
+       nil
+       (xaln-emit-binop
+         (xal-contract-term (nth 0 args) vt tsigs tenv 'i32vec)
+         (xal-contract-term (nth 1 args) vt tsigs tenv 'int)
+         'i32vec
+         'int
+         'int
+         "(aI32VecRefTyped ")))
+    ((and (eq hd 'i32-vec-set) (fx= len 3))
+     (if (not (xal-vec-safe-p 'i32-vec-set args vt))
+       nil
+       (let* ((r0 (xal-contract-term (nth 0 args) vt tsigs tenv 'i32vec))
+              (r1 (xal-contract-term (nth 1 args) vt tsigs tenv 'int))
+              (r2 (xal-contract-term (nth 2 args) vt tsigs tenv 'int)))
+         (if (and (not (null r0))
+               (not (null r1))
+               (not (null r2))
+               (xaln-tag-p r0 'i32vec)
+               (xaln-tag-p r1 'int)
+               (xaln-tag-p r2 'int))
+           (cons 'i32vec (cat "(aI32VecSetTyped " (cdr r0) " " (cdr r1) " " (cdr r2) ")"))
+           nil))))
+    ((and (eq hd 'i32-vec-add) (fx= len 2))
+     (if (not (xal-vec-safe-p 'i32-vec-add args vt))
+       nil
+       (xaln-emit-binop
+         (xal-contract-term (nth 0 args) vt tsigs tenv 'i32vec)
+         (xal-contract-term (nth 1 args) vt tsigs tenv 'i32vec)
+         'i32vec
+         'i32vec
+         'i32vec
+         "(aI32VecAddTyped ")))
+    ((and (eq hd 'i32-vec-dot) (fx= len 2))
+     (if (not (xal-vec-safe-p 'i32-vec-dot args vt))
+       nil
+       (xaln-emit-binop
+         (xal-contract-term (nth 0 args) vt tsigs tenv 'i32vec)
+         (xal-contract-term (nth 1 args) vt tsigs tenv 'i32vec)
+         'i32vec
+         'i32vec
+         'int
+         "(aI32VecDotTyped ")))
+    ((and (eq hd 'i32-vec-sum) (fx= len 1))
+     (let ((r (xal-contract-term (car args) vt tsigs tenv 'i32vec)))
+       (if (and (not (null r)) (xaln-tag-p r 'i32vec))
+         (cons 'int (cat "(aSumInts ((" (cdr r) ").map aI32Wrap))"))
+         nil)))
+    (t (xal-contract-term-u8-vectors hd args len vt tsigs tenv expected-k vmap sop smap dmap))))
+
+;; Check byte-vector operations, including the bounded start index of a search.
+(def- xal-contract-term-u8-vectors (hd args len vt tsigs tenv expected-k vmap sop smap dmap)
+  (cond
+    ((and (eq hd 'u8-vec-len) (fx= len 1))
+     (let ((r (xal-contract-term (car args) vt tsigs tenv 'u8vec)))
+       (if (and (not (null r)) (xaln-tag-p r 'u8vec))
+         (cons 'int (cat "(aU8VecLenTyped " (cdr r) ")"))
+         nil)))
+    ((and (eq hd 'u8-vec-make) (fx= len 2))
+     (if (not (xal-vec-safe-p 'u8-vec-make args vt))
+       nil
+       (xaln-emit-binop
+         (xal-contract-term (nth 0 args) vt tsigs tenv 'int)
+         (xal-contract-term (nth 1 args) vt tsigs tenv 'int)
+         'int
+         'int
+         'u8vec
+         "(aU8VecMakeTyped ")))
+    ((and (eq hd 'u8-vec-from-list) (fx= len 1))
+     (if (not (xal-vec-safe-p 'u8-vec-from-list args vt))
+       nil
+       (xal-let-ok-nil ((lr (xal-literal-list-elems (car args)))
+                        (ir (xal-contract-int-list lr vt tsigs tenv "aU8Wrap" nil)))
+         (cons 'u8vec (cat "[" (xal-join ir ", ") "]")))))
+    ((and (eq hd 'u8-vec-ref) (fx= len 2))
+     (if (not (xal-vec-safe-p 'u8-vec-ref args vt))
+       nil
+       (xaln-emit-binop
+         (xal-contract-term (nth 0 args) vt tsigs tenv 'u8vec)
+         (xal-contract-term (nth 1 args) vt tsigs tenv 'int)
+         'u8vec
+         'int
+         'int
+         "(aU8VecRefTyped ")))
+    ((and (eq hd 'u8-vec-set) (fx= len 3))
+     (if (not (xal-vec-safe-p 'u8-vec-set args vt))
+       nil
+       (let* ((r0 (xal-contract-term (nth 0 args) vt tsigs tenv 'u8vec))
+              (r1 (xal-contract-term (nth 1 args) vt tsigs tenv 'int))
+              (r2 (xal-contract-term (nth 2 args) vt tsigs tenv 'int)))
+         (if (and (not (null r0))
+               (not (null r1))
+               (not (null r2))
+               (xaln-tag-p r0 'u8vec)
+               (xaln-tag-p r1 'int)
+               (xaln-tag-p r2 'int))
+           (cons 'u8vec (cat "(aU8VecSetTyped " (cdr r0) " " (cdr r1) " " (cdr r2) ")"))
+           nil))))
+    ((and (eq hd 'u8-vec-find) (fx= len 3))
+     (if (not (xal-vec-safe-p 'u8-vec-find args vt))
+       nil
+       (let* ((r0 (xal-contract-term (nth 0 args) vt tsigs tenv 'u8vec))
+              (r1 (xal-contract-term (nth 1 args) vt tsigs tenv 'int))
+              (r2 (xal-contract-term (nth 2 args) vt tsigs tenv 'int)))
+         (if (and (not (null r0))
+               (not (null r1))
+               (not (null r2))
+               (xaln-tag-p r0 'u8vec)
+               (xaln-tag-p r1 'int)
+               (xaln-tag-p r2 'int))
+           (cons 'int (cat "(aU8VecFindTyped " (cdr r0) " " (cdr r1) " " (cdr r2) ")"))
+           nil))))
+    ((and (eq hd 'u8-vec-sum) (fx= len 1))
+     (let ((r (xal-contract-term (car args) vt tsigs tenv 'u8vec)))
+       (if (and (not (null r)) (xaln-tag-p r 'u8vec))
+         (cons 'int (cat "(aSumInts ((" (cdr r) ").map aU8Wrap))"))
+         nil)))
+    (t (xal-contract-term-control hd args len vt tsigs tenv expected-k vmap sop smap dmap))))
+
+;; Lower null, lengths, branches and scoped contract bindings after primitive dispatch.
+(def- xal-contract-term-control (hd args len vt tsigs tenv expected-k vmap sop smap dmap)
+  (cond
+    ((and (eq hd 'null) (fx= len 1))
+     (let ((r (xal-contract-term (car args) vt tsigs tenv nil)))
+       (cond
+         ((null r) nil)
+         ((xal-list-kind-p (car r)) (cons 'bool (cat "(" (cdr r) ").isEmpty")))
+         ((xal-opt-kind-p (car r)) (cons 'bool (cat "(" (cdr r) ").isNone")))
+         ((and (pairp (car r)) (eq (car (car r)) 'rlist))
+          (cons 'bool (cat "(decide (" (cdr r) " = AVal.nil))")))
+         (t nil))))
+    ((and (or (eq hd 'length) (eq hd 'len) (eq hd 'string-length) (eq hd 'vec-len)) (fx= len 1))
+     (let ((r (xal-contract-term (car args) vt tsigs tenv nil)))
+       (cond
+         ((null r) nil)
+         ((and (xaln-tag-p r 'str)
+            (or (eq hd 'len) (eq hd 'string-length)))
+          (cons 'int (cat "(Int.ofNat (" (cdr r) ").length)")))
+         ((and (eq hd 'vec-len) (eq (car r) 'bvec))
+          (cons 'int (cat "(Int.ofNat (" (cdr r) ").length)")))
+         ((or (and (or (eq hd 'length) (eq hd 'len)) (xal-list-kind-p (car r)))
+              (and (eq hd 'len) (xal-typed-vec-len-kind-p (car r))))
+          (cons 'int (cat "(Int.ofNat (" (cdr r) ").length)")))
+         ((xal-t18-aval-kind-p (car r))
+          (xal-t18-expr-dispatch hd args len vt tsigs tenv nil expected-k t))
+         (t nil))))
+    ((and (eq hd 'if) (fx= len 3))
+     (let* ((cond-e (nth 0 args))
+            (ov (xal-opt-if-var cond-e vt)))
+       (if (not (null ov))
+         (let* ((v (at ov 0))
+                (ik (at ov 1))
+                (null-then (at ov 2))
+                (lv (xal-contract-var v vt))
+                (e-none (if null-then (nth 1 args) (nth 2 args)))
+                (e-some (if null-then (nth 2 args) (nth 1 args)))
+                (vt-some (put vt v ik))
+                (rn0 (xal-contract-term e-none vt tsigs tenv expected-k))
+                (exp-s (cond ((not (null expected-k)) expected-k) ((null rn0) nil) (t (car rn0))))
+                (rs (xal-contract-term e-some vt-some tsigs tenv exp-s))
+                (rn (if (and (null rn0) (not (null rs)) (null expected-k))
+                      (xal-contract-term e-none vt tsigs tenv (car rs))
+                      rn0)))
+           (if (and (not (null rn)) (not (null rs)) (not (null (xal-kind-join (car rn) (car rs)))))
+             (cons (xal-kind-join (car rn) (car rs))
+                   (cat "(match " lv " with | none => " (cdr rn) " | some " lv " => " (cdr rs) ")"))
+             nil))
+         (let* ((pc (xal-contract-prop cond-e vt tsigs tenv))
+                (vt-t (xal-vt-add-nz-from-pred cond-e vt))
+                (vt-f (xal-vt-add-nz-from-pred (list 'not cond-e) vt))
+                (rt0 (xal-contract-term (nth 1 args) vt-t tsigs tenv expected-k))
+                (exp-b
+                  (cond
+                    ((not (null expected-k)) expected-k)
+                    ((null rt0) nil)
+                    (t (car rt0))))
+                (rf (xal-contract-term (nth 2 args) vt-f tsigs tenv exp-b))
+                (rt (if (and (null rt0) (not (null rf)) (null expected-k))
+                      (xal-contract-term (nth 1 args) vt-t tsigs tenv (car rf))
+                      rt0)))
+           (if (and (not (null pc)) (not (null rt)) (not (null rf))
+                    (not (null (xal-kind-join (car rt) (car rf)))))
+             (cons (xal-kind-join (car rt) (car rf)) (cat "(if _h : " pc " then " (cdr rt) " else " (cdr rf) ")"))
+             nil)))))
+    ((and (or (eq hd 'let) (eq hd 'par-let) (eq hd 'let*)) (fx>= len 2) (xal-proper-list-p (car args)))
+     (let ((seq-p (eq hd 'let*)))
+       (xal-let-ok-nil ((info (xal-contract-let-binds (car args) vt tsigs tenv seq-p nil nil vt)))
+         (let* ((pnames (at info 0))
+                (vstrs (at info 1))
+                (vt2 (at info 2))
+                (rbody (xal-contract-progn-term (cdr args) vt2 tsigs tenv expected-k)))
+           (cond
+             ((null rbody) nil)
+             ((or seq-p (null pnames) (null (cdr pnames)))
+              (cons (car rbody) (xal-typed-let-star-emit pnames vstrs (cdr rbody))))
+             (t
+              (cons (car rbody) (xal-emit-par-let-temps pnames vstrs (cdr rbody) 0 nil))))))))
+    (t (xal-contract-term-call hd args len vt tsigs tenv expected-k vmap sop smap dmap))))
+
+;; Resolve a constructor, structure operation, or declared function signature in a contract.
+(def- xal-contract-term-call (hd args len vt tsigs tenv expected-k vmap sop smap dmap)
+  (cond
+    ((and (not (null vmap)) (has vmap hd))
+     (xal-contract-term-adt hd args len vt tsigs tenv expected-k vmap smap dmap))
+    ((and (not (null sop)) (has sop hd))
+     (xal-contract-term-struct hd args len vt tsigs tenv expected-k sop smap dmap))
+    ((has tsigs hd)
+     (let* ((sig (get tsigs hd))
+            (rk (at sig 0))
+            (pks (at sig 1))
+            (pvlens (at sig 2)))
+       (if (not (xal-call-vlens-ok-p args pvlens vt tsigs))
+         nil
+         (xal-let-ok-nil ((ra (xal-contract-call-args args pks vt tsigs tenv nil)))
+           (let ((cname (cat (xal-lean-ident hd) "_typed"))
+                 (astrs ra))
+             (cons rk (if (null astrs)
+                        cname
+                        (cat "(" cname " " (xal-join astrs " ") ")"))))))))
+    (t (xal-t18-expr-dispatch hd args len vt tsigs tenv nil expected-k t))))
+
+;; Core contract term translator lowering arithmetic, vectors, structs, ADTs, and typed calls into Lean terms.
+(def xal-contract-term-core (expr vt tsigs tenv expected-k)
+  (cond
+    ((numberp expr) (cons 'int (xal-lean-int expr)))
+    ((eq expr t) (cons 'bool "true"))
+    ((null expr)
+     (cond
+       ((xal-opt-kind-p expected-k)
+        (cons expected-k (cat "(none : " (xal-kind-lean-type expected-k) ")")))
+       ((and (pairp expected-k) (eq (car expected-k) 'rlist))
+        (cons expected-k "AVal.nil"))
+       (t (cons 'bool "false"))))
+    ((stringp expr) (cons 'str (xal-lean-bytes expr)))
+    ;; Wave-T12 #4: a quoted symbol literal denotes exactly the interned symbol `AVal.sym "s"`.
+    ((not (null (xal-t12-symlit-name expr)))
+     (cons (xal-t12-symset-kind expr)
+           (cat "(AVal.sym " (xal-lean-str (xal-t12-symlit-name expr)) ")")))
+    ((symbolp expr)
+     (let ((k (get vt expr)))
+       (if (not (null k))
+         (cons k (xal-contract-var expr vt))
+         (let ((vmap (xal-tenv-vmap tenv)))
+           (if (and (not (null vmap)) (has vmap expr) (null (at (get vmap expr) 2)))
+             (let* ((vi (get vmap expr))
+                    (tname (at vi 0))
+                    (vname (at vi 1))
+                    (tps (at vi 4))
+                    (cname (cat (xal-lean-type-ident tname) "." (xal-lean-variant-ident vname))))
+               (cond
+                 ((null tps) (cons (list 'data tname nil) cname))
+                 ((and (pairp expected-k)
+                    (xaln-tag-p expected-k 'data)
+                    (eq (cadr expected-k) tname))
+                  (cons expected-k (cat "(" cname " : " (xal-kind-lean-type expected-k) ")")))
+                 (t nil)))
+             nil)))))
+    ((not (pairp expr)) nil)
+    ((not (symbolp (car expr))) nil)
+    ((not (xal-proper-list-p expr)) nil)
+    (t
+     (let* ((hd (car expr))
+            (args (cdr expr))
+            (len (xal-proper-list-len args))
+            (aop (xal-contract-arith-op hd))
+            (fxop (xal-fx-bin-int-fn hd))
+            (cop (xal-contract-cmp-prop-op hd))
+            (vmap (xal-tenv-vmap tenv))
+            (sop (xal-tenv-sop tenv))
+            (smap (xal-tenv-smap tenv))
+            (dmap (xal-tenv-dmap tenv)))
+       (cond
+         ((not (null aop))
+          (cond
+            ((or (equal aop "Int.fdiv") (equal aop "Int.fmod"))
+             (if (or (not (fx= len 2))
+                     (not (xal-div-divisor-safe-p (nth 1 args) vt nil)))
+               nil
+               (xal-let-ok-nil ((ir (xal-int-args-contract args vt tsigs tenv nil nil)))
+                 (cons (xal-int-arith-kind (car ir)) (xal-int-arith-term aop (car ir) (cdr ir))))))
+            ((fx= len 0)
+             (cond ((equal aop "+") (cons 'int "0"))
+                   ((equal aop "*") (cons 'int "1"))
+                   (t nil)))
+            ((fx= len 1)
+             (let ((r (xal-contract-term (car args) vt tsigs tenv 'int)))
+               (cond
+                 ((or (null r) (not (or (xaln-tag-p r 'int) (xal-utd-int-p (car r))))) nil)
+                 ((equal aop "-") (cons 'int (cat "(0 - " (cdr r) ")")))
+                 (t r))))
+            (t
+             (xal-let-ok-nil ((ir (xal-int-args-contract args vt tsigs tenv nil nil)))
+               (cons (xal-int-arith-kind (car ir)) (xal-int-arith-term aop (car ir) (cdr ir)))))))
+         ((not (null fxop))
+          (cond
+            ((not (xal-fix61-expr-list-p args vt)) nil)
+            ((and (eq hd 'fx-) (fx= len 1))
+             (let ((r (xal-contract-term (car args) vt tsigs tenv 'int)))
+               (if (or (null r) (not (xaln-tag-p r 'int)))
+                 nil
+                 (cons 'int (cat "(aFxSubInt 0 " (cdr r) ")")))))
+            ((and (or (eq hd 'fx+) (eq hd 'fx*)) (fx= len 1))
+             (let ((r (xal-contract-term (car args) vt tsigs tenv 'int)))
+               (if (or (null r) (not (xaln-tag-p r 'int)))
+                 nil
+                 (cons 'int (cat "(aFxWrap " (cdr r) ")")))))
+            ((xal-fx-div-op-p hd)
+             (if (or (not (fx= len 2))
+                     (not (xal-div-divisor-safe-p (nth 1 args) vt t)))
+               nil
+               (xal-let-ok-nil ((rs (xal-contract-term-list args vt tsigs tenv 'int nil)))
+                 (cons 'int (xal-fold-left fxop (cdr rs) (car rs))))))
+            ((if (xal-int-bin-only-op-p hd) (fx= len 2) (fx>= len 2))
+             (xal-let-ok-nil ((rs (xal-contract-term-list args vt tsigs tenv 'int nil)))
+               (cons 'int (xal-fold-left fxop (cdr rs) (car rs)))))
+            (t nil)))
+         ((not (null cop))
+          (let ((p (xal-contract-prop expr vt tsigs tenv)))
+            (if (null p) nil (cons 'bool (cat "(decide (" p "))")))))
+         ((or (eq hd 'and) (eq hd 'or) (eq hd 'not))
+          (let ((p (xal-contract-prop expr vt tsigs tenv))
+                (ko (if (eq hd 'not)
+                      (cons t (list 'bool))
+                      (xal-contract-bool-operands args vt tsigs tenv nil))))
+            (if (or (null p) (null (car ko)))
+              nil
+              (cons (if (eq hd 'not) 'bool (xal-andor-kind hd (cdr ko)))
+                    (cat "(decide (" p "))")))))
+         (t (xal-contract-term-i64-vectors hd args len vt tsigs tenv expected-k vmap sop smap dmap)))))))
+
+;; Translates a list of contract predicates into Lean `Prop` strings without threading refinements between siblings.
+(def xal-contract-prop-list (args vt tsigs tenv acc)
+  (if (null args)
+    (cons t (reverse acc))
+    (let ((p (xal-contract-prop (car args) vt tsigs tenv)))
+      (if (null p)
+        (cons nil nil)
+        (xal-contract-prop-list (cdr args) vt tsigs tenv (cons p acc))))))
+
+;; Translates a conjunction of contract predicates left-to-right, threading earlier facts into `vt` for later conjuncts.
+(def xal-contract-prop-and-list (args vt tsigs tenv acc)
+  (if (null args)
+    (cons t (reverse acc))
+    (let ((p (xal-contract-prop (car args) vt tsigs tenv)))
+      (if (null p)
+        (cons nil nil)
+        (xal-contract-prop-and-list (cdr args) (xal-vt-add-nz-from-pred (car args) vt) tsigs tenv (cons p acc))))))
+
+;; Emits contract `and` via nested dependent `if _h : ... then ... else False` when later clauses call typed functions.
+(def xal-contract-prop-and-dep (args vt tsigs tenv)
+  (cond
+    ((null args) "True")
+    ((null (cdr args)) (xal-contract-prop (car args) vt tsigs tenv))
+    (t
+     (let ((p1 (xal-contract-prop (car args) vt tsigs tenv)))
+       (if (null p1)
+         nil
+         (let* ((vt1 (xal-vt-add-nz-from-pred (car args) vt))
+                (p2 (xal-contract-prop-and-dep (cdr args) vt1 tsigs tenv)))
+           (if (null p2)
+             nil
+             (cat "(if _h : " p1 " then " p2 " else False)"))))))))
+
+;; Emits contract `or` via nested dependent `if _h : ... then True else ...` so negated earlier clauses refine later calls.
+(def xal-contract-prop-or-dep (args vt tsigs tenv)
+  (cond
+    ((null args) "False")
+    ((null (cdr args)) (xal-contract-prop (car args) vt tsigs tenv))
+    (t
+     (let ((p1 (xal-contract-prop (car args) vt tsigs tenv)))
+       (if (null p1)
+         nil
+         (let* ((vt1 (xal-vt-add-nz-from-pred (list 'not (car args)) vt))
+                (p2 (xal-contract-prop-or-dep (cdr args) vt1 tsigs tenv)))
+           (if (null p2)
+             nil
+             (cat "(if _h : " p1 " then True else " p2 ")"))))))))
+
+;; Translates a boolean contract formula (`requires`/`ensures`) into a Lean 4 `Prop` expression.
+(def xal-contract-prop (expr vt tsigs tenv)
+  (cond
+    ((eq expr t) "True")
+    ((null expr) "False")
+    ((symbolp expr)
+     (let ((k (get vt expr)))
+       (if (or (eq k 'bool) (eq k 'tbool))
+         (cat (xal-contract-var expr vt) " = true")
+         nil)))
+    ((not (pairp expr)) nil)
+    ((not (symbolp (car expr))) nil)
+    ((not (xal-proper-list-p expr)) nil)
+    (t
+     (let* ((hd (car expr))
+            (args (cdr expr))
+            (len (xal-proper-list-len args))
+            (cop (xal-contract-cmp-prop-op hd)))
+       (cond
+         ((eq hd '__xal_t18_all) (xal-t18-all-prop args vt tsigs tenv))
+         ((eq hd '__xal_t18_rec) (xal-t18-rec-prop args vt tsigs tenv))
+         ((and (eq hd 'null) (fx= len 1))
+          (let ((r (xal-contract-term (car args) vt tsigs tenv nil)))
+            (cond
+              ((null r) nil)
+              ((and (pairp (car r)) (eq (car (car r)) 'rlist)) (cat "(" (cdr r) " = AVal.nil)"))
+              ((xal-list-kind-p (car r)) (cat "(" (cdr r) ").isEmpty = true"))
+              ((xal-opt-kind-p (car r)) (cat "(" (cdr r) ").isNone = true"))
+              (t nil))))
+         ((not (null cop))
+          (if (or (not (fx= len 2))
+                  (and (xal-fx-cmp-op-p hd) (not (xal-fix61-expr-list-p args vt))))
+            nil
+            (let* ((r0a (xal-contract-term (nth 0 args) vt tsigs tenv nil))
+                   (r1 (if (not (null r0a))
+                         (xal-contract-term (nth 1 args) vt tsigs tenv (car r0a))
+                         (xal-contract-term (nth 1 args) vt tsigs tenv nil)))
+                   (r0 (if (and (null r0a) (not (null r1)))
+                         (xal-contract-term (nth 0 args) vt tsigs tenv (car r1))
+                         r0a)))
+              (if (and (not (null r0)) (not (null r1))
+                       (if (or (eq hd 'eq) (eq hd 'equal))
+                         (or (xal-t12-sym-cmp-ok-p (car r0) (car r1))
+                             (and (equal (car r0) (car r1))
+                                  (xal-comparison-kind-p hd (car r0) tenv)))
+                         (or (xal-int-operand-pair-ok-p (car r0) (car r1) (xal-fx-cmp-op-p hd))
+                             (and (equal (car r0) (car r1)) (xal-t21a-nt-cmp-kind-p hd (car r0) tenv)))))
+                (let* ((is-fx (xal-fx-cmp-op-p hd))
+                       (s0 (if is-fx (cat "(aFxWrap " (cdr r0) ")") (xal-t21a-nt-cmp-term (car r0) (cdr r0) tenv)))
+                       (s1 (if is-fx (cat "(aFxWrap " (cdr r1) ")") (xal-t21a-nt-cmp-term (car r1) (cdr r1) tenv))))
+                  (cat s0 " " cop " " s1))
+                nil))))
+         ((and (or (eq hd 'let) (eq hd 'par-let) (eq hd 'let*)) (fx>= len 2) (xal-proper-list-p (car args)))
+          (let ((seq-p (eq hd 'let*)))
+            (xal-let-ok-nil ((info (xal-contract-let-binds (car args) vt tsigs tenv seq-p nil nil vt)))
+              (let* ((pnames (at info 0))
+                     (vstrs (at info 1))
+                     (vt2 (at info 2))
+                     (pbody (xal-contract-progn-prop (cdr args) vt2 tsigs tenv)))
+                (cond
+                  ((null pbody) nil)
+                  ((or seq-p (null pnames) (null (cdr pnames)))
+                   (xal-typed-let-star-emit pnames vstrs pbody))
+                  (t (xal-emit-par-let-temps pnames vstrs pbody 0 nil)))))))
+         ((eq hd 'and)
+          (cond
+            ((fx= len 0) "True")
+            ((fx= len 1) (xal-contract-prop (car args) vt tsigs tenv))
+            ((xal-expr-has-tsigs-call-p (cdr args) tsigs)
+             (xal-contract-prop-and-dep args vt tsigs tenv))
+            (t
+             (xal-let-ok-nil ((ps (xal-contract-prop-and-list args vt tsigs tenv nil)))
+               (xal-fold-infix "∧" (cdr ps) (car ps))))))
+         ((eq hd 'or)
+          (cond
+            ((fx= len 0) "False")
+            ((fx= len 1) (xal-contract-prop (car args) vt tsigs tenv))
+            ((xal-expr-has-tsigs-call-p (cdr args) tsigs)
+             (xal-contract-prop-or-dep args vt tsigs tenv))
+            (t
+             (xal-let-ok-nil ((ps (xal-contract-prop-list args vt tsigs tenv nil)))
+               (xal-fold-infix "∨" (cdr ps) (car ps))))))
+         ((eq hd 'not)
+          (if (not (fx= len 1))
+            nil
+            (let ((p (xal-contract-prop (car args) vt tsigs tenv)))
+              (if (null p) nil (cat "(¬ (" p "))")))))
+         ((and (eq hd 'if) (fx= len 3))
+          (let* ((cond-e (nth 0 args))
+                 (ov (xal-opt-if-var cond-e vt)))
+            (if (not (null ov))
+              (let* ((v (at ov 0))
+                     (ik (at ov 1))
+                     (null-then (at ov 2))
+                     (lv (xal-contract-var v vt))
+                     (e-none (if null-then (nth 1 args) (nth 2 args)))
+                     (e-some (if null-then (nth 2 args) (nth 1 args)))
+                     (pn (xal-contract-prop e-none vt tsigs tenv))
+                     (ps (xal-contract-prop e-some (put vt v ik) tsigs tenv)))
+                (if (and (not (null pn)) (not (null ps)))
+                  (cat "(match " lv " with | none => " pn " | some " lv " => " ps ")")
+                  nil))
+              (let* ((pc (xal-contract-prop cond-e vt tsigs tenv))
+                     (vt-t (xal-vt-add-nz-from-pred cond-e vt))
+                     (vt-f (xal-vt-add-nz-from-pred (list 'not cond-e) vt))
+                     (pt (xal-contract-prop (nth 1 args) vt-t tsigs tenv))
+                     (pf (xal-contract-prop (nth 2 args) vt-f tsigs tenv)))
+                (if (and (not (null pc)) (not (null pt)) (not (null pf)))
+                  (cat "(if _h : " pc " then " pt " else " pf ")")
+                  nil)))))
+         (t
+          (let ((rt (xal-contract-term expr vt tsigs tenv 'bool)))
+            (if (xal-boolish-p rt)
+              (cat (cdr rt) " = true")
+              nil))))))))
+
+;; Emits `(_h_reqN : Prop)` hypothesis binders for a `<name>_spec` theorem while threading preconditions into `vt`.
+(def xal-contract-req-params (reqs idx vt tsigs tenv acc)
+  (if (null reqs)
+    (cons t (reverse acc))
+    (let ((p (xal-contract-prop (car reqs) vt tsigs tenv)))
+      (if (null p)
+        (cons nil nil)
+        (xal-contract-req-params (cdr reqs) (fx+ idx 1) (xal-vt-add-nz-from-pred (car reqs) vt) tsigs tenv
+          (cons (cat "(_h_req" (str idx) " : " p ")") acc))))))
+
+;; Emits auto-discharged `(_h_reqN : Prop := by ...)` precondition binders on recursive/contracted `_typed` functions.
+(def xal-rec-req-binders (reqs idx vt tsigs tenv acc)
+  (if (null reqs)
+    (cons t (reverse acc))
+    (let ((p (xal-contract-prop (car reqs) vt tsigs tenv)))
+      (if (null p)
+        (cons nil nil)
+        (xal-rec-req-binders (cdr reqs) (fx+ idx 1) (xal-vt-add-nz-from-pred (car reqs) vt) tsigs tenv
+          (cons (cat "(_h_req" (str idx) " : " p " := " (xal-t18-req-tac tenv) ")") acc))))))
+
+;; Generates the ordered list of `_h_req0`, `_h_req1`, ... hypothesis names passed to a `_typed` call in its spec theorem.
+(def xal-rec-req-names (reqs idx acc)
+  (if (null reqs)
+    (reverse acc)
+    (xal-rec-req-names (cdr reqs) (fx+ idx 1)
+      (cons (cat "_h_req" (str idx)) acc))))
+
+;; Formats encoded Lean parameter variable names separated by spaces for function application.
+(def xal-fmt-param-names (params acc)
+  (if (null params)
+    (xal-join (reverse acc) " ")
+    (xal-fmt-param-names (cdr params) (cons (xal-lean-var (car params)) acc))))
+
+;; Iteratively checks whether any expression in a worklist mentions a target symbol (e.g. `result` in `ensures`).
+(def xal-expr-mentions-sym-work (work target)
+  (if (null work)
+    nil
+    (let ((cur (car work))
+          (rem (cdr work)))
+      (cond
+        ((symbolp cur)
+         (if (eq cur target) t (xal-expr-mentions-sym-work rem target)))
+        ((pairp cur)
+         (xal-expr-mentions-sym-work (cons (car cur) (cons (cdr cur) rem)) target))
+        (t
+         (xal-expr-mentions-sym-work rem target))))))
+
+;; Collects transitive non-recursive `_typed` callees so non-recursive spec theorems can unfold them via `dsimp only`.
+(def xal-collect-typed-callees-loop (work cg nf tsigs visited acc)
+  (if (null work)
+    (reverse acc)
+    (let ((cur (car work))
+          (rem (cdr work)))
+      (if (has visited cur)
+        (xal-collect-typed-callees-loop rem cg nf tsigs visited acc)
+        (let* ((visited1 (put visited cur t))
+               (callees (get cg cur))
+               (work1 (xal-append-fast callees rem))
+               (acc1 (if (and (has tsigs cur) (not (has nf cur)))
+                       (cons (cat (xal-lean-ident cur) "_typed") acc)
+                       acc)))
+          (xal-collect-typed-callees-loop work1 cg nf tsigs visited1 acc1))))))
+
+;; Builds a chain of guarded per-callee `(try unfold <c> at *);` tactic fragments.
+;; `unfold` in Lean 4 is strict and aborts when any listed identifier is absent from
+;; the goal, so we must guard each callee individually (a helper called only inside
+;; `(requires ...)` lives in `_h_req*` hypotheses, not the goal; `at *` reaches them).
+(def- xal-fmt-try-unfolds ((callees xal-StrList) (acc str)) -> str
+  (if (null callees)
+    acc
+    (xal-fmt-try-unfolds (cdr callees)
+      (cat acc "(try unfold " (car callees) " at *); "))))
+
+;; Wave-T11 `i64 <: int` widening: reports whether any type in a list is the fix61-ranged `i64`/`fixnum`.
+(def xal-any-i64-type-p (tys)
+  (cond
+    ((not (pairp tys)) nil)
+    ((xal-i64-type-p (car tys)) t)
+    (t (xal-any-i64-type-p (cdr tys)))))
+
+;; Reports whether any type in a list is the exact arbitrary-precision `int`.
+(def xal-any-int-exact-type-p (tys)
+  (cond
+    ((not (pairp tys)) nil)
+    ((xal-int-exact-type-p (car tys)) t)
+    (t (xal-any-int-exact-type-p (cdr tys)))))
+
+;; True exactly where a function widens `i64` into an exact `int` position (an `i64` parameter together with
+;; an exact `int` parameter or return type), the only signatures that need the widened fix61 range facts.
+(def xal-widens-i64-to-int-p (ptypes ret-ty)
+  (and (xal-any-i64-type-p ptypes)
+       (or (xal-int-exact-type-p ret-ty) (xal-any-int-exact-type-p ptypes))))
+
+;; Emits `(_h_fix61_N : -2^60 <= x /\ x <= 2^60-1)` hypothesis binders carrying each `i64` parameter's runtime
+;; range into a `_spec` theorem, so a value widened to the exact `int` keeps its fix61 bounds.  The runtime
+;; `aIn61` parameter guard rejects every out-of-range argument before the body runs, so the hypothesis holds
+;; on exactly the runs the partial-correctness statement is about.
+(def xal-fix61-spec-binders (params ptypes idx acc)
+  (if (or (null params) (not (pairp ptypes)))
+    (reverse acc)
+    (let ((p (car params))
+          (ty (car ptypes)))
+      (xal-fix61-spec-binders (cdr params) (cdr ptypes) (fx+ idx 1)
+        (if (xal-i64-type-p ty)
+          (cons (cat "(_h_fix61_" (str idx) " : -1152921504606846976 ≤ " (xal-lean-var p)
+                     " ∧ " (xal-lean-var p) " ≤ 1152921504606846975)")
+                acc)
+          acc)))))
+
+;; Emits a Lean `<name>_spec` theorem (plus `#print axioms`) proving a function's `ensures` contract under its length, record, and `requires` hypotheses.
+(def xal-try-emit-spec-theorem (lname nm params pkinds ptypes ret-ty vfacts rfacts reqs ens ret-k vt0 tsigs tenv cg nf is-rec has-reqs)
+  (if (null ens)
+    ""
+    (let ((rparams (xal-contract-req-params reqs 0 vt0 tsigs tenv nil)))
+      (if (null (car rparams))
+        ""
+        (let* ((res-binder "__xal_result")
+               (let-binder (if (xal-expr-mentions-sym-work ens 'result) res-binder "_"))
+               (vt-req (xal-vt-add-nz-from-preds reqs vt0))
+               (vt-ens (put (xal-vt-put-var vt-req 'result ret-k) 8 res-binder))
+               (ep-res (xal-contract-prop-list ens vt-ens tsigs tenv nil)))
+          (if (null (car ep-res))
+            ""
+            (let* ((eprops (cdr ep-res))
+                   (ens-prop (if (null (cdr eprops))
+                               (car eprops)
+                               (xal-fold-infix "∧" (cdr eprops) (car eprops))))
+                   (tpstr (xal-fmt-typed-params-loop params pkinds nil))
+                   (vlstrs (xal-vlen-spec-binders vfacts 0 nil))
+                   (rcstrs (xal-t18-rec-spec-binders rfacts 0 nil))
+                   (fixstrs (if (or (xal-widens-i64-to-int-p ptypes ret-ty)
+                                    (xal-t18-needs-fix61-p ptypes ret-ty (xal-tenv-rmap tenv)))
+                              (xal-fix61-spec-binders params ptypes 0 nil)
+                              nil))
+                   (rstrs (xal-append-fast vlstrs (xal-append-fast rcstrs (xal-append-fast (cdr rparams) fixstrs))))
+                   (all-binders
+                     (cond
+                       ((null rstrs) tpstr)
+                       ((fx= (len tpstr) 0) (xal-join rstrs " "))
+                       (t (cat tpstr " " (xal-join rstrs " ")))))
+                   (pnames (xal-fmt-param-names params nil))
+                   (vlnames (xal-vlen-arg-names vfacts 0 nil))
+                   (rcnames (xal-t18-rec-arg-names rfacts 0 nil))
+                   (reqnames (if has-reqs (xal-rec-req-names reqs 0 nil) nil))
+                   (rnames (xal-join (xal-append-fast vlnames (xal-append-fast rcnames reqnames)) " "))
+                   (call-args (cond
+                                ((and (fx= (len pnames) 0) (fx= (len rnames) 0)) "")
+                                ((fx= (len pnames) 0) rnames)
+                                ((fx= (len rnames) 0) pnames)
+                                (t (cat pnames " " rnames))))
+                   (call-rhs (if (fx= (len call-args) 0)
+                               (cat lname "_typed")
+                               (cat lname "_typed " call-args)))
+                   (sig-binders (if (fx= (len all-binders) 0)
+                                  ""
+                                  (cat " " all-binders)))
+                   (unfold-callees (if (or is-rec (null cg))
+                                     (list (cat lname "_typed"))
+                                     (let ((c-extra (xal-collect-calls-loop (xal-append-fast reqs ens) tsigs nil)))
+                                       (xal-collect-typed-callees-loop
+                                         (xal-append-fast (get cg nm) c-extra)
+                                         cg nf tsigs (put (map) nm t) (list (cat lname "_typed"))))))
+                   (gargs (xal-t18-grind-args tenv))
+                   (proof-tac (if is-rec
+                                (cat "  fun_induction " call-rhs " <;> (try simp_all +zetaDelta) <;>\n"
+                                     "    (repeat (first | rfl | omega | apply And.intro | (split <;> try dsimp only) | simp_all +zetaDelta | (simp only [Int.fdiv_eq_ediv, Int.fmod_eq_emod]; omega) | (apply Int.mul_pos <;> omega) | (apply Int.mul_nonneg <;> omega) | decide | grind [" gargs "]));\n"
+                                     "    all_goals (try omega); all_goals (try (simp_all +zetaDelta; omega)); all_goals (try decide); all_goals (try grind [" gargs "])\n")
+                                (cat "  " (xal-fmt-try-unfolds unfold-callees "") "\n"
+                                     "    first\n"
+                                     "    | rfl\n"
+                                     "    | omega\n"
+                                     "    | (simp only [aFxWrap, aFxModVal, aFxHalf] at *; omega)\n"
+                                     "    | (simp only [aFxWrap, aFxModVal, aFxHalf]; decide)\n"
+                                     ;; Unfold the fixnum-wrap constants before `omega` so closed arithmetic over `aFxWrap` resolves.
+                                     "    | grind (splits := 32)\n"
+                                     "    | grind [" gargs "]\n"
+                                     "    | ((repeat (first | rfl | omega | apply And.intro | (split <;> try dsimp only) | simp_all | (simp only [Int.fdiv_eq_ediv, Int.fmod_eq_emod]; omega) | (apply Int.mul_pos <;> omega) | (apply Int.mul_nonneg <;> omega) | decide | grind [" gargs "]));\n"
+                                     "       all_goals (try omega); all_goals (try (simp_all; omega)); all_goals (try decide); all_goals (try grind [" gargs "]))\n"))))
+              (cat "set_option linter.unusedSimpArgs false in\n"
+                   "theorem " lname "_spec" sig-binders " :\n"
+                   "    let " let-binder " := " call-rhs "\n"
+                   "    " ens-prop " := by\n"
+                   proof-tac
+                   "#print axioms " lname "_spec\n\n"))))))))
+
+;; Emits a `@[simp] private theorem __xal_vlen_<name>` recording the exact return length of a non-recursive length-indexed vector helper.
+(def- xal-try-emit-vlen-theorem (lname nm params pkinds vfacts reqs ret-vlen vt0 tsigs tenv cg nf has-reqs)
+  (let ((rparams (xal-contract-req-params reqs 0 vt0 tsigs tenv nil)))
+    (if (null (car rparams))
+      ""
+      (let* ((tpstr (xal-fmt-typed-params-loop params pkinds nil))
+             (vlstrs (xal-vlen-spec-binders vfacts 0 nil))
+             (rstrs (xal-append-fast vlstrs (cdr rparams)))
+             (all-binders
+               (cond
+                 ((null rstrs) tpstr)
+                 ((fx= (len tpstr) 0) (xal-join rstrs " "))
+                 (t (cat tpstr " " (xal-join rstrs " ")))))
+             (pnames (xal-fmt-param-names params nil))
+             (vlnames (xal-vlen-arg-names vfacts 0 nil))
+             (reqnames (if has-reqs (xal-rec-req-names reqs 0 nil) nil))
+             (rnames (xal-join (xal-append-fast vlnames reqnames) " "))
+             (call-args (cond
+                          ((and (fx= (len pnames) 0) (fx= (len rnames) 0)) "")
+                          ((fx= (len pnames) 0) rnames)
+                          ((fx= (len rnames) 0) pnames)
+                          (t (cat pnames " " rnames))))
+             (call-rhs (if (fx= (len call-args) 0)
+                         (cat lname "_typed")
+                         (cat lname "_typed " call-args)))
+             (sig-binders (if (fx= (len all-binders) 0)
+                            ""
+                            (cat " " all-binders)))
+             (unfold-callees (if (null cg)
+                               (list (cat lname "_typed"))
+                               (xal-collect-typed-callees-loop
+                                 (get cg nm)
+                                 cg nf tsigs (put (map) nm t) (list (cat lname "_typed"))))))
+        (cat "set_option linter.unusedSimpArgs false in\n"
+             "@[simp] private theorem __xal_vlen_" lname sig-binders " :\n"
+             "    (" call-rhs ").length = " (str ret-vlen) " := by\n"
+             "  dsimp only [" (xal-join unfold-callees ", ") "]; repeat (first | rfl | (split <;> try dsimp only) | omega | simp_all)\n\n")))))
+
+;; Translates a single `decreases` expression into a Lean well-founded termination measure (`.toNat` or `sizeOf`).
+(def xal-dec-atom (expr vt tsigs tenv)
+  (let ((r (xal-typed-expr expr vt tsigs tenv nil nil)))
+    (if (null r)
+      nil
+      (let ((k (car r))
+            (s (cdr r)))
+        (cond
+          ((eq k 'int)
+           (if (numberp expr)
+             (cat "Int.toNat " s)
+             (cat s ".toNat")))
+          ((or (eq k 'i64vec)
+             (eq k 'i32vec)
+             (eq k 'u8vec)
+             (eq k 'f32vec)
+             (eq k 'f64vec)
+             (eq k 'bvec)
+             (xal-list-kind-p k)
+             (and (pairp k) (xaln-tag-p k 'data)))
+           (cat "sizeOf " s))
+          (t nil))))))
+
+;; `(>= m 0)` obligations for every int-kinded `decreases` measure (list/vector/ADT sizes are never negative).
+(def xal-dec-nonneg-obligations (decs vt tsigs tenv acc)
+  (if (null decs)
+    (reverse acc)
+    (let ((r (xal-typed-expr (car decs) vt tsigs tenv nil nil)))
+      (xal-dec-nonneg-obligations (cdr decs) vt tsigs tenv
+        (if (and (not (null r)) (eq (car r) 'int)) (cons (list '>= (car decs) 0) acc) acc)))))
+
+;; Translates all expressions in a `(decreases ...)` clause into Lean termination measure components.
+(def xal-dec-list (decs vt tsigs tenv acc)
+  (if (null decs)
+    (cons t (reverse acc))
+    (let ((a (xal-dec-atom (car decs) vt tsigs tenv)))
+      (if (null a)
+        (cons nil nil)
+        (xal-dec-list (cdr decs) vt tsigs tenv (cons a acc))))))
+
+;; Emits Lean `termination_by` and `decreasing_by` clauses from a function's `decreases` measure expressions.
+(def xal-emit-termination-by (decs vt tsigs tenv)
+  (xal-let-ok-nil ((ms (xal-dec-list decs vt tsigs tenv nil)))
+    (if (null ms)
+      nil
+      (let ((meas (if (null (cdr ms))
+                    (car ms)
+                    (cat "(" (xal-join ms ", ") ")"))))
+        (cat "\ntermination_by " meas
+             "\ndecreasing_by all_goals (try simp_wf); first | omega | simp_all | (simp_all; omega)")))))
+
+;; Checks whether any parameter has an inductive `data` type, enabling structural recursion without `decreases`.
+(def xal-has-data-param-p (pkinds)
+  (if (null pkinds)
+    nil
+    (let ((k (car pkinds)))
+      (if (and (pairp k) (xaln-tag-p k 'data))
+        t
+        (xal-has-data-param-p (cdr pkinds))))))
+
+;; Removes a list of shadowed type-parameter symbols from a struct/data declaration map.
+(def xal-map-del-syms (m syms)
+  (if (or (null syms) (null m))
+    m
+    (xal-map-del-syms (if (has m (car syms)) (del m (car syms)) m) (cdr syms))))
+
+;; Extracts a `{fn-sym -> (ret-len . param-vlens)}` map from `tsigs` for return-length propagation in `vt` key 14.
+(def- xal-tsigs-ret-vlens-loop (ks tsigs acc)
+  (if (null ks)
+    acc
+    (let* ((k (car ks))
+           (sig (get tsigs k))
+           (vl (at sig 3)))
+      (xal-tsigs-ret-vlens-loop (cdr ks) tsigs (if (null vl) acc (put acc k (cons vl (at sig 2))))))))
+
+;; Extracts the set of `tsigs` functions declared to return `i64` for `vt` key 15: their results are runtime
+;; range-guarded fixnums, so an `fx*` operand may be a call to one.  A function declared `-> int` shares the
+;; `'int` KIND but returns an EXACT integer with no 61-bit guard, so entry 4 of its signature marks it exact
+;; and it is excluded here.
+(def- xal-tsigs-fix61-fns-loop (ks tsigs acc)
+  (if (null ks)
+    acc
+    (let* ((k (car ks))
+           (sig (get tsigs k)))
+      (xal-tsigs-fix61-fns-loop (cdr ks) tsigs
+        (if (and (eq (at sig 0) 'int) (not (xal-tsig-ret-exact-p sig))) (put acc k t) acc)))))
+
+;; True when a `tsigs` entry records an exact arbitrary-precision `int` return type.
+(def- xal-tsig-ret-exact-p (sig)
+  (and (fx>= (len sig) 5) (not (null (at sig 4)))))
+
+;; Emits a native `<name>_typed` companion (and optional `<name>_spec` theorem); fails closed if a contracted fn cannot lower.
+(def xal-try-emit-typed-defun (d tsigs tenv cg nf is-rec in-mutual)
+  (let* ((nm (at d 0))
+         (lname (xal-lean-ident nm))
+         (params (at d 1))
+         (body (at d 2))
+         (ptypes (at d 3))
+         (ret-ty (at d 4))
+         (reqs (at d 6))
+         (ens (at d 7))
+         (decs (at d 8))
+         (fn-tparams (at d 12))
+         (has-ens (not (null ens)))
+         (has-contract (or (not (null reqs)) has-ens (not (null decs))))
+         (fail-msg (cat "Lean verify error: cannot extract contract for " (str nm)))
+         (smap (xal-map-del-syms (xal-tenv-smap tenv) fn-tparams))
+         (dmap (xal-map-del-syms (xal-tenv-dmap tenv) fn-tparams))
+         (tenv1 (if (null fn-tparams)
+                  tenv
+                  (vec smap dmap (xal-tenv-vmap tenv) (xal-tenv-sop tenv) nil (xal-tenv-rmap tenv))))
+         (ret-k (if (and (not (null fn-tparams)) (not has-contract))
+                  nil
+                  (xal-type-kind ret-ty smap dmap))))
+    (if (or (null ret-k) (null body) (and is-rec in-mutual))
+      (if has-contract (vec nil fail-msg tsigs) (vec t "" tsigs))
+      (let ((pks-res (xal-typed-param-kinds ptypes smap dmap nil)))
+        (if (null (car pks-res))
+          (if has-contract (vec nil fail-msg tsigs) (vec t "" tsigs))
+          (let* ((pkinds (cdr pks-res))
+                 (rec-ok (or (not is-rec)
+                             (not (null decs))
+                             (xal-has-data-param-p pkinds))))
+            (if (not rec-ok)
+              (if has-contract (vec nil fail-msg tsigs) (vec t "" tsigs))
+              ;; A scalar-only i64 function retains its aIn61 parameter guards even when it returns a struct.
+              ;; Keep the conservative policy for structured extractors that also read fields of input values.
+              (let* ((allow-big (and (pairp ret-k) (xaln-tag-p ret-k 'struct) (not (xal-mv-all-i64-p ptypes))))
+                     (vfacts (xal-vlen-param-facts params ptypes nil))
+                     (rfacts (xal-t18-rec-param-facts params ptypes (xal-tenv-rmap tenv1) nil))
+                     (param-vlens (xal-param-vlens-list ptypes nil))
+                     (ret-vlen (xal-packed-vec-type-len ret-ty))
+                     (fn-vlens (if (null tsigs) (map) (xal-tsigs-ret-vlens-loop (map-keys tsigs) tsigs (map))))
+                     (fn-fix61 (if (or (null tsigs) (not (null allow-big)))
+                                 (map)
+                                 (xal-tsigs-fix61-fns-loop (map-keys tsigs) tsigs (map))))
+                     (vt0a (xal-vt-mark-vlen-params vfacts (xal-typed-bind-vars params pkinds ptypes (map) allow-big)))
+                     (vt0b (if (null (map-keys fn-vlens)) vt0a (put vt0a 14 fn-vlens)))
+                     (vt0 (if (null (map-keys fn-fix61)) vt0b (put vt0b 15 fn-fix61)))
+                     (has-reqs (not (null reqs)))
+                     (rr-res (if has-reqs
+                               (xal-rec-req-binders reqs 0 vt0 tsigs tenv1 nil)
+                               (cons t nil))))
+                (if (null (car rr-res))
+                  (if has-contract (vec nil fail-msg tsigs) (vec t "" tsigs))
+                  (let* ((vt (xal-vt-add-nz-from-preds reqs vt0))
+                         (tsigs-body (put tsigs nm (vec ret-k pkinds param-vlens ret-vlen
+                                                        (xal-int-exact-type-p ret-ty))))
+                         (bres (xal-typed-progn body vt tsigs-body tenv1 ret-k)))
+                    ;; The return guard re-validates the declared top-level type (`bool` stays canonical);
+                    ;; length-indexed packed-vector returns also require exact length parity.
+                    (if (or (null bres)
+                            (not (xal-kind-boundary-ok-p (car bres) ret-k nil))
+                            (and (not (null ret-vlen))
+                                 (not (equal (xal-progn-exact-vec-len body vt tsigs-body) ret-vlen))))
+                      (if has-contract (vec nil fail-msg tsigs) (vec t "" tsigs))
+                      (let* ((measure (if (null decs) "" (xal-emit-termination-by decs vt tsigs-body tenv1)))
+                             (term-str (if is-rec measure "")))
+                        (if (null measure)
+                          (if has-contract (vec nil fail-msg tsigs) (vec t "" tsigs))
+                          (let* ((tpstr (xal-fmt-typed-params-loop params pkinds nil))
+                                 (vlstrs (xal-vlen-typed-binders vfacts 0 nil))
+                                 (rcstrs (xal-t18-rec-typed-binders rfacts 0 tenv1 nil))
+                                 (rrstrs (xal-append-fast vlstrs (xal-append-fast rcstrs (cdr rr-res))))
+                                 (all-pstr
+                                   (cond
+                                     ((null rrstrs) tpstr)
+                                     ((fx= (len tpstr) 0)
+                                      (xal-join rrstrs " "))
+                                     (t (cat tpstr " " (xal-join rrstrs " ")))))
+                                 (rstr (xal-kind-lean-type ret-k))
+                                 (emit-body (cdr bres))
+                                 ;; V-06: prove every `decreases` measure is >= 0 on entry under `requires`.
+                                 (mens (xal-dec-nonneg-obligations decs vt0 tsigs-body tenv1 nil))
+                                 (spec-ens (xal-append-fast ens mens))
+                                 (single-inv (and (null mens) (fx= (xal-proper-list-len ens) 1)
+                                                  (pairp (car ens)) (xal-t18-contract-head-p (car (car ens)))))
+                                 (inv-thm (if (and (not is-rec) (not (xal-str-contains-p emit-body "aVecSetChecked"))
+                                                   (not (xal-str-contains-p emit-body "aMapPutChecked"))
+                                                   (not (xal-t21c-checked-body-p emit-body)))
+                                            (xal-t18-emit-inv-theorem lname params pkinds ptypes ret-ty ret-k vfacts rfacts reqs vt0 tsigs-body tenv1 has-reqs single-inv)
+                                            ""))
+                                 (tsimp-attr (if (and (not is-rec) (fx< (len emit-body) 512)
+                                                      (fx= (len inv-thm) 0)
+                                                      (not (xal-str-contains-p emit-body "aVecSetChecked"))
+                                                      (not (xal-str-contains-p emit-body "aMapPutChecked"))
+                                                      (not (xal-t21c-checked-body-p emit-body)))
+                                               "@[simp] " ""))
+                                 (tdef (if (fx= (len all-pstr) 0)
+                                         (cat tsimp-attr "def " lname "_typed : " rstr " :=\n  " emit-body term-str "\n\n")
+                                         (cat tsimp-attr "def " lname "_typed " all-pstr " : " rstr " :=\n  " emit-body term-str "\n\n")))
+                                 (vlen-thm (if (and (not is-rec) (not has-reqs) (not (null ret-vlen)))
+                                             (xal-try-emit-vlen-theorem lname nm params pkinds vfacts reqs ret-vlen vt0 tsigs-body tenv1 cg nf has-reqs)
+                                             ""))
+                                 (spec-thm (xal-try-emit-spec-theorem lname nm params pkinds ptypes ret-ty vfacts rfacts reqs spec-ens ret-k vt0 tsigs-body tenv1 cg nf is-rec has-reqs))
+                                 (tsigs-out (if (and (not (null ret-vlen)) (fx= (len vlen-thm) 0))
+                                              (put tsigs nm (vec ret-k pkinds param-vlens nil))
+                                              tsigs-body)))
+                            (if (and (not (null spec-ens)) (fx= (len spec-thm) 0))
+                              (vec nil fail-msg tsigs)
+                              (vec t (cat tdef vlen-thm spec-thm inv-thm) tsigs-out))))))))))))))))
+
+;; Attaches (or clears) a declaration's generic type-parameter list in `tenv` so only in-scope type params skip guards.
+(def xal-tenv-with-tparams (tenv tps)
+  (if (null tenv)
+    nil
+    (vec (at tenv 0) (at tenv 1) (at tenv 2) (at tenv 3) tps (xal-tenv-rmap tenv))))
+
+;; Emits a non-recursive `AVal` function (with AOT-faithful guards) plus optional `_int`, `_typed`, and `_spec` companions.
+(def xal-emit-nonfuel-defun (d nf tsigs tenv cg)
+  (let ((tres (xal-try-emit-typed-defun d tsigs tenv cg nf nil nil)))
+    (if (null (at tres 0))
+      tres
+      (let* ((nm (at d 0))
+             (lname (xal-lean-ident nm))
+             (params (at d 1))
+             (body (at d 2))
+             (smap (xal-tenv-smap tenv))
+             (dmap (xal-tenv-dmap tenv))
+             (tenv-fn (xal-tenv-with-tparams tenv (at d 12)))
+             (doc (xal-emit-defun-doc d smap dmap))
+             (pstr (xal-fmt-params-loop params "AVal" nil))
+             (bstr (xal-fn-i64-guard d (xal-emit-progn body nf nil tenv-fn params) tenv-fn))
+             (head (cat doc
+                     (if (fx= (len pstr) 0)
+                       (cat "def " lname " : AVal :=\n  " bstr "\n\n")
+                       (cat "def " lname " " pstr " : AVal :=\n  " bstr "\n\n"))))
+             (ihead (if (xal-defun-pure-int-p d)
+                      (let* ((ipstr (xal-fmt-params-loop params "Int" nil))
+                             (ibstr (xal-emit-int-expr (car body))))
+                        (if (fx= (len ipstr) 0)
+                          (cat "def " lname "_int : Int :=\n  " ibstr "\n\n")
+                          (cat "def " lname "_int " ipstr " : Int :=\n  " ibstr "\n\n")))
+                      "")))
+        (vec t (cat head ihead (at tres 1)) (at tres 2))))))
+
+;; Emits a fuel-indexed recursive `AVal` function matching `fuel` (`0 => AVal.nil | fuel + 1 => ...`) for a `mutual` block.
+(def xal-emit-mutual-defun (d nf tenv)
+  (let* ((nm (at d 0))
+         (lname (xal-lean-ident nm))
+         (params (at d 1))
+         (body (at d 2))
+         (smap (xal-tenv-smap tenv))
+         (dmap (xal-tenv-dmap tenv))
+         (tenv-fn (xal-tenv-with-tparams tenv (at d 12)))
+         (doc (xal-emit-defun-doc d smap dmap))
+         (pstr (xal-fmt-params-loop params "AVal" nil))
+         (bstr (xal-fn-i64-guard d (xal-emit-progn body nf nil tenv-fn params) tenv-fn))
+         (sig (if (fx= (len pstr) 0)
+                "(fuel : Nat)"
+                (cat "(fuel : Nat) " pstr))))
+    (cat
+      doc
+      "def " lname " " sig " : AVal :=\n"
+      "  match fuel with\n"
+      "  | 0 => AVal.nil\n"
+      "  | fuel + 1 =>\n"
+      "    " bstr "\n\n")))
+
+;; Emits a non-cyclic `AVal` wrapper function that forwards `(fuel : Nat)` to recursive callees without decrementing it.
+(def xal-emit-wrapper-defun (d nf tenv)
+  (let* ((nm (at d 0))
+         (lname (xal-lean-ident nm))
+         (params (at d 1))
+         (body (at d 2))
+         (smap (xal-tenv-smap tenv))
+         (dmap (xal-tenv-dmap tenv))
+         (tenv-fn (xal-tenv-with-tparams tenv (at d 12)))
+         (doc (xal-emit-defun-doc d smap dmap))
+         (pstr (xal-fmt-params-loop params "AVal" nil))
+         (bstr (xal-fn-i64-guard d (xal-emit-progn body nf nil tenv-fn params) tenv-fn))
+         (sig (if (fx= (len pstr) 0)
+                "(fuel : Nat)"
+                (cat "(fuel : Nat) " pstr))))
+    (cat doc "def " lname " " sig " : AVal :=\n  " bstr "\n\n")))
+
+;; Emit one non-fuel Lean definition inside a scratch arena and return its Lean text plus any newly registered typed signature entry.
+(def xal-emit-nonfuel-defun-arena (d nf tsigs tenv cg)
+  (with-arena
+    (let ((res (xal-emit-nonfuel-defun d nf tsigs tenv cg)))
+      (if (null (at res 0))
+        (vec nil (at res 1) nil)
+        (let* ((nm (at d 0))
+               (ts2 (at res 2))
+               (sig (if (and (not (eq ts2 tsigs)) (has ts2 nm)) (cons nm (get ts2 nm)) nil)))
+          (vec t (at res 1) sig))))))
+
+;; Emits all acyclic non-fuel definitions in topological order while accumulating typed signatures in `tsigs`.
+(def xal-emit-nonfuel-defuns-loop (defuns nf tsigs tenv cg acc)
+  (if (null defuns)
+    (vec t (bytes-concat (reverse acc)) tsigs)
+    (let ((res (xal-emit-nonfuel-defun-arena (car defuns) nf tsigs tenv cg)))
+      (if (null (at res 0))
+        (vec nil (at res 1) tsigs)
+        (let* ((sig (at res 2))
+               (tsigs2 (if (null sig) tsigs (put tsigs (car sig) (cdr sig)))))
+          (xal-emit-nonfuel-defuns-loop (cdr defuns) nf tsigs2 tenv cg (cons (at res 1) acc)))))))
+
+;; Emits either a mutual-block (`kind=2`) or wrapper-block list of fuel-indexed `AVal` functions.
+(def xal-emit-defuns-loop (defuns kind nf tenv acc)
+  (if (null defuns)
+    (bytes-concat (reverse acc))
+    (let ((s (with-arena
+               (case kind
+                 (2 (xal-emit-mutual-defun (car defuns) nf tenv))
+                 (else (xal-emit-wrapper-defun (car defuns) nf tenv))))))
+      (xal-emit-defuns-loop (cdr defuns) kind nf tenv (cons s acc)))))
+
+;; Attempt typed Lean emission for a recursive or mutual function inside a scratch arena, returning its Lean text and newly registered signature if accepted.
+(def xal-emit-rec-typed-arena (d cyc cg nf tsigs tenv)
+  (with-arena
+    (let* ((nm (at d 0))
+           (is-rec (has cyc nm))
+           (in-mut (eq (get cyc nm) 'mutual))
+           (res (xal-try-emit-typed-defun d tsigs tenv cg nf is-rec in-mut)))
+      (if (null (at res 0))
+        (vec nil (at res 1) nil)
+        (let* ((ts2 (at res 2))
+               (sig (if (and (not (eq ts2 tsigs)) (has ts2 nm)) (cons nm (get ts2 nm)) nil)))
+          (vec t (at res 1) sig))))))
+
+;; Attempts to emit native `_typed` companions and `_spec` theorems for fuel-indexed functions (via `decreases` or structural ADT).
+(def xal-emit-rec-typed-loop (defuns cyc cg nf tsigs tenv acc)
+  (if (null defuns)
+    (vec t (bytes-concat (reverse acc)) tsigs)
+    (let ((res (xal-emit-rec-typed-arena (car defuns) cyc cg nf tsigs tenv)))
+      (if (null (at res 0))
+        (vec nil (at res 1) tsigs)
+        (let* ((sig (at res 2))
+               (tsigs2 (if (null sig) tsigs (put tsigs (car sig) (cdr sig)))))
+          (xal-emit-rec-typed-loop (cdr defuns) cyc cg nf tsigs2 tenv (cons (at res 1) acc)))))))
+
+;; Law / verify-theorem emission
+;; Checks whether both sides of a `law`/`verify-theorem` stay within pure-Int arithmetic to select `Int` vs `AVal` binders.
+(def xal-law-is-int-p (vars lhs rhs)
+  (and (xal-pure-int-expr-p lhs vars)
+       (xal-pure-int-expr-p rhs vars)))
+
+;; Collects transitive non-fuel user-defined function names called by a law so Lean's `simp` can unfold them safely.
+(def xal-law-callees-bfs (work cg nf seen acc)
+  (if (null work)
+    (reverse acc)
+    (let ((fn (car work))
+          (rem (cdr work)))
+      (if (or (has seen fn) (has nf fn))
+        (xal-law-callees-bfs rem cg nf seen acc)
+        (let ((next (get cg fn)))
+          (xal-law-callees-bfs (xal-rev-append next rem) cg nf (put seen fn t)
+            (cons (xal-lean-ident fn) acc)))))))
+
+;; Emits a `theorem law_<name>` equality proof (with `#print axioms`) over either unboxed `Int` or `AVal` parameters.
+(def xal-emit-law (form nf def-map cg tenv)
+  (let* ((lname (xal-lean-ident (nth 1 form)))
+         (vars (nth 2 form))
+         (lhs (nth 3 form))
+         (rhs (nth 4 form))
+         (is-int (and (xal-proper-list-p vars) (xal-all-symbols-p vars)
+                      (xal-law-is-int-p vars lhs rhs))))
+    (if is-int
+      (let* ((pstr (xal-fmt-params-loop vars "Int" nil))
+             (lstr (xal-emit-expr lhs nf vars tenv vars))
+             (rstr (xal-emit-expr rhs nf vars tenv vars)))
+        (cat
+          "set_option linter.unusedSimpArgs false in\n"
+          "theorem law_" lname " " pstr " :\n"
+          "    " lstr " = " rstr " := by\n"
+          "  first\n"
+          "  | simp [Int.mul_add, Int.add_mul, Int.add_assoc, Int.add_comm, Int.mul_comm, Int.mul_assoc]\n"
+          "  | (simp; omega)\n"
+          "#print axioms law_" lname "\n\n"))
+      (let* ((pstr (xal-fmt-params-loop vars "AVal" nil))
+             (lstr (xal-emit-expr lhs nf nil tenv vars))
+             (rstr (xal-emit-expr rhs nf nil tenv vars))
+             (direct (xal-collect-calls-loop (list lhs rhs) def-map nil))
+             (unfolds (if (null direct) nil (xal-law-callees-bfs direct cg nf (map) nil))))
+        (if (null unfolds)
+          (cat
+            "theorem law_" lname " " pstr " :\n"
+            "    " lstr " = " rstr " := by\n"
+            "  simp\n"
+            "#print axioms law_" lname "\n\n")
+          (cat
+            "set_option linter.unusedSimpArgs false in\n"
+            "theorem law_" lname " " pstr " :\n"
+            "    " lstr " = " rstr " := by\n"
+            "  simp [" (xal-join unfolds ", ") "]\n"
+            "#print axioms law_" lname "\n\n"))))))
+
+;; Emits Lean theorem blocks for all collected `law`, `bidi-law`, and `verify-theorem` declarations.
+(def xal-emit-laws-loop (laws nf def-map cg tenv acc)
+  (if (null laws)
+    (bytes-concat (reverse acc))
+    (xal-emit-laws-loop (cdr laws) nf def-map cg tenv (cons (xal-emit-law (car laws) nf def-map cg tenv) acc))))
+
+;; Partitions functions into non-fuel, mutual-fuel, and wrapper-fuel buckets for Lean emission ordering.
+(def xal-split-defuns-loop (defuns nf mut nonf mutf wrapf)
+  (if (null defuns)
+    (values (reverse nonf) (reverse mutf) (reverse wrapf))
+    (let* ((d (car defuns))
+           (nm (at d 0)))
+      (cond
+        ((not (has nf nm))
+         (xal-split-defuns-loop (cdr defuns) nf mut (cons d nonf) mutf wrapf))
+        ((has mut nm)
+         (xal-split-defuns-loop (cdr defuns) nf mut nonf (cons d mutf) wrapf))
+        (t
+         (xal-split-defuns-loop (cdr defuns) nf mut nonf mutf (cons d wrapf)))))))
+
+;; F6 Audit Validation: Duplicate Match Pattern Vars & Post-Sanitization Identifier Collisions
+;; Validates each arm of an `(or ...)` pattern independently against outer pattern variables for duplicates.
+(def xal-check-dup-pvars-or (arms seen vmap smap)
+  (if (null arms)
+    (cons t seen)
+    (xal-let-ok ((r (xal-check-dup-pvars-pat (car arms) seen vmap smap)))
+      (xal-check-dup-pvars-or (cdr arms) seen vmap smap))))
+
+;; Collects the variables one `or` alternative binds (a nested `or` contributes its first alternative), mirroring
+;; the compiler's binder-consistency rule.
+(def xal-or-alt-vars (pat vmap acc)
+  (cond
+    ((or (null pat) (eq pat t) (numberp pat) (stringp pat)) acc)
+    ((symbolp pat)
+     (if (or (eq pat '_) (and (not (null vmap)) (has vmap pat) (null (at (get vmap pat) 2))))
+       acc
+       (put acc pat t)))
+    ((and (pairp pat) (xal-proper-list-p pat) (symbolp (car pat)))
+     (cond
+       ((or (eq (car pat) 'quote) (eq (car pat) '__xa_vec_lit)) acc)
+       ((eq (car pat) 'or) (if (pairp (cdr pat)) (xal-or-alt-vars (cadr pat) vmap acc) acc))
+       (t (xal-or-alt-vars-list (cdr pat) vmap acc))))
+    (t acc)))
+
+;; Folds `xal-or-alt-vars` over the sub-patterns of a compound pattern.
+(def xal-or-alt-vars-list (pats vmap acc)
+  (if (pairp pats) (xal-or-alt-vars-list (cdr pats) vmap (xal-or-alt-vars (car pats) vmap acc)) acc))
+
+;; Tests whether every key of a variable list is present in a variable map.
+(def xal-keys-in-p (ks m)
+  (cond
+    ((null ks) t)
+    ((has m (car ks)) (xal-keys-in-p (cdr ks) m))
+    (t nil)))
+
+;; Rejects an empty `(or)` and `or` alternatives that bind different variables (the compiler's compile errors), so
+;; an alternative's body can never silently read an outer binding.
+(def xal-check-or-alts-sym (arms vmap)
+  (if (null arms)
+    (cons nil "Match error: invalid or-pattern")
+    (let ((ref (xal-or-alt-vars (car arms) vmap (map))))
+      (xal-check-or-alts-sym-loop (cdr arms) vmap ref))))
+
+;; Compares each remaining `or` alternative's bound-variable set with the first alternative's.
+(def xal-check-or-alts-sym-loop (arms vmap ref)
+  (if (null arms)
+    (cons t nil)
+    (let ((vs (xal-or-alt-vars (car arms) vmap (map))))
+      (if (and (fx= (len vs) (len ref)) (xal-keys-in-p (map-keys vs) ref))
+        (xal-check-or-alts-sym-loop (cdr arms) vmap ref)
+        (cons nil "Match error: or-pattern alternatives must bind identical variables")))))
+
+;; Checks a sequence of sub-patterns for duplicate variable bindings after Lean identifier sanitization.
+(def xal-check-dup-pvars-list (pats seen vmap smap)
+  (if (null pats)
+    (cons t seen)
+    (xal-let-ok ((r (xal-check-dup-pvars-pat (car pats) seen vmap smap)))
+      (xal-check-dup-pvars-list (cdr pats) r vmap smap))))
+
+;; Rejects duplicate pattern variables (including post-sanitization Lean ident collisions) within a single `match` pattern.
+(def xal-check-dup-pvars-pat (pat seen vmap smap)
+  (cond
+    ((or (null pat) (eq pat t) (numberp pat) (stringp pat))
+     (cons t seen))
+    ((symbolp pat)
+     (if (or (eq pat '_)
+             (and (not (null vmap)) (has vmap pat) (null (at (get vmap pat) 2))))
+       (cons t seen)
+       (let ((lid (xal-lean-ident pat)))
+         (if (has seen lid)
+           (cons nil (cat "Match error: duplicate pattern variable '" (str pat)
+                          "' (Lean ident '" lid "')"))
+           (cons t (put seen lid (str pat)))))))
+    ((and (pairp pat) (xal-proper-list-p pat) (symbolp (car pat)))
+     (let ((hd (car pat))
+           (args (cdr pat)))
+       (cond
+         ((or (eq hd 'quote) (eq hd '__xa_vec_lit))
+          (cons t seen))
+         ((eq hd 'or)
+          (xal-let-ok ((_sym (xal-check-or-alts-sym args vmap)))
+            (xal-check-dup-pvars-or args seen vmap smap)))
+         (t
+          (xal-check-dup-pvars-list args seen vmap smap)))))
+    (t (cons t seen))))
+
+;; Flattens `(or ...)` patterns in `match` clauses into `(vec pat has-guard from-or)` entries for exhaustiveness checking.
+(def xal-expand-match-clauses-chk-work (work acc)
+  (if (null work)
+    (cons t (reverse acc))
+    (let* ((item (car work))
+           (cl (at item 0))
+           (from-or (at item 1))
+           (sr (xal-split-match-clause cl)))
+      (if (null (at sr 0))
+        (cons nil nil)
+        (let* ((pat (at sr 1))
+               (hasg (at sr 2))
+               (top-or (and (pairp pat) (xal-proper-list-p pat) (xaln-tag-p pat 'or)))
+               (nested-or (and (not top-or) (xal-pat-has-or-p pat))))
+          (if (or top-or nested-or)
+            (let ((alts (if top-or (cdr pat) (xal-dist-pat-or pat 64))))
+              (if (null alts)
+                (cons nil nil)
+                (xal-expand-match-clauses-chk-work
+                  (xal-match-expand-or-tagged-rev (reverse alts) (cdr cl) (cdr work))
+                  acc)))
+            (xal-expand-match-clauses-chk-work (cdr work) (cons (vec pat hasg from-or) acc))))))))
+
+;; Tags and expands raw `match` clauses before running the static exhaustiveness check.
+(def xal-expand-match-clauses-chk (clauses acc)
+  (xal-expand-match-clauses-chk-work (xal-tag-match-clauses clauses nil nil) acc))
+
+;; Tests whether a pattern matches a literal boolean (`t`, `nil`, `'t`, or `'nil`).
+(def xal-pat-bool-lit-p (pat)
+  (or (null pat)
+    (eq pat t)
+    (and (pairp pat)
+      (xal-proper-list-p pat)
+      (xaln-tag-p pat 'quote)
+      (fx= (xal-proper-list-len pat) 2)
+      (or (null (cadr pat)) (eq (cadr pat) t)))))
+
+;; Structural pattern heads the AVal model lowers itself; they are never ADT constructors, so an unknown-head
+;; check must not flag them.
+(def xal-pat-builtin-head-p (hd)
+  (or (eq hd 'quote) (eq hd '__xa_vec_lit) (eq hd 'or) (eq hd 'list) (eq hd 'cons) (eq hd 'vec)))
+
+;; Validates one `match` pattern head against the declared `data` constructor table (existence and field arity),
+;; mirroring the macro expander so a source the Alien compiler refuses cannot be extracted at all.
+(def xal-check-one-adt-pat (pat has-adt vmap smap)
+  (cond
+    ((null vmap) (cons t nil))
+    ((and (symbolp pat) (not (null pat)) (not (eq pat t)) (not (eq pat '_)) (not (eq pat 'else))
+          (has vmap pat) (not (null (at (get vmap pat) 2))))
+     (cons nil (cat "Lean verify error: match variant " (str pat) " expects "
+                    (str (xal-proper-list-len (at (get vmap pat) 2))) " fields, got 0")))
+    ((and (pairp pat) (xal-proper-list-p pat) (symbolp (car pat)) (has vmap (car pat)))
+     (let ((k (xal-proper-list-len (at (get vmap (car pat)) 2)))
+           (got (xal-proper-list-len (cdr pat))))
+       (if (fx= got k)
+         (cons t nil)
+         (cons nil (cat "Lean verify error: match variant " (str (car pat)) " expects "
+                        (str k) " fields, got " (str got))))))
+    ((and has-adt (pairp pat) (xal-proper-list-p pat) (symbolp (car pat))
+          (not (xal-pat-builtin-head-p (car pat)))
+          (or (null smap) (not (has smap (car pat)))))
+     (cons nil (cat "Lean verify error: unknown match constructor " (str (car pat)))))
+    (t (cons t nil))))
+
+;; Audits every expanded `match` arm, including arms earlier clauses already make unreachable, so a malformed or
+;; wrong-arity constructor pattern fails closed instead of being silently dropped from the emitted Lean match.
+(def xal-check-adt-pat-wf (items has-adt vmap smap)
+  (if (null items)
+    (cons t nil)
+    (let ((r (xal-check-one-adt-pat (at (car items) 0) has-adt vmap smap)))
+      (if (null (car r))
+        r
+        (xal-check-adt-pat-wf (cdr items) has-adt vmap smap)))))
+
+;; Identifies the parent `data` type name if a pattern matches a declared ADT constructor.
+(def xal-pat-adt-type (pat vmap)
+  (cond
+    ((and (symbolp pat) (not (null vmap)) (has vmap pat) (null (at (get vmap pat) 2)))
+     (at (get vmap pat) 0))
+    ((and (pairp pat) (xal-proper-list-p pat) (symbolp (car pat))
+          (not (null vmap)) (has vmap (car pat)))
+     (at (get vmap (car pat)) 0))
+    (t nil)))
+
+;; Walks expanded `match` arms to enforce exhaustiveness for ADTs (including nested multi-field ADTs), booleans, and `:when`-guarded matches.
+(def xal-match-exhaust-step (cls has-adt cov-wild ung-bt ung-bf saw-guard prev-cov adt-type mixed-adt ung-adts ung-pats only-bool tenv)
+  (if (null cls)
+    (let* ((vmap (xal-tenv-vmap tenv))
+           (dmap (xal-tenv-dmap tenv))
+           (adt-cov (and (not (null adt-type)) (not mixed-adt) (not (null dmap)) (has dmap adt-type)
+                         (or (xal-all-variants-covered-p (at (get dmap adt-type) 1) ung-adts)
+                             (xal-adt-pats-exhaustive-p adt-type (reverse ung-pats) tenv))))
+           (bool-cov (and only-bool ung-bt ung-bf)))
+      (cond
+        (saw-guard
+         (if (or cov-wild adt-cov bool-cov)
+           (cons t nil)
+           (cons nil "Lean verify error: non-exhaustive match (guarded arm requires unguarded fallback)")))
+        ((and has-adt (not cov-wild) (not adt-cov))
+         (cons nil "Lean verify error: non-exhaustive ADT match"))
+        ((and only-bool (or ung-bt ung-bf) (not cov-wild) (not bool-cov))
+         (cons nil "Lean verify error: non-exhaustive Bool match"))
+        (t (cons t nil))))
+    (let* ((item (car cls))
+           (pat (at item 0))
+           (hasg (at item 1))
+           (from-or (at item 2))
+           (is-or-t-else (and from-or (xal-pat-or-lit-t-p pat))))
+      (if (and has-adt is-or-t-else)
+        (cons nil "Lean verify error: t inside (or ...) is not an ADT wildcard")
+        (let* ((is-last (null (cdr cls)))
+               (vmap (xal-tenv-vmap tenv))
+               (dmap (xal-tenv-dmap tenv))
+               (irref (if is-or-t-else nil (xal-pat-irrefutable-p pat tenv)))
+               (atp (xal-pat-adt-type pat vmap))
+               (nadt (if (null adt-type) atp adt-type))
+               (nmixed (or mixed-adt (and (not (null adt-type)) (not (null atp)) (not (eq adt-type atp)))))
+               (adt-done (and (not (null nadt)) (not nmixed) (not (null dmap)) (has dmap nadt)
+                              (or (xal-all-variants-covered-p (at (get dmap nadt) 1) ung-adts)
+                                  (xal-adt-pats-exhaustive-p nadt (reverse ung-pats) tenv))))
+               (now-prev (or prev-cov cov-wild adt-done (and only-bool ung-bt ung-bf))))
+          (if hasg
+            (if (and is-last (not now-prev))
+              (cons nil "Lean verify error: non-exhaustive match (guarded arm requires unguarded fallback)")
+              (let ((nb (and only-bool (or irref (xal-pat-bool-lit-p pat)))))
+                (xal-match-exhaust-step (cdr cls) has-adt cov-wild ung-bt ung-bf t now-prev nadt nmixed ung-adts ung-pats nb tenv)))
+            (let* ((is-wc (or irref (and has-adt (not from-or) (eq pat t))))
+                   (bl (xal-pat-bool-lit pat))
+                   (nbt (or ung-bt (eq bl 'bool_true)))
+                   (nbf (or ung-bf (eq bl 'bool_false)))
+                   (cv (xal-pat-top-ctor-covered pat tenv))
+                   (nuadts (if (null cv) ung-adts (put ung-adts cv t)))
+                   (nb (and only-bool (or is-wc (not (null bl))))))
+              (xal-match-exhaust-step (cdr cls) has-adt (or cov-wild is-wc)
+                nbt nbf saw-guard now-prev nadt nmixed nuadts (cons pat ung-pats) nb tenv))))))))
+
+;; Proves two patterns can never match the same value (different constructors, literals or vector arities at some
+;; common position); nil means they may overlap.
+(def xal-pats-disjoint-p (p1 p2 vmap)
+  (let ((c1 (xal-pat-ctor-name p1 vmap))
+        (c2 (xal-pat-ctor-name p2 vmap)))
+    (cond
+      ((and (not (null c1)) (not (null c2)))
+       (if (eq c1 c2)
+         (and (pairp p1) (pairp p2) (xal-pats-disjoint-list-p (cdr p1) (cdr p2) vmap))
+         t))
+      ((and (numberp p1) (numberp p2)) (not (equal p1 p2)))
+      ((and (stringp p1) (stringp p2)) (not (equal p1 p2)))
+      ((or (and (null p1) (eq p2 t)) (and (eq p1 t) (null p2))) t)
+      ((and (pairp p1) (pairp p2) (eq (car p1) 'cons) (eq (car p2) 'cons)
+            (fx= (xal-proper-list-len p1) 3) (fx= (xal-proper-list-len p2) 3))
+       (xal-pats-disjoint-list-p (cdr p1) (cdr p2) vmap))
+      ((and (pairp p1) (pairp p2) (eq (car p1) 'vec) (eq (car p2) 'vec)
+            (xal-proper-list-p p1) (xal-proper-list-p p2))
+       (if (fx= (xal-proper-list-len p1) (xal-proper-list-len p2))
+         (xal-pats-disjoint-list-p (cdr p1) (cdr p2) vmap)
+         t))
+      ((and (pairp p1) (pairp p2) (eq (car p1) 'list) (eq (car p2) 'list)
+            (xal-proper-list-p p1) (xal-proper-list-p p2))
+       (if (fx= (xal-proper-list-len p1) (xal-proper-list-len p2))
+         (xal-pats-disjoint-list-p (cdr p1) (cdr p2) vmap)
+         t))
+      ((or (and (xal-pat-seq-kind-p p1 'list) (xal-pat-seq-kind-p p2 'vec))
+           (and (xal-pat-seq-kind-p p1 'vec) (xal-pat-seq-kind-p p2 'list)))
+       t)
+      (t nil))))
+
+;; Classifies a pattern as matching only lists (`cons`/`list`) or only vectors (`vec`), so the two never overlap.
+(def xal-pat-seq-kind-p (p kind)
+  (and (pairp p) (symbolp (car p))
+       (if (eq kind 'vec) (eq (car p) 'vec) (or (eq (car p) 'cons) (eq (car p) 'list)))))
+
+;; Tests whether some pair of corresponding sub-patterns is disjoint.
+(def xal-pats-disjoint-list-p (ps1 ps2 vmap)
+  (cond
+    ((or (not (pairp ps1)) (not (pairp ps2))) nil)
+    ((xal-pats-disjoint-p (car ps1) (car ps2) vmap) t)
+    (t (xal-pats-disjoint-list-p (cdr ps1) (cdr ps2) vmap))))
+
+;; Returns the ADT constructor a pattern requires (nullary symbol or constructor head), or nil.
+(def xal-pat-ctor-name (pat vmap)
+  (cond
+    ((null vmap) nil)
+    ((and (symbolp pat) (not (null pat)) (has vmap pat) (null (at (get vmap pat) 2))) pat)
+    ((and (pairp pat) (symbolp (car pat)) (has vmap (car pat))) (car pat))
+    (t nil)))
+
+;; Tests whether an alternative is disjoint from every alternative in a list.
+(def xal-pat-disjoint-all-p (p ps vmap)
+  (cond
+    ((null ps) t)
+    ((xal-pats-disjoint-p p (car ps) vmap) (xal-pat-disjoint-all-p p (cdr ps) vmap))
+    (t nil)))
+
+;; Tests whether the alternatives of an `or` pattern are pairwise disjoint.
+(def xal-or-alts-disjoint-p (alts vmap)
+  (cond
+    ((null alts) t)
+    ((xal-pat-disjoint-all-p (car alts) (cdr alts) vmap) (xal-or-alts-disjoint-p (cdr alts) vmap))
+    (t nil)))
+
+;; A guarded `or` arm tests its guard only with the first matching alternative (the per-alternative expansion would
+;; retry later ones), so a variable-binding guarded `or` must have pairwise disjoint alternatives or fail closed.
+(def xal-check-guarded-or (pat hasg vmap)
+  (if (and hasg (pairp pat) (xal-proper-list-p pat) (xaln-tag-p pat 'or)
+           (fx> (len (xal-or-alt-vars pat vmap (map))) 0)
+           (not (xal-or-alts-disjoint-p (cdr pat) vmap)))
+    (cons nil "Lean verify error: guarded or-pattern alternatives that bind variables must be disjoint")
+    (cons t nil)))
+
+;; Checks every arm of a `match` for duplicate pattern variables and queues guards and bodies for nested match checks.
+(def xal-check-match-dups-clauses (clauses vmap smap stk tenv)
+  (if (null clauses)
+    (cons t stk)
+    (let ((cl (car clauses)))
+      (if (not (pairp cl))
+        (xal-check-match-dups-clauses (cdr clauses) vmap smap stk tenv)
+        (let* ((sr (xal-split-match-clause cl))
+               (pat (if (at sr 0) (at sr 1) (car cl)))
+               (hasg (if (at sr 0) (at sr 2) nil))
+               (guard (at sr 3))
+               (body (if (at sr 0) (at sr 4) (cdr cl))))
+          (xal-let-ok ((pr (xal-check-dup-pvars-pat pat (map) vmap smap)))
+            (let* ((stk0 (if hasg (cons guard stk) stk))
+                   (stk1 (if (xal-proper-list-p body)
+                           (xal-rev-append body stk0)
+                           stk0)))
+              (xal-check-match-dups-clauses (cdr clauses) vmap smap stk1 tenv))))))))
+
+;; Iteratively audits all `match` expressions in a worklist for exhaustiveness and duplicate pattern variables.
+(def xal-check-match-dups-loop (stk tenv)
+  (if (null stk)
+    (cons t nil)
+    (let ((expr (car stk))
+          (rem (cdr stk)))
+      (if (not (pairp expr))
+        (xal-check-match-dups-loop rem tenv)
+        (let ((hd (car expr))
+              (vmap (xal-tenv-vmap tenv))
+              (smap (xal-tenv-smap tenv)))
+          (cond
+            ((not (symbolp hd))
+             (let ((stk1 (if (xal-proper-list-p expr) (xal-rev-append expr rem) rem)))
+               (xal-check-match-dups-loop stk1 tenv)))
+            ((or (eq hd 'quote) (eq hd '__xa_vec_lit))
+             (xal-check-match-dups-loop rem tenv))
+            ((and (or (eq hd 'let) (eq hd 'par-let) (eq hd 'let*)) (pairp (cdr expr)))
+             (let* ((binds (cadr expr))
+                    (body (cddr expr))
+                    (stk1 (if (xal-proper-list-p body) (xal-rev-append body rem) rem))
+                    (stk2 (if (xal-proper-list-p binds) (xal-push-bind-vals binds stk1) stk1)))
+               (xal-check-match-dups-loop stk2 tenv)))
+            ((and (or (eq hd 'mv-let) (eq hd 'bind)) (pairp (cdr expr)) (pairp (cddr expr)))
+             (let ((stk1 (if (xal-proper-list-p (cddr expr)) (xal-rev-append (cddr expr) rem) rem)))
+               (xal-check-match-dups-loop stk1 tenv)))
+            ((and (eq hd 'lambda) (pairp (cdr expr)) (pairp (cddr expr)))
+             (let* ((rest (cddr expr))
+                    (body (if (and (pairp rest) (xal-arrow-sym-p (car rest)) (pairp (cdr rest)) (pairp (cddr rest)))
+                            (cddr rest)
+                            rest))
+                    (stk1 (if (xal-proper-list-p body) (xal-rev-append body rem) rem)))
+               (xal-check-match-dups-loop stk1 tenv)))
+            ((and (eq hd 'match) (xal-proper-list-p expr) (pairp (cdr expr)))
+             (let* ((cls (cddr expr))
+                    (er (xal-expand-match-clauses-chk cls nil)))
+               (if (null (car er))
+                 (cons nil "Lean verify error: malformed match clause")
+                 (let ((hadt (xal-match-has-adt-p cls vmap)))
+                   (xal-let-ok ((wfr (if (xal-t18a-typed-cls-p cls) (cons t nil) (xal-check-adt-pat-wf (cdr er) hadt vmap smap)))
+                                (exr (if (xal-t18a-typed-cls-p cls)
+                                       (cons t nil)
+                                       (xal-match-exhaust-step
+                                         (cdr er) hadt
+                                         nil nil nil nil nil nil nil (map) nil t tenv))))
+                     (let ((stk1 (cons (cadr expr) rem)))
+                       (xal-let-ok ((cr (xal-check-match-dups-clauses cls vmap smap stk1 tenv)))
+                         (xal-check-match-dups-loop cr tenv))))))))
+            (t
+             (let ((stk1 (if (xal-proper-list-p (cdr expr))
+                           (xal-rev-append (cdr expr) rem)
+                           rem)))
+               (xal-check-match-dups-loop stk1 tenv)))))))))
+
+;; Collects all pure function bodies, contracts, law sides, and top-level expressions into a uniform audit worklist.
+(def xal-collect-match-stk-loop (forms tmap acc)
+  (if (null forms)
+    acc
+    (let* ((f (car forms))
+           (drec (xal-parse-defun-form-with f tmap)))
+      (cond
+        ((not (null drec))
+         (if (eq (at drec 9) 'effect)
+           (xal-collect-match-stk-loop (cdr forms) tmap acc)
+           (let ((acc1 (xal-rev-append (at drec 6)
+                         (xal-rev-append (at drec 7)
+                           (xal-rev-append (at drec 8)
+                             (xal-rev-append (at drec 2) acc))))))
+             (xal-collect-match-stk-loop (cdr forms) tmap acc1))))
+        ((or (not (null (xal-parse-defstruct-form-with f tmap)))
+           (not (null (xal-parse-data-form f)))
+           (and (pairp f) (or (xaln-tag-p f 'export) (xaln-tag-p f 'type) (xaln-tag-p f 'extern-c) (xaln-tag-p f 'export-c))))
+         (xal-collect-match-stk-loop (cdr forms) tmap acc))
+        ((and (pairp f)
+           (or (xaln-tag-p f 'law)
+             (xaln-tag-p f 'bidi-law)
+             (xaln-tag-p f 'verify-theorem))
+           (fx>= (xal-proper-list-len f) 5)
+           (symbolp (cadr f)))
+         (xal-collect-match-stk-loop (cdr forms) tmap (cons (nth 3 f) (cons (nth 4 f) acc))))
+        (t
+         (xal-collect-match-stk-loop (cdr forms) tmap (cons f acc)))))))
+
+;; Top-level entry running pattern-variable uniqueness and match-exhaustiveness audits across a whole program.
+(def xal-check-match-dups-forms (forms tmap tenv)
+  (xal-check-match-dups-loop
+    (xal-collect-match-stk-loop forms tmap nil)
+    tenv))
+
+;; Ensures a list of parameter, field, or law variable symbols remains pairwise distinct after Lean identifier sanitization.
+(def xal-check-unique-sanitized-syms (syms seen ctx)
+  (if (null syms)
+    (cons t nil)
+    (let* ((s (car syms))
+           (lid (xal-lean-ident s)))
+      (if (has seen lid)
+        (cons nil (cat "Lean identifier collision in " ctx ": '" (str s) "' -> '" lid
+                       "' (conflicts with '" (str (get seen lid)) "')"))
+        (xal-check-unique-sanitized-syms (cdr syms) (put seen lid s) ctx)))))
+
+;; Registers a sanitized top-level Lean name and rejects collisions with earlier top-level or generated sibling names.
+(def xal-reg-top-name (lid desc seen-top seen-sibs)
+  (cond
+    ((has seen-top lid)
+     (cons nil (cat "Lean identifier collision: '" lid "' (" desc " conflicts with " (get seen-top lid) ")")))
+    ((and (not (null seen-sibs)) (has seen-sibs lid))
+     (cons nil (cat "Lean identifier collision: '" lid "' (" desc " conflicts with generated " (get seen-sibs lid) ")")))
+    (t (cons t (put seen-top lid desc)))))
+
+;; Verifies that every generated struct getter and `-with-` updater sanitizes to a unique top-level Lean name.
+(def xal-check-struct-op-names (sn fields seen-top)
+  (if (null fields)
+    (cons t seen-top)
+    (let* ((fn (car fields))
+           (an (xal-lean-ident (xal-struct-op-sym-get sn fn)))
+           (un (xal-lean-ident (xal-struct-op-sym-set sn fn)))
+           (sl (xal-lean-ident sn))
+           (fl (xal-lean-ident fn)))
+      (xal-let-ok ((r1 (xal-reg-top-name an (cat "struct accessor " sl "." fl) seen-top nil))
+                   (r2 (xal-reg-top-name un (cat "struct updater " sl "." fl) r1 nil)))
+        (xal-check-struct-op-names sn (cdr fields) r2)))))
+
+;; Checks that all ADT constructor names and their field names stay collision-free after Lean sanitization,
+;; registering each variant name in `seen-top` so collisions with `def` or struct ops fail closed.
+(def xal-check-variants-sanitized (tname vs seen-vars seen-top)
+  (if (null vs)
+    (vec t seen-vars seen-top)
+    (let* ((v (car vs))
+           (vn (at v 0))
+           (lv (xal-lean-variant-ident vn)))
+      (if (has seen-vars lv)
+        (let ((prev (get seen-vars lv)))
+          (vec nil (cat "Lean identifier collision for data variant '" (str vn)
+                        "' -> '" lv "' (conflicts with '" (str (cdr prev))
+                        "' in " (str (car prev)) ")") nil))
+        (xal-let-ok-or xal-fail-vec3
+            ((_fr (xal-check-unique-sanitized-syms (at v 1) (map) (cat "variant " (str vn) " field")))
+             (top1 (xal-reg-top-name lv (cat "data variant " (str vn) " of " (str tname)) seen-top nil)))
+          (xal-check-variants-sanitized tname (cdr vs) (put seen-vars lv (cons tname vn)) top1))))))
+
+;; Audits all struct and data declarations for post-sanitization collisions among types, variants, fields, and struct ops.
+(def xal-check-tdecls-collisions (tdecls seen-types seen-vars seen-top)
+  (if (null tdecls)
+    (vec t seen-top)
+    (let* ((td (car tdecls))
+           (kind (car td))
+           (rec (cdr td))
+           (tn (at rec 0))
+           (lt (xal-lean-type-ident tn)))
+      (if (or (has seen-types lt) (has seen-top lt))
+        (vec nil (cat "Lean identifier collision for type '" (str tn) "' -> '" lt "'") nil)
+        (let ((st1 (put seen-types lt tn))
+              (top1 (put seen-top lt (cat "type " (str tn)))))
+          (if (eq kind 'data)
+            (let ((vr (xal-check-variants-sanitized tn (at rec 1) seen-vars top1)))
+              (if (null (at vr 0))
+                vr
+                (xal-check-tdecls-collisions (cdr tdecls) st1 (at vr 1) (at vr 2))))
+            (let ((fields (at rec 1)))
+              (xal-let-ok-or xal-fail-vec3
+                  ((fr (xal-check-unique-sanitized-syms fields (map) (cat "struct " (str tn) " field"))))
+                (let* ((mk-ln (xal-lean-ident (xal-struct-op-sym-make tn)))
+                       (p-ln (xal-lean-ident (xal-struct-op-sym-pred tn))))
+                  (xal-let-ok-or xal-fail-vec3
+                      ((r1 (xal-reg-top-name mk-ln (cat "struct " mk-ln) top1 nil))
+                       (r2 (xal-reg-top-name p-ln (cat "struct " p-ln) r1 nil))
+                       (r3 (xal-check-struct-op-names tn fields r2)))
+                    (xal-check-tdecls-collisions (cdr tdecls) st1 seen-vars r3)))))))))))
+
+;; Reserves a generated `_int`, `_typed`, or `_spec` sibling identifier and rejects clashes with any declaration.
+(def xal-reg-sibling-name (sib desc seen-top seen-sibs)
+  (cond
+    ((has seen-top sib)
+     (cons nil (cat "Lean identifier collision: generated " desc " '" sib "' conflicts with " (get seen-top sib))))
+    ((has seen-sibs sib)
+     (cons nil (cat "Lean identifier collision: generated " desc " '" sib "' conflicts with " (get seen-sibs sib))))
+    (t (cons t (put seen-sibs sib desc)))))
+
+;; Checks all functions for parameter shadowing of `t`, duplicate sanitized params, and top-level/sibling name clashes.
+(def xal-check-defuns-collisions (defuns seen-top seen-sibs)
+  (if (null defuns)
+    (vec t seen-top seen-sibs)
+    (let* ((d (car defuns))
+           (nm (at d 0))
+           (lname (xal-lean-ident nm))
+           (params (at d 1)))
+      (xal-let-ok-or xal-fail-vec3
+          ((pr (if (member t params)
+                   (cons nil (cat "Lean verify error: parameter shadows t in " (str nm)))
+                   (xal-check-unique-sanitized-syms params (map) (cat "defun " (str nm) " parameter"))))
+           (top1 (xal-reg-top-name lname (cat "defun " (str nm)) seen-top seen-sibs))
+           (sib1 (if (xal-defun-pure-int-p d)
+                   (xal-reg-sibling-name (cat lname "_int") (cat "unboxed " (str nm) "_int") top1 seen-sibs)
+                   (cons t seen-sibs)))
+           (sib2 (if (and (or (null (at d 12)) (not (null (at d 6)))
+                              (not (null (at d 7))) (not (null (at d 8))))
+                          (or (not (null (at d 4))) (not (null (at d 6)))
+                              (not (null (at d 7))) (not (null (at d 8)))))
+                   (xal-reg-sibling-name (cat lname "_typed") (cat "typed " (str nm) "_typed") top1 sib1)
+                   (cons t sib1)))
+           (sib3 (if (and (or (null (at d 12)) (not (null (at d 6)))
+                              (not (null (at d 7))) (not (null (at d 8))))
+                          (not (null (xal-packed-vec-type-len (at d 4)))))
+                   (xal-reg-sibling-name (cat "__xal_vlen_" lname) (cat "vlen lemma __xal_vlen_" (str nm)) top1 sib2)
+                   (cons t sib2)))
+           (r3 (if (not (null (at d 7)))
+                 (xal-reg-sibling-name (cat lname "_spec") (cat "spec theorem " (str nm) "_spec") top1 sib3)
+                 (cons t sib3))))
+        (xal-check-defuns-collisions (cdr defuns) top1 r3)))))
+
+;; Checks all `law`/`verify-theorem` names (`law_<id>`) and binder lists for post-sanitization Lean collisions.
+(def xal-check-laws-collisions (laws seen-top seen-sibs)
+  (if (null laws)
+    (cons t nil)
+    (let* ((f (car laws))
+           (lnm (nth 1 f))
+           (vars (nth 2 f))
+           (lname (cat "law_" (xal-lean-ident lnm)))
+           (r0 (xal-reg-top-name lname (cat "law " (str lnm)) seen-top seen-sibs)))
+      (cond
+        ((null (car r0)) r0)
+        ((and (xal-proper-list-p vars) (xal-all-symbols-p vars))
+         (xal-let-ok ((vr (xal-check-unique-sanitized-syms vars (map) (cat "law " (str lnm) " variable"))))
+           (xal-check-laws-collisions (cdr laws) (cdr r0) seen-sibs)))
+        (t (xal-check-laws-collisions (cdr laws) (cdr r0) seen-sibs))))))
+
+;; The extractor has a first-order model. Resolve lexical call heads before
+;; recognizing operators so an indirect call cannot be modeled as a builtin.
+;; Pushes a list of expressions paired with the active lexical variable list onto the first-order scope worklist.
+(def xal-scope-push (exprs vars work)
+  (if (null exprs)
+    work
+    (xal-scope-push (cdr exprs) vars (cons (cons (car exprs) vars) work))))
+
+;; Queues `let`/`let*` initializer expressions for call-head scope checking, extending lexical vars sequentially for `let*`.
+(def xal-scope-let (binds vars sequential work)
+  (if (null binds)
+    work
+    (let* ((binding (car binds))
+           (vsym (if (pairp binding) (xal-let-lhs-sym (car binding)) nil))
+           (next-vars (if (and sequential (not (null vsym))) (cons vsym vars) vars)))
+      (xal-scope-let (cdr binds) next-vars sequential (cons (cons (cadr binding) vars) work)))))
+
+;; Adds non-wildcard, non-nullary-ctor variables bound by a `match` pattern to the lexical variable list.
+(def xal-scope-pattern-vars (pat vars vmap)
+  (cond
+    ((and (symbolp pat) (not (null pat)) (not (eq pat t)) (not (eq pat '_))
+          (not (and (has vmap pat) (null (at (get vmap pat) 2)))))
+     (cons pat vars))
+    ((and (pairp pat) (not (xaln-tag-p pat 'quote)) (xal-proper-list-p pat))
+     (xal-scope-pattern-list (cdr pat) vars vmap))
+    (t vars)))
+
+;; Extends a lexical variable list across a list of `match` sub-patterns.
+(def xal-scope-pattern-list (pats vars vmap)
+  (if (null pats)
+    vars
+    (xal-scope-pattern-list (cdr pats) (xal-scope-pattern-vars (car pats) vars vmap) vmap)))
+
+;; Queues `case` or `match` arm guards and bodies with their lexical pattern bindings for call-head checking.
+(def xal-scope-clauses (clauses kind vars vmap work)
+  (if (null clauses)
+    work
+    (let ((clause (car clauses)))
+      (if (eq kind 'match)
+        (let* ((sr (xal-split-match-clause clause))
+               (pat (if (at sr 0) (at sr 1) (car clause)))
+               (hasg (if (at sr 0) (at sr 2) nil))
+               (guard (at sr 3))
+               (body (if (at sr 0) (at sr 4) (cdr clause)))
+               (arm-vars (xal-scope-pattern-vars pat vars vmap))
+               (w1 (if hasg (cons (cons guard arm-vars) work) work)))
+          (xal-scope-clauses (cdr clauses) kind vars vmap
+            (xal-scope-push body arm-vars w1)))
+        (xal-scope-clauses (cdr clauses) kind vars vmap
+          (xal-scope-push (cdr clause) vars work))))))
+
+;; Queues `cond` clauses for scope checking and rejects unbound `else` (Alien `cond` uses `t` as default).
+(def xal-scope-cond-clauses (clauses vars work)
+  (if (null clauses)
+    (cons t work)
+    (let* ((clause (car clauses))
+           (test (car clause)))
+      (cond
+        ((eq test t) (cons t (xal-scope-push (cdr clause) vars work)))
+        ((and (eq test 'else) (not (member 'else vars)))
+         (cons nil "Lean verify error: cond requires a binding for else. Use t for the default clause"))
+        (t (xal-scope-cond-clauses (cdr clauses) vars (xal-scope-push clause vars work)))))))
+
+;; Rejects indirect calls where a lexically bound variable appears in call-head position (unsupported in first-order model).
+(def xal-check-call-scope-loop (work vmap)
+  (if (null work)
+    (cons t nil)
+    (let* ((expr (car (car work)))
+           (vars (cdr (car work)))
+           (rest (cdr work)))
+      (cond
+        ((vecp expr)
+         (xal-check-call-scope-loop rest vmap))
+        ((not (pairp expr))
+         (xal-check-call-scope-loop rest vmap))
+        (t
+         (let ((op (car expr)) (args (cdr expr)))
+           (cond
+             ((eq op 'quote) (xal-check-call-scope-loop rest vmap))
+             ((or (eq op 'let) (eq op 'par-let) (eq op 'let*))
+              (let* ((binds (car args))
+                     (rhs (xal-scope-let binds vars (eq op 'let*) rest))
+                     (next (xal-scope-push (cdr args) (xal-bind-names binds vars) rhs)))
+                (xal-check-call-scope-loop next vmap)))
+             ((or (eq op 'bind) (eq op 'mv-let))
+              (xal-check-call-scope-loop
+                (xal-scope-push (cddr args) (xal-append-fast (xal-mv-binder-syms (car args) nil) vars)
+                  (cons (cons (cadr args) vars) rest)) vmap))
+             ((eq op 'lambda)
+              (let ((li (xal-parse-lambda-form expr)))
+                (if (null li)
+                  (xal-check-call-scope-loop rest vmap)
+                  (xal-check-call-scope-loop
+                    (xal-scope-push (at li 4) (xal-append-fast (at li 0) vars) rest) vmap))))
+             ((and (pairp op) (eq (car op) 'lambda))
+              (xal-check-call-scope-loop
+                (cons (cons op vars) (xal-scope-push args vars rest)) vmap))
+             ((eq op 'cond)
+              (let ((res (xal-scope-cond-clauses args vars rest)))
+                (if (car res) (xal-check-call-scope-loop (cdr res) vmap) res)))
+             ((or (eq op 'case) (eq op 'match))
+              (xal-check-call-scope-loop
+                (xal-scope-clauses (cdr args) op vars vmap
+                  (cons (cons (car args) vars) rest)) vmap))
+             ((and (member op vars) (not (xal-pure-special-p op)))
+              (cons nil (cat "Lean verify error: indirect call to local binding " (str op))))
+             (t (xal-check-call-scope-loop (xal-scope-push args vars rest) vmap)))))))))
+
+;; Runs first-order call-head scope auditing across every pure function's body and contracts.
+(def xal-check-defun-scopes (defuns vmap)
+  (if (null defuns)
+    (cons t nil)
+    (let* ((d (car defuns))
+           (params (at d 1))
+           (work (xal-scope-push (at d 2) params
+                   (xal-scope-push (at d 6) params
+                     (xal-scope-push (at d 7) (cons 'result params)
+                       (xal-scope-push (at d 8) params nil))))))
+      (xal-let-ok ((res (xal-check-call-scope-loop work vmap)))
+        (xal-check-defun-scopes (cdr defuns) vmap)))))
+
+;; Validates law variable lists and runs first-order call-head scope auditing across both sides of every law.
+(def xal-check-law-scopes (laws vmap)
+  (if (null laws)
+    (cons t nil)
+    (let* ((f (car laws)) (vars (nth 2 f)))
+      (xal-let-ok ((res (if (and (xal-proper-list-p vars) (not (member t vars)))
+                          (xal-check-call-scope-loop (xal-scope-push (list (nth 3 f) (nth 4 f)) vars nil) vmap)
+                          (cons nil "Lean verify error: invalid law variables"))))
+        (xal-check-law-scopes (cdr laws) vmap)))))
+
+;; Master hygiene audit checking prelude/type/defun/sibling/law name collisions and lexical call-head shadowing.
+(def xal-check-lean-collisions (tdecls defuns laws tenv)
+  (let* ((init-top (put (put (map) "AVal" "prelude type AVal") "aTrue" "prelude abbrev aTrue"))
+         (tr (xal-check-tdecls-collisions tdecls (map) (map) init-top)))
+    (if (null (at tr 0))
+      (cons nil (at tr 1))
+      (let ((dr (xal-check-defuns-collisions defuns (at tr 1) (map))))
+        (if (null (at dr 0))
+          (cons nil (at dr 1))
+          (let* ((lr (xal-check-laws-collisions laws (at dr 1) (at dr 2)))
+                 (vmap (xal-tenv-vmap tenv)))
+            (xal-let-ok ((dr-scope (if (null (car lr)) lr (xal-check-defun-scopes defuns vmap))))
+              (xal-check-law-scopes laws vmap))))))))
+
+;; Checks whether an `eq` operand is a runtime immediate literal (nil, t, symbol, or 61-bit fixnum) with portable pointer identity.
+(def xal-safe-eq-imm-p (e)
+  (or (null e)
+    (eq e t)
+    (xal-safe-const-for-cmp e t)
+    (and (pairp e)
+      (xaln-tag-p e 'quote)
+      (pairp (cdr e))
+      (null (cddr e))
+      (let ((q (cadr e)))
+        (or (null q) (symbolp q) (xal-safe-const-for-cmp q t))))))
+
+;; Static literal division/mod by zero & non-immediate eq check across all expressions and contracts
+(def xal-check-div0-loop (stk)
+  (if (null stk)
+    (cons t nil)
+    (let ((expr (car stk))
+          (rem (cdr stk)))
+      (cond
+        ((vecp expr)
+         (xal-check-div0-loop rem))
+        ((not (pairp expr))
+         (xal-check-div0-loop rem))
+        (t
+         (let ((hd (car expr)))
+           (cond
+             ((not (symbolp hd))
+              (let ((stk1 (if (xal-proper-list-p expr) (xal-rev-append expr rem) rem)))
+                (xal-check-div0-loop stk1)))
+             ((or (eq hd 'quote) (eq hd '__xa_vec_lit))
+              (xal-check-div0-loop rem))
+             ((and (or (eq hd 'let) (eq hd 'par-let) (eq hd 'let*)) (pairp (cdr expr)))
+              (let* ((binds (cadr expr))
+                     (body (cddr expr))
+                     (stk1 (if (xal-proper-list-p body) (xal-rev-append body rem) rem))
+                     (stk2 (if (xal-proper-list-p binds) (xal-push-bind-vals binds stk1) stk1)))
+                (xal-check-div0-loop stk2)))
+             ((and (or (eq hd 'mv-let) (eq hd 'bind)) (pairp (cdr expr)) (pairp (cddr expr)))
+              (let ((stk1 (if (xal-proper-list-p (cddr expr)) (xal-rev-append (cddr expr) rem) rem)))
+                (xal-check-div0-loop stk1)))
+             ((and (eq hd 'lambda) (pairp (cdr expr)) (pairp (cddr expr)))
+              (let* ((rest (cddr expr))
+                     (body (if (and (pairp rest) (xal-arrow-sym-p (car rest)) (pairp (cdr rest)) (pairp (cddr rest)))
+                             (cddr rest)
+                             rest))
+                     (stk1 (if (xal-proper-list-p body) (xal-rev-append body rem) rem)))
+                (xal-check-div0-loop stk1)))
+             ((eq hd 'cond)
+              (xal-check-div0-loop (xal-push-cond-clauses (cdr expr) rem)))
+             ((and (eq hd 'case) (pairp (cdr expr)))
+              (let* ((scrut (cadr expr))
+                     (stk1 (xal-push-case-clauses (cddr expr) rem)))
+                (xal-check-div0-loop (cons scrut stk1))))
+             ((and (eq hd 'match) (pairp (cdr expr)))
+              (let* ((scrut (cadr expr))
+                     (mr (xal-push-match-clauses (cddr expr) rem))
+                     (stk1 (if (car mr) (cdr mr) (xal-push-case-clauses (cddr expr) rem))))
+                (xal-check-div0-loop (cons scrut stk1))))
+             ((and (xal-div-op-p hd) (fx= (xal-proper-list-len expr) 3)
+                   (xal-zero-lit-p (nth 2 expr) (xal-fx-div-op-p hd)))
+              (cons nil "Lean verify error: division/mod by zero"))
+             ((and (eq hd 'eq) (fx= (xal-proper-list-len expr) 3)
+                   (not (or (xal-safe-eq-imm-p (nth 1 expr)) (xal-safe-eq-imm-p (nth 2 expr)))))
+              (cons nil "Lean verify error: eq requires at least one immediate literal (sym/nil/t/fixnum); use = or equal"))
+             (t
+              (let ((stk1 (if (xal-proper-list-p (cdr expr))
+                            (xal-rev-append (cdr expr) rem)
+                            rem)))
+                (xal-check-div0-loop stk1))))))))))
+
+;; Top-level entry running literal div-by-zero and immediate-`eq` checks across all pure forms and contracts.
+(def xal-check-div0-forms (forms tmap)
+  (xal-check-div0-loop (xal-collect-match-stk-loop forms tmap nil)))
+
+;; Soundness audit for i64-vec-make / i64-vec-ref / i64-vec-set across BOTH typed & untyped defs
+;; Seeds `vt` with known parameter types, 61-bit fixnum facts, and length-indexed vector lengths for the standalone typed-vector safety audit.
+(def xal-bind-i64-params-only ((params xal-SymList) (ptypes (list any)) (vt (map any any)) smap dmap (allow-big bool)) -> (map any any)
+  (if (null params)
+    vt
+    (let* ((p (car params))
+           (pt (list-head-or ptypes nil))
+           (k (if (null pt) nil (xal-type-kind pt smap dmap)))
+           (vt0 (if (null k) vt (put vt p k)))
+           (vt1 (cond
+                  ((and (eq k 'int) (xal-int-exact-type-p pt)) (xal-vt-mark-exact-int vt0 p))
+                  ((and (eq k 'int) (null allow-big)) (xal-vt-mark-fix vt0 p))
+                  (t vt0)))
+           (vlen (if (null pt) nil (xal-packed-vec-type-len pt)))
+           (vt2 (if (null vlen) vt1 (xal-vt-mark-vlen-exact vt1 p vlen))))
+      (xal-bind-i64-params-only (cdr params) (if (pairp ptypes) (cdr ptypes) nil) vt2 smap dmap allow-big))))
+
+;; Seeds length-indexed packed-vector facts for typed `lambda` parameters during the typed-vector safety audit.
+(def- xal-bind-lambda-vlen-params (raw vt)
+  (if (null raw)
+    vt
+    (let ((p (car raw)))
+      (if (and (pairp p) (xal-proper-list-p p) (fx= (xal-proper-list-len p) 2) (symbolp (car p)))
+        (let ((vl (xal-packed-vec-type-len (cadr p))))
+          (xal-bind-lambda-vlen-params (cdr raw)
+            (if (null vl) vt (xal-vt-mark-vlen-exact vt (car p) vl))))
+        (xal-bind-lambda-vlen-params (cdr raw) vt)))))
+
+;; Collects all bound variable symbols from a list of `match` sub-patterns so stale `vt` facts can be cleared.
+(def xal-collect-pat-vars-list (pats vmap acc)
+  (if (null pats)
+    acc
+    (xal-collect-pat-vars-list (cdr pats) vmap (xal-collect-pat-vars (car pats) vmap acc))))
+
+;; Collects variable symbols introduced by a `match` pattern (skipping wildcards, quotes, and nullary constructors).
+(def xal-collect-pat-vars (pat vmap acc)
+  (cond
+    ((or (null pat) (eq pat t) (numberp pat) (stringp pat)) acc)
+    ((symbolp pat)
+     (if (or (eq pat '_)
+             (and (not (null vmap)) (has vmap pat) (null (at (get vmap pat) 2))))
+       acc
+       (cons pat acc)))
+    ((and (pairp pat) (xal-proper-list-p pat) (symbolp (car pat)))
+     (if (or (xaln-tag-p pat 'quote) (eq (car pat) '__xa_vec_lit))
+       acc
+       (xal-collect-pat-vars-list (cdr pat) vmap acc)))
+    (t acc)))
+
+;; Extracts bare or type-annotated binder symbols from `mv-let`/`bind`/`lambda` parameter lists.
+(def xal-extract-bind-syms (raw acc)
+  (if (null raw)
+    acc
+    (let ((p (car raw)))
+      (cond
+        ((symbolp p) (xal-extract-bind-syms (cdr raw) (cons p acc)))
+        ((and (pairp p) (symbolp (car p))) (xal-extract-bind-syms (cdr raw) (cons (car p) acc)))
+        (t (xal-extract-bind-syms (cdr raw) acc))))))
+
+;; Runs the typed-vector bounds and domain safety audit over a list of expressions.
+(def xal-check-i64vec-list (exprs vt fn-name vmap)
+  (if (null exprs)
+    (cons t nil)
+    (xal-let-ok ((r (xal-check-i64vec-expr (car exprs) vt fn-name vmap)))
+      (xal-check-i64vec-list (cdr exprs) vt fn-name vmap))))
+
+;; Infers lightweight `'int`/`'float` result kinds for untyped `let` bindings during the typed-vector safety audit.
+(def xal-audit-infer-val-kind (rhs vt)
+  (cond
+    ((symbolp rhs) (get vt rhs))
+    ((and (pairp rhs) (xal-proper-list-p rhs) (symbolp (car rhs)))
+     (let ((hd (car rhs)))
+       (cond
+         ((or (eq hd 'f32-vec-ref) (eq hd 'f32-vec-dot) (eq hd 'f32-vec-sum))
+          'float)
+         ((or (eq hd 'i32-vec-ref) (eq hd 'i32-vec-dot) (eq hd 'i32-vec-sum)
+              (eq hd 'u8-vec-ref) (eq hd 'u8-vec-find) (eq hd 'u8-vec-sum)
+              (eq hd 'i64-vec-ref) (eq hd 'i64-vec-sum)
+              (eq hd 'i32-vec-len) (eq hd 'u8-vec-len) (eq hd 'f32-vec-len) (eq hd 'i64-vec-len)
+              (eq hd '+) (eq hd '-) (eq hd '*) (eq hd '/) (eq hd 'mod))
+          'int)
+         (t nil))))
+    (t nil)))
+
+;; Audits `let`/`let*` initializers for safe typed-vector ops while propagating fix61, length, and interval facts.
+(def xal-check-i64vec-let-binds-in (binds vt vt-cur seq-p bound-set fn-name vmap)
+  (if (null binds)
+    (cons t vt-cur)
+    (let ((b (car binds)))
+      (if (and (pairp b) (fx= (xal-proper-list-len b) 2))
+        (let* ((ev-vt (if seq-p vt-cur vt))
+               (vs
+                 (cond
+                   ((symbolp (car b)) (car b))
+                   ((and (pairp (car b)) (symbolp (car (car b))))
+                    (car (car b)))
+                   (t nil)))
+               (rhs (cadr b)))
+          (xal-let-ok ((r (xal-check-i64vec-expr rhs ev-vt fn-name vmap)))
+            (let* ((vt1 (if (null vs) vt-cur (xal-vt-clear-nz vt-cur vs)))
+                   (rk (if (null vs) nil (xal-audit-infer-val-kind rhs ev-vt)))
+                   (vt1b (if (null rk) vt1 (put vt1 vs rk)))
+                   (vt2 (if (and (not (null vs)) (xal-fix61-expr-p rhs ev-vt))
+                          (xal-vt-mark-fix vt1b vs)
+                          vt1b))
+                   (vt3 (if (null vs) vt2 (xal-vt-bind-i64vec-info-in vt2 vs rhs ev-vt bound-set))))
+              (xal-check-i64vec-let-binds-in (cdr binds) vt vt3 seq-p bound-set fn-name vmap))))
+        (xal-check-i64vec-let-binds-in (cdr binds) vt vt-cur seq-p bound-set fn-name vmap)))))
+
+;; Wrapper around `xal-check-i64vec-let-binds-in` computing the parallel bound-variable set for non-sequential `let`.
+(def xal-check-i64vec-let-binds (binds vt vt-cur seq-p fn-name vmap)
+  (let ((bound-set (if seq-p nil (xal-collect-let-bound-set binds (map)))))
+    (xal-check-i64vec-let-binds-in binds vt vt-cur seq-p bound-set fn-name vmap)))
+
+;; Audits `cond` clauses for typed-vector safety, refining `vt` with each branch predicate and its negation.
+(def xal-check-i64vec-cond (clauses vt fn-name vmap)
+  (if (null clauses)
+    (cons t nil)
+    (let ((cl (car clauses)))
+      (if (not (and (pairp cl) (xal-proper-list-p cl)))
+        (xal-check-i64vec-cond (cdr clauses) vt fn-name vmap)
+        (let* ((test (car cl))
+               (body (cdr cl))
+               (is-else (eq test t)))
+          (xal-let-ok ((rt (if is-else (cons t nil) (xal-check-i64vec-expr test vt fn-name vmap))))
+            (let* ((vt-then (if is-else vt (xal-vt-add-nz-from-pred test vt)))
+                   (rb (xal-check-i64vec-list body vt-then fn-name vmap)))
+              (cond
+                ((null (car rb)) rb)
+                (is-else (cons t nil))
+                (t
+                 (xal-check-i64vec-cond (cdr clauses) (xal-vt-add-nz-from-pred (list 'not test) vt) fn-name vmap))))))))))
+
+;; Audits `case` and `match` arm guards and bodies for typed-vector safety while clearing shadowed pattern vars.
+(def xal-check-i64vec-match-clauses (clauses vt is-match fn-name vmap)
+  (if (null clauses)
+    (cons t nil)
+    (let ((cl (car clauses)))
+      (cond
+        ((not (and (pairp cl) (xal-proper-list-p cl)))
+         (xal-check-i64vec-match-clauses (cdr clauses) vt is-match fn-name vmap))
+        (is-match
+         (let ((sr (xal-split-match-clause cl)))
+           (if (null (at sr 0))
+             (xal-check-i64vec-match-clauses (cdr clauses) vt is-match fn-name vmap)
+             (let* ((pat (at sr 1))
+                    (hasg (at sr 2))
+                    (guard (at sr 3))
+                    (body (at sr 4))
+                    (vt-arm (xal-vt-clear-syms vt (xal-collect-pat-vars pat vmap nil))))
+               (xal-let-ok ((rg (if hasg (xal-check-i64vec-expr guard vt-arm fn-name vmap) (cons t nil))))
+                 (let ((vt-body (if hasg (xal-vt-add-nz-from-pred guard vt-arm) vt-arm)))
+                   (xal-let-ok ((rb (xal-check-i64vec-list body vt-body fn-name vmap)))
+                     (xal-check-i64vec-match-clauses (cdr clauses) vt is-match fn-name vmap))))))))
+        (t
+         (xal-let-ok ((rb (xal-check-i64vec-list (cdr cl) vt fn-name vmap)))
+           (xal-check-i64vec-match-clauses (cdr clauses) vt is-match fn-name vmap)))))))

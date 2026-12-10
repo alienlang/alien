@@ -1,0 +1,6 @@
+;; regress: modes=o1,o2,gc64k,eval,a64
+;; Opus-2 R55: the refinement free-variable check skipped every `case` sub-expression, so the free `y` in this arm
+;; was accepted and, expanded at `f`, read f's OWN parameter `y`: `(f 5 5)` satisfied "EqY" by construction.
+(type EqY (i64 p (case p ((0) t) (t (= p y)))))
+(def f ((x EqY) (y i64)) -> i64 x)
+(def main () -> i64 (f 5 5))

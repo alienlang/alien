@@ -1,0 +1,17 @@
+;; regress: modes=o1,o2,gc64k,eval
+;; A declared parameter type is trusted only while the body never rebinds the parameter.
+(data Color Red Blue)
+(data (Box a) (Boxed (val a)))
+
+;; Returns its argument with an unknown static type.
+(def id (v) v)
+
+;; Rebinds `x` before matching, so the (Box Color) annotation no longer describes the scrutinee.
+(def boom ((x (Box Color))) -> i64
+  (let ((x (id (Boxed 42))))
+    (match x
+      ((Boxed Red) 1)
+      ((Boxed Blue) 2))))
+
+;; Calls the function with a well-typed argument.
+(def main () (boom (Boxed (Red))))

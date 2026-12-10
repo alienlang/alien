@@ -1,0 +1,648 @@
+;;; Opt-in inverted path/value index over AJNB v1. Hashes select candidates only.
+(module db.jsonb_gin
+  (export JsonbGinIdx jsonb-gin-build jsonb-gin-contains jsonb-gin-has-key jsonb-gin-doc-count
+          jsonb-gin-put jsonb-gin-del
+          JsonbMultiExprIdx jsonb-gin-add-composite-path jsonb-multi-expr-idx-build
+          jsonb-multi-expr-idx-put jsonb-multi-expr-idx-del jsonb-multi-expr-idx-key
+          jsonb-multi-expr-idx-lookup-key jsonb-multi-expr-idx-lookup)
+  (import db.jsonb :as jb)
+
+  ;; Skip the fixed AJNB header when walking the binary document.
+  (def- AJNB-ROOT () -> i64 8)
+
+  ;; Reserve enough initial posting slots without underallocating small builds.
+  (def- imax ((a i64) (b i64)) -> i64 (if (fx> a b) a b))
+
+  ;; Mix a byte into a 56-bit FNV-1a path/value hash.
+  (def- hash-mix-byte ((h i64) (b i64)) -> i64
+    (fxand (fx* (fxxor h b) 1099511628211) 72057594037927935))
+
+  ;; Mix string slice s[i..end) into a 56-bit FNV-1a hash.
+  (def- hash-mix-slice ((s str) (i i64) (end i64) (h i64)) -> i64
+    (if (fx>= i end)
+      h
+      (hash-mix-slice s (fx+ i 1) end (hash-mix-byte h (byte s i)))))
+
+  ;; Finalize a non-zero 56-bit hash key (0 is reserved for empty hash-table slots).
+  (def- hash-nz ((h i64)) -> i64
+    (if (fx= h 0) 1 h))
+
+  ;; Hash a fixnum-range integer leaf value under path hash ph.
+  (def- hash-i64-leaf ((ph i64) (v i64)) -> i64
+    (let ((h1 (hash-mix-byte ph 3)))
+      (hash-nz (fxand (fx* (fxxor h1 v) 1099511628211) 72057594037927935))))
+
+  ;; Compute canonical leaf hash for scalar node at offset off under path hash ph. An integer hashes by value
+  ;; (one round when it is a fixnum, its 8-byte two's complement payload when it is a BigInt), and integral
+  ;; floats (-0.0 included) hash as that same integer, so the GIN agrees with node-contains? (1 == 1.0,
+  ;; 2^62 == 2^62.0) over the whole i64 range; each value has one canonical fixnum-or-BigInt form.
+  (def- scalar-leaf-hash ((s str) (off i64) (ph i64)) -> i64
+    (let ((tag (byte s off)))
+      (cond
+        ((fx= tag 0) (hash-nz (hash-mix-byte ph 0)))
+        ((fx= tag 1) (hash-nz (hash-mix-byte ph 1)))
+        ((fx= tag 2) (hash-nz (hash-mix-byte ph 2)))
+        ((fx= tag 3)
+         (let ((v (bytes-i64-at s (fx+ off 1))))
+           (if (fixnump v)
+             (hash-i64-leaf ph v)
+             (hash-nz (hash-mix-slice s (fx+ off 1) (fx+ off 9) (hash-mix-byte ph 3))))))
+        ((fx= tag 4)
+         (let ((fv (bytes-f64-at s (fx+ off 1))))
+           (cond
+             ((not (jb/f64-i64-integral? fv))
+              (hash-nz (hash-mix-slice s (fx+ off 1) (fx+ off 9) (hash-mix-byte ph 4))))
+             ((fixnump (f64->int fv)) (hash-i64-leaf ph (f64->int fv)))
+             (t (hash-nz (hash-mix-slice (jb/int-f64-bytes fv) 0 8 (hash-mix-byte ph 3)))))))
+        ((fx= tag 5)
+         (let* ((n (bytes-u32-at s (fx+ off 1)))
+                (h1 (hash-mix-byte ph 5)))
+           (hash-nz (hash-mix-slice s (fx+ off 5) (fx+ (fx+ off 5) n) h1))))
+        (t 0))))
+
+  ;; Index every container type, but require type postings only for leafless query branches.
+  (def- extract-hashes ((s str) (off i64) (ph i64) (top? bool) (query? bool) (acc (list i64))) -> (list i64)
+    (let ((tag (byte s off)))
+      (if (fx< tag 6) (cons (scalar-leaf-hash s off ph) acc)
+        (let* ((n (bytes-u32-at s (fx+ off 5)))
+               (out (if (or (not query?) (fx= n 0)) (cons (hash-nz (hash-mix-byte ph (fx+ tag 247))) acc) acc)))
+          (if (fx= tag 7) (extract-obj-hashes s off ph top? query? 0 n out)
+            (extract-arr-hashes s off ph (hash-mix-byte ph 91) top? query? 0 n out))))))
+
+  ;; Hash object field bytes at the current path, separating key-existence entries from leaf values.
+  (def- extract-obj-hashes ((s str) (off i64) (ph i64) (top? bool) (query? bool)
+                            (i i64) (cnt i64) (acc (list i64))) -> (list i64)
+    (if (fx>= i cnt) acc
+      (let* ((eptr (fx+ (fx+ off 9) (fxshl i 3)))
+             (koff (fx+ off (bytes-u32-at s eptr)))
+             (voff (fx+ off (bytes-u32-at s (fx+ eptr 4))))
+             (klen (bytes-u32-at s koff))
+             (kph (hash-mix-slice s (fx+ koff 4) (fx+ (fx+ koff 4) klen) (hash-mix-byte ph 46)))
+             (out (if (and top? (not query?)) (cons (hash-nz (hash-mix-byte kph 255)) acc) acc)))
+        (extract-obj-hashes s off ph top? query? (fx+ i 1) cnt (extract-hashes s voff kph nil query? out)))))
+
+  ;; Use wildcard array steps since containment is independent of element position and multiplicity.
+  (def- extract-arr-hashes ((s str) (off i64) (ph i64) (aph i64) (top? bool) (query? bool)
+                            (i i64) (cnt i64) (acc (list i64))) -> (list i64)
+    (if (fx>= i cnt) acc
+      (let* ((eoff (fx+ off (bytes-u32-at s (fx+ (fx+ off 9) (fxshl i 2)))))
+             (out (if (and top? (not query?) (fx= (byte s eoff) 5))
+                    (let* ((slen (bytes-u32-at s (fx+ eoff 1)))
+                           (kph (hash-mix-slice s (fx+ eoff 5) (fx+ (fx+ eoff 5) slen)
+                                  (hash-mix-byte ph 46))))
+                      (cons (hash-nz (hash-mix-byte kph 255)) acc))
+                    acc)))
+        (extract-arr-hashes s off ph aph top? query? (fx+ i 1) cnt (extract-hashes s eoff aph nil query? out)))))
+
+  ;; GIN-style inverted path index over a vector of jb/Jsonb documents.
+  (struct JsonbGinIdx
+    (n-docs i64)
+    (docs (vec jb/Jsonb))
+    (ht-hash i64-vec)
+    (ht-kid i32-vec)
+    (ht-mask i64)
+    (post-off i32-vec)
+    (postings i32-vec)
+    (edits (map i64 (? jb/Jsonb)))
+    (overrides (map i64 i32-vec)))
+
+  ;; Number of indexed JSONB documents.
+  (def jsonb-gin-doc-count ((gin JsonbGinIdx)) -> i64
+    (jsonbginidx-n-docs gin))
+
+  ;; Copy first n lanes of src i32-vec into dst !i32-vec.
+  (def- gi32-copy ((src i32-vec) (i i64) (n i64) (dst !i32-vec)) -> !i32-vec
+    (if (fx>= i n) dst (gi32-copy src (fx+ i 1) n (i32-vec-set dst i (i32-vec-ref src i)))))
+
+  ;; Grow an i32-vec from n lanes to new-cap filled with fill, returning an affine !i32-vec.
+  (def- gi32-grow ((v i32-vec) (n i64) (new-cap i64) (fill i64)) -> !i32-vec
+    (gi32-copy v 0 n (i32-vec-make new-cap fill)))
+
+  ;; Copy first n lanes of src i64-vec into dst !i64-vec.
+  (def- gi64-copy ((src i64-vec) (i i64) (n i64) (dst !i64-vec)) -> !i64-vec
+    (if (fx>= i n) dst (gi64-copy src (fx+ i 1) n (i64-vec-set dst i (i64-vec-ref src i)))))
+
+  ;; Rehash GIN hash table entry into a 2x larger table.
+  (def- gin-rehash-ins ((oh i64-vec) (ok i32-vec) (i i64) (ocap i64)
+                        (nh !i64-vec) (nk !i32-vec) (nmask i64) (h i64) (kid i64) (slot i64))
+      -> (pair i64-vec i32-vec)
+    (if (fx= (i64-vec-ref nh slot) 0)
+      (gin-rehash-loop oh ok (fx+ i 1) ocap (i64-vec-set nh slot h) (i32-vec-set nk slot kid) nmask)
+      (gin-rehash-ins oh ok i ocap nh nk nmask h kid (fxand (fx+ slot 1) nmask))))
+
+  ;; Rehash all entries from old GIN hash table into a fresh 2x larger table.
+  (def- gin-rehash-loop ((oh i64-vec) (ok i32-vec) (i i64) (ocap i64)
+                         (nh !i64-vec) (nk !i32-vec) (nmask i64)) -> (pair i64-vec i32-vec)
+    (if (fx>= i ocap)
+      (cons nh nk)
+      (let ((h (i64-vec-ref oh i)))
+        (if (fx= h 0)
+          (gin-rehash-loop oh ok (fx+ i 1) ocap nh nk nmask)
+          (gin-rehash-ins oh ok i ocap nh nk nmask h (i32-vec-ref ok i) (fxand h nmask))))))
+
+  ;; Probe open-addressing GIN hash table for hash h; returns kid (>=0) or -(slot+1).
+  (def- gin-probe ((ht-h i64-vec) (ht-k i32-vec) (mask i64) (h i64) (slot i64)) -> i64
+    (let ((sh (i64-vec-ref ht-h slot)))
+      (cond
+        ((fx= sh 0) (fx- -1 slot))
+        ((fx= sh h) (i32-vec-ref ht-k slot))
+        (t (gin-probe ht-h ht-k mask h (fxand (fx+ slot 1) mask))))))
+
+  ;; Prefix-sum df[0..nk) into post-off[0..nk].
+  (def- gin-prefix-sum ((df i32-vec) (i i64) (nk i64) (acc i64) (poff !i32-vec)) -> i32-vec
+    (if (fx>= i nk)
+      (i32-vec-set poff nk acc)
+      (gin-prefix-sum df (fx+ i 1) nk (fx+ acc (i32-vec-ref df i)) (i32-vec-set poff i acc))))
+
+  ;; Counting-sort scatter raw GIN postings into sorted per-key doc_id slices.
+  (def- gin-scatter ((rkid i32-vec) (rdoc i32-vec) (i i64) (n i64) (cur !i32-vec) (out !i32-vec)) -> i32-vec
+    (if (fx>= i n)
+      out
+      (let* ((kid (i32-vec-ref rkid i))
+             (c (i32-vec-ref cur kid)))
+        (gin-scatter rkid rdoc (fx+ i 1) n
+          (i32-vec-set cur kid (fx+ c 1))
+          (i32-vec-set out c (i32-vec-ref rdoc i))))))
+
+  ;; Finalize JsonbGinIdx once all documents have been scanned into affine build buffers.
+  (def- gin-finalize ((docs (vec jb/Jsonb)) (n i64) (nk i64) (df i32-vec)
+                      (ht-h i64-vec) (ht-k i32-vec) (ht-mask i64)
+                      (rkid i32-vec) (rdoc i32-vec) (rl i64)) -> JsonbGinIdx
+    (let* ((poff (gin-prefix-sum df 0 nk 0 (i32-vec-make (fx+ nk 1) 0)))
+           ((cur !i32-vec) (gi32-copy poff 0 nk (i32-vec-make nk 0)))
+           (posts (gin-scatter rkid rdoc 0 rl cur (i32-vec-make rl 0))))
+      (make-jsonbginidx n docs ht-h ht-k ht-mask poff posts (map) (map))))
+
+  ;; Probe affine GIN hash table for h and record (kid, d) in place, growing buffers when full.
+  (def- gin-add-one ((docs (vec jb/Jsonb)) (d i64) (n i64) (hs (list i64)) (h i64) (slot i64)
+                     (nk i64) (kcap i64) (df !i32-vec) (ht-h !i64-vec) (ht-k !i32-vec) (ht-mask i64)
+                     (sgen !i32-vec) (rkid !i32-vec) (rdoc !i32-vec) (rl i64) (rcap i64)) -> JsonbGinIdx
+    (let ((sh (i64-vec-ref ht-h slot)))
+      (cond
+        ((fx= sh h)
+         (let ((kid (i32-vec-ref ht-k slot)))
+           (cond
+             ((fx= (i32-vec-ref sgen kid) d)
+              (gin-add-list docs d n hs nk kcap df ht-h ht-k ht-mask sgen rkid rdoc rl rcap))
+             ((fx>= (fx+ rl 1) rcap)
+              (let ((nrc (fx* rcap 2)))
+                (gin-add-one docs d n hs h slot nk kcap df ht-h ht-k ht-mask sgen
+                  (gi32-grow rkid rl nrc 0) (gi32-grow rdoc rl nrc 0) rl nrc)))
+             (t
+              (gin-add-list docs d n hs nk kcap
+                (i32-vec-set df kid (fx+ (i32-vec-ref df kid) 1))
+                ht-h ht-k ht-mask (i32-vec-set sgen kid d)
+                (i32-vec-set rkid rl kid) (i32-vec-set rdoc rl d) (fx+ rl 1) rcap)))))
+        ((fx= sh 0)
+         (cond
+           ((fx>= (fx+ nk 1) kcap)
+            (let ((nc (fx* kcap 2)))
+              (gin-add-one docs d n hs h slot nk nc (gi32-grow df nk nc 0)
+                ht-h ht-k ht-mask (gi32-grow sgen nk nc -1) rkid rdoc rl rcap)))
+           ((fx>= (fx* (fx+ nk 1) 2) (fx+ ht-mask 1))
+            (let* ((ocap (fx+ ht-mask 1))
+                   (nc (fx* ocap 2))
+                   (nm (fx- nc 1))
+                   (pr (gin-rehash-loop ht-h ht-k 0 ocap (i64-vec-make nc 0) (i32-vec-make nc 0) nm))
+                   ((nh !i64-vec) (gi64-copy (car pr) 0 nc (i64-vec-make nc 0)))
+                   ((nk-v !i32-vec) (gi32-copy (cdr pr) 0 nc (i32-vec-make nc 0))))
+              (gin-add-one docs d n hs h (fxand h nm) nk kcap df nh nk-v nm sgen rkid rdoc rl rcap)))
+           ((fx>= (fx+ rl 1) rcap)
+            (let ((nrc (fx* rcap 2)))
+              (gin-add-one docs d n hs h slot nk kcap df ht-h ht-k ht-mask sgen
+                (gi32-grow rkid rl nrc 0) (gi32-grow rdoc rl nrc 0) rl nrc)))
+           (t
+            (gin-add-list docs d n hs (fx+ nk 1) kcap
+              (i32-vec-set df nk 1) (i64-vec-set ht-h slot h) (i32-vec-set ht-k slot nk) ht-mask
+              (i32-vec-set sgen nk d) (i32-vec-set rkid rl nk) (i32-vec-set rdoc rl d) (fx+ rl 1) rcap))))
+        (t
+         (gin-add-one docs d n hs h (fxand (fx+ slot 1) ht-mask)
+           nk kcap df ht-h ht-k ht-mask sgen rkid rdoc rl rcap)))))
+
+  ;; Consume extracted hash list hs for doc d, then advance to doc d+1.
+  (def- gin-add-list ((docs (vec jb/Jsonb)) (d i64) (n i64) (hs (list i64))
+                      (nk i64) (kcap i64) (df !i32-vec) (ht-h !i64-vec) (ht-k !i32-vec) (ht-mask i64)
+                      (sgen !i32-vec) (rkid !i32-vec) (rdoc !i32-vec) (rl i64) (rcap i64)) -> JsonbGinIdx
+    (if (null hs)
+      (gin-build-next docs (fx+ d 1) n nk kcap df ht-h ht-k ht-mask sgen rkid rdoc rl rcap)
+      (let ((h (car hs)))
+        (gin-add-one docs d n (cdr hs) h (fxand h ht-mask)
+          nk kcap df ht-h ht-k ht-mask sgen rkid rdoc rl rcap))))
+
+  ;; Advance across documents d..n-1 and finalize JsonbGinIdx at d == n.
+  (def- gin-build-next ((docs (vec jb/Jsonb)) (d i64) (n i64)
+                        (nk i64) (kcap i64) (df !i32-vec) (ht-h !i64-vec) (ht-k !i32-vec) (ht-mask i64)
+                        (sgen !i32-vec) (rkid !i32-vec) (rdoc !i32-vec) (rl i64) (rcap i64)) -> JsonbGinIdx
+    (if (fx>= d n)
+      (gin-finalize docs n nk df ht-h ht-k ht-mask rkid rdoc rl)
+      (let ((hs (extract-hashes (jb/jsonb-raw (vec-ref docs d)) (AJNB-ROOT) 2166136261 t nil nil)))
+        (gin-add-list docs d n hs nk kcap df ht-h ht-k ht-mask sgen rkid rdoc rl rcap))))
+
+  ;; Build a GIN-style path index over a vector of jb/Jsonb documents (doc_id = 0..n-1).
+  (def jsonb-gin-build ((docs (vec jb/Jsonb))) -> JsonbGinIdx
+    (let ((n (len docs)))
+      (if (fx= n 0)
+        (make-jsonbginidx 0 docs (i64-vec-make 16 0) (i32-vec-make 16 0) 15
+          (i32-vec-make 1 0) (i32-vec-make 0 0) (map) (map))
+        (let* ((init-kcap 4096)
+               (init-ht 8192)
+               (init-raw (imax 1024 (fx* n 16))))
+          (gin-build-next docs 0 n 0 init-kcap (i32-vec-make init-kcap 0)
+            (i64-vec-make init-ht 0) (i32-vec-make init-ht 0) (fx- init-ht 1)
+            (i32-vec-make init-kcap -1)
+            (i32-vec-make init-raw 0) (i32-vec-make init-raw 0) 0 init-raw)))))
+
+  ;; Binary search in sorted i32-vec posts[lo..hi) for first index >= target.
+  (def- gin-bsearch ((posts i32-vec) (lo i64) (hi i64) (target i64)) -> i64
+    (if (fx>= lo hi)
+      lo
+      (let* ((mid (fxshr (fx+ lo hi) 1))
+             (md (i32-vec-ref posts mid)))
+        (if (fx< md target)
+          (gin-bsearch posts (fx+ mid 1) hi target)
+          (gin-bsearch posts lo mid target)))))
+
+  ;; Galloping search in sorted i32-vec posts[lo..end) for first index >= target.
+  (def- gin-gallop-step ((posts i32-vec) (lo i64) (step i64) (end i64) (target i64)) -> i64
+    (let ((hi (fx+ lo step)))
+      (cond
+        ((fx>= hi end) (gin-bsearch posts lo end target))
+        ((fx< (i32-vec-ref posts hi) target) (gin-gallop-step posts hi (fxshl step 1) end target))
+        (t (gin-bsearch posts lo (fx+ hi 1) target)))))
+
+  ;; Advance sorted doc_id cursor pos..end to first entry >= target.
+  (def- gin-seek ((posts i32-vec) (pos i64) (end i64) (target i64)) -> i64
+    (cond
+      ((fx>= pos end) end)
+      ((fx>= (i32-vec-ref posts pos) target) pos)
+      (t (gin-gallop-step posts pos 1 end target))))
+
+  ;; A posting span can refer to the immutable base slab or a single updated posting list.
+  (struct GinSlice (posts i32-vec) (start i64) (end i64))
+
+  ;; Use the document frequency to intersect selective predicates first.
+  (def- slice-length ((sl GinSlice)) -> i64
+    (fx- (ginslice-end sl) (ginslice-start sl)))
+
+  ;; Resolve an override first, then the compact base table; nil denotes an absent posting.
+  (def- gin-slice ((gin JsonbGinIdx) (h i64)) -> (? GinSlice)
+    (match (get (jsonbginidx-overrides gin) h)
+      (nil
+       (let* ((mask (jsonbginidx-ht-mask gin))
+              (kid (gin-probe (jsonbginidx-ht-hash gin) (jsonbginidx-ht-kid gin) mask h (fxand h mask))))
+         (if (fx< kid 0) nil
+           (let ((poff (jsonbginidx-post-off gin)))
+             (make-ginslice (jsonbginidx-postings gin) (at poff kid) (at poff (fx+ kid 1)))))))
+      (posts (if (fx= (len posts) 0) nil (make-ginslice posts 0 (len posts))))))
+
+  ;; Resolve each posting once and pick the shortest driver without allocating a sorted copy.
+  (def- resolve-gin-slices ((gin JsonbGinIdx) (hs (list i64)) (best GinSlice) (rest (list GinSlice)))
+      -> (? (pair GinSlice (list GinSlice)))
+    (if (null hs) (cons best rest)
+      (match (gin-slice gin (car hs))
+        (nil nil)
+        (sl (if (fx< (slice-length sl) (slice-length best))
+              (resolve-gin-slices gin (cdr hs) sl (cons best rest))
+              (resolve-gin-slices gin (cdr hs) best (cons sl rest)))))))
+
+  ;; Enumerate the posting under a single hash in document ID order.
+  (def- gin-key-docs ((gin JsonbGinIdx) (h i64)) -> (list i64)
+    (match (gin-slice gin h)
+      (nil nil)
+      (sl (slice-to-doc-list (ginslice-posts sl) (ginslice-start sl) (ginslice-end sl) nil))))
+
+  ;; Merge two ascending duplicate-free doc id lists into one.
+  (def- merge-doc-ids ((xs (list i64)) (ys (list i64)) (acc (list i64))) -> (list i64)
+    (cond
+      ((null xs) (append (reverse acc) ys))
+      ((null ys) (append (reverse acc) xs))
+      ((fx< (car xs) (car ys)) (merge-doc-ids (cdr xs) ys (cons (car xs) acc)))
+      ((fx< (car ys) (car xs)) (merge-doc-ids xs (cdr ys) (cons (car ys) acc)))
+      (t (merge-doc-ids (cdr xs) (cdr ys) (cons (car xs) acc)))))
+
+  ;; Candidates for a top-level scalar needle: equal scalar roots plus arrays holding it at the top level.
+  (def- gin-scalar-cands ((gin JsonbGinIdx) (ns str)) -> (list i64)
+    (merge-doc-ids (gin-key-docs gin (scalar-leaf-hash ns (AJNB-ROOT) 2166136261))
+                   (gin-key-docs gin (scalar-leaf-hash ns (AJNB-ROOT) (hash-mix-byte 2166136261 91)))
+                   nil))
+
+  ;; Extract doc_ids from posting slice posts[i..end) in ascending order.
+  (def- slice-to-doc-list ((posts i32-vec) (i i64) (end i64) (acc (list i64))) -> (list i64)
+    (if (fx>= i end)
+      (reverse acc)
+      (slice-to-doc-list posts (fx+ i 1) end (cons (i32-vec-ref posts i) acc))))
+
+  ;; Check a shortest-list candidate against the remaining sorted posting spans.
+  (def- posted-in-all? ((id i64) (slices (list GinSlice))) -> bool
+    (or (null slices)
+        (let* ((sl (car slices)) (posts (ginslice-posts sl)) (end (ginslice-end sl))
+               (i (gin-seek posts (ginslice-start sl) end id)))
+          (and (fx< i end) (fx= (at posts i) id) (posted-in-all? id (cdr slices))))))
+
+  ;; Fetch the document visible in this persistent index snapshot.
+  (def- gin-doc ((gin JsonbGinIdx) (id i64)) -> (? jb/Jsonb)
+    (let ((edits (jsonbginidx-edits gin))
+          (docs (jsonbginidx-docs gin)))
+      (cond
+        ((has edits id) (get edits id))
+        ((and (fx>= id 0) (fx< id (len docs))) (at docs id))
+        (t nil))))
+
+  ;; Reject all hash collisions and matches spread across different array elements.
+  (def- verify-gin-cands ((gin JsonbGinIdx) (cands (list i64)) (needle jb/Jsonb) (acc (list i64))) -> (list i64)
+    (if (null cands) (reverse acc)
+      (let* ((id (car cands)) (doc (gin-doc gin id)))
+        (verify-gin-cands gin (cdr cands) needle
+          (if (and doc (jb/jsonb-contains? doc needle)) (cons id acc) acc)))))
+
+  ;; Compare raw scalar payloads without allocating an extracted JSONB node.
+  (def- leaf-bytes-eq? ((a str) (ai i64) (b str) (bi i64) (n i64)) -> bool
+    (cond
+      ((fx>= n 4)
+       (and (fx= (bytes-u32-at a ai) (bytes-u32-at b bi))
+            (leaf-bytes-eq? a (fx+ ai 4) b (fx+ bi 4) (fx- n 4))))
+      ((fx= n 0) t)
+      (t (and (fx= (byte a ai) (byte b bi))
+              (leaf-bytes-eq? a (fx+ ai 1) b (fx+ bi 1) (fx- n 1))))))
+
+  ;; Match numeric encodings exactly, including integral floats and i64 values beyond the fixnum range.
+  (def- int-leaf-eq-float? ((raw str) (off i64) (v f64)) -> bool
+    (and (jb/f64-i64-integral? v) (string-eq-at raw (fx+ off 1) (jb/int-f64-bytes v))))
+
+  ;; Verify scalar value and type, allowing the numeric equivalences defined by JSONB containment.
+  (def- scalar-node-eq? ((a str) (ai i64) (b str) (bi i64)) -> bool
+    (let ((x (byte a ai)) (y (byte b bi)))
+      (cond
+        ((and (fx= x 3) (fx= y 4)) (int-leaf-eq-float? a ai (bytes-f64-at b (fx+ bi 1))))
+        ((and (fx= x 4) (fx= y 3)) (int-leaf-eq-float? b bi (bytes-f64-at a (fx+ ai 1))))
+        ((not (fx= x y)) nil)
+        ((fx< x 3) t)
+        ((fx= x 3) (leaf-bytes-eq? a (fx+ ai 1) b (fx+ bi 1) 8))
+        ((fx= x 4) (f64= (bytes-f64-at a (fx+ ai 1)) (bytes-f64-at b (fx+ bi 1))))
+        ((fx= x 5)
+         (let ((n (bytes-u32-at a (fx+ ai 1))))
+           (and (fx= n (bytes-u32-at b (fx+ bi 1))) (leaf-bytes-eq? a (fx+ ai 5) b (fx+ bi 5) n))))
+        (t nil))))
+
+  ;; Order raw object key slices by byte without copying or interpreting key separators.
+  (def- key-span-cmp ((a str) (ai i64) (al i64) (b str) (bi i64) (bl i64)) -> i64
+    (cond
+      ((fx= ai al) (if (fx= bi bl) 0 -1))
+      ((fx= bi bl) 1)
+      (t (let ((diff (fx- (byte a ai) (byte b bi))))
+           (if (fx= diff 0) (key-span-cmp a (fx+ ai 1) al b (fx+ bi 1) bl) diff)))))
+
+  ;; Prove leaf-only containment directly on the two sorted object directories.
+  ;; Arrays and empty objects are deliberately left to the general containment oracle.
+  (def- object-leaves-match? ((a str) (ai i64) (b str) (bi i64)) -> bool
+    (let ((tag (byte b bi)))
+      (cond
+        ((fx< tag 6) (scalar-node-eq? a ai b bi))
+        ((and (fx= tag 7) (fx= (byte a ai) 7))
+         (let ((nc (bytes-u32-at b (fx+ bi 5))) (hc (bytes-u32-at a (fx+ ai 5))))
+           ;; Wide, sparsely constrained objects are cheaper with the oracle's binary key lookup.
+           (and (fx> nc 0) (or (fx<= hc 16) (fx<= hc (fx* nc 4)))
+                (match-object-entries? a ai b bi 0 hc 0 nc))))
+        (t nil))))
+
+  ;; Walk both sorted key directories once to prove the queried path and scalar value at each leaf.
+  (def- match-object-entries? ((a str) (ao i64) (b str) (bo i64) (i i64) (ac i64) (j i64) (bc i64)) -> bool
+    (cond
+      ((fx= j bc) t)
+      ((fx= i ac) nil)
+      (t (let* ((ae (fx+ (fx+ ao 9) (fxshl i 3)))
+                (be (fx+ (fx+ bo 9) (fxshl j 3)))
+                (ak (fx+ ao (bytes-u32-at a ae)))
+                (bk (fx+ bo (bytes-u32-at b be)))
+                (as (fx+ ak 4)) (bs (fx+ bk 4))
+                (cmp (key-span-cmp a as (fx+ as (bytes-u32-at a ak)) b bs (fx+ bs (bytes-u32-at b bk)))))
+           (cond
+             ((fx< cmp 0) (match-object-entries? a ao b bo (fx+ i 1) ac j bc))
+             ((fx> cmp 0) nil)
+             (t (and (object-leaves-match? a (fx+ ao (bytes-u32-at a (fx+ ae 4)))
+                                          b (fx+ bo (bytes-u32-at b (fx+ be 4))))
+                     (match-object-entries? a ao b bo (fx+ i 1) ac (fx+ j 1) bc))))))))
+
+  ;; Accept a byte-exact proof only on object paths; confirm collisions and structural needles with the oracle.
+  (def- verify-object-candidate? ((doc jb/Jsonb) (needle jb/Jsonb)) -> bool
+    (let ((raw (jb/jsonb-raw needle)))
+      (or (and (fx= (byte raw (AJNB-ROOT)) 7)
+               (object-leaves-match? (jb/jsonb-raw doc) (AJNB-ROOT) raw (AJNB-ROOT)))
+          (jb/jsonb-contains? doc needle))))
+
+  ;; Intersect postings and verify exact containment while traversing the smallest posting directly.
+  (def- verify-slice ((gin JsonbGinIdx) (needle jb/Jsonb) (posts i32-vec) (i i64) (start i64)
+                      (slices (list GinSlice)) (acc (list i64))) -> (list i64)
+    (if (fx< i start) acc
+      (let* ((id (at posts i)) (doc (if (posted-in-all? id slices) (gin-doc gin id) nil)))
+        (verify-slice gin needle posts (fx- i 1) start slices
+          (if (and doc (verify-object-candidate? doc needle)) (cons id acc) acc)))))
+
+  ;; Return exact containment matches in ascending ID order.
+  (def jsonb-gin-contains ((gin JsonbGinIdx) (needle jb/Jsonb)) -> (list i64)
+    (let ((raw (jb/jsonb-raw needle)))
+      (if (fx< (byte raw (AJNB-ROOT)) 6)
+        (verify-gin-cands gin (gin-scalar-cands gin raw) needle nil)
+        (let* ((hs (extract-hashes raw (AJNB-ROOT) 2166136261 t t nil))
+               (first (if (null hs) nil (gin-slice gin (car hs))))
+               (slices (if first (resolve-gin-slices gin (cdr hs) first nil) nil)))
+          (if (null slices) nil
+            (let ((sl (car slices)))
+              (verify-slice gin needle (ginslice-posts sl) (fx- (ginslice-end sl) 1)
+                (ginslice-start sl) (cdr slices) nil)))))))
+
+  ;; Verify exact key existence on hash candidates.
+  (def- filter-has-key ((gin JsonbGinIdx) (cands (list i64)) (key str) (acc (list i64))) -> (list i64)
+    (if (null cands) (reverse acc)
+      (let* ((id (car cands)) (doc (gin-doc gin id)))
+        (filter-has-key gin (cdr cands) key (if (and doc (jb/jsonb-has-key? doc key)) (cons id acc) acc)))))
+
+  ;; Return exact top-level key existence matches in ascending ID order.
+  (def jsonb-gin-has-key ((gin JsonbGinIdx) (key str)) -> (list i64)
+    (let* ((kph (hash-mix-slice key 0 (len key) (hash-mix-byte 2166136261 46)))
+           (kh (hash-nz (hash-mix-byte kph 255))))
+      (filter-has-key gin (gin-key-docs gin kh) key nil)))
+
+  ;; Copy a posting range into a new list without disturbing the shared base or old snapshot.
+  (def- copy-posts ((src i32-vec) (i i64) (end i64) (out !i32-vec) (j i64)) -> !i32-vec
+    (if (fx= i end) out
+      (copy-posts src (fx+ i 1) end (i32-vec-set out j (at src i)) (fx+ j 1))))
+
+  ;; Insert or delete one ID in a packed posting, preserving order and uniqueness.
+  (def- edit-slice ((sl GinSlice) (id i64) (adding bool)) -> i32-vec
+    (let* ((src (ginslice-posts sl)) (start (ginslice-start sl)) (end (ginslice-end sl))
+           (p (gin-bsearch src start end id)) (present (and (fx< p end) (fx= (at src p) id))))
+      (cond
+        ((or (and present adding) (and (not present) (not adding))) (copy-posts src start end (i32-vec-make (slice-length sl) 0) 0))
+        (t (let* ((n (fx+ (slice-length sl) (if adding 1 -1)))
+                  (j (fx- p start))
+                  ((out !i32-vec) (copy-posts src start p (i32-vec-make n 0) 0)))
+             (if adding
+               (copy-posts src p end (i32-vec-set out j id) (fx+ j 1))
+               (copy-posts src (fx+ p 1) end out j)))))))
+
+  ;; Gather unique postings so repeated array elements only change a posting once per edit.
+  (def- hash-set ((hs (list i64)) (acc (map i64 bool))) -> (map i64 bool)
+    (if (null hs) acc (hash-set (cdr hs) (put acc (car hs) t))))
+
+  ;; Capture exactly the hash keys contributed by a document.
+  (def- doc-keys ((doc (? jb/Jsonb))) -> (map i64 bool)
+    (if doc (hash-set (extract-hashes (jb/jsonb-raw doc) (AJNB-ROOT) 2166136261 t nil nil) (map)) (map)))
+
+  ;; Update only postings whose membership changes; an empty vector masks a base posting.
+  (def- edit-keys ((gin JsonbGinIdx) (keys (list i64)) (skip (map i64 bool)) (id i64)
+                    (adding bool) (acc (map i64 i32-vec))) -> (map i64 i32-vec)
+    (if (null keys) acc
+      (let ((h (car keys)))
+        (if (has skip h) (edit-keys gin (cdr keys) skip id adding acc)
+          (let ((posts (match (gin-slice gin h)
+                         (nil (i32-vec-make (if adding 1 0) id))
+                         (sl (edit-slice sl id adding)))))
+            (edit-keys gin (cdr keys) skip id adding (put acc h posts)))))))
+
+  ;; Share unchanged documents and postings across updates.
+  (def- gin-edit ((gin JsonbGinIdx) (id i64) (old (? jb/Jsonb)) (doc (? jb/Jsonb))) -> JsonbGinIdx
+    (let* ((before (doc-keys old)) (after (doc-keys doc))
+           (removed (edit-keys gin (map-keys before) after id nil (jsonbginidx-overrides gin)))
+           (posts (edit-keys gin (map-keys after) before id t removed)))
+      (make-jsonbginidx (fx+ (jsonbginidx-n-docs gin) (fx- (if doc 1 0) (if old 1 0)))
+        (jsonbginidx-docs gin) (jsonbginidx-ht-hash gin) (jsonbginidx-ht-kid gin) (jsonbginidx-ht-mask gin)
+        (jsonbginidx-post-off gin) (jsonbginidx-postings gin) (put (jsonbginidx-edits gin) id doc) posts)))
+
+  ;; Insert or replace a document with a non-negative signed 32-bit ID.
+  (def jsonb-gin-put ((gin JsonbGinIdx) (id i64) (doc jb/Jsonb)) -> JsonbGinIdx
+    (if (or (fx< id 0) (fx> id 2147483647)) (error "GIN ID out of range")
+      (gin-edit gin id (gin-doc gin id) doc)))
+
+  ;; Delete a document and its postings; deleting an absent ID is a no-op.
+  (def jsonb-gin-del ((gin JsonbGinIdx) (id i64)) -> JsonbGinIdx
+    (let ((old (gin-doc gin id)))
+      (if old (gin-edit gin id old nil) gin)))
+
+  ;; An opt-in covering index over ordered object paths. It indexes scalar tuples only.
+  (struct JsonbMultiExprIdx
+    (paths (list (list str)))
+    (postings (map str (list i64)))
+    (keys (map i64 str)))
+
+  ;; Find one exact field by binary search in a sorted object directory.
+  (def- composite-field ((raw str) (off i64) (key str) (lo i64) (hi i64)) -> i64
+    (if (fx>= lo hi) -1
+      (let* ((mid (fxshr (fx+ lo hi) 1))
+             (entry (fx+ (fx+ off 9) (fxshl mid 3)))
+             (ko (fx+ off (bytes-u32-at raw entry)))
+             (start (fx+ ko 4))
+             (cmp (key-span-cmp raw start (fx+ start (bytes-u32-at raw ko)) key 0 (len key))))
+        (cond
+          ((fx< cmp 0) (composite-field raw off key (fx+ mid 1) hi))
+          ((fx> cmp 0) (composite-field raw off key lo mid))
+          (t (fx+ off (bytes-u32-at raw (fx+ entry 4))))))))
+
+  ;; Walk object fields only; numeric text is a key, not an array index.
+  (def- composite-offset ((raw str) (off i64) (path (list str))) -> i64
+    (cond
+      ((or (fx< off 0) (null path)) off)
+      ((not (fx= (byte raw off) 7)) -1)
+      (t (composite-offset raw (composite-field raw off (car path) 0 (bytes-u32-at raw (fx+ off 5))) (cdr path)))))
+
+  ;; Encode each scalar with its type and self-delimiting binary payload. Canonicalize integral floats.
+  (def- composite-scalar ((out !strbuf) (raw str) (off i64) (tag i64)) -> !strbuf
+    (cond
+      ((fx< tag 3) (strbuf-push-byte! out tag))
+      ((fx= tag 3) (strbuf-push-slice! out raw off (fx+ off 9)))
+      ((fx= tag 4)
+       (let ((f (bytes-f64-at raw (fx+ off 1))))
+         (if (jb/f64-i64-integral? f)
+           (strbuf-push-str! (strbuf-push-byte! out 3) (jb/int-f64-bytes f))
+           (strbuf-push-slice! out raw off (fx+ off 9)))))
+      (t (strbuf-push-slice! out raw off (fx+ (fx+ off 5) (bytes-u32-at raw (fx+ off 1)))))))
+
+  ;; Encode a tuple of scalar path values, or return nil for absent or nonscalar values.
+  (def- composite-key ((paths (list (list str))) (raw str) (out !strbuf)) -> (? str)
+    (if (null paths) (strbuf-to-str out)
+      (let* ((off (composite-offset raw (AJNB-ROOT) (car paths)))
+             (tag (if (fx< off 0) 7 (byte raw off))))
+        (if (fx>= tag 6) nil
+          (composite-key (cdr paths) raw (composite-scalar out raw off tag))))))
+
+  ;; Encode a bound tuple for this index's ordered object paths; numeric keys are literal field names.
+  ;; Array traversal and other predicates are not covered. Use general GIN for arbitrary containment.
+  (def jsonb-multi-expr-idx-key ((idx JsonbMultiExprIdx) (needle jb/Jsonb)) -> (? str)
+    (composite-key (jsonbmultiexpridx-paths idx) (jb/jsonb-raw needle) (strbuf-new 32)))
+
+  ;; Resolve one prepared scalar tuple by exact string equality and return the stored ordered IDs.
+  (def jsonb-multi-expr-idx-lookup-key ((idx JsonbMultiExprIdx) (key str)) -> (list i64)
+    (get (jsonbmultiexpridx-postings idx) key))
+
+  ;; Match exact tuple equality on the indexed scalar paths; ignore all other fields.
+  ;; Missing or container operands do not match. This is not general JSONB containment.
+  (def jsonb-multi-expr-idx-lookup ((idx JsonbMultiExprIdx) (needle jb/Jsonb)) -> (list i64)
+    (let ((key (jsonb-multi-expr-idx-key idx needle)))
+      (if key (jsonb-multi-expr-idx-lookup-key idx key) nil)))
+
+  ;; Insert or remove an ID, sharing the unmodified suffix of the posting.
+  (def- composite-change-ids ((ids (list i64)) (id i64) (adding bool) (prefix (list i64))) -> (list i64)
+    (cond
+      ((or (null ids) (fx> (car ids) id))
+       (composite-prepend prefix (if adding (cons id ids) ids)))
+      ((fx= (car ids) id) (composite-prepend prefix (if adding ids (cdr ids))))
+      (t (composite-change-ids (cdr ids) id adding (cons (car ids) prefix)))))
+
+  ;; Restore a reversed prefix without copying the rest of the posting.
+  (def- composite-prepend ((prefix (list i64)) (ids (list i64))) -> (list i64)
+    (if (null prefix) ids (composite-prepend (cdr prefix) (cons (car prefix) ids))))
+
+  ;; Delete the indexed tuple for an ID, leaving other versions and unindexed fields alone.
+  (def jsonb-multi-expr-idx-del ((idx JsonbMultiExprIdx) (id i64)) -> JsonbMultiExprIdx
+    (let* ((keys (jsonbmultiexpridx-keys idx)) (key (get keys id)))
+      (if (null key) idx
+        (let* ((posts (jsonbmultiexpridx-postings idx))
+               (ids (composite-change-ids (get posts key) id nil nil)))
+          (make-jsonbmultiexpridx (jsonbmultiexpridx-paths idx)
+            (if (null ids) (del posts key) (put posts key ids)) (del keys id))))))
+
+  ;; Replace an ID's covering tuple; changing it to a non-indexable document removes its old posting.
+  (def jsonb-multi-expr-idx-put ((idx JsonbMultiExprIdx) (id i64) (doc jb/Jsonb)) -> JsonbMultiExprIdx
+    (if (or (fx< id 0) (fx> id 2147483647)) (error "composite ID out of range")
+      (let* ((key (jsonb-multi-expr-idx-key idx doc))
+             (old (get (jsonbmultiexpridx-keys idx) id)))
+        (if (equal key old) idx
+          (let ((base (if old (jsonb-multi-expr-idx-del idx id) idx)))
+            (if (null key) base
+              (let* ((posts (jsonbmultiexpridx-postings base))
+                     (ids (composite-change-ids (get posts key) id t nil)))
+                (make-jsonbmultiexpridx (jsonbmultiexpridx-paths base)
+                  (put posts key ids) (put (jsonbmultiexpridx-keys base) id key)))))))))
+
+  ;; Start a covering index with a nonempty tuple specification.
+  (def- empty-composite ((paths (list (list str)))) -> JsonbMultiExprIdx
+    (if (null paths) (error "composite index requires at least one path")
+      (make-jsonbmultiexpridx paths (map) (map))))
+
+  ;; Build from descending IDs so rows in a shared posting prepend in constant time.
+  (def- composite-build ((idx JsonbMultiExprIdx) (docs (vec jb/Jsonb)) (id i64)) -> JsonbMultiExprIdx
+    (if (fx< id 0) idx
+      (composite-build (jsonb-multi-expr-idx-put idx id (at docs id)) docs (fx- id 1))))
+
+  ;; Build from valid AJNB documents 0..n-1. Only paths through objects to scalar values are covered.
+  (def jsonb-multi-expr-idx-build ((docs (vec jb/Jsonb)) (paths (list (list str)))) -> JsonbMultiExprIdx
+    (composite-build (empty-composite paths) docs (fx- (len docs) 1)))
+
+  ;; Cover sparse inserts outside the dense base document vector.
+  (def- composite-extra-edits ((gin JsonbGinIdx) (idx JsonbMultiExprIdx) (ids (list i64)) (limit i64)) -> JsonbMultiExprIdx
+    (if (null ids) idx
+      (let* ((id (car ids)) (doc (if (fx>= id limit) (gin-doc gin id) nil)))
+        (composite-extra-edits gin (if doc (jsonb-multi-expr-idx-put idx id doc) idx) (cdr ids) limit))))
+
+  ;; Cover visible base IDs in descending order, honoring replacements and deletions.
+  (def- composite-cover-base ((gin JsonbGinIdx) (idx JsonbMultiExprIdx) (id i64)) -> JsonbMultiExprIdx
+    (if (fx< id 0) idx
+      (let ((doc (gin-doc gin id)))
+        (composite-cover-base gin (if doc (jsonb-multi-expr-idx-put idx id doc) idx) (fx- id 1)))))
+
+  ;; Build a point-in-time covering tuple index from the current GIN snapshot, including its edits.
+  ;; Maintain it with jsonb-multi-expr-idx-put/del or rebuild it after document mutations.
+  (def jsonb-gin-add-composite-path ((gin JsonbGinIdx) (paths (list (list str)))) -> JsonbMultiExprIdx
+    (let* ((limit (len (jsonbginidx-docs gin)))
+           (extra (composite-extra-edits gin (empty-composite paths) (reverse (map-keys (jsonbginidx-edits gin))) limit)))
+      (composite-cover-base gin extra (fx- limit 1)))))

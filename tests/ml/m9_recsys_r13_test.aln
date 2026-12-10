@@ -1,0 +1,291 @@
+;;; M9 R13: fail-closed live 2-rank TCP and allocation-free CUDA RecSys launch regressions.
+(import ml.dist :as dist)
+(import ml.exec_rt :as exec)
+(import ml.kv_pager :as kv)
+(import ml.num :as num)
+(import ml.quant :as quant)
+(import ml.recsys :as rec)
+(import ml.runtime :as rt)
+(import ml.sampling :as sample)
+(import ml.spec_decode :as spec)
+(import ml.tensor :as ten)
+(import ml.triton_autotune :as cuda-tools)
+(import sh :as sh)
+(import str :as s)
+
+;; Raises a labeled failure rather than letting a child silently succeed.
+(def- check ((label str) (pass bool)) -> bool
+  (if pass t (error (cat "M9 R13: " label))))
+
+;; Unwraps a runtime result while retaining the native error message.
+(def- ok ((label str) (r (pair sym any))) -> any
+  (if (eq (car r) 'ok) (cdr r) (error (cat label ": " (format-sexp (cdr r))))))
+
+;; Downloads the actual daemon output and frees its handle before the next RPC.
+(def- collect! ((sess rt/RtSession) (tens ten/Tensor)) -> (list any) (!io !fs !fs-ro !net !try)
+  (let ((xs (ok "download collective" (exec/ml-to-host-list! sess tens))))
+    (ok "free collective" (rt/rt-free sess (ten/tensor-rt-handle tens)))
+    xs))
+
+;; Exercises a sequence of real TCP collectives and the asymmetric table-wise sharding path.
+(def- collectives! ((sess rt/RtSession) (rank i64) (port i64) (token str)) -> (list any)
+  (!io !fs !fs-ro !net !try)
+  (let* ((pg (ok "DIST_INIT" (dist/dist-init! sess 0 rank 2 "tcp" "127.0.0.1" port token 7000)))
+         (r0 (fx= rank 0))
+         (x (ten/tensor-from-f32-list '(4) (if r0 '(10.0 20.0 30.0 40.0) '(50.0 60.0 70.0 80.0))))
+         (a (ok "AllToAll" (dist/dist-all-to-all! pg 1 x)))
+         (got-a (collect! sess (car a)))
+         (y (ten/tensor-from-f32-list (if r0 '(4) '(3)) (if r0 '(1.0 2.0 3.0 4.0) '(5.0 6.0 7.0))))
+         (v (ok "AllToAllv" (dist/dist-all-to-all-v! pg (cdr a) y
+                                 (if r0 '(1 3) '(2 1)) (if r0 '(1 2) '(3 1)) (if r0 '(3) '(4)))))
+         (got-v (collect! sess (car v)))
+         (t0 (ten/tensor-from-f32-list '(2 2) '(1.0 2.0 3.0 4.0)))
+         (t1 (ten/tensor-from-f32-list '(2 2) '(10.0 20.0 30.0 40.0)))
+         (t2 (ten/tensor-from-f32-list '(2 2) '(100.0 200.0 300.0 400.0)))
+         (v0 (ten/tensor-from-i64-list '(3) '(0 1 0)))
+         (v1 (ten/tensor-from-i64-list '(3) '(1 1 0)))
+         (v2 (ten/tensor-from-i64-list '(3) '(0 0 1)))
+         (offs (ten/tensor-from-i64-list '(3) '(0 2 3)))
+         (eb (ok "sharded EmbeddingBag" (dist/sharded-embedding-bag-fwd! pg (cdr v)
+                  (if r0 (list t0 t1) (list t2)) (if r0 (list v0 v1) (list v2))
+                  (if r0 (list offs offs) (list offs)) '(2 1) 1 2 'sum)))
+         (got-eb (collect! sess (car eb))))
+    (ok "DIST_DESTROY" (dist/dist-destroy! pg))
+    (list rank got-a got-v got-eb)))
+
+;; Check quantization rejects invalid geometry before trying to publish unreachable handles.
+(def- quant-edges! ((sess rt/RtSession)) -> bool (!io !fs !net !try)
+  (let ((over (quant/quantize-weight! sess 'q8_0 0 1 1152921504606846975))
+        (empty (quant/quantize-weight! sess 'q8_0 0 0 32)))
+    (check "quant packed footprint overflow" (and (eq 'err (car over)) (s/contains (cdr over) "footprint")))
+    (check "empty quant weights" (eq 'err (car empty)))))
+
+;; Runs one rank in its own process and records results after successful daemon shutdown.
+(def- rank-main! ((bin str) (rank i64) (port i64) (token str) (receipt str)) -> i64
+  (!io !fs !fs-ro !net !exec !try)
+  (check "rank is 0 or 1" (or (fx= rank 0) (fx= rank 1)))
+  (let* ((sess (ok "CPU daemon" (rt/rt-start bin "cpu")))
+         (r (xa-try (lambda ()
+                      (quant-edges! sess)
+                      (collectives! sess rank port token))))
+         (stopped (rt/rt-stop sess)))
+    (check (cat "rank " (str rank) ": " (format-sexp r)) (eq 'ok (at r 0)))
+    (check "rank stopped daemon" (fx= (ok "stop rank daemon" stopped) 0))
+    (check "wrote rank receipt" (sh/write-atomic receipt (format-sexp (at r 1)) 384))
+    0))
+
+;; Preserve the supervisor's optional nursery override when launching either native rank.
+(def- gc-args ((args (list str))) -> (list str)
+  (cond
+    ((or (null args) (equal (car args) "--")) nil)
+    ((and (equal (car args) "--gc-size") (not (null (cdr args)))) (list (car args) (cadr args)))
+    (t (gc-args (cdr args)))))
+
+;; Starts both ranks before waiting; exit status alone cannot prove the worker dispatch ran.
+(def- live! ((dir str) (bin str)) -> bool (!io !fs-ro !exec)
+  (let* ((argv (sys-argv))
+         (prefix (append (list (car argv) "--call" "main") (gc-args (cdr argv))))
+         (port (str (fx+ 20000 (fxmod (sys-time-ns) 10000))))
+         (r0 (sh/path-join dir "rank0"))
+         (r1 (sh/path-join dir "rank1"))
+         (p0 (proc-spawn (append prefix (list "--" "--rank" bin "0" port dir r0))))
+         (p1 (proc-spawn (append prefix (list "--" "--rank" bin "1" port dir r1))))
+         (rc0 (proc-wait p0))
+         (rc1 (proc-wait p1)))
+    (check (cat "rank exits: " (str rc0) "," (str rc1)) (and (fx= rc0 0) (fx= rc1 0)))
+    (check "rank 0 receipt exists" (sh/file-p r0))
+    (check "rank 1 receipt exists" (sh/file-p r1))
+    (check "rank 0 collective values"
+      (equal (parse-lisp (read-file r0)) '((0 (10.0 20.0 50.0 60.0) (1.0 5.0 6.0) (4.0 6.0 60.0 80.0 200.0 400.0)))))
+    (check "rank 1 collective values"
+      (equal (parse-lisp (read-file r1)) '((1 (30.0 40.0 70.0 80.0) (2.0 3.0 4.0 7.0) (1.0 2.0 10.0 20.0 300.0 400.0)))))))
+
+;; Fake CUDA driver validates real host wrappers without allocating multi-terabyte tensors.
+(def- harness () -> str
+  (cat "#define main rt_daemon_main\n"
+       "#include \"alien_ml_rt.c\"\n"
+       "#undef main\n"
+       "#include <assert.h>\n"
+       "static unsigned expected_x, expected_y, expected_bx, expected_by = 1, seen;\n"
+       "static uint64_t expected_n;\n"
+       "static CUresult launch(CUfunction f, unsigned x, unsigned y, unsigned z,\n"
+       "                       unsigned bx, unsigned by, unsigned bz, unsigned smem,\n"
+       "                       CUstream stream, void **p, void **extra) {\n"
+       "  (void)f; (void)stream; assert(!extra && !smem);\n"
+       "  assert(x == expected_x && y == expected_y && bx == expected_bx && z == 1 && by == expected_by && bz == 1);\n"
+       "  if (expected_n) assert(*(uint64_t *)p[5] == expected_n);\n"
+       "  ++seen; return CUDA_SUCCESS;\n"
+       "}\n"
+       "static RtSlot slot(int64_t n, CUdeviceptr p) {\n"
+       "  return (RtSlot){.is_cuda = true, .dev_ptr = p, .dtype = DT_F32, .numel = n, .nbytes = (uint64_t)n * 4};\n"
+       "}\n"
+       "static void check_stride(const char *name) {\n"
+       "  const char *p = strstr(RT_CUDA_RECSYS_PTX, name); assert(p);\n"
+       "  const char *end = strchr(p, '}'); assert(end);\n"
+       "  const char *idx = strstr(p, \"mad.wide.u32\"), *grid = strstr(p, \"%nctaid.x\");\n"
+       "  const char *test = strstr(p, \"L_GRID: setp.ge.u64\"), *next = strstr(p, \"L_GRID_NEXT: add.u64\");\n"
+       "  assert(idx && idx < end && grid && grid < end && test && test < end && next && next < end);\n"
+       "}\n"
+       "int main(int argc, char **argv) {\n"
+       "  if (argc == 2 && strcmp(argv[1], \"--print-ptx\") == 0) return fputs(RT_CUDA_RECSYS_PTX, stdout) == EOF;\n"
+       "  if (argc > 1) return rt_daemon_main(argc, argv);\n"
+       "  char code[64], msg[256];\n"
+       "  RtState *st = calloc(1, sizeof *st); assert(st);\n"
+       "  st->is_cuda = st->cu.loaded = true; st->cu.recsys_mod = (CUmodule)st; st->cu.cuLaunchKernel = launch;\n"
+       "  assert(rt_cuda_grid_1d(0, 256) == 1 && rt_cuda_grid_1d(255, 256) == 1 && rt_cuda_grid_1d(257, 256) == 2);\n"
+       "  assert(rt_cuda_grid_1d((uint64_t)INT32_MAX * 256, 256) == INT32_MAX);\n"
+       "  assert(rt_cuda_grid_1d((uint64_t)INT32_MAX * 256 + 1, 256) == INT32_MAX);\n"
+       "  assert(rt_cuda_grid_1d(UINT64_MAX, 256) == INT32_MAX);\n"
+       "  expected_n = (UINT64_C(1) << 40) + 1; expected_x = 131072; expected_y = 1; expected_bx = 256;\n"
+       "  RtSlot x = slot(expected_n, 1), y = slot(expected_n, 2), z = slot(expected_n, 3);\n"
+       "  RtSlot v = slot(expected_n, 4), step = slot(4, 5);\n"
+       "  assert(rt_recsys_adam_step(st, &x, &y, &z, &v, &step, .01f, .9f, .99f, .001f, 0, 0, code, msg, sizeof msg));\n"
+       "  assert(!rt_recsys_adam_step(st, &x, &y, &z, &v, &x, .01f, .9f, .99f, .001f, 0, 0, code, msg, sizeof msg));\n"
+       "  assert(!rt_recsys_adam_step(st, &x, &y, &z, &z, &step, .01f, .9f, .99f, .001f, 0, 0, code, msg, sizeof msg));\n"
+       "  assert(!rt_recsys_adam_step(st, &x, &y, &z, &v, &step, NAN, .9f, .99f, .001f, 0, 0, code, msg, sizeof msg));\n"
+       "  assert(!rt_recsys_adam_step(st, &x, &y, &z, &v, &step, .01f, .9f, .99f, 0, 0, 0, code, msg, sizeof msg));\n"
+       "  assert(!rt_recsys_adam_step(st, &x, &y, &z, &v, &step, .01f, .9f, .99f, .001f, -1.0f, 0, code, msg, sizeof msg));\n"
+       "  RtSlot bad_step = slot(1, 6);\n"
+       "  assert(!rt_recsys_adam_step(st, &x, &x, &x, &x, &bad_step, .01f, .9f, .99f, .001f, 0, 0, code, msg, sizeof msg));\n"
+       "  assert(strcmp(code, \"ERR_INVALID_ARG\") == 0 && strstr(msg, \"step_buf\"));\n"
+       "  RtSlot sid = slot(1025, 7); sid.dtype = DT_I32;\n"
+       "  assert(!rt_recsys_hinge_fwd_bwd(st, &x, &y, &sid, &x, &step, 1025, 1.0f, code, msg, sizeof msg));\n"
+       "  assert(strcmp(code, \"ERR_INVALID_ARG\") == 0);\n"
+       "  assert(!rt_recsys_hinge_fwd_bwd(st, &x, &y, &sid, &y, &step, 1025, 1.0f, code, msg, sizeof msg));\n"
+       "  assert(strcmp(code, \"ERR_INVALID_ARG\") == 0);\n"
+       "  x.nbytes -= 4;\n"
+       "  assert(!rt_recsys_adam_step(st, &x, &y, &z, &v, &step, .01f, .9f, .99f, .001f, 0, 0, code, msg, sizeof msg));\n"
+       "  x.numel = y.numel = z.numel = v.numel = 0;\n"
+       "  assert(rt_recsys_adam_step(st, &x, &y, &z, &v, &step, .01f, .9f, .99f, .001f, 0, 0, code, msg, sizeof msg));\n"
+       "  assert(seen == 1); expected_n = 0;\n"
+       "  const int b = 65536, c = 65537; int64_t n = (int64_t)b * c;\n"
+       "  x = slot(n, 1); y = slot(n, 2); z = slot(n, 3); v = slot(c, 4);\n"
+       "  expected_x = 16777472;\n"
+       "  assert(rt_recsys_bias_relu_fwd(st, &x, &v, &z, b, c, 1, code, msg, sizeof msg));\n"
+       "  st->deterministic = true; expected_x = (c + 31) / 32; expected_bx = 32; expected_by = 8;\n"
+       "  assert(rt_recsys_relu_bias_bwd(st, &x, &y, &z, &v, b, c, 1, code, msg, sizeof msg));\n"
+       "  x = slot(65536, 1); z = slot(n, 3); expected_x = 256; expected_bx = 256; expected_by = 1;\n"
+       "  assert(rt_recsys_copy_slice(st, true, &x, &z, b, c, 1, c-1, code, msg, sizeof msg));\n"
+       "  assert(rt_recsys_copy_slice(st, false, &z, &x, b, c, 1, c-1, code, msg, sizeof msg));\n"
+       "  assert(!rt_recsys_copy_slice(st, true, &x, &z, INT_MAX, INT_MAX, INT_MAX, 0, code, msg, sizeof msg));\n"
+       "  assert(!rt_recsys_copy_slice(st, true, &x, &z, b, c, 1, c, code, msg, sizeof msg));\n"
+       "  const int f = 65535, pairs = 2147385345;\n"
+       "  RtSlot af = slot(f, 1), dout = slot((int64_t)pairs + 1, 2), da = slot(f, 3);\n"
+       "  expected_x = 1; expected_y = f; expected_bx = 1;\n"
+       "  assert(rt_recsys_interact_bwd(st, &af, &dout, &da, 1, f, 1, pairs, code, msg, sizeof msg));\n"
+       "  assert(!rt_recsys_interact_bwd(st, &af, &dout, &da, 1, f+1, 1, pairs, code, msg, sizeof msg));\n"
+       "  uint64_t rows; int32_t nnz;\n"
+       "  RtSlot tbl = slot(f, 1), ro = slot(f, 2), ind = slot(1, 3), off = slot((int64_t)b*f+1, 4);\n"
+       "  ro.dtype = DT_I64; ro.nbytes *= 2; ind.dtype = off.dtype = DT_I32;\n"
+       "  assert(rt_rs_tbe_check(\"test\", &tbl, &ro, &ind, &off, &z, b, f, 1, 1024, c, 2, &rows, &nnz, code, msg, sizeof msg));\n"
+       "  const char *names[] = { \"alien_tbe_ht_clear(\", \"alien_tbe_dedup_insert(\", \"alien_tbe_dedup_lookup(\",\n"
+       "    \"alien_bias_relu_fwd_f32(\", \"alien_tbe_dedup_insert_det(\", \"alien_tbe_dedup_link_det(\",\n"
+       "    \"alien_copy_2d_to_3d_f32(\", \"alien_copy_3d_to_2d_f32(\",\n"
+       "    \"alien_copy_2d_slice_f32(\" };\n"
+       "  for (size_t i = 0; i < sizeof names / sizeof *names; ++i) check_stride(names[i]);\n"
+       "  assert(seen == 6 && st->cuda_launches == 6); free(st);\n"
+       "  return 0;\n"
+       "}\n"))
+
+;; Checks extreme inputs and exact semantics with no dependency on CUDA or daemon state.
+(def- edge-cases! () -> bool !try
+  (let* ((cfg (sample/make-samplingconfig 1e-320 1 0.8 0.1 1.0 0.0 0.0 5 nil nil))
+         (hi 1.7976931348623157e308)
+         (p (sample/sample-probs (list (num/f64-ninf) hi hi (f64- 0.0 hi)) cfg (map) nil))
+         (ns (kv/make-cachenamespace 1 "" 0 'f32))
+         (st (kv/pager-init 3 2 3))
+         (alloc (ok "allocate pager seq" (kv/pager-alloc-seq st 0 ns '(7 8 9 10))))
+         (prep (ok "prepare pager seq" (kv/pager-prepare-writes alloc '((0 . 4)))))
+         (st1 (ok "commit pager seq" (kv/pager-commit-writes (car prep) '((0 7 8 9 10))))))
+    (check "tiny temperature ties, sentinel, and filters" (equal p (cons 'ok '(0.0 1.0 0.0 0.0))))
+    (check "empty logits" (eq 'err (car (sample/sample-probs nil cfg (map) nil))))
+    (check "masked NaN still rejected" (eq 'err (car (sample/sample-probs (list (num/f64-nan) 0.0) cfg (map) '(nil t)))))
+    (check "positive infinity rejected" (eq 'err (car (sample/sample-probs (list (num/f64-inf)) cfg (map) nil))))
+    (check "overflowing cumulative probability rejected" (eq 'err (car (sample/sample-from-probs (list hi hi) 0.0))))
+    (check "subnormal residual" (equal (cons 'ok 1) (spec/spec-sample-residual '(1.0 5e-324) '(1.0 0.0) 0.5)))
+    (check "overflowing residual rejected" (eq 'err (car (spec/spec-sample-residual (list hi hi) '(0.0 0.0) 0.5))))
+    (let* ((m (spec/make-modelstepper 1 nil
+                (lambda ((state any) (ids (list i64)) (pos (list i64))) -> (pair sym any)
+                  (error "stepper must not be called with overflowing positions"))
+                (lambda ((state any) (n i64)) -> (pair sym any) (cons 'ok state))))
+           (r (spec/spec-decode-generate m m '(0) cfg nil 1 1152921504606846975)))
+      (check "speculative KV position overflow rejected before callbacks"
+        (and (eq 'err (car r)) (s/contains (cdr r) "KV positions"))))
+    (check "triangular order" (equal '(1 2 3 6 7 11) (ten/tensor-to-list (rec/dlrm-triu-indices 3))))
+    (check "empty triangular indices" (null (ten/tensor-to-list (rec/dlrm-triu-indices 0))))
+    (check "triangular overflow rejected before allocating"
+      (eq 'err (at (xa-try (lambda () (rec/dlrm-triu-indices 1152921504606846975))) 0)))
+    (check "bag length overflow rejected"
+      (eq 'err (at (xa-try (lambda () (rec/csr-bag-from-lengths '(1152921504606846975 1) nil nil))) 0)))
+    (check "truncate block-table read" (equal '(0) (kv/pager-seq-block-table st1 0 1)))
+    (check "pad known block table" (equal '(0 1 -1) (kv/pager-seq-block-table st1 0 3)))
+    (check "pad missing sequence" (equal '(-1 -1) (kv/pager-seq-block-table st1 1 2)))
+    (check "reject oversized pending write"
+      (eq 'err (car (kv/pager-prepare-writes st1 (list (cons 0 1152921504606846975))))))))
+
+;; Check that every ptxas resource record reports zero spills, not just the exit status.
+(def- spill-count ((lines (list str)) (count i64)) -> i64
+  (cond
+    ((null lines) count)
+    ((s/contains (car lines) "spill stores")
+     (if (s/contains (car lines) ", 0 bytes spill stores, 0 bytes spill loads")
+       (spill-count (cdr lines) (fx+ count 1))
+       (error (cat "ptxas reported spills: " (car lines)))))
+    (t (spill-count (cdr lines) count))))
+
+;; Assemble the actual sm_80 PTX (also valid as input to a Hopper cubin build).
+(def- assemble-recsys! ((dir str) (bin str) (ptxas str)) -> bool (!io !fs !exec !try)
+  (let* ((ptx (sh/path-join dir "recsys.ptx"))
+         (cubin (sh/path-join dir "recsys.cubin"))
+         (emit (sh/exec-cmd (list bin "--print-ptx") "")))
+    (check "extract production PTX" (fx= (at emit 0) 0))
+    (check "write production PTX" (sh/write-atomic ptx (at emit 1) 384))
+    (let ((a (sh/exec-cmd (list ptxas "-v" "-arch=sm_80" ptx "-o" cubin) ""))
+          (b (sh/exec-cmd (list ptxas "-v" "-arch=sm_90" ptx "-o" cubin) "")))
+      (check (cat "ptxas sm_80: " (at a 2)) (fx= (at a 0) 0))
+      (check (cat "ptxas sm_90: " (at b 2)) (fx= (at b 0) 0))
+      (check "ptxas: all 22 RecSys kernels, zero spills on both targets"
+        (and (fx= (spill-count (s/split-lines (at a 2)) 0) 22)
+             (fx= (spill-count (s/split-lines (at b 2)) 0) 22))))))
+
+;; Build the host harness in a private directory and reuse its unmodified daemon entrypoint.
+(def- host! ((dir str) (cc str)) -> bool (!io !fs !fs-ro !exec !try)
+  (let* ((src (sh/path-join dir "recsys-host.c"))
+         (bin (sh/path-join dir "recsys-host"))
+         (_ (check "write C fixture" (sh/write-atomic src (harness) 384)))
+         (cc-out (sh/exec-cmd (list cc "-std=c11" "-O1" "-Wall" "-Wextra" "-Werror" "-Iext/ml"
+                                    src "-pthread" "-ldl" "-lm" "-o" bin) "")))
+    (check (cat "C fixture build: " (at cc-out 2)) (fx= 0 (at cc-out 0)))
+    (let ((r (sh/exec-cmd (list bin) "")))
+      (check (cat "CUDA launch fixture: " (at r 2)) (fx= 0 (at r 0))))
+    (let ((ptxas (cuda-tools/resolve-cuda-tool "ptxas")))
+      (if (null ptxas)
+        (print "[SKIP] RecSys PTX assembly: ptxas not found")
+        (progn
+          (assemble-recsys! dir bin ptxas)
+          (print "[OK] 22 RecSys PTX kernels assembled for sm_80 and sm_90 with zero spills"))))
+    (live! dir bin)))
+
+;; Dispatches --call main for both the supervisor and the explicitly selected rank worker.
+(def main () -> i64 (!io !fs !fs-ro !net !exec !try)
+  (let ((args (cli-args)))
+    (cond
+      ((and (fx= (len args) 6) (equal (car args) "--rank"))
+       (rank-main! (at args 1) (s/parse-int-strict (at args 2)) (s/parse-int-strict (at args 3)) (at args 4) (at args 5)))
+      ((or (null args) (and (fx= (len args) 2) (equal (car args) "--daemon")))
+       (edge-cases!)
+       (let ((cc (sh/which "cc")))
+         (if (and (null args) (null cc))
+           (print "[SKIP] CUDA launch geometry and live 2-rank TCP: cc not found")
+           (let* ((dir (sh/mktemp-dir "m9-recsys-r13"))
+                  (_ (check "created private test directory" (stringp dir)))
+                  (r (xa-try (lambda ()
+                               (if (null args)
+                                 (if (null cc) (error "missing C compiler") (host! dir cc))
+                                 (live! dir (cadr args)))))))
+             (sh/rm-rf dir)
+             (check (cat "host tests: " (format-sexp r)) (eq 'ok (at r 0)))
+             (print "[OK] Both rank receipts match AllToAll, AllToAllv, and sharded EmbeddingBag"))))
+       (print "M9_RECSYS_R13_OK")
+       0)
+      (t (error "M9 R13: invalid arguments")))))

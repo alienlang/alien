@@ -1,0 +1,359 @@
+;;; lib/touch/offline_sync.aln -- Offline-First Client Outbox & Durable Cursor
+;;; built strictly on opt-in lightweight core-OLTP AlienDB (db.types +
+;;; db.store only: zero HNSW/vector, FTS/BM25, Graph, SQL, PITR, or Raft bloat).
+;;;
+;;; Persists pending offline mutations (likes, comments, follows) with deterministic
+;;; idempotency keys inside the client's local AlienDB snapshot, survives full cold
+;;; app restarts via compact JSON export/hydrate, and drains idempotently onto an
+;;; authoritative AlienMVC StreamBroker on reconnect.
+;;;
+;;; 100% pure (--caps none), --strict-types, 0 !dyn.
+
+(module touch.offline_sync
+  (import result :as res)
+  (import json :as json)
+  (import db.types :as dbt)
+  (import db.store :as st)
+  (export
+    TOUCH-TBL-OUTBOX TOUCH-TBL-CURSOR
+    OutboxOp make-outboxop outboxop-seq outboxop-op-id outboxop-kind
+    outboxop-target-id outboxop-user-id outboxop-value outboxop-body outboxop-synced
+    OfflineCursor make-offlinecursor offlinecursor-channel offlinecursor-last-seq
+    offlinecursor-needs-resync offlinecursor-next-client-seq
+    offline-outbox-schema offline-cursor-schema offline-init-tables
+    offline-make-op-id offline-enqueue-op offline-pending-ops offline-all-ops
+    offline-mark-acked offline-get-cursor offline-put-cursor offline-advance-cursor
+    offline-export-json offline-hydrate-json)
+
+  ;; Stable table ID for queued operations, in replay order by client sequence.
+  (def TOUCH-TBL-OUTBOX () -> i64 20)
+  ;; Keep the singleton cursor separate from the operation log.
+  (def TOUCH-TBL-CURSOR () -> i64 21)
+
+  (struct OutboxOp
+    (seq i64)
+    (op-id str)
+    (kind str)
+    (target-id i64)
+    (user-id i64)
+    (value i64)
+    (body str)
+    (synced bool))
+
+  (struct OfflineCursor
+    (channel str)
+    (last-seq i64)
+    (needs-resync bool)
+    (next-client-seq i64))
+
+  ;; Lightweight local-only AlienDB table schemas (no secondary index bloat needed).
+  (def offline-outbox-schema () -> dbt/TableSchema
+    (dbt/make-tableschema (TOUCH-TBL-OUTBOX) "touch_outbox" 1 "seq"
+      (list (dbt/make-coldef "seq" 'i64 nil "")
+            (dbt/make-coldef "op-id" 'str nil "")
+            (dbt/make-coldef "kind" 'str nil "")
+            (dbt/make-coldef "target-id" 'i64 nil "")
+            (dbt/make-coldef "user-id" 'i64 nil "")
+            (dbt/make-coldef "value" 'i64 nil "")
+            (dbt/make-coldef "body" 'str nil "")
+            (dbt/make-coldef "synced" 'bool nil ""))
+      nil 'local))
+
+  ;; Persist both the server resume point and the next local client sequence.
+  (def offline-cursor-schema () -> dbt/TableSchema
+    (dbt/make-tableschema (TOUCH-TBL-CURSOR) "touch_cursor" 1 "id"
+      (list (dbt/make-coldef "id" 'i64 nil "")
+            (dbt/make-coldef "channel" 'str nil "")
+            (dbt/make-coldef "last-seq" 'i64 nil "")
+            (dbt/make-coldef "needs-resync" 'bool nil "")
+            (dbt/make-coldef "next-client-seq" 'i64 nil ""))
+      nil 'local))
+
+  ;; Create both offline tables and seed the singleton cursor row (pk=1) inside tx.
+  (def offline-init-tables ((tx st/DbTxn) (channel str) (initial-seq i64)) -> (res/Result st/DbTxn dbt/DbErr)
+    (match (st/db-txn-create-table tx (offline-outbox-schema))
+      ((res/Err e) (res/Err e))
+      ((res/Ok t1)
+       (match (st/db-txn-create-table t1 (offline-cursor-schema))
+         ((res/Err e) (res/Err e))
+         ((res/Ok t2)
+          (offline-put-cursor t2 (make-offlinecursor channel initial-seq nil 1)))))))
+
+  ;; Construct a stable, server-visible deduplication key for a queued mutation.
+  (def offline-make-op-id ((device-id str) (client-seq i64) (kind str) (target-id i64)) -> str
+    (cat device-id ":" (str client-seq) ":" kind ":" (str target-id)))
+
+  ;; Read an integer column from a trusted local DB row.
+  (def- val-i64 ((v dbt/DbVal)) -> i64
+    (match v ((dbt/DbInt x) x) (_ 0)))
+
+  ;; Read a text column from a trusted local DB row.
+  (def- val-str ((v dbt/DbVal)) -> str
+    (match v ((dbt/DbText s) s) (_ "")))
+
+  ;; Read a boolean column from a trusted local DB row.
+  (def- val-bool ((v dbt/DbVal)) -> bool
+    (match v ((dbt/DbBool b) b) (_ nil)))
+
+  ;; Store an operation under its client sequence, the DB replay key.
+  (def- op->row ((o OutboxOp)) -> dbt/DbRow
+    (dbt/make-dbrow (outboxop-seq o)
+      (vec (dbt/DbInt (outboxop-seq o))
+           (dbt/DbText (outboxop-op-id o))
+           (dbt/DbText (outboxop-kind o))
+           (dbt/DbInt (outboxop-target-id o))
+           (dbt/DbInt (outboxop-user-id o))
+           (dbt/DbInt (outboxop-value o))
+           (dbt/DbText (outboxop-body o))
+           (dbt/DbBool (outboxop-synced o)))))
+
+  ;; Unpack a local DB row for replay or export.
+  (def- row->op ((r dbt/DbRow)) -> OutboxOp
+    (let ((cs (dbt/dbrow-vals r)))
+      (make-outboxop (val-i64 (at cs 0)) (val-str (at cs 1)) (val-str (at cs 2))
+                     (val-i64 (at cs 3)) (val-i64 (at cs 4)) (val-i64 (at cs 5))
+                     (val-str (at cs 6)) (val-bool (at cs 7)))))
+
+  ;; Pack a cursor at the fixed singleton primary key.
+  (def- cur->row ((c OfflineCursor)) -> dbt/DbRow
+    (dbt/make-dbrow 1
+      (vec (dbt/DbInt 1)
+           (dbt/DbText (offlinecursor-channel c))
+           (dbt/DbInt (offlinecursor-last-seq c))
+           (dbt/DbBool (offlinecursor-needs-resync c))
+           (dbt/DbInt (offlinecursor-next-client-seq c)))))
+
+  ;; Recover the saved cursor without exposing its DB primary key.
+  (def- row->cur ((r dbt/DbRow)) -> OfflineCursor
+    (let ((cs (dbt/dbrow-vals r)))
+      (make-offlinecursor (val-str (at cs 1)) (val-i64 (at cs 2))
+                          (val-bool (at cs 3)) (val-i64 (at cs 4)))))
+
+  ;; Erase a polymorphic JSON node type to a specific narrowed type after a
+  ;; successful fixnump/stringp/vecp/mapp runtime predicate.
+  (def- (erase a b) ((x a)) -> b
+    (let ((k 1)) (vec-ref (vec 0 x) k)))
+
+  ;; The server cursor starts at zero; the local operation sequence starts at one.
+  (def- valid-cursor-seqs? ((last i64) (next i64)) -> bool
+    (and (>= last 0) (> next 0)))
+
+  ;; Keep locally written cursors within the same bounds the v1 reader requires.
+  (def offline-put-cursor ((tx st/DbTxn) (cur OfflineCursor)) -> (res/Result st/DbTxn dbt/DbErr)
+    (if (valid-cursor-seqs? (offlinecursor-last-seq cur) (offlinecursor-next-client-seq cur))
+      (st/db-txn-put tx (TOUCH-TBL-CURSOR) (cur->row cur))
+      (res/Err (dbt/DbErrConstraint "offline_sync: invalid cursor sequence"))))
+
+  ;; An absent singleton row means the client has no saved resume point.
+  (def offline-get-cursor ((snap st/DbSnap)) -> (res/Option OfflineCursor)
+    (match (st/db-snap-get snap (TOUCH-TBL-CURSOR) 1)
+      ((res/Err _) (res/None))
+      ((res/Ok r) (if (null r) (res/None) (res/Some (row->cur r))))))
+
+  ;; Keep primary-key order and optionally omit acknowledged operations.
+  (def- decode-ops ((rows (list dbt/DbRow)) (only-pending bool) (acc (list OutboxOp))) -> (list OutboxOp)
+    (if (null rows)
+      (reverse acc)
+      (let ((o (row->op (car rows))))
+        (if (and only-pending (outboxop-synced o))
+          (decode-ops (cdr rows) only-pending acc)
+          (decode-ops (cdr rows) only-pending (cons o acc))))))
+
+  ;; Read the entire ordered outbox for export, deduplication and acknowledgment.
+  (def offline-all-ops ((snap st/DbSnap)) -> (list OutboxOp)
+    (decode-ops (st/db-snap-all-rows snap (TOUCH-TBL-OUTBOX)) nil nil))
+
+  ;; Read every unacknowledged operation in replay order.
+  (def offline-pending-ops ((snap st/DbSnap)) -> (list OutboxOp)
+    (decode-ops (st/db-snap-all-rows snap (TOUCH-TBL-OUTBOX)) t nil))
+
+  ;; Resolve a server-visible idempotency key independently of its DB key.
+  (def- find-op-by-id ((ops (list OutboxOp)) (op-id str)) -> (res/Option OutboxOp)
+    (cond
+      ((null ops) (res/None))
+      ((equal (outboxop-op-id (car ops)) op-id) (res/Some (car ops)))
+      (t (find-op-by-id (cdr ops) op-id))))
+
+  ;; Enqueue one offline mutation idempotently by op-id.
+  ;; Returns (tx' . enqueued-new?) so duplicate client retries never double-queue.
+  (def offline-enqueue-op ((tx st/DbTxn) (device-id str) (kind str)
+                           (target-id i64) (user-id i64) (value i64) (body str)
+                           (explicit-op-id str)) -> (res/Result (pair st/DbTxn bool) dbt/DbErr)
+    (let* ((snap (st/dbtxn-staging-snap tx))
+           (cur (match (offline-get-cursor snap)
+                  ((res/Some c) c)
+                  ((res/None) (make-offlinecursor "" 0 nil 1))))
+           (cseq (offlinecursor-next-client-seq cur))
+           (oid (if (= (len explicit-op-id) 0)
+                  (offline-make-op-id device-id cseq kind target-id)
+                  explicit-op-id))
+           (existing (find-op-by-id (offline-all-ops snap) oid)))
+      (match existing
+        ((res/Some _) (res/Ok (cons tx nil)))
+        ((res/None)
+         (if (>= cseq (dbt/DB-I61-MAX))
+           (res/Err (dbt/DbErrRange "offline_sync: client sequence exhausted"))
+           (let ((op (make-outboxop cseq oid kind target-id user-id value body nil))
+                 (cur1 (make-offlinecursor (offlinecursor-channel cur)
+                                           (offlinecursor-last-seq cur)
+                                           (offlinecursor-needs-resync cur)
+                                           (+ cseq 1))))
+             (match (st/db-txn-put tx (TOUCH-TBL-OUTBOX) (op->row op))
+               ((res/Err e) (res/Err e))
+               ((res/Ok t1)
+                (match (offline-put-cursor t1 cur1)
+                  ((res/Err e) (res/Err e))
+                  ((res/Ok t2) (res/Ok (cons t2 t))))))))))))
+
+  ;; Mark an outbox entry synced atomically when the server acknowledges it.
+  (def offline-mark-acked ((tx st/DbTxn) (op-id str)) -> (res/Result st/DbTxn dbt/DbErr)
+    (match (find-op-by-id (offline-all-ops (st/dbtxn-staging-snap tx)) op-id)
+      ((res/None) (res/Ok tx))
+      ((res/Some o)
+       (if (outboxop-synced o)
+         (res/Ok tx)
+         (st/db-txn-put tx (TOUCH-TBL-OUTBOX)
+                        (op->row (make-outboxop (outboxop-seq o) (outboxop-op-id o)
+                                                (outboxop-kind o) (outboxop-target-id o)
+                                                (outboxop-user-id o) (outboxop-value o)
+                                                (outboxop-body o) t)))))))
+
+  ;; Monotonic fail-closed cursor advancement on incoming server delta seq.
+  ;; Returns (tx' . should-apply?):
+  ;;   - seq == last + 1 -> advance & apply (t)
+  ;;   - seq <= last     -> idempotent duplicate drop (nil)
+  ;;   - seq > last + 1  -> mark needs-resync=t & drop (nil)
+  (def offline-advance-cursor ((tx st/DbTxn) (server-seq i64)) -> (res/Result (pair st/DbTxn bool) dbt/DbErr)
+    (let* ((cur (match (offline-get-cursor (st/dbtxn-staging-snap tx))
+                  ((res/Some c) c)
+                  ((res/None) (make-offlinecursor "" 0 nil 1))))
+           (last (offlinecursor-last-seq cur)))
+      (cond
+        ((offlinecursor-needs-resync cur) (res/Ok (cons tx nil)))
+        ((<= server-seq last) (res/Ok (cons tx nil)))
+        ((> server-seq (+ last 1))
+         (match (offline-put-cursor tx (make-offlinecursor (offlinecursor-channel cur) last t
+                                                           (offlinecursor-next-client-seq cur)))
+           ((res/Err e) (res/Err e))
+           ((res/Ok t1) (res/Ok (cons t1 nil)))))
+        (t
+         (match (offline-put-cursor tx (make-offlinecursor (offlinecursor-channel cur) server-seq nil
+                                                           (offlinecursor-next-client-seq cur)))
+           ((res/Err e) (res/Err e))
+           ((res/Ok t1) (res/Ok (cons t1 t))))))))
+
+  ;; ---------------------------------------------------------------------------
+  ;; Durable Cold-Restart JSON Export & Hydrate (for iOS/Android/Web local store)
+  ;; ---------------------------------------------------------------------------
+
+  ;; Encode the fixed v1 row, escaping text and retaining acknowledgement state.
+  (def- op->json ((o OutboxOp)) -> str
+    (cat "[" (str (outboxop-seq o)) ","
+         (json/quote-str (outboxop-op-id o)) ","
+         (json/quote-str (outboxop-kind o)) ","
+         (str (outboxop-target-id o)) ","
+         (str (outboxop-user-id o)) ","
+         (str (outboxop-value o)) ","
+         (json/quote-str (outboxop-body o)) ","
+         (if (outboxop-synced o) "true" "false") "]"))
+
+  ;; Append the ordered rows to a single JSON array buffer.
+  (def- ops->json-loop ((ops (list OutboxOp)) (first bool) (sb !strbuf)) -> str
+    (if (null ops)
+      (strbuf-to-str (strbuf-push-byte! sb 93))
+      (ops->json-loop (cdr ops) nil
+                      (strbuf-push-str! (if first sb (strbuf-push-byte! sb 44)) (op->json (car ops))))))
+
+  ;; Serialize the complete cursor and outbox for a cold restart.
+  (def offline-export-json ((snap st/DbSnap)) -> str
+    (let* ((cur (match (offline-get-cursor snap)
+                  ((res/Some c) c)
+                  ((res/None) (make-offlinecursor "" 0 nil 1))))
+           (ops (offline-all-ops snap)))
+      (cat "{\"v\":1,\"channel\":" (json/quote-str (offlinecursor-channel cur))
+           ",\"last_seq\":" (str (offlinecursor-last-seq cur))
+           ",\"needs_resync\":" (if (offlinecursor-needs-resync cur) "true" "false")
+           ",\"next_client_seq\":" (str (offlinecursor-next-client-seq cur))
+           ",\"outbox\":" (ops->json-loop ops t (strbuf-push-byte! (strbuf-new 256) 91)) "}")))
+
+  ;; Read required v1 cursor members without defaulting corrupt values.
+  (def- (json->cursor v) ((obj (map str v))) -> (res/Result OfflineCursor dbt/DbErr)
+    (if (and (has obj "channel") (has obj "last_seq")
+             (has obj "needs_resync") (has obj "next_client_seq"))
+      (let ((channel (get obj "channel"))
+            (last (get obj "last_seq"))
+            (resync (get obj "needs_resync"))
+            (next (get obj "next_client_seq")))
+        (if (and (stringp channel) (json/json-bool-p resync)
+                 (fixnump last) (fixnump next)
+                 (valid-cursor-seqs? (erase last) (erase next)))
+          (res/Ok (make-offlinecursor (erase channel) (erase last)
+                                      (json/json-true-p resync) (erase next)))
+          (res/Err (dbt/DbErrConstraint "offline_sync: malformed cursor"))))
+      (res/Err (dbt/DbErrConstraint "offline_sync: malformed cursor"))))
+
+  ;; Reject malformed rows rather than turning them into different mutations.
+  (def- (json->op v) ((row v) (next i64)) -> (res/Result OutboxOp dbt/DbErr)
+    (if (and (vecp row) (= (len (erase row)) 8))
+      (let* ((rv (erase row))
+             (seq (at rv 0)) (oid (at rv 1)) (kind (at rv 2))
+             (target (at rv 3)) (user (at rv 4)) (value (at rv 5))
+             (body (at rv 6)) (synced (at rv 7)))
+        (if (and (fixnump seq) (fixnump target) (fixnump user) (fixnump value)
+                 (stringp oid) (stringp kind) (stringp body) (json/json-bool-p synced))
+          (let ((seq-i (erase seq)))
+            (if (and (> seq-i 0) (< seq-i next))
+              (res/Ok (make-outboxop seq-i (erase oid) (erase kind) (erase target)
+                                     (erase user) (erase value) (erase body)
+                                     (json/json-true-p synced)))
+              (res/Err (dbt/DbErrConstraint "offline_sync: invalid outbox fields"))))
+          (res/Err (dbt/DbErrConstraint "offline_sync: invalid outbox fields"))))
+      (res/Err (dbt/DbErrConstraint "offline_sync: malformed outbox row"))))
+
+  ;; Stage rows in the local transaction, rejecting duplicate sequence or op-id keys.
+  (def- (hydrate-ops-loop v) ((tx st/DbTxn) (rows (vec v)) (i i64) (next i64)
+                              (seqs (map i64 bool)) (ids (map str bool))) -> (res/Result st/DbTxn dbt/DbErr)
+    (if (>= i (len rows))
+      (res/Ok tx)
+      (match (json->op (at rows i) next)
+        ((res/Err e) (res/Err e))
+        ((res/Ok op)
+         (let ((seq (outboxop-seq op)) (oid (outboxop-op-id op)))
+           (cond
+             ((has seqs seq) (res/Err (dbt/DbErrConstraint "offline_sync: duplicate outbox sequence")))
+             ((has ids oid) (res/Err (dbt/DbErrConstraint "offline_sync: duplicate outbox op-id")))
+             (t
+              (match (st/db-txn-put tx (TOUCH-TBL-OUTBOX) (op->row op))
+                ((res/Err e) (res/Err e))
+                ((res/Ok t1)
+                 (hydrate-ops-loop t1 rows (+ i 1) next (put seqs seq t) (put ids oid t)))))))))))
+
+  ;; Return the staged cursor and outbox only if the whole snapshot is valid.
+  (def- (hydrate-v1 v) ((tx st/DbTxn) (obj (map str v))) -> (res/Result st/DbTxn dbt/DbErr)
+    (if (not (has obj "outbox"))
+      (res/Err (dbt/DbErrConstraint "offline_sync: outbox must be array"))
+      (let ((rows (get obj "outbox")))
+        (if (not (vecp rows))
+          (res/Err (dbt/DbErrConstraint "offline_sync: outbox must be array"))
+          (match (json->cursor obj)
+            ((res/Err e) (res/Err e))
+            ((res/Ok cur)
+             (match (hydrate-ops-loop tx (erase rows) 0 (offlinecursor-next-client-seq cur) (map) (map))
+               ((res/Err e) (res/Err e))
+               ((res/Ok t1) (offline-put-cursor t1 cur)))))))))
+
+  ;; Restore a v1 snapshot into freshly initialized local tables or return a typed error.
+  (def offline-hydrate-json ((tx st/DbTxn) (raw str)) -> (res/Result st/DbTxn dbt/DbErr)
+    (if (not (null (st/db-snap-all-rows (st/dbtxn-staging-snap tx) (TOUCH-TBL-OUTBOX))))
+      (res/Err (dbt/DbErrConstraint "offline_sync: cannot hydrate into non-empty outbox"))
+      (let* ((pr (json/parse-unique raw))
+             (ok (car pr))
+             (obj (cdr pr)))
+        (if (and ok (mapp obj))
+          (if (not (has (erase obj) "v"))
+            (res/Err (dbt/DbErrConstraint "offline_sync: unsupported version"))
+            (let ((version (get (erase obj) "v")))
+              (if (and (fixnump version) (= (erase version) 1))
+                (hydrate-v1 tx (erase obj))
+                (res/Err (dbt/DbErrConstraint "offline_sync: unsupported version")))))
+          (res/Err (dbt/DbErrConstraint "offline_sync: invalid JSON")))))))

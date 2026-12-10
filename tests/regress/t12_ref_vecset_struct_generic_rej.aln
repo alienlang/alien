@@ -1,0 +1,5 @@
+;; regress: modes=o1,o2,gc64k,a64
+;; Wave-T12 feature 6, part 3: a generic ADT instantiation is sealed exactly like a monomorphic one.
+(data (Opt a) (Some (val a)) (None))
+(def poison ((o (Opt i64))) -> (Opt i64) (vec-set o 1 "NOT-AN-INT"))
+(def main () -> i64 (match (poison (Some 42)) ((Some n) n) (None 0)))

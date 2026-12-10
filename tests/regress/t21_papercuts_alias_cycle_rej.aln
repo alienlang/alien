@@ -1,0 +1,6 @@
+;; regress: modes=o1,o2,gc64k,eval
+;; Wave-T21 Track 6 (T18A-1): a real alias cycle beside a same-spelled singleton is still refused: the cycle runs
+;; through the list element `Circle`, not through the quoted literal `'circle`.
+(type Circle (or 'circle (list Circle)))
+(def f ((c Circle)) -> i64 1)
+(def main () (f 'circle))

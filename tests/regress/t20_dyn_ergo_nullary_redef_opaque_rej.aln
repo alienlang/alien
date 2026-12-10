@@ -1,0 +1,9 @@
+;; regress: modes=o1,o2,gc64k
+;; Wave-T20 Track 3 (review fix): a redefined `LNil` returning a stream of dyn values cannot be retyped at
+;; `(LSeq b)` by a generic, so the hidden receiver of a `(dyn Show)` is never read back through a vector read.
+(trait (Show c) (shw ((x c)) -> i64))
+(impl (Show i64) (def shw ((x i64)) -> i64 (+ x 1)))
+(data (LSeq a) (LNil) (LEmpty) (LCons (head a) (tail (LSeq a))))
+(def LNil () -> (LSeq (dyn Show)) (LCons (pack-dyn Show 42) (LEmpty)))
+(def (leak b) ((x b)) -> (LSeq b) (LNil))
+(def main () -> i64 (match (leak (vec 0)) ((LNil) 0) ((LEmpty) 0) ((LCons h tl) (at h 1))))

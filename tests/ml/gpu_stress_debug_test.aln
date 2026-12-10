@@ -1,0 +1,966 @@
+;;; tests/ml/gpu_stress_debug_test.aln -- S7 adversarial GPU runtime regression suite (A100-80GB)
+;;;
+;;; Usage (repo root, GPU host):
+;;;   build/alien --file tests/ml/gpu_stress_debug_test.aln --lib-dir lib --bin /tmp/gsd -O2
+;;;   /tmp/gsd --call main [-- --rt <alien-ml-rt>] [--skip-big] [--skip-nccl]
+;;;
+;;; Sections (each is a regression test for a bug found on real A100 silicon):
+;;;   [G] CUDA Graph capture failure recovery: SYNC/DOWNLOAD/failed op mid-capture no longer poison
+;;;       the session or wedge the stream; capture is aborted and the session stays usable;
+;;;       CGRAPH_FREE of the capturing graph, >63 live graphs, freeing a graph mid-capture,
+;;;       new-size ALLOC mid-capture, graph-owned buffer aliasing after FREE.
+;;;   [P] 100-cycle create->capture->run->free pool leak check (cuMemGetInfo delta == 0).
+;;;   [B] >4 GiB / >2^31 / >2^32-element tensors: bf16/f16 CAST + COPY_STRIDED tails,
+;;;       f32 FILL/CAST, BIAS_RELU_FWD / RELU_BIAS_BWD / COPY_3D_TO_2D beyond 2^31 elements.
+;;;   [R] RecSys PTX edge cases vs an f64 CPU reference: TBE fwd + sparse RowWiseAdagrad for
+;;;       B=1/4096, T=1/64, D=1/3/17/128/256, empty bags, all-empty, duplicate-heavy (D=256
+;;;       race), out-of-range indices, lr=0, ~full hash table; operand validation (no GPU hang
+;;;       or OOB write), hinge with uniform labels / singleton sessions, Adam lr=0 / beta1=0.
+;;;   [S] Strided-copy memory safety: int64-overflow bounds bypass in CUDA COPY_STRIDED, stale
+;;       pool data in strided-output gaps, CPU extent-1 dim with INT64_MAX stride.
+;;   [N] 2-GPU NCCL: non-aligned sizes (1, 3, 17, 1023, 16777217), bf16/f16 special values,
+;;;       repeated communicator init/teardown.
+
+(import str :as s)
+(import sh :as sh)
+(import testkit :as tk)
+(import ml.runtime :as rt)
+
+;; ---------------------------------------------------------------------------
+;; Generic helpers
+;; ---------------------------------------------------------------------------
+
+;; Unwraps (ok . v) or raises with the failing context.
+(def must (r ctx)
+  (if (and (pairp r) (eq (car r) 'ok)) (cdr r) (error (cat "FAILED [" ctx "]: " (str r)))))
+
+;; Raises when cond-v is false.
+(def check (label cond-v)
+  (if cond-v t (error (cat "CHECK FAILED [" label "]"))))
+
+;; Sends one raw protocol command and returns the full response line.
+(def rpc! (sess cmd) (!net !try)
+  (let ((r (rt/rt-raw-rpc sess (cat "V1 1 " cmd))))
+    (if (eq (car r) 'ok) (cdr r) (error (cat "transport failure on " cmd ": " (str (cdr r)))))))
+
+;; True when a response line reports success.
+(def ok-p (line) (s/starts-with line "OK "))
+
+;; Returns the payload of a successful response or raises with the error line.
+(def ok! (sess cmd) (!net !try)
+  (let ((line (rpc! sess cmd)))
+    (cond
+      ((not (ok-p line)) (error (cat "RPC FAILED [" cmd "]: " line)))
+      ((fx> (len line) 5) (sub line 5 (len line)))
+      (t ""))))
+
+;; Returns the payload of a successful response parsed as an integer.
+(def ok-i! (sess cmd) (!net !try)
+  (s/parse-int-strict (s/trim (ok! sess cmd))))
+
+;; Asserts that cmd fails and that its error line contains needle.
+(def expect-err! (sess cmd needle) (!net !try)
+  (let ((line (rpc! sess cmd)))
+    (check (cat "expected ERR for [" cmd "], got: " line)
+           (and (s/starts-with line "ERR ") (fx>= (s/index-of line needle) 0)))
+    line))
+
+;; Reads one integer field from INFO.
+(def info-i! (sess key) (!io !net !try)
+  (s/parse-int-strict (map-get-or (must (rt/rt-info sess) "info") key "-1")))
+
+;; The session must still answer PING and must not be capturing.
+(def alive! (sess ctx) (!io !net !try)
+  (check (cat ctx ": PING after recovery") (equal (ok! sess "PING") "PONG"))
+  (check (cat ctx ": capture state reset") (fx= (info-i! sess "capturing") 0)))
+
+(def absf (x) (if (f64< x 0.0) (f64- 0.0 x) x))
+
+;; Max |a[i] - b[i]| over two f32/f64 vectors of equal length.
+(def max-diff-go (a b i n mx)
+  (if (fx>= i n) mx
+    (let ((d (absf (f64- (at a i) (at b i)))))
+      (max-diff-go a b (fx+ i 1) n (if (f64> d mx) d mx)))))
+
+;; Counts elements of v different from x.
+(def count-ne-go (v x i n acc)
+  (if (fx>= i n) acc (count-ne-go v x (fx+ i 1) n (if (f64= (at v i) x) acc (fx+ acc 1)))))
+
+(def fmt-e (x) (str x))
+
+;; ---------------------------------------------------------------------------
+;; [G] CUDA Graph capture lifecycle & failure recovery
+;; ---------------------------------------------------------------------------
+
+;; Captures one FILL into a fresh slot and returns (gid . out-handle).
+(def capture-fill! (sess n val) (!net !try)
+  (let* ((_b (ok! sess "CGRAPH_BEGIN"))
+         (h (ok-i! sess (cat "FILL f32 " (str n) " " val)))
+         (gid (ok-i! sess "CGRAPH_END")))
+    (cons gid h)))
+
+(def free-gids! (sess gids) (!net !try)
+  (if (null gids) t (progn (ok! sess (cat "CGRAPH_FREE " (str (car gids)))) (free-gids! sess (cdr gids)))))
+
+;; Captures graphs until CGRAPH_BEGIN refuses; returns the captured ids.
+(def capture-many! (sess i acc) (!net !try)
+  (let ((line (rpc! sess "CGRAPH_BEGIN")))
+    (if (not (ok-p line))
+      (progn (check (cat "graph table exhaustion is ERR_OOM: " line) (fx>= (s/index-of line "ERR_OOM") 0))
+             (reverse acc))
+      (let* ((h (ok-i! sess "FILL f32 4 1.0"))
+             (gid (ok-i! sess "CGRAPH_END")))
+        (capture-many! sess (fx+ i 1) (cons gid acc))))))
+
+(def test-graph-recovery! (sess) (!io !fs !fs-ro !net !try)
+  ;; G1: SYNC mid-capture used to poison the whole session permanently.
+  (ok! sess "CGRAPH_BEGIN")
+  (expect-err! sess "SYNC" "capture aborted")
+  (expect-err! sess "CGRAPH_END" "no active CUDA Graph capture")
+  (alive! sess "G1 SYNC mid-capture")
+  ;; G2: DOWNLOAD mid-capture: recoverable ERR_CAPTURE, never ERR_SESSION_POISONED.
+  (let ((h (ok-i! sess "FILL f32 4 2.0")))
+    (ok! sess "CGRAPH_BEGIN")
+    (expect-err! sess (cat "DOWNLOAD_INLINE " (str h)) "ERR_CAPTURE")
+    (alive! sess "G2 DOWNLOAD mid-capture")
+    (check "G2 data intact" (f64= (at (must (rt/rt-download-f32 sess h) "dl") 3) 2.0))
+    (rt/rt-free sess h))
+  ;; G3: a failed op mid-capture aborts the capture (the graph would silently lack the op).
+  (ok! sess "CGRAPH_BEGIN")
+  (expect-err! sess "TBE_FWD 1 2 3 4 5 1 1 1 1 0 0" "capture aborted")
+  (expect-err! sess "CGRAPH_END" "no active CUDA Graph capture")
+  (alive! sess "G3 failed op mid-capture")
+  ;; G4: a synchronous large upload mid-capture invalidates the capture; stream recovers.
+  (ok! sess "CGRAPH_BEGIN")
+  (expect-err! sess (cat "UPLOAD_INLINE f32 512 " (s/repeat "00" 2048)) "capture aborted")
+  (alive! sess "G4 sync upload mid-capture")
+  ;; G5: CGRAPH_FREE of the graph being captured used to orphan its exec + pinned VRAM.
+  (ok! sess "CGRAPH_BEGIN")
+  (ok-i! sess "FILL f32 1000 3.0")
+  (let ((cur (info-i! sess "live_graphs")))
+    (expect-err! sess "CGRAPH_FREE 1" "still being captured")
+    (check "G5 no orphaned graph" (fx= (info-i! sess "live_graphs") 0)))
+  (alive! sess "G5 free capturing gid")
+  ;; G6: ALLOC/FILL of a never-seen size during capture (cuMemAlloc in relaxed mode).
+  (let* ((pr (capture-fill! sess 12345 "4.5"))
+         (gid (car pr)) (h (cdr pr)))
+    (ok! sess (cat "CGRAPH_RUN " (str gid) " 1 2"))
+    (check "G6 new-size alloc in capture replays" (f64= (at (must (rt/rt-download-f32 sess h) "dl") 12344) 4.5))
+    ;; G7: freeing graph A while capturing graph B must not invalidate B.
+    (ok! sess "CGRAPH_BEGIN")
+    (let ((h2 (ok-i! sess "FILL f32 8 6.0")))
+      (ok! sess (cat "CGRAPH_FREE " (str gid)))
+      (let ((gid2 (ok-i! sess "CGRAPH_END")))
+        (ok! sess (cat "CGRAPH_RUN " (str gid2) " 1 1"))
+        (check "G7 graph B replays" (f64= (at (must (rt/rt-download-f32 sess h2) "dl") 7) 6.0))
+        (ok! sess (cat "CGRAPH_FREE " (str gid2)))
+        (rt/rt-free sess h2)))
+    (rt/rt-free sess h))
+  ;; G8: graph-owned output freed by the client must not be handed to a new tensor.
+  (let* ((pr (capture-fill! sess 64 "3.0"))
+         (gid (car pr)) (out (cdr pr)))
+    (ok! sess (cat "CGRAPH_RUN " (str gid) " 1 1"))
+    (rt/rt-free sess out)
+    (let ((x (ok-i! sess "FILL f32 64 5.0")))
+      (ok! sess "SYNC")
+      (ok! sess (cat "CGRAPH_RUN " (str gid) " 1 3"))
+      (let ((v (must (rt/rt-download-f32 sess x) "dl x")))
+        (check "G8 replay never writes into a recycled block" (fx= (count-ne-go v 5.0 0 64 0) 0)))
+      (rt/rt-free sess x))
+    (ok! sess (cat "CGRAPH_FREE " (str gid))))
+  ;; G9: RT_MAX_CGRAPHS exhaustion is a clean ERR_OOM, all graphs free cleanly.
+  (let ((gids (capture-many! sess 0 nil)))
+    (check (cat "G9 63 live graphs, got " (str (length gids))) (fx= (length gids) 63))
+    (alive! sess "G9 graph table full")
+    (free-gids! sess gids)
+    (check "G9 all graphs released" (fx= (info-i! sess "live_graphs") 0)))
+  ;; G10: a block owned by graph A, written and freed during graph B's capture, must stay
+  ;; reserved for B after CGRAPH_FREE A (adversarial review: replay of B overwrote a new tensor).
+  (let* ((pa (capture-fill! sess 3000 "1.0")) (ga (car pa)) (x (cdr pa)))
+    (ok! sess (cat "CGRAPH_RUN " (str ga) " 1 1"))
+    (ok! sess "CGRAPH_BEGIN")
+    (let ((tm (ok-i! sess "FILL f32 3000 7.0")))
+      (ok! sess (cat "COPY_INTO " (str tm) " " (str x)))
+      (ok! sess (cat "FREE " (str x)))
+      (let ((gb (ok-i! sess "CGRAPH_END")))
+        (ok! sess (cat "CGRAPH_FREE " (str ga)))
+        (let ((y (ok-i! sess "FILL f32 3000 5.0")))
+          (ok! sess "SYNC")
+          (ok! sess (cat "CGRAPH_RUN " (str gb) " 1 2"))
+          (let ((v (must (rt/rt-download-f32 sess y) "dl y")))
+            (check "G10 graph B never replays into a block recycled from freed graph A" (fx= (count-ne-go v 5.0 0 3000 0) 0)))
+          (rt/rt-free sess y))
+        (ok! sess (cat "CGRAPH_FREE " (str gb)))
+        (rt/rt-free sess tm))))
+  ;; G11: a batch failing mid-capture aborts the capture without poisoning the session.
+  (ok! sess "CGRAPH_BEGIN")
+  (expect-err! sess "BATCH_INLINE DONATE 0;OUTPUTS 0;NOPS 1;FAIL_TEST 1" "capture aborted")
+  (alive! sess "G11 batch failure mid-capture")
+  (print "[PASS] G: CUDA Graph capture failure recovery (11 cases)")
+  t)
+
+;; ---------------------------------------------------------------------------
+;; [P] 100-cycle pool leak check
+;; ---------------------------------------------------------------------------
+
+(def graph-cycle! (sess abuse) (!net !try)
+  (ok! sess "CGRAPH_BEGIN")
+  (let* ((a (ok-i! sess "FILL f32 1048576 1.0"))
+         (b (ok-i! sess "FILL f32 262144 2.0")))
+    (ok! sess (cat "FREE " (str b)))
+    (if abuse
+      (expect-err! sess "CGRAPH_FREE 1" "being captured")
+      (let ((gid (ok-i! sess "CGRAPH_END")))
+        (ok! sess (cat "CGRAPH_RUN " (str gid) " 1 3"))
+        (ok! sess (cat "CGRAPH_FREE " (str gid)))))
+    (ok! sess (cat "FREE " (str a)))))
+
+(def graph-cycles! (sess n abuse) (!net !try)
+  (if (fx<= n 0) t (progn (graph-cycle! sess abuse) (graph-cycles! sess (fx- n 1) abuse))))
+
+(def test-pool-leak! (sess) (!io !net !try)
+  (graph-cycles! sess 3 nil)
+  (graph-cycles! sess 3 t)
+  (ok! sess "SYNC")
+  (let ((f0 (info-i! sess "vram_free")) (a0 (info-i! sess "cuda_allocs")))
+    (graph-cycles! sess 100 nil)
+    (graph-cycles! sess 100 t)
+    (ok! sess "SYNC")
+    (let ((f1 (info-i! sess "vram_free")) (a1 (info-i! sess "cuda_allocs")))
+      (print (cat "  [P] cuMemGetInfo free delta over 200 cycles = " (str (fx- f0 f1)) " bytes, new cuMemAllocs = " (str (fx- a1 a0))))
+      (check "P vram_free reported" (fx> f0 0))
+      (check "P cuMemGetInfo delta == 0" (fx= f0 f1))
+      (check "P no new device allocations" (fx= a0 a1))
+      (check "P no live graphs" (fx= (info-i! sess "live_graphs") 0))))
+  (print "[PASS] P: 100x create->capture->run->free (+100 abort cycles) leaks 0 bytes")
+  t)
+
+;; ---------------------------------------------------------------------------
+;; [B] >4 GiB / >2^31 / >2^32-element tensors
+;; ---------------------------------------------------------------------------
+
+;; Returns the last k elements of a 16-bit tensor as f32 values (via COPY_STRIDED + CAST).
+(def tail16! (sess h n k) (!io !fs-ro !net !try)
+  (let* ((t (ok-i! sess (cat "COPY_STRIDED " (str h) " 1 " (str (fx- n k)) " " (str k) " 1 " (str k) " 0 1")))
+         (f (ok-i! sess (cat "CAST f32 " (str t))))
+         (v (must (rt/rt-download-f32 sess f) "dl tail")))
+    (rt/rt-free sess t) (rt/rt-free sess f)
+    v))
+
+(def test-big-tensors! (sess) (!io !fs !fs-ro !net !try)
+  (let* ((n (fx+ 4294967296 1024))
+         (src (ok-i! sess (cat "FILL bf16 " (str n) " 1.5"))))
+    ;; B1: bf16 -> f16 cast of > 2^32 elements (u32 thread index left the tail unwritten).
+    (let ((sent (ok-i! sess (cat "FILL f16 " (str n) " 7.0"))))
+      (rt/rt-free sess sent)
+      (let* ((d (ok-i! sess (cat "CAST f16 " (str src))))
+             (v (tail16! sess d n 64)))
+        (check "B1 CAST bf16->f16 tail beyond 2^32" (fx= (count-ne-go v 1.5 0 64 0) 0))
+        (rt/rt-free sess d)))
+    ;; B2: bf16 -> bf16 copy of > 2^32 elements.
+    (let ((sent (ok-i! sess (cat "FILL bf16 " (str n) " 7.0"))))
+      (rt/rt-free sess sent)
+      (let* ((d (ok-i! sess (cat "CAST bf16 " (str src))))
+             (v (tail16! sess d n 64)))
+        (check "B2 CAST bf16->bf16 tail beyond 2^32" (fx= (count-ne-go v 1.5 0 64 0) 0))
+        (rt/rt-free sess d)))
+    ;; B3: COPY_STRIDED iterating > 2^32 elements.
+    (let ((sent (ok-i! sess (cat "FILL bf16 " (str n) " 9.0"))))
+      (rt/rt-free sess sent)
+      (let* ((d (ok-i! sess (cat "COPY_STRIDED " (str src) " 1 0 " (str n) " 1 " (str n) " 0 1")))
+             (v (tail16! sess d n 64)))
+        (check "B3 COPY_STRIDED tail beyond 2^32" (fx= (count-ne-go v 1.5 0 64 0) 0))
+        (rt/rt-free sess d)))
+    (rt/rt-free sess src))
+  ;; B4: > 8 GiB f32 FILL + CAST to bf16 (n > 2^31), and the slot cap (S5 raised it to 64 GiB).
+  (let* ((m (fx+ 2147483648 77))
+         (a (ok-i! sess (cat "FILL f32 " (str m) " 2.25")))
+         (b (ok-i! sess (cat "CAST bf16 " (str a))))
+         (v (tail16! sess b m 32)))
+    (check "B4 f32->bf16 tail beyond 2^31" (fx= (count-ne-go v 2.25 0 32 0) 0))
+    (rt/rt-free sess a) (rt/rt-free sess b))
+  (expect-err! sess "ALLOC f32 17179869185" "exceeds limit")
+  ;; B5: BIAS_RELU_FWD + COPY_3D_TO_2D with B*C > 2^31 (32-bit flat index overflowed -> illegal address).
+  (let* ((bb (fx+ 2097152 3)) (c 1024) (bc (fx* bb c))
+         (x (ok-i! sess (cat "FILL f32 " (str bc) " -1.0")))
+         (bias (must (rt/rt-upload-f32 sess (make-ramp-f32 c -512.0)) "bias"))
+         (sent (ok-i! sess (cat "FILL f32 " (str bc) " 123.0")))
+         (_f (rt/rt-free sess sent))
+         (out (ok-i! sess (cat "ALLOC f32 " (str bc))))
+         (row (ok-i! sess (cat "ALLOC f32 " (str c)))))
+    (ok! sess (cat "BIAS_RELU_FWD " (str x) " " (str bias) " " (str out) " " (str bb) " " (str c) " 1"))
+    (ok! sess (cat "COPY_3D_TO_2D " (str out) " " (str row) " 1 " (str bb) " " (str c) " " (str (fx- bb 1))))
+    (let* ((v (must (rt/rt-download-f32 sess row) "dl row"))
+           (ex (make-relu-ramp-f32 c -513.0)))
+      (check "B5 BIAS_RELU_FWD last row beyond 2^31" (f64= (max-diff-go v ex 0 c 0.0) 0.0)))
+    ;; B6: RELU_BIAS_BWD over B*C > 2^31 (b*C + c overflowed int32).
+    (let* ((dy (ok-i! sess (cat "FILL f32 " (str bc) " 1.0")))
+           (db (ok-i! sess (cat "ALLOC f32 " (str c)))))
+      (ok! sess (cat "RELU_BIAS_BWD " (str dy) " " (str dy) " " (str out) " " (str db) " " (str bb) " " (str c) " 0"))
+      (let ((v (must (rt/rt-download-f32 sess db) "dl dbias")))
+        (check "B6 RELU_BIAS_BWD dbias over > 2^31 elements" (fx= (count-ne-go v (f64 bb) 0 c 0) 0)))
+      (rt/rt-free sess dy) (rt/rt-free sess db))
+    (rt/rt-free sess x) (rt/rt-free sess bias) (rt/rt-free sess out) (rt/rt-free sess row))
+  (alive! sess "B big tensors")
+  (print "[PASS] B: >4 GiB / >2^31 / >2^32-element FILL, CAST, COPY_STRIDED, BIAS_RELU, RELU_BIAS_BWD, COPY_3D_TO_2D")
+  t)
+
+(def ramp-go (i n base (v !f32-vec)) -> f32-vec
+  (if (fx>= i n) v
+    (let (((v1 !f32-vec) (put v i (f64+ base (f64 i))))) (ramp-go (fx+ i 1) n base v1))))
+
+;; [base, base+1, ...] as an f32 vector.
+(def make-ramp-f32 (n base)
+  (let (((v !f32-vec) (f32-vec-make n 0.0))) (ramp-go 0 n base v)))
+
+(def relu-ramp-go (i n base (v !f32-vec)) -> f32-vec
+  (if (fx>= i n) v
+    (let* ((x (f64+ base (f64 i)))
+           ((v1 !f32-vec) (put v i (if (f64> x 0.0) x 0.0))))
+      (relu-ramp-go (fx+ i 1) n base v1))))
+
+;; max(0, base + i) as an f32 vector.
+(def make-relu-ramp-f32 (n base)
+  (let (((v !f32-vec) (f32-vec-make n 0.0))) (relu-ramp-go 0 n base v)))
+
+;; ---------------------------------------------------------------------------
+;; [S] Host-side memory safety of the CUDA / CPU strided copy paths
+;; ---------------------------------------------------------------------------
+
+;; COPY_STRIDED bounds proof used unchecked int64 adds: offsets near INT64_MAX wrapped past the
+;; check and the kernel read / wrote far outside the buffers. Gaps in a strided output also
+;; leaked the previous owner's data from a recycled pool block.
+(def test-strided-safety! (sess) (!io !fs !fs-ro !net !try)
+  (let ((h (ok-i! sess "UPLOAD_INLINE bf16 1 0000")))
+    (expect-err! sess (cat "COPY_STRIDED " (str h) " 1 1 1 1 1 0 1") "ERR_BOUNDS")
+    (expect-err! sess (cat "COPY_STRIDED " (str h) " 1 9223372036854775807 4096 1 4096 0 1") "ERR_BOUNDS")
+    (expect-err! sess (cat "COPY_STRIDED " (str h) " 1 0 4096 0 1 9223372036854775807 1") "ERR_BOUNDS")
+    (rt/rt-free sess h))
+  (let ((secret (ok-i! sess "FILL bf16 32 7.0")))
+    (rt/rt-free sess secret)
+    (let* ((src (ok-i! sess "FILL bf16 1 1.0"))
+           (out (ok-i! sess (cat "COPY_STRIDED " (str src) " 1 0 1 1 32 0 1")))
+           (f (ok-i! sess (cat "CAST f32 " (str out))))
+           (v (must (rt/rt-download-f32 sess f) "dl gaps")))
+      (check "S strided element written" (f64= (at v 0) 1.0))
+      (check "S strided gaps zeroed (no stale pool data)" (fx= (count-ne-go v 0.0 1 32 0) 0))
+      (free-all! sess (list src out f))))
+  (let* ((src (ok-i! sess "UPLOAD_INLINE f32 2 0000c03f00002040"))
+         (dst (ok-i! sess "FILL f32 2 0.0")))
+    (ok! sess (cat "COPY_2D_SLICE " (str src) " " (str dst) " 2147483647 0 0 0 0 2"))
+    (let ((v (must (rt/rt-download-f32 sess dst) "dl")))
+      (check "S COPY_2D_SLICE B=INT32_MAX row chunks" (and (f64= (at v 0) 1.5) (f64= (at v 1) 2.5))))
+    (free-all! sess (list src dst)))
+  (alive! sess "S strided safety")
+  (print "[PASS] S1: CUDA COPY_STRIDED int64-overflow bounds bypass refused, output gaps zeroed")
+  t)
+
+;; CPU COPY_STRIDED with an extent-1 dim of stride INT64_MAX (signed-overflow UB in the odometer).
+(def test-cpu-strided! (rt-bin) (!io !fs !fs-ro !net !exec !try)
+  (let* ((sess (must (rt/rt-start rt-bin "cpu") "start cpu session"))
+         (h (ok-i! sess "ARANGE f32 6"))
+         (o (ok-i! sess (cat "COPY_STRIDED " (str h) " 2 1 1,3 9223372036854775807,2 3 0 3,1")))
+         (v (must (rt/rt-download-f32 sess o) "dl")))
+    (check "S2 CPU strided extent-1 huge stride" (and (f64= (at v 0) 1.0) (f64= (at v 1) 3.0) (f64= (at v 2) 5.0)))
+    (rt/rt-stop sess)
+    (print "[PASS] S2: CPU COPY_STRIDED extent-1 dim with INT64_MAX stride")
+    0))
+
+;; ---------------------------------------------------------------------------
+;; [R] RecSys PTX edge cases vs an f64 CPU reference
+;; ---------------------------------------------------------------------------
+
+;; Deterministic 31-bit LCG hash.
+(def hsh (x) (fxand (fx+ (fx* (fxand x 2147483647) 1103515245) 12345) 2147483647))
+
+(def zeros-go (n acc) (if (fx<= n 0) acc (zeros-go (fx- n 1) (cons 0.0 acc))))
+
+;; n zeros as an f64 vector.
+(def zeros64 (n) -> !f64-vec (f64-vec-from-list (zeros-go n nil)))
+
+(def fill-f32-go (i n seed scale (v !f32-vec)) -> f32-vec
+  (if (fx>= i n) v
+    (let* ((u (f64- (f64/ (f64 (fxmod (hsh (fx+ i seed)) 10000)) 5000.0) 1.0))
+           ((v1 !f32-vec) (put v i (f64* u scale))))
+      (fill-f32-go (fx+ i 1) n seed scale v1))))
+
+;; Seeded values in [-scale, scale) as an f32 vector.
+(def seeded-f32 (n seed scale)
+  (let (((v !f32-vec) (f32-vec-make n 0.0))) (fill-f32-go 0 n seed scale v)))
+
+(def list-i32-go (xs (v !i32-vec) i) -> i32-vec
+  (if (null xs) v (let (((v1 !i32-vec) (put v i (car xs)))) (list-i32-go (cdr xs) v1 (fx+ i 1)))))
+
+;; f64 list -> f32 vector.
+(def list-f32-go (xs (v !f32-vec) i) -> f32-vec
+  (if (null xs) v (let (((v1 !f32-vec) (put v i (car xs)))) (list-f32-go (cdr xs) v1 (fx+ i 1)))))
+
+(def list->f32v (xs) (let (((v !f32-vec) (f32-vec-make (length xs) 0.0))) (list-f32-go xs v 0)))
+
+(def list->i32v (xs) (let (((v !i32-vec) (i32-vec-make (length xs) 0))) (list-i32-go xs v 0)))
+
+(def list-i64-go (xs (v !i64-vec) i) -> i64-vec
+  (if (null xs) v (let (((v1 !i64-vec) (put v i (car xs)))) (list-i64-go (cdr xs) v1 (fx+ i 1)))))
+
+(def list->i64v (xs) (let (((v !i64-vec) (i64-vec-make (length xs) 0))) (list-i64-go xs v 0)))
+
+(def row-offs-go (ts cur acc)
+  (if (null ts) (cons cur (reverse acc)) (row-offs-go (cdr ts) (fx+ cur (car ts)) (cons cur acc))))
+
+;; Bag lengths for all B*T bags (every empty-mod-th bag is empty when empty-mod > 0).
+(def bag-lens-go (j nb bag-max empty-mod acc)
+  (if (fx>= j nb) (reverse acc)
+    (let ((l (if (or (fx= bag-max 0) (and (fx> empty-mod 0) (fx= (fxmod j empty-mod) 0)))
+               0
+               (fxmod (hsh (fx+ (fx* j 7) 1)) (fx+ bag-max 1)))))
+      (bag-lens-go (fx+ j 1) nb bag-max empty-mod (cons l acc)))))
+
+(def prefix-go (ls cur acc) (if (null ls) (reverse (cons cur acc)) (prefix-go (cdr ls) (fx+ cur (car ls)) (cons cur acc))))
+
+;; One index value for global position k of table size sz (dup-heavy and invalid variants).
+(def gen-index (k sz dup bad)
+  (if (and bad (fx= (fxmod k 5) 3))
+    (let ((w (fxmod (fx/ k 5) 4)))
+      (cond ((fx= w 0) -1) ((fx= w 1) sz) ((fx= w 2) 1000000) (t 2147483647)))
+    (fxmod (hsh (fx+ (fx* k 13) 5)) (if dup 3 sz))))
+
+(def gen-bag-go (k e sz dup bad acc)
+  (if (fx>= k e) acc (gen-bag-go (fx+ k 1) e sz dup bad (cons (gen-index k sz dup bad) acc))))
+
+(def gen-idx-go (j nb b offs sizes-v dup bad acc)
+  (if (fx>= j nb) (reverse acc)
+    (let ((sz (at sizes-v (fx/ j b))))
+      (gen-idx-go (fx+ j 1) nb b offs sizes-v dup bad
+                  (gen-bag-go (at offs j) (at offs (fx+ j 1)) sz dup bad acc)))))
+
+;; acc[dst+d] += scale * src[srcb+d] for d < dd.
+(def axpy-row ((acc !f64-vec) dst src srcb scale d dd) -> !f64-vec
+  (if (fx>= d dd) acc
+    (axpy-row (put acc (fx+ dst d) (f64+ (at acc (fx+ dst d)) (f64* scale (at src (fx+ srcb d)))))
+              dst src srcb scale (fx+ d 1) dd)))
+
+(def scale-row ((acc !f64-vec) dst s d dd) -> !f64-vec
+  (if (fx>= d dd) acc (scale-row (put acc (fx+ dst d) (f64* (at acc (fx+ dst d)) s)) dst s (fx+ d 1) dd)))
+
+;; Valid global row for index i of table t, or -1 (kernel skips invalid indices).
+(def global-row (i t tcnt ro total)
+  (let* ((r0 (at ro t))
+         (rows-t (fx- (if (fx< (fx+ t 1) tcnt) (at ro (fx+ t 1)) total) r0)))
+    (if (and (fx>= i 0) (fx< i rows-t)) (fx+ r0 i) -1)))
+
+(def ref-fwd-bag ((out !f64-vec) k e t tcnt ro total idx tables d dst) -> !f64-vec
+  (if (fx>= k e) out
+    (let ((r (global-row (at idx k) t tcnt ro total)))
+      (if (fx< r 0)
+        (ref-fwd-bag out (fx+ k 1) e t tcnt ro total idx tables d dst)
+        (ref-fwd-bag (axpy-row out dst tables (fx* r d) 1.0 0 d) (fx+ k 1) e t tcnt ro total idx tables d dst)))))
+
+(def ref-g-bag ((g !f64-vec) k e t tcnt ro total idx dout d src scale) -> !f64-vec
+  (if (fx>= k e) g
+    (let ((r (global-row (at idx k) t tcnt ro total)))
+      (if (fx< r 0)
+        (ref-g-bag g (fx+ k 1) e t tcnt ro total idx dout d src scale)
+        (ref-g-bag (axpy-row g (fx* r d) dout src scale 0 d) (fx+ k 1) e t tcnt ro total idx dout d src scale)))))
+
+(def ref-touch-bag ((tv !f64-vec) k e t tcnt ro total idx) -> !f64-vec
+  (if (fx>= k e) tv
+    (let ((r (global-row (at idx k) t tcnt ro total)))
+      (ref-touch-bag (if (fx< r 0) tv (put tv r 1.0)) (fx+ k 1) e t tcnt ro total idx))))
+
+;; Reference TBE forward: sum/mean pooling into out[b, 1 + t, :].
+(def ref-out-go (j nb b tcnt d f-cnt mean ro total offs idx tables (out !f64-vec)) -> !f64-vec
+  (if (fx>= j nb) out
+    (let* ((t (fx/ j b)) (bi (fxmod j b))
+           (s0 (at offs j)) (e0 (at offs (fx+ j 1))) (n (fx- e0 s0))
+           (dst (fx* (fx+ (fx* bi f-cnt) (fx+ 1 t)) d)))
+      (ref-out-go (fx+ j 1) nb b tcnt d f-cnt mean ro total offs idx tables
+                  (if (and mean (fx> n 0))
+                    (scale-row (ref-fwd-bag out s0 e0 t tcnt ro total idx tables d dst) dst (f64/ 1.0 (f64 n)) 0 d)
+                    (ref-fwd-bag out s0 e0 t tcnt ro total idx tables d dst))))))
+
+;; Reference per-row gradient accumulation (bag grad / bag length in mean mode).
+(def ref-g-go (j nb b tcnt d f-cnt mean ro total offs idx dout (g !f64-vec)) -> !f64-vec
+  (if (fx>= j nb) g
+    (let* ((t (fx/ j b)) (bi (fxmod j b))
+           (s0 (at offs j)) (e0 (at offs (fx+ j 1))) (n (fx- e0 s0))
+           (src (fx* (fx+ (fx* bi f-cnt) (fx+ 1 t)) d))
+           (gs (if (and mean (fx> n 0)) (f64/ 1.0 (f64 n)) 1.0)))
+      (ref-g-go (fx+ j 1) nb b tcnt d f-cnt mean ro total offs idx dout
+                (ref-g-bag g s0 e0 t tcnt ro total idx dout d src gs)))))
+
+(def ref-touch-go (j nb b tcnt ro total offs idx (tv !f64-vec)) -> !f64-vec
+  (if (fx>= j nb) tv
+    (ref-touch-go (fx+ j 1) nb b tcnt ro total offs idx
+                  (ref-touch-bag tv (at offs j) (at offs (fx+ j 1)) (fx/ j b) tcnt ro total idx))))
+
+(def sumsq-go (g base d dd acc)
+  (if (fx>= d dd) acc (sumsq-go g base (fx+ d 1) dd (f64+ acc (f64* (at g (fx+ base d)) (at g (fx+ base d)))))))
+
+;; Exact RowWiseAdagrad weights on touched rows: w -= lr * g / (sqrt(mean(g^2)) + eps).
+(def ref-w-go (r total d g touch lr eps (w !f64-vec)) -> !f64-vec
+  (cond
+    ((fx>= r total) w)
+    ((f64= (at touch r) 0.0) (ref-w-go (fx+ r 1) total d g touch lr eps w))
+    (t
+     (let* ((m (f64/ (sumsq-go g (fx* r d) 0 d 0.0) (f64 d)))
+            (step (f64/ lr (f64+ (f64sqrt m) eps))))
+       (ref-w-go (fx+ r 1) total d g touch lr eps (axpy-row w (fx* r d) g (fx* r d) (f64- 0.0 step) 0 d))))))
+
+;; Row accumulators after one step from zero: acc = mean(g^2) on touched rows.
+(def ref-acc-go (r total d g touch (acc !f64-vec)) -> !f64-vec
+  (if (fx>= r total) acc
+    (ref-acc-go (fx+ r 1) total d g touch
+                (if (f64= (at touch r) 0.0) acc (put acc r (f64/ (sumsq-go g (fx* r d) 0 d 0.0) (f64 d)))))))
+
+(def f32->f64v-go (v i n acc) (if (fx>= i n) (reverse acc) (f32->f64v-go v (fx+ i 1) n (cons (at v i) acc))))
+
+;; f64 copy of an f32 vector (fresh, uniquely owned).
+(def f64v-of-f32 (v) -> !f64-vec (f64-vec-from-list (f32->f64v-go v 0 (f32-vec-len v) nil)))
+
+;; Max error over the pooled columns of out ([B, F, D] with column 0 untouched).
+(def out-err-go (got ref i n d f-cnt mx)
+  (if (fx>= i n) mx
+    (let ((col (fxmod (fx/ i d) f-cnt)))
+      (out-err-go got ref (fx+ i 1) n d f-cnt
+                  (if (fx= col 0) mx (let ((e (absf (f64- (at got i) (at ref i))))) (if (f64> e mx) e mx)))))))
+
+;; max |a-b| / max(1, |b|).
+(def rel-err-go (a b i n mx)
+  (if (fx>= i n) mx
+    (let* ((den (let ((ab (absf (at b i)))) (if (f64> ab 1.0) ab 1.0)))
+           (e (f64/ (absf (f64- (at a i) (at b i))) den)))
+      (rel-err-go a b (fx+ i 1) n (if (f64> e mx) e mx)))))
+
+(def next-pow2-go (p x) (if (fx> p x) p (next-pow2-go (fx* p 2) x)))
+
+(def free-all! (sess hs) (!io !net !try) (if (null hs) t (progn (rt/rt-free sess (car hs)) (free-all! sess (cdr hs)))))
+
+;; Runs TBE_FWD + TBE_BWD_ADAGRAD for one configuration on the GPU and checks it against
+;; the f64 reference; returns (fwd-err w-err acc-rel-err).
+(def run-tbe-case! (sess name b tcnt d sizes bag-max mean empty-mod dup bad lr ht-exact) (!io !fs !fs-ro !net !try)
+  (let* ((eps 0.001) (f-cnt (fx+ tcnt 1))
+         (ro-pr (row-offs-go sizes 0 nil)) (total (car ro-pr)) (ro-l (cdr ro-pr))
+         (ro (list->i64v ro-l)) (sizes-v (list->i64v sizes))
+         (nb (fx* b tcnt))
+         (offs-l (prefix-go (bag-lens-go 0 nb bag-max empty-mod nil) 0 nil))
+         (offs (list->i64v offs-l))
+         (idx-l (gen-idx-go 0 nb b offs sizes-v dup bad nil))
+         (idx (list->i64v idx-l))
+         (nnz (length idx-l))
+         (tables (seeded-f32 (fx* total d) 101 0.05))
+         (dout (seeded-f32 (fx* (fx* b f-cnt) d) 999 1.0))
+         (uniq (if (fx< nnz total) nnz total))
+         (max-active (if (fx< uniq 1) 1 uniq))
+         (ht-cap (if ht-exact (next-pow2-go 2 uniq) (next-pow2-go 2 (fx* uniq 4))))
+         (ref-out (ref-out-go 0 nb b tcnt d f-cnt mean ro total offs idx tables (zeros64 (fx* (fx* b f-cnt) d))))
+         (ref-g (ref-g-go 0 nb b tcnt d f-cnt mean ro total offs idx dout (zeros64 (fx* total d))))
+         (ref-touch (ref-touch-go 0 nb b tcnt ro total offs idx (zeros64 total)))
+         (ref-w (ref-w-go 0 total d ref-g ref-touch lr eps (f64v-of-f32 tables)))
+         (ref-acc (ref-acc-go 0 total d ref-g ref-touch (zeros64 total)))
+         (th (must (rt/rt-upload-f32 sess tables) "tables"))
+         (roh (must (rt/rt-upload-i64 sess ro) "row_offs"))
+         (ih (if (fx> nnz 0) (must (rt/rt-upload-i32 sess (list->i32v idx-l)) "indices") (ok-i! sess "ALLOC i32 0")))
+         (oh (must (rt/rt-upload-i32 sess (list->i32v offs-l)) "offsets"))
+         (out (ok-i! sess (cat "FILL f32 " (str (fx* (fx* b f-cnt) d)) " 9.0")))
+         (dh (must (rt/rt-upload-f32 sess dout) "dout"))
+         (acc (ok-i! sess (cat "FILL f32 " (str total) " 0.0")))
+         (hk (ok-i! sess (cat "ALLOC i32 " (str ht-cap))))
+         (hs (ok-i! sess (cat "ALLOC i32 " (str ht-cap))))
+         (ar (ok-i! sess (cat "ALLOC i32 " (str max-active))))
+         (ac (ok-i! sess "ALLOC i32 1"))
+         (ns (ok-i! sess (cat "ALLOC i32 " (str (if (fx> nnz 0) nnz 1)))))
+         (ag (ok-i! sess (cat "ALLOC f32 " (str (fx* max-active d)))))
+         (dims (cat (str b) " " (str tcnt) " " (str d) " " (str f-cnt) " 1 " (if mean "1" "0"))))
+    (ok! sess (cat "TBE_FWD " (str th) " " (str roh) " " (str ih) " " (str oh) " " (str out) " " dims))
+    (let* ((got-out (must (rt/rt-download-f32 sess out) "dl out"))
+           (fwd-err (out-err-go got-out ref-out 0 (fx* (fx* b f-cnt) d) d f-cnt 0.0)))
+      (ok! sess (string-join (list "TBE_BWD_ADAGRAD" (str th) (str acc) (str roh) (str ih) (str oh) (str dh)
+                                   (str hk) (str hs) (str ar) (str ac) (str ns) (str ag) dims
+                                   (str ht-cap) (str max-active) (str lr) (str eps)) " "))
+      (let* ((got-w (must (rt/rt-download-f32 sess th) "dl w"))
+             (got-a (must (rt/rt-download-f32 sess acc) "dl acc"))
+             (w-err (max-diff-go got-w ref-w 0 (fx* total d) 0.0))
+             (a-err (rel-err-go got-a ref-acc 0 total 0.0)))
+        (free-all! sess (list th roh ih oh out dh acc hk hs ar ac ns ag))
+        (print (cat "  [R] " name ": nnz=" (str nnz) " fwd_err=" (fmt-e fwd-err) " w_err=" (fmt-e w-err) " acc_rel_err=" (fmt-e a-err)))
+        (check (cat "R " name " TBE_FWD parity") (f64< fwd-err 0.00001))
+        (check (cat "R " name " RowWiseAdagrad weights parity") (f64< w-err 0.00001))
+        (check (cat "R " name " RowWiseAdagrad accumulator parity") (f64< a-err 0.00001))
+        (list fwd-err w-err a-err)))))
+
+(def iota-go (i n acc) (if (fx>= i n) (reverse acc) (iota-go (fx+ i 1) n (cons i acc))))
+
+(def rep-list (x n acc) (if (fx<= n 0) acc (rep-list x (fx- n 1) (cons x acc))))
+
+(def test-recsys-tbe! (sess) (!io !fs !fs-ro !net !try)
+  ;;                   name          B    T   D   sizes                    bag mean  empty dup bad lr   ht-exact
+  (run-tbe-case! sess "B1-T1-D1"     1    1   1   '(5)                     3   nil   0     nil nil 0.02 nil)
+  (run-tbe-case! sess "B1-T1-D3"     1    1   3   '(5)                     3   t     0     nil nil 0.02 nil)
+  (run-tbe-case! sess "B4096-T1-D17" 4096 1   17  '(1000)                  4   nil   0     nil nil 0.02 nil)
+  (run-tbe-case! sess "B64-T64-D128" 64   64  128 (rep-list 50 64 nil)     3   t     0     nil nil 0.02 nil)
+  (run-tbe-case! sess "B32-T4-D256"  32   4   256 '(300 7 1 90)            5   nil   0     nil nil 0.02 nil)
+  ;; Duplicate-heavy D=256 (8 warps): exposes the row_acc read/write race in RowWiseAdagrad.
+  (run-tbe-case! sess "dup-D256"     512  2   256 '(2000 2000)             8   nil   0     t   nil 0.02 nil)
+  (run-tbe-case! sess "dup-D256-b"   512  2   256 '(2000 2000)             8   nil   0     t   nil 0.02 nil)
+  (run-tbe-case! sess "empty-bags"   128  3   17  '(40 40 40)              4   t     3     nil nil 0.02 nil)
+  (run-tbe-case! sess "all-empty"    64   3   8   '(10 10 10)              0   nil   0     nil nil 0.02 nil)
+  ;; Out-of-range / negative indices used to fault (illegal address) or corrupt VRAM.
+  (run-tbe-case! sess "bad-indices"  64   4   16  '(20 30 40 50)           5   nil   0     nil t   0.02 nil)
+  (run-tbe-case! sess "lr0"          64   2   32  '(100 100)               3   nil   0     nil nil 0.0  nil)
+  (run-tbe-case! sess "ht-load~1"    128  2   8   '(1000 1000)             4   nil   0     nil nil 0.02 t)
+  (alive! sess "R TBE")
+  (print "[PASS] R1: TBE fwd + sparse RowWiseAdagrad parity across 12 edge configurations")
+  t)
+
+;; Operand validation: undersized hash tables / slots must be refused, not hang the GPU or write OOB.
+(def test-recsys-validation! (sess) (!io !fs !fs-ro !net !try !dyn)
+  (let* ((tables (ok-i! sess "FILL f32 80 0.5"))        ; 10 rows x D=8
+         (ro (must (rt/rt-upload-i64 sess (list->i64v '(0))) "ro"))
+         (idx (must (rt/rt-upload-i32 sess (list->i32v '(1 2 3 4 5 6 7 8))) "idx"))
+         (offs (must (rt/rt-upload-i32 sess (list->i32v '(0 2 4 6 8))) "offs"))
+         (out (ok-i! sess "ALLOC f32 64"))                ; B=4, F=2, D=8
+         (small (ok-i! sess "ALLOC f32 8"))
+         (offs-i64 (must (rt/rt-upload-i64 sess (list->i64v '(0 2 4 6 8))) "offs64"))
+         (acc (ok-i! sess "FILL f32 10 0.0"))
+         (hk2 (ok-i! sess "ALLOC i32 8")) (hs2 (ok-i! sess "ALLOC i32 8"))
+         (hk (ok-i! sess "ALLOC i32 32")) (hs (ok-i! sess "ALLOC i32 32"))
+         (ar (ok-i! sess "ALLOC i32 8")) (ac (ok-i! sess "ALLOC i32 1"))
+         (ns (ok-i! sess "ALLOC i32 8")) (ag (ok-i! sess "ALLOC f32 64"))
+         (fwd (lambda (o offs-h) (cat "TBE_FWD " (str tables) " " (str ro) " " (str idx) " " (str offs-h) " " (str o) " 4 1 8 2 1 0")))
+         (bwd (lambda (k s cap act) (string-join (list "TBE_BWD_ADAGRAD" (str tables) (str acc) (str ro) (str idx) (str offs) (str out)
+                                                    (str k) (str s) (str ar) (str ac) (str ns) (str ag)
+                                                    "4 1 8 2 1 0" (str cap) (str act) "0.1" "0.001") " "))))
+    (ok! sess (funcall fwd out offs))
+    (expect-err! sess (funcall fwd small offs) "out/dout")
+    (expect-err! sess (funcall fwd out offs-i64) "offsets")
+    (expect-err! sess "TBE_FWD 1 2 3 4 5 4 1 8 2 1 0" "ERR_INVALID_ARG")
+    ;; ht_cap 8 with 8 unique rows has no empty bucket: the CAS probe would spin forever.
+    (expect-err! sess (funcall bwd hk2 hs2 8 8) "ht_cap")
+    (expect-err! sess (funcall bwd hk hs 32 4) "max_active")
+    (expect-err! sess (funcall bwd hk hs 24 8) "ht_cap")
+    (ok! sess (funcall bwd hk hs 32 8))
+    (expect-err! sess (cat "BIAS_RELU_FWD " (str small) " " (str small) " " (str out) " 4 8 1") "operand x")
+    (expect-err! sess (cat "DLRM_INTERACT_BWD " (str out) " " (str out) " " (str out) " 2 4 8 1") "F*(F-1)/2")
+    (expect-err! sess (cat "COPY_2D_SLICE " (str small) " " (str out) " 4 8 0 16 0 8") "operand src")
+    (expect-err! sess (cat "ADAM_STEP " (str small) " " (str small) " " (str small) " " (str small) " " (str ac) " 0.1 0.9 0.999 1e-8 0 0") "step_buf")
+    (expect-err! sess (cat "DLRM_INTERACT_BWD " (str out) " " (str out) " " (str out) " 1 46341 1 1073720970") "ERR_INVALID_ARG")
+    (free-all! sess (list tables ro idx offs out small offs-i64 acc hk2 hs2 hk hs ar ac ns ag)))
+  ;; Overlapping bags (offsets 0,64,0,64,...) let T tables each walk all 64 indices, so unique rows
+  ;; exceed the host bound: device-side probe / active-slot caps must keep it bounded.
+  (let* ((tcnt 5) (n 64) (d 4) (total (fx* n tcnt))
+         (tables (ok-i! sess (cat "FILL f32 " (str (fx* total d)) " 0.0")))
+         (acc (ok-i! sess (cat "FILL f32 " (str total) " 0.0")))
+         (ro (must (rt/rt-upload-i64 sess (list->i64v (list 0 64 128 192 256))) "ro"))
+         (idx (must (rt/rt-upload-i32 sess (list->i32v (iota-go 0 n nil))) "idx"))
+         (offs (must (rt/rt-upload-i32 sess (list->i32v (list 0 64 0 64 0 64))) "offs"))
+         (dout (ok-i! sess (cat "FILL f32 " (str (fx* tcnt d)) " 1.0")))
+         (hk (ok-i! sess "ALLOC i32 128")) (hs (ok-i! sess "ALLOC i32 128"))
+         (ar (ok-i! sess "ALLOC i32 64")) (ac (ok-i! sess "ALLOC i32 1"))
+         (ns (ok-i! sess "ALLOC i32 64")) (ag (ok-i! sess (cat "ALLOC f32 " (str (fx* 64 d))))))
+    (ok! sess (string-join (list "TBE_BWD_ADAGRAD" (str tables) (str acc) (str ro) (str idx) (str offs) (str dout)
+                                 (str hk) (str hs) (str ar) (str ac) (str ns) (str ag)
+                                 "1" (str tcnt) (str d) (str tcnt) "0" "0" "128" "64" "0.1" "0.001") " "))
+    (ok! sess "SYNC")
+    (free-all! sess (list tables acc ro idx offs dout hk hs ar ac ns ag)))
+  (alive! sess "R validation")
+  (print "[PASS] R2: RecSys operand validation (no GPU hang / OOB on undersized ht_cap, max_active, slots, dtypes)")
+  t)
+
+;; Hinge with uniform labels / singleton sessions contributes nothing; Adam lr=0 is a no-op,
+;; beta1=0 / wd=0 match the closed form.
+(def test-recsys-losses-optim! (sess) (!io !fs !fs-ro !net !try)
+  (let* ((logits (must (rt/rt-upload-f32 sess (seeded-f32 8 3 2.0)) "lg"))
+         (same (ok-i! sess "FILL f32 8 1.0"))
+         (sid-same (ok-i! sess "FILL i32 8 7"))
+         (sid-uniq (must (rt/rt-upload-i32 sess (list->i32v '(0 1 2 3 4 5 6 7))) "sid"))
+         (labels-mix (must (rt/rt-upload-f32 sess (seeded-f32 8 11 1.0)) "lab"))
+         (dl (ok-i! sess "FILL f32 8 0.25"))
+         (loss (ok-i! sess "FILL f32 1 0.0")))
+    (ok! sess (cat "HINGE_FWD_BWD " (str logits) " " (str same) " " (str sid-same) " " (str dl) " " (str loss) " 8 inf"))
+    (ok! sess (cat "HINGE_FWD_BWD " (str logits) " " (str labels-mix) " " (str sid-uniq) " " (str dl) " " (str loss) " 8 inf"))
+    (let ((g (must (rt/rt-download-f32 sess dl) "dl")) (l (must (rt/rt-download-f32 sess loss) "loss")))
+      (check "R3 hinge uniform labels / singleton sessions: dlogits untouched" (fx= (count-ne-go g 0.25 0 8 0) 0))
+      (check "R3 hinge loss stays 0" (f64= (at l 0) 0.0)))
+    (free-all! sess (list logits same sid-same sid-uniq labels-mix dl loss)))
+  ;; Adam: step_buf = [bc1, bc2, beta1^t, beta2^t] starting from [*, *, 1, 1].
+  (let* ((p (ok-i! sess "FILL f32 1000 1.0"))
+         (g (must (rt/rt-upload-f32 sess (seeded-f32 1000 5 1.0)) "g"))
+         (m (ok-i! sess "FILL f32 1000 0.0")) (v (ok-i! sess "FILL f32 1000 0.0"))
+         (m2 (ok-i! sess "FILL f32 1000 0.0")) (v2 (ok-i! sess "FILL f32 1000 0.0"))
+         (sb (ok-i! sess "UPLOAD_INLINE f32 4 0000803f0000803f0000803f0000803f")))
+    (ok! sess (cat "ADAM_ADVANCE " (str sb) " 0.0 0.999"))
+    (ok! sess (cat "ADAM_STEP " (str p) " " (str g) " " (str m) " " (str v) " " (str sb) " 0.0 0.0 0.999 1e-8 0.0 0"))
+    (let ((pv (must (rt/rt-download-f32 sess p) "p")))
+      (check "R4 Adam lr=0 leaves params unchanged" (fx= (count-ne-go pv 1.0 0 1000 0) 0)))
+    ;; beta1=0, wd=0, first step on fresh moments: p -= lr * g / (|g| + eps) ~= lr * sign(g).
+    (ok! sess (cat "ADAM_STEP " (str p) " " (str g) " " (str m2) " " (str v2) " " (str sb) " 0.01 0.0 0.999 1e-8 0.0 0"))
+    (let* ((pv (must (rt/rt-download-f32 sess p) "p")) (gv (must (rt/rt-download-f32 sess g) "g"))
+           (e0 (absf (f64- (at pv 0) (f64- 1.0 (if (f64> (at gv 0) 0.0) 0.01 -0.01))))))
+      (check (cat "R4 Adam beta1=0 first step closed form, err=" (str e0)) (f64< e0 0.0001)))
+    (free-all! sess (list p g m v m2 v2 sb)))
+  (alive! sess "R losses/optim")
+  (print "[PASS] R3/R4: hinge uniform labels + singleton sessions, Adam lr=0 / beta1=0 / wd=0")
+  t)
+
+;; ---------------------------------------------------------------------------
+;; [N] 2-GPU NCCL edge cases (one worker process per GPU)
+;; ---------------------------------------------------------------------------
+
+(def nan-p (x) (not (f64= x x)))
+
+;; One element comparison where NaN only matches NaN and infinities/signed zeros compare exactly.
+(def same-f (a b) (if (nan-p b) (nan-p a) (f64= a b)))
+
+(def check-vec-go (label got exp i n)
+  (if (fx>= i n) t
+    (progn (check (cat label " elem " (str i) ": got " (str (at got i)) " expected " (str (nth i exp)))
+                  (same-f (at got i) (nth i exp)))
+           (check-vec-go label got exp (fx+ i 1) n))))
+
+;; Non-aligned element counts through ALLREDUCE / ALLGATHER / BROADCAST (+ REDUCESCATTER when even).
+(def nccl-sizes! (sess pg rank sizes seq) (!io !fs !fs-ro !net !try)
+  (if (null sizes) seq
+    (let* ((n (car sizes))
+           (h (ok-i! sess (cat "FILL f32 " (str n) " " (if (fx= rank 0) "1.0" "2.0"))))
+           (hs (must (rt/rt-dist-allreduce sess pg seq "sum" h) "allreduce"))
+           (vs (must (rt/rt-download-f32 sess hs) "dl sum"))
+           (hg (must (rt/rt-dist-allgather sess pg (fx+ seq 1) h) "allgather"))
+           (vg (must (rt/rt-download-f32 sess hg) "dl gather"))
+           (hb (must (rt/rt-dist-broadcast sess pg (fx+ seq 2) 1 h) "broadcast"))
+           (vb (must (rt/rt-download-f32 sess hb) "dl bcast")))
+      (check (cat "N allreduce n=" (str n)) (and (fx= (f32-vec-len vs) n) (fx= (count-ne-go vs 3.0 0 n 0) 0)))
+      (check (cat "N allgather n=" (str n)) (and (fx= (f32-vec-len vg) (fx* 2 n))
+                                                 (fx= (count-ne-go vg 1.0 0 n 0) 0)
+                                                 (fx= (fx- (fx* 2 n) n) (fx- (fx* 2 n) (count-ne-go vg 2.0 0 (fx* 2 n) 0)))))
+      (check (cat "N broadcast n=" (str n)) (fx= (count-ne-go vb 2.0 0 n 0) 0))
+      (if (fx= (fxmod n 2) 0)
+        (let* ((hr (must (rt/rt-dist-reducescatter sess pg (fx+ seq 3) "sum" h) "reducescatter"))
+               (vr (must (rt/rt-download-f32 sess hr) "dl rs")))
+          (check (cat "N reducescatter n=" (str n)) (and (fx= (f32-vec-len vr) (fx/ n 2)) (fx= (count-ne-go vr 3.0 0 (fx/ n 2) 0) 0)))
+          (rt/rt-free sess hr))
+        ;; A non-divisible count reduces onto floor shards [r*n/2, (r+1)*n/2) (S17 uneven
+        ;; grouped ncclReduce) on every rank, so no peer can hang.
+        (let* ((lo (fx/ (fx* rank n) 2))
+               (cnt (fx- (fx/ (fx* (fx+ rank 1) n) 2) lo))
+               (hr (must (rt/rt-dist-reducescatter sess pg (fx+ seq 3) "sum" h) "uneven reducescatter"))
+               (vr (must (rt/rt-download-f32 sess hr) "dl uneven rs")))
+          (check (cat "N reducescatter n=" (str n) " floor shard")
+                 (and (fx= (f32-vec-len vr) cnt) (fx= (count-ne-go vr 3.0 0 cnt 0) 0)))
+          (rt/rt-free sess hr)))
+      (free-all! sess (list h hs hg hb))
+      (nccl-sizes! sess pg rank (cdr sizes) (fx+ seq 4)))))
+
+(def inf+ () (f64/ 1.0 0.0))
+(def inf- () (f64/ -1.0 0.0))
+(def nanv () (f64- (inf+) (inf+)))
+
+;; bf16/f16 specials: Inf/-Inf/-0/NaN/max-finite/subnormal through sum and max.
+(def nccl-specials! (sess pg rank seq) (!io !fs !fs-ro !net !try)
+  (let* ((mine (if (fx= rank 0)
+                 (list (inf+) (inf-) -0.0 1.0 65504.0 0.0000001 (nanv) 3.0)
+                 (list 1.0 1.0 -0.0 (inf-) 65504.0 0.0000001 1.0 -3.0)))
+         (exp-max (list (inf+) 1.0 -0.0 1.0 65504.0 0.0000001 'skip 3.0)))
+    (map-dt-go (list "bf16" "f16") sess pg rank mine exp-max seq)))
+
+(def map-dt-go (dts sess pg rank mine exp-max seq) (!io !fs !fs-ro !net !try)
+  (if (null dts) seq
+    (let* ((dt (car dts))
+           (h (must (if (equal dt "bf16") (rt/rt-upload-bf16 sess mine) (rt/rt-upload-f16 sess mine)) "up half"))
+           (hs (must (rt/rt-dist-allreduce sess pg seq "sum" h) "sum half"))
+           (hm (must (rt/rt-dist-allreduce sess pg (fx+ seq 1) "max" h) "max half"))
+           (vs (dl-half! sess dt hs)) (vm (dl-half! sess dt hm))
+           (back (dl-half! sess dt h)))
+      ;; Expected values use the device's own rounding of the inputs.
+      (let* ((sub-v (at back 5))
+             (exp-sum (list (inf+) (inf-) -0.0 (inf-) (if (equal dt "f16") (inf+) (f64* 2.0 (at back 4)))
+                            (if (equal dt "f16") (f64+ sub-v sub-v) (f64* 2.0 sub-v)) (nanv) 0.0)))
+        (check-vec-go (cat "N " dt " sum specials") vs exp-sum 0 8)
+        (check-vec-go (cat "N " dt " max specials") vm (put-nth (put-nth exp-max 5 sub-v) 4 (at back 4)) 0 6)
+        (check (cat "N " dt " max elem 7") (f64= (at vm 7) 3.0)))
+      (free-all! sess (list h hs hm))
+      (map-dt-go (cdr dts) sess pg rank mine exp-max (fx+ seq 2)))))
+
+(def dl-half! (sess dt x) (!io !fs-ro !net !try)
+  (must (if (equal dt "bf16") (rt/rt-download-bf16 sess x) (rt/rt-download-f16 sess x)) "dl half"))
+
+(def put-nth (xs i v)
+  (cond
+    ((null xs) nil)
+    ((fx= i 0) (cons v (cdr xs)))
+    (t (cons (car xs) (put-nth (cdr xs) (fx- i 1) v)))))
+
+;; NCCL error paths: collectives refused mid-capture (group stays usable), NaN max semantics
+;; identical to the TCP backend, uneven ALLGATHER gathered in rank order on every rank (S17),
+;; and a seq mismatch reported on both ranks instead of being enqueued into NCCL.
+(def nccl-errors! (sess pg rank seq) (!io !fs !fs-ro !net !try)
+  (let ((h (ok-i! sess "FILL f32 4 1.0")))
+    (ok! sess "CGRAPH_BEGIN")
+    (let ((r (rt/rt-dist-allreduce sess pg seq "sum" h)))
+      (check (cat "N collective refused mid-capture: " (str r)) (eq (car r) 'err)))
+    (check "N capture aborted after refused collective" (fx= (info-i! sess "capturing") 0))
+    (let* ((hs (must (rt/rt-dist-allreduce sess pg (fx+ seq 1) "sum" h) "allreduce after capture"))
+           (v (must (rt/rt-download-f32 sess hs) "dl")))
+      (check "N group usable after refused capture collective" (fx= (count-ne-go v 2.0 0 4 0) 0))
+      (free-all! sess (list h hs))))
+  ;; max with NaN: one NaN operand yields the other value (NCCL fmax semantics, now on TCP too).
+  (let* ((mine (if (fx= rank 0) (list (nanv) 1.0 (nanv) 2.0) (list 1.0 (nanv) (nanv) -2.0)))
+         (h (must (rt/rt-upload-f32 sess (list->f32v mine)) "up nan"))
+         (hm (must (rt/rt-dist-allreduce sess pg (fx+ seq 2) "max" h) "max nan"))
+         (v (must (rt/rt-download-f32 sess hm) "dl")))
+    (check "N max(NaN, 1) == 1" (and (f64= (at v 0) 1.0) (f64= (at v 1) 1.0) (f64= (at v 3) 2.0)))
+    (check "N max(NaN, NaN) is NaN" (nan-p (at v 2)))
+    (free-all! sess (list h hm)))
+  ;; Uneven ALLGATHER (FSDP shards 7 vs 8): the schedule preflight shares both counts, then
+  ;; grouped broadcasts gather 7 + 8 = 15 elements in rank order on both ranks (S17).
+  (let* ((h (ok-i! sess (cat "FILL f32 " (if (fx= rank 0) "7" "8") " " (if (fx= rank 0) "1.0" "2.0"))))
+         (hg (must (rt/rt-dist-allgather sess pg (fx+ seq 3) h) "uneven allgather"))
+         (v (must (rt/rt-download-f32 sess hg) "dl uneven gather")))
+    (check "N uneven allgather gathers 7+8 in rank order"
+           (and (fx= (f32-vec-len v) 15) (fx= (count-ne-go v 1.0 0 7 0) 0) (fx= (count-ne-go v 2.0 7 15 0) 0)))
+    (free-all! sess (list h hg)))
+  ;; Seq mismatch: both ranks get ERR_DIST_SCHEDULE_MISMATCH (the group is then aborted).
+  (let* ((h (ok-i! sess "FILL f32 4 1.0"))
+         (r (rt/rt-dist-allreduce sess pg (if (fx= rank 0) (fx+ seq 4) (fx+ seq 9999)) "sum" h)))
+    (check (cat "N seq mismatch detected: " (str r)) (and (eq (car r) 'err) (fx>= (s/index-of (cdr r) "SCHEDULE_MISMATCH") 0)))
+    (rt/rt-free sess h))
+  (fx+ seq 5))
+
+;; numel mismatch (3 vs 2) on a fresh communicator: refused on both ranks instead of hanging.
+(def nccl-numel-mismatch! (sess rank port) (!io !fs !fs-ro !net !try)
+  (let* ((pg (must (rt/rt-dist-init sess 5 rank 2 "nccl" "127.0.0.1" port "s7_mismatch" 30000) "init mismatch"))
+         (h (ok-i! sess (cat "FILL f32 " (if (fx= rank 0) "3" "2") " 1.0")))
+         (r (rt/rt-dist-allreduce sess pg 1 "sum" h)))
+    (check (cat "N numel mismatch detected: " (str r)) (and (eq (car r) 'err) (fx>= (s/index-of (cdr r) "numel=") 0)))
+    (rt/rt-free sess h)
+    (must (rt/rt-dist-destroy sess pg) "destroy mismatch")
+    t))
+
+;; Repeated communicator init -> allreduce -> destroy cycles must not leak or wedge.
+(def nccl-cycles! (sess rank port k n) (!io !fs !fs-ro !net !try)
+  (if (fx>= k n) t
+    (let* ((pg (must (rt/rt-dist-init sess (fx+ 1 (fxmod k 3)) rank 2 "nccl" "127.0.0.1" port (cat "s7_cycle_" (str k)) 30000) "re-init"))
+           (h (ok-i! sess "FILL f32 17 1.0"))
+           (hs (must (rt/rt-dist-allreduce sess pg 1 "sum" h) "cycle allreduce"))
+           (v (must (rt/rt-download-f32 sess hs) "dl")))
+      (check (cat "N init/teardown cycle " (str k)) (fx= (count-ne-go v 2.0 0 17 0) 0))
+      (free-all! sess (list h hs))
+      (must (rt/rt-dist-destroy sess pg) "destroy")
+      (nccl-cycles! sess rank (fx+ port 1) (fx+ k 1) n))))
+
+(def nccl-worker! (rt-bin rank port) (!io !fs !fs-ro !net !exec !try !dyn)
+  (let* ((sess (must (rt/rt-start-device rt-bin "cuda" rank) "start"))
+         (pg (must (rt/rt-dist-init sess 0 rank 2 "nccl" "127.0.0.1" port "s7_gsd" 30000) "init"))
+         (s1 (nccl-sizes! sess pg rank (list 1 3 17 1023 16777217 16777216) 10))
+         (s2 (nccl-specials! sess pg rank (fx+ s1 10))))
+    (must (rt/rt-dist-barrier sess pg (fx+ s2 1)) "barrier")
+    (nccl-errors! sess pg rank (fx+ s2 10))
+    (must (rt/rt-dist-destroy sess pg) "destroy")
+    (nccl-numel-mismatch! sess rank (fx+ port 40))
+    (nccl-cycles! sess rank (fx+ port 1) 0 5)
+    (let ((v0 (info-i! sess "vram_free")))
+      (nccl-cycles! sess rank (fx+ port 20) 5 10)
+      (if (fx= rank 0) (print-err (cat "  [N] vram_free delta over 5 extra comm cycles = " (str (fx- v0 (info-i! sess "vram_free"))) " bytes")) nil))
+    (alive! sess "N worker")
+    (must (rt/rt-stop sess) "stop")
+    0))
+
+(def gpu-count () (!io !exec)
+  (let ((r (sh/exec-cmd (list "/usr/bin/nvidia-smi" "-L") nil)))
+    (if (and (fx= (at r 0) 0) (fx> (len (s/trim (at r 1))) 0)) (length (s/split-lines (s/trim (at r 1)))) 0)))
+
+;; TCP ports currently in LISTEN state (from ss -ltn), as a set map.
+(def listening-ports () (!io !exec)
+  (let ((r (sh/exec-cmd (list "/usr/sbin/ss" "-ltnH") nil)))
+    (if (not (fx= (at r 0) 0)) (map)
+      (listening-go (s/split-lines (at r 1)) (map)))))
+
+(def listening-go (lines acc)
+  (if (null lines) acc
+    (let* ((cols (s/split-ws (car lines)))
+           (local (if (fx>= (length cols) 4) (nth 3 cols) ""))
+           (c (s/last-index-of local ":"))
+           (p (if (fx< c 0) nil (s/parse-int-strict (sub local (fx+ c 1) (len local))))))
+      (listening-go (cdr lines) (if (null p) acc (put acc p t))))))
+
+(def window-free (busy base k)
+  (cond
+    ((fx>= k 64) t)
+    ((has busy (fx+ base k)) nil)
+    (t (window-free busy base (fx+ k 1)))))
+
+;; A base port below the ephemeral range whose 64-port window has no listener (the workers use
+;; base..base+63 for the communicator, init/teardown cycles and the mismatch case).
+(def pick-free-port-base () (!io !exec)
+  (let ((busy (listening-ports)))
+    (pick-go busy (fx+ 21000 (fx* 64 (fxmod (sys-time-ns) 100))) 0)))
+
+(def pick-go (busy base tries)
+  (cond ((fx>= tries 150) base)
+        ((window-free busy base 0) base)
+        (t (pick-go busy (if (fx> (fx+ base 64) 31000) 21000 (fx+ base 64)) (fx+ tries 1)))))
+
+(def test-nccl-2gpu! (rt-bin) (!io !fs !fs-ro !net !exec !try !dyn)
+  (let* ((self (car (sys-argv)))
+         (port (str (pick-free-port-base)))
+         (p0 (proc-spawn (list self "--call" "main" "--" "--role" "nccl-worker" "--rt" rt-bin "--rank" "0" "--port" port)))
+         (p1 (proc-spawn (list self "--call" "main" "--" "--role" "nccl-worker" "--rt" rt-bin "--rank" "1" "--port" port)))
+         (rc0 (proc-wait p0)) (rc1 (proc-wait p1)))
+    (check (cat "N rank 0 exit " (str rc0)) (fx= rc0 0))
+    (check (cat "N rank 1 exit " (str rc1)) (fx= rc1 0))
+    (print "[PASS] N: 2-GPU NCCL sizes 1/3/17/1023/16777217, bf16/f16 specials, capture/NaN/uneven/seq/numel error paths, 10x init/teardown")
+    t))
+
+;; ---------------------------------------------------------------------------
+;; Driver
+;; ---------------------------------------------------------------------------
+
+(def cli-get (args flag default-val)
+  (cond ((or (null args) (null (cdr args))) default-val)
+        ((equal (car args) flag) (car (cdr args)))
+        (t (cli-get (cdr args) flag default-val))))
+
+;; Runs one section on a fresh session (so a regression cannot cascade), recording failures.
+(def run-section! (rt-bin name body) (!io !fs !fs-ro !net !exec !try !dyn)
+  (let ((r (xa-try (lambda ()
+                     (let* ((sess (must (rt/rt-start-device rt-bin "cuda" 0) "start cuda session"))
+                            (res (xa-try (lambda () (funcall body sess)))))
+                       (rt/rt-stop sess)
+                       (if (eq (at res 0) 'ok) t (error (str (at res 1)))))))))
+    (if (eq (at r 0) 'ok) 0 (progn (print (cat "[FAIL] " name ": " (str (at r 1)))) 1))))
+
+;; Runs the 2-GPU NCCL section (worker processes own their sessions).
+(def run-nccl! (rt-bin) (!io !fs !fs-ro !net !exec !try !dyn)
+  (let ((r (xa-try (lambda () (test-nccl-2gpu! rt-bin)))))
+    (if (eq (at r 0) 'ok) 0 (progn (print (cat "[FAIL] N NCCL 2-GPU: " (str (at r 1)))) 1))))
+
+;; Runs every GPU stress/debug section (or one NCCL worker rank for --role nccl-worker); any failed section exits
+;; nonzero via tk/finish!, since --run main never maps a returned 1 to the exit status.
+(def main () -> i64 (!io !fs !fs-ro !net !exec !try !dyn)
+  (let* ((args (cdr (sys-argv)))
+         (role (cli-get args "--role" "main")))
+    (if (equal role "nccl-worker")
+      (nccl-worker! (cli-get args "--rt" "") (s/parse-int-strict (cli-get args "--rank" "0"))
+                    (s/parse-int-strict (cli-get args "--port" "30100")))
+      (let* ((_h (print "=== S7 GPU stress/debug regression suite (A100-80GB) ==="))
+             (rt-arg (cli-get args "--rt" ""))
+             (rt-bin (if (fx> (len rt-arg) 0) rt-arg (must (rt/rt-build-daemon "/tmp/out_bin_s7_gsd_rt" nil) "build alien-ml-rt")))
+             (sess0 (must (rt/rt-start-device rt-bin "cuda" 0) "start cuda session"))
+             (vram-total (info-i! sess0 "vram_total"))
+             (_st (rt/rt-stop sess0))
+             (skip-big (or (not (null (member "--skip-big" args))) (fx< vram-total 42949672960)))
+             (f1 (run-section! rt-bin "G graph recovery" (lambda (sess) (test-graph-recovery! sess))))
+             (f2 (run-section! rt-bin "P pool leak" (lambda (sess) (test-pool-leak! sess))))
+             (f3 (if skip-big
+                   (progn (print "[SKIP] B: >4 GiB tensors (--skip-big or < 40 GiB VRAM)") 0)
+                   (run-section! rt-bin "B big tensors" (lambda (sess) (test-big-tensors! sess)))))
+             (f4 (run-section! rt-bin "R1 TBE parity" (lambda (sess) (test-recsys-tbe! sess))))
+             (f5 (run-section! rt-bin "R2 RecSys validation" (lambda (sess) (test-recsys-validation! sess))))
+             (f6 (fx+ (run-section! rt-bin "R3/R4 losses/optim" (lambda (sess) (test-recsys-losses-optim! sess)))
+                      (fx+ (run-section! rt-bin "S1 strided safety" (lambda (sess) (test-strided-safety! sess)))
+                           (let ((r (xa-try (lambda () (test-cpu-strided! rt-bin)))))
+                             (if (eq (at r 0) 'ok) 0 (progn (print (cat "[FAIL] S2 CPU strided: " (str (at r 1)))) 1))))))
+             (f7 (cond ((not (null (member "--skip-nccl" args))) (progn (print "[SKIP] N: 2-GPU NCCL (--skip-nccl)") 0))
+                       ((fx< (gpu-count) 2) (progn (print "[SKIP] N: 2-GPU NCCL (fewer than 2 GPUs)") 0))
+                       (t (if (fx= 0 (run-nccl! rt-bin)) 0 1))))
+             (fails (fx+ (fx+ (fx+ f1 f2) (fx+ f3 f4)) (fx+ (fx+ f5 f6) f7))))
+        (tk/finish! (fx= fails 0) "GPU_STRESS_DEBUG_ALL_PASSED" (cat "GPU_STRESS_DEBUG_FAILED sections=" (str fails)))))))

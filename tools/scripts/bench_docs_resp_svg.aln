@@ -1,0 +1,1211 @@
+;;; tools/scripts/bench_docs_resp_svg.aln -- Mobile-first responsive Light/Dark SVG builders for update-bench-docs
+
+(module bench_docs_resp_svg
+  (export build-responsive-svgs svg-to-dark wrap-panel-svg emit-pair stack-panel-pair
+          resp-est-w resp-wrap-lines resp-wrap-card resp-emit-header resp-emit-badge
+          resp-emit-bar-row resp-emit-verbal-row resp-equalize-group equalize-svg-panels)
+  (import str :as s)
+  (import sjson :as j)
+  (import sh :as sh)
+  (import bench_docs_common)
+  (import bench_docs_svg :as bsvg)
+  (import bench_docs_stack_svg :as bstack)
+
+  ;; ===========================================================================
+  ;; Single-Pass Light-to-Dark Palette Mapper
+  ;; ===========================================================================
+
+  ;; Maps canonical light-mode benchmark SVG hex tokens to accessible GitHub Dark Mode colors.
+  (def- dark-hex-map ()
+    (put (put (put (put (put (put (put (put (put (put (put (put (put (put (put (put (put (put (put (map)
+      "#ffffff" "#0d1117")
+      "#f6f8fa" "#161b22")
+      "#d0d7de" "#30363d")
+      "#eaeef2" "#21262d")
+      "#1f2328" "#f0f6fc")
+      "#57606a" "#94a3b8")
+      "#6e7781" "#8b949e")
+      "#0f766e" "#2dd4bf")
+      "#14b8a6" "#5eead4")
+      "#ccfbf1" "#0f3d3b")
+      "#5eead4" "#14b8a6")
+      "#0284c7" "#38bdf8")
+      "#475569" "#94a3b8")
+      "#94a3b8" "#64748b")
+      "#b45309" "#f59e0b")
+      "#d97706" "#fbbf24")
+      "#16a34a" "#4ade80")
+      "#be185d" "#f472b6")
+      "#4f46e5" "#818cf8"))
+
+  ;; Tests whether byte b is an ASCII hexadecimal digit (0-9, a-f, A-F).
+  (def- hex-byte-p (b)
+    (or (and (fx>= b 48) (fx<= b 57))
+        (and (fx>= b 97) (fx<= b 102))
+        (and (fx>= b 65) (fx<= b 70))))
+
+  ;; Scans svg from pos to n in a single pass, remapping 7-byte #rrggbb tokens via cmap without double substitution.
+  (def- svg-dark-loop (svg i n last cmap acc)
+    (if (fx>= i n)
+      (let ((tail (if (fx< last n) (cons (sub svg last n) acc) acc)))
+        (bytes-concat (reverse tail)))
+      (let ((hit (bytes-find-byte svg i 35)))
+        (cond
+          ((or (fx< hit 0) (fx> (fx+ hit 7) n))
+           (bytes-concat (reverse (if (fx< last n) (cons (sub svg last n) acc) acc))))
+          ((and (hex-byte-p (byte svg (fx+ hit 1)))
+                (hex-byte-p (byte svg (fx+ hit 2)))
+                (hex-byte-p (byte svg (fx+ hit 3)))
+                (hex-byte-p (byte svg (fx+ hit 4)))
+                (hex-byte-p (byte svg (fx+ hit 5)))
+                (hex-byte-p (byte svg (fx+ hit 6))))
+           (let* ((tok (sub svg hit (fx+ hit 7)))
+                  (rep (get-or cmap tok nil)))
+             (if (null rep)
+               (svg-dark-loop svg (fx+ hit 1) n last cmap acc)
+               (let ((acc1 (if (fx> hit last) (cons (sub svg last hit) acc) acc)))
+                 (svg-dark-loop svg (fx+ hit 7) n (fx+ hit 7) cmap (cons rep acc1))))))
+          (t (svg-dark-loop svg (fx+ hit 1) n last cmap acc))))))
+
+  ;; Converts a light-mode benchmark SVG into its matching GitHub Dark Mode variant in one pass.
+  (def svg-to-dark (svg)
+    (svg-dark-loop svg 0 (len svg) 0 (dark-hex-map) nil))
+
+  ;; Emits a (light . dark) pair of (path . svg-text) outputs under bench-dir for stem.
+  (def emit-pair (bench-dir stem light-svg)
+    (list
+      (cons (sh/path-join bench-dir (cat stem "-light.svg")) light-svg)
+      (cons (sh/path-join bench-dir (cat stem "-dark.svg")) (svg-to-dark light-svg))))
+
+  ;; Wraps one fixed-height 382px panel emitter in a standalone 386px SVG card.
+  (def wrap-panel-svg (panel-h aria-title desc body-fn)
+    (let* ((h (fx+ (f64->int (f64-ceil panel-h)) 4))
+           (hs (str h))
+           (head (list
+                   (cat "<svg xmlns=\"http://www.w3.org/2000/svg\" viewBox=\"0 0 386 " hs
+                        "\" width=\"390\" height=\"" hs "\" role=\"img\" aria-label=\""
+                        (xesc aria-title) "\">")
+                   (cat "  <title>" (xesc aria-title) "</title>")
+                   (cat "  <desc>" (xesc desc) "</desc>")
+                   (cat "  <style>text { font-family: " (font-sans) "; }</style>")))
+           (acc (funcall body-fn 2.0 2.0 382.0 panel-h (reverse head))))
+      (bsvg/svg-finish acc)))
+
+  ;; ===========================================================================
+  ;; Mobile-First Typography Measurement & Line Wrapping (iPhone 13 >= 12px CSS)
+  ;; ===========================================================================
+
+  ;; Estimates glyph advance in ems for conservative SF Pro / Helvetica Neue SVG width checks.
+  (def- resp-char-em (b)
+    (cond
+      ((or (fx= b 32) (fx= b 33) (fx= b 39) (fx= b 44) (fx= b 46) (fx= b 58)
+           (fx= b 59) (fx= b 73) (fx= b 105) (fx= b 108) (fx= b 124) (fx= b 49))
+       0.34)
+      ((or (fx= b 37) (fx= b 64) (fx= b 77) (fx= b 87) (fx= b 109) (fx= b 119))
+       0.88)
+      ((and (fx>= b 65) (fx<= b 90)) 0.72)
+      (t 0.58)))
+
+  ;; Sums conservative sans-serif width in ems across UTF-8 bytes of txt (skipping continuation bytes).
+  (def- resp-em-loop (txt i n acc)
+    (if (fx>= i n)
+      acc
+      (let ((b (byte txt i)))
+        (if (and (fx>= b 128) (fx< b 192))
+          (resp-em-loop txt (fx+ i 1) n acc)
+          (resp-em-loop txt (fx+ i 1) n (f64+ acc (resp-char-em b)))))))
+
+  ;; Estimates rendered SVG pixel width conservatively (max of proportional SF Pro estimate and flat 0.58 em/char).
+  (def resp-est-w (txt fs bold)
+    (f64-max
+      (f64* (resp-em-loop txt 0 (len txt) 0.0) (f64* fs (if bold 1.07 1.0)))
+      (f64* (f64 (utf8-char-len txt)) (f64* fs 0.58))))
+
+  ;; Finds the balanced split position of sep in txt minimizing max(left-w, right-w).
+  (def- resp-best-split-loop (txt sep slen pos fs bold best-pos best-max)
+    (let ((hit (string-find txt sep pos)))
+      (if (fx< hit 0)
+        best-pos
+        (let* ((l (s/trim (sub txt 0 hit)))
+               (r (s/trim (sub txt (fx+ hit slen) (len txt))))
+               (mx (f64-max (resp-est-w l fs bold) (resp-est-w r fs bold)))
+               (better (and (fx> (len l) 0) (fx> (len r) 0)
+                            (or (fx< best-pos 0) (f64< mx best-max)))))
+          (resp-best-split-loop txt sep slen (fx+ hit slen) fs bold
+            (if better hit best-pos)
+            (if better mx best-max))))))
+
+  ;; Wraps txt into 1 or 2 balanced lines at font-size fs so lines never shrink or overflow max-w.
+  (def resp-wrap-lines (txt fs bold max-w)
+    (if (f64-le (resp-est-w txt fs bold) max-w)
+      (list txt)
+      (let* ((mdot-sep (cat " " (u-mdot) " "))
+             (mpos (resp-best-split-loop txt mdot-sep (len mdot-sep) 0 fs bold -1 0.0)))
+        (if (fx>= mpos 0)
+          (let* ((l1 (s/trim (sub txt 0 mpos)))
+                 (l2 (s/trim (sub txt (fx+ mpos (len mdot-sep)) (len txt)))))
+            (if (and (f64-le (resp-est-w l1 fs bold) max-w)
+                     (f64-le (resp-est-w l2 fs bold) max-w))
+              (list l1 l2)
+              (let ((spos (resp-best-split-loop txt " " 1 0 fs bold -1 0.0)))
+                (if (fx>= spos 0)
+                  (list (s/trim (sub txt 0 spos)) (s/trim (sub txt (fx+ spos 1) (len txt))))
+                  (list l1 l2)))))
+          (let ((spos (resp-best-split-loop txt " " 1 0 fs bold -1 0.0)))
+            (if (fx>= spos 0)
+              (list (s/trim (sub txt 0 spos)) (s/trim (sub txt (fx+ spos 1) (len txt))))
+              (list txt)))))))
+
+  ;; ===========================================================================
+  ;; Mobile-First Auto-Sized Card Frame, Header, Rows & Badges (386px viewBox)
+  ;; ===========================================================================
+
+  ;; Wraps an auto-sized mobile-first body emitter returning (cons panel-h rev-lines) into a 386px SVG.
+  (def resp-wrap-card (aria-title desc body-fn)
+    (let* ((res (funcall body-fn nil))
+           (panel-h (car res))
+           (body-rev (cdr res))
+           (h (fx+ (f64->int (f64-ceil panel-h)) 4))
+           (hs (str h))
+           (head (list
+                   (cat "<svg xmlns=\"http://www.w3.org/2000/svg\" viewBox=\"0 0 386 " hs
+                        "\" width=\"390\" height=\"" hs "\" role=\"img\" aria-label=\""
+                        (xesc aria-title) "\">")
+                   (cat "  <title>" (xesc aria-title) "</title>")
+                   (cat "  <desc>" (xesc desc) "</desc>")
+                   (cat "  <style>text { font-family: " (font-sans) "; }</style>")
+                   (cat "  <rect x=\"2.0\" y=\"2.0\" width=\"382.0\" height=\"" (fmt1 (f64 (fx- h 4)))
+                        "\" rx=\"10\" fill=\"" (panel-bg) "\" stroke=\"" (border-color)
+                        "\" stroke-width=\"1\"/>")))
+           (all (append head (reverse body-rev) (list "</svg>"))))
+      (cat (string-join all "\n") "\n")))
+
+  ;; Emits mobile-first card header (16.5px title + 1-or-2-line 13.5px subtitle), returning (cons next-y acc).
+  (def resp-emit-header (title sub acc)
+    (let* ((tfs (if (f64-le (resp-est-w title 16.5 t) 352.0) "16.5" "15.5"))
+           (acc1 (cons (cat "  <text x=\"16.0\" y=\"29.0\" font-size=\"" tfs
+                            "\" font-weight=\"700\" fill=\"" (text-primary) "\">"
+                            (xesc title) "</text>")
+                       acc))
+           (slines (resp-wrap-lines sub 13.5 nil 354.0)))
+      (if (null (cdr slines))
+        (cons 72.0
+          (cons (cat "  <text x=\"16.0\" y=\"48.0\" font-size=\"13.5\" fill=\""
+                     (text-secondary) "\">" (xesc (car slines)) "</text>")
+                acc1))
+        (cons 89.0
+          (push-lines
+            (list
+              (cat "  <text x=\"16.0\" y=\"48.0\" font-size=\"13.5\" fill=\""
+                   (text-secondary) "\">" (xesc (car slines)) "</text>")
+              (cat "  <text x=\"16.0\" y=\"65.0\" font-size=\"13.5\" fill=\""
+                   (text-secondary) "\">" (xesc (cadr slines)) "</text>"))
+            acc1)))))
+
+  ;; Emits one mobile-first single-bar row (14.5px label/value + 11px bar), returning (cons next-y acc).
+  (def resp-emit-bar-row (y lbl vstr fill-w color bold acc)
+    (let* ((lcol (if bold (text-primary) (text-secondary)))
+           (lfw (if bold "700" "600"))
+           (vcol (if bold (arm-color "alien_pure") (text-primary)))
+           (stacked (f64> (f64+ (f64+ (resp-est-w lbl 14.5 bold) 10.0) (resp-est-w vstr 14.5 t)) 354.0))
+           (vy (if stacked (f64+ y 18.0) y))
+           (v-el (if stacked
+                   (cat "  <text x=\"16.0\" y=\"" (fmt1 vy) "\" font-size=\"14.0\" font-weight=\"700\" fill=\""
+                        vcol "\">" (xesc vstr) "</text>")
+                   (cat "  <text x=\"370.0\" y=\"" (fmt1 y) "\" text-anchor=\"end\" font-size=\"14.5\" font-weight=\"700\" fill=\""
+                        vcol "\">" (xesc vstr) "</text>")))
+           (ty (f64+ vy 7.0))
+           (acc1 (push-lines
+                   (list
+                     (cat "  <text x=\"16.0\" y=\"" (fmt1 y) "\" font-size=\"14.5\" font-weight=\"" lfw
+                          "\" fill=\"" lcol "\">" (xesc lbl) "</text>")
+                     v-el
+                     (cat "  <rect x=\"16.0\" y=\"" (fmt1 ty) "\" width=\"354.0\" height=\"11.0\" rx=\"4\" fill=\""
+                          (grid-color) "\"/>"))
+                   acc))
+           (acc2 (if (pos-f64-p fill-w)
+                   (cons (cat "  <rect x=\"16.0\" y=\"" (fmt1 ty) "\" width=\"" (fmt1 fill-w)
+                              "\" height=\"11.0\" rx=\"4\" fill=\"" color "\"/>")
+                         acc1)
+                   acc1)))
+      (cons (f64+ ty 31.0) acc2)))
+
+  ;; Emits one mobile-first verbal outlier row (14.5px label/value + 1-or-2-line 13.0px italic note).
+  (def resp-emit-verbal-row (y lbl vstr note bold acc)
+    (let* ((lcol (if bold (text-primary) (text-secondary)))
+           (lfw (if bold "700" "600"))
+           (vcol (if bold (arm-color "alien_pure") (text-primary)))
+           (stacked (f64> (f64+ (f64+ (resp-est-w lbl 14.5 bold) 10.0) (resp-est-w vstr 14.5 t)) 354.0))
+           (vy (if stacked (f64+ y 18.0) y))
+           (v-el (if stacked
+                   (cat "  <text x=\"16.0\" y=\"" (fmt1 vy) "\" font-size=\"14.0\" font-weight=\"700\" fill=\""
+                        vcol "\">" (xesc vstr) "</text>")
+                   (cat "  <text x=\"370.0\" y=\"" (fmt1 y) "\" text-anchor=\"end\" font-size=\"14.5\" font-weight=\"700\" fill=\""
+                        vcol "\">" (xesc vstr) "</text>")))
+           (nlines (resp-wrap-lines note 13.0 nil 354.0))
+           (ny1 (f64+ vy 18.0))
+           (acc1 (push-lines
+                   (list
+                     (cat "  <text x=\"16.0\" y=\"" (fmt1 y) "\" font-size=\"14.5\" font-weight=\"" lfw
+                          "\" fill=\"" lcol "\">" (xesc lbl) "</text>")
+                     v-el)
+                   acc)))
+      (if (null (cdr nlines))
+        (cons (f64+ ny1 23.0)
+          (cons (cat "  <text x=\"16.0\" y=\"" (fmt1 ny1) "\" font-size=\"13.0\" font-style=\"italic\" fill=\""
+                     (text-muted) "\">" (xesc (car nlines)) "</text>")
+                acc1))
+        (let ((ny2 (f64+ ny1 16.5)))
+          (cons (f64+ ny2 23.0)
+            (push-lines
+              (list
+                (cat "  <text x=\"16.0\" y=\"" (fmt1 ny1) "\" font-size=\"13.0\" font-style=\"italic\" fill=\""
+                     (text-muted) "\">" (xesc (car nlines)) "</text>")
+                (cat "  <text x=\"16.0\" y=\"" (fmt1 ny2) "\" font-size=\"13.0\" font-style=\"italic\" fill=\""
+                     (text-muted) "\">" (xesc (cadr nlines)) "</text>"))
+              acc1))))))
+
+  ;; Emits a 1-or-2-line 13.5px bold bottom badge pill (positive teal or neutral slate), returning (cons panel-h acc).
+  (def resp-emit-badge (badge y acc)
+    (if (null badge)
+      (cons (f64- y 6.0) acc)
+      (let* ((positive (if (pairp badge) (car badge) t))
+             (txt (if (pairp badge) (cdr badge) badge))
+             (bg (if positive (badge-bg) (grid-color)))
+             (bd (if positive (badge-border) (border-color)))
+             (fg (if positive (badge-text) (text-secondary)))
+             (lines (resp-wrap-lines txt 13.5 t 336.0))
+             (by (f64- y 6.0)))
+        (if (null (cdr lines))
+          (cons (f64+ by 42.0)
+            (push-lines
+              (list
+                (cat "  <rect x=\"16.0\" y=\"" (fmt1 by) "\" width=\"354.0\" height=\"30.0\" rx=\"6\" fill=\""
+                     bg "\" stroke=\"" bd "\" stroke-width=\"0.9\"/>")
+                (cat "  <text x=\"193.0\" y=\"" (fmt1 (f64+ by 19.5)) "\" text-anchor=\"middle\" font-size=\"13.5\" font-weight=\"700\" fill=\""
+                     fg "\">" (xesc (car lines)) "</text>"))
+              acc))
+          (cons (f64+ by 60.0)
+            (push-lines
+              (list
+                (cat "  <rect x=\"16.0\" y=\"" (fmt1 by) "\" width=\"354.0\" height=\"48.0\" rx=\"6\" fill=\""
+                     bg "\" stroke=\"" bd "\" stroke-width=\"0.9\"/>")
+                (cat "  <text x=\"193.0\" y=\"" (fmt1 (f64+ by 19.5)) "\" text-anchor=\"middle\" font-size=\"13.5\" font-weight=\"700\" fill=\""
+                     fg "\">" (xesc (car lines)) "</text>")
+                (cat "  <text x=\"193.0\" y=\"" (fmt1 (f64+ by 37.5)) "\" text-anchor=\"middle\" font-size=\"13.5\" font-weight=\"700\" fill=\""
+                     fg "\">" (xesc (cadr lines)) "</text>"))
+              acc))))))
+
+  ;; ===========================================================================
+  ;; Mobile-First Single-Bar Stack Panel & Paired ML Panel Emitters
+  ;; ===========================================================================
+
+  ;; Tests whether the ratio between v and every drawn reference in refs is finite and >= 1.0051.
+  (def- resp-refs-finite-p (v above refs)
+    (if (null refs)
+      t
+      (let* ((rv (at (car refs) 0))
+             (r (if above (f64/ v rv) (f64/ rv v))))
+        (if (and (f64-finite-p r) (f64-ge r 1.0051))
+          (resp-refs-finite-p v above (cdr refs))
+          nil))))
+
+  ;; Builds a concise verbal outlier note safe against f64 overflow (wrapped at 13.0px by resp-emit-verbal-row).
+  (def- resp-verbal-note (v win drawn-refs above-v below-v)
+    (cond
+      ((or (null v) (null win) (null drawn-refs))
+       (bsvg/vis-verbal-note v win drawn-refs above-v below-v nil 480.0 13.0))
+      ((resp-refs-finite-p v (f64> v (cdr win)) drawn-refs)
+       (bsvg/vis-verbal-note v win drawn-refs above-v below-v nil 480.0 13.0))
+      ((f64> v (cdr win)) "gap too large for a linear chart")
+      (t "too small for a linear chart")))
+
+  ;; Emits all rows of a mobile-first single-bar panel, returning (cons next-y acc).
+  (def- resp-emit-stack-rows (rows y win drawn-refs above-v below-v fmt-fn acc)
+    (if (null rows)
+      (cons y acc)
+      (let* ((r (car rows))
+             (lbl (at r 1))
+             (v (at r 2))
+             (col (at r 3))
+             (bold (at r 4))
+             (vmax (if (null win) 0.0 (cdr win)))
+             (vstr (funcall fmt-fn v))
+             (step (if (and (pos-f64-p v) (not (bsvg/vis-in-window-p v win)))
+                     (resp-emit-verbal-row y lbl vstr
+                       (resp-verbal-note v win drawn-refs above-v below-v) bold acc)
+                     (let ((fill-w (if (and (pos-f64-p v) (f64> vmax 0.0))
+                                     (bsvg/exact-bar-width (f64* (f64/ v vmax) 354.0) 354.0)
+                                     nil)))
+                       (resp-emit-bar-row y lbl vstr fill-w col bold acc)))))
+        (resp-emit-stack-rows (cdr rows) (car step) win drawn-refs above-v below-v fmt-fn (cdr step)))))
+
+  ;; Builds a standalone mobile-first responsive panel pair (light + dark); auto-sizes height for iPhone 13 legibility.
+  (def stack-panel-pair (bench-dir stem panel-h row-y0 stride bar-h title sub desc rows hi fmt-fn badge)
+    (emit-pair bench-dir stem
+      (resp-wrap-card title desc
+        (lambda (acc)
+          (let* ((mdot-sep (cat " " (u-mdot) " "))
+                 (vis-items (lfilter-map
+                              (lambda (r)
+                                (let ((v (at r 2)))
+                                  (if (pos-f64-p v) (vec v (bsvg/vis-short-label (at r 1)) (at r 4)) nil)))
+                              rows))
+                 (win (bsvg/vis-select-window (lmap (lambda (x) (vec (at x 0) (at x 2))) vis-items) 354.0 nil))
+                 (part (bsvg/vis-partition-rows vis-items win nil nil))
+                 (dir-lbl (if hi "Higher is better" "Lower is better"))
+                 (above-v (if hi "faster than" "slower than"))
+                 (below-v (if hi "slower than" "faster than"))
+                 (sub2 (bsvg/vis-panel-subtitle sub (cdr part) dir-lbl nil "" mdot-sep))
+                 (hstep (resp-emit-header title sub2 acc))
+                 (rstep (resp-emit-stack-rows rows (car hstep) win (car part) above-v below-v fmt-fn (cdr hstep))))
+            (resp-emit-badge badge (car rstep) (cdr rstep)))))))
+
+  ;; Computes max positive value across paired (label, al, pt) rows in a single ML group.
+  (def- resp-ml-group-max (rows best)
+    (if (null rows)
+      best
+      (let* ((r (car rows))
+             (b1 (if (and (pos-f64-p (at r 1)) (f64> (at r 1) best)) (at r 1) best))
+             (b2 (if (and (pos-f64-p (at r 2)) (f64> (at r 2) b1)) (at r 2) b1)))
+        (resp-ml-group-max (cdr rows) b2))))
+
+  ;; Tests whether paired values (av, pv) both draw >= 4 px on scale vmax across 354px track.
+  (def- resp-ml-pair-fits-p (av pv vmax)
+    (and (pos-f64-p vmax)
+         (or (not (pos-f64-p av))
+             (and (f64-le av vmax) (f64-ge (f64* (f64/ av vmax) 354.0) 4.0)))
+         (or (not (pos-f64-p pv))
+             (and (f64-le pv vmax) (f64-ge (f64* (f64/ pv vmax) 354.0) 4.0)))))
+
+  ;; Tallies drawn vs verbal rows across all ML paired groups.
+  (def- resp-ml-tally-rows (rows vmax dc vc vnames all-rev)
+    (if (null rows)
+      (vec dc vc vnames all-rev)
+      (let* ((r (car rows))
+             (av (at r 1))
+             (pv (at r 2))
+             (has-v (or (pos-f64-p av) (pos-f64-p pv)))
+             (fits (or (not has-v) (resp-ml-pair-fits-p av pv vmax))))
+        (resp-ml-tally-rows (cdr rows) vmax
+          (if (and has-v fits) (fx+ dc 1) dc)
+          (if (and has-v (not fits)) (fx+ vc 1) vc)
+          (if (and has-v (not fits)) (cons (bsvg/vis-short-label (at r 0)) vnames) vnames)
+          (cons r all-rev)))))
+
+  ;; Loops over ML groups to compute overall drawn vs verbal tally.
+  (def- resp-ml-tally-groups (groups dc vc vnames all-rev)
+    (if (null groups)
+      (vec dc vc (reverse vnames) (reverse all-rev))
+      (let* ((rows (at (car groups) 1))
+             (vmax (resp-ml-group-max rows 0.0))
+             (t1 (resp-ml-tally-rows rows vmax dc vc vnames all-rev)))
+        (resp-ml-tally-groups (cdr groups) (at t1 0) (at t1 1) (at t1 2) (at t1 3)))))
+
+  ;; Formats a compact paired value string pair: (plain-text . xml-tspans) dropping duplicate " ms".
+  (def- resp-ml-val-parts (av pv)
+    (let* ((as (ml-fmt-ms av))
+           (ps (ml-fmt-ms pv))
+           (both-ms (and (s/ends-with as " ms") (s/ends-with ps " ms")))
+           (a-disp (if both-ms (sub as 0 (fx- (len as) 3)) as))
+           (plain (cat a-disp " vs " ps))
+           (xml (cat "<tspan font-weight=\"700\" fill=\"" (arm-color "alien_pure") "\">" (xesc a-disp)
+                     "</tspan> vs <tspan font-weight=\"600\" fill=\"" (arm-color "rust_o0") "\">"
+                     (xesc ps) "</tspan>")))
+      (cons plain xml)))
+
+  ;; Builds a concise paired ratio verbal note when one bar would be < 4 px on linear scale.
+  (def- resp-ml-verbal-note (av pv)
+    (let ((mdot-sep (cat " " (u-mdot) " ")))
+      (cond
+        ((and (pos-f64-p av) (pos-f64-p pv) (f64< av pv))
+         (let ((r (f64/ pv av)))
+           (if (and (f64-finite-p r) (f64-ge r 1.0051))
+             (cat "Alien-ML " (ml-fmt-x2 r) " faster" mdot-sep "gap too large for linear")
+             "gap too large for a linear chart")))
+        ((and (pos-f64-p av) (pos-f64-p pv) (f64< pv av))
+         (let ((r (f64/ av pv)))
+           (if (and (f64-finite-p r) (f64-ge r 1.0051))
+             (cat "PyTorch " (ml-fmt-x2 r) " faster" mdot-sep "gap too large for linear")
+             "gap too large for a linear chart")))
+        (t "gap too large for a linear chart"))))
+
+  ;; Emits one mobile-first paired ML row (14.5px label + 14.0px tspans + dual 7.5px bars or 13px verbal note).
+  (def- resp-emit-ml-row (y lbl av pv vmax force-verbal acc)
+    (let* ((vp (resp-ml-val-parts av pv))
+           (plain (car vp))
+           (xml (cdr vp))
+           (stacked (f64> (f64+ (f64+ (resp-est-w lbl 14.5 t) 10.0) (resp-est-w plain 14.0 t)) 354.0))
+           (vy (if stacked (f64+ y 18.0) y))
+           (v-el (if stacked
+                   (cat "  <text x=\"16.0\" y=\"" (fmt1 vy) "\" font-size=\"14.0\" font-weight=\"500\" fill=\""
+                        (text-secondary) "\">" xml "</text>")
+                   (cat "  <text x=\"370.0\" y=\"" (fmt1 y) "\" text-anchor=\"end\" font-size=\"14.0\" font-weight=\"500\" fill=\""
+                        (text-secondary) "\">" xml "</text>")))
+           (head (push-lines
+                   (list
+                     (cat "  <text x=\"16.0\" y=\"" (fmt1 y) "\" font-size=\"14.5\" font-weight=\"700\" fill=\""
+                          (text-primary) "\">" (xesc lbl) "</text>")
+                     v-el)
+                   acc))
+           (has-v (or (pos-f64-p av) (pos-f64-p pv)))
+           (verbal (or force-verbal (and has-v (not (resp-ml-pair-fits-p av pv vmax))))))
+      (if verbal
+        (let* ((nlines (resp-wrap-lines (resp-ml-verbal-note av pv) 13.0 nil 354.0))
+               (ny1 (f64+ vy 18.0)))
+          (if (null (cdr nlines))
+            (cons (f64+ ny1 26.0)
+              (cons (cat "  <text x=\"16.0\" y=\"" (fmt1 ny1) "\" font-size=\"13.0\" font-style=\"italic\" fill=\""
+                         (text-muted) "\">" (xesc (car nlines)) "</text>")
+                    head))
+            (let ((ny2 (f64+ ny1 16.5)))
+              (cons (f64+ ny2 26.0)
+                (push-lines
+                  (list
+                    (cat "  <text x=\"16.0\" y=\"" (fmt1 ny1) "\" font-size=\"13.0\" font-style=\"italic\" fill=\""
+                         (text-muted) "\">" (xesc (car nlines)) "</text>")
+                    (cat "  <text x=\"16.0\" y=\"" (fmt1 ny2) "\" font-size=\"13.0\" font-style=\"italic\" fill=\""
+                         (text-muted) "\">" (xesc (cadr nlines)) "</text>"))
+                  head)))))
+        (let* ((ty1 (f64+ vy 6.5))
+               (ty2 (f64+ vy 16.0))
+               (acc1 (push-lines
+                       (list
+                         (cat "  <rect x=\"16.0\" y=\"" (fmt1 ty1) "\" width=\"354.0\" height=\"7.5\" rx=\"3.5\" fill=\""
+                              (grid-color) "\"/>")
+                         (cat "  <rect x=\"16.0\" y=\"" (fmt1 ty2) "\" width=\"354.0\" height=\"7.5\" rx=\"3.5\" fill=\""
+                              (grid-color) "\"/>"))
+                       head))
+               (acc2 (if (and (pos-f64-p av) (pos-f64-p vmax))
+                       (let ((aw (bsvg/exact-bar-width (f64* (f64/ av vmax) 354.0) 354.0)))
+                         (cons (cat "  <rect x=\"16.0\" y=\"" (fmt1 ty1) "\" width=\"" (fmt1 aw)
+                                    "\" height=\"7.5\" rx=\"3.5\" fill=\"" (arm-color "alien_pure") "\"/>")
+                               acc1))
+                       acc1))
+               (acc3 (if (and (pos-f64-p pv) (pos-f64-p vmax))
+                       (let ((pw (bsvg/exact-bar-width (f64* (f64/ pv vmax) 354.0) 354.0)))
+                         (cons (cat "  <rect x=\"16.0\" y=\"" (fmt1 ty2) "\" width=\"" (fmt1 pw)
+                                    "\" height=\"7.5\" rx=\"3.5\" fill=\"" (arm-color "rust_o0") "\"/>")
+                               acc2))
+                       acc2)))
+          (cons (f64+ ty2 27.5) acc3)))))
+
+  ;; Emits all rows in one ML paired group, returning (cons next-y acc).
+  (def- resp-emit-ml-rows (rows y vmax force-verbal acc)
+    (if (null rows)
+      (cons y acc)
+      (let* ((r (car rows))
+             (step (resp-emit-ml-row y (at r 0) (at r 1) (at r 2) vmax force-verbal acc)))
+        (resp-emit-ml-rows (cdr rows) (car step) vmax force-verbal (cdr step)))))
+
+  ;; Emits all ML paired groups with optional dashed separator + 13px group caption, returning (cons next-y acc).
+  (def- resp-emit-ml-groups (groups y first-p acc)
+    (if (null groups)
+      (cons y acc)
+      (let* ((g (car groups))
+             (cap (at g 0))
+             (rows (at g 1))
+             (vmax (resp-ml-group-max rows 0.0))
+             (gstep (if (and (not first-p) (not (null cap)))
+                      (let ((ly (f64- y 10.0)))
+                        (cons (f64+ ly 36.0)
+                          (push-lines
+                            (list
+                              (cat "  <line x1=\"16.0\" y1=\"" (fmt1 ly) "\" x2=\"370.0\" y2=\"" (fmt1 ly)
+                                   "\" stroke=\"" (border-color) "\" stroke-width=\"1\" stroke-dasharray=\"3,2\"/>")
+                              (cat "  <text x=\"16.0\" y=\"" (fmt1 (f64+ ly 16.0))
+                                   "\" font-size=\"13.0\" font-style=\"italic\" fill=\"" (text-muted) "\">"
+                                   (xesc cap) "</text>"))
+                            acc)))
+                      (cons y acc)))
+             (rstep (resp-emit-ml-rows rows (car gstep) vmax nil (cdr gstep))))
+        (resp-emit-ml-groups (cdr groups) (car rstep) nil (cdr rstep)))))
+
+  ;; Builds a standalone mobile-first ML paired-bar responsive panel pair (light + dark).
+  (def- ml-panel-pair (bench-dir stem title sub desc groups badge)
+    (emit-pair bench-dir stem
+      (resp-wrap-card title desc
+        (lambda (acc)
+          (let* ((mdot-sep (cat " " (u-mdot) " "))
+                 (tally (resp-ml-tally-groups groups 0 0 nil nil))
+                 (drawn-cnt (at tally 0))
+                 (verb-cnt (at tally 1))
+                 (vnames (at tally 2))
+                 (all-rows (at tally 3))
+                 (all-verbal (and (fx= drawn-cnt 0) (fx> verb-cnt 0)))
+                 (sub2 (cond
+                         (all-verbal (cat "Gaps too large for linear scale" mdot-sep "Lower is better"))
+                         ((fx> verb-cnt 0) (bsvg/vis-panel-subtitle sub vnames "Lower is better" nil "" mdot-sep))
+                         (t sub)))
+                 (hstep (resp-emit-header title sub2 acc))
+                 (rstep (if all-verbal
+                          (resp-emit-ml-rows all-rows (car hstep) 0.0 t (cdr hstep))
+                          (resp-emit-ml-groups groups (car hstep) t (cdr hstep)))))
+            (resp-emit-badge badge (car rstep) (cdr rstep)))))))
+
+  ;; ===========================================================================
+  ;; Core Language 2x2 Responsive Panels (Compile Time + 3 Runtime Workloads)
+  ;; ===========================================================================
+
+  ;; Collects compile-time rows for the standalone 7-language compile panel.
+  (def- lang-compile-rows (results specs acc)
+    (if (null specs)
+      (reverse acc)
+      (let* ((sp (car specs))
+             (ak (at sp 0))
+             (v (get-compile-ms results ak)))
+        (lang-compile-rows results (cdr specs)
+          (cons (vec ak (at sp 1) v (arm-color ak) (at sp 2)) acc)))))
+
+  ;; Collects runtime rows for one Mini-Alien workload across all 8 language arms.
+  (def- lang-steady-rows (results wkey specs acc)
+    (if (null specs)
+      (reverse acc)
+      (let* ((sp (car specs))
+             (ak (at sp 0))
+             (v (get-workload-ms results wkey ak)))
+        (lang-steady-rows results wkey (cdr specs)
+          (cons (vec ak (at sp 1) v (arm-color ak) (at sp 2)) acc)))))
+
+  ;; Builds a compact speedup badge comparing Alien -O1 compile time against C -O2 and Rust -O.
+  (def- lang-compile-badge (results mdot-sep)
+    (let* ((al (get-compile-ms results "alien_pure"))
+           (c2 (get-compile-ms results "c_o2"))
+           (ro (get-compile-ms results "rust_o"))
+           (p1 (if (and (pos-f64-p al) (pos-f64-p c2) (f64> c2 al))
+                 (cat (fmt-ratio c2 al 1) " faster vs C -O2")
+                 nil))
+           (p2 (if (and (pos-f64-p al) (pos-f64-p ro) (f64> ro al))
+                 (cat (fmt-ratio ro al 1) " vs Rust -O")
+                 nil))
+           (ps (keep-some (list p1 p2))))
+      (if (null ps) nil (string-join ps mdot-sep))))
+
+  ;; Builds a compact speedup badge comparing Alien -O2 runtime against one primary competitor arm.
+  (def- lang-steady-badge (results wkey cmp-ak cmp-lbl mdot-sep)
+    (let* ((al (get-workload-ms results wkey "alien_o2"))
+           (cv (get-workload-ms results wkey cmp-ak)))
+      (if (and (pos-f64-p al) (pos-f64-p cv) (f64> cv al))
+        (cat (fmt-ratio cv al 2) " faster vs " cmp-lbl mdot-sep (fmt-pct-better al cv) " less time")
+        nil)))
+
+  ;; Formats a millisecond value for Language compile/runtime panels.
+  (def- lang-fmt-ms (v)
+    (if (pos-f64-p v) (cat (fmt-ms v 1) " ms") "n/a"))
+
+  ;; Builds all 4 Core Language responsive panels (compile time + 3 steady-state workloads).
+  (def- build-lang-panels (bench-dir results)
+    (let* ((mdot-sep (cat " " (u-mdot) " "))
+           (cspecs (list
+                     (vec "alien_pure" "Alien -O1 (0 libc)" t)
+                     (vec "alien_o2" "Alien -O2 (0 libc)" t)
+                     (vec "go" "Go" nil)
+                     (vec "c_o0" "C -O0" nil)
+                     (vec "rust_o0" "Rust -O0" nil)
+                     (vec "c_o2" "C -O2" nil)
+                     (vec "erlang" "Erlang (erlc)" nil)
+                     (vec "rust_o" "Rust -O" nil)))
+           (sspecs (list
+                     (vec "alien_o2" "Alien -O2" t)
+                     (vec "alien_pure" "Alien -O1" t)
+                     (vec "c_o2" "C -O2" nil)
+                     (vec "go" "Go" nil)
+                     (vec "rust_o" "Rust -O" nil)
+                     (vec "node" "Node.js" nil)
+                     (vec "erlang" "Erlang" nil)
+                     (vec "python" "Python" nil)))
+           (crows (lang-compile-rows results cspecs nil))
+           (r1 (lang-steady-rows results "parse_audit" sspecs nil))
+           (r2 (lang-steady-rows results "eval_symbolic" sspecs nil))
+           (r3 (lang-steady-rows results "parallel_batch" sspecs nil))
+           (sub-c (cat "Cold compile (ms)" mdot-sep "Linear scale" mdot-sep "Lower is better"))
+           (sub-r (cat "Median of 5 runs (ms)" mdot-sep "Linear scale" mdot-sep "Lower is better")))
+      (append
+        (stack-panel-pair bench-dir "lang-compile" 0.0 0.0 0.0 0.0
+          "Compile Time (ms)" sub-c
+          "Cold compilation time across compiled languages (lower is better)."
+          crows nil lang-fmt-ms (lang-compile-badge results mdot-sep))
+        (append
+          (stack-panel-pair bench-dir "lang-parse" 0.0 0.0 0.0 0.0
+            "Runtime: parse-audit (ms)" sub-r
+            "Steady-state runtime on 2.19M-node AST parse and audit (lower is better)."
+            r1 nil lang-fmt-ms (lang-steady-badge results "parse_audit" "rust_o" "Rust -O" mdot-sep))
+          (append
+            (stack-panel-pair bench-dir "lang-eval" 0.0 0.0 0.0 0.0
+              "Runtime: eval-symbolic (ms)" sub-r
+              "Steady-state runtime on 50k TCO plus HAMT symbolic evaluation (lower is better)."
+              r2 nil lang-fmt-ms (lang-steady-badge results "eval_symbolic" "go" "Go" mdot-sep))
+            (stack-panel-pair bench-dir "lang-parallel" 0.0 0.0 0.0 0.0
+              "Runtime: parallel-batch (ms)" sub-r
+              "Steady-state runtime on 4-core zero-copy parallel batch processing (lower is better)."
+              r3 nil lang-fmt-ms (lang-steady-badge results "parallel_batch" "rust_o" "Rust -O" mdot-sep)))))))
+
+  ;; ===========================================================================
+  ;; Stack Benchmarks: AlienDB, AlienWeb, AlienDW, Alien-ML (CPU + A100)
+  ;; ===========================================================================
+
+  ;; Builds all 4 responsive AlienDB panels (500k PK, 50k SecIdx, 1M ColAgg, 50k Bulk).
+  (def- build-db-panels (bench-dir db)
+    (let* ((mdot-sep (cat " " (u-mdot) " "))
+           (specs (list
+                    (vec "aliendb" "AlienDB" (arm-color "alien_pure") t)
+                    (vec "lmdb" "LMDB" (arm-color "go") nil)
+                    (vec "sqlite3_mem" "SQLite3 (:mem)" (arm-color "c_o2") nil)
+                    (vec "leveldb" "LevelDB" (arm-color "python") nil)
+                    (vec "rocksdb" "RocksDB" (arm-color "rust_o") nil)
+                    (vec "valkey" "Valkey (pipe)" (arm-color "erlang") nil)
+                    (vec "duckdb" "DuckDB (:mem)" (arm-color "node") nil)))
+           (r1 (bstack/db-collect-rows db "w1_pk_500k" specs nil))
+           (r2 (bstack/db-collect-rows db "w2_secidx_50k" specs nil))
+           (r3 (bstack/db-collect-rows db "w3_col_agg_1m" specs nil))
+           (r4 (bstack/db-collect-rows db "w4a_bulk_50k" specs nil))
+           (sub (cat "Linear scale" mdot-sep "Lower is better")))
+      (append
+        (stack-panel-pair bench-dir "db-1" 0.0 0.0 0.0 0.0
+          "AlienDB: 500k PK Lookup (ms)" sub "AlienDB vs 6 databases on 500k primary-key lookups."
+          r1 nil bstack/db-fmt-ms (bstack/db-panel-badge r1))
+        (append
+          (stack-panel-pair bench-dir "db-2" 0.0 0.0 0.0 0.0
+            "AlienDB: 50k Secondary Index (ms)" sub "AlienDB vs 6 databases on 50k secondary index lookups."
+            r2 nil bstack/db-fmt-ms (bstack/db-panel-badge r2))
+          (append
+            (stack-panel-pair bench-dir "db-3" 0.0 0.0 0.0 0.0
+              "AlienDB: 1M Columnar Agg (ms)" sub "AlienDB vs 6 databases on 1M-row columnar aggregation."
+              r3 nil bstack/db-fmt-ms (bstack/db-panel-badge r3))
+            (stack-panel-pair bench-dir "db-4" 0.0 0.0 0.0 0.0
+              "AlienDB: 50k Bulk Load (ms)" sub "AlienDB vs 6 databases on 50k transactional bulk load."
+              r4 nil bstack/db-fmt-ms (bstack/db-panel-badge r4)))))))
+
+  ;; Builds all 4 responsive AlienWeb panels (JSON API, Binary RPC, Escaped SSR, HTTP + 10k KV).
+  (def- build-web-panels (bench-dir web)
+    (let* ((mdot-sep (cat " " (u-mdot) " "))
+           (specs (list
+                    (vec "alien" "AlienWeb" (arm-color "alien_pure") t)
+                    (vec "c" "C (-O3 epoll)" (arm-color "c_o2") nil)
+                    (vec "go" "Go" (arm-color "go") nil)
+                    (vec "node" "Node.js" (arm-color "node") nil)))
+           (r1 (bstack/web-collect-rows-key web "w1_json_api" "alien" specs nil))
+           (r3 (bstack/web-collect-rows-key web "w3_binary_rpc" "alien" specs nil))
+           (r4 (bstack/web-collect-rows-key web "w4_ssr_html" "alien_n64" specs nil))
+           (r8 (bstack/web-collect-rows-key web "w8a_http_kv" "alien" specs nil)))
+      (append
+        (stack-panel-pair bench-dir "web-1" 0.0 0.0 0.0 0.0
+          "W1: Dynamic JSON API (req/s)" (cat "64 clients x 500 reqs" mdot-sep "Higher is better")
+          "AlienWeb vs C, Go, and Node.js on dynamic JSON API throughput."
+          r1 t (lambda (v) (bstack/web-fmt-rate v "req/s")) (bstack/web-panel-badge web "w1_json_api" "alien"))
+        (append
+          (stack-panel-pair bench-dir "web-2" 0.0 0.0 0.0 0.0
+            "W3: Typed Binary RPC (RPC/s)" (cat "32 clients x 1,000 ALNR v1" mdot-sep "Higher is better")
+            "AlienWeb vs C, Go, and Node.js on typed binary RPC throughput."
+            r3 t (lambda (v) (bstack/web-fmt-rate v "RPC/s")) (bstack/web-panel-badge web "w3_binary_rpc" "alien"))
+          (append
+            (stack-panel-pair bench-dir "web-3" 0.0 0.0 0.0 0.0
+              "W4: Escaped SSR HTML (pages/s)" (cat "32 clients x 100 tables (N64)" mdot-sep "Higher is better")
+              "AlienWeb vs C, Go, and Node.js on escaped SafeHtml SSR throughput."
+              r4 t (lambda (v) (bstack/web-fmt-rate v "pages/s")) (bstack/web-panel-badge web "w4_ssr_html" "alien_n64"))
+            (stack-panel-pair bench-dir "web-4" 0.0 0.0 0.0 0.0
+              "W8a: HTTP + 10k KV (req/s)" (cat "64 clients x 500 lookups" mdot-sep "Higher is better")
+              "AlienWeb vs C, Go, and Node.js on in-process HTTP plus KV lookups."
+              r8 t (lambda (v) (bstack/web-fmt-rate v "req/s")) (bstack/web-panel-badge web "w8a_http_kv" "alien")))))))
+
+  ;; Builds all 4 responsive AlienDW panels (Q1 Scan/Agg, Q3 Group-By, Q4 Hash Join, Q5 String Filter).
+  (def- build-dw-panels (bench-dir dw)
+    (let* ((mdot-sep (cat " " (u-mdot) " "))
+           (specs4 (list
+                     (vec "aliendw" "AlienDW" (arm-color "alien_pure") t)
+                     (vec "duckdb" "DuckDB" (arm-color "go") nil)
+                     (vec "polars" "Polars" (arm-color "rust_o") nil)
+                     (vec "datafusion" "DataFusion" (arm-color "python") nil)))
+           (specs5 (append specs4 (list (vec "sqlite" "SQLite" (arm-color "c_o2") nil))))
+           (r1 (bstack/db-collect-rows dw "q1_scan_agg_t8" specs4 nil))
+           (r3 (bstack/db-collect-rows dw "q3_highcard_topn_t8" specs4 nil))
+           (r4 (bstack/db-collect-rows dw "q4_hash_join_t8" specs4 nil))
+           (r5 (bstack/db-collect-rows dw "q5_str_filter_group_t1" specs5 nil))
+           (sub-t8 (cat "T=8 pinned cores" mdot-sep "Lower is better"))
+           (sub-t1 (cat "T=1 single thread" mdot-sep "Lower is better")))
+      (append
+        (stack-panel-pair bench-dir "dw-1" 0.0 0.0 0.0 0.0
+          "AlienDW: Filtered Scan & Agg (Q1)" sub-t8 "1M-row filtered scan and aggregation at 8 threads."
+          r1 nil bstack/db-fmt-ms (bstack/db-panel-badge r1))
+        (append
+          (stack-panel-pair bench-dir "dw-2" 0.0 0.0 0.0 0.0
+            "AlienDW: Top-20 Group-By (Q3)" sub-t8 "1M-row high-cardinality top-20 group-by at 8 threads."
+            r3 nil bstack/db-fmt-ms (bstack/db-panel-badge r3))
+          (append
+            (stack-panel-pair bench-dir "dw-3" 0.0 0.0 0.0 0.0
+              "AlienDW: Star Hash Join (Q4)" sub-t8 "1M-row star-schema hash join at 8 threads."
+              r4 nil bstack/db-fmt-ms (bstack/db-panel-badge r4))
+            (stack-panel-pair bench-dir "dw-4" 0.0 0.0 0.0 0.0
+              "AlienDW: String Filter & Group (Q5)" sub-t1 "1M-row string filter and group-by at 1 thread."
+              r5 nil bstack/db-fmt-ms (bstack/db-panel-badge r5)))))))
+
+  ;; Builds responsive Alien-ML CPU panel (Core Ops & Training; graph compile speed is summarized in prose).
+  (def- build-ml-cpu-panels (bench-dir ml)
+    (let* ((al-gemm (get-ml-train-f64 ml "alien" "gemm_f32_256" "median_ms"))
+           (pt-gemm (get-ml-train-f64 ml "pytorch" "gemm_f32_256" "median_ms"))
+           (al-gemm-b (get-ml-train-f64 ml "alien" "gemm_f32_256" "batch_median_ms"))
+           (pt-gemm-b (get-ml-train-f64 ml "pytorch" "gemm_f32_256" "batch_median_ms"))
+           (al-fuse-e (get-ml-train-f64 ml "alien" "fused_rmsnorm_gelu_block" "eager_median_ms"))
+           (pt-fuse-e (get-ml-train-f64 ml "pytorch" "fused_rmsnorm_gelu_block" "eager_median_ms"))
+           (al-fuse-f (get-ml-train-f64 ml "alien" "fused_rmsnorm_gelu_block" "fused_median_ms"))
+           (pt-fuse-f (get-ml-train-f64 ml "pytorch" "fused_rmsnorm_gelu_block" "fused_median_ms"))
+           (al-kv (get-ml-train-f64 ml "alien" "gpt2_kv_decode" "kv_ms_per_tok"))
+           (pt-kv (get-ml-train-f64 ml "pytorch" "gpt2_kv_decode" "kv_ms_per_tok"))
+           (al-step (get-ml-train-f64 ml "alien" "minigpt_step_small" "median_ms"))
+           (pt-step (get-ml-train-f64 ml "pytorch" "minigpt_step_small" "median_ms"))
+           (mdot-sep (cat " " (u-mdot) " "))
+           (p1-groups (list
+                        (vec nil
+                             (list
+                               (vec "GEMM 256 single" al-gemm pt-gemm)
+                               (vec "GEMM 256 batch-8" al-gemm-b pt-gemm-b)
+                               (vec "RMSNorm+GELU eager" al-fuse-e pt-fuse-e)
+                               (vec "RMSNorm+GELU fused" al-fuse-f pt-fuse-f)
+                               (vec "GPT-2 KV (ms/tok)" al-kv pt-kv)))
+                        (vec "Own scale (training step)"
+                             (list (vec "MiniGPT train (ms/step)" al-step pt-step)))))
+           (p1-pairs (list (cons al-gemm pt-gemm) (cons al-gemm-b pt-gemm-b)
+                           (cons al-fuse-e pt-fuse-e) (cons al-fuse-f pt-fuse-f)
+                           (cons al-kv pt-kv) (cons al-step pt-step))))
+      (ml-panel-pair bench-dir "ml-1"
+        "Alien-ML vs PyTorch: Core Ops"
+        (cat "Teal: Alien-ML" mdot-sep "Amber: PyTorch" mdot-sep "Lower is better")
+        "Alien-ML vs PyTorch CPU core ops and MiniGPT training latency."
+        p1-groups (bsvg/build-ml-p1-badge p1-pairs))))
+
+  ;; Tests whether positive a exceeds b by at least 1.0051x with a finite ratio.
+  (def- resp-beats-p (a b)
+    (and (pos-f64-p a) (pos-f64-p b)
+         (let ((r (f64/ a b)))
+           (and (f64-finite-p r) (f64-ge r 1.0051)))))
+
+  ;; Tallies paired A100 B=8 latency rows (aln . pt) into #(total wins losses ties win-pairs).
+  (def- a100-b8-tally-loop (pairs total wins losses ties win-rev)
+    (if (null pairs)
+      (vec total wins losses ties (reverse win-rev))
+      (let* ((pr (car pairs))
+             (al (car pr))
+             (pt (cdr pr)))
+        (if (and (pos-f64-p al) (pos-f64-p pt))
+          (cond
+            ((resp-beats-p pt al)
+             (a100-b8-tally-loop (cdr pairs) (fx+ total 1) (fx+ wins 1) losses ties (cons pr win-rev)))
+            ((resp-beats-p al pt)
+             (a100-b8-tally-loop (cdr pairs) (fx+ total 1) wins (fx+ losses 1) ties win-rev))
+            ((not (f64-finite-p (f64/ pt al)))
+             (a100-b8-tally-loop (cdr pairs) (fx+ total 1) (fx+ wins 1) losses ties win-rev))
+            ((not (f64-finite-p (f64/ al pt)))
+             (a100-b8-tally-loop (cdr pairs) (fx+ total 1) wins (fx+ losses 1) ties win-rev))
+            (t
+             (a100-b8-tally-loop (cdr pairs) (fx+ total 1) wins losses (fx+ ties 1) win-rev)))
+          (a100-b8-tally-loop (cdr pairs) total wins losses ties win-rev)))))
+
+  ;; Builds an honest dynamic badge (positive . text) for A100 B=8 batched decode from measured ratios.
+  (def- a100-b8-badge (pairs)
+    (let* ((res (a100-b8-tally-loop pairs 0 0 0 0 nil))
+           (total (at res 0))
+           (wins (at res 1))
+           (losses (at res 2))
+           (ties (at res 3))
+           (win-pairs (at res 4))
+           (mdot-sep (cat " " (u-mdot) " "))
+           (rstr (if (null win-pairs) "" (ml-fmt-ratio-range-2 (ml-pairs-ratios win-pairs))))
+           (rtag (if (fx> (len rstr) 0) (cat " (" rstr ")") ""))
+           (tie-tag (if (fx> ties 0) (cat " (" (str ties) (if (fx= ties 1) " tie)" " ties)")) "")))
+      (cond
+        ((fx= total 0) nil)
+        ((and (fx> wins 0) (fx= losses 0))
+         (let ((win-seg (cat (str wins) " of " (str total) " B=8 wins" tie-tag)))
+           (cons t (if (fx> (len rstr) 0) (cat rstr " faster" mdot-sep win-seg) win-seg))))
+        ((fx> wins 0)
+         (cond
+           ((fx> losses wins)
+            (cons nil (cat "PyTorch faster on " (str losses) " of " (str total) tie-tag
+                           mdot-sep "Alien " (str wins) " of " (str total) rtag)))
+           ((fx> wins losses)
+            (cons nil (cat "Alien faster on " (str wins) " of " (str total) rtag
+                           mdot-sep "PyTorch " (str losses) " of " (str total) tie-tag)))
+           (t
+            (cons nil (cat "Alien " (str wins) " of " (str total) rtag
+                           mdot-sep "PyTorch " (str losses) " of " (str total) tie-tag)))))
+        ((and (fx= losses 0) (fx> ties 0))
+         (cons nil (cat "Parity on " (str ties) " of " (str total) " B=8 cells")))
+        (t
+         (cons nil (cat "PyTorch faster on " (str losses) " of " (str total) tie-tag))))))
+
+  ;; Builds all 3 responsive NVIDIA A100-80GB Llama-3 inference panels (Decode B=1, Prefill S=512, Decode B=8).
+  (def- build-ml-a100-panels (bench-dir a100)
+    (let* ((mdot-sep (cat " " (u-mdot) " "))
+           (dec-specs (list
+                        (vec "Llama-3 1B BF16" "llama3_1b" "bf16")
+                        (vec "Llama-3 1B W4A16" "llama3_1b" "w4a16")
+                        (vec "Llama-3 3B BF16" "llama3_3b" "bf16")
+                        (vec "Llama-3 3B W4A16" "llama3_3b" "w4a16")
+                        (vec "Llama-3 8B BF16" "llama3_8b" "bf16")
+                        (vec "Llama-3 8B W4A16" "llama3_8b" "w4a16")))
+           (pf-bf16-specs (list
+                            (vec "Llama-3 1B BF16" "llama3_1b" "bf16")
+                            (vec "Llama-3 3B BF16" "llama3_3b" "bf16")
+                            (vec "Llama-3 8B BF16" "llama3_8b" "bf16")))
+           (pf-w4-specs (list
+                          (vec "Llama-3 1B W4A16" "llama3_1b" "w4a16")
+                          (vec "Llama-3 3B W4A16" "llama3_3b" "w4a16")
+                          (vec "Llama-3 8B W4A16" "llama3_8b" "w4a16")))
+           (dec-rows (bstack/a100-collect-rows a100 dec-specs "decode" "b1" "aln_step_ms" "pt_best_step_ms" nil))
+           (dec-b8-rows (bstack/a100-collect-rows a100 dec-specs "decode" "b8" "aln_step_ms" "pt_best_step_ms" nil))
+           (pf-bf16 (bstack/a100-collect-rows a100 pf-bf16-specs "prefill" "s512" "aln_gpu_mean_ms" "pt_best_gpu_mean_ms" nil))
+           (pf-w4 (bstack/a100-collect-rows a100 pf-w4-specs "prefill" "s512" "aln_gpu_mean_ms" "pt_best_gpu_mean_ms" nil))
+           (dec-badge (bstack/a100-panel-badge (bstack/a100-row-pairs dec-rows) a100 "decode" "decode_aln" "decode_pt" "decode_tie" t))
+           (pf-badge (bstack/a100-panel-badge (bstack/a100-row-pairs (append pf-bf16 pf-w4)) a100 "prefill" "prefill_aln" "prefill_pt" "prefill_tie" nil))
+           (b8-badge (a100-b8-badge (bstack/a100-row-pairs dec-b8-rows))))
+      (append
+        (ml-panel-pair bench-dir "ml-a100-1"
+          "A100-80GB: Decode B=1 (ms/tok)"
+          (cat "Teal: Alien-ML" mdot-sep "Amber: PyTorch" mdot-sep "Lower is better")
+          "Alien-ML vs PyTorch A100-80GB Llama-3 B=1 decode latency."
+          (list (vec nil dec-rows)) dec-badge)
+        (append
+          (ml-panel-pair bench-dir "ml-a100-2"
+            "A100-80GB: Prefill S=512 (ms)"
+            (cat "Teal: Alien-ML" mdot-sep "Amber: PyTorch" mdot-sep "Lower is better")
+            "Alien-ML vs PyTorch A100-80GB Llama-3 S=512 prefill latency."
+            (list (vec nil pf-bf16) (vec "Own scale (W4A16 quantized)" pf-w4)) pf-badge)
+          (ml-panel-pair bench-dir "ml-a100-3"
+            "A100-80GB: Decode B=8 (ms/step)"
+            (cat "Batched decode" mdot-sep "Teal: Alien-ML" mdot-sep "Amber: PyTorch" mdot-sep "Lower is better")
+            "Alien-ML vs PyTorch A100-80GB Llama-3 B=8 batched decode latency."
+            (list (vec nil dec-b8-rows)) b8-badge)))))
+
+  ;; Tests whether positive a exceeds b by at least 3% (1.03x) with a finite ratio.
+  (def- resp-beats-3pct-p (a b)
+    (and (pos-f64-p a) (pos-f64-p b)
+         (let ((r (f64/ a b)))
+           (and (f64-finite-p r) (f64-ge r 1.03)))))
+
+  ;; Reads paired (alien-ms . pytorch-ms) median latencies from one multi-GPU result entry, or (nil . nil).
+  (def- mgpu-entry-pair (entry)
+    (let ((al (j/jget-map entry "alien" (map)))
+          (pt (j/jget-map entry "pytorch" (map))))
+      (cons (valid-pos-float (jget-raw al "median_ms"))
+            (valid-pos-float (jget-raw pt "median_ms")))))
+
+  ;; Reads paired (alien-ms . pytorch-ms) from tp_llama3_8b_bf16.<tp-key>.<cell-key>.
+  (def- get-mgpu-tp-pair (mgpu tp-key cell-key)
+    (let* ((tp (j/jget-map mgpu "tp_llama3_8b_bf16" (map)))
+           (grp (j/jget-map tp tp-key (map)))
+           (cell (j/jget-map grp cell-key (map))))
+      (mgpu-entry-pair cell)))
+
+  ;; Collects paired rows #(label aln-ms pt-ms) for multi-GPU TP specs #(label tp-key cell-key).
+  (def- mgpu-collect-tp-rows (mgpu specs acc)
+    (if (null specs)
+      (reverse acc)
+      (let* ((sp (car specs))
+             (pr (get-mgpu-tp-pair mgpu (at sp 1) (at sp 2))))
+        (mgpu-collect-tp-rows mgpu (cdr specs)
+          (cons (vec (at sp 0) (car pr) (cdr pr)) acc)))))
+
+  ;; Tallies paired 4xA100 multi-GPU latency rows (aln . pt) with a 3% tie band into #(total wins losses ties win-pairs).
+  (def- a100-mgpu-tally-loop (pairs total wins losses ties win-rev)
+    (if (null pairs)
+      (vec total wins losses ties (reverse win-rev))
+      (let* ((pr (car pairs))
+             (al (car pr))
+             (pt (cdr pr)))
+        (if (and (pos-f64-p al) (pos-f64-p pt))
+          (cond
+            ((resp-beats-3pct-p pt al)
+             (a100-mgpu-tally-loop (cdr pairs) (fx+ total 1) (fx+ wins 1) losses ties (cons pr win-rev)))
+            ((resp-beats-3pct-p al pt)
+             (a100-mgpu-tally-loop (cdr pairs) (fx+ total 1) wins (fx+ losses 1) ties win-rev))
+            ((not (f64-finite-p (f64/ pt al)))
+             (a100-mgpu-tally-loop (cdr pairs) (fx+ total 1) (fx+ wins 1) losses ties win-rev))
+            ((not (f64-finite-p (f64/ al pt)))
+             (a100-mgpu-tally-loop (cdr pairs) (fx+ total 1) wins (fx+ losses 1) ties win-rev))
+            (t
+             (a100-mgpu-tally-loop (cdr pairs) (fx+ total 1) wins losses (fx+ ties 1) win-rev)))
+          (a100-mgpu-tally-loop (cdr pairs) total wins losses ties win-rev)))))
+
+  ;; Builds a truthful dynamic badge (positive . text) for 4xA100 multi-GPU TP & FSDP using a 3% tie band.
+  (def- a100-mgpu-badge (pairs)
+    (let* ((res (a100-mgpu-tally-loop pairs 0 0 0 0 nil))
+           (total (at res 0))
+           (wins (at res 1))
+           (losses (at res 2))
+           (ties (at res 3))
+           (win-pairs (at res 4))
+           (mdot-sep (cat " " (u-mdot) " "))
+           (rstr (if (null win-pairs) "" (ml-fmt-ratio-range-2 (ml-pairs-ratios win-pairs))))
+           (rtag (if (fx> (len rstr) 0) (cat " (" rstr ")") ""))
+           (tie-tag (if (fx> ties 0) (cat " (" (str ties) (if (fx= ties 1) " tie)" " ties)")) "")))
+      (cond
+        ((fx= total 0) nil)
+        ((and (fx> wins 0) (fx= losses 0))
+         (let ((win-seg (cat (str wins) " of " (str total) (if (fx= total 1) " win" " wins") tie-tag)))
+           (cons t (if (fx> (len rstr) 0) (cat rstr " faster" mdot-sep win-seg) win-seg))))
+        ((fx> wins 0)
+         (cond
+           ((fx> losses wins)
+            (cons nil (cat "PyTorch faster on " (str losses) " of " (str total) tie-tag
+                           mdot-sep "Alien " (str wins) " of " (str total) rtag)))
+           ((fx> wins losses)
+            (cons nil (cat "Alien faster on " (str wins) " of " (str total) rtag
+                           mdot-sep "PyTorch " (str losses) " of " (str total) tie-tag)))
+           (t
+            (cons nil (cat "Alien " (str wins) " of " (str total) rtag
+                           mdot-sep "PyTorch " (str losses) " of " (str total) tie-tag)))))
+        ((and (fx= losses 0) (fx> ties 0))
+         (cons nil (cat "Parity on " (str ties) " of " (str total)
+                        (if (fx= total 1) " workload" " workloads"))))
+        (t
+         (cons nil (cat "PyTorch faster on " (str losses) " of " (str total) tie-tag))))))
+
+  ;; Builds responsive 4xA100 multi-GPU panel (Llama-3 8B TP2/TP4 decode + 1B DP4 FSDP training).
+  (def- build-ml-multigpu-panel (bench-dir mgpu)
+    (let* ((mdot-sep (cat " " (u-mdot) " "))
+           (tp-specs (list
+                       (vec "TP2 Decode B=1" "tp2" "decode_b1")
+                       (vec "TP2 Decode B=8" "tp2" "decode_b8")
+                       (vec "TP4 Decode B=1" "tp4" "decode_b1")
+                       (vec "TP4 Decode B=8" "tp4" "decode_b8")
+                       (vec "TP4 Decode B=32" "tp4" "decode_b32")))
+           (tp-rows (mgpu-collect-tp-rows mgpu tp-specs nil))
+           (fsdp-pr (mgpu-entry-pair (j/jget-map mgpu "dp4_overlapped_fsdp_llama3_1b_bf16" (map))))
+           (fsdp-rows (list (vec "1B DP4 FSDP Train" (car fsdp-pr) (cdr fsdp-pr))))
+           (all-rows (append tp-rows fsdp-rows))
+           (groups (list
+                     (vec nil tp-rows)
+                     (vec "Own scale (16-layer DP4 FSDP training)" fsdp-rows)))
+           (badge (a100-mgpu-badge (bstack/a100-row-pairs all-rows))))
+      (ml-panel-pair bench-dir "ml-a100-4"
+        "4xA100: Multi-GPU TP & FSDP (ms)"
+        (cat "Teal: Alien-ML" mdot-sep "Amber: PyTorch" mdot-sep "Lower is better")
+        "Alien-ML vs PyTorch 4xA100 Llama-3 8B TP2/TP4 decode and 1B DP4 FSDP training latency."
+        groups badge)))
+
+  ;; ===========================================================================
+  ;; Responsive Grid Card-Height Equalizer (0px Variance per Visual Grid)
+  ;; ===========================================================================
+
+  ;; Extracts the responsive panel stem from a *-light.svg or *-dark.svg output path, or nil if unrelated.
+  (def- resp-path-stem (path)
+    (let ((bn (sh/basename path)))
+      (cond
+        ((s/ends-with bn "-light.svg") (sub bn 0 (fx- (len bn) 10)))
+        ((s/ends-with bn "-dark.svg") (sub bn 0 (fx- (len bn) 9)))
+        (t nil))))
+
+  ;; Maps a responsive SVG path to its visual grid equalization group key, or nil if ungrouped.
+  (def- resp-grid-group-key (path)
+    (let ((stem (resp-path-stem path)))
+      (cond
+        ((null stem) nil)
+        ((or (s/starts-with stem "lang-") (s/starts-with stem "conc-") (s/starts-with stem "crypto-")) "g1-core")
+        ((s/starts-with stem "db-") "g2-db")
+        ((s/starts-with stem "web-") "g3-web")
+        ((s/starts-with stem "mvc-") "g4-mvc")
+        ((s/starts-with stem "te-") "g5-te")
+        ((or (equal stem "ml-1") (s/starts-with stem "ml-a100-")) "g6-ml")
+        ((s/starts-with stem "ml-inf-") "g7-ml-inf")
+        ((s/starts-with stem "dw-") "g8-dw")
+        ((or (s/starts-with stem "os-kvm-") (s/starts-with stem "os-den-")) "g9-os-kvm-den")
+        ((s/starts-with stem "os-") "g10-os")
+        ((s/starts-with stem "code-") "g11-code")
+        ((s/starts-with stem "verif-") "g12-verif")
+        ((s/starts-with stem "tokens-") "g13-tokens")
+        (t nil))))
+
+  ;; Parses the positive integer viewBox height from a 386px responsive SVG, or returns nil.
+  (def- resp-svg-height (svg)
+    (let* ((pfx "viewBox=\"0 0 386 ")
+           (p0 (string-find svg pfx 0)))
+      (if (fx< p0 0)
+        nil
+        (let* ((s0 (fx+ p0 (len pfx)))
+               (n (len svg))
+               (s1 (scan-digits svg s0 n)))
+          (if (and (fx> s1 s0) (fx< s1 n) (fx= (byte svg s1) 34))
+            (let ((h (string-to-number (sub svg s0 s1))))
+              (if (and (fixnump h) (fx> h 0)) h nil))
+            nil)))))
+
+  ;; Tests whether txt is a valid non-negative decimal number matching [0-9]+(\.[0-9]+)?.
+  (def- resp-decimal-str-p (txt)
+    (let ((n (len txt)))
+      (if (fx= n 0)
+        nil
+        (let ((d1 (scan-digits txt 0 n)))
+          (cond
+            ((fx= d1 0) nil)
+            ((fx= d1 n) t)
+            ((and (fx= (byte txt d1) 46) (fx< (fx+ d1 1) n))
+             (fx= (scan-digits txt (fx+ d1 1) n) n))
+            (t nil))))))
+
+  ;; Shifts the numeric attribute value immediately following attr-pfx on line by delta, preserving fmt1 precision.
+  (def- resp-shift-attr-val (line attr-pfx delta)
+    (if (not (s/starts-with line attr-pfx))
+      line
+      (let* ((v0 (len attr-pfx))
+             (q (bytes-find-byte line v0 34)))
+        (if (fx<= q v0)
+          line
+          (let ((raw (sub line v0 q)))
+            (if (not (resp-decimal-str-p raw))
+              line
+              (let ((fv (f64 raw)))
+                (if (not (f64-finite-p fv))
+                  line
+                  (cat attr-pfx (fmt1 (f64+ fv delta)) (sub line q (len line)))))))))))
+
+  ;; Tests whether line is a bottom badge pill rect emitted by resp-emit-badge.
+  (def- resp-badge-rect-p (line)
+    (and (s/starts-with line "  <rect x=\"16.0\" y=\"")
+         (or (s/contains line "\" width=\"354.0\" height=\"30.0\" rx=\"6\"")
+             (s/contains line "\" width=\"354.0\" height=\"48.0\" rx=\"6\""))))
+
+  ;; Tests whether line is a centered bottom badge text line emitted by resp-emit-badge.
+  (def- resp-badge-text-p (line)
+    (and (s/starts-with line "  <text x=\"193.0\" y=\"")
+         (s/contains line "\" text-anchor=\"middle\"")))
+
+  ;; Replaces the numeric attribute value immediately following attr-pfx on line with new-val.
+  (def- resp-set-attr-val (line attr-pfx new-val)
+    (if (not (s/starts-with line attr-pfx))
+      line
+      (let* ((v0 (len attr-pfx))
+             (q (bytes-find-byte line v0 34)))
+        (if (fx<= q v0)
+          line
+          (let ((raw (sub line v0 q)))
+            (if (not (resp-decimal-str-p raw))
+              line
+              (cat attr-pfx new-val (sub line q (len line)))))))))
+
+  ;; Sets the first outer card rect line's height attribute to rect-h-str while preserving all other lines.
+  (def- resp-set-card-rect-loop (lines rect-h-str done acc)
+    (if (null lines)
+      (reverse acc)
+      (let* ((ln (car lines))
+             (pfx "  <rect x=\"2.0\" y=\"2.0\" width=\"382.0\" height=\""))
+        (if (and (not done) (s/starts-with ln pfx))
+          (resp-set-card-rect-loop (cdr lines) rect-h-str t
+            (cons (resp-set-attr-val ln pfx rect-h-str) acc))
+          (resp-set-card-rect-loop (cdr lines) rect-h-str done (cons ln acc))))))
+
+  ;; Shifts the trailing 1- or 2-line bottom badge pill right before </svg> down by delta, leaving badge-free cards intact.
+  (def- resp-shift-badge-tail (lines delta)
+    (let* ((rev (reverse lines))
+           (n (length rev))
+           (tpfx "  <text x=\"193.0\" y=\"")
+           (rpfx "  <rect x=\"16.0\" y=\""))
+      (cond
+        ((or (fx< n 4) (not (equal (nth 0 rev) "</svg>"))) lines)
+        ((and (resp-badge-text-p (nth 1 rev)) (resp-badge-rect-p (nth 2 rev)))
+         (reverse
+           (cons (nth 0 rev)
+             (cons (resp-shift-attr-val (nth 1 rev) tpfx delta)
+               (cons (resp-shift-attr-val (nth 2 rev) rpfx delta)
+                     (cdr (cddr rev)))))))
+        ((and (fx>= n 5)
+              (resp-badge-text-p (nth 1 rev))
+              (resp-badge-text-p (nth 2 rev))
+              (resp-badge-rect-p (nth 3 rev)))
+         (reverse
+           (cons (nth 0 rev)
+             (cons (resp-shift-attr-val (nth 1 rev) tpfx delta)
+               (cons (resp-shift-attr-val (nth 2 rev) tpfx delta)
+                 (cons (resp-shift-attr-val (nth 3 rev) rpfx delta)
+                       (cddr (cddr rev))))))))
+        (t lines))))
+
+  ;; Pads one responsive 386px SVG from cur-h to target-h, aligning the outer card height to target-h - 4 and anchoring any bottom badge flush.
+  (def- resp-pad-svg-height (svg cur-h target-h)
+    (if (or (not (fixnump cur-h)) (not (fixnump target-h)) (fx<= target-h 4) (fx< target-h cur-h))
+      svg
+      (let* ((lines (s/split-lines svg))
+             (rect-h-str (fmt1 (f64 (fx- target-h 4))))
+             (old-hdr (cat "viewBox=\"0 0 386 " (str cur-h) "\" width=\"390\" height=\"" (str cur-h) "\""))
+             (new-hdr (cat "viewBox=\"0 0 386 " (str target-h) "\" width=\"390\" height=\"" (str target-h) "\"")))
+        (cond
+          ((or (null lines) (not (s/contains (car lines) old-hdr))) svg)
+          ((fx= target-h cur-h)
+           (cat (string-join (cons (car lines) (resp-set-card-rect-loop (cdr lines) rect-h-str nil nil)) "\n") "\n"))
+          (t
+           (let* ((delta (f64 (fx- target-h cur-h)))
+                  (head0 (s/replace-all (car lines) old-hdr new-hdr))
+                  (step1 (cons head0 (resp-set-card-rect-loop (cdr lines) rect-h-str nil nil)))
+                  (step2 (resp-shift-badge-tail step1 delta)))
+             (cat (string-join step2 "\n") "\n")))))))
+
+  ;; Computes the maximum integer SVG height across one list of (path . svg) entries.
+  (def- resp-list-max-h (entries best)
+    (if (null entries)
+      best
+      (let* ((h (resp-svg-height (cdr (car entries))))
+             (nxt (if (and (pos-int-p h) (fx> h best)) h best)))
+        (resp-list-max-h (cdr entries) nxt))))
+
+  ;; Pads every (path . svg) entry in one group to target-h, preserving order.
+  (def- resp-pad-group-loop (entries target-h acc)
+    (if (null entries)
+      (reverse acc)
+      (let* ((e (car entries))
+             (svg (cdr e))
+             (cur-h (resp-svg-height svg)))
+        (resp-pad-group-loop (cdr entries) target-h
+          (cons (cons (car e) (resp-pad-svg-height svg cur-h target-h)) acc)))))
+
+  ;; Equalizes all (path . svg) entries in a single visual group to their exact maximum integer height.
+  (def resp-equalize-group (entries)
+    (let ((target-h (resp-list-max-h entries 0)))
+      (if (fx<= target-h 0)
+        entries
+        (resp-pad-group-loop entries target-h nil))))
+
+  ;; Builds a map from grid group key to maximum integer SVG height across all grouped responsive entries.
+  (def- resp-group-max-loop (entries gmap)
+    (if (null entries)
+      gmap
+      (let* ((e (car entries))
+             (grp (resp-grid-group-key (car e)))
+             (h (if (null grp) nil (resp-svg-height (cdr e)))))
+        (if (and (not (null grp)) (pos-int-p h))
+          (let ((prev (get-or gmap grp 0)))
+            (resp-group-max-loop (cdr entries) (if (fx> h prev) (put gmap grp h) gmap)))
+          (resp-group-max-loop (cdr entries) gmap)))))
+
+  ;; Applies per-group target heights to every grouped (path . svg) entry while preserving input order.
+  (def- resp-apply-equalize-loop (entries gmap acc)
+    (if (null entries)
+      (reverse acc)
+      (let* ((e (car entries))
+             (p (car e))
+             (svg (cdr e))
+             (grp (resp-grid-group-key p))
+             (target-h (if (null grp) nil (get-or gmap grp nil)))
+             (cur-h (if (pos-int-p target-h) (resp-svg-height svg) nil)))
+        (resp-apply-equalize-loop (cdr entries) gmap
+          (cons (cons p (resp-pad-svg-height svg cur-h target-h)) acc)))))
+
+  ;; Equalizes card heights across every 2-up and 2x2 responsive SVG grid so sibling panels share exact heights.
+  (def equalize-svg-panels (entries)
+    (let ((gmap (resp-group-max-loop entries (map))))
+      (resp-apply-equalize-loop entries gmap nil)))
+
+  ;; Builds all 42 responsive Light/Dark benchmark panel SVGs under <assets-dir>/bench/.
+  (def build-responsive-svgs (assets-dir results opt-maps)
+    (let ((bench-dir (sh/path-join assets-dir "bench")))
+      (append
+        (build-lang-panels bench-dir results)
+        (append
+          (build-db-panels bench-dir (get opt-maps "db"))
+          (append
+            (build-web-panels bench-dir (get opt-maps "web"))
+            (append
+              (build-ml-cpu-panels bench-dir (get opt-maps "ml"))
+              (append
+                (build-ml-a100-panels bench-dir (get opt-maps "ml_a100"))
+                (append
+                  (build-ml-multigpu-panel bench-dir (get-or opt-maps "ml_multigpu" (map)))
+                  (build-dw-panels bench-dir (get opt-maps "dw")))))))))))

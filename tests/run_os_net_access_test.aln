@@ -1,0 +1,1956 @@
+#!/usr/bin/env alien-run
+;;; tests/run_os_net_access_test.aln -- AlienNet runtime, codec, validator & Lean 4 formal gate.
+;;;
+;;; Verifies Track anet-1-proven-net-lean end-to-end:
+;;;   1. Kernel root boundary & 52-bit JS safe-integer checks (lib/os_net_access.aln).
+;;;   2. All 70 classifier vectors of Appendix A.4, redirect truth table of Appendix A.5,
+;;;      and all witness tuples NW1..NW10, NW12..NW19 of Appendix A.8.
+;;;   3. Canonical URL, IPv4/IPv6, special-use name, host-pattern & RFC 9110 checks (lib/os_net_url.aln).
+;;;   4. AOSN1 v3 encoder/decoder round trips, fail-closed validator V1..V15 positive & negative
+;;;      fixtures (lib/os_net_profiles.aln), and all Appendix A.3 golden bytes & SHA-256 digests.
+;;;   5. Byte-exact freshness of the checked-in AlienOsNetCert.lean against lib/os_net_cert.aln (a missing or
+;;;      stale file fails).
+;;;   6. --require-lean: run_verify.aln --verify-acr-file on all five AlienNet Lean modules (a missing module
+;;;      fails), plus the Section 3.5 item 5 mutation tests (8 killed mutants, each witnessed natively and by
+;;;      Lean `decide` over its fresh extraction, and 4 redundant guard fixtures, 2 of dial and 2 of derive,
+;;;      classified REDUNDANT, each citing its Lean equivalence lemma in OsNetAccessObligations.lean).
+;;;      Without --require-lean both print an explicit [SKIP] line.
+
+(import result :as res)
+(import str :as s)
+(import sh :as sh)
+(import os_net_access :as n)
+(import os_net_abi :as abi)
+(import os_net_url :as url)
+(import os_net_profiles :as prof)
+(import os_net_cert :as cert)
+(import os_sys :as sys)
+
+;; Helper: assert ok is true; prints [FAIL] and returns nil on failure.
+(def- chk ((ok bool) (msg str) (passed bool)) -> bool !io
+  (if ok
+    passed
+    (progn (print-err (cat "[FAIL] os_net_access: " msg)) nil)))
+
+;; Helper: live-lifecycle dial call matching Appendix A.8.
+(def- dial ((owner i64) (untr i64) (hwm i64) (fhwm i64) (sinks i64) (kind i64) (ops i64) (flags i64)
+            (csinks i64) (zones i64) (schemes i64) (tls i64) (pmin i64) (pmax i64) (op i64)
+            (scheme i64) (port i64) (zone i64) (hm i64) (hip i64) (lo i64) (room i64)) -> bool
+  (n/os-net-dial-allowed-core 1 1 1 1 owner owner 1 1 1 1 1 1 1000 0 0 untr hwm fhwm sinks kind ops
+                              flags csinks zones schemes tls pmin pmax op scheme port zone hm hip lo room))
+
+;; Helper: live-lifecycle alien-pic flow call matching Appendix A.8.
+(def- flow ((zone i64) (hm i64) (fskind i64) (fsflags i64) (fssink i64) (size i64)) -> bool
+  (n/os-net-flow-allowed-core 1 1 1 1 6 6 1 1 1 1 1 1 1000 0 0 0 1 0 27 0 2 0 16 4 1 1 443 443 1 443
+                              zone hm 0 0 2 fskind fsflags 1 fssink size 16777216 1 1 0))
+
+;; Helper: live-lifecycle alien-browser derive call matching Appendix A.8.
+(def- derive ((tu i64) (tnet i64) (czones i64) (cflags i64) (cops i64) (cschemes i64) (cexact i64)
+              (cconns i64) (credir i64)) -> bool
+  (n/os-net-derive-allowed-core 1 1 1 1 5 5 1 1 1 1 1 1 1000 0 0 tu tnet 0 0 0 1 cops 16 16 4 czones
+                                1 cschemes 1 3 0 0 cflags 443 443 443 443 16 cconns 5 credir
+                                4194304 1048576 33554432 8388608 601000 1 cexact))
+
+;; 1. Kernel root boundaries & JS safe-integer (52-bit) bounds.
+(def- test-kernel-boundaries () -> bool !io
+  (let* ((max-id 4503599627370495)
+         (ok t)
+         (ok (chk (n/os-net-valid-id-p 1) "id 1 valid" ok))
+         (ok (chk (n/os-net-valid-id-p max-id) "id ACC_MAX_ID valid" ok))
+         (ok (chk (not (n/os-net-valid-id-p 0)) "id 0 denied" ok))
+         (ok (chk (not (n/os-net-valid-id-p -1)) "id -1 denied" ok))
+         (ok (chk (not (n/os-net-valid-id-p (fx+ max-id 1))) "id MAX+1 denied" ok))
+         (ok (chk (n/os-net-valid-ts-p 0) "ts 0 valid" ok))
+         (ok (chk (n/os-net-valid-ts-p max-id) "ts MAX valid" ok))
+         (ok (chk (not (n/os-net-valid-ts-p -1)) "ts -1 denied" ok))
+         (ok (chk (not (n/os-net-valid-ts-p (fx+ max-id 1))) "ts MAX+1 denied" ok))
+         (ok (chk (n/os-net-lease-ok 0 0) "lease 0 at now 0 ok" ok))
+         (ok (chk (n/os-net-lease-ok 1 1) "lease 1 at now 1 ok" ok))
+         (ok (chk (not (n/os-net-lease-ok 0 1)) "lease >0 at now 0 denied" ok))
+         (ok (chk (not (n/os-net-lease-ok 2 1)) "lease expired denied" ok))
+         (ok (chk (fx= (n/os-net-zone-v4 -1 0 0 1) 0) "v4 octet -1 -> DENY" ok))
+         (ok (chk (fx= (n/os-net-zone-v4 1 256 0 1) 0) "v4 octet 256 -> DENY" ok))
+         (ok (chk (fx= (n/os-net-zone-v6 -1 0 0 0 0 0 0 1) 0) "v6 hextet -1 -> DENY" ok))
+         (ok (chk (fx= (n/os-net-zone-v6 8193 65536 0 0 0 0 0 1) 0) "v6 hextet 65536 -> DENY" ok))
+         (ok (chk (n/os-net-prov-ok 2 0 8 8) "prov hwm=2 loopback ok" ok))
+         (ok (chk (not (n/os-net-prov-ok 2 0 24 16)) "prov hwm=2 external denied" ok))
+         (ok (chk (n/os-net-chunk-admit 0 65536 65536) "chunk-admit exact 64KiB ok" ok))
+         (ok (chk (not (n/os-net-chunk-admit 0 0 65536)) "chunk-admit len 0 denied" ok))
+         (ok (chk (not (n/os-net-chunk-admit 0 65537 100000)) "chunk-admit len 65537 denied" ok))
+         (ok (chk (n/os-net-cap-live-nq-p 1 1 1 1 5 5 1 1 1 1 1 1 1000 0) "cap-live-nq ok" ok))
+         (ok (chk (not (n/os-net-cap-live-p 1 1 1 1 5 5 1 1 1 1 1 1 1000 0 1)) "cap-live quarantined denied" ok)))
+    ok))
+
+;; 2a. Verify all 39 IPv4 classifier vectors of Appendix A.4 (rows 1..39).
+(def- test-classifier-v4 () -> bool !io
+  (let* ((ok t)
+         (ok (chk (fx= (n/os-net-zone-v4 0 0 0 0) 0) "A4#1 0.0.0.0" ok))
+         (ok (chk (fx= (n/os-net-zone-v4 0 255 255 255) 0) "A4#2 0.255.255.255" ok))
+         (ok (chk (fx= (n/os-net-zone-v4 127 0 0 1) 1) "A4#3 127.0.0.1" ok))
+         (ok (chk (fx= (n/os-net-zone-v4 127 255 255 254) 1) "A4#4 127.255.255.254" ok))
+         (ok (chk (fx= (n/os-net-zone-v4 10 0 0 1) 2) "A4#5 10.0.0.1" ok))
+         (ok (chk (fx= (n/os-net-zone-v4 10 255 255 255) 2) "A4#6 10.255.255.255" ok))
+         (ok (chk (fx= (n/os-net-zone-v4 172 15 255 255) 3) "A4#7 172.15.255.255" ok))
+         (ok (chk (fx= (n/os-net-zone-v4 172 16 0 1) 2) "A4#8 172.16.0.1" ok))
+         (ok (chk (fx= (n/os-net-zone-v4 172 31 255 255) 2) "A4#9 172.31.255.255" ok))
+         (ok (chk (fx= (n/os-net-zone-v4 172 32 0 1) 3) "A4#10 172.32.0.1" ok))
+         (ok (chk (fx= (n/os-net-zone-v4 192 168 1 1) 2) "A4#11 192.168.1.1" ok))
+         (ok (chk (fx= (n/os-net-zone-v4 100 63 255 255) 3) "A4#12 100.63.255.255" ok))
+         (ok (chk (fx= (n/os-net-zone-v4 100 64 0 1) 2) "A4#13 100.64.0.1" ok))
+         (ok (chk (fx= (n/os-net-zone-v4 100 127 255 255) 2) "A4#14 100.127.255.255" ok))
+         (ok (chk (fx= (n/os-net-zone-v4 100 128 0 1) 3) "A4#15 100.128.0.1" ok))
+         (ok (chk (fx= (n/os-net-zone-v4 100 100 100 200) 0) "A4#16 100.100.100.200" ok))
+         (ok (chk (fx= (n/os-net-zone-v4 169 254 169 254) 0) "A4#17 169.254.169.254" ok))
+         (ok (chk (fx= (n/os-net-zone-v4 169 254 0 1) 0) "A4#18 169.254.0.1" ok))
+         (ok (chk (fx= (n/os-net-zone-v4 168 63 129 16) 0) "A4#19 168.63.129.16" ok))
+         (ok (chk (fx= (n/os-net-zone-v4 168 63 129 17) 3) "A4#20 168.63.129.17" ok))
+         (ok (chk (fx= (n/os-net-zone-v4 192 0 0 1) 0) "A4#21 192.0.0.1" ok))
+         (ok (chk (fx= (n/os-net-zone-v4 192 0 0 170) 0) "A4#22 192.0.0.170" ok))
+         (ok (chk (fx= (n/os-net-zone-v4 192 0 2 1) 0) "A4#23 192.0.2.1" ok))
+         (ok (chk (fx= (n/os-net-zone-v4 192 31 196 1) 0) "A4#24 192.31.196.1" ok))
+         (ok (chk (fx= (n/os-net-zone-v4 192 52 193 1) 0) "A4#25 192.52.193.1" ok))
+         (ok (chk (fx= (n/os-net-zone-v4 192 88 99 1) 0) "A4#26 192.88.99.1" ok))
+         (ok (chk (fx= (n/os-net-zone-v4 192 175 48 1) 0) "A4#27 192.175.48.1" ok))
+         (ok (chk (fx= (n/os-net-zone-v4 198 17 255 255) 3) "A4#28 198.17.255.255" ok))
+         (ok (chk (fx= (n/os-net-zone-v4 198 18 0 1) 0) "A4#29 198.18.0.1" ok))
+         (ok (chk (fx= (n/os-net-zone-v4 198 19 255 255) 0) "A4#30 198.19.255.255" ok))
+         (ok (chk (fx= (n/os-net-zone-v4 198 20 0 1) 3) "A4#31 198.20.0.1" ok))
+         (ok (chk (fx= (n/os-net-zone-v4 198 51 100 1) 0) "A4#32 198.51.100.1" ok))
+         (ok (chk (fx= (n/os-net-zone-v4 203 0 113 1) 0) "A4#33 203.0.113.1" ok))
+         (ok (chk (fx= (n/os-net-zone-v4 223 255 255 255) 3) "A4#34 223.255.255.255" ok))
+         (ok (chk (fx= (n/os-net-zone-v4 224 0 0 1) 0) "A4#35 224.0.0.1" ok))
+         (ok (chk (fx= (n/os-net-zone-v4 240 0 0 1) 0) "A4#36 240.0.0.1" ok))
+         (ok (chk (fx= (n/os-net-zone-v4 255 255 255 255) 0) "A4#37 255.255.255.255" ok))
+         (ok (chk (fx= (n/os-net-zone-v4 93 184 216 34) 3) "A4#38 93.184.216.34" ok))
+         (ok (chk (fx= (n/os-net-zone-v4 1 1 1 1) 3) "A4#39 1.1.1.1" ok)))
+    ok))
+
+;; 2b. Verify all 31 IPv6 classifier vectors of Appendix A.4 (rows 40..70).
+(def- test-classifier-v6 () -> bool !io
+  (let* ((ok t)
+         (ok (chk (fx= (n/os-net-zone-v6 0 0 0 0 0 0 0 0) 0) "A4#40 ::" ok))
+         (ok (chk (fx= (n/os-net-zone-v6 0 0 0 0 0 0 0 1) 1) "A4#41 ::1" ok))
+         (ok (chk (fx= (n/os-net-zone-v6 0 0 0 0 0 0 43518 43518) 0) "A4#42 ::169.254.169.254" ok))
+         (ok (chk (fx= (n/os-net-zone-v6 0 0 0 0 0 65535 32512 1) 1) "A4#43 ::ffff:127.0.0.1" ok))
+         (ok (chk (fx= (n/os-net-zone-v6 0 0 0 0 0 65535 43518 43518) 0) "A4#44 ::ffff:169.254.169.254" ok))
+         (ok (chk (fx= (n/os-net-zone-v6 0 0 0 0 0 65535 2560 1) 2) "A4#45 ::ffff:10.0.0.1" ok))
+         (ok (chk (fx= (n/os-net-zone-v6 0 0 0 0 0 65535 23992 55330) 3) "A4#46 ::ffff:93.184.216.34" ok))
+         (ok (chk (fx= (n/os-net-zone-v6 0 0 0 0 65535 0 32512 1) 0) "A4#47 ::ffff:0:7f00:1" ok))
+         (ok (chk (fx= (n/os-net-zone-v6 100 65435 0 0 0 0 23992 55330) 3) "A4#48 64:ff9b::5db8:d822" ok))
+         (ok (chk (fx= (n/os-net-zone-v6 100 65435 0 0 0 0 43518 43518) 0) "A4#49 64:ff9b::a9fe:a9fe" ok))
+         (ok (chk (fx= (n/os-net-zone-v6 100 65435 0 0 0 0 2560 1) 0) "A4#50 64:ff9b::a00:1" ok))
+         (ok (chk (fx= (n/os-net-zone-v6 100 65435 1 0 0 0 23992 55330) 0) "A4#51 64:ff9b:1::5db8:d822" ok))
+         (ok (chk (fx= (n/os-net-zone-v6 256 0 0 0 0 0 0 1) 0) "A4#52 100::1" ok))
+         (ok (chk (fx= (n/os-net-zone-v6 64512 0 0 0 0 0 0 1) 2) "A4#53 fc00::1" ok))
+         (ok (chk (fx= (n/os-net-zone-v6 64786 13398 30874 0 0 0 0 1) 2) "A4#54 fd12:3456:789a::1" ok))
+         (ok (chk (fx= (n/os-net-zone-v6 64768 3778 0 0 0 0 0 596) 0) "A4#55 fd00:ec2::254" ok))
+         (ok (chk (fx= (n/os-net-zone-v6 64800 206 0 0 0 0 0 596) 0) "A4#56 fd20:ce::254" ok))
+         (ok (chk (fx= (n/os-net-zone-v6 65152 0 0 0 0 0 0 1) 0) "A4#57 fe80::1" ok))
+         (ok (chk (fx= (n/os-net-zone-v6 65216 0 0 0 0 0 0 1) 0) "A4#58 fec0::1" ok))
+         (ok (chk (fx= (n/os-net-zone-v6 65282 0 0 0 0 0 0 1) 0) "A4#59 ff02::1" ok))
+         (ok (chk (fx= (n/os-net-zone-v6 8193 0 16694 58232 32768 25535 16383 64978) 0) "A4#60 Teredo" ok))
+         (ok (chk (fx= (n/os-net-zone-v6 8193 2 0 0 0 0 0 1) 0) "A4#61 2001:2::1" ok))
+         (ok (chk (fx= (n/os-net-zone-v6 8193 511 65535 0 0 0 0 1) 0) "A4#62 2001:1ff:ffff::1" ok))
+         (ok (chk (fx= (n/os-net-zone-v6 8193 512 0 0 0 0 0 1) 3) "A4#63 2001:200::1" ok))
+         (ok (chk (fx= (n/os-net-zone-v6 8193 3512 0 0 0 0 0 1) 0) "A4#64 2001:db8::1" ok))
+         (ok (chk (fx= (n/os-net-zone-v6 8194 43518 43518 0 0 0 0 1) 0) "A4#65 2002:a9fe:a9fe::1" ok))
+         (ok (chk (fx= (n/os-net-zone-v6 16383 0 0 0 0 0 0 1) 0) "A4#66 3fff::1" ok))
+         (ok (chk (fx= (n/os-net-zone-v6 16383 4096 0 0 0 0 0 1) 3) "A4#67 3fff:1000::1" ok))
+         (ok (chk (fx= (n/os-net-zone-v6 24320 0 0 0 0 0 0 1) 0) "A4#68 5f00::1" ok))
+         (ok (chk (fx= (n/os-net-zone-v6 16384 0 0 0 0 0 0 1) 0) "A4#69 4000::1" ok))
+         (ok (chk (fx= (n/os-net-zone-v6 9734 10240 544 1 584 6291 9672 6470) 3) "A4#70 public v6" ok)))
+    ok))
+
+;; 3. Verify Appendix A.5 redirect truth table and Appendix A.8 witnesses NW1..NW10, NW12..NW19.
+(def- test-witnesses-a5-a8 () -> bool !io
+  (let* ((ok t)
+         ;; NW1, NW2, NW3, NW4, NW18, NW19
+         (ok (chk (flow 3 1 2 3 16 4000000) "NW1 flow positive" ok))
+         (ok (chk (not (dial 6 0 1 0 27 0 2 0 16 4 1 1 443 443 1 1 443 3 1 0 0 2)) "NW2a req op" ok))
+         (ok (chk (not (flow 3 0 2 3 16 4000000)) "NW2b wrong host" ok))
+         (ok (chk (not (flow 2 1 2 3 16 4000000)) "NW2c LAN zone" ok))
+         (ok (chk (not (flow 3 1 0 0 16 4000000)) "NW2d not picker cap" ok))
+         (ok (chk (not (flow 3 1 2 3 16 16777217)) "NW2e max+1" ok))
+         (ok (chk (dial 5 0 0 0 63 0 1 0 16 4 1 1 443 443 1 1 443 3 1 0 0 16) "NW3 chrome dial" ok))
+         (ok (chk (dial 1048576 1 0 0 63 0 1 4 16 4 1 1 443 443 1 1 443 3 1 0 0 4) "NW4a untr public" ok))
+         (ok (chk (not (dial 1048576 1 0 0 63 0 1 4 16 6 1 1 443 443 1 1 443 2 1 0 0 4)) "NW4b untr LAN" ok))
+         (ok (chk (not (dial 1048576 1 0 0 63 0 1 0 16 4 1 1 443 443 1 1 443 3 1 0 0 4)) "NW4c flag 4" ok))
+         (ok (chk (not (dial 5 0 2 0 63 0 1 0 16 4 1 1 443 443 1 1 443 3 1 0 0 16)) "NW18a hwm 2" ok))
+         (ok (chk (not (dial 5 0 3 0 63 0 1 0 16 4 1 1 443 443 1 1 443 3 1 0 0 16)) "NW18b hwm 3" ok))
+         (ok (chk (not (dial 5 0 1 2 63 0 1 0 16 4 1 1 443 443 1 1 443 3 1 0 0 16)) "NW18c fhwm 2" ok))
+         (ok (chk (not (dial 5 0 1 0 47 0 1 0 16 4 1 1 443 443 1 1 443 3 1 0 0 16)) "NW18d ceil 47" ok))
+         (ok (chk (not (dial 5 0 0 0 63 0 1 0 16 4 1 1 443 443 1 1 443 3 1 1 0 16)) "NW19a IP CA" ok))
+         (ok (chk (dial 5 0 0 0 63 0 1 0 16 4 1 3 443 443 1 1 443 3 1 1 0 16) "NW19b IP PIN" ok))
+         ;; Appendix A.5 / NW5 redirect truth table
+         (ok (chk (fx= (n/os-net-redirect-step 0 5 1 1 1 302 0 0) 1) "A5#1 same-origin" ok))
+         (ok (chk (fx= (n/os-net-redirect-step 0 5 1 1 0 302 1 0) 2) "A5#2 cross-origin GET" ok))
+         (ok (chk (fx= (n/os-net-redirect-step 0 5 1 1 0 302 0 0) 0) "A5#3 cross-origin unsafe" ok))
+         (ok (chk (fx= (n/os-net-redirect-step 0 5 1 1 0 307 1 1) 0) "A5#4 cross-origin body" ok))
+         (ok (chk (fx= (n/os-net-redirect-step 0 5 1 8 1 302 1 0) 0) "A5#5 downgrade" ok))
+         (ok (chk (fx= (n/os-net-redirect-step 5 5 1 1 1 302 1 0) 0) "A5#6 hop limit" ok))
+         (ok (chk (fx= (n/os-net-redirect-step 0 6 1 1 1 302 1 0) 0) "A5#7 max>5" ok))
+         (ok (chk (fx= (n/os-net-redirect-step 0 5 1 1 1 200 1 0) 0) "A5#8 not redirect" ok))
+         (ok (chk (fx= (n/os-net-redirect-step 0 5 1 1 1 307 0 1) 1) "A5#9 same-origin 307" ok))
+         ;; NW6 derive
+         (ok (chk (derive 1 1 4 4 1 1 1 4 3) "NW6a untrusted derive" ok))
+         (ok (chk (not (derive 1 1 6 4 1 1 1 4 3)) "NW6b zone widen" ok))
+         (ok (chk (not (derive 0 0 4 0 1 1 1 4 3)) "NW6c target-net-ok 0" ok))
+         (ok (chk (derive 1 1 4 5 1 1 1 1 0) "NW6d ONESHOT exact" ok))
+         (ok (chk (not (derive 1 1 4 5 1 1 0 1 0)) "NW6e ONESHOT wildcard" ok))
+         (ok (chk (not (derive 1 1 4 5 1 1 1 2 0)) "NW6f ONESHOT 2 conns" ok))
+         (ok (chk (not (derive 1 1 4 5 1 1 1 1 1)) "NW6g ONESHOT redirects" ok))
+         (ok (chk (not (n/os-net-derive-allowed-core 1 1 1 1 1048576 1048576 1 1 1 1 1 1 1000 601000 0
+                                                     1 1 0 1 0 1 1 16 16 4 4 1 1 1 0 0 4 4 443 443 443 443
+                                                     4 4 3 3 1048576 1048576 8388608 8388608 601000 1 1))
+                  "NW6h untrusted re-derive" ok))
+         ;; NW7..NW10, NW12..NW17
+         (ok (chk (n/os-net-listen-allowed-core 1 1 1 1 9 9 1 1 1 1 1 1 1000 0 0 0 1 12 0 16 2 8 0 8080 8080 4 8 8080 2 0 1) "NW7a" ok))
+         (ok (chk (not (n/os-net-listen-allowed-core 1 1 1 1 9 9 1 1 1 1 1 1 1000 0 0 1 1 12 0 16 2 8 0 8080 8080 4 8 8080 2 0 1)) "NW7b" ok))
+         (ok (chk (not (n/os-net-listen-allowed-core 1 1 1 1 9 9 1 1 1 1 1 1 1000 0 0 0 1 12 0 16 2 1 1 8443 8443 4 1 8443 2 0 1)) "NW7c" ok))
+         (ok (chk (n/os-net-tx-chunk-ok 1 0 1 1 1 1 1 6 6 1 1 1 1 1 1 1 1 1000 0 0 1 0 27 16 0 16384 16777216) "NW8a" ok))
+         (ok (chk (not (n/os-net-tx-chunk-ok 1 0 1 1 1 1 1 6 6 1 1 1 1 1 1 1 1 1000 0 0 3 0 27 16 0 16384 16777216)) "NW8b" ok))
+         (ok (chk (n/os-net-tx-chunk-ok 1 1 0 1 1 1 1 6 6 1 1 1 1 1 1 1 1 1000 0 0 1 0 27 16 0 16384 16777216) "NW8c" ok))
+         (ok (chk (not (n/os-net-tx-chunk-ok 1 0 0 1 1 1 1 6 6 1 1 1 1 1 1 1 1 1000 0 0 1 0 27 16 0 16384 16777216)) "NW8d" ok))
+         (ok (chk (not (n/os-net-tx-chunk-ok 1 0 1 1 1 1 1 6 6 1 1 1 1 1 2 1 1 1000 0 0 1 0 27 16 0 16384 16777216)) "NW8e" ok))
+         (ok (chk (not (n/os-net-tx-chunk-ok 1 0 1 1 1 1 1 6 6 1 1 1 1 1 1 1 1 1000 0 0 1 0 27 16 0 65537 16777216)) "NW8f" ok))
+         (ok (chk (n/os-net-quota-admit 99 1 100) "NW9a" ok))
+         (ok (chk (not (n/os-net-quota-admit 100 1 100)) "NW9b" ok))
+         (ok (chk (n/os-net-quota-admit 0 4503599627370495 4503599627370495) "NW9c" ok))
+         (ok (chk (not (n/os-net-quota-admit 1 4503599627370495 4503599627370495)) "NW9d" ok))
+         (ok (chk (n/os-net-chain-alive 8 31 31 31 31 31 31 31 31) "NW10a" ok))
+         (ok (chk (not (n/os-net-chain-alive 8 31 31 31 31 31 31 31 30)) "NW10b" ok))
+         (ok (chk (not (n/os-net-chain-alive 2 31 31 31 0 0 0 0 0)) "NW10c" ok))
+         (ok (chk (n/os-net-chain-alive 0 0 0 0 0 0 0 0 0) "NW10d" ok))
+         (ok (chk (not (n/os-net-chain-alive 9 31 31 31 31 31 31 31 31)) "NW10e" ok))
+         (ok (chk (n/os-net-session-ok 1 1 0 13 1 1 0 0 1 0) "NW12a" ok))
+         (ok (chk (not (n/os-net-session-ok 1 1 0 13 1 1 0 0 1 1)) "NW12b" ok))
+         (ok (chk (n/os-net-session-ok 3 1 0 13 0 0 1 0 1 0) "NW12c" ok))
+         (ok (chk (not (n/os-net-session-ok 3 1 0 13 1 1 0 0 1 0)) "NW12d" ok))
+         (ok (chk (n/os-net-session-ok 0 8 0 0 0 0 0 0 0 0) "NW12e" ok))
+         (ok (chk (not (n/os-net-session-ok 1 1 0 12 1 1 0 0 1 0)) "NW12f" ok))
+         (ok (chk (n/os-net-session-ok 2 1 0 13 1 1 1 0 1 0) "NW12g" ok))
+         (ok (chk (not (n/os-net-session-ok 2 1 0 13 0 1 1 0 1 0)) "NW12h" ok))
+         (ok (chk (not (n/os-net-session-ok 2 1 0 13 1 0 1 0 1 0)) "NW12i" ok))
+         (ok (chk (not (n/os-net-session-ok 2 1 0 13 1 1 0 0 1 0)) "NW12j" ok))
+         (ok (chk (not (n/os-net-session-ok 1 1 1 13 1 1 0 0 1 0)) "NW12k" ok))
+         (ok (chk (n/os-net-session-ok 1 1 1 13 1 1 0 1 1 0) "NW12l" ok))
+         (ok (chk (not (n/os-net-resolve-allowed-core 1 1 1 1 5 5 1 1 1 1 1 1 1000 0 0 0 3 0 63 0 1 0 16 1 1 443 443 1 1 443 1 0 1 16)) "NW17a" ok))
+         (ok (chk (n/os-net-resolve-allowed-core 1 1 1 1 5 5 1 1 1 1 1 1 1000 0 0 0 3 0 63 0 1 0 16 1 1 443 443 1 1 443 1 0 0 16) "NW17b" ok))
+         (ok (chk (n/os-net-resolve-allowed-core 1 1 1 1 5 5 1 1 1 1 1 1 1000 0 0 0 1 0 63 0 1 0 16 1 1 443 443 1 1 443 1 0 1 16) "NW17c" ok))
+         (ok (chk (not (n/os-net-resolve-allowed-core 1 1 1 1 5 5 1 1 1 1 1 1 1000 0 0 0 1 0 63 0 1 0 16 1 1 443 443 1 1 443 1 1 0 16)) "NW17d" ok))
+         (ok (chk (not (n/os-net-resolve-allowed-core 1 1 1 1 5 5 1 1 1 1 1 1 1000 0 0 0 99 0 63 0 1 0 16 1 1 443 443 1 1 443 1 0 0 16)) "NW17e" ok))
+         (ok (chk (n/os-net-rx-chunk-ok 1 0 1 1 1 1 1 6 6 1 1 1 1 1 1 1 1 1000 0 0 1 63 0 4096 65536) "NW13a" ok))
+         (ok (chk (not (n/os-net-rx-chunk-ok 1 0 1 1 1 1 1 6 6 1 1 1 1 1 1 1 1 1000 0 0 4 63 0 4096 65536)) "NW13b" ok))
+         (ok (chk (n/os-net-admin-allowed-core 1 1 1 1 1 1 1 1 1 1 1 1 1000 0 0 0 2 16 0 16 0) "NW14a" ok))
+         (ok (chk (not (n/os-net-admin-allowed-core 1 1 1 1 1 1 1 1 1 1 1 1 1000 0 1 0 2 16 0 16 0)) "NW14b" ok))
+         (ok (chk (n/os-net-admin-allowed-core 1 1 1 1 1 1 1 1 1 1 1 1 1000 0 1 0 2 16 0 16 1) "NW14c" ok))
+         (ok (chk (not (n/os-net-admin-allowed-core 1 1 1 1 5 5 1 1 1 1 1 1 1000 0 0 0 2 16 0 16 0)) "NW14d" ok))
+         (ok (chk (n/os-net-revoke-allowed-core 5 1 5 0) "NW15a" ok))
+         (ok (chk (n/os-net-revoke-allowed-core 5 1 1048576 1) "NW15b" ok))
+         (ok (chk (n/os-net-revoke-allowed-core 2 1 1048576 0) "NW15c" ok))
+         (ok (chk (not (n/os-net-revoke-allowed-core 6 1 1048576 0)) "NW15d" ok))
+         (ok (chk (n/os-net-accept-allowed-core 1 1 1 1 9 9 1 1 1 1 1 1 1000 0 0 0 1 12 0 16 2 1 2 0 4) "NW16a" ok))
+         (ok (chk (not (n/os-net-accept-allowed-core 1 1 1 1 9 9 1 1 1 1 1 1 1000 0 0 0 1 12 0 16 6 1 3 0 4)) "NW16b" ok))
+         (ok (chk (not (n/os-net-accept-allowed-core 1 1 1 1 9 9 1 1 1 1 1 1 1000 0 0 0 1 12 0 16 2 0 2 0 4)) "NW16c" ok)))
+    ok))
+
+;; 4. Verify Section 5.1 URL grammar, Section 5.2 host patterns, and RFC 9110 validators.
+(def- test-url-and-patterns () -> bool !io
+  (let* ((u1 (url/os-net-url-parse "HTTPS://Upload.AlienOS.Example./v1/photos?k=1#frag"))
+         (u2 (url/os-net-url-parse "https://[2001:db8::1]:8443/a"))
+         (u3 (url/os-net-url-parse "udp://collector.lan:9000"))
+         (u4 (url/os-net-url-parse "http://192.168.1.10/status"))
+         (ok t)
+         (ok (chk (and (res/ok-p u1)
+                       (equal (url/parsedurl-canonical (res/ok-val u1)) "https://upload.alienos.example/v1/photos?k=1")
+                       (fx= (url/parsedurl-port (res/ok-val u1)) 443)
+                       (not (url/parsedurl-host-ip (res/ok-val u1))))
+                  "URL canonicalization + trailing dot + fragment strip" ok))
+         (ok (chk (and (res/ok-p u2) (url/parsedurl-host-ip (res/ok-val u2))
+                       (equal (url/parsedurl-host (res/ok-val u2)) "2001:db8::1")
+                       (fx= (url/parsedurl-port (res/ok-val u2)) 8443))
+                  "URL canonical IPv6" ok))
+         (ok (chk (and (res/ok-p u3) (fx= (url/parsedurl-scheme-bit (res/ok-val u3)) 32)
+                       (fx= (url/parsedurl-port (res/ok-val u3)) 9000))
+                  "URL udp collector.lan:9000" ok))
+         (ok (chk (and (res/ok-p u4) (url/parsedurl-host-ip (res/ok-val u4))
+                       (fx= (url/parsedurl-port (res/ok-val u4)) 80))
+                  "URL IPv4 default port" ok))
+         ;; Rejected URL spellings (Section 5.1)
+         (ok (chk (and (res/err-p (url/os-net-url-parse "wss://a.example/ws"))
+                       (s/starts-with (res/err-err (url/os-net-url-parse "wss://a.example/ws")) "ERR_NOSYS"))
+                  "wss -> ERR_NOSYS" ok))
+         (ok (chk (and (res/err-p (url/os-net-url-parse "alnr://a.example:443"))
+                       (s/starts-with (res/err-err (url/os-net-url-parse "alnr://a.example:443")) "ERR_NOSYS"))
+                  "alnr -> ERR_NOSYS" ok))
+         (ok (chk (res/err-p (url/os-net-url-parse "udp://collector.lan")) "udp requires explicit port" ok))
+         (ok (chk (res/err-p (url/os-net-url-parse "https://user@a.example/")) "userinfo rejected" ok))
+         (ok (chk (res/err-p (url/os-net-url-parse "https://a.example\\path")) "backslash rejected" ok))
+         (ok (chk (res/err-p (url/os-net-url-parse "https://a.example:080/")) "leading zero port rejected" ok))
+         (ok (chk (res/err-p (url/os-net-url-parse "https://a%2eexample/")) "percent in host rejected" ok))
+         (ok (chk (res/err-p (url/os-net-url-parse "http://0177.0.0.1/")) "0177.0.0.1 rejected" ok))
+         (ok (chk (res/err-p (url/os-net-url-parse "http://0x7f.1/")) "0x7f.1 rejected" ok))
+         (ok (chk (res/err-p (url/os-net-url-parse "http://2130706433/")) "2130706433 rejected" ok))
+         (ok (chk (res/err-p (url/os-net-url-parse "http://127.1/")) "127.1 rejected" ok))
+         (ok (chk (res/err-p (url/os-net-url-parse "https://[2001:0db8::1]/")) "non-canonical v6 leading zero" ok))
+         (ok (chk (res/err-p (url/os-net-url-parse "https://[::1%eth0]/")) "v6 zone id rejected" ok))
+         (ok (chk (res/ok-p (url/os-net-url-parse "https://[2001:db8:0:1:1:1:1:1]/")) "v6 single zero not compressed ok" ok))
+         (ok (chk (res/err-p (url/os-net-url-parse "https://[2001:db8::1:1:1:1:1]/")) "v6 single zero :: rejected" ok))
+         ;; Special-use names -> ERR_RIGHTS
+         (ok (chk (s/starts-with (res/err-err (url/os-net-url-parse "https://localhost/")) "ERR_RIGHTS") "localhost" ok))
+         (ok (chk (s/starts-with (res/err-err (url/os-net-url-parse "https://sub.localhost/")) "ERR_RIGHTS") "*.localhost" ok))
+         (ok (chk (s/starts-with (res/err-err (url/os-net-url-parse "https://localhost.localdomain/")) "ERR_RIGHTS") "localhost.localdomain" ok))
+         (ok (chk (s/starts-with (res/err-err (url/os-net-url-parse "https://intranet/")) "ERR_RIGHTS") "single-label" ok))
+         (ok (chk (s/starts-with (res/err-err (url/os-net-url-parse "https://a.local/")) "ERR_RIGHTS") "*.local" ok))
+         (ok (chk (s/starts-with (res/err-err (url/os-net-url-parse "https://a.internal/")) "ERR_RIGHTS") "*.internal" ok))
+         (ok (chk (s/starts-with (res/err-err (url/os-net-url-parse "https://a.home.arpa/")) "ERR_RIGHTS") "*.home.arpa" ok))
+         (ok (chk (s/starts-with (res/err-err (url/os-net-url-parse "https://a.onion/")) "ERR_RIGHTS") "*.onion" ok))
+         (ok (chk (s/starts-with (res/err-err (url/os-net-url-parse "https://a.alt/")) "ERR_RIGHTS") "*.alt" ok))
+         (ok (chk (res/ok-p (url/os-net-url-parse "https://api.test/")) "test TLD allowed" ok))
+         ;; Section 5.2 host patterns
+         (ok (chk (url/os-net-host-match-p "*" "upload.alienos.example") "global * matches DNS" ok))
+         (ok (chk (url/os-net-host-match-p "*" "1.1.1.1") "global * matches IP" ok))
+         (ok (chk (url/os-net-host-match-p "*.alienos.example" "upload.alienos.example") "wildcard matches 1 label" ok))
+         (ok (chk (not (url/os-net-host-match-p "*.alienos.example" "a.b.alienos.example")) "wildcard rejects 2 labels" ok))
+         (ok (chk (not (url/os-net-host-match-p "*.alienos.example" "alienos.example")) "wildcard rejects apex" ok))
+         (ok (chk (not (url/os-net-host-match-p "*.alienos.example" "1.1.1.1")) "wildcard rejects IP" ok))
+         (ok (chk (not (url/os-net-valid-host-pattern-p "*.example")) "wildcard needs >= 2 suffix labels" ok))
+         (ok (chk (url/os-net-host-narrow-ok-p "*.alienos.example" "*.alienos.example") "narrow unchanged ok" ok))
+         (ok (chk (url/os-net-host-narrow-ok-p "*.alienos.example" "api.alienos.example") "narrow to exact ok" ok))
+         (ok (chk (not (url/os-net-host-narrow-ok-p "*.alienos.example" "*.sub.alienos.example")) "narrow to sub-wildcard denied" ok))
+         ;; RFC 9110 validators
+         (ok (chk (url/os-net-http-token-p "X-Alien-Token_1.0") "RFC 9110 valid token" ok))
+         (ok (chk (not (url/os-net-http-token-p "")) "RFC 9110 empty token denied" ok))
+         (ok (chk (not (url/os-net-http-token-p "Bad Header")) "RFC 9110 space in token denied" ok))
+         (ok (chk (url/os-net-http-field-value-p "application/dns-message; charset=utf-8") "RFC 9110 valid field value" ok))
+         (ok (chk (not (url/os-net-http-field-value-p "bad\r\nvalue")) "RFC 9110 CRLF denied" ok)))
+    ok))
+
+;; Error text of a Result, or "" when it is Ok (lets one checker serve every Result payload type).
+(def- err-str (r) -> str
+  (if (res/err-p r) (res/err-err r) ""))
+
+;; Assert that e (an err-str) is a failure whose text contains needle (the expected rule tag).
+(def- chk-err ((e str) (needle str) (msg str) (passed bool)) -> bool !io
+  (if (and (fx> (len e) 0) (s/contains e needle))
+    passed
+    (progn (print-err (cat "[FAIL] os_net_access: " msg " (expected '" needle "', got '" e "')")) nil)))
+
+;; One-byte string holding byte b.
+(def- byte-str ((b i64)) -> str
+  (strbuf-to-str (strbuf-push-byte! (strbuf-new 1) b)))
+
+;; Copy of w with byte i replaced by b (wire-mutation fixtures).
+(def- set-byte ((w str) (i i64) (b i64)) -> str
+  (cat (sub w 0 i) (byte-str b) (sub w (fx+ i 1) (len w))))
+
+;; True iff URL raw parses OK with the given canonical form.
+(def- url-canon-p ((raw str) (canon str)) -> bool
+  (let ((r (url/os-net-url-parse raw)))
+    (and (res/ok-p r) (equal (url/parsedurl-canonical (res/ok-val r)) canon))))
+
+;; True iff URL raw is refused with an error whose text starts with code.
+(def- url-err-p ((raw str) (code str)) -> bool
+  (let ((r (url/os-net-url-parse raw)))
+    (and (res/err-p r) (s/starts-with (res/err-err r) code))))
+
+;; Repeat ASCII byte ch n times into a fresh string.
+(def- rep-byte ((ch i64) (n i64) (sb !strbuf)) -> str
+  (if (fx<= n 0) (strbuf-to-str sb) (rep-byte ch (fx- n 1) (strbuf-push-byte! sb ch))))
+
+;; 4b. Review regressions for os_net_url: path/query grammar, dot segments, mapped IPv6, field values,
+;;     empty query preservation, canonical 8192 B bound/idempotence, and full parsing of wss/alnr.
+(def- test-url-regressions () -> bool !io
+  (let* ((ht (byte-str 9))
+         (m1 (url/os-net-parse-ipv6-canonical "::ffff:192.0.2.1"))
+         (u-8192-q (cat "https://a.example?" (rep-byte 97 8174 (strbuf-new 8174))))
+         (u-8191-q (cat "https://a.example?" (rep-byte 97 8173 (strbuf-new 8173))))
+         (u-8192-dp (cat "https://a.example:443?" (rep-byte 97 8170 (strbuf-new 8170))))
+         (u-wss-8192-q (cat "wss://a.example?" (rep-byte 97 8176 (strbuf-new 8176))))
+         (p-8191 (url/os-net-url-parse u-8191-q))
+         (p-8192-dp (url/os-net-url-parse u-8192-dp))
+         (ok t)
+         (ok (chk (url-canon-p "https://[::ffff:192.0.2.1]/" "https://[::ffff:192.0.2.1]/") "mapped v6 mixed form ok" ok))
+         (ok (chk (url-err-p "https://[::ffff:c000:201]/" "ERR_ARG") "mapped v6 hex form rejected" ok))
+         (ok (chk (url-err-p "https://[::FFFF:192.0.2.1]/" "ERR_ARG") "mapped v6 uppercase rejected" ok))
+         (ok (chk (and (res/ok-p m1)
+                       (equal (url/os-net-format-ipv6-canonical (res/ok-val m1)) "::ffff:192.0.2.1"))
+                  "mapped v6 format(parse(s)) = s" ok))
+         (ok (chk (equal (url/os-net-format-ipv6-canonical (list 0 0 0 0 65535 0 32512 1)) "::ffff:0:7f00:1")
+                  "SIIT ::ffff:0:0/96 stays hex" ok))
+         (ok (chk (url/os-net-host-match-p "::ffff:192.0.2.1" "::ffff:192.0.2.1") "mapped v6 exact host match" ok))
+         (ok (chk (not (url/os-net-valid-host-pattern-p "::ffff:c000:201")) "mapped v6 hex pattern invalid" ok))
+         (ok (chk (url-err-p "https://a.example/%zz" "ERR_ARG") "URL bad percent escape rejected" ok))
+         (ok (chk (url-err-p "https://a.example/%4" "ERR_ARG") "URL truncated percent escape rejected" ok))
+         (ok (chk (url-err-p "https://a.example/a|b" "ERR_ARG") "URL '|' in path rejected" ok))
+         (ok (chk (url-err-p "https://a.example/a?b|c" "ERR_ARG") "URL '|' in query rejected" ok))
+         (ok (chk (url-err-p "https://a.example/a/../b" "ERR_ARG") "URL dot-dot segment rejected" ok))
+         (ok (chk (url-err-p "https://a.example/./b" "ERR_ARG") "URL dot segment rejected" ok))
+         (ok (chk (url-err-p "https://a.example/a/%2E%2e" "ERR_ARG") "URL encoded dot segment rejected" ok))
+         (ok (chk (url-err-p "https://a.example//evil.example/x" "ERR_ARG") "URL leading // rejected" ok))
+         (ok (chk (url-canon-p "https://a.example/a%2Fb/c.d/..x?q=%7E&r=/s?t"
+                               "https://a.example/a%2Fb/c.d/..x?q=%7E&r=/s?t")
+                  "URL valid escapes and dotted names preserved verbatim" ok))
+         (ok (chk (url-canon-p "https://a.example/?" "https://a.example/?") "URL explicit empty query kept" ok))
+         (ok (chk (url-canon-p "https://a.example?x=1" "https://a.example/?x=1") "URL query without path" ok))
+         (ok (chk (url-canon-p "https://a.example" "https://a.example/") "URL no path -> /" ok))
+         (ok (chk (and (fx= (len u-8192-q) 8192) (url-err-p u-8192-q "ERR_ARG"))
+                  "URL 8192 B without '/' rejected (canonical 8193 B > 8192 B)" ok))
+         (ok (chk (and (fx= (len u-wss-8192-q) 8192) (url-err-p u-wss-8192-q "ERR_ARG"))
+                  "wss 8192 B without '/' rejected with ERR_ARG before ERR_NOSYS" ok))
+         (ok (chk (and (res/ok-p p-8191) (fx= (len (url/parsedurl-canonical (res/ok-val p-8191))) 8192)
+                       (url-canon-p (url/parsedurl-canonical (res/ok-val p-8191))
+                                    (url/parsedurl-canonical (res/ok-val p-8191))))
+                  "URL 8191 B without '/' -> 8192 B canonical & idempotent" ok))
+         (ok (chk (and (res/ok-p p-8192-dp) (fx= (len (url/parsedurl-canonical (res/ok-val p-8192-dp))) 8189)
+                       (url-canon-p (url/parsedurl-canonical (res/ok-val p-8192-dp))
+                                    (url/parsedurl-canonical (res/ok-val p-8192-dp))))
+                  "URL 8192 B with default :443 -> 8189 B canonical & idempotent" ok))
+         (ok (chk (not (url/os-net-valid-origin-path-p "/%zz" 1024)) "origin path bad escape rejected" ok))
+         (ok (chk (not (url/os-net-valid-origin-path-p "/a/../b" 1024)) "origin path dot-dot rejected" ok))
+         (ok (chk (not (url/os-net-valid-origin-path-p "//evil.example/x" 1024)) "origin path leading // rejected" ok))
+         (ok (chk (not (url/os-net-valid-origin-path-p "/a b" 1024)) "origin path space rejected" ok))
+         (ok (chk (url/os-net-valid-origin-path-p "/v1/photos" 1024) "origin path ok" ok))
+         (ok (chk (not (url/os-net-http-field-value-p (cat ht " a "))) "field value edge OWS rejected" ok))
+         (ok (chk (not (url/os-net-http-field-value-p " a")) "field value leading SP rejected" ok))
+         (ok (chk (not (url/os-net-http-field-value-p (cat "a" ht))) "field value trailing HTAB rejected" ok))
+         (ok (chk (url/os-net-http-field-value-p (cat "a" ht "b c")) "field value inner OWS ok" ok))
+         (ok (chk (url/os-net-http-field-value-p "") "field value empty ok" ok))
+         (ok (chk (not (url/os-net-http-field-value-p (cat "a" (byte-str 128)))) "field value obs-text refused (ASCII-only)" ok))
+         (ok (chk (url-err-p "wss://user@localhost:99999/" "ERR_ARG") "wss malformed -> ERR_ARG" ok))
+         (ok (chk (url-err-p "wss://a.localhost/ws" "ERR_RIGHTS") "wss special-use -> ERR_RIGHTS" ok))
+         (ok (chk (url-err-p "alnr://not_valid_host:443" "ERR_ARG") "alnr bad host -> ERR_ARG" ok))
+         (ok (chk (url-err-p "alnr://a.example" "ERR_ARG") "alnr needs explicit port" ok))
+         (ok (chk (url-err-p "wss://a.example/ws" "ERR_NOSYS") "wss valid -> ERR_NOSYS" ok)))
+    ok))
+
+;; 3b. N19 resolve guards in isolation (the two resolve mutants of Section 3.5 item 5 must be visible natively).
+(def- test-resolve-guards () -> bool !io
+  (let* ((ok t)
+         (ok (chk (n/os-net-resolve-allowed-core 1 1 1 1 5 5 1 1 1 1 1 1 1000 0 0 0 0 0 63 0 3 0 16 1 1 443 443 2 1 443 1 0 0 16)
+                  "resolve req_op 2 in cap_ops 3" ok))
+         (ok (chk (not (n/os-net-resolve-allowed-core 1 1 1 1 5 5 1 1 1 1 1 1 1000 0 0 0 0 0 63 0 1 0 16 1 1 443 443 2 1 443 1 0 0 16))
+                  "N19_resolve_ops: req_op 2 outside cap_ops 1 denied" ok))
+         (ok (chk (n/os-net-resolve-allowed-core 1 1 1 1 5 5 1 1 1 1 1 1 1000 0 0 0 0 0 63 0 1 0 16 1 1 443 443 1 1 443 1 0 1 16)
+                  "resolve query with cap sink 16" ok))
+         (ok (chk (not (n/os-net-resolve-allowed-core 1 1 1 1 5 5 1 1 1 1 1 1 1000 0 0 0 0 0 63 0 1 0 8 1 1 443 443 1 1 443 1 0 1 16))
+                  "N19_resolve_query_sink: query without cap sink 16 denied" ok))
+         (ok (chk (n/os-net-resolve-allowed-core 1 1 1 1 5 5 1 1 1 1 1 1 1000 0 0 0 0 0 63 0 1 0 8 1 1 443 443 1 1 443 1 0 0 16)
+                  "resolve without query needs no sink 16" ok)))
+    ok))
+
+;; True iff wire decodes and validates and its decoded struct re-encodes to exactly wire.
+(def- roundtrip-p ((wire str)) -> bool
+  (let ((dr (prof/os-net-policy-decode-and-validate wire)))
+    (and (res/ok-p dr)
+         (let ((er (prof/os-net-policy-encode (res/ok-val dr))))
+           (and (res/ok-p er) (equal (res/ok-val er) wire))))))
+
+;; 5a. Golden vectors: all 3 AOSN1 demo policies + RFC 8032 key pin + empty AOSCA1 bundle (Appendix A.3).
+(def- test-golden-vectors () -> bool !io
+  (let* ((e-t1 (prof/os-net-policy-encode (prof/os-net-demo-policy-t1)))
+         (e-t3w (prof/os-net-policy-encode (prof/os-net-demo-policy-t3w)))
+         (e-t2h (prof/os-net-policy-encode (prof/os-net-demo-policy-t2h)))
+         (d-t1 (cert/os-net-cert-policy-digest-hex (prof/os-net-demo-policy-t1)))
+         (d-t3w (cert/os-net-cert-policy-digest-hex (prof/os-net-demo-policy-t3w)))
+         (d-t2h (cert/os-net-cert-policy-digest-hex (prof/os-net-demo-policy-t2h)))
+         (exp-t1-hex (cat "414f534e31504f4c0300010102ba227b08acb4bca6f538a8cb936207df89afe5"
+                          "e7fa15eff3ba12aab0b8bb80bc00000000000000000000000000000000000000"
+                          "0000000000000000000000000002000100000000000100010003000000000000"
+                          "000000090000000000000000010101c0a801141800000000dc050d00636f6c6c"
+                          "6563746f722e6c616e0104c0a8010a0900000000000000010000000001100220"
+                          "0000000000000000000000002823282301000000000100000000000000010000"
+                          "000000013f0000000d00636f6c6c6563746f722e6c616e"))
+         (exp-t3w-hex (cat "414f534e31504f4c03000403001b14b8d9433c23dfe6ed08f77e7dbc4fac7276"
+                           "26f48e7267eea9e0cddc71dfb900000000000000000000000000000000000000"
+                           "0000000000000000000000000002000000000000000000010003000000000000"
+                           "0000000500000000000000000105000000000000000100000000011004010100"
+                           "00000000000000000300bb01bb01100000000040000000000000000002000000"
+                           "00003f00000001002a"))
+         (exp-t2h-hex (cat "414f534e31504f4c03000302001b14b8d9433c23dfe6ed08f77e7dbc4fac7276"
+                           "26f48e7267eea9e0cddc71dfb9d48c772d38ff495bb2656f10920eeb44affb4c"
+                           "9140ec79c09050479bf55287ff03000000010001000000020003000000000000"
+                           "0000000500000000000000000106000000000000000001010000000103000100"
+                           "00001300646e732e616c69656e6f732e6578616d706c65bb010a002f646e732d"
+                           "717565727902040101010104010000010100000001a72bee36b52e8cb2e693ac"
+                           "ac7ee450457fed1a25a9f9d7db02b6c6b5eaefb65b0500000000000000010000"
+                           "000001100401010000000000010000000300bb01bb0110000000004000000000"
+                           "000000000200000000003f00000001002a060000000000000001000000000210"
+                           "0401010000000000010000000000bb01bb010200000000000100000000000001"
+                           "0000000000013f010a002f76312f70686f746f73160075706c6f61642e616c69"
+                           "656e6f732e6578616d706c65"))
+         (pk-raw (res/ok-val (prof/os-net-hex-to-bytes "d75a980182b10ab7d54bfed3c964073a0ee172f3daa62325af021a68f707511a")))
+         (pin-in (cert/os-net-cert-key-pin-input "ed25519" pk-raw 0))
+         (pin-hex (cert/os-net-cert-key-pin-hex "ed25519" pk-raw 0))
+         (ca0-raw (cert/os-net-cert-ca-bundle-bytes nil))
+         (ca0-hex (cert/os-net-cert-ca-bundle-digest-hex nil))
+         (ok t)
+         (ok (chk (and (res/ok-p e-t1) (fx= (len (res/ok-val e-t1)) 215)
+                       (equal (cert/os-net-cert-bytes-to-hex (res/ok-val e-t1)) exp-t1-hex))
+                  "aosn1_demo_t1 exact 215 B wire bytes" ok))
+         (ok (chk (and (res/ok-p d-t1)
+                       (equal (res/ok-val d-t1) "285fba569c1866b8133a52c92cef216e162ecca6236745459fe7eb115dd2553d"))
+                  "aosn1_demo_t1 sha256" ok))
+         (ok (chk (and (res/ok-p e-t3w) (fx= (len (res/ok-val e-t3w)) 169)
+                       (equal (cert/os-net-cert-bytes-to-hex (res/ok-val e-t3w)) exp-t3w-hex))
+                  "aosn1_demo_t3w exact 169 B wire bytes" ok))
+         (ok (chk (and (res/ok-p d-t3w)
+                       (equal (res/ok-val d-t3w) "96b9311edabe137ef03bb1914ecab2a4a11443b620ca0b78e2029a0ee2b51875"))
+                  "aosn1_demo_t3w sha256" ok))
+         (ok (chk (and (res/ok-p e-t2h) (fx= (len (res/ok-val e-t2h)) 364)
+                       (equal (cert/os-net-cert-bytes-to-hex (res/ok-val e-t2h)) exp-t2h-hex))
+                  "aosn1_demo_t2h exact 364 B wire bytes" ok))
+         (ok (chk (and (res/ok-p d-t2h)
+                       (equal (res/ok-val d-t2h) "1954fca4de94ef3c8328d450d72511ca915be7fc6d10926bde114c5b115827dd"))
+                  "aosn1_demo_t2h sha256" ok))
+         ;; Round trip: decode+validate, then re-encode the decoded struct to exactly the same bytes
+         (ok (chk (roundtrip-p (res/ok-val e-t1)) "t1 decode+validate+re-encode byte-exact" ok))
+         (ok (chk (roundtrip-p (res/ok-val e-t3w)) "t3w decode+validate+re-encode byte-exact" ok))
+         (ok (chk (roundtrip-p (res/ok-val e-t2h)) "t2h decode+validate+re-encode byte-exact" ok))
+         ;; Key pin & empty CA bundle
+         (ok (chk (and (res/ok-p pin-in) (fx= (len (res/ok-val pin-in)) 62)
+                       (res/ok-p pin-hex)
+                       (equal (res/ok-val pin-hex) "6b501b54c82345340c5b01e2178a05cf1e3b798c78b296cbf974b2b20d7fcf57"))
+                  "RFC 8032 key pin 62 B & digest" ok))
+         (ok (chk (and (res/ok-p ca0-raw) (fx= (len (res/ok-val ca0-raw)) 8)
+                       (res/ok-p ca0-hex)
+                       (equal (res/ok-val ca0-hex) "ddc372d5cc0465c7a7a5dcb2ad4fb99ad27eb7a13f88be4d93b9d497b3620960"))
+                  "empty AOSCA1 8 B & digest" ok)))
+    ok))
+
+;; Grant row shorthand (NetGrantSpec field order of Section 9.1).
+(def- g ((dom i64) (gid i64) (ops i64) (zones i64) (schemes i64) (tls i64) (kex i64) (psid i64) (rid i64)
+         (meta i64) (flags i64) (pmin i64) (pmax i64) (conns i64) (redir i64) (reqb i64) (respb i64)
+         (icls i64) (isinks i64) (fmeth i64) (fpath str) (hpat str)) -> prof/NetGrantSpec
+  (prof/make-netgrantspec dom gid 0 ops 16 zones schemes tls kex psid rid meta flags pmin pmax conns redir
+                          reqb respb icls isinks fmeth fpath hpat))
+
+;; alien-browser grant of aosn1_demo_t2h with the given kex_policy and max_resp_bytes.
+(def- browser-grant ((kex i64) (respb i64)) -> prof/NetGrantSpec
+  (g 5 1 1 4 1 1 kex 0 1 3 0 443 443 16 0 4194304 respb 0 63 0 "" "*"))
+
+;; alien-pic FLOW grant of aosn1_demo_t2h with the given id, redirects, port max and flow path.
+(def- pic-grant ((gid i64) (redir i64) (pmax i64) (fpath str)) -> prof/NetGrantSpec
+  (g 6 gid 2 4 1 1 0 0 1 0 0 443 pmax 2 redir 16777216 65536 1 63 1 fpath "upload.alienos.example"))
+
+;; aosn1_demo_t2h with its domain rows replaced by doms and its grant rows by gs.
+(def- t2h-with ((gf i64) (doms (list prof/NetDomainSpec)) (gs (list prof/NetGrantSpec))) -> prof/NetPolicy
+  (let ((t2h (prof/os-net-demo-policy-t2h)))
+    (prof/make-netpolicy 3 2 gf (prof/netpolicy-aosp1-digest t2h) (prof/netpolicy-ca-bundle-digest t2h)
+                         doms nil (prof/netpolicy-resolvers t2h) (prof/netpolicy-pinsets t2h) nil gs)))
+
+;; aosn1_demo_t2h domain rows (files, alien-browser, alien-pic).
+(def- t2h-doms () -> (list prof/NetDomainSpec)
+  (prof/netpolicy-domains (prof/os-net-demo-policy-t2h)))
+
+;; Validation error text of p ("" when valid).
+(def- verr ((p prof/NetPolicy)) -> str
+  (err-str (prof/os-net-policy-validate p)))
+
+;; Decode-and-validate error text of the encoding of p ("" when admitted; the encoder error if it refuses).
+(def- wverr ((p prof/NetPolicy)) -> str
+  (let ((er (prof/os-net-policy-encode p)))
+    (if (res/err-p er) (res/err-err er) (err-str (prof/os-net-policy-decode-and-validate (res/ok-val er))))))
+
+;; Grants n..1 prepended to acc (built by mk), so the result is ascending by grant_id.
+(def- grants-upto ((n i64) (mk (fn (i64) prof/NetGrantSpec)) (acc (list prof/NetGrantSpec))) -> (list prof/NetGrantSpec)
+  (if (fx< n 1) acc (grants-upto (fx- n 1) mk (cons (funcall mk n) acc))))
+
+;; 5d. V2 widths and enums, V3 decoder order, V6 timed/implicit trust, and canonical round-trip regressions.
+(def- test-validator-review-v2-v6 () -> bool !io
+  (let* ((t2h (prof/os-net-demo-policy-t2h))
+         (t1 (prof/os-net-demo-policy-t1))
+         (aosp (prof/netpolicy-aosp1-digest t2h))
+         (z32 (prof/os-net-zero-digest32))
+         (pic (pic-grant 1 0 443 "/v1/photos"))
+         (w-t1 (res/ok-val (prof/os-net-policy-encode t1)))
+         (big-path (cat "/" (s/repeat "a" 1023)))
+         (p-big (t2h-with 0 (t2h-doms) (cons (browser-grant 0 33554432)
+                                             (grants-upto 61 (lambda ((i i64)) -> prof/NetGrantSpec (pic-grant i 0 443 big-path)) nil))))
+         (rev-doms (list (prof/make-netdomainspec 6 nil t) (prof/make-netdomainspec 5 nil t) (prof/make-netdomainspec 3 nil nil)))
+         (dup-doms (list (prof/make-netdomainspec 3 nil nil) (prof/make-netdomainspec 3 nil nil)))
+         (ifc1 (car (prof/netpolicy-interfaces t1)))
+         (hm-ntp (list (prof/make-nethostmapentry "ntp.lan" (list (prof/make-netaddr 4 (prof/os-net-ipv4-bytes 192 168 1 5))))))
+         (g-ntp (g 33 1 1 2 32 0 0 0 0 0 0 123 123 1 0 1024 1024 0 63 0 "" "ntp.lan"))
+         (p-timed-t2 (prof/make-netpolicy 3 1 2 aosp z32 (list (prof/make-netdomainspec 33 nil t)) (list ifc1) nil nil hm-ntp (list g-ntp)))
+         (p-timed-t1 (prof/make-netpolicy 1 1 2 aosp z32 (list (prof/make-netdomainspec 33 nil t)) (list ifc1) nil nil hm-ntp (list g-ntp)))
+         (ok t)
+         (ok (chk-err (verr (t2h-with 0 (t2h-doms) (list (browser-grant 2 33554432) pic))) "V2 grant kex_policy" "V2 grant kex 2 (struct)" ok))
+         (ok (chk-err (wverr (t2h-with 0 (t2h-doms) (list (browser-grant 2 33554432) pic))) "V2 grant kex_policy" "V2 grant kex 2 (wire)" ok))
+         (ok (chk-err (wverr (t2h-with 0 (t2h-doms) (list (browser-grant 255 33554432) pic))) "V2 grant kex_policy" "V2 grant kex 255 (wire)" ok))
+         (ok (chk-err (verr (t2h-with 0 (t2h-doms) (list (browser-grant 256 33554432) pic))) "V2 grant kex_policy" "V2 grant kex 256 (struct)" ok))
+         (ok (chk-err (err-str (prof/os-net-policy-encode (t2h-with 0 (t2h-doms) (list (browser-grant 256 33554432) pic))))
+                      "V2 grant field exceeds wire width" "encoder refuses kex 256 (no masking)" ok))
+         (ok (chk (res/ok-p (prof/os-net-policy-validate (t2h-with 0 (t2h-doms) (list (browser-grant 1 33554432) pic)))) "V2 grant kex 1 ok" ok))
+         (ok (chk-err (verr (t2h-with 0 (t2h-doms) (list (browser-grant 0 33554432) (pic-grant 4294967297 0 443 "/v1/photos"))))
+                      "V2 grant_id" "V2 grant_id 2^32+1 (struct)" ok))
+         (ok (chk-err (err-str (prof/os-net-policy-encode (t2h-with 0 (t2h-doms) (list (pic-grant 4294967297 0 443 "/v1/photos")))))
+                      "V2 grant field exceeds wire width" "encoder refuses grant_id 2^32+1" ok))
+         (ok (chk-err (err-str (prof/os-net-policy-encode (prof/make-netpolicy 256 0 0 aosp z32 nil nil nil nil nil nil)))
+                      "V2 header" "encoder refuses profile 256" ok))
+         (ok (chk-err (verr (prof/make-netpolicy 256 0 0 aosp z32 nil nil nil nil nil nil)) "V11 invalid profile/backend" "profile 256 invalid" ok))
+         (ok (chk-err (verr p-big) "ERR_SIZE" "struct validator enforces the 65,536 B wire limit" ok))
+         (ok (chk-err (err-str (prof/os-net-policy-decode (res/ok-val (prof/os-net-policy-encode (t2h-with 0 rev-doms nil)))))
+                      "V3" "decoder rejects reversed domain rows" ok))
+         (ok (chk-err (err-str (prof/os-net-policy-decode (res/ok-val (prof/os-net-policy-encode (t2h-with 0 dup-doms nil)))))
+                      "V3" "decoder rejects duplicate domain rows" ok))
+         (ok (chk (fx= (byte w-t1 97) 0) "t1 wire byte 97 is files.untrusted" ok))
+         (ok (chk-err (err-str (prof/os-net-policy-decode (set-byte w-t1 97 2))) "bool flag" "decoder rejects bool byte 2" ok))
+         (ok (chk-err (err-str (prof/os-net-policy-decode (set-byte w-t1 96 16))) "dom_id out of range" "decoder rejects u64 >= 2^52" ok))
+         (ok (chk (fx= (byte w-t1 138) 4) "t1 wire byte 138 is the host-map address family" ok))
+         (ok (chk-err (err-str (prof/os-net-policy-decode (set-byte w-t1 138 5))) "invalid addr family" "decoder rejects family 5" ok))
+         (ok (chk-err (verr p-timed-t2) "V6 timed" "V6 timed row on T2 native refused before HW-HAL" ok))
+         (ok (chk-err (verr p-timed-t1) "V6 timed" "V6 timed row on T1 refused before HW-HAL" ok))
+         (ok (chk-err (err-str (prof/os-net-policy-validate-with-aosp1 t2h aosp (put (map) 2 t))) "V6 implicit"
+                      "V6 implicit init row vs AlienFS untrusted" ok))
+         (ok (chk-err (err-str (prof/os-net-policy-validate-with-aosp1 t2h aosp (put (map) 1 t))) "V6 implicit"
+                      "V6 implicit kernel row vs AlienFS untrusted" ok))
+         (ok (chk (res/ok-p (prof/os-net-policy-validate-with-aosp1 t2h aosp (put (put (map) 2 nil) 6 nil)))
+                  "V6 implicit init agrees with AlienFS trusted" ok)))
+    ok))
+
+;; 5e. V4, V7, V8, V9 negative fixtures that the earlier suite lacked (each asserts its rule tag).
+(def- test-validator-review-v4-v9 () -> bool !io
+  (let* ((doms-u (append (t2h-doms) (list (prof/make-netdomainspec 7 t t))))
+         (g-u (lambda ((flags i64) (zones i64) (hpat str)) -> prof/NetGrantSpec
+                (g 7 1 1 zones 1 1 0 0 0 0 flags 443 443 1 0 1024 1024 0 63 0 "" hpat)))
+         (b (browser-grant 0 33554432))
+         (http (lambda ((zones i64) (icls i64)) -> prof/NetGrantSpec
+                 (g 5 1 1 zones 8 0 0 0 0 0 0 80 80 1 0 1024 1024 icls 63 0 "" "intranet.alienos.example")))
+         (tcp (lambda ((icls i64) (isinks i64)) -> prof/NetGrantSpec
+                (g 5 1 1 2 16 0 0 0 0 0 0 7000 7000 1 0 1024 1024 icls isinks 0 "" "db.alienos.example")))
+         (ok t)
+         (ok (chk (res/ok-p (prof/os-net-policy-validate (t2h-with 0 doms-u (list (funcall g-u 4 4 "api.alienos.example")))))
+                  "V7 untrusted confined grant positive" ok))
+         (ok (chk-err (verr (t2h-with 0 doms-u (list (funcall g-u 0 4 "api.alienos.example")))) "V7 untrusted" "V7 untrusted flags 0" ok))
+         (ok (chk-err (verr (t2h-with 0 doms-u (list (funcall g-u 4 6 "api.alienos.example")))) "V7 untrusted" "V7 untrusted zones 6" ok))
+         (ok (chk-err (verr (t2h-with 0 doms-u (list (funcall g-u 4 4 "*.alienos.example")))) "V7 untrusted" "V7 untrusted wildcard" ok))
+         (ok (chk-err (verr (t2h-with 0 (t2h-doms) (list b (pic-grant 1 1 443 "/v1/photos")))) "V8 FLOW" "V8 FLOW redirects 1" ok))
+         (ok (chk-err (verr (t2h-with 0 (t2h-doms) (list b (pic-grant 1 0 444 "/v1/photos")))) "V8 FLOW" "V8 FLOW port range" ok))
+         (ok (chk-err (verr (t2h-with 0 (t2h-doms) (list b (pic-grant 1 0 443 "")))) "V8 FLOW" "V8 FLOW empty path" ok))
+         (ok (chk-err (verr (t2h-with 0 (t2h-doms) (list b (pic-grant 1 0 443 "/v1/%zz")))) "V8 FLOW" "V8 FLOW bad escape path" ok))
+         (ok (chk-err (verr (t2h-with 0 (t2h-doms) (list b (pic-grant 1 0 443 "/a/../b")))) "V8 FLOW" "V8 FLOW dot-dot path" ok))
+         (ok (chk-err (verr (t2h-with 0 (t2h-doms) (list (g 5 1 1 4 1 1 0 0 1 3 0 443 443 16 0 4194304 33554432 0 63 1 "/x" "*"))))
+                      "V8 non-FLOW" "V8 non-FLOW with flow_method" ok))
+         (ok (chk-err (verr (t2h-with 0 (t2h-doms) (list (browser-grant 0 67108865)))) "V8 HTTP/HTTPS" "V8 64 MiB response clamp" ok))
+         (ok (chk (res/ok-p (prof/os-net-policy-validate (t2h-with 0 (t2h-doms) (list (browser-grant 0 67108864)))))
+                  "V8 64 MiB response clamp boundary ok" ok))
+         (ok (chk-err (verr (t2h-with 0 (t2h-doms) (list (funcall http 2 0)))) "V9 PLAIN" "V9 http without allow_plaintext_lan" ok))
+         (ok (chk-err (verr (t2h-with 2 (t2h-doms) (list (funcall http 6 0)))) "V9 PLAIN" "V9 http with PUBLIC zone" ok))
+         (ok (chk (res/ok-p (prof/os-net-policy-validate (t2h-with 2 (t2h-doms) (list (funcall http 2 2)))))
+                  "V9 http LAN with allow_plaintext_lan ok (ingress_cls 2 allowed on http)" ok))
+         (ok (chk-err (verr (t2h-with 2 (t2h-doms) (list (funcall tcp 2 63)))) "V8 ingress_cls >= 2" "V8 tcp ingress_cls 2" ok))
+         (ok (chk-err (verr (t2h-with 2 (t2h-doms) (list (funcall tcp 1 47)))) "V8 tcp/udp requires" "V8 tcp ingress_sinks without 16" ok))
+         (ok (chk (res/ok-p (prof/os-net-policy-validate (t2h-with 2 (t2h-doms) (list (funcall tcp 1 63))))) "V8 tcp LAN ok" ok)))
+    ok))
+
+;; DoH resolver of aosn1_demo_t2h with the given path (V4 head-size fixtures).
+(def- doh-res ((path str)) -> prof/NetResolverSpec
+  (prof/make-netresolverspec 1 1 3 0 1 "dns.alienos.example" 443 path
+                             (list (prof/make-netaddr 4 (prof/os-net-ipv4-bytes 1 1 1 1)))))
+
+;; T2 native policy with interface ifc and resolver list rs (V12 / V15 fixtures).
+(def- t2n ((ifcs (list prof/NetInterfaceSpec)) (rs (list prof/NetResolverSpec))) -> prof/NetPolicy
+  (let ((t2h (prof/os-net-demo-policy-t2h)))
+    (prof/make-netpolicy 3 1 2 (prof/netpolicy-aosp1-digest t2h) (prof/os-net-zero-digest32)
+                         (t2h-doms) ifcs rs nil nil nil)))
+
+;; UDP resolver row (mode 2) with the given port and bootstrap address.
+(def- udp-res ((port i64) (a i64) (b2 i64) (c i64) (d i64)) -> prof/NetResolverSpec
+  (prof/make-netresolverspec 1 2 0 0 0 "dns.alienos.example" port ""
+                             (list (prof/make-netaddr 4 (prof/os-net-ipv4-bytes a b2 c d)))))
+
+;; Interface row 192.168.1.20/plen with the given MTU.
+(def- ifc ((plen i64) (mtu i64)) -> prof/NetInterfaceSpec
+  (prof/make-netinterfacespec 1 1 (prof/os-net-ipv4-bytes 192 168 1 20) plen (prof/os-net-ipv4-bytes 0 0 0 0) mtu))
+
+;; T1 demo policy with host map hm and grant list gs.
+(def- t1-with ((hm (list prof/NetHostMapEntry)) (gs (list prof/NetGrantSpec))) -> prof/NetPolicy
+  (let ((t1 (prof/os-net-demo-policy-t1)))
+    (prof/make-netpolicy 1 1 2 (prof/netpolicy-aosp1-digest t1) (prof/os-net-zero-digest32)
+                         (prof/netpolicy-domains t1) (prof/netpolicy-interfaces t1) nil nil hm gs)))
+
+;; 5f. V4 DoH head, V11 T1 limits, V12 UDP resolver, V14 slots, V15 interface negative fixtures.
+(def- test-validator-review-v11-v15 () -> bool !io
+  (let* ((t2h (prof/os-net-demo-policy-t2h))
+         (t3w (prof/os-net-demo-policy-t3w))
+         (t1 (prof/os-net-demo-policy-t1))
+         (doh (lambda ((plen i64)) -> prof/NetPolicy
+                (prof/make-netpolicy 3 2 0 (prof/netpolicy-aosp1-digest t2h) (prof/netpolicy-ca-bundle-digest t2h)
+                                     (t2h-doms) nil (list (doh-res (cat "/" (s/repeat "q" (fx- plen 1)))))
+                                     (prof/netpolicy-pinsets t2h) nil nil)))
+         (bg (lambda ((i i64)) -> prof/NetGrantSpec (g 5 i 1 4 1 1 0 0 0 3 0 443 443 16 0 4194304 33554432 0 63 0 "" "*")))
+         (t3 (lambda ((n i64)) -> prof/NetPolicy
+               (prof/make-netpolicy 4 3 0 (prof/netpolicy-aosp1-digest t3w) (prof/os-net-zero-digest32)
+                                    (prof/netpolicy-domains t3w) nil nil nil nil (grants-upto n bg nil))))
+         (cg (lambda ((conns i64)) -> prof/NetGrantSpec
+               (g 9 1 1 2 32 0 0 0 0 0 0 9000 9000 conns 0 65536 65536 1 63 0 "" "collector.lan")))
+         (hm1 (lambda ((name str)) -> (list prof/NetHostMapEntry)
+                (list (prof/make-nethostmapentry name (list (prof/make-netaddr 4 (prof/os-net-ipv4-bytes 192 168 1 10)))))))
+         (n63 (cat (s/repeat "a" 59) ".lan"))
+         (n64 (cat (s/repeat "a" 60) ".lan"))
+         (ok t)
+         (ok (chk (res/ok-p (prof/os-net-policy-validate (funcall doh 838))) "V4 DoH head exactly 1,024 B ok" ok))
+         (ok (chk-err (verr (funcall doh 839)) "V4 invalid DoH path or head" "V4 DoH head 1,025 B rejected" ok))
+         (ok (chk-err (verr (prof/make-netpolicy 3 2 0 (prof/netpolicy-aosp1-digest t2h) (prof/netpolicy-ca-bundle-digest t2h)
+                                                 (t2h-doms) nil (list (doh-res "/dns%zz")) (prof/netpolicy-pinsets t2h) nil nil))
+                      "V4 invalid DoH path" "V4 DoH path bad escape" ok))
+         (ok (chk-err (verr (t1-with (prof/netpolicy-hostmap t1) (list (funcall cg 5)))) "V11 T1 sum of max_conns" "V11 T1 max_conns sum 5" ok))
+         (ok (chk (res/ok-p (prof/os-net-policy-validate (t1-with (prof/netpolicy-hostmap t1) (list (funcall cg 4)))))
+                  "V11 T1 max_conns sum 4 ok" ok))
+         (ok (chk-err (verr (t1-with (funcall hm1 n64) nil)) "V11 T1 hostmap" "V11 T1 host-map name 64 B" ok))
+         (ok (chk (res/ok-p (prof/os-net-policy-validate (t1-with (funcall hm1 n63) nil))) "V11 T1 host-map name 63 B ok" ok))
+         (ok (chk (res/ok-p (prof/os-net-policy-validate (t2n (list (ifc 24 1500)) (list (udp-res 53 192 168 1 53)))))
+                  "V12 on-link UDP resolver ok" ok))
+         (ok (chk-err (verr (t2n (list (ifc 24 1500)) (list (udp-res 54 192 168 1 53)))) "V12 UDP resolver requires" "V12 UDP port 54" ok))
+         (ok (chk-err (verr (t2n (list (ifc 24 1500)) (list (udp-res 53 10 0 0 53)))) "V12 UDP resolver bootstrap" "V12 off-link UDP resolver" ok))
+         (ok (chk-err (verr (t2n nil nil)) "V11 native backend requires exactly 1 interface" "V11 native zero interfaces" ok))
+         (ok (chk-err (verr (t2n (list (ifc 24 1501)) nil)) "V15 mtu" "V15 mtu 1501" ok))
+         (ok (chk-err (verr (t2n (list (ifc 31 1500)) nil)) "V15 prefix_len" "V15 prefix_len 31" ok))
+         (ok (chk (res/ok-p (prof/os-net-policy-validate (funcall t3 96))) "V14 96 slots for one domain ok" ok))
+         (ok (chk-err (verr (funcall t3 97)) "V14 domain exceeds 96" "V14 97 slots for one domain" ok)))
+    ok))
+
+;; 5b. Validator rules V1..V8 positive & negative fixtures.
+(def- test-validator-v1-to-v8 () -> bool !io
+  (let* ((t1 (prof/os-net-demo-policy-t1))
+         (t3w (prof/os-net-demo-policy-t3w))
+         (t2h (prof/os-net-demo-policy-t2h))
+         (w-t1 (res/ok-val (prof/os-net-policy-encode t1)))
+         (z32 (prof/os-net-zero-digest32))
+         (ca (prof/netpolicy-ca-bundle-digest t2h))
+         (aosp (prof/netpolicy-aosp1-digest t2h))
+         (pin1 (car (prof/netpinset-pins (car (prof/netpolicy-pinsets t2h)))))
+         ;; Positive T0 empty policy
+         (p-t0 (prof/make-netpolicy 0 0 0 aosp z32 nil nil nil nil nil nil))
+         ;; Positive T2 host with one valid init update grant (V7)
+         (g-init-ok (prof/make-netgrantspec 2 1 0 1 16 4 1 3 0 1 1 0 0 443 443 1 0 1024 1048576 0 63 0 "" "updates.alienos.example"))
+         (p-init-ok (prof/make-netpolicy 3 2 0 aosp ca (prof/netpolicy-domains t2h) nil
+                                         (prof/netpolicy-resolvers t2h) (prof/netpolicy-pinsets t2h) nil
+                                         (list g-init-ok)))
+         ;; Negative V7 init grant outside update envelope (max_redirects = 1)
+         (g-init-bad (prof/make-netgrantspec 2 1 0 1 16 4 1 3 0 1 1 0 0 443 443 1 1 1024 1048576 0 63 0 "" "updates.alienos.example"))
+         (p-init-bad (prof/make-netpolicy 3 2 0 aosp ca (prof/netpolicy-domains t2h) nil
+                                          (prof/netpolicy-resolvers t2h) (prof/netpolicy-pinsets t2h) nil
+                                          (list g-init-bad)))
+         ;; Negative V7 two init grants
+         (g-init-2 (prof/make-netgrantspec 2 2 0 1 16 4 1 3 0 1 1 0 0 443 443 1 0 1024 1048576 0 63 0 "" "updates.alienos.example"))
+         (p-init-2 (prof/make-netpolicy 3 2 0 aosp ca (prof/netpolicy-domains t2h) nil
+                                        (prof/netpolicy-resolvers t2h) (prof/netpolicy-pinsets t2h) nil
+                                        (list g-init-ok g-init-2)))
+         ;; Negative V7 kernel grant
+         (g-kern (prof/make-netgrantspec 1 1 0 1 16 4 1 1 0 0 1 0 0 443 443 1 0 1024 1024 0 63 0 "" "a.example"))
+         (p-kern (prof/make-netpolicy 3 2 0 aosp ca (prof/netpolicy-domains t2h) nil
+                                      (prof/netpolicy-resolvers t2h) (prof/netpolicy-pinsets t2h) nil (list g-kern)))
+         ;; Negative V3 unsorted domains
+         (p-v3 (prof/make-netpolicy 4 3 0 aosp z32
+                                    (list (prof/make-netdomainspec 5 nil t) (prof/make-netdomainspec 3 nil nil))
+                                    nil nil nil nil (prof/netpolicy-grants t3w)))
+         ;; Negative V4 special-use hostmap name
+         (p-v4 (prof/make-netpolicy 1 1 2 aosp z32 (prof/netpolicy-domains t1) (prof/netpolicy-interfaces t1) nil nil
+                                    (list (prof/make-nethostmapentry "foo.local" (list (prof/make-netaddr 4 (prof/os-net-ipv4-bytes 192 168 1 10)))))
+                                    nil))
+         ;; Negative V5 unknown pin_set_id
+         (p-v5 (prof/make-netpolicy 3 2 0 aosp ca (prof/netpolicy-domains t2h) nil
+                                    (list (prof/make-netresolverspec 1 1 3 0 99 "dns.alienos.example" 443 "/dns-query"
+                                                                     (list (prof/make-netaddr 4 (prof/os-net-ipv4-bytes 1 1 1 1)))))
+                                    (prof/netpolicy-pinsets t2h) nil nil))
+         ;; Negative V6 unknown domain ID 99
+         (p-v6 (prof/make-netpolicy 4 3 0 aosp z32 (list (prof/make-netdomainspec 99 nil t)) nil nil nil nil nil))
+         ;; Negative V8 browser-live multi-port grant
+         (p-v8 (prof/make-netpolicy 4 3 0 aosp z32 (prof/netpolicy-domains t3w) nil nil nil nil
+                                    (list (prof/make-netgrantspec 5 1 0 1 16 4 1 1 0 0 0 3 0 443 8443 16 0
+                                                                  4194304 33554432 0 63 0 "" "*"))))
+         (ok t)
+         (ok (chk (res/ok-p (prof/os-net-policy-validate p-t0)) "V11 T0 empty positive" ok))
+         (ok (chk-err (err-str (prof/os-net-policy-decode (cat "BADMAGIC" (sub w-t1 8 (len w-t1))))) "V1 bad AOSN1 magic" "V1 bad magic" ok))
+         (ok (chk-err (err-str (prof/os-net-policy-decode (cat w-t1 "X"))) "V1 trailing bytes" "V1 trailing byte" ok))
+         (ok (chk-err (err-str (prof/os-net-policy-decode (sub w-t1 0 50))) "V1 truncated" "V1 truncated" ok))
+         (ok (chk-err (verr (prof/make-netpolicy 3 2 128 aosp ca nil nil nil nil nil nil)) "V2 invalid global_flags" "V2 bad global_flags bit 7" ok))
+         (ok (chk-err (verr p-v3) "V3" "V3 unsorted domains rejected" ok))
+         (ok (chk-err (verr p-v4) "V4 invalid or special-use hostmap" "V4 special-use hostmap rejected" ok))
+         (ok (chk-err (verr p-v5) "V5 resolver tls_mode 2/3" "V5 unknown pin_set_id rejected" ok))
+         (ok (chk-err (verr p-v6) "V6 domain id not in registry" "V6 unknown dom_id 99 rejected" ok))
+         (ok (chk-err (err-str (prof/os-net-policy-validate-with-aosp1 t2h z32 (map))) "V6 aosp1_digest mismatch" "V6 aosp1 mismatch rejected" ok))
+         (ok (chk-err (err-str (prof/os-net-policy-validate-with-aosp1 t2h aosp (put (map) 5 t))) "V6 domain trust flag" "V6 trust disagree rejected" ok))
+         (ok (chk (res/ok-p (prof/os-net-policy-validate-with-aosp1 t2h aosp (put (map) 5 nil))) "V6 trust agree ok" ok))
+         (ok (chk (res/ok-p (prof/os-net-policy-validate p-init-ok)) "V7 init update envelope positive" ok))
+         (ok (chk-err (verr p-init-bad) "V7 init grant violates update envelope" "V7 init outside envelope rejected" ok))
+         (ok (chk-err (verr p-init-2) "V7 at most one init grant" "V7 two init rows rejected" ok))
+         (ok (chk-err (verr p-kern) "V7 kernel cannot hold grant rows" "V7 kernel grant rejected" ok))
+         (ok (chk-err (verr p-v8) "V8/V11 browser-live" "V8 browser-live multi-port rejected" ok))
+         (ok (chk (fx= (len pin1) 32) "pin1 32B sanity" ok)))
+    ok))
+
+;; Build a valid synthetic DoH resolver with the given ID for V14 testing.
+(def- mk-test-res ((rid i64)) -> prof/NetResolverSpec
+  (prof/make-netresolverspec rid 1 3 0 1 "dns.alienos.example" 443 "/dns-query"
+                             (list (prof/make-netaddr 4 (prof/os-net-ipv4-bytes 1 1 1 1)))))
+
+;; 5c. Validator rules V9..V15 positive & negative fixtures.
+(def- test-validator-v9-to-v15 () -> bool !io
+  (let* ((t1 (prof/os-net-demo-policy-t1))
+         (t2h (prof/os-net-demo-policy-t2h))
+         (z32 (prof/os-net-zero-digest32))
+         (ca (prof/netpolicy-ca-bundle-digest t2h))
+         (aosp (prof/netpolicy-aosp1-digest t2h))
+         (ifc1 (car (prof/netpolicy-interfaces t1)))
+         (ifc2 (prof/make-netinterfacespec 2 1 (prof/os-net-ipv4-bytes 10 0 0 2) 24 (prof/os-net-ipv4-bytes 0 0 0 0) 1500))
+         ;; V9 allow_loopback = 1
+         (p-v9 (prof/make-netpolicy 1 1 3 aosp z32 (prof/netpolicy-domains t1) (prof/netpolicy-interfaces t1) nil nil
+                                    (prof/netpolicy-hostmap t1) (prof/netpolicy-grants t1)))
+         ;; V10 wildcard * with zone_mask != 4 (zone_mask = 6)
+         (p-v10 (prof/make-netpolicy 3 2 0 aosp ca (prof/netpolicy-domains t2h) nil
+                                     (prof/netpolicy-resolvers t2h) (prof/netpolicy-pinsets t2h) nil
+                                     (list (prof/make-netgrantspec 5 1 0 1 16 6 1 1 0 0 1 3 0 443 443 16 0
+                                                                   4194304 33554432 0 63 0 "" "*"))))
+         ;; V11 two interfaces on native (and T1-TLS rejected)
+         (p-v11-2ifc (prof/make-netpolicy 3 1 2 aosp z32 (prof/netpolicy-domains t1) (list ifc1 ifc2) nil nil
+                                          (prof/netpolicy-hostmap t1) (prof/netpolicy-grants t1)))
+         (p-v11-t1tls (prof/make-netpolicy 2 1 0 aosp z32 nil (list ifc1) nil nil nil nil))
+         ;; V6: timed (33) rows are refused until HW-HAL lands (Section 2.5), whatever their V11 shape
+         (hm-ntp (list (prof/make-nethostmapentry "ntp.lan" (list (prof/make-netaddr 4 (prof/os-net-ipv4-bytes 192 168 1 5))))))
+         (p-timed-ok (prof/make-netpolicy 3 1 2 aosp z32 (list (prof/make-netdomainspec 33 nil t)) (list ifc1) nil nil hm-ntp
+                                          (list (prof/make-netgrantspec 33 1 0 1 16 2 32 0 0 0 0 0 0 123 123 1 0
+                                                                        1024 1024 0 63 0 "" "ntp.lan"))))
+         (p-timed-bad (prof/make-netpolicy 3 1 2 aosp z32 (list (prof/make-netdomainspec 33 nil t)) (list ifc1) nil nil hm-ntp
+                                           (list (prof/make-netgrantspec 33 1 0 1 16 2 32 0 0 0 0 0 0 80 80 1 0
+                                                                         1024 1024 0 63 0 "" "ntp.lan"))))
+         ;; V12 LAN-bootstrap resolver named by public-only grant
+         (res-lan (list (prof/make-netresolverspec 1 1 3 0 1 "dns.alienos.example" 443 "/dns-query"
+                                                   (list (prof/make-netaddr 4 (prof/os-net-ipv4-bytes 10 0 0 53))))))
+         (p-v12 (prof/make-netpolicy 3 2 0 aosp ca (prof/netpolicy-domains t2h) nil res-lan
+                                     (prof/netpolicy-pinsets t2h) nil (prof/netpolicy-grants t2h)))
+         ;; V13 hostmap with DENY addr (169.254.169.254)
+         (p-v13 (prof/make-netpolicy 1 1 2 aosp z32 (prof/netpolicy-domains t1) (list ifc1) nil nil
+                                     (list (prof/make-nethostmapentry "collector.lan"
+                                                                      (list (prof/make-netaddr 4 (prof/os-net-ipv4-bytes 169 254 169 254)))))
+                                     nil))
+         ;; V14 > 8 resolvers (9 resolvers)
+         (p-v14 (prof/make-netpolicy 3 2 0 aosp ca (prof/netpolicy-domains t2h) nil
+                                     (list (mk-test-res 1) (mk-test-res 2) (mk-test-res 3) (mk-test-res 4)
+                                           (mk-test-res 5) (mk-test-res 6) (mk-test-res 7) (mk-test-res 8)
+                                           (mk-test-res 9))
+                                     (prof/netpolicy-pinsets t2h) nil nil))
+         ;; V15 interface with non-zero gateway & bad prefix_len
+         (ifc-gw (prof/make-netinterfacespec 1 1 (prof/os-net-ipv4-bytes 192 168 1 20) 24 (prof/os-net-ipv4-bytes 192 168 1 1) 1500))
+         (p-v15 (prof/make-netpolicy 1 1 2 aosp z32 (prof/netpolicy-domains t1) (list ifc-gw) nil nil
+                                     (prof/netpolicy-hostmap t1) (prof/netpolicy-grants t1)))
+         (ok t)
+         (ok (chk-err (verr p-v9) "V9 allow_loopback" "V9 allow_loopback=1 rejected" ok))
+         (ok (chk-err (verr p-v10) "V10 wildcard" "V10 * with zone_mask 6 rejected" ok))
+         (ok (chk-err (verr p-v11-2ifc) "V14 table count" "V11/V14 two interfaces rejected" ok))
+         (ok (chk-err (verr p-v11-t1tls) "V11 T1-TLS requires allow_native_tcp" "V11 T1-TLS without allow_native_tcp rejected" ok))
+         (ok (chk-err (verr p-timed-ok) "V6 timed" "V6 timed NTP row refused until HW-HAL lands" ok))
+         (ok (chk-err (verr p-timed-bad) "V6 timed" "V6 timed bad-port row refused" ok))
+         (ok (chk-err (verr p-v12) "V12 LAN-bootstrap" "V12 LAN-bootstrap resolver on public grant rejected" ok))
+         (ok (chk-err (verr p-v13) "V13 hostmap addr classifies DENY" "V13 DENY addr in hostmap rejected" ok))
+         (ok (chk-err (verr p-v14) "V14 table count" "V14 > 8 resolvers rejected" ok))
+         (ok (chk-err (verr p-v15) "V15 gateway" "V15 non-zero gateway rejected" ok)))
+    ok))
+
+;; 5g. AOSCA1 bundle canonicality: empty and duplicate DER certificates are rejected, order is input-independent.
+(def- test-cert-ca-bundle () -> bool !io
+  (let* ((d1 "AOSN1-TEST-DER-ONE")
+         (d2 "AOSN1-TEST-DER-TWO")
+         (h12 (cert/os-net-cert-ca-bundle-digest-hex (list d1 d2)))
+         (h21 (cert/os-net-cert-ca-bundle-digest-hex (list d2 d1)))
+         (ok t)
+         (ok (chk-err (err-str (cert/os-net-cert-ca-bundle-bytes (list d1 d1))) "duplicate DER" "AOSCA1 duplicate DER rejected" ok))
+         (ok (chk-err (err-str (cert/os-net-cert-ca-bundle-bytes (list ""))) "empty or oversized DER" "AOSCA1 empty DER rejected" ok))
+         (ok (chk (and (res/ok-p h12) (res/ok-p h21) (equal (res/ok-val h12) (res/ok-val h21)))
+                  "AOSCA1 digest independent of input order" ok)))
+    ok))
+
+;; ---------------------------------------------------------------------------
+;; 8. Mutation tests (design Section 3.5 item 5, Section 13.1 item 2), run under --require-lean.
+;;    Each mutant edits a COPY of lib/os_net_access.aln, is re-extracted with the exact
+;;    `alien --expand-macros` + `alien-lean --roots` pipeline of bench/verify/run_verify.aln, and its
+;;    witness is checked natively (alien-run over the mutated module) and by `decide` in Lean against
+;;    the mutated extraction: the mutant admits (true) where the original denies (false) and the targeted
+;;    clause is violated; for the classifier, mutant(args) != ZoneSpec(args).
+;; ---------------------------------------------------------------------------
+
+;; One textual edit #(region-start region-end old new): old must occur exactly once inside the region.
+;; Mutant spec #(name edits root-alien root-lean args kind clause-alien clause-lean), kind 'bool or 'int.
+(def- mutant-specs () -> (list any)
+  (list
+    (vec "classifier: 224/4 no longer DENY"
+         (list (vec "(def os-net-v4-deny-p" "(def os-net-v4-lan-p" "(fx>= a 224)))" "(fx>= a 225)))"))
+         "os-net-zone-v4" "os_net_access_os_net_zone_v4_typed" (list 224 0 0 1) 'int
+         "(fx= R 0)" "M.os_net_access_os_net_zone_v4_typed 224 0 0 1 = ZoneSpec.v4 224 0 0 1")
+    (vec "dial: os-net-prov-ok dropped"
+         (list (vec "(def os-net-dial-allowed-core" "(def os-net-session-ok"
+                    "\n         (os-net-prov-ok dom-hwm dom-fhwm dom-sinks (os-net-zone-sink req-zone))" ""))
+         "os-net-dial-allowed-core" "os_net_access_os_net_dial_allowed_core_typed"
+         (list 1 1 1 1 5 5 1 1 1 1 1 1 1000 0 0 0 2 0 63 0 1 0 16 4 1 1 443 443 1 1 443 3 1 0 0 16) 'bool
+         "(or (not (fx= 2 2)) (fx= (n/os-net-zone-sink 3) 8))"
+         "((2 : Int) = 2 -> OsNetAccessExtracted.os_net_access_os_net_zone_sink_typed 3 = 8)")
+    (vec "tx-chunk: os-net-prov-ok dropped"
+         (list (vec "(def os-net-tx-chunk-ok" "(def os-net-rx-chunk-ok"
+                    "\n         (os-net-prov-ok dom-hwm dom-fhwm dom-sinks s-sink)" ""))
+         "os-net-tx-chunk-ok" "os_net_access_os_net_tx_chunk_ok_typed"
+         (list 1 0 1 1 1 1 1 6 6 1 1 1 1 1 1 1 1 1000 0 0 3 0 27 16 0 16384 16777216) 'bool
+         "(fx<= 3 2)" "((3 : Int) <= 2)")
+    (vec "compound: untrusted LAN admitted (zone-ok and dial untrusted zone guard)"
+         (list (vec "(def os-net-zone-ok" "(def os-net-ops-shape-p"
+                    "(or (not (fx= zone 2)) (fx= untrusted 0))" "(or (not (fx= zone 2)) (fx>= untrusted 0))")
+               (vec "(def os-net-dial-allowed-core" "(def os-net-session-ok"
+                    "(and (fx= req-zone 3) (fx>= cap-tls 1))" "(and (fx>= req-zone 2) (fx>= cap-tls 1))"))
+         "os-net-dial-allowed-core" "os_net_access_os_net_dial_allowed_core_typed"
+         (list 1 1 1 1 1048576 1048576 1 1 1 1 1 1 1000 0 0 1 0 0 63 0 1 4 16 6 1 1 443 443 1 1 443 2 1 0 0 4) 'bool
+         "(or (not (fx= 1 1)) (fx= 2 3))" "((1 : Int) = 1 -> (2 : Int) = 3)")
+    (vec "derive: c-zones subset check widened to 7"
+         (list (vec "(def os-net-derive-allowed-core" "(def os-net-revoke-allowed-core"
+                    "(fx= (fxand c-zones p-zones) c-zones)" "(fx= (fxand c-zones 7) c-zones)"))
+         "os-net-derive-allowed-core" "os_net_access_os_net_derive_allowed_core_typed"
+         (list 1 1 1 1 5 5 1 1 1 1 1 1 1000 0 0 0 1 0 0 0 1 1 16 16 4 6 1 1 1 3 0 0 0 443 443 443 443
+               16 4 5 3 4194304 1048576 33554432 8388608 601000 1 1) 'bool
+         "(fx= (fxand 6 4) 6)" "(aFxAndInt 6 4 = 6)")
+    (vec "resolve: req-op in cap-ops guard dropped"
+         (list (vec "(def os-net-resolve-allowed-core" "(def os-net-dial-allowed-core"
+                    "(fx= (fxand cap-ops req-op) req-op)" "t"))
+         "os-net-resolve-allowed-core" "os_net_access_os_net_resolve_allowed_core_typed"
+         (list 1 1 1 1 5 5 1 1 1 1 1 1 1000 0 0 0 0 0 63 0 1 0 16 1 1 443 443 2 1 443 1 0 0 16) 'bool
+         "(fx= (fxand 1 2) 2)" "(aFxAndInt 1 2 = 2)")
+    (vec "resolve: needs-query sink-16 guard dropped"
+         (list (vec "(def os-net-resolve-allowed-core" "(def os-net-dial-allowed-core"
+                    "(and (fx= (fxand cap-sinks 16) 16) (os-net-prov-ok dom-hwm dom-fhwm dom-sinks 16))"
+                    "(os-net-prov-ok dom-hwm dom-fhwm dom-sinks 16)"))
+         "os-net-resolve-allowed-core" "os_net_access_os_net_resolve_allowed_core_typed"
+         (list 1 1 1 1 5 5 1 1 1 1 1 1 1000 0 0 0 0 0 63 0 1 0 8 1 1 443 443 1 1 443 1 0 1 16) 'bool
+         "(or (not (fx= 1 1)) (fx= (fxand 8 16) 16))" "((1 : Int) = 1 -> aFxAndInt 8 16 = 16)")
+    (vec "admin: reset-op guard dropped"
+         (list (vec "(def os-net-admin-allowed-core" ""
+                    "\n         (or (fx= quarantined 0) (fx= reset-op 1))" ""))
+         "os-net-admin-allowed-core" "os_net_access_os_net_admin_allowed_core_typed"
+         (list 1 1 1 1 1 1 1 1 1 1 1 1 1000 0 1 0 2 16 0 16 0) 'bool
+         "(or (not (fx= 1 1)) (fx= 0 1))" "((1 : Int) = 1 -> (0 : Int) = 1)")))
+
+;; Redundant guard fixtures (Section 3.5 item 5 exemption list): #(name edits root nargs bases lemma). Each is
+;; proved equal to its root by the cited OsNetAccessObligations lemma (pinned by run_verify.aln); as supplementary
+;; coverage it must also agree with the original root on every sampled input and is classified REDUNDANT, not killed.
+(def- redundant-specs () -> (list any)
+  (list
+    (vec "dial: os-net-flag-p dom-untrusted dropped (implied by zone-ok)"
+         (list (vec "(def os-net-dial-allowed-core" "(def os-net-session-ok"
+                    "\n         (os-net-flag-p dom-untrusted)\n         (fx= cap-kind 0)" "\n         (fx= cap-kind 0)"))
+         "os-net-dial-allowed-core" 36 (dial-bases-text) "Redundant_dial_allowed_core_untrusted_flag")
+    (vec "dial: untrusted zone and TLS disjunction dropped (implied by zone-ok and the scheme class)"
+         (list (vec "(def os-net-dial-allowed-core" "(def os-net-session-ok"
+                    "\n         (or (fx= dom-untrusted 0) (and (fx= req-zone 3) (fx>= cap-tls 1)))" ""))
+         "os-net-dial-allowed-core" 36 (dial-bases-text) "Redundant_dial_allowed_core_untrusted_zone_tls")
+    (vec "derive: scheme-class half of the child cap-scheme-tls-p dropped (implied by the subset and the parent class)"
+         (list (vec "(def os-net-derive-allowed-core" "(def os-net-revoke-allowed-core"
+                    "(os-net-cap-scheme-tls-p c-schemes p-tls)"
+                    "(fx>= c-schemes 1) (fx<= c-schemes 63) (os-net-mask-p p-tls 3)"))
+         "os-net-derive-allowed-core" 48 (derive-bases-text) "Redundant_derive_allowed_core_child_scheme_class")
+    (vec "derive: c-zones <= 7 dropped (implied by the subset check against the parent zone mask)"
+         (list (vec "(def os-net-derive-allowed-core" "(def os-net-revoke-allowed-core" " (fx<= c-zones 7)" ""))
+         "os-net-derive-allowed-core" 48 (derive-bases-text) "Redundant_derive_allowed_core_child_zones_le7")))
+
+;; Apply one edit to src; Ok new source or Err when the region or the unique old text is missing.
+(def- apply-edit ((src str) (e any)) -> (res/Result str str)
+  (let* ((rs (string-find src (at e 0) 0))
+         (re0 (if (equal (at e 1) "") (len src) (string-find src (at e 1) (fx+ rs 1))))
+         (re (if (fx< re0 0) (len src) re0)))
+    (if (fx< rs 0)
+      (res/Err (cat "mutation region not found: " (at e 0)))
+      (let* ((region (sub src rs re))
+             (i (string-find region (at e 2) 0)))
+        (cond
+          ((fx< i 0) (res/Err (cat "mutation text not found: " (at e 2))))
+          ((fx>= (string-find region (at e 2) (fx+ i 1)) 0) (res/Err (cat "mutation text not unique: " (at e 2))))
+          (t (res/Ok (cat (sub src 0 rs) (sub region 0 i) (at e 3)
+                          (sub region (fx+ i (len (at e 2))) (len region)) (sub src re (len src))))))))))
+
+;; Apply every edit in order (fails closed on the first missing one).
+(def- apply-edits ((src str) (es (list any))) -> (res/Result str str)
+  (if (null es)
+    (res/Ok src)
+    (let ((r (apply-edit src (car es))))
+      (if (res/err-p r) r (apply-edits (res/ok-val r) (cdr es))))))
+
+;; Comma-joined roots of OsNetAccessExtracted: every (def os-net-...) of the kernel in source order (the 44 roots).
+(def- kernel-roots ((src str)) -> str
+  (string-join (kernel-roots-loop (s/split-lines src) nil) ","))
+
+;; Collect the defined names of "  (def os-net-..." lines (reversed back to source order).
+(def- kernel-roots-loop ((ls (list str)) (acc (list str))) -> (list str)
+  (if (null ls)
+    (reverse acc)
+    (let ((l (car ls)))
+      (if (s/starts-with l "  (def os-net-")
+        (kernel-roots-loop (cdr ls) (cons (car (s/split-char (sub l 7 (len l)) " ")) acc))
+        (kernel-roots-loop (cdr ls) acc)))))
+
+;; Run alien --expand-macros + alien-lean --roots on src-file as Lean module mod; Ok output path or Err.
+(def- extract-module ((root str) (src-file str) (roots str) (mod str) (dir str)) -> (res/Result str str) (!fs-ro !exec)
+  (let* ((expanded (sh/path-join dir (cat mod ".expanded.aln")))
+         (out (sh/path-join dir (cat mod ".lean")))
+         (r1 (sh/exec-timeout 120 nil (list (sh/path-join root "build/alien") "--expand-macros" "--file" src-file
+                                            "--lib-dir" (sh/path-join root "lib") "--out" expanded) "")))
+    (if (not (fx= (at r1 0) 0))
+      (res/Err (cat mod ": alien --expand-macros failed: " (at r1 1) (at r1 2)))
+      (let ((r2 (sh/exec-timeout 120 nil (list (sh/path-join root "build/alien-lean") "--file" expanded "--roots" roots
+                                               "--module" mod "--import-prelude" "--out" out) "")))
+        (if (fx= (at r2 0) 0) (res/Ok out) (res/Err (cat mod ": alien-lean --roots failed: " (at r2 1) (at r2 2))))))))
+
+;; Space-separated Lean or Alien argument list for ints xs.
+(def- args-text ((xs (list i64))) -> str
+  (string-join (args-text-loop xs nil) " "))
+
+;; Render each int (negative ints parenthesised for Lean), in order.
+(def- args-text-loop ((xs (list i64)) (acc (list str))) -> (list str)
+  (if (null xs)
+    (reverse acc)
+    (let ((x (car xs)))
+      (args-text-loop (cdr xs) (cons (if (fx< x 0) (cat "(" (str x) ")") (str x)) acc)))))
+
+;; Native witness driver: prints "R=<result> C=<clause 1|0>" for one mutant spec.
+(def- native-driver ((m any)) -> str
+  (let ((call (cat "(n/" (at m 2) " " (args-text (at m 4)) ")")))
+    (cat "(import os_net_access :as n)\n"
+         "(def xa-cli-main () -> i64 !io\n"
+         "  (let* ((R " (if (eq (at m 5) 'int) call (cat "(if " call " 1 0)")) ")\n"
+         "         (C (if " (at m 6) " 1 0)))\n"
+         "    (progn (print (cat \"R=\" (str R) \" C=\" (str C))) 0)))\n")))
+
+;; Positive dial tuples the redundancy sampler perturbs (NW3 chrome, NW4a untrusted public, NW19b IP PIN, T1 counter).
+(def- dial-bases-text () -> str
+  (cat "(list (list 1 1 1 1 5 5 1 1 1 1 1 1 1000 0 0 0 0 0 63 0 1 0 16 4 1 1 443 443 1 1 443 3 1 0 0 16)\n"
+       "      (list 1 1 1 1 1048576 1048576 1 1 1 1 1 1 1000 0 0 1 0 0 63 0 1 4 16 4 1 1 443 443 1 1 443 3 1 0 0 4)\n"
+       "      (list 1 1 1 1 5 5 1 1 1 1 1 1 1000 0 0 0 0 0 63 0 1 0 16 4 1 3 443 443 1 1 443 3 1 1 0 16)\n"
+       "      (list 1 1 1 1 9 9 1 1 1 1 1 1 1000 0 0 0 0 0 63 0 1 0 16 2 32 0 9000 9000 1 32 9000 2 1 0 0 1))"))
+
+;; Positive derive tuples the redundancy sampler perturbs (NW6a untrusted, NW6d ONESHOT, and two trusted children
+;; under parents of TLS class 0 and 3 with 3-bit zone masks).
+(def- derive-bases-text () -> str
+  (cat "(list (list 1 1 1 1 5 5 1 1 1 1 1 1 1000 0 0 1 1 0 0 0 1 1 16 16 4 4 1 1 1 3 0 0 4 443 443 443 443 16 4 5 3\n"
+       "            4194304 1048576 33554432 8388608 601000 1 1)\n"
+       "      (list 1 1 1 1 5 5 1 1 1 1 1 1 1000 0 0 1 1 0 0 0 1 1 16 16 4 4 1 1 1 3 0 0 5 443 443 443 443 16 1 5 0\n"
+       "            4194304 1048576 33554432 8388608 601000 1 1)\n"
+       "      (list 1 1 1 1 5 5 1 1 1 1 1 1 1000 0 0 0 1 0 0 0 3 2 24 8 7 6 24 8 0 3 0 0 0 1 65535 80 8080 16 4 5 3\n"
+       "            4194304 1048576 33554432 8388608 601000 1 0)\n"
+       "      (list 1 1 1 1 5 5 1 1 1 1 1 1 1000 0 0 0 1 0 0 0 3 1 24 16 7 7 7 3 3 3 1 0 0 443 443 443 443 16 4 5 3\n"
+       "            4194304 1048576 33554432 8388608 0 1 0))"))
+
+;; "(at a 0) .. (at a i)" argument text for an (i + 1)-argument root call over list a.
+(def- at-args ((i i64) (acc (list str))) -> str
+  (if (fx< i 0) (string-join acc " ") (at-args (fx- i 1) (cons (cat "(at a " (str i) ")") acc))))
+
+;; Redundancy sampler driver for fixture r: compares the original (o) and mutant (m) root on n perturbed inputs
+;; and prints "N=<n> AGREE=<agreements> TRUE=<original admissions>".
+(def- sampler-driver ((r any) (n i64)) -> str
+  (cat "(import os_net_access :as o)\n(import os_net_access_red :as m)\n"
+       "(def- pool () (vec -1 0 1 2 3 4 5 6 7 8 9 12 15 16 24 27 31 32 47 48 56 63 64 80 443 444 1000 9000\n"
+       "                   1048576 4503599627370495 4503599627370496))\n"
+       "(def- nth-set (xs i v) (if (fx= i 0) (cons v (cdr xs)) (cons (car xs) (nth-set (cdr xs) (fx- i 1) v))))\n"
+       "(def- lcg (x) (fxmod (fx* x 48271) 2147483647))\n"
+       "(def- perturb (xs seed k)\n"
+       "  (if (fx<= k 0) (cons xs seed)\n"
+       "    (let* ((s1 (lcg seed)) (s2 (lcg s1)) (pv (pool)))\n"
+       "      (perturb (nth-set xs (fxmod s1 " (str (at r 3)) ") (vec-ref pv (fxmod s2 (len pv)))) s2 (fx- k 1)))))\n"
+       "(def- call-o (a) (o/" (at r 2) " " (at-args (fx- (at r 3) 1) nil) "))\n"
+       "(def- call-m (a) (m/" (at r 2) " " (at-args (fx- (at r 3) 1) nil) "))\n"
+       "(def- run (i n seed agree trues bases)\n"
+       "  (if (fx>= i n) (vec agree trues)\n"
+       "    (let* ((s1 (lcg seed)) (base (at bases (fxmod s1 4))) (pr (perturb base s1 (fx+ 1 (fxmod (lcg s1) 3))))\n"
+       "           (a (car pr)) (ro (call-o a)) (rm (call-m a)))\n"
+       "      (run (fx+ i 1) n (cdr pr) (if (eq (not ro) (not rm)) (fx+ agree 1) agree) (if ro (fx+ trues 1) trues) bases))))\n"
+       "(def xa-cli-main () -> i64 !io\n"
+       "  (let ((r (run 0 " (str n) " 12345 0 0 " (at r 4) ")))\n"
+       "    (progn (print (cat \"N=" (str n) " AGREE=\" (str (at r 0)) \" TRUE=\" (str (at r 1)))) 0)))\n"))
+
+;; sh/run-parallel job spec running driver drv against library dir lib with the script cache disabled.
+(def- alien-run-job ((root str) (id str) (lib str) (drv str)) -> any
+  (vec id (list (sh/path-join root "build/alien-run") "--lib-dir" lib drv)
+       (list (cons "ALIEN_SCRIPT_NO_CACHE" "1")) nil 300))
+
+;; sh/run-parallel job spec compiling dir/mod.lean to dir/mod.olean (LEAN_PATH = dir, warnings are errors).
+(def- lean-job ((lean str) (dir str) (mod str)) -> any
+  (vec mod (list lean "-DwarningAsError=true" "-R" dir "-o" (sh/path-join dir (cat mod ".olean"))
+                 (sh/path-join dir (cat mod ".lean")))
+       (list (cons "LEAN_PATH" dir)) nil 600))
+
+;; Index sh/run-parallel results #(id rc stdout stderr ms) by job id.
+(def- index-results ((rs (list any)) (acc (map str any))) -> (map str any)
+  (if (null rs) acc (index-results (cdr rs) (put acc (at (car rs) 0) (car rs)))))
+
+;; stdout of job id (trimmed) if it exited 0, else nil; prints a [FAIL] line for a failed job.
+(def- job-out ((m (map str any)) (id str)) -> (? str) !io
+  (let ((r (if (has m id) (get m id) (vec id 127 "" "did not run" 0))))
+    (if (fx= (at r 1) 0)
+      (s/trim (at r 2))
+      (progn (print-err (cat "[FAIL] mutation job " id " (exit " (str (at r 1)) "): " (at r 2) " " (at r 3))) nil))))
+
+;; The hand-written ZoneSpec IPv4 block of OsNetAccessSafety.lean (first `namespace ZoneSpec` .. `end ZoneSpec`),
+;; pasted into the classifier witness so `decide` compares the mutant against the normative table itself.
+(def- zone-spec-block ((root str)) -> str !fs-ro
+  (let* ((raw (read-file (sh/path-join root "bench/verify/os/OsNetAccessSafety.lean")))
+         (a (string-find raw "namespace ZoneSpec" 0))
+         (b (if (fx< a 0) -1 (string-find raw "end ZoneSpec" a))))
+    (if (or (fx< a 0) (fx< b 0)) "" (cat (sub raw a (fx+ b 12)) "\n"))))
+
+;; Lean witness file for kill mutant m (index k): mutant admits, original denies, targeted clause violated.
+(def- lean-witness ((m any) (k i64) (zspec str)) -> str
+  (let* ((mod (cat "OsNetMut" (str k)))
+         (args (args-text (at m 4)))
+         (mcall (cat mod "." (at m 3) " " args))
+         (ocall (cat "OsNetAccessExtracted." (at m 3) " " args))
+         (clause (s/replace-all (at m 7) "M." (cat mod "."))))
+    (cat "import OsNetAccessExtracted\nimport " mod "\n\nopen AlienPrelude\n\n" zspec "\n"
+         (if (eq (at m 5) 'int)
+           (cat "example : Not (" mcall " = " ocall ") := by decide\n")
+           (cat "example : " mcall " = true := by decide\n" "example : " ocall " = false := by decide\n"))
+         "example : Not (" clause ") := by decide\n")))
+
+;; Write the native drivers, mutated module and extraction of kill mutant m (index k); Ok "" or Err.
+(def- prepare-kill ((root str) (tdir str) (roots str) (src str) (m any) (k i64)) -> (res/Result str str) (!fs !exec)
+  (let ((er (apply-edits src (at m 1))))
+    (cond
+      ((res/err-p er) er)
+      ((equal (res/ok-val er) src) (res/Err (cat (at m 0) ": mutation is a no-op")))
+      (t (let* ((mdir (sh/path-join tdir (cat "m" (str k))))
+                (_mk (sh/mkdir-p mdir))
+                (mfile (sh/path-join mdir "os_net_access.aln"))
+                (_w1 (write-file mfile (res/ok-val er)))
+                (drv (native-driver m))
+                (_w2 (write-file (sh/path-join tdir (cat "drv/kill" (str k) "_mut.aln")) (cat ";; mutant\n" drv)))
+                (_w3 (write-file (sh/path-join tdir (cat "drv/kill" (str k) "_orig.aln")) (cat ";; original\n" drv))))
+           (extract-module root mfile roots (cat "OsNetMut" (str k)) (sh/path-join tdir "lean")))))))
+
+;; Write the original copy, the renamed mutant module and the sampler driver of redundant fixture r (index k).
+(def- prepare-red ((tdir str) (src str) (r any) (k i64) (n i64)) -> (res/Result str str) !fs
+  (let ((er (apply-edits src (at r 1))))
+    (cond
+      ((res/err-p er) er)
+      ((equal (res/ok-val er) src) (res/Err (cat (at r 0) ": mutation is a no-op")))
+      (t (let* ((rdir (sh/path-join tdir (cat "r" (str k))))
+                (_mk (sh/mkdir-p rdir))
+                (_w1 (write-file (sh/path-join rdir "os_net_access.aln") src))
+                (_w2 (write-file (sh/path-join rdir "os_net_access_red.aln")
+                                 (s/replace-all (res/ok-val er) "(module os_net_access\n" "(module os_net_access_red\n")))
+                (_w3 (write-file (sh/path-join tdir (cat "drv/red" (str k) ".aln")) (sampler-driver r n))))
+           (res/Ok ""))))))
+
+;; Prepare every kill mutant (1-based); returns t when all are ready, printing a [FAIL] per failure.
+(def- prepare-kills ((root str) (tdir str) (roots str) (src str) (ms (list any)) (k i64) (ok bool)) -> bool (!io !fs !exec)
+  (if (null ms)
+    ok
+    (let ((r (prepare-kill root tdir roots src (car ms) k)))
+      (prepare-kills root tdir roots src (cdr ms) (fx+ k 1)
+                     (chk (res/ok-p r) (cat "mutant " (str k) " prepared: " (err-str r)) ok)))))
+
+;; Prepare every redundant fixture (1-based).
+(def- prepare-reds ((tdir str) (src str) (rs (list any)) (k i64) (n i64) (ok bool)) -> bool (!io !fs)
+  (if (null rs)
+    ok
+    (let ((r (prepare-red tdir src (car rs) k n)))
+      (prepare-reds tdir src (cdr rs) (fx+ k 1) n (chk (res/ok-p r) (cat "redundant fixture " (str k) ": " (err-str r)) ok)))))
+
+;; Wave-1 jobs: the prelude build plus both native runs of each kill mutant and each redundancy sampler.
+(def- wave1-jobs ((root str) (lean str) (tdir str) (nk i64) (nr i64)) -> (list any)
+  (let ((ldir (sh/path-join tdir "lean")) (lib (sh/path-join root "lib")))
+    (cons (lean-job lean ldir "AlienPrelude")
+          (append (kill-jobs root tdir lib nk nil) (red-jobs root tdir nr nil)))))
+
+;; Native jobs mut-K (mutant library) and orig-K (repo lib) for kill mutants nk..1.
+(def- kill-jobs ((root str) (tdir str) (lib str) (k i64) (acc (list any))) -> (list any)
+  (if (fx< k 1)
+    acc
+    (kill-jobs root tdir lib (fx- k 1)
+               (cons (alien-run-job root (cat "mut-" (str k)) (sh/path-join tdir (cat "m" (str k)))
+                                    (sh/path-join tdir (cat "drv/kill" (str k) "_mut.aln")))
+                     (cons (alien-run-job root (cat "orig-" (str k)) lib (sh/path-join tdir (cat "drv/kill" (str k) "_orig.aln")))
+                           acc)))))
+
+;; Native sampler jobs red-K for redundant fixtures nr..1.
+(def- red-jobs ((root str) (tdir str) (k i64) (acc (list any))) -> (list any)
+  (if (fx< k 1)
+    acc
+    (red-jobs root tdir (fx- k 1)
+              (cons (alien-run-job root (cat "red-" (str k)) (sh/path-join tdir (cat "r" (str k)))
+                                   (sh/path-join tdir (cat "drv/red" (str k) ".aln")))
+                    acc))))
+
+;; Lean module build jobs for OsNetMutK, k = nk..1, prepended to acc.
+(def- mut-lean-jobs ((lean str) (ldir str) (k i64) (acc (list any))) -> (list any)
+  (if (fx< k 1) acc (mut-lean-jobs lean ldir (fx- k 1) (cons (lean-job lean ldir (cat "OsNetMut" (str k))) acc))))
+
+;; Lean witness jobs MutWitK, k = nk..1 (each file was written by write-witnesses).
+(def- wit-lean-jobs ((lean str) (ldir str) (k i64) (acc (list any))) -> (list any)
+  (if (fx< k 1)
+    acc
+    (wit-lean-jobs lean ldir (fx- k 1)
+                   (cons (vec (cat "MutWit" (str k))
+                              (list lean "-DwarningAsError=true" "-R" ldir (sh/path-join ldir (cat "MutWit" (str k) ".lean")))
+                              (list (cons "LEAN_PATH" ldir)) nil 600)
+                         acc))))
+
+;; Write MutWitK.lean for every kill mutant.
+(def- write-witnesses ((ldir str) (ms (list any)) (k i64) (zspec str)) -> bool !fs
+  (if (null ms)
+    t
+    (progn (write-file (sh/path-join ldir (cat "MutWit" (str k) ".lean")) (lean-witness (car ms) k zspec))
+           (write-witnesses ldir (cdr ms) (fx+ k 1) zspec))))
+
+;; Value after "<key>=" in a space-separated driver line, or "" when absent.
+(def- field-of ((line str) (key str)) -> str
+  (let* ((i (string-find line (cat key "=") 0)))
+    (if (fx< i 0)
+      ""
+      (let* ((st (fx+ i (fx+ (len key) 1)))
+             (sp (string-find line " " st)))
+        (sub line st (if (fx< sp 0) (len line) sp))))))
+
+;; Native verdict of kill mutant m (index k): the mutant admits (or reclassifies) where the original denies and
+;; the targeted clause (or the A.4 table value) is violated. Prints one table row and returns pass/fail.
+(def- native-kill-ok ((w1 (map str any)) (m any) (k i64) (lean-ok bool)) -> bool !io
+  (let* ((mo (job-out w1 (cat "mut-" (str k))))
+         (oo (job-out w1 (cat "orig-" (str k))))
+         (mr (if (null mo) "?" (field-of mo "R")))
+         (mc (if (null mo) "?" (field-of mo "C")))
+         (orr (if (null oo) "?" (field-of oo "R")))
+         (is-int (eq (at m 5) 'int))
+         (nat-ok (and (not (null mo)) (not (null oo)) (equal mc "0")
+                      (if is-int (not (equal mr orr)) (and (equal mr "1") (equal orr "0")))))
+         (row (cat "mutant " (str k) " [" (at m 0) "] witness " (at m 2) " " (args-text (at m 4))
+                   " | native: mutant=" mr " original=" orr " clause-holds=" mc
+                   " | Lean decide: " (if lean-ok "mutant/original/clause OK" "FAILED"))))
+    (if (and nat-ok lean-ok)
+      (progn (print (cat "[PASS] KILLED " row)) t)
+      (progn (print-err (cat "[FAIL] NOT KILLED " row)) nil))))
+
+;; Walk kill mutants, combining native and Lean verdicts.
+(def- kill-verdicts ((w1 (map str any)) (w3 (map str any)) (ms (list any)) (k i64) (ok bool)) -> bool !io
+  (if (null ms)
+    ok
+    (let* ((wid (cat "MutWit" (str k)))
+           (lr (if (has w3 wid) (get w3 wid) (vec wid 127 "" "did not run" 0)))
+           (lean-ok (and (fx= (at lr 1) 0) (equal (s/trim (at lr 2)) "") (equal (s/trim (at lr 3)) "")))
+           (_e (if lean-ok nil (print-err (cat "[FAIL] " wid ".lean: " (at lr 2) " " (at lr 3)))))
+           (v (native-kill-ok w1 (car ms) k lean-ok)))
+      (kill-verdicts w1 w3 (cdr ms) (fx+ k 1) (and ok v)))))
+
+;; Redundancy verdicts: a fixture is REDUNDANT iff obl (OsNetAccessObligations.lean) states its cited equivalence
+;; lemma over its root's minus companion, and it agrees with the original on all n samples, some admitted.
+(def- red-verdicts ((w1 (map str any)) (rs (list any)) (k i64) (n i64) (obl str) (ok bool)) -> bool !io
+  (if (null rs)
+    ok
+    (let* ((r (car rs))
+           (o (job-out w1 (cat "red-" (str k))))
+           (ag (if (null o) "?" (field-of o "AGREE")))
+           (tr (if (null o) "?" (field-of o "TRUE")))
+           (cited (red-lemma-stated obl (at r 5)))
+           (red (and cited (not (null o)) (equal ag (str n)) (not (equal tr "0"))))
+           (row (cat "fixture " (str k) " [" (at r 0) "]: Lean lemma OsNetAccessObligations." (at r 5)
+                     (if cited "" " NOT FOUND") "; supplementary sampling: " ag "/" (str n) " sampled " (at r 2)
+                     " inputs agree, " tr " admitted")))
+      (if red
+        (print (cat "[PASS] REDUNDANT (exempt) " row))
+        (print-err (cat "[FAIL] expected REDUNDANT " row)))
+      (red-verdicts w1 (cdr rs) (fx+ k 1) n obl (and ok red)))))
+
+;; True iff obl contains "theorem <lemma> :" whose statement (up to its ":= by") equates a typed root with a
+;; "_minus_" companion.
+(def- red-lemma-stated ((obl str) (lemma str)) -> bool
+  (let* ((i (string-find obl (cat "\ntheorem " lemma " :\n") 0))
+         (j (if (fx< i 0) -1 (string-find obl ":= by" i))))
+    (and (fx>= i 0) (fx> j i)
+         (let ((stmt (sub obl i j)))
+           (and (fx>= (string-find stmt "_typed" 0) 0) (fx>= (string-find stmt "_minus_" 0) 0)
+                (fx>= (string-find stmt " =\n" 0) 0))))))
+
+;; Section 3.5 item 5 mutation pass: prepares every mutant, checks that the shared pipeline reproduces the
+;; checked-in extraction, then runs the native and Lean witness checks in parallel waves (-j4).
+(def- run-mutation-tests ((root str) (lean str)) -> bool (!io !fs !exec !actors !try)
+  (let* ((t0 (sys-time-ns))
+         (src (read-file (sh/path-join root "lib/os_net_access.aln")))
+         (roots (kernel-roots src))
+         (ms (mutant-specs))
+         (rs (redundant-specs))
+         (n-samples 20000)
+         (tdir (sh/mktemp-dir "aliennet_mut")))
+    (if (null tdir)
+      (chk nil "could not create temp dir for mutation tests" nil)
+      (let* ((ldir (sh/path-join tdir "lean"))
+             (_d (and (sh/mkdir-p ldir) (sh/mkdir-p (sh/path-join tdir "drv")) (sh/mkdir-p (sh/path-join tdir "orig"))))
+             (ok (chk (fx= (len (s/split-char roots ",")) 44) "kernel exposes the 44 extraction roots" t))
+             (ofile (sh/path-join tdir "orig/os_net_access.aln"))
+             (_w (write-file ofile src))
+             (orx (extract-module root ofile roots "OsNetAccessExtracted" ldir))
+             (ok (chk (and (res/ok-p orx)
+                           (equal (read-file (res/ok-val orx)) (read-file (sh/path-join root "bench/verify/os/OsNetAccessExtracted.lean"))))
+                      "mutation pipeline reproduces the checked-in OsNetAccessExtracted.lean byte for byte" ok))
+             (pr (sh/exec-timeout 120 nil (list (sh/path-join root "build/alien-lean") "--emit-prelude"
+                                                "--out" (sh/path-join ldir "AlienPrelude.lean")) ""))
+             (ok (chk (fx= (at pr 0) 0) "alien-lean --emit-prelude" ok))
+             (ok (prepare-kills root tdir roots src ms 1 ok))
+             (ok (prepare-reds tdir src rs 1 n-samples ok))
+             (ok (and ok (write-witnesses ldir ms 1 (zone-spec-block root))))
+             (w1 (if ok (index-results (sh/run-parallel 4 (wave1-jobs root lean tdir (len ms) (len rs))) (map)) (map)))
+             (ok (and ok (not (null (job-out w1 "AlienPrelude")))))
+             (w2 (if ok (index-results (sh/run-parallel 4 (cons (lean-job lean ldir "OsNetAccessExtracted")
+                                                                (mut-lean-jobs lean ldir (len ms) nil))) (map)) (map)))
+             (ok (and ok (lean-builds-ok w2 (cons "OsNetAccessExtracted" (mut-names (len ms) nil)))))
+             (w3 (if ok (index-results (sh/run-parallel 4 (wit-lean-jobs lean ldir (len ms) nil)) (map)) (map)))
+             (kok (kill-verdicts w1 w3 ms 1 ok))
+             (rok (red-verdicts w1 rs 1 n-samples
+                                (read-file (sh/path-join root "bench/verify/os/OsNetAccessObligations.lean")) ok))
+             (_rm (sh/rm-rf tdir))
+             (secs (fx/ (fx- (sys-time-ns) t0) 1000000000)))
+        (print (cat "[INFO] mutation tests: " (str (len ms)) " killed-mutant fixtures, " (str (len rs))
+                    " redundant fixtures, " (str secs) " s"))
+        (and ok kok rok)))))
+
+;; Names OsNetMut1..OsNetMutK.
+(def- mut-names ((k i64) (acc (list str))) -> (list str)
+  (if (fx< k 1) acc (mut-names (fx- k 1) (cons (cat "OsNetMut" (str k)) acc))))
+
+;; True iff every Lean module build in mods succeeded; prints a [FAIL] per failure.
+(def- lean-builds-ok ((m (map str any)) (mods (list str))) -> bool !io
+  (if (null mods)
+    t
+    (let ((o (job-out m (car mods))))
+      (and (lean-builds-ok m (cdr mods)) (not (null o))))))
+
+;; 6. Verify deterministic byte-exact freshness of AlienOsNetCert.lean emission (Section 3.5 item 4). The checked-in
+;;    bench/verify/os/AlienOsNetCert.lean MUST exist and equal the emitted bytes; a missing file is a failure.
+(def- test-cert-freshness ((root str)) -> bool (!io !fs !exec)
+  (let* ((tdir (sh/mktemp-dir "aliennet_cert_fresh"))
+         (ok t))
+    (if (null tdir)
+      (chk nil "could not create temp dir for cert freshness" nil)
+      (let* ((p1 (sh/path-join tdir "AlienOsNetCert.lean"))
+             (w1 (cert/os-net-cert-write-lean p1))
+             (e2 (cert/os-net-cert-emit-lean))
+             (ok (chk (and (res/ok-p w1) (res/ok-p e2)) "os_net_cert emitted AlienOsNetCert.lean" ok))
+             (disk1 (if (res/ok-p w1) (read-file p1) ""))
+             (ok (chk (and (fx> (len disk1) 100) (equal disk1 (res/ok-val e2)))
+                      "os_net_cert emission is deterministic byte-for-byte" ok))
+             (checked-in (sh/path-join root "bench/verify/os/AlienOsNetCert.lean"))
+             (present (sh/file-p checked-in))
+             (ok (chk present "bench/verify/os/AlienOsNetCert.lean is missing (regenerate with os-net-cert-write-lean)" ok))
+             (ok (if present
+                   (chk (equal (read-file checked-in) disk1)
+                        "bench/verify/os/AlienOsNetCert.lean is stale: it differs from the emitted bytes" ok)
+                   ok))
+             (_ (sh/rm-rf tdir)))
+        ok))))
+
+;; Run run_verify.aln --verify-acr-file on each Lean module in mods; a missing module is a failure.
+(def- verify-lean-mods ((ar str) (ld str) (rv str) (root str) (lean-bin str)
+                        (mods (list str)) (ok bool)) -> bool (!io !fs !exec)
+  (if (null mods)
+    ok
+    (let* ((m (car mods))
+           (rel (cat "bench/verify/os/" m))
+           (full (sh/path-join root rel)))
+      (if (not (sh/file-p full))
+        (progn
+          (print-err (cat "[FAIL] verify-aliennet: required Lean module " rel " is missing"))
+          (verify-lean-mods ar ld rv root lean-bin (cdr mods) nil))
+        (let* ((r (sh/exec-cmd (list ar "--lib-dir" ld rv "--lean" lean-bin "--verify-acr-file" rel) ""))
+               (pass (fx= (at r 0) 0)))
+          (if pass
+            (progn
+              (print (cat "[PASS] verify-aliennet: " rel))
+              (verify-lean-mods ar ld rv root lean-bin (cdr mods) ok))
+            (progn
+              (print-err (cat "[FAIL] verify-aliennet: " rel " -> " (at r 1) (at r 2)))
+              (verify-lean-mods ar ld rv root lean-bin (cdr mods) nil))))))))
+
+;; The seven AlienNet Lean modules every --require-lean run must verify (v1 Section 3.5 + v2 Section 2.5).
+(def- aliennet-lean-files () -> (list str)
+  (list "OsNetAccessExtracted.lean" "OsNetAccessSafety.lean" "OsNetAccessObligations.lean"
+        "AlienOsNetCert.lean" "OsNetAccessBridge.lean"
+        "OsNetTcpExtracted.lean" "OsNetTcpSafety.lean"))
+
+;; Live negative check: run_verify.aln --verify-acr-file must reject a same-name/wrong-statement
+;; OsNetAccessBridge.lean (Section 3.4 N17 proposition pinning).
+(def- test-n17-wrong-stmt-neg ((ar str) (ld str) (rv str) (lean-bin str)) -> bool (!io !fs !exec)
+  (let ((tmp (sh/mktemp-dir "aliennet_n17_neg")))
+    (if (null tmp)
+      (chk nil "N17 wrong-statement negative: failed to create temp dir" t)
+      (let* ((p (sh/path-join tmp "OsNetAccessBridge.lean"))
+             (bad (cat "import Init\nnamespace OsNetAccessBridge\n"
+                       "theorem N17_prov_rule_matches_os_access : True := by\n  trivial\n"
+                       "end OsNetAccessBridge\n"
+                       "#print axioms OsNetAccessBridge.N17_prov_rule_matches_os_access\n"))
+             (_ (write-file p bad))
+             (r (sh/exec-timeout 60 (list (cons "LEAN_BIN" lean-bin))
+                                 (list ar "--lib-dir" ld rv "--verify-acr-file" p) ""))
+             (_ (sh/rm-rf tmp))
+             (rejected (not (fx= (at r 0) 0))))
+        (if rejected
+          (progn (print "[PASS] verify-aliennet: OsNetAccessBridge.lean same-name/wrong-statement negative rejected") t)
+          (chk nil "OsNetAccessBridge.lean same-name/wrong-statement negative unexpectedly passed" nil))))))
+
+;; 7. Required Lean 4 verification gate (--require-lean): returns t only when lean exists and all five modules
+;;    are present and verified, plus the N17 same-name/wrong-statement negative is rejected; never skips.
+(def- test-lean-gate ((root str) (lean-bin (? str))) -> bool (!io !fs !exec)
+  (if (null lean-bin)
+    (progn (print-err "[FAIL] verify-aliennet: lean not found (--require-lean)") nil)
+    (let* ((ar (sh/path-join root "build/alien-run"))
+           (ld (sh/path-join root "lib"))
+           (rv (sh/path-join root "bench/verify/run_verify.aln"))
+           (ok-mods (verify-lean-mods ar ld rv root lean-bin (aliennet-lean-files) t))
+           (ok-neg (test-n17-wrong-stmt-neg ar ld rv lean-bin)))
+      (and ok-mods ok-neg))))
+
+;; CLI entrypoint: --require-lean adds the Lean module gate and the mutation tests (both fail closed without lean);
+;; without it both print an explicit [SKIP] line.
+;; 6b. Prefix-edge vectors (Appendix A.4a: "the gate adds a boundary vector on each side of every prefix
+;; edge"). An independent first-match transcription of the A.4a table (spec-v4, spec-v6) is evaluated at the
+;; first and last address of every prefix and at both outside neighbours, and must agree with the kernel.
+
+;; True when the 32-bit address x lies in start/plen.
+(def- v4-in ((x i64) (start i64) (plen i64)) -> bool
+  (let ((sh (fx- 32 plen))) (fx= (fxshr x sh) (fxshr start sh))))
+
+;; Dotted IPv4 start addresses with their prefix lengths and zones, in A.4a order (first match wins).
+(def- spec-v4-rows () -> (list (list i64))
+  (list (list 0 8 0) (list 1684301000 32 0) (list 2822734096 32 0) (list 2851995648 16 0)
+        (list 3221225472 24 0) (list 3221225984 24 0) (list 3325256704 24 0) (list 3405803776 24 0)
+        (list 3223307264 24 0) (list 3232706560 24 0) (list 3224682752 24 0) (list 3227017984 24 0)
+        (list 3323068416 15 0) (list 3758096384 4 0) (list 4026531840 4 0) (list 2130706432 8 1)
+        (list 167772160 8 2) (list 2886729728 12 2) (list 3232235520 16 2) (list 1681915904 10 2)))
+
+;; The A.4a zone of the 32-bit IPv4 address x.
+(def- spec-v4 ((x i64)) -> i64
+  (spec-v4-loop x (spec-v4-rows)))
+
+;; First matching row of spec-v4, else PUBLIC.
+(def- spec-v4-loop ((x i64) (rows (list (list i64)))) -> i64
+  (cond
+    ((null rows) 3)
+    ((v4-in x (at (car rows) 0) (at (car rows) 1)) (at (car rows) 2))
+    (t (spec-v4-loop x (cdr rows)))))
+
+;; The kernel's zone of the 32-bit IPv4 address x.
+(def- kernel-v4 ((x i64)) -> i64
+  (n/os-net-zone-v4 (fxand (fxshr x 24) 255) (fxand (fxshr x 16) 255) (fxand (fxshr x 8) 255) (fxand x 255)))
+
+;; Checks start-1, start, end, end+1 of every A.4a IPv4 prefix; returns (ok . vectors checked).
+(def- edges-v4 ((rows (list (list i64))) (ok bool) (n i64)) -> (pair bool i64) !io
+  (if (null rows)
+    (cons ok n)
+    (let* ((st (at (car rows) 0))
+           (en (fx+ st (fx- (fxshl 1 (fx- 32 (at (car rows) 1))) 1)))
+           (xs (list (fx- st 1) st en (fx+ en 1)))
+           (r (edges-v4-pts xs ok 0)))
+      (edges-v4 (cdr rows) (car r) (fx+ n (cdr r))))))
+
+;; Compares kernel-v4 with spec-v4 on the in-range points of xs.
+(def- edges-v4-pts ((xs (list i64)) (ok bool) (n i64)) -> (pair bool i64) !io
+  (cond
+    ((null xs) (cons ok n))
+    ((or (fx< (car xs) 0) (fx> (car xs) 4294967295)) (edges-v4-pts (cdr xs) ok n))
+    (t (edges-v4-pts (cdr xs)
+                     (chk (fx= (kernel-v4 (car xs)) (spec-v4 (car xs)))
+                          (cat "A.4a IPv4 edge " (str (car xs)) " kernel " (str (kernel-v4 (car xs)))
+                               " spec " (str (spec-v4 (car xs))))
+                          ok)
+                     (fx+ n 1)))))
+
+;; True when the 8 hextets hs lie in the prefix ps/plen (both 8-hextet lists).
+(def- v6-in ((hs (list i64)) (ps (list i64)) (plen i64)) -> bool
+  (v6-in-loop hs ps plen))
+
+;; Hextet-by-hextet prefix comparison behind v6-in.
+(def- v6-in-loop ((hs (list i64)) (ps (list i64)) (bits i64)) -> bool
+  (cond
+    ((fx<= bits 0) t)
+    ((fx>= bits 16) (and (fx= (car hs) (car ps)) (v6-in-loop (cdr hs) (cdr ps) (fx- bits 16))))
+    (t (let ((sh (fx- 16 bits))) (fx= (fxshr (car hs) sh) (fxshr (car ps) sh))))))
+
+;; The embedded IPv4 address (hextets 6 and 7) of hs as a 32-bit integer.
+(def- v6-embedded ((hs (list i64))) -> i64
+  (fx+ (fxshl (at hs 6) 16) (at hs 7)))
+
+;; The A.4a zone of the IPv6 address hs (8 in-range hextets).
+(def- spec-v6 ((hs (list i64))) -> i64
+  (cond
+    ((v6-in hs (list 0 0 0 0 0 0 0 1) 128) 1)
+    ((v6-in hs (list 0 0 0 0 0 0 0 0) 96) 0)
+    ((v6-in hs (list 0 0 0 0 0 65535 0 0) 96) (spec-v4 (v6-embedded hs)))
+    ((v6-in hs (list 100 65435 0 0 0 0 0 0) 96) (if (fx= (spec-v4 (v6-embedded hs)) 3) 3 0))
+    ((v6-in hs (list 64768 3778 0 0 0 0 0 596) 128) 0)
+    ((v6-in hs (list 64800 206 0 0 0 0 0 596) 128) 0)
+    ((v6-in hs (list 64512 0 0 0 0 0 0 0) 7) 2)
+    ((v6-in hs (list 8193 0 0 0 0 0 0 0) 23) 0)
+    ((v6-in hs (list 8193 3512 0 0 0 0 0 0) 32) 0)
+    ((v6-in hs (list 16383 0 0 0 0 0 0 0) 20) 0)
+    ((v6-in hs (list 8194 0 0 0 0 0 0 0) 16) 0)
+    ((v6-in hs (list 8192 0 0 0 0 0 0 0) 3) 3)
+    (t 0)))
+
+;; The IPv6 prefixes of A.4a (start hextets and length), whose edges are checked.
+(def- spec-v6-prefixes () -> (list any)
+  (list (cons (list 0 0 0 0 0 0 0 1) 128) (cons (list 0 0 0 0 0 0 0 0) 96)
+        (cons (list 0 0 0 0 0 65535 0 0) 96) (cons (list 100 65435 0 0 0 0 0 0) 96)
+        (cons (list 64768 3778 0 0 0 0 0 596) 128) (cons (list 64800 206 0 0 0 0 0 596) 128)
+        (cons (list 64512 0 0 0 0 0 0 0) 7) (cons (list 8193 0 0 0 0 0 0 0) 23)
+        (cons (list 8193 3512 0 0 0 0 0 0) 32) (cons (list 16383 0 0 0 0 0 0 0) 20)
+        (cons (list 8194 0 0 0 0 0 0 0) 16) (cons (list 8192 0 0 0 0 0 0 0) 3)))
+
+;; The first (fill 0) or last (fill 65535) address of ps/plen.
+(def- v6-bound ((ps (list i64)) (plen i64) (fill i64)) -> (list i64)
+  (v6-bound-loop ps plen fill nil))
+
+;; Hextet-by-hextet construction behind v6-bound.
+(def- v6-bound-loop ((ps (list i64)) (bits i64) (fill i64) (acc (list i64))) -> (list i64)
+  (if (null ps)
+    (reverse acc)
+    (let* ((h (car ps))
+           (v (cond
+                ((fx>= bits 16) h)
+                ((fx<= bits 0) fill)
+                (t (let* ((sh (fx- 16 bits))
+                          (hi (fxshl (fxshr h sh) sh)))
+                     (if (fx= fill 0) hi (fx+ hi (fx- (fxshl 1 sh) 1))))))))
+      (v6-bound-loop (cdr ps) (fx- bits 16) fill (cons v acc)))))
+
+;; hs plus delta (+1 or -1) with carry, or nil on overflow past :: or ffff:...:ffff.
+(def- v6-step ((hs (list i64)) (delta i64)) -> (? (list i64))
+  (let ((r (v6-step-loop (reverse hs) delta nil)))
+    (if (null r) nil r)))
+
+;; Little-end-first carry propagation behind v6-step.
+(def- v6-step-loop ((rs (list i64)) (carry i64) (acc (list i64))) -> (? (list i64))
+  (cond
+    ((null rs) (if (fx= carry 0) acc nil))
+    (t (let ((v (fx+ (car rs) carry)))
+         (cond
+           ((fx< v 0) (v6-step-loop (cdr rs) -1 (cons 65535 acc)))
+           ((fx> v 65535) (v6-step-loop (cdr rs) 1 (cons 0 acc)))
+           (t (v6-step-loop (cdr rs) 0 (cons v acc))))))))
+
+;; The hextets of hs as decimal text joined by ':' (for failure messages).
+(def- v6-text ((hs (list i64)) (acc (list str))) -> str
+  (if (null hs) (string-join (reverse acc) ":") (v6-text (cdr hs) (cons (str (car hs)) acc))))
+
+;; The kernel's zone of the IPv6 address hs.
+(def- kernel-v6 ((hs (list i64))) -> i64
+  (n/os-net-zone-v6 (at hs 0) (at hs 1) (at hs 2) (at hs 3) (at hs 4) (at hs 5) (at hs 6) (at hs 7)))
+
+;; Checks first-1, first, last, last+1 of every A.4a IPv6 prefix; returns (ok . vectors checked).
+(def- edges-v6 ((pfx (list any)) (ok bool) (n i64)) -> (pair bool i64) !io
+  (if (null pfx)
+    (cons ok n)
+    (let* ((ps (car (car pfx)))
+           (plen (cdr (car pfx)))
+           (lo (v6-bound ps plen 0))
+           (hi (v6-bound ps plen 65535))
+           (pts (list (v6-step lo -1) lo hi (v6-step hi 1)))
+           (r (edges-v6-pts pts ok 0)))
+      (edges-v6 (cdr pfx) (car r) (fx+ n (cdr r))))))
+
+;; Compares kernel-v6 with spec-v6 on the defined points of pts.
+(def- edges-v6-pts ((pts (list any)) (ok bool) (n i64)) -> (pair bool i64) !io
+  (cond
+    ((null pts) (cons ok n))
+    ((null (car pts)) (edges-v6-pts (cdr pts) ok n))
+    (t (let ((hs (car pts)))
+         (edges-v6-pts (cdr pts)
+                       (chk (fx= (kernel-v6 hs) (spec-v6 hs))
+                            (cat "A.4a IPv6 edge " (v6-text hs nil) " kernel " (str (kernel-v6 hs))
+                                 " spec " (str (spec-v6 hs)))
+                            ok)
+                       (fx+ n 1))))))
+
+;; Runs both edge suites and prints the number of vectors.
+(def- test-prefix-edges () -> bool !io
+  (let* ((r4 (edges-v4 (spec-v4-rows) t 0))
+         (r6 (edges-v6 (spec-v6-prefixes) t 0))
+         (ok (and (car r4) (car r6))))
+    (if ok
+      (progn (print (cat "[PASS] A.4a prefix edges: " (str (cdr r4)) " IPv4 and " (str (cdr r6))
+                         " IPv6 boundary vectors agree with the kernel"))
+             t)
+      nil)))
+
+;; 7. Statement manifests (design Section 3.4 N16 and N19, Appendix A.7): every N19 lemma of
+;; OsNetAccessObligations.lean and every per-root N16 lemma of OsNetAccessSafety.lean is rebuilt from its
+;; machine-readable manifest (n19_clauses.txt, n16_domains.txt) and compared with the Lean statement text, so a
+;; weakened, narrowed, or extra-hypothesis statement fails the gate even when its proof still checks.
+
+;; Collapse every whitespace run of s into one space and trim both ends.
+(def- norm-ws ((s str)) -> str
+  (string-join (s/split-ws s) " "))
+
+;; The normalized statement of `theorem <name> :` in src (the text before its `:= by`), or nil when absent.
+(def- lean-thm-stmt ((src str) (name str)) -> (? str)
+  (let* ((key (cat "\ntheorem " name " :"))
+         (i (s/index-of src key)))
+    (if (fx< i 0)
+      nil
+      (let* ((rest (sub src (fx+ i (len key)) (len src)))
+             (j (s/index-of rest ":= by")))
+        (if (fx< j 0) nil (norm-ws (sub rest 0 j)))))))
+
+;; The Lean name of a kernel root's typed companion, for example os-net-dial-allowed-core.
+(def- typed-name ((root str)) -> str
+  (cat "os_net_access_" (s/replace-all root "-" "_") "_typed"))
+
+;; Parameter names of a typed companion in OsNetAccessExtracted.lean (`__xal_var_` stripped, `_45_` -> `_`).
+(def- typed-params ((ext str) (fname str)) -> (list str)
+  (let* ((key (cat "def " fname " "))
+         (i (s/index-of ext key)))
+    (if (fx< i 0)
+      nil
+      (let* ((rest (sub ext (fx+ i (len key)) (len ext)))
+             (j (s/index-of rest ") :")))
+        (typed-params-loop (s/split-ws (if (fx< j 0) "" (sub rest 0 (fx+ j 1)))) nil)))))
+
+;; Collects `(__xal_var_x` tokens of a split parameter list into plain names, in order.
+(def- typed-params-loop ((ts (list str)) (acc (list str))) -> (list str)
+  (cond
+    ((null ts) (reverse acc))
+    ((s/starts-with (car ts) "(__xal_var_")
+     (typed-params-loop (cdr ts) (cons (s/replace-all (sub (car ts) 11 (len (car ts))) "_45_" "_") acc)))
+    (t (typed-params-loop (cdr ts) acc))))
+
+;; `forall (p1 .. pn : Int), inFix61 p1 -> .. -> ` for the parameter list ps.
+(def- forall-prefix ((ps (list str))) -> str
+  (cat "forall (" (string-join ps " ") " : Int), " (string-join (fix61-hyps ps nil) "")))
+
+;; The `inFix61 p -> ` hypotheses of ps, in order.
+(def- fix61-hyps ((ps (list str)) (acc (list str))) -> (list str)
+  (if (null ps) (reverse acc) (fix61-hyps (cdr ps) (cons (cat "inFix61 " (car ps) " -> ") acc))))
+
+;; Tab-separated non-comment lines of a manifest file.
+(def- manifest-rows ((text str)) -> (list (list str))
+  (manifest-rows-loop (s/split-lines text) nil))
+
+;; Accumulates the rows of manifest-rows.
+(def- manifest-rows-loop ((ls (list str)) (acc (list (list str)))) -> (list (list str))
+  (cond
+    ((null ls) (reverse acc))
+    ((or (equal (s/trim (car ls)) "") (s/starts-with (car ls) "#")) (manifest-rows-loop (cdr ls) acc))
+    (t (manifest-rows-loop (cdr ls) (cons (s/split-char (car ls) "\t") acc)))))
+
+;; Checks every N19 manifest row against its lemma: statement = prefix + `root args = true -> formula`.
+(def- check-n19-rows ((rows (list (list str))) (obl str) (ext str) (ok bool) (n i64)) -> (pair bool i64) !io
+  (if (null rows)
+    (cons ok n)
+    (let* ((r (car rows))
+           (good (fx= (len r) 3))
+           (id (if good (at r 0) "?"))
+           (fname (if good (typed-name (at r 1)) ""))
+           (ps (if good (typed-params ext fname) nil))
+           (exp (if good (norm-ws (cat (forall-prefix ps) fname " " (string-join ps " ") " = true -> " (at r 2))) ""))
+           (act (if good (lean-thm-stmt obl id) nil))
+           (hit (and good (not (null ps)) (not (null act)) (equal act exp))))
+      (check-n19-rows (cdr rows) obl ext
+                      (chk hit (cat "N19 manifest row " id " matches its OsNetAccessObligations.lean statement") ok)
+                      (fx+ n 1)))))
+
+;; Rows of rows whose first field is name, plus the remaining rows (rows of one lemma are contiguous).
+(def- take-lemma ((rows (list (list str))) (name str) (acc (list (list str)))) -> (pair (list (list str)) (list (list str)))
+  (if (and (not (null rows)) (equal (at (car rows) 0) name))
+    (take-lemma (cdr rows) name (cons (car rows) acc))
+    (cons (reverse acc) rows)))
+
+;; `(Not (dom) -> root args = res)` for each domain row of one N16 lemma, in order.
+(def- n16-conjuncts ((rows (list (list str))) (fname str) (args str) (acc (list str))) -> (list str)
+  (if (null rows)
+    (reverse acc)
+    (n16-conjuncts (cdr rows) fname args
+                   (cons (cat "(Not (" (at (car rows) 3) ") -> " fname " " args " = " (at (car rows) 2) ")") acc))))
+
+;; Checks every N16 lemma of the manifest: statement = prefix + the conjunction of its domain rows.
+(def- check-n16-rows ((rows (list (list str))) (saf str) (ext str) (ok bool) (n i64)) -> (pair bool i64) !io
+  (if (null rows)
+    (cons ok n)
+    (let* ((name (at (car rows) 0))
+           (good (fx= (len (car rows)) 4))
+           (split (take-lemma rows name nil))
+           (mine (car split))
+           (fname (if good (typed-name (at (car rows) 1)) ""))
+           (ps (if good (typed-params ext fname) nil))
+           (conj (string-join (n16-conjuncts mine fname (string-join ps " ") nil) " /\\ "))
+           (exp (if good (norm-ws (cat (forall-prefix ps) conj)) ""))
+           (act (if good (lean-thm-stmt saf name) nil))
+           (hit (and good (not (null ps)) (not (null act)) (equal act exp))))
+      (check-n16-rows (cdr split) saf ext
+                      (chk hit (cat "N16 manifest lemma " name " matches its OsNetAccessSafety.lean statement") ok)
+                      (fx+ n 1)))))
+
+;; Ties the N16 and N19 Lean statements to their manifests; prints the counts.
+;; Names of every `theorem <prefix>...` declared at the start of a line of src, in order (except `skip`).
+(def- lean-thm-names ((src str) (prefix str) (skip str)) -> (list str)
+  (lean-thm-names-loop (s/split-lines src) (cat "theorem " prefix) skip nil))
+
+;; Line scan behind lean-thm-names: the name is the second whitespace-separated token.
+(def- lean-thm-names-loop ((ls (list str)) (key str) (skip str) (acc (list str))) -> (list str)
+  (if (null ls)
+    (reverse acc)
+    (let* ((l (car ls))
+           (toks (if (s/starts-with l key) (s/split-ws l) nil))
+           (nm (if (fx>= (len toks) 2) (at toks 1) "")))
+      (lean-thm-names-loop (cdr ls) key skip (if (or (equal nm "") (equal nm skip)) acc (cons nm acc))))))
+
+;; The distinct first fields of rows, in first-seen order, and whether any first field repeats non-contiguously.
+(def- row-keys ((rows (list (list str))) (prev str) (acc (list str)) (dup bool)) -> (pair (list str) bool)
+  (cond
+    ((null rows) (cons (reverse acc) dup))
+    ((equal (at (car rows) 0) prev) (row-keys (cdr rows) prev acc dup))
+    (t (row-keys (cdr rows) (at (car rows) 0) (cons (at (car rows) 0) acc)
+                 (or dup (not (null (member (at (car rows) 0) acc))))))))
+
+;; True when the lists xs and ys hold the same strings and xs has no duplicates.
+(def- same-names-p ((xs (list str)) (ys (list str))) -> bool
+  (and (fx= (len xs) (len ys)) (names-unique-p xs nil) (names-all-in-p xs ys) (names-all-in-p ys xs)))
+
+;; True when xs has no repeated element.
+(def- names-unique-p ((xs (list str)) (seen (list str))) -> bool
+  (cond
+    ((null xs) t)
+    ((not (null (member (car xs) seen))) nil)
+    (t (names-unique-p (cdr xs) (cons (car xs) seen)))))
+
+;; True when every element of xs occurs in ys.
+(def- names-all-in-p ((xs (list str)) (ys (list str))) -> bool
+  (cond
+    ((null xs) t)
+    ((null (member (car xs) ys)) nil)
+    (t (names-all-in-p (cdr xs) ys))))
+
+;; Extracts the normalized statement of `theorem <name> <stmt> :=` from src, or nil when absent.
+(def- lean-thm-decl-stmt ((src str) (name str)) -> (? str)
+  (let* ((key (cat "\ntheorem " name))
+         (i (s/index-of src key)))
+    (if (fx< i 0)
+      nil
+      (let* ((rest (sub src (fx+ i (len key)) (len src)))
+             (j (s/index-of rest ":=")))
+        (if (fx< j 0) nil (norm-ws (sub rest 0 j)))))))
+
+;; Exact restated Section 3.4 proposition of N17_prov_rule_matches_os_access.
+(def- n17-expected-stmt () -> str
+  (cat "(hwm fhwm sinks s : Int) "
+       "(hhwm : 0 <= hwm /\\ hwm <= 4) "
+       "(hfhwm : 0 <= fhwm /\\ fhwm <= 4) "
+       "(hsinks : 0 <= sinks /\\ sinks <= 63) "
+       "(hs : s = 8 \\/ s = 16) : "
+       "OsAccessExtracted.os_acc_egress_allowed_core_typed "
+       "1 1 1 1 1 1 1 1 1 1 1 1 63 hwm fhwm sinks s 1 0 = "
+       "OsNetAccessExtracted.os_net_access_os_net_prov_ok_typed "
+       "hwm fhwm sinks s"))
+
+;; True iff src declares N17_prov_rule_matches_os_access with the exact frozen Section 3.4 proposition.
+(def- n17-stmt-ok-p ((src str)) -> bool
+  (let ((act (lean-thm-decl-stmt src "N17_prov_rule_matches_os_access")))
+    (and (not (null act)) (equal act (n17-expected-stmt)))))
+
+;; Ties the N16, N17, and N19 Lean statements to their manifests, and requires each manifest's inventory to be EXACTLY
+;; the corresponding lemma inventory (no missing, extra, or duplicate row), so deleting a row or weakening a statement
+;; fails the gate.
+(def- test-statement-manifests ((root str)) -> bool (!io !fs-ro)
+  (let* ((d (sh/path-join root "bench/verify/os"))
+         (ext (read-file (sh/path-join d "OsNetAccessExtracted.lean")))
+         (saf (read-file (sh/path-join d "OsNetAccessSafety.lean")))
+         (obl (read-file (sh/path-join d "OsNetAccessObligations.lean")))
+         (brg (read-file (sh/path-join d "OsNetAccessBridge.lean")))
+         (rows19 (manifest-rows (read-file (sh/path-join d "n19_clauses.txt"))))
+         (rows16 (manifest-rows (read-file (sh/path-join d "n16_domains.txt"))))
+         (k19 (row-keys rows19 "" nil nil))
+         (k16 (row-keys rows16 "" nil nil))
+         (inv19 (chk (and (fx= (len (car k19)) (len rows19)) (not (cdr k19))
+                          (same-names-p (car k19) (lean-thm-names obl "N19_" "N19_relational_clauses")))
+                     "n19_clauses.txt lists every N19 clause lemma of OsNetAccessObligations.lean exactly once" t))
+         (inv16 (chk (and (not (cdr k16))
+                          (same-names-p (car k16) (lean-thm-names saf "N16_" "N16_deny_by_default_bounds")))
+                     "n16_domains.txt covers every per-root N16 lemma of OsNetAccessSafety.lean exactly once" t))
+         (inv17 (chk (same-names-p (list "N17_prov_rule_matches_os_access") (lean-thm-names brg "" ""))
+                     "OsNetAccessBridge.lean declares only N17_prov_rule_matches_os_access publicly" t))
+         (stmt17 (chk (n17-stmt-ok-p brg)
+                      "N17_prov_rule_matches_os_access matches its frozen Section 3.4 statement" t))
+         (neg17-true (chk (not (n17-stmt-ok-p "\ntheorem N17_prov_rule_matches_os_access : True := by\n  trivial\n"))
+                          "N17 statement gate rejects same-name True statement" t))
+         (neg17-hyp (chk (not (n17-stmt-ok-p (s/replace-all brg "(hs : s = 8 \\/ s = 16) :"
+                                                            "(hs : s = 8 \\/ s = 16) (_hv : hwm = 0) :")))
+                         "N17 statement gate rejects same-name narrowed-hypothesis statement" t))
+         (r19 (check-n19-rows rows19 obl ext t 0))
+         (r16 (check-n16-rows rows16 saf ext t 0))
+         (ok (and inv19 inv16 inv17 stmt17 neg17-true neg17-hyp (car r19) (car r16))))
+    (if ok
+      (progn (print (cat "[PASS] statement manifests: " (str (cdr r19)) " N19 clauses, " (str (cdr r16))
+                         " N16 lemmas, and N17 bridge statement match their Lean sources and reject wrong-statement negatives"))
+             t)
+      (chk nil (cat "statement manifests: " (str (cdr r19)) " N19 rows, " (str (cdr r16)) " N16 lemmas checked") nil))))
+
+;; 8. The three AlienNet error codes are registered in the os_sys registry (design Section 11).
+(def- test-error-codes () -> bool !io
+  (let* ((ok (chk (sys/os-err-known-p "ERR_NET_RESET") "os_sys registers ERR_NET_RESET" t))
+         (ok (chk (sys/os-err-known-p "ERR_NET_TIMEOUT") "os_sys registers ERR_NET_TIMEOUT" ok))
+         (ok (chk (sys/os-err-known-p "ERR_NET_PROTO") "os_sys registers ERR_NET_PROTO" ok))
+         (ok (chk (sys/os-err-known-p "ERR_CORRUPT") "os_sys still registers ERR_CORRUPT (append-only)" ok)))
+    (if ok (progn (print "[PASS] error codes: ERR_NET_RESET, ERR_NET_TIMEOUT, ERR_NET_PROTO registered") t) nil)))
+
+;; 9. Wave 0 v2 checks: NetTimeInterval, wss/alnr/alnr-tls URLs, AOSN1 canonical v3/v4, global_flags 2..6,
+;;    PROFILE-T1-TLS, and DOM-TIMED Roughtime port 2002 vs deferred port 123.
+(def- test-v2-wave0-url-and-profiles () -> bool !io
+  (let* ((ti (abi/make-nettimeinterval 3 1000 2000))
+         (t2h (prof/os-net-demo-policy-t2h))
+         (t1 (prof/os-net-demo-policy-t1))
+         (aosp (prof/netpolicy-aosp1-digest t2h))
+         (ca (prof/netpolicy-ca-bundle-digest t2h))
+         (z32 (prof/os-net-zero-digest32))
+         (v4-ip (prof/os-net-ipv4-bytes 192 168 1 20))
+         (v4-z (prof/os-net-ipv4-bytes 0 0 0 0))
+         (v6-ip (res/ok-val (url/os-net-ipv6-to-bytes "fd12:3456:789a::10")))
+         (v6-gw (res/ok-val (url/os-net-ipv6-to-bytes "fe80::1")))
+         (v6-ll (res/ok-val (url/os-net-ipv6-to-bytes "fe80::20")))
+         (v6-anycast (res/ok-val (url/os-net-ipv6-to-bytes "fd12:3456:789a::")))
+         (v6-mapped (res/ok-val (url/os-net-ipv6-to-bytes "::ffff:192.168.1.5")))
+         (v6-nat64 (res/ok-val (url/os-net-ipv6-to-bytes "64:ff9b::808:808")))
+         (ifc-v4 (prof/make-netinterfacespec-v4 1 1 v4-ip 24 v4-z 1500 t v6-ip 64 v6-gw v6-ll))
+         (ifc-v4-mtu1279 (prof/make-netinterfacespec-v4 1 1 v4-ip 24 v4-z 1279 t v6-ip 64 v6-gw v6-ll))
+         (ifc-v4-anycast (prof/make-netinterfacespec-v4 1 1 v4-ip 24 v4-z 1500 t v6-anycast 64 v6-gw v6-ll))
+         (p-v4 (prof/make-netpolicy 3 1 14 aosp z32 (list (prof/make-netdomainspec 9 nil t))
+                                    (list ifc-v4) nil nil nil nil))
+         (w-v4-res (prof/os-net-policy-encode p-v4))
+         (w-v4 (if (res/ok-p w-v4-res) (res/ok-val w-v4-res) ""))
+         (w-t1 (res/ok-val (prof/os-net-policy-encode t1)))
+         ;; Patch v3 header version byte 8 from 3 -> 4 with allow_ipv6=1 (global_flags=10) & has_v6=0: non-canonical v4!
+         (p-v3-v6flag (prof/make-netpolicy 3 1 10 aosp z32 (list (prof/make-netdomainspec 9 nil t))
+                                           (prof/netpolicy-interfaces t1) nil nil nil nil))
+         (w-v3-v6flag (res/ok-val (prof/os-net-policy-encode p-v3-v6flag)))
+         (w-noncanon-v4 (cat (sub w-v3-v6flag 0 8) (bytes-byte 4) (sub w-v3-v6flag 9 112)
+                             (bytes-byte 0) (sub w-v3-v6flag 112 (len w-v3-v6flag))))
+         ;; DOM-TIMED port 2002 (allowed) vs port 123 (rejected) vs allow_plaintext_lan=0 (rejected)
+         (hm-rt (list (prof/make-nethostmapentry "rt.lan" (list (prof/make-netaddr 4 (prof/os-net-ipv4-bytes 192 168 1 5))))))
+         (g-rt2002 (prof/make-netgrantspec 33 1 0 1 16 2 32 0 0 0 0 0 0 2002 2002 2 0 2048 2048 0 63 0 "" "rt.lan"))
+         (g-rt123 (prof/make-netgrantspec 33 1 0 1 16 2 32 0 0 0 0 0 0 123 123 2 0 2048 2048 0 63 0 "" "rt.lan"))
+         (p-rt-ok (prof/make-netpolicy 3 1 66 aosp z32 (list (prof/make-netdomainspec 33 nil t))
+                                       (prof/netpolicy-interfaces t1) nil nil hm-rt (list g-rt2002)))
+         (p-rt-123 (prof/make-netpolicy 3 1 66 aosp z32 (list (prof/make-netdomainspec 33 nil t))
+                                        (prof/netpolicy-interfaces t1) nil nil hm-rt (list g-rt123)))
+         (p-rt-noplain (prof/make-netpolicy 3 1 64 aosp z32 (list (prof/make-netdomainspec 33 nil t))
+                                            (prof/netpolicy-interfaces t1) nil nil hm-rt (list g-rt2002)))
+         ;; PROFILE-T1-TLS valid (allow_native_tcp=4, PIN tls_mode=3, https=1, LAN=2, max_redirects=0, max_conns=1)
+         (pin1 (car (prof/netpinset-pins (car (prof/netpolicy-pinsets t2h)))))
+         (ps1 (list (prof/make-netpinset 1 (list pin1))))
+         (hm-t1tls (list (prof/make-nethostmapentry "gw.lan" (list (prof/make-netaddr 4 (prof/os-net-ipv4-bytes 192 168 1 10))))))
+         (g-t1tls-ok (prof/make-netgrantspec 9 1 0 1 16 2 1 3 0 1 0 0 0 443 443 1 0 4096 65536 0 63 0 "" "gw.lan"))
+         (g-t1tls-redir (prof/make-netgrantspec 9 1 0 1 16 2 1 3 0 1 0 0 0 443 443 1 1 4096 65536 0 63 0 "" "gw.lan"))
+         (p-t1tls-ok (prof/make-netpolicy 2 1 4 aosp z32 (list (prof/make-netdomainspec 9 nil t))
+                                          (prof/netpolicy-interfaces t1) nil ps1 hm-t1tls (list g-t1tls-ok)))
+         (p-t1tls-redir (prof/make-netpolicy 2 1 4 aosp z32 (list (prof/make-netdomainspec 9 nil t))
+                                             (prof/netpolicy-interfaces t1) nil ps1 hm-t1tls (list g-t1tls-redir)))
+         (g-t1tls-big (prof/make-netgrantspec 9 1 0 1 16 2 1 3 0 1 0 0 0 443 443 1 0 4097 65536 0 63 0 "" "gw.lan"))
+         (p-t1tls-big (prof/make-netpolicy 2 1 4 aosp z32 (list (prof/make-netdomainspec 9 nil t))
+                                           (prof/netpolicy-interfaces t1) nil ps1 hm-t1tls (list g-t1tls-big)))
+         ;; V2-12: backend-specific global_flags checks
+         (p-dup-nat (prof/make-netpolicy 3 1 16 aosp z32 (list (prof/make-netdomainspec 9 nil t))
+                                         (prof/netpolicy-interfaces t1) nil nil nil nil))
+         (p-q3-nat (prof/make-netpolicy 3 1 32 aosp z32 (list (prof/make-netdomainspec 9 nil t))
+                                        (prof/netpolicy-interfaces t1) nil nil nil nil))
+         (p-ntcp-host (prof/make-netpolicy 3 2 4 aosp ca (prof/netpolicy-domains t2h) nil nil nil nil nil))
+         (p-ntcp-wasm (prof/make-netpolicy 4 3 4 aosp z32 nil nil nil nil nil nil))
+         ;; Duplex TLS wss/alnr grant on host with allow_duplex_tls (16)
+         (g-wss (prof/make-netgrantspec 5 1 0 1 16 4 6 3 0 1 1 0 0 443 8443 4 0 65536 65536 0 63 0 "" "rpc.example"))
+         (p-dup-ok (prof/make-netpolicy 3 2 16 aosp ca (prof/netpolicy-domains t2h) nil
+                                        (prof/netpolicy-resolvers t2h) ps1 nil (list g-wss)))
+         (p-dup-noflag (prof/make-netpolicy 3 2 0 aosp ca (prof/netpolicy-domains t2h) nil
+                                            (prof/netpolicy-resolvers t2h) ps1 nil (list g-wss)))
+         ;; Host IPv6 DoH resolver rejected; NAT64 & mapped hostmap rejected
+         (res-v6-host (list (prof/make-netresolverspec 1 1 3 0 1 "dns.alienos.example" 443 "/dns-query"
+                                                       (list (prof/make-netaddr 6 v6-ip)))))
+         (p-doh-v6 (prof/make-netpolicy 3 2 8 aosp ca (prof/netpolicy-domains t2h) nil res-v6-host ps1 nil nil))
+         (p-hm-nat64 (prof/make-netpolicy 3 2 8 aosp ca (prof/netpolicy-domains t2h) nil nil nil
+                                          (list (prof/make-nethostmapentry "a.example" (list (prof/make-netaddr 6 v6-nat64)))) nil))
+         (p-hm-map (prof/make-netpolicy 3 2 8 aosp ca (prof/netpolicy-domains t2h) nil nil nil
+                                        (list (prof/make-nethostmapentry "a.example" (list (prof/make-netaddr 6 v6-mapped)))) nil))
+         (ok t)
+         (ok (chk (and (abi/nettimeinterval-p ti) (fx= (abi/nettimeinterval-quality ti) 3)
+                       (fx= (abi/nettimeinterval-lo-ms ti) 1000) (fx= (abi/nettimeinterval-hi-ms ti) 2000))
+                  "v2 NetTimeInterval struct" ok))
+         ;; URL wss/alnr/alnr-tls tests
+         (u-wss (url/os-net-url-parse-opts "wss://chat.example/ws" t))
+         (u-alnr (url/os-net-url-parse-opts "alnr://db.example:7443/rpc" t))
+         (u-alnr-noport (url/os-net-url-parse-opts "alnr://db.example/rpc" t))
+         (u-alnr-tls (url/os-net-url-parse-opts "alnr-tls://db.example:7443/rpc" t))
+         (ok (chk (and (res/ok-p u-wss) (fx= (url/parsedurl-scheme-bit (res/ok-val u-wss)) 2)
+                       (fx= (url/parsedurl-port (res/ok-val u-wss)) 443))
+                  "v2 wss:// parses with bit 2 default port 443 under allow_duplex_tls" ok))
+         (ok (chk (and (res/ok-p u-alnr) (fx= (url/parsedurl-scheme-bit (res/ok-val u-alnr)) 4)
+                       (fx= (url/parsedurl-port (res/ok-val u-alnr)) 7443))
+                  "v2 alnr:// parses with bit 4 explicit port under allow_duplex_tls" ok))
+         (ok (chk (and (res/err-p u-alnr-noport) (s/starts-with (res/err-err u-alnr-noport) "ERR_ARG"))
+                  "v2 alnr:// without explicit port rejected ERR_ARG" ok))
+         (ok (chk (and (res/err-p u-alnr-tls) (s/starts-with (res/err-err u-alnr-tls) "ERR_ARG"))
+                  "v2 alnr-tls:// rejected as non-canonical ERR_ARG" ok))
+         ;; Canonical v3 vs v4 wire tests
+         (ok (chk (and (res/ok-p w-v4-res) (fx= (byte w-v4 8) 4)
+                       (res/ok-p (prof/os-net-policy-decode-and-validate w-v4)))
+                  "v2 canonical version 4 policy encodes, decodes, and validates byte-identically" ok))
+         (ok (chk (fx= (byte w-v3-v6flag 8) 3)
+                  "v2 policy with allow_ipv6=1 and all has_v6=0 emits canonical version 3" ok))
+         (ok (chk-err (err-str (prof/os-net-policy-decode w-noncanon-v4)) "non-canonical version 4"
+                      "v2 non-canonical version 4 with all has_v6=0 rejected" ok))
+         (ok (chk-err (err-str (prof/os-net-policy-decode (set-byte w-t1 8 4))) "version 4 requires allow_ipv6"
+                      "v2 version 4 without allow_ipv6 rejected" ok))
+         (ok (chk-err (verr (prof/make-netpolicy 3 1 14 aosp z32 (list (prof/make-netdomainspec 9 nil t))
+                                                 (list ifc-v4-mtu1279) nil nil nil nil))
+                      "mtu >= 1280" "v2 V1 has_v6=1 with mtu=1279 rejected" ok))
+         (ok (chk-err (verr (prof/make-netpolicy 3 1 14 aosp z32 (list (prof/make-netdomainspec 9 nil t))
+                                                 (list ifc-v4-anycast) nil nil nil nil))
+                      "V1 ipv6 addr" "v2 V1 has_v6=1 subnet-router anycast rejected" ok))
+         ;; DOM-TIMED, PROFILE-T1-TLS, duplex TLS, IPv6 hostmap/resolver
+         (ok (chk (res/ok-p (prof/os-net-policy-validate p-rt-ok))
+                  "v2 DOM-TIMED port 2002 with allow_timed+allow_plaintext_lan accepted" ok))
+         (ok (chk-err (verr p-rt-123) "V11 timed" "v2 DOM-TIMED port 123 rejected until NTS" ok))
+         (ok (chk-err (verr p-rt-noplain) "V9 PLAIN" "v2 DOM-TIMED without allow_plaintext_lan rejected" ok))
+         (ok (chk (res/ok-p (prof/os-net-policy-validate p-t1tls-ok))
+                  "v2 PROFILE-T1-TLS LAN PIN https max_redirects=0 max_conns=1 accepted" ok))
+         (ok (chk-err (verr p-t1tls-redir) "V11 T1-TLS" "v2 PROFILE-T1-TLS max_redirects=1 rejected" ok))
+         (ok (chk-err (verr p-t1tls-big) "V11 T1-TLS" "V2-08: PROFILE-T1-TLS max_req_bytes=4097 rejected" ok))
+         (ok (chk-err (verr p-dup-nat) "V11 allow_duplex_tls" "V2-12: allow_duplex_tls rejected on native" ok))
+         (ok (chk-err (verr p-q3-nat) "V11 allow_duplex_tls" "V2-12: allow_quic_h3 rejected on native" ok))
+         (ok (chk-err (verr p-ntcp-host) "V11 allow_native_tcp" "V2-12: allow_native_tcp rejected on host" ok))
+         (ok (chk-err (verr p-ntcp-wasm) "V11 allow_native_tcp" "V2-12: allow_native_tcp rejected on browser-live" ok))
+         (ok (chk (res/ok-p (prof/os-net-policy-validate p-dup-ok))
+                  "v2 wss/alnr host grant accepted with allow_duplex_tls=1" ok))
+         (ok (chk-err (verr p-dup-noflag) "V7 wss/alnr" "v2 wss/alnr host grant rejected without allow_duplex_tls" ok))
+         (ok (chk-err (verr p-doh-v6) "V11 host DoH resolver IPv6" "v2 host IPv6 DoH resolver rejected" ok))
+         (ok (chk-err (verr p-hm-nat64) "NAT64" "v2 hostmap NAT64 rejected" ok))
+         (ok (chk-err (verr p-hm-map) "IPv4-mapped" "v2 hostmap IPv4-mapped rejected" ok)))
+    (if ok (progn (print "[PASS] v2 Wave 0: NetTimeInterval, wss/alnr/alnr-tls, canonical v3/v4, T1-TLS & timed OK") t) nil)))
+
+(def xa-cli-main () -> i64 (!io !fs !exec !actors !try)
+  (let* ((args (cdr (sys-argv)))
+         (req-lean (not (null (member "--require-lean" args))))
+         (cwd0 (sh/cwd))
+         (root (if (null cwd0) "." cwd0))
+         (ok1 (test-kernel-boundaries))
+         (ok2 (test-classifier-v4))
+         (ok3 (test-classifier-v6))
+         (ok4 (and (test-witnesses-a5-a8) (test-resolve-guards)))
+         (ok5 (and (test-url-and-patterns) (test-url-regressions)))
+         (ok6 (test-golden-vectors))
+         (ok7 (and (test-validator-v1-to-v8) (test-validator-review-v2-v6)))
+         (ok8 (and (test-validator-v9-to-v15) (test-validator-review-v4-v9) (test-validator-review-v11-v15)
+                   (test-cert-ca-bundle)))
+         (ok9 (test-cert-freshness root))
+         (ok10 (test-statement-manifests root))
+         (ok11 (test-prefix-edges))
+         (ok12 (test-error-codes))
+         (ok13 (test-v2-wave0-url-and-profiles))
+         (lean-bin (if req-lean (sh/find-lean) nil))
+         (lg (if req-lean
+               (test-lean-gate root lean-bin)
+               (progn (print "[SKIP] verify-aliennet: Lean gate not requested (run with --require-lean)") t)))
+         (mg (if req-lean
+               (and (not (null lean-bin)) (run-mutation-tests root lean-bin))
+               (progn (print "[SKIP] verify-aliennet: mutation tests not requested (run with --require-lean)") t))))
+    (if (and ok1 ok2 ok3 ok4 ok5 ok6 ok7 ok8 ok9 ok10 ok11 ok12 ok13 lg mg)
+      (progn
+        (print (if req-lean
+                 "[PASS] run_os_net_access_test: kernel boundaries, 70 A.4 vectors, A.5/A.8 witnesses, URL/patterns, V1..V15, golden vectors, cert freshness, Lean gate & mutation tests OK"
+                 "[PASS] run_os_net_access_test: kernel boundaries, 70 A.4 vectors, A.5/A.8 witnesses, URL/patterns, V1..V15, golden vectors & cert freshness OK (PASSED-WITH-SKIPS)"))
+        0)
+      1)))

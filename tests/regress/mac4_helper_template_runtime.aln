@@ -1,0 +1,8 @@
+;; regress: modes=o1,o2,gc64k,eval
+;; a helper that builds a template returns the plain form at run time, qualified only for the macro expansion
+(module mm (export m f1 mk)
+  (def f1 (x) (+ x 10))
+  (def mk (x) `(f1 ,x))
+  (defmacro m (x) (mk x)))
+(import mm :as q)
+(def main () (list (q/m 5) (q/mk 5)))

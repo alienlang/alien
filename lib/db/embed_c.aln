@@ -1,0 +1,261 @@
+;;; lib/db/embed_c.aln -- Zero-copy C-ABI embedded library interface for AlienDB
+;;; Pure stateless exports for mobile and desktop embedding via --lib --out-obj.
+;;; All functions are deterministic, pure, and produce identical checksums across targets.
+;;; Every export validates its sizes before doing any work: a row or user count outside [1, 33554432] or a
+;;; non-positive loop count returns 0 at once, and probe keys are reduced without wrapping the 61-bit fixnum range,
+;;; so they match the C baseline's keys at any loop count.
+
+(module db.embed_c
+  (export
+    alndb-bench-pk-500k alndb-bench-idx-50k alndb-bench-graph-200k
+    alndb-wal-crc32c alndb-validate-transfer alndb-query-sum-ge
+    alndb-bench-agg-ge)
+
+  (import db.types :as dbt)
+  (import db.btree :as bt)
+  (import db.dsl :as dsl)
+
+  ;; ---------------------------------------------------------------------------
+  ;; 1. Schema & Generator Helpers (identical to bench_aliendb.aln / bench_c_baselines.c)
+  ;; ---------------------------------------------------------------------------
+
+  (dsl/deftable Acct
+    (:id 1)
+    (:version 1)
+    (:sync raft)
+    (:pk id i64)
+    (:col code i64)
+    (:col balance i64 (>= balance 0))
+    (:col tier i64 (and (>= tier 0) (<= tier 3)))
+    (:index idx-code code))
+
+  ;; PK point lookups use (get tbl k) directly, the expansion dsl/defquery-pk now emits as a defmacro: a macro
+  ;; defined by a macro inside a (module ...) body is not visible to that module, so q-acct-pk calls failed with
+  ;; "Unbound variable: q-acct-pk" and this library no longer compiled.
+  (dsl/defquery-sum-ge q-acct-sum-ge Acct "balance")
+
+  ;; Deterministic balance generator matching C baseline bit-for-bit.
+  (def- gen-bal ((id i64)) -> i64
+    (fxmod (fx+ (fx* id 7919) 13) 100000))
+
+  ;; Deterministic secondary index code generator matching C baseline bit-for-bit.
+  (def- gen-code ((id i64)) -> i64
+    (fxmod (fx+ (fx* id 31337) 7) 50000))
+
+  ;; Largest row (or AlienGraph entity) count any export accepts, the column builders' bound. A larger request returns 0 at
+  ;; once; unchecked, it grew the heap for about 20 s before failing out of memory (a request near the bound can
+  ;; still exceed the default 4 GiB heap and fail with that error).
+  (def- EMBED-MAX-ROWS () -> i64 33554432)
+
+  ;; True when n is a buildable row or entity count in [1, EMBED-MAX-ROWS].
+  (def- rows-ok-p ((n i64)) -> bool
+    (and (fx> n 0) (fx<= n (EMBED-MAX-ROWS))))
+
+  ;; Probe key (i * mul) mod n computed as (im * cm) mod n from im = i mod n and cm = mul mod n. Both factors stay
+  ;; below n <= 2^25, so the product never wraps the 61-bit fixnum range (i * 2654435761 wraps from
+  ;; i = 434,337,693 on, which sent the PK and AlienGraph probes to other keys than the C baseline's).
+  (def- probe-key ((im i64) (cm i64) (n i64)) -> i64
+    (fxmod (fx* im cm) n))
+
+  ;; Successor of im = i mod n, wrapping to 0 at n without a division.
+  (def- next-mod ((im i64) (n i64)) -> i64
+    (let ((j (fx+ im 1)))
+      (if (fx>= j n) 0 j)))
+
+  ;; ---------------------------------------------------------------------------
+  ;; 2. Table & Index Builders
+  ;; ---------------------------------------------------------------------------
+
+  ;; Bulk populate N typed Acct structs into an affine HAMT.
+  (def- fill-tbl ((tbl (!map i64 Acct)) (i i64) (n i64)) -> (map i64 Acct)
+    (if (fx>= i n)
+      tbl
+      (fill-tbl (put tbl i (make-acct i (gen-code i) (gen-bal i) (fxand i 3)))
+                (fx+ i 1) n)))
+
+  ;; Bulk populate secondary equality hash index.
+  (def- fill-idx ((idx (!map i64 (list i64))) (i i64) (n i64)) -> (map i64 (list i64))
+    (if (fx>= i n)
+      idx
+      (let* ((c (gen-code i))
+             (prev (map-get-or idx c nil)))
+        (fill-idx (put idx c (cons i prev)) (fx+ i 1) n))))
+
+  ;; Build packed i64-vec columnar balance projection.
+  (def- fill-bal-col ((v !i64-vec) (i i64) (n i64)) -> i64-vec
+    (if (fx>= i n)
+      v
+      (fill-bal-col (i64-vec-set v i (gen-bal i)) (fx+ i 1) n)))
+
+  ;; ---------------------------------------------------------------------------
+  ;; 3. PK Lookup Benchmark (W1)
+  ;; ---------------------------------------------------------------------------
+
+  ;; Inner loop: rem more PK HAMT lookups over a pre-built table at keys (i * 2654435761) mod n_rows for
+  ;; consecutive i, carried as im = i mod n_rows with cm = 2654435761 mod n_rows.
+  (def- pk-loop ((tbl (map i64 Acct)) (n-rows i64) (cm i64) (im i64) (rem i64) (acc i64)) -> i64
+    (if (fx<= rem 0)
+      acc
+      (let ((r (get tbl (probe-key im cm n-rows))))
+        (pk-loop tbl n-rows cm (next-mod im n-rows) (fx- rem 1)
+                 (if (null r) acc (fx+ acc (acct-balance r)))))))
+
+  ;; Stateless PK benchmark: build n_rows Acct, run n_lookups, return checksum (0 for invalid sizes).
+  (def alndb-bench-pk-500k ((n-rows i64) (n-lookups i64)) -> i64
+    (if (or (not (rows-ok-p n-rows)) (fx<= n-lookups 0)) 0
+      (let ((tbl (fill-tbl (map) 0 n-rows)))
+        (pk-loop tbl n-rows (fxmod 2654435761 n-rows) 0 n-lookups 0))))
+
+  (export-c "alndb_bench_pk_500k" alndb-bench-pk-500k ((n_rows i64) (n_lookups i64)) -> i64)
+
+  ;; ---------------------------------------------------------------------------
+  ;; 4. Secondary Index Benchmark (W2)
+  ;; ---------------------------------------------------------------------------
+
+  ;; Sum balances for all PKs in a secondary-index bucket.
+  (def- sum-bucket ((tbl (map i64 Acct)) (pks (list i64)) (acc i64)) -> i64
+    (if (null pks)
+      acc
+      (sum-bucket tbl (cdr pks) (fx+ acc (acct-balance (get tbl (car pks)))))))
+
+  ;; Inner loop: rem more secondary index equality lookups of codes (i * 12345) mod n_mod for consecutive i,
+  ;; carried as im = i mod n_mod with cm = 12345 mod n_mod.
+  (def- idx-loop ((tbl (map i64 Acct)) (idx (map i64 (list i64)))
+                  (n-mod i64) (cm i64) (im i64) (rem i64) (acc i64)) -> i64
+    (if (fx<= rem 0)
+      acc
+      (let ((pks (map-get-or idx (probe-key im cm n-mod) nil)))
+        (idx-loop tbl idx n-mod cm (next-mod im n-mod) (fx- rem 1) (sum-bucket tbl pks acc)))))
+
+  ;; Stateless secondary index benchmark: build n_rows, run n_queries, return checksum (0 for invalid sizes).
+  (def alndb-bench-idx-50k ((n-rows i64) (n-queries i64)) -> i64
+    (if (or (not (rows-ok-p n-rows)) (fx<= n-queries 0)) 0
+      (let ((tbl (fill-tbl (map) 0 n-rows))
+            (idx (fill-idx (map) 0 n-rows)))
+        (idx-loop tbl idx n-rows (fxmod 12345 n-rows) 0 n-queries 0))))
+
+  (export-c "alndb_bench_idx_50k" alndb-bench-idx-50k ((n_rows i64) (n_queries i64)) -> i64)
+
+  ;; ---------------------------------------------------------------------------
+  ;; 5. AlienGraph Entity-Link Benchmark (W7)
+  ;; ---------------------------------------------------------------------------
+
+  ;; Build one entity's 20 edges into an IntOrdTree.
+  (def- build-edges ((tr bt/IntOrdTree) (u i64) (d i64) (n-nodes i64)) -> bt/IntOrdTree
+    (if (fx>= d 20)
+      tr
+      (let ((v (fxmod (fx+ (fx+ u 1) (fx* d 37)) n-nodes))
+            (ts (fx+ 1000000 (fx+ (fx* u 31) (fx* d 17)))))
+        (build-edges (bt/iord-insert tr ts v) u (fx+ d 1) n-nodes))))
+
+  ;; Populate n_nodes objects and adjacency lists.
+  (def- load-graph ((objs (!map i64 i64)) (adj (!map i64 bt/IntOrdTree))
+                    (u i64) (n i64))
+      -> (pair (map i64 i64) (map i64 bt/IntOrdTree))
+    (if (fx>= u n)
+      (cons objs adj)
+      (let ((sc (fxmod (fx+ (fx* u 7919) 13) 100000))
+            (tr (build-edges (bt/iord-empty) u 0 n)))
+        (load-graph (put objs u sc) (put adj u tr) (fx+ u 1) n))))
+
+  ;; Sum a list of integer id2s.
+  (def- sum-ids ((xs (list i64)) (acc i64)) -> i64
+    (if (null xs) acc (sum-ids (cdr xs) (fx+ acc (car xs)))))
+
+  ;; G1: rem more obj_get lookups of nodes (i * 2654435761) mod n_nodes for consecutive i, carried as
+  ;; im = i mod n_nodes with cm = 2654435761 mod n_nodes.
+  (def- graph-g1 ((objs (map i64 i64)) (n-nodes i64) (cm i64) (im i64) (rem i64) (acc i64)) -> i64
+    (if (fx<= rem 0)
+      acc
+      (graph-g1 objs n-nodes cm (next-mod im n-nodes) (fx- rem 1)
+                (fx+ acc (get objs (probe-key im cm n-nodes))))))
+
+  ;; G2: rem more edge_range top-10 descending lookups of nodes (i * 7919) mod n_nodes for consecutive i,
+  ;; carried as im = i mod n_nodes with cm = 7919 mod n_nodes.
+  (def- graph-g2 ((adj (map i64 bt/IntOrdTree)) (n-nodes i64) (cm i64) (im i64) (rem i64) (acc i64)) -> i64
+    (if (fx<= rem 0)
+      acc
+      (let ((ids (bt/iord-top-desc (get adj (probe-key im cm n-nodes)) 10)))
+        (graph-g2 adj n-nodes cm (next-mod im n-nodes) (fx- rem 1) (sum-ids ids acc)))))
+
+  ;; G3: rem more O(1) edge_count lookups of the same node sequence as G2.
+  (def- graph-g3 ((adj (map i64 bt/IntOrdTree)) (n-nodes i64) (cm i64) (im i64) (rem i64) (acc i64)) -> i64
+    (if (fx<= rem 0)
+      acc
+      (graph-g3 adj n-nodes cm (next-mod im n-nodes) (fx- rem 1)
+                (fx+ acc (bt/iord-size (get adj (probe-key im cm n-nodes)))))))
+
+  ;; Stateless AlienGraph benchmark: load graph, run G1+G2+G3, return combined checksum (0 for invalid sizes).
+  (def alndb-bench-graph-200k ((n-nodes i64) (n-edges i64)) -> i64
+    (if (or (not (rows-ok-p n-nodes)) (fx<= n-edges 0)) 0
+      (let* ((pr (load-graph (map) (map) 0 n-nodes))
+             (objs (car pr))
+             (adj (cdr pr))
+             (c7919 (fxmod 7919 n-nodes))
+             (c1 (graph-g1 objs n-nodes (fxmod 2654435761 n-nodes) 0 n-edges 0))
+             (c2 (graph-g2 adj n-nodes c7919 0 (fx/ n-edges 4) 0))
+             (c3 (graph-g3 adj n-nodes c7919 0 n-edges 0)))
+        (fx+ c1 (fx+ c2 c3)))))
+
+  (export-c "alndb_bench_graph_200k" alndb-bench-graph-200k ((n_nodes i64) (n_edges i64)) -> i64)
+
+  ;; ---------------------------------------------------------------------------
+  ;; 6. Single-Call C-ABI Utility Helpers
+  ;; ---------------------------------------------------------------------------
+
+  ;; Stream CRC32C over synthetic bytes (fxmod i 256) without allocating a string.
+  (def- crc32c-stream ((tbl i64-vec) (crc i64) (i i64) (n i64)) -> i64
+    (if (fx>= i n)
+      crc
+      (let ((next (fxxor (fxshr crc 8)
+                         (i64-vec-ref tbl (fxand (fxxor crc (fxmod i 256)) 255)))))
+        (crc32c-stream tbl next (fx+ i 1) n))))
+
+  ;; Compute CRC32C of a synthetic byte sequence 0..len-1 (mod 256). O(N) zero-allocation.
+  (def alndb-wal-crc32c ((len i64)) -> i64
+    (if (or (fx<= len 0) (fx> len (dbt/DB-MAX-STR-BYTES))) 0
+      (let ((tbl (dbt/crc32c-make-table)))
+        (fxxor (crc32c-stream tbl 4294967295 0 len) 4294967295))))
+
+  (export-c "alndb_wal_crc32c" alndb-wal-crc32c ((len i64)) -> i64)
+
+  ;; Validate a balance transfer: returns 1 if amount is non-negative, source has sufficient
+  ;; funds, dest balance is non-negative, and no overflow occurs. Pure arithmetic check.
+  (def alndb-validate-transfer ((src-bal i64) (dst-bal i64) (amount i64)) -> i64
+    (if (and (fx>= amount 0)
+             (fx>= src-bal amount)
+             (fx>= dst-bal 0)
+             (fx<= amount (fx- (dbt/DB-I61-MAX) dst-bal)))
+      1 0))
+
+  (export-c "alndb_validate_transfer" alndb-validate-transfer
+    ((src_bal i64) (dst_bal i64) (amount i64)) -> i64)
+
+  ;; Columnar filtered sum: build n_rows balance column, return sum of balances >= threshold (0 for invalid sizes).
+  (def alndb-query-sum-ge ((n-rows i64) (threshold i64)) -> i64
+    (if (not (rows-ok-p n-rows)) 0
+      (let ((col (fill-bal-col (i64-vec-make n-rows 0) 0 n-rows)))
+        (q-acct-sum-ge col threshold))))
+
+  (export-c "alndb_query_sum_ge" alndb-query-sum-ge ((n_rows i64) (threshold i64)) -> i64)
+
+  ;; ---------------------------------------------------------------------------
+  ;; 7. Multi-Iteration Aggregation Benchmark (W3)
+  ;; ---------------------------------------------------------------------------
+
+  ;; Inner loop: run q-acct-sum-ge n_iters times, accumulating the sum.
+  (def- agg-loop ((col i64-vec) (threshold i64) (i i64) (n i64) (acc i64)) -> i64
+    (if (fx>= i n)
+      acc
+      (agg-loop col threshold (fx+ i 1) n (fx+ acc (q-acct-sum-ge col threshold)))))
+
+  ;; Stateless multi-iteration aggregation: build column, run n_iters scans, return total sum (0 for invalid sizes).
+  (def alndb-bench-agg-ge ((n-rows i64) (threshold i64) (n-iters i64)) -> i64
+    (if (or (not (rows-ok-p n-rows)) (fx<= n-iters 0)) 0
+      (let ((col (fill-bal-col (i64-vec-make n-rows 0) 0 n-rows)))
+        (agg-loop col threshold 0 n-iters 0))))
+
+  (export-c "alndb_bench_agg_ge" alndb-bench-agg-ge
+    ((n_rows i64) (threshold i64) (n_iters i64)) -> i64)
+
+) ;; end module

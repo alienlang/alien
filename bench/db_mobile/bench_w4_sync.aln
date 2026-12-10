@@ -1,0 +1,198 @@
+;;; bench/db_mobile/bench_w4_sync.aln -- W4 10,000-row plaintext ADMC sync reconciliation benchmark.
+;;; Runs two divergent lib/db_mobile/sync.aln replicas differing in 10,000 rows (5,000 unique on A,
+;;; 5,000 unique on B, plus 2,000 shared base rows) through the full ADMC fingerprint-tree protocol,
+;;; asserts exact post-sync convergence, and emits strict single-line JSON with rounds, wire bytes,
+;;; codec ms, merge ms, total ms, and peak VmHWM.
+
+(import result :as res)
+(import sh :as sh)
+(import str :as s)
+(import db.types :as dbt)
+(import db_mobile.validate :as val)
+(import db_mobile.codec :as cd)
+(import db_mobile.registers :as rg)
+(import db_mobile.sync_tree :as ft)
+(import db_mobile.sync :as sy)
+(import db_mobile.sync_codec :as syc)
+
+;; Build SyncCell table 1 (id i64 PK, title str<=64, score f64).
+(def- mk-sync-table () -> val/MobileTable
+  (let* ((c0 (dbt/make-coldef "id" 'i64 nil ""))
+         (c1 (dbt/make-coldef "title" 'str nil ""))
+         (c2 (dbt/make-coldef "score" 'f64 nil ""))
+         (sc (dbt/make-tableschema 1 "items" 1 "id" (list c0 c1 c2) nil 'cell))
+         (cids (vec-set (vec-set (vec-set (vec-make 3 0) 0 1) 1 2) 2 3))
+         (lims (vec-set (vec-set (vec-set (vec-make 3 (val/col-limit-none)) 0 (val/col-limit-none))
+                                 1 (val/col-limit-bytes 64))
+                        2 (val/col-limit-none))))
+    (val/make-mobiletable sc cids lims (val/SyncCell) nil 0)))
+
+;; Build one deterministic 3-column DbRow for table 1.
+(def- mk-row ((pk i64) (tag str)) -> dbt/DbRow
+  (let* ((title (cat tag "-" (cd/u60-to-dec pk) "-sync-payload"))
+         (sc (f64 (fxmod (fx* pk 37) 10000)))
+         (v0 (vec-make 3 (dbt/DbNull)))
+         (v1 (vec-set v0 0 (dbt/DbInt pk)))
+         (v2 (vec-set v1 1 (dbt/DbText title)))
+         (v3 (vec-set v2 2 (dbt/DbReal sc))))
+    (dbt/make-dbrow pk v3)))
+
+;; Create a confirmed SyncReplica bound to group gid.
+(def- mk-replica ((rid i64) (gid i64) (tbls (list val/MobileTable))) -> sy/SyncReplica
+  (match (sy/sync-replica-new rid tbls nil nil (rg/HLC-DEFAULT-MAX-SKEW-MS))
+    ((res/Err e) (error (cat "sync-replica-new failed: " (sy/sync-err-msg e))))
+    ((res/Ok r0)
+     (match (sy/sync-create-group r0 gid)
+       ((res/Err e) (error (cat "sync-create-group failed: " (sy/sync-err-msg e))))
+       ((res/Ok r1)
+        (match (sy/sync-confirm-group r1)
+          ((res/Err e) (error (cat "sync-confirm-group failed: " (sy/sync-err-msg e))))
+          ((res/Ok r2) r2)))))))
+
+;; Insert rows [lo..hi] into rep via sync-local-upsert-cell (tail-recursive).
+(def- seed-range ((rep sy/SyncReplica) (lo i64) (hi i64) (tag str) (pt i64)) -> sy/SyncReplica
+  (if (fx> lo hi)
+    rep
+    (match (sy/sync-local-upsert-cell rep 1 (mk-row lo tag) pt)
+      ((res/Err e) (error (cat "seed upsert failed: " (sy/sync-err-msg e))))
+      ((res/Ok rep1) (seed-range rep1 (fx+ lo 1) hi tag pt)))))
+
+;; Read VmHWM in KiB from /proc/self/status (0 if unavailable).
+(def- find-vmhwm-line ((ls (list str))) -> i64
+  (cond
+    ((null ls) 0)
+    ((s/starts-with (car ls) "VmHWM:")
+     (let* ((rest (s/trim (sub (car ls) 6 (len (car ls)))))
+            (sp (s/index-of rest " "))
+            (num (if (fx>= sp 0) (sub rest 0 sp) rest))
+            (v (s/parse-int-strict num)))
+       (if (fx< v 0) 0 v)))
+    (t (find-vmhwm-line (cdr ls)))))
+
+;; Read peak VmHWM from /proc/self/status.
+(def- read-vmhwm-kb () -> i64 (!fs-ro !try)
+  (find-vmhwm-line (s/split-lines (sh/read-file-or "/proc/self/status" ""))))
+
+;; Accumulator for ADMC reconciliation timing and wire metrics.
+(struct SyncMetrics
+  (rounds i64)
+  (wire-bytes i64)
+  (codec-ns i64)
+  (merge-ns i64)
+  (rep-a sy/SyncReplica)
+  (rep-b sy/SyncReplica)
+  (done bool))
+
+;; Execute one ADMC wire round-trip (encode req -> decode req -> respond -> encode resp -> decode resp -> apply).
+(def- run-wire-round ((ra sy/SyncReplica) (rb sy/SyncReplica) (pass sy/SyncPass) (req sy/SyncReq)
+                      (pt i64) (rounds i64) (wbytes i64) (cns i64) (mns i64)) -> SyncMetrics !io
+  (let* ((t0 (sys-time-ns))
+         (enc-req (match (syc/admc-encode-req req)
+                    ((res/Err e) (error (cat "admc-encode-req: " (syc/admc-err-msg e))))
+                    ((res/Ok b) b)))
+         (dec-req (match (syc/admc-decode-req enc-req)
+                    ((res/Err e) (error (cat "admc-decode-req: " (syc/admc-err-msg e))))
+                    ((res/Ok r) r)))
+         (t1 (sys-time-ns))
+         (rr (sy/sync-respond rb dec-req pt 256))
+         (rb1 (sy/respondresult-replica rr))
+         (rsp (sy/respondresult-resp rr))
+         (t2 (sys-time-ns)))
+    (if (null rsp)
+      (error "sync-respond returned nil")
+      (let* ((enc-rsp (match (syc/admc-encode-resp rsp)
+                        ((res/Err e) (error (cat "admc-encode-resp: " (syc/admc-err-msg e))))
+                        ((res/Ok b) b)))
+             (dec-rsp (match (syc/admc-decode-resp enc-rsp)
+                        ((res/Err e) (error (cat "admc-decode-resp: " (syc/admc-err-msg e))))
+                        ((res/Ok r) r)))
+             (t3 (sys-time-ns))
+             (st2 (sy/sync-pass-on-resp ra pass (sy/syncpass-peer-id pass) dec-rsp pt))
+             (t4 (sys-time-ns))
+             (nr (fx+ rounds 1))
+             (nw (fx+ wbytes (fx+ (len enc-req) (len enc-rsp))))
+             (nc (fx+ cns (fx+ (fx- t1 t0) (fx- t3 t2))))
+             (nm (fx+ mns (fx+ (fx- t2 t1) (fx- t4 t3)))))
+        (drive-admc-loop ra rb1 st2 pt nr nw nc nm)))))
+
+;; Drive a full ADMC sync pass until PassDone, resuming automatically if PassPaused (tail-recursive).
+(def- drive-admc-loop ((ra sy/SyncReplica) (rb sy/SyncReplica) (st sy/PassStep) (pt i64)
+                       (rounds i64) (wbytes i64) (cns i64) (mns i64)) -> SyncMetrics !io
+  (match st
+    ((sy/PassSendReq pass req ra1 _)
+     (run-wire-round ra1 rb pass req pt rounds wbytes cns mns))
+    ((sy/PassDone _ ra1 _)
+     (make-syncmetrics rounds wbytes cns mns ra1 rb t))
+    ((sy/PassPaused pass ra1 _)
+     (match (sy/sync-pass-resume ra1 pass 4096)
+       ((res/Err e) (error (cat "sync-pass-resume: " (sy/sync-err-msg e))))
+       ((res/Ok st2) (drive-admc-loop ra1 rb st2 pt rounds wbytes cns mns))))
+    ((sy/PassFailed _pass err _ra1)
+     (error (cat "sync pass failed: " (sy/sync-err-msg err))))))
+
+;; Verify both replicas hold identical root summaries and matching sampled rows across [1..total].
+(def- check-rows-equal ((ra sy/SyncReplica) (rb sy/SyncReplica) (pk i64) (hi i64) (step i64)) -> bool
+  (if (fx> pk hi)
+    t
+    (let ((a (sy/sync-replica-read-row ra 1 pk))
+          (b (sy/sync-replica-read-row rb 1 pk)))
+      (match (cons a b)
+        ((cons (res/Ok r1) (res/Ok r2))
+         (if (and (not (null r1)) (not (null r2)) (equal r1 r2))
+           (check-rows-equal ra rb (fx+ pk step) hi step)
+           nil))
+        (_ nil)))))
+
+;; Assert exact post-sync convergence across root fingerprint summary and EVERY single row [1..want-n].
+(def- assert-converged ((ra sy/SyncReplica) (rb sy/SyncReplica) (want-n i64)) -> bool
+  (match (sy/sync-replica-root-summary ra 1)
+    ((res/Err _) nil)
+    ((res/Ok sa)
+     (match (sy/sync-replica-root-summary rb 1)
+       ((res/Err _) nil)
+       ((res/Ok sb)
+        (and (fx= (ft/fpsummary-count sa) want-n)
+             (ft/fpsummary-eq sa sb)
+             (check-rows-equal ra rb 1 want-n 1)))))))
+
+;; Entrypoint: seed 2,000 shared + 10,000 divergent rows, reconcile via ADMC, verify, print JSON.
+(def main () -> i64 (!io !fs-ro !try)
+  (let* ((tbls (list (mk-sync-table)))
+         (ra0 (mk-replica 1 42 tbls))
+         (rb0 (mk-replica 2 42 tbls))
+         ;; Seed 2,000 shared base rows on A and sync to B so both share an identical base subtree.
+         (ra-base (seed-range ra0 1 2000 "base" 10000))
+         (init-st (match (sy/sync-pass-start ra-base "peer-b" 1 4096)
+                    ((res/Err e) (error (cat "base sync start: " (sy/sync-err-msg e))))
+                    ((res/Ok s0) s0)))
+         (base-m (drive-admc-loop ra-base rb0 init-st 10000 0 0 0 0))
+         ;; Now diverge by 10,000 rows: 5,000 unique on A (2001..7000) and 5,000 unique on B (7001..12000).
+         (ra-div (seed-range (syncmetrics-rep-a base-m) 2001 7000 "only-a" 20000))
+         (rb-div (seed-range (syncmetrics-rep-b base-m) 7001 12000 "only-b" 20000))
+         ;; Measure the full 10,000-row bidirectional ADMC reconciliation pass!
+         (t0 (sys-time-ns))
+         (st0 (match (sy/sync-pass-start ra-div "peer-b" 2 4096)
+                ((res/Err e) (error (cat "w4 sync start: " (sy/sync-err-msg e))))
+                ((res/Ok s0) s0)))
+         (m (drive-admc-loop ra-div rb-div st0 25000 0 0 0 0))
+         (t1 (sys-time-ns))
+         (conv (assert-converged (syncmetrics-rep-a m) (syncmetrics-rep-b m) 12000)))
+    (if (not conv)
+      (error "W4 sync convergence assertion FAILED")
+      (let* ((total-ms (f64/ (f64 (fx- t1 t0)) 1000000.0))
+             (codec-ms (f64/ (f64 (syncmetrics-codec-ns m)) 1000000.0))
+             (merge-ms (f64/ (f64 (syncmetrics-merge-ns m)) 1000000.0))
+             (vmhwm (read-vmhwm-kb))
+             (rows-s (f64/ 10000.0 (f64/ total-ms 1000.0))))
+        (print (cat "{\"workload\":\"w4_sync_10k_plaintext\",\"shared_rows\":2000,\"diff_rows\":10000,"
+                    "\"total_rows\":12000,\"converged\":true,\"rounds\":" (str (syncmetrics-rounds m))
+                    ",\"wire_bytes\":" (str (syncmetrics-wire-bytes m))
+                    ",\"bytes_per_diff_row\":" (s/fmt-f64-2 (f64/ (f64 (syncmetrics-wire-bytes m)) 10000.0))
+                    ",\"codec_ms\":" (s/fmt-f64-2 codec-ms)
+                    ",\"merge_ms\":" (s/fmt-f64-2 merge-ms)
+                    ",\"total_ms\":" (s/fmt-f64-2 total-ms)
+                    ",\"diff_rows_s\":" (s/fmt-f64-1 rows-s)
+                    ",\"vmhwm_kb\":" (str vmhwm) "}"))
+        0))))
+
+(main)

@@ -1,0 +1,8 @@
+;; regress: modes=o1,o2,gc64k,a64
+;; Wave-T12 regression: a QUOTED list of symbol pairs widens the same way the `(list (cons ...) ...)` builder
+;; does, so `'((x . fix) (y . total-int))` is one `(list (pair sym sym))` rather than a heterogeneous list.
+(type Reqs (list (pair sym sym)))
+(def count-reqs ((r Reqs)) -> i64 (len r))
+(def main () -> i64
+  (let ((q '((x . fix) (y . total-int))))
+    (count-reqs q)))

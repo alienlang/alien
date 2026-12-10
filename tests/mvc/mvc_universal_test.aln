@@ -1,0 +1,295 @@
+;;; tests/mvc/mvc_universal_test.aln -- Unit & adversarial security test suite for Universal AlienMVC:
+;;;   1. mvc.universal: capability monotonicity, explicit touch cap translation (read-only separation),
+;;;      URL/path/single-decode/%61pi/2^52-1 bounds, BearerScopeTable overlap rejection, defui-view :when splicing
+;;;   2. mvc.sync & mvc.sync_broker: mvc-delta-v1 SSE codec, duplicate JSON key & depth>16 & \u0000
+;;;      rejection, 3-state generation-qualified SyncCursor, SyncOutbox expected-ver + budgets + client-session-gen
+;;;      callback fencing + 401/revoked vs 403-forbidden separation, SyncBroker Cases A-D, Bearer jwt:jti grant,
+;;;      expiry disconnect, generation-first watermark sweep (db-gen < broker-gen fail-closed)
+;;;   3. mvc.display: depth>126 refusal, SHA-256 fingerprint change on same-length text edit, PNG output,
+;;;      CompactDisplayFrame untrusted decoder bounds (viewport, geometry, >48 cmds, non-HIT-ACTION)
+;;;   4. mvc.desktop: DurableTier2Sync DiskDb create/checkpoint/close/reopen, partial-dir fail-closed,
+;;;      handler-only hit-binding refresh on SHA-256 pixel-cache hit, reserved table 65500 sync persistence.
+
+(import result :as res)
+(import db.storage :as stg)
+(import browser.limits :as blim)
+(import touch.proto_ids :as p)
+(import touch.ui :as ui)
+(import mvc.core :as core)
+(import mvc.app :as mapp)
+(import mvc.universal :as u)
+(import mvc.sync :as sy)
+(import mvc.sync_broker :as sb)
+(import mvc.display :as disp)
+(import mvc.desktop :as desk)
+
+(def- chk ((name str) (ok bool)) -> bool !io
+  (if ok t (progn (print-err (cat "[FAIL] mvc_universal_test: " name)) nil)))
+
+(def- (err? a b) ((r (res/Result a b))) -> bool
+  (match r ((res/Err _) t) ((res/Ok _) nil)))
+
+(def- (ok? a b) ((r (res/Result a b))) -> bool
+  (match r ((res/Ok _) t) ((res/Err _) nil)))
+
+;; ---------------------------------------------------------------------------
+;; 1. Universal Capabilities, Effects, Routing & defui-view
+;; ---------------------------------------------------------------------------
+
+(u/defui-view test-when-view ((show bool) (label str) (hid i64))
+  (:vstack :key 1 :pad 8 :gap 4 :bg -14802906
+    (:text :key 2 :fg -1 :size 14 label)
+    (:when show
+      (:button :key 3 :h 28 :bg -11776948 :fg -1 :on-tap hid "Act"))))
+
+(def- test-universal () -> bool !io
+  (let* ((full (u/cap-set-of (u/CAP-ALL-MASK)))
+         (ro (u/cap-attenuate full (u/CAP-DB-READ)))
+         (rw (u/cap-attenuate full (fxor (u/CAP-DB-WRITE) (u/CAP-HAPTIC))))
+         (sub (u/cap-attenuate ro (u/CAP-ALL-MASK)))
+         ;; Explicit touch mask: read-only NEVER grants AM-CAP-STORAGE!
+         (m-ro (u/mvc-caps->touch-mask ro 63))
+         (m-rw (u/mvc-caps->touch-mask rw 63))
+         (m-fenced (u/mvc-caps->touch-mask rw (p/AM-CAP-HAPTIC)))
+         ;; Gate effects fail-closed.
+         (effs (list (u/EffHaptic 1) (u/EffOpenUrl "https://example.com/@zorp")
+                     (u/EffOpenUrl "https://user@example.com/") (u/EffOpenUrl "https://127.0.0.1/")
+                     (u/EffClipboard "hello")))
+         (gated (u/mvc-gate-effects (u/cap-set-of (fxor (u/CAP-HAPTIC) (u/CAP-OPEN-URL))) effs))
+         ;; Overlapping bearer/session route table MUST fail closed.
+         (bad-rts (list (u/make-universalroute "api_x" "GET" (list (u/LitSeg "api") (u/LitSeg "x"))
+                          "Api-x" 'bearer 'json 0 0 "x" (u/TARGET-WEB))
+                        (u/make-universalroute "sess_y" "GET" (list (u/LitSeg "api") (u/LitSeg "y"))
+                          "Sess-y" 'session 'html 0 0 "y" (u/TARGET-WEB))))
+         (good-rts (list (u/make-universalroute "show" "GET" (list (u/LitSeg "photos") (u/ParamI64 "id"))
+                           "P-show" 'session 'html 1 1 "Photo" (u/TARGET-ALL))))
+         ;; Layout-neutral :when splicing (false branch omits child completely -> 1 child, true -> 2 children).
+         (v-off (test-when-view nil "Title" 10))
+         (v-on (test-when-view t "Title" 10)))
+    (and
+      (chk "cap-attenuate monotonic" (fx= (u/appcapset-mask sub) (u/CAP-DB-READ)))
+      (chk "read-only maps to 0 AM_CAP" (fx= m-ro 0))
+      (chk "write+haptic maps to STORAGE|HAPTIC" (fx= m-rw (fxor (p/AM-CAP-STORAGE) (p/AM-CAP-HAPTIC))))
+      (chk "host_policy_mask intersects translated mask" (fx= m-fenced (p/AM-CAP-HAPTIC)))
+      (chk "https url accepts @ in path & query" (and (u/universal-https-url-ok-p "https://example.com/@zorp")
+                                                      (u/universal-https-url-ok-p "https://example.com?q=a/b")))
+      (chk "https url rejects userinfo, IP, http" (and (not (u/universal-https-url-ok-p "https://user@example.com/"))
+                                                       (not (u/universal-https-url-ok-p "https://127.0.0.1/"))
+                                                       (not (u/universal-https-url-ok-p "http://example.com/"))))
+      (chk "effect gate allows 2, denies 3" (and (fx= (len (car gated)) 2) (fx= (len (cdr gated)) 3)))
+      (chk "2^52-1 accepted, 2^52 rejected" (and (not (null (u/universal-parse-id "4503599627370495")))
+                                                 (null (u/universal-parse-id "4503599627370496"))
+                                                 (null (u/universal-parse-id "-1"))
+                                                 (null (u/universal-parse-id "+1"))
+                                                 (null (u/universal-parse-id "01"))))
+      (chk "web preflight blocks % in prefix, %2e dots & %2f/%5c/%00"
+        (and (err? (u/universal-web-preflight-path "/%61pi/v1/photos"))
+             (err? (u/universal-web-preflight-path "/photos/%2e%2e"))
+             (err? (u/universal-web-preflight-path "/a/%2E"))
+             (err? (u/universal-web-preflight-path "/photos/%2f.."))
+             (err? (u/universal-web-preflight-path "/photos/%5c"))
+             (err? (u/universal-web-preflight-path "/photos/%00"))
+             (err? (u/universal-web-preflight-path "/photos/1?x=1"))
+             (ok? (u/universal-web-preflight-path "/api/v1/photos"))))
+      (chk "bearer/session prefix overlap fails closed" (err? (u/universal-routes->bearer-scopes bad-rts)))
+      (chk "alienos app:// authority bound to expected-app"
+        (and (ok? (u/universal-route-match good-rts (u/TargetAlienOs) "alienpic" "GET" "app://alienpic/photos/42"))
+             (err? (u/universal-route-match good-rts (u/TargetAlienOs) "alienpic" "GET" "app://evil/photos/42"))))
+      (chk "touch route blocks raw % and dot"
+        (and (err? (u/universal-route-match good-rts (u/TargetTouch) "alienpic" "GET" "/photos/1%20"))
+             (err? (u/universal-route-match good-rts (u/TargetTouch) "alienpic" "GET" "/photos/.."))))
+      (chk "round-trip build-path rejects > 2^52-1"
+        (and (ok? (u/universal-build-path-for (u/TargetTouch) "alienpic" (car good-rts) (put (map) "id" "4503599627370495")))
+             (err? (u/universal-build-path-for (u/TargetTouch) "alienpic" (car good-rts) (put (map) "id" "4503599627370496")))))
+      (chk "layout-neutral :when omits false child completely"
+        (and (fx= (len (ui/vnode-children v-off)) 1) (fx= (len (ui/vnode-children v-on)) 2)))
+      (chk "paired :w and :h do not clobber each other"
+        (let ((st (ui/vnode-style (u/ui-node (:box :key 9 :w 100 :h 50)))))
+          (and (fx= (ui/style-w-q4 st) 1600) (fx= (ui/style-h-q4 st) 800))))
+      (chk "POST on Touch target does not match GET route"
+        (match (u/universal-route-match good-rts (u/TargetTouch) "alienpic" "POST" "/photos/1")
+          ((res/Ok m) (null m))
+          (_ nil))))))
+
+;; ---------------------------------------------------------------------------
+;; 2. Sync Protocol, 3-State SyncCursor, SyncOutbox & ACR SyncBroker
+;; ---------------------------------------------------------------------------
+
+(def- make-deep-json ((d i64) (acc str)) -> str
+  (if (fx<= d 0) acc (make-deep-json (fx- d 1) (cat "{\"a\":" acc "}"))))
+
+(def- test-sync-core () -> bool !io
+  (let* ((d1 (match (sy/sync-delta-make "feed" 1 1 "like" 'set-state 1 7 "{\"active\":true}")
+               ((res/Ok d) d) ((res/Err _) (error "bad d1"))))
+         (d2 (match (sy/sync-delta-make "feed" 2 1 "like" 'set-state 1 7 "{\"active\":false}")
+               ((res/Ok d) d) ((res/Err _) (error "bad d2"))))
+         (d4 (match (sy/sync-delta-make "feed" 4 1 "like" 'set-state 1 7 "{\"active\":true}")
+               ((res/Ok d) d) ((res/Err _) (error "bad d4"))))
+         (dg2 (match (sy/sync-delta-make "feed" 5 2 "like" 'set-state 1 7 "{\"active\":true}")
+                ((res/Ok d) d) ((res/Err _) (error "bad dg2"))))
+         (sse1 (match (sy/sync-delta->sse d1) ((res/Ok s) s) ((res/Err _) "")))
+         (ev1 (sy/sync-parse-sse-frame sse1))
+         ;; Malformed wire frames: id mismatch, duplicate JSON key, depth > 16, escaped \u0000.
+         (bad-id (sy/sync-parse-sse-frame "event: mvc-delta-v1\nid: 1-9\ndata: {\"channel\":\"feed\",\"gen\":1,\"seq\":1,\"model\":\"like\",\"op\":\"set-state\",\"pk\":1,\"actor\":1,\"payload\":{}}\n\n"))
+         (bad-dup (sy/sync-parse-sse-frame "event: mvc-delta-v1\nid: 1-1\ndata: {\"channel\":\"feed\",\"gen\":1,\"seq\":1,\"model\":\"like\",\"op\":\"set-state\",\"pk\":1,\"actor\":1,\"payload\":{\"a\":1,\"a\":2}}\n\n"))
+         (bad-nul (sy/sync-delta-make "feed" 1 1 "like" 'set-state 1 1 "{\"x\":\"a\\u0000b\"}"))
+         (bad-depth (sy/sync-delta-make "feed" 1 1 "like" 'set-state 1 1 (make-deep-json 18 "{}")))
+         ;; 3-state cursor transitions.
+         (c0 (sy/sync-cursor-unhydrated "feed"))
+         (a0 (sy/sync-cursor-advance c0 ev1))
+         (c1 (match (sy/sync-cursor-apply-snapshot c0 "feed" 1 0) ((res/Ok c) c) ((res/Err _) c0)))
+         (a1 (sy/sync-cursor-advance c1 (sy/SyncWireDelta d1)))
+         (a1-dup (sy/sync-cursor-advance (car a1) (sy/SyncWireDelta d1)))
+         (a-inv (sy/sync-cursor-advance (car a1) (sy/SyncWireInvalid "corrupt tail")))
+         ;; Corrupt tail recovers at cur.last-seq (1), NOT 2!
+         (c-rec (sy/sync-cursor-apply-snapshot (car a-inv) "feed" 1 1))
+         ;; Gap -> SyncNeedsResync(1, 4), stale snapshot seq=2 rejected, seq=4 accepted.
+         (a-gap (sy/sync-cursor-advance (car a1) (sy/SyncWireDelta d4)))
+         (gap-stale (sy/sync-cursor-apply-snapshot (car a-gap) "feed" 1 2))
+         (gap-ok (sy/sync-cursor-apply-snapshot (car a-gap) "feed" 1 4))
+         ;; New generation -> SyncNeedsResync(2, 5): old gen=1 AND lagging gen=2 seq=3 rejected; gen=2 seq=5 accepted.
+         (a-gen (sy/sync-cursor-advance (car a1) (sy/SyncWireDelta dg2)))
+         (gen-old (sy/sync-cursor-apply-snapshot (car a-gen) "feed" 1 10))
+         (gen-lag (sy/sync-cursor-apply-snapshot (car a-gen) "feed" 2 3))
+         (gen-ok (sy/sync-cursor-apply-snapshot (car a-gen) "feed" 2 5))
+         ;; Revoked -> terminal SyncRevoked (apply-snapshot unconditionally rejected; monotonic reauth only).
+         (a-rev (sy/sync-cursor-advance (car a1) (sy/SyncWireRevoked "revoked")))
+         (rev-snap (sy/sync-cursor-apply-snapshot (car a-rev) "feed" 1 10))
+         (rev-back (sy/sync-cursor-reauthorize (car a-rev) "feed" 1 0))
+         (rev-ok (sy/sync-cursor-reauthorize (car a-rev) "feed" 1 2))
+         ;; Outbox expected-ver, 8 KiB AlienOS cap, 403-forbidden quarantine vs atomic revoke.
+         (ob0 (sy/sync-outbox-new-os 7 1))
+         (m1 (sy/make-pendingmutation 7 1 "idem-0001" "h1" "like" 'set-state 1 3 "{\"a\":1}" 100))
+         (m2 (sy/make-pendingmutation 7 1 "idem-0002" "h2" "like" 'set-state 2 5 "{\"a\":2}" 101))
+         (ob1 (match (sy/sync-outbox-enqueue ob0 m1) ((res/Ok o) o) ((res/Err _) ob0)))
+         (ob2 (match (sy/sync-outbox-enqueue ob1 m2) ((res/Ok o) o) ((res/Err _) ob1)))
+         ;; Per-entry 403 forbidden quarantines ONLY m1, leaving m2 in pending!
+         (ob-q (sy/sync-outbox-quarantine ob2 1 "idem-0001" 403 "forbidden"))
+         ;; Atomic revoke bumps session-gen, purges outbox, transitions cursor to SyncRevoked!
+         (rev-pair (sy/sync-client-revoke-atomic ob-q (car a1) 1 0)))
+    (and
+      (chk "watermark key disjoint from HTML channel" (equal (sy/sync-watermark-key "feed") "v1/sync/feed"))
+      (chk "SSE round-trip parses SyncWireDelta" (match ev1 ((sy/SyncWireDelta _) t) (_ nil)))
+      (chk "SSE id mismatch rejected" (match bad-id ((sy/SyncWireInvalid _) t) (_ nil)))
+      (chk "duplicate JSON key rejected" (match bad-dup ((sy/SyncWireInvalid _) t) (_ nil)))
+      (chk "escaped \\u0000 rejected" (err? bad-nul))
+      (chk "JSON depth > 16 rejected" (err? bad-depth))
+      (chk "unhydrated drops deltas until snapshot" (not (cdr a0)))
+      (chk "contiguous seq=1 applies, duplicate drops" (and (cdr a1) (not (cdr a1-dup))))
+      (chk "corrupt tail recovers at last-seq (no stall)" (ok? c-rec))
+      (chk "gap blocks stale snapshot, accepts >= floor" (and (err? gap-stale) (ok? gap-ok)))
+      (chk "new-gen blocks old-gen and lagging new-gen" (and (err? gen-old) (err? gen-lag) (ok? gen-ok)))
+      (chk "SyncRevoked blocks apply-snapshot & rollback reauth" (and (err? rev-snap) (err? rev-back) (ok? rev-ok)))
+      (chk "PendingMutation keeps expected-ver" (fx= (sy/pendingmutation-expected-ver m1) 3))
+      (chk "403 forbidden quarantines 1 entry without wiping others"
+        (and (fx= (len (sy/syncoutbox-pending ob-q)) 1) (fx= (len (sy/syncoutbox-rejected ob-q)) 1)))
+      (chk "atomic revoke bumps gen, purges outbox, fences old callback"
+        (and (fx= (len (sy/syncoutbox-pending (car rev-pair))) 0)
+             (not (sy/sync-callback-valid-p (car rev-pair) 1))
+             (match (sy/synccursor-state (cdr rev-pair)) ((sy/SyncRevoked) t) (_ nil)))))))
+
+(def- test-sync-broker () -> bool (!actors !io !try)
+  (let* ((b (sb/sync-broker-start 32))
+         (d1 (match (sy/sync-delta-make "feed" 1 2 "like" 'set-state 1 7 "{\"a\":1}")
+               ((res/Ok d) d) ((res/Err _) (error "d1"))))
+         (d2 (match (sy/sync-delta-make "feed" 2 2 "like" 'set-state 2 7 "{\"a\":2}")
+               ((res/Ok d) d) ((res/Err _) (error "d2"))))
+         (_ (sb/sync-publish b d1 1000))
+         (_ (sb/sync-publish b d2 1001))
+         ;; Generation mismatch attach: client at (gen=1, seq=100) attaching to (gen=2, seq=2) -> MUST resync!
+         (g-old (match (sb/sync-grant-make "grant-oldgen-00001" 5 1 "jwt:jti-old" "feed" 1 100 2000 1500)
+                  ((res/Ok g) g) ((res/Err _) (error "g-old"))))
+         (_ (sb/sync-grant-mint b g-old 1005))
+         (a-old (sb/sync-attach b (sb/make-syncattachreq "grant-oldgen-00001" 5 1 "jwt:jti-old" "feed" 1010) (self)))
+         (ev-old (recv))
+         ;; Generation regression sweep (db-gen=1 < broker-gen=2) MUST fail closed!
+         (sw-bad (sb/sync-broker-sweep-watermark b "feed" 1 999))
+         ;; Same-gen watermark jump clears stale ring & notifies subscribers.
+         (sw-ok (sb/sync-broker-sweep-watermark b "feed" 2 10))
+         (info (sb/sync-broker-info b "feed"))
+         ;; Synchronous revocation fences new grants & disconnects active subs.
+         (_ (sb/sync-broker-revoke b 5 2 "jwt:jti-old" 3000))
+         (g-after (match (sb/sync-grant-make "grant-revoked-0001" 5 1 "jwt:jti-old" "feed" 2 10 2000 1500)
+                    ((res/Ok g) g) ((res/Err _) (error "g-after"))))
+         (mint-after (sb/sync-grant-mint b g-after 1020))
+         (_ (sb/sync-broker-stop b)))
+    (and
+      (chk "gen mismatch attach emits SyncSubResync(2, 2)"
+        (and (ok? a-old)
+             (match ev-old ((sb/SyncSubResync ch mg ms) (and (equal ch "feed") (fx= mg 2) (fx= ms 2))) (_ nil))))
+      (chk "sweep rejects db-gen < broker-gen fail-closed" (err? sw-bad))
+      (chk "same-gen sweep clears stale ring & advances seq"
+        (and (ok? sw-ok) (fx= (sb/syncbrokerinfo-seq info) 10)
+             (fx> (sb/syncbrokerinfo-ring-oldest info) (sb/syncbrokerinfo-ring-newest info))))
+      (chk "revoked principal-key blocked from minting grant" (not mint-after))
+      (chk "uid=0 grant rejected fail-closed"
+        (err? (sb/sync-grant-make "grant-uid0-01234567" 0 1 "jwt:jti-0" "feed" 1 0 2000 1500)))
+      (chk "outbox rejects same idem-key with different body-hash"
+        (let* ((o0 (sy/sync-outbox-new-os 7 1))
+               (ma (sy/make-pendingmutation 7 1 "idem-dup1" "hash-A" "like" 'set-state 1 1 "{\"a\":1}" 100))
+               (mb (sy/make-pendingmutation 7 1 "idem-dup1" "hash-B" "like" 'set-state 1 1 "{\"a\":2}" 101))
+               (o1 (match (sy/sync-outbox-enqueue o0 ma) ((res/Ok o) o) (_ o0))))
+          (err? (sy/sync-outbox-enqueue o1 mb)))))))
+
+;; ---------------------------------------------------------------------------
+;; 3. DisplayList Presenter & Native Desktop DiskDb Persistence
+;; ---------------------------------------------------------------------------
+
+(def- build-deep-vnode ((d i64)) -> ui/VNode
+  (if (fx<= d 0)
+    (u/ui-node (:text :key 1 "leaf"))
+    (ui/v-box d (ui/default-style) (list (build-deep-vnode (fx- d 1))))))
+
+(def- test-display-and-desktop () -> bool (!fs !fs-ro !io !try)
+  (let* ((ctx (disp/mvc-display-ui-layout-ctx nil nil (res/None)))
+         (lim (blim/browser-default-limits))
+         (v1 (test-when-view t "Like 10" 101))
+         (v2 (test-when-view t "Like 11" 101))
+         (v3 (test-when-view t "Like 11" 202))
+         (d1 (disp/mvc-display-build v1 240 120 255 1 "desk" 1 ctx "none" lim))
+         (d2 (disp/mvc-display-build v2 240 120 255 2 "desk" 1 ctx "none" lim))
+         (too-deep (disp/mvc-display-build (build-deep-vnode 128) 240 120 255 1 "desk" 1 ctx "none" lim))
+         ;; Untrusted compact decoder rejections: oversized viewport, negative w, unknown/non-HIT-ACTION cmd.
+         (bad-vp (disp/mvc-display-decode-frame "{\"v\":1,\"seq\":1,\"w\":9999,\"h\":100,\"bg\":255,\"mh\":0,\"c\":[]}" "app" 1 lim 640 640))
+         (bad-neg (disp/mvc-display-decode-frame "{\"v\":1,\"seq\":1,\"w\":64,\"h\":64,\"bg\":255,\"mh\":0,\"c\":[[\"r\",0,0,-10,10,255]]}" "app" 1 lim 640 640))
+         (bad-hit (disp/mvc-display-decode-frame "{\"v\":1,\"seq\":1,\"w\":64,\"h\":64,\"bg\":255,\"mh\":0,\"c\":[[\"h\",0,0,10,10,1,99]]}" "app" 1 lim 640 640))
+         ;; Desktop DiskDb: partial manifest-less dir fails closed!
+         (env-dir (mapp/mvc-app-secret-env "ALIEN_MVC_TEST_DIR"))
+         (base-dir (if (equal env-dir "") "/tmp" env-dir))
+         (partial-dir (cat base-dir "/partial-dir-check"))
+         (_ (sys-mkdir partial-dir))
+         (_ (write-file (cat partial-dir "/wal.1") "junk"))
+         (partial-res (desk/desktop-open-or-create partial-dir (stg/DurableTier2Sync) "u-p" 240 120))
+         ;; Desktop handler-only update: same pixels (fingerprint hit -> rerender=nil), but hit-binding MUST update 101->202!
+         (desk-ok
+           (match (desk/desktop-open-or-create (cat base-dir "/mem-check") (stg/DurableMemory) "u-m" 240 120)
+             ((res/Err _) nil)
+             ((res/Ok s0)
+              (match (desk/desktop-render s0 v2 255 ctx nil "none" lim)
+                ((res/Err _) nil)
+                ((res/Ok r1)
+                 (match (desk/desktop-render (car r1) v3 255 ctx nil "none" lim)
+                   ((res/Err _) nil)
+                   ((res/Ok r2)
+                    (let ((h (desk/desktop-click (car r2) 20 40))
+                          (_ (desk/desktop-close (car r2))))
+                      (and (cdr r1) (not (cdr r2))
+                           (not (null h)) (fx= (disp/displayhitbinding-handler-id h) 202)))))))))))
+    (and
+      (chk "same-length text edit changes SHA-256 fingerprint"
+        (match d1
+          ((res/Ok f1)
+           (match d2
+             ((res/Ok f2) (not (equal (disp/displayframe-fingerprint f1) (disp/displayframe-fingerprint f2))))
+             (_ nil)))
+          (_ nil)))
+      (chk "tree depth > 126 refused" (err? too-deep))
+      (chk "compact decoder rejects oversized viewport, negative geom, OOB hit-idx"
+        (and (err? bad-vp) (err? bad-neg) (err? bad-hit)))
+      (chk "desktop refuses non-empty manifest-less dir fail-closed" (err? partial-res))
+      (chk "desktop skips pixels on fp hit while updating hit-bindings" desk-ok))))
+
+(def main () -> i64 (!actors !fs !fs-ro !io !try)
+  (if (and (test-universal) (test-sync-core) (test-sync-broker) (test-display-and-desktop))
+    (progn (print "ALL MVC UNIVERSAL TESTS PASSED!") 42)
+    1))

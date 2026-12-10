@@ -1,0 +1,23 @@
+;; regress: modes=o1,o2,gc64k
+;; Bottom audit: a generic struct constructor bound `a` to `(Opt __err__)` from `(None)` and dropped `(Some r)`.
+
+;; Router whose effect parameter `!e` is erased at runtime: only the checker keeps `(Router !io)` and `(Router !pure)` apart.
+(struct (Router !e) (h (fn (i64) i64 !e)))
+
+;; `!io` callback the laundering would run from a pure function.
+(def io-fn ((x i64)) -> i64 !io (progn (print "IO-SIDE-EFFECT-ESCAPED") (+ x 1)))
+
+;; Pure caller trusting its router's `!pure` claim.
+(def pure-call ((r (Router !pure)) (x i64)) -> i64 (funcall (Router-h r) x))
+
+;; Option type whose `None` payload is a phantom bottom slot.
+(data (Opt a) (None) (Some (v a)))
+
+;; Generic pair of two same-typed fields.
+(struct (Two a) (x a) (y a))
+
+;; Pure launderer reading `r` back out of the second field.
+(def launder ((r (Router !io))) -> i64 (pure-call (Some-v (Two-y (make-Two (None) (Some r)))) 1))
+
+;; Entry handing an `!io` router to the pure launderer.
+(def main () -> i64 !io (launder (make-Router io-fn)))

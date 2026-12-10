@@ -1,0 +1,42 @@
+;;; lib/prop_try.aln -- xa-try adapter for prop: raised errors become shrinkable failures
+;;; Usage:
+;;;   (import prop_try :as pt)
+;;;   (pt/prop-check-try case (p/prop-config 42 200))
+;;;   Compile with: build/alien --lib-dir lib --caps try --file app.aln ...
+;;;
+;;; Thin `!try` shell over the pure prop driver: every evaluation runs inside xa-try, so a property that raises
+;;; is reported with its message, shrunk and replayed like one that returns nil. The hook reaches the driver as a
+;;; lambda literal, so its effect is tracked statically and needs no !dyn.
+
+(module prop_try
+  (import prop :as p)
+  (export prop-eval-try prop-check-try prop-check-suite-try prop-error-text)
+
+  ;; Offset just past the last byte of m that is not a trailing CR or LF.
+  (def- chomp-end ((m str) (i i64)) -> i64
+    (if (and (fx> i 0) (let ((b (byte m (fx- i 1)))) (or (fx= b 10) (fx= b 13)))) (chomp-end m (fx- i 1)) i))
+
+  ;; An xa-try error message without its trailing newlines, so reports stay one line per field.
+  (def prop-error-text ((m str)) -> str
+    (sub m 0 (chomp-end m (len m))))
+
+  ;; Evaluates a candidate inside xa-try: a raised error becomes Fail "raised: <message>".
+  (def prop-eval-try ((c p/PropCand)) -> p/Verdict !try
+    (let ((r (xa-try (lambda () (funcall (p/propcand-test c))))))
+      (if (equal (at r 0) 'ok)
+        (at r 1)
+        (p/Fail (cat "raised: " (prop-error-text (str (at r 1))))))))
+
+  ;; prop-check with every evaluation trapped by xa-try.
+  (def prop-check-try ((pc p/PropCase) (cfg p/PropConfig)) -> p/PropReport !try
+    (p/prop-check-with pc cfg (lambda ((c p/PropCand)) -> p/Verdict (prop-eval-try c))))
+
+  ;; prop-check-try over every property in order.
+  (def prop-check-suite-try ((cases (list p/PropCase)) (cfg p/PropConfig)) -> (list p/PropReport) !try
+    (suite-try-loop cases cfg nil))
+
+  ;; Accumulates the reports of prop-check-suite-try.
+  (def- suite-try-loop ((cases (list p/PropCase)) (cfg p/PropConfig) (acc (list p/PropReport))) -> (list p/PropReport) !try
+    (if (null cases)
+      (reverse acc)
+      (suite-try-loop (cdr cases) cfg (cons (prop-check-try (car cases) cfg) acc)))))

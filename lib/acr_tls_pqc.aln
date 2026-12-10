@@ -1,0 +1,173 @@
+;;; lib/acr_tls_pqc.aln -- TLS 1.3 TLS_AES_256_GCM_SHA384 records and ML-DSA CertificateVerify for lib/acr_tls.aln
+;;; Record AEAD dispatch on the record key length (16 AES-128-GCM, 32 ChaCha20-Poly1305, 33 the tagged AES-256-GCM key
+;;; of acr_tls_crypto tls-traffic-key), hash-agile RFC 8446 7.2 KeyUpdate, and pure ML-DSA-44/65/87 (FIPS 204, empty
+;;; context) CertificateVerify signing and verification for the 0x0904/0x0905/0x0906 SignatureSchemes.
+;;; Internal sub-module: import lib/acr_tls.aln (whose forwarding wrappers keep the public API) rather than this file;
+;;; lib/acr_grpc_tls.aln imports it for its split-direction record layer.
+
+(module acr_tls_pqc
+  (export
+    tls-record-seal tls-record-open tls-next-traffic tls-mldsa-level tls-mldsa-scheme-kind tls-mldsa-sign
+    tls-mldsa-verify tls-pqc-self-check
+    tls-slot-alg tls-slot-klen-tag tls-slot-from-key tls-slot-seal tls-slot-open
+    tls-slot-next-traffic tls-slot-wipe-all!)
+  (import acr_tls_crypto)
+  (import result :as r)
+  (import crypto_mldsa :as mldsa)
+
+  ;; ============================================================
+  ;; 1. Record AEAD and KeyUpdate by suite
+  ;; ============================================================
+
+  ;; AEAD inputs inside the RFC 8446 / SP 800-38D limits for a record key: 12-byte nonce, plaintext under 2^32-2 blocks.
+  (def- record-inputs-ok ((key str) (nonce str) (n i64)) -> bool
+    (let ((kl (len key)))
+      (and (or (fx= kl 16) (fx= kl 32) (and (fx= kl 33) (fx= (byte key 32) 2)))
+           (fx= (len nonce) 12) (fx>= n 0) (fx<= n 68719476704))))
+
+  ;; Seal plaintext as ciphertext || 16-byte tag under the record key's suite: AES-128-GCM (16 bytes),
+  ;; ChaCha20-Poly1305 (32 bytes) or AES-256-GCM (32 key bytes plus the 0x02 suite byte); errors on invalid inputs.
+  (def tls-record-seal ((key str) (nonce str) (aad str) (plaintext str)) -> str
+    (cond
+      ((not (record-inputs-ok key nonce (len plaintext))) (error "TLS record AEAD: invalid key or nonce"))
+      ((fx= (len key) 16) (bytes-aes128-gcm-seal key nonce aad plaintext))
+      ((fx= (len key) 33) (bytes-aes256-gcm-seal (sub key 0 32) nonce aad plaintext))
+      (t (bytes-chacha20-poly1305-seal key nonce aad plaintext))))
+
+  ;; Open ciphertext || tag under the record key's suite; nil on malformed input or authentication failure.
+  (def tls-record-open ((key str) (nonce str) (aad str) (ct str)) -> (? str)
+    (cond
+      ((or (fx< (len ct) 16) (not (record-inputs-ok key nonce (fx- (len ct) 16)))) nil)
+      ((fx= (len key) 16) (bytes-aes128-gcm-open key nonce aad ct))
+      ((fx= (len key) 33) (bytes-aes256-gcm-open (sub key 0 32) nonce aad ct))
+      (t (bytes-chacha20-poly1305-open key nonce aad ct))))
+
+  ;; RFC 8446 7.2 KeyUpdate for the suite of record key key: the "traffic upd" successor of secret (Hash.length
+  ;; bytes) with its record key and IV, as #(secret key iv).
+  (def tls-next-traffic ((secret str) (key str)) -> (tuple str str str)
+    (let* ((cipher (tls-key-cipher key))
+           (hl (tls-cipher-hash-len cipher))
+           (next (hkdf-expand-label-h hl secret "traffic upd" "" hl)))
+      (vec next (tls-traffic-key cipher next) (tls-traffic-iv cipher next))))
+
+  ;; SecretSlot AEAD alg ID for a TLS 1.3 cipher suite: 4865->1 (AES-128-GCM), 4866->2 (AES-256-GCM), 4867->3 (ChaCha20).
+  (def tls-slot-alg ((cipher i64)) -> i64
+    (cond ((fx= cipher 4865) 1) ((fx= cipher 4866) 2) (t 3)))
+
+  ;; Tagged key length matching tls-record-limit: 16 (AES-128-GCM), 33 (AES-256-GCM), 32 (ChaCha20-Poly1305).
+  (def tls-slot-klen-tag ((cipher i64)) -> i64
+    (cond ((fx= cipher 4865) 16) ((fx= cipher 4866) 33) (t 32)))
+
+  ;; Build an RFC 8446 Section 7.1 HkdfLabel info string for secret-slot-hkdf-expand / -iv12.
+  (def- tls-hkdf-label-info ((out-len i64) (label str)) -> str
+    (let ((full (cat "tls13 " label)))
+      (cat (bytes-byte (fxand (fxshr out-len 8) 255)) (bytes-byte (fxand out-len 255))
+           (bytes-byte (len full)) full (bytes-byte 0))))
+
+  ;; Move a TLS traffic key (16 B, 32 B, or 33 B tagged AES-256) into a non-moving SecretSlot (0 if empty).
+  (def tls-slot-from-key ((k str)) -> i64
+    (let ((n (len k)))
+      (cond ((fx= n 0) 0)
+            ((fx= n 33) (secret-slot-from-bytes (sub k 0 32)))
+            (t (secret-slot-from-bytes k)))))
+
+  ;; Seal a TLS record reading the key directly from non-moving SecretSlot (zero GC-heap key copy).
+  (def tls-slot-seal ((cipher i64) (slot i64) (nonce str) (aad str) (plaintext str)) -> str
+    (if (or (fx<= slot 0) (not (fx= (len nonce) 12)) (fx> (len plaintext) 68719476704))
+      (error "TLS slot AEAD: invalid slot or nonce")
+      (secret-slot-aead-seal (tls-slot-alg cipher) slot nonce aad plaintext)))
+
+  ;; Open a TLS record reading the key directly from non-moving SecretSlot; nil on auth failure.
+  (def tls-slot-open ((cipher i64) (slot i64) (nonce str) (aad str) (ct str)) -> (? str)
+    (if (or (fx<= slot 0) (fx< (len ct) 16) (not (fx= (len nonce) 12))) nil
+      (secret-slot-aead-open (tls-slot-alg cipher) slot nonce aad ct)))
+
+  ;; RFC 8446 Section 7.2 KeyUpdate directly SecretSlot -> SecretSlot: derives next traffic secret, key, and 12-B IV
+  ;; without materializing any secret or key on the GC heap, then deterministically wipes old sec-slot and key-slot.
+  (def tls-slot-next-traffic ((cipher i64) (sec-slot i64) (key-slot i64)) -> (tuple i64 i64 str)
+    (let* ((halg (if (fx= cipher 4866) 2 1))
+           (hl (if (fx= cipher 4866) 48 32))
+           (kl (if (fx= cipher 4865) 16 32))
+           (nsec (secret-slot-hkdf-expand halg sec-slot (tls-hkdf-label-info hl "traffic upd") hl))
+           (nkey (secret-slot-hkdf-expand halg nsec (tls-hkdf-label-info kl "key") kl))
+           (niv (secret-slot-hkdf-iv12 halg nsec (tls-hkdf-label-info 12 "iv")))
+           (_w1 (if (fx> key-slot 0) (secret-slot-wipe! key-slot) nil))
+           (_w2 (if (fx> sec-slot 0) (secret-slot-wipe! sec-slot) nil)))
+      (vec nsec nkey niv)))
+
+  ;; Deterministically wipe up to four SecretSlots (0 entries are no-ops).
+  (def tls-slot-wipe-all! ((s1 i64) (s2 i64) (s3 i64) (s4 i64)) -> bool
+    (let ((_1 (if (fx> s1 0) (secret-slot-wipe! s1) nil))
+          (_2 (if (fx> s2 0) (secret-slot-wipe! s2) nil))
+          (_3 (if (fx> s3 0) (secret-slot-wipe! s3) nil))
+          (_4 (if (fx> s4 0) (secret-slot-wipe! s4) nil)))
+      t))
+
+  ;; ============================================================
+  ;; 2. ML-DSA CertificateVerify (draft-ietf-tls-mldsa)
+  ;; ============================================================
+
+  ;; FIPS 204 parameter set of an ML-DSA key kind ('mldsa44, 'mldsa65, 'mldsa87), else 0.
+  (def tls-mldsa-level ((kind sym)) -> i64
+    (cond ((eq kind 'mldsa44) 44) ((eq kind 'mldsa65) 65) ((eq kind 'mldsa87) 87) (t 0)))
+
+  ;; Key kind of an ML-DSA SignatureScheme (0x0904, 0x0905, 0x0906), else 'none.
+  (def tls-mldsa-scheme-kind ((scheme i64)) -> sym
+    (cond ((fx= scheme 2308) 'mldsa44) ((fx= scheme 2309) 'mldsa65) ((fx= scheme 2310) 'mldsa87) (t 'none)))
+
+  ;; Hedged pure ML-DSA signature (empty context) over the RFC 8446 4.4.3 CertificateVerify content msg with the
+  ;; 32-byte seed xi and a fresh 32-byte rnd; nil for a non-ML-DSA kind or malformed key.
+  (def tls-mldsa-sign ((kind sym) (xi str) (msg str) (rnd str)) -> (? str)
+    (let ((lvl (tls-mldsa-level kind)))
+      (if (or (fx= lvl 0) (not (fx= (len xi) 32)) (not (fx= (len rnd) 32))) nil
+        (match (mldsa/mldsa-sign lvl xi msg "" rnd)
+          ((r/Ok sig) sig)
+          ((r/Err _) nil)))))
+
+  ;; Verify a pure ML-DSA signature (empty context) of kind over msg with public key pk (strict FIPS 204 lengths).
+  (def tls-mldsa-verify ((kind sym) (pk str) (msg str) (sig str)) -> bool
+    (let ((lvl (tls-mldsa-level kind)))
+      (and (fx> lvl 0) (mldsa/mldsa-verify lvl pk msg "" sig))))
+
+  ;; ============================================================
+  ;; 3. Self-check vectors
+  ;; ============================================================
+
+  ;; Value of one ASCII hex digit.
+  (def- hex-val ((c i64)) -> i64 (if (fx<= c 57) (fx- c 48) (fx- c 87)))
+
+  ;; Decode a lowercase hex fixture.
+  (def- unhex ((s str) (i i64) (acc (list str))) -> str
+    (if (fx>= i (len s)) (bytes-concat (reverse acc))
+      (unhex s (fx+ i 2) (cons (bytes-byte (fxor (fxshl (hex-val (byte s i)) 4) (hex-val (byte s (fx+ i 1))))) acc))))
+
+  ;; n copies of byte b.
+  (def- bytes-repeat-byte ((b i64) (n i64)) -> str
+    (if (fx<= n 0) "" (cat (bytes-byte b) (bytes-repeat-byte b (fx- n 1)))))
+
+  ;; FIPS 180-4 SHA-384 "abc", RFC 4231 HMAC-SHA384 test cases 1 and 6, NIST GCM test cases 13 and 14 (AES-256),
+  ;; tagged-key tamper and untagged 33-byte key rejection, and the SHA-384 KeyUpdate successor lengths.
+  (def tls-pqc-self-check () -> bool
+    (let* ((k (cat (zero-bytes 32) (bytes-byte 2))) (iv (zero-bytes 12))
+           (tc13 (tls-record-seal k iv "" ""))
+           (tc14 (tls-record-seal k iv "" (zero-bytes 16)))
+           (bad (cat (sub tc14 0 31) (bytes-byte (fxxor (byte tc14 31) 1))))
+           (sec (zero-bytes 48))
+           (nx (tls-next-traffic sec k)))
+      (and (equal (sha384-impl "abc")
+                  (unhex (cat "cb00753f45a35e8bb5a03d699ac65007272c32ab0eded1631a8b605a43ff5bed"
+                              "8086072ba1e7cc2358baeca134c825a7") 0 nil))
+           (equal (hmac-sha384-impl (unhex "0b0b0b0b0b0b0b0b0b0b0b0b0b0b0b0b0b0b0b0b" 0 nil) "Hi There")
+                  (unhex (cat "afd03944d84895626b0825f4ab46907f15f9dadbe4101ec682aa034c7cebc59c"
+                              "faea9ea9076ede7f4af152e8b2fa9cb6") 0 nil))
+           (equal (hmac-sha384-impl (bytes-repeat-byte 170 131) "Test Using Larger Than Block-Size Key - Hash Key First")
+                  (unhex (cat "4ece084485813e9088d2c63a041bc5b44f9ef1012a2b588f3cd11f05033ac4c6"
+                              "0c2ef6ab4030fe8296248df163f44952") 0 nil))
+           (equal tc13 (unhex "530f8afbc74536b9a963b4f1c4cb738b" 0 nil))
+           (equal tc14 (unhex "cea7403d4d606b6e074ec5d3baf39d18d0d1c8a799996bf0265b98b5d48ab919" 0 nil))
+           (equal (tls-record-open k iv "" tc14) (zero-bytes 16))
+           (null (tls-record-open k iv "" bad)) (null (tls-record-open k iv "x" tc14))
+           (null (tls-record-open (cat (zero-bytes 32) (bytes-byte 1)) iv "" tc14))
+           (fx= (tls-key-cipher k) 4866) (fx= (len (at nx 0)) 48) (fx= (len (at nx 1)) 33) (fx= (len (at nx 2)) 12)
+           (equal (at nx 0) (hkdf-expand-label-h 48 sec "traffic upd" "" 48))
+           (fx= (tls-mldsa-level (tls-mldsa-scheme-kind 2309)) 65) (eq (tls-mldsa-scheme-kind 2055) 'none)))))

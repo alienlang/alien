@@ -1,0 +1,5 @@
+;; regress: modes=o1,o2,gc64k,eval
+;; A struct pattern with the wrong field count is a static error even in an uncalled function.
+(struct pt (x i64) (y i64))
+(def unused (p) (match p ((pt a) a) (_ 0)))
+(def main () 0)

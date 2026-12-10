@@ -1,0 +1,641 @@
+;;; tests/ml/m10_bug_swarm_opus4_r20_test.aln -- BugSwarm Round 20/22 (opus-4) regressions for the Phase 2
+;;; GPU runtime: wire-reachable signed overflows, missing RecSys v2 operand checks, and the rev-1 R47
+;;; findings on the v2 device guards (in-kernel s32 wraparound, non-monotonic row_offs, missing
+;;; hyperparameter and pair bounds checks, and the f32 RecSys parity gaps).
+;;; Run from repo root:
+;;;   build/alien -O1 --lib-dir lib --file tests/ml/m10_bug_swarm_opus4_r20_test.aln --run main
+;;;   build/alien -O2 --lib-dir lib --file tests/ml/m10_bug_swarm_opus4_r20_test.aln --run main
+;;;   build/alien -O1 --gc-size 65536 --lib-dir lib --file tests/ml/m10_bug_swarm_opus4_r20_test.aln --run main
+;;;
+;;; Every wire case runs on one ASan+UBSan daemon over mock CUDA + cuBLAS. UBSan aborts on the first
+;;; signed overflow, so a regression shows up as a missing reply and a dead daemon. The RecSys v2
+;;; kernels do not run on the mock; the cases pin the host checks that keep the GPU from hanging or
+;;; writing out of bounds, R8 assembles the in-kernel guards with ptxas, and R10/R11 pin the device
+;;; guard instructions themselves and the exact arithmetic that used to wrap.
+;;; R1 CUDA_COPY_STRIDED_F32 / _INTO_F32 overflow-check the stride extent sums (rt_cuda_kernels.h).
+;;; R2 NCCL_BUCKET_ALLREDUCE(_OUT)_ASYNC range-check the bucket count before 8 + n / 8 + 2n.
+;;; R3 TBE_FWD/TBE_BWD_ADAGRAD_BF16 bound out_f_off + T, B*out_F*D and T, and keep out off tables.
+;;; R4 TBE_BWD_ADAGRAD_BF16 sizes ht_cap/max_active by min(nnz, rows), checks the nnz_slot and
+;;;    row_acc capacities, finite lr/eps and 12 distinct slots (else GPU hang or out-of-bounds writes).
+;;; R5 DLRM_INTERACT_FWD/BWD_BF16 bound B*F*D, need P >= F*(F-1)/2 and non-aliased outputs.
+;;; R6 COPY_2D_TO_3D/3D_TO_2D/2D_SLICE/UNPACK_SHARDED_BF16 bound their s32 extents and need src != dst.
+;;; R7 BIAS_RELU / RELU_BIAS_BWD / BCE / ADAM_STEP / GEMM_INTO_BF16 reject aliased outputs.
+;;; R8 RT_CUDA_RECSYS_V2_PTX (with the TBE guards) assembles on sm_80/sm_90 with 0 spills.
+;;; R9 rev-1 R47 host checks: ADAM_STEP_BF16 and BCE_FWD_BWD_BF16 hyperparameters, partial table rows,
+;;;    and the f32 parity self-alias exemptions (COPY_2D_TO_3D with F = 1, BIAS_RELU with B = 1).
+;;; R10 rev-1 R47 device guards, asserted on the shipped PTX: u64 bag loops in both dedup kernels,
+;;;    row_off <= next_off <= total_rows in all 6 guarded TBE kernels, pair_i/pair_j < F in
+;;;    DLRM_INTERACT_FWD_BF16, a single race-free row_acc update in the 3 Adagrad kernels, and a
+;;;    64-bit grid-stride element index in ADAM_STEP_BF16.
+;;; R11 the exact integer arithmetic behind R10: the s32 bag index wrapped to -2147483646 on
+;;;    offsets = [2147483640, 4] and to -2147483645 on a valid offsets = [0, 2147483647]; the
+;;;    unguarded span of row_offs = [5, 4] underflowed to 2^64-1 and admitted index -2.
+
+(import str :as s)
+(import sh :as sh)
+(import ml.num :as num)
+(import ml.runtime :as rt)
+
+;; ---------------------------------------------------------------------------
+;; Assertion helpers
+;; ---------------------------------------------------------------------------
+
+;; Raises a labeled error unless ok holds, so the first broken invariant names itself.
+(def- check ((label str) (ok bool)) -> bool
+  (if ok t (error (cat "ASSERTION FAILED: " label))))
+
+;; Unwraps an (ok . v) pair, raising with the error payload otherwise.
+(def- expect-ok ((label str) (r (pair sym any))) -> any
+  (if (eq (car r) 'ok) (cdr r) (error (cat "ASSERTION FAILED (" label "): " (str (cdr r))))))
+
+;; Counts non-overlapping occurrences of a non-empty needle in hay.
+(def- count-substr ((hay str) (needle str) (pos i64) (acc i64)) -> i64
+  (let ((i (string-find hay needle pos)))
+    (if (fx< i 0) acc (count-substr hay needle (fx+ i (len needle)) (fx+ acc 1)))))
+
+;; ---------------------------------------------------------------------------
+;; Daemon + mock CUDA harness
+;; ---------------------------------------------------------------------------
+
+;; Compiles one ext/ml mock driver library with -Wall -Wextra -Werror.
+(def- build-mock-so! ((so str) (src str)) -> str !exec
+  (let ((r (sh/exec-cmd (list "cc" "-std=c11" "-O2" "-Wall" "-Wextra" "-Werror" "-fPIC" "-shared" "-o" so src) "")))
+    (check (cat "build " so ": " (at r 2)) (fx= 0 (at r 0)))
+    so))
+
+;; C source of a launcher that points the daemon at the mock CUDA/cuBLAS drivers, makes UBSan and
+;; ASan abort on the first report, sends stderr to log-path, and execs rt-bin.
+(def- launcher-src ((rt-bin str) (cuda-so str) (cublas-so str) (log-path str)) -> str
+  (cat "#define _POSIX_C_SOURCE 200809L\n"
+       "#include <fcntl.h>\n"
+       "#include <stdlib.h>\n"
+       "#include <unistd.h>\n"
+       "int main(int argc, char **argv) {\n"
+       "    (void)argc;\n"
+       "    setenv(\"ALIEN_ML_ALLOW_MOCK\", \"1\", 1);\n"
+       "    setenv(\"ALIEN_ML_CUDA_LIB\", \"" cuda-so "\", 1);\n"
+       "    setenv(\"ALIEN_ML_CUBLAS_LIB\", \"" cublas-so "\", 1);\n"
+       "    setenv(\"UBSAN_OPTIONS\", \"halt_on_error=1:print_stacktrace=1\", 1);\n"
+       "    setenv(\"ASAN_OPTIONS\", \"abort_on_error=1:detect_leaks=1\", 1);\n"
+       "    int fd = open(\"" log-path "\", O_WRONLY | O_CREAT | O_TRUNC, 0600);\n"
+       "    if (fd >= 0) dup2(fd, 2);\n"
+       "    argv[0] = \"" rt-bin "\";\n"
+       "    execv(\"" rt-bin "\", argv);\n"
+       "    return 127;\n"
+       "}\n"))
+
+;; Builds the launcher binary for rt-bin under tmpdir.
+(def- build-launcher! ((tmpdir str) (rt-bin str) (cuda-so str) (cublas-so str) (log-path str)) -> str
+  (!fs !exec !try)
+  (let* ((c-path (sh/path-join tmpdir "r20_launcher.c"))
+         (bin (sh/path-join tmpdir "r20_launcher"))
+         (_w (check "write launcher source" (sh/write-atomic c-path (launcher-src rt-bin cuda-so cublas-so log-path) 384)))
+         (r (sh/exec-cmd (list "cc" "-std=c11" "-O2" "-Wall" "-Wextra" "-Werror" "-o" bin c-path) "")))
+    (check (cat "build launcher: " (at r 2)) (fx= 0 (at r 0)))
+    bin))
+
+;; Sends one V1 request and returns the raw reply line, or "" when the daemon did not answer.
+(def- rpc! ((sess rt/RtSession) (cmd str)) -> str (!net !try)
+  (let ((r (rt/rt-raw-rpc sess (cat "V1 7 " cmd))))
+    (if (and (eq (car r) 'ok) (stringp (cdr r))) (cdr r) "")))
+
+;; Allocates one slot per "dtype numel" spec, returning the handles as wire strings.
+(def- alloc-all! ((sess rt/RtSession) (specs (list str)) (acc (list str))) -> (list str) (!net !try)
+  (if (null specs)
+    (reverse acc)
+    (let* ((rep (rpc! sess (cat "ALLOC " (car specs))))
+           (toks (s/split-ws rep)))
+      (check (cat "ALLOC " (car specs) " -> " rep) (and (s/starts-with rep "OK 7 ") (fx= (len toks) 3)))
+      (alloc-all! sess (cdr specs) (cons (nth 2 toks) acc)))))
+
+;; Frees every handle allocated for a case (aliased operands appear once in hs).
+(def- free-all! ((sess rt/RtSession) (hs (list str))) -> bool (!net !try)
+  (if (null hs)
+    t
+    (let ((_f (rpc! sess (cat "FREE " (car hs))))) (free-all! sess (cdr hs)))))
+
+;; Runs one wire case: the command built from fresh handles must reply OK or ERR with the expected
+;; code, and the daemon must still answer PING (a sanitizer abort would kill it).
+(def- run-case! ((sess rt/RtSession) (label str) (specs (list str)) (mk (fn ((list str)) str)) (expect str)) -> bool
+  (!io !net !try)
+  (let* ((hs (alloc-all! sess specs nil))
+         (rep (rpc! sess (funcall mk hs)))
+         (ok-p (if (equal expect "OK")
+                 (or (equal rep "OK 7") (s/starts-with rep "OK 7 "))
+                 (and (s/starts-with rep "ERR 7 ") (s/contains rep (cat " " expect)))))
+         (_c (check (cat label ": expected " expect ", got '" rep "'") ok-p))
+         (ping (rpc! sess "PING")))
+    (check (cat label ": daemon must survive (PING -> '" ping "')") (s/starts-with ping "OK 7"))
+    (free-all! sess hs)
+    (print (cat "  [PASS] " label " -> " expect))
+    t))
+
+;; Space-joins handles for a command line.
+(def- hj ((hs (list str))) -> str
+  (s/join-nonempty hs " "))
+
+;; ---------------------------------------------------------------------------
+;; Wire cases
+;; ---------------------------------------------------------------------------
+
+;; Valid B=2 T=2 D=4 out_F=2 TBE layout (5 table rows, nnz 6) for TBE_BWD_ADAGRAD_BF16, with
+;; slot sizes overridable to undersize one operand.
+(def- tbe-bwd-specs ((ht i64) (ma i64) (row-acc i64) (nnz-slot i64)) -> (list str)
+  (list "bf16 20" (cat "f32 " (str row-acc)) "i64 2" "i32 6" "i32 5" "bf16 16"
+        (cat "i32 " (str ht)) (cat "i32 " (str ht)) (cat "i32 " (str ma)) "i32 1"
+        (cat "i32 " (str nnz-slot)) (cat "f32 " (str (fx* ma 4)))))
+
+;; R1 + R2: stride extents and bucket counts that overflow int64/int before the bounds checks.
+(def- test-overflow-verbs! ((sess rt/RtSession)) -> bool (!io !net !try)
+  (run-case! sess "R1 CUDA_COPY_STRIDED_F32 stride extent overflow" (list "f32 4")
+             (lambda ((h (list str))) -> str
+               (cat "CUDA_COPY_STRIDED_F32 " (hj h) " 2 4611686018427387904 2,1 4611686018427387904,1 2 0 1,1"))
+             "ERR_BOUNDS")
+  (run-case! sess "R1 CUDA_COPY_STRIDED_INTO_F32 stride extent overflow" (list "f32 4" "f32 4")
+             (lambda ((h (list str))) -> str
+               (cat "CUDA_COPY_STRIDED_INTO_F32 " (hj h)
+                    " 3 0 2,2,1 4611686018427387904,4611686018427387904,1 0 1,1,1"))
+             "ERR_BOUNDS")
+  (run-case! sess "R1 CUDA_COPY_STRIDED_INTO_F32 valid 2x2 copy" (list "f32 4" "f32 4")
+             (lambda ((h (list str))) -> str (cat "CUDA_COPY_STRIDED_INTO_F32 " (hj h) " 2 0 2,2 2,1 0 2,1"))
+             "OK")
+  (run-case! sess "R2 NCCL_BUCKET_ALLREDUCE_ASYNC n = 2^31-1" nil
+             (lambda ((h (list str))) -> str "NCCL_BUCKET_ALLREDUCE_ASYNC 0 sum 0 0 2147483647 5")
+             "ERR_INVALID_ARG")
+  (run-case! sess "R2 NCCL_BUCKET_ALLREDUCE_OUT_ASYNC n = 2^30" nil
+             (lambda ((h (list str))) -> str "NCCL_BUCKET_ALLREDUCE_OUT_ASYNC 0 sum 0 0 1073741824 5 6")
+             "ERR_INVALID_ARG"))
+
+;; R3 + R4: TBE forward/backward layout, capacity and aliasing checks, plus valid controls.
+(def- test-tbe! ((sess rt/RtSession)) -> bool (!io !net !try)
+  (run-case! sess "R3 TBE_FWD_BF16 out_f_off + T overflow" (list "bf16 8" "i64 1" "i32 1" "i32 2" "bf16 8")
+             (lambda ((h (list str))) -> str (cat "TBE_FWD_BF16 " (hj h) " 1 1 8 1 2147483647 0"))
+             "ERR_INVALID_ARG")
+  (run-case! sess "R3 TBE_FWD_BF16 B*out_F*D overflow" (list "bf16 8" "i64 1" "i32 1" "i32 4194306" "bf16 8")
+             (lambda ((h (list str))) -> str (cat "TBE_FWD_BF16 " (hj h) " 4194305 1 1024 2147483647 0 0"))
+             "ERR_INVALID_ARG")
+  (run-case! sess "R3 TBE_FWD_BF16 T = 65536 exceeds grid.y" (list "bf16 8" "i64 65536" "i32 1" "i32 65537" "bf16 524288")
+             (lambda ((h (list str))) -> str (cat "TBE_FWD_BF16 " (hj h) " 1 65536 8 65536 0 0"))
+             "ERR_INVALID_ARG")
+  (run-case! sess "R3 TBE_FWD_BF16 out aliases tables" (list "bf16 64" "i64 2" "i32 6" "i32 5")
+             (lambda ((h (list str))) -> str (cat "TBE_FWD_BF16 " (hj h) " " (nth 0 h) " 2 2 4 2 0 0"))
+             "ERR_INVALID_ARG")
+  (run-case! sess "R3 TBE_FWD_BF16 valid" (list "bf16 20" "i64 2" "i32 6" "i32 5" "bf16 16")
+             (lambda ((h (list str))) -> str (cat "TBE_FWD_BF16 " (hj h) " 2 2 4 2 0 0"))
+             "OK")
+  (run-case! sess "R3 TBE_FWD_F16 valid" (list "f16 20" "i64 2" "i32 6" "i32 5" "f16 16")
+             (lambda ((h (list str))) -> str (cat "TBE_FWD_F16 " (hj h) " 2 2 4 2 0 0"))
+             "OK")
+  (run-case! sess "R3 TBE_BWD_ADAGRAD_BF16 out_f_off + T overflow"
+             (list "bf16 8" "f32 1" "i64 1" "i32 1" "i32 2" "bf16 8" "i32 2" "i32 2" "i32 1" "i32 1" "i32 1" "f32 8")
+             (lambda ((h (list str))) -> str (cat "TBE_BWD_ADAGRAD_BF16 " (hj h) " 1 1 8 1 2147483647 0 2 1 0.1 0.001"))
+             "ERR_INVALID_ARG")
+  (run-case! sess "R4 TBE_BWD_ADAGRAD_BF16 ht_cap 4 <= 5 rows (GPU hang)" (tbe-bwd-specs 4 5 5 6)
+             (lambda ((h (list str))) -> str (cat "TBE_BWD_ADAGRAD_BF16 " (hj h) " 2 2 4 2 0 0 4 5 0.1 0.000001"))
+             "ERR_INVALID_ARG")
+  (run-case! sess "R4 TBE_BWD_ADAGRAD_BF16 max_active 4 < 5 rows (OOB write)" (tbe-bwd-specs 8 4 5 6)
+             (lambda ((h (list str))) -> str (cat "TBE_BWD_ADAGRAD_BF16 " (hj h) " 2 2 4 2 0 0 8 4 0.1 0.000001"))
+             "ERR_INVALID_ARG")
+  (run-case! sess "R4 TBE_BWD_ADAGRAD_BF16 nnz_slot 1 < nnz 6 (OOB write)" (tbe-bwd-specs 8 5 5 1)
+             (lambda ((h (list str))) -> str (cat "TBE_BWD_ADAGRAD_BF16 " (hj h) " 2 2 4 2 0 0 8 5 0.1 0.000001"))
+             "ERR_INVALID_ARG")
+  (run-case! sess "R4 TBE_BWD_ADAGRAD_BF16 row_acc 1 < 5 rows (OOB write)" (tbe-bwd-specs 8 5 1 6)
+             (lambda ((h (list str))) -> str (cat "TBE_BWD_ADAGRAD_BF16 " (hj h) " 2 2 4 2 0 0 8 5 0.1 0.000001"))
+             "ERR_INVALID_ARG")
+  (run-case! sess "R4 TBE_BWD_ADAGRAD_BF16 ht_slots aliases ht_keys" (tbe-bwd-specs 8 5 5 6)
+             (lambda ((h (list str))) -> str
+               (cat "TBE_BWD_ADAGRAD_BF16 " (hj (list (nth 0 h) (nth 1 h) (nth 2 h) (nth 3 h) (nth 4 h) (nth 5 h)
+                                                      (nth 6 h) (nth 6 h) (nth 8 h) (nth 9 h) (nth 10 h) (nth 11 h)))
+                    " 2 2 4 2 0 0 8 5 0.1 0.000001"))
+             "ERR_INVALID_ARG")
+  (run-case! sess "R4 TBE_BWD_ADAGRAD_BF16 eps = 0" (tbe-bwd-specs 8 5 5 6)
+             (lambda ((h (list str))) -> str (cat "TBE_BWD_ADAGRAD_BF16 " (hj h) " 2 2 4 2 0 0 8 5 0.1 0"))
+             "ERR_INVALID_ARG")
+  (run-case! sess "R4 TBE_BWD_ADAGRAD_BF16 lr = inf" (tbe-bwd-specs 8 5 5 6)
+             (lambda ((h (list str))) -> str (cat "TBE_BWD_ADAGRAD_BF16 " (hj h) " 2 2 4 2 0 0 8 5 inf 0.000001"))
+             "ERR_INVALID_ARG")
+  (run-case! sess "R4 TBE_BWD_ADAGRAD_BF16 eps = 1e39 (f32 inf)" (tbe-bwd-specs 8 5 5 6)
+             (lambda ((h (list str))) -> str (cat "TBE_BWD_ADAGRAD_BF16 " (hj h) " 2 2 4 2 0 0 8 5 0.1 1e39"))
+             "ERR_INVALID_ARG")
+  (run-case! sess "R4 TBE_BWD_ADAGRAD_F16 lr = 1e39 (f32 inf)"
+             (cons "f16 20" (cons "f32 5" (cons "i64 2" (cons "i32 6" (cons "i32 5" (cons "f16 16" (list-tail (tbe-bwd-specs 8 5 5 6) 6)))))))
+             (lambda ((h (list str))) -> str (cat "TBE_BWD_ADAGRAD_F16 " (hj h) " 2 2 4 2 0 0 8 5 1e39 0.000001"))
+             "ERR_INVALID_ARG")
+  (run-case! sess "R4 TBE_BWD_ADAGRAD_BF16 valid" (tbe-bwd-specs 8 5 5 6)
+             (lambda ((h (list str))) -> str (cat "TBE_BWD_ADAGRAD_BF16 " (hj h) " 2 2 4 2 0 0 8 5 0.1 0.000001"))
+             "OK")
+  (run-case! sess "R4 TBE_BWD_ADAGRAD_F16 valid"
+             (cons "f16 20" (cons "f32 5" (cons "i64 2" (cons "i32 6" (cons "i32 5" (cons "f16 16" (list-tail (tbe-bwd-specs 8 5 5 6) 6)))))))
+             (lambda ((h (list str))) -> str (cat "TBE_BWD_ADAGRAD_F16 " (hj h) " 2 2 4 2 0 0 8 5 0.1 0.000001"))
+             "OK"))
+
+;; Drops the first n elements of xs.
+(def- list-tail ((xs (list str)) (n i64)) -> (list str)
+  (if (or (fx<= n 0) (null xs)) xs (list-tail (cdr xs) (fx- n 1))))
+
+;; R5 + R6: DLRM interaction and bf16 copy/unpack extents, pair coverage and aliasing.
+(def- test-interact-copy! ((sess rt/RtSession)) -> bool (!io !net !try)
+  (run-case! sess "R5 DLRM_INTERACT_FWD_BF16 B*F*D overflow" (list "bf16 8" "i32 1" "i32 1" "bf16 8")
+             (lambda ((h (list str))) -> str (cat "DLRM_INTERACT_FWD_BF16 " (hj h) " 4 2147483647 2147483647 0"))
+             "ERR_INVALID_ARG")
+  (run-case! sess "R5 DLRM_INTERACT_FWD_BF16 out aliases all_f" (list "bf16 64" "i32 1" "i32 1")
+             (lambda ((h (list str))) -> str (cat "DLRM_INTERACT_FWD_BF16 " (hj h) " " (nth 0 h) " 2 2 4 1"))
+             "ERR_INVALID_ARG")
+  (run-case! sess "R5 DLRM_INTERACT_BWD_BF16 B*F*D overflow" (list "bf16 8" "bf16 8" "bf16 8")
+             (lambda ((h (list str))) -> str (cat "DLRM_INTERACT_BWD_BF16 " (hj h) " 2147483647 2147483647 1024 0"))
+             "ERR_INVALID_ARG")
+  (run-case! sess "R5 DLRM_INTERACT_BWD_BF16 P = 0 < F*(F-1)/2 (OOB read)" (list "bf16 8" "bf16 4" "bf16 8")
+             (lambda ((h (list str))) -> str (cat "DLRM_INTERACT_BWD_BF16 " (hj h) " 2 4 1 0"))
+             "ERR_INVALID_ARG")
+  (run-case! sess "R5 DLRM_INTERACT_BWD_BF16 d_all_f aliases dout" (list "bf16 8" "bf16 64")
+             (lambda ((h (list str))) -> str (cat "DLRM_INTERACT_BWD_BF16 " (hj h) " " (nth 1 h) " 2 4 1 6"))
+             "ERR_INVALID_ARG")
+  (run-case! sess "R5 DLRM_INTERACT_BWD_BF16 valid (P = 6 pairs for F = 4)" (list "bf16 8" "bf16 14" "bf16 8")
+             (lambda ((h (list str))) -> str (cat "DLRM_INTERACT_BWD_BF16 " (hj h) " 2 4 1 6"))
+             "OK")
+  (run-case! sess "R6 COPY_2D_SLICE_BF16 so + w overflow" (list "bf16 8" "bf16 8")
+             (lambda ((h (list str))) -> str (cat "COPY_2D_SLICE_BF16 " (hj h) " 1 1 2147483647 1 0 1"))
+             "ERR_INVALID_ARG")
+  (run-case! sess "R6 COPY_2D_SLICE_BF16 valid" (list "bf16 8" "bf16 8")
+             (lambda ((h (list str))) -> str (cat "COPY_2D_SLICE_BF16 " (hj h) " 2 4 1 4 0 2"))
+             "OK")
+  (run-case! sess "R6 UNPACK_SHARDED_BF16 foff + W*Tloc overflow" (list "bf16 8" "bf16 8")
+             (lambda ((h (list str))) -> str (cat "UNPACK_SHARDED_BF16 " (hj h) " 65536 1 65536 1 1 0"))
+             "ERR_INVALID_ARG")
+  (run-case! sess "R6 UNPACK_SHARDED_BF16 valid" (list "bf16 8" "bf16 16")
+             (lambda ((h (list str))) -> str (cat "UNPACK_SHARDED_BF16 " (hj h) " 2 2 1 2 4 1"))
+             "OK")
+  (run-case! sess "R6 COPY_3D_TO_2D_BF16 B*F*D overflow" (list "bf16 8" "bf16 8")
+             (lambda ((h (list str))) -> str (cat "COPY_3D_TO_2D_BF16 " (hj h) " 2147483647 2147483647 2147483647 0"))
+             "ERR_INVALID_ARG")
+  (run-case! sess "R6 COPY_2D_TO_3D_BF16 src == dst" (list "bf16 8")
+             (lambda ((h (list str))) -> str (cat "COPY_2D_TO_3D_BF16 " (hj h) " " (nth 0 h) " 2 2 2 0"))
+             "ERR_INVALID_ARG")
+  (run-case! sess "R6 COPY_2D_TO_3D_BF16 valid" (list "bf16 4" "bf16 8")
+             (lambda ((h (list str))) -> str (cat "COPY_2D_TO_3D_BF16 " (hj h) " 2 2 2 0"))
+             "OK"))
+
+;; R7: outputs that other threads read while they are written must not alias an input.
+(def- test-alias-outputs! ((sess rt/RtSession)) -> bool (!io !net !try)
+  (run-case! sess "R7 BIAS_RELU_BF16 out aliases bias" (list "bf16 8" "bf16 8")
+             (lambda ((h (list str))) -> str (cat "BIAS_RELU_BF16 " (hj h) " " (nth 1 h) " 2 4 1"))
+             "ERR_INVALID_ARG")
+  (run-case! sess "R7 BIAS_RELU_BF16 valid" (list "bf16 8" "bf16 4" "bf16 8")
+             (lambda ((h (list str))) -> str (cat "BIAS_RELU_BF16 " (hj h) " 2 4 1"))
+             "OK")
+  (run-case! sess "R7 RELU_BIAS_BWD_BF16 dbias aliases dy" (list "bf16 8" "bf16 8" "bf16 8")
+             (lambda ((h (list str))) -> str (cat "RELU_BIAS_BWD_BF16 " (hj h) " " (nth 1 h) " 2 4 1"))
+             "ERR_INVALID_ARG")
+  (run-case! sess "R7 BCE_FWD_BWD_BF16 loss_out aliases labels" (list "bf16 4" "f32 4" "bf16 4")
+             (lambda ((h (list str))) -> str (cat "BCE_FWD_BWD_BF16 " (hj h) " " (nth 1 h) " 4 1.0"))
+             "ERR_INVALID_ARG")
+  (run-case! sess "R7 ADAM_STEP_BF16 v aliases m" (list "f32 4" "bf16 4" "bf16 4" "f32 4" "f32 4")
+             (lambda ((h (list str))) -> str
+               (cat "ADAM_STEP_BF16 " (hj (list (nth 0 h) (nth 1 h) (nth 2 h) (nth 3 h) (nth 3 h) (nth 4 h)))
+                    " 0.001 0.9 0.999 0.00000001 0 0"))
+             "ERR_INVALID_ARG")
+  (run-case! sess "R7 GEMM_INTO_BF16 C aliases A" (list "bf16 4" "bf16 4")
+             (lambda ((h (list str))) -> str (cat "GEMM_INTO_BF16 " (hj h) " " (nth 0 h) " 2 2 2 0 0"))
+             "ERR_INVALID_ARG")
+  (run-case! sess "R7 GEMM_INTO_BF16 valid" (list "bf16 4" "bf16 4" "f32 4")
+             (lambda ((h (list str))) -> str (cat "GEMM_INTO_BF16 " (hj h) " 2 2 2 0 0"))
+             "OK"))
+
+;; R9: rev-1 R47 host checks (hyperparameters, partial table rows, f32 parity self-alias exemptions).
+(def- test-r47-host-checks! ((sess rt/RtSession)) -> bool (!io !net !try)
+  (run-case! sess "R9 ADAM_STEP_BF16 lr = -1" (list "f32 4" "bf16 4" "bf16 4" "f32 4" "f32 4" "f32 4")
+             (lambda ((h (list str))) -> str
+               (cat "ADAM_STEP_BF16 " (hj h) " -1.0 0.9 0.999 0.00000001 0 0"))
+             "ERR_INVALID_ARG")
+  (run-case! sess "R9 ADAM_STEP_BF16 beta1 = 2" (list "f32 4" "bf16 4" "bf16 4" "f32 4" "f32 4" "f32 4")
+             (lambda ((h (list str))) -> str
+               (cat "ADAM_STEP_BF16 " (hj h) " 0.001 2.0 0.999 0.00000001 0 0"))
+             "ERR_INVALID_ARG")
+  (run-case! sess "R9 ADAM_STEP_BF16 beta2 = 1" (list "f32 4" "bf16 4" "bf16 4" "f32 4" "f32 4" "f32 4")
+             (lambda ((h (list str))) -> str
+               (cat "ADAM_STEP_BF16 " (hj h) " 0.001 0.9 1.0 0.00000001 0 0"))
+             "ERR_INVALID_ARG")
+  (run-case! sess "R9 ADAM_STEP_BF16 eps = 0" (list "f32 4" "bf16 4" "bf16 4" "f32 4" "f32 4" "f32 4")
+             (lambda ((h (list str))) -> str
+               (cat "ADAM_STEP_BF16 " (hj h) " 0.001 0.9 0.999 0 0 0"))
+             "ERR_INVALID_ARG")
+  (run-case! sess "R9 ADAM_STEP_BF16 wd = -1" (list "f32 4" "bf16 4" "bf16 4" "f32 4" "f32 4" "f32 4")
+             (lambda ((h (list str))) -> str
+               (cat "ADAM_STEP_BF16 " (hj h) " 0.001 0.9 0.999 0.00000001 -1.0 1"))
+             "ERR_INVALID_ARG")
+  (run-case! sess "R9 ADAM_STEP_BF16 lr = inf" (list "f32 4" "bf16 4" "bf16 4" "f32 4" "f32 4" "f32 4")
+             (lambda ((h (list str))) -> str
+               (cat "ADAM_STEP_BF16 " (hj h) " inf 0.9 0.999 0.00000001 0 0"))
+             "ERR_INVALID_ARG")
+  (run-case! sess "R9 ADAM_STEP_BF16 valid" (list "f32 4" "bf16 4" "bf16 4" "f32 4" "f32 4" "f32 4")
+             (lambda ((h (list str))) -> str
+               (cat "ADAM_STEP_BF16 " (hj h) " 0.001 0.9 0.999 0.00000001 0.01 0"))
+             "OK")
+  (run-case! sess "R9 BCE_FWD_BWD_BF16 pos_weight = -1" (list "bf16 4" "f32 4" "bf16 4" "f32 1")
+             (lambda ((h (list str))) -> str (cat "BCE_FWD_BWD_BF16 " (hj h) " 4 -1.0"))
+             "ERR_INVALID_ARG")
+  (run-case! sess "R9 BCE_FWD_BWD_BF16 pos_weight = inf" (list "bf16 4" "f32 4" "bf16 4" "f32 1")
+             (lambda ((h (list str))) -> str (cat "BCE_FWD_BWD_BF16 " (hj h) " 4 inf"))
+             "ERR_INVALID_ARG")
+  (run-case! sess "R9 BCE_FWD_BWD_BF16 valid" (list "bf16 4" "f32 4" "bf16 4" "f32 1")
+             (lambda ((h (list str))) -> str (cat "BCE_FWD_BWD_BF16 " (hj h) " 4 2.5"))
+             "OK")
+  (run-case! sess "R9 TBE_FWD_BF16 partial table row (21 % 4)" (list "bf16 21" "i64 2" "i32 6" "i32 5" "bf16 16")
+             (lambda ((h (list str))) -> str (cat "TBE_FWD_BF16 " (hj h) " 2 2 4 2 0 0"))
+             "ERR_INVALID_ARG")
+  (run-case! sess "R9 TBE_BWD_ADAGRAD_BF16 partial table row (21 % 4)"
+             (cons "bf16 21" (list-tail (tbe-bwd-specs 8 5 5 6) 1))
+             (lambda ((h (list str))) -> str (cat "TBE_BWD_ADAGRAD_BF16 " (hj h) " 2 2 4 2 0 0 8 5 0.1 0.000001"))
+             "ERR_INVALID_ARG")
+  (run-case! sess "R9 COPY_2D_TO_3D_BF16 src == dst with F = 1 (identity copy)" (list "bf16 8")
+             (lambda ((h (list str))) -> str (cat "COPY_2D_TO_3D_BF16 " (hj h) " " (nth 0 h) " 2 1 4 0"))
+             "OK")
+  (run-case! sess "R9 COPY_3D_TO_2D_BF16 src == dst with F = 1 (identity copy)" (list "bf16 8")
+             (lambda ((h (list str))) -> str (cat "COPY_3D_TO_2D_BF16 " (hj h) " " (nth 0 h) " 2 1 4 0"))
+             "OK")
+  (run-case! sess "R9 BIAS_RELU_BF16 out == bias with B = 1 (in-place row)" (list "bf16 4" "bf16 4")
+             (lambda ((h (list str))) -> str (cat "BIAS_RELU_BF16 " (hj h) " " (nth 1 h) " 1 4 1"))
+             "OK"))
+
+;; ---------------------------------------------------------------------------
+;; R8/R10: ptxas sm_80/sm_90 audit and device-guard assertions on RT_CUDA_RECSYS_V2_PTX
+;; ---------------------------------------------------------------------------
+
+;; Finds ptxas via ALIEN_ML_PTXAS, PTXAS_BIN, PATH or /usr/local/cuda/bin; nil when absent.
+(def- ptxas-path () -> (? str) (!exec !fs-ro)
+  (let* ((env1 (sh/getenv "ALIEN_ML_PTXAS"))
+         (env2 (sh/getenv "PTXAS_BIN"))
+         (fallback "/usr/local/cuda/bin/ptxas"))
+    (cond
+      ((and (stringp env1) (sh/exec-p env1)) env1)
+      ((and (stringp env2) (sh/exec-p env2)) env2)
+      ((sh/which "ptxas"))
+      ((sh/exec-p fallback) fallback)
+      (t nil))))
+
+;; Collects the first string literal of each C line, decoding the \n escapes PTX lines use.
+(def- c-literal-lines ((lines (list str)) (acc (list str))) -> (list str)
+  (if (null lines)
+    (reverse acc)
+    (let* ((ln (car lines))
+           (q0 (s/index-of ln "\"")))
+      (if (fx< q0 0)
+        (c-literal-lines (cdr lines) acc)
+        (let* ((after (sub ln (fx+ q0 1) (len ln)))
+               (q1 (s/index-of after "\"")))
+          (if (fx< q1 0)
+            (c-literal-lines (cdr lines) acc)
+            (c-literal-lines (cdr lines) (cons (s/replace-all (sub after 0 q1) "\\n" "\n") acc))))))))
+
+;; Extracts the RT_CUDA_RECSYS_V2_PTX string from the header text ("" when the marker is missing).
+(def- extract-v2-ptx ((hdr str)) -> str
+  (let ((i0 (s/index-of hdr "static const char RT_CUDA_RECSYS_V2_PTX[]")))
+    (if (fx< i0 0)
+      ""
+      (let* ((tail (sub hdr i0 (len hdr)))
+             (i1 (s/index-of tail "\";\n")))
+        (if (fx< i1 0) "" (s/join-nonempty (c-literal-lines (s/split-lines (sub tail 0 (fx+ i1 1))) nil) ""))))))
+
+;; Assembles the v2 module for one arch and checks every entry has 0 spills and no stack frame.
+(def- ptxas-arch! ((ptxas str) (ptx-path str) (tmpdir str) (arch str)) -> bool (!io !exec)
+  (let* ((cubin (sh/path-join tmpdir (cat "recsys_v2_" arch ".cubin")))
+         (r (sh/exec-cmd (list ptxas (cat "-arch=" arch) "-v" ptx-path "-o" cubin) ""))
+         (out (cat (at r 1) (at r 2)))
+         (entries (count-substr out "Compiling entry function" 0 0))
+         (clean (count-substr out "0 bytes spill stores, 0 bytes spill loads" 0 0))
+         (frames (count-substr out "bytes stack frame" 0 0))
+         (zero-frames (count-substr out " 0 bytes stack frame" 0 0)))
+    (check (cat "ptxas " arch " rc: " (at r 2)) (fx= 0 (at r 0)))
+    (check (cat "ptxas " arch ": 25 RecSys v2 entries, got " (str entries)) (fx= entries 25))
+    (check (cat "ptxas " arch ": 0 spills in every entry (" (str clean) "/25)") (fx= clean 25))
+    (check (cat "ptxas " arch ": 0-byte stack frames (" (str zero-frames) "/" (str frames) ")")
+           (fx= zero-frames frames))
+    (print (cat "  [PASS] R8 ptxas " arch ": 25 RecSys v2 entries, 0 spills, 0 stack"))
+    t))
+
+;; R8: the guarded v2 TBE kernels and the rest of the module assemble cleanly ([SKIP] without ptxas).
+(def- test-v2-ptxas! ((tmpdir str) (ptx str)) -> bool (!io !fs !fs-ro !exec !try)
+  (let ((ptxas (ptxas-path)))
+    (if (null ptxas)
+      (let ((_m (print "  [SKIP] R8 ptxas sm_80/sm_90 audit: ptxas not found (set ALIEN_ML_PTXAS or PTXAS_BIN)"))) t)
+      (let* ((_g (check "v2 dedup insert takes the device-side caps" (s/contains ptx ".param .s32 p_max_active")))
+             (path (sh/path-join tmpdir "recsys_v2.ptx"))
+             (_w (check "write recsys_v2.ptx" (sh/write-atomic path ptx 384))))
+        (ptxas-arch! ptxas path tmpdir "sm_80")
+        (ptxas-arch! ptxas path tmpdir "sm_90")))))
+
+;; Slices one ".visible .entry <name>(...) { ... }" body out of the module text ("" when absent).
+(def- kernel-body ((ptx str) (name str)) -> str
+  (let ((i0 (s/index-of ptx (cat ".visible .entry " name "("))))
+    (if (fx< i0 0)
+      ""
+      (let* ((tail (sub ptx i0 (len ptx)))
+             (i1 (s/index-of tail "\n}\n")))
+        (if (fx< i1 0) tail (sub tail 0 i1))))))
+
+;; Returns the first line of lines containing needle, or "" when none does.
+(def- first-line-with ((lines (list str)) (needle str)) -> str
+  (cond
+    ((null lines) "")
+    ((s/contains (car lines) needle) (car lines))
+    (t (first-line-with (cdr lines) needle))))
+
+;; Asserts needle occurs exactly n times in the named kernel body.
+(def- count-is! ((kernel str) (body str) (needle str) (n i64)) -> bool
+  (let ((got (count-substr body needle 0 0)))
+    (check (cat kernel ": expected " (str n) " '" needle "', got " (str got)) (fx= got n))))
+
+;; Asserts every needle occurs at least once in the named kernel body.
+(def- has-all! ((kernel str) (body str) (needles (list str))) -> bool
+  (if (null needles)
+    t
+    (let ((_c (check (cat kernel ": missing '" (car needles) "'") (s/contains body (car needles)))))
+      (has-all! kernel body (cdr needles)))))
+
+;; Asserts no needle occurs in the named kernel body (the pre-fix instruction forms).
+(def- lacks-all! ((kernel str) (body str) (needles (list str))) -> bool
+  (if (null needles)
+    t
+    (let ((_c (check (cat kernel ": still has '" (car needles) "'") (not (s/contains body (car needles))))))
+      (lacks-all! kernel body (cdr needles)))))
+
+;; MED-1: every guarded TBE kernel must bound row_off <= next_off <= total_rows and zero the span
+;; otherwise, so row_offs = [5, 4] cannot underflow the per-table row count to 2^64-1 (c54f4e9 parity).
+(def- check-row-offs-guard! ((ptx str) (names (list str))) -> bool
+  (if (null names)
+    t
+    (let* ((kernel (car names))
+           (body (kernel-body ptx kernel))
+           (_e (check (cat kernel ": kernel not found in RT_CUDA_RECSYS_V2_PTX") (fx> (len body) 0)))
+           (_g (has-all! kernel body (list "setp.le.u64 %p" "setp.le.and.u64 %p")))
+           (span (first-line-with (s/split-lines body) "sub.u64 ")))
+      (check (cat kernel ": the row span must be zeroed when row_offs is not monotonic, got '" span "'")
+             (and (s/contains span "mov.u64") (s/contains span ", 0;")))
+      (check-row-offs-guard! ptx (cdr names)))))
+
+;; R10: the rev-1 R47 device guards, asserted instruction by instruction on the shipped module.
+(def- test-v2-device-guards! ((ptx str)) -> bool (!io)
+  (check-row-offs-guard! ptx (list "alien_v2_tbe_fwd_bf16_vec" "alien_v2_tbe_fwd_bf16_scalar"
+                                   "alien_v2_tbe_fwd_f16_vec" "alien_v2_tbe_fwd_f16_scalar"
+                                   "alien_v2_tbe_dedup_insert" "alien_v2_tbe_dedup_lookup"))
+  (print "  [PASS] R10 MED-1 row_off <= next_off <= total_rows in all 6 guarded v2 TBE kernels")
+  ;; HIGH-1: both dedup kernels clamp 0 <= start <= end <= nnz in u64 and walk k as u64, so neither
+  ;; start + tid.x nor k + ntid.x can wrap into a negative 32-bit index.
+  (let ((insert (kernel-body ptx "alien_v2_tbe_dedup_insert"))
+        (lookup (kernel-body ptx "alien_v2_tbe_dedup_lookup")))
+    (count-is! "alien_v2_tbe_dedup_insert" insert "min.u64" 2)
+    (count-is! "alien_v2_tbe_dedup_lookup" lookup "min.u64" 2)
+    (has-all! "alien_v2_tbe_dedup_insert" insert
+              (list "max.s32 %r10, %r10, 0; max.s32 %r11, %r11, 0;"
+                    "setp.ge.u64 %p1, %rd18, %rd19;"
+                    "add.u64 %rd18, %rd18, %rd20;"))
+    (has-all! "alien_v2_tbe_dedup_lookup" lookup
+              (list "max.s32 %r10, %r10, 0; max.s32 %r11, %r11, 0;"
+                    "setp.ge.u64 %p1, %rd18, %rd19;"
+                    "add.u64 %rd18, %rd18, %rd20;"))
+    (lacks-all! "alien_v2_tbe_dedup_insert" insert
+                (list "add.s32 %r12, %r10, %r20;" "setp.ge.s32 %p1, %r12, %r11;"
+                      "add.s32 %r12, %r12, %r21;" "min.s32 %r11, %r11, %r18;"))
+    (lacks-all! "alien_v2_tbe_dedup_lookup" lookup
+                (list "add.s32 %r12, %r10, %r20;" "setp.ge.s32 %p1, %r12, %r11;"
+                      "add.s32 %r12, %r12, %r21;" "min.s32 %r11, %r11, %r18;"))
+    (print "  [PASS] R10 HIGH-1 u64 bag clamp and u64 k loop in alien_v2_tbe_dedup_insert / _lookup"))
+  ;; MED-2: pair_i / pair_j are bounds-checked against F on both interaction-forward paths, and
+  ;; ADAM_STEP_BF16 walks its elements with a 64-bit grid-stride index.
+  (let ((fwd (kernel-body ptx "alien_v2_dlrm_interact_fwd_bf16"))
+        (adam (kernel-body ptx "alien_v2_adam_step_bf16")))
+    (count-is! "alien_v2_dlrm_interact_fwd_bf16" fwd "setp.ge.u32 %p2, %r10, %r1;" 2)
+    (count-is! "alien_v2_dlrm_interact_fwd_bf16" fwd "setp.ge.or.u32 %p2, %r11, %r1, %p2;" 2)
+    (has-all! "alien_v2_adam_step_bf16" adam
+              (list "mad.wide.u32 %rd6, %r0, %r1, %rd6;" "mul.wide.u32 %rd15, %r3, %r1;"
+                    "setp.lt.u64 %p0, %rd6, %rd5;"))
+    (lacks-all! "alien_v2_adam_step_bf16" adam (list "mad.lo.u32"))
+    (print "  [PASS] R10 MED-2 pair_i/pair_j < F device checks and 64-bit ADAM_STEP_BF16 indexing"))
+  ;; LOW-1: exactly one thread (or lane) reads, updates and stores row_acc[row]; every other thread
+  ;; takes the step through shared memory or a warp shuffle instead of racing on the same address.
+  (let ((bf16 (kernel-body ptx "alien_v2_tbe_adagrad_apply_bf16"))
+        (f16 (kernel-body ptx "alien_v2_tbe_adagrad_apply_f16"))
+        (vec (kernel-body ptx "alien_v2_tbe_adagrad_apply_bf16_vec")))
+    (count-is! "alien_v2_tbe_adagrad_apply_bf16" bf16 "st.global.f32" 1)
+    (count-is! "alien_v2_tbe_adagrad_apply_f16" f16 "st.global.f32" 1)
+    (count-is! "alien_v2_tbe_adagrad_apply_bf16_vec" vec "st.global.f32" 1)
+    (has-all! "alien_v2_tbe_adagrad_apply_bf16" bf16
+              (list ".shared .align 4 .f32 s_step;" "setp.ne.s32 %p2, %r3, 0; @%p2 bra L_STEP;"
+                    "bar.sync 0; ld.shared.f32 %f8, [s_step];"))
+    (has-all! "alien_v2_tbe_adagrad_apply_f16" f16
+              (list ".shared .align 4 .f32 s_step;" "setp.ne.s32 %p2, %r3, 0; @%p2 bra L_STEP;"
+                    "bar.sync 0; ld.shared.f32 %f8, [s_step];"))
+    (has-all! "alien_v2_tbe_adagrad_apply_bf16_vec" vec
+              (list "setp.ne.s32 %p3, %r5, 0; @%p3 bra L_BCAST;" "shfl.sync.idx.b32 %f15, %f15, 0, %r8,"))
+    (lacks-all! "alien_v2_tbe_adagrad_apply_bf16" bf16 (list "@%p2 st.global.f32"))
+    (lacks-all! "alien_v2_tbe_adagrad_apply_f16" f16 (list "@%p2 st.global.f32"))
+    (lacks-all! "alien_v2_tbe_adagrad_apply_bf16_vec" vec (list "@%p3 st.global.f32"))
+    (print "  [PASS] R10 LOW-1 single race-free row_acc update in all 3 v2 Adagrad kernels"))
+  t)
+
+;; ---------------------------------------------------------------------------
+;; R11: the integer arithmetic the R10 guards replace (exact i32 wrap and u64 semantics)
+;; ---------------------------------------------------------------------------
+
+;; Pre-fix bag walk: s32 start + tid.x under setp.ge.s32, as the kernels computed it before R22.
+(def- s32-bag-index ((start i64) (lane i64)) -> i64
+  (num/i32-add start lane))
+
+;; R11: the triggers from rev-1 R47 HIGH-1 and MED-1, evaluated in exact s32 and u64 arithmetic.
+(def- test-v2-wrap-arithmetic! () -> bool (!io)
+  ;; HIGH-1 trigger A: nnz_cap = 4, offsets = [2147483640, 4]. The s32 index wrapped far negative and
+  ;; still compared below end, so thread 10 read indices[-2147483646] (-8.59 GB) and stored there.
+  (let* ((start 2147483640)
+         (end 4)
+         (nnz-cap 4)
+         (old-k (s32-bag-index start 10))
+         (cl-end (if (fx< nnz-cap end) nnz-cap end))
+         (cl-start (if (fx< cl-end start) cl-end start))
+         (new-k (fx+ cl-start 10)))
+    (check "R11 A: the s32 bag index wrapped to -2147483646" (fx= old-k -2147483646))
+    (check "R11 A: the wrapped index still entered the loop (setp.ge.s32 false)" (fx< old-k end))
+    (check "R11 A: the u64 clamp pins start to end" (fx= cl-start 4))
+    (check "R11 A: the u64 bag index skips the bag (setp.ge.u64 true)" (fx>= new-k cl-end)))
+  ;; HIGH-1 trigger B: a 100% valid offsets = [0, 2147483647] with nnz_cap = INT32_MAX. The s32 stride
+  ;; add wrapped at the top of the range; the u64 index just passes end and leaves the loop.
+  (let* ((end 2147483647)
+         (k 2147483635)
+         (old-next (num/i32-add k 16))
+         (new-next (fx+ k 16)))
+    (check "R11 B: k + 16 wrapped to -2147483645" (fx= old-next -2147483645))
+    (check "R11 B: the wrapped index re-entered the loop" (fx< old-next end))
+    (check "R11 B: the u64 index leaves the loop" (fx>= new-next end)))
+  ;; MED-1 trigger: row_offs = [5, 4] with total_rows = 100. The unguarded span underflowed to 2^64-1,
+  ;; so index -2 compared below it and silently read row 3 of another table.
+  (let* ((row-off (num/u64-from-fixnum 5))
+         (next-off (num/u64-from-fixnum 4))
+         (total-rows (num/u64-from-fixnum 100))
+         (old-span (num/u64-sub next-off row-off))
+         (idx (num/u64-neg (num/u64-from-fixnum 2)))
+         (guard-ok (and (num/u64-le next-off total-rows) (num/u64-le row-off next-off)))
+         (new-span (if guard-ok old-span (num/u64-from-fixnum 0))))
+    (check "R11 MED-1: the unguarded span underflows to 2^64-1"
+           (num/u64-eq old-span (num/u64-make 4294967295 4294967295)))
+    (check "R11 MED-1: index -2 compared below the underflowed span" (num/u64-lt idx old-span))
+    (check "R11 MED-1: the monotonic guard rejects row_offs = [5, 4]" (not guard-ok))
+    (check "R11 MED-1: the guarded span skips every index"
+           (not (num/u64-lt idx new-span))))
+  (print "  [PASS] R11 s32 bag wraparound and u64 row-span underflow reproduced and closed")
+  t)
+
+;; ---------------------------------------------------------------------------
+;; Driver
+;; ---------------------------------------------------------------------------
+
+;; Builds the sanitizer daemon under tmpdir. Only a host where no compiler builds sanitized programs (rt-build-daemon's
+;; no-sanitizer result) falls back to the plain daemon, reported as [SKIP]; a sanitized build that fails to compile
+;; fails.
+(def- build-daemon! ((tmpdir str)) -> (pair str bool) (!io !fs !fs-ro !exec)
+  (let ((b (rt/rt-build-daemon (sh/path-join tmpdir "alien_ml_rt_asan") t)))
+    (cond
+      ((eq (car b) 'ok) (cons (cdr b) t))
+      ((not (eq (car b) 'no-sanitizer)) (cons (expect-ok "build ASan+UBSan daemon" b) t))
+      (t
+       (let* ((_m (print (cat "  [SKIP] ASan+UBSan daemon build: " (str (cdr b)) "; using the plain daemon")))
+              (p (rt/rt-build-daemon (sh/path-join tmpdir "alien_ml_rt") nil)))
+         (cons (expect-ok "build plain daemon" p) nil))))))
+
+;; Starts the mock-CUDA session, runs R1-R7 and R9, and checks the daemon exits cleanly with no reports.
+(def- test-wire! ((tmpdir str)) -> bool (!io !fs !fs-ro !net !exec !try)
+  (let* ((daemon (build-daemon! tmpdir))
+         (cuda-so (build-mock-so! (sh/path-join tmpdir "mock_libcuda.so") "ext/ml/mock_libcuda.c"))
+         (cublas-so (build-mock-so! (sh/path-join tmpdir "mock_libcublas.so") "ext/ml/mock_libcublas.c"))
+         (log-path (sh/path-join tmpdir "daemon_stderr.log"))
+         (launcher (build-launcher! tmpdir (car daemon) cuda-so cublas-so log-path))
+         (sess (expect-ok "start mock CUDA session" (rt/rt-start launcher "cuda"))))
+    (test-overflow-verbs! sess)
+    (test-tbe! sess)
+    (test-interact-copy! sess)
+    (test-alias-outputs! sess)
+    (test-r47-host-checks! sess)
+    (let* ((rc (expect-ok "stop daemon" (rt/rt-stop sess)))
+           (log (sh/read-file-or log-path "")))
+      (check (cat "daemon exit code 0 (got " (str rc) "); stderr: " log) (equal rc 0))
+      (check (cat "no sanitizer report: " log)
+             (not (or (s/contains log "runtime error") (s/contains log "AddressSanitizer")
+                      (s/contains log "LeakSanitizer"))))
+      (print (cat "  [PASS] daemon survived every case and exited cleanly"
+                  (if (cdr daemon) " (ASan+UBSan)" " (plain build)")))
+      t)))
+
+;; Runs R1-R11 in a scratch directory and prints the pass marker.
+(def main () -> i64 (!io !fs !fs-ro !net !exec !try)
+  (let* ((dir (sh/mktemp-dir "m10-bug-swarm-opus4-r20"))
+         (_d (check "mktemp-dir" (stringp dir)))
+         (r (xa-try (lambda ()
+                      (test-wire! dir)
+                      (let* ((ptx (extract-v2-ptx (sh/read-file-or "ext/ml/rt_cuda_recsys_v2.h" "")))
+                             (_e (check "extract RT_CUDA_RECSYS_V2_PTX"
+                                        (s/contains ptx ".entry alien_v2_tbe_dedup_insert("))))
+                        (test-v2-ptxas! dir ptx)
+                        (test-v2-device-guards! ptx))
+                      (test-v2-wrap-arithmetic!)))))
+    (sh/rm-rf dir)
+    (check (cat "all checks: " (format-sexp r)) (eq 'ok (at r 0))))
+  (print "M10_BUG_SWARM_OPUS4_R20_PASSED")
+  0)

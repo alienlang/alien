@@ -1,0 +1,1037 @@
+;;; tests/datalog_test.aln -- Exact oracle equivalence (Semi-Naive == Naive on 60+
+;;; diverse Datalog programs), stratification/safety/arity rejection, Martelli-Montanari
+;;; unification, exact occurs-check, and bounded SLD resolution suite.
+;;;
+;;; Capabilities: --strict-types --caps none (exact SHA-256 parity across -O1, -O2, GC64K, AArch64 -O2).
+
+(import result :as r)
+(import macros)
+(import datalog :as dl)
+(import datalog_ast :as ast)
+(import unify :as u)
+
+;; ---------------------------------------------------------------------------
+;; Test harness & canonical digest accumulator
+;; ---------------------------------------------------------------------------
+
+;; Accumulates pass/fail counts and a canonical transcript hashed with SHA-256 at the end.
+(struct TestAcc
+  (passed i64)
+  (failed i64)
+  (first-fail str)
+  (log (list str)))
+
+;; Records a single boolean check and transcript line into acc.
+(def- check ((acc TestAcc) (name str) (ok bool) (tag str)) -> TestAcc
+  (if ok
+    (make-testacc (fx+ (testacc-passed acc) 1)
+                  (testacc-failed acc)
+                  (testacc-first-fail acc)
+                  (cons (cat name ":" tag "\n") (testacc-log acc)))
+    (make-testacc (testacc-passed acc)
+                  (fx+ (testacc-failed acc) 1)
+                  (if (equal (testacc-first-fail acc) "") (cat name " (" tag ")") (testacc-first-fail acc))
+                  (cons (cat "FAIL:" name ":" tag "\n") (testacc-log acc)))))
+
+;; Verifies Semi-Naive == Naive exact sorted-relation SHA-256 parity on source text src and optional expected count.
+(def- check-oracle-src ((acc TestAcc) (name str) (src str) (pred str) (want-cnt i64)) -> TestAcc
+  (match (dl/dl-parse src)
+    ((r/Err e) (check acc name nil (cat "parse-err:" e)))
+    ((r/Ok prog)
+     (match (dl/dl-eval prog)
+       ((r/Err e) (check acc name nil (cat "semi-err:" e)))
+       ((r/Ok db-s)
+        (match (dl/dl-eval-naive prog)
+          ((r/Err e) (check acc name nil (cat "naive-err:" e)))
+          ((r/Ok db-n)
+           (let* ((ds (dl/dl-db-digest db-s))
+                  (dn (dl/dl-db-digest db-n))
+                  (cnt (if (equal pred "") 0 (dl/dl-rel-count db-s pred)))
+                  (ok (and (equal ds dn)
+                           (or (fx< want-cnt 0) (fx= cnt want-cnt)))))
+             (check acc name ok (cat (sub ds 0 16) ":cnt=" (str cnt)))))))))))
+
+;; Verifies Semi-Naive == Naive exact parity on a programmatically constructed DlProgram.
+(def- check-oracle-prog ((acc TestAcc) (name str) (prog dl/DlProgram) (pred str) (want-cnt i64)) -> TestAcc
+  (match (dl/dl-eval prog)
+    ((r/Err e) (check acc name nil (cat "semi-err:" e)))
+    ((r/Ok db-s)
+     (match (dl/dl-eval-naive prog)
+       ((r/Err e) (check acc name nil (cat "naive-err:" e)))
+       ((r/Ok db-n)
+        (let* ((ds (dl/dl-db-digest db-s))
+               (dn (dl/dl-db-digest db-n))
+               (cnt (if (equal pred "") 0 (dl/dl-rel-count db-s pred)))
+               (ok (and (equal ds dn)
+                        (or (fx< want-cnt 0) (fx= cnt want-cnt)))))
+          (check acc name ok (cat (sub ds 0 16) ":cnt=" (str cnt)))))))))
+
+;; Verifies that parsing + evaluating src returns clean Err containing needle.
+(def- check-reject-src ((acc TestAcc) (name str) (src str) (needle str)) -> TestAcc
+  (match (dl/dl-eval-src src)
+    ((r/Ok _) (check acc name nil "unexpected-ok"))
+    ((r/Err msg)
+     (let ((ok (or (equal needle "") (fx>= (string-find msg needle 0) 0))))
+       (check acc name ok (cat "err:" (if ok needle msg)))))))
+
+;; Verifies that evaluating src under custom limits returns clean Err containing needle.
+(def- check-reject-lim ((acc TestAcc) (name str) (src str) (lim dl/DatalogLimits) (needle str)) -> TestAcc
+  (match (dl/dl-eval-src-limits src lim)
+    ((r/Ok _) (check acc name nil "unexpected-ok"))
+    ((r/Err msg)
+     (let ((ok (or (equal needle "") (fx>= (string-find msg needle 0) 0))))
+       (check acc name ok (cat "err:" (if ok needle msg)))))))
+
+;; Deterministic 31-bit LCG step for random oracle generation.
+(def- lcg ((s i64)) -> i64
+  (fxand (fx+ (fx* s 1103515245) 12345) 2147483647))
+
+;; ---------------------------------------------------------------------------
+;; 1. 42 Named Diverse Programs: Semi-Naive == Naive Exact Equivalence
+;; ---------------------------------------------------------------------------
+
+;; Runs named oracle tests 1 through 14 (TC, SG, Andersen, strata, cycles, aggregations).
+(def- suite-oracles-a ((acc TestAcc)) -> TestAcc
+  (-> acc
+    ;; 1. Right-recursive linear TC on DAG + cycle
+    (check-oracle-src "01_tc_linear_right"
+      "edge(1,2). edge(2,3). edge(3,4). edge(4,2). edge(1,5). edge(5,6).
+       tc(X, Y) :- edge(X, Y).
+       tc(X, Y) :- edge(X, Z), tc(Z, Y)."
+      "tc" 15)
+    ;; 2. Left-recursive linear TC with self-loops
+    (check-oracle-src "02_tc_linear_left"
+      "edge(1,2). edge(2,3). edge(3,1). edge(3,4). edge(4,4). edge(5,6).
+       tc(X, Y) :- edge(X, Y).
+       tc(X, Y) :- tc(X, Z), edge(Z, Y)."
+      "tc" 14)
+    ;; 3. Non-linear TC (Delta x Full + Old x Delta!)
+    (check-oracle-src "03_tc_nonlinear"
+      "edge(0,1). edge(1,2). edge(2,3). edge(3,4). edge(4,5). edge(5,2). edge(0,6). edge(6,3).
+       tc(X, Y) :- edge(X, Y).
+       tc(X, Y) :- tc(X, Z), tc(Z, Y)."
+      "tc" 30)
+    ;; 4. Same-Generation (3-way recursive join)
+    (check-oracle-src "04_same_generation"
+      "up(a,b). up(b,c). up(c,d). up(e,b). up(f,g). up(g,d).
+       down(b,a). down(c,b). down(d,c). down(b,e). down(d,g). down(g,f).
+       flat(b,g). flat(a,e).
+       sg(X, Y) :- flat(X, Y).
+       sg(X, Y) :- up(X, A), sg(A, B), down(B, Y)."
+      "sg" 4)
+    ;; 5. 5-Rule Mutually Recursive Andersen Points-To Analysis
+    (check-oracle-src "05_andersen_5rule"
+      "alloc(v1, h1). alloc(v2, h2). alloc(v3, h3). alloc(p, v1). alloc(q, v2).
+       base_assign(v4, v1). base_assign(r, p).
+       load(v5, r). load(v6, q).
+       store(p, v3). store(q, v4).
+       assign(X, Y) :- base_assign(X, Y).
+       pts(X, H) :- alloc(X, H).
+       pts(X, H) :- assign(X, Y), pts(Y, H).
+       assign(X, Z) :- load(X, Y), pts(Y, Z).
+       assign(Z, Y) :- store(X, Y), pts(X, Z)."
+      "pts" 16)
+    ;; 6. 3-Stratum Negation: reach -> unreachable -> isolated
+    (check-oracle-src "06_negation_3stratum"
+      "node(1). node(2). node(3). node(4). node(5). node(6).
+       root(1). edge(1,2). edge(2,3). edge(4,5).
+       reach(X) :- root(X).
+       reach(Y) :- reach(X), edge(X, Y).
+       unreachable(X) :- node(X), !reach(X).
+       has_edge(X) :- edge(X, _).
+       has_edge(Y) :- edge(_, Y).
+       isolated(X) :- unreachable(X), !has_edge(X)."
+      "isolated" 1)
+    ;; 7. 4-Stratum Alternating Negation Chain
+    (check-oracle-src "07_negation_4stratum"
+      "u(1). u(2). u(3). u(4). u(5).
+       s0(1). s0(2).
+       s1(X) :- u(X), !s0(X).
+       s2(X) :- u(X), !s1(X), X != 2.
+       s3(X) :- u(X), !s2(X), !s1(X)."
+      "s3" 1)
+    ;; 8. Cycle Detection + Acyclic Nodes
+    (check-oracle-src "08_cycle_detection"
+      "node(1). node(2). node(3). node(4). node(5).
+       e(1,2). e(2,3). e(3,1). e(3,4). e(4,5).
+       tc(X, Y) :- e(X, Y).
+       tc(X, Y) :- tc(X, Z), e(Z, Y).
+       in_cycle(X) :- tc(X, X).
+       acyclic(X) :- node(X), !in_cycle(X)."
+      "acyclic" 2)
+    ;; 9. Mutual Even/Odd Parity Recursion (2-predicate SCC)
+    (check-oracle-src "09_mutual_even_odd"
+      "succ(0,1). succ(1,2). succ(2,3). succ(3,4). succ(4,5). succ(5,6).
+       even(0).
+       odd(Y) :- even(X), succ(X, Y).
+       even(Y) :- odd(X), succ(X, Y)."
+      "even" 4)
+    ;; 10. 3-Predicate Mutual Recursion Cycle (a -> b -> c -> a)
+    (check-oracle-src "10_mutual_3pred"
+      "step(1,2). step(2,3). step(3,4). step(4,5). step(5,6). step(6,7).
+       a(1).
+       b(Y) :- a(X), step(X, Y).
+       c(Y) :- b(X), step(X, Y).
+       a(Y) :- c(X), step(X, Y)."
+      "a" 3)
+    ;; 11. Shortest-Hop / Min-Cost Aggregation over Weighted Paths
+    (check-oracle-src "11_shortest_hop_min"
+      "w(1,2,10). w(1,2,4). w(2,3,5). w(1,3,20). w(1,3,11).
+       path_cost(X, Y, C) :- w(X, Y, C).
+       path_cost(X, Z, 9) :- w(X, Y, 4), w(Y, Z, 5).
+       shortest(X, Y, min(C)) :- path_cost(X, Y, C)."
+      "shortest" 3)
+    ;; 12. Grouping Aggregations: count, sum, min, max
+    (check-oracle-src "12_group_aggs"
+      "sale(east, a, 10). sale(east, b, 25). sale(east, c, 15).
+       sale(west, d, 100). sale(west, e, 40).
+       cnt(R, count(I)) :- sale(R, I, _).
+       tot(R, sum(V)) :- sale(R, _, V).
+       lo(R, min(V)) :- sale(R, _, V).
+       hi(R, max(V)) :- sale(R, _, V)."
+      "tot" 2)
+    ;; 13. Global Aggregation (0 group-by keys)
+    (check-oracle-src "13_global_agg"
+      "v(a, 10). v(b, 20). v(c, 30). v(d, 10).
+       total_cnt(count(K)) :- v(K, _).
+       total_sum(sum(X)) :- v(_, X).
+       min_v(min(X)) :- v(_, X).
+       max_v(max(X)) :- v(_, X)."
+      "total_sum" 1)
+    ;; 14. Multi-Aggregate Single Head
+    (check-oracle-src "14_multi_agg_head"
+      "m(g1, x, 5). m(g1, y, 5). m(g1, z, 20). m(g2, p, -3). m(g2, q, 7).
+       summary(G, count(K), sum(V), min(V), max(V)) :- m(G, K, V)."
+      "summary" 2)))
+
+;; Runs named oracle tests 15 through 28 (post-agg strata, 4-way joins, filters, constants, 0-arity, syntax).
+(def- suite-oracles-b ((acc TestAcc)) -> TestAcc
+  (-> acc
+    ;; 15. Post-Aggregation Stratum Filtering (ValTable rebuild test!)
+    (check-oracle-src "15_post_agg_filter"
+      "e(1,2). e(1,3). e(1,4). e(2,3). e(2,4). e(3,4).
+       deg(X, count(Y)) :- e(X, Y).
+       hub(X) :- deg(X, D), D >= 3.
+       small(X) :- deg(X, D), D < 3."
+      "hub" 1)
+    ;; 16. 4-Way Multi-Literal Join (4-hop paths)
+    (check-oracle-src "16_join_4way"
+      "e(1,2). e(2,3). e(3,4). e(4,5). e(1,6). e(6,3). e(4,7).
+       p4(A, E) :- e(A, B), e(B, C), e(C, D), e(D, E)."
+      "p4" 2)
+    ;; 17. Triangle Enumeration with Symmetry Breaking (<)
+    (check-oracle-src "17_triangles_lt"
+      "e(1,2). e(2,1). e(2,3). e(3,2). e(1,3). e(3,1).
+       e(2,4). e(4,2). e(3,4). e(4,3). e(1,4). e(4,1).
+       tri(X, Y, Z) :- e(X, Y), e(Y, Z), e(Z, X), X < Y, Y < Z."
+      "tri" 4)
+    ;; 18. Mixed Domain Values (Int, Sym, Str) + All 6 Comparison Ops
+    (check-oracle-src "18_mixed_domain_cmp"
+      "d(1). d(2). d(alpha). d(beta). d(\"a\"). d(\"b\").
+       lt_pair(X, Y) :- d(X), d(Y), X < Y.
+       le_pair(X, Y) :- d(X), d(Y), X <= Y.
+       gt_pair(X, Y) :- d(X), d(Y), X > Y.
+       ge_pair(X, Y) :- d(X), d(Y), X >= Y.
+       eq_pair(X, Y) :- d(X), d(Y), X = Y.
+       ne_pair(X, Y) :- d(X), d(Y), X != Y."
+      "lt_pair" 15)
+    ;; 19. Repeated Variable Inside Same Literal
+    (check-oracle-src "19_repeated_var_lit"
+      "e(1,1). e(1,2). e(2,2). e(3,4).
+       t(1,1,10). t(1,2,20). t(2,2,30).
+       self_loop(X) :- e(X, X).
+       diag(X, V) :- t(X, X, V)."
+      "self_loop" 2)
+    ;; 20. Constants in Body & Head Literals
+    (check-oracle-src "20_body_head_consts"
+      "e(0, 1). e(0, 2). e(1, 3). e(2, 3).
+       from0(Y) :- e(0, Y).
+       tagged(Y, \"ok\", 42) :- from0(Y)."
+      "tagged" 2)
+    ;; 21. Wildcards '_' in Positive Body Literals
+    (check-oracle-src "21_wildcards_pos"
+      "e(1,2,9). e(1,3,8). e(2,4,7).
+       has_out(X) :- e(X, _, _).
+       has_mid(Y) :- e(_, Y, _)."
+      "has_out" 2)
+    ;; 22. 0-Arity Propositional Predicates + Negation
+    (check-oracle-src "22_zero_arity_prop"
+      "a().
+       b() :- a().
+       c() :- b(), !d().
+       e() :- c(), d()."
+      "c" 1)
+    ;; 23. 0-Arity Mutually Recursive Predicates
+    (check-oracle-src "23_zero_arity_rec"
+      "p().
+       q() :- p().
+       p() :- q()."
+      "q" 1)
+    ;; 24. Ground Bodyless-Positive Rules (only negations & comparisons)
+    (check-oracle-src "24_ground_no_pos"
+      "blocked(2).
+       ok1(1) :- !blocked(1), 1 < 2, \"a\" != \"b\".
+       ok2(2) :- !blocked(2), 1 < 2."
+      "ok1" 1)
+    ;; 25. Multi-Column Composite Hash Index Join (Arity 3 & 4)
+    (check-oracle-src "25_composite_key_join"
+      "p(1, 10, 20). p(2, 10, 20). p(3, 10, 99). p(4, 11, 20).
+       q(10, 20, 100). q(10, 20, 200). q(11, 20, 300).
+       r(A, B, C, D) :- p(A, B, C), q(B, C, D)."
+      "r" 5)
+    ;; 26. Keyword 'not' Syntax + All Comment Styles
+    (check-oracle-src "26_not_and_comments"
+      "% line comment
+       // slash comment
+       /* multi-line
+          block comment */
+       n(1). n(2). n(3). bad(2).
+       good(X) :- n(X), not bad(X)."
+      "good" 2)
+    ;; 27. Predicate Named 'not' vs Negation Keyword 'not'
+    (check-oracle-src "27_pred_named_not"
+      "not(1). not(2). u(1). u(2). u(3).
+       keep(X) :- u(X), not not(X).
+       copy(X) :- not(X)."
+      "keep" 1)
+    ;; 28. Duplicate Facts & Empty Relations
+    (check-oracle-src "28_dups_and_empty"
+      "a(1). a(1). a(2). a(2).
+       out(X) :- a(X), b(X).
+       keep(X) :- a(X), !b(X)."
+      "keep" 2)))
+
+;; Runs named oracle tests 29 through 42 (bipartite, RBAC, BOM, negative ints, strings, Cartesian, etc.).
+(def- suite-oracles-c ((acc TestAcc)) -> TestAcc
+  (-> acc
+    ;; 29. Bipartite 2-Coloring & Odd-Cycle Detection
+    (check-oracle-src "29_bipartite_odd_cycle"
+      "e(1,2). e(2,1). e(2,3). e(3,2). e(3,1). e(1,3).
+       e(4,5). e(5,4). e(5,6). e(6,5).
+       c0(1). c0(4).
+       c1(Y) :- c0(X), e(X, Y).
+       c0(Y) :- c1(X), e(X, Y).
+       conflict(X) :- c0(X), c1(X)."
+      "conflict" 3)
+    ;; 30. Ternary Recursive Relation (reachability avoiding a blocked node)
+    (check-oracle-src "30_ternary_avoid_node"
+      "n(1). n(2). n(3). n(4).
+       e(1,2). e(2,3). e(3,4). e(1,4).
+       reach_wo(U, X, Y) :- n(U), e(X, Y), X != U, Y != U.
+       reach_wo(U, X, Z) :- reach_wo(U, X, Y), e(Y, Z), Z != U."
+      "reach_wo" 10)
+    ;; 31. RBAC Role Hierarchy + Explicit Deny Override
+    (check-oracle-src "31_rbac_deny"
+      "user_role(alice, eng). user_role(bob, intern).
+       role_sub(eng, reader). role_sub(intern, reader).
+       role_perm(eng, write). role_perm(reader, read).
+       user_deny(bob, read).
+       eff_role(U, R) :- user_role(U, R).
+       eff_role(U, P) :- eff_role(U, R), role_sub(R, P).
+       can(U, A) :- eff_role(U, R), role_perm(R, A), !user_deny(U, A)."
+      "can" 2)
+    ;; 32. Call-Graph Dead-Code Detection
+    (check-oracle-src "32_callgraph_dead"
+      "fn_def(main). fn_def(init). fn_def(work). fn_def(unused1). fn_def(unused2).
+       entry(main).
+       calls(main, init). calls(init, work). calls(unused1, unused2). calls(unused2, unused1).
+       live(F) :- entry(F).
+       live(G) :- live(F), calls(F, G).
+       dead(F) :- fn_def(F), !live(F)."
+      "dead" 2)
+    ;; 33. Bill-of-Materials Transitive Dependency with Version Filtering
+    (check-oracle-src "33_bom_versions"
+      "dep(app, liba, 2). dep(liba, libb, 1). dep(libb, libc, 3). dep(app, libd, 0).
+       tdep(A, B, V) :- dep(A, B, V), V >= 1.
+       tdep(A, C, V2) :- tdep(A, B, _), dep(B, C, V2), V2 >= 1."
+      "tdep" 6)
+    ;; 34. Negative Integers & Negative Aggregation Sums/Mins/Maxs
+    (check-oracle-src "34_negative_ints"
+      "val(a, -10). val(a, -5). val(a, 3). val(b, -100). val(b, 100).
+       s(K, sum(V)) :- val(K, V).
+       lo(K, min(V)) :- val(K, V).
+       hi(K, max(V)) :- val(K, V).
+       neg_sum(K) :- s(K, T), T < 0."
+      "neg_sum" 1)
+    ;; 35. Escaped String Literals & Lexicographical String Filtering
+    (check-oracle-src "35_escaped_strings"
+      "s(\"a\\\"b\"). s(\"a\\\\b\"). s(\"line1\\nline2\"). s(\"tab\\there\").
+       ordered(X, Y) :- s(X), s(Y), X < Y."
+      "ordered" 6)
+    ;; 36. Non-Connected (Cartesian Product) Safe Join
+    (check-oracle-src "36_cartesian_safe"
+      "a(1). a(2). a(3). b(x). b(y).
+       prod(X, Y) :- a(X), b(Y)."
+      "prod" 6)
+    ;; 37. Multiple Recursive Rules for Same Predicate with Different Shapes
+    (check-oracle-src "37_multi_rec_rules"
+      "e1(1,2). e1(3,4). e2(2,3). e2(4,5).
+       r(X, Y) :- e1(X, Y).
+       r(X, Y) :- e2(X, Y).
+       r(X, Z) :- r(X, Y), e1(Y, Z).
+       r(X, Z) :- r(X, Y), e2(Y, Z)."
+      "r" 10)
+    ;; 38. 4-Stratum Pipeline: TC + Negation + Aggregation + Post-Agg Negation
+    (check-oracle-src "38_4stratum_pipeline"
+      "n(1). n(2). n(3). n(4). n(5).
+       e(1,2). e(2,3). e(1,3). e(4,5).
+       tc(X, Y) :- e(X, Y).
+       tc(X, Y) :- tc(X, Z), e(Z, Y).
+       rcnt(X, count(Y)) :- tc(X, Y).
+       has_reach(X) :- rcnt(X, _).
+       sink(X) :- n(X), !has_reach(X)."
+      "sink" 2)
+    ;; 39. Self-Join with Multiple Constants & Ground Check (idx=-2)
+    (check-oracle-src "39_ground_probe_step"
+      "e(1,2). e(2,3). e(3,1). e(2,4). e(4,2).
+       sym_edge(X, Y) :- e(X, Y), e(Y, X)."
+      "sym_edge" 2)
+    ;; 40. Arity-5 Tuple Relation & Multi-Way Join
+    (check-oracle-src "40_arity5_join"
+      "big(1, 2, 3, 4, 5). big(1, 2, 3, 4, 6). big(1, 2, 9, 4, 7).
+       filt(2, 3, 4).
+       hit(A, E) :- big(A, B, C, D, E), filt(B, C, D)."
+      "hit" 2)
+    ;; 41. Empty Program
+    (check-oracle-src "41_empty_program" "  % only comment\n " "" 0)
+    ;; 42. Facts-Only Program
+    (check-oracle-src "42_facts_only" "p(1, a). p(2, b). q(\"hi\")." "p" 2)))
+
+;; Builds a random directed graph program and checks Semi-Naive == Naive on TC + cycles + deg + unreachable.
+(def- gen-rand-edges ((seed i64) (i i64) (nedges i64) (nnodes i64) (p dl/DlProgram)) -> (pair i64 dl/DlProgram)
+  (if (fx>= i nedges)
+    (cons seed p)
+    (let* ((s1 (lcg seed))
+           (u (fxmod s1 nnodes))
+           (s2 (lcg s1))
+           (v (fxmod s2 nnodes)))
+      (gen-rand-edges s2 (fx+ i 1) nedges nnodes (dl/dl-add-int-fact2 p "e" u v)))))
+
+;; Adds node facts 0..nnodes-1 into p.
+(def- add-nodes ((i i64) (n i64) (p dl/DlProgram)) -> dl/DlProgram
+  (if (fx>= i n) p (add-nodes (fx+ i 1) n (dl/dl-add-fact p "n" (list (dl/dl-int i))))))
+
+;; Runs 20 deterministic randomized graph programs comparing Semi-Naive == Naive bit-for-bit.
+(def- suite-random-oracles ((acc TestAcc) (trial i64) (ntrials i64) (seed i64)) -> TestAcc
+  (if (fx>= trial ntrials)
+    acc
+    (let* ((nn (fx+ 5 (fxmod trial 6)))
+           (ne (fx+ 7 (fxmod (fx* trial 3) 12)))
+           (p0 (add-nodes 0 nn (dl/dl-empty)))
+           (pr (gen-rand-edges seed 0 ne nn p0))
+           (p1 (dl/dl-add-fact (cdr pr) "root" (list (dl/dl-int 0))))
+           ;; Build rules via programmatic builder API!
+           (r1 (dl/dl-rule "tc" (list (dl/dl-var "X") (dl/dl-var "Y"))
+                 (list (dl/dl-lit "e" (list (dl/dl-var "X") (dl/dl-var "Y")))) nil))
+           (r2 (if (fx= (fxmod trial 2) 0)
+                 (dl/dl-rule "tc" (list (dl/dl-var "X") (dl/dl-var "Y"))
+                   (list (dl/dl-lit "tc" (list (dl/dl-var "X") (dl/dl-var "Z")))
+                         (dl/dl-lit "tc" (list (dl/dl-var "Z") (dl/dl-var "Y")))) nil)
+                 (dl/dl-rule "tc" (list (dl/dl-var "X") (dl/dl-var "Y"))
+                   (list (dl/dl-lit "tc" (list (dl/dl-var "X") (dl/dl-var "Z")))
+                         (dl/dl-lit "e" (list (dl/dl-var "Z") (dl/dl-var "Y")))) nil)))
+           (r3 (dl/dl-rule "reach" (list (dl/dl-var "X"))
+                 (list (dl/dl-lit "root" (list (dl/dl-var "X")))) nil))
+           (r4 (dl/dl-rule "reach" (list (dl/dl-var "Y"))
+                 (list (dl/dl-lit "root" (list (dl/dl-var "X")))
+                       (dl/dl-lit "tc" (list (dl/dl-var "X") (dl/dl-var "Y")))) nil))
+           (r5 (dl/dl-rule "unreach" (list (dl/dl-var "X"))
+                 (list (dl/dl-lit "n" (list (dl/dl-var "X")))
+                       (dl/dl-neg "reach" (list (dl/dl-var "X")))) nil))
+           (r6 (dl/dl-rule-agg "outdeg" (list (dl/dl-ht-var "X") (dl/dl-agg-count "Y"))
+                 (list (dl/dl-lit "tc" (list (dl/dl-var "X") (dl/dl-var "Y")))) nil))
+           (p2 (dl/dl-add-rule (dl/dl-add-rule (dl/dl-add-rule
+                 (dl/dl-add-rule (dl/dl-add-rule (dl/dl-add-rule p1 r1) r2) r3) r4) r5) r6))
+           (acc1 (check-oracle-prog acc (cat "rand_oracle_" (str trial)) p2 "" -1)))
+      (suite-random-oracles acc1 (fx+ trial 1) ntrials (car pr)))))
+
+;; Tests dl-query API (bound, unbound, repeated variables, missing predicate, arity error) & builder == parse parity.
+(def- suite-query-and-builder ((acc TestAcc)) -> TestAcc
+  (let* ((src "e(1,2). e(2,3). e(3,1). e(3,4).
+               tc(X, Y) :- e(X, Y).
+               tc(X, Y) :- tc(X, Z), e(Z, Y).")
+         (db-r (dl/dl-eval-src src)))
+    (match db-r
+      ((r/Err e) (check acc "query_eval" nil e))
+      ((r/Ok db)
+       (let* ((q1 (dl/dl-query-list db "tc" (list (dl/dl-c-int 1) (dl/dl-var "Y"))))
+              (q2 (dl/dl-query-list db "tc" (list (dl/dl-var "X") (dl/dl-var "X"))))
+              (q3 (dl/dl-query-list db "missing" (list (dl/dl-var "X"))))
+              (q4 (dl/dl-query-list db "tc" (list (dl/dl-var "X"))))
+              (p-b (-> (dl/dl-empty)
+                     (dl/dl-add-int-fact2 "e" 1 2)
+                     (dl/dl-add-int-fact2 "e" 2 3)
+                     (dl/dl-add-int-fact2 "e" 3 1)
+                     (dl/dl-add-int-fact2 "e" 3 4)
+                     (dl/dl-add-rule (dl/dl-rule "tc" (list (dl/dl-var "X") (dl/dl-var "Y"))
+                                       (list (dl/dl-lit "e" (list (dl/dl-var "X") (dl/dl-var "Y")))) nil))
+                     (dl/dl-add-rule (dl/dl-rule "tc" (list (dl/dl-var "X") (dl/dl-var "Y"))
+                                       (list (dl/dl-lit "tc" (list (dl/dl-var "X") (dl/dl-var "Z")))
+                                             (dl/dl-lit "e" (list (dl/dl-var "Z") (dl/dl-var "Y")))) nil))))
+              (db-b (dl/dl-eval p-b)))
+         (-> acc
+           (check "query_bound_first"
+             (match q1 ((r/Ok rows) (fx= (len rows) 4)) (_ nil)) "4")
+           (check "query_repeated_var"
+             (match q2 ((r/Ok rows) (fx= (len rows) 3)) (_ nil)) "3")
+           (check "query_missing_pred"
+             (match q3 ((r/Ok rows) (null rows)) (_ nil)) "0")
+           (check "query_arity_mismatch"
+             (match q4 ((r/Err msg) (fx>= (string-find msg "arity" 0) 0)) (_ nil)) "err")
+           (check "builder_equals_parse"
+             (match db-b ((r/Ok d2) (equal (dl/dl-db-digest db) (dl/dl-db-digest d2))) (_ nil))
+             (sub (dl/dl-db-digest db) 0 16))))))))
+
+;; ---------------------------------------------------------------------------
+;; 2. Stratification, Range-Restriction Safety, Arity & Limit Rejections
+;; ---------------------------------------------------------------------------
+
+;; Verifies all invalid Datalog programs and limit violations return clean Err without raising.
+(def- suite-rejections ((acc TestAcc)) -> TestAcc
+  (let ((lim0 (dl/default-datalog-limits)))
+    (-> acc
+      (check-reject-src "rej_direct_neg_rec"
+        "d(1). p(X) :- d(X), !p(X)." "unstratifiable")
+      (check-reject-src "rej_indirect_neg_cycle"
+        "d(1). p(X) :- q(X). q(X) :- d(X), !r(X). r(X) :- p(X)." "unstratifiable")
+      (check-reject-src "rej_direct_agg_rec"
+        "p(1, 2). p(X, count(Y)) :- p(X, Y)." "unstratifiable")
+      (check-reject-src "rej_indirect_agg_cycle"
+        "b(1, 2). a(X, count(Y)) :- b(X, Y). b(X, Y) :- a(X, Y)." "unstratifiable")
+      (check-reject-src "rej_unsafe_head_var"
+        "q(1). p(X, Y) :- q(X)." "unsafe head")
+      (check-reject-src "rej_unsafe_head_wild"
+        "q(1). p(X, _) :- q(X)." "unsafe head")
+      (check-reject-src "rej_unsafe_neg_var"
+        "q(1). r(1,2). p(X) :- q(X), !r(X, Y)." "unsafe negated")
+      (check-reject-src "rej_unsafe_neg_wild"
+        "q(1). r(1,2). p(X) :- q(X), !r(X, _)." "unsafe negated")
+      (check-reject-src "rej_unsafe_filter_var"
+        "q(1). p(X) :- q(X), X != Y." "unsafe filter")
+      (check-reject-src "rej_unsafe_no_pos_body"
+        "p(X) :- X = 1." "unsafe head")
+      (check-reject-src "rej_unsafe_agg_var"
+        "q(1). p(X, count(Y)) :- q(X)." "unsafe aggregate")
+      (check-reject-src "rej_unsafe_var_fact"
+        "p(X)." "unsafe variable")
+      (check-reject-src "rej_agg_in_fact"
+        "p(count(X))." "aggregate")
+      (check-reject-src "rej_arity_fact_mismatch"
+        "e(1, 2). e(1, 2, 3)." "arity mismatch")
+      (check-reject-src "rej_arity_rule_mismatch"
+        "e(1, 2). p(X) :- e(X)." "arity mismatch")
+      (check-reject-src "rej_sum_non_int"
+        "a(foo). s(sum(X)) :- a(X)." "integer")
+      (check-reject-lim "rej_max_tuples"
+        "a(1). a(2). a(3). a(4). p(X, Y) :- a(X), a(Y)."
+        (dl/dataloglimits-with-max-tuples lim0 10) "max-tuples")
+      (check-reject-lim "rej_max_iters"
+        "e(1,2). e(2,3). e(3,4). e(4,5). e(5,6).
+         tc(X, Y) :- e(X, Y). tc(X, Y) :- tc(X, Z), e(Z, Y)."
+        (dl/dataloglimits-with-max-iters lim0 2) "max-iters")
+      (check-reject-lim "rej_max_rules"
+        "a(1). b(X) :- a(X). c(X) :- b(X)."
+        (dl/dataloglimits-with-max-rules lim0 1) "max-rules")
+      (check-reject-lim "rej_max_join_steps"
+        "a(1). a(2). a(3). a(4). a(5). p(X, Y) :- a(X), a(Y)."
+        (dl/dataloglimits-with-max-join-steps lim0 5) "max-join-steps")
+      (check-reject-lim "rej_max_atoms"
+        "a(1). a(2). a(3). a(4)."
+        (dl/dataloglimits-with-max-atoms lim0 2) "max-atoms")
+      (check-reject-lim "rej_negative_limit"
+        "a(1)."
+        (dl/dataloglimits-with-max-tuples lim0 -1) "non-negative"))))
+
+;; ---------------------------------------------------------------------------
+;; 3. First-Order Unification, Occurs Check & Bounded SLD Resolution
+;; ---------------------------------------------------------------------------
+
+;; Verifies unifying t1 and t2 succeeds and yields identical applied forms.
+(def- check-unify-ok ((acc TestAcc) (name str) (t1 u/Term) (t2 u/Term) (probe u/Term) (want str)) -> TestAcc
+  (match (u/unify t1 t2 (u/subst-empty))
+    ((r/Err e) (check acc name nil e))
+    ((r/Ok s)
+     (match (u/apply-subst s t1)
+       ((r/Err e) (check acc name nil e))
+       ((r/Ok a1)
+        (match (u/apply-subst s t2)
+          ((r/Err e) (check acc name nil e))
+          ((r/Ok a2)
+           (match (u/apply-subst s probe)
+             ((r/Err e) (check acc name nil e))
+             ((r/Ok ap)
+              (let ((fs (u/term-format ap)))
+                (check acc name (and (u/term-eq a1 a2) (equal fs want)) fs)))))))))))
+
+;; Verifies unify-all fails cleanly with error containing needle.
+(def- check-unify-err ((acc TestAcc) (name str) (eqs (list (pair u/Term u/Term))) (needle str)) -> TestAcc
+  (match (u/unify-all eqs (u/subst-empty))
+    ((r/Ok _) (check acc name nil "unexpected-ok"))
+    ((r/Err msg) (check acc name (fx>= (string-find msg needle 0) 0) msg))))
+
+;; Builds an n-level exponential Robinson DAG equation list: X0=f(X1,X1), ..., X_{n-1}=f(Xn,Xn), Xn=a.
+(def- build-exp-dag-eqs ((i i64) (n i64) (acc (list (pair u/Term u/Term)))) -> (list (pair u/Term u/Term))
+  (if (fx>= i n)
+    (reverse (cons (cons (u/t-var n) (u/t-atom "a")) acc))
+    (let ((nx (u/t-var (fx+ i 1))))
+      (build-exp-dag-eqs (fx+ i 1) n (cons (cons (u/t-var i) (u/t-app "f" (list nx nx))) acc)))))
+
+;; Tests Martelli-Montanari unification, occurs check, trailing undo, cyclic subst guard, and DAG blowup shield.
+(def- suite-unify ((acc TestAcc)) -> TestAcc
+  (let* ((x0 (u/t-var 0)) (x1 (u/t-var 1)) (x2 (u/t-var 2)) (x3 (u/t-var 3))
+         ;; Trailing undo test
+         (s0 (u/subst-bind (u/subst-empty) 0 (u/t-atom "a")))
+         (mk (u/subst-mark s0))
+         (s1 (u/subst-bind (u/subst-bind s0 1 (u/t-int 7)) 2 (u/t-atom "b")))
+         (s2 (u/subst-undo s1 mk))
+         (trail-ok (and (r/some-p (u/subst-lookup s2 0))
+                        (r/none-p (u/subst-lookup s2 1))
+                        (r/none-p (u/subst-lookup s2 2))
+                        (fx= (u/subst-trail-len s2) mk)))
+         ;; Hand-crafted cyclic substitution X0 -> f(X0)
+         (cyc-s (u/subst-bind (u/subst-empty) 0 (u/t-app "f" (list x0))))
+         (cyc-res (u/apply-subst cyc-s x0))
+         ;; 25-level exponential Robinson DAG: unify succeeds in O(N), apply-subst hits max-term-nodes!
+         (dag-eqs (build-exp-dag-eqs 0 25 nil))
+         (dag-u (u/unify-all dag-eqs (u/subst-empty)))
+         (dag-ok (match dag-u
+                   ((r/Err _) nil)
+                   ((r/Ok ds)
+                    (match (u/apply-subst-limits ds x0 (u/unifylimits-with-max-term-nodes (u/default-unify-limits) 500))
+                      ((r/Err msg) (fx>= (string-find msg "max-term-nodes" 0) 0))
+                      (_ nil)))))
+         ;; Term parser round-trip
+         (tp-ok (match (u/term-parse "f(X, g(a, -42), [1, 2 | Y])")
+                  ((r/Ok tm) (equal (u/term-format tm) "f(X0, g(a, -42), cons(1, cons(2, X1)))"))
+                  (_ nil))))
+    (-> acc
+      (check-unify-ok "u_simple_app"
+        (u/t-app "f" (list x0 (u/t-app "g" (list x1))))
+        (u/t-app "f" (list (u/t-atom "a") (u/t-app "g" (list (u/t-int 9)))))
+        (u/t-app "p" (list x0 x1)) "p(a, 9)")
+      (check-unify-ok "u_shared_vars"
+        (u/t-app "f" (list x0 x0 (u/t-app "h" (list x1))))
+        (u/t-app "f" (list (u/t-app "g" (list x2)) (u/t-app "g" (list (u/t-atom "k"))) (u/t-app "h" (list x2))))
+        (u/t-app "r" (list x0 x1 x2)) "r(g(k), k, k)")
+      (check-unify-ok "u_mm_nested"
+        (u/t-app "p" (list (u/t-app "f" (list x0)) (u/t-app "g" (list x1)) x2))
+        (u/t-app "p" (list x2 (u/t-app "g" (list (u/t-app "h" (list x0 (u/t-int 1))))) (u/t-app "f" (list (u/t-atom "z")))))
+        (u/t-app "out" (list x0 x1 x2)) "out(z, h(z, 1), f(z))")
+      (check-unify-err "u_occurs_direct"
+        (list (cons x0 (u/t-app "f" (list x0)))) "occurs check")
+      (check-unify-err "u_occurs_deep"
+        (list (cons x0 (u/t-app "f" (list (u/t-app "g" (list (u/t-app "h" (list x0)))))))) "occurs check")
+      (check-unify-err "u_occurs_mutual_2"
+        (list (cons x0 (u/t-app "f" (list x1))) (cons x1 (u/t-app "g" (list x0)))) "occurs check")
+      (check-unify-err "u_occurs_mutual_3"
+        (list (cons x0 (u/t-app "f" (list x1)))
+              (cons x1 (u/t-app "g" (list x2)))
+              (cons x2 (u/t-app "h" (list x0)))) "occurs check")
+      (check-unify-err "u_arity_mismatch"
+        (list (cons (u/t-app "f" (list (u/t-atom "a")))
+                    (u/t-app "f" (list (u/t-atom "a") (u/t-atom "b"))))) "arity mismatch")
+      (check-unify-err "u_functor_mismatch"
+        (list (cons (u/t-app "f" (list x0)) (u/t-app "g" (list x0)))) "functor mismatch")
+      (check-unify-err "u_atom_mismatch"
+        (list (cons (u/t-atom "a") (u/t-atom "b"))) "atom mismatch")
+      (check-unify-err "u_int_mismatch"
+        (list (cons (u/t-int 1) (u/t-int 2))) "integer mismatch")
+      (check-unify-err "u_shared_clash"
+        (list (cons (u/t-app "f" (list x0 x0))
+                    (u/t-app "f" (list (u/t-int 1) (u/t-int 2))))) "mismatch")
+      (check-unify-ok "u_var_chain"
+        (u/t-app "q" (list x0 x1 x2 x3))
+        (u/t-app "q" (list x1 x2 x3 (u/t-int 77)))
+        x0 "77")
+      (check "u_trail_undo" trail-ok "ok")
+      (check "u_cyclic_subst_guard"
+        (match cyc-res ((r/Err msg) (fx>= (string-find msg "cyclic" 0) 0)) (_ nil)) "cyclic")
+      (check "u_exp_dag_shield" dag-ok "shielded")
+      (check "u_term_parse_fmt" tp-ok "parsed"))))
+
+;; Formats list of solutions by applying each Subst to probe term.
+(def- format-sols ((sols (list u/Subst)) (probe u/Term) (acc (list str))) -> str
+  (if (null sols)
+    (string-join (reverse acc) ";")
+    (match (u/apply-subst (car sols) probe)
+      ((r/Ok tm) (format-sols (cdr sols) probe (cons (u/term-format tm) acc)))
+      ((r/Err e) (format-sols (cdr sols) probe (cons (cat "ERR:" e) acc))))))
+
+;; Builds a classic Prolog SLD program with append, reverse, member, select, permute, Peano add/mul, tree inorder, and cyclic graph path.
+(def- build-sld-demo-program () -> u/SldProgram
+  (let ((x (u/t-var 0)) (y (u/t-var 1)) (z (u/t-var 2)) (h (u/t-var 3))
+        (t1 (u/t-var 4)) (r (u/t-var 5)) (l (u/t-var 6)) (rr (u/t-var 7)))
+    (-> (u/sld-program-empty)
+      ;; append([], Y, Y).
+      (u/sld-add-fact (u/t-app "append" (list (u/t-nil) y y)))
+      ;; append([H|T], Y, [H|Z]) :- append(T, Y, Z).
+      (u/sld-add-clause (u/t-app "append" (list (u/t-cons h t1) y (u/t-cons h z)))
+        (list (u/t-app "append" (list t1 y z))))
+      ;; rev_acc([], Acc, Acc).
+      (u/sld-add-fact (u/t-app "rev_acc" (list (u/t-nil) y y)))
+      ;; rev_acc([H|T], Acc, R) :- rev_acc(T, [H|Acc], R).
+      (u/sld-add-clause (u/t-app "rev_acc" (list (u/t-cons h t1) y r))
+        (list (u/t-app "rev_acc" (list t1 (u/t-cons h y) r))))
+      ;; reverse(L, R) :- rev_acc(L, [], R).
+      (u/sld-add-clause (u/t-app "reverse" (list l r))
+        (list (u/t-app "rev_acc" (list l (u/t-nil) r))))
+      ;; member(X, [X|_]).
+      (u/sld-add-fact (u/t-app "member" (list x (u/t-cons x t1))))
+      ;; member(X, [_|T]) :- member(X, T).
+      (u/sld-add-clause (u/t-app "member" (list x (u/t-cons h t1)))
+        (list (u/t-app "member" (list x t1))))
+      ;; select(X, [X|T], T).
+      (u/sld-add-fact (u/t-app "select" (list x (u/t-cons x t1) t1)))
+      ;; select(X, [H|T], [H|R]) :- select(X, T, R).
+      (u/sld-add-clause (u/t-app "select" (list x (u/t-cons h t1) (u/t-cons h r)))
+        (list (u/t-app "select" (list x t1 r))))
+      ;; permute([], []).
+      (u/sld-add-fact (u/t-app "permute" (list (u/t-nil) (u/t-nil))))
+      ;; permute(L, [H|P]) :- select(H, L, R), permute(R, P).
+      (u/sld-add-clause (u/t-app "permute" (list l (u/t-cons h z)))
+        (list (u/t-app "select" (list h l r))
+              (u/t-app "permute" (list r z))))
+      ;; Peano add(zero, Y, Y). add(s(X), Y, s(Z)) :- add(X, Y, Z).
+      (u/sld-add-fact (u/t-app "add" (list (u/t-atom "zero") y y)))
+      (u/sld-add-clause (u/t-app "add" (list (u/t-app "s" (list x)) y (u/t-app "s" (list z))))
+        (list (u/t-app "add" (list x y z))))
+      ;; Peano mul(zero, _, zero). mul(s(X), Y, Z) :- mul(X, Y, R), add(R, Y, Z).
+      (u/sld-add-fact (u/t-app "mul" (list (u/t-atom "zero") y (u/t-atom "zero"))))
+      (u/sld-add-clause (u/t-app "mul" (list (u/t-app "s" (list x)) y z))
+        (list (u/t-app "mul" (list x y r))
+              (u/t-app "add" (list r y z))))
+      ;; Tree inorder(leaf, []). inorder(node(L, V, R), Res) :- inorder(L, LL), inorder(R, RL), append(LL, [V|RL], Res).
+      (u/sld-add-fact (u/t-app "inorder" (list (u/t-atom "leaf") (u/t-nil))))
+      (u/sld-add-clause (u/t-app "inorder" (list (u/t-app "node" (list l x rr)) z))
+        (list (u/t-app "inorder" (list l t1))
+              (u/t-app "inorder" (list rr r))
+              (u/t-app "append" (list t1 (u/t-cons x r) z))))
+      ;; Cyclic graph edges: a->b, b->a, b->c, c->d
+      (u/sld-add-fact (u/t-app "edge" (list (u/t-atom "a") (u/t-atom "b"))))
+      (u/sld-add-fact (u/t-app "edge" (list (u/t-atom "b") (u/t-atom "a"))))
+      (u/sld-add-fact (u/t-app "edge" (list (u/t-atom "b") (u/t-atom "c"))))
+      (u/sld-add-fact (u/t-app "edge" (list (u/t-atom "c") (u/t-atom "d"))))
+      ;; path(X, Y) :- edge(X, Y). path(X, Y) :- edge(X, Z), path(Z, Y).
+      (u/sld-add-clause (u/t-app "path" (list x y))
+        (list (u/t-app "edge" (list x y))))
+      (u/sld-add-clause (u/t-app "path" (list x y))
+        (list (u/t-app "edge" (list x z))
+              (u/t-app "path" (list z y))))
+      ;; Infinite relation nat(zero). nat(s(X)) :- nat(X). and loop(X) :- loop(X).
+      (u/sld-add-fact (u/t-app "nat" (list (u/t-atom "zero"))))
+      (u/sld-add-clause (u/t-app "nat" (list (u/t-app "s" (list x))))
+        (list (u/t-app "nat" (list x))))
+      (u/sld-add-clause (u/t-app "loop" (list x))
+        (list (u/t-app "loop" (list x)))))))
+
+;; Verifies SLD resolution on append, reverse, member, permute, Peano arithmetic, trees, graphs, and budgets.
+(def- suite-sld ((acc TestAcc)) -> TestAcc
+  (let* ((prog (build-sld-demo-program))
+         (v0 (u/t-var 0)) (v1 (u/t-var 1))
+         (l12 (u/t-list (list (u/t-int 1) (u/t-int 2))))
+         (l34 (u/t-list (list (u/t-int 3) (u/t-int 4))))
+         (l123 (u/t-list (list (u/t-int 1) (u/t-int 2) (u/t-int 3))))
+         (l1234 (u/t-list (list (u/t-int 1) (u/t-int 2) (u/t-int 3) (u/t-int 4))))
+         (tree (u/t-app "node"
+                 (list (u/t-app "node" (list (u/t-atom "leaf") (u/t-int 1) (u/t-atom "leaf")))
+                       (u/t-int 2)
+                       (u/t-app "node" (list (u/t-atom "leaf") (u/t-int 3) (u/t-atom "leaf"))))))
+         (r-app (u/sld-query prog (u/t-app "append" (list l12 l34 v0))))
+         (r-splits (u/sld-query-all prog (u/t-app "append" (list v0 v1 l123))))
+         (r-rev (u/sld-query prog (u/t-app "reverse" (list l1234 v0))))
+         (r-mem (u/sld-query-all prog (u/t-app "member" (list v0 (u/t-list (list (u/t-atom "a") (u/t-atom "b") (u/t-atom "c")))))))
+         (r-perm (u/sld-query-all prog (u/t-app "permute" (list l123 v0))))
+         (r-add (u/sld-query prog (u/t-app "add" (list (u/t-peano 2) (u/t-peano 3) v0))))
+         (r-sub (u/sld-query prog (u/t-app "add" (list v0 (u/t-peano 2) (u/t-peano 5)))))
+         (r-mul (u/sld-query prog (u/t-app "mul" (list (u/t-peano 3) (u/t-peano 4) v0))))
+         (r-tree (u/sld-query prog (u/t-app "inorder" (list tree v0))))
+         (r-path (u/sld-query-limits prog (u/t-app "path" (list (u/t-atom "a") (u/t-atom "d")))
+                   (u/unifylimits-with-max-depth (u/default-unify-limits) 6)))
+         (r-nat5 (u/sld-query-all-limits prog (u/t-app "nat" (list v0))
+                   (u/unifylimits-with-max-solutions (u/default-unify-limits) 5)))
+         (r-loop-d (u/sld-query-limits prog (u/t-app "loop" (list (u/t-int 1)))
+                     (u/unifylimits-with-max-depth (u/default-unify-limits) 8)))
+         (r-loop-s (u/sld-query-limits prog (u/t-app "loop" (list (u/t-int 1)))
+                     (u/unifylimits-with-max-steps (u/default-unify-limits) 20))))
+    (-> acc
+      (check "sld_append_fwd"
+        (match r-app
+          ((r/Ok (r/Some s))
+           (match (u/apply-subst s v0) ((r/Ok tm) (u/term-eq tm l1234)) (_ nil)))
+          (_ nil)) "1234")
+      (check "sld_append_splits"
+        (match r-splits
+          ((r/Ok sols) (fx= (len sols) 4))
+          (_ nil))
+        (match r-splits ((r/Ok sols) (format-sols sols (u/t-app "p" (list v0 v1)) nil)) (_ "err")))
+      (check "sld_reverse"
+        (match r-rev
+          ((r/Ok (r/Some s))
+           (match (u/apply-subst s v0)
+             ((r/Ok tm) (u/term-eq tm (u/t-list (list (u/t-int 4) (u/t-int 3) (u/t-int 2) (u/t-int 1)))))
+             (_ nil)))
+          (_ nil)) "4321")
+      (check "sld_member_all"
+        (match r-mem
+          ((r/Ok sols) (and (fx= (len sols) 3) (equal (format-sols sols v0 nil) "a;b;c")))
+          (_ nil)) "a;b;c")
+      (check "sld_permute_6"
+        (match r-perm
+          ((r/Ok sols) (fx= (len sols) 6))
+          (_ nil))
+        (match r-perm ((r/Ok sols) (format-sols sols v0 nil)) (_ "err")))
+      (check "sld_peano_add"
+        (match r-add
+          ((r/Ok (r/Some s))
+           (match (u/apply-subst s v0)
+             ((r/Ok tm) (match (u/t-peano-to-int tm) ((r/Some k) (fx= k 5)) (_ nil)))
+             (_ nil)))
+          (_ nil)) "5")
+      (check "sld_peano_sub"
+        (match r-sub
+          ((r/Ok (r/Some s))
+           (match (u/apply-subst s v0)
+             ((r/Ok tm) (match (u/t-peano-to-int tm) ((r/Some k) (fx= k 3)) (_ nil)))
+             (_ nil)))
+          (_ nil)) "3")
+      (check "sld_peano_mul"
+        (match r-mul
+          ((r/Ok (r/Some s))
+           (match (u/apply-subst s v0)
+             ((r/Ok tm) (match (u/t-peano-to-int tm) ((r/Some k) (fx= k 12)) (_ nil)))
+             (_ nil)))
+          (_ nil)) "12")
+      (check "sld_tree_inorder"
+        (match r-tree
+          ((r/Ok (r/Some s))
+           (match (u/apply-subst s v0) ((r/Ok tm) (u/term-eq tm l123)) (_ nil)))
+          (_ nil)) "123")
+      (check "sld_cyclic_graph_path"
+        (match r-path ((r/Ok (r/Some _)) t) (_ nil)) "found")
+      (check "sld_max_solutions_nat5"
+        (match r-nat5 ((r/Ok sols) (fx= (len sols) 5)) (_ nil))
+        (match r-nat5 ((r/Ok sols) (format-sols sols v0 nil)) (_ "err")))
+      (check "sld_max_depth_loop"
+        (match r-loop-d ((r/Err msg) (fx>= (string-find msg "max-depth" 0) 0)) (_ nil)) "max-depth")
+      (check "sld_max_steps_loop"
+        (match r-loop-s ((r/Err msg) (fx>= (string-find msg "max-steps" 0) 0)) (_ nil)) "max-steps"))))
+
+;; Builds w_k(k*100, k*100+1, ..., k*100+width-1) facts and p(...) :- w0(...), ..., w_{n-1}(...) rule for C1 test.
+(def- build-wide-var-src ((nlits i64) (width i64) (i i64) (sb-f !strbuf) (sb-b !strbuf)) -> str
+  (if (fx>= i nlits)
+    (let* ((last-v (fx- (fx* nlits width) 1))
+           (head (cat "p(X0, X1, X" (str last-v) ") :- ")))
+      (cat (strbuf-to-str sb-f) head (strbuf-to-str sb-b) ".\n"))
+    (let* ((base (fx* i 100))
+           (vbase (fx* i width))
+           ((sb-f1 !strbuf) (strbuf-push-str! sb-f (cat "w" (str i) "(")))
+           ((sb-b1 !strbuf) (strbuf-push-str! (if (fx> i 0) (strbuf-push-str! sb-b ", ") sb-b)
+                              (cat "w" (str i) "(")))
+           ((sb-f2 !strbuf) (push-int-seq sb-f1 base 0 width))
+           ((sb-f3 !strbuf) (strbuf-push-str! sb-f2 ").\n"))
+           ((sb-b2 !strbuf) (push-var-seq sb-b1 vbase 0 width))
+           ((sb-b3 !strbuf) (strbuf-push-byte! sb-b2 41)))
+      (build-wide-var-src nlits width (fx+ i 1) sb-f3 sb-b3))))
+
+;; Appends base, base+1, ..., base+w-1 comma-separated into sb.
+(def- push-int-seq ((sb !strbuf) (base i64) (j i64) (w i64)) -> !strbuf
+  (if (fx>= j w)
+    sb
+    (let* (((sb1 !strbuf) (if (fx> j 0) (strbuf-push-str! sb ", ") sb))
+           ((sb2 !strbuf) (strbuf-push-str! sb1 (str (fx+ base j)))))
+      (push-int-seq sb2 base (fx+ j 1) w))))
+
+;; Appends X{vbase}, ..., X{vbase+w-1} comma-separated into sb.
+(def- push-var-seq ((sb !strbuf) (vbase i64) (j i64) (w i64)) -> !strbuf
+  (if (fx>= j w)
+    sb
+    (let* (((sb1 !strbuf) (if (fx> j 0) (strbuf-push-str! sb ", ") sb))
+           ((sb2 !strbuf) (strbuf-push-str! sb1 (cat "X" (str (fx+ vbase j))))))
+      (push-var-seq sb2 vbase (fx+ j 1) w))))
+
+;; Builds a shared binary DAG f(d', d') of depth k in O(k) steps.
+(def- build-shared-dag ((k i64) (acc u/Term)) -> u/Term
+  (if (fx<= k 0) acc (build-shared-dag (fx- k 1) (u/t-app "f" (list acc acc)))))
+
+;; Adds n edge(i, i+1) facts to an SldProgram.
+(def- sld-add-chain ((p u/SldProgram) (i i64) (n i64)) -> u/SldProgram
+  (if (fx>= i n)
+    p
+    (sld-add-chain (u/sld-add-fact p (u/t-app "edge" (list (u/t-int i) (u/t-int (fx+ i 1)))))
+      (fx+ i 1) n)))
+
+;; Builds a list of n copies of term tm.
+(def- repeat-term ((n i64) (tm u/Term) (acc (list u/Term))) -> (list u/Term)
+  (if (fx<= n 0) acc (repeat-term (fx- n 1) tm (cons tm acc))))
+
+;; Builds a wide Datalog program with nfacts base facts and naggs single-tuple aggregate rules for M6.
+(def- add-m6-facts ((p dl/DlProgram) (i i64) (n i64)) -> dl/DlProgram
+  (if (fx>= i n) p (add-m6-facts (dl/dl-add-int-fact2 p "big" i (fx+ i 1)) (fx+ i 1) n)))
+
+;; Adds naggs single-tuple aggregate rules reading one-row relation seed(X, Y).
+(def- add-m6-aggs ((p dl/DlProgram) (i i64) (n i64)) -> dl/DlProgram
+  (if (fx>= i n)
+    p
+    (let ((rl (dl/dl-rule-agg (cat "ag" (str i)) (list (dl/dl-ht-var "X") (dl/dl-agg-count "Y"))
+                (list (dl/dl-lit "seed" (list (dl/dl-var "X") (dl/dl-var "Y")))) nil)))
+      (add-m6-aggs (dl/dl-add-rule p rl) (fx+ i 1) n))))
+
+;; Checks that Result res is an Err whose message contains substr.
+(def- (check-err a) ((acc TestAcc) (name str) (res (r/Result a str)) (substr str)) -> TestAcc
+  (match res
+    ((r/Err msg) (check acc name (fx>= (string-find msg substr 0) 0) substr))
+    ((r/Ok _) (check acc name nil "unexpected-ok"))))
+
+;; Adversarial review regressions part 1: Datalog (C1, H2, M3, M6, L1, L2, L3).
+(def- suite-rev-dl ((acc TestAcc)) -> TestAcc
+  (let* ((src256 (build-wide-var-src 8 32 0 (strbuf-new 256) (strbuf-new 256)))
+         (src257 (cat src256
+                   "w8(800). p2(X0, X256) :- w0(X0,X1,X2,X3,X4,X5,X6,X7,X8,X9,X10,X11,X12,X13,X14,X15,X16,X17,X18,X19,X20,X21,X22,X23,X24,X25,X26,X27,X28,X29,X30,X31),"
+                   "w1(X32,X33,X34,X35,X36,X37,X38,X39,X40,X41,X42,X43,X44,X45,X46,X47,X48,X49,X50,X51,X52,X53,X54,X55,X56,X57,X58,X59,X60,X61,X62,X63),"
+                   "w2(X64,X65,X66,X67,X68,X69,X70,X71,X72,X73,X74,X75,X76,X77,X78,X79,X80,X81,X82,X83,X84,X85,X86,X87,X88,X89,X90,X91,X92,X93,X94,X95),"
+                   "w3(X96,X97,X98,X99,X100,X101,X102,X103,X104,X105,X106,X107,X108,X109,X110,X111,X112,X113,X114,X115,X116,X117,X118,X119,X120,X121,X122,X123,X124,X125,X126,X127),"
+                   "w4(X128,X129,X130,X131,X132,X133,X134,X135,X136,X137,X138,X139,X140,X141,X142,X143,X144,X145,X146,X147,X148,X149,X150,X151,X152,X153,X154,X155,X156,X157,X158,X159),"
+                   "w5(X160,X161,X162,X163,X164,X165,X166,X167,X168,X169,X170,X171,X172,X173,X174,X175,X176,X177,X178,X179,X180,X181,X182,X183,X184,X185,X186,X187,X188,X189,X190,X191),"
+                   "w6(X192,X193,X194,X195,X196,X197,X198,X199,X200,X201,X202,X203,X204,X205,X206,X207,X208,X209,X210,X211,X212,X213,X214,X215,X216,X217,X218,X219,X220,X221,X222,X223),"
+                   "w7(X224,X225,X226,X227,X228,X229,X230,X231,X232,X233,X234,X235,X236,X237,X238,X239,X240,X241,X242,X243,X244,X245,X246,X247,X248,X249,X250,X251,X252,X253,X254,X255),"
+                   "w8(X256).\n"))
+         (src480 (build-wide-var-src 15 32 0 (strbuf-new 512) (strbuf-new 512)))
+         (w60 1152921504606846976)
+         (w62 4611686018427387904)
+         (wn63 -9223372036854775808)
+         (w1e30 1000000000000000000000000000000)
+         (p-wide-dl (dl/dl-add-int-fact2 (dl/dl-add-fact (dl/dl-empty) "a" (list (dl/dl-int w60))) "b" w62 wn63))
+         (l-wide-dl (dl/dataloglimits-with-max-tuples (dl/default-datalog-limits) w1e30))
+         (m6-prog (add-m6-aggs (dl/dl-add-int-fact2 (add-m6-facts (dl/dl-empty) 0 500) "seed" 1 2) 0 40))
+         (r-m6-ok (dl/dl-eval m6-prog))
+         (r-m6-lim (dl/dl-eval-limits m6-prog
+                     (dl/dataloglimits-with-max-join-steps (dl/default-datalog-limits) 20)))
+         (db-sm (match (dl/dl-eval-src "a(1).") ((r/Ok d) d) ((r/Err _) (ast/make-dldb (ast/interner-empty) (vec) (map) (vec) 0 0 0))))
+         (db-lg (match (dl/dl-eval-src "a(1). a(2). a(3). a(4). a(5).") ((r/Ok d) d) ((r/Err _) db-sm)))
+         (cross-rows (match (dl/dl-query-rel db-lg "a") ((r/Some rl) (dl/dl-rel-sorted-rows db-sm rl)) ((r/None) nil)))
+         (bad-plan (ast/make-dlplan (ast/interner-empty) (vec (ast/make-dlpredmeta 0 "p" 1)) (put (map) "p" 0)
+                     (vec (ast/make-dlfactrow 99 (i32-vec-make 1 0))) (vec) (vec)))
+         (dg-int (match (dl/dl-eval (dl/dl-add-fact (dl/dl-empty) "p" (list (dl/dl-int 1)))) ((r/Ok d) (dl/dl-db-digest d)) ((r/Err _) "")))
+         (dg-sym (match (dl/dl-eval (dl/dl-add-fact (dl/dl-empty) "p" (list (dl/dl-sym "1")))) ((r/Ok d) (dl/dl-db-digest d)) ((r/Err _) "")))
+         (dg-ab2 (match (dl/dl-eval (dl/dl-add-fact (dl/dl-empty) "p" (list (dl/dl-sym "a") (dl/dl-sym "b")))) ((r/Ok d) (dl/dl-db-digest d)) ((r/Err _) "")))
+         (dg-ab1 (match (dl/dl-eval (dl/dl-add-fact (dl/dl-empty) "p" (list (dl/dl-sym "a, b")))) ((r/Ok d) (dl/dl-db-digest d)) ((r/Err _) ""))))
+    (-> acc
+      (check-oracle-src "rev_c1_256_vars_ok" src256 "p" 1)
+      (check-err "rev_c1_257_vars_err" (dl/dl-eval-src src257) "256")
+      (check-err "rev_c1_480_vars_err" (dl/dl-eval-src src480) "256")
+      (check-oracle-src "rev_h2_rec_agg_direct"
+        "e(a, 1). e(a, 2). e(b, 3). p(X, count(Y)) :- e(X, Y). p(X, Y) :- p(Y, X)." "p" 4)
+      (check-oracle-src "rev_h2_rec_agg_mutual"
+        "e(a, 1). e(a, 2). p(X, sum(Y)) :- e(X, Y). q(Y, X) :- p(X, Y). p(X, Y) :- q(X, Y)." "p" 2)
+      (check-oracle-src "rev_h2_chained_agg_cmp"
+        "e(a, 1). e(a, 2). e(b, 3). c(X, count(Y)) :- e(X, Y). hi(X) :- c(X, N), N > 1. tot(sum(N)) :- c(X, N)." "tot" 1)
+      (check-err "rev_m3_dl_wide_atom" (dl/dl-eval p-wide-dl) "61-bit fixnum")
+      (check-err "rev_m3_dl_wide_limit" (dl/dl-eval-src-limits "a(1)." l-wide-dl) "61-bit fixnum")
+      (check "rev_m6_agg_steps_charged"
+        (match r-m6-ok ((r/Ok d) (and (fx= (dl/dl-rel-count d "ag39") 1) (fx>= (dl/dl-db-join-steps d) 80))) (_ nil)) "ok")
+      (check-err "rev_m6_agg_steps_enforced" r-m6-lim "max-join-steps")
+      (check-oracle-src "rev_l1_wild_no_capture"
+        "a(1). a(2). e(1,5). e(2,6). f(5). p(X) :- a(X), e(X,_), f(__w_0)." "p" 2)
+      (check-err "rev_l1_wild_neg_unsafe"
+        (dl/dl-eval-src "a(1). e(1,5). f(5). p(X) :- a(X), e(X, __unsafe_w_0), !f(_).") "unsafe")
+      (check "rev_l2_cross_db_safe" (null cross-rows) "nil")
+      (check-err "rev_l2_malformed_plan" (dl/dl-eval-plan bad-plan (dl/default-datalog-limits)) "malformed")
+      (check "rev_l3_digest_distinct"
+        (and (not (equal dg-int "")) (not (equal dg-int dg-sym)) (not (equal dg-ab2 dg-ab1))) "distinct"))))
+
+;; Adversarial review regressions part 2: Unification & SLD (M3, M4, M5, L4, L6).
+(def- suite-rev-unify ((acc TestAcc)) -> TestAcc
+  (let* ((w60 1152921504606846976)
+         (w62 4611686018427387904)
+         (wn63 -9223372036854775808)
+         (w1e30 1000000000000000000000000000000)
+         (l-wide-u (u/unifylimits-with-max-steps (u/default-unify-limits) w62))
+         (u-wide-s (u/subst-undo (u/subst-bind (u/subst-empty) w60 (u/t-int w1e30)) wn63))
+         (max-fx 1152921504606846975)
+         (min-fx -1152921504606846976)
+         (sld-ovf-p (-> (u/sld-program-empty)
+                      (u/sld-add-fact (u/t-app "q" (list (u/t-var 0) (u/t-atom "b"))))
+                      (u/sld-add-fact (u/t-app "s" (list (u/t-atom "c"))))))
+         (r-ovf (u/sld-query-goals-limits sld-ovf-p
+                  (list (u/t-app "q" (list (u/t-var max-fx) (u/t-var min-fx)))
+                        (u/t-app "s" (list (u/t-var max-fx))))
+                  (u/default-unify-limits)))
+         (r-hi-var (u/sld-query sld-ovf-p (u/t-app "s" (list (u/t-var 100000)))))
+         (chain-p (-> (sld-add-chain (u/sld-program-empty) 0 150)
+                    (u/sld-add-clause (u/t-app "path" (list (u/t-var 0) (u/t-var 1)))
+                      (list (u/t-app "edge" (list (u/t-var 0) (u/t-var 1)))))
+                    (u/sld-add-clause (u/t-app "path" (list (u/t-var 0) (u/t-var 1)))
+                      (list (u/t-app "edge" (list (u/t-var 0) (u/t-var 2)))
+                            (u/t-app "path" (list (u/t-var 2) (u/t-var 1)))))))
+         (r-chain-s (u/sld-query chain-p (u/t-app "path" (list (u/t-int 0) (u/t-int 150)))))
+         (r-chain-d (u/sld-query-limits chain-p (u/t-app "path" (list (u/t-int 0) (u/t-int 150)))
+                      (u/unifylimits-with-max-steps (u/default-unify-limits) 1000000)))
+         (g-p (u/sld-add-fact (u/sld-program-empty) (u/t-atom "g")))
+         (r-g200 (u/sld-query-goals-limits g-p (repeat-term 200 (u/t-atom "g") nil) (u/default-unify-limits)))
+         (nat-p (-> (u/sld-program-empty)
+                  (u/sld-add-fact (u/t-app "nat" (list (u/t-atom "z"))))
+                  (u/sld-add-clause (u/t-app "nat" (list (u/t-app "s" (list (u/t-var 0)))))
+                    (list (u/t-app "nat" (list (u/t-var 0)))))))
+         (r-nat200 (u/sld-query-all-limits nat-p (u/t-app "nat" (list (u/t-var 0)))
+                     (u/unifylimits-with-max-solutions (u/default-unify-limits) 200)))
+         (dag60a (build-shared-dag 60 (u/t-atom "a")))
+         (dag60b (build-shared-dag 60 (u/t-atom "a")))
+         (r-eq-lim (u/term-eq-limits dag60a dag60b
+                     (u/unifylimits-with-max-steps (u/default-unify-limits) 1000)))
+         (s4a (u/subst-bind (u/subst-empty) 0 (u/t-atom "first")))
+         (mk4 (u/subst-mark s4a))
+         (s4b (u/subst-undo (u/subst-bind s4a 0 (u/t-atom "second")) mk4))
+         (big-t (u/t-peano 300))
+         (big-p (u/sld-add-fact (u/sld-program-empty) (u/t-app "big" (list (u/t-var 0) big-t))))
+         (r-ren-lim (u/sld-query-limits big-p (u/t-app "big" (list (u/t-var 1) (u/t-var 2)))
+                      (u/unifylimits-with-max-steps (u/default-unify-limits) 100))))
+    (-> acc
+      (check-err "rev_m3_u_wide_limit" (u/unify-limits (u/t-var 0) (u/t-int w1e30) (u/subst-empty) l-wide-u) "61-bit fixnum")
+      (check "rev_m3_u_wide_subst_peano"
+        (and (match (u/subst-lookup u-wide-s w60) ((r/None) t) (_ nil))
+             (u/term-eq (u/t-peano wn63) (u/t-atom "zero"))
+             (u/term-eq (u/t-peano w1e30) (u/t-atom "zero"))
+             (match (u/occurs-in? w60 (u/t-app "f" (list (u/t-var w60))) (u/subst-empty))
+               ((r/Ok found) found) (_ nil)))
+        "wide-ok")
+      (check "rev_m3_sld_fresh_overflow"
+        (match r-ovf
+          ((r/Ok sols)
+           (and (fx= (len sols) 1)
+                (match (u/apply-subst (car sols) (u/t-app "ans" (list (u/t-var max-fx) (u/t-var min-fx))))
+                  ((r/Ok tm) (u/term-eq tm (u/t-app "ans" (list (u/t-atom "c") (u/t-atom "b")))))
+                  (_ nil))))
+          (_ nil)) "ans(c,b)")
+      (check "rev_m3_sld_high_var_id"
+        (match r-hi-var
+          ((r/Ok (r/Some s))
+           (match (u/apply-subst s (u/t-var 100000)) ((r/Ok tm) (u/term-eq tm (u/t-atom "c"))) (_ nil)))
+          (_ nil)) "c")
+      (check-err "rev_m4_sld_chain150_steps" r-chain-s "max-steps")
+      (check-err "rev_m4_sld_chain150_depth" r-chain-d "max-depth")
+      (check-err "rev_m4_sld_200_goals_depth" r-g200 "max-depth")
+      (check-err "rev_m4_sld_nat200_depth" r-nat200 "max-depth")
+      (check "rev_m5_dag60_term_eq_fast" (u/term-eq dag60a dag60a) "t")
+      (check-err "rev_m5_dag60_distinct_budget" r-eq-lim "max-steps")
+      (check "rev_l4_undo_restore"
+        (match (u/subst-lookup s4b 0) ((r/Some tm) (u/term-eq tm (u/t-atom "first"))) (_ nil)) "first")
+      (check-err "rev_l6_sld_rename_steps" r-ren-lim "max-steps"))))
+
+;; Main pure entrypoint returning canonical status string + SHA-256 parity digest.
+(def main () -> str
+  (let* ((acc0 (make-testacc 0 0 "" nil))
+         (acc1 (suite-oracles-a acc0))
+         (acc2 (suite-oracles-b acc1))
+         (acc3 (suite-oracles-c acc2))
+         (acc4 (suite-random-oracles acc3 0 20 1337))
+         (acc5 (suite-query-and-builder acc4))
+         (acc6 (suite-rejections acc5))
+         (acc7 (suite-unify acc6))
+         (acc8 (suite-sld acc7))
+         (acc9 (suite-rev-dl acc8))
+         (accf (suite-rev-unify acc9))
+         (digest (ast/dl-bytes-hex (sha256 (string-join (reverse (testacc-log accf)) "")))))
+    (if (fx= (testacc-failed accf) 0)
+      (cat "ALL_TESTS_PASSED " (str (testacc-passed accf)) " checks DIGEST=" digest)
+      (cat "FAILED " (str (testacc-failed accf)) "/" (str (fx+ (testacc-passed accf) (testacc-failed accf)))
+           " first=" (testacc-first-fail accf) " DIGEST=" digest))))

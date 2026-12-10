@@ -1,0 +1,1002 @@
+;;; tools/crypto/mldsa65_leaf.aln -- Freestanding Typed Alien-S FIPS 204 ML-DSA-65 verification leaf (`cap_mldsa65_verify`).
+;;; Implements the AlienOS Capstone V2.1 Section 2.5 C-PQ1 ABI (`cap_mldsa65_verify`) in pure integer-GPR
+;;; Typed Alien-S (zero heap, zero GC, zero SSE/AVX, zero red-zone, zero constant pool, zero external calls),
+;;; passing `build/alien-ir-verify --strict-unpriv` on both x86-64 and AArch64.
+;;;
+;;; Pinned ABI (Section 2.5):
+;;;   int64_t cap_mldsa65_verify(const uint8_t *pk, uint64_t pk_len,
+;;;                              const uint8_t *msg_and_sig, uint64_t total_len,
+;;;                              uint8_t *scratch, uint64_t scratch_len);
+;;;   - pk_len == 1952 (rho[32] || t1_packed[1920])
+;;;   - msg_and_sig = u32_le(msg_len) || msg[msg_len] || sig[3309]
+;;;   - Normatively pinned FIPS 204 pure context: ctx = "AOSTS1" (0x00 || 0x06 || "AOSTS1")
+;;;   - scratch_len >= 16384 (caller supplies static u8 cap_pq_scratch[65536]; zeroed on return for 0/1)
+;;;   - Returns: 0 valid, 1 invalid signature or malformed length, 2 insufficient scratch (untouched)
+;;;
+;;; Scratch layout (12,288 B peak used inside CAP_MLDSA65_SCRATCH_MIN = 16,384 B):
+;;;   [0..200)       Keccak-f[1600] state st[25 x u64]
+;;;   [200..240)     Keccak theta parity C[5 x u64]
+;;;   [240..432)     Keccak round constants RC[24 x u64] (LFSR-initialized, zero constant pool)
+;;;   [432..456)     Keccak pi permutation indices pi[24 x u8]
+;;;   [456..480)     Keccak rho rotation offsets rho[24 x u8]
+;;;   [480..544)     tr = SHAKE256(pk, 64)
+;;;   [544..608)     mu = SHAKE256(tr || 0x00 || 0x06 || "AOSTS1" || msg, 64)
+;;;   [760..764)     SHAKE sponge cursor pos (u32)
+;;;   [764..768)     SHAKE sponge rate (u32: 168 for SHAKE128, 136 for SHAKE256)
+;;;   [768..1792)    FIPS 204 centered Montgomery twiddles zetas[256 x i32] (Montgomery-loop initialized)
+;;;   [1792..2816)   c_ntt[256 x i32] (NTT(SampleInBall(c_tilde, tau=49)))
+;;;   [2816..7936)   z_ntt[5][256 x i32] (unpacked z[0..4], norm-checked, then NTT)
+;;;   [7936..8960)   acc_w[256 x i32] (per-row A*z - c*t1*2^13 accumulator, then INTT)
+;;;   [8960..9984)   poly_tmp[256 x i32] (streamed A[i][j] via RejNTTPoly, then NTT(t1[i] << 13))
+;;;   [9984..10752)  w1_packed[6 * 128 = 768 B] (4-bit packed UseHint(h[i], w'_i))
+;;;   [10752..12288) h_bits[6 * 256 = 1536 B] (decoded canonical hint bits)
+;;;
+;;; Self-contained emitter: depends only on `src/xa_compiler_all.aln` (zero examples/ or bench/ imports).
+
+;; Part 1a: Scratch zeroization and algebraic table initialization (RC[24], pi[24], rho[24], zetas[256]).
+(def xa-mldsa65-init-src ()
+  '(;; Zeroes scratch[0..n) in 8-byte words plus trailing bytes. Safe for any 0 <= n <= len(scratch).
+    (def mldsa65_zero_scratch ((scratch (slice u8 mut)) (n i64)) -> i64
+      (if (or (< n 0) (< (len scratch) n)) (return 1))
+      (let ((i i64 0)
+            (lim8 i64 (- n 8)))
+        (while (<= i lim8)
+          (put-u64! scratch i 0)
+          (set! i (+ i 8)))
+        (while (< i n)
+          (put! scratch i 0)
+          (set! i (+ i 1)))
+        (return 0)))
+
+    ;; Initializes Keccak RC[24], pi[24], rho[24], and FIPS 204 centered Montgomery zetas[256] in scratch.
+    (def mldsa65_init_tables ((scratch (slice u8 mut))) -> i64
+      (if (< (len scratch) 16384) (return 1))
+      ;; Keccak-f[1600] 24 round constants via FIPS 202 7-bit LFSR.
+      (let ((st i64 1)
+            (r i64 0))
+        (while (< r 24)
+          (let ((rc i64 0)
+                (j i64 0))
+            (while (< j 7)
+              (if (!= (bit-and st 1) 0)
+                (set! rc (bit-or rc (shl 1 (- (shl 1 j) 1)))))
+              (let ((hi i64 (bit-and st 128)))
+                (set! st (bit-and (shl st 1) 255))
+                (if (!= hi 0) (set! st (bit-xor st 113))))
+              (set! j (+ j 1)))
+            (put-u64! scratch (+ 240 (shl r 3)) rc))
+          (set! r (+ r 1))))
+      ;; Keccak rho rotation offsets (all in 1..62) and pi lane cycle starting from (1, 0).
+      (let ((x i64 1)
+            (y i64 0)
+            (idx i64 0))
+        (while (< idx 24)
+          (let ((nx i64 y)
+                (ny i64 (+ (+ x x) (+ (+ y y) y))))
+            (while (>= ny 5) (set! ny (- ny 5)))
+            (put! scratch (+ 432 idx) (+ nx (+ ny (+ ny (+ ny (+ ny ny))))))
+            (put! scratch (+ 456 idx) (bit-and (shr (* (+ idx 1) (+ idx 2)) 1) 63))
+            (set! x nx)
+            (set! y ny))
+          (set! idx (+ idx 1))))
+      ;; FIPS 204 centered Montgomery twiddles zetas[BitRev8(k)] = center(1753^k * 2^32 mod q), division-free.
+      (let ((cur i64 -4186625)
+            (k i64 0))
+        (while (< k 256)
+          (let ((rev i64 0)
+                (tmp i64 k)
+                (b i64 0))
+            (while (< b 8)
+              (set! rev (bit-or (shl rev 1) (bit-and tmp 1)))
+              (set! tmp (shr tmp 1))
+              (set! b (+ b 1)))
+            (let ((c i64 (- cur (* (sar (+ cur 4194304) 23) 8380417))))
+              (if (> c 4190208) (set! c (- c 8380417)))
+              (if (< c -4190208) (set! c (+ c 8380417)))
+              (put-u32! scratch (+ 768 (shl rev 2)) (bit-and c 4294967295))))
+          (let* ((p i64 (* cur 2091667))
+                 (p32 i64 (sar (shl p 32) 32))
+                 (t0 i64 (sar (shl (* p32 58728449) 32) 32)))
+            (set! cur (sar (- p (* t0 8380417)) 32)))
+          (set! k (+ k 1))))
+      (return 0))))
+
+;; Part 1b: In-place Keccak-f[1600] permutation and SHAKE128/SHAKE256 sponge leaves.
+(def xa-mldsa65-keccak-src ()
+  '(;; In-place 24-round Keccak-f[1600] permutation over scratch[0..200) using precomputed RC/pi/rho tables.
+    (def mldsa65_keccak_f1600 ((scratch (slice u8 mut))) -> i64
+      (if (< (len scratch) 16384) (return 1))
+      (let ((r i64 0))
+        (while (< r 24)
+          ;; Theta parity C[0..4].
+          (let ((x i64 0))
+            (while (< x 5)
+              (let* ((o i64 (shl x 3))
+                     (c i64 (bit-xor (load-u64 scratch o)
+                              (bit-xor (load-u64 scratch (+ o 40))
+                                (bit-xor (load-u64 scratch (+ o 80))
+                                  (bit-xor (load-u64 scratch (+ o 120))
+                                           (load-u64 scratch (+ o 160))))))))
+                (put-u64! scratch (+ 200 o) c))
+              (set! x (+ x 1))))
+          ;; Theta diffusion.
+          (let ((x i64 0))
+            (while (< x 5)
+              (let* ((xm1 i64 (if (= x 0) 4 (- x 1)))
+                     (xp1 i64 (if (= x 4) 0 (+ x 1)))
+                     (c1 i64 (load-u64 scratch (+ 200 (shl xp1 3))))
+                     (d i64 (bit-xor (load-u64 scratch (+ 200 (shl xm1 3)))
+                                     (bit-or (shl c1 1) (shr c1 63))))
+                     (o i64 (shl x 3)))
+                (put-u64! scratch o (bit-xor (load-u64 scratch o) d))
+                (put-u64! scratch (+ o 40) (bit-xor (load-u64 scratch (+ o 40)) d))
+                (put-u64! scratch (+ o 80) (bit-xor (load-u64 scratch (+ o 80)) d))
+                (put-u64! scratch (+ o 120) (bit-xor (load-u64 scratch (+ o 120)) d))
+                (put-u64! scratch (+ o 160) (bit-xor (load-u64 scratch (+ o 160)) d)))
+              (set! x (+ x 1))))
+          ;; In-place Rho + Pi across the 24 non-origin lanes.
+          (let ((cur i64 (load-u64 scratch 8))
+                (idx i64 0))
+            (while (< idx 24)
+              (let* ((j i64 (at scratch (+ 432 idx)))
+                     (rot i64 (at scratch (+ 456 idx)))
+                     (off i64 (shl j 3))
+                     (nxt i64 (load-u64 scratch off)))
+                (put-u64! scratch off (bit-or (shl cur rot) (shr cur (- 64 rot))))
+                (set! cur nxt))
+              (set! idx (+ idx 1))))
+          ;; Chi across the 5 rows.
+          (let ((row i64 0))
+            (while (< row 200)
+              (let ((t0 i64 (load-u64 scratch row))
+                    (t1 i64 (load-u64 scratch (+ row 8)))
+                    (t2 i64 (load-u64 scratch (+ row 16)))
+                    (t3 i64 (load-u64 scratch (+ row 24)))
+                    (t4 i64 (load-u64 scratch (+ row 32))))
+                (put-u64! scratch row (bit-xor t0 (bit-and (bit-not t1) t2)))
+                (put-u64! scratch (+ row 8) (bit-xor t1 (bit-and (bit-not t2) t3)))
+                (put-u64! scratch (+ row 16) (bit-xor t2 (bit-and (bit-not t3) t4)))
+                (put-u64! scratch (+ row 24) (bit-xor t3 (bit-and (bit-not t4) t0)))
+                (put-u64! scratch (+ row 32) (bit-xor t4 (bit-and (bit-not t0) t1))))
+              (set! row (+ row 40))))
+          ;; Iota round constant.
+          (put-u64! scratch 0 (bit-xor (load-u64 scratch 0) (load-u64 scratch (+ 240 (shl r 3)))))
+          (set! r (+ r 1))))
+      (return 0))
+
+    ;; Resets the SHAKE sponge state scratch[0..200) to zero and sets rate (168 or 136) and pos = 0.
+    (def mldsa65_shake_init ((scratch (slice u8 mut)) (rate i64)) -> i64
+      (if (or (< (len scratch) 16384) (and (!= rate 168) (!= rate 136))) (return 1))
+      (let ((i i64 0))
+        (while (< i 200)
+          (put-u64! scratch i 0)
+          (set! i (+ i 8))))
+      (put-u32! scratch 760 0)
+      (put-u32! scratch 764 rate)
+      (return 0))
+
+    ;; Absorbs a single byte into the active SHAKE sponge, permuting on full-block completion.
+    (def mldsa65_shake_absorb_byte ((scratch (slice u8 mut)) (b i64)) -> i64
+      (if (< (len scratch) 16384) (return 1))
+      (let ((pos i64 (load-u32 scratch 760))
+            (rate i64 (load-u32 scratch 764))
+            (_ i64 0))
+        (if (or (>= pos rate) (> rate 168)) (return 1))
+        (put! scratch pos (bit-xor (at scratch pos) (bit-and b 255)))
+        (set! pos (+ pos 1))
+        (if (= pos rate)
+          (progn
+            (set! _ (call-leaf mldsa65_keccak_f1600 scratch))
+            (set! pos 0)))
+        (put-u32! scratch 760 pos)
+        (return 0)))
+
+    ;; Absorbs src[src_off .. src_off + src_len) into the active SHAKE sponge.
+    (def mldsa65_shake_absorb_slice ((scratch (slice u8 mut)) (src (slice u8))
+                                     (src_off i64) (src_len i64)) -> i64
+      (if (or (< (len scratch) 16384) (< src_off 0) (< src_len 0)
+              (< (len src) src_off) (< (- (len src) src_off) src_len))
+        (return 1))
+      (let ((pos i64 (load-u32 scratch 760))
+            (rate i64 (load-u32 scratch 764))
+            (i i64 0)
+            (_ i64 0))
+        (if (or (>= pos rate) (> rate 168)) (return 1))
+        (while (< i src_len)
+          (put! scratch pos (bit-xor (at scratch pos) (at src (+ src_off i))))
+          (set! pos (+ pos 1))
+          (if (= pos rate)
+            (progn
+              (set! _ (call-leaf mldsa65_keccak_f1600 scratch))
+              (set! pos 0)))
+          (set! i (+ i 1)))
+        (put-u32! scratch 760 pos)
+        (return 0)))
+
+    ;; Absorbs scratch[off .. off + cnt) into the active SHAKE sponge.
+    (def mldsa65_shake_absorb_scratch ((scratch (slice u8 mut)) (off i64) (cnt i64)) -> i64
+      (if (or (< (len scratch) 16384) (< off 200) (> off 16384) (< cnt 0) (> cnt (- 16384 off))) (return 1))
+      (let ((pos i64 (load-u32 scratch 760))
+            (rate i64 (load-u32 scratch 764))
+            (i i64 0)
+            (_ i64 0))
+        (if (or (>= pos rate) (> rate 168)) (return 1))
+        (while (< i cnt)
+          (put! scratch pos (bit-xor (at scratch pos) (at scratch (+ off i))))
+          (set! pos (+ pos 1))
+          (if (= pos rate)
+            (progn
+              (set! _ (call-leaf mldsa65_keccak_f1600 scratch))
+              (set! pos 0)))
+          (set! i (+ i 1)))
+        (put-u32! scratch 760 pos)
+        (return 0)))
+
+    ;; Applies FIPS 202 SHAKE domain padding (0x1F .. 0x80) and permutes once so squeeze starts at scratch[0].
+    (def mldsa65_shake_finalize ((scratch (slice u8 mut))) -> i64
+      (if (< (len scratch) 16384) (return 1))
+      (let ((pos i64 (load-u32 scratch 760))
+            (rate i64 (load-u32 scratch 764))
+            (_ i64 0))
+        (if (or (>= pos rate) (and (!= rate 168) (!= rate 136))) (return 1))
+        (put! scratch pos (bit-xor (at scratch pos) 31))
+        (put! scratch (- rate 1) (bit-xor (at scratch (- rate 1)) 128))
+        (set! _ (call-leaf mldsa65_keccak_f1600 scratch))
+        (put-u32! scratch 760 0)
+        (return 0)))))
+
+;; Part 2a: FIPS 204 forward NTT, inverse NTT, and pointwise Montgomery MAC leaves.
+(def xa-mldsa65-ntt-src ()
+  '(;; In-place FIPS 204 forward NTT over 256 signed i32 coefficients at scratch[poly_off..poly_off+1024).
+    (def mldsa65_ntt ((scratch (slice u8 mut)) (poly_off i64)) -> i64
+      (if (or (< (len scratch) 16384) (< poly_off 1792) (> poly_off 15360)) (return 1))
+      (let ((k i64 1)
+            (step i64 128))
+        (while (> step 0)
+          (let ((start i64 0))
+            (while (< start 256)
+              (let ((z i64 (sar (shl (load-u32 scratch (+ 768 (shl k 2))) 32) 32))
+                    (j i64 start)
+                    (end i64 (+ start step)))
+                (set! k (+ k 1))
+                (while (< j end)
+                  (let* ((oj i64 (+ poly_off (shl j 2)))
+                         (ok i64 (+ poly_off (shl (+ j step) 2)))
+                         (a i64 (sar (shl (load-u32 scratch oj) 32) 32))
+                         (v i64 (sar (shl (load-u32 scratch ok) 32) 32))
+                         (x i64 (* z v))
+                         (x32 i64 (sar (shl x 32) 32))
+                         (t0 i64 (sar (shl (* x32 58728449) 32) 32))
+                         (b i64 (sar (- x (* t0 8380417)) 32))
+                         (s i64 (+ a b))
+                         (d i64 (- a b))
+                         (sr i64 (- s (* (sar (+ s 4194304) 23) 8380417)))
+                         (dr i64 (- d (* (sar (+ d 4194304) 23) 8380417))))
+                    (put-u32! scratch oj (bit-and sr 4294967295))
+                    (put-u32! scratch ok (bit-and dr 4294967295)))
+                  (set! j (+ j 1))))
+              (set! start (+ start (shl step 1)))))
+          (set! step (shr step 1))))
+      (return 0))
+
+    ;; In-place FIPS 204 inverse NTT (scaled by R = 2^32 via 41978 = R/256) over scratch[poly_off..poly_off+1024).
+    (def mldsa65_invntt ((scratch (slice u8 mut)) (poly_off i64)) -> i64
+      (if (or (< (len scratch) 16384) (< poly_off 1792) (> poly_off 15360)) (return 1))
+      (let ((k0 i64 255)
+            (step i64 1))
+        (while (< step 256)
+          (let ((start i64 0)
+                (k i64 k0))
+            (while (< start 256)
+              (let ((z i64 (- 0 (sar (shl (load-u32 scratch (+ 768 (shl k 2))) 32) 32)))
+                    (j i64 start)
+                    (end i64 (+ start step)))
+                (set! k (- k 1))
+                (while (< j end)
+                  (let* ((oj i64 (+ poly_off (shl j 2)))
+                         (ok i64 (+ poly_off (shl (+ j step) 2)))
+                         (a i64 (sar (shl (load-u32 scratch oj) 32) 32))
+                         (b i64 (sar (shl (load-u32 scratch ok) 32) 32))
+                         (s i64 (+ a b))
+                         (sr i64 (- s (* (sar (+ s 4194304) 23) 8380417)))
+                         (x i64 (* z (- a b)))
+                         (x32 i64 (sar (shl x 32) 32))
+                         (t0 i64 (sar (shl (* x32 58728449) 32) 32))
+                         (dr i64 (sar (- x (* t0 8380417)) 32)))
+                    (put-u32! scratch oj (bit-and sr 4294967295))
+                    (put-u32! scratch ok (bit-and dr 4294967295)))
+                  (set! j (+ j 1))))
+              (set! start (+ start (shl step 1)))))
+          (set! k0 (shr k0 1))
+          (set! step (shl step 1))))
+      (let ((i i64 0))
+        (while (< i 256)
+          (let* ((oi i64 (+ poly_off (shl i 2)))
+                 (v i64 (sar (shl (load-u32 scratch oi) 32) 32))
+                 (x i64 (* v 41978))
+                 (x32 i64 (sar (shl x 32) 32))
+                 (t0 i64 (sar (shl (* x32 58728449) 32) 32))
+                 (r i64 (sar (- x (* t0 8380417)) 32)))
+            (put-u32! scratch oi (bit-and r 4294967295)))
+          (set! i (+ i 1))))
+      (return 0))
+
+    ;; Pointwise Montgomery multiply-add (sub_flag == 0) or multiply-subtract (sub_flag != 0) into acc_off.
+    (def mldsa65_poly_mac ((scratch (slice u8 mut)) (acc_off i64) (a_off i64) (b_off i64) (sub_flag i64)) -> i64
+      (if (or (< (len scratch) 16384)
+              (< acc_off 1792) (> acc_off 15360)
+              (< a_off 1792) (> a_off 15360)
+              (< b_off 1792) (> b_off 15360))
+        (return 1))
+      (let ((i i64 0))
+        (while (< i 256)
+          (let* ((d i64 (shl i 2))
+                 (av i64 (sar (shl (load-u32 scratch (+ a_off d)) 32) 32))
+                 (bv i64 (sar (shl (load-u32 scratch (+ b_off d)) 32) 32))
+                 (x i64 (* av bv))
+                 (x32 i64 (sar (shl x 32) 32))
+                 (t0 i64 (sar (shl (* x32 58728449) 32) 32))
+                 (p i64 (sar (- x (* t0 8380417)) 32))
+                 (cur i64 (sar (shl (load-u32 scratch (+ acc_off d)) 32) 32))
+                 (sum i64 (if (= sub_flag 0) (+ cur p) (- cur p)))
+                 (red i64 (- sum (* (sar (+ sum 4194304) 23) 8380417))))
+            (put-u32! scratch (+ acc_off d) (bit-and red 4294967295)))
+          (set! i (+ i 1))))
+      (return 0))))
+
+;; Part 2b: FIPS 204 RejNTTPoly (SHAKE128) and SampleInBall (SHAKE256, tau = 49) samplers.
+(def xa-mldsa65-sample-src ()
+  '(;; Streams A_hat[row][col] = RejNTTPoly(pk[0..32) || u8(col) || u8(row)) via SHAKE128 into poly_tmp (8960).
+    (def mldsa65_rej_ntt_poly ((scratch (slice u8 mut)) (pk (slice u8)) (row_col i64)) -> i64
+      (if (or (< (len scratch) 16384) (< (len pk) 32)) (return 1))
+      (let ((row i64 (bit-and (shr row_col 8) 255))
+            (col i64 (bit-and row_col 255))
+            (_ i64 0))
+        (set! _ (call-leaf mldsa65_shake_init scratch 168))
+        (set! _ (call-leaf mldsa65_shake_absorb_slice scratch pk 0 32))
+        (set! _ (call-leaf mldsa65_shake_absorb_byte scratch col))
+        (set! _ (call-leaf mldsa65_shake_absorb_byte scratch row))
+        (set! _ (call-leaf mldsa65_shake_finalize scratch))
+        (let ((cnt i64 0)
+              (blocks i64 0))
+          (while (and (< cnt 256) (< blocks 64))
+            (let ((pos i64 0))
+              (while (and (< pos 168) (< cnt 256))
+                (let* ((b0 i64 (at scratch pos))
+                       (b1 i64 (at scratch (+ pos 1)))
+                       (b2 i64 (bit-and (at scratch (+ pos 2)) 127))
+                       (val i64 (bit-or b0 (bit-or (shl b1 8) (shl b2 16)))))
+                  (if (< val 8380417)
+                    (progn
+                      (put-u32! scratch (+ 8960 (shl cnt 2)) val)
+                      (set! cnt (+ cnt 1)))))
+                (set! pos (+ pos 3))))
+            (set! blocks (+ blocks 1))
+            (if (and (< cnt 256) (< blocks 64)) (set! _ (call-leaf mldsa65_keccak_f1600 scratch))))
+          (if (< cnt 256) (return 1)))
+        (return 0)))
+
+    ;; Samples challenge polynomial c = SampleInBall(c_tilde[0..48), tau=49) into c_ntt (1792) and applies NTT.
+    (def mldsa65_sample_in_ball ((scratch (slice u8 mut)) (msg_and_sig (slice u8)) (sig_off i64)) -> i64
+      (if (or (< (len scratch) 16384) (< sig_off 0) (< (len msg_and_sig) sig_off)
+              (< (- (len msg_and_sig) sig_off) 48))
+        (return 1))
+      (let ((z i64 0)
+            (_ i64 0))
+        (while (< z 1024)
+          (put-u64! scratch (+ 1792 z) 0)
+          (set! z (+ z 8)))
+        (set! _ (call-leaf mldsa65_shake_init scratch 136))
+        (set! _ (call-leaf mldsa65_shake_absorb_slice scratch msg_and_sig sig_off 48))
+        (set! _ (call-leaf mldsa65_shake_finalize scratch))
+        (let ((signs i64 (load-u64 scratch 0))
+              (pos i64 8)
+              (i i64 207)
+              (iters i64 0))
+          (while (and (< i 256) (< iters 4096))
+            (if (>= pos 136)
+              (progn
+                (set! _ (call-leaf mldsa65_keccak_f1600 scratch))
+                (set! pos 0)))
+            (let ((j i64 (at scratch pos)))
+              (set! pos (+ pos 1))
+              (set! iters (+ iters 1))
+              (if (<= j i)
+                (let ((cj i64 (load-u32 scratch (+ 1792 (shl j 2))))
+                      (sgn i64 (- 1 (shl (bit-and signs 1) 1))))
+                  (put-u32! scratch (+ 1792 (shl i 2)) cj)
+                  (put-u32! scratch (+ 1792 (shl j 2)) (bit-and sgn 4294967295))
+                  (set! signs (shr signs 1))
+                  (set! i (+ i 1))))))
+          (if (< i 256) (return 1)))
+        (set! _ (call-leaf mldsa65_ntt scratch 1792))
+        (return 0)))))
+
+;; Part 3a: ML-DSA-65 z/hint/t1 unpacking and canonicality checks.
+(def xa-mldsa65-unpack-src ()
+  '(;; Unpacks z[0..4] (20-bit, gamma1 = 524288), enforces strict ||z||_inf < 524092, and runs NTT into z_ntt (2816).
+    (def mldsa65_unpack_z_check ((scratch (slice u8 mut)) (msg_and_sig (slice u8)) (sig_off i64)) -> i64
+      (if (or (< (len scratch) 16384) (< sig_off 0) (< (len msg_and_sig) sig_off)
+              (< (- (len msg_and_sig) sig_off) 3248))
+        (return 1))
+      (let ((j i64 0)
+            (_ i64 0))
+        (while (< j 5)
+          (let ((z_base i64 (+ (+ sig_off 48) (* j 640)))
+                (dst_base i64 (+ 2816 (shl j 10)))
+                (m i64 0))
+            (while (< m 128)
+              (let* ((so i64 (+ z_base (* m 5)))
+                     (b0 i64 (at msg_and_sig so))
+                     (b1 i64 (at msg_and_sig (+ so 1)))
+                     (b2 i64 (at msg_and_sig (+ so 2)))
+                     (b3 i64 (at msg_and_sig (+ so 3)))
+                     (b4 i64 (at msg_and_sig (+ so 4)))
+                     (u0 i64 (bit-or b0 (bit-or (shl b1 8) (shl (bit-and b2 15) 16))))
+                     (u1 i64 (bit-or (shr b2 4) (bit-or (shl b3 4) (shl b4 12))))
+                     (c0 i64 (- 524288 u0))
+                     (c1 i64 (- 524288 u1))
+                     (doff i64 (+ dst_base (shl m 3))))
+                (if (or (<= c0 -524092) (>= c0 524092) (<= c1 -524092) (>= c1 524092))
+                  (return 1))
+                (put-u32! scratch doff (bit-and c0 4294967295))
+                (put-u32! scratch (+ doff 4) (bit-and c1 4294967295)))
+              (set! m (+ m 1))))
+          (set! _ (call-leaf mldsa65_ntt scratch (+ 2816 (shl j 10))))
+          (set! j (+ j 1))))
+      (return 0))
+
+    ;; Decodes canonical ML-DSA-65 hints h[0..5] (omega = 55, k = 6) into h_bits (10752..12288). Returns 0 valid, 1 bad.
+    (def mldsa65_unpack_hints ((scratch (slice u8 mut)) (msg_and_sig (slice u8)) (sig_off i64)) -> i64
+      (if (or (< (len scratch) 16384) (< sig_off 0) (< (len msg_and_sig) sig_off)
+              (< (- (len msg_and_sig) sig_off) 3309))
+        (return 1))
+      (let ((z i64 0))
+        (while (< z 1536)
+          (put-u64! scratch (+ 10752 z) 0)
+          (set! z (+ z 8))))
+      (let ((h_base i64 (+ sig_off 3248))
+            (used i64 0)
+            (i i64 0))
+        (while (< i 6)
+          (let ((end i64 (at msg_and_sig (+ (+ h_base 55) i))))
+            (if (or (< end used) (> end 55)) (return 1))
+            (let ((prev i64 -1)
+                  (p i64 used)
+                  (row_off i64 (+ 10752 (shl i 8))))
+              (while (< p end)
+                (let ((idx i64 (at msg_and_sig (+ h_base p))))
+                  (if (<= idx prev) (return 1))
+                  (put! scratch (+ row_off idx) 1)
+                  (set! prev idx))
+                (set! p (+ p 1))))
+            (set! used end))
+          (set! i (+ i 1)))
+        (let ((p i64 used))
+          (while (< p 55)
+            (if (!= (at msg_and_sig (+ h_base p)) 0) (return 1))
+            (set! p (+ p 1)))))
+      (return 0))
+
+    ;; Unpacks 10-bit t1[row] from pk[32 + row*320..), shifts left by d = 13 into poly_tmp (8960), and applies NTT.
+    (def mldsa65_unpack_t1_row ((scratch (slice u8 mut)) (pk (slice u8)) (row i64)) -> i64
+      (if (or (< (len scratch) 16384) (< (len pk) 1952) (< row 0) (>= row 6)) (return 1))
+      (let ((t_base i64 (+ 32 (* row 320)))
+            (m i64 0)
+            (_ i64 0))
+        (while (< m 64)
+          (let* ((so i64 (+ t_base (* m 5)))
+                 (b0 i64 (at pk so))
+                 (b1 i64 (at pk (+ so 1)))
+                 (b2 i64 (at pk (+ so 2)))
+                 (b3 i64 (at pk (+ so 3)))
+                 (b4 i64 (at pk (+ so 4)))
+                 (c0 i64 (shl (bit-or b0 (shl (bit-and b1 3) 8)) 13))
+                 (c1 i64 (shl (bit-or (shr b1 2) (shl (bit-and b2 15) 6)) 13))
+                 (c2 i64 (shl (bit-or (shr b2 4) (shl (bit-and b3 63) 4)) 13))
+                 (c3 i64 (shl (bit-or (shr b3 6) (shl b4 2)) 13))
+                 (doff i64 (+ 8960 (shl m 4))))
+            (put-u32! scratch doff c0)
+            (put-u32! scratch (+ doff 4) c1)
+            (put-u32! scratch (+ doff 8) c2)
+            (put-u32! scratch (+ doff 12) c3))
+          (set! m (+ m 1)))
+        (set! _ (call-leaf mldsa65_ntt scratch 8960))
+        (return 0)))))
+
+;; Part 3b: UseHint + w1 packing, mu transcript (ctx = "AOSTS1"), and the Section 2.5 entrypoint.
+(def xa-mldsa65-verify-src ()
+  '(;; Applies canonical freeze + FIPS 204 UseHint (gamma2 = 261888, m = 16) to acc_w (7936) and packs 4-bit w1[row].
+    (def mldsa65_row_use_hint ((scratch (slice u8 mut)) (row i64)) -> i64
+      (if (or (< (len scratch) 16384) (< row 0) (>= row 6)) (return 1))
+      (let ((h_base i64 (+ 10752 (shl row 8)))
+            (w_base i64 (+ 9984 (shl row 7)))
+            (m i64 0))
+        (while (< m 128)
+          (let* ((i0 i64 (shl m 1))
+                 (i1 i64 (+ i0 1))
+                 (a0 i64 (sar (shl (load-u32 scratch (+ 7936 (shl i0 2))) 32) 32))
+                 (a1 i64 (sar (shl (load-u32 scratch (+ 7936 (shl i1 2))) 32) 32))
+                 (r0_red i64 (- a0 (* (sar (+ a0 4194304) 23) 8380417)))
+                 (r0_can i64 (+ r0_red (bit-and (sar r0_red 63) 8380417)))
+                 (r1_red i64 (- a1 (* (sar (+ a1 4194304) 23) 8380417)))
+                 (r1_can i64 (+ r1_red (bit-and (sar r1_red 63) 8380417)))
+                 ;; Even coefficient UseHint.
+                 (x0 i64 (+ r0_can 261887))
+                 (q0 i64 (shr (* x0 8200) 32))
+                 (q0_adj i64 (if (<= (* (+ q0 1) 523776) x0) (+ q0 1) q0))
+                 (hi0 i64 (if (= q0_adj 16) 0 q0_adj))
+                 (lo0 i64 (if (= q0_adj 16) (- r0_can 8380417) (- r0_can (* q0_adj 523776))))
+                 (hb0 i64 (at scratch (+ h_base i0)))
+                 (w0 i64 (if (= hb0 0) hi0 (if (> lo0 0) (bit-and (+ hi0 1) 15) (bit-and (- hi0 1) 15))))
+                 ;; Odd coefficient UseHint.
+                 (x1 i64 (+ r1_can 261887))
+                 (q1 i64 (shr (* x1 8200) 32))
+                 (q1_adj i64 (if (<= (* (+ q1 1) 523776) x1) (+ q1 1) q1))
+                 (hi1 i64 (if (= q1_adj 16) 0 q1_adj))
+                 (lo1 i64 (if (= q1_adj 16) (- r1_can 8380417) (- r1_can (* q1_adj 523776))))
+                 (hb1 i64 (at scratch (+ h_base i1)))
+                 (w1 i64 (if (= hb1 0) hi1 (if (> lo1 0) (bit-and (+ hi1 1) 15) (bit-and (- hi1 1) 15)))))
+            (put! scratch (+ w_base m) (bit-or w0 (shl w1 4))))
+          (set! m (+ m 1))))
+      (return 0))
+
+    ;; Computes tr = SHAKE256(pk, 64) at scratch[480..544) and mu = SHAKE256(tr || 0 || 6 || "AOSTS1" || msg, 64) at [544..608).
+    (def mldsa65_compute_mu ((scratch (slice u8 mut)) (pk (slice u8)) (msg_and_sig (slice u8))) -> i64
+      (if (or (< (len scratch) 16384) (!= (len pk) 1952) (< (len msg_and_sig) 3313)) (return 1))
+      (let ((msg_len i64 (load-u32 msg_and_sig 0))
+            (_ i64 0))
+        (if (!= (- (len msg_and_sig) 3313) msg_len) (return 1))
+        ;; tr = SHAKE256(pk[0..1952), 64)
+        (set! _ (call-leaf mldsa65_shake_init scratch 136))
+        (set! _ (call-leaf mldsa65_shake_absorb_slice scratch pk 0 1952))
+        (set! _ (call-leaf mldsa65_shake_finalize scratch))
+        (let ((i i64 0))
+          (while (< i 64)
+            (put-u64! scratch (+ 480 i) (load-u64 scratch i))
+            (set! i (+ i 8))))
+        ;; mu = SHAKE256(tr[64] || 0x00 || 0x06 || "AOSTS1" || msg[0..msg_len), 64)
+        (set! _ (call-leaf mldsa65_shake_init scratch 136))
+        (set! _ (call-leaf mldsa65_shake_absorb_scratch scratch 480 64))
+        (set! _ (call-leaf mldsa65_shake_absorb_byte scratch 0))
+        (set! _ (call-leaf mldsa65_shake_absorb_byte scratch 6))
+        (set! _ (call-leaf mldsa65_shake_absorb_byte scratch 65))
+        (set! _ (call-leaf mldsa65_shake_absorb_byte scratch 79))
+        (set! _ (call-leaf mldsa65_shake_absorb_byte scratch 83))
+        (set! _ (call-leaf mldsa65_shake_absorb_byte scratch 84))
+        (set! _ (call-leaf mldsa65_shake_absorb_byte scratch 83))
+        (set! _ (call-leaf mldsa65_shake_absorb_byte scratch 49))
+        (set! _ (call-leaf mldsa65_shake_absorb_slice scratch msg_and_sig 4 msg_len))
+        (set! _ (call-leaf mldsa65_shake_finalize scratch))
+        (let ((i i64 0))
+          (while (< i 64)
+            (put-u64! scratch (+ 544 i) (load-u64 scratch i))
+            (set! i (+ i 8))))
+        (return 0)))
+
+    ;; Core ML-DSA-65 verification assuming scratch_len >= 16384. Returns 0 valid, 1 invalid/malformed.
+    (def mldsa65_verify_inner ((pk (slice u8)) (msg_and_sig (slice u8)) (scratch (slice u8 mut))) -> i64
+      (if (or (< (len scratch) 16384) (!= (len pk) 1952) (< (len msg_and_sig) 3313)) (return 1))
+      (let ((msg_len i64 (load-u32 msg_and_sig 0))
+            (_ i64 0))
+        (if (!= (- (len msg_and_sig) 3313) msg_len) (return 1))
+        (let ((sig_off i64 (+ 4 msg_len)))
+          (set! _ (call-leaf mldsa65_init_tables scratch))
+          (if (!= (call-leaf mldsa65_unpack_hints scratch msg_and_sig sig_off) 0) (return 1))
+          (if (!= (call-leaf mldsa65_unpack_z_check scratch msg_and_sig sig_off) 0) (return 1))
+          (if (!= (call-leaf mldsa65_compute_mu scratch pk msg_and_sig) 0) (return 1))
+          (if (!= (call-leaf mldsa65_sample_in_ball scratch msg_and_sig sig_off) 0) (return 1))
+          ;; Stream rows i = 0..5: w'_i = INTT(sum_j A[i][j]*z[j] - c*t1[i]*2^13), pack UseHint(h[i], w'_i).
+          (let ((row i64 0))
+            (while (< row 6)
+              (let ((z i64 0))
+                (while (< z 1024)
+                  (put-u64! scratch (+ 7936 z) 0)
+                  (set! z (+ z 8))))
+              (let ((col i64 0))
+                (while (< col 5)
+                  (if (!= (call-leaf mldsa65_rej_ntt_poly scratch pk (bit-or (shl row 8) col)) 0) (return 1))
+                  (set! _ (call-leaf mldsa65_poly_mac scratch 7936 8960 (+ 2816 (shl col 10)) 0))
+                  (set! col (+ col 1))))
+              (set! _ (call-leaf mldsa65_unpack_t1_row scratch pk row))
+              (set! _ (call-leaf mldsa65_poly_mac scratch 7936 1792 8960 1))
+              (set! _ (call-leaf mldsa65_invntt scratch 7936))
+              (set! _ (call-leaf mldsa65_row_use_hint scratch row))
+              (set! row (+ row 1))))
+          ;; c_tilde_prime = SHAKE256(mu[64] || w1_packed[768], 48) directly in scratch[0..48).
+          (set! _ (call-leaf mldsa65_shake_init scratch 136))
+          (set! _ (call-leaf mldsa65_shake_absorb_scratch scratch 544 64))
+          (set! _ (call-leaf mldsa65_shake_absorb_scratch scratch 9984 768))
+          (set! _ (call-leaf mldsa65_shake_finalize scratch))
+          ;; Constant-time 48-byte challenge hash comparison.
+          (let ((diff i64 0)
+                (i i64 0))
+            (while (< i 48)
+              (set! diff (bit-or diff (bit-xor (at scratch i) (at msg_and_sig (+ sig_off i)))))
+              (set! i (+ i 1)))
+            (if (= diff 0) (return 0) (return 1))))))
+
+    ;; Public Section 2.5 C-PQ1 entrypoint: verifies FIPS 204 ML-DSA-65 (ctx = "AOSTS1") and zeroes scratch on return.
+    ;; Returns 0 on valid signature, 1 on invalid signature or malformed input, 2 on insufficient scratch (< 16384 B).
+    (def cap_mldsa65_verify ((pk (slice u8)) (msg_and_sig (slice u8)) (scratch (slice u8 mut))) -> i64
+      (if (< (len scratch) 16384) (return 2))
+      (let* ((zlen i64 (if (> (len scratch) 65536) 65536 (len scratch)))
+             (res i64 (call-leaf mldsa65_verify_inner pk msg_and_sig scratch))
+             (_ i64 (call-leaf mldsa65_zero_scratch scratch zlen)))
+        (return res)))))
+
+;; Full closed ML-DSA-65 verification Typed Alien-S leaf module (20 leaves, bottom-up acyclic).
+(def xa-mldsa65-leaf-src ()
+  (append (xa-mldsa65-init-src) (xa-mldsa65-keccak-src) (xa-mldsa65-ntt-src)
+          (xa-mldsa65-sample-src) (xa-mldsa65-unpack-src) (xa-mldsa65-verify-src)))
+
+;; Ordered routine names of the ML-DSA-65 leaf module in emission order.
+(def xa-mldsa65-names (routines acc)
+  (if (null routines) (reverse acc)
+    (xa-mldsa65-names (cdr routines) (cons (car (xa-air-rt-parse-routine-hdr (car routines))) acc))))
+
+;; Exact ordered list of the 20 emitted ML-DSA-65 leaf symbols.
+(def xa-mldsa65-leaf-names ()
+  (list "mldsa65_zero_scratch" "mldsa65_init_tables" "mldsa65_keccak_f1600" "mldsa65_shake_init"
+        "mldsa65_shake_absorb_byte" "mldsa65_shake_absorb_slice" "mldsa65_shake_absorb_scratch"
+        "mldsa65_shake_finalize" "mldsa65_ntt" "mldsa65_invntt" "mldsa65_poly_mac"
+        "mldsa65_rej_ntt_poly" "mldsa65_sample_in_ball" "mldsa65_unpack_z_check"
+        "mldsa65_unpack_hints" "mldsa65_unpack_t1_row" "mldsa65_row_use_hint"
+        "mldsa65_compute_mu" "mldsa65_verify_inner" "cap_mldsa65_verify"))
+
+;; Generated C header declaring the pinned Section 2.5 C-PQ1 ABI and buffer size constants.
+(def xa-mldsa65-c-header ()
+  (cat "/* Auto-generated by xa-mldsa65-emit (tools/crypto/mldsa65_leaf.aln) -- DO NOT EDIT. */\n"
+       "#ifndef CAP_MLDSA65_VERIFY_H\n#define CAP_MLDSA65_VERIFY_H\n#include <stdint.h>\n"
+       "#define CAP_MLDSA65_PK_BYTES 1952u\n"
+       "#define CAP_MLDSA65_SIG_BYTES 3309u\n"
+       "#define CAP_MLDSA65_SCRATCH_MIN 16384u\n"
+       "#define CAP_MLDSA65_SCRATCH_MAX_ZERO 65536u\n"
+       "int64_t cap_mldsa65_verify(const uint8_t *pk, uint64_t pk_len,\n"
+       "                           const uint8_t *msg_and_sig, uint64_t total_len,\n"
+       "                           uint8_t *scratch, uint64_t scratch_len);\n"
+       "#endif\n"))
+
+;; --- Self-contained emitter helpers (depend only on src/xa_compiler_all.aln) ---
+
+;; Last '/' index in path at or before i, or -1.
+(def xa-mldsa65-last-slash (path i)
+  (cond ((< i 0) -1) ((= (at path i) 47) i) (t (xa-mldsa65-last-slash path (- i 1)))))
+
+;; Basename of a filesystem path for `.incbin` directives.
+(def xa-mldsa65-basename (path)
+  (let ((i (xa-mldsa65-last-slash path (- (len path) 1))))
+    (if (< i 0) path (sub path (+ i 1) (len path)))))
+
+;; Builds the backend label map `(name -> (name nil arity))` for every expanded routine.
+(def xa-mldsa65-build-labels (routines m)
+  (if (null routines) m
+    (let* ((hdr (xa-air-rt-parse-routine-hdr (car routines)))
+           (nm (nth 0 hdr))
+           (arity (xa-list-len (nth 1 hdr))))
+      (xa-mldsa65-build-labels (cdr routines) (xa-sb-put nm (list nm nil arity) m)))))
+
+;; Builds the set of routine names in the module.
+(def xa-mldsa65-name-set (routines m)
+  (if (null routines) m
+    (xa-mldsa65-name-set (cdr routines) (put m (car (xa-air-rt-parse-routine-hdr (car routines))) t))))
+
+;; Rejects any AIR op carrying the privileged bit (1024) other than slice address arithmetic, or any TC access.
+(def xa-mldsa65-unpriv-op-ok (op)
+  (let* ((opstr (str op))
+         (info (xa-air-op-info op))
+         (flags (xa-air-v-op-flags info)))
+    (if (or (and (not (or (equal opstr "l.i64.to.ptr") (equal opstr "l.ptr.to.i64") (equal opstr "l.ptr.add")))
+                 (not (fx= (fxand flags 1024) 0)))
+            (equal opstr "l.tc.load") (equal opstr "l.tc.store"))
+      (error (cat "mldsa65 leaf emitted privileged AIR op: " opstr))
+      t)))
+
+;; Checks every instruction in an AIR-L block for unprivileged-only ops.
+(def xa-mldsa65-unpriv-insts (insts i n)
+  (if (fx>= i n) t
+    (progn
+      (xa-mldsa65-unpriv-op-ok (xa-air-inst-op (xa-air-v-inst-at insts i)))
+      (xa-mldsa65-unpriv-insts insts (fx+ i 1) n))))
+
+;; Checks every block of an AIR-L function for unprivileged-only ops.
+(def xa-mldsa65-unpriv-blks (blocks b nb)
+  (if (fx>= b nb) t
+    (let* ((blk (xa-air-v-blk-at blocks b))
+           (insts (xa-air-blk-insts blk)))
+      (xa-mldsa65-unpriv-insts insts 0 (xa-air-v-ninsts insts))
+      (xa-mldsa65-unpriv-op-ok (xa-air-term-op (xa-air-blk-term blk)))
+      (xa-mldsa65-unpriv-blks blocks (fx+ b 1) nb))))
+
+;; Checks every function in an AIR-L module for unprivileged-only ops and noguard/zero-safepoint discipline.
+(def xa-mldsa65-unpriv-funcs (funcs)
+  (if (null funcs) t
+    (let ((afn (car funcs)))
+      (if (not (xa-air-v-has-attr-p (xa-air-fn-attrs afn) "noguard"))
+        (error (cat "mldsa65 leaf missing noguard: " (xa-air-fn-name afn))))
+      (let ((blocks (xa-air-fn-blocks afn)))
+        (xa-mldsa65-unpriv-blks blocks 0 (xa-air-v-nblks blocks)))
+      (xa-mldsa65-unpriv-funcs (cdr funcs)))))
+
+;; Verifies an AIR-L leaf module and enforces zero privileged AIR ops.
+(def xa-mldsa65-verify-unpriv-air (m)
+  (let ((vr (xa-air-verify-mod-opts m t)))
+    (if (null (car vr)) (error (cat "mldsa65 leaf AIR verification failed: " (str (cdr vr))))
+      (xa-mldsa65-unpriv-funcs (xa-air-mod-funcs m)))))
+
+;; Renames every module leaf label in an x86-64 MIR tree to the verifier's `xfn:` user namespace.
+(def xa-mldsa65-relabel (x names)
+  (cond
+    ((stringp x) (if (has names x) (cat "xfn:" x) x))
+    ((pairp x) (xa-mldsa65-relabel-list x names nil))
+    (t x)))
+
+;; Maps xa-mldsa65-relabel over a list.
+(def xa-mldsa65-relabel-list (xs names acc)
+  (if (pairp xs) (xa-mldsa65-relabel-list (cdr xs) names (cons (xa-mldsa65-relabel (car xs) names) acc))
+    (reverse acc)))
+
+;; Drops leading align32 directives (op 191) before a function label for MIR dump serialization.
+(def xa-mldsa65-skip-pad (insts)
+  (if (and (pairp insts) (equal (car (car insts)) 191)) (xa-mldsa65-skip-pad (cdr insts)) insts))
+
+;; Builds `(xfn:name 0 0 t insts nil)` entries for the x86-64 MIR dump.
+(def xa-mldsa65-mir-fns (irs names acc)
+  (if (null irs) (reverse acc)
+    (let* ((insts (xa-mldsa65-relabel-list (xa-mldsa65-skip-pad (xa-norm-insts (car irs))) names nil))
+           (lbl (nth 1 (car insts))))
+      (xa-mldsa65-mir-fns (cdr irs) names (cons (list lbl 0 0 t insts nil) acc)))))
+
+;; Serializes the x86-64 MIR dump accepted by `build/alien-ir-verify --strict-unpriv`.
+(def xa-mldsa65-mir-dump (irs routines)
+  (cat "(xa-air-mir-dump \"alien-s-x64-mldsa65\" nil nil\n"
+       (str (xa-mldsa65-mir-fns irs (xa-mldsa65-name-set routines (map)) nil)) ")\n"))
+
+;; Returns the entry label name of an x86-64 per-function IR list.
+(def xa-mldsa65-x64-fn-name (ir)
+  (let ((norm (xa-mldsa65-skip-pad (xa-norm-insts ir))))
+    (if (and (pairp norm) (equal (car (car norm)) 0) (stringp (nth 1 (car norm)))) (nth 1 (car norm)) "")))
+
+;; Appends `<name>.end` after each x86-64 function IR list for exact symbol sizing.
+(def xa-mldsa65-x64-end-labels (irs acc)
+  (if (null irs) (reverse acc)
+    (xa-mldsa65-x64-end-labels (cdr irs)
+      (cons (xa-append-fast (car irs) (list (list 0 (cat (xa-mldsa65-x64-fn-name (car irs)) ".end")))) acc))))
+
+;; Flattens x86-64 function IR lists with 16-byte alignment markers (`(51)`).
+(def xa-mldsa65-x64-flatten (irs acc)
+  (if (null irs) acc
+    (xa-mldsa65-x64-flatten (cdr irs) (xa-append-fast acc (cons (list 51) (car irs))))))
+
+;; True when an x86-64 instruction is an indirect/RIP/GS/syscall op or an external call outside the closed leaf group.
+(def xa-mldsa65-x64-bad-edge-p (ir names)
+  (cond
+    ((null ir) nil)
+    ((member (car (car ir)) '(16 17 53 59 60 70 71 150)) t)
+    ((and (equal (car (car ir)) 9) (not (or (member (nth 1 (car ir)) names) (equal (nth 1 (car ir)) "rt_prim_oob")))) t)
+    (t (xa-mldsa65-x64-bad-edge-p (cdr ir) names))))
+
+;; Returns n zero bytes (tail-recursive for strict Stage-0 compliance).
+(def xa-mldsa65-zeros (n acc)
+  (if (fx<= n 0) acc (xa-mldsa65-zeros (fx- n 1) (cat acc (bytes-byte 0)))))
+
+;; Encodes flattened x86-64 IR with `pre` leading bytes before `_start` and an in-blob `ud2` trap.
+(def xa-mldsa65-x64-core (ir pre)
+  (let* ((trap (list (list 0 "rt_prim_oob") (list 48 (cat (bytes-byte 15) (bytes-byte 11)))))
+         (head (if (fx= pre 0) '((0 "_start")) (list (list 48 (xa-mldsa65-zeros pre "")) '(0 "_start"))))
+         (core (xa-emit-elf-core (append head ir trap) nil 0))
+         (tbl (nth 4 core)))
+    (list core (xa-lbl-get-val "_start" tbl) (nth 2 core) tbl)))
+
+;; Looks up a symbol address in an x86-64 or AArch64 label table.
+(def xa-mldsa65-lbl (nm tbl a64)
+  (if a64 (xa-be-a64-lookup-lbl nm tbl nil) (xa-lbl-get-val nm tbl)))
+
+;; Formats `name offset size\n` map lines for every routine in emission order.
+(def xa-mldsa65-map (names tbl base a64 acc)
+  (if (null names) acc
+    (let* ((nm (car names))
+           (s (xa-mldsa65-lbl nm tbl a64))
+           (e (xa-mldsa65-lbl (cat nm ".end") tbl a64)))
+      (if (or (null s) (null e) (< e s) (< s base))
+        (error (cat "Missing or misplaced mldsa65 leaf: " nm))
+        (xa-mldsa65-map (cdr names) tbl base a64 (cat acc nm " " (str (- s base)) " " (str (- e s)) "\n"))))))
+
+;; Formats sized `.globl`/`.type`/`.set`/`.size` ELF symbol stanzas for the assembly wrapper.
+(def xa-mldsa65-sym-stanzas (names tbl base sym tyname a64 acc)
+  (if (null names) acc
+    (let* ((nm (car names))
+           (s (xa-mldsa65-lbl nm tbl a64))
+           (e (xa-mldsa65-lbl (cat nm ".end") tbl a64)))
+      (xa-mldsa65-sym-stanzas (cdr names) tbl base sym tyname a64
+        (cat acc ".globl " nm "\n.type " nm ", " tyname "\n.set " nm ", " sym "+" (str (- s base)) "\n.size " nm ", "
+             (str (- e s)) "\n")))))
+
+;; Lowers, verifies, compiles, and emits the freestanding x86-64 ML-DSA-65 leaf artifacts (ELF, map, .S, MIR dump, .h).
+(def xa-mldsa65-emit (raw wrapper dump header) !fs-rw
+  (let* ((routines (xa-air-rt-s-expand-mod (xa-mldsa65-leaf-src)))
+         (names (xa-mldsa65-names routines nil))
+         (m0 (xa-air-rt-lower-mod "alien_s_mldsa65_x64" routines "x86-64"))
+         (_ (xa-mldsa65-verify-unpriv-air m0))
+         (opt (xa-air-opt-l-mod m0))
+         (m (if (xa-air-err-p opt) (error (cat "mldsa65 x64 AIR-L opt failed: " (str (cdr opt)))) (cdr opt)))
+         (_ (xa-mldsa65-verify-unpriv-air m))
+         (labels (xa-mldsa65-build-labels routines (map)))
+         (res (xa-be-x64-compile-mod-full-opts m labels (xa-cmod-new) nil nil nil t))
+         (irs (if (xa-air-err-p res) (error (cdr res)) (nth 0 (cdr res))))
+         (ir (xa-mldsa65-x64-flatten (xa-mldsa65-x64-end-labels irs nil) nil))
+         (c1 (xa-mldsa65-x64-core ir 0))
+         (c2 (xa-mldsa65-x64-core ir 64))
+         (core (nth 0 c1))
+         (base (nth 1 c1))
+         (size (nth 2 c1))
+         (tbl (nth 3 c1)))
+    (if (not (null (xa-cmod-xcmdata (nth 1 (cdr res))))) (error "mldsa65 x64 leaves need a constant pool"))
+    (if (xa-mldsa65-x64-bad-edge-p (xa-norm-insts ir) names) (error "mldsa65 x64 leaves have indirect or external edge"))
+    (if (not (or (equal base 4194480) (equal base 4194496))) (error "Unexpected x86-64 text base"))
+    (xa-write-elf-raw raw (cons (nth 1 core) (car core)))
+    (xa-write-elf-raw (cat raw ".b2") (cons (nth 1 (nth 0 c2)) (car (nth 0 c2))))
+    (let ((b1 (read-file raw))
+          (b2 (read-file (cat raw ".b2"))))
+      (if (not (equal (sub b1 (- base 4194304) (+ (- base 4194304) size))
+                      (sub b2 (- (nth 1 c2) 4194304) (+ (- (nth 1 c2) 4194304) size))))
+        (error "mldsa65 x64 leaf code span differs between placements")))
+    (write-file (cat raw ".map") (xa-mldsa65-map names tbl base nil ""))
+    (write-file dump (xa-mldsa65-mir-dump irs routines))
+    (write-file header (xa-mldsa65-c-header))
+    (write-file wrapper
+      (xa-mldsa65-sym-stanzas names tbl base "alien_mldsa65_leaves" "@function" nil
+        (cat ".section .text.alien_mldsa65,\"ax\",@progbits\n.balign 32\nalien_mldsa65_leaves:\n"
+             ".incbin \"" (xa-mldsa65-basename raw) "\"," (str (- base 4194304)) "," (str size) "\n"
+             ".section .note.GNU-stack,\"\",@progbits\n")))
+    "ok"))
+
+;; Compiles every lowered AIR-L function once to AArch64 MIR, returning (dump-entries-reversed ir-lists cmod).
+(def xa-mldsa65-a64-compile (funcs lbls cmod tgt ents irs)
+  (if (null funcs) (list ents (reverse irs) cmod)
+    (let* ((afn (car funcs))
+           (old (xa-cmod-xcmdata cmod))
+           (res (xa-be-a64-compile-fn-with-tgt-sv-nhr afn lbls (map) cmod nil t tgt nil nil)))
+      (if (xa-air-err-p res) (error (cdr res))
+        (let* ((pl (cdr res))
+               (ir (nth 0 pl))
+               (cm (nth 1 pl))
+               (meta (nth 2 pl))
+               (jt (xa-dump-air-mir-extract-jtbls (xa-cmod-xcmdata cm) old nil (map) nil))
+               (ent (cat "(" (xa-ir-sexp-esc (xa-be-a64-fn-lbl (xa-air-fn-name afn) lbls)) " " (str (nth 1 meta)) " "
+                         (str (nth 2 meta)) (if (xa-air-v-has-attr-p (xa-air-fn-attrs afn) "noguard") " t\n" " nil\n")
+                         (xa-dump-air-a64-insts ir) " " (xa-dump-air-mir-jtbls-sexp jt)
+                         (xa-be-a64-mir-dump-ev-data afn ir (xa-cmod-xcmdata cm)) ")\n")))
+          (xa-mldsa65-a64-compile (cdr funcs) lbls cm tgt (cons ent ents) (cons ir irs)))))))
+
+;; Returns the entry label name of a per-function AArch64 IR list.
+(def xa-mldsa65-a64-fn-name (ir)
+  (cond
+    ((null ir) "")
+    ((and (eq (car (car ir)) 'lbl) (stringp (nth 1 (car ir)))) (nth 1 (car ir)))
+    (t (xa-mldsa65-a64-fn-name (cdr ir)))))
+
+;; Concatenates AArch64 function IR lists with trailing `<name>.end` labels.
+(def xa-mldsa65-a64-flat (irs acc)
+  (if (null irs) acc
+    (xa-mldsa65-a64-flat (cdr irs)
+      (xa-append-fast acc (xa-append-fast (car irs) (list (list 'lbl (cat (xa-mldsa65-a64-fn-name (car irs)) ".end"))))))))
+
+;; True when an AArch64 form is placement-dependent, widened `*-far`, indirect, or an external call.
+(def xa-mldsa65-a64-banned-p (forms names)
+  (cond
+    ((null forms) nil)
+    ((and (eq (car (car forms)) 'bl) (not (or (member (nth 1 (car forms)) names) (equal (nth 1 (car forms)) "rt_prim_oob"))))
+     t)
+    ((member (car (car forms))
+             '(bcond-far cbz-far cbnz-far tbz-far tbnz-far adrp-lbl adrp-add-lbl adrp-ldr-lbl adrp-str-lbl u64-lbl
+               addr adr-lbl adr-lbl-add adr-ldr-x adr-str-x adr-ldr-w adr-ldr-h adr-ldr-b adr-str-w adr-str-h adr-str-b
+               blr br))
+     t)
+    (t (xa-mldsa65-a64-banned-p (cdr forms) names))))
+
+;; Validates AArch64 layout fixpoint stability and absence of banned forms.
+(def xa-mldsa65-a64-accept (forms vbase names)
+  (let ((lay (xa-be-a64-layout-code-fixpoint forms 176 vbase)))
+    (if (and (eq (nth 2 lay) forms) (not (xa-mldsa65-a64-banned-p forms names))) lay nil)))
+
+;; Encodes validated AArch64 forms into a two-phdr ELF at vbase. Returns (bytes labels code-end).
+(def xa-mldsa65-a64-image (forms vbase names)
+  (let* ((lay (xa-mldsa65-a64-accept forms vbase names))
+         (_ (if (null lay) (error "AArch64 mldsa65 leaf layout rewrote a form or holds a banned form") t))
+         (sz (nth 0 lay))
+         (lbls (nth 1 lay)))
+    (list (->> nil
+            (xa-be-a64-push-ehdr (xa-be-a64-lookup-lbl "_start" lbls t) 2)
+            (xa-be-a64-push-phdr 5 0 vbase sz sz 65536)
+            (xa-be-a64-push-phdr 6 0 (+ vbase 1048576) 0 4096 65536)
+            (xa-be-a64-encode-loop forms 176 vbase lbls)
+            reverse)
+          lbls sz)))
+
+;; Lowers, verifies, compiles, and emits the freestanding AArch64 ML-DSA-65 leaf artifacts (ELF, map, .S, MIR dump, .h).
+(def xa-mldsa65-emit-a64 (raw wrapper dump header) (!fs-rw !jit !io !try)
+  (let* ((routines (xa-air-rt-s-expand-mod (xa-mldsa65-leaf-src)))
+         (names (xa-mldsa65-names routines nil))
+         (m0 (xa-air-rt-lower-mod "alien_s_mldsa65_a64" routines "aarch64"))
+         (_ (xa-mldsa65-verify-unpriv-air m0))
+         (opt (xa-air-opt-l-mod m0))
+         (lmod (if (xa-air-err-p opt) (error (cdr opt)) (cdr opt)))
+         (_ (xa-mldsa65-verify-unpriv-air lmod))
+         (lbls (xa-dump-air-a64-s-lbls routines (map)))
+         (cr (xa-mldsa65-a64-compile (xa-air-mod-funcs lmod) lbls (xa-cmod-new) (xa-air-ra-target-a64) nil nil))
+         (forms (xa-append-fast (cons '(lbl "_start") (xa-mldsa65-a64-flat (nth 1 cr) nil))
+                                '((lbl "rt_prim_oob") (brk 0))))
+         (i1 (xa-mldsa65-a64-image forms 4194304 names))
+         (i2 (xa-mldsa65-a64-image forms 4259904 names)))
+    (if (not (null (xa-cmod-xcmdata (nth 2 cr)))) (error "AArch64 mldsa65 leaves need a constant pool"))
+    (xa-write-elf-raw raw (cons (nth 2 i1) (nth 0 i1)))
+    (xa-write-elf-raw (cat raw ".b2") (cons (nth 2 i2) (nth 0 i2)))
+    (let ((b1 (read-file raw))
+          (b2 (read-file (cat raw ".b2"))))
+      (if (not (equal (sub b1 176 (nth 2 i1)) (sub b2 176 (nth 2 i2))))
+        (error "AArch64 mldsa65 leaf code span differs between bases")))
+    (write-file (cat raw ".map") (xa-mldsa65-map names (nth 1 i1) 4194480 t ""))
+    (if (not (equal header "")) (write-file header (xa-mldsa65-c-header)))
+    (write-file wrapper
+      (xa-mldsa65-sym-stanzas names (nth 1 i1) 4194480 "alien_mldsa65_leaves" "%function" t
+        (cat ".section .text.alien_mldsa65,\"ax\",%progbits\n.balign 16\nalien_mldsa65_leaves:\n"
+             ".incbin \"" (xa-mldsa65-basename raw) "\",176," (str (- (nth 2 i1) 176)) "\n"
+             ".section .note.GNU-stack,\"\",%progbits\n")))
+    (write-file dump (cat (xa-be-a64-mir-dump-head "a64-alien-s" nil lmod) "(\n"
+                          (xa-join-rev (cons ")" (car cr))) ")\n"))
+    "ok"))
+
+;; Emits a runnable AArch64 ELF test probe invoking cap_mldsa65_verify(pk, ms, scratch[scr_len]) under qemu-aarch64.
+;; Exits with cap_mldsa65_verify's return code (0/1/2), 88 if scratch zeroing failed, or 99 on bounds trap.
+(def xa-mldsa65-emit-a64-probe (out pk-path ms-path scr-len) (!fs-rw !jit !io !try)
+  (let* ((pk (read-file pk-path))
+         (ms (read-file ms-path))
+         (routines (xa-air-rt-s-expand-mod
+                     (append (xa-mldsa65-leaf-src)
+                       '((def a64_probe_run ((pk (slice u8)) (ms (slice u8)) (scratch (slice u8 mut))) -> i64
+                           (let ((i i64 0)
+                                 (lim i64 (if (> (len scratch) 65536) 65536 (len scratch))))
+                             (while (< i lim)
+                               (put! scratch i 165)
+                               (set! i (+ i 1))))
+                           (let ((rc i64 (call-leaf cap_mldsa65_verify pk ms scratch)))
+                             (if (>= (len scratch) 16384)
+                               (let ((j i64 0)
+                                     (lim i64 (if (> (len scratch) 65536) 65536 (len scratch))))
+                                 (while (< j lim)
+                                   (if (!= (at scratch j) 0) (return 88))
+                                   (set! j (+ j 1))))
+                               (let ((j i64 0))
+                                 (while (< j (len scratch))
+                                   (if (!= (at scratch j) 165) (return 87))
+                                   (set! j (+ j 1)))))
+                             (return rc)))))))
+         (m0 (xa-air-rt-lower-mod "alien_s_mldsa65_a64_probe" routines "aarch64"))
+         (opt (xa-air-opt-l-mod m0))
+         (lmod (if (xa-air-err-p opt) (error (cdr opt)) (cdr opt)))
+         (lbls (xa-dump-air-a64-s-lbls routines (map)))
+         (cr (xa-mldsa65-a64-compile (xa-air-mod-funcs lmod) lbls (xa-cmod-new) (xa-air-ra-target-a64) nil nil))
+         (pkl (len pk))
+         (msl (len ms))
+         (entry (list '(lbl "_start")
+                      '(adr-lbl 0 "probe_pk")
+                      (list 'movz 1 (fxand pkl 65535) 0)
+                      (list 'movk 1 (fxand (fxshr pkl 16) 65535) 1)
+                      '(adr-lbl 2 "probe_ms")
+                      (list 'movz 3 (fxand msl 65535) 0)
+                      (list 'movk 3 (fxand (fxshr msl 16) 65535) 1)
+                      '(adr-lbl 4 "probe_scratch")
+                      (list 'movz 5 (fxand scr-len 65535) 0)
+                      (list 'movk 5 (fxand (fxshr scr-len 16) 65535) 1)
+                      '(bl "a64_probe_run")
+                      '(movz 8 93 0)
+                      '(svc 0)))
+         (trap '((lbl "rt_prim_oob") (movz 0 99 0) (movz 8 93 0) (svc 0)))
+         (code (xa-append-fast entry (xa-append-fast (xa-mldsa65-a64-flat (nth 1 cr) nil) trap)))
+         (data (list '(align16) '(lbl "probe_pk") (list 'bytes pk)
+                     '(align16) '(lbl "probe_ms") (list 'bytes ms)
+                     '(align16) '(lbl "probe_scratch") '(zeros 65536)))
+         (elf (xa-be-a64-emit-elf code data 0)))
+    (xa-write-elf-raw out elf)
+    "ok"))

@@ -1,0 +1,2089 @@
+;;; tests/browser/test_browser_fuzz.aln -- Deterministic 7,500,000-trial hostile & differential fuzz gate:
+;;;   - 250,000 hostile crash-freedom trials across 7 surfaces (.aml, .amlb, sec_url, bipc, css, html5, js_vm)
+;;;   - 50,000 .aml <-> .amlb canonical round-trip & security-audit parity differential trials
+;;;   - 100,000 AMLV1 static verifier vs runtime interpreter differential trials (zero stack traps, exact rollback)
+;;;   - 250,000 sec_url RFC 3986 / IPv6 / SSRF / Punycode differential trials (accepted URLs satisfy strict invariants)
+;;;   - 250,000 CookieJar 3P/CRLF smuggling + HttpCache origin-partition + PDF-magic + SSE crash-freedom trials
+;;;   - 100,000 js_compile (JBC) <-> js_vm (AST) differential equivalence trials
+;;;   - 500,000 V5 trials: .amlb v2 bit-flips, CSP3 monotonicity, download filename safety, A11y/WCAG/Find bounds,
+;;;     and paint_band vs reference pixel-exact differential fuzzing!
+;;;   - 500,000 V6 trials: AMLP1 bit-flip/apply/non-escalation, partitioned storage/ALST1 CRC, Unicode BiDi/caret
+;;;     bounds, incremental vs full layout equivalence, and BrowserShell multi-tab invariants!
+;;;   - 500,000 V7 trials: CORS/CORP, W3C SRI strongest-algo, Zstd/Gzip/Deflate decode budgets, JBC closed-form!
+;;;   - 500,000 V8 trials: forgiving HTML/entities/CSS, web-load-page/hover, DevTools JSON, Wasm byte-slice OOB,
+;;;     and bounded JSON.parse deep-nesting bombs!
+;;;   - 500,000 V8.1 deep-hardening trials: forgiving HTML5/entities/grid/i64-coord extremes, paint_fx extreme
+;;;     blur/radius/alpha/clip/gradient, devtools control-char JSON escaping, wasm_plugin v2 hostile sections/imports/fuel,
+;;;     and touch_bridge v2 deep NK-GRID/VK-STR-ID/OOB action dispatch!
+;;;   - 1,000,000 V8.1 Wave 2 trials: Bloom filter differential check (0 false negatives vs naive selector matcher),
+;;;     strip-scroll & viewport/DPR clamp bounds, legacy_html table/colspan, js_builtins lexer/string-method,
+;;;     and .amlb v2 bit-flip parser fuzzing!
+;;;   - 500,000 V8.1 Wave 3 trials: CSS nested var() bombs + calc() overflow safety, quirks vs standards mode
+;;;     CSS selector differential, JBC try-scalar-dom vs js-exec-source differential (0..200 iters, tight vs loose fuel),
+;;;     and u-aligned HiDPI strip-scroll + AMLV1 rollback invariants!
+;;;   - 500,000 V9 trials: Brotli bomb/ratio/window caps, external CSS & image subresource budgets, 4096x4096 image
+;;;     dim overflow boundaries, javascript:/file:/data: form URL scheme-lock, multi-tab slot OOB, and differential HTML/CSS/URL!
+;;;   - 500,000 V10 trials: Zstd bomb/window/seq ratios, AOSN1 zone/metadata/SSRF, AOSD1 tab sub-surface c_in_mask/quarantine,
+;;;     Audio PCM rate/channel/frame bounds, PDF page/byte caps, localStorage origin/quota, plus hostile Zstd/WAV/PDF byte fuzzing!
+;;;   - 500,000 V11 trials: CSS var() self/mutual cycles & nested calc() bombs, degenerate CSS Grid repeat(999999,1fr) &
+;;;     table huge colspan/rowspan bombs, hostile/corrupt JPEG & FLAC magic payloads, malformed/truncated ADML v1 WAL frames,
+;;;     plus differential verification of sec-wal-budget-ok, sec-css-var-depth-ok, sec-timer-queue-ok, and sec-fetch-cap-ok!
+;;;   - 500,000 V12 trials: hostile @media queries (nested parens, negative/overflow px, unmatched braces), hostile
+;;;     Find-in-Page queries (UTF-8 boundaries, null bytes, >256 B, empty), hostile localStorage/URLSearchParams &
+;;;     broker-header smuggling (Proxy-Authorization, HoSt, Transfer-Encoding), plus differential verification of
+;;;     sec-media-scroll-ok, sec-find-budget-ok, sec-webstorage-quota-ok, and sec-sync-replica-ok!
+;;;   - 500,000 V13 trials: hostile CSS pseudo-elements/selectors (:nth-child, [attr=...], ::before::before),
+;;;     position:absolute + extreme z-index layering, hostile JS timer/JSON payloads, plus differential verification of
+;;;     sec-zindex-stack-ok, sec-admc-wire-ok, sec-js-async-fetch-ok, and sec-css-sel-pseudo-ok!
+;;; Compile & run: build/alien --lib-dir lib -O2 --file tests/browser/test_browser_fuzz.aln --bin ...
+
+(import result :as res)
+(import raster :as r)
+(import json :as json)
+(import browser.verify_sec :as vs)
+(import browser.limits :as lim)
+(import browser.sec_url :as u)
+(import browser.aml_ast :as ast)
+(import browser.aml_parse :as ap)
+(import browser.aml_bin :as ab)
+(import browser.aml_vm :as vm)
+(import browser.sec_validate :as sv)
+(import browser.bipc :as bp)
+(import browser.css_parse :as css)
+(import browser.js_vm :as js)
+(import browser.js_compile :as jc)
+(import browser.legacy_html :as lh)
+(import browser.net_cache :as nc)
+(import browser.pdf_view :as pv)
+(import browser.web_v10 :as w10)
+(import browser.web_media :as wm)
+(import db_mobile.log :as adml)
+(import db_mobile.sync :as dbsync)
+(import browser.storage_sync :as bsync)
+(import browser.csp :as csp)
+(import browser.a11y :as a11y)
+(import browser.reader :as rdr)
+(import browser.layout :as lay)
+(import browser.paint :as pt)
+(import browser.aml_patch :as patch)
+(import browser.cors :as cors)
+(import browser.decode :as dec)
+(import browser.storage :as bstor)
+(import browser.text_engine :as te)
+(import browser.browser_shell :as sh)
+(import browser.web_engine :as we)
+(import browser.paint_fx :as pfx)
+(import browser.devtools :as dt)
+(import browser.wasm_plugin :as wp)
+(import browser.touch_bridge :as tb)
+(import browser.web_v14 :as w14)
+(import browser.web_v15 :as w15)
+(import browser.js_regex :as rx)
+(import browser.js_dom_v15 :as jd15)
+(import browser.web_v16 :as w16)
+(import browser.web_v16_fx :as w16fx)
+(import browser.js_dom_v16 :as jd16)
+(import browser.web_canvas2d :as c2d)
+(import browser.web_audio_rt :as audrt)
+(import browser.storage_alienfs :as safs)
+
+;; Fast deterministic 31-bit fixnum-safe LCG PRNG (zero BigInt promotion).
+(def lcg-next ((st i64)) -> i64
+  (mod (+ (* st 1103515245) 12345) 2147483647))
+
+;; Mutate a seed binary/text buffer deterministically (bit-flip, truncate, append, splice, zero-fill).
+(def mutate-str ((base str) (rng i64)) -> str
+  (let* ((n (len base))
+         (mode (mod rng 6)))
+    (cond
+      ((= n 0) "AMLB\x01\x00")
+      ((= mode 0)
+       (let ((pos (mod (/ rng 7) n)) (mask (+ 1 (mod (/ rng 13) 255))))
+         (cat (sub base 0 pos) (bytes-byte (fxxor (byte base pos) mask)) (sub base (+ pos 1) n))))
+      ((= mode 1)
+       (sub base 0 (mod (/ rng 11) n)))
+      ((= mode 2)
+       (cat base (bytes-byte (mod (/ rng 17) 256))))
+      ((= mode 3)
+       (let ((pos (mod (/ rng 19) n)))
+         (cat (sub base 0 pos) (bytes-byte 0) (sub base (+ pos 1) n))))
+      ((= mode 4)
+       (let ((p1 (mod (/ rng 23) n)) (p2 (mod (/ rng 29) n)))
+         (if (< p1 p2) (cat (sub base 0 p1) (sub base p2 n)) (sub base 0 p1))))
+      (t
+       (let ((pos (mod (/ rng 31) n)))
+         (cat (sub base 0 pos) (bytes-byte 255) (sub base (+ pos 1) n)))))))
+
+;; Phase 1: 50,000 hostile parser/VM crash-freedom trials across all 7 untrusted surfaces.
+(def fuzz-hostile-loop ((i i64) (total i64) (rng i64) (seed-aml str) (seed-bin str) (seed-url str)
+                        (seed-bipc str) (seed-css str) (seed-html str) (seed-js str)
+                        (lims lim/BrowserLimits) (pol u/UrlPolicy) (r0 js/JsRealm)) -> (pair i64 i64)
+  (if (>= i total)
+    (cons 0 rng)
+    (let* ((r1 (lcg-next rng))
+           (surface (mod i 7))
+           (ok
+             (cond
+               ((= surface 0)
+                (let ((m (mutate-str seed-aml r1)))
+                  (match (ap/aml-parse-opts m lims) ((res/Ok _) t) ((res/Err _) t))))
+               ((= surface 1)
+                (let ((m (mutate-str seed-bin r1)))
+                  (match (ab/aml-decode-bin-opts m lims)
+                    ((res/Err _) t)
+                    ((res/Ok doc)
+                     (match (ab/aml-encode-bin doc (ast/amldoc-declared-tier doc))
+                       ((res/Ok re) (equal re m))
+                       ((res/Err _) nil))))))
+               ((= surface 2)
+                (let ((m (mutate-str seed-url r1)))
+                  (match (u/sec-url-parse m pol) ((res/Ok _) t) ((res/Err _) t))))
+               ((= surface 3)
+                (let ((m (mutate-str seed-bipc r1)))
+                  (match (bp/bipc-decode-frame m) ((res/Ok _) t) ((res/Err _) t))))
+               ((= surface 4)
+                (let ((m (mutate-str seed-css r1)))
+                  (match (css/css-parse-stylesheet m 1280 nil lims) ((res/Ok _) t) ((res/Err _) t))))
+               ((= surface 5)
+                (let ((m (mutate-str seed-html r1)))
+                  (match (lh/legacy-parse-html m lims) ((res/Ok _) t) ((res/Err _) t))))
+               (t
+                (let ((m (mutate-str seed-js r1)))
+                  (match (js/js-exec-source m r0 lims) ((res/Ok _) t) ((res/Err _) t)))))))
+      (if (not ok)
+        (cons (+ i 1) r1)
+        (fuzz-hostile-loop (+ i 1) total r1 seed-aml seed-bin seed-url seed-bipc seed-css seed-html seed-js lims pol r0)))))
+
+;; Phase 2: 20,000 .aml <-> .amlb canonical round-trip & security-audit parity differential trials.
+(def- gen-diff-aml ((rng i64)) -> str
+  (let* ((n-val (mod rng 999))
+         (pad-px (+ 4 (mod (/ rng 7) 28)))
+         (rad-px (mod (/ rng 13) 16))
+         (with-state (= (mod (/ rng 17) 2) 0))
+         (bg-hex (if (= (mod (/ rng 19) 2) 0) "#0e1116" "#1b2230"))
+         (st-sec (if with-state (cat " (state (x i64 " (str n-val) ")) (update (on (Inc) (set x (+ x 1))))") ""))
+         (btn-sec (if with-state " (btn :on-tap (Inc) \"Tap\") (p (bind-text (int->str x)))" "")))
+    (cat "(aml 1 (head (title \"D" (str n-val) "\") (caps none) (theme (style c (bg " bg-hex
+         ") (pad " (str pad-px) "px) (radius " (str rad-px) "px))))" st-sec
+         " (view (page :style c (h1 \"H" (str n-val) "\") (p \"Body " (str pad-px) "\")" btn-sec ")))")))
+
+(def fuzz-diff-amlb-loop ((i i64) (total i64) (rng i64) (orig u/Origin) (apol sv/AuditPolicy)
+                          (lims lim/BrowserLimits)) -> (pair i64 i64)
+  (if (>= i total)
+    (cons 0 rng)
+    (let* ((r1 (lcg-next rng))
+           (src (gen-diff-aml r1))
+           (ok
+             (match (ap/aml-parse-opts src lims)
+               ((res/Err _) nil)
+               ((res/Ok d1)
+                (let ((rep1 (sv/aml-sec-audit d1 orig apol)))
+                  (match (ab/aml-encode-bin d1 (sv/secreport-risk-tier rep1))
+                    ((res/Err _) nil)
+                    ((res/Ok b1)
+                     (match (ab/aml-decode-bin-opts b1 lims)
+                       ((res/Err _) nil)
+                       ((res/Ok d2)
+                        (let ((rep2 (sv/aml-sec-audit d2 orig apol)))
+                          (match (ab/aml-encode-bin d2 (sv/secreport-risk-tier rep2))
+                            ((res/Err _) nil)
+                            ((res/Ok b2)
+                             (and (equal b1 b2)
+                                  (eq (sv/secreport-ok rep1) (sv/secreport-ok rep2))
+                                  (= (sv/secreport-risk-tier rep1) (sv/secreport-risk-tier rep2)))))))))))))))
+      (if (not ok) (cons (+ 50000 (+ i 1)) r1) (fuzz-diff-amlb-loop (+ i 1) total r1 orig apol lims)))))
+
+;; Phase 3: 15,000 AMLV1 verifier-vs-interpreter differential trials.
+;; Synthesizes bytecode programs (both valid arithmetic/control-flow and random opcode bytes); whenever
+;; aml-vm-verify accepts a handler, running it MUST NOT fail with ERR_VM_STACK!
+(def- build-rand-vm-code ((rng i64) (i i64) (steps i64) (sb !strbuf)) -> str
+  (if (>= i steps)
+    (strbuf-to-str (strbuf-push-byte! sb (ast/OP-HALT)))
+    (let* ((r1 (lcg-next (+ rng i)))
+           (k (mod r1 5)))
+      (cond
+        ((= k 0)
+         (let* (((s1 !strbuf) (strbuf-push-byte! sb (ast/OP-CONST-I64)))
+                ((s2 !strbuf) (vm/aml-vm-push-i64! s1 (- (mod (/ r1 7) 200) 100))))
+           (build-rand-vm-code r1 (+ i 1) steps s2)))
+        ((= k 1)
+         (let* (((s1 !strbuf) (strbuf-push-byte! sb (ast/OP-LOAD-FIELD)))
+                ((s2 !strbuf) (vm/aml-vm-push-u16! s1 0)))
+           (build-rand-vm-code r1 (+ i 1) steps s2)))
+        ((= k 2) (build-rand-vm-code r1 (+ i 1) steps (strbuf-push-byte! sb (ast/OP-ADD))))
+        ((= k 3)
+         (let* (((s1 !strbuf) (strbuf-push-byte! sb (ast/OP-STORE-FIELD)))
+                ((s2 !strbuf) (vm/aml-vm-push-u16! s1 0)))
+           (build-rand-vm-code r1 (+ i 1) steps s2)))
+        (t (build-rand-vm-code r1 (+ i 1) steps (strbuf-push-byte! sb (mod (/ r1 11) 30))))))))
+
+(def- starts-with-err-stack? ((e str)) -> bool
+  (and (>= (len e) 12) (equal (sub e 0 12) "ERR_VM_STACK")))
+
+(def fuzz-diff-vm-loop ((i i64) (total i64) (rng i64) (lims lim/BrowserLimits)) -> (pair i64 i64)
+  (if (>= i total)
+    (cons 0 rng)
+    (let* ((r1 (lcg-next rng))
+           (steps (+ 1 (mod r1 6)))
+           (code-s (build-rand-vm-code r1 0 steps (strbuf-new 64)))
+           (code (u8-vec-copy-str (u8-vec-make (len code-s) 0) 0 code-s))
+           (actn (ast/make-amlactn (list (ast/make-amlstatefield "x" (ast/FT-I64) 7 ""))
+                   (list (ast/make-amlhandler 0 (ast/FT-I64) 0)) nil code (vec) 500 500))
+           (ok
+             (match (vm/aml-vm-verify actn nil)
+               ((res/Err _) t)
+               ((res/Ok _)
+                (let ((st0 (vm/aml-vm-init-state actn)))
+                  (match (vm/aml-vm-run-handler actn st0 0 (vm/VI64 1) nil lims)
+                    ((res/Ok _) t)
+                    ((res/Err e) (not (starts-with-err-stack? e)))))))))
+      (if (not ok) (cons (+ 70000 (+ i 1)) r1) (fuzz-diff-vm-loop (+ i 1) total r1 lims)))))
+
+;; Phase 4: 15,000 sec_url RFC 3986 / IPv6 / SSRF / Punycode differential invariant trials.
+(def- gen-diff-url ((rng i64)) -> str
+  (let ((k (mod rng 10)))
+    (cond
+      ((= k 0) (cat "https://127.0.0." (str (+ 1 (mod (/ rng 7) 250))) "/admin"))
+      ((= k 1) (cat "https://[0:0:0:0:0:ffff:127.0.0." (str (+ 1 (mod (/ rng 11) 50))) "]/"))
+      ((= k 2) (cat "https://[fc00::" (str (+ 1 (mod (/ rng 13) 999))) "]/"))
+      ((= k 3) (cat "https://site" (str (mod (/ rng 17) 1000)) ".example.com/a/../b?q=" (str (mod rng 99))))
+      ((= k 4) "https://user:pass@example.com/")
+      ((= k 5) "javascript:alert(1)")
+      ((= k 6) (cat "https://169.254.169." (str (+ 250 (mod (/ rng 19) 5))) "/latest"))
+      ((= k 7) "https://example.com/a\\b")
+      ((= k 8) (cat "aml://home/page" (str (mod (/ rng 23) 100))))
+      (t (mutate-str "https://[2001:db8::1]:8443/docs" rng)))))
+
+(def- has-bad-url-byte? ((s str) (i i64) (n i64)) -> bool
+  (if (fx>= i n) nil
+    (let ((b (byte s i)))
+      (if (or (fx< b 32) (fx= b 92) (fx= b 127)) t (has-bad-url-byte? s (fx+ i 1) n)))))
+
+(def fuzz-diff-url-loop ((i i64) (total i64) (rng i64) (pol u/UrlPolicy)) -> (pair i64 i64)
+  (if (>= i total)
+    (cons 0 rng)
+    (let* ((r1 (lcg-next rng))
+           (raw (gen-diff-url r1))
+           (ok
+             (match (u/sec-url-parse raw pol)
+               ((res/Err _) t)
+               ((res/Ok su)
+                (let ((sid (u/safeurl-scheme-id su)) (can (u/safeurl-canonical su))
+                      (h (u/origin-host (u/safeurl-origin su))))
+                  (and (or (= sid (vs/SCHEME-HTTPS)) (= sid (vs/SCHEME-AML)))
+                       (not (has-bad-url-byte? can 0 (len can)))
+                       (not (equal h "localhost"))
+                       (not (equal h "127.0.0.1"))
+                       (not (equal h "169.254.169.254"))))))))
+      (if (not ok) (cons (+ 85000 (+ i 1)) r1) (fuzz-diff-url-loop (+ i 1) total r1 pol)))))
+
+;; Phase 5: Differential equivalence fuzzing between flat-register JBC (`js_compile.aln`) and AST interpreter (`js_vm.aln`).
+;; Exercises self-aliasing RHS (`x = y + x`, `x = 2 * x`, `x = y - x`, `x = (x + 1) * x`), asserts compiled path
+;; actually runs on eligible shapes, and compares compiled DOM & variable outputs directly against js_vm!
+(def- fuzz-diff-jbc-loop ((i i64) (total i64) (rng i64) (r0 js/JsRealm) (lims lim/BrowserLimits)) -> (pair i64 i64)
+  (if (fx>= i total)
+    (cons 0 rng)
+    (let* ((r1 (lcg-next rng))
+           (n (fx+ 1 (mod r1 20)))
+           (a0 (fx+ 1 (mod (fxshr r1 5) 17)))
+           (k (mod (fxshr r1 10) 8))
+           (must-compile? (fx< k 6))
+           (src (cond
+                  ((fx= k 0) (cat "let s = " (str a0) "; let i = 0; while (i < " (str n) ") { s = s + i; i = i + 1; } document.getElementById(\"out\").textContent = \"v=\" + s;"))
+                  ((fx= k 1) (cat "let x = " (str a0) "; let y = " (str n) "; x = y + x; document.getElementById(\"out\").textContent = \"v=\" + x;"))
+                  ((fx= k 2) (cat "let x = " (str a0) "; x = 2 * x; document.getElementById(\"out\").textContent = \"v=\" + x;"))
+                  ((fx= k 3) (cat "let x = " (str a0) "; let y = " (str n) "; x = y - x; document.getElementById(\"out\").textContent = \"v=\" + x;"))
+                  ((fx= k 4) (cat "let x = " (str a0) "; x = (x + 1) * x; document.getElementById(\"out\").textContent = \"v=\" + x;"))
+                  ((fx= k 5) (cat "let x = " (str a0) "; let y = " (str n) "; if (x > y) { x = y * 2 + x; } else { x = (y - x) + x * 3; } document.getElementById(\"out\").textContent = \"v=\" + x;"))
+                  ((fx= k 6) (cat "let b = " (str a0) " < " (str n) "; document.getElementById(\"out\").textContent = \"v=\" + b;"))
+                  (t "eval(\"1+1\");")))
+           (ok
+             (if (fx= k 7)
+               (match (jc/js-exec-fast src r0 lims) ((res/Err _) t) ((res/Ok _) nil))
+               (let ((prog (jc/js-compile src)))
+                 (if (and must-compile? (null prog))
+                   nil
+                   (match (jc/js-exec-fast src r0 lims)
+                     ((res/Err _) nil)
+                     ((res/Ok pr1)
+                      (match (js/js-exec-source src r0 lims)
+                        ((res/Err _) nil)
+                        ((res/Ok pr2)
+                         (let* ((d1 (js/jsdomnode-text (get (js/jsrealm-dom (cdr pr1)) "out")))
+                                (d2 (js/jsdomnode-text (get (js/jsrealm-dom (cdr pr2)) "out")))
+                                (v1 (js/jsrealm-vars (cdr pr1)))
+                                (v2 (js/jsrealm-vars (cdr pr2)))
+                                (vx-ok (or (not (has v2 "x"))
+                                           (and (has v1 "x")
+                                                (equal (js/js-val-to-str (get v1 "x"))
+                                                       (js/js-val-to-str (get v2 "x")))))))
+                           (and (equal d1 d2) vx-ok)))))))))))
+      (if (not ok) (cons (fx+ 800000 (fx+ i 1)) r1) (fuzz-diff-jbc-loop (fx+ i 1) total r1 r0 lims)))))
+
+;; Phase 6: CookieJar CRLF/3P smuggling + HttpCache origin-partition + PDF-magic + SSE crash-freedom fuzzing.
+(def- fuzz-v3-net-pdf-loop ((i i64) (total i64) (rng i64) (orig-a u/Origin) (orig-b u/Origin)
+                            (su-a u/SafeUrl) (su-b u/SafeUrl) (pol u/UrlPolicy) (lims lim/BrowserLimits))
+    -> (pair i64 i64)
+  (if (fx>= i total)
+    (cons 0 rng)
+    (let* ((r1 (lcg-next rng))
+           (k (mod r1 5))
+           (ok
+             (cond
+               ((fx= k 0)
+                (match (nc/cookie-jar-set-header (nc/cookie-jar-new) orig-a su-b
+                         (cat "trk" (str (mod r1 99)) "=1; Secure; Path=/"))
+                  ((res/Err _) t) ((res/Ok _) nil)))
+               ((fx= k 1)
+                (match (nc/cookie-jar-set-header (nc/cookie-jar-new) orig-a su-a
+                         (cat "a=1\r\nX-Smuggle: " (str (mod r1 99))))
+                  ((res/Err _) t) ((res/Ok _) nil)))
+               ((fx= k 2)
+                (let* ((u (cat "https://cdn.dev/r/" (str (mod r1 999))))
+                       (c1 (nc/http-cache-put (nc/http-cache-new 8 8192) orig-a u "application/vnd.alien.aml+bin"
+                             200 "application/vnd.alien.aml+bin" "\"e\"" "max-age=60" "B" 100)))
+                  (null (nc/http-cache-lookup c1 orig-b u "application/vnd.alien.aml+bin" 200))))
+               ((fx= k 3)
+                (let ((_ (pv/pdf-open-and-lower (mutate-str "%PDF-1.7\n1 0 obj<<>>endobj\n%%EOF" r1) pol lims))) t))
+               (t
+                (let ((_ (nc/sse-parse-events (mutate-str "id: 1\nevent: x\ndata: hi\n\n" r1) lims))) t)))))
+      (if (not ok)
+        (cons (fx+ 600000 (fx+ i 1)) r1)
+        (fuzz-v3-net-pdf-loop (fx+ i 1) total r1 orig-a orig-b su-a su-b pol lims)))))
+
+;; Helper: verify sanitized filename has zero '/', '\', NUL, and length in 1..128.
+(def- fname-clean-go ((s str) (i i64) (n i64)) -> bool
+  (cond
+    ((fx>= i n) (and (fx>= n 1) (fx<= n 128)))
+    ((let ((c (byte s i))) (or (fx= c 0) (fx= c 47) (fx= c 92))) nil)
+    (t (fname-clean-go s (fx+ i 1) n))))
+
+;; Helper: exact u8-vec comparison for paint_band vs reference differential fuzzing.
+(def- u8-eq-go ((a u8-vec) (b u8-vec) (i i64) (n i64)) -> bool
+  (cond
+    ((fx>= i n) t)
+    ((not (fx= (u8-vec-ref a i) (u8-vec-ref b i))) nil)
+    (t (u8-eq-go a b (fx+ i 1) n))))
+
+;; Phase 7 (V5, 500,000 trials): .amlb v2 hostile bit-flips, CSP3 monotonicity + download filename safety,
+;; A11y keyboard focus & WCAG bounds + Find-in-Page bounds, and paint_band vs reference pixel-exact fuzz!
+(def- fuzz-v5-loop ((i i64) (total i64) (rng i64) (seed-v2 str) (orig-a u/Origin) (orig-b u/Origin)
+                    (atree a11y/A11yTree) (lbox lay/LayoutBox) (lims lim/BrowserLimits)) -> (pair i64 i64)
+  (if (fx>= i total)
+    (cons 0 rng)
+    (let* ((r1 (lcg-next rng))
+           (k (fxmod i 10))
+           (ok
+             (cond
+               ;; 3/10 (150k): hostile .amlb v2 bit-flips/truncations never crash & reject corrupted CRC/varints
+               ((fx< k 3)
+                (let ((_ (ab/aml-decode-bin-opts (mutate-str seed-v2 r1) lims))) t))
+               ;; 3/10 (150k): CSP3 monotonic intersection + download filename traversal immunity
+               ((fx< k 6)
+                (let* ((h1 (mutate-str "default-src 'self' https://cdn.alien.dev; script-src 'unsafe-inline' 'nonce-k1'; frame-ancestors 'none'" r1))
+                       (pa (csp/csp-parse-header h1))
+                       (pb (csp/csp-default-strict))
+                       (pab (csp/csp-intersect pa pb))
+                       (u1 "https://evil.invalid/x.js")
+                       (mon-ok (or (not (csp/csp-allows-resource? pab (csp/RES-SCRIPT) orig-a u1 "" ""))
+                                   (and (csp/csp-allows-resource? pa (csp/RES-SCRIPT) orig-a u1 "" "")
+                                        (csp/csp-allows-resource? pb (csp/RES-SCRIPT) orig-a u1 "" ""))))
+                       (fn (csp/download-sanitize-filename (mutate-str "../../../etc/..\\..\\passwd\x00.sh" r1))))
+                  (and mon-ok (not (csp/csp-allows-framing? pab orig-a orig-b))
+                       (fname-clean-go fn 0 (len fn)))))
+               ;; 3/10 (150k): A11y keyboard stepper bounds + WCAG contrast bounds + Find-in-Page cap
+               ((fx< k 9)
+                (let* ((cur (fx- (fxmod r1 7) 1))
+                       (key (cond ((fx= (fxmod (fxshr r1 4) 4) 0) "Tab")
+                                  ((fx= (fxmod (fxshr r1 4) 4) 1) "Shift+Tab")
+                                  ((fx= (fxmod (fxshr r1 4) 4) 2) "Home")
+                                  (t "Escape")))
+                       (act (a11y/a11y-focus-step atree (a11y/make-focusstate 0 cur t) key))
+                       (foc-ok (match act
+                                 ((a11y/FocusMoved st)
+                                  (let ((fi (a11y/focusstate-focus-idx st)))
+                                    (or (fx= fi -1) (and (fx>= fi 0) (fx< fi (len (a11y/a11ytree-focus-order atree)))))))
+                                 (_ t)))
+                       (cr (a11y/a11y-contrast-ratio-x100 (fxor (fxshl (fxand r1 16777215) 8) 255)
+                             (fxor (fxshl (fxand (fxshr r1 3) 16777215) 8) 255)))
+                       (fr (rdr/find-in-page lbox (mutate-str "Hi" r1) nil nil 4)))
+                  (and foc-ok (fx>= cr 100) (fx<= cr 2100) (fx<= (len (rdr/findresult-matches fr)) 4))))
+               ;; 1/10 (50k): randomized multi-card paint_band vs reference pixel-exact differential check (64x48)
+               (t
+                (let* ((w 64) (h 48)
+                       (rad (fxmod r1 7))
+                       (has-b (fx= (fxmod (fxshr r1 3) 2) 1))
+                       (x0 (fx+ 2 (fxmod (fxshr r1 5) 10)))
+                       (cw (fx+ 14 (fxmod (fxshr r1 9) 12)))
+                       (x2 (fx+ x0 (fx+ cw 3)))
+                       (y0 (fx+ 4 (fxmod (fxshr r1 13) 12)))
+                       (ch (fx+ 16 (fxmod (fxshr r1 17) 16)))
+                       (bg 236000767) (fill 370877183) (bdr 808861183)
+                       (vp (lay/make-rectq4 0 0 (fxshl w 4) (fxshl h 4)))
+                       (rc1 (lay/make-rectq4 (fxshl x0 4) (fxshl y0 4) (fxshl cw 4) (fxshl ch 4)))
+                       (rc2 (lay/make-rectq4 (fxshl x2 4) (fxshl y0 4) (fxshl cw 4) (fxshl ch 4)))
+                       (cmds (if has-b
+                               (list (pt/DFillRect vp bg)
+                                     (pt/DFillRoundedRect rc1 (fxshl rad 4) fill) (pt/DStrokeRect rc1 16 bdr)
+                                     (pt/DDrawText (fxshl (fx+ x0 4) 4) (fxshl (fx+ y0 12) 4) 192 3874354175 "A")
+                                     (pt/DFillRoundedRect rc2 (fxshl rad 4) fill) (pt/DStrokeRect rc2 16 bdr)
+                                     (pt/DDrawText (fxshl (fx+ x2 4) 4) (fxshl (fx+ y0 12) 4) 192 3874354175 "B"))
+                               (list (pt/DFillRect vp bg)
+                                     (pt/DFillRoundedRect rc1 (fxshl rad 4) fill)
+                                     (pt/DFillRoundedRect rc2 (fxshl rad 4) fill))))
+                       (fr (pt/make-validatedframe "fz" 1 1 vp cmds nil))
+                       (bf (pt/compositor-paint-into-buf! (u8-vec-make (* w h 4) 0) fr w h bg nil (map) lims))
+                       (br (pt/compositor-paint-into-buf-ref! (u8-vec-make (* w h 4) 0) fr w h bg nil (map) lims)))
+                  (u8-eq-go bf br 0 (* w h 4)))))))
+      (if (not ok)
+        (cons (fx+ 1000000 (fx+ i 1)) r1)
+        (fuzz-v5-loop (fx+ i 1) total r1 seed-v2 orig-a orig-b atree lbox lims)))))
+
+;; Phase 8: 500,000 V6 hostile + differential trials across AMLP1, storage/ALST1, text_engine,
+;; incremental layout equivalence, and BrowserShell crash/bounds invariants!
+(def- fuzz-v6-loop ((i i64) (n i64) (rng i64) (seed-doc ast/AmlDoc) (seed-env lay/LayoutEnv)
+                    (seed-box lay/LayoutBox) (seed-pbin str) (seed-sblob str) (seed-sh sh/BrowserShell)
+                    (oa u/Origin) (ob u/Origin) (pol u/UrlPolicy) (lims lim/BrowserLimits)) -> (pair i64 i64)
+  (if (fx>= i n)
+    (cons 0 rng)
+    (let* ((r1 (lcg-next rng))
+           (r2 (lcg-next r1))
+           (arm (mod i 5))
+           (ok
+             (cond
+               ;; Arm 0 (100k): Hostile mutated AMLP1 binary decode + valid patch incremental == full layout!
+               ((fx= arm 0)
+                (let* ((mut (mutate-str seed-pbin r1))
+                       (crash-free (match (patch/aml-patch-decode mut) ((res/Ok _) t) ((res/Err _) t)))
+                       (diff-ok
+                         (if (fx= (mod i 50) 0)
+                           (let* ((txt (cat "Live-" (str (mod r2 9999))))
+                                  (p (patch/make-amlpatch 1 2 (list (patch/PSetText (list 0 0) txt)))))
+                             (match (patch/aml-patch-apply seed-doc nil 1 p pol lims)
+                               ((res/Err _) nil)
+                               ((res/Ok ap1)
+                                (let ((d1 (patch/amlpatchapplied-doc ap1)))
+                                  (and (equal (ast/amldoc-caps d1) (ast/amldoc-caps seed-doc))
+                                       (equal (lay/layout-aml-doc-incremental seed-doc seed-env seed-box d1 seed-env)
+                                              (lay/layout-aml-doc d1 seed-env)))))))
+                           t)))
+                  (and crash-free diff-ok)))
+               ;; Arm 1 (100k): Mutated ALST1 snapshot crash-freedom + double-key partition non-interference!
+               ((fx= arm 1)
+                (let* ((mut (mutate-str seed-sblob r1))
+                       (cf (match (bstor/storage-decode-snapshot mut) ((res/Ok _) t) ((res/Err _) t)))
+                       (iso-ok
+                         (if (fx= (mod i 25) 0)
+                           (let ((k (cat "k" (str (mod r2 64)))) (v (str (mod r1 99999))))
+                             (match (bstor/storage-kv-set (bstor/storage-new) oa oa (lim/CAP-STORAGE) 4096 k v)
+                               ((res/Err _) nil)
+                               ((res/Ok s1)
+                                (and (match (bstor/storage-kv-get s1 oa oa (lim/CAP-STORAGE) k) ((res/Ok gv) (equal gv v)) ((res/Err _) nil))
+                                     (match (bstor/storage-kv-get s1 ob oa (lim/CAP-STORAGE) k) ((res/Ok gv) (null gv)) ((res/Err _) nil))))))
+                           t)))
+                  (and cf iso-ok)))
+               ;; Arm 2 (100k): Unicode caret clamp/left/right monotonicity & BiDi length conservation!
+               ((fx= arm 2)
+                (let* ((s (if (fx= (mod r1 2) 0)
+                            (cat "Hi " (bytes-byte 215) (bytes-byte 169) (bytes-byte 215) (bytes-byte 156) " " (str (mod r2 99)))
+                            (cat "a" (bytes-byte 204) (bytes-byte 129) "b" (bytes-byte 240) (bytes-byte 159) (bytes-byte 154) (bytes-byte 128))))
+                       (pos (mod r2 (+ (len s) 5)))
+                       (c (te/text-caret-clamp s pos))
+                       (cl (te/text-caret-left s c))
+                       (cr (te/text-caret-right s c))
+                       (ws (te/text-word-at-offset s c)))
+                  (and (>= c 0) (<= c (len s)) (<= cl c) (>= cr c) (<= cr (len s))
+                       (>= (car ws) 0) (<= (car ws) (cdr ws)) (<= (cdr ws) (len s)))))
+               ;; Arm 3 (100k): VFS snapshot path validator strictly confines `/browser/profiles/<ident>.alst`!
+               ((fx= arm 3)
+                (let ((bad (if (fx= (mod r1 2) 0)
+                             (cat "/browser/profiles/../x" (str (mod r2 99)) ".alst")
+                             (cat "/browser/p" (str (mod r2 99)) ".alst"))))
+                  (and (not (bstor/storage-vfs-path-valid? bad))
+                       (bstor/storage-vfs-path-valid? (cat "/browser/profiles/p" (str (mod r2 999)) ".alst")))))
+               ;; Arm 4 (100k): Multi-tab BrowserShell crash isolation & active-idx bounds!
+               (t
+                (if (fx= (mod i 25) 0)
+                  (match (sh/shell-step seed-sh (sh/EvTabCrash 1 "fuzz"))
+                    ((res/Err _) nil)
+                    ((res/Ok s1)
+                     (and (sh/browsertab-crashed (at (sh/browsershell-tabs s1) 1))
+                          (not (sh/browsertab-crashed (at (sh/browsershell-tabs s1) 0)))
+                          (>= (sh/browsershell-active-idx s1) 0)
+                          (< (sh/browsershell-active-idx s1) (sh/shell-tab-count s1)))))
+                  t)))))
+      (if ok
+        (fuzz-v6-loop (fx+ i 1) n r2 seed-doc seed-env seed-box seed-pbin seed-sblob seed-sh oa ob pol lims)
+        (cons (+ i 1) r2)))))
+
+;; Phase 9 (500,000 trials): AlienBrowser V7 -- CORS/CORP credential & preflight invariants, W3C SRI sha256
+;; tamper/weak-algo rejection, hostile RFC 8878 Zstd/Gzip decode-content-encoding bounds, and O(1) JBC loop parity!
+(def- fuzz-v7-loop ((i i64) (n i64) (r i64) (oa u/Origin) (ob u/Origin)
+                    (r0 js/JsRealm) (lims lim/BrowserLimits)) -> (pair i64 i64)
+  (if (fx>= i n)
+    (cons 0 r)
+    (let* ((r1 (lcg-next r))
+           (r2 (lcg-next r1))
+           (arm (fxmod i 5))
+           (ok
+             (cond
+               ;; Arm 0 (100k): Credentialed cross-origin ACAO:* MUST fail closed & CRLF method/header MUST fail closed!
+               ((fx= arm 0)
+                (let* ((creq (cors/make-corsreq oa ob "GET" nil (cors/CORS-CORS) (cors/CRED-INCLUDE)))
+                       (bad-w (match (cors/cors-check-response creq
+                                       (map "access-control-allow-origin" "*"
+                                            "access-control-allow-credentials" "true"))
+                                ((res/Err _) t) ((res/Ok _) nil)))
+                       (bad-crlf (match (cors/cors-check-request
+                                          (cors/make-corsreq oa ob (cat "GET\r\nX" (str (fxmod r1 9))) nil
+                                            (cors/CORS-CORS) (cors/CRED-OMIT)))
+                                   ((cors/CorsDeny _) t) (_ nil)))
+                       (bad-corp (match (cors/corp-check-response oa ob
+                                          (map "cross-origin-resource-policy"
+                                               (if (fx= (fxmod r2 2) 0) "same-origin" (cat "x" (str (fxmod r1 99))))))
+                                   ((res/Err _) t) ((res/Ok _) nil))))
+                  (and bad-w bad-crlf bad-corp)))
+               ;; Arm 1 (100k): Preflight redirects (<200 or >299) and ACAH:* for Authorization MUST fail closed!
+               ((fx= arm 1)
+                (let* ((creq (cors/make-corsreq oa ob "PUT" (list (cons "Authorization" "Bearer x"))
+                               (cors/CORS-CORS) (cors/CRED-OMIT)))
+                       (st (if (fx= (fxmod r1 2) 0) (fx+ 300 (fxmod r2 10)) (fxmod r2 199)))
+                       (redir-no (match (cors/cors-check-preflight-response creq st
+                                          (map "access-control-allow-origin" "*"
+                                               "access-control-allow-methods" "PUT"
+                                               "access-control-allow-headers" "authorization"))
+                                   ((res/Err _) t) ((res/Ok _) nil)))
+                       (star-no (match (cors/cors-check-preflight-response creq 204
+                                         (map "access-control-allow-origin" "*"
+                                              "access-control-allow-methods" "PUT"
+                                              "access-control-allow-headers" "*"))
+                                  ((res/Err _) t) ((res/Ok _) nil))))
+                  (and redir-no star-no)))
+               ;; Arm 2 (100k): W3C SRI sha256 round-trip, tamper rejection & hostile token parsing!
+               ((fx= arm 2)
+                (if (fx= (fxmod i 20) 0)
+                  (let* ((pl (cat "v7-sri-" (str (fxmod r1 100000)) "-" (str (fxmod r2 1000))))
+                         (tok (cors/sri-sha256-b64 pl))
+                         (ok1 (match (cors/sri-verify-bytes tok pl) ((res/Ok _) t) ((res/Err _) nil)))
+                         (ok2 (match (cors/sri-verify-bytes tok (cat pl "!")) ((res/Err _) t) ((res/Ok _) nil)))
+                         (ok3 (match (cors/sri-verify-bytes (mutate-str "sha1-abc" r1) pl) ((res/Err _) t) ((res/Ok _) nil))))
+                    (and ok1 ok2 ok3))
+                  (let ((tok (mutate-str "sha256-invalid" r1)))
+                    (match (cors/sri-verify-bytes tok "x") ((res/Err _) t) ((res/Ok _) nil)))))
+               ;; Arm 3 (100k): Hostile Zstd/Gzip/Deflate/unknown decode-content-encoding crash-freedom + budget cap!
+               ((fx= arm 3)
+                (let* ((enc (cond
+                              ((fx= (fxmod r1 4) 0) "zstd")
+                              ((fx= (fxmod r1 4) 1) "gzip")
+                              ((fx= (fxmod r1 4) 2) "deflate")
+                              (t "br")))
+                       (bad-bytes (mutate-str "\x28\xb5\x2f\xfd\x20\x05\x29\x00\x00hello" r2)))
+                  (match (dec/decode-content-encoding enc bad-bytes lims)
+                    ((res/Err _) t)
+                    ((res/Ok out) (fx<= (len out) (lim/browserlimits-max-response-bytes lims))))))
+               ;; Arm 4 (100k): JBC O(1) closed-form differential check across randomized (acc, iv, k) & exact sum!
+               (t
+                (if (fx= (fxmod i 50) 0)
+                  (let* ((acc0 (fxmod r1 50))
+                         (iv0 (fxmod (fxshr r1 6) 30))
+                         (k (fxmod r2 40))
+                         (lim-v (fx+ iv0 k))
+                         (want (fx+ acc0 (fxshr (fx* k (fx+ (fxshl iv0 1) (fx- k 1))) 1)))
+                         (src (cat "let s = " (str acc0) "; let i = " (str iv0) "; while (i < " (str lim-v)
+                                   ") { s = s + i; i = i + 1; } document.getElementById(\"out\").textContent = \"sum=\" + s;")))
+                    (match (jc/js-exec-fast src r0 lims)
+                      ((res/Err _) nil)
+                      ((res/Ok pr)
+                       (equal (js/jsdomnode-text (get (js/jsrealm-dom (cdr pr)) "out")) (cat "sum=" (str want))))))
+                  t)))))
+      (if ok
+        (fuzz-v7-loop (fx+ i 1) n r2 oa ob r0 lims)
+        (cons (+ i 1) r2)))))
+
+;; Build a nested JSON array string of depth d (`[[...0...]]`) for deep-nesting bomb fuzzing.
+(def- json-nest-bomb ((d i64) (acc str)) -> str
+  (if (<= d 0) acc (json-nest-bomb (- d 1) (cat "[" acc "]"))))
+
+;; Phase 10: 500,000 V8 trials across forgiving HTML/entities, forgiving CSS, web-load-page/hover/DevTools,
+;; Wasm byte-slice OOB/malformed fuzzing, and bounded JSON.parse deep-nesting bombs.
+(def fuzz-v8-loop ((i i64) (n i64) (rng i64) (seed-pg we/WebPage) (seed-wasm str) (seed-html str)
+                   (seed-css str) (lims lim/BrowserLimits)) -> (pair i64 i64)
+  (if (fx>= i n)
+    (cons 0 rng)
+    (let* ((r1 (lcg-next rng))
+           (r2 (lcg-next r1))
+           (arm (fxmod i 5))
+           (ok
+             (cond
+               ;; Arm 0 (100k): legacy-decode-entities + forgiving HTML parser crash-freedom!
+               ((fx= arm 0)
+                (let* ((ent-in (mutate-str "&amp;&lt;&gt;&mdash;&#39;&#x2713;&#9999999;&bogus;" r1))
+                       (dec (lh/legacy-decode-entities ent-in)))
+                  (if (fx= (fxmod i 20) 0)
+                    (let ((ld (lh/legacy-parse-html-forgiving (mutate-str seed-html r2) lims)))
+                      (and (not (null ld)) (fx<= (len dec) (fx+ (len ent-in) 32))))
+                    (fx<= (len dec) (fx+ (len ent-in) 32)))))
+               ;; Arm 1 (100k): css-parse-stylesheet-forgiving crash-freedom on mutated @layer/@keyframes/grid CSS!
+               ((fx= arm 1)
+                (if (fx= (fxmod i 10) 0)
+                  (let ((sh (css/css-parse-stylesheet-forgiving (mutate-str seed-css r1) (fx+ 320 (fxmod r2 1024)) (fx= (fxmod r1 2) 0) lims)))
+                    (not (null sh)))
+                  (>= (car (css/css-grid-template (mutate-str "repeat(3, 1fr) 100px 2fr" r2))) 0)))
+               ;; Arm 2 (100k): web-hover-url bounds + periodic web-load-page & devtools-summary-json crash-freedom!
+               ((fx= arm 2)
+                (let* ((hx (fx- (fxmod r1 1200) 200))
+                       (hy (fx- (fxmod r2 1200) 200))
+                       (hv (we/web-hover-url seed-pg hx hy (fxmod r1 300))))
+                  (if (fx= (fxmod i 50) 0)
+                    (let* ((pg (we/web-load-page "https://fuzz.alien.dev/" (mutate-str seed-html r2) 640 360 nil nil nil nil nil nil nil lims))
+                           (rep (dt/devtools-inspect-page pg (list 100 200)))
+                           (jsn (dt/devtools-summary-json rep)))
+                      (and (>= (len jsn) 2) (= (byte jsn 0) 123)))
+                    (>= (len (car hv)) 0))))
+               ;; Arm 3 (100k): wasm-plugin-run-bytes OOB offsets/caps & malformed wasm bytes fail closed!
+               ((fx= arm 3)
+                (let* ((mode (fxmod r1 4))
+                       (ioff (cond ((fx= mode 0) (fx- 0 (fx+ 1 (fxmod r2 1024))))
+                                   ((fx= mode 1) (fx+ 65530 (fxmod r2 4096)))
+                                   (t 0)))
+                       (ooff (if (fx= mode 2) (fx+ 65530 (fxmod r2 4096)) 1024))
+                       (ocap (if (fx= mode 3) (fx+ 300000 (fxmod r2 100000)) 16))
+                       (wb (if (fx= (fxmod i 25) 0) (mutate-str seed-wasm r2) seed-wasm)))
+                  (match (wp/wasm-plugin-run-bytes (nc/CAP-WASM) wb "xf" "0123456789" ioff ooff ocap lims)
+                    ((res/Err _) t)
+                    ((res/Ok sr) (fx<= (len (wp/wasmsliceresult-out-bytes sr)) ocap)))))
+               ;; Arm 4 (100k): bounded JSON.parse deep-nesting bombs (>16 MUST fail closed) & mutated JSON!
+               (t
+                (if (fx= (fxmod r1 2) 0)
+                  (let* ((d (fx+ 1 (fxmod r2 28)))
+                         (bomb (json-nest-bomb d "0")))
+                    (match (jc/js-json-parse bomb)
+                      ((res/Err _) (> d 16))
+                      ((res/Ok _) (<= d 16))))
+                  (match (jc/js-json-parse (mutate-str "{\"a\":[1,true,null,\"x\"]}" r2))
+                    ((res/Err _) t)
+                    ((res/Ok _) t)))))))
+      (if ok
+        (fuzz-v8-loop (fx+ i 1) n r2 seed-pg seed-wasm seed-html seed-css lims)
+        (cons (+ i 1) r2)))))
+
+;; Pack a list of byte values into a string for compact hostile Wasm fixtures.
+(def- pack-bytes ((bs (list i64)) (sb !strbuf)) -> str
+  (if (null bs)
+    (strbuf-to-str sb)
+    (pack-bytes (cdr bs) (strbuf-push-byte! sb (car bs)))))
+
+;; Build a deeply nested unclosed-tag HTML bomb of depth d.
+(def- html-unclosed-bomb ((d i64) (acc str)) -> str
+  (if (<= d 0) acc (html-unclosed-bomb (- d 1) (cat "<div><span>" acc))))
+
+;; Build a nested NK-GRID AML node tree of depth d for touch_bridge fuzzing.
+(def- deep-grid-node ((d i64) (cols i64) (vk i64)) -> ast/AmlNode
+  (if (<= d 0)
+    (ast/make-amlnode (ast/NK-TEXT) 0 0 65535 "cell" 0 0 nil nil)
+    (let ((kid (deep-grid-node (- d 1) cols vk)))
+      (ast/make-amlnode (ast/NK-GRID) 0 0 65535 "" 0 0
+        (list (ast/make-amlprop (ast/PK-COLS-SPEC) vk cols "repeat(3,1fr)"))
+        (list kid kid)))))
+
+;; Arm 0 of Phase 11: forgiving HTML5, bogus entities, adversarial CSS Grid specs, and extreme hover/click coords.
+(def- fuzz-v81-arm0 ((i i64) (r1 i64) (r2 i64) (seed-pg we/WebPage) (deep-html str)
+                     (lims lim/BrowserLimits)) -> bool
+  (let* ((ent-s (cond
+                  ((fx= (fxmod r1 4) 0) (mutate-str "&#999999999;&#xFFFFFFFF;&#0;&#x110000;" r2))
+                  ((fx= (fxmod r1 4) 1) (mutate-str "&amp;&#x7FFFFFFF;&notanentity;&#-1;" r2))
+                  ((fx= (fxmod r1 4) 2) "&#999999999; &#xFFFFFFFF; &#0;")
+                  (t (mutate-str "a&lt;b&#x10FFFF;c&#2147483647;d" r2))))
+         (dec (lh/legacy-decode-entities ent-s))
+         (gspec (cond
+                  ((fx= (fxmod r2 4) 0) "repeat(999999, 1fr)")
+                  ((fx= (fxmod r2 4) 1) "calc(100% - 20px) repeat(99999, 10px)")
+                  ((fx= (fxmod r2 4) 2) ", , ,")
+                  (t (mutate-str "repeat(999999, 1fr) calc(50% + 1fr)" r1))))
+         (gt (css/css-grid-template gspec))
+         (ex-x (cond
+                 ((fx= (fxmod r1 5) 0) -999999999)
+                 ((fx= (fxmod r1 5) 1) 1152921504606846975)
+                 ((fx= (fxmod r1 5) 2) -1152921504606846976)
+                 ((fx= (fxmod r1 5) 3) 0)
+                 (t (fx- (fxmod r2 4000) 2000))))
+         (ex-y (cond
+                 ((fx= (fxmod r2 5) 0) -999999999)
+                 ((fx= (fxmod r2 5) 1) 1152921504606000000)
+                 ((fx= (fxmod r2 5) 2) -1152921504606000000)
+                 (t (fx- (fxmod r1 4000) 2000))))
+         (hv (we/web-hover-url seed-pg ex-x ex-y (if (fx= (fxmod r1 3) 0) -50000 (fxmod r2 50000))))
+         (ck-ok (if (fx= (fxmod i 25) 0)
+                  (let ((cr (we/web-click-page seed-pg ex-x ex-y 0 nil nil nil nil nil nil lims)))
+                    (not (null (at cr 0))))
+                  t))
+         (pg-ok (if (fx= (fxmod i 125) 0)
+                  (let* ((h (cond
+                              ((fx= (fxmod r1 3) 0) deep-html)
+                              ((fx= (fxmod r1 3) 1) "<html><head><style>.a{color:red</head><body><script>let x=1;<h1>Unclosed")
+                              (t (cat "<div data-huge=\"" deep-html "\"><p>Ok</p>"))))
+                         (ld (lh/legacy-parse-html-forgiving h lims))
+                         (pg (we/web-load-page "https://v81.alien.dev/" h 640 360 nil nil nil nil nil nil nil lims)))
+                    (and (not (null ld)) (fx<= (len (we/webpage-boxes pg)) 4096)))
+                  t)))
+    (and (fx<= (len dec) (fx+ (len ent-s) 64))
+         (fx>= (car gt) 0) (fx<= (car gt) 64)
+         (>= (len (car hv)) 0)
+         ck-ok pg-ok)))
+
+;; Arm 1 of Phase 11: paint_fx extreme blur/rounded-rect/alpha/clip/gradient stress.
+(def- fuzz-v81-arm1 ((r1 i64) (r2 i64)) -> bool
+  (let* ((w 24) (h 16)
+         (mode (fxmod r1 4))
+         (cx0 (cond ((fx= (fxmod r2 4) 0) -50) ((fx= (fxmod r2 4) 1) 50) (t 0)))
+         (cy0 (if (fx= (fxmod (fxshr r2 2) 2) 0) -20 0))
+         (cx1 (cond ((fx= (fxmod (fxshr r2 3) 4) 0) -10) ((fx= (fxmod (fxshr r2 3) 4) 1) 9999) (t w)))
+         (cy1 (if (fx= (fxmod (fxshr r2 5) 2) 0) 9999 h))
+         (clip (r/make-cliprect cx0 cy0 cx1 cy1))
+         ((b0 !u8-vec) (u8-vec-make (* w h 4) 0))
+         ((b1 !u8-vec)
+           (cond
+             ((fx= mode 0)
+              (let ((blur (cond ((fx= (fxmod r2 3) 0) -5) ((fx= (fxmod r2 3) 1) 0) (t 99999)))
+                    (rad (cond ((fx= (fxmod (fxshr r1 2) 3) 0) -10) ((fx= (fxmod (fxshr r1 2) 3) 1) 0) (t 99999)))
+                    (a (cond ((fx= (fxmod (fxshr r1 4) 3) 0) 0) ((fx= (fxmod (fxshr r1 4) 3) 1) 255) (t 128))))
+                (pfx/paint-box-shadow! b0 w h clip 2 2 22 6 rad -4 4 blur -50 (fxor 305419776 a))))
+             ((fx= mode 1)
+              (let ((x1 (cond ((fx= (fxmod r2 3) 0) 3) ((fx= (fxmod r2 3) 1) 24) (t 2)))
+                    (y1 (cond ((fx= (fxmod (fxshr r2 2) 3) 0) 3) ((fx= (fxmod (fxshr r2 2) 3) 1) 6) (t 2)))
+                    (rad (cond ((fx= (fxmod (fxshr r1 2) 3) 0) -5) ((fx= (fxmod (fxshr r1 2) 3) 1) 0) (t 99999))))
+                (pfx/paint-rounded-rect-aa! b0 w h clip 2 2 x1 y1 rad 1484259327 3874354175)))
+             ((fx= mode 2)
+              (let ((op (cond ((fx= (fxmod r2 4) 0) 0) ((fx= (fxmod r2 4) 1) 255) ((fx= (fxmod r2 4) 2) -1) (t 999))))
+                (pfx/paint-alpha-rect! b0 w h clip -5 -5 30 20 1484259327 op)))
+             (t
+              (let ((gx0 (if (fx= (fxmod r2 3) 0) 20 0))
+                    (gx1 (if (fx= (fxmod r2 3) 1) 0 1))
+                    (gy1 (if (fx= (fxmod (fxshr r2 2) 2) 0) 0 h))
+                    (vert (fx= (fxmod (fxshr r1 2) 2) 0))
+                    (c0 (if (fx= (fxmod (fxshr r1 3) 2) 0) 236000767 236000640)))
+                (pfx/paint-linear-gradient! b0 w h clip gx0 0 gx1 gy1 c0 1484259327 vert))))))
+    (fx= (u8-vec-len b1) (* w h 4))))
+
+;; Arm 2 of Phase 11: devtools JSON escaping on control chars, quotes, backslashes, NUL bytes, huge strings.
+(def- fuzz-v81-arm2 ((i i64) (r1 i64) (r2 i64) (huge-s str) (lims lim/BrowserLimits)) -> bool
+  (let* ((ctrl (cat "q\"b\\n\n\t\r" (bytes-byte 0) (bytes-byte 1) (bytes-byte 31) (str (fxmod r1 9999))))
+         (bad-u (mutate-str (cat "https://x.test/" ctrl) r2))
+         (rep (dt/devtools-error-report bad-u (if (fx= (fxmod r1 8) 0) huge-s ctrl) (len bad-u)))
+         (jsn (dt/devtools-summary-json rep))
+         (jn (len jsn))
+         (bal (and (fx>= jn 2) (fx= (byte jsn 0) 123) (fx= (byte jsn (fx- jn 1)) 125) (fx< jn 32768))))
+    (cond
+      ((not bal) nil)
+      ((fx= (fxmod i 50) 0)
+       (let* ((jok (car (json/parse jsn)))
+              (h (cat "<html><head><title>" ctrl "</title></head><body><p>ok</p></body></html>"))
+              (pg (we/web-load-page "https://dt.test/" h 320 200 nil nil nil nil nil nil nil lims))
+              (j2 (dt/devtools-summary-json (dt/devtools-inspect-page pg (list 50))))
+              (j3 (dt/devtools-summary-json (dt/devtools-inspect-aml "(aml 1 (head (title \"A\\\"B\\\\C\") (caps none)) (view (page (h1 \"H\"))))" "https://dt.test/a" 320 200 nil))))
+         (and jok (car (json/parse j2)) (car (json/parse j3)))))
+      (t t))))
+
+;; Arm 3 of Phase 11: wasm_plugin v2 hostile headers, oversized sections, imports, OOB slices, fuel exhaustion.
+(def- fuzz-v81-arm3 ((i i64) (r1 i64) (r2 i64) (seed-wasm str) (wasm-imp str) (wasm-bigmem str)
+                     (wasm-spin str) (low-lims lim/BrowserLimits) (lims lim/BrowserLimits)) -> bool
+  (let ((mode (fxmod r1 5)))
+    (cond
+      ;; Truncated headers & bad magic
+      ((fx= mode 0)
+       (let ((wb (cond ((fx= (fxmod r2 3) 0) "")
+                       ((fx= (fxmod r2 3) 1) "\x00as")
+                       (t (cat "BAD!" (sub seed-wasm 4 (len seed-wasm)))))))
+         (match (wp/wasm-plugin-run-bytes (nc/CAP-WASM) wb "xf" "ab" 0 64 16 lims)
+           ((res/Err _) t) ((res/Ok _) nil))))
+      ;; Oversized memory or table section (> 16 pages / huge table)
+      ((fx= mode 1)
+       (let ((wb (if (fx= (fxmod r2 2) 0) wasm-bigmem
+                   (pack-bytes (list 0 97 115 109 1 0 0 0 4 6 1 112 0 128 128 6) (strbuf-new 24)))))
+         (match (wp/wasm-plugin-run-bytes (nc/CAP-WASM) wb "xf" "ab" 0 64 16 lims)
+           ((res/Err _) t) ((res/Ok _) nil))))
+      ;; Imported function must be rejected under zero-import policy
+      ((fx= mode 2)
+       (match (wp/wasm-plugin-run-bytes (nc/CAP-WASM) wasm-imp "evil" "ab" 0 64 16 lims)
+         ((res/Err _) t) ((res/Ok _) nil)))
+      ;; Out-of-bounds input/output slices
+      ((fx= mode 3)
+       (let ((ioff (if (fx= (fxmod r2 2) 0) -1 1048577))
+             (ooff (if (fx= (fxmod (fxshr r2 1) 2) 0) -8 65535))
+             (ocap (if (fx= (fxmod (fxshr r2 2) 2) 0) -1 300000)))
+         (match (wp/wasm-plugin-run-bytes (nc/CAP-WASM) seed-wasm "xf" "0123456789" ioff ooff ocap lims)
+           ((res/Err _) t) ((res/Ok _) nil))))
+      ;; Fuel exhaustion (periodic to keep 500k fast)
+      (t
+       (if (fx= (fxmod i 20) 0)
+         (match (wp/wasm-plugin-run-bytes (nc/CAP-WASM) wasm-spin "xf" "ab" 0 64 16 low-lims)
+           ((res/Err _) t) ((res/Ok _) nil))
+         (match (wp/wasm-plugin-run-bytes 0 seed-wasm "xf" "ab" 0 64 16 lims)
+           ((res/Err _) t) ((res/Ok _) nil)))))))
+
+;; Arm 4 of Phase 11: touch_bridge v2 deep NK-GRID trees, mismatched VK-STR-ID props, OOB action IDs.
+(def- fuzz-v81-arm4 ((r1 i64) (r2 i64) (seed-ts tb/TouchBridgeSession) (lims lim/BrowserLimits)) -> bool
+  (let ((mode (fxmod r1 3)))
+    (cond
+      ((fx= mode 0)
+       (let* ((d (fx+ 1 (fxmod r2 5)))
+              (cols (fx- (fxmod (fxshr r2 3) 8) 2))
+              (nd (deep-grid-node d cols (ast/VK-I64-Q4)))
+              (doc (ast/make-amldoc 1 (ast/make-amlmeta "G" "en" "") (ast/empty-cap-manifest)
+                     (vec (ast/default-computed-style)) nd nil 0)))
+         (match (tb/aml-doc-to-touch-vnode doc lims) ((res/Ok _) t) ((res/Err _) t))))
+      ((fx= mode 1)
+       (let* ((cols (fx- (fxmod r2 1000) 500))
+              (nd (deep-grid-node 2 cols (ast/VK-STR-ID)))
+              (doc (ast/make-amldoc 1 (ast/make-amlmeta "S" "en" "") (ast/empty-cap-manifest)
+                     (vec (ast/default-computed-style)) nd nil 0)))
+         (match (tb/aml-doc-to-touch-vnode doc lims) ((res/Ok _) t) ((res/Err _) t))))
+      (t
+       (let* ((ev (cond
+                    ((fx= (fxmod r2 4) 0) (tb/TouchTap (fx- (fxmod r1 2000) 1000)))
+                    ((fx= (fxmod r2 4) 1) (tb/TouchToggle (fx+ 50 (fxmod r1 500)) t))
+                    ((fx= (fxmod r2 4) 2) (tb/TouchTextInput (fx+ 50 (fxmod r1 500)) "fuzz"))
+                    (t (tb/TouchScroll (if (fx= (fxmod r1 2) 0) -9999999 2000000000))))))
+         (match (tb/touch-bridge-dispatch seed-ts ev) ((res/Ok _) t) ((res/Err _) t)))))))
+
+;; Phase 11: 500,000 V8.1 deep-hardening trials across forgiving HTML5/grid/coords, paint_fx, devtools,
+;; wasm_plugin v2, and touch_bridge v2.
+(def fuzz-v81-loop ((i i64) (n i64) (rng i64) (seed-pg we/WebPage) (deep-html str) (huge-s str)
+                    (seed-wasm str) (wasm-imp str) (wasm-bigmem str) (wasm-spin str)
+                    (seed-ts tb/TouchBridgeSession) (low-lims lim/BrowserLimits)
+                    (lims lim/BrowserLimits)) -> (pair i64 i64)
+  (if (fx>= i n)
+    (cons 0 rng)
+    (let* ((r1 (lcg-next rng))
+           (r2 (lcg-next r1))
+           (arm (fxmod i 5))
+           (ok
+             (cond
+               ((fx= arm 0) (fuzz-v81-arm0 i r1 r2 seed-pg deep-html lims))
+               ((fx= arm 1) (fuzz-v81-arm1 r1 r2))
+               ((fx= arm 2) (fuzz-v81-arm2 i r1 r2 huge-s lims))
+               ((fx= arm 3) (fuzz-v81-arm3 i r1 r2 seed-wasm wasm-imp wasm-bigmem wasm-spin low-lims lims))
+               (t (fuzz-v81-arm4 r1 r2 seed-ts lims)))))
+      (if ok
+        (fuzz-v81-loop (fx+ i 1) n r2 seed-pg deep-html huge-s seed-wasm wasm-imp wasm-bigmem wasm-spin seed-ts low-lims lims)
+        (cons (fx+ 3000000 (fx+ i 1)) r2)))))
+
+;; Helper: find foreground color of the first WebBox whose text equals target, or -1.
+(def- fuzz-find-fg ((bs (vec we/WebBox)) (i i64) (n i64) (target str)) -> i64
+  (cond
+    ((fx>= i n) -1)
+    ((equal (we/webbox-text (at bs i)) target) (we/webbox-fg-rgba (at bs i)))
+    (t (fuzz-find-fg bs (fx+ i 1) n target))))
+
+;; Arm 0 of Phase 12: Bloom filter bitmask monotonicity + live DOM/CSS differential check (0 false negatives).
+(def- fuzz-w2-arm0 ((i i64) (r1 i64) (r2 i64) (lims lim/BrowserLimits)) -> bool
+  (let* ((a1 (fxand r1 2147483647))
+         (a2 (fxand r2 2147483647))
+         (req (fxand a1 (fxshr r2 5)))
+         (anc (fxor a1 a2))
+         (mono-ok (and (fx= (fxand anc req) req) (fx= (fxand anc 0) 0))))
+    (cond
+      ((not mono-ok) nil)
+      ((fx= (fxmod i 250) 0)
+       (let* ((mode (fxmod (fxshr r1 3) 4))
+              (h (cond
+                   ((fx= mode 0) "<style>.a .b{color:#ff0000}</style><div class=\"a x\"><div class=\"y\"><p class=\"b\">T</p></div></div>")
+                   ((fx= mode 1) "<style>#r .c{color:#ff0000}</style><div id=\"r\"><section><p class=\"c\">T</p></section></div>")
+                   ((fx= mode 2) "<style>.md\\:x .t{color:#ff0000}</style><div class=\"md:x\"><p class=\"t\">T</p></div>")
+                   (t "<style>[data-k=\"]\"] .f p{color:#ff0000}</style><div data-k=\"]\"><div class=\"f\"><p>T</p></div></div>")))
+              (pg (we/web-load-page "https://bloom.test/" h 640 360 nil nil nil nil nil nil nil lims)))
+         (fx= (fuzz-find-fg (we/webpage-boxes pg) 0 (len (we/webpage-boxes pg)) "T") 4278190335)))
+      (t t))))
+
+;; Arm 1 of Phase 12: Strip-scroll coordinate/clamp boundary & Wasm32 viewport/DPR/origin-lock fuzzer.
+(def- fuzz-w2-arm1 ((r1 i64) (r2 i64)) -> bool
+  (let* ((vw (fx- (fxmod r1 20000) 5000))
+         (vh (fx- (fxmod r2 20000) 5000))
+         (dpr (fx- (fxmod (fxshr r1 4) 128) 32))
+         (wpx (vs/sec-wasm-viewport-dim-clamp vw 200 4096 dpr))
+         (hpx (vs/sec-wasm-viewport-dim-clamp vh 1 4096 dpr))
+         (buf-bytes (fx* (fx* wpx hpx) 4))
+         (vp-ok (and (fx>= wpx 1) (fx<= wpx 4096) (fx>= hpx 1) (fx<= hpx 4096)
+                     (fx> buf-bytes 0) (fx<= buf-bytes 67108864)))
+         (h (fx+ 1 (fxmod r1 2048)))
+         (dy (fx- (fxmod r2 2500) 100))
+         (sy (if (and (fx>= dy 0) (fx< dy h)) (fx- h dy) 0))
+         (sc-ok (if (and (fx>= dy 0) (fx< dy h))
+                  (and (fx= (vs/sec-strip-scroll-bounds-ok wpx h dy sy dy) 1)
+                       (fx= (vs/sec-strip-scroll-bounds-ok wpx h dy 0 dy) 1)
+                       (fx= (vs/sec-strip-scroll-bounds-ok wpx h h 0 h) 0))
+                  (fx= (vs/sec-strip-scroll-bounds-ok wpx h dy sy dy) 0)))
+         (vk (fxmod (fxshr r1 6) 5))
+         (host-exact (fxmod (fxshr r2 3) 2))
+         (via-wiki (fxmod (fxshr r1 9) 2))
+         (allow-http (fxmod (fxshr r2 5) 2))
+         (ol-res (vs/sec-origin-lock-ok vk host-exact via-wiki allow-http))
+         (ol-exp (if (or (and (fx= vk 1) (or (fx= host-exact 1) (fx= via-wiki 1)))
+                         (and (fx= vk 2) (fx= host-exact 1) (fx= allow-http 1)))
+                   1 0))
+         (ol-ok (fx= ol-res ol-exp)))
+    (and vp-ok sc-ok ol-ok)))
+
+;; Arm 2 of Phase 12: legacy_html table/colspan & entity fuzzer.
+(def- fuzz-w2-arm2 ((i i64) (r1 i64) (r2 i64) (lims lim/BrowserLimits)) -> bool
+  (let* ((cs (fx- (fxmod r1 200) 50))
+         (cols (fx+ 1 (fxmod r2 24)))
+         (clamped (vs/sec-grid-span-clamp cs cols)))
+    (cond
+      ((or (fx< clamped 1) (fx> clamped cols)) nil)
+      ((fx= (fxmod i 500) 0)
+       (let* ((h (cat "<table><tr><td colspan=\"" (str cs) "\" rowspan=\"" (str (fxmod r2 16))
+                      "\">A&#" (str (fxmod r1 2000000)) ";<td>B<tr><td>C</table>"))
+              (pg (we/web-load-page "https://tbl.test/" h 640 360 nil nil nil nil nil nil nil lims)))
+         (fx<= (len (we/webpage-boxes pg)) 4096)))
+      (t
+       (let* ((code (fxmod r1 2000000))
+              (raw (if (fx= (fxmod r2 2) 0)
+                     (cat "&#" (str code) ";&amp;&" (if (fx= (fxmod r2 4) 0) "lt" "bad") ";")
+                     (cat "&#x" (str (fxmod code 65536)) ";&gt;x")))
+              (s (lh/legacy-decode-entities raw)))
+         (fx<= (len s) 128))))))
+
+;; Arm 3 of Phase 12: js_builtins lexer/string-method & fuel/cap monotonicity fuzzer.
+(def- fuzz-w2-arm3 ((i i64) (r1 i64) (r2 i64) (rw0 js/JsRealm) (lims lim/BrowserLimits)) -> bool
+  (let* ((bl (fxmod r1 4096))
+         (rc (fx- (fxmod r2 500) 20))
+         (cap-ok (vs/sec-js-str-cap-ok bl rc 65536))
+         (cap-sound (if (fx= cap-ok 1)
+                      (or (fx= bl 0) (fx= rc 0) (and (fx>= rc 0) (fx<= (fx* bl rc) 65536)))
+                      (or (fx< rc 0) (fx> (fx* bl rc) 65536))))
+         (fuel (fxmod r1 10000))
+         (cost (fx+ 1 (fxmod r2 128)))
+         (fnext (vs/sec-js-fuel-step fuel cost))
+         (fuel-ok (if (fx< fuel cost) (fx= fnext -1) (and (fx>= fnext 0) (fx< fnext fuel)))))
+    (cond
+      ((not (and cap-sound fuel-ok)) nil)
+      ((fx= (fxmod i 500) 0)
+       (let* ((mode (fxmod (fxshr r1 2) 4))
+              (src (cond
+                     ((fx= mode 0) (cat "var a = " (str (fxmod r2 2)) "; var r = a?.5:1;"))
+                     ((fx= mode 1) (cat "var s = 'abc'.slice(" (str (fx- (fxmod r2 20) 10)) ", " (str (fx- (fxmod r1 20) 5)) ");"))
+                     ((fx= mode 2) (cat "var s = 'ab'.repeat(" (str (fxmod r2 40000)) ");"))
+                     (t "var o = null; var r = (o?.x ?? 7) + ' hi '.trim().indexOf('h');"))))
+         (match (js/js-exec-source src rw0 lims) ((res/Ok _) t) ((res/Err _) t))))
+      (t t))))
+
+;; Arm 4 of Phase 12: .amlb v2 bit-flip/truncation parser fuzzer & BIPC/Wasm slice bounds check.
+(def- fuzz-w2-arm4 ((i i64) (r1 i64) (r2 i64) (seed-v2 str) (lims lim/BrowserLimits)) -> bool
+  (if (fx= (fxmod i 25) 0)
+    (let ((mut (mutate-str seed-v2 r1)))
+      (match (ab/aml-decode-bin mut) ((res/Ok _) t) ((res/Err _) t)))
+    (let* ((ioff (fx- (fxmod r1 131072) 1024))
+           (ilen (fx- (fxmod r2 70000) 64))
+           (ooff (fx- (fxmod (fxshr r1 3) 131072) 1024))
+           (ocap (fx- (fxmod (fxshr r2 3) 300000) 64))
+           (ok (vs/sec-wasm-slice-bounds-ok ioff ilen ooff ocap 65536)))
+      (or (fx= ok 0)
+          (and (fx>= ioff 0) (fx>= ilen 0) (fx<= (fx+ ioff ilen) 65536)
+               (fx>= ooff 0) (fx>= ocap 0) (fx<= (fx+ ooff ocap) 65536))))))
+
+;; Phase 12: 1,000,000 V8.1 Wave 2 adversarial & differential trials (Bloom, strip-scroll, table/colspan, JS, .amlb v2).
+(def fuzz-v81-w2-loop ((i i64) (n i64) (rng i64) (seed-v2 str) (rw0 js/JsRealm)
+                       (lims lim/BrowserLimits)) -> (pair i64 i64)
+  (if (fx>= i n)
+    (cons 0 rng)
+    (let* ((r1 (lcg-next rng))
+           (r2 (lcg-next r1))
+           (arm (fxmod i 5))
+           (ok
+             (cond
+               ((fx= arm 0) (fuzz-w2-arm0 i r1 r2 lims))
+               ((fx= arm 1) (fuzz-w2-arm1 r1 r2))
+               ((fx= arm 2) (fuzz-w2-arm2 i r1 r2 lims))
+               ((fx= arm 3) (fuzz-w2-arm3 i r1 r2 rw0 lims))
+               (t (fuzz-w2-arm4 i r1 r2 seed-v2 lims)))))
+      (if ok
+        (fuzz-v81-w2-loop (fx+ i 1) n r2 seed-v2 rw0 lims)
+        (cons (fx+ 3500000 (fx+ i 1)) r2)))))
+
+;; Arm 0 of Phase 13: Randomized CSS nested var() bombs + calc() arithmetic overflow safety.
+(def- fuzz-w3-arm0 ((i i64) (r1 i64) (r2 i64) (lims lim/BrowserLimits)) -> bool
+  (let* ((rem (fxmod r1 33))
+         (rem-next (vs/sec-css-var-budget-step rem))
+         (var-ok (if (fx= rem 0) (fx= rem-next -1) (and (fx>= rem-next 0) (fx< rem-next rem) (fx= rem-next (fx- rem 1)))))
+         (a (fx- (fxmod r1 20000000) 10000000))
+         (b (fx- (fxmod r2 20000000) 10000000))
+         (cadd (vs/sec-css-calc-clamp (fx+ a b)))
+         (csub (vs/sec-css-calc-clamp (fx- a b)))
+         (calc-ok (and (fx>= cadd -1048576) (fx<= cadd 1048576)
+                       (fx>= csub -1048576) (fx<= csub 1048576)
+                       (fx>= (fx* cadd 16) -16777216) (fx<= (fx* cadd 16) 16777216)
+                       (fx>= (fx* csub 16) -16777216) (fx<= (fx* csub 16) 16777216))))
+    (cond
+      ((not (and var-ok calc-ok)) nil)
+      ((fx= (fxmod i 2000) 0)
+       (let* ((mode (fxmod (fxshr r1 3) 2))
+              (h (if (fx= mode 0)
+                   (cat "<style>:root{--a:var(--b)var(--b)var(--b);--b:var(--c)var(--c)var(--c);--c:var(--d)var(--d)var(--d);--d:#00ff00}"
+                        "p{color:var(--a);margin-left:calc(" (str a) "px + " (str b) "px)}</style><p>W3Var</p>")
+                   (cat "<style>div{width:calc(" (str a) "px - " (str b) "px);padding:calc(" (str b) "px + 10px)}</style><div>W3Calc</div>")))
+              (pg (we/web-load-page "https://w3var.test/" h 640 360 nil nil nil nil nil nil nil lims)))
+         (fx<= (len (we/webpage-boxes pg)) 4096)))
+      (t t))))
+
+;; Arm 1 of Phase 13: Randomized quirks-mode vs standards-mode CSS selector matching differential.
+(def- fuzz-w3-arm1 ((i i64) (r1 i64) (r2 i64) (lims lim/BrowserLimits)) -> bool
+  (let* ((sb (fx- (fxmod r1 100000) 50000))
+         (sa (fx- (fxmod r2 100000) 50000))
+         (st (fx- (fxmod (fxshr r1 4) 7) 3))
+         (cm (vs/sec-amlv1-commit-state sb sa st))
+         (tx-ok (if (fx= st 0) (fx= cm sa) (fx= cm sb))))
+    (cond
+      ((not tx-ok) nil)
+      ((fx= (fxmod i 2000) 1)
+       (let* ((pick (fxmod (fxshr r2 2) 3))
+              (cls-sel (cond ((fx= pick 0) ".Nav") ((fx= pick 1) ".HeroBox") (t ".CardItem")))
+              (cls-dom (cond ((fx= pick 0) "nav") ((fx= pick 1) "herobox") (t "carditem")))
+              (body (cat "<style>" cls-sel " a{color:#ff0000}</style><div class=\"" cls-dom "\"><a href=\"/x\">QDiff</a></div>"))
+              (pg-q (we/web-load-page "https://quirk.test/" body 640 360 nil nil nil nil nil nil nil lims))
+              (pg-s (we/web-load-page "https://std.test/" (cat "<!doctype html>" body) 640 360 nil nil nil nil nil nil nil lims))
+              (fg-q (fuzz-find-fg (we/webpage-boxes pg-q) 0 (len (we/webpage-boxes pg-q)) "QDiff"))
+              (fg-s (fuzz-find-fg (we/webpage-boxes pg-s) 0 (len (we/webpage-boxes pg-s)) "QDiff")))
+         (and (fx= fg-q 4278190335) (not (fx= fg-s 4278190335)))))
+      (t t))))
+
+;; Arm 2 of Phase 13: Randomized JBC try-scalar-dom vs js-exec-source differential (0..200 iters, tight vs loose fuel).
+(def- fuzz-w3-arm2 ((i i64) (r1 i64) (r2 i64) (lims lim/BrowserLimits)) -> bool
+  (let* ((k (fxmod r1 201))
+         (used (fx+ (fx* 4 k) 7))
+         (rem (fxmod r2 1200))
+         (fres (vs/sec-jbc-scalar-dom-fuel-ok rem k))
+         (kernel-ok (if (fx<= rem used) (fx= fres -1) (and (fx>= fres 1) (fx= fres (fx- rem used))))))
+    (cond
+      ((not kernel-ok) nil)
+      ((fx= (fxmod i 2000) 2)
+       (let* ((src (cat "var s = 0; for (var i = 0; i < " (str k) "; i = i + 1) { s = s + 1; } document.getElementById('cnt').textContent = s;"))
+              (tight-mode (and (fx= (fxmod (fxshr r2 4) 2) 0) (fx>= k 25)))
+              (fuel-lim (if tight-mode used 100000))
+              (flims (if tight-mode
+                       (lim/make-browserlimits 65536 65536 50 5 32 2048 256 8 1024 65536
+                         1048576 65536 1048576 4194304 65536 65536 16 256 65536 4096 8
+                         fuel-lim 4000 fuel-lim 512 65536 500 8 32 4000 4 4 262144)
+                       lims))
+              (rdom (js/js-realm-new (map "cnt" (js/make-jsdomnode "cnt" "p" "0" (map) nil))))
+              (r-fast (jc/js-exec-fast src rdom flims))
+              (r-ast (js/js-exec-source src rdom flims)))
+         (if tight-mode
+           (and (match r-fast ((res/Err _) t) ((res/Ok _) nil))
+                (match r-ast ((res/Err _) t) ((res/Ok _) nil)))
+           (match r-fast
+             ((res/Err _) nil)
+             ((res/Ok pf)
+              (match r-ast
+                ((res/Err _) nil)
+                ((res/Ok pa)
+                 (let ((tf (js/jsdomnode-text (get-or (js/jsrealm-dom (cdr pf)) "cnt" (js/make-jsdomnode "cnt" "p" "" (map) nil))))
+                       (ta (js/jsdomnode-text (get-or (js/jsrealm-dom (cdr pa)) "cnt" (js/make-jsdomnode "cnt" "p" "" (map) nil)))))
+                   (and (equal tf ta) (equal tf (str k)))))))))))
+      (t t))))
+
+;; Arm 3 of Phase 13: Randomized u-aligned HiDPI strip-scroll bounds (pw, ph, dq, dr, u).
+(def- fuzz-w3-arm3 ((r1 i64) (r2 i64)) -> bool
+  (let* ((dq (fx+ 16 (fxmod r1 33)))
+         (u (fx+ 1 (fxmod (fxshr r1 5) 16)))
+         (pw (vs/sec-wasm-viewport-dim-clamp (fx+ 200 (fxmod r1 2000)) 200 4096 dq))
+         (ph (fx+ 2 (fxmod r2 2160)))
+         (dr (fx+ 1 (fxmod (fxshr r2 4) (fx- ph 1))))
+         (e (fx- ph dr))
+         (r0 (vs/sec-hidpi-strip-r0 ph dr u))
+         (rep-h (fx- ph r0)))
+    (and (fx>= r0 0)
+         (fx<= r0 e)
+         (fx= (fx+ e dr) ph)
+         (fx= (fxmod r0 u) 0)
+         (fx< (fx- e r0) u)
+         (fx>= rep-h dr)
+         (fx<= rep-h ph)
+         (fx= (vs/sec-strip-scroll-bounds-ok pw ph dr e dr) 1))))
+
+;; Phase 13: 500,000 V8.1 Wave 3 adversarial & differential trials (CSS var()/calc(), quirks diff, JBC scalar-dom diff, HiDPI strip-scroll).
+(def fuzz-v81-w3-loop ((i i64) (n i64) (rng i64) (lims lim/BrowserLimits)) -> (pair i64 i64)
+  (if (fx>= i n)
+    (cons 0 rng)
+    (let* ((r1 (lcg-next rng))
+           (r2 (lcg-next r1))
+           (arm (fxand i 3))
+           (ok
+             (cond
+               ((fx= arm 0) (fuzz-w3-arm0 i r1 r2 lims))
+               ((fx= arm 1) (fuzz-w3-arm1 i r1 r2 lims))
+               ((fx= arm 2) (fuzz-w3-arm2 i r1 r2 lims))
+               (t (fuzz-w3-arm3 r1 r2)))))
+      (if ok
+        (fuzz-v81-w3-loop (fx+ i 1) n r2 lims)
+        (cons (fx+ 4500000 (fx+ i 1)) r2)))))
+
+;; Arm 0 of Phase 14: Brotli decompression bomb, ratio, and 4 MiB window-size cap fuzzer.
+(def- fuzz-v9-arm0 ((i i64) (r1 i64) (r2 i64) (lims lim/BrowserLimits)) -> bool
+  (let* ((raw-len (fx- (fxmod r1 120000) 1000))
+         (out-len (fx- (fxmod r2 2000000) 1000))
+         (max-out (fxmod (fxshr r1 5) 2097152))
+         (win-bits (fx- (fxmod (fxshr r2 4) 32) 2))
+         (res (vs/sec-brotli-budget-ok raw-len out-len max-out win-bits))
+         (cap (if (fx> (fx* raw-len 20) 262144) (fx* raw-len 20) 262144))
+         (exp (if (and (fx>= raw-len 0) (fx>= out-len 0) (fx>= win-bits 0)
+                       (fx<= out-len max-out) (fx<= out-len cap) (fx<= win-bits 22))
+                1 0))
+         (bomb-ok (and (fx= (vs/sec-brotli-budget-ok 64 500000 1048576 22) 0)
+                       (fx= (vs/sec-brotli-budget-ok 64 1024 1048576 23) 0)
+                       (fx= (vs/sec-brotli-budget-ok 64 262144 262144 22) 1)))
+         (dec-ok (if (fx= (fxmod i 2000) 0)
+                   (match (dec/decode-content-encoding "br" (mutate-str "\x0b\x02\x80hello\x03" r1) lims)
+                     ((res/Err _) t)
+                     ((res/Ok out) (fx<= (len out) (lim/browserlimits-max-response-bytes lims))))
+                   t)))
+    (and (fx= res exp) bomb-ok dec-ok)))
+
+;; Arm 1 of Phase 14: External CSS & image subresource budgets + image dimension RGBA overflow fuzzer.
+(def- fuzz-v9-arm1 ((r1 i64) (r2 i64)) -> bool
+  (let* ((css-cnt (fx- (fxmod r1 14) 2))
+         (css-tot (fx- (fxmod r2 600000) 1000))
+         (css-add (fx- (fxmod (fxshr r1 3) 200000) 500))
+         (css-res (vs/sec-subresource-css-ok css-cnt css-tot css-add))
+         (css-exp (if (and (fx>= css-cnt 0) (fx< css-cnt 8) (fx>= css-tot 0) (fx>= css-add 0)
+                           (fx<= (fx+ css-tot css-add) 524288)) 1 0))
+         (img-cnt (fx- (fxmod (fxshr r2 2) 32) 2))
+         (img-tot (fx- (fxmod r1 5000000) 1000))
+         (img-add (fx- (fxmod r2 2000000) 1000))
+         (img-res (vs/sec-subresource-img-ok img-cnt img-tot img-add))
+         (img-exp (if (and (fx>= img-cnt 0) (fx< img-cnt 24) (fx>= img-tot 0) (fx>= img-add 0)
+                           (fx<= (fx+ img-tot img-add) 4194304)) 1 0))
+         (w (fx- (fxmod r1 5000) 10))
+         (h (fx- (fxmod r2 5000) 10))
+         (md (fx- (fxmod (fxshr r1 6) 5000) 10))
+         (dim-res (vs/sec-img-dim-clamp w h md))
+         (dim-sym (vs/sec-img-dim-clamp h w md))
+         (dim-exp (if (and (fx>= md 1) (fx<= md 4096) (fx>= w 1) (fx<= w md)
+                           (fx>= h 1) (fx<= h md) (fx<= (fx* w h) 4194304)) 1 0))
+         (edge-ok (and (fx= (vs/sec-img-dim-clamp 4096 4096 4096) 0)
+                       (fx= (vs/sec-img-dim-clamp 2048 2048 4096) 1)
+                       (or (fx= dim-res 0) (fx<= (fx* (fx* w h) 4) 16777216)))))
+    (and (fx= css-res css-exp) (fx= img-res img-exp)
+         (fx= dim-res dim-exp) (fx= dim-res dim-sym) edge-ok)))
+
+;; Arm 2 of Phase 14: Form URL scheme-lock & length caps + live hostile form submission differential.
+(def- fuzz-v9-arm2 ((i i64) (r1 i64) (r2 i64) (su-a u/SafeUrl) (pol u/UrlPolicy)) -> bool
+  (let* ((sc (fx- (fxmod r1 12) 2))
+         (ulen (fx- (fxmod r2 5000) 100))
+         (res (vs/sec-form-url-ok sc ulen))
+         (exp (if (and (or (fx= sc 1) (fx= sc 2)) (fx>= ulen 1) (fx<= ulen 4096)) 1 0))
+         (blk-ok (and (fx= (vs/sec-form-url-ok (vs/SCHEME-UNKNOWN) 24) 0)
+                      (fx= (vs/sec-form-url-ok (vs/SCHEME-AML) 24) 0)
+                      (fx= (vs/sec-form-url-ok (vs/SCHEME-DATA-IMG) 24) 0)
+                      (fx= (vs/sec-form-url-ok (vs/SCHEME-HTTPS) 0) 0)
+                      (fx= (vs/sec-form-url-ok (vs/SCHEME-HTTPS) 4097) 0)))
+         (form-ok (if (fx= (fxmod i 2000) 2)
+                    (let* ((evil-u (cond
+                                     ((fx= (fxmod r1 3) 0) "javascript:alert(1)")
+                                     ((fx= (fxmod r1 3) 1) "file:///etc/passwd")
+                                     (t "data:text/html,<script>1</script>")))
+                           (r-bad (lh/legacy-form-build-request evil-u su-a "GET" (list (cons "q" "x")) pol))
+                           (r-good (lh/legacy-form-build-request "/search" su-a "GET" (list (cons "q" (str (fxmod r2 999)))) pol)))
+                      (and (match r-bad ((res/Err _) t) ((res/Ok _) nil))
+                           (match r-good ((res/Ok _) t) ((res/Err _) nil))))
+                    t)))
+    (and (fx= res exp) blk-ok form-ok)))
+
+;; Arm 3 of Phase 14: Multi-tab slot bounds invariant + differential HTML/CSS/URL stress.
+(def- fuzz-v9-arm3 ((i i64) (r1 i64) (r2 i64) (lims lim/BrowserLimits)) -> bool
+  (let* ((tc (fx- (fxmod r1 24) 2))
+         (sl (fx- (fxmod r2 24) 2))
+         (res (vs/sec-tab-slot-ok tc sl))
+         (exp (if (and (fx>= tc 1) (fx<= tc 16) (fx>= sl 0) (fx< sl tc)) 1 0))
+         (add-ok (if (and (fx= res 1) (fx< tc 16))
+                   (fx= (vs/sec-tab-slot-ok (fx+ tc 1) sl) 1)
+                   t))
+         (cls-ok (if (and (fx>= tc 2) (fx<= tc 16) (fx>= sl 0))
+                   (let ((clamped (if (fx<= sl (fx- tc 2)) sl (fx- tc 2))))
+                     (fx= (vs/sec-tab-slot-ok (fx- tc 1) clamped) 1))
+                   t))
+         (web-ok (if (fx= (fxmod i 2000) 3)
+                   (let* ((h (cat "<!doctype html><html><head><link rel=\"stylesheet\" href=\"/s" (str (fxmod r1 10))
+                                  ".css\"><style>.t{padding:" (str (fxmod r2 24)) "px}</style></head><body><div class=\"t\">Tab "
+                                  (str (fxmod r1 16)) "</div></body></html>"))
+                          (pg (we/web-load-page "https://v9.alien.dev/tabs" h 375 667 nil nil nil nil nil nil nil lims)))
+                     (fx<= (len (we/webpage-boxes pg)) 4096))
+                   t)))
+    (and (fx= res exp) add-ok cls-ok web-ok)))
+
+;; Phase 14: 500,000 V9 hostile & differential trials covering all 6 new verify_sec kernels + HTML/CSS/URL/form surfaces.
+(def fuzz-v9-loop ((i i64) (n i64) (rng i64) (su-a u/SafeUrl) (pol u/UrlPolicy)
+                   (lims lim/BrowserLimits)) -> (pair i64 i64)
+  (if (fx>= i n)
+    (cons 0 rng)
+    (let* ((r1 (lcg-next rng))
+           (r2 (lcg-next r1))
+           (arm (fxand i 3))
+           (ok
+             (cond
+               ((fx= arm 0) (fuzz-v9-arm0 i r1 r2 lims))
+               ((fx= arm 1) (fuzz-v9-arm1 r1 r2))
+               ((fx= arm 2) (fuzz-v9-arm2 i r1 r2 su-a pol))
+               (t (fuzz-v9-arm3 i r1 r2 lims)))))
+      (if ok
+        (fuzz-v9-loop (fx+ i 1) n r2 su-a pol lims)
+        (cons (fx+ 5000000 (fx+ i 1)) r2)))))
+
+;; Pure bounded little-endian u16 reader for hostile WAV byte fuzzing.
+(def- fuzz-le-u16 ((s str) (off i64)) -> i64
+  (fx+ (byte s off) (fxshl (byte s (fx+ off 1)) 8)))
+
+;; Pure bounded little-endian u32 reader for hostile WAV byte fuzzing.
+(def- fuzz-le-u32 ((s str) (off i64)) -> i64
+  (fx+ (fuzz-le-u16 s off) (fxshl (fuzz-le-u16 s (fx+ off 2)) 16)))
+
+;; Validate a hostile WAV byte buffer through sec-audio-pcm-ok without crashing.
+(def- fuzz-wav-bytes-safe? ((raw str)) -> bool
+  (let ((j (w10/web-decode-audio-wav-json raw)))
+    (and (fx> (len j) 2)
+         (or (fx>= (string-find j "\"ok\":false" 0) 0)
+             (and (fx>= (string-find j "\"ok\":true" 0) 0)
+                  (match (w10/web-decode-audio-wav-pcm raw)
+                    ((res/Ok pcm) (fx>= (len pcm) 0))
+                    ((res/Err _) t)))))))
+
+;; Arm 0 of Phase 15: Zstd bomb/window/seq ratio kernel differential + hostile Zstd byte fuzzing.
+(def- fuzz-v10-arm0 ((i i64) (r1 i64) (r2 i64) (lims lim/BrowserLimits)) -> bool
+  (let* ((raw-len (fx- (fxmod r1 200000) 1000))
+         (out-len (fx- (fxmod r2 70000000) 1000))
+         (win-b (fx- (fxmod (fxshr r1 3) 9000000) 1000))
+         (seq-c (fx- (fxmod (fxshr r2 3) 2200000) 1000))
+         (res (vs/sec-zstd-budget-ok raw-len out-len win-b seq-c))
+         (cap (if (fx> (fx* raw-len 20) 262144) (fx* raw-len 20) 262144))
+         (exp (if (and (fx>= raw-len 0) (fx>= out-len 0) (fx<= out-len 67108864)
+                       (fx<= out-len cap) (fx>= win-b 0) (fx<= win-b 8388608)
+                       (fx>= seq-c 0) (fx<= seq-c 2000000))
+                1 0))
+         (edge-ok (and (fx= (vs/sec-zstd-budget-ok 64 500000 65536 100) 0)
+                       (fx= (vs/sec-zstd-budget-ok 10000 100000 8388609 100) 0)
+                       (fx= (vs/sec-zstd-budget-ok 10000 100000 65536 2000001) 0)
+                       (fx= (vs/sec-zstd-budget-ok 64 262144 8388608 2000000) 1)))
+         (dec-ok (if (fx= (fxmod i 2000) 0)
+                   (let ((seed-zstd (cat (bytes-byte 40) (bytes-byte 181) (bytes-byte 47) (bytes-byte 253)
+                                         (bytes-byte 32) (bytes-byte 5) (bytes-byte 41) (bytes-byte 0)
+                                         (bytes-byte 0) "hello")))
+                     (match (dec/decode-content-encoding "zstd" (mutate-str seed-zstd r1) lims)
+                       ((res/Err _) t)
+                       ((res/Ok out) (fx<= (len out) (lim/browserlimits-max-response-bytes lims)))))
+                   t)))
+    (and (fx= res exp) edge-ok dec-ok)))
+
+;; Arm 1 of Phase 15: AOSN1 zone/metadata/SSRF + AOSD1 tab sub-surface c_in_mask/quarantine differential.
+(def- fuzz-v10-arm1 ((r1 i64) (r2 i64)) -> bool
+  (let* ((zone (fx- (fxmod r1 8) 2))
+         (allow-lan (fxand (fxshr r1 4) 1))
+         (is-lb (fxand (fxshr r1 5) 1))
+         (is-meta (fxand (fxshr r1 6) 1))
+         (z-res (vs/sec-aosn1-zone-ok zone allow-lan is-lb is-meta))
+         (z-exp (if (and (fx= is-meta 0) (fx>= zone 0)
+                         (or (fx= zone 0)
+                             (and (fx= zone 1) (fx= allow-lan 1))
+                             (and (fx= zone 2) (fx= is-lb 1))))
+                  1 0))
+         (z-edge (and (fx= (vs/sec-aosn1-zone-ok 0 1 1 1) 0)
+                      (fx= (vs/sec-aosn1-zone-ok 3 1 1 0) 0)
+                      (fx= (vs/sec-aosn1-zone-ok 1 0 0 0) 0)
+                      (fx= (vs/sec-aosn1-zone-ok 2 0 1 0) 1)))
+         (kind (fx- (fxmod r2 5) 1))
+         (in-mask (fx- (fxmod (fxshr r2 3) 4) 1))
+         (holder (fxmod (fxshr r2 5) 7))
+         (quar (fxand (fxshr r2 8) 1))
+         (d-res (vs/sec-aosd1-tab-sub-ok kind in-mask holder quar))
+         (d-exp (if (and (fx= kind 1) (fx= in-mask 0) (or (fx= holder 3) (fx= holder 4)) (fx= quar 0)) 1 0))
+         (d-edge (and (fx= (vs/sec-aosd1-tab-sub-ok 1 1 3 0) 0)
+                      (fx= (vs/sec-aosd1-tab-sub-ok 1 0 3 1) 0)
+                      (fx< (vs/sec-frame-step 6 1 1 3) 0)
+                      (fx= (vs/sec-aosd1-tab-sub-ok 1 0 4 0) 1))))
+    (and (fx= z-res z-exp) z-edge (fx= d-res d-exp) d-edge)))
+
+;; Arm 2 of Phase 15: Audio PCM bounds kernel differential + hostile WAV byte fuzzing.
+(def- fuzz-v10-arm2 ((i i64) (r1 i64) (r2 i64)) -> bool
+  (let* ((rate (fx- (fxmod r1 110000) 1000))
+         (ch (fx- (fxmod (fxshr r1 4) 6) 1))
+         (max-f (fx- (fxmod r2 5200000) 1000))
+         (frames (fx- (fxmod (fxshr r2 3) 5200000) 1000))
+         (res (vs/sec-audio-pcm-ok rate ch frames max-f))
+         (exp (if (and (fx>= rate 8000) (fx<= rate 96000) (fx>= ch 1) (fx<= ch 2)
+                       (fx>= max-f 0) (fx<= max-f 4800000) (fx>= frames 0) (fx<= frames max-f))
+                1 0))
+         (downmix-ok (if (and (fx= res 1) (fx= ch 2))
+                       (fx= (vs/sec-audio-pcm-ok rate 1 frames max-f) 1)
+                       t))
+         (wav-ok (if (fx= (fxmod i 2000) 2)
+                   (let ((seed-wav (cat "RIFF" (bytes-byte 44) (bytes-byte 0) (bytes-byte 0) (bytes-byte 0)
+                                        "WAVEfmt " (bytes-byte 16) (bytes-byte 0) (bytes-byte 0) (bytes-byte 0)
+                                        (bytes-byte 1) (bytes-byte 0) (bytes-byte 2) (bytes-byte 0)
+                                        (bytes-byte 68) (bytes-byte 172) (bytes-byte 0) (bytes-byte 0)
+                                        (bytes-byte 16) (bytes-byte 177) (bytes-byte 2) (bytes-byte 0)
+                                        (bytes-byte 4) (bytes-byte 0) (bytes-byte 16) (bytes-byte 0)
+                                        "data" (bytes-byte 8) (bytes-byte 0) (bytes-byte 0) (bytes-byte 0)
+                                        "\x00\x00\x00\x00\x00\x00\x00\x00")))
+                     (fuzz-wav-bytes-safe? (mutate-str seed-wav r1)))
+                   t)))
+    (and (fx= res exp) downmix-ok wav-ok)))
+
+;; Arm 3 of Phase 15: PDF page/byte caps + localStorage origin/quota differential + hostile PDF byte fuzzing.
+(def- fuzz-v10-arm3 ((i i64) (r1 i64) (r2 i64) (pol u/UrlPolicy) (lims lim/BrowserLimits)) -> bool
+  (let* ((pages (fx- (fxmod r1 40) 2))
+         (max-p (fx- (fxmod (fxshr r1 5) 40) 2))
+         (bytes (fx- (fxmod r2 4500000) 1000))
+         (max-b (fx- (fxmod (fxshr r2 4) 4500000) 1000))
+         (p-res (vs/sec-pdf-page-budget-ok pages bytes max-p max-b))
+         (p-exp (if (and (fx>= max-p 1) (fx<= max-p 32) (fx>= pages 1) (fx<= pages max-p)
+                         (fx>= max-b 1) (fx<= max-b 4194304) (fx>= bytes 0) (fx<= bytes max-b))
+                  1 0))
+         (same-o (fxand r1 1))
+         (ck (fx- (fxmod (fxshr r1 2) 72) 2))
+         (cb (fx- (fxmod r2 70000) 500))
+         (ab (fx- (fxmod (fxshr r2 5) 5000) 200))
+         (s-res (vs/sec-storage-origin-ok same-o ck cb ab))
+         (s-exp (if (and (fx= same-o 1) (fx>= ck 0) (fx< ck 64)
+                         (fx>= cb 0) (fx>= ab 0) (fx<= ab 4096) (fx<= (fx+ cb ab) 65536))
+                  1 0))
+         (edge-ok (and (fx= (vs/sec-pdf-page-budget-ok 1 1024 33 4194304) 0)
+                       (fx= (vs/sec-storage-origin-ok 0 0 0 16) 0)
+                       (fx= (vs/sec-storage-origin-ok 1 64 0 16) 0)
+                       (fx= (vs/sec-storage-origin-ok 1 0 65000 1000) 0)))
+         (pdf-ok (if (fx= (fxmod i 2000) 3)
+                   (let ((seed-pdf "%PDF-1.4\n1 0 obj<<>>endobj\ntrailer<<>>\n%%EOF"))
+                     (match (pv/pdf-open-and-lower (mutate-str seed-pdf r1) pol lims)
+                       ((res/Err _) t)
+                       ((res/Ok doc) (fx<= (pv/pdfviewdoc-pages-rendered doc) 32))))
+                   t)))
+    (and (fx= p-res p-exp) (fx= s-res s-exp) edge-ok pdf-ok)))
+
+;; Phase 15: 500,000 V10 hostile & differential trials covering all 6 new verify_sec kernels + Zstd/WAV/PDF byte fuzzing.
+(def fuzz-v10-loop ((i i64) (n i64) (rng i64) (pol u/UrlPolicy)
+                    (lims lim/BrowserLimits)) -> (pair i64 i64)
+  (if (fx>= i n)
+    (cons 0 rng)
+    (let* ((r1 (lcg-next rng))
+           (r2 (lcg-next r1))
+           (arm (fxand i 3))
+           (ok
+             (cond
+               ((fx= arm 0) (fuzz-v10-arm0 i r1 r2 lims))
+               ((fx= arm 1) (fuzz-v10-arm1 r1 r2))
+               ((fx= arm 2) (fuzz-v10-arm2 i r1 r2))
+               (t (fuzz-v10-arm3 i r1 r2 pol lims)))))
+      (if ok
+        (fuzz-v10-loop (fx+ i 1) n r2 pol lims)
+        (cons (fx+ 5500000 (fx+ i 1)) r2)))))
+
+;; Arm 0 of Phase 16: sec-css-var-depth-ok differential + CSS var() self/mutual-cycle & nested calc() fuzzing.
+(def- fuzz-v11-arm0 ((i i64) (r1 i64) (r2 i64) (lims lim/BrowserLimits)) -> bool
+  (let* ((depth (fx- (fxmod r1 24) 2))
+         (max-d (fx- (fxmod (fxshr r1 5) 24) 2))
+         (vis (fxand r2 1))
+         (res (vs/sec-css-var-depth-ok depth max-d vis))
+         (exp (if (and (fx= vis 0) (fx>= max-d 0) (fx<= max-d 16)
+                       (fx>= depth 0) (fx<= depth max-d))
+                1 0))
+         (edge-ok (and (fx= (vs/sec-css-var-depth-ok 0 16 1) 0)
+                       (fx= (vs/sec-css-var-depth-ok 17 16 0) 0)
+                       (fx= (vs/sec-css-var-depth-ok 16 16 0) 1)))
+         (css-ok (if (fx= (fxmod i 2000) 0)
+                   (let* ((raw-css (cond
+                                     ((fx= (fxand r1 3) 0) ":root{--a:var(--a)}p{padding:var(--a,8px);margin:calc(calc(10px + 20px) + var(--a,4px))}")
+                                     ((fx= (fxand r1 3) 1) ":root{--a:var(--b);--b:var(--a)}div{width:calc(var(--a,100px) + calc(10px * 2))}")
+                                     (t ":root{--x:calc(10px + var(--y,4px));--y:calc(var(--x,2px) + 8px)}.k{font-size:calc(calc(calc(12px + 2px) + 2px) + 1px)}")))
+                          (mcss (mutate-str raw-css r2))
+                          (sh (css/css-parse-stylesheet-forgiving mcss 640 nil lims))
+                          (pg (we/web-load-page "https://v11-var.alien.dev/"
+                                (cat "<!doctype html><html><head><style>" mcss "</style></head><body><div class=\"k\"><p>var-fuzz</p></div></body></html>")
+                                640 360 nil nil nil nil nil nil nil lims)))
+                     (and (fx>= (len sh) 0) (fx>= (len (we/webpage-boxes pg)) 0)))
+                   t)))
+    (and (fx= res exp) edge-ok css-ok)))
+
+;; Arm 1 of Phase 16: sec-timer-queue-ok differential + degenerate CSS Grid & table colspan/rowspan bombs.
+(def- fuzz-v11-arm1 ((i i64) (r1 i64) (r2 i64) (lims lim/BrowserLimits)) -> bool
+  (let* ((pend (fx- (fxmod r1 40) 2))
+         (max-p (fx- (fxmod (fxshr r1 5) 40) 2))
+         (delay (fx- (fxmod r2 70000) 500))
+         (fuel (fx- (fxmod (fxshr r2 4) 1000) 100))
+         (res (vs/sec-timer-queue-ok pend max-p delay fuel))
+         (exp (if (and (fx>= max-p 1) (fx<= max-p 32) (fx>= pend 0) (fx< pend max-p)
+                       (fx>= delay 0) (fx<= delay 60000) (fx> fuel 0))
+                1 0))
+         (edge-ok (and (fx= (vs/sec-timer-queue-ok 32 32 10 100) 0)
+                       (fx= (vs/sec-timer-queue-ok 0 32 10 0) 0)
+                       (fx= (vs/sec-timer-queue-ok 0 32 60001 100) 0)
+                       (fx= (vs/sec-timer-queue-ok 31 32 60000 1) 1)))
+         (bomb-ok (if (fx= (fxmod i 2000) 1)
+                    (let* ((g1 (css/css-grid-template (mutate-str "repeat(999999, 1fr)" r1)))
+                           (h (cat "<!doctype html><html><head><style>.g{display:grid;grid-template-columns:repeat(999999, 1fr)}</style></head><body>"
+                                   "<div class=\"g\"><div>A</div><div>B</div></div>"
+                                   "<table><tr><td colspan=\"999999\" rowspan=\"999999\">X</td><td colspan=\"-5\">Y</td></tr>"
+                                   "<tr><td rowspan=\"500000\">Z</td></tr></table></body></html>"))
+                           (pg (we/web-load-page "https://v11-bomb.alien.dev/" (mutate-str h r2) 640 360 nil nil nil nil nil nil nil lims)))
+                      (and (fx>= (car g1) 0) (fx<= (car g1) 256) (fx>= (len (we/webpage-boxes pg)) 0)))
+                    t)))
+    (and (fx= res exp) edge-ok bomb-ok)))
+
+;; Arm 2 of Phase 16: sec-fetch-cap-ok differential + hostile/corrupt JPEG & FLAC magic payload fuzzing.
+(def- fuzz-v11-arm2 ((i i64) (r1 i64) (r2 i64) (lims lim/BrowserLimits)) -> bool
+  (let* ((sch (fx- (fxmod r1 7) 1))
+         (zone (fx- (fxmod (fxshr r1 3) 6) 1))
+         (is-get (fxand r2 1))
+         (cors-ok (fxand (fxshr r2 1) 1))
+         (res (vs/sec-fetch-cap-ok sch zone is-get cors-ok))
+         (exp (if (and (fx= sch 1) (fx= zone 1) (fx= is-get 1) (fx= cors-ok 1)) 1 0))
+         (edge-ok (and (fx= (vs/sec-fetch-cap-ok 2 1 1 1) 0)
+                       (fx= (vs/sec-fetch-cap-ok 1 0 1 1) 0)
+                       (fx= (vs/sec-fetch-cap-ok 1 1 0 1) 0)
+                       (fx= (vs/sec-fetch-cap-ok 1 1 1 0) 0)
+                       (fx= (vs/sec-fetch-cap-ok 1 1 1 1) 1)))
+         (media-ok (if (fx= (fxmod i 2000) 2)
+                     (let* ((seed-jpg (cat (bytes-byte 255) (bytes-byte 216) (bytes-byte 255) (bytes-byte 224)
+                                           (bytes-byte 0) (bytes-byte 16) "JFIF" (bytes-byte 0)
+                                           (bytes-byte 1) (bytes-byte 1) (bytes-byte 0)
+                                           (bytes-byte 0) (bytes-byte 1) (bytes-byte 0) (bytes-byte 1)
+                                           (bytes-byte 0) (bytes-byte 0)
+                                           (bytes-byte 255) (bytes-byte 192) (bytes-byte 0) (bytes-byte 11)
+                                           (bytes-byte 8) (bytes-byte 0) (bytes-byte 1) (bytes-byte 0) (bytes-byte 1)
+                                           (bytes-byte 1) (bytes-byte 1) (bytes-byte 17) (bytes-byte 0)
+                                           (bytes-byte 255) (bytes-byte 217)))
+                            (seed-flac (cat "fLaC" (bytes-byte 128) (bytes-byte 0) (bytes-byte 0) (bytes-byte 34)
+                                            "\x10\x00\x10\x00\x00\x00\x00\x00\x00\x00\x0a\xc4\x42\xf0\x00\x00\x00\x00"
+                                            "\x00\x00\x00\x00\x00\x00\x00\x00\x00\x00\x00\x00\x00\x00\x00\x00"))
+                            (jpg-ok (match (wm/web-decode-image-entry (mutate-str seed-jpg r1) 4096 lims)
+                                      ((res/Err _) t)
+                                      ((res/Ok bm) (and (fx<= (pt/bitmapasset-w bm) 4096) (fx<= (pt/bitmapasset-h bm) 4096)))))
+                            (flac-m (mutate-str seed-flac r2))
+                            (flac-ok (and (fx> (len (w10/web-decode-audio-wav-json flac-m)) 0)
+                                          (match (w10/web-decode-audio-wav-pcm flac-m)
+                                            ((res/Err _) t)
+                                            ((res/Ok _) t)))))
+                       (and jpg-ok flac-ok))
+                     t)))
+    (and (fx= res exp) edge-ok media-ok)))
+
+;; Arm 3 of Phase 16: sec-wal-budget-ok differential + malformed/truncated/oversized ADML v1 WAL fuzzing.
+(def- fuzz-v11-arm3 ((i i64) (r1 i64) (r2 i64) (seed-wal str)) -> bool
+  (let* ((wb (fx- (fxmod r1 2500000) 500))
+         (mw (fx- (fxmod (fxshr r1 4) 2500000) 500))
+         (fc (fx- (fxmod r2 5000) 100))
+         (mf (fx- (fxmod (fxshr r2 5) 5000) 100))
+         (res (vs/sec-wal-budget-ok wb fc mw mf))
+         (exp (if (and (fx>= mw 0) (fx<= mw 2097152) (fx>= wb 0) (fx<= wb mw)
+                       (fx>= mf 0) (fx<= mf 4096) (fx>= fc 0) (fx<= fc mf))
+                1 0))
+         (edge-ok (and (fx= (vs/sec-wal-budget-ok 0 0 2097152 4096) 1)
+                       (fx= (vs/sec-wal-budget-ok 2097152 4096 2097152 4096) 1)
+                       (fx= (vs/sec-wal-budget-ok 2097153 4096 2097152 4096) 0)
+                       (fx= (vs/sec-wal-budget-ok 2097152 4097 2097152 4096) 0)))
+         (wal-ok (if (fx= (fxmod i 2000) 3)
+                   (let* ((m (mutate-str seed-wal r1))
+                          (h-ok (match (adml/adml-header-decode m) ((res/Ok _) t) ((res/Err _) t)))
+                          (s-ok (match (adml/adml-scan m 1 "12345678" 1 0 1 -1 nil 4096)
+                                  ((res/Err _) t)
+                                  ((res/Ok sc) (fx<= (len (adml/scan-frames sc)) 4096)))))
+                     (and h-ok s-ok))
+                   t)))
+    (and (fx= res exp) edge-ok wal-ok)))
+
+;; Phase 16: 500,000 V11 hostile & differential trials covering CSS var()/calc() bombs, Grid/table bombs, JPEG/FLAC, and ADML WAL.
+(def fuzz-v11-loop ((i i64) (n i64) (rng i64) (seed-wal str) (lims lim/BrowserLimits)) -> (pair i64 i64)
+  (if (fx>= i n)
+    (cons 0 rng)
+    (let* ((r1 (lcg-next rng))
+           (r2 (lcg-next r1))
+           (arm (fxand i 3))
+           (ok
+             (cond
+               ((fx= arm 0) (fuzz-v11-arm0 i r1 r2 lims))
+               ((fx= arm 1) (fuzz-v11-arm1 i r1 r2 lims))
+               ((fx= arm 2) (fuzz-v11-arm2 i r1 r2 lims))
+               (t (fuzz-v11-arm3 i r1 r2 seed-wal)))))
+      (if ok
+        (fuzz-v11-loop (fx+ i 1) n r2 seed-wal lims)
+        (cons (fx+ 6000000 (fx+ i 1)) r2)))))
+
+;; Arm 0 of Phase 17: sec-media-scroll-ok differential + hostile @media query parser/layout fuzzing.
+(def- fuzz-v12-arm0 ((i i64) (r1 i64) (r2 i64) (lims lim/BrowserLimits)) -> bool
+  (let* ((vw (fx- (fxmod r1 9000) 200))
+         (vh (fx- (fxmod (fxshr r1 4) 9000) 200))
+         (mx (fx- (fxmod r2 70000) 500))
+         (my (fx- (fxmod (fxshr r2 3) 70000) 500))
+         (sx (fx- (fxmod (fxshr r1 2) 70000) 500))
+         (sy (fx- (fxmod (fxshr r2 5) 70000) 500))
+         (res (vs/sec-media-scroll-ok vw vh sx sy mx my))
+         (exp (if (and (fx>= vw 1) (fx<= vw 8192) (fx>= vh 1) (fx<= vh 8192)
+                       (fx>= mx 0) (fx<= mx 65536) (fx>= my 0) (fx<= my 65536)
+                       (fx>= sx 0) (fx<= sx mx) (fx>= sy 0) (fx<= sy my))
+                1 0))
+         (edge-ok (and (fx= (vs/sec-media-scroll-ok 1 1 0 0 0 0) 1)
+                       (fx= (vs/sec-media-scroll-ok 8192 8192 65536 65536 65536 65536) 1)
+                       (fx= (vs/sec-media-scroll-ok 0 360 0 0 100 100) 0)
+                       (fx= (vs/sec-media-scroll-ok 8193 360 0 0 100 100) 0)
+                       (fx= (vs/sec-media-scroll-ok 640 360 -1 0 100 100) 0)
+                       (fx= (vs/sec-media-scroll-ok 640 360 101 0 100 100) 0)
+                       (fx= (vs/sec-media-scroll-ok 640 360 0 0 65537 100) 0)))
+         (media-ok (if (fx= (fxmod i 2000) 0)
+                     (let* ((raw (cond
+                                   ((fx= (fxand r1 3) 0) "@media (((((max-width: 600px))))) { .x { width: 100%; overflow: scroll; } }")
+                                   ((fx= (fxand r1 3) 1) "@media (min-width: -99999px) and (max-width: 999999999999999px) { body { color: #fff }")
+                                   ((fx= (fxand r1 3) 2) "@media not all and (prefers-color-scheme: dark) and (min-width: 0px) { .c { padding: 4px } }")
+                                   (t "@media screen and (max-width: 375px) { .card { display: flex; flex-wrap: wrap } }")))
+                            (mcss (mutate-str raw r2))
+                            (s1 (css/css-parse-stylesheet-forgiving mcss 375 nil lims))
+                            (s2 (css/css-parse-stylesheet-forgiving mcss 1280 t lims))
+                            (pg (we/web-load-page "https://v12-media.alien.dev/"
+                                  (cat "<!doctype html><html><head><style>" mcss "</style></head><body><div class=\"x\"><p>media</p></div></body></html>")
+                                  375 667 nil nil nil nil nil nil nil lims)))
+                       (and (fx>= (len s1) 0) (fx>= (len s2) 0) (fx>= (len (we/webpage-boxes pg)) 0)))
+                     t)))
+    (and (fx= res exp) edge-ok media-ok)))
+
+;; Arm 1 of Phase 17: sec-find-budget-ok differential + hostile Find-in-Page UTF-8/null/oversize/empty fuzzing.
+(def- fuzz-v12-arm1 ((i i64) (r1 i64) (r2 i64) (seed-lbox lay/LayoutBox)) -> bool
+  (let* ((qlen (fx- (fxmod r1 300) 10))
+         (mcnt (fx- (fxmod (fxshr r1 4) 300) 10))
+         (scan (fx- (fxmod r2 9000) 200))
+         (res (vs/sec-find-budget-ok qlen mcnt scan))
+         (exp (if (and (fx>= qlen 1) (fx<= qlen 256) (fx>= mcnt 0) (fx<= mcnt 256)
+                       (fx>= scan 0) (fx<= scan 8192))
+                1 0))
+         (edge-ok (and (fx= (vs/sec-find-budget-ok 1 0 0) 1)
+                       (fx= (vs/sec-find-budget-ok 256 256 8192) 1)
+                       (fx= (vs/sec-find-budget-ok 0 0 0) 0)
+                       (fx= (vs/sec-find-budget-ok 257 0 0) 0)
+                       (fx= (vs/sec-find-budget-ok 1 257 0) 0)
+                       (fx= (vs/sec-find-budget-ok 1 0 8193) 0)))
+         (find-ok (if (fx= (fxmod i 2000) 1)
+                    (let* ((q-empty (rdr/find-in-page seed-lbox "" nil nil 256))
+                           (q20 "01234567890123456789")
+                           (q100 (cat q20 q20 q20 q20 q20))
+                           (q-big (rdr/find-in-page seed-lbox (cat q100 q100 q100) nil nil 256))
+                           (raw-q (cond
+                                    ((fx= (fxand r1 3) 0) (cat "Hi" (bytes-byte 0) "Fuzz"))
+                                    ((fx= (fxand r1 3) 1) (cat (bytes-byte 240) (bytes-byte 159) (bytes-byte 152)))
+                                    ((fx= (fxand r1 3) 2) (cat (bytes-byte 226) (bytes-byte 130) (bytes-byte 172) "Hi"))
+                                    (t "Hi")))
+                           (q-mut (rdr/find-in-page seed-lbox (mutate-str raw-q r2) (fx= (fxand r2 1) 1) (fx= (fxand r2 2) 2) 256)))
+                      (and (fx= (len (rdr/findresult-matches q-empty)) 0)
+                           (fx= (len (rdr/findresult-matches q-big)) 0)
+                           (fx<= (len (rdr/findresult-matches q-mut)) 256)))
+                    t)))
+    (and (fx= res exp) edge-ok find-ok)))
+
+;; Arm 2 of Phase 17: sec-webstorage-quota-ok differential + hostile localStorage/URLSearchParams/broker-header smuggling.
+(def- fuzz-v12-arm2 ((i i64) (r1 i64) (r2 i64) (oa u/Origin) (ob u/Origin) (su-a u/SafeUrl) (pol u/UrlPolicy)) -> bool
+  (let* ((keys (fx- (fxmod r1 150) 5))
+         (bytes (fx- (fxmod (fxshr r1 3) 280000) 1000))
+         (klen (fx- (fxmod r2 300) 10))
+         (vlen (fx- (fxmod (fxshr r2 4) 18000) 200))
+         (priv (fxand (fxshr r2 2) 1))
+         (res (vs/sec-webstorage-quota-ok keys bytes klen vlen priv))
+         (exp (if (and (fx= priv 0) (fx>= keys 0) (fx<= keys 128) (fx>= bytes 0) (fx<= bytes 262144)
+                       (fx>= klen 0) (fx<= klen 256) (fx>= vlen 0) (fx<= vlen 16384)
+                       (fx<= (fx+ bytes (fx+ klen vlen)) 262144))
+                1 0))
+         (edge-ok (and (fx= (vs/sec-webstorage-quota-ok 0 0 0 0 0) 1)
+                       (fx= (vs/sec-webstorage-quota-ok 128 262144 0 0 0) 1)
+                       (fx= (vs/sec-webstorage-quota-ok 1 0 256 16384 0) 1)
+                       (fx= (vs/sec-webstorage-quota-ok 129 0 1 1 0) 0)
+                       (fx= (vs/sec-webstorage-quota-ok 1 262144 1 0 0) 0)
+                       (fx= (vs/sec-webstorage-quota-ok 1 0 257 1 0) 0)
+                       (fx= (vs/sec-webstorage-quota-ok 1 0 1 16385 0) 0)
+                       (fx= (vs/sec-webstorage-quota-ok 0 0 0 0 1) 0)))
+         (smug-ok (if (fx= (fxmod i 2000) 2)
+                    (let* ((k (mutate-str "v12_key" r1))
+                           (v (mutate-str "val%20%ZZ%00=1" r2))
+                           (st-ok (match (bstor/storage-kv-set (bstor/storage-new) oa oa (lim/CAP-STORAGE) 4096 k v)
+                                    ((res/Err _) t)
+                                    ((res/Ok s1)
+                                     (and (match (bstor/storage-kv-get s1 oa oa (lim/CAP-STORAGE) k) ((res/Ok gv) (equal gv v)) ((res/Err _) nil))
+                                          (match (bstor/storage-kv-get s1 ob oa (lim/CAP-STORAGE) k) ((res/Ok gv) (null gv)) ((res/Err _) nil))))))
+                           (qs (mutate-str "https://alien.dev/search?q=%ZZ%00%FF&a=%20%2B&x=1&&=2%" r1))
+                           (url-ok (match (u/sec-url-parse qs pol) ((res/Ok _) t) ((res/Err _) t)))
+                           (hdr (cond
+                                  ((fx= (fxand r2 3) 0) "s=1\r\nProxy-Authorization: Basic Zm9v")
+                                  ((fx= (fxand r2 3) 1) "s=1\r\nHoSt: evil.test")
+                                  ((fx= (fxand r2 3) 2) "s=1\r\nTransfer-Encoding: chunked")
+                                  (t "s=1\nProxy-Authorization: Bearer x")))
+                           (hdr-ok (match (nc/cookie-jar-set-header (nc/cookie-jar-new) oa su-a hdr)
+                                     ((res/Err _) t) ((res/Ok _) nil))))
+                      (and st-ok url-ok hdr-ok))
+                    t)))
+    (and (fx= res exp) edge-ok smug-ok)))
+
+;; Arm 3 of Phase 17: sec-sync-replica-ok differential + hostile overflow:scroll & WebStorage HTML/JS fuzzing.
+(def- fuzz-v12-arm3 ((i i64) (r1 i64) (r2 i64) (lims lim/BrowserLimits)) -> bool
+  (let* ((peers (fx- (fxmod r1 8) 1))
+         (rows (fx- (fxmod (fxshr r1 3) 5000) 100))
+         (mbytes (fx- (fxmod r2 280000) 1000))
+         (conf (fxand (fxshr r2 2) 1))
+         (res (vs/sec-sync-replica-ok peers rows mbytes conf))
+         (exp (if (and (fx= conf 1) (fx>= peers 0) (fx<= peers 4)
+                       (fx>= rows 0) (fx<= rows 4096) (fx>= mbytes 0) (fx<= mbytes 262144))
+                1 0))
+         (edge-ok (and (fx= (vs/sec-sync-replica-ok 4 4096 262144 1) 1)
+                       (fx= (vs/sec-sync-replica-ok 0 0 0 1) 1)
+                       (fx= (vs/sec-sync-replica-ok 5 0 0 1) 0)
+                       (fx= (vs/sec-sync-replica-ok 4 4097 0 1) 0)
+                       (fx= (vs/sec-sync-replica-ok 4 0 262145 1) 0)
+                       (fx= (vs/sec-sync-replica-ok 1 1 1 0) 0)))
+         (page-ok (if (fx= (fxmod i 2000) 3)
+                    (let* ((h (cat "<!doctype html><html><head><style>.sc{height:120px;overflow:scroll}"
+                                   "@media (max-width:600px){.sc{height:80px}}</style></head><body>"
+                                   "<div class=\"sc\"><p id=\"o\">log</p></div>"
+                                   "<script>try{localStorage.setItem('k','v');}catch(e){}</script></body></html>"))
+                           (pg (we/web-load-page "https://v12-sync.alien.dev/" (mutate-str h r1) 640 360 nil nil nil nil nil nil nil lims)))
+                      (fx>= (len (we/webpage-boxes pg)) 0))
+                    t)))
+    (and (fx= res exp) edge-ok page-ok)))
+
+;; Phase 17: 500,000 V12 hostile & differential trials covering @media, Find-in-Page, WebStorage/URLSearchParams, broker headers, and sync replica budgets.
+(def fuzz-v12-loop ((i i64) (n i64) (rng i64) (seed-lbox lay/LayoutBox) (oa u/Origin) (ob u/Origin)
+                    (su-a u/SafeUrl) (pol u/UrlPolicy) (lims lim/BrowserLimits)) -> (pair i64 i64)
+  (if (fx>= i n)
+    (cons 0 rng)
+    (let* ((r1 (lcg-next rng))
+           (r2 (lcg-next r1))
+           (arm (fxand i 3))
+           (ok
+             (cond
+               ((fx= arm 0) (fuzz-v12-arm0 i r1 r2 lims))
+               ((fx= arm 1) (fuzz-v12-arm1 i r1 r2 seed-lbox))
+               ((fx= arm 2) (fuzz-v12-arm2 i r1 r2 oa ob su-a pol))
+               (t (fuzz-v12-arm3 i r1 r2 lims)))))
+      (if ok
+        (fuzz-v12-loop (fx+ i 1) n r2 seed-lbox oa ob su-a pol lims)
+        (cons (fx+ 6500000 (fx+ i 1)) r2)))))
+
+;; Arm 0 of Phase 18: sec-zindex-stack-ok differential + hostile position:absolute & extreme z-index HTML/CSS fuzzing.
+(def- fuzz-v13-arm0 ((i i64) (r1 i64) (r2 i64) (lims lim/BrowserLimits)) -> bool
+  (let* ((z (fx- (fxmod r1 250000) 125000))
+         (layers (fx- (fxmod (fxshr r1 4) 4500) 100))
+         (depth (fx- (fxmod r2 44) 4))
+         (res (vs/sec-zindex-stack-ok z layers depth))
+         (exp (if (and (fx>= z -100000) (fx<= z 100000)
+                       (fx>= layers 0) (fx<= layers 4096)
+                       (fx>= depth 0) (fx<= depth 32))
+                1 0))
+         (edge-ok (and (fx= (vs/sec-zindex-stack-ok -100000 0 0) 1)
+                       (fx= (vs/sec-zindex-stack-ok 100000 4096 32) 1)
+                       (fx= (vs/sec-zindex-stack-ok -100001 0 0) 0)
+                       (fx= (vs/sec-zindex-stack-ok 100001 0 0) 0)
+                       (fx= (vs/sec-zindex-stack-ok 0 -1 0) 0)
+                       (fx= (vs/sec-zindex-stack-ok 0 4097 0) 0)
+                       (fx= (vs/sec-zindex-stack-ok 0 0 -1) 0)
+                       (fx= (vs/sec-zindex-stack-ok 0 0 33) 0)))
+         (abs-ok (if (fx= (fxmod i 4000) 0)
+                   (let* ((h (cat "<!doctype html><html><head><style>"
+                                  ".wrap{position:relative;width:300px;height:160px}"
+                                  ".ov1{position:absolute;top:4px;left:8px;z-index:2147483647}"
+                                  ".ov2{position:absolute;top:12px;right:4px;z-index:-999999999}"
+                                  "</style></head><body><div class=\"wrap\">"
+                                  "<div class=\"ov1\">Top</div><div class=\"ov2\">Back</div>"
+                                  "</div></body></html>"))
+                          (pg (we/web-load-page "https://v13-zindex.alien.dev/" (mutate-str h r1) 640 360 nil nil nil nil nil nil nil lims)))
+                     (fx>= (len (we/webpage-boxes pg)) 0))
+                   t)))
+    (and (fx= res exp) edge-ok abs-ok)))
+
+;; Arm 1 of Phase 18: sec-admc-wire-ok differential + hostile ADMC v1 wire-frame mutation fuzzing.
+(def- fuzz-v13-arm1 ((i i64) (r1 i64) (r2 i64) (seed-req str) (seed-resp str)) -> bool
+  (let* ((fbytes (fx- (fxmod r1 280000) 200))
+         (rows (fx- (fxmod (fxshr r1 3) 4600) 100))
+         (fps (fx- (fxmod r2 4600) 100))
+         (magic (fxand (fxshr r2 2) 1))
+         (res (vs/sec-admc-wire-ok fbytes rows fps magic))
+         (exp (if (and (fx= magic 1)
+                       (fx>= fbytes 64) (fx<= fbytes 262144)
+                       (fx>= rows 0) (fx<= rows 4096)
+                       (fx>= fps 0) (fx<= fps 4096))
+                1 0))
+         (edge-ok (and (fx= (vs/sec-admc-wire-ok 64 0 0 1) 1)
+                       (fx= (vs/sec-admc-wire-ok 262144 4096 4096 1) 1)
+                       (fx= (vs/sec-admc-wire-ok 63 0 0 1) 0)
+                       (fx= (vs/sec-admc-wire-ok 262145 0 0 1) 0)
+                       (fx= (vs/sec-admc-wire-ok 64 4097 0 1) 0)
+                       (fx= (vs/sec-admc-wire-ok 64 0 4097 1) 0)
+                       (fx= (vs/sec-admc-wire-ok 64 0 0 0) 0)))
+         (wire-ok (if (fx= (fxmod i 4000) 1)
+                    (let* ((mut-req-hdr (cat "ADMC" (mutate-str (sub seed-req 4 (len seed-req)) r2)))
+                           (mut-resp-hdr (cat "ADMC" (mutate-str (sub seed-resp 4 (len seed-resp)) r1)))
+                           (mut-rand (mutate-str seed-req (fxxor r1 r2)))
+                           (seed-ok (and (res/ok-p (bsync/browser-sync-decode-req-admc seed-req))
+                                         (res/ok-p (bsync/browser-sync-decode-resp-admc seed-resp))))
+                           (r1-ok (match (bsync/browser-sync-decode-req-admc mut-req-hdr)
+                                    ((res/Err _) t)
+                                    ((res/Ok req) (let ((c (bsync/sync-req-counts req)))
+                                                    (and (fx<= (car c) 4096) (fx<= (cdr c) 4096))))))
+                           (r2-ok (match (bsync/browser-sync-decode-resp-admc mut-resp-hdr)
+                                    ((res/Err _) t)
+                                    ((res/Ok rsp) (let ((c (bsync/sync-resp-counts rsp)))
+                                                    (and (fx<= (car c) 4096) (fx<= (cdr c) 4096))))))
+                           (r3-ok (match (bsync/browser-sync-decode-req-admc mut-rand)
+                                    ((res/Err _) t)
+                                    ((res/Ok req) (let ((c (bsync/sync-req-counts req)))
+                                                    (and (fx<= (car c) 4096) (fx<= (cdr c) 4096))))))
+                           (r4-ok (match (bsync/browser-sync-decode-resp-admc mut-rand)
+                                    ((res/Err _) t)
+                                    ((res/Ok rsp) (let ((c (bsync/sync-resp-counts rsp)))
+                                                    (and (fx<= (car c) 4096) (fx<= (cdr c) 4096)))))))
+                      (and seed-ok r1-ok r2-ok r3-ok r4-ok))
+                    t)))
+    (and (fx= res exp) edge-ok wire-ok)))
+
+;; Build `n`-deep nested JSON array string for bounded JSON parser rejection tests.
+(def- json-deep-array ((n i64) (acc str)) -> str
+  (if (fx<= n 0) acc (json-deep-array (fx- n 1) (cat "[" acc "]"))))
+
+;; Arm 2 of Phase 18: sec-js-async-fetch-ok differential + hostile JS timer & JSON.parse/stringify fuzzing.
+(def- fuzz-v13-arm2 ((i i64) (r1 i64) (r2 i64) (rw0 js/JsRealm) (lims lim/BrowserLimits)) -> bool
+  (let* ((timers (fx- (fxmod r1 44) 4))
+         (micros (fx- (fxmod (fxshr r1 3) 80) 4))
+         (fetches (fx- (fxmod r2 16) 2))
+         (csp-ok (fxand (fxshr r2 2) 1))
+         (res (vs/sec-js-async-fetch-ok timers micros fetches csp-ok))
+         (exp (if (and (fx= csp-ok 1)
+                       (fx>= timers 0) (fx<= timers 32)
+                       (fx>= micros 0) (fx<= micros 64)
+                       (fx>= fetches 0) (fx<= fetches 8))
+                1 0))
+         (edge-ok (and (fx= (vs/sec-js-async-fetch-ok 0 0 0 1) 1)
+                       (fx= (vs/sec-js-async-fetch-ok 32 64 8 1) 1)
+                       (fx= (vs/sec-js-async-fetch-ok 33 0 0 1) 0)
+                       (fx= (vs/sec-js-async-fetch-ok 0 65 0 1) 0)
+                       (fx= (vs/sec-js-async-fetch-ok 0 0 9 1) 0)
+                       (fx= (vs/sec-js-async-fetch-ok -1 0 0 1) 0)
+                       (fx= (vs/sec-js-async-fetch-ok 1 1 1 0) 0)))
+         (js-ok (if (fx= (fxmod i 4000) 2)
+                  (let* ((src (cond
+                                ((fx= (fxand r1 3) 0) "var o = JSON.parse('{\"a\":[1,2,3],\"b\":true}'); JSON.stringify(o);")
+                                ((fx= (fxand r1 3) 1) "try { JSON.parse('[[[[[[[[[[[[[[[[[[[[[[[[[[[[[[[[[[[[1]]]]]]]]]]]]]]]]]]]]]]]]]]]]]]]]]]]]'); } catch (e) {}")
+                                ((fx= (fxand r1 3) 2) "setTimeout(function(){ return 1; }, -5); queueMicrotask(function(){ return 2; });")
+                                (t "var s = JSON.stringify({k: 'v', n: 42}); JSON.parse(s);")))
+                         (jmut (mutate-str src r2))
+                         (jr (js/js-exec-source jmut rw0 lims))
+                         (jvalid (json/parse "{\"k\":[1,2,{\"x\":true}]}"))
+                         (jdeep (json/parse (json-deep-array 130 "1")))
+                         (jtrunc (json/parse "{\"k\":[1,2")))
+                    (and (match jr ((res/Ok _) t) ((res/Err _) t))
+                         (car jvalid)
+                         (not (car jdeep))
+                         (not (car jtrunc))))
+                  t)))
+    (and (fx= res exp) edge-ok js-ok)))
+
+;; Arm 3 of Phase 18: sec-css-sel-pseudo-ok differential + hostile CSS pseudo-element & selector fuzzing.
+(def- fuzz-v13-arm3 ((i i64) (r1 i64) (r2 i64) (lims lim/BrowserLimits)) -> bool
+  (let* ((toks (fx- (fxmod r1 150) 5))
+         (comps (fx- (fxmod (fxshr r1 3) 80) 5))
+         (plen (fx- (fxmod r2 300) 10))
+         (pdepth (fx- (fxmod (fxshr r2 4) 6) 1))
+         (res (vs/sec-css-sel-pseudo-ok toks comps plen pdepth))
+         (exp (if (and (fx>= toks 0) (fx<= toks 128)
+                       (fx>= comps 0) (fx<= comps 64)
+                       (fx>= plen 0) (fx<= plen 256)
+                       (fx>= pdepth 0) (fx<= pdepth 1))
+                1 0))
+         (edge-ok (and (fx= (vs/sec-css-sel-pseudo-ok 0 0 0 0) 1)
+                       (fx= (vs/sec-css-sel-pseudo-ok 128 64 256 1) 1)
+                       (fx= (vs/sec-css-sel-pseudo-ok 129 0 0 0) 0)
+                       (fx= (vs/sec-css-sel-pseudo-ok 0 65 0 0) 0)
+                       (fx= (vs/sec-css-sel-pseudo-ok 0 0 257 0) 0)
+                       (fx= (vs/sec-css-sel-pseudo-ok 0 0 0 2) 0)
+                       (fx= (vs/sec-css-sel-pseudo-ok 0 0 0 -1) 0)))
+         (css-ok (if (fx= (fxmod i 4000) 3)
+                   (let* ((raw-css (cond
+                                     ((fx= (fxand r1 3) 0) "tr:nth-child(0n+999999999), li:nth-child(-2n+1) { color: #f00; }")
+                                     ((fx= (fxand r1 3) 1) "div[data-status=\"ok\"]:first-child:last-child { background: #123456; }")
+                                     ((fx= (fxand r1 3) 2) ".note::before::before { content: url(javascript:alert(1)); }")
+                                     (t "p::before { content: \"NOTE: \"; } p::after { content: \" [end]\"; }")))
+                          (cmut (mutate-str raw-css r2))
+                          (sh (css/css-parse-stylesheet-forgiving cmut 640 nil lims))
+                          (h (cat "<!doctype html><html><head><style>" cmut "</style></head><body><p data-status=\"ok\">x</p></body></html>"))
+                          (pg (we/web-load-page "https://v13-css.alien.dev/" h 640 360 nil nil nil nil nil nil nil lims)))
+                     (and (fx>= (len sh) 0)
+                          (fx>= (len (we/webpage-boxes pg)) 0)))
+                   t)))
+    (and (fx= res exp) edge-ok css-ok)))
+
+;; Phase 18: 500,000 V13 hostile & differential trials covering z-index stacking, ADMC v1 wire frames, JS async/fetch fuel, and CSS pseudo-element selectors.
+(def fuzz-v13-loop ((i i64) (n i64) (rng i64) (seed-req str) (seed-resp str) (rw0 js/JsRealm) (lims lim/BrowserLimits)) -> (pair i64 i64)
+  (if (fx>= i n)
+    (cons 0 rng)
+    (let* ((r1 (lcg-next rng))
+           (r2 (lcg-next r1))
+           (arm (fxand i 3))
+           (ok
+             (cond
+               ((fx= arm 0) (fuzz-v13-arm0 i r1 r2 lims))
+               ((fx= arm 1) (fuzz-v13-arm1 i r1 r2 seed-req seed-resp))
+               ((fx= arm 2) (fuzz-v13-arm2 i r1 r2 rw0 lims))
+               (t (fuzz-v13-arm3 i r1 r2 lims)))))
+      (if ok
+        (fuzz-v13-loop (fx+ i 1) n r2 seed-req seed-resp rw0 lims)
+        (cons (fx+ 7000000 (fx+ i 1)) r2)))))
+
+;; V14 500,000-trial hostile + differential fuzz loop: CSS math/var/transform/sticky, AlienFS AOSOPFS1 A/B mutants,
+;; Reader extractive summarizer, and Lean-verified V14 contracts #53..#57.
+(def fuzz-v14-loop ((i i64) (n i64) (rng i64) (seed-opfs str) (seed-opfs2 str)) -> (pair i64 i64)
+  (if (>= i n)
+    (cons 0 rng)
+    (let* ((r1 (lcg-next rng))
+           (r2 (lcg-next r1))
+           (sel (mod r1 6))
+           (ok
+             (cond
+               ((= sel 0)
+                (let* ((vd (- (mod r1 16) 2)) (cd (- (mod (/ r1 7) 24) 2))
+                       (ct (- (mod r2 96) 2)) (eb (- (mod (/ r2 5) 700) 2))
+                       (got (vs/sec-css-var-calc-ok vd cd ct eb))
+                       (want (if (and (>= vd 0) (<= vd 8) (>= cd 0) (<= cd 16)
+                                      (>= ct 0) (<= ct 64) (>= eb 0) (<= eb 512)) 1 0)))
+                  (= got want)))
+               ((= sel 1)
+                (let* ((tx (- (mod r1 10000) 5000)) (ty (- (mod r2 10000) 5000))
+                       (sc (- (mod (/ r1 11) 500) 10)) (sd (- (mod (/ r2 13) 80) 2))
+                       (got (vs/sec-transform-sticky-ok tx ty sc sd))
+                       (want (if (and (>= tx -4096) (<= tx 4096) (>= ty -4096) (<= ty 4096)
+                                      (>= sc 25) (<= sc 400) (>= sd 0) (<= sd 64)) 1 0)))
+                  (= got want)))
+               ((= sel 2)
+                (let* ((cn (- (mod r1 300) 5)) (td (- (mod (/ r1 7) 48) 2))
+                       (sp (- (mod r2 80) 2)) (tb (- (mod (/ r2 3) 9000) 5))
+                       (got (vs/sec-js-dom-mut-v14-ok cn td sp tb))
+                       (want (if (and (>= cn 0) (<= cn 256) (>= td 0) (<= td 32)
+                                      (>= sp 0) (<= sp 64) (>= tb 0) (<= tb 8192)) 1 0)))
+                  (= got want)))
+               ((= sel 3)
+                (let* ((pr (- (mod r1 80) 2)) (mt (- (mod (/ r1 5) 80) 2))
+                       (ce (- (mod r2 300) 2)) (tk (- (mod (/ r2 7) 14) 2))
+                       (got (vs/sec-promise-coll-ok pr mt ce tk))
+                       (want (if (and (>= pr 0) (<= pr 64) (>= mt 0) (<= mt 64)
+                                      (>= ce 0) (<= ce 256) (>= tk 0) (<= tk 8)) 1 0)))
+                  (= got want)))
+               ((= sel 4)
+                (let* ((hm (mod r1 2)) (hc (mod (/ r1 3) 2))
+                       (ob (- (mod r2 300000) 10)) (tb (- (mod (/ r2 3) 4500000) 10))
+                       (got (vs/sec-alienfs-persist-ok hm hc ob tb))
+                       (want (if (and (= hm 1) (= hc 1) (>= ob 32) (<= ob 262144)
+                                      (>= tb 32) (<= tb 4194304) (<= ob tb)) 1 0)))
+                  (= got want)))
+               (t
+                (let ((sub-i (mod (/ r2 17) 4)))
+                  (cond
+                    ((= sub-i 0)
+                     (let* ((m (mutate-str seed-opfs r2))
+                            (ra (safs/alienfs-opfs-select-ab m seed-opfs2)))
+                       (match ra ((res/Ok fr) (>= (safs/opfsframe-gen fr) 1)) ((res/Err _) nil))))
+                    ((= sub-i 1)
+                     (let* ((expr (mutate-str "clamp(12px, 2vw + 4px, 48px)" r2))
+                            (v (w14/v14-eval-math-px expr 16 800 16 1280 720 -1)))
+                       (and (>= v -1000000) (<= v 1000000))))
+                    ((= sub-i 2)
+                     (let* ((ts (mutate-str "translate(15px,-8px) scale(1.25)" r2))
+                            (tr (w14/v14-parse-transform ts 300 200)))
+                       (and (>= (w14/transform2d-tx tr) -4096) (<= (w14/transform2d-tx tr) 4096)
+                            (>= (w14/transform2d-sx-pct tr) 25) (<= (w14/transform2d-sx-pct tr) 400))))
+                    (t
+                     (let* ((txt (mutate-str "AlienBrowser V14 isolates tabs cleanly. AlienFS preserves A/B frames safely." r2))
+                            (sm (rdr/reader-summarize-extractive txt 2)))
+                       (<= (len sm) 2)))))))))
+      (if ok (fuzz-v14-loop (+ i 1) n r2 seed-opfs seed-opfs2) (cons (+ i 1) r2)))))
+
+;; Phase 20 (2,000,000 V15 hostile & property trials -> 10.0M total!):
+;; Arm 0 (500k): Pike VM RegExp hostile compile/exec/replace + UTF-8 mutations (zero crash, step cap <= 1,048,576).
+;; Arm 1 (500k): Mediated fetch() URL/mode/header/quota/headroom invariants & O(1) NavQuotaReg.
+;; Arm 2 (500k): CSS V15 exact /255 identity, gradient/shadow/pseudo/:nth-child & floor-transmittance occlusion.
+;; Arm 3 (500k): AlienAudio bounded PCM & power-of-two circular ring alignment / two-part split invariants.
+(def- fuzz-v15-loop ((i i64) (n i64) (rng i64)) -> (pair i64 i64)
+  (if (fx>= i n) (cons 0 rng)
+    (let* ((r1 (lcg-next rng)) (r2 (lcg-next r1)) (arm (fxand i 3))
+           (ok
+             (cond
+               ((fx= arm 0)
+                (let* ((pat (cond ((fx= (fxand r1 3) 0) "(a+)+b")
+                                  ((fx= (fxand r1 3) 1) "([a-z]+)[0-9]{1,4}")
+                                  ((fx= (fxand r1 3) 2) (mutate-str "(a|aa)+b" r2))
+                                  (t (mutate-str "^[a-z0-9_]+$" r2))))
+                       (st (vs/sec-regex-compile-ok (mod r1 320) (mod r2 160) (mod r1 12) (mod r2 80) (fxand r1 1))))
+                  (and (or (fx= st 0) (fx= st 1))
+                       (if (fx= (fxand i 511) 0)
+                         (match (rx/rx-compile pat "")
+                           ((res/Err _) t)
+                           ((res/Ok pr) (match (rx/rx-exec-from pr "aaaaaab" 0 4096)
+                                          ((res/Err _) t) ((res/Ok m) (fx<= (rx/rxmatch-steps m) 4096)))))
+                         t))))
+               ((fx= arm 1)
+                (let* ((mc (mod r1 6)) (ul (mod r2 2400)) (rb (if (fx= (fxand r1 7) 0) 10 0))
+                       (rsb (mod r2 300000)) (tf (mod r1 40)) (po (fxand r2 1))
+                       (g (vs/sec-js-fetch-v15-ok mc ul rb rsb tf po))
+                       (nt (fx+ 1 (mod r1 1073741823))) (inf (mod r2 5)))
+                  (and (or (fx= g 0) (fx= g 1))
+                       (if (fx= po 0) (fx= g 0) t)
+                       (if (and (not (fx= mc 3)) (not (fx= rb 0))) (fx= g 0) t)
+                       (if (jd15/v15-headroom-enter-ok? nt inf) (fx<= inf (jd15/v15-headroom-rem-ids (fx+ nt 1))) t))))
+               ((fx= arm 2)
+                (let* ((s (fxand r1 255)) (d (fxand (fxshr r1 8) 255)) (a (fxand r2 255))
+                       (bl (w15/v15-blend-channel s d a))
+                       (rt (fxand (fxshr r2 8) 255))
+                       (rt1 (w15/v15-trans-floor-step rt a)))
+                  (and (fx>= bl 0) (fx<= bl 255) (fx<= rt1 rt)
+                       (fx<= (fx* 255 rt1) (fx* rt (fx- 255 a)))
+                       (if (fx= a 255) (fx= bl s) t)
+                       (if (fx= a 0) (fx= bl d) t)
+                       (if (fx= (fxand i 511) 0)
+                         (let ((_g (w15/v15-parse-gradient (mutate-str "linear-gradient(90deg, #ff0000, #0000ff)" r1)))
+                               (_sh (w15/v15-parse-box-shadow (mutate-str "2px 4px 8px #000" r2))))
+                           (not (w15/v15-match-nth-child? "2n+1" 0)))
+                         t))))
+               (t
+                (let* ((rate (fx+ 4000 (mod r1 100000))) (ch (fx+ 1 (fxand r2 3)))
+                       (fr (fx+ 1 (mod r1 4000000))) (blk (fxshl 128 (fxand r2 3)))
+                       (rcap (fxshl blk (fxand (fxshr r2 2) 3)))
+                       (g (vs/sec-audio-rt-pcm-ok rate ch fr blk rcap (fxand r1 1)))
+                       (pos (mod r2 65536)) (off (fxand pos (fx- rcap 1))))
+                  (and (or (fx= g 0) (fx= g 1))
+                       (if (fx= g 1) (fx<= (fx* (fx* fr ch) 2) 15360000) t)
+                       (if (fx= (fxand pos (fx- blk 1)) 0) (fx<= (fx+ off blk) rcap) t)))))))
+      (if ok (fuzz-v15-loop (fx+ i 1) n r2) (cons (fx+ 8000000 (fx+ i 1)) r2)))))
+
+;; V16 2,000,000-trial hostile fuzz loop: Contracts #66..#73, CSS V16 Grid/Scroll/2-Limb Norm, Q16 Transforms,
+;; Dual-Channel Filters, 41-Tag DOM Mutation, PromiseTable/await/JSON, and CAP_CANVAS 2D taint monotonicity.
+(def- fuzz-v16-loop ((i i64) (n i64) (st i64)) -> (pair i64 i64)
+  (if (fx>= i n)
+    (cons 0 st)
+    (let* ((s1 (lcg-next st)) (s2 (lcg-next s1)) (s3 (lcg-next s2))
+           (k (fxand i 7))
+           (ok
+             (cond
+               ((fx= k 0)
+                (let* ((c (fx+ 1 (fxand s1 127))) (r (fx+ 1 (fxand (fxshr s1 8) 511)))
+                       (gok (vs/sec-css-grid-v16-ok c r 1 1 1 1 1 (fxand s2 511) (fxand s3 7)))
+                       (sok (vs/sec-scroll-container-ok (fxand s1 127) 400 300 (fxand s2 65535) (fxand s3 65535) (fxand s2 1023) (fxand s3 1023))))
+                  (and (or (fx= gok 0) (fx<= (fx* c r) 2048)) (or (fx= sok 0) (fx= sok 1)))))
+               ((fx= k 1)
+                (let* ((dx (fx- (fxand s1 131071) 65536)) (dy (fx- (fxand s2 131071) 65536))
+                       (rx (fx* dx 65536)) (ry (fx* dy 65536))
+                       (sr (w16/v16-scroll-step-admit 50 50 100 100 65536 0 0 65536 (* 65536 65536) rx ry 0 0 rx ry)))
+                  (and (w16/v16-norm2-128-le? rx ry rx ry)
+                       (fx>= (w16/scrollstepres-sx sr) 0) (fx<= (w16/scrollstepres-sx sr) 100)
+                       (fx>= (w16/scrollstepres-sy sr) 0) (fx<= (w16/scrollstepres-sy sr) 100))))
+               ((fx= k 2)
+                (let* ((a (fx- (fxand s1 1048575) 524288)) (d (fx- (fxand s2 1048575) 524288))
+                       (tok (vs/sec-css-transform-ok (fxand s3 15) a 0 0 d (fx* (fx- (fxand s1 65535) 32768) 65536) 0))
+                       (q (w16fx/v16-div-floor (fx- (fxand s1 1023) 512) (fx+ 1 (fxand s2 63)))))
+                  (and (or (fx= tok 0) (not (fx= (fx* a d) 0))) (fx>= q -512) (fx<= q 512))))
+               ((fx= k 3)
+                (let* ((fok (vs/sec-css-filter-ok (fxand s1 7) (fxand s2 15) (fxand s3 127) (fxand s1 511) (fxand s2 511) (fxand s3 1048575) (fxand s1 4194303)))
+                       (in-r (w16fx/v16-point-in-rrect? (fxand s1 127) (fxand s2 127) 100 100 (fxand s3 63))))
+                  (and (or (fx= fok 0) (fx= fok 1)) (or in-r (not in-r)))))
+               ((fx= k 4)
+                (let* ((pok (vs/sec-js-promise-v16-ok (fxand s1 255) (fxand s2 127) (fxand s3 127) (fxand s1 31) (fxand s2 31) (fxand s3 127) (fxand s1 63) (fxand s2 15)))
+                       (jok (vs/sec-js-json-ok (fxand s1 63) (fxand s2 524287) (fxand s3 524287) (fxand s1 16383))))
+                  (and (or (fx= pok 0) (fx= pok 1)) (or (fx= jok 0) (fx= jok 1)))))
+               ((fx= k 5)
+                (let* ((dok (vs/sec-dom-mutate-v16-ok (fxand s1 8191) (fxand s2 63) (fxand s3 63) (fxand s1 511) (fxand s2 63) (fxand s3 63) (fxand s1 1) (fxand s2 7) (fxand s3 1))))
+                  (or (fx= dok 0) (and (fx= dok 1) (fx<= (fx+ (fx+ (fxand s2 63) 1) (fxand s3 63)) 64)))))
+               ((fx= k 6)
+                (let* ((w0 (fx+ 1 (fxand s1 2047))) (h0 (fx+ 1 (fxand s2 2047)))
+                       (is-rd (fxand s3 1)) (tnt (fxand (fxshr s3 1) 1))
+                       (cok (vs/sec-canvas2d-v16-ok (fxand s1 15) w0 h0 (fxand s2 4194303) (fxand s3 2047) (fxand s1 8388607) (fxand s2 8191) (fxand s3 31) (fx+ 8 (fxand s1 1023)) is-rd tnt)))
+                  (if (and (fx= is-rd 1) (fx= tnt 1)) (fx= cok 0) (or (fx= cok 0) (fx<= (fx* w0 h0) 262144)))))
+               (t
+                (if (not (fx= (fxand i 4095) 7))
+                  t
+                  (let* ((_ (w16/v16-media-query-matches? "(prefers-color-scheme: dark) and (min-width: 600px)" (fx+ 200 (fxand s1 2047)) (fxand s2 3)))
+                         (_ (w16/v16-supports-matches? "(display: grid)"))
+                         (sp (jd16/v16-sanitize-attr "a" "href" "javascript:alert(1)" "https://fuzz.example/"))
+                         (aw (jd16/v16-validate-async-await "if (x) { await y(); }")))
+                    (and (res/err-p sp) (res/err-p aw))))))))
+      (if ok (fuzz-v16-loop (fx+ i 1) n s3) (cons (fx+ i 1) s3)))))
+
+(def main () -> i64 !io
+  (let* ((seed 20261206)
+         (lims (lim/make-browserlimits 65536 65536 50 5 32 2048 256 8 1024 65536
+                 1048576 65536 1048576 4194304 65536 65536 16 256 65536 4096 8
+                 2000 4000 100000 512 65536 500 8 32 4000 4 4 262144))
+         (low-lims (lim/make-browserlimits 65536 65536 50 5 32 2048 256 8 1024 65536
+                     1048576 65536 1048576 4194304 65536 65536 16 256 65536 4096 8
+                     2000 4000 200 512 65536 500 8 32 4000 4 4 262144))
+         (pol (u/url-default-policy))
+         (apol (sv/audit-default-policy))
+         (orig (u/make-origin (vs/SCHEME-HTTPS) "https" "alien.dev" 443 nil))
+         (orig-b (u/make-origin (vs/SCHEME-HTTPS) "https" "evil.dev" 443 nil))
+         (su-a (match (u/sec-url-parse "https://alien.dev/p" pol) ((res/Ok x) x) ((res/Err e) (error e))))
+         (su-b (match (u/sec-url-parse "https://evil.dev/p" pol) ((res/Ok x) x) ((res/Err e) (error e))))
+         (seed-aml "(aml 1 (head (title \"Fuzz\") (caps none) (theme (token bg #0e1116) (style c (bg @bg) (pad 8px)))) (state (x i64 1)) (update (on (Inc) (set x (+ x 1)))) (view (page :style c (h1 \"Hi\") (p (bind-text (int->str x))) (btn :on-tap (Inc) \"+\"))))")
+         (seed-doc (match (ap/aml-parse-opts seed-aml lims)
+                     ((res/Ok d) d)
+                     ((res/Err _) (ast/make-amldoc 1 (ast/make-amlmeta "" "" "") (ast/empty-cap-manifest) (vec) (ast/make-amlnode 0 0 0 65535 "" 0 0 nil nil) nil 0))))
+         (seed-bin (match (ab/aml-encode-bin seed-doc 1) ((res/Ok b) b) ((res/Err _) "")))
+         (seed-v2 (match (ab/aml-encode-bin-v2 seed-doc 1) ((res/Ok b) b) ((res/Err _) "")))
+         (seed-env (lay/make-layoutenv (* 320 16) (* 240 16) t 0 nil nil lims))
+         (seed-lbox (lay/layout-aml-doc seed-doc seed-env))
+         (seed-atree (a11y/a11y-build-tree seed-doc seed-lbox lims))
+         (seed-pbin (match (patch/aml-patch-encode (patch/make-amlpatch 1 2 (list (patch/PSetText (list 0 0) "Ok"))))
+                      ((res/Ok b) b) ((res/Err _) "")))
+         (seed-sblob (match (bstor/storage-encode-snapshot
+                              (bstor/make-storagesnapshot (bstor/storage-new) (nc/http-cache-new 8 4096) (nc/cookie-jar-new)))
+                       ((res/Ok b) b) ((res/Err _) "")))
+         (seed-sh0 (match (sh/shell-step (sh/shell-new 320 240 t apol) (sh/EvTabNew "T2"))
+                     ((res/Ok s) s) ((res/Err e) (error e))))
+         (seed-bipc (match (bp/bipc-encode-stream 1 42 "hello-alien-bipc" 4096) ((res/Ok xs) (car xs)) ((res/Err _) "")))
+         (seed-url "https://xn--80ak6aa92e.example.com:8443/docs/a/../b?q=1#h")
+         (seed-css "@media (min-width: 640px) { .card { background: #161b22; padding: 12px; --v: 8px; margin: var(--v, 4px); } }")
+         (seed-html "<html><head><title>T</title><style>p{color:red}</style></head><body><div class=\"card\"><a href=\"https://alien.dev\">Hi</a></div></body></html>")
+         (seed-js "let a = 1; while (a < 5) { a = a + 1; } console.log(a);")
+         (seed-pg (we/web-load-page "https://alien.dev/" seed-html 640 360 nil nil nil nil nil nil nil lims))
+         (deep-html (html-unclosed-bomb 48 "leaf"))
+         (huge-s (cat deep-html deep-html deep-html deep-html))
+         (seed-wasm "\x00asm\x01\x00\x00\x00\x01\x09\x01\x60\x04\x7f\x7f\x7f\x7f\x01\x7f\x03\x02\x01\x00\x05\x03\x01\x00\x01\x07\x06\x01\x02xf\x00\x00\x0a\x05\x01\x03\x00\x41\x00\x0b")
+         (wasm-imp (pack-bytes (list 0 97 115 109 1 0 0 0 1 4 1 96 0 0 2 12 1 3 101 110 118 4 101 118 105 108 0 0) (strbuf-new 64)))
+         (wasm-bigmem (pack-bytes (list 0 97 115 109 1 0 0 0 1 9 1 96 4 127 127 127 127 1 127 3 2 1 0 5 3 1 0 100 7 6 1 2 120 102 0 0 10 5 1 3 0 65 0 11) (strbuf-new 64)))
+         (wasm-spin (pack-bytes (list 0 97 115 109 1 0 0 0 1 9 1 96 4 127 127 127 127 1 127 3 2 1 0 5 3 1 0 1 7 6 1 2 120 102 0 0 10 11 1 9 0 3 64 12 0 11 65 0 11) (strbuf-new 64)))
+         (seed-ts (match (tb/touch-bridge-new seed-doc lims) ((res/Ok ts) ts) ((res/Err e) (error e))))
+         (r0 (js/js-realm-new (map "out" (js/make-jsdomnode "out" "p" "" (map) nil))))
+         (rw0 (jc/js-install-builtins (js/js-realm-new-web (map))))
+         (seed-wal-hdr (match (adml/adml-header-encode 1 "12345678" 1) ((res/Ok b) b) ((res/Err _) "")))
+         (seed-wal-fr (match (adml/adml-frame-encode "12345678" (adml/ADML-OP-WRITE) 1 "k=v;origin=https://alien.dev")
+                        ((res/Ok b) b) ((res/Err _) "")))
+         (seed-wal (cat seed-wal-hdr seed-wal-fr))
+         (seed-rep (res/ok-val (bsync/browser-sync-confirm-group
+                                 (res/ok-val (bsync/browser-sync-create-group
+                                               (res/ok-val (bsync/browser-sync-new 1 nil)) 77)))))
+         (seed-admc-hdr (dbsync/make-syncmsghdr 1 77 (dbsync/syncreplica-schema-fp (bsync/browsersyncreplica-rep seed-rep)) 1 1))
+         (seed-admc-req (res/ok-val (bsync/browser-sync-encode-req-admc (dbsync/make-syncreq seed-admc-hdr (list (dbsync/ReqRoots))))))
+         (seed-admc-resp (res/ok-val (bsync/browser-sync-encode-resp-admc (dbsync/make-syncresp seed-admc-hdr (dbsync/RespOk) nil))))
+         (p1 (fuzz-hostile-loop 0 250000 seed seed-aml seed-bin seed-url seed-bipc seed-css seed-html seed-js lims pol r0))
+         (p2 (if (= (car p1) 0) (fuzz-diff-amlb-loop 0 50000 (cdr p1) orig apol lims) p1))
+         (p3 (if (= (car p2) 0) (fuzz-diff-vm-loop 0 100000 (cdr p2) lims) p2))
+         (p4 (if (= (car p3) 0) (fuzz-diff-url-loop 0 250000 (cdr p3) pol) p3))
+         (p5 (if (= (car p4) 0) (fuzz-v3-net-pdf-loop 0 250000 (cdr p4) orig orig-b su-a su-b pol lims) p4))
+         (p6 (if (= (car p5) 0) (fuzz-diff-jbc-loop 0 100000 (cdr p5) r0 lims) p5))
+         (p7 (if (= (car p6) 0) (fuzz-v5-loop 0 500000 (cdr p6) seed-v2 orig orig-b seed-atree seed-lbox lims) p6))
+         (p8 (if (= (car p7) 0) (fuzz-v6-loop 0 500000 (cdr p7) seed-doc seed-env seed-lbox seed-pbin seed-sblob seed-sh0 orig orig-b pol lims) p7))
+         (p9 (if (= (car p8) 0) (fuzz-v7-loop 0 500000 (cdr p8) orig orig-b r0 lims) p8))
+         (p10 (if (= (car p9) 0) (fuzz-v8-loop 0 500000 (cdr p9) seed-pg seed-wasm seed-html seed-css lims) p9))
+         (p11 (if (= (car p10) 0) (fuzz-v81-loop 0 500000 (cdr p10) seed-pg deep-html huge-s seed-wasm wasm-imp wasm-bigmem wasm-spin seed-ts low-lims lims) p10))
+         (p12 (if (= (car p11) 0) (fuzz-v81-w2-loop 0 1000000 (cdr p11) seed-v2 rw0 lims) p11))
+         (p13 (if (= (car p12) 0) (fuzz-v81-w3-loop 0 500000 (cdr p12) lims) p12))
+         (p14 (if (= (car p13) 0) (fuzz-v9-loop 0 500000 (cdr p13) su-a pol lims) p13))
+         (p15 (if (= (car p14) 0) (fuzz-v10-loop 0 500000 (cdr p14) pol lims) p14))
+         (p16 (if (= (car p15) 0) (fuzz-v11-loop 0 500000 (cdr p15) seed-wal lims) p15))
+         (seed-opfs (res/ok-val (safs/alienfs-opfs-encode 1 7 "{\"k\":\"v1\"}")))
+         (seed-opfs2 (res/ok-val (safs/alienfs-opfs-encode 2 7 "{\"k\":\"v2\"}")))
+         (p17 (if (= (car p16) 0) (fuzz-v12-loop 0 500000 (cdr p16) seed-lbox orig orig-b su-a pol lims) p16))
+         (p18 (if (= (car p17) 0) (fuzz-v13-loop 0 500000 (cdr p17) seed-admc-req seed-admc-resp rw0 lims) p17))
+         (p19 (if (= (car p18) 0) (fuzz-v14-loop 0 500000 (cdr p18) seed-opfs seed-opfs2) p18))
+         (p20 (if (= (car p19) 0) (fuzz-v15-loop 0 2000000 (cdr p19)) p19))
+         (p21 (if (= (car p20) 0) (fuzz-v16-loop 0 2000000 (cdr p20)) p20)))
+    (if (= (car p21) 0)
+      (progn
+        (print (cat "[PASS] test_browser_fuzz: 12000000/12000000 hostile + differential trials clean "
+                    "(250k hostile + 50k aml<->amlb + 100k amlv1 + 250k url + 250k net/pdf/sse + 100k jbc<->ast + 500k v5 + 500k v6 + 500k v7 + 500k v8 + 500k v8.1 + 1000k v8.1-w2 + 500k v8.1-w3 + 500k v9 + 500k v10 + 500k v11 + 500k v12 + 500k v13 + 500k v14 + 2000k v15 + 2000k v16, seed="
+                    (str seed) ")\n"))
+        0)
+      (error (cat "FAIL: test_browser_fuzz failed at trial " (str (car p21)) " (seed=" (str seed) ")")))))

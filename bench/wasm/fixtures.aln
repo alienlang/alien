@@ -1,0 +1,108 @@
+;;; Deterministic Wasm32 benchmark fixtures shared by every Wasm engine.
+;;; The comments in each body group describe the handwritten binary instructions.
+
+;; Encodes a bounded nonnegative size or index as unsigned LEB128.
+(def- uleb ((n i64)) -> (list i64)
+  (if (< n 128) (list n) (cons (fxor (fxand n 127) 128) (uleb (fxshr n 7)))))
+
+;; Adds the binary length prefix used for sections, names and function bodies.
+(def- sized ((xs (list i64))) -> (list i64)
+  (append (uleb (len xs)) xs))
+
+;; Encodes a section without touching its payload.
+(def- section ((id i64) (xs (list i64))) -> (list i64)
+  (cons id (sized xs)))
+
+;; Serializes bytes in order without quadratic string concatenation.
+(def- as-bytes ((xs (list i64)) (acc (list str))) -> str
+  (if (null xs) (bytes-concat (reverse acc)) (as-bytes (cdr xs) (cons (bytes-byte (car xs)) acc))))
+
+;; Encodes an ASCII export name by walking its bytes backwards.
+(def- name-bytes ((s str) (i i64) (acc (list i64))) -> (list i64)
+  (if (< i 0) (sized acc) (name-bytes s (- i 1) (cons (byte s i) acc))))
+
+;; Encodes a named function export.
+(def- exported ((name str) (idx i64)) -> (list i64)
+  (append (name-bytes name (- (len name) 1) nil) (list 0 idx)))
+
+;; Integer mixing: x = rotl(x + n, 5) XOR n, decreasing n to zero.
+(def- int-body () -> (list i64)
+  (sized (list 1 1 127 ; one i32 local, x
+               65 17 33 1 ; x = 17
+               3 64 ; loop
+               32 1 32 0 106 65 5 119 32 0 115 33 1
+               32 0 65 1 107 34 0 13 0
+               11 32 1 11)))
+
+;; Transform i into 3*i XOR (i >> 2), bulk-copy, then sum the destination words.
+(def- mem-body () -> (list i64)
+  (sized (list 1 2 127 ; i32 locals i, sum; n words fit twice into the page
+               3 64
+               32 1 65 2 116 ; address = i << 2
+               32 1 65 3 108 32 1 65 2 118 115 54 2 0
+               32 1 65 1 106 34 1 32 0 73 13 0
+               11
+               65 128 128 2 65 0 32 0 65 2 116 252 10 0 0 ; memory.copy(32768, 0, n*4)
+               65 0 33 1
+               3 64
+               32 2 32 1 65 2 116 40 2 128 128 2 106 33 2 ; sum += load(i*4 + 32768)
+               32 1 65 1 106 34 1 32 0 73 13 0
+               11 32 2 11)))
+
+;; Fibonacci branches through both the direct-call and the typed indirect-call path.
+(def- fib-body () -> (list i64)
+  (sized (list 0
+               32 0 65 2 73 4 127 ; if n < 2 then n
+               32 0 5
+               32 0 65 1 107 16 2 ; fib(n-1)
+               32 0 65 2 107 65 0 17 0 0 ; table[0](n-2)
+               106 11 11)))
+
+;; IEEE f64 and f32 decay kernels. Returns a checksum of the raw result bits.
+(def- float-body () -> (list i64)
+  (sized (list 2 1 124 1 125 ; locals x:f64, y:f32, initially zero
+               3 64
+               32 1 32 0 183 160 68 0 0 0 0 0 0 224 63 162 33 1 ; x = (x + n) * 0.5
+               32 2 32 0 65 255 1 113 178 146 67 0 0 64 63 148 33 2 ; y = (y + (n & 255)) * 0.75
+               32 0 65 1 107 34 0 13 0
+               11 32 1 189 167 32 2 188 115 11)))
+
+;; Four independently callable kernels sharing one module, a one-page memory and an immutable table.
+(def- kernels () -> str
+  (as-bytes
+    (append (list 0 97 115 109 1 0 0 0)
+            (section 1 (list 1 96 1 127 1 127))
+            (section 3 (list 4 0 0 0 0))
+            (section 4 (list 1 112 0 1))
+            (section 5 (list 1 0 1))
+            (section 7 (append (list 4) (exported "mix" 0) (exported "memory" 1) (exported "fib" 2) (exported "float" 3)))
+            (section 9 (list 1 0 65 0 11 1 2))
+            (section 10 (append (list 4) (int-body) (mem-body) (fib-body) (float-body)))) nil))
+
+;; Single-export module with no memory, exercising cold validation, instantiation and a small call.
+(def- triple () -> str
+  (as-bytes
+    (append (list 0 97 115 109 1 0 0 0)
+            (section 1 (list 1 96 1 127 1 127))
+            (section 3 (list 1 0))
+            (section 7 (append (list 1) (exported "triple" 0)))
+            (section 10 (list 1 7 0 32 0 65 3 108 11))) nil))
+
+;; Tail recursion keeps one frame while summing n..1, with a one-argument public wrapper.
+(def- tail-sum () -> str
+  (as-bytes
+    (append (list 0 97 115 109 1 0 0 0)
+            (section 1 (list 2 96 1 127 1 127 96 2 127 127 1 127))
+            (section 3 (list 2 0 1))
+            (section 7 (append (list 1) (exported "tail" 0)))
+            (section 10 (append (list 2)
+                          (sized (list 0 32 0 65 0 18 1 11))
+                          (sized (list 0 32 0 69 4 64 32 1 15 11
+                                       32 0 65 1 107 32 1 32 0 106 18 1 11))))) nil))
+
+;; Writes the deterministic binaries used by the runner.
+(def emit ((dir str)) -> i64 !fs
+  (write-file (cat dir "/kernels.wasm") (kernels))
+  (write-file (cat dir "/triple.wasm") (triple))
+  (write-file (cat dir "/tail.wasm") (tail-sum))
+  0)

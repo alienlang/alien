@@ -1,0 +1,862 @@
+;;; lib/ml/cuda_recsys_sparse_emb.aln -- Pure-Alien Fused Multi-Table Jagged EmbeddingBag
+;;; & Deterministic Row-Sparse Adagrad PTX kernels (sm_80..sm_100, --caps none).
+;;;
+;;; Consolidates T heterogeneous embedding tables into one flat packed table buffer
+;;; [total_rows, D] with jagged CSR offsets [B*T + 1] and flat indices [nnz], eliminating
+;;; PyTorch's T per-table EmbeddingBag launches + concat copy in both serving and training:
+;;;   * rse-fwd-ptx: 128-bit vectorized sub-warp pooling (sum/mean, empty-bag -> exact 0,
+;;;     FP32 accumulation, live OOB index/offset trap 719) directly into [B, T, D].
+;;;   * rse-bwd-scatter-ptx: zero-preprocess drop-in multi-table d_weights scatter (FP32).
+;;;   * rse-bwd-adagrad-ptx: 100% zero-atomic, bit-exact A/B/A deterministic CSC row-sparse
+;;;     gradient reduction + fused Adagrad row update (compact [U, D] outputs, zero full-table copy).
+
+(module ml.cuda_recsys_sparse_emb
+  (export RseCfg make-rsecfg rsecfg-dt rsecfg-mode rsecfg-num-bags rsecfg-total-rows
+          rsecfg-total-nnz rsecfg-dim rsecfg-num-uniq rsecfg-lr-bits rsecfg-eps-bits
+          RseKSpec make-rsekspec rsekspec-name rsekspec-ptx rsekspec-threads
+          RsePlan make-rseplan rseplan-lines rseplan-out-regs rseplan-out-names rseplan-regs
+          RseHandle make-rsehandle rsehandle-pid rsehandle-plan rsehandle-kids
+          rse-dt-ok-p rse-mode-ok-p rse-dim-ok-p rse-arch-ok-p rse-cfg-ok-p
+          rse-fwd-name rse-fwd-grid rse-fwd-ptx-for rse-fwd-ptx
+          rse-bwd-scatter-name rse-bwd-scatter-grid rse-bwd-scatter-ptx-for rse-bwd-scatter-ptx
+          rse-bwd-adagrad-name rse-bwd-adagrad-grid rse-bwd-adagrad-ptx-for rse-bwd-adagrad-ptx
+          rse-fwd-input-keys rse-bwd-scatter-input-keys rse-bwd-adagrad-input-keys
+          rse-fwd-kernels-for rse-bwd-scatter-kernels-for rse-bwd-adagrad-kernels-for
+          rse-all-kernels-for
+          rse-fwd-plan-build rse-bwd-scatter-plan-build rse-bwd-adagrad-plan-build
+          rse-fwd-plan-compile! rse-bwd-scatter-plan-compile! rse-bwd-adagrad-plan-compile!
+          rse-plan-free!
+          rse-f32-bits-lr-default rse-f32-bits-eps-default)
+
+  (import ml.cuda_moe_route_fused :as mr)
+
+  ;; Configuration for multi-table jagged EmbeddingBag & row-sparse Adagrad plans.
+  (struct RseCfg
+    (dt sym) (mode sym) (num-bags i64) (total-rows i64) (total-nnz i64) (dim i64)
+    (num-uniq i64) (lr-bits i64) (eps-bits i64))
+
+  ;; One PTX kernel module to load: entry symbol, PTX text, and block thread count.
+  (struct RseKSpec (name str) (ptx str) (threads i64))
+
+  ;; Pure PLAN_CREATE plan: lines, output registers, names, and named reg map.
+  (struct RsePlan
+    (lines (list str)) (out-regs (list i64)) (out-names (list str)) (regs (map str i64)))
+
+  ;; Live compiled plan handle returned by rse-*-plan-compile!.
+  (struct RseHandle (pid i64) (plan RsePlan) (kids (map str i64)))
+
+  ;; IEEE-754 binary32 bit pattern for default Adagrad lr = 0.01 (0x3c23d70a).
+  (def rse-f32-bits-lr-default () -> i64 1008981770)
+
+  ;; IEEE-754 binary32 bit pattern for default Adagrad eps = 1e-8 (0x322bcc77).
+  (def rse-f32-bits-eps-default () -> i64 841731191)
+
+  ;; ---------------------------------------------------------------------------
+  ;; Validation & Naming
+  ;; ---------------------------------------------------------------------------
+
+  (def- ceil-div ((a i64) (b i64)) -> i64 (fx/ (fx+ a (fx- b 1)) b))
+
+  ;; True when `dt` is a supported embedding element dtype ('f32, 'bf16, or 'f16).
+  (def rse-dt-ok-p ((dt sym)) -> bool (or (eq dt 'f32) (eq dt 'bf16) (eq dt 'f16)))
+
+  ;; True when `mode` is a supported pooling reducer ('sum or 'mean).
+  (def rse-mode-ok-p ((mode sym)) -> bool (or (eq mode 'sum) (eq mode 'mean)))
+
+  ;; True when embedding dim `d` is supported for 128-bit sub-warp vectorization (32, 64, 128).
+  (def rse-dim-ok-p ((d i64)) -> bool (or (fx= d 32) (fx= d 64) (fx= d 128)))
+
+  ;; True when `arch` is a supported PTX target ISA.
+  (def rse-arch-ok-p ((arch str)) -> bool
+    (or (equal arch "sm_80") (equal arch "sm_86") (equal arch "sm_89")
+        (equal arch "sm_90") (equal arch "sm_100") (equal arch "sm_120")))
+
+  ;; Maximum valid bag/row count for supported embedding dim `d` (0 when unsupported), avoiding division.
+  (def- max-for-dim ((d i64)) -> i64
+    (cond ((fx= d 32) 67108863) ((fx= d 64) 33554431) ((fx= d 128) 16777215) (t 0)))
+
+  ;; Validates RseCfg dimensions, overflow-safe bounds, dtypes, and finite Adagrad lr/eps bits.
+  (def rse-cfg-ok-p ((c RseCfg)) -> bool
+    (let ((lim (max-for-dim (rsecfg-dim c))))
+      (and (fx> lim 0)
+           (rse-dt-ok-p (rsecfg-dt c))
+           (rse-mode-ok-p (rsecfg-mode c))
+           (let ((nb (rsecfg-num-bags c)) (nr (rsecfg-total-rows c)))
+             (and (fx> nb 0)
+                  (fx<= nb lim)
+                  (fx> nr 0)
+                  (fx<= nr lim)
+                  (let ((nnz (rsecfg-total-nnz c)) (nu (rsecfg-num-uniq c)))
+                    (and (fx>= nnz 0)
+                         (fx<= nnz 2147483647)
+                         (fx>= nu 0)
+                         (fx<= nu nr)
+                         (let ((lrb (rsecfg-lr-bits c)) (epsb (rsecfg-eps-bits c)))
+                           (and (fx>= lrb 0) (fx< lrb 2139095040) (fx> epsb 0) (fx< epsb 2139095040))))))))))
+
+  (def- check-cfg! ((who str) (c RseCfg)) -> RseCfg
+    (if (rse-cfg-ok-p c) c (error (cat who ": invalid RseCfg"))))
+
+  (def- check-kargs! ((who str) (arch str) (dt sym) (mode sym) (d i64)) -> bool
+    (cond
+      ((not (rse-arch-ok-p arch)) (error (cat who ": bad arch " arch)))
+      ((not (rse-dt-ok-p dt)) (error (cat who ": bad dt " (str dt))))
+      ((not (rse-mode-ok-p mode)) (error (cat who ": bad mode " (str mode))))
+      ((not (rse-dim-ok-p d)) (error (cat who ": bad dim " (str d))))
+      (t t)))
+
+  ;; Number of threads assigned per bag/row (128-bit v4 loads: 4 f32/thr or 8 bf16/f16/thr).
+  (def- lanes-per-bag ((dt sym) (d i64)) -> i64
+    (if (eq dt 'f32) (fx/ d 4) (fx/ d 8)))
+
+  ;; Number of bags/rows processed concurrently per 256-thread CTA.
+  (def- bags-per-cta ((dt sym) (d i64)) -> i64
+    (fx/ 256 (lanes-per-bag dt d)))
+
+  (def- dt-tag ((dt sym)) -> str (str dt))
+  (def- mode-tag ((mode sym)) -> str (str mode))
+
+  ;; Canonical PTX entry symbol for forward multi-table EmbeddingBag.
+  (def rse-fwd-name ((dt sym) (mode sym) (d i64)) -> str
+    (cat "rse_fwd_" (dt-tag dt) "_" (mode-tag mode) "_d" (str d)))
+
+  ;; Launch grid `(ceil(num_bags / bags_per_cta), 1, 1)` for forward EmbeddingBag.
+  (def rse-fwd-grid ((dt sym) (d i64) (num-bags i64)) -> (list i64)
+    (list (ceil-div num-bags (bags-per-cta dt d)) 1 1))
+
+  ;; Canonical PTX entry symbol for zero-preprocess scatter backward into d_weights.
+  (def rse-bwd-scatter-name ((dt sym) (mode sym) (d i64)) -> str
+    (cat "rse_bwd_scatter_" (dt-tag dt) "_" (mode-tag mode) "_d" (str d)))
+
+  ;; Launch grid `(ceil(num_bags / bags_per_cta), 1, 1)` for scatter backward.
+  (def rse-bwd-scatter-grid ((dt sym) (d i64) (num-bags i64)) -> (list i64)
+    (list (ceil-div num-bags (bags-per-cta dt d)) 1 1))
+
+  ;; Canonical PTX entry symbol for zero-atomic deterministic CSC row-sparse Adagrad backward.
+  (def rse-bwd-adagrad-name ((dt sym) (d i64)) -> str
+    (cat "rse_bwd_adagrad_" (dt-tag dt) "_d" (str d)))
+
+  ;; Launch grid `(ceil(num_uniq / bags_per_cta), 1, 1)` for deterministic row-sparse Adagrad.
+  (def rse-bwd-adagrad-grid ((dt sym) (d i64) (num-uniq i64)) -> (list i64)
+    (list (if (fx> num-uniq 0) (ceil-div num-uniq (bags-per-cta dt d)) 1) 1 1))
+
+  ;; ---------------------------------------------------------------------------
+  ;; PTX Codegen Helpers (Zero-Spill, Zero-Dynamic-Effects, 128-bit Vectorized)
+  ;; ---------------------------------------------------------------------------
+
+  ;; Emits PTX header and entry signature for the requested target ISA.
+  (def- ptx-hdr ((arch str) (nm str) (params (list str))) -> (list str)
+    (let ((ver (cond
+                 ((equal arch "sm_120") ".version 8.7")
+                 ((equal arch "sm_100") ".version 8.6")
+                 (t ".version 7.8"))))
+      (append (list ver (cat ".target " arch) ".address_size 64" ""
+                    (cat ".visible .entry " nm "("))
+              params
+              (list ")" "{"))))
+
+  ;; Guards 1-D 256-thread CTA launch shape so bad blockDim/gridDim traps fail-closed.
+  (def- ptx-launch-guard () -> (list str)
+    (list "  mov.u32 %tidx, %ntid.x; setp.ne.u32 %p_bad, %tidx, 256; @%p_bad trap;"
+          "  mov.u32 %tidx, %ntid.y; setp.ne.u32 %p_bad, %tidx, 1; @%p_bad trap;"
+          "  mov.u32 %tidx, %ntid.z; setp.ne.u32 %p_bad, %tidx, 1; @%p_bad trap;"
+          "  mov.u32 %tidx, %nctaid.y; setp.ne.u32 %p_bad, %tidx, 1; @%p_bad trap;"
+          "  mov.u32 %tidx, %nctaid.z; setp.ne.u32 %p_bad, %tidx, 1; @%p_bad trap;"))
+
+  ;; Bit shift log2(wl) for power-of-two sub-warp lane counts (4, 8, 16, 32).
+  (def- wl-shift ((wl i64)) -> i64
+    (cond ((fx= wl 4) 2) ((fx= wl 8) 3) ((fx= wl 16) 4) (t 5)))
+
+  ;; Bit shift log2(bpc) for power-of-two bags-per-CTA counts (8, 16, 32, 64).
+  (def- bpc-shift ((bpc i64)) -> i64
+    (cond ((fx= bpc 8) 3) ((fx= bpc 16) 4) ((fx= bpc 32) 5) (t 6)))
+
+  ;; Computes overflow-free 32-bit bag/row index via exact power-of-two CTA ceiling, exiting when >= lim.
+  (def- ptx-idx-guard ((wl i64) (bpc i64) (lreg str) (oreg str) (lim str)) -> (list str)
+    (list "  mov.u32 %tidx, %tid.x;" "  mov.u32 %cta, %ctaid.x;"
+          (cat "  setp.eq.u32 %p_oob, " lim ", 0; @%p_oob bra L_EXIT;")
+          (cat "  sub.u32 %k, " lim ", 1; shr.u32 %k, %k, " (str (bpc-shift bpc)) ";")
+          "  setp.gt.u32 %p_oob, %cta, %k; @%p_oob bra L_EXIT;"
+          (cat "  shr.u32 " lreg ", %tidx, " (str (wl-shift wl)) ";")
+          (cat "  and.b32 %lane, %tidx, " (str (fx- wl 1)) ";")
+          (cat "  mad.lo.u32 " oreg ", %cta, " (str bpc) ", " lreg ";")
+          (cat "  setp.ge.u32 %p_oob, " oreg ", " lim ";")
+          "  @%p_oob bra L_EXIT;"))
+
+  ;; Unpacks 4 packed halfx2 regs (%b0..%b3) into 8 f32 regs (%v0..%v7).
+  (def- unpack-8 ((dt sym)) -> (list str)
+    (if (eq dt 'bf16)
+      (list "  shl.b32 %v0, %b0, 16;" "  and.b32 %v1, %b0, 0xffff0000;"
+            "  shl.b32 %v2, %b1, 16;" "  and.b32 %v3, %b1, 0xffff0000;"
+            "  shl.b32 %v4, %b2, 16;" "  and.b32 %v5, %b2, 0xffff0000;"
+            "  shl.b32 %v6, %b3, 16;" "  and.b32 %v7, %b3, 0xffff0000;")
+      (list "  mov.b32 {%h0, %h1}, %b0;" "  cvt.f32.f16 %v0, %h0;" "  cvt.f32.f16 %v1, %h1;"
+            "  mov.b32 {%h0, %h1}, %b1;" "  cvt.f32.f16 %v2, %h0;" "  cvt.f32.f16 %v3, %h1;"
+            "  mov.b32 {%h0, %h1}, %b2;" "  cvt.f32.f16 %v4, %h0;" "  cvt.f32.f16 %v5, %h1;"
+            "  mov.b32 {%h0, %h1}, %b3;" "  cvt.f32.f16 %v6, %h0;" "  cvt.f32.f16 %v7, %h1;")))
+
+  ;; Packs 8 f32 regs (`<p>0..<p>7`) into 4 packed halfx2 regs (%b0..%b3).
+  (def- pack-8-pfx ((dt sym) (p str)) -> (list str)
+    (if (eq dt 'bf16)
+      (list (cat "  cvt.rn.bf16x2.f32 %b0, " p "1, " p "0;")
+            (cat "  cvt.rn.bf16x2.f32 %b1, " p "3, " p "2;")
+            (cat "  cvt.rn.bf16x2.f32 %b2, " p "5, " p "4;")
+            (cat "  cvt.rn.bf16x2.f32 %b3, " p "7, " p "6;"))
+      (list (cat "  cvt.rn.f16.f32 %h0, " p "0;") (cat "  cvt.rn.f16.f32 %h1, " p "1;") "  mov.b32 %b0, {%h0, %h1};"
+            (cat "  cvt.rn.f16.f32 %h0, " p "2;") (cat "  cvt.rn.f16.f32 %h1, " p "3;") "  mov.b32 %b1, {%h0, %h1};"
+            (cat "  cvt.rn.f16.f32 %h0, " p "4;") (cat "  cvt.rn.f16.f32 %h1, " p "5;") "  mov.b32 %b2, {%h0, %h1};"
+            (cat "  cvt.rn.f16.f32 %h0, " p "6;") (cat "  cvt.rn.f16.f32 %h1, " p "7;") "  mov.b32 %b3, {%h0, %h1};")))
+
+  ;; Packs 8 f32 regs (%a0..%a7) into 4 packed halfx2 regs (%b0..%b3).
+  (def- pack-8 ((dt sym)) -> (list str) (pack-8-pfx dt "%a"))
+
+  ;; Row stride in bytes for embedding width `d` and dtype `dt`.
+  (def- row-bytes ((dt sym) (d i64)) -> i64 (fx* d (if (eq dt 'f32) 4 2)))
+
+  ;; ---------------------------------------------------------------------------
+  ;; Kernel 1: Fused Multi-Table Jagged EmbeddingBag Forward (128-bit v4)
+  ;; ---------------------------------------------------------------------------
+
+  ;; Emits one 128-bit v4 row load and FP32 accumulation body for forward EmbeddingBag.
+  (def- fwd-accum-body ((dt sym)) -> (list str)
+    (if (eq dt 'f32)
+      (list "  ld.global.nc.v4.f32 {%v0, %v1, %v2, %v3}, [%p_row];"
+            "  add.f32 %a0, %a0, %v0;" "  add.f32 %a1, %a1, %v1;"
+            "  add.f32 %a2, %a2, %v2;" "  add.f32 %a3, %a3, %v3;")
+      (append (list "  ld.global.nc.v4.b32 {%b0, %b1, %b2, %b3}, [%p_row];")
+              (unpack-8 dt)
+              (list "  add.f32 %a0, %a0, %v0;" "  add.f32 %a1, %a1, %v1;"
+                    "  add.f32 %a2, %a2, %v2;" "  add.f32 %a3, %a3, %v3;"
+                    "  add.f32 %a4, %a4, %v4;" "  add.f32 %a5, %a5, %v5;"
+                    "  add.f32 %a6, %a6, %v6;" "  add.f32 %a7, %a7, %v7;"))))
+
+  ;; Emits optional mean scaling (empty bags stay exact 0.0) and 128-bit v4 output store.
+  (def- fwd-scale-store ((dt sym) (is-mean bool)) -> (list str)
+    (let* ((sc-lines
+             (if (not is-mean) nil
+               (append (list "  setp.eq.u32 %p_empty, %blen, 0;"
+                             "  @%p_empty bra L_STORE;"
+                             "  cvt.rn.f32.u32 %flen, %blen;"
+                             "  rcp.rn.f32 %inv, %flen;"
+                             "  mul.f32 %a0, %a0, %inv;" "  mul.f32 %a1, %a1, %inv;"
+                             "  mul.f32 %a2, %a2, %inv;" "  mul.f32 %a3, %a3, %inv;")
+                       (if (eq dt 'f32) nil
+                         (list "  mul.f32 %a4, %a4, %inv;" "  mul.f32 %a5, %a5, %inv;"
+                               "  mul.f32 %a6, %a6, %inv;" "  mul.f32 %a7, %a7, %inv;")))))
+           (st-lines
+             (if (eq dt 'f32)
+               (list "L_STORE:" "  st.global.v4.f32 [%p_out], {%a0, %a1, %a2, %a3};")
+               (append (list "L_STORE:") (pack-8 dt)
+                       (list "  st.global.v4.b32 [%p_out], {%b0, %b1, %b2, %b3};")))))
+      (append sc-lines st-lines)))
+
+  ;; Emits forward prologue guards (launch shape, 64-bit lens, 16B/4B alignment, overflow-free bag).
+  (def- fwd-prologue ((dt sym) (d i64) (wl i64) (bpc i64) (rb i64)) -> (list str)
+    (append
+      (ptx-launch-guard)
+      (list "  ld.param.u64 %w, [p_w];" "  ld.param.u64 %pidx, [p_idx];"
+            "  ld.param.u64 %poff, [p_off];" "  ld.param.u64 %out, [p_out];"
+            "  ld.param.u32 %nbags, [p_nbags];" "  ld.param.u32 %nrows, [p_nrows];"
+            "  ld.param.u32 %nnz, [p_nnz];"
+            "  or.b64 %tmp64, %pidx, %poff; and.b64 %tmp64, %tmp64, 3;"
+            "  setp.ne.u64 %p_bad, %tmp64, 0; @%p_bad trap;"
+            "  or.b64 %tmp64, %w, %out; and.b64 %tmp64, %tmp64, 15;"
+            "  setp.ne.u64 %p_bad, %tmp64, 0; @%p_bad trap;"
+            "  ld.param.u64 %p_cur, [p_w_len];"
+            (cat "  mul.wide.u32 %tmp64, %nrows, " (str d) ";")
+            "  setp.lt.u64 %p_bad, %p_cur, %tmp64; @%p_bad trap;"
+            "  ld.param.u64 %p_cur, [p_idx_len];"
+            "  cvt.u64.u32 %tmp64, %nnz;"
+            "  setp.lt.u64 %p_bad, %p_cur, %tmp64; @%p_bad trap;"
+            "  ld.param.u64 %p_cur, [p_off_len];"
+            "  cvt.u64.u32 %tmp64, %nbags; add.u64 %tmp64, %tmp64, 1;"
+            "  setp.lt.u64 %p_bad, %p_cur, %tmp64; @%p_bad trap;"
+            "  ld.param.u64 %p_cur, [p_out_len];"
+            (cat "  mul.wide.u32 %tmp64, %nbags, " (str d) ";")
+            "  setp.lt.u64 %p_bad, %p_cur, %tmp64; @%p_bad trap;")
+      (ptx-idx-guard wl bpc "%lbag" "%bag" "%nbags")
+      (list "  mul.wide.u32 %tmp64, %bag, 4;"
+            "  add.u64 %p_cur, %poff, %tmp64;"
+            "  ld.global.nc.u32 %st, [%p_cur];"
+            "  ld.global.nc.u32 %en, [%p_cur+4];"
+            "  setp.gt.u32 %p_bad, %st, %en; @%p_bad trap;"
+            "  setp.gt.u32 %p_bad, %en, %nnz; @%p_bad trap;"
+            "  sub.u32 %blen, %en, %st;"
+            "  mov.f32 %a0, 0.0;" "  mov.f32 %a1, 0.0;"
+            "  mov.f32 %a2, 0.0;" "  mov.f32 %a3, 0.0;")
+      (if (eq dt 'f32) nil
+        (list "  mov.f32 %a4, 0.0;" "  mov.f32 %a5, 0.0;"
+              "  mov.f32 %a6, 0.0;" "  mov.f32 %a7, 0.0;"))
+      (list "  shl.b32 %lo_off, %lane, 4;"
+            "  mov.u32 %k, %st;"
+            "L_LOOP:"
+            "  setp.ge.u32 %p_done, %k, %en;"
+            "  @%p_done bra L_DONE;"
+            "  mul.wide.u32 %tmp64, %k, 4;"
+            "  add.u64 %p_cur, %pidx, %tmp64;"
+            "  ld.global.nc.u32 %idx, [%p_cur];"
+            "  setp.ge.u32 %p_bad, %idx, %nrows; @%p_bad trap;"
+            (cat "  mul.wide.u32 %tmp64, %idx, " (str rb) ";")
+            "  cvt.u64.u32 %p_row, %lo_off;"
+            "  add.u64 %p_row, %p_row, %tmp64;"
+            "  add.u64 %p_row, %p_row, %w;")))
+
+  ;; Emits forward multi-table EmbeddingBag PTX for `arch`, `dt`, `mode`, `d`.
+  (def rse-fwd-ptx-for ((arch str) (dt sym) (mode sym) (d i64)) -> str
+    (let* ((_ok (check-kargs! "rse-fwd-ptx-for" arch dt mode d))
+           (wl (lanes-per-bag dt d)) (bpc (bags-per-cta dt d)) (rb (row-bytes dt d))
+           (is-f32 (eq dt 'f32)) (is-mean (eq mode 'mean))
+           (hdr (ptx-hdr arch (rse-fwd-name dt mode d)
+                  (list "  .param .u64 p_w," "  .param .u64 p_w_len,"
+                        "  .param .u64 p_idx," "  .param .u64 p_idx_len,"
+                        "  .param .u64 p_off," "  .param .u64 p_off_len,"
+                        "  .param .u64 p_out," "  .param .u64 p_out_len,"
+                        "  .param .u32 p_nbags," "  .param .u32 p_nrows," "  .param .u32 p_nnz")))
+           (regs (append
+                   (list "  .reg .pred %p_oob, %p_bad, %p_done, %p_empty;"
+                         "  .reg .u32 %tidx, %cta, %lane, %lbag, %bag, %nbags, %nrows, %nnz;"
+                         "  .reg .u32 %k, %st, %en, %blen, %idx, %lo_off;"
+                         "  .reg .u64 %w, %pidx, %poff, %out, %p_row, %p_out, %p_cur, %tmp64;"
+                         "  .reg .f32 %a0, %a1, %a2, %a3, %v0, %v1, %v2, %v3, %flen, %inv;")
+                   (if is-f32 nil
+                     (list "  .reg .f32 %a4, %a5, %a6, %a7, %v4, %v5, %v6, %v7;"
+                           "  .reg .b32 %b0, %b1, %b2, %b3;"
+                           "  .reg .b16 %h0, %h1;"))))
+           (loop-end (list "  add.u32 %k, %k, 1;" "  bra L_LOOP;" "L_DONE:"
+                           (cat "  mul.wide.u32 %tmp64, %bag, " (str rb) ";")
+                           "  cvt.u64.u32 %p_out, %lo_off;"
+                           "  add.u64 %p_out, %p_out, %tmp64;"
+                           "  add.u64 %p_out, %p_out, %out;"))
+           (tail (list "L_EXIT:" "  ret;" "}")))
+      (string-join
+        (append hdr regs (fwd-prologue dt d wl bpc rb) (fwd-accum-body dt) loop-end (fwd-scale-store dt is-mean) tail)
+        "\n")))
+
+  ;; Forward PTX targeting sm_80 (forward-compatible across sm_80..sm_120).
+  (def rse-fwd-ptx ((dt sym) (mode sym) (d i64)) -> str
+    (rse-fwd-ptx-for "sm_80" dt mode d))
+
+  ;; ---------------------------------------------------------------------------
+  ;; Kernel 2: Drop-In Multi-Table Scatter Backward into d_weights (FP32 accum)
+  ;; ---------------------------------------------------------------------------
+
+  ;; Loads d_out via 128-bit v4, unpacks bf16/f16, and applies mean scaling.
+  (def- bwd-scatter-load-scale ((dt sym) (is-mean bool)) -> (list str)
+    (let* ((ld (if (eq dt 'f32)
+                 (list "  ld.global.nc.v4.f32 {%v0, %v1, %v2, %v3}, [%p_dout];")
+                 (append (list "  ld.global.nc.v4.b32 {%b0, %b1, %b2, %b3}, [%p_dout];") (unpack-8 dt))))
+           (sc (if (not is-mean) nil
+                 (append (list "  cvt.rn.f32.u32 %flen, %blen;"
+                               "  rcp.rn.f32 %inv, %flen;"
+                               "  mul.f32 %v0, %v0, %inv;" "  mul.f32 %v1, %v1, %inv;"
+                               "  mul.f32 %v2, %v2, %inv;" "  mul.f32 %v3, %v3, %inv;")
+                         (if (eq dt 'f32) nil
+                           (list "  mul.f32 %v4, %v4, %inv;" "  mul.f32 %v5, %v5, %inv;"
+                                 "  mul.f32 %v6, %v6, %inv;" "  mul.f32 %v7, %v7, %inv;"))))))
+      (append ld sc)))
+
+  ;; Emits FP32 global atomic reductions into d_weights for 4 (f32) or 8 (bf16/f16) lanes.
+  (def- bwd-scatter-adds ((dt sym)) -> (list str)
+    (if (eq dt 'f32)
+      (list "  red.global.add.f32 [%p_dw], %v0;"
+            "  red.global.add.f32 [%p_dw+4], %v1;"
+            "  red.global.add.f32 [%p_dw+8], %v2;"
+            "  red.global.add.f32 [%p_dw+12], %v3;")
+      (list "  red.global.add.f32 [%p_dw], %v0;"
+            "  red.global.add.f32 [%p_dw+4], %v1;"
+            "  red.global.add.f32 [%p_dw+8], %v2;"
+            "  red.global.add.f32 [%p_dw+12], %v3;"
+            "  red.global.add.f32 [%p_dw+16], %v4;"
+            "  red.global.add.f32 [%p_dw+20], %v5;"
+            "  red.global.add.f32 [%p_dw+24], %v6;"
+            "  red.global.add.f32 [%p_dw+28], %v7;")))
+
+  ;; Emits scatter-backward prologue guards (launch shape, 64-bit lens, 16B/4B alignment, overflow-free bag).
+  (def- bwd-scatter-prologue ((d i64) (wl i64) (bpc i64) (rb-in i64) (dw-lane-bytes i64)) -> (list str)
+    (append
+      (ptx-launch-guard)
+      (list "  ld.param.u64 %dout, [p_dout];" "  ld.param.u64 %pidx, [p_idx];"
+            "  ld.param.u64 %poff, [p_off];" "  ld.param.u64 %dw, [p_dw];"
+            "  ld.param.u32 %nbags, [p_nbags];" "  ld.param.u32 %nrows, [p_nrows];"
+            "  ld.param.u32 %nnz, [p_nnz];"
+            "  or.b64 %tmp64, %pidx, %poff; or.b64 %tmp64, %tmp64, %dw;"
+            "  and.b64 %tmp64, %tmp64, 3; setp.ne.u64 %p_bad, %tmp64, 0; @%p_bad trap;"
+            "  and.b64 %tmp64, %dout, 15; setp.ne.u64 %p_bad, %tmp64, 0; @%p_bad trap;"
+            "  ld.param.u64 %p_cur, [p_dout_len];"
+            (cat "  mul.wide.u32 %tmp64, %nbags, " (str d) ";")
+            "  setp.lt.u64 %p_bad, %p_cur, %tmp64; @%p_bad trap;"
+            "  ld.param.u64 %p_cur, [p_dw_len];"
+            (cat "  mul.wide.u32 %tmp64, %nrows, " (str d) ";")
+            "  setp.lt.u64 %p_bad, %p_cur, %tmp64; @%p_bad trap;"
+            "  ld.param.u64 %p_cur, [p_idx_len];"
+            "  cvt.u64.u32 %tmp64, %nnz;"
+            "  setp.lt.u64 %p_bad, %p_cur, %tmp64; @%p_bad trap;"
+            "  ld.param.u64 %p_cur, [p_off_len];"
+            "  cvt.u64.u32 %tmp64, %nbags; add.u64 %tmp64, %tmp64, 1;"
+            "  setp.lt.u64 %p_bad, %p_cur, %tmp64; @%p_bad trap;")
+      (ptx-idx-guard wl bpc "%lbag" "%bag" "%nbags")
+      (list "  mul.wide.u32 %tmp64, %bag, 4;"
+            "  add.u64 %p_cur, %poff, %tmp64;"
+            "  ld.global.nc.u32 %st, [%p_cur];"
+            "  ld.global.nc.u32 %en, [%p_cur+4];"
+            "  setp.gt.u32 %p_bad, %st, %en; @%p_bad trap;"
+            "  setp.gt.u32 %p_bad, %en, %nnz; @%p_bad trap;"
+            "  sub.u32 %blen, %en, %st;"
+            "  setp.eq.u32 %p_empty, %blen, 0;"
+            "  @%p_empty bra L_EXIT;"
+            "  shl.b32 %in_off, %lane, 4;"
+            (cat "  mul.lo.u32 %dw_off, %lane, " (str dw-lane-bytes) ";")
+            (cat "  mul.wide.u32 %tmp64, %bag, " (str rb-in) ";")
+            "  cvt.u64.u32 %p_dout, %in_off;"
+            "  add.u64 %p_dout, %p_dout, %tmp64;"
+            "  add.u64 %p_dout, %p_dout, %dout;")))
+
+  ;; Emits drop-in scatter backward PTX (`d_out, indices, offsets -> d_weights [total_rows, D] f32`).
+  (def rse-bwd-scatter-ptx-for ((arch str) (dt sym) (mode sym) (d i64)) -> str
+    (let* ((_ok (check-kargs! "rse-bwd-scatter-ptx-for" arch dt mode d))
+           (wl (lanes-per-bag dt d)) (bpc (bags-per-cta dt d))
+           (rb-in (row-bytes dt d)) (rb-dw (fx* d 4))
+           (dw-lane-bytes (if (eq dt 'f32) 16 32))
+           (is-f32 (eq dt 'f32)) (is-mean (eq mode 'mean))
+           (hdr (ptx-hdr arch (rse-bwd-scatter-name dt mode d)
+                  (list "  .param .u64 p_dout," "  .param .u64 p_dout_len,"
+                        "  .param .u64 p_idx," "  .param .u64 p_idx_len,"
+                        "  .param .u64 p_off," "  .param .u64 p_off_len,"
+                        "  .param .u64 p_dw," "  .param .u64 p_dw_len,"
+                        "  .param .u32 p_nbags," "  .param .u32 p_nrows," "  .param .u32 p_nnz")))
+           (regs (append
+                   (list "  .reg .pred %p_oob, %p_bad, %p_done, %p_empty;"
+                         "  .reg .u32 %tidx, %cta, %lane, %lbag, %bag, %nbags, %nrows, %nnz;"
+                         "  .reg .u32 %k, %st, %en, %blen, %idx, %in_off, %dw_off;"
+                         "  .reg .u64 %dout, %pidx, %poff, %dw, %p_dout, %p_dw, %p_cur, %tmp64;"
+                         "  .reg .f32 %v0, %v1, %v2, %v3, %flen, %inv;")
+                   (if is-f32 nil
+                     (list "  .reg .f32 %v4, %v5, %v6, %v7;"
+                           "  .reg .b32 %b0, %b1, %b2, %b3;"
+                           "  .reg .b16 %h0, %h1;"))))
+           (loop-hdr (list "  mov.u32 %k, %st;"
+                           "L_LOOP:"
+                           "  setp.ge.u32 %p_done, %k, %en;"
+                           "  @%p_done bra L_EXIT;"
+                           "  mul.wide.u32 %tmp64, %k, 4;"
+                           "  add.u64 %p_cur, %pidx, %tmp64;"
+                           "  ld.global.nc.u32 %idx, [%p_cur];"
+                           "  setp.ge.u32 %p_bad, %idx, %nrows; @%p_bad trap;"
+                           (cat "  mul.wide.u32 %tmp64, %idx, " (str rb-dw) ";")
+                           "  cvt.u64.u32 %p_dw, %dw_off;"
+                           "  add.u64 %p_dw, %p_dw, %tmp64;"
+                           "  add.u64 %p_dw, %p_dw, %dw;"))
+           (tail (list "  add.u32 %k, %k, 1;" "  bra L_LOOP;" "L_EXIT:" "  ret;" "}")))
+      (string-join
+        (append hdr regs (bwd-scatter-prologue d wl bpc rb-in dw-lane-bytes)
+                (bwd-scatter-load-scale dt is-mean) loop-hdr (bwd-scatter-adds dt) tail)
+        "\n")))
+
+  ;; Scatter backward PTX targeting sm_80.
+  (def rse-bwd-scatter-ptx ((dt sym) (mode sym) (d i64)) -> str
+    (rse-bwd-scatter-ptx-for "sm_80" dt mode d))
+
+  ;; ---------------------------------------------------------------------------
+  ;; Kernel 3: Zero-Atomic Deterministic CSC Row-Sparse Gradient + Fused Adagrad
+  ;; ---------------------------------------------------------------------------
+
+  ;; Emits one FP32 Adagrad update lane (m += g^2; out_w = w - lr * g / (sqrt(m) + eps)).
+  (def- ada-upd-reg ((g str) (m str) (w str) (out-w str)) -> (list str)
+    (list (cat "  fma.rn.f32 " m ", " g ", " g ", " m ";")
+          (cat "  sqrt.rn.f32 %tmpf, " m ";")
+          (cat "  add.f32 %tmpf, %tmpf, %eps;")
+          (cat "  div.rn.f32 %tmpf, " g ", %tmpf;")
+          (cat "  neg.f32 %tmpf, %tmpf;")
+          (cat "  fma.rn.f32 " out-w ", %lr, %tmpf, " w ";")))
+
+  ;; Emits 128-bit v4 weighted gradient accumulation into %g0..%g3 (f32) or %g0..%g7 (bf16/f16).
+  (def- ada-reduce-body ((dt sym)) -> (list str)
+    (if (eq dt 'f32)
+      (list "  ld.global.nc.v4.f32 {%v0, %v1, %v2, %v3}, [%p_bag];"
+            "  fma.rn.f32 %g0, %v0, %bsc, %g0;" "  fma.rn.f32 %g1, %v1, %bsc, %g1;"
+            "  fma.rn.f32 %g2, %v2, %bsc, %g2;" "  fma.rn.f32 %g3, %v3, %bsc, %g3;")
+      (append (list "  ld.global.nc.v4.b32 {%b0, %b1, %b2, %b3}, [%p_bag];")
+              (unpack-8 dt)
+              (list "  fma.rn.f32 %g0, %v0, %bsc, %g0;" "  fma.rn.f32 %g1, %v1, %bsc, %g1;"
+                    "  fma.rn.f32 %g2, %v2, %bsc, %g2;" "  fma.rn.f32 %g3, %v3, %bsc, %g3;"
+                    "  fma.rn.f32 %g4, %v4, %bsc, %g4;" "  fma.rn.f32 %g5, %v5, %bsc, %g5;"
+                    "  fma.rn.f32 %g6, %v6, %bsc, %g6;" "  fma.rn.f32 %g7, %v7, %bsc, %g7;"))))
+
+  ;; Unpacks 2 packed halfx2 regs (r0, r1) into 4 f32 regs (%v0..%v3).
+  (def- unpack-4 ((dt sym) (r0 str) (r1 str)) -> (list str)
+    (if (eq dt 'bf16)
+      (list (cat "  shl.b32 %v0, " r0 ", 16;") (cat "  and.b32 %v1, " r0 ", 0xffff0000;")
+            (cat "  shl.b32 %v2, " r1 ", 16;") (cat "  and.b32 %v3, " r1 ", 0xffff0000;"))
+      (list (cat "  mov.b32 {%h0, %h1}, " r0 ";") "  cvt.f32.f16 %v0, %h0;" "  cvt.f32.f16 %v1, %h1;"
+            (cat "  mov.b32 {%h0, %h1}, " r1 ";") "  cvt.f32.f16 %v2, %h0;" "  cvt.f32.f16 %v3, %h1;")))
+
+  ;; Packs 4 f32 regs (%v0..%v3) into 2 packed halfx2 regs (r0, r1).
+  (def- pack-4-v ((dt sym) (r0 str) (r1 str)) -> (list str)
+    (if (eq dt 'bf16)
+      (list (cat "  cvt.rn.bf16x2.f32 " r0 ", %v1, %v0;")
+            (cat "  cvt.rn.bf16x2.f32 " r1 ", %v3, %v2;"))
+      (list "  cvt.rn.f16.f32 %h0, %v0;" "  cvt.rn.f16.f32 %h1, %v1;" (cat "  mov.b32 " r0 ", {%h0, %h1};")
+            "  cvt.rn.f16.f32 %h0, %v2;" "  cvt.rn.f16.f32 %h1, %v3;" (cat "  mov.b32 " r1 ", {%h0, %h1};"))))
+
+  ;; Emits Adagrad load -> update -> store epilogue (processes 4+4 halves reusing %v0..%v3 and %m0..%m3).
+  (def- ada-apply-store ((dt sym)) -> (list str)
+    (if (eq dt 'f32)
+      (append
+        (list "  ld.global.nc.v4.f32 {%v0, %v1, %v2, %v3}, [%p_win];"
+              "  ld.global.nc.v4.f32 {%m0, %m1, %m2, %m3}, [%p_min];")
+        (ada-upd-reg "%g0" "%m0" "%v0" "%v0")
+        (ada-upd-reg "%g1" "%m1" "%v1" "%v1")
+        (ada-upd-reg "%g2" "%m2" "%v2" "%v2")
+        (ada-upd-reg "%g3" "%m3" "%v3" "%v3")
+        (list "  st.global.v4.f32 [%p_go], {%g0, %g1, %g2, %g3};"
+              "  st.global.v4.f32 [%p_wo], {%v0, %v1, %v2, %v3};"
+              "  st.global.v4.f32 [%p_mo], {%m0, %m1, %m2, %m3};"))
+      (append
+        (list "  ld.global.nc.v4.b32 {%b0, %b1, %b2, %b3}, [%p_win];")
+        (unpack-4 dt "%b0" "%b1")
+        (list "  ld.global.nc.v4.f32 {%m0, %m1, %m2, %m3}, [%p_min];")
+        (ada-upd-reg "%g0" "%m0" "%v0" "%v0")
+        (ada-upd-reg "%g1" "%m1" "%v1" "%v1")
+        (ada-upd-reg "%g2" "%m2" "%v2" "%v2")
+        (ada-upd-reg "%g3" "%m3" "%v3" "%v3")
+        (pack-4-v dt "%b0" "%b1")
+        (list "  st.global.v4.f32 [%p_go], {%g0, %g1, %g2, %g3};"
+              "  st.global.v4.f32 [%p_mo], {%m0, %m1, %m2, %m3};")
+        (unpack-4 dt "%b2" "%b3")
+        (list "  ld.global.nc.v4.f32 {%m0, %m1, %m2, %m3}, [%p_min+16];")
+        (ada-upd-reg "%g4" "%m0" "%v0" "%v0")
+        (ada-upd-reg "%g5" "%m1" "%v1" "%v1")
+        (ada-upd-reg "%g6" "%m2" "%v2" "%v2")
+        (ada-upd-reg "%g7" "%m3" "%v3" "%v3")
+        (pack-4-v dt "%b2" "%b3")
+        (list "  st.global.v4.f32 [%p_go+16], {%g4, %g5, %g6, %g7};"
+              "  st.global.v4.b32 [%p_wo], {%b0, %b1, %b2, %b3};"
+              "  st.global.v4.f32 [%p_mo+16], {%m0, %m1, %m2, %m3};"))))
+
+  ;; Emits Adagrad prologue guards (launch shape, all 10 lens, lr/eps bits, 16B/4B align, overflow-free u).
+  (def- ada-prologue ((dt sym) (d i64) (wl i64) (bpc i64) (rb-dt i64)) -> (list str)
+    (append
+      (ptx-launch-guard)
+      (list "  ld.param.u32 %nuniq, [p_nuniq];" "  ld.param.u32 %nbags, [p_nbags];"
+            "  ld.param.u32 %nrows, [p_nrows];" "  ld.param.u32 %nnz, [p_nnz];"
+            "  ld.param.u32 %lrb, [p_lrb];" "  ld.param.u32 %epsb, [p_epsb];"
+            "  setp.ge.u32 %p_bad, %lrb, 2139095040; @%p_bad trap;"
+            "  setp.eq.u32 %p_bad, %epsb, 0; @%p_bad trap;"
+            "  setp.ge.u32 %p_bad, %epsb, 2139095040; @%p_bad trap;"
+            "  ld.param.u64 %p_cur, [p_dout_len];"
+            (cat "  mul.wide.u32 %tmp64, %nbags, " (str d) ";")
+            "  setp.lt.u64 %p_bad, %p_cur, %tmp64; @%p_bad trap;"
+            "  ld.param.u64 %p_cur, [p_bscale_len];"
+            "  cvt.u64.u32 %tmp64, %nbags;"
+            "  setp.lt.u64 %p_bad, %p_cur, %tmp64; @%p_bad trap;"
+            "  ld.param.u64 %p_cur, [p_urows_len];"
+            "  cvt.u64.u32 %tmp64, %nuniq;"
+            "  setp.lt.u64 %p_bad, %p_cur, %tmp64; @%p_bad trap;"
+            "  ld.param.u64 %p_cur, [p_rboff_len];"
+            "  add.u64 %tmp64, %tmp64, 1;"
+            "  setp.lt.u64 %p_bad, %p_cur, %tmp64; @%p_bad trap;"
+            "  ld.param.u64 %p_cur, [p_rbids_len];"
+            "  cvt.u64.u32 %tmp64, %nnz;"
+            "  setp.lt.u64 %p_bad, %p_cur, %tmp64; @%p_bad trap;"
+            "  ld.param.u64 %p_cur, [p_win_len];"
+            (cat "  mul.wide.u32 %tmp64, %nrows, " (str d) ";")
+            "  setp.lt.u64 %p_bad, %p_cur, %tmp64; @%p_bad trap;"
+            "  ld.param.u64 %p_cur, [p_min_len];"
+            "  setp.lt.u64 %p_bad, %p_cur, %tmp64; @%p_bad trap;"
+            "  ld.param.u64 %p_cur, [p_go_len];"
+            (cat "  mul.wide.u32 %tmp64, %nuniq, " (str d) ";")
+            "  setp.lt.u64 %p_bad, %p_cur, %tmp64; @%p_bad trap;"
+            "  ld.param.u64 %p_cur, [p_wo_len];"
+            "  setp.lt.u64 %p_bad, %p_cur, %tmp64; @%p_bad trap;"
+            "  ld.param.u64 %p_cur, [p_mo_len];"
+            "  setp.lt.u64 %p_bad, %p_cur, %tmp64; @%p_bad trap;"
+            "  ld.param.u64 %bscale, [p_bscale];" "  ld.param.u64 %p_cur, [p_urows];"
+            "  or.b64 %tmp64, %bscale, %p_cur;"
+            "  ld.param.u64 %p_cur, [p_rboff];" "  or.b64 %tmp64, %tmp64, %p_cur;"
+            "  ld.param.u64 %rbids, [p_rbids];" "  or.b64 %tmp64, %tmp64, %rbids;"
+            "  and.b64 %tmp64, %tmp64, 3; setp.ne.u64 %p_bad, %tmp64, 0; @%p_bad trap;"
+            "  ld.param.u64 %dout, [p_dout];" "  ld.param.u64 %p_cur, [p_win];"
+            "  or.b64 %tmp64, %dout, %p_cur;"
+            "  ld.param.u64 %p_cur, [p_min];" "  or.b64 %tmp64, %tmp64, %p_cur;"
+            "  ld.param.u64 %p_cur, [p_go];" "  or.b64 %tmp64, %tmp64, %p_cur;"
+            "  ld.param.u64 %p_cur, [p_wo];" "  or.b64 %tmp64, %tmp64, %p_cur;"
+            "  ld.param.u64 %p_cur, [p_mo];" "  or.b64 %tmp64, %tmp64, %p_cur;"
+            "  and.b64 %tmp64, %tmp64, 15; setp.ne.u64 %p_bad, %tmp64, 0; @%p_bad trap;")
+      (ptx-idx-guard wl bpc "%lrow" "%u" "%nuniq")
+      (list "  mul.wide.u32 %tmp64, %u, 4;"
+            "  ld.param.u64 %p_cur, [p_urows];"
+            "  add.u64 %p_cur, %p_cur, %tmp64;"
+            "  ld.global.nc.u32 %rid, [%p_cur];"
+            "  setp.ge.u32 %p_bad, %rid, %nrows; @%p_bad trap;"
+            "  ld.param.u64 %p_cur, [p_rboff];"
+            "  add.u64 %p_cur, %p_cur, %tmp64;"
+            "  ld.global.nc.u32 %st, [%p_cur];"
+            "  ld.global.nc.u32 %en, [%p_cur+4];"
+            "  setp.gt.u32 %p_bad, %st, %en; @%p_bad trap;"
+            "  setp.gt.u32 %p_bad, %en, %nnz; @%p_bad trap;"
+            "  mov.f32 %g0, 0.0;" "  mov.f32 %g1, 0.0;"
+            "  mov.f32 %g2, 0.0;" "  mov.f32 %g3, 0.0;")
+      (if (eq dt 'f32) nil
+        (list "  mov.f32 %g4, 0.0;" "  mov.f32 %g5, 0.0;"
+              "  mov.f32 %g6, 0.0;" "  mov.f32 %g7, 0.0;"))
+      (list "  shl.b32 %dt_off, %lane, 4;"
+            "  mov.u32 %k, %st;"
+            "L_LOOP:"
+            "  setp.ge.u32 %p_done, %k, %en;"
+            "  @%p_done bra L_DONE;"
+            "  mul.wide.u32 %tmp64, %k, 4;"
+            "  add.u64 %p_cur, %rbids, %tmp64;"
+            "  ld.global.nc.u32 %bid, [%p_cur];"
+            "  setp.ge.u32 %p_bad, %bid, %nbags; @%p_bad trap;"
+            "  mul.wide.u32 %tmp64, %bid, 4;"
+            "  add.u64 %p_cur, %bscale, %tmp64;"
+            "  ld.global.nc.f32 %bsc, [%p_cur];"
+            (cat "  mul.wide.u32 %tmp64, %bid, " (str rb-dt) ";")
+            "  cvt.u64.u32 %p_bag, %dt_off;"
+            "  add.u64 %p_bag, %p_bag, %tmp64;"
+            "  add.u64 %p_bag, %p_bag, %dout;")))
+
+  ;; Computes epilogue addresses after L_DONE (deferred param loads keep loop reg pressure low).
+  (def- ada-epilogue-ptrs ((rb-dt i64) (rb-f32 i64) (f32-lane-bytes i64)) -> (list str)
+    (list "  add.u32 %k, %k, 1;" "  bra L_LOOP;" "L_DONE:"
+          "  ld.param.u32 %lrb, [p_lrb];" "  ld.param.u32 %epsb, [p_epsb];"
+          "  mov.b32 %lr, %lrb;" "  mov.b32 %eps, %epsb;"
+          (cat "  mul.lo.u32 %f32_off, %lane, " (str f32-lane-bytes) ";")
+          (cat "  mul.wide.u32 %tmp64, %rid, " (str rb-dt) ";")
+          "  ld.param.u64 %p_cur, [p_win];"
+          "  cvt.u64.u32 %p_win, %dt_off;"
+          "  add.u64 %p_win, %p_win, %tmp64;"
+          "  add.u64 %p_win, %p_win, %p_cur;"
+          (cat "  mul.wide.u32 %tmp64, %rid, " (str rb-f32) ";")
+          "  ld.param.u64 %p_cur, [p_min];"
+          "  cvt.u64.u32 %p_min, %f32_off;"
+          "  add.u64 %p_min, %p_min, %tmp64;"
+          "  add.u64 %p_min, %p_min, %p_cur;"
+          (cat "  mul.wide.u32 %tmp64, %u, " (str rb-f32) ";")
+          "  cvt.u64.u32 %p_go, %f32_off;"
+          "  add.u64 %p_go, %p_go, %tmp64;"
+          "  ld.param.u64 %p_cur, [p_mo];"
+          "  add.u64 %p_mo, %p_go, %p_cur;"
+          "  ld.param.u64 %p_cur, [p_go];"
+          "  add.u64 %p_go, %p_go, %p_cur;"
+          (cat "  mul.wide.u32 %tmp64, %u, " (str rb-dt) ";")
+          "  ld.param.u64 %p_cur, [p_wo];"
+          "  cvt.u64.u32 %p_wo, %dt_off;"
+          "  add.u64 %p_wo, %p_wo, %tmp64;"
+          "  add.u64 %p_wo, %p_wo, %p_cur;"))
+
+  ;; Emits zero-atomic deterministic CSC row-sparse gradient + fused Adagrad PTX.
+  ;; Inputs: d_out [nbags, D] (dt), bag_scale [nbags] (f32), uniq_rows [U] (i32),
+  ;;   row_bag_off [U+1] (i32), row_bag_ids [nnz] (i32), w_in [nrows, D] (dt), m_in [nrows, D] (f32).
+  ;; Outputs: row_g [U, D] (f32), row_w [U, D] (dt), row_m [U, D] (f32).
+  (def rse-bwd-adagrad-ptx-for ((arch str) (dt sym) (d i64)) -> str
+    (let* ((_ok (check-kargs! "rse-bwd-adagrad-ptx-for" arch dt 'sum d))
+           (wl (lanes-per-bag dt d)) (bpc (bags-per-cta dt d))
+           (rb-dt (row-bytes dt d)) (rb-f32 (fx* d 4))
+           (f32-lane-bytes (if (eq dt 'f32) 16 32))
+           (is-f32 (eq dt 'f32))
+           (hdr (ptx-hdr arch (rse-bwd-adagrad-name dt d)
+                  (list "  .param .u64 p_dout," "  .param .u64 p_dout_len,"
+                        "  .param .u64 p_bscale," "  .param .u64 p_bscale_len,"
+                        "  .param .u64 p_urows," "  .param .u64 p_urows_len,"
+                        "  .param .u64 p_rboff," "  .param .u64 p_rboff_len,"
+                        "  .param .u64 p_rbids," "  .param .u64 p_rbids_len,"
+                        "  .param .u64 p_win," "  .param .u64 p_win_len,"
+                        "  .param .u64 p_min," "  .param .u64 p_min_len,"
+                        "  .param .u64 p_go," "  .param .u64 p_go_len,"
+                        "  .param .u64 p_wo," "  .param .u64 p_wo_len,"
+                        "  .param .u64 p_mo," "  .param .u64 p_mo_len,"
+                        "  .param .u32 p_nuniq," "  .param .u32 p_nbags,"
+                        "  .param .u32 p_nrows," "  .param .u32 p_nnz,"
+                        "  .param .u32 p_lrb," "  .param .u32 p_epsb")))
+           (regs (append
+                   (list "  .reg .pred %p_oob, %p_bad, %p_done;"
+                         "  .reg .u32 %tidx, %cta, %lane, %lrow, %u, %nuniq, %nbags, %nrows, %nnz;"
+                         "  .reg .u32 %k, %st, %en, %rid, %bid, %dt_off, %f32_off, %lrb, %epsb;"
+                         "  .reg .u64 %dout, %bscale, %rbids;"
+                         "  .reg .u64 %p_cur, %p_bag, %p_win, %p_min, %p_go, %p_wo, %p_mo, %tmp64;"
+                         "  .reg .f32 %g0, %g1, %g2, %g3, %v0, %v1, %v2, %v3;"
+                         "  .reg .f32 %m0, %m1, %m2, %m3, %a0, %a1, %a2, %a3, %bsc, %lr, %eps, %tmpf;")
+                   (if is-f32 nil
+                     (list "  .reg .f32 %g4, %g5, %g6, %g7, %v4, %v5, %v6, %v7;"
+                           "  .reg .f32 %a4, %a5, %a6, %a7;"
+                           "  .reg .b32 %b0, %b1, %b2, %b3;"
+                           "  .reg .b16 %h0, %h1;"))))
+           (tail (list "L_EXIT:" "  ret;" "}")))
+      (string-join
+        (append hdr regs (ada-prologue dt d wl bpc rb-dt)
+                (ada-reduce-body dt)
+                (ada-epilogue-ptrs rb-dt rb-f32 f32-lane-bytes)
+                (ada-apply-store dt) tail)
+        "\n")))
+
+  ;; Zero-atomic CSC row-sparse Adagrad backward PTX targeting sm_80.
+  (def rse-bwd-adagrad-ptx ((dt sym) (d i64)) -> str
+    (rse-bwd-adagrad-ptx-for "sm_80" dt d))
+
+  ;; ---------------------------------------------------------------------------
+  ;; Kernel Catalog & Pure PLAN_CREATE Plan Builders
+  ;; ---------------------------------------------------------------------------
+
+  ;; Ordered input reference keys for forward multi-table EmbeddingBag plans.
+  (def rse-fwd-input-keys () -> (list str) (list "weights" "indices" "offsets"))
+
+  ;; Ordered input reference keys for scatter backward plans.
+  (def rse-bwd-scatter-input-keys () -> (list str) (list "d_out" "indices" "offsets"))
+
+  ;; Ordered input reference keys for zero-atomic deterministic CSC Adagrad backward plans.
+  (def rse-bwd-adagrad-input-keys () -> (list str)
+    (list "d_out" "bag_scale" "uniq_rows" "row_bag_off" "row_bag_ids" "weights" "state"))
+
+  ;; Kernel specs required by a forward EmbeddingBag plan targeting `arch`.
+  (def rse-fwd-kernels-for ((arch str) (c RseCfg)) -> (list RseKSpec)
+    (let ((_c (check-cfg! "rse-fwd-kernels-for" c)))
+      (list (make-rsekspec (rse-fwd-name (rsecfg-dt c) (rsecfg-mode c) (rsecfg-dim c))
+                           (rse-fwd-ptx-for arch (rsecfg-dt c) (rsecfg-mode c) (rsecfg-dim c)) 256))))
+
+  ;; Kernel specs required by a scatter backward plan targeting `arch`.
+  (def rse-bwd-scatter-kernels-for ((arch str) (c RseCfg)) -> (list RseKSpec)
+    (let ((_c (check-cfg! "rse-bwd-scatter-kernels-for" c)))
+      (list (make-rsekspec (rse-bwd-scatter-name (rsecfg-dt c) (rsecfg-mode c) (rsecfg-dim c))
+                           (rse-bwd-scatter-ptx-for arch (rsecfg-dt c) (rsecfg-mode c) (rsecfg-dim c)) 256))))
+
+  ;; Kernel specs required by a zero-atomic deterministic CSC Adagrad backward plan targeting `arch`.
+  (def rse-bwd-adagrad-kernels-for ((arch str) (c RseCfg)) -> (list RseKSpec)
+    (let ((_c (check-cfg! "rse-bwd-adagrad-kernels-for" c)))
+      (list (make-rsekspec (rse-bwd-adagrad-name (rsecfg-dt c) (rsecfg-dim c))
+                           (rse-bwd-adagrad-ptx-for arch (rsecfg-dt c) (rsecfg-dim c)) 256))))
+
+  (def- all-k-ds ((arch str) (dt sym) (ds (list i64))) -> (list RseKSpec)
+    (if (null ds) nil
+      (let ((d (car ds)))
+        (append (list (make-rsekspec (rse-fwd-name dt 'sum d) (rse-fwd-ptx-for arch dt 'sum d) 256)
+                      (make-rsekspec (rse-fwd-name dt 'mean d) (rse-fwd-ptx-for arch dt 'mean d) 256)
+                      (make-rsekspec (rse-bwd-scatter-name dt 'sum d) (rse-bwd-scatter-ptx-for arch dt 'sum d) 256)
+                      (make-rsekspec (rse-bwd-scatter-name dt 'mean d) (rse-bwd-scatter-ptx-for arch dt 'mean d) 256)
+                      (make-rsekspec (rse-bwd-adagrad-name dt d) (rse-bwd-adagrad-ptx-for arch dt d) 256))
+                (all-k-ds arch dt (cdr ds))))))
+
+  (def- all-k-dts ((arch str) (dts (list sym))) -> (list RseKSpec)
+    (if (null dts) nil (append (all-k-ds arch (car dts) (list 32 64 128)) (all-k-dts arch (cdr dts)))))
+
+  ;; Complete 45-kernel catalog (3 dtypes x 3 dims x 5 kernels) for ptxas verification.
+  (def rse-all-kernels-for ((arch str)) -> (list RseKSpec)
+    (if (not (rse-arch-ok-p arch))
+      (error (cat "rse-all-kernels-for: bad arch " arch))
+      (all-k-dts arch (list 'f32 'bf16 'f16))))
+
+  (def- rd ((dt sym) (r str)) -> str (cat "r:" (str dt) ":" r))
+  (def- wr ((dt sym) (r str)) -> str (cat "w:" (str dt) ":" r))
+  (def- u32a ((v i64)) -> str (cat "s:u32:" (str v)))
+
+  ;; Pure PLAN_CREATE builder for forward multi-table EmbeddingBag (`weights, indices, offsets -> out`).
+  (def rse-fwd-plan-build ((c RseCfg) (refs (map str str)) (kids (map str i64))) -> RsePlan
+    (let* ((_ok (check-cfg! "rse-fwd-plan-build" c))
+           (dt (rsecfg-dt c)) (m (rsecfg-mode c)) (d (rsecfg-dim c))
+           (nb (rsecfg-num-bags c)) (nr (rsecfg-total-rows c)) (nnz (rsecfg-total-nnz c))
+           (rw (mr/pe-ref-of "rse-plan" refs "weights"))
+           (ri (mr/pe-ref-of "rse-plan" refs "indices"))
+           (ro (mr/pe-ref-of "rse-plan" refs "offsets"))
+           (p1 (mr/pe-alloc (mr/make-mpe nil 0) dt (fx* nb d) nil))
+           (out-r (mr/pe-last-reg p1))
+           (p2 (mr/pe-klaunch "rse-plan" p1 kids (rse-fwd-name dt m d) (rse-fwd-grid dt d nb) 256
+                              (list (rd dt rw) (rd 'i32 ri) (rd 'i32 ro)
+                                    (wr dt (mr/pe-rref out-r))
+                                    (u32a nb) (u32a nr) (u32a nnz)))))
+      (make-rseplan (reverse (mr/mpe-rev p2)) (list out-r) (list "out") (put (map) "out" out-r))))
+
+  ;; Pure PLAN_CREATE builder for scatter backward (`d_out, indices, offsets -> d_weights [nrows, D] f32`).
+  (def rse-bwd-scatter-plan-build ((c RseCfg) (refs (map str str)) (kids (map str i64))) -> RsePlan
+    (let* ((_ok (check-cfg! "rse-bwd-scatter-plan-build" c))
+           (dt (rsecfg-dt c)) (m (rsecfg-mode c)) (d (rsecfg-dim c))
+           (nb (rsecfg-num-bags c)) (nr (rsecfg-total-rows c)) (nnz (rsecfg-total-nnz c))
+           (rdo (mr/pe-ref-of "rse-plan" refs "d_out"))
+           (ri (mr/pe-ref-of "rse-plan" refs "indices"))
+           (ro (mr/pe-ref-of "rse-plan" refs "offsets"))
+           ;; Zero-initialized d_weights buffer (zero-init flag = t)
+           (p1 (mr/pe-alloc (mr/make-mpe nil 0) 'f32 (fx* nr d) t))
+           (dw-r (mr/pe-last-reg p1))
+           (p2 (mr/pe-klaunch "rse-plan" p1 kids (rse-bwd-scatter-name dt m d) (rse-bwd-scatter-grid dt d nb) 256
+                              (list (rd dt rdo) (rd 'i32 ri) (rd 'i32 ro)
+                                    (wr 'f32 (mr/pe-rref dw-r))
+                                    (u32a nb) (u32a nr) (u32a nnz)))))
+      (make-rseplan (reverse (mr/mpe-rev p2)) (list dw-r) (list "d_weights") (put (map) "d_weights" dw-r))))
+
+  ;; Pure PLAN_CREATE builder for zero-atomic deterministic CSC row-sparse Adagrad backward
+  ;; (`d_out, bag_scale, uniq_rows, row_bag_off, row_bag_ids, weights, state -> row_g, row_w, row_m`).
+  (def rse-bwd-adagrad-plan-build ((c RseCfg) (refs (map str str)) (kids (map str i64))) -> RsePlan
+    (let* ((_ok (check-cfg! "rse-bwd-adagrad-plan-build" c))
+           (dt (rsecfg-dt c)) (d (rsecfg-dim c))
+           (nb (rsecfg-num-bags c)) (nr (rsecfg-total-rows c))
+           (nnz (rsecfg-total-nnz c)) (nu (rsecfg-num-uniq c))
+           (nu-alloc (if (fx> nu 0) nu 1))
+           (rdo (mr/pe-ref-of "rse-plan" refs "d_out"))
+           (rbs (mr/pe-ref-of "rse-plan" refs "bag_scale"))
+           (rur (mr/pe-ref-of "rse-plan" refs "uniq_rows"))
+           (rbo (mr/pe-ref-of "rse-plan" refs "row_bag_off"))
+           (rbi (mr/pe-ref-of "rse-plan" refs "row_bag_ids"))
+           (rw  (mr/pe-ref-of "rse-plan" refs "weights"))
+           (rm  (mr/pe-ref-of "rse-plan" refs "state"))
+           (p1 (mr/pe-alloc (mr/make-mpe nil 0) 'f32 (fx* nu-alloc d) nil))
+           (go-r (mr/pe-last-reg p1))
+           (p2 (mr/pe-alloc p1 dt (fx* nu-alloc d) nil))
+           (wo-r (mr/pe-last-reg p2))
+           (p3 (mr/pe-alloc p2 'f32 (fx* nu-alloc d) nil))
+           (mo-r (mr/pe-last-reg p3))
+           (p4 (mr/pe-klaunch "rse-plan" p3 kids (rse-bwd-adagrad-name dt d) (rse-bwd-adagrad-grid dt d nu) 256
+                              (list (rd dt rdo) (rd 'f32 rbs) (rd 'i32 rur) (rd 'i32 rbo) (rd 'i32 rbi)
+                                    (rd dt rw) (rd 'f32 rm)
+                                    (wr 'f32 (mr/pe-rref go-r)) (wr dt (mr/pe-rref wo-r)) (wr 'f32 (mr/pe-rref mo-r))
+                                    (u32a nu) (u32a nb) (u32a nr) (u32a nnz)
+                                    (u32a (rsecfg-lr-bits c)) (u32a (rsecfg-eps-bits c)))))
+           (rmap (put (put (put (map) "row_g" go-r) "row_w" wo-r) "row_m" mo-r)))
+      (make-rseplan (reverse (mr/mpe-rev p4)) (list go-r wo-r mo-r) (list "row_g" "row_w" "row_m") rmap)))
+
+  ;; ---------------------------------------------------------------------------
+  ;; Effect-Polymorphic CUDA-Graph Plan Lifecycle
+  ;; ---------------------------------------------------------------------------
+
+  (def- (load-kspecs! !e) ((load-k (fn (str str i64) (pair sym any) !e))
+                           (ks (list RseKSpec)) (acc (map str i64))) -> (pair sym any) !e
+    (if (null ks) (cons 'ok acc)
+      (let* ((k (car ks)) (nm (rsekspec-name k))
+             (r (funcall load-k nm (rsekspec-ptx k) (rsekspec-threads k))))
+        (if (eq (car r) 'err) r
+          (load-kspecs! load-k (cdr ks) (put acc nm (cdr r)))))))
+
+  ;; Compiles a forward multi-table EmbeddingBag CUDA-Graph plan targeting sm_80.
+  (def (rse-fwd-plan-compile! !e)
+    ((load-k (fn (str str i64) (pair sym any) !e))
+     (plan-c (fn (i64 (list i64) (list str)) (pair sym any) !e))
+     (c RseCfg) (refs (map str str)) (n-ins i64)) -> (pair sym any) !e
+    (let ((kr (load-kspecs! load-k (rse-fwd-kernels-for "sm_80" c) (map))))
+      (if (eq (car kr) 'err) kr
+        (let* ((kids (cdr kr)) (pl (rse-fwd-plan-build c refs kids))
+               (pr (funcall plan-c n-ins (rseplan-out-regs pl) (rseplan-lines pl))))
+          (if (eq (car pr) 'err) pr (cons 'ok (make-rsehandle (cdr pr) pl kids)))))))
+
+  ;; Compiles a drop-in scatter backward CUDA-Graph plan targeting sm_80.
+  (def (rse-bwd-scatter-plan-compile! !e)
+    ((load-k (fn (str str i64) (pair sym any) !e))
+     (plan-c (fn (i64 (list i64) (list str)) (pair sym any) !e))
+     (c RseCfg) (refs (map str str)) (n-ins i64)) -> (pair sym any) !e
+    (let ((kr (load-kspecs! load-k (rse-bwd-scatter-kernels-for "sm_80" c) (map))))
+      (if (eq (car kr) 'err) kr
+        (let* ((kids (cdr kr)) (pl (rse-bwd-scatter-plan-build c refs kids))
+               (pr (funcall plan-c n-ins (rseplan-out-regs pl) (rseplan-lines pl))))
+          (if (eq (car pr) 'err) pr (cons 'ok (make-rsehandle (cdr pr) pl kids)))))))
+
+  ;; Compiles a zero-atomic deterministic CSC row-sparse Adagrad backward plan targeting sm_80.
+  (def (rse-bwd-adagrad-plan-compile! !e)
+    ((load-k (fn (str str i64) (pair sym any) !e))
+     (plan-c (fn (i64 (list i64) (list str)) (pair sym any) !e))
+     (c RseCfg) (refs (map str str)) (n-ins i64)) -> (pair sym any) !e
+    (let ((kr (load-kspecs! load-k (rse-bwd-adagrad-kernels-for "sm_80" c) (map))))
+      (if (eq (car kr) 'err) kr
+        (let* ((kids (cdr kr)) (pl (rse-bwd-adagrad-plan-build c refs kids))
+               (pr (funcall plan-c n-ins (rseplan-out-regs pl) (rseplan-lines pl))))
+          (if (eq (car pr) 'err) pr (cons 'ok (make-rsehandle (cdr pr) pl kids)))))))
+
+  ;; Frees a compiled RseHandle plan on the runtime session.
+  (def (rse-plan-free! !e) ((free-p (fn (i64) (pair sym any) !e)) (h RseHandle)) -> (pair sym any) !e
+    (funcall free-p (rsehandle-pid h))))

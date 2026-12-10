@@ -1,0 +1,681 @@
+;;; AlienOS Capstone ring-3 AlienFS storage leaves (Typed Alien-S, co-emitted into .text.alien_fs of cap_files.elf).
+;;; Appended after src/xa_compiler_all.aln, tests/alien_s_os_selftest.aln, bench/alien_os/kvm/kvm_os_{inline,kernels}.aln,
+;;; examples/alien_os/smp_net_x64/net_emit.aln and examples/alien_os/unified_x64/capstone_leaves.aln (whose SHA-256 and
+;;; CRC32C leaves are included once in this closed group).
+;;; Every leaf is pure Typed Alien-S (no heap, no FP, <= 6 flattened ABI words, zero constant pool) and passes
+;;; build/alien-ir-verify --strict-unpriv on both x86-64 and AArch64.
+;;;
+;;; C ABI summary (every (slice u8 [mut]) flattens to 2 ABI words: ptr, len):
+;;;   afs_frame_seal(fr, fr_len, rec_type, flags, seq, space_id)         -> frame length or -1
+;;;   afs_frame_check(fr, fr_len, max_payload)                           -> frame length or -1..-5
+;;;   afs_blob_check(pl, pl_len)                                         -> blob length or -1 (kind 0 only)
+;;;   afs_pad_split(total, max_pad, out, out_len)                        -> PAD frame count (u32 sizes in out) or -1
+;;;   afs_pad_plan(cur, log_end, unit, max_pad, out, out_len)            -> PAD frame count for the phase-end gap or -1
+;;;   afs_wrap_need(cur, rec_len, log_end)                               -> wrap PAD bytes (0 = no wrap) or -1
+;;;   afs_idx_lower / afs_idx_insert / afs_idx_delete(keys, keys_len, n, key)  sorted u64 index
+;;;   afs_quota_check(args, args_len)                                    -> 0 ok, 13 quota, 1 malformed [12 x i64]
+;;;   afs_label_ok(lbl, lbl_len) / afs_name_ok(name, name_len)           -> 1 valid, 0 invalid
+;;;   afs_meta_check(buf, buf_len, off)                                  -> canonical ObjectMeta length or -1
+;;;   afs_visible(args, args_len) / afs_mutate_ok(args, args_len)        -> 1 allowed, 0 denied [13 / 22 x i64]
+
+;; Canonical AOSLOG1 frame sealing, verification and 1:BLOB payload framing (lib/os_fs_wire.aln Appendix A.2).
+(def xa-afs-frame-src ()
+  '(;; Writes the 28-byte AOSLOG1 header over fr[0..28) and the CRC32C trailer; payload is preset at fr[28..len-4).
+    (def afs_frame_seal ((fr (slice u8 mut)) (rtype i64) (flags i64) (seq i64) (sid i64)) -> i64
+      (let ((n i64 (len fr)))
+        (if (or (< n 32) (> n 16416) (u> rtype 6) (u> flags 3)) (return -1))
+        (if (or (u> seq 4503599627370495) (u> sid 4503599627370495)) (return -1))
+        (if (and (= rtype 0) (or (!= flags 0) (!= seq 0) (!= sid 0))) (return -1))
+        (if (and (!= rtype 4) (= (bit-and flags 2) 2)) (return -1))
+        (if (and (= rtype 4) (or (!= sid 0) (= (bit-and flags 1) 1))) (return -1))
+        (let ((i i64 28)
+              (e i64 (- n 4)))
+          (if (= rtype 0)
+            (while (< i e)
+              (if (!= (at fr i) 0) (return -1))
+              (set! i (+ i 1))))
+          (put-u32! fr 0 1280528193)
+          (put! fr 4 1)
+          (put! fr 5 rtype)
+          (put-u16! fr 6 flags)
+          (put-u64! fr 8 seq)
+          (put-u64! fr 16 sid)
+          (put-u32! fr 24 (- n 32))
+          (put-u32! fr e (call-leaf cap_crc32c fr e))
+          (return n))))
+
+    ;; Verifies one frame at fr[0..): -1 bad header fields, -2 truncated, -3 CRC mismatch, -4 non-canonical PAD,
+    ;; -5 forbidden flag combination; otherwise returns the exact frame length 32 + payload_len.
+    (def afs_frame_check ((fr (slice u8)) (max_pl i64)) -> i64
+      (let ((n i64 (len fr)))
+        (if (< n 32) (return -2))
+        (if (or (!= (load-u32 fr 0) 1280528193) (!= (at fr 4) 1)) (return -1))
+        (let* ((rt i64 (at fr 5))
+               (fl i64 (load-u16 fr 6))
+               (seq i64 (load-u64 fr 8))
+               (sid i64 (load-u64 fr 16))
+               (plen i64 (load-u32 fr 24))
+               (e i64 (+ plen 28)))
+          (if (or (> rt 6) (> fl 3) (u> seq 4503599627370495) (u> sid 4503599627370495) (> plen max_pl))
+            (return -1))
+          (if (> (+ e 4) n) (return -2))
+          (if (!= (load-u32 fr e) (call-leaf cap_crc32c fr e)) (return -3))
+          (if (= rt 0)
+            (progn
+              (if (or (!= fl 0) (!= seq 0) (!= sid 0)) (return -4))
+              (let ((i i64 28))
+                (while (< i e)
+                  (if (!= (at fr i) 0) (return -4))
+                  (set! i (+ i 1))))))
+          (if (and (!= rt 4) (= (bit-and fl 2) 2)) (return -5))
+          (if (and (= rt 4) (or (!= sid 0) (= (bit-and fl 1) 1))) (return -5))
+          (return (+ e 4)))))
+
+    ;; Validates a plaintext 1:BLOB payload cid[32] || kind[1] || len[4] || bytes as a single leaf chunk <= 4096 B.
+    (def afs_blob_check ((pl (slice u8))) -> i64
+      (let ((n i64 (len pl)))
+        (if (< n 37) (return -1))
+        (let ((blen i64 (load-u32 pl 33)))
+          (if (or (!= (at pl 32) 0) (> blen 4096) (!= (+ blen 37) n)) (return -1))
+          (return blen))))))
+
+;; Canonical exact-gap 0:PAD planner: split-pad-loop, plan-pad-sizes and the wrap look-ahead of os-fs-plan-frame-lens.
+(def xa-afs-plan-src ()
+  '(;; Splits a gap of `total` bytes into deterministic PAD frame sizes (each 32..32 + max_pad) written as u32 to out.
+    ;; max_pad >= 32 keeps the short-remainder split (rem - 32, 32) at or above the 32 B minimum frame.
+    (def afs_pad_split ((total i64) (max_pad i64) (out (slice u8 mut))) -> i64
+      (if (= total 0) (return 0))
+      (if (or (< total 32) (< max_pad 32) (> max_pad 16384)) (return -1))
+      (let* ((m i64 (+ max_pad 32))
+             (rem i64 total)
+             (k i64 0)
+             (cap i64 (shr (len out) 2)))
+        (while (> rem 0)
+          (if (>= k cap) (return -1))
+          (if (<= rem m)
+            (progn
+              (put-u32! out (shl k 2) rem)
+              (set! k (+ k 1))
+              (set! rem 0))
+            (if (and (<= rem (shl m 1)) (> (- rem m) 0) (< (- rem m) 32))
+              (progn
+                (if (>= (+ k 1) cap) (return -1))
+                (put-u32! out (shl k 2) (- rem 32))
+                (put-u32! out (shl (+ k 1) 2) 32)
+                (set! k (+ k 2))
+                (set! rem 0))
+              (progn
+                (put-u32! out (shl k 2) m)
+                (set! k (+ k 1))
+                (set! rem (- rem m))))))
+        (return k)))
+
+    ;; Phase-end padding to the next `unit` boundary: no pad on an exact boundary, one extra unit for a 1..31 B gap,
+    ;; and the whole remaining legal gap when the aligned end would leave 1..31 B (or overrun) before log_end.
+    (def afs_pad_plan ((cur i64) (le i64) (unit i64) (max_pad i64) (out (slice u8 mut))) -> i64
+      (if (or (< cur 0) (> cur le) (< unit 1) (> unit 65536) (!= (bit-and unit (- unit 1)) 0)) (return -1))
+      (let* ((raw i64 (bit-and (- unit (bit-and cur (- unit 1))) (- unit 1)))
+             (g0 i64 raw)
+             (g i64 0))
+        (if (> raw 0)
+          (while (< g0 32)
+            (set! g0 (+ g0 unit))))
+        (if (= raw 0)
+          (if (and (> (- le cur) 0) (< (- le cur) 32)) (set! g (- le cur)))
+          (let ((ra i64 (- le (+ cur g0))))
+            (if (or (< ra 0) (and (> ra 0) (< ra 32))) (set! g (- le cur)) (set! g g0))))
+        (return (call-leaf afs_pad_split g max_pad out))))
+
+    ;; Wrap look-ahead: a frame that would cross log_end or leave a 1..31 B suffix first pads the whole remaining gap.
+    (def afs_wrap_need ((cur i64) (rlen i64) (le i64)) -> i64
+      (if (or (< cur 0) (< rlen 32) (> cur le)) (return -1))
+      (let* ((gap i64 (- le cur))
+             (rem i64 (- gap rlen)))
+        (if (or (< rem 0) (and (> rem 0) (< rem 32)))
+          (progn
+            (if (and (> gap 0) (< gap 32)) (return -1))
+            (return gap)))
+        (return 0)))))
+
+;; Sorted u64 Space-3 index plus quota, label and ObjectMeta validators shared by replay and admission.
+(def xa-afs-index-src ()
+  '(;; First position in the ascending u64 index keys[0..n) whose key is >= `key`, or -1 on a malformed count.
+    (def afs_idx_lower ((keys (slice u8)) (n i64) (key i64)) -> i64
+      (if (or (< n 0) (> n (shr (len keys) 3))) (return -1))
+      (let ((lo i64 0)
+            (hi i64 n))
+        (while (< lo hi)
+          (let ((mid i64 (shr (+ lo hi) 1)))
+            (if (u< (load-u64 keys (shl mid 3)) key) (set! lo (+ mid 1)) (set! hi mid))))
+        (return lo)))
+
+    ;; Inserts `key` keeping the index ascending; returns the new count, -2 on a duplicate, -3 when full.
+    (def afs_idx_insert ((keys (slice u8 mut)) (n i64) (key i64)) -> i64
+      (let ((pos i64 (call-leaf afs_idx_lower keys n key)))
+        (if (< pos 0) (return -1))
+        (if (and (< pos n) (= (load-u64 keys (shl pos 3)) key)) (return -2))
+        (if (>= n (shr (len keys) 3)) (return -3))
+        (let ((i i64 n))
+          (while (> i pos)
+            (put-u64! keys (shl i 3) (load-u64 keys (shl (- i 1) 3)))
+            (set! i (- i 1))))
+        (put-u64! keys (shl pos 3) key)
+        (return (+ n 1))))
+
+    ;; Removes `key` from the ascending index; returns the new count or -2 when absent.
+    (def afs_idx_delete ((keys (slice u8 mut)) (n i64) (key i64)) -> i64
+      (let ((pos i64 (call-leaf afs_idx_lower keys n key)))
+        (if (< pos 0) (return -1))
+        (if (or (>= pos n) (!= (load-u64 keys (shl pos 3)) key)) (return -2))
+        (let ((i i64 pos))
+          (while (< (+ i 1) n)
+            (put-u64! keys (shl i 3) (load-u64 keys (shl (+ i 1) 3)))
+            (set! i (+ i 1))))
+        (return (- n 1))))
+
+    ;; T1 Space budgets of os-fs-check-snap-budgets over 12 packed i64: objs, max_objs, used, max_bytes, snap_bytes,
+    ;; max_snap_bytes, ordinary_bytes, max_ckpt_bytes, snaps, max_snaps, ckpt_total, ckpt_cap. 0 ok, 13 quota, 1 malformed.
+    (def afs_quota_check ((args (slice u8))) -> i64
+      (if (< (len args) 96) (return 1))
+      (let* ((nobj i64 (load-u64 args 0))
+             (mobj i64 (load-u64 args 8))
+             (used i64 (load-u64 args 16))
+             (mbytes i64 (load-u64 args 24))
+             (sbytes i64 (load-u64 args 32))
+             (msbytes i64 (load-u64 args 40))
+             (ord i64 (load-u64 args 48))
+             (mckpt i64 (load-u64 args 56))
+             (nsn i64 (load-u64 args 64))
+             (msn i64 (load-u64 args 72))
+             (ctot i64 (load-u64 args 80))
+             (ccap i64 (load-u64 args 88)))
+        (if (or (< nobj 0) (< mobj 0) (< used 0) (< mbytes 0) (< sbytes 0) (< msbytes 0) (< ord 0) (< mckpt 0)
+                (< nsn 0) (< msn 0) (< ctot 0) (< ccap 0))
+          (return 1))
+        (if (or (> mobj 240) (> nobj mobj) (> msn 4) (> nsn msn)) (return 13))
+        (if (or (> ord mckpt) (> used mbytes) (> sbytes msbytes) (> ctot ccap)) (return 13))
+        (return 0)))
+
+    ;; Strict opaque label grammar of os-fs-valid-label-p restricted to 1..63 B: printable ASCII without `\`, no
+    ;; leading or trailing `/`, and no empty, `.` or `..` segment.
+    (def afs_label_ok ((lbl (slice u8))) -> i64
+      (let ((n i64 (len lbl)))
+        (if (or (< n 1) (> n 63) (= (at lbl 0) 47) (= (at lbl (- n 1)) 47)) (return 0))
+        (let ((i i64 0)
+              (seg i64 0))
+          (while (<= i n)
+            (if (or (= i n) (= (at lbl i) 47))
+              (let ((sl i64 (- i seg)))
+                (if (= sl 0) (return 0))
+                (if (and (= sl 1) (= (at lbl seg) 46)) (return 0))
+                (if (and (= sl 2) (= (at lbl seg) 46) (= (at lbl (+ seg 1)) 46)) (return 0))
+                (set! seg (+ i 1)))
+              (let ((c i64 (at lbl i)))
+                (if (or (< c 32) (> c 126) (= c 92)) (return 0))))
+            (set! i (+ i 1)))
+          (return 1))))
+
+    ;; Snapshot names: 1..63 bytes of well-formed UTF-8 (os-fs-valid-utf8-p).
+    (def afs_name_ok ((nm (slice u8))) -> i64
+      (let ((n i64 (len nm))
+            (i i64 0))
+        (if (or (< n 1) (> n 63)) (return 0))
+        (while (< i n)
+          (let ((b0 i64 (at nm i)))
+            (if (<= b0 127)
+              (set! i (+ i 1))
+              (if (and (>= b0 194) (<= b0 223) (< (+ i 1) n))
+                (progn
+                  (if (!= (bit-and (at nm (+ i 1)) 192) 128) (return 0))
+                  (set! i (+ i 2)))
+                (if (and (>= b0 224) (<= b0 239) (< (+ i 2) n))
+                  (let ((b1 i64 (at nm (+ i 1)))
+                        (b2 i64 (at nm (+ i 2))))
+                    (if (or (!= (bit-and b1 192) 128) (!= (bit-and b2 192) 128)) (return 0))
+                    (if (and (= b0 224) (< b1 160)) (return 0))
+                    (if (and (= b0 237) (>= b1 160)) (return 0))
+                    (set! i (+ i 3)))
+                  (if (and (>= b0 240) (<= b0 244) (< (+ i 3) n))
+                    (let ((b1 i64 (at nm (+ i 1)))
+                          (b2 i64 (at nm (+ i 2)))
+                          (b3 i64 (at nm (+ i 3))))
+                      (if (or (!= (bit-and b1 192) 128) (!= (bit-and b2 192) 128) (!= (bit-and b3 192) 128))
+                        (return 0))
+                      (if (and (= b0 240) (< b1 144)) (return 0))
+                      (if (and (= b0 244) (>= b1 144)) (return 0))
+                      (set! i (+ i 4)))
+                    (return 0)))))))
+        (return 1)))))
+
+;; Canonical ObjectMeta validator for this profile (os-fs-decode-obj-meta ranges, zero tags and zero attrs).
+(def xa-afs-meta-src ()
+  '(;; Validates the canonical ObjectMeta at b[off..) and returns its exact encoded length, or -1.
+    (def afs_meta_check ((b (slice u8)) (off i64)) -> i64
+      (if (or (< off 0) (> off (len b)) (> 96 (- (len b) off))) (return -1))
+      (let* ((oid i64 (load-u64 b off))
+             (ty i64 (load-u16 b (+ off 40)))
+             (cls i64 (at b (+ off 42)))
+             (sld i64 (at b (+ off 43)))
+             (sks i64 (at b (+ off 44)))
+             (fgn i64 (at b (+ off 45)))
+             (pep i64 (load-u64 b (+ off 46)))
+             (own i64 (load-u64 b (+ off 54)))
+             (sz i64 (load-u64 b (+ off 62)))
+             (cms i64 (load-u64 b (+ off 70)))
+             (ums i64 (load-u64 b (+ off 78)))
+             (rev i64 (load-u64 b (+ off 86)))
+             (ll i64 (load-u16 b (+ off 94)))
+             (lim i64 4503599627370495))
+        (if (or (< oid 1) (> oid lim) (< pep 1) (> pep lim) (< own 1) (> own lim) (< rev 1) (> rev lim)) (return -1))
+        (if (or (u> sz lim) (u> cms lim) (u> ums lim)) (return -1))
+        (if (or (> cls 3) (> sld 1) (> sks 63) (> fgn 1)) (return -1))
+        (if (or (< ty 1) (> ty 2048) (!= (bit-and ty (- ty 1)) 0)) (return -1))
+        (if (or (> ll 256) (> (+ 100 ll) (- (len b) off))) (return -1))
+        (let ((i i64 0)
+              (seg i64 0)
+              (lo i64 (+ off 96)))
+          (if (> ll 0)
+            (progn
+              (if (or (= (at b lo) 47) (= (at b (+ lo (- ll 1))) 47)) (return -1))
+              (while (<= i ll)
+                (if (or (= i ll) (= (at b (+ lo i)) 47))
+                  (let ((sl i64 (- i seg)))
+                    (if (= sl 0) (return -1))
+                    (if (and (= sl 1) (= (at b (+ lo seg)) 46)) (return -1))
+                    (if (and (= sl 2) (= (at b (+ lo seg)) 46) (= (at b (+ lo (+ seg 1))) 46)) (return -1))
+                    (set! seg (+ i 1)))
+                  (let ((c i64 (at b (+ lo i))))
+                    (if (or (< c 32) (> c 126) (= c 92)) (return -1))))
+                (set! i (+ i 1)))))
+          (if (or (!= (load-u16 b (+ lo ll)) 0) (!= (load-u16 b (+ lo (+ ll 2))) 0)) (return -1))
+          (return (+ 100 ll)))))))
+
+;; Caller-visible read/query/snapshot-read predicate: os-acc-visible-mode-ok, os-acc-obj-target-ok and the class and
+;; scope parts of os-acc-obj-common-ok (kernel-held lifecycle, lease and epoch inputs are checked by the kernel).
+(def xa-afs-visible-src ()
+  '(;; args: caller_dom, obj_owner, conf_cls, sealed, cap_ops, req_mask (1, 33 or 17), cap_sinks, obj_sinks,
+    ;; cap_types, obj_type, cap_max_cls, cap_flags, target_obj_id (13 x i64 = 104 B). Returns 1 visible, 0 denied.
+    (def afs_visible ((args (slice u8))) -> i64
+      (if (< (len args) 104) (return 0))
+      (let* ((caller i64 (load-u64 args 0))
+             (owner i64 (load-u64 args 8))
+             (cls i64 (load-u64 args 16))
+             (sealed i64 (load-u64 args 24))
+             (ops i64 (load-u64 args 32))
+             (req i64 (load-u64 args 40))
+             (csk i64 (load-u64 args 48))
+             (osk i64 (load-u64 args 56))
+             (ctypes i64 (load-u64 args 64))
+             (oty i64 (load-u64 args 72))
+             (mcls i64 (load-u64 args 80))
+             (flags i64 (load-u64 args 88))
+             (oid i64 (load-u64 args 96)))
+        (if (or (< ctypes 1) (> ctypes 4095) (< flags 0) (> flags 7) (< mcls 0) (> mcls 3)) (return 0))
+        (if (or (< cls 0) (> cls 3) (> cls mcls) (< sealed 0) (> sealed 1)) (return 0))
+        (if (= (bit-and flags 2) 2) (return 0))
+        (if (and (>= cls 2) (!= caller owner)) (return 0))
+        (if (or (< owner 1) (> owner 4503599627370495)) (return 0))
+        (if (or (< oid 1) (> oid 4503599627370495)) (return 0))
+        (if (or (< oty 1) (> oty 2048) (!= (bit-and oty (- oty 1)) 0) (!= (bit-and ctypes oty) oty)) (return 0))
+        (if (not (or (= req 1) (= req 33) (= req 17))) (return 0))
+        (if (or (< ops 0) (> ops 63) (!= (bit-and ops req) req)) (return 0))
+        (if (or (< csk 0) (> csk 63) (< osk 0) (> osk 63)) (return 0))
+        (if (or (!= (bit-and csk 1) 1) (!= (bit-and osk 1) 1)) (return 0))
+        (return 1)))))
+
+;; Storage mutation predicate: os-acc-fs-op-ok, os-acc-fs-target-ok and the class/scope parts of os-acc-obj-common-ok.
+(def xa-afs-mutate-src ()
+  '(;; args: caller_dom, obj_owner, conf_cls, sealed, cap_ops, cap_sinks, cap_flags, cap_max_cls, new_cls, new_sealed,
+    ;; old_sinks, new_sinks, old_foreign, new_foreign, space_min_cls, dom_hwm, dom_fhwm, dom_sinks_ceil, req_op,
+    ;; cap_types, obj_type, target_obj_id (22 x i64 = 176 B). Returns 1 allowed, 0 denied.
+    (def afs_mutate_ok ((args (slice u8))) -> i64
+      (if (< (len args) 176) (return 0))
+      (let* ((caller i64 (load-u64 args 0))
+             (owner i64 (load-u64 args 8))
+             (cls i64 (load-u64 args 16))
+             (sealed i64 (load-u64 args 24))
+             (ops i64 (load-u64 args 32))
+             (csk i64 (load-u64 args 40))
+             (flags i64 (load-u64 args 48))
+             (mcls i64 (load-u64 args 56))
+             (ncls i64 (load-u64 args 64))
+             (nsld i64 (load-u64 args 72))
+             (osk i64 (load-u64 args 80))
+             (nsk i64 (load-u64 args 88))
+             (ofg i64 (load-u64 args 96))
+             (nfg i64 (load-u64 args 104))
+             (smin i64 (load-u64 args 112))
+             (hwm i64 (load-u64 args 120))
+             (fhwm i64 (load-u64 args 128))
+             (ceil i64 (load-u64 args 136))
+             (req i64 (load-u64 args 144))
+             (ctypes i64 (load-u64 args 152))
+             (oty i64 (load-u64 args 160))
+             (oid i64 (load-u64 args 168)))
+        (if (or (< ctypes 1) (> ctypes 4095) (< flags 0) (> flags 7) (< mcls 0) (> mcls 3)) (return 0))
+        (if (or (< cls 0) (> cls 3) (> cls mcls) (< sealed 0) (> sealed 1) (= (bit-and flags 2) 2)) (return 0))
+        (if (and (>= cls 2) (!= caller owner)) (return 0))
+        (if (not (or (= req 1) (= req 2) (= req 4) (= req 8) (= req 16) (= req 32))) (return 0))
+        (if (= oid 0)
+          (if (or (!= flags 0) (!= oty 0) (not (or (= req 2) (= req 8) (= req 16)))) (return 0))
+          (progn
+            (if (or (= req 16) (< oid 1) (> oid 4503599627370495)) (return 0))
+            (if (or (< oty 1) (> oty 2048) (!= (bit-and oty (- oty 1)) 0) (!= (bit-and ctypes oty) oty))
+              (return 0))))
+        (if (or (< ops 0) (> ops 63) (!= (bit-and ops req) req)) (return 0))
+        (if (or (< csk 0) (> csk 63) (< osk 0) (> osk 63) (< nsk 0) (> nsk 63) (< ceil 0) (> ceil 63)) (return 0))
+        (if (or (< ncls 0) (> ncls 3) (< smin 0) (> smin 3) (< nsld 0) (> nsld 1)) (return 0))
+        (if (or (< ofg 0) (> ofg 1) (< nfg 0) (> nfg 1) (< hwm 0) (> hwm 4) (< fhwm 0) (> fhwm 4)) (return 0))
+        (if (and (= cls 2) (!= caller owner) (!= req 1)) (return 0))
+        (if (and (or (= req 1) (= req 32)) (or (!= (bit-and csk 1) 1) (!= (bit-and osk 1) 1))) (return 0))
+        (if (and (or (= req 2) (= req 4) (= req 8)) (or (!= sealed 0) (!= nsld 0))) (return 0))
+        (if (or (= req 2) (= req 4))
+          (if (or (< ncls hwm) (< ncls smin) (> ncls mcls) (!= (bit-and nsk (bit-and osk ceil)) nsk)
+                  (and (>= fhwm 2) (!= nfg 1)))
+            (return 0)))
+        (if (= req 2)
+          (if (or (< ncls cls) (and (= ofg 1) (!= nfg 1)) (and (>= ncls 2) (!= caller owner))) (return 0)))
+        (if (= req 4)
+          (if (or (!= (bit-and flags 2) 0) (!= caller owner) (!= cls ncls) (!= ofg 0)) (return 0)))
+        (if (and (= req 8) (>= hwm 2) (< cls hwm)) (return 0))
+        (return 1)))))
+
+;; Picks the named routines out of a quoted Typed Alien-S source list (shared leaves are included once).
+(def xa-afs-pick (forms names acc)
+  (cond
+    ((null forms) (reverse acc))
+    ((member (nth 1 (car forms)) names) (xa-afs-pick (cdr forms) names (cons (car forms) acc)))
+    (t (xa-afs-pick (cdr forms) names acc))))
+
+;; Closed Capstone storage leaf group: the shared SHA-256/AOSB1 and CRC32C leaves plus the AlienFS storage leaves.
+(def xa-afs-mod-src ()
+  (append (xa-cap-sha256-k-src) (xa-cap-sha256-core-src)
+          (xa-afs-pick (xa-cap-sha256-api-src) '(cap_sha256 cap_aosb1_leaf) nil)
+          (xa-afs-pick (xa-cap-crc-boot-src) '(cap_crc32c) nil)
+          (xa-afs-frame-src) (xa-afs-plan-src) (xa-afs-index-src) (xa-afs-meta-src)
+          (xa-afs-visible-src) (xa-afs-mutate-src)))
+
+;; Routine names of the closed group in emission order.
+(def xa-afs-names (routines acc)
+  (if (null routines) (reverse acc)
+    (xa-afs-names (cdr routines) (cons (car (xa-air-rt-parse-routine-hdr (car routines))) acc))))
+
+;; Name of a per-function x86-64 IR list: its first string label after any align32 padding.
+(def xa-afs-x64-fn-name (ir)
+  (cond
+    ((null ir) "")
+    ((and (equal (car (car ir)) 0) (stringp (nth 1 (car ir)))) (nth 1 (car ir)))
+    (t (xa-afs-x64-fn-name (cdr ir)))))
+
+;; Appends a zero-byte `<name>.end` label to every function so sizes exclude alignment padding and the trap.
+(def xa-afs-x64-end-labels (irs acc)
+  (if (null irs) (reverse acc)
+    (xa-afs-x64-end-labels (cdr irs)
+      (cons (xa-append-fast (car irs) (list (list 0 (cat (xa-afs-x64-fn-name (car irs)) ".end")))) acc))))
+
+;; True when an x86-64 IR instruction is an indirect call/jump (`call-r` 59, `jmp-r` 60) or a direct call (9) whose
+;; target is neither a leaf of the closed group nor the in-blob `rt_prim_oob` trap.
+(def xa-afs-x64-bad-edge-p (ir names)
+  (cond
+    ((null ir) nil)
+    ((member (car (car ir)) '(59 60)) t)
+    ((and (equal (car (car ir)) 9) (not (or (member (nth 1 (car ir)) names) (equal (nth 1 (car ir)) "rt_prim_oob")))) t)
+    (t (xa-afs-x64-bad-edge-p (cdr ir) names))))
+
+;; Label address in an x86-64 (`a64` nil) or AArch64 (`a64` t) label table, or nil when absent.
+(def xa-afs-lbl (nm tbl a64)
+  (if a64 (xa-be-a64-lookup-lbl nm tbl nil) (xa-lbl-get-val nm tbl)))
+
+;; `name offset size` map lines (offsets from the blob base, sizes from the function's end label).
+(def xa-afs-map (names tbl base a64 acc)
+  (if (null names) acc
+    (let* ((nm (car names))
+           (s (xa-afs-lbl nm tbl a64))
+           (e (xa-afs-lbl (cat nm ".end") tbl a64)))
+      (if (or (null s) (null e) (< e s) (< s base))
+        (error (cat "Missing or misplaced storage leaf: " nm))
+        (xa-afs-map (cdr names) tbl base a64 (cat acc nm " " (str (- s base)) " " (str (- e s)) "\n"))))))
+
+;; Sized ELF symbol stanzas for the wrapper: `.globl`, `.type` (`@function` or `%function`), `.set` and `.size`.
+(def xa-afs-sym-stanzas (names tbl base sym tyname acc)
+  (if (null names) acc
+    (let* ((nm (car names))
+           (s (xa-lbl-get-val nm tbl))
+           (e (xa-lbl-get-val (cat nm ".end") tbl)))
+      (xa-afs-sym-stanzas (cdr names) tbl base sym tyname
+        (cat acc ".globl " nm "\n.type " nm ", " tyname "\n.set " nm ", " sym "+" (str (- s base)) "\n.size " nm ", "
+             (str (- e s)) "\n")))))
+
+;; Encodes the flattened x86-64 code (with `pre` leading bytes before `_start`) and returns (elf-core base size).
+(def xa-afs-x64-core (ir pre)
+  (let* ((trap (list (list 0 "rt_prim_oob") (list 48 (cat (bytes-byte 15) (bytes-byte 11)))))
+         (head (if (fx= pre 0) '((0 "_start")) (list (list 48 (xa-afs-zeros pre)) '(0 "_start"))))
+         (core (xa-emit-elf-core (append head ir trap) nil 0))
+         (tbl (nth 4 core)))
+    (list core (xa-lbl-get-val "_start" tbl) (nth 2 core) tbl)))
+
+;; `n` zero bytes.
+(def xa-afs-zeros (n)
+  (if (fx<= n 0) "" (cat (bytes-byte 0) (xa-afs-zeros (fx- n 1)))))
+
+;; C parameter list text of one Typed Alien-S parameter: slices flatten to (pointer, length), i64 to int64_t.
+(def xa-afs-c-param (p)
+  (let ((nm (str (car p)))
+        (ty (nth 1 p)))
+    (cond
+      ((eq ty 'i64) (cat "int64_t " nm))
+      ((and (pairp ty) (pairp (cddr ty))) (cat "uint8_t *" nm ", int64_t " nm "_len"))
+      (t (cat "const uint8_t *" nm ", int64_t " nm "_len")))))
+
+;; Comma-joined C parameter list of a routine's parameter forms.
+(def xa-afs-c-params (ps acc)
+  (if (null ps) acc
+    (xa-afs-c-params (cdr ps) (if (equal acc "") (xa-afs-c-param (car ps)) (cat acc ", " (xa-afs-c-param (car ps)))))))
+
+;; One generated C prototype per routine of the closed group, in emission order (the routine/export manifest).
+(def xa-afs-c-protos (forms acc)
+  (if (null forms) acc
+    (let ((f (car forms)))
+      (xa-afs-c-protos (cdr forms) (cat acc "int64_t " (str (nth 1 f)) "(" (xa-afs-c-params (nth 2 f) "") ");\n")))))
+
+;; Generated C header declaring every storage leaf with the SysV/AAPCS64 raw integer and pointer/length ABI.
+(def xa-afs-c-header ()
+  (cat "/* Auto-generated by xa-afs-emit (examples/alien_os/unified_x64/capstone_fs_leaves.aln) -- DO NOT EDIT. */\n"
+       "#ifndef CAPSTONE_FS_LEAVES_H\n#define CAPSTONE_FS_LEAVES_H\n#include <stdint.h>\n"
+       (xa-afs-c-protos (xa-afs-mod-src) "") "#endif\n"))
+
+;; Rejects any AIR instruction or terminator carrying the privileged-op bit (1024) other than pure slice address
+;; arithmetic (`l.i64.to.ptr`, `l.ptr.to.i64`, `l.ptr.add`), and rejects any thread-context access.
+(def xa-afs-air-unpriv-op-ok (op)
+  (let* ((opstr (str op))
+         (info (xa-air-op-info op))
+         (flags (xa-air-v-op-flags info)))
+    (if (or (and (not (or (equal opstr "l.i64.to.ptr") (equal opstr "l.ptr.to.i64") (equal opstr "l.ptr.add")))
+                 (not (fx= (fxand flags 1024) 0)))
+            (equal opstr "l.tc.load") (equal opstr "l.tc.store"))
+      (error (cat "storage leaf emitted privileged AIR op: " opstr))
+      t)))
+
+;; Checks every instruction in one AIR-L block for unprivileged-only ops.
+(def xa-afs-air-unpriv-insts (insts i n)
+  (if (fx>= i n) t
+    (progn
+      (xa-afs-air-unpriv-op-ok (xa-air-inst-op (xa-air-v-inst-at insts i)))
+      (xa-afs-air-unpriv-insts insts (fx+ i 1) n))))
+
+;; Checks every block (instructions and terminator) of one AIR-L function for unprivileged-only ops.
+(def xa-afs-air-unpriv-blks (blocks b nb)
+  (if (fx>= b nb) t
+    (let* ((blk (xa-air-v-blk-at blocks b))
+           (insts (xa-air-blk-insts blk)))
+      (xa-afs-air-unpriv-insts insts 0 (xa-air-v-ninsts insts))
+      (xa-afs-air-unpriv-op-ok (xa-air-term-op (xa-air-blk-term blk)))
+      (xa-afs-air-unpriv-blks blocks (fx+ b 1) nb))))
+
+;; Checks every function in an AIR-L module for unprivileged-only ops.
+(def xa-afs-air-unpriv-funcs (funcs)
+  (if (null funcs) t
+    (let ((blocks (xa-air-fn-blocks (car funcs))))
+      (xa-afs-air-unpriv-blks blocks 0 (xa-air-v-nblks blocks))
+      (xa-afs-air-unpriv-funcs (cdr funcs)))))
+
+;; Verifies an AIR-L storage-leaf module (Typed Alien-S noguard C-ABI leaves) and enforces zero privileged AIR ops.
+(def xa-afs-verify-unpriv-air (m)
+  (let ((vr (xa-air-verify-mod-opts m t)))
+    (if (null (car vr)) (error "storage leaf AIR verification failed") (xa-afs-air-unpriv-funcs (xa-air-mod-funcs m)))))
+
+;; Lowers and verifies the storage leaves once, checks zero privileged AIR ops, compiles them with
+;; xa-be-x64-compile-mod-full-opts (allow-priv-p nil), checks an empty constant pool, no indirect or external edges and
+;; byte equality of the code span at two placements (64 B apart), then writes the raw ELF, the `.text.alien_fs` wrapper
+;; with sized symbols, the `name offset size` map, the x86-64 MIR dump and the generated C prototypes. Returns "ok".
+(def xa-afs-emit (raw wrapper dump header) !fs-rw
+  (let* ((routines (xa-air-rt-s-expand-mod (xa-afs-mod-src)))
+         (names (xa-afs-names routines nil))
+         (m (xa-os-kvm-check (xa-os-kvm-opt (xa-os-il-mod (xa-os-s-lower-and-verify routines "x86-64") 64))))
+         (_ (xa-afs-verify-unpriv-air m))
+         (labels (xa-os-s-build-labels routines (map)))
+         (res (xa-be-x64-compile-mod-full-opts m labels (xa-cmod-new) nil nil nil t))
+         (irs (if (xa-air-err-p res) (error (cdr res)) (nth 0 (cdr res))))
+         (ir (xa-os-kvm-flatten (xa-afs-x64-end-labels irs nil) t nil))
+         (c1 (xa-afs-x64-core ir 0))
+         (c2 (xa-afs-x64-core ir 64))
+         (core (nth 0 c1))
+         (base (nth 1 c1))
+         (size (nth 2 c1))
+         (tbl (nth 3 c1)))
+    (if (not (null (xa-cmod-xcmdata (nth 1 (cdr res))))) (error "storage leaves need a constant pool"))
+    (if (xa-afs-x64-bad-edge-p (xa-norm-insts ir) names) (error "storage leaves contain an indirect or external call"))
+    (if (not (or (equal base 4194480) (equal base 4194496))) (error "Unexpected x86-64 text base"))
+    (xa-write-elf-raw raw (cons (nth 1 core) (car core)))
+    (xa-write-elf-raw (cat raw ".b2") (cons (nth 1 (nth 0 c2)) (car (nth 0 c2))))
+    (let ((b1 (read-file raw))
+          (b2 (read-file (cat raw ".b2"))))
+      (if (not (equal (sub b1 (- base 4194304) (+ (- base 4194304) size))
+                      (sub b2 (- (nth 1 c2) 4194304) (+ (- (nth 1 c2) 4194304) size))))
+        (error "storage leaf code span differs between placements")))
+    (write-file (cat raw ".map") (xa-afs-map names tbl base nil ""))
+    (write-file dump (xa-sn-mir-dump irs routines))
+    (write-file header (xa-afs-c-header))
+    (write-file wrapper
+      (xa-afs-sym-stanzas names tbl base "capstone_fs_leaves" "@function"
+        (cat ".section .text.alien_fs,\"ax\",@progbits\n.balign 16\ncapstone_fs_leaves:\n"
+             ".incbin \"" (xa-sn-basename raw) "\"," (str (- base 4194304)) "," (str size) "\n"
+             ".section .note.GNU-stack,\"\",@progbits\n")))
+    "ok"))
+
+;; Compiles every lowered AIR-L function once to AArch64 MIR, returning (dump-entries-reversed ir-lists cmod).
+(def xa-afs-a64-compile (funcs lbls cmod tgt ents irs)
+  (if (null funcs) (list ents (reverse irs) cmod)
+    (let* ((afn (car funcs))
+           (old (xa-cmod-xcmdata cmod))
+           (res (xa-be-a64-compile-fn-with-tgt-sv-nhr afn lbls (map) cmod nil t tgt nil nil)))
+      (if (xa-air-err-p res) (error (cdr res))
+        (let* ((pl (cdr res))
+               (ir (nth 0 pl))
+               (cm (nth 1 pl))
+               (meta (nth 2 pl))
+               (jt (xa-dump-air-mir-extract-jtbls (xa-cmod-xcmdata cm) old nil (map) nil))
+               (ent (cat "(" (xa-ir-sexp-esc (xa-be-a64-fn-lbl (xa-air-fn-name afn) lbls)) " " (str (nth 1 meta)) " "
+                         (str (nth 2 meta)) (if (xa-air-v-has-attr-p (xa-air-fn-attrs afn) "noguard") " t\n" " nil\n")
+                         (xa-dump-air-a64-insts ir) " " (xa-dump-air-mir-jtbls-sexp jt)
+                         (xa-be-a64-mir-dump-ev-data afn ir (xa-cmod-xcmdata cm)) ")\n")))
+          (xa-afs-a64-compile (cdr funcs) lbls cm tgt (cons ent ents) (cons ir irs)))))))
+
+;; Name of a per-function AArch64 IR list: its first `(lbl name)` form.
+(def xa-afs-a64-fn-name (ir)
+  (cond
+    ((null ir) "")
+    ((and (eq (car (car ir)) 'lbl) (stringp (nth 1 (car ir)))) (nth 1 (car ir)))
+    (t (xa-afs-a64-fn-name (cdr ir)))))
+
+;; Concatenates the AArch64 function IR lists, each followed by a zero-byte `<name>.end` label.
+(def xa-afs-a64-flat (irs acc)
+  (if (null irs) acc
+    (xa-afs-a64-flat (cdr irs)
+      (xa-append-fast acc (xa-append-fast (car irs) (list (list 'lbl (cat (xa-afs-a64-fn-name (car irs)) ".end"))))))))
+
+;; True when a form is a widened `*-far` branch, a placement-dependent page/literal addressing pseudo-op, an
+;; indirect branch, or a `bl` whose target is neither a leaf of the closed group nor the in-blob trap.
+(def xa-afs-a64-banned-p (forms names)
+  (cond
+    ((null forms) nil)
+    ((and (eq (car (car forms)) 'bl) (not (or (member (nth 1 (car forms)) names) (equal (nth 1 (car forms)) "rt_prim_oob"))))
+     t)
+    ((member (car (car forms))
+             '(bcond-far cbz-far cbnz-far tbz-far tbnz-far adrp-lbl adrp-add-lbl adrp-ldr-lbl adrp-str-lbl u64-lbl
+               addr adr-lbl adr-lbl-add adr-ldr-x adr-str-x adr-ldr-w adr-ldr-h adr-ldr-b adr-str-w adr-str-h adr-str-b
+               blr br))
+     t)
+    (t (xa-afs-a64-banned-p (cdr forms) names))))
+
+;; Sized `%function` symbol stanzas for the AArch64 wrapper (code base 4194480 = vbase + 176).
+(def xa-afs-a64-stanzas (names lbls acc)
+  (if (null names) acc
+    (let* ((nm (car names))
+           (s (xa-be-a64-lookup-lbl nm lbls nil))
+           (e (xa-be-a64-lookup-lbl (cat nm ".end") lbls nil)))
+      (xa-afs-a64-stanzas (cdr names) lbls
+        (cat acc ".globl " nm "\n.type " nm ", %function\n.set " nm ", capstone_fs_leaves+" (str (- s 4194480)) "\n.size "
+             nm ", " (str (- e s)) "\n")))))
+
+;; Acceptance preflight of a flattened AArch64 form list at `vbase`: the layout fixpoint must return the very same
+;; forms (no `*-far` widening or rewrite) and no banned form may appear. Returns the layout or nil.
+(def xa-afs-a64-accept (forms vbase names)
+  (let ((lay (xa-be-a64-layout-code-fixpoint forms 176 vbase)))
+    (if (and (eq (nth 2 lay) forms) (not (xa-afs-a64-banned-p forms names))) lay nil)))
+
+;; Negative control: a `tbz` whose target sits beyond +32 KiB in the final layout must be rejected before any
+;; dump/encoding pair is accepted. Returns "ok" when the preflight refuses it.
+(def xa-afs-a64-far-selftest ()
+  (let ((forms (list '(lbl "_start") '(tbz 0 0 "far") (list 'zeros 33000) '(lbl "far") '(ret))))
+    (if (null (xa-afs-a64-accept forms 4194304 nil)) "ok" "far tbz accepted")))
+
+;; Lays out and encodes the checked AArch64 forms at `vbase` into a two-phdr ELF (64 + 2 * 56 = 176 B of headers, so
+;; code starts at file offset 176); errors if the acceptance preflight fails. Returns (bytes labels code-end).
+(def xa-afs-a64-image (forms vbase names)
+  (let* ((lay (xa-afs-a64-accept forms vbase names))
+         (_ (if (null lay) (error "AArch64 storage leaf layout rewrote a form or holds a banned form") t))
+         (sz (nth 0 lay))
+         (lbls (nth 1 lay)))
+    (list (->> nil
+            (xa-be-a64-push-ehdr (xa-be-a64-lookup-lbl "_start" lbls t) 2)
+            (xa-be-a64-push-phdr 5 0 vbase sz sz 65536)
+            (xa-be-a64-push-phdr 6 0 (+ vbase 1048576) 0 4096 65536)
+            (xa-be-a64-encode-loop forms 176 vbase lbls)
+            reverse)
+          lbls sz)))
+
+;; Lowers the storage leaves once for AArch64, compiles each function once, rejects any constant pool, widened
+;; `*-far` branch or page-addressing form, checks byte equality of the encoded span at two bases (64 KiB + 64 B apart,
+;; so a page-offset-dependent `adrp` pair would change bytes), and
+;; writes the raw AArch64 image, its `name offset size` map, a `%function`-sized wrapper and the `-v2` MIR dump of the
+;; same forms. Returns "ok".
+(def xa-afs-emit-a64 (raw wrapper dump) (!fs-rw !jit !io !try)
+  (let* ((routines (xa-air-rt-s-expand-mod (xa-afs-mod-src)))
+         (names (xa-afs-names routines nil))
+         (m0 (xa-air-rt-lower-mod "alien_s_a64" routines "aarch64"))
+         (opt (xa-air-opt-l-mod m0))
+         (lmod (if (xa-air-err-p opt) (error (cdr opt)) (cdr opt)))
+         (_ (xa-afs-verify-unpriv-air lmod))
+         (lbls (xa-dump-air-a64-s-lbls routines (map)))
+         (cr (xa-afs-a64-compile (xa-air-mod-funcs lmod) lbls (xa-cmod-new) (xa-air-ra-target-a64) nil nil))
+         (forms (xa-append-fast (cons '(lbl "_start") (xa-afs-a64-flat (nth 1 cr) nil))
+                                '((lbl "rt_prim_oob") (brk 0))))
+         (i1 (xa-afs-a64-image forms 4194304 names))
+         (i2 (xa-afs-a64-image forms 4259904 names)))
+    (if (not (null (xa-cmod-xcmdata (nth 2 cr)))) (error "AArch64 storage leaves need a constant pool"))
+    (xa-write-elf-raw raw (cons (nth 2 i1) (nth 0 i1)))
+    (xa-write-elf-raw (cat raw ".b2") (cons (nth 2 i2) (nth 0 i2)))
+    (let ((b1 (read-file raw))
+          (b2 (read-file (cat raw ".b2"))))
+      (if (not (equal (sub b1 176 (nth 2 i1)) (sub b2 176 (nth 2 i2))))
+        (error "AArch64 storage leaf code span differs between bases")))
+    (write-file (cat raw ".map") (xa-afs-map names (nth 1 i1) 4194480 t ""))
+    (write-file wrapper
+      (xa-afs-a64-stanzas names (nth 1 i1)
+        (cat ".section .text.alien_fs,\"ax\",%progbits\n.balign 16\ncapstone_fs_leaves:\n"
+             ".incbin \"" (xa-sn-basename raw) "\",176," (str (- (nth 2 i1) 176)) "\n"
+             ".section .note.GNU-stack,\"\",%progbits\n")))
+    (write-file dump (cat (xa-be-a64-mir-dump-head "a64-alien-s" nil lmod) "(\n" (xa-join-rev (cons ")" (car cr)))
+                          ")\n"))
+    "ok"))

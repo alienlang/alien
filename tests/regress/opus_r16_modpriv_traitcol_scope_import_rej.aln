@@ -1,0 +1,9 @@
+;; regress: modes=o1,o2,gc64k,eval,a64
+;; Opus R16 (Opus 5ecd84c6 MEDIUM): an unqualified import inside a module must not capture a call of a top-level trait
+;; method written in that module, exactly as a top-level import may not; before the fix mc called mb/bar (105).
+(trait (Foo a) (bar ((x a)) -> i64))
+(impl (Foo i64) (def bar ((x i64)) -> i64 (+ x 1)))
+(module mb (export bar) (def bar ((x i64)) -> i64 (+ x 100)))
+(module mc (export f) (import mb) (def f () -> i64 (bar 5)))
+(import mc)
+(def main () -> (list i64) (list (f) (bar 5)))

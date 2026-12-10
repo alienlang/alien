@@ -1,0 +1,162 @@
+#!/usr/bin/env alien-run
+;;; tests/compiler/mt6_licm_remat_test.aln -- AIR-L loop-invariant code motion + RA constant rematerialization gate
+;;; Checks, in order:
+;;;   1. `alien-compiler --call xa-air-opt-selftest` (LICM unit cases: hoists into preheaders, never hoists guarded or
+;;;      zero division, loads across a store or call, loops without a preheader, or GC-moved pointer bits).
+;;;   2. `alien-compiler --call xa-air-ra-bench-suite` (the `remat` group) and `--call xa-be-a64-remat-selftest` (the
+;;;      same fixtures through the real x86-64 and AArch64 MIR builders): constants live across calls rematerialize
+;;;      (pre-allocation split and spill-driven retry) with a strictly smaller frame and fewer GC slots, post-RA clean.
+;;;   3. `alien --emit-air-l -O2` on the loop corpus: the entry-header loop gets a `licm_pre` preheader holding the
+;;;      hoisted invariant arithmetic.
+;;;   4. Differential runs of the corpus (simple, nested, guarded division by zero, in-place vector stores, closure
+;;;      calls with constant arguments, f64 invariants, high register pressure): x86-64 -O1/-O2 (also under a 64 KiB
+;;;      GC heap) and AArch64 -O1/-O2 under qemu-aarch64 must print the expected values and agree with alien-eval.
+;;; Missing optional tools print [SKIP]. Usage: [COMPILER=...] [ALIEN=...] [EVAL=...] ./tests/compiler/mt6_licm_remat_test.aln [work-dir]
+
+(import str :as s)
+(import sh :as sh)
+(import testkit :as tk)
+
+;; Returns a non-empty environment variable value or the fallback.
+(def- env-or ((name str) (fallback str)) -> str !exec
+  (let ((v (sh/getenv name)))
+    (if (and (stringp v) (fx> (len v) 0)) v fallback)))
+
+;; Joins a directory and a file name.
+(def- join-path ((dir str) (name str)) -> str
+  (cat dir (cat "/" name)))
+
+;; First `n` elements of a list.
+(def- take-n ((xs list) (n i64) (acc list)) -> list
+  (if (or (null xs) (fx<= n 0)) (reverse acc) (take-n (cdr xs) (fx- n 1) (cons (car xs) acc))))
+
+;; The loop corpus: every top-level print is one checked line.
+(def- corpus-src () -> str
+  (cat
+    "(def- sumsq ((i i64) (n i64) (a i64) (b i64) (acc i64)) -> i64\n"
+    "  (if (fx< i n) (sumsq (fx+ i 1) n a b (fx+ acc (fx* (fx+ a b) i))) acc))\n"
+    "(def- inner ((j i64) (m i64) (i i64) (k i64) (acc i64)) -> i64\n"
+    "  (if (fx< j m) (inner (fx+ j 1) m i k (fx+ acc (fx* (fx* k 9) (fx+ i j)))) acc))\n"
+    "(def- outer ((i i64) (n i64) (m i64) (k i64) (acc i64)) -> i64\n"
+    "  (if (fx< i n) (outer (fx+ i 1) n m k (inner 0 m i k acc)) acc))\n"
+    "(def- divloop ((i i64) (n i64) (d i64) (acc i64)) -> i64\n"
+    "  (if (fx< i n) (divloop (fx+ i 1) n d (if (fx= d 0) acc (fx+ acc (fx+ (fx/ n d) i)))) acc))\n"
+    "(def- vloop ((v !i64-vec) (i i64) (n i64) (acc i64)) -> i64\n"
+    "  (if (fx< i n)\n"
+    "    (let* (((v2 !i64-vec) (i64-vec-set v 0 (fx+ (i64-vec-ref v 0) i)))\n"
+    "           (r (i64-vec-ref v2 0)))\n"
+    "      (vloop v2 (fx+ i 1) n (fx+ acc r)))\n"
+    "    acc))\n"
+    "(def h3 (a b c) (+ a b c))\n"
+    "(def- cl (f (n i64) (acc i64)) -> i64\n"
+    "  (if (fx<= n 0) acc\n"
+    "    (cl f (fx- n 1) (fx+ acc (+ (funcall f 1 2 3) (funcall f 4 5 6) (funcall f 1 2 3))))))\n"
+    "(def- dotr ((xs (vec f64)) (i i64) (n i64) (acc f64) (k f64)) -> f64\n"
+    "  (if (fx< i n) (dotr xs (fx+ i 1) n (+ acc (* (at xs (fxmod i 3)) (* k 2.5))) k) acc))\n"
+    "(def- hp ((i i64) (n i64) (a i64) (b i64) (c i64) (d i64) (e i64) (acc i64)) -> i64\n"
+    "  (if (fx< i n)\n"
+    "    (hp (fx+ i 1) n a b c d e (fx+ acc (fx+ (fx* a i) (fx+ (fx* b 3) (fx+ (fx* c d) (fx* e 7))))))\n"
+    "    acc))\n"
+    "(print (sumsq 0 2000000 3 4 0))\n"
+    "(print (outer 0 300 700 5 0))\n"
+    "(print (divloop 0 100000 0 0))\n"
+    "(print (divloop 0 100000 7 0))\n"
+    "(print (vloop (i64-vec-make 4 0) 0 50000 0))\n"
+    "(print (cl h3 200000 0))\n"
+    "(print (dotr (vec 1.0 2.0 3.0) 0 300000 0.0 2.0))\n"
+    "(print (hp 0 1000000 2 3 5 7 11 0))\n"))
+
+;; Expected output lines of the corpus (computed independently).
+(def- expected-lines () -> (list str)
+  (list "13999993000000" "4715550000" "0" "6428450000" "20833333325000" "5400000" "3000000.0" "1000120000000"))
+
+;; Prints one result line and returns 1 on failure, 0 otherwise.
+(def- report ((ok bool) (label str) (detail str)) -> i64 !io
+  (if ok
+    (progn (print (cat "[PASS] " label)) 0)
+    (progn (print (cat "[FAIL] " label ": " detail)) 1)))
+
+;; Runs a compiler `--call` self-test and checks that its printed result starts with `(t `.
+(def- check-call ((comp str) (fn-name str)) -> i64 (!io !exec)
+  (let* ((r (sh/exec-cmd (list comp "--call" fn-name) ""))
+         (out (s/rstrip-nl (at r 1))))
+    (report (and (fx= (at r 0) 0) (s/starts-with out "(t ")) fn-name (s/trunc out 400 "..."))))
+
+;; Text of the AIR-L function `name` (from its header to the next function header), or "".
+(def- func-text ((air str) (name str)) -> str
+  (let ((i (string-find air (cat "(func " (cat name " ")) 0)))
+    (if (fx< i 0)
+      ""
+      (let ((j (string-find air "\n  (func " (fx+ i 1))))
+        (sub air i (if (fx< j 0) (len air) j))))))
+
+;; Checks the emitted AIR-L: sumsq's entry loop has a licm_pre preheader holding the hoisted `(fx+ a b)` arithmetic.
+(def- check-ir ((alien str) (src str) (work str)) -> i64 (!io !fs !exec)
+  (let* ((out (join-path work "corpus.airl"))
+         (r (sh/exec-cmd (list alien "-O2" "--emit-air-l" "--file" src "--out" out) "")))
+    (if (not (fx= (at r 0) 0))
+      (report nil "emit-air-l" (cat (at r 1) (at r 2)))
+      (let* ((ft (func-text (read-file out) "sumsq"))
+             (pre (string-find ft "(block licm_pre" 0))
+             (ent (string-find ft "(block entry" 0))
+             (sar (string-find ft "(l.sar" 0)))
+        (report (and (fx>= pre 0) (fx> ent pre) (fx> sar pre) (fx< sar ent))
+                "ir: sumsq invariant (a+b)>>3 hoisted into licm_pre" (s/trunc ft 600 "..."))))))
+
+;; Compiles the corpus for one mode and returns its stdout lines, or a string error.
+(def- run-mode ((comp str) (backend str) (o2 bool) (gc bool) (qemu (? str)) (src str) (work str)) (!fs !exec)
+  (let* ((bin (join-path work (cat "corpus-" (cat backend (if o2 "-o2" "-o1")))))
+         (c (tk/compile-aln comp backend o2 src bin)))
+    (if (not (fx= (at c 0) 0))
+      (cat "compile failed: " (at c 2))
+      (let* ((argv0 (if gc (list bin "--gc-size" "65536") (list bin)))
+             (argv (if (null qemu) argv0 (cons qemu argv0)))
+             (r (sh/exec-cmd argv "")))
+        (if (fx= (at r 0) 0) (s/split-lines (s/rstrip-nl (at r 1))) (cat "run failed: " (at r 2)))))))
+
+;; Checks one mode against the expected lines and the alien-eval reference (when available).
+(def- check-mode ((label str) (res any) (ref any)) -> i64 !io
+  (cond
+    ((stringp res) (report nil label res))
+    ((not (equal res (expected-lines))) (report nil label (format-sexp res)))
+    ((and (pairp ref) (not (equal res ref))) (report nil label (cat "differs from alien-eval: " (format-sexp ref))))
+    (t (report t label ""))))
+
+;; alien-eval reference lines (its trailing echo of the last value dropped), or nil when alien-eval is missing.
+(def- eval-ref ((ev str) (src str)) (!io !fs-ro !exec)
+  (if (not (sh/exec-p ev))
+    (progn (print (cat "[SKIP] alien-eval reference: " (cat ev " not found"))) nil)
+    (let* ((r (sh/exec-cmd (list ev "--eval-file" src) ""))
+           (ls (s/split-lines (s/rstrip-nl (at r 1))))
+           (n (len (expected-lines))))
+      (if (fx< (len ls) n) nil (take-n ls n nil)))))
+
+;; Runs the differential matrix over every target/tier available on this host.
+(def- check-runs ((comp str) (ev str) (src str) (work str)) -> i64 (!io !fs !exec)
+  (let* ((ref (eval-ref ev src))
+         (qemu (sh/find-qemu-aarch64))
+         (f1 (check-mode "x86-64 -O1" (run-mode comp "x86-64" nil nil nil src work) ref))
+         (f2 (check-mode "x86-64 -O2" (run-mode comp "x86-64" t nil nil src work) ref))
+         (f3 (check-mode "x86-64 -O2 GC64K" (run-mode comp "x86-64" t t nil src work) ref))
+         (fa (if (null qemu)
+               (progn (print "[SKIP] aarch64 -O1/-O2: qemu-aarch64 not found") 0)
+               (fx+ (check-mode "aarch64 -O1" (run-mode comp "aarch64" nil nil qemu src work) ref)
+                    (check-mode "aarch64 -O2" (run-mode comp "aarch64" t nil qemu src work) ref)))))
+    (fx+ f1 (fx+ f2 (fx+ f3 fa)))))
+
+;; Entry point: runs every check and exits non-zero on any failure.
+(def xa-cli-main () -> i64 (!io !fs !exec)
+  (let* ((args (cdr (sys-argv)))
+         (work (if (pairp args) (car args) "build/mt6_licm_remat_test"))
+         (comp (env-or "COMPILER" "build/alien-compiler"))
+         (alien (env-or "ALIEN" "build/alien"))
+         (ev (env-or "EVAL" "build/alien-eval"))
+         (_m (sh/mkdir-p work))
+         (src (join-path work "corpus.aln"))
+         (_w (write-file src (corpus-src)))
+         (fails (fx+ (check-call comp "xa-air-opt-selftest")
+                  (fx+ (fx+ (check-call comp "xa-air-ra-bench-suite") (check-call comp "xa-be-a64-remat-selftest"))
+                    (fx+ (check-ir alien src work) (check-runs comp ev src work))))))
+    (if (fx= fails 0)
+      (progn (print "mt6_licm_remat_test: PASS") 0)
+      (progn (print (cat "mt6_licm_remat_test: FAIL (" (cat (str fails) " check(s))"))) 1))))

@@ -1,0 +1,1014 @@
+;;; Classical algebraic multigrid and symmetric V-cycle PCG for canonical SPD CSR.
+(module multigrid_amg
+  (export AmgHierarchy amghierarchy-complexity amghierarchy-matrices amghierarchy-prolongations
+          AmgResult amgresult-x amgresult-iterations amgresult-residual amgresult-factor
+          amgresult-complexity amgresult-converged
+          mg-amg-setup mg-amg-precondition mg-amg-solve mg-amg-pcg)
+  (import result :as res)
+  (import sparse_core :as sc)
+  (import sparse_amd :as sa)
+  (import sparse_direct :as sd)
+  (import multigrid_gmg :as g)
+
+  ;; An opaque checked hierarchy. The terminal level uses dense Cholesky or SGS.
+  (struct AmgHierarchy (levels (list Level)) (complexity f64))
+
+  ;; Reports the true residual and the last observed residual ratio.
+  (struct AmgResult (x f64-vec) (iterations int) (residual f64) (factor f64) (complexity f64) (converged bool))
+
+  ;; Diagonals are cached for smoothers; only nonterminal levels use transfers.
+  (struct Level (a sc/CsrMatrix) (diag f64-vec) (p sc/CsrMatrix) (pt sc/CsrMatrix) (chol f64-vec))
+
+  ;; Inline absolute value avoids cross-module calls in tight setup loops.
+  (defmacro fabsv (x) `(let ((_x ,x)) (if (f64< _x 0.0) (f64- 0.0 _x) _x)))
+
+  ;; The assembly budget also caps individual temporary CSR products.
+  (def- budget ((lim g/MultigridLimits)) -> i64
+    (sa/sparse-to-i64 (g/multigridlimits-max-nnz lim)))
+
+  ;; Inline strong-edge check matching the signed M-matrix / positive-only threshold bit-for-bit.
+  (defmacro strong-in (v cut)
+    `(let ((_v ,v) (_c ,cut))
+       (cond ((f64> _c 0.0) (not (f64> _v (f64- 0.0 _c))))
+             ((f64< _c 0.0) (not (f64< _v (f64- 0.0 _c))))
+             (t nil))))
+
+  ;; Fast scale-safe L2 norm matching sc/vec-norm2 bit-for-bit; it borrows v, so a uniquely owned vector stays
+  ;; reusable, and only the rare extreme-scale fallback runs sc/vec-norm2 on an exact copy.
+  (def- fast-norm2 ((v &f64-vec)) -> f64
+    (let ((d (f64-vec-dot v v)))
+      (if (and (f64> d 1.0e-200) (f64< d 1.0e200)) (f64sqrt d) (sc/vec-norm2 (f64-vec-scale v 1.0)))))
+
+  ;; A canonical CSR row permits a binary lookup without allocating a row map (hoisted vectors).
+  (def- lookup ((ix i32-vec) (av f64-vec) (j i64) (lo i64) (hi i64)) -> f64
+    (if (fx>= lo hi) 0.0
+      (let* ((mid (fxshr (fx+ lo hi) 1)) (c (i32-vec-ref ix mid)))
+        (cond ((fx= c j) (f64-vec-ref av mid))
+              ((fx< c j) (lookup ix av j (fx+ mid 1) hi))
+              (t (lookup ix av j lo mid))))))
+
+  ;; Tests numerical symmetry checking each upper-triangle mate once and verifying lower/upper nonzero counts match.
+  (def- sym-loop ((rp i32-vec) (ix i32-vec) (av f64-vec) (n i64) (i i64) (k i64) (end i64) (bal i64)) -> bool
+    (cond ((fx< k end)
+           (let ((j (i32-vec-ref ix k)) (v (f64-vec-ref av k)))
+             (cond
+               ((fx= j i) (sym-loop rp ix av n i (fx+ k 1) end bal))
+               ((f64= v 0.0) (sym-loop rp ix av n i (fx+ k 1) end bal))
+               ((fx< j i) (sym-loop rp ix av n i (fx+ k 1) end (fx- bal 1)))
+               (t (and (f64= v (lookup ix av i (i32-vec-ref rp j) (i32-vec-ref rp (fx+ j 1))))
+                       (sym-loop rp ix av n i (fx+ k 1) end (fx+ bal 1)))))))
+          (t (let ((i1 (fx+ i 1)))
+               (if (fx>= i1 n) (fx= bal 0)
+                 (sym-loop rp ix av n i1 end (i32-vec-ref rp (fx+ i1 1)) bal))))))
+
+  ;; Entry wrapper hoisting CSR fields out of symmetry verification.
+  (def- symmetric ((a sc/CsrMatrix)) -> bool
+    (let ((n (sc/csrmatrix-nrows a)) (rp (sc/csrmatrix-indptr a)))
+      (if (fx<= n 0) t (sym-loop rp (sc/csrmatrix-indices a) (sc/csrmatrix-data a) n 0 (i32-vec-ref rp 0) (i32-vec-ref rp 1) 0))))
+
+  ;; FastTwoSum detects downward rounding of a nonnegative addition. Move up one ULP only when needed.
+  (def- add-up ((a f64) (b f64)) -> f64
+    (let* ((s (f64+ a b)) (hi (if (f64< a b) b a)) (lo (if (f64< a b) a b))
+           (lost (f64- lo (f64- s hi))))
+      (if (f64> lost 0.0) (bits->f64 (+ (f64->bits s) 1)) s)))
+
+  ;; Bounds the exact off-diagonal absolute sum from above, preserving exact integer sums.
+  (def- offsum ((s f64) (ix i32-vec) (vals f64-vec) (i i64) (k i64) (end i64)) -> f64
+    (if (fx>= k end) s
+      (offsum (if (fx= i (i32-vec-ref ix k)) s (add-up s (fabsv (f64-vec-ref vals k))))
+        ix vals i (fx+ k 1) end)))
+
+  ;; Marks strictly dominant rows, or drops the certificate unless weak dominance is proved.
+  (def- dominance-loop ((rp i32-vec) (ix i32-vec) (av f64-vec) (d f64-vec) (i i64) (n i64) (seed !i32-vec)) -> i32-vec
+    (if (fx>= i n) seed
+      (let* ((s (offsum 0.0 ix av i (i32-vec-ref rp i) (i32-vec-ref rp (fx+ i 1))))
+             (di (f64-vec-ref d i)))
+        (cond ((or (not (sc/finite-p s)) (f64< di s)) (i32-vec-make 0 0))
+              ((f64> di s) (dominance-loop rp ix av d (fx+ i 1) n (i32-vec-set seed i 1)))
+              (t (dominance-loop rp ix av d (fx+ i 1) n seed))))))
+
+  ;; Copies packed graph state into a separately owned workspace in a BCE-eligible loop.
+  (def- dup-i32 ((src i32-vec) (i i64) (n i64) (dst !i32-vec)) -> !i32-vec
+    (if (fx>= i n) dst (dup-i32 src (fx+ i 1) n (i32-vec-set dst i (i32-vec-ref src i)))))
+
+  ;; Trims unused numeric assembly lanes while retaining the fill budget in a BCE-eligible loop.
+  (def- dup-f64 ((src f64-vec) (i i64) (n i64) (dst !f64-vec)) -> f64-vec
+    (if (fx>= i n) dst (dup-f64 src (fx+ i 1) n (f64-vec-set dst i (f64-vec-ref src i)))))
+
+  ;; Enqueues all initially strict rows into a single multi-source connectivity walk.
+  (def- seed-queue ((seed i32-vec) (q !i32-vec) (i i64) (w i64) (n i64)) -> (tuple i32-vec i64)
+    (cond ((fx>= i n) (vec q w))
+          ((fx= (i32-vec-ref seed i) 0) (seed-queue seed q (fx+ i 1) w n))
+          (t (seed-queue seed (i32-vec-set q w i) (fx+ i 1) (fx+ w 1) n))))
+
+  ;; Checks that every connected component touches a strictly dominant row (hoisted CSR arrays).
+  (def- flood ((rp i32-vec) (ix i32-vec) (av f64-vec) (q !i32-vec) (seen !i32-vec)
+               (head i64) (tail i64) (k i64) (end i64) (n i64)) -> bool
+    (cond ((fx= tail n) t)
+          ((fx< k end)
+           (let ((j (i32-vec-ref ix k)))
+             (if (or (fx= (i32-vec-ref seen j) 1) (f64= (f64-vec-ref av k) 0.0))
+               (flood rp ix av q seen head tail (fx+ k 1) end n)
+               (flood rp ix av (i32-vec-set q tail j) (i32-vec-set seen j 1) head (fx+ tail 1) (fx+ k 1) end n))))
+          ((fx= head tail) nil)
+          (t (let ((i (i32-vec-ref q head)))
+               (flood rp ix av q seen (fx+ head 1) tail (i32-vec-ref rp i) (i32-vec-ref rp (fx+ i 1)) n)))))
+
+  ;; Provides a cheap SPD certificate for ordinary graph Laplacians with anchored components.
+  (def- dominant-spd ((a sc/CsrMatrix) (d f64-vec)) -> bool
+    (let* ((n (f64-vec-len d)) (rp (sc/csrmatrix-indptr a)) (ix (sc/csrmatrix-indices a)) (av (sc/csrmatrix-data a))
+           (s (dominance-loop rp ix av d 0 n (i32-vec-make n 0))))
+      (if (fx= (i32-vec-len s) 0) nil
+        (let* ((qt (seed-queue s (i32-vec-make n 0) 0 0 n)) (w (at qt 1)))
+          (or (fx= w n) (and (fx> w 0)
+                             (flood rp ix av (dup-i32 (at qt 0) 0 n (i32-vec-make n 0))
+                                    (dup-i32 s 0 n (i32-vec-make n 0)) 0 w 0 0 n)))))))
+
+  ;; Falls back to bounded sparse Cholesky for non-dominant SPD matrices.
+  (def- certify ((a sc/CsrMatrix) (d f64-vec) (lim g/MultigridLimits)) -> (res/Result bool str)
+    (if (or (fx<= (sc/csrmatrix-nrows a) 32) (dominant-spd a d)) (res/Ok t)
+      (match (sd/sparse-chol-factor-opts a 'amd
+               (sa/make-sparsedirectlimits (g/multigridlimits-max-nodes lim) (budget lim) (budget lim) 33554432))
+        ((res/Err e) (res/Err (cat "multigrid: SPD certification failed: " e)))
+        ((res/Ok _) (res/Ok t)))))
+
+  ;; Finds the most negative off-diagonal (or largest positive when no negative edge) with hoisted arrays.
+  (def- strength-max ((neg f64) (pos f64) (ix i32-vec) (av f64-vec) (i i64) (k i64) (end i64)) -> f64
+    (if (fx>= k end) (if (f64> neg 0.0) neg (f64- 0.0 pos))
+      (let ((v (if (fx= (i32-vec-ref ix k) i) 0.0 (f64-vec-ref av k))))
+        (strength-max (if (f64< v (f64- 0.0 neg)) (f64- 0.0 v) neg) (if (f64> v pos) v pos)
+          ix av i (fx+ k 1) end))))
+
+  ;; Computes signed row threshold and emits directed strong edges in one L1-hot CPS pass over A.
+  (def- strengths-emit ((thr f64) (theta f64) (rp i32-vec) (ai i32-vec) (av f64-vec)
+                        (i i64) (k i64) (end i64) (n i64) (w i64)
+                        (cut !f64-vec) (sp !i32-vec) (six !i32-vec)) -> (tuple f64-vec i32-vec i32-vec i64)
+    (if (fx>= k end)
+      (strengths-rows theta rp ai av (fx+ i 1) n w cut sp six)
+      (let ((j (i32-vec-ref ai k)))
+        (if (and (not (fx= i j)) (strong-in (f64-vec-ref av k) thr))
+          (strengths-emit thr theta rp ai av i (fx+ k 1) end n (fx+ w 1) cut sp (i32-vec-set six w j))
+          (strengths-emit thr theta rp ai av i (fx+ k 1) end n w cut sp six)))))
+
+  ;; Single-pass threshold + strength-graph builder (keeps each row of A hot in L1 cache).
+  (def- strengths-rows ((theta f64) (rp i32-vec) (ai i32-vec) (av f64-vec) (i i64) (n i64) (w i64)
+                        (cut !f64-vec) (sp !i32-vec) (six !i32-vec)) -> (tuple f64-vec i32-vec i32-vec i64)
+    (if (fx>= i n) (vec cut (i32-vec-set sp n w) six w)
+      (let* ((lo (i32-vec-ref rp i)) (hi (i32-vec-ref rp (fx+ i 1)))
+             (thr (f64* theta (strength-max 0.0 0.0 ai av i lo hi))))
+        (strengths-emit thr theta rp ai av i lo hi n w (f64-vec-set cut i thr) (i32-vec-set sp i w) six))))
+
+  ;; Counts column frequencies for fast CSR transpose.
+  (def- tr-count ((ix i32-vec) (k i64) (nnz i64) (cnt !i32-vec)) -> !i32-vec
+    (if (fx>= k nnz) cnt
+      (let ((c (fx+ (i32-vec-ref ix k) 1)))
+        (tr-count ix (fx+ k 1) nnz (i32-vec-set cnt c (fx+ (i32-vec-ref cnt c) 1))))))
+
+  ;; Prefix-sums column counts into row pointers for fast CSR transpose.
+  (def- tr-prefix ((i i64) (nc i64) (acc i64) (tp !i32-vec)) -> i32-vec
+    (if (fx> i nc) tp
+      (let ((next (fx+ acc (i32-vec-ref tp i))))
+        (tr-prefix (fx+ i 1) nc next (i32-vec-set tp i next)))))
+
+  ;; Scatters one row of a unit-value pattern CSR transpose (for strength graph S -> S^T).
+  (def- tr-pat-row ((ai i32-vec) (row i64) (k i64) (end i64) (cur !i32-vec) (ti !i32-vec)
+                    (ap i32-vec) (nr i64)) -> i32-vec
+    (cond ((fx< k end)
+           (let* ((c (i32-vec-ref ai k)) (pos (i32-vec-ref cur c)))
+             (tr-pat-row ai row (fx+ k 1) end (i32-vec-set cur c (fx+ pos 1)) (i32-vec-set ti pos row) ap nr)))
+          (t (let ((r1 (fx+ row 1)))
+               (if (fx>= r1 nr) ti
+                 (tr-pat-row ai r1 end (i32-vec-ref ap (fx+ r1 1)) cur ti ap nr))))))
+
+  ;; Fast pattern-only transpose S -> S^T (avoids allocating and copying values when all weights are 1.0).
+  (def- fast-transpose-pat ((s sc/CsrMatrix)) -> sc/CsrMatrix
+    (let* ((nr (sc/csrmatrix-nrows s)) (nc (sc/csrmatrix-ncols s))
+           (ap (sc/csrmatrix-indptr s)) (ai (sc/csrmatrix-indices s)) (nnz (i32-vec-len ai))
+           (tp (tr-prefix 0 nc 0 (tr-count ai 0 nnz (i32-vec-make (fx+ nc 1) 0))))
+           (ti (if (fx<= nr 0) (i32-vec-make 0 0)
+                 (tr-pat-row ai 0 (i32-vec-ref ap 0) (i32-vec-ref ap 1)
+                   (dup-i32 tp 0 nc (i32-vec-make nc 0)) (i32-vec-make nnz 0) ap nr))))
+      (sc/make-csrmatrix nc nr tp ti (f64-vec-make nnz 1.0))))
+
+  ;; Scatters row values and column indices during numeric CSR transpose.
+  (def- tr-num-row ((ai i32-vec) (av f64-vec) (row i64) (k i64) (end i64) (cur !i32-vec) (ti !i32-vec) (tv !f64-vec)
+                    (ap i32-vec) (nr i64)) -> (values i32-vec f64-vec)
+    (cond ((fx< k end)
+           (let* ((c (i32-vec-ref ai k)) (pos (i32-vec-ref cur c)))
+             (tr-num-row ai av row (fx+ k 1) end (i32-vec-set cur c (fx+ pos 1))
+               (i32-vec-set ti pos row) (f64-vec-set tv pos (f64-vec-ref av k)) ap nr)))
+          (t (let ((r1 (fx+ row 1)))
+               (if (fx>= r1 nr) (values ti tv)
+                 (tr-num-row ai av r1 end (i32-vec-ref ap (fx+ r1 1)) cur ti tv ap nr))))))
+
+  ;; Fast 2-pass counting-sort numeric CSR transpose preserving exact ascending column order per row.
+  (def- fast-transpose ((a sc/CsrMatrix)) -> sc/CsrMatrix
+    (let* ((nr (sc/csrmatrix-nrows a)) (nc (sc/csrmatrix-ncols a))
+           (ap (sc/csrmatrix-indptr a)) (ai (sc/csrmatrix-indices a)) (av (sc/csrmatrix-data a)) (nnz (i32-vec-len ai))
+           (tp (tr-prefix 0 nc 0 (tr-count ai 0 nnz (i32-vec-make (fx+ nc 1) 0)))))
+      (if (fx<= nr 0)
+        (sc/make-csrmatrix nc nr tp (i32-vec-make 0 0) (f64-vec-make 0 0.0))
+        (bind ((ti i32-vec) (tv f64-vec))
+          (tr-num-row ai av 0 (i32-vec-ref ap 0) (i32-vec-ref ap 1)
+            (dup-i32 tp 0 nc (i32-vec-make nc 0)) (i32-vec-make nnz 0) (f64-vec-make nnz 0.0) ap nr)
+          (sc/make-csrmatrix nc nr tp ti tv)))))
+
+  ;; Converts rowwise strength edges and thresholds in one pass over A.
+  (def- build-strengths ((a sc/CsrMatrix) (theta f64)) -> (tuple f64-vec sc/CsrMatrix)
+    (let* ((n (sc/csrmatrix-nrows a)) (m (sc/csr-nnz a))
+           (res (strengths-rows theta (sc/csrmatrix-indptr a) (sc/csrmatrix-indices a) (sc/csrmatrix-data a)
+                  0 n 0 (f64-vec-make n 0.0) (i32-vec-make (fx+ n 1) 0) (i32-vec-make m 0)))
+           (w (at res 3)))
+      (vec (at res 0) (sc/make-csrmatrix n n (at res 1) (dup-i32 (at res 2) 0 w (i32-vec-make w 0)) (f64-vec-make w 1.0)))))
+
+  ;; Builds stable descending incoming-degree buckets using at most n entries per vector.
+  (def- buckets ((p i32-vec) (head !i32-vec) (next !i32-vec) (i i64) (high i64)) -> (tuple i32-vec i32-vec i64)
+    (if (fx< i 0) (vec head next high)
+      (let* ((d (fx- (i32-vec-ref p (fx+ i 1)) (i32-vec-ref p i))) (j (i32-vec-ref head d)))
+        (buckets p (i32-vec-set head d i) (i32-vec-set next i j) (fx- i 1) (if (fx> d high) d high)))))
+
+  ;; Marks undecided vertices that strongly depend on the selected C vertex as F.
+  (def- mark-f ((ix i32-vec) (k i64) (end i64) (c !i32-vec)) -> !i32-vec
+    (if (fx>= k end) c
+      (let ((j (i32-vec-ref ix k)))
+        (if (fx= (i32-vec-ref c j) 0)
+          (mark-f ix (fx+ k 1) end (i32-vec-set c j -1))
+          (mark-f ix (fx+ k 1) end c)))))
+
+  ;; First RS pass: greedily makes strong dependents fine in incoming-degree order (hoisted CSR arrays).
+  (def- split ((stp i32-vec) (sti i32-vec) (head i32-vec) (next i32-vec) (d i64) (i i64) (c !i32-vec)) -> !i32-vec
+    (cond ((fx< d 0) c)
+          ((fx< i 0) (let ((d1 (fx- d 1))) (split stp sti head next d1 (if (fx< d1 0) -1 (i32-vec-ref head d1)) c)))
+          ((not (fx= (i32-vec-ref c i) 0)) (split stp sti head next d (i32-vec-ref next i) c))
+          (t (let (((c1 !i32-vec) (i32-vec-set c i 1)))
+               (split stp sti head next d (i32-vec-ref next i)
+                 (mark-f sti (i32-vec-ref stp i) (i32-vec-ref stp (fx+ i 1)) c1))))))
+
+  ;; Intersection query used with a read-only snapshot of the first splitting pass.
+  (def- common-c ((ix i32-vec) (c i32-vec) (i i64) (j i64) (ei i64) (ej i64)) -> bool
+    (if (or (fx>= i ei) (fx>= j ej)) nil
+      (let ((x (i32-vec-ref ix i)) (y (i32-vec-ref ix j)))
+        (cond ((fx< x y) (common-c ix c (fx+ i 1) j ei ej))
+              ((fx> x y) (common-c ix c i (fx+ j 1) ei ej))
+              ((fx> (i32-vec-ref c x) 0) t)
+              (t (common-c ix c (fx+ i 1) (fx+ j 1) ei ej))))))
+
+  ;; Repairs strong F-F edges without a shared C neighbor (hoisted CSR arrays).
+  (def- repair ((sp i32-vec) (si i32-vec) (snap i32-vec) (n i64) (i i64) (k i64) (ri i64) (ei i64) (c !i32-vec)) -> !i32-vec
+    (cond ((fx>= i n) c)
+          ((or (fx> (i32-vec-ref c i) 0) (fx>= k ei))
+           (let ((i1 (fx+ i 1)))
+             (if (fx>= i1 n) c (repair sp si snap n i1 ei ei (i32-vec-ref sp (fx+ i1 1)) c))))
+          (t (let ((j (i32-vec-ref si k)))
+               (if (or (fx> (i32-vec-ref c j) 0)
+                       (common-c si snap ri (i32-vec-ref sp j) ei (i32-vec-ref sp (fx+ j 1))))
+                 (repair sp si snap n i (fx+ k 1) ri ei c)
+                 (let ((i1 (fx+ i 1)) ((c1 !i32-vec) (i32-vec-set c i 1)))
+                   (if (fx>= i1 n) c1 (repair sp si snap n i1 ei ei (i32-vec-ref sp (fx+ i1 1)) c1))))))))
+
+  ;; Assigns consecutive IDs to C rows; F rows keep the -1 sentinel.
+  (def- number-c ((c !i32-vec) (i i64) (n i64) (w i64)) -> (tuple i32-vec i64)
+    (cond ((fx>= i n) (vec c w))
+          ((fx< (i32-vec-ref c i) 0) (number-c c (fx+ i 1) n w))
+          (t (number-c (i32-vec-set c i w) (fx+ i 1) n (fx+ w 1)))))
+
+  ;; Computes direct-interpolation weight scaling with hoisted CSR arrays.
+  (def- interpolation-scale ((cut f64) (diag f64) (negative f64) (selected f64) (positive f64)
+                             (ai i32-vec) (av f64-vec) (c i32-vec) (i i64) (k i64) (end i64)) -> f64
+    (if (fx>= k end)
+      (if (f64< cut 0.0) (f64/ 1.0 diag) (f64/ (f64/ negative selected) (f64+ diag positive)))
+      (let* ((j (i32-vec-ref ai k)) (v (f64-vec-ref av k)))
+        (cond ((fx= i j) (interpolation-scale cut diag negative selected positive ai av c i (fx+ k 1) end))
+              ((f64< v 0.0)
+               (interpolation-scale cut diag (f64+ negative v)
+                 (if (and (fx>= (i32-vec-ref c j) 0) (strong-in v cut)) (f64+ selected v) selected)
+                 positive ai av c i (fx+ k 1) end))
+              (t (interpolation-scale cut diag negative selected (f64+ positive v) ai av c i (fx+ k 1) end))))))
+
+  ;; Sums the negative couplings for the caliber-one M-matrix formula (hoisted av).
+  (def- off-neg ((s f64) (av f64-vec) (k i64) (end i64)) -> f64
+    (if (fx>= k end) s
+      (let ((v (f64-vec-ref av k)))
+        (off-neg (if (f64< v 0.0) (f64- s v) s) av (fx+ k 1) end))))
+
+  ;; Sums weak positive off-diagonals to obtain the interpolation lump (hoisted ai, av).
+  (def- off-pos ((s f64) (ai i32-vec) (av f64-vec) (i i64) (k i64) (end i64)) -> f64
+    (if (fx>= k end) s
+      (let ((v (f64-vec-ref av k)))
+        (off-pos (if (and (f64> v 0.0) (not (fx= i (i32-vec-ref ai k)))) (f64+ s v) s) ai av i (fx+ k 1) end))))
+
+  ;; Chooses the largest-magnitude admissible C edge; ascending CSR breaks ties (hoisted ai, av).
+  (def- strongest-parent ((cut f64) (mag f64) (ai i32-vec) (av f64-vec) (c i32-vec) (k i64) (end i64) (best i64)) -> i64
+    (if (fx>= k end) best
+      (let* ((j (i32-vec-ref ai k)) (v (f64-vec-ref av k)) (m (fabsv v)))
+        (if (and (fx>= (i32-vec-ref c j) 0) (strong-in v cut) (f64> m mag))
+          (strongest-parent cut m ai av c (fx+ k 1) end k)
+          (strongest-parent cut mag ai av c (fx+ k 1) end best)))))
+
+  ;; Writes a canonical F row with hoisted CSR arrays.
+  (def- interp-lanes ((scale f64) (thr f64) (ap i32-vec) (ai i32-vec) (av f64-vec) (c i32-vec)
+                      (diag f64-vec) (cut f64-vec) (n i64) (single bool) (i i64) (k i64) (end i64) (w i64)
+                      (p !i32-vec) (ix !i32-vec) (v !f64-vec)) -> (tuple i32-vec i32-vec f64-vec i64)
+    (if (fx>= k end) (interp-rows ap ai av c diag cut n single (fx+ i 1) w p ix v)
+      (let* ((coarse (i32-vec-ref c (i32-vec-ref ai k))) (val (f64-vec-ref av k)))
+        (if (and (fx>= coarse 0) (strong-in val thr))
+          (interp-lanes scale thr ap ai av c diag cut n single i (fx+ k 1) end (fx+ w 1) p
+            (i32-vec-set ix w coarse) (f64-vec-set v w (f64- 0.0 (f64* val scale))))
+          (interp-lanes scale thr ap ai av c diag cut n single i (fx+ k 1) end w p ix v)))))
+
+  ;; F rows interpolate from strong C points, and C rows inject unchanged (hoisted CSR arrays).
+  (def- interp-rows ((ap i32-vec) (ai i32-vec) (av f64-vec) (c i32-vec) (diag f64-vec) (cut f64-vec) (n i64)
+                     (single bool) (i i64) (w i64) (p !i32-vec) (ix !i32-vec) (v !f64-vec))
+      -> (tuple i32-vec i32-vec f64-vec i64)
+    (let (((p1 !i32-vec) (i32-vec-set p i w)))
+      (cond ((fx>= i n) (vec p1 ix v w))
+            ((fx>= (i32-vec-ref c i) 0)
+             (interp-rows ap ai av c diag cut n single (fx+ i 1) (fx+ w 1) p1
+               (i32-vec-set ix w (i32-vec-ref c i)) (f64-vec-set v w 1.0)))
+            (t (let* ((k (i32-vec-ref ap i)) (end (i32-vec-ref ap (fx+ i 1)))
+                      (thr (f64-vec-ref cut i)) (di (f64-vec-ref diag i))
+                      (scale (interpolation-scale thr di 0.0 0.0 0.0 ai av c i k end)))
+                 (if single
+                   (let* ((parent (strongest-parent thr 0.0 ai av c k end -1))
+                          (val (f64-vec-ref av parent))
+                          (j (i32-vec-ref c (i32-vec-ref ai parent)))
+                          (weight (if (f64< thr 0.0) (f64- 0.0 (f64* val scale))
+                                    (f64/ (off-neg 0.0 av k end) (f64+ di (off-pos 0.0 ai av i k end))))))
+                     (interp-rows ap ai av c diag cut n single (fx+ i 1) (fx+ w 1) p1
+                       (i32-vec-set ix w j) (f64-vec-set v w weight)))
+                   (interp-lanes scale thr ap ai av c diag cut n single i k end w p1 ix v)))))))
+
+  ;; Allocates at most one interpolation entry per original stored nonzero.
+  (def- interpolation ((a sc/CsrMatrix) (d f64-vec) (cut f64-vec) (c i32-vec) (nc i64) (single bool)) -> sc/CsrMatrix
+    (let* ((n (sc/csrmatrix-nrows a)) (m (sc/csr-nnz a))
+           (it (interp-rows (sc/csrmatrix-indptr a) (sc/csrmatrix-indices a) (sc/csrmatrix-data a)
+                 c d cut n single 0 0 (i32-vec-make (fx+ n 1) 0) (i32-vec-make m 0) (f64-vec-make m 0.0)))
+           (w (at it 3)))
+      (sc/make-csrmatrix n nc (at it 0) (dup-i32 (at it 1) 0 w (i32-vec-make w 0)) (dup-f64 (at it 2) 0 w (f64-vec-make w 0.0)))))
+
+  ;; === Fused Single-Symbolic-Pass Gustavson CSR SpMM with In-Place Row Insertion Sort ===
+
+  ;; Fast O(nnz(A)) upper bound on C = A*B nonzeros & work: when work <= lim, skips sym-count completely!
+  (def- spmm-work-bound ((ai i32-vec) (bp i32-vec) (k i64) (nnza i64) (acc i64) (wlim i64)) -> i64
+    (if (fx>= k nnza) acc
+      (let* ((r (i32-vec-ref ai k)) (nxt (fx+ acc (fx- (i32-vec-ref bp (fx+ r 1)) (i32-vec-ref bp r)))))
+        (if (fx> nxt wlim) -1 (spmm-work-bound ai bp (fx+ k 1) nnza nxt wlim)))))
+
+  ;; Exact symbolic count fallback only when the O(nnz(A)) upper bound exceeds lim.
+  (def- sym-count ((bi i32-vec) (mark !i32-vec) (i i64) (q i64) (end i64) (cnt i64)
+                   (k i64) (aend i64) (ap i32-vec) (ai i32-vec) (bp i32-vec) (n i64) (lim i64)) -> i64
+    (cond ((fx< q end)
+           (let ((j (i32-vec-ref bi q)))
+             (if (fx= i (i32-vec-ref mark j))
+               (sym-count bi mark i (fx+ q 1) end cnt k aend ap ai bp n lim)
+               (sym-count bi (i32-vec-set mark j i) i (fx+ q 1) end (fx+ cnt 1) k aend ap ai bp n lim))))
+          ((fx> cnt lim) -1)
+          ((fx< k aend)
+           (let ((r (i32-vec-ref ai k)))
+             (sym-count bi mark i (i32-vec-ref bp r) (i32-vec-ref bp (fx+ r 1)) cnt (fx+ k 1) aend ap ai bp n lim)))
+          (t (let ((i1 (fx+ i 1)))
+               (if (fx>= i1 n) cnt
+                 (sym-count bi mark i1 0 0 cnt (i32-vec-ref ap i1) (i32-vec-ref ap (fx+ i1 1)) ap ai bp n lim))))))
+
+  ;; Insertion-sorts touched[0..nt) in ascending column order (short AMG rows, no double transpose).
+  (def- sort-ins ((key i64) (j i64) (touched !i32-vec)) -> !i32-vec
+    (if (fx< j 0) (i32-vec-set touched 0 key)
+      (let ((v (i32-vec-ref touched j)))
+        (if (fx> v key)
+          (sort-ins key (fx- j 1) (i32-vec-set touched (fx+ j 1) v))
+          (i32-vec-set touched (fx+ j 1) key)))))
+
+  ;; Runs insertion sort over touched[1..nt) in place.
+  (def- sort-touched ((p i64) (nt i64) (touched !i32-vec)) -> !i32-vec
+    (if (fx>= p nt) touched
+      (let ((key (i32-vec-ref touched p)))
+        (sort-touched (fx+ p 1) nt (sort-ins key (fx- p 1) touched)))))
+
+  ;; Inner Gustavson loop with direct params (zero struct-field tag checks) and 2x unroll.
+  (def- spmm-b ((av f64) (bi i32-vec) (bv f64-vec) (kb i64) (kend i64) (i i64) (nt i64)
+                (ka i64) (aend i64) (w i64) (nr i64) (ap i32-vec) (ai i32-vec) (avv f64-vec) (bp i32-vec)
+                (cp !i32-vec) (ci !i32-vec) (cd !f64-vec) (acc !f64-vec) (mark !i32-vec) (touched !i32-vec))
+      -> (tuple i32-vec i32-vec f64-vec i64)
+    (cond
+      ((fx<= (fx+ kb 2) kend)
+       (let* ((j0 (i32-vec-ref bi kb)) (p0 (f64* av (f64-vec-ref bv kb)))
+              (h0 (fx= (i32-vec-ref mark j0) i))
+              ((m1 !i32-vec) (if h0 mark (i32-vec-set mark j0 i)))
+              ((t1 !i32-vec) (if h0 touched (i32-vec-set touched nt j0)))
+              ((a1 !f64-vec) (f64-vec-set acc j0 (if h0 (f64+ (f64-vec-ref acc j0) p0) p0)))
+              (nt1 (if h0 nt (fx+ nt 1)))
+              (j1 (i32-vec-ref bi (fx+ kb 1))) (p1 (f64* av (f64-vec-ref bv (fx+ kb 1))))
+              (h1 (fx= (i32-vec-ref m1 j1) i))
+              ((m2 !i32-vec) (if h1 m1 (i32-vec-set m1 j1 i)))
+              ((t2 !i32-vec) (if h1 t1 (i32-vec-set t1 nt1 j1)))
+              ((a2 !f64-vec) (f64-vec-set a1 j1 (if h1 (f64+ (f64-vec-ref a1 j1) p1) p1)))
+              (nt2 (if h1 nt1 (fx+ nt1 1))))
+         (spmm-b av bi bv (fx+ kb 2) kend i nt2 ka aend w nr ap ai avv bp cp ci cd a2 m2 t2)))
+      ((fx< kb kend)
+       (let ((j (i32-vec-ref bi kb)) (p0 (f64* av (f64-vec-ref bv kb))))
+         (if (fx= (i32-vec-ref mark j) i)
+           (spmm-b av bi bv (fx+ kb 1) kend i nt ka aend w nr ap ai avv bp cp ci cd
+             (f64-vec-set acc j (f64+ (f64-vec-ref acc j) p0)) mark touched)
+           (spmm-b av bi bv (fx+ kb 1) kend i (fx+ nt 1) ka aend w nr ap ai avv bp cp ci cd
+             (f64-vec-set acc j p0) (i32-vec-set mark j i) (i32-vec-set touched nt j)))))
+      ((fx< ka aend)
+       (let ((kk (i32-vec-ref ai ka)))
+         (spmm-b (f64-vec-ref avv ka) bi bv (i32-vec-ref bp kk) (i32-vec-ref bp (fx+ kk 1))
+           i nt (fx+ ka 1) aend w nr ap ai avv bp cp ci cd acc mark touched)))
+      (t (spmm-emit i 0 nt w nr ap ai avv bp bi bv cp ci cd acc mark (sort-touched 1 nt touched)))))
+
+  ;; Emits sorted nonzero entries of row i directly into cp/ci/cd (zero intermediate packed-buffer copy).
+  (def- spmm-emit ((i i64) (te i64) (nt i64) (w i64) (nr i64)
+                   (ap i32-vec) (ai i32-vec) (avv f64-vec) (bp i32-vec) (bi i32-vec) (bv f64-vec)
+                   (cp !i32-vec) (ci !i32-vec) (cd !f64-vec) (acc !f64-vec) (mark !i32-vec) (touched !i32-vec))
+      -> (tuple i32-vec i32-vec f64-vec i64)
+    (if (fx< te nt)
+      (let* ((j (i32-vec-ref touched te)) (v (f64-vec-ref acc j)))
+        (if (f64= v 0.0)
+          (spmm-emit i (fx+ te 1) nt w nr ap ai avv bp bi bv cp ci cd acc mark touched)
+          (spmm-emit i (fx+ te 1) nt (fx+ w 1) nr ap ai avv bp bi bv cp
+            (i32-vec-set ci w j) (f64-vec-set cd w v) acc mark touched)))
+      (let* ((i1 (fx+ i 1)) ((cp1 !i32-vec) (i32-vec-set cp i1 w)))
+        (if (fx>= i1 nr)
+          (vec cp1 ci cd w)
+          (spmm-b 0.0 bi bv 0 0 i1 0 (i32-vec-ref ap i1) (i32-vec-ref ap (fx+ i1 1))
+            w nr ap ai avv bp cp1 ci cd acc mark touched)))))
+
+  ;; Computes canonical sorted CSR product A * B, skipping symbolic pass whenever O(nnz(A)) work bound <= lim.
+  (def- product ((a sc/CsrMatrix) (b sc/CsrMatrix) (lim i64)) -> (res/Result sc/CsrMatrix str)
+    (let* ((nr (sc/csrmatrix-nrows a))
+           (nc (sc/csrmatrix-ncols b))
+           (ap (sc/csrmatrix-indptr a))
+           (ai (sc/csrmatrix-indices a))
+           (av (sc/csrmatrix-data a))
+           (bp (sc/csrmatrix-indptr b))
+           (bi (sc/csrmatrix-indices b))
+           (bv (sc/csrmatrix-data b))
+           (wb (spmm-work-bound ai bp 0 (i32-vec-len ai) 0 (fx* lim 64))))
+      (if (fx< wb 0)
+        (res/Err "multigrid: Galerkin product exceeds entry or work budget")
+        (let ((cap
+                (cond
+                  ((fx<= wb lim) wb)
+                  ((fx<= nr 0) 0)
+                  (t
+                   (sym-count bi (i32-vec-make nc -1) 0 0 0 0 (i32-vec-ref ap 0) (i32-vec-ref ap 1)
+                     ap ai bp nr lim)))))
+          (cond
+            ((fx< cap 0)
+             (res/Err "multigrid: Galerkin product exceeds entry or work budget"))
+            ((fx<= nr 0)
+             (res/Ok (sc/make-csrmatrix 0 nc (i32-vec-make 1 0) (i32-vec-make 0 0) (f64-vec-make 0 0.0))))
+            (t
+             (let* ((out (spmm-b 0.0 bi bv 0 0 0 0 (i32-vec-ref ap 0) (i32-vec-ref ap 1) 0
+                           nr ap ai av bp (i32-vec-make (fx+ nr 1) 0) (i32-vec-make cap 0) (f64-vec-make cap 0.0)
+                           (f64-vec-make nc 0.0) (i32-vec-make nc -1) (i32-vec-make nc 0)))
+                    (w (at out 3)) (ci (at out 1)) (cd (at out 2)))
+               (res/Ok (sc/make-csrmatrix nr nc (at out 0)
+                         (if (fx= w cap) ci (dup-i32 ci 0 w (i32-vec-make w 0)))
+                         (if (fx= w cap) cd (dup-f64 cd 0 w (f64-vec-make w 0.0))))))))))))
+
+  ;; Merges sorted row i of raw and raw^T into 0.5*raw + 0.5*raw^T in one exact pass (matching csr-axpby bit-for-bit).
+  (def- sym-merge-row ((ai i32-vec) (av f64-vec) (bi i32-vec) (bv f64-vec)
+                       (ka i64) (ea i64) (kb i64) (eb i64) (w i64)
+                       (ap i32-vec) (bp i32-vec) (i i64) (n i64)
+                       (cp !i32-vec) (ci !i32-vec) (cd !f64-vec)) -> (tuple i32-vec i32-vec f64-vec i64)
+    (cond
+      ((and (fx< ka ea) (fx< kb eb))
+       (let ((ja (i32-vec-ref ai ka)) (jb (i32-vec-ref bi kb)))
+         (cond
+           ((fx< ja jb)
+            (let ((v (f64* 0.5 (f64-vec-ref av ka))))
+              (if (f64= v 0.0) (sym-merge-row ai av bi bv (fx+ ka 1) ea kb eb w ap bp i n cp ci cd)
+                (sym-merge-row ai av bi bv (fx+ ka 1) ea kb eb (fx+ w 1) ap bp i n cp (i32-vec-set ci w ja) (f64-vec-set cd w v)))))
+           ((fx> ja jb)
+            (let ((v (f64* 0.5 (f64-vec-ref bv kb))))
+              (if (f64= v 0.0) (sym-merge-row ai av bi bv ka ea (fx+ kb 1) eb w ap bp i n cp ci cd)
+                (sym-merge-row ai av bi bv ka ea (fx+ kb 1) eb (fx+ w 1) ap bp i n cp (i32-vec-set ci w jb) (f64-vec-set cd w v)))))
+           (t (let ((v (f64+ (f64* 0.5 (f64-vec-ref av ka)) (f64* 0.5 (f64-vec-ref bv kb)))))
+                (if (f64= v 0.0) (sym-merge-row ai av bi bv (fx+ ka 1) ea (fx+ kb 1) eb w ap bp i n cp ci cd)
+                  (sym-merge-row ai av bi bv (fx+ ka 1) ea (fx+ kb 1) eb (fx+ w 1) ap bp i n cp (i32-vec-set ci w ja) (f64-vec-set cd w v))))))))
+      ((fx< ka ea)
+       (let ((ja (i32-vec-ref ai ka)) (v (f64* 0.5 (f64-vec-ref av ka))))
+         (if (f64= v 0.0) (sym-merge-row ai av bi bv (fx+ ka 1) ea kb eb w ap bp i n cp ci cd)
+           (sym-merge-row ai av bi bv (fx+ ka 1) ea kb eb (fx+ w 1) ap bp i n cp (i32-vec-set ci w ja) (f64-vec-set cd w v)))))
+      ((fx< kb eb)
+       (let ((jb (i32-vec-ref bi kb)) (v (f64* 0.5 (f64-vec-ref bv kb))))
+         (if (f64= v 0.0) (sym-merge-row ai av bi bv ka ea (fx+ kb 1) eb w ap bp i n cp ci cd)
+           (sym-merge-row ai av bi bv ka ea (fx+ kb 1) eb (fx+ w 1) ap bp i n cp (i32-vec-set ci w jb) (f64-vec-set cd w v)))))
+      (t (let ((i1 (fx+ i 1)) ((cp1 !i32-vec) (i32-vec-set cp (fx+ i 1) w)))
+           (if (fx>= i1 n) (vec cp1 ci cd w)
+             (sym-merge-row ai av bi bv (i32-vec-ref ap i1) (i32-vec-ref ap (fx+ i1 1))
+               (i32-vec-ref bp i1) (i32-vec-ref bp (fx+ i1 1)) w ap bp i1 n cp1 ci cd))))))
+
+  ;; Explicitly removes roundoff asymmetry in the two sparse products, skipping full symmetry scan when budget permits direct merge.
+  (def- galerkin ((a sc/CsrMatrix) (p sc/CsrMatrix) (pt sc/CsrMatrix) (lim i64)) -> (res/Result sc/CsrMatrix str)
+    (match (product a p lim)
+      ((res/Err e) (res/Err e))
+      ((res/Ok ap)
+       (match (product pt ap lim)
+         ((res/Err e) (res/Err e))
+         ((res/Ok raw)
+          (let ((nnz (sc/csr-nnz raw)))
+            (cond ((not (sc/vec-finite-p (sc/csrmatrix-data raw))) (res/Err "multigrid: Galerkin overflow"))
+                  ((fx> nnz (fx/ lim 2))
+                   (if (symmetric raw) (res/Ok raw) (res/Err "multigrid: Galerkin symmetrization exceeds budget")))
+                  (t (let* ((rt (fast-transpose raw)) (n (sc/csrmatrix-nrows raw)) (cap (fx* 2 nnz))
+                            (rp1 (sc/csrmatrix-indptr raw)) (rp2 (sc/csrmatrix-indptr rt))
+                            (out (if (fx<= n 0) (vec (i32-vec-make 1 0) (i32-vec-make 0 0) (f64-vec-make 0 0.0) 0)
+                                   (sym-merge-row (sc/csrmatrix-indices raw) (sc/csrmatrix-data raw)
+                                     (sc/csrmatrix-indices rt) (sc/csrmatrix-data rt)
+                                     (i32-vec-ref rp1 0) (i32-vec-ref rp1 1) (i32-vec-ref rp2 0) (i32-vec-ref rp2 1)
+                                     0 rp1 rp2 0 n (i32-vec-make (fx+ n 1) 0) (i32-vec-make cap 0) (f64-vec-make cap 0.0))))
+                            (w (at out 3)))
+                       (res/Ok (sc/make-csrmatrix n n (at out 0)
+                                 (dup-i32 (at out 1) 0 w (i32-vec-make w 0))
+                                 (dup-f64 (at out 2) 0 w (f64-vec-make w 0.0)))))))))))))
+
+  ;; One Schur-complement entry of a dense Cholesky factor (at most 32 terms).
+  (def- chol-dot ((l f64-vec) (i i64) (j i64) (k i64) (n i64) (s f64)) -> f64
+    (if (fx>= k j) s
+      (chol-dot l i j (fx+ k 1) n (f64- s (f64* (f64-vec-ref l (fx+ (fx* i n) k)) (f64-vec-ref l (fx+ (fx* j n) k)))))))
+
+  ;; Uses a row-relative pivot floor with allowance for up to n rounded Schur-complement terms.
+  (def- cholesky ((a f64-vec) (l f64-vec) (i i64) (j i64) (n i64)) -> f64-vec
+    (if (fx>= i n) l
+      (let* ((k (fx+ (fx* i n) j)) (s (chol-dot l i j 0 n (f64-vec-ref a k))))
+        (if (fx= i j)
+          (let* ((diag0 (f64-vec-ref a k))
+                 (floor (f64* (f64* 1.0e-15 (f64 n)) diag0)))
+            (if (and (sc/finite-p s) (f64> diag0 0.0) (f64> s floor))
+              (let ((lii (f64sqrt s)))
+                (if (sc/finite-p (f64/ 1.0 lii)) (cholesky a (f64-vec-set l k lii) (fx+ i 1) 0 n)
+                  (f64-vec-make 0 0.0)))
+              (f64-vec-make 0 0.0)))
+          (cholesky a (f64-vec-set l k (f64/ s (f64-vec-ref l (fx* j (fx+ n 1))))) i (fx+ j 1) n)))))
+
+  ;; A placeholder matrix is never applied; an empty factor denotes the terminal SGS fallback.
+  (def- terminal ((a sc/CsrMatrix) (d f64-vec) (l f64-vec)) -> (list Level)
+    (list (make-level a d a a l)))
+
+  ;; Validates the positive diagonal required by Gauss-Seidel.
+  (def- positive ((d f64-vec) (i i64) (n i64)) -> bool
+    (or (fx>= i n)
+        (let ((v (f64-vec-ref d i)))
+          (and (f64> v 0.0) (sc/finite-p v) (positive d (fx+ i 1) n)))))
+
+  ;; Extracts diagonal vector directly from canonical CSR without calling sc/csr-diagonal validation.
+  (def- diag-extract ((rp i32-vec) (ix i32-vec) (av f64-vec) (i i64) (n i64) (out !f64-vec)) -> f64-vec
+    (if (fx>= i n) out
+      (let ((v (lookup ix av i (i32-vec-ref rp i) (i32-vec-ref rp (fx+ i 1)))))
+        (diag-extract rp ix av (fx+ i 1) n (f64-vec-set out i v)))))
+
+  ;; Builds one hierarchy level, stopping when the dense solve is cheap or no meaningful reduction is possible.
+  (def- levels ((a sc/CsrMatrix) (d f64-vec) (theta f64) (lim i64) (left i64) (single bool)) -> (res/Result (list Level) str)
+    (let ((n (sc/csrmatrix-nrows a)))
+      (cond
+        ((not (positive d 0 n)) (res/Err "multigrid: nonpositive diagonal"))
+        ((fx<= n 32)
+         (match (sc/csr-to-dense a)
+           ((res/Err e) (res/Err e))
+           ((res/Ok dense)
+            (let ((l (cholesky dense (f64-vec-make (fx* n n) 0.0) 0 0 n)))
+              (if (and (fx> (f64-vec-len l) 0) (sc/vec-finite-p l)) (res/Ok (terminal a d l))
+                (res/Err "multigrid: nonpositive Cholesky pivot"))))))
+        ((fx<= left 1) (res/Err "multigrid: algebraic depth limit"))
+        (t (let* ((st-pair (build-strengths a theta)) (cut (at st-pair 0)) (s (at st-pair 1))
+                  (st (fast-transpose-pat s)))
+             (coarsen a d s st cut theta lim left n single))))))
+
+  ;; Completes the two-pass C/F split and checks that recursive coarsening actually decreases the level size.
+  (def- coarsen ((a sc/CsrMatrix) (d f64-vec) (s sc/CsrMatrix) (st sc/CsrMatrix) (cut f64-vec)
+                  (theta f64) (lim i64) (left i64) (n i64) (single bool)) -> (res/Result (list Level) str)
+    (let* ((stp (sc/csrmatrix-indptr st)) (sti (sc/csrmatrix-indices st))
+           (sp (sc/csrmatrix-indptr s)) (si (sc/csrmatrix-indices s))
+           (order (buckets stp (i32-vec-make n -1) (i32-vec-make n -1) (fx- n 1) 0))
+           (head (at order 0)) (next (at order 1)) (high (at order 2))
+           (split0 (split stp sti head next high (i32-vec-ref head high) (i32-vec-make n 0)))
+           ((repaired !i32-vec) (if (fx<= n 0) (i32-vec-make 0 0)
+                                  (repair sp si split0 n 0 (i32-vec-ref sp 0) (i32-vec-ref sp 0) (i32-vec-ref sp 1)
+                                    (dup-i32 split0 0 n (i32-vec-make n 0)))))
+           (cs (number-c repaired 0 n 0))
+           (nc (at cs 1)))
+      (if (fx>= (fx* nc 4) (fx* n 3)) (res/Ok (terminal a d (f64-vec-make 0 0.0)))
+        (coarse-level a d (interpolation a d cut (at cs 0) nc single) theta lim left single))))
+
+  ;; Recurses on the Galerkin operator, storing both directions of the same transfer.
+  (def- coarse-level ((a sc/CsrMatrix) (d f64-vec) (p sc/CsrMatrix) (theta f64) (lim i64) (left i64) (single bool)) -> (res/Result (list Level) str)
+    (if (not (sc/vec-finite-p (sc/csrmatrix-data p)))
+      (res/Err "multigrid: non-finite prolongation")
+      (let ((pt (fast-transpose p)))
+        (match (galerkin a p pt lim)
+          ((res/Err e) (res/Err e))
+          ((res/Ok ac)
+           (let* ((nc (sc/csrmatrix-nrows ac))
+                  (dc (diag-extract (sc/csrmatrix-indptr ac) (sc/csrmatrix-indices ac)
+                        (sc/csrmatrix-data ac) 0 nc (f64-vec-make nc 0.0))))
+             (match (levels ac dc theta lim (fx- left 1) single)
+               ((res/Err e) (res/Err e))
+               ((res/Ok ls) (res/Ok (cons (make-level a d p pt (f64-vec-make 0 0.0)) ls))))))))))
+
+  ;; Computes the total number of stored operator entries for complexity reporting.
+  (def- total-nnz ((ls (list Level)) (sum i64)) -> i64
+    (if (null ls) sum (total-nnz (cdr ls) (fx+ sum (sc/csr-nnz (level-a (car ls)))))))
+
+  ;; Validates square finite symmetric CSR and certifies SPD before creating the hierarchy.
+  (def mg-amg-setup ((a sc/CsrMatrix) (theta f64) (lim g/MultigridLimits)) -> (res/Result AmgHierarchy str)
+    (let ((n (sc/csrmatrix-nrows a)))
+      (if (and (g/mg-limits-valid-p lim) (sc/finite-p theta) (f64> theta 0.0) (f64< theta 1.0)
+               (fixnump n) (fixnump (sc/csrmatrix-ncols a)) (fx> n 0) (fx= n (sc/csrmatrix-ncols a))
+               (fx<= n (sa/sparse-to-i64 (g/multigridlimits-max-nodes lim))) (fx<= (sc/csr-nnz a) (budget lim)))
+        (if (not (checked-csr a n n)) (res/Err "multigrid: invalid CSR matrix")
+          (let ((m (sc/csr-nnz a)))
+            (if (or (fx= m 0) (not (symmetric a))) (res/Err "multigrid: empty or nonsymmetric matrix")
+              (let ((d (diag-extract (sc/csrmatrix-indptr a) (sc/csrmatrix-indices a)
+                         (sc/csrmatrix-data a) 0 n (f64-vec-make n 0.0))))
+                (if (not (positive d 0 n)) (res/Err "multigrid: nonpositive diagonal")
+                  (match (certify a d lim)
+                    ((res/Err e) (res/Err e))
+                    ((res/Ok _)
+                     (match (levels a d theta (budget lim) (sa/sparse-to-i64 (g/multigridlimits-max-levels lim)) (fx> m (fx* 6 n)))
+                       ((res/Err e) (res/Err e))
+                       ((res/Ok ls) (res/Ok (make-amghierarchy ls (f64/ (f64 (total-nnz ls 0)) (f64 m)))))))))))))
+        (res/Err "multigrid: invalid matrix dimensions, strength, or limits"))))
+
+  ;; Read-only copies of the operator list allow Galerkin audits without exposing a raw constructor.
+  (def amghierarchy-matrices ((h AmgHierarchy)) -> (list sc/CsrMatrix)
+    (matrices (amghierarchy-levels h)))
+
+  ;; Projects the private hierarchy into its list of fine-to-coarse transfers.
+  (def amghierarchy-prolongations ((h AmgHierarchy)) -> (list sc/CsrMatrix)
+    (prolongations (amghierarchy-levels h)))
+
+  ;; Maps each level to its CSR operator.
+  (def- matrices ((ls (list Level))) -> (list sc/CsrMatrix)
+    (if (null ls) (list) (cons (level-a (car ls)) (matrices (cdr ls)))))
+
+  ;; Omits the terminal placeholder transfer.
+  (def- prolongations ((ls (list Level))) -> (list sc/CsrMatrix)
+    (if (or (null ls) (null (cdr ls))) (list) (cons (level-p (car ls)) (prolongations (cdr ls)))))
+
+  ;; === Fast Fused Smoothers & SpMV Kernels (Zero Struct Checks, 5-pt Fast Path, 100% Bit-Exact) ===
+
+  ;; Fused forward Gauss-Seidel sweep with direct params (zero struct tag checks) and branchless 5-pt stencil fast path.
+  (def- gs-fwd-fused ((sum f64) (ix i32-vec) (av f64-vec) (i i64) (k i64) (end i64)
+                      (x !f64-vec) (rp i32-vec) (d f64-vec) (b &f64-vec) (n i64)) -> !f64-vec
+    (cond
+      ((and (fx= (fx- end k) 5) (fx= (i32-vec-ref ix (fx+ k 2)) i))
+       (let* ((s0 (f64- sum (f64* (f64-vec-ref av k) (f64-vec-ref x (i32-vec-ref ix k)))))
+              (s1 (f64- s0 (f64* (f64-vec-ref av (fx+ k 1)) (f64-vec-ref x (i32-vec-ref ix (fx+ k 1))))))
+              (s2 (f64- s1 (f64* (f64-vec-ref av (fx+ k 3)) (f64-vec-ref x (i32-vec-ref ix (fx+ k 3))))))
+              (s3 (f64- s2 (f64* (f64-vec-ref av (fx+ k 4)) (f64-vec-ref x (i32-vec-ref ix (fx+ k 4))))))
+              ((x1 !f64-vec) (f64-vec-set x i (f64/ s3 (f64-vec-ref d i))))
+              (i1 (fx+ i 1)))
+         (if (fx>= i1 n) x1
+           (gs-fwd-fused (f64-vec-ref b i1) ix av i1 end (i32-vec-ref rp (fx+ i1 1)) x1 rp d b n))))
+      ((fx<= (fx+ k 4) end)
+       (let* ((j0 (i32-vec-ref ix k))
+              (s0 (if (fx= j0 i) sum (f64- sum (f64* (f64-vec-ref av k) (f64-vec-ref x j0)))))
+              (j1 (i32-vec-ref ix (fx+ k 1)))
+              (s1 (if (fx= j1 i) s0 (f64- s0 (f64* (f64-vec-ref av (fx+ k 1)) (f64-vec-ref x j1)))))
+              (j2 (i32-vec-ref ix (fx+ k 2)))
+              (s2 (if (fx= j2 i) s1 (f64- s1 (f64* (f64-vec-ref av (fx+ k 2)) (f64-vec-ref x j2)))))
+              (j3 (i32-vec-ref ix (fx+ k 3)))
+              (s3 (if (fx= j3 i) s2 (f64- s2 (f64* (f64-vec-ref av (fx+ k 3)) (f64-vec-ref x j3))))))
+         (gs-fwd-fused s3 ix av i (fx+ k 4) end x rp d b n)))
+      ((fx< k end)
+       (let* ((j (i32-vec-ref ix k))
+              (s (if (fx= j i) sum (f64- sum (f64* (f64-vec-ref av k) (f64-vec-ref x j))))))
+         (gs-fwd-fused s ix av i (fx+ k 1) end x rp d b n)))
+      (t (let* (((x1 !f64-vec) (f64-vec-set x i (f64/ sum (f64-vec-ref d i))))
+                (i1 (fx+ i 1)))
+           (if (fx>= i1 n) x1
+             (gs-fwd-fused (f64-vec-ref b i1) ix av i1 end (i32-vec-ref rp (fx+ i1 1)) x1 rp d b n))))))
+
+  ;; Fused backward Gauss-Seidel sweep with direct params and branchless 5-pt stencil fast path.
+  (def- gs-bwd-fused ((sum f64) (ix i32-vec) (av f64-vec) (i i64) (k i64) (end i64)
+                      (x !f64-vec) (rp i32-vec) (d f64-vec) (b &f64-vec)) -> !f64-vec
+    (cond
+      ((and (fx= (fx- end k) 5) (fx= (i32-vec-ref ix (fx+ k 2)) i))
+       (let* ((s0 (f64- sum (f64* (f64-vec-ref av k) (f64-vec-ref x (i32-vec-ref ix k)))))
+              (s1 (f64- s0 (f64* (f64-vec-ref av (fx+ k 1)) (f64-vec-ref x (i32-vec-ref ix (fx+ k 1))))))
+              (s2 (f64- s1 (f64* (f64-vec-ref av (fx+ k 3)) (f64-vec-ref x (i32-vec-ref ix (fx+ k 3))))))
+              (s3 (f64- s2 (f64* (f64-vec-ref av (fx+ k 4)) (f64-vec-ref x (i32-vec-ref ix (fx+ k 4))))))
+              ((x1 !f64-vec) (f64-vec-set x i (f64/ s3 (f64-vec-ref d i))))
+              (i1 (fx- i 1)))
+         (if (fx< i1 0) x1
+           (gs-bwd-fused (f64-vec-ref b i1) ix av i1 (i32-vec-ref rp i1) (i32-vec-ref rp i) x1 rp d b))))
+      ((fx<= (fx+ k 4) end)
+       (let* ((j0 (i32-vec-ref ix k))
+              (s0 (if (fx= j0 i) sum (f64- sum (f64* (f64-vec-ref av k) (f64-vec-ref x j0)))))
+              (j1 (i32-vec-ref ix (fx+ k 1)))
+              (s1 (if (fx= j1 i) s0 (f64- s0 (f64* (f64-vec-ref av (fx+ k 1)) (f64-vec-ref x j1)))))
+              (j2 (i32-vec-ref ix (fx+ k 2)))
+              (s2 (if (fx= j2 i) s1 (f64- s1 (f64* (f64-vec-ref av (fx+ k 2)) (f64-vec-ref x j2)))))
+              (j3 (i32-vec-ref ix (fx+ k 3)))
+              (s3 (if (fx= j3 i) s2 (f64- s2 (f64* (f64-vec-ref av (fx+ k 3)) (f64-vec-ref x j3))))))
+         (gs-bwd-fused s3 ix av i (fx+ k 4) end x rp d b)))
+      ((fx< k end)
+       (let* ((j (i32-vec-ref ix k))
+              (s (if (fx= j i) sum (f64- sum (f64* (f64-vec-ref av k) (f64-vec-ref x j))))))
+         (gs-bwd-fused s ix av i (fx+ k 1) end x rp d b)))
+      (t (let* (((x1 !f64-vec) (f64-vec-set x i (f64/ sum (f64-vec-ref d i))))
+                (i1 (fx- i 1)))
+           (if (fx< i1 0) x1
+             (gs-bwd-fused (f64-vec-ref b i1) ix av i1 (i32-vec-ref rp i1) (i32-vec-ref rp i) x1 rp d b))))))
+
+  ;; Starts a forward or backward fused Gauss-Seidel pass on a nonempty level.
+  (def- gs ((l Level) (b &f64-vec) (x !f64-vec) (fwd bool)) -> !f64-vec
+    (let* ((a (level-a l)) (p (sc/csrmatrix-indptr a)) (ix (sc/csrmatrix-indices a))
+           (av (sc/csrmatrix-data a)) (d (level-diag l)) (n (f64-vec-len d)))
+      (if fwd
+        (gs-fwd-fused (f64-vec-ref b 0) ix av 0 (i32-vec-ref p 0) (i32-vec-ref p 1) x p d b n)
+        (let ((last (fx- n 1)))
+          (gs-bwd-fused (f64-vec-ref b last) ix av last (i32-vec-ref p last) (i32-vec-ref p n) x p d b)))))
+
+  ;; Fused CSR SpMV out[i] = (A*x)[i] with direct params and 5-pt fast path (bit-exact left-to-right order).
+  (def- spmv-fused ((acc f64) (ix i32-vec) (av f64-vec) (x &f64-vec) (k i64) (end i64)
+                    (i i64) (out !f64-vec) (rp i32-vec) (n i64)) -> !f64-vec
+    (cond
+      ((fx= (fx- end k) 5)
+       (let* ((a0 (f64+ acc (f64* (f64-vec-ref av k) (f64-vec-ref x (i32-vec-ref ix k)))))
+              (a1 (f64+ a0 (f64* (f64-vec-ref av (fx+ k 1)) (f64-vec-ref x (i32-vec-ref ix (fx+ k 1))))))
+              (a2 (f64+ a1 (f64* (f64-vec-ref av (fx+ k 2)) (f64-vec-ref x (i32-vec-ref ix (fx+ k 2))))))
+              (a3 (f64+ a2 (f64* (f64-vec-ref av (fx+ k 3)) (f64-vec-ref x (i32-vec-ref ix (fx+ k 3))))))
+              (a4 (f64+ a3 (f64* (f64-vec-ref av (fx+ k 4)) (f64-vec-ref x (i32-vec-ref ix (fx+ k 4))))))
+              ((o1 !f64-vec) (f64-vec-set out i a4)) (i1 (fx+ i 1)))
+         (if (fx>= i1 n) o1 (spmv-fused 0.0 ix av x end (i32-vec-ref rp (fx+ i1 1)) i1 o1 rp n))))
+      ((fx<= (fx+ k 4) end)
+       (let* ((a0 (f64+ acc (f64* (f64-vec-ref av k) (f64-vec-ref x (i32-vec-ref ix k)))))
+              (a1 (f64+ a0 (f64* (f64-vec-ref av (fx+ k 1)) (f64-vec-ref x (i32-vec-ref ix (fx+ k 1))))))
+              (a2 (f64+ a1 (f64* (f64-vec-ref av (fx+ k 2)) (f64-vec-ref x (i32-vec-ref ix (fx+ k 2))))))
+              (a3 (f64+ a2 (f64* (f64-vec-ref av (fx+ k 3)) (f64-vec-ref x (i32-vec-ref ix (fx+ k 3)))))))
+         (spmv-fused a3 ix av x (fx+ k 4) end i out rp n)))
+      ((fx< k end)
+       (spmv-fused (f64+ acc (f64* (f64-vec-ref av k) (f64-vec-ref x (i32-vec-ref ix k))))
+         ix av x (fx+ k 1) end i out rp n))
+      (t (let* (((o1 !f64-vec) (f64-vec-set out i acc)) (i1 (fx+ i 1)))
+           (if (fx>= i1 n) o1 (spmv-fused 0.0 ix av x end (i32-vec-ref rp (fx+ i1 1)) i1 o1 rp n))))))
+
+  ;; Computes y = A * x into the supplied buffer of n = nrows lanes (every lane is rewritten).
+  (def- spmv-into ((a sc/CsrMatrix) (x &f64-vec) (out !f64-vec)) -> !f64-vec
+    (let ((n (sc/csrmatrix-nrows a)) (rp (sc/csrmatrix-indptr a)))
+      (if (fx<= n 0) out
+        (spmv-fused 0.0 (sc/csrmatrix-indices a) (sc/csrmatrix-data a) x (i32-vec-ref rp 0) (i32-vec-ref rp 1)
+          0 out rp n))))
+
+  ;; Computes y = A * x with zero per-row function call overhead.
+  (def- spmv ((a sc/CsrMatrix) (x &f64-vec)) -> !f64-vec
+    (spmv-into a x (f64-vec-make (sc/csrmatrix-nrows a) 0.0)))
+
+  ;; Fused CSR residual out[i] = b[i] - (A*x)[i] with direct params and 5-pt fast path (bit-exact order).
+  (def- spmv-res-fused ((acc f64) (ix i32-vec) (av f64-vec) (x &f64-vec) (k i64) (end i64)
+                        (i i64) (out !f64-vec) (rp i32-vec) (b &f64-vec) (n i64)) -> !f64-vec
+    (cond
+      ((fx= (fx- end k) 5)
+       (let* ((a0 (f64+ acc (f64* (f64-vec-ref av k) (f64-vec-ref x (i32-vec-ref ix k)))))
+              (a1 (f64+ a0 (f64* (f64-vec-ref av (fx+ k 1)) (f64-vec-ref x (i32-vec-ref ix (fx+ k 1))))))
+              (a2 (f64+ a1 (f64* (f64-vec-ref av (fx+ k 2)) (f64-vec-ref x (i32-vec-ref ix (fx+ k 2))))))
+              (a3 (f64+ a2 (f64* (f64-vec-ref av (fx+ k 3)) (f64-vec-ref x (i32-vec-ref ix (fx+ k 3))))))
+              (a4 (f64+ a3 (f64* (f64-vec-ref av (fx+ k 4)) (f64-vec-ref x (i32-vec-ref ix (fx+ k 4))))))
+              ((o1 !f64-vec) (f64-vec-set out i (f64- (f64-vec-ref b i) a4))) (i1 (fx+ i 1)))
+         (if (fx>= i1 n) o1 (spmv-res-fused 0.0 ix av x end (i32-vec-ref rp (fx+ i1 1)) i1 o1 rp b n))))
+      ((fx<= (fx+ k 4) end)
+       (let* ((a0 (f64+ acc (f64* (f64-vec-ref av k) (f64-vec-ref x (i32-vec-ref ix k)))))
+              (a1 (f64+ a0 (f64* (f64-vec-ref av (fx+ k 1)) (f64-vec-ref x (i32-vec-ref ix (fx+ k 1))))))
+              (a2 (f64+ a1 (f64* (f64-vec-ref av (fx+ k 2)) (f64-vec-ref x (i32-vec-ref ix (fx+ k 2))))))
+              (a3 (f64+ a2 (f64* (f64-vec-ref av (fx+ k 3)) (f64-vec-ref x (i32-vec-ref ix (fx+ k 3)))))))
+         (spmv-res-fused a3 ix av x (fx+ k 4) end i out rp b n)))
+      ((fx< k end)
+       (spmv-res-fused (f64+ acc (f64* (f64-vec-ref av k) (f64-vec-ref x (i32-vec-ref ix k))))
+         ix av x (fx+ k 1) end i out rp b n))
+      (t (let* (((o1 !f64-vec) (f64-vec-set out i (f64- (f64-vec-ref b i) acc))) (i1 (fx+ i 1)))
+           (if (fx>= i1 n) o1 (spmv-res-fused 0.0 ix av x end (i32-vec-ref rp (fx+ i1 1)) i1 o1 rp b n))))))
+
+  ;; Computes b - A*x into the supplied buffer of n = nrows lanes without allocating A*x or copying b.
+  (def- residual-into ((a sc/CsrMatrix) (x &f64-vec) (b &f64-vec) (out !f64-vec)) -> !f64-vec
+    (let ((n (sc/csrmatrix-nrows a)) (rp (sc/csrmatrix-indptr a)))
+      (if (fx<= n 0) out
+        (spmv-res-fused 0.0 (sc/csrmatrix-indices a) (sc/csrmatrix-data a) x (i32-vec-ref rp 0) (i32-vec-ref rp 1)
+          0 out rp b n))))
+
+  ;; Computes b - A*x directly into one fresh buffer without allocating A*x or copying b.
+  (def- residual ((a sc/CsrMatrix) (x &f64-vec) (b &f64-vec)) -> f64-vec
+    (residual-into a x b (f64-vec-make (sc/csrmatrix-nrows a) 0.0)))
+
+  ;; Fused in-place prolongation x[i] = x[i] + (P*e)[i] with direct params and 1/2-parent fast path (row i reads
+  ;; only its own lane of x before writing it, so updating in place matches the separate-buffer form).
+  (def- spmv-add-fused ((acc f64) (ix i32-vec) (av f64-vec) (e f64-vec) (k i64) (end i64)
+                        (i i64) (x !f64-vec) (rp i32-vec) (n i64)) -> !f64-vec
+    (cond
+      ((fx= (fx- end k) 1)
+       (let* ((a0 (f64+ acc (f64* (f64-vec-ref av k) (f64-vec-ref e (i32-vec-ref ix k)))))
+              ((o1 !f64-vec) (f64-vec-set x i (f64+ (f64-vec-ref x i) a0))) (i1 (fx+ i 1)))
+         (if (fx>= i1 n) o1 (spmv-add-fused 0.0 ix av e end (i32-vec-ref rp (fx+ i1 1)) i1 o1 rp n))))
+      ((fx= (fx- end k) 2)
+       (let* ((a0 (f64+ acc (f64* (f64-vec-ref av k) (f64-vec-ref e (i32-vec-ref ix k)))))
+              (a1 (f64+ a0 (f64* (f64-vec-ref av (fx+ k 1)) (f64-vec-ref e (i32-vec-ref ix (fx+ k 1))))))
+              ((o1 !f64-vec) (f64-vec-set x i (f64+ (f64-vec-ref x i) a1))) (i1 (fx+ i 1)))
+         (if (fx>= i1 n) o1 (spmv-add-fused 0.0 ix av e end (i32-vec-ref rp (fx+ i1 1)) i1 o1 rp n))))
+      ((fx< k end)
+       (spmv-add-fused (f64+ acc (f64* (f64-vec-ref av k) (f64-vec-ref e (i32-vec-ref ix k))))
+         ix av e (fx+ k 1) end i x rp n))
+      (t (let* (((o1 !f64-vec) (f64-vec-set x i (f64+ (f64-vec-ref x i) acc))) (i1 (fx+ i 1)))
+           (if (fx>= i1 n) o1 (spmv-add-fused 0.0 ix av e end (i32-vec-ref rp (fx+ i1 1)) i1 o1 rp n))))))
+
+  ;; Adds P * e into the uniquely owned iterate x in place for the post-smoother.
+  (def- spmv-add ((p sc/CsrMatrix) (e f64-vec) (x !f64-vec)) -> !f64-vec
+    (let ((n (sc/csrmatrix-nrows p)) (rp (sc/csrmatrix-indptr p)))
+      (if (fx<= n 0) x
+        (spmv-add-fused 0.0 (sc/csrmatrix-indices p) (sc/csrmatrix-data p) e (i32-vec-ref rp 0) (i32-vec-ref rp 1)
+          0 x rp n))))
+
+  ;; Sums one triangular substitution row, reading the already solved part of the vector.
+  (def- tri-dot ((l f64-vec) (x &f64-vec) (i i64) (j i64) (end i64) (n i64) (s f64) (transpose bool)) -> f64
+    (if (fx>= j end) s
+      (let ((k (if transpose (fx+ (fx* j n) i) (fx+ (fx* i n) j))))
+        (tri-dot l x i (fx+ j 1) end n (f64- s (f64* (f64-vec-ref l k) (f64-vec-ref x j))) transpose))))
+
+  ;; Solves one triangle at a time on the tiny coarsest grid.
+  (def- triangular ((l f64-vec) (b &f64-vec) (x !f64-vec) (n i64) (i i64) (transpose bool)) -> !f64-vec
+    (if (or (fx< i 0) (fx>= i n)) x
+      (let* ((s (tri-dot l x i (if transpose (fx+ i 1) 0) (if transpose n i) n (f64-vec-ref b i) transpose))
+             (v (f64/ s (f64-vec-ref l (fx* i (fx+ n 1))))))
+        (triangular l b (f64-vec-set x i v) n (if transpose (fx- i 1) (fx+ i 1)) transpose))))
+
+  ;; Zero-start forward Gauss-Seidel sweep: skips all upper-triangle entries j >= i since x[j] == 0.0 initially!
+  (def- gs-fwd-zero ((sum f64) (ix i32-vec) (av f64-vec) (i i64) (k i64) (end i64)
+                     (x !f64-vec) (rp i32-vec) (d f64-vec) (b &f64-vec) (n i64)) -> !f64-vec
+    (if (fx< k end)
+      (let ((j (i32-vec-ref ix k)))
+        (if (fx< j i)
+          (gs-fwd-zero (f64- sum (f64* (f64-vec-ref av k) (f64-vec-ref x j))) ix av i (fx+ k 1) end x rp d b n)
+          (let* (((x1 !f64-vec) (f64-vec-set x i (f64/ sum (f64-vec-ref d i))))
+                 (i1 (fx+ i 1)))
+            (if (fx>= i1 n) x1
+              (gs-fwd-zero (f64-vec-ref b i1) ix av i1 end (i32-vec-ref rp (fx+ i1 1)) x1 rp d b n)))))
+      (let* (((x1 !f64-vec) (f64-vec-set x i (f64/ sum (f64-vec-ref d i))))
+             (i1 (fx+ i 1)))
+        (if (fx>= i1 n) x1
+          (gs-fwd-zero (f64-vec-ref b i1) ix av i1 end (i32-vec-ref rp (fx+ i1 1)) x1 rp d b n)))))
+
+  ;; Starts a zero-initial forward Gauss-Seidel pass on a nonempty level (skips all j >= i).
+  (def- gs-zero ((l Level) (b &f64-vec)) -> !f64-vec
+    (let* ((a (level-a l)) (p (sc/csrmatrix-indptr a)) (ix (sc/csrmatrix-indices a))
+           (av (sc/csrmatrix-data a)) (d (level-diag l)) (n (f64-vec-len d)))
+      (gs-fwd-zero (f64-vec-ref b 0) ix av 0 (i32-vec-ref p 0) (i32-vec-ref p 1) (f64-vec-make n 0.0) p d b n)))
+
+  ;; Applies a symmetric zero-start V-cycle (two forward sweeps and their reverse adjoints) with minimal allocation.
+  (def- cycle ((ls (list Level)) (b &f64-vec)) -> !f64-vec
+    (let* ((l (car ls))
+           (n (f64-vec-len b))
+           (last (fx- n 1))
+           (lchol (level-chol l)))
+      (cond
+        ((and (null (cdr ls)) (fx> (f64-vec-len lchol) 0))
+         (triangular lchol (triangular lchol b (f64-vec-make n 0.0) n 0 nil) (f64-vec-make n 0.0) n last t))
+        ((null (cdr ls)) (gs l b (gs l b (gs l b (gs-zero l b) t) nil) nil))
+        (t
+         (let* (((x !f64-vec) (gs l b (gs-zero l b) t))
+                (r (residual (level-a l) x b))
+                (bc (spmv (level-pt l) r)) (e (cycle (cdr ls) bc))
+                ((y !f64-vec) (spmv-add (level-p l) e x)))
+           (gs l b (gs l b y nil) nil))))))
+
+  ;; Fast local single-pass canonical CSR validator checking monotonicity and end <= nnz before scanning each row.
+  (def- csr-rows-ok ((rp i32-vec) (ix i32-vec) (av f64-vec) (nc i64) (nr i64) (nnz i64)
+                     (i i64) (k i64) (end i64) (prev i64)) -> bool
+    (cond ((fx< k end)
+           (let ((c (i32-vec-ref ix k)) (v (f64-vec-ref av k)))
+             (and (fx> c prev) (fx< c nc) (f64= (f64- v v) 0.0)
+                  (csr-rows-ok rp ix av nc nr nnz i (fx+ k 1) end c))))
+          (t (let ((i1 (fx+ i 1)))
+               (if (fx>= i1 nr) t
+                 (let ((nxt (i32-vec-ref rp (fx+ i1 1))))
+                   (and (fx>= nxt end) (fx<= nxt nnz) (csr-rows-ok rp ix av nc nr nnz i1 end nxt -1))))))))
+
+  ;; Validates the sparse structure before any unchecked matvec or smoother can use its indices.
+  (def- checked-csr ((a sc/CsrMatrix) (nr i64) (nc i64)) -> bool
+    (let* ((ar (sc/csrmatrix-nrows a)) (ac (sc/csrmatrix-ncols a))
+           (rp (sc/csrmatrix-indptr a)) (ix (sc/csrmatrix-indices a)) (av (sc/csrmatrix-data a))
+           (nnz (i32-vec-len ix)))
+      (and (fixnump ar) (fixnump ac) (fx>= nr 0) (fx>= nc 0) (fx= nr ar) (fx= nc ac)
+           (fx= (i32-vec-len rp) (fx+ nr 1)) (fx= nnz (f64-vec-len av))
+           (fx= (i32-vec-ref rp 0) 0) (fx= (i32-vec-ref rp nr) nnz)
+           (or (fx= nr 0)
+               (let ((e0 (i32-vec-ref rp 1)))
+                 (and (fx>= e0 0) (fx<= e0 nnz) (csr-rows-ok rp ix av nc nr nnz 0 0 e0 -1)))))))
+
+  ;; Validates diagonal pivots before dense back substitution; shape and finiteness are checked once.
+  (def- valid-pivots ((l f64-vec) (i i64) (n i64)) -> bool
+    (or (fx>= i n)
+        (let ((p (f64-vec-ref l (fx* i (fx+ n 1)))))
+          (and (f64> p 0.0) (sc/finite-p (f64/ 1.0 p)) (valid-pivots l (fx+ i 1) n)))))
+
+  ;; The terminal level can use a tiny dense factor or the SGS fallback, but never a partial factor.
+  (def- valid-factor ((l f64-vec) (n i64)) -> bool
+    (or (fx= (f64-vec-len l) 0)
+        (and (fx<= n 32) (fx= (f64-vec-len l) (fx* n n)) (sc/vec-finite-p l) (valid-pivots l 0 n))))
+
+  ;; Checks every level, including the transfer dimensions expected at the next level.
+  (def- valid-levels ((ls (list Level)) (n i64) (left i64)) -> bool
+    (and (fx> left 0) (fx> n 0) (not (null ls))
+         (let* ((l (car ls)) (a (level-a l)) (d (level-diag l)) (p (level-p l))
+                (pt (level-pt l)) (chol (level-chol l)) (rest (cdr ls)))
+           (and (fx= (f64-vec-len d) n) (positive d 0 n) (checked-csr a n n)
+                (if (null rest)
+                  (and (valid-factor chol n) (or (eq a p) (checked-csr p n n)) (or (eq a pt) (checked-csr pt n n)))
+                  (let ((nc (sc/csrmatrix-ncols p)))
+                    (and (fx> nc 0) (fx< nc n) (fx= (f64-vec-len chol) 0)
+                         (checked-csr p n nc) (checked-csr pt nc n) (valid-levels rest nc (fx- left 1)))))))))
+
+  ;; An opaque constructor does not prevent gradual callers from forging fields; check before entering kernels.
+  (def- rhs-valid ((h AmgHierarchy) (b f64-vec)) -> bool
+    (let ((cx (amghierarchy-complexity h)))
+      (and (sc/finite-p cx) (not (f64< cx 1.0)) (sc/vec-finite-p b)
+           (valid-levels (amghierarchy-levels h) (f64-vec-len b) 64))))
+
+  ;; Applies M^-1 as a standalone linear SPD preconditioner, with no convergence-dependent branches.
+  (def mg-amg-precondition ((h AmgHierarchy) (b f64-vec)) -> (res/Result f64-vec str)
+    (if (rhs-valid h b)
+      (let ((x (cycle (amghierarchy-levels h) b)))
+        (if (sc/vec-finite-p x) (res/Ok x) (res/Err "multigrid: non-finite preconditioner result")))
+      (res/Err "multigrid: invalid AMG hierarchy or right-hand side")))
+
+  ;; Constructs diagnostics only when all reported quantities are finite.
+  (def- report ((h AmgHierarchy) (x f64-vec) (i i64) (rel f64) (prev f64) (tol f64)) -> (res/Result AmgResult str)
+    (let ((factor (if (or (fx= i 0) (f64= prev 0.0)) 0.0 (f64/ rel prev))) (cx (amghierarchy-complexity h)))
+      (if (and (sc/finite-p rel) (sc/finite-p factor) (sc/finite-p cx) (sc/vec-finite-p x))
+        (res/Ok (make-amgresult x i rel factor cx (not (f64> rel tol))))
+        (res/Err "multigrid: non-finite AMG iterate"))))
+
+  ;; Standalone stationary residual correction.
+  (def- stationary ((h AmgHierarchy) (a sc/CsrMatrix) (b f64-vec) (x f64-vec) (den f64) (tol f64)
+                      (cap i64) (i i64) (prev f64)) -> (res/Result AmgResult str)
+    (let* ((r (residual a x b)) (rel (f64/ (fast-norm2 r) den)))
+      (if (or (not (sc/finite-p rel)) (not (f64> rel tol)) (fx= i cap)) (report h x i rel prev tol)
+        (stationary h a b (f64-vec-add x (cycle (amghierarchy-levels h) r)) den tol cap (fx+ i 1) rel))))
+
+  ;; Divides lanes directly: a reciprocal would overflow for a subnormal RHS norm.
+  (def- normalize ((r &f64-vec) (den f64) (out !f64-vec) (i i64) (n i64)) -> !f64-vec
+    (if (fx>= i n) out
+      (normalize r den (f64-vec-set out i (f64/ (f64-vec-ref r i) den)) (fx+ i 1) n)))
+
+  ;; Advances the PCG iterate in place, x[i] = x[i] + p[i]*alpha (the lanes of the previous separate update).
+  (def- pcg-step-x ((alpha f64) (x !f64-vec) (p &f64-vec) (i i64) (n i64)) -> !f64-vec
+    (if (fx>= i n) x
+      (pcg-step-x alpha (f64-vec-set x i (f64+ (f64-vec-ref x i) (f64* (f64-vec-ref p i) alpha))) p (fx+ i 1) n)))
+
+  ;; Writes the rescaled solution sol[i] = y[i]*bn into a reused buffer.
+  (def- pcg-scale-into ((bn f64) (y &f64-vec) (sol !f64-vec) (i i64) (n i64)) -> !f64-vec
+    (if (fx>= i n) sol (pcg-scale-into bn y (f64-vec-set sol i (f64* (f64-vec-ref y i) bn)) (fx+ i 1) n)))
+
+  ;; Advances the search direction in place, p[i] = z[i] + p[i]*beta (bit-exact to f64-vec-add z (f64-vec-scale p beta)).
+  (def- pcg-step-p ((beta f64) (z f64-vec) (p !f64-vec) (i i64) (n i64)) -> !f64-vec
+    (if (fx>= i n) p
+      (pcg-step-p beta z (f64-vec-set p i (f64+ (f64-vec-ref z i) (f64* (f64-vec-ref p i) beta))) (fx+ i 1) n)))
+
+  ;; Copies z into the uniquely owned buffer p (a restart takes the preconditioned residual as the direction).
+  (def- copy-into ((z f64-vec) (p !f64-vec) (i i64) (n i64)) -> !f64-vec
+    (if (fx>= i n) p (copy-into z (f64-vec-set p i (f64-vec-ref z i)) (fx+ i 1) n)))
+
+  ;; Advances normalized PCG while certifying the returned, rescaled solution in the original system. The iterate,
+  ;; residual and direction are updated in place and q, the rescaled solution and its residual reuse qw, sw and tw.
+  (def- pcg ((h AmgHierarchy) (a sc/CsrMatrix) (b f64-vec) (x !f64-vec) (r !f64-vec) (p !f64-vec)
+             (qw !f64-vec) (sw !f64-vec) (tw !f64-vec) (rho f64) (bn f64) (tol f64) (cap i64) (i i64) (prev f64))
+      -> (res/Result AmgResult str)
+    (let* (((q !f64-vec) (spmv-into a p qw)) (pqp (f64-vec-dot p q)) (n (f64-vec-len b)))
+      (if (not (and (sc/finite-p rho) (f64> rho 0.0) (sc/finite-p pqp) (f64> pqp 0.0)))
+        (res/Err "multigrid: PCG curvature or arithmetic breakdown")
+        (let* ((alpha (f64/ rho pqp)) (j (fx+ i 1))
+               ((y !f64-vec) (pcg-step-x alpha x p 0 n))
+               ((solution !f64-vec) (pcg-scale-into bn y sw 0 n))
+               ((rt !f64-vec) (residual-into a solution b tw))
+               (rel (f64/ (fast-norm2 rt) bn)))
+          (if (or (not (sc/finite-p rel)) (not (f64> rel tol)) (fx= j cap)) (report h solution j rel prev tol)
+            (let* (((rr !f64-vec) (f64-vec-axpy (f64- 0.0 alpha) q r))
+                   (restart (not (f64> (fast-norm2 rr) tol)))
+                   ((rn !f64-vec) (if restart (normalize rt bn rr 0 n) rr))
+                   (z (cycle (amghierarchy-levels h) rn)) (rho1 (f64-vec-dot rn z))
+                   ((pn !f64-vec) (if restart (copy-into z p 0 n) (pcg-step-p (f64/ rho1 rho) z p 0 n))))
+              (pcg h a b y rn pn q solution rt rho1 bn tol cap j rel)))))))
+
+  ;; Shared convergence policy handles a zero RHS before a direction is formed.
+  (def- start ((h AmgHierarchy) (b f64-vec) (tol f64) (cap int) (krylov bool)) -> (res/Result AmgResult str)
+    (if (and (g/mg-iteration-valid-p tol cap) (rhs-valid h b))
+      (let* ((bn (fast-norm2 b)) (x (f64-vec-make (f64-vec-len b) 0.0))
+             (a (level-a (car (amghierarchy-levels h)))) (limit (sa/sparse-to-i64 cap)))
+        (cond ((not (sc/finite-p bn)) (res/Err "multigrid: right-hand side norm overflow"))
+              ((f64= bn 0.0) (report h x 0 0.0 0.0 tol))
+              ((not (f64< tol 1.0)) (report h x 0 1.0 0.0 tol))
+              (krylov (let* ((n (f64-vec-len b)) ((bhat !f64-vec) (normalize b bn (f64-vec-make n 0.0) 0 n))
+                             ((z !f64-vec) (cycle (amghierarchy-levels h) bhat)) (rz (f64-vec-dot bhat z)))
+                        (pcg h a b (f64-vec-make n 0.0) bhat z (f64-vec-make n 0.0) (f64-vec-make n 0.0)
+                             (f64-vec-make n 0.0) rz bn tol limit 0 1.0)))
+              (t (stationary h a b x bn tol limit 0 1.0))))
+      (res/Err "multigrid: invalid AMG solve inputs")))
+
+  ;; Solves by repeatedly applying standalone V-cycle corrections, starting from zero.
+  (def mg-amg-solve ((h AmgHierarchy) (b f64-vec) (tol f64) (cap int)) -> (res/Result AmgResult str)
+    (start h b tol cap nil))
+
+  ;; Solves SPD systems from a zero initial guess with the symmetric AMG preconditioner.
+  (def mg-amg-pcg ((h AmgHierarchy) (b f64-vec) (tol f64) (cap int)) -> (res/Result AmgResult str)
+    (start h b tol cap t)))

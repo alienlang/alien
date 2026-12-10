@@ -1,0 +1,10 @@
+;; regress: modes=o1,o2,gc64k,eval
+;; a helper-built template is qualified for macro expansion (the caller's own f1 is not called), while the helper's
+;; run-time value is the plain form
+(module mm (export m f1 mk)
+  (def f1 (x) (+ x 10))
+  (def mk (x) `(f1 ,x))
+  (defmacro m (x) (mk x)))
+(import mm :as q)
+(def f1 (x) (* x 1000))
+(def main () (list (q/m 5) (q/mk 5) (f1 2)))

@@ -1,0 +1,1 @@
+((#(ok "bad") #(err "Type error: expected i64, got string\n") #(err "Type error: expected i64, got string\n") #(err "Type error: expected i64, got string\n") #(err "Type error: lambda return slot 0 failed runtime type check") #(err "Type error: expected i64, got string\n")) (ok ok err) (ok ok err))

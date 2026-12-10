@@ -1,0 +1,5 @@
+;; regress: modes=o1,o2,gc64k
+;; Opus-AdvRev-Compiler [HIGH] Repro 1 (static): hand-built (vec '__struct_acct v "mallory") stays plain vec and is rejected uniformly in -O1 and -O2.
+(struct Acct (balance i64) (owner str))
+(def forge-struct (v) (let ((a (vec '__struct_acct v "mallory"))) (list (acct-balance a) a)))
+(def main () (forge-struct "bogus"))

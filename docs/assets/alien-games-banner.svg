@@ -1,0 +1,26 @@
+<svg xmlns="http://www.w3.org/2000/svg" viewBox="0 0 560 124" width="560" height="124" role="img" aria-label="AlienGames: Wasm32 Game SDK and Live-Code Arcade">
+  <defs>
+    <linearGradient id="alien-games-banner-g0" x1="64" y1="14" x2="64" y2="114" gradientUnits="userSpaceOnUse">
+      <stop offset="0%" stop-color="#14b8a6"/>
+      <stop offset="100%" stop-color="#0f766e"/>
+    </linearGradient>
+    <linearGradient id="alien-games-banner-g1" x1="64" y1="26" x2="64" y2="102" gradientUnits="userSpaceOnUse">
+      <stop offset="0%" stop-color="#2dd4bf"/>
+      <stop offset="100%" stop-color="#0d9488"/>
+    </linearGradient>
+  </defs>
+  <g transform="translate(4, 10) scale(0.8125)">
+    <path d="M 56 14 C 30 16 14 36 14 64 C 14 92 30 112 56 114" fill="none" stroke="url(#alien-games-banner-g0)" stroke-width="6.5" stroke-linecap="round" stroke-linejoin="round"/>
+    <path d="M 72 14 C 98 16 114 36 114 64 C 114 92 98 112 72 114" fill="none" stroke="url(#alien-games-banner-g0)" stroke-width="6.5" stroke-linecap="round" stroke-linejoin="round"/>
+    <path d="M 47 28 C 34 36 27 49 27 64 C 27 79 34 92 47 100" fill="none" stroke="url(#alien-games-banner-g1)" stroke-width="4.5" stroke-linecap="round" stroke-linejoin="round"/>
+    <path d="M 81 28 C 94 36 101 49 101 64 C 101 79 94 92 81 100" fill="none" stroke="url(#alien-games-banner-g1)" stroke-width="4.5" stroke-linecap="round" stroke-linejoin="round"/>
+    <circle cx="64" cy="37" r="7.5" fill="none" stroke="url(#alien-games-banner-g1)" stroke-width="4.5"/>
+    <path d="M 64 36.5 L 64 37.5" fill="none" stroke="#14b8a6" stroke-width="4.6" stroke-linecap="round"/>
+    <path d="M 50 63 C 50 52 78 52 78 63" fill="none" stroke="url(#alien-games-banner-g1)" stroke-width="4.5" stroke-linecap="round" stroke-linejoin="round"/>
+    <ellipse cx="64" cy="69" rx="25" ry="9" fill="none" stroke="#0f766e" stroke-width="4.6"/>
+    <path d="M 49.5 69 L 50.5 69 M 63.5 70 L 64.5 70 M 77.5 69 L 78.5 69" fill="none" stroke="#14b8a6" stroke-width="4.6" stroke-linecap="round"/>
+    <path d="M 51 87 L 64 97 L 77 87" fill="none" stroke="#0f766e" stroke-width="4.6" stroke-linecap="round" stroke-linejoin="round"/>
+  </g>
+  <text x="118" y="61" font-family="ui-monospace, 'SFMono-Regular', Menlo, Consolas, monospace" font-size="40" font-weight="800" letter-spacing="2.6" fill="#1f2328">ALIEN GAMES</text>
+  <text x="120" y="96" font-family="system-ui, -apple-system, 'Segoe UI', Helvetica, Arial, sans-serif" font-size="20" font-weight="500" letter-spacing="0.1" fill="#57606a">Wasm32 Game SDK &amp; Live-Code Arcade</text>
+</svg>

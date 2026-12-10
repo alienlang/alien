@@ -1,0 +1,84 @@
+;; regress: modes=o1,o2,gc64k,a64
+;; P3-PERF: verify R3-3 proportional sandbox fuel metering is strictly preserved on SSE2/SWAR string-find,
+;; string-eq-at, slice-eq, and bytes-find-byte (OOM on large scans, early-hit success on tiny fuel).
+
+(def- mk-x64-tramp-pkg (fn-addr arity jitvbase)
+  (let* ((tbytes (bytes-concat
+                   (list
+                     (bytes-byte 195)
+                     (bytes-byte 144) (bytes-byte 144) (bytes-byte 144) (bytes-byte 144) (bytes-byte 144)
+                     (bytes-byte 144) (bytes-byte 144) (bytes-byte 144) (bytes-byte 144) (bytes-byte 144)
+                     (bytes-byte 144) (bytes-byte 144) (bytes-byte 144) (bytes-byte 144) (bytes-byte 144)
+                     (bytes-byte 72) (bytes-byte 184) (bytes-u64 fn-addr)
+                     (bytes-byte 255) (bytes-byte 224))))
+         (dataoff 65536)
+         (pad (- 0 (- dataoff (len tbytes))))
+         (dva (+ jitvbase dataoff))
+         (dbytes (bytes-concat
+                   (list
+                     "run" (bytes-byte 0) (bytes-byte 0) (bytes-byte 0) (bytes-byte 0) (bytes-byte 0)
+                     (bytes-u64 10272) (bytes-u64 (+ jitvbase 16)) (bytes-u64 arity) (bytes-u64 0) (bytes-u64 7)
+                     (bytes-u64 dva) (bytes-u64 (+ dva 8)) (bytes-u64 arity)
+                     (bytes-u64 0) (bytes-u64 0) (bytes-u64 0)))))
+    (list (+ dataoff (len dbytes)) dataoff jitvbase (+ dva 48) (+ dva 96) (+ dva 96) (list tbytes pad dbytes))))
+
+(def- mk-a64-tramp-pkg (fn-addr arity jitvbase)
+  (let* ((w0 (fxand fn-addr 65535))
+         (w1 (fxand (fxshr fn-addr 16) 65535))
+         (w2 (fxand (fxshr fn-addr 32) 65535))
+         (w3 (fxand (fxshr fn-addr 48) 65535))
+         (tbytes (bytes-concat
+                   (list
+                     (bytes-u32 3596551104)
+                     (bytes-u32 (+ 3531603984 (* w0 32)))
+                     (bytes-u32 (+ 4070572048 (* w1 32)))
+                     (bytes-u32 (+ 4072669200 (* w2 32)))
+                     (bytes-u32 (+ 4074766352 (* w3 32)))
+                     (bytes-u32 3592356352))))
+         (dataoff 65536)
+         (pad (- 0 (- dataoff (len tbytes))))
+         (dva (+ jitvbase dataoff))
+         (dbytes (bytes-concat
+                   (list
+                     "run" (bytes-byte 0) (bytes-byte 0) (bytes-byte 0) (bytes-byte 0) (bytes-byte 0)
+                     (bytes-u64 10272) (bytes-u64 (+ jitvbase 4)) (bytes-u64 arity) (bytes-u64 0) (bytes-u64 7)
+                     (bytes-u64 dva) (bytes-u64 (+ dva 8)) (bytes-u64 arity)
+                     (bytes-u64 0) (bytes-u64 0) (bytes-u64 0)))))
+    (list (+ dataoff (len dbytes)) dataoff jitvbase (+ dva 48) (+ dva 96) (+ dva 96) (list tbytes pad dbytes))))
+
+(def xa-jit-compile-sandbox (forms symalist jitvbase caps)
+  (let* ((nm (car forms))
+         (ar (cadr forms))
+         (hit (assoc nm symalist)))
+    (cond
+      ((null hit) (error (cat "missing sym: " nm)))
+      ((not (null (assoc "__xa_arch_a64" symalist)))
+       (mk-a64-tramp-pkg (cdr hit) ar jitvbase))
+      (t (mk-x64-tramp-pkg (cdr hit) ar jitvbase)))))
+
+(def dbl (n s) (if (<= n 0) s (dbl (- n 1) (cat s s))))
+
+(def main () !jit
+  (let* ((sa (dbl 17 "a"))
+         (sa2 (cat "" sa))
+         (sbad (cat (dbl 15 "a") "b"))
+         (n63 (cat (sub sa 0 62) "b")))
+    (list
+      ;; Large 128 KiB scans MUST exceed fuel=500
+      (xa-jit-sandbox (list "rt_b_string_find" 3) "run" (list sa "xyz" 0) "none" 8388608 500)
+      (xa-jit-sandbox (list "rt_b_string_find" 3) "run" (list sa sbad 0) "none" 8388608 500)
+      (xa-jit-sandbox (list "rt_b_string_eq_at" 3) "run" (list sa 0 sa2) "none" 8388608 500)
+      (xa-jit-sandbox (list "rt_b_slice_eq" 2) "run" (list sa sa2) "none" 8388608 500)
+      (xa-jit-sandbox (list "rt_b_bytes_find_byte" 3) "run" (list sa 0 122) "none" 8388608 500)
+      ;; Adversarial nlen=63 (62*'a' + "b") against 128 KiB 'a' MUST exceed fuel=2100 (no 64x amplification)
+      (xa-jit-sandbox (list "rt_b_string_find" 3) "run" (list sa n63 0) "none" 8388608 2100)
+      ;; Early hits on 128 KiB string MUST succeed on tiny fuel=5
+      (xa-jit-sandbox (list "rt_b_string_find" 3) "run" (list (cat "abcXYZ" sa) "XYZ" 0) "none" 8388608 5)
+      (xa-jit-sandbox (list "rt_b_string_eq_at" 3) "run" (list (cat "abcXYZ" sa) 3 "XYZ") "none" 8388608 5)
+      (xa-jit-sandbox (list "rt_b_slice_eq" 2) "run" (list "hello" "hello") "none" 8388608 5)
+      (xa-jit-sandbox (list "rt_b_bytes_find_byte" 3) "run" (list (cat "abcZ" sa) 0 90) "none" 8388608 5)
+      ;; fuel=1 boundary parity (native == air-m4b: 1 tick leaves fuel=0, traps only on < 0)
+      (xa-jit-sandbox (list "rt_b_slice_eq" 2) "run" (list "a" "a") "none" 8388608 1)
+      (xa-jit-sandbox (list "rt_b_string_eq_at" 3) "run" (list "a" 0 "a") "none" 8388608 1)
+      (xa-jit-sandbox (list "rt_b_string_find" 3) "run" (list "a" "a" 0) "none" 8388608 1)
+      (xa-jit-sandbox (list "rt_b_string_find" 3) "run" (list "ab" "ab" 0) "none" 8388608 1))))

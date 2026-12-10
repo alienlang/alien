@@ -1,0 +1,658 @@
+;;; tests/ml/m14_qdecode_ggml_test.aln -- GGUF block-quantized (Q8_0 / Q4_0) inference regression suite
+;;;
+;;; Verifies ext/ml/rt_qdecode.h, ext/ml/rt_qdecode_loop.h, lib/ml/gguf.aln and lib/ml/static_gen.aln
+;;; (plus decode-sized PAGED_ATTN, which splits across KV heads, staying identical across thread counts):
+;;;   1. QD_QUANTIZE emits exactly llama.cpp's reference GGUF blocks (quantize_row_q8_0_ref / q4_0_ref),
+;;;      recomputed here in pure Alien (all-zero, outlier, and tie-heavy blocks included).
+;;;   2. QGEMM ggml_q8_0 / ggml_q4_0 equals a pure-Alien reference bit for bit (Q8_0 activation blocks with
+;;;      fp16 scales, exact int32 block sums, ordered f32 scaling) for M = 1 / 3 / 17 and ragged N, and is
+;;;      identical across the scalar / AVX2 / best tiers and 1 vs 8 threads; QGATHER equals ggml dequantization.
+;;;   3. QD_PACK / QGEMM / QGATHER / FILE_READ reject malformed shapes, dtypes, non-finite input and bad ranges.
+;;;   4. GGUF round trip: a synthetic 2-layer Llama written with gguf-encode (Q/K rows in llama.cpp's RoPE
+;;;      order, F32 / F16 / BF16 tensors) loads through FILE_READ into logits bit-identical to the same
+;;;      weights bound directly; Q8_0 / Q4_0 files decode with static-plan logits bit-identical to the eager
+;;;      ragged forward, stay close to the fp32 model, and the in-daemon greedy loop (PLAN_DECODE_GREEDY)
+;;;      returns the same tokens as step-by-step PLAN_RUN, including a generation whose last step fills the
+;;;      final context slot; rope_freqs factors of 1 change nothing.
+;;;
+;;; Run from repo root:
+;;;   build/alien -O2 --lib-dir lib --file tests/ml/m14_qdecode_ggml_test.aln --run main
+
+(import str :as strx)
+(import sh :as sh)
+(import ml.num :as num)
+(import ml.bin_codec :as bc)
+(import ml.runtime :as rt)
+(import ml.quant :as qnt)
+(import ml.infer_model :as mdl)
+(import ml.static_plan :as sp)
+(import ml.static_gen :as sg)
+(import ml.gguf :as gg)
+
+;; ---------------------------------------------------------------------------
+;; Assertions and f32 emulation
+;; ---------------------------------------------------------------------------
+
+;; Raises unless c holds.
+(def- check ((name str) (c bool)) -> bool
+  (if c t (error (cat "ASSERTION FAILED: " name))))
+
+;; Payload of (ok . v) or raise.
+(def- ok! ((name str) (r any)) -> any
+  (if (and (pairp r) (eq (car r) 'ok)) (cdr r) (error (cat "ASSERTION FAILED in " name ": " (format-sexp r)))))
+
+;; Asserts r is (err . msg) with needle in msg.
+(def- err! ((name str) (r any) (needle str)) -> bool
+  (check (cat name " (got " (format-sexp r) ")")
+         (and (pairp r) (eq (car r) 'err) (strx/contains (str (cdr r)) needle))))
+
+;; Rounds x to the nearest f32 (ties to even).
+(def- f32r ((x f64)) -> f64
+  (f32-vec-ref (f32-vec-make 1 x) 0))
+
+;; Rounds half to even (x holds an exact f32 value).
+(def- rne ((x f64)) -> i64
+  (let* ((fl (num/f64-floor x))
+         (r (f64- x fl))
+         (i (f64->int fl)))
+    (cond ((f64> r 0.5) (fx+ i 1)) ((f64< r 0.5) i) ((fx= (fxand i 1) 0) i) (t (fx+ i 1)))))
+
+;; Rounds half away from zero (C roundf).
+(def- round-away ((x f64)) -> i64
+  (if (f64< x 0.0) (fx- 0 (f64->int (num/f64-floor (f64+ (f64- 0.0 x) 0.5)))) (f64->int (num/f64-floor (f64+ x 0.5)))))
+
+;; fp16 bits of x (round to nearest even) and its exact value.
+(def- f16v ((bits i64)) -> f64
+  (bc/bits-to-f16 bits))
+
+;; ---------------------------------------------------------------------------
+;; Deterministic data
+;; ---------------------------------------------------------------------------
+
+;; n f32 values: LCG noise times a per-32-block scale, with an all-zero block every 7th block, a large
+;; outlier every 97th value, and exact ties (k + 0.5) / 127 * amax for the rounding paths.
+(def- det-f32 ((n i64) (seed i64)) -> f32-vec
+  (let (((out !f32-vec) (f32-vec-make n 0.0)))
+    (det-fill out 0 n (fx+ (fx* seed 2654435761) 12345))))
+
+;; Fills lanes [i, n) of out.
+(def- det-fill ((out !f32-vec) (i i64) (n i64) (s i64)) -> !f32-vec
+  (if (fx>= i n) out
+    (let* ((s2 (fxmod (fx+ (fx* s 1103515245) 12345) 2147483648))
+           (blk (fx/ i 32))
+           (u (f64- (f64/ (f64 (fxmod (fxshr s2 3) 1000003)) 500001.5) 1.0))
+           (scale (f64/ (f64 (fx+ 1 (fxmod (fx* blk 37) 11))) 4.0))
+           (v (cond ((fx= (fxmod blk 7) 3) 0.0)
+                    ((fx= (fxmod i 97) 13) (f64* 40.0 u))
+                    ((fx= (fxmod i 61) 5) (f64* scale (f64/ 63.5 127.0)))
+                    (t (f64* scale u))))
+           ((o2 !f32-vec) (put out i v)))
+      (det-fill o2 (fx+ i 1) n s2))))
+
+;; n smooth f32 values in (-1, 1) (LCG noise only: realistic model weights without outliers).
+(def- smooth-f32 ((n i64) (seed i64)) -> f32-vec
+  (let (((out !f32-vec) (f32-vec-make n 0.0))) (smooth-fill out 0 n (fx+ (fx* seed 2654435761) 777))))
+
+;; Fills lanes [i, n) of out with smooth noise.
+(def- smooth-fill ((out !f32-vec) (i i64) (n i64) (s i64)) -> !f32-vec
+  (if (fx>= i n) out
+    (let* ((s2 (fxmod (fx+ (fx* s 1103515245) 12345) 2147483648))
+           ((o2 !f32-vec) (put out i (f64- (f64/ (f64 (fxmod (fxshr s2 3) 1000003)) 500001.5) 1.0))))
+      (smooth-fill o2 (fx+ i 1) n s2))))
+
+;; Bytes of an f32-vec, little-endian.
+(def- f32-bytes ((fv f32-vec)) -> str
+  (bc/u8-vec-to-bytes (bc/pack-f32-vec-le fv)))
+
+;; f32 values of a downloaded byte string.
+(def- bytes-f32 ((raw str) (i i64) (n i64) (acc (list f64))) -> (list f64)
+  (if (fx>= i n) (reverse acc) (bytes-f32 raw (fx+ i 1) n (cons (bc/bits-to-f32 (bytes-u32-at raw (fx* i 4))) acc))))
+
+;; ---------------------------------------------------------------------------
+;; Pure-Alien llama.cpp reference: weight quantization, activation quantization, dot products
+;; ---------------------------------------------------------------------------
+
+;; Largest |x| over block lanes [b0, b0 + 32) and the first signed value attaining it (strict <).
+(def- block-max ((x f32-vec) (b0 i64) (j i64) (amax f64) (mx f64)) -> (pair f64 f64)
+  (if (fx>= j 32) (cons amax mx)
+    (let* ((v (f32-vec-ref x (fx+ b0 j)))
+           (a (if (f64< v 0.0) (f64- 0.0 v) v)))
+      (if (f64< amax a) (block-max x b0 (fx+ j 1) a v) (block-max x b0 (fx+ j 1) amax mx)))))
+
+;; Two little-endian bytes of a u16.
+(def- u16-bytes ((v i64)) -> str
+  (sub (bytes-u32 v) 0 2))
+
+;; One Q8_0 block of x at b0 (ggml quantize_row_q8_0_ref).
+(def- ref-q8-block ((x f32-vec) (b0 i64)) -> str
+  (let* ((am (car (block-max x b0 0 0.0 0.0)))
+         (d (f32r (f64/ am 127.0)))
+         (id (if (f64= d 0.0) 0.0 (f32r (f64/ 1.0 d)))))
+    (cat (u16-bytes (bc/f16-to-bits d)) (q8-bytes x b0 id 0 nil))))
+
+;; The 32 int8 bytes of a Q8_0 block.
+(def- q8-bytes ((x f32-vec) (b0 i64) (id f64) (j i64) (acc (list str))) -> str
+  (if (fx>= j 32) (bytes-concat (reverse acc))
+    (q8-bytes x b0 id (fx+ j 1)
+              (cons (bytes-byte (fxand (round-away (f32r (f64* (f32-vec-ref x (fx+ b0 j)) id))) 255)) acc))))
+
+;; One Q4_0 block of x at b0 (ggml quantize_row_q4_0_ref).
+(def- ref-q4-block ((x f32-vec) (b0 i64)) -> str
+  (let* ((mm (block-max x b0 0 0.0 0.0))
+         (d (f32r (f64/ (cdr mm) -8.0)))
+         (id (if (f64= d 0.0) 0.0 (f32r (f64/ 1.0 d)))))
+    (cat (u16-bytes (bc/f16-to-bits d)) (q4-bytes x b0 id 0 nil))))
+
+;; Clamped nibble trunc(x * id + 8.5) of lane j.
+(def- q4-nib ((x f32-vec) (b0 i64) (id f64) (j i64)) -> i64
+  (let ((v (f64->int (num/f64-trunc (f32r (f64+ (f32r (f64* (f32-vec-ref x (fx+ b0 j)) id)) 8.5))))))
+    (cond ((fx< v 0) 0) ((fx> v 15) 15) (t v))))
+
+;; The 16 nibble-pair bytes of a Q4_0 block.
+(def- q4-bytes ((x f32-vec) (b0 i64) (id f64) (j i64) (acc (list str))) -> str
+  (if (fx>= j 16) (bytes-concat (reverse acc))
+    (q4-bytes x b0 id (fx+ j 1)
+              (cons (bytes-byte (fxor (q4-nib x b0 id j) (fxshl (q4-nib x b0 id (fx+ j 16)) 4))) acc))))
+
+;; Reference GGUF bytes of x [n, k] in format fmt ("q8" or "q4").
+(def- ref-quant ((fmt str) (x f32-vec) (nblocks i64) (b i64) (acc (list str))) -> str
+  (if (fx>= b nblocks) (bytes-concat (reverse acc))
+    (ref-quant fmt x nblocks (fx+ b 1) (cons (if (equal fmt "q8") (ref-q8-block x (fx* b 32)) (ref-q4-block x (fx* b 32))) acc))))
+
+;; Signed weight j of block blk in raw GGUF bytes.
+(def- raw-w ((fmt str) (raw str) (blk i64) (j i64)) -> i64
+  (if (equal fmt "q8")
+    (let ((v (byte raw (fx+ (fx* blk 34) (fx+ 2 j))))) (if (fx> v 127) (fx- v 256) v))
+    (let ((bv (byte raw (fx+ (fx* blk 18) (fx+ 2 (fxmod j 16))))))
+      (fx- (if (fx< j 16) (fxand bv 15) (fxshr bv 4)) 8))))
+
+;; fp16 scale of block blk.
+(def- raw-d ((fmt str) (raw str) (blk i64)) -> f64
+  (let ((o (fx* blk (if (equal fmt "q8") 34 18)))) (f16v (fxor (byte raw o) (fxshl (byte raw (fx+ o 1)) 8)))))
+
+;; Activation block quantization: (q values . fp16-rounded scale) as llama.cpp's x86 quantize_row_q8_0.
+(def- act-block ((x f32-vec) (b0 i64)) -> (pair (list i64) f64)
+  (let* ((am (car (block-max x b0 0 0.0 0.0)))
+         (id (if (f64= am 0.0) 0.0 (f32r (f64/ 127.0 am))))
+         (d (f16v (bc/f16-to-bits (f32r (f64/ am 127.0))))))
+    (cons (act-qs x b0 id 0 nil) d)))
+
+;; Quantized activation lanes of one block.
+(def- act-qs ((x f32-vec) (b0 i64) (id f64) (j i64) (acc (list i64))) -> (list i64)
+  (if (fx>= j 32) (reverse acc)
+    (let ((q (rne (f32r (f64* (f32-vec-ref x (fx+ b0 j)) id)))))
+      (act-qs x b0 id (fx+ j 1) (cons (cond ((fx< q -127) -127) ((fx> q 127) 127) (t q)) acc)))))
+
+;; Integer dot of activation lanes qs with row-block blk of the weights.
+(def- block-isum ((fmt str) (raw str) (blk i64) (qs (list i64)) (j i64) (acc i64)) -> i64
+  (if (null qs) acc (block-isum fmt raw blk (cdr qs) (fx+ j 1) (fx+ acc (fx* (car qs) (raw-w fmt raw blk j))))))
+
+;; Reference output of one (activation row, weight row): ordered f32 sum of isum * (d_w * d_a).
+(def- ref-dot ((fmt str) (raw str) (row i64) (nb i64) (acts (list (pair (list i64) f64))) (b i64) (acc f64)) -> f64
+  (if (null acts) acc
+    (let* ((blk (fx+ (fx* row nb) b))
+           (s (f32r (f64* (raw-d fmt raw blk) (cdr (car acts)))))
+           (p (f32r (f64* (f64 (block-isum fmt raw blk (car (car acts)) 0 0)) s))))
+      (ref-dot fmt raw row nb (cdr acts) (fx+ b 1) (f32r (f64+ acc p))))))
+
+;; Activation blocks of row i of x [m, k].
+(def- act-row ((x f32-vec) (i i64) (k i64) (b i64) (acc (list (pair (list i64) f64)))) -> (list (pair (list i64) f64))
+  (if (fx>= b (fx/ k 32)) (reverse acc) (act-row x i k (fx+ b 1) (cons (act-block x (fx+ (fx* i k) (fx* b 32))) acc))))
+
+;; Reference [m, n] product (row-major list).
+(def- ref-gemm ((fmt str) (raw str) (x f32-vec) (m i64) (n i64) (k i64)) -> (list f64)
+  (ref-gemm-rows fmt raw x m n k 0 nil))
+
+;; Rows [i, m) of the reference product.
+(def- ref-gemm-rows ((fmt str) (raw str) (x f32-vec) (m i64) (n i64) (k i64) (i i64) (acc (list f64))) -> (list f64)
+  (if (fx>= i m) (reverse acc)
+    (let ((acts (act-row x i k 0 nil)))
+      (ref-gemm-rows fmt raw x m n k (fx+ i 1) (ref-gemm-cols fmt raw acts n (fx/ k 32) 0 acc)))))
+
+;; Columns [r, n) of one reference row, pushed onto acc.
+(def- ref-gemm-cols ((fmt str) (raw str) (acts (list (pair (list i64) f64))) (n i64) (nb i64) (r i64) (acc (list f64))) -> (list f64)
+  (if (fx>= r n) acc (ref-gemm-cols fmt raw acts n nb (fx+ r 1) (cons (ref-dot fmt raw r nb acts 0 0.0) acc))))
+
+;; Asserts two f32 lists are bitwise equal.
+(def- bits-equal ((a (list f64)) (b (list f64))) -> bool
+  (cond ((and (null a) (null b)) t)
+        ((or (null a) (null b)) nil)
+        ((not (fx= (bc/f32-to-bits (car a)) (bc/f32-to-bits (car b)))) nil)
+        (t (bits-equal (cdr a) (cdr b)))))
+
+;; ---------------------------------------------------------------------------
+;; Section 1-3: kernels, tiers, and error paths
+;; ---------------------------------------------------------------------------
+
+;; Uploads x and returns its handle.
+(def- up! ((sess rt/RtSession) (x f32-vec)) -> i64 (!io !fs !net !try)
+  (ok! "upload f32" (rt/rt-upload-f32 sess x)))
+
+;; Runs one op line and returns its handle.
+(def- op! ((sess rt/RtSession) (name str) (line str)) -> i64 (!io !fs !net !try)
+  (car (ok! name (rt/rt-batch-run sess nil (list 0) (list line)))))
+
+;; Downloads a handle's raw bytes.
+(def- dl! ((sess rt/RtSession) (h i64)) -> str (!io !fs-ro !net !try)
+  (ok! "download" (rt/rt-download-bytes sess h)))
+
+;; Quantizes, packs, multiplies, and gathers one (fmt, n, k, m) case against the reference; returns the
+;; QGEMM output bytes (for cross-session comparisons).
+(def- kernel-case! ((sess rt/RtSession) (fmt str) (n i64) (k i64) (m i64) (seed i64) (heads i64)) -> str
+  (!io !fs !fs-ro !net !try)
+  (let* ((mode (if (equal fmt "q8") "ggml_q8_0" "ggml_q4_0"))
+         (w (det-f32 (fx* n k) seed))
+         (x (det-f32 (fx* m k) (fx+ seed 101)))
+         (wh (up! sess w))
+         (xh (up! sess x))
+         (raw-h (op! sess "QD_QUANTIZE" (cat "QD_QUANTIZE " mode " h:" (str wh) " " (str n) " " (str k))))
+         (raw (dl! sess raw-h))
+         (_q (check (cat mode " QD_QUANTIZE bytes == llama.cpp reference n=" (str n) " k=" (str k))
+                    (equal raw (ref-quant fmt w (fx* n (fx/ k 32)) 0 nil))))
+         (args (cat mode " h:" (str raw-h) " " (str n) " " (str k) " 0"))
+         (hs (ok! "pack" (rt/rt-batch-run sess nil (list 0 1) (list (cat "QD_PACK_W " args) (cat "QD_PACK_S " args)))))
+         (yh (op! sess "QGEMM" (cat "QGEMM " mode " h:" (str xh) " h:" (str (car hs)) " h:" (str (cadr hs)) " "
+                                    (str m) " " (str n) " " (str k))))
+         (yb (dl! sess yh))
+         (_y (check (cat mode " QGEMM == bit-exact reference n=" (str n) " k=" (str k) " m=" (str m))
+                    (bits-equal (bytes-f32 yb 0 (fx* m n) nil) (ref-gemm fmt raw x m n k))))
+         (_g (gather-check! sess fmt mode raw (car hs) (cadr hs) n k)))
+    (rt/rt-free sess wh) (rt/rt-free sess xh) (rt/rt-free sess raw-h) (rt/rt-free sess yh)
+    (rt/rt-free sess (car hs)) (rt/rt-free sess (cadr hs))
+    yb))
+
+;; QGATHER of rows {0, n-1, n/2} equals d * q of the raw blocks.
+(def- gather-check! ((sess rt/RtSession) (fmt str) (mode str) (raw str) (wq i64) (ws i64) (n i64) (k i64)) -> bool
+  (!io !fs !fs-ro !net !try)
+  (let* ((rows (list 0 (fx- n 1) (fx/ n 2)))
+         (ih (ok! "ids" (rt/rt-upload-i32 sess (i32-vec-from-list rows))))
+         (gh (op! sess "QGATHER" (cat "QGATHER " mode " h:" (str wq) " h:" (str ws) " h:" (str ih) " " (str n) " " (str k))))
+         (got (bytes-f32 (dl! sess gh) 0 (fx* 3 k) nil)))
+    (rt/rt-free sess ih) (rt/rt-free sess gh)
+    (check (cat mode " QGATHER == ggml dequantization") (bits-equal got (deq-rows fmt raw rows (fx/ k 32) nil)))))
+
+;; Dequantized values of the listed rows, concatenated.
+(def- deq-rows ((fmt str) (raw str) (rows (list i64)) (nb i64) (acc (list f64))) -> (list f64)
+  (if (null rows) (reverse acc) (deq-rows fmt raw (cdr rows) nb (deq-row fmt raw (car rows) nb 0 0 acc))))
+
+;; Pushes one row's dequantized lanes onto acc.
+(def- deq-row ((fmt str) (raw str) (r i64) (nb i64) (b i64) (j i64) (acc (list f64))) -> (list f64)
+  (cond ((fx>= b nb) acc)
+        ((fx>= j 32) (deq-row fmt raw r nb (fx+ b 1) 0 acc))
+        (t (let ((blk (fx+ (fx* r nb) b)))
+             (deq-row fmt raw r nb b (fx+ j 1) (cons (f32r (f64* (f64 (raw-w fmt raw blk j)) (raw-d fmt raw blk))) acc))))))
+
+;; Frees every handle.
+(def- free-all! ((sess rt/RtSession) (hs (list i64))) -> bool (!io !net !try)
+  (if (null hs) t (let ((_f (rt/rt-free sess (car hs)))) (free-all! sess (cdr hs)))))
+
+;; (page, offset) slots of positions [i, n) for bs-token pages.
+(def- slots-bs ((n i64) (bs i64) (i i64) (acc (list i64))) -> (list i64)
+  (if (fx>= i n) (reverse acc) (slots-bs n bs (fx+ i 1) (cons (fxmod i bs) (cons (fx/ i bs) acc)))))
+
+;; Decode-shaped paged attention (one query, 32 heads over 8 KV heads, head_dim 64, klen keys in 16-token
+;; pages). Its bytes join the kernel suite, so 1-thread and multi-thread daemons must agree bit for bit.
+(def- attn-case! ((sess rt/RtSession) (klen i64) (seed i64)) -> str (!io !fs !fs-ro !net !try)
+  (let* ((nblk (fx/ (fx+ klen 15) 16))
+         (kp (ok! "kv pool k" (rt/rt-kv-pool-alloc! sess 'f32 nblk 8 16 64)))
+         (vp (ok! "kv pool v" (rt/rt-kv-pool-alloc! sess 'f32 nblk 8 16 64)))
+         (hk (up! sess (smooth-f32 (fx* klen 512) seed)))
+         (hv (up! sess (smooth-f32 (fx* klen 512) (fx+ seed 1))))
+         (hsm (ok! "slots" (rt/rt-upload-i32 sess (i32-vec-from-list (slots-bs klen 16 0 nil)))))
+         (_a (ok! "kv apply" (rt/rt-kv-pool-apply! sess kp vp 0 0 hk hv hsm klen)))
+         (hq (up! sess (smooth-f32 2048 (fx+ seed 2))))
+         (hbt (ok! "block table" (rt/rt-upload-i32 sess (i32-vec-from-list (iota nblk 0 nil)))))
+         (hql (ok! "q lens" (rt/rt-upload-i32 sess (i32-vec-from-list (list 1)))))
+         (hsl (ok! "seq lens" (rt/rt-upload-i32 sess (i32-vec-from-list (list klen)))))
+         (ho (ok! "paged attn" (rt/rt-paged-attn! sess hq kp vp hbt hql hsl 1 32 8 nblk t 0.125)))
+         (out (dl! sess ho)))
+    (free-all! sess (list ho hsl hql hbt hq hsm hv hk vp kp))
+    out))
+
+;; All kernel cases of one session; returns their concatenated output bytes.
+(def- kernel-suite! ((sess rt/RtSession)) -> str (!io !fs !fs-ro !net !try)
+  (bytes-concat (list (kernel-case! sess "q8" 16 32 1 1 0) (kernel-case! sess "q8" 37 96 3 2 0)
+                      (kernel-case! sess "q8" 100 64 17 3 0) (kernel-case! sess "q4" 16 32 1 4 0)
+                      (kernel-case! sess "q4" 37 96 3 5 0) (kernel-case! sess "q4" 100 64 17 6 0)
+                      (kernel-case! sess "q8" 64 256 2 7 0) (kernel-case! sess "q4" 33 256 1 8 0)
+                      (attn-case! sess 100 21) (attn-case! sess 300 22))))
+
+;; Writes a daemon wrapper exporting env pairs, returning its path.
+(def- wrapper! ((dir str) (bin str) (name str) (env str)) -> str (!fs !exec)
+  (let ((p (sh/path-join dir name)))
+    (write-file p (cat "#!/bin/sh\n" env "exec '" bin "' \"$@\"\n"))
+    (sh/exec-cmd (list "/bin/chmod" "+x" p) "")
+    p))
+
+;; Runs the kernel suite under a daemon started from wrapper, returning its output bytes.
+(def- suite-under! ((wrap str) (label str)) -> str (!io !fs !fs-ro !net !exec !try)
+  (let* ((sess (ok! (cat "start " label) (rt/rt-start wrap "cpu")))
+         (out (kernel-suite! sess)))
+    (ok! (cat "stop " label) (rt/rt-stop sess))
+    (print (cat "[PASS] kernel suite (" label "): QD_QUANTIZE == llama.cpp ref, QGEMM == bit-exact ref, QGATHER"))
+    out))
+
+;; Runs one op line, returning the raw batch result.
+(def- ql! ((sess rt/RtSession) (line str)) -> (pair sym any) (!io !fs !net !try)
+  (rt/rt-batch-run sess nil (list 0) (list line)))
+
+;; Malformed inputs fail with the expected codes and publish nothing.
+(def- error-paths! ((sess rt/RtSession) (dir str)) -> bool (!io !fs !fs-ro !net !exec !try)
+  (let* ((w (up! sess (det-f32 (fx* 16 64) 9)))
+         (bad (up! sess (f32-vec-from-list (list 1.0 0.0))))
+         (hs (ok! "pack" (rt/rt-batch-run sess nil (list 1 2)
+                                          (list (cat "QD_QUANTIZE ggml_q8_0 h:" (str w) " 16 64")
+                                                "QD_PACK_W ggml_q8_0 r:0 16 64 0" "QD_PACK_S ggml_q8_0 r:0 16 64 0"))))
+         (xn (up! sess (f32-vec-from-list (append (list (f64/ 0.0 0.0)) (make-zeros 63 nil))))))
+    (err! "k % 32" (ql! sess (cat "QD_QUANTIZE ggml_q8_0 h:" (str w) " 64 16")) "BAD_SHAPE")
+    (err! "bad format" (ql! sess (cat "QD_QUANTIZE q8_0 h:" (str w) " 16 64")) "BAD_ARGS")
+    (err! "raw size" (ql! sess (cat "QD_PACK_W ggml_q4_0 h:" (str bad) " 16 64 0")) "BAD_DTYPE")
+    (err! "odd heads" (ql! sess (cat "QD_PACK_W ggml_q8_0 h:" (str (car hs)) " 16 64 3")) "BAD")
+    (err! "qgemm shape" (ql! sess (cat "QGEMM ggml_q8_0 h:" (str w) " h:" (str (car hs)) " h:" (str (cadr hs)) " 1 16 64")) "BAD_SHAPE")
+    (err! "qgemm mixed format" (ql! sess (cat "QGEMM ggml_q4_0 h:" (str bad) " h:" (str (car hs)) " h:" (str (cadr hs)) " 1 16 64")) "BAD")
+    (err! "non-finite activation" (ql! sess (cat "QGEMM ggml_q8_0 h:" (str xn) " h:" (str (car hs)) " h:" (str (cadr hs)) " 1 16 64")) "NON_FINITE")
+    (let ((ih (ok! "ids" (rt/rt-upload-i32 sess (i32-vec-from-list (list 16))))))
+      (err! "gather oob" (ql! sess (cat "QGATHER ggml_q8_0 h:" (str (car hs)) " h:" (str (cadr hs)) " h:" (str ih) " 16 64")) "OOB")
+      (rt/rt-free sess ih))
+    (err! "file read past end" (ql! sess (cat "FILE_READ " (sh/path-join dir "rt_best.sh") " 4 u8 100000")) "BAD_ARGS")
+    (err! "file read directory" (ql! sess (cat "FILE_READ " dir " 0 u8 1")) "BAD_ARGS")
+    (err! "file read missing" (ql! sess (cat "FILE_READ " (sh/path-join dir "nope") " 0 u8 1")) "IO_ERROR")
+    (rt/rt-free sess w) (rt/rt-free sess bad) (rt/rt-free sess xn) (rt/rt-free sess (car hs)) (rt/rt-free sess (cadr hs))
+    (print "[PASS] malformed QD_QUANTIZE / QD_PACK / QGEMM / QGATHER / FILE_READ requests are rejected")
+    t))
+
+;; n zero f64 values.
+(def- make-zeros ((n i64) (acc (list f64))) -> (list f64)
+  (if (fx<= n 0) acc (make-zeros (fx- n 1) (cons 0.0 acc))))
+
+;; ---------------------------------------------------------------------------
+;; Section 4: GGUF round trip with a synthetic Llama
+;; ---------------------------------------------------------------------------
+
+;; Tiny Llama geometry: 2 layers, d 64, 4 heads (2 KV), head_dim 16, d_ff 128, vocab 96.
+(def- tiny-cfg () -> mdl/InferModelConfig
+  (mdl/make-infermodelconfig 'llama 2 4 2 64 16 128 96 64 (f32r 1e-5) 10000.0 1 (list 2) t))
+
+;; (hf-key gguf-name rows cols permute-heads seed) of every weight; cols 0 marks a 1-D norm.
+(def- tiny-specs () -> (list (list any))
+  (append (list (list "model.embed_tokens.weight" "token_embd.weight" 96 64 0 11)
+                (list "model.norm.weight" "output_norm.weight" 64 0 0 12))
+          (append (layer-specs 0) (layer-specs 1))))
+
+;; Weight specs of layer li.
+(def- layer-specs ((li i64)) -> (list (list any))
+  (let ((p (cat "model.layers." (str li))) (g (cat "blk." (str li))) (s (fx* 100 (fx+ li 1))))
+    (list (list (cat p ".input_layernorm.weight") (cat g ".attn_norm.weight") 64 0 0 (fx+ s 1))
+          (list (cat p ".post_attention_layernorm.weight") (cat g ".ffn_norm.weight") 64 0 0 (fx+ s 2))
+          (list (cat p ".self_attn.q_proj.weight") (cat g ".attn_q.weight") 64 64 4 (fx+ s 3))
+          (list (cat p ".self_attn.k_proj.weight") (cat g ".attn_k.weight") 32 64 2 (fx+ s 4))
+          (list (cat p ".self_attn.v_proj.weight") (cat g ".attn_v.weight") 32 64 0 (fx+ s 5))
+          (list (cat p ".self_attn.o_proj.weight") (cat g ".attn_output.weight") 64 64 0 (fx+ s 6))
+          (list (cat p ".mlp.gate_proj.weight") (cat g ".ffn_gate.weight") 128 64 0 (fx+ s 7))
+          (list (cat p ".mlp.up_proj.weight") (cat g ".ffn_up.weight") 128 64 0 (fx+ s 8))
+          (list (cat p ".mlp.down_proj.weight") (cat g ".ffn_down.weight") 64 128 0 (fx+ s 9)))))
+
+;; HF-order values of one spec (norms near 1, matrices scaled down by sqrt(cols)).
+(def- spec-values ((sp (list any))) -> f32-vec
+  (let ((rows (nth 2 sp)) (cols (nth 3 sp)) (seed (nth 5 sp)))
+    (if (fx= cols 0) (norm-vec rows seed) (scaled (smooth-f32 (fx* rows cols) seed) (f64/ 1.5 (f64sqrt (f64 cols)))))))
+
+;; Norm weights 1 + small noise.
+(def- norm-vec ((n i64) (seed i64)) -> f32-vec
+  (let ((nz (smooth-f32 n seed))) (map-f32 nz (lambda ((v f64)) -> f64 (f64+ 1.0 (f64* 0.05 v))))))
+
+;; Elementwise map over an f32-vec.
+(def- map-f32 ((x f32-vec) (f (fn (f64) f64))) -> f32-vec
+  (let (((out !f32-vec) (f32-vec-make (f32-vec-len x) 0.0))) (map-f32-loop x f out 0)))
+
+;; Fills out[i..] = f(x[i..]).
+(def- map-f32-loop ((x f32-vec) (f (fn (f64) f64)) (out !f32-vec) (i i64)) -> !f32-vec
+  (if (fx>= i (f32-vec-len x)) out
+    (let (((o2 !f32-vec) (put out i (funcall f (f32-vec-ref x i))))) (map-f32-loop x f o2 (fx+ i 1)))))
+
+;; Scales every lane by c.
+(def- scaled ((x f32-vec) (c f64)) -> f32-vec
+  (map-f32 x (lambda ((v f64)) -> f64 (f64* v c))))
+
+;; GGUF row order of an HF tensor permuted for RoPE over heads (llama.cpp convert_hf_to_gguf permute).
+(def- permute-rows ((x f32-vec) (rows i64) (cols i64) (heads i64)) -> f32-vec
+  (if (fx= heads 0) x
+    (let (((out !f32-vec) (f32-vec-make (fx* rows cols) 0.0))) (permute-loop x rows cols heads out 0))))
+
+;; Writes HF row r into its GGUF position h*hd + 2*i + s for r = h*hd + s*hd/2 + i.
+(def- permute-loop ((x f32-vec) (rows i64) (cols i64) (heads i64) (out !f32-vec) (r i64)) -> !f32-vec
+  (if (fx>= r rows) out
+    (let* ((hd (fx/ rows heads)) (half (fx/ hd 2)) (h (fx/ r hd)) (rem (fxmod r hd))
+           (dst (fx+ (fx* h hd) (fx+ (fx* 2 (fxmod rem half)) (fx/ rem half)))))
+      (permute-loop x rows cols heads (copy-row x r out dst cols 0) (fx+ r 1)))))
+
+;; Copies row src of x into row dst of out.
+(def- copy-row ((x f32-vec) (src i64) (out !f32-vec) (dst i64) (cols i64) (j i64)) -> !f32-vec
+  (if (fx>= j cols) out
+    (let (((o2 !f32-vec) (put out (fx+ (fx* dst cols) j) (f32-vec-ref x (fx+ (fx* src cols) j)))))
+      (copy-row x src o2 dst cols (fx+ j 1)))))
+
+;; Rounds x through f16 (to-f16) or bf16 values.
+(def- through-half ((x f32-vec) (bf bool)) -> f32-vec
+  (map-f32 x (lambda ((v f64)) -> f64 (if bf (bc/bits-to-bf16 (bc/bf16-to-bits v)) (bc/bits-to-f16 (bc/f16-to-bits v))))))
+
+;; Little-endian u16 bytes of every lane's half bits.
+(def- half-bytes ((x f32-vec) (bf bool) (i i64) (acc (list str))) -> str
+  (if (fx>= i (f32-vec-len x)) (bytes-concat (reverse acc))
+    (let ((v (f32-vec-ref x i)))
+      (half-bytes x bf (fx+ i 1) (cons (u16-bytes (if bf (bc/bf16-to-bits v) (bc/f16-to-bits v))) acc)))))
+
+;; GGUF tensor entry for spec sp in kind ("f32", "mixed" (F16 embed, BF16 matrices), "q8", "q4").
+(def- gguf-entry! ((sess rt/RtSession) (kind str) (sp (list any))) -> (list any) (!io !fs !fs-ro !net !try)
+  (let* ((rows (nth 2 sp)) (cols (nth 3 sp))
+         (hf (spec-values sp))
+         (gv (if (fx= cols 0) hf (permute-rows hf rows cols (nth 4 sp))))
+         (dims (if (fx= cols 0) (list rows) (list cols rows))))
+    (cond
+      ((or (fx= cols 0) (equal kind "f32")) (list (nth 1 sp) 0 dims (f32-bytes gv)))
+      ((equal kind "mixed")
+       (let ((bf (not (s-prefix (nth 1 sp) "token_embd"))))
+         (list (nth 1 sp) (if bf 30 1) dims (half-bytes gv bf 0 nil))))
+      (t
+       (let* ((mode (if (equal kind "q8") "ggml_q8_0" "ggml_q4_0"))
+              (h (up! sess gv))
+              (rq (op! sess "QD_QUANTIZE" (cat "QD_QUANTIZE " mode " h:" (str h) " " (str rows) " " (str cols))))
+              (raw (dl! sess rq)))
+         (rt/rt-free sess h) (rt/rt-free sess rq)
+         (list (nth 1 sp) (if (equal kind "q8") 8 2) dims raw))))))
+
+;; t iff s starts with p.
+(def- s-prefix ((s str) (p str)) -> bool
+  (strx/starts-with s p))
+
+;; Writes the synthetic model as a GGUF of kind (plus optional rope_freqs values) and returns its path.
+(def- write-gguf! ((sess rt/RtSession) (dir str) (kind str) (rope (list f64))) -> str (!io !fs !fs-ro !net !try)
+  (let* ((path (sh/path-join dir (cat "tiny-" kind (if (null rope) "" (cat "-rope" (str (f64->int (f64* 10.0 (nth 4 rope)))))) ".gguf")))
+         (kvs (list (cons "general.architecture" "llama") (cons "general.alignment" 32)
+                    (cons "llama.block_count" 2) (cons "llama.embedding_length" 64)
+                    (cons "llama.feed_forward_length" 128) (cons "llama.attention.head_count" 4)
+                    (cons "llama.attention.head_count_kv" 2) (cons "llama.context_length" 64)
+                    (cons "llama.rope.freq_base" 10000.0) (cons "llama.rope.dimension_count" 16)
+                    (cons "llama.attention.layer_norm_rms_epsilon" 1e-5)
+                    (cons "tokenizer.ggml.bos_token_id" 1) (cons "tokenizer.ggml.eos_token_id" 2)))
+         (ts (entries! sess kind (tiny-specs) nil))
+         (ts2 (if (null rope) ts (append ts (list (list "rope_freqs.weight" 0 (list 8) (f32-bytes (f32-vec-from-list rope))))))))
+    (bytes-write-file (gg/gguf-encode kvs ts2) path 420)
+    path))
+
+;; GGUF entries of every spec.
+(def- entries! ((sess rt/RtSession) (kind str) (sps (list (list any))) (acc (list any))) -> (list any) (!io !fs !fs-ro !net !try)
+  (if (null sps) (reverse acc) (entries! sess kind (cdr sps) (cons (gguf-entry! sess kind (car sps)) acc))))
+
+;; ModelWeights of the synthetic model bound straight from HF-order f32 values (half-rounded when mixed).
+(def- direct-weights! ((sess rt/RtSession) (mixed bool)) -> mdl/ModelWeights (!io !fs !net !try)
+  (let ((fp (direct-loop! sess mixed (tiny-specs) (map))))
+    (mdl/make-modelweights 'llama (tiny-cfg) 'none fp (map) t (uploaded-of (map-keys fp) fp (map)))))
+
+;; Uploads every spec's values (rounded like the mixed GGUF when mixed).
+(def- direct-loop! ((sess rt/RtSession) (mixed bool) (sps (list (list any))) (fp (map str i64))) -> (map str i64) (!io !fs !net !try)
+  (if (null sps) fp
+    (let* ((sp (car sps))
+           (v (spec-values sp))
+           (v2 (if (and mixed (fx> (nth 3 sp) 0)) (through-half v (not (s-prefix (nth 1 sp) "token_embd"))) v))
+           (h (up! sess v2)))
+      (ok! "keep" (rt/rt-epoch-keep! sess h))
+      (direct-loop! sess mixed (cdr sps) (put fp (nth 0 sp) h)))))
+
+;; Every handle of fp as an uploaded set.
+(def- uploaded-of ((ks (list str)) (fp (map str i64)) (acc (map i64 bool))) -> (map i64 bool)
+  (if (null ks) acc (uploaded-of (cdr ks) fp (put acc (get fp (car ks)) t))))
+
+;; Eager ragged-forward logits of prompt (positions 0..n-1) over fresh pools.
+(def- eager-logits! ((sess rt/RtSession) (mw mdl/ModelWeights) (prompt (list i64))) -> (list f64) (!io !fs !fs-ro !net !try)
+  (let* ((g (ok! "gen init" (sg/static-gen-init! sess mw 32 8)))
+         (n (length prompt))
+         (r (ok! "eager forward" (mdl/infer-ragged-forward-plan! sess mw (sg/staticgen-plan g) (sg/staticgen-k-pools g)
+                                                                  (sg/staticgen-v-pools g) nil 0 (slot-map n 0 nil) prompt
+                                                                  (iota n 0 nil) (list n) (list n) (list 0 1 2 3) 4 nil nil nil))))
+    (ok! "gen free" (sg/static-gen-free! g))
+    (car r)))
+
+;; (page, offset) slots of positions [i, n) for 8-token pages.
+(def- slot-map ((n i64) (i i64) (acc (list i64))) -> (list i64)
+  (if (fx>= i n) (reverse acc) (slot-map n (fx+ i 1) (cons (fxmod i 8) (cons (fx/ i 8) acc)))))
+
+;; Integers [i, n).
+(def- iota ((n i64) (i i64) (acc (list i64))) -> (list i64)
+  (if (fx>= i n) (reverse acc) (iota n (fx+ i 1) (cons i acc))))
+
+;; Largest |a - b| and largest |b| over two equal-length lists.
+(def- max-diff ((a (list f64)) (b (list f64)) (d f64) (m f64)) -> (pair f64 f64)
+  (if (or (null a) (null b)) (cons d m)
+    (let ((x (f64- (car a) (car b))) (y (car b)))
+      (max-diff (cdr a) (cdr b) (if (f64> (fabs x) d) (fabs x) d) (if (f64> (fabs y) m) (fabs y) m)))))
+
+;; |x|.
+(def- fabs ((x f64)) -> f64
+  (if (f64< x 0.0) (f64- 0.0 x) x))
+
+;; Eager logits of a GGUF-loaded model, freeing the weights afterwards.
+(def- gguf-logits! ((sess rt/RtSession) (path str) (prompt (list i64))) -> (list f64) (!io !fs !fs-ro !net !try)
+  (let* ((mw (load! sess path))
+         (lg (eager-logits! sess mw prompt)))
+    (ok! "free weights" (mdl/infer-free-weights! sess mw))
+    lg))
+
+;; Eager logits of the directly bound model, freeing the weights afterwards.
+(def- direct-logits! ((sess rt/RtSession) (mixed bool) (prompt (list i64))) -> (list f64) (!io !fs !fs-ro !net !try)
+  (let* ((mw (direct-weights! sess mixed))
+         (lg (eager-logits! sess mw prompt)))
+    (ok! "free weights" (mdl/infer-free-weights! sess mw))
+    lg))
+
+;; Loads a GGUF through the daemon and returns its ModelWeights.
+(def- load! ((sess rt/RtSession) (path str)) -> mdl/ModelWeights (!io !fs !fs-ro !net !try)
+  (ok! (cat "gguf-load " path) (gg/gguf-load-llama! sess (ok! "gguf-open-rt" (gg/gguf-open-rt sess path)))))
+
+;; Section 4 driver.
+(def- gguf-suite! ((sess rt/RtSession) (dir str)) -> bool (!io !fs !fs-ro !net !exec !try)
+  (let* ((prompt (list 1 17 42 5 77 3 9))
+         (p32 (write-gguf! sess dir "f32" nil))
+         (g (ok! "gguf-open client" (gg/gguf-open p32)))
+         (g2 (ok! "gguf-open-rt" (gg/gguf-open-rt sess p32)))
+         (_o (check "client and daemon header parses agree"
+                    (and (equal (gg/gguffile-order g) (gg/gguffile-order g2)) (fx= (length (gg/gguffile-order g)) 20))))
+         (_c (check "gguf-llama-config matches the synthetic geometry"
+                    (equal (format-sexp (ok! "cfg" (gg/gguf-llama-config g))) (format-sexp (tiny-cfg)))))
+         (ref (direct-logits! sess nil prompt))
+         (_f (check "F32 GGUF (permuted Q/K rows) logits == direct f32 binding" (bits-equal (gguf-logits! sess p32 prompt) ref)))
+         (_p (print "[PASS] F32 GGUF loads through FILE_READ with llama.cpp's Q/K row permutation undone (bit-exact logits)"))
+         (pm (write-gguf! sess dir "mixed" nil))
+         (_m (check "F16/BF16 GGUF logits == direct half-rounded binding"
+                    (bits-equal (gguf-logits! sess pm prompt) (direct-logits! sess t prompt))))
+         (_mp (print "[PASS] F16 / BF16 GGUF tensors CAST to f32 bit-exactly"))
+         (r1 (write-gguf! sess dir "f32" (list 1.0 1.0 1.0 1.0 1.0 1.0 1.0 1.0)))
+         (r2 (write-gguf! sess dir "f32" (list 1.0 1.0 1.0 2.0 4.0 8.0 8.0 8.0)))
+         (_r (check "rope_freqs of 1 leaves logits unchanged" (bits-equal (gguf-logits! sess r1 prompt) ref)))
+         (_r2 (check "rope_freqs factors change the RoPE" (not (bits-equal (gguf-logits! sess r2 prompt) ref))))
+         (_rp (print "[PASS] Llama 3 rope_freqs.weight divides the RoPE inverse frequencies")))
+    (quant-model! sess dir "q8" prompt ref 0.05)
+    (quant-model! sess dir "q4" prompt ref 0.35)))
+
+;; Quantized-model checks: static plan == eager logits, closeness to fp32, greedy loop == step-by-step.
+(def- quant-model! ((sess rt/RtSession) (dir str) (kind str) (prompt (list i64)) (ref (list f64)) (tol f64)) -> bool
+  (!io !fs !fs-ro !net !exec !try)
+  (let* ((mw (load! sess (write-gguf! sess dir kind nil)))
+         (_m (check (cat kind " quant mode") (eq (mdl/modelweights-quant-mode mw) (if (equal kind "q8") 'ggml_q8_0 'ggml_q4_0))))
+         (_e (check (cat kind " embedding stays quantized") (has (mdl/modelweights-q-weights mw) "model.embed_tokens.weight")))
+         (lg (eager-logits! sess mw prompt))
+         (md (max-diff lg ref 0.0 0.0))
+         (_c (check (cat kind " logits within " (str tol) " relative of fp32 (got " (str (f64/ (car md) (cdr md))) ")")
+                    (f64< (car md) (f64* tol (cdr md)))))
+         (g (ok! "gen init" (sg/static-gen-init! sess mw 32 8)))
+         (first (ok! "prefill" (sg/static-gen-prefill! g prompt)))
+         (steps (step-tokens! g first (length prompt) 10 nil))
+         (loop (nth 0 (ok! "generate" (sg/static-gen-generate! g prompt 11))))
+         (_l (check (cat kind " PLAN_DECODE_GREEDY tokens == step-by-step PLAN_RUN tokens") (equal loop (cons first steps))))
+         (_s (static-vs-eager! sess mw g prompt first)))
+    (ok! "gen free" (sg/static-gen-free! g))
+    (exact-context! sess mw kind)
+    (ok! "free weights" (mdl/infer-free-weights! sess mw))
+    (print (cat "[PASS] " kind " GGUF: static-plan logits == eager, max |dlogit| " (strx/fmt-f64-2 (car md))
+                " vs fp32 (|logit| <= " (strx/fmt-f64-2 (cdr md)) "), greedy loop == stepwise, exact-context generate"))
+    t))
+
+;; A generation whose last decode step fills the final context slot completes: prompt 4 + 5 new tokens
+;; exactly fill an 8-slot context of 4-token pages (PLAN_DECODE_GREEDY must report status 0, not context full).
+(def- exact-context! ((sess rt/RtSession) (mw mdl/ModelWeights) (kind str)) -> bool (!io !fs !fs-ro !net !try)
+  (let* ((g (ok! "gen init" (sg/static-gen-init! sess mw 8 4)))
+         (r (sg/static-gen-generate! g (list 1 17 42 5) 5))
+         (_f (ok! "gen free" (sg/static-gen-free! g))))
+    (check (cat kind " prompt 4 + 5 generated tokens fill an 8-slot context exactly, got " (format-sexp r))
+           (and (eq (car r) 'ok) (fx= (length (car (cdr r))) 5)))))
+
+;; Greedy tokens via one static-gen-step! per position.
+(def- step-tokens! ((g sg/StaticGen) (tok i64) (pos i64) (n i64) (acc (list i64))) -> (list i64) (!io !fs !fs-ro !net !try)
+  (if (fx= n 0) (reverse acc)
+    (let ((nx (ok! "step" (sg/static-gen-step! g tok pos)))) (step-tokens! g nx (fx+ pos 1) (fx- n 1) (cons nx acc)))))
+
+;; The static decode plan's logits at the prompt's next position equal the eager forward's last row.
+(def- static-vs-eager! ((sess rt/RtSession) (mw mdl/ModelWeights) (g sg/StaticGen) (prompt (list i64)) (first i64)) -> bool
+  (!io !fs !fs-ro !net !try)
+  (let* ((full (append prompt (list first)))
+         (eager (eager-logits! sess mw full))
+         (_p (ok! "re-prefill" (sg/static-gen-prefill! g prompt)))
+         (n (length prompt))
+         (meta (ok! "meta" (rt/rt-upload-i32 sess (i32-vec-from-list (list first n (fx/ n 8) (fxmod n 8) 0 1 2 3)))))
+         (outs (ok! "plan run" (sp/run-decode-plan! (sg/staticgen-dplan g) meta (static-k g) (static-v g))))
+         (lg (bytes-f32 (dl! sess (cadr outs)) 0 96 nil)))
+    (rt/rt-free sess meta) (rt/rt-free sess (car outs)) (rt/rt-free sess (cadr outs))
+    (check "static decode logits == eager ragged forward (bit-exact)" (bits-equal lg eager))))
+
+;; Accessors for the generator's pools (exported by static-gen through its struct).
+(def- static-k ((g sg/StaticGen)) -> (list i64)
+  (sg/staticgen-k-pools g))
+
+;; V pools of g.
+(def- static-v ((g sg/StaticGen)) -> (list i64)
+  (sg/staticgen-v-pools g))
+
+;; ---------------------------------------------------------------------------
+;; Entry point
+;; ---------------------------------------------------------------------------
+
+;; Runs every section; prints M14_QDECODE_GGML_PASSED on success.
+(def main () -> i64 (!io !fs !fs-ro !net !exec !try)
+  (let* ((dir (sh/mktemp-dir "m14-qdecode."))
+         (bin (ok! "rt-build-daemon" (rt/rt-build-daemon "." nil)))
+         (best (suite-under! (wrapper! dir bin "rt_best.sh" "export ALIEN_ML_THREADS=8\n") "best tier, 8 threads"))
+         (one (suite-under! (wrapper! dir bin "rt_one.sh" "export ALIEN_ML_THREADS=1\n") "best tier, 1 thread"))
+         (avx2 (suite-under! (wrapper! dir bin "rt_avx2.sh" "export ALIEN_ML_THREADS=4 ALIEN_ML_QGEMM_IMPL=avx2\n") "avx2 tier"))
+         (scal (suite-under! (wrapper! dir bin "rt_scalar.sh" "export ALIEN_ML_THREADS=3 ALIEN_ML_QGEMM_IMPL=scalar\n") "scalar tier"))
+         (_t (check "outputs identical across tiers and thread counts" (and (equal best one) (equal best avx2) (equal best scal))))
+         (_tp (print "[PASS] QGEMM and decode PAGED_ATTN outputs bit-identical across tiers and 1 / 3 / 4 / 8 threads"))
+         (sess (ok! "rt-start" (rt/rt-start (sh/path-join dir "rt_best.sh") "cpu")))
+         (_e (error-paths! sess dir))
+         (_g (gguf-suite! sess dir))
+         (info (ok! "info" (rt/rt-info sess)))
+         (_s (ok! "rt-stop" (rt/rt-stop sess))))
+    (sh/rm-rf dir)
+    (check (cat "no leaked daemon handles (active_handles=" (map-get-or info "active_handles" "?") ")")
+           (equal (map-get-or info "active_handles" "?") "0"))
+    (print "M14_QDECODE_GGML_PASSED")
+    0))

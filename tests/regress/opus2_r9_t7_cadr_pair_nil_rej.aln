@@ -1,0 +1,11 @@
+;; regress: modes=o1,o2,gc64k
+;; cadr on a 1-element pair (cons x nil) infers nil, not any, so returning -> i64 must fail statically.
+
+;; Generic identity ensuring xa-gtyp-check-mod runs in plain mode.
+(def (id a) ((x a)) -> a x)
+
+;; cadr on a 1-element list pair returning i64.
+(def f ((x i64)) -> i64 (cadr (cons x nil)))
+
+;; Entry point (never reached: compilation must fail).
+(def main () -> i64 (id (f 5)))

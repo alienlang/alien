@@ -1,0 +1,490 @@
+;;; lib/mvc/prod.aln -- Declarative Wave 6.5 production composition for AlienMVC
+;;; Compile with: build/alien --acr --strict-types --lib-dir lib ...
+;;; Wires unified TLS 1.3 (ALPN h2 + http/1.1) & optional pinned H3 transport, cooperative OS signal
+;;; graceful drain (SIGTERM/SIGINT), telemetry/metrics/dev-inspector with kernel-verified peer-addr,
+;;; verified blob storage, transactional outbox mail, and signed webhook circuit breaker pools behind
+;;; ONE declarative MvcProdCfg without bloating minimal mvc.app.
+
+(module mvc.prod
+  (export
+    MvcProdStorage ProdStorageNone ProdStorageMemory ProdStorageLocal ProdStorageExisting
+    MvcProdMail ProdMailNone ProdMailPreview ProdMailTransport
+    MvcProdCfg make-mvcprodcfg
+    mvcprodcfg-app-cfg mvcprodcfg-transport mvcprodcfg-enable-os-signals mvcprodcfg-telemetry
+    mvcprodcfg-route-docs mvcprodcfg-migrations mvcprodcfg-dev-token-path mvcprodcfg-trusted-proxy
+    mvcprodcfg-storage mvcprodcfg-mail mvcprodcfg-webhook-circuit mvcprodcfg-webhook-global-cap
+    mvcprodcfg-webhook-tenant-cap
+    mvcprodcfg-with-enable-os-signals mvcprodcfg-with-telemetry mvcprodcfg-with-route-docs
+    mvcprodcfg-with-migrations mvcprodcfg-with-dev-token-path mvcprodcfg-with-trusted-proxy
+    mvcprodcfg-with-storage mvcprodcfg-with-mail mvcprodcfg-with-webhook-circuit
+    mvcprodcfg-with-webhook-global-cap mvcprodcfg-with-webhook-tenant-cap
+    mvc-prod-default-cfg mvc-prod-route-docs
+    MvcProdHandle
+    mvc-prod-port mvc-prod-origin mvc-prod-h3-pub mvc-prod-repo mvc-prod-broker mvc-prod-unified
+    mvc-prod-telemetry mvc-prod-storage mvc-prod-mail-transport mvc-prod-webhooks mvc-prod-stopped-p
+    mvc-serve-prod mvc-serve-prod-ex mvc-serve-prod-ext mvc-serve-prod-ext-ex mvc-serve-prod-wrapped
+    mvc-prod-drain-stop mvc-prod-await-stop mvc-prod-start-mail-jobs)
+
+  (import result :as res)
+  (import acr_net :as net)
+  (import acr_ref :as aref)
+  (import acr_supervisor :as sup)
+  (import webauth :as wa)
+  (import web.types :as wt)
+  (import web.html :as html)
+  (import web.otel :as otel)
+  (import web.proxy :as proxy)
+  (import web.unified :as unified)
+  (import web.webhook :as wh)
+  (import mvc.core :as core)
+  (import mvc.types :as mvc)
+  (import mvc.router :as router)
+  (import mvc.model :as mdl)
+  (import mvc.stream :as stream)
+  (import mvc.job :as job)
+  (import mvc.transport_core :as trc)
+  (import mvc.telemetry_core :as tc)
+  (import mvc.telemetry :as tel)
+  (import mvc.storage_core :as sc)
+  (import mvc.storage :as storage)
+  (import mvc.mail :as mail)
+  (import mvc.app :as app)
+  (import mvc.app_unified :as appu)
+
+  ;; ---------------------------------------------------------------------------
+  ;; 1. Declarative Production Configuration & Battery Variants
+  ;; ---------------------------------------------------------------------------
+
+  ;; Declarative blob storage provisioning option owned and stopped by MvcProdHandle.
+  (data MvcProdStorage
+    (ProdStorageNone)
+    (ProdStorageMemory (max-total-bytes i64))
+    (ProdStorageLocal (root str) (max-read-bytes i64))
+    (ProdStorageExisting (backend storage/StorageBackend)))
+
+  ;; Declarative mailer transport option owned (for preview) and exposed by MvcProdHandle.
+  (data MvcProdMail
+    (ProdMailNone)
+    (ProdMailPreview (max-entries i64))
+    (ProdMailTransport (transport mail/MailTransport)))
+
+  ;; Unified declarative production configuration combining all Wave 6 and Wave 6.5 batteries.
+  (struct MvcProdCfg
+    (app-cfg app/MvcAppCfg)
+    (transport appu/MvcTransportCfg)
+    (enable-os-signals bool)
+    (telemetry (? tc/TelemetryCfg))
+    (route-docs (vec core/RouteDoc))
+    (migrations (list tc/MigrationSnap))
+    (dev-token-path str)
+    (trusted-proxy proxy/TrustedProxyCfg)
+    (storage MvcProdStorage)
+    (mail MvcProdMail)
+    (webhook-circuit (? proxy/CircuitCfg))
+    (webhook-global-cap i64)
+    (webhook-tenant-cap i64))
+
+  ;; Copy a list of RouteDoc entries into a vector for TelemetryCfg route allowlisting.
+  (def- fill-route-docs ((xs (list core/RouteDoc)) (v (vec core/RouteDoc)) (i i64)) -> (vec core/RouteDoc)
+    (if (null xs)
+      v
+      (fill-route-docs (cdr xs) (vec-set v i (car xs)) (fx+ i 1))))
+
+  ;; Convert a defroutes *-table list into the (vec RouteDoc) expected by MvcProdCfg and telemetry-start.
+  (def mvc-prod-route-docs ((xs (list core/RouteDoc))) -> (vec core/RouteDoc)
+    (if (null xs)
+      #()
+      (fill-route-docs xs (vec-make (len xs) (car xs)) 0)))
+
+  ;; Build an MvcProdCfg with OS signal drain enabled and optional storage, mail, and webhooks off by default.
+  (def mvc-prod-default-cfg ((app-cfg app/MvcAppCfg) (transport appu/MvcTransportCfg)
+                             (tel-cfg (? tc/TelemetryCfg)) (route-docs (vec core/RouteDoc))
+                             (tproxy proxy/TrustedProxyCfg)) -> MvcProdCfg
+    (make-mvcprodcfg app-cfg transport t tel-cfg route-docs nil "" tproxy
+      (ProdStorageNone) (ProdMailNone) nil 256 32))
+
+  ;; ---------------------------------------------------------------------------
+  ;; 2. Test-Only Ephemeral Origin Cell & Production Handle
+  ;; ---------------------------------------------------------------------------
+
+  ;; Correlated reply from the test-only (port == 0) post-bind origin cell.
+  (data OriginCellReply
+    (OriginCellSetAck (ref i64) (ok bool))
+    (OriginCellGetAck (ref i64) (pair-val (? (pair str str)))))
+
+  ;; Commands for the 1-slot cell spawned ONLY in ephemeral port == 0 test mode for /metrics & /mvc/_dev Host checks.
+  (data OriginCellCmd
+    (OriginCellSet (ref i64) (origin str) (rhost str) (reply (pid OriginCellReply)))
+    (OriginCellGet (ref i64) (reply (pid OriginCellReply)))
+    (OriginCellStop))
+
+  ;; Serve get/set/stop requests for the post-bind (origin . runtime-host) pair in port == 0 test mode.
+  (def- origin-cell-loop ((val (? (pair str str)))) -> bool !actors
+    (recv-match
+      ((OriginCellSet ref orig rhost rep)
+       (send rep (OriginCellSetAck ref t))
+       (origin-cell-loop (cons orig rhost)))
+      ((OriginCellGet ref rep)
+       (send rep (OriginCellGetAck ref val))
+       (origin-cell-loop val))
+      ((OriginCellStop) t)))
+
+  ;; Store post-bind (origin . rhost) into the test-only origin cell synchronously before admission opens.
+  (def- origin-cell-set ((cell (pid OriginCellCmd)) (orig str) (rhost str)) -> bool (!io !actors)
+    (let ((ref (or (aref/acr-make-ref) (net/acr-monotonic-ns)))
+          ((me (pid OriginCellReply)) (self)))
+      (send cell (OriginCellSet ref orig rhost me))
+      (recv-match
+        ((OriginCellSetAck tg ok) :when (fx= tg ref) ok)
+        ((:after 1000) nil))))
+
+  ;; Fetch post-bind (origin . rhost) in port == 0 test mode (never called in fixed-port production or on app routes).
+  (def- origin-cell-get ((cell (pid OriginCellCmd))) -> (? (pair str str)) (!io !actors !try)
+    (let* ((ref (or (aref/acr-make-ref) (net/acr-monotonic-ns)))
+           ((me (pid OriginCellReply)) (self))
+           (r (xa-try (lambda () -> bool (progn (send cell (OriginCellGet ref me)) t)))))
+      (if (not (and (vecp r) (eq (at r 0) 'ok)))
+        nil
+        (recv-match
+          ((OriginCellGetAck tg p) :when (fx= tg ref) p)
+          ((:after 200) nil)))))
+
+  ;; Running handle owning the unified MVC server plus optional telemetry, storage, mail, and webhooks.
+  (struct MvcProdHandle
+    (unified appu/MvcUnifiedHandle)
+    (telemetry (? tel/TelemetryHandle))
+    (storage (? storage/StorageBackend))
+    (mail-transport (? mail/MailTransport))
+    (webhooks (? wh/WebhookBreakerPool)))
+
+  ;; Expose the bound single port shared by TLS H1/H2 (and optional pinned H3).
+  (def mvc-prod-port ((h MvcProdHandle)) -> i64 (appu/mvc-unified-port (mvcprodhandle-unified h)))
+
+  ;; Expose the canonical origin enforced by this production server.
+  (def mvc-prod-origin ((h MvcProdHandle)) -> str (appu/mvc-unified-origin (mvcprodhandle-unified h)))
+
+  ;; Expose the raw Ed25519 public key advertised by pinned H3, or "" when H3 is disabled.
+  (def mvc-prod-h3-pub ((h MvcProdHandle)) -> str (appu/mvc-unified-h3-pub (mvcprodhandle-unified h)))
+
+  ;; Expose the live MvcRepo owned by this production server.
+  (def mvc-prod-repo ((h MvcProdHandle)) -> mdl/MvcRepo (appu/mvc-unified-repo (mvcprodhandle-unified h)))
+
+  ;; Expose the optional StreamBroker owned by this production server.
+  (def mvc-prod-broker ((h MvcProdHandle)) -> (? stream/StreamBroker)
+    (appu/mvc-unified-broker (mvcprodhandle-unified h)))
+
+  ;; Expose the underlying MvcUnifiedHandle for transport-level inspection.
+  (def mvc-prod-unified ((h MvcProdHandle)) -> appu/MvcUnifiedHandle (mvcprodhandle-unified h))
+
+  ;; Expose the active TelemetryHandle directly without any actor RPC, or nil when telemetry is disabled.
+  (def mvc-prod-telemetry ((h MvcProdHandle)) -> (? tel/TelemetryHandle) (mvcprodhandle-telemetry h))
+
+  ;; Expose the provisioned StorageBackend, or nil when storage is disabled.
+  (def mvc-prod-storage ((h MvcProdHandle)) -> (? storage/StorageBackend) (mvcprodhandle-storage h))
+
+  ;; Expose the configured MailTransport, or nil when mail is disabled.
+  (def mvc-prod-mail-transport ((h MvcProdHandle)) -> (? mail/MailTransport) (mvcprodhandle-mail-transport h))
+
+  ;; Expose the provisioned WebhookBreakerPool, or nil when webhooks are disabled.
+  (def mvc-prod-webhooks ((h MvcProdHandle)) -> (? wh/WebhookBreakerPool) (mvcprodhandle-webhooks h))
+
+  ;; True iff the unified server and all runtime services have stopped.
+  (def mvc-prod-stopped-p ((h MvcProdHandle)) -> bool (!io !actors)
+    (appu/mvc-unified-stopped-p (mvcprodhandle-unified h)))
+
+  ;; ---------------------------------------------------------------------------
+  ;; 3. Host Extraction, Subsystem Boot & Idempotent Teardown
+  ;; ---------------------------------------------------------------------------
+
+  ;; Extract canonical authority ("host:port" or "host") from an origin URL for /metrics and /mvc/_dev Host checks.
+  (def- origin-authority ((origin str)) -> str
+    (match (wa/url-parse origin)
+      ((res/Err _) "")
+      ((res/Ok u)
+       (let ((host (wa/url-host u))
+             (port (wa/url-port u)))
+         (cond
+           ((null host) "")
+           ((null port) host)
+           (t (cat host ":" (str port))))))))
+
+  ;; Provision storage backend according to MvcProdStorage, returning (backend . owned-p).
+  (def- init-storage ((spec MvcProdStorage)) -> (res/Result (pair (? storage/StorageBackend) bool) str) (!fs-ro !try !actors)
+    (match spec
+      ((ProdStorageNone) (res/Ok (cons nil nil)))
+      ((ProdStorageMemory cap)
+       (if (fx<= cap 0)
+         (res/Err "mvc-prod: memory storage cap must be > 0")
+         (res/Ok (cons (storage/storage-memory-init cap) t))))
+      ((ProdStorageLocal root max-read)
+       (match (storage/storage-local-init root max-read)
+         ((res/Err e) (res/Err (sc/storageerr-message e)))
+         ((res/Ok b) (res/Ok (cons b t)))))
+      ((ProdStorageExisting b) (res/Ok (cons b nil)))))
+
+  ;; Provision mailer transport according to MvcProdMail, returning (transport . owned-preview-p).
+  (def- init-mail ((spec MvcProdMail)) -> (pair (? mail/MailTransport) bool) !actors
+    (match spec
+      ((ProdMailNone) (cons nil nil))
+      ((ProdMailPreview cap) (cons (mail/mail-preview-start cap) t))
+      ((ProdMailTransport tr) (cons tr nil))))
+
+  ;; Provision optional webhook circuit breaker pool when a CircuitCfg is provided.
+  (def- init-webhooks ((cfg MvcProdCfg)) -> (res/Result (? wh/WebhookBreakerPool) str) (!io !fs-ro !try !actors)
+    (let ((cc (mvcprodcfg-webhook-circuit cfg)))
+      (if (null cc)
+        (res/Ok nil)
+        (let ((pool (wh/webhook-breaker-start cc (mvcprodcfg-webhook-global-cap cfg)
+                      (mvcprodcfg-webhook-tenant-cap cfg))))
+          (if (null pool)
+            (res/Err "mvc-prod: invalid webhook breaker configuration")
+            (res/Ok pool))))))
+
+  ;; Stop optional owned telemetry, test-only origin cell, storage, mail preview, and webhook pool strictly once.
+  (def- stop-aux-resources ((th (? tel/TelemetryHandle)) (ocell (? (pid OriginCellCmd)))
+                            (st (? storage/StorageBackend)) (owns-st bool)
+                            (mt (? mail/MailTransport)) (owns-mt bool)
+                            (whp (? wh/WebhookBreakerPool)) (dl-ns i64)) -> bool (!io !actors !try)
+    (let* ((tel-ok (if (null th) t (tel/telemetry-stop-deadline th dl-ns)))
+           (_c (if (not (null ocell))
+                 (xa-try (lambda () -> bool (progn (send ocell (OriginCellStop)) t)))
+                 nil))
+           (_s (if (and owns-st (not (null st)))
+                 (xa-try (lambda () -> bool (storage/storage-stop st)))
+                 nil))
+           (_m (if (and owns-mt (not (null mt)))
+                 (xa-try (lambda () -> bool (mail/mail-preview-stop mt)))
+                 nil))
+           (_w (if (not (null whp))
+                 (xa-try (lambda () -> bool (wh/webhook-breaker-stop whp)))
+                 nil)))
+      tel-ok))
+
+  ;; Convert raw mail preview page into a MailPreviewHandle item when dev mailbox inspection is active.
+  (def- build-dev-mailbox ((mt (? mail/MailTransport))) -> (? tc/MailPreviewHandle) (!io !actors)
+    (if (null mt)
+      nil
+      (let ((pg (mail/mail-preview-page mt)))
+        (if (null pg)
+          nil
+          (let* ((raw (html/safehtml-bytes pg))
+                 (clip (if (fx> (len raw) 2048) (sub raw 0 2048) raw)))
+            (tc/make-mailpreviewhandle
+              (list (tc/make-mailpreviewitem "preview" "dev-mailbox" "preview-spool" clip "" 0))))))))
+
+  ;; Resolve TelemetryHandle for /metrics and /mvc/_dev* (direct in fixed-port production; updates origin in port 0 tests).
+  (def- resolve-admin-th ((th tel/TelemetryHandle) (ocell (? (pid OriginCellCmd))))
+      -> tel/TelemetryHandle (!io !actors !try)
+    (if (null ocell)
+      th
+      (let ((p (origin-cell-get ocell)))
+        (if (null p) th (tel/telemetry-handle-with-origin th (car p) (cdr p))))))
+
+  ;; Dispatch one HTTP request across /metrics, /mvc/_dev*, optional pre-MVC hook (uploads/webhooks), or MVC actions.
+  ;; Performs zero actor RPCs when telemetry is disabled and zero per-request cell RPCs on all application routes
+  ;; (and zero cell RPCs even on /metrics and /mvc/_dev* in fixed-port production mode).
+  (def- dispatch-prod-req ((cfg MvcProdCfg) (ex app/MvcExtOpts) (th (? tel/TelemetryHandle))
+                           (ocell (? (pid OriginCellCmd)))
+                           (mt (? mail/MailTransport)) (rt app/MvcRuntimeHandle)
+                           (before-mvc (fn (app/MvcRuntimeHandle wt/WebReq wt/ReqEnv) (? wt/WebResp)
+                                           (!io !actors !try !fs-ro !fs)))
+                           (action (fn (app/MvcServices i64 mvc/MvcCtx) mvc/MvcResp (!io !actors !try !fs-ro !fs)))
+                           (req wt/WebReq) (env wt/ReqEnv)) -> wt/WebResp (!io !actors !try !fs-ro !fs)
+    (if (null th)
+      (let ((pre (funcall before-mvc rt req env)))
+        (if (not (null pre)) pre (app/mvc-runtime-dispatch-unified-ex rt ex action req env)))
+      (let* ((path (wt/webreq-path req))
+             (tcfg (tel/telemetryhandle-cfg th))
+             (mpath (tc/telemetrycfg-metrics-path tcfg)))
+        (cond
+          ((equal path mpath)
+           (tel/telemetry-handle-metrics (resolve-admin-th th ocell) (mvcprodcfg-trusted-proxy cfg) req))
+          ((or (equal path "/mvc/_dev") (equal path "/mvc/_dev/mailbox") (equal path "/mvc/_dev/auth"))
+           (tel/telemetry-handle-dev (resolve-admin-th th ocell) (mvcprodcfg-route-docs cfg)
+             (mvcprodcfg-migrations cfg)
+             (if (equal path "/mvc/_dev/mailbox") (build-dev-mailbox mt) nil) req))
+          (t
+           (let* ((t0 (net/acr-monotonic-ns))
+                  (trace (tel/telemetry-extract-trace th req t0))
+                  (pre (funcall before-mvc rt req env))
+                  (resp0 (if (not (null pre)) pre (app/mvc-runtime-dispatch-unified-ex rt ex action req env)))
+                  (dur-us (fx/ (fx- (net/acr-monotonic-ns) t0) 1000)))
+             (tel/telemetry-emit-http! th (wt/webreq-method req) path (wt/webresp-status resp0) dur-us
+               (otel/tracecontext-trace-id trace) (otel/tracecontext-parent-id trace))
+             (tel/telemetry-decorate-resp th trace resp0)))))))
+
+  ;; Start TelemetryHandle pre-listen once MvcRuntimeHandle is booted (using real origin in fixed-port mode
+  ;; or loopback placeholder origin in test-only port == 0 mode, updated pre-admission in on-bound).
+  (def- boot-pre-listen-telemetry ((cfg MvcProdCfg) (rt app/MvcRuntimeHandle)) -> (res/Result (? tel/TelemetryHandle) str) (!io !actors !try !fs-ro !fs)
+    (let ((tcfg (mvcprodcfg-telemetry cfg)))
+      (if (null tcfg)
+        (res/Ok nil)
+        (let* ((ucfg (appu/mvctransportcfg-unified (mvcprodcfg-transport cfg)))
+               (en-tls (unified/unifiedservercfg-enable-tls ucfg))
+               (en-h3 (unified/unifiedservercfg-enable-h3 ucfg))
+               (en-clr (unified/unifiedservercfg-enable-cleartext ucfg))
+               (has-peer (or en-tls en-clr))
+               (deferred-p (fx= (unified/unifiedservercfg-port ucfg) 0))
+               (origin
+                 (cond
+                   ((not deferred-p) (app/mvc-runtime-origin rt))
+                   ((or en-tls en-h3) "https://127.0.0.1:1")
+                   (t "http://127.0.0.1:1")))
+               (rhost (origin-authority origin)))
+          (match (tel/telemetry-start tcfg (mvcprodcfg-route-docs cfg) (app/mvc-runtime-repo rt)
+                   (app/mvc-runtime-broker rt) origin rhost (mvcprodcfg-dev-token-path cfg)
+                   has-peer (mvcprodcfg-trusted-proxy cfg) en-tls)
+            ((res/Err e) (res/Err e))
+            ((res/Ok th) (res/Ok th)))))))
+
+  ;; ---------------------------------------------------------------------------
+  ;; 4. Public Production Boot, Shutdown & Mail Outbox Helpers
+  ;; ---------------------------------------------------------------------------
+
+  ;; Boot a Wave 6.5/7 production stack with MvcExtOpts and an optional pre-MVC hook for binary uploads or public routes.
+  ;; Note: before-mvc executes BEFORE MvcExtOpts (rate-gate, body-decode, resp-filter, resp-encode), so any hook returning
+  ;; a response bypasses MvcExtOpts and must call mvc.ratelimit/mvc-rate-gate-check and security headers explicitly.
+  (def mvc-serve-prod-ext-ex ((cfg MvcProdCfg) (ex app/MvcExtOpts) (routes router/MvcRoutes)
+                              (before-mvc (fn (app/MvcRuntimeHandle wt/WebReq wt/ReqEnv) (? wt/WebResp)
+                                              (!io !actors !try !fs-ro !fs)))
+                              (action (fn (app/MvcServices i64 mvc/MvcCtx) mvc/MvcResp (!io !actors !try !fs-ro !fs)))
+                              (jobs (fn (app/MvcJobsCfg mdl/MvcRepo) (? (pid sup/SupCtl)) (!io !actors !try !fs-ro !fs))))
+      -> (res/Result MvcProdHandle str) (!io !actors !try !fs-ro !fs)
+    (match (init-storage (mvcprodcfg-storage cfg))
+      ((res/Err e) (res/Err e))
+      ((res/Ok st-pair)
+       (let* ((st (car st-pair))
+              (owns-st (cdr st-pair))
+              (mt-pair (init-mail (mvcprodcfg-mail cfg)))
+              (mt (car mt-pair))
+              (owns-mt (cdr mt-pair)))
+         (match (init-webhooks cfg)
+           ((res/Err e)
+            (stop-aux-resources nil nil st owns-st mt owns-mt nil (fx+ (net/acr-monotonic-ns) 5000000000))
+            (res/Err e))
+           ((res/Ok whp)
+            (let* ((ucfg (appu/mvctransportcfg-unified (mvcprodcfg-transport cfg)))
+                   (need-ocell (and (not (null (mvcprodcfg-telemetry cfg)))
+                                    (fx= (unified/unifiedservercfg-port ucfg) 0)))
+                   (ocell (if need-ocell (spawn (lambda () -> bool (origin-cell-loop nil)) nil) nil)))
+              (match (appu/mvc-serve-unified-wrapped-ex (mvcprodcfg-app-cfg cfg) ex (mvcprodcfg-transport cfg)
+                       (mvcprodcfg-enable-os-signals cfg) routes
+                       (let (((init-th (? tel/TelemetryHandle)) nil)) init-th)
+                       (lambda ((rt0 app/MvcRuntimeHandle)) -> (res/Result (? tel/TelemetryHandle) str)
+                         (boot-pre-listen-telemetry cfg rt0))
+                       (lambda ((th0 (? tel/TelemetryHandle)) (rt app/MvcRuntimeHandle)
+                                (req wt/WebReq) (env wt/ReqEnv)) -> wt/WebResp
+                         (dispatch-prod-req cfg ex th0 ocell mt rt before-mvc action req env))
+                       jobs
+                       (lambda ((th0 (? tel/TelemetryHandle)) (_rt app/MvcRuntimeHandle)
+                                (_port i64) (origin str)) -> (res/Result (? tel/TelemetryHandle) str)
+                         (if (or (null th0) (null ocell))
+                           (res/Ok th0)
+                           (let* ((rhost (origin-authority origin))
+                                  (th1 (tel/telemetry-handle-with-origin th0 origin rhost)))
+                             (if (origin-cell-set ocell origin rhost)
+                               (res/Ok th1)
+                               (res/Err "mvc-prod: failed to publish post-bind telemetry origin")))))
+                       (lambda ((th-opt (? tel/TelemetryHandle)) (dl-ns i64)) -> bool
+                         (stop-aux-resources th-opt ocell st owns-st mt owns-mt whp dl-ns)))
+                ((res/Err e) (res/Err e))
+                ((res/Ok uh-th)
+                 (res/Ok (make-mvcprodhandle (car uh-th) (cdr uh-th) st mt whp)))))))))))
+
+  ;; Pre-listen hook of mvc-serve-prod-wrapped: telemetry, then boot; a boot Err stops the just-started TelemetryHandle.
+  (def- (wrapped-pre c) ((cfg MvcProdCfg) (boot (fn (app/MvcRuntimeHandle) (res/Result c str) (!io !actors !try !fs-ro !fs)))
+                         (rt0 app/MvcRuntimeHandle)) -> (res/Result (pair (? tel/TelemetryHandle) c) str) (!io !actors !try !fs-ro !fs)
+    (match (boot-pre-listen-telemetry cfg rt0) ((res/Err e) (res/Err e))
+      ((res/Ok th) (match (funcall boot rt0)
+                     ((res/Err e) (if (null th) nil (tel/telemetry-stop-deadline th (fx+ (net/acr-monotonic-ns) 5000000000))) (res/Err e))
+                     ((res/Ok c1) (res/Ok (cons th c1)))))))
+
+  ;; Apply f to x and the remaining arguments (keeps indirect calls out of the hook lambdas).
+  (def- (wrapped-call c r) ((f (fn (c app/MvcServices i64 mvc/MvcCtx) r (!io !actors !try !fs-ro !fs))) (x c) (svc app/MvcServices) (id i64) (ctx mvc/MvcCtx)) -> r (!io !actors !try !fs-ro !fs)
+    (funcall f x svc id ctx))
+
+  ;; Stop hook of mvc-serve-prod-wrapped: stop c first (the initial context on an early failure), then the auxiliaries.
+  (def- (wrapped-stop c) ((stop (fn (c i64) bool (!io !actors !try))) (x c) (dl-ns i64)) -> bool (!io !actors !try) (funcall stop x dl-ns))
+
+  ;; Production boot whose action closes over a context c created by boot on the booted MvcRuntimeHandle before any
+  ;; listener exists (finite-only hosts), built like mvc-serve-prod-ext-ex over mvc-serve-unified-wrapped-ex.
+  (def (mvc-serve-prod-wrapped c) ((cfg MvcProdCfg) (ex app/MvcExtOpts) (routes router/MvcRoutes) (init c)
+                                   (boot (fn (app/MvcRuntimeHandle) (res/Result c str) (!io !actors !try !fs-ro !fs)))
+                                   (action (fn (c app/MvcServices i64 mvc/MvcCtx) mvc/MvcResp (!io !actors !try !fs-ro !fs)))
+                                   (stop (fn (c i64) bool (!io !actors !try)))
+                                   (jobs (fn (app/MvcJobsCfg mdl/MvcRepo) (? (pid sup/SupCtl)) (!io !actors !try !fs-ro !fs))))
+      -> (res/Result (pair MvcProdHandle c) str) (!io !actors !try !fs-ro !fs)
+    (let* ((st-r (init-storage (mvcprodcfg-storage cfg))) (dl0 (fx+ (net/acr-monotonic-ns) 5000000000))
+           (stp (match st-r ((res/Ok p) p) ((res/Err _) (cons nil nil)))) (st (car stp)) (owns-st (cdr stp))
+           (mt-pair (init-mail (mvcprodcfg-mail cfg))) (mt (car mt-pair)) (owns-mt (cdr mt-pair))
+           (wh-r (match st-r ((res/Err e) (res/Err e)) ((res/Ok _) (init-webhooks cfg)))))
+      (match wh-r
+        ((res/Err e) (wrapped-stop stop init dl0) (stop-aux-resources nil nil st owns-st mt owns-mt nil dl0) (res/Err e))
+        ((res/Ok whp)
+         (let ((ocell (if (and (not (null (mvcprodcfg-telemetry cfg)))
+                               (fx= (unified/unifiedservercfg-port (appu/mvctransportcfg-unified (mvcprodcfg-transport cfg))) 0))
+                        (spawn (lambda () -> bool (origin-cell-loop nil)) nil) nil)))
+           (match (appu/mvc-serve-unified-wrapped-ex (mvcprodcfg-app-cfg cfg) ex (mvcprodcfg-transport cfg)
+                    (mvcprodcfg-enable-os-signals cfg) routes (let (((init-th (? tel/TelemetryHandle)) nil)) (cons init-th init))
+                    (lambda ((rt0 app/MvcRuntimeHandle)) -> (res/Result (pair (? tel/TelemetryHandle) c) str) (wrapped-pre cfg boot rt0))
+                    (lambda ((pc (pair (? tel/TelemetryHandle) c)) (rt app/MvcRuntimeHandle) (req wt/WebReq) (env wt/ReqEnv)) -> wt/WebResp
+                      (dispatch-prod-req cfg ex (car pc) ocell mt rt
+                        (lambda ((_rt app/MvcRuntimeHandle) (_req wt/WebReq) (_env wt/ReqEnv)) -> (? wt/WebResp) nil)
+                        (lambda ((svc app/MvcServices) (id i64) (ctx mvc/MvcCtx)) -> mvc/MvcResp (wrapped-call action (cdr pc) svc id ctx))
+                        req env))
+                    jobs
+                    (lambda ((pc (pair (? tel/TelemetryHandle) c)) (_rt app/MvcRuntimeHandle) (_port i64) (origin str))
+                        -> (res/Result (pair (? tel/TelemetryHandle) c) str)
+                      (let ((th0 (car pc)))
+                        (if (or (null th0) (null ocell)) (res/Ok pc)
+                          (if (origin-cell-set ocell origin (origin-authority origin))
+                            (res/Ok (cons (tel/telemetry-handle-with-origin th0 origin (origin-authority origin)) (cdr pc)))
+                            (res/Err "mvc-prod: failed to publish post-bind telemetry origin")))))
+                    (lambda ((pc (pair (? tel/TelemetryHandle) c)) (dl-ns i64)) -> bool
+                      (wrapped-stop stop (cdr pc) dl-ns)
+                      (stop-aux-resources (car pc) ocell st owns-st mt owns-mt whp dl-ns)))
+             ((res/Err e) (res/Err e))
+             ((res/Ok uh-pc) (res/Ok (cons (make-mvcprodhandle (car uh-pc) (car (cdr uh-pc)) st mt whp) (cdr (cdr uh-pc)))))))))))
+
+  ;; Boot a Wave 6.5 production stack with an optional pre-MVC hook for binary multipart uploads or raw webhooks.
+  ;; Hook responses bypass MVC dispatch and MvcExtOpts; prefer mvc-serve-prod-ex when no pre-MVC hook is needed.
+  (def mvc-serve-prod-ext ((cfg MvcProdCfg) (routes router/MvcRoutes)
+                           (before-mvc (fn (app/MvcRuntimeHandle wt/WebReq wt/ReqEnv) (? wt/WebResp)
+                                           (!io !actors !try !fs-ro !fs)))
+                           (action (fn (app/MvcServices i64 mvc/MvcCtx) mvc/MvcResp (!io !actors !try !fs-ro !fs)))
+                           (jobs (fn (app/MvcJobsCfg mdl/MvcRepo) (? (pid sup/SupCtl)) (!io !actors !try !fs-ro !fs))))
+      -> (res/Result MvcProdHandle str) (!io !actors !try !fs-ro !fs)
+    (mvc-serve-prod-ext-ex cfg (app/mvc-ext-none) routes before-mvc action jobs))
+
+  ;; Boot a Wave 7 production stack with MvcExtOpts and full rollback on error.
+  (def mvc-serve-prod-ex ((cfg MvcProdCfg) (ex app/MvcExtOpts) (routes router/MvcRoutes)
+                          (action (fn (app/MvcServices i64 mvc/MvcCtx) mvc/MvcResp (!io !actors !try !fs-ro !fs)))
+                          (jobs (fn (app/MvcJobsCfg mdl/MvcRepo) (? (pid sup/SupCtl)) (!io !actors !try !fs-ro !fs))))
+      -> (res/Result MvcProdHandle str) (!io !actors !try !fs-ro !fs)
+    (mvc-serve-prod-ext-ex cfg ex routes
+      (lambda ((_rt app/MvcRuntimeHandle) (_req wt/WebReq) (_env wt/ReqEnv)) -> (? wt/WebResp) nil)
+      action jobs))
+
+  ;; Boot a full Wave 6.5 production AlienMVC stack from one declarative MvcProdCfg with full rollback on error.
+  (def mvc-serve-prod ((cfg MvcProdCfg) (routes router/MvcRoutes)
+                       (action (fn (app/MvcServices i64 mvc/MvcCtx) mvc/MvcResp (!io !actors !try !fs-ro !fs)))
+                       (jobs (fn (app/MvcJobsCfg mdl/MvcRepo) (? (pid sup/SupCtl)) (!io !actors !try !fs-ro !fs))))
+      -> (res/Result MvcProdHandle str) (!io !actors !try !fs-ro !fs)
+    (mvc-serve-prod-ex cfg (app/mvc-ext-none) routes action jobs))
+
+  ;; Perform two-phase graceful drain of the unified server and stop all owned Wave 6.5 auxiliary services
+  ;; strictly once, preserving the exact terminal ShutdownOutcome across repeated and concurrent callers.
+  (def mvc-prod-drain-stop ((h MvcProdHandle) (drain-grace-ms i64)) -> trc/ShutdownOutcome (!io !actors !try)
+    (appu/mvc-unified-drain-stop (mvcprodhandle-unified h) drain-grace-ms))
+
+  ;; Await cooperative shutdown (e.g. SIGTERM/SIGINT or ShutdownFlagFile), preserving the exact terminal outcome.
+  (def mvc-prod-await-stop ((h MvcProdHandle) (timeout-ms i64)) -> (? trc/ShutdownOutcome) (!io !actors !try)
+    (appu/mvc-unified-await-stop (mvcprodhandle-unified h) timeout-ms))
+
+  ;; Start a transactional email outbox worker pool wired to MvcJobsCfg and return its supervisor PID (or nil on error).
+  (def mvc-prod-start-mail-jobs ((jcfg app/MvcJobsCfg) (repo mdl/MvcRepo) (job-name str)
+                                 (transport mail/MailTransport)) -> (? (pid sup/SupCtl)) (!io !actors !try !fs-ro !fs)
+    (match (mail/mail-start-outbox repo (app/mvcjobscfg-queue jcfg) job-name transport
+             (app/mvcjobscfg-workers jcfg) (app/mvcjobscfg-lease-ms jcfg) (app/mvcjobscfg-poll-ms jcfg) 5)
+      ((res/Ok pool) (job/jobpool-sup pool))
+      ((res/Err _) nil))))

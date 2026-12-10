@@ -1,0 +1,604 @@
+;;; bench/alien_os/bpk_bench.aln -- Native x86-64 -O2 benchmark suite for AlienOS Boot, Packages & Keystore (bpk-6)
+;;;
+;;; Measures docs/ALIEN-OS-BOOT-PKG-KEYSTORE-DESIGN.md Section 11 workloads using monotonic sys-time-ns:
+;;;   1. roots_5_ns + root_{5,8,14,16,17}_ns -- 5 extracted scalar roots (aggregate AND each individual root <= 80 ns target)
+;;;   2. aosa1_decode_us                   -- AOSA1 decode + v1 check + exact SHA-256 digest match
+;;;   3. blob_1m_ms                        -- 1 MiB BlobRef Merkle streaming verify (64 KiB chunks -> ms/MiB; launch entry verify)
+;;;   4. sig_hybrid_verify_us              -- SIG-HYBRID-1 verify (incl. on-the-fly ML-DSA-65 pk expand per Section 6.5)
+;;;   5. sig_hybrid_prepare_3key_verify_us -- AOST1 decode + 3-key bpk-sig-prepare + SIG-HYBRID-1 verify
+;;;   6. sig_hybrid_16entry_ms             -- Worst-case 16-entry SigBlock (16 valid hybrid sigs, legal thr=8 AOST1)
+;;;   7. sig_hybrid_rotate_2_us            -- Rotating release: framed TrustPackage + shared co-signed AOSTR1/AOSU1 + Roots 3 & 10
+;;;   8. kdf_derive_subkey_us              -- os_boot_kdf HKDF-SHA256 bpk-kdf-derive checked against independent RFC 5869 KAT
+;;;   9. stage1_ram_2m_e2e_ms              -- Stage 1 RAM cycle: 4 distinct decoded slot envelopes + Root 6 + exact-size 2 MiB kernel & init BlobRef + Step 7 RAM AOSC
+;;;  10. os_init_launch_us                 -- RAM-fixture os_init + os_init_pkg verified launch/hydrate/ready/health
+;;;  11. os_init_64svc_plan_us             -- 64-service DAG Kahn start-plan ordering (os_init/init-topo-order <= 100 us target)
+;;;  12. boot_commit_c2_c6_us              -- RAM-fixture BootCommitSvc HealthToken + C2 dual-block GOOD + C6 rel-confirmed
+
+(import result :as res)
+(import crypto :as c)
+(import crypto_mldsa :as md)
+(import os_boot_access :as ba)
+(import os_boot_codec :as bc)
+(import os_boot_blob :as bb)
+(import os_boot_sig :as sg)
+(import os_boot_kdf :as kdf)
+(import os_boot_ctl :as ctl)
+(import os_boot_commit :as bcm)
+(import os_boot_policy :as bp)
+(import os_init :as ini)
+(import os_init_pkg :as pkg)
+
+;; ---------------------------------------------------------------------------
+;; Small helpers, sorting, percentiles & RAM BootBackend
+;; ---------------------------------------------------------------------------
+
+;; Build n repeated copies of byte ch.
+(def- mk-fill ((ch i64) (n i64) (sb !strbuf)) -> str
+  (if (fx<= n 0) (strbuf-to-str sb) (mk-fill ch (fx- n 1) (strbuf-push-byte! sb ch))))
+
+;; Insert x into ascending sorted list xs.
+(def- ins-sorted ((x i64) (xs (list i64))) -> (list i64)
+  (cond
+    ((null xs) (list x))
+    ((fx<= x (car xs)) (cons x xs))
+    (t (cons (car xs) (ins-sorted x (cdr xs))))))
+
+;; Insertion-sort i64 list ascending.
+(def- sort-i64 ((xs (list i64)) (acc (list i64))) -> (list i64)
+  (if (null xs) acc (sort-i64 (cdr xs) (ins-sorted (car xs) acc))))
+
+;; Return k-th element of xs (0-indexed, clamped).
+(def- nth-i64 ((xs (list i64)) (k i64)) -> i64
+  (if (or (fx<= k 0) (null (cdr xs))) (car xs) (nth-i64 (cdr xs) (fx- k 1))))
+
+;; Percentile idx = (n - 1) * num / den on sorted i64 samples.
+(def- pct-i64 ((sorted (list i64)) (num i64) (den i64)) -> i64
+  (let* ((n (length sorted))
+         (idx (if (fx<= n 1) 0 (fx/ (fx* (fx- n 1) num) den))))
+    (nth-i64 sorted idx)))
+
+;; Format scaled integer (value * 100) as valid JSON decimal string (handles negative values safely).
+(def- fmt-x100 ((v100 i64)) -> str
+  (let* ((neg (fx< v100 0))
+         (av (if neg (fx- 0 v100) v100))
+         (w (fx/ av 100))
+         (f (fxmod av 100))
+         (fs (if (fx< f 10) (cat "0" (str f)) (str f))))
+    (cat (if neg "-" "") (str w) "." fs)))
+
+;; Format ns/op sample pair (p50, p99) scaled by divisor div (1=ns, 1000=us, 1000000=ms, half-up rounded) plus raw ns.
+(def- fmt-metric ((name str) (p50-ns100 i64) (p99-ns100 i64) (div i64) (samples i64) (batch i64)) -> str
+  (let ((h (fx/ div 2)))
+    (cat "    \"" name "\": {\"p50\": " (fmt-x100 (fx/ (fx+ p50-ns100 h) div))
+         ", \"p99\": " (fmt-x100 (fx/ (fx+ p99-ns100 h) div))
+         ", \"p50_ns\": " (fmt-x100 p50-ns100)
+         ", \"p99_ns\": " (fmt-x100 p99-ns100)
+         ", \"samples\": " (str samples) ", \"batch\": " (str batch) "}")))
+
+;; Measure closure f(batch) over samples requiring exact rv == batch on every sample; returns list of ns*100.
+(def- measure-loop ((f (fn (i64) i64)) (batch i64) (left i64) (acc (list i64))) -> (list i64) !io
+  (if (fx<= left 0) acc
+    (let* ((t0 (sys-time-ns))
+           (rv (funcall f batch))
+           (dt (fx- (sys-time-ns) t0))
+           (ns100 (if (and (fx= rv batch) (fx> dt 0)) (fx/ (fx* dt 100) batch) -1)))
+      (measure-loop f batch (fx- left 1) (cons ns100 acc)))))
+
+;; Warmup helper requiring exact rv == batch on every warmup pass.
+(def- warmup-loop ((f (fn (i64) i64)) (batch i64) (w i64) (ok bool)) -> bool
+  (if (fx<= w 0) ok
+    (let ((rv (funcall f batch))) (warmup-loop f batch (fx- w 1) (and ok (fx= rv batch))))))
+
+;; Measure f(batch) with strict warmup & samples; returns (vec p50-ns100 p99-ns100 min-ns100).
+(def- run-meas ((f (fn (i64) i64)) (batch i64) (warmup i64) (samples i64)) -> (vec i64) !io
+  (let ((w-ok (warmup-loop f batch warmup t)))
+    (if (not w-ok) (vec -1 -1 -1)
+      (let* ((raw (measure-loop f batch samples nil))
+             (srt (sort-i64 raw nil)))
+        (vec (pct-i64 srt 50 100) (pct-i64 srt 99 100) (car srt))))))
+
+;; Create deterministic Ed25519 + ML-DSA-65 TrustKey & private seeds: (vec TrustKey ed-sd ml-xi).
+(def- mk-demo-key ((role i64) (tag str)) -> (vec any)
+  (let* ((ed-sd (sha256 (cat "BPK-BENCH-ED-" tag)))
+         (ed-pk (res/ok-val (c/ed25519-public-key ed-sd)))
+         (ml-xi (sha256 (cat "BPK-BENCH-ML-" tag)))
+         (ml-kp (res/ok-val (md/mldsa-keygen 65 ml-xi)))
+         (ml-pk (md/keypair-pk ml-kp))
+         (tk (bc/make-trustkey (bc/bpk-key-id ed-pk ml-pk) role ed-pk ml-pk)))
+    (vec tk ed-sd ml-xi)))
+
+;; Sign doc digest with (vec TrustKey ed-sd ml-xi) into SigEntry.
+(def- sign-entry ((kv (vec any)) (kind i64) (doc str)) -> bc/SigEntry
+  (let* ((tk (at kv 0))
+         (stmt (bc/bpk-stmt kind (sha256 doc)))
+         (ed-s (res/ok-val (c/ed25519-sign (at kv 1) stmt)))
+         (ml-s (res/ok-val (md/mldsa-sign-deterministic 65 (at kv 2) stmt (sg/bpk-sig-ctx)))))
+    (bc/make-sigentry (bc/trustkey-key-id tk) ed-s ml-s)))
+
+;; Insert SigEntry sorted ascending by key_id.
+(def- ins-se ((e bc/SigEntry) (xs (list bc/SigEntry))) -> (list bc/SigEntry)
+  (cond
+    ((null xs) (list e))
+    ((bc/bpk-bytes-lt-p (bc/sigentry-key-id e) (bc/sigentry-key-id (car xs))) (cons e xs))
+    (t (cons (car xs) (ins-se e (cdr xs))))))
+
+;; Insert TrustKey sorted ascending by key_id.
+(def- ins-tk ((k bc/TrustKey) (xs (list bc/TrustKey))) -> (list bc/TrustKey)
+  (cond
+    ((null xs) (list k))
+    ((bc/bpk-bytes-lt-p (bc/trustkey-key-id k) (bc/trustkey-key-id (car xs))) (cons k xs))
+    (t (cons (car xs) (ins-tk k (cdr xs))))))
+
+;; Build 16 deterministic RELEASE demo keys (sorted) and matching sorted SigEntries over doc for worst-case 16-entry SigBlock.
+(def- mk-16-fixture ((doc str) (i i64) (tks (list bc/TrustKey)) (ses (list bc/SigEntry)))
+  -> (pair (list bc/TrustKey) (list bc/SigEntry))
+  (if (fx>= i 16) (cons tks ses)
+    (let* ((kv (mk-demo-key 2 (cat "R16-" (str i))))
+           (se (sign-entry kv 2 doc)))
+      (mk-16-fixture doc (fx+ i 1) (ins-tk (at kv 0) tks) (ins-se se ses)))))
+
+;; Assert condition ok or print tagged failure to stderr.
+(def- chk-k ((tag str) (ok bool) (detail str)) -> bool !io
+  (if ok t (progn (print-err (cat "[BENCH-ERR] " tag ": " detail)) nil)))
+
+;; Check whether bytes [i..end) of s all equal 255.
+(def- all-ff-p ((s str) (i i64) (end i64)) -> bool
+  (cond
+    ((fx>= i end) t)
+    ((not (fx= (byte s i) 255)) nil)
+    (t (all-ff-p s (fx+ i 1) end))))
+
+;; Simple in-memory RAM BootBackend (2 erase blocks x 4 KiB, 256 B slots) for Stage 1 & BootCommitSvc benchmarks.
+(def- mk-ram-be () -> (pair ctl/BootBackend any)
+  (let* ((geom (ctl/make-bootgeom 4096 256 16 0 4096))
+         (blank (mk-fill 255 8192 (strbuf-new 8192)))
+         (rd (lambda ((st any) (off i64) (n i64)) -> (res/Result str str) (res/Ok (sub st off (fx+ off n)))))
+         (wr (lambda ((st any) (off i64) (d str)) -> (pair any (res/Result bool str))
+               (cons (cat (sub st 0 off) d (sub st (fx+ off (len d)) (len st))) (res/Ok t))))
+         (er (lambda ((st any) (off i64)) -> (pair any (res/Result bool str))
+               (cons (cat (sub st 0 off) (mk-fill 255 4096 (strbuf-new 4096)) (sub st (fx+ off 4096) (len st))) (res/Ok t))))
+         (ib (lambda ((st any) (off i64) (n i64)) -> (res/Result bool str) (res/Ok (all-ff-p st off (fx+ off n)))))
+         (fl (lambda ((st any)) -> (pair any (res/Result bool str)) (cons st (res/Ok t)))))
+    (cons (ctl/make-bootbackend geom 1 255 t t rd wr er ib fl) blank)))
+
+;; Recording CompanionPort counting observable map + 4 companion publish operations into integer state.
+(def- mk-counting-cp () -> pkg/CompanionPort
+  (pkg/make-companionport
+    (lambda ((st any) (dom i64) (inst i64) (gen i64) (cid str) (bytes str)) -> (pair any (res/Result bool str)) (cons (fx+ st 1) (res/Ok t)))
+    (lambda ((st any) (dom i64) (inst i64) (gen i64) (fs (list bp/AospGrant)) (ceil i64)) -> (pair any (res/Result bool str)) (cons (fx+ st 1) (res/Ok t)))
+    (lambda ((st any) (dom i64) (inst i64) (gen i64) (ns (list bp/AosnGrant))) -> (pair any (res/Result bool str)) (cons (fx+ st 1) (res/Ok t)))
+    (lambda ((st any) (dom i64) (inst i64) (gen i64) (ui (? bp/UiCertRow))) -> (pair any (res/Result bool str)) (cons (fx+ st 1) (res/Ok t)))
+    (lambda ((st any) (dom i64) (inst i64) (gen i64) (hal bool)) -> (pair any (res/Result bool str)) (cons (fx+ st 1) (res/Ok t)))
+    (lambda ((st any) (dom i64) (inst i64) (gen i64)) -> any (fx+ st 10))))
+
+;; Convert lowercase ASCII hex digit byte to 0..15.
+(def- hex-nib ((c i64)) -> i64 (if (fx<= c 57) (fx- c 48) (fx- c 87)))
+
+;; Decode canonical lowercase hex string into raw bytes.
+(def- hex-dec-loop ((s str) (i i64) (n i64) (sb !strbuf)) -> str
+  (if (fx>= i n) (strbuf-to-str sb)
+    (let ((b (fxor (fxshl (hex-nib (byte s i)) 4) (hex-nib (byte s (fx+ i 1))))))
+      (hex-dec-loop s (fx+ i 2) n (strbuf-push-byte! sb b)))))
+
+;; Decode lowercase hex string s into raw byte string.
+(def- hex-dec ((s str)) -> str (hex-dec-loop s 0 (len s) (strbuf-new (fx/ (len s) 2))))
+
+;; Build a distinct canonical ReleaseManifest + wire for Stage 1 4-slot envelope fixture (tier 4 = T2, 64 KiB chunk class).
+(def- mk-slot-aosu1 ((kind i64) (epoch i64) (svn i64) (seq i64) (k-cid str) (k-sz i64) (i-cid str) (i-sz i64)
+                     (aosi-dig str) (tpkg-dig str) (next-rec str) (sref bc/SysBundleRef) (lbl str)) -> str
+  (bc/bpk-aosu1-encode
+    (bc/make-releasemanifest kind 4 epoch 1 seq svn 1 1 65536 3 120000 0
+                             k-cid k-sz i-cid i-sz
+                             (sha256 "P") (sha256 "BS") (bc/bpk-zero32) aosi-dig
+                             (bc/bpk-zero32) (sha256 "H") tpkg-dig next-rec
+                             (list sref) lbl)))
+
+;; ---------------------------------------------------------------------------
+;; Benchmark loop kernels
+;; ---------------------------------------------------------------------------
+
+;; Kernel 1: 5 extracted scalar roots loop with alternating inputs exercising distinct verified outcomes.
+(def- k-roots ((i i64) (n i64) (acc i64)) -> i64
+  (if (fx>= i n) acc
+    (let* ((b (fxand i 1))
+           (r5 (ba/os-ba-slot-bootable (if (fx= b 0) 2 3) 3 1))
+           (r8 (ba/os-ba-confirm-ok 2 1 1 0 (fx+ 2000 (fxand i 255)) (if (fx= b 0) 1000 1800) 500))
+           (r14 (ba/os-ba-launch-ok 1 1 1 2 1 0 1 1 4 4 0 0 b 0 0 5 32 1 0))
+           (r16 (ba/os-ba-svc-step 1 (fx+ 2 b) 0))
+           (r17 (ba/os-ba-restart-action 1 1 1 0 (if (fx= b 0) 1 4) 3))
+           (ok (if (fx= b 0)
+                   (and r5 r8 r14 (fx= r16 2) (fx= r17 0))
+                 (and (not r5) (not r8) (not r14) (fx= r16 3) (fx= r17 2)))))
+      (k-roots (fx+ i 1) n (if ok (fx+ acc 1) acc)))))
+
+;; Individual scalar root kernels (verifying each root individually meets <= 80 ns p50 target).
+(def- k-root5 ((i i64) (n i64) (acc i64)) -> i64
+  (if (fx>= i n) acc
+    (let* ((b (fxand i 1)) (r (ba/os-ba-slot-bootable (if (fx= b 0) 2 3) 3 1)))
+      (k-root5 (fx+ i 1) n (if (if (fx= b 0) r (not r)) (fx+ acc 1) acc)))))
+
+(def- k-root8 ((i i64) (n i64) (acc i64)) -> i64
+  (if (fx>= i n) acc
+    (let* ((b (fxand i 1)) (r (ba/os-ba-confirm-ok 2 1 1 0 (fx+ 2000 (fxand i 255)) (if (fx= b 0) 1000 1800) 500)))
+      (k-root8 (fx+ i 1) n (if (if (fx= b 0) r (not r)) (fx+ acc 1) acc)))))
+
+(def- k-root14 ((i i64) (n i64) (acc i64)) -> i64
+  (if (fx>= i n) acc
+    (let* ((b (fxand i 1)) (r (ba/os-ba-launch-ok 1 1 1 2 1 0 1 1 4 4 0 0 b 0 0 5 32 1 0)))
+      (k-root14 (fx+ i 1) n (if (if (fx= b 0) r (not r)) (fx+ acc 1) acc)))))
+
+(def- k-root16 ((i i64) (n i64) (acc i64)) -> i64
+  (if (fx>= i n) acc
+    (let* ((b (fxand i 1)) (r (ba/os-ba-svc-step 1 (fx+ 2 b) 0)))
+      (k-root16 (fx+ i 1) n (if (fx= r (if (fx= b 0) 2 3)) (fx+ acc 1) acc)))))
+
+(def- k-root17 ((i i64) (n i64) (acc i64)) -> i64
+  (if (fx>= i n) acc
+    (let* ((b (fxand i 1)) (r (ba/os-ba-restart-action 1 1 1 0 (if (fx= b 0) 1 4) 3)))
+      (k-root17 (fx+ i 1) n (if (fx= r (if (fx= b 0) 0 2)) (fx+ acc 1) acc)))))
+
+;; Build a deterministic 64-service acyclic DAG (dom 3..66) for Section 11 64-service start-plan benchmarking.
+(def- mk-64-svcs ((k i64) (acc (list ini/InitSvc))) -> (list ini/InitSvc)
+  (if (fx>= k 64) (reverse acc)
+    (let* ((dom (fx+ 3 k))
+           (reqs (cond
+                   ((fx= k 0) nil)
+                   ((fx= k 1) (list 3))
+                   (t (list (fx+ 3 (fx/ k 2)) (fx- dom 1)))))
+           (sv (ini/make-initsvc dom (cat "svc" (str dom)) (cat "example.alienos.s" (str dom))
+                                 1 (if (fx< k 8) 1 0) 0 3 60000 100 1000 5000 10000 63 16 16 reqs)))
+      (mk-64-svcs (fx+ k 1) (cons sv acc)))))
+
+;; Kernel 11: 64-service Kahn DAG topological start-plan ordering (init-topo-order, verifying all 64 services scheduled).
+(def- k-plan64 ((svcs (list ini/InitSvc)) (i i64) (n i64) (acc i64)) -> i64
+  (if (fx>= i n) acc
+    (let ((r (ini/init-topo-order svcs)))
+      (k-plan64 svcs (fx+ i 1) n (if (and (res/ok-p r) (fx= (length (res/ok-val r)) 64)) (fx+ acc 1) acc)))))
+
+;; Measure all 5 individual scalar roots + 64-service start plan cleanly (keeps xa-cli-main under 150 LOC).
+(def- run-extra-meas () -> (vec any) !io
+  (let* ((r5 (run-meas (lambda ((n i64)) -> i64 (k-root5 0 n 0)) 20000 5 60))
+         (r8 (run-meas (lambda ((n i64)) -> i64 (k-root8 0 n 0)) 20000 5 60))
+         (r14 (run-meas (lambda ((n i64)) -> i64 (k-root14 0 n 0)) 20000 5 60))
+         (r16 (run-meas (lambda ((n i64)) -> i64 (k-root16 0 n 0)) 20000 5 60))
+         (r17 (run-meas (lambda ((n i64)) -> i64 (k-root17 0 n 0)) 20000 5 60))
+         (svcs64 (mk-64-svcs 0 nil))
+         (p64 (run-meas (lambda ((n i64)) -> i64 (k-plan64 svcs64 0 n 0)) 20 3 40))
+         (ok (and (fx> (at r5 2) 0) (fx> (at r8 2) 0) (fx> (at r14 2) 0)
+                  (fx> (at r16 2) 0) (fx> (at r17 2) 0) (fx> (at p64 2) 0))))
+    (vec ok r5 r8 r14 r16 r17 p64)))
+
+;; Kernel 2: AOSA1 decode + v1 check + exact SHA-256 digest verification.
+(def- k-aosa1 ((w str) (exp-dig str) (i i64) (n i64) (acc i64)) -> i64
+  (if (fx>= i n) acc
+    (let* ((d (sha256 w)) (m (bc/bpk-aosa1-decode w))
+           (v (if (res/ok-p m) (bc/bpk-aosa1-v1-check (res/ok-val m)) m)))
+      (k-aosa1 w exp-dig (fx+ i 1) n (if (and (equal d exp-dig) (res/ok-p v)) (fx+ acc 1) acc)))))
+
+;; Kernel 3: 1 MiB BlobRef Merkle streaming verify loop.
+(def- k-blob1m ((pay str) (cid str) (i i64) (n i64) (acc i64)) -> i64
+  (if (fx>= i n) acc
+    (let ((r (bb/bpk-blob-check pay cid 65536)))
+      (k-blob1m pay cid (fx+ i 1) n (if (res/ok-p r) (fx+ acc 1) acc)))))
+
+;; Kernel 4: SIG-HYBRID-1 verify (includes on-the-fly ML-DSA-65 pk expansion per Section 6.5) meeting exact threshold.
+(def- k-sig-verify ((ks (list sg/SigKey)) (thr i64) (doc str) (sig str) (i i64) (n i64) (acc i64)) -> i64
+  (if (fx>= i n) acc
+    (let ((r (sg/bpk-sig-count-doc ks 2 doc sig)))
+      (k-sig-verify ks thr doc sig (fx+ i 1) n
+                    (if (and (res/ok-p r) (sg/bpk-sig-meets (res/ok-val r) thr)) (fx+ acc 1) acc)))))
+
+;; Kernel 5: AOST1 wire decode + 3-key bpk-sig-prepare + SIG-HYBRID-1 verify.
+(def- k-sig-prep2 ((aost1-w str) (doc str) (sig str) (i i64) (n i64) (acc i64)) -> i64
+  (if (fx>= i n) acc
+    (let* ((ds (bc/bpk-aost1-decode aost1-w))
+           (pk (if (res/ok-p ds) (sg/bpk-sig-prepare (res/ok-val ds)) (res/Err "dec")))
+           (r (if (res/ok-p pk) (sg/bpk-sig-count-doc (res/ok-val pk) 2 doc sig) (res/Err "prep"))))
+      (k-sig-prep2 aost1-w doc sig (fx+ i 1) n
+                   (if (and (res/ok-p r) (sg/bpk-sig-meets (res/ok-val r) (bc/trustanchorset-thr-release (res/ok-val ds))))
+                       (fx+ acc 1) acc)))))
+
+;; Kernel 6: Worst-case 16-entry SigBlock verifying ALL 16 valid Ed25519 + ML-DSA-65 pairs under legal thr=8 AOST1.
+(def- k-sig-16 ((ks16 (list sg/SigKey)) (doc str) (sig16 str) (i i64) (n i64) (acc i64)) -> i64
+  (if (fx>= i n) acc
+    (let ((r (sg/bpk-sig-count-doc ks16 2 doc sig16)))
+      (k-sig-16 ks16 doc sig16 (fx+ i 1) n (if (and (res/ok-p r) (fx= (res/ok-val r) 16)) (fx+ acc 1) acc)))))
+
+;; Kernel 7: Rotation crypto & Root 10/3 admission microbenchmark (P2 authenticate-before-parse): verify shared co-signed
+;; AOSU1 under cur set -> decode -> split framed TrustPackage & check digest -> verify shared AOSTR1 under cur PLATFORM ->
+;; in-loop decode & prepare next AOST1 -> Root 10 -> decode & Root 3 admit signed epoch-2 recovery witness -> Root 3 (rot=1).
+(def- k-sig-rot2 ((cur-anc bc/TrustAnchorSet) (ks-cur (list sg/SigKey)) (lin str) (cur-aost1-dig str) (board-aosh1 str)
+                  (tp-bytes str) (au-rot str) (sb-rel str) (au-ra-e2 str) (sb-ra-e2 str)
+                  (i i64) (n i64) (acc i64)) -> i64
+  (if (fx>= i n) acc
+    (let* ((u-cur (sg/bpk-sig-count-doc ks-cur 2 au-rot sb-rel))
+           (ok (if (or (res/err-p u-cur) (not (sg/bpk-sig-meets (res/ok-val u-cur) (bc/trustanchorset-thr-release cur-anc)))) nil
+                 (let ((dr (bc/bpk-aosu1-decode au-rot t)))
+                   (if (or (res/err-p dr)
+                           (not (equal (sha256 tp-bytes) (bc/releasemanifest-trust-pkg-digest (res/ok-val dr))))) nil
+                     (let ((sp (bc/bpk-trust-package-split tp-bytes)))
+                       (if (res/err-p sp) nil
+                         (let* ((rel (res/ok-val dr)) (new-w (car (res/ok-val sp))) (sb-rot (cdr (res/ok-val sp)))
+                                (rec-pin (equal (sha256 au-ra-e2) (bc/releasemanifest-next-recovery rel)))
+                                (cur-ep (bc/trustanchorset-trust-epoch cur-anc))
+                                (aostr (bc/bpk-aostr1 lin cur-aost1-dig (sha256 new-w) (fx+ cur-ep 1)))
+                                (c-old (sg/bpk-sig-count-doc ks-cur 1 aostr sb-rot)))
+                           (if (or (not rec-pin) (not (fx= (len aostr) 107)) (res/err-p c-old)
+                                   (not (sg/bpk-sig-meets (res/ok-val c-old) (bc/trustanchorset-thr-platform cur-anc)))) nil
+                             (let* ((dn (bc/bpk-aost1-decode new-w))
+                                    (pn (if (res/ok-p dn) (sg/bpk-sig-prepare (res/ok-val dn)) (res/Err "dec"))))
+                               (if (or (res/err-p dn) (res/err-p pn)) nil
+                                 (let* ((new-anc (res/ok-val dn)) (ks-nxt (res/ok-val pn))
+                                        (c-new (sg/bpk-sig-count-doc ks-nxt 1 aostr sb-rot))
+                                        (u-nxt (sg/bpk-sig-count-doc ks-nxt 2 au-rot sb-rel))
+                                        (r-nxt (sg/bpk-sig-count-doc ks-nxt 3 au-ra-e2 sb-ra-e2))
+                                        (r-ok (and (res/ok-p r-nxt) (sg/bpk-sig-meets (res/ok-val r-nxt) (bc/trustanchorset-thr-recovery new-anc))))
+                                        (dr-rec (if r-ok (bc/bpk-aosu1-decode au-ra-e2 nil) (res/Err "rec")))
+                                        (pin-eq (if (equal (bc/trustanchorset-aosbs1-pin new-anc) (bc/trustanchorset-aosbs1-pin cur-anc)) 1 0)))
+                                   (and (res/ok-p c-new) (res/ok-p u-nxt) (res/ok-p dr-rec)
+                                        (equal (bc/releasemanifest-aosh1 rel) board-aosh1)
+                                        (equal (bc/releasemanifest-aosh1 (res/ok-val dr-rec)) board-aosh1)
+                                        (ba/os-ba-rotate-ok (res/ok-val c-old) (bc/trustanchorset-thr-platform cur-anc)
+                                                            (res/ok-val c-new) (bc/trustanchorset-thr-platform new-anc)
+                                                            (bc/trustanchorset-trust-epoch new-anc) cur-ep 10
+                                                            (bc/trustanchorset-device-class new-anc)
+                                                            (bc/trustanchorset-device-class cur-anc) 1 pin-eq)
+                                        (ba/os-ba-release-admit-core (res/ok-val r-nxt) (bc/trustanchorset-thr-recovery new-anc)
+                                                                     0 0 0
+                                                                     (bc/releasemanifest-kind (res/ok-val dr-rec)) 2
+                                                                     (bc/releasemanifest-trust-epoch (res/ok-val dr-rec))
+                                                                     (bc/trustanchorset-trust-epoch new-anc)
+                                                                     (bc/releasemanifest-svn (res/ok-val dr-rec)) 1 4294967295
+                                                                     (bc/releasemanifest-device-class (res/ok-val dr-rec))
+                                                                     (bc/trustanchorset-device-class cur-anc)
+                                                                     (bc/releasemanifest-tier (res/ok-val dr-rec)) 4
+                                                                     (bc/releasemanifest-min-stage1 (res/ok-val dr-rec)) 1)
+                                        (ba/os-ba-release-admit-core (res/ok-val u-nxt) (bc/trustanchorset-thr-release new-anc)
+                                                                     1 (res/ok-val u-cur) (bc/trustanchorset-thr-release cur-anc)
+                                                                     (bc/releasemanifest-kind rel) 1
+                                                                     (bc/releasemanifest-trust-epoch rel) (bc/trustanchorset-trust-epoch new-anc)
+                                                                     (bc/releasemanifest-svn rel) 1 4294967295
+                                                                     (bc/releasemanifest-device-class rel) (bc/trustanchorset-device-class cur-anc)
+                                                                     (bc/releasemanifest-tier rel) 4
+                                                                     (bc/releasemanifest-min-stage1 rel) 1))))))))))))))
+      (k-sig-rot2 cur-anc ks-cur lin cur-aost1-dig board-aosh1 tp-bytes au-rot sb-rel au-ra-e2 sb-ra-e2 (fx+ i 1) n (if ok (fx+ acc 1) acc)))))
+
+;; Kernel 8: os_boot_kdf HKDF-SHA256 derive-subkey with exact 32-byte key output check.
+(def- k-kdf ((seed str) (dom str) (exp-k str) (i i64) (n i64) (acc i64)) -> i64
+  (if (fx>= i n) acc
+    (let ((r (kdf/bpk-kdf-derive seed dom)))
+      (k-kdf seed dom exp-k (fx+ i 1) n (if (and (res/ok-p r) (equal (res/ok-val r) exp-k)) (fx+ acc 1) acc)))))
+
+;; Authenticate and admit one slot envelope via SIG-HYBRID-1 + decode + board aosh1 pin + chunk size + Root 3.
+(def- slot-admit-ok-p ((anc bc/TrustAnchorSet) (ks (list sg/SigKey)) (board-aosh1 str) (skind i64) (wkind i64)
+                       (au str) (sb str) (exp-dig str)) -> (res/Result bc/ReleaseManifest str)
+  (let* ((thr (if (fx= wkind 1) (bc/trustanchorset-thr-release anc) (bc/trustanchorset-thr-recovery anc)))
+         (ev (sg/bpk-sig-count-doc ks skind au sb)))
+    (if (or (res/err-p ev) (not (sg/bpk-sig-meets (res/ok-val ev) thr))
+            (and (not (equal exp-dig "")) (not (equal (sha256 au) exp-dig))))
+        (res/Err "sig")
+      (let ((dr (bc/bpk-aosu1-decode au t)))
+        (if (res/err-p dr) dr
+          (let ((rel (res/ok-val dr)))
+            (if (and (equal (bc/releasemanifest-aosh1 rel) board-aosh1)
+                     (fx= (bc/releasemanifest-chunk-size rel) 65536)
+                     (ba/os-ba-release-admit-core (res/ok-val ev) thr 0 0 0
+                                                  (bc/releasemanifest-kind rel) wkind
+                                                  (bc/releasemanifest-trust-epoch rel) (bc/trustanchorset-trust-epoch anc)
+                                                  (bc/releasemanifest-svn rel) 1 4294967295
+                                                  (bc/releasemanifest-device-class rel) (bc/trustanchorset-device-class anc)
+                                                  (bc/releasemanifest-tier rel) 4
+                                                  (bc/releasemanifest-min-stage1 rel) 1))
+                (res/Ok rel) (res/Err "root3"))))))))
+
+;; Kernel 9: Stage 1 RAM subpath cycle (4 distinct envelopes authenticated, board aosh1/chunk checked & Root 3 admitted
+;; with steering-record digest pinning + Root 6 + exact-size 2 MiB kernel & 4 KiB init BlobRef + Step 7 dual-block RAM AOSC).
+(def- k-stage1-2m ((anc bc/TrustAnchorSet) (ks (list sg/SigKey)) (board-aosh1 str) (au-a str) (sg-a str) (au-b str) (sg-b str)
+                   (au-ra str) (sg-ra str) (au-rb str) (sg-rb str) (pay2m str) (pay-i str)
+                   (be ctl/BootBackend) (be-st any) (prev ctl/BootControl)
+                   (i i64) (n i64) (acc i64)) -> i64
+  (if (fx>= i n) acc
+    (let* ((r-a (slot-admit-ok-p anc ks board-aosh1 2 1 au-a sg-a (ctl/bootcontrol-release-a prev)))
+           (r-b (slot-admit-ok-p anc ks board-aosh1 2 1 au-b sg-b (ctl/bootcontrol-release-b prev)))
+           (r-ra (slot-admit-ok-p anc ks board-aosh1 3 2 au-ra sg-ra ""))
+           (r-rb (slot-admit-ok-p anc ks board-aosh1 3 2 au-rb sg-rb ""))
+           (ok-a (if (res/ok-p r-a) 1 0)) (ok-b (if (res/ok-p r-b) 1 0))
+           (rok-a (if (res/ok-p r-ra) 1 0)) (rok-b (if (res/ok-p r-rb) 1 0))
+           (ch (ba/os-ba-slot-choice 0 (ctl/bootcontrol-active prev) (ctl/bootcontrol-state-a prev)
+                                     (ctl/bootcontrol-tries-a prev) ok-a (ctl/bootcontrol-state-b prev)
+                                     (ctl/bootcontrol-tries-b prev) ok-b 0 rok-a rok-b))
+           (blobs-ok (if (and (fx= ch 0) (fx= ok-a 1) (fx= ok-b 1) (fx= rok-a 1) (fx= rok-b 1))
+                         (let ((rel (res/ok-val r-a)))
+                           (and (fx= (len pay2m) (bc/releasemanifest-kernel-size rel))
+                                (fx= (len pay-i) (bc/releasemanifest-init-size rel))
+                                (res/ok-p (bb/bpk-blob-check pay2m (bc/releasemanifest-kernel-cid rel) (bc/releasemanifest-chunk-size rel)))
+                                (res/ok-p (bb/bpk-blob-check pay-i (bc/releasemanifest-init-cid rel) (bc/releasemanifest-chunk-size rel)))))
+                       nil))
+           (pub (ctl/bpk-publish-step7 prev 0 nil nil t))
+           (pr (if blobs-ok (ctl/bpk-exec-publish be be-st prev pub t nil)
+                 (ctl/make-execresult be-st (ctl/BPK-EXEC-NONE) 0 nil prev "skip")))
+           (rec (ctl/execresult-record pr))
+           (pub-ok (and (fx= (ctl/execresult-outcome pr) (ctl/BPK-EXEC-DUAL))
+                        (fx= (ctl/bootcontrol-boot-seq rec) 2)
+                        (fx= (ctl/bootcontrol-tries-a rec) 2))))
+      (k-stage1-2m anc ks board-aosh1 au-a sg-a au-b sg-b au-ra sg-ra au-rb sg-rb pay2m pay-i be be-st prev (fx+ i 1) n
+                   (if pub-ok (fx+ acc 1) acc)))))
+
+;; Kernel 10: RAM-fixture os_init + os_init_pkg verified launch cycle (asserting 5 observable companion calls + accepted READY).
+(def- k-init-launch ((mgr0 pkg/KernelPkgMgr) (sup0 ini/InitSup) (cp pkg/CompanionPort)
+                     (src pkg/BundleSource) (sv pkg/SipVerdict) (i i64) (n i64) (acc i64)) -> i64
+  (if (fx>= i n) acc
+    (let ((pr-r (pkg/pkg-launch-prepare mgr0 3 src sv 0)))
+      (if (res/err-p pr-r) acc
+        (let* ((pr (res/ok-val pr-r)) (m1 (car pr)) (pc (cdr pr))
+               (inst (pkg/prepcert-inst-id pc)) (gen (pkg/prepcert-gen pc))
+               (s1-r (ini/init-mark-starting sup0 3 inst gen 1100)))
+          (if (res/err-p s1-r) acc
+            (let* ((hy (pkg/pkg-hydrate-and-publish-meas m1 (res/ok-val s1-r) cp 0 3 inst gen pc 1150))
+                   (m2 (car (car (car hy)))) (s2 (cdr (car (car hy)))) (cp-cnt (cdr (car hy)))
+                   (rd (pkg/pkg-on-ready m2 s2 3 inst gen 1 1200))
+                   (ok (and (res/ok-p (cdr hy)) (fx= cp-cnt 15) (res/ok-p (cdr rd)) (res/ok-val (cdr rd))
+                            (ini/init-health-ok-p (cdr (car rd)) 2 1400 t))))
+              (k-init-launch mgr0 sup0 cp src sv (fx+ i 1) n (if ok (fx+ acc 1) acc)))))))))
+
+;; Kernel 11: RAM-fixture BootCommitSvc HealthToken + C2 dual-block GOOD confirm + C6 rel-confirmed release.
+(def- k-commit-c2c6 ((svc0 bcm/BootCommitSvc) (sw1 bcm/StoreStatusWord) (be ctl/BootBackend) (be-st any)
+                     (sc bcm/SlotCheck) (exp-rel str) (i i64) (n i64) (acc i64)) -> i64
+  (if (fx>= i n) acc
+    (let* ((t1 (bcm/bpk-commit-issue-token svc0 sw1 t 1 1 0 2000 1200 500 1000 (sha256 "C") (sha256 "G") t t t t))
+           (sv1 (bcm/commitres-svc t1))
+           (tok (bcm/bootcommitsvc-token sv1))
+           (cp (bcm/bpk-claim-port-from-word tok t))
+           (r2 (bcm/bpk-commit-c2 sv1 be be-st cp (cons sw1 t) sc))
+           (r2-res (cdr r2))
+           (be-st2 (car (car r2)))
+           (cp-st1 (cdr (car r2)))
+           (snap (ctl/bpk-exec-scan be be-st2))
+           (sel (ctl/scansnap-sel snap))
+           (dual-good (and (fx= (ctl/selection-outcome sel) (ctl/BPK-SEL-DURABLE-DUAL))
+                           (fx= (ctl/bootcontrol-state-a (ctl/selection-record sel)) (ctl/BPK-ST-GOOD))))
+           (r6 (if (and (fx= (bcm/commitres-status r2-res) 0) dual-good)
+                   (bcm/bpk-commit-c6 (bcm/commitres-svc r2-res) (car cp-st1) t (bcm/bpk-token-digest tok))
+                 r2-res))
+           (c6-ok (and (fx= (bcm/commitres-status r6) 0)
+                       (equal (bcm/bootcommitsvc-rel-confirmed (bcm/commitres-svc r6)) exp-rel))))
+      (k-commit-c2c6 svc0 sw1 be be-st sc exp-rel (fx+ i 1) n (if (and dual-good c6-ok) (fx+ acc 1) acc)))))
+
+;; Unwrap Result or print tagged error message and trap.
+(def- (must-ok a) ((tag str) (r (res/Result a str))) -> a !io
+  (if (res/ok-p r) (res/ok-val r)
+    (progn (print-err (cat "[ERR] " tag ": " (res/err-err r))) (res/ok-val r))))
+
+;; Build all benchmark fixtures and run the 11 native x86-64 -O2 workloads.
+(def xa-cli-main () -> i64 !io
+  (let* ((k1 (mk-demo-key (sg/BPK-ROLE-PLATFORM) "1")) (k2 (mk-demo-key (sg/BPK-ROLE-RELEASE) "2"))
+         (k3 (mk-demo-key (sg/BPK-ROLE-RECOVERY) "3")) (k4 (mk-demo-key (sg/BPK-ROLE-RELEASE) "NEXT-2"))
+         (k1-nxt (mk-demo-key (sg/BPK-ROLE-PLATFORM) "NEXT-1"))
+         (k3-nxt (mk-demo-key (sg/BPK-ROLE-RECOVERY) "NEXT-3"))
+         (tk1 (at k1 0)) (tk2 (at k2 0)) (tk3 (at k3 0)) (tk4 (at k4 0)) (tk1-nxt (at k1-nxt 0)) (tk3-nxt (at k3-nxt 0))
+         (ks2-s (ins-tk tk1 (ins-tk tk2 (list tk3))))
+         (aost1-w (bc/bpk-aost1-encode (bc/make-trustanchorset 1 1 1 1 1 0 1 (bc/bpk-zero32) ks2-s)))
+         (tset (must-ok "aost1-dec" (bc/bpk-aost1-decode aost1-w)))
+         (ks (must-ok "sig-prep" (sg/bpk-sig-prepare tset)))
+         (aost1-nxt-w (bc/bpk-aost1-encode (bc/make-trustanchorset 1 2 1 1 1 0 1 (bc/bpk-zero32) (ins-tk tk1-nxt (ins-tk tk4 (list tk3-nxt))))))
+         (_nxt-dec (must-ok "aost1-nxt" (bc/bpk-aost1-decode aost1-nxt-w)))
+         (pay1m (mk-fill 65 1048576 (strbuf-new 1048576))) (cid1m (bb/bpk-blob-cid pay1m 65536))
+         (pay2m (mk-fill 66 2097152 (strbuf-new 2097152))) (cid2m (bb/bpk-blob-cid pay2m 65536))
+         (pay4k (mk-fill 67 4096 (strbuf-new 4096))) (cid4k (bb/bpk-blob-cid pay4k 65536))
+         (am (bc/make-appmanifest "example.alienos.svc" 1 0 0 1 1 65536 32 0 (bc/bpk-zero32) 1 0 0 63 1
+                                  (list (bc/make-appentry 4 cid4k 4096 "main")) nil nil nil nil nil nil "BenchSvc"))
+         (aosa1-w (bc/bpk-aosa1-encode am))
+         (bun (bc/bpk-sysbundle-encode aosa1-w (list pay4k)))
+         (aosi1-dig (sha256 (bc/bpk-aosi1-encode (bc/make-initpolicy nil 100 0 1048576 0 nil nil nil nil))))
+         (sref (bc/make-sysbundleref "example.alienos.svc" (sha256 aosa1-w) 2101248 (len bun)))
+         (sref-1m (bc/make-sysbundleref "example.alienos.svc" (sha256 aosa1-w) 1052672 (len bun)))
+         (z32 (bc/bpk-zero32))
+         ;; 4 distinct slot envelopes (Slot A, Slot B, Rec A, Rec B) + distinct SigBlocks (tier 4 = T2, 64 KiB chunk)
+         (au-a (mk-slot-aosu1 1 1 2 2 cid2m 2097152 cid4k 4096 aosi1-dig z32 z32 sref "slot-a-v2"))
+         (au-b (mk-slot-aosu1 1 1 1 1 cid1m 1048576 cid4k 4096 aosi1-dig z32 z32 sref-1m "slot-b-v1"))
+         (au-ra (mk-slot-aosu1 2 1 2 2 cid1m 1048576 cid4k 4096 aosi1-dig z32 z32 sref-1m "rec-a-v2"))
+         (au-rb (mk-slot-aosu1 2 1 1 1 cid1m 1048576 cid4k 4096 aosi1-dig z32 z32 sref-1m "rec-b-v1"))
+         (sg-a (bc/bpk-sigblock-encode (list (sign-entry k2 2 au-a))))
+         (sg-b (bc/bpk-sigblock-encode (list (sign-entry k2 2 au-b))))
+         (sg-ra (bc/bpk-sigblock-encode (list (sign-entry k3 3 au-ra))))
+         (sg-rb (bc/bpk-sigblock-encode (list (sign-entry k3 3 au-rb))))
+         ;; Extract signed SysBundleRef.aosa1 from decoded Slot A release for k-aosa1 digest verification
+         (signed-aosa-dig (bc/sysbundleref-aosa1 (car (bc/releasemanifest-apps (must-ok "au-a-dec" (bc/bpk-aosu1-decode au-a t))))))
+         ;; Real Stage 1 rotating release: framed TrustPackage (new AOST1 + shared co-signed AOSTR1 SigBlock),
+         ;; epoch-2 recovery witness au-ra-e2, and epoch-2 rotating AOSU1 with shared co-signed RELEASE SigBlock
+         (lin (sha256 "LIN")) (cur-aost1-dig (sha256 aost1-w))
+         (aostr1-w (bc/bpk-aostr1 lin cur-aost1-dig (sha256 aost1-nxt-w) 2))
+         (sb-rot (bc/bpk-sigblock-encode (ins-se (sign-entry k1 1 aostr1-w) (list (sign-entry k1-nxt 1 aostr1-w)))))
+         (tp-bytes (bc/bpk-trust-package-encode aost1-nxt-w sb-rot))
+         (au-ra-e2 (mk-slot-aosu1 2 2 2 2 cid1m 1048576 cid4k 4096 aosi1-dig z32 z32 sref-1m "rec-e2-v2"))
+         (sb-ra-e2 (bc/bpk-sigblock-encode (list (sign-entry k3-nxt 3 au-ra-e2))))
+         (au-rot (mk-slot-aosu1 1 2 3 3 cid2m 2097152 cid4k 4096 aosi1-dig (sha256 tp-bytes) (sha256 au-ra-e2) sref "rot-e2-v3"))
+         (_rot-dec (must-ok "au-rot-dec" (bc/bpk-aosu1-decode au-rot t)))
+         (sb-rel (bc/bpk-sigblock-encode (ins-se (sign-entry k2 2 au-rot) (list (sign-entry k4 2 au-rot)))))
+         ;; Legal 17-key AOST1 (1 PLATFORM + 16 RELEASE, thr_release=8 <= max 8) wire-decoded + 16-entry SigBlock
+         (f16 (mk-16-fixture au-a 0 (list tk1) nil))
+         (aost16-w (bc/bpk-aost1-encode (bc/make-trustanchorset 1 1 1 1 8 0 0 z32 (car f16))))
+         (ks16 (must-ok "sig16-prep" (sg/bpk-sig-prepare (must-ok "aost16-dec" (bc/bpk-aost1-decode aost16-w)))))
+         (sb16 (bc/bpk-sigblock-encode (cdr f16)))
+         ;; KDF fixture checked against independent RFC 5869 HKDF-SHA256 KAT (computed outside Alien)
+         (seed (sha256 "BPK-BENCH-SEED")) (kdf-dom (kdf/bpk-kdf-dom-app 1 3 "example.alienos.svc"))
+         (exp-kdf (hex-dec "dbe0382da91eee6af057aa6311af2118aa4c3e12d51bf6b41afdfc2ad550a834"))
+         ;; RAM BootBackend seeded durably with PENDING slot A and GOOD slot B matching Root 6 state
+         (rb (mk-ram-be)) (be (car rb)) (be-st0 (cdr rb))
+         (r0 (ctl/make-bootcontrol 0 1 1 0 (ctl/BPK-ST-PENDING) 3 (ctl/BPK-ST-GOOD) 1
+                                   (sha256 au-a) (sha256 au-b) 2 1 2 1))
+         (r0-pad (cat (ctl/bpk-aosc-encode r0) (mk-fill 255 128 (strbuf-new 128))))
+         (be-st1 (cat r0-pad (sub be-st0 256 4096) r0-pad (sub be-st0 4352 8192)))
+         ;; RAM-fixture os_init + os_init_pkg launch setup (policy setup outside timed launch loop)
+         (cid4k-t0 (bb/bpk-blob-cid pay4k 4096))
+         (spec3 (bc/make-servicespec 3 "svc" 1 "example.alienos.svc" 1 1 0 0 3 60000 100 1000 5000 10000 63 16 16 nil))
+         (aosi-init (bc/bpk-aosi1-encode (bc/make-initpolicy (list spec3) 100 0 1048576 0 nil nil nil nil)))
+         (aosa-init (bc/bpk-aosa1-encode (bc/make-appmanifest "example.alienos.svc" 1 0 0 1 1 4096 1 0 (bc/bpk-zero32) 1 0 0 63 1
+                                                              (list (bc/make-appentry 1 cid4k-t0 4096 "main")) nil nil nil nil nil nil "BenchSvc")))
+         (bun-init (bc/bpk-sysbundle-encode aosa-init (list pay4k)))
+         (rel-init (bc/make-releasemanifest 1 0 1 1 1 1 1 1 4096 1 120000 0 cid4k-t0 4096 cid4k-t0 4096
+                                            (bc/bpk-zero32) (bc/bpk-zero32) (bc/bpk-zero32) (sha256 aosi-init)
+                                            (bc/bpk-zero32) (bc/bpk-zero32) (bc/bpk-zero32) (bc/bpk-zero32)
+                                            (list (bc/make-sysbundleref "example.alienos.svc" (sha256 aosa-init) 8192 (len bun-init))) "bench-t0"))
+         (reg-init (cat pay4k pay4k bun-init))
+         (src-init (pkg/pkg-source-media (len reg-init) (pkg/bundlesource-read-slice (pkg/pkg-source-ram reg-init))))
+         (bp-init (must-ok "bp-init" (pkg/pkg-check-policy-digests rel-init (pkg/make-policybundle "" "" "" "" aosi-init "" "" nil) src-init nil 0)))
+         (mgr0 (must-ok "mgr0" (pkg/pkg-mgr-new 1 "" 0 1 1 1 1000 bp-init)))
+         (sup0 (must-ok "sup0" (ini/init-sup-new (pkg/pkg-plan-from-aosi1 (pkg/boundpolicy-aosi1 bp-init) 120000 nil nil nil nil)
+                                                 1 "" 0 (sha256 (bc/bpk-aosu1-encode rel-init)) 1000 (sha256 "BM") 0 0 "" 0)))
+         (cp-cnt (mk-counting-cp)) (sv-none (pkg/make-sipverdict nil nil 0))
+         ;; BootCommitSvc C2 + C6 RAM fixture
+         (ho (bc/make-boothandoff au-a 0 1 1 0 100 100 1 42 0 "" 0 3 120000 0 0 0 0 0 0 1
+                                  (bc/bpk-zero32) (sha256 "LIN") 1 1 0 0 (sha256 "A1") "A1" "" 0 0 2
+                                  (ctl/bpk-aosc-encode r0) (ctl/BPK-ST-PENDING) 0 0 "" 5000 30000 nil
+                                  (sha256 "AM") (sha256 "BM") 1048576 (list (bc/make-ramspan 1048576 4096))
+                                  2097152 12288 3145728 24576 4096
+                                  (bc/bpk-empty-rv 2) (bc/bpk-empty-rv 3) (bc/bpk-empty-rv 1) 1 0 "" 0 0 0 0 0 0 0 0))
+         (sw1 (bcm/bpk-store-publish-mount (bcm/bpk-store-status-init)))
+         (svc0 (must-ok "svc0" (bcm/bpk-commit-init ho (bcm/BPK-PROF-T2-HOST) sw1 "KKKKKKKKKKKKKKKK" nil nil)))
+         (sc-ok (bcm/make-slotcheck 0 (sha256 au-a) 2 2 t))
+         ;; Run all 11 strict measurements (fail closed if ANY warmup or sample fails exact batch count)
+         (m1 (run-meas (lambda ((n i64)) -> i64 (k-roots 0 n 0)) 20000 5 60))
+         (m2 (run-meas (lambda ((n i64)) -> i64 (k-aosa1 aosa1-w signed-aosa-dig 0 n 0)) 200 5 50))
+         (m3 (run-meas (lambda ((n i64)) -> i64 (k-blob1m pay1m cid1m 0 n 0)) 1 3 25))
+         (m4 (run-meas (lambda ((n i64)) -> i64 (k-sig-verify ks 1 au-a sg-a 0 n 0)) 5 3 40))
+         (m5 (run-meas (lambda ((n i64)) -> i64 (k-sig-prep2 aost1-w au-a sg-a 0 n 0)) 2 2 30))
+         (m6 (run-meas (lambda ((n i64)) -> i64 (k-sig-16 ks16 au-a sb16 0 n 0)) 1 2 20))
+         (m7 (run-meas (lambda ((n i64)) -> i64 (k-sig-rot2 tset ks lin cur-aost1-dig (sha256 "H") tp-bytes au-rot sb-rel au-ra-e2 sb-ra-e2 0 n 0)) 2 2 30))
+         (m8 (run-meas (lambda ((n i64)) -> i64 (k-kdf seed kdf-dom exp-kdf 0 n 0)) 500 5 50))
+         (m9 (run-meas (lambda ((n i64)) -> i64 (k-stage1-2m tset ks (sha256 "H") au-a sg-a au-b sg-b au-ra sg-ra au-rb sg-rb pay2m pay4k be be-st1 r0 0 n 0)) 1 2 15))
+         (m10 (run-meas (lambda ((n i64)) -> i64 (k-init-launch mgr0 sup0 cp-cnt src-init sv-none 0 n 0)) 50 5 40))
+         (m11 (run-meas (lambda ((n i64)) -> i64 (k-commit-c2c6 svc0 sw1 be be-st1 sc-ok (sha256 au-a) 0 n 0)) 50 5 40))
+         (ex (run-extra-meas))
+         (all-ok (and (at ex 0) (fx> (at m1 2) 0) (fx> (at m2 2) 0) (fx> (at m3 2) 0) (fx> (at m4 2) 0)
+                      (fx> (at m5 2) 0) (fx> (at m6 2) 0) (fx> (at m7 2) 0) (fx> (at m8 2) 0)
+                      (fx> (at m9 2) 0) (fx> (at m10 2) 0) (fx> (at m11 2) 0))))
+    (if (not all-ok)
+        (progn
+          (print-err (cat "[FAIL] bpk_bench mins: m1=" (str (at m1 2)) " m2=" (str (at m2 2)) " m3=" (str (at m3 2))
+                          " m4=" (str (at m4 2)) " m5=" (str (at m5 2)) " m6=" (str (at m6 2)) " m7=" (str (at m7 2))
+                          " m8=" (str (at m8 2)) " m9=" (str (at m9 2)) " m10=" (str (at m10 2)) " m11=" (str (at m11 2))))
+          1)
+      (progn
+        (print "{")
+        (print "  \"native_x64\": {")
+        (print (cat (fmt-metric "roots_5_ns" (at m1 0) (at m1 1) 1 60 20000) ","))
+        (print (cat (fmt-metric "root_5_ns" (at (at ex 1) 0) (at (at ex 1) 1) 1 60 20000) ","))
+        (print (cat (fmt-metric "root_8_ns" (at (at ex 2) 0) (at (at ex 2) 1) 1 60 20000) ","))
+        (print (cat (fmt-metric "root_14_ns" (at (at ex 3) 0) (at (at ex 3) 1) 1 60 20000) ","))
+        (print (cat (fmt-metric "root_16_ns" (at (at ex 4) 0) (at (at ex 4) 1) 1 60 20000) ","))
+        (print (cat (fmt-metric "root_17_ns" (at (at ex 5) 0) (at (at ex 5) 1) 1 60 20000) ","))
+        (print (cat (fmt-metric "aosa1_decode_us" (at m2 0) (at m2 1) 1000 50 200) ","))
+        (print (cat (fmt-metric "blob_1m_ms" (at m3 0) (at m3 1) 1000000 25 1) ","))
+        (print (cat (fmt-metric "sig_hybrid_verify_us" (at m4 0) (at m4 1) 1000 40 5) ","))
+        (print (cat (fmt-metric "sig_hybrid_prepare_3key_verify_us" (at m5 0) (at m5 1) 1000 30 2) ","))
+        (print (cat (fmt-metric "sig_hybrid_16entry_ms" (at m6 0) (at m6 1) 1000000 20 1) ","))
+        (print (cat (fmt-metric "sig_hybrid_rotate_2_us" (at m7 0) (at m7 1) 1000 30 2) ","))
+        (print (cat (fmt-metric "kdf_derive_subkey_us" (at m8 0) (at m8 1) 1000 50 500) ","))
+        (print (cat (fmt-metric "stage1_ram_2m_e2e_ms" (at m9 0) (at m9 1) 1000000 15 1) ","))
+        (print (cat (fmt-metric "os_init_launch_us" (at m10 0) (at m10 1) 1000 40 50) ","))
+        (print (cat (fmt-metric "os_init_64svc_plan_us" (at (at ex 6) 0) (at (at ex 6) 1) 1000 40 20) ","))
+        (print (fmt-metric "boot_commit_c2_c6_us" (at m11 0) (at m11 1) 1000 40 50))
+        (print "  }")
+        (print "}")
+        0))))

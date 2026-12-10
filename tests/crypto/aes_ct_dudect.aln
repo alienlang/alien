@@ -1,0 +1,134 @@
+;;; tests/crypto/aes_ct_dudect.aln -- dudect-style Welch t-test timing sanity for crypto_aes_ct
+;;;
+;;;   build/alien --strict-types --lib-dir lib -O2 --file tests/crypto/aes_ct_dudect.aln --run dudect
+;;;
+;;; Split out of tests/crypto/aes_ct_test.aln so that suite stays pure (--caps none); this harness needs !io
+;;; for sys-time-ns. It prints DUDECT_AES_OK, DUDECT_AES_LEAK_SUSPECTED or DUDECT_AES_INCONCLUSIVE.
+
+(import crypto_aes_ct :as aes)
+(import crypto :as c)
+(import result :as res)
+
+;; Decode a hex fixture, aborting only on malformed test input.
+(def- hx ((s str)) -> str
+  (match (c/hex-decode s)
+    ((res/Ok v) v)
+    ((res/Err e) (error (cat "aes_ct_dudect: bad hex: " e)))))
+
+;; Advance a deterministic 48-bit LCG state.
+(def- rng-step ((st i64)) -> i64
+  (fxand (fx+ (fx* st 25214903917) 11) 281474976710655))
+
+;; Draw n pseudorandom bytes, returning (bytes . next-state).
+(def- rng-bytes ((st i64) (n i64) (buf !strbuf)) -> (pair str i64)
+  (if (fx<= n 0) (cons (strbuf-to-str buf) st)
+    (let* ((s2 (rng-step st))
+           ((buf !strbuf) (strbuf-push-byte! buf (fxand (fxshr s2 24) 255))))
+      (rng-bytes s2 (fx- n 1) buf))))
+
+;; Online Welford accumulator for one timing class.
+(struct Welford (n i64) (mean f64) (m2 f64))
+
+;; Update a Welford accumulator with one observation.
+(def- welford-push ((w Welford) (x f64)) -> Welford
+  (let* ((n (fx+ (welford-n w) 1))
+         (d1 (f64- x (welford-mean w)))
+         (mean2 (f64+ (welford-mean w) (f64/ d1 (f64 n)))))
+    (make-welford n mean2 (f64+ (welford-m2 w) (f64* d1 (f64- x mean2))))))
+
+;; Accumulate samples at or below cap into the two class accumulators.
+(def- crop-accum ((cls i64-vec) (ts i64-vec) (i i64) (cap i64) (w0 Welford) (w1 Welford)) -> (pair Welford Welford)
+  (cond
+    ((fx>= i (len ts)) (cons w0 w1))
+    ((fx> (at ts i) cap) (crop-accum cls ts (fx+ i 1) cap w0 w1))
+    ((fx= (at cls i) 0) (crop-accum cls ts (fx+ i 1) cap (welford-push w0 (f64 (at ts i))) w1))
+    (t (crop-accum cls ts (fx+ i 1) cap w0 (welford-push w1 (f64 (at ts i)))))))
+
+;; Smallest timing t such that at least 90% of samples are <= t (binary search over the value range).
+(def- pctl90 ((ts i64-vec) (lo i64) (hi i64)) -> i64
+  (if (fx>= lo hi) lo
+    (let ((mid (fx+ lo (fxshr (fx- hi lo) 1))))
+      (if (fx>= (fx* 10 (count-le ts mid 0 0)) (fx* 9 (len ts))) (pctl90 ts lo mid) (pctl90 ts (fx+ mid 1) hi)))))
+
+;; Number of samples ts[i..] that are <= v, plus acc.
+(def- count-le ((ts i64-vec) (v i64) (i i64) (acc i64)) -> i64
+  (if (fx>= i (len ts)) acc (count-le ts v (fx+ i 1) (if (fx<= (at ts i) v) (fx+ acc 1) acc))))
+
+;; Cropped Welch |t| between the two timing classes.
+(def- welch-abs-t ((cls i64-vec) (ts i64-vec)) -> f64
+  (let* ((ws (crop-accum cls ts 0 (pctl90 ts 0 1000000000000) (make-welford 0 0.0 0.0) (make-welford 0 0.0 0.0)))
+         (w0 (car ws)) (w1 (cdr ws)) (n0 (welford-n w0)) (n1 (welford-n w1))
+         (se2 (if (or (fx< n0 2) (fx< n1 2)) 0.0
+                (f64+ (f64/ (f64/ (welford-m2 w0) (f64 (fx- n0 1))) (f64 n0))
+                      (f64/ (f64/ (welford-m2 w1) (f64 (fx- n1 1))) (f64 n1)))))
+         (tv (if (f64> se2 0.0) (f64/ (f64- (welford-mean w0) (welford-mean w1)) (f64sqrt se2)) 0.0)))
+    (if (f64< tv 0.0) (f64- 0.0 tv) tv)))
+
+;; Intentional early-exit comparison used as the positive leak-detection control.
+(def- non-ct-eq ((a str) (b str) (i i64)) -> bool
+  (cond ((fx>= i (len a)) t) ((not (fx= (byte a i) (byte b i))) nil) (t (non-ct-eq a b (fx+ i 1)))))
+
+;; Run batch operations of op (0 = aes128-ct-block, 1 = control) on input s, folding a sink byte.
+(def- run-batch ((op i64) (s str) (aux str) (b i64) (acc i64)) -> i64
+  (if (fx<= b 0)
+    acc
+    (run-batch op
+      s
+      aux
+      (fx- b 1)
+      (fx+ acc
+        (cond
+          ((fx= op 0)
+           (byte (aes/aes128-ct-block (sub s 0 16) (sub s 16 32)) 0))
+          ((non-ct-eq aux s 0) 1)
+          (t 0))))))
+
+;; Collect n interleaved fixed (class 0) vs random (class 1) timing samples.
+(def- collect ((op i64) (i i64) (n i64) (st i64) (fixed str) (aux str) (cls !i64-vec) (ts !i64-vec) (sink i64))
+  -> (pair i64-vec i64-vec) !io
+  (if (fx>= i n) (cons cls ts)
+    (let* ((s2 (rng-step st))
+           (cid (fxand (fxshr s2 17) 1))
+           (rp (rng-bytes s2 32 (strbuf-new 32)))
+           (input (if (fx= cid 0) fixed (car rp)))
+           (t0 (sys-time-ns))
+           (v (run-batch op input aux 4 sink))
+           (dt (fx- (sys-time-ns) t0))
+           ((cls !i64-vec) (put cls i cid))
+           ((ts !i64-vec) (put ts i dt)))
+      (collect op (fx+ i 1) n (cdr rp) fixed aux cls ts v))))
+
+;; Timing sanity entry: aes128-ct-block over fixed vs random key+plaintext must stay below |t| = 4.5,
+;; while the early-exit control (equal vs first-byte-different 1 KiB inputs) must exceed it.
+(def dudect () -> str !io
+  (let* ((fixed (hx "000102030405060708090a0b0c0d0e0f00112233445566778899aabbccddeeff"))
+         (r-aes (collect 0 0 20000 4242 fixed fixed (i64-vec-make 20000 0) (i64-vec-make 20000 0) 0))
+         (t-aes (welch-abs-t (car r-aes) (cdr r-aes)))
+         (big (car (rng-bytes 99 1024 (strbuf-new 1024))))
+         (bad (cat (bytes-byte (fxxor (byte big 0) 1)) (sub big 1 1024)))
+         (r-ctl (collect-ctl 0 4000 777 big bad (i64-vec-make 4000 0) (i64-vec-make 4000 0) 0))
+         (t-ctl (welch-abs-t (car r-ctl) (cdr r-ctl)))
+         (aes-ok (f64< t-aes 4.5))
+         (ctl-ok (not (f64< t-ctl 4.5))))
+    (cat "aes128-ct-block |t|="
+      (str t-aes)
+      " control |t|="
+      (str t-ctl)
+      "\n"
+      (cond
+        ((and aes-ok ctl-ok) "DUDECT_AES_OK")
+        (ctl-ok "DUDECT_AES_LEAK_SUSPECTED")
+        (t "DUDECT_AES_INCONCLUSIVE")))))
+
+;; Control sampling: class 0 compares big with itself (full scan), class 1 with bad (exits at byte 0).
+(def- collect-ctl ((i i64) (n i64) (st i64) (big str) (bad str) (cls !i64-vec) (ts !i64-vec) (sink i64))
+  -> (pair i64-vec i64-vec) !io
+  (if (fx>= i n) (cons cls ts)
+    (let* ((s2 (rng-step st))
+           (cid (fxand (fxshr s2 17) 1))
+           (t0 (sys-time-ns))
+           (v (run-batch 1 (if (fx= cid 0) big bad) big 16 sink))
+           (dt (fx- (sys-time-ns) t0))
+           ((cls !i64-vec) (put cls i cid))
+           ((ts !i64-vec) (put ts i dt)))
+      (collect-ctl (fx+ i 1) n s2 big bad cls ts v))))

@@ -1,0 +1,14 @@
+;; regress: modes=o1,o2,gc64k,eval
+;; R95, R94 H2 through a top-level macro: its output has no `__xa_mod_top` wrapper, so the same forged variant `mb/pub`
+;; replaced module mb's exported `pub` there too (main printed (#(4416360 0)) in every mode). The generated-definition
+;; guard checks every declaration's member names, wrapped or not.
+(module mb
+  (export pub b-get)
+  (def pub (x) 1)
+  (def b-get () (pub 0)))
+
+(defmacro defd () '(data myadt (mb/pub x)))
+(defd)
+
+(import mb)
+(def main () (list (b-get)))

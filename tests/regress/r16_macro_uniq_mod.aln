@@ -1,0 +1,55 @@
+;; regress: modes=o1,o2,gc64k,eval,a64
+;; A module macro whose template is built from quoted lists (the flac_frame shape) generates top-level functions
+;; that call the module's hand-written `-> !i64-vec` helper. The expansion site resolves those free names to the
+;; module's own functions, so the helper keeps its unique result (in-place updates, 1024 bumps of one 64-slot vector)
+;; instead of an unbound name the uniqueness pass reported as "return must be unique". Binders and quoted data keep
+;; their meaning, and a module function shadows a same-named top-level definition exactly as in code written in the
+;; module (`g-top` calls the module's `gtop`, 7, not the program's, 1000, which `main` still reaches).
+
+(def gtop () -> i64 1000)
+
+(module r16mu
+  (export run)
+
+  ;; Hand-written unique update: bump slot i in place.
+  (def- bump ((v !i64-vec) (i i64)) -> !i64-vec
+    (put v i (fx+ (at v i) 1)))
+
+  ;; Hand-written helpers the generated code calls.
+  (def- tw ((x i64)) -> i64 (fx* x 2))
+  (def- gtop () -> i64 7)
+  (def- inc ((x i64)) -> i64 (fx+ x 1))
+
+  ;; Arms of the generated loop, written as quoted lists and evaluated at macro expansion time.
+  (def- loop-arms () -> (list any)
+    (list '((fx>= i n) v) '(t (bump-loop (bump v (fxand i 63)) (fx+ i 1) n))))
+
+  ;; Generates bump-loop, a tail loop over the hand-written unique helper.
+  (defmacro def-bump-loop ()
+    (list 'def- 'bump-loop '((v !i64-vec) (i i64) (n i64)) '-> '!i64-vec (cons 'cond (loop-arms))))
+
+  (def-bump-loop)
+
+  ;; Generates functions whose quoted-list bodies bind or quote names the module also defines.
+  (defmacro def-scoped ()
+    (list 'progn
+      '(def- g-dispatch ((v !i64-vec) (k i64)) -> !i64-vec (cond ((fx= k 0) (bump v 0)) (t v)))
+      '(def- g-param ((tw i64)) -> i64 (fx+ tw 100))
+      '(def- g-let ((x i64)) -> i64 (let ((bump (fx* x 10))) (fx+ bump (tw 1))))
+      '(def- g-quote () (list 'tw (quote (bump v 0))))
+      '(def- g-top () -> i64 (gtop))
+      '(def- g-match ((xs (list i64))) -> i64 (match xs ((cons tw rest) (inc tw)) (_ -1)))
+      '(def- g-lam ((x i64)) -> i64 (funcall (lambda (tw) (fx+ tw 1)) (tw x)))))
+
+  (def-scoped)
+
+  ;; Runs every generated function.
+  (def run () -> (list any)
+    (let* ((v (bump-loop (i64-vec-make 64 0) 0 1024))
+           (d (g-dispatch (i64-vec-make 4 5) 0)))
+      (list (i64-vec-sum v) (i64-vec-ref v 0) (i64-vec-ref v 63) (i64-vec-ref d 0) (i64-vec-ref d 1)
+            (g-param 1) (g-let 2) (g-quote) (g-top) (g-match (list 5 6)) (g-lam 4)))))
+
+(import r16mu :as m)
+
+(def main () (list (m/run) (gtop)))
