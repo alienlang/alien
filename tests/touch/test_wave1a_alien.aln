@@ -1001,6 +1001,24 @@
       (assert-eq (len (app/appruntime-pending-async rt4)) 0 "delivered completion retired")
       0)))
 
+;; Wave 23C audit regression: a 40-level shared VNode DAG (only ~80 objects in memory, 2^40 paths)
+;; must fail closed immediately with AM_ERR_OOM via the AM-ADMIT-MAX-NODES visit budget instead of hanging.
+(def- build-dag-vnode ((d i64) (leaf ui/VNode)) -> ui/VNode
+  (if (<= d 0)
+    leaf
+    (let* ((sub (build-dag-vnode (- d 1) leaf))
+           (c1 (ui/v-box (+ (* d 2) 1) (ui/default-style) (list sub)))
+           (c2 (ui/v-box (+ (* d 2) 2) (ui/default-style) (list sub))))
+      (ui/v-vstack (+ 1000 d) (ui/default-style) (list c1 c2)))))
+
+(def- test-w23c-dag-admit-budget () -> i64
+  (let* ((leaf (ui/v-box 1 (ui/default-style) nil))
+         (dag (build-dag-vnode 30 leaf))
+         (e (lay/view-admit-err (p/AM-PROFILE-LEGACY-V1) (ui/make-viewtree (res/Some dag) nil))))
+    (progn
+      (assert-eq e (p/AM-ERR-OOM) "shared 30-level VNode DAG fails closed with AM_ERR_OOM")
+      0)))
+
 ;; Execute all Wave 1A Alien test suites.
 (def main () -> i64 !io
   (progn
@@ -1014,7 +1032,8 @@
     (test-r15-codec)
     (test-r15-runtime)
     (test-r15-same-batch-async)
-    (print "[PASS] Wave 1A AlienTouch engine: I_MOB, Flexbox, LIS (154 perms), LazyList, Codecs, AppRuntime, default-style auto-inherit, R15 regressions")
+    (test-w23c-dag-admit-budget)
+    (print "[PASS] Wave 1A AlienTouch engine: I_MOB, Flexbox, LIS (154 perms), LazyList, Codecs, AppRuntime, default-style auto-inherit, R15 & W23C DAG budget regressions")
     0))
 
 ;; Script entrypoint for alien-run --fast so C4 headless test runs execute main.

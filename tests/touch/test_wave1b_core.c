@@ -4252,6 +4252,88 @@ int main(void) {
     printf("[ok] VNode peek-path capacity, header and NULL-arena commit guards\n");
     test_w21c_scroll_and_vp_commit();
     printf("[ok] Wave 21C AM_EV_SCROLL range validation & unconditional viewport env commit\n");
+    /* Wave 23C Neon audit regressions:
+     * 1. am_rt_mk_vnode rejects kind >= 2^32 (prevents uint32_t truncation to AM_VIEW_TEXT).
+     * 2. am_vm_load_slot invalidates slot->loaded on verification failure over a previously loaded slot. */
+    {
+        uint8_t mem[4096];
+        AmArena ar = { mem, sizeof(mem), 0, 1 };
+        AmExecCtx ctx;
+        memset(&ctx, 0, sizeof(ctx));
+        ctx.arena = &ar;
+        ctx.spaces[0] = &ar;
+        ctx.nspaces = 1;
+        ctx.fuel = 1000;
+        ctx.work = 1000;
+        AmVal args[2] = { am_val_from_i59(((int64_t)1 << 32) + AM_VIEW_TEXT), am_val_from_i59(1) };
+        int err = 0;
+        AmVal vn = am_rt_mk_vnode(&ctx, args, 2, &err);
+        CHECK_EQ(err, AM_ERR_INVALID);
+        CHECK_EQ(vn, AM_NIL);
+
+        AmApp *app = am_app_create(0);
+        REQUIRE(app != NULL);
+        AmCodeSlot *slot = &app->code[0];
+        slot->loaded = true;
+        uint8_t bad_bc[AM_AMBC_HDR_SIZE + AM_BC_SHA256_BYTES];
+        memset(bad_bc, 0xAB, sizeof(bad_bc));
+        int lrc = am_vm_load_slot(app, slot, bad_bc, sizeof(bad_bc));
+        CHECK(lrc != AM_OK);
+        CHECK(!slot->loaded);
+
+        /* Neon #4: SCROLL_VIEW with single child ending at exact AM_Q4_COORD_MAX and gap_q4 > 0
+         * must succeed without spurious trailing-gap AM_ERR_OVERFLOW. */
+        {
+            AmExecCtx lctx;
+            memset(&lctx, 0, sizeof(lctx));
+            am_arena_reset(&app->frame);
+            lctx.arena = &app->frame; lctx.spaces[0] = &app->frame; lctx.nspaces = 1;
+            lctx.fuel = 10000; lctx.work = 10000;
+            int e1 = 0;
+            AmVal cf[17];
+            for (int k = 0; k < 17; k++) cf[k] = am_val_from_i59(0);
+            cf[0] = am_val_from_i59(160);             /* w_q4 */
+            cf[1] = am_val_from_i59(AM_PHYS_SCROLL_MAX_PX * 16); /* exact max valid scroll content height at 1x */
+            cf[3] = am_val_from_i59(AM_Q4_COORD_MAX); /* max_w_q4 */
+            cf[5] = am_val_from_i59(AM_Q4_COORD_MAX); /* max_h_q4 */
+            cf[12] = am_val_from_i59(1);              /* flex_shrink */
+            cf[13] = am_val_from_i59(-1);             /* flex_basis */
+            cf[16] = am_val_from_i59(255);            /* align_self = auto */
+            AmVal child_style = am_rt_mk_vec(&lctx, cf, 17, &e1);
+            REQUIRE(e1 == 0 && child_style != AM_NIL);
+            AmVal c_args[6] = { am_val_from_i59(AM_VIEW_BOX), am_val_from_i59(2), AM_NIL, AM_NIL, AM_NIL, child_style };
+            AmVal child = am_rt_mk_vnode(&lctx, c_args, 6, &e1);
+            REQUIRE(e1 == 0 && child != AM_NIL);
+            AmVal kids = am_rt_mk_vec(&lctx, &child, 1, &e1);
+            REQUIRE(e1 == 0 && kids != AM_NIL);
+            AmVal sf[17];
+            for (int k = 0; k < 17; k++) sf[k] = am_val_from_i59(0);
+            sf[0] = am_val_from_i59(160);
+            sf[1] = am_val_from_i59(1600);
+            sf[3] = am_val_from_i59(AM_Q4_COORD_MAX);
+            sf[5] = am_val_from_i59(AM_Q4_COORD_MAX);
+            sf[10] = am_val_from_i59(AM_Q4_COORD_MAX); /* large gap_q4 that would overflow if added after last child */
+            sf[12] = am_val_from_i59(1);
+            sf[13] = am_val_from_i59(-1);
+            sf[16] = am_val_from_i59(255);
+            AmVal sv_style = am_rt_mk_vec(&lctx, sf, 17, &e1);
+            REQUIRE(e1 == 0 && sv_style != AM_NIL);
+            AmVal sv_args[6] = { am_val_from_i59(AM_VIEW_SCROLL_VIEW), am_val_from_i59(1), AM_NIL, AM_NIL, kids, sv_style };
+            AmVal sv = am_rt_mk_vnode(&lctx, sv_args, 6, &e1);
+            REQUIRE(e1 == 0 && sv != AM_NIL);
+            app->turn.vp.scale = AM_SCALE_Q4_MIN; /* 1x scale => content == AM_PHYS_SCROLL_MAX_PX * 16 */
+            app->turn.vp.w = 1600; app->turn.vp.h = 1600;
+            app->turn.view_root = sv;
+            app->turn.frame_mark = app->frame.used;
+            app->turn.fuel_mark = 10000;
+            app->turn.work_mark = 10000;
+            app->ctx = lctx;
+            int lay_rc = am_layout_run(app);
+            CHECK_EQ(lay_rc, AM_OK);
+        }
+        am_app_destroy(app);
+    }
+    printf("[ok] Wave 23C am_rt_mk_vnode kind upper-bound, am_vm_load_slot invalidation & SCROLL_VIEW trailing-gap fix\n");
     printf("%s: %d checks, %d failures\n", g_fail ? "FAIL" : "PASS", g_checks, g_fail);
     return g_fail ? 1 : 0;
 }
