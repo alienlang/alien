@@ -1,4 +1,4 @@
-// [Alien pure view (rust) | 180 fns, 0 structs | 0 effectful]
+// [Alien pure view (rust) | 181 fns, 0 structs | 0 effectful]
 fn cons<A, B, A0: Into<A>, B0: Into<B>>(a: A0, b: B0) -> (A, B) { (a.into(), b.into()) }
 fn concat(a: impl AsRef<str>, b: impl AsRef<str>) -> String { format!("{}{}", a.as_ref(), b.as_ref()) }
 // Alien semantics helpers used below
@@ -4354,6 +4354,28 @@ fn xa_be_a64_rt_sv_matches_p(fns: Val, fn_lbl_map: Val, sv_m: Val) -> Val {
     }
 }
 
+/// Build round-robin balanced AArch64 runtime worker tasks from bucket map `bmap`.
+// local
+fn xa_be_a64_rr_rt_tasks(bmap: Val, k: Val, nworkers: Val, id0: Val, id_step: Val, cmod: Val, fn_lbl_map: Val, data_map: Val, fast_p: Val, shared: Val, acc: Val) -> Val {
+    if (k >= nworkers) {
+        xa_air_list_to_vec(reverse(acc))
+    } else {
+        xa_be_a64_rr_rt_tasks(bmap, al_wrap((k + 1)), nworkers, id0, id_step, cmod, fn_lbl_map, data_map, fast_p, shared, cons(
+            vec![
+                (id0 + ((k + 1) * id_step)),
+                reverse(xa_sb_get_val(k, bmap)),
+                cmod,
+                fn_lbl_map,
+                data_map,
+                fast_p,
+                None,
+                shared
+            ],
+            acc
+        ))
+    }
+}
+
 /// Lower and assemble one trusted runtime slice on the same worker, keeping AIR-L off the handoff path.
 // local
 fn xa_be_a64_full_rt_chunk(task: Val) -> Val {
@@ -4363,7 +4385,7 @@ fn xa_be_a64_full_rt_chunk(task: Val) -> Val {
     let sv_m = tail(shared);
     let cm = xa_be_a64_cmod_chunk_init(nth(2, task), head(task));
     if al_truthy(&(xa_be_a64_rt_sv_matches_p(fns, rt_lbls, sv_m))) {
-        xa_be_a64_compile_fns_packed_loop_sv(fns, rt_lbls, nth(4, task), cm, None, None, xa_air_ra_target_a64(), xa_be_a64_stream_new(0, None), sv_m)
+        xa_be_a64_compile_fns_packed_loop_sv(fns, rt_lbls, nth(4, task), cm, nth(5, task), None, xa_air_ra_target_a64(), xa_be_a64_stream_new(0, None), sv_m)
     } else {
         None
     }
@@ -4383,22 +4405,25 @@ fn xa_be_a64_full_rt_lowered_p(chunks: Val, i: Val, n: Val) -> Val {
     }
 }
 
-/// Keep the original eight-way partition and deterministic symbol ranges, exchanging packed code, not lowered AIR-L.
+/// Partition runtime forms round-robin across workers, exchanging packed code instead of lowered AIR-L.
 pub fn xa_be_a64_compile_full_rt_packed(rforms: Val, sigs: Val, fn_lbl_map: Val, data_map: Val, cmod: Val) -> Val {
-    let nworkers = 8;
     let n = xa_list_len(rforms);
-    let q = al_wrap(al_div(n, nworkers));
-    let r = al_mod(n, nworkers);
+    let nworkers = (if (n >= 120) { 8 } else { 4 });
     let id0 = xa_cmod_xcmid(cmod);
     let id_step = 10000000;
     let sv_m = xa_be_a64_rt_sv_init(rforms, fn_lbl_map, HashMap::new(), None);
-    let tasks = xa_be_a64_par_split_tasks_sv(rforms, 0, nworkers, q, r, id0, id_step, cmod, fn_lbl_map, data_map, None, None, cons(sigs, sv_m), None);
-    let res_vec = pmap_vec(xa_be_a64_full_rt_chunk, tasks);
-    let new_id = al_wrap((id0 + al_wrap((al_wrap((nworkers + 1)) * id_step))));
-    if al_truthy(&(xa_be_a64_full_rt_lowered_p(res_vec, 0, nworkers))) {
-        xa_be_a64_par_merge_packed_res(res_vec, 0, nworkers, cmod, new_id, None, xa_cmod_xcmsyms(cmod), xa_cmod_xcmsymord(cmod), xa_cmod_xcmstrs(cmod), xa_cmod_xcmstrord(cmod), xa_cmod_xcmbigs(cmod), xa_cmod_xcmbigord(cmod), xa_cmod_xcmquos(cmod), xa_cmod_xcmdata(cmod))
-    } else {
+    if (n < 48) {
         xa_be_a64_compile_mod_packed_par(xa_air_rt_lower_routines(rforms, "aarch64", sigs), fn_lbl_map, data_map, cmod, None, None)
+    } else {
+        let bmap = xa_air_rr_deal_loop(rforms, 0, nworkers, HashMap::new());
+        let tasks = xa_be_a64_rr_rt_tasks(bmap, 0, nworkers, id0, id_step, cmod, fn_lbl_map, data_map, None, cons(sigs, sv_m), None);
+        let res_vec = pmap_vec(xa_be_a64_full_rt_chunk, tasks);
+        let new_id = al_wrap((id0 + al_wrap((al_wrap((nworkers + 1)) * id_step))));
+        if al_truthy(&(xa_be_a64_full_rt_lowered_p(res_vec, 0, nworkers))) {
+            xa_be_a64_par_merge_packed_res(res_vec, 0, nworkers, cmod, new_id, None, xa_cmod_xcmsyms(cmod), xa_cmod_xcmsymord(cmod), xa_cmod_xcmstrs(cmod), xa_cmod_xcmstrord(cmod), xa_cmod_xcmbigs(cmod), xa_cmod_xcmbigord(cmod), xa_cmod_xcmquos(cmod), xa_cmod_xcmdata(cmod))
+        } else {
+            xa_be_a64_compile_mod_packed_par(xa_air_rt_lower_routines(rforms, "aarch64", sigs), fn_lbl_map, data_map, cmod, None, None)
+        }
     }
 }
 

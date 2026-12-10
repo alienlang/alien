@@ -2911,7 +2911,10 @@ def xa_rt_bss_buffer_p(lbl):
                                                 al_equal(lbl, "rt_uring_tab") or
                                                 (
                                                     al_equal(lbl, "rt_pal_futex_table") or
-                                                    (al_equal(lbl, "rt_lib_init_errbuf") or al_equal(lbl, "rt_lib_pool_thr"))
+                                                    (
+                                                        al_equal(lbl, "rt_lib_init_errbuf") or
+                                                        (al_equal(lbl, "rt_lib_pool_thr") or al_equal(lbl, "xa_qs_cells"))
+                                                    )
                                                 )
                                             )
                                         )
@@ -2988,10 +2991,11 @@ def xa_stream_finish_elf_parts(sst, rtdata, udata, bsssize, note_desc):
     dataoff = xa_page_align(codeend)
     datavaddr = (vbase + dataoff)
     rt_split = xa_rt_bss_split(rtdata, 0, 49)
+    u_split = xa_rt_bss_split(udata, 0, 49)
     prd = xa_pass1_data(head(rt_split), 0, datavaddr, tbl1)
     rtnorm = head(prd)
     rtdsz = head(tail(prd))
-    pud = xa_pass1_data(udata, rtdsz, datavaddr, tail(tail(prd)))
+    pud = xa_pass1_data(head(u_split), rtdsz, datavaddr, tail(tail(prd)))
     unorm = head(pud)
     datasz = head(tail(pud))
     tbl2 = tail(tail(pud))
@@ -2999,9 +3003,15 @@ def xa_stream_finish_elf_parts(sst, rtdata, udata, bsssize, note_desc):
     bssend = al_wrap((bssbase + bsssize))
     rt_bss_size = head(tail(rt_split))
     rt_bss_base = (bssend if al_num_eq(rt_bss_size, 0) else al_wrap((bssend + xa_align16_pad(bssend))))
-    tbl3 = xa_rt_bss_bind_labels(tail(tail(rt_split)), al_wrap((datavaddr + rt_bss_base)), xa_lbl_put("xa_bss_base", al_wrap((datavaddr + bssbase)), tbl2))
+    u_bss_size = head(tail(u_split))
+    u_bss_base = (
+        lambda e:
+            (e if al_num_eq(u_bss_size, 0) else al_wrap((e + xa_align16_pad(e))))
+    )(al_wrap((rt_bss_base + rt_bss_size)))
+    tbl3a = xa_rt_bss_bind_labels(tail(tail(rt_split)), al_wrap((datavaddr + rt_bss_base)), xa_lbl_put("xa_bss_base", al_wrap((datavaddr + bssbase)), tbl2))
+    tbl3 = xa_rt_bss_bind_labels(tail(tail(u_split)), al_wrap((datavaddr + u_bss_base)), tbl3a)
     entry = xa_lookup_label("_start", tbl3)
-    dmemsz = al_wrap((rt_bss_base + rt_bss_size))
+    dmemsz = al_wrap((u_bss_base + u_bss_size))
     padlen = (dataoff - codeend)
     r5a = xa_pass2_raw_loop(rtnorm, 0, datavaddr, tbl3, None)
     r5 = xa_pass2_raw_loop(unorm, rtdsz, datavaddr, tbl3, r5a)
