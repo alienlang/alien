@@ -4402,8 +4402,8 @@ private fun xaAirOptSbPeelFwd(b: Long, blocks: List<Any?>, blkidx: Any?): Any? {
     }
 }
 
-// Matches `B_load` ending in `(l.loadx i8) -> (l.zext i64) -> (l.shl 3) -> [l.fix.word] -> (l.eq _ (i 8*K)) -> br`.
-// Returns `(b-load K eq-on-hot hot-ref bval-nm bz-nm bsh-nm)` or nil.
+// Matches `B_load` ending in `(l.loadx i8) -> (l.zext i64) -> [(l.shl 3) -> [l.fix.word]] -> (l.eq _ K|8*K) -> br`.
+// Returns `(b-load K t-ref f-ref bval-nm bz-nm bsh-nm)` or nil.
 private fun xaAirOptSbMatchLoad(bLoad: Long, sNm: Any?, idxV: Any?, trArgs: Any?, blocks: List<Any?>, blkidx: Any?): Any? {
     val lblk = blocks[bLoad.toInt()]
     val lps = xaAirBlkParams(lblk)
@@ -4430,7 +4430,8 @@ private fun xaAirOptSbMatchLoad(bLoad: Long, sNm: Any?, idxV: Any?, trArgs: Any?
         }
     }
     if (idxRef == null ||
-        !(ni == 4L || ni == 5L) ||
+        ni < 3L ||
+        ni > 5L ||
         tm == null ||
         !(xaAirOptLicmOpstr(xaAirTermOp(tm)) == "br") ||
         xaAirOptLicmTagP(xaAirBlkAttrs(lblk), "handler") != null ||
@@ -4439,14 +4440,11 @@ private fun xaAirOptSbMatchLoad(bLoad: Long, sNm: Any?, idxV: Any?, trArgs: Any?
     } else {
         val i0 = linsts[0]
         val i1 = linsts[1]
-        val i2 = linsts[2]
         val iCmp = linsts[(ni - 1L).toInt()]
         val d0 = xaAirInstDsts(i0)
         val a0 = xaAirInstArgs(i0)
         val d1 = xaAirInstDsts(i1)
         val a1 = xaAirInstArgs(i1)
-        val d2 = xaAirInstDsts(i2)
-        val a2 = xaAirInstArgs(i2)
         val b8 = run {
             if (xaAirOptLicmOpstr(xaAirInstOp(i0)) == "l.loadx" &&
                 pairp(d0) &&
@@ -4479,21 +4477,27 @@ private fun xaAirOptSbMatchLoad(bLoad: Long, sNm: Any?, idxV: Any?, trArgs: Any?
             }
         }
         val bsh = run {
-            if (bz != null &&
-                xaAirOptLicmOpstr(xaAirInstOp(i2)) == "l.shl" &&
-                pairp(d2) &&
-                d2.second == null &&
-                xaListLen(a2) == 2L &&
-                xaAirOptLicmVarP(nth(0L, a2)) != null &&
-                nth(1L, nth(0L, a2)) == bz &&
-                xaAirOptLoopImm(nth(1L, a2)) == 3L) {
-                xaAirVDstName(d2.first)
+            if (bz != null && ni >= 4L) {
+                val i2 = linsts[2]
+                val d2 = xaAirInstDsts(i2)
+                val a2 = xaAirInstArgs(i2)
+                if (xaAirOptLicmOpstr(xaAirInstOp(i2)) == "l.shl" &&
+                    pairp(d2) &&
+                    d2.second == null &&
+                    xaListLen(a2) == 2L &&
+                    xaAirOptLicmVarP(nth(0L, a2)) != null &&
+                    nth(1L, nth(0L, a2)) == bz &&
+                    xaAirOptLoopImm(nth(1L, a2)) == 3L) {
+                    xaAirVDstName(d2.first)
+                } else {
+                    "bad"
+                }
             } else {
                 null
             }
         }
         val bval = run {
-            if (bsh != null && ni == 5L) {
+            if (bsh != null && !(bsh == "bad") && ni == 5L) {
                 val i3 = linsts[3]
                 val d3 = xaAirInstDsts(i3)
                 val a3 = xaAirInstArgs(i3)
@@ -4514,29 +4518,40 @@ private fun xaAirOptSbMatchLoad(bLoad: Long, sNm: Any?, idxV: Any?, trArgs: Any?
         val dc = xaAirInstDsts(iCmp)
         val ac = xaAirInstArgs(iCmp)
         val tas = xaAirTermArgs(tm)
-        val k8 = run {
-            if (bsh != null &&
+        val cvar = run {
+            if (bz != null &&
+                !(bsh == "bad") &&
                 !(bval == "bad") &&
                 xaAirOptLicmOpstr(xaAirInstOp(iCmp)) == "l.eq" &&
                 pairp(dc) &&
                 dc.second == null &&
                 xaListLen(ac) == 2L &&
                 xaAirOptLicmVarP(nth(0L, ac)) != null &&
-                nth(1L, nth(0L, ac)) == bsh &&
                 xaAirOptLicmVarP(nth(0L, tas)) != null &&
                 nth(1L, nth(0L, tas)) == xaAirVDstName(dc.first)) {
-                xaAirOptLoopImm(nth(1L, ac))
+                nth(1L, nth(0L, ac))
             } else {
                 null
             }
         }
-        if (numberp(k8) &&
-            k8 >= 0L &&
-            k8 <= 2040L &&
-            (k8 % 8L) == 0L &&
+        val kv = run {
+            val imm = if (cvar == null) null else xaAirOptLoopImm(nth(1L, ac))
+            when {
+                (bsh != null && cvar == bsh && numberp(imm) && imm >= 0L && imm <= 2040L && (imm % 8L) == 0L) -> {
+                    imm shr 3L
+                }
+                (cvar == bz && numberp(imm) && imm >= 0L && imm <= 255L) -> {
+                    imm
+                }
+                else -> {
+                    null
+                }
+            }
+        }
+        if (numberp(kv) &&
             xaAirOptLoopRefP(nth(1L, tas)) != null &&
             xaAirOptLoopRefP(nth(2L, tas)) != null) {
-            return listOf(bLoad, k8 shr 3L, nth(1L, tas), nth(2L, tas), bval, bz, bsh)
+            return listOf(bLoad, kv, nth(1L, tas), nth(2L, tas), bval, bz, bsh)
         } else {
             return null
         }

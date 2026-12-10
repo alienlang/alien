@@ -1,4 +1,4 @@
-// [Alien pure view (rust) | 157 fns, 0 structs | 3 effectful]
+// [Alien pure view (rust) | 158 fns, 0 structs | 3 effectful]
 fn cons<A, B, A0: Into<A>, B0: Into<B>>(a: A0, b: B0) -> (A, B) { (a.into(), b.into()) }
 fn concat(a: impl AsRef<str>, b: impl AsRef<str>) -> String { format!("{}{}", a.as_ref(), b.as_ref()) }
 // Alien semantics helpers used below
@@ -1660,13 +1660,28 @@ pub fn xcb_clobber(st: Val, mask: i64, base: i64, r: i64) -> Val {
     }
 }
 
+/// True when a runtime helper takes a 7th argument spilled to x86-64 TCB extra-arg slot gs:[512].
+pub fn xcb_rt_extra_arg_p(name: String) -> bool {
+    let kind = xct_rt_kind(name);
+    ((kind == "argon2-fill") || ((kind == "sslot-seal-into") || (kind == "sslot-open-into")))
+}
+
 /// Apply an audited runtime helper call: (values c st-after-or-nil). Unaudited helpers always fail closed at
 /// Level B (no blind whitelist), whatever the apparent register taint.
 pub fn xcb_rt_call(c: XaiCfgMap, st: Val, name: String, idx: i64) -> Val {
     let where_ = xcb_where(c, idx);
-    let args = xcb_arg_avs(st);
+    let c0 = xcb_rt_self_check(c, st, name, idx);
+    let base_args = xcb_arg_avs(st);
     let site = concat(c.get("fn"), "@", idx.to_string());
-    let (c2, r, handled) = xct_rt_apply(xcb_rt_self_check(c, st, name, idx), name, args, site, where_);
+    let (c1, args) = if al_truthy(&(xcb_rt_extra_arg_p(name))) {
+    {
+        let (ce, a6) = xcb_tc_path_load(c0, st, 512, where_);
+        (ce, append(base_args, vec![a6]))
+    }
+} else {
+    (c0, base_args)
+};
+    let (c2, r, handled) = xct_rt_apply(c1, name, args, site, where_);
     if (!al_truthy(&(handled))) {
         (xct_viol(c2, concat(where_, ": call to unaudited runtime helper ", name, " (fail closed)")), None)
     } else if r.is_none() {
@@ -1704,7 +1719,13 @@ pub fn xcb_rt_write_av(name: String, args: Vec<Val>) -> Val {
     } else if (kind == "sbpush") {
         xct_arg(args, 1)
     } else if (al_truthy(&(xav_str_starts_with_p(name, "rt_fbip_"))) &&
-        ((kind == "vntt") || (kind == "vpqmul") || (kind == "vecc") || (kind == "sbstr"))) {
+        ((kind == "vntt") ||
+            (kind == "vpqmul") ||
+            (kind == "vecc") ||
+            (kind == "sbstr") ||
+            (kind == "argon2-fill") ||
+            (kind == "sslot-seal-into") ||
+            (kind == "sslot-open-into"))) {
         xct_sec()
     } else {
         None

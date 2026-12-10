@@ -7269,6 +7269,8 @@ inline std::string al_bytes_byte(int64_t b) { return std::string(1, static_cast<
     (!(al_is_null(xa_sb_has_p("rt_b_secret_slot_hkdf_expand", rt_names)))) ||
     (!(al_is_null(xa_sb_has_p("rt_b_bytes_sha512", rt_names)))) ||
     (!(al_is_null(xa_sb_has_p("rt_b_bytes_sha384", rt_names)))) ||
+    (!(al_is_null(xa_sb_has_p("rt_b_i32_vec_argon2_fill_block", rt_names)))) ||
+    (!(al_is_null(xa_sb_has_p("rt_fbip_i32_vec_argon2_fill_block", rt_names)))) ||
     (!(al_is_null(xa_sb_has_p("rt_w1d_pqc_hw_flags", rt_names)))));
 }
 

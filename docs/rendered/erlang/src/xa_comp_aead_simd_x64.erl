@@ -1,4 +1,4 @@
-% [Alien pure view (erlang) | 215 fns, 0 structs | 0 effectful]
+% [Alien pure view (erlang) | 250 fns, 0 structs | 0 effectful]
 -module(alien_mod).
 -export([xa_aead_gcm_copy16/6, xa_aead_gcm_zhpow_to/2, xa_aead_gcm_zghash_k_pair/7, xa_rt_aead_simd_x64_ir/0]).
 
@@ -3523,6 +3523,609 @@ xa_rt_keccak1x_absorb_avx512_onto(Acc) ->
     A8 = xa_simd_kk_wipe(xa_simd_kk_store(A7, 7, 0), 0),
     xa_asm(A8, xor_rr(9, 9), xor_rr(10, 10), label(".Lkkab_z"), mov_ri(0, 1), ret()).
 
+%% EVEX.512 `vpermq zmm_dst, zmm_src, imm8` (per-256-bit-lane u64 permutation) and memory-folded `vpxorq`.
+% local
+xa_simd_zpermq(Acc, Dst, Src, Imm) ->
+    xa_simd_ev(Acc, 2, 1, 3, 1, 0, 0, Dst, Src, Imm).
+
+% local
+xa_simd_zxormq(Acc, Dst, A, Base, Disp) ->
+    xa_simd_evm(Acc, 2, 1, 1, 1, A, 239, Dst, Base, Disp, 64, -1).
+
+%% Half-step of interleaved 2-pair ZMM Argon2 GB: a += b + 2*lo32(a)*lo32(b); d = rotr(d ^ a, rot).
+% local
+xa_simd_a2z_half(Acc, A0, B0, D0, A1, B1, D1, Rot) ->
+    A = xa_simd_p5_mulq(xa_simd_p5_mulq(Acc, 2, 16, A0, B0), 2, 17, A1, B1),
+    A_1 = xa_simd_p5_addq(xa_simd_p5_addq(A, 2, A0, A0, B0), 2, A1, A1, B1),
+    A_2 = xa_simd_p5_addq(xa_simd_p5_addq(A_1, 2, 16, 16, 16), 2, 17, 17, 17),
+    A_3 = xa_simd_p5_addq(xa_simd_p5_addq(A_2, 2, A0, A0, 16), 2, A1, A1, 17),
+    A_4 = xa_simd_vpxorq(xa_simd_vpxorq(A_3, 2, D0, D0, A0), 2, D1, D1, A1),
+    xa_simd_yprorq(xa_simd_yprorq(A_4, 2, D0, D0, Rot), 2, D1, D1, Rot).
+
+%% One full interleaved 4-way ZMM GB over two 2-row/2-col pairs (a0..d0) and (a1..d1).
+% local
+xa_simd_a2z_gb2(Acc, A0, B0, C0, D0, A1, B1, C1, D1) ->
+    A = xa_simd_a2z_half(Acc, A0, B0, D0, A1, B1, D1, 32),
+    A_1 = xa_simd_a2z_half(A, C0, D0, B0, C1, D1, B1, 24),
+    A_2 = xa_simd_a2z_half(A_1, A0, B0, D0, A1, B1, D1, 16),
+    xa_simd_a2z_half(A_2, C0, D0, B0, C1, D1, B1, 63).
+
+%% One full interleaved RFC 9106 P permutation over two 2-row/2-col ZMM quads (4 full rows or 4 full columns).
+% local
+xa_simd_a2z_p2(Acc, A0, B0, C0, D0, A1, B1, C1, D1) ->
+    A = xa_simd_a2z_gb2(Acc, A0, B0, C0, D0, A1, B1, C1, D1),
+    A_1 = xa_simd_zpermq(xa_simd_zpermq(A, B0, B0, 57), B1, B1, 57),
+    A_2 = xa_simd_zpermq(xa_simd_zpermq(A_1, C0, C0, 78), C1, C1, 78),
+    A_3 = xa_simd_zpermq(xa_simd_zpermq(A_2, D0, D0, 147), D1, D1, 147),
+    A_4 = xa_simd_a2z_gb2(A_3, A0, B0, C0, D0, A1, B1, C1, D1),
+    A_5 = xa_simd_zpermq(xa_simd_zpermq(A_4, B0, B0, 147), B1, B1, 147),
+    A_6 = xa_simd_zpermq(xa_simd_zpermq(A_5, C0, C0, 78), C1, C1, 78),
+    xa_simd_zpermq(xa_simd_zpermq(A_6, D0, D0, 57), D1, D1, 57).
+
+%% Load R = prev ^ ref for row-pairs k..3 into [rsp + 256k] and pack into zmm(4k..4k+3).
+% local
+xa_simd_a2z_load(Acc, K) ->
+    case (K == 4) of
+        true -> Acc;
+        false ->
+            Off = (K * 256),
+            Z = (K * 4),
+            A = xa_simd_zst(xa_simd_zxormq(xa_simd_zld(Acc, 16, 6, Off), 16, 16, 2, Off), 4, Off, 16),
+            A_1 = xa_simd_zst(
+                xa_simd_zxormq(xa_simd_zld(A, 17, 6, (Off + 64)), 17, 17, 2, (Off + 64)),
+                4,
+                (Off + 64),
+                17
+            ),
+            A_2 = xa_simd_zst(
+                xa_simd_zxormq(xa_simd_zld(A_1, 18, 6, (Off + 128)), 18, 18, 2, (Off + 128)),
+                4,
+                (Off + 128),
+                18
+            ),
+            A_3 = xa_simd_zst(
+                xa_simd_zxormq(xa_simd_zld(A_2, 19, 6, (Off + 192)), 19, 19, 2, (Off + 192)),
+                4,
+                (Off + 192),
+                19
+            ),
+            A_4 = xa_simd_zshuf64(xa_simd_zshuf64(A_3, Z, 16, 18, 68), (Z + 1), 16, 18, 238),
+            A_5 = xa_simd_zshuf64(xa_simd_zshuf64(A_4, (Z + 2), 17, 19, 68), (Z + 3), 17, 19, 238),
+            xa_simd_a2z_load(A_5, (K + 1))
+    end.
+
+%% In-register 128-bit lane transpose (0xD8 = 216, self-inverse) over zmm(i..15).
+% local
+xa_simd_a2z_xpose(Acc, I) ->
+    case (I == 16) of
+        true -> Acc;
+        false -> xa_simd_a2z_xpose(xa_simd_zshuf64(Acc, I, I, I, 216), (I + 1))
+    end.
+
+%% Unpack zmm(4k..4k+3), XOR with saved R in [rsp + 256k] (and [rdi + 256k] when xorp), and store to [rdi + 256k].
+% local
+xa_simd_a2z_store(Acc, K, Xorp) ->
+    case (K == 4) of
+        true -> Acc;
+        false ->
+            Off = (K * 256),
+            Z = (K * 4),
+            A = xa_simd_zxormq(xa_simd_zshuf64(Acc, 16, Z, (Z + 1), 68), 16, 16, 4, Off),
+            A_1 = xa_simd_zxormq(xa_simd_zshuf64(A, 17, (Z + 2), (Z + 3), 68), 17, 17, 4, (Off + 64)),
+            A_2 = xa_simd_zxormq(xa_simd_zshuf64(A_1, 18, Z, (Z + 1), 238), 18, 18, 4, (Off + 128)),
+            A_3 = xa_simd_zxormq(xa_simd_zshuf64(A_2, 19, (Z + 2), (Z + 3), 238), 19, 19, 4, (Off + 192)),
+            A_4 = case al_truthy(Xorp) of
+                true ->
+                    xa_simd_zxormq(
+                        xa_simd_zxormq(
+                            xa_simd_zxormq(xa_simd_zxormq(A_3, 16, 16, 7, Off), 17, 17, 7, (Off + 64)),
+                            18,
+                            18,
+                            7,
+                            (Off + 128)
+                        ),
+                        19,
+                        19,
+                        7,
+                        (Off + 192)
+                    );
+                false -> A_3
+            end,
+            A_5 = xa_simd_zst(
+                xa_simd_zst(xa_simd_zst(xa_simd_zst(A_4, 7, Off, 16), 7, (Off + 64), 17), 7, (Off + 128), 18),
+                7,
+                (Off + 192),
+                19
+            ),
+            xa_simd_a2z_store(A_5, (K + 1), Xorp)
+    end.
+
+%% Emit `rt_argon2_fill_block_avx512(rdi = dstp, rsi = prevp, rdx = refp, rcx = xorp) -> rax = 1/0`.
+%% Keeps the entire 1024-byte Argon2 state resident in zmm0..zmm15 across both passes with zero stack spills.
+% local
+xa_rt_argon2_avx512_onto(Acc) ->
+    A0 = xa_asm(
+        Acc,
+        label("rt_argon2_fill_block_avx512"),
+        cmp_ri(6, 0),
+        jcc("e", ".La2z_zero"),
+        cmp_ri(2, 0),
+        jcc("e", ".La2z_zero"),
+        sub_ri(4, 1032)
+    ),
+    A1 = xa_simd_a2z_load(A0, 0),
+    A2 = xa_simd_a2z_p2(xa_simd_a2z_p2(A1, 0, 1, 2, 3, 4, 5, 6, 7), 8, 9, 10, 11, 12, 13, 14, 15),
+    A3 = xa_simd_a2z_xpose(A2, 0),
+    A4 = xa_simd_a2z_p2(xa_simd_a2z_p2(A3, 0, 4, 8, 12, 1, 5, 9, 13), 2, 6, 10, 14, 3, 7, 11, 15),
+    A5 = xa_asm(xa_simd_a2z_xpose(A4, 0), cmp_ri(1, 0), jcc("ne", ".La2z_xor")),
+    A6 = xa_asm(xa_simd_a2z_store(A5, 0, nil), jmp(".La2z_wipe"), label(".La2z_xor")),
+    A7 = xa_asm(xa_simd_a2z_store(A6, 0, true), label(".La2z_wipe")),
+    A8 = xa_simd_zero_hi_zmms(xa_simd_vzeroall(xa_simd_wipe64(xa_simd_xxorq(A7, 0, 0, 0), 0, 16)), 16, 19),
+    xa_asm(A8, add_ri(4, 1032), mov_ri(0, 1), ret(), label(".La2z_zero"), xor_rr(0, 0), ret()).
+
+%% Compact 3-byte VEX.128/256 helpers for the non-AVX-512 AVX2 Argon2 fallback leaf (zero EVEX bytes).
+% local
+xa_simd_vxp(L, Pp, Mm, W, V, Reg, Rm) ->
+    [
+        196,
+        (((case (Reg < 8) of
+            true -> 128;
+            false -> 0
+        end + 64) + case (Rm < 8) of
+            true -> 32;
+            false -> 0
+        end) + Mm),
+        ((((W * 128) + ((15 - V) * 8)) + (L * 4)) + Pp)
+    ].
+
+% local
+xa_simd_vx(Acc, L, Pp, Mm, W, V, Opc, Reg, Rm, Imm) ->
+    xa_simd_emit(
+        Acc,
+        (xa_simd_vxp(L, Pp, Mm, W, V, Reg, Rm) ++ [Opc | al_cons(xa_simd_modrm(Reg, Rm), case (Imm < 0) of
+            true -> nil;
+            false -> [Imm]
+        end)])
+    ).
+
+% local
+xa_simd_vxm(Acc, L, Pp, Mm, W, V, Opc, Reg, Base, Disp, Imm) ->
+    xa_simd_emit(
+        Acc,
+        (xa_simd_vxp(L, Pp, Mm, W, V, Reg, Base) ++ al_cons(Opc, (xa_simd_memop(Reg, Base, Disp) ++ case (Imm < 0) of
+            true -> nil;
+            false -> [Imm]
+        end)))
+    ).
+
+% local
+xa_simd_vy_ld(Acc, Y, Base, Disp) ->
+    xa_simd_vxm(Acc, 1, 2, 1, 0, 0, 111, Y, Base, Disp, -1).
+
+% local
+xa_simd_vy_st(Acc, Base, Disp, Y) ->
+    xa_simd_vxm(Acc, 1, 2, 1, 0, 0, 127, Y, Base, Disp, -1).
+
+% local
+xa_simd_vy_xor(Acc, Dst, A, B) ->
+    xa_simd_vx(Acc, 1, 1, 1, 0, A, 239, Dst, B, -1).
+
+% local
+xa_simd_vy_xorm(Acc, Dst, A, Base, Disp) ->
+    xa_simd_vxm(Acc, 1, 1, 1, 0, A, 239, Dst, Base, Disp, -1).
+
+% local
+xa_simd_vy_mulq(Acc, Dst, A, B) ->
+    xa_simd_vx(Acc, 1, 1, 1, 0, A, 244, Dst, B, -1).
+
+% local
+xa_simd_vy_addq(Acc, Dst, A, B) ->
+    xa_simd_vx(Acc, 1, 1, 1, 0, A, 212, Dst, B, -1).
+
+% local
+xa_simd_vy_shufd(Acc, Dst, Src, Imm) ->
+    xa_simd_vx(Acc, 1, 1, 1, 0, 0, 112, Dst, Src, Imm).
+
+% local
+xa_simd_vy_shufb(Acc, Dst, A, B) ->
+    xa_simd_vx(Acc, 1, 1, 2, 0, A, 0, Dst, B, -1).
+
+% local
+xa_simd_vy_srlq(Acc, Dst, Src, Imm) ->
+    xa_simd_vx(Acc, 1, 1, 1, 0, Dst, 115, 2, Src, Imm).
+
+% local
+xa_simd_vy_permq(Acc, Dst, Src, Imm) ->
+    xa_simd_vx(Acc, 1, 1, 3, 1, 0, 0, Dst, Src, Imm).
+
+% local
+xa_simd_vy_xld(Acc, X, Base, Disp) ->
+    xa_simd_vxm(Acc, 0, 2, 1, 0, 0, 111, X, Base, Disp, -1).
+
+% local
+xa_simd_vy_xst(Acc, Base, Disp, X) ->
+    xa_simd_vxm(Acc, 0, 2, 1, 0, 0, 127, X, Base, Disp, -1).
+
+% local
+xa_simd_vy_ins128m(Acc, Dst, A, Base, Disp) ->
+    xa_simd_vxm(Acc, 1, 1, 3, 0, A, 56, Dst, Base, Disp, 1).
+
+% local
+xa_simd_vy_ext128m(Acc, Base, Disp, Src) ->
+    xa_simd_vxm(Acc, 1, 1, 3, 0, 0, 57, Src, Base, Disp, 1).
+
+%% Interleaved 2-row/2-col AVX2 GB over (a0..d0) and (a1..d1), temps ymm8/ymm9, masks ymm14 (ROR24) & ymm15 (ROR16).
+% local
+xa_simd_a2y_add2(Acc, A0, B0, A1, B1) ->
+    A = xa_simd_vy_mulq(xa_simd_vy_mulq(Acc, 8, A0, B0), 9, A1, B1),
+    A_1 = xa_simd_vy_addq(xa_simd_vy_addq(A, A0, A0, B0), A1, A1, B1),
+    A_2 = xa_simd_vy_addq(xa_simd_vy_addq(A_1, 8, 8, 8), 9, 9, 9),
+    xa_simd_vy_addq(xa_simd_vy_addq(A_2, A0, A0, 8), A1, A1, 9).
+
+% local
+xa_simd_a2y_gb2(Acc, A0, B0, C0, D0, A1, B1, C1, D1) ->
+    A = xa_simd_vy_xor(xa_simd_vy_xor(xa_simd_a2y_add2(Acc, A0, B0, A1, B1), D0, D0, A0), D1, D1, A1),
+    A_1 = xa_simd_vy_shufd(xa_simd_vy_shufd(A, D0, D0, 177), D1, D1, 177),
+    A_2 = xa_simd_vy_xor(xa_simd_vy_xor(xa_simd_a2y_add2(A_1, C0, D0, C1, D1), B0, B0, C0), B1, B1, C1),
+    A_3 = xa_simd_vy_shufb(xa_simd_vy_shufb(A_2, B0, B0, 14), B1, B1, 14),
+    A_4 = xa_simd_vy_xor(xa_simd_vy_xor(xa_simd_a2y_add2(A_3, A0, B0, A1, B1), D0, D0, A0), D1, D1, A1),
+    A_5 = xa_simd_vy_shufb(xa_simd_vy_shufb(A_4, D0, D0, 15), D1, D1, 15),
+    A_6 = xa_simd_vy_xor(xa_simd_vy_xor(xa_simd_a2y_add2(A_5, C0, D0, C1, D1), B0, B0, C0), B1, B1, C1),
+    A_7 = xa_simd_vy_srlq(xa_simd_vy_srlq(A_6, 8, B0, 63), 9, B1, 63),
+    A_8 = xa_simd_vy_addq(xa_simd_vy_addq(A_7, B0, B0, B0), B1, B1, B1),
+    xa_simd_vy_xor(xa_simd_vy_xor(A_8, B0, B0, 8), B1, B1, 9).
+
+% local
+xa_simd_a2y_p2(Acc) ->
+    A = xa_simd_a2y_gb2(Acc, 0, 1, 2, 3, 4, 5, 6, 7),
+    A_1 = xa_simd_vy_permq(xa_simd_vy_permq(A, 1, 1, 57), 5, 5, 57),
+    A_2 = xa_simd_vy_permq(xa_simd_vy_permq(A_1, 2, 2, 78), 6, 6, 78),
+    A_3 = xa_simd_vy_permq(xa_simd_vy_permq(A_2, 3, 3, 147), 7, 7, 147),
+    A_4 = xa_simd_a2y_gb2(A_3, 0, 1, 2, 3, 4, 5, 6, 7),
+    A_5 = xa_simd_vy_permq(xa_simd_vy_permq(A_4, 1, 1, 147), 5, 5, 147),
+    A_6 = xa_simd_vy_permq(xa_simd_vy_permq(A_5, 2, 2, 78), 6, 6, 78),
+    xa_simd_vy_permq(xa_simd_vy_permq(A_6, 3, 3, 57), 7, 7, 57).
+
+%% Constant-rsp unrolled helpers for rt_argon2_fill_block_avx2 (statically verified by alien-ir-verify --ct-leaf).
+% local
+xa_simd_a2y_load_lp(Acc, K) ->
+    case (K == 8) of
+        true -> Acc;
+        false ->
+            Off = (K * 128),
+            A = xa_simd_vy_xorm(xa_simd_vy_ld(Acc, 0, 6, Off), 0, 0, 2, Off),
+            A_1 = xa_simd_vy_xorm(xa_simd_vy_ld(A, 1, 6, (Off + 32)), 1, 1, 2, (Off + 32)),
+            A_2 = xa_simd_vy_xorm(xa_simd_vy_ld(A_1, 2, 6, (Off + 64)), 2, 2, 2, (Off + 64)),
+            A_3 = xa_simd_vy_xorm(xa_simd_vy_ld(A_2, 3, 6, (Off + 96)), 3, 3, 2, (Off + 96)),
+            A_4 = xa_simd_vy_st(
+                xa_simd_vy_st(xa_simd_vy_st(xa_simd_vy_st(A_3, 4, Off, 0), 4, (Off + 32), 1), 4, (Off + 64), 2),
+                4,
+                (Off + 96),
+                3
+            ),
+            A_5 = xa_simd_vy_st(
+                xa_simd_vy_st(
+                    xa_simd_vy_st(xa_simd_vy_st(A_4, 4, (Off + 1024), 0), 4, (Off + 1056), 1),
+                    4,
+                    (Off + 1088),
+                    2
+                ),
+                4,
+                (Off + 1120),
+                3
+            ),
+            xa_simd_a2y_load_lp(A_5, (K + 1))
+    end.
+
+% local
+xa_simd_a2y_rows_lp(Acc, K) ->
+    case (K == 4) of
+        true -> Acc;
+        false ->
+            B = (1024 + (K * 256)),
+            A = xa_simd_a2y_p2(
+                xa_simd_vy_ld(
+                    xa_simd_vy_ld(
+                        xa_simd_vy_ld(
+                            xa_simd_vy_ld(
+                                xa_simd_vy_ld(
+                                    xa_simd_vy_ld(xa_simd_vy_ld(xa_simd_vy_ld(Acc, 0, 4, B), 1, 4, (B + 32)), 2, 4, (B + 64)),
+                                    3,
+                                    4,
+                                    (B + 96)
+                                ),
+                                4,
+                                4,
+                                (B + 128)
+                            ),
+                            5,
+                            4,
+                            (B + 160)
+                        ),
+                        6,
+                        4,
+                        (B + 192)
+                    ),
+                    7,
+                    4,
+                    (B + 224)
+                )
+            ),
+            A_1 = xa_simd_vy_st(
+                xa_simd_vy_st(
+                    xa_simd_vy_st(
+                        xa_simd_vy_st(
+                            xa_simd_vy_st(
+                                xa_simd_vy_st(xa_simd_vy_st(xa_simd_vy_st(A, 4, B, 0), 4, (B + 32), 1), 4, (B + 64), 2),
+                                4,
+                                (B + 96),
+                                3
+                            ),
+                            4,
+                            (B + 128),
+                            4
+                        ),
+                        4,
+                        (B + 160),
+                        5
+                    ),
+                    4,
+                    (B + 192),
+                    6
+                ),
+                4,
+                (B + 224),
+                7
+            ),
+            xa_simd_a2y_rows_lp(A_1, (K + 1))
+    end.
+
+% local
+xa_simd_a2y_cols_lp(Acc, K) ->
+    case (K == 4) of
+        true -> Acc;
+        false ->
+            B = (1024 + (K * 32)),
+            A = xa_simd_a2y_p2(
+                xa_simd_vy_ins128m(
+                    xa_simd_vy_xld(
+                        xa_simd_vy_ins128m(
+                            xa_simd_vy_xld(
+                                xa_simd_vy_ins128m(
+                                    xa_simd_vy_xld(
+                                        xa_simd_vy_ins128m(
+                                            xa_simd_vy_xld(
+                                                xa_simd_vy_ins128m(
+                                                    xa_simd_vy_xld(
+                                                        xa_simd_vy_ins128m(
+                                                            xa_simd_vy_xld(
+                                                                xa_simd_vy_ins128m(
+                                                                    xa_simd_vy_xld(
+                                                                        xa_simd_vy_ins128m(xa_simd_vy_xld(Acc, 0, 4, B), 0, 0, 4, (B + 128)),
+                                                                        1,
+                                                                        4,
+                                                                        (B + 256)
+                                                                    ),
+                                                                    1,
+                                                                    1,
+                                                                    4,
+                                                                    (B + 384)
+                                                                ),
+                                                                2,
+                                                                4,
+                                                                (B + 512)
+                                                            ),
+                                                            2,
+                                                            2,
+                                                            4,
+                                                            (B + 640)
+                                                        ),
+                                                        3,
+                                                        4,
+                                                        (B + 768)
+                                                    ),
+                                                    3,
+                                                    3,
+                                                    4,
+                                                    (B + 896)
+                                                ),
+                                                4,
+                                                4,
+                                                (B + 16)
+                                            ),
+                                            4,
+                                            4,
+                                            4,
+                                            (B + 144)
+                                        ),
+                                        5,
+                                        4,
+                                        (B + 272)
+                                    ),
+                                    5,
+                                    5,
+                                    4,
+                                    (B + 400)
+                                ),
+                                6,
+                                4,
+                                (B + 528)
+                            ),
+                            6,
+                            6,
+                            4,
+                            (B + 656)
+                        ),
+                        7,
+                        4,
+                        (B + 784)
+                    ),
+                    7,
+                    7,
+                    4,
+                    (B + 912)
+                )
+            ),
+            A_1 = xa_simd_vy_ext128m(
+                xa_simd_vy_xst(
+                    xa_simd_vy_ext128m(
+                        xa_simd_vy_xst(
+                            xa_simd_vy_ext128m(
+                                xa_simd_vy_xst(
+                                    xa_simd_vy_ext128m(
+                                        xa_simd_vy_xst(
+                                            xa_simd_vy_ext128m(
+                                                xa_simd_vy_xst(
+                                                    xa_simd_vy_ext128m(
+                                                        xa_simd_vy_xst(
+                                                            xa_simd_vy_ext128m(
+                                                                xa_simd_vy_xst(xa_simd_vy_ext128m(xa_simd_vy_xst(A, 4, B, 0), 4, (B + 128), 0), 4, (B + 256), 1),
+                                                                4,
+                                                                (B + 384),
+                                                                1
+                                                            ),
+                                                            4,
+                                                            (B + 512),
+                                                            2
+                                                        ),
+                                                        4,
+                                                        (B + 640),
+                                                        2
+                                                    ),
+                                                    4,
+                                                    (B + 768),
+                                                    3
+                                                ),
+                                                4,
+                                                (B + 896),
+                                                3
+                                            ),
+                                            4,
+                                            (B + 16),
+                                            4
+                                        ),
+                                        4,
+                                        (B + 144),
+                                        4
+                                    ),
+                                    4,
+                                    (B + 272),
+                                    5
+                                ),
+                                4,
+                                (B + 400),
+                                5
+                            ),
+                            4,
+                            (B + 528),
+                            6
+                        ),
+                        4,
+                        (B + 656),
+                        6
+                    ),
+                    4,
+                    (B + 784),
+                    7
+                ),
+                4,
+                (B + 912),
+                7
+            ),
+            xa_simd_a2y_cols_lp(A_1, (K + 1))
+    end.
+
+% local
+xa_simd_a2y_store_lp(Acc, K, Xorp) ->
+    case (K == 8) of
+        true -> Acc;
+        false ->
+            Off = (K * 128),
+            A = xa_simd_vy_xorm(xa_simd_vy_ld(Acc, 0, 4, Off), 0, 0, 4, (Off + 1024)),
+            A_1 = xa_simd_vy_xorm(xa_simd_vy_ld(A, 1, 4, (Off + 32)), 1, 1, 4, (Off + 1056)),
+            A_2 = xa_simd_vy_xorm(xa_simd_vy_ld(A_1, 2, 4, (Off + 64)), 2, 2, 4, (Off + 1088)),
+            A_3 = xa_simd_vy_xorm(xa_simd_vy_ld(A_2, 3, 4, (Off + 96)), 3, 3, 4, (Off + 1120)),
+            A_4 = case al_truthy(Xorp) of
+                true ->
+                    xa_simd_vy_xorm(
+                        xa_simd_vy_xorm(
+                            xa_simd_vy_xorm(xa_simd_vy_xorm(A_3, 0, 0, 7, Off), 1, 1, 7, (Off + 32)),
+                            2,
+                            2,
+                            7,
+                            (Off + 64)
+                        ),
+                        3,
+                        3,
+                        7,
+                        (Off + 96)
+                    );
+                false -> A_3
+            end,
+            A_5 = xa_simd_vy_st(
+                xa_simd_vy_st(xa_simd_vy_st(xa_simd_vy_st(A_4, 7, Off, 0), 7, (Off + 32), 1), 7, (Off + 64), 2),
+                7,
+                (Off + 96),
+                3
+            ),
+            xa_simd_a2y_store_lp(A_5, (K + 1), Xorp)
+    end.
+
+% local
+xa_simd_vy_wipe(Acc, Off, N) ->
+    case (N == 0) of
+        true -> Acc;
+        false -> xa_simd_vy_wipe(xa_simd_vy_st(Acc, 4, Off, 0), (Off + 32), (N - 1))
+    end.
+
+%% Emit `rt_argon2_fill_block_avx2(rdi = dstp, rsi = prevp, rdx = refp, rcx = xorp) -> rax = 1/0`.
+%% Frame 2120 B: [0..1023] R, [1024..2047] Z, [2048..2079] ROR24 mask, [2080..2111] ROR16 mask (wiped on exit).
+% local
+xa_rt_argon2_avx2_onto(Acc) ->
+    A0 = xa_asm(
+        Acc,
+        label("rt_argon2_fill_block_avx2"),
+        cmp_ri(6, 0),
+        jcc("e", ".La2y_zero"),
+        cmp_ri(2, 0),
+        jcc("e", ".La2y_zero"),
+        sub_ri(4, 2120)
+    ),
+    A1 = xa_simd_vy_ld(
+        xa_simd_vy_ld(
+            xa_simd_store_u32s(
+                xa_simd_store_u32s(
+                    A0,
+                    0,
+                    2048,
+                    [100992003, 33619975, 235736075, 168364047, 100992003, 33619975, 235736075, 168364047]
+                ),
+                0,
+                2080,
+                [84148994, 16779014, 218893066, 151523086, 84148994, 16779014, 218893066, 151523086]
+            ),
+            14,
+            4,
+            2048
+        ),
+        15,
+        4,
+        2080
+    ),
+    A2 = xa_simd_a2y_cols_lp(xa_simd_a2y_rows_lp(xa_simd_a2y_load_lp(A1, 0), 0), 0),
+    A3 = xa_asm(A2, cmp_ri(1, 0), jcc("ne", ".La2y_stx")),
+    A4 = xa_asm(xa_simd_a2y_store_lp(A3, 0, nil), jmp(".La2y_wipe"), label(".La2y_stx")),
+    A5 = xa_asm(xa_simd_a2y_store_lp(A4, 0, true), label(".La2y_wipe"), vpxor_yyy(0, 0, 0)),
+    xa_asm(
+        xa_simd_vzeroall(xa_simd_vy_wipe(A5, 0, 66)),
+        add_ri(4, 2120),
+        mov_ri(0, 1),
+        ret(),
+        label(".La2y_zero"),
+        xor_rr(0, 0),
+        ret()
+    ).
+
 xa_rt_aead_simd_x64_ir() ->
     lists:reverse(begin
     _Th1 = nil,
@@ -3530,7 +4133,9 @@ xa_rt_aead_simd_x64_ir() ->
     _Th3 = xa_rt_sha512_avx512_onto(_Th2),
     _Th4 = xa_rt_aead_siv_onto(_Th3),
     _Th5 = xa_rt_keccak1x_avx512_onto(_Th4),
-    xa_rt_keccak1x_absorb_avx512_onto(_Th5)
+    _Th6 = xa_rt_keccak1x_absorb_avx512_onto(_Th5),
+    _Th7 = xa_rt_argon2_avx512_onto(_Th6),
+    xa_rt_argon2_avx2_onto(_Th7)
 end).
 
 %% Alien semantics helpers

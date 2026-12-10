@@ -1,6 +1,6 @@
-% [Alien pure view (erlang) | 157 fns, 0 structs | 3 effectful]
+% [Alien pure view (erlang) | 158 fns, 0 structs | 3 effectful]
 -module(alien_mod).
--export([xcb_reg/2, xcb_set/3, xcb_set_vn/4, xcb_vn/2, xcb_set_sh3/3, xcb_flags/1, xcb_set_flags/3, xcb_set_flags_x/4, xcb_set_flags_xk/5, xcb_flags_k/1, xcb_small_k/1, xcb_ub_refine/3, xcb_sp/1, xcb_slot/2, xcb_set_slot/3, xcb_set_sp/2, xcb_join_map/2, xcb_keyset/1, xcb_join/2, xcb_ser_map/1, xcb_ser/1, xcb_where/2, xcb_cc/1, xcb_decide/2, xcb_decide_vals/3, xcb_cmp_src/3, xcb_logic_src/1, xcb_arith_src/1, xcb_addr_check/5, xcb_loaded_av/5, xcb_narrow/3, xcb_tc_load_w/6, xcb_tc_self_av/3, xcb_load/8, xcb_access_base/2, xcb_span/2, xcb_span_loop/3, xcb_stack_load/4, xcb_raw_regions_p/2, xcb_idx_nn_p/2, xcb_store/8, xcb_unk_store/3, xcb_sticky/3, xcb_taint_slots/2, xcb_stack_store/4, xcb_idx_disp/1, xcb_fresh/1, xcb_so_imm/3, xcb_alu/3, xcb_step_alu/4, xcb_imm_add/2, xcb_off_vn/4, xcb_sgn_refine/2, xcb_vn_map/3, xcb_step_shift_k/4, xcb_step_shift_cl/4, xcb_step_cmp/4, xcb_step_flag_use/4, xcb_step_mov/4, xcb_hp_copy/5, xcb_hp_fresh_norm/5, xcb_movzx8/2, xcb_step_unary/4, xcb_step_rot/4, xcb_step_mem/4, xcb_step_rmw/4, xcb_xmm_load_w/1, xcb_xmm_store_w/1, xcb_ld_x/4, xcb_ld/9, xcb_st/8, xcb_step_stack/4, xcb_tc_key/1, xcb_tc_path_store/3, xcb_tc_gs_store/4, xct_tc_self_overlap_p/2, xcb_tc_store_check/5, xcb_tc_store_path/4, xcb_tc_path_load/4, xct_tc_widen/1, xcb_seed_tc_args/4, xct_top_like_p/1, xcb_drop_tc/1, xcb_drop_tc_words/1, xcb_step_global/4, xcb_step_simd/4, xcb_simd_float_p/1, xcb_fma_p/1, xcb_simd_three_p/1, xcb_simd_op_p/1, xcb_arg_avs/1, xcb_clobber/4, xcb_rt_call/4, xcb_rt_self_check/4, xcb_rt_write_av/2, xcb_rt_unk_write/5, xcb_rt_consume/7, xcb_dangle/2, xcb_dangle_fld/2, xcb_dangle_map/2, xcb_sbfree0/0, xcb_sbfree_ids/1, xcb_sbfree_add/2, xcb_rebase/3, xcb_user_call/6, xcb_after_call/2, xcb_add_exit/2, xcb_step_call/4, xcb_tail/4, xcb_pure_tail_p/3, xcb_step_jcc/4, xcb_edge_states/3, xcb_bnd/1, xcb_fall_facts/3, xcb_jcc_out/8, xcb_jtbl_idxs/1, xcb_step_jmp/4, xcb_step_rsp/4, xcb_step/4, xcb_propagate/3, xcb_walk/4, xcb_entry_vns/4, xcb_lbl_p/1, xcb_work_loop/2, xcb_check_pass/1, xcb_index_labels/3, xcb_frame_keys/0, xcb_run_fn/3, xcb_widen_map/1, xcb_call_fn/3, xcb_rounds/4, xcb_fp_param_p/1, xcb_bind_typed_args/5, xcb_mixed_overflow_p/4, xcb_entry_state/2, xcb_bind_arg_regs/3, xcb_index_mir/5, xcb_check_mir/8, xcb_nreg/1, xcb_gpr_params_p/1, xcb_seed_extra_args/4, xcb_arch_ctx/2, xcb_digits/3, xcb_raw_kinds/1, xcb_raw_kinds_loop/2, xcb_read_dump/1, xcb_split_dump/1, xcb_check_form/6, xcb_opt_of/1, xcb_secret_desc/2, xcb_kind_note/2, xcb_level_missing/3, xcb_viol_lines/1, xcb_has_any/2, xcb_viol_class/1, xcb_run_dump/6, xcb_run_file/7]).
+-export([xcb_reg/2, xcb_set/3, xcb_set_vn/4, xcb_vn/2, xcb_set_sh3/3, xcb_flags/1, xcb_set_flags/3, xcb_set_flags_x/4, xcb_set_flags_xk/5, xcb_flags_k/1, xcb_small_k/1, xcb_ub_refine/3, xcb_sp/1, xcb_slot/2, xcb_set_slot/3, xcb_set_sp/2, xcb_join_map/2, xcb_keyset/1, xcb_join/2, xcb_ser_map/1, xcb_ser/1, xcb_where/2, xcb_cc/1, xcb_decide/2, xcb_decide_vals/3, xcb_cmp_src/3, xcb_logic_src/1, xcb_arith_src/1, xcb_addr_check/5, xcb_loaded_av/5, xcb_narrow/3, xcb_tc_load_w/6, xcb_tc_self_av/3, xcb_load/8, xcb_access_base/2, xcb_span/2, xcb_span_loop/3, xcb_stack_load/4, xcb_raw_regions_p/2, xcb_idx_nn_p/2, xcb_store/8, xcb_unk_store/3, xcb_sticky/3, xcb_taint_slots/2, xcb_stack_store/4, xcb_idx_disp/1, xcb_fresh/1, xcb_so_imm/3, xcb_alu/3, xcb_step_alu/4, xcb_imm_add/2, xcb_off_vn/4, xcb_sgn_refine/2, xcb_vn_map/3, xcb_step_shift_k/4, xcb_step_shift_cl/4, xcb_step_cmp/4, xcb_step_flag_use/4, xcb_step_mov/4, xcb_hp_copy/5, xcb_hp_fresh_norm/5, xcb_movzx8/2, xcb_step_unary/4, xcb_step_rot/4, xcb_step_mem/4, xcb_step_rmw/4, xcb_xmm_load_w/1, xcb_xmm_store_w/1, xcb_ld_x/4, xcb_ld/9, xcb_st/8, xcb_step_stack/4, xcb_tc_key/1, xcb_tc_path_store/3, xcb_tc_gs_store/4, xct_tc_self_overlap_p/2, xcb_tc_store_check/5, xcb_tc_store_path/4, xcb_tc_path_load/4, xct_tc_widen/1, xcb_seed_tc_args/4, xct_top_like_p/1, xcb_drop_tc/1, xcb_drop_tc_words/1, xcb_step_global/4, xcb_step_simd/4, xcb_simd_float_p/1, xcb_fma_p/1, xcb_simd_three_p/1, xcb_simd_op_p/1, xcb_arg_avs/1, xcb_clobber/4, xcb_rt_extra_arg_p/1, xcb_rt_call/4, xcb_rt_self_check/4, xcb_rt_write_av/2, xcb_rt_unk_write/5, xcb_rt_consume/7, xcb_dangle/2, xcb_dangle_fld/2, xcb_dangle_map/2, xcb_sbfree0/0, xcb_sbfree_ids/1, xcb_sbfree_add/2, xcb_rebase/3, xcb_user_call/6, xcb_after_call/2, xcb_add_exit/2, xcb_step_call/4, xcb_tail/4, xcb_pure_tail_p/3, xcb_step_jcc/4, xcb_edge_states/3, xcb_bnd/1, xcb_fall_facts/3, xcb_jcc_out/8, xcb_jtbl_idxs/1, xcb_step_jmp/4, xcb_step_rsp/4, xcb_step/4, xcb_propagate/3, xcb_walk/4, xcb_entry_vns/4, xcb_lbl_p/1, xcb_work_loop/2, xcb_check_pass/1, xcb_index_labels/3, xcb_frame_keys/0, xcb_run_fn/3, xcb_widen_map/1, xcb_call_fn/3, xcb_rounds/4, xcb_fp_param_p/1, xcb_bind_typed_args/5, xcb_mixed_overflow_p/4, xcb_entry_state/2, xcb_bind_arg_regs/3, xcb_index_mir/5, xcb_check_mir/8, xcb_nreg/1, xcb_gpr_params_p/1, xcb_seed_extra_args/4, xcb_arch_ctx/2, xcb_digits/3, xcb_raw_kinds/1, xcb_raw_kinds_loop/2, xcb_read_dump/1, xcb_split_dump/1, xcb_check_form/6, xcb_opt_of/1, xcb_secret_desc/2, xcb_kind_note/2, xcb_level_missing/3, xcb_viol_lines/1, xcb_has_any/2, xcb_viol_class/1, xcb_run_dump/6, xcb_run_file/7]).
 
 %% Register accessor (an absent register is fail-closed top).
 % -spec xcb_reg(any(), integer()) -> any().
@@ -2092,14 +2092,29 @@ xcb_clobber(St, Mask, Base, R) ->
         end
     end.
 
+%% True when a runtime helper takes a 7th argument spilled to x86-64 TCB extra-arg slot gs:[512].
+% -spec xcb_rt_extra_arg_p(string()) -> boolean().
+xcb_rt_extra_arg_p(Name) ->
+    Kind = xct_rt_kind(Name),
+    ((Kind =:= "argon2-fill") orelse
+        (Kind =:= "sslot-seal-into") orelse
+        (Kind =:= "sslot-open-into")).
+
 %% Apply an audited runtime helper call: (values c st-after-or-nil). Unaudited helpers always fail closed at
 %% Level B (no blind whitelist), whatever the apparent register taint.
 % -spec xcb_rt_call(xai_cfg_map(), any(), string(), integer()) -> any().
 xcb_rt_call(C, St, Name, Idx) ->
     Where = xcb_where(C, Idx),
-    Args = xcb_arg_avs(St),
+    C0 = xcb_rt_self_check(C, St, Name, Idx),
+    BaseArgs = xcb_arg_avs(St),
     Site = (maps:get("fn", C, nil) ++ "@" ++ al_str(Idx)),
-    {values, C2, R, Handled} = xct_rt_apply(xcb_rt_self_check(C, St, Name, Idx), Name, Args, Site, Where),
+    {values, C1, Args} = case al_truthy(xcb_rt_extra_arg_p(Name)) of
+        true ->
+            {values, Ce, A6} = xcb_tc_path_load(C0, St, 512, Where),
+            {values, Ce, (BaseArgs ++ [A6])};
+        false -> {values, C0, BaseArgs}
+    end,
+    {values, C2, R, Handled} = xct_rt_apply(C1, Name, Args, Site, Where),
     case (not al_truthy(Handled)) of
         true -> {values, xct_viol(C2, (Where ++ ": call to unaudited runtime helper " ++ Name ++ " (fail closed)")), nil};
         false -> case (R =:= nil orelse R =:= []) of
@@ -2140,7 +2155,10 @@ xcb_rt_write_av(Name, Args) ->
                 ((Kind =:= "vntt") orelse
                     (Kind =:= "vpqmul") orelse
                     (Kind =:= "vecc") orelse
-                    (Kind =:= "sbstr"))) of
+                    (Kind =:= "sbstr") orelse
+                    (Kind =:= "argon2-fill") orelse
+                    (Kind =:= "sslot-seal-into") orelse
+                    (Kind =:= "sslot-open-into"))) of
                 true -> xct_sec();
                 false -> nil
             end

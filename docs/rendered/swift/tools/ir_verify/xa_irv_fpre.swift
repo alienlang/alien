@@ -1647,6 +1647,8 @@ private func xavFpKnownStubP(_ nm: String) -> Bool {
         nm == "rt_aead_aes256_gcm_hw" ||
         nm == "rt_adler32_hw" ||
         nm == "rt_aead_aes256_gcm_siv_hw" ||
+        nm == "rt_argon2_fill_block_avx512" ||
+        nm == "rt_argon2_fill_block_avx2" ||
         nm == "rt_cg3_probe" ||
         nm == "rt_crc32_ieee_hw" ||
         nm == "rt_media_hw_probe" ||

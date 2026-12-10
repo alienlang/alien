@@ -1,4 +1,4 @@
-# [Alien pure view (python) | 242 fns, 0 structs | 0 effectful]
+# [Alien pure view (python) | 243 fns, 0 structs | 0 effectful]
 from __future__ import annotations
 # Alien semantics helpers used below
 class _AlSym:  # an Alien symbol: interned by name, so == / is / case compare symbols by name (never equal to a string)
@@ -125,17 +125,26 @@ def xa_air_opt_kb_shl(w, k: int):
     else:
         return xa_air_opt_kb_wrap((w * xa_air_opt_kb_pow2(k)))
 
-# Arithmetic right shift by k in 0..63: floor division replicates the sign bit.
+# Arithmetic right shift by k in 0..63: fixnum shift fast path avoids BigInt division on 61-bit words.
 def xa_air_opt_kb_sar(w, k: int):
     if al_num_eq(k, 0):
         return w
+    elif al_truthy(xa_air_l_fixnum_fits(w)):
+        return (w >> ((60 if (k > 60) else k) & 63))
     else:
         return al_div(w, xa_air_opt_kb_pow2(k))
 
-# Logical right shift by k in 0..63 of the unsigned view.
+# Logical right shift by k in 0..63 of the unsigned view, avoiding BigInt divmod whenever the result fits a fixnum.
 def xa_air_opt_kb_shr(w, k: int):
     if al_num_eq(k, 0):
         return w
+    elif (al_truthy(xa_air_l_fixnum_fits(w)) and (w >= 0)):
+        if (k >= 60):
+            return 0
+        else:
+            return (w >> (k & 63))
+    elif (al_truthy(xa_air_l_fixnum_fits(w)) and (k >= 5)):
+        return al_wrap((al_wrap((1 << (al_wrap((64 - k)) & 63))) + (w >> (k & 63))))
     else:
         return al_div(xa_air_opt_kb_u64(w), xa_air_opt_kb_pow2(k))
 
@@ -150,10 +159,20 @@ def xa_air_opt_kb_cover_loop(n, acc):
     else:
         return xa_air_opt_kb_cover_loop(n, ((acc * 2) + 1))
 
+# Fixnum trailing-zero counter avoiding BigInt mod/div on 61-bit words.
+# local
+def xa_air_opt_kb_tz_fx(w: int, k: int) -> int:
+    if (not al_num_eq((w & 1), 0)):
+        return k
+    else:
+        return xa_air_opt_kb_tz_fx((w >> 1), al_wrap((k + 1)))
+
 # Number of trailing zero bits of a signed word (64 for zero).
 def xa_air_opt_kb_tz(w):
     if al_num_eq(w, 0):
         return 64
+    elif al_truthy(xa_air_l_fixnum_fits(w)):
+        return xa_air_opt_kb_tz_fx(w, 0)
     else:
         return xa_air_opt_kb_tz_loop(w, 0)
 

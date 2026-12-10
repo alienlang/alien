@@ -1137,7 +1137,8 @@ xa_uq_ro_upd_idx(Hn, Argc) ->
                         "u8-vec-deinterleave",
                         "u8-vec-interleave",
                         "secret-slot-aead-seal-into",
-                        "secret-slot-aead-open-into"
+                        "secret-slot-aead-open-into",
+                        "i32-vec-argon2-fill-block"
                     ))) orelse
                 ((Argc =:= 6) andalso al_truthy(xa_str_in(Hn, "u8-vec-lut256", "u8-vec-swizzle4"))) orelse
                 ((Argc =:= 5) andalso (Hn =:= "u8-vec-copy"))) of
@@ -1199,7 +1200,8 @@ xa_uq_ro_upd_borrows(Hn, Ro, Targ, Env) ->
             "u8-vec-interleave",
             "u8-vec-macc-u8",
             "secret-slot-aead-seal-into",
-            "secret-slot-aead-open-into"
+            "secret-slot-aead-open-into",
+            "i32-vec-argon2-fill-block"
         )) andalso
         is_atom(Targ) andalso
         (not (Targ =:= nil orelse Targ =:= []))) of

@@ -1192,7 +1192,9 @@ xa_vlin_sv_set_subtag(Rtn) ->
                 false -> case ((Rtn =:= "rt_b_i32_vec_set") orelse
                     (Rtn =:= "rt_fbip_i32_vec_set") orelse
                     (Rtn =:= "rt_b_u8_vec_resample_h") orelse
-                    (Rtn =:= "rt_fbip_u8_vec_resample_h")) of
+                    (Rtn =:= "rt_fbip_u8_vec_resample_h") orelse
+                    (Rtn =:= "rt_b_i32_vec_argon2_fill_block") orelse
+                    (Rtn =:= "rt_fbip_i32_vec_argon2_fill_block")) of
                     true -> 184;
                     false -> case ((Rtn =:= "rt_b_u8_vec_set") orelse
                         (Rtn =:= "rt_fbip_u8_vec_set") orelse

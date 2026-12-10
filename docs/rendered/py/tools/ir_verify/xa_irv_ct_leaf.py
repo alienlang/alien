@@ -997,6 +997,8 @@ def xcl_policy(arch: str, name: str):
             ["rt_aead_chacha20_avx2", 1, 1],
             ["rt_aead_chacha20_avx512", 1, 1],
             ["rt_aead_aes256_gcm_siv_hw", 1, 1],
+            ["rt_argon2_fill_block_avx512", 2, 0],
+            ["rt_argon2_fill_block_avx2", 2, 0],
             ["rt_sha512_blocks_hw", 2, 0],
             ["rt_sha512_blocks_avx512", 2, 0],
             ["rt_keccak1x_hw", 2, 0],
@@ -1060,6 +1062,8 @@ def xcl_known_leaves(arch: str):
                 "rt_aead_chacha20_avx2",
                 "rt_aead_chacha20_avx512",
                 "rt_aead_aes256_gcm_siv_hw",
+                "rt_argon2_fill_block_avx512",
+                "rt_argon2_fill_block_avx2",
                 "rt_sha512_blocks_hw",
                 "rt_sha512_blocks_avx512",
                 "rt_keccak1x_hw",
@@ -2114,6 +2118,8 @@ def xcl_evex_form(mm: int, pp: int, o: int, ll: int, w: int) -> tuple[int, int]:
     elif (al_num_eq(mm, 3) and al_num_eq(pp, 1)):
         if al_truthy(member(o, [68, 37, 67, 3, 15])):
             return cons(1, fv)
+        elif (al_num_eq(o, 0) and (ll > 0) and al_truthy(w1)):
+            return cons(2, fv)
         elif al_num_eq(o, 56):
             return cons(1, 16)
         elif al_num_eq(o, 58):

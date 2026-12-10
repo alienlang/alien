@@ -2703,19 +2703,29 @@ func xaBeX64Gcd(_ ir: Any?, _ fr: Any?, _ cmodIn: Any?, _ cmodOut: Any?, _ coldF
         let sp = (k < nTot ? xaBeX64GcdSplit(ir, nTot, roots, k, 0, nil) : nil)
         let bodyGcd = (sp == nil ? nil : xaBeX64GcdMarkTraps(nth(2, sp), nil, nil))
         let coldIdx = (sp == nil ? 1073741824 : xaBeX64GcdColdIdx(nth(2, sp), coldFirst, 0))
-        let dyn = (sp == nil ? nil : xaGcdRun([bodyGcd], nTot, k, xaCmodXcmdata(cmodOut), xaCmodXcmdata(cmodIn), [:], coldIdx))
+        let dyn = (sp == nil ? nil : xaGcdRunEx([bodyGcd], nTot, k, xaCmodXcmdata(cmodOut), xaCmodXcmdata(cmodIn), [:], coldIdx))
         if dyn == nil {
             return ir
         } else {
             let fl0 = nth(2, dyn)
             let plan0 = nth(1, dyn)
+            let ekill = nth(3, dyn)
             let fl = xaBeX64GcdSafeFloor(bodyGcd, coldIdx, plan0, fl0, nTot)
-            if fl >= nTot {
+            let init0 = dyn.0
+            let initm = (fl == fl0 ? init0 : ((xaGcdLowmask(fl) & (ekill ^ -1)) | init0) & (xaGcdLowmask(k) ^ -1))
+            let fullm = xaGcdLowmask(nTot) & (xaGcdLowmask(k) ^ -1)
+            if (fl >= nTot && initm == fullm) {
                 return ir
             } else {
-                let init0 = dyn.0
-                let initm = (fl == fl0 ? init0 : (xaGcdLowmask(fl) | init0) & (xaGcdLowmask(k) ^ -1))
-                let plan = (fl == fl0 ? plan0 : xaBeX64GcdFilterPlan(plan0, fl, xaGcdLowmask(fl) ^ -1, nil))
+                let plan = ({
+                    if fl >= nTot {
+                        return nil
+                    } else if fl == fl0 {
+                        return plan0
+                    } else {
+                        return xaBeX64GcdFilterPlan(plan0, fl, xaGcdLowmask(fl) ^ -1, nil)
+                    }
+                }())
                 let sub = (8 * (nTot - k)) + nth(1, sp)
                 let pre = xaBeX64GcdSetCount(nth(0, sp), k, fl, nil)
                 let acc = (sub > 0 ? ([12, 4, sub], pre) : pre)

@@ -327,6 +327,8 @@ def xa_word_ret_type(hn, argc):
         return "u8-vec"
     elif (al_equal(argc, 7) and al_equal(hn, "secret-slot-aead-open-into")):
         return "opt:u8-vec"
+    elif (al_equal(argc, 7) and al_equal(hn, "i32-vec-argon2-fill-block")):
+        return "i32-vec"
     elif (al_equal(argc, 3) and al_equal(hn, "secret-slot-hmac-into")):
         return 1
     elif (al_equal(argc, 4) and al_equal(hn, "secret-slot-hkdf-expand")):
@@ -409,6 +411,13 @@ def xa_word_arg_type(hn, argc, idx):
             return "u8-vec"
         elif (al_equal(idx, 3) or al_equal(idx, 4)):
             return "str"
+        else:
+            return 1
+    elif (al_equal(argc, 7) and al_equal(hn, "i32-vec-argon2-fill-block")):
+        if al_equal(idx, 0):
+            return "i32-vec"
+        elif (al_equal(idx, 2) or al_equal(idx, 4)):
+            return 0
         else:
             return 1
     elif (al_equal(argc, 3) and
@@ -597,7 +606,13 @@ def xa_word_rt_kind(rtn):
         "rt_fbip_u8_vec_resample_v16"
     )):
         return "u8-vec"
-    elif al_truthy(xa_str_in(rtn, "rt_b_u8_vec_resample_h", "rt_fbip_u8_vec_resample_h")):
+    elif al_truthy(xa_str_in(
+        rtn,
+        "rt_b_u8_vec_resample_h",
+        "rt_fbip_u8_vec_resample_h",
+        "rt_b_i32_vec_argon2_fill_block",
+        "rt_fbip_i32_vec_argon2_fill_block"
+    )):
         return "i32-vec"
     elif al_truthy(xa_word_strbuf_rt_p(rtn)):
         return "strbuf"
@@ -668,6 +683,8 @@ def xa_word_rt_nogc_p(rtn):
                     "rt_aead_chacha20_avx2",
                     "rt_aead_chacha20_avx512",
                     "rt_aead_aes256_gcm_siv_hw",
+                    "rt_argon2_fill_block_avx512",
+                    "rt_argon2_fill_block_avx2",
                     "rt_media_hw_probe",
                     "rt_crc32_ieee_hw",
                     "rt_adler32_hw",
@@ -856,7 +873,9 @@ def xa_word_rt_arity7_p(rtn):
         "rt_b_u8_vec_deinterleave",
         "rt_fbip_u8_vec_deinterleave",
         "rt_b_u8_vec_interleave",
-        "rt_fbip_u8_vec_interleave"
+        "rt_fbip_u8_vec_interleave",
+        "rt_b_i32_vec_argon2_fill_block",
+        "rt_fbip_i32_vec_argon2_fill_block"
     )
 
 # Runtime labels taking exactly eight arguments for the backend ABI descriptors: R4 8-arg builtins.
@@ -901,6 +920,8 @@ def xa_word_rt_arity4_p(rtn):
         "rt_fbip_i64_vec_ntt",
         "rt_sha512_blocks_hw",
         "rt_sha512_blocks_avx512",
+        "rt_argon2_fill_block_avx512",
+        "rt_argon2_fill_block_avx2",
         "rt_b_bytes_keccak_xof4x",
         "rt_ntt_avx2",
         "rt_b_i64_vec_pqmul",

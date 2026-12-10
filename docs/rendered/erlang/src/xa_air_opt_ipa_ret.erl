@@ -4818,8 +4818,8 @@ xa_air_opt_sb_peel_fwd(B, Blocks, Blkidx) ->
         false -> B
     end.
 
-%% Matches `B_load` ending in `(l.loadx i8) -> (l.zext i64) -> (l.shl 3) -> [l.fix.word] -> (l.eq _ (i 8*K)) -> br`.
-%% Returns `(b-load K eq-on-hot hot-ref bval-nm bz-nm bsh-nm)` or nil.
+%% Matches `B_load` ending in `(l.loadx i8) -> (l.zext i64) -> [(l.shl 3) -> [l.fix.word]] -> (l.eq _ K|8*K) -> br`.
+%% Returns `(b-load K t-ref f-ref bval-nm bz-nm bsh-nm)` or nil.
 % local
 % -spec xa_air_opt_sb_match_load(integer(), any(), any(), any(), list(), any()) -> any().
 xa_air_opt_sb_match_load(BLoad, SNm, IdxV, TrArgs, Blocks, Blkidx) ->
@@ -4842,7 +4842,8 @@ xa_air_opt_sb_match_load(BLoad, SNm, IdxV, TrArgs, Blocks, Blkidx) ->
         end
     end,
     case ((IdxRef =:= nil orelse IdxRef =:= []) orelse
-        (not ((Ni =:= 4) orelse (Ni =:= 5))) orelse
+        (Ni < 3) orelse
+        (Ni > 5) orelse
         (Tm =:= nil orelse Tm =:= []) orelse
         (not (xa_air_opt_licm_opstr(xa_air_term_op(Tm)) =:= "br")) orelse
         al_truthy(xa_air_opt_licm_tag_p(xa_air_blk_attrs(Lblk), "handler")) orelse
@@ -4851,14 +4852,11 @@ xa_air_opt_sb_match_load(BLoad, SNm, IdxV, TrArgs, Blocks, Blkidx) ->
         false ->
             I0 = al_at(Linsts, 0),
             I1 = al_at(Linsts, 1),
-            I2 = al_at(Linsts, 2),
             ICmp = al_at(Linsts, al_wrap((Ni - 1))),
             D0 = xa_air_inst_dsts(I0),
             A0 = xa_air_inst_args(I0),
             D1 = xa_air_inst_dsts(I1),
             A1 = xa_air_inst_args(I1),
-            D2 = xa_air_inst_dsts(I2),
-            A2 = xa_air_inst_args(I2),
             B8 = case ((xa_air_opt_licm_opstr(xa_air_inst_op(I0)) =:= "l.loadx") andalso
                 (is_list(D0) andalso D0 =/= []) andalso
                 al_null(al_cdr(D0)) andalso
@@ -4884,18 +4882,24 @@ xa_air_opt_sb_match_load(BLoad, SNm, IdxV, TrArgs, Blocks, Blkidx) ->
                 true -> xa_air_v_dst_name(al_car(D1));
                 false -> nil
             end,
-            Bsh = case ((not (Bz =:= nil orelse Bz =:= [])) andalso
-                (xa_air_opt_licm_opstr(xa_air_inst_op(I2)) =:= "l.shl") andalso
-                (is_list(D2) andalso D2 =/= []) andalso
-                al_null(al_cdr(D2)) andalso
-                (xa_list_len(A2) =:= 2) andalso
-                al_truthy(xa_air_opt_licm_var_p(al_nth(0, A2))) andalso
-                (al_nth(1, al_nth(0, A2)) =:= Bz) andalso
-                (xa_air_opt_loop_imm(al_nth(1, A2)) =:= 3)) of
-                true -> xa_air_v_dst_name(al_car(D2));
+            Bsh = case ((not (Bz =:= nil orelse Bz =:= [])) andalso (Ni >= 4)) of
+                true ->
+                    I2 = al_at(Linsts, 2),
+                    D2 = xa_air_inst_dsts(I2),
+                    A2 = xa_air_inst_args(I2),
+                    case ((xa_air_opt_licm_opstr(xa_air_inst_op(I2)) =:= "l.shl") andalso
+                        (is_list(D2) andalso D2 =/= []) andalso
+                        al_null(al_cdr(D2)) andalso
+                        (xa_list_len(A2) =:= 2) andalso
+                        al_truthy(xa_air_opt_licm_var_p(al_nth(0, A2))) andalso
+                        (al_nth(1, al_nth(0, A2)) =:= Bz) andalso
+                        (xa_air_opt_loop_imm(al_nth(1, A2)) =:= 3)) of
+                        true -> xa_air_v_dst_name(al_car(D2));
+                        false -> bad
+                    end;
                 false -> nil
             end,
-            Bval = case ((not (Bsh =:= nil orelse Bsh =:= [])) andalso (Ni =:= 5)) of
+            Bval = case ((not (Bsh =:= nil orelse Bsh =:= [])) andalso (not (Bsh =:= bad)) andalso (Ni =:= 5)) of
                 true ->
                     I3 = al_at(Linsts, 3),
                     D3 = xa_air_inst_dsts(I3),
@@ -4914,26 +4918,41 @@ xa_air_opt_sb_match_load(BLoad, SNm, IdxV, TrArgs, Blocks, Blkidx) ->
             Dc = xa_air_inst_dsts(ICmp),
             Ac = xa_air_inst_args(ICmp),
             Tas = xa_air_term_args(Tm),
-            K8 = case ((not (Bsh =:= nil orelse Bsh =:= [])) andalso
+            Cvar = case ((not (Bz =:= nil orelse Bz =:= [])) andalso
+                (not (Bsh =:= bad)) andalso
                 (not (Bval =:= bad)) andalso
                 (xa_air_opt_licm_opstr(xa_air_inst_op(ICmp)) =:= "l.eq") andalso
                 (is_list(Dc) andalso Dc =/= []) andalso
                 al_null(al_cdr(Dc)) andalso
                 (xa_list_len(Ac) =:= 2) andalso
                 al_truthy(xa_air_opt_licm_var_p(al_nth(0, Ac))) andalso
-                (al_nth(1, al_nth(0, Ac)) =:= Bsh) andalso
                 al_truthy(xa_air_opt_licm_var_p(al_nth(0, Tas))) andalso
                 (al_nth(1, al_nth(0, Tas)) =:= xa_air_v_dst_name(al_car(Dc)))) of
-                true -> xa_air_opt_loop_imm(al_nth(1, Ac));
+                true -> al_nth(1, al_nth(0, Ac));
                 false -> nil
             end,
-            case (is_number(K8) andalso
-                (K8 >= 0) andalso
-                (K8 =< 2040) andalso
-                (al_mod(K8, 8) =:= 0) andalso
+            Kv = begin
+                Imm = case (Cvar =:= nil orelse Cvar =:= []) of
+                    true -> nil;
+                    false -> xa_air_opt_loop_imm(al_nth(1, Ac))
+                end,
+                case ((not (Bsh =:= nil orelse Bsh =:= [])) andalso
+                    (Cvar =:= Bsh) andalso
+                    is_number(Imm) andalso
+                    (Imm >= 0) andalso
+                    (Imm =< 2040) andalso
+                    (al_mod(Imm, 8) =:= 0)) of
+                    true -> (Imm bsr 3);
+                    false -> case ((Cvar =:= Bz) andalso is_number(Imm) andalso (Imm >= 0) andalso (Imm =< 255)) of
+                        true -> Imm;
+                        false -> nil
+                    end
+                end
+            end,
+            case (is_number(Kv) andalso
                 al_truthy(xa_air_opt_loop_ref_p(al_nth(1, Tas))) andalso
                 al_truthy(xa_air_opt_loop_ref_p(al_nth(2, Tas)))) of
-                true -> [BLoad, (K8 bsr 3), al_nth(1, Tas), al_nth(2, Tas), Bval, Bz, Bsh];
+                true -> [BLoad, Kv, al_nth(1, Tas), al_nth(2, Tas), Bval, Bz, Bsh];
                 false -> nil
             end
     end.

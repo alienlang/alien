@@ -1680,7 +1680,8 @@ inline bool al_string_eq_at(const std::string& s, int64_t pos, const std::string
       (al_equal(bn, "u8-vec-deinterleave") ||
         al_equal(bn, "u8-vec-interleave") ||
         al_equal(bn, "secret-slot-aead-seal-into") ||
-        al_equal(bn, "secret-slot-aead-open-into"))) ||
+        al_equal(bn, "secret-slot-aead-open-into") ||
+        al_equal(bn, "i32-vec-argon2-fill-block"))) ||
     ((argc == int64_t{6}) && (al_equal(bn, "u8-vec-lut256") || al_equal(bn, "u8-vec-swizzle4"))) ||
     ((argc == int64_t{5}) && al_equal(bn, "u8-vec-copy"))) {
     return int64_t{0};
@@ -1709,7 +1710,9 @@ inline bool al_string_eq_at(const std::string& s, int64_t pos, const std::string
 /// Packed vector kind an xa-air-l-ro-upd-idx builtin updates: i32-vec for the diversity selection, i64-vec for
 /// `i64-vec-ntt`, `i64-vec-pqmul` and `i64-vec-ecc`, u8-vec for `u8-vec-blit-2d` and `u8-vec-copy`, else f64-vec.
 [[nodiscard]] AlVal xa_air_l_ro_upd_base(auto bn) {
-  if (al_equal(bn, "f32-vec-rng-select") || al_equal(bn, "u8-vec-resample-h")) {
+  if (al_equal(bn, "f32-vec-rng-select") ||
+    al_equal(bn, "u8-vec-resample-h") ||
+    al_equal(bn, "i32-vec-argon2-fill-block")) {
     return "i32-vec";
   } else if (al_equal(bn, "u8-vec-blit-2d") ||
     al_equal(bn, "u8-vec-copy") ||

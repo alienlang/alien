@@ -5671,18 +5671,9 @@ using XaAirOptStrMap = std::unordered_map<std::string, std::string>;
     const auto k = xa_air_opt_kb_shcount(xa_air_v_op_arg1(al_nth(int64_t{1}, args)));
     if (k >= int64_t{1}) {
       const auto old = xa_air_opt_l_dp_op_srng(al_head(args), srng);
-      const auto p2 = xa_air_opt_kb_pow2(k);
-      const auto nlo = al_if(((!al_is_null(old)) && (!al_is_null(al_head(old))) && (al_head(old) >= int64_t{0})), [&]() { return al_div(al_head(old), p2); }, [&]() { return int64_t{0}; });
-      const auto nhi = [&]() -> AlVal {
-        if ((!al_is_null(old)) &&
-          (!al_is_null(al_head(old))) &&
-          (al_head(old) >= int64_t{0}) &&
-          (!al_is_null(al_tail(old)))) {
-          return al_div(al_tail(old), p2);
-        } else {
-          return (xa_air_opt_kb_pow2(al_fx_sub(int64_t{64}, k)) - int64_t{1});
-        }
-      }();
+      const auto nn = ((!al_is_null(old)) && (!al_is_null(al_head(old))) && (al_head(old) >= int64_t{0}));
+      const auto nlo = al_if(al_truthy(nn), [&]() { return xa_air_opt_kb_shr(al_head(old), k); }, [&]() { return int64_t{0}; });
+      const auto nhi = al_if((al_truthy(nn) && (!al_is_null(al_tail(old)))), [&]() { return xa_air_opt_kb_shr(al_tail(old), k); }, [&]() { return (xa_air_opt_kb_pow2(al_fx_sub(int64_t{64}, k)) - int64_t{1}); });
       return al_put(srng, d0, al_cons(nlo, nhi));
     } else {
       return srng;
@@ -6008,7 +5999,7 @@ using XaAirOptStrMap = std::unordered_map<std::string, std::string>;
 
 /// Walks instructions i..n-1 of one block updating local state `st = #(lsubst ubnd zext32 add1 ptr-m add-m cmp-m srng)`
 /// and global CSE map `gsubst`. Returns `(new-insts st1 gsubst1 chg)`.
-[[nodiscard]] AlVal xa_air_opt_l_dp_insts(std::vector<AlVal> insts, int64_t i, int64_t n, auto st, auto gsubst, auto valtbl, auto no_tc_p, auto acc, auto chg) {
+[[nodiscard]] AlVal xa_air_opt_l_dp_insts(std::vector<AlVal> insts, int64_t i, int64_t n, auto st, auto gsubst, auto valtbl, auto no_tc_p, auto blocks, auto acc, auto chg) {
   if (i >= n) {
     return al_list(
       al_if(al_truthy(chg), [&]() { return xa_air_list_to_vec(al_reverse(acc)); }, [&]() { return insts; }),
@@ -6050,6 +6041,9 @@ using XaAirOptStrMap = std::unordered_map<std::string, std::string>;
     const auto ptr_m0 = al_if(((!al_truthy(has_ptr)) || al_truthy(keep_ptr)), [&]() { return ptr_m; }, [&]() { return AlMap{}; });
     const auto add_m0 = al_if(((!al_truthy(has_add)) || al_truthy(keep_add)), [&]() { return add_m; }, [&]() { return AlMap{}; });
     const auto srng1 = al_if((al_truthy(one) && al_equal(dty, "i64")), [&]() { return xa_air_opt_l_dp_srng_inst(d0, op, args, valtbl, srng); }, [&]() { return srng; });
+    const auto dp_ex = al_if((al_truthy(one) && al_equal(dty, "i64")), [&]() { return xa_air_opt_dp_track_i64(d0, op, args, valtbl, ptr_m0, srng1); }, [&]() { return nullptr; });
+    const auto ptr_m1 = al_if(al_is_null(dp_ex), [&]() { return ptr_m0; }, [&]() { return al_head(dp_ex); });
+    const auto srng2 = al_if(al_is_null(dp_ex), [&]() { return srng1; }, [&]() { return al_tail(dp_ex); });
     const auto keep_acc = [&]() -> AlVal {
       if (al_truthy(chg)) {
         return al_cons(ins, acc);
@@ -6067,16 +6061,17 @@ using XaAirOptStrMap = std::unordered_map<std::string, std::string>;
       al_is_pair(args) &&
       al_eq(xa_air_v_op_tag(al_head(args)), al_sym("var"))) {
       const auto pk = al_cat("pfi:", xa_air_v_op_arg1(al_head(args)));
-      const auto hit = al_get(ptr_m0, pk);
+      const auto hit = al_get(ptr_m1, pk);
       if (!al_is_null(hit)) {
         return xa_air_opt_l_dp_insts(
           insts,
           al_fx_add(i, int64_t{1}),
           n,
-          std::vector<AlVal>{lsubst, ubnd, zext32, add1, ptr_m0, add_m0, cmp_m, srng},
+          std::vector<AlVal>{lsubst, ubnd, zext32, add1, ptr_m1, add_m0, cmp_m, srng},
           al_put(gsubst, d0, al_list(al_sym("var"), hit)),
           valtbl,
           no_tc_p,
+          blocks,
           al_if(al_truthy(chg), [&]() { return acc; }, [&]() { return xa_air_opt_gvn_prefix(insts, int64_t{0}, i, nullptr); }),
           true
         );
@@ -6090,7 +6085,7 @@ using XaAirOptStrMap = std::unordered_map<std::string, std::string>;
             ubnd,
             zext32,
             add1,
-            al_put(ptr_m0, pk, d0),
+            al_put(ptr_m1, pk, d0),
             add_m0,
             cmp_m,
             srng,
@@ -6098,6 +6093,7 @@ using XaAirOptStrMap = std::unordered_map<std::string, std::string>;
           gsubst,
           valtbl,
           no_tc_p,
+          blocks,
           keep_acc,
           sub_chg
         );
@@ -6108,16 +6104,17 @@ using XaAirOptStrMap = std::unordered_map<std::string, std::string>;
       al_is_null(facts) &&
       al_is_null(attrs)) {
       const auto pk = xa_air_opt_l_dp_ptr_key(args);
-      const auto hit = al_if(al_is_null(pk), [&]() { return nullptr; }, [&]() { return al_get(ptr_m0, pk); });
+      const auto hit = al_if(al_is_null(pk), [&]() { return nullptr; }, [&]() { return al_get(ptr_m1, pk); });
       if (!al_is_null(hit)) {
         return xa_air_opt_l_dp_insts(
           insts,
           al_fx_add(i, int64_t{1}),
           n,
-          std::vector<AlVal>{lsubst, ubnd, zext32, add1, ptr_m0, add_m0, cmp_m, srng},
+          std::vector<AlVal>{lsubst, ubnd, zext32, add1, ptr_m1, add_m0, cmp_m, srng},
           al_put(gsubst, d0, al_list(al_sym("var"), hit)),
           valtbl,
           no_tc_p,
+          blocks,
           al_if(al_truthy(chg), [&]() { return acc; }, [&]() { return xa_air_opt_gvn_prefix(insts, int64_t{0}, i, nullptr); }),
           true
         );
@@ -6131,7 +6128,7 @@ using XaAirOptStrMap = std::unordered_map<std::string, std::string>;
             ubnd,
             zext32,
             add1,
-            al_if(al_is_null(pk), [&]() { return ptr_m0; }, [&]() { return al_put(ptr_m0, pk, d0); }),
+            al_if(al_is_null(pk), [&]() { return ptr_m1; }, [&]() { return al_put(ptr_m1, pk, d0); }),
             add_m0,
             cmp_m,
             srng,
@@ -6139,6 +6136,7 @@ using XaAirOptStrMap = std::unordered_map<std::string, std::string>;
           gsubst,
           valtbl,
           no_tc_p,
+          blocks,
           keep_acc,
           sub_chg
         );
@@ -6155,10 +6153,11 @@ using XaAirOptStrMap = std::unordered_map<std::string, std::string>;
           insts,
           al_fx_add(i, int64_t{1}),
           n,
-          std::vector<AlVal>{lsubst, ubnd, zext32, add1, ptr_m0, add_m0, cmp_m, srng1},
+          std::vector<AlVal>{lsubst, ubnd, zext32, add1, ptr_m1, add_m0, cmp_m, srng2},
           al_put(gsubst, d0, al_list(al_sym("var"), hit)),
           valtbl,
           no_tc_p,
+          blocks,
           al_if(al_truthy(chg), [&]() { return acc; }, [&]() { return xa_air_opt_gvn_prefix(insts, int64_t{0}, i, nullptr); }),
           true
         );
@@ -6173,14 +6172,15 @@ using XaAirOptStrMap = std::unordered_map<std::string, std::string>;
             al_head(am),
             zext32,
             al_tail(am),
-            ptr_m0,
+            ptr_m1,
             al_if(al_is_null(ak), [&]() { return add_m0; }, [&]() { return al_put(add_m0, ak, d0); }),
             cmp_m,
-            srng1,
+            srng2,
           },
           gsubst,
           valtbl,
           no_tc_p,
+          blocks,
           keep_acc,
           sub_chg
         );
@@ -6197,14 +6197,15 @@ using XaAirOptStrMap = std::unordered_map<std::string, std::string>;
           ubnd,
           al_put(zext32, d0, true),
           add1,
-          ptr_m0,
+          ptr_m1,
           add_m0,
           cmp_m,
-          srng1,
+          srng2,
         },
         gsubst,
         valtbl,
         no_tc_p,
+        blocks,
         keep_acc,
         sub_chg
       );
@@ -6266,6 +6267,7 @@ using XaAirOptStrMap = std::unordered_map<std::string, std::string>;
           return nullptr;
         }
       }();
+      const auto shl3_rw = al_if((al_truthy(ub_hit) || (!al_is_null(sev))), [&]() { return nullptr; }, [&]() { return xa_air_opt_dp_cmp_shl3(op, a0, a1, attrs, ptr_m1, blocks); });
       if (al_truthy(ub_hit)) {
         const auto truth = al_equal(op, "l.ule");
         const auto nins = xa_air_opt_l_b1_fold_inst(dsts, xa_air_inst_src(ins), attrs, truth);
@@ -6278,7 +6280,7 @@ using XaAirOptStrMap = std::unordered_map<std::string, std::string>;
             ubnd,
             zext32,
             add1,
-            ptr_m0,
+            ptr_m1,
             add_m0,
             al_put(cmp_m, d0, al_cons(al_sym("const"), truth)),
             srng,
@@ -6286,6 +6288,7 @@ using XaAirOptStrMap = std::unordered_map<std::string, std::string>;
           gsubst,
           valtbl,
           no_tc_p,
+          blocks,
           al_cons(nins, al_if(al_truthy(chg), [&]() { return acc; }, [&]() { return xa_air_opt_gvn_prefix(insts, int64_t{0}, i, nullptr); })),
           true
         );
@@ -6301,7 +6304,7 @@ using XaAirOptStrMap = std::unordered_map<std::string, std::string>;
             ubnd,
             zext32,
             add1,
-            ptr_m0,
+            ptr_m1,
             add_m0,
             al_put(cmp_m, d0, al_cons(al_sym("const"), truth)),
             srng,
@@ -6309,6 +6312,37 @@ using XaAirOptStrMap = std::unordered_map<std::string, std::string>;
           gsubst,
           valtbl,
           no_tc_p,
+          blocks,
+          al_cons(nins, al_if(al_truthy(chg), [&]() { return acc; }, [&]() { return xa_air_opt_gvn_prefix(insts, int64_t{0}, i, nullptr); })),
+          true
+        );
+      } else if (!al_is_null(shl3_rw)) {
+        const auto nins = xa_air_mk_inst(
+          dsts,
+          al_nth(int64_t{0}, shl3_rw),
+          al_list(al_nth(int64_t{1}, shl3_rw), al_nth(int64_t{2}, shl3_rw)),
+          facts,
+          xa_air_inst_src(ins),
+          nullptr
+        );
+        return xa_air_opt_l_dp_insts(
+          insts,
+          al_fx_add(i, int64_t{1}),
+          n,
+          std::vector<AlVal>{
+            lsubst,
+            ubnd,
+            zext32,
+            add1,
+            ptr_m1,
+            add_m0,
+            al_put(cmp_m, d0, shl3_rw),
+            srng,
+          },
+          gsubst,
+          valtbl,
+          no_tc_p,
+          blocks,
           al_cons(nins, al_if(al_truthy(chg), [&]() { return acc; }, [&]() { return xa_air_opt_gvn_prefix(insts, int64_t{0}, i, nullptr); })),
           true
         );
@@ -6336,7 +6370,7 @@ using XaAirOptStrMap = std::unordered_map<std::string, std::string>;
             ubnd,
             zext32,
             add1,
-            ptr_m0,
+            ptr_m1,
             add_m0,
             al_put(cmp_m, d0, al_list(nop, a0, al_list(al_sym("var"), yv))),
             srng,
@@ -6344,6 +6378,7 @@ using XaAirOptStrMap = std::unordered_map<std::string, std::string>;
           gsubst,
           valtbl,
           no_tc_p,
+          blocks,
           al_cons(nins, al_if(al_truthy(chg), [&]() { return acc; }, [&]() { return xa_air_opt_gvn_prefix(insts, int64_t{0}, i, nullptr); })),
           true
         );
@@ -6357,7 +6392,7 @@ using XaAirOptStrMap = std::unordered_map<std::string, std::string>;
             ubnd,
             zext32,
             add1,
-            ptr_m0,
+            ptr_m1,
             add_m0,
             al_put(cmp_m, d0, al_list(op, a0, a1)),
             srng,
@@ -6365,11 +6400,12 @@ using XaAirOptStrMap = std::unordered_map<std::string, std::string>;
           gsubst,
           valtbl,
           no_tc_p,
+          blocks,
           keep_acc,
           sub_chg
         );
       } else {
-        const auto st1 = al_if((al_eq(ptr_m0, ptr_m) && al_eq(add_m0, add_m) && al_eq(srng1, srng)), [&]() { return st; }, [&]() { return std::vector<AlVal>{lsubst, ubnd, zext32, add1, ptr_m0, add_m0, cmp_m, srng1}; });
+        const auto st1 = al_if((al_eq(ptr_m1, ptr_m) && al_eq(add_m0, add_m) && al_eq(srng2, srng)), [&]() { return st; }, [&]() { return std::vector<AlVal>{lsubst, ubnd, zext32, add1, ptr_m1, add_m0, cmp_m, srng2}; });
         return xa_air_opt_l_dp_insts(
           insts,
           al_fx_add(i, int64_t{1}),
@@ -6378,12 +6414,13 @@ using XaAirOptStrMap = std::unordered_map<std::string, std::string>;
           gsubst,
           valtbl,
           no_tc_p,
+          blocks,
           keep_acc,
           sub_chg
         );
       }
     } else {
-      const auto st1 = al_if((al_eq(ptr_m0, ptr_m) && al_eq(add_m0, add_m) && al_eq(srng1, srng)), [&]() { return st; }, [&]() { return std::vector<AlVal>{lsubst, ubnd, zext32, add1, ptr_m0, add_m0, cmp_m, srng1}; });
+      const auto st1 = al_if((al_eq(ptr_m1, ptr_m) && al_eq(add_m0, add_m) && al_eq(srng2, srng)), [&]() { return st; }, [&]() { return std::vector<AlVal>{lsubst, ubnd, zext32, add1, ptr_m1, add_m0, cmp_m, srng2}; });
       return xa_air_opt_l_dp_insts(
         insts,
         al_fx_add(i, int64_t{1}),
@@ -6392,6 +6429,7 @@ using XaAirOptStrMap = std::unordered_map<std::string, std::string>;
         gsubst,
         valtbl,
         no_tc_p,
+        blocks,
         keep_acc,
         sub_chg
       );
@@ -6483,8 +6521,22 @@ using XaAirOptStrMap = std::unordered_map<std::string, std::string>;
         const auto nt = xa_air_mk_term("jump", al_list(picked), xa_air_term_src(term), xa_air_term_attrs(term));
         return al_list(nt, xa_air_opt_l_dp_push_edge(from_b, picked, cfg, st, in_m), true);
       } else if (al_equal(tn, fn)) {
-        const auto sref = al_if(al_equal(xa_air_v_op_arg2(tref), xa_air_v_op_arg2(fref)), [&]() { return tref; }, [&]() { return al_list(al_sym("blk-ref"), tn, nullptr); });
-        return al_list(term, xa_air_opt_l_dp_push_edge(from_b, sref, cfg, st, in_m), tchg0);
+        if (al_equal(xa_air_v_op_arg2(tref), xa_air_v_op_arg2(fref))) {
+          const auto nt = xa_air_mk_term("jump", al_list(tref), xa_air_term_src(term), xa_air_term_attrs(term));
+          return al_list(nt, xa_air_opt_l_dp_push_edge(from_b, tref, cfg, st, in_m), true);
+        } else {
+          return al_list(
+            term,
+            xa_air_opt_l_dp_push_edge(
+              from_b,
+              al_list(al_sym("blk-ref"), tn, nullptr),
+              cfg,
+              st,
+              in_m
+            ),
+            tchg0
+          );
+        }
       } else if (al_is_pair(cinfo) &&
         (al_equal(al_head(cinfo), "l.eq") || al_equal(al_head(cinfo), "l.ne"))) {
         const auto eq_on_true = al_equal(al_head(cinfo), "l.eq");
@@ -6496,8 +6548,23 @@ using XaAirOptStrMap = std::unordered_map<std::string, std::string>;
         );
         const auto sr_t = xa_air_opt_l_dp_srng_edge(cinfo, true, valtbl, srng);
         const auto sr_f = xa_air_opt_l_dp_srng_edge(cinfo, nullptr, valtbl, srng);
-        const auto st_t0 = al_vec_set(st, int64_t{7}, sr_t);
-        const auto st_f0 = al_vec_set(st, int64_t{7}, sr_f);
+        const auto pm104 = xa_air_opt_dp_sub104_edge(cinfo, al_at_c<4>(st));
+        const auto st_t0 = [&]() -> AlVal {
+          const auto s0 = al_vec_set(st, int64_t{7}, sr_t);
+          if (al_truthy(eq_on_true) && (!(al_eq(pm104, al_at_c<4>(st))))) {
+            return al_vec_set(s0, int64_t{4}, pm104);
+          } else {
+            return s0;
+          }
+        }();
+        const auto st_f0 = [&]() -> AlVal {
+          const auto s0 = al_vec_set(st, int64_t{7}, sr_f);
+          if ((!al_truthy(eq_on_true)) && (!(al_eq(pm104, al_at_c<4>(st))))) {
+            return al_vec_set(s0, int64_t{4}, pm104);
+          } else {
+            return s0;
+          }
+        }();
         const auto st_t = al_if((al_truthy(eq_on_true) && (!al_is_null(ep))), [&]() { return al_vec_set(st_t0, int64_t{0}, al_put(lsubst, al_head(ep), al_tail(ep))); }, [&]() { return st_t0; });
         const auto st_f = al_if(((!al_truthy(eq_on_true)) && (!al_is_null(ep))), [&]() { return al_vec_set(st_f0, int64_t{0}, al_put(lsubst, al_head(ep), al_tail(ep))); }, [&]() { return st_f0; });
         const auto ntref = al_if((al_truthy(eq_on_true) && (!al_is_null(ep))), [&]() { return xa_air_opt_l_dp_subst_bref(tref, al_head(ep), al_tail(ep)); }, [&]() { return tref; });
@@ -6616,6 +6683,7 @@ using XaAirOptStrMap = std::unordered_map<std::string, std::string>;
       gsubst,
       valtbl,
       no_tc_p,
+      blocks,
       nullptr,
       nullptr
     );

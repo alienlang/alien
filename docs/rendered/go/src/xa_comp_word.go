@@ -376,6 +376,8 @@ func xaWordRetType(hn any, argc any) any {
 		return "u8-vec"
 	} else if (alEqual(argc, 7) && alEqual(hn, "secret-slot-aead-open-into")) {
 		return "opt:u8-vec"
+	} else if (alEqual(argc, 7) && alEqual(hn, "i32-vec-argon2-fill-block")) {
+		return "i32-vec"
 	} else if (alEqual(argc, 3) && alEqual(hn, "secret-slot-hmac-into")) {
 		return 1
 	} else if (alEqual(argc, 4) && alEqual(hn, "secret-slot-hkdf-expand")) {
@@ -463,6 +465,14 @@ func xaWordArgType(hn any, argc any, idx any) any {
 			return "u8-vec"
 		} else if (alEqual(idx, 3) || alEqual(idx, 4)) {
 			return "str"
+		} else {
+			return 1
+		}
+	} else if (alEqual(argc, 7) && alEqual(hn, "i32-vec-argon2-fill-block")) {
+		if alEqual(idx, 0) {
+			return "i32-vec"
+		} else if (alEqual(idx, 2) || alEqual(idx, 4)) {
+			return 0
 		} else {
 			return 1
 		}
@@ -669,7 +679,13 @@ func xaWordRtKind(rtn any) any {
 		"rt_fbip_u8_vec_resample_v16",
 	)) {
 		return "u8-vec"
-	} else if alTruthy(xaStrIn(rtn, "rt_b_u8_vec_resample_h", "rt_fbip_u8_vec_resample_h")) {
+	} else if alTruthy(xaStrIn(
+		rtn,
+		"rt_b_u8_vec_resample_h",
+		"rt_fbip_u8_vec_resample_h",
+		"rt_b_i32_vec_argon2_fill_block",
+		"rt_fbip_i32_vec_argon2_fill_block",
+	)) {
 		return "i32-vec"
 	} else if alTruthy(xaWordStrbufRtP(rtn)) {
 		return "strbuf"
@@ -754,6 +770,8 @@ func xaWordRtNogcP(rtn any) any {
 								"rt_aead_chacha20_avx2",
 								"rt_aead_chacha20_avx512",
 								"rt_aead_aes256_gcm_siv_hw",
+								"rt_argon2_fill_block_avx512",
+								"rt_argon2_fill_block_avx2",
 								"rt_media_hw_probe",
 								"rt_crc32_ieee_hw",
 								"rt_adler32_hw",
@@ -965,6 +983,8 @@ func xaWordRtArity7P(rtn any) any {
 		"rt_fbip_u8_vec_deinterleave",
 		"rt_b_u8_vec_interleave",
 		"rt_fbip_u8_vec_interleave",
+		"rt_b_i32_vec_argon2_fill_block",
+		"rt_fbip_i32_vec_argon2_fill_block",
 	)
 }
 
@@ -1011,6 +1031,8 @@ func xaWordRtArity4P(rtn any) any {
 		"rt_fbip_i64_vec_ntt",
 		"rt_sha512_blocks_hw",
 		"rt_sha512_blocks_avx512",
+		"rt_argon2_fill_block_avx512",
+		"rt_argon2_fill_block_avx2",
 		"rt_b_bytes_keccak_xof4x",
 		"rt_ntt_avx2",
 		"rt_b_i64_vec_pqmul",

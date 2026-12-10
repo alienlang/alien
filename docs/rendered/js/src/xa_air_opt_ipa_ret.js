@@ -4247,8 +4247,8 @@ function xaAirOptSbPeelFwd(b, blocks, blkidx) {
 }
 
 /**
- * Matches `B_load` ending in `(l.loadx i8) -> (l.zext i64) -> (l.shl 3) -> [l.fix.word] -> (l.eq _ (i 8*K)) -> br`.
- * Returns `(b-load K eq-on-hot hot-ref bval-nm bz-nm bsh-nm)` or nil.
+ * Matches `B_load` ending in `(l.loadx i8) -> (l.zext i64) -> [(l.shl 3) -> [l.fix.word]] -> (l.eq _ K|8*K) -> br`.
+ * Returns `(b-load K t-ref f-ref bval-nm bz-nm bsh-nm)` or nil.
  */
 // local
 /** @param {bigint} bLoad @param {readonly unknown[]} blocks */
@@ -4266,7 +4266,8 @@ function xaAirOptSbMatchLoad(bLoad, sNm, idxV, trArgs, blocks, blkidx) {
     al_truthy(xaAirOptLicmVarP(head(trArgs))) &&
     al_equal(nth(1n, head(trArgs)), idxV)) ? xaAirVParamName(head(lps)) : null));
   if (((idxRef === null) ||
-    (!((ni === 4n) || (ni === 5n))) ||
+    (ni < 3n) ||
+    (ni > 5n) ||
     (tm === null) ||
     (!(al_equal(xaAirOptLicmOpstr(xaAirTermOp(tm)), "br"))) ||
     al_truthy(xaAirOptLicmTagP(xaAirBlkAttrs(lblk), "handler")) ||
@@ -4275,14 +4276,11 @@ function xaAirOptSbMatchLoad(bLoad, sNm, idxV, trArgs, blocks, blkidx) {
   } else {
     const i0 = al_vec_ref(linsts, 0n);
     const i1 = al_vec_ref(linsts, 1n);
-    const i2 = al_vec_ref(linsts, 2n);
     const iCmp = al_vec_ref(linsts, al_wrap((ni - 1n)));
     const d0 = xaAirInstDsts(i0);
     const a0 = xaAirInstArgs(i0);
     const d1 = xaAirInstDsts(i1);
     const a1 = xaAirInstArgs(i1);
-    const d2 = xaAirInstDsts(i2);
-    const a2 = xaAirInstArgs(i2);
     const b8 = (
       (al_equal(xaAirOptLicmOpstr(xaAirInstOp(i0)), "l.loadx") &&
         pairp(d0) &&
@@ -4311,19 +4309,27 @@ function xaAirOptSbMatchLoad(bLoad, sNm, idxV, trArgs, blocks, blkidx) {
         : null
     );
     const bsh = (
-      ((!(bz === null)) &&
-        al_equal(xaAirOptLicmOpstr(xaAirInstOp(i2)), "l.shl") &&
-        pairp(d2) &&
-        (tail(d2) === null) &&
-        (xaListLen(a2) === 2n) &&
-        al_truthy(xaAirOptLicmVarP(nth(0n, a2))) &&
-        al_equal(nth(1n, nth(0n, a2)), bz) &&
-        al_equal(xaAirOptLoopImm(nth(1n, a2)), 3n))
-        ? xaAirVDstName(head(d2))
+      ((!(bz === null)) && (ni >= 4n))
+        ? (() => {
+          const i2 = al_vec_ref(linsts, 2n);
+          const d2 = xaAirInstDsts(i2);
+          const a2 = xaAirInstArgs(i2);
+          if ((al_equal(xaAirOptLicmOpstr(xaAirInstOp(i2)), "l.shl") &&
+            pairp(d2) &&
+            (tail(d2) === null) &&
+            (xaListLen(a2) === 2n) &&
+            al_truthy(xaAirOptLicmVarP(nth(0n, a2))) &&
+            al_equal(nth(1n, nth(0n, a2)), bz) &&
+            al_equal(xaAirOptLoopImm(nth(1n, a2)), 3n))) {
+            return xaAirVDstName(head(d2));
+          } else {
+            return sym("bad");
+          }
+        })()
         : null
     );
     const bval = (
-      ((!(bsh === null)) && (ni === 5n))
+      ((!(bsh === null)) && (!(al_eq(bsh, sym("bad")))) && (ni === 5n))
         ? (() => {
           const i3 = al_vec_ref(linsts, 3n);
           const d3 = xaAirInstDsts(i3);
@@ -4344,27 +4350,39 @@ function xaAirOptSbMatchLoad(bLoad, sNm, idxV, trArgs, blocks, blkidx) {
     const dc = xaAirInstDsts(iCmp);
     const ac = xaAirInstArgs(iCmp);
     const tas = xaAirTermArgs(tm);
-    const k8 = (
-      ((!(bsh === null)) &&
+    const cvar = (
+      ((!(bz === null)) &&
+        (!(al_eq(bsh, sym("bad")))) &&
         (!(al_eq(bval, sym("bad")))) &&
         al_equal(xaAirOptLicmOpstr(xaAirInstOp(iCmp)), "l.eq") &&
         pairp(dc) &&
         (tail(dc) === null) &&
         (xaListLen(ac) === 2n) &&
         al_truthy(xaAirOptLicmVarP(nth(0n, ac))) &&
-        al_equal(nth(1n, nth(0n, ac)), bsh) &&
         al_truthy(xaAirOptLicmVarP(nth(0n, tas))) &&
         al_equal(nth(1n, nth(0n, tas)), xaAirVDstName(head(dc))))
-        ? xaAirOptLoopImm(nth(1n, ac))
+        ? nth(1n, nth(0n, ac))
         : null
     );
-    if ((numberp(k8) &&
-      (k8 >= 0n) &&
-      (k8 <= 2040n) &&
-      (al_mod(k8, 8n) === 0n) &&
+    const kv = (() => {
+      const imm = ((cvar === null) ? null : xaAirOptLoopImm(nth(1n, ac)));
+      if (((!(bsh === null)) &&
+        al_equal(cvar, bsh) &&
+        numberp(imm) &&
+        (imm >= 0n) &&
+        (imm <= 2040n) &&
+        (al_mod(imm, 8n) === 0n))) {
+        return (imm >> 3n);
+      } else if ((al_equal(cvar, bz) && numberp(imm) && (imm >= 0n) && (imm <= 255n))) {
+        return imm;
+      } else {
+        return null;
+      }
+    })();
+    if ((numberp(kv) &&
       al_truthy(xaAirOptLoopRefP(nth(1n, tas))) &&
       al_truthy(xaAirOptLoopRefP(nth(2n, tas))))) {
-      return [bLoad, (k8 >> 3n), nth(1n, tas), nth(2n, tas), bval, bz, bsh];
+      return [bLoad, kv, nth(1n, tas), nth(2n, tas), bval, bz, bsh];
     } else {
       return null;
     }

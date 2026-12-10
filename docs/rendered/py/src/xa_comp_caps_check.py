@@ -844,7 +844,8 @@ def xa_uq_ro_upd_idx(hn, argc):
                 "u8-vec-deinterleave",
                 "u8-vec-interleave",
                 "secret-slot-aead-seal-into",
-                "secret-slot-aead-open-into"
+                "secret-slot-aead-open-into",
+                "i32-vec-argon2-fill-block"
             ))) or
         (al_equal(argc, 6) and al_truthy(xa_str_in(hn, "u8-vec-lut256", "u8-vec-swizzle4"))) or
         (al_equal(argc, 5) and al_equal(hn, "u8-vec-copy"))):
@@ -899,7 +900,8 @@ def xa_uq_ro_upd_borrows(hn, ro, targ, env):
             "u8-vec-interleave",
             "u8-vec-macc-u8",
             "secret-slot-aead-seal-into",
-            "secret-slot-aead-open-into"
+            "secret-slot-aead-open-into",
+            "i32-vec-argon2-fill-block"
         )) and
         symbolp(targ) and
         (not (targ is None))):

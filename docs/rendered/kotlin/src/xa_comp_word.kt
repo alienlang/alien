@@ -416,6 +416,9 @@ fun xaWordRetType(hn: Any?, argc: Any?): Any? {
         (argc == 7L && hn == "secret-slot-aead-open-into") -> {
             return "opt:u8-vec"
         }
+        (argc == 7L && hn == "i32-vec-argon2-fill-block") -> {
+            return "i32-vec"
+        }
         (argc == 3L && hn == "secret-slot-hmac-into") -> {
             return 1L
         }
@@ -534,6 +537,19 @@ fun xaWordArgType(hn: Any?, argc: Any?, idx: Any?): Any? {
                 }
                 (idx == 3L || idx == 4L) -> {
                     return "str"
+                }
+                else -> {
+                    return 1L
+                }
+            }
+        }
+        (argc == 7L && hn == "i32-vec-argon2-fill-block") -> {
+            when {
+                idx == 0L -> {
+                    return "i32-vec"
+                }
+                (idx == 2L || idx == 4L) -> {
+                    return 0L
                 }
                 else -> {
                     return 1L
@@ -778,7 +794,13 @@ fun xaWordRtKind(rtn: Any?): Any? {
         ) != null -> {
             return "u8-vec"
         }
-        xaStrIn(rtn, "rt_b_u8_vec_resample_h", "rt_fbip_u8_vec_resample_h") != null -> {
+        xaStrIn(
+            rtn,
+            "rt_b_u8_vec_resample_h",
+            "rt_fbip_u8_vec_resample_h",
+            "rt_b_i32_vec_argon2_fill_block",
+            "rt_fbip_i32_vec_argon2_fill_block"
+        ) != null -> {
             return "i32-vec"
         }
         xaWordStrbufRtP(rtn) != null -> {
@@ -841,6 +863,8 @@ fun xaWordRtNogcP(rtn: Any?): Any? {
             "rt_aead_chacha20_avx2",
             "rt_aead_chacha20_avx512",
             "rt_aead_aes256_gcm_siv_hw",
+            "rt_argon2_fill_block_avx512",
+            "rt_argon2_fill_block_avx2",
             "rt_media_hw_probe",
             "rt_crc32_ieee_hw",
             "rt_adler32_hw",
@@ -1008,7 +1032,9 @@ fun xaWordRtArity7P(rtn: Any?): Any? {
         "rt_b_u8_vec_deinterleave",
         "rt_fbip_u8_vec_deinterleave",
         "rt_b_u8_vec_interleave",
-        "rt_fbip_u8_vec_interleave"
+        "rt_fbip_u8_vec_interleave",
+        "rt_b_i32_vec_argon2_fill_block",
+        "rt_fbip_i32_vec_argon2_fill_block"
     )
 }
 
@@ -1055,6 +1081,8 @@ fun xaWordRtArity4P(rtn: Any?): Any? {
         "rt_fbip_i64_vec_ntt",
         "rt_sha512_blocks_hw",
         "rt_sha512_blocks_avx512",
+        "rt_argon2_fill_block_avx512",
+        "rt_argon2_fill_block_avx2",
         "rt_b_bytes_keccak_xof4x",
         "rt_ntt_avx2",
         "rt_b_i64_vec_pqmul",

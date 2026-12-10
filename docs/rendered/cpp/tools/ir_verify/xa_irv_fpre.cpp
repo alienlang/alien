@@ -3168,6 +3168,8 @@ inline AlVal al_write_file(const std::string&, const std::string&) { return null
     al_equal(nm, "rt_aead_aes256_gcm_hw") ||
     al_equal(nm, "rt_adler32_hw") ||
     al_equal(nm, "rt_aead_aes256_gcm_siv_hw") ||
+    al_equal(nm, "rt_argon2_fill_block_avx512") ||
+    al_equal(nm, "rt_argon2_fill_block_avx2") ||
     al_equal(nm, "rt_cg3_probe") ||
     al_equal(nm, "rt_crc32_ieee_hw") ||
     al_equal(nm, "rt_media_hw_probe") ||

@@ -347,6 +347,8 @@ function xaWordRetType(hn, argc) {
     return "u8-vec";
   } else if ((al_equal(argc, 7n) && al_equal(hn, "secret-slot-aead-open-into"))) {
     return "opt:u8-vec";
+  } else if ((al_equal(argc, 7n) && al_equal(hn, "i32-vec-argon2-fill-block"))) {
+    return "i32-vec";
   } else if ((al_equal(argc, 3n) && al_equal(hn, "secret-slot-hmac-into"))) {
     return 1n;
   } else if ((al_equal(argc, 4n) && al_equal(hn, "secret-slot-hkdf-expand"))) {
@@ -436,6 +438,14 @@ function xaWordArgType(hn, argc, idx) {
       return "u8-vec";
     } else if ((al_equal(idx, 3n) || al_equal(idx, 4n))) {
       return "str";
+    } else {
+      return 1n;
+    }
+  } else if ((al_equal(argc, 7n) && al_equal(hn, "i32-vec-argon2-fill-block"))) {
+    if (al_equal(idx, 0n)) {
+      return "i32-vec";
+    } else if ((al_equal(idx, 2n) || al_equal(idx, 4n))) {
+      return 0n;
     } else {
       return 1n;
     }
@@ -644,7 +654,13 @@ function xaWordRtKind(rtn) {
     "rt_fbip_u8_vec_resample_v16"
   ))) {
     return "u8-vec";
-  } else if (al_truthy(xaStrIn(rtn, "rt_b_u8_vec_resample_h", "rt_fbip_u8_vec_resample_h"))) {
+  } else if (al_truthy(xaStrIn(
+    rtn,
+    "rt_b_u8_vec_resample_h",
+    "rt_fbip_u8_vec_resample_h",
+    "rt_b_i32_vec_argon2_fill_block",
+    "rt_fbip_i32_vec_argon2_fill_block"
+  ))) {
     return "i32-vec";
   } else if (al_truthy(xaWordStrbufRtP(rtn))) {
     return "strbuf";
@@ -730,6 +746,8 @@ function xaWordRtNogcP(rtn) {
             "rt_aead_chacha20_avx2",
             "rt_aead_chacha20_avx512",
             "rt_aead_aes256_gcm_siv_hw",
+            "rt_argon2_fill_block_avx512",
+            "rt_argon2_fill_block_avx2",
             "rt_media_hw_probe",
             "rt_crc32_ieee_hw",
             "rt_adler32_hw",
@@ -935,7 +953,9 @@ function xaWordRtArity7P(rtn) {
     "rt_b_u8_vec_deinterleave",
     "rt_fbip_u8_vec_deinterleave",
     "rt_b_u8_vec_interleave",
-    "rt_fbip_u8_vec_interleave"
+    "rt_fbip_u8_vec_interleave",
+    "rt_b_i32_vec_argon2_fill_block",
+    "rt_fbip_i32_vec_argon2_fill_block"
   );
 }
 
@@ -984,6 +1004,8 @@ function xaWordRtArity4P(rtn) {
     "rt_fbip_i64_vec_ntt",
     "rt_sha512_blocks_hw",
     "rt_sha512_blocks_avx512",
+    "rt_argon2_fill_block_avx512",
+    "rt_argon2_fill_block_avx2",
     "rt_b_bytes_keccak_xof4x",
     "rt_ntt_avx2",
     "rt_b_i64_vec_pqmul",

@@ -1740,6 +1740,8 @@ func xaBuiltinInfoI32(_ name: Any?) -> Any? {
         return [4, "rt_b_i32_vec_filter_sel", "rt_clo_i32_vec_filter_sel"]
     } else if name == "i32-vec-mask-range" {
         return [5, "rt_b_i32_vec_mask_range", "rt_clo_i32_vec_mask_range"]
+    } else if name == "i32-vec-argon2-fill-block" {
+        return [7, "rt_b_i32_vec_argon2_fill_block", "rt_clo_i32_vec_argon2_fill_block"]
     } else {
         return nil
     }
@@ -4323,7 +4325,7 @@ func xaTypBuiltinRet(_ hname: Any?, _ argc: Any?) -> Any? {
                 (argc == 3 && xaStrIn(hname, "i32-vec-set", "fd-mmap-read-i32-vec", "bytes-to-i32-vec") != nil) ||
                 (argc == 4 && hname == "i32-vec-filter-sel") ||
                 (argc == 5 && xaStrIn(hname, "i32-vec-filter-range", "f64-vec-filter-sel") != nil) ||
-                (argc == 7 && hname == "i32-vec-pack-cond") ||
+                (argc == 7 && xaStrIn(hname, "i32-vec-pack-cond", "i32-vec-argon2-fill-block") != nil) ||
                 (argc == 8 && hname == "u8-vec-resample-h") ||
                 (argc == 10 && hname == "f32-vec-rng-select")) {
                 return "i32-vec"

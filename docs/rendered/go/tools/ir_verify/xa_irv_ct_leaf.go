@@ -1491,6 +1491,8 @@ func xclPolicy(arch string, name string) any {
 				[]any{"rt_aead_chacha20_avx2", 1, 1},
 				[]any{"rt_aead_chacha20_avx512", 1, 1},
 				[]any{"rt_aead_aes256_gcm_siv_hw", 1, 1},
+				[]any{"rt_argon2_fill_block_avx512", 2, 0},
+				[]any{"rt_argon2_fill_block_avx2", 2, 0},
 				[]any{"rt_sha512_blocks_hw", 2, 0},
 				[]any{"rt_sha512_blocks_avx512", 2, 0},
 				[]any{"rt_keccak1x_hw", 2, 0},
@@ -1560,6 +1562,8 @@ func xclKnownLeaves(arch string) any {
 				"rt_aead_chacha20_avx2",
 				"rt_aead_chacha20_avx512",
 				"rt_aead_aes256_gcm_siv_hw",
+				"rt_argon2_fill_block_avx512",
+				"rt_argon2_fill_block_avx2",
 				"rt_sha512_blocks_hw",
 				"rt_sha512_blocks_avx512",
 				"rt_keccak1x_hw",
@@ -3052,6 +3056,8 @@ func xclEvexForm(mm int64, pp int64, o int64, ll int64, w int64) struct{ Head in
 	} else if ((mm == 3) && (pp == 1)) {
 		if alTruthy(member(o, []any{68, 37, 67, 3, 15})) {
 			return struct{ Head int64; Tail int64 }{Head: 1, Tail: fv}
+		} else if ((o == 0) && (ll > 0) && alTruthy(w1)) {
+			return struct{ Head int64; Tail int64 }{Head: 2, Tail: fv}
 		} else if (o == 56) {
 			return struct{ Head int64; Tail int64 }{Head: 1, Tail: 16}
 		} else if (o == 58) {

@@ -1429,7 +1429,7 @@ func xavAmirRtArityBLo(nm string, c5 int64) int64 {
 			return 4
 		} else if (alEqual(nm, "rt_b_i32_vec_mask_range") || alEqual(nm, "rt_b_i32_vec_filter_range")) {
 			return 5
-		} else if alEqual(nm, "rt_b_i32_vec_pack_cond") {
+		} else if (alEqual(nm, "rt_b_i32_vec_pack_cond") || alEqual(nm, "rt_b_i32_vec_argon2_fill_block")) {
 			return 6
 		} else if (alTruthy(xavStrStartsWithP(nm, "rt_b_i64_vec_")) ||
 			alTruthy(xavStrStartsWithP(nm, "rt_b_i32_vec_"))) {

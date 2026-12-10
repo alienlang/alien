@@ -3757,6 +3757,18 @@ xrt_wave1_core_jobs(Repo, NeedCd, Wd, SelfExe, ScriptPath, EnvS, EnvM5b) ->
         ),
         xrt_mk_job(
             'temp-cmd',
+            "o2-gvn-shl3-gcd-opt",
+            "",
+            al_vec([
+                Repo,
+                NeedCd,
+                "o2gvnshl3",
+                xrt_aln_script(Repo, "tests/multi_target/o2_gvn_shl3_gcd_opt_test.aln", nil),
+                EnvS
+            ])
+        ),
+        xrt_mk_job(
+            'temp-cmd',
             "x64-uarch-codegen",
             "",
             al_vec([

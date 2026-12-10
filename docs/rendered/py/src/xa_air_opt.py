@@ -29,14 +29,6 @@ def al_equal(a, b):  # equal: structural (bool != int, int != float, type-exact 
         return True
     if hasattr(a, "__dataclass_fields__"): return True if all(al_equal(getattr(a, f), getattr(b, f)) is True for f in a.__dataclass_fields__) else None
     return True if a == b else None
-def al_div(a, b):  # integers: floored division; floats: IEEE 754 division; mixing int and float is an error
-    if type(a) is int and type(b) is int: return a // b
-    if type(a) is float and type(b) is float:
-        if b == 0.0:
-            if a == 0.0 or a != a: return float("nan")
-            return float("-inf") if ((a < 0.0) != (str(b) == "-0.0")) else float("inf")
-        return a / b
-    raise TypeError("Cannot mix integer and float operands")
 def al_at(v, i):  # at: string -> byte code; negative i counts from the end (out of range raises as for vec; a list `at` yields nil)
     if v is None: return None
     return v.encode("utf-8", "surrogateescape")[i] if isinstance(v, str) else v[i]
@@ -3498,18 +3490,14 @@ def xa_air_opt_l_dp_srng_inst(d0, op, args, valtbl, srng):
         k = xa_air_opt_kb_shcount(xa_air_v_op_arg1(nth(1, args)))
         if (k >= 1):
             old = xa_air_opt_l_dp_op_srng(head(args), srng)
-            p2 = xa_air_opt_kb_pow2(k)
-            nlo = (
-                al_div(head(old), p2)
-                if ((not (old is None)) and (not (head(old) is None)) and (head(old) >= 0))
-                else 0
+            nn = (
+                al_bool((not (old is None))) and
+                (al_bool((not (head(old) is None))) and al_bool((head(old) >= 0)))
             )
+            nlo = (xa_air_opt_kb_shr(head(old), k) if al_truthy(nn) else 0)
             nhi = (
-                al_div(tail(old), p2)
-                if ((not (old is None)) and
-                    (not (head(old) is None)) and
-                    (head(old) >= 0) and
-                    (not (tail(old) is None)))
+                xa_air_opt_kb_shr(tail(old), k)
+                if (al_truthy(nn) and (not (tail(old) is None)))
                 else (xa_air_opt_kb_pow2(al_wrap((64 - k))) - 1)
             )
             return map_put(srng, d0, cons(nlo, nhi))
@@ -3787,7 +3775,7 @@ def xa_air_opt_l_dp_loop_entry_p(from_b, tid, preds_m, idom):
 
 # Walks instructions i..n-1 of one block updating local state `st = #(lsubst ubnd zext32 add1 ptr-m add-m cmp-m srng)`
 # and global CSE map `gsubst`. Returns `(new-insts st1 gsubst1 chg)`.
-def xa_air_opt_l_dp_insts(insts: list[Any], i: int, n: int, st, gsubst, valtbl, no_tc_p, acc, chg):
+def xa_air_opt_l_dp_insts(insts: list[Any], i: int, n: int, st, gsubst, valtbl, no_tc_p, blocks, acc, chg):
     if (i >= n):
         return [(xa_air_list_to_vec(reverse(acc)) if al_truthy(chg) else insts), st, gsubst, chg]
     else:
@@ -3831,6 +3819,13 @@ def xa_air_opt_l_dp_insts(insts: list[Any], i: int, n: int, st, gsubst, valtbl, 
             if (al_truthy(one) and al_equal(dty, "i64"))
             else srng
         )
+        dp_ex = (
+            xa_air_opt_dp_track_i64(d0, op, args, valtbl, ptr_m0, srng1)
+            if (al_truthy(one) and al_equal(dty, "i64"))
+            else None
+        )
+        ptr_m1 = (ptr_m0 if (dp_ex is None) else head(dp_ex))
+        srng2 = (srng1 if (dp_ex is None) else tail(dp_ex))
         keep_acc = (cons(ins, acc) if al_truthy(chg) else (cons(ins, xa_air_opt_gvn_prefix(insts, 0, i, None)) if al_truthy(sub_chg) else None))
         if (al_truthy(one) and
             al_equal(op, "l.i64.to.ptr") and
@@ -3840,31 +3835,31 @@ def xa_air_opt_l_dp_insts(insts: list[Any], i: int, n: int, st, gsubst, valtbl, 
             pairp(args) and
             al_eq(xa_air_v_op_tag(head(args)), sym("var"))):
             pk = ("pfi:" + xa_air_v_op_arg1(head(args)))
-            hit = ptr_m0.get(pk)
+            hit = ptr_m1.get(pk)
             if (not (hit is None)):
-                return xa_air_opt_l_dp_insts(insts, al_wrap((i + 1)), n, [lsubst, ubnd, zext32, add1, ptr_m0, add_m0, cmp_m, srng], map_put(gsubst, d0, [sym("var"), hit]), valtbl, no_tc_p, (acc if al_truthy(chg) else xa_air_opt_gvn_prefix(insts, 0, i, None)), True)
+                return xa_air_opt_l_dp_insts(insts, al_wrap((i + 1)), n, [lsubst, ubnd, zext32, add1, ptr_m1, add_m0, cmp_m, srng], map_put(gsubst, d0, [sym("var"), hit]), valtbl, no_tc_p, blocks, (acc if al_truthy(chg) else xa_air_opt_gvn_prefix(insts, 0, i, None)), True)
             else:
-                return xa_air_opt_l_dp_insts(insts, al_wrap((i + 1)), n, [lsubst, ubnd, zext32, add1, map_put(ptr_m0, pk, d0), add_m0, cmp_m, srng], gsubst, valtbl, no_tc_p, keep_acc, sub_chg)
+                return xa_air_opt_l_dp_insts(insts, al_wrap((i + 1)), n, [lsubst, ubnd, zext32, add1, map_put(ptr_m1, pk, d0), add_m0, cmp_m, srng], gsubst, valtbl, no_tc_p, blocks, keep_acc, sub_chg)
         elif (al_truthy(one) and
             al_equal(op, "l.ptr.add") and
             al_equal(dty, "ptr") and
             (facts is None) and
             (attrs is None)):
             pk = xa_air_opt_l_dp_ptr_key(args)
-            hit = (None if (pk is None) else ptr_m0.get(pk))
+            hit = (None if (pk is None) else ptr_m1.get(pk))
             if (not (hit is None)):
-                return xa_air_opt_l_dp_insts(insts, al_wrap((i + 1)), n, [lsubst, ubnd, zext32, add1, ptr_m0, add_m0, cmp_m, srng], map_put(gsubst, d0, [sym("var"), hit]), valtbl, no_tc_p, (acc if al_truthy(chg) else xa_air_opt_gvn_prefix(insts, 0, i, None)), True)
+                return xa_air_opt_l_dp_insts(insts, al_wrap((i + 1)), n, [lsubst, ubnd, zext32, add1, ptr_m1, add_m0, cmp_m, srng], map_put(gsubst, d0, [sym("var"), hit]), valtbl, no_tc_p, blocks, (acc if al_truthy(chg) else xa_air_opt_gvn_prefix(insts, 0, i, None)), True)
             else:
                 return xa_air_opt_l_dp_insts(insts, al_wrap((i + 1)), n, [
                     lsubst,
                     ubnd,
                     zext32,
                     add1,
-                    (ptr_m0 if (pk is None) else map_put(ptr_m0, pk, d0)),
+                    (ptr_m1 if (pk is None) else map_put(ptr_m1, pk, d0)),
                     add_m0,
                     cmp_m,
                     srng
-                ], gsubst, valtbl, no_tc_p, keep_acc, sub_chg)
+                ], gsubst, valtbl, no_tc_p, blocks, keep_acc, sub_chg)
         elif (al_truthy(one) and
             (al_equal(op, "l.add") or al_equal(op, "l.sub")) and
             al_equal(dty, "i64") and
@@ -3873,7 +3868,7 @@ def xa_air_opt_l_dp_insts(insts: list[Any], i: int, n: int, st, gsubst, valtbl, 
             ak = (xa_air_opt_l_dp_add_key(args) if al_equal(op, "l.add") else xa_air_opt_l_dp_sub_key(args))
             hit = (None if (ak is None) else add_m0.get(ak))
             if (not (hit is None)):
-                return xa_air_opt_l_dp_insts(insts, al_wrap((i + 1)), n, [lsubst, ubnd, zext32, add1, ptr_m0, add_m0, cmp_m, srng1], map_put(gsubst, d0, [sym("var"), hit]), valtbl, no_tc_p, (acc if al_truthy(chg) else xa_air_opt_gvn_prefix(insts, 0, i, None)), True)
+                return xa_air_opt_l_dp_insts(insts, al_wrap((i + 1)), n, [lsubst, ubnd, zext32, add1, ptr_m1, add_m0, cmp_m, srng2], map_put(gsubst, d0, [sym("var"), hit]), valtbl, no_tc_p, blocks, (acc if al_truthy(chg) else xa_air_opt_gvn_prefix(insts, 0, i, None)), True)
             else:
                 am = (
                     xa_air_opt_l_dp_add_meta(d0, args, ubnd, zext32, add1)
@@ -3885,15 +3880,15 @@ def xa_air_opt_l_dp_insts(insts: list[Any], i: int, n: int, st, gsubst, valtbl, 
                     head(am),
                     zext32,
                     tail(am),
-                    ptr_m0,
+                    ptr_m1,
                     (add_m0 if (ak is None) else map_put(add_m0, ak, d0)),
                     cmp_m,
-                    srng1
-                ], gsubst, valtbl, no_tc_p, keep_acc, sub_chg)
+                    srng2
+                ], gsubst, valtbl, no_tc_p, blocks, keep_acc, sub_chg)
         elif (al_truthy(one) and
             al_equal(dty, "i64") and
             al_truthy(xa_air_opt_l_dp_u32_op_p(op, args, valtbl))):
-            return xa_air_opt_l_dp_insts(insts, al_wrap((i + 1)), n, [lsubst, ubnd, map_put(zext32, d0, True), add1, ptr_m0, add_m0, cmp_m, srng1], gsubst, valtbl, no_tc_p, keep_acc, sub_chg)
+            return xa_air_opt_l_dp_insts(insts, al_wrap((i + 1)), n, [lsubst, ubnd, map_put(zext32, d0, True), add1, ptr_m1, add_m0, cmp_m, srng2], gsubst, valtbl, no_tc_p, blocks, keep_acc, sub_chg)
         elif (al_truthy(one) and al_equal(dty, "b1") and pairp(args) and pairp(tail(args))):
             a0 = head(args)
             a1 = nth(1, args)
@@ -3941,14 +3936,29 @@ def xa_air_opt_l_dp_insts(insts: list[Any], i: int, n: int, st, gsubst, valtbl, 
                         (al_eq(xa_air_v_op_tag(a0), sym("imm-i")) and al_eq(xa_air_v_op_tag(a1), sym("imm-i")))))
                 else None
             )
+            shl3_rw = (
+                None
+                if (al_truthy(ub_hit) or (not (sev is None)))
+                else xa_air_opt_dp_cmp_shl3(op, a0, a1, attrs, ptr_m1, blocks)
+            )
             if al_truthy(ub_hit):
                 truth = al_equal(op, "l.ule")
                 nins = xa_air_opt_l_b1_fold_inst(dsts, xa_air_inst_src(ins), attrs, truth)
-                return xa_air_opt_l_dp_insts(insts, al_wrap((i + 1)), n, [lsubst, ubnd, zext32, add1, ptr_m0, add_m0, map_put(cmp_m, d0, cons(sym("const"), truth)), srng], gsubst, valtbl, no_tc_p, cons(nins, (acc if al_truthy(chg) else xa_air_opt_gvn_prefix(insts, 0, i, None))), True)
+                return xa_air_opt_l_dp_insts(insts, al_wrap((i + 1)), n, [lsubst, ubnd, zext32, add1, ptr_m1, add_m0, map_put(cmp_m, d0, cons(sym("const"), truth)), srng], gsubst, valtbl, no_tc_p, blocks, cons(nins, (acc if al_truthy(chg) else xa_air_opt_gvn_prefix(insts, 0, i, None))), True)
             elif (not (sev is None)):
                 truth = al_eq(sev, sym("true"))
                 nins = xa_air_opt_l_b1_fold_inst(dsts, xa_air_inst_src(ins), attrs, truth)
-                return xa_air_opt_l_dp_insts(insts, al_wrap((i + 1)), n, [lsubst, ubnd, zext32, add1, ptr_m0, add_m0, map_put(cmp_m, d0, cons(sym("const"), truth)), srng], gsubst, valtbl, no_tc_p, cons(nins, (acc if al_truthy(chg) else xa_air_opt_gvn_prefix(insts, 0, i, None))), True)
+                return xa_air_opt_l_dp_insts(insts, al_wrap((i + 1)), n, [lsubst, ubnd, zext32, add1, ptr_m1, add_m0, map_put(cmp_m, d0, cons(sym("const"), truth)), srng], gsubst, valtbl, no_tc_p, blocks, cons(nins, (acc if al_truthy(chg) else xa_air_opt_gvn_prefix(insts, 0, i, None))), True)
+            elif (not (shl3_rw is None)):
+                nins = xa_air_mk_inst(
+                    dsts,
+                    nth(0, shl3_rw),
+                    [nth(1, shl3_rw), nth(2, shl3_rw)],
+                    facts,
+                    xa_air_inst_src(ins),
+                    None
+                )
+                return xa_air_opt_l_dp_insts(insts, al_wrap((i + 1)), n, [lsubst, ubnd, zext32, add1, ptr_m1, add_m0, map_put(cmp_m, d0, shl3_rw), srng], gsubst, valtbl, no_tc_p, blocks, cons(nins, (acc if al_truthy(chg) else xa_air_opt_gvn_prefix(insts, 0, i, None))), True)
             elif ((al_len(add1) > 0) and
                 (al_equal(op, "l.ge") or al_equal(op, "l.lt")) and
                 (attrs is None) and
@@ -3957,23 +3967,23 @@ def xa_air_opt_l_dp_insts(insts: list[Any], i: int, n: int, st, gsubst, valtbl, 
                 yv = add1.get(xa_air_v_op_arg1(a1))
                 nop = ("l.gt" if al_equal(op, "l.ge") else "l.le")
                 nins = xa_air_mk_inst(dsts, nop, [a0, [sym("var"), yv]], facts, xa_air_inst_src(ins), attrs)
-                return xa_air_opt_l_dp_insts(insts, al_wrap((i + 1)), n, [lsubst, ubnd, zext32, add1, ptr_m0, add_m0, map_put(cmp_m, d0, [nop, a0, [sym("var"), yv]]), srng], gsubst, valtbl, no_tc_p, cons(nins, (acc if al_truthy(chg) else xa_air_opt_gvn_prefix(insts, 0, i, None))), True)
+                return xa_air_opt_l_dp_insts(insts, al_wrap((i + 1)), n, [lsubst, ubnd, zext32, add1, ptr_m1, add_m0, map_put(cmp_m, d0, [nop, a0, [sym("var"), yv]]), srng], gsubst, valtbl, no_tc_p, blocks, cons(nins, (acc if al_truthy(chg) else xa_air_opt_gvn_prefix(insts, 0, i, None))), True)
             elif al_truthy(i64_cmp):
-                return xa_air_opt_l_dp_insts(insts, al_wrap((i + 1)), n, [lsubst, ubnd, zext32, add1, ptr_m0, add_m0, map_put(cmp_m, d0, [op, a0, a1]), srng], gsubst, valtbl, no_tc_p, keep_acc, sub_chg)
+                return xa_air_opt_l_dp_insts(insts, al_wrap((i + 1)), n, [lsubst, ubnd, zext32, add1, ptr_m1, add_m0, map_put(cmp_m, d0, [op, a0, a1]), srng], gsubst, valtbl, no_tc_p, blocks, keep_acc, sub_chg)
             else:
                 st1 = (
                     st
-                    if (al_eq(ptr_m0, ptr_m) and al_eq(add_m0, add_m) and al_eq(srng1, srng))
-                    else [lsubst, ubnd, zext32, add1, ptr_m0, add_m0, cmp_m, srng1]
+                    if (al_eq(ptr_m1, ptr_m) and al_eq(add_m0, add_m) and al_eq(srng2, srng))
+                    else [lsubst, ubnd, zext32, add1, ptr_m1, add_m0, cmp_m, srng2]
                 )
-                return xa_air_opt_l_dp_insts(insts, al_wrap((i + 1)), n, st1, gsubst, valtbl, no_tc_p, keep_acc, sub_chg)
+                return xa_air_opt_l_dp_insts(insts, al_wrap((i + 1)), n, st1, gsubst, valtbl, no_tc_p, blocks, keep_acc, sub_chg)
         else:
             st1 = (
                 st
-                if (al_eq(ptr_m0, ptr_m) and al_eq(add_m0, add_m) and al_eq(srng1, srng))
-                else [lsubst, ubnd, zext32, add1, ptr_m0, add_m0, cmp_m, srng1]
+                if (al_eq(ptr_m1, ptr_m) and al_eq(add_m0, add_m) and al_eq(srng2, srng))
+                else [lsubst, ubnd, zext32, add1, ptr_m1, add_m0, cmp_m, srng2]
             )
-            return xa_air_opt_l_dp_insts(insts, al_wrap((i + 1)), n, st1, gsubst, valtbl, no_tc_p, keep_acc, sub_chg)
+            return xa_air_opt_l_dp_insts(insts, al_wrap((i + 1)), n, st1, gsubst, valtbl, no_tc_p, blocks, keep_acc, sub_chg)
 
 # Substitutes `(var from) -> rep` inside one `blk-ref` operand's edge arguments.
 def xa_air_opt_l_dp_subst_bref(bref, from_, rep):
@@ -4056,19 +4066,29 @@ def xa_air_opt_l_dp_term(from_b, term0, st, gsubst, cfg, in_m):
                 nt = xa_air_mk_term("jump", [picked], xa_air_term_src(term), xa_air_term_attrs(term))
                 return [nt, xa_air_opt_l_dp_push_edge(from_b, picked, cfg, st, in_m), True]
             elif al_equal(tn, fn):
-                sref = (
-                    tref
-                    if al_equal(xa_air_v_op_arg2(tref), xa_air_v_op_arg2(fref))
-                    else [sym("blk-ref"), tn, None]
-                )
-                return [term, xa_air_opt_l_dp_push_edge(from_b, sref, cfg, st, in_m), tchg0]
+                if al_equal(xa_air_v_op_arg2(tref), xa_air_v_op_arg2(fref)):
+                    nt = xa_air_mk_term("jump", [tref], xa_air_term_src(term), xa_air_term_attrs(term))
+                    return [nt, xa_air_opt_l_dp_push_edge(from_b, tref, cfg, st, in_m), True]
+                else:
+                    return [term, xa_air_opt_l_dp_push_edge(from_b, [sym("blk-ref"), tn, None], cfg, st, in_m), tchg0]
             elif (pairp(cinfo) and (al_equal(head(cinfo), "l.eq") or al_equal(head(cinfo), "l.ne"))):
                 eq_on_true = al_equal(head(cinfo), "l.eq")
                 ep = xa_air_opt_l_dp_eq_pair(nth(1, cinfo), nth(2, cinfo), valtbl, rpo_pos)
                 sr_t = xa_air_opt_l_dp_srng_edge(cinfo, True, valtbl, srng)
                 sr_f = xa_air_opt_l_dp_srng_edge(cinfo, None, valtbl, srng)
-                st_t0 = vec_set(st, 7, sr_t)
-                st_f0 = vec_set(st, 7, sr_f)
+                pm104 = xa_air_opt_dp_sub104_edge(cinfo, al_at(st, 4))
+                st_t0 = (
+                    lambda s0:
+                        (vec_set(s0, 4, pm104) if (al_truthy(eq_on_true) and (not al_eq(pm104, al_at(st, 4)))) else s0)
+                )(vec_set(st, 7, sr_t))
+                st_f0 = (
+                    lambda s0:
+                        (
+                            vec_set(s0, 4, pm104)
+                            if ((not al_truthy(eq_on_true)) and (not al_eq(pm104, al_at(st, 4))))
+                            else s0
+                        )
+                )(vec_set(st, 7, sr_f))
                 st_t = (
                     vec_set(st_t0, 0, map_put(lsubst, head(ep), tail(ep)))
                     if (al_truthy(eq_on_true) and (not (ep is None)))
@@ -4159,7 +4179,7 @@ def xa_air_opt_l_dp_rpo(rpo, cfg, in_m, exit_m, gsubst, edits, cfg_chg):
             (not al_truthy(al_at(cfg, 7))) and
             (not al_truthy(xa_air_opt_tags_has_p(xa_air_blk_attrs(blk), "handler")))) else xa_air_opt_l_dp_empty_st()))
         insts = xa_air_blk_insts(blk)
-        ir = xa_air_opt_l_dp_insts(insts, 0, al_len(insts), st0, gsubst, valtbl, no_tc_p, None, None)
+        ir = xa_air_opt_l_dp_insts(insts, 0, al_len(insts), st0, gsubst, valtbl, no_tc_p, blocks, None, None)
         st1 = nth(1, ir)
         gsubst1 = nth(2, ir)
         tr = xa_air_opt_l_dp_term(b, xa_air_blk_term(blk), st1, gsubst1, cfg, in_m)

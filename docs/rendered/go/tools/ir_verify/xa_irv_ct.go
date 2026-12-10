@@ -1,4 +1,4 @@
-// [Alien pure view (go) | 157 fns, 0 structs | 3 effectful]
+// [Alien pure view (go) | 158 fns, 0 structs | 3 effectful]
 package alien
 
 // Alien semantics helpers used below
@@ -1988,13 +1988,30 @@ func xcbClobber(st any, mask int64, base int64, r int64) any {
 	}
 }
 
+// True when a runtime helper takes a 7th argument spilled to x86-64 TCB extra-arg slot gs:[512].
+func xcbRtExtraArgP(name string) bool {
+	kind := xctRtKind(name)
+	return (alEqual(kind, "argon2-fill") ||
+		alEqual(kind, "sslot-seal-into") ||
+		alEqual(kind, "sslot-open-into"))
+}
+
 // Apply an audited runtime helper call: (values c st-after-or-nil). Unaudited helpers always fail closed at
 // Level B (no blind whitelist), whatever the apparent register taint.
 func xcbRtCall(c XaiCfgMap, st any, name string, idx int64) any {
 	where := xcbWhere(c, idx)
-	args := xcbArgAvs(st)
+	c0 := xcbRtSelfCheck(c, st, name, idx)
+	baseArgs := xcbArgAvs(st)
 	site := alCat(alGet(c, "fn"), "@", alStr(idx))
-	c2, r, handled := xctRtApply(xcbRtSelfCheck(c, st, name, idx), name, args, site, where)
+	c1, args := func() any {
+	if alTruthy(xcbRtExtraArgP(name)) {
+		ce, a6 := xcbTcPathLoad(c0, st, 512, where)
+		return alValues(ce, append(baseArgs, []any{a6}))
+	} else {
+		return alValues(c0, baseArgs)
+	}
+}()
+	c2, r, handled := xctRtApply(c1, name, args, site, where)
 	if (!alTruthy(handled)) {
 		return alValues(xctViol(c2, alCat(where, ": call to unaudited runtime helper ", name, " (fail closed)")), nil)
 	} else if (r == nil) {
@@ -2035,7 +2052,10 @@ func xcbRtWriteAv(name string, args []any) any {
 		(alEqual(kind, "vntt") ||
 			alEqual(kind, "vpqmul") ||
 			alEqual(kind, "vecc") ||
-			alEqual(kind, "sbstr"))) {
+			alEqual(kind, "sbstr") ||
+			alEqual(kind, "argon2-fill") ||
+			alEqual(kind, "sslot-seal-into") ||
+			alEqual(kind, "sslot-open-into"))) {
 		return xctSec()
 	} else {
 		return nil

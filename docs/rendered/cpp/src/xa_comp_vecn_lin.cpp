@@ -1673,7 +1673,9 @@ inline bool al_string_eq_at(const std::string& s, int64_t pos, const std::string
   } else if (al_equal(rtn, "rt_b_i32_vec_set") ||
     al_equal(rtn, "rt_fbip_i32_vec_set") ||
     al_equal(rtn, "rt_b_u8_vec_resample_h") ||
-    al_equal(rtn, "rt_fbip_u8_vec_resample_h")) {
+    al_equal(rtn, "rt_fbip_u8_vec_resample_h") ||
+    al_equal(rtn, "rt_b_i32_vec_argon2_fill_block") ||
+    al_equal(rtn, "rt_fbip_i32_vec_argon2_fill_block")) {
     return int64_t{184};
   } else if (al_equal(rtn, "rt_b_u8_vec_set") ||
     al_equal(rtn, "rt_fbip_u8_vec_set") ||

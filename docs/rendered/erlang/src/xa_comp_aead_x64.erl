@@ -4097,6 +4097,8 @@ xa_rt_aead_needed_p(RtNames) ->
         (not al_null(xa_sb_has_p("rt_b_secret_slot_hkdf_expand", RtNames))) orelse
         (not al_null(xa_sb_has_p("rt_b_bytes_sha512", RtNames))) orelse
         (not al_null(xa_sb_has_p("rt_b_bytes_sha384", RtNames))) orelse
+        (not al_null(xa_sb_has_p("rt_b_i32_vec_argon2_fill_block", RtNames))) orelse
+        (not al_null(xa_sb_has_p("rt_fbip_i32_vec_argon2_fill_block", RtNames))) orelse
         (not al_null(xa_sb_has_p("rt_w1d_pqc_hw_flags", RtNames)))).
 
 %% Emit all x86-64 hardware AEAD leaves as an xa-asm IR list (constants materialized via instructions).

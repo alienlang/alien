@@ -778,7 +778,8 @@ func xaAirLRoUpdIdx(_ bn: Any?, _ argc: Any?) -> Any? {
             (bn == "u8-vec-deinterleave" ||
                 bn == "u8-vec-interleave" ||
                 bn == "secret-slot-aead-seal-into" ||
-                bn == "secret-slot-aead-open-into")) ||
+                bn == "secret-slot-aead-open-into" ||
+                bn == "i32-vec-argon2-fill-block")) ||
         (argc == 6 && (bn == "u8-vec-lut256" || bn == "u8-vec-swizzle4")) ||
         (argc == 5 && bn == "u8-vec-copy")) {
         return 0
@@ -803,7 +804,7 @@ func xaAirLRoUpdIdx(_ bn: Any?, _ argc: Any?) -> Any? {
 /// Packed vector kind an xa-air-l-ro-upd-idx builtin updates: i32-vec for the diversity selection, i64-vec for
 /// `i64-vec-ntt`, `i64-vec-pqmul` and `i64-vec-ecc`, u8-vec for `u8-vec-blit-2d` and `u8-vec-copy`, else f64-vec.
 func xaAirLRoUpdBase(_ bn: Any?) -> Any? {
-    if (bn == "f32-vec-rng-select" || bn == "u8-vec-resample-h") {
+    if (bn == "f32-vec-rng-select" || bn == "u8-vec-resample-h" || bn == "i32-vec-argon2-fill-block") {
         return "i32-vec"
     } else if (bn == "u8-vec-blit-2d" ||
         bn == "u8-vec-copy" ||

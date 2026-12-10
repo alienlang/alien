@@ -1,4 +1,4 @@
-// [Alien pure view (cpp) | 242 fns, 0 structs | 0 effectful]
+// [Alien pure view (cpp) | 243 fns, 0 structs | 0 effectful]
 
 #include <any>
 #include <cstddef>
@@ -257,6 +257,12 @@ template <typename A, typename B> inline auto al_shl(const A& a, const B& b) {
   using DA = std::decay_t<A>; using DB = std::decay_t<B>;
   if constexpr (std::is_integral_v<DA> && !std::is_same_v<DA, bool> && std::is_integral_v<DB> && !std::is_same_v<DB, bool>) {
     return al_fx_wrap(static_cast<uint64_t>(static_cast<int64_t>(a)) << (static_cast<uint64_t>(static_cast<int64_t>(b)) & 63ULL));
+  } else { (void)a; (void)b; return AlVal{}; }
+}
+template <typename A, typename B> inline auto al_shr(const A& a, const B& b) {
+  using DA = std::decay_t<A>; using DB = std::decay_t<B>;
+  if constexpr (std::is_integral_v<DA> && !std::is_same_v<DA, bool> && std::is_integral_v<DB> && !std::is_same_v<DB, bool>) {
+    return al_fx_wrap(static_cast<uint64_t>(static_cast<int64_t>(a))) >> (static_cast<uint64_t>(static_cast<int64_t>(b)) & 63ULL);
   } else { (void)a; (void)b; return AlVal{}; }
 }
 template <typename A, typename B> inline auto al_fx_add(const A& a, const B& b) {
@@ -643,19 +649,29 @@ inline std::string al_format_sexp(const AlVal&) { return {}; }
   }
 }
 
-/// Arithmetic right shift by k in 0..63: floor division replicates the sign bit.
+/// Arithmetic right shift by k in 0..63: fixnum shift fast path avoids BigInt division on 61-bit words.
 [[nodiscard]] AlVal xa_air_opt_kb_sar(auto w, int64_t k) {
   if (k == int64_t{0}) {
     return w;
+  } else if (al_truthy(xa_air_l_fixnum_fits(w))) {
+    return al_shr(w, ((k > int64_t{60}) ? int64_t{60} : k));
   } else {
     return al_div(w, xa_air_opt_kb_pow2(k));
   }
 }
 
-/// Logical right shift by k in 0..63 of the unsigned view.
+/// Logical right shift by k in 0..63 of the unsigned view, avoiding BigInt divmod whenever the result fits a fixnum.
 [[nodiscard]] AlVal xa_air_opt_kb_shr(auto w, int64_t k) {
   if (k == int64_t{0}) {
     return w;
+  } else if (al_truthy(xa_air_l_fixnum_fits(w)) && (w >= int64_t{0})) {
+    if (k >= int64_t{60}) {
+      return int64_t{0};
+    } else {
+      return al_shr(w, k);
+    }
+  } else if (al_truthy(xa_air_l_fixnum_fits(w)) && (k >= int64_t{5})) {
+    return al_fx_add(al_shl(int64_t{1}, al_fx_sub(int64_t{64}, k)), al_shr(w, k));
   } else {
     return al_div(xa_air_opt_kb_u64(w), xa_air_opt_kb_pow2(k));
   }
@@ -675,10 +691,22 @@ inline std::string al_format_sexp(const AlVal&) { return {}; }
   }
 }
 
+/// Fixnum trailing-zero counter avoiding BigInt mod/div on 61-bit words.
+// local
+[[nodiscard]] int64_t xa_air_opt_kb_tz_fx(int64_t w, int64_t k) {
+  if (!((w & int64_t{1}) == int64_t{0})) {
+    return k;
+  } else {
+    return xa_air_opt_kb_tz_fx(al_shr(w, int64_t{1}), al_fx_add(k, int64_t{1}));
+  }
+}
+
 /// Number of trailing zero bits of a signed word (64 for zero).
 [[nodiscard]] AlVal xa_air_opt_kb_tz(auto w) {
   if (w == int64_t{0}) {
     return int64_t{64};
+  } else if (al_truthy(xa_air_l_fixnum_fits(w))) {
+    return xa_air_opt_kb_tz_fx(al_narrow<int64_t>(w), int64_t{0});
   } else {
     return xa_air_opt_kb_tz_loop(w, int64_t{0});
   }

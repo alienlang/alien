@@ -1,4 +1,4 @@
-// [Alien pure view (ts) | 219 fns, 0 structs | 0 effectful]
+// [Alien pure view (ts) | 221 fns, 0 structs | 0 effectful]
 // integer model: every Alien integer is a BigInt (123n; exact, arbitrary precision); f64 values are Numbers;
 // mixing the two throws TypeError as in Alien. String(x) prints an integer without the n suffix.
 // Alien semantics helpers used below
@@ -4664,7 +4664,7 @@ export function xaGcdFwd(xs: unknown, i: unknown, gen: unknown, kill: unknown, e
         } else if (al_truthy(al_vec_ref(st, 1n))) {
           return xaGcdFwd(tail(xs), al_wrap((i + 1n)), 0n, 0n, cons([7n, i, 0n], xaGcdFlush(gen, kill, evs)), st);
         } else {
-          return xaGcdFwd(tail(xs), al_wrap((i + 1n)), gen, kill, evs, st);
+          return xaGcdFwd(tail(xs), al_wrap((i + 1n)), 0n, 0n, cons([8n], xaGcdFlush(gen, kill, evs)), st);
         }
       }
       case 7n:
@@ -4906,11 +4906,30 @@ export function xaGcdZeros(k: unknown, acc: unknown): unknown {
 }
 
 /**
+ * Mask of GC slots unconditionally written (and never read before written) in the entry straight-line prefix
+ * before the first label, branch, exit, or safepoint. `evs` is in reverse program order, so the entry prefix
+ * is the final contiguous run of tag-0 `(vec 0 gen kill)` events.
+ */
+export function xaGcdEntryKill(evs: unknown, gen: unknown, kill: unknown): unknown {
+  if ((evs === null)) {
+    return (kill & (gen ^ -1n));
+  } else {
+    const e = head(evs);
+    if ((al_vec_ref(e, 0n) === 0n)) {
+      return xaGcdEntryKill(tail(evs), (al_vec_ref(e, 1n) | (gen & (al_vec_ref(e, 2n) ^ -1n))), (kill | al_vec_ref(e, 2n)));
+    } else {
+      return xaGcdEntryKill(tail(evs), 0n, 0n);
+    }
+  }
+}
+
+/**
  * Decide the count stores over the GC safepoint records in program order. BASE here is the count floor F: the
- * count in [rbp-8] never drops below it and slots below it stay valid (filled by the prologue, always scanned). The
- * count known to be in [rbp-8] is F at every block region start (label) and the stored need after each store; a
- * safepoint whose live slots reach past it stores its need (F or one past its highest live slot) after nil-filling
- * every dead slot between F and the need. Returns the plan ((idx fills count) ...) in ascending instruction order.
+ * count in [rbp-8] never drops below it and slots below it stay valid (filled by the prologue or entry prefix, always
+ * scanned). The count known to be in [rbp-8] is F at every block region start (label) and the stored need after each
+ * store; a safepoint whose live slots reach past it stores its need (F or one past its highest live slot) after
+ * nil-filling every dead slot between `l1` and `nd` (slots < `l1` were already scanned at every earlier safepoint in
+ * this straight-line region, while slots >= `l1` may hold stale pointers from an earlier GC and must be nil-filled).
  */
 export function xaGcdDecide(recs: unknown, l: unknown, rg: unknown, base: unknown, acc: unknown): unknown {
   if ((recs === null)) {
@@ -4924,7 +4943,7 @@ export function xaGcdDecide(recs: unknown, l: unknown, rg: unknown, base: unknow
     if ((l1 >= nd)) {
       return xaGcdDecide(tail(recs), l1, al_vec_ref(rc, 2n), base, acc);
     } else {
-      return xaGcdDecide(tail(recs), nd, al_vec_ref(rc, 2n), base, cons([al_vec_ref(rc, 3n), (xaGcdLowmask(nd) & ((le | xaGcdLowmask(base)) ^ -1n)), nd], acc));
+      return xaGcdDecide(tail(recs), nd, al_vec_ref(rc, 2n), base, cons([al_vec_ref(rc, 3n), (xaGcdLowmask(nd) & ((le | xaGcdLowmask(l1)) ^ -1n)), nd], acc));
     }
   }
 }
@@ -5088,8 +5107,10 @@ export function xaGcdRewrite(xs: unknown, chunks: unknown, i: unknown, plan: unk
  * raising the count above F where needed. nil when F = NS (that is the full prologue). In a function that
  * materializes the address of one of its own labels (a catch landing pad), every call and external jump may also
  * enter every such label.
+ * Extended entry point returning `(initmask plan count ekill)` or nil when the pass declines (`ekill` is the entry
+ * straight-line unconditionally-written slot mask, valid only for suppressing prologue nil-fills below the floor).
  */
-export function xaGcdRun(chunks: unknown, ns: unknown, base: unknown, dnew: unknown, dold: unknown, nogc: unknown, cold: unknown): unknown {
+export function xaGcdRunEx(chunks: unknown, ns: unknown, base: unknown, dnew: unknown, dold: unknown, nogc: unknown, cold: unknown): unknown {
   if (((ns <= base) || (ns > 50n) || (chunks === null))) {
     return null;
   } else {
@@ -5121,20 +5142,37 @@ export function xaGcdRun(chunks: unknown, ns: unknown, base: unknown, dnew: unkn
     } else {
       const nl = al_len(ids);
       const sol = xaGcdSolve(head(fw), nl, hids, vec(...(xaGcdZeros(nl, null))), 0n);
-      const fl = ((sol === null) ? ns : ((!(al_truthy(xaGcdNeedsAboveP(tail(sol), base)))) ? base : (() => {
-        const pos = vec(...(xaGcdLabelPos(head(fw), null)));
-        return xaGcdLoopFloor(tail(sol), cold, xaGcdBackEdges(head(fw), pos, hids, xaGcdIota(nl, null), null), pos, base);
-      })()));
-      if ((fl >= ns)) {
+      if ((sol === null)) {
         return null;
       } else {
-        return [
-          ((xaGcdLowmask(fl) | head(sol)) & (xaGcdLowmask(base) ^ -1n)),
-          xaGcdDecide(tail(sol), fl, -1n, fl, null),
-          fl
-        ];
+        const fl = (
+          (!(al_truthy(xaGcdNeedsAboveP(tail(sol), base))))
+            ? base
+            : (() => {
+              const pos = vec(...(xaGcdLabelPos(head(fw), null)));
+              return xaGcdLoopFloor(tail(sol), cold, xaGcdBackEdges(head(fw), pos, hids, xaGcdIota(nl, null), null), pos, base);
+            })()
+        );
+        const ekill = ((fl <= base) ? 0n : xaGcdEntryKill(head(fw), 0n, 0n));
+        const initm = (((xaGcdLowmask(fl) & (ekill ^ -1n)) | head(sol)) & (xaGcdLowmask(base) ^ -1n));
+        const fullm = (xaGcdLowmask(ns) & (xaGcdLowmask(base) ^ -1n));
+        if (((fl >= ns) && (initm === fullm))) {
+          return null;
+        } else {
+          return [initm, ((fl >= ns) ? null : xaGcdDecide(tail(sol), fl, -1n, fl, null)), fl, ekill];
+        }
       }
     }
+  }
+}
+
+/** Public 3-tuple entry point returning `(initmask plan count)` or nil (see `xa-gcd-run-ex`). */
+export function xaGcdRun(chunks: unknown, ns: unknown, base: unknown, dnew: unknown, dold: unknown, nogc: unknown, cold: unknown): unknown {
+  const r = xaGcdRunEx(chunks, ns, base, dnew, dold, nogc, cold);
+  if ((r === null)) {
+    return null;
+  } else {
+    return [nth(0n, r), nth(1n, r), nth(2n, r)];
   }
 }
 

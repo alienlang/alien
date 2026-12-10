@@ -3917,8 +3917,8 @@ private func xaAirOptSbPeelFwd(_ b: Int64, _ blocks: [Any], _ blkidx: Any?) -> A
     }
 }
 
-/// Matches `B_load` ending in `(l.loadx i8) -> (l.zext i64) -> (l.shl 3) -> [l.fix.word] -> (l.eq _ (i 8*K)) -> br`.
-/// Returns `(b-load K eq-on-hot hot-ref bval-nm bz-nm bsh-nm)` or nil.
+/// Matches `B_load` ending in `(l.loadx i8) -> (l.zext i64) -> [(l.shl 3) -> [l.fix.word]] -> (l.eq _ K|8*K) -> br`.
+/// Returns `(b-load K t-ref f-ref bval-nm bz-nm bsh-nm)` or nil.
 private func xaAirOptSbMatchLoad(_ bLoad: Int64, _ sNm: Any?, _ idxV: Any?, _ trArgs: Any?, _ blocks: [Any], _ blkidx: Any?) -> Any? {
     let lblk = blocks[bLoad]
     let lps = xaAirBlkParams(lblk)
@@ -3941,7 +3941,8 @@ private func xaAirOptSbMatchLoad(_ bLoad: Int64, _ sNm: Any?, _ idxV: Any?, _ tr
         }
     }())
     if (idxRef == nil ||
-        !(ni == 4 || ni == 5) ||
+        ni < 3 ||
+        ni > 5 ||
         tm == nil ||
         !(xaAirOptLicmOpstr(xaAirTermOp(tm)) == "br") ||
         xaAirOptLicmTagP(xaAirBlkAttrs(lblk), "handler") != nil ||
@@ -3950,14 +3951,11 @@ private func xaAirOptSbMatchLoad(_ bLoad: Int64, _ sNm: Any?, _ idxV: Any?, _ tr
     } else {
         let i0 = linsts[0]
         let i1 = linsts[1]
-        let i2 = linsts[2]
         let iCmp = linsts[ni - 1]
         let d0 = xaAirInstDsts(i0)
         let a0 = xaAirInstArgs(i0)
         let d1 = xaAirInstDsts(i1)
         let a1 = xaAirInstArgs(i1)
-        let d2 = xaAirInstDsts(i2)
-        let a2 = xaAirInstArgs(i2)
         let b8 = ({
             if (xaAirOptLicmOpstr(xaAirInstOp(i0)) == "l.loadx" &&
                 pairp(d0) &&
@@ -3990,21 +3988,27 @@ private func xaAirOptSbMatchLoad(_ bLoad: Int64, _ sNm: Any?, _ idxV: Any?, _ tr
             }
         }())
         let bsh = ({
-            if (bz != nil &&
-                xaAirOptLicmOpstr(xaAirInstOp(i2)) == "l.shl" &&
-                pairp(d2) &&
-                d2.1 == nil &&
-                xaListLen(a2) == 2 &&
-                xaAirOptLicmVarP(nth(0, a2)) != nil &&
-                nth(1, nth(0, a2)) == bz &&
-                xaAirOptLoopImm(nth(1, a2)) == 3) {
-                return xaAirVDstName(d2.0)
+            if (bz != nil && ni >= 4) {
+                let i2 = linsts[2]
+                let d2 = xaAirInstDsts(i2)
+                let a2 = xaAirInstArgs(i2)
+                if (xaAirOptLicmOpstr(xaAirInstOp(i2)) == "l.shl" &&
+                    pairp(d2) &&
+                    d2.1 == nil &&
+                    xaListLen(a2) == 2 &&
+                    xaAirOptLicmVarP(nth(0, a2)) != nil &&
+                    nth(1, nth(0, a2)) == bz &&
+                    xaAirOptLoopImm(nth(1, a2)) == 3) {
+                    return xaAirVDstName(d2.0)
+                } else {
+                    return "bad"
+                }
             } else {
                 return nil
             }
         }())
         let bval = ({
-            if (bsh != nil && ni == 5) {
+            if (bsh != nil && !(bsh == "bad") && ni == 5) {
                 let i3 = linsts[3]
                 let d3 = xaAirInstDsts(i3)
                 let a3 = xaAirInstArgs(i3)
@@ -4025,29 +4029,34 @@ private func xaAirOptSbMatchLoad(_ bLoad: Int64, _ sNm: Any?, _ idxV: Any?, _ tr
         let dc = xaAirInstDsts(iCmp)
         let ac = xaAirInstArgs(iCmp)
         let tas = xaAirTermArgs(tm)
-        let k8 = ({
-            if (bsh != nil &&
+        let cvar = ({
+            if (bz != nil &&
+                !(bsh == "bad") &&
                 !(bval == "bad") &&
                 xaAirOptLicmOpstr(xaAirInstOp(iCmp)) == "l.eq" &&
                 pairp(dc) &&
                 dc.1 == nil &&
                 xaListLen(ac) == 2 &&
                 xaAirOptLicmVarP(nth(0, ac)) != nil &&
-                nth(1, nth(0, ac)) == bsh &&
                 xaAirOptLicmVarP(nth(0, tas)) != nil &&
                 nth(1, nth(0, tas)) == xaAirVDstName(dc.0)) {
-                return xaAirOptLoopImm(nth(1, ac))
+                return nth(1, nth(0, ac))
             } else {
                 return nil
             }
         }())
-        if (numberp(k8) &&
-            k8 >= 0 &&
-            k8 <= 2040 &&
-            (k8 % 8) == 0 &&
-            xaAirOptLoopRefP(nth(1, tas)) != nil &&
-            xaAirOptLoopRefP(nth(2, tas)) != nil) {
-            return [bLoad, k8 >> 3, nth(1, tas), nth(2, tas), bval, bz, bsh]
+        let kv = ({
+            let imm = (cvar == nil ? nil : xaAirOptLoopImm(nth(1, ac)))
+            if (bsh != nil && cvar == bsh && numberp(imm) && imm >= 0 && imm <= 2040 && (imm % 8) == 0) {
+                return imm >> 3
+            } else if (cvar == bz && numberp(imm) && imm >= 0 && imm <= 255) {
+                return imm
+            } else {
+                return nil
+            }
+        }())
+        if (numberp(kv) && xaAirOptLoopRefP(nth(1, tas)) != nil && xaAirOptLoopRefP(nth(2, tas)) != nil) {
+            return [bLoad, kv, nth(1, tas), nth(2, tas), bval, bz, bsh]
         } else {
             return nil
         }

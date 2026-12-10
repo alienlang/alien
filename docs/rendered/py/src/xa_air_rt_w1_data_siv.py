@@ -3422,7 +3422,7 @@ def xa_air_rt_w1d_keccak_avx512():
         ]
     ]
 
-# Portable fallback stubs for the five x86-64 SIMD leaves (return -1 / 0 -> callers take AVX2/A64/SW paths).
+# Portable fallback stubs for the seven x86-64 SIMD leaves (return -1 / 0 -> callers take AVX2/A64/SW paths).
 def xa_air_rt_w1d_simd_x64_stubs():
     return [
         [
@@ -3470,6 +3470,34 @@ def xa_air_rt_w1d_simd_x64_stubs():
                 [sym("nblk"), sym("i64")],
                 [sym("rate"), sym("i64")],
                 [sym("rcp"), sym("i64")]
+            ],
+            sym("->"),
+            [sym("i64")],
+            [sym("attrs"), sym("noguard")],
+            [sym("ret"), 0]
+        ],
+        [
+            sym("routine"),
+            "rt_argon2_fill_block_avx512",
+            [
+                [sym("dstp"), sym("i64")],
+                [sym("prevp"), sym("i64")],
+                [sym("refp"), sym("i64")],
+                [sym("xorp"), sym("i64")]
+            ],
+            sym("->"),
+            [sym("i64")],
+            [sym("attrs"), sym("noguard")],
+            [sym("ret"), 0]
+        ],
+        [
+            sym("routine"),
+            "rt_argon2_fill_block_avx2",
+            [
+                [sym("dstp"), sym("i64")],
+                [sym("prevp"), sym("i64")],
+                [sym("refp"), sym("i64")],
+                [sym("xorp"), sym("i64")]
             ],
             sym("->"),
             [sym("i64")],

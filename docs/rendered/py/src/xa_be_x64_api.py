@@ -2388,24 +2388,34 @@ def xa_be_x64_gcd(ir, fr, cmod_in, cmod_out, cold_first):
         dyn = (
             None
             if (sp is None)
-            else xa_gcd_run([body_gcd], n_tot, k, xa_cmod_xcmdata(cmod_out), xa_cmod_xcmdata(cmod_in), {}, cold_idx)
+            else xa_gcd_run_ex(
+                [body_gcd],
+                n_tot,
+                k,
+                xa_cmod_xcmdata(cmod_out),
+                xa_cmod_xcmdata(cmod_in),
+                {},
+                cold_idx
+            )
         )
         if (dyn is None):
             return ir
         else:
             fl0 = nth(2, dyn)
             plan0 = nth(1, dyn)
+            ekill = nth(3, dyn)
             fl = xa_be_x64_gcd_safe_floor(body_gcd, cold_idx, plan0, fl0, n_tot)
-            if (fl >= n_tot):
+            init0 = head(dyn)
+            initm = (
+                init0
+                if al_num_eq(fl, fl0)
+                else (((xa_gcd_lowmask(fl) & (ekill ^ -1)) | init0) & (xa_gcd_lowmask(k) ^ -1))
+            )
+            fullm = (xa_gcd_lowmask(n_tot) & (xa_gcd_lowmask(k) ^ -1))
+            if ((fl >= n_tot) and al_num_eq(initm, fullm)):
                 return ir
             else:
-                init0 = head(dyn)
-                initm = (init0 if al_num_eq(fl, fl0) else ((xa_gcd_lowmask(fl) | init0) & (xa_gcd_lowmask(k) ^ -1)))
-                plan = (
-                    plan0
-                    if al_num_eq(fl, fl0)
-                    else xa_be_x64_gcd_filter_plan(plan0, fl, (xa_gcd_lowmask(fl) ^ -1), None)
-                )
+                plan = (None if (fl >= n_tot) else (plan0 if al_num_eq(fl, fl0) else xa_be_x64_gcd_filter_plan(plan0, fl, (xa_gcd_lowmask(fl) ^ -1), None)))
                 sub = al_wrap((al_wrap((8 * al_wrap((n_tot - k)))) + nth(1, sp)))
                 pre = xa_be_x64_gcd_set_count(nth(0, sp), k, fl, None)
                 acc = (cons([12, 4, sub], pre) if (sub > 0) else pre)

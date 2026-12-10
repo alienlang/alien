@@ -3880,7 +3880,7 @@ fn xa_air_rt_w1d_keccak_avx512() -> Val {
     ]
 }
 
-/// Portable fallback stubs for the five x86-64 SIMD leaves (return -1 / 0 -> callers take AVX2/A64/SW paths).
+/// Portable fallback stubs for the seven x86-64 SIMD leaves (return -1 / 0 -> callers take AVX2/A64/SW paths).
 pub fn xa_air_rt_w1d_simd_x64_stubs() -> Val {
     vec![
         vec![
@@ -3933,6 +3933,34 @@ pub fn xa_air_rt_w1d_simd_x64_stubs() -> Val {
                 vec![sym("nblk"), sym("i64")],
                 vec![sym("rate"), sym("i64")],
                 vec![sym("rcp"), sym("i64")]
+            ],
+            sym("->"),
+            vec![sym("i64")],
+            vec![sym("attrs"), sym("noguard")],
+            vec![sym("ret"), 0]
+        ],
+        vec![
+            sym("routine"),
+            "rt_argon2_fill_block_avx512",
+            vec![
+                vec![sym("dstp"), sym("i64")],
+                vec![sym("prevp"), sym("i64")],
+                vec![sym("refp"), sym("i64")],
+                vec![sym("xorp"), sym("i64")]
+            ],
+            sym("->"),
+            vec![sym("i64")],
+            vec![sym("attrs"), sym("noguard")],
+            vec![sym("ret"), 0]
+        ],
+        vec![
+            sym("routine"),
+            "rt_argon2_fill_block_avx2",
+            vec![
+                vec![sym("dstp"), sym("i64")],
+                vec![sym("prevp"), sym("i64")],
+                vec![sym("refp"), sym("i64")],
+                vec![sym("xorp"), sym("i64")]
             ],
             sym("->"),
             vec![sym("i64")],

@@ -180,38 +180,40 @@ pub fn xa_air_rt_add_tramp_lbls(m: Val) -> Val {
     let __th_18 = xa_sb_put("rt_aead_chacha20_avx2", vec!["rt_aead_chacha20_avx2", None, 1], __th_17);
     let __th_19 = xa_sb_put("rt_aead_chacha20_avx512", vec!["rt_aead_chacha20_avx512", None, 1], __th_18);
     let __th_20 = xa_sb_put("rt_aead_aes256_gcm_siv_hw", vec!["rt_aead_aes256_gcm_siv_hw", None, 1], __th_19);
-    let __th_21 = xa_sb_put("rt_sha512_hw_probe", vec!["rt_sha512_hw_probe", None, 1], __th_20);
-    let __th_22 = xa_sb_put("rt_sha512_blocks_hw", vec!["rt_sha512_blocks_hw", None, 4], __th_21);
-    let __th_23 = xa_sb_put("rt_sha512_blocks_avx512", vec!["rt_sha512_blocks_avx512", None, 4], __th_22);
-    let __th_24 = xa_sb_put("rt_pqc_hw_probe", vec!["rt_pqc_hw_probe", None, 1], __th_23);
-    let __th_25 = xa_sb_put("rt_keccak4x_hw", vec!["rt_keccak4x_hw", None, 2], __th_24);
-    let __th_26 = xa_sb_put("rt_keccak1x_hw", vec!["rt_keccak1x_hw", None, 2], __th_25);
-    let __th_27 = xa_sb_put("rt_keccak1x_avx512", vec!["rt_keccak1x_avx512", None, 2], __th_26);
-    let __th_28 = xa_sb_put("rt_keccak1x_absorb_avx512", vec!["rt_keccak1x_absorb_avx512", None, 5], __th_27);
-    let __th_29 = xa_sb_put("rt_pqmul_avx2", vec!["rt_pqmul_avx2", None, 6], __th_28);
-    let __th_30 = xa_sb_put("rt_ntt_avx2", vec!["rt_ntt_avx2", None, 4], __th_29);
-    let __th_31 = xa_sb_put("rt_ecc_hw_probe", vec!["rt_ecc_hw_probe", None, 1], __th_30);
-    let __th_32 = xa_sb_put("rt_fe25519_mul_hw", vec!["rt_fe25519_mul_hw", None, 3], __th_31);
-    let __th_33 = xa_sb_put("rt_fe25519_sq_hw", vec!["rt_fe25519_sq_hw", None, 3], __th_32);
-    let __th_34 = xa_sb_put("rt_p256_mont_mul_hw", vec!["rt_p256_mont_mul_hw", None, 3], __th_33);
-    let __th_35 = xa_sb_put("rt_p256_mont_sq_hw", vec!["rt_p256_mont_sq_hw", None, 3], __th_34);
-    let __th_36 = xa_sb_put("rt_fe25519_add_hw", vec!["rt_fe25519_add_hw", None, 3], __th_35);
-    let __th_37 = xa_sb_put("rt_fe25519_sub_hw", vec!["rt_fe25519_sub_hw", None, 3], __th_36);
-    let __th_38 = xa_sb_put("rt_p256_add_hw", vec!["rt_p256_add_hw", None, 3], __th_37);
-    let __th_39 = xa_sb_put("rt_p256_sub_hw", vec!["rt_p256_sub_hw", None, 3], __th_38);
-    let __th_40 = xa_sb_put("rt_p256_dbl_hw", vec!["rt_p256_dbl_hw", None, 2], __th_39);
-    let __th_41 = xa_sb_put("rt_p256_madd_hw", vec!["rt_p256_madd_hw", None, 4], __th_40);
-    let __th_42 = xa_sb_put("rt_fe25519_ed_dbl_hw", vec!["rt_fe25519_ed_dbl_hw", None, 3], __th_41);
-    let __th_43 = xa_sb_put("rt_fe25519_ed_add_hw", vec!["rt_fe25519_ed_add_hw", None, 4], __th_42);
-    let __th_44 = xa_sb_put("rt_ecc_lookup_hw", vec!["rt_ecc_lookup_hw", None, 5], __th_43);
-    let __th_45 = xa_sb_put("rt_modexp_hw_probe", vec!["rt_modexp_hw_probe", None, 1], __th_44);
-    let __th_46 = xa_sb_put("rt_mont_mul_hw", vec!["rt_mont_mul_hw", None, 6], __th_45);
-    let __th_47 = xa_sb_put("rt_mont_sqr_hw", vec!["rt_mont_sqr_hw", None, 6], __th_46);
-    let __th_48 = xa_sb_put("rt_mont_gather_hw", vec!["rt_mont_gather_hw", None, 4], __th_47);
-    let __th_49 = xa_sb_put("rt_mont_rmodn_hw", vec!["rt_mont_rmodn_hw", None, 4], __th_48);
-    let __th_50 = xa_sb_put("rt_ffi_bmi2_probe", vec!["rt_ffi_bmi2_probe", None, 1], __th_49);
-    let __th_51 = xa_sb_put("rt_ffi_leb128_dec_bmi2", vec!["rt_ffi_leb128_dec_bmi2", None, 5], __th_50);
-    xa_sb_put("rt_ffi_leb128_enc_bmi2", vec!["rt_ffi_leb128_enc_bmi2", None, 5], __th_51)
+    let __th_21 = xa_sb_put("rt_argon2_fill_block_avx512", vec!["rt_argon2_fill_block_avx512", None, 4], __th_20);
+    let __th_22 = xa_sb_put("rt_argon2_fill_block_avx2", vec!["rt_argon2_fill_block_avx2", None, 4], __th_21);
+    let __th_23 = xa_sb_put("rt_sha512_hw_probe", vec!["rt_sha512_hw_probe", None, 1], __th_22);
+    let __th_24 = xa_sb_put("rt_sha512_blocks_hw", vec!["rt_sha512_blocks_hw", None, 4], __th_23);
+    let __th_25 = xa_sb_put("rt_sha512_blocks_avx512", vec!["rt_sha512_blocks_avx512", None, 4], __th_24);
+    let __th_26 = xa_sb_put("rt_pqc_hw_probe", vec!["rt_pqc_hw_probe", None, 1], __th_25);
+    let __th_27 = xa_sb_put("rt_keccak4x_hw", vec!["rt_keccak4x_hw", None, 2], __th_26);
+    let __th_28 = xa_sb_put("rt_keccak1x_hw", vec!["rt_keccak1x_hw", None, 2], __th_27);
+    let __th_29 = xa_sb_put("rt_keccak1x_avx512", vec!["rt_keccak1x_avx512", None, 2], __th_28);
+    let __th_30 = xa_sb_put("rt_keccak1x_absorb_avx512", vec!["rt_keccak1x_absorb_avx512", None, 5], __th_29);
+    let __th_31 = xa_sb_put("rt_pqmul_avx2", vec!["rt_pqmul_avx2", None, 6], __th_30);
+    let __th_32 = xa_sb_put("rt_ntt_avx2", vec!["rt_ntt_avx2", None, 4], __th_31);
+    let __th_33 = xa_sb_put("rt_ecc_hw_probe", vec!["rt_ecc_hw_probe", None, 1], __th_32);
+    let __th_34 = xa_sb_put("rt_fe25519_mul_hw", vec!["rt_fe25519_mul_hw", None, 3], __th_33);
+    let __th_35 = xa_sb_put("rt_fe25519_sq_hw", vec!["rt_fe25519_sq_hw", None, 3], __th_34);
+    let __th_36 = xa_sb_put("rt_p256_mont_mul_hw", vec!["rt_p256_mont_mul_hw", None, 3], __th_35);
+    let __th_37 = xa_sb_put("rt_p256_mont_sq_hw", vec!["rt_p256_mont_sq_hw", None, 3], __th_36);
+    let __th_38 = xa_sb_put("rt_fe25519_add_hw", vec!["rt_fe25519_add_hw", None, 3], __th_37);
+    let __th_39 = xa_sb_put("rt_fe25519_sub_hw", vec!["rt_fe25519_sub_hw", None, 3], __th_38);
+    let __th_40 = xa_sb_put("rt_p256_add_hw", vec!["rt_p256_add_hw", None, 3], __th_39);
+    let __th_41 = xa_sb_put("rt_p256_sub_hw", vec!["rt_p256_sub_hw", None, 3], __th_40);
+    let __th_42 = xa_sb_put("rt_p256_dbl_hw", vec!["rt_p256_dbl_hw", None, 2], __th_41);
+    let __th_43 = xa_sb_put("rt_p256_madd_hw", vec!["rt_p256_madd_hw", None, 4], __th_42);
+    let __th_44 = xa_sb_put("rt_fe25519_ed_dbl_hw", vec!["rt_fe25519_ed_dbl_hw", None, 3], __th_43);
+    let __th_45 = xa_sb_put("rt_fe25519_ed_add_hw", vec!["rt_fe25519_ed_add_hw", None, 4], __th_44);
+    let __th_46 = xa_sb_put("rt_ecc_lookup_hw", vec!["rt_ecc_lookup_hw", None, 5], __th_45);
+    let __th_47 = xa_sb_put("rt_modexp_hw_probe", vec!["rt_modexp_hw_probe", None, 1], __th_46);
+    let __th_48 = xa_sb_put("rt_mont_mul_hw", vec!["rt_mont_mul_hw", None, 6], __th_47);
+    let __th_49 = xa_sb_put("rt_mont_sqr_hw", vec!["rt_mont_sqr_hw", None, 6], __th_48);
+    let __th_50 = xa_sb_put("rt_mont_gather_hw", vec!["rt_mont_gather_hw", None, 4], __th_49);
+    let __th_51 = xa_sb_put("rt_mont_rmodn_hw", vec!["rt_mont_rmodn_hw", None, 4], __th_50);
+    let __th_52 = xa_sb_put("rt_ffi_bmi2_probe", vec!["rt_ffi_bmi2_probe", None, 1], __th_51);
+    let __th_53 = xa_sb_put("rt_ffi_leb128_dec_bmi2", vec!["rt_ffi_leb128_dec_bmi2", None, 5], __th_52);
+    xa_sb_put("rt_ffi_leb128_enc_bmi2", vec!["rt_ffi_leb128_enc_bmi2", None, 5], __th_53)
 }
 
 /// True when `target` uses x86-64 SysV ABI (where hand-assembled AEAD HW leaves are linked in `xa_comp_mod_m4b`).
@@ -589,6 +591,7 @@ fn xa_air_rt_bclo_table_a() -> Val {
         vec!["i32_vec_add", 2],
         vec!["i32_vec_dot", 2],
         vec!["i32_vec_sum", 1],
+        vec!["i32_vec_argon2_fill_block", 7],
         vec!["u8_vec_make", 2],
         vec!["u8_vec_from_list", 1],
         vec!["u8_vecp", 1],
@@ -4069,6 +4072,8 @@ pub fn xa_air_rt_jit_syms_from(lmap: Val) -> Val {
         "rt_aead_chacha20_avx2",
         "rt_aead_chacha20_avx512",
         "rt_aead_aes256_gcm_siv_hw",
+        "rt_argon2_fill_block_avx512",
+        "rt_argon2_fill_block_avx2",
         "rt_sha512_hw_probe",
         "rt_sha512_blocks_hw",
         "rt_sha512_blocks_avx512",

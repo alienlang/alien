@@ -969,7 +969,8 @@ xa_air_l_ro_upd_idx(Bn, Argc) ->
                     ((Bn =:= "u8-vec-deinterleave") orelse
                         (Bn =:= "u8-vec-interleave") orelse
                         (Bn =:= "secret-slot-aead-seal-into") orelse
-                        (Bn =:= "secret-slot-aead-open-into"))) orelse
+                        (Bn =:= "secret-slot-aead-open-into") orelse
+                        (Bn =:= "i32-vec-argon2-fill-block"))) orelse
                 ((Argc =:= 6) andalso ((Bn =:= "u8-vec-lut256") orelse (Bn =:= "u8-vec-swizzle4"))) orelse
                 ((Argc =:= 5) andalso (Bn =:= "u8-vec-copy"))) of
                 true -> 0;
@@ -998,7 +999,9 @@ xa_air_l_ro_upd_idx(Bn, Argc) ->
 %% Packed vector kind an xa-air-l-ro-upd-idx builtin updates: i32-vec for the diversity selection, i64-vec for
 %% `i64-vec-ntt`, `i64-vec-pqmul` and `i64-vec-ecc`, u8-vec for `u8-vec-blit-2d` and `u8-vec-copy`, else f64-vec.
 xa_air_l_ro_upd_base(Bn) ->
-    case ((Bn =:= "f32-vec-rng-select") orelse (Bn =:= "u8-vec-resample-h")) of
+    case ((Bn =:= "f32-vec-rng-select") orelse
+        (Bn =:= "u8-vec-resample-h") orelse
+        (Bn =:= "i32-vec-argon2-fill-block")) of
         true -> "i32-vec";
         false -> case ((Bn =:= "u8-vec-blit-2d") orelse
             (Bn =:= "u8-vec-copy") orelse

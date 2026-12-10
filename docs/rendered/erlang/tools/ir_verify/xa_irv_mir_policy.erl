@@ -1299,7 +1299,7 @@ xav_amir_rt_arity_b_lo(Nm, C5) ->
                     true -> 4;
                     false -> case ((Nm =:= "rt_b_i32_vec_mask_range") orelse (Nm =:= "rt_b_i32_vec_filter_range")) of
                         true -> 5;
-                        false -> case (Nm =:= "rt_b_i32_vec_pack_cond") of
+                        false -> case ((Nm =:= "rt_b_i32_vec_pack_cond") orelse (Nm =:= "rt_b_i32_vec_argon2_fill_block")) of
                             true -> 6;
                             false -> case (al_truthy(xav_str_starts_with_p(Nm, "rt_b_i64_vec_")) orelse
                                 al_truthy(xav_str_starts_with_p(Nm, "rt_b_i32_vec_"))) of

@@ -442,6 +442,7 @@ function xa_run_tests_lib__xrtFmtCheckTestFilesA() {
     "tests/multi_target/r2_r3_crc32_adler32_test.aln",
     "tests/multi_target/r1_u8_vec_word_copy_fill_test.aln",
     "tests/multi_target/o2_licm_loopsroa_soundness_test.aln",
+    "tests/multi_target/o2_gvn_shl3_gcd_opt_test.aln",
     "tests/multi_target/x64_uarch_codegen_test.aln",
     "tests/multi_target/gc_los_nonmoving_test.aln",
     "tests/multi_target/rt_hamt_str_perf_test.aln",

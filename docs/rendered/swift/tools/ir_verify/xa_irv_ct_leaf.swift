@@ -1164,6 +1164,8 @@ func xclPolicy(_ arch: String, _ name: String) -> Any? {
                 ["rt_aead_chacha20_avx2", 1, 1],
                 ["rt_aead_chacha20_avx512", 1, 1],
                 ["rt_aead_aes256_gcm_siv_hw", 1, 1],
+                ["rt_argon2_fill_block_avx512", 2, 0],
+                ["rt_argon2_fill_block_avx2", 2, 0],
                 ["rt_sha512_blocks_hw", 2, 0],
                 ["rt_sha512_blocks_avx512", 2, 0],
                 ["rt_keccak1x_hw", 2, 0],
@@ -1232,6 +1234,8 @@ func xclKnownLeaves(_ arch: String) -> Any? {
                 "rt_aead_chacha20_avx2",
                 "rt_aead_chacha20_avx512",
                 "rt_aead_aes256_gcm_siv_hw",
+                "rt_argon2_fill_block_avx512",
+                "rt_argon2_fill_block_avx2",
                 "rt_sha512_blocks_hw",
                 "rt_sha512_blocks_avx512",
                 "rt_keccak1x_hw",
@@ -2602,6 +2606,8 @@ func xclEvexForm(_ mm: Int64, _ pp: Int64, _ o: Int64, _ ll: Int64, _ w: Int64) 
     } else if (mm == 3 && pp == 1) {
         if member(o, [68, 37, 67, 3, 15]) != nil {
             return (1, fv)
+        } else if (o == 0 && ll > 0 && w1 != nil) {
+            return (2, fv)
         } else if o == 56 {
             return (1, 16)
         } else if o == 58 {

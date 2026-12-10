@@ -1,6 +1,6 @@
-% [Alien pure view (erlang) | 219 fns, 0 structs | 0 effectful]
+% [Alien pure view (erlang) | 221 fns, 0 structs | 0 effectful]
 -module(alien_mod).
--export([xa_cat3/3, xa_cat4/4, xa_cat5/5, xa_join_pass/2, xa_join_chunks/1, xa_join_rev/1, xa_rev_prepend/2, xa_append_fast/2, xa_list_len/1, xa_op_id_bad/1, xa_x64_mir_unknown_err/1, xa_op_id_a/1, xa_op_id_c/1, xa_op_id_m/1, xa_op_id_m2/1, xa_op_id_p/1, xa_op_id_s/1, xa_op_id_v/1, xa_op_id_v2/1, xa_op_id/1, xa_norm_insts_loop/2, xa_has_str_op_p/1, xa_norm_insts/1, xa_op0/2, xa_op1/3, xa_op2/4, xa_op3/5, xa_asm_is_xa_sym_p/1, xa_asm_forbid_nested_p/1, xa_asm_proper_list_p/1, xa_asm_step/1, xa_asm_steps_loop/2, xa_emit_step/1, xa_emit_steps_loop/2, xa_sys_memq/2, xa_rt_pro_loop/2, xa_rt_pro_push7_loop/2, xa_rt_pro_slots/2, xa_rt_pro_with/3, xa_rt_epi_onto/1, xa_rt_data_cstr/3, xa_rt_data_packed_cstr/3, xa_rt_data_q/3, xa_slot_off/1, xa_frame_max_slots/0, xa_frame_slots_check/1, xa_init_qvec_slot_budget/0, xa_init_qvec_staged_p/2, xa_rt_data_bclo/4, xa_rt_act_emit_u32s_onto/2, xa_rt_act_sha_k_list/0, xa_rt_act_emit_shani_group_onto/2, xa_rt_act_emit_shani_groups_loop/2, xa_rt_act_emit_shani_64rounds_onto/1, xa_rt_crc32c_q_bytes/0, xa_rt_crc32c_b_bytes/0, xa_rt_crc32c_hw_onto/1, xa_rt_crc32c_detect_onto/1, xa_str_cmp_rev/3, xa_str_cmp/2, xa_max2/2, xa_avl_put/3, xa_avl_get/2, xa_sb_get/2, xa_sb_put/3, xa_sb_get_val/2, xa_sb_has_p/2, xa_lbl_put/3, xa_reg_name/1, xa_reg8_name/1, xa_reg32_name/1, xa_reg16_name/1, xa_xmm_name/1, xa_ymm_name/1, xa_cc_code/1, xa_hex_byte/1, xa_hex_zeros_loop/2, xa_hex_str_loop/4, xa_hex_ascii/1, xa_pk1/1, xa_pk2/2, xa_pk3/3, xa_pk4/4, xa_pk5/5, xa_pk6/6, xa_pk_u32/1, xa_pk1_u32/2, xa_pk2_u32/3, xa_pk3_u32/4, xa_push_u64_raw/2, xa_push_nops_raw/2, xa_u32_fits/1, xa_i32_fits/1, xa_chk_i32/2, xa_i8_fits/1, xa_reg_hi/1, xa_reg_lo/1, xa_rex/4, xa_rex_w1/2, xa_rex_rb/3, xa_rex_b/1, xa_modrm/3, xa_peep_emit/2, xa_peep_fold_movmov/3, xa_peep_fold_pp/3, xa_peep_fold_storeload/3, xa_peep_nop_p/1, xa_peep_loop/2, xa_peephole/1, xa_o2_branch_to_p/2, xa_o2_overwrites_reg_p/2, xa_o2_skip_labels/1, xa_o2_fwd_alist_to_map/2, xa_o2_fwd_put/4, xa_o2_build_fwd_loop/3, xa_o2_resolve_lbl/4, xa_o2_thread_inst/2, xa_peep_fwd_dst/1, xa_peep_fwd_find/4, xa_peep_fwd_storeload2/2, xa_peep_o2_fold_lea/5, xa_peep_op_modifies_reg_p/2, xa_peep_eflags_safe_next_p/1, xa_peep_eflags_dead_p/2, xa_peep_next_real_ins/1, xa_peep_o2_dead_before_store/4, xa_peep_o2_zero_ri/3, xa_peep_o2_emit/3, xa_peep_o2_emit_lbl/3, xa_peep_o2_copy3_src_p/1, xa_peep_o2_copy3_rewrite/2, xa_peep_o2_alu_ri_p/1, xa_peep_o2_emit_copy3/4, xa_peep_o2_fold_movmov/4, xa_peep_o2_fold_pp/4, xa_peep_o2_fold_storeload/4, xa_peep_o2_pass_chg/1, xa_peep_o2_pass/1, xa_peephole_o2/1, xa_gcd_lowmask/1, xa_gcd_hibit/2, xa_gcd_memop/1, xa_gcd_regpos/1, xa_gcd_reg_at_p/3, xa_gcd_range_mask/3, xa_gcd_window_ok_p/2, xa_gcd_scratch_reg_p/1, xa_gcd_jtables/3, xa_gcd_new_data/3, xa_gcd_label_ids/6, xa_gcd_local_ids/3, xa_gcd_jt_touch_p/2, xa_gcd_jt_gap_ok_p/4, xa_gcd_jt_match_p/2, xa_gcd_table_ids/3, xa_gcd_flush/3, xa_gcd_fwd_rbp/6, xa_gcd_fwd_mem/5, xa_gcd_fwd_gen/6, xa_gcd_fwd_exit/6, xa_gcd_fwd/6, xa_gcd_lv/4, xa_gcd_lv_union/6, xa_gcd_iota/2, xa_gcd_bwd/6, xa_gcd_solve/5, xa_gcd_zeros/2, xa_gcd_decide/5, xa_gcd_emit_fills/3, xa_gcd_label_pos/2, xa_gcd_min_back/4, xa_gcd_back_edges/5, xa_gcd_loop_head_p/3, xa_gcd_loop_floor/5, xa_gcd_needs_above_p/2, xa_gcd_rewrite/5, xa_gcd_run/7, xa_gas_mem/2, xa_gas_idxmem_disp/4, xa_gas_bytes_loop/4, xa_gas_alu_op/1, xa_gas_ascii/1, xa_gas_lbl/1, xa_gas_inst/1, xa_gas_movsx_rr/3, xa_gas_rm/4, xa_gas_learm/3, xa_gas_mr/4, xa_gas_rx_disp/7, xa_gas_xidx/3, xa_gas_vsib/1, xa_gas_xr_disp/6, xa_gas_movzxrm/3, xa_gas_xm/5, xa_gas_movdquxm/3, xa_gas_movsdxm/3, xa_gas_xx/3, xa_gas_ym/5, xa_gas_yyy/4, xa_gas_xxx/4, xa_gas_fpx/2, xa_gas_alu_line/3, xa_emit_gas_loop/2, xa_emit_gas/3]).
+-export([xa_cat3/3, xa_cat4/4, xa_cat5/5, xa_join_pass/2, xa_join_chunks/1, xa_join_rev/1, xa_rev_prepend/2, xa_append_fast/2, xa_list_len/1, xa_op_id_bad/1, xa_x64_mir_unknown_err/1, xa_op_id_a/1, xa_op_id_c/1, xa_op_id_m/1, xa_op_id_m2/1, xa_op_id_p/1, xa_op_id_s/1, xa_op_id_v/1, xa_op_id_v2/1, xa_op_id/1, xa_norm_insts_loop/2, xa_has_str_op_p/1, xa_norm_insts/1, xa_op0/2, xa_op1/3, xa_op2/4, xa_op3/5, xa_asm_is_xa_sym_p/1, xa_asm_forbid_nested_p/1, xa_asm_proper_list_p/1, xa_asm_step/1, xa_asm_steps_loop/2, xa_emit_step/1, xa_emit_steps_loop/2, xa_sys_memq/2, xa_rt_pro_loop/2, xa_rt_pro_push7_loop/2, xa_rt_pro_slots/2, xa_rt_pro_with/3, xa_rt_epi_onto/1, xa_rt_data_cstr/3, xa_rt_data_packed_cstr/3, xa_rt_data_q/3, xa_slot_off/1, xa_frame_max_slots/0, xa_frame_slots_check/1, xa_init_qvec_slot_budget/0, xa_init_qvec_staged_p/2, xa_rt_data_bclo/4, xa_rt_act_emit_u32s_onto/2, xa_rt_act_sha_k_list/0, xa_rt_act_emit_shani_group_onto/2, xa_rt_act_emit_shani_groups_loop/2, xa_rt_act_emit_shani_64rounds_onto/1, xa_rt_crc32c_q_bytes/0, xa_rt_crc32c_b_bytes/0, xa_rt_crc32c_hw_onto/1, xa_rt_crc32c_detect_onto/1, xa_str_cmp_rev/3, xa_str_cmp/2, xa_max2/2, xa_avl_put/3, xa_avl_get/2, xa_sb_get/2, xa_sb_put/3, xa_sb_get_val/2, xa_sb_has_p/2, xa_lbl_put/3, xa_reg_name/1, xa_reg8_name/1, xa_reg32_name/1, xa_reg16_name/1, xa_xmm_name/1, xa_ymm_name/1, xa_cc_code/1, xa_hex_byte/1, xa_hex_zeros_loop/2, xa_hex_str_loop/4, xa_hex_ascii/1, xa_pk1/1, xa_pk2/2, xa_pk3/3, xa_pk4/4, xa_pk5/5, xa_pk6/6, xa_pk_u32/1, xa_pk1_u32/2, xa_pk2_u32/3, xa_pk3_u32/4, xa_push_u64_raw/2, xa_push_nops_raw/2, xa_u32_fits/1, xa_i32_fits/1, xa_chk_i32/2, xa_i8_fits/1, xa_reg_hi/1, xa_reg_lo/1, xa_rex/4, xa_rex_w1/2, xa_rex_rb/3, xa_rex_b/1, xa_modrm/3, xa_peep_emit/2, xa_peep_fold_movmov/3, xa_peep_fold_pp/3, xa_peep_fold_storeload/3, xa_peep_nop_p/1, xa_peep_loop/2, xa_peephole/1, xa_o2_branch_to_p/2, xa_o2_overwrites_reg_p/2, xa_o2_skip_labels/1, xa_o2_fwd_alist_to_map/2, xa_o2_fwd_put/4, xa_o2_build_fwd_loop/3, xa_o2_resolve_lbl/4, xa_o2_thread_inst/2, xa_peep_fwd_dst/1, xa_peep_fwd_find/4, xa_peep_fwd_storeload2/2, xa_peep_o2_fold_lea/5, xa_peep_op_modifies_reg_p/2, xa_peep_eflags_safe_next_p/1, xa_peep_eflags_dead_p/2, xa_peep_next_real_ins/1, xa_peep_o2_dead_before_store/4, xa_peep_o2_zero_ri/3, xa_peep_o2_emit/3, xa_peep_o2_emit_lbl/3, xa_peep_o2_copy3_src_p/1, xa_peep_o2_copy3_rewrite/2, xa_peep_o2_alu_ri_p/1, xa_peep_o2_emit_copy3/4, xa_peep_o2_fold_movmov/4, xa_peep_o2_fold_pp/4, xa_peep_o2_fold_storeload/4, xa_peep_o2_pass_chg/1, xa_peep_o2_pass/1, xa_peephole_o2/1, xa_gcd_lowmask/1, xa_gcd_hibit/2, xa_gcd_memop/1, xa_gcd_regpos/1, xa_gcd_reg_at_p/3, xa_gcd_range_mask/3, xa_gcd_window_ok_p/2, xa_gcd_scratch_reg_p/1, xa_gcd_jtables/3, xa_gcd_new_data/3, xa_gcd_label_ids/6, xa_gcd_local_ids/3, xa_gcd_jt_touch_p/2, xa_gcd_jt_gap_ok_p/4, xa_gcd_jt_match_p/2, xa_gcd_table_ids/3, xa_gcd_flush/3, xa_gcd_fwd_rbp/6, xa_gcd_fwd_mem/5, xa_gcd_fwd_gen/6, xa_gcd_fwd_exit/6, xa_gcd_fwd/6, xa_gcd_lv/4, xa_gcd_lv_union/6, xa_gcd_iota/2, xa_gcd_bwd/6, xa_gcd_solve/5, xa_gcd_zeros/2, xa_gcd_entry_kill/3, xa_gcd_decide/5, xa_gcd_emit_fills/3, xa_gcd_label_pos/2, xa_gcd_min_back/4, xa_gcd_back_edges/5, xa_gcd_loop_head_p/3, xa_gcd_loop_floor/5, xa_gcd_needs_above_p/2, xa_gcd_rewrite/5, xa_gcd_run_ex/7, xa_gcd_run/7, xa_gas_mem/2, xa_gas_idxmem_disp/4, xa_gas_bytes_loop/4, xa_gas_alu_op/1, xa_gas_ascii/1, xa_gas_lbl/1, xa_gas_inst/1, xa_gas_movsx_rr/3, xa_gas_rm/4, xa_gas_learm/3, xa_gas_mr/4, xa_gas_rx_disp/7, xa_gas_xidx/3, xa_gas_vsib/1, xa_gas_xr_disp/6, xa_gas_movzxrm/3, xa_gas_xm/5, xa_gas_movdquxm/3, xa_gas_movsdxm/3, xa_gas_xx/3, xa_gas_ym/5, xa_gas_yyy/4, xa_gas_xxx/4, xa_gas_fpx/2, xa_gas_alu_line/3, xa_emit_gas_loop/2, xa_emit_gas/3]).
 -export_type([xa_ir_str_list/0, xa_ir_int_list/0, xa_ir_str_pair/0, xa_ir_int_pair/0, xa_ir_id_map/0, xa_ir_str_set/0]).
 
 %% List of string chunks, label names, or mnemonics used across IR and assembler passes.
@@ -3440,7 +3440,14 @@ xa_gcd_fwd(Xs, I, Gen, Kill, Evs, St) ->
                                 al_cons(al_vec([7, I, 0]), xa_gcd_flush(Gen, Kill, Evs)),
                                 St
                             );
-                            false -> xa_gcd_fwd(al_cdr(Xs), al_wrap((I + 1)), Gen, Kill, Evs, St)
+                            false -> xa_gcd_fwd(
+                                al_cdr(Xs),
+                                al_wrap((I + 1)),
+                                0,
+                                0,
+                                al_cons(al_vec([8]), xa_gcd_flush(Gen, Kill, Evs)),
+                                St
+                            )
                         end
                     end
                 end;
@@ -3719,11 +3726,31 @@ xa_gcd_zeros(K, Acc) ->
         false -> xa_gcd_zeros(al_wrap((K - 1)), al_cons(0, Acc))
     end.
 
+%% Mask of GC slots unconditionally written (and never read before written) in the entry straight-line prefix
+%% before the first label, branch, exit, or safepoint. `evs` is in reverse program order, so the entry prefix
+%% is the final contiguous run of tag-0 `(vec 0 gen kill)` events.
+xa_gcd_entry_kill(Evs, Gen, Kill) ->
+    case (Evs =:= nil orelse Evs =:= []) of
+        true -> (Kill band (Gen bxor -1));
+        false ->
+            E = al_car(Evs),
+            case (al_at(E, 0) =:= 0) of
+                true ->
+                    xa_gcd_entry_kill(
+                        al_cdr(Evs),
+                        (al_at(E, 1) bor (Gen band (al_at(E, 2) bxor -1))),
+                        (Kill bor al_at(E, 2))
+                    );
+                false -> xa_gcd_entry_kill(al_cdr(Evs), 0, 0)
+            end
+    end.
+
 %% Decide the count stores over the GC safepoint records in program order. BASE here is the count floor F: the
-%% count in [rbp-8] never drops below it and slots below it stay valid (filled by the prologue, always scanned). The
-%% count known to be in [rbp-8] is F at every block region start (label) and the stored need after each store; a
-%% safepoint whose live slots reach past it stores its need (F or one past its highest live slot) after nil-filling
-%% every dead slot between F and the need. Returns the plan ((idx fills count) ...) in ascending instruction order.
+%% count in [rbp-8] never drops below it and slots below it stay valid (filled by the prologue or entry prefix, always
+%% scanned). The count known to be in [rbp-8] is F at every block region start (label) and the stored need after each
+%% store; a safepoint whose live slots reach past it stores its need (F or one past its highest live slot) after
+%% nil-filling every dead slot between `l1` and `nd` (slots < `l1` were already scanned at every earlier safepoint in
+%% this straight-line region, while slots >= `l1` may hold stale pointers from an earlier GC and must be nil-filled).
 xa_gcd_decide(Recs, L, Rg, Base, Acc) ->
     case (Recs =:= nil orelse Recs =:= []) of
         true -> lists:reverse(Acc);
@@ -3747,7 +3774,7 @@ xa_gcd_decide(Recs, L, Rg, Base, Acc) ->
                         Nd,
                         al_at(Rc, 2),
                         Base,
-                        al_cons([al_at(Rc, 3), (xa_gcd_lowmask(Nd) band ((Le bor xa_gcd_lowmask(Base)) bxor -1)), Nd], Acc)
+                        al_cons([al_at(Rc, 3), (xa_gcd_lowmask(Nd) band ((Le bor xa_gcd_lowmask(L1)) bxor -1)), Nd], Acc)
                     )
             end
     end.
@@ -3920,7 +3947,9 @@ xa_gcd_rewrite(Xs, Chunks, I, Plan, Acc) ->
 %% raising the count above F where needed. nil when F = NS (that is the full prologue). In a function that
 %% materializes the address of one of its own labels (a catch landing pad), every call and external jump may also
 %% enter every such label.
-xa_gcd_run(Chunks, Ns, Base, Dnew, Dold, Nogc, Cold) ->
+%% Extended entry point returning `(initmask plan count ekill)` or nil when the pass declines (`ekill` is the entry
+%% straight-line unconditionally-written slot mask, valid only for suppressing prologue nil-fills below the floor).
+xa_gcd_run_ex(Chunks, Ns, Base, Dnew, Dold, Nogc, Cold) ->
     case ((Ns =< Base) orelse (Ns > 50) orelse (Chunks =:= nil orelse Chunks =:= [])) of
         true -> nil;
         false ->
@@ -3954,30 +3983,50 @@ xa_gcd_run(Chunks, Ns, Base, Dnew, Dold, Nogc, Cold) ->
                 false ->
                     Nl = al_len(Ids),
                     Sol = xa_gcd_solve(al_car(Fw), Nl, Hids, al_apply(vec, xa_gcd_zeros(Nl, nil)), 0),
-                    Fl = case (Sol =:= nil orelse Sol =:= []) of
-                        true -> Ns;
-                        false -> case (not al_truthy(xa_gcd_needs_above_p(al_cdr(Sol), Base))) of
-                            true -> Base;
-                            false -> Pos = al_apply(vec, xa_gcd_label_pos(al_car(Fw), nil)),
-                            xa_gcd_loop_floor(
-                                al_cdr(Sol),
-                                Cold,
-                                xa_gcd_back_edges(al_car(Fw), Pos, Hids, xa_gcd_iota(Nl, nil), nil),
-                                Pos,
-                                Base
-                            )
-                        end
-                    end,
-                    case (Fl >= Ns) of
+                    case (Sol =:= nil orelse Sol =:= []) of
                         true -> nil;
                         false ->
-                            [
-                                ((xa_gcd_lowmask(Fl) bor al_car(Sol)) band (xa_gcd_lowmask(Base) bxor -1)),
-                                xa_gcd_decide(al_cdr(Sol), Fl, -1, Fl, nil),
-                                Fl
-                            ]
+                            Fl = case (not al_truthy(xa_gcd_needs_above_p(al_cdr(Sol), Base))) of
+                                true -> Base;
+                                false ->
+                                    Pos = al_apply(vec, xa_gcd_label_pos(al_car(Fw), nil)),
+                                    xa_gcd_loop_floor(
+                                        al_cdr(Sol),
+                                        Cold,
+                                        xa_gcd_back_edges(al_car(Fw), Pos, Hids, xa_gcd_iota(Nl, nil), nil),
+                                        Pos,
+                                        Base
+                                    )
+                            end,
+                            Ekill = case (Fl =< Base) of
+                                true -> 0;
+                                false -> xa_gcd_entry_kill(al_car(Fw), 0, 0)
+                            end,
+                            Initm = (((xa_gcd_lowmask(Fl) band (Ekill bxor -1)) bor al_car(Sol)) band (xa_gcd_lowmask(Base) bxor -1)),
+                            Fullm = (xa_gcd_lowmask(Ns) band (xa_gcd_lowmask(Base) bxor -1)),
+                            case ((Fl >= Ns) andalso (Initm =:= Fullm)) of
+                                true -> nil;
+                                false ->
+                                    [
+                                        Initm,
+                                        case (Fl >= Ns) of
+                                            true -> nil;
+                                            false -> xa_gcd_decide(al_cdr(Sol), Fl, -1, Fl, nil)
+                                        end,
+                                        Fl,
+                                        Ekill
+                                    ]
+                            end
                     end
             end
+    end.
+
+%% Public 3-tuple entry point returning `(initmask plan count)` or nil (see `xa-gcd-run-ex`).
+xa_gcd_run(Chunks, Ns, Base, Dnew, Dold, Nogc, Cold) ->
+    R = xa_gcd_run_ex(Chunks, Ns, Base, Dnew, Dold, Nogc, Cold),
+    case (R =:= nil orelse R =:= []) of
+        true -> nil;
+        false -> [al_nth(0, R), al_nth(1, R), al_nth(2, R)]
     end.
 
 %% Format a [base +/- disp] memory operand in Intel-syntax GAS assembly.

@@ -1,4 +1,4 @@
-// [Alien pure view (rust) | 215 fns, 0 structs | 0 effectful]
+// [Alien pure view (rust) | 250 fns, 0 structs | 0 effectful]
 fn cons<A, B, A0: Into<A>, B0: Into<B>>(a: A0, b: B0) -> (A, B) { (a.into(), b.into()) }
 fn concat(a: impl AsRef<str>, b: impl AsRef<str>) -> String { format!("{}{}", a.as_ref(), b.as_ref()) }
 // Alien semantics helpers used below
@@ -2668,6 +2668,354 @@ fn xa_rt_keccak1x_absorb_avx512_onto(acc: Val) -> Val {
     xa_asm(a8, xor_rr(9, 9), xor_rr(10, 10), label(".Lkkab_z"), mov_ri(0, 1), ret())
 }
 
+/// EVEX.512 `vpermq zmm_dst, zmm_src, imm8` (per-256-bit-lane u64 permutation) and memory-folded `vpxorq`.
+// local
+fn xa_simd_zpermq(acc: Val, dst: Val, src: Val, imm: Val) -> Val {
+    xa_simd_ev(acc, 2, 1, 3, 1, 0, 0, dst, src, imm)
+}
+
+// local
+fn xa_simd_zxormq(acc: Val, dst: Val, a: Val, base: Val, disp: Val) -> Val {
+    xa_simd_evm(acc, 2, 1, 1, 1, a, 239, dst, base, disp, 64, -1)
+}
+
+/// Half-step of interleaved 2-pair ZMM Argon2 GB: a += b + 2*lo32(a)*lo32(b); d = rotr(d ^ a, rot).
+// local
+fn xa_simd_a2z_half(acc: Val, a0: Val, b0: Val, d0: Val, a1: Val, b1: Val, d1: Val, rot: Val) -> Val {
+    let a = xa_simd_p5_mulq(xa_simd_p5_mulq(acc, 2, 16, a0, b0), 2, 17, a1, b1);
+    let a_2 = xa_simd_p5_addq(xa_simd_p5_addq(a, 2, a0, a0, b0), 2, a1, a1, b1);
+    let a_3 = xa_simd_p5_addq(xa_simd_p5_addq(a_2, 2, 16, 16, 16), 2, 17, 17, 17);
+    let a_4 = xa_simd_p5_addq(xa_simd_p5_addq(a_3, 2, a0, a0, 16), 2, a1, a1, 17);
+    let a_5 = xa_simd_vpxorq(xa_simd_vpxorq(a_4, 2, d0, d0, a0), 2, d1, d1, a1);
+    xa_simd_yprorq(xa_simd_yprorq(a_5, 2, d0, d0, rot), 2, d1, d1, rot)
+}
+
+/// One full interleaved 4-way ZMM GB over two 2-row/2-col pairs (a0..d0) and (a1..d1).
+// local
+fn xa_simd_a2z_gb2(acc: Val, a0: Val, b0: Val, c0: Val, d0: Val, a1: Val, b1: Val, c1: Val, d1: Val) -> Val {
+    let a = xa_simd_a2z_half(acc, a0, b0, d0, a1, b1, d1, 32);
+    let a_2 = xa_simd_a2z_half(a, c0, d0, b0, c1, d1, b1, 24);
+    let a_3 = xa_simd_a2z_half(a_2, a0, b0, d0, a1, b1, d1, 16);
+    xa_simd_a2z_half(a_3, c0, d0, b0, c1, d1, b1, 63)
+}
+
+/// One full interleaved RFC 9106 P permutation over two 2-row/2-col ZMM quads (4 full rows or 4 full columns).
+// local
+fn xa_simd_a2z_p2(acc: Val, a0: Val, b0: Val, c0: Val, d0: Val, a1: Val, b1: Val, c1: Val, d1: Val) -> Val {
+    let a = xa_simd_a2z_gb2(acc, a0, b0, c0, d0, a1, b1, c1, d1);
+    let a_2 = xa_simd_zpermq(xa_simd_zpermq(a, b0, b0, 57), b1, b1, 57);
+    let a_3 = xa_simd_zpermq(xa_simd_zpermq(a_2, c0, c0, 78), c1, c1, 78);
+    let a_4 = xa_simd_zpermq(xa_simd_zpermq(a_3, d0, d0, 147), d1, d1, 147);
+    let a_5 = xa_simd_a2z_gb2(a_4, a0, b0, c0, d0, a1, b1, c1, d1);
+    let a_6 = xa_simd_zpermq(xa_simd_zpermq(a_5, b0, b0, 147), b1, b1, 147);
+    let a_7 = xa_simd_zpermq(xa_simd_zpermq(a_6, c0, c0, 78), c1, c1, 78);
+    xa_simd_zpermq(xa_simd_zpermq(a_7, d0, d0, 57), d1, d1, 57)
+}
+
+/// Load R = prev ^ ref for row-pairs k..3 into [rsp + 256k] and pack into zmm(4k..4k+3).
+// local
+fn xa_simd_a2z_load(acc: Val, k: Val) -> Val {
+    if (k == 4) {
+        acc
+    } else {
+        let off = (k * 256);
+        let z = (k * 4);
+        let a = xa_simd_zst(xa_simd_zxormq(xa_simd_zld(acc, 16, 6, off), 16, 16, 2, off), 4, off, 16);
+        let a_2 = xa_simd_zst(xa_simd_zxormq(xa_simd_zld(a, 17, 6, (off + 64)), 17, 17, 2, (off + 64)), 4, (off + 64), 17);
+        let a_3 = xa_simd_zst(xa_simd_zxormq(xa_simd_zld(a_2, 18, 6, (off + 128)), 18, 18, 2, (off + 128)), 4, (off + 128), 18);
+        let a_4 = xa_simd_zst(xa_simd_zxormq(xa_simd_zld(a_3, 19, 6, (off + 192)), 19, 19, 2, (off + 192)), 4, (off + 192), 19);
+        let a_5 = xa_simd_zshuf64(xa_simd_zshuf64(a_4, z, 16, 18, 68), (z + 1), 16, 18, 238);
+        let a_6 = xa_simd_zshuf64(xa_simd_zshuf64(a_5, (z + 2), 17, 19, 68), (z + 3), 17, 19, 238);
+        xa_simd_a2z_load(a_6, (k + 1))
+    }
+}
+
+/// In-register 128-bit lane transpose (0xD8 = 216, self-inverse) over zmm(i..15).
+// local
+fn xa_simd_a2z_xpose(acc: Val, i: Val) -> Val {
+    if (i == 16) {
+        acc
+    } else {
+        xa_simd_a2z_xpose(xa_simd_zshuf64(acc, i, i, i, 216), (i + 1))
+    }
+}
+
+/// Unpack zmm(4k..4k+3), XOR with saved R in [rsp + 256k] (and [rdi + 256k] when xorp), and store to [rdi + 256k].
+// local
+fn xa_simd_a2z_store(acc: Val, k: Val, xorp: Val) -> Val {
+    if (k == 4) {
+        acc
+    } else {
+        let off = (k * 256);
+        let z = (k * 4);
+        let a = xa_simd_zxormq(xa_simd_zshuf64(acc, 16, z, (z + 1), 68), 16, 16, 4, off);
+        let a_2 = xa_simd_zxormq(xa_simd_zshuf64(a, 17, (z + 2), (z + 3), 68), 17, 17, 4, (off + 64));
+        let a_3 = xa_simd_zxormq(xa_simd_zshuf64(a_2, 18, z, (z + 1), 238), 18, 18, 4, (off + 128));
+        let a_4 = xa_simd_zxormq(xa_simd_zshuf64(a_3, 19, (z + 2), (z + 3), 238), 19, 19, 4, (off + 192));
+        let a_5 = if al_truthy(&(xorp)) {
+            xa_simd_zxormq(xa_simd_zxormq(xa_simd_zxormq(xa_simd_zxormq(a_4, 16, 16, 7, off), 17, 17, 7, (off + 64)), 18, 18, 7, (off + 128)), 19, 19, 7, (off + 192))
+        } else {
+            a_4
+        };
+        let a_6 = xa_simd_zst(xa_simd_zst(xa_simd_zst(xa_simd_zst(a_5, 7, off, 16), 7, (off + 64), 17), 7, (off + 128), 18), 7, (off + 192), 19);
+        xa_simd_a2z_store(a_6, (k + 1), xorp)
+    }
+}
+
+/// Emit `rt_argon2_fill_block_avx512(rdi = dstp, rsi = prevp, rdx = refp, rcx = xorp) -> rax = 1/0`.
+/// Keeps the entire 1024-byte Argon2 state resident in zmm0..zmm15 across both passes with zero stack spills.
+// local
+fn xa_rt_argon2_avx512_onto(acc: Val) -> Val {
+    let a0 = xa_asm(
+        acc,
+        label("rt_argon2_fill_block_avx512"),
+        cmp_ri(6, 0),
+        jcc("e", ".La2z_zero"),
+        cmp_ri(2, 0),
+        jcc("e", ".La2z_zero"),
+        sub_ri(4, 1032)
+    );
+    let a1 = xa_simd_a2z_load(a0, 0);
+    let a2 = xa_simd_a2z_p2(xa_simd_a2z_p2(a1, 0, 1, 2, 3, 4, 5, 6, 7), 8, 9, 10, 11, 12, 13, 14, 15);
+    let a3 = xa_simd_a2z_xpose(a2, 0);
+    let a4 = xa_simd_a2z_p2(xa_simd_a2z_p2(a3, 0, 4, 8, 12, 1, 5, 9, 13), 2, 6, 10, 14, 3, 7, 11, 15);
+    let a5 = xa_asm(xa_simd_a2z_xpose(a4, 0), cmp_ri(1, 0), jcc("ne", ".La2z_xor"));
+    let a6 = xa_asm(xa_simd_a2z_store(a5, 0, None), jmp(".La2z_wipe"), label(".La2z_xor"));
+    let a7 = xa_asm(xa_simd_a2z_store(a6, 0, true), label(".La2z_wipe"));
+    let a8 = xa_simd_zero_hi_zmms(xa_simd_vzeroall(xa_simd_wipe64(xa_simd_xxorq(a7, 0, 0, 0), 0, 16)), 16, 19);
+    xa_asm(a8, add_ri(4, 1032), mov_ri(0, 1), ret(), label(".La2z_zero"), xor_rr(0, 0), ret())
+}
+
+/// Compact 3-byte VEX.128/256 helpers for the non-AVX-512 AVX2 Argon2 fallback leaf (zero EVEX bytes).
+// local
+fn xa_simd_vxp(l: Val, pp: Val, mm: Val, w: Val, v: Val, reg: Val, rm: Val) -> Val {
+    vec![
+        196,
+        ((if (reg < 8) { 128 } else { 0 }) + 64 + (if (rm < 8) { 32 } else { 0 }) + mm),
+        ((w * 128) + ((15 - v) * 8) + (l * 4) + pp)
+    ]
+}
+
+// local
+fn xa_simd_vx(acc: Val, l: Val, pp: Val, mm: Val, w: Val, v: Val, opc: Val, reg: Val, rm: Val, imm: Val) -> Val {
+    xa_simd_emit(acc, append(
+        xa_simd_vxp(l, pp, mm, w, v, reg, rm),
+        cons(opc, cons(xa_simd_modrm(reg, rm), (if (imm < 0) { None } else { vec![imm] })))
+    ))
+}
+
+// local
+fn xa_simd_vxm(acc: Val, l: Val, pp: Val, mm: Val, w: Val, v: Val, opc: Val, reg: Val, base: Val, disp: Val, imm: Val) -> Val {
+    xa_simd_emit(acc, append(
+        xa_simd_vxp(l, pp, mm, w, v, reg, base),
+        cons(opc, append(xa_simd_memop(reg, base, disp), (if (imm < 0) { None } else { vec![imm] })))
+    ))
+}
+
+// local
+fn xa_simd_vy_ld(acc: Val, y: Val, base: Val, disp: Val) -> Val {
+    xa_simd_vxm(acc, 1, 2, 1, 0, 0, 111, y, base, disp, -1)
+}
+
+// local
+fn xa_simd_vy_st(acc: Val, base: Val, disp: Val, y: Val) -> Val {
+    xa_simd_vxm(acc, 1, 2, 1, 0, 0, 127, y, base, disp, -1)
+}
+
+// local
+fn xa_simd_vy_xor(acc: Val, dst: Val, a: Val, b: Val) -> Val {
+    xa_simd_vx(acc, 1, 1, 1, 0, a, 239, dst, b, -1)
+}
+
+// local
+fn xa_simd_vy_xorm(acc: Val, dst: Val, a: Val, base: Val, disp: Val) -> Val {
+    xa_simd_vxm(acc, 1, 1, 1, 0, a, 239, dst, base, disp, -1)
+}
+
+// local
+fn xa_simd_vy_mulq(acc: Val, dst: Val, a: Val, b: Val) -> Val {
+    xa_simd_vx(acc, 1, 1, 1, 0, a, 244, dst, b, -1)
+}
+
+// local
+fn xa_simd_vy_addq(acc: Val, dst: Val, a: Val, b: Val) -> Val {
+    xa_simd_vx(acc, 1, 1, 1, 0, a, 212, dst, b, -1)
+}
+
+// local
+fn xa_simd_vy_shufd(acc: Val, dst: Val, src: Val, imm: Val) -> Val {
+    xa_simd_vx(acc, 1, 1, 1, 0, 0, 112, dst, src, imm)
+}
+
+// local
+fn xa_simd_vy_shufb(acc: Val, dst: Val, a: Val, b: Val) -> Val {
+    xa_simd_vx(acc, 1, 1, 2, 0, a, 0, dst, b, -1)
+}
+
+// local
+fn xa_simd_vy_srlq(acc: Val, dst: Val, src: Val, imm: Val) -> Val {
+    xa_simd_vx(acc, 1, 1, 1, 0, dst, 115, 2, src, imm)
+}
+
+// local
+fn xa_simd_vy_permq(acc: Val, dst: Val, src: Val, imm: Val) -> Val {
+    xa_simd_vx(acc, 1, 1, 3, 1, 0, 0, dst, src, imm)
+}
+
+// local
+fn xa_simd_vy_xld(acc: Val, x: Val, base: Val, disp: Val) -> Val {
+    xa_simd_vxm(acc, 0, 2, 1, 0, 0, 111, x, base, disp, -1)
+}
+
+// local
+fn xa_simd_vy_xst(acc: Val, base: Val, disp: Val, x: Val) -> Val {
+    xa_simd_vxm(acc, 0, 2, 1, 0, 0, 127, x, base, disp, -1)
+}
+
+// local
+fn xa_simd_vy_ins128m(acc: Val, dst: Val, a: Val, base: Val, disp: Val) -> Val {
+    xa_simd_vxm(acc, 1, 1, 3, 0, a, 56, dst, base, disp, 1)
+}
+
+// local
+fn xa_simd_vy_ext128m(acc: Val, base: Val, disp: Val, src: Val) -> Val {
+    xa_simd_vxm(acc, 1, 1, 3, 0, 0, 57, src, base, disp, 1)
+}
+
+/// Interleaved 2-row/2-col AVX2 GB over (a0..d0) and (a1..d1), temps ymm8/ymm9, masks ymm14 (ROR24) & ymm15 (ROR16).
+// local
+fn xa_simd_a2y_add2(acc: Val, a0: Val, b0: Val, a1: Val, b1: Val) -> Val {
+    let a = xa_simd_vy_mulq(xa_simd_vy_mulq(acc, 8, a0, b0), 9, a1, b1);
+    let a_2 = xa_simd_vy_addq(xa_simd_vy_addq(a, a0, a0, b0), a1, a1, b1);
+    let a_3 = xa_simd_vy_addq(xa_simd_vy_addq(a_2, 8, 8, 8), 9, 9, 9);
+    xa_simd_vy_addq(xa_simd_vy_addq(a_3, a0, a0, 8), a1, a1, 9)
+}
+
+// local
+fn xa_simd_a2y_gb2(acc: Val, a0: Val, b0: Val, c0: Val, d0: Val, a1: Val, b1: Val, c1: Val, d1: Val) -> Val {
+    let a = xa_simd_vy_xor(xa_simd_vy_xor(xa_simd_a2y_add2(acc, a0, b0, a1, b1), d0, d0, a0), d1, d1, a1);
+    let a_2 = xa_simd_vy_shufd(xa_simd_vy_shufd(a, d0, d0, 177), d1, d1, 177);
+    let a_3 = xa_simd_vy_xor(xa_simd_vy_xor(xa_simd_a2y_add2(a_2, c0, d0, c1, d1), b0, b0, c0), b1, b1, c1);
+    let a_4 = xa_simd_vy_shufb(xa_simd_vy_shufb(a_3, b0, b0, 14), b1, b1, 14);
+    let a_5 = xa_simd_vy_xor(xa_simd_vy_xor(xa_simd_a2y_add2(a_4, a0, b0, a1, b1), d0, d0, a0), d1, d1, a1);
+    let a_6 = xa_simd_vy_shufb(xa_simd_vy_shufb(a_5, d0, d0, 15), d1, d1, 15);
+    let a_7 = xa_simd_vy_xor(xa_simd_vy_xor(xa_simd_a2y_add2(a_6, c0, d0, c1, d1), b0, b0, c0), b1, b1, c1);
+    let a_8 = xa_simd_vy_srlq(xa_simd_vy_srlq(a_7, 8, b0, 63), 9, b1, 63);
+    let a_9 = xa_simd_vy_addq(xa_simd_vy_addq(a_8, b0, b0, b0), b1, b1, b1);
+    xa_simd_vy_xor(xa_simd_vy_xor(a_9, b0, b0, 8), b1, b1, 9)
+}
+
+// local
+fn xa_simd_a2y_p2(acc: Val) -> Val {
+    let a = xa_simd_a2y_gb2(acc, 0, 1, 2, 3, 4, 5, 6, 7);
+    let a_2 = xa_simd_vy_permq(xa_simd_vy_permq(a, 1, 1, 57), 5, 5, 57);
+    let a_3 = xa_simd_vy_permq(xa_simd_vy_permq(a_2, 2, 2, 78), 6, 6, 78);
+    let a_4 = xa_simd_vy_permq(xa_simd_vy_permq(a_3, 3, 3, 147), 7, 7, 147);
+    let a_5 = xa_simd_a2y_gb2(a_4, 0, 1, 2, 3, 4, 5, 6, 7);
+    let a_6 = xa_simd_vy_permq(xa_simd_vy_permq(a_5, 1, 1, 147), 5, 5, 147);
+    let a_7 = xa_simd_vy_permq(xa_simd_vy_permq(a_6, 2, 2, 78), 6, 6, 78);
+    xa_simd_vy_permq(xa_simd_vy_permq(a_7, 3, 3, 57), 7, 7, 57)
+}
+
+/// Constant-rsp unrolled helpers for rt_argon2_fill_block_avx2 (statically verified by alien-ir-verify --ct-leaf).
+// local
+fn xa_simd_a2y_load_lp(acc: Val, k: Val) -> Val {
+    if (k == 8) {
+        acc
+    } else {
+        let off = (k * 128);
+        let a = xa_simd_vy_xorm(xa_simd_vy_ld(acc, 0, 6, off), 0, 0, 2, off);
+        let a_2 = xa_simd_vy_xorm(xa_simd_vy_ld(a, 1, 6, (off + 32)), 1, 1, 2, (off + 32));
+        let a_3 = xa_simd_vy_xorm(xa_simd_vy_ld(a_2, 2, 6, (off + 64)), 2, 2, 2, (off + 64));
+        let a_4 = xa_simd_vy_xorm(xa_simd_vy_ld(a_3, 3, 6, (off + 96)), 3, 3, 2, (off + 96));
+        let a_5 = xa_simd_vy_st(xa_simd_vy_st(xa_simd_vy_st(xa_simd_vy_st(a_4, 4, off, 0), 4, (off + 32), 1), 4, (off + 64), 2), 4, (off + 96), 3);
+        let a_6 = xa_simd_vy_st(xa_simd_vy_st(xa_simd_vy_st(xa_simd_vy_st(a_5, 4, (off + 1024), 0), 4, (off + 1056), 1), 4, (off + 1088), 2), 4, (off + 1120), 3);
+        xa_simd_a2y_load_lp(a_6, (k + 1))
+    }
+}
+
+// local
+fn xa_simd_a2y_rows_lp(acc: Val, k: Val) -> Val {
+    if (k == 4) {
+        acc
+    } else {
+        let b = (1024 + (k * 256));
+        let a = xa_simd_a2y_p2(xa_simd_vy_ld(xa_simd_vy_ld(xa_simd_vy_ld(xa_simd_vy_ld(xa_simd_vy_ld(xa_simd_vy_ld(xa_simd_vy_ld(xa_simd_vy_ld(acc, 0, 4, b), 1, 4, (b + 32)), 2, 4, (b + 64)), 3, 4, (b + 96)), 4, 4, (b + 128)), 5, 4, (b + 160)), 6, 4, (b + 192)), 7, 4, (b + 224)));
+        let a_2 = xa_simd_vy_st(xa_simd_vy_st(xa_simd_vy_st(xa_simd_vy_st(xa_simd_vy_st(xa_simd_vy_st(xa_simd_vy_st(xa_simd_vy_st(a, 4, b, 0), 4, (b + 32), 1), 4, (b + 64), 2), 4, (b + 96), 3), 4, (b + 128), 4), 4, (b + 160), 5), 4, (b + 192), 6), 4, (b + 224), 7);
+        xa_simd_a2y_rows_lp(a_2, (k + 1))
+    }
+}
+
+// local
+fn xa_simd_a2y_cols_lp(acc: Val, k: Val) -> Val {
+    if (k == 4) {
+        acc
+    } else {
+        let b = (1024 + (k * 32));
+        let a = xa_simd_a2y_p2(xa_simd_vy_ins128m(xa_simd_vy_xld(xa_simd_vy_ins128m(xa_simd_vy_xld(xa_simd_vy_ins128m(xa_simd_vy_xld(xa_simd_vy_ins128m(xa_simd_vy_xld(xa_simd_vy_ins128m(xa_simd_vy_xld(xa_simd_vy_ins128m(xa_simd_vy_xld(xa_simd_vy_ins128m(xa_simd_vy_xld(xa_simd_vy_ins128m(xa_simd_vy_xld(acc, 0, 4, b), 0, 0, 4, (b + 128)), 1, 4, (b + 256)), 1, 1, 4, (b + 384)), 2, 4, (b + 512)), 2, 2, 4, (b + 640)), 3, 4, (b + 768)), 3, 3, 4, (b + 896)), 4, 4, (b + 16)), 4, 4, 4, (b + 144)), 5, 4, (b + 272)), 5, 5, 4, (b + 400)), 6, 4, (b + 528)), 6, 6, 4, (b + 656)), 7, 4, (b + 784)), 7, 7, 4, (b + 912)));
+        let a_2 = xa_simd_vy_ext128m(xa_simd_vy_xst(xa_simd_vy_ext128m(xa_simd_vy_xst(xa_simd_vy_ext128m(xa_simd_vy_xst(xa_simd_vy_ext128m(xa_simd_vy_xst(xa_simd_vy_ext128m(xa_simd_vy_xst(xa_simd_vy_ext128m(xa_simd_vy_xst(xa_simd_vy_ext128m(xa_simd_vy_xst(xa_simd_vy_ext128m(xa_simd_vy_xst(a, 4, b, 0), 4, (b + 128), 0), 4, (b + 256), 1), 4, (b + 384), 1), 4, (b + 512), 2), 4, (b + 640), 2), 4, (b + 768), 3), 4, (b + 896), 3), 4, (b + 16), 4), 4, (b + 144), 4), 4, (b + 272), 5), 4, (b + 400), 5), 4, (b + 528), 6), 4, (b + 656), 6), 4, (b + 784), 7), 4, (b + 912), 7);
+        xa_simd_a2y_cols_lp(a_2, (k + 1))
+    }
+}
+
+// local
+fn xa_simd_a2y_store_lp(acc: Val, k: Val, xorp: Val) -> Val {
+    if (k == 8) {
+        acc
+    } else {
+        let off = (k * 128);
+        let a = xa_simd_vy_xorm(xa_simd_vy_ld(acc, 0, 4, off), 0, 0, 4, (off + 1024));
+        let a_2 = xa_simd_vy_xorm(xa_simd_vy_ld(a, 1, 4, (off + 32)), 1, 1, 4, (off + 1056));
+        let a_3 = xa_simd_vy_xorm(xa_simd_vy_ld(a_2, 2, 4, (off + 64)), 2, 2, 4, (off + 1088));
+        let a_4 = xa_simd_vy_xorm(xa_simd_vy_ld(a_3, 3, 4, (off + 96)), 3, 3, 4, (off + 1120));
+        let a_5 = if al_truthy(&(xorp)) {
+            xa_simd_vy_xorm(xa_simd_vy_xorm(xa_simd_vy_xorm(xa_simd_vy_xorm(a_4, 0, 0, 7, off), 1, 1, 7, (off + 32)), 2, 2, 7, (off + 64)), 3, 3, 7, (off + 96))
+        } else {
+            a_4
+        };
+        let a_6 = xa_simd_vy_st(xa_simd_vy_st(xa_simd_vy_st(xa_simd_vy_st(a_5, 7, off, 0), 7, (off + 32), 1), 7, (off + 64), 2), 7, (off + 96), 3);
+        xa_simd_a2y_store_lp(a_6, (k + 1), xorp)
+    }
+}
+
+// local
+fn xa_simd_vy_wipe(acc: Val, off: Val, n: Val) -> Val {
+    if (n == 0) {
+        acc
+    } else {
+        xa_simd_vy_wipe(xa_simd_vy_st(acc, 4, off, 0), (off + 32), (n - 1))
+    }
+}
+
+/// Emit `rt_argon2_fill_block_avx2(rdi = dstp, rsi = prevp, rdx = refp, rcx = xorp) -> rax = 1/0`.
+/// Frame 2120 B: [0..1023] R, [1024..2047] Z, [2048..2079] ROR24 mask, [2080..2111] ROR16 mask (wiped on exit).
+// local
+fn xa_rt_argon2_avx2_onto(acc: Val) -> Val {
+    let a0 = xa_asm(
+        acc,
+        label("rt_argon2_fill_block_avx2"),
+        cmp_ri(6, 0),
+        jcc("e", ".La2y_zero"),
+        cmp_ri(2, 0),
+        jcc("e", ".La2y_zero"),
+        sub_ri(4, 2120)
+    );
+    let a1 = xa_simd_vy_ld(xa_simd_vy_ld(xa_simd_store_u32s(xa_simd_store_u32s(a0, 0, 2048, vec![100992003, 33619975, 235736075, 168364047, 100992003, 33619975, 235736075, 168364047]), 0, 2080, vec![84148994, 16779014, 218893066, 151523086, 84148994, 16779014, 218893066, 151523086]), 14, 4, 2048), 15, 4, 2080);
+    let a2 = xa_simd_a2y_cols_lp(xa_simd_a2y_rows_lp(xa_simd_a2y_load_lp(a1, 0), 0), 0);
+    let a3 = xa_asm(a2, cmp_ri(1, 0), jcc("ne", ".La2y_stx"));
+    let a4 = xa_asm(xa_simd_a2y_store_lp(a3, 0, None), jmp(".La2y_wipe"), label(".La2y_stx"));
+    let a5 = xa_asm(xa_simd_a2y_store_lp(a4, 0, true), label(".La2y_wipe"), vpxor_yyy(0, 0, 0));
+    xa_asm(
+        xa_simd_vzeroall(xa_simd_vy_wipe(a5, 0, 66)),
+        add_ri(4, 2120),
+        mov_ri(0, 1),
+        ret(),
+        label(".La2y_zero"),
+        xor_rr(0, 0),
+        ret()
+    )
+}
+
 pub fn xa_rt_aead_simd_x64_ir() -> Val {
     reverse(
         {
@@ -2676,7 +3024,9 @@ pub fn xa_rt_aead_simd_x64_ir() -> Val {
             let __th_3 = xa_rt_sha512_avx512_onto(__th_2);
             let __th_4 = xa_rt_aead_siv_onto(__th_3);
             let __th_5 = xa_rt_keccak1x_avx512_onto(__th_4);
-            xa_rt_keccak1x_absorb_avx512_onto(__th_5)
+            let __th_6 = xa_rt_keccak1x_absorb_avx512_onto(__th_5);
+            let __th_7 = xa_rt_argon2_avx512_onto(__th_6);
+            xa_rt_argon2_avx2_onto(__th_7)
         }
     )
 }

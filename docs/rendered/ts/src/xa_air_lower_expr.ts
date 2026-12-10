@@ -854,7 +854,8 @@ export function xaAirLRoUpdIdx(bn: unknown, argc: unknown): unknown {
       (al_equal(bn, "u8-vec-deinterleave") ||
         al_equal(bn, "u8-vec-interleave") ||
         al_equal(bn, "secret-slot-aead-seal-into") ||
-        al_equal(bn, "secret-slot-aead-open-into"))) ||
+        al_equal(bn, "secret-slot-aead-open-into") ||
+        al_equal(bn, "i32-vec-argon2-fill-block"))) ||
     ((argc === 6n) && (al_equal(bn, "u8-vec-lut256") || al_equal(bn, "u8-vec-swizzle4"))) ||
     ((argc === 5n) && al_equal(bn, "u8-vec-copy")))) {
     return 0n;
@@ -882,7 +883,9 @@ export function xaAirLRoUpdIdx(bn: unknown, argc: unknown): unknown {
  * `i64-vec-ntt`, `i64-vec-pqmul` and `i64-vec-ecc`, u8-vec for `u8-vec-blit-2d` and `u8-vec-copy`, else f64-vec.
  */
 export function xaAirLRoUpdBase(bn: unknown): unknown {
-  if ((al_equal(bn, "f32-vec-rng-select") || al_equal(bn, "u8-vec-resample-h"))) {
+  if ((al_equal(bn, "f32-vec-rng-select") ||
+    al_equal(bn, "u8-vec-resample-h") ||
+    al_equal(bn, "i32-vec-argon2-fill-block"))) {
     return "i32-vec";
   } else if ((al_equal(bn, "u8-vec-blit-2d") ||
     al_equal(bn, "u8-vec-copy") ||

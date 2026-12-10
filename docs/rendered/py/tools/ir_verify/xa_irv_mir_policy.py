@@ -1325,7 +1325,7 @@ def xav_amir_rt_arity_b_lo(nm: str, c5: int) -> int:
             return 4
         elif (al_equal(nm, "rt_b_i32_vec_mask_range") or al_equal(nm, "rt_b_i32_vec_filter_range")):
             return 5
-        elif al_equal(nm, "rt_b_i32_vec_pack_cond"):
+        elif (al_equal(nm, "rt_b_i32_vec_pack_cond") or al_equal(nm, "rt_b_i32_vec_argon2_fill_block")):
             return 6
         elif (al_truthy(xav_str_starts_with_p(nm, "rt_b_i64_vec_")) or
             al_truthy(xav_str_starts_with_p(nm, "rt_b_i32_vec_"))):
