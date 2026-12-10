@@ -39,7 +39,24 @@
     hal-link-tx-post hal-link-checked-tx-post hal-link-tx-complete hal-link-rx-complete
     ;; Dedicated admin drain/fence, Path A recovery, Path B admin resume & deliver-before-relinquish
     hal-link-admin-begin-drain hal-link-admin-fence
-    hal-link-attempt-recovery hal-link-attempt-admin-resume hal-link-on-hal-latch)
+    hal-link-attempt-recovery hal-link-attempt-admin-resume hal-link-on-hal-latch
+    ;; Driver-neutral L3 packet handoff types & bounded checked-commit queue
+    WpanLinkQual make-wpanlinkqual wpanlinkqual-p
+    wpanlinkqual-max-phy-bytes wpanlinkqual-completion-after-emission wpanlinkqual-drain-bound-us
+    IpLinkQual make-iplinkqual iplinkqual-p
+    iplinkqual-max-ntb-bytes iplinkqual-completion-after-emission iplinkqual-drain-bound-us
+    L3PacketIn make-l3packetin l3packetin-p
+    l3packetin-ifc-id l3packetin-ifc-epoch l3packetin-family
+    l3packetin-rf-power-epoch l3packetin-reg-gen l3packetin-pdn-gen l3packetin-bytes
+    L3PacketOut make-l3packetout l3packetout-p
+    l3packetout-ifc-id l3packetout-ifc-epoch l3packetout-family
+    l3packetout-rf-power-epoch l3packetout-reg-gen l3packetout-pdn-gen
+    l3packetout-dst-addr l3packetout-bytes
+    L3DeliveryQueue make-l3deliveryqueue l3deliveryqueue-p
+    l3deliveryqueue-max-pkts l3deliveryqueue-pkts l3deliveryqueue-dropped
+    hal-wpan-link-qual-ok-p hal-ip-link-qual-ok-p
+    hal-l3-queue-new hal-l3-enqueue-checked hal-l3-dequeue
+    hal-l3-queue-purge hal-l3-dequeue-checked)
 
   (import os_sys :as sys)
   (import os_net_abi :as abi)
@@ -773,4 +790,123 @@
                             (ifc-n (ifc/net-ifc-note-respawn-refusal ifc1 code latched nil now)))
                        (fail-starter-to-fencing link reg2 st1 ifc-n tbl1 tkt latched code))
                      (recovery-publish-step link (hc/halres-reg done) st1 ifc1 tbl1 tkt gid new-gen
-                                            all-rel hrx htx caller check-up-interlock))))))))))))
+                                            all-rel hrx htx caller check-up-interlock)))))))))))
+
+  ;; ---------------------------------------------------------------------------
+  ;; 5. Driver-Neutral L3 Packet Handoff & Bounded Checked-Commit Queue
+  ;; ---------------------------------------------------------------------------
+
+  ;; Static qualification record for 802.15.4 WPAN L3 links (link_kind = 3).
+  (struct WpanLinkQual
+    (max-phy-bytes i64) (completion-after-emission bool) (drain-bound-us i64))
+
+  ;; Static qualification record for cellular/IP L3 links (link_kind = 2).
+  (struct IpLinkQual
+    (max-ntb-bytes i64) (completion-after-emission bool) (drain-bound-us i64))
+
+  ;; Driver-neutral inbound L3 packet stamped with live radio and interface epochs.
+  (struct L3PacketIn
+    (ifc-id i64) (ifc-epoch i64) (family i64)
+    (rf-power-epoch i64) (reg-gen i64) (pdn-gen i64) (bytes str))
+
+  ;; Driver-neutral outbound L3 packet bound to live radio and interface epochs.
+  (struct L3PacketOut
+    (ifc-id i64) (ifc-epoch i64) (family i64)
+    (rf-power-epoch i64) (reg-gen i64) (pdn-gen i64) (dst-addr str) (bytes str))
+
+  ;; Bounded FIFO queue for checked-commit L3 packet handoff into NetBroker.
+  (struct L3DeliveryQueue
+    (max-pkts i64) (pkts (list L3PacketIn)) (dropped i64))
+
+  ;; True iff WpanLinkQual certifies 127-byte 802.15.4 PHY MTU and bounded TX drain/emission.
+  (def hal-wpan-link-qual-ok-p ((q WpanLinkQual)) -> bool
+    (and (fx= (wpanlinkqual-max-phy-bytes q) 127)
+         (fx>= (wpanlinkqual-drain-bound-us q) 0)
+         (or (wpanlinkqual-completion-after-emission q)
+             (fx> (wpanlinkqual-drain-bound-us q) 0))))
+
+  ;; True iff IpLinkQual certifies valid NTB bounds (1280..16384 B) and bounded TX drain/emission.
+  (def hal-ip-link-qual-ok-p ((q IpLinkQual)) -> bool
+    (and (fx>= (iplinkqual-max-ntb-bytes q) 1280)
+         (fx<= (iplinkqual-max-ntb-bytes q) 16384)
+         (fx>= (iplinkqual-drain-bound-us q) 0)
+         (or (iplinkqual-completion-after-emission q)
+             (fx> (iplinkqual-drain-bound-us q) 0))))
+
+  ;; Create an empty bounded L3 delivery queue capped at max-pkts (clamped >= 0).
+  (def hal-l3-queue-new ((max-pkts i64)) -> L3DeliveryQueue
+    (make-l3deliveryqueue (if (fx> max-pkts 0) max-pkts 0) nil 0))
+
+  ;; Append pkt to the tail of pkts to preserve FIFO delivery order.
+  (def- l3-append-pkt ((pkts (list L3PacketIn)) (pkt L3PacketIn)
+                       (acc-rev (list L3PacketIn))) -> (list L3PacketIn)
+    (if (null pkts)
+      (reverse (cons pkt acc-rev))
+      (l3-append-pkt (cdr pkts) pkt (cons (car pkts) acc-rev))))
+
+  ;; Checked-commit L3 packet enqueue verifying radio-active, exact epoch/gen match,
+  ;; address family in {4, 6}, payload in 1..1500 bytes, and queue capacity.
+  (def hal-l3-enqueue-checked ((q L3DeliveryQueue) (pkt L3PacketIn)
+                               (live-ifc-id i64) (live-ifc-epoch i64)
+                               (live-rf-ep i64) (live-reg-gen i64)
+                               (live-pdn-gen i64) (radio-active bool))
+    -> (res/Result L3DeliveryQueue str)
+    (let ((fam (l3packetin-family pkt))
+          (blen (len (l3packetin-bytes pkt)))
+          (pkts (l3deliveryqueue-pkts q)))
+      (cond
+        ((not radio-active) (res/Err "ERR_STATE"))
+        ((or (not (fx= (l3packetin-ifc-id pkt) live-ifc-id))
+             (not (fx= (l3packetin-ifc-epoch pkt) live-ifc-epoch))
+             (not (fx= (l3packetin-rf-power-epoch pkt) live-rf-ep))
+             (not (fx= (l3packetin-reg-gen pkt) live-reg-gen))
+             (not (fx= (l3packetin-pdn-gen pkt) live-pdn-gen)))
+         (res/Err "ERR_STALE"))
+        ((not (or (fx= fam 4) (fx= fam 6))) (res/Err "ERR_ARG"))
+        ((or (fx< blen 1) (fx> blen 1500)) (res/Err "ERR_SIZE"))
+        ((fx>= (length pkts) (l3deliveryqueue-max-pkts q)) (res/Err "ERR_LIMIT"))
+        (t
+         (res/Ok (make-l3deliveryqueue (l3deliveryqueue-max-pkts q)
+                                       (l3-append-pkt pkts pkt nil)
+                                       (l3deliveryqueue-dropped q)))))))
+
+  ;; Dequeue the oldest L3PacketIn from q in FIFO order, or return nil when empty.
+  (def hal-l3-dequeue ((q L3DeliveryQueue)) -> (pair L3DeliveryQueue (? L3PacketIn))
+    (let ((pkts (l3deliveryqueue-pkts q)))
+      (if (null pkts)
+        (cons q nil)
+        (cons (make-l3deliveryqueue (l3deliveryqueue-max-pkts q)
+                                    (cdr pkts)
+                                    (l3deliveryqueue-dropped q))
+              (car pkts)))))
+
+  ;; Purge all queued L3 packets immediately, accounting every discarded packet in dropped.
+  (def hal-l3-queue-purge ((q L3DeliveryQueue)) -> L3DeliveryQueue
+    (let ((n (length (l3deliveryqueue-pkts q))))
+      (make-l3deliveryqueue (l3deliveryqueue-max-pkts q)
+                            nil
+                            (fx+ (l3deliveryqueue-dropped q) n))))
+
+  ;; Tail-recursively scan pkts discarding stale entries until a live packet matches or queue empties.
+  (def- dequeue-checked-loop ((pkts (list L3PacketIn)) (max-pkts i64) (dropped i64)
+                              (live-ifc-id i64) (live-ifc-epoch i64)
+                              (live-rf-ep i64)) -> (pair L3DeliveryQueue (? L3PacketIn))
+    (if (null pkts)
+      (cons (make-l3deliveryqueue max-pkts nil dropped) nil)
+      (let ((p (car pkts)))
+        (if (and (fx= (l3packetin-ifc-id p) live-ifc-id)
+                 (fx= (l3packetin-ifc-epoch p) live-ifc-epoch)
+                 (fx= (l3packetin-rf-power-epoch p) live-rf-ep))
+          (cons (make-l3deliveryqueue max-pkts (cdr pkts) dropped) p)
+          (dequeue-checked-loop (cdr pkts) max-pkts (fx+ dropped 1)
+                                live-ifc-id live-ifc-epoch live-rf-ep)))))
+
+  ;; Dequeue the oldest live L3PacketIn matching live epochs, discarding stale or inactive packets.
+  (def hal-l3-dequeue-checked ((q L3DeliveryQueue) (live-ifc-id i64) (live-ifc-epoch i64)
+                               (live-rf-ep i64) (radio-active bool))
+      -> (pair L3DeliveryQueue (? L3PacketIn))
+    (if (not radio-active)
+      (cons (hal-l3-queue-purge q) nil)
+      (dequeue-checked-loop (l3deliveryqueue-pkts q) (l3deliveryqueue-max-pkts q)
+                            (l3deliveryqueue-dropped q)
+                            live-ifc-id live-ifc-epoch live-rf-ep))))
