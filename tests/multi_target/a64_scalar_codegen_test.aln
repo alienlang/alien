@@ -335,6 +335,33 @@
                           "out-of-range (>32 KiB) aarch64 GC64K == x86-64" (vec-ref ag 1))))))))
     (fx+ (fx+ f0 f1) (fx+ f2 f3))))
 
+;; Verify AArch64 peephole soundness guards for copy16 TC control slots, csinc/csneg/csinv d==31, fp-init overlap, and trap-dedup call filtering.
+(def- check-compiler-guards-ext ((comp str)) -> i64 (!io !exec)
+  (let* ((c1 (sh/exec-cmd (list comp "--call" "xa-be-a64-peep-pair-ldst" "--args"
+                            "(((ldur-x 16 29 -24) (str-x 16 28 216) (ldur-x 16 29 -16) (str-x 16 28 224) (ret)) nil)") ""))
+         (c2 (sh/exec-cmd (list comp "--call" "xa-be-a64-peep-pair-ldst" "--args"
+                            "(((lbl \"xfn_ov\") (movz 16 7 0) (stp-off 16 16 29 -4) (ldur-x 1 29 -28) (stur-x 0 29 -32) (ret)) nil)") ""))
+         (c3 (sh/exec-cmd (list comp "--call" "xa-be-a64-peep-fold-csel-op" "--args"
+                            "((add-i 31 0 1) (csel 1 31 2 \"eq\"))") ""))
+         (c4 (sh/exec-cmd (list comp "--call" "xa-be-a64-peep-fold-csel-op" "--args"
+                            "((neg-r 31 0) (csel 1 31 2 \"eq\"))") ""))
+         (c5 (sh/exec-cmd (list comp "--call" "xa-be-a64-peep-dedup-traps" "--args"
+                            "(((cbz 0 10) (cbz 1 11) (ret) (lbl 10) (blr 2) (brk 0) (lbl 11) (blr 2) (brk 0)))") ""))
+         (c6 (sh/exec-cmd (list comp "--call" "xa-be-a64-peep-dedup-traps" "--args"
+                            "(((cbz 0 10) (cbz 1 11) (ret) (lbl 10) (bl \"xfn_foo\") (brk 0) (lbl 11) (bl \"xfn_foo\") (brk 0)))") "")))
+    (fx+ (ck (and (fx= (vec-ref c1 0) 0) (fx< (string-find (vec-ref c1 1) "stp-off" 0) 0))
+           "copy16 refuses TC control-slot stp-off (< 232)" (vec-ref c1 1))
+      (fx+ (ck (and (fx= (vec-ref c2 0) 0) (fx>= (string-find (vec-ref c2 1) "(stp-off 16 16 29 -4)" 0) 0))
+             "fpinit-cross-p refuses partial-overlap [x29, -28] vs [x29, -32]" (vec-ref c2 1))
+        (fx+ (ck (and (fx= (vec-ref c3 0) 0) (equal (s/trim (vec-ref c3 1)) "nil"))
+               "fold-csel-op refuses add-i d==31 (SP vs XZR)" (vec-ref c3 1))
+          (fx+ (ck (and (fx= (vec-ref c4 0) 0) (equal (s/trim (vec-ref c4 1)) "nil"))
+                 "fold-csel-op refuses neg-r d==31 (XZR)" (vec-ref c4 1))
+            (fx+ (ck (and (fx= (vec-ref c5 0) 0) (fx>= (string-find (vec-ref c5 1) "(lbl 11)" 0) 0))
+                   "dedup-traps refuses blr trap stub" (vec-ref c5 1))
+                 (ck (and (fx= (vec-ref c6 0) 0) (fx>= (string-find (vec-ref c6 1) "(lbl 11)" 0) 0))
+                   "dedup-traps refuses non-trap bl stub" (vec-ref c6 1)))))))))
+
 ;; Verify compiler-level ldp guards (xA==xBase, xA==xB, out-of-range >504) and exact +/-32 KiB tbz & +/-1 MiB cbz layout boundaries.
 (def- check-compiler-guards ((comp str)) -> i64 (!io !exec)
   (let* ((r1 (sh/exec-cmd (list comp "--call" "xa-be-a64-selftest") ""))
@@ -345,22 +372,23 @@
          (r6 (sh/exec-cmd (list comp "--call" "xa-be-a64-peep-post" "--args" "(((ubfm 2 1 63 62) (add-r 2 3 2) (ret)))") ""))
          (r7 (sh/exec-cmd (list comp "--call" "xa-be-a64-peep-post" "--args" "(((ubfm 2 1 63 63) (eor-r 2 3 2) (ret)))") ""))
          (r8 (sh/exec-cmd (list comp "--call" "xa-be-a64-peep-post" "--args" "(((sbfm 2 1 63 63) (sub-r 2 3 2) (ret)))") "")))
-    (fx+ (ck (and (fx= (vec-ref r1 0) 0) (equal (s/trim (vec-ref r1 1)) "t"))
-           "xa-be-a64-selftest (incl. +/-32 KiB tbz, +/-1 MiB cbz, scalar peepholes)" (cat (vec-ref r1 1) (vec-ref r1 2)))
-      (fx+ (ck (and (fx= (vec-ref r2 0) 0) (equal (s/trim (vec-ref r2 1)) "((ldr-x 0 0 0) (ldr-x 1 0 8) (ret))"))
-             "ldp guard refuses xA == xBase aliasing" (vec-ref r2 1))
-        (fx+ (ck (and (fx= (vec-ref r3 0) 0) (equal (s/trim (vec-ref r3 1)) "((ldr-x 1 0 0) (ldr-x 1 0 8) (ret))"))
-               "ldp guard refuses xA == xB identical dest" (vec-ref r3 1))
-          (fx+ (ck (and (fx= (vec-ref r4 0) 0) (equal (s/trim (vec-ref r4 1)) "((ldp-off 1 2 0 63) (ret))"))
-                 "ldp accepts max simm7 offset +504 (q=63)" (vec-ref r4 1))
-            (fx+ (ck (and (fx= (vec-ref r5 0) 0) (equal (s/trim (vec-ref r5 1)) "((ldr-x 1 0 512) (ldr-x 2 0 520) (ret))"))
-                   "ldp refuses out-of-range offset +512" (vec-ref r5 1))
-              (fx+ (ck (and (fx= (vec-ref r6 0) 0) (equal (s/trim (vec-ref r6 1)) "((add-r-lsl 2 3 1 1) (ret))"))
-                     "shifted-ALU edge shift lsl #1" (vec-ref r6 1))
-                (fx+ (ck (and (fx= (vec-ref r7 0) 0) (equal (s/trim (vec-ref r7 1)) "((eor-r-lsr 2 3 1 63) (ret))"))
-                       "shifted-ALU edge shift lsr #63" (vec-ref r7 1))
-                     (ck (and (fx= (vec-ref r8 0) 0) (equal (s/trim (vec-ref r8 1)) "((sub-r-asr 2 3 1 63) (ret))"))
-                       "shifted-ALU edge shift asr #63" (vec-ref r8 1)))))))))))
+    (fx+ (check-compiler-guards-ext comp)
+      (fx+ (ck (and (fx= (vec-ref r1 0) 0) (equal (s/trim (vec-ref r1 1)) "t"))
+             "xa-be-a64-selftest (incl. +/-32 KiB tbz, +/-1 MiB cbz, scalar peepholes)" (cat (vec-ref r1 1) (vec-ref r1 2)))
+        (fx+ (ck (and (fx= (vec-ref r2 0) 0) (equal (s/trim (vec-ref r2 1)) "((ldr-x 0 0 0) (ldr-x 1 0 8) (ret))"))
+               "ldp guard refuses xA == xBase aliasing" (vec-ref r2 1))
+          (fx+ (ck (and (fx= (vec-ref r3 0) 0) (equal (s/trim (vec-ref r3 1)) "((ldr-x 1 0 0) (ldr-x 1 0 8) (ret))"))
+                 "ldp guard refuses xA == xB identical dest" (vec-ref r3 1))
+            (fx+ (ck (and (fx= (vec-ref r4 0) 0) (equal (s/trim (vec-ref r4 1)) "((ldp-off 1 2 0 63) (ret))"))
+                   "ldp accepts max simm7 offset +504 (q=63)" (vec-ref r4 1))
+              (fx+ (ck (and (fx= (vec-ref r5 0) 0) (equal (s/trim (vec-ref r5 1)) "((ldr-x 1 0 512) (ldr-x 2 0 520) (ret))"))
+                     "ldp refuses out-of-range offset +512" (vec-ref r5 1))
+                (fx+ (ck (and (fx= (vec-ref r6 0) 0) (equal (s/trim (vec-ref r6 1)) "((add-r-lsl 2 3 1 1) (ret))"))
+                       "shifted-ALU edge shift lsl #1" (vec-ref r6 1))
+                  (fx+ (ck (and (fx= (vec-ref r7 0) 0) (equal (s/trim (vec-ref r7 1)) "((eor-r-lsr 2 3 1 63) (ret))"))
+                         "shifted-ALU edge shift lsr #63" (vec-ref r7 1))
+                       (ck (and (fx= (vec-ref r8 0) 0) (equal (s/trim (vec-ref r8 1)) "((sub-r-asr 2 3 1 63) (ret))"))
+                         "shifted-ALU edge shift asr #63" (vec-ref r8 1))))))))))))
 
 ;; Main test suite driver.
 (def- run-suite ((work str)) -> i64 (!io !exec !fs !fs-ro)
