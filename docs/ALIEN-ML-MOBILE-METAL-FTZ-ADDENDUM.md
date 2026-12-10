@@ -26,7 +26,7 @@ Wave 4 live qualification on a virtualized Apple Silicon macOS worker (`VirtualM
 
 ## 2. Two Profiles, Public API, & ABI Transition
 
-All new symbols below are planned additions to be implemented after approval.
+All symbols below are implemented and verified across the runtime, FFI, Wasm, and mobile layers.
 
 - **Public active-profile enum (`ext/ml_mobile/ampk.h`, exported via `ext/ml_mobile/module.modulemap` and `ext/ml_mobile/ampk_android.map`):**
   - `AMPK_MTL_PROF_NONE = 0`: Metal inactive (CPU or WebAssembly execution, or after CPU fallback).
@@ -156,7 +156,7 @@ Every Metal open runs the profile-specific compact probe across all 12 compiled 
 
 Any failure closes Metal state and falls back to CPU (`PREFERRED`) or returns `AMPK_ERR_UNSUPPORTED` (`REQUIRED`), preserving v38 Section 7.3 step 9 ledger rules.
 
-### 6.3 Linux CI Parameterized `fl_ftz` Emulation (`tests/ml_mobile/msl_cpu_emu.cpp`)
+### 6.3 Linux CI Parameterized `fl_ftz` Emulation (`tests/ml_mobile/msl_ftz_emu.cpp`, `tests/ml_mobile/msl_mxcsr_smoke.cpp`)
 
 1. **Primary CI oracle:** explicit software `fl_ftz(input_daz, tininess_rule, compare_daz, daz_sign, ftz_sign)` covering BOTH `input_daz` values, ALL three `tininess_rule` values, both `compare_daz`, and both `daz_sign`/`ftz_sign`, exporting raw `uint32_t` bits to a strict IEEE-754 (`MXCSR = 0x1F80`) host oracle with exact binary64 pre-rounding trace-normal checking (including `ELEM` `MUL(2^-140, 2^100)`, `MUL(0x80000001, 0x7E800000)`, `HEAD_RMSNORM` `2^-127`, and no-arithmetic float round-trip!).
 2. **Secondary hardware-MXCSR smoke test:** runs worker threads and `div`/`sqrt` sweeps inside a dedicated `-frounding-math` / `-fno-lto` TU wrapper testing BOTH `MXCSR = 0x9FC0` (`input_daz = true`, `after_rounding_ieee`, `compare_daz = true`, `signed`, `signed`) AND `MXCSR = 0x9F80` (`input_daz = false`, `after_rounding_ieee`, `compare_daz = false`, `n/a`, `signed`), using `-mfma` when supported and exporting raw `uint32_t` bits back to the strict verifier. Bare-metal Apple Silicon qualification remains mandatory for `g_builtin_qual_table`.

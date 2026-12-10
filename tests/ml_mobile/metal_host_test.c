@@ -889,9 +889,49 @@ static int test_policy_profile_and_step9_bind(const char *q_path) {
     return 0;
 }
 
+/* Test 9: Wave 5 non-text (Silero VAD) package under active Metal test hook + new Metal policy options. */
+static int test_speech_metal_options(const char *vad_path) {
+    reset_all_hooks();
+    const uint64_t allow = 16ull * 1024ull * 1024ull;
+    ampk_metal_envelope gen = generous_env();
+    ampk_metal_test_env oe = make_override_env(allow, gen);
+    oe.override_entry = make_qual_entry("Mac16,1", AMPK_MTL_PROF_FTZ_V1, AMPK_MTL_FAMILY_APPLE9, "Apple M4 Pro", allow, gen);
+    oe.has_live_device_mock = 1;
+    oe.live_gpu_family = AMPK_MTL_FAMILY_APPLE9;
+    oe.live_device_name = "Apple M4 Pro";
+    ampk_metal_test_set_env_hook(&oe);
+
+    ampk_open_opts opts;
+    memset(&opts, 0, sizeof(opts));
+    opts.threads = 1u; opts.disable_avail_check = 1u; opts.memory_ceiling = 256ull << 20;
+    ampk_err err = {0, NULL};
+    ampk_model *m = NULL;
+    ampk_metal_open_stats st;
+
+    g_create_calls = 0;
+    opts.backend = AMPK_BACKEND_METAL_REQUIRED;
+    opts.metal_profile_policy = AMPK_METAL_POLICY_ANY;
+    CHECK(ampk_open_path(vad_path, &opts, &m, &err) == AMPK_ERR_UNSUPPORTED && g_create_calls == 0, "vad METAL_REQUIRED UNSUP");
+
+    opts.backend = AMPK_BACKEND_METAL_PREFERRED;
+    opts.metal_profile_policy = AMPK_METAL_POLICY_STRICT_ONLY;
+    CHECK(ampk_open_path(vad_path, &opts, &m, &err) == AMPK_OK && m != NULL, "vad STRICT_ONLY pref cpu");
+    CHECK(ampk_metal_active_profile(m) == AMPK_MTL_PROF_NONE, "vad profile NONE");
+    CHECK(ampk_metal_open_stats_get(m, &st) == AMPK_OK && st.active == 0u &&
+          st.fallback_reason == AMPK_MTL_REJ_NOT_TEXT && st.profile == AMPK_MTL_PROF_NONE && g_create_calls == 0,
+          "vad NOT_TEXT reason");
+    ampk_close(m);
+
+    opts.backend = AMPK_BACKEND_METAL_PREFERRED;
+    opts.metal_profile_policy = 2u;
+    CHECK(ampk_open_path(vad_path, &opts, &m, &err) == AMPK_ERR_ARG && g_create_calls == 0, "vad policy=2 ARG");
+    CHECK(check_ledger_eq(0u, 0u), "vad metal options clean ledger");
+    return 0;
+}
+
 int main(int argc, char **argv) {
-    if (argc != 4) {
-        fprintf(stderr, "usage: metal_host_test <q_pkg> <f16mat_pkg> <f32log_pkg>\n");
+    if (argc != 5) {
+        fprintf(stderr, "usage: metal_host_test <q_pkg> <f16mat_pkg> <f32log_pkg> <vad_pkg>\n");
         return 2;
     }
     if (test_prefix_qualification(argv[1]) != 0) return 1;
@@ -902,7 +942,8 @@ int main(int argc, char **argv) {
     if (test_cmd_err_step_and_sample(argv[1]) != 0) return 1;
     if (test_model_matching_and_cross_profile(argv[1]) != 0) return 1;
     if (test_policy_profile_and_step9_bind(argv[1]) != 0) return 1;
+    if (test_speech_metal_options(argv[4]) != 0) return 1;
     reset_all_hooks();
-    printf("[PASS] metal_host_test: all 8 Step 4/9/10 qualification, profile policy, cross-profile, device-binding, 9-term envelope, maxBufferLength, footprint & cmd-err suites passed\n");
+    printf("[PASS] metal_host_test: all 9 Step 4/9/10 qualification, profile policy, cross-profile, device-binding, speech-non-text, 9-term envelope, maxBufferLength, footprint & cmd-err suites passed\n");
     return 0;
 }
