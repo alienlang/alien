@@ -1,0 +1,171 @@
+;;; lib/ml/cuda_hstu_small_fused.aln -- Pure-PTX HSTU QKVU weight-pack & 4-way v4.f32 split kernels.
+;;;
+;;; 100% pure (--caps none). Emits zero-spill, 0-stack, 0-bra.uni sm_80+ PTX kernels with
+;;; fail-closed 719 launch traps and +4B alignment fallbacks for small-batch HSTU inference:
+;;;   * hstu_pack_4w_colcat_f32: one-time setup kernel packing (Wq, Wk, Wv, Wu) [R, C] -> [R, 4*C].
+;;;   * hstu_split_qkvu_v4_f32: 4-rows-per-block 128-bit v4.f32 split [L, 4*C] -> (Q, K, V, U).
+
+(module ml.cuda_hstu_small_fused
+  (export HstuKSpec make-hstukspec hstukspec-p hstukspec-name hstukspec-ptx hstukspec-threads
+          hstu-cdiv hstu-pack4w-args-ok-p hstu-split4-args-ok-p
+          hstu-pack4w-name hstu-split4-name
+          hstu-pack4w-ptx hstu-split4-ptx hstu-small-kernels
+          hstu-pack4w-launch-line hstu-split4-launch-line)
+
+  ;; One PTX kernel specification: entry name, full PTX module text, and CTA thread count.
+  (struct HstuKSpec (name str) (ptx str) (threads i64))
+
+  ;; Ceiling integer division for positive integers.
+  (def hstu-cdiv ((a i64) (b i64)) -> i64
+    (fx/ (fx+ a (fx- b 1)) b))
+
+  ;; True when (R, C) satisfy the 4-way weight packer launch and 32-bit wrap bounds.
+  (def hstu-pack4w-args-ok-p ((r i64) (c i64)) -> bool
+    (and (fx>= r 1) (fx<= r 65535)
+         (fx>= c 1) (fx<= c 65535)))
+
+  ;; True when (L, C) satisfy the 4-way QKVU split launch and 32-bit wrap bounds.
+  (def hstu-split4-args-ok-p ((l i64) (c i64)) -> bool
+    (and (fx>= l 1) (fx<= l 262140)
+         (fx>= c 1) (fx<= c 268435455)))
+
+  ;; Canonical PTX entry names.
+  (def hstu-pack4w-name () -> str "hstu_pack_4w_colcat_f32")
+  (def hstu-split4-name () -> str "hstu_split_qkvu_v4_f32")
+
+  ;; Wraps PTX entry text in a valid sm_80 module header.
+  (def- wrap-ptx ((body str)) -> str
+    (cat ".version 7.0\n.target sm_80\n.address_size 64\n\n" body))
+
+  ;; Full PTX module packing 4 [R, C] f32 matrices horizontally into [R, 4*C] with 719 launch traps.
+  (def hstu-pack4w-ptx () -> str
+    (wrap-ptx
+      (cat
+        ".visible .entry " (hstu-pack4w-name) "(\n"
+        "  .param .u64 p_w0, .param .u64 p_w0_len,\n"
+        "  .param .u64 p_w1, .param .u64 p_w1_len,\n"
+        "  .param .u64 p_w2, .param .u64 p_w2_len,\n"
+        "  .param .u64 p_w3, .param .u64 p_w3_len,\n"
+        "  .param .u64 p_out, .param .u64 p_out_len,\n"
+        "  .param .u32 p_R, .param .u32 p_C\n"
+        ") {\n"
+        "  .reg .pred %p<6>; .reg .b32 %r<14>; .reg .b64 %rd<22>; .reg .f32 %f<6>;\n"
+        "  mov.u32 %r0, %ntid.x; setp.ne.u32 %p0, %r0, 128; @%p0 trap;\n"
+        "  ld.param.u32 %r1, [p_R]; ld.param.u32 %r2, [p_C];\n"
+        "  setp.eq.u32 %p0, %r1, 0; setp.eq.u32 %p1, %r2, 0; or.pred %p0, %p0, %p1;\n"
+        "  setp.gt.u32 %p1, %r1, 65535; or.pred %p0, %p0, %p1;\n"
+        "  setp.gt.u32 %p1, %r2, 65535; or.pred %p0, %p0, %p1;\n"
+        "  mov.u32 %r3, %nctaid.x; setp.gt.u32 %p1, %r3, 33554431; or.pred %p0, %p0, %p1; @%p0 trap;\n"
+        "  mul.wide.u32 %rd10, %r1, %r2; shl.b64 %rd11, %rd10, 2;\n"
+        "  ld.param.u64 %rd0, [p_w0]; ld.param.u64 %rd1, [p_w0_len]; setp.lt.u64 %p0, %rd1, %rd10; @%p0 trap;\n"
+        "  ld.param.u64 %rd2, [p_w1]; ld.param.u64 %rd3, [p_w1_len]; setp.lt.u64 %p0, %rd3, %rd10; @%p0 trap;\n"
+        "  ld.param.u64 %rd4, [p_w2]; ld.param.u64 %rd5, [p_w2_len]; setp.lt.u64 %p0, %rd5, %rd10; @%p0 trap;\n"
+        "  ld.param.u64 %rd6, [p_w3]; ld.param.u64 %rd7, [p_w3_len]; setp.lt.u64 %p0, %rd7, %rd10; @%p0 trap;\n"
+        "  ld.param.u64 %rd8, [p_out]; ld.param.u64 %rd9, [p_out_len]; setp.lt.u64 %p0, %rd9, %rd11; @%p0 trap;\n"
+        "  mov.u32 %r3, %ctaid.x; mov.u32 %r8, %tid.x; mad.lo.u32 %r3, %r3, 128, %r8;\n"
+        "  mul.lo.u32 %r4, %r1, %r2; setp.ge.u32 %p0, %r3, %r4; @%p0 bra P4_END;\n"
+        "  div.u32 %r5, %r3, %r2; rem.u32 %r6, %r3, %r2;\n"
+        "  cvt.u64.u32 %rd12, %r3; shl.b64 %rd12, %rd12, 2;\n"
+        "  shl.b32 %r7, %r2, 2; mul.wide.u32 %rd13, %r5, %r7; cvt.u64.u32 %rd14, %r6; add.u64 %rd13, %rd13, %rd14;\n"
+        "  shl.b64 %rd13, %rd13, 2; add.u64 %rd13, %rd8, %rd13;\n"
+        "  cvt.u64.u32 %rd15, %r2; shl.b64 %rd15, %rd15, 2;\n"
+        "  add.u64 %rd16, %rd0, %rd12; ld.global.f32 %f0, [%rd16]; st.global.f32 [%rd13], %f0;\n"
+        "  add.u64 %rd13, %rd13, %rd15;\n"
+        "  add.u64 %rd16, %rd2, %rd12; ld.global.f32 %f1, [%rd16]; st.global.f32 [%rd13], %f1;\n"
+        "  add.u64 %rd13, %rd13, %rd15;\n"
+        "  add.u64 %rd16, %rd4, %rd12; ld.global.f32 %f2, [%rd16]; st.global.f32 [%rd13], %f2;\n"
+        "  add.u64 %rd13, %rd13, %rd15;\n"
+        "  add.u64 %rd16, %rd6, %rd12; ld.global.f32 %f3, [%rd16]; st.global.f32 [%rd13], %f3;\n"
+        "P4_END:\n"
+        "  ret;\n}\n")))
+
+  ;; Full PTX module splitting [L, 4*C] into 4x [L, C] with 4-rows/block 128-bit v4.f32 + scalar fallback.
+  (def hstu-split4-ptx () -> str
+    (wrap-ptx
+      (cat
+        ".visible .entry " (hstu-split4-name) "(\n"
+        "  .param .u64 p_in, .param .u64 p_in_len,\n"
+        "  .param .u64 p_q, .param .u64 p_q_len,\n"
+        "  .param .u64 p_k, .param .u64 p_k_len,\n"
+        "  .param .u64 p_v, .param .u64 p_v_len,\n"
+        "  .param .u64 p_u, .param .u64 p_u_len,\n"
+        "  .param .u32 p_L, .param .u32 p_C\n"
+        ") {\n"
+        "  .reg .pred %p<6>; .reg .b32 %r<16>; .reg .b64 %rd<24>; .reg .f32 %f<8>;\n"
+        "  mov.u32 %r0, %ntid.x; setp.ne.u32 %p0, %r0, 128; @%p0 trap;\n"
+        "  ld.param.u32 %r1, [p_L]; ld.param.u32 %r2, [p_C];\n"
+        "  setp.eq.u32 %p0, %r1, 0; setp.eq.u32 %p1, %r2, 0; or.pred %p0, %p0, %p1;\n"
+        "  setp.gt.u32 %p1, %r1, 262140; or.pred %p0, %p0, %p1;\n"
+        "  setp.gt.u32 %p1, %r2, 268435455; or.pred %p0, %p0, %p1;\n"
+        "  mov.u32 %r3, %nctaid.y; setp.gt.u32 %p1, %r3, 65535; or.pred %p0, %p0, %p1;\n"
+        "  mov.u32 %r3, %nctaid.x; setp.gt.u32 %p1, %r3, 2097152; or.pred %p0, %p0, %p1; @%p0 trap;\n"
+        "  mul.wide.u32 %rd10, %r1, %r2; shl.b64 %rd11, %rd10, 2;\n"
+        "  ld.param.u64 %rd0, [p_in]; ld.param.u64 %rd1, [p_in_len]; setp.lt.u64 %p0, %rd1, %rd11; @%p0 trap;\n"
+        "  ld.param.u64 %rd2, [p_q]; ld.param.u64 %rd3, [p_q_len]; setp.lt.u64 %p0, %rd3, %rd10; @%p0 trap;\n"
+        "  ld.param.u64 %rd4, [p_k]; ld.param.u64 %rd5, [p_k_len]; setp.lt.u64 %p0, %rd5, %rd10; @%p0 trap;\n"
+        "  ld.param.u64 %rd6, [p_v]; ld.param.u64 %rd7, [p_v_len]; setp.lt.u64 %p0, %rd7, %rd10; @%p0 trap;\n"
+        "  ld.param.u64 %rd8, [p_u]; ld.param.u64 %rd9, [p_u_len]; setp.lt.u64 %p0, %rd9, %rd10; @%p0 trap;\n"
+        "  mov.u32 %r4, %tid.x; shr.u32 %r9, %r4, 5; and.b32 %r10, %r4, 31;\n"
+        "  mov.u32 %r3, %ctaid.y; shl.b32 %r3, %r3, 2; add.u32 %r3, %r3, %r9;\n"
+        "  setp.ge.u32 %p0, %r3, %r1; @%p0 bra S4_END;\n"
+        "  or.b64 %rd12, %rd0, %rd2; or.b64 %rd12, %rd12, %rd4; or.b64 %rd12, %rd12, %rd6; or.b64 %rd12, %rd12, %rd8;\n"
+        "  and.b64 %rd12, %rd12, 15; setp.eq.u64 %p1, %rd12, 0;\n"
+        "  and.b32 %r5, %r2, 3; setp.eq.u32 %p2, %r5, 0; and.pred %p1, %p1, %p2;\n"
+        "  shl.b32 %r7, %r2, 2;\n"
+        "  mul.wide.u32 %rd18, %r3, %r7; shl.b64 %rd18, %rd18, 2; add.u64 %rd18, %rd0, %rd18;\n"
+        "  mul.wide.u32 %rd19, %r3, %r2; shl.b64 %rd19, %rd19, 2;\n"
+        "  cvt.u64.u32 %rd16, %r2; shl.b64 %rd16, %rd16, 2;\n"
+        "  @!%p1 bra S4_SCALAR;\n"
+        "  mov.u32 %r6, %ctaid.x; shl.b32 %r6, %r6, 7; shl.b32 %r11, %r10, 2; add.u32 %r6, %r6, %r11;\n"
+        "  setp.ge.u32 %p0, %r6, %r2; @%p0 bra S4_END;\n"
+        "  cvt.u64.u32 %rd14, %r6; shl.b64 %rd14, %rd14, 2;\n"
+        "  add.u64 %rd13, %rd18, %rd14; add.u64 %rd15, %rd19, %rd14;\n"
+        "  ld.global.v4.f32 {%f0, %f1, %f2, %f3}, [%rd13]; add.u64 %rd17, %rd2, %rd15; st.global.v4.f32 [%rd17], {%f0, %f1, %f2, %f3};\n"
+        "  add.u64 %rd13, %rd13, %rd16;\n"
+        "  ld.global.v4.f32 {%f0, %f1, %f2, %f3}, [%rd13]; add.u64 %rd17, %rd4, %rd15; st.global.v4.f32 [%rd17], {%f0, %f1, %f2, %f3};\n"
+        "  add.u64 %rd13, %rd13, %rd16;\n"
+        "  ld.global.v4.f32 {%f0, %f1, %f2, %f3}, [%rd13]; add.u64 %rd17, %rd6, %rd15; st.global.v4.f32 [%rd17], {%f0, %f1, %f2, %f3};\n"
+        "  add.u64 %rd13, %rd13, %rd16;\n"
+        "  ld.global.v4.f32 {%f0, %f1, %f2, %f3}, [%rd13]; add.u64 %rd17, %rd8, %rd15; st.global.v4.f32 [%rd17], {%f0, %f1, %f2, %f3};\n"
+        "  bra S4_END;\n"
+        "S4_SCALAR:\n"
+        "  mov.u32 %r6, %ctaid.x; shl.b32 %r6, %r6, 7; add.u32 %r6, %r6, %r10;\n"
+        "  mov.u32 %r12, 0;\n"
+        "S4_SLOOP:\n"
+        "  setp.ge.u32 %p0, %r12, 4; @%p0 bra S4_END;\n"
+        "  setp.ge.u32 %p0, %r6, %r2; @%p0 bra S4_END;\n"
+        "  cvt.u64.u32 %rd14, %r6; shl.b64 %rd14, %rd14, 2;\n"
+        "  add.u64 %rd13, %rd18, %rd14; add.u64 %rd15, %rd19, %rd14;\n"
+        "  ld.global.f32 %f0, [%rd13]; add.u64 %rd17, %rd2, %rd15; st.global.f32 [%rd17], %f0;\n"
+        "  add.u64 %rd13, %rd13, %rd16;\n"
+        "  ld.global.f32 %f0, [%rd13]; add.u64 %rd17, %rd4, %rd15; st.global.f32 [%rd17], %f0;\n"
+        "  add.u64 %rd13, %rd13, %rd16;\n"
+        "  ld.global.f32 %f0, [%rd13]; add.u64 %rd17, %rd6, %rd15; st.global.f32 [%rd17], %f0;\n"
+        "  add.u64 %rd13, %rd13, %rd16;\n"
+        "  ld.global.f32 %f0, [%rd13]; add.u64 %rd17, %rd8, %rd15; st.global.f32 [%rd17], %f0;\n"
+        "  add.u32 %r6, %r6, 32; add.u32 %r12, %r12, 1; bra S4_SLOOP;\n"
+        "S4_END:\n"
+        "  ret;\n}\n")))
+
+  ;; Returns both HSTU small-batch fused PTX kernel specs to load once per session.
+  (def hstu-small-kernels () -> (list HstuKSpec)
+    (list (make-hstukspec (hstu-pack4w-name) (hstu-pack4w-ptx) 128)
+          (make-hstukspec (hstu-split4-name) (hstu-split4-ptx) 128)))
+
+  ;; Formats a KERNEL_LAUNCH line for packing 4 [R, C] weights into [R, 4*C].
+  (def hstu-pack4w-launch-line ((kid i64) (w0 str) (w1 str) (w2 str) (w3 str) (out str)
+                                (r i64) (c i64)) -> str
+    (if (not (hstu-pack4w-args-ok-p r c))
+      (error "hstu-pack4w-launch-line: invalid (R, C)")
+      (cat "KERNEL_LAUNCH " (str kid) " " (str (hstu-cdiv (fx* r c) 128)) " 1 1 128 1 1 0 7 "
+           "r:f32:" w0 " r:f32:" w1 " r:f32:" w2 " r:f32:" w3 " w:f32:" out " "
+           "s:u32:" (str r) " s:u32:" (str c))))
+
+  ;; Formats a KERNEL_LAUNCH line for splitting [L, 4*C] into (Q, K, V, U) each [L, C] (4 rows/block).
+  (def hstu-split4-launch-line ((kid i64) (inref str) (qref str) (kref str) (vref str) (uref str)
+                                (l i64) (c i64)) -> str
+    (if (not (hstu-split4-args-ok-p l c))
+      (error "hstu-split4-launch-line: invalid (L, C)")
+      (cat "KERNEL_LAUNCH " (str kid) " " (str (hstu-cdiv c 128)) " " (str (hstu-cdiv l 4)) " 1 128 1 1 0 7 "
+           "r:f32:" inref " w:f32:" qref " w:f32:" kref " w:f32:" vref " w:f32:" uref " "
+           "s:u32:" (str l) " s:u32:" (str c)))))
