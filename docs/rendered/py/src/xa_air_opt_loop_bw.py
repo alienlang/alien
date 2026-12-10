@@ -1,4 +1,4 @@
-# [Alien pure view (python) | 234 fns, 0 structs | 0 effectful]
+# [Alien pure view (python) | 236 fns, 0 structs | 0 effectful]
 from __future__ import annotations
 # Alien semantics helpers used below
 class _AlSym:  # an Alien symbol: interned by name, so == / is / case compare symbols by name (never equal to a string)
@@ -1324,7 +1324,8 @@ def xa_air_opt_bw_plan_region(h: int, hs, inc, m: int, mems, ilim: int, cx):
     dm = (xa_air_opt_bw_defs(wk, cx, {}) if al_truthy(w_ok) else None)
     ab = (xa_air_opt_bw_absorb(map_keys(tail(w)), cx, head(w), dm, None) if al_truthy(w_ok) else None)
     rset = (None if (ab is None) else head(ab))
-    rl = (None if (ab is None) else (wk if (tail(ab) is None) else map_keys(rset)))
+    same_rset = (al_bool((not (ab is None))) and al_bool(al_num_eq(al_len(rset), al_len(head(w)))))
+    rl = (None if (ab is None) else (wk if al_truthy(same_rset) else map_keys(rset)))
     ok = (
         (
             (
@@ -1337,7 +1338,7 @@ def xa_air_opt_bw_plan_region(h: int, hs, inc, m: int, mems, ilim: int, cx):
                     if al_truthy(xa_air_opt_bw_mems_in_p(mems, rset, h))
                     else None
                 )
-                if ((tail(ab) is None) or (xa_air_opt_bw_ninsts(rl, cx, 0) <= ilim))
+                if al_truthy((same_rset if al_truthy(same_rset) else al_bool((xa_air_opt_bw_ninsts(rl, cx, 0) <= ilim))))
                 else None
             )
             if al_truthy(xa_air_opt_bw_preds_in_p(cx[3].get(m), rset))
@@ -1351,7 +1352,7 @@ def xa_air_opt_bw_plan_region(h: int, hs, inc, m: int, mems, ilim: int, cx):
         if al_truthy(ok)
         else None
     )
-    dr = (None if (af is None) else (dm if (tail(ab) is None) else xa_air_opt_bw_defs(rl, cx, {})))
+    dr = (None if (af is None) else (dm if al_truthy(same_rset) else xa_air_opt_bw_defs(rl, cx, {})))
     lo = (
         None
         if (af is None)
@@ -2088,6 +2089,20 @@ def xa_air_opt_bw_st_fhd(name, ps):
 def xa_air_opt_bw_st_src3():
     return ("  (func bw_ent ((v val ((kind f64-vec))) (u val ((kind f64-vec))) (b val (fix))) -> (f64)\n" + "    (attrs (effects read trap div noreturn) loop-opt)\n" + "    (block entry ((v val ((kind f64-vec))) (u val ((kind f64-vec))) (b val (fix)))\n" + "      (= (w i64) (l.val.bits b))\n      (= (n i64) (l.load (type i64) v (i 3)))\n      (= (l i64) (l.shl n (i 3)))\n" + xa_air_opt_bw_st_rd("entry", "w", "c0", "ld0", "p0", "x0", "      (= (w1 i64) (l.add w (i 8)))\n") + xa_air_opt_bw_st_rd("ld0", "w1", "c1", "ld1", "p1", "x1", "      (= (w2 i64) (l.add w (i 16)))\n") + "      (= (m i64) (l.load (type i64) u (i 3)))\n      (= (k i64) (l.shl m (i 3)))\n" + "      (= (c2 b1) (l.ult w2 k))\n      (br c2 (ld2 w2) urb))\n" + "    (block urb () (attrs cold)\n      (= (urbr i64) (l.sar w2 (i 3)))\n      (= (urbs i64) (l.add urbr m))\n" + "      (= (urbk b1) (l.ult urbs m))\n      (= (urbo i64) (l.shl urbs (i 3)))\n      (br urbk (ld2 urbo) oob))\n" + "    (block ld2 ((p2 i64))\n      (= (x2 f64) (l.loadx (type f64) u p2 (i 1) (i 11)))\n" + "      (= (t0 f64) (l.fadd x1 x2))\n      (= (t1 f64) (l.fadd x0 t0))\n      (= (c3 b1) (l.lt w (i 0)))\n" + "      (br c3 back done))\n    (block back ()\n      (jump entry v v b))\n    (block done ()\n      (ret t1))\n" + "    (block oob () (attrs cold)\n      (trap (sym bounds))))\n")
 
+# Diamond string float load steps `i`..7 at constant offsets 1+8*i (cold arms join with no shared trap block).
+def xa_air_opt_bw_st_abs_rds(i: int, acc):
+    if (i >= 8):
+        return acc
+    else:
+        k = str(i)
+        return xa_air_opt_bw_st_abs_rds(al_wrap((i + 1)), (acc + "      (= (c" + k + " b1) (l.ult (i " + str(al_wrap((1 + al_wrap((i * 8))))) + ") n))\n" + "      (br c" + k + " ld" + k + " sl" + k + "))\n" + "    (block ld" + k + " ()\n      (= (x" + k + " f64) (l.load (type f64) s (i " + str(al_wrap((15 + al_wrap((i * 8))))) + ")))\n      (jump jn" + k + " x" + k + "))\n" + "    (block sl" + k + " () (attrs cold)\n      (= (z" + k + " f64) (l.bitcast (type f64) (i 0)))\n      (jump jn" + k + " z" + k + "))\n" + "    (block jn" + k + " ((v" + k + " f64))\n"))
+
+# Fixture `bw_abs`: 8 diamond string float loads with no shared trap block before a branch into an absorbed return
+# block reading 7 live-out f64 values; `m = ld7` is the recheck fallback once `jn7` and `done` fail f64 crowding, so
+# `same-rset` must keep the absorbed block in `rl` for `zcheck-blks` to reject it before `jn0` versions the tail.
+def xa_air_opt_bw_st_src4():
+    return ("  (func bw_abs ((s val ((kind string)))) -> (f64)\n" + "    (attrs (effects read) loop-opt)\n" + "    (block entry ((s val ((kind string))))\n      (= (n i64) (l.load (type i64) s (i 6)))\n" + xa_air_opt_bw_st_abs_rds(0, "") + "      (= (eq7 b1) (l.fcmp (sym oeq) v7 v7))\n      (br eq7 (done v7) alt))\n" + "    (block alt ()\n      (= (za f64) (l.bitcast (type f64) (i 0)))\n      (jump done za))\n" + "    (block done ((vy f64))\n" + "      (= (s0 f64) (l.fadd v0 v1))\n      (= (s1 f64) (l.fadd s0 v2))\n      (= (s2 f64) (l.fadd s1 v3))\n" + "      (= (s3 f64) (l.fadd s2 v4))\n      (= (s4 f64) (l.fadd s3 v5))\n      (= (s5 f64) (l.fadd s4 v6))\n" + "      (= (s6 f64) (l.fadd s5 vy))\n      (ret s6)))\n")
+
 # Blocks reading lane words `w0`, `w`+8 and `w`+16 of `v` from the entry block on and returning their sum.
 def xa_air_opt_bw_st_lanes(w0, w):
     return (xa_air_opt_bw_st_rd("entry", w0, "c0", "ld0", "p0", "x0", ("      (= (w1 i64) (l.add " + w + " (i 8)))\n")) + xa_air_opt_bw_st_rd("ld0", "w1", "c1", "ld1", "p1", "x1", ("      (= (w2 i64) (l.add " + w + " (i 16)))\n")) + xa_air_opt_bw_st_rd("ld1", "w2", "c2", "ld2", "p2", "x2", "      (= (t0 f64) (l.fadd x1 x2))\n      (= (t1 f64) (l.fadd x0 t0))\n      (ret t1))\n"))
@@ -2168,10 +2183,11 @@ def xa_air_opt_bw_st_fns(fns, acc):
 # Window self-test (part of xa-air-opt-lv-selftest): the fixtures verify before and after the pass, three reads keep
 # two hot checks (the head's and one guard), two reads stay as they were, a descending window adds a sign test, a
 # window whose slow arm joins later still verifies, the soundness fixtures (xa-air-opt-bw-st-src2) keep all three
-# checks but `bw_ft0`, `bw_ent` keeps all three (xa-air-opt-bw-st-src3), and the unit checks hold
+# checks but `bw_ft0`, `bw_ent` keeps all three (xa-air-opt-bw-st-src3), `bw_abs` rejects the invalid absorbed-exit
+# fallback and versions its 7-load tail to 3 hot checks (xa-air-opt-bw-st-src4), and the unit checks hold
 # (xa-air-opt-bw-st-units). Returns the failing check names.
 def xa_air_opt_bw_selftest():
-    pr = xa_air_parse_str(("(air-module bw_st (attrs privileged)\n" + xa_air_opt_bw_st_src() + xa_air_opt_bw_st_src2() + xa_air_opt_bw_st_src3() + ")\n"))
+    pr = xa_air_parse_str(("(air-module bw_st (attrs privileged)\n" + xa_air_opt_bw_st_src() + xa_air_opt_bw_st_src2() + xa_air_opt_bw_st_src3() + xa_air_opt_bw_st_src4() + ")\n"))
     if al_truthy(xa_air_err_p(pr)):
         return [("bw-parse: " + str(tail(pr)))]
     else:
@@ -2233,6 +2249,10 @@ def xa_air_opt_bw_selftest():
                 xa_air_opt_licm_st_check(
                     al_bool(al_num_eq(xa_air_opt_bw_st_hot(m, "bw_ent", "l.ult"), 3)),
                     "bw-ent-entry-param-own-root"
+                ),
+                xa_air_opt_licm_st_check(
+                    al_bool(al_num_eq(xa_air_opt_bw_st_hot(m, "bw_abs", "l.ult"), 3)),
+                    "bw-abs-safe-tail-versioned"
                 )
             ],
             xa_air_opt_licm_st_fails(xa_air_opt_bw_st_units(), None)
