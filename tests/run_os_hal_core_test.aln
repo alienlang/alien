@@ -1051,6 +1051,15 @@
           (ck "drive unknown dev" (ht/drvstep-done (hc/hal-drive g 99 tk demo-step st (ht/EvStart))))
           (ck "drive unreserved" (equal (hc/hal-outcome-payload (ht/drvstep-out (hc/hal-drive g 30 (fx+ tk 1) demo-step st (ht/EvStart))))
                                         (vec 1 "ERR_STALE" nil 0)))
+          (ck "sentinel id 0 rejected across dev and slot ops"
+              (let ((d0 (hc/hal-drive g 0 tk demo-step st (ht/EvStart))))
+                (and (refused (hc/hal-set-dev-msix g 0 0 0 4096) "ERR_ARG" g)
+                     (refused (hc/hal-bump-dev-epoch g 0) "ERR_ARG" g)
+                     (refused (hc/hal-bump-slot-epoch g 0) "ERR_ARG" g)
+                     (refused (hc/hal-revoke-slot g 0) "ERR_ARG" g)
+                     (refused (hc/hal-wire-clock g 0 clk) "ERR_ARG" g)
+                     (ht/drvstep-done d0) (fx= (ht/dev-outcome-tag (ht/drvstep-out d0)) 3)
+                     (equal (ht/dev-outcome-token (ht/drvstep-out d0)) "ERR_STATE"))))
           (ck "sensor led-set member" (fx= (ht/drvstate-phase (funcall (ht/sensorops-led-set-begin sen) 1)) 1))
           (ck "drive outcomes valid" (and (both-valid (ht/drvstep-out s2)) (both-valid (ht/drvstep-out s3)))))))
 

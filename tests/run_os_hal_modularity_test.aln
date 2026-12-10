@@ -903,6 +903,81 @@
                                                         (crypto-owned-p "bench/verify/crypto/X.lean") (not (crypto-owned-p "lib/os_hal_core.aln")))))
                 (test-crypto-renames git))))))
 
+;; Octal printf escapes of a truncated ELF64 (section headers past EOF).
+(def- trunc-elf-oct () -> str
+  (cat "\\177ELF\\002\\001\\001\\000\\000\\000\\000\\000\\000\\000\\000\\000"
+       "\\001\\000\\076\\000\\001\\000\\000\\000\\000\\000\\000\\000\\000\\000\\000\\000"
+       "\\000\\000\\000\\000\\000\\000\\000\\000\\000\\020\\000\\000\\000\\000\\000\\000"
+       "\\000\\000\\000\\000\\100\\000\\000\\000\\000\\000\\100\\000\\001\\000\\000\\000"))
+
+;; Octal printf escapes of an in-bounds ELF64 whose four .bss headers of sh_size 2^59 sum past 2^60 - 1.
+(def- wrap-bss-elf-oct () -> str
+  (cat "\\177\\105\\114\\106\\002\\001\\001\\000\\000\\000\\000\\000\\000\\000\\000\\000"
+    "\\001\\000\\076\\000\\001\\000\\000\\000\\000\\000\\000\\000\\000\\000\\000\\000"
+    "\\000\\000\\000\\000\\000\\000\\000\\000\\120\\000\\000\\000\\000\\000\\000\\000"
+    "\\000\\000\\000\\000\\100\\000\\000\\000\\000\\000\\100\\000\\006\\000\\001\\000"
+    "\\000\\056\\163\\150\\163\\164\\162\\164\\141\\142\\000\\056\\142\\163\\163\\000"
+    "\\000\\000\\000\\000\\000\\000\\000\\000\\000\\000\\000\\000\\000\\000\\000\\000"
+    "\\000\\000\\000\\000\\000\\000\\000\\000\\000\\000\\000\\000\\000\\000\\000\\000"
+    "\\000\\000\\000\\000\\000\\000\\000\\000\\000\\000\\000\\000\\000\\000\\000\\000"
+    "\\000\\000\\000\\000\\000\\000\\000\\000\\000\\000\\000\\000\\000\\000\\000\\000"
+    "\\001\\000\\000\\000\\003\\000\\000\\000\\000\\000\\000\\000\\000\\000\\000\\000"
+    "\\000\\000\\000\\000\\000\\000\\000\\000\\100\\000\\000\\000\\000\\000\\000\\000"
+    "\\020\\000\\000\\000\\000\\000\\000\\000\\000\\000\\000\\000\\000\\000\\000\\000"
+    "\\001\\000\\000\\000\\000\\000\\000\\000\\000\\000\\000\\000\\000\\000\\000\\000"
+    "\\013\\000\\000\\000\\010\\000\\000\\000\\003\\000\\000\\000\\000\\000\\000\\000"
+    "\\000\\000\\000\\000\\000\\000\\000\\000\\120\\000\\000\\000\\000\\000\\000\\000"
+    "\\000\\000\\000\\000\\000\\000\\000\\010\\000\\000\\000\\000\\000\\000\\000\\000"
+    "\\001\\000\\000\\000\\000\\000\\000\\000\\000\\000\\000\\000\\000\\000\\000\\000"
+    "\\013\\000\\000\\000\\010\\000\\000\\000\\003\\000\\000\\000\\000\\000\\000\\000"
+    "\\000\\000\\000\\000\\000\\000\\000\\000\\120\\000\\000\\000\\000\\000\\000\\000"
+    "\\000\\000\\000\\000\\000\\000\\000\\010\\000\\000\\000\\000\\000\\000\\000\\000"
+    "\\001\\000\\000\\000\\000\\000\\000\\000\\000\\000\\000\\000\\000\\000\\000\\000"
+    "\\013\\000\\000\\000\\010\\000\\000\\000\\003\\000\\000\\000\\000\\000\\000\\000"
+    "\\000\\000\\000\\000\\000\\000\\000\\000\\120\\000\\000\\000\\000\\000\\000\\000"
+    "\\000\\000\\000\\000\\000\\000\\000\\010\\000\\000\\000\\000\\000\\000\\000\\000"
+    "\\001\\000\\000\\000\\000\\000\\000\\000\\000\\000\\000\\000\\000\\000\\000\\000"
+    "\\013\\000\\000\\000\\010\\000\\000\\000\\003\\000\\000\\000\\000\\000\\000\\000"
+    "\\000\\000\\000\\000\\000\\000\\000\\000\\120\\000\\000\\000\\000\\000\\000\\000"
+    "\\000\\000\\000\\000\\000\\000\\000\\010\\000\\000\\000\\000\\000\\000\\000\\000"
+    "\\001\\000\\000\\000\\000\\000\\000\\000\\000\\000\\000\\000\\000\\000\\000\\000"))
+
+;; Create a scratch HAL root with a fake build/alien that emits the given malformed ELF64 and Wasm32 bytes.
+(def- mk-malformed-root ((root str) (d str) (elf-oct str) (wasm-oct str)) -> bool (!fs !fs-ro !exec)
+  (let* ((lib (sh/path-join d "lib")) (bld (sh/path-join d "build"))
+         (fake (sh/path-join bld "alien"))
+         (scr (cat "#!/bin/sh\nout=\"\"; prev=\"\"\nfor a in \"$@\"; do\n"
+                   "  if [ \"$prev\" = \"--out-obj\" ]; then out=\"$a\"; fi\n  prev=\"$a\"\ndone\n"
+                   "case \"$out\" in\n"
+                   "  *.o) printf '" elf-oct "' > \"$out\" ;;\n"
+                   "  *.wasm) printf '" wasm-oct "' > \"$out\" ;;\nesac\nexit 0\n")))
+    (and (sh/mkdir-p lib) (sh/mkdir-p bld)
+         (copy-mods root lib (list "result" "str" "os_sys" "os_dev_access" "os_hal_types" "os_hal_core"))
+         (put-file (sh/path-join d "manifest.aln")
+                   "(def- hal-profiles () -> (list any)\n  '((\"T0M\" \"base\" \"\" \"mal\" (\"os_hal_core\") (\"result\") (\"crypto*\") () () (\"native\" \"wasm32-web\"))))\n")
+         (put-file fake scr)
+         (fx= (at (sh/exec-cmd (list "chmod" "+x" fake) "") 0) 0))))
+
+;; Verify build_hal fails cleanly (without OOB crashes or loops) on truncated ELF64 and truncated/overlong-LEB Wasm32.
+(def- test-malformed-artifacts ((root str)) -> (list (pair str bool)) (!io !fs !fs-ro !exec)
+  (let ((d1 (sh/mktemp-dir "alien-hal-mal")) (d2 (sh/mktemp-dir "alien-hal-mal")) (d3 (sh/mktemp-dir "alien-hal-mal")))
+    (if (or (null d1) (null d2) (null d3)) (list (ck "malformed artifact scratch dirs" nil))
+      (let* ((ok1 (mk-malformed-root root d1 (trunc-elf-oct) "\\000asm\\001\\000\\000\\000\\012\\200"))
+             (ok2 (mk-malformed-root root d2 (trunc-elf-oct)
+                                     "\\000asm\\001\\000\\000\\000\\012\\200\\200\\200\\200\\200\\200\\200\\200\\200\\001"))
+             (ok3 (mk-malformed-root root d3 (wrap-bss-elf-oct) "\\000asm\\001\\000\\000\\000\\012\\200"))
+             (r1 (scratch-build root d1)) (r2 (scratch-build root d2)) (r3 (scratch-build root d3)))
+        (sh/rm-rf d1) (sh/rm-rf d2) (sh/rm-rf d3)
+        (list (ck "malformed artifact scratch fixtures" (and ok1 ok2 ok3))
+              (ck "ELF64 section-size sum past 2^60 - 1 fails closed"
+                  (and (not (fx= (at r3 0) 0)) (s/contains (at r3 1) "[FAIL] T0M native probe: malformed ELF64 artifact")))
+              (ck "truncated ELF64 fails cleanly without OOB crash"
+                  (and (not (fx= (at r1 0) 0)) (s/contains (at r1 1) "[FAIL] T0M native probe: malformed ELF64 artifact")))
+              (ck "truncated Wasm LEB128 fails cleanly without OOB crash"
+                  (and (not (fx= (at r1 0) 0)) (s/contains (at r1 1) "[FAIL] T0M wasm32-web probe: malformed Wasm artifact")))
+              (ck "overlong Wasm LEB128 fails cleanly without wraparound"
+                  (and (not (fx= (at r2 0) 0)) (s/contains (at r2 1) "[FAIL] T0M wasm32-web probe: malformed Wasm artifact"))))))))
+
 ;; CLI entrypoint: --no-build skips the linked-delta builds.
 (def xa-cli-main () -> i64 (!io !fs !fs-ro !exec)
   (let* ((args (cdr (sys-argv))) (cwd0 (sh/cwd)) (root (if (null cwd0) "." cwd0))
@@ -916,6 +991,8 @@
                      (section "linked deltas (build_hal)" (test-build root)))
                    (if (mem "--no-build" args) (progn (print "[SKIP] symbol audit fixture: --no-build") (vec 0 0))
                      (section "symbol audit fixture" (test-sym-audit root)))
+                   (if (mem "--no-build" args) (progn (print "[SKIP] malformed artifact fixture: --no-build") (vec 0 0))
+                     (section "malformed artifact fixture" (test-malformed-artifacts root)))
                    (section "zero-crypto-edit" (test-crypto-edits root))))
          (n (sum-at rs 0 0)) (f (sum-at rs 1 0)))
     (print (cat "OS_HAL_MODULARITY_CHECKS=" (str n) " FAILURES=" (str f)))
