@@ -3354,7 +3354,7 @@ function xaBeWasmRootInsts(insts, i, n, dm, acc) {
       } else {
         return a0;
       }
-    })() : (al_equal(op, "l.alloc") ? cons("rt_alloc_slow", cons("rt_alloc", cons("rt_gc_run", a0))) : (al_equal(op, "l.alloc.fill") ? cons(
+    })() : (al_equal(op, "l.alloc") ? cons("rt_cons_slow", cons("rt_alloc_slow", cons("rt_alloc", cons("rt_gc_run", a0)))) : (al_equal(op, "l.alloc.fill") ? cons(
       "rt_alloc_slow",
       cons("rt_alloc", cons("rt_gc_run", cons("rt_wasm_alloc_fill", cons("rt_rem_slot", a0))))
     ) : (al_equal(op, "l.store.wb") ? cons("rt_rem_slot", a0) : (al_equal(op, "h.clo.new") ? (
@@ -3370,7 +3370,7 @@ function xaBeWasmRootInsts(insts, i, n, dm, acc) {
         "rt_arena_exit",
         cons("rt_arena_exit_mv", cons("rt_arena_unwind_to_depth", cons("rt_w2p_wasm_arena_unwind", a0)))
       )
-    ) : (al_equal(op, "l.bswap") ? cons("rt_wasm_bswap64", a0) : (al_equal(op, "l.mulh") ? cons("rt_wasm_mulh", a0) : (al_equal(op, "l.umulh") ? cons("rt_wasm_umulh", a0) : (al_equal(op, "l.sys") ? cons(("rt_wasm_sys_" + al_str(xaAirVOpArg1(head(args)))), a0) : ((al_equal(op, "l.fma") || al_equal(op, "v.fma")) ? cons("rt_fma_soft_f64", cons("rt_fma_soft_f32", a0)) : ((al_equal(op, "l.fmsub") || al_equal(op, "v.fmsub")) ? cons("rt_fmsub_soft_f64", cons("rt_fmsub_soft_f32", a0)) : (al_equal(op, "l.f16.to.f32") ? cons("rt_f16_to_f32", a0) : (al_equal(op, "l.f32.to.f16") ? cons("rt_f32_to_f16", a0) : a0)))))))))))))))));
+    ) : (al_equal(op, "l.bswap") ? cons("rt_wasm_bswap64", a0) : (al_equal(op, "l.mulh") ? cons("rt_wasm_mulh", a0) : (al_equal(op, "l.umulh") ? cons("rt_wasm_umulh", a0) : (al_equal(op, "l.sys") ? cons(("rt_wasm_sys_" + al_str(xaAirVOpArg1(head(args)))), a0) : ((al_equal(op, "l.fma") || al_equal(op, "v.fma")) ? cons("rt_fma_soft_f64", cons("rt_fma_soft_f32", a0)) : ((al_equal(op, "l.fmsub") || al_equal(op, "v.fmsub")) ? cons("rt_fmsub_soft_f64", cons("rt_fmsub_soft_f32", a0)) : ((al_equal(op, "l.f16.widen") || al_equal(op, "v.f16.widen")) ? cons("rt_f16_to_f32", a0) : ((al_equal(op, "l.f16.narrow") || al_equal(op, "v.f16.narrow")) ? cons("rt_f32_to_f16", a0) : a0)))))))))))))))));
     return xaBeWasmRootInsts(insts, al_wrap((i + 1n)), n, dm, a1);
   }
 }
