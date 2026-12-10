@@ -5,7 +5,9 @@
           webp-probe
           RiffLayout rifflayout-p rifflayout-fmt rifflayout-cw rifflayout-ch rifflayout-has-alpha
           rifflayout-has-anim rifflayout-exif-start rifflayout-exif-end
-          webp-parse-riff-layout webp-decode-with-layout
+          ParsedWebpLayout parsedwebplayout-p parsedwebplayout-data parsedwebplayout-limits
+          parsedwebplayout-max-frames parsedwebplayout-layout
+          webp-parse-riff-layout webp-parse-riff-layout-unlimited webp-decode-with-layout
           WebpDecodeOpts webpdecodeopts-limits webpdecodeopts-fancy-upsample
           webp-decode-opts-make webp-decode webp-decode-opts webp-decode-ex webp-decode-yuv
           WebpAnimLimits webpanimlimits-codec webpanimlimits-max-frames webpanimlimits-max-decoded-pixels
@@ -55,6 +57,10 @@
     (anmf-spans (list (pair i64 i64)))
     (hdr-work i64)
     (rem-blocks i64))
+
+  ;; Opaque validated WebP layout binding source bytes, admission limits, and frame cap to RiffLayout.
+  (struct ParsedWebpLayout
+    (data str) (limits c/CodecLimits) (max-frames i64) (layout RiffLayout))
 
   ;; Validated inner sub-chunks of one ANMF chunk.
   (struct AnmfInner
@@ -255,9 +261,19 @@
                                  nil nil nil nil 0 0 'none 0 0 0 0 0 0 nil nil 16))))))
             (t (res/Err "webp: unrecognized first WebP chunk")))))))
 
-  ;; Parses and validates the outer WebP RIFF/VP8X layout once for shared EXIF probing and frame decoding.
-  (def webp-parse-riff-layout ((data str) (lim c/CodecLimits) (max-frames i64)) -> (res/Result RiffLayout str)
-    (parse-riff data lim max-frames))
+  ;; Parses and validates the outer WebP RIFF/VP8X layout once; fails closed when max-frames <= 0.
+  (def webp-parse-riff-layout ((data str) (lim c/CodecLimits) (max-frames i64)) -> (res/Result ParsedWebpLayout str)
+    (if (fx<= max-frames 0)
+      (res/Err "webp: max-frames must be >= 1")
+      (match (parse-riff data lim max-frames)
+        ((res/Err e) (res/Err e))
+        ((res/Ok ly) (res/Ok (make-parsedwebplayout data lim max-frames ly))))))
+
+  ;; Parses and validates the outer WebP RIFF/VP8X layout without an ANMF frame-count cap (legacy frame-0 path).
+  (def webp-parse-riff-layout-unlimited ((data str) (lim c/CodecLimits)) -> (res/Result ParsedWebpLayout str)
+    (match (parse-riff data lim -1)
+      ((res/Err e) (res/Err e))
+      ((res/Ok ly) (res/Ok (make-parsedwebplayout data lim -1 ly)))))
 
   ;; Probes WebP container headers and limits without allocating pixel buffers.
   (def webp-probe ((s str) (lim c/CodecLimits)) -> (res/Result WebpProbe str)
@@ -727,13 +743,16 @@
   ;; Public entry points (Section 6.1)
   ;; ---------------------------------------------------------------------------
 
-  ;; Decodes a single-frame or animated WebP (frame 0 on animated) reusing an already parsed RiffLayout.
-  (def webp-decode-with-layout ((s str) (ly RiffLayout) (opts WebpDecodeOpts)) -> (res/Result img/Image str)
-    (let ((lim (webpdecodeopts-limits opts))
-          (fancy (webpdecodeopts-fancy-upsample opts))
-          (cw (rifflayout-cw ly))
-          (ch (rifflayout-ch ly)))
+  ;; Decodes a single-frame or animated WebP (frame 0 on animated) from an opaque bound ParsedWebpLayout.
+  (def webp-decode-with-layout ((pl ParsedWebpLayout) (fancy bool)) -> (res/Result img/Image str)
+    (let* ((s (parsedwebplayout-data pl))
+           (lim (parsedwebplayout-limits pl))
+           (ly (parsedwebplayout-layout pl))
+           (cw (rifflayout-cw ly))
+           (ch (rifflayout-ch ly)))
       (cond
+        ((fx< (c/raster-bytes cw ch lim) 0)
+         (res/Err "webp: canvas exceeds limits"))
         ((rifflayout-has-anim ly)
          (let* ((alim (webp-anim-limits lim 1 (fx* cw ch) (fx* cw ch) (fxshl (fx* cw ch) 2) 1073741824))
                 (cbytes (fxshl (fx* cw ch) 2))
@@ -770,9 +789,11 @@
 
   ;; Decodes a single-frame or animated WebP (frame 0 on animated) with full WebpDecodeOpts.
   (def webp-decode-ex ((s str) (opts WebpDecodeOpts)) -> (res/Result img/Image str)
-    (match (parse-riff s (webpdecodeopts-limits opts) -1)
-      ((res/Err e) (res/Err e))
-      ((res/Ok ly) (webp-decode-with-layout s ly opts))))
+    (let ((lim (webpdecodeopts-limits opts)))
+      (match (parse-riff s lim -1)
+        ((res/Err e) (res/Err e))
+        ((res/Ok ly) (webp-decode-with-layout (make-parsedwebplayout s lim -1 ly)
+                                              (webpdecodeopts-fancy-upsample opts))))))
 
   ;; Decodes static or animated WebP (frame 0) with caller CodecLimits and fancy upsampling.
   (def webp-decode-opts ((s str) (lim c/CodecLimits)) -> (res/Result img/Image str)
