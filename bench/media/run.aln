@@ -15,44 +15,17 @@
 (import str :as s)
 (import sjson :as j)
 (import w8_oracle :as w8o)
+(import w10_oracle :as w10o)
 
 ;; ------------------------------------------------------------------------------------------------ pins
 ;; Repository commit whose AlienPic photos and AlienTouch capture the fixtures are generated from.
 (def- fixture-commit () -> str "69b03b567")
 
 ;; Pinned library sources: name, URL, SHA-256, and local file name.
-(def- sources () -> (list (list str))
-  (list (list "zlib 1.3.1" "https://github.com/madler/zlib/archive/refs/tags/v1.3.1.tar.gz"
-              "17e88863f3600672ab49182f217281b6fc4d3c762bde361935e436a95214d05c" "zlib-1.3.1.tar.gz")
-        (list "libpng 1.6.59" "https://github.com/pnggroup/libpng/archive/refs/tags/v1.6.59.tar.gz"
-              "2540302a1844ad2b2b501977abecfa850f265f97b78f065a712ab4074a89f5b5" "libpng-1.6.59.tar.gz")
-        (list "libwebp 1.6.0" "https://github.com/webmproject/libwebp/archive/refs/tags/v1.6.0.tar.gz"
-              "93a852c2b3efafee3723efd4636de855b46f9fe1efddd607e1f42f60fc8f2136" "libwebp-1.6.0.tar.gz")
-        (list "Wuffs 0.4.0-alpha.12" "https://raw.githubusercontent.com/google/wuffs/v0.4.0-alpha.12/release/c/wuffs-v0.4.c"
-              "458066457347bd6d9bc3c906aa8292bea4488577727569ddd9436fdd89d5f04d" "wuffs-v0.4.c")))
+(def- sources () -> (list (list str)) (w10o/pinned-sources))
 
-;; The frozen W1 scored set (Section 10.2): (row-id group input-file expected-meta-or-geometry...). Decode rows carry
-;; the expected WxHxCHANNELSxDEPTH; encode rows carry the raw raster's width, height, and channels.
-(def- scored-rows () -> (list (list str))
-  (list (list "png-decode/photo1080_rgb8" "png-decode" "photo1080_rgb8.png" "1920x1080x3x8")
-        (list "png-decode/photo1080_rgb8_adam7" "png-decode" "photo1080_rgb8_adam7.png" "1920x1080x3x8")
-        (list "png-decode/photo12mp_rgb8" "png-decode" "photo12mp_rgb8.png" "4032x3024x3x8")
-        (list "png-decode/gray1080_g8" "png-decode" "gray1080_g8.png" "1920x1080x1x8")
-        (list "png-decode/sticker1024_rgba8" "png-decode" "sticker1024_rgba8.png" "1024x1024x4x8")
-        (list "png-decode/ui840_rgba8" "png-decode" "ui840_rgba8.png" "840x630x4x8")
-        (list "png-decode/ui840_rgb8" "png-decode" "ui840_rgb8.png" "840x630x3x8")
-        (list "png-decode/ui840_pal8" "png-decode" "ui840_pal8.png" "840x630x3x8")
-        (list "png-encode/photo_1920x1080.rgb" "png-encode" "photo_1920x1080.rgb" "1920" "1080" "3")
-        (list "png-encode/sticker_1024x1024.rgba" "png-encode" "sticker_1024x1024.rgba" "1024" "1024" "4")
-        (list "png-encode/ui_840x630.rgb" "png-encode" "ui_840x630.rgb" "840" "630" "3")
-        (list "png-encode/gray_1920x1080.g8" "png-encode" "gray_1920x1080.g8" "1920" "1080" "1")
-        (list "vp8l-decode/photo1080_ll" "vp8l-decode" "photo1080_ll.webp" "1920x1080x4x8")
-        (list "vp8l-decode/sticker1024_ll" "vp8l-decode" "sticker1024_ll.webp" "1024x1024x4x8")
-        (list "vp8l-decode/ui840_ll" "vp8l-decode" "ui840_ll.webp" "840x630x4x8")
-        (list "vp8-decode/photo1080_q75" "vp8-decode" "photo1080_q75.webp" "1920x1080x4x8")
-        (list "vp8l-encode/photo_1920x1080.rgba" "vp8l-encode" "photo_1920x1080.rgba" "1920" "1080" "4")
-        (list "vp8l-encode/sticker_1024x1024.rgba" "vp8l-encode" "sticker_1024x1024.rgba" "1024" "1024" "4")
-        (list "vp8l-encode/ui_840x630.rgba" "vp8l-encode" "ui_840x630.rgba" "840" "630" "4")))
+;; The frozen 23-row scored set (W1 18 + W8 VP8 + W10 4 JPEG rows).
+(def- scored-rows () -> (list (list str)) (w10o/scored-rows))
 
 ;; The report-only rows (Section 9.2): timed PNG decodes outside every scored aggregate.
 (def- report-files () -> (list str)
@@ -62,22 +35,7 @@
         "photo1080_small_idat.png" "ui840_pal8_adam7.png"))
 
 ;; Per-arm configuration recorded with every result.
-(def- arm-settings () -> (map str any)
-  (settings-map
-    (list (list "alien" "-O2; png-decode-image, png-encode (zlib level 6, adaptive filters), webp-lossless-decode, webp-lossless-encode")
-          (list "alien-p6" "-O2; webp-lossless-encode-with-opts (preset 6, exact = t)")
-          (list "libpng" "1.6.59 + zlib 1.3.1, -O3; expand to Alien's layout; level 6, default adaptive filters")
-          (list "wuffs" "0.4.0-alpha.12, -O3; 8-bit gray, RGB, RGBA, or palette to Alien's layout")
-          (list "libwebp" "1.6.0, -O3; WebPGetFeatures + allocating WebPDecode (MODE_RGBA)")
-          (list "libwebp-p0" "1.6.0; WebPConfigLosslessPreset(0), exact = 1")
-          (list "libwebp-p6" "1.6.0; WebPConfigLosslessPreset(6), exact = 1")
-          (list "libyuv-reused" "libyuv 71532fd (LIBYUV_VERSION 1990), CMake Release with a cleared build environment, -O3 arm; reference only; destination allocated before timing")
-          (list "libyuv-fresh" "libyuv 71532fd as libyuv-reused; reference only; a zeroed destination allocated inside the timed region"))
-    (map)))
-
-;; A map from (key value) pairs.
-(def- settings-map ((kvs (list (list str))) (acc (map str any))) -> (map str any)
-  (if (null kvs) acc (settings-map (cdr kvs) (put acc (nth 0 (car kvs)) (nth 1 (car kvs))))))
+(def- arm-settings () -> (map str any) (w10o/arm-settings))
 
 ;; Build-time libwebp scratch cap (Section 9.1): at or above the largest single allocation any image within the
 ;; effective raster limits needs, and below the sanitizer max_allocation_size_mb. The largest is the block of Huffman
@@ -259,14 +217,17 @@
 
 ;; The canonical recipe of a flavor: (project source-dir cmake-flags) for each library it builds, in build order. The
 ;; build runs exactly these flags and the stamp records them, so changing any option invalidates a cached prefix.
-(def- recipe ((deps str) (flavor str) (prefix str)) -> (list (list any))
-  (let ((sf (if (equal flavor "san") (cat (s/join-nonempty (san-flags) " ") " ") "")) (cap (if (equal flavor "fault") "1048576" (webp-cap))))
+(def- recipe ((deps str) (flavor str) (prefix str)) -> (list (list any)) (!fs-ro !exec)
+  (let ((sf (if (equal flavor "san") (cat (s/join-nonempty (san-flags) " ") " ") ""))
+        (cap (if (equal flavor "fault") "1048576" (webp-cap)))
+        (simd-ok (and (equal flavor "plain") (w10o/jpeg-simd-available))))
     (append (if (equal flavor "fault")
               nil
               (list (list "zlib" (sh/path-join deps "zlib-1.3.1") (cons (cat "-DCMAKE_C_FLAGS=" sf) (release-flags flavor)))
                     (list "png" (sh/path-join deps "libpng-1.6.59")
                           (append (list (cat "-DCMAKE_C_FLAGS=" sf) "-DPNG_SHARED=OFF" "-DPNG_TESTS=OFF" "-DPNG_TOOLS=OFF" (cat "-DZLIB_ROOT=" prefix))
-                                  (release-flags flavor)))))
+                                  (release-flags flavor)))
+                    (list "jpeg" (sh/path-join deps "libjpeg-turbo-3.1.0") (w10o/jpeg-cmake-flags flavor sf simd-ok))))
             (list (list "webp" (sh/path-join deps "libwebp-1.6.0")
                         (cons (cat "-DCMAKE_C_FLAGS=" sf "-DWEBP_MAX_ALLOCABLE_MEMORY=" cap "ULL") (append (release-flags flavor) (webp-options))))))))
 
@@ -348,7 +309,7 @@
 ;; The SHA-256 of each built archive of a prefix (the fault prefix has only the libwebp archives) and of its installed
 ;; header tree, which the arms compile against.
 (def- libs-digest ((prefix str)) -> str (!fs-ro !exec !try)
-  (cat (s/join-nonempty (lib-digests prefix (list "libz.a" "libpng16.a" "libwebp.a" "libwebpdecoder.a" "libwebpdemux.a" "libsharpyuv.a") nil) ",")
+  (cat (s/join-nonempty (lib-digests prefix (list "libz.a" "libpng16.a" "libjpeg.a" "libwebp.a" "libwebpdecoder.a" "libwebpdemux.a" "libsharpyuv.a") nil) ",")
        ",include:" (tree-digest prefix "include")))
 
 ;; name:sha for each archive present.
@@ -364,6 +325,7 @@
          (pn (verified t0 deps (nth 1 (sources)) prebuilt-only))
          (wp (verified t0 deps (nth 2 (sources)) prebuilt-only))
          (_ (verified t0 deps (nth 3 (sources)) prebuilt-only))
+         (jp (verified t0 deps (nth 4 (sources)) prebuilt-only))
          (rec (sh/path-join deps "sources.digest")))
     (cond
       ((and (equal (read-file-or-empty (sh/path-join deps "libwebp-1.6.0/.media-patched")) (patch-id)) (equal (read-file-or-empty rec) (trees-digest t0 deps)))
@@ -375,9 +337,11 @@
          (clear-or-fail (sh/path-join deps "zlib-1.3.1"))
          (clear-or-fail (sh/path-join deps "libpng-1.6.59"))
          (clear-or-fail (sh/path-join deps "libwebp-1.6.0"))
+         (clear-or-fail (sh/path-join deps "libjpeg-turbo-3.1.0"))
          (step deps (list (tools-tar t0) "xzf" zl))
          (step deps (list (tools-tar t0) "xzf" pn))
          (step deps (list (tools-tar t0) "xzf" wp))
+         (step deps (list (tools-tar t0) "xzf" jp))
          (patch-libwebp deps)
          (write-file (sh/path-join deps "libwebp-1.6.0/.media-patched") (patch-id))
          (write-file rec (trees-digest t0 deps))
@@ -392,7 +356,8 @@
 
 ;; One line with the SHA-256 of every extracted source tree (the sorted relative paths and contents of its files).
 (def- trees-digest ((t0 Tools) (deps str)) -> str (!fs-ro !exec !try)
-  (cat "zlib=" (tree-digest deps "zlib-1.3.1") " libpng=" (tree-digest deps "libpng-1.6.59") " libwebp=" (tree-digest deps "libwebp-1.6.0")))
+  (cat "zlib=" (tree-digest deps "zlib-1.3.1") " libpng=" (tree-digest deps "libpng-1.6.59") " libwebp=" (tree-digest deps "libwebp-1.6.0")
+       " libjpeg=" (tree-digest deps "libjpeg-turbo-3.1.0")))
 
 ;; The SHA-256 of a source tree: of "path sha" lines for every file, in sorted order ("" when the tree is absent).
 (def- tree-digest ((deps str) (dir str)) -> str (!fs-ro !exec !try)
@@ -420,7 +385,7 @@
 ;; Builds one flavor of the pinned libraries ("plain", "san", or "fault") into its prefix unless already stamped.
 (def- build-flavor ((t0 Tools) (deps str) (cc str) (flavor str) (prebuilt-only bool)) -> str (!io !fs !fs-ro !exec !try)
   (let ((prefix (build-flavor-raw t0 deps cc flavor prebuilt-only)))
-    (if (instrumented-ok t0 prefix (equal flavor "san") (list "libz.a" "libpng16.a" "libwebp.a" "libwebpdecoder.a" "libwebpdemux.a" "libsharpyuv.a"))
+    (if (instrumented-ok t0 prefix (equal flavor "san") (list "libz.a" "libpng16.a" "libjpeg.a" "libwebp.a" "libwebpdecoder.a" "libwebpdemux.a" "libsharpyuv.a"))
       prefix
       (error (cat "bench/media: " prefix (if (equal flavor "san") " has an archive without sanitizer instrumentation" " has an instrumented archive"))))))
 
@@ -537,13 +502,13 @@
 
 ;; Static libraries every encode-capable C arm links, in link order.
 (def- c-libs ((prefix str)) -> (list str)
-  (list "bench/media/c/alloc_hooks.c" (sh/path-join prefix "lib/libpng16.a") (sh/path-join prefix "lib/libwebp.a")
-        (sh/path-join prefix "lib/libsharpyuv.a") (sh/path-join prefix "lib/libz.a") "-lm" "-lpthread"))
+  (list "bench/media/c/alloc_hooks.c" (sh/path-join prefix "lib/libpng16.a") (sh/path-join prefix "lib/libjpeg.a")
+        (sh/path-join prefix "lib/libwebp.a") (sh/path-join prefix "lib/libsharpyuv.a") (sh/path-join prefix "lib/libz.a") "-lm" "-lpthread"))
 
-;; Libraries of the decode-only oracle arms: libwebpdecoder.a (no libsharpyuv), libpng, zlib.
+;; Libraries of the decode-only oracle arms: libwebpdecoder.a (no libsharpyuv), libpng, libjpeg, zlib.
 (def- c-libs-decoder ((prefix str)) -> (list str)
-  (list "bench/media/c/alloc_hooks.c" (sh/path-join prefix "lib/libpng16.a") (sh/path-join prefix "lib/libwebpdecoder.a")
-        (sh/path-join prefix "lib/libz.a") "-lm" "-lpthread"))
+  (list "bench/media/c/alloc_hooks.c" (sh/path-join prefix "lib/libpng16.a") (sh/path-join prefix "lib/libjpeg.a")
+        (sh/path-join prefix "lib/libwebpdecoder.a") (sh/path-join prefix "lib/libz.a") "-lm" "-lpthread"))
 
 ;; ------------------------------------------------------------------------------------------------ builds
 ;; The arms of one parity or timing pass: binaries plus the environment of the C arms (sanitizer options or nil).
@@ -557,8 +522,10 @@
     (if san  ; the plain build of this run (always first) rebuilds the Alien arm from the current sources
       (if (sh/file-p a) nil (error "bench/media: the sanitized arms need the Alien arm the plain build makes first"))
       (build-into (tools-root t0) (list (tools-alien t0) "-O2" "--lib-dir" "lib" "--file" "bench/media/alien_arm.aln" "--bin" a) a))
-    (build-into (tools-root t0) (append (append (cons cc cflags) (list "-std=c11" "-Ibench/media/c" (cat "-I" (sh/path-join prefix "include"))
-                                                               "bench/media/c/media_arms.c" "-o" c))
+    (build-into (tools-root t0) (append (append (cons cc cflags)
+                                                (append (if (and (not san) (w10o/jpeg-simd-available)) (list "-DMEDIA_JPEG_SIMD=1") nil)
+                                                        (list "-std=c11" "-Ibench/media/c" (cat "-I" (sh/path-join prefix "include"))
+                                                              "bench/media/c/media_arms.c" "-o" c)))
                                   (c-libs prefix)) c)
     (build-into (tools-root t0) (append (cons cc cflags) (list "-std=c11" "-w" (cat "-DWUFFS_SOURCE=\"" (sh/path-join deps "wuffs-v0.4.c") "\"")
                                                          "bench/media/c/wuffs_arm.c" "-o" w)) w)
@@ -767,12 +734,15 @@
     (cond
       ((s/starts-with arm "alien")
        (list (arms-alien am) "--call" "main" "--args"
-             (str (cond ((equal mode "enc-png") (list mode file reps (nth 0 geom) (nth 1 geom) (nth 2 geom) out))
+             (str (cond ((or (equal mode "enc-png") (equal mode "enc-jpeg") (equal mode "enc-jpeg-fast"))
+                         (list mode file reps (nth 0 geom) (nth 1 geom) (nth 2 geom) out))
                         ((equal mode "enc-webp") (list mode file reps (nth 0 geom) (nth 1 geom) out (if (equal arm "alien-p6") "6" "0")))
                         (t (list mode file reps out "0" "0" "0"))))))
       ((equal arm "wuffs") (append (list (arms-wuffs am) file reps) o))
       ((s/starts-with arm "libyuv-") (list (arms-yuv am) "time" (nth 0 geom) file reps (if (equal arm "libyuv-fresh") "fresh" "reused")))
       ((equal mode "enc-png") (append (list (arms-c am) mode file (nth 0 geom) (nth 1 geom) (nth 2 geom) reps) o))
+      ((equal mode "enc-jpeg")
+       (append (list (arms-c am) mode file (nth 0 geom) (nth 1 geom) (nth 2 geom) (if (equal arm "libjpeg-turbo-opt") "1" "0") reps) o))
       ((equal mode "enc-webp")
        (append (list (arms-c am) mode file (nth 0 geom) (nth 1 geom) (if (equal arm "libwebp-p6") "6" "0") reps) o))
       (t (append (list (arms-c am) mode file reps) o)))))
@@ -849,8 +819,8 @@
         ((sh/files-equal-p a b) "identical")
         (t (error (cat "parity failed (bytes): " label)))))
 
-;; Untimed parity pass for one scored row with the given arms; returns its parity note.
-(def- parity ((am Arms) (fx str) (tmp str) (row (list str))) -> str (!io !fs-ro !exec !try)
+;; Untimed parity pass for one scored row with the given arms; returns its parity note (or evidence map for JPEG).
+(def- parity ((am Arms) (fx str) (tmp str) (row (list str))) -> any (!io !fs-ro !exec !try)
   (let* ((g (nth 1 row)) (f (sh/path-join fx (nth 2 row))) (geom (drop2 row)) (o (lambda ((n str)) (sh/path-join tmp n)))
          (raw-meta (if (fx>= (length geom) 3) (cat (nth 0 geom) "x" (nth 1 geom) "x" (nth 2 geom) "x8") "")))
     (cond
@@ -881,6 +851,10 @@
              (mc (rec-field (run-arm am "libwebp" "dec-webp" f "1" nil (o "v8c")) "meta")))
          (same (cat "manifest geometry " (nth 0 row)) (o "v8a") (o "v8a") ma (nth 3 row))
          (same (cat "libwebp geometry " (nth 0 row)) (o "v8c") (o "v8c") mc (nth 3 row))))
+      ((equal g "jpeg-decode")
+       (w10o/parity-jpeg-decode (arms-alien am) (arms-c am) (arms-env am) f (nth 3 row) tmp (nth 0 row)))
+      ((equal g "jpeg-encode")
+       (w10o/parity-jpeg-encode (arms-alien am) (arms-c am) (arms-env am) f (nth 0 geom) (nth 1 geom) (nth 2 geom) tmp (nth 0 row)))
       (t (progn
            (run-arm am "alien" "enc-webp" f "1" geom (o "va.webp"))
            (run-arm am "alien-p6" "enc-webp" f "1" geom (o "va6.webp"))
@@ -902,15 +876,17 @@
   (if (fx< (length xs) 4) nil (cdr (cdr (cdr xs)))))
 
 ;; Parity of every scored row with the given arms, each row in a fresh directory of its own (per flavor); returns
-;; ((row-id note sizes) ...), where sizes lists the byte size of each parity-checked encoder output ("arm=bytes,...";
-;; "" for a decode row).
-(def- parity-all ((am Arms) (fx str) (tmp str) (rows (list (list str))) (acc (list (list str)))) -> (list (list str)) (!io !fs !fs-ro !exec !try)
+;; ((row-id note sizes ev) ...), where sizes lists the byte size of each parity-checked encoder output ("arm=bytes,...";
+;; "" for a decode row) and ev is the structured JPEG parity map (or nil for non-JPEG rows).
+(def- parity-all ((am Arms) (fx str) (tmp str) (rows (list (list str))) (acc (list (list any)))) -> (list (list any)) (!io !fs !fs-ro !exec !try)
   (if (null rows)
     (reverse acc)
     (let* ((dir (sh/path-join tmp (cat "parity-" (arms-label am) "-" (str (length acc)))))
            (_ (progn (clear-or-fail dir) (sh/mkdir-p dir)))
-           (n (parity am fx dir (car rows))))
-      (parity-all am fx tmp (cdr rows) (cons (list (nth 0 (car rows)) (cat n " (" (arms-label am) ")") (encode-sizes dir (nth 1 (car rows)))) acc)))))
+           (r (parity am fx dir (car rows)))
+           (n (if (mapp r) (str (get r "status")) (str r)))
+           (ev (if (mapp r) r nil)))
+      (parity-all am fx tmp (cdr rows) (cons (list (nth 0 (car rows)) (cat n " (" (arms-label am) ")") (encode-sizes dir (nth 1 (car rows))) ev) acc)))))
 
 ;; "arm=bytes,..." for the encoder outputs parity just checked (in the timed arms' order), or "" for a decode row.
 (def- encode-sizes ((tmp str) (g str)) -> str !fs-ro
@@ -918,26 +894,30 @@
         ((equal g "vp8l-encode")
          (cat "alien=" (str (sh/file-size (sh/path-join tmp "va.webp"))) ",alien-p6=" (str (sh/file-size (sh/path-join tmp "va6.webp")))
               ",libwebp-p0=" (str (sh/file-size (sh/path-join tmp "v0.webp"))) ",libwebp-p6=" (str (sh/file-size (sh/path-join tmp "v6.webp")))))
+        ((equal g "jpeg-encode")
+         (cat "alien=" (str (sh/file-size (sh/path-join tmp "ea_opt.jpg"))) ",alien-fast=" (str (sh/file-size (sh/path-join tmp "ea_fast.jpg")))
+              ",libjpeg-turbo-opt=" (str (sh/file-size (sh/path-join tmp "ec_opt.jpg")))
+              ",libjpeg-turbo-fast=" (str (sh/file-size (sh/path-join tmp "ec_fast.jpg")))))
         (t "")))
 
 ;; The (row-id sizes) records of the encode rows, after requiring the plain and sanitized parity passes to have
 ;; produced the same encoder output sizes.
-(def- encode-records ((plain (list (list str))) (san (list (list str))) (acc (list (vec str)))) -> (list (vec str)) (!try)
+(def- encode-records ((plain (list (list any))) (san (list (list any))) (acc (list (vec str)))) -> (list (vec str)) (!try)
   (cond ((null plain) (reverse acc))
         ((not (equal (nth 2 (car plain)) (nth 2 (car san)))) (error (cat "bench/media: the sanitized parity pass produced different encoder sizes for " (nth 0 (car plain)))))
         ((fx= (len (nth 2 (car plain))) 0) (encode-records (cdr plain) (cdr san) acc))
         (t (encode-records (cdr plain) (cdr san) (cons (vec (nth 0 (car plain)) (nth 2 (car plain))) acc)))))
 
 ;; ------------------------------------------------------------------------------------------------ oracle job
-;; A C compiler that links and runs an AddressSanitizer + UndefinedBehaviorSanitizer probe, or "".
+;; A C compiler that links and runs an AddressSanitizer + UndefinedBehaviorSanitizer probe (verifying both trigger), or "".
 (def- san-cc ((t0 Tools) (tmp str)) -> str (!io !fs !fs-ro !exec !try)
   (let* ((pinned (sh/getenv "ALIEN_MEDIA_SAN_CC"))
          (cands (if (and (stringp pinned) (fx> (len pinned) 0)) (list pinned) (list (tools-cc t0) "clang" "gcc" "cc")))
          (src (sh/path-join tmp "san_probe.c")))
-    (write-file src "int main(void){volatile int x=1;return x-1;}\n")
+    (write-file src "#include <limits.h>\n#include <stdlib.h>\nint main(int c,char**v){if(c<2)return 0;int m=v[1][0]-'0';if(m==1){volatile int x=INT_MAX;return (x+1)==0;}if(m==2){char*p=(char*)malloc(8);p[0]=1;free(p);volatile char*q=p;return q[0];}return 0;}\n")
     (first-san cands src (sh/path-join tmp "san_probe"))))
 
-;; The first candidate compiler that links a sanitized probe.
+;; The first candidate compiler that links a sanitized probe and triggers both UBSan and ASan.
 (def- first-san ((cands (list str)) (src str) (bin str)) -> str (!fs-ro !exec !try)
   (if (null cands)
     ""
@@ -946,7 +926,7 @@
                     (fresh-path bin)
                     (fx= (at (sh/exec-cmd (append (cons cc (san-flags)) (list src "-o" bin)) "") 0) 0)
                     (sh/file-p bin)
-                    (fx= (at (sh/exec-cmd (list bin) "") 0) 0))))
+                    (w10o/san-probe-triggers bin))))
       (if ok cc (first-san (cdr cands) src bin)))))
 
 ;; Writes one path per line.
@@ -1136,7 +1116,7 @@
                                      (cat "-I" (sh/path-join deps "libwebp-1.6.0")) (cat "-I" (sh/path-join deps "libwebp-1.6.0/src"))
                                      (cat "-DWUFFS_SOURCE=\"" (sh/path-join deps "wuffs-v0.4.c") "\"") "bench/media/c/oracle.c" "-o" foracle
                                      "bench/media/c/alloc_hooks.c" (sh/path-join fprefix "lib/libwebpdecoder.a") (sh/path-join prefix "lib/libpng16.a")
-                                     (sh/path-join prefix "lib/libz.a") "-lm" "-lpthread")) foracle))
+                                     (sh/path-join prefix "lib/libjpeg.a") (sh/path-join prefix "lib/libz.a") "-lm" "-lpthread")) foracle))
          (full (read-file cap-webp))
          (cut (sh/path-join dir "fault_scap.webp"))
          (_ (write-file cut (cut-vp8l full 64)))
@@ -1265,12 +1245,17 @@
 (def- group-mode ((g str) (arm str)) -> str
   (cond ((equal g "png-decode") "dec-png") ((equal g "png-encode") "enc-png")
         ((equal g "vp8-decode") (if (equal arm "alien") "dec-vp8" "dec-webp"))
-        ((equal g "vp8l-decode") "dec-webp") ((equal g "camera") "camera") (t "enc-webp")))
+        ((equal g "vp8l-decode") "dec-webp")
+        ((equal g "jpeg-decode") "dec-jpeg")
+        ((equal g "jpeg-encode") (if (equal arm "alien-fast") "enc-jpeg-fast" "enc-jpeg"))
+        ((equal g "camera") "camera") (t "enc-webp")))
 
 ;; The timed arms of a row group.
 (def- group-arms ((g str)) -> (list str)
   (cond ((equal g "png-decode") (list "alien" "libpng" "wuffs")) ((equal g "png-encode") (list "alien" "libpng"))
         ((or (equal g "vp8l-decode") (equal g "vp8-decode")) (list "alien" "libwebp"))
+        ((equal g "jpeg-decode") (list "alien" "libjpeg-turbo" "libjpeg-turbo-c"))
+        ((equal g "jpeg-encode") (list "alien" "alien-fast" "libjpeg-turbo-opt" "libjpeg-turbo-fast"))
         ((equal g "report") (list "alien" "libpng"))
         ((equal g "camera") (list "libyuv-reused" "libyuv-fresh"))
         (t (list "alien" "alien-p6" "libwebp-p0" "libwebp-p6"))))
@@ -1285,7 +1270,7 @@
   (cond ((equal (nth 1 row) "camera") "15")
         ((s/starts-with (nth 2 row) "photo12mp") "3")
         ((or (s/starts-with (nth 2 row) "ui") (s/starts-with (nth 2 row) "icon")) "21")
-        ((or (equal (nth 1 row) "png-decode") (equal (nth 1 row) "vp8l-decode") (equal (nth 1 row) "report")) "7")
+        ((or (equal (nth 1 row) "png-decode") (equal (nth 1 row) "vp8l-decode") (equal (nth 1 row) "jpeg-decode") (equal (nth 1 row) "report")) "7")
         (t "3")))
 
 ;; Rotates xs left by k.
@@ -1298,8 +1283,11 @@
   (if (null order)
     acc
     (let* ((arm (car order)) (g (nth 1 row))
-           (out (step "." (pinned t0 cpu (arm-argv am arm (if (equal g "report") "dec-png" (group-mode g arm)) (sh/path-join fx (nth 2 row))
-                                                   (group-reps row) (drop2 row) "0"))))
+           (base-argv (pinned t0 cpu (arm-argv am arm (if (equal g "report") "dec-png" (group-mode g arm)) (sh/path-join fx (nth 2 row))
+                                               (group-reps row) (drop2 row) "0")))
+           (is-jsimd (or (equal arm "libjpeg-turbo") (equal arm "libjpeg-turbo-opt") (equal arm "libjpeg-turbo-fast")))
+           (argv (if is-jsimd (append (list "/usr/bin/env" "-u" "JSIMD_FORCENONE") base-argv) base-argv))
+           (out (step-env "." (if (equal arm "libjpeg-turbo-c") (list (cons "JSIMD_FORCENONE" "1")) nil) argv))
            (ns (rec-field out "ns")) (bytes (rec-field out "bytes")))
       (if (or (fx= (len ns) 0) (fx= (len bytes) 0))
         (error (cat "bench/media: malformed arm output: " out))
@@ -1577,8 +1565,8 @@
 
 ;; The CMake install manifests of the three prefixes.
 (def- install-manifests ((deps str)) -> (list str)
-  (prefixed-all (cat deps "/") (list "plain-b-zlib/install_manifest.txt" "plain-b-png/install_manifest.txt" "plain-b-webp/install_manifest.txt"
-                                     "san-b-zlib/install_manifest.txt" "san-b-png/install_manifest.txt" "san-b-webp/install_manifest.txt"
+  (prefixed-all (cat deps "/") (list "plain-b-zlib/install_manifest.txt" "plain-b-png/install_manifest.txt" "plain-b-jpeg/install_manifest.txt" "plain-b-webp/install_manifest.txt"
+                                     "san-b-zlib/install_manifest.txt" "san-b-png/install_manifest.txt" "san-b-jpeg/install_manifest.txt" "san-b-webp/install_manifest.txt"
                                      "fault-b-webp/install_manifest.txt")
                 nil))
 
@@ -1598,7 +1586,7 @@
 
 ;; The first file of a pinned source archive's listing absent from its extracted tree (relative to deps), or "".
 (def- archive-gap ((t0 Tools) (deps str)) -> str (!fs-ro !exec !try)
-  (archive-gap-of t0 deps (list "zlib-1.3.1.tar.gz" "libpng-1.6.59.tar.gz" "libwebp-1.6.0.tar.gz")))
+  (archive-gap-of t0 deps (list "zlib-1.3.1.tar.gz" "libpng-1.6.59.tar.gz" "libwebp-1.6.0.tar.gz" "libjpeg-turbo-3.1.0.tar.gz")))
 
 ;; archive-gap over the given archives.
 (def- archive-gap-of ((t0 Tools) (deps str) (as (list str))) -> str (!fs-ro !exec !try)
@@ -1622,12 +1610,12 @@
 ;; The deps-relative paths every prebuilt oracle run reads: the pinned archives, the extracted and patched trees, each
 ;; prefix's stamp, archives, and headers, and the libyuv checkout and build.
 (def- prebuilt-paths () -> (list str)
-  (append (list "zlib-1.3.1.tar.gz" "libpng-1.6.59.tar.gz" "libwebp-1.6.0.tar.gz" "wuffs-v0.4.c" "sources.digest" "zlib-1.3.1/zlib.h" "libpng-1.6.59/png.h"
-                "libwebp-1.6.0/.media-patched" "libwebp-1.6.0/src/utils/utils.c" "libyuv/.git" "libyuv/include/libyuv.h" "yuv-b/libyuv.a" "yuv-b.stamp"
-                "plain-b-zlib/install_manifest.txt" "plain-b-png/install_manifest.txt" "plain-b-webp/install_manifest.txt"
-                "san-b-zlib/install_manifest.txt" "san-b-png/install_manifest.txt" "san-b-webp/install_manifest.txt" "fault-b-webp/install_manifest.txt")
-          (prefix-paths "prefix" (list "libz.a" "libpng16.a" "libwebp.a" "libwebpdecoder.a" "libsharpyuv.a") (list "png.h" "zlib.h" "webp/decode.h"))
-          (prefix-paths "prefix-san" (list "libz.a" "libpng16.a" "libwebp.a" "libwebpdecoder.a" "libsharpyuv.a") (list "png.h" "zlib.h" "webp/decode.h"))
+  (append (list "zlib-1.3.1.tar.gz" "libpng-1.6.59.tar.gz" "libwebp-1.6.0.tar.gz" "libjpeg-turbo-3.1.0.tar.gz" "wuffs-v0.4.c" "sources.digest" "zlib-1.3.1/zlib.h" "libpng-1.6.59/png.h"
+                "libjpeg-turbo-3.1.0/src/jpeglib.h" "libwebp-1.6.0/.media-patched" "libwebp-1.6.0/src/utils/utils.c" "libyuv/.git" "libyuv/include/libyuv.h" "yuv-b/libyuv.a" "yuv-b.stamp"
+                "plain-b-zlib/install_manifest.txt" "plain-b-png/install_manifest.txt" "plain-b-jpeg/install_manifest.txt" "plain-b-webp/install_manifest.txt"
+                "san-b-zlib/install_manifest.txt" "san-b-png/install_manifest.txt" "san-b-jpeg/install_manifest.txt" "san-b-webp/install_manifest.txt" "fault-b-webp/install_manifest.txt")
+          (prefix-paths "prefix" (list "libz.a" "libpng16.a" "libjpeg.a" "libwebp.a" "libwebpdecoder.a" "libsharpyuv.a") (list "png.h" "zlib.h" "jpeglib.h" "webp/decode.h"))
+          (prefix-paths "prefix-san" (list "libz.a" "libpng16.a" "libjpeg.a" "libwebp.a" "libwebpdecoder.a" "libsharpyuv.a") (list "png.h" "zlib.h" "jpeglib.h" "webp/decode.h"))
           (prefix-paths "prefix-fault" (list "libwebp.a" "libwebpdecoder.a" "libsharpyuv.a") (list "webp/decode.h"))))
 
 ;; A prefix's stamp, lib/<archive> for each archive, and include/<header> for each header.
@@ -1669,6 +1657,7 @@
          (audit (check-allocators t0 prefix))
          (sprefix (build-flavor t0 deps scc "san" prebuilt-only))
          (_ (check-allocators t0 sprefix))
+         (_ (w10o/verify-san-jpeg deps))
          (fprefix (build-flavor t0 deps (tools-cc t0) "fault" prebuilt-only))
          (_ (check-allocators t0 fprefix))
          (plain (build-arms t0 deps prefix bin (tools-cc t0) nil prebuilt-only))
@@ -1703,7 +1692,13 @@
          (snotes (parity-all san fx (sh/path-join scratch "tmp") (scored-rows) nil))
          (sizes (encode-records pnotes snotes nil))
          (notes (append pnotes snotes))
-         (_ (print (cat "[PASS] scored parity: 18 rows identical (bytes and geometry) with the plain and the sanitized C arms")))
+         (_ (print (cat "[PASS] scored parity: 23 rows verified (0-diff decode; lossless/PSNR/size-gated encode) with plain and sanitized C arms")))
+         (jpar (put (put (map) "plain" (w10o/jpeg-parity-map pnotes (map))) "san" (w10o/jpeg-parity-map snotes (map))))
+         (w10m0 (w10o/run-jpeg-mutants-oracle root (tools-alien t0) (arms-alien plain) (obins-oracle ob) (obins-oracle-san ob) (asan-env) dir))
+         (w10h-bin (build-alien t0 "bench/media/w10_holdout_oracle.aln" (sh/path-join bin "w10_holdout_oracle")))
+         (w10h (w10o/run-jpeg-holdout-oracle root w10h-bin (obins-oracle ob) (obins-oracle-san ob) dir))
+         (w10m (put (put w10m0 "fixtures_passed" (nth 0 w10h)) "holdout_cases_passed" (nth 1 w10h)))
+         (jsimd (w10o/check-jpeg-simd-active (arms-c plain)))
          (w9o (build-alien t0 "bench/media/w9_holdout_oracle.aln" (sh/path-join bin "w9_holdout_oracle")))
          (_ (step root (capped (list w9o "--call" "main" "--args" (str (list "run" (sh/path-join dir "w9_holdout") (arms-c plain) (arms-c san)))) t)))
          (w9cov (json-or-nil (read-file (sh/path-join dir "w9_holdout/w9_holdout_coverage.json"))))
@@ -1717,11 +1712,14 @@
          (_ (produce (list (arms-c plain) "mkflat" flat) (list flat)))
          (tel (telemetry (arms-alien plain) (telemetry-inputs root fx dir ml flat scratch) nil))
          (_ (print (cat "[PASS] memory telemetry: " (str (length tel)) " inputs (telemetry only, no memory-based rejection)")))
-         (doc (put (put (put (put (put (put (oracle-doc t0 deps scc audit summaries notes labels faults tel) "vp8l_fixture_flags" (apply vec vflags))
-                                       "encode_output_bytes" (apply vec sizes))
-                                  "w9_holdout_coverage" w9cov)
-                             "libyuv_golden" yuvg)
-                        "w8_portable_oracle" (apply vec w8res))
+         (doc (put (put (put (put (put (put (put (put (put (oracle-doc t0 deps scc audit summaries notes labels faults tel) "vp8l_fixture_flags" (apply vec vflags))
+                                                      "encode_output_bytes" (apply vec sizes))
+                                                 "w9_holdout_coverage" w9cov)
+                                            "libyuv_golden" yuvg)
+                                       "w8_portable_oracle" (apply vec w8res))
+                                  "w10_jpeg_oracle" w10m)
+                             "jpeg_scored_parity" jpar)
+                        "turbo_simd_active" (if jsimd (j/json-true) (j/json-false)))
                    "artifacts"
                    (artifacts-json dir (list "fault_tests" "fault_asan" "oracle_fault")
                                    (artifacts-json bin (list "alien_arm" "media_arms" "media_arms_san" "wuffs_arm" "wuffs_arm_san" "yuv_arm" "oracle"
@@ -1901,10 +1899,13 @@
                             (sh/path-join scratch "w5_cam") (str rounds) cpu w5j)))
          (w5cam (json-or-nil (read-file w5j)))
          (src (source-identity t0))
-         (pub (and (publishable rows pin) (not (j/json-true-p (get src "dirty")))))
-         (doc0 (put (put (put (put (map) "schema" "alien-media-bench/2") "source" src) "fixture_commit" (fixture-commit))
+         (jsimd (j/json-true-p (get (ctx-doc ctx) "turbo_simd_active")))
+         (pub (and (publishable rows pin) (not (j/json-true-p (get src "dirty"))) jsimd))
+         (doc0 (put (put (put (put (map) "schema" "alien-media-bench/3") "source" src) "fixture_commit" (fixture-commit))
                     "host" (host-json cpu pin)))
-         (doc1 (put (put (put doc0 "toolchain" (put (put (put (map) "cc" (short-version (tools-cc t0))) "c_flags" "-O3 -std=c11") "alien_flags" "-O2"))
+         (doc1 (put (put (put doc0 "toolchain" (put (put (put (put (map) "cc" (short-version (tools-cc t0))) "c_flags" "-O3 -std=c11")
+                                                         "alien_flags" "-O2")
+                                                    "jpeg_simd" (if jsimd (j/json-true) (j/json-false))))
                          "arm_settings" (arm-settings))
                     "sources" (apply vec (sources-json (sources) nil))))
          (doc2 (put (put (put doc1 "fixtures" (apply vec (fixtures-json (ctx-fixtures ctx) nil))) "rounds" rounds) "rows" (apply vec rows)))
@@ -1965,13 +1966,25 @@
 
 ;; Runs the oracle job, the timed rounds, or the golden regeneration.
 (def xa-cli-main () -> i64 (!io !fs !fs-ro !exec !try)
-  (let ((args (cdr (sys-argv))))
+  (let* ((ov (w10o/parse-cli-overrides (cdr (sys-argv)) "" "" nil))
+         (dep-ov (nth 0 ov))
+         (scc-ov (nth 1 ov))
+         (args (nth 2 ov)))
     (cond
+      ((or (fx> (len dep-ov) 0) (fx> (len scc-ov) 0))
+       (let* ((env (append (if (fx> (len dep-ov) 0) (list (cons "ALIEN_MEDIA_DEPS_DIR" dep-ov)) nil)
+                           (if (fx> (len scc-ov) 0) (list (cons "ALIEN_MEDIA_SAN_CC" scc-ov)) nil)))
+              (t0 (tools-of (or (sh/cwd) ".")))
+              (r (sh/exec-in-dir "." env (append (list (alien-run-of t0) "--lib-dir" "lib" "bench/media/run.aln") args) "")))
+         (if (fx> (len (at r 1)) 0) (print (s/trim (at r 1))) nil)
+         (if (fx> (len (at r 2)) 0) (print-err (s/trim (at r 2))) nil)
+         (at r 0)))
       ((and (= (len args) 3) (equal (car args) "--golden")) (golden (nth 1 args) (nth 2 args)))
       ((and (= (len args) 1) (equal (car args) "--self-test"))
-       (let ((bad (nm-self-test)) (stale (stale-output-self-test)) (envc (controlled-self-test)))
-         (if (and (= bad 0) (fx= (len stale) 0) (fx= (len envc) 0)) (progn (print "MEDIA_BENCH_SELFTEST_OK nm=5 stale-output=1 controlled-env=1") 0)
-           (progn (print (cat "MEDIA_BENCH_SELFTEST_FAIL nm=" (str bad) " " stale " " envc)) 1))))
+       (let ((bad (nm-self-test)) (stale (stale-output-self-test)) (envc (controlled-self-test)) (cli (w10o/cli-self-test)))
+         (if (and (= bad 0) (fx= (len stale) 0) (fx= (len envc) 0) (fx= (len cli) 0))
+           (progn (print "MEDIA_BENCH_SELFTEST_OK nm=5 stale-output=1 controlled-env=1 cli-overrides=1") 0)
+           (progn (print (cat "MEDIA_BENCH_SELFTEST_FAIL nm=" (str bad) " " stale " " envc " " cli)) 1))))
       ((and (= (len args) 2) (equal (car args) "--oracles")) (oracle-ok (oracle-job (nth 1 args) nil)))
       ((and (= (len args) 1) (equal (car args) "--prebuilt-inventory")) (progn (print (s/join-nonempty (prebuilt-paths) "\n")) 0))
       ((and (= (len args) 3) (equal (car args) "--oracles") (equal (nth 1 args) "--prebuilt-only"))
@@ -1981,5 +1994,5 @@
            (oracle-ok (oracle-job (nth 2 args) t)))))
       ((and (>= (len args) 1) (<= (len args) 3) (not (s/starts-with (car args) "-")))
        (bench-all (car args) (if (>= (len args) 2) (s/parse-uint (nth 1 args)) 3) (if (= (len args) 3) (nth 2 args) "4")))
-      (t (progn (print-err "usage: bench/media/run.aln <scratch-dir> [rounds] [cpu] | --oracles [--prebuilt-only] <scratch-dir> | --golden <scratch-dir> <out-dir> | --self-test")
+      (t (progn (print-err "usage: bench/media/run.aln [--deps-dir <d>] [--san-cc <cc>] <scratch-dir> [rounds] [cpu] | --oracles [--prebuilt-only] <scratch-dir> | --golden <scratch-dir> <out-dir> | --self-test")
                 2)))))
