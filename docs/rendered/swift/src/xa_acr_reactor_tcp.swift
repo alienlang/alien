@@ -10,7 +10,6 @@ private func xaAcrReactorTcpPinnedRoutines() -> Any? {
             [["th", "i64"], ["max_b", "i64"], ["tmo_ms", "i64"], ["pins", "i64"]],
             "->",
             ["val"],
-            ["if", ["or", ["<", "th", 4096], ["u>=", "th", 1152921504606846976]], ["ret", [nil]]],
             [
                 "if",
                 ["==", ["load-acq", "i64", ["i64->ptr", ["sym-addr", "acr_reactor_inited"]], 0], 0],
@@ -38,7 +37,11 @@ private func xaAcrReactorTcpPinnedRoutines() -> Any? {
                         ["==", 1, 1],
                         [
                             "if",
-                            ["==", ["load-acq", "i64", ["i64->ptr", ["sym-addr", "acr_tcp_fd_pins"]], 0], 0],
+                            [
+                                "and",
+                                ["!=", "checked_dtok", 0],
+                                ["==", ["load-acq", "i64", ["i64->ptr", ["sym-addr", "acr_tcp_fd_pins"]], 0], 0]
+                            ],
                             [
                                 "tailcall",
                                 "rt_acr_tcp_read_core",
@@ -52,7 +55,8 @@ private func xaAcrReactorTcpPinnedRoutines() -> Any? {
                             "let*",
                             [
                                 ["cw", "i64", ["load", "i64", ["i64->ptr", ["+", ["tc-load", "base"], 122896]], 0]],
-                                ["ps", "i64", ["+", "pins", ["shl", ["load", "i64", ["i64->ptr", "cw"], 72], 6]]]
+                                ["wid_p", "i64", ["load", "i64", ["i64->ptr", "cw"], 72]],
+                                ["ps", "i64", ["+", "pins", ["shl", "wid_p", 6]]]
                             ],
                             ["store-rel", "i64", ["i64->ptr", "ps"], 0, "th"],
                             [
@@ -63,10 +67,44 @@ private func xaAcrReactorTcpPinnedRoutines() -> Any? {
                                     [
                                         "or",
                                         ["==", ["and", "st", 131071], 0],
-                                        ["!=", ["and", "st", 393216], 262144],
+                                        ["!=", ["and", "st", 131072], 0],
                                         ["!=", ["load-acq", "i64", ["i64->ptr", "tslot"], 0], "want_gen"]
                                     ],
                                     ["progn", ["store-rel", "i64", ["i64->ptr", "ps"], 0, 0], ["ret", [nil]]]
+                                ],
+                                [
+                                    "if",
+                                    [
+                                        "or",
+                                        ["==", ["and", "st", 262144], 0],
+                                        ["!=", ["and", ["shr", "st", 55], 127], ["+", "wid_p", 1]]
+                                    ],
+                                    [
+                                        "progn",
+                                        ["store-rel", "i64", ["i64->ptr", "ps"], 0, 0],
+                                        [
+                                            "let",
+                                            [["rem_ms", "i64", "tmo_ms"]],
+                                            [
+                                                "if",
+                                                [">", "deadline", 0],
+                                                [
+                                                    "let",
+                                                    [["left", "i64", ["-", "deadline", ["call", "rt_acr_now_ns"]]]],
+                                                    ["if", ["<=", "left", 0], ["ret", [nil]]],
+                                                    ["set!", "rem_ms", ["sdiv", ["+", "left", 999999], 1000000]]
+                                                ]
+                                            ],
+                                            [
+                                                "tailcall",
+                                                "rt_acr_tcp_read_core",
+                                                ["fix-word", ["shl", "th", 3]],
+                                                ["fix-word", ["shl", "max_b", 3]],
+                                                ["fix-word", ["shl", "rem_ms", 3]],
+                                                0
+                                            ]
+                                        ]
+                                    ]
                                 ],
                                 [
                                     "let*",
@@ -94,18 +132,7 @@ private func xaAcrReactorTcpPinnedRoutines() -> Any? {
                                         ["==", "checked_dtok", 0],
                                         [
                                             "let",
-                                            [
-                                                [
-                                                    "dtok",
-                                                    "i64",
-                                                    [
-                                                        "if",
-                                                        ["==", ["load", "i64", ["i64->ptr", "tslot"], 24], 1],
-                                                        ["load", "i64", ["i64->ptr", "tslot"], 16],
-                                                        0
-                                                    ]
-                                                ]
-                                            ],
+                                            [["dtok", "i64", ["load", "i64", ["i64->ptr", "tslot"], 16]]],
                                             ["set!", "checked_dtok", 1],
                                             [
                                                 "if",
@@ -129,14 +156,13 @@ private func xaAcrReactorTcpPinnedRoutines() -> Any? {
                                             "let*",
                                             [
                                                 ["rb_pages", "i64", ["load-acq", "i64", ["i64->ptr", ["sym-addr", "acr_tcp_rbufs"]], 0]],
-                                                ["wid", "i64", ["load", "i64", ["i64->ptr", "cw"], 72]],
                                                 [
                                                     "buf",
                                                     "i64",
                                                     [
                                                         "if",
                                                         ["!=", "rb_pages", 0],
-                                                        ["+", "rb_pages", ["shl", ["+", "wid", ["shl", "wid", 1]], 16]],
+                                                        ["+", "rb_pages", ["shl", ["+", "wid_p", ["shl", "wid_p", 1]], 16]],
                                                         ["call", "rt_acr_tcp_rbuf"]
                                                     ]
                                                 ],
@@ -155,14 +181,7 @@ private func xaAcrReactorTcpPinnedRoutines() -> Any? {
                                                     "progn",
                                                     [
                                                         "if",
-                                                        [
-                                                            "and",
-                                                            [">", "rc", 0],
-                                                            ["<", "rc", "max_b"],
-                                                            ["!=", "epp", 0],
-                                                            ["<", "e0", 2147483648],
-                                                            ["==", ["load", "i64", ["i64->ptr", "tslot"], 24], 1]
-                                                        ],
+                                                        ["and", [">", "rc", 0], ["<", "rc", "max_b"], ["!=", "epp", 0], ["<", "e0", 2147483648]],
                                                         ["store", "i64", ["i64->ptr", "tslot"], 16, ["+", "e0", 1]]
                                                     ],
                                                     [
@@ -233,14 +252,19 @@ private func xaAcrReactorTcpPinnedRoutines() -> Any? {
                                                     "wr",
                                                     "i64",
                                                     [
-                                                        "call",
-                                                        "rt_acr_reactor_wait_park",
-                                                        "fd",
-                                                        1,
-                                                        "pdl",
-                                                        ["+", "th", 1],
-                                                        0,
-                                                        ["or", 1, ["shl", "wtok", 1]]
+                                                        "if",
+                                                        ["and", ["!=", "relp", 0], [">=", "tmo_ms", 50], ["u<", "fd", 65536]],
+                                                        ["call", "rt_acr_reactor_wait_park_fast", "fd", "th", "tslot", "relp", "cw", "wtok"],
+                                                        [
+                                                            "call",
+                                                            "rt_acr_reactor_wait_park",
+                                                            "fd",
+                                                            1,
+                                                            "pdl",
+                                                            ["+", "th", 1],
+                                                            0,
+                                                            ["or", 1, ["shl", "wtok", 1]]
+                                                        ]
                                                     ]
                                                 ]
                                             ],
@@ -368,25 +392,31 @@ private func xaAcrReactorTcpReadCoreRoutines() -> Any? {
                             "let",
                             [
                                 ["pins", "i64", ["load-acq", "i64", ["i64->ptr", ["sym-addr", "acr_tcp_fd_pins"]], 0]],
-                                ["tbl_p", "i64", ["load-acq", "i64", ["i64->ptr", ["sym-addr", "acr_tcp_fd_tbl"]], 0]]
+                                ["tbl_p", "i64", ["load-acq", "i64", ["i64->ptr", ["sym-addr", "acr_tcp_fd_tbl"]], 0]],
+                                ["cw_p", "i64", ["load", "i64", ["i64->ptr", ["+", ["tc-load", "base"], 122896]], 0]]
                             ],
                             [
                                 "if",
+                                ["and", ["!=", "pins", 0], ["!=", "tbl_p", 0], ["!=", "cw_p", 0]],
                                 [
-                                    "and",
-                                    ["!=", "pins", 0],
-                                    ["!=", "tbl_p", 0],
+                                    "let",
                                     [
-                                        "!=",
+                                        [
+                                            "st0",
+                                            "i64",
+                                            ["load-acq", "i64", ["i64->ptr", ["+", "tbl_p", ["shl", ["and", "th", 4095], 6]]], 8]
+                                        ]
+                                    ],
+                                    [
+                                        "if",
                                         [
                                             "and",
-                                            ["load-acq", "i64", ["i64->ptr", ["+", "tbl_p", ["shl", ["and", "th", 4095], 6]]], 8],
-                                            262144
+                                            ["!=", ["and", "st0", 262144], 0],
+                                            ["==", ["and", ["shr", "st0", 55], 127], ["+", ["load", "i64", ["i64->ptr", "cw_p"], 72], 1]]
                                         ],
-                                        0
+                                        ["tailcall", "rt_acr_tcp_read_pinned", "th", "max_b", "tmo_ms", "pins"]
                                     ]
-                                ],
-                                ["tailcall", "rt_acr_tcp_read_pinned", "th", "max_b", "tmo_ms", "pins"]
+                                ]
                             ]
                         ]
                     ],
