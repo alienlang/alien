@@ -3168,7 +3168,11 @@ pub fn xa_be_wasm_emit_tailcall_clo(tm: Val, fx: Val, mc: Val, acc: Val) -> Val 
 
 /// Map a trap kind to its runtime error routine.
 pub fn xa_be_wasm_trap_fn(kind: Val) -> Val {
-    xa_be_a64_trap_label(kind)
+    if (kind == "user_str") {
+        "rt_wasm_error_str"
+    } else {
+        xa_be_a64_trap_label(kind)
+    }
 }
 
 /// Lower a block's terminator at the outer level of its structured body.
