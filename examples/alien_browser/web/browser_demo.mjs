@@ -479,10 +479,27 @@ export class AlienWasm {
 
   ensure(slot, need) {
     if (slot.cap >= need && slot.ptr) return slot;
-    if (slot.ptr) this.e.alien_wasm_free(slot.ptr, slot.cap);
+    if (slot.ptr) {
+      try {
+        this.e.alien_wasm_free(slot.ptr, slot.cap);
+      } catch {}
+    }
+    slot.ptr = 0;
+    slot.cap = 0;
     const cap = Math.max(need, 64 * 1024);
-    slot.ptr = this.e.alien_wasm_alloc(cap);
-    slot.cap = slot.ptr ? cap : 0;
+    let ptr = 0;
+    try {
+      ptr = this.e.alien_wasm_alloc(cap);
+    } catch (err) {
+      this.recover(String(err));
+      return slot;
+    }
+    if (!ptr) {
+      this.recover("out of memory");
+      return slot;
+    }
+    slot.ptr = ptr;
+    slot.cap = cap;
     return slot;
   }
 
@@ -490,14 +507,27 @@ export class AlienWasm {
   put(bytes) {
     const n = bytes.length;
     const alloc = Math.max(1, n);
-    const ptr = this.e.alien_wasm_alloc(alloc);
-    if (!ptr) throw new Error("alien_wasm_alloc failed");
+    let ptr = 0;
+    try {
+      ptr = this.e.alien_wasm_alloc(alloc);
+    } catch (err) {
+      this.recover(String(err));
+      throw new Error("alien_wasm_alloc failed");
+    }
+    if (!ptr) {
+      this.recover("out of memory");
+      throw new Error("alien_wasm_alloc failed");
+    }
     if (n) new Uint8Array(this.e.memory.buffer, ptr, n).set(bytes);
     return [ptr, n, alloc];
   }
 
   free(a) {
-    if (a && a[0]) this.e.alien_wasm_free(a[0], a[2]);
+    if (a && a[0]) {
+      try {
+        this.e.alien_wasm_free(a[0], a[2]);
+      } catch {}
+    }
   }
 
   lastError() {
@@ -515,6 +545,7 @@ export class AlienWasm {
     if (!fn) throw new Error(`missing export ${fnName}`);
     const big = args.map(toWasmArg);
     this.ensure(slot, minCap);
+    if (!slot.ptr || slot.cap < minCap) return { n: -1, error: "out of memory" };
     let n;
     try {
       n = Number(fn(...big, slot.ptr, BigInt(slot.cap)));
@@ -526,6 +557,7 @@ export class AlienWasm {
       const need = -n - 1;
       if (need > 64 * 1024 * 1024) return { n: -1, error: "output too large" };
       this.ensure(slot, need);
+      if (!slot.ptr || slot.cap < need) return { n: -1, error: "out of memory" };
       if (!retryOnResize) return { n, need };
       try {
         n = Number(fn(...big, slot.ptr, BigInt(slot.cap)));
@@ -1336,6 +1368,24 @@ export const REQUIRED_WEB_EXPORTS = [
   "browser_web_put_image_rgba",
 ];
 
+export const REQUIRED_MEDIA_EXPORTS = [
+  "alien_wasm_alloc",
+  "alien_wasm_free",
+  "browser_media_load_pdf_json",
+  "browser_media_decode_audio_json",
+  "browser_media_decode_audio_pcm",
+  "browser_media_decode_image_rgba",
+  "browser_media_decode_data_uri_rgba",
+];
+
+export const REQUIRED_JS_EXPORTS = [
+  "alien_wasm_alloc",
+  "alien_wasm_free",
+  "browser_js_version",
+  "browser_js_exec_page_json",
+  "browser_js_eval_repl_json",
+];
+
 // Compile, verify zero-import ABI + memory/function export kinds, and test-instantiate a web Wasm candidate.
 export async function tryCompileAndValidateWebWasm(buf, requiredExports = REQUIRED_WEB_EXPORTS) {
   if (!buf) return null;
@@ -1350,6 +1400,16 @@ export async function tryCompileAndValidateWebWasm(buf, requiredExports = REQUIR
   } catch {
     return null;
   }
+}
+
+// Compile and validate the lazy zero-import alien_browser_media.wasm candidate against REQUIRED_MEDIA_EXPORTS.
+export async function tryCompileAndValidateMediaWasm(buf) {
+  return tryCompileAndValidateWebWasm(buf, REQUIRED_MEDIA_EXPORTS);
+}
+
+// Compile and validate the lazy zero-import alien_browser_js.wasm candidate against REQUIRED_JS_EXPORTS.
+export async function tryCompileAndValidateJsWasm(buf) {
+  return tryCompileAndValidateWebWasm(buf, REQUIRED_JS_EXPORTS);
 }
 
 // Inject pre-decoded RGBA pixels into a loaded AlienWasm web instance.
@@ -1382,7 +1442,7 @@ export function decodeImageViaMediaWasm(mw, bytes, isDataUri) {
   const w = dv.getUint32(0, true);
   const h = dv.getUint32(4, true);
   const rgba = raw.subarray(8);
-  if (!w || !h || rgba.length !== w * h * 4) return null;
+  if (!w || !h || w > 4096 || h > 4096 || w * h > 4194304 || rgba.length !== w * h * 4) return null;
   return { w, h, rgba };
 }
 
@@ -1487,20 +1547,29 @@ async function boot() {
   let jsWasm = null;
   let jsPromise = null;
 
-  // Lazily fetch and instantiate alien_browser_media.wasm (0 imports) only on first image/SVG/PDF/audio decode.
-  // When running on the unified full alien_browser.wasm, returns null so inline exports are called directly.
+  // Lazily fetch, ABI-validate (0 imports + required exports), and instantiate alien_browser_media.wasm
+  // only on first image/SVG/PDF/audio decode, recycling the instance if it OOMs or exceeds RECYCLE_BYTES.
   async function loadMediaWasm() {
     if (wasmProfile === "full") return null;
-    if (mediaWasm) return mediaWasm;
+    if (mediaWasm && mediaWasm.memoryBytes() < RECYCLE_BYTES) return mediaWasm;
+    if (mediaWasm) {
+      mediaWasm = null;
+      mediaPromise = null;
+    }
     if (!mediaPromise) {
       mediaPromise = (async () => {
         showSubPill("Loading alien_browser_media.wasm...", 2000);
         const buf = await getBuf(`./alien_browser_media.wasm?v=${ASSET_VER}`);
-        if (!buf) throw new Error("Could not load ./alien_browser_media.wasm");
-        const mod = await WebAssembly.compile(buf);
-        if (WebAssembly.Module.imports(mod).length !== 0) throw new Error("media wasm must have 0 imports");
-        const inst = await WebAssembly.instantiate(mod, {});
-        mediaWasm = new AlienWasm(inst.exports);
+        const cand = await tryCompileAndValidateMediaWasm(buf);
+        if (!cand) throw new Error("Could not load or validate ./alien_browser_media.wasm");
+        const mw = new AlienWasm(cand.inst.exports);
+        mw.onFatal = () => {
+          if (mediaWasm === mw) {
+            mediaWasm = null;
+            mediaPromise = null;
+          }
+        };
+        mediaWasm = mw;
         if (fontBytes[0] && mediaWasm.e.browser_media_load_font) {
           mediaWasm.withStrings([fontBytes[0]], ([p, len]) => Number(mediaWasm.e.browser_media_load_font(0n, p.v, len)));
         }
@@ -1514,19 +1583,28 @@ async function boot() {
   }
   const ensureMediaWasm = loadMediaWasm;
 
-  // Lazily fetch and instantiate alien_browser_js.wasm (0 imports) ONLY when browser_web_has_scripts(html) === 1
-  // or when the user evaluates a DevTools JS console expression.
+  // Lazily fetch, ABI-validate (0 imports + required exports), and instantiate alien_browser_js.wasm
+  // ONLY when browser_web_has_scripts(html) === 1 or DevTools REPL runs, recycling on OOM or RECYCLE_BYTES.
   async function loadJsWasm() {
-    if (jsWasm) return jsWasm;
+    if (jsWasm && jsWasm.memoryBytes() < RECYCLE_BYTES) return jsWasm;
+    if (jsWasm) {
+      jsWasm = null;
+      jsPromise = null;
+    }
     if (!jsPromise) {
       jsPromise = (async () => {
         showSubPill("Loading alien_browser_js.wasm...", 2000);
         const buf = await getBuf(`./alien_browser_js.wasm?v=${ASSET_VER}`);
-        if (!buf) throw new Error("Could not load ./alien_browser_js.wasm");
-        const mod = await WebAssembly.compile(buf);
-        if (WebAssembly.Module.imports(mod).length !== 0) throw new Error("js wasm must have 0 imports");
-        const inst = await WebAssembly.instantiate(mod, {});
-        jsWasm = new AlienWasm(inst.exports);
+        const cand = await tryCompileAndValidateJsWasm(buf);
+        if (!cand) throw new Error("Could not load or validate ./alien_browser_js.wasm");
+        const jw = new AlienWasm(cand.inst.exports);
+        jw.onFatal = () => {
+          if (jsWasm === jw) {
+            jsWasm = null;
+            jsPromise = null;
+          }
+        };
+        jsWasm = jw;
         return jsWasm;
       })().catch((err) => {
         jsPromise = null;
@@ -1836,8 +1914,16 @@ async function boot() {
       const pdfBytes = d.pdfBytes instanceof Uint8Array ? d.pdfBytes.subarray(0, MAX_PDF_BYTES) : new Uint8Array(0);
       if (wasmProfile === "lean-web") {
         if (!mediaWasm) {
+          S.hasFrame = false;
+          bootMsg.hidden = false;
+          bootMsg.textContent = "Loading alien_browser_media.wasm...";
           ensureMediaWasm().then(() => { if (S.doc === d) renderDoc(); }).catch((err) => {
-            showSubPill(String(err && err.message ? err.message : "Media module load failed"), 2200);
+            const msg = String(err && err.message ? err.message : "Media module load failed");
+            if (S.doc === d) {
+              bootMsg.hidden = false;
+              bootMsg.textContent = `PDF error: ${msg}`;
+            }
+            showSubPill(msg, 2200);
           });
           return;
         }
