@@ -1239,7 +1239,7 @@
 ;; True when `o0` unconditionally overwrites `r` after reading it (so `mov r, s` can substitute `s` even if `r` is live).
 (def- xa-be-x64-lv-mov-ovw-p (o0 o0-op r)
   (case o0-op
-    ((2 14 38 135 143 40 42 44 120 148 187 56 69 77 78 139 189) (fx= (nth 1 o0) r))
+    ((2 14 38 135 143 40 42 44 120 148 187 56 69 77 189) (fx= (nth 1 o0) r))
     (145 (fx= (nth 2 o0) r))
     (else nil)))
 
@@ -1331,10 +1331,11 @@
      (if (and r-dead-p (fx= (nth 2 o0) r) (not (fx= (nth 1 o0) r)))
        (list o0-op (nth 1 o0) s)
        nil))
-    ((56 69 78 189 139)
+    ((56 69 189)
      (if (and (fx= (nth 2 o0) r) (or r-dead-p (fx= (nth 1 o0) r)))
        (list o0-op (nth 1 o0) s)
        nil))
+    ((78 139) (if (and r-dead-p (fx= (nth 2 o0) r) (not (fx= (nth 1 o0) r))) (list o0-op (nth 1 o0) s) nil))
     (77 (if (and (fx= (nth 2 o0) r) (or r-dead-p (fx= (nth 1 o0) r)))
           (list 77 (nth 1 o0) s (nth 3 o0))
           nil))
