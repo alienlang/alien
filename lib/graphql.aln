@@ -8,22 +8,17 @@
 ;;;   (gql/gql-analyze doc)                      ; (res/Ok GqlAnalysis): expanded depth, fields, aliases, cost
 ;;;   Compile with: build/alien --lib-dir lib --caps none --strict-types -O2 --file app.aln ...
 ;;;
-;;; 100% pure. The lexer and parser follow the October 2021 grammar for executable and
-;;; type system documents, the printer reproduces the graphql-js 16 reference printer byte for byte (keeping `query`
-;;; where a bare `{` would not reparse), and every resource limit (bytes, tokens, bracket nesting, AST nodes, aliases,
-;;; directives per location, cost) is enforced while parsing or analyzing, so hostile input fails fast with
-;;; (res/Err "graphql: ...") instead of raising.
+;;; 100% pure (`--caps none --strict-types`) and Wasm32-native (zero catch-return/return-val, zero f64).
+;;; The lexer and parser follow the October 2021 grammar for executable and type system documents, the printer
+;;; reproduces the graphql-js 16 reference printer byte for byte (keeping `query` where a bare `{` would not
+;;; reparse), and every resource limit (bytes, tokens, bracket nesting, AST nodes, aliases, directives per
+;;; location, cost) is enforced while parsing or analyzing, so hostile input fails fast with (res/Err "graphql: ...").
 
 (module graphql
   (import result :as res)
-  (import graphql_lex :only (clip Px fail fail-limit peek-at name-start? digit? name-end skip-ignored
-    st-pos peek adv nodes+ alias+ tok-desc expected expect open kw? expect-kw scan-string scan-block
-    scan-number p-name op-kind p-delimited opt-byte p-locations ext-check type-system-kw? make-px parser-source
-    parser-length parser-directive-limit))
   (import graphql_ast :as ast)
   (import graphql_print :only (op-word m-defs e-defs k-defs c-defs))
   (import graphql_validate :only (verr qn validate-core spreads-of op-spreads last-frags))
-  (import graphql_limits :only (sat-cap clamp-limit s+ s* imax int-sat))
   (export GqlDoc gqldoc-p GqlOpts gqlopts-p GqlAnalysis gqlanalysis-p
           gql-default-opts gql-opts
           gqlopts-with-max-bytes gqlopts-with-max-tokens gqlopts-with-max-depth gqlopts-with-max-nodes
@@ -34,6 +29,45 @@
           gql-validate gql-validate-opts gql-analyze
           gqlanalysis-depth gqlanalysis-fields gqlanalysis-aliases gqlanalysis-directives gqlanalysis-complexity
           gql-operations gql-fragment-names gql-equal? gql-definition-count)
+
+  ;; ---------------------------------------------------------------------------
+  ;; Pure integer limit clamping and saturating metric arithmetic (zero f64)
+  ;; ---------------------------------------------------------------------------
+
+  ;; Saturation ceiling of every counter and metric (2^53 - 1, exact in binary64 and JavaScript).
+  (def- sat-cap () -> i64 9007199254740991)
+
+  ;; Zero-allocation type erasure after an explicit runtime tag check.
+  (def- (cast a b) ((x a)) -> b
+    (let ((y (if (eq 0 1) 0 x))) y))
+
+  ;; Clamps any value to 0..ceiling without raising or using f64: exact integers (BigInts too) saturate, others give 0.
+  (def- (clamp-limit a) ((n a) (ceiling i64)) -> i64
+    (cond
+      ((fixnump n) (let (((v i64) (cast n))) (cond ((fx<= v 0) 0) ((fx>= v ceiling) ceiling) (t v))))
+      ((numberp n) (let (((v int) (cast n))) (if (<= v 0) 0 ceiling)))
+      (t 0)))
+
+  ;; Saturating addition on 0..2^53-1.
+  (def- s+ ((a i64) (b i64)) -> i64
+    (if (fx> a (fx- (sat-cap) b)) (sat-cap) (fx+ a b)))
+
+  ;; Saturating multiplication on 0..2^53-1.
+  (def- s* ((a i64) (b i64)) -> i64
+    (cond ((or (fx= a 0) (fx= b 0)) 0) ((fx> a (fx/ (sat-cap) b)) (sat-cap)) (t (fx* a b))))
+
+  ;; Larger of two fixnums.
+  (def- imax ((a i64) (b i64)) -> i64 (if (fx> a b) a b))
+
+  ;; Smaller of two fixnums.
+  (def- imin ((a i64) (b i64)) -> i64 (if (fx< a b) a b))
+
+  ;; Decimal digits of raw from i, saturating at 2^53-1.
+  (def- int-sat ((raw str) (i i64) (n i64) (acc i64)) -> i64
+    (if (fx>= i n)
+      acc
+      (let ((d (fx- (byte raw i) 48)))
+        (int-sat raw (fx+ i 1) n (if (fx> acc (fx/ (fx- (sat-cap) d) 10)) (sat-cap) (fx+ (fx* acc 10) d))))))
 
   ;; ---------------------------------------------------------------------------
   ;; Options and limits
@@ -84,133 +118,278 @@
     (gqlopts-with-cap-cost o (clamp-limit n (sat-cap))))
 
   ;; Byte cap of o for parser input and printer output.
-  (def gqlopts-max-bytes ((o GqlOpts)) -> i64
-    (gqlopts-cap-bytes o))
+  (def gqlopts-max-bytes ((o GqlOpts)) -> i64 (gqlopts-cap-bytes o))
 
   ;; Token cap of o (comments and other Ignored text are not tokens).
-  (def gqlopts-max-tokens ((o GqlOpts)) -> i64
-    (gqlopts-cap-tokens o))
+  (def gqlopts-max-tokens ((o GqlOpts)) -> i64 (gqlopts-cap-tokens o))
 
   ;; Nesting cap of o: bracket depth while parsing, expanded field depth while validating.
-  (def gqlopts-max-depth ((o GqlOpts)) -> i64
-    (gqlopts-cap-depth o))
+  (def gqlopts-max-depth ((o GqlOpts)) -> i64 (gqlopts-cap-depth o))
 
   ;; Node cap of o: AST nodes while parsing, expanded fields while validating.
-  (def gqlopts-max-nodes ((o GqlOpts)) -> i64
-    (gqlopts-cap-nodes o))
+  (def gqlopts-max-nodes ((o GqlOpts)) -> i64 (gqlopts-cap-nodes o))
 
   ;; Alias cap of o, applied to parsed and to fragment-expanded aliases.
-  (def gqlopts-max-aliases ((o GqlOpts)) -> i64
-    (gqlopts-cap-aliases o))
+  (def gqlopts-max-aliases ((o GqlOpts)) -> i64 (gqlopts-cap-aliases o))
 
   ;; Cap on directives at a single location of o.
-  (def gqlopts-max-directives ((o GqlOpts)) -> i64
-    (gqlopts-cap-dirs o))
+  (def gqlopts-max-directives ((o GqlOpts)) -> i64 (gqlopts-cap-dirs o))
 
   ;; Static complexity cap of o.
-  (def gqlopts-max-complexity ((o GqlOpts)) -> i64
-    (gqlopts-cap-cost o))
+  (def gqlopts-max-complexity ((o GqlOpts)) -> i64 (gqlopts-cap-cost o))
 
   ;; ---------------------------------------------------------------------------
-  ;; A parsed document; every GqlDoc comes from gql-parse. ast/GDef is private to graphql, so the defs list is
-  ;; opaque outside this module.
+  ;; A parsed document; every GqlDoc comes from gql-parse.
   ;; ---------------------------------------------------------------------------
 
   ;; A parsed document.
   (struct GqlDoc (defs (list ast/GDef)))
 
   ;; Number of top-level definitions in doc.
-  (def gql-definition-count ((doc GqlDoc)) -> i64
-    (len (gqldoc-defs doc)))
+  (def gql-definition-count ((doc GqlDoc)) -> i64 (len (gqldoc-defs doc)))
 
-  ;; Fast module-private parser state mirroring Px so every hot lexer/parser op stays closed-world in graphql.
-  (struct FastPx (px Px) (s str) (n i64) (tokens i64) (depth i64) (nodes i64) (aliases i64) (dirs i64))
+  ;; ---------------------------------------------------------------------------
+  ;; Pure Wasm32-native lexer, diagnostics, and resource accounting (zero catch-return)
+  ;; ---------------------------------------------------------------------------
 
-  ;; Byte offset in packed state st.
+  ;; Single read-only parser context holding source, byte length, and the five parse limits.
+  (struct FastPx (s str) (n i64) (tokens i64) (depth i64) (nodes i64) (aliases i64) (dirs i64))
+
+  ;; Exact 309-digit integer threshold (2^54 - 1) * 2^970 where IEEE-754 binary64 rounds to Infinity.
+  (def- f64-inf-threshold () -> str
+    "179769313486231580793728971405303415079934132710037826936173778980444968292764750946649017977587207096330286416692887910946555547851940402630657488671505820681908902000708383676273854845817711531764475730270069855571366959622842914819860834936475292719074168444365510704342711559699508093042880177904174497792")
+
+  ;; Dummy AST values returned alongside st=-1 on parse errors (never inspected by callers).
+  (def- no-val () -> ast/GVal (ast/VNull))
+  ;; Dummy selection sentinel returned on parse errors.
+  (def- no-sel () -> ast/GSel (ast/SSpread "" nil))
+  ;; Dummy type sentinel returned on parse errors.
+  (def- no-type () -> ast/GType (ast/TNamed ""))
+  ;; Dummy definition sentinel returned on parse errors.
+  (def- no-def () -> ast/GDef (ast/DOp 0 "" nil nil nil))
+
+  ;; Byte offset in packed state st (low 27 bits; high bits count tokens).
   (def- g-pos ((st i64)) -> i64 (fxand st 134217727))
+
+  ;; Byte at i, or -1 at or past n.
+  (def- g-peek-at ((s str) (i i64) (n i64)) -> i64
+    (if (and (fx>= i 0) (fx< i n)) (byte s i) -1))
 
   ;; Current token byte, or -1 at EOF.
   (def- g-peek ((c FastPx) (st i64)) -> i64
     (let ((pos (fxand st 134217727))) (if (fx< pos (fastpx-n c)) (byte (fastpx-s c) pos) -1)))
 
-  ;; ASCII NameStart check.
+  ;; ASCII NameStart check: '_' or A-Z or a-z.
   (def- g-ns? ((b i64)) -> bool (or (let ((u (fxand b 223))) (and (fx>= u 65) (fx<= u 90))) (fx= b 95)))
 
-  ;; ASCII digit check.
+  ;; ASCII decimal digit check.
   (def- g-dig? ((b i64)) -> bool (and (fx>= b 48) (fx<= b 57)))
 
-  ;; End offset of GraphQL Name starting at i.
-  (def- g-name-end ((s str) (i i64) (n i64)) -> i64
-    (if (fx>= i n)
-      i
-      (let ((b (byte s i)))
-        (if (or (let ((u (fxand b 223))) (and (fx>= u 65) (fx<= u 90))) (and (fx>= b 48) (fx<= b 57)) (fx= b 95))
-          (g-name-end s (fx+ i 1) n)
-          i))))
+  ;; ASCII NameContinue check: lowercase a-z fast path first (85% of GraphQL identifier bytes), then A-Z, 0-9, '_'.
+  (def- g-nc? ((b i64)) -> bool
+    (and (fx<= b 122)
+         (or (fx>= b 97)
+             (and (fx>= b 65) (fx<= b 90))
+             (and (fx>= b 48) (fx<= b 57))
+             (fx= b 95))))
 
-  ;; Advances past token ending at end, inline-skipping 0 or 1 space before falling back to skip-ignored.
-  (def- g-adv ((c FastPx) (st i64) (end i64)) -> i64
+  ;; End offset of GraphQL Name starting at i (register-only, zero extra memory load or bounds check).
+  (def- g-name-end ((s str) (i i64) (n i64)) -> i64
+    (if (and (fx< i n)
+             (let ((b (byte s i)))
+               (and (fx<= b 122)
+                    (or (fx>= b 97)
+                        (and (fx>= b 65) (fx<= b 90))
+                        (and (fx>= b 48) (fx<= b 57))
+                        (fx= b 95)))))
+      (g-name-end s (fx+ i 1) n)
+      i))
+
+  ;; Backs a clip cut offset off UTF-8 continuation bytes.
+  (def- g-clip-at ((s str) (i i64)) -> i64
+    (if (and (fx> i 0) (fx= (fxand (byte s i) 192) 128)) (g-clip-at s (fx- i 1)) i))
+
+  ;; Clips attacker-controlled text to 64 bytes plus "..." without splitting a UTF-8 sequence.
+  (def- g-clip ((s str)) -> str
+    (if (fx<= (len s) 64) s (cat (sub s 0 (g-clip-at s 64)) "...")))
+
+  ;; Uppercase hexadecimal digit byte of nibble d.
+  (def- g-hex-dig ((d i64)) -> i64 (if (fx< d 10) (fx+ d 48) (fx+ d 55)))
+
+  ;; Four uppercase hex digits of v (0..FFFF) in one !strbuf.
+  (def- g-hex4-str ((v i64)) -> str
+    (let* (((sb0 !strbuf) (strbuf-push-byte! (strbuf-new 4) (g-hex-dig (fxand (fxshr v 12) 15))))
+           ((sb1 !strbuf) (strbuf-push-byte! sb0 (g-hex-dig (fxand (fxshr v 8) 15))))
+           ((sb2 !strbuf) (strbuf-push-byte! sb1 (g-hex-dig (fxand (fxshr v 4) 15)))))
+      (strbuf-to-str (strbuf-push-byte! sb2 (g-hex-dig (fxand v 15))))))
+
+  ;; 1-based line and column (in Unicode scalar values) of byte offset pos; CR, LF and CRLF each end a line.
+  (def- g-line-col ((s str) (i i64) (pos i64) (line i64) (col i64)) -> (values i64 i64)
+    (if (fx>= i pos)
+      (values line col)
+      (let ((b (byte s i)))
+        (cond
+          ((fx= b 10) (g-line-col s (fx+ i 1) pos (fx+ line 1) 1))
+          ((fx= b 13)
+           (g-line-col s (if (and (fx< (fx+ i 1) pos) (fx= (byte s (fx+ i 1)) 10)) (fx+ i 2) (fx+ i 1)) pos (fx+ line 1) 1))
+          ((fx= (fxand b 192) 128) (g-line-col s (fx+ i 1) pos line col))
+          (t (g-line-col s (fx+ i 1) pos line (fx+ col 1)))))))
+
+  ;; Formats a positioned syntax error string.
+  (def- g-err ((c FastPx) (pos i64) (msg str)) -> str
+    (bind ((line i64) (col i64)) (g-line-col (fastpx-s c) 0 pos 1 1)
+      (cat "graphql: Syntax Error: " msg " (line " (str line) ", column " (str col) ")")))
+
+  ;; Formats a positioned resource-limit error string.
+  (def- g-err-limit ((c FastPx) (pos i64) (what str) (cap i64)) -> str
+    (bind ((line i64) (col i64)) (g-line-col (fastpx-s c) 0 pos 1 1)
+      (cat "graphql: document exceeds " what " (" (str cap) ") (line " (str line) ", column " (str col) ")")))
+
+  ;; Describes the token at pos for diagnostics; a name is scanned for at most 65 bytes, then clipped.
+  (def- g-tok-desc ((c FastPx) (pos i64)) -> str
+    (let* ((s (fastpx-s c)) (n (fastpx-n c)) (b (g-peek-at s pos n)))
+      (cond
+        ((fx< b 0) "<EOF>")
+        ((g-ns? b) (cat "Name \"" (g-clip (sub s pos (g-name-end s pos (imin n (fx+ pos 65))))) "\""))
+        ((or (g-dig? b) (fx= b 45)) "Number")
+        ((fx= b 34) "String")
+        ((string-eq-at s pos "...") "\"...\"")
+        ((and (fx> b 32) (fx< b 127)) (cat "\"" (bytes-byte b) "\""))
+        ((fx< b 128) (cat "character U+" (g-hex4-str b)))
+        (t "non-ASCII character"))))
+
+  ;; Formats "Expected what, found <token>".
+  (def- g-expected ((c FastPx) (st i64) (what str)) -> str
+    (g-err c (fxand st 134217727) (cat "Expected " what ", found " (g-tok-desc c (fxand st 134217727)))))
+
+  ;; True when byte i exists and lies in lo..hi.
+  (def- g-cont? ((s str) (i i64) (n i64) (lo i64) (hi i64)) -> bool
+    (and (fx< i n) (let ((b (byte s i))) (and (fx>= b lo) (fx<= b hi)))))
+
+  ;; Length of well-formed UTF-8 scalar at i (lead byte b >= 0x80), or 0 when malformed/overlong/surrogate.
+  (def- g-utf8-size ((s str) (i i64) (n i64) (b i64)) -> i64
+    (let ((c1 (fx+ i 1)) (c2 (fx+ i 2)) (c3 (fx+ i 3)))
+      (cond
+        ((and (fx>= b 194) (fx<= b 223)) (if (g-cont? s c1 n 128 191) 2 0))
+        ((fx= b 224) (if (and (g-cont? s c1 n 160 191) (g-cont? s c2 n 128 191)) 3 0))
+        ((fx= b 237) (if (and (g-cont? s c1 n 128 159) (g-cont? s c2 n 128 191)) 3 0))
+        ((and (fx>= b 225) (fx<= b 239)) (if (and (g-cont? s c1 n 128 191) (g-cont? s c2 n 128 191)) 3 0))
+        ((fx= b 240) (if (and (g-cont? s c1 n 144 191) (g-cont? s c2 n 128 191) (g-cont? s c3 n 128 191)) 4 0))
+        ((and (fx>= b 241) (fx<= b 243))
+         (if (and (g-cont? s c1 n 128 191) (g-cont? s c2 n 128 191) (g-cont? s c3 n 128 191)) 4 0))
+        ((fx= b 244) (if (and (g-cont? s c1 n 128 143) (g-cont? s c2 n 128 191) (g-cont? s c3 n 128 191)) 4 0))
+        (t 0))))
+
+  ;; Scans a comment body from i until CR, LF, or EOF in one O(comment_len) pass, validating non-ASCII UTF-8.
+  (def- g-skip-comment ((c FastPx) (s str) (i i64) (n i64)) -> (values i64 str)
+    (if (fx>= i n)
+      (values n "")
+      (let ((b (byte s i)))
+        (cond
+          ((and (fx> b 13) (fx< b 128)) (g-skip-comment c s (fx+ i 1) n))
+          ((or (fx= b 10) (fx= b 13)) (values i ""))
+          ((fx< b 128) (g-skip-comment c s (fx+ i 1) n))
+          (t (let ((k (g-utf8-size s i n b)))
+               (if (fx= k 0)
+                 (values -1 (g-err c i "Invalid UTF-8 in comment"))
+                 (g-skip-comment c s (fx+ i k) n))))))))
+
+  ;; Skips Ignored text (space, tab, line breaks, commas, comments, U+FEFF) using SIMD bytes-skip-ws.
+  (def- g-skip-ignored ((c FastPx) (s str) (i i64) (n i64)) -> (values i64 str)
+    (if (fx>= i n)
+      (values i "")
+      (let ((b (byte s i)))
+        (cond
+          ((and (fx> b 44) (not (fx= b 239))) (values i ""))
+          ((or (fx= b 32) (fx= b 10) (fx= b 9) (fx= b 13))
+           (let ((j (bytes-skip-ws s (fx+ i 1))))
+             (if (fx>= j n)
+               (values n "")
+               (let ((b2 (byte s j)))
+                 (if (and (fx> b2 44) (not (fx= b2 239))) (values j "") (g-skip-ignored c s j n))))))
+          ((fx= b 44) (g-skip-ignored c s (fx+ i 1) n))
+          ((fx= b 35)
+           (bind ((ce i64) (err str)) (g-skip-comment c s (fx+ i 1) n)
+             (if (fx< ce 0) (values -1 err) (g-skip-ignored c s ce n))))
+          ((and (fx= b 239) (g-cont? s (fx+ i 1) n 187 187) (g-cont? s (fx+ i 2) n 191 191))
+           (g-skip-ignored c s (fx+ i 3) n))
+          (t (values i ""))))))
+
+  ;; Advances past token ending at end, inline-skipping spaces/newlines via SIMD before falling back to g-skip-ignored.
+  (def- g-adv ((c FastPx) (st i64) (end i64)) -> (values i64 str)
     (let ((tok (fx+ (fxshr st 27) 1)))
       (if (fx> tok (fastpx-tokens c))
-        (fail-limit (fastpx-px c) (fxand st 134217727) "max-tokens" (fastpx-tokens c))
+        (values -1 (g-err-limit c (fxand st 134217727) "max-tokens" (fastpx-tokens c)))
         (let ((s (fastpx-s c)) (n (fastpx-n c)))
           (if (fx>= end n)
-            (fxor n (fxshl tok 27))
+            (values (fxor n (fxshl tok 27)) "")
             (let ((b (byte s end)))
               (cond
-                ((and (fx> b 44) (not (fx= b 239))) (fxor end (fxshl tok 27)))
+                ((and (fx> b 44) (not (fx= b 239))) (values (fxor end (fxshl tok 27)) ""))
                 ((and (fx= b 32) (fx< (fx+ end 1) n)
                       (let ((b2 (byte s (fx+ end 1)))) (and (fx> b2 44) (not (fx= b2 239)))))
-                 (fxor (fx+ end 1) (fxshl tok 27)))
-                (t (fxor (skip-ignored (fastpx-px c) s end n) (fxshl tok 27))))))))))
+                 (values (fxor (fx+ end 1) (fxshl tok 27)) ""))
+                ((or (fx= b 32) (fx= b 10) (fx= b 9) (fx= b 13))
+                 (let ((j (bytes-skip-ws s (fx+ end 1))))
+                   (if (fx>= j n)
+                     (values (fxor n (fxshl tok 27)) "")
+                     (let ((b2 (byte s j)))
+                       (if (and (fx> b2 44) (not (fx= b2 239)))
+                         (values (fxor j (fxshl tok 27)) "")
+                         (bind ((p i64) (err str)) (g-skip-ignored c s j n)
+                           (if (fx< p 0) (values -1 err) (values (fxor p (fxshl tok 27)) ""))))))))
+                (t (bind ((p i64) (err str)) (g-skip-ignored c s end n)
+                     (if (fx< p 0) (values -1 err) (values (fxor p (fxshl tok 27)) "")))))))))))
 
-  ;; Counts k AST nodes in packed cnt, enforcing max-nodes.
-  (def- g-nodes+ ((c FastPx) (st i64) (cnt i64) (k i64)) -> i64
-    (let ((tot (fx+ cnt k)))
-      (if (fx> (fxand tot 1073741823) (fastpx-nodes c))
-        (fail-limit (fastpx-px c) (fxand st 134217727) "max-nodes" (fastpx-nodes c))
-        tot)))
+  ;; Counts k AST nodes in packed cnt, enforcing max-nodes; returns -1 on overflow.
+  (def- g-nodes+ ((c FastPx) (cnt i64) (k i64)) -> i64
+    (let ((tot (fx+ cnt k))) (if (fx> (fxand tot 1073741823) (fastpx-nodes c)) -1 tot)))
 
-  ;; Counts one alias in packed cnt, enforcing max-aliases.
-  (def- g-alias+ ((c FastPx) (st i64) (cnt i64)) -> i64
-    (let ((tot (fx+ cnt 1073741824)))
-      (if (fx> (fxshr tot 30) (fastpx-aliases c))
-        (fail-limit (fastpx-px c) (fxand st 134217727) "max-aliases" (fastpx-aliases c))
-        tot)))
+  ;; Counts one alias in packed cnt, enforcing max-aliases; returns -1 on overflow.
+  (def- g-alias+ ((c FastPx) (cnt i64)) -> i64
+    (let ((tot (fx+ cnt 1073741824))) (if (fx> (fxshr tot 30) (fastpx-aliases c)) -1 tot)))
 
-  ;; Consumes single-byte punctuator b or fails.
-  (def- g-expect ((c FastPx) (st i64) (b i64) (what str)) -> i64
+  ;; Consumes single-byte punctuator b or returns (-1, error).
+  (def- g-expect ((c FastPx) (st i64) (b i64) (what str)) -> (values i64 str)
     (let ((pos (fxand st 134217727)))
       (if (and (fx< pos (fastpx-n c)) (fx= (byte (fastpx-s c) pos) b))
         (g-adv c st (fx+ pos 1))
-        (expected (fastpx-px c) st what))))
+        (values -1 (g-expected c st what)))))
 
   ;; Consumes opening bracket b while enforcing max-depth.
-  (def- g-open ((c FastPx) (st i64) (b i64) (what str) (d i64)) -> i64
+  (def- g-open ((c FastPx) (st i64) (b i64) (what str) (d i64)) -> (values i64 str)
     (if (fx>= d (fastpx-depth c))
-      (fail-limit (fastpx-px c) (fxand st 134217727) "max-depth" (fastpx-depth c))
+      (values -1 (g-err-limit c (fxand st 134217727) "max-depth" (fastpx-depth c)))
       (g-expect c st b what)))
 
   ;; True when current token is exact keyword kw.
   (def- g-kw? ((c FastPx) (st i64) (kw str)) -> bool
     (let* ((s (fastpx-s c)) (n (fastpx-n c)) (pos (fxand st 134217727)) (e (fx+ pos (len kw))))
-      (and (fx<= e n) (string-eq-at s pos kw)
-           (or (fx>= e n)
-               (let ((b (byte s e)))
-                 (not (or (let ((u (fxand b 223))) (and (fx>= u 65) (fx<= u 90)))
-                          (and (fx>= b 48) (fx<= b 57)) (fx= b 95))))))))
+      (and (fx<= e n) (string-eq-at s pos kw) (or (fx>= e n) (not (g-nc? (byte s e)))))))
 
-  ;; Consumes exact keyword kw or fails.
-  (def- g-expect-kw ((c FastPx) (st i64) (kw str)) -> i64
-    (if (g-kw? c st kw) (g-adv c st (fx+ (fxand st 134217727) (len kw))) (expected (fastpx-px c) st (cat "\"" kw "\""))))
+  ;; Consumes exact keyword kw or returns (-1, error).
+  (def- g-expect-kw ((c FastPx) (st i64) (kw str)) -> (values i64 str)
+    (if (g-kw? c st kw)
+      (g-adv c st (fx+ (fxand st 134217727) (len kw)))
+      (values -1 (g-expected c st (cat "\"" kw "\"")))))
 
-  ;; Parses a Name token completely inside graphql without cross-module calls.
-  (def- g-name ((c FastPx) (st i64) (cnt i64)) -> (values str i64 i64)
+  ;; Skips an optional single-byte delimiter.
+  (def- g-opt-byte ((c FastPx) (st i64) (b i64)) -> (values i64 str)
+    (if (fx= (g-peek c st) b) (g-adv c st (fx+ (g-pos st) 1)) (values st "")))
+
+  ;; Parses a Name token, counting one Name node (preserving exact g-adv then g-nodes+ precedence).
+  (def- g-name ((c FastPx) (st i64) (cnt i64)) -> (values str i64 i64 str)
     (let* ((s (fastpx-s c)) (n (fastpx-n c)) (pos (fxand st 134217727)))
       (if (and (fx< pos n) (g-ns? (byte s pos)))
         (let ((e (g-name-end s (fx+ pos 1) n)))
-          (values (sub s pos e) (g-adv c st e) (g-nodes+ c st cnt 1)))
-        (expected (fastpx-px c) st "Name"))))
+          (bind ((st1 i64) (err str)) (g-adv c st e)
+            (if (fx< st1 0)
+              (values "" -1 0 err)
+              (let ((cnt1 (g-nodes+ c cnt 1)))
+                (if (fx< cnt1 0)
+                  (values "" -1 0 (g-err-limit c pos "max-nodes" (fastpx-nodes c)))
+                  (values (sub s pos e) st1 cnt1 ""))))))
+        (values "" -1 0 (g-expected c st "Name")))))
 
   ;; Operation kind of keyword at st, or -1.
   (def- g-op-kind ((c FastPx) (st i64)) -> i64
@@ -232,356 +411,954 @@
       (else nil)))
 
   ;; ---------------------------------------------------------------------------
-  ;; Parser: every rule returns (values node st cnt) and fails through catch-return
+  ;; String, block string, and number scanners (SIMD-accelerated, zero f64, zero catch-return)
+  ;; ---------------------------------------------------------------------------
+
+  ;; Hex digit value 0..15, or -1.
+  (def- g-hex-val ((b i64)) -> i64
+    (cond
+      ((and (fx>= b 48) (fx<= b 57)) (fx- b 48))
+      ((and (fx>= b 97) (fx<= b 102)) (fx- b 87))
+      ((and (fx>= b 65) (fx<= b 70)) (fx- b 55))
+      (t -1)))
+
+  ;; Four hex digits at i, or -1.
+  (def- g-hex4 ((s str) (i i64) (n i64)) -> i64
+    (let ((a (g-hex-val (g-peek-at s i n))) (b (g-hex-val (g-peek-at s (fx+ i 1) n)))
+          (c (g-hex-val (g-peek-at s (fx+ i 2) n))) (d (g-hex-val (g-peek-at s (fx+ i 3) n))))
+      (if (or (fx< a 0) (fx< b 0) (fx< c 0) (fx< d 0)) -1 (fxor (fxshl a 12) (fxor (fxshl b 8) (fxor (fxshl c 4) d))))))
+
+  ;; True when v is a Unicode scalar value (0..D7FF or E000..10FFFF).
+  (def- g-scalar? ((v i64)) -> bool
+    (and (fx>= v 0) (or (fx<= v 55295) (and (fx>= v 57344) (fx<= v 1114111)))))
+
+  ;; Appends Unicode scalar cp as UTF-8 into out.
+  (def- g-push-utf8 ((out !strbuf) (cp i64)) -> !strbuf
+    (cond
+      ((fx< cp 128) (strbuf-push-byte! out cp))
+      ((fx< cp 2048) (strbuf-push-byte! (strbuf-push-byte! out (fxor 192 (fxshr cp 6))) (fxor 128 (fxand cp 63))))
+      ((fx< cp 65536)
+       (let* (((o !strbuf) (strbuf-push-byte! out (fxor 224 (fxshr cp 12))))
+              ((p !strbuf) (strbuf-push-byte! o (fxor 128 (fxand (fxshr cp 6) 63)))))
+         (strbuf-push-byte! p (fxor 128 (fxand cp 63)))))
+      (t
+       (let* (((o !strbuf) (strbuf-push-byte! out (fxor 240 (fxshr cp 18))))
+              ((p !strbuf) (strbuf-push-byte! o (fxor 128 (fxand (fxshr cp 12) 63))))
+              ((q !strbuf) (strbuf-push-byte! p (fxor 128 (fxand (fxshr cp 6) 63)))))
+         (strbuf-push-byte! q (fxor 128 (fxand cp 63)))))))
+
+  ;; Decodes braced escape \u{...} starting at k; returns (values scalar size err).
+  (def- g-esc-braced ((c FastPx) (s str) (n i64) (j i64) (k i64) (v i64) (digits i64)) -> (values i64 i64 str)
+    (let* ((b (g-peek-at s k n)) (h (g-hex-val b)))
+      (cond
+        ((fx>= h 0) (g-esc-braced c s n j (fx+ k 1) (if (fx> v 1114111) v (fxor (fxshl v 4) h)) (fx+ digits 1)))
+        ((and (fx= b 125) (fx> digits 0) (g-scalar? v)) (values v (fx- (fx+ k 1) j) ""))
+        (t (values -1 0 (g-err c j "Invalid Unicode escape sequence"))))))
+
+  ;; Decodes escape at backslash j as (values scalar size err).
+  (def- g-esc-at ((c FastPx) (s str) (n i64) (j i64)) -> (values i64 i64 str)
+    (let ((e (g-peek-at s (fx+ j 1) n)))
+      (cond
+        ((or (fx= e 34) (fx= e 92) (fx= e 47)) (values e 2 ""))
+        ((fx= e 98) (values 8 2 ""))
+        ((fx= e 102) (values 12 2 ""))
+        ((fx= e 110) (values 10 2 ""))
+        ((fx= e 114) (values 13 2 ""))
+        ((fx= e 116) (values 9 2 ""))
+        ((fx= e 117)
+         (if (fx= (g-peek-at s (fx+ j 2) n) 123)
+           (g-esc-braced c s n j (fx+ j 3) 0 0)
+           (let ((h (g-hex4 s (fx+ j 2) n)))
+             (cond
+               ((g-scalar? h) (values h 6 ""))
+               ((and (fx>= h 55296) (fx<= h 56319) (string-eq-at s (fx+ j 6) "\\u")
+                     (let ((lo (g-hex4 s (fx+ j 8) n))) (and (fx>= lo 56320) (fx<= lo 57343))))
+                (values (fx+ 65536 (fxor (fxshl (fx- h 55296) 10) (fx- (g-hex4 s (fx+ j 8) n) 56320))) 12 ""))
+               (t (values -1 0 (g-err c j "Invalid Unicode escape sequence")))))))
+        (t (values -1 0 (g-err c j "Invalid character escape sequence"))))))
+
+  ;; Offset of first quote or backslash at or after i via SIMD bytes-find-json-special; validates UTF-8 and line breaks.
+  (def- g-plain-str-end ((c FastPx) (s str) (i i64) (n i64)) -> (values i64 str)
+    (if (fx>= i n)
+      (values -1 (g-err c i "Unterminated string"))
+      (let ((j (bytes-find-json-special s i n)))
+        (if (fx>= j n)
+          (values -1 (g-err c n "Unterminated string"))
+          (let ((b (byte s j)))
+            (cond
+              ((or (fx= b 34) (fx= b 92)) (values j ""))
+              ((or (fx= b 10) (fx= b 13)) (values -1 (g-err c j "Unterminated string")))
+              ((fx< b 128) (g-plain-str-end c s (fx+ j 1) n))
+              (t (let ((k (g-utf8-size s j n b)))
+                   (if (fx= k 0) (values -1 (g-err c j "Invalid UTF-8 within String")) (g-plain-str-end c s (fx+ j k) n))))))))))
+
+  ;; Copies plain runs and decoded escapes of a string body into out until closing quote.
+  (def- g-str-escaped ((c FastPx) (s str) (n i64) (i i64) (j i64) (out !strbuf)) -> (values str i64 str)
+    (let (((o1 !strbuf) (strbuf-push-slice! out s i j)))
+      (if (fx= (byte s j) 34)
+        (values (strbuf-to-str o1) (fx+ j 1) "")
+        (bind ((cp i64) (k i64) (err str)) (g-esc-at c s n j)
+          (if (fx< cp 0)
+            (values "" -1 err)
+            (let* (((o2 !strbuf) (g-push-utf8 o1 cp)) (next (fx+ j k)))
+              (bind ((j2 i64) (e2 str)) (g-plain-str-end c s next n)
+                (if (fx< j2 0) (values "" -1 e2) (g-str-escaped c s n next j2 o2)))))))))
+
+  ;; Scans a single-line string body from i: (values decoded-value end-offset err).
+  (def- g-scan-string ((c FastPx) (i i64)) -> (values str i64 str)
+    (let ((s (fastpx-s c)) (n (fastpx-n c)))
+      (bind ((j i64) (err str)) (g-plain-str-end c s i n)
+        (cond
+          ((fx< j 0) (values "" -1 err))
+          ((fx= (byte s j) 34) (values (sub s i j) (fx+ j 1) ""))
+          (t (g-str-escaped c s n i j (strbuf-new (fx+ (fx- j i) 16))))))))
+
+  ;; Block-string pass 1 result: closing offset, common indent, first/last non-blank line, flags, or error string.
+  (struct BlockInfo (end i64) (cmin i64) (first i64) (last i64) (esc bool) (multi bool) (err str))
+
+  ;; Pass 1 locates closing """, common indent, first/last non-blank lines, and escape/multiline flags.
+  (def- g-block-scan ((c FastPx) (s str) (n i64) (k i64) (li i64) (ind i64) (content bool) (cmin i64) (first i64)
+                      (last i64) (esc bool) (multi bool)) -> BlockInfo
+    (if (fx>= k n)
+      (make-blockinfo -1 0 -1 -1 nil nil (g-err c k "Unterminated string"))
+      (let ((b (byte s k)))
+        (cond
+          ((and (fx= b 34) (string-eq-at s k "\"\"\""))
+           (make-blockinfo k (if (and content (fx> li 0) (fx< ind cmin)) ind cmin)
+                           (if (and content (fx< first 0)) li first) (if content li last) esc multi ""))
+          ((and (fx= b 92) (string-eq-at s (fx+ k 1) "\"\"\""))
+           (g-block-scan c s n (fx+ k 4) li ind t cmin first last t multi))
+          ((or (fx= b 10) (fx= b 13))
+           (g-block-scan c s n (if (and (fx= b 13) (fx< (fx+ k 1) n) (fx= (byte s (fx+ k 1)) 10)) (fx+ k 2) (fx+ k 1)) (fx+ li 1) 0 nil
+             (if (and content (fx> li 0) (fx< ind cmin)) ind cmin) (if (and content (fx< first 0)) li first)
+             (if content li last) esc t))
+          ((or (fx= b 32) (fx= b 9)) (g-block-scan c s n (fx+ k 1) li (if content ind (fx+ ind 1)) content cmin first last esc multi))
+          ((fx< b 128) (g-block-scan c s n (fx+ k 1) li ind t cmin first last esc multi))
+          (t (let ((sz (g-utf8-size s k n b)))
+               (if (fx= sz 0)
+                 (make-blockinfo -1 0 -1 -1 nil nil (g-err c k "Invalid UTF-8 within String"))
+                 (g-block-scan c s n (fx+ k sz) li ind t cmin first last esc multi))))))))
+
+  ;; Offset of next LF or CR in s[k..end) in a single O(line_len) pass.
+  (def- g-line-end ((s str) (k i64) (end i64)) -> i64
+    (if (fx>= k end)
+      end
+      (let ((b (byte s k)))
+        (if (or (fx= b 10) (fx= b 13)) k (g-line-end s (fx+ k 1) end)))))
+
+  ;; Skips at most m spaces or tabs from k before le.
+  (def- g-skip-ws-upto ((s str) (k i64) (le i64) (m i64)) -> i64
+    (if (and (fx> m 0) (fx< k le) (let ((b (byte s k))) (or (fx= b 32) (fx= b 9))))
+      (g-skip-ws-upto s (fx+ k 1) le (fx- m 1))
+      k))
+
+  ;; Copies raw block-string text [k, le) to out, turning each \""" into """.
+  (def- g-push-unesc ((s str) (k i64) (le i64) (ne i64) (out !strbuf)) -> !strbuf
+    (if (or (fx< ne 0) (fx>= ne le))
+      (strbuf-push-slice! out s k le)
+      (let* (((o1 !strbuf) (strbuf-push-slice! out s k ne)) ((o2 !strbuf) (strbuf-push-str! o1 "\"\"\"")))
+        (g-push-unesc s (fx+ ne 4) le (string-find s "\\\"\"\"" (fx+ ne 4)) o2))))
+
+  ;; Next escape cursor after le: unchanged while beyond le, else searched once more.
+  (def- g-esc-after ((s str) (le i64) (ne i64)) -> i64
+    (cond ((fx< ne 0) ne) ((fx>= ne le) ne) (t (g-esc-after s le (string-find s "\\\"\"\"" (fx+ ne 4))))))
+
+  ;; Pass 2 emits lines first..last of raw body [k, end), stripping cmin indent from lines > 0.
+  (def- g-block-emit ((s str) (k i64) (end i64) (li i64) (first i64) (last i64) (cmin i64) (ne i64) (out !strbuf)) -> !strbuf
+    (if (fx> li last)
+      out
+      (let* ((le (g-line-end s k end))
+             (next (cond ((fx>= le end) end)
+                         ((and (fx= (byte s le) 13) (fx< (fx+ le 1) end) (fx= (byte s (fx+ le 1)) 10)) (fx+ le 2))
+                         (t (fx+ le 1)))))
+        (if (fx< li first)
+          (g-block-emit s next end (fx+ li 1) first last cmin (if (fx< ne 0) -1 (g-esc-after s le ne)) out)
+          (let* ((start (if (fx= li 0) k (g-skip-ws-upto s k le cmin)))
+                 ((o1 !strbuf) (if (fx> li first) (strbuf-push-byte! out 10) out))
+                 ((o2 !strbuf) (g-push-unesc s start le ne o1)))
+            (g-block-emit s next end (fx+ li 1) first last cmin (if (fx< ne 0) -1 (g-esc-after s le ne)) o2))))))
+
+  ;; Scans a block string body from i (after opening """) per spec 2.9.4: (values value end-offset err).
+  (def- g-scan-block ((c FastPx) (i i64)) -> (values str i64 str)
+    (let ((s (fastpx-s c)) (n (fastpx-n c)))
+      (if (fx< (string-find s "\"\"\"" i) 0)
+        (values "" -1 (g-err c n "Unterminated string"))
+        (let ((bi (g-block-scan c s n i 0 0 nil (sat-cap) -1 -1 nil nil)))
+          (if (fx< (blockinfo-end bi) 0)
+            (values "" -1 (blockinfo-err bi))
+            (let ((end (blockinfo-end bi)) (first (blockinfo-first bi)) (esc (blockinfo-esc bi)))
+              (values
+                (cond
+                  ((fx< first 0) "")
+                  ((and (not esc) (not (blockinfo-multi bi))) (sub s i end))
+                  (t (strbuf-to-str (g-block-emit s i end 0 first (blockinfo-last bi) (blockinfo-cmin bi)
+                                      (if esc (string-find s "\\\"\"\"" i) -1) (strbuf-new (fx+ (fx- end i) 1))))))
+                (fx+ end 3) "")))))))
+
+  ;; End of a digit run starting at i.
+  (def- g-dig-run ((s str) (n i64) (i i64)) -> i64
+    (if (and (fx< i n) (g-dig? (byte s i))) (g-dig-run s n (fx+ i 1)) i))
+
+  ;; Parses clamped unsigned exponent digits s[i..j3) into 0..1000000000.
+  (def- g-parse-exp ((s str) (i i64) (end i64) (acc i64)) -> i64
+    (if (fx>= i end)
+      acc
+      (let ((next (if (fx>= acc 100000000) 1000000000 (fx+ (fx* acc 10) (fx- (byte s i) 48)))))
+        (g-parse-exp s (fx+ i 1) end next))))
+
+  ;; Finds first non-zero digit in s[i..j2) (skipping '.'), returning (values pos d-exp), or (-1, 0) if all zeros.
+  (def- g-first-nz ((s str) (i i64) (j1 i64) (j2 i64)) -> (values i64 i64)
+    (cond
+      ((fx>= i j2) (values -1 0))
+      ((fx= (byte s i) 46) (g-first-nz s (fx+ i 1) j1 j2))
+      ((fx= (byte s i) 48) (g-first-nz s (fx+ i 1) j1 j2))
+      ((fx< i j1) (values i (fx- (fx- j1 1) i)))
+      (t (values i (fx- j1 i)))))
+
+  ;; Compares significant decimal digits of s[p..j2) (skipping '.', implicit trailing '0') against 309-digit threshold;
+  ;; returns t iff strictly less than (2^54 - 1) * 2^970 (exact IEEE-754 binary64 finiteness, zero f64).
+  (def- g-below-thresh? ((s str) (p i64) (j2 i64) (k i64) (th str)) -> bool
+    (cond
+      ((fx>= k 309) nil)
+      ((and (fx< p j2) (fx= (byte s p) 46)) (g-below-thresh? s (fx+ p 1) j2 k th))
+      (t (let ((d (if (fx< p j2) (byte s p) 48)) (t0 (byte th k)))
+           (cond
+             ((fx< d t0) t)
+             ((fx> d t0) nil)
+             (t (g-below-thresh? s (fx+ p 1) j2 (fx+ k 1) th)))))))
+
+  ;; Pure integer IEEE-754 binary64 finiteness check on mantissa s[j0..j2) (int ends at j1) and signed exponent exp.
+  (def- g-finite-float? ((s str) (j0 i64) (j1 i64) (j2 i64) (exp i64)) -> bool
+    (bind ((p i64) (dexp i64)) (g-first-nz s j0 j1 j2)
+      (if (fx< p 0)
+        t
+        (let ((e10 (fx+ dexp exp)))
+          (cond
+            ((fx< e10 308) t)
+            ((fx> e10 308) nil)
+            (t (g-below-thresh? s p j2 0 (f64-inf-threshold))))))))
+
+  ;; Scans an IntValue or FloatValue at i: (values end float? err); zero f64, zero temp substring allocation.
+  (def- g-scan-number ((c FastPx) (i i64)) -> (values i64 bool str)
+    (let* ((s (fastpx-s c)) (n (fastpx-n c))
+           (j0 (if (fx= (byte s i) 45) (fx+ i 1) i))
+           (b0 (g-peek-at s j0 n)))
+      (cond
+        ((fx= b0 48)
+         (if (g-dig? (g-peek-at s (fx+ j0 1) n))
+           (values -1 nil (g-err c (fx+ j0 1) "Invalid number, unexpected digit after 0"))
+           (g-scan-num-frac c s n i j0 (fx+ j0 1))))
+        ((g-dig? b0) (g-scan-num-frac c s n i j0 (g-dig-run s n (fx+ j0 1))))
+        (t (values -1 nil (g-err c j0 "Invalid number, expected digit"))))))
+
+  ;; Scans optional fractional and exponent parts of a number whose integer part is s[j0..j1).
+  (def- g-scan-num-frac ((c FastPx) (s str) (n i64) (i i64) (j0 i64) (j1 i64)) -> (values i64 bool str)
+    (let ((frac (fx= (g-peek-at s j1 n) 46)))
+      (if (and frac (not (g-dig? (g-peek-at s (fx+ j1 1) n))))
+        (values -1 nil (g-err c (fx+ j1 1) "Invalid number, expected digit"))
+        (let* ((j2 (if frac (g-dig-run s n (fx+ j1 2)) j1))
+               (b2 (g-peek-at s j2 n))
+               (expo (or (fx= b2 101) (fx= b2 69))))
+          (cond
+            (expo
+             (let* ((k (fx+ j2 1)) (bk (g-peek-at s k n))
+                    (eneg (fx= bk 45))
+                    (ed (if (or (fx= bk 43) eneg) (fx+ k 1) k)))
+               (if (not (g-dig? (g-peek-at s ed n)))
+                 (values -1 nil (g-err c ed "Invalid number, expected digit"))
+                 (let* ((j3 (g-dig-run s n (fx+ ed 1))) (b3 (g-peek-at s j3 n)))
+                   (cond
+                     ((or (fx= b3 46) (g-ns? b3)) (values -1 nil (g-err c j3 "Invalid number, expected digit")))
+                     ((let ((ev (g-parse-exp s ed j3 0))) (g-finite-float? s j0 j1 j2 (if eneg (fx- 0 ev) ev)))
+                      (values j3 t ""))
+                     (t (values -1 nil (g-err c i "Float value is not finite"))))))))
+            ((or (fx= b2 46) (g-ns? b2)) (values -1 nil (g-err c j2 "Invalid number, expected digit")))
+            ((and frac (not (g-finite-float? s j0 j1 j2 0))) (values -1 nil (g-err c i "Float value is not finite")))
+            (t (values j2 frac "")))))))
+
+  ;; ---------------------------------------------------------------------------
+  ;; Parser: every rule returns (values node st cnt err) with st=-1 on error (zero catch-return)
   ;; ---------------------------------------------------------------------------
 
   ;; Parses a string or block string token as a StringValue.
-  (def- p-string ((c FastPx) (st i64) (cnt i64)) -> (values ast/GVal i64 i64)
-    (let ((pos (g-pos st)))
-      (if (string-eq-at (fastpx-s c) pos "\"\"\"")
-        (bind (val e) (scan-block (fastpx-px c) (fx+ pos 3)) (values (ast/VStr val t) (g-adv c st e) (g-nodes+ c st cnt 1)))
-        (bind (val e) (scan-string (fastpx-px c) (fx+ pos 1)) (values (ast/VStr val nil) (g-adv c st e) (g-nodes+ c st cnt 1))))))
+  (def- p-string ((c FastPx) (st i64) (cnt i64)) -> (values ast/GVal i64 i64 str)
+    (let* ((pos (g-pos st)) (is-blk (string-eq-at (fastpx-s c) pos "\"\"\"")))
+      (bind ((val str) (e i64) (err str)) (if is-blk (g-scan-block c (fx+ pos 3)) (g-scan-string c (fx+ pos 1)))
+        (if (fx< e 0)
+          (values (no-val) -1 0 err)
+          (bind ((st1 i64) (e2 str)) (g-adv c st e)
+            (if (fx< st1 0)
+              (values (no-val) -1 0 e2)
+              (let ((cnt1 (g-nodes+ c cnt 1)))
+                (if (fx< cnt1 0)
+                  (values (no-val) -1 0 (g-err-limit c pos "max-nodes" (fastpx-nodes c)))
+                  (values (ast/VStr val is-blk) st1 cnt1 "")))))))))
 
   ;; Parses ListValue items up to ']'.
-  (def- p-list-items ((c FastPx) (st i64) (cnt i64) (d i64) (const bool) (acc (list ast/GVal))) -> (values ast/GVal i64 i64)
+  (def- p-list-items ((c FastPx) (st i64) (cnt i64) (d i64) (const bool) (acc (list ast/GVal)))
+      -> (values ast/GVal i64 i64 str)
     (if (fx= (g-peek c st) 93)
-      (values (ast/VList (reverse acc)) (g-adv c st (fx+ (g-pos st) 1)) cnt)
-      (bind (v st1 cnt1) (p-value c st cnt d const)
-        (p-list-items c st1 cnt1 d const (cons v acc)))))
+      (bind ((st1 i64) (err str)) (g-adv c st (fx+ (g-pos st) 1))
+        (if (fx< st1 0) (values (no-val) -1 0 err) (values (ast/VList (reverse acc)) st1 cnt "")))
+      (bind ((v ast/GVal) (st1 i64) (cnt1 i64) (err str)) (p-value c st cnt d const)
+        (if (fx< st1 0) (values (no-val) -1 0 err) (p-list-items c st1 cnt1 d const (cons v acc))))))
 
   ;; Parses ObjectValue fields up to '}'.
-  (def- p-obj-fields ((c FastPx) (st i64) (cnt i64) (d i64) (const bool) (acc (list ast/GArg))) -> (values ast/GVal i64 i64)
+  (def- p-obj-fields ((c FastPx) (st i64) (cnt i64) (d i64) (const bool) (acc (list ast/GArg)))
+      -> (values ast/GVal i64 i64 str)
     (if (fx= (g-peek c st) 125)
-      (values (ast/VObj (reverse acc)) (g-adv c st (fx+ (g-pos st) 1)) cnt)
-      (bind (name st1 cnt1) (g-name c st (g-nodes+ c st cnt 1))
-        (bind (v st2 cnt2) (p-value c (g-expect c st1 58 "\":\"") cnt1 d const)
-          (p-obj-fields c st2 cnt2 d const (cons (ast/make-garg name v) acc))))))
+      (bind ((st1 i64) (err str)) (g-adv c st (fx+ (g-pos st) 1))
+        (if (fx< st1 0) (values (no-val) -1 0 err) (values (ast/VObj (reverse acc)) st1 cnt "")))
+      (let ((cnt0 (g-nodes+ c cnt 1)))
+        (if (fx< cnt0 0)
+          (values (no-val) -1 0 (g-err-limit c (g-pos st) "max-nodes" (fastpx-nodes c)))
+          (bind ((name str) (st1 i64) (cnt1 i64) (e1 str)) (g-name c st cnt0)
+            (if (fx< st1 0)
+              (values (no-val) -1 0 e1)
+              (bind ((st2 i64) (e2 str)) (g-expect c st1 58 "\":\"")
+                (if (fx< st2 0)
+                  (values (no-val) -1 0 e2)
+                  (bind ((v ast/GVal) (st3 i64) (cnt3 i64) (e3 str)) (p-value c st2 cnt1 d const)
+                    (if (fx< st3 0)
+                      (values (no-val) -1 0 e3)
+                      (p-obj-fields c st3 cnt3 d const (cons (ast/make-garg name v) acc))))))))))))
 
   ;; Parses a Value (Value[Const] when const) at nesting level d.
-  (def- p-value ((c FastPx) (st i64) (cnt i64) (d i64) (const bool)) -> (values ast/GVal i64 i64)
-    (let* ((s (fastpx-s c)) (n (fastpx-n c)) (pos (g-pos st)) (b (if (fx< pos n) (byte s pos) -1)))
+  (def- p-value ((c FastPx) (st i64) (cnt i64) (d i64) (const bool)) -> (values ast/GVal i64 i64 str)
+    (let* ((s (fastpx-s c))
+           (n (fastpx-n c))
+           (pos (g-pos st))
+           (b (if (fx< pos n) (byte s pos) -1)))
       (cond
-        ((fx= b 91) (p-list-items c (g-open c st 91 "\"[\"" d) (g-nodes+ c st cnt 1) (fx+ d 1) const nil))
-        ((fx= b 123) (p-obj-fields c (g-open c st 123 "\"{\"" d) (g-nodes+ c st cnt 1) (fx+ d 1) const nil))
+        ((fx= b 91)
+         (bind ((st1 i64) (e1 str)) (g-open c st 91 "\"[\"" d)
+           (if (fx< st1 0) (values (no-val) -1 0 e1)
+             (let ((cnt1 (g-nodes+ c cnt 1)))
+               (if (fx< cnt1 0) (values (no-val) -1 0 (g-err-limit c pos "max-nodes" (fastpx-nodes c)))
+                 (p-list-items c st1 cnt1 (fx+ d 1) const nil))))))
+        ((fx= b 123)
+         (bind ((st1 i64) (e1 str)) (g-open c st 123 "\"{\"" d)
+           (if (fx< st1 0) (values (no-val) -1 0 e1)
+             (let ((cnt1 (g-nodes+ c cnt 1)))
+               (if (fx< cnt1 0) (values (no-val) -1 0 (g-err-limit c pos "max-nodes" (fastpx-nodes c)))
+                 (p-obj-fields c st1 cnt1 (fx+ d 1) const nil))))))
         ((fx= b 36)
          (if const
-           (fail (fastpx-px c) pos "Unexpected variable in constant value")
-           (bind (name st1 cnt1) (g-name c (g-adv c st (fx+ pos 1)) (g-nodes+ c st cnt 1))
-             (values (ast/VVar name) st1 cnt1))))
+           (values (no-val) -1 0 (g-err c pos "Unexpected variable in constant value"))
+           (bind ((st1 i64) (e1 str)) (g-adv c st (fx+ pos 1))
+             (if (fx< st1 0) (values (no-val) -1 0 e1)
+               (let ((cnt1 (g-nodes+ c cnt 1)))
+                 (if (fx< cnt1 0) (values (no-val) -1 0 (g-err-limit c pos "max-nodes" (fastpx-nodes c)))
+                   (bind ((name str) (st2 i64) (cnt2 i64) (e2 str)) (g-name c st1 cnt1)
+                     (if (fx< st2 0) (values (no-val) -1 0 e2) (values (ast/VVar name) st2 cnt2 "")))))))))
         ((g-ns? b)
-         (let* ((e (g-name-end s (fx+ pos 1) n)) (k (fx- e pos)) (st1 (g-adv c st e)) (cnt1 (g-nodes+ c st cnt 1)))
-           (cond
-             ((and (fx= k 4) (string-eq-at s pos "true")) (values (ast/VBool t) st1 cnt1))
-             ((and (fx= k 5) (string-eq-at s pos "false")) (values (ast/VBool nil) st1 cnt1))
-             ((and (fx= k 4) (string-eq-at s pos "null")) (values (ast/VNull) st1 cnt1))
-             (t (values (ast/VEnum (sub s pos e)) st1 cnt1)))))
+         (let* ((e (g-name-end s (fx+ pos 1) n))
+                (k (fx- e pos)))
+           (bind ((st1 i64) (e1 str)) (g-adv c st e)
+             (if (fx< st1 0)
+               (values (no-val) -1 0 e1)
+               (let ((cnt1 (g-nodes+ c cnt 1)))
+                 (cond
+                   ((fx< cnt1 0)
+                    (values (no-val) -1 0 (g-err-limit c pos "max-nodes" (fastpx-nodes c))))
+                   ((and (fx= k 4) (string-eq-at s pos "true")) (values (ast/VBool t) st1 cnt1 ""))
+                   ((and (fx= k 5) (string-eq-at s pos "false")) (values (ast/VBool nil) st1 cnt1 ""))
+                   ((and (fx= k 4) (string-eq-at s pos "null")) (values (ast/VNull) st1 cnt1 ""))
+                   (t (values (ast/VEnum (sub s pos e)) st1 cnt1 ""))))))))
         ((or (g-dig? b) (fx= b 45))
-         (bind (e fl) (scan-number (fastpx-px c) pos)
-           (values (if fl (ast/VFloat (sub s pos e)) (ast/VInt (sub s pos e))) (g-adv c st e) (g-nodes+ c st cnt 1))))
+         (bind ((e i64) (fl bool) (e1 str)) (g-scan-number c pos)
+           (if (fx< e 0) (values (no-val) -1 0 e1)
+             (bind ((st1 i64) (e2 str)) (g-adv c st e)
+               (if (fx< st1 0) (values (no-val) -1 0 e2)
+                 (let ((cnt1 (g-nodes+ c cnt 1)))
+                   (if (fx< cnt1 0) (values (no-val) -1 0 (g-err-limit c pos "max-nodes" (fastpx-nodes c)))
+                     (values (if fl (ast/VFloat (sub s pos e)) (ast/VInt (sub s pos e))) st1 cnt1 ""))))))))
         ((fx= b 34) (p-string c st cnt))
-        (t (fail (fastpx-px c) pos (cat "Unexpected " (tok-desc (fastpx-px c) pos)))))))
+        (t (values (no-val) -1 0 (g-err c pos (cat "Unexpected " (g-tok-desc c pos))))))))
 
   ;; Parses the items of a non-empty (name: value ...) argument list after '('.
-  (def- p-arg-items ((c FastPx) (st i64) (cnt i64) (d i64) (const bool) (acc (list ast/GArg))) -> (values (list ast/GArg) i64 i64)
-    (bind (name st1 cnt1) (g-name c st (g-nodes+ c st cnt 1))
-      (bind (v st2 cnt2) (p-value c (g-expect c st1 58 "\":\"") cnt1 d const)
-        (let ((acc2 (cons (ast/make-garg name v) acc)))
-          (if (fx= (g-peek c st2) 41)
-            (values (reverse acc2) (g-adv c st2 (fx+ (g-pos st2) 1)) cnt2)
-            (p-arg-items c st2 cnt2 d const acc2))))))
+  (def- p-arg-items ((c FastPx) (st i64) (cnt i64) (d i64) (const bool) (acc (list ast/GArg)))
+      -> (values (list ast/GArg) i64 i64 str)
+    (let ((cnt0 (g-nodes+ c cnt 1)))
+      (if (fx< cnt0 0)
+        (values nil -1 0 (g-err-limit c (g-pos st) "max-nodes" (fastpx-nodes c)))
+        (bind ((name str) (st1 i64) (cnt1 i64) (e1 str)) (g-name c st cnt0)
+          (if (fx< st1 0) (values nil -1 0 e1)
+            (bind ((st2 i64) (e2 str)) (g-expect c st1 58 "\":\"")
+              (if (fx< st2 0) (values nil -1 0 e2)
+                (bind ((v ast/GVal) (st3 i64) (cnt3 i64) (e3 str)) (p-value c st2 cnt1 d const)
+                  (if (fx< st3 0) (values nil -1 0 e3)
+                    (let ((acc2 (cons (ast/make-garg name v) acc)))
+                      (if (fx= (g-peek c st3) 41)
+                        (bind ((st4 i64) (e4 str)) (g-adv c st3 (fx+ (g-pos st3) 1))
+                          (if (fx< st4 0) (values nil -1 0 e4) (values (reverse acc2) st4 cnt3 "")))
+                        (p-arg-items c st3 cnt3 d const acc2))))))))))))
 
   ;; Parses optional Arguments.
-  (def- p-args ((c FastPx) (st i64) (cnt i64) (d i64) (const bool)) -> (values (list ast/GArg) i64 i64)
-    (if (fx= (g-peek c st) 40) (p-arg-items c (g-open c st 40 "\"(\"" d) cnt (fx+ d 1) const nil) (values nil st cnt)))
+  (def- p-args ((c FastPx) (st i64) (cnt i64) (d i64) (const bool)) -> (values (list ast/GArg) i64 i64 str)
+    (if (fx= (g-peek c st) 40)
+      (bind ((st1 i64) (e1 str)) (g-open c st 40 "\"(\"" d)
+        (if (fx< st1 0) (values nil -1 0 e1) (p-arg-items c st1 cnt (fx+ d 1) const nil)))
+      (values nil st cnt "")))
 
-  ;; Parses zero or more directives; k counts the directives already seen at this location.
-  (def- p-dirs ((c FastPx) (st i64) (cnt i64) (d i64) (const bool) (k i64) (acc (list ast/GDir))) -> (values (list ast/GDir) i64 i64)
+  ;; Parses zero or more directives; k counts directives already seen at this location.
+  (def- p-dirs ((c FastPx) (st i64) (cnt i64) (d i64) (const bool) (k i64) (acc (list ast/GDir)))
+      -> (values (list ast/GDir) i64 i64 str)
     (cond
-      ((not (fx= (g-peek c st) 64)) (values (reverse acc) st cnt))
-      ((fx>= k (fastpx-dirs c)) (fail-limit (fastpx-px c) (g-pos st) "max-directives" (fastpx-dirs c)))
-      (t (bind (name st1 cnt1) (g-name c (g-adv c st (fx+ (g-pos st) 1)) (g-nodes+ c st cnt 1))
-           (bind (args st2 cnt2) (p-args c st1 cnt1 d const)
-             (p-dirs c st2 cnt2 d const (fx+ k 1) (cons (ast/make-gdir name args) acc)))))))
+      ((not (fx= (g-peek c st) 64)) (values (reverse acc) st cnt ""))
+      ((fx>= k (fastpx-dirs c)) (values nil -1 0 (g-err-limit c (g-pos st) "max-directives" (fastpx-dirs c))))
+      (t (bind ((st1 i64) (e1 str)) (g-adv c st (fx+ (g-pos st) 1))
+           (if (fx< st1 0) (values nil -1 0 e1)
+             (let ((cnt0 (g-nodes+ c cnt 1)))
+               (if (fx< cnt0 0) (values nil -1 0 (g-err-limit c (g-pos st) "max-nodes" (fastpx-nodes c)))
+                 (bind ((name str) (st2 i64) (cnt2 i64) (e2 str)) (g-name c st1 cnt0)
+                   (if (fx< st2 0) (values nil -1 0 e2)
+                     (bind ((args (list ast/GArg)) (st3 i64) (cnt3 i64) (e3 str)) (p-args c st2 cnt2 d const)
+                       (if (fx< st3 0) (values nil -1 0 e3)
+                         (p-dirs c st3 cnt3 d const (fx+ k 1) (cons (ast/make-gdir name args) acc)))))))))))))
 
   ;; Parses a Type reference.
-  (def- p-type ((c FastPx) (st i64) (cnt i64) (d i64)) -> (values ast/GType i64 i64)
-    (bind (ty st1 cnt1)
-          (if (fx= (g-peek c st) 91)
-            (bind (inner sa ca) (p-type c (g-open c st 91 "\"[\"" d) (g-nodes+ c st cnt 1) (fx+ d 1))
-              (values (ast/TList inner) (g-expect c sa 93 "\"]\"") ca))
-            (bind (name sa ca) (g-name c st (g-nodes+ c st cnt 1)) (values (ast/TNamed name) sa ca)))
-      (if (fx= (g-peek c st1) 33)
-        (values (ast/TNonNull ty) (g-adv c st1 (fx+ (g-pos st1) 1)) (g-nodes+ c st1 cnt1 1))
-        (values ty st1 cnt1))))
+  (def- p-type ((c FastPx) (st i64) (cnt i64) (d i64)) -> (values ast/GType i64 i64 str)
+    (let ((pos (g-pos st)))
+      (bind ((ty ast/GType) (st1 i64) (cnt1 i64) (e1 str))
+        (if (fx= (g-peek c st) 91)
+          (bind ((so i64) (eo str)) (g-open c st 91 "\"[\"" d)
+            (if (fx< so 0) (values (no-type) -1 0 eo)
+              (let ((cnt0 (g-nodes+ c cnt 1)))
+                (if (fx< cnt0 0) (values (no-type) -1 0 (g-err-limit c pos "max-nodes" (fastpx-nodes c)))
+                  (bind ((inner ast/GType) (sa i64) (ca i64) (ei str)) (p-type c so cnt0 (fx+ d 1))
+                    (if (fx< sa 0) (values (no-type) -1 0 ei)
+                      (bind ((sb i64) (eb str)) (g-expect c sa 93 "\"]\"")
+                        (if (fx< sb 0) (values (no-type) -1 0 eb) (values (ast/TList inner) sb ca "")))))))))
+          (let ((cnt0 (g-nodes+ c cnt 1)))
+            (if (fx< cnt0 0) (values (no-type) -1 0 (g-err-limit c pos "max-nodes" (fastpx-nodes c)))
+              (bind ((name str) (sa i64) (ca i64) (en str)) (g-name c st cnt0)
+                (if (fx< sa 0) (values (no-type) -1 0 en) (values (ast/TNamed name) sa ca ""))))))
+        (cond
+          ((fx< st1 0) (values (no-type) -1 0 e1))
+          ((fx= (g-peek c st1) 33)
+           (bind ((st2 i64) (e2 str)) (g-adv c st1 (fx+ (g-pos st1) 1))
+             (if (fx< st2 0) (values (no-type) -1 0 e2)
+               (let ((cnt2 (g-nodes+ c cnt1 1)))
+                 (if (fx< cnt2 0) (values (no-type) -1 0 (g-err-limit c (g-pos st1) "max-nodes" (fastpx-nodes c)))
+                   (values (ast/TNonNull ty) st2 cnt2 ""))))))
+          (t (values ty st1 cnt1 ""))))))
 
-  ;; Parses a non-empty selection set; the '{' is the current token.
-  (def- p-selset ((c FastPx) (st i64) (cnt i64) (d i64)) -> (values (list ast/GSel) i64 i64)
-    (p-sels c (g-open c st 123 "\"{\"" d) (g-nodes+ c st cnt 1) (fx+ d 1) nil))
+  ;; Parses a non-empty selection set; '{' is the current token.
+  (def- p-selset ((c FastPx) (st i64) (cnt i64) (d i64)) -> (values (list ast/GSel) i64 i64 str)
+    (bind ((st1 i64) (e1 str)) (g-open c st 123 "\"{\"" d)
+      (if (fx< st1 0) (values nil -1 0 e1)
+        (let ((cnt1 (g-nodes+ c cnt 1)))
+          (if (fx< cnt1 0) (values nil -1 0 (g-err-limit c (g-pos st) "max-nodes" (fastpx-nodes c)))
+            (p-sels c st1 cnt1 (fx+ d 1) nil))))))
 
   ;; Parses selections up to '}'.
-  (def- p-sels ((c FastPx) (st i64) (cnt i64) (d i64) (acc (list ast/GSel))) -> (values (list ast/GSel) i64 i64)
-    (bind (sel st1 cnt1) (p-selection c st cnt d)
-      (let ((acc2 (cons sel acc)))
-        (if (fx= (g-peek c st1) 125)
-          (values (reverse acc2) (g-adv c st1 (fx+ (g-pos st1) 1)) cnt1)
-          (p-sels c st1 cnt1 d acc2)))))
+  (def- p-sels ((c FastPx) (st i64) (cnt i64) (d i64) (acc (list ast/GSel))) -> (values (list ast/GSel) i64 i64 str)
+    (bind ((sel ast/GSel) (st1 i64) (cnt1 i64) (e1 str)) (p-selection c st cnt d)
+      (if (fx< st1 0) (values nil -1 0 e1)
+        (let ((acc2 (cons sel acc)))
+          (if (fx= (g-peek c st1) 125)
+            (bind ((st2 i64) (e2 str)) (g-adv c st1 (fx+ (g-pos st1) 1))
+              (if (fx< st2 0) (values nil -1 0 e2) (values (reverse acc2) st2 cnt1 "")))
+            (p-sels c st1 cnt1 d acc2))))))
 
   ;; Parses the directives and selection set of an inline fragment.
-  (def- p-inline ((c FastPx) (st i64) (cnt i64) (d i64) (tc str)) -> (values ast/GSel i64 i64)
-    (bind (dirs st1 cnt1) (p-dirs c st cnt d nil 0 nil)
-      (bind (sel st2 cnt2) (p-selset c st1 cnt1 d)
-        (values (ast/SInline tc dirs sel) st2 cnt2))))
+  (def- p-inline ((c FastPx) (st i64) (cnt i64) (d i64) (tc str)) -> (values ast/GSel i64 i64 str)
+    (bind ((dirs (list ast/GDir)) (st1 i64) (cnt1 i64) (e1 str)) (p-dirs c st cnt d nil 0 nil)
+      (if (fx< st1 0) (values (no-sel) -1 0 e1)
+        (bind ((sel (list ast/GSel)) (st2 i64) (cnt2 i64) (e2 str)) (p-selset c st1 cnt1 d)
+          (if (fx< st2 0) (values (no-sel) -1 0 e2) (values (ast/SInline tc dirs sel) st2 cnt2 ""))))))
 
-  ;; Parses a field, fragment spread, or inline fragment (fast-paths plain leaf fields without args/dirs/subsel).
-  (def- p-selection ((c FastPx) (st i64) (cnt i64) (d i64)) -> (values ast/GSel i64 i64)
-    (let ((pos (g-pos st))
-          (b (g-peek c st)))
-      (if (and (fx= b 46) (string-eq-at (fastpx-s c) pos "..."))
-        (let ((st1 (g-adv c st (fx+ pos 3))))
+  ;; Parses a fragment spread or inline fragment after "..." is detected at pos.
+  (def- p-spread-or-inline ((c FastPx) (st i64) (cnt i64) (d i64) (pos i64)) -> (values ast/GSel i64 i64 str)
+    (bind ((st1 i64) (e1 str)) (g-adv c st (fx+ pos 3))
+      (if (fx< st1 0) (values (no-sel) -1 0 e1)
+        (let ((b1 (g-peek c st1)))
           (cond
-            ((and (fx= (g-peek c st1) 111) (g-kw? c st1 "on"))
-             (bind (tc st2 cnt2) (g-name c (g-adv c st1 (fx+ (g-pos st1) 2)) (g-nodes+ c st cnt 2))
-               (p-inline c st2 cnt2 d tc)))
-            ((g-ns? (g-peek c st1))
-             (bind (name st2 cnt2) (g-name c st1 (g-nodes+ c st cnt 1))
-               (bind (dirs st3 cnt3) (p-dirs c st2 cnt2 d nil 0 nil)
-                 (values (ast/SSpread name dirs) st3 cnt3))))
-            (t (p-inline c st1 (g-nodes+ c st cnt 1) d ""))))
-        (bind (n1 st1 cnt1) (g-name c st (g-nodes+ c st cnt 1))
-          (let ((b1 (g-peek c st1)))
-            (cond
-              ((fx= b1 58)
-               (bind (n2 st2 cnt2) (g-name c (g-adv c st1 (fx+ (g-pos st1) 1)) (g-alias+ c st1 cnt1))
-                 (p-field-rest c st2 cnt2 d n1 n2)))
-              ((or (fx= b1 40) (fx= b1 64) (fx= b1 123))
-               (p-field-rest c st1 cnt1 d "" n1))
-              (t (values (ast/SField "" n1 nil nil nil) st1 cnt1))))))))
+            ((and (fx= b1 111) (g-kw? c st1 "on"))
+             (bind ((st2 i64) (e2 str)) (g-adv c st1 (fx+ (g-pos st1) 2))
+               (if (fx< st2 0) (values (no-sel) -1 0 e2)
+                 (let ((cnt0 (g-nodes+ c cnt 2)))
+                   (if (fx< cnt0 0) (values (no-sel) -1 0 (g-err-limit c pos "max-nodes" (fastpx-nodes c)))
+                     (bind ((tc str) (st3 i64) (cnt3 i64) (e3 str)) (g-name c st2 cnt0)
+                       (if (fx< st3 0) (values (no-sel) -1 0 e3) (p-inline c st3 cnt3 d tc))))))))
+            ((g-ns? b1)
+             (let ((cnt0 (g-nodes+ c cnt 1)))
+               (if (fx< cnt0 0) (values (no-sel) -1 0 (g-err-limit c pos "max-nodes" (fastpx-nodes c)))
+                 (bind ((name str) (st2 i64) (cnt2 i64) (e2 str)) (g-name c st1 cnt0)
+                   (if (fx< st2 0) (values (no-sel) -1 0 e2)
+                     (bind ((dirs (list ast/GDir)) (st3 i64) (cnt3 i64) (e3 str)) (p-dirs c st2 cnt2 d nil 0 nil)
+                       (if (fx< st3 0) (values (no-sel) -1 0 e3) (values (ast/SSpread name dirs) st3 cnt3 ""))))))))
+            (t
+             (let ((cnt0 (g-nodes+ c cnt 1)))
+               (if (fx< cnt0 0) (values (no-sel) -1 0 (g-err-limit c pos "max-nodes" (fastpx-nodes c)))
+                 (p-inline c st1 cnt0 d "")))))))))
 
   ;; Parses a field's arguments, directives, and optional selection set.
-  (def- p-field-rest ((c FastPx) (st i64) (cnt i64) (d i64) (alias str) (name str)) -> (values ast/GSel i64 i64)
-    (bind (args st1 cnt1) (p-args c st cnt d nil)
-      (bind (dirs st2 cnt2) (p-dirs c st1 cnt1 d nil 0 nil)
-        (if (fx= (g-peek c st2) 123)
-          (bind (sel st3 cnt3) (p-selset c st2 cnt2 d) (values (ast/SField alias name args dirs sel) st3 cnt3))
-          (values (ast/SField alias name args dirs nil) st2 cnt2)))))
+  (def- p-field-rest ((c FastPx) (st i64) (cnt i64) (d i64) (alias str) (name str)) -> (values ast/GSel i64 i64 str)
+    (bind ((args (list ast/GArg)) (st1 i64) (cnt1 i64) (e1 str))
+      (p-args c st cnt d nil)
+      (if (fx< st1 0)
+        (values (no-sel) -1 0 e1)
+        (bind ((dirs (list ast/GDir)) (st2 i64) (cnt2 i64) (e2 str))
+          (p-dirs c st1 cnt1 d nil 0 nil)
+          (cond
+            ((fx< st2 0) (values (no-sel) -1 0 e2))
+            ((fx= (g-peek c st2) 123)
+             (bind ((sel (list ast/GSel)) (st3 i64) (cnt3 i64) (e3 str)) (p-selset c st2 cnt2 d)
+               (if (fx< st3 0) (values (no-sel) -1 0 e3) (values (ast/SField alias name args dirs sel) st3 cnt3 ""))))
+            (t (values (ast/SField alias name args dirs nil) st2 cnt2 "")))))))
+
+  ;; Parses a field, fragment spread, or inline fragment (fast-paths plain leaf fields without alias/args/dirs/subsel).
+  (def- p-selection ((c FastPx) (st i64) (cnt i64) (d i64)) -> (values ast/GSel i64 i64 str)
+    (let* ((s (fastpx-s c))
+           (n (fastpx-n c))
+           (pos (g-pos st))
+           (b (if (fx< pos n) (byte s pos) -1)))
+      (if (and (fx= b 46) (string-eq-at s pos "..."))
+        (p-spread-or-inline c st cnt d pos)
+        (let ((cnt0 (g-nodes+ c cnt 1)))
+          (cond
+            ((fx< cnt0 0)
+             (values (no-sel) -1 0 (g-err-limit c pos "max-nodes" (fastpx-nodes c))))
+            ((not (g-ns? b)) (values (no-sel) -1 0 (g-expected c st "Name")))
+            (t
+             (let ((e (g-name-end s (fx+ pos 1) n)))
+               (bind ((st1 i64) (e1 str)) (g-adv c st e)
+                 (if (fx< st1 0) (values (no-sel) -1 0 e1)
+                   (let ((cnt1 (g-nodes+ c cnt0 1)))
+                     (if (fx< cnt1 0)
+                       (values (no-sel) -1 0 (g-err-limit c pos "max-nodes" (fastpx-nodes c)))
+                       (let ((n1 (sub s pos e)) (b1 (g-peek c st1)))
+                         (cond
+                           ((fx= b1 58)
+                            (bind ((st2 i64) (e2 str)) (g-adv c st1 (fx+ (g-pos st1) 1))
+                              (if (fx< st2 0) (values (no-sel) -1 0 e2)
+                                (let ((cnta (g-alias+ c cnt1)))
+                                  (if (fx< cnta 0) (values (no-sel) -1 0 (g-err-limit c (g-pos st1) "max-aliases" (fastpx-aliases c)))
+                                    (bind ((n2 str) (st3 i64) (cnt3 i64) (e3 str)) (g-name c st2 cnta)
+                                      (if (fx< st3 0) (values (no-sel) -1 0 e3) (p-field-rest c st3 cnt3 d n1 n2))))))))
+                           ((or (fx= b1 40) (fx= b1 64) (fx= b1 123))
+                            (p-field-rest c st1 cnt1 d "" n1))
+                           (t (values (ast/SField "" n1 nil nil nil) st1 cnt1 "")))))))))))))))
 
   ;; Parses an optional `= Value[Const]` default.
-  (def- p-default ((c FastPx) (st i64) (cnt i64) (d i64)) -> (values (res/Option ast/GVal) i64 i64)
+  (def- p-default ((c FastPx) (st i64) (cnt i64) (d i64)) -> (values (res/Option ast/GVal) i64 i64 str)
     (if (fx= (g-peek c st) 61)
-      (bind (v st1 cnt1) (p-value c (g-adv c st (fx+ (g-pos st) 1)) cnt d t) (values (res/Some v) st1 cnt1))
-      (values (res/None) st cnt)))
+      (bind ((st1 i64) (e1 str)) (g-adv c st (fx+ (g-pos st) 1))
+        (if (fx< st1 0) (values (res/None) -1 0 e1)
+          (bind ((v ast/GVal) (st2 i64) (cnt2 i64) (e2 str)) (p-value c st1 cnt d t)
+            (if (fx< st2 0) (values (res/None) -1 0 e2) (values (res/Some v) st2 cnt2 "")))))
+      (values (res/None) st cnt "")))
 
   ;; Parses variable definitions up to ')'.
-  (def- p-var-items ((c FastPx) (st i64) (cnt i64) (d i64) (acc (list ast/GVarDef))) -> (values (list ast/GVarDef) i64 i64)
-    (bind (name st1 cnt1) (g-name c (g-expect c st 36 "\"$\"") (g-nodes+ c st cnt 2))
-      (bind (ty st2 cnt2) (p-type c (g-expect c st1 58 "\":\"") cnt1 d)
-        (bind (dv st3 cnt3) (p-default c st2 cnt2 d)
-          (bind (dirs st4 cnt4) (p-dirs c st3 cnt3 d t 0 nil)
-            (let ((acc2 (cons (ast/make-gvardef name ty dv dirs) acc)))
-              (if (fx= (g-peek c st4) 41)
-                (values (reverse acc2) (g-adv c st4 (fx+ (g-pos st4) 1)) cnt4)
-                (p-var-items c st4 cnt4 d acc2))))))))
+  (def- p-var-items ((c FastPx) (st i64) (cnt i64) (d i64) (acc (list ast/GVarDef)))
+      -> (values (list ast/GVarDef) i64 i64 str)
+    (bind ((st0 i64) (e0 str)) (g-expect c st 36 "\"$\"")
+      (if (fx< st0 0) (values nil -1 0 e0)
+        (let ((cnt0 (g-nodes+ c cnt 2)))
+          (if (fx< cnt0 0) (values nil -1 0 (g-err-limit c (g-pos st) "max-nodes" (fastpx-nodes c)))
+            (bind ((name str) (st1 i64) (cnt1 i64) (e1 str)) (g-name c st0 cnt0)
+              (if (fx< st1 0) (values nil -1 0 e1)
+                (bind ((stc i64) (ec str)) (g-expect c st1 58 "\":\"")
+                  (if (fx< stc 0) (values nil -1 0 ec)
+                    (bind ((ty ast/GType) (st2 i64) (cnt2 i64) (e2 str)) (p-type c stc cnt1 d)
+                      (if (fx< st2 0) (values nil -1 0 e2)
+                        (bind ((dv (res/Option ast/GVal)) (st3 i64) (cnt3 i64) (e3 str)) (p-default c st2 cnt2 d)
+                          (if (fx< st3 0) (values nil -1 0 e3)
+                            (bind ((dirs (list ast/GDir)) (st4 i64) (cnt4 i64) (e4 str)) (p-dirs c st3 cnt3 d t 0 nil)
+                              (if (fx< st4 0) (values nil -1 0 e4)
+                                (let ((acc2 (cons (ast/make-gvardef name ty dv dirs) acc)))
+                                  (if (fx= (g-peek c st4) 41)
+                                    (bind ((st5 i64) (e5 str)) (g-adv c st4 (fx+ (g-pos st4) 1))
+                                      (if (fx< st5 0) (values nil -1 0 e5) (values (reverse acc2) st5 cnt4 "")))
+                                    (p-var-items c st4 cnt4 d acc2))))))))))))))))))
 
   ;; Parses an OperationDefinition, including the `{ ... }` shorthand.
-  (def- p-operation ((c FastPx) (st i64) (cnt i64)) -> (values ast/GDef i64 i64)
-    (if (fx= (g-peek c st) 123)
-      (bind (sel st1 cnt1) (p-selset c st (g-nodes+ c st cnt 1) 0) (values (ast/DOp 0 "" nil nil sel) st1 cnt1))
-      (let ((k (g-op-kind c st)))
-        (if (fx< k 0)
-          (expected (fastpx-px c) st "operation type")
-          (let ((st1 (g-adv c st (fx+ (g-pos st) (len (op-word k))))) (cnt0 (g-nodes+ c st cnt 1)))
-            (bind (name st2 cnt2) (if (g-ns? (g-peek c st1)) (g-name c st1 cnt0) (values "" st1 cnt0))
-              (bind (vars st3 cnt3) (if (fx= (g-peek c st2) 40) (p-var-items c (g-open c st2 40 "\"(\"" 0) cnt2 1 nil)
-                                      (values nil st2 cnt2))
-                (bind (dirs st4 cnt4) (p-dirs c st3 cnt3 0 nil 0 nil)
-                  (bind (sel st5 cnt5) (p-selset c st4 cnt4 0)
-                    (values (ast/DOp k name vars dirs sel) st5 cnt5))))))))))
+  (def- p-operation ((c FastPx) (st i64) (cnt i64)) -> (values ast/GDef i64 i64 str)
+    (let ((pos (g-pos st)))
+      (if (fx= (g-peek c st) 123)
+        (let ((cnt0 (g-nodes+ c cnt 1)))
+          (if (fx< cnt0 0) (values (no-def) -1 0 (g-err-limit c pos "max-nodes" (fastpx-nodes c)))
+            (bind ((sel (list ast/GSel)) (st1 i64) (cnt1 i64) (e1 str)) (p-selset c st cnt0 0)
+              (if (fx< st1 0) (values (no-def) -1 0 e1) (values (ast/DOp 0 "" nil nil sel) st1 cnt1 "")))))
+        (let ((k (g-op-kind c st)))
+          (if (fx< k 0)
+            (values (no-def) -1 0 (g-expected c st "operation type"))
+            (bind ((st1 i64) (e1 str)) (g-adv c st (fx+ pos (len (op-word k))))
+              (if (fx< st1 0) (values (no-def) -1 0 e1)
+                (let ((cnt0 (g-nodes+ c cnt 1)))
+                  (if (fx< cnt0 0) (values (no-def) -1 0 (g-err-limit c pos "max-nodes" (fastpx-nodes c)))
+                    (bind ((name str) (st2 i64) (cnt2 i64) (e2 str))
+                          (if (g-ns? (g-peek c st1)) (g-name c st1 cnt0) (values "" st1 cnt0 ""))
+                      (if (fx< st2 0) (values (no-def) -1 0 e2)
+                        (bind ((vars (list ast/GVarDef)) (st3 i64) (cnt3 i64) (e3 str))
+                              (if (fx= (g-peek c st2) 40)
+                                (bind ((so i64) (eo str)) (g-open c st2 40 "\"(\"" 0)
+                                  (if (fx< so 0) (values nil -1 0 eo) (p-var-items c so cnt2 1 nil)))
+                                (values nil st2 cnt2 ""))
+                          (if (fx< st3 0) (values (no-def) -1 0 e3)
+                            (bind ((dirs (list ast/GDir)) (st4 i64) (cnt4 i64) (e4 str)) (p-dirs c st3 cnt3 0 nil 0 nil)
+                              (if (fx< st4 0) (values (no-def) -1 0 e4)
+                                (bind ((sel (list ast/GSel)) (st5 i64) (cnt5 i64) (e5 str)) (p-selset c st4 cnt4 0)
+                                  (if (fx< st5 0) (values (no-def) -1 0 e5)
+                                    (values (ast/DOp k name vars dirs sel) st5 cnt5 ""))))))))))))))))))
 
   ;; Parses a FragmentDefinition; the fragment name cannot be `on`.
-  (def- p-fragment ((c FastPx) (st i64) (cnt i64)) -> (values ast/GDef i64 i64)
-    (let ((st1 (g-expect-kw c st "fragment")))
-      (if (g-kw? c st1 "on")
-        (fail (fastpx-px c) (g-pos st1) "Unexpected Name \"on\"")
-        (bind (name st2 cnt2) (g-name c st1 (g-nodes+ c st cnt 1))
-          (bind (tc st3 cnt3) (g-name c (g-expect-kw c st2 "on") (g-nodes+ c st2 cnt2 1))
-            (bind (dirs st4 cnt4) (p-dirs c st3 cnt3 0 nil 0 nil)
-              (bind (sel st5 cnt5) (p-selset c st4 cnt4 0)
-                (values (ast/DFrag name tc dirs sel) st5 cnt5))))))))
+  (def- p-fragment ((c FastPx) (st i64) (cnt i64)) -> (values ast/GDef i64 i64 str)
+    (bind ((st1 i64) (e1 str)) (g-expect-kw c st "fragment")
+      (cond
+        ((fx< st1 0) (values (no-def) -1 0 e1))
+        ((g-kw? c st1 "on")
+         (values (no-def) -1 0 (g-err c (g-pos st1) "Unexpected Name \"on\"")))
+        (t
+         (let ((cnt0 (g-nodes+ c cnt 1)))
+           (if (fx< cnt0 0) (values (no-def) -1 0 (g-err-limit c (g-pos st) "max-nodes" (fastpx-nodes c)))
+             (bind ((name str) (st2 i64) (cnt2 i64) (e2 str)) (g-name c st1 cnt0)
+               (if (fx< st2 0) (values (no-def) -1 0 e2)
+                 (bind ((sto i64) (eo str)) (g-expect-kw c st2 "on")
+                   (if (fx< sto 0) (values (no-def) -1 0 eo)
+                     (let ((cnt2b (g-nodes+ c cnt2 1)))
+                       (if (fx< cnt2b 0) (values (no-def) -1 0 (g-err-limit c (g-pos st2) "max-nodes" (fastpx-nodes c)))
+                         (bind ((tc str) (st3 i64) (cnt3 i64) (e3 str)) (g-name c sto cnt2b)
+                           (if (fx< st3 0) (values (no-def) -1 0 e3)
+                             (bind ((dirs (list ast/GDir)) (st4 i64) (cnt4 i64) (e4 str)) (p-dirs c st3 cnt3 0 nil 0 nil)
+                               (if (fx< st4 0) (values (no-def) -1 0 e4)
+                                 (bind ((sel (list ast/GSel)) (st5 i64) (cnt5 i64) (e5 str)) (p-selset c st4 cnt4 0)
+                                   (if (fx< st5 0) (values (no-def) -1 0 e5)
+                                     (values (ast/DFrag name tc dirs sel) st5 cnt5 "")))))))))))))))))))
 
   ;; Parses an optional description string.
-  (def- p-desc ((c FastPx) (st i64) (cnt i64)) -> (values ast/GDesc i64 i64)
+  (def- p-desc ((c FastPx) (st i64) (cnt i64)) -> (values ast/GDesc i64 i64 str)
     (if (fx= (g-peek c st) 34)
-      (bind (v st1 cnt1) (p-string c st cnt)
-        (match v ((ast/VStr val block) (values (ast/Desc val block) st1 cnt1)) (_ (values (ast/NoDesc) st1 cnt1))))
-      (values (ast/NoDesc) st cnt)))
+      (bind ((v ast/GVal) (st1 i64) (cnt1 i64) (e1 str)) (p-string c st cnt)
+        (if (fx< st1 0) (values (ast/NoDesc) -1 0 e1)
+          (match v ((ast/VStr val block) (values (ast/Desc val block) st1 cnt1 "")) (_ (values (ast/NoDesc) st1 cnt1 "")))))
+      (values (ast/NoDesc) st cnt "")))
+
+  ;; Parses NamedType (delim NamedType)* (implements lists, union members).
+  (def- p-delimited ((c FastPx) (st i64) (cnt i64) (delim i64) (acc (list str))) -> (values (list str) i64 i64 str)
+    (let ((cnt0 (g-nodes+ c cnt 1)))
+      (if (fx< cnt0 0)
+        (values nil -1 0 (g-err-limit c (g-pos st) "max-nodes" (fastpx-nodes c)))
+        (bind ((name str) (st1 i64) (cnt1 i64) (e1 str)) (g-name c st cnt0)
+          (cond
+            ((fx< st1 0) (values nil -1 0 e1))
+            ((fx= (g-peek c st1) delim)
+             (bind ((st2 i64) (e2 str)) (g-adv c st1 (fx+ (g-pos st1) 1))
+               (if (fx< st2 0) (values nil -1 0 e2) (p-delimited c st2 cnt1 delim (cons name acc)))))
+            (t (values (reverse (cons name acc)) st1 cnt1 "")))))))
+
+  ;; True for the 19 October 2021 directive locations (dispatched by length + first byte).
+  (def- g-location? ((w str)) -> bool
+    (case (len w)
+      (4 (equal w "ENUM"))
+      (5 (or (equal w "QUERY") (equal w "FIELD") (equal w "UNION")))
+      (6 (or (equal w "SCHEMA") (equal w "SCALAR") (equal w "OBJECT")))
+      (8 (equal w "MUTATION"))
+      (9 (equal w "INTERFACE"))
+      (10 (equal w "ENUM_VALUE"))
+      (12 (or (equal w "SUBSCRIPTION") (equal w "INPUT_OBJECT")))
+      (15 (or (equal w "FRAGMENT_SPREAD") (equal w "INLINE_FRAGMENT")))
+      (16 (equal w "FIELD_DEFINITION"))
+      (19 (or (equal w "FRAGMENT_DEFINITION") (equal w "VARIABLE_DEFINITION") (equal w "ARGUMENT_DEFINITION")))
+      (22 (equal w "INPUT_FIELD_DEFINITION"))
+      (else nil)))
+
+  ;; Parses DirectiveLocation (| DirectiveLocation)*.
+  (def- p-locations ((c FastPx) (st i64) (cnt i64) (acc (list str))) -> (values (list str) i64 i64 str)
+    (bind ((name str) (st1 i64) (cnt1 i64) (e1 str)) (g-name c st cnt)
+      (cond
+        ((fx< st1 0) (values nil -1 0 e1))
+        ((not (g-location? name)) (values nil -1 0 (g-err c (g-pos st) (cat "Unexpected Name \"" (g-clip name) "\""))))
+        ((fx= (g-peek c st1) 124)
+         (bind ((st2 i64) (e2 str)) (g-adv c st1 (fx+ (g-pos st1) 1))
+           (if (fx< st2 0) (values nil -1 0 e2) (p-locations c st2 cnt1 (cons name acc)))))
+        (t (values (reverse (cons name acc)) st1 cnt1 "")))))
 
   ;; Parses root operation type definitions up to '}'.
-  (def- p-optypes ((c FastPx) (st i64) (cnt i64) (acc (list ast/GOpType))) -> (values (list ast/GOpType) i64 i64)
+  (def- p-optypes ((c FastPx) (st i64) (cnt i64) (acc (list ast/GOpType))) -> (values (list ast/GOpType) i64 i64 str)
     (let ((k (g-op-kind c st)))
       (if (fx< k 0)
-        (expected (fastpx-px c) st "operation type")
-        (bind (ty st1 cnt1) (g-name c (g-expect c (g-adv c st (fx+ (g-pos st) (len (op-word k)))) 58 "\":\"") (g-nodes+ c st cnt 2))
-          (let ((acc2 (cons (ast/make-goptype k ty) acc)))
-            (if (fx= (g-peek c st1) 125)
-              (values (reverse acc2) (g-adv c st1 (fx+ (g-pos st1) 1)) cnt1)
-              (p-optypes c st1 cnt1 acc2)))))))
+        (values nil -1 0 (g-expected c st "operation type"))
+        (bind ((st0 i64) (e0 str)) (g-adv c st (fx+ (g-pos st) (len (op-word k))))
+          (if (fx< st0 0) (values nil -1 0 e0)
+            (bind ((stc i64) (ec str)) (g-expect c st0 58 "\":\"")
+              (if (fx< stc 0) (values nil -1 0 ec)
+                (let ((cnt0 (g-nodes+ c cnt 2)))
+                  (if (fx< cnt0 0) (values nil -1 0 (g-err-limit c (g-pos st) "max-nodes" (fastpx-nodes c)))
+                    (bind ((ty str) (st1 i64) (cnt1 i64) (e1 str)) (g-name c stc cnt0)
+                      (if (fx< st1 0) (values nil -1 0 e1)
+                        (let ((acc2 (cons (ast/make-goptype k ty) acc)))
+                          (if (fx= (g-peek c st1) 125)
+                            (bind ((st2 i64) (e2 str)) (g-adv c st1 (fx+ (g-pos st1) 1))
+                              (if (fx< st2 0) (values nil -1 0 e2) (values (reverse acc2) st2 cnt1 "")))
+                            (p-optypes c st1 cnt1 acc2))))))))))))))
 
   ;; Parses input value definitions (arguments or input fields) up to close.
   (def- p-input-vals ((c FastPx) (st i64) (cnt i64) (d i64) (close i64) (acc (list ast/GInputVal)))
-                      -> (values (list ast/GInputVal) i64 i64)
-    (bind (desc st1 cnt1) (p-desc c st (g-nodes+ c st cnt 1))
-      (bind (name st2 cnt2) (g-name c st1 cnt1)
-        (bind (ty st3 cnt3) (p-type c (g-expect c st2 58 "\":\"") cnt2 d)
-          (bind (dv st4 cnt4) (p-default c st3 cnt3 d)
-            (bind (dirs st5 cnt5) (p-dirs c st4 cnt4 d t 0 nil)
-              (let ((acc2 (cons (ast/make-ginputval desc name ty dv dirs) acc)))
-                (if (fx= (g-peek c st5) close)
-                  (values (reverse acc2) (g-adv c st5 (fx+ (g-pos st5) 1)) cnt5)
-                  (p-input-vals c st5 cnt5 d close acc2)))))))))
+      -> (values (list ast/GInputVal) i64 i64 str)
+    (let ((cnt0 (g-nodes+ c cnt 1)))
+      (if (fx< cnt0 0) (values nil -1 0 (g-err-limit c (g-pos st) "max-nodes" (fastpx-nodes c)))
+        (bind ((desc ast/GDesc) (st1 i64) (cnt1 i64) (e1 str)) (p-desc c st cnt0)
+          (if (fx< st1 0) (values nil -1 0 e1)
+            (bind ((name str) (st2 i64) (cnt2 i64) (e2 str)) (g-name c st1 cnt1)
+              (if (fx< st2 0) (values nil -1 0 e2)
+                (bind ((stc i64) (ec str)) (g-expect c st2 58 "\":\"")
+                  (if (fx< stc 0) (values nil -1 0 ec)
+                    (bind ((ty ast/GType) (st3 i64) (cnt3 i64) (e3 str)) (p-type c stc cnt2 d)
+                      (if (fx< st3 0) (values nil -1 0 e3)
+                        (bind ((dv (res/Option ast/GVal)) (st4 i64) (cnt4 i64) (e4 str)) (p-default c st3 cnt3 d)
+                          (if (fx< st4 0) (values nil -1 0 e4)
+                            (bind ((dirs (list ast/GDir)) (st5 i64) (cnt5 i64) (e5 str)) (p-dirs c st4 cnt4 d t 0 nil)
+                              (if (fx< st5 0) (values nil -1 0 e5)
+                                (let ((acc2 (cons (ast/make-ginputval desc name ty dv dirs) acc)))
+                                  (if (fx= (g-peek c st5) close)
+                                    (bind ((st6 i64) (e6 str)) (g-adv c st5 (fx+ (g-pos st5) 1))
+                                      (if (fx< st6 0) (values nil -1 0 e6) (values (reverse acc2) st6 cnt5 "")))
+                                    (p-input-vals c st5 cnt5 d close acc2))))))))))))))))))
 
   ;; Parses an optional bracketed list of input value definitions.
-  (def- p-input-block ((c FastPx) (st i64) (cnt i64) (d i64) (b i64) (close i64)) -> (values (list ast/GInputVal) i64 i64)
+  (def- p-input-block ((c FastPx) (st i64) (cnt i64) (d i64) (b i64) (close i64))
+      -> (values (list ast/GInputVal) i64 i64 str)
     (if (fx= (g-peek c st) b)
-      (p-input-vals c (g-open c st b (if (fx= b 40) "\"(\"" "\"{\"") d) cnt (fx+ d 1) close nil)
-      (values nil st cnt)))
+      (bind ((st1 i64) (e1 str)) (g-open c st b (if (fx= b 40) "\"(\"" "\"{\"") d)
+        (if (fx< st1 0) (values nil -1 0 e1) (p-input-vals c st1 cnt (fx+ d 1) close nil)))
+      (values nil st cnt "")))
 
   ;; Parses field definitions up to '}'.
-  (def- p-field-defs ((c FastPx) (st i64) (cnt i64) (acc (list ast/GFieldDef))) -> (values (list ast/GFieldDef) i64 i64)
-    (bind (desc st1 cnt1) (p-desc c st (g-nodes+ c st cnt 1))
-      (bind (name st2 cnt2) (g-name c st1 cnt1)
-        (bind (args st3 cnt3) (p-input-block c st2 cnt2 1 40 41)
-          (bind (ty st4 cnt4) (p-type c (g-expect c st3 58 "\":\"") cnt3 1)
-            (bind (dirs st5 cnt5) (p-dirs c st4 cnt4 1 t 0 nil)
-              (let ((acc2 (cons (ast/make-gfielddef desc name args ty dirs) acc)))
-                (if (fx= (g-peek c st5) 125)
-                  (values (reverse acc2) (g-adv c st5 (fx+ (g-pos st5) 1)) cnt5)
-                  (p-field-defs c st5 cnt5 acc2)))))))))
+  (def- p-field-defs ((c FastPx) (st i64) (cnt i64) (acc (list ast/GFieldDef))) -> (values (list ast/GFieldDef) i64 i64 str)
+    (let ((cnt0 (g-nodes+ c cnt 1)))
+      (if (fx< cnt0 0) (values nil -1 0 (g-err-limit c (g-pos st) "max-nodes" (fastpx-nodes c)))
+        (bind ((desc ast/GDesc) (st1 i64) (cnt1 i64) (e1 str)) (p-desc c st cnt0)
+          (if (fx< st1 0) (values nil -1 0 e1)
+            (bind ((name str) (st2 i64) (cnt2 i64) (e2 str)) (g-name c st1 cnt1)
+              (if (fx< st2 0) (values nil -1 0 e2)
+                (bind ((args (list ast/GInputVal)) (st3 i64) (cnt3 i64) (e3 str)) (p-input-block c st2 cnt2 1 40 41)
+                  (if (fx< st3 0) (values nil -1 0 e3)
+                    (bind ((stc i64) (ec str)) (g-expect c st3 58 "\":\"")
+                      (if (fx< stc 0) (values nil -1 0 ec)
+                        (bind ((ty ast/GType) (st4 i64) (cnt4 i64) (e4 str)) (p-type c stc cnt3 1)
+                          (if (fx< st4 0) (values nil -1 0 e4)
+                            (bind ((dirs (list ast/GDir)) (st5 i64) (cnt5 i64) (e5 str)) (p-dirs c st4 cnt4 1 t 0 nil)
+                              (if (fx< st5 0) (values nil -1 0 e5)
+                                (let ((acc2 (cons (ast/make-gfielddef desc name args ty dirs) acc)))
+                                  (if (fx= (g-peek c st5) 125)
+                                    (bind ((st6 i64) (e6 str)) (g-adv c st5 (fx+ (g-pos st5) 1))
+                                      (if (fx< st6 0) (values nil -1 0 e6) (values (reverse acc2) st6 cnt5 "")))
+                                    (p-field-defs c st5 cnt5 acc2))))))))))))))))))
 
   ;; Parses enum value definitions up to '}'; true, false and null are reserved.
-  (def- p-enum-vals ((c FastPx) (st i64) (cnt i64) (acc (list ast/GEnumVal))) -> (values (list ast/GEnumVal) i64 i64)
-    (bind (desc st1 cnt1) (p-desc c st (g-nodes+ c st cnt 1))
-      (if (or (g-kw? c st1 "true") (g-kw? c st1 "false") (g-kw? c st1 "null"))
-        (fail (fastpx-px c) (g-pos st1) (cat (tok-desc (fastpx-px c) (g-pos st1)) " is reserved and cannot be used for an enum value"))
-        (bind (name st2 cnt2) (g-name c st1 cnt1)
-          (bind (dirs st3 cnt3) (p-dirs c st2 cnt2 1 t 0 nil)
-            (let ((acc2 (cons (ast/make-genumval desc name dirs) acc)))
-              (if (fx= (g-peek c st3) 125)
-                (values (reverse acc2) (g-adv c st3 (fx+ (g-pos st3) 1)) cnt3)
-                (p-enum-vals c st3 cnt3 acc2))))))))
+  (def- p-enum-vals ((c FastPx) (st i64) (cnt i64) (acc (list ast/GEnumVal))) -> (values (list ast/GEnumVal) i64 i64 str)
+    (let ((cnt0 (g-nodes+ c cnt 1)))
+      (if (fx< cnt0 0)
+        (values nil -1 0 (g-err-limit c (g-pos st) "max-nodes" (fastpx-nodes c)))
+        (bind ((desc ast/GDesc) (st1 i64) (cnt1 i64) (e1 str)) (p-desc c st cnt0)
+          (cond
+            ((fx< st1 0) (values nil -1 0 e1))
+            ((or (g-kw? c st1 "true") (g-kw? c st1 "false") (g-kw? c st1 "null"))
+             (values nil -1 0 (g-err c (g-pos st1) (cat (g-tok-desc c (g-pos st1)) " is reserved and cannot be used for an enum value"))))
+            (t
+             (bind ((name str) (st2 i64) (cnt2 i64) (e2 str)) (g-name c st1 cnt1)
+               (if (fx< st2 0) (values nil -1 0 e2)
+                 (bind ((dirs (list ast/GDir)) (st3 i64) (cnt3 i64) (e3 str)) (p-dirs c st2 cnt2 1 t 0 nil)
+                   (if (fx< st3 0) (values nil -1 0 e3)
+                     (let ((acc2 (cons (ast/make-genumval desc name dirs) acc)))
+                       (if (fx= (g-peek c st3) 125)
+                         (bind ((st4 i64) (e4 str)) (g-adv c st3 (fx+ (g-pos st3) 1))
+                           (if (fx< st4 0) (values nil -1 0 e4) (values (reverse acc2) st4 cnt3 "")))
+                         (p-enum-vals c st3 cnt3 acc2)))))))))))))
 
-  ;; Parses a type system definition or extension whose keyword is the current token.
-  (def- p-type-system ((c FastPx) (st i64) (cnt i64) (desc ast/GDesc) (ext bool)) -> (values ast/GDef i64 i64)
-    (let ((px (fastpx-px c)))
-      (cond
-        ((g-kw? c st "schema")
-         (bind (dirs st1 cnt1) (p-dirs c (g-adv c st (fx+ (g-pos st) 6)) (g-nodes+ c st cnt 1) 0 t 0 nil)
-           (bind (ops st2 cnt2) (cond ((fx= (g-peek c st1) 123) (p-optypes c (g-open c st1 123 "\"{\"" 0) cnt1 nil))
-                                  ((not ext) (expected px st1 "\"{\""))
-                                  (t (values nil st1 cnt1)))
-             (values (ast/DSchema ext desc dirs ops) (ext-check px st2 (and ext (null dirs) (null ops))) cnt2))))
-        ((g-kw? c st "scalar")
-         (bind (name st1 cnt1) (g-name c (g-adv c st (fx+ (g-pos st) 6)) (g-nodes+ c st cnt 1))
-           (bind (dirs st2 cnt2) (p-dirs c st1 cnt1 0 t 0 nil)
-             (values (ast/DScalar ext desc name dirs) (ext-check px st2 (and ext (null dirs))) cnt2))))
-        ((or (g-kw? c st "type") (g-kw? c st "interface"))
-         (let ((iface (g-kw? c st "interface")))
-           (bind (name st1 cnt1) (g-name c (g-adv c st (fx+ (g-pos st) (if iface 9 4))) (g-nodes+ c st cnt 1))
-             (bind (ifs st2 cnt2) (if (g-kw? c st1 "implements")
-                                    (p-delimited px (opt-byte px (g-adv c st1 (fx+ (g-pos st1) 10)) 38) cnt1 38 nil)
-                                    (values nil st1 cnt1))
-               (bind (dirs st3 cnt3) (p-dirs c st2 cnt2 0 t 0 nil)
-                 (bind (fields st4 cnt4) (if (fx= (g-peek c st3) 123) (p-field-defs c (g-open c st3 123 "\"{\"" 0) cnt3 nil)
-                                           (values nil st3 cnt3))
-                   (values (ast/DObject ext iface desc name ifs dirs fields)
-                     (ext-check px st4 (and ext (null ifs) (null dirs) (null fields))) cnt4)))))))
-        ((g-kw? c st "union")
-         (bind (name st1 cnt1) (g-name c (g-adv c st (fx+ (g-pos st) 5)) (g-nodes+ c st cnt 1))
-           (bind (dirs st2 cnt2) (p-dirs c st1 cnt1 0 t 0 nil)
-             (bind (types st3 cnt3) (if (fx= (g-peek c st2) 61)
-                                      (p-delimited px (opt-byte px (g-adv c st2 (fx+ (g-pos st2) 1)) 124) cnt2 124 nil)
-                                      (values nil st2 cnt2))
-               (values (ast/DUnion ext desc name dirs types) (ext-check px st3 (and ext (null dirs) (null types))) cnt3)))))
-        ((g-kw? c st "enum")
-         (bind (name st1 cnt1) (g-name c (g-adv c st (fx+ (g-pos st) 4)) (g-nodes+ c st cnt 1))
-           (bind (dirs st2 cnt2) (p-dirs c st1 cnt1 0 t 0 nil)
-             (bind (vals st3 cnt3) (if (fx= (g-peek c st2) 123) (p-enum-vals c (g-open c st2 123 "\"{\"" 0) cnt2 nil)
-                                     (values nil st2 cnt2))
-               (values (ast/DEnum ext desc name dirs vals) (ext-check px st3 (and ext (null dirs) (null vals))) cnt3)))))
-        ((g-kw? c st "input")
-         (bind (name st1 cnt1) (g-name c (g-adv c st (fx+ (g-pos st) 5)) (g-nodes+ c st cnt 1))
-           (bind (dirs st2 cnt2) (p-dirs c st1 cnt1 0 t 0 nil)
-             (bind (fields st3 cnt3) (p-input-block c st2 cnt2 0 123 125)
-               (values (ast/DInput ext desc name dirs fields) (ext-check px st3 (and ext (null dirs) (null fields))) cnt3)))))
-        ((and (not ext) (g-kw? c st "directive"))
-         (bind (name st1 cnt1) (g-name c (g-expect c (g-adv c st (fx+ (g-pos st) 9)) 64 "\"@\"") (g-nodes+ c st cnt 1))
-           (bind (args st2 cnt2) (p-input-block c st1 cnt1 0 40 41)
-             (let* ((rep (g-kw? c st2 "repeatable"))
-                    (st3 (opt-byte px (g-expect-kw c (if rep (g-adv c st2 (fx+ (g-pos st2) 10)) st2) "on") 124)))
-               (bind (locs st4 cnt4) (p-locations px st3 cnt2 nil)
-                 (values (ast/DDirective desc name args rep locs) st4 cnt4))))))
-        (t (fail px (g-pos st) (cat "Unexpected " (tok-desc px (g-pos st))))))))
+  ;; Returns (values def st cnt "") or fails when an extension adds nothing.
+  (def- finish-ext ((c FastPx) (def ast/GDef) (st i64) (cnt i64) (empty bool)) -> (values ast/GDef i64 i64 str)
+    (if empty
+      (values (no-def) -1 0 (g-err c (g-pos st) (cat "Unexpected " (g-tok-desc c (g-pos st)))))
+      (values def st cnt "")))
+
+  ;; Parses schema / scalar / union / enum / input type system definitions or extensions.
+  (def- p-ts-schema ((c FastPx) (st i64) (cnt i64) (desc ast/GDesc) (ext bool)) -> (values ast/GDef i64 i64 str)
+    (bind ((st0 i64) (e0 str)) (g-adv c st (fx+ (g-pos st) 6))
+      (if (fx< st0 0) (values (no-def) -1 0 e0)
+        (let ((cnt0 (g-nodes+ c cnt 1)))
+          (if (fx< cnt0 0) (values (no-def) -1 0 (g-err-limit c (g-pos st) "max-nodes" (fastpx-nodes c)))
+            (bind ((dirs (list ast/GDir)) (st1 i64) (cnt1 i64) (e1 str)) (p-dirs c st0 cnt0 0 t 0 nil)
+              (if (fx< st1 0) (values (no-def) -1 0 e1)
+                (bind ((ops (list ast/GOpType)) (st2 i64) (cnt2 i64) (e2 str))
+                      (cond
+                        ((fx= (g-peek c st1) 123)
+                         (bind ((so i64) (eo str)) (g-open c st1 123 "\"{\"" 0)
+                           (if (fx< so 0) (values nil -1 0 eo) (p-optypes c so cnt1 nil))))
+                        ((not ext) (values nil -1 0 (g-expected c st1 "\"{\"")))
+                        (t (values nil st1 cnt1 "")))
+                  (if (fx< st2 0) (values (no-def) -1 0 e2)
+                    (finish-ext c (ast/DSchema ext desc dirs ops) st2 cnt2 (and ext (null dirs) (null ops))))))))))))
+
+  ;; Parses an object or interface type definition or extension.
+  (def- p-ts-object ((c FastPx) (st i64) (cnt i64) (desc ast/GDesc) (ext bool) (iface bool)) -> (values ast/GDef i64 i64 str)
+    (bind ((st0 i64) (e0 str)) (g-adv c st (fx+ (g-pos st) (if iface 9 4)))
+      (if (fx< st0 0) (values (no-def) -1 0 e0)
+        (let ((cnt0 (g-nodes+ c cnt 1)))
+          (if (fx< cnt0 0) (values (no-def) -1 0 (g-err-limit c (g-pos st) "max-nodes" (fastpx-nodes c)))
+            (bind ((name str) (st1 i64) (cnt1 i64) (e1 str)) (g-name c st0 cnt0)
+              (if (fx< st1 0) (values (no-def) -1 0 e1)
+                (bind ((ifs (list str)) (st2 i64) (cnt2 i64) (e2 str))
+                      (if (g-kw? c st1 "implements")
+                        (bind ((si i64) (ei str)) (g-adv c st1 (fx+ (g-pos st1) 10))
+                          (if (fx< si 0) (values nil -1 0 ei)
+                            (bind ((sa i64) (ea str)) (g-opt-byte c si 38)
+                              (if (fx< sa 0) (values nil -1 0 ea) (p-delimited c sa cnt1 38 nil)))))
+                        (values nil st1 cnt1 ""))
+                  (if (fx< st2 0) (values (no-def) -1 0 e2)
+                    (bind ((dirs (list ast/GDir)) (st3 i64) (cnt3 i64) (e3 str)) (p-dirs c st2 cnt2 0 t 0 nil)
+                      (if (fx< st3 0) (values (no-def) -1 0 e3)
+                        (bind ((fields (list ast/GFieldDef)) (st4 i64) (cnt4 i64) (e4 str))
+                              (if (fx= (g-peek c st3) 123)
+                                (bind ((so i64) (eo str)) (g-open c st3 123 "\"{\"" 0)
+                                  (if (fx< so 0) (values nil -1 0 eo) (p-field-defs c so cnt3 nil)))
+                                (values nil st3 cnt3 ""))
+                          (if (fx< st4 0) (values (no-def) -1 0 e4)
+                            (finish-ext c (ast/DObject ext iface desc name ifs dirs fields) st4 cnt4
+                              (and ext (null ifs) (null dirs) (null fields))))))))))))))))
+
+  ;; Parses a directive definition.
+  (def- p-ts-directive ((c FastPx) (st i64) (cnt i64) (desc ast/GDesc)) -> (values ast/GDef i64 i64 str)
+    (bind ((st0 i64) (e0 str)) (g-adv c st (fx+ (g-pos st) 9))
+      (if (fx< st0 0) (values (no-def) -1 0 e0)
+        (bind ((sta i64) (ea str)) (g-expect c st0 64 "\"@\"")
+          (if (fx< sta 0) (values (no-def) -1 0 ea)
+            (let ((cnt0 (g-nodes+ c cnt 1)))
+              (if (fx< cnt0 0) (values (no-def) -1 0 (g-err-limit c (g-pos st) "max-nodes" (fastpx-nodes c)))
+                (bind ((name str) (st1 i64) (cnt1 i64) (e1 str)) (g-name c sta cnt0)
+                  (if (fx< st1 0) (values (no-def) -1 0 e1)
+                    (bind ((args (list ast/GInputVal)) (st2 i64) (cnt2 i64) (e2 str)) (p-input-block c st1 cnt1 0 40 41)
+                      (if (fx< st2 0) (values (no-def) -1 0 e2)
+                        (let ((rep (g-kw? c st2 "repeatable")))
+                          (bind ((str0 i64) (er0 str)) (if rep (g-adv c st2 (fx+ (g-pos st2) 10)) (values st2 ""))
+                            (if (fx< str0 0) (values (no-def) -1 0 er0)
+                              (bind ((ston i64) (eon str)) (g-expect-kw c str0 "on")
+                                (if (fx< ston 0) (values (no-def) -1 0 eon)
+                                  (bind ((st3 i64) (e3 str)) (g-opt-byte c ston 124)
+                                    (if (fx< st3 0) (values (no-def) -1 0 e3)
+                                      (bind ((locs (list str)) (st4 i64) (cnt4 i64) (e4 str)) (p-locations c st3 cnt2 nil)
+                                        (if (fx< st4 0) (values (no-def) -1 0 e4)
+                                          (values (ast/DDirective desc name args rep locs) st4 cnt4 "")))))))))))))))))))))
+
+  ;; Parses scalar, union, enum, or input definitions/extensions (kind 0=scalar, 1=union, 2=enum, 3=input).
+  (def- p-ts-named ((c FastPx) (st i64) (cnt i64) (desc ast/GDesc) (ext bool) (kw-len i64) (kind i64))
+      -> (values ast/GDef i64 i64 str)
+    (bind ((st0 i64) (e0 str)) (g-adv c st (fx+ (g-pos st) kw-len))
+      (if (fx< st0 0) (values (no-def) -1 0 e0)
+        (let ((cnt0 (g-nodes+ c cnt 1)))
+          (if (fx< cnt0 0) (values (no-def) -1 0 (g-err-limit c (g-pos st) "max-nodes" (fastpx-nodes c)))
+            (bind ((name str) (st1 i64) (cnt1 i64) (e1 str)) (g-name c st0 cnt0)
+              (if (fx< st1 0) (values (no-def) -1 0 e1)
+                (bind ((dirs (list ast/GDir)) (st2 i64) (cnt2 i64) (e2 str)) (p-dirs c st1 cnt1 0 t 0 nil)
+                  (if (fx< st2 0) (values (no-def) -1 0 e2)
+                    (case kind
+                      ((0) (finish-ext c (ast/DScalar ext desc name dirs) st2 cnt2 (and ext (null dirs))))
+                      ((1)
+                       (bind ((types (list str)) (st3 i64) (cnt3 i64) (e3 str))
+                             (if (fx= (g-peek c st2) 61)
+                               (bind ((sa i64) (ea str)) (g-adv c st2 (fx+ (g-pos st2) 1))
+                                 (if (fx< sa 0) (values nil -1 0 ea)
+                                   (bind ((sb i64) (eb str)) (g-opt-byte c sa 124)
+                                     (if (fx< sb 0) (values nil -1 0 eb) (p-delimited c sb cnt2 124 nil)))))
+                               (values nil st2 cnt2 ""))
+                         (if (fx< st3 0) (values (no-def) -1 0 e3)
+                           (finish-ext c (ast/DUnion ext desc name dirs types) st3 cnt3 (and ext (null dirs) (null types))))))
+                      ((2)
+                       (bind ((vals (list ast/GEnumVal)) (st3 i64) (cnt3 i64) (e3 str))
+                             (if (fx= (g-peek c st2) 123)
+                               (bind ((so i64) (eo str)) (g-open c st2 123 "\"{\"" 0)
+                                 (if (fx< so 0) (values nil -1 0 eo) (p-enum-vals c so cnt2 nil)))
+                               (values nil st2 cnt2 ""))
+                         (if (fx< st3 0) (values (no-def) -1 0 e3)
+                           (finish-ext c (ast/DEnum ext desc name dirs vals) st3 cnt3 (and ext (null dirs) (null vals))))))
+                      (else
+                       (bind ((fields (list ast/GInputVal)) (st3 i64) (cnt3 i64) (e3 str)) (p-input-block c st2 cnt2 0 123 125)
+                         (if (fx< st3 0) (values (no-def) -1 0 e3)
+                           (finish-ext c (ast/DInput ext desc name dirs fields) st3 cnt3 (and ext (null dirs) (null fields))))))))))))))))
+
+  ;; Dispatches a type system definition or extension whose keyword is the current token.
+  (def- p-type-system ((c FastPx) (st i64) (cnt i64) (desc ast/GDesc) (ext bool)) -> (values ast/GDef i64 i64 str)
+    (cond
+      ((g-kw? c st "schema") (p-ts-schema c st cnt desc ext))
+      ((g-kw? c st "scalar") (p-ts-named c st cnt desc ext 6 0))
+      ((g-kw? c st "type") (p-ts-object c st cnt desc ext nil))
+      ((g-kw? c st "interface") (p-ts-object c st cnt desc ext t))
+      ((g-kw? c st "union") (p-ts-named c st cnt desc ext 5 1))
+      ((g-kw? c st "enum") (p-ts-named c st cnt desc ext 4 2))
+      ((g-kw? c st "input") (p-ts-named c st cnt desc ext 5 3))
+      ((and (not ext) (g-kw? c st "directive")) (p-ts-directive c st cnt desc))
+      (t (values (no-def) -1 0 (g-err c (g-pos st) (cat "Unexpected " (g-tok-desc c (g-pos st))))))))
 
   ;; Parses one Definition via first-byte dispatch (descriptions only on type system definitions).
-  (def- p-definition ((c FastPx) (st i64) (cnt i64)) -> (values ast/GDef i64 i64)
-    (let ((b (g-peek c st))
-          (px (fastpx-px c)))
+  (def- p-definition ((c FastPx) (st i64) (cnt i64)) -> (values ast/GDef i64 i64 str)
+    (let ((b (g-peek c st)))
       (case b
         ((123) (p-operation c st cnt))
         ((34)
-         (bind (desc st1 cnt1) (p-desc c st cnt)
+         (bind ((desc ast/GDesc) (st1 i64) (cnt1 i64) (e1 str)) (p-desc c st cnt)
            (cond
+             ((fx< st1 0) (values (no-def) -1 0 e1))
              ((g-ts-kw? c st1) (p-type-system c st1 cnt1 desc nil))
              ((g-ns? (g-peek c st1))
-              (fail px (g-pos st) "Unexpected description, descriptions are supported only on type definitions"))
-             (t (fail px (g-pos st1) (cat "Unexpected " (tok-desc px (g-pos st1))))))))
-        ((113 109) (if (fx>= (g-op-kind c st) 0) (p-operation c st cnt) (fail px (g-pos st) (cat "Unexpected " (tok-desc px (g-pos st))))))
-        ((102) (if (g-kw? c st "fragment") (p-fragment c st cnt) (fail px (g-pos st) (cat "Unexpected " (tok-desc px (g-pos st))))))
+              (values (no-def) -1 0 (g-err c (g-pos st) "Unexpected description, descriptions are supported only on type definitions")))
+             (t (values (no-def) -1 0 (g-err c (g-pos st1) (cat "Unexpected " (g-tok-desc c (g-pos st1)))))))))
+        ((113 109)
+         (if (fx>= (g-op-kind c st) 0) (p-operation c st cnt)
+           (values (no-def) -1 0 (g-err c (g-pos st) (cat "Unexpected " (g-tok-desc c (g-pos st)))))))
+        ((102)
+         (if (g-kw? c st "fragment") (p-fragment c st cnt)
+           (values (no-def) -1 0 (g-err c (g-pos st) (cat "Unexpected " (g-tok-desc c (g-pos st)))))))
         ((115)
          (cond
            ((or (g-kw? c st "schema") (g-kw? c st "scalar")) (p-type-system c st cnt (ast/NoDesc) nil))
            ((g-kw? c st "subscription") (p-operation c st cnt))
-           (t (fail px (g-pos st) (cat "Unexpected " (tok-desc px (g-pos st)))))))
+           (t (values (no-def) -1 0 (g-err c (g-pos st) (cat "Unexpected " (g-tok-desc c (g-pos st))))))))
         ((101)
          (cond
            ((g-kw? c st "enum") (p-type-system c st cnt (ast/NoDesc) nil))
            ((g-kw? c st "extend")
-            (let ((st1 (g-adv c st (fx+ (g-pos st) 6))))
-              (if (and (g-ts-kw? c st1) (not (g-kw? c st1 "directive")))
-                (p-type-system c st1 cnt (ast/NoDesc) t)
-                (fail px (g-pos st1) (cat "Unexpected " (tok-desc px (g-pos st1)))))))
-           (t (fail px (g-pos st) (cat "Unexpected " (tok-desc px (g-pos st)))))))
+            (bind ((st1 i64) (e1 str)) (g-adv c st (fx+ (g-pos st) 6))
+              (cond
+                ((fx< st1 0) (values (no-def) -1 0 e1))
+                ((and (g-ts-kw? c st1) (not (g-kw? c st1 "directive"))) (p-type-system c st1 cnt (ast/NoDesc) t))
+                (t (values (no-def) -1 0 (g-err c (g-pos st1) (cat "Unexpected " (g-tok-desc c (g-pos st1)))))))))
+           (t (values (no-def) -1 0 (g-err c (g-pos st) (cat "Unexpected " (g-tok-desc c (g-pos st))))))))
         ((116 105 117 100)
          (if (g-ts-kw? c st)
            (p-type-system c st cnt (ast/NoDesc) nil)
-           (fail px (g-pos st) (cat "Unexpected " (tok-desc px (g-pos st))))))
-        (else (fail px (g-pos st) (cat "Unexpected " (tok-desc px (g-pos st))))))))
+           (values (no-def) -1 0 (g-err c (g-pos st) (cat "Unexpected " (g-tok-desc c (g-pos st)))))))
+        (else (values (no-def) -1 0 (g-err c (g-pos st) (cat "Unexpected " (g-tok-desc c (g-pos st)))))))))
 
   ;; Parses definitions until EOF.
-  (def- p-defs ((c FastPx) (st i64) (cnt i64) (acc (list ast/GDef))) -> (values (list ast/GDef) i64 i64)
+  (def- p-defs ((c FastPx) (st i64) (cnt i64) (acc (list ast/GDef))) -> (values (list ast/GDef) i64 i64 str)
     (if (fx>= (g-pos st) (fastpx-n c))
-      (values (reverse acc) st cnt)
-      (bind (def st1 cnt1) (p-definition c st cnt)
-        (p-defs c st1 cnt1 (cons def acc)))))
+      (values (reverse acc) st cnt "")
+      (bind ((def ast/GDef) (st1 i64) (cnt1 i64) (e1 str)) (p-definition c st cnt)
+        (if (fx< st1 0) (values nil -1 0 e1) (p-defs c st1 cnt1 (cons def acc))))))
 
-  ;; Parses a whole document under o, after the O(1) byte-cap check.
+  ;; Parses a whole document under o, after the O(1) byte-cap check (100% pure, zero catch-return).
   (def- parse-src ((s str) (o GqlOpts)) -> (res/Result GqlDoc str)
     (let ((n (len s)))
       (if (fx> n (gqlopts-cap-bytes o))
         (res/Err (cat "graphql: input exceeds max-bytes (" (str (gqlopts-cap-bytes o)) ")"))
-        (catch-return
-          (let* ((toks (gqlopts-cap-tokens o)) (dep (gqlopts-cap-depth o)) (nds (gqlopts-cap-nodes o))
-                 (als (gqlopts-cap-aliases o)) (drs (gqlopts-cap-dirs o))
-                 (px (make-px s n toks dep nds als drs))
-                 (c (make-fastpx px s n toks dep nds als drs))
-                 (p0 (skip-ignored px s 0 n)))
-            (if (fx>= p0 n)
-              (fail px p0 "Unexpected <EOF>")
-              (bind (defs st cnt) (p-defs c p0 (g-nodes+ c p0 0 1) nil)
-                (res/Ok (make-gqldoc defs)))))))))
+        (let ((c (make-fastpx s n (gqlopts-cap-tokens o) (gqlopts-cap-depth o)
+                              (gqlopts-cap-nodes o) (gqlopts-cap-aliases o) (gqlopts-cap-dirs o))))
+          (bind ((p0 i64) (e0 str)) (g-skip-ignored c s 0 n)
+            (cond
+              ((fx< p0 0) (res/Err e0))
+              ((fx>= p0 n) (res/Err (g-err c p0 "Unexpected <EOF>")))
+              (t (let ((cnt0 (g-nodes+ c 0 1)))
+                   (if (fx< cnt0 0)
+                     (res/Err (g-err-limit c p0 "max-nodes" (fastpx-nodes c)))
+                     (bind ((defs (list ast/GDef)) (st1 i64) (_cnt i64) (e1 str)) (p-defs c p0 cnt0 nil)
+                       (if (fx< st1 0) (res/Err e1) (res/Ok (make-gqldoc defs)))))))))))))
 
   ;; Parses src under o; a non-string returns an error rather than raising.
   (def (gql-parse-opts a) ((src a) (o GqlOpts)) -> (res/Result GqlDoc str)
-    (if (stringp src) (parse-src (str src) o) (res/Err "graphql: input must be a string")))
+    (if (stringp src) (parse-src (cast src) o) (res/Err "graphql: input must be a string")))
 
   ;; Parses src under the default limits.
   (def (gql-parse a) ((src a)) -> (res/Result GqlDoc str)
@@ -642,30 +1419,11 @@
 
   ;; ---------------------------------------------------------------------------
   ;; Security analysis: expanded depth, fields, aliases, directives and complexity in O(V + E)
+  ;; (unboxed 5-value accumulators: zero per-node GqlAnalysis struct allocations!)
   ;; ---------------------------------------------------------------------------
 
   ;; Expanded metrics: depth (deepest field chain), fields, aliases, directive applications and complexity.
   (struct GqlAnalysis (depth i64) (fields i64) (aliases i64) (directives i64) (complexity i64))
-
-  ;; Metrics of an empty selection set.
-  (def- zero-metrics () -> GqlAnalysis
-    (make-gqlanalysis 0 0 0 0 0))
-
-  ;; Adds k directive applications.
-  (def- add-dirs ((m GqlAnalysis) (k i64)) -> GqlAnalysis
-    (if (fx= k 0) m (gqlanalysis-with-directives m (s+ k (gqlanalysis-directives m)))))
-
-  ;; Sibling combination: depth by maximum, every count by saturating sum.
-  (def- m-join ((a GqlAnalysis) (b GqlAnalysis)) -> GqlAnalysis
-    (make-gqlanalysis (imax (gqlanalysis-depth a) (gqlanalysis-depth b)) (s+ (gqlanalysis-fields a) (gqlanalysis-fields b))
-      (s+ (gqlanalysis-aliases a) (gqlanalysis-aliases b)) (s+ (gqlanalysis-directives a) (gqlanalysis-directives b))
-      (s+ (gqlanalysis-complexity a) (gqlanalysis-complexity b))))
-
-  ;; Per-metric maximum over operations.
-  (def- m-max ((a GqlAnalysis) (b GqlAnalysis)) -> GqlAnalysis
-    (make-gqlanalysis (imax (gqlanalysis-depth a) (gqlanalysis-depth b)) (imax (gqlanalysis-fields a) (gqlanalysis-fields b))
-      (imax (gqlanalysis-aliases a) (gqlanalysis-aliases b)) (imax (gqlanalysis-directives a) (gqlanalysis-directives b))
-      (imax (gqlanalysis-complexity a) (gqlanalysis-complexity b))))
 
   ;; List multiplier of a field: the largest positive Int literal given as `first` or `last`, else 1.
   (def- mult ((as (list ast/GArg)) (m i64)) -> i64
@@ -674,28 +1432,42 @@
       (let ((a (car as)))
         (mult (cdr as)
           (if (or (equal (ast/garg-name a) "first") (equal (ast/garg-name a) "last"))
-            (match (ast/garg-value a) ((ast/VInt raw) (if (fx= (byte raw 0) 45) m (imax m (int-sat raw 0 0)))) (_ m))
+            (match (ast/garg-value a)
+              ((ast/VInt raw) (if (fx= (byte raw 0) 45) m (imax m (int-sat raw 0 (len raw) 0))))
+              (_ m))
             m)))))
 
-  ;; Metrics of one selection; spreads read the memoized metrics of their fragment.
-  (def- a-sel ((sel ast/GSel) (memo (map str GqlAnalysis))) -> GqlAnalysis
-    (match sel
-      ((ast/SField alias _ args dirs sub)
-       (let ((m (a-sels sub memo (zero-metrics))))
-         (make-gqlanalysis (s+ 1 (gqlanalysis-depth m)) (s+ 1 (gqlanalysis-fields m))
-           (s+ (if (fx> (len alias) 0) 1 0) (gqlanalysis-aliases m)) (s+ (len dirs) (gqlanalysis-directives m))
-           (s+ 1 (s* (mult args 1) (gqlanalysis-complexity m))))))
-      ((ast/SSpread name dirs) (add-dirs (get-or memo name (zero-metrics)) (len dirs)))
-      ((ast/SInline _ dirs sub) (add-dirs (a-sels sub memo (zero-metrics)) (len dirs)))))
-
-  ;; Metrics of a selection set.
-  (def- a-sels ((sels (list ast/GSel)) (memo (map str GqlAnalysis)) (acc GqlAnalysis)) -> GqlAnalysis
-    (if (null sels) acc (a-sels (cdr sels) memo (m-join acc (a-sel (car sels) memo)))))
+  ;; Unboxed selection-set metrics: (values depth fields aliases directives complexity) with zero per-node allocs.
+  (def- a-sels-u ((sels (list ast/GSel)) (memo (&map str GqlAnalysis))
+                  (ad i64) (af i64) (aa i64) (adir i64) (ac i64)) -> (values i64 i64 i64 i64 i64)
+    (if (null sels)
+      (values ad af aa adir ac)
+      (match (car sels)
+        ((ast/SField alias _ args dirs sub)
+         (let ((al (if (fx> (len alias) 0) 1 0)) (dl (if (null dirs) 0 (len dirs))))
+           (if (null sub)
+             (a-sels-u (cdr sels) memo (imax ad 1) (s+ af 1) (s+ aa al) (s+ adir dl) (s+ ac 1))
+             (bind ((sd i64) (sf i64) (sa i64) (sdir i64) (sc i64)) (a-sels-u sub memo 0 0 0 0 0)
+               (let ((m (if (null args) 1 (mult args 1))))
+                 (a-sels-u (cdr sels) memo (imax ad (s+ 1 sd)) (s+ af (s+ 1 sf))
+                           (s+ aa (s+ al sa)) (s+ adir (s+ dl sdir)) (s+ ac (s+ 1 (s* m sc)))))))))
+        ((ast/SSpread name dirs)
+         (let ((dl (if (null dirs) 0 (len dirs))))
+           (if (has memo name)
+             (let ((m (get memo name)))
+               (a-sels-u (cdr sels) memo (imax ad (gqlanalysis-depth m)) (s+ af (gqlanalysis-fields m))
+                         (s+ aa (gqlanalysis-aliases m)) (s+ adir (s+ dl (gqlanalysis-directives m)))
+                         (s+ ac (gqlanalysis-complexity m))))
+             (a-sels-u (cdr sels) memo ad af aa (s+ adir dl) ac))))
+        ((ast/SInline _ dirs sub)
+         (let ((dl (if (null dirs) 0 (len dirs))))
+           (bind ((sd i64) (sf i64) (sa i64) (sdir i64) (sc i64)) (a-sels-u sub memo 0 0 0 0 0)
+             (a-sels-u (cdr sels) memo (imax ad sd) (s+ af sf) (s+ aa sa) (s+ adir (s+ dl sdir)) (s+ ac sc))))))))
 
   ;; Iterative DFS from the root frame over spreads, returning reachable fragments in reverse post-order; state 1
   ;; marks the DFS stack and 2 finished names. An unknown fragment or a cycle is an error.
   (def- a-topo ((stack (list (pair str (list str)))) (last (map str ast/GDef)) (state (!map str i64)) (order (list str)))
-                -> (res/Result (list str) str)
+      -> (res/Result (list str) str)
     (if (null stack)
       (res/Ok order)
       (let* ((fr (car stack)) (f (car fr)) (rem (cdr fr)))
@@ -709,29 +1481,40 @@
                    ((res/Some (ast/DFrag _ _ _ sel)) (a-topo (cons (cons c (spreads-of sel)) stack2) last (put state c 1) order))
                    (_ (res/Err (cat "graphql: unknown fragment " (qn c))))))))))))
 
-  ;; Memoizes fragment metrics children first, so every fragment is measured once (O(V + E) overall).
-  (def- a-memo ((names (list str)) (last (map str ast/GDef)) (memo (map str GqlAnalysis))) -> (map str GqlAnalysis)
+  ;; Memoizes fragment metrics children first into an affine !map, so every fragment is measured once (O(V + E)).
+  (def- a-memo ((names (list str)) (last (map str ast/GDef)) (memo (!map str GqlAnalysis))) -> (map str GqlAnalysis)
     (if (null names)
       memo
-      (a-memo (cdr names) last
-        (match (res/map-get-opt last (car names))
-          ((res/Some (ast/DFrag _ _ dirs sel)) (put memo (car names) (add-dirs (a-sels sel memo (zero-metrics)) (len dirs))))
-          (_ memo)))))
+      (let ((nm (car names)))
+        (match (res/map-get-opt last nm)
+          ((res/Some (ast/DFrag _ _ dirs sel))
+           (bind ((sd i64) (sf i64) (sa i64) (sdir i64) (sc i64)) (a-sels-u sel memo 0 0 0 0 0)
+             (let ((dl (if (null dirs) 0 (len dirs))))
+               (a-memo (cdr names) last (put memo nm (make-gqlanalysis sd sf sa (s+ dl sdir) sc))))))
+          (_ (a-memo (cdr names) last memo))))))
 
-  ;; Maximum metrics over operations.
-  (def- a-ops ((ds (list ast/GDef)) (memo (map str GqlAnalysis)) (acc GqlAnalysis)) -> GqlAnalysis
+  ;; Maximum metrics over operations using unboxed accumulators (allocates only one GqlAnalysis at the end).
+  (def- a-ops-u ((ds (list ast/GDef)) (memo (&map str GqlAnalysis))
+                 (md i64) (mf i64) (ma i64) (mdir i64) (mc i64)) -> GqlAnalysis
     (if (null ds)
-      acc
-      (a-ops (cdr ds) memo
-        (match (car ds) ((ast/DOp _ _ _ dirs sel) (m-max acc (add-dirs (a-sels sel memo (zero-metrics)) (len dirs)))) (_ acc)))))
+      (make-gqlanalysis md mf ma mdir mc)
+      (match (car ds)
+        ((ast/DOp _ _ _ dirs sel)
+         (bind ((sd i64) (sf i64) (sa i64) (sdir i64) (sc i64)) (a-sels-u sel memo 0 0 0 0 0)
+           (let ((dl (if (null dirs) 0 (len dirs))))
+             (a-ops-u (cdr ds) memo (imax md sd) (imax mf sf) (imax ma sa) (imax mdir (s+ dl sdir)) (imax mc sc)))))
+        (_ (a-ops-u (cdr ds) memo md mf ma mdir mc)))))
 
   ;; Expanded per-operation metrics (maximum over operations) with fragments followed through a memoized DAG
   ;; walk, so exponential fragment fan-out costs O(V + E); fragment cycles and unknown fragments are errors.
   (def gql-analyze ((doc GqlDoc)) -> (res/Result GqlAnalysis str)
-    (let* ((ds (gqldoc-defs doc)) (last (last-frags ds (make-map))))
-      (match (a-topo (list (cons "" (op-spreads ds nil))) last (make-map) nil)
-        ((res/Err e) (res/Err e))
-        ((res/Ok order) (res/Ok (a-ops ds (a-memo (reverse order) last (make-map)) (zero-metrics)))))))
+    (let* ((ds (gqldoc-defs doc)) (opsps (op-spreads ds nil)))
+      (if (null opsps)
+        (res/Ok (a-ops-u ds (map) 0 0 0 0 0))
+        (let ((last (last-frags ds (make-map))))
+          (match (a-topo (list (cons "" opsps)) last (make-map) nil)
+            ((res/Err e) (res/Err e))
+            ((res/Ok order) (res/Ok (a-ops-u ds (a-memo (reverse order) last (make-map)) 0 0 0 0 0))))))))
 
   ;; Security limit errors of the analysis against o (none when analysis itself fails; the rules report that).
   (def- limit-errs ((doc GqlDoc) (o GqlOpts)) -> (list str)
@@ -758,8 +1541,7 @@
            e2)))))
 
   ;; Work budget for the schema-free rules: ten steps per allowed AST node, plus a 1,000-step floor.
-  (def- budget-of ((o GqlOpts)) -> i64
-    (fx+ 1000 (fx* 10 (gqlopts-cap-nodes o))))
+  (def- budget-of ((o GqlOpts)) -> i64 (fx+ 1000 (fx* 10 (gqlopts-cap-nodes o))))
 
   ;; Validates doc with the spec rules (work budget from max-nodes) plus the security limits of o: expanded depth,
   ;; fields (max-nodes), aliases and complexity.
