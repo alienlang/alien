@@ -275,8 +275,26 @@ int ampk_exec_cross_attn(const ampk_model *m, const uint32_t *v, uint32_t layer,
 int ampk_exec_audio_encode(ampk_model *m);
 int ampk_exec_vad_step(ampk_model *m);
 
-/* Sampler core (ampk_sample.c), executed under ampk_fenv_call. */
-int ampk_validate_sampling_params(const ampk_sampling *s, uint32_t vocab);
+/* Sampler core (ampk_sample.c), executed under ampk_fenv_call.
+ * Validation helper is static inline so it is never exported outside the library and never
+ * creates a hidden cross-component relocation between ampk_run.c and ampk_sample.c. */
+static inline int ampk_rt_f64_finite(double d) {
+    uint64_t u = 0u;
+    AMPK_MEMCPY(&u, &d, 8u);
+    return (u & 0x7FF0000000000000ull) != 0x7FF0000000000000ull;
+}
+
+static inline int ampk_validate_sampling_params(const ampk_sampling *s, uint32_t vocab) {
+    if (!s || vocab == 0u) return 0;
+    if (!ampk_rt_f64_finite(s->temperature)) return 0;
+    if (!(s->temperature == 0.0 || (s->temperature >= 0.001 && s->temperature <= 100.0))) return 0;
+    if (s->top_k < 0 || (uint64_t)s->top_k > (uint64_t)vocab) return 0;
+    if (!ampk_rt_f64_finite(s->top_p) || !(s->top_p > 0.0 && s->top_p <= 1.0)) return 0;
+    if (!ampk_rt_f64_finite(s->min_p) || !(s->min_p >= 0.0 && s->min_p <= 1.0)) return 0;
+    if (!ampk_rt_f64_finite(s->repetition_penalty) ||
+        !(s->repetition_penalty >= 1.0 && s->repetition_penalty <= 10.0)) return 0;
+    return 1;
+}
 int ampk_sample_core(const float *logits, uint32_t vocab, const uint8_t *mask,
                      const int32_t *hist, uint32_t hist_len, uint64_t philox_pos,
                      uint8_t *scratch, uint64_t scratch_size,

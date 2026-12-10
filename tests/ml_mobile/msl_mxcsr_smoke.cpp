@@ -264,16 +264,18 @@ static int run_hw_div_sqrt_sweep(uint32_t mxcsr) {
 }
 
 static int run_hw_mode(uint32_t mxcsr, bool expect_daz) {
-    /* 1. Hardware 5-tuple pin + pure float round-trip. */
-    static const uint32_t p5[24] = {
-        0x20000000u, 0x20000000u, 0x00800000u, 0x00000000u, 0x01000000u, 0x00800000u,
-        0xA0000000u, 0x1F800000u, 0x00800000u, 0x00800001u,
-        0x3F7FFFFFu, 0x00800000u, 0x20000001u, 0x1FFFFFFEu,
-        0x00400000u, 0x7F000000u, 0x00800000u, 0x00000001u,
-        0x80000001u, 0x80000000u, 0x00000047u, 0x0000008Fu, 0x80000047u, 0x00000000u
-    };
+    /* 1. Hardware 5-tuple pin + pure float round-trip (copied via volatile runtime buffer so
+     * an inlining compiler can never constant-fold operands before MXCSR takes effect). */
+    uint32_t p5_src[24];
+    ampk_metal_probe_ftz_p5(p5_src);
+    volatile uint32_t p5_vol[24];
+    for (uint32_t i = 0u; i < 24u; i++) p5_vol[i] = p5_src[i];
+    uint32_t p5[24];
+    for (uint32_t i = 0u; i < 24u; i++) p5[i] = p5_vol[i];
+    asm volatile("" : "+m"(p5) :: "memory");
     uint8_t ctrl[64] = {};
     uint32_t ou[12] = {};
+    std::memset(ou, 0x5A, sizeof(ou));
     ampk_mtl_probe_args pa = {AMPK_MTL_PROBE_FTZ_PARAMS, 24u, 0u, 0u, 0u, 0u, 0u, 0u};
     mx_rt::dispatch_1d(mxcsr, 1u, 32u, [&](uint32_t g, uint32_t t, uint32_t p) {
         msl_hw_ns::ampk_k_probe_math(ctrl, p5, ou, pa, g, t, p);
@@ -292,19 +294,21 @@ static int run_hw_mode(uint32_t mxcsr, bool expect_daz) {
     }
 
     /* 2. Pure float round-trip under hardware MXCSR. */
-    const uint32_t rt_bits[6] = {0x00000001u, 0x80000001u, 0x00400000u, 0x807FFFFFu, 0x80000000u, 0x00000000u};
-    float rti[32] = {}, rto[32] = {};
-    std::memcpy(rti, rt_bits, sizeof(rt_bits));
+    static const uint32_t rt_bits[6] = {0x00000001u, 0x80000001u, 0x00400000u, 0x807FFFFFu, 0x80000000u, 0x00000000u};
+    uint32_t rti[32] = {}, rto[32] = {};
+    for (int i = 0; i < 6; i++) rti[i] = rt_bits[i];
+    asm volatile("" : "+m"(rti) :: "memory");
+    std::memset(rto, 0x5A, sizeof(rto));
     pa = {AMPK_MTL_PROBE_FLOAT_RT, 6u, 0u, 0u, 0u, 0u, 0u, 0u};
     mx_rt::dispatch_1d(mxcsr, 1u, 32u, [&](uint32_t g, uint32_t t, uint32_t p) {
-        msl_hw_ns::ampk_k_probe_math(ctrl, (const uint32_t *)(const void *)rti, (uint32_t *)(void *)rto, pa, g, t, p);
+        msl_hw_ns::ampk_k_probe_math(ctrl, rti, rto, pa, g, t, p);
     });
     for (int i = 0; i < 6; i++) {
-        if (ampk_f32_bits(rto[i]) != rt_bits[i]) { std::fprintf(stderr, "[FAIL] hw mxcsr=0x%x float_rt[%d]\n", mxcsr, i); return 1; }
+        if (rto[i] != rt_bits[i]) { std::fprintf(stderr, "[FAIL] hw mxcsr=0x%x float_rt[%d]\n", mxcsr, i); return 1; }
     }
 
     /* 3. Production ELEM MUL(0x80000001, 0x7E800000), HEAD_RMSNORM 2^-127, ARGMAX & fused KV_WRITE F16. */
-    std::vector<uint8_t> sb(16384u, 0u), wb(2048u, 0u);
+    std::vector<uint8_t> sb(32768u, 0u), wb(2048u, 0u);
     ampk_store_u32(sb.data() + 256u, 0x80000001u); ampk_store_u32(sb.data() + 512u, 0x7E800000u);
     ampk_mtl_op_args a = {};
     a.in0_off = 256u; a.in1_off = 512u; a.out_off = 1024u; a.in0_stride = 16u; a.in1_stride = 16u; a.out_stride = 16u;
@@ -326,15 +330,43 @@ static int run_hw_mode(uint32_t mxcsr, bool expect_daz) {
         std::fprintf(stderr, "[FAIL] hw mxcsr=0x%x head_rmsnorm got %08x\n", mxcsr, ampk_le32(sb.data() + 1024u));
         return 1;
     }
-    /* Cross-lane ARGMAX subnormal ordering under hardware DAZ/FTZ. */
+    /* Cross-lane ARGMAX subnormal ordering under hardware DAZ/FTZ ([1e-40f, 2*1e-40f]). */
     std::memset(sb.data(), 0, 64u);
     for (uint32_t i = 0; i < 64u; i++) ampk_store_u32(sb.data() + 256u + 4u * i, 0xBF800000u);
-    ampk_store_u32(sb.data() + 256u, 0x00000047u);
-    ampk_store_u32(sb.data() + 256u + 4u * 33u, 0x0000008Fu);
+    ampk_store_u32(sb.data() + 256u, 0x000116C2u);
+    ampk_store_u32(sb.data() + 256u + 4u * 33u, 0x00022D84u);
     a = {}; a.in0_off = 256u; a.dim0 = 64u;
     mx_rt::dispatch_1d(mxcsr, 1u, 64u, [&](uint32_t g, uint32_t t, uint32_t p) { msl_hw_ns::ampk_k_argmax(sb.data(), wb.data(), wb.data(), a, g, t, p); });
-    if (ampk_le32(sb.data() + 4u) != 33u || ampk_le32(sb.data() + 8u) != 0x0000008Fu) {
+    if (ampk_le32(sb.data() + 4u) != 33u || ampk_le32(sb.data() + 8u) != 0x00022D84u) {
         std::fprintf(stderr, "[FAIL] hw mxcsr=0x%x argmax subnormal failed\n", mxcsr); return 1;
+    }
+    /* Fused-ROPE F16 KV_WRITE with trace-normal K and negative-subnormal V[0] = 0x80000001 -> 0x8000. */
+    std::memset(sb.data(), 0, 64u);
+    float *kf = (float *)(void *)(sb.data() + 8192u);
+    float *ct = (float *)(void *)(wb.data() + 1536u), *st = (float *)(void *)(wb.data() + 1792u);
+    for (uint32_t i = 0u; i < 16u; i++) { ct[i] = 0.8f; st[i] = 0.6f; }
+    for (uint32_t i = 0u; i < 32u; i++) {
+        kf[i] = (i & 1u) ? -0.5f : 0.75f;
+        ampk_store_u32(sb.data() + 8448u + 4u * i, (i == 0u) ? 0x80000001u : ampk_f32_bits(0.25f));
+    }
+    a = {}; a.in0_off = 8192u; a.in1_off = 8448u; a.in0_stride = 128u; a.in1_stride = 128u;
+    a.wq_off = 1536u; a.aux_off = 1792u;
+    a.kv_base_off = 16384u; a.kv_side_stride = 64u; a.kv_head_stride = 64u; a.kv_row_bytes = 64u;
+    a.op = AMPK_OP_KV_WRITE; a.flags = AMPK_OPF_FUSED_ROPE; a.layout = AMPK_ROPE_NORMAL;
+    a.n_rows = 1u; a.pos = 0u; a.dim0 = 1u; a.dim1 = 1u; a.dim2 = 32u; a.dt = AMPK_DT_F16;
+    mx_rt::dispatch_1d(mxcsr, 1u, 32u, [&](uint32_t g, uint32_t t, uint32_t p) { msl_hw_ns::ampk_k_kv_write(sb.data(), wb.data(), wb.data(), a, g, t, p); });
+    if (ampk_le32(sb.data()) != 0u || ampk_load_u16(sb.data() + 16448u) != 0x8000u) {
+        std::fprintf(stderr, "[FAIL] hw mxcsr=0x%x fused kv_write f16 v0=%04x\n", mxcsr, ampk_load_u16(sb.data() + 16448u));
+        return 1;
+    }
+    for (uint32_t j = 0u; j < 16u; j++) {
+        float k0 = kf[2u * j] * 0.8f - kf[2u * j + 1u] * 0.6f;
+        float k1 = kf[2u * j] * 0.6f + kf[2u * j + 1u] * 0.8f;
+        if (ampk_load_u16(sb.data() + 16384u + 4u * j) != ampk_f32_to_f16(k0) ||
+            ampk_load_u16(sb.data() + 16384u + 4u * j + 2u) != ampk_f32_to_f16(k1)) {
+            std::fprintf(stderr, "[FAIL] hw mxcsr=0x%x fused kv_write f16 K[%u]\n", mxcsr, j);
+            return 1;
+        }
     }
     return run_hw_div_sqrt_sweep(mxcsr);
 }
@@ -344,7 +376,7 @@ int main() {
     if (run_hw_mode(0x9FC0u, true) != 0) return 1;
     if (run_hw_mode(0x9F80u, false) != 0) return 1;
     if (mx_rt::g_divergences.load() != 0u) { std::fprintf(stderr, "[FAIL] hw mxcsr barrier divergence\n"); return 1; }
-    std::printf("AMPK_MSL_MXCSR_SMOKE_PASSED (hw MXCSR 0x9FC0 FTZ+DAZ & 0x9F80 FTZ-only: 5-tuple+float_rt+div50k+sqrt131k+elem+head_rmsnorm+argmax)\n");
+    std::printf("AMPK_MSL_MXCSR_SMOKE_PASSED (hw MXCSR 0x9FC0 FTZ+DAZ & 0x9F80 FTZ-only: 5-tuple+float_rt+div50k+sqrt131k+elem+head_rmsnorm+argmax+fused_kv)\n");
     return 0;
 }
 

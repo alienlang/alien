@@ -193,6 +193,9 @@ static int run_charged_bound(const host_cfg *c) {
     uint64_t mid_cur = 0u, mid_peak = 0u, post_cur = 0u, post_peak = 0u;
     int mid_peak_ok = 0, post_peak_ok = 0;
     int mid_ok = ampk_apple_phys_footprint(&mid_cur, &mid_peak, &mid_peak_ok);
+    uint32_t mprof = ampk_metal_active_profile(m);
+    const char *mprof_s = (mprof == AMPK_MTL_PROF_STRICT) ? "metal-strict-v1"
+                        : (mprof == AMPK_MTL_PROF_FTZ_V1) ? "metal-ftz-v1" : "none";
     ampk_close(m);
     int post_ok = ampk_apple_phys_footprint(&post_cur, &post_peak, &post_peak_ok);
     if (drop_disc) munmap(drop_disc, dd_sz);
@@ -209,8 +212,8 @@ static int run_charged_bound(const host_cfg *c) {
     }
     uint64_t excursion = (mid_peak > pre_cur) ? (mid_peak - pre_cur) : 0u;
     int ok_bound = (excursion <= bi.total_bytes);
-    printf("[%s] apple-charged-bound: ios_on_mac=%d eff_ctx=%u pre_cur=%llu mid_cur=%llu peak=%llu post_cur=%llu r1=%llu excursion=%llu B=%llu owned=%llu last_tok=%d\n",
-           ok_bound ? "PASS" : "FAIL", on_mac, eff_ctx,
+    printf("[%s] apple-charged-bound: ios_on_mac=%d metal_profile=%s eff_ctx=%u pre_cur=%llu mid_cur=%llu peak=%llu post_cur=%llu r1=%llu excursion=%llu B=%llu owned=%llu last_tok=%d\n",
+           ok_bound ? "PASS" : "FAIL", on_mac, mprof_s, eff_ctx,
            (unsigned long long)pre_cur, (unsigned long long)mid_cur, (unsigned long long)mid_peak,
            (unsigned long long)post_cur, (unsigned long long)c->r1_bytes,
            (unsigned long long)excursion, (unsigned long long)bi.total_bytes,

@@ -837,6 +837,7 @@ static int test_policy_profile_and_step9_bind(const char *q_path) {
     opts.metal_profile_policy = 2u;
     CHECK(budget_for_path(q_path, &opts, &pol_bi, &err) == AMPK_ERR_ARG, "invalid policy budget ARG");
     CHECK(ampk_open_path(q_path, &opts, &m, &err) == AMPK_ERR_ARG, "invalid policy open_path ARG");
+    CHECK(ampk_open_path("/nonexistent/ampk_policy_first.ampk", &opts, &m, &err) == AMPK_ERR_ARG, "invalid policy before path open ARG");
     int fd = open(q_path, O_RDONLY);
     CHECK(fd >= 0, "open fd for invalid policy test");
     CHECK(ampk_open_fd(fd, &opts, &m, &err) == AMPK_ERR_ARG, "invalid policy open_fd ARG");

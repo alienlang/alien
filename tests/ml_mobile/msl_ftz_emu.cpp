@@ -32,6 +32,7 @@ namespace ftz_rt {
 struct FtzCfg {
     bool strict_ieee;
     bool check_trace_normal;
+    bool hostile_transport;
     bool input_daz;
     uint8_t tininess_rule; /* AMPK_FTZ_TINY_* */
     bool compare_daz;
@@ -39,7 +40,8 @@ struct FtzCfg {
     uint8_t ftz_sign;      /* AMPK_FTZ_SIGN_* */
 };
 
-static thread_local FtzCfg tl_cfg = {true, false, false, 0u, false, 0u, 1u};
+static constexpr FtzCfg k_strict_cfg = {true, false, false, false, 0u, false, 0u, 1u};
+static thread_local FtzCfg tl_cfg = k_strict_cfg;
 static thread_local uint64_t tl_subnormal_events = 0u;
 static std::atomic<uint64_t> g_subnormal_events{0u};
 
@@ -72,7 +74,7 @@ static inline uint32_t apply_ftz_exact(double exact, bool exact_neg, float fl_va
         flush = (ae < mid_ieee);
     } else {
         uint32_t fa = fu & 0x7FFFFFFFu;
-        flush = (fa < 0x00800000u);
+        flush = (fa != 0u && fa < 0x00800000u);
     }
     if (!flush) return fu;
     return (c.ftz_sign == AMPK_FTZ_SIGN_SIGNED && exact_neg) ? 0x80000000u : 0x00000000u;
@@ -119,7 +121,8 @@ static inline uint32_t fl_fma(uint32_t ua, uint32_t ub, uint32_t uc) {
     } else if (c.tininess_rule == AMPK_FTZ_TINY_AFTER_ROUNDING_IEEE) {
         flush = (as < mid_ieee) || (as == mid_ieee && signed_err < 0.0);
     } else {
-        flush = ((f2u(r) & 0x7FFFFFFFu) < 0x00800000u);
+        uint32_t fa = f2u(r) & 0x7FFFFFFFu;
+        flush = (fa != 0u && fa < 0x00800000u);
     }
     if (!flush) return f2u(r);
     return (c.ftz_sign == AMPK_FTZ_SIGN_SIGNED && neg) ? 0x80000000u : 0x00000000u;
@@ -127,16 +130,26 @@ static inline uint32_t fl_fma(uint32_t ua, uint32_t ub, uint32_t uc) {
 
 struct FtzF32 {
     uint32_t bits;
+    struct RawTag {};
+    static inline uint32_t transport_bits(uint32_t u) {
+        return (tl_cfg.hostile_transport && is_subnorm_u(u)) ? 0x00000000u : u;
+    }
     FtzF32() = default;
+    FtzF32(RawTag, uint32_t u) : bits(u) {}
+    FtzF32(const FtzF32 &o) : bits(transport_bits(o.bits)) {}
+    FtzF32(FtzF32 &&o) noexcept : bits(transport_bits(o.bits)) {}
+    FtzF32 &operator=(const FtzF32 &o) { bits = transport_bits(o.bits); return *this; }
+    FtzF32 &operator=(FtzF32 &&o) noexcept { bits = transport_bits(o.bits); return *this; }
     FtzF32(float f) : bits(f2u(f)) {}
     FtzF32(int i) : bits(f2u((float)i)) {}
     FtzF32(uint32_t u) : bits(f2u((float)u)) {}
-    static FtzF32 from_bits(uint32_t u) { FtzF32 v; v.bits = u; return v; }
+    static FtzF32 from_bits(uint32_t u) { return FtzF32(RawTag{}, u); }
     explicit operator int() const { return (int)u2f(bits); }
     FtzF32 operator-() const { return from_bits(bits ^ 0x80000000u); }
 };
 
-static_assert(sizeof(FtzF32) == 4u && std::is_trivially_copyable<FtzF32>::value, "FtzF32 must be 4-byte POD");
+static_assert(sizeof(FtzF32) == 4u && alignof(FtzF32) == 4u && std::is_standard_layout<FtzF32>::value,
+              "FtzF32 must be 4-byte standard-layout");
 
 static inline FtzF32 operator+(FtzF32 a, FtzF32 b) { return FtzF32::from_bits(fl_binop(a.bits, b.bits, 0)); }
 static inline FtzF32 operator-(FtzF32 a, FtzF32 b) { return FtzF32::from_bits(fl_binop(a.bits, b.bits, 1)); }
@@ -283,9 +296,15 @@ struct uint2 { uint x, y; };
 template <typename To, typename From>
 static inline To as_type(From v) {
     static_assert(sizeof(To) == sizeof(From), "as_type size mismatch");
-    To out;
-    std::memcpy(&out, &v, sizeof(To));
-    return out;
+    if constexpr (std::is_same_v<To, FtzF32> && std::is_same_v<From, uint32_t>) {
+        return FtzF32::from_bits(v);
+    } else if constexpr (std::is_same_v<To, uint32_t> && std::is_same_v<From, FtzF32>) {
+        return v.bits;
+    } else {
+        To out;
+        std::memcpy(&out, &v, sizeof(To));
+        return out;
+    }
 }
 
 static inline FtzF32 fma(FtzF32 a, FtzF32 b, FtzF32 c) {
@@ -368,7 +387,7 @@ static std::vector<ftz_rt::FtzCfg> all_36_ftz_configs() {
             for (uint8_t tr = 0u; tr <= 2u; tr++) {
                 for (int cdaz = 0; cdaz <= 1; cdaz++) {
                     for (uint8_t fs = AMPK_FTZ_SIGN_SIGNED; fs <= AMPK_FTZ_SIGN_PLUS_ZERO; fs++) {
-                        out.push_back({false, false, idaz != 0, tr, cdaz != 0, ds, fs});
+                        out.push_back({false, false, false, idaz != 0, tr, cdaz != 0, ds, fs});
                     }
                 }
             }
@@ -379,13 +398,8 @@ static std::vector<ftz_rt::FtzCfg> all_36_ftz_configs() {
 
 /* 1. Verify mode 6 (5-tuple pin) & mode 7 (pure float round-trip) across all 36 configs. */
 static int test_probe_5tuple_all36(const std::vector<ftz_rt::FtzCfg> &cfgs) {
-    static const uint32_t p5[24] = {
-        0x20000000u, 0x20000000u, 0x00800000u, 0x00000000u, 0x01000000u, 0x00800000u,
-        0xA0000000u, 0x1F800000u, 0x00800000u, 0x00800001u,
-        0x3F7FFFFFu, 0x00800000u, 0x20000001u, 0x1FFFFFFEu,
-        0x00400000u, 0x7F000000u, 0x00800000u, 0x00000001u,
-        0x80000001u, 0x80000000u, 0x00000047u, 0x0000008Fu, 0x80000047u, 0x00000000u
-    };
+    uint32_t p5[24];
+    ampk_metal_probe_ftz_p5(p5);
     static const uint32_t rt_bits[6] = {
         0x00000001u, 0x80000001u, 0x00400000u, 0x807FFFFFu, 0x80000000u, 0x00000000u
     };
@@ -393,6 +407,7 @@ static int test_probe_5tuple_all36(const std::vector<ftz_rt::FtzCfg> &cfgs) {
         const auto &c = cfgs[ci];
         uint8_t ctrl[64] = {};
         uint32_t ou[12] = {};
+        std::memset(ou, 0x5A, sizeof(ou));
         ampk_mtl_probe_args pa = {AMPK_MTL_PROBE_FTZ_PARAMS, 24u, 0u, 0u, 0u, 0u, 0u, 0u};
         ftz_rt::dispatch_1d(c, 1u, 32u, [&](uint32_t g, uint32_t t, uint32_t p) {
             msl_ftz_ns::ampk_k_probe_math(ctrl, p5, ou, pa, g, t, p);
@@ -411,14 +426,15 @@ static int test_probe_5tuple_all36(const std::vector<ftz_rt::FtzCfg> &cfgs) {
             ok = ok && ou[7] == 0x3F800000u && ou[8] == 0x00800001u;
         }
         if (!ok) { std::fprintf(stderr, "[FAIL] ftz mode 6 cfg#%zu failed\n", ci); return 1; }
-        ftz_rt::FtzF32 rti[32] = {}, rto[32] = {};
-        for (int i = 0; i < 6; i++) rti[i] = ftz_rt::FtzF32::from_bits(rt_bits[i]);
+        uint32_t rti[32] = {}, rto[32] = {};
+        for (int i = 0; i < 6; i++) rti[i] = rt_bits[i];
+        std::memset(rto, 0x5A, sizeof(rto));
         pa = {AMPK_MTL_PROBE_FLOAT_RT, 6u, 0u, 0u, 0u, 0u, 0u, 0u};
         ftz_rt::dispatch_1d(c, 1u, 32u, [&](uint32_t g, uint32_t t, uint32_t p) {
-            msl_ftz_ns::ampk_k_probe_math(ctrl, (const uint32_t *)(const void *)rti, (uint32_t *)(void *)rto, pa, g, t, p);
+            msl_ftz_ns::ampk_k_probe_math(ctrl, rti, rto, pa, g, t, p);
         });
         for (int i = 0; i < 6; i++) {
-            if (rto[i].bits != rt_bits[i]) { std::fprintf(stderr, "[FAIL] ftz float_rt cfg#%zu[%d]\n", ci, i); return 1; }
+            if (rto[i] != rt_bits[i]) { std::fprintf(stderr, "[FAIL] ftz float_rt cfg#%zu[%d]\n", ci, i); return 1; }
         }
     }
     return 0;
@@ -467,125 +483,275 @@ static int test_class1_div_sqrt_all36(const std::vector<ftz_rt::FtzCfg> &cfgs) {
             }
             uint32_t sb = ampk_f32_bits(ampk_sqrt_f32(ampk_bits_f32(ua)));
             uint32_t sg = msl_ftz_ns::ampk_f32_sqrt(ftz_rt::FtzF32::from_bits(ua)).bits;
-            if (sg != sb) { std::fprintf(stderr, "[FAIL] ftz sqrt rand cfg#%zu %08x\n", ci, ua); return 1; }
+            if (sg != sb) {
+                ftz_rt::tl_cfg = ftz_rt::k_strict_cfg;
+                std::fprintf(stderr, "[FAIL] ftz sqrt rand cfg#%zu %08x\n", ci, ua);
+                return 1;
+            }
         }
+    }
+    ftz_rt::tl_cfg = ftz_rt::k_strict_cfg;
+    return 0;
+}
+
+struct QEmbSpec { uint32_t dt; uint32_t dim; uint64_t off; };
+static const QEmbSpec k_qemb_specs[5] = {
+    {AMPK_DT_F16, 32u, 0u}, {AMPK_DT_Q4_0, 32u, 256u}, {AMPK_DT_Q8_0, 32u, 512u},
+    {AMPK_DT_Q4_K, 256u, 1024u}, {AMPK_DT_Q6_K, 256u, 1536u}
+};
+
+static const uint32_t k_class1_subs[6] = {
+    0x00000001u, 0x80000001u, 0x00400000u, 0x807FFFFFu, 0x80000000u, 0x00000000u
+};
+
+/* Prove hostile_transport flushes FtzF32 copies/assigns AND catches FLOAT_RT float transport. */
+static int check_hostile_transport_canary(const ftz_rt::FtzCfg &base) {
+    ftz_rt::FtzCfg host = base;
+    host.hostile_transport = true;
+    ftz_rt::tl_cfg = host;
+    ftz_rt::FtzF32 s0 = ftz_rt::FtzF32::from_bits(0x80000001u);
+    ftz_rt::FtzF32 s1(s0);
+    ftz_rt::FtzF32 s2;
+    s2 = ftz_rt::FtzF32::from_bits(0x00400000u);
+    ftz_rt::tl_cfg = ftz_rt::k_strict_cfg;
+    if (s1.bits != 0u || s2.bits != 0u) {
+        std::fprintf(stderr, "[FAIL] hostile_transport FtzF32 copy/assign canary did not flush (%08x, %08x)\n", s1.bits, s2.bits);
+        return 1;
+    }
+    uint8_t ctrl[64] = {};
+    uint32_t rti[32] = {}, rto[32] = {};
+    for (int i = 0; i < 6; i++) rti[i] = k_class1_subs[i];
+    ampk_mtl_probe_args pa = {AMPK_MTL_PROBE_FLOAT_RT, 6u, 0u, 0u, 0u, 0u, 0u, 0u};
+    ftz_rt::dispatch_1d(host, 1u, 32u, [&](uint32_t g, uint32_t t, uint32_t p) {
+        msl_ftz_ns::ampk_k_probe_math(ctrl, rti, rto, pa, g, t, p);
+    });
+    if (rto[0] != 0u || rto[1] != 0u || rto[2] != 0u || rto[3] != 0u) {
+        std::fprintf(stderr, "[FAIL] hostile_transport FLOAT_RT canary did not catch float transport\n");
+        return 1;
     }
     return 0;
 }
 
-static int test_class1_kernels_all36(const std::vector<ftz_rt::FtzCfg> &cfgs) {
-    static const uint32_t subs[6] = {
-        0x00000001u, 0x80000001u, 0x00400000u, 0x807FFFFFu, 0x80000000u, 0x00000000u
-    };
-    static const uint32_t am_cases[3][4] = {
-        {0x00000047u, 0x0000008Fu, 1u, 0x0000008Fu},
-        {0x80000047u, 0x00000000u, 1u, 0x00000000u},
-        {0x80000000u, 0x00000000u, 0u, 0x80000000u}
-    };
-    for (size_t ci = 0; ci < cfgs.size(); ci++) {
-        const auto &c = cfgs[ci];
-        std::vector<uint8_t> slab(32768u, 0u), wb(4096u, 0u);
-        /* 1. EMBED F32 subnormals. */
-        for (uint32_t i = 0; i < 32u; i++) ampk_store_u32(wb.data() + 4u * i, subs[i % 6u]);
-        ampk_store_u32(slab.data() + 128u, 0u);
+/* Build quantized EMBED weights (F16, Q4_0, Q8_0, Q4_K, Q6_K) and strict IEEE reference rows. */
+static void build_qemb_fixtures(std::vector<uint8_t> &eq_w, std::vector<uint32_t> qemb_refs[5]) {
+    eq_w.assign(4096u, 0u);
+    for (uint32_t i = 0u; i < 32u; i++) {
+        uint16_t h = (i == 0u) ? 0x0001u : (i == 1u ? 0x8000u : ampk_f32_to_f16(((i & 1u) ? -1.0f : 1.0f) * (0.125f + (float)i * 0.03125f)));
+        ampk_store_u16(eq_w.data() + 2u * i, h);
+    }
+    ampk_store_u16(eq_w.data() + 256u, ampk_f32_to_f16(0.0625f));
+    for (uint32_t i = 0u; i < 16u; i++) eq_w[258u + i] = (uint8_t)(((i * 3u) & 15u) | (((i * 5u + 1u) & 15u) << 4));
+    ampk_store_u16(eq_w.data() + 512u, ampk_f32_to_f16(0.03125f));
+    for (uint32_t i = 0u; i < 32u; i++) eq_w[514u + i] = (uint8_t)(int8_t)((int32_t)(i * 7u) - 100);
+    ampk_store_u16(eq_w.data() + 1024u, ampk_f32_to_f16(0.0625f));
+    ampk_store_u16(eq_w.data() + 1026u, ampk_f32_to_f16(0.03125f));
+    for (uint32_t i = 0u; i < 12u; i++) eq_w[1028u + i] = (uint8_t)(5u + i * 3u);
+    for (uint32_t i = 0u; i < 128u; i++) eq_w[1040u + i] = (uint8_t)(((i * 7u) & 15u) | (((i * 11u + 3u) & 15u) << 4));
+    for (uint32_t i = 0u; i < 192u; i++) eq_w[1536u + i] = (uint8_t)((i * 29u + 7u) & 0xFFu);
+    for (uint32_t i = 0u; i < 16u; i++) eq_w[1536u + 192u + i] = (uint8_t)(int8_t)((int32_t)(i * 5u) - 35);
+    ampk_store_u16(eq_w.data() + 1536u + 208u, ampk_f32_to_f16(0.015625f));
+    for (int qi = 0; qi < 5; qi++) {
+        std::vector<uint8_t> sref(8192u, 0u);
+        ampk_store_u32(sref.data() + 128u, 0u);
         ampk_mtl_op_args a = {};
-        a.in0_off = 128u; a.out_off = 4096u; a.in0_stride = 4u; a.out_stride = 128u;
-        a.op = AMPK_OP_EMBED; a.n_rows = 1u; a.dim0 = 32u; a.dim1 = 1u; a.dt = AMPK_DT_F32;
-        ftz_rt::dispatch_1d(c, 1u, 32u, [&](uint32_t g, uint32_t t, uint32_t p) {
-            msl_ftz_ns::ampk_k_embed(slab.data(), wb.data(), wb.data(), a, g, t, p);
+        a.in0_off = 128u; a.out_off = 4096u; a.wq_off = k_qemb_specs[qi].off;
+        a.in0_stride = 4u; a.out_stride = k_qemb_specs[qi].dim * 4u;
+        a.op = AMPK_OP_EMBED; a.n_rows = 1u; a.dim0 = k_qemb_specs[qi].dim; a.dim1 = 1u; a.dt = k_qemb_specs[qi].dt;
+        ftz_rt::dispatch_1d(ftz_rt::k_strict_cfg, 1u, 32u, [&](uint32_t g, uint32_t t, uint32_t p) {
+            msl_ftz_ns::ampk_k_embed(sref.data(), eq_w.data(), eq_w.data(), a, g, t, p);
         });
-        for (uint32_t i = 0; i < 32u; i++) {
-            if (ampk_le32(slab.data() + 4096u + 4u * i) != subs[i % 6u]) {
-                std::fprintf(stderr, "[FAIL] ftz embed f32 cfg#%zu[%u]\n", ci, i); return 1;
+        qemb_refs[qi].resize(k_qemb_specs[qi].dim);
+        for (uint32_t j = 0u; j < k_qemb_specs[qi].dim; j++) qemb_refs[qi][j] = ampk_le32(sref.data() + 4096u + 4u * j);
+    }
+}
+
+/* Verify EMBED (F32 + quantized) and QUANT_A8 (all-subnormal + mixed) for one config & transport mode. */
+static int check_class1_embed_quant_one(const ftz_rt::FtzCfg &c, int hostile, size_t ci,
+                                        const std::vector<uint8_t> &eq_w, const std::vector<uint32_t> qemb_refs[5],
+                                        const uint32_t *mix_u, const uint8_t *mix_ref32, const uint8_t *mix_ref256) {
+    std::vector<uint8_t> slab(16384u, 0u), wb(4096u, 0u);
+    for (uint32_t i = 0u; i < 32u; i++) ampk_store_u32(wb.data() + 4u * i, k_class1_subs[i % 6u]);
+    ampk_store_u32(slab.data() + 128u, 0u);
+    ampk_mtl_op_args a = {};
+    a.in0_off = 128u; a.out_off = 4096u; a.in0_stride = 4u; a.out_stride = 128u;
+    a.op = AMPK_OP_EMBED; a.n_rows = 1u; a.dim0 = 32u; a.dim1 = 1u; a.dt = AMPK_DT_F32;
+    ftz_rt::dispatch_1d(c, 1u, 32u, [&](uint32_t g, uint32_t t, uint32_t p) {
+        msl_ftz_ns::ampk_k_embed(slab.data(), wb.data(), wb.data(), a, g, t, p);
+    });
+    for (uint32_t i = 0u; i < 32u; i++) {
+        if (ampk_le32(slab.data() + 4096u + 4u * i) != k_class1_subs[i % 6u]) {
+            std::fprintf(stderr, "[FAIL] ftz embed f32 hostile=%d cfg#%zu[%u]\n", hostile, ci, i); return 1;
+        }
+    }
+    for (int qi = 0; qi < 5; qi++) {
+        std::memset(slab.data(), 0, 64u);
+        ampk_store_u32(slab.data() + 128u, 0u);
+        a = {}; a.in0_off = 128u; a.out_off = 4096u; a.wq_off = k_qemb_specs[qi].off;
+        a.in0_stride = 4u; a.out_stride = k_qemb_specs[qi].dim * 4u;
+        a.op = AMPK_OP_EMBED; a.n_rows = 1u; a.dim0 = k_qemb_specs[qi].dim; a.dim1 = 1u; a.dt = k_qemb_specs[qi].dt;
+        ftz_rt::dispatch_1d(c, 1u, 32u, [&](uint32_t g, uint32_t t, uint32_t p) {
+            msl_ftz_ns::ampk_k_embed(slab.data(), eq_w.data(), eq_w.data(), a, g, t, p);
+        });
+        for (uint32_t j = 0u; j < k_qemb_specs[qi].dim; j++) {
+            if (ampk_le32(slab.data() + 4096u + 4u * j) != qemb_refs[qi][j]) {
+                std::fprintf(stderr, "[FAIL] ftz embed dt=%u hostile=%d cfg#%zu[%u]\n", k_qemb_specs[qi].dt, hostile, ci, j);
+                return 1;
             }
         }
-        /* 2. QUANT_A8 all-subnormal block -> all zero (A8_32 and A8_256). */
-        for (uint32_t i = 0; i < 256u; i++) ampk_store_u32(slab.data() + 256u + 4u * i, subs[i % 6u]);
+    }
+    /* All-subnormal QUANT_A8 -> zero blocks; mixed normal/subnormal QUANT_A8 -> exact CPU bytes. */
+    for (int mixed = 0; mixed < 2; mixed++) {
+        for (uint32_t i = 0u; i < 256u; i++) ampk_store_u32(slab.data() + 256u + 4u * i, mixed ? mix_u[i] : k_class1_subs[i % 6u]);
         std::memset(slab.data() + 6144u, 0x55, 276u);
         a = {}; a.in0_off = 256u; a.out_off = 6144u; a.in0_stride = 1024u; a.out_stride = 36u;
         a.op = AMPK_OP_QUANT_A8; a.flags = AMPK_OPF_QUANT_A8_32; a.n_rows = 1u; a.dim0 = 32u;
         ftz_rt::dispatch_1d(c, 1u, 32u, [&](uint32_t g, uint32_t t, uint32_t p) {
             msl_ftz_ns::ampk_k_quant_a8(slab.data(), wb.data(), wb.data(), a, g, t, p);
         });
-        for (uint32_t i = 0; i < 36u; i++) if (slab[6144u + i] != 0u) { std::fprintf(stderr, "[FAIL] ftz q32 sub cfg#%zu\n", ci); return 1; }
+        if (!mixed) {
+            for (uint32_t i = 0u; i < 36u; i++) if (slab[6144u + i] != 0u) { std::fprintf(stderr, "[FAIL] ftz q32 sub hostile=%d cfg#%zu\n", hostile, ci); return 1; }
+        } else if (std::memcmp(slab.data() + 6144u, mix_ref32, 36u) != 0) {
+            std::fprintf(stderr, "[FAIL] ftz q32 mixed hostile=%d cfg#%zu\n", hostile, ci); return 1;
+        }
         std::memset(slab.data() + 6144u, 0x55, 276u);
         a.out_stride = 276u; a.flags = AMPK_OPF_QUANT_A8_256; a.dim0 = 256u;
         ftz_rt::dispatch_1d(c, 1u, 32u, [&](uint32_t g, uint32_t t, uint32_t p) {
             msl_ftz_ns::ampk_k_quant_a8(slab.data(), wb.data(), wb.data(), a, g, t, p);
         });
-        for (uint32_t i = 0; i < 276u; i++) if (slab[6144u + i] != 0u) { std::fprintf(stderr, "[FAIL] ftz q256 sub cfg#%zu\n", ci); return 1; }
+        if (!mixed) {
+            for (uint32_t i = 0u; i < 276u; i++) if (slab[6144u + i] != 0u) { std::fprintf(stderr, "[FAIL] ftz q256 sub hostile=%d cfg#%zu\n", hostile, ci); return 1; }
+        } else if (std::memcmp(slab.data() + 6144u, mix_ref256, 276u) != 0) {
+            std::fprintf(stderr, "[FAIL] ftz q256 mixed hostile=%d cfg#%zu\n", hostile, ci); return 1;
+        }
+    }
+    return 0;
+}
 
-        /* 3. Unfused & fused-ROPE KV_WRITE F16 negative-subnormal V -> 0x8000. */
-        float *ct = (float *)(void *)(wb.data() + 1536u), *st = (float *)(void *)(wb.data() + 1792u);
-        for (uint32_t i = 0; i < 16u; i++) { ct[i] = 0.8f; st[i] = 0.6f; }
-        for (int fused = 0; fused < 2; fused++) {
-            for (uint32_t i = 0; i < 32u; i++) {
-                uint32_t ku = fused ? ampk_f32_bits((i & 1u) ? -0.5f : 0.75f) : subs[i % 6u];
-                uint32_t vu = (i == 0u) ? 0x80000001u : subs[i % 6u];
-                ampk_store_u32(slab.data() + 8192u + 4u * i, ku);
-                ampk_store_u32(slab.data() + 8448u + 4u * i, vu);
-            }
-            a = {}; a.in0_off = 8192u; a.in1_off = 8448u; a.in0_stride = 128u; a.in1_stride = 128u;
-            a.wq_off = 1536u; a.aux_off = 1792u;
-            a.kv_base_off = 16384u; a.kv_side_stride = 64u; a.kv_head_stride = 64u; a.kv_row_bytes = 64u;
-            a.op = AMPK_OP_KV_WRITE; a.flags = fused ? AMPK_OPF_FUSED_ROPE : 0u; a.layout = AMPK_ROPE_NORMAL;
-            a.n_rows = 1u; a.pos = 0u; a.dim0 = 1u; a.dim1 = 1u; a.dim2 = 32u; a.dt = AMPK_DT_F16;
-            ftz_rt::dispatch_1d(c, 1u, 32u, [&](uint32_t g, uint32_t t, uint32_t p) {
-                msl_ftz_ns::ampk_k_kv_write(slab.data(), wb.data(), wb.data(), a, g, t, p);
-            });
-            if (ampk_load_u16(slab.data() + 16448u) != 0x8000u) {
-                std::fprintf(stderr, "[FAIL] ftz kv_write f16 fused=%d cfg#%zu v0=%04x\n", fused, ci, ampk_load_u16(slab.data() + 16448u));
+/* Verify KV_WRITE (F16 unfused/fused-ROPE, Q8_0 sub/mixed) & ARGMAX for one config & transport mode. */
+static int check_class1_kv_argmax_one(const ftz_rt::FtzCfg &c, int hostile, size_t ci,
+                                      const uint32_t *mix_u, const uint8_t *mix_ref32) {
+    static const uint32_t am_cases[3][4] = {
+        {0x000116C2u, 0x00022D84u, 1u, 0x00022D84u}, /* [1e-40f, 2*1e-40f] -> idx 1 */
+        {0x800116C2u, 0x00000000u, 1u, 0x00000000u}, /* [-1e-40f, +0.0f] -> idx 1 */
+        {0x80000000u, 0x00000000u, 0u, 0x80000000u}  /* [-0.0f, +0.0f] -> idx 0 */
+    };
+    std::vector<uint8_t> slab(32768u, 0u), wb(4096u, 0u);
+    float *ct = (float *)(void *)(wb.data() + 1536u), *st = (float *)(void *)(wb.data() + 1792u);
+    for (uint32_t i = 0u; i < 16u; i++) { ct[i] = 0.8f; st[i] = 0.6f; }
+    ampk_mtl_op_args a = {};
+
+    for (int fused = 0; fused < 2; fused++) {
+        for (uint32_t i = 0u; i < 32u; i++) {
+            uint32_t ku = fused ? ampk_f32_bits((i & 1u) ? -0.5f : 0.75f) : k_class1_subs[i % 6u];
+            uint32_t vu = (i == 0u) ? 0x80000001u : k_class1_subs[i % 6u];
+            ampk_store_u32(slab.data() + 8192u + 4u * i, ku);
+            ampk_store_u32(slab.data() + 8448u + 4u * i, vu);
+        }
+        a = {}; a.in0_off = 8192u; a.in1_off = 8448u; a.in0_stride = 128u; a.in1_stride = 128u;
+        a.wq_off = 1536u; a.aux_off = 1792u;
+        a.kv_base_off = 16384u; a.kv_side_stride = 64u; a.kv_head_stride = 64u; a.kv_row_bytes = 64u;
+        a.op = AMPK_OP_KV_WRITE; a.flags = fused ? AMPK_OPF_FUSED_ROPE : 0u; a.layout = AMPK_ROPE_NORMAL;
+        a.n_rows = 1u; a.pos = 0u; a.dim0 = 1u; a.dim1 = 1u; a.dim2 = 32u; a.dt = AMPK_DT_F16;
+        ftz_rt::dispatch_1d(c, 1u, 32u, [&](uint32_t g, uint32_t t, uint32_t p) {
+            msl_ftz_ns::ampk_k_kv_write(slab.data(), wb.data(), wb.data(), a, g, t, p);
+        });
+        if (ampk_load_u16(slab.data() + 16448u) != 0x8000u) {
+            std::fprintf(stderr, "[FAIL] ftz kv_write f16 fused=%d hostile=%d cfg#%zu v0=%04x\n",
+                         fused, hostile, ci, ampk_load_u16(slab.data() + 16448u));
+            return 1;
+        }
+        for (uint32_t i = 0u; i < 32u; i++) {
+            uint32_t vu = (i == 0u) ? 0x80000001u : k_class1_subs[i % 6u];
+            if (ampk_load_u16(slab.data() + 16448u + 2u * i) != ampk_f32_to_f16(ampk_bits_f32(vu)) ||
+                (!fused && ampk_load_u16(slab.data() + 16384u + 2u * i) != ampk_f32_to_f16(ampk_bits_f32(k_class1_subs[i % 6u])))) {
+                std::fprintf(stderr, "[FAIL] ftz kv_write f16 fused=%d hostile=%d cfg#%zu[%u]\n", fused, hostile, ci, i);
                 return 1;
             }
-            if (!fused) {
-                for (uint32_t i = 0; i < 32u; i++) {
-                    if (ampk_load_u16(slab.data() + 16384u + 2u * i) != ampk_f32_to_f16(ampk_bits_f32(subs[i % 6u]))) {
-                        std::fprintf(stderr, "[FAIL] ftz kv_write unfused K cfg#%zu[%u]\n", ci, i); return 1;
-                    }
-                }
-            }
         }
-        /* 4. ARGMAX same-lane (tx=1) & cross-lane (tx=64) subnormal ordering. */
-        for (uint32_t k = 0; k < 3u; k++) {
-            for (uint32_t mode = 0; mode < 2u; mode++) {
-                uint32_t tx = mode ? 64u : 1u, dim = mode ? 64u : 4u, i1 = mode ? 33u : 1u;
-                for (uint32_t i = 0; i < dim; i++) ampk_store_u32(slab.data() + 4096u + 4u * i, 0xBF800000u);
-                ampk_store_u32(slab.data() + 4096u, am_cases[k][0]);
-                ampk_store_u32(slab.data() + 4096u + 4u * i1, am_cases[k][1]);
-                std::memset(slab.data(), 0, 64u);
-                a = {}; a.in0_off = 4096u; a.dim0 = dim;
-                ftz_rt::dispatch_1d(c, 1u, tx, [&](uint32_t g, uint32_t t, uint32_t p) {
-                    msl_ftz_ns::ampk_k_argmax(slab.data(), wb.data(), wb.data(), a, g, t, p);
-                });
-                uint32_t want_i = am_cases[k][2] ? i1 : 0u;
-                uint32_t got_i = ampk_le32(slab.data() + 4u), got_u = ampk_le32(slab.data() + 8u);
-                if (ampk_le32(slab.data()) != 0u || got_i != want_i || got_u != am_cases[k][3]) {
-                    std::fprintf(stderr, "[FAIL] ftz argmax cfg#%zu case=%u mode=%u got=(%u,%08x) want=(%u,%08x)\n",
-                                 ci, k, mode, got_i, got_u, want_i, am_cases[k][3]);
-                    return 1;
-                }
+    }
+    for (int mixed = 0; mixed < 2; mixed++) {
+        for (uint32_t i = 0u; i < 32u; i++) {
+            ampk_store_u32(slab.data() + 8192u + 4u * i, mixed ? mix_u[i] : k_class1_subs[i % 6u]);
+            ampk_store_u32(slab.data() + 8448u + 4u * i, mixed ? mix_u[i] : k_class1_subs[(i + 1u) % 6u]);
+        }
+        std::memset(slab.data() + 16384u, 0x55, 68u);
+        a = {}; a.in0_off = 8192u; a.in1_off = 8448u; a.in0_stride = 128u; a.in1_stride = 128u;
+        a.kv_base_off = 16384u; a.kv_side_stride = 34u; a.kv_head_stride = 34u; a.kv_row_bytes = 34u;
+        a.op = AMPK_OP_KV_WRITE; a.n_rows = 1u; a.pos = 0u; a.dim0 = 1u; a.dim1 = 1u; a.dim2 = 32u; a.dt = AMPK_DT_Q8_0;
+        ftz_rt::dispatch_1d(c, 1u, 32u, [&](uint32_t g, uint32_t t, uint32_t p) {
+            msl_ftz_ns::ampk_k_kv_write(slab.data(), wb.data(), wb.data(), a, g, t, p);
+        });
+        const uint8_t *kd = slab.data() + 16384u, *vd = slab.data() + 16418u;
+        if (!mixed) {
+            for (uint32_t i = 0u; i < 34u; i++) if (kd[i] != 0u || vd[i] != 0u) { std::fprintf(stderr, "[FAIL] ftz kv_write q8_0 sub hostile=%d cfg#%zu\n", hostile, ci); return 1; }
+        } else if (kd[0] != mix_ref32[0] || kd[1] != mix_ref32[1] || std::memcmp(kd + 2u, mix_ref32 + 4u, 32u) != 0 ||
+                   vd[0] != mix_ref32[0] || vd[1] != mix_ref32[1] || std::memcmp(vd + 2u, mix_ref32 + 4u, 32u) != 0) {
+            std::fprintf(stderr, "[FAIL] ftz kv_write q8_0 mixed hostile=%d cfg#%zu\n", hostile, ci); return 1;
+        }
+    }
+    for (uint32_t k = 0u; k < 3u; k++) {
+        for (uint32_t mode = 0u; mode < 2u; mode++) {
+            uint32_t tx = mode ? 64u : 1u, dim = mode ? 64u : 4u, i1 = mode ? 33u : 1u;
+            for (uint32_t i = 0u; i < dim; i++) ampk_store_u32(slab.data() + 4096u + 4u * i, 0xBF800000u);
+            ampk_store_u32(slab.data() + 4096u, am_cases[k][0]);
+            ampk_store_u32(slab.data() + 4096u + 4u * i1, am_cases[k][1]);
+            std::memset(slab.data(), 0, 64u);
+            a = {}; a.in0_off = 4096u; a.dim0 = dim;
+            ftz_rt::dispatch_1d(c, 1u, tx, [&](uint32_t g, uint32_t t, uint32_t p) {
+                msl_ftz_ns::ampk_k_argmax(slab.data(), wb.data(), wb.data(), a, g, t, p);
+            });
+            uint32_t want_i = am_cases[k][2] ? i1 : 0u;
+            uint32_t got_i = ampk_le32(slab.data() + 4u), got_u = ampk_le32(slab.data() + 8u);
+            if (ampk_le32(slab.data()) != 0u || got_i != want_i || got_u != am_cases[k][3]) {
+                std::fprintf(stderr, "[FAIL] ftz argmax hostile=%d cfg#%zu case=%u mode=%u got=(%u,%08x) want=(%u,%08x)\n",
+                             hostile, ci, k, mode, got_i, got_u, want_i, am_cases[k][3]);
+                return 1;
             }
         }
     }
     return 0;
 }
 
-/* Helper running every Class 2 kernel on the fixed trace-normal probe vectors from ampk_metal.m,
- * exporting raw uint32_t output bits for strict comparison. */
+/* 2b. Verify all Class 1 kernels across all 36 configs under BOTH normal AND hostile FtzF32 transport. */
+static int test_class1_kernels_all36(const std::vector<ftz_rt::FtzCfg> &cfgs) {
+    if (check_hostile_transport_canary(cfgs[0]) != 0) return 1;
+    std::vector<uint8_t> eq_w;
+    std::vector<uint32_t> qemb_refs[5];
+    build_qemb_fixtures(eq_w, qemb_refs);
+    float mix_f[256];
+    uint32_t mix_u[256];
+    for (uint32_t i = 0u; i < 256u; i++) {
+        mix_u[i] = ((i & 3u) == 0u) ? k_class1_subs[(i >> 2) % 6u]
+                                    : ampk_f32_bits(((i & 1u) ? -1.0f : 1.0f) * (0.25f + (float)(i & 15u) * 0.0625f));
+        mix_f[i] = ampk_bits_f32(mix_u[i]);
+    }
+    uint8_t mix_ref32[AMPK_A8_32_BYTES], mix_ref256[AMPK_A8_256_BYTES];
+    if (ampk_quant_a8_32_scalar(mix_f, 32u, mix_ref32) != AMPK_OK ||
+        ampk_quant_a8_256_scalar(mix_f, 256u, mix_ref256) != AMPK_OK) return 1;
+    for (int hostile = 0; hostile < 2; hostile++) {
+        for (size_t ci = 0; ci < cfgs.size(); ci++) {
+            ftz_rt::FtzCfg c = cfgs[ci];
+            c.hostile_transport = (hostile != 0);
+            if (check_class1_embed_quant_one(c, hostile, ci, eq_w, qemb_refs, mix_u, mix_ref32, mix_ref256) != 0) return 1;
+            if (check_class1_kv_argmax_one(c, hostile, ci, mix_u, mix_ref32) != 0) return 1;
+        }
+    }
+    return 0;
+}
+
+/* Helper running every Class 2 kernel on the EXACT fixed trace-normal probe vectors from ampk_metal.m
+ * (shared via ampk_metal_probe_ftz_vectors / ampk_metal_probe_ftz_kv_row), including unfused KV_WRITE at
+ * pos = vs - 1 (65) before ATTN AND a separate isolated fused-ROPE KV_WRITE check. */
 static void run_class2_trace_normal_bundle(const ftz_rt::FtzCfg &c, std::vector<uint32_t> &out_bits) {
     std::vector<uint8_t> sb(32768u, 0u), wb(2048u, 0u);
     float *x = (float *)(void *)(sb.data() + 256u);
     float *y = (float *)(void *)(sb.data() + 1536u);
     float *w = (float *)(void *)wb.data();
     float *b = (float *)(void *)(wb.data() + 512u);
+    uint8_t *wq8 = wb.data() + 1024u;
     float *ct = (float *)(void *)(wb.data() + 1536u), *st = (float *)(void *)(wb.data() + 1792u);
-    for (uint32_t i = 0; i < 256u; i++) x[i] = ((i & 1u) ? -1.0f : 1.0f) * (0.25f + (float)(i & 15u) * 0.0625f);
-    for (uint32_t i = 0; i < 32u; i++) {
-        y[i] = ((i & 2u) ? -1.0f : 1.0f) * (0.3125f + (float)((i + 3u) & 15u) * 0.0625f);
-        w[i] = 1.0f + (float)i * 0.015625f;
-        b[i] = -0.125f + (float)(i & 7u) * 0.03125f;
-    }
-    for (uint32_t i = 0; i < 16u; i++) { ct[i] = 0.8f; st[i] = 0.6f; }
+    ampk_metal_probe_ftz_vectors(x, y, w, b, wq8, ct, st);
+    ampk_store_u16(wq8, ampk_f32_to_f16(0.0625f));
     auto push_u32 = [&](uint64_t off, uint32_t n) {
         for (uint32_t i = 0; i < n; i++) out_bits.push_back(ampk_le32(sb.data() + off + 4u * i));
     };
@@ -593,13 +759,14 @@ static void run_class2_trace_normal_bundle(const ftz_rt::FtzCfg &c, std::vector<
         for (uint32_t i = 0; i < n; i++) out_bits.push_back((uint32_t)sb[off + i]);
     };
 
-    /* RMSNORM, HEAD_RMSNORM, LAYERNORM+bias+A8_32. */
+    /* RMSNORM, HEAD_RMSNORM, LAYERNORM+bias+A8_32 (exact .m probe sequence). */
     ampk_mtl_op_args a = {};
     a.in0_off = 256u; a.out_off = 4096u; a.in0_stride = 128u; a.out_stride = 128u;
     a.op = AMPK_OP_RMSNORM; a.n_rows = 1u; a.dim0 = 32u; a.f0 = 1e-5f;
     ftz_rt::dispatch_1d(c, 1u, 32u, [&](uint32_t g, uint32_t t, uint32_t p) { msl_ftz_ns::ampk_k_norm(sb.data(), wb.data(), wb.data(), a, g, t, p); });
     push_u32(4096u, 32u);
-    a.op = AMPK_OP_HEAD_RMSNORM; a.dim0 = 1u; a.dim1 = 1u; a.dim2 = 32u;
+    std::memcpy(sb.data() + 4096u, sb.data() + 256u, 128u);
+    a.in0_off = 4096u; a.op = AMPK_OP_HEAD_RMSNORM; a.dim0 = 1u; a.dim1 = 1u; a.dim2 = 32u;
     ftz_rt::dispatch_1d(c, 1u, 32u, [&](uint32_t g, uint32_t t, uint32_t p) { msl_ftz_ns::ampk_k_head_rmsnorm(sb.data(), wb.data(), wb.data(), a, g, t, p); });
     push_u32(4096u, 32u);
     a = {}; a.in0_off = 256u; a.out_off = 6144u; a.aux_off = 512u; a.in0_stride = 128u; a.out_stride = 36u;
@@ -632,37 +799,33 @@ static void run_class2_trace_normal_bundle(const ftz_rt::FtzCfg &c, std::vector<
         push_u32(4096u, 32u);
     }
 
-    /* Multi-tile (vs=66) Fused ROPE + KV_WRITE + ATTN for F16 and Q8_0. */
+    /* Multi-tile (vs=66) unfused KV_WRITE at pos = vs - 1 (65) + ATTN for F16 and Q8_0 (EXACT .m mirror!). */
     const uint32_t hd = 32u, vs = 66u;
     for (int q8 = 0; q8 < 2; q8++) {
         uint32_t kv_rb = q8 ? 34u : 64u;
         uint64_t kv_off = 16384u, side_str = (uint64_t)vs * kv_rb;
-        for (uint32_t pos = 0; pos < vs; pos++) {
+        for (uint32_t pos = 0u; pos < vs; pos++) {
             float kv[32], vv[32];
-            for (uint32_t j = 0; j < hd; j++) {
-                uint32_t a0 = (pos * 7u + j * 3u + (uint32_t)q8) & 15u, b0 = (pos * 5u + j * 11u + 1u) & 15u;
-                kv[j] = (((pos + j) & 1u) ? -1.0f : 1.0f) * (0.0625f + (float)a0 * 0.03125f);
-                vv[j] = (((pos + j + 1u) & 1u) ? -1.0f : 1.0f) * (0.0625f + (float)b0 * 0.03125f);
-            }
+            ampk_metal_probe_ftz_kv_row(pos, q8, kv, vv);
             if (pos == vs - 1u) {
                 std::memcpy(sb.data() + 8192u, kv, 128u);
                 std::memcpy(sb.data() + 8448u, vv, 128u);
                 a = {}; a.in0_off = 8192u; a.in1_off = 8448u; a.in0_stride = 128u; a.in1_stride = 128u;
-                a.wq_off = 1536u; a.aux_off = 1792u;
                 a.kv_base_off = kv_off; a.kv_side_stride = side_str; a.kv_head_stride = side_str; a.kv_row_bytes = kv_rb;
-                a.op = AMPK_OP_KV_WRITE; a.flags = AMPK_OPF_FUSED_ROPE; a.layout = AMPK_ROPE_NORMAL;
-                a.n_rows = 1u; a.pos = 0u; /* pos=0 uses cos/sin row 0 */
+                a.op = AMPK_OP_KV_WRITE; a.n_rows = 1u; a.pos = pos;
                 a.dim0 = 1u; a.dim1 = 1u; a.dim2 = hd; a.dt = q8 ? AMPK_DT_Q8_0 : AMPK_DT_F16;
                 ftz_rt::dispatch_1d(c, 1u, 32u, [&](uint32_t g, uint32_t t, uint32_t p) { msl_ftz_ns::ampk_k_kv_write(sb.data(), wb.data(), wb.data(), a, g, t, p); });
-                push_bytes(kv_off, kv_rb);
-            }
-            uint8_t *kp = sb.data() + kv_off + pos * kv_rb, *vp = kp + side_str;
-            if (!q8) {
-                for (uint32_t j = 0; j < hd; j++) { ampk_store_u16(kp + 2u * j, ampk_f32_to_f16(kv[j])); ampk_store_u16(vp + 2u * j, ampk_f32_to_f16(vv[j])); }
+                push_bytes(kv_off + (uint64_t)pos * kv_rb, kv_rb);
+                push_bytes(kv_off + side_str + (uint64_t)pos * kv_rb, kv_rb);
             } else {
-                uint8_t a8[36];
-                ampk_quant_a8_32_scalar(kv, hd, a8); kp[0] = a8[0]; kp[1] = a8[1]; std::memcpy(kp + 2u, a8 + 4u, 32u);
-                ampk_quant_a8_32_scalar(vv, hd, a8); vp[0] = a8[0]; vp[1] = a8[1]; std::memcpy(vp + 2u, a8 + 4u, 32u);
+                uint8_t *kp = sb.data() + kv_off + (uint64_t)pos * kv_rb, *vp = kp + side_str;
+                if (!q8) {
+                    for (uint32_t j = 0u; j < hd; j++) { ampk_store_u16(kp + 2u * j, ampk_f32_to_f16(kv[j])); ampk_store_u16(vp + 2u * j, ampk_f32_to_f16(vv[j])); }
+                } else {
+                    uint8_t a8[36];
+                    ampk_quant_a8_32_scalar(kv, hd, a8); kp[0] = a8[0]; kp[1] = a8[1]; std::memcpy(kp + 2u, a8 + 4u, 32u);
+                    ampk_quant_a8_32_scalar(vv, hd, a8); vp[0] = a8[0]; vp[1] = a8[1]; std::memcpy(vp + 2u, a8 + 4u, 32u);
+                }
             }
         }
         a = {}; a.in0_off = 256u; a.out_off = 4096u; a.in0_stride = 128u; a.out_stride = 128u;
@@ -672,11 +835,28 @@ static void run_class2_trace_normal_bundle(const ftz_rt::FtzCfg &c, std::vector<
         ftz_rt::dispatch_1d(c, 1u, 64u, [&](uint32_t g, uint32_t t, uint32_t p) { msl_ftz_ns::ampk_k_attn(sb.data(), wb.data(), wb.data(), a, g, t, p); });
         push_u32(4096u, 32u);
     }
+
+    /* Separate trace-normal fused-ROPE KV_WRITE (F16 + Q8_0, incl. .m's exact fused-ROPE K vector). */
+    float fkv[32], fvv[32];
+    for (uint32_t i = 0u; i < 32u; i++) { fkv[i] = (i & 1u) ? -0.5f : 0.75f; fvv[i] = 0.25f; }
+    std::memcpy(sb.data() + 8192u, fkv, 128u);
+    std::memcpy(sb.data() + 8448u, fvv, 128u);
+    for (int q8 = 0; q8 < 2; q8++) {
+        uint32_t kv_rb = q8 ? 34u : 64u;
+        a = {}; a.in0_off = 8192u; a.in1_off = 8448u; a.in0_stride = 128u; a.in1_stride = 128u;
+        a.wq_off = 1536u; a.aux_off = 1792u;
+        a.kv_base_off = 28672u; a.kv_side_stride = kv_rb; a.kv_head_stride = kv_rb; a.kv_row_bytes = kv_rb;
+        a.op = AMPK_OP_KV_WRITE; a.flags = AMPK_OPF_FUSED_ROPE; a.layout = AMPK_ROPE_NORMAL;
+        a.n_rows = 1u; a.pos = 0u; a.dim0 = 1u; a.dim1 = 1u; a.dim2 = hd; a.dt = q8 ? AMPK_DT_Q8_0 : AMPK_DT_F16;
+        ftz_rt::dispatch_1d(c, 1u, 32u, [&](uint32_t g, uint32_t t, uint32_t p) { msl_ftz_ns::ampk_k_kv_write(sb.data(), wb.data(), wb.data(), a, g, t, p); });
+        push_bytes(28672u, 2u * kv_rb);
+    }
 }
 
 /* 3. Verify Class 2 exact pre-rounding trace-normal theorem across ALL 36 configs. */
 static int test_class2_trace_normal_all36(const std::vector<ftz_rt::FtzCfg> &cfgs) {
-    ftz_rt::FtzCfg strict_chk = {true, true, false, 0u, false, 0u, 1u};
+    ftz_rt::FtzCfg strict_chk = ftz_rt::k_strict_cfg;
+    strict_chk.check_trace_normal = true;
     ftz_rt::g_subnormal_events.store(0u);
     std::vector<uint32_t> strict_ref;
     run_class2_trace_normal_bundle(strict_chk, strict_ref);
@@ -698,6 +878,37 @@ static int test_class2_trace_normal_all36(const std::vector<ftz_rt::FtzCfg> &cfg
 
 /* 4. Verify Class 2 directional fl_ftz witnesses across ALL 36 configs (Section 6.1 & 6.2). */
 static int test_class2_directional_witnesses_all36(const std::vector<ftz_rt::FtzCfg> &cfgs) {
+    /* Pre-verify strict IEEE-754 ATTN normal p * v underflow produces a genuine non-zero subnormal. */
+    {
+        float p_norm = ampk_expdiff_f32(-87.0f, 0.0f);
+        uint32_t p_u = ampk_f32_bits(p_norm);
+        if (ftz_rt::is_subnorm_u(p_u) || p_u < 0x00800000u) {
+            std::fprintf(stderr, "[FAIL] ATTN witness p = exd(-87, 0) not normal (%08x)\n", p_u);
+            return 1;
+        }
+        std::vector<uint8_t> sb(8192u, 0u), wb(64u, 0u);
+        ampk_store_u32(sb.data() + 256u, ampk_f32_bits(87.0f));          /* Q[0] = 87.0f -> score[0]=0, score[1]=-87 */
+        ampk_store_u16(sb.data() + 4096u + 64u, ampk_f32_to_f16(-1.0f)); /* K[1][0] = -1.0f */
+        ampk_store_u16(sb.data() + 4096u + 192u, 0x0400u);               /* V[1][0] = +2^-14 */
+        ampk_store_u16(sb.data() + 4096u + 194u, 0x8400u);               /* V[1][1] = -2^-14 */
+        ampk_mtl_op_args a = {};
+        a.in0_off = 256u; a.out_off = 1024u; a.in0_stride = 128u; a.out_stride = 128u;
+        a.kv_base_off = 4096u; a.kv_side_stride = 128u; a.kv_head_stride = 128u; a.kv_row_bytes = 64u;
+        a.op = AMPK_OP_ATTN; a.n_rows = 1u; a.pos = 1u; a.dim0 = 1u; a.dim1 = 1u; a.dim2 = 32u;
+        a.dt = AMPK_DT_F16; a.f0 = 1.0f;
+        ftz_rt::dispatch_1d(ftz_rt::k_strict_cfg, 1u, 64u, [&](uint32_t g, uint32_t t, uint32_t p) {
+            msl_ftz_ns::ampk_k_attn(sb.data(), wb.data(), wb.data(), a, g, t, p);
+        });
+        uint32_t s_pos = ampk_le32(sb.data() + 1024u), s_neg = ampk_le32(sb.data() + 1028u);
+        uint32_t want_pos = ampk_f32_bits(p_norm * ampk_f16_to_f32(0x0400u));
+        uint32_t want_neg = ampk_f32_bits(p_norm * ampk_f16_to_f32(0x8400u));
+        if (!ftz_rt::is_subnorm_u(s_pos) || !ftz_rt::is_subnorm_u(s_neg) || s_pos != want_pos || s_neg != want_neg) {
+            std::fprintf(stderr, "[FAIL] strict ATTN p*v subnormal witness (%08x,%08x) != (%08x,%08x)\n",
+                         s_pos, s_neg, want_pos, want_neg);
+            return 1;
+        }
+    }
+
     for (size_t ci = 0; ci < cfgs.size(); ci++) {
         const auto &c = cfgs[ci];
         std::vector<uint8_t> sb(16384u, 0u), wb(1024u, 0u);
@@ -711,17 +922,29 @@ static int test_class2_directional_witnesses_all36(const std::vector<ftz_rt::Ftz
             return ampk_le32(sb.data() + 1024u);
         };
         uint32_t fz = (c.ftz_sign == AMPK_FTZ_SIGN_SIGNED) ? 0x80000000u : 0x00000000u;
+        /* MUL(-2^-70, 2^-90) rounds to -0.0f in IEEE binary32: under after_rounding_in_format
+         * (0 < |fl_ieee32(exact)| < eta is FALSE), IEEE -0.0f sign (0x80000000) is preserved. */
+        uint32_t want_under_ieee_zero = (c.tininess_rule == AMPK_FTZ_TINY_AFTER_ROUNDING_IN_FORMAT) ? 0x80000000u : fz;
         uint32_t w1 = (c.tininess_rule == AMPK_FTZ_TINY_AFTER_ROUNDING_IN_FORMAT) ? 0x00800000u : 0x00000000u;
         uint32_t w2 = (c.tininess_rule == AMPK_FTZ_TINY_BEFORE_ROUNDING) ? 0x00000000u : 0x00800000u;
         uint32_t want_neg_daz = c.input_daz ? ((c.daz_sign == AMPK_FTZ_SIGN_SIGNED) ? 0x80000000u : 0x00000000u) : 0xB4000000u;
         uint32_t want_pos_daz = c.input_daz ? 0x00000000u : 0x2B800000u; /* 2^-140 * 2^100 = 2^-40 */
         if (run_mul(0x80000001u, 0x7E800000u) != want_neg_daz ||
             run_mul(0x00000200u, 0x71800000u) != want_pos_daz ||
-            run_mul(0x9C800000u, 0x12800000u) != fz || /* MUL(-2^-70, 2^-90) */
-            run_mul(0x20000000u, 0x1F800000u) != 0x00000000u || /* MUL(2^-63, 2^-64) */
+            run_mul(0xA0000000u, 0x1F800000u) != fz ||                   /* MUL(-2^-63, 2^-64) -> subnormal in format */
+            run_mul(0x9C800000u, 0x12800000u) != want_under_ieee_zero || /* MUL(-2^-70, 2^-90) -> IEEE -0.0f */
+            run_mul(0x20000000u, 0x1F800000u) != 0x00000000u ||          /* MUL(2^-63, 2^-64) */
             run_mul(0x3F7FFFFFu, 0x00800000u) != w1 ||
             run_mul(0x20000001u, 0x1FFFFFFEu) != w2) {
             std::fprintf(stderr, "[FAIL] ftz elem witnesses cfg#%zu\n", ci); return 1;
+        }
+        /* Verify fl_fma matches after_rounding_in_format IEEE-zero preservation too. */
+        ftz_rt::tl_cfg = c;
+        uint32_t fma_u = ftz_rt::fl_fma(0x9C800000u, 0x12800000u, 0x00000000u);
+        ftz_rt::tl_cfg = ftz_rt::k_strict_cfg;
+        if (fma_u != want_under_ieee_zero) {
+            std::fprintf(stderr, "[FAIL] ftz fl_fma ieee-zero cfg#%zu got %08x want %08x\n", ci, fma_u, want_under_ieee_zero);
+            return 1;
         }
         /* Production HEAD_RMSNORM with subnormal x[0] = 2^-127, eps = 2^-40, w = 1 -> 0x0A000000. */
         std::memset(sb.data(), 0, 4096u);
@@ -754,22 +977,22 @@ static int test_class2_directional_witnesses_all36(const std::vector<ftz_rt::Ftz
             std::fprintf(stderr, "[FAIL] ftz gelu2(-52) cfg#%zu got %08x\n", ci, ampk_le32(sb.data() + 1024u));
             return 1;
         }
-        /* ATTN normal p * v underflow (two positions with score gap > 90 -> exf flushes cleanly, finite output). */
+        /* ATTN normal p * v underflow: score gap -87 (p normal ~1.40*2^-126), V[0]=0, V[1]=+-2^-14.
+         * Strict IEEE yields non-zero subnormal; fl_ftz flushes p * v to 0 -> output 0x00000000. */
         std::memset(sb.data(), 0, 8192u);
-        for (uint32_t j = 0; j < 32u; j++) {
-            ampk_store_u32(sb.data() + 256u + 4u * j, ampk_f32_bits(10.0f));
-            ampk_store_u16(sb.data() + 4096u + 2u * j, ampk_f32_to_f16(1.0f));          /* K[0] -> dot=320 */
-            ampk_store_u16(sb.data() + 4096u + 64u + 2u * j, ampk_f32_to_f16(-1.0f));   /* K[1] -> dot=-320 */
-            ampk_store_u16(sb.data() + 4096u + 128u + 2u * j, ampk_f32_to_f16(0.5f));   /* V[0] */
-            ampk_store_u16(sb.data() + 4096u + 192u + 2u * j, ampk_f32_to_f16(-0.25f)); /* V[1] */
-        }
+        ampk_store_u32(sb.data() + 256u, ampk_f32_bits(87.0f));
+        ampk_store_u16(sb.data() + 4096u + 64u, ampk_f32_to_f16(-1.0f));
+        ampk_store_u16(sb.data() + 4096u + 192u, 0x0400u); /* +2^-14 */
+        ampk_store_u16(sb.data() + 4096u + 194u, 0x8400u); /* -2^-14 */
         a = {}; a.in0_off = 256u; a.out_off = 1024u; a.in0_stride = 128u; a.out_stride = 128u;
         a.kv_base_off = 4096u; a.kv_side_stride = 128u; a.kv_head_stride = 128u; a.kv_row_bytes = 64u;
         a.op = AMPK_OP_ATTN; a.n_rows = 1u; a.pos = 1u; a.dim0 = 1u; a.dim1 = 1u; a.dim2 = 32u;
-        a.dt = AMPK_DT_F16; a.f0 = 0.25f; /* scores +80 vs -80, diff -160 */
+        a.dt = AMPK_DT_F16; a.f0 = 1.0f;
         ftz_rt::dispatch_1d(c, 1u, 64u, [&](uint32_t g, uint32_t t, uint32_t p) { msl_ftz_ns::ampk_k_attn(sb.data(), wb.data(), wb.data(), a, g, t, p); });
-        if (ampk_le32(sb.data()) != 0u || ampk_le32(sb.data() + 1024u) != ampk_f32_bits(0.5f)) {
-            std::fprintf(stderr, "[FAIL] ftz attn underflow cfg#%zu got %08x\n", ci, ampk_le32(sb.data() + 1024u));
+        if (ampk_le32(sb.data()) != 0u || ampk_le32(sb.data() + 1024u) != 0x00000000u ||
+            ampk_le32(sb.data() + 1028u) != 0x00000000u) {
+            std::fprintf(stderr, "[FAIL] ftz attn p*v underflow cfg#%zu got (%08x,%08x)\n",
+                         ci, ampk_le32(sb.data() + 1024u), ampk_le32(sb.data() + 1028u));
             return 1;
         }
     }

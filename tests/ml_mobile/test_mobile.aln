@@ -243,6 +243,7 @@
              (fx= cp (fx- want-gen 2))
              (fx= pc want-chunks)
              (fx= rv want-reset)
+             (s/contains txt "\"metal_profile\":")
              (s/contains txt "\"prefill\":{")
              (not (null sp)) (not (null dl)) (not (null ap)) (not (null ps))
              (fx= (len sp) want-gen) (fx= (len dl) want-gen)

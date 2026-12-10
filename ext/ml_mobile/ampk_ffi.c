@@ -370,7 +370,11 @@ static int32_t ffi_token_query(int32_t handle, int32_t token, int32_t idx, int w
         else if (idx >= 0 && (size_t)idx < n) out = (int32_t)b[idx];
     }
     release_handle(slot);
-    if (out < 0) return ffi_record_msg(rc == AMPK_OK ? AMPK_ERR_ARG : rc, "token query out of range");
+    if (out < 0) {
+        return ffi_record_msg(rc == AMPK_OK ? AMPK_ERR_ARG : rc,
+                              want_byte ? "token byte index out of range"
+                                        : "invalid token id or missing tokenizer");
+    }
     ffi_clear_err();
     return out;
 }

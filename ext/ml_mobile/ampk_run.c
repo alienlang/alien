@@ -804,6 +804,9 @@ int ampk_image_embed(ampk_model *m, const uint8_t *rgb8, size_t len, int32_t w, 
     return stub_unsup(m, "vision encoder lands in Wave 6", e);
 }
 
+/* Active Metal precision profile (AMPK_MTL_PROF_*): production non-Apple and WebAssembly
+ * builds always return AMPK_MTL_PROF_NONE (metal_active stays 0); a non-NONE return off Apple
+ * occurs strictly when the portable ampk_metal_test_set_env_hook unit-test mock is active. */
 uint32_t ampk_metal_active_profile(const ampk_model *m) {
 #if defined(__wasm__)
     (void)m;
