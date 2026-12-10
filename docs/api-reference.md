@@ -2417,7 +2417,7 @@ All 15 generic combinators and container lookups declare explicit function-level
 
 ## 13. Opt-in Package Tier ([`lib/`](../lib/README.md))
 
-The [`lib/`](../lib/README.md) opt-in package tier contains **390+ top-level `.aln` modules** plus 5 full-stack subdirectories (`db.*`, `dw.*`, `web.*`, `touch.*`, `ml.*`). See **[`lib/README.md`](../lib/README.md)** for the single canonical catalog of all packages and **[`lib/SCRIPTING.md`](../lib/SCRIPTING.md)** for the scripting and `build/alien-run` guide.
+The [`lib/`](../lib/README.md) opt-in package tier contains **1,000+ top-level `.aln` modules** plus 11 full-stack subdirectories (`db.*`, `db_mobile.*`, `dw.*`, `web.*`, `mvc.*`, `touch.*`, `ml.*`, `ml_mobile.*`, `audio_rt.*`, `browser.*`, `privacy.*`). See **[`lib/README.md`](../lib/README.md)** for the single canonical catalog of all packages and **[`lib/SCRIPTING.md`](../lib/SCRIPTING.md)** for the scripting and `build/alien-run` guide.
 
 **Overview by domain** (all opt-in via `--lib-dir lib`):
 - **Data, text, parsing & formats**: JSON (`json`, `sjson`), JSONL (`jsonl`), JSON-RPC 2.0 (`jsonrpc`), SSE (`sse`), PEG, regex, SQL, GraphQL, Markdown, YAML, TOML, XML, CSV, Unicode, BPE, Rope.
