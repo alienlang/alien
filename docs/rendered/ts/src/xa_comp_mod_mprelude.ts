@@ -2936,7 +2936,7 @@ export function xaAirOptHlMergeLoop(resVec: unknown, idx: unknown, n: unknown, a
  * module-wide W13-C certifier and closed-world `mod-local` seed scan run first, before any split.
  */
 export function xaAirOptHlFns(fns0: unknown, dataKinds0: unknown, modData: unknown): unknown {
-  const wcr = xaAirWproofCertifyFns(fns0, dataKinds0);
+  const wcr = xaAirWproofCertifyFnsOpt(fns0, dataKinds0);
   const fns = head(wcr);
   const dataKinds = tail(wcr);
   const kdCtx = xaAirOptKdCollectSeeds(fns, modData);

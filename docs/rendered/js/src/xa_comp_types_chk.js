@@ -1447,7 +1447,8 @@ function xaGtypInferOne(fn, params, body, ptypes, sktmap, funs, ft2, st0, mset, 
   return cons(inf, w1);
 }
 
-/** Builds a symbol-keyed copy of `nset` mapping exact and lowercased symbols to canonical function names for fast lookup. */
+/** Builds a symbol-keyed copy of `nset` mapping exact and lowercased symbols to canonical function names via `!map`. */
+/** @param {ReadonlyMap<unknown, unknown>} acc @unique acc: !map, -> !map @returns {ReadonlyMap<unknown, unknown>} */
 function xaGtypNameSymSet(names, nset, acc) {
   if ((names === null)) {
     return acc;
@@ -1455,16 +1456,16 @@ function xaGtypNameSymSet(names, nset, acc) {
     const fn = head(names);
     const low = stringDowncase(al_str(fn));
     const canon = (nset.get(low) ?? null);
-    const a1 = mapPut(acc, stringToSymbol(fn), canon);
-    const a2 = (al_equal(low, fn) ? a1 : mapPut(a1, stringToSymbol(low), canon));
-    return xaGtypNameSymSet(tail(names), nset, a2);
+    const a1 = mapPut(acc, stringToSymbol(fn), canon); // !unique
+    return xaGtypNameSymSet(tail(names), nset, (al_equal(low, fn) ? a1 : mapPut(a1, stringToSymbol(low), canon)));
   }
 }
 
 /**
  * Caches non-self edges and case-insensitive self mentions in the original leaf order, using symbol-keyed O(1) lookup
- * to skip `string-downcase` on lowercase symbols.
+ * to skip `string-downcase` on lowercase symbols and in-place `!map` `seen`.
  */
+/** @param {ReadonlyMap<unknown, unknown>} seen @unique seen: !map */
 function xaGtypBodyCallees(x, stk, nset, nsym, self, selfS, selfLs, seen, acc, selfr) {
   const hasTail = pairp(x);
   const hd = (al_truthy(hasTail) ? head(x) : x);
@@ -1483,15 +1484,14 @@ function xaGtypBodyCallees(x, stk, nset, nsym, self, selfS, selfLs, seen, acc, s
     } else {
       const r0 = (nsym.get(hd) ?? null);
       if ((!(r0 === null))) {
-        const add = al_bool((!(al_truthy(xaSbHasP(r0, seen)))));
+        const add = al_bool((!seen.has(r0)));
         const a1 = (al_truthy(add) ? cons(r0, acc) : acc);
-        const sn1 = (al_truthy(add) ? xaSbPut(r0, true, seen) : seen);
         if (al_truthy(tl)) {
-          return xaGtypBodyCallees(tl, stk, nset, nsym, self, selfS, selfLs, sn1, a1, selfr);
+          return xaGtypBodyCallees(tl, stk, nset, nsym, self, selfS, selfLs, (al_truthy(add) ? mapPut(seen, r0, true) : seen), a1, selfr);
         } else if ((stk === null)) {
           return cons(selfr, a1);
         } else {
-          return xaGtypBodyCallees(head(stk), tail(stk), nset, nsym, self, selfS, selfLs, sn1, a1, selfr);
+          return xaGtypBodyCallees(head(stk), tail(stk), nset, nsym, self, selfS, selfLs, (al_truthy(add) ? mapPut(seen, r0, true) : seen), a1, selfr);
         }
       } else {
         const s = al_str(hd);
@@ -1500,16 +1500,15 @@ function xaGtypBodyCallees(x, stk, nset, nsym, self, selfS, selfLs, seen, acc, s
           const k = stringDowncase(s);
           const isSelf = al_equal(k, self);
           const r = ((!al_truthy(isSelf)) ? (nset.get(k) ?? null) : null);
-          const add = (al_truthy(r) ? al_bool((!(al_truthy(xaSbHasP(r, seen))))) : null);
+          const add = (al_truthy(r) ? al_bool((!seen.has(r))) : null);
           const a1 = (al_truthy(add) ? cons(r, acc) : acc);
-          const sn1 = (al_truthy(add) ? xaSbPut(r, true, seen) : seen);
           const s1 = (al_truthy(selfr) ? selfr : isSelf);
           if (al_truthy(tl)) {
-            return xaGtypBodyCallees(tl, stk, nset, nsym, self, selfS, selfLs, sn1, a1, s1);
+            return xaGtypBodyCallees(tl, stk, nset, nsym, self, selfS, selfLs, (al_truthy(add) ? mapPut(seen, r, true) : seen), a1, s1);
           } else if ((stk === null)) {
             return cons(s1, a1);
           } else {
-            return xaGtypBodyCallees(head(stk), tail(stk), nset, nsym, self, selfS, selfLs, sn1, a1, s1);
+            return xaGtypBodyCallees(head(stk), tail(stk), nset, nsym, self, selfS, selfLs, (al_truthy(add) ? mapPut(seen, r, true) : seen), a1, s1);
           }
         } else if (al_truthy(tl)) {
           return xaGtypBodyCallees(tl, stk, nset, nsym, self, selfS, selfLs, seen, acc, selfr);
@@ -1530,6 +1529,7 @@ function xaGtypBodyCallees(x, stk, nset, nsym, self, selfS, selfLs, seen, acc, s
 }
 
 /** Keeps the original case-insensitive vertex mapping, including collisions with declared functions. */
+/** @param {ReadonlyMap<unknown, unknown>} acc @unique acc: !map, -> !map @returns {ReadonlyMap<unknown, unknown>} */
 function xaGtypNameSet(names, acc) {
   if ((names === null)) {
     return acc;
@@ -1560,6 +1560,7 @@ function xaGtypInferNamesIdx(names, funs, gidx, acc) {
  * A dependency on a declared function can still order inferred functions through its body; the reverse map is
  * rebuilt from `deps` by `xa-gtyp-rdeps-loop` only when a non-converged fixpoint needs it.
  */
+/** @param {ReadonlyMap<unknown, unknown>} deps @param {ReadonlyMap<unknown, unknown>} selfs @unique deps: !map, selfs: !map */
 function xaGtypCallGraph(ns, nset, nsym, funs, deps, selfs) {
   if ((ns === null)) {
     return cons(deps, selfs);
@@ -1569,20 +1570,21 @@ function xaGtypCallGraph(ns, nset, nsym, funs, deps, selfs) {
     const low = stringDowncase(fn);
     const rel = (
       al_truthy(body)
-        ? xaGtypBodyCallees(body, null, nset, nsym, low, stringToSymbol(fn), stringToSymbol(low), null, null, null)
+        ? xaGtypBodyCallees(body, null, nset, nsym, low, stringToSymbol(fn), stringToSymbol(low), new Map(), null, null)
         : null
     );
     const cs = ((rel === null) ? null : tail(rel));
-    return xaGtypCallGraph(tail(ns), nset, nsym, funs, (al_truthy(cs) ? mapPut(deps, fn, cs) : deps), ((al_truthy(rel) && al_truthy(head(rel))) ? xaSbPut(fn, true, selfs) : selfs));
+    return xaGtypCallGraph(tail(ns), nset, nsym, funs, (al_truthy(cs) ? mapPut(deps, fn, cs) : deps), ((al_truthy(rel) && al_truthy(head(rel))) ? mapPut(selfs, fn, true) : selfs));
   }
 }
 
 /** Records `fn` as a caller of every callee in `cs` in the reverse call map. */
+/** @param {ReadonlyMap<unknown, unknown>} rdeps @unique rdeps: !map, -> !map @returns {ReadonlyMap<unknown, unknown>} */
 function xaGtypAddCallers(cs, fn, rdeps) {
   if ((cs === null)) {
     return rdeps;
   } else {
-    return xaGtypAddCallers(tail(cs), fn, xaSbPut(head(cs), cons(fn, xaSbGetVal(head(cs), rdeps)), rdeps));
+    return xaGtypAddCallers(tail(cs), fn, mapPut(rdeps, head(cs), cons(fn, (rdeps.get(head(cs)) ?? null))));
   }
 }
 
@@ -1590,6 +1592,7 @@ function xaGtypAddCallers(cs, fn, rdeps) {
  * Rebuilds the reverse call map from the forward `deps` of `xa-gtyp-call-graph`, visiting vertices `ns` in the same
  * order so every callee's caller list matches an eager build.
  */
+/** @param {ReadonlyMap<unknown, unknown>} rdeps @unique rdeps: !map, -> !map @returns {ReadonlyMap<unknown, unknown>} */
 function xaGtypRdepsLoop(ns, deps, rdeps) {
   if ((ns === null)) {
     return rdeps;
@@ -1599,6 +1602,7 @@ function xaGtypRdepsLoop(ns, deps, rdeps) {
 }
 
 /** Marks the exact names to retain after touring the full dependency graph. */
+/** @param {ReadonlyMap<unknown, unknown>} acc @unique acc: !map, -> !map @returns {ReadonlyMap<unknown, unknown>} */
 function xaGtypNameSetExact(names, acc) {
   if ((names === null)) {
     return acc;
@@ -1608,6 +1612,7 @@ function xaGtypNameSetExact(names, acc) {
 }
 
 /** Explicit-stack DFS in the original edge order, yielding only vertices with an inference step. */
+/** @param {ReadonlyMap<unknown, unknown>} seen @unique seen: !map */
 function xaGtypTopoLoop(todo, stk, deps, seen, active, acc) {
   if (pairp(stk)) {
     const fr = head(stk);
@@ -1655,7 +1660,7 @@ function xaGtypWidenDeps(work, rdeps, grtbl, seen) {
  */
 function xaGtypInferFix(names, funs, ft2, st0, hasGen, msets, selfs, grtbl, wlim, w, left, cgnames, deps, chg, full, clk, itm, ctm) {
   if ((left <= 0n)) {
-    return cons(xaGtypWidenDeps(chg, xaGtypRdepsLoop(cgnames, deps, null), grtbl, null), w);
+    return cons(xaGtypWidenDeps(chg, xaGtypRdepsLoop(cgnames, deps, new Map()), grtbl, null), w);
   } else {
     const r = xaGtypInferRound(names, funs, ft2, st0, hasGen, msets, selfs, grtbl, wlim, w, null, full, deps, clk, itm, ctm);
     if ((nth(2n, r) === null)) {
@@ -1931,7 +1936,7 @@ function xaGtypInferMod(names, eligible, funs, ft2, st0, hasGen, msets, wlim, f1
   const nset = xaGtypNameSet(names, new Map());
   const nsym = xaGtypNameSymSet(names, nset, new Map());
   const nn = al_len(names);
-  const cg = xaGtypCallGraph(names, nset, nsym, funs, new Map(), null);
+  const cg = xaGtypCallGraph(names, nset, nsym, funs, new Map(), new Map());
   const deps = head(cg);
   const selfs = tail(cg);
   const full = (al_bool((!(wlim === null))) || al_bool((!(al_len(nset) === nn))));

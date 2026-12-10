@@ -1,4 +1,4 @@
-// [Alien pure view (cpp) | 240 fns, 0 structs | 0 effectful]
+// [Alien pure view (cpp) | 242 fns, 0 structs | 0 effectful]
 
 #include <any>
 #include <cstddef>
@@ -4075,8 +4075,37 @@ inline std::string al_format_sexp(const AlVal&) { return {}; }
   }
 }
 
+/// Zero-alloc pre-check: true when `insts` contains at least 2 non-imm32 `imm-i` operands (needed for intra-block CSE).
+// local
+[[nodiscard]] bool xa_air_opt_ci64_has2_p(std::vector<AlVal> insts, int64_t i, int64_t n, int64_t seen) {
+  if (seen >= int64_t{2}) {
+    return true;
+  } else if (i >= n) {
+    return false;
+  } else {
+    const auto args = xa_air_inst_args(al_vec_ref(insts, i));
+    const auto s1 = al_if((al_is_pair(args) && al_is_pair(al_tail(args)) && al_is_null(al_tail(al_tail(args)))), [&]() { return al_fx_add(seen, al_fx_add((al_truthy(xa_air_opt_ci64_big_imm_p(al_head(args))) ? int64_t{1} : int64_t{0}), (al_truthy(xa_air_opt_ci64_big_imm_p(al_head(al_tail(args)))) ? int64_t{1} : int64_t{0}))); }, [&]() { return seen; });
+    return xa_air_opt_ci64_has2_p(insts, al_fx_add(i, int64_t{1}), n, s1);
+  }
+}
+
+/// Copies unchanged blocks `0..end-1` in reverse onto `acc` on the first edited block in `xa-air-opt-ci64-blks`.
+// local
+[[nodiscard]] AlVal xa_air_opt_ci64_blk_pfx(std::vector<AlVal> blocks, int64_t i, int64_t end, auto acc) {
+  if (i >= end) {
+    return acc;
+  } else {
+    return xa_air_opt_ci64_blk_pfx(
+      blocks,
+      al_fx_add(i, int64_t{1}),
+      end,
+      al_cons(al_vec_ref(blocks, i), acc)
+    );
+  }
+}
+
 /// Walks blocks `b..nb-1` materializing the non-imm32 `imm-i` constants repeated within one barrier-free run of a
-/// block (xa-air-opt-ci64-runs), after a whole-block count rules out the blocks without a repeated constant.
+/// block (xa-air-opt-ci64-runs), skipping map/list allocations on blocks without at least two big immediates.
 // local
 [[nodiscard]] AlVal xa_air_opt_ci64_blks(std::vector<AlVal> blocks, int64_t b, int64_t nb, auto valtbl, auto id, auto acc, auto chg) {
   if (b >= nb) {
@@ -4086,7 +4115,7 @@ inline std::string al_format_sexp(const AlVal&) { return {}; }
     const auto insts = xa_air_blk_insts(blk);
     const auto ni = al_len(insts);
     const auto r = [&]() -> AlVal {
-      if (ni < int64_t{2}) {
+      if ((ni < int64_t{2}) || (!(xa_air_opt_ci64_has2_p(insts, int64_t{0}, ni, int64_t{0})))) {
         return nullptr;
       } else {
         const auto cr = xa_air_opt_ci64_count(insts, int64_t{0}, ni, valtbl, AlMap{}, nullptr);
@@ -4104,10 +4133,11 @@ inline std::string al_format_sexp(const AlVal&) { return {}; }
         nb,
         valtbl,
         al_if(al_is_null(r), [&]() { return id; }, [&]() { return al_nth(int64_t{1}, r); }),
-        al_cons(blk, acc),
+        al_if(al_truthy(chg), [&]() { return al_cons(blk, acc); }, [&]() { return acc; }),
         chg
       );
     } else {
+      const auto pfx = al_if(al_truthy(chg), [&]() { return acc; }, [&]() { return xa_air_opt_ci64_blk_pfx(blocks, int64_t{0}, b, nullptr); });
       return xa_air_opt_ci64_blks(
         blocks,
         al_fx_add(b, int64_t{1}),
@@ -4121,7 +4151,7 @@ inline std::string al_format_sexp(const AlVal&) { return {}; }
           xa_air_list_to_vec(al_reverse(al_nth(int64_t{0}, r))),
           xa_air_blk_term(blk),
           xa_air_blk_attrs(blk)
-        ), acc),
+        ), pfx),
         true
       );
     }
@@ -5730,7 +5760,7 @@ inline std::string al_format_sexp(const AlVal&) { return {}; }
   const auto term = al_nth(int64_t{3}, fblk);
   return xa_air_opt_kb_sp_inst_refs(
     al_nth(int64_t{2}, fblk),
-    al_if(al_is_pair(term), [&]() { return xa_air_opt_kb_sp_refs(xa_air_term_args(term), nullptr); }, [&]() { return nullptr; })
+    al_if((!al_is_null(term)), [&]() { return xa_air_opt_kb_sp_refs(xa_air_term_args(term), nullptr); }, [&]() { return nullptr; })
   );
 }
 

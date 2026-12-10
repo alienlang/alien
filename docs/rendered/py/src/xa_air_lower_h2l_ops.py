@@ -2843,17 +2843,12 @@ def xa_air_h2l_check_known_p(kind, x_op, kmap):
         )
     )
 
-# Dispatch one AIR-H instruction. Walk the fixed record spine once, and do not unpack
-# facts or attributes when an unchanged instruction can be forwarded verbatim.
+# Dispatch one AIR-H instruction via O(1) flat-vector field reads; forward unchanged instructions verbatim.
 def xa_air_h2l_inst(ins, valtbl, blocks, st):
-    fields = tail(ins)
-    op_args = tail(fields)
-    arg_meta = tail(op_args)
-    meta = tail(arg_meta)
-    op0 = head(op_args)
+    dsts = xa_air_inst_dsts(ins)
+    op0 = xa_air_inst_op(ins)
     op = (op0 if stringp(op0) else str(op0))
-    dsts = head(fields)
-    src = head(tail(meta))
+    src = xa_air_inst_src(ins)
     st0 = xa_air_h2l_st_set_src(st, src)
     action = xa_air_h2l_vs_action(dsts, xa_air_h2l_st_vs(st0))
     if al_eq(action, sym("skip")):
@@ -2868,7 +2863,7 @@ def xa_air_h2l_inst(ins, valtbl, blocks, st):
             st0
         )
     else:
-        orig_args = head(arg_meta)
+        orig_args = xa_air_inst_args(ins)
         subst = xa_air_h2l_st_subst(st0)
         args = (
             orig_args
@@ -2878,10 +2873,10 @@ def xa_air_h2l_inst(ins, valtbl, blocks, st):
         if al_equal(op, "h.const"):
             return xa_air_h2l_f64_const_raw(dsts, args, xa_air_h2l_emit_inst(ins, st0))
         elif (al_equal(op, "call") and
-            (not (xa_air_h2l_getor_callee(args, dsts, nth(2, meta), valtbl, blocks, st0) is None))):
-            return xa_air_h2l_lower_get_or(xa_air_h2l_getor_callee(args, dsts, nth(2, meta), valtbl, blocks, st0), dsts, args, nth(2, meta), st0)
+            (not (xa_air_h2l_getor_callee(args, dsts, xa_air_inst_attrs(ins), valtbl, blocks, st0) is None))):
+            return xa_air_h2l_lower_get_or(xa_air_h2l_getor_callee(args, dsts, xa_air_inst_attrs(ins), valtbl, blocks, st0), dsts, args, xa_air_inst_attrs(ins), st0)
         elif (al_truthy(string_eq_at(op, 0, "l.")) or al_equal(op, "call") or al_equal(op, "call.clo")):
-            a0 = nth(2, meta)
+            a0 = xa_air_inst_attrs(ins)
             a1 = (
                 xa_air_h2l_drop_attr(a0, "bmask")
                 if (al_equal(op, "call") and (not (xa_air_v_get_attr(a0, "bmask") is None)))
@@ -2891,12 +2886,12 @@ def xa_air_h2l_inst(ins, valtbl, blocks, st):
                 (
                     ins
                     if (al_eq(args, orig_args) and al_eq(a1, a0))
-                    else xa_air_mk_inst(dsts, op0, args, head(meta), src, a1)
+                    else xa_air_mk_inst(dsts, op0, args, xa_air_inst_facts(ins), src, a1)
                 ),
                 st0
             )
         else:
-            return xa_air_h2l_inst_h(ins, op0, op, dsts, orig_args, args, head(meta), src, nth(2, meta), subst, valtbl, blocks, st0)
+            return xa_air_h2l_inst_h(ins, op0, op, dsts, orig_args, args, xa_air_inst_facts(ins), src, xa_air_inst_attrs(ins), subst, valtbl, blocks, st0)
 
 # After an `h.const` of an interned `f64` datum, materialize its raw IEEE-754 bits once with an `l.bitcast` of the
 # exact pattern (`-0.0` keeps its sign bit; a NaN keeps the load) and record them in `f64-unbox-map`: every inline f64

@@ -2937,7 +2937,7 @@ function xaAirOptHlMergeLoop(resVec, idx, n, accRev) {
  * module-wide W13-C certifier and closed-world `mod-local` seed scan run first, before any split.
  */
 function xaAirOptHlFns(fns0, dataKinds0, modData) {
-  const wcr = xaAirWproofCertifyFns(fns0, dataKinds0);
+  const wcr = xaAirWproofCertifyFnsOpt(fns0, dataKinds0);
   const fns = head(wcr);
   const dataKinds = tail(wcr);
   const kdCtx = xaAirOptKdCollectSeeds(fns, modData);

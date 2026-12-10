@@ -1,4 +1,4 @@
-// [Alien pure view (js) | 276 fns, 0 structs | 0 effectful]
+// [Alien pure view (js) | 277 fns, 0 structs | 0 effectful]
 // integer model: every Alien integer is a BigInt (123n; exact, arbitrary precision); f64 values are Numbers;
 // mixing the two throws TypeError as in Alien. String(x) prints an integer without the n suffix.
 // Alien semantics helpers used below
@@ -1650,6 +1650,7 @@ function xaAirRaBridgeVregsScan(vars, valtbl, vid, ok, reps, acc) {
 }
 
 /** Name -> vreg id map of the ordered variables `vars` (a later duplicate name keeps the later id). */
+/** @param {ReadonlyMap<unknown, unknown>} vmap @unique vmap: !map, -> !map @returns {ReadonlyMap<unknown, unknown>} */
 function xaAirRaBridgeVmapLoop(vars, vid, vmap) {
   if ((vars === null)) {
     return vmap;
@@ -1674,6 +1675,7 @@ function xaAirRaBridgeVregsLoop(vars, valtbl, vid, vmap, vrepM, acc) {
 }
 
 /** Maps every AIR block label name to its dense integer block ID. */
+/** @param {ReadonlyMap<unknown, unknown>} bmap @unique bmap: !map, -> !map @returns {ReadonlyMap<unknown, unknown>} */
 function xaAirRaBridgeBlkMapLoop(blocks, i, n, bmap) {
   if ((i >= n)) {
     return bmap;
@@ -3253,42 +3255,48 @@ function xaAirRaXcMarkExitCalls(airFn, target) {
   if (((n < 2n) || (!al_truthy(xaAirRaTgtColdCallsP(target))))) {
     return airFn;
   } else {
-    const bi = xaAirRaXcBlocks(blocks, 0n, n, xaAirRaBridgeBlkMapLoop(blocks, 0n, n, new Map()), null, null, null);
-    const pd = (
-      al_truthy(al_vec_ref(bi, 2n))
-        ? null
-        : xaAirRaXcPreds(al_vec_ref(bi, 0n), 0n, n, new Map(), new Map())
-    );
-    const done = (
-      (pd === null)
-        ? null
-        : xaAirRaXcPeel(xaAirRaXcPick(tail(pd), null, true, 0n, n, null), head(pd), tail(pd), new Map())
-    );
-    const cands = (
-      ((done === null) || (al_len(done) === n))
-        ? cons(new Map(), 0n)
-        : xaAirRaXcCands(blocks, 0n, n, al_vec_ref(bi, 1n), done, xaAirRaXcReach(xaAirRaXcPick(null, done, null, 0n, n, null), al_vec_ref(bi, 0n), new Map()), xaAirRaXcBypass(al_vec_ref(bi, 0n), head(pd), n, done), new Map(), 0n)
-    );
-    const mk = (
-      (al_len(head(cands)) === 0n)
-        ? cands
-        : xaAirRaXcGainers(mapKeys(head(cands)), blocks, al_vec_ref(bi, 0n), done, cons(xaAirRaXcRegionDefs(blocks, 0n, n, done, new Map()), xaAirFnValtbl(airFn)), xaAirListToVec(al_vec_ref(bi, 1n)), new Map(), 0n)
-    );
-    if (((al_len(head(mk)) === 0n) || (tail(mk) > 2n))) {
+    const bi0 = xaAirFnBlkidx(airFn);
+    const bmap = ((mapp(bi0) && (al_len(bi0) === n)) ? bi0 : xaAirRaBridgeBlkMapLoop(blocks, 0n, n, new Map()));
+    if ((!(al_truthy(xaAirOptLicmHasRetreatP(blocks, 0n, n, bmap))))) {
       return airFn;
     } else {
-      return xaAirMkFn(
-        xaAirFnName(airFn),
-        xaAirFnParams(airFn),
-        xaAirFnRets(airFn),
-        xaAirFnEffects(airFn),
-        xaAirFnCaps(airFn),
-        xaAirRaXcMark(blocks, 0n, n, head(mk), null),
-        xaAirFnValtbl(airFn),
-        xaAirFnValord(airFn),
-        xaAirFnBlkidx(airFn),
-        xaAirFnAttrs(airFn)
+      const bi = xaAirRaXcBlocks(blocks, 0n, n, bmap, null, null, null);
+      const pd = (
+        al_truthy(al_vec_ref(bi, 2n))
+          ? null
+          : xaAirRaXcPreds(al_vec_ref(bi, 0n), 0n, n, new Map(), new Map())
       );
+      const done = (
+        (pd === null)
+          ? null
+          : xaAirRaXcPeel(xaAirRaXcPick(tail(pd), null, true, 0n, n, null), head(pd), tail(pd), new Map())
+      );
+      const cands = (
+        ((done === null) || (al_len(done) === n))
+          ? cons(new Map(), 0n)
+          : xaAirRaXcCands(blocks, 0n, n, al_vec_ref(bi, 1n), done, xaAirRaXcReach(xaAirRaXcPick(null, done, null, 0n, n, null), al_vec_ref(bi, 0n), new Map()), xaAirRaXcBypass(al_vec_ref(bi, 0n), head(pd), n, done), new Map(), 0n)
+      );
+      const mk = (
+        (al_len(head(cands)) === 0n)
+          ? cands
+          : xaAirRaXcGainers(mapKeys(head(cands)), blocks, al_vec_ref(bi, 0n), done, cons(xaAirRaXcRegionDefs(blocks, 0n, n, done, new Map()), xaAirFnValtbl(airFn)), xaAirListToVec(al_vec_ref(bi, 1n)), new Map(), 0n)
+      );
+      if (((al_len(head(mk)) === 0n) || (tail(mk) > 2n))) {
+        return airFn;
+      } else {
+        return xaAirMkFn(
+          xaAirFnName(airFn),
+          xaAirFnParams(airFn),
+          xaAirFnRets(airFn),
+          xaAirFnEffects(airFn),
+          xaAirFnCaps(airFn),
+          xaAirRaXcMark(blocks, 0n, n, head(mk), null),
+          xaAirFnValtbl(airFn),
+          xaAirFnValord(airFn),
+          xaAirFnBlkidx(airFn),
+          xaAirFnAttrs(airFn)
+        );
+      }
     }
   }
 }
@@ -3650,10 +3658,11 @@ function xaAirRaLxPartnerW(iv, cmask, active, rs, s, cm, locMap, idxM, cx) {
  * register already used by another interval (its prologue save is paid anyway) is taken instead. Interval candidates
  * are tried in their pool order, so caller-saved registers still come first and call-free leaf functions gain no
  * saves; -1 when no candidate is free.
+ * Free candidate register index for `iv`, taking `used` mask directly (zero `st` boxing).
  */
-function xaAirRaLxPickFreeCs(cands, active, rs, s, cm, cx, st, vid) {
+/** @param {bigint} used */
+function xaAirRaLxPickFreeCsU(cands, active, rs, s, cm, cx, used, vid) {
   const r = xaAirRaLxPickFree(cands, active, rs, s, cm, al_vec_ref(cx, 11n), vid);
-  const used = al_vec_ref(st, 4n);
   const bit = ((r < 0n) ? 0n : al_wrap((1n << (r & 63n))));
   if (((bit === 0n) || (!((al_vec_ref(cx, 10n) & bit) === 0n)) || (!((used & bit) === 0n)))) {
     return r;
@@ -3673,6 +3682,10 @@ function xaAirRaLxPickFreeCs(cands, active, rs, s, cm, cx, st, vid) {
       return r;
     }
   }
+}
+
+function xaAirRaLxPickFreeCs(cands, active, rs, s, cm, cx, st, vid) {
+  return xaAirRaLxPickFreeCsU(cands, active, rs, s, cm, cx, al_vec_ref(st, 4n), vid);
 }
 
 /**

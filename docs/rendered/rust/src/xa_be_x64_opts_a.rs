@@ -2830,52 +2830,53 @@ pub fn xa_be_x64_ddb_root_lbls_p(lbls: Val, root_m: Val) -> Val {
     }
 }
 
-/// Seed BFS worklist and reachable set with entry block 0 plus all non-local/data-ref/address-taken root blocks.
-pub fn xa_be_x64_ddb_seed(blks: Val, i: Val, nb: Val, root_m: Val, work: Val, reach: Val) -> Val {
+/// Seed BFS worklist and reachable `!map` with entry block 0 plus all non-local/data-ref/address-taken root blocks,
+/// then run `xa-be-x64-ddb-bfs` directly to keep `reach` uniquely owned (`!map`).
+// !unique: reach: !map
+pub fn xa_be_x64_ddb_seed(blks: Val, i: Val, nb: Val, root_m: Val, l2b: Val, work: Val, reach: HashMap<Val, Val>) -> Val {
     if (i >= nb) {
-        cons(work, reach)
+        xa_be_x64_ddb_bfs(blks, nb, l2b, work, reach)
     } else {
         let b = al_vec_ref(blks, i);
         if ((i == 0) || al_truthy(&(xa_be_x64_ddb_root_lbls_p(al_at(b, 1), root_m)))) {
-            xa_be_x64_ddb_seed(blks, al_wrap((i + 1)), nb, root_m, cons(i, work), map_put(reach, i, true))
+            xa_be_x64_ddb_seed(blks, al_wrap((i + 1)), nb, root_m, l2b, cons(i, work), map_put(reach, i, true))
         } else {
-            xa_be_x64_ddb_seed(blks, al_wrap((i + 1)), nb, root_m, work, reach)
+            xa_be_x64_ddb_seed(blks, al_wrap((i + 1)), nb, root_m, l2b, work, reach)
         }
     }
 }
 
-/// Push all unseen local branch/jump targets from block instruction list `rev-ins` onto BFS `work` and `reach`.
-pub fn xa_be_x64_ddb_push_tgts(rev_ins: Val, l2b: Val, work: Val, reach: Val) -> Val {
+/// Iterative BFS over local CFG edges computing the exact `!map` of reachable block ids.
+// !unique: reach: !map
+pub fn xa_be_x64_ddb_bfs(blks: Val, nb: Val, l2b: Val, work: Val, reach: HashMap<Val, Val>) -> Val {
+    if work.is_none() {
+        reach
+    } else {
+        let bid = head(work);
+        let b = al_vec_ref(blks, bid);
+        xa_be_x64_ddb_bfs_ins(al_at(b, 2), al_at(b, 3), al_wrap((bid + 1)), blks, nb, l2b, tail(work), reach)
+    }
+}
+
+/// Walks one block's reversed instructions pushing unseen local branch/jump targets onto BFS `work` and `!map` `reach`.
+// local
+// !unique: reach: !map
+fn xa_be_x64_ddb_bfs_ins(rev_ins: Val, ft_p: Val, ft_id: Val, blks: Val, nb: Val, l2b: Val, work: Val, reach: HashMap<Val, Val>) -> Val {
     if rev_ins.is_none() {
-        cons(work, reach)
+        if (al_truthy(&(ft_p)) && (ft_id < nb) && (!reach.contains_key(ft_id))) {
+            xa_be_x64_ddb_bfs(blks, nb, l2b, cons(ft_id, work), map_put(reach, ft_id, true))
+        } else {
+            xa_be_x64_ddb_bfs(blks, nb, l2b, work, reach)
+        }
     } else {
         let ins = head(rev_ins);
         let op = head(ins);
         let tgt = (if ((op == 5) || (op == 6)) { nth(2, ins) } else { (if ((op == 7) || (op == 8)) { nth(1, ins) } else { None }) });
         let tbid = (if tgt.is_none() { None } else { l2b.get(tgt) });
         if ((!tbid.is_none()) && (!reach.contains_key(tbid))) {
-            xa_be_x64_ddb_push_tgts(tail(rev_ins), l2b, cons(tbid, work), map_put(reach, tbid, true))
+            xa_be_x64_ddb_bfs_ins(tail(rev_ins), ft_p, ft_id, blks, nb, l2b, cons(tbid, work), map_put(reach, tbid, true))
         } else {
-            xa_be_x64_ddb_push_tgts(tail(rev_ins), l2b, work, reach)
-        }
-    }
-}
-
-/// Iterative BFS over local CFG edges computing the exact map of reachable block ids.
-pub fn xa_be_x64_ddb_bfs(blks: Val, nb: Val, l2b: Val, work: Val, reach: Val) -> Val {
-    if work.is_none() {
-        reach
-    } else {
-        let bid = head(work);
-        let b = al_vec_ref(blks, bid);
-        let r1 = xa_be_x64_ddb_push_tgts(al_at(b, 2), l2b, tail(work), reach);
-        let w1 = head(r1);
-        let rc1 = tail(r1);
-        let ft_id = al_wrap((bid + 1));
-        if (al_truthy(&(al_at(b, 3))) && (ft_id < nb) && (!rc1.contains_key(ft_id))) {
-            xa_be_x64_ddb_bfs(blks, nb, l2b, cons(ft_id, w1), map_put(rc1, ft_id, true))
-        } else {
-            xa_be_x64_ddb_bfs(blks, nb, l2b, w1, rc1)
+            xa_be_x64_ddb_bfs_ins(tail(rev_ins), ft_p, ft_id, blks, nb, l2b, work, reach)
         }
     }
 }
@@ -2999,8 +3000,7 @@ pub fn xa_be_x64_drop_dead_blks(ir: Val, ref0: Val) -> Val {
             } else {
                 let blks = xa_air_list_to_vec(blks_raw);
                 let nb = blks.len();
-                let sd = xa_be_x64_ddb_seed(blks, 0, nb, nth(1, idx), None, HashMap::new());
-                let reach = xa_be_x64_ddb_bfs(blks, nb, l2b, head(sd), tail(sd));
+                let reach = xa_be_x64_ddb_seed(blks, 0, nb, nth(1, idx), l2b, None, HashMap::new());
                 if (reach.len() == nb) {
                     ir1
                 } else {

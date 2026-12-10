@@ -1926,10 +1926,22 @@ fun xaAirIntFpRetRegP(lay: Any?, fidx: Any?): Boolean {
 
 // Extract the `(convs (params ...) (rets ...))` payload of an instruction or terminator's `(attr abi ...)` clause.
 fun xaAirIntAbiAttr(ins: Any?): Any? {
-    if (!pairp(ins)) {
+    val tag = run {
+        when {
+            vecp(ins) -> {
+                ins[0]
+            }
+            pairp(ins) -> {
+                ins.first
+            }
+            else -> {
+                null
+            }
+        }
+    }
+    if (tag == null) {
         return null
     } else {
-        val tag = ins.first
         val attrs = run {
             when {
                 tag == "air-inst" -> {
@@ -3129,7 +3141,7 @@ fun xaAirW13bVerifyAbiBlks(blks: Any?, b: Any?, nb: Any?, fm: Any?): Any? {
             return e1
         } else {
             val tm = xaAirBlkTerm(blk)
-            val top = if (pairp(tm)) xaAirTermOp(tm).toString() else ""
+            val top = if (tm != null) xaAirTermOp(tm).toString() else ""
             val e2 = if (top == "tailcall" || top == "tailcall.u") xaAirW13bVerifyAbiSite(tm, xaAirTermArgs(tm), null, fm) else null
             if (e2 != null) {
                 return e2

@@ -969,20 +969,19 @@
              (t (xa-gtyp-widen-inf-opt inf0)))))
     (cons inf w1)))
 
-;; Builds a symbol-keyed copy of `nset` mapping exact and lowercased symbols to canonical function names for fast lookup.
-(def xa-gtyp-name-sym-set (names nset acc)
+;; Builds a symbol-keyed copy of `nset` mapping exact and lowercased symbols to canonical function names via `!map`.
+(def xa-gtyp-name-sym-set (names nset (acc !map)) -> !map
   (if (null names)
     acc
     (let* ((fn (car names))
            (low (string-downcase (str fn)))
            (canon (get nset low))
-           (a1 (put acc (sym fn) canon))
-           (a2 (if (equal low fn) a1 (put a1 (sym low) canon))))
-      (xa-gtyp-name-sym-set (cdr names) nset a2))))
+           ((a1 !map) (put acc (sym fn) canon)))
+      (xa-gtyp-name-sym-set (cdr names) nset (if (equal low fn) a1 (put a1 (sym low) canon))))))
 
 ;; Caches non-self edges and case-insensitive self mentions in the original leaf order, using symbol-keyed O(1) lookup
-;; to skip `string-downcase` on lowercase symbols.
-(def xa-gtyp-body-callees (x stk nset nsym self self-s self-ls seen acc selfr)
+;; to skip `string-downcase` on lowercase symbols and in-place `!map` `seen`.
+(def xa-gtyp-body-callees (x stk nset nsym self self-s self-ls (seen !map) acc selfr)
   (let* ((has-tail (pairp x))
          (hd (if has-tail (car x) x))
          (tl (if has-tail (cdr x) nil)))
@@ -999,13 +998,12 @@
          (t
           (let ((r0 (get nsym hd)))
             (if (not (null r0))
-              (let* ((add (not (xa-sb-has-p r0 seen)))
-                     (a1 (if add (cons r0 acc) acc))
-                     (sn1 (if add (xa-sb-put r0 t seen) seen)))
+              (let* ((add (not (has seen r0)))
+                     (a1 (if add (cons r0 acc) acc)))
                 (cond
-                  (tl (xa-gtyp-body-callees tl stk nset nsym self self-s self-ls sn1 a1 selfr))
+                  (tl (xa-gtyp-body-callees tl stk nset nsym self self-s self-ls (if add (put seen r0 t) seen) a1 selfr))
                   ((null stk) (cons selfr a1))
-                  (t (xa-gtyp-body-callees (car stk) (cdr stk) nset nsym self self-s self-ls sn1 a1 selfr))))
+                  (t (xa-gtyp-body-callees (car stk) (cdr stk) nset nsym self self-s self-ls (if add (put seen r0 t) seen) a1 selfr))))
               (let* ((s (str hd))
                      (slen (len s)))
                 (cond
@@ -1013,14 +1011,13 @@
                    (let* ((k (string-downcase s))
                           (is-self (equal k self))
                           (r (and (not is-self) (get nset k)))
-                          (add (and r (not (xa-sb-has-p r seen))))
+                          (add (and r (not (has seen r))))
                           (a1 (if add (cons r acc) acc))
-                          (sn1 (if add (xa-sb-put r t seen) seen))
                           (s1 (or selfr is-self)))
                      (cond
-                       (tl (xa-gtyp-body-callees tl stk nset nsym self self-s self-ls sn1 a1 s1))
+                       (tl (xa-gtyp-body-callees tl stk nset nsym self self-s self-ls (if add (put seen r t) seen) a1 s1))
                        ((null stk) (cons s1 a1))
-                       (t (xa-gtyp-body-callees (car stk) (cdr stk) nset nsym self self-s self-ls sn1 a1 s1)))))
+                       (t (xa-gtyp-body-callees (car stk) (cdr stk) nset nsym self self-s self-ls (if add (put seen r t) seen) a1 s1)))))
                   (tl (xa-gtyp-body-callees tl stk nset nsym self self-s self-ls seen acc selfr))
                   ((null stk) (cons selfr acc))
                   (t (xa-gtyp-body-callees (car stk) (cdr stk) nset nsym self self-s self-ls seen acc selfr)))))))))
@@ -1029,7 +1026,7 @@
       (t (xa-gtyp-body-callees (car stk) (cdr stk) nset nsym self self-s self-ls seen acc selfr)))))
 
 ;; Keeps the original case-insensitive vertex mapping, including collisions with declared functions.
-(def xa-gtyp-name-set (names acc)
+(def xa-gtyp-name-set (names (acc !map)) -> !map
   (if (null names)
     acc
     (xa-gtyp-name-set (cdr names) (put acc (string-downcase (str (car names))) (car names)))))
@@ -1051,36 +1048,36 @@
 ;; Builds the forward dependency map and the self-mention set, retaining all vertices that can affect the old postorder.
 ;; A dependency on a declared function can still order inferred functions through its body; the reverse map is
 ;; rebuilt from `deps` by `xa-gtyp-rdeps-loop` only when a non-converged fixpoint needs it.
-(def xa-gtyp-call-graph (ns nset nsym funs deps selfs)
+(def xa-gtyp-call-graph (ns nset nsym funs (deps !map) (selfs !map))
   (if (null ns)
     (cons deps selfs)
     (let* ((fn (car ns))
            (body (nth 3 (get funs fn)))
            (low (string-downcase fn))
-           (rel (if body (xa-gtyp-body-callees body nil nset nsym low (sym fn) (sym low) nil nil nil) nil))
+           (rel (if body (xa-gtyp-body-callees body nil nset nsym low (sym fn) (sym low) (map) nil nil) nil))
            (cs (if (null rel) nil (cdr rel))))
       (xa-gtyp-call-graph (cdr ns) nset nsym funs (if cs (put deps fn cs) deps)
-        (if (and rel (car rel)) (xa-sb-put fn t selfs) selfs)))))
+        (if (and rel (car rel)) (put selfs fn t) selfs)))))
 
 ;; Records `fn` as a caller of every callee in `cs` in the reverse call map.
-(def xa-gtyp-add-callers (cs fn rdeps)
+(def xa-gtyp-add-callers (cs fn (rdeps !map)) -> !map
   (if (null cs)
     rdeps
-    (xa-gtyp-add-callers (cdr cs) fn (xa-sb-put (car cs) (cons fn (xa-sb-get-val (car cs) rdeps)) rdeps))))
+    (xa-gtyp-add-callers (cdr cs) fn (put rdeps (car cs) (cons fn (get rdeps (car cs)))))))
 
 ;; Rebuilds the reverse call map from the forward `deps` of `xa-gtyp-call-graph`, visiting vertices `ns` in the same
 ;; order so every callee's caller list matches an eager build.
-(def xa-gtyp-rdeps-loop (ns deps rdeps)
+(def xa-gtyp-rdeps-loop (ns deps (rdeps !map)) -> !map
   (if (null ns)
     rdeps
     (xa-gtyp-rdeps-loop (cdr ns) deps (xa-gtyp-add-callers (get deps (car ns)) (car ns) rdeps))))
 
 ;; Marks the exact names to retain after touring the full dependency graph.
-(def xa-gtyp-name-set-exact (names acc)
+(def xa-gtyp-name-set-exact (names (acc !map)) -> !map
   (if (null names) acc (xa-gtyp-name-set-exact (cdr names) (put acc (car names) t))))
 
 ;; Explicit-stack DFS in the original edge order, yielding only vertices with an inference step.
-(def xa-gtyp-topo-loop (todo stk deps seen active acc)
+(def xa-gtyp-topo-loop (todo stk deps (seen !map) active acc)
   (cond
     ((pairp stk)
      (let* ((fr (car stk))
@@ -1118,7 +1115,7 @@
 ;; Rounds re-infer only stale functions unless `full`. Returns `(grtbl . w)`.
 (def xa-gtyp-infer-fix (names funs ft2 st0 has-gen msets selfs grtbl wlim w left cgnames deps chg full clk itm ctm)
   (if (<= left 0)
-    (cons (xa-gtyp-widen-deps chg (xa-gtyp-rdeps-loop cgnames deps nil) grtbl nil) w)
+    (cons (xa-gtyp-widen-deps chg (xa-gtyp-rdeps-loop cgnames deps (map)) grtbl nil) w)
     (let ((r (xa-gtyp-infer-round names funs ft2 st0 has-gen msets selfs grtbl wlim w nil full deps clk itm ctm)))
       (if (null (nth 2 r))
         (cons (nth 0 r) (nth 1 r))
@@ -1326,7 +1323,7 @@
   (let* ((nset (xa-gtyp-name-set names (map)))
          (nsym (xa-gtyp-name-sym-set names nset (map)))
          (nn (len names))
-         (cg (xa-gtyp-call-graph names nset nsym funs (map) nil))
+         (cg (xa-gtyp-call-graph names nset nsym funs (map) (map)))
          (deps (car cg))
          (selfs (cdr cg))
          (full (or (not (null wlim)) (not (fx= (map-len nset) nn))))

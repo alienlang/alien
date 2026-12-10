@@ -1,6 +1,8 @@
-// [Alien pure view (ts) | 205 fns, 0 structs | 0 effectful]
+// [Alien pure view (ts) | 206 fns, 0 structs | 0 effectful]
 // integer model: every Alien integer is a BigInt (123n; exact, arbitrary precision); f64 values are Numbers;
 // mixing the two throws TypeError as in Alien. String(x) prints an integer without the n suffix.
+function mapPut(m: any, k: any, v: any): any { const out = new Map(m); out.set(k, v); return out; }
+function cons<A, B>(a: A, b: B): [A, B] { return [a, b]; }
 // Alien semantics helpers used below
 const sym = (s: string): symbol => Symbol.for(s); // an Alien symbol: interned by name, so === / switch compare symbols by name
 const al_str = (x: any): string => (typeof x === "symbol" ? (Symbol.keyFor(x) ?? x.description ?? "") : (x === null ? "nil" : (x === true ? "t" : (x === false ? "nil" : String(x))))); // str: symbols by name, nil/bool as nil/t, integers without n
@@ -915,21 +917,29 @@ export function xaAirOptGvnAvPut(av: unknown, key: unknown, ent: unknown): unkno
 }
 
 /**
- * Joins two GVN states: the full maps intersect as before and the safe pmaps intersect alongside (the barrier-safe
- * subset of an intersection is the intersection of the subsets, since equal entries classify alike).
+ * Joins two GVN states: the full maps intersect as before and the safe pmaps intersect alongside (reusing `f` directly
+ * whenever both inputs are already barrier-safe, cutting AIR-H and pure AIR-L join work in half).
  */
 export function xaAirOptGvnAvInter(a1: unknown, a2: unknown): unknown {
   const f = xaAirOptPmapInter(a1, a2);
   if (al_eq(f, a1)) {
     return a1;
+  } else if (al_eq(f, a2)) {
+    return a2;
   } else if ((al_vec_ref(f, 2n) === 0n)) {
     return xaAirOptGvnAvEmpty();
   } else {
+    const s1 = xaAirOptGvnAvSafe(a1);
+    const s2 = xaAirOptGvnAvSafe(a2);
     return [
       al_vec_ref(f, 0n),
       al_vec_ref(f, 1n),
       al_vec_ref(f, 2n),
-      xaAirOptPmapInter(xaAirOptGvnAvSafe(a1), xaAirOptGvnAvSafe(a2))
+      (
+        (al_eq(al_vec_ref(s1, 0n), al_vec_ref(a1, 0n)) && al_eq(al_vec_ref(s2, 0n), al_vec_ref(a2, 0n)))
+          ? f
+          : xaAirOptPmapInter(s1, s2)
+      )
     ];
   }
 }
@@ -966,34 +976,18 @@ function xaAirOptGvnInsts(insts: readonly unknown[], i: bigint, n: bigint, av: u
   } else {
     const orig = al_vec_ref(insts, i);
     const ins = ((al_len(subst) === 0n) ? orig : xaAirOptSubstInst(orig, subst));
-    const ia = (pairp(ins) ? tail(ins) : null);
-    const dsts0 = (pairp(ia) ? head(ia) : null);
-    const ib = (pairp(ia) ? tail(ia) : null);
-    const op0 = (pairp(ib) ? head(ib) : null);
-    const ic = (pairp(ib) ? tail(ib) : null);
-    const iargs = (pairp(ic) ? head(ic) : null);
-    const id = (pairp(ic) ? tail(ic) : null);
-    const ie = (pairp(id) ? tail(id) : null);
+    const dsts0 = xaAirInstDsts(ins);
+    const op0 = xaAirInstOp(ins);
+    const iargs = xaAirInstArgs(ins);
     const op = (stringp(op0) ? op0 : al_str(op0));
     const sbLoad = (al_bool((!al_truthy(hi))) && al_equal(op, "l.tc.load"));
     const eligible = (al_truthy(sbLoad) ? sbLoad : xaAirOptGvnOpP(op, hi));
     const dsts = (al_truthy(eligible) ? dsts0 : null);
     const one = (pairp(dsts) && al_bool((tail(dsts) === null)));
-    const facts = ((al_truthy(one) && pairp(id)) ? head(id) : null);
+    const facts = (al_truthy(one) ? xaAirInstFacts(ins) : null);
     const avM = al_vec_ref(av, 0n);
     const avNonempty = al_bool((al_len(avM) > 0n));
-    const attrs = (
-      (al_truthy(one) || al_truthy(avNonempty))
-        ? (() => {
-          const ig = (pairp(ie) ? tail(ie) : null);
-          if (pairp(ig)) {
-            return head(ig);
-          } else {
-            return null;
-          }
-        })()
-        : null
-    );
+    const attrs = ((al_truthy(one) || al_truthy(avNonempty)) ? xaAirInstAttrs(ins) : null);
     const key0 = (
       (al_truthy(one) &&
         ((facts === null) ||
@@ -1023,7 +1017,7 @@ function xaAirOptGvnInsts(insts: readonly unknown[], i: bigint, n: bigint, av: u
       );
       const known = ((al_truthy(pred) && al_truthy(avNonempty)) ? nth(3n, (avM.get(("?" + key)) ?? null)) : null);
       if (((!(known === null)) && (al_truthy(hi) || al_truthy(xaAirVTypeIsP(xaAirVDstType(dst), "b1"))))) {
-        const src = (pairp(ie) ? head(ie) : null);
+        const src = xaAirInstSrc(ins);
         const truth = al_eq(known, sym("true"));
         const prefix = (al_truthy(chg) ? acc : xaAirOptGvnPrefix(insts, 0n, i, null));
         return xaAirOptGvnInsts(insts, al_wrap((i + 1n)), n, av, cold, subst, mapPut(tests, name, known), cons(
@@ -1094,6 +1088,24 @@ export function xaAirOptGvnInRest(preds: unknown, exitM: unknown, bname: unknown
   }
 }
 
+/**
+ * Fast zero-alloc pre-check for multi-predecessor GVN joins: nil if any predecessor is unvisited or carries an empty
+ * exit state with no branch-edge fact (in which case the join is guaranteed empty, skipping all LCA/HAMT intersections).
+ */
+// local
+function xaAirOptGvnPredsOkP(preds: unknown, exitM: unknown): boolean {
+  if ((preds === null)) {
+    return true;
+  } else {
+    const st = (exitM.get(head(preds)) ?? null);
+    if (((st === null) || ((tail(st) === null) && (al_vec_ref(head(st), 2n) === 0n)))) {
+      return null;
+    } else {
+      return xaAirOptGvnPredsOkP(tail(preds), exitM);
+    }
+  }
+}
+
 /** Starts handler or loop-entry paths without facts not proven on each incoming edge. */
 export function xaAirOptGvnIn(preds: unknown, exitM: unknown, bname: unknown): unknown {
   if ((!pairp(preds))) {
@@ -1102,13 +1114,14 @@ export function xaAirOptGvnIn(preds: unknown, exitM: unknown, bname: unknown): u
     const state = (exitM.get(head(preds)) ?? null);
     if ((state === null)) {
       return xaAirOptGvnAvEmpty();
+    } else if ((tail(preds) === null)) {
+      return xaAirOptGvnInEdge(state, bname);
+    } else if (((tail(state) === null) && (al_vec_ref(head(state), 2n) === 0n))) {
+      return xaAirOptGvnAvEmpty();
+    } else if ((!(al_truthy(xaAirOptGvnPredsOkP(tail(preds), exitM))))) {
+      return xaAirOptGvnAvEmpty();
     } else {
-      const av0 = xaAirOptGvnInEdge(state, bname);
-      if ((tail(preds) === null)) {
-        return av0;
-      } else {
-        return xaAirOptGvnInRest(tail(preds), exitM, bname, av0);
-      }
+      return xaAirOptGvnInRest(tail(preds), exitM, bname, xaAirOptGvnInEdge(state, bname));
     }
   }
 }
@@ -1183,28 +1196,22 @@ export function xaAirOptGvnNoBlkrefP(args: unknown): unknown {
  * skip its potentially quadratic predecessor intersection, instruction walk, and unused exit-state insertion.
  */
 // local
-function xaAirOptGvnRpoOpt(rpo: unknown, blocks: readonly unknown[], predM: unknown, exitM: unknown, subst: unknown, tests: unknown, edits: unknown, cfgChg: unknown, hi: unknown, valtbl: unknown, hasHnd: unknown): unknown {
+/** @unique edits: !map */
+function xaAirOptGvnRpoOpt(rpo: unknown, blocks: readonly unknown[], predM: unknown, exitM: unknown, subst: unknown, tests: unknown, edits: ReadonlyMap<unknown, unknown>, cfgChg: unknown, hi: unknown, valtbl: unknown, hasHnd: unknown): unknown {
   if ((rpo === null)) {
     return [subst, edits, cfgChg, exitM, tests];
   } else {
     const b = head(rpo);
     const blk = al_vec_ref(blocks, b);
-    const ba = (pairp(blk) ? tail(blk) : null);
-    const bb = (pairp(ba) ? tail(ba) : null);
-    const bname = (pairp(bb) ? head(bb) : null);
-    const bc = (pairp(bb) ? tail(bb) : null);
-    const bparams = (pairp(bc) ? head(bc) : null);
-    const bd = (pairp(bc) ? tail(bc) : null);
-    const insts = (pairp(bd) ? head(bd) : null);
+    const bname = xaAirBlkName(blk);
+    const bparams = xaAirBlkParams(blk);
+    const insts = xaAirBlkInsts(blk);
     const ni = al_len(insts);
-    const be = (pairp(bd) ? tail(bd) : null);
-    const term0 = (pairp(be) ? head(be) : null);
-    const bf = (pairp(be) ? tail(be) : null);
-    const battrs = (pairp(bf) ? head(bf) : null);
+    const term0 = xaAirBlkTerm(blk);
+    const battrs = xaAirBlkAttrs(blk);
     if (((ni === 0n) && al_truthy(xaAirOptGvnNoSuccP(term0)))) {
       const nt = ((al_len(subst) === 0n) ? term0 : xaAirOptSubstTerm(term0, subst));
-      const ne = (al_eq(nt, term0) ? edits : mapPut(edits, b, xaAirMkBlk(b, bname, bparams, insts, nt, battrs)));
-      return xaAirOptGvnRpoOpt(tail(rpo), blocks, predM, exitM, subst, tests, ne, cfgChg, hi, valtbl, hasHnd);
+      return xaAirOptGvnRpoOpt(tail(rpo), blocks, predM, exitM, subst, tests, (al_eq(nt, term0) ? edits : mapPut(edits, b, xaAirMkBlk(b, bname, bparams, insts, nt, battrs))), cfgChg, hi, valtbl, hasHnd);
     } else {
       const preds = (
         ((b === 0n) || (al_truthy(hasHnd) && al_truthy(xaAirOptTagsHasP(battrs, "handler"))))
@@ -1218,45 +1225,75 @@ function xaAirOptGvnRpoOpt(rpo: unknown, blocks: readonly unknown[], predM: unkn
       const ntests = nth(3n, ir);
       const term = ((al_len(nsubst) === 0n) ? term0 : xaAirOptSubstTerm(term0, nsubst));
       const nterm = xaAirOptGvnTerm(term, av, ntests);
-      const nedits = (
-        (al_truthy(head(tail(tail(tail(tail(ir)))))) || (!(al_eq(nterm, term0))))
+      const edP = al_or(head(tail(tail(tail(tail(ir))))), () => al_bool((!(al_eq(nterm, term0)))));
+      const noS = xaAirOptGvnNoSuccP(nterm);
+      return xaAirOptGvnRpoOpt(tail(rpo), blocks, predM, (al_truthy(noS) ? exitM : mapPut(exitM, b, cons(av, xaAirOptGvnBranch(nterm, av, ntests)))), nsubst, ntests, (
+        al_truthy(edP)
           ? mapPut(edits, b, xaAirMkBlk(b, bname, bparams, nth(0n, ir), nterm, battrs))
           : edits
-      );
-      const br = xaAirOptGvnBranch(nterm, av, ntests);
-      return xaAirOptGvnRpoOpt(tail(rpo), blocks, predM, mapPut(exitM, b, cons(av, br)), nsubst, ntests, nedits, (al_truthy(cfgChg) ? cfgChg : al_bool((!(al_eq(nterm, term))))), hi, valtbl, hasHnd);
+      ), (al_truthy(cfgChg) ? cfgChg : al_bool((!(al_eq(nterm, term))))), hi, valtbl, hasHnd);
     }
   }
 }
 
 /** Compatibility wrapper running GVN RPO walk with handler checks enabled. */
 export function xaAirOptGvnRpo(rpo: unknown, blocks: unknown, predM: unknown, exitM: unknown, subst: unknown, tests: unknown, edits: unknown, cfgChg: unknown, hi: unknown, valtbl: unknown): unknown {
-  return xaAirOptGvnRpoOpt(rpo, blocks, predM, exitM, subst, tests, edits, cfgChg, hi, valtbl, true);
+  return xaAirOptGvnRpoOpt(rpo, blocks, predM, exitM, subst, tests, ((al_len(edits) === 0n) ? new Map() : xaAirCopyToUmap(mapKeys(edits), edits, new Map())), cfgChg, hi, valtbl, true);
+}
+
+/** In-place `!map` predecessor-edge builder for `xa-air-opt-gvn-preds-opt`; returns `nil` on `h.case`. */
+// local
+/** @unique preds: !map */
+function xaAirOptGvnPredsU(rpo: unknown, blocks: readonly unknown[], blkidx: unknown, scanInstsP: unknown, b: bigint, targs: unknown, insts: unknown, i: bigint, ni: bigint, abArgs: unknown, preds: ReadonlyMap<unknown, unknown>): unknown {
+  if (pairp(targs)) {
+    const a = head(targs);
+    const tag = (pairp(a) ? head(a) : null);
+    const s = (al_eq(tag, sym("blk-ref")) ? (blkidx.get(nth(1n, a)) ?? null) : (al_eq(tag, sym("sw-arm")) ? (() => {
+      const bref = nth(2n, a);
+      if ((pairp(bref) && al_eq(head(bref), sym("blk-ref")))) {
+        return (blkidx.get(nth(1n, bref)) ?? null);
+      } else {
+        return null;
+      }
+    })() : null));
+    const prev = ((s === null) ? null : (preds.get(s) ?? null));
+    const skip = (
+      al_bool((s === null)) ||
+      (al_eq(prev, sym("handler")) || (pairp(prev) && al_bool((head(prev) === b))))
+    );
+    return xaAirOptGvnPredsU(rpo, blocks, blkidx, scanInstsP, b, tail(targs), insts, i, ni, null, (al_truthy(skip) ? preds : mapPut(preds, s, cons(b, prev))));
+  } else if (pairp(abArgs)) {
+    const a = head(abArgs);
+    const ref = (al_eq(xaAirVOpTag(a), sym("sw-arm")) ? nth(2n, a) : a);
+    const s = (al_eq(xaAirVOpTag(ref), sym("blk-ref")) ? (blkidx.get(nth(1n, ref)) ?? null) : null);
+    return xaAirOptGvnPredsU(rpo, blocks, blkidx, scanInstsP, b, null, insts, i, ni, tail(abArgs), ((s === null) ? preds : mapPut(preds, s, sym("handler"))));
+  } else if ((i < ni)) {
+    const ins = al_vec_ref(insts, i);
+    const op = xaAirInstOp(ins);
+    if ((al_equal(op, "h.case") || al_eq(op, sym("h.case")))) {
+      return null;
+    } else if ((al_equal(op, "h.catch.enter") || al_eq(op, sym("h.catch.enter")))) {
+      return xaAirOptGvnPredsU(rpo, blocks, blkidx, scanInstsP, b, null, insts, al_wrap((i + 1n)), ni, xaAirInstArgs(ins), preds);
+    } else {
+      return xaAirOptGvnPredsU(rpo, blocks, blkidx, scanInstsP, b, null, insts, al_wrap((i + 1n)), ni, null, preds);
+    }
+  } else if ((rpo === null)) {
+    return preds;
+  } else {
+    const nb = head(rpo);
+    const blk = al_vec_ref(blocks, nb);
+    const term = xaAirBlkTerm(blk);
+    const is = (al_truthy(scanInstsP) ? xaAirBlkInsts(blk) : null);
+    return xaAirOptGvnPredsU(tail(rpo), blocks, blkidx, scanInstsP, nb, ((term === null) ? null : xaAirTermArgs(term)), is, 0n, ((is === null) ? 0n : al_len(is)), null, preds);
+  }
 }
 
 /** Builds predecessor lists from reachable blocks, skipping instruction scans when no handler/h.case is possible. */
 export function xaAirOptGvnPredsOpt(rpo: unknown, blocks: unknown, blkidx: unknown, preds: unknown, scanInstsP: unknown): unknown {
-  if (((preds === null) || (rpo === null))) {
-    return preds;
+  if ((preds === null)) {
+    return null;
   } else {
-    const b = head(rpo);
-    const blk = al_vec_ref(blocks, b);
-    const ba = (pairp(blk) ? tail(blk) : null);
-    const bb = (pairp(ba) ? tail(ba) : null);
-    const bc = (pairp(bb) ? tail(bb) : null);
-    const bd = (pairp(bc) ? tail(bc) : null);
-    const be = (pairp(bd) ? tail(bd) : null);
-    const term = (pairp(be) ? head(be) : null);
-    const p1 = ((term === null) ? preds : xaAirOptLSpredArgs(xaAirTermArgs(term), b, blkidx, preds));
-    const p2 = (
-      al_truthy(scanInstsP)
-        ? (() => {
-          const insts = (pairp(bd) ? head(bd) : null);
-          return xaAirOptGvnBodyPreds(insts, 0n, al_len(insts), blkidx, p1);
-        })()
-        : p1
-    );
-    return xaAirOptGvnPredsOpt(tail(rpo), blocks, blkidx, p2, scanInstsP);
+    return xaAirOptGvnPredsU(rpo, blocks, blkidx, scanInstsP, 0n, null, null, 0n, 0n, null, ((al_len(preds) === 0n) ? new Map() : xaAirCopyToUmap(mapKeys(preds), preds, new Map())));
   }
 }
 
@@ -1269,6 +1306,29 @@ export function xaAirOptGvnOptAux(blocks: unknown, blkidx: unknown, rrOpt: unkno
   const nb = al_len(blocks);
   if ((!(al_truthy(xaAirOptGvnCandsBlksP(blocks, 0n, nb, 0n, hi))))) {
     return [blocks, null, null, rrOpt, null];
+  } else if (((nb === 1n) &&
+    (!al_truthy(hi)) &&
+    (!al_truthy(hasHnd)) &&
+    (!al_truthy(scanBodyP)) &&
+    al_truthy(xaAirOptGvnNoSuccP(xaAirBlkTerm(al_vec_ref(blocks, 0n)))))) {
+    const blk = al_vec_ref(blocks, 0n);
+    const insts = xaAirBlkInsts(blk);
+    const term0 = xaAirBlkTerm(blk);
+    const battrs = xaAirBlkAttrs(blk);
+    const ir = xaAirOptGvnInsts(insts, 0n, al_len(insts), xaAirOptGvnAvEmpty(), xaAirOptTagsHasP(battrs, "cold"), new Map(), new Map(), null, null, null, valtbl);
+    const nsubst = nth(2n, ir);
+    const term = ((al_len(nsubst) === 0n) ? term0 : xaAirOptSubstTerm(term0, nsubst));
+    if ((al_truthy(head(tail(tail(tail(tail(ir)))))) || (!(al_eq(term, term0))))) {
+      return [
+        [xaAirMkBlk(0n, xaAirBlkName(blk), xaAirBlkParams(blk), nth(0n, ir), term, battrs)],
+        true,
+        null,
+        rrOpt,
+        null
+      ];
+    } else {
+      return [blocks, null, null, rrOpt, null];
+    }
   } else {
     const rrIn = ((rrOpt === null) ? xaAirOptBlksRpoOpt(blocks, blkidx, hasHnd) : rrOpt);
     const rpo = head(rrIn);
@@ -2812,70 +2872,67 @@ export function xaAirOptGvn(blocks: unknown, blkidx: unknown, rrOpt: unknown, hi
   return xaAirOptGvnOpt(blocks, blkidx, rrOpt, hi, valtbl, ((nb <= 1n) ? null : xaAirOptHasHandlerP(blocks, 0n, nb)), true);
 }
 
-/** Records every incoming blk-ref edge count, and edge arguments only for blocks that declare block parameters. */
-export function xaAirOptLScAddEdgesOps(args: unknown, blocks: unknown, blkidx: unknown, inEdgesM: unknown, inCntM: unknown): unknown {
-  if ((args === null)) {
-    return cons(inEdgesM, inCntM);
-  } else {
-    const a = head(args);
+/**
+ * Records every incoming blk-ref edge count, and edge arguments only for blocks that declare block parameters.
+ * Unified in-place `!map` scan of reachable blocks in RPO collecting incoming edge lists/counts and abnormal/catch info.
+ */
+// local
+/** @unique inEdgesM: !map, inCntM: !map, abnormalM: !map, hasCeM: !map */
+function xaAirOptLScScanU(rpo: unknown, blocks: readonly unknown[], blkidx: unknown, scanBodyP: unknown, b: bigint, targs: unknown, insts: unknown, i: bigint, ni: bigint, abArgs: unknown, inEdgesM: ReadonlyMap<unknown, unknown>, inCntM: ReadonlyMap<unknown, unknown>, abnormalM: ReadonlyMap<unknown, unknown>, hasCeM: ReadonlyMap<unknown, unknown>): unknown {
+  if (pairp(targs)) {
+    const a = head(targs);
     const tag = (pairp(a) ? head(a) : null);
     const bref = (al_eq(tag, sym("blk-ref")) ? a : ((al_eq(tag, sym("sw-arm")) && pairp(nth(2n, a)) && al_eq(head(nth(2n, a)), sym("blk-ref"))) ? nth(2n, a) : null));
     const tid = ((bref === null) ? null : (blkidx.get(nth(1n, bref)) ?? null));
     if ((tid === null)) {
-      return xaAirOptLScAddEdgesOps(tail(args), blocks, blkidx, inEdgesM, inCntM);
+      return xaAirOptLScScanU(rpo, blocks, blkidx, scanBodyP, b, tail(targs), insts, i, ni, null, inEdgesM, inCntM, abnormalM, hasCeM);
     } else {
       const prevC = (inCntM.get(tid) ?? null);
       const nc = ((prevC === null) ? 1n : al_wrap((prevC + 1n)));
-      const ne = (
-        pairp(xaAirBlkParams(al_vec_ref(blocks, tid)))
+      const hasP = pairp(xaAirBlkParams(al_vec_ref(blocks, tid)));
+      return xaAirOptLScScanU(rpo, blocks, blkidx, scanBodyP, b, tail(targs), insts, i, ni, null, (
+        al_truthy(hasP)
           ? mapPut(inEdgesM, tid, cons(nth(2n, bref), (inEdgesM.get(tid) ?? null)))
           : inEdgesM
-      );
-      return xaAirOptLScAddEdgesOps(tail(args), blocks, blkidx, ne, mapPut(inCntM, tid, nc));
+      ), mapPut(inCntM, tid, nc), abnormalM, hasCeM);
     }
-  }
-}
-
-/** Marks abnormal targets from h.catch.enter or h.case instructions and flags blocks containing h.catch.enter. */
-export function xaAirOptLScScanBodyInsts(insts: unknown, i: unknown, n: unknown, b: unknown, blkidx: unknown, abnormalM: unknown, hasCeM: unknown): unknown {
-  if ((i >= n)) {
-    return cons(abnormalM, hasCeM);
-  } else {
+  } else if (pairp(abArgs)) {
+    const a = head(abArgs);
+    const ref = (al_eq(xaAirVOpTag(a), sym("sw-arm")) ? nth(2n, a) : a);
+    const s = (al_eq(xaAirVOpTag(ref), sym("blk-ref")) ? (blkidx.get(nth(1n, ref)) ?? null) : null);
+    return xaAirOptLScScanU(rpo, blocks, blkidx, scanBodyP, b, null, insts, i, ni, tail(abArgs), inEdgesM, inCntM, ((s === null) ? abnormalM : mapPut(abnormalM, s, true)), hasCeM);
+  } else if ((i < ni)) {
     const ins = al_vec_ref(insts, i);
     const op = xaAirInstOp(ins);
     if ((al_equal(op, "h.catch.enter") || al_eq(op, sym("h.catch.enter")))) {
-      return xaAirOptLScScanBodyInsts(insts, al_wrap((i + 1n)), n, b, blkidx, xaAirOptGvnAbnormalArgs(xaAirInstArgs(ins), blkidx, abnormalM), mapPut(hasCeM, b, true));
+      return xaAirOptLScScanU(rpo, blocks, blkidx, scanBodyP, b, null, insts, al_wrap((i + 1n)), ni, xaAirInstArgs(ins), inEdgesM, inCntM, abnormalM, mapPut(hasCeM, b, true));
     } else if ((al_equal(op, "h.case") || al_eq(op, sym("h.case")))) {
-      return xaAirOptLScScanBodyInsts(insts, al_wrap((i + 1n)), n, b, blkidx, xaAirOptGvnAbnormalArgs(xaAirInstArgs(ins), blkidx, abnormalM), hasCeM);
+      return xaAirOptLScScanU(rpo, blocks, blkidx, scanBodyP, b, null, insts, al_wrap((i + 1n)), ni, xaAirInstArgs(ins), inEdgesM, inCntM, abnormalM, hasCeM);
     } else {
-      return xaAirOptLScScanBodyInsts(insts, al_wrap((i + 1n)), n, b, blkidx, abnormalM, hasCeM);
+      return xaAirOptLScScanU(rpo, blocks, blkidx, scanBodyP, b, null, insts, al_wrap((i + 1n)), ni, null, inEdgesM, inCntM, abnormalM, hasCeM);
     }
+  } else if ((rpo === null)) {
+    return [inEdgesM, inCntM, abnormalM, hasCeM];
+  } else {
+    const nb = head(rpo);
+    const blk = al_vec_ref(blocks, nb);
+    const term = xaAirBlkTerm(blk);
+    const is = (al_truthy(scanBodyP) ? xaAirBlkInsts(blk) : null);
+    return xaAirOptLScScanU(tail(rpo), blocks, blkidx, scanBodyP, nb, ((term === null) ? null : xaAirTermArgs(term)), is, 0n, ((is === null) ? 0n : al_len(is)), null, inEdgesM, inCntM, abnormalM, hasCeM);
   }
 }
 
-/** Scans reachable blocks in RPO to collect exact incoming edge lists/counts and abnormal/catch metadata. */
+/** Scans reachable blocks in RPO to collect exact incoming edge lists/counts and abnormal/catch metadata via `!map`. */
 export function xaAirOptLScScanRpo(rpo: unknown, blocks: unknown, blkidx: unknown, scanBodyP: unknown, inEdgesM: unknown, inCntM: unknown, abnormalM: unknown, hasCeM: unknown): unknown {
-  if ((rpo === null)) {
-    return [inEdgesM, inCntM, abnormalM, hasCeM];
-  } else {
-    const b = head(rpo);
-    const blk = al_vec_ref(blocks, b);
-    const term = xaAirBlkTerm(blk);
-    const er = (
-      (term === null)
-        ? cons(inEdgesM, inCntM)
-        : xaAirOptLScAddEdgesOps(xaAirTermArgs(term), blocks, blkidx, inEdgesM, inCntM)
-    );
-    const br = (
-      al_truthy(scanBodyP)
-        ? (() => {
-          const insts = xaAirBlkInsts(blk);
-          return xaAirOptLScScanBodyInsts(insts, 0n, al_len(insts), b, blkidx, abnormalM, hasCeM);
-        })()
-        : cons(abnormalM, hasCeM)
-    );
-    return xaAirOptLScScanRpo(tail(rpo), blocks, blkidx, scanBodyP, head(er), tail(er), head(br), tail(br));
-  }
+  return xaAirOptLScScanU(rpo, blocks, blkidx, scanBodyP, 0n, null, null, 0n, 0n, null, (
+    (al_len(inEdgesM) === 0n)
+      ? new Map()
+      : xaAirCopyToUmap(mapKeys(inEdgesM), inEdgesM, new Map())
+  ), ((al_len(inCntM) === 0n) ? new Map() : xaAirCopyToUmap(mapKeys(inCntM), inCntM, new Map())), (
+    (al_len(abnormalM) === 0n)
+      ? new Map()
+      : xaAirCopyToUmap(mapKeys(abnormalM), abnormalM, new Map())
+  ), ((al_len(hasCeM) === 0n) ? new Map() : xaAirCopyToUmap(mapKeys(hasCeM), hasCeM, new Map())));
 }
 
 /**

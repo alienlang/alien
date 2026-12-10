@@ -2457,7 +2457,8 @@
          (vmap (nth 0 vr))
          (vrep-m (nth 1 vr))
          (vregs (nth 2 vr))
-         (bmap (xa-air-ra-bridge-blk-map-loop blocks 0 nblks (map)))
+         (bi0 (xa-air-fn-blkidx air-fn))
+         (bmap (if (and (mapp bi0) (fx= (map-len bi0) nblks)) bi0 (xa-air-ra-bridge-blk-map-loop blocks 0 nblks (map))))
          (bpvids (xa-air-ra-bridge-blk-param-vids-loop blocks 0 nblks vmap nil))
          (all-caller-clobs (xa-air-ra-tgt-all-caller target))
          (abn-edges-m (if (or (fx= nblks 0)
@@ -2588,11 +2589,22 @@
          (out (xa-be-x64-fpx-fold-blocks bs 0 a c nil nil)))
     (if out (xa-air-opt-rebuild-fn fn out) fn)))
 
-;; Classify FP v.fma by result width; non-FP vectors retain their legacy integer lane operations.
+;; Zero-alloc scan: true iff any non-entry block in `blks[i..n)` has the `"loop-header"` attribute.
+(def xa-be-x64-blks-has-lh-p (blks (i i64) (n i64)) -> bool
+  (cond
+    ((fx>= i n) nil)
+    ((let ((attrs (xa-air-blk-attrs (xa-air-v-blk-at blks i))))
+       (and (pairp attrs) (xa-air-v-has-attr-p attrs "loop-header"))) t)
+    (t (xa-be-x64-blks-has-lh-p blks (fx+ i 1) n))))
+
+;; Classify FP v.fma by result width; check opcode first so non-v.fma instructions skip destination unpacking.
 (def xa-be-x64-fpx-width (ins)
-  (let ((ty (xa-air-v-dst-type (car (xa-air-inst-dsts ins)))))
-    (if (and (equal (xa-air-inst-op ins) "v.fma") (xa-air-v-vec-type-p ty) (xa-air-v-float-type-p (nth 1 ty)))
-      (fx* (if (equal (str (nth 1 ty)) "f32") 4 8) (nth 2 ty)) 0)))
+  (if (not (equal (xa-air-inst-op ins) "v.fma"))
+    0
+    (let ((ty (xa-air-v-dst-type (car (xa-air-inst-dsts ins)))))
+      (if (and (xa-air-v-vec-type-p ty) (xa-air-v-float-type-p (nth 1 ty)))
+        (fx* (if (equal (str (nth 1 ty)) "f32") 4 8) (nth 2 ty))
+        0))))
 
 ;; Identify native operations that require a backend-generated dispatch diamond.
 (def xa-be-x64-fpx-marker (op width)

@@ -3811,52 +3811,55 @@ function xaBeX64DdbRootLblsP(lbls, rootM) {
   }
 }
 
-/** Seed BFS worklist and reachable set with entry block 0 plus all non-local/data-ref/address-taken root blocks. */
-function xaBeX64DdbSeed(blks, i, nb, rootM, work, reach) {
+/**
+ * Seed BFS worklist and reachable `!map` with entry block 0 plus all non-local/data-ref/address-taken root blocks,
+ * then run `xa-be-x64-ddb-bfs` directly to keep `reach` uniquely owned (`!map`).
+ */
+/** @param {ReadonlyMap<unknown, unknown>} reach @unique reach: !map */
+function xaBeX64DdbSeed(blks, i, nb, rootM, l2b, work, reach) {
   if ((i >= nb)) {
-    return cons(work, reach);
+    return xaBeX64DdbBfs(blks, nb, l2b, work, reach);
   } else {
     const b = al_vec_ref(blks, i);
     if (((i === 0n) || al_truthy(xaBeX64DdbRootLblsP(al_at(b, 1n), rootM)))) {
-      return xaBeX64DdbSeed(blks, al_wrap((i + 1n)), nb, rootM, cons(i, work), mapPut(reach, i, true));
+      return xaBeX64DdbSeed(blks, al_wrap((i + 1n)), nb, rootM, l2b, cons(i, work), mapPut(reach, i, true));
     } else {
-      return xaBeX64DdbSeed(blks, al_wrap((i + 1n)), nb, rootM, work, reach);
+      return xaBeX64DdbSeed(blks, al_wrap((i + 1n)), nb, rootM, l2b, work, reach);
     }
   }
 }
 
-/** Push all unseen local branch/jump targets from block instruction list `rev-ins` onto BFS `work` and `reach`. */
-function xaBeX64DdbPushTgts(revIns, l2b, work, reach) {
-  if ((revIns === null)) {
-    return cons(work, reach);
-  } else {
-    const ins = head(revIns);
-    const op = head(ins);
-    const tgt = (((op === 5n) || (op === 6n)) ? nth(2n, ins) : (((op === 7n) || (op === 8n)) ? nth(1n, ins) : null));
-    const tbid = ((tgt === null) ? null : (l2b.get(tgt) ?? null));
-    if (((!(tbid === null)) && (!reach.has(tbid)))) {
-      return xaBeX64DdbPushTgts(tail(revIns), l2b, cons(tbid, work), mapPut(reach, tbid, true));
-    } else {
-      return xaBeX64DdbPushTgts(tail(revIns), l2b, work, reach);
-    }
-  }
-}
-
-/** Iterative BFS over local CFG edges computing the exact map of reachable block ids. */
+/** Iterative BFS over local CFG edges computing the exact `!map` of reachable block ids. */
+/** @param {ReadonlyMap<unknown, unknown>} reach @unique reach: !map */
 function xaBeX64DdbBfs(blks, nb, l2b, work, reach) {
   if ((work === null)) {
     return reach;
   } else {
     const bid = head(work);
     const b = al_vec_ref(blks, bid);
-    const r1 = xaBeX64DdbPushTgts(al_at(b, 2n), l2b, tail(work), reach);
-    const w1 = head(r1);
-    const rc1 = tail(r1);
-    const ftId = al_wrap((bid + 1n));
-    if ((al_truthy(al_at(b, 3n)) && (ftId < nb) && (!rc1.has(ftId)))) {
-      return xaBeX64DdbBfs(blks, nb, l2b, cons(ftId, w1), mapPut(rc1, ftId, true));
+    return xaBeX64DdbBfsIns(al_at(b, 2n), al_at(b, 3n), al_wrap((bid + 1n)), blks, nb, l2b, tail(work), reach);
+  }
+}
+
+/** Walks one block's reversed instructions pushing unseen local branch/jump targets onto BFS `work` and `!map` `reach`. */
+// local
+/** @param {ReadonlyMap<unknown, unknown>} reach @unique reach: !map */
+function xaBeX64DdbBfsIns(revIns, ftP, ftId, blks, nb, l2b, work, reach) {
+  if ((revIns === null)) {
+    if ((al_truthy(ftP) && (ftId < nb) && (!reach.has(ftId)))) {
+      return xaBeX64DdbBfs(blks, nb, l2b, cons(ftId, work), mapPut(reach, ftId, true));
     } else {
-      return xaBeX64DdbBfs(blks, nb, l2b, w1, rc1);
+      return xaBeX64DdbBfs(blks, nb, l2b, work, reach);
+    }
+  } else {
+    const ins = head(revIns);
+    const op = head(ins);
+    const tgt = (((op === 5n) || (op === 6n)) ? nth(2n, ins) : (((op === 7n) || (op === 8n)) ? nth(1n, ins) : null));
+    const tbid = ((tgt === null) ? null : (l2b.get(tgt) ?? null));
+    if (((!(tbid === null)) && (!reach.has(tbid)))) {
+      return xaBeX64DdbBfsIns(tail(revIns), ftP, ftId, blks, nb, l2b, cons(tbid, work), mapPut(reach, tbid, true));
+    } else {
+      return xaBeX64DdbBfsIns(tail(revIns), ftP, ftId, blks, nb, l2b, work, reach);
     }
   }
 }
@@ -3980,8 +3983,7 @@ function xaBeX64DropDeadBlks(ir, ref0) {
       } else {
         const blks = xaAirListToVec(blksRaw);
         const nb = al_len(blks);
-        const sd = xaBeX64DdbSeed(blks, 0n, nb, nth(1n, idx), null, new Map());
-        const reach = xaBeX64DdbBfs(blks, nb, l2b, head(sd), tail(sd));
+        const reach = xaBeX64DdbSeed(blks, 0n, nb, nth(1n, idx), l2b, null, new Map());
         if ((al_len(reach) === nb)) {
           return ir1;
         } else {

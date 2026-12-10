@@ -1,4 +1,4 @@
-// [Alien pure view (js) | 232 fns, 0 structs | 0 effectful]
+// [Alien pure view (js) | 234 fns, 0 structs | 0 effectful]
 // integer model: every Alien integer is a BigInt (123n; exact, arbitrary precision); f64 values are Numbers;
 // mixing the two throws TypeError as in Alien. String(x) prints an integer without the n suffix.
 // Alien semantics helpers used below
@@ -1231,7 +1231,8 @@ function xaAirOptBwAfter(wl, h, cx, rset, seen, zset, n) {
   }
 }
 
-/** Map of every SSA name the blocks `bs` define (parameters and instruction results) to t. */
+/** Map of every SSA name the blocks `bs` define (parameters and instruction results) to t, built in-place via `!map`. */
+/** @param {ReadonlyMap<unknown, unknown>} acc @unique acc: !map, -> !map @returns {ReadonlyMap<unknown, unknown>} */
 function xaAirOptBwDefs(bs, cx, acc) {
   if ((bs === null)) {
     return acc;
@@ -1242,6 +1243,7 @@ function xaAirOptBwDefs(bs, cx, acc) {
 }
 
 /** `acc` with the names of the `(name type ...)` entries `ds` mapped to t. */
+/** @param {ReadonlyMap<unknown, unknown>} acc @unique acc: !map, -> !map @returns {ReadonlyMap<unknown, unknown>} */
 function xaAirOptBwPutNames(ds, acc) {
   if ((ds === null)) {
     return acc;
@@ -1251,7 +1253,7 @@ function xaAirOptBwPutNames(ds, acc) {
 }
 
 /** `acc` with the destinations of instructions `insts` from `i` mapped to t. */
-/** @param {readonly unknown[]} insts @param {bigint} i */
+/** @param {readonly unknown[]} insts @param {bigint} i @param {ReadonlyMap<unknown, unknown>} acc @unique acc: !map, -> !map @returns {ReadonlyMap<unknown, unknown>} */
 function xaAirOptBwDefInsts(insts, i, acc) {
   if ((i >= al_len(insts))) {
     return acc;
@@ -1597,16 +1599,18 @@ function xaAirOptBwOtherGroups(gs, k, acc) {
 /** @param {bigint} h @param {bigint} m @param {bigint} ilim */
 function xaAirOptBwPlanRegion(h, hs, inc, m, mems, ilim, cx) {
   const w = xaAirOptBwWalk([xaAirOptBwRid(nth(2n, hs), cx)], h, m, cx, new Map(), new Map(), 0n);
-  const dm = ((w === null) ? null : xaAirOptBwDefs(mapKeys(head(w)), cx, new Map()));
-  const ab = ((w === null) ? null : xaAirOptBwAbsorb(mapKeys(tail(w)), cx, head(w), dm, null));
+  const wk = ((w === null) ? null : mapKeys(head(w)));
+  const wOk = (al_bool((!(w === null))) && al_bool((xaAirOptBwNinsts(wk, cx, 0n) <= ilim)));
+  const dm = (al_truthy(wOk) ? xaAirOptBwDefs(wk, cx, new Map()) : null);
+  const ab = (al_truthy(wOk) ? xaAirOptBwAbsorb(mapKeys(tail(w)), cx, head(w), dm, null) : null);
   const rset = ((ab === null) ? null : head(ab));
-  const rl = ((ab === null) ? null : mapKeys(rset));
+  const rl = ((ab === null) ? null : ((tail(ab) === null) ? wk : mapKeys(rset)));
   const ok = (
     (!(ab === null))
       ? (
         al_truthy(xaAirOptBwPredsInP(((al_vec_ref(cx, 3n)).get(m) ?? null), rset))
           ? (
-            (xaAirOptBwNinsts(rl, cx, 0n) <= ilim)
+            ((tail(ab) === null) || (xaAirOptBwNinsts(rl, cx, 0n) <= ilim))
               ? (
                 al_truthy(xaAirOptBwMemsInP(mems, rset, h))
                   ? (
@@ -1627,7 +1631,7 @@ function xaAirOptBwPlanRegion(h, hs, inc, m, mems, ilim, cx) {
       ? xaAirOptBwAfter(xaAirOptBwSuccs(m, cx), h, cx, rset, mapPut(new Map(), m, true), new Map(), al_len(al_vec_ref(cx, 0n)))
       : null
   );
-  const dr = ((af === null) ? null : xaAirOptBwDefs(rl, cx, new Map()));
+  const dr = ((af === null) ? null : ((tail(ab) === null) ? dm : xaAirOptBwDefs(rl, cx, new Map())));
   const lo = (
     (af === null)
       ? null
@@ -4891,6 +4895,59 @@ function xaAirOptLhRwBlks(bids, bm, km) {
   }
 }
 
+/** Zero-alloc pre-check: true when `insts` contains an `l.mul`/`l.mulh`/`l.umulh` with a non-imm32 `imm-i` operand. */
+// local
+/** @param {readonly unknown[]} insts @param {bigint} i @param {bigint} n @returns {boolean} */
+function xaAirOptLhInstsCandP(insts, i, n) {
+  if ((i >= n)) {
+    return null;
+  } else {
+    const ins = al_vec_ref(insts, i);
+    const op0 = xaAirInstOp(ins);
+    const op = (stringp(op0) ? op0 : al_str(op0));
+    if ((al_truthy(xaAirOptLhOpOkP(op)) &&
+      al_truthy((() => {
+        const args = xaAirInstArgs(ins);
+        return (
+          pairp(args)
+            ? (
+              pairp(tail(args))
+                ? (
+                  al_eq(xaAirVOpTag(nth(1n, args)), sym("imm-i"))
+                    ? (() => {
+                      const c = xaAirVOpArg1(nth(1n, args));
+                      return (numberp(c) && (al_bool((!f64p(c))) && al_bool((!al_truthy(xaAirOptKbImm32P(c))))));
+                    })()
+                    : null
+                )
+                : null
+            )
+            : null
+        );
+      })()))) {
+      return true;
+    } else {
+      return xaAirOptLhInstsCandP(insts, al_wrap((i + 1n)), n);
+    }
+  }
+}
+
+/** Zero-alloc pre-check across blocks `b..nb-1` before running RPO/dominator analysis for imm64 loop hoisting. */
+// local
+/** @param {readonly unknown[]} blocks @param {bigint} b @param {bigint} nb @returns {boolean} */
+function xaAirOptLhHasCandP(blocks, b, nb) {
+  if ((b >= nb)) {
+    return null;
+  } else if (al_truthy((() => {
+    const is = xaAirBlkInsts(al_vec_ref(blocks, b));
+    return xaAirOptLhInstsCandP(is, 0n, al_len(is));
+  })())) {
+    return true;
+  } else {
+    return xaAirOptLhHasCandP(blocks, al_wrap((b + 1n)), nb);
+  }
+}
+
 /** Hoist up to 2 non-imm32 constants from call-free natural loops into loop preheaders. */
 function xaAirOptLHoistImm64Fn(fn) {
   const blocks = xaAirFnBlocks(fn);
@@ -4898,6 +4955,7 @@ function xaAirOptLHoistImm64Fn(fn) {
   const blkidx = xaAirFnBlkidx(fn);
   if (((nb <= 1n) ||
     (blkidx === null) ||
+    (!(al_truthy(xaAirOptLhHasCandP(blocks, 0n, nb)))) ||
     (!(al_truthy(xaAirOptLicmHasRetreatP(blocks, 0n, nb, blkidx)))) ||
     al_truthy(xaAirOptHasHandlerP(blocks, 0n, nb)) ||
     al_truthy(xaAirOptRpoHasHcaseP(xaAirOptLicmIota(0n, nb, null), blocks)))) {

@@ -1,4 +1,4 @@
-// [Alien pure view (rust) | 155 fns, 0 structs | 0 effectful]
+// [Alien pure view (rust) | 160 fns, 0 structs | 0 effectful]
 // Alien semantics helpers used below
 // al_truthy(v): false only for nil (0, "", empty vec are true); al_or(a, f): first non-nil
 // al_eq(a, b): identity (numbers by value); al_equal: structural; al_at(v, i): string -> byte, i < 0 counts from the end
@@ -1942,9 +1942,10 @@ pub fn xa_cwh_merge(rs: Val, ps: Val, oks: Val, fresh: Val, ks: Val, hs: Val, n:
     }
 }
 
-/// One closed-world walk under hypotheses `hyps` (the return-kind fixpoint, then the final scan), returning its
-/// `(ctx . body-kinds)`; `ir` is xa-air-l-cw-infer-defs of `defs`.
-pub fn xa_cwh_pass(defs: Val, sqs: Val, ir: Val, cands: Val, fn_sigs: Val, elig: Val, hyps: Val) -> Val {
+/// One closed-world walk under hypotheses `hyps`, returning `(list sr ctx1 logs)` so `xa-cwh-solve` can reuse the base
+/// pass's converged return kinds, caller graph, and logs for incremental hypothesis iterations.
+// local
+fn xa_cwh_pass_raw(defs: Val, sqs: Val, ir: Val, cands: Val, fn_sigs: Val, elig: Val, hyps: Val) -> Val {
     let names = tail(ir);
     let bottoms = xa_air_l_cw_bot_kinds(names, HashMap::new());
     let eh = cons(elig, hyps);
@@ -1987,10 +1988,150 @@ pub fn xa_cwh_pass(defs: Val, sqs: Val, ir: Val, cands: Val, fn_sigs: Val, elig:
         HashMap::new(),
         HashMap::new()
     ];
-    if tail(fx).is_none() {
+    let sr = if tail(fx).is_none() {
         xa_air_l_cw_scan_defs(defs, sqs, sctx, HashMap::new())
     } else {
         xa_air_l_cw_scan_logged(defs, sqs, head(ir), tail(fx), sctx, HashMap::new())
+    };
+    vec![sr, ctx1, tail(fx)]
+}
+
+/// One closed-world walk under hypotheses `hyps` (the return-kind fixpoint, then the final scan), returning its
+/// `(ctx . body-kinds)`; `ir` is xa-air-l-cw-infer-defs of `defs`.
+pub fn xa_cwh_pass(defs: Val, sqs: Val, ir: Val, cands: Val, fn_sigs: Val, elig: Val, hyps: Val) -> Val {
+    nth(0, xa_cwh_pass_raw(defs, sqs, ir, cands, fn_sigs, elig, hyps))
+}
+
+/// Seeds the backward BFS queue and seen set with every hypothesis target in `dm`, then runs `xa-cwh-aff-bfs`.
+// local
+// !unique: seen: !map
+fn xa_cwh_aff_seed(ks: Val, callers: Val, dm: Val, wl: Val, seen: HashMap<Val, Val>) -> Val {
+    if ks.is_none() {
+        xa_cwh_aff_bfs(wl, None, callers, dm, seen, wl)
+    } else {
+        let nm = head(ks);
+        if (al_truthy(&(xa_sb_has_p(nm, dm))) && (!seen.contains_key(nm))) {
+            xa_cwh_aff_seed(tail(ks), callers, dm, cons(nm, wl), map_put(seen, nm, true))
+        } else {
+            xa_cwh_aff_seed(tail(ks), callers, dm, wl, seen)
+        }
+    }
+}
+
+/// Backward BFS over caller graph `callers`: collects every inferred def in `dm` that is in `hyps` or transitively calls
+/// one, returning `(aff-list . aff-set)`.
+// local
+// !unique: seen: !map
+fn xa_cwh_aff_bfs(wl: Val, cs_rem: Val, callers: Val, dm: Val, seen: HashMap<Val, Val>, acc: Val) -> Val {
+    if pairp(cs_rem) {
+        let c = head(cs_rem);
+        if (al_truthy(&(xa_sb_has_p(c, dm))) && (!seen.contains_key(c))) {
+            xa_cwh_aff_bfs(cons(c, wl), tail(cs_rem), callers, dm, map_put(seen, c, true), cons(c, acc))
+        } else {
+            xa_cwh_aff_bfs(wl, tail(cs_rem), callers, dm, seen, acc)
+        }
+    } else if wl.is_none() {
+        cons(acc, seen)
+    } else {
+        let nm = head(wl);
+        let cs = xa_sb_get_val(nm, callers);
+        xa_cwh_aff_bfs(tail(wl), (if cs.is_none() { None } else { map_keys(cs) }), callers, dm, seen, acc)
+    }
+}
+
+/// Resets return kinds of affected defs `xs` to `'bot` while leaving all unaffected entries of `rk` intact.
+// local
+fn xa_cwh_reset_rk(xs: Val, rk: Val) -> Val {
+    if xs.is_none() {
+        rk
+    } else {
+        xa_cwh_reset_rk(tail(xs), xa_sb_put(head(xs), sym("bot"), rk))
+    }
+}
+
+/// Incremental closed-world walk under `hyps`: re-runs `xa-air-l-cw-fix` only on the backward-reachable affected subset
+/// from `hyps` (reusing `base`'s converged return kinds, caller graph, memo caches, and logs for all unaffected defs).
+// local
+fn xa_cwh_pass_inc(defs: Val, sqs: Val, ir: Val, cands: Val, fn_sigs: Val, elig: Val, hyps: Val, base: Val) -> Val {
+    let logs0 = nth(2, base);
+    if logs0.is_none() {
+        xa_cwh_pass(defs, sqs, ir, cands, fn_sigs, elig, hyps)
+    } else {
+        let dm = head(ir);
+        let names = tail(ir);
+        let ctx_b = nth(1, base);
+        let rk0 = ctx_b[4];
+        let callers0 = ctx_b[5];
+        let bcache0 = ctx_b[8];
+        let rcache0 = ctx_b[9];
+        let aff = xa_cwh_aff_seed(map_keys(hyps), callers0, dm, None, HashMap::new());
+        let aff_list = head(aff);
+        let aff_set = tail(aff);
+        let eh = cons(elig, hyps);
+        if aff_list.is_none() {
+            let sctx = vec![
+                cands,
+                fn_sigs,
+                xa_air_l_cw_init_proofs(map_keys(cands), cands, HashMap::new()),
+                HashMap::new(),
+                rk0,
+                HashMap::new(),
+                None,
+                None,
+                bcache0,
+                rcache0,
+                eh,
+                HashMap::new(),
+                HashMap::new()
+            ];
+            xa_air_l_cw_scan_logged(defs, sqs, dm, logs0, sctx, HashMap::new())
+        } else {
+            let rk_seed = xa_cwh_reset_rk(aff_list, rk0);
+            let ctx0 = vec![
+                cands,
+                fn_sigs,
+                HashMap::new(),
+                HashMap::new(),
+                rk_seed,
+                callers0,
+                None,
+                None,
+                bcache0,
+                rcache0,
+                eh,
+                HashMap::new(),
+                HashMap::new()
+            ];
+            let fx = xa_air_l_cw_fix(
+                aff_list,
+                aff_set,
+                dm,
+                ctx0,
+                al_wrap((al_wrap((8 * xa_list_len(names))) + 64)),
+                logs0
+            );
+            let ctx1 = head(fx);
+            let sctx = vec![
+                cands,
+                fn_sigs,
+                xa_air_l_cw_init_proofs(map_keys(cands), cands, HashMap::new()),
+                HashMap::new(),
+                ctx1[4],
+                HashMap::new(),
+                None,
+                None,
+                ctx1[8],
+                ctx1[9],
+                eh,
+                HashMap::new(),
+                HashMap::new()
+            ];
+            if tail(fx).is_none() {
+                xa_air_l_cw_scan_defs(defs, sqs, sctx, HashMap::new())
+            } else {
+                xa_air_l_cw_scan_logged(defs, sqs, dm, tail(fx), sctx, HashMap::new())
+            }
+        }
     }
 }
 
@@ -1998,25 +2139,27 @@ pub fn xa_cwh_pass(defs: Val, sqs: Val, ir: Val, cands: Val, fn_sigs: Val, elig:
 /// else the first walk under which every remaining hypothesis holds (at most 5 rounds, then none).
 pub fn xa_cwh_solve(defs: Val, sqs: Val, cands: Val, fn_sigs: Val, elig: Val) -> Val {
     let ir = xa_air_l_cw_infer_defs(defs, sqs, HashMap::new(), None);
-    let sr0 = xa_cwh_pass(defs, sqs, ir, cands, fn_sigs, elig, HashMap::new());
+    let b0 = xa_cwh_pass_raw(defs, sqs, ir, cands, fn_sigs, elig, HashMap::new());
+    let sr0 = nth(0, b0);
     let seeds = xa_cwh_seeds(defs, sqs, elig, head(sr0), HashMap::new());
     if (seeds.len() == 0) {
         sr0
     } else {
-        xa_cwh_iter(defs, sqs, ir, cands, fn_sigs, elig, seeds, sr0, 0)
+        xa_cwh_iter_inc(defs, sqs, ir, cands, fn_sigs, elig, seeds, sr0, b0, 0)
     }
 }
 
-/// Re-walk under `hyps` until no hypothesis fails; `sr0` is the walk without hypotheses.
-pub fn xa_cwh_iter(defs: Val, sqs: Val, ir: Val, cands: Val, fn_sigs: Val, elig: Val, hyps: Val, sr0: Val, round: Val) -> Val {
-    let sr = xa_cwh_pass(defs, sqs, ir, cands, fn_sigs, elig, hyps);
+/// Incremental re-walk under `hyps` until no hypothesis fails; `sr0`/`b0` hold the base walk without hypotheses.
+// local
+fn xa_cwh_iter_inc(defs: Val, sqs: Val, ir: Val, cands: Val, fn_sigs: Val, elig: Val, hyps: Val, sr0: Val, b0: Val, round: Val) -> Val {
+    let sr = xa_cwh_pass_inc(defs, sqs, ir, cands, fn_sigs, elig, hyps, b0);
     let pr = xa_cwh_prune(map_keys(hyps), hyps, head(sr)[11], head(sr)[3], None);
     if (!al_truthy(&(tail(pr)))) {
         sr
     } else if ((round >= 4) || (head(pr).len() == 0)) {
         sr0
     } else {
-        xa_cwh_iter(defs, sqs, ir, cands, fn_sigs, elig, head(pr), sr0, al_wrap((round + 1)))
+        xa_cwh_iter_inc(defs, sqs, ir, cands, fn_sigs, elig, head(pr), sr0, b0, al_wrap((round + 1)))
     }
 }
 

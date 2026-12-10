@@ -1,4 +1,4 @@
-// [Alien pure view (js) | 215 fns, 0 structs | 0 effectful]
+// [Alien pure view (js) | 230 fns, 0 structs | 0 effectful]
 // integer model: every Alien integer is a BigInt (123n; exact, arbitrary precision); f64 values are Numbers;
 // mixing the two throws TypeError as in Alien. String(x) prints an integer without the n suffix.
 // Alien semantics helpers used below
@@ -46,6 +46,14 @@ function al_vec_ref(v, i) { // negative i counts from the end; out of range is a
   const k = i < 0 ? v.length + al_idx(i) : al_idx(i);
   if (k < 0 || k >= v.length) throw new Error("Index out of bounds");
   return (v instanceof Uint8Array || v instanceof Int32Array) ? BigInt(v[k]) : v[k]; // integer-typed arrays hold Numbers: widen to BigInt
+}
+function al_div(a, b) { // integers (BigInt): floored division (rounds toward -infinity); f64: true division; mixing is an error
+  if (typeof a === "bigint" && typeof b === "bigint") {
+    if (b === 0n) throw new Error("division by zero");
+    const q = a / b; return (a % b !== 0n && (a < 0n) !== (b < 0n)) ? q - 1n : q;
+  }
+  if (typeof a === "number" && typeof b === "number") return a / b;
+  throw new TypeError("Cannot mix integer and float operands");
 }
 const al_wrap = (x) => BigInt.asIntN(61, x); // fixnum ops wrap at 61 bits (BigInt operand required)
 
@@ -1449,10 +1457,308 @@ function xaAirRaLivBmDispatch(w, maxBlks, preFn, wlFn, decFn) {
   return [sym("let"), [[pre, [preFn, sym("blks"), 0n, sym("nblks"), null, null, null, null, null]]], [sym("cond"), [[sym("null"), pre], [sym("xa-air-ra-liveness-general"), sym("mfn"), sym("order"), sym("max-iters")]], [[sym("fx>"), sym("nblks"), maxBlks], [sym("xa-air-ra-liveness-general-ha"), sym("mfn"), sym("order"), sym("max-iters"), [sym("nth"), 4n, pre]]], [true, [sym("let*"), [[front, [sym("reverse"), sym("order")]], [wl, [sym("xa-air-ra-liv-st-wl"), front, sym("nblks")]], [eff, [sym("if"), [sym("and"), [sym("numberp"), sym("max-iters")], [sym("fx>"), sym("max-iters"), 0n]], sym("max-iters"), [sym("fx*"), sym("nblks"), 32n]]], [res, [wlFn, [sym("cons"), front, null], wl, 0n, 0n, sym("blks"), sym("nblks"), [sym("nth"), 0n, pre], [sym("nth"), 1n, pre], [sym("nth"), 2n, pre], [sym("nth"), 3n, pre], [sym("xa-air-ra-liv-preds-pv"), sym("blks"), sym("nblks")], [sym("xa-air-ra-liv-st-new"), front, wl, w, sym("nblks")], 0n, eff]], [st, [sym("nth"), 0n, res]]], [sym("list"), [decFn, st, 0n, 0n, sym("nblks"), null], [decFn, st, [sym("fx*"), w, sym("nblks")], 0n, sym("nblks"), null], [sym("nth"), 1n, res], [sym("nth"), 2n, res], [sym("nth"), 4n, pre]]]]]];
 }
 
+/** Sets bit `v` in `(nw+1)`-word `!i64-vec` `bv` (slot `nw` marks out-of-range); returns updated `bv`. */
+// local
+/** @param {bigint[]} bv @param {bigint} nw @param {bigint} lim @unique bv: !i64-vec, -> !i64-vec @returns {bigint[]} */
+function xaAirRaBmnSet(bv, v, nw, lim) {
+  if (((!numberp(v)) || (v < 0n) || (v >= lim))) {
+    return i64VecSet(bv, nw, 1n);
+  } else {
+    const w = al_wrap(al_div(v, 60n));
+    const b = al_wrap((v - al_wrap((w * 60n))));
+    return i64VecSet(bv, w, (al_vec_ref(bv, w) | al_wrap((1n << (b & 63n)))));
+  }
+}
+
+/** Fused single-function `!i64-vec` block use/def scanner (keeps both `uv` and `dv` uniquely owned without borrows). */
+// local
+/** @param {bigint} i @param {bigint} n @param {bigint} nw @param {bigint} lim @param {bigint[]} uv @param {bigint[]} dv @unique uv: !i64-vec, dv: !i64-vec */
+function xaAirRaLivBmnBlkUd(minsts, i, n, nw, lim, uops, dops, uv, dv, hasA) {
+  if (pairp(uops)) {
+    const v = al_vec_ref(head(uops), 1n);
+    if (((!numberp(v)) || (v < 0n) || (v >= lim))) {
+      return xaAirRaLivBmnBlkUd(minsts, i, n, nw, lim, tail(uops), dops, i64VecSet(uv, nw, 1n), dv, hasA);
+    } else {
+      const w = al_wrap(al_div(v, 60n));
+      const bit = al_wrap((1n << (al_wrap((v - al_wrap((w * 60n)))) & 63n)));
+      return xaAirRaLivBmnBlkUd(minsts, i, n, nw, lim, tail(uops), dops, (((al_vec_ref(dv, w) & bit) === 0n) ? i64VecSet(uv, w, (al_vec_ref(uv, w) | bit)) : uv), dv, hasA);
+    }
+  } else if (pairp(dops)) {
+    return xaAirRaLivBmnBlkUd(minsts, i, n, nw, lim, null, tail(dops), uv, xaAirRaBmnSet(dv, al_vec_ref(head(dops), 1n), nw, lim), hasA);
+  } else if ((i >= n)) {
+    if (((al_vec_ref(uv, nw) === 0n) && (al_vec_ref(dv, nw) === 0n))) {
+      return [uv, dv, hasA];
+    } else {
+      return null;
+    }
+  } else {
+    const mi = al_vec_ref(minsts, i);
+    return xaAirRaLivBmnBlkUd(minsts, al_wrap((i + 1n)), n, nw, lim, al_vec_ref(mi, 1n), al_vec_ref(mi, 2n), uv, dv, (al_truthy(hasA) ? hasA : al_bool((!((al_vec_ref(mi, 4n) & 16n) === 0n)))));
+  }
+}
+
+/** Encodes vreg list `xs` into an `(nw+1)`-word `!i64-vec` (slot `nw` flags OOB). */
+// local
+/** @param {bigint} nw @param {bigint} lim @param {bigint[]} bv @unique bv: !i64-vec, -> !i64-vec @returns {bigint[]} */
+function xaAirRaBmnFromList(xs, nw, lim, bv) {
+  if ((xs === null)) {
+    return bv;
+  } else {
+    return xaAirRaBmnFromList(tail(xs), nw, lim, xaAirRaBmnSet(bv, head(xs), nw, lim));
+  }
+}
+
+/** Encodes edge-copy source vreg IDs into `(nw+1)`-word `!i64-vec` `bv` (slot `nw` flags OOB). */
+// local
+/** @param {bigint} nw @param {bigint} lim @param {bigint[]} bv @unique bv: !i64-vec, -> !i64-vec @returns {bigint[]} */
+function xaAirRaLivBmnEcSrcs(pairs, nw, lim, bv) {
+  if ((pairs === null)) {
+    return bv;
+  } else {
+    return xaAirRaLivBmnEcSrcs(tail(pairs), nw, lim, xaAirRaBmnSet(bv, tail(head(pairs)), nw, lim));
+  }
+}
+
+/** Bitwise-ORs `nw` words of `b` into `!i64-vec` `a`. */
+// local
+/** @param {bigint} w @param {bigint} nw @param {bigint[]} a @unique a: !i64-vec, -> !i64-vec @returns {bigint[]} */
+function xaAirRaBmnOrInto(w, nw, a, b) {
+  if ((w >= nw)) {
+    return a;
+  } else {
+    return xaAirRaBmnOrInto(al_wrap((w + 1n)), nw, i64VecSet(a, w, (al_vec_ref(a, w) | al_vec_ref(b, w))), b);
+  }
+}
+
+/** Builds a per-successor assoc list of `nw`-word edge-copy source `i64-vec`s, or nil on out-of-range. */
+// local
+/** @param {bigint} nw @param {bigint} lim */
+function xaAirRaLivBmnEcMap(ecs, nw, lim, ecMap) {
+  if ((ecs === null)) {
+    if ((ecMap === null)) {
+      return [];
+    } else {
+      return ecMap;
+    }
+  } else {
+    const e = head(ecs);
+    const sbid = nth(0n, e);
+    const srcs = xaAirRaLivBmnEcSrcs(nth(1n, e), nw, lim, new Array(al_idx(al_wrap((nw + 1n)))).fill(0n)); // !unique
+    if ((!(al_vec_ref(srcs, nw) === 0n))) {
+      return null;
+    } else {
+      const prev = (vecp(ecMap) ? null : xaAirRaAlistGetInt(sbid, ecMap));
+      const merged = ((prev === null) ? srcs : xaAirRaBmnOrInto(0n, nw, srcs, prev));
+      return xaAirRaLivBmnEcMap(tail(ecs), nw, lim, xaAirRaAlistPutInt(sbid, merged, (vecp(ecMap) ? null : ecMap), null));
+    }
+  }
+}
+
+/** Precomputes `nw`-word bitmask tables and arena presence across all blocks. */
+// local
+/** @param {bigint} i @param {bigint} nblks @param {bigint} nw @param {bigint} lim */
+function xaAirRaLivBmnPre(blks, i, nblks, nw, lim, useAcc, defAcc, paramAcc, ecAcc, hasA) {
+  if ((i >= nblks)) {
+    return [
+      xaAirListToVec(reverse(useAcc)),
+      xaAirListToVec(reverse(defAcc)),
+      xaAirListToVec(reverse(paramAcc)),
+      xaAirListToVec(reverse(ecAcc)),
+      hasA
+    ];
+  } else {
+    const blk = al_vec_ref(blks, i);
+    const minsts = al_vec_ref(blk, 4n);
+    const ud = xaAirRaLivBmnBlkUd(minsts, 0n, al_len(minsts), nw, lim, null, null, new Array(al_idx(al_wrap((nw + 1n)))).fill(0n), new Array(al_idx(al_wrap((nw + 1n)))).fill(0n), hasA);
+    if ((ud === null)) {
+      return null;
+    } else {
+      const pBm = xaAirRaBmnFromList(al_vec_ref(blk, 3n), nw, lim, new Array(al_idx(al_wrap((nw + 1n)))).fill(0n));
+      if ((!(al_vec_ref(pBm, nw) === 0n))) {
+        return null;
+      } else {
+        const ecMap = xaAirRaLivBmnEcMap(al_vec_ref(blk, 6n), nw, lim, null);
+        if ((ecMap === null)) {
+          return null;
+        } else {
+          return xaAirRaLivBmnPre(blks, al_wrap((i + 1n)), nblks, nw, lim, cons(nth(0n, ud), useAcc), cons(nth(1n, ud), defAcc), cons(pBm, paramAcc), cons(ecMap, ecAcc), nth(2n, ud));
+        }
+      }
+    }
+  }
+}
+
+/** Zeros `nw` scratch words starting at `scr` in `!i64-vec` `st`. */
+// local
+/** @param {bigint} j @param {bigint} nw @param {bigint} scr @param {bigint[]} st @unique st: !i64-vec, -> !i64-vec @returns {bigint[]} */
+function xaAirRaLivBmnZero(j, nw, scr, st) {
+  if ((j >= nw)) {
+    return st;
+  } else {
+    return xaAirRaLivBmnZero(al_wrap((j + 1n)), nw, scr, i64VecSet(st, al_wrap((scr + j)), 0n));
+  }
+}
+
+/** ORs one successor's `(live-in(s) & ~param(s)) | ec(b->s)` into scratch `[scr, scr + nw)`. */
+// local
+/** @param {bigint} j @param {bigint} nw @param {bigint} sbase @param {bigint} scr @param {bigint[]} st @unique st: !i64-vec, -> !i64-vec @returns {bigint[]} */
+function xaAirRaLivBmnOrSucc(j, nw, sbase, scr, sp, ec, st) {
+  if ((j >= nw)) {
+    return st;
+  } else {
+    const e = (xaAirRaBmAndnot(al_vec_ref(st, al_wrap((sbase + j))), al_vec_ref(sp, j)) | ((ec === null) ? 0n : al_vec_ref(ec, j)));
+    const cur = al_vec_ref(st, al_wrap((scr + j)));
+    const nv = (cur | e);
+    return xaAirRaLivBmnOrSucc(al_wrap((j + 1n)), nw, sbase, scr, sp, ec, ((nv === cur) ? st : i64VecSet(st, al_wrap((scr + j)), nv)));
+  }
+}
+
+/** Accumulates `nw`-word live-out over successors `succs` into scratch `[scr, scr + nw)`. */
+// local
+/** @param {bigint} n @param {bigint} nw @param {bigint} scr @param {bigint[]} st @unique st: !i64-vec, -> !i64-vec @returns {bigint[]} */
+function xaAirRaLivBmnOut(succs, n, nw, scr, paramVec, ecMap, st) {
+  if ((succs === null)) {
+    return st;
+  } else {
+    const s = head(succs);
+    if (((s >= 0n) && (s < n))) {
+      const sp = al_vec_ref(paramVec, s);
+      const ec = (vecp(ecMap) ? null : xaAirRaAlistGetInt(s, ecMap));
+      return xaAirRaLivBmnOut(tail(succs), n, nw, scr, paramVec, ecMap, xaAirRaLivBmnOrSucc(0n, nw, al_wrap((nw * s)), scr, sp, ec, st));
+    } else {
+      return xaAirRaLivBmnOut(tail(succs), n, nw, scr, paramVec, ecMap, st);
+    }
+  }
+}
+
+/** Commits scratch live-out and recomputes live-in for block `bid`, setting `st[scr]` to 1 iff live-in changed. */
+// local
+/** @param {bigint} j @param {bigint} nw @param {bigint} ib @param {bigint} ob @param {bigint} scr @param {bigint} chg @param {bigint[]} st @unique st: !i64-vec, -> !i64-vec @returns {bigint[]} */
+function xaAirRaLivBmnCommit(j, nw, ib, ob, scr, uv, dv, chg, st) {
+  if ((j >= nw)) {
+    return i64VecSet(st, scr, chg);
+  } else {
+    const no = al_vec_ref(st, al_wrap((scr + j)));
+    const ni = (al_vec_ref(uv, j) | xaAirRaBmAndnot(no, al_vec_ref(dv, j)));
+    const oi = al_vec_ref(st, al_wrap((ib + j)));
+    const oo = al_vec_ref(st, al_wrap((ob + j)));
+    const st1 = ((no === oo) ? st : i64VecSet(st, al_wrap((ob + j)), no)); // !unique
+    const st2 = ((ni === oi) ? st1 : i64VecSet(st1, al_wrap((ib + j)), ni)); // !unique
+    return xaAirRaLivBmnCommit(al_wrap((j + 1n)), nw, ib, ob, scr, uv, dv, ((ni === oi) ? chg : 1n), st2);
+  }
+}
+
+/** General `nw`-word FIFO worklist liveness solver (same termination/truncation contract as 60/120/240-bit solvers). */
+// local
+/** @param {bigint} k @param {bigint} e @param {bigint[]} st @param {bigint} iters @unique st: !i64-vec */
+function xaAirRaLivBmnWl(q, wl, k, e, cx, st, iters) {
+  const blks = al_vec_ref(cx, 0n);
+  const n = al_vec_ref(cx, 1n);
+  const nw = al_vec_ref(cx, 2n);
+  const fbase = al_vec_ref(cx, 3n);
+  const scr = al_vec_ref(cx, 4n);
+  const pv = al_vec_ref(cx, 9n);
+  const maxIters = al_vec_ref(cx, 10n);
+  if ((k < e)) {
+    const b = al_vec_ref(pv, al_wrap((al_wrap((2n * n)) + k)));
+    if ((wl >= 0n)) {
+      const bit = al_wrap((1n << (b & 63n)));
+      if (((wl & bit) === 0n)) {
+        return xaAirRaLivBmnWl(xaAirRaQPush(b, q), (wl | bit), al_wrap((k + 1n)), e, cx, st, iters);
+      } else {
+        return xaAirRaLivBmnWl(q, wl, al_wrap((k + 1n)), e, cx, st, iters);
+      }
+    } else if ((al_vec_ref(st, al_wrap((fbase + b))) === 0n)) {
+      return xaAirRaLivBmnWl(xaAirRaQPush(b, q), wl, al_wrap((k + 1n)), e, cx, i64VecSet(st, al_wrap((fbase + b)), 1n), iters);
+    } else {
+      return xaAirRaLivBmnWl(q, wl, al_wrap((k + 1n)), e, cx, st, iters);
+    }
+  } else if (al_truthy(xaAirRaQEmptyP(q))) {
+    return [st, iters, null];
+  } else if (((maxIters > 0n) && (iters >= maxIters))) {
+    return [st, iters, true];
+  } else {
+    const pop = xaAirRaQPop(q);
+    const bid = head(pop);
+    const q1 = tail(pop);
+    const st1 = ((wl < 0n) ? i64VecSet(st, al_wrap((fbase + bid)), 0n) : st); // !unique
+    const st2 = xaAirRaLivBmnOut(al_vec_ref(al_vec_ref(blks, bid), 5n), n, nw, scr, al_vec_ref(cx, 7n), al_vec_ref(al_vec_ref(cx, 8n), bid), xaAirRaLivBmnZero(0n, nw, scr, st1)); // !unique
+    const ib = al_wrap((nw * bid));
+    const ob = al_wrap((al_wrap((nw * n)) + ib));
+    const st3 = xaAirRaLivBmnCommit(0n, nw, ib, ob, scr, al_vec_ref(al_vec_ref(cx, 5n), bid), al_vec_ref(al_vec_ref(cx, 6n), bid), 0n, st2); // !unique
+    const chg = al_vec_ref(st3, scr);
+    const wl1 = ((wl < 0n) ? wl : xaAirRaBmAndnot(wl, al_wrap((1n << (bid & 63n)))));
+    if ((chg === 0n)) {
+      return xaAirRaLivBmnWl(q1, wl1, 0n, 0n, cx, st3, al_wrap((iters + 1n)));
+    } else {
+      return xaAirRaLivBmnWl(q1, wl1, xaAirRaLpStart(pv, bid), al_vec_ref(pv, bid), cx, st3, al_wrap((iters + 1n)));
+    }
+  }
+}
+
+/** Decodes `nw` words at `[k, k + nw)` into a reversed ascending integer list. */
+// local
+/** @param {bigint} k @param {bigint} w @param {bigint} nw */
+function xaAirRaLivBmnDecWords(st, k, w, nw, acc) {
+  if ((w >= nw)) {
+    return acc;
+  } else {
+    return xaAirRaLivBmnDecWords(st, k, al_wrap((w + 1n)), nw, xaAirRaBmToListRev(al_vec_ref(st, al_wrap((k + w))), al_wrap((60n * w)), acc));
+  }
+}
+
+/** Decodes `nw`-word sets of blocks `[i, n)` at word base `base` into canonical ascending integer-set lists. */
+// local
+/** @param {bigint} base @param {bigint} nw @param {bigint} i @param {bigint} n */
+function xaAirRaLivBmnDecode(st, base, nw, i, n, acc) {
+  if ((i >= n)) {
+    return xaAirListToVec(reverse(acc));
+  } else {
+    return xaAirRaLivBmnDecode(st, base, nw, al_wrap((i + 1n)), n, cons(reverse(xaAirRaLivBmnDecWords(st, al_wrap((base + al_wrap((nw * i)))), 0n, nw, null)), acc));
+  }
+}
+
+/** General `nw`-word bitmask liveness driver for `240 < nv <= 2400` when state size fits within 4000 slots. */
+// local
+/** @param {bigint} nblks @param {bigint} nw */
+function xaAirRaLivenessBmn(mfn, blks, nblks, nw, order, maxIters) {
+  const lim = al_wrap((60n * nw));
+  const pre = xaAirRaLivBmnPre(blks, 0n, nblks, nw, lim, null, null, null, null, null);
+  if ((pre === null)) {
+    return xaAirRaLivenessGeneral(mfn, order, maxIters);
+  } else {
+    const front = reverse(order);
+    const wl = xaAirRaLivStWl(front, nblks);
+    const eff = ((numberp(maxIters) && (maxIters > 0n)) ? maxIters : al_wrap((nblks * 32n)));
+    const fbase = al_wrap((al_wrap((2n * nw)) * nblks));
+    const cx = [
+      blks,
+      nblks,
+      nw,
+      fbase,
+      al_wrap((fbase + nblks)),
+      nth(0n, pre),
+      nth(1n, pre),
+      nth(2n, pre),
+      nth(3n, pre),
+      xaAirRaLivPredsPv(blks, nblks),
+      eff
+    ];
+    const res = xaAirRaLivBmnWl(cons(front, null), wl, 0n, 0n, cx, xaAirRaLivStNew(front, wl, nw, nblks), 0n);
+    const st = nth(0n, res);
+    return [
+      xaAirRaLivBmnDecode(st, 0n, nw, 0n, nblks, null),
+      xaAirRaLivBmnDecode(st, al_wrap((nw * nblks)), nw, 0n, nblks, null),
+      nth(1n, res),
+      nth(2n, res),
+      nth(4n, pre)
+    ];
+  }
+}
+
 /**
- * Top-level liveness entry point dispatching to 60-bit, 120-bit, or 240-bit bitmask solvers before falling back
- * to sorted integer sets; returns `(live-in live-out iters truncated-p has-arena-p)`. A bitmask solver keeps its
- * in-place state vector within 4000 slots (larger vectors leave the nursery, where every in-place update copies).
+ * Top-level liveness entry point dispatching to 60-bit, 120-bit, 240-bit, or general W-word bitmask solvers before
+ * falling back to sorted integer sets; returns `(live-in live-out iters truncated-p has-arena-p)`.
  */
 function xaAirRaLiveness(mfn, order, maxIters) {
   const blks = al_vec_ref(mfn, 3n);
@@ -1479,6 +1785,16 @@ function xaAirRaLiveness(mfn, order, maxIters) {
     return xaAirRaLivBmDispatch(2n, 799n, xaAirRaLivBm2Precompute, xaAirRaLivBm2WlLoop, xaAirRaLivBm2Decode);
   } else if (((nv <= 240n) && al_truthy(xaAirRaLivVregsLimOkP(vregs, 0n, nv, 240n)))) {
     return xaAirRaLivBmDispatch(4n, 443n, xaAirRaLivBm4Precompute, xaAirRaLivBm4WlLoop, xaAirRaLivBm4Decode);
+  } else if (((nv <= 2400n) &&
+    al_truthy((() => {
+      const nw = al_wrap(al_div(al_wrap((nv + 59n)), 60n));
+      return (
+        (al_wrap((al_wrap((al_wrap((al_wrap((2n * nw)) * nblks)) + nblks)) + nw)) <= 4000n)
+          ? xaAirRaLivVregsLimOkP(vregs, 0n, nv, al_wrap((60n * nw)))
+          : null
+      );
+    })()))) {
+    return xaAirRaLivenessBmn(mfn, blks, nblks, al_wrap(al_div(al_wrap((nv + 59n)), 60n)), order, maxIters);
   } else {
     return xaAirRaLivenessGeneral(mfn, order, maxIters);
   }

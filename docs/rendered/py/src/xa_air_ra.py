@@ -1,4 +1,4 @@
-# [Alien pure view (python) | 276 fns, 0 structs | 0 effectful]
+# [Alien pure view (python) | 277 fns, 0 structs | 0 effectful]
 from __future__ import annotations
 # Alien semantics helpers used below
 class _AlSym:  # an Alien symbol: interned by name, so == / is / case compare symbols by name (never equal to a string)
@@ -1298,7 +1298,8 @@ def xa_air_ra_bridge_vregs_scan(vars, valtbl, vid, ok, reps, acc):
         return xa_air_ra_bridge_vregs_scan(tail(vars), valtbl, al_wrap((vid + 1)), ((pairp(ent) and al_eq(head(ent), vid)) if al_truthy(ok) else None), cons(rep, reps), cons([vid, nm, rep], acc))
 
 # Name -> vreg id map of the ordered variables `vars` (a later duplicate name keeps the later id).
-def xa_air_ra_bridge_vmap_loop(vars, vid, vmap):
+# !unique: vmap: !map, -> !map
+def xa_air_ra_bridge_vmap_loop(vars, vid, vmap: dict[Any, Any]) -> dict[Any, Any]:
     if (vars is None):
         return vmap
     else:
@@ -1316,7 +1317,8 @@ def xa_air_ra_bridge_vregs_loop(vars, valtbl, vid, vmap, vrep_m, acc):
         return xa_air_ra_bridge_vregs_loop(tail(vars), valtbl, al_wrap((vid + 1)), map_put(vmap, nm, vid), map_put(vrep_m, vid, rep), cons([vid, nm, rep], acc))
 
 # Maps every AIR block label name to its dense integer block ID.
-def xa_air_ra_bridge_blk_map_loop(blocks, i, n, bmap):
+# !unique: bmap: !map, -> !map
+def xa_air_ra_bridge_blk_map_loop(blocks, i, n, bmap: dict[Any, Any]) -> dict[Any, Any]:
     if (i >= n):
         return bmap
     else:
@@ -2703,38 +2705,47 @@ def xa_air_ra_xc_mark_exit_calls(air_fn, target):
     if ((n < 2) or (not al_truthy(xa_air_ra_tgt_cold_calls_p(target)))):
         return air_fn
     else:
-        bi = xa_air_ra_xc_blocks(blocks, 0, n, xa_air_ra_bridge_blk_map_loop(blocks, 0, n, {}), None, None, None)
-        pd = (None if al_truthy(bi[2]) else xa_air_ra_xc_preds(bi[0], 0, n, {}, {}))
-        done = (
-            None
-            if (pd is None)
-            else xa_air_ra_xc_peel(xa_air_ra_xc_pick(tail(pd), None, True, 0, n, None), head(pd), tail(pd), {})
+        bi0 = xa_air_fn_blkidx(air_fn)
+        bmap = (
+            bi0
+            if (mapp(bi0) and al_num_eq(al_len(bi0), n))
+            else xa_air_ra_bridge_blk_map_loop(blocks, 0, n, {})
         )
-        cands = (
-            cons({}, 0)
-            if ((done is None) or al_num_eq(al_len(done), n))
-            else xa_air_ra_xc_cands(blocks, 0, n, bi[1], done, xa_air_ra_xc_reach(xa_air_ra_xc_pick(None, done, None, 0, n, None), bi[0], {}), xa_air_ra_xc_bypass(bi[0], head(pd), n, done), {}, 0)
-        )
-        mk = (
-            cands
-            if al_num_eq(al_len(head(cands)), 0)
-            else xa_air_ra_xc_gainers(map_keys(head(cands)), blocks, bi[0], done, cons(xa_air_ra_xc_region_defs(blocks, 0, n, done, {}), xa_air_fn_valtbl(air_fn)), xa_air_list_to_vec(bi[1]), {}, 0)
-        )
-        if (al_num_eq(al_len(head(mk)), 0) or (tail(mk) > 2)):
+        if (not al_truthy(xa_air_opt_licm_has_retreat_p(blocks, 0, n, bmap))):
             return air_fn
         else:
-            return xa_air_mk_fn(
-                xa_air_fn_name(air_fn),
-                xa_air_fn_params(air_fn),
-                xa_air_fn_rets(air_fn),
-                xa_air_fn_effects(air_fn),
-                xa_air_fn_caps(air_fn),
-                xa_air_ra_xc_mark(blocks, 0, n, head(mk), None),
-                xa_air_fn_valtbl(air_fn),
-                xa_air_fn_valord(air_fn),
-                xa_air_fn_blkidx(air_fn),
-                xa_air_fn_attrs(air_fn)
+            bi = xa_air_ra_xc_blocks(blocks, 0, n, bmap, None, None, None)
+            pd = (None if al_truthy(bi[2]) else xa_air_ra_xc_preds(bi[0], 0, n, {}, {}))
+            done = (
+                None
+                if (pd is None)
+                else xa_air_ra_xc_peel(xa_air_ra_xc_pick(tail(pd), None, True, 0, n, None), head(pd), tail(pd), {})
             )
+            cands = (
+                cons({}, 0)
+                if ((done is None) or al_num_eq(al_len(done), n))
+                else xa_air_ra_xc_cands(blocks, 0, n, bi[1], done, xa_air_ra_xc_reach(xa_air_ra_xc_pick(None, done, None, 0, n, None), bi[0], {}), xa_air_ra_xc_bypass(bi[0], head(pd), n, done), {}, 0)
+            )
+            mk = (
+                cands
+                if al_num_eq(al_len(head(cands)), 0)
+                else xa_air_ra_xc_gainers(map_keys(head(cands)), blocks, bi[0], done, cons(xa_air_ra_xc_region_defs(blocks, 0, n, done, {}), xa_air_fn_valtbl(air_fn)), xa_air_list_to_vec(bi[1]), {}, 0)
+            )
+            if (al_num_eq(al_len(head(mk)), 0) or (tail(mk) > 2)):
+                return air_fn
+            else:
+                return xa_air_mk_fn(
+                    xa_air_fn_name(air_fn),
+                    xa_air_fn_params(air_fn),
+                    xa_air_fn_rets(air_fn),
+                    xa_air_fn_effects(air_fn),
+                    xa_air_fn_caps(air_fn),
+                    xa_air_ra_xc_mark(blocks, 0, n, head(mk), None),
+                    xa_air_fn_valtbl(air_fn),
+                    xa_air_fn_valord(air_fn),
+                    xa_air_fn_blkidx(air_fn),
+                    xa_air_fn_attrs(air_fn)
+                )
 
 # Copy-coalescing register hint (index) for `iv`: among the registers of its edge-copy partners (the sources copied
 # into this block parameter, then the parameters it is copied into) that `iv` fits in, the one held by the most
@@ -3020,9 +3031,9 @@ def xa_air_ra_lx_partner_w(iv, cmask, active, rs, s, cm, loc_map, idx_m, cx):
 # register already used by another interval (its prologue save is paid anyway) is taken instead. Interval candidates
 # are tried in their pool order, so caller-saved registers still come first and call-free leaf functions gain no
 # saves; -1 when no candidate is free.
-def xa_air_ra_lx_pick_free_cs(cands, active, rs, s, cm, cx, st, vid):
+# Free candidate register index for `iv`, taking `used` mask directly (zero `st` boxing).
+def xa_air_ra_lx_pick_free_cs_u(cands, active, rs, s, cm, cx, used: int, vid):
     r = xa_air_ra_lx_pick_free(cands, active, rs, s, cm, cx[11], vid)
-    used = st[4]
     bit = (0 if (r < 0) else al_wrap((1 << (r & 63))))
     if (al_num_eq(bit, 0) or (not al_num_eq((cx[10] & bit), 0)) or (not al_num_eq((used & bit), 0))):
         return r
@@ -3040,6 +3051,9 @@ def xa_air_ra_lx_pick_free_cs(cands, active, rs, s, cm, cx, st, vid):
             return r2
         else:
             return r
+
+def xa_air_ra_lx_pick_free_cs(cands, active, rs, s, cm, cx, st, vid):
+    return xa_air_ra_lx_pick_free_cs_u(cands, active, rs, s, cm, cx, st[4], vid)
 
 # True when the AIR-L instruction `op dsts args` is an `f64` constant (`(l.bitcast (type f64) (i bits))`) that one
 # register instruction rebuilds on `tname`, cheaper than a stack reload: `+0.0` (all bits clear, never `-0.0`) on both

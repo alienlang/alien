@@ -1,4 +1,4 @@
-// [Alien pure view (cpp) | 201 fns, 0 structs | 21 effectful]
+// [Alien pure view (cpp) | 203 fns, 0 structs | 21 effectful]
 
 #include <any>
 #include <cstddef>
@@ -2987,6 +2987,37 @@ inline std::vector<AlVal> al_pmap(const AlVal&, const AlVal&) { return {}; }
   }
 }
 
+/// Maps each pre-certification function name to its original weight so LPT chunking preserves exact baseline layout.
+// local
+// !unique: acc: !map, -> !map
+[[nodiscard]] AlMap xa_air_hfn_weight_map(auto hfns, AlMap acc) {
+  if (al_is_null(hfns)) {
+    return acc;
+  } else {
+    const auto f = al_head(hfns);
+    return xa_air_hfn_weight_map(
+      al_tail(hfns),
+      al_put(acc, xa_air_fn_name(f), xa_air_hfn_weight(f))
+    );
+  }
+}
+
+/// Pairs each function in `hfns` with its pre-certification weight from `wmap` (falling back to current weight).
+// local
+[[nodiscard]] AlVal xa_air_weight_hfns_orig_loop(auto hfns, auto wmap, auto acc) {
+  if (al_is_null(hfns)) {
+    return al_reverse(acc);
+  } else {
+    const auto f = al_head(hfns);
+    const auto w0 = al_get(wmap, xa_air_fn_name(f));
+    return xa_air_weight_hfns_orig_loop(
+      al_tail(hfns),
+      wmap,
+      al_cons(al_cons(al_if(al_is_null(w0), [&]() { return xa_air_hfn_weight(f); }, [&]() { return w0; }), f), acc)
+    );
+  }
+}
+
 /// Find the bucket index in `[0, k)` with minimum current load (breaking ties by smallest index).
 [[nodiscard]] AlVal xa_air_lpt_min_idx(auto loads, auto i, auto k, auto best_i, auto best_v) {
   if (i >= k) {
@@ -4857,7 +4888,7 @@ inline std::vector<AlVal> al_pmap(const AlVal&, const AlVal&) { return {}; }
   const auto fn_lbl_map = xa_air_reg_lifted_lams_loop(hfuncs, fn_lbl_map0, int64_t{0});
   const auto cmod0b = xa_air_emit_lam_clos(hfuncs, fn_lbl_map, top_fn, cmod0);
   const auto data_map = xa_air_build_data_map_loop(mod_data, AlMap{});
-  const auto wcr = xa_air_wproof_certify_fns(hfuncs, xa_air_h2l_build_data_kinds(mod_data, AlMap{}));
+  const auto wcr = xa_air_wproof_certify_fns_opt(hfuncs, xa_air_h2l_build_data_kinds(mod_data, AlMap{}));
   const auto data_kinds = al_tail(wcr);
   const auto cmodp = xa_air_preintern_data_loop(mod_data, cmod0b);
   const auto f_sp = xa_air_split_top_fn(al_head(wcr), top_fn, xa_cmod_xcmfuns(cmodp), nullptr, nullptr);
@@ -4870,7 +4901,8 @@ inline std::vector<AlVal> al_pmap(const AlVal&, const AlVal&) { return {}; }
   const auto id0 = xa_cmod_xcmid(cmodp);
   const auto n_u = xa_list_len(u_hfns);
   const auto nchunks = xa_air_choose_nchunks(n_u, pre_jit_p);
-  const auto u_chunks = xa_air_lpt_partition(xa_air_weight_hfns_loop(u_hfns, nullptr), nchunks);
+  const auto u_weighted = al_if(al_truthy(xa_sb_has_p(xa_air_wproof_tbl_key(), data_kinds)), [&]() { return xa_air_weight_hfns_loop(u_hfns, nullptr); }, [&]() { return xa_air_weight_hfns_orig_loop(u_hfns, xa_air_hfn_weight_map(hfuncs, {}), nullptr); });
+  const auto u_chunks = xa_air_lpt_partition(u_weighted, nchunks);
   const auto k_user = xa_list_len(u_chunks);
   const auto wopts = al_list(pre_jit_p, prof);
   if (al_truthy(pre_jit_p)) {

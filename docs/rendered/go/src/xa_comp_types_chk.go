@@ -1730,23 +1730,28 @@ func xaGtypInferOne(fn any, params any, body any, ptypes any, sktmap any, funs a
 	return alCons(inf, w1)
 }
 
-// Builds a symbol-keyed copy of `nset` mapping exact and lowercased symbols to canonical function names for fast lookup.
-func xaGtypNameSymSet(names any, nset any, acc any) any {
+// Builds a symbol-keyed copy of `nset` mapping exact and lowercased symbols to canonical function names via `!map`.
+// !unique: acc: !map, -> !map
+func xaGtypNameSymSet(names any, nset any, acc map[any]any) map[any]any {
 	if (names == nil) {
 		return acc
 	} else {
 		fn := alHead(names)
 		low := stringDowncase(alStr(fn))
 		canon := alGet(nset, low)
-		a1 := alPut(acc, alSym(fn), canon)
-		a2 := func() any { if alEqual(low, fn) { return a1 }; return alPut(a1, alSym(low), canon) }()
-		return xaGtypNameSymSet(alTail(names), nset, a2)
+		var a1 map[any]any = alPut(acc, alSym(fn), canon) // !unique
+		return xaGtypNameSymSet(
+			alTail(names),
+			nset,
+			func() any { if alEqual(low, fn) { return a1 }; return alPut(a1, alSym(low), canon) }(),
+		)
 	}
 }
 
 // Caches non-self edges and case-insensitive self mentions in the original leaf order, using symbol-keyed O(1) lookup
-// to skip `string-downcase` on lowercase symbols.
-func xaGtypBodyCallees(x any, stk any, nset any, nsym any, self any, selfS any, selfLs any, seen any, acc any, selfr any) any {
+// to skip `string-downcase` on lowercase symbols and in-place `!map` `seen`.
+// !unique: seen: !map
+func xaGtypBodyCallees(x any, stk any, nset any, nsym any, self any, selfS any, selfLs any, seen map[any]any, acc any, selfr any) any {
 	hasTail := pairp(x)
 	hd := func() any { if alTruthy(hasTail) { return alHead(x) }; return x }()
 	tl := func() any { if alTruthy(hasTail) { return alTail(x) }; return nil }()
@@ -1775,15 +1780,36 @@ func xaGtypBodyCallees(x any, stk any, nset any, nsym any, self any, selfS any, 
 		} else {
 			r0 := alGet(nsym, hd)
 			if (!(r0 == nil)) {
-				add := (!(alTruthy(xaSbHasP(r0, seen))))
+				add := (!(alHas(seen, r0)))
 				a1 := func() any { if alTruthy(add) { return alCons(r0, acc) }; return acc }()
-				sn1 := func() any { if alTruthy(add) { return xaSbPut(r0, true, seen) }; return seen }()
 				if alTruthy(tl) {
-					return xaGtypBodyCallees(tl, stk, nset, nsym, self, selfS, selfLs, sn1, a1, selfr)
+					return xaGtypBodyCallees(
+						tl,
+						stk,
+						nset,
+						nsym,
+						self,
+						selfS,
+						selfLs,
+						func() any { if alTruthy(add) { return alPut(seen, r0, true) }; return seen }(),
+						a1,
+						selfr,
+					)
 				} else if (stk == nil) {
 					return alCons(selfr, a1)
 				} else {
-					return xaGtypBodyCallees(alHead(stk), alTail(stk), nset, nsym, self, selfS, selfLs, sn1, a1, selfr)
+					return xaGtypBodyCallees(
+						alHead(stk),
+						alTail(stk),
+						nset,
+						nsym,
+						self,
+						selfS,
+						selfLs,
+						func() any { if alTruthy(add) { return alPut(seen, r0, true) }; return seen }(),
+						a1,
+						selfr,
+					)
 				}
 			} else {
 				s := alStr(hd)
@@ -1792,16 +1818,37 @@ func xaGtypBodyCallees(x any, stk any, nset any, nsym any, self any, selfS any, 
 					k := stringDowncase(s)
 					isSelf := alEqual(k, self)
 					r := alAnd((!alTruthy(isSelf)), func() any { return alGet(nset, k) })
-					add := alAnd(r, func() any { return (!(alTruthy(xaSbHasP(r, seen)))) })
+					add := alAnd(r, func() any { return (!(alHas(seen, r))) })
 					a1 := func() any { if alTruthy(add) { return alCons(r, acc) }; return acc }()
-					sn1 := func() any { if alTruthy(add) { return xaSbPut(r, true, seen) }; return seen }()
 					s1 := alOr(selfr, func() any { return isSelf })
 					if alTruthy(tl) {
-						return xaGtypBodyCallees(tl, stk, nset, nsym, self, selfS, selfLs, sn1, a1, s1)
+						return xaGtypBodyCallees(
+							tl,
+							stk,
+							nset,
+							nsym,
+							self,
+							selfS,
+							selfLs,
+							func() any { if alTruthy(add) { return alPut(seen, r, true) }; return seen }(),
+							a1,
+							s1,
+						)
 					} else if (stk == nil) {
 						return alCons(s1, a1)
 					} else {
-						return xaGtypBodyCallees(alHead(stk), alTail(stk), nset, nsym, self, selfS, selfLs, sn1, a1, s1)
+						return xaGtypBodyCallees(
+							alHead(stk),
+							alTail(stk),
+							nset,
+							nsym,
+							self,
+							selfS,
+							selfLs,
+							func() any { if alTruthy(add) { return alPut(seen, r, true) }; return seen }(),
+							a1,
+							s1,
+						)
 					}
 				} else if alTruthy(tl) {
 					return xaGtypBodyCallees(tl, stk, nset, nsym, self, selfS, selfLs, seen, acc, selfr)
@@ -1822,7 +1869,8 @@ func xaGtypBodyCallees(x any, stk any, nset any, nsym any, self any, selfS any, 
 }
 
 // Keeps the original case-insensitive vertex mapping, including collisions with declared functions.
-func xaGtypNameSet(names any, acc any) any {
+// !unique: acc: !map, -> !map
+func xaGtypNameSet(names any, acc map[any]any) map[any]any {
 	if (names == nil) {
 		return acc
 	} else {
@@ -1860,14 +1908,15 @@ func xaGtypInferNamesIdx(names any, funs any, gidx any, acc any) any {
 // Builds the forward dependency map and the self-mention set, retaining all vertices that can affect the old postorder.
 // A dependency on a declared function can still order inferred functions through its body; the reverse map is
 // rebuilt from `deps` by `xa-gtyp-rdeps-loop` only when a non-converged fixpoint needs it.
-func xaGtypCallGraph(ns any, nset any, nsym any, funs any, deps any, selfs any) any {
+// !unique: deps: !map, selfs: !map
+func xaGtypCallGraph(ns any, nset any, nsym any, funs any, deps map[any]any, selfs map[any]any) any {
 	if (ns == nil) {
 		return alCons(deps, selfs)
 	} else {
 		fn := alHead(ns)
 		body := nth(3, alGet(funs, fn))
 		low := stringDowncase(fn)
-		rel := func() any { if alTruthy(body) { return xaGtypBodyCallees(body, nil, nset, nsym, low, alSym(fn), alSym(low), nil, nil, nil) }; return nil }()
+		rel := func() any { if alTruthy(body) { return xaGtypBodyCallees(body, nil, nset, nsym, low, alSym(fn), alSym(low), map[any]any{}, nil, nil) }; return nil }()
 		cs := func() any { if (rel == nil) { return nil }; return alTail(rel) }()
 		return xaGtypCallGraph(
 			alTail(ns),
@@ -1875,27 +1924,25 @@ func xaGtypCallGraph(ns any, nset any, nsym any, funs any, deps any, selfs any) 
 			nsym,
 			funs,
 			func() any { if alTruthy(cs) { return alPut(deps, fn, cs) }; return deps }(),
-			func() any { if (alTruthy(rel) && alTruthy(alHead(rel))) { return xaSbPut(fn, true, selfs) }; return selfs }(),
+			func() any { if (alTruthy(rel) && alTruthy(alHead(rel))) { return alPut(selfs, fn, true) }; return selfs }(),
 		)
 	}
 }
 
 // Records `fn` as a caller of every callee in `cs` in the reverse call map.
-func xaGtypAddCallers(cs any, fn any, rdeps any) any {
+// !unique: rdeps: !map, -> !map
+func xaGtypAddCallers(cs any, fn any, rdeps map[any]any) map[any]any {
 	if (cs == nil) {
 		return rdeps
 	} else {
-		return xaGtypAddCallers(
-			alTail(cs),
-			fn,
-			xaSbPut(alHead(cs), alCons(fn, xaSbGetVal(alHead(cs), rdeps)), rdeps),
-		)
+		return xaGtypAddCallers(alTail(cs), fn, alPut(rdeps, alHead(cs), alCons(fn, alGet(rdeps, alHead(cs)))))
 	}
 }
 
 // Rebuilds the reverse call map from the forward `deps` of `xa-gtyp-call-graph`, visiting vertices `ns` in the same
 // order so every callee's caller list matches an eager build.
-func xaGtypRdepsLoop(ns any, deps any, rdeps any) any {
+// !unique: rdeps: !map, -> !map
+func xaGtypRdepsLoop(ns any, deps any, rdeps map[any]any) map[any]any {
 	if (ns == nil) {
 		return rdeps
 	} else {
@@ -1904,7 +1951,8 @@ func xaGtypRdepsLoop(ns any, deps any, rdeps any) any {
 }
 
 // Marks the exact names to retain after touring the full dependency graph.
-func xaGtypNameSetExact(names any, acc any) any {
+// !unique: acc: !map, -> !map
+func xaGtypNameSetExact(names any, acc map[any]any) map[any]any {
 	if (names == nil) {
 		return acc
 	} else {
@@ -1913,7 +1961,8 @@ func xaGtypNameSetExact(names any, acc any) any {
 }
 
 // Explicit-stack DFS in the original edge order, yielding only vertices with an inference step.
-func xaGtypTopoLoop(todo any, stk any, deps any, seen any, active any, acc any) any {
+// !unique: seen: !map
+func xaGtypTopoLoop(todo any, stk any, deps any, seen map[any]any, active any, acc any) any {
 	if pairp(stk) {
 		fr := alHead(stk)
 		fn := alHead(fr)
@@ -1982,7 +2031,7 @@ func xaGtypWidenDeps(work any, rdeps any, grtbl any, seen any) any {
 // Rounds re-infer only stale functions unless `full`. Returns `(grtbl . w)`.
 func xaGtypInferFix(names any, funs any, ft2 any, st0 any, hasGen any, msets any, selfs any, grtbl any, wlim any, w any, left any, cgnames any, deps any, chg any, full any, clk any, itm any, ctm any) any {
 	if (left <= 0) {
-		return alCons(xaGtypWidenDeps(chg, xaGtypRdepsLoop(cgnames, deps, nil), grtbl, nil), w)
+		return alCons(xaGtypWidenDeps(chg, xaGtypRdepsLoop(cgnames, deps, map[any]any{}), grtbl, nil), w)
 	} else {
 		r := xaGtypInferRound(
 			names,
@@ -2387,7 +2436,7 @@ func xaGtypInferMod(names any, eligible any, funs any, ft2 any, st0 any, hasGen 
 	nset := xaGtypNameSet(names, map[any]any{})
 	nsym := xaGtypNameSymSet(names, nset, map[any]any{})
 	nn := alLen(names)
-	cg := xaGtypCallGraph(names, nset, nsym, funs, map[any]any{}, nil)
+	cg := xaGtypCallGraph(names, nset, nsym, funs, map[any]any{}, map[any]any{})
 	deps := alHead(cg)
 	selfs := alTail(cg)
 	full := ((!(wlim == nil)) || (!(alLen(nset) == nn)))

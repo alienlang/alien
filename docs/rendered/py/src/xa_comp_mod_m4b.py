@@ -1,4 +1,5 @@
-# [Alien pure view (python) | 201 fns, 0 structs | 21 effectful]
+# [Alien pure view (python) | 203 fns, 0 structs | 21 effectful]
+from __future__ import annotations
 # Alien semantics helpers used below
 class _AlSym:  # an Alien symbol: interned by name, so == / is / case compare symbols by name (never equal to a string)
     __slots__ = ("name",)
@@ -1801,6 +1802,26 @@ def xa_air_weight_hfns_loop(hfns, acc):
         f = head(hfns)
         return xa_air_weight_hfns_loop(tail(hfns), cons(cons(xa_air_hfn_weight(f), f), acc))
 
+# Maps each pre-certification function name to its original weight so LPT chunking preserves exact baseline layout.
+# local
+# !unique: acc: !map, -> !map
+def xa_air_hfn_weight_map(hfns, acc: dict[Any, Any]) -> dict[Any, Any]:
+    if (hfns is None):
+        return acc
+    else:
+        f = head(hfns)
+        return xa_air_hfn_weight_map(tail(hfns), map_put(acc, xa_air_fn_name(f), xa_air_hfn_weight(f)))
+
+# Pairs each function in `hfns` with its pre-certification weight from `wmap` (falling back to current weight).
+# local
+def xa_air_weight_hfns_orig_loop(hfns, wmap, acc):
+    if (hfns is None):
+        return reverse(acc)
+    else:
+        f = head(hfns)
+        w0 = wmap.get(xa_air_fn_name(f))
+        return xa_air_weight_hfns_orig_loop(tail(hfns), wmap, cons(cons((xa_air_hfn_weight(f) if (w0 is None) else w0), f), acc))
+
 # Find the bucket index in `[0, k)` with minimum current load (breaking ties by smallest index).
 def xa_air_lpt_min_idx(loads, i, k, best_i, best_v):
     if (i >= k):
@@ -3269,7 +3290,7 @@ def xa_air_m4b_finish_hmod_par(cmod0, top_fn, prof, hfuncs, mod_data, chk):
     fn_lbl_map = xa_air_reg_lifted_lams_loop(hfuncs, fn_lbl_map0, 0)
     cmod0b = xa_air_emit_lam_clos(hfuncs, fn_lbl_map, top_fn, cmod0)
     data_map = xa_air_build_data_map_loop(mod_data, {})
-    wcr = xa_air_wproof_certify_fns(hfuncs, xa_air_h2l_build_data_kinds(mod_data, {}))
+    wcr = xa_air_wproof_certify_fns_opt(hfuncs, xa_air_h2l_build_data_kinds(mod_data, {}))
     data_kinds = tail(wcr)
     cmodp = xa_air_preintern_data_loop(mod_data, cmod0b)
     f_sp = xa_air_split_top_fn(head(wcr), top_fn, xa_cmod_xcmfuns(cmodp), None, None)
@@ -3282,7 +3303,12 @@ def xa_air_m4b_finish_hmod_par(cmod0, top_fn, prof, hfuncs, mod_data, chk):
     id0 = xa_cmod_xcmid(cmodp)
     n_u = xa_list_len(u_hfns)
     nchunks = xa_air_choose_nchunks(n_u, pre_jit_p)
-    u_chunks = xa_air_lpt_partition(xa_air_weight_hfns_loop(u_hfns, None), nchunks)
+    u_weighted = (
+        xa_air_weight_hfns_loop(u_hfns, None)
+        if al_truthy(xa_sb_has_p(xa_air_wproof_tbl_key(), data_kinds))
+        else xa_air_weight_hfns_orig_loop(u_hfns, xa_air_hfn_weight_map(hfuncs, {}), None)
+    )
+    u_chunks = xa_air_lpt_partition(u_weighted, nchunks)
     k_user = xa_list_len(u_chunks)
     wopts = [pre_jit_p, prof]
     if al_truthy(pre_jit_p):

@@ -1861,26 +1861,44 @@
     ((fx>= (get cnt-m (car ks)) 2) t)
     (t (xa-air-opt-ci64-rep-p (cdr ks) cnt-m))))
 
+;; Zero-alloc pre-check: true when `insts` contains at least 2 non-imm32 `imm-i` operands (needed for intra-block CSE).
+(def- xa-air-opt-ci64-has2-p ((insts vec) (i i64) (n i64) (seen i64)) -> bool
+  (cond
+    ((fx>= seen 2) t)
+    ((fx>= i n) nil)
+    (t
+     (let* ((args (xa-air-inst-args (vec-ref insts i)))
+            (s1 (if (and (pairp args) (pairp (cdr args)) (null (cddr args)))
+                  (fx+ seen (fx+ (if (xa-air-opt-ci64-big-imm-p (car args)) 1 0)
+                                 (if (xa-air-opt-ci64-big-imm-p (car (cdr args))) 1 0)))
+                  seen)))
+       (xa-air-opt-ci64-has2-p insts (fx+ i 1) n s1)))))
+
+;; Copies unchanged blocks `0..end-1` in reverse onto `acc` on the first edited block in `xa-air-opt-ci64-blks`.
+(def- xa-air-opt-ci64-blk-pfx ((blocks vec) (i i64) (end i64) acc)
+  (if (fx>= i end) acc (xa-air-opt-ci64-blk-pfx blocks (fx+ i 1) end (cons (vec-ref blocks i) acc))))
+
 ;; Walks blocks `b..nb-1` materializing the non-imm32 `imm-i` constants repeated within one barrier-free run of a
-;; block (xa-air-opt-ci64-runs), after a whole-block count rules out the blocks without a repeated constant.
+;; block (xa-air-opt-ci64-runs), skipping map/list allocations on blocks without at least two big immediates.
 (def- xa-air-opt-ci64-blks ((blocks vec) (b i64) (nb i64) valtbl id acc chg)
   (if (fx>= b nb)
     (cons (if chg (xa-air-list-to-vec (reverse acc)) blocks) chg)
     (let* ((blk (vec-ref blocks b))
            (insts (xa-air-blk-insts blk))
            (ni (vec-len insts))
-           (r (if (fx< ni 2)
+           (r (if (or (fx< ni 2) (not (xa-air-opt-ci64-has2-p insts 0 ni 0)))
                 nil
                 (let ((cr (xa-air-opt-ci64-count insts 0 ni valtbl (map) nil)))
                   (if (xa-air-opt-ci64-rep-p (cdr cr) (car cr))
                     (xa-air-opt-ci64-runs insts 0 ni valtbl id nil nil)
                     nil)))))
       (if (or (null r) (not (nth 2 r)))
-        (xa-air-opt-ci64-blks blocks (fx+ b 1) nb valtbl (if (null r) id (nth 1 r)) (cons blk acc) chg)
-        (xa-air-opt-ci64-blks blocks (fx+ b 1) nb valtbl (nth 1 r)
-          (cons (xa-air-mk-blk b (xa-air-blk-name blk) (xa-air-blk-params blk) (xa-air-list-to-vec (reverse (nth 0 r)))
-                  (xa-air-blk-term blk) (xa-air-blk-attrs blk)) acc)
-          t)))))
+        (xa-air-opt-ci64-blks blocks (fx+ b 1) nb valtbl (if (null r) id (nth 1 r)) (if chg (cons blk acc) acc) chg)
+        (let ((pfx (if chg acc (xa-air-opt-ci64-blk-pfx blocks 0 b nil))))
+          (xa-air-opt-ci64-blks blocks (fx+ b 1) nb valtbl (nth 1 r)
+            (cons (xa-air-mk-blk b (xa-air-blk-name blk) (xa-air-blk-params blk) (xa-air-list-to-vec (reverse (nth 0 r)))
+                    (xa-air-blk-term blk) (xa-air-blk-attrs blk)) pfx)
+            t))))))
 
 ;; Intra-block CSE for non-imm32 64-bit `imm-i` constants repeated between two calls or safepoints (max 2 per run,
 ;; xa-air-opt-ci64-barrier-p), avoiding repeated `movabs` without keeping a constant live across a call.
@@ -2742,7 +2760,7 @@
 ;; Successor names of a finished block `(name params insts term attrs)`: its terminator's and instructions' block refs.
 (def xa-air-opt-kb-sp-succs (fblk)
   (let ((term (nth 3 fblk)))
-    (xa-air-opt-kb-sp-inst-refs (nth 2 fblk) (if (pairp term) (xa-air-opt-kb-sp-refs (xa-air-term-args term) nil) nil))))
+    (xa-air-opt-kb-sp-inst-refs (nth 2 fblk) (if (not (null term)) (xa-air-opt-kb-sp-refs (xa-air-term-args term) nil) nil))))
 
 ;; Block refs of every instruction operand list in `insts`, prepended to `acc`.
 (def xa-air-opt-kb-sp-inst-refs (insts acc)

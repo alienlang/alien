@@ -523,10 +523,12 @@ pub fn xa_dws_l_restore(st: Val, src: Val) -> Val {
 
 /// Instruction `ins` stamped with the current position of debug slot `d` when it has no `src` yet.
 pub fn xa_dws_l_stamp(ins: Val, d: Val) -> Val {
-    if ((!pairp(ins)) ||
-        (!(al_eq(head(ins), sym("air-inst")))) ||
-        (al_at(d, 0)).is_none() ||
-        (!xa_air_inst_src(ins).is_none())) {
+    let is_inst = if vecp(ins) {
+        al_eq(ins[0], sym("air-inst"))
+    } else {
+        (pairp(ins) && al_eq(head(ins), sym("air-inst")))
+    };
+    if ((!al_truthy(&(is_inst))) || (al_at(d, 0)).is_none() || (!xa_air_inst_src(ins).is_none())) {
         ins
     } else {
         xa_air_mk_inst(
@@ -542,10 +544,12 @@ pub fn xa_dws_l_stamp(ins: Val, d: Val) -> Val {
 
 /// Terminator `term` stamped with the current position of debug slot `d` when it has no `src` yet.
 pub fn xa_dws_l_stamp_term(term: Val, d: Val) -> Val {
-    if ((!pairp(term)) ||
-        (!(al_eq(head(term), sym("air-term")))) ||
-        (al_at(d, 0)).is_none() ||
-        (!xa_air_term_src(term).is_none())) {
+    let is_term = if vecp(term) {
+        al_eq(term[0], sym("air-term"))
+    } else {
+        (pairp(term) && al_eq(head(term), sym("air-term")))
+    };
+    if ((!al_truthy(&(is_term))) || (al_at(d, 0)).is_none() || (!xa_air_term_src(term).is_none())) {
         term
     } else {
         xa_air_mk_term(xa_air_term_op(term), xa_air_term_args(term), al_at(d, 0), xa_air_term_attrs(term))

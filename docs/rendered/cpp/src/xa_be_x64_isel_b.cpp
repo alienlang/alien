@@ -3917,7 +3917,7 @@ inline std::string al_string_downcase(std::string s) {
     const auto insts = xa_air_blk_insts(blk);
     const auto hit = xa_be_x64_wide_abi_insts(insts, int64_t{0}, xa_air_v_ninsts(insts), valtbl);
     const auto tm = xa_air_blk_term(blk);
-    const auto top = al_if(al_is_pair(tm), [&]() { return al_str(xa_air_term_op(tm)); }, [&]() { return ""; });
+    const auto top = al_if((!al_is_null(tm)), [&]() { return al_str(xa_air_term_op(tm)); }, [&]() { return ""; });
     if (!al_is_null(hit)) {
       return hit;
     } else if ((al_equal(top, "ret") || al_truthy(xa_air_v_tailcall_op_p(top))) &&

@@ -1,4 +1,4 @@
-% [Alien pure view (erlang) | 201 fns, 0 structs | 21 effectful]
+% [Alien pure view (erlang) | 203 fns, 0 structs | 21 effectful]
 -module(alien_mod).
 -export([xa_qs_min_cells/0, xa_qs_prefault_p/2, xa_qs_marker_p/1, xa_qs_cells_loop/2, xa_qs_static_p/1, xa_qs_new_lbls/4, xa_qs_lbl_desc/2, xa_qs_ins_desc/2, xa_qs_rewrite_ir/3, xa_qs_src_word/5, xa_qs_enc/4, xa_qs_word_bytes/1, xa_qs_img_loop/5, xa_qs_images_loop/3, xa_qs_static_quos/2, xa_qs_qid_in_p/2, xa_qs_eager_quos/3, xa_qs_img_items/3, xa_qs_desc_items/3, xa_qs_src_items/2, xa_qs_data/3, xa_qs_fix_field_ir/3, xa_qs_routines_ir/0, xa_qs_prefault_ir/0, xa_air_m4b_compile_init_program_qs/3, xa_air_m4b_user_data_qs/2, xa_air_m4b_compile_init_program/3, xa_air_m4b_init_program_core/5, xa_air_m4b_bclo_target_fns/3, xa_air_m4b_merge_bclos_loop/3, xa_air_m4b_merge_bclos/2, xa_air_m4b_static_rt_roots/0, xa_air_m4b_generic_cli_roots/0, xa_air_m4b_export_p/2, xa_air_m4b_main_export_p/1, xa_air_m4b_daemon_export_p/1, xa_air_m4b_extra_roots_opts/4, xa_air_m4b_nonjit_stubs_ir/1, xa_air_m4b_jit_err_i64_stubs/2, xa_air_m4b_jit_compat_ir/0, xa_air_m4b_dedup_refs_loop/3, xa_air_m4b_par_fused_chunk_loop/15, xa_air_m4b_no_inline_p/2, xa_air_m4b_inline_candidates/5, xa_air_m4b_inline_plan/1, xa_air_m4b_inline_private/4, xa_air_m4b_inline_safe_insts/5, xa_air_m4b_inline_returning_block/6, xa_air_m4b_inline_results/4, xa_air_m4b_inline_result_ops/2, xa_air_m4b_inline_callee_blocks/10, xa_air_m4b_inline_air_candidates/6, xa_air_m4b_inline_call_candidate/3, xa_air_m4b_inline_block/11, xa_air_m4b_inline_clones/4, xa_air_m4b_inline_post_params/3, xa_air_m4b_inline_blocks/6, xa_air_m4b_inline_air_fns/4, xa_air_expr_weight_loop/3, xa_air_def_weight/1, xa_air_hfn_blks_weight/4, xa_air_hfn_weight/1, xa_air_m4b_count_fns_insts/2, xa_air_wmerge_desc/3, xa_air_wmerge_pass_desc/2, xa_air_wruns_desc/3, xa_air_wmsort_runs_desc/1, xa_air_wsort_desc/1, xa_air_weight_defs_loop/2, xa_air_weight_hfns_loop/2, xa_air_lpt_min_idx/5, xa_air_lpt_assign/4, xa_air_lpt_collect/5, xa_air_lpt_strip_loads/2, xa_air_lpt_partition/2, xa_air_choose_nchunks/2, xa_air_m4b_lower_defs_par/4, xa_air_mk_lower_tasks/6, xa_air_m4b_inline_live_name/4, xa_air_m4b_inline_live_insts/5, xa_air_m4b_inline_live_blocks/5, xa_air_m4b_inline_live_fns/3, xa_air_m4b_inline_shake_fns/5, xa_air_m4b_inline_keep_ord/3, xa_air_m4b_worker_cmod/2, xa_air_m4b_par_fused_chunk/1, xa_air_m4b_unpack_fused_loop/10, xa_air_m4b_select_rt_raw/6, xa_air_m4b_select_rt_raw_indexed/7, xa_air_m4b_select_rt_raw_prep/9, xa_air_m4b_select_rt_tmpl/6, xa_air_m4b_stage2_rt_from_refs/7, xa_air_m4b_stage2_rt_prep/8, xa_air_m4b_par_vhl_chunk/1, xa_air_m4b_stage1_user/5, xa_air_m4b_stage1_user_mt/6, xa_air_m4b_stage1_user_mt_opts/7, xa_air_m4b_stage1_user_mt_fpc/8, xa_air_m4b_verify_user/1, xa_air_m4b_require_verified/1, xa_air_m4b_stage2_rt_opts/5, xa_air_m4b_jit_note_p/2, xa_air_m4b_stage3_compile/6, xa_compile_air_m4b_elf_full_prof/8, xa_air_m4b_elf_from_prep/4, xa_air_m4b_verified_cmod_elf/2, xa_air_m4b_overlap_elf/4, xa_air_m4b_jit_bi_name_p/1, xa_air_m4b_sexp_has_jit_bi_p/1, xa_air_m4b_push_elems/2, xa_air_m4b_scan_let_bnds/2, xa_air_m4b_scan_match_arms/2, xa_air_m4b_push_cond_cls/2, xa_air_m4b_push_case_cls/2, xa_air_m4b_expr_jit_scan/2, xa_air_m4b_defuns_jit_call_p/2, xa_air_m4b_pre_jit_p/1, xa_air_m4b_ops_jit_p/1, xa_air_m4b_insts_jit_p/3, xa_air_m4b_blks_jit_p/3, xa_air_m4b_hfuncs_jit_p/1, xa_air_m4b_par_fused_hfunc_chunk/1, xa_comp_rt_par_full_worker/1, xa_air_m4b_unified_worker/1, xa_air_m4b_mk_def_tasks/10, xa_air_m4b_mk_hfn_tasks/11, xa_air_m4b_chk_wave_worker/1, xa_air_m4b_rt_prep/1, xa_air_m4b_rt_prep_index/2, xa_air_m4b_static_pal_labels/1, xa_air_vec_from_loop/4, xa_air_m4b_pmap_fused/4, xa_air_m4b_tag_tasks_loop/4, xa_air_m4b_finish_unified_jit/7, xa_air_m4b_finish_hmod_par/6, xa_air_m4b_o2_inline_single_pass/3, xa_air_m4b_o2_inline_pick/3, xa_compile_air_m4b_cmod_elf/2, xa_compile_air_m4b_cmod_elf_chk/3, xa_compile_air_m4b_cmod_elf_plan/3, xa_air_m4b_wproof_route/4, xa_air_m4b_finish_hmod/6, xa_air_m4b_finish_hmod_ir/7, xa_compile_air_elf_verified/10, xa_compile_air_m4b_elf_full/5, xa_compile_air_m4b_elf_packed/1, xa_compile_air_m4b_elf_o2/1, xa_compile_air_m4b_elf_contracts/1, xa_compile_air_m4b_elf_contracts_o2/1, xa_compile_air_m4b_elf_eval/1, xa_compile_air_m4b_elf/1, xa_daemon_prefix/0, xa_daemon_compile/2, xa_dump_air_m4b_image_to/4]).
 
@@ -2292,6 +2292,36 @@ xa_air_weight_hfns_loop(Hfns, Acc) ->
             xa_air_weight_hfns_loop(al_cdr(Hfns), al_cons(al_cons(xa_air_hfn_weight(F), F), Acc))
     end.
 
+%% Maps each pre-certification function name to its original weight so LPT chunking preserves exact baseline layout.
+% local
+% !unique: Acc: !map, -> !map
+% -spec xa_air_hfn_weight_map(any(), map()) -> map().
+xa_air_hfn_weight_map(Hfns, Acc) ->
+    case (Hfns =:= nil orelse Hfns =:= []) of
+        true -> Acc;
+        false ->
+            F = al_car(Hfns),
+            xa_air_hfn_weight_map(al_cdr(Hfns), al_put(Acc, xa_air_fn_name(F), xa_air_hfn_weight(F)))
+    end.
+
+%% Pairs each function in `hfns` with its pre-certification weight from `wmap` (falling back to current weight).
+% local
+xa_air_weight_hfns_orig_loop(Hfns, Wmap, Acc) ->
+    case (Hfns =:= nil orelse Hfns =:= []) of
+        true -> lists:reverse(Acc);
+        false ->
+            F = al_car(Hfns),
+            W0 = maps:get(xa_air_fn_name(F), Wmap, nil),
+            xa_air_weight_hfns_orig_loop(
+                al_cdr(Hfns),
+                Wmap,
+                al_cons(al_cons(case (W0 =:= nil orelse W0 =:= []) of
+                    true -> xa_air_hfn_weight(F);
+                    false -> W0
+                end, F), Acc)
+            )
+    end.
+
 %% Find the bucket index in `[0, k)` with minimum current load (breaking ties by smallest index).
 xa_air_lpt_min_idx(Loads, I, K, BestI, BestV) ->
     case (I >= K) of
@@ -4077,7 +4107,7 @@ xa_air_m4b_finish_hmod_par(Cmod0, TopFn, Prof, Hfuncs, ModData, Chk) ->
     FnLblMap = xa_air_reg_lifted_lams_loop(Hfuncs, FnLblMap0, 0),
     Cmod0b = xa_air_emit_lam_clos(Hfuncs, FnLblMap, TopFn, Cmod0),
     DataMap = xa_air_build_data_map_loop(ModData, #{}),
-    Wcr = xa_air_wproof_certify_fns(Hfuncs, xa_air_h2l_build_data_kinds(ModData, #{})),
+    Wcr = xa_air_wproof_certify_fns_opt(Hfuncs, xa_air_h2l_build_data_kinds(ModData, #{})),
     DataKinds = al_cdr(Wcr),
     Cmodp = xa_air_preintern_data_loop(ModData, Cmod0b),
     FSp = xa_air_split_top_fn(al_car(Wcr), TopFn, xa_cmod_xcmfuns(Cmodp), nil, nil),
@@ -4097,7 +4127,11 @@ xa_air_m4b_finish_hmod_par(Cmod0, TopFn, Prof, Hfuncs, ModData, Chk) ->
     Id0 = xa_cmod_xcmid(Cmodp),
     NU = xa_list_len(UHfns),
     Nchunks = xa_air_choose_nchunks(NU, PreJitP),
-    UChunks = xa_air_lpt_partition(xa_air_weight_hfns_loop(UHfns, nil), Nchunks),
+    UWeighted = case al_truthy(xa_sb_has_p(xa_air_wproof_tbl_key(), DataKinds)) of
+        true -> xa_air_weight_hfns_loop(UHfns, nil);
+        false -> xa_air_weight_hfns_orig_loop(UHfns, xa_air_hfn_weight_map(Hfuncs, #{}), nil)
+    end,
+    UChunks = xa_air_lpt_partition(UWeighted, Nchunks),
     KUser = xa_list_len(UChunks),
     Wopts = [PreJitP, Prof],
     case al_truthy(PreJitP) of

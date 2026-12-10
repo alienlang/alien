@@ -1,6 +1,9 @@
-// [Alien pure view (ts) | 214 fns, 0 structs | 0 effectful]
+// [Alien pure view (ts) | 216 fns, 0 structs | 0 effectful]
 // integer model: every Alien integer is a BigInt (123n; exact, arbitrary precision); f64 values are Numbers;
 // mixing the two throws TypeError as in Alien. String(x) prints an integer without the n suffix.
+function mapPut(m: any, k: any, v: any): any { const out = new Map(m); out.set(k, v); return out; }
+function mapDel(m: any, k: any): any { const out = new Map(m); out.delete(k); return out; }
+function cons<A, B>(a: A, b: B): [A, B] { return [a, b]; }
 // Alien semantics helpers used below
 const sym = (s: string): symbol => Symbol.for(s); // an Alien symbol: interned by name, so === / switch compare symbols by name
 const al_str = (x: any): string => (typeof x === "symbol" ? (Symbol.keyFor(x) ?? x.description ?? "") : (x === null ? "nil" : (x === true ? "t" : (x === false ? "nil" : String(x))))); // str: symbols by name, nil/bool as nil/t, integers without n
@@ -1313,7 +1316,8 @@ export function xaAirOptLicmLoops(hdrs: unknown, hm: unknown, predsM: unknown, r
 }
 
 /** Initial block -> instructions map. */
-export function xaAirOptLicmBmInit(blocks: unknown, b: bigint, nb: bigint, bm: unknown): unknown {
+/** @unique bm: !map, -> !map */
+export function xaAirOptLicmBmInit(blocks: unknown, b: bigint, nb: bigint, bm: ReadonlyMap<unknown, unknown>): ReadonlyMap<unknown, unknown> {
   if ((b >= nb)) {
     return bm;
   } else {
@@ -1435,6 +1439,36 @@ export function xaAirOptLicmRun(fn: unknown, blocks: unknown, blkidx: unknown, v
   }
 }
 
+/** Zero-alloc scan for `h.case` in one block's instruction vector. */
+// local
+function xaAirOptLicmInstsHcaseP(insts: readonly unknown[], i: bigint, n: bigint): boolean {
+  if ((i >= n)) {
+    return null;
+  } else {
+    const op = xaAirInstOp(al_vec_ref(insts, i));
+    if ((al_equal(op, "h.case") || al_eq(op, sym("h.case")))) {
+      return true;
+    } else {
+      return xaAirOptLicmInstsHcaseP(insts, al_wrap((i + 1n)), n);
+    }
+  }
+}
+
+/** Zero-alloc scan for `h.case` across blocks `b..nb-1` (avoids allocating `iota` list in `xa-air-opt-licm-fn`). */
+// local
+function xaAirOptLicmBlksHcaseP(blocks: readonly unknown[], b: bigint, nb: bigint): boolean {
+  if ((b >= nb)) {
+    return null;
+  } else if (al_truthy((() => {
+    const is = xaAirBlkInsts(al_vec_ref(blocks, b));
+    return xaAirOptLicmInstsHcaseP(is, 0n, al_len(is));
+  })())) {
+    return true;
+  } else {
+    return xaAirOptLicmBlksHcaseP(blocks, al_wrap((b + 1n)), nb);
+  }
+}
+
 /**
  * Public AIR-L LICM entry point: hoists loop-invariant, speculation-safe instructions into loop preheaders.
  * Returns the input function unchanged when nothing moves; skips handler and `h.case` functions entirely.
@@ -1451,7 +1485,7 @@ export function xaAirOptLicmFn(fn: unknown): unknown {
     return fn;
   } else if (al_truthy(xaAirOptHasHandlerP(blocks, 0n, nb))) {
     return fn;
-  } else if (al_truthy(xaAirOptRpoHasHcaseP(xaAirOptLicmIota(0n, nb, null), blocks))) {
+  } else if (al_truthy(xaAirOptLicmBlksHcaseP(blocks, 0n, nb))) {
     return fn;
   } else {
     return xaAirOptLicmRun(fn, blocks, blkidx, xaAirFnValtbl(fn));

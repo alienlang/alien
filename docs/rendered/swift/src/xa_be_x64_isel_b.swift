@@ -2840,7 +2840,7 @@ func xaBeX64WideAbiBlks(_ blks: Any?, _ b: Any?, _ nb: Any?, _ valtbl: Any?) -> 
         let insts = xaAirBlkInsts(blk)
         let hit = xaBeX64WideAbiInsts(insts, 0, xaAirVNinsts(insts), valtbl)
         let tm = xaAirBlkTerm(blk)
-        let top = (pairp(tm) ? String(xaAirTermOp(tm)) : "")
+        let top = (tm != nil ? String(xaAirTermOp(tm)) : "")
         if hit != nil {
             return hit
         } else if ((top == "ret" || xaAirVTailcallOpP(top) != nil) &&

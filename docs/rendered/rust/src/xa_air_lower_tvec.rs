@@ -1,4 +1,4 @@
-// [Alien pure view (rust) | 265 fns, 0 structs | 0 effectful]
+// [Alien pure view (rust) | 274 fns, 0 structs | 0 effectful]
 fn cons<A, B, A0: Into<A>, B0: Into<B>>(a: A0, b: B0) -> (A, B) { (a.into(), b.into()) }
 fn concat(a: impl AsRef<str>, b: impl AsRef<str>) -> String { format!("{}{}", a.as_ref(), b.as_ref()) }
 // Alien semantics helpers used below
@@ -1226,6 +1226,28 @@ pub fn xa_air_wproof_lenof_insts(insts: Val, i: Val, n: Val, subst: Val, valtbl:
     }
 }
 
+/// `subst` over every block of `blocks` from index `b` (no length-read scan).
+// local
+fn xa_air_wproof_scan_subst_blks(blocks: Val, b: Val, nb: Val, subst: Val) -> Val {
+    if (b >= nb) {
+        subst
+    } else {
+        let insts = xa_air_blk_insts(al_vec_ref(blocks, b));
+        xa_air_wproof_scan_subst_blks(blocks, al_wrap((b + 1)), nb, xa_air_wproof_subst_insts(insts, 0, insts.len(), subst))
+    }
+}
+
+/// `lenof` over every block of `blocks` from index `b` using precomputed substitution `subst`.
+// local
+fn xa_air_wproof_scan_lenof_blks(blocks: Val, b: Val, nb: Val, valtbl: Val, subst: Val, lenof: Val) -> Val {
+    if (b >= nb) {
+        lenof
+    } else {
+        let insts = xa_air_blk_insts(al_vec_ref(blocks, b));
+        xa_air_wproof_scan_lenof_blks(blocks, al_wrap((b + 1)), nb, valtbl, subst, xa_air_wproof_lenof_insts(insts, 0, insts.len(), subst, valtbl, blocks, lenof))
+    }
+}
+
 /// `(subst . lenof)` over every block of `blocks` from index `b`.
 pub fn xa_air_wproof_scan_blks(blocks: Val, b: Val, nb: Val, valtbl: Val, subst: Val, lenof: Val) -> Val {
     if (b >= nb) {
@@ -1237,24 +1259,28 @@ pub fn xa_air_wproof_scan_blks(blocks: Val, b: Val, nb: Val, valtbl: Val, subst:
     }
 }
 
-/// Analysis record `(vec fn blocks valtbl subst lenof preds rpo idom)` of an AIR-H function; the substitution and the
-/// length map are complete before any relation is evaluated.
+/// Analysis record `(vec fn blocks valtbl subst lenof preds rpo idom ctx ws succs)` of an AIR-H function; the
+/// substitution, length map, and dense successor vector are computed once before any relation or path query.
 pub fn xa_air_wproof_h_info(fn_: Val) -> Val {
     let blocks = xa_air_fn_blocks(fn_);
+    let nb = blocks.len();
     let valtbl = xa_air_fn_valtbl(fn_);
-    let sl = xa_air_wproof_scan_blks(blocks, 0, blocks.len(), valtbl, xa_air_wproof_subst_of(fn_), HashMap::new());
+    let subst = xa_air_wproof_subst_of(fn_);
+    let lenof = xa_air_wproof_scan_lenof_blks(blocks, 0, nb, valtbl, subst, HashMap::new());
     let cr = xa_air_opt_blks_pri(blocks, xa_air_fn_blkidx(fn_));
+    let preds = nth(0, cr);
     vec![
         fn_,
         blocks,
         valtbl,
-        head(sl),
-        tail(sl),
-        nth(0, cr),
+        subst,
+        lenof,
+        preds,
         nth(1, cr),
         nth(2, cr),
         -1,
-        HashMap::new()
+        HashMap::new(),
+        xa_air_wproof_succs_v(preds, 0, nb, xa_air_mk_vec_fill(nb, None))
     ]
 }
 
@@ -1544,17 +1570,29 @@ pub fn xa_air_wproof_arg_roots(args: Val, subst: Val, acc: Val) -> Val {
     }
 }
 
-/// W1/W2 facts at the call in block `b` whose instructions before position `i` (all of them for a terminator, `i` =
-/// -1) must be kill-free, with argument operands `args`, given the entry relations `ins` of the walk: the solved
-/// `len-lin` facts and, per argument, the raw `shape` atoms its constructor and dominating guards establish.
-pub fn xa_air_wproof_site_facts(fi: Val, b: Val, i: Val, args: Val, ins: Val, lvl: Val) -> Val {
+/// W1/W2 facts at the call in block `b` before instruction `i` (`-1` for terminator), skipping `shape-raw` when
+/// `need-shape-p` is nil (the callee has no struct shape needs).
+// local
+fn xa_air_wproof_site_facts_opt(fi: Val, b: Val, i: Val, args: Val, ins: Val, lvl: Val, need_shape_p: Val) -> Val {
     let insts = xa_air_blk_insts(al_vec_ref(fi[1], b));
     let upto = (if (i < 0) { insts.len() } else { i });
     let roots = xa_air_wproof_arg_roots(args, fi[3], None);
     let pos = xa_air_wproof_pos_map(roots, 0, HashMap::new());
     let r0 = (if al_truthy(&(xa_air_wproof_safe_insts_p(insts, 0, upto))) { ins.get(b) } else { None });
     let rels = xa_air_wproof_ctor_rels(fi, roots, lvl, b, i, r0);
-    xa_air_wproof_shape_raw(fi, roots, lvl, b, i, 0, xa_air_wproof_solve_rels(rels, roots, pos, None))
+    let base = xa_air_wproof_solve_rels(rels, roots, pos, None);
+    if al_truthy(&(need_shape_p)) {
+        xa_air_wproof_shape_raw(fi, roots, lvl, b, i, 0, base)
+    } else {
+        base
+    }
+}
+
+/// W1/W2 facts at the call in block `b` whose instructions before position `i` (all of them for a terminator, `i` =
+/// -1) must be kill-free, with argument operands `args`, given the entry relations `ins` of the walk: the solved
+/// `len-lin` facts and, per argument, the raw `shape` atoms its constructor and dominating guards establish.
+pub fn xa_air_wproof_site_facts(fi: Val, b: Val, i: Val, args: Val, ins: Val, lvl: Val) -> Val {
+    xa_air_wproof_site_facts_opt(fi, b, i, args, ins, lvl, true)
 }
 
 /// Call sites `(vec b i callee args)` of instructions `i..n-1` of block `b` whose callee is a module function in `names`
@@ -1617,21 +1655,26 @@ pub fn xa_air_wproof_fn_sites(fn_: Val, names: Val, nm: Val) -> Val {
     }
 }
 
-/// Attach the W1/W2 facts of each site of `ss`: the solved `len-lin` facts, the raw `shape` atoms, and every `shape`
-/// fact the callee needs (`nm`) whose atoms one argument's raw atoms contain.
+/// Attach the W1/W2 facts of each site of `ss`: the solved `len-lin` facts, the raw `shape` atoms (only when the callee
+/// declares struct shape needs in `nm`), and every `shape` fact the callee needs whose atoms one argument contains.
 pub fn xa_air_wproof_sites_facts(fi: Val, ss: Val, ins: Val, nm: Val, acc: Val) -> Val {
     if ss.is_none() {
         reverse(acc)
     } else {
         let s = head(ss);
-        let fs = xa_air_wproof_site_facts(fi, s[0], s[1], s[3], ins, None);
+        let cneeds = nm.get(s[2]);
+        let fs = xa_air_wproof_site_facts_opt(fi, s[0], s[1], s[3], ins, None, true);
         xa_air_wproof_sites_facts(fi, tail(ss), ins, nm, cons(
             vec![
                 s[0],
                 s[1],
                 s[2],
                 s[3],
-                xa_air_wproof_facts_union(fs, xa_air_wproof_shape_up(nm.get(s[2]), fs, None))
+                if cneeds.is_none() {
+                    fs
+                } else {
+                    xa_air_wproof_facts_union(fs, xa_air_wproof_shape_up(cneeds, fs, None))
+                }
             ],
             acc
         ))
@@ -2046,8 +2089,9 @@ pub fn xa_air_wproof_all_sites(sl: Val, fm: Val, tw: Val, acc: Val) -> Val {
 /// (xa-air-wproof-param-alias).
 pub fn xa_air_wproof_subst_of(fn_: Val) -> Val {
     let blocks = xa_air_fn_blocks(fn_);
-    let s0 = head(xa_air_wproof_scan_blks(blocks, 0, blocks.len(), xa_air_fn_valtbl(fn_), HashMap::new(), HashMap::new()));
-    xa_air_wproof_param_alias(blocks, 1, blocks.len(), xa_air_wproof_l_edges(blocks, 0, blocks.len(), HashMap::new()), s0)
+    let nb = blocks.len();
+    let s0 = xa_air_wproof_scan_subst_blks(blocks, 0, nb, HashMap::new());
+    xa_air_wproof_param_alias(blocks, 1, nb, xa_air_wproof_l_edges(blocks, 0, nb, HashMap::new()), s0)
 }
 
 /// `subst` extended, for blocks `b..nb-1` in order, with every parameter that each incoming edge binds to one same
@@ -2438,6 +2482,23 @@ pub fn xa_air_wproof_certify_fns(fns: Val, data_kinds: Val) -> Val {
         let r = xa_air_wproof_analyze(fns1, data_kinds);
         if r.is_none() {
             cons(fns, data_kinds)
+        } else {
+            cons(head(r), xa_sb_put(xa_air_wproof_tbl_key(), tail(r), data_kinds))
+        }
+    }
+}
+
+/// Optimizing-pipeline certifier: identical to xa-air-wproof-certify-fns, except when no twin survives it retains the
+/// already-finalized `h-final` functions so the caller skips re-running `xa-air-opt-h-fn-dk` on every function.
+pub fn xa_air_wproof_certify_fns_opt(fns: Val, data_kinds: Val) -> Val {
+    let names = xa_air_wproof_fn_map(fns, HashMap::new());
+    if (!(al_truthy(&(xa_air_wproof_pre_p(fns, names))))) {
+        cons(fns, data_kinds)
+    } else {
+        let fns1 = xa_air_wproof_final_h(fns, data_kinds);
+        let r = xa_air_wproof_analyze(fns1, data_kinds);
+        if r.is_none() {
+            cons(fns1, data_kinds)
         } else {
             cons(head(r), xa_sb_put(xa_air_wproof_tbl_key(), tail(r), data_kinds))
         }
@@ -3058,6 +3119,7 @@ pub fn xa_air_wproof_l_info(fn_: Val) -> Val {
     let blocks = xa_air_fn_blocks(fn_);
     let nb = blocks.len();
     let cr = xa_air_opt_blks_pri(blocks, xa_air_fn_blkidx(fn_));
+    let preds = nth(0, cr);
     vec![
         fn_,
         blocks,
@@ -3067,22 +3129,47 @@ pub fn xa_air_wproof_l_info(fn_: Val) -> Val {
             xa_air_wproof_l_pdefs(blocks, 0, nb, HashMap::new()),
             xa_air_wproof_l_edges(blocks, 0, nb, HashMap::new())
         ),
-        nth(0, cr),
+        preds,
         nth(1, cr),
         nth(2, cr),
         -1,
-        HashMap::new()
+        HashMap::new(),
+        xa_air_wproof_succs_v(preds, 0, nb, xa_air_mk_vec_fill(nb, None))
     ]
 }
 
 /// Copy of AIR-L analysis record `fi` whose context block (slot 8, where a value word is used) is `b`.
 pub fn xa_air_wproof_fi_at(fi: Val, b: Val) -> Val {
-    vec![fi[0], fi[1], fi[2], fi[3], fi[4], fi[5], fi[6], fi[7], b, fi[9]]
+    vec![
+        fi[0],
+        fi[1],
+        fi[2],
+        fi[3],
+        fi[4],
+        fi[5],
+        fi[6],
+        fi[7],
+        b,
+        fi[9],
+        (if (fi.len() > 10) { fi[10] } else { None })
+    ]
 }
 
 /// Copy of AIR-L analysis record `fi` with the worker set (slot 9) `ws`.
 pub fn xa_air_wproof_fi_ws(fi: Val, ws: Val) -> Val {
-    vec![fi[0], fi[1], fi[2], fi[3], fi[4], fi[5], fi[6], fi[7], fi[8], ws]
+    vec![
+        fi[0],
+        fi[1],
+        fi[2],
+        fi[3],
+        fi[4],
+        fi[5],
+        fi[6],
+        fi[7],
+        fi[8],
+        ws,
+        (if (fi.len() > 10) { fi[10] } else { None })
+    ]
 }
 
 /// True when the value `v` is a fixnum on entry to block `b`: some block on its dominator chain is entered only
@@ -4422,30 +4509,104 @@ pub fn xa_air_wproof_reach(work: Val, nbr: Val, seen: Val) -> Val {
     }
 }
 
+/// Adds block `x` as a successor of each predecessor in `ps` inside dense `!vec` `sm`.
+// local
+// !unique: sm: !vec, -> !vec
+fn xa_air_wproof_succ_add_v(ps: Val, x: i64, sm: Vec<Val>) -> Vec<Val> {
+    if ps.is_none() {
+        sm
+    } else {
+        let p = head(ps);
+        xa_air_wproof_succ_add_v(tail(ps), x, vec_set(sm, p, cons(x, al_vec_ref(sm, p))))
+    }
+}
+
+/// Builds a dense successor vector (length `nb`) once from predecessor map `preds`.
+// local
+// !unique: sm: !vec, -> !vec
+fn xa_air_wproof_succs_v(preds: Val, b: i64, nb: i64, sm: Vec<Val>) -> Vec<Val> {
+    if (b >= nb) {
+        sm
+    } else {
+        xa_air_wproof_succs_v(preds, al_wrap((b + 1)), nb, xa_air_wproof_succ_add_v(preds.get(b), b, sm))
+    }
+}
+
+/// Dense `!i64-vec` forward reachability from `work` through neighbor vector `nbr`; returns `(seen-vec . visited-list)`.
+// local
+// !unique: seen: !i64-vec
+fn xa_air_wproof_reach_v(work: Val, nbr: Vec<Val>, seen: Vec<i64>, acc: Val) -> Val {
+    if work.is_none() {
+        cons(seen, acc)
+    } else if (!(al_vec_ref(seen, head(work)) == 0)) {
+        xa_air_wproof_reach_v(tail(work), nbr, seen, acc)
+    } else {
+        let x = head(work);
+        xa_air_wproof_reach_v(xa_append_fast(al_vec_ref(nbr, x), tail(work)), nbr, i64_vec_set(seen, x, 1), cons(x, acc))
+    }
+}
+
+/// Dense `!i64-vec` backward reachability from `work` through predecessor map `nbr`.
+// local
+// !unique: seen: !i64-vec, -> !i64-vec
+fn xa_air_wproof_reach_m(work: Val, nbr: Val, seen: Vec<i64>) -> Vec<i64> {
+    if work.is_none() {
+        seen
+    } else if (!(al_vec_ref(seen, head(work)) == 0)) {
+        xa_air_wproof_reach_m(tail(work), nbr, seen)
+    } else {
+        let x = head(work);
+        xa_air_wproof_reach_m(xa_append_fast(nbr.get(x), tail(work)), nbr, i64_vec_set(seen, x, 1))
+    }
+}
+
+/// True when every block of `ks` that can also reach the target (dense `bk` vector) is kill-free as a whole.
+// local
+fn xa_air_wproof_mid_kf_v(fi: Val, own: Val, ks: Val, bk: Vec<i64>) -> Val {
+    if ks.is_none() {
+        true
+    } else if ((!(al_vec_ref(bk, head(ks)) == 0)) &&
+        al_truthy(&({
+            let is = xa_air_blk_insts(al_vec_ref(fi[1], head(ks)));
+            (!(al_truthy(&(xa_air_wproof_kf_insts_p(fi, own, is, 0, is.len())))))
+        }))) {
+        None
+    } else {
+        xa_air_wproof_mid_kf_v(fi, own, tail(ks), bk)
+    }
+}
+
 /// True when no instruction that may kill a witness with chain `own` lies on any path from just after instruction `j`
 /// of block `q` (-1: the block start) to just before instruction `upto` of block `p` (-1: its terminator); false when
 /// no such path exists. Blocks on a path through a cycle are checked whole.
 pub fn xa_air_wproof_kf_p(fi: Val, own: Val, q: Val, j: Val, p: Val, upto: Val) -> Val {
     let blocks = fi[1];
+    let nb = blocks.len();
     let qis = xa_air_blk_insts(al_vec_ref(blocks, q));
     let pis = xa_air_blk_insts(al_vec_ref(blocks, p));
     let pn = (if (upto < 0) { pis.len() } else { upto });
-    let sm = xa_air_wproof_succs(fi, 0, blocks.len(), HashMap::new());
-    let fw = xa_air_wproof_reach(sm.get(q), sm, HashMap::new());
     let direct = ((q == p) && (j < pn));
-    let around = fw.contains_key(p);
-    if al_truthy(&((if al_truthy(&(direct)) { direct } else { around }))) {
-        if al_truthy(&(if (!al_truthy(&(direct))) {
-                true
-            } else {
-                xa_air_wproof_kf_insts_p(fi, own, qis, al_wrap((j + 1)), pn)
-            })) {
+    if (al_truthy(&(direct)) &&
+        (!(al_truthy(&(xa_air_wproof_kf_insts_p(fi, own, qis, al_wrap((j + 1)), pn)))))) {
+        None
+    } else {
+        let sm = if ((fi.len() > 10) && vecp(fi[10])) {
+            fi[10]
+        } else {
+            xa_air_wproof_succs_v(fi[5], 0, nb, xa_air_mk_vec_fill(nb, None))
+        };
+        let qsuccs = al_vec_ref(sm, q);
+        if qsuccs.is_none() {
+            direct
+        } else {
+            let fwr = xa_air_wproof_reach_v(qsuccs, sm, vec![0; (nb) as usize], None);
+            let around = (!(al_vec_ref(head(fwr), p) == 0));
             if (!al_truthy(&(around))) {
-                true
+                direct
             } else {
                 if al_truthy(&(xa_air_wproof_kf_insts_p(fi, own, qis, al_wrap((j + 1)), qis.len()))) {
                     if al_truthy(&(xa_air_wproof_kf_insts_p(fi, own, pis, 0, pn))) {
-                        xa_air_wproof_mid_kf_p(fi, own, map_keys(fw), xa_air_wproof_reach(fi[5].get(p), fi[5], HashMap::new()))
+                        xa_air_wproof_mid_kf_v(fi, own, tail(fwr), xa_air_wproof_reach_m(fi[5].get(p), fi[5], vec![0; (nb) as usize]))
                     } else {
                         None
                     }
@@ -4453,11 +4614,7 @@ pub fn xa_air_wproof_kf_p(fi: Val, own: Val, q: Val, j: Val, p: Val, upto: Val) 
                     None
                 }
             }
-        } else {
-            None
         }
-    } else {
-        None
     }
 }
 
@@ -4529,17 +4686,28 @@ pub fn xa_air_wproof_nth_args(eds: Val, j: Val, acc: Val) -> Val {
     }
 }
 
-/// `(b . i)` of the instruction defining root `r`, else nil.
+/// `(b . i)` of the instruction defining root `r`, else nil (O(1) via `valtbl` index with scan fallback).
 pub fn xa_air_wproof_def_pos(fi: Val, r: Val) -> Val {
-    let b = xa_air_wproof_l_def_blk(fi, r);
-    if ((b < 0) || (b >= fi[1].len())) {
+    let ve = xa_air_v_val_entry(r, fi[2]);
+    let blocks = fi[1];
+    let b = (if (pairp(ve) && numberp(nth(3, ve))) { nth(3, ve) } else { -1 });
+    if ((b < 0) || (b >= blocks.len())) {
         None
     } else {
-        let i = xa_air_wproof_dst_idx(xa_air_blk_insts(al_vec_ref(fi[1], b)), 0, r);
-        if (i < 0) {
-            None
+        let insts = xa_air_blk_insts(al_vec_ref(blocks, b));
+        let vi = (if pairp(ve) { nth(3, (if pairp(ve) { tail(ve) } else { None })) } else { None });
+        if (numberp(vi) &&
+            (vi >= 0) &&
+            (vi < insts.len()) &&
+            al_truthy(&(xa_air_wproof_dsts_have_p(xa_air_inst_dsts(al_vec_ref(insts, vi)), r)))) {
+            cons(b, vi)
         } else {
-            cons(b, i)
+            let i = xa_air_wproof_dst_idx(insts, 0, r);
+            if (i < 0) {
+                None
+            } else {
+                cons(b, i)
+            }
         }
     }
 }
