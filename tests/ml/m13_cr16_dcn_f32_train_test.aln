@@ -545,6 +545,7 @@
     (run-case! sess "strict-f32 train M>64 129x1024 w-kn=t" 129 1024 1 t t)
     (run-sampled-infer-case! sess "strict-f32 infer 4096x1024 w-kn=nil" 4096 1024 2 nil srows)
     (run-sampled-infer-case! sess "strict-f32 infer 4096x1024 w-kn=t" 4096 1024 2 t srows)
+    (run-sampled-infer-case! sess "strict-f32 infer fused L=3 1031x136 w-kn=nil" 1031 136 3 nil '(0 1 63 64 127 511 1023 1029 1030))
     (run-case! sess "strict-f32 infer narrow 67x64 w-kn=nil" 67 64 2 nil nil)
     (run-case! sess "strict-f32 train narrow 67x64 w-kn=nil" 67 64 2 t nil)
     (run-case! sess "strict-f32 infer odd cols=131" 37 131 2 nil nil)
