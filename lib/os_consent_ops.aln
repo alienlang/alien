@@ -18,6 +18,7 @@
   (import os_ui_caps :as caps)
   (import os_display :as disp)
   (import os_input :as inp)
+  (import os_ui_proto_sm :as psm)
 
   ;; Kernel atomic ticket-publish compare-and-set (Section 7.1, Opus M2: compares fence_gen!).
   (def os-consent-ticket-publish ((lg st/UiConsentLedger) (ticket-id i64) (child-ref i64)
@@ -223,7 +224,8 @@
                     (lg1 (st/close-active lg0 rec (st/OUTCOME-GRANTED) rid now-ms (st/uiconsentledger-cooldown-base-ms lg) nil)))
                (res/Ok (st/make-uidecideout lg1 rcpt)))))))))
 
-  ;; Kernel receipt-burn transition (Section 7.7, P8): also verifies expected-request-id (Codex #14).
+  ;; Kernel receipt-burn transition (Section 7.7, P8): also verifies expected-request-id (Codex #14)
+  ;; and gates every live burn through the Lean-verified os_ui_proto_sm/os-ui-psm-burn-allowed kernel.
   (def os-consent-receipt-burn ((lg st/UiConsentLedger) (receipt-id i64) (expected-request-id i64)
                                 (consumer-dom i64) (consumer-epoch i64) (expected-action-digest str)
                                 (live-tgt-kind i64) (live-tgt-a i64) (live-tgt-b i64) (live-tgt-c i64)
@@ -234,7 +236,27 @@
          (res/Err "ERR_STATE: receipt-burn blocked by lock, framed_ro or quarantine"))
         ((not (has (st/uiconsentledger-receipts lg) receipt-id)) (res/Err "ERR_PERM: unknown receipt_id"))
         (t
-         (let ((rcpt (get (st/uiconsentledger-receipts lg) receipt-id)))
+         (let* ((rcpt (get (st/uiconsentledger-receipts lg) receipt-id))
+                (unused (if (or (st/uireceipt-burned rcpt) (st/uireceipt-revoked rcpt)) 0 1))
+                (tgt-ok (if (and (fx= (st/uireceipt-boot-id rcpt) (st/uiconsentledger-boot-id lg))
+                                 (fx= (st/uireceipt-request-id rcpt) expected-request-id)
+                                 (fx= (st/uireceipt-consumer-dom rcpt) consumer-dom)
+                                 (equal (st/uireceipt-action-digest rcpt) expected-action-digest)
+                                 (fx= (st/uireceipt-target-kind rcpt) live-tgt-kind)
+                                 (fx= (st/uireceipt-target-a rcpt) live-tgt-a)
+                                 (fx= (st/uireceipt-target-b rcpt) live-tgt-b)
+                                 (fx= (st/uireceipt-target-c rcpt) live-tgt-c)
+                                 (equal (st/uireceipt-target-digest rcpt) live-tgt-digest))
+                          1
+                          0))
+                (lock-ok (if (st/os-consent-locked-p sa) 0 1))
+                (framed-ro (if (st/scanoutauthority-framed-ro sa) 1 0))
+                (seq (st/scanoutauthority-seq sa))
+                (psm-ok (psm/os-ui-psm-burn-allowed
+                          unused tgt-ok (st/uireceipt-consumer-epoch rcpt) consumer-epoch
+                          (st/uireceipt-display-epoch rcpt) (st/uiconsentledger-display-epoch lg)
+                          now-ms (st/uireceipt-expires-ms rcpt) lock-ok framed-ro
+                          (st/scanoutauthority-qstate sa) seq seq)))
            (cond
              ((st/uireceipt-burned rcpt) (res/Err "ERR_ONESHOT: receipt already burned"))
              ((st/uireceipt-revoked rcpt) (res/Err "ERR_REVOKED: receipt revoked"))
@@ -252,6 +274,8 @@
                   (not (fx= (st/uireceipt-target-c rcpt) live-tgt-c))
                   (not (equal (st/uireceipt-target-digest rcpt) live-tgt-digest)))
               (res/Err "ERR_RIGHTS: receipt target or action digest mismatch"))
+             ((not (fx= psm-ok 1))
+              (res/Err "ERR_STATE: receipt-burn rejected by os_ui_proto_sm P8 gate"))
              (t
               (let ((r1 (st/make-uireceipt
                           (st/uireceipt-receipt-id rcpt) (st/uireceipt-boot-id rcpt) (st/uireceipt-consent-id rcpt)
