@@ -462,8 +462,11 @@
       (cond
         ((not (and (pred-ok-p s0) (bpk-aosc-valid-p (with-seqs st3 1 1)))) (invalid))
         ((bpk-steering-equal-p st3 s0) (noop))
-        ((fx>= (bootcontrol-bcb-seq s0) (ba/BA-MAX-ID)) (refused))
-        (t (make-pub (BPK-PUB-WRITE) (with-seqs st3 (fx+ (bootcontrol-bcb-seq s0) 1) (next-boot-seq (bootcontrol-boot-seq s0) first-pub)))))))
+        (t (let ((nxt-seq (sm/sm-ctl-seq-next (bootcontrol-bcb-seq s0) 0)))
+             (if (fx< nxt-seq 0)
+                 (refused)
+               (make-pub (BPK-PUB-WRITE)
+                         (with-seqs st3 nxt-seq (next-boot-seq (bootcontrol-boot-seq s0) first-pub)))))))))
 
   ;; r with slot x (0 A, 1 B) set to state st and tries tr (release, svn and rel_seq kept).
   (def- with-slot-state ((r BootControl) (x i64) (st i64) (tr i64)) -> BootControl
@@ -497,7 +500,9 @@
 
   ;; r with slot x marked BAD when mark (its tries, release, svn and rel_seq kept); root 7 holds only for PENDING slots.
   (def- mark-bad ((r BootControl) (x i64) (mark bool)) -> BootControl
-    (if (and mark (fx= (state-of r x) (BPK-ST-PENDING))) (with-slot-state r x (BPK-ST-BAD) (tries-of r x)) r))
+    (if (and mark (fx= (state-of r x) (BPK-ST-PENDING)))
+        (with-slot-state r x (sm/sm-ctl-trial-next-state (BPK-ST-PENDING) 0 0) (tries-of r x))
+      r))
 
   ;; Stage 1 step 7 over the selected record s0: mark BAD every system slot for which root 7 held (bad-a, bad-b: only
   ;; a PENDING slot; a flag on another slot is invalid input); for a system choice c (0 or 1) set active = c and the
@@ -511,7 +516,10 @@
         ((and (or (fx= c 0) (fx= c 1)) (or (fx< (tries-of m c) 1) (fx= (state-of m c) (BPK-ST-BAD)) (fx= (state-of m c) (BPK-ST-EMPTY))))
          (refused))
         ((or (fx= c 0) (fx= c 1))
-         (publish s0 (with-flags-active (with-slot-state m c (state-of m c) (fx- (tries-of m c) 1)) (bootcontrol-flags m) c) first-pub))
+         (let* ((st-c (state-of m c)) (tr-c (tries-of m c))
+                (nst (if (fx= st-c (BPK-ST-PENDING)) (sm/sm-ctl-trial-next-state st-c tr-c 0) st-c))
+                (ntr (if (fx= st-c (BPK-ST-PENDING)) (sm/sm-ctl-trial-next-tries st-c tr-c 0) (fx- tr-c 1))))
+           (publish s0 (with-flags-active (with-slot-state m c nst ntr) (bootcontrol-flags m) c) first-pub)))
         ((and (fx>= c 2) (fx<= c 4)) (publish s0 m first-pub))
         (t (invalid)))))
 
