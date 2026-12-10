@@ -7,7 +7,7 @@
   </picture>
 </p>
 
-AlienGames is Alien's pure, deterministic, mobile-first 2D/casual game SDK (`lib/game/`), zero-dependency Web host (`ext/game/web/`), and zero-server WebAssembly showcase (`https://alienlang.github.io/alien/games/`). Games compile directly from `.aln` to zero-import WebAssembly (`--target wasm32-web --strict-types --caps none`) with zero external toolchains, affine-unique SoA simulation kernels (`lib/game/soa.aln`), real-time `audio_rt` WebAudio synthesis, Lean 4 formal verification of core simulation and wire-protocol invariants, and sub-frame live mid-gameplay `.aln` code mutation.
+AlienGames is Alien's pure, deterministic, mobile-first 2D and 3D game SDK (`lib/game/`), zero-dependency WebGL2 HDR-bloom Web host (`ext/game/web/`), and zero-server WebAssembly showcase (`https://alienlang.github.io/alien/games/`). Games compile directly from `.aln` to zero-import WebAssembly (`--target wasm32-web --strict-types --caps none`) with zero external toolchains, affine-unique SoA simulation kernels (`lib/game/soa.aln`), pure-Alien 3D projection and lighting (`lib/game/math3d.aln`), formally verified rollback netcode (`lib/game/rollback.aln`), real-time `audio_rt` WebAudio synthesis, 40/40 Lean 4 formal proofs, and sub-frame live mid-gameplay `.aln` code mutation.
 
 ## Architecture Overview
 
@@ -20,16 +20,18 @@ Every game is split into a pure deterministic simulation core and a thin frozen 
   - `AGDL v1` (`lib/game/agdl_frame.aln`, `lib/game/draw.aln`): Flat 4-byte-aligned draw list (`40 B` header with `tick`, `commit_seq`, `alpha_q16`, and `active_mutator_gen`, followed by compact drawing, starfield, glow-ring, text, SFX, and haptic opcodes).
   - `AGST v1` (`lib/game/agst_frame.aln`, `lib/game/schema_hash.aln`): Self-verifying binary snapshot envelope bound by a mechanical SHA-256 schema hash, IEEE CRC-32 trailer, and full game-state domain checks on restore.
 - **Zero-Dependency Web Host (`ext/game/web/`):**
-  - `alien_game_host.mjs` (`~10.3 KiB` gzip-9): Zero-import Wasm verifier, leak-free `SlabRegistry`, Canvas2D renderer, boot tick-0 & 60-tick checkpoints, bounded Fresh-Instance Recovery, 120-tick hot-reload probation with rollback, and opt-in replay ring log.
-  - `game_render_gl.mjs`: WebGL2 instanced `AGDL v1` geometry renderer (`drawArraysInstanced` for quads, rotated beams, circles, and exact inner-radius glow rings), paired with Canvas2D for HUD text.
+  - `alien_game_host.mjs` (`~11.8 KiB` gzip-9): Zero-import Wasm verifier, leak-free `SlabRegistry`, unified `AlienCompositeRenderer` (WebGL2 HDR Bloom + Canvas2D HUD + Ghost overlay), boot tick-0 & 60-tick checkpoints, bounded Fresh-Instance Recovery, 120-tick hot-reload probation with rollback, zero-server `?agmp=` / `?replay=` URL sharing, and opt-in replay ring log.
+  - `game_render_gl.mjs` (`~8.7 KiB` gzip-9): Unified WebGL2 HDR-Bloom + 3D-Triangle + Instanced-SDF `AGDL v1` renderer supporting world-theme aurora backdrops (`op=12`), barycentric-rimmed 3D/2D triangles (`op=5`), additive neon glow (`flags & 1`), separable 2-pass Gaussian HDR bloom, and automatic Canvas2D fallback.
   - `game_audio.mjs` + `adsp_game_sfx.unshared.wasm` (`4.2 KiB` gzip-9, 0 imports): Lazy-loaded 64-voice polyphonic SVF+ADSR synthesizer emitted directly from `lib/audio_rt/kernels_w2.aln` (`audio_rt.emit_wasm` + `audio_rt.wasm_audit`), with `commit_seq`-keyed deduplication and headless fallback.
   - `game_store.mjs`: Lazy `db_mobile`-aligned high-score store probing OPFS + WebLocks + Wasm tail calls, falling back cleanly to `localStorage` and in-memory storage on missing APIs or quota errors.
-  - `game_mutator_worker.mjs` + `alien_games_livec.wasm` (`53.3 KiB` gzip-9, 0 imports): Sandboxed Web Worker that compiles `.aln` mutator expressions (`AGMP v1`) in-browser directly into audited, fuel-metered Wasm 1.0 binaries in under `2 ms`.
+  - `game_mutator_worker.mjs` + `alien_games_livec.wasm` (`44.4 KiB` gzip-9, 0 imports): Sandboxed Web Worker that compiles `.aln` mutator expressions (`AGMP v1`) in-browser directly into audited, fuel-metered Wasm 1.0 binaries in under `2 ms`.
 
 ## Playable Showcase Games
 
-All showcase games share the 6 Alien worlds (Europa, Mars, Kepler, Pandora, Titan, Gliese), touch-first mobile and keyboard/mouse controls, live in-browser `AGMP v1` code mutation, real-time `audio_rt` Wasm synth cues, and persistent best scores:
+All seven showcase games share touch-first mobile and keyboard/mouse controls, unified WebGL2 HDR bloom, live in-browser `AGMP v1` code mutation, real-time `audio_rt` Wasm synth cues, and bit-exact `AGST v1` snapshots:
 
+- **Plasma Rift -- Flagship 2D (`examples/games/plasma_rift/`):** Neon-celestial 2D plasma surfer (`67.9 KiB` gzip-9, 0 imports) with volumetric aurora ribbons, orbital Rift Leviathan boss rings, shattering faceted crystal asteroids, 64 additive sparks, chromatic shockwave rings, WebGL2 HDR bloom, and zero-server `?replay=` Ghost Racing.
+- **Hyperion 3D -- Flagship 3D (`examples/games/hyperion_3d/`):** True 3D perspective starfighter megastructure trench runner (`81.0 KiB` gzip-9, 0 imports) built on `lib/game/math3d.aln`: dynamic roll-banking camera, ringed exoplanet horizon, radial star-warp streaks, perspective floor grid, depth-sorted lit 3D monoliths, spinning octagonal warp gates, twin 3D lasers, live camera/FOV/warp scripting, and 3D Ghost Racing.
 - **Saucer Breaker (`examples/games/saucer_breaker/`):** Pilot Zorp's hovering `(( ))` plasma saucer across all 6 Alien worlds with multiball plasma orbs, alien rune bricks, powerup capsules, and 16 live-tunable parameters.
 - **Nebula Drop (`examples/games/nebula_drop/`):** Suika-style orbital gravity-well merger across 10 expressive Alien tiers (Spore, Jelly, Ice Comet, Mini-Zorp, Blue Ramen, Twin Moon, Ringed Titan, Europa Giant, Alien Core, Cosmic Supernova) powered by deterministic 48-orb 2D circle physics (`lib/game/collide.aln`) and ascending harmonic `audio_rt` chimes.
 - **Swarm of Gliese (`examples/games/swarm_gliese/`):** Pilot Nova's Hover-Pod against waves of Xeno-Drones, Plasma Beetles, and Void Asteroids using auto-aiming Parenthesis Arc Boomerangs, Orbiting Moon Shields, Antenna Tesla Zap, and magnetic Star-Shard XP level-ups.
@@ -37,7 +39,12 @@ All showcase games share the 6 Alien worlds (Europa, Mars, Kepler, Pandora, Tita
 - **Titan Defense (`examples/games/titan_defense/`):** Live-codeable Alien Tower Defense on Titan's methane canyons. Build Plasma Turrets, Cryo Pylons, and chain-lightning Tesla Coils across an A* path-validated `9x13` tactical grid, edit turret scripts mid-wave via `AGMP v1`, and share zero-server `?agmp=` live-mod links.
 
 <p align="center">
-  <img src="assets/alien-games-showcase.gif" alt="AlienGames live 60 Hz Wasm32 arcade showcase: Saucer Breaker, Swarm of Gliese, and Titan Defense" width="640" />
+  <img src="assets/alien-games-showcase.gif" alt="AlienGames live 60 Hz Wasm32 showcase: Plasma Rift (2D) and Hyperion 3D (3D)" width="640" />
+</p>
+
+<p align="center">
+  <img src="assets/alien-games-2d-plasma-rift.gif" alt="Plasma Rift 2D live gameplay" width="300" />
+  <img src="assets/alien-games-3d-hyperion.gif" alt="Hyperion 3D live gameplay" width="300" />
 </p>
 
 <p align="center">
@@ -96,7 +103,7 @@ Run the full AlienGames pure unit test suite, site builder, and headless Wasm32 
 make test-game
 ```
 
-Run the Lean 4 formal verification gate (re-extracts `GameExtracted.lean` from the 5 pure leaf modules in `lib/game/` and verifies all 21 theorems with `-DwarningAsError=true`, zero `sorry`, and standard axioms only):
+Run the Lean 4 formal verification gate (re-extracts `GameExtracted.lean` from the 6 pure leaf modules in `lib/game/` and verifies all 40 theorems with `-DwarningAsError=true`, zero `sorry`, and standard axioms only):
 
 ```bash
 make verify-game
@@ -117,12 +124,13 @@ node bench/games/run_all_benchmarks.mjs
 
 ## Formal Verification (`make verify-game`)
 
-Five pure, float-free, zero-import leaf modules (`lib/game/core_step.aln`, `lib/game/agin_frame.aln`, `lib/game/agdl_frame.aln`, `lib/game/agst_frame.aln`, `lib/game/agmp_guard.aln`) are mechanically extracted into `bench/verify/game/GameExtracted.lean` and proved in Init-only Lean 4 (`bench/verify/game/GameProofs.lean`, checked by `bench/verify/game/check-game-extraction.aln`):
+Six pure, float-free, zero-import leaf modules (`lib/game/core_step.aln`, `lib/game/agin_frame.aln`, `lib/game/agdl_frame.aln`, `lib/game/agst_frame.aln`, `lib/game/agmp_guard.aln`, `lib/game/rollback.aln`) are mechanically extracted into `bench/verify/game/GameExtracted.lean` and proved in Init-only Lean 4 (`bench/verify/game/GameProofs.lean`, checked by `bench/verify/game/check-game-extraction.aln`):
 
 - **Fixed-Timestep Accumulator (`G-P1`):** Proves sub-step clamping (`0 <= steps <= max_sub`), accumulator remainder bounds (`0 <= next_accum < fixed_dt`), `alpha_q16` bounds (`[0, 65535]`), and zero 61-bit fixnum overflow.
 - **Wire-Protocol Frame Safety (`G-P2`):** Proves `AGIN v1`, `AGDL v1`, and `AGST v1` header/alignment/record-length bounds and padding invariants.
 - **Live Mutator Fuel & Parameter Bounds (`G-P3`):** Proves weighted fuel metering terminates cleanly at `AG_ERR_FUEL` (`-10`) without signed `i32` wraparound and enforces closed canonical parameter ranges.
 - **Snapshot Commit Gating (`G-P4`):** Proves `agst-commit-allowed?` authorizes state commits if and only if both envelope validation and game-body validation return `0`.
+- **Deterministic Rollback & Ghost Replay Safety (`G-P5`):** Proves the 16-tick ring-buffer window is bijective with zero slot collisions, rollback targets never rewind past `confirmed_tick` or exceed 16 ticks, `confirmed_tick` advances monotonically, zero-misprediction incurs zero resimulation ticks, and `?replay=` ghost cursors stay strictly bounded.
 
 ## Writing a New Game
 

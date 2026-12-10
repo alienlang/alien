@@ -1105,8 +1105,6 @@ func xaBeA64TrampStartIrP3Opts(cliMainP any, ddP any) any {
 			[]any{alSym("bl"), "rt_intern_buf"},
 			[]any{alSym("adr-lbl"), 16, "rt_val_t"},
 			[]any{alSym("str-x"), 0, 16, 0},
-			[]any{alSym("bl"), "xa_init_program"},
-			[]any{alSym("bl"), "rt_freeze_const_globals"},
 		},
 		xaAppendFast(
 			func() any {
@@ -1153,6 +1151,8 @@ func xaBeA64TrampStartIrP3Opts(cliMainP any, ddP any) any {
 				}
 			}(),
 			[]any{
+				[]any{alSym("bl"), "xa_init_program"},
+				[]any{alSym("bl"), "rt_freeze_const_globals"},
 				[]any{alSym("adr-lbl"), 16, "rt_opt_sbworker"},
 				[]any{alSym("ldr-x"), 16, 16, 0},
 				[]any{alSym("cmp-i"), 16, 0},

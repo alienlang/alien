@@ -1,4 +1,4 @@
-// [Alien pure view (cpp) | 129 fns, 0 structs | 0 effectful]
+// [Alien pure view (cpp) | 130 fns, 0 structs | 0 effectful]
 
 #include <any>
 #include <cstddef>
@@ -6143,6 +6143,7 @@ template <typename C> inline auto al_reverse(const C& xs) {
       const auto d = al_nth(int64_t{3}, x);
       if ((rd == int64_t{4}) ||
         (rd == int64_t{5}) ||
+        (b == int64_t{4}) ||
         ((b == int64_t{5}) &&
           (d >= al_fx_sub(off, int64_t{7})) &&
           (d <= al_fx_add(off, int64_t{7})))) {
@@ -6153,7 +6154,8 @@ template <typename C> inline auto al_reverse(const C& xs) {
     } else if ((op == int64_t{14}) &&
       (!(al_nth(int64_t{1}, x) == int64_t{4})) &&
       (!(al_nth(int64_t{1}, x) == int64_t{5})) &&
-      (!(al_nth(int64_t{2}, x) == int64_t{5}))) {
+      (!(al_nth(int64_t{2}, x) == int64_t{5})) &&
+      (!(al_nth(int64_t{2}, x) == int64_t{4}))) {
       return xa_be_x64_up_dead_rbp_st_p(off, al_tail(xs), al_fx_sub(fuel, int64_t{1}));
     } else if (al_truthy([&]() -> AlVal {
       const auto xar_case_k = op;
@@ -6340,18 +6342,27 @@ template <typename C> inline auto al_reverse(const C& xs) {
   }
 }
 
-/// True when any instruction in `xs` takes a frame address `(14 _ 5 _)` (`lea r, [rbp+disp]`).
+/// True when any instruction in `xs` escapes a frame address (`lea`/`lea-sib`/`mov` from `rbp` or `rsp`).
 // local
 [[nodiscard]] AlVal xa_be_x64_up_esc_rbp_p(auto xs) {
   if (al_is_null(xs)) {
     return nullptr;
-  } else if (al_truthy([&]() -> AlVal {
-    const auto x = al_head(xs);
-    return ((al_head(x) == int64_t{14}) && (al_nth(int64_t{2}, x) == int64_t{5}));
-  }())) {
-    return true;
   } else {
-    return xa_be_x64_up_esc_rbp_p(al_tail(xs));
+    const auto x = al_head(xs);
+    const auto op = al_head(x);
+    if (((op == int64_t{14}) &&
+        ((al_nth(int64_t{2}, x) == int64_t{5}) || (al_nth(int64_t{2}, x) == int64_t{4}))) ||
+      ((op == int64_t{148}) &&
+        ((al_nth(int64_t{2}, x) == int64_t{5}) ||
+          (al_nth(int64_t{3}, x) == int64_t{5}) ||
+          (al_nth(int64_t{2}, x) == int64_t{4}))) ||
+      ((op == int64_t{1}) &&
+        (((al_nth(int64_t{2}, x) == int64_t{5}) && (!(al_nth(int64_t{1}, x) == int64_t{4}))) ||
+          ((al_nth(int64_t{2}, x) == int64_t{4}) && (!(al_nth(int64_t{1}, x) == int64_t{5})))))) {
+      return true;
+    } else {
+      return xa_be_x64_up_esc_rbp_p(al_tail(xs));
+    }
   }
 }
 
@@ -6818,6 +6829,24 @@ template <typename C> inline auto al_reverse(const C& xs) {
   }
 }
 
+/// True when IR `xs` writes or reads TC MV lanes (`gs:[216]`/`gs:[224]`), matching `xa-be-x64-lv-split`.
+// local
+[[nodiscard]] AlVal xa_be_x64_ovf_has_mv_p(auto xs) {
+  if (al_is_null(xs)) {
+    return nullptr;
+  } else {
+    const auto ins = al_head(xs);
+    const auto op = al_head(ins);
+    if (((op == int64_t{71}) &&
+        ((al_nth(int64_t{1}, ins) == int64_t{216}) || (al_nth(int64_t{1}, ins) == int64_t{224}))) ||
+      ((op == int64_t{70}) && (al_nth(int64_t{2}, ins) == int64_t{224}))) {
+      return true;
+    } else {
+      return xa_be_x64_ovf_has_mv_p(al_tail(xs));
+    }
+  }
+}
+
 /// Collapse checked fixnum `add`/`sub` copy-around-overflow (`mov t,a; ...; add/sub t,b; jo L; mov dst,t`) into
 /// in-place `add/sub dst,other; jo L_undo` with a cold 2-insn exact modular undo stub `(sub/add dst,other; jmp L)`.
 [[nodiscard]] AlVal xa_be_x64_ovf_undo(auto ir, auto call_arity_m, auto mv_ret_p) {
@@ -6827,7 +6856,7 @@ template <typename C> inline auto al_reverse(const C& xs) {
     (!al_truthy(xa_be_x64_ovf_has_jo_p(ir)))) {
     return ir;
   } else {
-    const auto rm = ((al_truthy(mv_ret_p) || al_truthy(xa_be_x64_ir_reads_mv_p(ir))) ? int64_t{61759} : int64_t{61497});
+    const auto rm = ((al_truthy(mv_ret_p) || al_truthy(xa_be_x64_ovf_has_mv_p(ir))) ? int64_t{61759} : int64_t{61497});
     return xa_be_x64_ovf_walk(
       ir,
       xa_be_x64_pp_lbl_tails(ir, AlMap{}),

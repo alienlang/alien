@@ -4266,10 +4266,10 @@ private fun xaFevTypeDeclP(hhd: Any?): Any? {
     return (hhd == "struct" || hhd == "defstruct" || hhd == "data" || hhd == "type")
 }
 
-// Collect eligible helper names and exact arities into `harity`, skipping unused type declarations and
-// returning `nil` on duplicate or malformed def helpers.
+// Collect eligible helper names and exact arities into `harity`, recording struct/data generated ops as `-1`
+// (so any call fails closed to sandbox) and returning `nil` on duplicate or malformed helpers.
 private fun xaFevCollectHnames(helpers: Any?, harity: Any?): Any? {
-    if (helpers == null) {
+    if (helpers == null || harity == null) {
         return harity
     } else {
         val hf = helpers.first
@@ -4277,7 +4277,7 @@ private fun xaFevCollectHnames(helpers: Any?, harity: Any?): Any? {
             val hhd = stringDowncase(hf.first.toString())
             when {
                 xaFevTypeDeclP(hhd) != null -> {
-                    return xaFevCollectHnames(helpers.second, harity)
+                    return xaFevCollectHnames(helpers.second, xaUmacFevAddTdecl(hhd, hf, harity))
                 }
                 (xaFevPlen(hf, 0L) >= 4L &&
                     symbolp(nth(1L, hf)) &&

@@ -2613,11 +2613,14 @@ func xalOutputInputAlias(output any, inputs any) any {
 	}
 }
 
-// Normalize target triples (x86-64-linux/x86_64-linux, aarch64-linux/arm64-linux) or return nil on invalid targets.
+// Normalize target triples (x86-64-linux/x86_64-linux, aarch64-linux/arm64-linux/aarch64/arm64) or return nil on invalid targets.
 func xalNormTarget(tgt string) any {
 	if (alEqual(tgt, "x86_64-linux") || alEqual(tgt, "x86-64-linux")) {
 		return "x86_64-linux"
-	} else if (alEqual(tgt, "aarch64-linux") || alEqual(tgt, "arm64-linux")) {
+	} else if (alEqual(tgt, "aarch64-linux") ||
+		alEqual(tgt, "arm64-linux") ||
+		alEqual(tgt, "aarch64") ||
+		alEqual(tgt, "arm64")) {
 		return "aarch64-linux"
 	} else {
 		return nil
@@ -3151,7 +3154,8 @@ func xalPipeFail(err any) []any {
 	return []any{nil, nil, 0, 0, err, nil}
 }
 
-// Probe the exact compiler snapshot used for the cache key before enabling verified jobs.
+// Validate target/mode flags (`-O2` works on x86_64-linux and aarch64-linux; `--acr` is x86_64-linux only)
+// and probe the exact compiler snapshot before enabling verified jobs.
 // !caps: (!io !fs !exec !actors !try)
 func xalRunMissBuild(userPaths any, fstats any, srcMap any, mkey any, planPath any, manifestPath any, outElf any, compilerBin any, compBytes any, compKey any, compilerLabel any, secret any, target any, isA64 any, cacheDir any, nw any, bssSize any, tTot0 any, tScan0 any, stageInfo any, tcMode any) any {
 	if (alTruthy(isA64) && (!(alEqual(xalAcrModeOf(tcMode), "")))) {
@@ -3159,8 +3163,6 @@ func xalRunMissBuild(userPaths any, fstats any, srcMap any, mkey any, planPath a
 			stageInfo,
 			"--acr / --acr-coop in alien-link is currently supported for x86_64-linux only",
 		)
-	} else if (alTruthy(isA64) && alTruthy(xalO2ModeP(tcMode))) {
-		return xalFailStaged(stageInfo, "-O2 in alien-link is currently supported for x86_64-linux only")
 	} else if (alTruthy(xalVerifyIrModeP(tcMode)) && (!alTruthy(xalCompilerVerifyIrP(compilerBin)))) {
 		return xalFailStaged(stageInfo, "Compiler does not support --verify-ir")
 	} else {

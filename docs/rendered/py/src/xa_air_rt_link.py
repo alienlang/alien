@@ -2214,6 +2214,8 @@ def xa_air_rt_diet_ref_bits_lo(nm, bits):
             al_truthy(xa_air_rt_diet_has_sub_p(nm, "u8_set")) or
             al_truthy(xa_air_rt_diet_has_sub_p(nm, "beam_")) or
             al_truthy(xa_air_rt_diet_has_sub_p(nm, "code_rows")) or
+            al_truthy(xa_air_rt_diet_has_sub_p(nm, "pread_u8")) or
+            al_truthy(xa_air_rt_diet_has_sub_p(nm, "mmap_read_u8")) or
             al_equal(nm, "rt_b_f64_vec_mask_filter") or
             al_equal(nm, "rt_b_i32_vec_mask_range") or
             al_equal(nm, "rt_b_i64_vec_count_distinct_sel") or
@@ -2710,6 +2712,11 @@ def xa_air_rt_compact_elf_alts_ext(u_refs, u_all, extra_roots, daemon_p, cmod, c
         xa_air_rt_in_list_p("rt_b_cli_args", u_both),
         lambda: xa_air_rt_in_list_p("rt_clo_cli_args", u_both)
     )
+    all_zero_eff = (
+        al_bool((not al_truthy(xa_air_rt_in_list_p("rt_w2s_jit_cli_exec", extra_roots))))
+        if al_truthy(all_zero_p)
+        else None
+    )
     a0 = xa_air_rt_standalone_jit_alts()
     a1 = (a0 if al_truthy(par_p) else cons(cons("rt_sb_unlock_locks", "rt_sb_unlock_locks_nopar"), a0))
     a2 = (a1 if (al_truthy(par_p) or
@@ -2760,7 +2767,7 @@ def xa_air_rt_compact_elf_alts_ext(u_refs, u_all, extra_roots, daemon_p, cmod, c
         if (not al_truthy(par_p))
         else None
     )
-    a3e = xa_air_rt_append_cli_zero_alts(u_both, cmod, cli_main_p, all_zero_p, has_repl_p, scalar_p, cli_args_p, ubits, a3d)
+    a3e = xa_air_rt_append_cli_zero_alts(u_both, cmod, cli_main_p, all_zero_eff, has_repl_p, scalar_p, cli_args_p, ubits, a3d)
     no_sym_p = (
         (
             (
@@ -2771,7 +2778,7 @@ def xa_air_rt_compact_elf_alts_ext(u_refs, u_all, extra_roots, daemon_p, cmod, c
                         al_bool((not al_truthy(xa_air_rt_refs_use_sym_p(u_both))))
                     )
                 )
-                if al_truthy((cli_main_p if al_truthy(cli_main_p) else all_zero_p))
+                if al_truthy((cli_main_p if al_truthy(cli_main_p) else all_zero_eff))
                 else None
             )
             if (not al_truthy(try_p))
@@ -2804,7 +2811,7 @@ def xa_air_rt_compact_elf_alts_ext(u_refs, u_all, extra_roots, daemon_p, cmod, c
             (not al_truthy(par_p)) and
             (not al_truthy(try_p)) and
             al_truthy(scalar_p) and
-            (al_truthy(cli_main_p) or al_truthy(all_zero_p))):
+            (al_truthy(cli_main_p) or al_truthy(all_zero_eff))):
             return xa_append_fast(xa_air_rt_cli_min_elf_alts(), a6)
         else:
             return a6

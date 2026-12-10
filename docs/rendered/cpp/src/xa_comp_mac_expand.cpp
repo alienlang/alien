@@ -4805,18 +4805,18 @@ inline std::string al_string_downcase(std::string s) {
     al_equal(hhd, "type"));
 }
 
-/// Collect eligible helper names and exact arities into `harity`, skipping unused type declarations and
-/// returning `nil` on duplicate or malformed def helpers.
+/// Collect eligible helper names and exact arities into `harity`, recording struct/data generated ops as `-1`
+/// (so any call fails closed to sandbox) and returning `nil` on duplicate or malformed helpers.
 // local
 [[nodiscard]] AlVal xa_fev_collect_hnames(auto helpers, auto harity) {
-  if (al_is_null(helpers)) {
+  if (al_is_null(helpers) || al_is_null(harity)) {
     return harity;
   } else {
     const auto hf = al_head(helpers);
     if (al_is_pair(hf) && al_is_sym(al_head(hf))) {
       const auto hhd = al_string_downcase(al_str(al_head(hf)));
       if (al_truthy(xa_fev_type_decl_p(hhd))) {
-        return xa_fev_collect_hnames(al_tail(helpers), harity);
+        return xa_fev_collect_hnames(al_tail(helpers), xa_umac_fev_add_tdecl(hhd, hf, harity));
       } else if ((xa_fev_plen(hf, int64_t{0}) >= int64_t{4}) &&
         al_is_sym(al_nth(int64_t{1}, hf)) &&
         (!(al_is_null(al_nth(int64_t{1}, hf)))) &&

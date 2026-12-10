@@ -2589,12 +2589,15 @@ xal_output_input_alias(Output, Inputs) ->
             end
     end.
 
-%% Normalize target triples (x86-64-linux/x86_64-linux, aarch64-linux/arm64-linux) or return nil on invalid targets.
+%% Normalize target triples (x86-64-linux/x86_64-linux, aarch64-linux/arm64-linux/aarch64/arm64) or return nil on invalid targets.
 % -spec xal_norm_target(string()) -> any().
 xal_norm_target(Tgt) ->
     case ((Tgt =:= "x86_64-linux") orelse (Tgt =:= "x86-64-linux")) of
         true -> "x86_64-linux";
-        false -> case ((Tgt =:= "aarch64-linux") orelse (Tgt =:= "arm64-linux")) of
+        false -> case ((Tgt =:= "aarch64-linux") orelse
+            (Tgt =:= "arm64-linux") orelse
+            (Tgt =:= "aarch64") orelse
+            (Tgt =:= "arm64")) of
             true -> "aarch64-linux";
             false -> nil
         end
@@ -3181,7 +3184,8 @@ xal_incr_pipeline(UserPaths, Fstats, SrcMap, RtX2, RtHit, RtRaw, RtSeqJob, Manif
 xal_pipe_fail(Err) ->
     al_vec([nil, nil, 0, 0, Err, nil]).
 
-%% Probe the exact compiler snapshot used for the cache key before enabling verified jobs.
+%% Validate target/mode flags (`-O2` works on x86_64-linux and aarch64-linux; `--acr` is x86_64-linux only)
+%% and probe the exact compiler snapshot before enabling verified jobs.
 % !caps: (!io !fs !exec !actors !try)
 xal_run_miss_build(UserPaths, Fstats, SrcMap, Mkey, PlanPath, ManifestPath, OutElf, CompilerBin, CompBytes, CompKey, CompilerLabel, Secret, Target, IsA64, CacheDir, Nw, BssSize, TTot0, TScan0, StageInfo, TcMode) ->
     case (al_truthy(IsA64) andalso (not (xal_acr_mode_of(TcMode) =:= ""))) of
@@ -3189,35 +3193,32 @@ xal_run_miss_build(UserPaths, Fstats, SrcMap, Mkey, PlanPath, ManifestPath, OutE
             StageInfo,
             "--acr / --acr-coop in alien-link is currently supported for x86_64-linux only"
         );
-        false -> case (al_truthy(IsA64) andalso al_truthy(xal_o2_mode_p(TcMode))) of
-            true -> xal_fail_staged(StageInfo, "-O2 in alien-link is currently supported for x86_64-linux only");
-            false -> case (al_truthy(xal_verify_ir_mode_p(TcMode)) andalso
-                (not al_truthy(xal_compiler_verify_ir_p(CompilerBin)))) of
-                true -> xal_fail_staged(StageInfo, "Compiler does not support --verify-ir");
-                false -> xal_run_miss_build_checked(
-                    UserPaths,
-                    Fstats,
-                    SrcMap,
-                    Mkey,
-                    PlanPath,
-                    ManifestPath,
-                    OutElf,
-                    CompilerBin,
-                    CompBytes,
-                    CompKey,
-                    CompilerLabel,
-                    Secret,
-                    Target,
-                    IsA64,
-                    CacheDir,
-                    Nw,
-                    BssSize,
-                    TTot0,
-                    TScan0,
-                    StageInfo,
-                    TcMode
-                )
-            end
+        false -> case (al_truthy(xal_verify_ir_mode_p(TcMode)) andalso
+            (not al_truthy(xal_compiler_verify_ir_p(CompilerBin)))) of
+            true -> xal_fail_staged(StageInfo, "Compiler does not support --verify-ir");
+            false -> xal_run_miss_build_checked(
+                UserPaths,
+                Fstats,
+                SrcMap,
+                Mkey,
+                PlanPath,
+                ManifestPath,
+                OutElf,
+                CompilerBin,
+                CompBytes,
+                CompKey,
+                CompilerLabel,
+                Secret,
+                Target,
+                IsA64,
+                CacheDir,
+                Nw,
+                BssSize,
+                TTot0,
+                TScan0,
+                StageInfo,
+                TcMode
+            )
         end
     end.
 

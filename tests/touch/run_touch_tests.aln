@@ -52,7 +52,8 @@
         "fe" "bc_emit" "inc_compile" "aot_c11_emit" "aot_c11"
         "aot_arm64_enc" "aot_arm64_emit" "aot_arm64_mir" "aot_arm64_opt" "aot_arm64_stubs" "aot_arm64"
         "aot_wasm32_enc" "aot_wasm32_opt" "aot_wasm32_eq" "aot_wasm32_link" "aot_wasm32_stubs" "aot_wasm32"
-        "mvc" "verify_touch" "dev_server" "offline_sync" "bridges" "anim" "primitives" "layout_v2" "ambp_stream" "devtools" "web_bundle"))
+        "mvc" "verify_touch" "dev_server" "offline_sync" "bridges" "anim" "primitives" "layout_v2" "ambp_stream" "devtools"
+        "web_bundle_lex" "web_bundle"))
 
 ;; Surface complete child diagnostics and normalize each gate to zero or one failure.
 (def- run ((label str) (argv (list str))) -> i64 (!io !exec)

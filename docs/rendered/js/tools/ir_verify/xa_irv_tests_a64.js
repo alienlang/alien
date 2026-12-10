@@ -2861,6 +2861,31 @@ function xavA64NegW6CatchCases() {
         [sym("ret")]
       ]),
       "catch record installed outside an active x29 frame"
+    ],
+    [
+      "a64-neg-w6-paired-catch-enter-alias",
+      true,
+      xavA64Dump("xfn_w6e15", [
+        [sym("lbl"), "xfn_w6e15"],
+        [sym("stp-pre"), 29n, 30n, 31n, -2n],
+        [sym("mov-rr"), 29n, 31n],
+        [sym("ldr-x"), 1n, 28n, 208n],
+        [sym("add-i"), 2n, 1n, 32n],
+        [sym("add-i12"), 0n, 28n, 15n],
+        [sym("add-i"), 0n, 0n, 1952n],
+        [sym("cmp-r"), 2n, 0n],
+        [sym("bcond"), "cs", ".Lh"],
+        [sym("stp-off"), 1n, 29n, 2n, 0n],
+        [sym("mov-rr"), 0n, 31n],
+        [sym("adr-lbl"), 0n, ".Lh"],
+        [sym("stp-off"), 0n, 0n, 2n, 2n],
+        [sym("str-x"), 2n, 28n, 208n],
+        [sym("lbl"), ".Lh"],
+        [sym("mov-rr"), 31n, 29n],
+        [sym("ldp-post"), 29n, 30n, 31n, 2n],
+        [sym("ret")]
+      ]),
+      "catch record field store outside the verified catch-enter sequence"
     ]
   ];
 }
@@ -3374,6 +3399,59 @@ function xavA64W6PosCases() {
         [sym("mov-rr"), 31n, 16n],
         [sym("ldr-x"), 16n, 9n, 24n],
         [sym("br"), 16n]
+      ])
+    ],
+    [
+      "a64-pos-w6-catch-enter-paired-5",
+      true,
+      xavA64Dump("xfn_w6p19", [
+        [sym("lbl"), "xfn_w6p19"],
+        [sym("stp-pre"), 29n, 30n, 31n, -2n],
+        [sym("mov-rr"), 29n, 31n],
+        [sym("sub-i"), 31n, 31n, 144n],
+        [sym("stp-off"), 20n, 19n, 29n, -3n],
+        [sym("stp-off"), 22n, 21n, 29n, -5n],
+        [sym("stp-off"), 24n, 23n, 29n, -7n],
+        [sym("stur-x"), 25n, 29n, -72n],
+        [sym("stp-d-off"), 9n, 8n, 29n, -11n],
+        [sym("stp-d-off"), 11n, 10n, 29n, -13n],
+        [sym("stp-d-off"), 13n, 12n, 29n, -15n],
+        [sym("stp-d-off"), 15n, 14n, 29n, -17n],
+        [sym("ldr-x"), 1n, 28n, 208n],
+        [sym("cbz"), 1n, ".Lz"],
+        [sym("add-i"), 2n, 1n, 32n],
+        [sym("add-i12"), 0n, 28n, 15n],
+        [sym("add-i"), 0n, 0n, 1952n],
+        [sym("cmp-r"), 2n, 0n],
+        [sym("bcond"), "cs", "rt_err_catch_depth"],
+        [sym("b"), ".Lg"],
+        [sym("lbl"), ".Lz"],
+        [sym("add-i12"), 2n, 28n, 2n],
+        [sym("add-i"), 2n, 2n, 512n],
+        [sym("lbl"), ".Lg"],
+        [sym("stp-off"), 1n, 29n, 2n, 0n],
+        [sym("mov-rr"), 0n, 31n],
+        [sym("adr-lbl"), 16n, ".Lh"],
+        [sym("stp-off"), 0n, 16n, 2n, 2n],
+        [sym("str-x"), 2n, 28n, 208n],
+        [sym("bl"), "rt_b_car"],
+        [sym("ldr-x"), 16n, 28n, 208n],
+        [sym("ldr-x"), 16n, 16n, 0n],
+        [sym("str-x"), 16n, 28n, 208n],
+        [sym("b"), ".Ld"],
+        [sym("lbl"), ".Lh"],
+        [sym("ldp-off"), 20n, 19n, 29n, -3n],
+        [sym("ldp-off"), 22n, 21n, 29n, -5n],
+        [sym("ldp-off"), 24n, 23n, 29n, -7n],
+        [sym("ldur-x"), 25n, 29n, -72n],
+        [sym("ldp-d-off"), 9n, 8n, 29n, -11n],
+        [sym("ldp-d-off"), 11n, 10n, 29n, -13n],
+        [sym("ldp-d-off"), 13n, 12n, 29n, -15n],
+        [sym("ldp-d-off"), 15n, 14n, 29n, -17n],
+        [sym("lbl"), ".Ld"],
+        [sym("mov-rr"), 31n, 29n],
+        [sym("ldp-post"), 29n, 30n, 31n, 2n],
+        [sym("ret")]
       ])
     ],
     [

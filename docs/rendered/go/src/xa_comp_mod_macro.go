@@ -1,4 +1,4 @@
-// [Alien pure view (go) | 215 fns, 0 structs | 19 effectful]
+// [Alien pure view (go) | 220 fns, 0 structs | 19 effectful]
 // effects: xa-jit-call=2
 package alien
 
@@ -147,6 +147,7 @@ func alCat(parts ...any) string { out := ""; for _, p := range parts { if s, ok 
 func alCons(h, t any) AlPair { return AlPair{Head: h, Tail: t} }
 func alHead(x any) any { return x.(AlPair).Head }
 func alTail(x any) any { return x.(AlPair).Tail }
+func alGet(m any, k any) any { if mp, ok := m.(map[any]any); ok { return mp[k] }; panic("get: expected map[any]any") }
 func alPut(m any, k, v any) any {
 	if mp, ok := m.(map[any]any); ok {
 		out := make(map[any]any, len(mp)+1)
@@ -797,6 +798,118 @@ func xaUmacAddDataOps(vars any, f any, hmap any) any {
 	}
 }
 
+// Record a struct/data generated op name in `harity` as `-1` (idempotent on existing `-1`, nil on helper collision).
+// local
+func xaUmacFevPutOp(harity any, nm any) any {
+	if (harity == nil) {
+		return nil
+	} else if alHas(harity, nm) {
+		if alEqual(alGet(harity, nm), -1) {
+			return harity
+		} else {
+			return nil
+		}
+	} else {
+		return alPut(harity, nm, -1)
+	}
+}
+
+// Collect lowercase symbol names of proper list `xs`, returning `(t . names)` or `nil` on non-symbol or dotted input.
+// local
+func xaUmacFevSymList(xs any, acc any) any {
+	if (xs == nil) {
+		return alCons(true, reverse(acc))
+	} else if (pairp(xs) && symbolp(alHead(xs)) && (!(alHead(xs) == nil))) {
+		return xaUmacFevSymList(alTail(xs), alCons(stringDowncase(alStr(alHead(xs))), acc))
+	} else {
+		return nil
+	}
+}
+
+// Record generated `<pfx>-<field>` (and `<pfx>-with-<field>` when `with-p`) op names from field list `fs` as `-1`.
+// local
+func xaUmacFevAddFops(pfx any, fs any, withP any, harity any) any {
+	if ((harity == nil) || (fs == nil)) {
+		return harity
+	} else if (!pairp(fs)) {
+		return nil
+	} else {
+		fl := alHead(fs)
+		fsym := func() any { if pairp(fl) { return alHead(fl) }; return fl }()
+		if ((!symbolp(fsym)) || (fsym == nil)) {
+			return nil
+		} else {
+			fn := stringDowncase(alStr(fsym))
+			h1 := xaUmacFevPutOp(harity, alCat(pfx, alCat("-", fn)))
+			return xaUmacFevAddFops(
+				pfx,
+				alTail(fs),
+				withP,
+				func() any { if alTruthy(withP) { return xaUmacFevPutOp(h1, alCat(pfx, alCat("-with-", fn))) }; return h1 }(),
+			)
+		}
+	}
+}
+
+// Record generated `<variant>`, `<variant>-p`, and `<variant>-<field>` op names for ADT variants `vs` as `-1`.
+// local
+func xaUmacFevAddDvars(vs any, harity any) any {
+	if ((harity == nil) || (vs == nil)) {
+		return harity
+	} else if (!pairp(vs)) {
+		return nil
+	} else {
+		v := alHead(vs)
+		vsym := func() any { if pairp(v) { return alHead(v) }; return v }()
+		if ((!symbolp(vsym)) || (vsym == nil)) {
+			return nil
+		} else {
+			vn := stringDowncase(alStr(vsym))
+			h1 := xaUmacFevPutOp(xaUmacFevPutOp(harity, vn), alCat(vn, "-p"))
+			return xaUmacFevAddDvars(
+				alTail(vs),
+				func() any { if pairp(v) { return xaUmacFevAddFops(vn, alTail(v), nil, h1) }; return h1 }(),
+			)
+		}
+	}
+}
+
+// Record generated op names of a `struct`/`defstruct`/`data`/`type` helper declaration into `harity` as `-1`,
+// ensuring direct host macro evaluation fails closed to the sandbox whenever a macro calls or shadows them.
+func xaUmacFevAddTdecl(hhd any, hf any, harity any) any {
+	if alEqual(hhd, "type") {
+		return harity
+	} else if (!(pairp(alTail(hf)) && alTruthy(xaProperListP(hf)))) {
+		return nil
+	} else {
+		hdr := nth(1, hf)
+		tsym := func() any { if pairp(hdr) { return alHead(hdr) }; return hdr }()
+		if ((!symbolp(tsym)) || (tsym == nil)) {
+			return nil
+		} else {
+			tn := stringDowncase(alStr(tsym))
+			if alEqual(hhd, "data") {
+				if pairp(alTail(alTail(hf))) {
+					return xaUmacFevAddDvars(alTail(alTail(hf)), xaUmacFevPutOp(harity, alCat(tn, "-p")))
+				} else {
+					return nil
+				}
+			} else {
+				tps := func() any { if pairp(hdr) { return xaUmacFevSymList(alTail(hdr), nil) }; return alCons(true, nil) }()
+				if (tps == nil) {
+					return nil
+				} else {
+					fs := xaMacStructFieldsInWith(hf, nil, xaStrListToAvl(alTail(tps), nil))
+					mp := xaSplitModPrefix(tn)
+					mknm := alCat(alHead(mp), alCat("make-", alTail(mp)))
+					h1 := xaUmacFevPutOp(xaUmacFevPutOp(harity, mknm), alCat(tn, "-p"))
+					return xaUmacFevAddFops(tn, fs, true, h1)
+				}
+			}
+		}
+	}
+}
+
 // Index pure top-level `def`/`struct`/`data` definitions into value and type maps so macro waves pull only needed helpers.
 func xaUmacIndexHelpersIn(forms any, vmap any, tmap any, allowPre any) any {
 	if (forms == nil) {
@@ -837,7 +950,9 @@ func xaUmacIndexHelpersIn(forms any, vmap any, tmap any, allowPre any) any {
 				} else {
 					tpset := xaStrListToAvl(nth(2, hinfo), nil)
 					fields := xaMacStructFieldsInWith(f, nil, tpset)
-					v1 := xaAvlPut(alCat("make-", sn), f, xaAvlPut(alCat(sn, "-p"), f, vmap))
+					mp := xaSplitModPrefix(sn)
+					mknm := alCat(alHead(mp), alCat("make-", alTail(mp)))
+					v1 := xaAvlPut(mknm, f, xaAvlPut(alCat(sn, "-p"), f, vmap))
 					v2 := xaUmacAddStructOps(sn, fields, f, v1)
 					t1 := xaAvlPut(sn, f, tmap)
 					return xaUmacIndexHelpersIn(alTail(forms), v2, t1, allowPre)

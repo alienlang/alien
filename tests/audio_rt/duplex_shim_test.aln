@@ -107,9 +107,14 @@
              (r3 (if (null vg)
                    (progn (print "[SKIP] duplex_shim_test (valgrind): valgrind not found") 0)
                    (build-and-run clang root tmp ksrc "valgrind" nil "" vg)))
-             (r4 (build-and-run clang root tmp ksrc "asan_ubsan"
+             (san-env (sh/getenv "ALIEN_SANITIZER_CC"))
+             (san-found (if (and (not (null san-env)) (not (equal san-env "")))
+                          (if (sh/file-p san-env) san-env (find-tool san-env))
+                          nil))
+             (san-cc (if (not (null san-found)) san-found clang))
+             (r4 (build-and-run san-cc root tmp ksrc "asan_ubsan"
                                 (list "-fsanitize=address,undefined" "-fno-omit-frame-pointer") "" nil))
-             (r5 (build-and-run clang root tmp ksrc "tsan"
+             (r5 (build-and-run san-cc root tmp ksrc "tsan"
                                 (list "-fsanitize=thread" "-fno-omit-frame-pointer") "" nil))
              (r6 (probe-ndk root tmp))
              ;; C++17 header portability smoke check (M7: adsp_fifo.h + duplex headers under clang++ -std=c++17)
