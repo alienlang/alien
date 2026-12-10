@@ -22,7 +22,11 @@ import {
   isInlineMediaDataUri,
   putImageRgbaOnWasm,
   tryCompileAndValidateWebWasm,
+  tryCompileAndValidateMediaWasm,
+  tryCompileAndValidateJsWasm,
   REQUIRED_WEB_EXPORTS,
+  REQUIRED_MEDIA_EXPORTS,
+  REQUIRED_JS_EXPORTS,
 } from "../../examples/alien_browser/web/browser_demo.mjs";
 
 const TE = new TextEncoder();
@@ -449,9 +453,70 @@ async function splitMediaDecodeAndPaintE2e() {
       assert.ok(subRes && subRes.ok && subRes.action === "navigate", `${label}: form submit failed`);
       assert.ok(subRes.url.includes("choice=c"), `${label}: expected choice=c in GET URL, got ${subRes.url}`);
       assert.ok(!subRes.url.includes("choice=b"), `${label}: stale choice=b leaked into GET URL ${subRes.url}`);
+
+      // 6. V12/V13 overflow:hidden & overflow:scroll strict pixel clipping preserved through visible-page in Wasm32
+      const ovHtml = `<!doctype html><html><body style="margin:0;padding:0;background:#000000">` +
+        `<div style="width:120px;height:30px;overflow:hidden;background:#000000">` +
+        `<div style="width:120px;height:140px;background:#ff0000"></div></div></body></html>`;
+      const ovCap = 160 * 120 * 4;
+      const ovPx = A.withStrings(["https://v13.example.com/ov", ovHtml], (u, h) =>
+        A.callRawBytes("browser_render_web_rgba", [...u, ...h, 160n, 120n, 16n, 0n, 0n], A.frame, ovCap, ovCap));
+      assert.ok(ovPx && ovPx.length === ovCap, `${label}: overflow render failed`);
+      assert.equal(ovPx[(15 * 160 + 40) * 4], 255, `${label}: inside overflow clip must be red`);
+      assert.equal(ovPx[(80 * 160 + 40) * 4], 0, `${label}: below overflow clip must be black (clipped)`);
+
+      // 7. V13 position:absolute + z-index stacking preserved through visible-page in Wasm32
+      const absHtml = `<!doctype html><html><body style="margin:0;padding:0;background:#000000">` +
+        `<div style="position:absolute;top:10px;left:10px;width:60px;height:60px;z-index:10;background:#00ff00"></div>` +
+        `<div style="position:absolute;top:10px;left:10px;width:60px;height:60px;z-index:1;background:#ff0000"></div></body></html>`;
+      const absPx = A.withStrings(["https://v13.example.com/abs", absHtml], (u, h) =>
+        A.callRawBytes("browser_render_web_rgba", [...u, ...h, 160n, 120n, 16n, 0n, 0n], A.frame, ovCap, ovCap));
+      assert.ok(absPx && absPx.length === ovCap, `${label}: abs z-index render failed`);
+      assert.equal(absPx[(25 * 160 + 25) * 4 + 1], 255, `${label}: higher z-index green layer must paint on top`);
+      assert.equal(absPx[(25 * 160 + 25) * 4], 0, `${label}: lower z-index red layer must not overwrite higher z-index`);
+
+      // 8. V12 browser_omnibox_search_json handles huge floats (1e308) and oversized URLs without trapping Wasm32
+      //    (in V15, omnibox lives on Full and Lazy Media, strictly off Cold Web)
+      if (typeof A.e.browser_omnibox_search_json === "function") {
+        const bigUrl = "https://x.org/" + "a".repeat(2100);
+        const omniJson = `[{"id":1e308,"kind":"bookmark","url":"https://alien.org","title":"Alien","visits":1e308},` +
+          `{"id":2,"kind":"tab","url":"${bigUrl}","title":"TooLong","visits":5}]`;
+        const omniHits = A.withStrings([omniJson, "ali"], (d, q) =>
+          A.callJson("browser_omnibox_search_json", [...d, ...q]));
+        assert.ok(Array.isArray(omniHits) && omniHits.length === 1 && omniHits[0].url === "https://alien.org",
+          `${label}: omnibox must survive huge float and oversized doc`);
+      }
     }
 
-    // 6. V13 browser_web_has_scripts gate on ALIEN_WEB_WASM (zero lazy JS load on static about:home)
+    // 8b. V15 Lazy Media browser_omnibox_search_json also survives huge floats (1e308) and oversized URLs
+    const bigUrlM = "https://x.org/" + "a".repeat(2100);
+    const omniJsonM = `[{"id":1e308,"kind":"bookmark","url":"https://alien.org","title":"Alien","visits":1e308},` +
+      `{"id":2,"kind":"tab","url":"${bigUrlM}","title":"TooLong","visits":5}]`;
+    const omniHitsM = M.withStrings([omniJsonM, "ali"], (d, q) =>
+      M.callJson("browser_omnibox_search_json", [...d, ...q]));
+    assert.ok(Array.isArray(omniHitsM) && omniHitsM.length === 1 && omniHitsM[0].url === "https://alien.org",
+      "lazy-media: omnibox must survive huge float and oversized doc");
+
+    // 9. Lazy media ABI validation + browser_media_decode_audio_pcm resize protocol
+    assert.equal(await tryCompileAndValidateMediaWasm(new Uint8Array([0, 1, 2, 3])), null);
+    assert.equal(await tryCompileAndValidateMediaWasm(new Uint8Array([0x00, 0x61, 0x73, 0x6d, 0x01, 0x00, 0x00, 0x00])), null);
+    const mediaCand = await tryCompileAndValidateMediaWasm(fs.readFileSync(mediaPath));
+    assert.ok(mediaCand, "alien_browser_media.wasm must pass REQUIRED_MEDIA_EXPORTS validation");
+    const wav = new Uint8Array(44 + 64);
+    const wv = new DataView(wav.buffer);
+    wav.set(TE.encode("RIFF"), 0); wv.setUint32(4, 36 + 64, true);
+    wav.set(TE.encode("WAVEfmt "), 8); wv.setUint32(16, 16, true);
+    wv.setUint16(20, 1, true); wv.setUint16(22, 1, true); wv.setUint32(24, 22050, true);
+    wv.setUint32(28, 44100, true); wv.setUint16(32, 2, true); wv.setUint16(34, 16, true);
+    wav.set(TE.encode("data"), 36); wv.setUint32(40, 64, true);
+    const pcmSmall = M.withStrings([wav], (b) =>
+      Number(M.e.browser_media_decode_audio_pcm(b[0].v, b[1], 16, 16n)));
+    assert.equal(pcmSmall, -65, "audio_pcm must return -1 - need on undersized output buffer");
+    const pcmOut = M.withStrings([wav], (b) =>
+      M.callRawBytes("browser_media_decode_audio_pcm", b, M.pcm, 16, 4096));
+    assert.ok(pcmOut && pcmOut.length === 64, "callRawBytes resize retry must succeed on audio_pcm");
+
+    // 10. V13 browser_web_has_scripts gate on ALIEN_WEB_WASM (zero lazy JS load on static about:home, plus abrupt comment/quoted `>`)
     if (process.env.ALIEN_WEB_WASM) {
       assert.equal(typeof W.e.browser_web_has_scripts, "function",
         "ALIEN_WEB_WASM must export browser_web_has_scripts");
@@ -459,10 +524,16 @@ async function splitMediaDecodeAndPaintE2e() {
     if (typeof W.e.browser_web_has_scripts === "function") {
       const staticHtml = homeHtml();
       const scriptedHtml = "<!doctype html><html><body><p id=\"n\">0</p><script>let x=1;</script></body></html>";
+      const abruptHtml = "<!doctype html><html><body><!--><script>let x=1;</script></body></html>";
+      const quotedGtHtml = "<!doctype html><html><body><button title=\"a > b\" onclick=\"go()\">ok</button></body></html>";
       const hasStatic = W.withStrings([staticHtml], ([p, l]) => Number(W.e.browser_web_has_scripts(p.v, l)));
       const hasScript = W.withStrings([scriptedHtml], ([p, l]) => Number(W.e.browser_web_has_scripts(p.v, l)));
+      const hasAbrupt = W.withStrings([abruptHtml], ([p, l]) => Number(W.e.browser_web_has_scripts(p.v, l)));
+      const hasQuotedGt = W.withStrings([quotedGtHtml], ([p, l]) => Number(W.e.browser_web_has_scripts(p.v, l)));
       assert.equal(hasStatic, 0, "homeHtml() static page must return 0 (zero lazy JS load)");
       assert.equal(hasScript, 1, "scripted page must return 1");
+      assert.equal(hasAbrupt, 1, "abrupt HTML5 comment followed by <script> must return 1");
+      assert.equal(hasQuotedGt, 1, "button with quoted '>' before onclick must return 1");
     }
   } finally {
     cleanup();
@@ -477,10 +548,11 @@ async function lazyJsWasmWorkerE2e() {
   }
   const jsBytes = fs.readFileSync(jsPath);
   assert.ok(jsBytes.length > 0 && jsBytes.length <= 1800000, `lazy JS wasm size out of bounds: ${jsBytes.length}`);
-  const jsMod = new WebAssembly.Module(jsBytes);
-  assert.equal(WebAssembly.Module.imports(jsMod).length, 0, "lazy JS wasm must have 0 imports");
-  const jsInst = await WebAssembly.instantiate(jsMod, {});
-  const J = new AlienWasm(jsInst.exports);
+  assert.equal(await tryCompileAndValidateJsWasm(new Uint8Array([0, 1, 2, 3])), null);
+  assert.equal(await tryCompileAndValidateJsWasm(new Uint8Array([0x00, 0x61, 0x73, 0x6d, 0x01, 0x00, 0x00, 0x00])), null);
+  const jsCand = await tryCompileAndValidateJsWasm(jsBytes);
+  assert.ok(jsCand, "alien_browser_js.wasm must pass REQUIRED_JS_EXPORTS validation");
+  const J = new AlienWasm(jsCand.inst.exports);
 
   assert.equal(Number(J.e.browser_js_version()), 15, "browser_js_version() must return 15");
 
@@ -530,6 +602,105 @@ async function lazyJsWasmWorkerE2e() {
   );
   assert.ok(replRes && replRes.ok === true, "browser_js_eval_repl_json must succeed");
   assert.equal(replRes.value, "7", `expected REPL value "7", got: ${JSON.stringify(replRes)}`);
+
+  // V13 event dispatch preserves key & target.value in browser_js_exec_page_json
+  const keyHtml = `<!doctype html><html><body><input id="inp" value="old">` +
+    `<script>document.getElementById("inp").addEventListener("keydown", function(e){ console.log("k=" + e.key + "|v=" + e.target.value); });` +
+    `document.getElementById("inp").addEventListener("input", function(e){ console.log("i=" + e.key + "|v=" + e.target.value); });</script>` +
+    `</body></html>`;
+  const keyInit = J.withStrings(
+    [keyHtml, "https://app.example/", "", "", "", "", "'self'"],
+    (h, u, st, ck, ev, fc, cs) => J.callJson("browser_js_exec_page_json", [...h, ...u, ...st, ...ck, ...ev, ...fc, ...cs]),
+  );
+  assert.ok(keyInit && keyInit.ok === true, "keydown init must succeed");
+  const keyEv = J.withStrings(
+    [keyHtml, "https://app.example/", JSON.stringify(keyInit.state || {}), "inp", "keydown:Enter", "", "'self'"],
+    (h, u, st, ck, ev, fc, cs) => J.callJson("browser_js_exec_page_json", [...h, ...u, ...st, ...ck, ...ev, ...fc, ...cs]),
+  );
+  assert.ok(keyEv && keyEv.ok === true, "keydown event dispatch must succeed");
+  assert.ok(Array.isArray(keyEv.logs) && keyEv.logs.includes("k=Enter|v=old"),
+    `expected preserved event key/value in lazy JS worker, got: ${JSON.stringify(keyEv.logs)}`);
+  const inEv = J.withStrings(
+    [keyHtml, "https://app.example/", JSON.stringify(keyInit.state || {}), "inp", "input:new", "", "'self'"],
+    (h, u, st, ck, ev, fc, cs) => J.callJson("browser_js_exec_page_json", [...h, ...u, ...st, ...ck, ...ev, ...fc, ...cs]),
+  );
+  assert.ok(inEv && inEv.ok === true && Array.isArray(inEv.logs) && inEv.logs.includes("i=|v=new"),
+    `expected input event target.value in lazy JS worker, got: ${JSON.stringify(inEv && inEv.logs)}`);
+
+  // V15 live-realm browser_js_realm_event_v15 also preserves e.key (keydown) and e.target.value (input)
+  const callV15 = (fn, args) => {
+    let cap = 65536;
+    let p = J.e.alien_wasm_alloc(cap);
+    try {
+      const uargs = args.map((x) => (x && typeof x === "object" && "v" in x) ? x.v : x);
+      let rc = Number(fn(...uargs, p, BigInt(cap)));
+      if (rc <= -2) {
+        J.e.alien_wasm_free(p, cap);
+        cap = -2 - rc;
+        p = J.e.alien_wasm_alloc(cap);
+        rc = Number(J.e.browser_js_realm_read_last_out_v15(p, BigInt(cap)));
+      }
+      assert.ok(rc >= 0, `v15 live call failed: rc=${rc}`);
+      return JSON.parse(TD.decode(new Uint8Array(J.e.memory.buffer, p, rc)));
+    } finally {
+      J.e.alien_wasm_free(p, cap);
+    }
+  };
+  const v15Html = `<!doctype html><html><body><input id="inp" value="old"><div id="out"></div></body></html>`;
+  const v15Init = J.withStrings([v15Html, "https://app.example/v15", "tok15", "{}"], (h, u, nt, pl) =>
+    callV15(J.e.browser_js_realm_init_v15, [...h, ...u, 1n, ...nt, 1n, ...pl]));
+  assert.ok(v15Init && v15Init.ok === true, "v15 realm init must succeed");
+  const v15Reg = J.withStrings([`let last=""; document.getElementById("inp").addEventListener("keydown", function(e){ last="k="+e.key+"|v="+e.target.value; }); document.getElementById("inp").addEventListener("input", function(e){ last="i="+e.key+"|v="+e.target.value; });`], (s) =>
+    callV15(J.e.browser_js_realm_exec_v15, [...s]));
+  assert.ok(v15Reg && v15Reg.ok === true, "v15 register listeners must succeed");
+  const v15Kd = J.withStrings(["inp", "keydown", "Enter"], (nid, ev, ed) =>
+    callV15(J.e.browser_js_realm_event_v15, [BigInt(v15Init.realm_incarnation), BigInt(v15Reg.dom_rev), ...nid, ...ev, ...ed]));
+  assert.ok(v15Kd && v15Kd.ok === true, "v15 keydown event must succeed");
+  const v15R1 = J.withStrings(["last"], (s) => callV15(J.e.browser_js_realm_exec_v15, [...s]));
+  assert.equal(v15R1.value, "k=Enter|v=old", `v15 realm_event must preserve keydown e.key/e.target.value, got ${v15R1.value}`);
+  const v15In = J.withStrings(["inp", "input", "typed"], (nid, ev, ed) =>
+    callV15(J.e.browser_js_realm_event_v15, [BigInt(v15Init.realm_incarnation), BigInt(v15Kd.dom_rev), ...nid, ...ev, ...ed]));
+  assert.ok(v15In && v15In.ok === true, "v15 input event must succeed");
+  const v15R2 = J.withStrings(["last"], (s) => callV15(J.e.browser_js_realm_exec_v15, [...s]));
+  assert.equal(v15R2.value, "i=|v=typed", `v15 realm_event must preserve input e.target.value, got ${v15R2.value}`);
+  J.e.browser_js_realm_reset_v15();
+}
+
+async function alienWasmRecoveryAndOomGuards() {
+  // 1. withStrings() must free its inputs after a Wasm trap triggers recover(): alien_wasm_reset() keeps the
+  //    alien_wasm_alloc free list (host blocks stay live), so skipping the free would leak every input.
+  const freed = [];
+  let resetCalls = 0;
+  let nextPtr = 64;
+  const mockMem = new WebAssembly.Memory({ initial: 1 });
+  const trapWasm = new AlienWasm({
+    memory: mockMem,
+    alien_wasm_alloc: (n) => { const p = nextPtr; nextPtr += Math.max(16, n); return p; },
+    alien_wasm_free: (p, n) => { freed.push([p, n]); },
+    alien_wasm_reset: () => { resetCalls++; },
+    boom_fn: () => { throw new Error("wasm trap"); },
+  });
+  const res = trapWasm.withStrings(["hello"], (s) =>
+    trapWasm.call("boom_fn", s, trapWasm.json, 1024, false));
+  assert.equal(res.n, -1);
+  assert.equal(resetCalls, 1);
+  assert.equal(freed.filter(([p]) => p === 64).length, 1, "withStrings must free its input exactly once after recover()");
+
+  // 2. OOM in alien_wasm_alloc (returns 0) must trigger recover("out of memory") + onFatal without calling Wasm fn
+  let fatalMsg = null;
+  let fnCalled = false;
+  const oomWasm = new AlienWasm({
+    memory: mockMem,
+    alien_wasm_alloc: () => 0,
+    alien_wasm_free: () => {},
+    alien_wasm_reset: () => {},
+    test_fn: () => { fnCalled = true; return 0n; },
+  });
+  oomWasm.onFatal = (m) => { fatalMsg = m; };
+  const oomRes = oomWasm.call("test_fn", [], oomWasm.json, 1024, false);
+  assert.equal(oomRes.n, -1);
+  assert.equal(fnCalled, false, "call() must not invoke Wasm export with null output pointer on OOM");
+  assert.match(String(fatalMsg), /out of memory/i);
 }
 
 // V14 AlienFS AOSOPFS1 A/B crash-atomic persistence & torn-write/CRC-flip fault-injection E2E
@@ -587,7 +758,7 @@ async function readerAiLazyModuleE2e() {
   assert.equal(s.bullets.length, 2);
 }
 
-for (const t of [claimedStreamWins, heldResultAfterClaimedFailure, reclaimAfterFailure, firstFinisherWithoutPartials, allFailAndAbort, boundedSubresourceStream, overlayAndAmlFollowGuards, streamingFieldResetAndUnknownControl, bootValidationFallback, splitMediaDecodeAndPaintE2e, lazyJsWasmWorkerE2e, alienFsPersistAbRecoveryE2e, readerAiLazyModuleE2e]) {
+for (const t of [claimedStreamWins, heldResultAfterClaimedFailure, reclaimAfterFailure, firstFinisherWithoutPartials, allFailAndAbort, boundedSubresourceStream, overlayAndAmlFollowGuards, streamingFieldResetAndUnknownControl, bootValidationFallback, alienWasmRecoveryAndOomGuards, splitMediaDecodeAndPaintE2e, lazyJsWasmWorkerE2e, alienFsPersistAbRecoveryE2e, readerAiLazyModuleE2e]) {
   await t();
   console.log(`[PASS] browser_demo proxy race: ${t.name}`);
 }
