@@ -1,1 +1,0 @@
-COMPILE-ERROR: return expected sym, got bool

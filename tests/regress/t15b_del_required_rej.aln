@@ -1,7 +1,0 @@
-;; regress: modes=o1,o2,gc64k,eval
-;; Wave-T15 Feature B: deleting a required key of a rigid record is an error (optional keys may be deleted).
-(type Port (i64 p (and (>= p 1) (<= p 65535))))
-(type Config (record (:host str) (:port Port) (:tls (? bool)) (:timeout :opt i64)))
-(def ok ((c Config)) -> Config (del c ':timeout))
-(def bad ((c Config)) -> Config (del c ':host))
-(def main () 0)

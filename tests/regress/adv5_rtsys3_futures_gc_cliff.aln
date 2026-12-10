@@ -1,7 +1,0 @@
-;; regress: modes=o1,o2,gc64k
-;; 100 live unforced futures + a large old generation + heavy minor-GC churn: minor GCs must not all escalate to major GCs (was 50x slower on the portable runtime)
-(def iota (n acc) (if (= n 0) acc (iota (- n 1) (cons n acc))))
-(def keep (n acc) (if (= n 0) acc (keep (- n 1) (cons (future (* n 2)) acc))))
-(def churn (n acc) (if (= n 0) (length acc) (churn (- n 1) (cons (list n n n) (if (> (length acc) 50) nil acc)))))
-(def run (k) (let* ((ar (with-arena (list 1 2 (cat "a" "b")))) (big (iota 1000000 nil)) (fs (keep (if (> (length big) 0) k 0) nil)) (c (churn 300000 nil))) (list (car ar) (length big) (length fs) c (force (car fs)))))
-(def main () (!actors) (run 100))

@@ -1,1 +1,0 @@
-COMPILE-ERROR: Type error: type parameter c of g is not determined by its parameters or result (it appears only in :where or inside projections)

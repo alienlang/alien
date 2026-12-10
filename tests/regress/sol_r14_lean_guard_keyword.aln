@@ -1,6 +1,0 @@
-;; regress: modes=o1,o2,gc64k,eval
-;; A Lean keyword in an Alien definition and literal must survive extraction without adding an opaque declaration.
-(def opaque () -> str "opaque /- opaque -/ -- opaque")
-
-;; Keep the literal and names distinct in the native and extracted models.
-(def main () -> str (opaque))

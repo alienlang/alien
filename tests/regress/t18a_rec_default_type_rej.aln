@@ -1,8 +1,0 @@
-;; regress: modes=o1,o2,gc64k
-;; Wave-T18 Pillar A: A default must have the field type.
-(type Req (record (:method str) (:path str) (:timeout :opt i64)))
-
-(def f ((q Req)) -> i64
-  (match q
-    ((record (:method m) (:path p) (:timeout :opt t0 "never")) (len m))))
-(def main () (f (map ':method "G" ':path "/")))

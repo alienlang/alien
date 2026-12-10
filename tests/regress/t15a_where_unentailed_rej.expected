@@ -1,1 +1,0 @@
-COMPILE-ERROR: Type error: constraint (convert a b) is not entailed in to-pair

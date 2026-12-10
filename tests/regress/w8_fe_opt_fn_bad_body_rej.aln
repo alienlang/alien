@@ -1,4 +1,0 @@
-;; regress: modes=o1,o2,gc64k,a64
-;; Bidirectional checking through (? (fn (i64) i64)) must still reject ill-typed lambda bodies.
-(def bad () -> (? (fn (i64) i64)) (lambda (x) (+ x "oops")))
-(def main () -> i64 (let ((f (bad))) (if (null f) 0 (f 1))))

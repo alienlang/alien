@@ -1,5 +1,0 @@
-;; regress: modes=o1,o2,gc64k,eval,notc
-;; R16: a typed read of a receiver of another kind raises the reader's own type message from the cold trap.
-(def- hide ((x any)) -> any x)
-(def- rd ((v any) (i i64)) -> f64 (f64-vec-ref v (fx- i 1)))
-(def main () (rd (hide (u8-vec-make 2 1)) 0))

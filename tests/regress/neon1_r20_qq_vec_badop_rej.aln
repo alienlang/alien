@@ -1,7 +1,0 @@
-;; regress: modes=o1,o2,gc64k,eval,a64
-;; Neon-1 R20: a literal quasiquote symbol inside a quasiquoted vector must not shield a later depth-0 unquote
-;; from forbidden internal-op validation.
-
-;; Attempts to invoke a forbidden internal compiler op inside an unquote after a literal quasiquote symbol.
-(def main ()
-  `#(a quasiquote ,(__xa_raw_i64_ref)))

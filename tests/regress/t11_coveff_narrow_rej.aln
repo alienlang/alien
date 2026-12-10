@@ -1,7 +1,0 @@
-;; regress: modes=o1,o2,gc64k,eval
-;; Wave-T11 Feature 2: covariance is one-way, so a wider effect set never flows into a narrower one.
-(struct (Route !e) (h (fn (i64) i64 !e)))
-
-(def bad ((r (Route !io))) -> (Route !pure) r)
-
-(def main () -> i64 0)

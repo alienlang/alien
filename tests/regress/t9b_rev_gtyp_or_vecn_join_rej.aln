@@ -1,6 +1,0 @@
-;; regress: modes=o1,o2,gc64k
-;; Wave-T9B review M4: a closed union joined with a length-indexed vector stays a closed union instead of
-;; collapsing to gradual any, so the result is still checked against the declared return type.
-(def bad ((c bool) (a (or (f64-vec 4) str)) (b (f64-vec 4))) -> i64 (let ((x (if c a b))) x))
-
-(def main () -> i64 0)

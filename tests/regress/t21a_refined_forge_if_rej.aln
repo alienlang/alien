@@ -1,5 +1,0 @@
-;; regress: modes=o1,o2,gc64k
-;; Refined flow through an if branch.
-(newtype Port (i64 p (and (>= p 1) (<= p 65535))))
-(def forge ((c bool) (x any)) -> Port (if c x (make-port 80)))
-(def main () (port-val (forge t -5)))

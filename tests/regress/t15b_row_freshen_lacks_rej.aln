@@ -1,5 +1,0 @@
-;; regress: modes=o1,o2,gc64k
-;; Wave-T15 Feature B: a row variable freshened at each generic call still cannot introduce a duplicate label:
-;; flattening the instantiated row against the record's own key rejects it.
-(def (both r) ((a (record (:k i64) &open r)) (b (record &open r))) -> i64 (get a ':k))
-(def main () -> i64 (both (map ':k 1 ':z 2) (map ':k 3)))

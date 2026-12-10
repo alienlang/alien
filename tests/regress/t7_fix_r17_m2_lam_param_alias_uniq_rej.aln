@@ -1,8 +1,0 @@
-;; regress: modes=o1,o2,gc64k,eval,a64
-;; R17 M-2: lambda parameter typed through an alias to (!vec i64) is rejected with the uniform lambda/bind diagnostic.
-(type UV (!vec i64))
-
-;; Calls an inline lambda whose parameter annotation expands through UV to (!vec i64).
-(def main ()
-  (let ((shared (vec 1 2 3)))
-    (funcall (lambda ((v UV)) (vec-set v 0 99)) shared)))

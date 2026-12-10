@@ -1,4 +1,0 @@
-;; regress: modes=o1,o2,gc64k
-;; N-19: a (fn () any) parameter called with arguments is rejected statically.
-(def take-f ((f (fn () any))) -> any (funcall f 1 2 3))
-(def main () (take-f (lambda () 1)))

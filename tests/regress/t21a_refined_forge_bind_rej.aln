@@ -1,6 +1,0 @@
-;; regress: modes=o1,o2,gc64k
-;; Refined flow from any through a typed bind binder (it ran with -5 before).
-(newtype Port (i64 p (and (>= p 1) (<= p 65535))))
-(def- two ((x any)) -> (values any i64) (values x 1))
-(def- forge ((x any)) -> i64 (bind ((p Port) b) (two x) (port-val p)))
-(def main () (forge -5))

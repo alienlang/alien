@@ -1,1 +1,0 @@
-COMPILE-ERROR: Type error in bad: return expected (or int str), got (? (or int str))

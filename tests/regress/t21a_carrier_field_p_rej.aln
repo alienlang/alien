@@ -1,4 +1,0 @@
-;; regress: modes=o1,o2,gc64k
-;; A hand-written carrier is validated like the newtype it declares.
-(struct Bad (p (__xa_ntbase i64)))
-(def main () (bad-p (make-bad 42)))

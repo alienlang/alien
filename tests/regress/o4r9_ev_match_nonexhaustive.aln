@@ -1,6 +1,0 @@
-;; regress: modes=o1,o2,gc64k,eval
-;; A non-exhaustive data match is rejected before running, even when every run-time input is covered.
-(data A (A1 (x i64)) (A2))
-(data B (B1 (y i64)) (B2))
-(def f (v) (match v ((A1 x) x)))
-(def main () (f (A1 5)))

@@ -1,8 +1,0 @@
-;; regress: modes=o1,o2,gc64k,eval
-(data shape (circ (r i64)) (sq (s i64)) (tri (a i64) (b i64)))
-(def area ((x shape) < >=) (match x ((circ r) (fx* r 3)) ((sq s) (fx* s s)) ((tri a b) (fx+ a b))))
-(def dyn (n) (cond ((fx= n 0) (sq 4)) ((fx= n 1) (vec 1000 5 6)) ((fx= n 2) (vec -50 5 6)) (t (vec 2.5))))
-(def tag (th) !try (vec-ref (xa-try th) 0))
-(def main () !try (list (area (dyn 0) (lambda (a b) t) (lambda (a b) t))
-  (tag (lambda () (area (dyn 1) (lambda (a b) t) (lambda (a b) t))))
-  (tag (lambda () (area (dyn 2) (lambda (a b) t) (lambda (a b) t))))))

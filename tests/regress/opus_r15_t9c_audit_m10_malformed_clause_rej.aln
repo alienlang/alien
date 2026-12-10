@@ -1,6 +1,0 @@
-;; regress: modes=o1,o2,gc64k,eval,a64
-;; Opus r15 audit M10: anything after a trait method's return type other than one effect clause and contract
-;; clauses is still refused.
-(trait (Ord a) (cmp ((x a) (y a)) -> i64 (ensures (>= result -1)) bogus))
-(impl (Ord i64) (def cmp ((x i64) (y i64)) -> i64 (- x y)))
-(def main () -> i64 (cmp 1 2))

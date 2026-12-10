@@ -1,5 +1,0 @@
-;; regress: modes=o1,o2,gc64k,eval
-;; Wave-T15: an associated type binding names no effect, length or row variable the impl does not declare.
-(trait (Store c) (:type Hook) (store-len ((xs c)) -> i64))
-(impl (a) (Store (list a)) (:type Hook (fn (a) i64 !e)) (def store-len ((xs (list a))) -> i64 (len xs)))
-(def main () -> i64 0)

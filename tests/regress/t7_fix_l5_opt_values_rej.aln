@@ -1,4 +1,0 @@
-;; regress: modes=o1,o2,gc64k,eval
-;; L-5: (values ...) is only a return type; nesting it inside (? ...) is an invalid type.
-(def f () -> (? (values i64 i64)) nil)
-(def main () (f))

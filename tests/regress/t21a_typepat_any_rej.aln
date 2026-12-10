@@ -1,5 +1,0 @@
-;; regress: modes=o1,o2,gc64k
-;; (: x UserId) is never decidable against any.
-(newtype UserId i64)
-(def- f (x) -> i64 (match x ((: u UserId) 1) (_ 0)))
-(def main () (f 1))

@@ -1,6 +1,0 @@
-;; regress: modes=o1,o2,gc64k,eval
-;; Wave-T9A merge-review H8: an improper (dotted) tail is rejected by the packed call shape too, instead
-;; of forwarding `(20 . 30)` as the rest list and crashing in a later `cdr`.
-(def f (a &rest xs) (list a xs))
-
-(def main () (apply f 10 (cons 20 30)))

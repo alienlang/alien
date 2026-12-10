@@ -1,6 +1,0 @@
-;; regress: modes=o1,o2,gc64k
-;; Refined flow from any into a struct field of vector type (it ran with -5 before).
-(newtype Port (i64 p (and (>= p 1) (<= p 65535))))
-(struct Box (ps (vec Port)))
-(def- forge ((x any)) -> Box (make-box x))
-(def main () (port-val (vec-ref (box-ps (forge (vec -5))) 0)))

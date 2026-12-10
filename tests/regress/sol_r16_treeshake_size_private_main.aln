@@ -1,9 +1,0 @@
-;; regress: modes=o1,o2,gc64k,a64
-
-;; A reachable but private xa-cli-main cannot replace the generic --call dispatcher.
-(def- xa-cli-main () -> i64
-  41)
-
-;; Require the generic CLI path even when the custom entry name appears in the program.
-(def main () -> i64
-  (fx+ (xa-cli-main) 1))

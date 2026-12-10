@@ -1,6 +1,0 @@
-;; regress: modes=o1,o2,gc64k
-;; R16 FBIP joins: a `cond` join with a shared arm is not unique, so binding it to a `!T` name is rejected.
-(def- f ((v !vec) (s vec) (c bool)) -> list
-  (let (((w !vec) (cond (c v) (t s))))
-    (list (vec-ref (vec-set w 0 9) 0) (vec-ref s 0))))
-(def main () (f (vec 1 2) (vec 3 4) nil))

@@ -1,5 +1,0 @@
-;; regress: modes=o1,o2,gc64k
-;; rev-1 R42 MED-1 (opus-2-r20): a typed pid is never a flat vector, so `vec-len` on it is a static error.
-(def- f ((p (pid i64))) -> i64 (vec-len p))
-
-(def main () -> i64 0)

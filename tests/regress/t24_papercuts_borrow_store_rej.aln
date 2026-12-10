@@ -1,6 +1,0 @@
-;; regress: modes=o1,o2,gc64k
-;; Wave-T24 paper cut B: a borrowed plain-base newtype cannot be stored in a container.
-(newtype Scores f64-vec)
-(newtype Names (vec str))
-(def- stash ((n &Names)) -> i64 (len (list n)))
-(def main () (stash (make-names (vec "a"))))

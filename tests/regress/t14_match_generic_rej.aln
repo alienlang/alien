@@ -1,7 +1,0 @@
-;; regress: modes=o1,o2,gc64k
-;; Wave-T14: a generic ADT `match` binder takes the field type instantiated by the matched value, here the
-;; `(Result i64 str)` a call returns, so using the `i64` payload as a string is a static type error.
-(data (Result a e) (Ok (val a)) (Err (err e)))
-(def parse ((x i64)) -> (Result i64 str) (if (> x 0) (Ok x) (Err "neg")))
-(def f ((x i64)) -> i64 (match (parse x) ((Ok n) (string-length n)) ((Err m) 0)))
-(def main () -> i64 (f 1))

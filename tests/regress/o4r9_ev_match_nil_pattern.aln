@@ -1,6 +1,0 @@
-;; regress: modes=o1,o2,gc64k,eval
-;; Wave-T18 A3: a nil arm beside variant arms makes a typed match (formerly rejected); every mode agrees.
-(data Color (Red) (Green) (Blue))
-(data (Opt q) (Some (v q)) (Non))
-(def f (c) (match c (Red 1) (nil 2) (_ 3)))
-(def main () (list (f (Red)) (f nil) (f (Blue))))

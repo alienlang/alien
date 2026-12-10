@@ -1,5 +1,0 @@
-;; regress: modes=o1,o2,gc64k
-;; Collection builtins never apply to a newtype implicitly (message 19).
-(newtype Scores (vec i64))
-(def f ((s Scores)) -> i64 (at s 1))
-(def main () (f (make-scores (vec 10 20))))

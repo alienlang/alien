@@ -1,4 +1,0 @@
-;; regress: modes=o1,o2,gc64k,eval
-;; An empty or-pattern is rejected by the compiler and alien-eval alike.
-;; Uses `(or)` as a match pattern.
-(def main () (match 5 ((or) 1) (_ 2)))

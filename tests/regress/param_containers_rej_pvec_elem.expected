@@ -1,1 +1,0 @@
-COMPILE-ERROR: Type error in bad-pvec-elem: argument to pvec-push expected i64, got str

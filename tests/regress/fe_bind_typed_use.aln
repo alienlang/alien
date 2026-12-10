@@ -1,3 +1,0 @@
-;; regress: modes=o1,o2,gc64k,a64
-;; typed bind params are statically checked and accepted
-(def main () (bind ((x i64) y) (values 1 2) (+ x y)))

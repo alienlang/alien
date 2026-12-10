@@ -1,8 +1,0 @@
-;; regress: modes=o1,o2,gc64k,eval
-;; Closed-world def- guard elision skips an exported def-: its i64 and raw-struct parameter guards stay for host
-;; `--call` arguments (tests/run_air_m4b_selftest.aln Section 18 passes bad ones); proven internal calls still work.
-(struct Pt (x f64) (y f64))
-(def- add1 ((x i64)) -> i64 (fx+ x 1))
-(def- read-pt ((p Pt)) -> f64 (pt-x p))
-(def main () (list (add1 41) (read-pt (make-pt 1.5 2.5))))
-(export add1 read-pt main)

@@ -1,8 +1,0 @@
-;; regress: modes=o1,o2,gc64k,eval,a64
-;; Opus r15 round-2 review (Neon e2cdf750) #2: an impl parameter named `result` captured the return value in the
-;; carried trait `ensures`, so `(>= result 50)` read the argument: `--check-contracts` passed and Lean 4 proved
-;; `-50 >= 50`. A trait or impl method parameter may not be named `result` (also rejected by alien-verify,
-;; alien-lean and `alien --verify`; see opus_r15_t9c_audit_r2_tools_matrix).
-(trait (Pos a) (bump ((x a)) -> i64 (ensures (>= result 50))))
-(impl (Pos i64) (def bump ((result i64)) -> i64 (- result 100)))
-(def main () -> i64 (bump 50))

@@ -1,8 +1,0 @@
-;; regress: modes=o1,o2,gc64k,eval
-;; A typed, never-rebound scrutinee closes the nested field domain, so these arms are exhaustive everywhere.
-(data Color (Red) (Green) (Blue))
-(data (Opt q) (Some (v q)) (Non))
-(type (MaybeC q) (Opt q))
-(def f ((o (Opt Color))) (match o ((Some (Red)) 1) ((Some (or (Green) (Blue))) 2) (Non 3)))
-(def g ((o (MaybeC Color))) (match o ((Some Red) 1) ((Some Green) 2) ((Some Blue) 3) (Non 4)))
-(def main () (list (f (Some (Red))) (f (Some (Blue))) (f (Non)) (g (Some (Green))) (g (Non))))

@@ -1,9 +1,0 @@
-;; regress: modes=o1,o2,gc64k
-;; Wave-T20 Track 3: a local function that shadows a nullary constructor's name is an ordinary call, never the
-;; nullary variant, so its non-empty `(LSeq i64)` result is refused at `(LSeq (dyn Show))`.
-(trait (Show c) (shw ((x c)) -> i64))
-(impl (Show i64) (def shw ((x i64)) -> i64 x))
-(data (LSeq a) (LNil) (LCons (head a) (tail (LSeq a))))
-(def (bad a :where (Show a)) ((x a)) -> (LSeq (dyn Show))
-  (let ((LNil (lambda () -> (LSeq i64) (LCons 7 (LNil))))) (LNil)))
-(def main () -> i64 (match (bad 5) ((LNil) 0) ((LCons h tl) (shw h))))

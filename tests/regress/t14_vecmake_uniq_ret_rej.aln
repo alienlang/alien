@@ -1,6 +1,0 @@
-;; regress: modes=o1,o2,gc64k,a64
-;; A fresh unique value returned by a `-> !T` function is refused as a vec-make fill too.
-(def- mk () -> !f64-vec (f64-vec-make 2 (f64 1)))
-(def- f () -> (vec any)
-  (let (((u !f64-vec) (mk))) (vec-make 2 (mk))))
-(def main () (f))

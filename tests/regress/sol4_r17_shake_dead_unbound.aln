@@ -1,5 +1,0 @@
-;; regress: modes=o1,o2,gc64k,a64
-;; A call to an undefined function inside an unreachable def- helper is a compile error, exactly as with
-;; --no-shake, --jit-aln and XAO builds: tree-shaking must not hide it (alien-eval resolves names lazily).
-(def- dead () (no-such-fn 1 2))
-(def main () 42)

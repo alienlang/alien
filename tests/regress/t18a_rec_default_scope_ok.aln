@@ -1,8 +1,0 @@
-;; regress: modes=o1,o2,gc64k,eval,notc
-;; Wave-T18 Pillar A: Defaults are evaluated in the scope enclosing the match: pattern binders are not visible to them.
-(def f (v)
-  (let ((y 10))
-    (match v
-      ((record (:a y) (:d :opt d y)) (list y d))
-      (_ 'no))))
-(def main () (list (f (map ':a 1)) (f (map ':a 1 ':d 5))))

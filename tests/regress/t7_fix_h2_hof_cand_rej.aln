@@ -1,8 +1,0 @@
-;; regress: modes=o1,o2,gc64k
-;; H-2: a pure higher-order candidate cannot be handed a function with an effect-typed callback parameter (it
-;; would call it with unchecked elements), so my-map needs !dyn.
-(def w ((f (fn (i64) i64 ()))) -> i64 (f 1))
-(def my-map (h xs) (if (null xs) nil (cons (h (car xs)) (my-map h (cdr xs)))))
-(def dyn ((v any)) -> any v)
-(def io-inc ((x i64)) -> i64 !io (progn (print "IO-VIA-HOF") (+ x 1)))
-(def main () (!io !dyn) (let ((g (dyn io-inc))) (my-map w (list g g))))

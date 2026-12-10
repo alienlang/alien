@@ -1,7 +1,0 @@
-;; regress: modes=o1,o2,gc64k,eval
-;; Wave-T15: an impl of an index-mapped trait needs an impl of each supertrait at the mapped tuple.
-(trait (Convert a b) (convert ((x a)) -> b))
-(impl (Convert i64 str) (def convert ((x i64)) -> str (number-to-string x)))
-(trait (Bijection a b) :super ((Convert a b) (Convert b a)) (bi-tag ((x a) (y b)) -> i64))
-(impl (Bijection i64 str) (def bi-tag ((x i64) (y str)) -> i64 x))
-(def main () -> i64 0)

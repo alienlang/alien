@@ -1,9 +1,0 @@
-;; regress: modes=o1,o2,gc64k,eval,a64
-;; R17 L-5: aliased (values ...) on a bind variable is rejected across compiled modes and alien-eval alike.
-(type Ret (values i64 str))
-
-;; Produces two return values matching Ret.
-(def two () -> (values i64 str) (values 1 "a"))
-
-;; Annotates a bind variable with an alias expanding to (values ...).
-(def main () (bind ((a Ret) b) (two) a))

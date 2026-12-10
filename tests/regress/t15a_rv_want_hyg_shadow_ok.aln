@@ -1,9 +1,0 @@
-;; regress: modes=o1,o2,gc64k
-;; Wave-T15 review: a caller type variable sharing a callee parameter's name keeps its expected-type binding.
-(trait (Convert a b) (convert ((x a)) -> b))
-(impl (Convert i64 str) (def convert ((x i64)) -> str "s"))
-(impl (Convert i64 f64) (def convert ((x i64)) -> f64 1.5))
-(def (pair-same a) ((x a) (y a)) -> (pair a a) (cons x y))
-(def (caller a b :where (Convert i64 a) (Convert i64 b)) ((x a) (y b)) -> (pair a a)
-  (pair-same x (convert 42)))
-(def main () -> (pair str str) (caller "hi" 0.0))

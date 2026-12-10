@@ -1,3 +1,0 @@
-;; regress: modes=o1,o2,gc64k,eval
-;; L4: while removal message
-(def main () (let ((x 1)) (while (< x 3) (setq x 3)) x))

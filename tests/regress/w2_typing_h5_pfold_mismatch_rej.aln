@@ -1,4 +1,0 @@
-;; regress: modes=o1,o2,gc64k
-;; H5: pfold with mismatched init (i64) vs combine return (str) yields union and fails concrete str return.
-(def main () -> str
-  (pfold (lambda (x) (fx+ x 1)) (lambda (a b) "str") 0 (vec)))

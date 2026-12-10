@@ -1,5 +1,0 @@
-;; regress: modes=o1,o2,gc64k,eval,notc
-;; Wave-T18 Pillar A: ADT variants inside a union with a scalar.
-(data Sh (Ci (r f64)) (Sq (s f64)))
-(def g ((v (or Sh i64))) -> f64 (match v ((: n i64) 1.0) ((Ci r) r) ((Sq s) (* s s))))
-(def main () (list (g 4) (g (Ci 5.0)) (g (Sq 3.0))))

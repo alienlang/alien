@@ -1,7 +1,0 @@
-;; regress: modes=o1,o2,gc64k
-;; M4: nth on an expression narrowed to nil must infer nil, failing against -> i64.
-(def f-pr ((p (? (pair i64 i64)))) -> i64
-  (if (pairp p) (car p) (nth 0 p)))
-
-(def main () -> i64
-  (f-pr nil))

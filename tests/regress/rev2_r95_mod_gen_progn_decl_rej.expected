@@ -1,1 +1,0 @@
-COMPILE-ERROR: Module error: generated definition `wrap-inner` in module ma conflicts with the one in top-level code

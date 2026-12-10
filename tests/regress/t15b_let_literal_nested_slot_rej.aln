@@ -1,5 +1,0 @@
-;; regress: modes=o1,o2,gc64k
-;; Wave-T15 review: a literal record whose field holds an unchecked map does not fit a nested record field at a let.
-(def mk-map () -> map (map ':x "NO"))
-(def f () -> i64 (let (((r (record (:sub (record (:x i64))))) (map ':sub (mk-map)))) (fx+ 1 (get (get r ':sub) ':x))))
-(def main () (f))

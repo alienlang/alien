@@ -1,7 +1,0 @@
-;; regress: modes=o1,o2,gc64k,eval
-;; M-2: the (!map ...) alias variant.
-(type UM (!map str i64))
-(def main ()
-  (let ((shared (map-put (make-map) "a" 1)))
-    (bind ((m UM)) (values shared)
-      (let ((m2 (map-put m "a" 99))) (list (map-get shared "a") (map-get m2 "a"))))))

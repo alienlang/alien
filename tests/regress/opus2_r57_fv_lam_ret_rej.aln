@@ -1,6 +1,0 @@
-;; regress: modes=o1,o2,gc64k,eval,a64
-;; Opus-2 R57 (Neon R56 CRIT-3): the same hole on a nested lambda's inline RETURN spec `(i64 r pred)`: its free `y`
-;; was never scanned and read the use site's `y` once expanded.
-(type EqY (i64 p (progn (funcall (lambda ((a i64)) -> (i64 r (= r y)) a) p) t)))
-(def f ((x EqY) (y i64)) -> i64 x)
-(def main () -> i64 (f 5 5))

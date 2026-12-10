@@ -1,1 +1,0 @@
-COMPILE-ERROR: Trait error: trait cl is not object safe: method dup mentions Self outside its receiver

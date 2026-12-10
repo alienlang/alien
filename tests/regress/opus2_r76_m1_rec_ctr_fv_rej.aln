@@ -1,5 +1,0 @@
-;; regress: modes=o1,o2,gc64k,eval,a64
-;; Opus-2 R76 (R75 MED-1): the same scan reads a record alias's container fields.
-(type BadRecCtr (record (:v (vec (i64 p (= p y))))))
-(def f ((x BadRecCtr) (y i64)) -> i64 1)
-(def main () -> i64 (f (map ':v (vec 5)) 99))

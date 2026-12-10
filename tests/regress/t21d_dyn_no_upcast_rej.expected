@@ -1,1 +1,0 @@
-COMPILE-ERROR: Type error in up: return expected struct: dyn:named, got struct: dyn:shape

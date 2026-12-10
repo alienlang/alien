@@ -1,1 +1,0 @@
-COMPILE-ERROR: Module error: generated definition `box-x` in module mb conflicts with the one in module ma

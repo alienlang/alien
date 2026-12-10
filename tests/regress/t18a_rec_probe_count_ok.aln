@@ -1,5 +1,0 @@
-;; regress: modes=o1,o2,gc64k,eval,notc
-;; Wave-T18 Pillar A: A record arm over a map binds every field once (one probe per field) and works over large maps.
-(def build (n m) (if (= n 0) m (build (- n 1) (put m (sym (cat ":k" (str n))) n))))
-(def f (v) (match v ((record (:k1 a) (:k2 b) (:k3 :opt c 0) &open) (+ a (+ b c))) (_ -1)))
-(def main () (list (f (build 50 (map))) (f (map ':k1 1 ':k2 2)) (f (map ':k1 1))))

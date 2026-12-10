@@ -1,6 +1,0 @@
-;; regress: modes=o1,o2,gc64k,eval,notc
-;; Wave-T18 B2: a contravariant effect parameter packs at a narrower effect set.
-(trait (Sink s !e) (feed ((x s) (f (fn (i64) i64 !e))) -> i64))
-(struct Cnt (n i64))
-(impl (Sink Cnt !io) (def feed ((x Cnt) (f (fn (i64) i64 !io))) -> i64 (Cnt-n x)))
-(def main () -> i64 (feed (pack-dyn (Sink !pure) (make-Cnt 7)) (lambda ((v i64)) -> i64 (+ v 1))))

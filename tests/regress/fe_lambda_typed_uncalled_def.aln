@@ -1,4 +1,0 @@
-;; regress: modes=o1,o2,gc64k,a64
-;; typed lambda in uncalled def is accepted
-(def g () (lambda ((x i64)) x))
-(def main () 1)

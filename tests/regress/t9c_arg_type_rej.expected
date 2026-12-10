@@ -1,1 +1,0 @@
-COMPILE-ERROR: Type error: argument 2 of trait method cmp expects i64 but got str

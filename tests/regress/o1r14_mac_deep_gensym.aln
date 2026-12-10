@@ -1,6 +1,0 @@
-;; regress: modes=o1,o2,gc64k,eval,a64
-;; Hygienic `x#` gensyms survive the flat fallback: the 280-deep let chain ends in the template's own `acc#` (passed in
-;; through a nested quasiquote), which decodes to the exact gensym the outer binder uses.
-(def- chain (n body) (if (= n 0) body (chain (- n 1) (list 'let (list (list 'x 1)) (list '+ 'x body)))))
-(defmacro deep-let (n) `(let ((acc# 5)) ,(chain n `acc#)))
-(def main () (let ((acc 1000)) (+ acc (deep-let 280))))

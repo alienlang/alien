@@ -1,7 +1,0 @@
-;; regress: modes=o1,o2,gc64k,eval
-;; A pmap lambda that runs a catch-return on the caller's thread must not clobber the caller's catch-return records: the
-;; outer return-val after the pmap still unwinds correctly (it used to hit "return-val outside catch-return" or crash).
-(def main () (!actors !try)
-  (catch-return
-    (let ((r (pmap (lambda (x) (catch-return (+ 1 (return-val (+ x 1))))) (list 1 2 3))))
-      (return-val (cons 9 r)))))

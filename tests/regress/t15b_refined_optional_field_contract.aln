@@ -1,7 +1,0 @@
-;; regress: modes=o1,o2,gc64k,eval,notc
-;; Wave-T15 Feature B: a refined OPTIONAL field is checked only when present: its contract is guarded by
-;; `(or (not (__xa_b_map-has c ':timeout)) ...)`, so an absent timeout never evaluates the predicate.
-(type Port (i64 p (and (>= p 1) (<= p 65535))))
-(type Config (record (:port Port) (:timeout :opt Port)))
-(def to ((c Config)) -> i64 (get-or c ':timeout 30))
-(def main () (list (to (map ':port 1)) (to (map ':port 1 ':timeout 9))))

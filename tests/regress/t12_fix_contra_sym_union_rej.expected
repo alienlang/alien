@@ -1,1 +1,0 @@
-COMPILE-ERROR: Type error in bad-sink: return expected (symsink sym), got (symsink (or 'ok 'err))

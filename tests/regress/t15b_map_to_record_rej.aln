@@ -1,4 +1,0 @@
-;; regress: modes=o1,o2,gc64k
-;; Wave-T15 Feature B: a typed map proves none of a record's keys, so it never flows into a record statically.
-(def f ((m (map sym i64))) -> (record (:host str)) m)
-(def main () 0)

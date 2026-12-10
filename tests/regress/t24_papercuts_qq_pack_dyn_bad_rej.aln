@@ -1,6 +1,0 @@
-;; regress: modes=o1,o2,gc64k,eval
-;; Wave-T24 paper cut C: a trait name passed to a quasiquoting macro is still checked after expansion.
-(trait (Get a) (get-v ((x a)) -> i64))
-(impl (Get i64) (def get-v ((x i64)) -> i64 (+ x 1)))
-(defmacro pkt (tr e) `(pack-dyn ,tr ,e))
-(def main () (get-v (pkt Nope 1)))

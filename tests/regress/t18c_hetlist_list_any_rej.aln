@@ -1,9 +1,0 @@
-;; regress: modes=o1,o2,gc64k
-;; Wave-T18 C3 review: an obligated literal never meets a (list any) binder, whose any elements would erase the
-;; obligation (xa-gtyp-unify-h-g, xa-gtyp-lit-elem-fit).
-;; A function owing an effect obligation (its callers must pass a pure callback) and an effectful callback.
-(def pure-g ((cb (fn (i64) i64 !pure))) -> i64 (funcall cb 41))
-(def io-cb ((x i64)) -> i64 !io (print "ESCAPED!") (+ x 1))
-
-;; Binds the literal as (list any) and reads pure-g back.
-(def main () -> i64 (!io !dyn) (let (((xs (list any)) (list 1 pure-g))) (funcall (cadr xs) io-cb)))

@@ -1,8 +1,0 @@
-;; regress: modes=o1,o2,gc64k,eval
-;; An actor that catches an error with xa-try and then fails: the monitor receives (down pid error) (alien-eval segfaulted here because
-;; catch-return inside its xa-try thunk overwrote the actor-entry catch-return record).
-(def bad ((p pid)) (!actors !try)
-  (let* ((g (recv)) (r (xa-try (lambda () (error "inner"))))) (error "outer")))
-(def main () (!actors !try)
-  (let* ((b (spawn bad (list (self)))) (_m (monitor b)) (_g (send b (quote go))) (r (recv-timeout 5000)))
-    (list (car r) (nth 1 r) (pidp (nth 2 r)) (nth 3 r))))

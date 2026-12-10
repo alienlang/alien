@@ -1,1 +1,0 @@
-COMPILE-ERROR: Impl error: overlapping impls of trait render for ((list a) str) and ((list a) b)

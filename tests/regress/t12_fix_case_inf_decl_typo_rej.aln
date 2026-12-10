@@ -1,5 +1,0 @@
-;; regress: modes=o1,o2,gc64k
-;; Wave-T12 fix (Opus-2 R55) boundary: a DECLARED closed union of two or more members keeps the typo check even
-;; under a catch-all, so `((geet) 2)` still fails instead of silently never matching.
-(def route ((m (or 'get 'post))) -> i64 (case m ((get) 1) ((geet) 2) (t 0)))
-(def main () -> (list i64) (list (route 'get)))

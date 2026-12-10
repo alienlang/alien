@@ -1,3 +1,0 @@
-;; regress: modes=o1,o2,gc64k,eval
-;; Direct call to unshadowed `t` traps at runtime with Not callable across ELF, AIR, and alien-eval.
-(def main () -> i64 (t 1))

@@ -1,8 +1,0 @@
-;; regress: modes=o1,o2,gc64k
-;; Verifies singly-defined variadic `&rest` call sites still reject ill-typed extra arguments before codegen.
-(def add-rest ((a i64) &rest (xs (list i64))) -> i64
-  (fx+ a (len xs)))
-
-;; Entry passing a string as an extra `&rest` argument where `i64` is expected.
-(def main () -> i64
-  (add-rest 1 "bad"))

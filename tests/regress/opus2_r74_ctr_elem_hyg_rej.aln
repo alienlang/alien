@@ -1,8 +1,0 @@
-;; regress: modes=o1,o2,gc64k,eval,a64
-;; Opus-2 R74 (Wave-T18D x Wave-T12): a container whose element type is a refined alias runs the alias's predicate on
-;; every element at the use site, so a parameter `even-p` there would answer the element check; both tools reject the
-;; binder as they reject `(x Even)` beside the same parameter.
-(def even-p ((n i64)) -> bool (fx= (fxmod n 2) 0))
-(type Even (i64 p (even-p p)))
-(def f ((even-p (fn (i64) bool)) (v (vec Even))) -> i64 (len v))
-(def main () -> i64 (f (lambda ((n i64)) -> bool t) (vec 1 3)))

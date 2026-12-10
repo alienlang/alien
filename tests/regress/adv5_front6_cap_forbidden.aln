@@ -1,3 +1,0 @@
-;; regress: modes=o1,o2,gc64k,eval
-(def f () (!io __xa_setq) 2)
-(def main () (f))

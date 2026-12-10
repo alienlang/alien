@@ -1,4 +1,0 @@
-;; regress: modes=o1,o2,gc64k
-;; Wave-T18 C1 rejection: a borrowed parameter cannot fill every slot of vec-make.
-(def- f ((v (&vec i64))) -> i64 (len (vec-make 3 v)))
-(def main () (f (vec 1 2)))

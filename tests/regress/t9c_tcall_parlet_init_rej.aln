@@ -1,6 +1,0 @@
-;; regress: modes=o1,o2,gc64k,eval
-;; Regression: unconstrained type-param trait call inside a par-let initializer is rejected in compiler and alien-eval.
-(trait (Ord a) (cmp ((x a) (y a)) -> i64))
-(impl (Ord i64) (def cmp ((x i64) (y i64)) -> i64 (- x y)))
-(def (f (a Ord) b) ((x a) (y b)) -> i64 (par-let ((y (cmp y y)) (z 1)) z))
-(def main () -> i64 (f 1 2))

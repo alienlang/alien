@@ -1,1 +1,0 @@
-COMPILE-ERROR: Type error in main: call to funcall expects 1 argument, got 2

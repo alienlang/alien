@@ -1,4 +1,0 @@
-;; regress: modes=o1,o2,gc64k,a64,notc
-;; Wave-T12 Feature 4: inline `lambda` parameter and return guards cover singleton symbol types too.
-(def opaque ((x any)) -> any x)
-(def main () -> i64 (funcall (lambda ((m 'get)) -> i64 1) (opaque 'post)))

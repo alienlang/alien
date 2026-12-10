@@ -1,1 +1,0 @@
-COMPILE-ERROR: Borrow error: par-let branch 1 cannot consume or update the outer unique variable v; par-let branches may only read it

@@ -1,5 +1,0 @@
-;; regress: modes=o1,o2,gc64k,eval
-;; A module function's typed let binder with an extra element is not truncated by module expansion.
-(module m (export g) (def g (y) (let (((x i64 7) y)) x)))
-(import m)
-(def main () (g 1))

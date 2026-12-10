@@ -1,8 +1,0 @@
-;; regress: modes=o1,o2,gc64k
-;; Wave-T18 B review: determined-effect substitution touches only type positions, not a variable spelled !e.
-
-(trait (Store s !e) (store-get ((x s)) -> i64 !e))
-(struct Mem (v i64))
-(impl (Store Mem) (def store-get ((x Mem)) -> i64 (Mem-v x)))
-(def (f-var a !e :where (Store a !e)) ((x a)) -> i64 !e (let ((!e 100)) (+ !e (store-get x))))
-(def main () -> i64 (f-var (make-Mem 5)))

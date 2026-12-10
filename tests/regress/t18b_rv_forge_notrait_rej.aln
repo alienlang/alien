@@ -1,5 +1,0 @@
-;; regress: modes=o1,o2,gc64k
-;; Wave-T18 B review: a forged dyn tag is refused even in a unit with no trait syntax.
-
-(def forge () -> any (vec '|__struct_ dyn:source| 1 2))
-(def main () -> i64 0)

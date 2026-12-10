@@ -1,7 +1,0 @@
-;; regress: modes=o1,o2,gc64k,a64
-;; Wave-T11 traits v2: a default method may not repeat the name of another method of the same trait.
-(trait (Ord a)
-  (cmp ((x a) (y a)) -> i64)
-  (def cmp ((x a) (y a)) -> i64 0))
-(impl (Ord i64) (def cmp ((x i64) (y i64)) -> i64 (- x y)))
-(def main () -> i64 (cmp 1 2))

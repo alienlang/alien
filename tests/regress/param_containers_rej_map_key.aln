@@ -1,3 +1,0 @@
-;; regress: modes=o1,o2,gc64k
-(def bad-map ((m (map str i64))) -> (map str i64) (map-put m 123 456))
-(def main () (bad-map (make-map)))

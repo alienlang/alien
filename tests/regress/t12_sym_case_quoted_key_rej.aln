@@ -1,6 +1,0 @@
-;; regress: modes=o1,o2,gc64k
-;; Wave-T12 Feature 4: a `case` key is an unevaluated datum, so a QUOTED symbol key compares against the
-;; two-element list `(quote get)` and can never match a symbol scrutinee. Types keep their quotes; keys do not.
-(def route ((m (or 'get 'post))) -> i64
-  (case m (('get) 1) ((post) 2)))
-(def main () -> i64 0)

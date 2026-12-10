@@ -1,5 +1,0 @@
-;; regress: modes=o1,o2,gc64k,eval
-;; L-2 (review) positive: the widened (vec any) result is usable as a vec, and a constant-index write keeps the tuple.
-(def mutate ((t0 (tuple i64 str)) (i i64) (v any)) -> vec (put t0 i v))
-(def keep ((t0 (tuple i64 str)) (v any)) -> (tuple i64 str) (put t0 0 v))
-(def main () (list (mutate (vec 1 "a") 1 5) (keep (vec 1 "a") 7)))

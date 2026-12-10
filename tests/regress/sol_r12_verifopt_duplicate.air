@@ -1,3 +1,0 @@
-(air-module sample
-  (func repeated () -> val (block entry () (ret nil)))
-  (func repeated () -> val (block entry () (ret nil))))

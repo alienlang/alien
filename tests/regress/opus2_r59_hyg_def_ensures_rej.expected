@@ -1,1 +1,0 @@
-COMPILE-ERROR: Type error: refinement predicate expanded in lambda calls result, which a local binding of the same name shadows there; rename that local

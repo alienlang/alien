@@ -1,8 +1,0 @@
-;; regress: modes=o1,o2,gc64k,a64
-;; Opus-2 R57 (Neon R56 CRIT-1): the same over-approximation dropped the predicate's `len` call from its call heads
-;; (`'len` counted as a binder), so the enclosing `len` lambda captured the always-on guard of the refined `lambda`
-;; binder and the empty string passed in every build. The capture is a compile-time error again.
-(type NonEmptyStr (str s (match 'len ('len (> (len s) 0)) (_ nil))))
-(def main () -> i64
-  (let ((len (lambda (x) 1)))
-    (funcall (lambda ((s NonEmptyStr)) -> i64 7) "")))

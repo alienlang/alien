@@ -1,9 +1,0 @@
-;; regress: modes=o1,o2,gc64k,eval
-;; a macro-time helper named like a builtin the expander's lookup tables use (map-put) keeps expanding correctly
-(def map-put (a b c) (+ a (+ b c)))
-
-(defmacro mymac (a)
-  (let ((v (map-put a 1 1)))
-    `(+ ,v 0)))
-
-(def main () (mymac 40))

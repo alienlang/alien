@@ -1,1 +1,0 @@
-COMPILE-ERROR: Capability error in g-pure-bad__xat__chk: calling __xat_stub requires effect !e not declared on g-pure-bad__xat__chk

@@ -1,9 +1,0 @@
-;; regress: modes=o1,o2,gc64k,eval,a64
-;; Opus R16 merge review MEDIUM-1a: a `let*` initializer sees only the binders written before it, so the call in
-;; the first initializer is still a call of the module's unqualified import and captures the trait method.
-(trait (Foo a) (bar ((x a)) -> i64))
-(impl (Foo i64) (def bar ((x i64)) -> i64 (+ x 1)))
-(module mb (export bar) (def bar ((x i64)) -> i64 (+ x 100)))
-(module mc (export f) (import mb) (def f () -> i64 (let* ((y (bar 5)) (bar 0)) (+ y bar))))
-(import mc)
-(def main () -> (list i64) (list (f) (bar 5)))

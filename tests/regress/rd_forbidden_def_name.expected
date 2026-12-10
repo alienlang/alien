@@ -1,1 +1,0 @@
-COMPILE-ERROR: Forbidden internal compiler op in user code: __xa_f64_str

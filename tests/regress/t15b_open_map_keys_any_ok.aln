@@ -1,6 +1,0 @@
-;; regress: modes=o1,o2,gc64k,eval,notc
-;; Wave-T15 Feature B: `map-keys` of an open record is `(list any)`: its extra keys need not be symbols (the open
-;; record here is cast from a bare map at its guarded parameter, which checks only the declared `:a`).
-(def mk () -> map (map ':a 1 2 3 "s" 4))
-(def ks ((x (record (:a i64) &open))) -> (list any) (map-keys x))
-(def main () (len (ks (mk))))

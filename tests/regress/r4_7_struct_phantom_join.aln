@@ -1,9 +1,0 @@
-;; regress: modes=o1,o2,gc64k,a64
-(struct (Tag a) (n i64))
-;; The fresh Tag leaves the phantom payload free to match the other arm's payload.
-(def pick (flag (value (Tag i64)))
-  (if flag (make-Tag 17) value))
-;; Require a string tag to test the result type inferred for pick.
-(def needs-string ((value (Tag str))) (Tag-n value))
-;; Exercise the incompatible call through the normal entry point.
-(def main () (needs-string (pick nil (make-Tag 42))))

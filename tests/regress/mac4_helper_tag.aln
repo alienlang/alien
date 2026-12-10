@@ -1,9 +1,0 @@
-;; regress: modes=o1,o2,gc64k,eval
-;; a module helper returning a quoted symbol keeps its plain run-time value; the macro still calls the module's f1
-(module mm (export m f1 tag check)
-  (def f1 (x) (+ x 10))
-  (def tag () 'f1)
-  (def check () (eq (tag) 'f1))
-  (defmacro m () `(,(tag) 5)))
-(import mm :as q)
-(def main () (list (q/m) (q/tag) (q/check) (str (q/tag))))

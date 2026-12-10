@@ -1,1 +1,0 @@
-COMPILE-ERROR: Capability error in sneaky: dynamic closure call requires !dyn

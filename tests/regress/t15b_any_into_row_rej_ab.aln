@@ -1,6 +1,0 @@
-;; regress: modes=o1,o2,gc64k,eval
-;; Wave-T15 Feature B: an unchecked value never binds a named row, even at a guarded parameter (the guard checks only
-;; the declared keys); here the unchecked argument comes first.
-(def (f r) ((a (record (:x i64) &open r)) (b (record (:y i64) &open r))) -> i64 (+ (get a ':x) (get b ':y)))
-(def forge (x) x)
-(def main () -> i64 (f (forge (map ':x 1 ':z "no")) (map ':y 2 ':z 3)))

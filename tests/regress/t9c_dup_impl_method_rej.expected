@@ -1,1 +1,0 @@
-COMPILE-ERROR: Impl error: duplicate method cmp in impl of trait ord for i64

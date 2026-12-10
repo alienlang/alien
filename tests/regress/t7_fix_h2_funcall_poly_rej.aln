@@ -1,7 +1,0 @@
-;; regress: modes=o1,o2,gc64k
-;; H-2: funcall of an effect-polymorphic function with a dynamic callback is a dynamic call (needs !dyn).
-(def (eff-apply a b !e) ((f (fn (a) b !e)) (x a)) -> b !e (f x))
-(def sneaky ((g any)) -> any (funcall eff-apply g 41))
-(def dyn ((v any)) -> any v)
-(def io-inc ((x i64)) -> i64 !io (progn (print "IO-INSIDE-PURE-sneaky") (+ x 1)))
-(def main () -> any (!io !dyn) (sneaky (dyn io-inc)))

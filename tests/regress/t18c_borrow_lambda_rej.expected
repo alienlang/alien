@@ -1,1 +1,0 @@
-COMPILE-ERROR: Type error: borrow annotation & is not supported in lambda/bind

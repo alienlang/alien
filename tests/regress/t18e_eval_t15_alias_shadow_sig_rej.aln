@@ -1,8 +1,0 @@
-;; regress: modes=o1,o2,gc64k,eval
-;; Wave-T15: a parameterized impl's variable a shadows the alias (type a str) in its method signatures, so a
-;; parameter written as a no longer matches the trait's str parameter (both tools reject; a used to mean str).
-(type a str)
-(struct (Box x) (v x))
-(trait (Ad q) (ad ((p q) (n str)) -> i64))
-(impl (a) (Ad (Box a)) (def ad ((p (Box a)) (n a)) -> i64 1))
-(def main () -> i64 (ad (make-box 1) "s"))

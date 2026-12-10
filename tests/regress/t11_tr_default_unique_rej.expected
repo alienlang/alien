@@ -1,1 +1,0 @@
-COMPILE-ERROR: Trait error: uniqueness annotation ! is not supported in the signature of method lt of trait ord

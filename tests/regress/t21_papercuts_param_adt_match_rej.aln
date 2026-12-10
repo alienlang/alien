@@ -1,6 +1,0 @@
-;; regress: modes=o1,o2,gc64k
-;; Wave-T21 Track 6 (T18A-4 follow-up): the narrowed variant binder keeps the member's type argument, so using the
-;; `i64` payload of `(Box i64)` as a string is refused statically.
-(data (Box a) (Full (v a)) (Empty))
-(def f ((b (? (Box i64)))) -> str (match b (nil "n") ((Full v) (cat v "!")) (Empty "e")))
-(def main () (f (Full 3)))

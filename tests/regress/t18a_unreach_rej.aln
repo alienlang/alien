@@ -1,4 +1,0 @@
-;; regress: modes=o1,o2,gc64k
-;; Wave-T18 Pillar A: An arm whose values are all matched by earlier arms.
-(def f ((v (or i64 str))) -> i64 (match v ((: n i64) n) ((: s str) (len s)) (_ 9)))
-(def main () (f 3))

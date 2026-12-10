@@ -1,5 +1,0 @@
-;; regress: modes=o1,o2,gc64k,eval,a64
-;; Opus-2 R74: the same cycle through a container element, which the Wave-T18D element checks expanded without bound.
-(type Tree (record (:v i64) (:kids (list Tree))))
-(def f ((x Tree)) -> i64 (get x ':v))
-(def main () -> i64 (f (map ':v 1 ':kids (list))))

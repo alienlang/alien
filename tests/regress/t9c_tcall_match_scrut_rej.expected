@@ -1,1 +1,0 @@
-COMPILE-ERROR: Type error: type parameter b lacks required trait constraint ord

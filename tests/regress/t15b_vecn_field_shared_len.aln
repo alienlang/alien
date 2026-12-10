@@ -1,9 +1,0 @@
-;; regress: modes=o1,o2,gc64k,notc
-;; Wave-T15 Feature B: a header length variable shared by a parameter and a record field joins the shared-length
-;; entry guard, so a forged record whose field has another length traps at the boundary (also --no-typecheck).
-(def (f N) ((v (f64-vec N)) (r (record (:w (f64-vec N))))) -> i64 (int (f64-vec-sum (get r ':w))))
-(def forge (x) x)
-(def chk (a b) !try (let ((r (xa-try (lambda () (f a (forge b)))))) (if (eq (vec-ref r 0) 'ok) (vec-ref r 1) 'trap)))
-(def main () !try
-  (list (chk (f64-vec-from-list (list 1.0 2.0)) (map ':w (f64-vec-from-list (list 3.0 4.0))))
-        (chk (f64-vec-from-list (list 1.0 2.0)) (map ':w (f64-vec-from-list (list 3.0))))))

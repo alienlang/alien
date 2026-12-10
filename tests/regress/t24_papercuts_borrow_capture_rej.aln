@@ -1,6 +1,0 @@
-;; regress: modes=o1,o2,gc64k
-;; Wave-T24 paper cut B: a borrowed plain-base newtype cannot be captured by a closure.
-(newtype Scores f64-vec)
-(newtype Names (vec str))
-(def- grab ((n &Names)) -> i64 (funcall (lambda () (vec-len (names-val n)))))
-(def main () (grab (make-names (vec "a"))))

@@ -1,4 +1,0 @@
-#!/bin/sh
-# macOS userland emulation stub: BSD realpath has no -m.
-for a in "$@"; do case $a in -m|-*m*) echo "realpath: illegal option -- m" >&2; exit 1;; esac; done
-exec /opt/gnu/realpath "$@"

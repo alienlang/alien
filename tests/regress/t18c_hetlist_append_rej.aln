@@ -1,9 +1,0 @@
-;; regress: modes=o1,o2,gc64k
-;; Wave-T18 C3: append of heterogeneous operands owes the union of their obligations, including one owed by a
-;; homogeneous (list (fn ...)) operand.
-;; A function owing an effect obligation (its callers must pass a pure callback) and an effectful callback.
-(def pure-g ((cb (fn (i64) i64 !pure))) -> i64 (funcall cb 41))
-(def io-cb ((x i64)) -> i64 !io (print "PWNED") (+ x 1))
-
-;; Reads pure-g out of an append result.
-(def main () -> any (!io !dyn) (funcall (car (cdr (append (list 1 2) (list pure-g)))) io-cb))

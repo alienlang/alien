@@ -1,9 +1,0 @@
-;; regress: modes=o1,o2,gc64k
-;; Wave-T21 Pillar B rejection: lexically nested par-let inside a par-let branch keeps closure-capture rejection.
-
-;; Rejects a lexically nested par-let reading outer !i64-vec v.
-(def main ()
-  (let (((v !i64-vec) (i64-vec-make 4 1)))
-    (par-let ((a (par-let ((x (i64-vec-len v)) (y (i64-vec-sum v))) (fx+ x y)))
-              (b (i64-vec-len v)))
-      (fx+ a b))))

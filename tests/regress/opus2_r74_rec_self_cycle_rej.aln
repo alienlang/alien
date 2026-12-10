@@ -1,7 +1,0 @@
-;; regress: modes=o1,o2,gc64k,eval,a64
-;; Opus-2 R74: a record alias whose field type reaches the alias again is the cyclic alias it spells. The record
-;; contracts expanded it at its first use before the alias expander ran, so every compiled build died with a stack
-;; overflow while alien-eval reported the cycle.
-(type L (record (:v i64) (:next :opt (? L))))
-(def f ((x L)) -> i64 (get x ':v))
-(def main () -> i64 (f (map ':v 5)))

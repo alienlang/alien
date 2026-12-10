@@ -1,1 +1,0 @@
-COMPILE-ERROR: get-or would widen (fn ((fn (i64) i64)) i64), which owes an effect obligation, to any

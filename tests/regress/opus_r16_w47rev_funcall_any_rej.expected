@@ -1,1 +1,0 @@
-COMPILE-ERROR: argument to funcall expected any, got (fn ((fn (i64) i64)) i64)

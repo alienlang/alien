@@ -1,5 +1,0 @@
-;; regress: modes=o1,o2,gc64k
-;; rev-1 R42 MED-1 (opus-2-r20): `(or nil i64 str)` is `(? (or i64 str))`, so `len` on it is rejected the same way.
-(def- f ((x (or nil i64 str))) -> i64 (len x))
-
-(def main () -> i64 (f "abc"))

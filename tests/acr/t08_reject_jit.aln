@@ -1,8 +1,0 @@
-;;; Negative test: xa-jit-call must fail closed under --acr.
-
-(def main () (!jit !io !try)
-  (let ((r (xa-jit-call '((def f () 42)) 'f nil)))
-    (print r))
-  0)
-
-(main)

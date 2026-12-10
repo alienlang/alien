@@ -1,7 +1,0 @@
-;; regress: modes=o1,o2,gc64k,eval,a64
-;; Opus-2 R76 (R75 HIGH-3): alien-eval walks a definition's `(? (vec E))` return like the compiler, so the refined `let`
-;; in its element spec cannot call the parameter `even-p` there either.
-(def even-p ((n i64)) -> bool (fx= (fxmod n 2) 0))
-(type Even (i64 p (even-p p)))
-(def g ((even-p (fn (i64) bool)) (x i64)) -> (? (vec (i64 q (let (((z Even) q)) t)))) (vec x))
-(def main () -> i64 (len (g (lambda ((n i64)) -> bool t) 1)))

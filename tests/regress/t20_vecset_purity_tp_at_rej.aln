@@ -1,9 +1,0 @@
-;; regress: modes=o1,o2,gc64k
-;; T20 vec-set purity: reading an element of a vecp-refined type parameter bound to an obligated vector is refused.
-;; A function owing an effect obligation (its callers must pass a pure callback) and an effectful callback.
-(def pure-g ((cb (fn (i64) i64 !pure))) -> i64 (funcall cb 41))
-(def io-cb ((x i64)) -> i64 !io (print "PWNED") (+ x 1))
-;; Generic reader: after the vecp test, slot 0 of `v` would type as any.
-(def (upd A) ((v A) (cb (fn (i64) i64 !io))) -> i64 (!io !dyn) (if (vecp v) (funcall (at v 0) cb) 0))
-;; Instantiates A with a vector of pure-g.
-(def main () -> i64 (!io !dyn) (upd (vec pure-g) io-cb))

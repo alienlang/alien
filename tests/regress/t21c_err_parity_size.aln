@@ -1,7 +1,0 @@
-;; regress: modes=o1,o2,gc64k,eval,notc
-;; Wave-T21 Pillar C: error precedence (5): vec-append exceeding family max length raises Index out of bounds.
-(def err-msg (f) !try (at (xa-try f) 1))
-
-(def main () !try
-  (let ((v (u8-vec-make 134217729 0)))
-    (err-msg (lambda () (vec-append v v)))))

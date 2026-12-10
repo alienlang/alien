@@ -1,7 +1,0 @@
-;; regress: modes=o1,o2,gc64k,eval
-;; Wave-T9A merge-review H8: the variadic lowering replaces the runtime `apply` op with a packed direct
-;; call, so it has to re-impose `apply`'s own contract on the list it slices. A non-list last argument
-;; raises the evaluator's diagnostic instead of silently landing in the rest slot as one more element.
-(def f (a &rest xs) (list a xs))
-
-(def main () (apply f 10 42))

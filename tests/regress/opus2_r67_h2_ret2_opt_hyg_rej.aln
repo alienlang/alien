@@ -1,6 +1,0 @@
-;; regress: modes=o1,o2,gc64k,eval,a64
-;; Opus-2 R67 (R66 HIGH-2): the same through a nullable head, `-> ((? (i64 q ...)) pred)`.
-(def even-p ((n i64)) -> bool (fx= (fxmod n 2) 0))
-(type Even (i64 p (even-p p)))
-(def f ((even-p (fn (i64) bool)) (x (? i64))) -> ((? (i64 q (= (let (((w Even) q)) w) q))) (or (null result) (> result 0))) x)
-(def main () -> (? i64) (f (lambda ((z i64)) -> bool t) 3))

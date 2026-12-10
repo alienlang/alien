@@ -1,8 +1,0 @@
-;; regress: modes=o1,o2,gc64k
-;; Wave-T9A fix: a branch join of two heterogeneous list literals records the element types of both arms, so
-;; the join is rejected as `(list (or i64 str))` once one arm holds a symbol and a float.
-(def f ((xs (list (or i64 str)))) -> i64 (len xs))
-
-(def main ((c bool)) -> i64
-  (let ((v (if c (list 1 "a") (list 'x 2.5))))
-    (f v)))

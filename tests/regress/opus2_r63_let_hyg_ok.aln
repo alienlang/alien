@@ -1,9 +1,0 @@
-;; regress: modes=o1,o2,gc64k,eval,a64
-;; Opus-2 R63 (Wave-T14-6 x R55 hygiene) negative space: a parallel `let` checks each binder inside its own
-;; initializer, where no sibling is bound, so a sibling `even-p` is no capture, and a `let*` binder bound after the
-;; checked one is not in scope of its check either.
-(def even-p ((n i64)) -> bool (fx= (fxmod n 2) 0))
-(type Even (i64 p (even-p p)))
-(def f ((k i64)) -> i64 (let (((x Even) 4) (even-p 5)) (+ x even-p)))
-(def g ((k i64)) -> i64 (let* (((x Even) 2) (even-p 1)) (+ x even-p)))
-(def main () -> i64 (+ (f 1) (g 1)))

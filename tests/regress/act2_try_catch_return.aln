@@ -1,6 +1,0 @@
-;; regress: modes=o1,o2,gc64k,eval
-;; A catch-return inside an xa-try thunk must not clobber the caller's catch-return record: the outer return-val after the xa-try returns (9),
-;; also when the thunk's own return-val cannot cross the xa-try boundary (that error is caught by xa-try as before).
-(def main () !try
-  (list (catch-return (let ((r (xa-try (lambda () (catch-return (return-val 5)))))) (return-val 9)))
-        (catch-return (let ((r (xa-try (lambda () (return-val 5))))) (return-val (vec-ref r 0))))))

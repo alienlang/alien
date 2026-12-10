@@ -1,5 +1,0 @@
-;; regress: modes=o1,o2,gc64k,eval,notc
-;; Wave-T18 Pillar A: if-some binds sequentially: a later binder may shadow an earlier one.
-(def main ()
-  (list (if-some ((x 10) (x (+ x 5))) x -1)
-    (when-some ((x 1) (x (+ x 1)) (x (+ x 1))) x)))

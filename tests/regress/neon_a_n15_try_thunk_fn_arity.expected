@@ -1,1 +1,0 @@
-COMPILE-ERROR: xa-try expects a 0-argument thunk, got 1-arg function

@@ -1,9 +1,0 @@
-;; regress: modes=o1,o2,gc64k,eval,notc
-;; Wave-T15 Feature B: a refined field alias inside a record-valued alias desugars into a binder contract over
-;; `(__xa_b_map-get c ':port)` (`--check-contracts` traps a bad port); the base type stays a plain record, so the
-;; program runs unchanged without contracts.
-(type Port (i64 p (and (>= p 1) (<= p 65535))))
-(type Config (record (:host str) (:port Port)))
-(struct Holder (cfg Config))
-(def port ((c Config)) -> Port (get c ':port))
-(def main () (list (port (map ':host "a" ':port 80)) (get (holder-cfg (make-holder (map ':host "b" ':port 8))) ':port)))

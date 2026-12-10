@@ -1,5 +1,0 @@
-;; regress: modes=o1,o2,gc64k,a64
-;; Opus R16 (Neon review 702923da MEDIUM): the same for a `future` payload.
-(def c2 ((f (future any))) -> (future (fn ((fn (i64) i64 !pure)) i64 !dyn)) f)
-
-(def main () -> i64 0)

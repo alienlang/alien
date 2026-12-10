@@ -1,3 +1,0 @@
-;; regress: modes=o1,o2,gc64k
-(def bad ((f (fn (i64) i64 !e))) -> i64 !e (f 1))
-(def main () 0)

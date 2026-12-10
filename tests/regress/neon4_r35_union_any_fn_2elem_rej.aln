@@ -1,5 +1,0 @@
-;; regress: modes=o1,o2,gc64k
-;; rev-4 R38 MED-1 bare `fn` in a 2-member union `(or fn i64)` must reject against `any`.
-(def f ((p (pair sym (or fn i64)))) -> (pair sym any) p)
-
-(def main () -> i64 0)

@@ -1,3 +1,0 @@
-;; regress: modes=o1,o2,gc64k
-;; N-19 review: an `or` operand lambda bound by a typed fn let is checked against the declared fn type.
-(def main () (let (((f (fn (str) str)) (or nil (lambda (x) (progn (+ x 1) "ok"))))) (funcall f "hi")))

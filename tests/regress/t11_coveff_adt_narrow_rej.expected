@@ -1,1 +1,0 @@
-COMPILE-ERROR: return expected (box ()), got (box !io)

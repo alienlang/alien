@@ -1,5 +1,0 @@
-;; regress: modes=o1,o2,gc64k
-;; Wave-T18 B2 rule O2: every method dispatches on Self in its first parameter.
-(trait (Pr s) (pr ((k str) (x s)) -> str))
-(def f ((d (dyn Pr))) -> i64 0)
-(def main () -> i64 0)

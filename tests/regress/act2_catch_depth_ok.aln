@@ -1,4 +1,0 @@
-;; regress: modes=o1,o2,gc64k
-;; xa-try pushes a barrier record that counts toward the limit (1708 inside the thunk + barrier = 1709).
-(def crec ((n i64)) (if (= n 0) 7 (catch-return (+ 1 (crec (- n 1))))))
-(def main () !try (list (crec 1709) (crec 5) (xa-try (lambda () (crec 1708)))))

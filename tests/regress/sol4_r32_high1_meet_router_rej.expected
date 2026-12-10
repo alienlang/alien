@@ -1,1 +1,0 @@
-COMPILE-ERROR: Type error in forge: argument to funcall expected (list (router ())), got (list (router !io))

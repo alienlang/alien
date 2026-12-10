@@ -1,7 +1,0 @@
-;; regress: modes=o1,o2,gc64k,eval
-;; Replacing a key with an equal value must not increase the entry count.
-(def main ()
-  (list (map-len (map)) (map-len (map -0.0 'a 0.0 'b "é" 'c))))
-
-;; Defer the map check to the runtime count operation.
-(def map-count-dynamic (x) (map-len x))

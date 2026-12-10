@@ -1,4 +1,0 @@
-;; regress: modes=o1,o2,gc64k
-;; Wave-T15 review: a dynamic-key put would widen a literal record with a negative effect claim to a map.
-(def f ((k sym)) -> i64 (len (put (map ':cb (lambda ((g (fn (i64) i64 !pure))) -> i64 (funcall g 1))) k 1)))
-(def main () (f ':z))

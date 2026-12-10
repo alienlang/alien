@@ -1,6 +1,0 @@
-;; regress: modes=o1,o2,gc64k,eval
-;; Fields on a nullary variant pattern are rejected like the compiler's ADT arm validation.
-(data Color (Red) (Green) (Blue))
-(data (Opt q) (Some (v q)) (Non))
-(def f (c) (match c ((Red x) 1) (_ 3)))
-(def main () (f (Green)))

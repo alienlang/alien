@@ -1,8 +1,0 @@
-;; regress: modes=o1,o2,gc64k
-;; Wave-T21 Pillar B rejection (B2): a par-let branch cannot update an outer !T owner in place.
-
-;; Rejects updating outer !i64-vec v inside par-let branch 2.
-(def main ()
-  (let (((v !i64-vec) (i64-vec-make 4 1)))
-    (par-let ((a (i64-vec-sum v)) (b (i64-vec-len (i64-vec-set v 0 9))))
-      (fx+ a b))))

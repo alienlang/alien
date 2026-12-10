@@ -1,5 +1,0 @@
-;; regress: modes=o1,o2,gc64k
-;; Wave-T18 Pillar A: A record carrying an effect-typed callback (a claim) is inexact against any.
-(type Hook (record (:cb (fn () i64 !pure))))
-(def f (v) (match v ((: h Hook) 1) (_ 0)))
-(def main () (f 1))

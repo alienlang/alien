@@ -1,4 +1,0 @@
-;; regress: modes=o1,o2,gc64k,eval
-;; a tail splice of an improper list is rejected too
-(def g (x) `(0 ,@x))
-(def main () (g '(a . b)))

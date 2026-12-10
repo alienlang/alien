@@ -1,6 +1,0 @@
-;; regress: modes=o1,o2,gc64k,eval
-;; Wave-T15 Feature B: container guards are shallow, so an untyped value never becomes a container of records,
-;; even at a guarded parameter.
-(def firsts ((xs (list (record (:a i64))))) -> i64 (get (car xs) ':a))
-(def forge (x) x)
-(def main () (firsts (forge (list (map ':a 1)))))

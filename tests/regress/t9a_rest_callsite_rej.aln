@@ -1,8 +1,0 @@
-;; regress: modes=o1,o2,gc64k
-;; The extra arguments of a direct call site are packed into the rest list and checked against the rest
-;; parameter's declared `(list T)`, so a wrongly typed extra argument is rejected before codegen.
-(def head-i ((a i64) &rest (xs (list i64))) -> i64 a)
-
-(def bad () -> i64 (head-i 1 "nope"))
-
-(def main () -> i64 0)

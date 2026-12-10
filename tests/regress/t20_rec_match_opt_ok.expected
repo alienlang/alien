@@ -1,1 +1,0 @@
-((1 3 5002 102 404) "POST" ((a nil) (a 10) (b nil) (c nil) other other other) ((nil nil nil 22) (11 t dflt 22) (5 nil ok 9)) ((1 7) (1 2) bad) (not-rec pun-not-rec "GET"))

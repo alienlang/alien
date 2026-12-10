@@ -1,9 +1,0 @@
-;; regress: modes=o1,o2,gc64k,a64
-
-;; Lean verifies the sized-float length contract; native verification must reject the unmodeled type.
-(def r15-floats ((xs (f64-vec 2))) -> i64
-  (ensures (= result 2))
-  (len xs))
-
-;; The runtime regression runner can also compile the fixture without a float literal in source.
-(def main () -> i64 2)

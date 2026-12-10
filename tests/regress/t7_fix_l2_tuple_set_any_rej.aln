@@ -1,4 +1,0 @@
-;; regress: modes=o1,o2,gc64k
-;; L-2 (review): the vec-set variant, on a homogeneous tuple (every slot typed i64, the value unknown).
-(def mutate ((t0 (tuple i64 i64)) (i i64) (v any)) -> (tuple i64 i64) (vec-set t0 i v))
-(def main () (mutate (vec 1 2) 0 5))

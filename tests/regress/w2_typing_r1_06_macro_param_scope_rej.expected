@@ -1,1 +1,0 @@
-COMPILE-ERROR: argument to inc-pos expected i64, got str

@@ -1,6 +1,0 @@
-;; regress: modes=o1,o2,gc64k,eval,a64
-;; Opus-2 R69 (R68 MED-2): `-> (Port i64)` applies the 0-arity refined alias `Port` to a type argument, so every build
-;; rejects it as alien-eval does; the desugaring conjoined the atom `i64` as a predicate, so it compiled and ran.
-(type Port (i64 p (> p 0)))
-(def f ((x i64)) -> (Port i64) x)
-(def main () -> i64 (f 5))

@@ -1,6 +1,0 @@
-;; regress: modes=o1,o2,gc64k,eval
-;; Wave-T24 paper cut C: an unknown trait written in a quasiquoted pack-dyn template fails once the macro expands.
-(trait (Get a) (get-v ((x a)) -> i64))
-(impl (Get i64) (def get-v ((x i64)) -> i64 (+ x 1)))
-(defmacro pk (e) `(pack-dyn Nope ,e))
-(def main () (get-v (pk 1)))

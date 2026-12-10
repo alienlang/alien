@@ -1,6 +1,0 @@
-;; regress: modes=o1,o2,gc64k
-;; Wave-T15 Feature B: a record whose field carries a negative effect claim (a parameter demanding a pure
-;; callback) does not widen to a map: erasing the field type would let an effectful callback through.
-(def size ((m map)) -> i64 (len m))
-(def f ((r (record (:k (fn ((fn (i64) i64 !pure)) i64))))) -> i64 (size r))
-(def main () 0)

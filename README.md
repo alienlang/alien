@@ -41,7 +41,7 @@ Explore the Alien Stack at a glance: click any pillar icon or link below to jump
     <td valign="middle">
       <strong><a href="#2-machine-learning-alien-ml">2. Machine Learning (Alien-ML)</a></strong> (<a href="docs/ML-GUIDE.md">Guide</a> · <a href="https://alienlang.github.io/alien/playground/">Live Playground</a>)<br>
       • A unified ML stack with pure autodiff, direct PTX GPU kernels, and LLM serving.<br>
-      • Up to <strong>4.18x</strong> PyTorch on A100 Llama-3, <strong>1.49x</strong> 8xA100 70B TP8, <strong>4.69x-6.49x</strong> faster live 70B &amp; <strong>3.71x-4.36x</strong> faster 235B MoE cold start vs vLLM/SGLang, <strong>352</strong> Lean proofs.
+      • Up to <strong>4.18x</strong> PyTorch on A100 Llama-3, <strong>695x-14,590x</strong> faster graph compilation vs <code>torch.compile</code>, <strong>1.49x</strong> 8xA100 70B TP8, <strong>4.69x-6.49x</strong> faster live 70B &amp; <strong>3.71x-4.36x</strong> faster 235B MoE cold start vs vLLM/SGLang, <strong>352</strong> Lean proofs.
     </td>
   </tr>
   <tr>
@@ -298,6 +298,11 @@ export function debitSafe(balance: bigint, spend: bigint): bigint {
   - **3.05x-218.22x** faster GPU GBDT training (oblivious, leaf-wise `48.2 ms/tree` at 5M rows, and `T=4/8` multi-task) and **11.60x-73.60x** faster 100-tree inference ([oblivious](bench/ml/results_a100_gbdt_oblivious.json) · [leaf-wise](bench/ml/results_a100_gbdt_hist_leafwise.json) · [multi-task](bench/ml/results_a100_gbdt_multitask.json))
   - **11.5x-22.7x** faster Whisper Large v3, **1.13x-1.77x** Qwen3-VL ViT, and **1.07x-1.20x** Flux.1-Schnell ([results](bench/ml/results_a100_multimodal_oss.json))
   - Fused RecSys (`HSTU`, `EmbeddingBag`, `MMoE`, `DCN-V2`), tabular (`PLE`/`Flash-NODE`), `QKV+RoPE`, `SwiGLU`, `AdamW`, FP8 quant, and norm kernels beat PyTorch 2.8 Manual CUDAGraph by **1.2x-15.7x** ([all kernel benchmarks](docs/benchmarks.md#55-multi-gpu-70b-live-serving-rl-speculative-decoding-sparse-moe-ep4ep8--multimodal-scorecards))
+- **Graph compilation & cold-start speed vs PyTorch `torch.compile`:**
+  - **14,590x** faster fused RMSNorm+GELU graph compile (**0.117 ms** vs PyTorch `torch.compile` `1,711 ms`, `29 -> 1` fused launch; [results](bench/ml/results.json))
+  - **695x** faster first cold graph plan (**0.086 ms** vs PyTorch `59.6 ms`) and **1,686x** faster median graph plan (**0.031 ms** vs `52.8 ms`; **2,438x-2,500x** faster than `jax.jit` `71.9-73.0 ms` and **31.8x-50.6x** faster than ONNX Runtime `0.94-1.48 ms`, [CPU framework results](bench/ml/results_cpu_oss_frameworks.json))
+  - **3.17x** faster A100 500-step real-corpus `BF16` training from cold start (`llama-6L-105M`: **6.90 s** total vs PyTorch `21.88 s`, where `torch.compile` warmup alone takes `10.37 s`; [results](bench/ml/results_msl_real_weights_convergence_oss.json))
+  - **4.69x-6.49x** faster live 4xA100 70B cold start (**19.3 s** vs vLLM `90.6 s` / SGLang `125.5 s`) and **3.71x-4.36x** faster 235B MoE cold start (**43.9 s** vs `163.1-191.7 s`)
 - **CPU LLM serving & training:**
   - **1.07x-2.70x** faster single-stream Llama-3 serving than PyTorch (**70.0 tok/s** `Q4_G32`)
   - **1.08x-4.27x** faster GGUF inference than `llama.cpp` at roughly half the RAM

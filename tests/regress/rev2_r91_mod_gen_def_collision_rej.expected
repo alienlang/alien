@@ -1,1 +1,0 @@
-COMPILE-ERROR: Module error: generated definition `helper` in module mb conflicts with the one in module ma (macro-generated definition names are global; give each expansion a distinct name)

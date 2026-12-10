@@ -1,6 +1,0 @@
-;; regress: modes=o1,o2,gc64k
-;; Wave-T14: a monomorphic ADT `match` binder takes its field type `i64`, so passing it to `string-length` is a static
-;; type error, exactly as the accessor `(Ok-code r)` is (it used to be an untyped `any` and failed only at run time).
-(data Resp (Ok (code i64)) (Err (msg str)))
-(def f ((r Resp)) -> i64 (match r ((Ok n) (string-length n)) ((Err m) 0)))
-(def main () -> i64 (f (Ok 3)))

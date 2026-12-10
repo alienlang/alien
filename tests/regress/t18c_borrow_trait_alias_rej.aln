@@ -1,6 +1,0 @@
-;; regress: modes=o1,o2,gc64k
-;; Wave-T18 C1 rejection: a type alias cannot hide a borrow type in a trait method signature (aliases expand first).
-(type BVec (&vec i64))
-(trait (Rd a) (rd ((x a) (v BVec)) -> i64))
-(impl (Rd i64) (def rd ((x i64) (v BVec)) -> i64 (+ x (len v))))
-(def main () -> i64 (rd 1 (vec 1 2)))

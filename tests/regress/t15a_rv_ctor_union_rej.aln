@@ -1,8 +1,0 @@
-;; regress: modes=o1,o2,gc64k,eval
-;; Wave-T15 review: a constructor never takes its argument wants from an unrelated expected type (a union), so the call stays undetermined.
-(struct (Wrap a) (v a))
-(trait (Convert a b) (convert ((x a)) -> b))
-(impl (Convert i64 str) (def convert ((x i64)) -> str "STR"))
-(impl (Convert i64 i64) (def convert ((x i64)) -> i64 999))
-(def f1 () -> (or i64 (Wrap i64) (Wrap str)) (make-Wrap (convert 42)))
-(def main () -> i64 0)

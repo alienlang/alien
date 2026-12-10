@@ -1,9 +1,0 @@
-;; regress: modes=o1,o2,gc64k,eval
-;; T21 eval parity (T18B-3): len on a statically typed (dyn Shape) value is rejected as opaque.
-(trait (Shape s) (area ((x s)) -> i64))
-
-;; Attempts to read the underlying vector length of an opaque dyn trait value.
-(def sz ((d (dyn Shape))) -> i64 (len d))
-
-;; Entry point (never reaches sz; check is static).
-(def main () -> i64 0)

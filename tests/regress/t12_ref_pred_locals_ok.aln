@@ -1,9 +1,0 @@
-;; regress: modes=o1,o2,gc64k,a64
-;; Wave-T12 feature 6: the free-variable check of a refined alias predicate models the binding forms a
-;; predicate may use, so a `let` binding and a `lambda` parameter inside the predicate are names of its own
-;; and are not mistaken for a captured free variable.
-(type Captured (i64 p (let ((x 1)) (= p x))))
-(type Pos (i64 p (funcall (lambda ((y i64)) -> bool (> y 0)) p)))
-(def use-c ((v Captured)) -> i64 v)
-(def use-p ((v Pos)) -> i64 v)
-(def main () -> (list i64) (list (use-c 1) (use-p 3)))

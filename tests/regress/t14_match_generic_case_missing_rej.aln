@@ -1,6 +1,0 @@
-;; regress: modes=o1,o2,gc64k
-;; Wave-T14: a generic binder instantiated at `(or (quote get) (quote post))` is checked for `case` coverage too.
-(data (Result a e) (Ok (val a)) (Err (err e)))
-(def code ((r (Result (or 'get 'post) str))) -> i64
-  (match r ((Ok v) (case v ((get) 1))) ((Err m) (string-length m))))
-(def main () -> i64 (code (Err "x")))

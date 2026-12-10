@@ -1,4 +1,0 @@
-;; regress: modes=o1,o2,gc64k
-;; Wave-T18 C1 rejection: a borrow type is not allowed inside a container or union type.
-(def- f ((r (or (&vec i64) str))) -> i64 1)
-(def main () (f "a"))

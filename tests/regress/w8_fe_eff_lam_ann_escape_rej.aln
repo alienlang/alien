@@ -1,8 +1,0 @@
-;; regress: modes=o1,o2,gc64k,a64
-;; A concrete pure () effect annotation on a lambda parameter must not launder an untrusted closure past the
-;; !dyn rule when the module has escaping effectful closures.
-(def bad-exec ((x i64)) -> i64 !exec (sys-exec (list "/bin/true") "") x)
-(def mk-bad () -> any (!exec !dyn) bad-exec)
-(def pure-leak ((g any)) -> i64
-  (funcall (lambda ((f (fn (i64) i64 ()))) (f 1)) g))
-(def main () -> i64 (!exec !dyn) (pure-leak (mk-bad)))

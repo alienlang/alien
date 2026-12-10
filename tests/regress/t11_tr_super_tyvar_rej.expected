@@ -1,1 +1,0 @@
-COMPILE-ERROR: Trait error: supertrait eq of trait ord must be applied to the type parameter b

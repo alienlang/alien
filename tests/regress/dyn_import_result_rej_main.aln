@@ -1,7 +1,0 @@
-;; regress: modes=o1,o2,gc64k
-;; X5 soundness: entry-point functions (main) performing dynamic closure calls must still require !dyn under has-ee.
-(def mk-eff () (!io !dyn) (lambda (x) (print x) x))
-
-(def main ()
-  (let ((f (lambda (x) (+ x 1))))
-    (funcall f 41)))

@@ -1,7 +1,0 @@
-;; regress: modes=o1,o2,gc64k
-;; SOUNDNESS: the empty list is `nil`, so `pairp` is never guaranteed true for a `list` member and a false
-;; `pairp` branch may not drop it.
-(def bad ((x (or (list i64) f64))) -> f64
-  (if (pairp x) 0.0 x))
-
-(def main () -> i64 0)

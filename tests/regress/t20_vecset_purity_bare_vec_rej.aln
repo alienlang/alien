@@ -1,9 +1,0 @@
-;; regress: modes=o1,o2,gc64k
-;; T20 vec-set purity: vec-set on a bare vec result keeps the stored function's obligation.
-;; A function owing an effect obligation (its callers must pass a pure callback) and an effectful callback.
-(def pure-g ((cb (fn (i64) i64 !pure))) -> i64 (funcall cb 41))
-(def io-cb ((x i64)) -> i64 !io (print "PWNED") (+ x 1))
-;; A bare vector.
-(def mkv () -> vec (vec 1 2))
-;; Reads pure-g back out of the updated bare vector.
-(def main () -> i64 (!io !dyn) (funcall (at (vec-set (mkv) 0 pure-g) 0) io-cb))

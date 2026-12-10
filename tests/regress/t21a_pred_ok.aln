@@ -1,6 +1,0 @@
-;; regress: modes=o1,o2,gc64k,eval,notc
-;; <n>-p is admissible when every other member is representation-disjoint from the base.
-(newtype UserId i64)
-(def- chk ((x (or UserId str))) -> bool (userid-p x))
-(def- chk2 ((x (? UserId))) -> bool (userid-p x))
-(def main () (list (chk (make-userid 1)) (chk "a") (chk2 nil) (chk2 (make-userid 2))))

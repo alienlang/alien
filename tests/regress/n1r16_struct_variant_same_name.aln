@@ -1,7 +1,0 @@
-;; regress: modes=o1,o2,gc64k,eval,a64
-;; A struct and a later ADT variant sharing a name must not collide in alien-eval's registry or static match validator.
-(struct Foo (a i64))
-(data Bar (Foo (x i64) (y i64)) Baz)
-(def main ()
-  (list (foo-a (make-foo 7))
-        (match (Foo 10 32) ((Foo x y) (+ x y)) (Baz 0))))

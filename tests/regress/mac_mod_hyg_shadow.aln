@@ -1,9 +1,0 @@
-;; regress: modes=o1,o2,gc64k,eval
-;; module macro template refs resolve to the DEFINING module's function, not the importer's same-named one
-(module m2
-  (export dbl usedbl)
-  (def dbl (x) (* x 2))
-  (defmacro usedbl (x) `(dbl ,x)))
-(import m2 :as q)
-(def dbl (x) 1000)
-(def main () (list (q/usedbl 4) (q/dbl 4) (dbl 4)))

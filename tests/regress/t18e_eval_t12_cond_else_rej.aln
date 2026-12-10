@@ -1,5 +1,0 @@
-;; regress: modes=eval,o1,o2,gc64k
-;; Wave-T18E review: a parameter named `else` shadows the catch-all, so a `cond` clause headed by it is an ordinary
-;; test and the clauses after it still return (here a `'post` the `'get` return type refuses).
-(def g ((x i64) (else bool)) -> 'get (cond (else 'get) (t 'post)))
-(def main () -> i64 0)

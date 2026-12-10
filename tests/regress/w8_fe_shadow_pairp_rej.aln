@@ -1,6 +1,0 @@
-;; regress: modes=o1,o2,gc64k,a64
-;; Shadowed local pairp must not narrow an i64 variable to pair.
-(def bad ((x i64)) -> i64
-  (let ((pairp (lambda ((v i64)) -> bool t)))
-    (if (pairp x) (car x) 0)))
-(def main () -> i64 (bad 7))

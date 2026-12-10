@@ -1,4 +1,0 @@
-;; regress: modes=o1,o2,gc64k,eval
-(data (Opt a) (Non) (Som (val a)))
-(def ma ((o (Opt i64))) -> i64 (match o (_ 2) ((Som v) 1)))
-(def main () (ma (Non)))

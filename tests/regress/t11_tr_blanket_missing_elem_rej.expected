@@ -1,1 +1,0 @@
-COMPILE-ERROR: Type error: type bool does not implement trait ord

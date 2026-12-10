@@ -1,1 +1,0 @@
-COMPILE-ERROR: Type error in main: argument to use2 expected struct: dyn:|16:tt|(("a" . i64)), got struct: dyn:tt|(("a" . i64))

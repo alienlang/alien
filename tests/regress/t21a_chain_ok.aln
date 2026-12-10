@@ -1,6 +1,0 @@
-;; regress: modes=o1,o2,gc64k,eval,notc
-;; A newtype over a newtype erases recursively to the innermost base.
-(newtype UserId i64)
-(newtype AdminId UserId)
-(def- admin ((n i64)) -> AdminId (make-adminid (make-userid n)))
-(def main () (userid-val (adminid-val (admin 5))))

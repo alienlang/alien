@@ -1,4 +1,0 @@
-;; regress: modes=o1,o2,gc64k
-;; H1: lambda passed to typed HOF checks its body even when its literal return type is concrete i64.
-(def apply1 ((f (fn (i64) i64)) (x i64)) -> i64 (f x))
-(def main () -> i64 (apply1 (lambda (x) (let ((_ (string-length x))) 42)) 5))

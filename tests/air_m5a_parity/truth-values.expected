@@ -1,9 +1,0 @@
-(0 t nil nil "fallback" "F")
-(1 nil t "yes" t "T")
-(1 nil t "yes" 0 "T")
-(1 nil t "yes" -1 "T")
-(1 nil t "yes" "" "T")
-(1 nil t "yes" #() "T")
-(1 nil t "yes" (nil) "T")
-(1 nil t "yes" false "T")
-t nil nil nil

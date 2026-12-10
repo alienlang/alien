@@ -1,6 +1,0 @@
-;; regress: modes=o1,o2,gc64k
-;; rev-1 R42 MED-1: a nested closed union under a container return (`-> (list (or (or i64 str) bool))`) is a union
-;; element type, so an element outside it is a static type error instead of a dropped `(or ...)` refinement.
-(def bad () -> (list (or (or i64 str) bool)) (list (quote sym)))
-
-(def main () -> i64 (len (bad)))

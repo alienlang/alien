@@ -1,7 +1,0 @@
-;; regress: modes=o1,o2,gc64k,eval,a64
-;; Opus r15 audit M9: user macros expand inside impl method bodies in alien-eval exactly as in the compiler, which
-;; expands an impl method once Pass A has lowered it to an ordinary definition.
-(defmacro twice (e) (list '+ e e))
-(trait (Ord a) (cmp ((x a) (y a)) -> i64))
-(impl (Ord i64) (def cmp ((x i64) (y i64)) -> i64 (twice (- x y))))
-(def main () -> i64 (cmp 9 2))

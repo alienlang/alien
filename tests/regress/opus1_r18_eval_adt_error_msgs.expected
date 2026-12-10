@@ -1,1 +1,0 @@
-(#(ok 6) #(ok 10) #(err "Match failure") #(err "Match failure") #(ok 4) #(err "ADT accessor tag mismatch: some-val") #(err "ADT accessor tag mismatch: rect-w"))

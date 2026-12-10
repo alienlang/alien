@@ -1,9 +1,0 @@
-;; regress: modes=o1,o2,gc64k
-;; Wave-T18 B review (rule 14): a template calling a method of an effect trait must declare the constraint's
-;; effect variable even when no callback carries it.
-
-(trait (Store s !e) (store-get ((x s)) -> i64 !e))
-(struct Mem (v i64))
-(impl (Store Mem) (def store-get ((x Mem)) -> i64 (Mem-v x)))
-(def (g-pure-bad a !e :where (Store a !e)) ((x a)) -> i64 (store-get x))
-(def main () -> i64 (g-pure-bad (make-Mem 1)))

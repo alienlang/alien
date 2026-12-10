@@ -1,1 +1,0 @@
-(0 t t t t t t "(sbp 7 nil 7 nil ((print-clo (ok \"OK-SB-PRINT-CLO\")) (print-err-lam (ok 1))) \"OK-JIT-CALL\")")

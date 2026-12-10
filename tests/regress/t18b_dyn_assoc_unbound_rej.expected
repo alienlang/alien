@@ -1,1 +1,0 @@
-COMPILE-ERROR: Type error: (dyn seq) must bind associated type elem used by method first

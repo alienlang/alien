@@ -1,1 +1,0 @@
-COMPILE-ERROR: Type error: pack-dyn: impl maker for puremaker has effects !pure incompatible with (dyn maker !io) (invariant effect parameter !e)

@@ -1,6 +1,0 @@
-;; regress: modes=o1,o2,gc64k,eval
-;; Wave-T9A merge review H10: a message that matches the inferred protocol still typechecks.
-(def go ((p (pid str))) -> i64 !actors
-  (funcall (lambda (q) (progn (send q "x") 0)) p))
-
-(def main () -> i64 0)

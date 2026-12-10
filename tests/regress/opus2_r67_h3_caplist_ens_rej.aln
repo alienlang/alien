@@ -1,8 +1,0 @@
-;; regress: modes=o1,o2,gc64k,eval,a64
-;; Opus-2 R67 (R66 HIGH-3): the same behind a parenthesized capability clause `(!io)`.
-(def result ((n i64)) -> bool (fx= (fxmod n 2) 0))
-(type R (i64 p (result p)))
-(def f ((x i64)) -> (fn (i64) bool) (!io)
-  (ensures (= (let (((w R) x)) w) x))
-  (lambda ((z i64)) -> bool t))
-(def main () -> i64 (progn (f 3) 99))

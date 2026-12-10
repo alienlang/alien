@@ -1,8 +1,0 @@
-;; regress: modes=o1,o2,gc64k
-;; Wave-T9A fix: joining `(pid i64)` with `(pid (? i64))` used to widen the protocol to `(pid (? i64))`, which let
-;; `nil` reach the `(pid i64)` actor; the join is now their closed union, so sending `nil` is rejected.
-(def bad ((c bool) (pi (pid i64)) (pn (pid (? i64)))) -> i64 !actors
-  (let ((p (cond (c pi) (t pn))))
-    (progn (send p nil) 0)))
-
-(def main () -> i64 0)

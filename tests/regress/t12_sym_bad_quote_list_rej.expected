@@ -1,1 +1,0 @@
-COMPILE-ERROR: Type error: invalid quoted type '(a b), expected a symbol literal

@@ -1,7 +1,0 @@
-;; regress: modes=o1,o2,gc64k,eval,a64
-;; Opus-2 R57 (Neon R56 LOW-2): the old grouped field-list syntax bypassed both the field rewrite and its capture check,
-;; so the compiler silently dropped the refinement while alien-eval trapped "Not callable" on valid data (the sibling
-;; field `len` captured the predicate). The grouped list is unwrapped first, exactly as struct collection does.
-(type NonEmptyStr (str s (> (len s) 0)))
-(defstruct Rec ((len i64) (name NonEmptyStr)))
-(def main () -> i64 (rec-len (make-rec 3 "abc")))

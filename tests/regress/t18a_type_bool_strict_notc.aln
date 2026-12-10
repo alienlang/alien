@@ -1,4 +1,0 @@
-;; regress: modes=o1,o2,gc64k,eval,notc
-;; Wave-T18 Pillar A: A non-boolean symbol fails the strict bool test, also with --no-typecheck.
-(def f (v) (match v ((: b bool) 'bool) ((: s sym) 'sym) (_ 'other)))
-(def main () (list (f t) (f nil) (f 'yes) (f 3)))

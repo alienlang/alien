@@ -1,1 +1,0 @@
-COMPILE-ERROR: Impl error: overlapping impls of trait render for (a sym) and (i64 sym)

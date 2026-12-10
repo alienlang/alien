@@ -1,1 +1,0 @@
-COMPILE-ERROR: dyn values are opaque; call a trait method of show

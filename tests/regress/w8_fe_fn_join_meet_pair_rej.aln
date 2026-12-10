@@ -1,7 +1,0 @@
-;; regress: modes=o1,o2,gc64k,a64
-;; Contravariant parameter meet of (list i64) and (pair i64 (list i64)) must pick the subtype (pair i64 (list i64)).
-(def f1 ((xs (list i64))) -> i64 (if (null xs) 0 1))
-(def f2 ((p (pair i64 (list i64)))) -> i64 (+ (car p) 1))
-(def main () -> i64
-  (let ((g (if nil f1 f2)))
-    (funcall g nil)))

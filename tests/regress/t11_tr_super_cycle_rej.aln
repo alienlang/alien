@@ -1,6 +1,0 @@
-;; regress: modes=o1,o2,gc64k,a64
-;; Wave-T11 traits v2: a trait may not be its own supertrait.
-(trait (Ord a) :super (Ord a)
-  (cmp ((x a) (y a)) -> i64))
-(impl (Ord i64) (def cmp ((x i64) (y i64)) -> i64 (- x y)))
-(def main () -> i64 (cmp 1 2))

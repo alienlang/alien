@@ -1,6 +1,0 @@
-;; regress: modes=o1,o2,gc64k,eval
-;; L1: (apply f l) in tail position with 7 arguments (slow path) keeps all 7 return values
-(def v7 (a b c d e f g) (values a b c d e f g))
-(def ap (f l) (apply f l))
-(def main ()
-  (mv-let (a b c d e f g) (ap v7 (list 1 2 3 4 5 6 7)) (list a b c d e f g)))

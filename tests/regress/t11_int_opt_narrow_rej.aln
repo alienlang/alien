@@ -1,5 +1,0 @@
-;; regress: modes=o1,o2,gc64k
-;; Wave-T11 Feature 1: nullable narrowing is rejected exactly like the bare types.
-(def bad ((x (? num))) -> (? int) x)
-
-(def main () -> i64 0)

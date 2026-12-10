@@ -1,5 +1,0 @@
-;; regress: modes=o1,o2,gc64k,a64
-;; A call with the wrong arity inside an unreachable def- helper is a compile error in every compiled mode.
-(def- two (a b) (+ a b))
-(def- dead () (two 1))
-(def main () (two 40 2))

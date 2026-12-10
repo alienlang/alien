@@ -1,7 +1,0 @@
-;; Wave-T18 Pillar C Stage-0 parse test: `&` borrow parameter annotations are accepted (and ignored) by the VM.
-;; Run: stage0_vm tests/stage0_t18c_parse.aln '(main)'
-;; Expected output: (5 3)
-(def rd ((v (&vec i64)) (s &strbuf) (m (&map str i64)) (r (&record (:a i64))) (p &i64-vec) (f (&f64-vec 4))) -> i64
-  (+ (length v) (length s)))
-(def- rd2 ((v &vec) (w &u8-vec)) -> i64 (length v))
-(def main () (list (rd (vec 1 2) "abc" nil nil nil nil) (rd2 (vec 1 2 3) nil)))

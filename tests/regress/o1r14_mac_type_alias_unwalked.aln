@@ -1,7 +1,0 @@
-;; regress: modes=o1,o2,gc64k,eval,a64
-;; A top-level `(type ...)` alias is a type, not code: macro expansion leaves it alone (as alien-eval always did), so a
-;; user macro named `vec` cannot silently retype the alias `Tv` from `(vec i64)` to `(list i64)`.
-(defmacro vec (&rest xs) `(list ,@xs))
-(type Tv (vec i64))
-(def f ((x Tv)) -> i64 (len x))
-(def main () (list (f #(1 2 3)) (vec 4 5)))

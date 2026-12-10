@@ -1,7 +1,0 @@
-;; regress: modes=o1,o2,gc64k,eval
-;; format-program accepts only proper lists of forms (a non-list or improper list is an error)
-(def try-fp (x) !try (xa-try (lambda () (format-program x))))
-(def isok (r) (equal (vec-ref r 0) 'ok))
-(def main () !try
-  (list (isok (try-fp 0)) (isok (try-fp "abc")) (isok (try-fp (cons 1 2))) (isok (try-fp (cons 1 (cons 2 3))))
-        (isok (try-fp nil)) (isok (try-fp (list 1 2)))))

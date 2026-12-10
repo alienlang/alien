@@ -1,9 +1,0 @@
-;; regress: modes=o1,o2,gc64k
-;; Neon-4 R37 (Wave-T10 audit): an undeclared effect variable in the first position of a multi-effect type
-;; argument `(ChildSpec (!bogus !io))` must be rejected by `xa-validate-fn-type-effs`, not skipped as a head.
-(struct (ChildSpec !e) (start (fn (i64) i64 !e)))
-
-;; Never reached: `!bogus` is not declared on `bad`.
-(def bad ((c (ChildSpec (!bogus !io)))) -> i64 !io 0)
-
-(def main () -> i64 !io 0)

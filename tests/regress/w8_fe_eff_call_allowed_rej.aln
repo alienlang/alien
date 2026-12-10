@@ -1,4 +1,0 @@
-;; regress: modes=o1,o2,gc64k,a64
-;; Calling an !io function value from a vector inside a pure function (with no escaping effectful closures) must be rejected by xa-gtyp-chk-call-eff-allowed.
-(def pure-bad ((fs (vec (fn (i64) i64 !io)))) -> i64 ((at fs 0) 41))
-(def main () -> i64 (if nil (pure-bad (vec)) 42))

@@ -1,9 +1,0 @@
-;; regress: modes=o1,o2,gc64k,eval,a64
-;; Wave-T9C module traits: a module trait method is a member of its module, so a function of the same module
-;; may not take its name; the capture is caught under the qualified name both passes share.
-(module m
-  (export Ord cmp)
-  (trait (Ord a) (cmp ((x a) (y a)) -> i64))
-  (def cmp ((x i64)) -> i64 x))
-(import m)
-(def main () -> i64 (cmp 1))

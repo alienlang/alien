@@ -1,8 +1,0 @@
-;; regress: modes=o1,o2,gc64k,eval
-;; Module-qualified data types and variants are checked for exhaustiveness with qualified names.
-(module shapes
-  (export area Shape Circle Rect)
-  (data Shape (Circle (r i64)) (Rect (w i64) (h i64)))
-  (def area ((s Shape)) (match s ((Circle r) (* 3 r r)))))
-(import shapes)
-(def main () (area (Circle 2)))

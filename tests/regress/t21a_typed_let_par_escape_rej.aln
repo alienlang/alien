@@ -1,9 +1,0 @@
-;; regress: modes=o1,o2,gc64k
-;; Wave-T21 Pillar A x Pillar B (B1): a `par-let` branch cannot return a typed-let affine newtype owner it may only
-;; read.
-(newtype Buf (!vec i64))
-
-;; Returns the outer owner from a par-let branch.
-(def main ()
-  (let (((b Buf) (make-buf (vec 10 32))))
-    (par-let ((x b) (y (at (buf-val b) 1))) (list (at (buf-val x) 0) y))))

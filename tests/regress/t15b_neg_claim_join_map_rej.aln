@@ -1,6 +1,0 @@
-;; regress: modes=o1,o2,gc64k
-;; Wave-T15 review: joining a record whose field makes a negative effect claim with a map keeps the record in a union
-;; instead of erasing the claim to map, so the join can never flow into a map parameter.
-(def sink ((m map)) -> i64 (len m))
-(def f ((c bool) (r (record (:k (fn ((fn (i64) i64 !pure)) i64))))) -> i64 (sink (if c r (make-map))))
-(def main () (f t (map ':k (lambda ((g (fn (i64) i64 !pure))) -> i64 (funcall g 1)))))

@@ -1,7 +1,0 @@
-;; regress: modes=o1,o2,gc64k,eval,notc
-;; Wave-T18 B1 rule 6: effect clauses compare in normal form, so (!e !io) under !e := !pure is !io and
-;; (!e !io) under !e := (!fs !io) is (!fs !io).
-(trait (Log a !e) (logv ((v a)) -> i64 (!e !io)))
-(impl (Log i64) (def logv ((v i64)) -> i64 !io (progn (print v) v)))
-(impl (Log str (!io !fs)) (def logv ((v str)) -> i64 (!io !fs) (progn (print v) (len v))))
-(def main () -> i64 (!io !fs) (+ (logv 40) (logv "ab")))

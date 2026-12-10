@@ -1,5 +1,0 @@
-;; regress: modes=o1,o2,gc64k,eval
-;; An impl returning the malformed (fn i64) for a trait returning (fn (i64) str) is rejected in every mode, not silently run.
-(trait (Show a) (show ((x a)) -> (fn (i64) str)))
-(impl (Show i64) (def show ((x i64)) -> (fn i64) (lambda ((n i64)) -> str "i")))
-(def main () (funcall (show 1) 2))

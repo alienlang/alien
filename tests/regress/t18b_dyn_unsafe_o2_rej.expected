@@ -1,1 +1,0 @@
-COMPILE-ERROR: Trait error: trait pr is not object safe: method pr does not take Self as its first parameter

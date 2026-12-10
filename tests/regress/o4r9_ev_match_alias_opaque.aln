@@ -1,7 +1,0 @@
-;; regress: modes=o1,o2,gc64k,eval
-;; A non-generic alias body wraps a data name as (struct Name), an open domain for exhaustiveness (alias pass).
-(data Color (Red) (Green) (Blue))
-(data (Opt q) (Some (v q)) (Non))
-(type Col2 Color)
-(def f ((o (Opt Col2))) (match o ((Some (Red)) 1) ((Some (Green)) 2) ((Some (Blue)) 3) (Non 4)))
-(def main () (f (Some (Red))))

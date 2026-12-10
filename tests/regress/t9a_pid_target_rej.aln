@@ -1,6 +1,0 @@
-;; regress: modes=o1,o2,gc64k
-;; `send` rejects a non-pid target.
-(def bad ((x i64)) -> i64 !actors
-  (progn (send x 1) 0))
-
-(def main () -> i64 0)

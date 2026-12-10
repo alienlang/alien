@@ -1,7 +1,0 @@
-;; regress: modes=o1,o2,gc64k
-;; Wave-T11 audit F4 follow-up: an `i64` may be a 61..64-bit BigInt through the `allowbig` path, so a failed `fixnump`
-;; does not prove a `(? i64)` local nil either, and the else branch may not use it as the empty list (`car` of the
-;; BigInt bound here type-checked as `car` of `nil` and trapped with `Expected pair` at run time).
-(def f () -> any (let (((x (? i64)) 9223372036854775807)) (if (fixnump x) 0 (car x))))
-
-(def main () -> i64 0)

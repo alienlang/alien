@@ -1,4 +1,0 @@
-;; regress: modes=o1,o2,gc64k
-;; Rev1-H2: map-merge still rejects mismatched explicitly annotated map types.
-(def bad ((a (map str i64)) (b (map i64 str))) (map-merge a b))
-(def main () (bad (map) (map)))

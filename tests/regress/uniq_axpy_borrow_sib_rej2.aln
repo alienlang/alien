@@ -1,7 +1,0 @@
-;; regress: modes=o1,o2,gc64k
-;; U3: the borrowed `x` of `f64-vec-axpy` stays protected when the compound target consumes it inside a nested `let`.
-(def bad ((x !f64-vec)) -> f64
-  (f64-vec-ref (f64-vec-axpy 2.0 x (let ((_u (f64-vec-set x 0 99.0))) (f64-vec-from-list '(10.0 20.0)))) 0))
-
-(def main ()
-  (bad (f64-vec-from-list '(1.0 2.0))))

@@ -1,8 +1,0 @@
-;; regress: modes=o1,o2,gc64k
-;; Wave-T12 fix (Opus-2 R55) boundary: a QUOTED key never matches a symbol, so it is rejected on an inferred closed
-;; scrutinee even when a catch-all is present. The `(list i64)` signature enables the generic pass that infers
-;; the union.
-(def f ((c bool)) -> i64
-  (let ((m (if c 'get 'post)))
-    (case m (('get) 1) (t 0))))
-(def main () -> (list i64) (list (f t) (f nil)))

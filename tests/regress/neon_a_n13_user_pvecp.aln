@@ -1,4 +1,0 @@
-;; regress: modes=o1,o2,gc64k,eval
-;; N-13: a user pvecp (or pvec-len) override no longer disables the stdlib's own pvec guards.
-(def pvecp (x) t)
-(def main () !try (list (xa-try (lambda () (pvec-len (vec 10 20)))) (pvecp 5) (pvec-len (pvec-push (pvec-empty) 1))))

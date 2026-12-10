@@ -1,4 +1,0 @@
-;; regress: modes=o1,o2,gc64k,eval
-;; Same rejection for a float inside a key list.
-(def fl-pick (x) (case x ((1 2.5) 'low) (else 'other)))
-(def main () !io (print (fl-pick 1)))

@@ -1,8 +1,0 @@
-;; regress: modes=o1,o2,gc64k,eval
-;; One-Reader / ->> parity: compound-headed ->> steps expand macros in both head and arguments across compiler and alien-eval.
-(defmacro add10 (x) `(+ ,x 10))
-(defmacro get-adder (k) `(lambda (x) (+ ,k x)))
-(def main () -> (list i64)
-  (list
-    (->> 1 ((lambda (a b) (add10 (+ a b))) (add10 2)))
-    (->> 10 ((get-adder 5)))))

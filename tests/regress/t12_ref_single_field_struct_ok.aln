@@ -1,6 +1,0 @@
-;; regress: modes=o1,o2,gc64k,a64
-;; Wave-T12 feature 6: a one-field struct whose only field is refined still parses as a single field spec, not
-;; as the legacy bare-field list, once the field carries its predicate.
-(type Port (i64 p (and (>= p 1) (<= p 65535))))
-(struct SinglePort (p Port))
-(def main () -> (list any) (list (singleport-p (make-singleport 80)) (singleport-p (make-singleport 1))))

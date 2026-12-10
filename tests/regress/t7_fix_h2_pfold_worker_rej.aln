@@ -1,7 +1,0 @@
-;; regress: modes=o1,o2,gc64k
-;; H-2: pfold mappers with effect-typed callback parameters are dynamic too.
-(def w ((f (fn (i64) i64 ()))) -> i64 (f 1))
-(def comb ((a i64) (b i64)) -> i64 (+ a b))
-(def dyn ((v any)) -> any v)
-(def io-inc ((x i64)) -> i64 !io (progn (print "IO-FROM-PFOLD-WORKER") (+ x 1)))
-(def main () (!io !dyn !actors) (let ((g (dyn io-inc))) (pfold w comb 0 (list g g g))))

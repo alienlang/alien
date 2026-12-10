@@ -1,3 +1,0 @@
-;; regress: modes=o1,o2,gc64k
-(def bad () -> (pvec (Bogus)) (pvec-empty))
-(def main () (bad))

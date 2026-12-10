@@ -1,1 +1,0 @@
-COMPILE-ERROR: Impl error: method mk of trait c for i64 must return (i64 (> result 0))

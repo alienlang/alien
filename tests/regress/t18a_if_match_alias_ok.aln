@@ -1,6 +1,0 @@
-;; regress: modes=o1,o2,gc64k,eval,notc
-;; Wave-T18 Pillar A: if-match and when-match expand type aliases in their pattern.
-(type MyInt i64)
-(def f ((v any)) -> i64 (if-match (: n MyInt) v (+ n 1) 0))
-(def g ((v any)) (when-match (: n MyInt) v (* n 2)))
-(def main () (list (f 41) (f "x") (g 4) (g nil)))

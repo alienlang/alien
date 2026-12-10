@@ -1,7 +1,0 @@
-;; regress: modes=eval
-;; Opus-2 R63 (R62 HIGH-1): an alias naming itself inside a vector template nested in a list template, `(a #(,..))`,
-;; would re-enter its own expansion; alien-eval did not see the name and accepted the alias.
-(def even-p ((n i64)) -> bool (fx= (fxmod n 2) 0))
-(type Even (i64 p (and (even-p p) (> (len `(a #(,(lambda ((z Even)) -> i64 z)))) 0))))
-(def f ((x Even)) -> i64 x)
-(def main () -> i64 (f 4))

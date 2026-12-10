@@ -1,6 +1,0 @@
-;; regress: modes=o1,o2,gc64k
-;; Wave-T11 audit F3: `int` mixed with `f64` traps in `rt_add2`, in `alien-eval` and in the Lean 4 model, so
-;; the static checker no longer types it as `num`.
-(def bad ((a int) (b f64)) -> num (+ a b))
-
-(def main () -> i64 0)

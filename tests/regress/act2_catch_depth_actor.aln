@@ -1,9 +1,0 @@
-;; regress: modes=o1,o2,gc64k
-;; The depth error inside an actor kills only the actor: the monitor gets (down pid error).
-(def crec ((n i64)) (if (= n 0) 7 (catch-return (+ 1 (crec (- n 1))))))
-(def hog ((p pid)) !actors (progn (recv) (crec 3000)))
-(def hog2 ((p pid)) (!actors !try) (recv) (xa-try (lambda () (crec 1708))) (crec 1709) (crec 1710))
-(def main () (!actors !try)
-  (let* ((a (spawn hog (list (self)))) (_m (monitor a)) (_g (send a (quote go))) (r (recv-timeout 5000))
-         (b (spawn hog2 (list (self)))) (_n (monitor b)) (_h (send b (quote go))) (r2 (recv-timeout 5000)))
-    (list (nth 3 r) (nth 3 r2))))

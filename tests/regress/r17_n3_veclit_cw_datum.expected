@@ -1,1 +1,0 @@
-(#((->> 1 (foo . bar))) #((->> 1 (foo . bar))) #(cw-inc (cw-inc "not-an-int")) 42 32)

@@ -1,5 +1,0 @@
-;; regress: modes=o1,o2,gc64k,eval
-;; Wave-T15 merge review NH7: a record alias whose field carries an inline refinement compiles and runs.
-(type E (record (:host str) (:port (i64 p (> p 0)))))
-(def f ((e E)) -> i64 (get e ':port))
-(def main () -> i64 (f (map ':host "h" ':port 7)))

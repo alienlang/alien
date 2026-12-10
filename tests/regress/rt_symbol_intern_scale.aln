@@ -1,6 +1,0 @@
-;; regress: modes=o1,o2,gc64k,eval
-;; Interning many distinct symbols that share a prefix must stay fast (hash low bits must depend on the whole name)
-;; and keep eq/case-folding semantics.
-(def gen (p i n acc) (if (= i n) acc (gen p (+ i 1) n (cons (sym (cat p (str i))) acc))))
-(def chk (xs i n ok) (if (= i n) ok (chk (cdr xs) (+ i 1) n (if (eq (car xs) (sym (cat "SYM" (str (- (- n 1) i))))) ok 0))))
-(def main () (let ((xs (gen "sym" 0 40000 nil))) (list (len xs) (chk xs 0 40000 1))))

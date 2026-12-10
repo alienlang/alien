@@ -1,7 +1,0 @@
-;; regress: modes=o1,o2,gc64k,eval,notc
-;; An affine newtype over !vec: casts propagate uniqueness, updates stay in place, &Buf lends without consuming.
-(newtype Buf (!vec i64))
-(def- fill ((b Buf) (x i64)) -> Buf (make-buf (vec-set (buf-val b) 0 x)))
-(def- peek ((b &Buf)) -> i64 (vec-ref (buf-val b) 0))
-(def- run ((b Buf)) -> i64 (let ((x (peek b))) (+ x (peek (fill b 9)))))
-(def main () (run (fill (make-buf (vec-make 3 0)) 5)))

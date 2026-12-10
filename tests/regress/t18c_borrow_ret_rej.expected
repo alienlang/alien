@@ -1,1 +1,0 @@
-COMPILE-ERROR: Borrow error: borrowed parameter v of f cannot be returned

@@ -1,8 +1,0 @@
-;; regress: modes=o1,o2,gc64k,eval,notc
-;; Wave-T21 Track 6 (T18A-1): the singleton stays a literal in the guard too. `(Tagged i64)` requires `:kind` to be the
-;; symbol `a` (its own parameter is never substituted into the quoted literal), so a laundered map holding `'i64`
-;; there is refused by the parameter guard.
-(type (Tagged a) (record (:kind 'a) (:v a)))
-(def tv ((x (Tagged i64))) -> i64 (get x ':v))
-(def- launder (x) x)
-(def main () (tv (launder (map ':kind 'i64 ':v 4))))

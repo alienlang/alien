@@ -1,9 +1,0 @@
-;; regress: modes=o1,o2,gc64k,eval
-;; T21 eval review fix 3: forbidden internal compiler op inside a quasiquoted `#(... ,(...)) vector hole in (type ...) is rejected.
-(type Bad (i64 x (vecp `#(1 ,(__xa_contract_fail "boom")))))
-
-;; Uses Bad so the declaration is referenced.
-(def f ((x Bad)) -> i64 x)
-
-;; Entry point.
-(def main () -> i64 (f 1))

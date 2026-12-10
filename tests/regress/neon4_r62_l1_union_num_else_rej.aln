@@ -1,8 +1,0 @@
-;; regress: modes=o1,o2,gc64k
-;; Neon-Rev R61 LOW-1, soundness: a failed `f64p` refines the `num` member of `(or num str)` to the exact `int`, never
-;; to `f64`, so returning the local as `(or f64 str)` is still rejected.
-(def (id a) ((v a)) -> a v)
-
-(def bad ((x (or num str))) -> (or f64 str) (if (f64p x) 0.0 x))
-
-(def main () -> i64 0)

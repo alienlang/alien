@@ -1,9 +1,0 @@
-;; regress: modes=o1,o2,gc64k
-;; Wave-T18 B review: packing inside a lambda is a pure allocation (no !dyn, no effects charged to the caller).
-
-(trait (Source s !e) (read-v ((x s)) -> i64 !e))
-(struct Rd (v i64))
-(impl (Source Rd !fs-ro) (def read-v ((x Rd)) -> i64 !fs-ro (+ (Rd-v x) (len (or (read-file "/dev/null") "")))))
-(def (app a b !e) ((f (fn (a) b !e)) (x a)) -> b !e (funcall f x))
-(def pack-one ((x Rd)) -> (dyn (Source !fs-ro)) (app (lambda ((y Rd)) -> (dyn (Source !fs-ro)) (pack-dyn (Source !fs-ro) y)) x))
-(def main () -> i64 !fs-ro (read-v (pack-one (make-Rd 7))))

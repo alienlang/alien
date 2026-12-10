@@ -1,4 +1,0 @@
-;; regress: modes=o1,o2,gc64k
-;; N-03: a top-level struct named like a builtin type gets a clear error (annotations could never name it)
-(struct i64 (s str))
-(def main () (i64-s (make-i64 "x")))

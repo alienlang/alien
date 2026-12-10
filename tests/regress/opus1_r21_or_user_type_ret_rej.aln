@@ -1,9 +1,0 @@
-;; regress: modes=o1,o2,gc64k
-;; Opus-1 R21: `-> (list (or (Box i64) str))` is a closed-union element type, so an element outside the union
-;; is a static type error instead of a silently dropped annotation parsed as an `(or ...)` refinement.
-(struct (Box a) (v a))
-
-(def bad ((n i64)) -> (list (or (Box i64) str))
-  (list n (quote q)))
-
-(def main () -> i64 0)

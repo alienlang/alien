@@ -1,6 +1,0 @@
-;; regress: modes=o1,o2,gc64k,eval,a64
-;; Wave-T12 fix (Opus-2 R55) boundary: a catch-all over a LONE singleton type is an open dispatch in the compiler
-;; and in `alien-eval` alike, since that singleton may equally be a literal or an `(eq x 'a)` narrowing; only a
-;; closed union of two or more members keeps the unreachable-arm check under a catch-all.
-(def one ((m 'ok)) -> i64 (case m ((ok) 1) ((err) 2) (t 0)))
-(def main () -> (list i64) (list (one 'ok)))

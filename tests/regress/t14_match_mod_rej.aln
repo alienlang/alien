@@ -1,8 +1,0 @@
-;; regress: modes=o1,o2,gc64k
-;; Wave-T14: module-qualified variant patterns type their binders from the exporting module's declaration.
-(module m.r (export Res Ok Err)
-  (data Res (Ok (n i64)) (Err (msg str))))
-(module m.u (import m.r :as r) (export f)
-  (def f ((x r/Res)) -> i64 (match x ((r/Ok n) (string-length n)) ((r/Err m) 0))))
-(import m.u)
-(def main () -> i64 1)

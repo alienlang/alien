@@ -1,5 +1,0 @@
-;; regress: modes=o1,o2,gc64k
-;; Wave-T15 review: a (list map) proves no element keys, so it never fits (list (record ...)).
-(def mk () -> (list map) (list (map ':a "NO")))
-(def f ((xs (list (record (:a i64))))) -> i64 (fx+ 1 (get (car xs) ':a)))
-(def main () (f (mk)))

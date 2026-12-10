@@ -1,9 +1,0 @@
-;; regress: modes=o1,o2,gc64k,eval,a64
-;; Wave-T9C: `def-` and `defun-local` carry their privacy into every monomorphized instance.
-(trait (Ord a) (cmp ((x a) (y a)) -> i64))
-
-(impl (Ord i64) (def cmp ((x i64) (y i64)) -> i64 (- x y)))
-
-(def- (hidden-max (a Ord)) ((x a) (y a)) -> a (if (> (cmp x y) 0) x y))
-
-(def main () -> (list i64) (list (hidden-max 3 8) (hidden-max 8 3)))

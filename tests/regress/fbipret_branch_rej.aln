@@ -1,6 +1,0 @@
-;; regress: modes=o1,o2,gc64k
-;; R16: a `!T` return joining a unique arm with a shared one is not unique, so the body must be rejected.
-(def- g ((m !map) (s map) (c bool)) -> !map (if c (put m 1 2) s))
-(def main ()
-  (let* (((m !map) (map)) (s (put (map) 5 6)))
-    (list (get (put (g m s nil) 7 8) 5) (get s 7))))

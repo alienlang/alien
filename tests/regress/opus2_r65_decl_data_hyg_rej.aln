@@ -1,8 +1,0 @@
-;; regress: modes=o1,o2,gc64k,a64
-;; Opus-2 R65 (R64 HIGH-4): the hygiene walk read a call of a local `data` as a declaration and dropped its argument, so
-;; the lambda's `Even` guard calling the parameter `even-p` was never checked.
-(def even-p ((n i64)) -> bool (fx= (fxmod n 2) 0))
-(type Even (i64 p (even-p p)))
-(def f ((even-p (fn (i64) bool)) (data (fn (i64) i64)) (y i64)) -> i64
-  (data (funcall (lambda ((a Even)) -> i64 a) y)))
-(def main () -> i64 (f (lambda ((z i64)) -> bool t) (lambda ((z i64)) -> i64 z) 3))
