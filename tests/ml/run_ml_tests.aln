@@ -2047,6 +2047,8 @@
         nil "xa-cli-main" "M13_CR19_EMB_CACHE_PASS" (list 'o1))
       (run-modes-entry repo-dir alien "m13_cr19_quant_mlp_test" "tests/ml/m13_cr19_quant_mlp_test.aln"
         nil "xa-cli-main" "M13_CR19_QUANT_MLP_PASS" (list 'o1))
+      (run-modes-entry repo-dir alien "m13_cr19_quant_serve_test" "tests/ml/m13_cr19_quant_serve_test.aln"
+        nil "xa-cli-main" "M13_CR19_QUANT_SERVE_PASS" (list 'o1))
       (run-rt-cli-test repo-dir alien tmp-dir "m13_a100_infer_parity_test"
         "tests/ml/m13_a100_infer_parity_test.aln" (env-nonempty-nil "ALIEN_ML_RT_BIN")
         "M13_A100_INFER_PARITY_PASSED")
