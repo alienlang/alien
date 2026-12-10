@@ -82,6 +82,7 @@ public enum AlienDBError: Error, Equatable, Sendable, CustomStringConvertible {
     case wrongKey
     case busy
     case unmapFailed
+    case indexUnavailable
     case integerOutOfRange(Int64)
     case invalidBridgeStoreId(String)
     case notOpen
@@ -194,6 +195,8 @@ public enum AlienDBError: Error, Equatable, Sendable, CustomStringConvertible {
             return "AlienDBError.busy: operation busy or checkpoint cancelled"
         case .unmapFailed:
             return "AlienDBError.unmapFailed: memory-mapped segment unmap failed"
+        case .indexUnavailable:
+            return "AlienDBError.indexUnavailable: requested search or vector index is unavailable"
         case let .integerOutOfRange(val):
             return "AlienDBError.integerOutOfRange: \(val) outside signed 61-bit range"
         case let .invalidBridgeStoreId(id):

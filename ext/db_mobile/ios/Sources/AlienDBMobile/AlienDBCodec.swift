@@ -234,6 +234,7 @@ public struct AlienDBSearchField: Sendable, Equatable, Hashable {
 /// Pre-replay BM25 SearchDef matching OP-OPEN-DEFS ([tid, defVer, [[colIdx, weight], ...], hasRank, rankCol, rankDesc]).
 public struct AlienDBSearchDef: Sendable, Equatable, Hashable {
     public static let maxFields = 16
+    public static let maxFieldWeight: Double = 1000.0
 
     public let tableId: Int64
     public let defVersion: Int64
@@ -277,6 +278,7 @@ public struct AlienDBSearchDef: Sendable, Equatable, Hashable {
             guard field.colIndex >= 0,
                   field.weight.isFinite,
                   field.weight >= 0.0,
+                  field.weight <= Self.maxFieldWeight,
                   seenCols.insert(field.colIndex).inserted else {
                 throw AlienDBError.badArg
             }
@@ -296,6 +298,9 @@ public struct AlienDBSearchDef: Sendable, Equatable, Hashable {
     public static func encodeOpenDefs(_ defs: [AlienDBSearchDef]) throws -> Data {
         guard !defs.isEmpty else {
             return Data()
+        }
+        guard defs.count <= AlienDBCodec.maxListItems else {
+            throw AlienDBError.badArg
         }
         var seenTables: Set<Int64> = []
         seenTables.reserveCapacity(defs.count)
@@ -473,6 +478,7 @@ public enum AlienDBCodec {
     public static let minMessageBytes = 21
     public static let maxDepth = 8
     public static let maxListItems = 65_536
+    private static let maxBodyBytes = AlienDB.maxRequestBytes - 20
 
     /// Compute IEEE/Castagnoli CRC32C over raw bytes.
     public static func crc32c(_ data: Data) -> UInt32 {
@@ -494,10 +500,8 @@ public enum AlienDBCodec {
     public static func encodeValue(_ body: AlienDBValue) throws -> Data {
         var out = Data()
         out.reserveCapacity(64)
-        try encodeValue(body, depth: 1, into: &out)
-        guard out.count <= AlienDB.maxRequestBytes - 20 else {
-            throw AlienDBError.requestTooLarge(out.count)
-        }
+        var remaining = maxBodyBytes
+        try encodeValue(body, depth: 1, remaining: &remaining, into: &out)
         return out
     }
 
@@ -509,7 +513,8 @@ public enum AlienDBCodec {
         appendLE32(&out, version)
         appendLE32(&out, 0)
         appendLE32(&out, opCode)
-        try encodeValue(body, depth: 1, into: &out)
+        var remaining = maxBodyBytes
+        try encodeValue(body, depth: 1, remaining: &remaining, into: &out)
         let totalLen = out.count + 4
         guard totalLen <= AlienDB.maxRequestBytes else {
             throw AlienDBError.requestTooLarge(totalLen)
@@ -576,7 +581,7 @@ public enum AlienDBCodec {
         case 907:
             return .capacityExceeded
         case 908:
-            return .quotaFull
+            return .indexUnavailable
         case 909:
             return .poisoned
         case 911:
@@ -625,43 +630,85 @@ public enum AlienDBCodec {
         return out
     }
 
-    private static func encodeValue(_ val: AlienDBValue, depth: Int, into out: inout Data) throws {
+    private static func consumeBudget(_ needed: Int, remaining: inout Int, currentLen: Int) throws {
+        guard needed >= 0 && needed <= remaining else {
+            let overflowLen = (needed > 0 && currentLen <= Int.max - needed)
+                ? (currentLen + needed)
+                : (AlienDB.maxRequestBytes + 1)
+            throw AlienDBError.requestTooLarge(overflowLen)
+        }
+        remaining -= needed
+    }
+
+    private static func encodeValue(
+        _ val: AlienDBValue,
+        depth: Int,
+        remaining: inout Int,
+        into out: inout Data
+    ) throws {
         guard depth <= maxDepth else {
             throw AlienDBError.nestingTooDeep
         }
         switch val {
         case .null:
+            try consumeBudget(1, remaining: &remaining, currentLen: out.count)
             out.append(0)
         case let .bool(flag):
+            try consumeBudget(1, remaining: &remaining, currentLen: out.count)
             out.append(flag ? 2 : 1)
         case let .int(num):
             let checked = try AlienDBIntegerLimits.validate(num)
+            try consumeBudget(9, remaining: &remaining, currentLen: out.count)
             out.append(3)
             appendLE64(&out, UInt64(bitPattern: checked))
         case let .real(dbl):
             guard dbl.isFinite else {
                 throw AlienDBError.nonFiniteDouble
             }
+            try consumeBudget(9, remaining: &remaining, currentLen: out.count)
             let canonical = (dbl == 0.0) ? 0.0 : dbl
             out.append(4)
             appendLE64(&out, canonical.bitPattern)
         case let .string(str):
-            let utf8 = Array(str.utf8)
+            let byteCount = str.utf8.count
+            guard remaining >= 5 && byteCount <= remaining - 5 else {
+                let overflowLen = (byteCount <= Int.max - 5 - out.count)
+                    ? (out.count + 5 + byteCount)
+                    : (AlienDB.maxRequestBytes + 1)
+                throw AlienDBError.requestTooLarge(overflowLen)
+            }
+            remaining -= 5 + byteCount
             out.append(5)
-            appendLE32(&out, UInt32(utf8.count))
-            out.append(contentsOf: utf8)
+            appendLE32(&out, UInt32(byteCount))
+            out.append(contentsOf: str.utf8)
         case let .bytes(raw):
+            let byteCount = raw.count
+            guard remaining >= 5 && byteCount <= remaining - 5 else {
+                let overflowLen = (byteCount <= Int.max - 5 - out.count)
+                    ? (out.count + 5 + byteCount)
+                    : (AlienDB.maxRequestBytes + 1)
+                throw AlienDBError.requestTooLarge(overflowLen)
+            }
+            remaining -= 5 + byteCount
             out.append(6)
-            appendLE32(&out, UInt32(raw.count))
+            appendLE32(&out, UInt32(byteCount))
             out.append(raw)
         case let .list(items):
-            guard items.count <= maxListItems else {
+            let itemCount = items.count
+            guard itemCount <= maxListItems else {
                 throw AlienDBError.badArg
             }
+            guard remaining >= 5 && itemCount <= remaining - 5 else {
+                let overflowLen = (itemCount <= Int.max - 5 - out.count)
+                    ? (out.count + 5 + itemCount)
+                    : (AlienDB.maxRequestBytes + 1)
+                throw AlienDBError.requestTooLarge(overflowLen)
+            }
+            remaining -= 5
             out.append(7)
-            appendLE32(&out, UInt32(items.count))
+            appendLE32(&out, UInt32(itemCount))
             for item in items {
-                try encodeValue(item, depth: depth + 1, into: &out)
+                try encodeValue(item, depth: depth + 1, remaining: &remaining, into: &out)
             }
         }
     }
