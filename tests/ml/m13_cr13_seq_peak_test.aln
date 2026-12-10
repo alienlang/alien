@@ -187,6 +187,7 @@
         (cons "bar_silu_bf16" (v8/pk-ew-ptx-module 'bar 'silu 'bf16 65536 384)) (cons "bar_relu_f16" (v8/pk-ew-ptx-module 'bar 'relu 'f16 4 8))
         (cons "bar_none_bf16" (v8/pk-ew-ptx-module 'bar 'none 'bf16 4 8)) (cons "bar_silu_f16" (v8/pk-ew-ptx-module 'bar 'silu 'f16 4 8))
         (cons "colsum_s1_bf16" (v8/pk-sr-s1-module 'colsum 'bf16)) (cons "colsum_s1_f16" (v8/pk-sr-s1-module 'colsum 'f16))
+        (cons "colsum_1k_bf16" (v8/pk-cs-1k-module 'bf16)) (cons "colsum_1k_f16" (v8/pk-cs-1k-module 'f16))
         (cons "dwdb_s1_bf16" (v8/pk-sr-s1-module 'dwdb 'bf16)) (cons "dwdb_s1_f16" (v8/pk-sr-s1-module 'dwdb 'f16))
         (cons "colsum_s2" (v8/pk-sr-s2-module 'colsum)) (cons "dwdb_s2" (v8/pk-sr-s2-module 'dwdb))
         (cons "ln_bf16_v3" (lw/ln-pk-module 'bf16 384)) (cons "ln_f16_v3" (lw/ln-pk-module 'f16 384))
@@ -291,10 +292,12 @@
 (def- kernel-specs () -> (list any)
   (let ((ew (lambda ((op sym) (act sym) (dt sym)) -> any (list (v8/pk-ew-name op act dt) 256 (v8/pk-ew-ptx-module op act dt 4 8))))
         (sr (lambda ((op sym) (dt sym)) -> any (list (v8/pk-sr-s1-name op dt) 256 (v8/pk-sr-s1-module op dt))))
+        (c1k (lambda ((dt sym)) -> any (list (v8/pk-cs-1k-name dt) (car (v8/pk-cs-1k-block)) (v8/pk-cs-1k-module dt))))
         (s2 (lambda ((op sym)) -> any (list (v8/pk-sr-s2-name op) (car (v8/pk-sr-s2-block)) (v8/pk-sr-s2-module op))))
         (ln (lambda ((dt sym) (cols i64)) -> any (list (lw/ln-pk-name-for dt cols) 256 (lw/ln-pk-module dt cols)))))
     (list (funcall ew 'ams 'none 'bf16) (funcall ew 'ams 'none 'f16) (funcall ew 'bar 'silu 'bf16) (funcall ew 'bar 'silu 'f16)
           (funcall ew 'bar 'relu 'bf16) (funcall ew 'bar 'none 'f16) (funcall sr 'colsum 'bf16) (funcall sr 'colsum 'f16)
+          (funcall c1k 'bf16) (funcall c1k 'f16)
           (funcall sr 'dwdb 'bf16) (funcall sr 'dwdb 'f16) (funcall s2 'colsum) (funcall s2 'dwdb)
           (funcall ln 'bf16 8) (funcall ln 'bf16 384) (funcall ln 'bf16 520) (funcall ln 'bf16 1024)
           (funcall ln 'f16 8) (funcall ln 'f16 384) (funcall ln 'f16 520) (funcall ln 'f16 1024))))
@@ -334,6 +337,12 @@
                              (list (ar dt x) (aw 'f32 p) (au rows) (au cols) (au (v8/pk-sr-rows-per-split 'colsum rows cols)) (au (v8/pk-sr-vc))))
         (fru/fmt-cuda-launch (kid ks (v8/pk-sr-s2-name 'colsum)) (v8/pk-sr-s2-grid cols) (v8/pk-sr-s2-block)
                              (list (ar 'f32 p) (aw 'f32 o) (au cols) (au (v8/pk-sr-splits 'colsum rows cols))))))
+
+;; Single-pass 1-kernel colsum launch line (zero-initialized workspace p, f32 output o).
+(def- colsum-1k-line ((ks (map str i64)) (dt sym) (x i64) (p i64) (o i64) (rows i64) (cols i64)) -> str
+  (fru/fmt-cuda-launch (kid ks (v8/pk-cs-1k-name dt)) (v8/pk-cs-1k-grid dt rows cols) (v8/pk-cs-1k-block)
+                       (list (ar dt x) (aw 'f32 p) (aw 'f32 o) (au rows) (au cols)
+                             (au (v8/pk-cs-1k-rows-per-split rows cols)))))
 
 ;; LayerNorm dwdb Stage 1 + Stage 2 launch lines (hs = dy x mu rstd dw-part db-part dw db).
 (def- dwdb-lines ((ks (map str i64)) (dt sym) (hs (list i64)) (rows i64) (cols i64)) -> (list str)
@@ -479,22 +488,29 @@
   (let* ((n (fx* rows cols)) (sc (v8/pk-sr-splits 'colsum rows cols)) (sd (v8/pk-sr-splits 'dwdb rows cols))
          (x (hdata 8 n 256 0.0)) (dy (hdata 9 n 128 0.0)) (mu (hdata 10 rows 64 0.0)) (rs (hdata 11 rows 32 1.0))
          (hx (up! sess dt x)) (hdy (up! sess dt dy)) (hmu (up! sess 'f32 mu)) (hrs (up! sess 'f32 rs))
-         (hp (fill! sess 'f32 (fx* sc cols) 0.0)) (hp1 (fill! sess 'f32 (fx* sd cols) 0.0)) (hp2 (fill! sess 'f32 (fx* sd cols) 0.0))
-         (o1 (fill! sess 'f32 cols 0.0)) (o2 (fill! sess 'f32 cols 0.0)) (w1 (fill! sess 'f32 cols 0.0)) (b1 (fill! sess 'f32 cols 0.0))
+         (hp (fill! sess 'f32 (fx* sc cols) 0.0)) (hp1k (fill! sess 'f32 (v8/pk-cs-1k-part-elems rows cols) 0.0))
+         (hp1 (fill! sess 'f32 (fx* sd cols) 0.0)) (hp2 (fill! sess 'f32 (fx* sd cols) 0.0))
+         (o1 (fill! sess 'f32 cols 0.0)) (o2 (fill! sess 'f32 cols 0.0))
+         (o1k1 (fill! sess 'f32 cols 0.0)) (o1k2 (fill! sess 'f32 cols 0.0))
+         (w1 (fill! sess 'f32 cols 0.0)) (b1 (fill! sess 'f32 cols 0.0))
          (w2 (fill! sess 'f32 cols 0.0)) (b2 (fill! sess 'f32 cols 0.0))
          (_r (run-lines! sess (append (colsum-lines ks dt hx hp o1 rows cols) (colsum-lines ks dt hx hp o2 rows cols)
+                                      (list (colsum-1k-line ks dt hx hp1k o1k1 rows cols)
+                                            (colsum-1k-line ks dt hx hp1k o1k2 rows cols))
                                       (dwdb-lines ks dt (list hdy hx hmu hrs hp1 hp2 w1 b1) rows cols)
                                       (dwdb-lines ks dt (list hdy hx hmu hrs hp1 hp2 w2 b2) rows cols))))
-         (g1 (down! sess 'f32 o1)) (g2 (down! sess 'f32 o2)) (gw1 (down! sess 'f32 w1)) (gb1 (down! sess 'f32 b1))
+         (g1 (down! sess 'f32 o1)) (g2 (down! sess 'f32 o2))
+         (g1k1 (down! sess 'f32 o1k1)) (g1k2 (down! sess 'f32 o1k2))
+         (gw1 (down! sess 'f32 w1)) (gb1 (down! sess 'f32 b1))
          (gw2 (down! sess 'f32 w2)) (gb2 (down! sess 'f32 b2))
          (cr (col-ref x 0 n 0 cols (f64-vec-make cols 0.0) (f64-vec-make cols 0.0)))
          (dr (dwdb-ref dy x mu rs 0 n 0 0 cols (f64-vec-make cols 0.0) (f64-vec-make cols 0.0) (f64-vec-make cols 0.0) (f64-vec-make cols 0.0)))
-         (e (fmax (red-err g1 (car cr) (cdr cr) 0 cols 0.0)
+         (e (fmax (fmax (red-err g1 (car cr) (cdr cr) 0 cols 0.0) (red-err g1k1 (car cr) (cdr cr) 0 cols 0.0))
                   (fmax (red-err gw1 (at dr 0) (at dr 2) 0 cols 0.0) (red-err gb1 (at dr 1) (at dr 3) 0 cols 0.0)))))
-    (free-all! sess (list hx hdy hmu hrs hp hp1 hp2 o1 o2 w1 b1 w2 b2))
+    (free-all! sess (list hx hdy hmu hrs hp hp1k hp1 hp2 o1 o2 o1k1 o1k2 w1 b1 w2 b2))
     (check (cat "colsum / dwdb " (str dt) " [" (str rows) "," (str cols) "] err " (str e)) (f64< e 1.0))
     (check (cat "reductions deterministic " (str dt) " [" (str rows) "," (str cols) "]")
-           (and (same-bits g1 g2 0 cols) (same-bits gw1 gw2 0 cols) (same-bits gb1 gb2 0 cols)))
+           (and (same-bits g1 g2 0 cols) (same-bits g1k1 g1k2 0 cols) (same-bits gw1 gw2 0 cols) (same-bits gb1 gb2 0 cols)))
     e))
 
 ;; Gate 2a over bf16 and f16: [65536, 384] plus odd / tail shapes.
@@ -839,6 +855,11 @@
   (fru/fmt-cuda-launch (kid ks (v8/pk-sr-s1-name 'colsum 'bf16)) (list gx gy 1) '(256 1 1)
                        (list (ar 'bf16 a) (aw 'f32 p) (au rows) (au cols) (au rps) (au vc))))
 
+;; colsum 1-kernel (bf16) guard launch with grid (gx, gy), block bx, [rows, cols], and rps.
+(def- cs1k-guard-line ((ks (map str i64)) (a i64) (p i64) (y i64) (gx i64) (gy i64) (bx i64) (rows i64) (cols i64) (rps i64)) -> str
+  (fru/fmt-cuda-launch (kid ks (v8/pk-cs-1k-name 'bf16)) (list gx gy 1) (list bx 1 1)
+                       (list (ar 'bf16 a) (aw 'f32 p) (aw 'f32 y) (au rows) (au cols) (au rps))))
+
 ;; colsum Stage 2 guard launch with grid gx, block bx, cols and splits.
 (def- s2-guard-line ((ks (map str i64)) (p i64) (o i64) (gx i64) (bx i64) (cols i64) (splits i64)) -> str
   (fru/fmt-cuda-launch (kid ks (v8/pk-sr-s2-name 'colsum)) (list gx 1 1) (list bx 1 1)
@@ -859,6 +880,11 @@
         ((eq kind 's2-cols0) (s2-guard-line ks p y 1 512 0 4))
         ((eq kind 's2-block) (s2-guard-line ks p y 1 256 32 4))
         ((eq kind 's2-ok) (s2-guard-line ks p y 2 512 64 4))
+        ((eq kind 'cs1k-ok) (cs1k-guard-line ks a p y 2 1 512 8 64 8))
+        ((eq kind 'cs1k-block) (cs1k-guard-line ks a p y 2 1 256 8 64 8))
+        ((eq kind 'cs1k-grid) (cs1k-guard-line ks a p y 1 1 512 8 64 8))
+        ((eq kind 'cs1k-cols0) (cs1k-guard-line ks a p y 1 1 512 8 0 8))
+        ((eq kind 'cs1k-short) (cs1k-guard-line ks a y y 2 2 512 8 64 4))
         (t (s2-guard-line ks p y 1 512 64 4))))
 
 ;; One guard case on a fresh daemon: kind 'ams-short (output one element short), 'ln-wide (cols beyond the kernel's
@@ -870,6 +896,7 @@
          (ks (load-kernels! sess (list (list (v8/pk-ew-name 'ams 'none 'bf16) 256 (v8/pk-ew-ptx-module 'ams 'none 'bf16 4 8))
                                        (list (lw/ln-pk-name-for 'bf16 384) 256 (lw/ln-pk-module 'bf16 384))
                                        (list (v8/pk-sr-s1-name 'colsum 'bf16) 256 (v8/pk-sr-s1-module 'colsum 'bf16))
+                                       (list (v8/pk-cs-1k-name 'bf16) (car (v8/pk-cs-1k-block)) (v8/pk-cs-1k-module 'bf16))
                                        (list (v8/pk-sr-s2-name 'colsum) (car (v8/pk-sr-s2-block)) (v8/pk-sr-s2-module 'colsum)))
                             (map)))
          (a (fill! sess 'bf16 4096 0.5)) (o (fill! sess 'bf16 4095 0.0)) (w (fill! sess 'bf16 1024 1.0)) (p (fill! sess 'f32 4096 0.0))
@@ -884,7 +911,8 @@
   (guard-case! bin 'ams-short t) (guard-case! bin 'ln-wide t) (guard-case! bin 'ln-cols0 t) (guard-case! bin 'ln-block t)
   (guard-case! bin 'sr-vc0 t) (guard-case! bin 'sr-cols0 t) (guard-case! bin 'sr-grid t)
   (guard-case! bin 's2-cols0 t) (guard-case! bin 's2-block t) (guard-case! bin 's2-grid t)
-  (guard-case! bin 'ln-ok nil) (guard-case! bin 'sr-ok nil) (guard-case! bin 's2-ok nil)
+  (guard-case! bin 'cs1k-block t) (guard-case! bin 'cs1k-grid t) (guard-case! bin 'cs1k-cols0 t) (guard-case! bin 'cs1k-short t)
+  (guard-case! bin 'ln-ok nil) (guard-case! bin 'sr-ok nil) (guard-case! bin 's2-ok nil) (guard-case! bin 'cs1k-ok nil)
   (print "[PASS] Gate 2d: device launch guards trap short slices, wide rows, cols = 0, vc = 0, wrong blockDim and short grids")
   t)
 
