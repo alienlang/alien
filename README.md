@@ -502,7 +502,7 @@ fun view(s: State): Any? {
 
 ## 4. Machine Learning (Alien-ML)
 
-**Alien-ML (`lib/ml/`, 276 modules; `ext/ml/`)** unifies pure models, higher-order autodiff, direct PTX 7.x GPU kernels (zero LLVM/CUDA SDK), Metal/Vulkan compute, distributed training, and LLM serving with zero core bloat.
+**Alien-ML (`lib/ml/`, 277 modules; `ext/ml/`)** unifies pure models, higher-order autodiff, direct PTX 7.x GPU kernels (zero LLVM/CUDA SDK), Metal/Vulkan compute, distributed training, and LLM serving with zero core bloat.
 
 - **Single-GPU Llama-3 1B/3B/8B, Gemma-4-31B NVFP4 & GPT-OSS-120B MXFP4 inference (A100-80GB):**
   - Faster than PyTorch `gpt-fast` across 60 Llama-3 configs (**0** PyTorch wins, 7 ties within 3%; full numerical parity): **1.03x-1.28x** BF16, **1.03x-1.45x** FP32, **1.11x-2.18x** W8A16, **1.19x-4.18x** W4A16.
