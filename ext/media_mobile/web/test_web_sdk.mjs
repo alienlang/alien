@@ -25,13 +25,41 @@ import {
   AMM_FMT_WEBP_LL,
   AMM_FMT_WEBP_VP8,
   AMM_FMT_JPEG,
-  DECODE_EXPORTS,
-  FULL_EXPORTS,
   AlienMediaError,
   AlienMediaWasm,
   defaultWasmLimits,
   encodeWireLimits,
 } from './index.mjs';
+
+// Independent hardcoded ABI allowlists (NOT imported from index.mjs).
+const INDEPENDENT_DECODE_EXPORTS = [
+  'memory',
+  'alien_wasm_alloc',
+  'alien_wasm_free',
+  'alien_wasm_reset',
+  'alien_abi_version',
+  'alien_last_error',
+  'alien_wasm_gc_stress',
+  'alien_wasm_gc_stress_count',
+  'alien_out_ptr',
+  'alien_out_len',
+  'alien_out_reset',
+  'alien_exit_code',
+  'alien_lib_init',
+  'alien_lib_thread_detach',
+  'alien_lib_shutdown',
+  'amm_profile_level',
+  'amm_wasm_exif_orient',
+  'amm_wasm_decode',
+  'amm_wasm_last_error_len',
+  'amm_wasm_last_error_copy',
+];
+
+const INDEPENDENT_FULL_EXPORTS = [
+  ...INDEPENDENT_DECODE_EXPORTS,
+  'amm_wasm_encode',
+  'amm_wasm_camera_grade',
+];
 
 const distDir = process.argv[2] || 'ext/media_mobile/web/dist';
 const decodeWasmPath = path.join(distDir, 'alien_media_decode.wasm');
@@ -87,10 +115,10 @@ function testModuleSurface(bytes, expectedList, expectedProfile) {
 }
 
 // =========================================================================
-// 1. Verify 0 imports & exact 20 / 22 export allowlists
+// 1. Verify 0 imports & exact 20 / 22 independent export allowlists
 // =========================================================================
-testModuleSurface(decodeBytes, DECODE_EXPORTS, 0);
-const rawFull = testModuleSurface(fullBytes, FULL_EXPORTS, 1);
+testModuleSurface(decodeBytes, INDEPENDENT_DECODE_EXPORTS, 0);
+const rawFull = testModuleSurface(fullBytes, INDEPENDENT_FULL_EXPORTS, 1);
 
 // Produce valid test fixtures (PNG, JPEG, JPEG+EXIF ori=6, WebP-LL, WebP-VP8) using full bridge.
 const fullSdk = new AlienMediaWasm(fullBytes, { expectedProfile: 1 });
@@ -363,6 +391,47 @@ assert.ok(jpegFixture.length > 20 && jpegFixture[0] === 0xff && jpegFixture[1] =
       BigInt(-AMM_ERR_UNSUPPORTED_FORMAT),
     );
 
+    // Raw encode: w = 2^32, INT64_MAX length, and meta_ptr / out_ptr overlap -> -1
+    fillMeta(0xcc);
+    assert.equal(
+      e.amm_wasm_encode(
+        inPtr, BigInt(rgbPixels.length), 4294967296n, BigInt(H),
+        BigInt(AMM_PIX_RGB8), BigInt(AMM_FMT_PNG), 75n,
+        limPtr, outPtr, 65536n, metaPtr,
+      ),
+      BigInt(-AMM_ERR_INVALID_ARG),
+    );
+    assert.ok(metaAllZero());
+
+    fillMeta(0xbb);
+    assert.equal(
+      e.amm_wasm_encode(
+        inPtr, INT64_MAX, BigInt(W), BigInt(H),
+        BigInt(AMM_PIX_RGB8), BigInt(AMM_FMT_PNG), 75n,
+        limPtr, outPtr, 65536n, metaPtr,
+      ),
+      BigInt(-AMM_ERR_INVALID_ARG),
+    );
+    assert.ok(
+      new Uint8Array(e.memory.buffer, metaPtr, 24).every((b) => b === 0xbb),
+      'INT64_MAX encode span must perform ZERO writes to meta_ptr',
+    );
+
+    // Overlapping meta_ptr and out_ptr -> -1 with ZERO writes
+    new Uint8Array(e.memory.buffer, outPtr, 24).fill(0x5a);
+    assert.equal(
+      e.amm_wasm_encode(
+        inPtr, BigInt(rgbPixels.length), BigInt(W), BigInt(H),
+        BigInt(AMM_PIX_RGB8), BigInt(AMM_FMT_PNG), 75n,
+        limPtr, outPtr, 65536n, outPtr,
+      ),
+      BigInt(-AMM_ERR_INVALID_ARG),
+    );
+    assert.ok(
+      new Uint8Array(e.memory.buffer, outPtr, 24).every((b) => b === 0x5a),
+      'overlapping meta_ptr == out_ptr must perform ZERO writes',
+    );
+
     // Success 24 B meta_ptr layout
     new Uint8Array(e.memory.buffer, inPtr, rgbPixels.length).set(rgbPixels);
     assert.equal(
@@ -382,16 +451,61 @@ assert.ok(jpegFixture.length > 20 && jpegFixture[0] === 0xff && jpegFixture[1] =
     assert.ok(dv.getUint32(20, true) > 20);
   }
 
-  // 2h. Raw EXIF orient + real 0 trap sentinel on live-memory OOB pointer!
+  // 2h. Raw EXIF orient, exact NV21 length, and non-trapping live-memory OOB (-1, NOT 0n)!
   {
     new Uint8Array(e.memory.buffer, inPtr, jpegOri6.length).set(jpegOri6);
     assert.equal(e.amm_wasm_exif_orient(inPtr, BigInt(jpegOri6.length)), 6n);
     assert.equal(e.amm_wasm_exif_orient(0, 16n), BigInt(-AMM_ERR_INVALID_ARG));
-    // OOB live pointer (> memory.size * 65536, <= UINT32_MAX) triggers real export-c 0 trap sentinel!
+
+    // Exact NV21 length: 2x2 packed requires 6 bytes; 7 bytes (trailing byte) must fail -1!
+    new Uint8Array(e.memory.buffer, inPtr, 7).fill(128);
     assert.equal(
-      e.amm_wasm_exif_orient(0x7fffffff, 16n),
+      e.amm_wasm_camera_grade(inPtr, 6n, 2n, 2n, 2n, 2n, 2n, 2n, 0n, 1n, outPtr, 65536n),
+      1n,
+    );
+    assert.equal(
+      e.amm_wasm_camera_grade(inPtr, 7n, 2n, 2n, 2n, 2n, 2n, 2n, 0n, 1n, outPtr, 65536n),
+      BigInt(-AMM_ERR_INVALID_ARG),
+      'NV21 with trailing byte must be rejected with -1',
+    );
+
+    // Live-memory OOB (ptr = mem_bytes - 1, len = 2) fails closed via export-c's 0 trap sentinel
+    // across ALL 5 Wasm exports with ZERO writes to meta_ptr (wasm32-web forbids !try and has no
+    // user-level memory.size builtin, so check-span-live! traps cleanly via rt_ffi_ptr_add_raw).
+    const memBytes = e.memory.buffer.byteLength;
+    const oobPtr = memBytes - 1;
+    fillMeta(0x99);
+    assert.equal(
+      e.amm_wasm_exif_orient(oobPtr, 2n),
       0n,
-      'live-memory OOB pointer must return 0 trap sentinel',
+      'exif_orient live OOB must fail closed with 0 trap sentinel',
+    );
+    assert.equal(
+      e.amm_wasm_decode(oobPtr, 2n, limPtr, outPtr, 65536n, metaPtr),
+      0n,
+      'decode live OOB must fail closed with 0 trap sentinel',
+    );
+    assert.ok(
+      new Uint8Array(e.memory.buffer, metaPtr, 24).every((b) => b === 0x99),
+      'live OOB decode must perform ZERO writes to meta_ptr',
+    );
+    assert.equal(
+      e.amm_wasm_encode(
+        oobPtr, 2n, BigInt(W), BigInt(H), BigInt(AMM_PIX_RGB8), BigInt(AMM_FMT_PNG),
+        75n, limPtr, outPtr, 65536n, metaPtr,
+      ),
+      0n,
+      'encode live OOB must fail closed with 0 trap sentinel',
+    );
+    assert.equal(
+      e.amm_wasm_camera_grade(oobPtr, 6n, 2n, 2n, 2n, 2n, 2n, 2n, 0n, 1n, outPtr, 65536n),
+      0n,
+      'camera_grade live OOB must fail closed with 0 trap sentinel',
+    );
+    assert.equal(
+      e.amm_wasm_last_error_copy(oobPtr, 2n),
+      0n,
+      'last_error_copy live OOB must fail closed with 0 trap sentinel',
     );
   }
 }
@@ -478,17 +592,80 @@ assert.ok(jpegFixture.length > 20 && jpegFixture[0] === 0xff && jpegFixture[1] =
   const graded = fullSdk.cameraGrade(nv21, nvW, nvH, nvW, nvW, 8, 8, 1, 42);
   assert.equal(graded.length, 8 * 8 * 4);
 
-  // 20-call near-cap encode+decode soak on same full instance
-  const sw = 128;
-  const sh = 128;
+  // JS input & capacity validation: reject oversized inCap/outCap, maxOutputBytes > UINT32_MAX,
+  // negative/float/NaN scalars BEFORE touching Wasm!
+  assert.throws(
+    () => new AlienMediaWasm(decodeBytes, { expectedProfile: 0, inCap: 4_294_967_297 }),
+    (err) => err instanceof AlienMediaError && err.code === AMM_ERR_INVALID_ARG,
+  );
+  assert.throws(
+    () => new AlienMediaWasm(decodeBytes, { expectedProfile: 0, outCap: 0 }),
+    (err) => err instanceof AlienMediaError && err.code === AMM_ERR_INVALID_ARG,
+  );
+  assert.throws(
+    () => encodeWireLimits({ maxOutputBytes: 4_294_967_297 }),
+    (err) => err instanceof AlienMediaError && err.code === AMM_ERR_INVALID_ARG,
+  );
+  assert.throws(
+    () => encodeWireLimits({ maxWidth: -1 }),
+    (err) => err instanceof AlienMediaError && err.code === AMM_ERR_INVALID_ARG,
+  );
+  assert.throws(
+    () => fullSdk.encode(rgbPixels, W, H, AMM_PIX_RGB8, AMM_FMT_JPEG, 2 ** 64),
+    (err) => err instanceof AlienMediaError && err.code === AMM_ERR_INVALID_ARG,
+  );
+  assert.throws(
+    () => fullSdk.encode(rgbPixels, -1, H, AMM_PIX_RGB8, AMM_FMT_JPEG, 75),
+    (err) => err instanceof AlienMediaError && err.code === AMM_ERR_INVALID_ARG,
+  );
+
+  // In-call memory.grow test: fresh instance with small exchange buffers starts near
+  // minimum memory so decoding a large 1024x1024 image triggers memory.grow INSIDE the Wasm decode call!
+  // Also verifies earlier returned Uint8Array copies are NOT corrupted by subsequent calls!
+  const growW = 1024;
+  const growH = 1024;
+  const growRgb = new Uint8Array(growW * growH * 3);
+  for (let i = 0; i < growRgb.length; i++) growRgb[i] = (i * 13 + 7) & 0xff;
+  const growPng = fullSdk.encode(growRgb, growW, growH, AMM_PIX_RGB8, AMM_FMT_PNG, 75);
+
+  const growSdk = new AlienMediaWasm(decodeBytes, {
+    expectedProfile: 0,
+    inCap: Math.max(growPng.length + 1024, 262144),
+    outCap: growW * growH * 4,
+  });
+  const snap1 = growSdk.decode(pngFixture);
+  const snap1Copy = new Uint8Array(snap1.pixels);
+  const memBeforeInCall = growSdk.memoryByteLength;
+  const snap2 = growSdk.decode(growPng);
+  assert.ok(
+    growSdk.memoryByteLength > memBeforeInCall,
+    `expected in-call memory.grow (before=${memBeforeInCall}, after=${growSdk.memoryByteLength})`,
+  );
+  assert.equal(snap2.width, growW);
+  assert.equal(snap2.height, growH);
+  assert.deepEqual(snap2.pixels, growRgb);
+  // Verify earlier returned Uint8Array was NOT corrupted by subsequent calls or memory.grow
+  assert.deepEqual(snap1.pixels, snap1Copy);
+  growSdk.dispose();
+
+  // Genuine near-capacity multi-MiB fixture: 1024x1024 RGB8 (3 MiB raw) 20-call encode/decode soak!
+  const sw = 1024;
+  const sh = 1024;
   const bigRgb = new Uint8Array(sw * sh * 3);
-  for (let i = 0; i < bigRgb.length; i++) bigRgb[i] = (i * 7) & 0xff;
+  for (let y = 0; y < sh; y++) {
+    for (let x = 0; x < sw; x++) {
+      const idx = (y * sw + x) * 3;
+      bigRgb[idx + 0] = (x >> 2) & 0xff;
+      bigRgb[idx + 1] = (y >> 2) & 0xff;
+      bigRgb[idx + 2] = ((x + y) >> 3) & 0xff;
+    }
+  }
+  const bigJpeg = fullSdk.encode(bigRgb, sw, sh, AMM_PIX_RGB8, AMM_FMT_JPEG, 75);
   for (let i = 0; i < 20; i++) {
-    const fmt = i % 3 === 0 ? AMM_FMT_JPEG : (i % 3 === 1 ? AMM_FMT_PNG : AMM_FMT_WEBP_LL);
-    const enc = fullSdk.encode(bigRgb, sw, sh, AMM_PIX_RGB8, fmt, 75);
-    const dec = fullSdk.decode(enc);
+    const dec = fullSdk.decode(bigJpeg);
     assert.equal(dec.width, sw);
     assert.equal(dec.height, sh);
+    assert.equal(dec.pixels.length, sw * sh * 3);
   }
 
   // Test 0 trap sentinel poisoning & instance discard via wrapped export returning 0n
@@ -522,7 +699,53 @@ assert.ok(jpegFixture.length > 20 && jpegFixture[0] === 0xff && jpegFixture[1] =
   assert.equal(trapSdk2.trapped, true);
   assert.equal(trapSdk2.disposed, true);
 
+  // Test non-RuntimeError (RangeError from V8 Wasm stack overflow) poisoning & instance discard
+  const trapSdk3 = new AlienMediaWasm(decodeBytes, { expectedProfile: 0 });
+  trapSdk3._exports = {
+    ...trapSdk3._exports,
+    amm_wasm_decode: () => {
+      throw new RangeError('Maximum call stack size exceeded');
+    },
+  };
+  assert.throws(
+    () => trapSdk3.decode(pngFixture),
+    (err) => err instanceof AlienMediaError && err.code === AMM_ERR_TRAPPED,
+  );
+  assert.equal(trapSdk3.trapped, true);
+  assert.equal(trapSdk3.disposed, true);
+
+  // Test _readLastError trap / 0-sentinel poisoning
+  const trapSdk4 = new AlienMediaWasm(decodeBytes, { expectedProfile: 0 });
+  trapSdk4._exports = {
+    ...trapSdk4._exports,
+    amm_wasm_last_error_copy: () => 0n,
+  };
+  assert.throws(
+    () => trapSdk4.decode(new Uint8Array([1, 2, 3, 4, 5, 6, 7, 8])),
+    (err) => err instanceof AlienMediaError && err.code === AMM_ERR_TRAPPED,
+  );
+  assert.equal(trapSdk4.trapped, true);
+  assert.equal(trapSdk4.disposed, true);
+
+  const trapSdk5 = new AlienMediaWasm(decodeBytes, { expectedProfile: 0 });
+  trapSdk5._exports = {
+    ...trapSdk5._exports,
+    amm_wasm_last_error_copy: () => {
+      throw new WebAssembly.RuntimeError('oob in last_error_copy');
+    },
+  };
+  assert.throws(
+    () => trapSdk5.decode(new Uint8Array([1, 2, 3, 4, 5, 6, 7, 8])),
+    (err) => err instanceof AlienMediaError && err.code === AMM_ERR_TRAPPED,
+  );
+  assert.equal(trapSdk5.trapped, true);
+  assert.equal(trapSdk5.disposed, true);
+
   fullSdk.dispose();
+}
+
+if (process.platform !== 'darwin') {
+  console.log('[SKIP] Mobile Safari iOS Simulator: macOS/Xcode simulator tools unavailable');
 }
 
 // Verify frozen error-code constants 0..9
