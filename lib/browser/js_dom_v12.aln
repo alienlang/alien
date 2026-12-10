@@ -13,9 +13,9 @@
           URL-MAX-INPUT-BYTES URLSP-MAX-PARAMS URLSP-MAX-BYTES
           JsUrl make-jsurl jsurl-p jsurl-href jsurl-protocol jsurl-hostname jsurl-port
           jsurl-pathname jsurl-search jsurl-hash jsurl-origin
-          js-url-parse js-url-to-smap
+          js-url-parse js-url-to-smap url-rebuild-href
           urlsp-parse urlsp-get urlsp-has urlsp-set urlsp-delete urlsp-to-string urlsp-exec-method
-          dom-event-type-v12? handler-call-source-v12
+          dom-event-type-v12? handler-call-source-v12 ev12-handler? ev12-handler-src
           map-values-p fetch-needs-plan? penalize-fuel)
 
   (import result :as res)
@@ -186,9 +186,11 @@
                   (if (fx> (len f) 0) (cat "#" f) "") (u/origin-to-str (u/safeurl-origin su)))))
 
   ;; Parse `raw` (with optional `base-opt`) via `browser.sec_url`; fails closed on invalid or oversized URLs.
+  ;; Matches WHATWG URL spec: empty `raw` resolves to `base-opt` when `base-opt` is non-empty, else fails.
   (def js-url-parse ((raw str) (base-opt str)) -> (res/Result JsUrl str)
     (cond
-      ((or (fx= (len raw) 0) (fx> (len raw) (URL-MAX-INPUT-BYTES)) (fx> (len base-opt) (URL-MAX-INPUT-BYTES)))
+      ((or (and (fx= (len raw) 0) (fx= (len base-opt) 0))
+           (fx> (len raw) (URL-MAX-INPUT-BYTES)) (fx> (len base-opt) (URL-MAX-INPUT-BYTES)))
        (res/Err "TypeError: Invalid URL"))
       (t
        (let ((pol (u/make-urlpolicy t nil t 65536)))
@@ -201,7 +203,14 @@
              ((res/Ok bsu)
               (match (u/sec-url-resolve bsu raw pol)
                 ((res/Err _) (res/Err "TypeError: Invalid URL"))
-                ((res/Ok su) (res/Ok (safeurl-to-jsurl su)))))))))))
+                ((res/Ok su)
+                 (let* ((ju (safeurl-to-jsurl su))
+                        (hf (jsurl-href ju))
+                        (hi (if (fx= (len raw) 0) (bytes-find-byte hf 0 35) -1)))
+                   (res/Ok (if (fx>= hi 0)
+                             (make-jsurl (sub hf 0 hi) (jsurl-protocol ju) (jsurl-hostname ju) (jsurl-port ju)
+                                         (jsurl-pathname ju) (jsurl-search ju) "" (jsurl-origin ju))
+                             ju))))))))))))
 
   ;; Convert a `JsUrl` into a string map of its public properties.
   (def js-url-to-smap ((u JsUrl)) -> (map str str)
@@ -366,10 +375,19 @@
     (or (equal ev "click") (equal ev "input") (equal ev "change") (equal ev "keydown")
         (equal ev "submit") (equal ev "DOMContentLoaded") (equal ev "load")))
 
-  ;; Serialize a function event listener so dispatch invokes it with the hidden active turn's V12 event object
-  ;; (supporting `preventDefault()`, `defaultPrevented`, `key`, and `target.value`) without exposing any global.
+  ;; Serialize a function event listener with an unspellable NUL sentinel (`\x00ev12:`) so dispatch invokes it
+  ;; with the hidden active turn's V12 event object without colliding with HTML markup (HTML5 maps NUL/&#0; to U+FFFD)
+  ;; or user inline string handlers.
   (def handler-call-source-v12 ((params (list str)) (body str) (name str)) -> str
-    (cat "/*ev12*/(function(" (string-join params ",") "){" body "\n})"))
+    (cat (bytes-byte 0) "ev12:(function(" (string-join params ",") "){" body "\n})"))
+
+  ;; True when `src` carries the engine-internal `\x00ev12:` V12 function-handler tag.
+  (def ev12-handler? ((src str)) -> bool
+    (and (fx>= (len src) 6) (fx= (byte src 0) 0) (equal (sub src 1 6) "ev12:")))
+
+  ;; Strip the internal `\x00ev12:` prefix from a tagged V12 function handler source.
+  (def ev12-handler-src ((src str)) -> str
+    (if (ev12-handler? src) (sub src 6 (len src)) src))
 
   ;; Polymorphic map value transformer (replaces duplicate `jobj-to-smap` / `smap-to-jobj` loops in `js_vm.aln`).
   (def (map-values-p a b) ((m (map str a)) (ks (list str)) (f (fn (a) b)) (acc (map str b))) -> (map str b)
@@ -386,4 +404,14 @@
 
   ;; Compute penalized fuel value on forgiving listener/timer failure (exhausts on fatal, never refunds).
   (def penalize-fuel ((used i64) (max-fuel i64) (exhaust bool)) -> i64
-    (if exhaust max-fuel (let ((u (fx+ used 500))) (if (fx> u max-fuel) max-fuel u)))))
+    (if exhaust max-fuel (let ((u (fx+ used 500))) (if (fx> u max-fuel) max-fuel u))))
+
+  ;; Rebuild a URL `href` string with updated query `new-search` (`"?..."` or `""`) and existing `hash`.
+  (def url-rebuild-href ((href str) (new-search str) (hash str)) -> str
+    (let* ((q (bytes-find-byte href 0 63))
+           (h (bytes-find-byte href 0 35))
+           (cut (cond ((and (fx>= q 0) (fx>= h 0)) (if (fx< q h) q h))
+                      ((fx>= q 0) q)
+                      ((fx>= h 0) h)
+                      (t (len href)))))
+      (cat (sub href 0 cut) new-search hash))))

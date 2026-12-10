@@ -3153,14 +3153,17 @@ def xa_be_x64_list_longer_p(xs, n):
     else:
         return xa_be_x64_list_longer_p(tail(xs), al_wrap((n - 1)))
 
-# True when inverted loop body starting at `xs` reaches back-edge `(7 h)` within `k` ops without indirect jumps.
+# True when inverted loop body starting at `xs` reaches back-edge `(7 h)` within `k` ops without calls or indirect jumps.
 # local
 def xa_be_x64_tight_b1_p(xs, h, k):
     if ((xs is None) or (k <= 0)):
         return None
     elif (al_num_eq(head(head(xs)), 7) and al_equal(nth(1, head(xs)), h)):
         return True
-    elif al_num_eq(head(head(xs)), 60):
+    elif al_truthy((
+        lambda op:
+            (al_bool(al_num_eq(op, 9)) or (al_bool(al_num_eq(op, 59)) or al_bool(al_num_eq(op, 60))))
+    )(head(head(xs)))):
         return None
     else:
         return xa_be_x64_tight_b1_p(tail(xs), h, al_wrap((k - 1)))

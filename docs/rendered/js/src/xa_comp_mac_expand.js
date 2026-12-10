@@ -1,4 +1,4 @@
-// [Alien pure view (js) | 126 fns, 0 structs | 0 effectful]
+// [Alien pure view (js) | 177 fns, 0 structs | 0 effectful]
 // integer model: every Alien integer is a BigInt (123n; exact, arbitrary precision); f64 values are Numbers;
 // mixing the two throws TypeError as in Alien. String(x) prints an integer without the n suffix.
 // Alien semantics helpers used below
@@ -50,6 +50,7 @@ function al_vec_ref(v, i) { // negative i counts from the end; out of range is a
   if (k < 0 || k >= v.length) throw new Error("Index out of bounds");
   return (v instanceof Uint8Array || v instanceof Int32Array) ? BigInt(v[k]) : v[k]; // integer-typed arrays hold Numbers: widen to BigInt
 }
+const al_wrap = (x) => BigInt.asIntN(61, x); // fixnum ops wrap at 61 bits (BigInt operand required)
 
 /** Tests whether a quasiquote-lowered expression is a compile-time constant eligible for `quote` folding. */
 function xaQqConstP(e) {
@@ -2167,6 +2168,39 @@ function xaCheckNoInternalOps(forms) {
 }
 
 /**
+ * Zero-alloc spine walker for `xa-chk-int-syms-loop`, walking list tails in place and filtering heads by identity
+ * and first byte before calling `string-downcase`.
+ */
+// local
+function xaChkIntSymsSpine(xs, rem, allowStash) {
+  if (pairp(xs)) {
+    const e = head(xs);
+    const tl = tail(xs);
+    if (pairp(e)) {
+      return xaChkIntSymsLoop(cons(e, ((tl === null) ? rem : cons(cons(0n, tl), rem))), allowStash);
+    } else if (symbolp(e)) {
+      const sn = al_str(e);
+      if (al_truthy(xaChkBadValSymP(sn))) {
+        throw new Error(("Forbidden internal compiler op in user code: " + sn));
+      } else {
+        return xaChkIntSymsSpine(tl, rem, allowStash);
+      }
+    } else {
+      return xaChkIntSymsSpine(tl, rem, allowStash);
+    }
+  } else if (symbolp(xs)) {
+    const sn = al_str(xs);
+    if (al_truthy(xaChkBadValSymP(sn))) {
+      throw new Error(("Forbidden internal compiler op in user code: " + sn));
+    } else {
+      return xaChkIntSymsLoop(rem, allowStash);
+    }
+  } else {
+    return xaChkIntSymsLoop(rem, allowStash);
+  }
+}
+
+/**
  * Lightweight explicit-stack scan rejecting forbidden `__xa_*` symbols without re-running full special-form
  * shape checks.
  */
@@ -2185,26 +2219,46 @@ function xaChkIntSymsLoop(stk, allowStash) {
       }
     } else if ((pairp(e) === null)) {
       return xaChkIntSymsLoop(rem, allowStash);
+    } else if (al_eq(head(e), 0n)) {
+      return xaChkIntSymsSpine(tail(e), rem, allowStash);
     } else {
       const hd = head(e);
       const tl = tail(e);
-      if (symbolp(hd)) {
-        const hn = stringDowncase(al_str(hd));
-        if ((al_equal(hn, "quote") || al_equal(hn, "__xa_vec_lit"))) {
-          return xaChkIntSymsLoop(rem, allowStash);
-        } else if (al_equal(hn, "quasiquote")) {
-          if ((pairp(tl) && (tail(tl) === null))) {
-            return xaChkIntSymsLoop(xaChkPushQqUnqRaw([cons(head(tl), 0n)], rem), allowStash);
-          } else {
-            return xaChkIntSymsLoop(rem, allowStash);
-          }
-        } else if (al_truthy(xaChkBadOpHeadOpts(hn, allowStash))) {
-          throw new Error(("Forbidden internal compiler op in user code: " + al_str(hd)));
+      if ((al_eq(hd, sym("quote")) || al_eq(hd, sym("__xa_vec_lit")))) {
+        return xaChkIntSymsLoop(rem, allowStash);
+      } else if (al_eq(hd, sym("quasiquote"))) {
+        if ((pairp(tl) && (tail(tl) === null))) {
+          return xaChkIntSymsLoop(xaChkPushQqUnqRaw([cons(head(tl), 0n)], rem), allowStash);
         } else {
-          return xaChkIntSymsLoop(xaChkPushList(xaNtDeclArgs(hn, tl), rem), allowStash);
+          return xaChkIntSymsLoop(rem, allowStash);
+        }
+      } else if (symbolp(hd)) {
+        const raw = al_str(hd);
+        const n = al_len(raw);
+        const c0 = ((n > 0n) ? al_at(raw, 0n) : 0n);
+        if ((((n >= 5n) && (c0 === 95n) && (al_at(raw, 1n) === 95n)) ||
+          (((n === 5n) || (n === 10n)) && ((c0 === 113n) || (c0 === 81n))) ||
+          ((n === 6n) && ((c0 === 115n) || (c0 === 83n))) ||
+          ((n === 9n) && ((c0 === 100n) || (c0 === 68n))))) {
+          const hn = stringDowncase(raw);
+          if ((al_equal(hn, "quote") || al_equal(hn, "__xa_vec_lit"))) {
+            return xaChkIntSymsLoop(rem, allowStash);
+          } else if (al_equal(hn, "quasiquote")) {
+            if ((pairp(tl) && (tail(tl) === null))) {
+              return xaChkIntSymsLoop(xaChkPushQqUnqRaw([cons(head(tl), 0n)], rem), allowStash);
+            } else {
+              return xaChkIntSymsLoop(rem, allowStash);
+            }
+          } else if (al_truthy(xaChkBadOpHeadOpts(hn, allowStash))) {
+            throw new Error(("Forbidden internal compiler op in user code: " + al_str(hd)));
+          } else {
+            return xaChkIntSymsSpine(xaNtDeclArgs(hn, tl), rem, allowStash);
+          }
+        } else {
+          return xaChkIntSymsSpine(tl, rem, allowStash);
         }
       } else {
-        return xaChkIntSymsLoop(xaChkPushList(e, rem), allowStash);
+        return xaChkIntSymsSpine(e, rem, allowStash);
       }
     }
   }
@@ -3272,5 +3326,1465 @@ function xaChkLamHdrTypes(lh) {
 /** Entry point verifying that all user forms obey Alien's pure-functional syntax subset (`--pure`). */
 function xaCheckPureSyntax(forms) {
   return xaPureSyntaxLoop(xaPurePushItems(forms, null, true, null));
+}
+
+/**
+ * True when raw AST worklist `stk` contains a vector object or `__xa_vec_lit` symbol (failing closed to sandbox
+ * so quoted vector literals `'#(1 2)` compile as true vectors rather than lists).
+ */
+// local
+function xaFevHasVeclitP(stk) {
+  if ((stk === null)) {
+    return null;
+  } else {
+    const x = head(stk);
+    const rem = tail(stk);
+    if (vecp(x)) {
+      return true;
+    } else if (symbolp(x)) {
+      if (al_equal(stringDowncase(al_str(x)), "__xa_vec_lit")) {
+        return true;
+      } else {
+        return xaFevHasVeclitP(rem);
+      }
+    } else if (pairp(x)) {
+      return xaFevHasVeclitP(cons(head(x), cons(tail(x), rem)));
+    } else {
+      return xaFevHasVeclitP(rem);
+    }
+  }
+}
+
+/** Verify a quasiquote template is structurally valid (and contains no vector literals) before calling `xa-qq-expand-args`. */
+// local
+function xaFevQqOkP(stk) {
+  if ((stk === null)) {
+    return true;
+  } else {
+    const it = head(stk);
+    const rem = tail(stk);
+    const e = head(it);
+    const d = tail(it);
+    if (vecp(e)) {
+      return null;
+    } else if ((!pairp(e))) {
+      return xaFevQqOkP(rem);
+    } else {
+      const hd = head(e);
+      const tl = tail(e);
+      if ((symbolp(hd) && al_equal(stringDowncase(al_str(hd)), "__xa_vec_lit"))) {
+        return null;
+      } else if ((symbolp(hd) && al_equal(stringDowncase(al_str(hd)), "unquote"))) {
+        if ((pairp(tl) && (tail(tl) === null))) {
+          if ((d === 0n)) {
+            return xaFevQqOkP(rem);
+          } else {
+            return xaFevQqOkP(cons(cons(head(tl), al_wrap((d - 1n))), rem));
+          }
+        } else {
+          return null;
+        }
+      } else if ((symbolp(hd) && al_equal(stringDowncase(al_str(hd)), "unquote-splicing"))) {
+        if ((pairp(tl) && (tail(tl) === null) && (d > 0n))) {
+          return xaFevQqOkP(cons(cons(head(tl), al_wrap((d - 1n))), rem));
+        } else {
+          return null;
+        }
+      } else if ((symbolp(hd) && al_equal(stringDowncase(al_str(hd)), "quasiquote"))) {
+        if ((pairp(tl) && (tail(tl) === null))) {
+          return xaFevQqOkP(cons(cons(head(tl), al_wrap((d + 1n))), rem));
+        } else {
+          return null;
+        }
+      } else if (((d === 0n) &&
+        pairp(hd) &&
+        symbolp(head(hd)) &&
+        al_equal(stringDowncase(al_str(head(hd))), "unquote-splicing"))) {
+        if ((pairp(tail(hd)) && (tail(tail(hd)) === null))) {
+          return xaFevQqOkP(cons(cons(tl, 0n), rem));
+        } else {
+          return null;
+        }
+      } else {
+        return xaFevQqOkP(cons(cons(hd, d), cons(cons(tl, d), rem)));
+      }
+    }
+  }
+}
+
+/** Lower a `->>` pipeline `(x step1 ...)` into nested calls; returns `(t . lowered)` or `nil` on malformed step. */
+// local
+function xaFevThreadLoop(cur, steps) {
+  if ((steps === null)) {
+    return cons(true, cur);
+  } else {
+    const st = head(steps);
+    if ((symbolp(st) && (!(st === null)) && (!(al_eq(st, true))))) {
+      return xaFevThreadLoop([st, cur], tail(steps));
+    } else if ((pairp(st) && (xaFevPlen(st, 0n) >= 1n))) {
+      return xaFevThreadLoop(xaAppendFast(st, [cur]), tail(steps));
+    } else {
+      return null;
+    }
+  }
+}
+
+/** True when `hn` is a supported direct-host builtin and `argc` matches its exact arity. */
+// local
+function xaFevBiArityOkP(hn, argc) {
+  if (al_truthy(xaStrIn(hn, "list", "append", "cat", "string-append"))) {
+    return true;
+  } else if (al_truthy(xaStrIn(
+    hn,
+    "car",
+    "cdr",
+    "caar",
+    "cadr",
+    "cdar",
+    "cddr",
+    "reverse",
+    "null",
+    "not",
+    "pairp",
+    "symbolp",
+    "stringp",
+    "numberp",
+    "f64p",
+    "vecp",
+    "str",
+    "sym",
+    "string-to-symbol",
+    "string-downcase",
+    "len",
+    "length",
+    "string-length",
+    "format-sexp",
+    "error",
+    "__xam_spl",
+    "xa-std-proper-list-p"
+  ))) {
+    return al_bool((argc === 1n));
+  } else if (al_truthy(xaStrIn(
+    hn,
+    "cons",
+    "nth",
+    "eq",
+    "equal",
+    "member",
+    "assoc",
+    "char-code-at",
+    "at",
+    "byte",
+    "fx+",
+    "fx-",
+    "fx*",
+    "fx/",
+    "fxmod",
+    "fx=",
+    "fx<",
+    "fx>",
+    "fx<=",
+    "fx>=",
+    "+",
+    "-",
+    "*",
+    "/",
+    "mod",
+    "=",
+    "<",
+    ">",
+    "<=",
+    ">=",
+    "__xam_mg",
+    "__xam_len",
+    "__xam_drop"
+  ))) {
+    return al_bool((argc === 2n));
+  } else if (al_truthy(xaStrIn(hn, "sub", "substring", "string-find", "string-eq-at"))) {
+    return al_bool((argc === 3n));
+  } else {
+    return null;
+  }
+}
+
+/** True when every binding in a `let`/`let*` header is a plain `(sym init)` form (rejecting duplicate binders in `let`). */
+// local
+function xaFevLetBndsOkP(bs, isStar, seen) {
+  if ((bs === null)) {
+    return true;
+  } else if ((pairp(bs) &&
+    pairp(head(bs)) &&
+    (xaFevPlen(head(bs), 0n) === 2n) &&
+    symbolp(head(head(bs))) &&
+    (!(head(head(bs)) === null)) &&
+    (!(al_eq(head(head(bs)), true))))) {
+    const bn = stringDowncase(al_str(head(head(bs))));
+    if ((al_truthy(xaChkBadBindP(bn, null)) || ((!al_truthy(isStar)) && seen.has(bn)))) {
+      return null;
+    } else {
+      return xaFevLetBndsOkP(tail(bs), isStar, (al_truthy(isStar) ? seen : mapPut(seen, bn, true)));
+    }
+  } else {
+    return null;
+  }
+}
+
+/** Insert a list of lowercase variable names into lexical scope map `lex`, returning `nil` on duplicates. */
+// local
+function xaFevPutNames(xs, lex) {
+  if ((xs === null)) {
+    return lex;
+  } else if (lex.has(head(xs))) {
+    return null;
+  } else {
+    return xaFevPutNames(tail(xs), mapPut(lex, head(xs), true));
+  }
+}
+
+/** Record one atomic `case` datum key into `seen`, returning `nil` on duplicate or unsupported key so the sandbox handles it. */
+// local
+function xaFevCaseAddAtom(k, seen) {
+  if (((k === null) || pairp(k) || vecp(k))) {
+    return null;
+  } else if ((symbolp(k) || numberp(k) || f64p(k) || stringp(k))) {
+    const nk = (symbolp(k) ? stringToSymbol(stringDowncase(al_str(k))) : k);
+    if (seen.has(nk)) {
+      return null;
+    } else {
+      return mapPut(seen, nk, true);
+    }
+  } else {
+    return null;
+  }
+}
+
+/** Record a list of `case` datum keys into `seen`, returning updated `seen` or `nil` on duplicate/malformed key. */
+// local
+function xaFevCaseAddList(ks, seen) {
+  if ((ks === null)) {
+    return seen;
+  } else if ((!pairp(ks))) {
+    return null;
+  } else {
+    const s1 = xaFevCaseAddAtom(head(ks), seen);
+    if ((s1 === null)) {
+      return null;
+    } else {
+      return xaFevCaseAddList(tail(ks), s1);
+    }
+  }
+}
+
+/** Validate one `case` clause key spec (atom, proper key list, or last-only `t`/`else`) and update duplicate-key set `seen`. */
+// local
+function xaFevCaseKeyAdd(k, isLast, seen) {
+  if ((k === null)) {
+    return seen;
+  } else if ((symbolp(k) && (al_eq(k, true) || al_equal(stringDowncase(al_str(k)), "else")))) {
+    if (al_truthy(isLast)) {
+      return seen;
+    } else {
+      return null;
+    }
+  } else if (pairp(k)) {
+    return xaFevCaseAddList(k, seen);
+  } else {
+    return xaFevCaseAddAtom(k, seen);
+  }
+}
+
+/**
+ * Pre-pass one expression for the direct host macro evaluator, lowering `quasiquote` and `->>`, checking static lexical
+ * bindings, shadowed builtin/helper call heads, duplicate `let`/`case` keys, and exact call arities; returns `(t . expr)` or `nil`.
+ */
+// local
+function xaFevPrepEv(e, lex, harity, kstk) {
+  if (((e === null) || al_eq(e, true) || numberp(e) || f64p(e) || stringp(e))) {
+    return xaFevPrepCo(e, harity, kstk);
+  } else if (symbolp(e)) {
+    if (lex.has(stringDowncase(al_str(e)))) {
+      return xaFevPrepCo(e, harity, kstk);
+    } else {
+      return null;
+    }
+  } else if ((!pairp(e))) {
+    return null;
+  } else if (((!symbolp(head(e))) || (head(e) === null) || (xaFevPlen(e, 0n) < 1n))) {
+    return null;
+  } else {
+    const hd = head(e);
+    const args = tail(e);
+    const hn = stringDowncase(al_str(head(e)));
+    if (al_equal(hn, "quote")) {
+      if ((pairp(args) && (tail(args) === null) && (!al_truthy(xaFevHasVeclitP([head(args)]))))) {
+        return xaFevPrepCo(e, harity, kstk);
+      } else {
+        return null;
+      }
+    } else if (al_equal(hn, "quasiquote")) {
+      if ((pairp(args) && (tail(args) === null) && al_truthy(xaFevQqOkP([cons(head(args), 0n)])))) {
+        return xaFevPrepEv(xaQqExpandArgs(args), lex, harity, kstk);
+      } else {
+        return null;
+      }
+    } else if (al_equal(hn, "->>")) {
+      if (pairp(args)) {
+        const th = xaFevThreadLoop(head(args), tail(args));
+        if ((th === null)) {
+          return null;
+        } else {
+          return xaFevPrepEv(tail(th), lex, harity, kstk);
+        }
+      } else {
+        return null;
+      }
+    } else if (al_equal(hn, "if")) {
+      const n = xaFevPlen(args, 0n);
+      if (((n === 2n) || (n === 3n))) {
+        return xaFevPrepList(args, lex, harity, cons([1n, hd], kstk));
+      } else {
+        return null;
+      }
+    } else if ((al_equal(hn, "and") || al_equal(hn, "or") || al_equal(hn, "progn"))) {
+      return xaFevPrepList(args, lex, harity, cons([1n, hd], kstk));
+    } else if ((al_equal(hn, "let") || al_equal(hn, "let*"))) {
+      const isSt = al_equal(hn, "let*");
+      if ((pairp(args) && pairp(tail(args)) && al_truthy(xaFevLetBndsOkP(head(args), isSt, new Map())))) {
+        return xaFevPrepBnds(head(args), null, tail(args), hd, lex, lex, isSt, harity, kstk);
+      } else {
+        return null;
+      }
+    } else if (al_equal(hn, "cond")) {
+      return xaFevPrepCond(args, null, hd, lex, harity, kstk);
+    } else if (al_equal(hn, "case")) {
+      if (pairp(args)) {
+        return xaFevPrepEv(head(args), lex, harity, cons([4n, hd, tail(args), lex], kstk));
+      } else {
+        return null;
+      }
+    } else if (lex.has(hn)) {
+      return null;
+    } else if (harity.has(hn)) {
+      if ((xaFevPlen(args, 0n) === (harity.get(hn) ?? null))) {
+        return xaFevPrepList(args, lex, harity, cons([1n, hd], kstk));
+      } else {
+        return null;
+      }
+    } else if (al_truthy(xaFevBiArityOkP(hn, xaFevPlen(args, 0n)))) {
+      return xaFevPrepList(args, lex, harity, cons([1n, hd], kstk));
+    } else {
+      return null;
+    }
+  }
+}
+
+/** Pre-pass a list of argument/body expressions under `lex` onto continuation stack `kstk`. */
+// local
+function xaFevPrepList(xs, lex, harity, kstk) {
+  if ((xs === null)) {
+    return xaFevPrepCo(null, harity, kstk);
+  } else {
+    return xaFevPrepEv(head(xs), lex, harity, cons([0n, null, tail(xs), lex], kstk));
+  }
+}
+
+/** Pre-pass `let`/`let*` binding initializers then body expressions tracking static lexical bindings. */
+// local
+function xaFevPrepBnds(bs, done, body, hd, olex, blex, isSt, harity, kstk) {
+  if ((bs === null)) {
+    return xaFevPrepList(body, blex, harity, cons([2n, hd, reverse(done)], kstk));
+  } else {
+    const b = head(bs);
+    const bn = stringDowncase(al_str(head(b)));
+    const ilev = (al_truthy(isSt) ? blex : olex);
+    return xaFevPrepEv(nth(1n, b), ilev, harity, cons([3n, hd, head(b), done, tail(bs), body, olex, mapPut(blex, bn, true), isSt], kstk));
+  }
+}
+
+/** Pre-pass `cond` clauses validating non-empty clauses and honoring lexical shadowing of `else`. */
+// local
+function xaFevPrepCond(cls, done, hd, lex, harity, kstk) {
+  if ((cls === null)) {
+    return xaFevPrepCo(cons(hd, reverse(done)), harity, kstk);
+  } else {
+    const cl = head(cls);
+    if ((pairp(cl) && (xaFevPlen(cl, 0n) >= 1n))) {
+      const ct = head(cl);
+      if ((symbolp(ct) && al_equal(stringDowncase(al_str(ct)), "else") && (!lex.has("else")))) {
+        if ((tail(cl) === null)) {
+          return null;
+        } else {
+          return xaFevPrepList(tail(cl), lex, harity, cons([1n, ct], cons([5n, hd, done, tail(cls), lex], kstk)));
+        }
+      } else {
+        return xaFevPrepList(cl, lex, harity, cons([5n, hd, done, tail(cls), lex], kstk));
+      }
+    } else {
+      return null;
+    }
+  }
+}
+
+/** Pre-pass `case` clauses validating key specs (rejecting duplicates) and pre-passing clause body forms under `lex`. */
+// local
+function xaFevPrepCase(cls, done, hd, scrut, lex, harity, seen, kstk) {
+  if ((cls === null)) {
+    return xaFevPrepCo(cons(hd, cons(scrut, reverse(done))), harity, kstk);
+  } else {
+    const cl = head(cls);
+    const rest = tail(cls);
+    if ((pairp(cl) && (xaFevPlen(cl, 0n) >= 2n))) {
+      const s1 = xaFevCaseKeyAdd(head(cl), al_bool((rest === null)), seen);
+      if ((s1 === null)) {
+        return null;
+      } else {
+        return xaFevPrepList(tail(cl), lex, harity, cons([6n, hd, scrut, head(cl), done, rest, lex, s1], kstk));
+      }
+    } else {
+      return null;
+    }
+  }
+}
+
+/** Continuation dispatcher for `xa-fev-prep-ev`. */
+// local
+function xaFevPrepCo(val, harity, kstk) {
+  if ((kstk === null)) {
+    return cons(true, val);
+  } else {
+    const fr = head(kstk);
+    const rem = tail(kstk);
+    const k = head(fr);
+    if ((k === 0n)) {
+      const nd = cons(val, nth(1n, fr));
+      const td = nth(2n, fr);
+      if ((td === null)) {
+        return xaFevPrepCo(reverse(nd), harity, rem);
+      } else {
+        return xaFevPrepEv(head(td), nth(3n, fr), harity, cons([0n, nd, tail(td), nth(3n, fr)], rem));
+      }
+    } else if ((k === 1n)) {
+      return xaFevPrepCo(cons(nth(1n, fr), val), harity, rem);
+    } else if ((k === 2n)) {
+      return xaFevPrepCo(cons(nth(1n, fr), cons(nth(2n, fr), val)), harity, rem);
+    } else if ((k === 3n)) {
+      return xaFevPrepBnds(nth(4n, fr), cons([nth(2n, fr), val], nth(3n, fr)), nth(5n, fr), nth(1n, fr), nth(6n, fr), nth(7n, fr), nth(8n, fr), harity, rem);
+    } else if ((k === 4n)) {
+      return xaFevPrepCase(nth(2n, fr), null, nth(1n, fr), val, nth(3n, fr), harity, new Map(), rem);
+    } else if ((k === 5n)) {
+      return xaFevPrepCond(nth(3n, fr), cons(val, nth(2n, fr)), nth(1n, fr), nth(4n, fr), harity, rem);
+    } else {
+      return xaFevPrepCase(nth(5n, fr), cons(cons(nth(3n, fr), val), nth(4n, fr)), nth(1n, fr), nth(2n, fr), nth(6n, fr), harity, nth(7n, fr), rem);
+    }
+  }
+}
+
+/** Normalize a simple scalar/list type annotation (`i64`, `str`, `bool`, `sym`, `any`, `list`) to a tag, else `nil`. */
+// local
+function xaFevScalarTy(rawt) {
+  if ((symbolp(rawt) && (!(rawt === null)))) {
+    const s = stringDowncase(al_str(rawt));
+    if ((al_equal(s, "i64") ||
+      al_equal(s, "str") ||
+      al_equal(s, "bool") ||
+      al_equal(s, "sym") ||
+      al_equal(s, "any") ||
+      al_equal(s, "list"))) {
+      return s;
+    } else {
+      return null;
+    }
+  } else {
+    return null;
+  }
+}
+
+/** Parse helper parameter specs (bare symbols or 2-elem `(sym ScalarType)`) into `(names . tys)`, else `nil`. */
+// local
+function xaFevParseHparams(ps, nacc, tacc) {
+  if ((ps === null)) {
+    return cons(reverse(nacc), reverse(tacc));
+  } else if ((!pairp(ps))) {
+    return null;
+  } else {
+    const p = head(ps);
+    if ((symbolp(p) && (!(p === null)) && (!(al_equal(stringDowncase(al_str(p)), "&rest"))))) {
+      return xaFevParseHparams(tail(ps), cons(stringDowncase(al_str(p)), nacc), cons(null, tacc));
+    } else if ((pairp(p) && (xaFevPlen(p, 0n) === 2n) && symbolp(head(p)) && (!(head(p) === null)))) {
+      const ty = xaFevScalarTy(nth(1n, p));
+      if ((ty === null)) {
+        return null;
+      } else {
+        return xaFevParseHparams(tail(ps), cons(stringDowncase(al_str(head(p))), nacc), cons(ty, tacc));
+      }
+    } else {
+      return null;
+    }
+  }
+}
+
+/** True when helper form head `hhd` is a type/data/struct declaration ignored unless its ops are actually called. */
+// local
+function xaFevTypeDeclP(hhd) {
+  return (
+    al_equal(hhd, "struct") ||
+    (al_equal(hhd, "defstruct") || (al_equal(hhd, "data") || al_equal(hhd, "type")))
+  );
+}
+
+/**
+ * Collect eligible helper names and exact arities into `harity`, skipping unused type declarations and
+ * returning `nil` on duplicate or malformed def helpers.
+ */
+// local
+function xaFevCollectHnames(helpers, harity) {
+  if ((helpers === null)) {
+    return harity;
+  } else {
+    const hf = head(helpers);
+    if ((pairp(hf) && symbolp(head(hf)))) {
+      const hhd = stringDowncase(al_str(head(hf)));
+      if (al_truthy(xaFevTypeDeclP(hhd))) {
+        return xaFevCollectHnames(tail(helpers), harity);
+      } else if (((xaFevPlen(hf, 0n) >= 4n) &&
+        symbolp(nth(1n, hf)) &&
+        (!(nth(1n, hf) === null)) &&
+        (al_equal(hhd, "def") ||
+          al_equal(hhd, "defun") ||
+          al_equal(hhd, "def-") ||
+          al_equal(hhd, "defun-local")))) {
+        const hnm = stringDowncase(al_str(nth(1n, hf)));
+        const np = xaFevPlen(nth(2n, hf), 0n);
+        if (((np < 0n) || harity.has(hnm))) {
+          return null;
+        } else {
+          return xaFevCollectHnames(tail(helpers), mapPut(harity, hnm, np));
+        }
+      } else {
+        return null;
+      }
+    } else {
+      return null;
+    }
+  }
+}
+
+/** True when any helper parameter type list contains an explicit non-nil type annotation. */
+// local
+function xaFevAnyTyP(tys) {
+  if ((tys === null)) {
+    return null;
+  } else if ((!(head(tys) === null))) {
+    return true;
+  } else {
+    return xaFevAnyTyP(tail(tys));
+  }
+}
+
+/** Index eligible pure helpers into `(fn-map . has-typed-p)`, checking lexical scope, arity, and rejecting vector literals. */
+// local
+function xaFevIndexHelpers(helpers, harity, fnMap, typedP) {
+  if ((helpers === null)) {
+    return cons(fnMap, typedP);
+  } else {
+    const hf = head(helpers);
+    const hhd = stringDowncase(al_str(head(hf)));
+    if (al_truthy(xaFevTypeDeclP(hhd))) {
+      return xaFevIndexHelpers(tail(helpers), harity, fnMap, typedP);
+    } else {
+      const hnm = stringDowncase(al_str(nth(1n, hf)));
+      const pinfo = xaFevParseHparams(nth(2n, hf), null, null);
+      const lex0 = ((pinfo === null) ? null : xaFevPutNames(head(pinfo), new Map()));
+      const sig = xaSplitDefunSig(tail(tail(tail(hf))));
+      const cs = xaSplitDefunContracts(nth(4n, sig), null, null, null);
+      const rty = (al_truthy(head(sig)) ? xaFevScalarTy(nth(1n, sig)) : sym("none"));
+      const body = nth(4n, sig);
+      if (((lex0 === null) ||
+        (rty === null) ||
+        al_truthy(nth(2n, sig)) ||
+        al_truthy(xaFevHasVeclitP(body)) ||
+        (!(nth(0n, cs) === null)) ||
+        (!(nth(1n, cs) === null)) ||
+        (!(nth(2n, cs) === null)) ||
+        (body === null))) {
+        return null;
+      } else {
+        const b0 = ((tail(body) === null) ? head(body) : cons(sym("progn"), body));
+        const bp = xaFevPrepEv(b0, lex0, harity, null);
+        if ((bp === null)) {
+          return null;
+        } else {
+          const rty1 = (al_eq(rty, sym("none")) ? null : rty);
+          return xaFevIndexHelpers(tail(helpers), harity, mapPut(fnMap, hnm, [head(pinfo), tail(pinfo), rty1, tail(bp)]), (al_truthy(typedP) ? typedP : ((!(rty1 === null)) ? true : xaFevAnyTyP(tail(pinfo)))));
+        }
+      }
+    }
+  }
+}
+
+/** Lower symbolic names in a `defmacro` fixed parameter list to lowercase strings. */
+// local
+function xaFevSymNames(xs, acc) {
+  if ((xs === null)) {
+    return reverse(acc);
+  } else {
+    return xaFevSymNames(tail(xs), cons(stringDowncase(al_str(head(xs))), acc));
+  }
+}
+
+/** Index eligible ready `defmacro` definitions into `mac-map`, rejecting empty macro names and vector literals. */
+// local
+function xaFevIndexMacros(ready, harity, macMap) {
+  if ((ready === null)) {
+    return macMap;
+  } else {
+    const mf = head(ready);
+    const mname = stringDowncase(al_str(nth(1n, mf)));
+    const ps = xaUmacParseParamsLoop(nth(2n, mf), null, null, mname);
+    const fixed = xaFevSymNames(head(ps), null);
+    const rname = ((tail(ps) === null) ? null : stringDowncase(al_str(tail(ps))));
+    const lex0 = xaFevPutNames(fixed, (
+      (rname === null)
+        ? mapPut(new Map(), "__xam_mid", true)
+        : mapPut(mapPut(new Map(), "__xam_mid", true), rname, true)
+    ));
+    const rawBody = tail(tail(tail(mf)));
+    const b0 = ((tail(rawBody) === null) ? head(rawBody) : cons(sym("progn"), rawBody));
+    const b1 = xaUmacRwGsEval(b0, null, 0n, null);
+    const bp = (
+      ((al_len(mname) === 0n) || (lex0 === null) || al_truthy(xaFevHasVeclitP(rawBody)))
+        ? null
+        : xaFevPrepEv(b1, lex0, harity, null)
+    );
+    if ((bp === null)) {
+      return null;
+    } else {
+      return xaFevIndexMacros(tail(ready), harity, mapPut(macMap, mname, [fixed, rname, xaFevPlen(fixed, 0n), tail(bp)]));
+    }
+  }
+}
+
+/** True when static type `act` is compatible with declared target type `exp` under Alien gradual typing. */
+// local
+function xaFevTyCompatP(act, exp) {
+  if (((exp === null) ||
+    al_equal(exp, "any") ||
+    al_equal(act, "any") ||
+    al_equal(act, "bot") ||
+    al_equal(act, exp))) {
+    return true;
+  } else if ((al_equal(act, "nil") && (al_equal(exp, "bool") || al_equal(exp, "list")))) {
+    return true;
+  } else {
+    return null;
+  }
+}
+
+/** Join two branch static types conservatively. */
+// local
+function xaFevTyJoin(t1, t2) {
+  if (al_equal(t1, "bot")) {
+    return t2;
+  } else if (al_equal(t2, "bot")) {
+    return t1;
+  } else if (al_equal(t1, t2)) {
+    return t1;
+  } else if ((al_equal(t1, "nil") && (al_equal(t2, "bool") || al_equal(t2, "list")))) {
+    return t2;
+  } else if ((al_equal(t2, "nil") && (al_equal(t1, "bool") || al_equal(t1, "list")))) {
+    return t1;
+  } else {
+    return "any";
+  }
+}
+
+/** Check every argument type in `atys` against helper parameter types `ptys`. */
+// local
+function xaFevTchkArgsP(atys, ptys) {
+  if (((atys === null) && (ptys === null))) {
+    return true;
+  } else if (((atys === null) || (ptys === null))) {
+    return null;
+  } else if (al_truthy(xaFevTyCompatP(head(atys), head(ptys)))) {
+    return xaFevTchkArgsP(tail(atys), tail(ptys));
+  } else {
+    return null;
+  }
+}
+
+/** Check every argument type in `atys` against a uniform expected type `exp`. */
+// local
+function xaFevTchkAllP(atys, exp) {
+  if ((atys === null)) {
+    return true;
+  } else if (al_truthy(xaFevTyCompatP(head(atys), exp))) {
+    return xaFevTchkAllP(tail(atys), exp);
+  } else {
+    return null;
+  }
+}
+
+/** Static type check + result type for builtin `hn` applied to `atys`; returns type string or `nil` on mismatch. */
+// local
+function xaFevBiTchk(hn, atys) {
+  if (al_equal(hn, "error")) {
+    return "bot";
+  } else if (al_truthy(xaStrIn(hn, "cat", "string-append", "string-downcase"))) {
+    if (al_truthy(xaFevTchkAllP(atys, "str"))) {
+      return "str";
+    } else {
+      return null;
+    }
+  } else if (al_truthy(xaStrIn(hn, "sub", "substring"))) {
+    if (al_truthy(xaFevTchkArgsP(atys, ["str", "i64", "i64"]))) {
+      return "str";
+    } else {
+      return null;
+    }
+  } else if (al_equal(hn, "string-find")) {
+    if (al_truthy(xaFevTchkArgsP(atys, ["str", "str", "i64"]))) {
+      return "i64";
+    } else {
+      return null;
+    }
+  } else if (al_equal(hn, "string-eq-at")) {
+    if (al_truthy(xaFevTchkArgsP(atys, ["str", "i64", "str"]))) {
+      return "bool";
+    } else {
+      return null;
+    }
+  } else if (al_truthy(xaStrIn(hn, "char-code-at", "byte"))) {
+    if (al_truthy(xaFevTchkArgsP(atys, ["str", "i64"]))) {
+      return "i64";
+    } else {
+      return null;
+    }
+  } else if (al_equal(hn, "string-length")) {
+    if (al_truthy(xaFevTchkArgsP(atys, ["str"]))) {
+      return "i64";
+    } else {
+      return null;
+    }
+  } else if (al_truthy(xaStrIn(hn, "len", "length"))) {
+    return "i64";
+  } else if (al_equal(hn, "at")) {
+    if (al_truthy(xaFevTyCompatP(nth(1n, atys), "i64"))) {
+      if (al_equal(head(atys), "str")) {
+        return "i64";
+      } else {
+        return "any";
+      }
+    } else {
+      return null;
+    }
+  } else if (al_truthy(xaStrIn(hn, "str", "format-sexp"))) {
+    return "str";
+  } else if (al_truthy(xaStrIn(hn, "sym", "string-to-symbol"))) {
+    return "sym";
+  } else if (al_truthy(xaStrIn(hn, "fx+", "fx-", "fx*", "fx/", "fxmod", "+", "-", "*", "/", "mod"))) {
+    if (al_truthy(xaFevTchkArgsP(atys, ["i64", "i64"]))) {
+      return "i64";
+    } else {
+      return null;
+    }
+  } else if (al_truthy(xaStrIn(hn, "fx=", "fx<", "fx>", "fx<=", "fx>=", "=", "<", ">", "<=", ">="))) {
+    if (al_truthy(xaFevTchkArgsP(atys, ["i64", "i64"]))) {
+      return "bool";
+    } else {
+      return null;
+    }
+  } else if (al_truthy(xaStrIn(
+    hn,
+    "null",
+    "not",
+    "pairp",
+    "symbolp",
+    "stringp",
+    "numberp",
+    "f64p",
+    "vecp",
+    "eq",
+    "equal",
+    "xa-std-proper-list-p"
+  ))) {
+    return "bool";
+  } else if (al_equal(hn, "nth")) {
+    if (al_truthy(xaFevTyCompatP(head(atys), "i64"))) {
+      return "any";
+    } else {
+      return null;
+    }
+  } else if (al_equal(hn, "__xam_mg")) {
+    if (al_truthy(xaFevTchkArgsP(atys, ["i64", "str"]))) {
+      return "sym";
+    } else {
+      return null;
+    }
+  } else if (al_equal(hn, "__xam_len")) {
+    if (al_truthy(xaFevTyCompatP(nth(1n, atys), "i64"))) {
+      return "i64";
+    } else {
+      return null;
+    }
+  } else if (al_equal(hn, "__xam_drop")) {
+    if (al_truthy(xaFevTyCompatP(head(atys), "i64"))) {
+      return "any";
+    } else {
+      return null;
+    }
+  } else if (al_truthy(xaStrIn(hn, "list", "reverse"))) {
+    return "list";
+  } else {
+    return "any";
+  }
+}
+
+/**
+ * Tail-recursive conservative static type checker over pre-passed expressions (invoked only when typed helpers exist
+ * so dead-branch call/return mismatches fall back cleanly to the sandbox compiler).
+ */
+// local
+function xaFevTchkEv(e, tenv, fnMap, req, kstk) {
+  if ((e === null)) {
+    return xaFevTchkCo("nil", fnMap, req, kstk);
+  } else if (al_eq(e, true)) {
+    return xaFevTchkCo("bool", fnMap, req, kstk);
+  } else if (f64p(e)) {
+    return xaFevTchkCo("any", fnMap, req, kstk);
+  } else if (numberp(e)) {
+    return xaFevTchkCo("i64", fnMap, req, kstk);
+  } else if (stringp(e)) {
+    return xaFevTchkCo("str", fnMap, req, kstk);
+  } else if (symbolp(e)) {
+    return xaFevTchkCo((() => {
+      const v = (tenv.get(stringDowncase(al_str(e))) ?? null);
+      if ((v === null)) {
+        return "any";
+      } else {
+        return v;
+      }
+    })(), fnMap, req, kstk);
+  } else {
+    const hn = stringDowncase(al_str(head(e)));
+    const args = tail(e);
+    if (al_equal(hn, "quote")) {
+      const q = head(args);
+      return xaFevTchkCo(((q === null) ? "nil" : (al_eq(q, true) ? "bool" : (symbolp(q) ? "sym" : (stringp(q) ? "str" : (f64p(q) ? "any" : (numberp(q) ? "i64" : (pairp(q) ? "list" : "any"))))))), fnMap, req, kstk);
+    } else if (al_equal(hn, "if")) {
+      return xaFevTchkEv(head(args), tenv, fnMap, null, cons([0n, nth(1n, args), (pairp(tail(tail(args))) ? nth(2n, args) : null), tenv, req], kstk));
+    } else if (al_equal(hn, "progn")) {
+      return xaFevTchkSeq(args, tenv, fnMap, req, kstk);
+    } else if ((al_equal(hn, "and") || al_equal(hn, "or"))) {
+      if ((args === null)) {
+        return xaFevTchkCo("bool", fnMap, req, kstk);
+      } else {
+        return xaFevTchkList(args, tenv, fnMap, cons([7n, req], kstk));
+      }
+    } else if ((al_equal(hn, "let") || al_equal(hn, "let*"))) {
+      const bs = head(args);
+      const body = tail(args);
+      if ((bs === null)) {
+        return xaFevTchkSeq(body, tenv, fnMap, req, kstk);
+      } else {
+        return xaFevTchkEv(nth(1n, head(bs)), tenv, fnMap, null, cons(
+          [2n, stringDowncase(al_str(head(head(bs)))), tail(bs), body, tenv, tenv, al_equal(hn, "let*"), req],
+          kstk
+        ));
+      }
+    } else if (al_equal(hn, "cond")) {
+      if ((args === null)) {
+        return xaFevTchkCo("nil", fnMap, req, kstk);
+      } else {
+        return xaFevTchkCond(args, "bot", tenv, fnMap, req, kstk);
+      }
+    } else if (al_equal(hn, "case")) {
+      return xaFevTchkEv(head(args), tenv, fnMap, null, cons([4n, tail(args), tenv, req], kstk));
+    } else if ((args === null)) {
+      return xaFevTchkCall(hn, null, fnMap, req, kstk);
+    } else {
+      return xaFevTchkList(args, tenv, fnMap, cons([6n, hn, req], kstk));
+    }
+  }
+}
+
+/** Type-check a sequence of body expressions, enforcing `req` only on the tail expression. */
+// local
+function xaFevTchkSeq(xs, tenv, fnMap, req, kstk) {
+  if ((xs === null)) {
+    return xaFevTchkCo("nil", fnMap, req, kstk);
+  } else if ((tail(xs) === null)) {
+    return xaFevTchkEv(head(xs), tenv, fnMap, req, kstk);
+  } else {
+    return xaFevTchkEv(head(xs), tenv, fnMap, null, cons([8n, tail(xs), tenv, req], kstk));
+  }
+}
+
+/** Type-check a list of expressions under `tenv`, delivering reversed types to `kstk`. */
+// local
+function xaFevTchkList(xs, tenv, fnMap, kstk) {
+  if ((xs === null)) {
+    return xaFevTchkCo(null, fnMap, null, kstk);
+  } else {
+    return xaFevTchkEv(head(xs), tenv, fnMap, null, cons([5n, null, tail(xs), tenv], kstk));
+  }
+}
+
+/** Type-check `cond` clauses, checking each clause body against `req`. */
+// local
+function xaFevTchkCond(cls, accTy, tenv, fnMap, req, kstk) {
+  if ((cls === null)) {
+    return xaFevTchkCo((al_equal(accTy, "bot") ? "nil" : accTy), fnMap, req, kstk);
+  } else {
+    const cl = head(cls);
+    const ct = head(cl);
+    const cb = tail(cl);
+    if ((symbolp(ct) && al_equal(stringDowncase(al_str(ct)), "else") && (!tenv.has("else")))) {
+      return xaFevTchkSeq(cb, tenv, fnMap, req, cons([3n, tail(cls), accTy, tenv, req], kstk));
+    } else {
+      return xaFevTchkEv(ct, tenv, fnMap, null, cons([9n, cb, tail(cls), accTy, tenv, req], kstk));
+    }
+  }
+}
+
+/** Type-check `case` clause bodies against `req`. */
+// local
+function xaFevTchkCase(cls, accTy, tenv, fnMap, req, kstk) {
+  if ((cls === null)) {
+    return xaFevTchkCo((al_equal(accTy, "bot") ? "nil" : accTy), fnMap, req, kstk);
+  } else {
+    return xaFevTchkSeq(tail(head(cls)), tenv, fnMap, req, cons([10n, tail(cls), accTy, tenv, req], kstk));
+  }
+}
+
+/** Verify call `(hn . atys)` against helper signature or builtin table. */
+// local
+function xaFevTchkCall(hn, atys, fnMap, req, kstk) {
+  if (fnMap.has(hn)) {
+    const hf = (fnMap.get(hn) ?? null);
+    if (al_truthy(xaFevTchkArgsP(atys, nth(1n, hf)))) {
+      return xaFevTchkCo((() => {
+        const rt = nth(2n, hf);
+        if ((rt === null)) {
+          return "any";
+        } else {
+          return rt;
+        }
+      })(), fnMap, req, kstk);
+    } else {
+      return null;
+    }
+  } else {
+    const rt = xaFevBiTchk(hn, atys);
+    if ((rt === null)) {
+      return null;
+    } else {
+      return xaFevTchkCo(rt, fnMap, req, kstk);
+    }
+  }
+}
+
+/** Continuation dispatcher for `xa-fev-tchk-ev`, failing closed (`nil`) on any type mismatch against `req`. */
+// local
+function xaFevTchkCo(ty, fnMap, req, kstk) {
+  if (((!(req === null)) && (!(al_truthy(xaFevTyCompatP(ty, req)))))) {
+    return null;
+  } else if ((kstk === null)) {
+    return ty;
+  } else {
+    const fr = head(kstk);
+    const rem = tail(kstk);
+    const k = head(fr);
+    if ((k === 0n)) {
+      return xaFevTchkEv(nth(1n, fr), nth(3n, fr), fnMap, nth(4n, fr), cons([1n, nth(2n, fr), nth(3n, fr), nth(4n, fr)], rem));
+    } else if ((k === 1n)) {
+      return xaFevTchkEv(nth(1n, fr), nth(2n, fr), fnMap, nth(3n, fr), cons([11n, ty, nth(3n, fr)], rem));
+    } else if ((k === 2n)) {
+      const isSt = nth(6n, fr);
+      const td = nth(2n, fr);
+      const nenv = mapPut(nth(5n, fr), nth(1n, fr), ty);
+      if ((td === null)) {
+        return xaFevTchkSeq(nth(3n, fr), nenv, fnMap, nth(7n, fr), rem);
+      } else {
+        return xaFevTchkEv(nth(1n, head(td)), (al_truthy(isSt) ? nenv : nth(4n, fr)), fnMap, null, cons(
+          [
+            2n,
+            stringDowncase(al_str(head(head(td)))),
+            tail(td),
+            nth(3n, fr),
+            nth(4n, fr),
+            nenv,
+            isSt,
+            nth(7n, fr)
+          ],
+          rem
+        ));
+      }
+    } else if ((k === 3n)) {
+      return xaFevTchkCond(nth(1n, fr), xaFevTyJoin(nth(2n, fr), ty), nth(3n, fr), fnMap, nth(4n, fr), rem);
+    } else if ((k === 4n)) {
+      return xaFevTchkCase(nth(1n, fr), "bot", nth(2n, fr), fnMap, nth(3n, fr), rem);
+    } else if ((k === 5n)) {
+      const nd = cons(ty, nth(1n, fr));
+      const td = nth(2n, fr);
+      if ((td === null)) {
+        return xaFevTchkCo(reverse(nd), fnMap, null, rem);
+      } else {
+        return xaFevTchkEv(head(td), nth(3n, fr), fnMap, null, cons([5n, nd, tail(td), nth(3n, fr)], rem));
+      }
+    } else if ((k === 6n)) {
+      return xaFevTchkCall(nth(1n, fr), ty, fnMap, nth(2n, fr), rem);
+    } else if ((k === 7n)) {
+      return xaFevTchkCo("any", fnMap, nth(1n, fr), rem);
+    } else if ((k === 8n)) {
+      return xaFevTchkSeq(nth(1n, fr), nth(2n, fr), fnMap, nth(3n, fr), rem);
+    } else if ((k === 9n)) {
+      if ((nth(1n, fr) === null)) {
+        return xaFevTchkCond(nth(2n, fr), xaFevTyJoin(nth(3n, fr), ty), nth(4n, fr), fnMap, nth(5n, fr), rem);
+      } else {
+        return xaFevTchkSeq(nth(1n, fr), nth(4n, fr), fnMap, nth(5n, fr), cons([3n, nth(2n, fr), nth(3n, fr), nth(4n, fr), nth(5n, fr)], rem));
+      }
+    } else if ((k === 10n)) {
+      return xaFevTchkCase(nth(1n, fr), xaFevTyJoin(nth(2n, fr), ty), nth(3n, fr), fnMap, nth(4n, fr), rem);
+    } else {
+      return xaFevTchkCo(xaFevTyJoin(nth(1n, fr), ty), fnMap, nth(2n, fr), rem);
+    }
+  }
+}
+
+/** Build initial parameter type map for `xa-fev-tchk-ev`. */
+// local
+function xaFevTchkPenv(pnames, ptys, env) {
+  if ((pnames === null)) {
+    return env;
+  } else {
+    return xaFevTchkPenv(tail(pnames), ((ptys === null) ? null : tail(ptys)), mapPut(env, head(pnames), (((ptys === null) || (head(ptys) === null)) ? "any" : head(ptys))));
+  }
+}
+
+/** Type-check every indexed helper body in `fn-map`. */
+// local
+function xaFevTchkHelpers(ks, fnMap) {
+  if ((ks === null)) {
+    return true;
+  } else {
+    const hf = (fnMap.get(head(ks)) ?? null);
+    const tenv = xaFevTchkPenv(nth(0n, hf), nth(1n, hf), new Map());
+    if ((xaFevTchkEv(nth(3n, hf), tenv, fnMap, nth(2n, hf), null) === null)) {
+      return null;
+    } else {
+      return xaFevTchkHelpers(tail(ks), fnMap);
+    }
+  }
+}
+
+/** Type-check every indexed macro body in `mac-map` against `fn-map`. */
+// local
+function xaFevTchkMacros(ks, macMap, fnMap) {
+  if ((ks === null)) {
+    return true;
+  } else {
+    const mf = (macMap.get(head(ks)) ?? null);
+    const t0 = mapPut(new Map(), "__xam_mid", "i64");
+    const t1 = ((nth(1n, mf) === null) ? t0 : mapPut(t0, nth(1n, mf), "list"));
+    const tenv = xaFevTchkPenv(nth(0n, mf), null, t1);
+    if ((xaFevTchkEv(nth(3n, mf), tenv, fnMap, null, null) === null)) {
+      return null;
+    } else {
+      return xaFevTchkMacros(tail(ks), macMap, fnMap);
+    }
+  }
+}
+
+/**
+ * Build `(fn-map . mac-map)` for direct host macro evaluation when no builtins are shadowed, all ready macros and
+ * helpers lie inside the pure Stage-0 subset, and static checks pass; returns `nil` to fall back to sandbox JIT.
+ */
+function xaFevBuildEnv(ready, helpers, forms) {
+  if ((!(xaPrepShadowNames(forms, null) === null))) {
+    return null;
+  } else {
+    const hset = xaFevCollectHnames(helpers, new Map());
+    if ((hset === null)) {
+      return null;
+    } else {
+      const hres = xaFevIndexHelpers(helpers, hset, new Map(), null);
+      if ((hres === null)) {
+        return null;
+      } else {
+        const fnMap = head(hres);
+        const typedP = tail(hres);
+        const macMap = xaFevIndexMacros(ready, hset, new Map());
+        if ((macMap === null)) {
+          return null;
+        } else if ((al_truthy(typedP) &&
+          ((xaFevTchkHelpers(mapKeys(fnMap), fnMap) === null) ||
+            (xaFevTchkMacros(mapKeys(macMap), macMap, fnMap) === null)))) {
+          return null;
+        } else {
+          return cons(fnMap, macMap);
+        }
+      }
+    }
+  }
+}
+
+/** Check whether runtime value `v` satisfies scalar/list guard `ty`, charging fuel on `list` checks; returns remaining fuel or -1. */
+// local
+function xaFevValTyFuel(v, ty, fuel) {
+  if (((ty === null) || al_equal(ty, "any"))) {
+    return fuel;
+  } else if (al_equal(ty, "bool")) {
+    if (((v === null) || al_eq(v, true))) {
+      return fuel;
+    } else {
+      return -1n;
+    }
+  } else if (al_equal(ty, "i64")) {
+    if ((numberp(v) && (!f64p(v)) && al_truthy(xaFixnumFits(v)))) {
+      return fuel;
+    } else {
+      return -1n;
+    }
+  } else if (al_equal(ty, "str")) {
+    if (stringp(v)) {
+      return fuel;
+    } else {
+      return -1n;
+    }
+  } else if (al_equal(ty, "sym")) {
+    if (symbolp(v)) {
+      return fuel;
+    } else {
+      return -1n;
+    }
+  } else if (al_equal(ty, "list")) {
+    const pl = xaFevPlenLim(v, 0n, fuel);
+    if ((pl >= 0n)) {
+      return al_wrap((fuel - al_wrap((pl + 1n))));
+    } else {
+      return -1n;
+    }
+  } else {
+    return -1n;
+  }
+}
+
+/** Bind helper arguments `vals` to `pnames` checking scalar/list guards and charging fuel; returns `(cons env rem-fuel)` or `nil`. */
+// local
+function xaFevBindHargs(pnames, ptys, vals, env, fuel) {
+  if (((pnames === null) && (vals === null))) {
+    return cons(env, fuel);
+  } else if (((pnames === null) || (vals === null))) {
+    return null;
+  } else {
+    const f1 = xaFevValTyFuel(head(vals), head(ptys), fuel);
+    if ((f1 <= 0n)) {
+      return null;
+    } else {
+      return xaFevBindHargs(tail(pnames), tail(ptys), tail(vals), mapPut(env, head(pnames), head(vals)), f1);
+    }
+  }
+}
+
+/** Bind macro call arguments `args` against `(fixed-names rest-name)` plus `__xam_mid`, returning env or `nil` on arity error. */
+// local
+function xaFevBindMargs(fixed, restName, args, env) {
+  if ((fixed === null)) {
+    if ((!(restName === null))) {
+      return mapPut(env, restName, args);
+    } else if ((args === null)) {
+      return env;
+    } else {
+      return null;
+    }
+  } else if ((pairp(args) === null)) {
+    return null;
+  } else {
+    return xaFevBindMargs(tail(fixed), restName, tail(args), mapPut(env, head(fixed), head(args)));
+  }
+}
+
+/** Fuel-charged `case` key match: returns `(list t matched-bool rem-fuel)` or `nil` on fuel exhaustion (NEVER silently returns miss!). */
+// local
+function xaFevCaseMatch(k, v, fuel) {
+  if ((fuel <= 0n)) {
+    return null;
+  } else if ((k === null)) {
+    return [true, null, al_wrap((fuel - 1n))];
+  } else if ((symbolp(k) && (al_eq(k, true) || al_equal(stringDowncase(al_str(k)), "else")))) {
+    return [true, true, al_wrap((fuel - 1n))];
+  } else if (pairp(k)) {
+    const m = xaFevSafeMember(v, k, fuel);
+    if ((m === null)) {
+      return null;
+    } else {
+      return [true, al_bool((!(nth(1n, m) === null))), nth(2n, m)];
+    }
+  } else {
+    return xaFevSafeEqual([cons(k, v)], fuel);
+  }
+}
+
+/** Dispatch a `case` scrutinee value `v` against `clauses` in the CESK evaluator, bailing to sandbox on fuel exhaustion. */
+// local
+function xaFevCaseStep(v, cls, env, fnMap, fuel, mem, depth, kstk) {
+  if ((cls === null)) {
+    return xaFevCo(null, fnMap, fuel, mem, depth, kstk);
+  } else {
+    const cl = head(cls);
+    const mr = xaFevCaseMatch(head(cl), v, fuel);
+    if ((mr === null)) {
+      return null;
+    } else if (al_truthy(nth(1n, mr))) {
+      return xaFevEvalSeq(tail(cl), env, fnMap, nth(2n, mr), mem, depth, kstk);
+    } else {
+      return xaFevCaseStep(v, tail(cls), env, fnMap, nth(2n, mr), mem, depth, kstk);
+    }
+  }
+}
+
+/** Evaluate a non-empty sequence of body expressions in tail position (only the last expression is in tail position). */
+// local
+function xaFevEvalSeq(xs, env, fnMap, fuel, mem, depth, kstk) {
+  if ((xs === null)) {
+    return xaFevCo(null, fnMap, fuel, mem, depth, kstk);
+  } else if ((tail(xs) === null)) {
+    return xaFevEval(head(xs), env, fnMap, fuel, mem, depth, kstk);
+  } else {
+    return xaFevEval(head(xs), env, fnMap, fuel, mem, depth, cons([4n, tail(xs), env], kstk));
+  }
+}
+
+/** Tail-recursive fuel- and memory-bounded CESK expression evaluator for pure Stage-0 macro bodies and helpers. */
+// local
+function xaFevEval(e, env, fnMap, fuel, mem, depth, kstk) {
+  if (((fuel <= 0n) || (mem <= 0n))) {
+    return null;
+  } else {
+    const f1 = al_wrap((fuel - 1n));
+    if (((e === null) || al_eq(e, true) || numberp(e) || f64p(e) || stringp(e))) {
+      return xaFevCo(e, fnMap, f1, mem, depth, kstk);
+    } else if (symbolp(e)) {
+      const nm = stringDowncase(al_str(e));
+      if (env.has(nm)) {
+        return xaFevCo((env.get(nm) ?? null), fnMap, f1, mem, depth, kstk);
+      } else {
+        return null;
+      }
+    } else if ((!pairp(e))) {
+      return null;
+    } else {
+      const hn = stringDowncase(al_str(head(e)));
+      const args = tail(e);
+      if (al_equal(hn, "quote")) {
+        return xaFevCo(head(args), fnMap, f1, mem, depth, kstk);
+      } else if (al_equal(hn, "if")) {
+        return xaFevEval(head(args), env, fnMap, f1, mem, depth, cons([0n, nth(1n, args), (pairp(tail(tail(args))) ? nth(2n, args) : null), env], kstk));
+      } else if (al_equal(hn, "cond")) {
+        if ((args === null)) {
+          return xaFevCo(null, fnMap, f1, mem, depth, kstk);
+        } else {
+          const ct = head(head(args));
+          const cb = tail(head(args));
+          if ((symbolp(ct) && al_equal(stringDowncase(al_str(ct)), "else") && (!env.has("else")))) {
+            return xaFevEvalSeq(cb, env, fnMap, f1, mem, depth, kstk);
+          } else {
+            return xaFevEval(ct, env, fnMap, f1, mem, depth, cons([1n, cb, tail(args), env], kstk));
+          }
+        }
+      } else if (al_equal(hn, "and")) {
+        if ((args === null)) {
+          return xaFevCo(true, fnMap, f1, mem, depth, kstk);
+        } else if ((tail(args) === null)) {
+          return xaFevEval(head(args), env, fnMap, f1, mem, depth, kstk);
+        } else {
+          return xaFevEval(head(args), env, fnMap, f1, mem, depth, cons([2n, tail(args), env], kstk));
+        }
+      } else if (al_equal(hn, "or")) {
+        if ((args === null)) {
+          return xaFevCo(null, fnMap, f1, mem, depth, kstk);
+        } else if ((tail(args) === null)) {
+          return xaFevEval(head(args), env, fnMap, f1, mem, depth, kstk);
+        } else {
+          return xaFevEval(head(args), env, fnMap, f1, mem, depth, cons([3n, tail(args), env], kstk));
+        }
+      } else if (al_equal(hn, "progn")) {
+        return xaFevEvalSeq(args, env, fnMap, f1, mem, depth, kstk);
+      } else if ((al_equal(hn, "let") || al_equal(hn, "let*"))) {
+        const bs = head(args);
+        const body = tail(args);
+        if ((bs === null)) {
+          return xaFevEvalSeq(body, env, fnMap, f1, mem, depth, kstk);
+        } else {
+          return xaFevEval(nth(1n, head(bs)), env, fnMap, f1, al_wrap((mem - 64n)), depth, cons(
+            [5n, stringDowncase(al_str(head(head(bs)))), null, tail(bs), body, env, env, al_equal(hn, "let*")],
+            kstk
+          ));
+        }
+      } else if (al_equal(hn, "case")) {
+        return xaFevEval(head(args), env, fnMap, f1, mem, depth, cons([6n, tail(args), env], kstk));
+      } else if ((args === null)) {
+        return xaFevApplyCall(hn, null, fnMap, f1, mem, depth, kstk);
+      } else {
+        return xaFevEval(head(args), env, fnMap, f1, mem, depth, cons([7n, hn, null, tail(args), env], kstk));
+      }
+    }
+  }
+}
+
+/** Bind parallel `let` results `(name . val)` onto `env`. */
+// local
+function xaFevBindPairs(ps, env) {
+  if ((ps === null)) {
+    return env;
+  } else {
+    return xaFevBindPairs(tail(ps), mapPut(env, head(head(ps)), tail(head(ps))));
+  }
+}
+
+/** Apply evaluated call `(hn . vals)` to a pure builtin or helper in `fn-map` with tail-call frame reuse. */
+// local
+function xaFevApplyCall(hn, vals, fnMap, fuel, mem, depth, kstk) {
+  if (fnMap.has(hn)) {
+    const hf = (fnMap.get(hn) ?? null);
+    const br = xaFevBindHargs(nth(0n, hf), nth(1n, hf), vals, new Map(), fuel);
+    if ((br === null)) {
+      return null;
+    } else {
+      const nenv = head(br);
+      const f1 = tail(br);
+      const m1 = al_wrap((mem - 64n));
+      const rty = nth(2n, hf);
+      const tailOk = (
+        al_bool((rty === null)) ||
+        (pairp(kstk) && (al_bool((head(head(kstk)) === 8n)) && al_equal(nth(1n, head(kstk)), rty)))
+      );
+      if ((m1 <= 0n)) {
+        return null;
+      } else if ((al_truthy(tailOk) && ((kstk === null) || (head(head(kstk)) === 8n)))) {
+        return xaFevEval(nth(3n, hf), nenv, fnMap, f1, m1, depth, kstk);
+      } else if ((depth >= 64n)) {
+        return null;
+      } else {
+        return xaFevEval(nth(3n, hf), nenv, fnMap, f1, m1, al_wrap((depth + 1n)), cons([8n, rty, depth], kstk));
+      }
+    }
+  } else {
+    const r = xaFevApplyBi(hn, vals, fuel, mem);
+    if ((r === null)) {
+      return null;
+    } else {
+      return xaFevCo(nth(1n, r), fnMap, nth(2n, r), nth(3n, r), depth, kstk);
+    }
+  }
+}
+
+/** Continuation dispatcher for `xa-fev-eval`; returns `(list t val rem-fuel rem-mem)` on success or `nil` on fallback. */
+// local
+function xaFevCo(val, fnMap, fuel, mem, depth, kstk) {
+  if ((kstk === null)) {
+    return [true, val, fuel, mem];
+  } else {
+    const fr = head(kstk);
+    const rem = tail(kstk);
+    const k = head(fr);
+    if ((k === 0n)) {
+      return xaFevEval(((val === null) ? nth(2n, fr) : nth(1n, fr)), nth(3n, fr), fnMap, fuel, mem, depth, rem);
+    } else if ((k === 1n)) {
+      if ((!(val === null))) {
+        const cb = nth(1n, fr);
+        if ((cb === null)) {
+          return xaFevCo(val, fnMap, fuel, mem, depth, rem);
+        } else {
+          return xaFevEvalSeq(cb, nth(3n, fr), fnMap, fuel, mem, depth, rem);
+        }
+      } else {
+        const rc = nth(2n, fr);
+        if ((rc === null)) {
+          return xaFevCo(null, fnMap, fuel, mem, depth, rem);
+        } else {
+          const ct = head(head(rc));
+          const cb = tail(head(rc));
+          if ((symbolp(ct) && al_equal(stringDowncase(al_str(ct)), "else") && (!(nth(3n, fr)).has("else")))) {
+            return xaFevEvalSeq(cb, nth(3n, fr), fnMap, fuel, mem, depth, rem);
+          } else {
+            return xaFevEval(ct, nth(3n, fr), fnMap, fuel, mem, depth, cons([1n, cb, tail(rc), nth(3n, fr)], rem));
+          }
+        }
+      }
+    } else if ((k === 2n)) {
+      if ((val === null)) {
+        return xaFevCo(null, fnMap, fuel, mem, depth, rem);
+      } else {
+        const rs = nth(1n, fr);
+        if ((tail(rs) === null)) {
+          return xaFevEval(head(rs), nth(2n, fr), fnMap, fuel, mem, depth, rem);
+        } else {
+          return xaFevEval(head(rs), nth(2n, fr), fnMap, fuel, mem, depth, cons([2n, tail(rs), nth(2n, fr)], rem));
+        }
+      }
+    } else if ((k === 3n)) {
+      if ((!(val === null))) {
+        return xaFevCo(val, fnMap, fuel, mem, depth, rem);
+      } else {
+        const rs = nth(1n, fr);
+        if ((tail(rs) === null)) {
+          return xaFevEval(head(rs), nth(2n, fr), fnMap, fuel, mem, depth, rem);
+        } else {
+          return xaFevEval(head(rs), nth(2n, fr), fnMap, fuel, mem, depth, cons([3n, tail(rs), nth(2n, fr)], rem));
+        }
+      }
+    } else if ((k === 4n)) {
+      return xaFevEvalSeq(nth(1n, fr), nth(2n, fr), fnMap, fuel, mem, depth, rem);
+    } else if ((k === 5n)) {
+      const isSt = nth(7n, fr);
+      const td = nth(3n, fr);
+      const nenv = (al_truthy(isSt) ? mapPut(nth(6n, fr), nth(1n, fr), val) : nth(6n, fr));
+      const nd = (al_truthy(isSt) ? null : cons(cons(nth(1n, fr), val), nth(2n, fr)));
+      if ((td === null)) {
+        return xaFevEvalSeq(nth(4n, fr), (al_truthy(isSt) ? nenv : xaFevBindPairs(reverse(nd), nth(5n, fr))), fnMap, fuel, mem, depth, rem);
+      } else {
+        const b = head(td);
+        return xaFevEval(nth(1n, b), (al_truthy(isSt) ? nenv : nth(5n, fr)), fnMap, fuel, mem, depth, cons([5n, stringDowncase(al_str(head(b))), nd, tail(td), nth(4n, fr), nth(5n, fr), nenv, isSt], rem));
+      }
+    } else if ((k === 6n)) {
+      return xaFevCaseStep(val, nth(1n, fr), nth(2n, fr), fnMap, fuel, mem, depth, rem);
+    } else if ((k === 7n)) {
+      const nd = cons(val, nth(2n, fr));
+      const td = nth(3n, fr);
+      if ((td === null)) {
+        return xaFevApplyCall(nth(1n, fr), reverse(nd), fnMap, fuel, mem, depth, rem);
+      } else {
+        return xaFevEval(head(td), nth(4n, fr), fnMap, fuel, mem, depth, cons([7n, nth(1n, fr), nd, tail(td), nth(4n, fr)], rem));
+      }
+    } else {
+      const f1 = xaFevValTyFuel(val, nth(1n, fr), fuel);
+      if ((f1 <= 0n)) {
+        return null;
+      } else {
+        return xaFevCo(val, fnMap, f1, mem, nth(2n, fr), rem);
+      }
+    }
+  }
+}
+
+/**
+ * Invoke macro `mname` directly on raw unevaluated `args` at gensym id `mid` under step budget `fuel` and allocation
+ * byte cap `mem`; returns `(list t expanded-form rem-fuel rem-mem)` on success or `nil` to fall back to sandbox JIT.
+ */
+function xaFevCallMacro(mname, args, mid, fenv, fuel, mem) {
+  const fnMap = head(fenv);
+  const macMap = tail(fenv);
+  const mspec = (macMap.get(mname) ?? null);
+  if ((mspec === null)) {
+    return null;
+  } else {
+    const menv = xaFevBindMargs(nth(0n, mspec), nth(1n, mspec), args, mapPut(new Map(), "__xam_mid", mid));
+    if ((menv === null)) {
+      return null;
+    } else {
+      return xaFevEval(nth(3n, mspec), menv, fnMap, fuel, mem, 0n, null);
+    }
+  }
 }
 
