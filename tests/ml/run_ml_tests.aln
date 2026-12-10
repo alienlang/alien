@@ -2017,6 +2017,8 @@
         nil "main" "M13_CR19_E2E_TRAINER_PASS" (list 'o1))
       (run-modes-entry repo-dir alien "m13_cr19_hopper_pipe_test" "tests/ml/m13_cr19_hopper_pipe_test.aln"
         nil "main" "M13_CR19_HOPPER_PIPE_PASS" (list 'o1))
+      (run-modes-entry repo-dir alien "m13_cr19_tbe_quant_test" "tests/ml/m13_cr19_tbe_quant_test.aln"
+        nil "xa-cli-main" "M13_CR19_TBE_QUANT_PASS" (list 'o1))
       (run-rt-cli-test repo-dir alien tmp-dir "m13_a100_infer_parity_test"
         "tests/ml/m13_a100_infer_parity_test.aln" (env-nonempty-nil "ALIEN_ML_RT_BIN")
         "M13_A100_INFER_PARITY_PASSED")
