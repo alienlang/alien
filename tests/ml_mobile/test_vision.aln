@@ -219,6 +219,9 @@
              ((or (null tq) (not (equal (cdr (cdr rf)) f32v))) "escaped F16 name or exact F16 widening failed")
              ((not (equal (cdr (cdr rb)) f32v)) "exact BF16 widening failed")
              ((or (car ri) (not (s/contains (car (cdr ri)) "unsupported safetensors dtype I64 for tensor: ids"))) "I64 read not refused by name")
+             ((or (car (st/st-widen-f32 "bad_f32" "F32" "abc")) (car (st/st-widen-f32 "bad_f16" "F16" "x"))
+                  (car (st/st-widen-f32 "bad_bf16" "BF16" "xyz")) (car (st/f32-bytes-to-f16 "xx")))
+              "misaligned safetensors byte length not refused cleanly")
              (t nil)))))))
 
 ;; Data offset of a parsed header (8 + N).
