@@ -541,13 +541,15 @@ static int decode_speech_op(const uint8_t *o, const uint8_t *v0, const uint8_t *
     }
     if (op == AMPK_OP_STFT_POWER) {
         uint32_t fft = ampk_meta32(pi, AMPK_M_FFT_BINS);
-        if (fl != 0u || n != 3u || !ints_zero_from(o, 1u) || f0 != 0u || f1 != 0u || i0 < 1u || i0 > 4096u) return 0;
+        if (fl != 0u || (n != 3u && n != 4u) || !ints_zero_from(o, 1u) || f0 != 0u || f1 != 0u || i0 < 1u || i0 > 4096u) return 0;
         if (!check_f32_mat_ten(v0 + 32u * v[1], ts, 400u, 1u, 0)) return 0;
+        if (n == 4u && !check_f32_mat_ten(v0 + 32u * v[3], ts, 400u, 2u, 0)) return 0;
         uint32_t need_samples = (i0 - 1u) * 160u + 400u; /* 400-sample FFT window, hop 160 */
         out->scratch = 4u * 400u;
         set_slot(out, 0, v[0], ACC_R, SRC_BUF, AMPK_REP_F32, -1, 1u, 1u, 4u * need_samples, 0u);
         set_slot(out, 1, v[1], ACC_R, SRC_TEN, AMPK_REP_NONE, -1, 1u, 1u, 0u, 0u);
         set_slot(out, 2, v[2], ACC_W, SRC_BUF, AMPK_REP_F32, -1, i0, i0, 4u * fft, 0u);
+        if (n == 4u) set_slot(out, 3, v[3], ACC_R, SRC_TEN, AMPK_REP_NONE, -1, 2u, 2u, 0u, 0u);
         return 1;
     }
     if (op == AMPK_OP_MEL_LOG) {
@@ -588,13 +590,16 @@ static int decode_speech_op(const uint8_t *o, const uint8_t *v0, const uint8_t *
     }
     if (op == AMPK_OP_LSTM) {
         uint32_t hid = ampk_meta32(pi, AMPK_M_VAD_LSTM_HIDDEN);
-        if (fl != 0u || n != 5u || !ints_zero_from(o, 2u) || f0 != 0u || f1 != 0u || i0 < 1u || i0 > 1024u || i1 != hid) return 0;
+        int bias = (fl & AMPK_OPF_BIAS) != 0u;
+        if ((fl & ~AMPK_OPF_BIAS) != 0u || n != (bias ? 6u : 5u) || !ints_zero_from(o, 2u) || f0 != 0u || f1 != 0u || i0 < 1u || i0 > 1024u || i1 != hid) return 0;
         if (!check_f32_mat_ten(v0 + 32u * v[2], ts, i0 + hid, 4u * hid, 1)) return 0;
+        if (bias && !check_f32_vec_ten(v0 + 32u * v[5], ts, 4u * hid)) return 0;
         set_slot(out, 0, v[0], ACC_R, SRC_BUF, AMPK_REP_F32, -1, 1u, 1u, 4u * i0, 0u);
         set_slot(out, 1, v[1], ACC_R, SRC_BUF, AMPK_REP_F32, -1, 1u, 1u, 8u * hid, AMPK_ROLE_VAD_STATE);
         set_slot(out, 2, v[2], ACC_R, SRC_TEN, AMPK_REP_NONE, -1, 4u * hid, 4u * hid, 0u, 0u);
         set_slot(out, 3, v[3], ACC_W, SRC_BUF, AMPK_REP_F32, -1, 1u, 1u, 4u * hid, 0u);
         set_slot(out, 4, v[4], ACC_W, SRC_BUF, AMPK_REP_F32, -1, 1u, 1u, 8u * hid, AMPK_ROLE_VAD_STAGE);
+        if (bias) set_slot(out, 5, v[5], ACC_R, SRC_TEN, AMPK_REP_NONE, -1, 1u, 1u, 0u, 0u);
         return 1;
     }
     return 0;

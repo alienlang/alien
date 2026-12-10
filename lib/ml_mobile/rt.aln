@@ -10,7 +10,8 @@
 
 (module ml_mobile.rt
   (export rt-open rt-close rt-prefill rt-append rt-sample rt-decode rt-sample-bits rt-decode-bits
-          rt-reset rt-vocab rt-logit-bits rt-token-bytes rt-tokenize rt-last-error)
+          rt-reset rt-vocab rt-logit-bits rt-token-bytes rt-tokenize rt-audio-encode rt-vad-step
+          rt-vad-reset rt-last-error)
 
   (extern-c c-open "ampk_ffi_open"
             ((path c-str) (wmode u32) (max-ctx u32) (threads u32) (ceil u64) (no-avail u32)) -> i32)
@@ -32,6 +33,9 @@
   (extern-c c-tok-byte "ampk_ffi_token_byte" ((h i32) (tok i32) (idx i32)) -> i32)
   (extern-c c-tokenize-utf8 "ampk_ffi_tokenize_utf8" ((h i32) (text c-str) (n i32) (flags u32)) -> i32)
   (extern-c c-tok-out "ampk_ffi_tok_out" ((h i32) (idx i32)) -> i32)
+  (extern-c c-audio-encode-hex "ampk_ffi_audio_encode_hex" ((h i32) (hex c-str) (n i32)) -> i32)
+  (extern-c c-vad-step-hex "ampk_ffi_vad_step_hex" ((h i32) (hex c-str)) -> i64)
+  (extern-c c-vad-reset "ampk_ffi_vad_reset" ((h i32)) -> i32)
   (extern-c c-set-arg-err "ampk_ffi_set_arg_err" () -> i32)
   (extern-c c-last-err "ampk_ffi_last_err" () -> i32)
   (extern-c c-last-err-len "ampk_ffi_last_err_len" () -> i32)
@@ -165,6 +169,33 @@
         (let ((nt (c-tokenize-utf8 h text nbytes (if parse-special 1 0))))
           (if (fx< nt 0) (cons nil nil) (collect-tok-ids h 0 nt nil)))
         (progn (c-set-arg-err) (cons nil nil)))))
+
+  ;; Encode unsigned 32-bit list (IEEE-754 f32 bit patterns) into packed ASCII hex, nil if any out of range.
+  (def- pack-u32s-hex ((xs (list i64)) (cnt i64) (acc (list str))) -> (? (pair i64 str))
+    (if (null xs)
+      (cons cnt (bytes-concat (reverse acc)))
+      (let ((u (car xs)))
+        (if (not (u32-ok u)) nil (pack-u32s-hex (cdr xs) (fx+ cnt 1) (cons (hex-u32 u 28 nil) acc))))))
+
+  ;; Encode Whisper 16 kHz PCM samples (list of unsigned 32-bit IEEE-754 f32 bit patterns).
+  ;; Returns 0 on success or `-err_code` < 0 on failure.
+  (def rt-audio-encode ((h i64) (samples-bits (list i64))) -> i64 !ffi
+    (if (or (not (pos-i31-ok h)) (null samples-bits))
+      (c-set-arg-err)
+      (let ((p (pack-u32s-hex samples-bits 0 nil)))
+        (if (null p) (c-set-arg-err) (c-audio-encode-hex h (cdr p) (car p))))))
+
+  ;; Run one 512-sample Silero VAD v5 step from 512 unsigned 32-bit IEEE-754 f32 bit patterns.
+  ;; Returns raw unsigned 32-bit IEEE-754 f32 bit pattern of speech probability, or `-err_code` < 0.
+  (def rt-vad-step ((h i64) (samples-bits (list i64))) -> i64 !ffi
+    (if (not (pos-i31-ok h))
+      (c-set-arg-err)
+      (let ((p (pack-u32s-hex samples-bits 0 nil)))
+        (if (or (null p) (not (fx= (car p) 512))) (c-set-arg-err) (c-vad-step-hex h (cdr p))))))
+
+  ;; Reset Silero VAD v5 recurrent state; returns 0 on success or `-err_code` < 0.
+  (def rt-vad-reset ((h i64)) -> i64 !ffi
+    (if (pos-i31-ok h) (c-vad-reset h) (c-set-arg-err)))
 
   ;; Gather thread-local error message bytes via fixnum-only FFI (zero raw pointers).
   (def- collect-err-bytes ((i i64) (n i64) (acc (list str))) -> str !ffi
