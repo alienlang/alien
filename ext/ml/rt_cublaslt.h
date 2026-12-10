@@ -836,6 +836,10 @@ static int rt_lt_select_algo(RtState *st, const RtLtStreamBufs *bufs, const RtLt
         return first;
     }
     int chosen = first;
+    if (st->cu.aux_forked && st->cu.cuStreamSynchronize) {
+        if (st->cu.aux_saved_stream) (void)st->cu.cuStreamSynchronize(st->cu.aux_saved_stream);
+        if (st->cu.aux_stream) (void)st->cu.cuStreamSynchronize(st->cu.aux_stream);
+    }
     uint64_t t0 = rt_lt_monotonic_ns();
     uint64_t deadline = t0 ? t0 + rt_lt_select_budget_ns() : 0;
     float baseline = rt_lt_measure(st, bufs, e, a, b, c_in, out, &candidates[first], INFINITY);
