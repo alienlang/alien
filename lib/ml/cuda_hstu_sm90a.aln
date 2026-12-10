@@ -55,11 +55,11 @@
   (def hstu-sm90a-dim-ok-p ((d i64)) -> bool
     (or (fx= d 64) (fx= d 128)))
 
-  ;; True when x is finite (neither NaN nor +/-Inf).
-  (def- finite-f64-p ((x f64)) -> bool
-    (and (f64= x x) (f64= (f64- x x) 0.0)))
+  ;; True when x rounds to a finite IEEE-754 float32 (neither NaN, +/-Inf, nor f32 overflow).
+  (def- finite-f32-p ((x f64)) -> bool
+    (and (f64> x -3.4028235677973366e38) (f64< x 3.4028235677973366e38)))
 
-  ;; True when cfg satisfies all Hopper Flash-HSTU shape, mode, and finite scalar contracts.
+  ;; True when cfg satisfies all Hopper Flash-HSTU shape, mode, slot-size, and finite f32 scalar contracts.
   (def hstu-sm90a-cfg-ok-p ((c HstuSm90aCfg)) -> bool
     (let ((b (hstusm90acfg-b c)) (h (hstusm90acfg-h c))
           (tt (hstusm90acfg-total-tokens c)) (ms (hstusm90acfg-max-seq c))
@@ -70,8 +70,9 @@
            (fx>= h 1) (fx<= h 65535)
            (fx>= tt 1) (fx<= tt 16777216)
            (fx>= ms 1) (fx<= ms 16777216)
-           (finite-f64-p (hstusm90acfg-scale c))
-           (finite-f64-p (hstusm90acfg-inv-norm c)))))
+           (fx<= (fx* tt (fx* h d)) 17179869184)
+           (finite-f32-p (hstusm90acfg-scale c))
+           (finite-f32-p (hstusm90acfg-inv-norm c)))))
 
   ;; True when sm-arch supports Hopper sm_90a WGMMA execution.
   (def hstu-sm90a-available-p ((sm-arch str)) -> bool
@@ -324,6 +325,7 @@
           "  setp.lt.u64 %p_bad, %l_out, %g_need; @%p_bad trap;"
           "  cvt.u64.u32 %g_tmp, %u_b; add.u64 %g_tmp, %g_tmp, 1;"
           "  setp.lt.u64 %p_bad, %l_off, %g_tmp; @%p_bad trap;"
+          "  setp.eq.u64 %p_bad, %p_q, 0; @%p_bad trap;\n  setp.eq.u64 %p_bad, %p_k, 0; @%p_bad trap;\n  setp.eq.u64 %p_bad, %p_v, 0; @%p_bad trap;\n  setp.eq.u64 %p_bad, %p_off, 0; @%p_bad trap;\n  setp.eq.u64 %p_bad, %p_out, 0; @%p_bad trap;"
           "  or.b64 %g_addr, %p_off, %p_out; and.b64 %g_addr, %g_addr, 3;"
           "  setp.ne.u64 %p_bad, %g_addr, 0; @%p_bad trap;")
         (if (fx= eb 2)
@@ -332,8 +334,7 @@
           nil)
         (list
           (cat "  mul.lo.u64 %g_nb_eb, %g_need, " (str eb) ";")
-          "  shl.b64 %g_nb_4, %g_need, 2;"
-          "  shl.b64 %g_ob, %g_tmp, 2;")
+          "  shl.b64 %g_nb_4, %g_need, 2;\n  shl.b64 %g_ob, %g_tmp, 2;\n  add.u64 %g_e1, %p_q, %g_nb_eb; setp.lt.u64 %p_bad, %g_e1, %p_q; @%p_bad trap;\n  add.u64 %g_e1, %p_k, %g_nb_eb; setp.lt.u64 %p_bad, %g_e1, %p_k; @%p_bad trap;\n  add.u64 %g_e1, %p_v, %g_nb_eb; setp.lt.u64 %p_bad, %g_e1, %p_v; @%p_bad trap;\n  add.u64 %g_e1, %p_off, %g_ob; setp.lt.u64 %p_bad, %g_e1, %p_off; @%p_bad trap;\n  add.u64 %g_e1, %p_out, %g_nb_4; setp.lt.u64 %p_bad, %g_e1, %p_out; @%p_bad trap;")
         (emit-no-alias "%p_out" "%g_nb_4" "%p_q" "%g_nb_eb")
         (emit-no-alias "%p_out" "%g_nb_4" "%p_k" "%g_nb_eb")
         (emit-no-alias "%p_out" "%g_nb_4" "%p_v" "%g_nb_eb")
@@ -432,7 +433,7 @@
       "  cp.async.bulk.shared::cluster.global.mbarrier::complete_tx::bytes [%s_addr], [%g_addr], 16, [%mbar_full_a];"))
 
   ;; Emits 128-thread transposed SW128 load of V[kv_base + k_step*bk .., d_base + 0..63] into sV stage %stg.
-  (def- emit-sw128-v-load ((tag str) (eb i64) (d-base i64) (sv-off i64)) -> (list str)
+  (def- emit-sw128-v-load ((tag str) (eb i64) (d-base i64) (sv-off i64) (nounroll bool)) -> (list str)
     (let ((bk (if (fx= eb 1) 32 16))
           (half-bk (if (fx= eb 1) 16 8)))
       (append
@@ -446,7 +447,9 @@
           (cat "  add.u32 %s_off, %s_off, " (str sv-off) ";")
           "  add.u32 %s_addr, %smem_base, %s_off;"
           "  mov.u32 %v_j, 0;"
-          (cat "L_" tag "_VLOOP:")
+          (cat "L_" tag "_VLOOP:"))
+        (if nounroll (list "  .pragma \"nounroll\";") nil)
+        (list
           (cat "  setp.ge.u32 %p_ok, %v_j, " (str half-bk) "; @%p_ok bra L_" tag "_VDONE;")
           (cat "  mul.lo.u32 %v_pos, %k_step, " (str bk) ";")
           (cat "  mul.lo.u32 %u32_t, %v_c, " (str half-bk) "; add.u32 %v_pos, %v_pos, %u32_t;")
@@ -476,22 +479,25 @@
   ;; Emits HSTU pointwise SiLU(s * scale) + causal/jagged mask into dst (inv_norm deferred to
   ;; FP32 epilogue; fp8_e4m3 pre-scales by 2^4=16.0 to stay in e4m3's normal range).
   (def- emit-silu-mask-elem ((prec sym) (r-reg str) (c-off i64) (s-reg str) (dst str)) -> (list str)
-    (append
+    (let ((p0p (equal dst "%f_p0"))
+          (fp8 (eq prec 'fp8_e4m3)))
       (list
-        (cat "  add.u32 %q_pos, %q_base, " r-reg ";")
-        (cat "  add.u32 %k_pos, %kv_base, %c_base; add.u32 %k_pos, %k_pos, " (str c-off) ";")
-        "  setp.lt.u32 %p_val, %q_pos, %seq_len;"
-        "  setp.lt.u32 %p_ok, %k_pos, %seq_len; and.pred %p_val, %p_val, %p_ok;"
-        "  setp.eq.u32 %p_ok, %u_causal, 0; setp.le.u32 %p_a1, %k_pos, %q_pos;"
-        "  or.pred %p_ok, %p_ok, %p_a1; and.pred %p_val, %p_val, %p_ok;"
-        (cat "  mul.rn.f32 " dst ", " s-reg ", %f_scale;")
-        (cat "  mul.rn.f32 %f_t, " dst ", 0fBFB8AA3B; ex2.approx.f32 %f_t, %f_t;")
-        "  add.rn.f32 %f_t, %f_t, 0f3F800000; rcp.approx.f32 %f_t, %f_t;"
-        (cat "  mul.rn.f32 " dst ", " dst ", %f_t;"))
-      (if (eq prec 'fp8_e4m3)
-        (list (cat "  mul.rn.f32 " dst ", " dst ", 0f41800000;"))
-        nil)
-      (list (cat "  selp.f32 " dst ", " dst ", 0f00000000, %p_val;"))))
+        (cat "  add.u32 %q_pos, %q_base, " r-reg ";\n"
+             "  add.u32 %k_pos, %kv_base, %c_base; add.u32 %k_pos, %k_pos, " (str c-off) ";\n"
+             "  setp.lt.u32 %p_val, %q_pos, %seq_len;\n"
+             "  setp.lt.u32 %p_ok, %k_pos, %seq_len; and.pred %p_val, %p_val, %p_ok;\n"
+             "  setp.eq.u32 %p_ok, %u_causal, 0; setp.le.u32 %p_a1, %k_pos, %q_pos;\n"
+             "  or.pred %p_ok, %p_ok, %p_a1; and.pred %p_val, %p_val, %p_ok;\n"
+             "  mul.rn.f32 " dst ", " s-reg ", %f_scale;\n"
+             (cond
+               ((and p0p fp8)
+                "  setp.le.f32 %p_ok, %f_p0, 0fC2F00000; selp.f32 %f_p0, 0f00000000, %f_p0, %p_ok;\n  mul.rn.f32 %f_t, %f_p0, 0fBFB8AA3B; ex2.approx.f32 %f_t, %f_t;\n  add.rn.f32 %f_t, %f_t, 0f3F800000; rcp.approx.f32 %f_t, %f_t;\n  mul.rn.f32 %f_p0, %f_p0, %f_t;\n  mul.rn.f32 %f_p0, %f_p0, 0f41800000;\n  selp.f32 %f_p0, %f_p0, 0f00000000, %p_val;")
+               (p0p
+                "  setp.le.f32 %p_ok, %f_p0, 0fC2F00000; selp.f32 %f_p0, 0f00000000, %f_p0, %p_ok;\n  mul.rn.f32 %f_t, %f_p0, 0fBFB8AA3B; ex2.approx.f32 %f_t, %f_t;\n  add.rn.f32 %f_t, %f_t, 0f3F800000; rcp.approx.f32 %f_t, %f_t;\n  mul.rn.f32 %f_p0, %f_p0, %f_t;\n  selp.f32 %f_p0, %f_p0, 0f00000000, %p_val;")
+               (fp8
+                "  setp.le.f32 %p_ok, %f_p1, 0fC2F00000; selp.f32 %f_p1, 0f00000000, %f_p1, %p_ok;\n  mul.rn.f32 %f_t, %f_p1, 0fBFB8AA3B; ex2.approx.f32 %f_t, %f_t;\n  add.rn.f32 %f_t, %f_t, 0f3F800000; rcp.approx.f32 %f_t, %f_t;\n  mul.rn.f32 %f_p1, %f_p1, %f_t;\n  mul.rn.f32 %f_p1, %f_p1, 0f41800000;\n  selp.f32 %f_p1, %f_p1, 0f00000000, %p_val;")
+               (t
+                "  setp.le.f32 %p_ok, %f_p1, 0fC2F00000; selp.f32 %f_p1, 0f00000000, %f_p1, %p_ok;\n  mul.rn.f32 %f_t, %f_p1, 0fBFB8AA3B; ex2.approx.f32 %f_t, %f_t;\n  add.rn.f32 %f_t, %f_t, 0f3F800000; rcp.approx.f32 %f_t, %f_t;\n  mul.rn.f32 %f_p1, %f_p1, %f_t;\n  selp.f32 %f_p1, %f_p1, 0f00000000, %p_val;"))))))
 
   ;; Emits SW128 pack+store of one (p0, p1) pair at row r-reg, group g into sP[sp-off].
   (def- emit-sp-pair-store ((prec sym) (sp-off i64) (r-reg str) (g i64)) -> (list str)
@@ -596,7 +602,7 @@
 
   ;; Emits pipelined 4-stage SW128 O += P @ V block for d-base (0 or 64) into %o[acc-base..+31].
   (def- emit-pipe-pv-block ((tag str) (prec sym) (d-base i64) (acc-base i64)
-                            (sv-off i64) (bar-cmd str)) -> (list str)
+                            (sv-off i64) (bar-cmd str) (nounroll bool)) -> (list str)
     (let* ((eb (elem-bytes prec))
            (n-kv-steps (fx/ 64 (wgmma-bk prec))))
       (append
@@ -604,7 +610,7 @@
           "  mov.u32 %k_step, 0; mov.u32 %stg, 0;"
           (cat "PV_" tag "_LOOP:")
           (cat "  setp.ge.u32 %p_ok, %k_step, " (str n-kv-steps) "; @%p_ok bra PV_" tag "_DRAIN;"))
-        (emit-sw128-v-load tag eb d-base sv-off)
+        (emit-sw128-v-load tag eb d-base sv-off nounroll)
         (list
           "  fence.proxy.async.shared::cta;"
           bar-cmd)
@@ -674,8 +680,8 @@
             "  bar.sync 0;")
           (emit-stage-b-loop prec sp-off 0 nil)
           (list "  fence.proxy.async.shared::cta;" "  bar.sync 0;")
-          (emit-pipe-pv-block "LO" prec 0 0 skv-off "  bar.sync 0;")
-          (if (fx= d 128) (emit-pipe-pv-block "HI" prec 64 32 skv-off "  bar.sync 0;") nil)
+          (emit-pipe-pv-block "LO" prec 0 0 skv-off "  bar.sync 0;" (fx= d 128))
+          (if (fx= d 128) (emit-pipe-pv-block "HI" prec 64 32 skv-off "  bar.sync 0;" t) nil)
           (list
             "  add.u32 %kv_base, %kv_base, 64; bra KV_LOOP;"
             "HSTU_EPI:")
@@ -778,7 +784,7 @@
           "  mbarrier.arrive.release.cta.shared::cta.b64 %tok, [%mbar_em_a];")
         (emit-stage-b-loop prec 8192 0 nil)
         (list "  fence.proxy.async.shared::cta;" "  bar.sync 1, 128;")
-        (emit-pipe-pv-block "WS" prec 0 0 16384 "  bar.sync 1, 128;")
+        (emit-pipe-pv-block "WS" prec 0 0 16384 "  bar.sync 1, 128;" nil)
         (list
           "  add.u32 %kv_base, %kv_base, 64; add.u32 %iter, %iter, 1;"
           "  and.b32 %u32_t, %iter, 1; setp.eq.u32 %p_ok, %u32_t, 0;"
@@ -861,6 +867,13 @@
     (let ((v (map-get-or kids name 0)))
       (if (fx> v 0) v (error (cat "hstu-sm90a-plan-build: missing kernel id " name)))))
 
+  ;; Formats finite f32-range scalar x for PLAN_CREATE s:f32 (flushes sub-f32 underflow to 0.0).
+  (def- f32-scalar-str ((x f64)) -> str
+    (let ((ax (if (f64< x 0.0) (f64- 0.0 x) x)))
+      (if (and (f64> ax 0.0) (not (f64> ax 7.006492321624086e-46)))
+        "0.0"
+        (str x))))
+
   ;; Pure PLAN_CREATE builder for Hopper sm_90a Jagged Flash-HSTU forward.
   (def hstu-sm90a-plan-build ((c HstuSm90aCfg) (refs (map str str)) (kids (map str i64))) -> HstuSm90aPlan
     (if (not (hstu-sm90a-cfg-ok-p c))
@@ -874,26 +887,20 @@
              (ws (hstusm90acfg-ws c))
              (nm (if ws (hstu-sm90a-ws-fwd-name prec) (hstu-sm90a-pipe-fwd-name prec d)))
              (kid (kid-of kids nm))
-             (blk (hstu-sm90a-block ws))
-             (grid (hstu-sm90a-grid b h ms))
+             (gx (let ((g0 (fx/ (fx+ ms 63) 64))) (if (fx< g0 1) 1 g0)))
              (dt-s (if (eq prec 'fp8_e4m3) "u8" (str prec)))
              (n-out (fx* tt (fx* h d)))
-             (alloc-ln (cat "ALLOC 1 f32 " (str n-out)))
-             (args (list
-                     (cat "r:" dt-s ":" (ref-of refs "q"))
-                     (cat "r:" dt-s ":" (ref-of refs "k"))
-                     (cat "r:" dt-s ":" (ref-of refs "v"))
-                     (cat "r:i32:" (ref-of refs "offsets"))
-                     "w:f32:r1"
-                     (cat "s:u32:" (str b))
-                     (cat "s:u32:" (str h))
-                     (cat "s:u32:" (str tt))
-                     (cat "s:u32:" (str ms))
-                     (cat "s:u32:" (str d))
-                     (cat "s:u32:" (str (if (hstusm90acfg-causal c) 1 0)))
-                     (cat "s:f32:" (str (hstusm90acfg-scale c)))
-                     (cat "s:f32:" (str (hstusm90acfg-inv-norm c)))))
-             (launch-ln (cat "KLAUNCH " (str kid) " "
-                             (str (at grid 0)) " " (str (at grid 1)) " " (str (at grid 2)) " "
-                             (str blk) " 1 1 0 " (string-join args " "))))
-        (make-hstusm90aplan (list alloc-ln launch-ln) (list 1) (list "out"))))))
+             (alloc-ln (cat "ALLOC f32 " (str n-out) " UNINIT"))
+             (launch-ln
+               (cat "KERNEL_LAUNCH " (str kid) " " (str gx) " " (str h) " " (str b)
+                    (if ws " 256 1 1 0 13 r:" " 128 1 1 0 13 r:")
+                    dt-s ":" (ref-of refs "q")
+                    " r:" dt-s ":" (ref-of refs "k")
+                    " r:" dt-s ":" (ref-of refs "v")
+                    " r:i32:" (ref-of refs "offsets")
+                    " w:f32:r:0 s:u32:" (str b) " s:u32:" (str h)
+                    " s:u32:" (str tt) " s:u32:" (str ms) " s:u32:" (str d)
+                    (if (hstusm90acfg-causal c) " s:u32:1 s:f32:" " s:u32:0 s:f32:")
+                    (f32-scalar-str (hstusm90acfg-scale c))
+                    " s:f32:" (f32-scalar-str (hstusm90acfg-inv-norm c)))))
+        (make-hstusm90aplan (list alloc-ln launch-ln) (list 0) (list "out"))))))
