@@ -33,6 +33,22 @@ All showcase games share the 6 Alien worlds (Europa, Mars, Kepler, Pandora, Tita
 - **Saucer Breaker (`examples/games/saucer_breaker/`):** Pilot Zorp's hovering `(( ))` plasma saucer across all 6 Alien worlds with multiball plasma orbs, alien rune bricks, powerup capsules, and 16 live-tunable parameters.
 - **Nebula Drop (`examples/games/nebula_drop/`):** Suika-style orbital gravity-well merger across 10 expressive Alien tiers (Spore, Jelly, Ice Comet, Mini-Zorp, Blue Ramen, Twin Moon, Ringed Titan, Europa Giant, Alien Core, Cosmic Supernova) powered by deterministic 48-orb 2D circle physics (`lib/game/collide.aln`) and ascending harmonic `audio_rt` chimes.
 - **Swarm of Gliese (`examples/games/swarm_gliese/`):** Pilot Nova's Hover-Pod against waves of Xeno-Drones, Plasma Beetles, and Void Asteroids using auto-aiming Parenthesis Arc Boomerangs, Orbiting Moon Shields, Antenna Tesla Zap, and magnetic Star-Shard XP level-ups.
+- **Kepler Dash (`examples/games/kepler_dash/`):** One-thumb swipe procedural Alien roguelite across neon Kepler Night-Market and Europa Ice-Cavern sectors (`lib/game/procgen.aln` + `lib/pathfind_grid.aln` A* patrolling Security Probes, Star-Map Relics, Blue Ramen Bowls, Warp Portals, and Phase-Shield bursts).
+
+## Native Mobile & Desktop Hosts
+
+The same pure game modules compile directly to native `arm64` object files alongside WebAssembly:
+
+- **Native Serve-Loop Dispatcher (`lib/game/ffi_native.aln`):** Tail-recursive command dispatcher keeping game state 100% GC-rooted on a dedicated game thread with zero mutable globals (`zero defvar`, `zero ffi-state-get/set`).
+- **Portable C11 ABI Header (`ext/game/native/alien_game_abi.h`):** Shared C interface for all 12 `ag_*` exports and `AGIN`/`AGOV`/`AGDL`/`AGST` binary constants.
+- **iOS & macOS (`ext/game/ios/`):** SwiftPM package (`Package.swift`, `AlienGameMetalHost.swift`) linking `--target aarch64-apple-ios --lib` objects with aligned `AGDL v1` decoding.
+- **Android (`ext/game/android/`):** JNI C11 bridge (`alien_game_jni.c`, `CMakeLists.txt`) compiling `--target aarch64-linux-android --lib` with `-Wl,-z,max-page-size=16384` `16 KiB` page-size alignment.
+
+## Authenticated Remote & AI Live Mutation (`AGMP1`)
+
+In addition to the local unsigned mutator drawer inside each game, an isolated opt-in runner (`ext/game/web/live_remote.html`, deployed at `/games/live-remote/`) supports signed remote `.aln` streams and prompt-driven live mutations without weakening the static `connect-src 'self'` CSP of the main showcase pages:
+
+- **Canonical Ed25519 Signed Framing (`lib/game/agmp_remote.aln`, `ext/game/web/game_remote_stream.mjs`):** Verifies `"AGMP1\x00" || u32le(len(game_id)) || game_id || u64le(session_id) || u64le(seq) || u32le(len(src)) || src` against a pinned Ed25519 public key, enforcing a client-minted random 64-bit `client_session_id` and strict monotonic `seq > last_accepted_seq` anti-replay protection before compilation.
 
 ## Live Mid-Gameplay Code Mutation (`AGMP v1`)
 
