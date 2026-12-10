@@ -173,6 +173,12 @@ unsigned long getauxval(unsigned long type) {
     return hx_getauxval(type);
 }
 
+/* The POSIX page-size entry Alien --lib objects call via rt_lib_eb_pagesz. */
+int getpagesize(void) {
+    unsigned long pg = hx_getauxval(6); /* AT_PAGESZ */
+    return pg != 0 ? (int)pg : 4096;
+}
+
 /* Called from _start with the initial stack pointer: argc, argv[], NULL, envp[], NULL, auxv[]. */
 void hx_cstart(long *sp);
 
