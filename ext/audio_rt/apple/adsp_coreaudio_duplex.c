@@ -6,9 +6,11 @@
 #include <string.h>
 
 static int valid_fifo_for(const struct adsp_spsc_fifo *f, uint32_t chans) {
-  return f && f->buf && f->cap_frames >= 2u &&
+  if (!(f && f->buf && f->cap_frames >= 2u &&
          (f->cap_frames & (f->cap_frames - 1u)) == 0u &&
-         f->mask == (f->cap_frames - 1u) && f->chans == chans;
+         f->mask == (f->cap_frames - 1u) && f->chans == chans)) return 0;
+  uint32_t used = __atomic_load_n(&f->wr_idx, __ATOMIC_ACQUIRE) - __atomic_load_n(&f->rd_idx, __ATOMIC_ACQUIRE);
+  return used <= f->cap_frames;
 }
 
 static void stat_add64(uint64_t *p, uint64_t d) {
