@@ -438,8 +438,9 @@
          (e2d (chk (res/err-p (md/decode-image-raster-limits-only bmp-ok
                                 (md/media-limits 67108864 (mf/frame-limits 1 1 1 4) (mf/pipeline-default-limits))))
                    "h1-ro-bmp-lim" e2c))
-         (e2 (chk (err-eq? (md/decode-image-raster-limits-only lossy-webp2 ml-def)
-                           "media: unsupported webp feature")
+         (e2 (chk (match (md/decode-image-raster-limits-only lossy-webp2 ml-def)
+                    ((res/Err m) (string-eq-at m 0 "webp:"))
+                    ((res/Ok _) nil))
                   "h1-ro-lossy-webp" e2d))
          ;; 4) media_image: BGRA8 swizzle to RGBA8 + rgba8-premul & YUV rejected by frame-to-image
          (bgra-buf (u8-vec-set (u8-vec-set (u8-vec-set (u8-vec-set (u8-vec-make 4 0) 0 10) 1 20) 2 30) 3 255))

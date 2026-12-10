@@ -166,6 +166,7 @@ pub fn xa_air_rt_w2p_data() -> Val {
                 vec![sym("data"), "rt_d_w2p_nsec_lbl_s", "raw", vec![65, 76, 78, 79, 68, 69, 45, 83]],
                 vec![sym("data"), "rt_d_w2p_env_cookie", "raw", "ALIEN_NODE_COOKIE="],
                 vec![sym("data"), "rt_d_w2p_env_bind", "raw", "ALIEN_NODE_BIND="],
+                vec![sym("data"), "rt_d_w2p_env_max_workers", "raw", "ALIEN_POOL_MAX_WORKERS="],
                 vec![sym("data"), "rt_d_w2p_thread_status", "raw", "/proc/thread-self/status"],
                 vec![sym("data"), "rt_d_w2p_cpu_online", "raw", "/sys/devices/system/cpu/online"],
                 vec![sym("data"), "rt_d_w2p_proc_task", "raw", "/proc/self/task/"],

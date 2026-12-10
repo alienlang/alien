@@ -1,7 +1,7 @@
 ;;; bench/media/w8_oracle.aln -- Wave 8 SIMD-disabled portable-C VP8 / ALPH / ANIM differential oracle shard.
 
 (module w8_oracle
-  (export build-w8-portable-oracle run-w8-oracle)
+  (export build-w8-portable-oracle run-w8-oracle arm-sizes-ok frozen-raster-bytes pair-value vec-pairs)
   (import str :as s)
   (import sh :as sh)
 
@@ -57,4 +57,29 @@
            (r1 (check-one alien-bin c-bin "yuv" vp8-file (sh/path-join tmp-dir "w8_p1080.yuv")))
            (r2 (check-one alien-bin c-bin "rgba" vp8-file (sh/path-join tmp-dir "w8_p1080.rgba"))))
       (print "[PASS] w8 portable-C SIMD-disabled oracle: photo1080_q75 YUV + RGBA 0-diff parity verified")
-      (list r1 r2))))
+      (list r1 r2)))
+
+  ;; True when each arm's output_bytes is want (a decode row, want >= 0) or its "arm=bytes" entry of sizes (an encode row).
+  (def arm-sizes-ok ((arms (map str any)) (ks (list str)) (want i64) (sizes str)) -> bool
+    (cond ((null ks) t)
+          ((let ((got (get (get arms (car ks)) "output_bytes")))
+             (if (fx>= want 0) (equal got want) (member (cat (car ks) "=" (str got)) (s/split-str sizes ","))))
+           (arm-sizes-ok arms (cdr ks) want sizes))
+          (t nil)))
+
+  ;; The raster bytes of a scored decode row's frozen WxHxCxD geometry, or -1 for an encode row.
+  (def frozen-raster-bytes ((id str) (rows (list (list str)))) -> i64
+    (cond ((null rows) -1)
+          ((and (equal (nth 0 (car rows)) id) (s/ends-with (nth 1 (car rows)) "-decode"))
+           (let ((f (s/split-str (nth 3 (car rows)) "x")))
+             (fx/ (fx* (fx* (s/parse-uint (nth 0 f)) (s/parse-uint (nth 1 f))) (fx* (s/parse-uint (nth 2 f)) (s/parse-uint (nth 3 f)))) 8)))
+          (t (frozen-raster-bytes id (cdr rows)))))
+
+  ;; The second field of the pair whose first is k, or "".
+  (def pair-value ((ps (list (list str))) (k str)) -> str
+    (cond ((null ps) "") ((equal (nth 0 (car ps)) k) (nth 1 (car ps))) (t (pair-value (cdr ps) k))))
+
+  ;; ((id note) ...) from the oracle document's scored parity vector.
+  (def vec-pairs ((v any) (i i64) (acc (list (list str)))) -> (list (list str))
+    (if (or (not (vecp v)) (fx>= i (vec-len v))) (reverse acc)
+      (vec-pairs v (fx+ i 1) (cons (list (str (vec-ref (vec-ref v i) 0)) (str (vec-ref (vec-ref v i) 1))) acc)))))

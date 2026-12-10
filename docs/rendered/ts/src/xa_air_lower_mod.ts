@@ -4356,7 +4356,11 @@ export function xaAirLCwAnyRetguardP(defs: unknown, tfn: unknown): unknown {
 
 /** Closed-world guard elision and dual entries over resolved `(fn-sigs defs)`: off under `--trace` and `--no-typecheck`. */
 export function xaAirLCwApply(sd: unknown, cmod: unknown, tfn: unknown): unknown {
-  const fnSigs = nth(0n, sd);
+  const fnSigs = (
+    al_truthy(xaTgtWasmP(xaCmodTargetDesc(cmod)))
+      ? xaSbPut(" ?wasm", true, nth(0n, sd))
+      : nth(0n, sd)
+  );
   const defs = nth(1n, sd);
   if (((!(xaCmodTraceFn(cmod) === null)) || al_truthy(xaCmodNoTypecheckP(cmod)))) {
     return [fnSigs, xaVlinSvStripDefs(defs, cmod)];

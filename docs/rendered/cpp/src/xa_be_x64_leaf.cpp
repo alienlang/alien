@@ -6160,7 +6160,10 @@ inline std::string al_bytes_byte(int64_t b) { return std::string(1, static_cast<
 
 /// Dispatch hand-assembled x86-64 SysV `x64-hw-leaf` runtime leaves by routine name.
 [[nodiscard]] AlVal xa_x64_media_leaf_ir(auto fname) {
-  if (al_equal(fname, "rt_media_hw_probe")) {
+  const auto r4 = xa_x64_r4_media_leaf_ir(fname);
+  if (!al_is_null(r4)) {
+    return r4;
+  } else if (al_equal(fname, "rt_media_hw_probe")) {
     return xa_rt_media_probe_x64_ir();
   } else if (al_equal(fname, "rt_crc32_ieee_hw")) {
     return xa_rt_crc32_ieee_x64_ir();
@@ -6194,7 +6197,7 @@ inline std::string al_bytes_byte(int64_t b) { return std::string(1, static_cast<
 
 /// Compile one `x64-hw-leaf` media routine, reserving 16 unique numeric labels in `cmod` so XAO and .o bundles never collide.
 [[nodiscard]] AlVal xa_x64_compile_media_leaf(auto fname, auto cmod) {
-  const auto bl = xa_be_x64_reserve_blk_lbls(int64_t{16}, cmod);
+  const auto bl = xa_be_x64_reserve_blk_lbls(int64_t{32}, cmod);
   const auto base = al_head(bl);
   const auto cmod2 = al_tail(bl);
   const auto ir = xa_md_rebase_lbls(xa_x64_media_leaf_ir(fname), base, nullptr);

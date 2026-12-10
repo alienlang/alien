@@ -1771,12 +1771,26 @@ inline std::vector<AlVal> al_pmap(const AlVal&, const AlVal&) { return {}; }
 [[nodiscard]] AlVal xa_uq_ro_upd_idx(auto hn, auto argc) {
   if (al_equal(argc, int64_t{8}) && al_equal(hn, "f32-vec-dot-batch")) {
     return int64_t{7};
-  } else if (al_equal(argc, int64_t{8}) && al_equal(hn, "u8-vec-blit-2d")) {
-    return int64_t{0};
-  } else if (al_equal(argc, int64_t{5}) && al_equal(hn, "u8-vec-copy")) {
-    return int64_t{0};
-  } else if (al_equal(argc, int64_t{7}) &&
-    al_truthy(xa_str_in(hn, "secret-slot-aead-seal-into", "secret-slot-aead-open-into"))) {
+  } else if (al_equal(argc, int64_t{8}) && al_equal(hn, "u8-vec-byte-op")) {
+    return int64_t{1};
+  } else if ((al_equal(argc, int64_t{8}) &&
+      al_truthy(xa_str_in(
+        hn,
+        "u8-vec-blit-2d",
+        "u8-vec-macc-u8",
+        "u8-vec-resample-h",
+        "u8-vec-resample-v16"
+      ))) ||
+    (al_equal(argc, int64_t{7}) &&
+      al_truthy(xa_str_in(
+        hn,
+        "u8-vec-deinterleave",
+        "u8-vec-interleave",
+        "secret-slot-aead-seal-into",
+        "secret-slot-aead-open-into"
+      ))) ||
+    (al_equal(argc, int64_t{6}) && al_truthy(xa_str_in(hn, "u8-vec-lut256", "u8-vec-swizzle4"))) ||
+    (al_equal(argc, int64_t{5}) && al_equal(hn, "u8-vec-copy"))) {
     return int64_t{0};
   } else if (al_equal(argc, int64_t{7}) && al_equal(hn, "f32-vec-dot-rows")) {
     return int64_t{6};
@@ -1829,6 +1843,12 @@ inline std::vector<AlVal> al_pmap(const AlVal&, const AlVal&) { return {}; }
       hn,
       "u8-vec-blit-2d",
       "u8-vec-copy",
+      "u8-vec-byte-op",
+      "u8-vec-lut256",
+      "u8-vec-swizzle4",
+      "u8-vec-deinterleave",
+      "u8-vec-interleave",
+      "u8-vec-macc-u8",
       "secret-slot-aead-seal-into",
       "secret-slot-aead-open-into"
     )) &&

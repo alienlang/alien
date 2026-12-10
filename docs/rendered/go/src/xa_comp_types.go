@@ -1894,11 +1894,71 @@ func xaTypBuiltinVec3Arg(hn any, argc any, idx any) any {
 		} else {
 			return 1
 		}
+	} else if (alEqual(argc, 6) && alEqual(hn, "u8-vec-lut256")) {
+		if (alEqual(idx, 0) || alEqual(idx, 2) || alEqual(idx, 4)) {
+			return "u8-vec"
+		} else {
+			return 1
+		}
+	} else if (alEqual(argc, 6) && alEqual(hn, "u8-vec-swizzle4")) {
+		if (alEqual(idx, 0) || alEqual(idx, 2)) {
+			return "u8-vec"
+		} else {
+			return 1
+		}
+	} else if (alEqual(argc, 7) && alEqual(hn, "u8-vec-deinterleave")) {
+		if (alEqual(idx, 0) || alEqual(idx, 3)) {
+			return "u8-vec"
+		} else {
+			return 1
+		}
+	} else if (alEqual(argc, 7) && alEqual(hn, "u8-vec-interleave")) {
+		if (alEqual(idx, 0) || alEqual(idx, 2)) {
+			return "u8-vec"
+		} else {
+			return 1
+		}
 	} else if (alEqual(argc, 8) && alEqual(hn, "u8-vec-blit-2d")) {
 		if (alEqual(idx, 0) || alEqual(idx, 3)) {
 			return "u8-vec"
 		} else {
 			return 1
+		}
+	} else if (alEqual(argc, 8) && alEqual(hn, "u8-vec-byte-op")) {
+		if alEqual(idx, 1) {
+			return "u8-vec"
+		} else if (alEqual(idx, 3) || alEqual(idx, 5)) {
+			return 0
+		} else {
+			return 1
+		}
+	} else if (alEqual(argc, 8) && alEqual(hn, "u8-vec-macc-u8")) {
+		if alEqual(idx, 1) {
+			return 1
+		} else if (alEqual(idx, 6) || alEqual(idx, 7)) {
+			return "i64-vec"
+		} else {
+			return "u8-vec"
+		}
+	} else if (alEqual(argc, 8) && alEqual(hn, "u8-vec-resample-h")) {
+		if alEqual(idx, 0) {
+			return "i32-vec"
+		} else if alEqual(idx, 2) {
+			return "u8-vec"
+		} else if (alEqual(idx, 1) || alEqual(idx, 3)) {
+			return 1
+		} else {
+			return "i64-vec"
+		}
+	} else if (alEqual(argc, 8) && alEqual(hn, "u8-vec-resample-v16")) {
+		if alEqual(idx, 0) {
+			return "u8-vec"
+		} else if alEqual(idx, 2) {
+			return "i32-vec"
+		} else if (alEqual(idx, 1) || alEqual(idx, 3)) {
+			return 1
+		} else {
+			return "i64-vec"
 		}
 	} else {
 		return nil

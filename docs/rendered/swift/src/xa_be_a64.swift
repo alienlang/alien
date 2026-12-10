@@ -1611,6 +1611,8 @@ private func xaBeA64InstWordPq(_ op: Any?, _ a1: Any?, _ a2: Any?, _ a3: Any?, _
         return xaBeA64Dproc2Word(1329615872 | (xaBeA64ChkU(a3, 63, "shl imm") << 16), a1, a2, 0)
     case "v-shl-s2":
         return xaBeA64Dproc2Word(253776896 | (xaBeA64ChkU(a3, 31, "shl imm") << 16), a1, a2, 0)
+    case "raw-u32":
+        return a1
     default:
         fatalError("Unknown AArch64 opcode: " + String(op))
     }

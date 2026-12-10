@@ -479,6 +479,7 @@ template <typename C> inline auto al_reverse(const C& xs) {
     ),
     sexp(al_sym("data"), "rt_d_w2p_env_cookie", "raw", "ALIEN_NODE_COOKIE="),
     sexp(al_sym("data"), "rt_d_w2p_env_bind", "raw", "ALIEN_NODE_BIND="),
+    sexp(al_sym("data"), "rt_d_w2p_env_max_workers", "raw", "ALIEN_POOL_MAX_WORKERS="),
     sexp(al_sym("data"), "rt_d_w2p_thread_status", "raw", "/proc/thread-self/status"),
     sexp(al_sym("data"), "rt_d_w2p_cpu_online", "raw", "/sys/devices/system/cpu/online"),
     sexp(al_sym("data"), "rt_d_w2p_proc_task", "raw", "/proc/self/task/"),

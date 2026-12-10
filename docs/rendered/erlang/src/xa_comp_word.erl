@@ -1,6 +1,6 @@
-% [Alien pure view (erlang) | 75 fns, 0 structs | 0 effectful]
+% [Alien pure view (erlang) | 78 fns, 0 structs | 0 effectful]
 -module(alien_mod).
--export([xa_word_builtin_info/1, xa_word_push_p/1, xa_word_pushf_p/1, xa_word_pure2_p/1, xa_word_f64load_p/1, xa_word_case_p/1, xa_word_xxh_p/1, xa_word_aead4_p/1, xa_word_keccak_p/2, xa_word_sha512_p/1, xa_word_blake2b_p/2, xa_word_sha1_p/2, xa_word_hmac_keyed_p/2, xa_word_modexp_p/2, xa_word_ret_type/2, xa_word_arg_type/3, xa_word_rt_f64_p/1, xa_word_rt_bitop_p/1, xa_word_bitop_lop/1, xa_word_rt_bits_p/1, xa_word_rt_kind/1, xa_word_strbuf_rt_p/1, xa_word_rt_kind_fact/1, xa_word_rt_fix_p/1, xa_word_rt_fixres_p/1, xa_word_rt_nogc_p/1, xa_word_rt_arity2_p/1, xa_word_rt_arity1_p/1, xa_word_ntt_rt_p/1, xa_word_rt_arity3_p/1, xa_word_rt_arity5_p/1, xa_word_rt_arity4_p/1, xa_word_abi_arity_ok_p/2, xa_word_abi_selftest/0, xa_word_push_rt_width/1, xa_word_pushf_rt_width/1, xa_word_u8load_width/1, xa_word_u8set_width/1, xa_word_load_rt_kind/1, xa_air_h2l_word_p/7, xa_air_h2l_word_pushf_p/4, xa_air_h2l_word_emit/10, xa_air_h2l_word_emit_mulhi/8, xa_air_h2l_word_guard/5, xa_air_h2l_word_owner_guard/4, xa_air_h2l_word_push_store/5, xa_air_h2l_word_emit_push/7, xa_air_h2l_word_push_val/6, xa_air_h2l_word_push_raw/4, xa_air_h2l_word_push_cold/3, xa_air_h2l_word_span/1, xa_air_h2l_word_mem/1, xa_air_h2l_word_value/4, xa_air_h2l_word_str_guards/7, xa_air_h2l_word_fix_check/6, xa_air_h2l_emit_str_word/10, xa_air_h2l_word_emit_wide/10, xa_air_h2l_word_bounds_tr/7, xa_air_h2l_word_guard_trap/8, xa_air_h2l_word_raw_idx/4, xa_air_h2l_word_bounds/7, xa_air_h2l_word_f64_p/3, xa_air_h2l_word_f64_load/5, xa_air_h2l_word_emit_f64/12, xa_air_h2l_word_f2b_p/4, xa_air_h2l_word_emit_f2b/4, xa_air_h2l_word_b2f_p/3, xa_air_h2l_word_b2f_big/5, xa_air_h2l_word_emit_b2f/6, xa_air_h2l_word_bitop_p/4, xa_air_h2l_word_emit_bitop/5, xa_air_h2l_word_u8load_raw/5, xa_air_h2l_word_emit_u8load/9, xa_air_h2l_word_u8set_store/6, xa_air_h2l_word_emit_u8set/8]).
+-export([xa_word_builtin_info/1, xa_word_push_p/1, xa_word_pushf_p/1, xa_word_pure2_p/1, xa_word_f64load_p/1, xa_word_case_p/1, xa_word_xxh_p/1, xa_word_aead4_p/1, xa_word_keccak_p/2, xa_word_sha512_p/1, xa_word_blake2b_p/2, xa_word_sha1_p/2, xa_word_hmac_keyed_p/2, xa_word_modexp_p/2, xa_word_ret_type/2, xa_word_arg_type/3, xa_word_rt_f64_p/1, xa_word_rt_bitop_p/1, xa_word_bitop_lop/1, xa_word_rt_bits_p/1, xa_word_rt_kind/1, xa_word_strbuf_rt_p/1, xa_word_rt_kind_fact/1, xa_word_rt_fix_p/1, xa_word_rt_fixres_p/1, xa_word_rt_nogc_p/1, xa_word_rt_arity2_p/1, xa_word_rt_arity1_p/1, xa_word_ntt_rt_p/1, xa_word_rt_arity3_p/1, xa_word_rt_arity5_p/1, xa_word_rt_arity6_p/1, xa_word_rt_arity7_p/1, xa_word_rt_arity8_p/1, xa_word_rt_arity4_p/1, xa_word_abi_arity_ok_p/2, xa_word_abi_selftest/0, xa_word_push_rt_width/1, xa_word_pushf_rt_width/1, xa_word_u8load_width/1, xa_word_u8set_width/1, xa_word_load_rt_kind/1, xa_air_h2l_word_p/7, xa_air_h2l_word_pushf_p/4, xa_air_h2l_word_emit/10, xa_air_h2l_word_emit_mulhi/8, xa_air_h2l_word_guard/5, xa_air_h2l_word_owner_guard/4, xa_air_h2l_word_push_store/5, xa_air_h2l_word_emit_push/7, xa_air_h2l_word_push_val/6, xa_air_h2l_word_push_raw/4, xa_air_h2l_word_push_cold/3, xa_air_h2l_word_span/1, xa_air_h2l_word_mem/1, xa_air_h2l_word_value/4, xa_air_h2l_word_str_guards/7, xa_air_h2l_word_fix_check/6, xa_air_h2l_emit_str_word/10, xa_air_h2l_word_emit_wide/10, xa_air_h2l_word_bounds_tr/7, xa_air_h2l_word_guard_trap/8, xa_air_h2l_word_raw_idx/4, xa_air_h2l_word_bounds/7, xa_air_h2l_word_f64_p/3, xa_air_h2l_word_f64_load/5, xa_air_h2l_word_emit_f64/12, xa_air_h2l_word_f2b_p/4, xa_air_h2l_word_emit_f2b/4, xa_air_h2l_word_b2f_p/3, xa_air_h2l_word_b2f_big/5, xa_air_h2l_word_emit_b2f/6, xa_air_h2l_word_bitop_p/4, xa_air_h2l_word_emit_bitop/5, xa_air_h2l_word_u8load_raw/5, xa_air_h2l_word_emit_u8load/9, xa_air_h2l_word_u8set_store/6, xa_air_h2l_word_emit_u8set/8]).
 
 %% Builtin table partition for the word builtins, consulted by xa-builtin-info-b, -fx and -st after their own
 %% entries: `(arity direct-rt-label closure-rt-label)`, or nil for any other name.
@@ -688,12 +688,29 @@ xa_word_rt_kind(Rtn) ->
                             "rt_b_u8_vec_fill",
                             "rt_fbip_u8_vec_fill",
                             "rt_b_secret_slot_aead_seal_into",
-                            "rt_fbip_secret_slot_aead_seal_into"
+                            "rt_fbip_secret_slot_aead_seal_into",
+                            "rt_b_u8_vec_byte_op",
+                            "rt_fbip_u8_vec_byte_op",
+                            "rt_b_u8_vec_lut256",
+                            "rt_fbip_u8_vec_lut256",
+                            "rt_b_u8_vec_swizzle4",
+                            "rt_fbip_u8_vec_swizzle4",
+                            "rt_b_u8_vec_deinterleave",
+                            "rt_fbip_u8_vec_deinterleave",
+                            "rt_b_u8_vec_interleave",
+                            "rt_fbip_u8_vec_interleave",
+                            "rt_b_u8_vec_macc_u8",
+                            "rt_fbip_u8_vec_macc_u8",
+                            "rt_b_u8_vec_resample_v16",
+                            "rt_fbip_u8_vec_resample_v16"
                         )) of
                             true -> "u8-vec";
-                            false -> case al_truthy(xa_word_strbuf_rt_p(Rtn)) of
-                                true -> "strbuf";
-                                false -> nil
+                            false -> case al_truthy(xa_str_in(Rtn, "rt_b_u8_vec_resample_h", "rt_fbip_u8_vec_resample_h")) of
+                                true -> "i32-vec";
+                                false -> case al_truthy(xa_word_strbuf_rt_p(Rtn)) of
+                                    true -> "strbuf";
+                                    false -> nil
+                                end
                             end
                         end
                     end
@@ -723,7 +740,7 @@ xa_word_strbuf_rt_p(Rtn) ->
 %% fresh boxed vector, a string builder, or a u8-vec word/copy/fill update), else nil.
 xa_word_rt_kind_fact(Rtn) ->
     K = xa_word_rt_kind(Rtn),
-    case ((K =:= "vec") orelse (K =:= "strbuf") orelse (K =:= "u8-vec")) of
+    case ((K =:= "vec") orelse (K =:= "strbuf") orelse (K =:= "u8-vec") orelse (K =:= "i32-vec")) of
         true -> ["kind", K];
         false -> nil
     end.
@@ -777,6 +794,13 @@ xa_word_rt_nogc_p(Rtn) ->
                                 "rt_media_hw_probe",
                                 "rt_crc32_ieee_hw",
                                 "rt_adler32_hw",
+                                "rt_r4_byte_op_hw",
+                                "rt_r4_swizzle4_hw",
+                                "rt_r4_deinterleave_hw",
+                                "rt_r4_interleave_hw",
+                                "rt_r4_macc_u8_hw",
+                                "rt_r4_resample_h_hw",
+                                "rt_r4_resample_v16_hw",
                                 "rt_b_crc32_ieee_str",
                                 "rt_b_crc32_ieee_u8_vec",
                                 "rt_b_adler32_update",
@@ -902,7 +926,7 @@ xa_word_rt_arity3_p(Rtn) ->
     ).
 
 %% Runtime labels taking exactly five arguments for the backend ABI descriptors: parameterized BLAKE2b, SecretSlot AEAD,
-%% and u8-vec-copy.
+%% u8-vec-copy, and R4 5-arg hardware leaves.
 xa_word_rt_arity5_p(Rtn) ->
     xa_str_in(
         Rtn,
@@ -912,7 +936,48 @@ xa_word_rt_arity5_p(Rtn) ->
         "rt_b_u8_vec_copy",
         "rt_fbip_u8_vec_copy",
         "rt_b_u8_vec_eq_range",
-        "rt_keccak1x_absorb_avx512"
+        "rt_keccak1x_absorb_avx512",
+        "rt_r4_swizzle4_hw",
+        "rt_r4_macc_u8_hw"
+    ).
+
+%% Runtime labels taking exactly six arguments for the backend ABI descriptors: R4 6-arg builtins and HW leaves.
+xa_word_rt_arity6_p(Rtn) ->
+    xa_str_in(
+        Rtn,
+        "rt_b_u8_vec_lut256",
+        "rt_fbip_u8_vec_lut256",
+        "rt_b_u8_vec_swizzle4",
+        "rt_fbip_u8_vec_swizzle4",
+        "rt_r4_byte_op_hw",
+        "rt_r4_deinterleave_hw",
+        "rt_r4_interleave_hw",
+        "rt_r4_resample_h_hw",
+        "rt_r4_resample_v16_hw"
+    ).
+
+%% Runtime labels taking exactly seven arguments for the backend ABI descriptors: R4 deinterleave/interleave.
+xa_word_rt_arity7_p(Rtn) ->
+    xa_str_in(
+        Rtn,
+        "rt_b_u8_vec_deinterleave",
+        "rt_fbip_u8_vec_deinterleave",
+        "rt_b_u8_vec_interleave",
+        "rt_fbip_u8_vec_interleave"
+    ).
+
+%% Runtime labels taking exactly eight arguments for the backend ABI descriptors: R4 8-arg builtins.
+xa_word_rt_arity8_p(Rtn) ->
+    xa_str_in(
+        Rtn,
+        "rt_b_u8_vec_byte_op",
+        "rt_fbip_u8_vec_byte_op",
+        "rt_b_u8_vec_macc_u8",
+        "rt_fbip_u8_vec_macc_u8",
+        "rt_b_u8_vec_resample_h",
+        "rt_fbip_u8_vec_resample_h",
+        "rt_b_u8_vec_resample_v16",
+        "rt_fbip_u8_vec_resample_v16"
     ).
 
 %% Runtime labels taking exactly four arguments for the backend ABI descriptors: the range hashes, AEAD seal/open, the

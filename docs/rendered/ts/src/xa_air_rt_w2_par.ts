@@ -161,6 +161,7 @@ export function xaAirRtW2pData(): unknown {
         [sym("data"), "rt_d_w2p_nsec_lbl_s", "raw", [65n, 76n, 78n, 79n, 68n, 69n, 45n, 83n]],
         [sym("data"), "rt_d_w2p_env_cookie", "raw", "ALIEN_NODE_COOKIE="],
         [sym("data"), "rt_d_w2p_env_bind", "raw", "ALIEN_NODE_BIND="],
+        [sym("data"), "rt_d_w2p_env_max_workers", "raw", "ALIEN_POOL_MAX_WORKERS="],
         [sym("data"), "rt_d_w2p_thread_status", "raw", "/proc/thread-self/status"],
         [sym("data"), "rt_d_w2p_cpu_online", "raw", "/sys/devices/system/cpu/online"],
         [sym("data"), "rt_d_w2p_proc_task", "raw", "/proc/self/task/"],

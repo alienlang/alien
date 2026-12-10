@@ -1713,11 +1713,71 @@ function xaTypBuiltinVec3Arg(hn, argc, idx) {
     } else {
       return 1n;
     }
+  } else if ((al_equal(argc, 6n) && al_equal(hn, "u8-vec-lut256"))) {
+    if ((al_equal(idx, 0n) || al_equal(idx, 2n) || al_equal(idx, 4n))) {
+      return "u8-vec";
+    } else {
+      return 1n;
+    }
+  } else if ((al_equal(argc, 6n) && al_equal(hn, "u8-vec-swizzle4"))) {
+    if ((al_equal(idx, 0n) || al_equal(idx, 2n))) {
+      return "u8-vec";
+    } else {
+      return 1n;
+    }
+  } else if ((al_equal(argc, 7n) && al_equal(hn, "u8-vec-deinterleave"))) {
+    if ((al_equal(idx, 0n) || al_equal(idx, 3n))) {
+      return "u8-vec";
+    } else {
+      return 1n;
+    }
+  } else if ((al_equal(argc, 7n) && al_equal(hn, "u8-vec-interleave"))) {
+    if ((al_equal(idx, 0n) || al_equal(idx, 2n))) {
+      return "u8-vec";
+    } else {
+      return 1n;
+    }
   } else if ((al_equal(argc, 8n) && al_equal(hn, "u8-vec-blit-2d"))) {
     if ((al_equal(idx, 0n) || al_equal(idx, 3n))) {
       return "u8-vec";
     } else {
       return 1n;
+    }
+  } else if ((al_equal(argc, 8n) && al_equal(hn, "u8-vec-byte-op"))) {
+    if (al_equal(idx, 1n)) {
+      return "u8-vec";
+    } else if ((al_equal(idx, 3n) || al_equal(idx, 5n))) {
+      return 0n;
+    } else {
+      return 1n;
+    }
+  } else if ((al_equal(argc, 8n) && al_equal(hn, "u8-vec-macc-u8"))) {
+    if (al_equal(idx, 1n)) {
+      return 1n;
+    } else if ((al_equal(idx, 6n) || al_equal(idx, 7n))) {
+      return "i64-vec";
+    } else {
+      return "u8-vec";
+    }
+  } else if ((al_equal(argc, 8n) && al_equal(hn, "u8-vec-resample-h"))) {
+    if (al_equal(idx, 0n)) {
+      return "i32-vec";
+    } else if (al_equal(idx, 2n)) {
+      return "u8-vec";
+    } else if ((al_equal(idx, 1n) || al_equal(idx, 3n))) {
+      return 1n;
+    } else {
+      return "i64-vec";
+    }
+  } else if ((al_equal(argc, 8n) && al_equal(hn, "u8-vec-resample-v16"))) {
+    if (al_equal(idx, 0n)) {
+      return "u8-vec";
+    } else if (al_equal(idx, 2n)) {
+      return "i32-vec";
+    } else if ((al_equal(idx, 1n) || al_equal(idx, 3n))) {
+      return 1n;
+    } else {
+      return "i64-vec";
     }
   } else {
     return null;

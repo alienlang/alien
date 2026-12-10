@@ -1629,6 +1629,22 @@ def xa_builtin_info_u8(name):
         return [4, "rt_b_u8_vec_fill", "rt_clo_u8_vec_fill"]
     elif al_equal(name, "u8-vec-eq-range"):
         return [5, "rt_b_u8_vec_eq_range", "rt_clo_u8_vec_eq_range"]
+    elif al_equal(name, "u8-vec-byte-op"):
+        return [8, "rt_b_u8_vec_byte_op", "rt_clo_u8_vec_byte_op"]
+    elif al_equal(name, "u8-vec-lut256"):
+        return [6, "rt_b_u8_vec_lut256", "rt_clo_u8_vec_lut256"]
+    elif al_equal(name, "u8-vec-swizzle4"):
+        return [6, "rt_b_u8_vec_swizzle4", "rt_clo_u8_vec_swizzle4"]
+    elif al_equal(name, "u8-vec-deinterleave"):
+        return [7, "rt_b_u8_vec_deinterleave", "rt_clo_u8_vec_deinterleave"]
+    elif al_equal(name, "u8-vec-interleave"):
+        return [7, "rt_b_u8_vec_interleave", "rt_clo_u8_vec_interleave"]
+    elif al_equal(name, "u8-vec-macc-u8"):
+        return [8, "rt_b_u8_vec_macc_u8", "rt_clo_u8_vec_macc_u8"]
+    elif al_equal(name, "u8-vec-resample-h"):
+        return [8, "rt_b_u8_vec_resample_h", "rt_clo_u8_vec_resample_h"]
+    elif al_equal(name, "u8-vec-resample-v16"):
+        return [8, "rt_b_u8_vec_resample_v16", "rt_clo_u8_vec_resample_v16"]
     elif al_equal(name, "u8-vec-find"):
         return [3, "rt_b_u8_vec_find", "rt_clo_u8_vec_find"]
     elif al_equal(name, "u8-vec-sum"):
@@ -3511,6 +3527,7 @@ def xa_typ_builtin_ret(hname, argc):
                 (al_equal(argc, 5) and
                     al_truthy(xa_str_in(hname, "i32-vec-filter-range", "f64-vec-filter-sel"))) or
                 (al_equal(argc, 7) and al_equal(hname, "i32-vec-pack-cond")) or
+                (al_equal(argc, 8) and al_equal(hname, "u8-vec-resample-h")) or
                 (al_equal(argc, 10) and al_equal(hname, "f32-vec-rng-select"))):
                 return "i32-vec"
             elif ((al_equal(argc, 1) and al_equal(hname, "u8-vec-from-list")) or
@@ -3521,8 +3538,11 @@ def xa_typ_builtin_ret(hname, argc):
                 (al_equal(argc, 4) and al_equal(hname, "u8-vec-fill")) or
                 (al_equal(argc, 5) and
                     al_truthy(xa_str_in(hname, "i32-vec-mask-range", "u8-vec-copy-str-2d", "u8-vec-copy"))) or
-                (al_equal(argc, 8) and al_equal(hname, "u8-vec-blit-2d")) or
-                (al_equal(argc, 6) and al_equal(hname, "f64-vec-mask-filter"))):
+                (al_equal(argc, 6) and
+                    al_truthy(xa_str_in(hname, "f64-vec-mask-filter", "u8-vec-lut256", "u8-vec-swizzle4"))) or
+                (al_equal(argc, 7) and al_truthy(xa_str_in(hname, "u8-vec-deinterleave", "u8-vec-interleave"))) or
+                (al_equal(argc, 8) and
+                    al_truthy(xa_str_in(hname, "u8-vec-blit-2d", "u8-vec-byte-op", "u8-vec-macc-u8", "u8-vec-resample-v16")))):
                 return "u8-vec"
             elif (al_equal(argc, 2) and al_equal(hname, "ffi-read-cstr")):
                 return "opt:str"

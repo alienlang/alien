@@ -2315,6 +2315,22 @@ using XaCompAnaPairList = std::vector<std::pair<A, B>>;
     return al_list(int64_t{4}, "rt_b_u8_vec_fill", "rt_clo_u8_vec_fill");
   } else if (al_equal(name, "u8-vec-eq-range")) {
     return al_list(int64_t{5}, "rt_b_u8_vec_eq_range", "rt_clo_u8_vec_eq_range");
+  } else if (al_equal(name, "u8-vec-byte-op")) {
+    return al_list(int64_t{8}, "rt_b_u8_vec_byte_op", "rt_clo_u8_vec_byte_op");
+  } else if (al_equal(name, "u8-vec-lut256")) {
+    return al_list(int64_t{6}, "rt_b_u8_vec_lut256", "rt_clo_u8_vec_lut256");
+  } else if (al_equal(name, "u8-vec-swizzle4")) {
+    return al_list(int64_t{6}, "rt_b_u8_vec_swizzle4", "rt_clo_u8_vec_swizzle4");
+  } else if (al_equal(name, "u8-vec-deinterleave")) {
+    return al_list(int64_t{7}, "rt_b_u8_vec_deinterleave", "rt_clo_u8_vec_deinterleave");
+  } else if (al_equal(name, "u8-vec-interleave")) {
+    return al_list(int64_t{7}, "rt_b_u8_vec_interleave", "rt_clo_u8_vec_interleave");
+  } else if (al_equal(name, "u8-vec-macc-u8")) {
+    return al_list(int64_t{8}, "rt_b_u8_vec_macc_u8", "rt_clo_u8_vec_macc_u8");
+  } else if (al_equal(name, "u8-vec-resample-h")) {
+    return al_list(int64_t{8}, "rt_b_u8_vec_resample_h", "rt_clo_u8_vec_resample_h");
+  } else if (al_equal(name, "u8-vec-resample-v16")) {
+    return al_list(int64_t{8}, "rt_b_u8_vec_resample_v16", "rt_clo_u8_vec_resample_v16");
   } else if (al_equal(name, "u8-vec-find")) {
     return al_list(int64_t{3}, "rt_b_u8_vec_find", "rt_clo_u8_vec_find");
   } else if (al_equal(name, "u8-vec-sum")) {
@@ -5090,6 +5106,7 @@ using XaCompAnaPairList = std::vector<std::pair<A, B>>;
         (al_equal(argc, int64_t{5}) &&
           al_truthy(xa_str_in(hname, "i32-vec-filter-range", "f64-vec-filter-sel"))) ||
         (al_equal(argc, int64_t{7}) && al_equal(hname, "i32-vec-pack-cond")) ||
+        (al_equal(argc, int64_t{8}) && al_equal(hname, "u8-vec-resample-h")) ||
         (al_equal(argc, int64_t{10}) && al_equal(hname, "f32-vec-rng-select"))) {
         return "i32-vec";
       } else if ((al_equal(argc, int64_t{1}) && al_equal(hname, "u8-vec-from-list")) ||
@@ -5107,8 +5124,18 @@ using XaCompAnaPairList = std::vector<std::pair<A, B>>;
         (al_equal(argc, int64_t{4}) && al_equal(hname, "u8-vec-fill")) ||
         (al_equal(argc, int64_t{5}) &&
           al_truthy(xa_str_in(hname, "i32-vec-mask-range", "u8-vec-copy-str-2d", "u8-vec-copy"))) ||
-        (al_equal(argc, int64_t{8}) && al_equal(hname, "u8-vec-blit-2d")) ||
-        (al_equal(argc, int64_t{6}) && al_equal(hname, "f64-vec-mask-filter"))) {
+        (al_equal(argc, int64_t{6}) &&
+          al_truthy(xa_str_in(hname, "f64-vec-mask-filter", "u8-vec-lut256", "u8-vec-swizzle4"))) ||
+        (al_equal(argc, int64_t{7}) &&
+          al_truthy(xa_str_in(hname, "u8-vec-deinterleave", "u8-vec-interleave"))) ||
+        (al_equal(argc, int64_t{8}) &&
+          al_truthy(xa_str_in(
+            hname,
+            "u8-vec-blit-2d",
+            "u8-vec-byte-op",
+            "u8-vec-macc-u8",
+            "u8-vec-resample-v16"
+          )))) {
         return "u8-vec";
       } else if (al_equal(argc, int64_t{2}) && al_equal(hname, "ffi-read-cstr")) {
         return "opt:str";
