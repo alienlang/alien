@@ -349,34 +349,42 @@ theorem U2_commit_sound (cap_active tgt_dead anc_alive cap_boot live_boot cap_ow
     cap_kind = 1 ∧ aFxAndInt rights 1 = 1 ∧ ((kind = 0 ∧ layer = 1 ∧ holder = 3) ∨ (kind = 1 ∧ layer = 1 ∧ (holder = 3 ∨ holder = 4)) ∨ (kind = 3 ∧ layer = 1 ∧ holder = 2) ∨ (kind = 4 ∧ layer = 3 ∧ holder = 0) ∨ (kind = 5 ∧ (layer = 0 ∨ layer = 2) ∧ holder = 0)) ∧ quarantined = 0 ∧
     frame_seq > last_seq ∧ 1 ≤ frame_bytes ∧ frame_bytes ≤ max_frame_bytes ∧ aFxAndInt cap_sinks 2 = 2 ∧ aFxAndInt dom_sinks_ceil 2 = 2 := by
   unfold os_ui_access_os_ui_commit_allowed_core_typed at hok
-  obtain ⟨c1, hok⟩ := dite_peel hok
-  obtain ⟨c2, hok⟩ := dite_peel hok
-  obtain ⟨c3, hok⟩ := dite_peel hok
-  obtain ⟨c4, hok⟩ := dite_peel hok
-  obtain ⟨c5, hok⟩ := dite_peel hok
-  obtain ⟨c6, hok⟩ := dite_peel hok
-  obtain ⟨c7, hok⟩ := dite_peel hok
-  obtain ⟨c8, hok⟩ := dite_peel hok
-  obtain ⟨c9, hok⟩ := dite_peel hok
-  obtain ⟨c10, hok⟩ := dite_peel hok
-  obtain ⟨c11, hok⟩ := dite_peel hok
-  obtain ⟨c12, hok⟩ := dite_peel hok
-  obtain ⟨c13, hok⟩ := dite_peel hok
-  obtain ⟨c14, hok⟩ := dite_peel hok
-  obtain ⟨c15, hok⟩ := dite_peel hok
-  obtain ⟨c16, hok⟩ := dite_peel hok
-  obtain ⟨c17, hok⟩ := dite_peel hok
-  obtain ⟨c18, hok⟩ := dite_peel hok
-  obtain ⟨c19, hok⟩ := dite_peel hok
-  obtain ⟨c20, hok⟩ := dite_peel hok
-  obtain ⟨c21, hok⟩ := dite_peel hok
-  obtain ⟨c22, hok⟩ := dite_peel hok
-  obtain ⟨c23, hok⟩ := dite_peel hok
-  obtain ⟨c24, hok⟩ := dite_peel hok
-  simp only [os_ui_access_os_ui_flag_p_typed, os_ui_access_os_ui_in_p_typed, os_ui_access_os_ui_valid_id_p_typed, os_ui_access_os_ui_valid_ts_p_typed, os_ui_access_os_ui_lease_ok_typed, os_ui_access_os_ui_lifecycle_ok_typed, os_ui_access_os_ui_layer_table_p_typed, os_ui_access_os_ui_layer_allowed_core_typed, os_ui_access_os_ui_ptr_flags_p_typed,
-    Int.reduceEq, Int.reduceLE, Int.reduceLT, decide_true, decide_false, false_implies, implies_true, true_implies, ne_eq, Bool.false_and, Bool.and_false, Bool.true_and, Bool.and_true, Bool.false_or, Bool.or_false, Bool.true_or, Bool.or_true, Bool.not_not, eq_self_iff_true, dite_eq_ite, ite_bool_eq_true, ite_bool_eq_false, ite_int_eq, Bool.and_eq_true, Bool.or_eq_true, Bool.not_eq_true', Bool.and_eq_false_iff, Bool.or_eq_false_iff, Bool.not_eq_false', decide_eq_true_eq, decide_eq_false_iff_not, Bool.false_eq_true, Bool.true_eq_false, and_false, false_and, or_false, false_or, and_true, true_and, not_false_eq_true, not_true_eq_false, aFxAddInt, aFxSubInt, aFxWrap_aFxAndInt, w0, w1, w2, w3, w4, w5, w6, w7, w8, w14, w15, w16, w31, w32, w60, w63, w100, w128, w1000, w3000, w5000, w30000, w60000, w100000, w400000, w2000000, w33177600, wmax, wmax4, wmax30,
-    aFxWrap_of_inFix61 h_cap_active, aFxWrap_of_inFix61 h_tgt_dead, aFxWrap_of_inFix61 h_anc_alive, aFxWrap_of_inFix61 h_cap_boot, aFxWrap_of_inFix61 h_live_boot, aFxWrap_of_inFix61 h_cap_owner, aFxWrap_of_inFix61 h_caller_dom, aFxWrap_of_inFix61 h_cap_gen, aFxWrap_of_inFix61 h_caller_gen, aFxWrap_of_inFix61 h_cap_tgt_ep, aFxWrap_of_inFix61 h_live_tgt_ep, aFxWrap_of_inFix61 h_cap_slot_ep, aFxWrap_of_inFix61 h_live_slot_ep, aFxWrap_of_inFix61 h_cap_kind, aFxWrap_of_inFix61 h_rights, aFxWrap_of_inFix61 h_kind, aFxWrap_of_inFix61 h_layer, aFxWrap_of_inFix61 h_holder, aFxWrap_of_inFix61 h_frame_seq, aFxWrap_of_inFix61 h_last_seq, aFxWrap_of_inFix61 h_frame_bytes, aFxWrap_of_inFix61 h_max_frame_bytes, aFxWrap_of_inFix61 h_cap_sinks, aFxWrap_of_inFix61 h_dom_hwm, aFxWrap_of_inFix61 h_dom_fhwm, aFxWrap_of_inFix61 h_dom_sinks_ceil, aFxWrap_of_inFix61 h_quarantined, aFxWrap_of_inFix61 h_now_ms, aFxWrap_of_inFix61 h_lease_exp] at c1 c2 c3 c4 c5 c6 c7 c8 c9 c10 c11 c12 c13 c14 c15 c16 c17 c18 c19 c20 c21 c22 c23 c24 hok
-  omega
+  rw [Bool.and_eq_true] at hok
+  obtain ⟨hok, hlayer⟩ := hok
+  rw [Bool.and_eq_true] at hok
+  obtain ⟨hok, hlease⟩ := hok
+  simp only [Bool.and_eq_true, decide_eq_true_eq, aFxWrap_aFxAndInt,
+    w0, w1, w2, w3, w4, w5, w15, w63, w33177600, wmax,
+    aFxWrap_of_inFix61 h_cap_active, aFxWrap_of_inFix61 h_tgt_dead, aFxWrap_of_inFix61 h_anc_alive, aFxWrap_of_inFix61 h_cap_boot, aFxWrap_of_inFix61 h_live_boot, aFxWrap_of_inFix61 h_cap_owner, aFxWrap_of_inFix61 h_caller_dom, aFxWrap_of_inFix61 h_cap_gen, aFxWrap_of_inFix61 h_caller_gen, aFxWrap_of_inFix61 h_cap_tgt_ep, aFxWrap_of_inFix61 h_live_tgt_ep, aFxWrap_of_inFix61 h_cap_slot_ep, aFxWrap_of_inFix61 h_live_slot_ep, aFxWrap_of_inFix61 h_cap_kind, aFxWrap_of_inFix61 h_rights, aFxWrap_of_inFix61 h_frame_seq, aFxWrap_of_inFix61 h_last_seq, aFxWrap_of_inFix61 h_frame_bytes, aFxWrap_of_inFix61 h_max_frame_bytes, aFxWrap_of_inFix61 h_cap_sinks, aFxWrap_of_inFix61 h_dom_hwm, aFxWrap_of_inFix61 h_dom_fhwm, aFxWrap_of_inFix61 h_dom_sinks_ceil, aFxWrap_of_inFix61 h_quarantined] at hok
+  simp only [dite_eq_ite, ite_bool_eq_true, Bool.and_eq_true, decide_eq_true_eq, w0, w1, wmax,
+    aFxWrap_of_inFix61 h_now_ms, aFxWrap_of_inFix61 h_lease_exp] at hlease
+  have hlease' : 0 ≤ now_ms ∧ now_ms ≤ 4503599627370495 ∧ 0 ≤ lease_exp ∧ lease_exp ≤ 4503599627370495 ∧
+      (lease_exp = 0 ∨ (1 ≤ now_ms ∧ now_ms ≤ lease_exp)) := by
+    clear hok hlayer
+    rcases hlease with ⟨h1, h2, h3⟩ | ⟨h1, ⟨h2, h3⟩, h4⟩ <;> omega
+  simp only [dite_eq_ite, ite_bool_eq_true, Bool.and_eq_true, Bool.or_eq_true, decide_eq_true_eq,
+    w0, w1, w2, w3, w4, w5,
+    aFxWrap_of_inFix61 h_kind, aFxWrap_of_inFix61 h_layer, aFxWrap_of_inFix61 h_holder] at hlayer
+  have hlayer' : 0 ≤ kind ∧ kind ≤ 5 ∧ 0 ≤ layer ∧ layer ≤ 4 ∧ 0 ≤ holder ∧ holder ≤ 4 ∧
+      ((kind = 0 ∧ layer = 1 ∧ holder = 3) ∨ (kind = 1 ∧ layer = 1 ∧ (holder = 3 ∨ holder = 4)) ∨
+       (kind = 3 ∧ layer = 1 ∧ holder = 2) ∨ (kind = 4 ∧ layer = 3 ∧ holder = 0) ∨
+       (kind = 5 ∧ (layer = 0 ∨ layer = 2) ∧ holder = 0)) := by
+    clear hok hlease hlease'
+    rcases hlayer with ⟨hl1, (⟨hh3, hk0 | hk1⟩ | ⟨hk1, hh4⟩) | ⟨hk3, hh2⟩⟩ | ⟨hl1, hh0, ⟨hk4, hl3⟩ | ⟨hk5, hl0 | hl2⟩⟩ <;> omega
+  clear hlease hlayer
+  obtain ⟨hl1, hl2, hl3, hl4, hl5⟩ := hlease'
+  obtain ⟨hy1, hy2, hy3, hy4, hy5, hy6, hy7⟩ := hlayer'
+  obtain ⟨⟨⟨⟨⟨⟨⟨⟨⟨⟨⟨⟨⟨⟨⟨⟨⟨⟨⟨⟨⟨⟨⟨⟨⟨⟨⟨⟨⟨⟨⟨⟨⟨⟨⟨⟨⟨⟨hq0, hca⟩, htd⟩, haa⟩, hck⟩, hcs2⟩, hcs0⟩, hcs63⟩,
+    hdsc2⟩, hdsc0⟩, hdsc63⟩, hr1⟩, hr0⟩, hr15⟩, hdh0⟩, hdh4⟩, hdf0⟩, hdf4⟩,
+    hcb⟩, hcb1⟩, hcbm⟩, hco⟩, hco1⟩, hcom⟩, hcg⟩, hcg1⟩, hcgm⟩, hct⟩, hct1⟩, hctm⟩,
+    hcs⟩, hcs1⟩, hcsm⟩, hls0⟩, hfsgt⟩, hfsm⟩, hfb1⟩, hfbl⟩, hmfb⟩ := hok
+  exact ⟨hca, htd, haa, hcb1, hcbm, hcb, hco1, hcom, hco, hcg1, hcgm, hcg, hct1, hctm, hct, hcs1, hcsm, hcs,
+    hl1, hl2, hl3, hl4, hl5,
+    by omega, by omega, hr0, hr15, hy1, hy2, hy3, hy4, hy5, hy6, Or.inl hq0,
+    by omega, hfsm, hls0, by omega, by omega, hmfb, by omega, by omega,
+    hcs0, hcs63, hdsc0, hdsc63, hdh0, hdh4, hdf0, hdf4,
+    hck, hr1, hy7, hq0,
+    hfsgt, hfb1, hfbl, hcs2, hdsc2⟩
 
 set_option maxHeartbeats 4000000 in
 theorem U5_no_focus_steal (origin secure_mode tgt_live tgt_visible tgt_owner requester req_has_focus gesture_ok gesture_latest grant_ok : Int)
@@ -768,6 +776,11 @@ theorem U2b_commit_implies_alienfs_egress (cap_active tgt_dead anc_alive cap_boo
     (hok : os_ui_access_os_ui_commit_allowed_core_typed cap_active tgt_dead anc_alive cap_boot live_boot cap_owner caller_dom cap_gen caller_gen cap_tgt_ep live_tgt_ep cap_slot_ep live_slot_ep cap_kind rights kind layer holder frame_seq last_seq frame_bytes max_frame_bytes cap_sinks dom_hwm dom_fhwm dom_sinks_ceil quarantined now_ms lease_exp = true) :
     os_acc_egress_allowed_core_typed cap_active anc_alive cap_boot live_boot cap_owner caller_dom cap_gen caller_gen cap_tgt_ep live_tgt_ep cap_slot_ep live_slot_ep cap_sinks dom_hwm dom_fhwm dom_sinks_ceil 2 now_ms lease_exp = true := by
   have u := U2_commit_sound cap_active tgt_dead anc_alive cap_boot live_boot cap_owner caller_dom cap_gen caller_gen cap_tgt_ep live_tgt_ep cap_slot_ep live_slot_ep cap_kind rights kind layer holder frame_seq last_seq frame_bytes max_frame_bytes cap_sinks dom_hwm dom_fhwm dom_sinks_ceil quarantined now_ms lease_exp h_cap_active h_tgt_dead h_anc_alive h_cap_boot h_live_boot h_cap_owner h_caller_dom h_cap_gen h_caller_gen h_cap_tgt_ep h_live_tgt_ep h_cap_slot_ep h_live_slot_ep h_cap_kind h_rights h_kind h_layer h_holder h_frame_seq h_last_seq h_frame_bytes h_max_frame_bytes h_cap_sinks h_dom_hwm h_dom_fhwm h_dom_sinks_ceil h_quarantined h_now_ms h_lease_exp hok
+  obtain ⟨hca, _, haa, hcb1, hcbm, hcb, hco1, hcom, hco, hcg1, hcgm, hcg, hct1, hctm, hct, hcs1, hcsm, hcs,
+    hnm0, hnmm, hle0, hlem, hlease, _, _, _, _, _, _, _, _, _, _, _,
+    _, _, _, _, _, _, _, _, hcs0, hcs63, hdsc0, hdsc63, hdh0, hdh4, hdf0, hdf4,
+    _, _, _, _, _, _, _, hcs2, hdsc2⟩ := u
+  clear hok
   simp only [os_acc_egress_allowed_core_typed, os_acc_lifecycle_ok_typed, os_acc_lease_ok_typed, os_acc_sink_gate_ok_typed,
     dite_eq_ite]
   simp only [os_ui_access_os_ui_flag_p_typed, os_ui_access_os_ui_in_p_typed, os_ui_access_os_ui_valid_id_p_typed, os_ui_access_os_ui_valid_ts_p_typed, os_ui_access_os_ui_lease_ok_typed, os_ui_access_os_ui_lifecycle_ok_typed, os_ui_access_os_ui_layer_table_p_typed, os_ui_access_os_ui_layer_allowed_core_typed, os_ui_access_os_ui_ptr_flags_p_typed,
@@ -784,35 +797,14 @@ theorem r6_dom (cap_active tgt_dead anc_alive cap_boot live_boot cap_owner calle
     1 ≤ frame_seq ∧ frame_seq ≤ 4503599627370495 ∧ 0 ≤ last_seq ∧ last_seq ≤ 4503599627370495 ∧ 0 ≤ frame_bytes ∧ frame_bytes ≤ 4503599627370495 ∧ 1 ≤ max_frame_bytes ∧ max_frame_bytes ≤ 33177600 ∧
     0 ≤ cap_sinks ∧ cap_sinks ≤ 63 ∧ 0 ≤ dom_hwm ∧ dom_hwm ≤ 4 ∧ 0 ≤ dom_fhwm ∧ dom_fhwm ≤ 4 ∧ 0 ≤ dom_sinks_ceil ∧ dom_sinks_ceil ≤ 63 ∧
     (quarantined = 0 ∨ quarantined = 1) ∧ 0 ≤ now_ms ∧ now_ms ≤ 4503599627370495 ∧ 0 ≤ lease_exp ∧ lease_exp ≤ 4503599627370495 := by
-  unfold os_ui_access_os_ui_commit_allowed_core_typed at hok
-  obtain ⟨c1, hok⟩ := dite_peel hok
-  obtain ⟨c2, hok⟩ := dite_peel hok
-  obtain ⟨c3, hok⟩ := dite_peel hok
-  obtain ⟨c4, hok⟩ := dite_peel hok
-  obtain ⟨c5, hok⟩ := dite_peel hok
-  obtain ⟨c6, hok⟩ := dite_peel hok
-  obtain ⟨c7, hok⟩ := dite_peel hok
-  obtain ⟨c8, hok⟩ := dite_peel hok
-  obtain ⟨c9, hok⟩ := dite_peel hok
-  obtain ⟨c10, hok⟩ := dite_peel hok
-  obtain ⟨c11, hok⟩ := dite_peel hok
-  obtain ⟨c12, hok⟩ := dite_peel hok
-  obtain ⟨c13, hok⟩ := dite_peel hok
-  obtain ⟨c14, hok⟩ := dite_peel hok
-  obtain ⟨c15, hok⟩ := dite_peel hok
-  obtain ⟨c16, hok⟩ := dite_peel hok
-  obtain ⟨c17, hok⟩ := dite_peel hok
-  obtain ⟨c18, hok⟩ := dite_peel hok
-  obtain ⟨c19, hok⟩ := dite_peel hok
-  obtain ⟨c20, hok⟩ := dite_peel hok
-  obtain ⟨c21, hok⟩ := dite_peel hok
-  obtain ⟨c22, hok⟩ := dite_peel hok
-  obtain ⟨c23, hok⟩ := dite_peel hok
-  obtain ⟨c24, hok⟩ := dite_peel hok
-  simp only [os_ui_access_os_ui_flag_p_typed, os_ui_access_os_ui_in_p_typed, os_ui_access_os_ui_valid_id_p_typed, os_ui_access_os_ui_valid_ts_p_typed, os_ui_access_os_ui_lease_ok_typed, os_ui_access_os_ui_lifecycle_ok_typed, os_ui_access_os_ui_layer_table_p_typed, os_ui_access_os_ui_layer_allowed_core_typed, os_ui_access_os_ui_ptr_flags_p_typed,
-    Int.reduceEq, Int.reduceLE, Int.reduceLT, decide_true, decide_false, false_implies, implies_true, true_implies, ne_eq, Bool.false_and, Bool.and_false, Bool.true_and, Bool.and_true, Bool.false_or, Bool.or_false, Bool.true_or, Bool.or_true, Bool.not_not, eq_self_iff_true, dite_eq_ite, ite_bool_eq_true, ite_bool_eq_false, ite_int_eq, Bool.and_eq_true, Bool.or_eq_true, Bool.not_eq_true', Bool.and_eq_false_iff, Bool.or_eq_false_iff, Bool.not_eq_false', decide_eq_true_eq, decide_eq_false_iff_not, Bool.false_eq_true, Bool.true_eq_false, and_false, false_and, or_false, false_or, and_true, true_and, not_false_eq_true, not_true_eq_false, aFxAddInt, aFxSubInt, aFxWrap_aFxAndInt, w0, w1, w2, w3, w4, w5, w6, w7, w8, w14, w15, w16, w31, w32, w60, w63, w100, w128, w1000, w3000, w5000, w30000, w60000, w100000, w400000, w2000000, w33177600, wmax, wmax4, wmax30,
-    aFxWrap_of_inFix61 h_cap_active, aFxWrap_of_inFix61 h_tgt_dead, aFxWrap_of_inFix61 h_anc_alive, aFxWrap_of_inFix61 h_cap_boot, aFxWrap_of_inFix61 h_live_boot, aFxWrap_of_inFix61 h_cap_owner, aFxWrap_of_inFix61 h_caller_dom, aFxWrap_of_inFix61 h_cap_gen, aFxWrap_of_inFix61 h_caller_gen, aFxWrap_of_inFix61 h_cap_tgt_ep, aFxWrap_of_inFix61 h_live_tgt_ep, aFxWrap_of_inFix61 h_cap_slot_ep, aFxWrap_of_inFix61 h_live_slot_ep, aFxWrap_of_inFix61 h_cap_kind, aFxWrap_of_inFix61 h_rights, aFxWrap_of_inFix61 h_kind, aFxWrap_of_inFix61 h_layer, aFxWrap_of_inFix61 h_holder, aFxWrap_of_inFix61 h_frame_seq, aFxWrap_of_inFix61 h_last_seq, aFxWrap_of_inFix61 h_frame_bytes, aFxWrap_of_inFix61 h_max_frame_bytes, aFxWrap_of_inFix61 h_cap_sinks, aFxWrap_of_inFix61 h_dom_hwm, aFxWrap_of_inFix61 h_dom_fhwm, aFxWrap_of_inFix61 h_dom_sinks_ceil, aFxWrap_of_inFix61 h_quarantined, aFxWrap_of_inFix61 h_now_ms, aFxWrap_of_inFix61 h_lease_exp] at c1 c2 c3 c4 c5 c6 c7 c8 c9 c10 c11 c12 c13 c14 c15 c16 c17 c18 c19 c20 c21 c22 c23 c24 hok
-  omega
+  have u := U2_commit_sound cap_active tgt_dead anc_alive cap_boot live_boot cap_owner caller_dom cap_gen caller_gen cap_tgt_ep live_tgt_ep cap_slot_ep live_slot_ep cap_kind rights kind layer holder frame_seq last_seq frame_bytes max_frame_bytes cap_sinks dom_hwm dom_fhwm dom_sinks_ceil quarantined now_ms lease_exp h_cap_active h_tgt_dead h_anc_alive h_cap_boot h_live_boot h_cap_owner h_caller_dom h_cap_gen h_caller_gen h_cap_tgt_ep h_live_tgt_ep h_cap_slot_ep h_live_slot_ep h_cap_kind h_rights h_kind h_layer h_holder h_frame_seq h_last_seq h_frame_bytes h_max_frame_bytes h_cap_sinks h_dom_hwm h_dom_fhwm h_dom_sinks_ceil h_quarantined h_now_ms h_lease_exp hok
+  obtain ⟨hca, htd, haa, hcb1, hcbm, hcb, hco1, hcom, hco, hcg1, hcgm, hcg, hct1, hctm, hct, hcs1, hcsm, hcs,
+    hnm0, hnmm, hle0, hlem, _, hck0, hck5, hr0, hr15, hk0, hk5, hl0, hl4, hh0, hh4, hq01,
+    hfs1, hfsm, hls0, hlsm, hmfb1, hmfbm, hfb0, hfbm, hcs0, hcs63, hdsc0, hdsc63, hdh0, hdh4, hdf0, hdf4, _⟩ := u
+  exact ⟨Or.inr hca, Or.inl htd, Or.inr haa, hcb1, hcbm, by omega, by omega, hco1, hcom, by omega, by omega,
+    hcg1, hcgm, by omega, by omega, hct1, hctm, by omega, by omega, hcs1, hcsm, by omega, by omega,
+    hck0, hck5, hr0, hr15, hk0, hk5, hl0, hl4, hh0, hh4, hfs1, hfsm, hls0, hlsm, hfb0, hfbm, hmfb1, hmfbm,
+    hcs0, hcs63, hdh0, hdh4, hdf0, hdf4, hdsc0, hdsc63, hq01, hnm0, hnmm, hle0, hlem⟩
 
 set_option maxHeartbeats 4000000 in
 theorem r9_dom (origin secure_mode tgt_live tgt_visible tgt_owner requester req_has_focus gesture_ok gesture_latest grant_ok : Int)
@@ -1199,7 +1191,8 @@ theorem U14_quarantine_dominance :
     cases h : os_ui_access_os_ui_commit_allowed_core_typed cap_active tgt_dead anc_alive cap_boot live_boot cap_owner caller_dom cap_gen caller_gen cap_tgt_ep live_tgt_ep cap_slot_ep live_slot_ep cap_kind rights kind layer holder frame_seq last_seq frame_bytes max_frame_bytes cap_sinks dom_hwm dom_fhwm dom_sinks_ceil quarantined now_ms lease_exp
     · rfl
     · have u := U2_commit_sound cap_active tgt_dead anc_alive cap_boot live_boot cap_owner caller_dom cap_gen caller_gen cap_tgt_ep live_tgt_ep cap_slot_ep live_slot_ep cap_kind rights kind layer holder frame_seq last_seq frame_bytes max_frame_bytes cap_sinks dom_hwm dom_fhwm dom_sinks_ceil quarantined now_ms lease_exp h_cap_active h_tgt_dead h_anc_alive h_cap_boot h_live_boot h_cap_owner h_caller_dom h_cap_gen h_caller_gen h_cap_tgt_ep h_live_tgt_ep h_cap_slot_ep h_live_slot_ep h_cap_kind h_rights h_kind h_layer h_holder h_frame_seq h_last_seq h_frame_bytes h_max_frame_bytes h_cap_sinks h_dom_hwm h_dom_fhwm h_dom_sinks_ceil h_quarantined h_now_ms h_lease_exp h
-      omega
+      have hq0 : quarantined = 0 := u.2.2.2.2.2.2.2.2.2.2.2.2.2.2.2.2.2.2.2.2.2.2.2.2.2.2.2.2.2.2.2.2.2.2.2.2.2.2.2.2.2.2.2.2.2.2.2.2.2.2.2.2.2.1
+      exact absurd (hq0.symm.trans hq) (by decide)
   · intro req_class req_live req_holder req_untrusted req_focused gesture_ok kind consent_mask owner_role_ok pending global_recent global_max cooldown_until now_ms framed_ro page_visible quarantined h_req_class h_req_live h_req_holder h_req_untrusted h_req_focused h_gesture_ok h_kind h_consent_mask h_owner_role_ok h_pending h_global_recent h_global_max h_cooldown_until h_now_ms h_framed_ro h_page_visible h_quarantined hq
     cases h : os_ui_access_os_ui_consent_admit_core_typed req_class req_live req_holder req_untrusted req_focused gesture_ok kind consent_mask owner_role_ok pending global_recent global_max cooldown_until now_ms framed_ro page_visible quarantined
     · rfl
