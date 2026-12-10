@@ -369,7 +369,7 @@
              (stub-path (cat d "/desktop_hw_vmm"))
              (stub-sh (cat "#!/bin/sh\n"
                            "printf 'DESKTOP_HW_BOOT mode=1280x800 scenario=1\\n'\n"
-                           "printf 'DESKTOP_HW_SCEN_A ok=1 w=1280 h=800 strip_fnv=1170699308421657 app_nonblack=972800 flushes=1\\n'\n"
+                           "printf 'DESKTOP_HW_SCEN_A ok=1 w=1280 h=800 strip_fnv=781948942980185 app_nonblack=972800 flushes=1\\n'\n"
                            "printf 'DESKTOP_HW_OK\\n'\n"
                            "exit 0\n"))
              (_ws (write-file stub-path stub-sh))
@@ -559,7 +559,7 @@
                     (has-sub (at re 1) "[PASS] Scenario E [KVM-GUEST: bare_metal_t3_hw_1280x800]")
                     (has-sub (at re 1) "cr2=0x01000000,0xFED40000")
                     (has-sub (at re 1) "ss=12 df=0 dom_iso=1 clip_rej=3/3 preempt=vec32(")
-                    (has-sub (at re 1) "strip_fnv=1170699308421657")
+                    (has-sub (at re 1) "strip_fnv=781948942980185")
                     (has-sub (at re 1) "(0 B altered)")
                     (has-sub (at re 1) "TPM2-NV wctr=1->2 cold-restart TPM_NV_ROLLBACK=OK")
                     (has-sub (at re 1) "missing_nv=TPM_NV_MISSING replay_nv=TPM_NV_REPLAY corrupt_nv_reject=OK")
@@ -579,10 +579,10 @@
                     (has-sub (at rf 1) "[PASS] Scenario F [KVM-GUEST: bare_metal_t3_hw_1280x800]")
                     (has-sub (at rf 1) "clicks=8/8 (display=3 owner=1 drop=4)")
                     (has-sub (at rf 1) "[BRIDGE-DIFF: os_ui_access Root 7] 100% parity")
-                    (has-sub (at rf 1) "strip_fnv=375728849693417")
+                    (has-sub (at rf 1) "strip_fnv=640742966430645")
                     (fx= (len ppm-f) 3072016)))
          (st-f (report ok-f "Group 8 (KVM Scenario F): live VirtIO-Input pointer + click hit-test confinement & Root 7 parity"
-                       (if ok-f "clicks=8/8 display=3 owner=1 drop=4 root7_parity=100% strip_fnv=375728849693417"
+                       (if ok-f "clicks=8/8 display=3 owner=1 drop=4 root7_parity=100% strip_fnv=640742966430645"
                          (cat "rc=" (str (at rf 0)) " " (s/trim (cat (at rf 1) (at rf 2)))))))
          (rnm (sh/exec-timeout 15 nil (list "nm" "--" (cat work "/desktop_hw_guest.elf")) ""))
          (nm-out (at rnm 1))
@@ -603,7 +603,7 @@
          (ok-g (and syms-ok (fx= (at rg 0) 0)
                     (has-sub (at rg 1) "[PASS] Scenario G [KVM-GUEST: bare_metal_t3_hw_1280x800]")
                     (has-sub (at rg 1) "(ptr/layer/burn/dag/commit=5/5, 20/20 Lean parity)")
-                    (has-sub (at rg 1) "strip_fnv=1170699308421657")
+                    (has-sub (at rg 1) "strip_fnv=781948942980185")
                     (fx= (len ppm-g) 3072016) (equal ppm-g ppm-a)))
          (st-g (report ok-g "Group 9 (KVM Scenario G): freestanding Alien Ring-0 decision kernels linked & verified"
                        (if ok-g "symbols=5/5 (dhw_aln_*) lean_parity=20/20 golden_fb=100%"
@@ -620,7 +620,7 @@
          (ok-h (and (fx= (at rh 0) 0)
                     (has-sub (at rh 1) "[PASS] Scenario H [KVM-GUEST: bare_metal_t3_hw_1280x800]")
                     (has-sub (at rh 1) "write(epoch=2,1024B,fsync)->reboot-verify=OK crash_recover=OK tamper=BLK_TAMPER relabel=BLK_DIGEST_MISMATCH rollback(2<3)=BLK_ROLLBACK")
-                    (has-sub (at rh 1) "strip_fnv=1170699308421657")
+                    (has-sub (at rh 1) "strip_fnv=781948942980185")
                     (fx= (len ppm-h) 3072016) (equal ppm-h ppm-a)
                     blk-sym-ok))
          (st-h (report ok-h "Group 10 (KVM Scenario H): VirtIO-Blk A/B persistence, TPM NV digest+epoch, crash recovery, relabel & dirfd guards"
@@ -669,7 +669,7 @@
                       (read-file (cat ppm-dir "/scenario_a_1280x800.ppm")) ""))
              (a-live-ok (and (fx= (at ra 0) 0)
                              (has-sub (at ra 1) "[PASS] Scenario A [KVM-GUEST: bare_metal_t3_hw_1280x800]")
-                             (has-sub (at ra 1) "strip_fnv=1170699308421657")
+                             (has-sub (at ra 1) "strip_fnv=781948942980185")
                              (fx= (len ppm-a) 3072016)
                              (equal (sub ppm-a 0 16) "P6\n1280 800\n255\n")))
              (tamper-a-ok (if a-live-ok (test-1280x800-unlocked-tamper work ppm-a) nil))
@@ -678,7 +678,7 @@
              (stale-ok (if a-live-ok (test-stale-ppm-rejected ppm-a) nil))
              (ok-a (and no-sse-ok a-live-ok tamper-a-ok auth-ok stale-ok))
              (st-a (report ok-a "Group 3 (KVM Scenario A + Regressions): 0-SSE ELF, live 1280x800 strip, tamper, binary+pin auth & stale-PPM"
-                           (if ok-a "sse=0 ppm=3072016 B strip_fnv=1170699308421657 tamper=OK auth+pin=OK stale=OK"
+                           (if ok-a "sse=0 ppm=3072016 B strip_fnv=781948942980185 tamper=OK auth+pin=OK stale=OK"
                              (cat "sse=" (str no-sse-ok) " live=" (str a-live-ok) " tamper=" (str tamper-a-ok)
                                   " auth=" (str auth-ok) " stale=" (str stale-ok)
                                   " rc=" (str (at ra 0)) " " (s/trim (cat (at ra 1) (at ra 2)))))))
@@ -692,10 +692,10 @@
                         (has-sub (at rb2 1) "[PASS] Scenario B [KVM-GUEST: bare_metal_t3_hw_1280x800]")
                         (has-sub (at rb2 1) "premature-enter(140ms) rejected")
                         (has-sub (at rb2 1) "post-400ms(440ms) ALLOW committed")
-                        (has-sub (at rb2 1) "strip_fnv=2374355733402381")
+                        (has-sub (at rb2 1) "strip_fnv=2501425970828669")
                         (has-sub (at rb2 1) "[BRIDGE-DIFF: os_ui_hw P7 (exact event-list parity + tab-50ms + lone-enter)] OK")))
              (st-b (report ok-b "Group 4 (KVM Scenario B): live VirtIO-Input 400ms quiet-window + exact event-list & negative P7 parity"
-                           (if ok-b "reject=140ms allow=440ms tab-50ms=REJ lone-enter=REJ strip_fnv=2374355733402381"
+                           (if ok-b "reject=140ms allow=440ms tab-50ms=REJ lone-enter=REJ strip_fnv=2501425970828669"
                              (cat "rc=" (str (at rb2 0)) " " (s/trim (cat (at rb2 1) (at rb2 2)))))))
              (rc2 (sh/exec-timeout 60 nil
                     (append (list "build/alien-run" "--lib-dir" "lib"
@@ -710,7 +710,7 @@
                              (has-sub (at rc2 1) "wctr=1->2")
                              (has-sub (at rc2 1) "rollback_rejects=2")
                              (has-sub (at rc2 1) "blanked=972800/972800 px")
-                             (has-sub (at rc2 1) "strip_fnv=375728849693417")
+                             (has-sub (at rc2 1) "strip_fnv=640742966430645")
                              (fx= (len ppm-c) 3072016)))
              (tamper-c-ok (if c-live-ok (test-1280x800-locked-tamper work ppm-c) nil))
              (ok-c (and c-live-ok tamper-c-ok))
@@ -732,13 +732,13 @@
              (ok-d (and (fx= (at rd2 0) 0)
                         (has-sub (at rd2 1) "[PASS] Scenario D [KVM-GUEST: bare_metal_t3_hw_1280x800]")
                         (has-sub (at rd2 1) "wrong passphrase rejected")
-                        (has-sub (at rd2 1) "strip_fnv=3644438029601")
+                        (has-sub (at rd2 1) "strip_fnv=1607317886852145")
                         ovf-d-ok
                         (fx= (at roff 0) 0)
                         (has-sub (at roff 1) "[PASS] Offline C")
                         (has-sub (at roff 1) "[PASS] Offline D")))
              (st-d (report ok-d "Group 6 (KVM Scenario D + Overflow + Offline): passphrase unlock, 65B overflow reject, P3 custody & P6 LED"
-                           (if ok-d "wrong_reject=1 overflow_65B=REJ unlocked=1 strip_fnv=3644438029601 offline=OK"
+                           (if ok-d "wrong_reject=1 overflow_65B=REJ unlocked=1 strip_fnv=1607317886852145 offline=OK"
                              (cat "rc=" (str (at rd2 0)) " ovf=" (str ovf-d-ok) " off_rc=" (str (at roff 0)) " "
                                   (s/trim (cat (at rd2 1) (at rd2 2)))))))
              (st78 (test-groups78-live-kvm work ppm-dir pin-args ppm-a)))
