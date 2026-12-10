@@ -32,7 +32,7 @@
     AggResult make-aggresult aggresult-values aggresult-work-charged aggresult-heap-charged
     GroupRow make-grouprow grouprow-key grouprow-values
     GroupResult make-groupresult groupresult-groups groupresult-work-charged groupresult-heap-charged
-    qry-exec qry-exec-agg qry-exec-group)
+    qry-exec qry-exec-agg qry-exec-group narrow-span-or-neg)
 
   (import result :as res)
   (import db.types :as dbt)
@@ -512,7 +512,7 @@
     (if (fx<= n 1) acc (ceil-log2 (fx/ (fx+ n 1) 2) (fx+ acc 1))))
 
   ;; Safe check: if lo <= hi and (hi - lo + 1) <= max-span without 61-bit overflow, return exact span >= 1, else -1.
-  (def- narrow-span-or-neg ((lo i64) (hi i64) (max-span i64)) -> i64
+  (def narrow-span-or-neg ((lo i64) (hi i64) (max-span i64)) -> i64
     (cond
       ((or (fx> lo hi) (fx< max-span 1)) -1)
       ;; Avoid signed i61 overflow on (hi - lo) by checking lo >= hi - (max-span - 1) safely:

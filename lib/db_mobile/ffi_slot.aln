@@ -6,6 +6,8 @@
   (export
     ADM-ABI-ERR-BAD-HANDLE ADM-ABI-ERR-SPAN ADM-ABI-ERR-RANGE ADM-ABI-ERR-NO-RESP
     ADM-ABI-ERR-RESP-PENDING ADM-ABI-ERR-POISONED ADM-ABI-ERR-BUSY ADM-ABI-ERR-FULL
+    ADM-ABI-ERR-NOT-FOUND ADM-ABI-ERR-NOT-OPEN ADM-ABI-ERR-WORK-LIMIT ADM-ABI-ERR-TOO-LARGE
+    ADM-ABI-SHORT-BUF-BIAS
     ADM-SLOT-FREE ADM-SLOT-IDLE ADM-SLOT-PENDING ADM-SLOT-POISONED
     ADM-CMD-SHUTDOWN ADM-CMD-OPEN ADM-CMD-EXEC ADM-CMD-READ ADM-CMD-CLOSE
     FfiSlotTable ffislottable-next-gen
@@ -32,6 +34,16 @@
   (def ADM-ABI-ERR-BUSY () -> i64 -8)
   ;; Handle table reached its capacity cap.
   (def ADM-ABI-ERR-FULL () -> i64 -9)
+  ;; Requested table or target was not found on a direct read.
+  (def ADM-ABI-ERR-NOT-FOUND () -> i64 -10)
+  ;; Database handle is not open/ready for direct reads.
+  (def ADM-ABI-ERR-NOT-OPEN () -> i64 -11)
+  ;; Direct query exceeded its row/work budget.
+  (def ADM-ABI-ERR-WORK-LIMIT () -> i64 -12)
+  ;; Direct response exceeds ADM-ADMR-MAX-BYTES and cannot be delivered even if the caller grows its buffer.
+  (def ADM-ABI-ERR-TOO-LARGE () -> i64 -13)
+  ;; Disjoint bias added to short-buffer lengths: -(len + 64) <= -65, never colliding with -1..-15 ABI errors.
+  (def ADM-ABI-SHORT-BUF-BIAS () -> i64 64)
 
   ;; Maximum simultaneous handles held inside one FfiSlotTable (4 on Web per storage design section 8; 64 native).
   (def- ADM-MAX-HANDLES () -> i64 64)

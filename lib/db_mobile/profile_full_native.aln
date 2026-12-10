@@ -1,5 +1,6 @@
 ;;; AlienDB Mobile `full` profile entry module for native iOS/Android/Linux (--lib) via serve-loop contingency.
 ;;; Links core + instant search + local vector sidecar and exports adm_serve_loop + adm_profile_level.
+(import result :as res)
 (import db_mobile.proto :as pr)
 (import db_mobile.step_codec :as sc)
 (import db_mobile.step_local :as loc)
@@ -37,11 +38,11 @@
   (flib/r1-adm-read h dst cap))
 
 ;; Direct point PK lookup callback bridging FullState to fast-get-body.
-(def- full-get-cb ((st fstep/FullState) (tid i64) (pk i64)) -> (? str)
+(def- full-get-cb ((st fstep/FullState) (tid i64) (pk i64)) -> (res/Result str i64)
   (loc/fast-get-body (sstep/searchstate-core (fstep/fullstate-search st)) tid pk))
 
 ;; Direct PK range scan callback bridging FullState to fast-range-body.
-(def- full-range-cb ((st fstep/FullState) (tid i64) (lo i64) (hi i64) (lim i64)) -> (? str)
+(def- full-range-cb ((st fstep/FullState) (tid i64) (lo i64) (hi i64) (lim i64)) -> (res/Result str i64)
   (loc/fast-range-body (sstep/searchstate-core (fstep/fullstate-search st)) tid lo hi lim))
 
 ;; Execute one ADMQ request on per-thread R1 handle h and write the ADMR response directly into dst[0..cap).
