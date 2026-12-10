@@ -1,4 +1,4 @@
-// [Alien pure view (cpp) | 174 fns, 0 structs | 52 effectful]
+// [Alien pure view (cpp) | 175 fns, 0 structs | 52 effectful]
 // effects: sys-exec=7
 
 #include <any>
@@ -2456,6 +2456,7 @@ template <typename A = AlVal>
   (void)(al_print("  --timeout-ms <N>          Wall-clock timeout in ms for --safe-jit (default: 5000)"));
   (void)(al_print("  --xao-cache <dir>         Incremental .xao object cache via native alien-link (xa_xao_linker)"));
   (void)(al_print("  --auto-xao                Auto incremental .xao cache in <entry_dir>/.alien_xao_cache"));
+  (void)(al_print("  --mod-cache [dir]         All-target content-addressed module frontend cache (or ALIEN_MOD_CACHE)"));
   (void)(al_print("  --lib-dir <dir>           Additional trusted search root for (import ...) modules"));
   (void)(al_print("  --xao-linker <path>       Path to native alien-link (xa_xao_linker) binary"));
   (void)(al_print("  --workers <N>             Parallel compile workers for --xao-cache"));
@@ -3053,6 +3054,15 @@ template <typename A = AlVal>
   }
 }
 
+/// Consume the --mod-cache flag and its optional directory argument ("" means auto-default dir).
+[[nodiscard]] XacResult<AlVal> xac_take_mod_cache(XacStrList rest, XacOpts opts) {
+  if ((!al_list_empty(rest)) && (!xac_starts_with_dash(al_head(rest)))) {
+    return xac_parse_args_loop(al_tail(rest), al_put(opts, "mod-cache", al_head(rest)));
+  } else {
+    return xac_parse_args_loop(rest, al_put(opts, "mod-cache", ""));
+  }
+}
+
 /// Map simple single-key boolean CLI flags to their options map key, or nil when not a simple boolean flag.
 // local
 [[nodiscard]] AlVal xac_bool_flag_key(std::string a) {
@@ -3284,6 +3294,8 @@ template <typename A = AlVal>
       return xac_take_uint(a, rest, opts, uk);
     } else if (al_equal(a, "--assemble")) {
       return xac_take_assemble(rest, opts);
+    } else if (al_equal(a, "--mod-cache")) {
+      return xac_take_mod_cache(rest, opts);
     } else if (al_equal(a, "--setup-git-diff")) {
       return xac_take_git_diff(rest, opts);
     } else if (al_equal(a, "--caps")) {

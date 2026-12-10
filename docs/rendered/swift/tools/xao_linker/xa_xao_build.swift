@@ -2229,12 +2229,18 @@ func xalOutputInputAlias(_ output: Any?, _ inputs: Any?) -> Any? {
     }
 }
 
-/// Normalize target triples (x86-64-linux/x86_64-linux, aarch64-linux/arm64-linux/aarch64/arm64) or return nil on invalid targets.
+/// Normalize target triples (x86-64-linux/x86_64-linux, aarch64-linux/arm64-linux/aarch64/arm64,
+/// aarch64-apple-darwin/arm64-darwin/macos-arm64) or return nil on invalid targets.
 func xalNormTarget(_ tgt: String) -> Any? {
     if (tgt == "x86_64-linux" || tgt == "x86-64-linux") {
         return "x86_64-linux"
     } else if (tgt == "aarch64-linux" || tgt == "arm64-linux" || tgt == "aarch64" || tgt == "arm64") {
         return "aarch64-linux"
+    } else if (tgt == "aarch64-apple-darwin" ||
+        tgt == "arm64-darwin" ||
+        tgt == "macos-arm64" ||
+        tgt == "arm64-apple-darwin") {
+        return "aarch64-apple-darwin"
     } else {
         return nil
     }
@@ -2462,7 +2468,7 @@ func xalBuildManifestTargetTc(_ manifestPath: Any?, _ outElf: Any?, _ compilerBi
     let tcm = ((tcMode == nil || tcMode == "") ? "" : tcMode)
     let cacc = ((cacheDir == nil || cacheDir == "") ? nil : xalCacheDirAccessErr(cacheDir))
     if ntgt == nil {
-        return (nil, "Invalid target (expected x86_64-linux or aarch64-linux): " + target)
+        return (nil, "Invalid target (expected x86_64-linux, aarch64-linux, or aarch64-apple-darwin): " + target)
     } else if cacc != nil {
         return (nil, cacc)
     } else {
@@ -3040,12 +3046,14 @@ func xalBuildManifestPrivate(_ manifestPath: String, _ outElf: String, _ compile
     if target == nil {
         return xalFailStaged(
             stageInfo,
-            "Invalid target (expected x86_64-linux or aarch64-linux): " + rawTarget
+            "Invalid target (expected x86_64-linux, aarch64-linux, or aarch64-apple-darwin): " + rawTarget
         )
     } else if (workers < 0 || workers > 64) {
         return xalFailStaged(stageInfo, "Invalid workers (must be 0..64)")
     } else if (bssSize < 0 || bssSize > 268435456) {
         return xalFailStaged(stageInfo, "Invalid bss-size (must be 0..268435456)")
+    } else if target == "aarch64-apple-darwin" {
+        return xalBuildMachoManifest(manifestPath, outElf, compiler, cacheDir, wbPair, tTot0)
     } else {
         return xalLetChain(
             xalFailStaged(stageInfo),

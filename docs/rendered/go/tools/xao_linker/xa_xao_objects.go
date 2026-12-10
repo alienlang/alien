@@ -1,5 +1,5 @@
-// [Alien pure view (go) | 205 fns, 0 structs | 27 effectful]
-// effects: sys-exec=3, spawn=1
+// [Alien pure view (go) | 241 fns, 0 structs | 35 effectful]
+// effects: sys-exec=6, spawn=1
 package alien
 
 // Alien semantics helpers used below
@@ -55,6 +55,7 @@ func alEqual(a, b any) bool { // structural equality
 		return alEq(a, b)
 	}
 }
+func alDiv(a, b int64) int64 { q := a / b; if a%b != 0 && (a < 0) != (b < 0) { return q - 1 }; return q } // floored
 func alMod(a, b int64) int64 { m := a % b; if m != 0 && (m < 0) != (b < 0) { return m + b }; return m } // floored
 func alWrap(x int64) int64 { return (x << 3) >> 3 } // 61-bit fixnum wrap
 func alShl(a, b int64) int64 { return int64(uint64(a) << (uint(b) & 63)) }
@@ -192,6 +193,13 @@ func alPut(m any, k, v any) any {
 	return m
 }
 func alHas(m any, k any) bool { if mp, ok := m.(map[any]any); ok { _, ok := mp[k]; return ok }; panic("map-has: expected map") }
+func alDel(m any, k any) map[any]any {
+	mp, ok := m.(map[any]any)
+	if !ok { panic("map-del: expected map") }
+	out := make(map[any]any, len(mp))
+	for mk, mv := range mp { if mk != k { out[mk] = mv } }
+	return out
+}
 func alApply(fn any, args any) any { _ = args; return fn }
 func alRecv() any { return nil }
 func alQuasiquote(x any) any { return x }
@@ -3490,5 +3498,853 @@ func xalParseXao1(text string) (any, any) {
 		return []any{obj, err}
 	}()
 	return alAt(r, 0), alAt(r, 1)
+}
+
+// Check whether raw bytes start with a valid 64-bit ARM64 Mach-O MH_OBJECT header (0xFEEDFACF, CPU_TYPE_ARM64).
+func xalMachoArm64ValidP(bs string) bool {
+	return (stringp(bs) &&
+		(alLen(bs) >= 32) &&
+		(alAt(bs, 0) == 207) &&
+		(alAt(bs, 1) == 250) &&
+		(alAt(bs, 2) == 237) &&
+		(alAt(bs, 3) == 254) &&
+		(alAt(bs, 4) == 12) &&
+		(alAt(bs, 5) == 0) &&
+		(alAt(bs, 6) == 0) &&
+		(alAt(bs, 7) == 1) &&
+		(alAt(bs, 12) == 1) &&
+		(alAt(bs, 13) == 0) &&
+		(alAt(bs, 14) == 0) &&
+		(alAt(bs, 15) == 0))
+}
+
+// Read a little-endian unsigned 32-bit integer at byte offset `off` inside `bs`.
+// local
+func xalU32Le(bs string, off int64) int64 {
+	return (alAt(bs, off) | (alWrap(alShl(alAt(bs, alWrap((off + 1))), 8)) | (alWrap(alShl(alAt(bs, alWrap((off + 2))), 16)) | alWrap(alShl(alAt(bs, alWrap((off + 3))), 24)))))
+}
+
+// Encode a 32-bit unsigned integer `v` as 4 little-endian raw bytes.
+// local
+func xalPutU32Le(v int64) string {
+	return bytesConcat(
+		[]any{
+			bytesByte((v & 255)),
+			bytesByte((alShr(v, 8) & 255)),
+			bytesByte((alShr(v, 16) & 255)),
+			bytesByte((alShr(v, 24) & 255)),
+		},
+	)
+}
+
+// Scan Mach-O 64-bit load commands to locate `LC_SYMTAB` (cmd == 2); returns `(vec symoff nsyms stroff strsize)` or nil.
+// local
+func xalMachoFindSymtab(bs string, off int64, rem int64, n int64) any {
+	if ((rem <= 0) || (alWrap((off + 8)) > n)) {
+		return nil
+	} else {
+		cmd := xalU32Le(bs, off)
+		csz := xalU32Le(bs, alWrap((off + 4)))
+		if (csz < 8) {
+			return nil
+		} else if ((cmd == 2) && (csz >= 24) && (alWrap((off + 24)) <= n)) {
+			return []any{
+				xalU32Le(bs, alWrap((off + 8))),
+				xalU32Le(bs, alWrap((off + 12))),
+				xalU32Le(bs, alWrap((off + 16))),
+				xalU32Le(bs, alWrap((off + 20))),
+			}
+		} else {
+			return xalMachoFindSymtab(bs, alWrap((off + csz)), alWrap((rem - 1)), n)
+		}
+	}
+}
+
+// Extract all external defined (`N_SECT | N_EXT`, non-stab, non-private-ext) symbol names from a Mach-O 64-bit symtab.
+// local
+func xalMachoCollectExtSyms(bs string, symoff int64, i int64, nsyms int64, stroff int64, strsize int64, n int64, acc XalStrList) XalStrList {
+	if (i >= nsyms) {
+		return acc
+	} else {
+		eoff := alWrap((symoff + alWrap((i * 16))))
+		if (alWrap((eoff + 16)) > n) {
+			return acc
+		} else {
+			strx := xalU32Le(bs, eoff)
+			ntype := alAt(bs, alWrap((eoff + 4)))
+			if ((ntype == 15) && (strx > 0) && (strx < strsize) && (alWrap((stroff + strx)) < n)) {
+				s0 := alWrap((stroff + strx))
+				lim := func() any { if (alWrap((stroff + strsize)) < n) { return alWrap((stroff + strsize)) }; return n }()
+				nul := bytesFindByte(bs, s0, 0)
+				s1 := func() any { if ((nul >= s0) && (nul <= lim)) { return nul }; return lim }()
+				nm := alSub(bs, s0, s1)
+				return xalMachoCollectExtSyms(
+					bs,
+					symoff,
+					alWrap((i + 1)),
+					nsyms,
+					stroff,
+					strsize,
+					n,
+					func() any { if (alLen(nm) > 0) { return alCons(nm, acc) }; return acc }(),
+				)
+			} else {
+				return xalMachoCollectExtSyms(bs, symoff, alWrap((i + 1)), nsyms, stroff, strsize, n, acc)
+			}
+		}
+	}
+}
+
+// Lexicographical byte-order comparison `a < b` for BSD `__.SYMDEF SORTED` symbol sorting.
+// local
+func xalStrLtLoop(a string, b string, i int64, na int64, nb int64) bool {
+	if ((i >= na) && (i >= nb)) {
+		return nil
+	} else if (i >= na) {
+		return true
+	} else if (i >= nb) {
+		return nil
+	} else if (alAt(a, i) < alAt(b, i)) {
+		return true
+	} else if (alAt(a, i) > alAt(b, i)) {
+		return nil
+	} else {
+		return xalStrLtLoop(a, b, alWrap((i + 1)), na, nb)
+	}
+}
+
+// Insert string `x` into a sorted ascending list of strings (deduplicating exact repeats).
+// local
+func xalStrInsertSorted(x string, xs XalStrList) XalStrList {
+	if (xs == nil) {
+		return []any{x}
+	} else if alEqual(x, alHead(xs)) {
+		return xs
+	} else if alTruthy(xalStrLtLoop(x, alHead(xs), 0, alLen(x), alLen(alHead(xs)))) {
+		return alCons(x, xs)
+	} else {
+		return alCons(alHead(xs), xalStrInsertSorted(x, alTail(xs)))
+	}
+}
+
+// Sort a list of symbol names lexicographically (ascending) for `__.SYMDEF SORTED`.
+// local
+func xalStrSortLoop(xs XalStrList, acc XalStrList) XalStrList {
+	if (xs == nil) {
+		return acc
+	} else {
+		return xalStrSortLoop(alTail(xs), xalStrInsertSorted(alHead(xs), acc))
+	}
+}
+
+// Extract sorted external defined symbol names from a Mach-O 64-bit object file.
+// local
+func xalMachoExtSyms(bs string) XalStrList {
+	n := alLen(bs)
+	ncmds := func() any { if (n >= 32) { return xalU32Le(bs, 16) }; return 0 }()
+	st := xalMachoFindSymtab(bs, 32, ncmds, n)
+	if (st == nil) {
+		return nil
+	} else {
+		return xalStrSortLoop(
+			xalMachoCollectExtSyms(bs, alAt(st, 0), 0, alAt(st, 1), alAt(st, 2), alAt(st, 3), n, nil),
+			nil,
+		)
+	}
+}
+
+// Right-pad ASCII string `s` with spaces to exact width `w` for deterministic BSD `ar` headers.
+// local
+func xalArPadRight(s string, w int64) string {
+	n := alLen(s)
+	if (n >= w) {
+		return alSub(s, 0, w)
+	} else {
+		return xalArPadRight(alCat(s, " "), w)
+	}
+}
+
+// Encode one BSD `ar` member header + payload (with even-byte padding).
+// local
+func xalArMember(name string, mode string, payload string) string {
+	sz := alLen(payload)
+	hdr := bytesConcat(
+		[]any{
+			xalArPadRight(name, 16),
+			xalArPadRight("0", 12),
+			xalArPadRight("0", 6),
+			xalArPadRight("0", 6),
+			xalArPadRight(mode, 8),
+			xalArPadRight(alStr(sz), 10),
+			"`\n",
+		},
+	)
+	pad := func() any { if ((sz & 1) == 1) { return "\n" }; return "" }()
+	return bytesConcat([]any{hdr, payload, pad})
+}
+
+// Build `(ranlib-entries-rev . strtab-parts-rev . strtab-len)` for sorted external symbols pointing at `member-off`.
+// local
+func xalSymdefBuildLoop(syms XalStrList, memberOff int64, strx int64, rlAcc XalStrList, stAcc XalStrList) (any, any, any) {
+	if (syms == nil) {
+		return bytesConcat(reverse(rlAcc)), bytesConcat(reverse(stAcc)), strx
+	} else {
+		s := alHead(syms)
+		entry := bytesConcat([]any{xalPutU32Le(strx), xalPutU32Le(memberOff)})
+		sNul := alCat(s, bytesByte(0))
+		return xalSymdefBuildLoop(
+			alTail(syms),
+			memberOff,
+			alWrap((strx + alLen(sNul))),
+			alCons(entry, rlAcc),
+			alCons(sNul, stAcc),
+		)
+	}
+}
+
+// Return `k` zero bytes for 8-byte alignment padding in BSD `__.SYMDEF SORTED` tables and `#1/N` names.
+// local
+func xalNulPad(k int64, acc XalStrList) string {
+	if (k <= 0) {
+		return bytesConcat(acc)
+	} else {
+		return xalNulPad(alWrap((k - 1)), alCons(bytesByte(0), acc))
+	}
+}
+
+// Pack a single Mach-O arm64 `.o` object into a real Apple/BSD `ar` archive with a `__.SYMDEF SORTED` TOC
+// and 8-byte aligned 64-bit Mach-O member payload (matching `llvm-ar --format=darwin` and Apple `ld64`).
+// local
+func xalBsdArPack(objName string, objBytes string) string {
+	syms := xalMachoExtSyms(objBytes)
+	nsyms := alLen(syms)
+	rlBytes := alWrap((nsyms * 8))
+	stRawLen := xalSymdefStrtabLen(syms, 0)
+	stPad := (alWrap((8 - (stRawLen & 7))) & 7)
+	stLen := alWrap((stRawLen + stPad))
+	tocBodyLen := alWrap((20 + alWrap((4 + alWrap((rlBytes + alWrap((4 + stLen))))))))
+	objOff := alWrap((68 + tocBodyLen))
+	nameLen := alLen(objName)
+	nameMin := alWrap((nameLen + 1))
+	extNameLen := alWrap((nameMin + (alWrap((4 - (nameMin & 7))) & 7)))
+	extNameBytes := alCat(objName, xalNulPad(alWrap((extNameLen - nameLen)), nil))
+	rlBlob, stBlob, _ := xalSymdefBuildLoop(syms, objOff, 0, nil, nil)
+	tocName := alCat("__.SYMDEF SORTED", xalNulPad(4, nil))
+	tocBody := bytesConcat([]any{tocName, xalPutU32Le(rlBytes), rlBlob, xalPutU32Le(stLen), stBlob, xalNulPad(stPad, nil)})
+	m1 := xalArMember("#1/20", "0", tocBody)
+	m2 := xalArMember(alCat("#1/", alStr(extNameLen)), "100644", alCat(extNameBytes, objBytes))
+	return bytesConcat([]any{"!<arch>\n", m1, m2})
+}
+
+// Sum exact NUL-terminated string table bytes across `syms`.
+// local
+func xalSymdefStrtabLen(syms XalStrList, acc int64) int64 {
+	if (syms == nil) {
+		return acc
+	} else {
+		return xalSymdefStrtabLen(alTail(syms), alWrap((acc + alWrap((alLen(alHead(syms)) + 1)))))
+	}
+}
+
+// Extract `(mod-names . import-names)` from top-level parsed forms of one source file.
+// local
+func xalMachoScanForms(forms any, mods XalStrList, imps XalStrList) struct{ Head XalStrList; Tail XalStrList } {
+	if (!pairp(forms)) {
+		return struct{ Head XalStrList; Tail XalStrList }{Head: reverse(mods), Tail: reverse(imps)}
+	} else {
+		f := alHead(forms)
+		if (pairp(f) && symbolp(alHead(f)) && pairp(alTail(f))) {
+			hn := stringDowncase(alStr(alHead(f)))
+			if (alEqual(hn, "module") && symbolp(alHead(alTail(f)))) {
+				mn := stringDowncase(alStr(alHead(alTail(f))))
+				subRes := xalMachoScanForms(alTail(alTail(f)), nil, nil)
+				return xalMachoScanForms(alTail(forms), alCons(mn, mods), append(alTail(subRes), imps))
+			} else if (alEqual(hn, "import") && symbolp(alHead(alTail(f)))) {
+				return xalMachoScanForms(alTail(forms), mods, alCons(stringDowncase(alStr(alHead(alTail(f)))), imps))
+			} else {
+				return xalMachoScanForms(alTail(forms), mods, imps)
+			}
+		} else {
+			return xalMachoScanForms(alTail(forms), mods, imps)
+		}
+	}
+}
+
+// Parse one source string and return `(mod-names . import-names)` for Mach-O dependency ordering.
+// local
+func xalMachoFileMeta(src string) struct{ Head XalStrList; Tail XalStrList } {
+	pr := tryParseLisp(src)
+	if alEq(alAt(pr, 0), alSym("ok")) {
+		return xalMachoScanForms(alAt(pr, 1), nil, nil)
+	} else {
+		return struct{ Head XalStrList; Tail XalStrList }{Head: nil, Tail: nil}
+	}
+}
+
+// Read a cached per-module metadata entry `(mod-names . import-names)` from `cache-dir`, or nil on miss/corruption.
+// local
+// !caps: (!fs-ro !try)
+func xalMachoReadMetaCache(path string, mkey string) any {
+	raw := xalReadInput(path)
+	if ((raw == nil) ||
+		(alLen(raw) < 74) ||
+		(!(alEqual(alSub(raw, 0, 7), "ALNMM1\n"))) ||
+		(!(alAt(raw, 71) == 10))) {
+		return nil
+	} else {
+		csum := alSub(raw, 7, 71)
+		payload := alSub(raw, 72, alLen(raw))
+		want := xalSha256Hex(alCat("ALNMM1-SUM\n", mkey, "\n", payload))
+		if (!(alEqual(want, csum))) {
+			return nil
+		} else {
+			pr := tryParseLisp(payload)
+			if (alEq(alAt(pr, 0), alSym("ok")) &&
+				pairp(alAt(pr, 1)) &&
+				(alTail(alAt(pr, 1)) == nil) &&
+				pairp(alHead(alAt(pr, 1)))) {
+				return alHead(alAt(pr, 1))
+			} else {
+				return nil
+			}
+		}
+	}
+}
+
+// Atomically write a key-bound per-module metadata cache entry inside `cache-dir` (mode 0600).
+// local
+// !caps: (!io !fs !try)
+func xalMachoWriteMetaCache(path string, mkey string, meta struct{ Head XalStrList; Tail XalStrList }) any {
+	payload := formatSexp(meta)
+	csum := xalSha256Hex(alCat("ALNMM1-SUM\n", mkey, "\n", payload))
+	body := alCat("ALNMM1\n", csum, "\n", payload)
+	tmp := alCat(path, ".tmp.", alStr(sysTimeNs()))
+	wr := xaTry(
+		func() any {
+			return alAnd(bytesWriteFile(body, tmp, 384), func() any { return sysRename(tmp, path) })
+		},
+	)
+	if (alEq(alAt(wr, 0), alSym("ok")) && alTruthy(alAt(wr, 1))) {
+		return nil
+	} else {
+		xaTry(
+			func() any {
+				return sysUnlink(tmp)
+			},
+		)
+		return nil
+	}
+}
+
+// Load or parse per-module metadata for every manifest entry, counting genuine parse cache hits and misses.
+// local
+// !caps: (!io !fs !try)
+func xalMachoLoadMetasLoop(idx int64, n int64, fvec []any, srcMap any, compKey string, cacheDir string, metasAcc []any, modOwner map[string]int64, hits int64, misses int64) (any, any, any, any) {
+	if (idx >= n) {
+		return alApply(vec, reverse(metasAcc)), modOwner, hits, misses
+	} else {
+		fs := alAt(fvec, idx)
+		fpath := alAt(fs, 1)
+		fhash := alAt(fs, 4)
+		mkey := xalHash16Multi([]any{"macho-meta-v1", compKey, fhash})
+		mpath := xalPathJoin(cacheDir, alCat("mmeta_", mkey, ".meta"))
+		hit := xalMachoReadMetaCache(mpath, mkey)
+		if (!(hit == nil)) {
+			return xalMachoLoadMetasLoop(
+				alWrap((idx + 1)),
+				n,
+				fvec,
+				srcMap,
+				compKey,
+				cacheDir,
+				alCons(hit, metasAcc),
+				xalMachoRegMods(alHead(hit), idx, modOwner),
+				alWrap((hits + 1)),
+				misses,
+			)
+		} else {
+			cached := func() any { if alTruthy(srcMap) { return alGet(srcMap, idx) }; return nil }()
+			src := alOr(
+				cached,
+				func() any {
+					return alOr(xalReadMatchingSource(fpath, fhash), func() any { return readFile(fpath) })
+				},
+			)
+			meta := xalMachoFileMeta(src)
+			xalMachoWriteMetaCache(mpath, mkey, meta)
+			return xalMachoLoadMetasLoop(
+				alWrap((idx + 1)),
+				n,
+				fvec,
+				srcMap,
+				compKey,
+				cacheDir,
+				alCons(meta, metasAcc),
+				xalMachoRegMods(alHead(meta), idx, modOwner),
+				hits,
+				alWrap((misses + 1)),
+			)
+		}
+	}
+}
+
+// Record every module name in `mnames` as provided by manifest index `idx` inside `mod-owner`.
+// local
+func xalMachoRegMods(mnames XalStrList, idx int64, modOwner map[string]int64) map[string]int64 {
+	if (mnames == nil) {
+		return modOwner
+	} else {
+		return xalMachoRegMods(alTail(mnames), idx, alPut(modOwner, alHead(mnames), idx))
+	}
+}
+
+// Resolve import names of index `idx` to manifest dependency indices (order-independent across the whole manifest).
+// local
+func xalMachoImpIdxs(imps XalStrList, selfIdx int64, modOwner map[string]int64, acc []int64) []int64 {
+	if (imps == nil) {
+		return reverse(acc)
+	} else {
+		owner := modOwner[alHead(imps)]
+		if ((!(owner == nil)) && (!(owner == selfIdx))) {
+			return xalMachoImpIdxs(alTail(imps), selfIdx, modOwner, alCons(owner, acc))
+		} else {
+			return xalMachoImpIdxs(alTail(imps), selfIdx, modOwner, acc)
+		}
+	}
+}
+
+// Iterative DFS post-order topological sort over all manifest indices so dependencies always precede importers.
+// local
+func xalMachoTopoDfs(stack []any, metas []any, modOwner map[string]int64, visiting map[int64]bool, visited map[int64]bool, orderRev []int64) struct{ Head map[int64]bool; Tail []int64 } {
+	if (stack == nil) {
+		return struct{ Head map[int64]bool; Tail []int64 }{Head: visited, Tail: orderRev}
+	} else {
+		fr := alHead(stack)
+		rem := alTail(stack)
+		tag := alHead(fr)
+		idx := alTail(fr)
+		if alEq(tag, alSym("done")) {
+			return xalMachoTopoDfs(
+				rem,
+				metas,
+				modOwner,
+				alDel(visiting, idx),
+				alPut(visited, idx, true),
+				alCons(idx, orderRev),
+			)
+		} else if (alHas(visited, idx) || alHas(visiting, idx)) {
+			return xalMachoTopoDfs(rem, metas, modOwner, visiting, visited, orderRev)
+		} else {
+			deps := xalMachoImpIdxs(alTail(alAt(metas, idx)), idx, modOwner, nil)
+			st1 := alCons(alCons(alSym("done"), idx), rem)
+			st2 := xalMachoPushVisit(deps, st1)
+			return xalMachoTopoDfs(st2, metas, modOwner, alPut(visiting, idx, true), visited, orderRev)
+		}
+	}
+}
+
+// Push `(cons 'visit idx)` frames onto the DFS stack in reverse so dependencies visit in source order.
+// local
+func xalMachoPushVisit(idxs []int64, stack []any) []any {
+	if (idxs == nil) {
+		return stack
+	} else {
+		return xalMachoPushVisit(alTail(idxs), alCons(alCons(alSym("visit"), alHead(idxs)), stack))
+	}
+}
+
+// Compute a complete topological ordering of manifest indices `0..n-1`.
+// local
+func xalMachoTopoAll(i int64, n int64, metas []any, modOwner map[string]int64, visited map[int64]bool, orderRev []int64) []int64 {
+	if (i >= n) {
+		return reverse(orderRev)
+	} else if alHas(visited, i) {
+		return xalMachoTopoAll(alWrap((i + 1)), n, metas, modOwner, visited, orderRev)
+	} else {
+		res := xalMachoTopoDfs(
+			[]any{alCons(alSym("visit"), i)},
+			metas,
+			modOwner,
+			map[any]any{},
+			visited,
+			orderRev,
+		)
+		return xalMachoTopoAll(alWrap((i + 1)), n, metas, modOwner, alHead(res), alTail(res))
+	}
+}
+
+// Map a list of manifest indices `idxs` to their source paths or hashes from `fstats` vector `fvec`.
+// local
+func xalMachoIdxField(idxs []int64, fvec []any, slot int64, acc XalStrList) XalStrList {
+	if (idxs == nil) {
+		return reverse(acc)
+	} else {
+		return xalMachoIdxField(alTail(idxs), fvec, slot, alCons(alAt(alAt(fvec, alHead(idxs)), slot), acc))
+	}
+}
+
+// Build `xa-compile-air-obj-cli` argv for whole-program Mach-O arm64 compilation, forwarding all supported flags.
+// local
+func xalMachoObjArgv(compBin string, tcMode string, inFlag string, inVal string, outObj string) XalStrList {
+	b0 := []any{
+		compBin,
+		"--call",
+		"xa-compile-air-obj-cli",
+		"--",
+		"--target",
+		"aarch64-apple-darwin",
+		"--out-obj",
+		outObj,
+	}
+	b1 := func() any { if alTruthy(xalO2ModeP(tcMode)) { return append(b0, []any{"-O2"}) }; return append(b0, []any{"-O1"}) }()
+	b2 := func() any {
+		if (stringFind(tcMode, "strict", 0) >= 0) {
+			return append(b1, []any{"--strict-types"})
+		} else if (stringFind(tcMode, "notc", 0) >= 0) {
+			return append(b1, []any{"--no-typecheck"})
+		} else {
+			return b1
+		}
+	}()
+	b3 := func() any { if (stringFind(tcMode, "verify-ir", 0) >= 0) { return append(b2, []any{"--verify-ir"}) }; return b2 }()
+	b4 := func() any { if (stringFind(tcMode, "+fp-contract=fast", 0) >= 0) { return append(b3, []any{"--fp-contract=fast"}) }; return b3 }()
+	lse := xalA64LseDdFlag(tcMode)
+	b5 := func() any { if alTruthy(lse) { return append(b4, []any{lse}) }; return b4 }()
+	return append(b5, []any{inFlag, inVal})
+}
+
+// Join manifest file paths with trailing newlines for temporary ordered compilation manifests.
+// local
+func xalMachoManLines(ps XalStrList, acc XalStrList) XalStrList {
+	if (ps == nil) {
+		return reverse(acc)
+	} else {
+		return xalMachoManLines(alTail(ps), alCons(alCat(alHead(ps), "\n"), acc))
+	}
+}
+
+// Encode a list of strings as a JSON array of quoted strings.
+// local
+func xalMachoJsonArr(xs XalStrList, acc XalStrList) string {
+	if (xs == nil) {
+		return alCat("[", bytesConcat(reverse(acc)), "]")
+	} else {
+		return xalMachoJsonArr(
+			alTail(xs),
+			alCons(alCat(func() any { if (acc == nil) { return "" }; return ", " }(), xalJsonStr(alHead(xs))), acc),
+		)
+	}
+}
+
+// Derive a safe executable output path for `.darwin-link.json` that never overwrites a `.a` archive.
+// local
+func xalMachoExeOutPath(outPath string) string {
+	n := alLen(outPath)
+	if ((n > 2) && alEqual(alSub(outPath, alWrap((n - 2)), n), ".a")) {
+		return alSub(outPath, 0, alWrap((n - 2)))
+	} else {
+		return alCat(outPath, ".out")
+	}
+}
+
+// Build deterministic JSON link plan describing the cached Mach-O `.o` object, BSD archive, and Apple `clang` command.
+// local
+func xalMachoLinkPlanJson(outPath string, objPath string, parseHits int64, parseMisses int64, objHit bool) string {
+	exeOut := xalMachoExeOutPath(outPath)
+	cmd := []any{"clang", "-arch", "arm64", "-Wl,-dead_strip", objPath, "-o", exeOut}
+	return bytesConcat(
+		[]any{
+			"{\n",
+			"  \"target\": \"aarch64-apple-darwin\",\n",
+			"  \"archive\": ",
+			xalJsonStr(outPath),
+			",\n",
+			"  \"object\": ",
+			xalJsonStr(objPath),
+			",\n",
+			"  \"exe_out\": ",
+			xalJsonStr(exeOut),
+			",\n",
+			"  \"link_cmd\": ",
+			xalMachoJsonArr(cmd, nil),
+			",\n",
+			"  \"mod_parse_hits\": ",
+			alStr(parseHits),
+			",\n",
+			"  \"mod_parse_misses\": ",
+			alStr(parseMisses),
+			",\n",
+			"  \"obj_hit\": ",
+			func() any { if alTruthy(objHit) { return "true" }; return "false" }(),
+			"\n",
+			"}\n",
+		},
+	)
+}
+
+// True when running natively on macOS (`uname -s` == "Darwin") so `clang -arch arm64 -Wl,-dead_strip` can link directly.
+// local
+// !caps: (!exec !try)
+func xalHostDarwinP() bool {
+	r := xaTry(
+		func() any {
+			return sysExec([]any{"/usr/bin/uname", "-s"}, "")
+		},
+	)
+	return (alEq(alAt(r, 0), alSym("ok")) &&
+		(alHead(alAt(r, 1)) == 0) &&
+		(stringFind(alHead(alTail(alAt(r, 1))), "Darwin", 0) >= 0))
+}
+
+// Unlink every file path in `paths`, ignoring missing files.
+// local
+// !caps: (!fs !try)
+func xalMachoUnlinkList(paths XalStrList) any {
+	if (paths == nil) {
+		return nil
+	} else {
+		xaTry(
+			func() any {
+				return sysUnlink(alHead(paths))
+			},
+		)
+		return xalMachoUnlinkList(alTail(paths))
+	}
+}
+
+// Write scanned `src-map` snapshots (or hash-verified reads) into private `stage-dir` so live source edits cannot poison the Mach-O cache.
+// local
+// !caps: (!fs !try)
+func xalMachoStageSrcs(idxs []int64, fvec []any, srcMap any, stageDir string, outI int64, acc XalStrList) (any, any) {
+	if (idxs == nil) {
+		return reverse(acc), nil
+	} else {
+		midx := alHead(idxs)
+		fs := alAt(fvec, midx)
+		p := alAt(fs, 1)
+		fhash := alAt(fs, 4)
+		cached := func() any { if alTruthy(srcMap) { return alGet(srcMap, midx) }; return nil }()
+		src := alOr(cached, func() any { return xalReadMatchingSource(p, fhash) })
+		if (!stringp(src)) {
+			return reverse(acc), alCat("Source changed or unreadable during Mach-O staging: ", p)
+		} else {
+			stem := xalSafeStem(xalStripExt(xalPathBasename(p)), "mod")
+			sp := xalPathJoin(stageDir, alCat("u", alStr(outI), "_", stem, ".aln"))
+			if alTruthy(bytesWriteFile(src, sp, 384)) {
+				return xalMachoStageSrcs(alTail(idxs), fvec, srcMap, stageDir, alWrap((outI + 1)), alCons(sp, acc))
+			} else {
+				return reverse(acc), alCat("Cannot write staged Mach-O source snapshot: ", sp)
+			}
+		}
+	}
+}
+
+// Compile or reuse the cached Mach-O arm64 `.o` object using the verified private compiler snapshot
+// and private staged copies of the scanned `src-map` bytes (eliminating mid-build TOCTOU).
+// local
+// !caps: (!io !fs !exec !try)
+func xalMachoEnsureObj(topoIdxs []int64, fvec []any, orderedHashes XalStrList, srcMap any, compiler []any, tcMode string, cacheDir string) (any, any, any, any) {
+	compKey := alAt(compiler, 1)
+	okey := xalHash16Multi(alCons("macho-obj-v2", alCons(compKey, alCons("aarch64-apple-darwin", alCons(tcMode, orderedHashes)))))
+	objPath := xalPathJoin(cacheDir, alCat("macho_", okey, ".o"))
+	shaPath := xalPathJoin(cacheDir, alCat("macho_", okey, ".sha256"))
+	cObj := xalReadInput(objPath)
+	cSha := xalReadInput(shaPath)
+	hitP := alAnd(
+		stringp(cObj),
+		func() any {
+			return alAnd(
+				stringp(cSha),
+				func() any {
+					return alAnd(
+						xalMachoArm64ValidP(cObj),
+						func() any {
+							return alEqual(xalSha256Hex(alCat("MACHO-OBJ-V2\n", okey, "\n", cObj)), cSha)
+						},
+					)
+				},
+			)
+		},
+	)
+	if alTruthy(hitP) {
+		return objPath, cObj, true, nil
+	} else {
+		snap0 := alAt(compiler, 0)
+		compBytes := alVecGetOr(compiler, 7, nil)
+		compBin := func() any {
+			if (stringp(snap0) && (alLen(snap0) > 0)) {
+				return snap0
+			} else if stringp(compBytes) {
+				return xalEnsureCachedCompilerSnap(cacheDir, compKey, compBytes)
+			} else {
+				return nil
+			}
+		}()
+		if (compBin == nil) {
+			return nil, nil, nil, "Cannot materialize private compiler snapshot for Mach-O build"
+		} else {
+			tmpTag := alStr(sysTimeNs())
+			stageDir := alCat(objPath, ".src.", tmpTag)
+			if (!alTruthy(sysMkdir(stageDir))) {
+				return nil, nil, nil, alCat("Cannot create private Mach-O source staging directory: ", stageDir)
+			} else {
+				stagedPaths, serr := xalMachoStageSrcs(topoIdxs, fvec, srcMap, stageDir, 0, nil)
+				if alTruthy(serr) {
+					xalMachoUnlinkList(stagedPaths)
+					xalRmEmptyStage(stageDir)
+					return nil, nil, nil, serr
+				} else {
+					tmpObj := alCat(objPath, ".tmp.", tmpTag)
+					singleP := (pairp(stagedPaths) && (alTail(stagedPaths) == nil))
+					tmpMan := func() any { if alTruthy(singleP) { return nil }; return alCat(objPath, ".man.", tmpTag) }()
+					_wm := func() any { if alTruthy(tmpMan) { return bytesWriteFile(bytesConcat(xalMachoManLines(stagedPaths, nil)), tmpMan, 384) }; return nil }()
+					argv := xalMachoObjArgv(
+						compBin,
+						tcMode,
+						func() any { if alTruthy(tmpMan) { return "--aln-manifest" }; return "--file" }(),
+						alOr(tmpMan, func() any { return alHead(stagedPaths) }),
+						tmpObj,
+					)
+					ex := sysExec(argv, "")
+					if alTruthy(tmpMan) {
+						sysUnlink(tmpMan)
+					}
+					xalMachoUnlinkList(stagedPaths)
+					xalRmEmptyStage(stageDir)
+					if (!(alHead(ex) == 0)) {
+						sysUnlink(tmpObj)
+						return nil, nil, nil, alCat("Mach-O arm64 compile failed: ", nth(2, ex), alHead(alTail(ex)))
+					} else {
+						bs := xalReadInput(tmpObj)
+						if (!alTruthy(xalMachoArm64ValidP(bs))) {
+							sysUnlink(tmpObj)
+							return nil, nil, nil, "Invalid Mach-O arm64 object emitted"
+						} else {
+							dig := xalSha256Hex(alCat("MACHO-OBJ-V2\n", okey, "\n", bs))
+							tmpSha := alCat(shaPath, ".tmp.", tmpTag)
+							sysRename(tmpObj, objPath)
+							bytesWriteFile(dig, tmpSha, 384)
+							sysRename(tmpSha, shaPath)
+							return objPath, bs, nil, nil
+						}
+					}
+				}
+			}
+		}
+	}
+}
+
+// Incremental Mach-O frontend + object cache builder for `--target aarch64-apple-darwin`.
+// Caches per-module metadata/parse results + whole-program Mach-O `.o` object, and emits a valid
+// Apple/BSD `__.SYMDEF SORTED` `.a` archive + `.darwin-link.json` (or links directly on macOS).
+// !caps: (!io !fs !exec !actors !try)
+func xalBuildMachoManifest(manifestPath string, outPath string, compiler []any, cacheDir string, wbPair XalIntPair, tTot0 int64) (any, any) {
+	nw := func() any { if (alHead(wbPair) <= 0) { return 4 }; return alHead(wbPair) }()
+	compKey := alAt(compiler, 1)
+	compilerLabel := alAt(compiler, 2)
+	stageInfo := alVecGetOr(compiler, 8, nil)
+	preUpaths := alVecGetOr(compiler, 9, nil)
+	tcMode := alVecGetOr(compiler, 10, "")
+	acrM := xalAcrModeOf(tcMode)
+	tScan0 := sysTimeNs()
+	if (!(alEqual(acrM, ""))) {
+		return xalFailStaged(
+			stageInfo,
+			"--acr / --acr-coop is not supported on --target aarch64-apple-darwin in alien-link",
+		)
+	} else {
+		userPaths, merr := func() any { if alTruthy(preUpaths) { return alValues(preUpaths, nil) }; return xalReadManifest(manifestPath) }()
+		if alTruthy(merr) {
+			return xalFailStaged(stageInfo, merr)
+		} else {
+			fstats, srcMap, ferr := xalHashAllSourcesWithSrcs(userPaths, nw)
+			if alTruthy(ferr) {
+				return xalFailStaged(stageInfo, ferr)
+			} else {
+				fvec := alApply(vec, fstats)
+				nUser := alLen(fvec)
+				metas, modOwner, parseHits, parseMisses := xalMachoLoadMetasLoop(0, nUser, fvec, srcMap, compKey, cacheDir, nil, map[any]any{}, 0, 0)
+				scanNs := alWrap((sysTimeNs() - tScan0))
+				tComp0 := sysTimeNs()
+				topoIdxs := xalMachoTopoAll(0, nUser, metas, modOwner, map[any]any{}, nil)
+				ordHashes := xalMachoIdxField(topoIdxs, fvec, 4, nil)
+				objPath, objBytes, objHit, oerr := xalMachoEnsureObj(topoIdxs, fvec, ordHashes, srcMap, compiler, tcMode, cacheDir)
+				if alTruthy(oerr) {
+					return xalFailStaged(stageInfo, oerr)
+				} else {
+					compNs := alWrap((sysTimeNs() - tComp0))
+					tLnk0 := sysTimeNs()
+					isArOut := ((alLen(outPath) >= 2) &&
+						alEqual(alSub(outPath, alWrap((alLen(outPath) - 2)), alLen(outPath)), ".a"))
+					useDarwinLd := alAnd(xalHostDarwinP(), func() any { return (!alTruthy(isArOut)) })
+					planP := alCat(outPath, ".darwin-link.json")
+					linkErr := func() any {
+						if alTruthy(useDarwinLd) {
+							lx := sysExec([]any{"clang", "-arch", "arm64", "-Wl,-dead_strip", objPath, "-o", outPath}, "")
+							if (alHead(lx) == 0) {
+								return nil
+							} else {
+								return alCat("clang arm64 link failed: ", nth(2, lx))
+							}
+						} else {
+							arBytes := xalBsdArPack("app.o", objBytes)
+							tmpAr := alCat(outPath, ".tmp.", alStr(sysTimeNs()))
+							planJson := xalMachoLinkPlanJson(outPath, objPath, parseHits, parseMisses, objHit)
+							tmpPl := alCat(planP, ".tmp.", alStr(sysTimeNs()))
+							if (alTruthy(bytesWriteFile(arBytes, tmpAr, 420)) && alTruthy(sysRename(tmpAr, outPath))) {
+								if (alTruthy(bytesWriteFile(planJson, tmpPl, 420)) && alTruthy(sysRename(tmpPl, planP))) {
+									return nil
+								} else {
+									sysUnlink(tmpPl)
+									return alCat("Cannot write Darwin link plan: ", planP)
+								}
+							} else {
+								sysUnlink(tmpAr)
+								return alCat("Cannot write Mach-O archive: ", outPath)
+							}
+						}
+					}()
+					if alTruthy(linkErr) {
+						return xalFailStaged(stageInfo, linkErr)
+					} else {
+						lnkNs := alWrap((sysTimeNs() - tLnk0))
+						totNs := alWrap((sysTimeNs() - tTot0))
+						outBs := alOr(xalReadInput(outPath), func() any { return "" })
+						outSz := alLen(outBs)
+						xalCleanupStageInfo(stageInfo)
+						return []any{
+							outPath,
+							manifestPath,
+							compilerLabel,
+							cacheDir,
+							nUser,
+							nUser,
+							nil,
+							parseHits,
+							parseMisses,
+							parseHits,
+							parseMisses,
+							objHit,
+							nil,
+							alWrap(alDiv(alWrap((scanNs + 50000)), 100000)),
+							alWrap(alDiv(alWrap((compNs + 50000)), 100000)),
+							0,
+							alWrap(alDiv(alWrap((lnkNs + 50000)), 100000)),
+							alWrap(alDiv(alWrap((totNs + 50000)), 100000)),
+							outSz,
+							alLen(objBytes),
+							0,
+							0,
+							0,
+							0,
+							0,
+							"aarch64-apple-darwin",
+							func() any { if alTruthy(useDarwinLd) { return "" }; return planP }(),
+						}, nil
+					}
+				}
+			}
+		}
+	}
 }
 

@@ -1,4 +1,5 @@
-# [Alien pure view (python) | 163 fns, 0 structs | 13 effectful]
+# [Alien pure view (python) | 171 fns, 0 structs | 19 effectful]
+# effects: sys-exec=1
 from __future__ import annotations
 # Alien semantics helpers used below
 class _AlSym:  # an Alien symbol: interned by name, so == / is / case compare symbols by name (never equal to a string)
@@ -2604,4 +2605,129 @@ def xa_xao_abi_desc_emit(cmod, lmod, xao7_p, obj):
 # XIF1 `abi-entry` record that went stale, so the importer is rebuilt once with the record disabled; the stub keeps all.
 def xa_xao_abi_entry_stale_rebuild(items):
     return xa_xif_abi_entry_stale_items(items)
+
+# Verify that `s` is a valid 64-character lowercase hexadecimal digest.
+def xa_mc_hex64_loop(s, i):
+    if (i >= 64):
+        return True
+    else:
+        c = al_at(s, i)
+        if (((c >= 48) and (c <= 57)) or ((c >= 97) and (c <= 102))):
+            return xa_mc_hex64_loop(s, al_wrap((i + 1)))
+        else:
+            return None
+
+# Return true when `s` is a 64-char lowercase hex string (verified compiler fingerprint).
+def xa_mc_valid_fp_p(s):
+    return ((xa_mc_hex64_loop(s, 0) if al_num_eq(al_len(s), 64) else None) if stringp(s) else None)
+
+# Verify that `mc-dir` is a private, searchable mode-0700 non-symlink directory.
+# !caps: (!fs-ro !try)
+def xa_mc_dir_safe_p(mc_dir):
+    r = xa_try(
+        (lambda : (
+            lambda st:
+                (
+                    (
+                        (al_bool(al_num_eq((nth(2, st) & 4095), 448)) and pairp(sys_lstat((mc_dir + "/."))))
+                        if al_truthy(nth(3, st))
+                        else None
+                    )
+                    if pairp(st)
+                    else None
+                )
+        )(sys_lstat(mc_dir)))
+    )
+    return (al_eq(al_at(r, 0), sym("ok")) and al_bool((not (al_at(r, 1) is None))))
+
+# Read a random kernel UUID for unpredictable private temp filenames, or nil if unavailable.
+# !caps: (!fs-ro !try)
+def xa_mc_rand_uuid():
+    r = xa_try((lambda : read_file("/proc/sys/kernel/random/uuid")))
+    if (al_eq(al_at(r, 0), sym("ok")) and stringp(al_at(r, 1)) and (al_len(al_at(r, 1)) >= 36)):
+        return al_sub((al_at(r, 1)), 0, 36)
+    else:
+        return None
+
+# Read and verify a private 0600 `ALNMC2` cache entry bound to `key`; returns `(hit . forms)` or nil.
+# !caps: (!fs-ro !try)
+def xa_modcache_read(path, key):
+    sr = xa_try((lambda : sys_lstat(path)))
+    if (not (al_eq(al_at(sr, 0), sym("ok")) and
+        pairp(al_at(sr, 1)) and
+        al_num_eq(nth(2, al_at(sr, 1)), 33152) and
+        (head(al_at(sr, 1)) <= 33554432))):
+        return None
+    else:
+        r = xa_try((lambda : read_file(path)))
+        if (not (al_eq(al_at(r, 0), sym("ok")) and stringp(al_at(r, 1)))):
+            return None
+        else:
+            raw = al_at(r, 1)
+            n = al_len(raw)
+            if ((n < 74) or
+                (not al_equal(al_sub(raw, 0, 7), "ALNMC2\n")) or
+                (not al_num_eq(al_at(raw, 71), 10))):
+                return None
+            else:
+                csum = al_sub(raw, 7, 71)
+                payload = al_sub(raw, 72, n)
+                want = xa_xif_sha256_hex(("ALNMC2-SUM\n" + (key + ("\n" + payload))))
+                if (not al_equal(want, csum)):
+                    return None
+                else:
+                    pr = xa_std_parse_lisp_try(payload)
+                    if (al_eq(al_at(pr, 0), sym("ok")) and pairp(al_at(pr, 1)) and (tail(al_at(pr, 1)) is None)):
+                        return cons(sym("hit"), head(al_at(pr, 1)))
+                    else:
+                        return None
+
+# Atomically write a key-bound mode-0600 `ALNMC2` cache entry via random UUID temp inside private `mc-dir`.
+# !caps: (!fs !exec !try)
+def xa_modcache_write(mc_dir, path, key, payload):
+    id = xa_mc_rand_uuid()
+    if (id is None):
+        return None
+    else:
+        csum = xa_xif_sha256_hex(("ALNMC2-SUM\n" + (key + ("\n" + payload))))
+        body = ("ALNMC2\n" + (csum + ("\n" + payload)))
+        tmp = (mc_dir + ("/.tmp." + (id + ".mc2")))
+        wr = xa_try(
+            (lambda : (
+                lambda r:
+                    al_bool(al_num_eq(head(r), 0))
+            )(sys_exec(
+                    ["/bin/sh", "-c", "umask 077; cat > \"$1\" && mv -f -- \"$1\" \"$2\"", "_", tmp, path],
+                    body
+                )))
+        )
+        if (al_eq(al_at(wr, 0), sym("ok")) and al_truthy(al_at(wr, 1))):
+            return True
+        else:
+            xa_try((lambda : sys_unlink(tmp)))
+            return None
+
+# Read parsed forms for one file `fpath`, using the SHA-256 content-addressed cache under `mc-dir`.
+# !caps: (!fs !exec !try)
+def xa_modcache_read_forms_file(mc_dir, comp_fp, fpath):
+    raw = read_file(fpath)
+    src_h = xa_xif_sha256_hex(raw)
+    key = xa_xif_sha256_hex(("ALNMC2-FORMS\n" + (comp_fp + ("\n" + (str(al_len(raw)) + ("\n" + src_h))))))
+    cpath = (mc_dir + ("/pf_" + (key + ".mc2")))
+    hit = xa_modcache_read(cpath, key)
+    if (pairp(hit) and al_eq(head(hit), sym("hit"))):
+        return tail(hit)
+    else:
+        forms = xa_std_parse_lisp(raw)
+        xa_modcache_write(mc_dir, cpath, key, xa_std_format_sexp(forms))
+        return forms
+
+# Read and concatenate parsed forms across `paths`, using the content-addressed `mc-dir` cache per file.
+# !caps: (!fs !exec !try)
+def xa_modcache_read_forms_loop(mc_dir, comp_fp, paths, acc):
+    if (paths is None):
+        return acc
+    else:
+        fs = xa_modcache_read_forms_file(mc_dir, comp_fp, head(paths))
+        return xa_modcache_read_forms_loop(mc_dir, comp_fp, tail(paths), xa_append_fast(acc, fs))
 

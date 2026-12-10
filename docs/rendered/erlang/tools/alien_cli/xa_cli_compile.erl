@@ -1,4 +1,4 @@
-% [Alien pure view (erlang) | 155 fns, 0 structs | 66 effectful]
+% [Alien pure view (erlang) | 166 fns, 0 structs | 71 effectful]
 % effects: sys-exec=14
 -module(alien_mod).
 -export([xac_input_flags/1, xac_build_summary/4, xac_emit_build_ok/5, xac_build_staging_dir/1, xac_finish_build/6, xac_emit_build_fail/6, xac_build_xao/6, xac_air_full_prof_args/1, xac_air_dbg_args/2, xac_debug_info_err/1, xac_debug_bad_map/1, xac_debug_info_mode_err/1, xac_debug_maps/2, xac_abs_paths/3, xac_debug_import_paths/3, xac_debug_pair_paths/4, xac_str_insert/2, xac_str_lt_p/3, xac_debug_rt_names/3, xac_debug_rt_sources/3, xac_lisp_str_list/2, xac_debug_parts/2, xac_lisp_pair_list/2, xac_debug_spec/2, xac_debug_obj_flags/2, xac_debug_map_strs/2, xac_debug_push_each/3, xac_acr_opts_entry_p/1, xac_acr_opts_args/1, xac_run_elf_compile/3, xac_patch_elf_gc_size/2, xac_build_elf_as/6, xac_build_elf/5, xac_fast_eligible_p/1, xac_current_dir/0, xac_caller_path/2, xac_try_build_fast/3, xac_resolve_ext_bin/1, xac_run_built/5, xac_acr_obj_target_p/1, xac_acr_obj_kind/1, xac_apple_acr_obj_argv/3, xac_obj_compile_argv/3, xac_stock_obj_compile_argv/3, xac_prefix_link_args_loop/3, xac_find_host_bin/1, xac_android_clang_name/1, xac_ndk_env_probe/2, xac_find_android_clang/1, xac_find_win_linker/0, xac_llvm_ar_path_p/1, xac_find_apple_ar/0, xac_link_mode/1, xac_argv_quote_loop/2, xac_argv_to_cmdline/1, xac_preflight_link_tool/1, xac_wrap_link_args_loop/4, xac_build_win_link_argv/4, xac_build_host_link_argv/4, xac_link_soname/1, xac_soname_err/1, xac_staged_obj_name/1, xac_echo_cross_link_cmd/2, xac_do_compile_obj/3, xac_do_compile_with/4, xac_cleanup_opt_pair/1, xac_run_egraph_opt/3, xac_run_lean_on/5, xac_do_lean/3, xac_run_render_on/5, xac_do_render/3, xac_path_not_regular_p/1, xac_replace_all_loop/5, xac_replace_all/3, xac_do_fmt/3, xac_ensure_bundle_cached/2, xac_acr_no_needles_p/2, xac_acr_source_actor_free_p/1, xac_do_compile_file/5, xac_output_alias_st_p/3, xac_output_alias_p/2, xac_manifest_output_alias_loop/5, xac_build_output_alias_p/3, xac_dup_def_name/1, xac_dup_scan_forms/4, xac_dup_scan_files/3, xac_manifest_dup_paths/4, xac_manifest_dup_err/2, xac_top_def_name/1, xac_export_names_p/2, xac_run_shadow_scan/3, xac_run_shadowed_p/2, xac_validate_out_path/4, xac_validate_obj_outputs/2, xac_do_compile/3, xac_eval_limit_ok_p/1, xac_do_eval_fast/3, xac_probe_lean_exe/0, xac_count_byte_loop/4, xac_count_substr_loop/5, xac_count_substr/2, xac_count_lines/1, xac_lean_ident_start_p/1, xac_lean_ident_char_p/1, xac_lean_skip_char/3, xac_lean_forbidden_tok_p/1, xac_has_lean_warning_loop/3, xac_has_lean_warning_p/1, xac_lean_skip_line_comment/3, xac_lean_skip_block_comment/4, xac_lean_skip_str/3, xac_lean_skip_interp_str/3, xac_lean_count_hashes/4, xac_lean_match_hashes_p/4, xac_lean_skip_raw_str/4, xac_lean_scan_ident_end/3, xac_lc_first/1, xac_parse_lisp/1, xac_is_ws/1, xac_is_delim/1, xac_skip_comment/3, xac_skip_str_bytes/3, xac_push_wasm_flags/2]).
@@ -435,7 +435,7 @@ xac_abs_paths(Cwd, Paths, Acc) ->
     end.
 
 %% Paths of the modules an entry file imports (after the entry itself, without duplicates), or nil when it has none.
-% !caps: (!fs-ro !exec !try)
+% !caps: (!fs !exec !try)
 % -spec xac_debug_import_paths(xac_opts(), string(), string()) -> xac_strlist().
 xac_debug_import_paths(Opts, Cwd, Entry) ->
     R = al_try(fun() -> xac_resolve_entry_deps_ex(Opts, Entry, true) end),
@@ -549,7 +549,7 @@ xac_lisp_str_list(Xs, Acc) ->
 %% `-g` source description `(comp-dir program-sources runtime-sources prefix-maps runtime-root)`: the original entry
 %% file (not its bundle or macro-expanded copy) and its imports, or the manifest's files, then the runtime sources,
 %% the `--debug-prefix-map` pairs and the checkout root the runtime sources are named relative to.
-% !caps: (!fs-ro !exec !try)
+% !caps: (!fs !exec !try)
 % -spec xac_debug_parts(xac_opts(), string()) -> list(any()).
 xac_debug_parts(Opts, Compiler) ->
     Cwd = case xac_current_dir() of AlOr_1 when AlOr_1 =/= nil, AlOr_1 =/= false -> AlOr_1; _ -> "/" end,
@@ -591,7 +591,7 @@ xac_lisp_pair_list(Ps, Acc) ->
     end.
 
 %% The `-g` source description as the Alien source text `xa-compile-air-m4b-elf-dbg` takes.
-% !caps: (!fs-ro !exec !try)
+% !caps: (!fs !exec !try)
 % -spec xac_debug_spec(xac_opts(), string()) -> string().
 xac_debug_spec(Opts, Compiler) ->
     P = xac_debug_parts(Opts, Compiler),
@@ -1572,9 +1572,14 @@ end, R8),
         false -> al_cons(("--fp-contract=" ++ Fpc), R10a)
     end,
     Man = maps:get("manifest", Opts, nil),
+    R10c = xac_push_opt_kv(
+        xac_push_opt_kv(R10b, "--mod-cache", maps:get("_mc-dir", Opts, nil)),
+        "--mod-cache-comp-fp",
+        maps:get("_mc-comp-fp", Opts, nil)
+    ),
     R11 = case (not (Man =:= nil orelse Man =:= [])) of
-        true -> xac_push_opt_kv(R10b, "--aln-manifest", Man);
-        false -> xac_push_opt_kv(R10b, "--file", maps:get("file", Opts, nil))
+        true -> xac_push_opt_kv(R10c, "--aln-manifest", Man);
+        false -> xac_push_opt_kv(R10c, "--file", maps:get("file", Opts, nil))
     end,
     lists:reverse(xac_debug_obj_flags(maps:get("debug-parts", Opts, nil), R11)).
 
@@ -2892,6 +2897,288 @@ xac_xao_pair_paths_loop(Pairs, Acc) ->
             end
     end.
 
+%% Ordered list of all output-affecting option keys hashed into `--mod-cache` Layer-3 keys.
+% local
+% -spec xac_mc_hashed_opt_keys() -> xac_strlist().
+xac_mc_hashed_opt_keys() ->
+    [
+        "target",
+        "o2",
+        "o1-set",
+        "shake",
+        "no-shake",
+        "caps",
+        "pure",
+        "strict-types",
+        "no-typecheck",
+        "strict-c-abi",
+        "check-contracts",
+        "lib",
+        "lib-prefix",
+        "minos",
+        "sdk-version",
+        "android-api",
+        "a64-lse",
+        "gc-size",
+        "fp-contract",
+        "acr",
+        "runtime-set",
+        "acr-coop",
+        "acr-rt-qos",
+        "acr-workers",
+        "no-actor-fastpath",
+        "acr-fastpath",
+        "opt",
+        "opt-laws",
+        "opt-bin",
+        "trace",
+        "wasm-no-eh",
+        "wasm-no-simd",
+        "wasm-no-tail-call",
+        "wasm-compact",
+        "wasm-strip",
+        "wasm-import-memory",
+        "wasm-embedded",
+        "wasm-min-pages",
+        "wasm-max-pages"
+    ].
+
+%% Driver/routing option keys that do not alter compiled output bytes (safe to ignore in Layer-3 keys).
+% local
+% -spec xac_mc_driver_opt_keys() -> xac_strlist().
+xac_mc_driver_opt_keys() ->
+    [
+        "file",
+        "bin",
+        "out-obj",
+        "mod-cache",
+        "lib-dir",
+        "compiler",
+        "json",
+        "no-macro-cache",
+        "fast",
+        "native",
+        "orig-file",
+        "target-set",
+        "_mc-dir",
+        "_mc-comp-fp"
+    ].
+
+%% Deny-by-default check: every active option in `opts` must be explicitly allowlisted for Layer-3 caching.
+% local
+% -spec xac_mc_opts_allowed_loop(xac_opts(), xac_strlist(), xac_strlist(), xac_strlist()) -> boolean().
+xac_mc_opts_allowed_loop(Opts, Ks, Hashed, Driver) ->
+    case (Ks =:= nil orelse Ks =:= []) of
+        true -> true;
+        false ->
+            K = al_car(Ks),
+            case al_null(maps:get(K, Opts, nil)) of
+                true -> xac_mc_opts_allowed_loop(Opts, al_cdr(Ks), Hashed, Driver);
+                false -> case (al_truthy(xac_str_list_contains_p(Hashed, K)) orelse
+                    al_truthy(xac_str_list_contains_p(Driver, K))) of
+                    true -> xac_mc_opts_allowed_loop(Opts, al_cdr(Ks), Hashed, Driver);
+                    false -> nil
+                end
+            end
+    end.
+
+%% True when `opts` is a pure single-output build with only allowlisted keys (fails closed on `--opt-stats`, `--run`, `-g`, etc.).
+% local
+% -spec xac_mc_art_eligible_p(xac_opts()) -> boolean().
+xac_mc_art_eligible_p(Opts) ->
+    OutP = case maps:get("out-obj", Opts, nil) of
+        AlOr_1 when AlOr_1 =/= nil, AlOr_1 =/= false -> AlOr_1;
+        _ ->
+            maps:get("bin", Opts, nil)
+    end,
+    case is_list(OutP) of
+        true ->
+            case (al_len(OutP) > 0) of
+                true ->
+                    xac_mc_opts_allowed_loop(Opts, maps:keys(Opts), xac_mc_hashed_opt_keys(), xac_mc_driver_opt_keys());
+                false -> nil
+            end;
+        false -> nil
+    end.
+
+%% Canonical string encoding of one option key/value pair for `--mod-cache` key derivation.
+% local
+% -spec xac_mc_opt_str(xac_opts(), string()) -> string().
+xac_mc_opt_str(Opts, K) ->
+    V = maps:get(K, Opts, nil),
+    case (V =:= nil orelse V =:= []) of
+        true -> "";
+        false -> case (V =:= true) of
+            true -> (K ++ "=1\n");
+            false -> case is_list(V) of
+                true -> (K ++ "=" ++ V ++ "\n");
+                false -> (K ++ "=" ++ al_str(V) ++ "\n")
+            end
+        end
+    end.
+
+%% Build the canonical frontend/target/codegen flags digest string for `--mod-cache` Layer-3 isolation.
+% local
+% -spec xac_mc_art_flags_loop(xac_opts(), xac_strlist(), xac_strlist()) -> string().
+xac_mc_art_flags_loop(Opts, Ks, Acc) ->
+    case (Ks =:= nil orelse Ks =:= []) of
+        true -> bytes_concat(lists:reverse(Acc));
+        false -> xac_mc_art_flags_loop(Opts, al_cdr(Ks), al_cons(xac_mc_opt_str(Opts, al_car(Ks)), Acc))
+    end.
+
+%% Digest `--opt` external inputs (`alien-opt` binary SHA-256 and `--opt-laws` file content SHA-256); nil fails closed.
+% local
+% !caps: (!fs !exec !try)
+% -spec xac_mc_opt_extra_fp(xac_opts(), string(), string()) -> any().
+xac_mc_opt_extra_fp(Opts, McDir, SelfDir) ->
+    case al_null(maps:get("opt", Opts, nil)) of
+        true -> "";
+        false ->
+            Ob = xac_resolve_opt_bin(Opts, SelfDir),
+            case al_null(al_car(Ob)) of
+                true -> nil;
+                false ->
+                    Ofp = xac_mc_comp_fp(McDir, al_cdr(Ob)),
+                    case (not is_list(Ofp)) of
+                        true -> nil;
+                        false ->
+                            Lp = maps:get("opt-laws", Opts, nil),
+                            case (Lp =:= nil orelse Lp =:= []) of
+                                true -> ("opt-bin-fp=" ++ Ofp ++ "\n");
+                                false ->
+                                    Lr = al_try(fun() -> read_file(Lp) end),
+                                    case ((al_at(Lr, 0) =:= ok) andalso is_list(al_at(Lr, 1))) of
+                                        true -> ("opt-bin-fp=" ++ Ofp ++ "\nopt-laws-sha=" ++ xac_macro_digest(al_at(Lr, 1)) ++ "\n");
+                                        false -> nil
+                                    end
+                            end
+                    end
+            end
+    end.
+
+%% Compute the strict SHA-256 Layer-3 cache key (binding CLI self-fp, compiler fp, opt inputs, all flags, and source bytes), or nil.
+% local
+% !caps: (!fs !exec !try)
+% -spec xac_mc_art_key(xac_opts(), string(), string(), string(), string(), string()) -> any().
+xac_mc_art_key(Opts, McDir, SelfFp, CompFp, SelfDir, Src) ->
+    OptExtra = xac_mc_opt_extra_fp(Opts, McDir, SelfDir),
+    case (OptExtra =:= nil orelse OptExtra =:= []) of
+        true -> nil;
+        false ->
+            Fstr = xac_mc_art_flags_loop(
+                Opts,
+                xac_mc_hashed_opt_keys(),
+                [
+                    case (not al_null(maps:get("out-obj", Opts, nil))) of
+                        true -> "kind=obj\n";
+                        false -> "kind=elf\n"
+                    end
+                ]
+            ),
+            xac_macro_digest(("ALNMC3\n" ++ SelfFp ++ "\n" ++ CompFp ++ "\n" ++ OptExtra ++ Fstr ++ "\n" ++ al_str(al_len(Src)) ++ "\n" ++ xac_macro_digest(Src)))
+    end.
+
+%% Read and verify a private mode-0600 `ALNMC3` cached binary artifact bound to `key`; returns raw bytes or nil.
+% local
+% !caps: (!fs-ro !try)
+% -spec xac_mc_art_read(string(), string()) -> any().
+xac_mc_art_read(Path, Key) ->
+    St = xac_try_lstat(Path),
+    case (not (al_truthy(St) andalso (al_nth(2, St) =:= 33152) andalso (al_car(St) =< 134217728))) of
+        true -> nil;
+        false ->
+            R = al_try(fun() -> read_file(Path) end),
+            case (not ((al_at(R, 0) =:= ok) andalso is_list(al_at(R, 1)))) of
+                true -> nil;
+                false ->
+                    Raw = al_at(R, 1),
+                    N = al_len(Raw),
+                    case ((N < 74) orelse (not (al_sub(Raw, 0, 7) =:= "ALNMC3\n")) orelse (not (al_at(Raw, 71) =:= 10))) of
+                        true -> nil;
+                        false ->
+                            Csum = al_sub(Raw, 7, 71),
+                            Nl3 = bytes_find_byte(Raw, 72, 10),
+                            case ((Nl3 < 73) orelse (al_wrap((Nl3 + 1)) >= N)) of
+                                true -> nil;
+                                false ->
+                                    Dlen = al_sub(Raw, 72, Nl3),
+                                    Payload = al_sub(Raw, al_wrap((Nl3 + 1)), N),
+                                    Want = xac_macro_digest(("ALNMC3-SUM\n" ++ Key ++ "\n" ++ Payload)),
+                                    case ((al_str(al_len(Payload)) =:= Dlen) andalso (Want =:= Csum)) of
+                                        true -> Payload;
+                                        false -> nil
+                                    end
+                            end
+                    end
+            end
+    end.
+
+%% Atomically write a key-bound mode-0600 `ALNMC3` artifact via random UUID temp + `sys-rename` + bounded pruning.
+% local
+% !caps: (!fs !try)
+% -spec xac_mc_art_write(string(), string(), string(), string()) -> any().
+xac_mc_art_write(Dir, Path, Key, Payload) ->
+    Id = xac_read_proc_uuid(),
+    case (Id =:= nil orelse Id =:= []) of
+        true -> nil;
+        false ->
+            Csum = xac_macro_digest(("ALNMC3-SUM\n" ++ Key ++ "\n" ++ Payload)),
+            Hdr = ("ALNMC3\n" ++ Csum ++ "\n" ++ al_str(al_len(Payload)) ++ "\n"),
+            Body = bytes_concat([Hdr, Payload]),
+            Tmp = xac_path_join(Dir, (".tmp." ++ Id ++ ".mc3")),
+            Wr = al_try(fun() -> case al_truthy(bytes_write_file(Body, Tmp, 384)) of
+        true ->
+            sys_rename(Tmp, Path);
+        false -> nil
+    end end),
+            case ((al_at(Wr, 0) =:= ok) andalso al_truthy(al_at(Wr, 1))) of
+                true -> xac_mc_prune_dir(Dir, Path);
+                false ->
+                    al_try(fun() -> sys_unlink(Tmp) end),
+                    nil
+            end
+    end.
+
+%% Atomically publish a Layer-3 cache hit via a private staging dir + `sys-rename` (never following output symlinks).
+% local
+% !caps: (!io !fs !exec !try)
+% -spec xac_mc_publish_hit(xac_opts(), string(), any(), integer()) -> integer().
+xac_mc_publish_hit(Opts, ArtHit, Bpair, T0) ->
+    IsObj = (not al_null(maps:get("out-obj", Opts, nil))),
+    OutP = case al_truthy(IsObj) of
+        true -> maps:get("out-obj", Opts, nil);
+        false -> maps:get("bin", Opts, nil)
+    end,
+    Mode = case al_truthy(IsObj) of
+        true -> 420;
+        false -> 493
+    end,
+    xac_let_ok_with(
+        e(
+            begin
+                xac_cleanup_bundle(Bpair),
+                xac_err_opts(Opts, "compile", e, 1, T0)
+            end
+        ),
+        (tmp_dir(xac_build_staging_dir(OutP)))(),
+        begin
+            Staged = xac_path_join('tmp-dir', "out.bin"),
+            Wr = al_try(fun() -> case al_truthy(bytes_write_file(ArtHit, Staged, Mode)) of
+                true ->
+                    sys_rename(Staged, OutP);
+                false -> nil
+            end end),
+            _Rm = xac_rm_temp_dir('tmp-dir'),
+            _Cb = xac_cleanup_bundle(Bpair),
+            case ((al_at(Wr, 0) =:= ok) andalso al_truthy(al_at(Wr, 1))) of
+                true ->
+                    xac_emit_build_ok_sized(Opts, OutP, "mod-cache", "", T0, al_len(ArtHit)),
+                    0;
+                false -> xac_err_opts(Opts, "compile", ("could not publish output: " ++ OutP), 1, T0)
+            end
+        end
+    ).
+
 %% Compile a single --file input, routing through XAO dependency caching or import bundling + optional macro/E-Graph passes.
 % local
 % !caps: (!io !fs !net !exec !try)
@@ -2995,62 +3282,135 @@ xac_do_compile_file_ex(Opts, FileP, Compiler, SelfDir, T0, LibOk) ->
                     end
             end;
         false ->
-            xac_let_tagged(
-                e(xac_err_opts(EffOpts, "compile", e, 1, T0)),
-                bundled,
-                'work-path',
-                bpair,
-                xac_prepare_bundled_file_ex(EffOpts, FileP, LibOk, SelfDir, al_cons(nil, Compiler)),
-                begin
-                    OptsW = al_put(al_put(EffOpts, "orig-file", xac_orig_label(EffOpts, "file")), "file", 'work-path'),
-                    case al_truthy(maps:get("opt", OptsW, nil)) of
-                        true ->
-                            xac_let_tagged(
-                                e(
-                                    begin
-                                        xac_cleanup_bundle(bpair),
-                                        xac_err_opts(OptsW, "opt", e, 1, T0)
-                                    end
-                                ),
-                                expanded,
-                                'mac-path',
-                                mpair,
-                                xac_macro_source_input(OptsW, al_cons(nil, Compiler), 'work-path', bpair, true),
-                                xac_let_ok_with(
-                                    e(
-                                        begin
-                                            xac_cleanup_mac(mpair),
-                                            xac_cleanup_bundle(bpair),
-                                            xac_err_opts(OptsW, "opt", e, 1, T0)
-                                        end
-                                    ),
-                                    (opt_pair(xac_run_egraph_opt(OptsW, SelfDir, 'mac-path')))(),
-                                    begin
-                                        Rc = xac_do_compile_with(al_put(OptsW, "file", al_cdr('opt-pair')), Compiler, SelfDir, T0),
-                                        xac_cleanup_opt_pair('opt-pair'),
-                                        xac_cleanup_mac(mpair),
-                                        xac_cleanup_bundle(bpair),
-                                        Rc
-                                    end
-                                )
-                            );
-                        false ->
-                            Mac = xac_macro_compile_input(OptsW, al_cons(nil, Compiler), 'work-path', bpair),
-                            Mpair = case (al_car(Mac) =:= expanded) of
-                                true -> al_cdr(Mac);
+            McRes = xac_mc_resolve_dir_checked(EffOpts),
+            case (al_car(McRes) =:= err) of
+                true -> xac_err_opts(EffOpts, "compile", al_cdr(McRes), 1, T0);
+                false ->
+                    xac_let_tagged(
+                        e(xac_err_opts(EffOpts, "compile", e, 1, T0)),
+                        bundled,
+                        'work-path',
+                        bpair,
+                        xac_prepare_bundled_file_ex(EffOpts, FileP, LibOk, SelfDir, al_cons(nil, Compiler)),
+                        begin
+                            McDir = case (al_car(McRes) =:= ok) of
+                                true -> al_cdr(McRes);
                                 false -> nil
                             end,
-                            RunOpts = case al_truthy(Mpair) of
-                                true -> al_put(OptsW, "file", al_cdr(Mpair));
-                                false -> OptsW
+                            CompFp = case is_list(McDir) of
+                                true -> xac_mc_comp_fp(McDir, Compiler);
+                                false -> nil
                             end,
-                            Rc_1 = xac_do_compile_with(RunOpts, Compiler, SelfDir, T0),
-                            xac_cleanup_mac(Mpair),
-                            xac_cleanup_bundle(bpair),
-                            Rc_1
-                    end
-                end
-            )
+                            SelfFp = case is_list(CompFp) of
+                                true -> xac_mc_self_fp(McDir);
+                                false -> nil
+                            end,
+                            WorkSrc = case (is_list(SelfFp) andalso al_truthy(xac_mc_art_eligible_p(EffOpts))) of
+                                true -> read_file('work-path');
+                                false -> nil
+                            end,
+                            ArtKey = case is_list(WorkSrc) of
+                                true -> xac_mc_art_key(EffOpts, McDir, SelfFp, CompFp, SelfDir, WorkSrc);
+                                false -> nil
+                            end,
+                            ArtPath = case is_list(ArtKey) of
+                                true -> xac_path_join(McDir, ("art_" ++ ArtKey ++ ".mc3"));
+                                false -> nil
+                            end,
+                            ArtHit = case is_list(ArtPath) of
+                                true -> xac_mc_art_read(ArtPath, ArtKey);
+                                false -> nil
+                            end,
+                            case is_list(ArtHit) of
+                                true -> xac_mc_publish_hit(EffOpts, ArtHit, bpair, T0);
+                                false ->
+                                    StRes = case ((bpair =:= nil orelse bpair =:= []) andalso is_list(ArtKey)) of
+                                        true -> xac_stage_source(WorkSrc);
+                                        false -> [true]
+                                    end,
+                                    case (not al_truthy(al_car(StRes))) of
+                                        true -> xac_err_opts(EffOpts, "compile", al_cdr(StRes), 1, T0);
+                                        false ->
+                                            DirectStage = al_cdr(StRes),
+                                            EffWorkPath = case al_truthy(DirectStage) of
+                                                true -> al_cdr(DirectStage);
+                                                false -> 'work-path'
+                                            end,
+                                            OptsMc = case (is_list(McDir) andalso is_list(CompFp)) of
+                                                true -> al_put(al_put(EffOpts, "_mc-dir", McDir), "_mc-comp-fp", CompFp);
+                                                false -> EffOpts
+                                            end,
+                                            OptsW = al_put(al_put(OptsMc, "orig-file", xac_orig_label(EffOpts, "file")), "file", EffWorkPath),
+                                            Rc = case al_truthy(maps:get("opt", OptsW, nil)) of
+                                                true ->
+                                                    xac_let_tagged(
+                                                        e(
+                                                            begin
+                                                                xac_cleanup_source_stage(DirectStage),
+                                                                xac_cleanup_bundle(bpair),
+                                                                xac_err_opts(OptsW, "opt", e, 1, T0)
+                                                            end
+                                                        ),
+                                                        expanded,
+                                                        'mac-path',
+                                                        mpair,
+                                                        xac_macro_source_input(OptsW, al_cons(nil, Compiler), EffWorkPath, bpair, true),
+                                                        xac_let_ok_with(
+                                                            e(
+                                                                begin
+                                                                    xac_cleanup_mac(mpair),
+                                                                    xac_cleanup_source_stage(DirectStage),
+                                                                    xac_cleanup_bundle(bpair),
+                                                                    xac_err_opts(OptsW, "opt", e, 1, T0)
+                                                                end
+                                                            ),
+                                                            (opt_pair(xac_run_egraph_opt(OptsW, SelfDir, 'mac-path')))(),
+                                                            begin
+                                                                R2 = xac_do_compile_with(al_put(OptsW, "file", al_cdr('opt-pair')), Compiler, SelfDir, T0),
+                                                                xac_cleanup_opt_pair('opt-pair'),
+                                                                xac_cleanup_mac(mpair),
+                                                                xac_cleanup_source_stage(DirectStage),
+                                                                xac_cleanup_bundle(bpair),
+                                                                R2
+                                                            end
+                                                        )
+                                                    );
+                                                false ->
+                                                    Mac = xac_macro_compile_input(OptsW, al_cons(nil, Compiler), EffWorkPath, bpair),
+                                                    Mpair = case (al_car(Mac) =:= expanded) of
+                                                        true -> al_cdr(Mac);
+                                                        false -> nil
+                                                    end,
+                                                    RunOpts = case al_truthy(Mpair) of
+                                                        true -> al_put(OptsW, "file", al_cdr(Mpair));
+                                                        false -> OptsW
+                                                    end,
+                                                    R2_1 = xac_do_compile_with(RunOpts, Compiler, SelfDir, T0),
+                                                    xac_cleanup_mac(Mpair),
+                                                    xac_cleanup_source_stage(DirectStage),
+                                                    xac_cleanup_bundle(bpair),
+                                                    R2_1
+                                            end,
+                                            case ((Rc =:= 0) andalso is_list(ArtPath)) of
+                                                true ->
+                                                    OutP = case maps:get("out-obj", EffOpts, nil) of
+                                                        AlOr_2 when AlOr_2 =/= nil, AlOr_2 =/= false -> AlOr_2;
+                                                        _ ->
+                                                            maps:get("bin", EffOpts, nil)
+                                                    end,
+                                                    Rd = al_try(fun() -> read_file(OutP) end),
+                                                    case ((al_at(Rd, 0) =:= ok) andalso is_list(al_at(Rd, 1))) of
+                                                        true -> xac_mc_art_write(McDir, ArtPath, ArtKey, al_at(Rd, 1));
+                                                        false -> nil
+                                                    end;
+                                                false -> nil
+                                            end,
+                                            Rc
+                                    end
+                            end
+                        end
+                    )
+            end
     end.
 
 %% Compile a single --file input, routing through XAO dependency caching or import bundling + optional macro/E-Graph passes.

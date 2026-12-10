@@ -1,5 +1,5 @@
-// [Alien pure view (cpp) | 205 fns, 0 structs | 27 effectful]
-// effects: sys-exec=3, spawn=1
+// [Alien pure view (cpp) | 241 fns, 0 structs | 35 effectful]
+// effects: sys-exec=6, spawn=1
 
 #include <any>
 #include <cstddef>
@@ -250,6 +250,24 @@ template <typename F1, typename F2> inline auto al_if(bool c, F1&& a, F2&& b) {
   }
 }
 inline int64_t al_fx_wrap(uint64_t u) { return static_cast<int64_t>(u << 3) >> 3; }
+template <typename A, typename B> inline auto al_div(const A& a, const B& b) {
+  using DA = std::decay_t<A>; using DB = std::decay_t<B>;
+  if constexpr (std::is_floating_point_v<DA> && std::is_floating_point_v<DB>) {
+    return static_cast<double>(a) / static_cast<double>(b);
+  } else if constexpr (std::is_integral_v<DA> && !std::is_same_v<DA, bool> && std::is_integral_v<DB> && !std::is_same_v<DB, bool>) {
+    const int64_t x = static_cast<int64_t>(a), y = static_cast<int64_t>(b);
+    if (y == 0) throw std::runtime_error("division by zero");
+    if (x == (-9223372036854775807LL - 1) && y == -1) return static_cast<int64_t>(-9223372036854775807LL - 1);
+    const int64_t q = x / y, r = x % y;
+    return (r != 0 && ((x < 0) != (y < 0))) ? (q - 1) : q;
+  } else { (void)a; (void)b; return AlVal{}; }
+}
+template <typename A, typename B> inline auto al_fx_div(const A& a, const B& b) {
+  using DA = std::decay_t<A>; using DB = std::decay_t<B>;
+  if constexpr (std::is_integral_v<DA> && !std::is_same_v<DA, bool> && std::is_integral_v<DB> && !std::is_same_v<DB, bool>) {
+    return al_fx_wrap(static_cast<uint64_t>(al_div(a, b)));
+  } else { return al_div(a, b); }
+}
 template <typename A, typename B> inline auto al_mod(const A& a, const B& b) {
   using DA = std::decay_t<A>; using DB = std::decay_t<B>;
   if constexpr (std::is_integral_v<DA> && !std::is_same_v<DA, bool> && std::is_integral_v<DB> && !std::is_same_v<DB, bool>) {
@@ -359,10 +377,30 @@ template <typename C> inline auto al_tail(const C& xs) {
     return D(it, xs.end());
   } else { (void)xs; return AlVal{}; }
 }
+template <typename T> inline bool al_is_pair(const T& x) {
+  using D = std::decay_t<T>;
+  if constexpr (requires { x.head; x.tail; } || requires { x.first; x.second; }) { (void)x; return true; }
+  else if constexpr (requires { x.empty(); } && !std::is_same_v<D, std::string>) return !x.empty();
+  else if constexpr (requires { x.has_value(); *x; }) return x.has_value() && al_is_pair(*x);
+  else { (void)x; return false; }
+}
 template <typename T> inline bool al_is_vec(const T& x) {
   using D = std::decay_t<T>;
   if constexpr (requires { x.size(); x.data(); } && !std::is_same_v<D, std::string>) { (void)x; return true; }
   else if constexpr (requires { x.has_value(); *x; }) return x.has_value() && al_is_vec(*x);
+  else { (void)x; return false; }
+}
+template <typename T> inline bool al_is_sym(const T& x) {
+  if constexpr (requires { x.is_sym(); }) return x.is_sym();
+  else if constexpr (requires { x.name; requires std::is_same_v<std::decay_t<decltype(x.name)>, std::string>; }) { (void)x; return true; }
+  else if constexpr (requires { x.has_value(); *x; }) return x.has_value() && al_is_sym(*x);
+  else { (void)x; return false; }
+}
+template <typename T> inline bool al_is_str(const T& x) {
+  using D = std::decay_t<T>;
+  if constexpr (std::is_same_v<D, std::string> || std::is_same_v<D, const char*> || std::is_same_v<D, std::string_view>) { (void)x; return true; }
+  else if constexpr (requires { x.is_str(); }) return x.is_str();
+  else if constexpr (requires { x.has_value(); *x; }) return x.has_value() && al_is_str(*x);
   else { (void)x; return false; }
 }
 template <typename T> inline int64_t al_int(const T& x) {
@@ -423,6 +461,11 @@ template <typename C> inline auto al_vec_from_list(const C& xs) {
   using D = std::decay_t<C>;
   if constexpr (requires { xs.begin(); xs.end(); } && !std::is_same_v<D, std::string>) return xs;
   else { (void)xs; return std::vector<AlVal>{}; }
+}
+template <typename C1, typename C2> inline auto al_append(C1 a, const C2& b) {
+  if constexpr (requires { a.insert(a.end(), b.begin(), b.end()); }) a.insert(a.end(), b.begin(), b.end());
+  else { (void)b; }
+  return a;
 }
 template <typename C> inline int64_t al_len(const C& c) {
   using D = std::decay_t<C>;
@@ -496,6 +539,15 @@ template <typename M, typename K> inline bool al_has(const M& m, const K& k) {
     return false;
   } else { (void)m; (void)k; return false; }
 }
+template <typename M, typename K> inline auto al_del(const M& m, const K& k) {
+  using DM = std::decay_t<M>;
+  if constexpr (requires { typename DM::key_type; typename DM::mapped_type; }) {
+    DM r = m; r.erase(static_cast<typename DM::key_type>(k)); return r;
+  } else if constexpr (std::is_same_v<DM, AlVal>) {
+    if (const auto* mp = m.template try_as<std::unordered_map<AlVal, AlVal>>()) return al_del(*mp, k);
+    return AlMap{};
+  } else { (void)m; (void)k; return AlMap{}; }
+}
 template <typename M> inline auto al_map_keys(const M& m) {
   using DM = std::decay_t<M>;
   if constexpr (requires { typename DM::key_type; }) {
@@ -515,6 +567,7 @@ template <typename C> inline auto al_reverse(const C& xs) {
   if constexpr (requires { xs.rbegin(); xs.rend(); } && !std::is_same_v<D, std::string>) return D(xs.rbegin(), xs.rend());
   else return AlVal(xs);
 }
+inline std::string al_format_sexp(const AlVal&) { return {}; }
 inline std::string al_string_downcase(std::string s) {
   for (char& c : s) { if (c >= 'A' && c <= 'Z') c = static_cast<char>(c + 32); }
   return s;
@@ -552,6 +605,8 @@ inline int64_t al_bytes_u32_at(const std::string& s, int64_t i) {
 inline std::string al_bytes_u32(int64_t) { return std::string(4, '\0'); }
 inline std::string al_bytes_u64(int64_t) { return std::string(8, '\0'); }
 template <typename F> inline std::vector<AlVal> al_try(F&& fn) { return {AlVal(fn())}; }
+inline std::vector<AlVal> al_try_parse_lisp(const std::string&) { return {}; }
+inline std::string al_read_file(const std::string&) { return {}; }
 inline std::vector<AlVal> al_sys_exec(const AlVal&, const std::string&) { return {}; }
 inline int64_t al_sys_time_ns() { return 0; }
 inline AlVal al_sys_stat(const std::string&) { return nullptr; }
@@ -608,6 +663,9 @@ using XalStrAnyPair = std::pair<std::string, AlVal>;
 using XalStrV256 = std::vector<std::vector<std::string>>;
 
 [[nodiscard]] std::string xal_hash16(std::string s);
+[[nodiscard]] int64_t xal_symdef_strtab_len(XalStrList syms, int64_t acc);
+[[nodiscard]] std::unordered_map<std::string, int64_t> xal_macho_reg_mods(XalStrList mnames, int64_t idx, std::unordered_map<std::string, int64_t> mod_owner);
+[[nodiscard]] std::vector<AlVal> xal_macho_push_visit(std::vector<int64_t> idxs, std::vector<AlVal> stack);
 
 /// Evaluate a `(values v err)` producer and keep only its err slot (nil on success), flattening check pyramids.
 // macro
@@ -4121,5 +4179,944 @@ template <typename V = AlVal>
     return std::vector<AlVal>{obj, err};
   }();
   return std::make_tuple(al_at_c<0>(r), al_at_c<1>(r));
+}
+
+/// Check whether raw bytes start with a valid 64-bit ARM64 Mach-O MH_OBJECT header (0xFEEDFACF, CPU_TYPE_ARM64).
+[[nodiscard]] bool xal_macho_arm64_valid_p(std::string bs) {
+  return (al_is_str(bs) &&
+    (al_len(bs) >= int64_t{32}) &&
+    (al_at_c<0>(bs) == int64_t{207}) &&
+    (al_at_c<1>(bs) == int64_t{250}) &&
+    (al_at_c<2>(bs) == int64_t{237}) &&
+    (al_at_c<3>(bs) == int64_t{254}) &&
+    (al_at_c<4>(bs) == int64_t{12}) &&
+    (al_at_c<5>(bs) == int64_t{0}) &&
+    (al_at_c<6>(bs) == int64_t{0}) &&
+    (al_at_c<7>(bs) == int64_t{1}) &&
+    (al_at_c<12>(bs) == int64_t{1}) &&
+    (al_at_c<13>(bs) == int64_t{0}) &&
+    (al_at_c<14>(bs) == int64_t{0}) &&
+    (al_at_c<15>(bs) == int64_t{0}));
+}
+
+/// Read a little-endian unsigned 32-bit integer at byte offset `off` inside `bs`.
+// local
+[[nodiscard]] int64_t xal_u32_le(std::string bs, int64_t off) {
+  return (al_at(bs, off) | (al_shl(al_at(bs, al_fx_add(off, int64_t{1})), int64_t{8}) | (al_shl(al_at(bs, al_fx_add(off, int64_t{2})), int64_t{16}) | al_shl(al_at(bs, al_fx_add(off, int64_t{3})), int64_t{24}))));
+}
+
+/// Encode a 32-bit unsigned integer `v` as 4 little-endian raw bytes.
+// local
+[[nodiscard]] std::string xal_put_u32_le(int64_t v) {
+  return al_bytes_concat(al_list(
+    al_bytes_byte((v & int64_t{255})),
+    al_bytes_byte((al_shr(v, int64_t{8}) & int64_t{255})),
+    al_bytes_byte((al_shr(v, int64_t{16}) & int64_t{255})),
+    al_bytes_byte((al_shr(v, int64_t{24}) & int64_t{255}))
+  ));
+}
+
+/// Scan Mach-O 64-bit load commands to locate `LC_SYMTAB` (cmd == 2); returns `(vec symoff nsyms stroff strsize)` or nil.
+// local
+[[nodiscard]] AlVal xal_macho_find_symtab(std::string bs, int64_t off, int64_t rem, int64_t n) {
+  if ((rem <= int64_t{0}) || (al_fx_add(off, int64_t{8}) > n)) {
+    return nullptr;
+  } else {
+    const auto cmd = xal_u32_le(bs, off);
+    const auto csz = xal_u32_le(bs, al_fx_add(off, int64_t{4}));
+    if (csz < int64_t{8}) {
+      return nullptr;
+    } else if ((cmd == int64_t{2}) && (csz >= int64_t{24}) && (al_fx_add(off, int64_t{24}) <= n)) {
+      return std::vector<AlVal>{
+        xal_u32_le(bs, al_fx_add(off, int64_t{8})),
+        xal_u32_le(bs, al_fx_add(off, int64_t{12})),
+        xal_u32_le(bs, al_fx_add(off, int64_t{16})),
+        xal_u32_le(bs, al_fx_add(off, int64_t{20})),
+      };
+    } else {
+      return xal_macho_find_symtab(bs, al_fx_add(off, csz), al_fx_sub(rem, int64_t{1}), n);
+    }
+  }
+}
+
+/// Extract all external defined (`N_SECT | N_EXT`, non-stab, non-private-ext) symbol names from a Mach-O 64-bit symtab.
+// local
+[[nodiscard]] XalStrList xal_macho_collect_ext_syms(std::string bs, int64_t symoff, int64_t i, int64_t nsyms, int64_t stroff, int64_t strsize, int64_t n, XalStrList acc) {
+  if (i >= nsyms) {
+    return acc;
+  } else {
+    const auto eoff = al_fx_add(symoff, al_fx_mul(i, int64_t{16}));
+    if (al_fx_add(eoff, int64_t{16}) > n) {
+      return acc;
+    } else {
+      const auto strx = xal_u32_le(bs, eoff);
+      const auto ntype = al_at(bs, al_fx_add(eoff, int64_t{4}));
+      if ((ntype == int64_t{15}) &&
+        (strx > int64_t{0}) &&
+        (strx < strsize) &&
+        (al_fx_add(stroff, strx) < n)) {
+        const auto s0 = al_fx_add(stroff, strx);
+        const auto lim = al_if((al_fx_add(stroff, strsize) < n), [&]() { return al_fx_add(stroff, strsize); }, [&]() { return n; });
+        const auto nul = al_bytes_find_byte(bs, s0, int64_t{0});
+        const auto s1 = al_if(((nul >= s0) && (nul <= lim)), [&]() { return nul; }, [&]() { return lim; });
+        const auto nm = al_sub(bs, s0, s1);
+        return xal_macho_collect_ext_syms(
+          bs,
+          symoff,
+          al_fx_add(i, int64_t{1}),
+          nsyms,
+          stroff,
+          strsize,
+          n,
+          al_if((al_len(nm) > int64_t{0}), [&]() { return al_cons(nm, acc); }, [&]() { return acc; })
+        );
+      } else {
+        return xal_macho_collect_ext_syms(
+          bs,
+          symoff,
+          al_fx_add(i, int64_t{1}),
+          nsyms,
+          stroff,
+          strsize,
+          n,
+          acc
+        );
+      }
+    }
+  }
+}
+
+/// Lexicographical byte-order comparison `a < b` for BSD `__.SYMDEF SORTED` symbol sorting.
+// local
+[[nodiscard]] bool xal_str_lt_loop(std::string a, std::string b, int64_t i, int64_t na, int64_t nb) {
+  if ((i >= na) && (i >= nb)) {
+    return false;
+  } else if (i >= na) {
+    return true;
+  } else if (i >= nb) {
+    return false;
+  } else if (al_at(a, i) < al_at(b, i)) {
+    return true;
+  } else if (al_at(a, i) > al_at(b, i)) {
+    return false;
+  } else {
+    return xal_str_lt_loop(a, b, al_fx_add(i, int64_t{1}), na, nb);
+  }
+}
+
+/// Insert string `x` into a sorted ascending list of strings (deduplicating exact repeats).
+// local
+[[nodiscard]] XalStrList xal_str_insert_sorted(std::string x, XalStrList xs) {
+  if (al_list_empty(xs)) {
+    return XalStrList{x};
+  } else if (al_equal(x, al_head(xs))) {
+    return xs;
+  } else if (xal_str_lt_loop(x, al_head(xs), int64_t{0}, al_len(x), al_len(al_head(xs)))) {
+    return al_cons(x, xs);
+  } else {
+    return al_cons(al_head(xs), xal_str_insert_sorted(x, al_tail(xs)));
+  }
+}
+
+/// Sort a list of symbol names lexicographically (ascending) for `__.SYMDEF SORTED`.
+// local
+[[nodiscard]] XalStrList xal_str_sort_loop(XalStrList xs, XalStrList acc) {
+  if (al_list_empty(xs)) {
+    return acc;
+  } else {
+    return xal_str_sort_loop(al_tail(xs), xal_str_insert_sorted(al_head(xs), acc));
+  }
+}
+
+/// Extract sorted external defined symbol names from a Mach-O 64-bit object file.
+// local
+[[nodiscard]] XalStrList xal_macho_ext_syms(std::string bs) {
+  const auto n = al_len(bs);
+  const auto ncmds = al_if((n >= int64_t{32}), [&]() { return xal_u32_le(bs, int64_t{16}); }, [&]() { return int64_t{0}; });
+  const auto st = xal_macho_find_symtab(bs, int64_t{32}, ncmds, n);
+  if (al_is_null(st)) {
+    return {};
+  } else {
+    return xal_str_sort_loop(
+      xal_macho_collect_ext_syms(
+        bs,
+        al_at_c<0>(st),
+        int64_t{0},
+        al_at_c<1>(st),
+        al_at_c<2>(st),
+        al_at_c<3>(st),
+        n,
+        {}
+      ),
+      {}
+    );
+  }
+}
+
+/// Right-pad ASCII string `s` with spaces to exact width `w` for deterministic BSD `ar` headers.
+// local
+[[nodiscard]] std::string xal_ar_pad_right(std::string s, int64_t w) {
+  const auto n = al_len(s);
+  if (n >= w) {
+    return al_sub(s, int64_t{0}, w);
+  } else {
+    return xal_ar_pad_right(al_cat(s, " "), w);
+  }
+}
+
+/// Encode one BSD `ar` member header + payload (with even-byte padding).
+// local
+[[nodiscard]] std::string xal_ar_member(std::string name, std::string mode, std::string payload) {
+  const auto sz = al_len(payload);
+  const auto hdr = al_bytes_concat(al_list(
+    xal_ar_pad_right(name, int64_t{16}),
+    xal_ar_pad_right("0", int64_t{12}),
+    xal_ar_pad_right("0", int64_t{6}),
+    xal_ar_pad_right("0", int64_t{6}),
+    xal_ar_pad_right(mode, int64_t{8}),
+    xal_ar_pad_right(al_str(sz), int64_t{10}),
+    "`\n"
+  ));
+  const auto pad = (((sz & int64_t{1}) == int64_t{1}) ? "\n" : "");
+  return al_bytes_concat(al_list(hdr, payload, pad));
+}
+
+/// Build `(ranlib-entries-rev . strtab-parts-rev . strtab-len)` for sorted external symbols pointing at `member-off`.
+// local
+[[nodiscard]] std::tuple<AlVal, AlVal, AlVal> xal_symdef_build_loop(XalStrList syms, int64_t member_off, int64_t strx, XalStrList rl_acc, XalStrList st_acc) {
+  if (al_list_empty(syms)) {
+    return std::make_tuple(al_bytes_concat(al_reverse(rl_acc)), al_bytes_concat(al_reverse(st_acc)), strx);
+  } else {
+    const auto s = al_head(syms);
+    const auto entry = al_bytes_concat(al_list(xal_put_u32_le(strx), xal_put_u32_le(member_off)));
+    const auto s_nul = al_cat(s, al_bytes_byte(int64_t{0}));
+    return xal_symdef_build_loop(
+      al_tail(syms),
+      member_off,
+      al_fx_add(strx, al_len(s_nul)),
+      al_cons(entry, rl_acc),
+      al_cons(s_nul, st_acc)
+    );
+  }
+}
+
+/// Return `k` zero bytes for 8-byte alignment padding in BSD `__.SYMDEF SORTED` tables and `#1/N` names.
+// local
+[[nodiscard]] std::string xal_nul_pad(int64_t k, XalStrList acc) {
+  if (k <= int64_t{0}) {
+    return al_bytes_concat(acc);
+  } else {
+    return xal_nul_pad(al_fx_sub(k, int64_t{1}), al_cons(al_bytes_byte(int64_t{0}), acc));
+  }
+}
+
+/// Pack a single Mach-O arm64 `.o` object into a real Apple/BSD `ar` archive with a `__.SYMDEF SORTED` TOC
+/// and 8-byte aligned 64-bit Mach-O member payload (matching `llvm-ar --format=darwin` and Apple `ld64`).
+// local
+[[nodiscard]] std::string xal_bsd_ar_pack(std::string obj_name, std::string obj_bytes) {
+  const auto syms = xal_macho_ext_syms(obj_bytes);
+  const auto nsyms = al_len(syms);
+  const auto rl_bytes = al_fx_mul(nsyms, int64_t{8});
+  const auto st_raw_len = xal_symdef_strtab_len(syms, int64_t{0});
+  const auto st_pad = (al_fx_sub(int64_t{8}, (st_raw_len & int64_t{7})) & int64_t{7});
+  const auto st_len = al_fx_add(st_raw_len, st_pad);
+  const auto toc_body_len = al_fx_add(int64_t{20}, al_fx_add(int64_t{4}, al_fx_add(rl_bytes, al_fx_add(int64_t{4}, st_len))));
+  const auto obj_off = al_fx_add(int64_t{68}, toc_body_len);
+  const auto name_len = al_len(obj_name);
+  const auto name_min = al_fx_add(name_len, int64_t{1});
+  const auto ext_name_len = al_fx_add(name_min, (al_fx_sub(int64_t{4}, (name_min & int64_t{7})) & int64_t{7}));
+  const auto ext_name_bytes = al_cat(obj_name, xal_nul_pad(al_fx_sub(ext_name_len, name_len), {}));
+  const auto [rl_blob, st_blob, _sl] = xal_symdef_build_loop(syms, obj_off, int64_t{0}, {}, {});
+  const auto toc_name = al_cat("__.SYMDEF SORTED", xal_nul_pad(int64_t{4}, {}));
+  const auto toc_body = al_bytes_concat(al_list(
+    toc_name,
+    xal_put_u32_le(rl_bytes),
+    rl_blob,
+    xal_put_u32_le(st_len),
+    st_blob,
+    xal_nul_pad(st_pad, {})
+  ));
+  const auto m1 = xal_ar_member("#1/20", "0", toc_body);
+  const auto m2 = xal_ar_member(
+    al_cat("#1/", al_str(ext_name_len)),
+    "100644",
+    al_cat(ext_name_bytes, obj_bytes)
+  );
+  return al_bytes_concat(al_list("!<arch>\n", m1, m2));
+}
+
+/// Sum exact NUL-terminated string table bytes across `syms`.
+// local
+[[nodiscard]] int64_t xal_symdef_strtab_len(XalStrList syms, int64_t acc) {
+  if (al_list_empty(syms)) {
+    return acc;
+  } else {
+    return xal_symdef_strtab_len(
+      al_tail(syms),
+      al_fx_add(acc, al_fx_add(al_len(al_head(syms)), int64_t{1}))
+    );
+  }
+}
+
+/// Extract `(mod-names . import-names)` from top-level parsed forms of one source file.
+// local
+[[nodiscard]] std::pair<XalStrList, XalStrList> xal_macho_scan_forms(AlVal forms, XalStrList mods, XalStrList imps) {
+  if (!al_is_pair(forms)) {
+    return std::pair<XalStrList, XalStrList>{al_reverse(mods), al_reverse(imps)};
+  } else {
+    const auto f = al_head(forms);
+    if (al_is_pair(f) && al_is_sym(al_head(f)) && al_is_pair(al_tail(f))) {
+      const auto hn = al_string_downcase(al_str(al_head(f)));
+      if (al_equal(hn, "module") && al_is_sym(al_head(al_tail(f)))) {
+        const auto mn = al_string_downcase(al_str(al_head(al_tail(f))));
+        const auto sub_res = xal_macho_scan_forms(al_tail(al_tail(f)), {}, {});
+        return xal_macho_scan_forms(
+          al_tail(forms),
+          al_cons(mn, mods),
+          al_append(al_tail(sub_res), imps)
+        );
+      } else if (al_equal(hn, "import") && al_is_sym(al_head(al_tail(f)))) {
+        return xal_macho_scan_forms(
+          al_tail(forms),
+          mods,
+          al_cons(al_string_downcase(al_str(al_head(al_tail(f)))), imps)
+        );
+      } else {
+        return xal_macho_scan_forms(al_tail(forms), mods, imps);
+      }
+    } else {
+      return xal_macho_scan_forms(al_tail(forms), mods, imps);
+    }
+  }
+}
+
+/// Parse one source string and return `(mod-names . import-names)` for Mach-O dependency ordering.
+// local
+[[nodiscard]] std::pair<XalStrList, XalStrList> xal_macho_file_meta(std::string src) {
+  const auto pr = al_try_parse_lisp(src);
+  if (al_eq(al_at_c<0>(pr), al_sym("ok"))) {
+    return xal_macho_scan_forms(al_at_c<1>(pr), {}, {});
+  } else {
+    return std::pair<XalStrList, XalStrList>{nullptr, nullptr};
+  }
+}
+
+/// Read a cached per-module metadata entry `(mod-names . import-names)` from `cache-dir`, or nil on miss/corruption.
+// local
+// effects: (!fs-ro !try)
+[[nodiscard]] AlVal xal_macho_read_meta_cache(std::string path, std::string mkey) {
+  const auto raw = xal_read_input(path);
+  if (al_is_null(raw) ||
+    (al_len(raw) < int64_t{74}) ||
+    (!(al_equal(al_sub(raw, int64_t{0}, int64_t{7}), "ALNMM1\n"))) ||
+    (!(al_at(raw, int64_t{71}) == int64_t{10}))) {
+    return nullptr;
+  } else {
+    const auto csum = al_sub(raw, int64_t{7}, int64_t{71});
+    const auto payload = al_sub(raw, int64_t{72}, al_len(raw));
+    const auto want = xal_sha256_hex(al_cat("ALNMM1-SUM\n", mkey, "\n", payload));
+    if (!(al_equal(want, csum))) {
+      return nullptr;
+    } else {
+      const auto pr = al_try_parse_lisp(payload);
+      if (al_eq(al_at_c<0>(pr), al_sym("ok")) &&
+        al_is_pair(al_at_c<1>(pr)) &&
+        al_is_null(al_tail(al_at_c<1>(pr))) &&
+        al_is_pair(al_head(al_at_c<1>(pr)))) {
+        return al_head(al_at_c<1>(pr));
+      } else {
+        return nullptr;
+      }
+    }
+  }
+}
+
+/// Atomically write a key-bound per-module metadata cache entry inside `cache-dir` (mode 0600).
+// local
+// effects: (!io !fs !try)
+[[nodiscard]] AlVal xal_macho_write_meta_cache(std::string path, std::string mkey, std::pair<XalStrList, XalStrList> meta) {
+  const auto payload = al_format_sexp(meta);
+  const auto csum = xal_sha256_hex(al_cat("ALNMM1-SUM\n", mkey, "\n", payload));
+  const auto body = al_cat("ALNMM1\n", csum, "\n", payload);
+  const auto tmp = al_cat(path, ".tmp.", al_str(al_sys_time_ns()));
+  const auto wr = al_try([=]() -> AlVal {
+    return al_and(
+      bytes_write_file(body, tmp, int64_t{384}),
+      [&]() -> AlVal {
+        return sys_rename(tmp, path);
+      }
+    );
+  });
+  if (al_eq(al_at_c<0>(wr), al_sym("ok")) && al_truthy(al_at_c<1>(wr))) {
+    return nullptr;
+  } else {
+    (void)(al_try([=]() -> AlVal {
+      return al_sys_unlink(tmp);
+    }));
+    return nullptr;
+  }
+}
+
+/// Load or parse per-module metadata for every manifest entry, counting genuine parse cache hits and misses.
+// local
+// effects: (!io !fs !try)
+[[nodiscard]] std::tuple<AlVal, AlVal, AlVal, AlVal> xal_macho_load_metas_loop(int64_t idx, int64_t n, std::vector<AlVal> fvec, AlVal src_map, std::string comp_key, std::string cache_dir, std::vector<AlVal> metas_acc, std::unordered_map<std::string, int64_t> mod_owner, int64_t hits, int64_t misses) {
+  if (idx >= n) {
+    return std::make_tuple(al_vec_from_list(al_reverse(metas_acc)), mod_owner, hits, misses);
+  } else {
+    const auto fs = al_at(fvec, idx);
+    const auto fpath = al_at_c<1>(fs);
+    const auto fhash = al_at_c<4>(fs);
+    const auto mkey = xal_hash16_multi(XalStrList{"macho-meta-v1", comp_key, fhash});
+    const auto mpath = xal_path_join(cache_dir, al_cat("mmeta_", mkey, ".meta"));
+    const auto hit = xal_macho_read_meta_cache(mpath, mkey);
+    if (!al_is_null(hit)) {
+      return xal_macho_load_metas_loop(
+        al_fx_add(idx, int64_t{1}),
+        n,
+        fvec,
+        src_map,
+        comp_key,
+        cache_dir,
+        al_cons(hit, metas_acc),
+        xal_macho_reg_mods(al_head(hit), idx, mod_owner),
+        al_fx_add(hits, int64_t{1}),
+        misses
+      );
+    } else {
+      const auto cached = al_if(al_truthy(src_map), [&]() { return al_get(src_map, idx); }, [&]() { return nullptr; });
+      const auto src = al_or(
+        cached,
+        [&]() -> AlVal {
+          return al_or(
+            xal_read_matching_source(fpath, fhash),
+            [&]() -> AlVal {
+              return al_read_file(fpath);
+            }
+          );
+        }
+      );
+      const auto meta = xal_macho_file_meta(src);
+      (void)(xal_macho_write_meta_cache(mpath, mkey, meta));
+      return xal_macho_load_metas_loop(
+        al_fx_add(idx, int64_t{1}),
+        n,
+        fvec,
+        src_map,
+        comp_key,
+        cache_dir,
+        al_cons(meta, metas_acc),
+        xal_macho_reg_mods(al_head(meta), idx, mod_owner),
+        hits,
+        al_fx_add(misses, int64_t{1})
+      );
+    }
+  }
+}
+
+/// Record every module name in `mnames` as provided by manifest index `idx` inside `mod-owner`.
+// local
+[[nodiscard]] std::unordered_map<std::string, int64_t> xal_macho_reg_mods(XalStrList mnames, int64_t idx, std::unordered_map<std::string, int64_t> mod_owner) {
+  if (al_list_empty(mnames)) {
+    return mod_owner;
+  } else {
+    return xal_macho_reg_mods(al_tail(mnames), idx, al_put(mod_owner, al_head(mnames), idx));
+  }
+}
+
+/// Resolve import names of index `idx` to manifest dependency indices (order-independent across the whole manifest).
+// local
+[[nodiscard]] std::vector<int64_t> xal_macho_imp_idxs(XalStrList imps, int64_t self_idx, std::unordered_map<std::string, int64_t> mod_owner, std::vector<int64_t> acc) {
+  if (al_list_empty(imps)) {
+    return al_reverse(acc);
+  } else {
+    const auto owner = al_get(mod_owner, al_head(imps));
+    if ((!al_is_null(owner)) && (!(owner == self_idx))) {
+      return xal_macho_imp_idxs(al_tail(imps), self_idx, mod_owner, al_cons(owner, acc));
+    } else {
+      return xal_macho_imp_idxs(al_tail(imps), self_idx, mod_owner, acc);
+    }
+  }
+}
+
+/// Iterative DFS post-order topological sort over all manifest indices so dependencies always precede importers.
+// local
+[[nodiscard]] std::pair<std::unordered_map<int64_t, bool>, std::vector<int64_t>> xal_macho_topo_dfs(std::vector<AlVal> stack, std::vector<AlVal> metas, std::unordered_map<std::string, int64_t> mod_owner, std::unordered_map<int64_t, bool> visiting, std::unordered_map<int64_t, bool> visited, std::vector<int64_t> order_rev) {
+  if (al_list_empty(stack)) {
+    return std::pair<std::unordered_map<int64_t, bool>, std::vector<int64_t>>{visited, order_rev};
+  } else {
+    const auto fr = al_head(stack);
+    const auto rem = al_tail(stack);
+    const auto tag = al_head(fr);
+    const auto idx = al_tail(fr);
+    if (al_eq(tag, al_sym("done"))) {
+      return xal_macho_topo_dfs(
+        rem,
+        metas,
+        mod_owner,
+        al_del(visiting, idx),
+        al_put(visited, idx, true),
+        al_cons(idx, order_rev)
+      );
+    } else if (al_has(visited, idx) || al_has(visiting, idx)) {
+      return xal_macho_topo_dfs(rem, metas, mod_owner, visiting, visited, order_rev);
+    } else {
+      const auto deps = xal_macho_imp_idxs(al_tail(al_at(metas, idx)), idx, mod_owner, {});
+      const auto st1 = al_cons(al_cons(al_sym("done"), idx), rem);
+      const auto st2 = xal_macho_push_visit(deps, st1);
+      return xal_macho_topo_dfs(
+        st2,
+        metas,
+        mod_owner,
+        al_put(visiting, idx, true),
+        visited,
+        order_rev
+      );
+    }
+  }
+}
+
+/// Push `(cons 'visit idx)` frames onto the DFS stack in reverse so dependencies visit in source order.
+// local
+[[nodiscard]] std::vector<AlVal> xal_macho_push_visit(std::vector<int64_t> idxs, std::vector<AlVal> stack) {
+  if (al_list_empty(idxs)) {
+    return stack;
+  } else {
+    return xal_macho_push_visit(
+      al_tail(idxs),
+      al_cons(al_cons(al_sym("visit"), al_head(idxs)), stack)
+    );
+  }
+}
+
+/// Compute a complete topological ordering of manifest indices `0..n-1`.
+// local
+[[nodiscard]] std::vector<int64_t> xal_macho_topo_all(int64_t i, int64_t n, std::vector<AlVal> metas, std::unordered_map<std::string, int64_t> mod_owner, std::unordered_map<int64_t, bool> visited, std::vector<int64_t> order_rev) {
+  if (i >= n) {
+    return al_reverse(order_rev);
+  } else if (al_has(visited, i)) {
+    return xal_macho_topo_all(al_fx_add(i, int64_t{1}), n, metas, mod_owner, visited, order_rev);
+  } else {
+    const auto res = xal_macho_topo_dfs(
+      std::vector<AlVal>{al_cons(al_sym("visit"), i)},
+      metas,
+      mod_owner,
+      {},
+      visited,
+      order_rev
+    );
+    return xal_macho_topo_all(
+      al_fx_add(i, int64_t{1}),
+      n,
+      metas,
+      mod_owner,
+      al_head(res),
+      al_tail(res)
+    );
+  }
+}
+
+/// Map a list of manifest indices `idxs` to their source paths or hashes from `fstats` vector `fvec`.
+// local
+[[nodiscard]] XalStrList xal_macho_idx_field(std::vector<int64_t> idxs, std::vector<AlVal> fvec, int64_t slot, XalStrList acc) {
+  if (al_list_empty(idxs)) {
+    return al_reverse(acc);
+  } else {
+    return xal_macho_idx_field(
+      al_tail(idxs),
+      fvec,
+      slot,
+      al_cons(al_at(al_at(fvec, al_head(idxs)), slot), acc)
+    );
+  }
+}
+
+/// Build `xa-compile-air-obj-cli` argv for whole-program Mach-O arm64 compilation, forwarding all supported flags.
+// local
+[[nodiscard]] XalStrList xal_macho_obj_argv(std::string comp_bin, std::string tc_mode, std::string in_flag, std::string in_val, std::string out_obj) {
+  const auto b0 = al_list(
+    comp_bin,
+    "--call",
+    "xa-compile-air-obj-cli",
+    "--",
+    "--target",
+    "aarch64-apple-darwin",
+    "--out-obj",
+    out_obj
+  );
+  const auto b1 = al_if(al_truthy(xal_o2_mode_p(tc_mode)), [&]() { return al_append(b0, al_list("-O2")); }, [&]() { return al_append(b0, al_list("-O1")); });
+  const auto b2 = [&]() -> AlVal {
+    if (al_string_find(tc_mode, "strict", int64_t{0}) >= int64_t{0}) {
+      return al_append(b1, al_list("--strict-types"));
+    } else if (al_string_find(tc_mode, "notc", int64_t{0}) >= int64_t{0}) {
+      return al_append(b1, al_list("--no-typecheck"));
+    } else {
+      return b1;
+    }
+  }();
+  const auto b3 = al_if((al_string_find(tc_mode, "verify-ir", int64_t{0}) >= int64_t{0}), [&]() { return al_append(b2, al_list("--verify-ir")); }, [&]() { return b2; });
+  const auto b4 = al_if((al_string_find(tc_mode, "+fp-contract=fast", int64_t{0}) >= int64_t{0}), [&]() { return al_append(b3, al_list("--fp-contract=fast")); }, [&]() { return b3; });
+  const auto lse = xal_a64_lse_dd_flag(tc_mode);
+  const auto b5 = al_if(al_truthy(lse), [&]() { return al_append(b4, al_list(lse)); }, [&]() { return b4; });
+  return al_append(b5, al_list(in_flag, in_val));
+}
+
+/// Join manifest file paths with trailing newlines for temporary ordered compilation manifests.
+// local
+[[nodiscard]] XalStrList xal_macho_man_lines(XalStrList ps, XalStrList acc) {
+  if (al_list_empty(ps)) {
+    return al_reverse(acc);
+  } else {
+    return xal_macho_man_lines(al_tail(ps), al_cons(al_cat(al_head(ps), "\n"), acc));
+  }
+}
+
+/// Encode a list of strings as a JSON array of quoted strings.
+// local
+[[nodiscard]] std::string xal_macho_json_arr(XalStrList xs, XalStrList acc) {
+  if (al_list_empty(xs)) {
+    return al_cat("[", al_bytes_concat(al_reverse(acc)), "]");
+  } else {
+    return xal_macho_json_arr(
+      al_tail(xs),
+      al_cons(al_cat((al_list_empty(acc) ? "" : ", "), xal_json_str(al_head(xs))), acc)
+    );
+  }
+}
+
+/// Derive a safe executable output path for `.darwin-link.json` that never overwrites a `.a` archive.
+// local
+[[nodiscard]] std::string xal_macho_exe_out_path(std::string out_path) {
+  const auto n = al_len(out_path);
+  if ((n > int64_t{2}) && al_equal(al_sub(out_path, al_fx_sub(n, int64_t{2}), n), ".a")) {
+    return al_sub(out_path, int64_t{0}, al_fx_sub(n, int64_t{2}));
+  } else {
+    return al_cat(out_path, ".out");
+  }
+}
+
+/// Build deterministic JSON link plan describing the cached Mach-O `.o` object, BSD archive, and Apple `clang` command.
+// local
+[[nodiscard]] std::string xal_macho_link_plan_json(std::string out_path, std::string obj_path, int64_t parse_hits, int64_t parse_misses, bool obj_hit) {
+  const auto exe_out = xal_macho_exe_out_path(out_path);
+  const auto cmd = al_list("clang", "-arch", "arm64", "-Wl,-dead_strip", obj_path, "-o", exe_out);
+  return al_bytes_concat(al_list(
+    "{\n",
+    "  \"target\": \"aarch64-apple-darwin\",\n",
+    "  \"archive\": ",
+    xal_json_str(out_path),
+    ",\n",
+    "  \"object\": ",
+    xal_json_str(obj_path),
+    ",\n",
+    "  \"exe_out\": ",
+    xal_json_str(exe_out),
+    ",\n",
+    "  \"link_cmd\": ",
+    xal_macho_json_arr(cmd, {}),
+    ",\n",
+    "  \"mod_parse_hits\": ",
+    al_str(parse_hits),
+    ",\n",
+    "  \"mod_parse_misses\": ",
+    al_str(parse_misses),
+    ",\n",
+    "  \"obj_hit\": ",
+    (obj_hit ? "true" : "false"),
+    "\n",
+    "}\n"
+  ));
+}
+
+/// True when running natively on macOS (`uname -s` == "Darwin") so `clang -arch arm64 -Wl,-dead_strip` can link directly.
+// local
+// effects: (!exec !try)
+[[nodiscard]] bool xal_host_darwin_p() {
+  const auto r = al_try([=]() -> AlVal {
+    return al_sys_exec(al_list("/usr/bin/uname", "-s"), "");
+  });
+  return (al_eq(al_at_c<0>(r), al_sym("ok")) &&
+    (al_head(al_at_c<1>(r)) == int64_t{0}) &&
+    (al_string_find(al_head(al_tail(al_at_c<1>(r))), "Darwin", int64_t{0}) >= int64_t{0}));
+}
+
+/// Unlink every file path in `paths`, ignoring missing files.
+// local
+// effects: (!fs !try)
+[[nodiscard]] AlVal xal_macho_unlink_list(XalStrList paths) {
+  if (al_list_empty(paths)) {
+    return nullptr;
+  } else {
+    (void)(al_try([=]() -> AlVal {
+      return al_sys_unlink(al_head(paths));
+    }));
+    return xal_macho_unlink_list(al_tail(paths));
+  }
+}
+
+/// Write scanned `src-map` snapshots (or hash-verified reads) into private `stage-dir` so live source edits cannot poison the Mach-O cache.
+// local
+// effects: (!fs !try)
+[[nodiscard]] std::tuple<AlVal, AlVal> xal_macho_stage_srcs(std::vector<int64_t> idxs, std::vector<AlVal> fvec, AlVal src_map, std::string stage_dir, int64_t out_i, XalStrList acc) {
+  if (al_list_empty(idxs)) {
+    return std::make_tuple(al_reverse(acc), nullptr);
+  } else {
+    const auto midx = al_head(idxs);
+    const auto fs = al_at(fvec, midx);
+    const auto p = al_at_c<1>(fs);
+    const auto fhash = al_at_c<4>(fs);
+    const auto cached = al_if(al_truthy(src_map), [&]() { return al_get(src_map, midx); }, [&]() { return nullptr; });
+    const auto src = al_or(cached, [&]() -> AlVal { return xal_read_matching_source(p, fhash); });
+    if (!al_is_str(src)) {
+      return std::make_tuple(al_reverse(acc), al_cat("Source changed or unreadable during Mach-O staging: ", p));
+    } else {
+      const auto stem = xal_safe_stem(xal_strip_ext(xal_path_basename(p)), "mod");
+      const auto sp = xal_path_join(stage_dir, al_cat("u", al_str(out_i), "_", stem, ".aln"));
+      if (al_truthy(bytes_write_file(src, sp, int64_t{384}))) {
+        return xal_macho_stage_srcs(
+          al_tail(idxs),
+          fvec,
+          src_map,
+          stage_dir,
+          al_fx_add(out_i, int64_t{1}),
+          al_cons(sp, acc)
+        );
+      } else {
+        return std::make_tuple(al_reverse(acc), al_cat("Cannot write staged Mach-O source snapshot: ", sp));
+      }
+    }
+  }
+}
+
+/// Compile or reuse the cached Mach-O arm64 `.o` object using the verified private compiler snapshot
+/// and private staged copies of the scanned `src-map` bytes (eliminating mid-build TOCTOU).
+// local
+// effects: (!io !fs !exec !try)
+[[nodiscard]] std::tuple<AlVal, AlVal, AlVal, AlVal> xal_macho_ensure_obj(std::vector<int64_t> topo_idxs, std::vector<AlVal> fvec, XalStrList ordered_hashes, AlVal src_map, std::vector<AlVal> compiler, std::string tc_mode, std::string cache_dir) {
+  const auto comp_key = al_at_c<1>(compiler);
+  const auto okey = xal_hash16_multi(al_cons("macho-obj-v2", al_cons(comp_key, al_cons("aarch64-apple-darwin", al_cons(tc_mode, ordered_hashes)))));
+  const auto obj_path = xal_path_join(cache_dir, al_cat("macho_", okey, ".o"));
+  const auto sha_path = xal_path_join(cache_dir, al_cat("macho_", okey, ".sha256"));
+  const auto c_obj = xal_read_input(obj_path);
+  const auto c_sha = xal_read_input(sha_path);
+  const auto hit_p = (al_is_str(c_obj) &&
+    al_is_str(c_sha) &&
+    xal_macho_arm64_valid_p(c_obj) &&
+    al_equal(xal_sha256_hex(al_cat("MACHO-OBJ-V2\n", okey, "\n", c_obj)), c_sha));
+  if (al_truthy(hit_p)) {
+    return std::make_tuple(obj_path, c_obj, true, nullptr);
+  } else {
+    const auto snap0 = al_at_c<0>(compiler);
+    const auto comp_bytes = al_vec_get_or(compiler, int64_t{7}, nullptr);
+    const auto comp_bin = [&]() -> AlVal {
+      if (al_is_str(snap0) && (al_len(snap0) > int64_t{0})) {
+        return snap0;
+      } else if (al_is_str(comp_bytes)) {
+        return xal_ensure_cached_compiler_snap(cache_dir, comp_key, comp_bytes);
+      } else {
+        return nullptr;
+      }
+    }();
+    if (al_is_null(comp_bin)) {
+      return std::make_tuple(nullptr, nullptr, nullptr, "Cannot materialize private compiler snapshot for Mach-O build");
+    } else {
+      const auto tmp_tag = al_str(al_sys_time_ns());
+      const auto stage_dir = al_cat(obj_path, ".src.", tmp_tag);
+      if (!al_truthy(al_sys_mkdir(stage_dir))) {
+        return std::make_tuple(nullptr, nullptr, nullptr, al_cat("Cannot create private Mach-O source staging directory: ", stage_dir));
+      } else {
+        const auto [staged_paths, serr] = xal_macho_stage_srcs(topo_idxs, fvec, src_map, stage_dir, int64_t{0}, {});
+        if (al_truthy(serr)) {
+          (void)(xal_macho_unlink_list(staged_paths));
+          (void)(xal_rm_empty_stage(stage_dir));
+          return std::make_tuple(nullptr, nullptr, nullptr, serr);
+        } else {
+          const auto tmp_obj = al_cat(obj_path, ".tmp.", tmp_tag);
+          const auto single_p = (al_is_pair(staged_paths) && al_is_null(al_tail(staged_paths)));
+          const auto tmp_man = al_if(al_truthy(single_p), [&]() { return nullptr; }, [&]() { return al_cat(obj_path, ".man.", tmp_tag); });
+          [[maybe_unused]] const auto _wm = [&]() -> AlVal {
+            if (al_truthy(tmp_man)) {
+              return bytes_write_file(
+                al_bytes_concat(xal_macho_man_lines(staged_paths, {})),
+                tmp_man,
+                int64_t{384}
+              );
+            } else {
+              return nullptr;
+            }
+          }();
+          const auto argv = xal_macho_obj_argv(
+            comp_bin,
+            tc_mode,
+            (al_truthy(tmp_man) ? al_str("--aln-manifest") : al_str("--file")),
+            al_or(tmp_man, [&]() -> AlVal { return al_head(staged_paths); }),
+            tmp_obj
+          );
+          const auto ex = al_sys_exec(argv, "");
+          if (al_truthy(tmp_man)) {
+            (void)(al_sys_unlink(tmp_man));
+          }
+          (void)(xal_macho_unlink_list(staged_paths));
+          (void)(xal_rm_empty_stage(stage_dir));
+          if (!(al_head(ex) == int64_t{0})) {
+            (void)(al_sys_unlink(tmp_obj));
+            return std::make_tuple(nullptr, nullptr, nullptr, al_cat("Mach-O arm64 compile failed: ", al_nth(int64_t{2}, ex), al_head(al_tail(ex))));
+          } else {
+            const auto bs = xal_read_input(tmp_obj);
+            if (!xal_macho_arm64_valid_p(bs)) {
+              (void)(al_sys_unlink(tmp_obj));
+              return std::make_tuple(nullptr, nullptr, nullptr, "Invalid Mach-O arm64 object emitted");
+            } else {
+              const auto dig = xal_sha256_hex(al_cat("MACHO-OBJ-V2\n", okey, "\n", bs));
+              const auto tmp_sha = al_cat(sha_path, ".tmp.", tmp_tag);
+              (void)(sys_rename(tmp_obj, obj_path));
+              (void)(bytes_write_file(dig, tmp_sha, int64_t{384}));
+              (void)(sys_rename(tmp_sha, sha_path));
+              return std::make_tuple(obj_path, bs, nullptr, nullptr);
+            }
+          }
+        }
+      }
+    }
+  }
+}
+
+/// Incremental Mach-O frontend + object cache builder for `--target aarch64-apple-darwin`.
+/// Caches per-module metadata/parse results + whole-program Mach-O `.o` object, and emits a valid
+/// Apple/BSD `__.SYMDEF SORTED` `.a` archive + `.darwin-link.json` (or links directly on macOS).
+// effects: (!io !fs !exec !actors !try)
+[[nodiscard]] std::tuple<AlVal, AlVal> xal_build_macho_manifest(std::string manifest_path, std::string out_path, std::vector<AlVal> compiler, std::string cache_dir, XalIntPair wb_pair, int64_t t_tot0) {
+  const auto nw = al_if((al_head(wb_pair) <= int64_t{0}), [&]() { return int64_t{4}; }, [&]() { return al_head(wb_pair); });
+  const auto comp_key = al_at_c<1>(compiler);
+  const auto compiler_label = al_at_c<2>(compiler);
+  const auto stage_info = al_vec_get_or(compiler, int64_t{8}, nullptr);
+  const auto pre_upaths = al_vec_get_or(compiler, int64_t{9}, nullptr);
+  const auto tc_mode = al_vec_get_or(compiler, int64_t{10}, "");
+  const auto acr_m = xal_acr_mode_of(tc_mode);
+  const auto t_scan0 = al_sys_time_ns();
+  if (!(al_equal(acr_m, ""))) {
+    return xal_fail_staged(
+      stage_info,
+      "--acr / --acr-coop is not supported on --target aarch64-apple-darwin in alien-link"
+    );
+  } else {
+    const auto [user_paths, merr] = [&]() -> std::tuple<AlVal, AlVal> {
+      if (al_truthy(pre_upaths)) {
+        return std::make_tuple(pre_upaths, nullptr);
+      } else {
+        return xal_read_manifest(manifest_path);
+      }
+    }();
+    if (al_truthy(merr)) {
+      return xal_fail_staged(stage_info, merr);
+    } else {
+      const auto [fstats, src_map, ferr] = xal_hash_all_sources_with_srcs(user_paths, nw);
+      if (al_truthy(ferr)) {
+        return xal_fail_staged(stage_info, ferr);
+      } else {
+        const auto fvec = al_vec_from_list(fstats);
+        const auto n_user = al_len(fvec);
+        const auto [metas, mod_owner, parse_hits, parse_misses] = xal_macho_load_metas_loop(
+          int64_t{0},
+          n_user,
+          fvec,
+          src_map,
+          comp_key,
+          cache_dir,
+          {},
+          {},
+          int64_t{0},
+          int64_t{0}
+        );
+        const auto scan_ns = al_fx_sub(al_sys_time_ns(), t_scan0);
+        const auto t_comp0 = al_sys_time_ns();
+        const auto topo_idxs = xal_macho_topo_all(int64_t{0}, n_user, metas, mod_owner, {}, {});
+        const auto ord_hashes = xal_macho_idx_field(topo_idxs, fvec, int64_t{4}, {});
+        const auto [obj_path, obj_bytes, obj_hit, oerr] = xal_macho_ensure_obj(topo_idxs, fvec, ord_hashes, src_map, compiler, tc_mode, cache_dir);
+        if (al_truthy(oerr)) {
+          return xal_fail_staged(stage_info, oerr);
+        } else {
+          const auto comp_ns = al_fx_sub(al_sys_time_ns(), t_comp0);
+          const auto t_lnk0 = al_sys_time_ns();
+          const auto is_ar_out = ((al_len(out_path) >= int64_t{2}) &&
+            al_equal(al_sub(out_path, al_fx_sub(al_len(out_path), int64_t{2}), al_len(out_path)), ".a"));
+          const auto use_darwin_ld = (xal_host_darwin_p() && (!al_truthy(is_ar_out)));
+          const auto plan_p = al_cat(out_path, ".darwin-link.json");
+          const auto link_err = [&]() -> AlVal {
+            if (al_truthy(use_darwin_ld)) {
+              const auto lx = al_sys_exec(al_list("clang", "-arch", "arm64", "-Wl,-dead_strip", obj_path, "-o", out_path), "");
+              if (al_head(lx) == int64_t{0}) {
+                return nullptr;
+              } else {
+                return al_cat("clang arm64 link failed: ", al_nth(int64_t{2}, lx));
+              }
+            } else {
+              const auto ar_bytes = xal_bsd_ar_pack("app.o", obj_bytes);
+              const auto tmp_ar = al_cat(out_path, ".tmp.", al_str(al_sys_time_ns()));
+              const auto plan_json = xal_macho_link_plan_json(
+                out_path,
+                obj_path,
+                parse_hits,
+                parse_misses,
+                al_truthy(obj_hit)
+              );
+              const auto tmp_pl = al_cat(plan_p, ".tmp.", al_str(al_sys_time_ns()));
+              if (al_truthy(bytes_write_file(ar_bytes, tmp_ar, int64_t{420})) &&
+                al_truthy(sys_rename(tmp_ar, out_path))) {
+                if (al_truthy(bytes_write_file(plan_json, tmp_pl, int64_t{420})) &&
+                  al_truthy(sys_rename(tmp_pl, plan_p))) {
+                  return nullptr;
+                } else {
+                  (void)(al_sys_unlink(tmp_pl));
+                  return al_cat("Cannot write Darwin link plan: ", plan_p);
+                }
+              } else {
+                (void)(al_sys_unlink(tmp_ar));
+                return al_cat("Cannot write Mach-O archive: ", out_path);
+              }
+            }
+          }();
+          if (al_truthy(link_err)) {
+            return xal_fail_staged(stage_info, link_err);
+          } else {
+            const auto lnk_ns = al_fx_sub(al_sys_time_ns(), t_lnk0);
+            const auto tot_ns = al_fx_sub(al_sys_time_ns(), t_tot0);
+            const auto out_bs = al_or(xal_read_input(out_path), [&]() -> AlVal { return ""; });
+            const auto out_sz = al_len(out_bs);
+            (void)(xal_cleanup_stage_info(stage_info));
+            return std::make_tuple(std::vector<AlVal>{
+              out_path,
+              manifest_path,
+              compiler_label,
+              cache_dir,
+              n_user,
+              n_user,
+              nullptr,
+              parse_hits,
+              parse_misses,
+              parse_hits,
+              parse_misses,
+              obj_hit,
+              nullptr,
+              al_fx_div(al_fx_add(scan_ns, int64_t{50000}), int64_t{100000}),
+              al_fx_div(al_fx_add(comp_ns, int64_t{50000}), int64_t{100000}),
+              int64_t{0},
+              al_fx_div(al_fx_add(lnk_ns, int64_t{50000}), int64_t{100000}),
+              al_fx_div(al_fx_add(tot_ns, int64_t{50000}), int64_t{100000}),
+              out_sz,
+              al_len(obj_bytes),
+              int64_t{0},
+              int64_t{0},
+              int64_t{0},
+              int64_t{0},
+              int64_t{0},
+              "aarch64-apple-darwin",
+              al_if(al_truthy(use_darwin_ld), [&]() { return ""; }, [&]() { return plan_p; }),
+            }, nullptr);
+          }
+        }
+      }
+    }
+  }
 }
 
