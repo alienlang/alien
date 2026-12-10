@@ -2,7 +2,7 @@
 <html lang="en">
 <head>
   <meta charset="utf-8" />
-  <meta http-equiv="Content-Security-Policy" content="default-src 'none'; script-src 'self' 'wasm-unsafe-eval'; style-src 'self'; connect-src 'self'; worker-src 'self'; img-src 'none'; font-src 'none'; base-uri 'none'; form-action 'none'; object-src 'none'" />
+  <meta http-equiv="Content-Security-Policy" content="default-src 'none'; script-src 'self' 'wasm-unsafe-eval'; style-src 'self'; connect-src 'self'; worker-src 'self'; img-src 'self' blob: data:; font-src 'none'; base-uri 'none'; form-action 'none'; object-src 'none'" />
   <meta name="referrer" content="no-referrer" />
   <meta name="viewport" content="width=device-width, initial-scale=1, viewport-fit=cover" />
   <title>AlienOS Shell (Zero-Server T3-Wasm)</title>
@@ -24,10 +24,12 @@
         <button id="btn-photo-picker" class="ctrl-btn" type="button">Photo Picker</button>
         <button id="btn-camera" class="ctrl-btn" type="button">Camera</button>
         <button id="btn-audio-chime" class="ctrl-btn" type="button">Chime</button>
+        <button id="btn-stats-hud" class="ctrl-btn" type="button" aria-pressed="false">Stats</button>
         <button id="btn-sys-menu" class="ctrl-btn" type="button">SAK Menu</button>
         <button id="btn-lock-sak" class="ctrl-btn ctrl-btn-warn" type="button">Lock / SAK</button>
       </div>
       <span id="shell-status" class="shell-status" aria-live="polite">Locked</span>
+      <span id="telemetry-hud" class="telemetry-hud" hidden aria-live="off"></span>
     </header>
     <div id="canvas-stage" class="canvas-stage">
       <canvas id="desktop-canvas" class="desktop-canvas" tabindex="0" aria-label="AlienOS Shell Display"></canvas>
