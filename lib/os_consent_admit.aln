@@ -8,7 +8,7 @@
     os-consent-ledger-new os-consent-admit-app os-consent-admit-sys os-consent-bind-owner-handle
     os-consent-mark-unavailable os-consent-present os-consent-disarm os-consent-rearm-ready
     os-consent-picker-export-tile os-consent-picker-select-tile os-consent-confirm
-    os-consent-complete os-consent-admit-inspector-revoke)
+    os-consent-complete os-consent-admit-inspector-revoke os-consent-admit-vault)
 
   (import os_consent_state :as st)
   (import os_consent_ops :as op)
@@ -632,4 +632,62 @@
                            (st/uiconsentledger-cooldowns lg1) (st/uiconsentledger-streaks lg1)
                            (cons now-ms recent) (st/uiconsentledger-owner-handles lg1)
                            (st/uiconsentledger-req-handles lg1) (st/uiconsentledger-scanout lg1))))
-               (res/Ok (st/make-uiadmitout lg2 t 0 0 (st/uiadmitout-consent-id ao)))))))))))
+               (res/Ok (st/make-uiadmitout lg2 t 0 0 (st/uiadmitout-consent-id ao))))))))))
+  ;; Admit a vault SYSTEM-ACTION(16) confirmation for SYSTGT-VAULT-LEASE(6) or SYSTGT-VAULT-ACTION(7).
+  ;; Enforces per-requester cooldown (10s..60s on deny), <= 3/min vault sub-budget within global-max (6/min),
+  ;; and binds consumer-dom = 18 (vaultd) while preserving full live presentation/arming evidence (PREREQ-SHELL).
+  (def os-consent-admit-vault ((lg st/UiConsentLedger) (req-dom i64) (req-gen i64) (sys-req-id i64)
+                               (action-digest str) (tgt-kind i64) (tgt-a i64) (tgt-b i64) (tgt-c i64)
+                               (tgt-digest str) (consumer-epoch i64) (receipt-slot i64)
+                               (page-visible bool) (now-ms i64) (timeout-ms i64)
+                               (vault-recent-count i64) (global-max i64))
+      -> (res/Result st/UiAdmitOut str)
+    (let* ((sa (st/uiconsentledger-scanout lg))
+           (recent (st/prune-recent (st/uiconsentledger-recent-admits lg) now-ms nil))
+           (cd (if (has (st/uiconsentledger-cooldowns lg) req-dom)
+                 (get (st/uiconsentledger-cooldowns lg) req-dom) 0)))
+      (cond
+        ((or (st/os-consent-quarantined-p sa) (st/scanoutauthority-framed-ro sa) (st/os-consent-locked-p sa))
+         (res/Err "ERR_STATE: desktop fenced or locked"))
+        ((and (not (fx= tgt-kind (st/SYSTGT-VAULT-LEASE)))
+              (not (fx= tgt-kind (st/SYSTGT-VAULT-ACTION))))
+         (res/Err "ERR_ARG: tgt-kind must be SYSTGT-VAULT-LEASE(6) or SYSTGT-VAULT-ACTION(7)"))
+        ((or (not (ui/os-ui-valid-id-p req-dom)) (not (ui/os-ui-valid-id-p req-gen))
+             (not (ui/os-ui-valid-id-p sys-req-id)) (fx<= (len action-digest) 0)
+             (not (ui/os-ui-valid-id-p consumer-epoch)) (not (ui/os-ui-valid-id-p receipt-slot))
+             (not (ui/os-ui-valid-ts-p now-ms)))
+         (res/Err "ERR_ARG: invalid vault confirmation parameters"))
+        ((not (null (st/uiconsentledger-active lg)))
+         (res/Err "ERR_STATE: another consent record is pending"))
+        ((fx< now-ms cd)
+         (res/Err "ERR_BUSY: requester under vault consent cooldown"))
+        ((or (fx>= vault-recent-count 3) (fx>= (len recent) global-max))
+         (res/Err "ERR_BUSY: vault consent rate budget exceeded"))
+        ((not (ui/os-ui-consent-admit-core (st/REQ-CLASS-SYSTEM) 1 (ui/HOLDER-DISPLAY) 0 1 1
+                                           (st/CONSENT-SYSTEM-ACTION) 0 1 0 0 1 0 now-ms 0
+                                           (if page-visible 1 0) 0))
+         (res/Err "ERR_RIGHTS: vault confirmation denied by Root 12"))
+        (t
+         (let* ((cid (st/uiconsentledger-next-consent-id lg))
+                (dl (st/add-ts now-ms timeout-ms))
+                (rec (st/make-consentrecord
+                       cid (st/CONSENT-SYSTEM-ACTION) (st/REQ-CLASS-SYSTEM) (st/LEDGER-PENDING)
+                       (st/uiconsentledger-display-epoch lg) (st/uiconsentledger-boot-id lg)
+                       req-dom req-gen 1 1 14 1 1 (st/ARM-DISARMED)
+                       0 0 0 0 now-ms dl 0 0 0 1 1 ""
+                       0 0 0 0 "" 0 0 0 0 0 0 "" 0 ""
+                       0 0 sys-req-id action-digest (vec) 0 0 "" nil
+                       tgt-kind tgt-a tgt-b tgt-c tgt-digest 18 consumer-epoch receipt-slot
+                       (st/uiconsentledger-display-epoch lg) 0 0 nil nil 0 0))
+                (lg1 (st/make-uiconsentledger
+                       (st/uiconsentledger-boot-id lg) (st/uiconsentledger-display-epoch lg)
+                       (st/uiconsentledger-cooldown-base-ms lg) (fx+ cid 1)
+                       (st/uiconsentledger-next-ticket-id lg) (st/uiconsentledger-next-receipt-id lg)
+                       (st/uiconsentledger-next-owner-handle lg) (st/uiconsentledger-next-ep-handles lg)
+                       rec (map) nil (st/uiconsentledger-tickets lg) (st/uiconsentledger-outcomes lg)
+                       (st/uiconsentledger-receipts lg) (st/uiconsentledger-history lg)
+                       (st/uiconsentledger-cooldowns lg) (st/uiconsentledger-streaks lg)
+                       (cons now-ms recent) (st/uiconsentledger-owner-handles lg)
+                       (st/uiconsentledger-req-handles lg) sa)))
+           (res/Ok (st/make-uiadmitout lg1 t 0 0 cid)))))))
+)

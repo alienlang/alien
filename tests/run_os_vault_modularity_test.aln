@@ -81,6 +81,17 @@
            (b2 (chk b1 (fx= (at rc 0) 0) (cat p " --caps none --strict-types"))))
       (check-pure-modules-loop (cdr ms) b2))))
 
+;; Check lib/os_vault_*.aln modules importing os_consent/os_net_http1_codec for LOC <= 2000 and --caps none.
+(def- check-caps-modules-loop ((ms (list str)) (b (pair i64 i64))) -> (pair i64 i64) (!io !fs-ro !exec)
+  (if (null ms) b
+    (let* ((p (car ms))
+           (loc (len (s/split-lines (read-file p))))
+           (rc (sh/exec-cmd (list "./build/alien" "--caps" "none" "--check-only"
+                                  "--lib-dir" "lib" "--file" p) ""))
+           (b1 (chk b (fx<= loc 2000) (cat p " LOC=" (str loc) " <= 2000")))
+           (b2 (chk b1 (fx= (at rc 0) 0) (cat p " --caps none"))))
+      (check-caps-modules-loop (cdr ms) b2))))
+
 ;; CLI entry point for tests/run_os_vault_modularity_test.aln.
 (def xa-cli-main () -> i64 (!io !fs !fs-ro !exec !try)
   (let* ((b0 (cons 0 0))
@@ -89,7 +100,14 @@
                           "lib/os_vault_abi.aln"
                           "lib/os_vault_profiles.aln"
                           "lib/os_vault_store.aln"))
-         (b1 (check-pure-modules-loop pure-mods b0))
+         (caps-mods (list "lib/os_vault_lease.aln"
+                          "lib/os_vault_broker.aln"
+                          "lib/os_vault_browser.aln"
+                          "lib/os_vault_net.aln"
+                          "lib/os_vault_net_host.aln"
+                          "lib/os_vault_app_sink.aln"))
+         (b1a (check-pure-modules-loop pure-mods b0))
+         (b1 (check-caps-modules-loop caps-mods b1a))
          ;; 0 B transitive vault closure across Stage1, T0/T1/T1-Enc/T1-TLS/T1-UDP, and Browser-Cold.
          (b2 (check-zero-vault-entry b1 "examples/alien_os/boot_stage1/stage1.aln" "Stage1"))
          (b3 (check-zero-vault-entry b2 "lib/os_boot_access.aln" "T0-boot"))
