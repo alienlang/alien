@@ -1,0 +1,23 @@
+;;; examples/games/alien_os_launcher/alien_games_arcade_app.aln -- Optional one-way AlienOS Desktop Arcade adapter.
+;;;
+;;; Strictly one-way dependency (zero lib/os_* imports in lib/game/ or game cores, TC1-clean: zero os_display_paint).
+;;; Exposes pure catalog metadata and window-mount descriptors for all 5 AlienGames Wasm32 titles so AlienOS Desktop
+;;; can launch any game inside a TCB-owned window canvas without coupling AlienGames to AlienOS.
+
+(module alien_games_arcade_app
+  (export ArcadeEntry make-arcadeentry arcadeentry-id arcadeentry-title arcadeentry-wasm-path
+          arcadeentry-width arcadeentry-height arcade-catalog arcade-entry-count)
+
+  (struct ArcadeEntry
+    (id str) (title str) (wasm-path str) (width i64) (height i64))
+
+  (def arcade-catalog () -> (list ArcadeEntry)
+    (list
+      (make-arcadeentry "saucer_breaker" "Saucer Breaker" "games/saucer_breaker/saucer_breaker.wasm" 360 640)
+      (make-arcadeentry "nebula_drop" "Nebula Drop" "games/nebula_drop/nebula_drop.wasm" 360 640)
+      (make-arcadeentry "swarm_gliese" "Swarm of Gliese" "games/swarm_gliese/swarm_gliese.wasm" 360 640)
+      (make-arcadeentry "kepler_dash" "Kepler Dash" "games/kepler_dash/kepler_dash.wasm" 360 640)
+      (make-arcadeentry "titan_defense" "Titan Defense" "games/titan_defense/titan_defense.wasm" 360 640)))
+
+  (def arcade-entry-count () -> i64 5)
+)

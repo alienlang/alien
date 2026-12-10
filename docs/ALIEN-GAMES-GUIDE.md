@@ -34,6 +34,19 @@ All showcase games share the 6 Alien worlds (Europa, Mars, Kepler, Pandora, Tita
 - **Nebula Drop (`examples/games/nebula_drop/`):** Suika-style orbital gravity-well merger across 10 expressive Alien tiers (Spore, Jelly, Ice Comet, Mini-Zorp, Blue Ramen, Twin Moon, Ringed Titan, Europa Giant, Alien Core, Cosmic Supernova) powered by deterministic 48-orb 2D circle physics (`lib/game/collide.aln`) and ascending harmonic `audio_rt` chimes.
 - **Swarm of Gliese (`examples/games/swarm_gliese/`):** Pilot Nova's Hover-Pod against waves of Xeno-Drones, Plasma Beetles, and Void Asteroids using auto-aiming Parenthesis Arc Boomerangs, Orbiting Moon Shields, Antenna Tesla Zap, and magnetic Star-Shard XP level-ups.
 - **Kepler Dash (`examples/games/kepler_dash/`):** One-thumb swipe procedural Alien roguelite across neon Kepler Night-Market and Europa Ice-Cavern sectors (`lib/game/procgen.aln` + `lib/pathfind_grid.aln` A* patrolling Security Probes, Star-Map Relics, Blue Ramen Bowls, Warp Portals, and Phase-Shield bursts).
+- **Titan Defense (`examples/games/titan_defense/`):** Live-codeable Alien Tower Defense on Titan's methane canyons. Build Plasma Turrets, Cryo Pylons, and chain-lightning Tesla Coils across an A* path-validated `9x13` tactical grid, edit turret scripts mid-wave via `AGMP v1`, and share zero-server `?agmp=` live-mod links.
+
+<p align="center">
+  <img src="assets/alien-games-showcase.gif" alt="AlienGames live 60 Hz Wasm32 arcade showcase: Saucer Breaker, Swarm of Gliese, and Titan Defense" width="640" />
+</p>
+
+<p align="center">
+  <picture>
+    <source media="(prefers-color-scheme: dark)" srcset="assets/alien-games-arch-dark.svg" />
+    <source media="(prefers-color-scheme: light)" srcset="assets/alien-games-arch.svg" />
+    <img src="assets/alien-games-arch.svg" alt="AlienGames Architecture" width="420" />
+  </picture>
+</p>
 
 ## Native Mobile & Desktop Hosts
 
@@ -48,7 +61,8 @@ The same pure game modules compile directly to native `arm64` object files along
 
 In addition to the local unsigned mutator drawer inside each game, an isolated opt-in runner (`ext/game/web/live_remote.html`, deployed at `/games/live-remote/`) supports signed remote `.aln` streams and prompt-driven live mutations without weakening the static `connect-src 'self'` CSP of the main showcase pages:
 
-- **Canonical Ed25519 Signed Framing (`lib/game/agmp_remote.aln`, `ext/game/web/game_remote_stream.mjs`):** Verifies `"AGMP1\x00" || u32le(len(game_id)) || game_id || u64le(session_id) || u64le(seq) || u32le(len(src)) || src` against a pinned Ed25519 public key, enforcing a client-minted random 64-bit `client_session_id` and strict monotonic `seq > last_accepted_seq` anti-replay protection before compilation.
+- **Canonical Ed25519 Signed Framing (`lib/game/agmp_remote.aln`, `ext/game/web/game_remote_stream.mjs`, `tools/scripts/alien-games-mutator-srv.aln`):** Verifies `"AGMP1\x00" || u32le(len(game_id)) || game_id || u64le(session_id) || u64le(seq) || u32le(len(src)) || src` against a pinned Ed25519 public key, enforcing a client-minted random 64-bit `client_session_id` and strict monotonic `seq > last_accepted_seq` anti-replay protection before compilation. Includes an AI Dungeon Master mode that reacts to live telemetry every 3.5 seconds with signed rules.
+- **Zero-Server Shareable Replay & Live-Mod Links (`ext/game/web/alien_game_host.mjs`):** Encode custom `AGMP v1` rules into `?agmp=` URLs and deterministic input replays into `?replay=` URLs with zero backend servers.
 
 ## Live Mid-Gameplay Code Mutation (`AGMP v1`)
 

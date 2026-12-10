@@ -43,6 +43,7 @@
       </div>
       <div style="display:flex;flex-wrap:wrap;gap:6px;margin-bottom:6px;">
         <button class="ag-btn" id="btnSignTest">Run Ed25519 Signed Loopback</button>
+        <button class="ag-btn" id="btnAiDm" style="background:rgba(168,85,247,.2);border-color:#c084fc;color:#e9d5ff;">AI Dungeon Master: Off</button>
         <button class="ag-btn" id="btnClear">Reset Defaults</button>
       </div>
       <textarea id="agmpCode" rows="4" spellcheck="false" style="width:100%;box-sizing:border-box;background:#070d1b;color:#d6f7ff;border:1px solid rgba(0,240,255,.25);border-radius:8px;padding:8px;font:12px/1.35 ui-monospace,monospace;">(progn
@@ -69,6 +70,7 @@
     const promptInput = document.getElementById('promptInput');
     const btnGen = document.getElementById('btnGen');
     const btnSignTest = document.getElementById('btnSignTest');
+    const btnAiDm = document.getElementById('btnAiDm');
     const btnClear = document.getElementById('btnClear');
     const agmpCode = document.getElementById('agmpCode');
     const agmpMs = document.getElementById('agmpMs');
@@ -78,14 +80,21 @@
     const GAMES = [
       { id: 'saucer_breaker', title: 'Saucer Breaker', url: '../saucer_breaker/saucer_breaker.wasm' },
       { id: 'swarm_gliese', title: 'Swarm of Gliese', url: '../swarm_gliese/swarm_gliese.wasm' },
+      { id: 'titan_defense', title: 'Titan Defense', url: '../titan_defense/titan_defense.wasm' },
     ];
-    let gameIdx = 0;
+    let gameIdx = 0, loadEpoch = 0, booting = false;
+    let aiDmOn = false, aiDmLastMs = 0;
     const host = new AlienGameHost({ canvas, virtualW: 360, virtualH: 640 });
-    let mutWorker = null, mutReady = false, mutActive = false, mutBusy = false, mutReqId = 0;
+    let mutWorker = null, mutReady = false, mutActive = false, mutBusy = false, mutReqId = 0, latestCompileId = 0;
     let pendingAgov = null;
 
     function promptToAln(prompt, gameId) {
       const p = prompt.toLowerCase();
+      if (gameId === 'titan_defense') {
+        const rate = p.includes('fast') || p.includes('turbo') ? '8.0' : '5.0';
+        const rng = p.includes('sniper') || p.includes('wide') ? '300.0' : '210.0';
+        return `(progn\n  (set-param 0 ${rate})\n  (set-param 1 ${rng})\n  (set-param 4 5.0)\n  (set-param 8 2.0))`;
+      }
       if (gameId === 'swarm_gliese') {
         const rate = p.includes('fast') || p.includes('rapid') ? '18.0' : '10.0';
         const moons = p.includes('moon') || p.includes('shield') ? '6.0' : '4.0';
@@ -109,6 +118,7 @@
           const m = ev.data || {};
           if (m.type === 'ready') { mutReady = true; resolve(); }
           else if (m.type === 'compile_res') {
+            if (m.id !== latestCompileId) return;
             if (m.ok) {
               mutActive = true;
               agmpMs.textContent = `${m.totalMs.toFixed(2)} ms`;
@@ -129,7 +139,8 @@
       modeBadge.textContent = badge;
       agmpCode.value = src;
       await ensureWorker();
-      mutWorker.postMessage({ type: 'compile', id: ++mutReqId, source: src });
+      latestCompileId = ++mutReqId;
+      mutWorker.postMessage({ type: 'compile', id: latestCompileId, source: src });
     }
 
     let loopSeq = 0n;
@@ -141,28 +152,35 @@
       applySource(src, 'Local Unsigned Sandbox');
     });
 
-    btnSignTest.addEventListener('click', async () => {
+    btnAiDm.addEventListener('click', () => {
+      aiDmOn = !aiDmOn;
+      btnAiDm.textContent = aiDmOn ? 'AI Dungeon Master: ON' : 'AI Dungeon Master: Off';
+      aiDmLastMs = 0;
+      if (aiDmOn) agmpStatus.textContent = 'AI Dungeon Master active: watching telemetry and streaming signed AGMP1 rules every 3.5s!';
+    });
+
+    async function runSignedFrame(src, label) {
       const g = GAMES[gameIdx];
-      try {
-        if (!demoKeyPair) {
-          demoKeyPair = await crypto.subtle.generateKey({ name: 'Ed25519' }, true, ['sign', 'verify']);
-          demoGate = new Agmp1StreamGate(g.id, demoKeyPair.publicKey);
-        }
-        if (demoGate.gameId !== g.id) {
-          demoGate = new Agmp1StreamGate(g.id, demoKeyPair.publicKey);
-          loopSeq = 0n;
-        }
-        const nextSeq = ++loopSeq;
-        const src = agmpCode.value;
-        const msg = buildAgmp1CanonicalMsg(g.id, demoGate.clientSessionId, nextSeq, src);
-        const sig = new Uint8Array(await crypto.subtle.sign({ name: 'Ed25519' }, demoKeyPair.privateKey, msg));
-        const res = await demoGate.verifyEnvelope({ game_id: g.id, session_id: demoGate.clientSessionId, seq: nextSeq, src, sig });
-        if (!res.ok) { agmpStatus.textContent = `Ed25519 gate rejected: ${res.reason}`; return; }
-        seqPill.textContent = `Seq ${nextSeq}`;
-        await applySource(res.src, `Ed25519 Verified Stream (seq=${nextSeq})`);
-      } catch (err) {
-        agmpStatus.textContent = `Ed25519 browser WebCrypto note: ${err.message || err}`;
+      if (!demoKeyPair) {
+        demoKeyPair = await crypto.subtle.generateKey({ name: 'Ed25519' }, true, ['sign', 'verify']);
+        demoGate = new Agmp1StreamGate(g.id, demoKeyPair.publicKey);
       }
+      if (demoGate.gameId !== g.id) {
+        demoGate = new Agmp1StreamGate(g.id, demoKeyPair.publicKey);
+        loopSeq = 0n;
+      }
+      const nextSeq = ++loopSeq;
+      const msg = buildAgmp1CanonicalMsg(g.id, demoGate.clientSessionId, nextSeq, src);
+      const sig = new Uint8Array(await crypto.subtle.sign({ name: 'Ed25519' }, demoKeyPair.privateKey, msg));
+      const res = await demoGate.verifyEnvelope({ game_id: g.id, session_id: demoGate.clientSessionId, seq: nextSeq, src, sig });
+      if (!res.ok) { agmpStatus.textContent = `Ed25519 gate rejected: ${res.reason}`; return; }
+      seqPill.textContent = `Seq ${nextSeq}`;
+      await applySource(res.src, `${label} (Ed25519 seq=${nextSeq})`);
+    }
+
+    btnSignTest.addEventListener('click', async () => {
+      try { await runSignedFrame(agmpCode.value, 'Ed25519 Verified Stream'); }
+      catch (err) { agmpStatus.textContent = `Ed25519 browser WebCrypto note: ${err.message || err}`; }
     });
 
     btnClear.addEventListener('click', () => {
@@ -171,12 +189,17 @@
     });
 
     async function loadGame(idx) {
+      const ep = ++loadEpoch;
+      booting = true;
       gameIdx = idx % GAMES.length;
       const g = GAMES[gameIdx];
       btnSwitchGame.textContent = `Game: ${g.title}`;
-      mutActive = false; pendingAgov = null;
+      mutActive = false; latestCompileId = 0; pendingAgov = null;
       const resp = await fetch(g.url);
-      await host.boot(new Uint8Array(await resp.arrayBuffer()), `${g.id}-v1`);
+      const bytes = new Uint8Array(await resp.arrayBuffer());
+      if (ep !== loadEpoch) return;
+      await host.boot(bytes, `${g.id}-v1`);
+      if (ep === loadEpoch) booting = false;
     }
 
     btnSwitchGame.addEventListener('click', () => loadGame(gameIdx + 1));
@@ -188,8 +211,20 @@
         const dtMs = Math.min(100, Math.max(0, now - lastTs)); lastTs = now;
         fpsF++; fpsA += dtMs;
         if (fpsA >= 500) { fpsPill.textContent = `${Math.round((fpsF * 1000) / fpsA)} FPS`; fpsF = 0; fpsA = 0; }
+        if (booting) { requestAnimationFrame(tick); return; }
         const ovr = pendingAgov; pendingAgov = null;
-        await host.stepAndRender({ keysDown: 0, keysPressed: host.lastTick === 2 ? 16 : 0, vw: 360, vh: 640 }, Math.round(dtMs * 1000), ovr);
+        const f = await host.stepAndRender({ keysDown: 0, keysPressed: host.lastTick === 2 ? 16 : 0, vw: 360, vh: 640 }, Math.round(dtMs * 1000), ovr);
+        if (f) host.render(f);
+        if (aiDmOn && (now - aiDmLastMs >= 3500)) {
+          aiDmLastMs = now;
+          const tel = host.readTelemetry();
+          const score = tel ? tel[1] : 0;
+          const g = GAMES[gameIdx];
+          const dmSrc = g.id === 'titan_defense'
+            ? `(progn (set-param 0 ${(4.5 + (score % 5)).toFixed(1)}) (set-param 1 230.0) (set-param 4 4.0))`
+            : promptToAln(score > 100 ? 'fast wave turbo' : 'wide plasma shield', g.id);
+          runSignedFrame(dmSrc, 'AI Dungeon Master').catch(() => {});
+        }
         if (mutActive && mutReady && mutWorker && !mutBusy && (host.lastTick % 4 === 0)) {
           const tel = host.readTelemetry();
           if (tel) {

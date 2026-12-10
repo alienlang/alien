@@ -1,6 +1,6 @@
 {
   "schema": "alien_games_benchmarks_v1",
-  "timestamp_utc": "2026-12-10T07:03:04.758Z",
+  "timestamp_utc": "2026-12-10T12:39:56.726Z",
   "comparators_skipped": {
     "c11_wasm32": "[SKIP] wasm-ld not installed on host",
     "rust_wasm32": "[SKIP] rust wasm32-unknown-unknown std target not installed on host",
@@ -17,49 +17,49 @@
       "alien_wasm_o2": {
         "ticks": 300,
         "runs": 7,
-        "median_ms": 10.386,
-        "us_per_tick": 34.62,
-        "min_ms": 10.21,
-        "max_ms": 12.196,
+        "median_ms": 15.17,
+        "us_per_tick": 50.57,
+        "min_ms": 13.043,
+        "max_ms": 21.089,
         "checksum": 6801931.0691
       },
       "js_float64array": {
         "ticks": 300,
         "runs": 7,
-        "median_ms": 11.653,
-        "us_per_tick": 38.84,
-        "min_ms": 11.175,
-        "max_ms": 14.507,
+        "median_ms": 14.544,
+        "us_per_tick": 48.48,
+        "min_ms": 12.987,
+        "max_ms": 19.055,
         "checksum": 6801931.0691
       },
-      "speedup_alien_vs_js": 1.12
+      "speedup_alien_vs_js": 0.96
     },
     "bun_jsc": {
       "alien_wasm_o2": {
         "ticks": 300,
         "runs": 7,
-        "median_ms": 11.313,
-        "us_per_tick": 37.71,
-        "min_ms": 10.848,
-        "max_ms": 23.386,
+        "median_ms": 14.591,
+        "us_per_tick": 48.64,
+        "min_ms": 12.755,
+        "max_ms": 36.638,
         "checksum": 6801931.0691
       },
       "js_float64array": {
         "ticks": 300,
         "runs": 7,
-        "median_ms": 10.734,
-        "us_per_tick": 35.78,
-        "min_ms": 10.689,
-        "max_ms": 12.3,
+        "median_ms": 13.682,
+        "us_per_tick": 45.61,
+        "min_ms": 12.655,
+        "max_ms": 16.994,
         "checksum": 6801931.0691
       },
-      "speedup_alien_vs_js": 0.95
+      "speedup_alien_vs_js": 0.94
     },
     "go_wasm_gc_divider": {
       "ticks": 300,
       "runs": 7,
-      "median_ms": 13.629,
-      "us_per_tick": 45.43,
+      "median_ms": 24.563,
+      "us_per_tick": 81.88,
       "checksum": 6801931.0691
     }
   },
@@ -69,114 +69,118 @@
       "alien_wasm_o2": {
         "ticks": 300,
         "runs": 7,
-        "median_ms": 26.148,
-        "us_per_tick": 87.16,
-        "min_ms": 26.074,
-        "max_ms": 26.768,
+        "median_ms": 55.455,
+        "us_per_tick": 184.85,
+        "min_ms": 53.542,
+        "max_ms": 59.596,
         "checksum": 335502.0419
       },
       "js_float64array": {
         "ticks": 300,
         "runs": 7,
-        "median_ms": 13.964,
-        "us_per_tick": 46.55,
-        "min_ms": 11.775,
-        "max_ms": 35.584,
+        "median_ms": 23.95,
+        "us_per_tick": 79.83,
+        "min_ms": 20.653,
+        "max_ms": 59.912,
         "checksum": 335502.0419
       },
-      "speedup_alien_vs_js": 0.53
+      "speedup_alien_vs_js": 0.43
     },
     "bun_jsc": {
       "alien_wasm_o2": {
         "ticks": 300,
         "runs": 7,
-        "median_ms": 34.249,
-        "us_per_tick": 114.16,
-        "min_ms": 34.072,
-        "max_ms": 47.444,
+        "median_ms": 54.855,
+        "us_per_tick": 182.85,
+        "min_ms": 40.668,
+        "max_ms": 75.554,
         "checksum": 335502.0419
       },
       "js_float64array": {
         "ticks": 300,
         "runs": 7,
-        "median_ms": 10.744,
-        "us_per_tick": 35.81,
-        "min_ms": 10.67,
-        "max_ms": 15.058,
+        "median_ms": 12.575,
+        "us_per_tick": 41.92,
+        "min_ms": 11.811,
+        "max_ms": 18.451,
         "checksum": 335502.0419
       },
-      "speedup_alien_vs_js": 0.31
+      "speedup_alien_vs_js": 0.23
     },
     "go_wasm_gc_divider": {
       "ticks": 300,
       "runs": 7,
-      "median_ms": 17.54,
-      "us_per_tick": 58.47,
+      "median_ms": 26.878,
+      "us_per_tick": 89.59,
       "checksum": 335502.0419
     },
     "compiler_ceiling_note": "In O(n^2) pairwise scan with conditional f64-vec-set writes, current Wasm32 backend emits 11 rt_w1d_vec_writable + 28 __wasm_chk8 checks per inner loop (~104 us/tick, 159x under 16.67 ms 60 Hz budget)."
   },
   "g3_payload_footprint": {
     "saucer_breaker_wasm": {
-      "raw_bytes": 207798,
-      "gzip9_bytes": 89652
+      "raw_bytes": 191714,
+      "gzip9_bytes": 80634
     },
     "nebula_drop_wasm": {
-      "raw_bytes": 187023,
-      "gzip9_bytes": 82378
+      "raw_bytes": 172643,
+      "gzip9_bytes": 73673
     },
     "swarm_gliese_wasm": {
-      "raw_bytes": 190349,
-      "gzip9_bytes": 82528
+      "raw_bytes": 173730,
+      "gzip9_bytes": 72935
     },
     "kepler_dash_wasm": {
-      "raw_bytes": 236984,
-      "gzip9_bytes": 104454
+      "raw_bytes": 220653,
+      "gzip9_bytes": 95000
+    },
+    "titan_defense_wasm": {
+      "raw_bytes": 230634,
+      "gzip9_bytes": 99851
     },
     "web_host_mjs": {
-      "raw_bytes": 46341,
-      "gzip9_bytes": 10588
+      "raw_bytes": 49664,
+      "gzip9_bytes": 11538
     },
     "webgl2_renderer_mjs": {
       "raw_bytes": 10236,
       "gzip9_bytes": 3013
     },
     "lazy_audio_rt_synth64_wasm": {
-      "raw_bytes": 13018,
-      "gzip9_bytes": 4340
+      "raw_bytes": 12680,
+      "gzip9_bytes": 4286
     },
     "lazy_agmp_livec_wasm": {
-      "raw_bytes": 130642,
-      "gzip9_bytes": 54570
+      "raw_bytes": 112691,
+      "gzip9_bytes": 44602
     },
     "alien_bench_kernels_wasm": {
-      "raw_bytes": 64022,
-      "gzip9_bytes": 28211
+      "raw_bytes": 64284,
+      "gzip9_bytes": 28322
     },
     "go_wasm_comparator": {
       "raw_bytes": 2024575,
       "gzip9_bytes": 597156
     },
-    "size_ratio_go_vs_alien_kernel_gz9": 21.17
+    "size_ratio_go_vs_alien_kernel_gz9": 21.08
   },
   "g4_compile_and_live_mutation": {
     "g4a_saucer_breaker_o1": {
       "opt": "-O1",
       "runs": 5,
-      "median_ms": 519.04,
-      "min_ms": 505.13,
-      "max_ms": 554.15,
-      "raw_bytes": 186400,
-      "gzip9_bytes": 79221
+      "median_ms": 1227.97,
+      "min_ms": 1034.68,
+      "max_ms": 1372.19,
+      "raw_bytes": 169390,
+      "gzip9_bytes": 69401
     },
     "g4a_saucer_breaker_o2": {
       "opt": "-O2",
       "runs": 5,
-      "median_ms": 631.01,
-      "min_ms": 576.45,
-      "max_ms": 645,
-      "raw_bytes": 207798,
-      "gzip9_bytes": 89652
+      "median_ms": 1462.45,
+      "min_ms": 1329.24,
+      "max_ms": 1592.4,
+      "raw_bytes": 191714,
+      "gzip9_bytes": 80634
     },
     "g4b_agmp_live_mutation": {
       "obs_window_ms": 250,
@@ -187,13 +191,13 @@
       "applied_fraction_16_67ms_cutoff_cohort": 1,
       "applied_fraction_25ms_all_submitted": 1,
       "applied_fraction_250ms_all_submitted": 1,
-      "p50_ms": 1.675,
-      "p95_ms": 2.547,
-      "p99_ms": 3.145,
-      "max_applied_ms": 3.981,
-      "livec_compile_p50_ms": 0.164,
-      "livec_wasm_bytes": 130642,
-      "livec_wasm_gzip9_bytes": 54570
+      "p50_ms": 3.362,
+      "p95_ms": 4.752,
+      "p99_ms": 6.812,
+      "max_applied_ms": 9.428,
+      "livec_compile_p50_ms": 0.362,
+      "livec_wasm_bytes": 112691,
+      "livec_wasm_gzip9_bytes": 44602
     }
   }
 }

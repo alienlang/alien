@@ -1,0 +1,79 @@
+;;; tools/scripts/alien-games-mutator-srv.aln -- Pure-Alien Ed25519 Signed AGMP1 Live Mutator CLI.
+;;;
+;;; Generates canonical Ed25519-signed AGMP1 mutation envelopes for live mid-gameplay .aln streaming.
+;;; Signing key seed is read from ALIEN_GAMES_ED25519_SEED (32-byte ASCII/hex); `--dev-fixture` uses
+;;; a deterministic non-production test seed for local loopback verification only.
+;;; Usage: ./build/alien-run tools/scripts/alien-games-mutator-srv.aln <game_id> <session_id> <seq> [--dev-fixture]
+
+(import sh :as sh)
+(import crypto :as cr)
+(import result :as r)
+(import game.agmp_remote :as grem)
+(import game.schema_hash :as gsh)
+
+(def- allowed-game? ((g str)) -> bool
+  (or (equal g "saucer_breaker") (equal g "nebula_drop")
+      (equal g "swarm_gliese") (equal g "kepler_dash") (equal g "titan_defense")))
+
+(def- parse-pos-int ((s str) (defv i64)) -> i64
+  (let ((n (len s)))
+    (if (or (fx= n 0) (fx> n 18)) defv
+      (parse-pos-loop s 0 n 0 defv))))
+
+(def- parse-pos-loop ((s str) (i i64) (n i64) (acc i64) (defv i64)) -> i64
+  (if (fx>= i n) (if (fx> acc 0) acc defv)
+    (let ((b (byte s i)))
+      (if (or (fx< b 48) (fx> b 57)) defv
+        (parse-pos-loop s (fx+ i 1) n (fx+ (fx* acc 10) (fx- b 48)) defv)))))
+
+(def- has-arg? ((xs (list str)) (tok str)) -> bool
+  (cond ((null xs) nil)
+        ((equal (car xs) tok) t)
+        (t (has-arg? (cdr xs) tok))))
+
+(def- synthesize-rule ((game-id str)) -> str
+  (cond
+    ((equal game-id "titan_defense")
+     "(progn (set-param 0 7.0) (set-param 1 240.0) (set-param 4 5.0) (set-param 8 (+ 1.4 (* 0.6 (sin (* (tel 0) 0.1))))))")
+    ((equal game-id "swarm_gliese")
+     "(progn (set-param 3 16.0) (set-param 5 5.0) (set-param 8 0.22) (set-param 11 2.5))")
+    ((equal game-id "kepler_dash")
+     "(progn (set-param 0 0.08) (set-param 7 2.0) (set-param 6 2.5))")
+    ((equal game-id "nebula_drop")
+     "(progn (set-param 0 280.0) (set-param 1 0.55) (set-param 6 3.0))")
+    (t
+     "(progn (set-param 0 420.0) (set-param 1 135.0) (set-param 4 (* 110.0 (sin (* (tel 0) 0.08)))) (set-param 6 3.0))")))
+
+(def xa-cli-main () -> i64 (!io !exec)
+  (let* ((args (cli-args))
+         (game-id (if (and (not (null args)) (fx> (len (car args)) 0)) (car args) "titan_defense"))
+         (rest1 (if (not (null args)) (cdr args) nil))
+         (sid (if (not (null rest1)) (parse-pos-int (car rest1) 4242424242) 4242424242))
+         (rest2 (if (not (null rest1)) (cdr rest1) nil))
+         (seq (if (not (null rest2)) (parse-pos-int (car rest2) 1) 1))
+         (dev-ok (has-arg? args "--dev-fixture"))
+         (env-seed (sh/getenv-or "ALIEN_GAMES_ED25519_SEED" ""))
+         (seed (if (fx= (len env-seed) 32)
+                 env-seed
+                 (if dev-ok "0123456789abcdef0123456789abcdef" ""))))
+    (cond
+      ((not (allowed-game? game-id))
+       (progn (print (cat "[FAIL] unsupported game_id: " game-id)) 1))
+      ((not (fx= (len seed) 32))
+       (progn (print "[FAIL] set 32-byte ALIEN_GAMES_ED25519_SEED or pass --dev-fixture for test loopback") 1))
+      (t
+       (let* ((pub (match (cr/ed25519-public-key seed) ((r/Ok k) k) ((r/Err _) "")))
+              (src (synthesize-rule game-id))
+              (sig (grem/agmp1-sign-frame seed game-id sid seq src))
+              (st0 (grem/make-agmp1state game-id sid (fx- seq 1) pub)))
+         (match (grem/agmp1-verify-frame st0 game-id sid seq src sig)
+           ((r/Err rc) (progn (print (cat "[FAIL] agmp1-verify-frame rc=" (str rc))) 1))
+           ((r/Ok _)
+            (progn
+              (print (cat "{\"protocol\":\"AGMP1\",\"game_id\":\"" game-id
+                          "\",\"session_id\":\"" (str sid)
+                          "\",\"seq\":" (str seq)
+                          ",\"pubkey_hex\":\"" (gsh/bytes->hex-lower pub)
+                          "\",\"sig_hex\":\"" (gsh/bytes->hex-lower sig)
+                          "\",\"src\":\"" src "\"}"))
+              0))))))))
