@@ -60,7 +60,7 @@ Alien compiles pure S-expression ASTs through one portable SSA compiler (**AIR**
   - Run untrusted or agent-generated code with zero ambient authority via [Tier-1 in-process W^X, fuel, and memory limits](verification-and-security.md#tier-1-hardened-in-process-sandbox-xa-jit-sandbox--xa-jit-sandbox-stats----sandbox) (`--sandbox`).
   - Isolate higher-risk code inside [Tier-2 OS-isolated `seccomp-bpf` subprocesses](verification-and-security.md#tier-2-os-isolated-subprocess-sandbox-xa-jit-sandbox-isolated----safe-jit) (`--safe-jit`).
 - **Self-Hosted, Zero-Dependency & Deterministic (`0 libc`, 15 Native Tools)**:
-  - The entire 199-module compiler (`179` core + `20` opt-in ACR), all 15 native tools, and Alien-native dev tooling (LSP, flamegraph profiler, shrinking property tester, fuzzer, formatter, warm daemon) run with zero external runtime dependencies.
+  - The entire 199-module compiler (`179` core + `20` opt-in ACR), all 16 native tools, and Alien-native dev tooling (LSP, flamegraph profiler, shrinking property tester, fuzzer, formatter, warm daemon) run with zero external runtime dependencies.
   - Every build certifies a **Stage-2 == Stage-3 fixed point**: the compiler compiles itself twice and both outputs are byte-identical ([what this means](#quickstart)).
 - **Full Stack on One Language (`*`, `0` Core Bytes Added)**:
   - Opt-in modules extend Alien to embedded/distributed databases ([AlienDB](ALIEN-DB-GUIDE.md)), web servers and RPC ([AlienWeb](ALIEN-WEB-GUIDE.md)), native iOS/Android UI ([AlienTouch](TOUCH.md)), full-stack ML ([Alien-ML](ML-GUIDE.md)), and columnar analytics ([AlienDW](ALIEN-DW-GUIDE.md)).
@@ -598,7 +598,7 @@ build/alien --daemon-stop
 On a machine with a prebuilt `build/alien-compiler` (or `BOOTSTRAP_BIN=/path/to/compiler`):
 
 ```bash
-make all          # Build self-hosted alien-compiler (Stage-2 == Stage-3 fixed point) + all 15 native tools
+make all          # Build self-hosted alien-compiler (Stage-2 == Stage-3 fixed point) + all 16 native tools
 make examples     # Compile & run the 6 core examples (Alien-ML and AlienTouch run separately)
 make test         # Run all 24 test phases + tool self-tests (zero Python)
 make test-acr     # Run the strict x86-64 ACR suite, including WebSockets and distributed actors
