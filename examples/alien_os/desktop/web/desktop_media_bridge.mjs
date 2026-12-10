@@ -1,12 +1,26 @@
 // examples/alien_os/desktop/web/desktop_media_bridge.mjs -- OPFS storage adapter, W6 DecoderPoolController,
-// camera snapshot / live gallery / verified PNG export, and fail-closed SHA-256 AudioWorklet chime bridge.
-// Zero DOM HTML sinks (no innerHTML/outerHTML/insertAdjacentHTML); <= 450 LOC.
+// camera snapshot / live gallery / verified PNG export, and fail-closed SHA-256 Blob-pinned Worker/Worklet bridge.
+// Zero DOM HTML sinks (no innerHTML/outerHTML/insertAdjacentHTML); <= 520 LOC.
 
 import { encodeSyntheticSnapshotPng, workerRpc } from './desktop_worker.mjs';
 import { isSafeInt } from './desktop_wm_input.mjs';
 
 const HEX64_RE = /^[0-9a-f]{64}$/;
 const TD_STRICT = new TextDecoder('utf-8', { fatal: true });
+
+function createPinnedModuleUrl(bytes, fallbackPath) {
+  if (typeof Blob === 'function' && typeof URL?.createObjectURL === 'function' && !globalThis.__ALIEN_TEST_ALLOW_PATH_WORKER__) {
+    return { url: URL.createObjectURL(new Blob([bytes], { type: 'text/javascript' })), revoke: true };
+  }
+  if (globalThis.__ALIEN_TEST_ALLOW_PATH_WORKER__ || typeof URL?.createObjectURL !== 'function') {
+    return { url: fallbackPath, revoke: false };
+  }
+  return null;
+}
+
+function shimAuthGuard(shim, ep0) {
+  return () => !shim.destroyed && !shim.halted && !shim.framedRo && !shim.locked && shim.authEpoch === ep0;
+}
 
 export const SEEDED_PHOTOS = [
   { id: 1, name: 'sunrise.png', tag: 'warm', rgba: 0xe87e38ff, content: 'Golden sunrise over bay' },
@@ -64,11 +78,12 @@ export class OpfsPhotoStore {
     } catch (_) { this._dir = null; this.backend = 'memory'; }
     return this.backend;
   }
-  async _flush() {
-    if (this.readOnly || !this._dir) return;
+  _checkAuth(authOk) { return !this.readOnly && (typeof authOk !== 'function' || authOk()); }
+  async _flush(items = this.items, dir = this._dir) {
+    if (this.readOnly || !dir) return;
     try {
-      const w = await (await this._dir.getFileHandle('files_index.json', { create: true })).createWritable();
-      await w.write(JSON.stringify(this.items));
+      const w = await (await dir.getFileHandle('files_index.json', { create: true })).createWritable();
+      await w.write(JSON.stringify(items));
       await w.close();
     } catch (_) { this.backend = 'memory'; this._dir = null; }
   }
@@ -85,45 +100,74 @@ export class OpfsPhotoStore {
     const raw = idx >= 0 ? this._pngBlobs.get(this.items[idx].id) : null;
     return raw ? raw.slice() : null;
   }
-  async addItem(name, tag = 'saved', rgba = 0x58a6ffff, content = '', pngBytes = null) {
-    if (this.readOnly) return { ok: false, code: 'ERR_STATE', detail: 'framed_ro refuses OPFS writes' };
+  async addItem(name, tag = 'saved', rgba = 0x58a6ffff, content = '', pngBytes = null, authOk = null) {
+    if (!this._checkAuth(authOk)) return { ok: false, code: 'ERR_STATE', detail: 'framed_ro or fenced authority refuses OPFS writes' };
     const clean = String(name || 'note.png').replace(/[^A-Za-z0-9._-]/g, '_').slice(0, 20);
     const id = this._nextId++;
     const item = { id, name: clean, tag: String(tag).slice(0, 10), rgba: rgba >>> 0, content: String(content || '').slice(0, 120) };
-    this.items.push(item);
-    if (pngBytes instanceof Uint8Array && pngBytes.length > 0) {
-      this._pngBlobs.set(id, pngBytes.slice());
-      if (this._dir) {
-        try {
-          const fw = await (await this._dir.getFileHandle(`blob_${id}.png`, { create: true })).createWritable();
-          await fw.write(pngBytes); await fw.close();
-        } catch (_) {}
+    const nextItems = [...this.items, item];
+    const dir = this._dir;
+    let blobWritten = false;
+    if (pngBytes instanceof Uint8Array && pngBytes.length > 0 && dir) {
+      try {
+        const fw = await (await dir.getFileHandle(`blob_${id}.png`, { create: true })).createWritable();
+        await fw.write(pngBytes); await fw.close();
+        blobWritten = true;
+      } catch (_) {}
+      if (!this._checkAuth(authOk)) {
+        if (blobWritten && !this.readOnly) { try { await dir.removeEntry(`blob_${id}.png`); } catch (_) {} }
+        return { ok: false, code: 'ERR_STATE', detail: 'authority superseded during OPFS blob write' };
       }
     }
-    await this._flush();
+    await this._flush(nextItems, dir);
+    if (!this._checkAuth(authOk)) {
+      if (dir && !this.readOnly) {
+        if (blobWritten) { try { await dir.removeEntry(`blob_${id}.png`); } catch (_) {} }
+        try { await this._flush(this.items, dir); } catch (_) {}
+      }
+      return { ok: false, code: 'ERR_STATE', detail: 'authority superseded during OPFS add' };
+    }
+    this.items.push(item);
+    if (pngBytes instanceof Uint8Array && pngBytes.length > 0) this._pngBlobs.set(id, pngBytes.slice());
     return { ...item };
   }
-  async updateItem(idOrName, updates = {}) {
-    if (this.readOnly) return { ok: false, code: 'ERR_STATE', detail: 'framed_ro refuses OPFS writes' };
+  async updateItem(idOrName, updates = {}, authOk = null) {
+    if (!this._checkAuth(authOk)) return { ok: false, code: 'ERR_STATE', detail: 'framed_ro or fenced authority refuses OPFS writes' };
     const idx = this._findIndex(idOrName);
     if (idx < 0) return { ok: false, code: 'ERR_ARG', detail: 'item not found' };
-    const cur = this.items[idx];
-    if (typeof updates.content === 'string') cur.content = updates.content.replace(/[^\x20-\x7e]/g, ' ').slice(0, 120);
-    if (typeof updates.tag === 'string') cur.tag = updates.tag.slice(0, 10);
-    if (typeof updates.rgba === 'number') cur.rgba = updates.rgba >>> 0;
-    if (typeof updates.name === 'string' && updates.name.trim().length > 0) cur.name = updates.name.trim().replace(/[^A-Za-z0-9._-]/g, '_').slice(0, 20);
-    await this._flush();
-    return { ok: true, item: { ...cur } };
+    const nextItem = { ...this.items[idx] };
+    if (typeof updates.content === 'string') nextItem.content = updates.content.replace(/[^\x20-\x7e]/g, ' ').slice(0, 120);
+    if (typeof updates.tag === 'string') nextItem.tag = updates.tag.slice(0, 10);
+    if (typeof updates.rgba === 'number') nextItem.rgba = updates.rgba >>> 0;
+    if (typeof updates.name === 'string' && updates.name.trim().length > 0) nextItem.name = updates.name.trim().replace(/[^A-Za-z0-9._-]/g, '_').slice(0, 20);
+    const nextItems = this.items.map((it, i) => (i === idx ? nextItem : it));
+    const dir = this._dir;
+    await this._flush(nextItems, dir);
+    if (!this._checkAuth(authOk)) {
+      if (dir && !this.readOnly) { try { await this._flush(this.items, dir); } catch (_) {} }
+      return { ok: false, code: 'ERR_STATE', detail: 'authority superseded during OPFS update' };
+    }
+    const curIdx = this._findIndex(nextItem.id);
+    if (curIdx >= 0) this.items[curIdx] = nextItem;
+    return { ok: true, item: { ...nextItem } };
   }
-  async deleteItem(idOrName) {
-    if (this.readOnly) return { ok: false, code: 'ERR_STATE', detail: 'framed_ro refuses OPFS writes' };
+  async deleteItem(idOrName, authOk = null) {
+    if (!this._checkAuth(authOk)) return { ok: false, code: 'ERR_STATE', detail: 'framed_ro or fenced authority refuses OPFS writes' };
     const idx = this._findIndex(idOrName);
     if (idx < 0) return { ok: false, code: 'ERR_ARG', detail: 'item not found' };
-    const [deleted] = this.items.splice(idx, 1);
+    const deleted = { ...this.items[idx] };
+    const nextItems = this.items.filter((_, i) => i !== idx);
+    const dir = this._dir;
+    await this._flush(nextItems, dir);
+    if (!this._checkAuth(authOk)) {
+      if (dir && !this.readOnly) { try { await this._flush(this.items, dir); } catch (_) {} }
+      return { ok: false, code: 'ERR_STATE', detail: 'authority superseded during OPFS delete' };
+    }
+    const curIdx = this._findIndex(deleted.id);
+    if (curIdx >= 0) this.items.splice(curIdx, 1);
     this._pngBlobs.delete(deleted.id);
-    if (this._dir) { try { await this._dir.removeEntry(`blob_${deleted.id}.png`); } catch (_) {} }
-    await this._flush();
-    return { ok: true, deleted: { ...deleted } };
+    if (dir && !this.readOnly) { try { await dir.removeEntry(`blob_${deleted.id}.png`); } catch (_) {} }
+    return { ok: true, deleted };
   }
 }
 
@@ -152,10 +196,12 @@ export function buildExportPngBlob(store, item, lastSnap = null) {
 
 // AlienFiles OPFS CRUD + Open-in-Pic handoff + AlienPic verified PNG export helpers.
 export async function createFilesEntryViaBridge(shim, rawName, content = '') {
-  if (shim.halted || shim.framedRo || shim.locked) return { ok: false, code: 'ERR_STATE' };
+  const authOk = shimAuthGuard(shim, shim.authEpoch);
+  if (!authOk()) return { ok: false, code: 'ERR_STATE' };
   const clean = String(rawName || '').trim() || `note_${shim.opfs.list().length + 1}.txt`;
-  const added = await shim.opfs.addItem(clean, 'user', 0x3fb950ff, content);
-  if (added && added.ok === false) return added;
+  const added = await shim.opfs.addItem(clean, 'user', 0x3fb950ff, content, null, authOk);
+  if (!authOk()) return { ok: false, code: 'ERR_STATE' };
+  if (!added || added.ok === false) return added || { ok: false, code: 'ERR_STATE' };
   shim.filesInputActive = false; shim.filesNewName = '';
   shim.selectedFileIdx = Math.max(0, shim.opfs.list().length - 1);
   shim._refreshAppFrame('alien-files');
@@ -165,11 +211,13 @@ export async function createFilesEntryViaBridge(shim, rawName, content = '') {
 }
 
 export async function saveFileEditViaBridge(shim, newContent, targetIdOrName) {
-  if (shim.halted || shim.framedRo || shim.locked) return { ok: false, code: 'ERR_STATE' };
+  const authOk = shimAuthGuard(shim, shim.authEpoch);
+  if (!authOk()) return { ok: false, code: 'ERR_STATE' };
   const items = shim.opfs.list();
   const key = targetIdOrName !== undefined ? targetIdOrName : items[shim.selectedFileIdx]?.id;
   if (key === undefined) return { ok: false, code: 'ERR_ARG' };
-  const res = await shim.opfs.updateItem(key, { content: String(newContent ?? '') });
+  const res = await shim.opfs.updateItem(key, { content: String(newContent ?? '') }, authOk);
+  if (!authOk()) return { ok: false, code: 'ERR_STATE' };
   if (!res.ok) return res;
   shim.filesEditActive = false; shim.filesEditDraft = '';
   shim._refreshAppFrame('alien-files');
@@ -177,14 +225,21 @@ export async function saveFileEditViaBridge(shim, newContent, targetIdOrName) {
   return res;
 }
 
-export async function deleteFilesEntryViaBridge(shim, idxOrId) {
-  if (shim.halted || shim.framedRo || shim.locked) return { ok: false, code: 'ERR_STATE' };
+export async function deleteFilesEntryViaBridge(shim, target) {
+  const authOk = shimAuthGuard(shim, shim.authEpoch);
+  if (!authOk()) return { ok: false, code: 'ERR_STATE' };
   const items = shim.opfs.list();
-  let key = idxOrId;
-  if (typeof idxOrId === 'number' && idxOrId >= 0 && idxOrId < items.length && !items.some((x) => x.id === idxOrId)) key = items[idxOrId].id;
-  else if (idxOrId === undefined) key = items[shim.selectedFileIdx]?.id;
+  let key;
+  if (target === undefined) key = items[shim.selectedFileIdx]?.id;
+  else if (target && typeof target === 'object') {
+    if (Object.prototype.hasOwnProperty.call(target, 'id')) key = isSafeInt(target.id) ? target.id : undefined;
+    else if (Object.prototype.hasOwnProperty.call(target, 'index')) key = (isSafeInt(target.index) && target.index >= 0 && target.index < items.length) ? items[target.index].id : undefined;
+    else if (Object.prototype.hasOwnProperty.call(target, 'name')) key = String(target.name || '');
+  } else if (typeof target === 'number') key = isSafeInt(target) ? target : undefined;
+  else if (typeof target === 'string') key = target;
   if (key === undefined) return { ok: false, code: 'ERR_ARG' };
-  const res = await shim.opfs.deleteItem(key);
+  const res = await shim.opfs.deleteItem(key, authOk);
+  if (!authOk()) return { ok: false, code: 'ERR_STATE' };
   if (!res.ok) return res;
   shim.filesEditActive = false; shim.filesEditDraft = '';
   const rem = shim.opfs.list().length;
@@ -269,8 +324,8 @@ export async function captureCameraSnapshotViaBridge(shim) {
     }
   }
   if (!stillValid() || (w && viaWorker && shim.workers.get('ui-decode') !== w)) return { ok: false, code: 'ERR_STATE' };
-  const saved = await shim.opfs.addItem(`snap_${nextFrame}.png`, 'cam', rgba, `Camera capture #${nextFrame}`, png);
-  if (!stillValid() || (w && viaWorker && shim.workers.get('ui-decode') !== w)) return { ok: false, code: 'ERR_STATE' };
+  const saved = await shim.opfs.addItem(`snap_${nextFrame}.png`, 'cam', rgba, `Camera capture #${nextFrame}`, png, stillValid);
+  if (!stillValid() || !saved || saved.ok === false || (w && viaWorker && shim.workers.get('ui-decode') !== w)) return { ok: false, code: 'ERR_STATE' };
   shim.camFrames = nextFrame; shim.snapRgba = rgba;
   shim.snapInfo = `Snap #${shim.camFrames}: PNG ${pw}x${ph} (${viaWorker ? 'dom=17' : 'local'})`;
   shim.picSelectedItemId = saved.id || 0;
@@ -299,24 +354,28 @@ export async function playSpeakerChimeViaBridge(shim, freqHz = 660, durationMs =
     }
     let localCtx = null;
     try {
-      if (!shim.audioWorkletVerified) {
+      if (!shim.audioWorkletVerified || !shim._workletScriptBytes || shim._workletScriptSha256 !== expected) {
         const resp = await fetch('./desktop_worklet.mjs');
         if (!stillAuth()) return { ok: false, code: 'ERR_STATE', detail: 'authority superseded' };
         if (!resp || !resp.ok) return { ok: false, code: 'ERR_CORRUPT', detail: 'worklet fetch failed', audioState: 'refused-unverified', workletVerified: false };
         const buf = await resp.arrayBuffer();
         if (!stillAuth()) return { ok: false, code: 'ERR_STATE', detail: 'authority superseded' };
-        const actual = await sha256HexBrowser(new Uint8Array(buf));
+        const bytes = new Uint8Array(buf);
+        const actual = await sha256HexBrowser(bytes);
         if (!stillAuth()) return { ok: false, code: 'ERR_STATE', detail: 'authority superseded' };
         if (actual !== expected) {
-          shim.audioWorkletVerified = false;
+          shim.audioWorkletVerified = false; shim._workletScriptBytes = null; shim._workletScriptSha256 = '';
           return { ok: false, code: 'ERR_CORRUPT', detail: 'worklet digest mismatch', audioState: 'refused-unverified', workletVerified: false };
         }
-        shim.audioWorkletVerified = true;
+        shim._workletScriptBytes = bytes; shim._workletScriptSha256 = expected; shim.audioWorkletVerified = true;
       }
       if (!shim.audioCtx) {
         localCtx = new Ctx();
         if (localCtx.audioWorklet && typeof localCtx.audioWorklet.addModule === 'function') {
-          await localCtx.audioWorklet.addModule('./desktop_worklet.mjs');
+          const pinned = createPinnedModuleUrl(shim._workletScriptBytes, './desktop_worklet.mjs');
+          if (!pinned) { try { localCtx.close(); } catch (_) {} return { ok: false, code: 'ERR_STATE', detail: 'cannot create pinned worklet URL' }; }
+          try { await localCtx.audioWorklet.addModule(pinned.url); }
+          finally { if (pinned.revoke) { try { URL.revokeObjectURL(pinned.url); } catch (_) {} } }
           if (!stillAuth()) { try { localCtx.close(); } catch (_) {} return { ok: false, code: 'ERR_STATE', detail: 'authority superseded' }; }
           const NodeCtor = globalThis.AudioWorkletNode;
           if (typeof NodeCtor === 'function') {
@@ -342,11 +401,12 @@ export async function playSpeakerChimeViaBridge(shim, freqHz = 660, durationMs =
       audioState = 'headless-muted';
     }
   }
+  if (!stillAuth()) return { ok: false, code: 'ERR_STATE', detail: 'authority superseded' };
   shim._notifyStatus(`Audio chime #${shim.chimeCount} (${audioState})`);
   return { ...r, audioState, workletVerified: shim.audioWorkletVerified };
 }
 
-// Boot a certified TC1 Worker module (pinned script+Wasm SHA-256 CID, schema, incarnation & timeout cleanup).
+// Boot a certified TC1 Worker module (pinned Blob script+Wasm SHA-256 CID, schema, incarnation & timeout cleanup).
 export async function ensureCertifiedWorkerViaBridge(shim, ep, appMeta) {
   const active = () => !shim.destroyed && !shim.halted && !shim.framedRo && !shim.locked;
   if (!active() || typeof Worker === 'undefined' || !shim.manifest) return null;
@@ -358,23 +418,31 @@ export async function ensureCertifiedWorkerViaBridge(shim, ep, appMeta) {
   const p = (async () => {
     let w = null;
     try {
-      if (typeof fetch === 'function' && !shim._workerScriptVerified) {
-        const expScript = shim.manifest.worker_sha256 || shim.manifest.worker_script_sha256 ||
-          shim.manifest.assets_sha256?.['desktop_worker.mjs'] || shim.manifest.web_digests?.['desktop_worker.mjs'];
-        if (typeof expScript !== 'string' || !HEX64_RE.test(expScript)) return null;
+      const expScript = shim.manifest.worker_sha256 || shim.manifest.worker_script_sha256 ||
+        shim.manifest.assets_sha256?.['desktop_worker.mjs'] || shim.manifest.web_digests?.['desktop_worker.mjs'];
+      if (typeof expScript !== 'string' || !HEX64_RE.test(expScript)) return null;
+      if (!shim._workerScriptVerified || !shim._workerScriptBytes || shim._workerScriptSha256 !== expScript) {
+        if (typeof fetch !== 'function') return null;
         const sResp = await fetch('./desktop_worker.mjs');
         if (!active() || !sResp?.ok) return null;
-        const sBuf = await sResp.arrayBuffer();
-        if (!active() || (await sha256HexBrowser(new Uint8Array(sBuf))) !== expScript || !active()) return null;
-        shim._workerScriptVerified = true;
+        const sBytes = new Uint8Array(await sResp.arrayBuffer());
+        if (!active() || (await sha256HexBrowser(sBytes)) !== expScript || !active()) return null;
+        shim._workerScriptBytes = sBytes; shim._workerScriptSha256 = expScript; shim._workerScriptVerified = true;
       }
       const wResp = await fetch(`./${info.file}`);
       if (!active() || !wResp?.ok) return null;
       const wasmBytes = await wResp.arrayBuffer();
       if (!active() || (await sha256HexBrowser(new Uint8Array(wasmBytes))) !== info.cid || !active()) return null;
-      w = new Worker('./desktop_worker.mjs', { type: 'module' });
-      const bootRes = await workerRpc(w, { type: 'boot', wasmBytes, expectedCid: info.cid, maxPages: info.max_pages, dom: meta.dom, gen: 1, ep },
-        [wasmBytes], (d) => d.type === 'boot_ok' || d.type === 'boot_err', shim.workerRpcTimeoutMs);
+      const pinned = createPinnedModuleUrl(shim._workerScriptBytes, './desktop_worker.mjs');
+      if (!pinned) return null;
+      let bootRes;
+      try {
+        w = new Worker(pinned.url, { type: 'module' });
+        bootRes = await workerRpc(w, { type: 'boot', wasmBytes, expectedCid: info.cid, maxPages: info.max_pages, dom: meta.dom, gen: 1, ep },
+          [wasmBytes], (d) => d.type === 'boot_ok' || d.type === 'boot_err', shim.workerRpcTimeoutMs);
+      } finally {
+        if (pinned.revoke) { try { URL.revokeObjectURL(pinned.url); } catch (_) {} }
+      }
       const minOk = isSafeInt(bootRes.memMin) && bootRes.memMin >= 1 && (info.min_pages === undefined || bootRes.memMin === info.min_pages);
       const maxOk = isSafeInt(bootRes.memMax) && bootRes.memMax >= bootRes.memMin && bootRes.memMax === info.max_pages;
       if (bootRes.type !== 'boot_ok' || !active() || bootRes.cid !== info.cid || !minOk || !maxOk) { try { w.terminate(); } catch (_) {} return null; }
