@@ -614,6 +614,56 @@
                      (and (not (= (at r2 0) 0)) (not (sh/file-p (cat bad-out "/app.aot.wasm")))))))
     (+ f1 f2)))
 
+;; Extract the 16-hex replay digest after "sig=" in replay output, or "".
+(def- replay-sig ((txt str)) -> str
+  (let ((p (s/index-of txt "sig=")))
+    (if (and (>= p 0) (<= (+ p 20) (len txt))) (sub txt (+ p 4) (+ p 20)) "")))
+
+;; Verify replay epoch delivery, 470-byte text (tx[512], eb[1024]) and out-of-range integer rejection.
+(def- replay-edge-checks ((cli str) (app str) (out str)) -> i64 (!io !fs !fs-ro !exec)
+  (let* ((tape-inc (cat out "/counter_inc.tape.tsv"))
+         (_ (write-file tape-inc "TAP 3 1 0 0 0\nTAP 3 1 0 0 0\n"))
+         (tape-nop (cat out "/counter_nop.tape.tsv"))
+         (_ (write-file tape-nop "TAP 3 2 0 0 0\nTAP 3 2 0 0 0\n"))
+         (r-inc (sh/exec-cmd (list cli "replay" app tape-inc) ""))
+         (r-nop (sh/exec-cmd (list cli "replay" app tape-nop) ""))
+         (f11 (result "CLI replay delivers committed tap bindings to update" r-inc
+                      (and (= (at r-inc 0) 0) (= (at r-nop 0) 0) (s/contains (at r-inc 1) "final_patch=")
+                           (not (equal (replay-sig (at r-inc 1)) (replay-sig (at r-nop 1)))))))
+         (echo-app (cat out "/echo_text.aln"))
+         (_ (write-file echo-app
+              (cat "(struct State (txt str))\n(def init () -> State (make-State \"\"))\n"
+                   "(def update ((s State) (ev Event))\n"
+                   "  (cons (if (= (ev-handler-id ev) 7) (make-State (ev-text ev)) s) nil))\n"
+                   "(def view ((s State))\n"
+                   "  (let ((st (make-style -1 -1 0 536870911 0 536870911 16 16 16 16 16 0 1 -1 3 0 255)))\n"
+                   "    (v-vstack 1 st\n"
+                   "      (vec (v-text 2 (default-style) (State-txt s))\n"
+                   "           (v-text-field 3 (default-style) 4 (State-txt s) 7)))))\n")))
+         (pfx (s/repeat "a" 469))
+         (t-long1 (cat out "/long_text_x.tape.tsv"))
+         (_ (write-file t-long1 (cat "TEXT_CHANGE 3 7 0 2 0 " pfx "X\n")))
+         (t-long2 (cat out "/long_text_y.tape.tsv"))
+         (_ (write-file t-long2 (cat "TEXT_CHANGE 3 7 0 2 0 " pfx "Y\n")))
+         (r-l1 (sh/exec-cmd (list cli "replay" echo-app t-long1) ""))
+         (r-l2 (sh/exec-cmd (list cli "replay" echo-app t-long2) ""))
+         (f12 (result "CLI replay preserves >255-byte text payload without truncation" r-l1
+                      (and (= (at r-l1 0) 0) (= (at r-l2 0) 0)
+                           (not (equal (replay-sig (at r-l1 1)) (replay-sig (at r-l2 1)))))))
+         (t-u32ovf (cat out "/u32_ovf.tape.tsv"))
+         (_ (write-file t-u32ovf "TAP 4294967297 1 0 0 0\n"))
+         (r-u32ovf (sh/exec-cmd (list cli "replay" app t-u32ovf) ""))
+         (t-u32neg (cat out "/u32_neg.tape.tsv"))
+         (_ (write-file t-u32neg "TAP -1 1 0 0 0\n"))
+         (r-u32neg (sh/exec-cmd (list cli "replay" app t-u32neg) ""))
+         (t-i32ovf (cat out "/i32_ovf.tape.tsv"))
+         (_ (write-file t-i32ovf "TAP 1 1 0 4294967296 0\n"))
+         (r-i32ovf (sh/exec-cmd (list cli "replay" app t-i32ovf) ""))
+         (f13 (result "CLI replay rejects out-of-range u32/i32 tape numbers" r-u32ovf
+                      (and (not (= (at r-u32ovf 0) 0)) (not (= (at r-u32neg 0) 0))
+                           (not (= (at r-i32ovf 0) 0))))))
+    (+ f11 f12 f13)))
+
 ;; Wave 17C: Verify doctor, multi-backend bench, and deterministic gesture replay (+ fail-closed digest mismatch).
 (def- doctor-bench-replay-check ((cli str) (app str) (out str)) -> i64 (!io !fs !fs-ro !exec)
   (let* ((r-doc (sh/exec-cmd (list cli "doctor") ""))
@@ -649,8 +699,18 @@
                      (not (= (at r-rp5 0) 0))))
          (r-aot-bad (sh/exec-cmd (list cli "build" app "--target" "ambc" "--out" (cat out "/aot_bad") "--aot-only") ""))
          (f8 (result "CLI build rejects --aot-only on --target ambc" r-aot-bad
-                     (not (= (at r-aot-bad 0) 0)))))
-    (+ f1 f2 f3 f4 f5 f6 f7 f8)))
+                     (not (= (at r-aot-bad 0) 0))))
+         (bad-trail (cat out "/malformed_trailing.tape.tsv"))
+         (_ (write-file bad-trail "TAP 1 1 GARBAGE\n"))
+         (r-rp6 (sh/exec-cmd (list cli "replay" app bad-trail) ""))
+         (f9 (result "CLI replay fail-closed on malformed trailing token" r-rp6
+                     (not (= (at r-rp6 0) 0))))
+         (bad-sep (cat out "/malformed_sep.tape.tsv"))
+         (_ (write-file bad-sep "TEXT_CHANGE 1 1 0 0 0bad\n"))
+         (r-rp7 (sh/exec-cmd (list cli "replay" app bad-sep) ""))
+         (f10 (result "CLI replay fail-closed on malformed field separator" r-rp7
+                      (not (= (at r-rp7 0) 0)))))
+    (+ f1 f2 f3 f4 f5 f6 f7 f8 f9 f10 (replay-edge-checks cli app out))))
 
 ;; Execute all CLI, push-hub, Android client, Web HUD and smoke gates inside one scratch directory.
 (def- run-all ((out str) (timeout str) (cc (? str))) -> i64 (!io !fs !fs-ro !exec)

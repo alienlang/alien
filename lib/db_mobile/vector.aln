@@ -810,7 +810,9 @@
                   (cnt (cdr bmp)))
              (if (fx<= cnt 0)
                (query-shards-loop (cdr shs) metric dim rw q k ef nil allowed acc)
-               (let* ((raw-c (dv/hnsw-search-filtered-bitmap (vecshard-hnsw sh) q k ef (car bmp) cnt))
+               (let* ((k-sh (if (fx> k cnt) cnt k))
+                      (ef-sh (if (fx> ef n) n ef))
+                      (raw-c (dv/hnsw-search-filtered-bitmap (vecshard-hnsw sh) q k-sh ef-sh (car bmp) cnt))
                       (acc1 (rescore-shard-cands raw-c sh metric dim rw slab q acc)))
                  (query-shards-loop (cdr shs) metric dim rw q k ef nil allowed acc1)))))))))
 
