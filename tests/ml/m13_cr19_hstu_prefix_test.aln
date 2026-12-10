@@ -1,0 +1,565 @@
+#!/usr/bin/env alien-run
+;;; M13 CR19-W9: Pure-.aln Prefix-Cached Multi-Candidate Flash-HSTU Serving Engine
+;;; Verification Suite (lib/ml/cuda_hstu_prefix_cache.aln).
+;;;
+;;; Run from the repo root:
+;;;   ./build/alien-run --lib-dir lib tests/ml/m13_cr19_hstu_prefix_test.aln
+
+(import ml.cuda_hstu_prefix_cache :as hp)
+(import ml.runtime :as rt)
+(import sh :as sh)
+(import str :as s)
+
+;; Aborts with a clear diagnostic when an invariant fails.
+(def- check ((label str) (ok bool)) -> bool
+  (if ok t (error (cat "m13_cr19_hstu_prefix_test: FAIL: " label))))
+
+;; Unwraps (ok . v) or aborts with who.
+(def- ok ((who str) (r (pair sym any))) -> any
+  (if (eq (car r) 'ok) (cdr r) (error (cat "m13_cr19_hstu_prefix_test: " who ": " (format-sexp r)))))
+
+;; True when thunk raises an error (fail-closed guard check).
+(def- raises-p ((thunk (fn () any))) -> bool !try
+  (eq (at (xa-try thunk) 0) 'err))
+
+;; Locates a host tool on PATH or standard CUDA 12.8 locations, or "".
+(def- find-cuda-tool ((name str)) -> str (!fs-ro !exec !try)
+  (let ((p (sh/which name)))
+    (cond
+      ((not (null p)) p)
+      ((sh/exists-p (cat "/usr/local/cuda-12.8/bin/" name)) (cat "/usr/local/cuda-12.8/bin/" name))
+      ((sh/exists-p (cat "/usr/local/cuda/bin/" name)) (cat "/usr/local/cuda/bin/" name))
+      (t ""))))
+
+;; Finds a C compiler on PATH, or "".
+(def- find-cc () -> str (!fs-ro !exec !try)
+  (let ((g (sh/which "gcc")) (c (sh/which "cc")) (cl (sh/which "clang")))
+    (cond ((not (null g)) g) ((not (null c)) c) ((not (null cl)) cl) (t ""))))
+
+;; True when CUDA is not masked off via CUDA_VISIBLE_DEVICES="".
+(def- cuda-enabled-p () -> bool (!fs-ro !exec !try)
+  (let ((v (sh/getenv "CUDA_VISIBLE_DEVICES")))
+    (not (and (stringp v) (equal v "")))))
+
+;; True when ALIEN_ML_REQUIRE_CUDA=1 is set.
+(def- cuda-required-p () -> bool (!fs-ro !exec !try)
+  (let ((v (sh/getenv "ALIEN_ML_REQUIRE_CUDA")))
+    (and (stringp v) (equal v "1"))))
+
+;; True when ALIEN_CR19_SANITIZE=1 is set.
+(def- sanitize-enabled-p () -> bool (!fs-ro !exec !try)
+  (let ((v (sh/getenv "ALIEN_CR19_SANITIZE")))
+    (and (stringp v) (equal v "1"))))
+
+;; Counts non-comment lines containing needle.
+(def- count-code-lines ((ls (list str)) (needle str) (acc i64)) -> i64
+  (if (null ls) acc
+    (let ((tr (s/trim-left (car ls))))
+      (count-code-lines (cdr ls) needle
+                        (if (and (not (s/starts-with tr ";")) (s/contains tr needle)) (fx+ acc 1) acc)))))
+
+;; ---------------------------------------------------------------------------
+;; Gate 1: Pure --caps none, 0 !dyn, 0 bra.uni, Contracts & ptxas -v Matrix
+;; ---------------------------------------------------------------------------
+
+;; Verifies lib/ml/cuda_hstu_prefix_cache.aln passes --caps none with 0 !dyn and 0 bra.uni.
+(def- gate-caps! ((dir str)) -> bool (!io !fs !fs-ro !exec !try)
+  (let* ((src (read-file "lib/ml/cuda_hstu_prefix_cache.aln"))
+         (_nd (check "0 !dyn in cuda_hstu_prefix_cache.aln" (fx= (count-code-lines (s/split-lines src) "!dyn" 0) 0)))
+         (_nb (check "0 bra.uni in cuda_hstu_prefix_cache.aln" (fx= (count-code-lines (s/split-lines src) "bra.uni" 0) 0)))
+         (probe (cat dir "/caps_probe.aln"))
+         (_w (write-file probe
+               (cat "(import ml.cuda_hstu_prefix_cache :as hp)\n"
+                    "(def main () -> i64\n"
+                    "  (let ((a (hp/hstu-prefix-ptx 'bf16 64))\n"
+                    "        (b (hp/hstu-prefix-ptx-for \"sm_90\" 'f16 128))\n"
+                    "        (c (hp/hstu-prefix-ptx 'f32 64))\n"
+                    "        (d (hp/hstu-prefix-ptx 'bf16 37)))\n"
+                    "    (if (and (fx> (len a) 100) (fx> (len b) 100) (fx> (len c) 100) (fx> (len d) 100)) 0 1)))\n")))
+         (r (sh/exec-cmd (list "build/alien" "--caps" "none" "--lib-dir" "lib" "--file" probe "--run" "main") "")))
+    (check (cat "cuda_hstu_prefix_cache passes --caps none: " (at r 2)) (fx= (at r 0) 0))
+    (print "[OK] cr19_w9_caps_none (0 !dyn, 0 bra.uni, --caps none clean)")
+    t))
+
+;; Verifies pure predicates, KV-cache descriptor, PLAN_CREATE builder, and fail-closed guards.
+(def- gate-contracts! () -> bool (!io !try)
+  (check "dt-ok" (and (hp/hstu-prefix-dt-ok-p 'f32) (hp/hstu-prefix-dt-ok-p 'bf16)
+                      (hp/hstu-prefix-dt-ok-p 'f16) (not (hp/hstu-prefix-dt-ok-p 'i32))))
+  (check "arch-ok" (and (hp/hstu-prefix-arch-ok-p "sm_80") (hp/hstu-prefix-arch-ok-p "sm_86")
+                        (hp/hstu-prefix-arch-ok-p "sm_90") (hp/hstu-prefix-arch-ok-p "sm_100")
+                        (not (hp/hstu-prefix-arch-ok-p "sm_70"))))
+  (check "tc-eligible" (and (hp/hstu-prefix-tc-eligible-p 'bf16 64) (hp/hstu-prefix-tc-eligible-p 'f16 128)
+                            (hp/hstu-prefix-tc-eligible-p 'bf16 32) (not (hp/hstu-prefix-tc-eligible-p 'bf16 37))
+                            (not (hp/hstu-prefix-tc-eligible-p 'f32 64))))
+  (check "f32-tiled" (and (hp/hstu-prefix-f32-tiled-p 'f32 64) (hp/hstu-prefix-f32-tiled-p 'f32 128)
+                          (not (hp/hstu-prefix-f32-tiled-p 'f32 37)) (not (hp/hstu-prefix-f32-tiled-p 'bf16 64))))
+  (check "names" (and (equal (hp/hstu-prefix-kernel-name 'bf16 64) "alien_hstu_prefix_tc_bf16_d64")
+                      (equal (hp/hstu-prefix-kernel-name 'f16 128) "alien_hstu_prefix_tc_f16_d128")
+                      (equal (hp/hstu-prefix-kernel-name 'f32 64) "alien_hstu_prefix_f32_d64")
+                      (equal (hp/hstu-prefix-kernel-name 'bf16 37) "alien_hstu_prefix_gen_bf16")))
+  (check "grid tc" (equal (hp/hstu-prefix-grid 'bf16 16 8 256 64) '(4 8 16)))
+  (check "grid gen" (equal (hp/hstu-prefix-grid 'bf16 2 4 13 37) '(4 4 2)))
+  (check "block=128 smem=0" (and (fx= (hp/hstu-prefix-block) 128) (fx= (hp/hstu-prefix-smem-bytes 'bf16 64) 0)))
+  (check "bad dt raises" (raises-p (lambda () (hp/hstu-prefix-kernel-name 'i64 64))))
+  (check "bad arch raises" (raises-p (lambda () (hp/hstu-prefix-ptx-for "sm_75" 'bf16 64))))
+  (check "bad d raises" (raises-p (lambda () (hp/hstu-prefix-ptx 'bf16 257))))
+  (let* ((cfg (hp/make-hstuprefixcfg 4 8 64 512 64 'bf16 t 0.125 0.0))
+         (kv (hp/hstu-prefix-kv-cache-make 4 8 512 64 'bf16 "p:1" "p:2" "p:5"))
+         (pl (hp/hstu-prefix-cache-plan-build cfg 7 kv "p:0" "p:3" "p:4"))
+         (pl2 (hp/hstu-prefix-cache-plan-build-default cfg 7)))
+    (check "kv valid" (hp/hstu-prefix-kv-cache-validate kv))
+    (check "plan lines==2" (fx= (length (hp/hstuprefixplan-lines pl)) 2))
+    (check "plan default matches" (equal (hp/hstuprefixplan-lines pl) (hp/hstuprefixplan-lines pl2)))
+    (check "plan mismatch raises"
+           (raises-p (lambda () (hp/hstu-prefix-cache-plan-build
+                                  (hp/make-hstuprefixcfg 2 8 64 512 64 'bf16 t 0.125 0.0) 7 kv "p:0" "p:3" "p:4"))))
+    (check "kv b>65535 raises"
+           (raises-p (lambda () (hp/hstu-prefix-kv-cache-make 65536 8 512 64 'bf16 "p:1" "p:2" "p:5"))))
+    (check "kv h>65535 raises"
+           (raises-p (lambda () (hp/hstu-prefix-kv-cache-make 4 65536 512 64 'bf16 "p:1" "p:2" "p:5"))))
+    (check "kv max_lp>16777216 raises"
+           (raises-p (lambda () (hp/hstu-prefix-kv-cache-make 4 8 16777217 64 'bf16 "p:1" "p:2" "p:5"))))
+    (check "plan c>16777216 raises"
+           (raises-p (lambda () (hp/hstu-prefix-cache-plan-build
+                                  (hp/make-hstuprefixcfg 4 8 16777217 512 64 'bf16 t 0.125 0.0) 7 kv "p:0" "p:3" "p:4"))))
+    (check "plan neg inv_norm raises"
+           (raises-p (lambda () (hp/hstu-prefix-cache-plan-build
+                                  (hp/make-hstuprefixcfg 4 8 64 512 64 'bf16 t 0.125 -0.1) 7 kv "p:0" "p:3" "p:4"))))
+    (check "plan nan inv_norm raises"
+           (raises-p (lambda () (hp/hstu-prefix-cache-plan-build
+                                  (hp/make-hstuprefixcfg 4 8 64 512 64 'bf16 t 0.125 (f64/ 0.0 0.0)) 7 kv "p:0" "p:3" "p:4")))))
+  (print "[OK] cr19_w9_contracts (predicates, KV-cache descriptor, PLAN_CREATE, fail-closed guards)")
+  t)
+
+;; Runs ptxas -v on one (dt, d) across all arches in archs and asserts 0 stack / 0 spill / 0 warnings.
+(def- ptxas-check-one! ((ptxas str) (dir str) (dt sym) (d i64) (archs (list str))) -> bool (!fs !exec !try)
+  (if (null archs) t
+    (let* ((arch (car archs))
+           (ptx (hp/hstu-prefix-ptx-for arch dt d))
+           (_nb (check (cat "0 bra.uni in " arch) (not (s/contains ptx "bra.uni"))))
+           (pf (cat dir "/" (hp/hstu-prefix-kernel-name dt d) "_" arch ".ptx"))
+           (cf (cat dir "/out.cubin"))
+           (_w (write-file pf ptx))
+           (r (sh/exec-cmd (list ptxas "-v" (cat "--gpu-name=" arch) pf "-o" cf) ""))
+           (out (cat (at r 1) "\n" (at r 2))))
+      (check (cat "ptxas " pf " (" arch "): " out) (fx= (at r 0) 0))
+      (check (cat "ptxas 0 warnings " pf ": " out) (not (s/contains out "warning")))
+      (check (cat "ptxas 0 stack " pf ": " out) (s/contains out "0 bytes stack frame"))
+      (check (cat "ptxas 0 spill store " pf ": " out) (s/contains out "0 bytes spill stores"))
+      (check (cat "ptxas 0 spill load " pf ": " out) (s/contains out "0 bytes spill loads"))
+      (ptxas-check-one! ptxas dir dt d (cdr archs)))))
+
+;; Runs ptxas -v across sm_80/86/90/100 for all kernel tiers.
+(def- gate-ptx-matrix! ((dir str)) -> bool (!io !fs !fs-ro !exec !try)
+  (let ((ptxas (find-cuda-tool "ptxas")))
+    (if (equal ptxas "")
+      (if (cuda-required-p) (error "m13_cr19_hstu_prefix_test: ALIEN_ML_REQUIRE_CUDA=1 but ptxas not found")
+        (progn (print "[SKIP] cr19_w9_ptxas: ptxas not found") t))
+      (let ((archs '("sm_80" "sm_86" "sm_90" "sm_100")))
+        (ptxas-check-one! ptxas dir 'bf16 64 archs)
+        (ptxas-check-one! ptxas dir 'f16 64 archs)
+        (ptxas-check-one! ptxas dir 'bf16 128 archs)
+        (ptxas-check-one! ptxas dir 'f16 128 archs)
+        (ptxas-check-one! ptxas dir 'bf16 32 archs)
+        (ptxas-check-one! ptxas dir 'f16 48 archs)
+        (ptxas-check-one! ptxas dir 'f32 64 archs)
+        (ptxas-check-one! ptxas dir 'f32 128 archs)
+        (ptxas-check-one! ptxas dir 'f32 0 archs)
+        (ptxas-check-one! ptxas dir 'bf16 0 archs)
+        (ptxas-check-one! ptxas dir 'f16 0 archs)
+        (print "[OK] cr19_w9_ptxas (44x sm_80/86/90/100 ptxas -v: 0 stack, 0 spill, 0 warnings)")
+        t))))
+
+;; ---------------------------------------------------------------------------
+;; Gate 2 & 3: Direct C11 CUDA Driver Parity, 719 Traps, Timing & Sanitizer
+;; ---------------------------------------------------------------------------
+
+;; C11 driver part 1: dlopen CUDA driver API, fp16/bf16 IEEE conversions, and file loader.
+(def- c-driver-p1 () -> str
+  (string-join
+    (list
+      "#define _POSIX_C_SOURCE 200809L"
+      "#include <stdio.h>"
+      "#include <stdlib.h>"
+      "#include <stdint.h>"
+      "#include <string.h>"
+      "#include <math.h>"
+      "#include <dlfcn.h>"
+      "#include <unistd.h>"
+      "#include <sys/wait.h>"
+      "typedef int CUresult; typedef int CUdevice; typedef void* CUcontext;"
+      "typedef void* CUmodule; typedef void* CUfunction; typedef void* CUstream;"
+      "typedef void* CUevent; typedef unsigned long long CUdeviceptr;"
+      "static CUresult (*p_cuInit)(unsigned);"
+      "static CUresult (*p_cuDeviceGet)(CUdevice*, int);"
+      "static CUresult (*p_cuCtxCreate)(CUcontext*, unsigned, CUdevice);"
+      "static CUresult (*p_cuCtxDestroy)(CUcontext);"
+      "static CUresult (*p_cuCtxSynchronize)(void);"
+      "static CUresult (*p_cuModuleLoadDataEx)(CUmodule*, const void*, unsigned, int*, void**);"
+      "static CUresult (*p_cuModuleUnload)(CUmodule);"
+      "static CUresult (*p_cuModuleGetFunction)(CUfunction*, CUmodule, const char*);"
+      "static CUresult (*p_cuMemAlloc)(CUdeviceptr*, size_t);"
+      "static CUresult (*p_cuMemFree)(CUdeviceptr);"
+      "static CUresult (*p_cuMemcpyHtoD)(CUdeviceptr, const void*, size_t);"
+      "static CUresult (*p_cuMemcpyDtoH)(void*, CUdeviceptr, size_t);"
+      "static CUresult (*p_cuLaunchKernel)(CUfunction,unsigned,unsigned,unsigned,unsigned,unsigned,unsigned,unsigned,CUstream,void**,void**);"
+      "static CUresult (*p_cuEventCreate)(CUevent*, unsigned);"
+      "static CUresult (*p_cuEventDestroy)(CUevent);"
+      "static CUresult (*p_cuEventRecord)(CUevent, CUstream);"
+      "static CUresult (*p_cuEventSynchronize)(CUevent);"
+      "static CUresult (*p_cuEventElapsedTime)(float*, CUevent, CUevent);"
+      "static int load_cuda(void) {"
+      "  void *h = dlopen(\"libcuda.so.1\", RTLD_LAZY); if(!h) h = dlopen(\"libcuda.so\", RTLD_LAZY); if(!h) return 0;"
+      "  *(void**)&p_cuInit = dlsym(h,\"cuInit\"); *(void**)&p_cuDeviceGet = dlsym(h,\"cuDeviceGet\");"
+      "  *(void**)&p_cuCtxCreate = dlsym(h,\"cuCtxCreate_v2\"); if(!p_cuCtxCreate) *(void**)&p_cuCtxCreate = dlsym(h,\"cuCtxCreate\");"
+      "  *(void**)&p_cuCtxDestroy = dlsym(h,\"cuCtxDestroy_v2\"); if(!p_cuCtxDestroy) *(void**)&p_cuCtxDestroy = dlsym(h,\"cuCtxDestroy\");"
+      "  *(void**)&p_cuCtxSynchronize = dlsym(h,\"cuCtxSynchronize\");"
+      "  *(void**)&p_cuModuleLoadDataEx = dlsym(h,\"cuModuleLoadDataEx\"); *(void**)&p_cuModuleUnload = dlsym(h,\"cuModuleUnload\");"
+      "  *(void**)&p_cuModuleGetFunction = dlsym(h,\"cuModuleGetFunction\");"
+      "  *(void**)&p_cuMemAlloc = dlsym(h,\"cuMemAlloc_v2\"); if(!p_cuMemAlloc) *(void**)&p_cuMemAlloc = dlsym(h,\"cuMemAlloc\");"
+      "  *(void**)&p_cuMemFree = dlsym(h,\"cuMemFree_v2\"); if(!p_cuMemFree) *(void**)&p_cuMemFree = dlsym(h,\"cuMemFree\");"
+      "  *(void**)&p_cuMemcpyHtoD = dlsym(h,\"cuMemcpyHtoD_v2\"); if(!p_cuMemcpyHtoD) *(void**)&p_cuMemcpyHtoD = dlsym(h,\"cuMemcpyHtoD\");"
+      "  *(void**)&p_cuMemcpyDtoH = dlsym(h,\"cuMemcpyDtoH_v2\"); if(!p_cuMemcpyDtoH) *(void**)&p_cuMemcpyDtoH = dlsym(h,\"cuMemcpyDtoH\");"
+      "  *(void**)&p_cuLaunchKernel = dlsym(h,\"cuLaunchKernel\");"
+      "  *(void**)&p_cuEventCreate = dlsym(h,\"cuEventCreate\"); *(void**)&p_cuEventDestroy = dlsym(h,\"cuEventDestroy_v2\");"
+      "  *(void**)&p_cuEventRecord = dlsym(h,\"cuEventRecord\"); *(void**)&p_cuEventSynchronize = dlsym(h,\"cuEventSynchronize\");"
+      "  *(void**)&p_cuEventElapsedTime = dlsym(h,\"cuEventElapsedTime\");"
+      "  return p_cuInit && p_cuDeviceGet && p_cuCtxCreate && p_cuLaunchKernel;"
+      "}"
+      "static char *read_file(const char *p) {"
+      "  FILE *f = fopen(p, \"rb\"); if(!f) return NULL; fseek(f,0,SEEK_END); long n=ftell(f); fseek(f,0,SEEK_SET);"
+      "  char *b = (char*)malloc((size_t)n+1); if(fread(b,1,(size_t)n,f)!=(size_t)n){free(b);fclose(f);return NULL;} b[n]=0; fclose(f); return b;"
+      "}"
+      "static uint16_t f32_to_bf16(float x){ uint32_t u; memcpy(&u,&x,4); u += 0x7FFFu + ((u>>16)&1u); return (uint16_t)(u>>16); }"
+      "static float bf16_to_f32(uint16_t h){ uint32_t u = ((uint32_t)h)<<16; float f; memcpy(&f,&u,4); return f; }"
+      "static uint16_t f32_to_f16(float x){"
+      "  uint32_t u; memcpy(&u,&x,4); uint32_t s=(u>>16)&0x8000u; int e=(int)((u>>23)&0xFF)-127; uint32_t m=u&0x7FFFFFu;"
+      "  if(e>15) return (uint16_t)(s|0x7C00u); if(e<-14) return (uint16_t)s;"
+      "  uint32_t h = s | ((uint32_t)(e+15)<<10) | (m>>13); if((m&0x1FFFu)>0x1000u || ((m&0x1FFFu)==0x1000u && (h&1u))) h++; return (uint16_t)h;"
+      "}"
+      "static float f16_to_f32(uint16_t h){"
+      "  uint32_t s=((uint32_t)(h&0x8000u))<<16; uint32_t e=(h>>10)&0x1Fu; uint32_t m=h&0x3FFu;"
+      "  uint32_t u = (e==0) ? s : (s | ((e+112u)<<23) | (m<<13)); float f; memcpy(&f,&u,4); return f;"
+      "}")
+    "\n"))
+
+;; C11 driver part 2: FP64 reference + per-element parity checker across f32/bf16/f16 & misalignment.
+(def- c-driver-p2 () -> str
+  (string-join
+    (list
+      "static float rnd_f(uint64_t *st, float sc){ *st = (*st * 6364136223846793005ULL + 1442695040888963407ULL);"
+      "  double u = (double)((*st >> 33) & 0x7FFFFFFFULL) / 2147483648.0; return (float)((u * 2.0 - 1.0) * sc); }"
+      "static void pack_buf(int dt, const float *src, void *dst, size_t n, float *q_out) {"
+      "  for(size_t i=0;i<n;i++) {"
+      "    if(dt==0){ ((float*)dst)[i]=src[i]; q_out[i]=src[i]; }"
+      "    else if(dt==1){ uint16_t h=f32_to_bf16(src[i]); ((uint16_t*)dst)[i]=h; q_out[i]=bf16_to_f32(h); }"
+      "    else { uint16_t h=f32_to_f16(src[i]); ((uint16_t*)dst)[i]=h; q_out[i]=f16_to_f32(h); }"
+      "  }"
+      "}"
+      "static int test_one(const char *dir, const char *kn, int dt, int bm, uint32_t B, uint32_t H, uint32_t C,"
+      "                    uint32_t max_lp, uint32_t D, const int32_t *plens, uint32_t inc, float scale, float inv_n, int misalign) {"
+      "  char path[512]; snprintf(path,sizeof(path),\"%s/%s.ptx\",dir,kn); char *ptx=read_file(path); if(!ptx) return 1;"
+      "  CUmodule mod; CUfunction fn;"
+      "  if(p_cuModuleLoadDataEx(&mod,ptx,0,NULL,NULL)!=0 || p_cuModuleGetFunction(&fn,mod,kn)!=0){ free(ptx); return 1; }"
+      "  free(ptx);"
+      "  size_t eb = (dt==0)?4:2, nc = (size_t)B*H*C*D, np = (size_t)B*H*max_lp*D;"
+      "  float *hq=malloc(nc*4), *hkp=malloc((np?np:1)*4), *hvp=malloc((np?np:1)*4), *hkc=malloc(nc*4), *hvc=malloc(nc*4);"
+      "  float *qq=malloc(nc*4), *qkp=malloc((np?np:1)*4), *qvp=malloc((np?np:1)*4), *qkc=malloc(nc*4), *qvc=malloc(nc*4);"
+      "  void *dq_h=malloc(nc*eb), *dkp_h=malloc((np?np:1)*eb), *dvp_h=malloc((np?np:1)*eb), *dkc_h=malloc(nc*eb), *dvc_h=malloc(nc*eb);"
+      "  void *do_h=malloc(nc*eb);"
+      "  uint64_t st = 1234567ULL + B*31 + C*17 + D*13 + inc*7 + dt*3;"
+      "  for(size_t i=0;i<nc;i++){ hq[i]=rnd_f(&st,0.5f); hkc[i]=rnd_f(&st,0.5f); hvc[i]=rnd_f(&st,0.5f); }"
+      "  for(size_t i=0;i<np;i++){ hkp[i]=rnd_f(&st,0.5f); hvp[i]=rnd_f(&st,0.5f); }"
+      "  pack_buf(dt,hq,dq_h,nc,qq); pack_buf(dt,hkp,dkp_h,np,qkp); pack_buf(dt,hvp,dvp_h,np,qvp);"
+      "  pack_buf(dt,hkc,dkc_h,nc,qkc); pack_buf(dt,hvc,dvc_h,nc,qvc);"
+      "  size_t off = misalign ? eb : 0;"
+      "  CUdeviceptr dq,dkp,dvp,dkc,dvc,dpl,dout;"
+      "  p_cuMemAlloc(&dq,nc*eb+off); p_cuMemAlloc(&dkp,(np?np:1)*eb+off); p_cuMemAlloc(&dvp,(np?np:1)*eb+off);"
+      "  p_cuMemAlloc(&dkc,nc*eb+off); p_cuMemAlloc(&dvc,nc*eb+off); p_cuMemAlloc(&dpl,(size_t)B*4); p_cuMemAlloc(&dout,nc*eb+off);"
+      "  p_cuMemcpyHtoD(dq+off,dq_h,nc*eb); if(np){p_cuMemcpyHtoD(dkp+off,dkp_h,np*eb); p_cuMemcpyHtoD(dvp+off,dvp_h,np*eb);}"
+      "  p_cuMemcpyHtoD(dkc+off,dkc_h,nc*eb); p_cuMemcpyHtoD(dvc+off,dvc_h,nc*eb); p_cuMemcpyHtoD(dpl,plens,(size_t)B*4);"
+      "  CUdeviceptr pq=dq+off, pkp=dkp+off, pvp=dvp+off, pkc=dkc+off, pvc=dvc+off, po=dout+off;"
+      "  uint64_t lq=nc, lkp=np, lvp=np, lkc=nc, lvc=nc, lpl=B, lo=nc;"
+      "  unsigned gx = (C + (unsigned)bm - 1u) / (unsigned)bm;"
+      "  void *args[] = {&pq,&lq,&pkp,&lkp,&pvp,&lvp,&pkc,&lkc,&pvc,&lvc,&dpl,&lpl,&po,&lo,&B,&H,&C,&max_lp,&D,&inc,&scale,&inv_n};"
+      "  CUresult rc = p_cuLaunchKernel(fn,gx,H,B,128,1,1,0,NULL,args,NULL);"
+      "  CUresult sc = p_cuCtxSynchronize();"
+      "  int err = (rc!=0 || sc!=0);"
+      "  if(!err) p_cuMemcpyDtoH(do_h,po,nc*eb);"
+      "  double max_err = 0.0; double tol = (dt==0)?1e-4:((dt==1)?2e-2:8e-3);"
+      "  if(!err) for(uint32_t b=0;b<B;b++) for(uint32_t h=0;h<H;h++) {"
+      "    int32_t lp = plens[b]; double einv = (inv_n!=0.0f)?(double)inv_n:(1.0/(double)((lp+(int32_t)inc)>1?(lp+(int32_t)inc):1));"
+      "    for(uint32_t c=0;c<C;c++) {"
+      "      size_t cb = (((size_t)b*H+h)*C+c)*D; size_t pb0 = ((size_t)b*H+h)*max_lp*D;"
+      "      double acc[256]; for(uint32_t d=0;d<D;d++) acc[d]=0.0;"
+      "      for(int32_t j=0;j<lp;j++) {"
+      "        double dot=0.0; size_t jb = pb0 + (size_t)j*D;"
+      "        for(uint32_t d=0;d<D;d++) dot += (double)qq[cb+d]*(double)qkp[jb+d];"
+      "        double x = dot*(double)scale; double w = (x/(1.0+exp(-x)))*einv;"
+      "        for(uint32_t d=0;d<D;d++) acc[d] += w*(double)qvp[jb+d];"
+      "      }"
+      "      if(inc) {"
+      "        double dot=0.0; for(uint32_t d=0;d<D;d++) dot += (double)qq[cb+d]*(double)qkc[cb+d];"
+      "        double x = dot*(double)scale; double w = (x/(1.0+exp(-x)))*einv;"
+      "        for(uint32_t d=0;d<D;d++) acc[d] += w*(double)qvc[cb+d];"
+      "      }"
+      "      for(uint32_t d=0;d<D;d++) {"
+      "        double got = (dt==0)?(double)((float*)do_h)[cb+d]:((dt==1)?(double)bf16_to_f32(((uint16_t*)do_h)[cb+d]):(double)f16_to_f32(((uint16_t*)do_h)[cb+d]));"
+      "        double e = fabs(got - acc[d]); if(e > max_err) max_err = e;"
+      "      }"
+      "    }"
+      "  }"
+      "  if(err || !(max_err <= tol)) { fprintf(stderr,\"FAIL %s B=%u H=%u C=%u lp=%u D=%u inc=%u mis=%d rc=%d sc=%d max_err=%g tol=%g\\n\",kn,B,H,C,max_lp,D,inc,misalign,rc,sc,max_err,tol); err=1; }"
+      "  p_cuMemFree(dq); p_cuMemFree(dkp); p_cuMemFree(dvp); p_cuMemFree(dkc); p_cuMemFree(dvc); p_cuMemFree(dpl); p_cuMemFree(dout);"
+      "  p_cuModuleUnload(mod);"
+      "  free(hq);free(hkp);free(hvp);free(hkc);free(hvc);free(qq);free(qkp);free(qvp);free(qkc);free(qvc);"
+      "  free(dq_h);free(dkp_h);free(dvp_h);free(dkc_h);free(dvc_h);free(do_h); return err;"
+      "}")
+    "\n"))
+
+;; C11 driver part 3: 719 trap matrix, A100 serving benchmark timing, and main().
+(def- c-driver-p3 () -> str
+  (string-join
+    (list
+      "static int exec_trap_child(const char *self, const char *dir, const char *kn, int mode) {"
+      "  pid_t pid = fork(); if(pid > 0){ int st=0; waitpid(pid,&st,0); return (WIFEXITED(st) && WEXITSTATUS(st)==0)?0:1; }"
+      "  char sm[8]; snprintf(sm,sizeof(sm),\"%d\",mode); execl(self, self, \"--trap\", dir, kn, sm, (char*)NULL); _exit(127);"
+      "}"
+      "static int run_trap_mode(const char *dir, const char *kn, int mode) {"
+      "  if(!load_cuda()) return 3;"
+      "  CUcontext ctx; int dev=0; if(p_cuInit(0)!=0 || p_cuDeviceGet(&dev,0)!=0 || p_cuCtxCreate(&ctx,0,dev)!=0) return 4;"
+      "  char path[512]; snprintf(path,sizeof(path),\"%s/%s.ptx\",dir,kn); char *ptx=read_file(path);"
+      "  CUmodule mod; CUfunction fn; p_cuModuleLoadDataEx(&mod,ptx,0,NULL,NULL); p_cuModuleGetFunction(&fn,mod,kn); free(ptx);"
+      "  int is_f32 = (strstr(kn,\"f32\")!=NULL); int is_gen = (strstr(kn,\"gen\")!=NULL);"
+      "  size_t eb = is_f32 ? 4 : 2; unsigned bm = is_gen ? 4u : 64u;"
+      "  uint32_t B=2,H=2,C=64,max_lp=32,D=64,inc=1; float scale=0.125f, inv_n=0.0f;"
+      "  int32_t pl[2] = {16, 32}; if(mode==13) pl[1]=33; else if(mode==14) pl[0]=-1;"
+      "  size_t nc=(size_t)B*H*C*D, np=(size_t)B*H*max_lp*D;"
+      "  CUdeviceptr dq,dkp,dvp,dkc,dvc,dpl,dout;"
+      "  p_cuMemAlloc(&dq,nc*eb+(mode==15?1:0)); p_cuMemAlloc(&dkp,np*eb); p_cuMemAlloc(&dvp,np*eb);"
+      "  p_cuMemAlloc(&dkc,nc*eb); p_cuMemAlloc(&dvc,nc*eb); p_cuMemAlloc(&dpl,(size_t)B*4+(mode==16?2:0)); p_cuMemAlloc(&dout,nc*eb);"
+      "  p_cuMemcpyHtoD(dpl,pl,(size_t)B*4);"
+      "  uint64_t lq=nc,lkp=np,lvp=np,lkc=nc,lvc=nc,lpl=B,lo=nc;"
+      "  unsigned gx=(C+bm-1u)/bm,gy=H,gz=B,bx=128;"
+      "  if(mode==1) bx=64; else if(mode==2) gx+=1; else if(mode==3) gy=3; else if(mode==4) gz=3;"
+      "  else if(mode==5) B=0; else if(mode==6) D=(is_gen?257u:32u); else if(mode==7) inc=2;"
+      "  else if(mode==8) lq=nc-1; else if(mode==9) lkp=np-1; else if(mode==10) lkc=nc-1;"
+      "  else if(mode==11) lo=nc-1; else if(mode==12) lpl=1;"
+      "  else if(mode==15) dq+=1; else if(mode==16) dpl+=2;"
+      "  else if(mode==17) { B=8192u; H=4096u; C=0x80000000u; max_lp=0x80000000u; D=(is_gen?256u:64u); inc=0; lq=lkp=lvp=lkc=lvc=lpl=lo=0; gx=1; gy=1; gz=1; }"
+      "  else if(mode==18) { max_lp=16777217u; }"
+      "  else if(mode==19) { inv_n=-0.25f; }"
+      "  else if(mode==20) { inv_n=nanf(\"\"); }"
+      "  void *a[]={&dq,&lq,&dkp,&lkp,&dvp,&lvp,&dkc,&lkc,&dvc,&lvc,&dpl,&lpl,&dout,&lo,&B,&H,&C,&max_lp,&D,&inc,&scale,&inv_n};"
+      "  CUresult rc = p_cuLaunchKernel(fn,gx,gy,gz,bx,1,1,0,NULL,a,NULL);"
+      "  CUresult sc = p_cuCtxSynchronize();"
+      "  int ok = (mode==0) ? (rc==0 && sc==0) : (rc==0 && sc==719);"
+      "  if(!ok) fprintf(stderr,\"TRAP %s MODE %d FAILED: rc=%d sc=%d\\n\",kn,mode,rc,sc);"
+      "  return ok?0:1;"
+      "}"
+      "static void bench_one(const char *dir, const char *kn, const char *label) {"
+      "  char path[512]; snprintf(path,sizeof(path),\"%s/%s.ptx\",dir,kn); char *ptx=read_file(path); if(!ptx) return;"
+      "  CUmodule mod; CUfunction fn; p_cuModuleLoadDataEx(&mod,ptx,0,NULL,NULL); p_cuModuleGetFunction(&fn,mod,kn); free(ptx);"
+      "  uint32_t B=16,H=8,C=256,max_lp=1024,D=64,inc=1; float scale=0.125f, inv_n=0.0f;"
+      "  int32_t pl[16]; for(int i=0;i<16;i++) pl[i]=1024;"
+      "  size_t nc=(size_t)B*H*C*D, np=(size_t)B*H*max_lp*D;"
+      "  CUdeviceptr dq,dkp,dvp,dkc,dvc,dpl,dout;"
+      "  p_cuMemAlloc(&dq,nc*2); p_cuMemAlloc(&dkp,np*2); p_cuMemAlloc(&dvp,np*2);"
+      "  p_cuMemAlloc(&dkc,nc*2); p_cuMemAlloc(&dvc,nc*2); p_cuMemAlloc(&dpl,64); p_cuMemAlloc(&dout,nc*2);"
+      "  p_cuMemcpyHtoD(dpl,pl,64);"
+      "  uint64_t lq=nc,lkp=np,lvp=np,lkc=nc,lvc=nc,lpl=B,lo=nc;"
+      "  void *a[]={&dq,&lq,&dkp,&lkp,&dvp,&lvp,&dkc,&lkc,&dvc,&lvc,&dpl,&lpl,&dout,&lo,&B,&H,&C,&max_lp,&D,&inc,&scale,&inv_n};"
+      "  for(int i=0;i<10;i++) p_cuLaunchKernel(fn,4,H,B,128,1,1,0,NULL,a,NULL);"
+      "  p_cuCtxSynchronize();"
+      "  CUevent e0,e1; p_cuEventCreate(&e0,0); p_cuEventCreate(&e1,0);"
+      "  p_cuEventRecord(e0,NULL);"
+      "  for(int i=0;i<50;i++) p_cuLaunchKernel(fn,4,H,B,128,1,1,0,NULL,a,NULL);"
+      "  p_cuEventRecord(e1,NULL); p_cuEventSynchronize(e1);"
+      "  float ms=0.0f; p_cuEventElapsedTime(&ms,e0,e1);"
+      "  printf(\"[BENCH] hstu_prefix_%s (B=16 H=8 D=64 Lp=1024 C=256): %.3f ms/call\\n\", label, ms/50.0f);"
+      "  p_cuEventDestroy(e0); p_cuEventDestroy(e1);"
+      "  p_cuMemFree(dq);p_cuMemFree(dkp);p_cuMemFree(dvp);p_cuMemFree(dkc);p_cuMemFree(dvc);p_cuMemFree(dpl);p_cuMemFree(dout);"
+      "  p_cuModuleUnload(mod);"
+      "}"
+      "int main(int argc, char **argv) {"
+      "  if(argc>=5 && strcmp(argv[1],\"--trap\")==0) return run_trap_mode(argv[2],argv[3],atoi(argv[4]));"
+      "  if(argc<2) return 2; const char *dir=argv[1]; int san=(argc>=3 && strcmp(argv[2],\"--sanitize\")==0);"
+      "  if(!load_cuda()){printf(\"[SKIP] gpu_cr19_hstu_prefix: libcuda.so.1 not available\\n\"); return 77;}"
+      "  CUcontext ctx; int dev=0; if(p_cuInit(0)!=0 || p_cuDeviceGet(&dev,0)!=0 || p_cuCtxCreate(&ctx,0,dev)!=0){printf(\"[SKIP] gpu_cr19_hstu_prefix: no CUDA GPU available\\n\"); return 77;}"
+      "  int err=0;"
+      "  int32_t pl_var[4]={0, 17, 64, 131}; int32_t pl_zero[2]={0, 0}; int32_t pl_odd[2]={17, 131}; int32_t pl_edge[4]={1, 31, 32, 33};"
+      "  err |= test_one(dir,\"alien_hstu_prefix_tc_bf16_d64\",1,64, 4,2,65, 131,64, pl_var, 1, 0.125f, 0.0f, 0);"
+      "  err |= test_one(dir,\"alien_hstu_prefix_tc_bf16_d64\",1,64, 4,2,63, 33, 64, pl_edge,1, 0.125f, 0.0f, 0);"
+      "  err |= test_one(dir,\"alien_hstu_prefix_tc_bf16_d64\",1,64, 4,2,64, 33, 64, pl_edge,0, 0.125f, 0.0f, 1);"
+      "  err |= test_one(dir,\"alien_hstu_prefix_tc_bf16_d64\",1,64, 4,2,13, 131,64, pl_var, 0, 0.125f, 0.01f, 1);"
+      "  err |= test_one(dir,\"alien_hstu_prefix_tc_bf16_d64\",1,64, 2,2,1,  0,  64, pl_zero,1, 0.125f, 0.0f, 0);"
+      "  err |= test_one(dir,\"alien_hstu_prefix_tc_bf16_d16\",1,64, 4,2,63, 33, 16, pl_edge,1, 0.25f,  0.0f, 0);"
+      "  err |= test_one(dir,\"alien_hstu_prefix_tc_f16_d80\", 2,64, 4,2,64, 33, 80, pl_edge,1, 0.11f,  0.0f, 1);"
+      "  err |= test_one(dir,\"alien_hstu_prefix_tc_f16_d64\", 2,64, 4,2,65, 131,64, pl_var, 1, 0.125f, 0.0f, 0);"
+      "  err |= test_one(dir,\"alien_hstu_prefix_tc_f16_d128\",2,64, 2,2,13, 131,128,pl_odd, 1, 0.088f, 0.0f, 1);"
+      "  err |= test_one(dir,\"alien_hstu_prefix_tc_bf16_d128\",1,64,2,2,13, 131,128,pl_odd, 0, 0.088f, 0.0f, 0);"
+      "  err |= test_one(dir,\"alien_hstu_prefix_f32_d64\",    0,64, 4,2,65, 131,64, pl_var, 1, 0.125f, 0.0f, 0);"
+      "  err |= test_one(dir,\"alien_hstu_prefix_f32_d64\",    0,64, 4,2,63, 33, 64, pl_edge,1, 0.125f, 0.0f, 0);"
+      "  err |= test_one(dir,\"alien_hstu_prefix_f32_d64\",    0,64, 2,2,13, 131,64, pl_odd, 0, 0.125f, 0.02f,1);"
+      "  err |= test_one(dir,\"alien_hstu_prefix_f32_d128\",   0,64, 2,2,13, 131,128,pl_odd, 1, 0.088f, 0.0f, 0);"
+      "  err |= test_one(dir,\"alien_hstu_prefix_gen_bf16\",   1,4,  2,2,13, 131,37, pl_odd, 1, 0.15f,  0.0f, 1);"
+      "  err |= test_one(dir,\"alien_hstu_prefix_gen_f16\",    2,4,  2,2,13, 131,24, pl_odd, 1, 0.20f,  0.0f, 0);"
+      "  err |= test_one(dir,\"alien_hstu_prefix_gen_f32\",    0,4,  4,2,13, 131,37, pl_var, 1, 0.15f,  0.0f, 1);"
+      "  if(!san && !err) { bench_one(dir,\"alien_hstu_prefix_tc_bf16_d64\",\"bf16\"); bench_one(dir,\"alien_hstu_prefix_tc_f16_d64\",\"f16\"); }"
+      "  p_cuCtxDestroy(ctx);"
+      "  if(!san && !err) {"
+      "    for(int m=0;m<=20;m++) err |= exec_trap_child(argv[0],dir,\"alien_hstu_prefix_tc_bf16_d64\",m);"
+      "    int xm[] = {0, 8, 13, 15, 17, 18, 19, 20};"
+      "    for(int i=0;i<8;i++) { err |= exec_trap_child(argv[0],dir,\"alien_hstu_prefix_f32_d64\",xm[i]);"
+      "                         err |= exec_trap_child(argv[0],dir,\"alien_hstu_prefix_gen_bf16\",xm[i]); }"
+      "  }"
+      "  if(!err) printf(\"[OK] cr19_w9_driver (17x exact-size FP64 parity incl. C=63/64 Lp=0/1/31/32/33 TC D=16/80 + %s)\\n\", san?\"sanitize\":\"34x 719 traps + 3x OK controls\");"
+      "  return err;"
+      "}")
+    "\n"))
+
+;; Runs compute-sanitizer for each tool in tools on bpath dir --sanitize.
+(def- run-sanitizers! ((cs str) (bpath str) (dir str) (tools (list str))) -> bool (!exec !try)
+  (if (null tools) t
+    (let* ((tl (car tools))
+           (cmd (if (equal tl "racecheck")
+                  (list cs "--tool" "racecheck" "--racecheck-detect-level" "info" "--error-exitcode=99" bpath dir "--sanitize")
+                  (list cs "--tool" tl "--error-exitcode=99" bpath dir "--sanitize")))
+           (rs (sh/exec-cmd cmd "")))
+      (check (cat "compute-sanitizer " tl ": " (at rs 1) " " (at rs 2)) (fx= (at rs 0) 0))
+      (run-sanitizers! cs bpath dir (cdr tools)))))
+
+;; Writes PTX files, builds & runs C11 GPU driver, and optionally runs compute-sanitizer.
+(def- gate-gpu-driver! ((dir str)) -> bool (!io !fs !fs-ro !exec !try)
+  (let* ((cc (find-cc))
+         (cs (find-cuda-tool "compute-sanitizer")))
+    (if (equal cc "")
+      (if (cuda-required-p) (error "m13_cr19_hstu_prefix_test: no C compiler found")
+        (progn (print "[SKIP] gpu_cr19_hstu_prefix: C compiler not found") nil))
+      (let* ((_k1 (write-file (cat dir "/alien_hstu_prefix_tc_bf16_d64.ptx") (hp/hstu-prefix-ptx 'bf16 64)))
+             (_k1a (write-file (cat dir "/alien_hstu_prefix_tc_bf16_d16.ptx") (hp/hstu-prefix-ptx 'bf16 16)))
+             (_k2 (write-file (cat dir "/alien_hstu_prefix_tc_f16_d64.ptx") (hp/hstu-prefix-ptx 'f16 64)))
+             (_k2a (write-file (cat dir "/alien_hstu_prefix_tc_f16_d80.ptx") (hp/hstu-prefix-ptx 'f16 80)))
+             (_k3 (write-file (cat dir "/alien_hstu_prefix_tc_bf16_d128.ptx") (hp/hstu-prefix-ptx 'bf16 128)))
+             (_k4 (write-file (cat dir "/alien_hstu_prefix_tc_f16_d128.ptx") (hp/hstu-prefix-ptx 'f16 128)))
+             (_k5 (write-file (cat dir "/alien_hstu_prefix_f32_d64.ptx") (hp/hstu-prefix-ptx 'f32 64)))
+             (_k6 (write-file (cat dir "/alien_hstu_prefix_f32_d128.ptx") (hp/hstu-prefix-ptx 'f32 128)))
+             (_k7 (write-file (cat dir "/alien_hstu_prefix_gen_bf16.ptx") (hp/hstu-prefix-ptx 'bf16 0)))
+             (_k8 (write-file (cat dir "/alien_hstu_prefix_gen_f16.ptx") (hp/hstu-prefix-ptx 'f16 0)))
+             (_k9 (write-file (cat dir "/alien_hstu_prefix_gen_f32.ptx") (hp/hstu-prefix-ptx 'f32 0)))
+             (cpath (cat dir "/cr19_hstu_prefix_drv.c"))
+             (bpath (cat dir "/cr19_hstu_prefix_drv"))
+             (_wc (write-file cpath (cat (c-driver-p1) "\n" (c-driver-p2) "\n" (c-driver-p3) "\n"))))
+        (let ((rc (sh/exec-cmd (list cc "-std=c11" "-O2" cpath "-o" bpath "-ldl" "-lm") "")))
+          (check (cat "cc driver: " (at rc 2)) (fx= (at rc 0) 0)))
+        (let* ((rr (sh/exec-cmd (list bpath dir) "")) (code (at rr 0)))
+          (print (at rr 1))
+          (cond
+            ((fx= code 77)
+             (if (cuda-required-p) (error "m13_cr19_hstu_prefix_test: ALIEN_ML_REQUIRE_CUDA=1 but no CUDA GPU available")
+               nil))
+            (t
+             (check (cat "driver parity+traps: " (at rr 2)) (fx= code 0))
+             (if (sanitize-enabled-p)
+               (if (equal cs "")
+                 (if (cuda-required-p) (error "ALIEN_CR19_SANITIZE=1 but compute-sanitizer not found")
+                   (print "[SKIP] cr19_w9_sanitizer: compute-sanitizer not found"))
+                 (progn
+                   (run-sanitizers! cs bpath dir '("memcheck" "racecheck" "initcheck" "synccheck"))
+                   (print "[OK] cr19_w9_sanitizer (memcheck=0, racecheck --detect-level info=0, initcheck=0, synccheck=0)")))
+               (print "[SKIP] cr19_w9_sanitizer: set ALIEN_CR19_SANITIZE=1 to run"))
+             t)))))))
+
+;; ---------------------------------------------------------------------------
+;; Gate 2b: Live Daemon A/B/A CUDA-Graph Replay & active_handles == 0 Check
+;; ---------------------------------------------------------------------------
+
+;; Fills an f32-vec with deterministic pseudo-random values in [-sc, sc].
+(def- fill-rnd! ((v f32-vec) (i i64) (n i64) (s i64) (sc f64)) -> f32-vec
+  (if (fx>= i n) v
+    (let* ((s1 (fx+ (fx* s 1103515245) 12345))
+           (u (f64/ (f64 (fxand (fxshr s1 16) 32767)) 16384.0)))
+      (fill-rnd! (put v i (f64* (f64- u 1.0) sc)) (fx+ i 1) n s1 sc))))
+
+;; Uploads deterministic pseudo-random bf16 tensor.
+(def- up-bf16! ((sess rt/RtSession) (n i64) (seed i64) (sc f64)) -> i64 (!io !fs !net !try)
+  (ok "up-bf16" (rt/rt-upload-bf16 sess (fill-rnd! (f32-vec-make n 0.0) 0 n seed sc))))
+
+;; True when two f32-vecs are bit-for-bit identical across n elements.
+(def- f32-eq-p ((a f32-vec) (b f32-vec) (i i64) (n i64)) -> bool
+  (cond ((fx>= i n) t) ((not (f64= (at a i) (at b i))) nil) (t (f32-eq-p a b (fx+ i 1) n))))
+
+;; Frees a list of device handles.
+(def- free-hs! ((sess rt/RtSession) (hs (list i64))) -> bool (!io !net !try)
+  (if (null hs) t (progn (rt/rt-free sess (car hs)) (free-hs! sess (cdr hs)))))
+
+;; Reads current active GPU tensor handle count from rt-info.
+(def- active-handles! ((sess rt/RtSession)) -> i64 (!io !net !try)
+  (let ((r (rt/rt-info sess)))
+    (if (eq (car r) 'err) -1
+      (let* ((tok (map-get-or (cdr r) "active_handles" ""))
+             (v (if (fx> (len tok) 0) (s/parse-int-strict tok) nil)))
+        (if (null v) -1 v)))))
+
+;; Resolves caller-supplied ALIEN_ML_RT_BIN or builds via source-fingerprinted rt-build-daemon.
+(def- resolve-daemon! () -> str (!io !fs !fs-ro !exec !try)
+  (let ((bin (sh/getenv-or "ALIEN_ML_RT_BIN" "")))
+    (cond
+      ((equal bin "") (ok "build-rt" (rt/rt-build-daemon "." nil)))
+      ((sh/exec-p bin) bin)
+      (t (error "ALIEN_ML_RT_BIN is not executable")))))
+
+;; Live CUDA-Graph A/B/A replay test reusing shared prefix KV-cache + active_handles == 0 leak check.
+(def- gate-gpu-aba! () -> bool (!io !fs !fs-ro !net !exec !try)
+  (let* ((bpath (resolve-daemon!))
+         (sess (ok "start" (rt/rt-start bpath "cuda")))
+         (res (xa-try
+                (lambda ()
+                  (let* ((b 2) (h 4) (c 64) (mlp 128) (d 64)
+                         (nc (fx* (fx* b h) (fx* c d))) (np (fx* (fx* b h) (fx* mlp d)))
+                         (cfg (hp/make-hstuprefixcfg b h c mlp d 'bf16 t 0.125 0.0))
+                         (ks (hp/hstu-prefix-kspec "sm_80" 'bf16 d))
+                         (kid (ok "kload" (rt/rt-kernel-load-ptx sess (hp/hstuprefixkspec-name ks)
+                                                                 (hp/hstuprefixkspec-ptx ks)
+                                                                 (hp/hstuprefixkspec-block ks))))
+                         (pl (hp/hstu-prefix-cache-plan-build-default cfg kid))
+                         (pid (ok "pcreate" (rt/rt-plan-create sess (hp/hstuprefixplan-n-inputs pl)
+                                                               (hp/hstuprefixplan-out-regs pl)
+                                                               (hp/hstuprefixplan-lines pl))))
+                         (kp (up-bf16! sess np 11 0.5)) (vp (up-bf16! sess np 22 0.5))
+                         (plens (ok "up-plens" (rt/rt-upload-i32 sess (put (put (i32-vec-make 2 0) 0 96) 1 128))))
+                         (qa (up-bf16! sess nc 33 0.5)) (kca (up-bf16! sess nc 44 0.5)) (vca (up-bf16! sess nc 55 0.5))
+                         (qb (up-bf16! sess nc 66 0.5)) (kcb (up-bf16! sess nc 77 0.5)) (vcb (up-bf16! sess nc 88 0.5))
+                         (ia (list qa kp vp kca vca plens))
+                         (ib (list qb kp vp kcb vcb plens))
+                         (oa1 (ok "ra1" (rt/rt-plan-run sess pid ia nil)))
+                         (va1 (ok "da1" (rt/rt-download-bf16 sess (car oa1))))
+                         (ob  (ok "rb"  (rt/rt-plan-run sess pid ib nil)))
+                         (vb  (ok "db"  (rt/rt-download-bf16 sess (car ob))))
+                         (oa2 (ok "ra2" (rt/rt-plan-run sess pid ia nil)))
+                         (va2 (ok "da2" (rt/rt-download-bf16 sess (car oa2)))))
+                    (check "A/B/A CUDA-Graph bit-exact" (f32-eq-p va1 va2 0 nc))
+                    (check "A != B" (not (f32-eq-p va1 vb 0 nc)))
+                    (free-hs! sess oa1) (free-hs! sess ob) (free-hs! sess oa2)
+                    (rt/rt-plan-free sess pid)
+                    (free-hs! sess (list kp vp plens qa kca vca qb kcb vcb))
+                    (check "active_handles == 0" (fx= (active-handles! sess) 0))
+                    (print "[OK] cr19_w9_aba_cgraph (shared KV-cache A/B/A CUDA-Graph bit-exact, active_handles==0)")
+                    t)))))
+    (rt/rt-stop sess)
+    (if (eq (at res 0) 'err) (error (str (at res 1))) t)))
+
+;; Main test entrypoint with sh/with-temp-dir cleanup.
+(def xa-cli-main () -> i64 (!io !fs !fs-ro !net !exec !try)
+  (sh/with-temp-dir "cr19_hstu_prefix"
+    (lambda ((dir str))
+      (gate-caps! dir)
+      (gate-contracts!)
+      (gate-ptx-matrix! dir)
+      (if (cuda-enabled-p)
+        (if (gate-gpu-driver! dir) (gate-gpu-aba!) nil)
+        (if (cuda-required-p)
+          (error "ALIEN_ML_REQUIRE_CUDA=1 but CUDA_VISIBLE_DEVICES is empty")
+          (print "[SKIP] gpu_cr19_hstu_prefix: CUDA_VISIBLE_DEVICES is empty")))
+      (print "M13_CR19_HSTU_PREFIX_PASS")
+      0)))
