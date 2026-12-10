@@ -604,6 +604,8 @@ private fun xaBeA64RtFixedArity1G2(rtName: Any?): Any? {
                     rtName == "rt_b_unix_connect" ||
                     rtName == "rt_b_write_stdout" ||
                     rtName == "rt_f64_to_str_raw" ||
+                    rtName == "rt_ffi_handle_new" ||
+                    rtName == "rt_ffi_handle_get" ||
                     rtName == "rt_val_to_raw_i64") -> {
                     return 1L
                 }
@@ -614,7 +616,9 @@ private fun xaBeA64RtFixedArity1G2(rtName: Any?): Any? {
                     rtName == "rt_b_char_code_at" ||
                     rtName == "rt_b_f32_vec_make" ||
                     rtName == "rt_b_i32_vec_make" ||
-                    rtName == "rt_b_i64_vec_make") -> {
+                    rtName == "rt_b_i64_vec_make" ||
+                    rtName == "rt_ffi_handle_set" ||
+                    rtName == "rt_ffi_handle_put") -> {
                     return 2L
                 }
                 (rtName == "rt_b_f64_vec_axpy" ||
@@ -633,7 +637,9 @@ private fun xaBeA64RtFixedArity1G2(rtName: Any?): Any? {
                     rtName == "rt_b_recv_deadline" ||
                     rtName == "rt_b_recv_mbox_raw" ||
                     rtName == "rt_b_string_length" ||
-                    rtName == "rt_b_f64_vec_sum_u") -> {
+                    rtName == "rt_b_f64_vec_sum_u" ||
+                    rtName == "rt_ffi_handle_free" ||
+                    rtName == "rt_ffi_handle_take") -> {
                     return 1L
                 }
                 (rtName == "rt_arena_unwind_to" ||
@@ -685,7 +691,8 @@ private fun xaBeA64RtFixedArity1G2(rtName: Any?): Any? {
                     rtName == "rt_b_slice_to_string" ||
                     rtName == "rt_b_slice_to_symbol" ||
                     rtName == "rt_b_string_downcase" ||
-                    rtName == "rt_b_f64_vec_scale_u") -> {
+                    rtName == "rt_b_f64_vec_scale_u" ||
+                    rtName == "rt_ffi_handle_poison") -> {
                     return 1L
                 }
                 (rtName == "rt_b_bytes_scan_atom" ||
@@ -716,7 +723,8 @@ private fun xaBeA64RtFixedArity1G2(rtName: Any?): Any? {
                     rtName == "rt_b_string_to_number" ||
                     rtName == "rt_b_string_to_symbol" ||
                     rtName == "rt_b_symbol_to_string" ||
-                    rtName == "rt_b_u8_vec_from_list") -> {
+                    rtName == "rt_b_u8_vec_from_list" ||
+                    rtName == "rt_ffi_handle_valid_p") -> {
                     return 1L
                 }
                 rtName == "rt_b_bytes_write_file" -> {

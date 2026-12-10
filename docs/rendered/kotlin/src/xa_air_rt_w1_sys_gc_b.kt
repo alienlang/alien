@@ -4373,6 +4373,40 @@ private fun xaAirRtW1sGcArenaRoutinesBPart05(): Any? {
             ),
             listOf(
                 "let",
+                listOf(listOf("hmask", "i64", listOf("load", "i64", listOf("i64->ptr", listOf("+", "tc", 73696L)), 0L))),
+                listOf(
+                    "if",
+                    listOf("!=", "hmask", 0L),
+                    listOf(
+                        "let",
+                        listOf(listOf("hi", "i64", 0L)),
+                        listOf(
+                            "while",
+                            listOf("<", "hi", 62L),
+                            listOf(
+                                "if",
+                                listOf("!=", listOf("and", listOf("shr", "hmask", "hi"), 1L), 0L),
+                                listOf(
+                                    "let",
+                                    listOf(listOf("hslot", "i64", listOf("+", listOf("+", "tc", 72704L), listOf("shl", "hi", 4L)))),
+                                    listOf(
+                                        "call-void",
+                                        "rt_w1s_gc_scan_range_minor",
+                                        "hslot",
+                                        listOf("+", "hslot", 8L),
+                                        "ns",
+                                        "nsz",
+                                        "to_slot"
+                                    )
+                                )
+                            ),
+                            listOf("set!", "hi", listOf("+", "hi", 1L))
+                        )
+                    )
+                )
+            ),
+            listOf(
+                "let",
                 listOf(
                     listOf("rcnt", "i64", listOf("tc-load", "remset-count")),
                     listOf("rbuf", "i64", listOf("tc-load", "remset-buf")),
@@ -5071,6 +5105,43 @@ private fun xaAirRtW1sGcArenaRoutinesBPart07(): Any? {
                                 )
                             ),
                             listOf("set!", "ri", listOf("+", "ri", 1L))
+                        )
+                    )
+                )
+            ),
+            listOf(
+                "let",
+                listOf(listOf("hmask", "i64", listOf("load", "i64", listOf("i64->ptr", listOf("+", "tc", 73696L)), 0L))),
+                listOf(
+                    "if",
+                    listOf("!=", "hmask", 0L),
+                    listOf(
+                        "let",
+                        listOf(listOf("hi", "i64", 0L)),
+                        listOf(
+                            "while",
+                            listOf("<", "hi", 62L),
+                            listOf(
+                                "if",
+                                listOf("!=", listOf("and", listOf("shr", "hmask", "hi"), 1L), 0L),
+                                listOf(
+                                    "let",
+                                    listOf(listOf("hslot", "i64", listOf("+", listOf("+", "tc", 72704L), listOf("shl", "hi", 4L)))),
+                                    listOf(
+                                        "call-void",
+                                        "rt_w1s_gc_scan_range_2gen",
+                                        "hslot",
+                                        listOf("+", "hslot", 8L),
+                                        "ns",
+                                        "ne",
+                                        "os",
+                                        "oe",
+                                        "to_slot",
+                                        "is_maj"
+                                    )
+                                )
+                            ),
+                            listOf("set!", "hi", listOf("+", "hi", 1L))
                         )
                     )
                 )
@@ -6550,6 +6621,32 @@ private fun xaAirRtW1sGcArenaRoutinesBPart13(): Any? {
                             "if",
                             listOf("u<", "mg_s", "mg_e"),
                             listOf("call-void", "rt_w1s_fwd_range", "mg_s", "mg_e")
+                        )
+                    )
+                ),
+                listOf(
+                    "let",
+                    listOf(listOf("hmask", "i64", listOf("load", "i64", listOf("i64->ptr", listOf("+", "tc", 73696L)), 0L))),
+                    listOf(
+                        "if",
+                        listOf("!=", "hmask", 0L),
+                        listOf(
+                            "let",
+                            listOf(listOf("hi", "i64", 0L)),
+                            listOf(
+                                "while",
+                                listOf("<", "hi", 62L),
+                                listOf(
+                                    "if",
+                                    listOf("!=", listOf("and", listOf("shr", "hmask", "hi"), 1L), 0L),
+                                    listOf(
+                                        "let",
+                                        listOf(listOf("hslot", "i64", listOf("+", listOf("+", "tc", 72704L), listOf("shl", "hi", 4L)))),
+                                        listOf("call-void", "rt_w1s_fwd_range", "hslot", listOf("+", "hslot", 8L))
+                                    )
+                                ),
+                                listOf("set!", "hi", listOf("+", "hi", 1L))
+                            )
                         )
                     )
                 ),

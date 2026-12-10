@@ -145,6 +145,11 @@ export function errorCodeFromStatus(status) {
   if (status === 112) return 'database-corrupt';
   if (status === 113) return 'limit-exceeded';
   if (status === 114) return 'internal-error';
+  // Query errors (200 + qry-err-code from lib/db_mobile/query.aln)
+  if (status === 201 || status === 202) return 'bad-argument';
+  if (status === 203 || status === 204 || status === 205) return 'limit-exceeded';
+  if (status === 206) return 'invalid-state';
+  if (status === 207) return 'database-corrupt';
   // Recovery corruption errors (401..412)
   if (status >= 401 && status <= 412) return 'database-corrupt';
   if (status >= 1 && status <= 16) return 'protocol-error';

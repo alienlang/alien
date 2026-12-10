@@ -1609,9 +1609,21 @@
     (lget 0) (mem 41 3 0) (gset (xa-be-wasm-g-imp-rec))
     (lget 0) (op 173) (i64 (xa-be-wasm-host-rec-size)) (op 124) (gset (xa-be-wasm-g-ssp))))
 
+;; Poison any busy R1 library handles (TC+73704 != 0) when the module links rt_ffi_handle_poison_busy.
+(def xa-be-wasm-poison-busy-handles (mc acc)
+  (let ((info (xa-be-wasm-fn-info "rt_ffi_handle_poison_busy" mc)))
+    (if (null info)
+      acc
+      (->> acc
+        (xa-obj-wasm-i32-const (fx+ (xa-be-wasm-tc-base) 73704)) (xa-obj-wasm-mem 41 3 0)
+        (xa-obj-wasm-i64-const 0) (xa-obj-wasm-op 82)
+        (xa-obj-wasm-if 64)
+        (xa-obj-wasm-call (nth 0 info))
+        (xa-obj-wasm-end)))))
+
 ;; Body of rt_wasm_reset_state, run when a host entry finds the in-wasm flag still set (an uncatchable trap killed the
 ;; previous activation): with no suspended host import return to the idle baseline, else roll back to the innermost
-;; import record, whose caller may still be live. Clears the flag.
+;; import record, whose caller may still be live. Poisons any busy R1 handles and clears the flag.
 (def xa-be-wasm-reset-state-body (mc)
   (let ((zero (xa-obj-wasm-i64-const 0 nil)))
     (xa-be-wasm-asm nil
@@ -1622,6 +1634,7 @@
       (xa-be-wasm-unwind-ffi-to zero mc)
       (xa-be-wasm-set-cstr-top zero)
       (else) (xa-be-wasm-restore-imp-rec mc) (end)
+      (xa-be-wasm-poison-busy-handles mc)
       (i32 0) (gset (xa-be-wasm-g-act)))))
 
 ;; Root a variadic tail handoff before calling code that can allocate or enter another closure.
@@ -2146,8 +2159,8 @@
     (xa-be-wasm-asm nil
       (xa-be-wasm-enter mc) (xa-be-wasm-save-state sv)
       (try bt) (xa-be-wasm-acc-append body)
-      (catch (xa-be-wasm-exit-tag)) (xa-be-wasm-acc-append dflt)
-      (catch-all) (xa-be-wasm-restore-state sv mc) (xa-be-wasm-leave) (rethrow 0) (end)
+      (catch (xa-be-wasm-exit-tag)) (xa-be-wasm-poison-busy-handles mc) (xa-be-wasm-acc-append dflt)
+      (catch-all) (xa-be-wasm-poison-busy-handles mc) (xa-be-wasm-restore-state sv mc) (xa-be-wasm-leave) (rethrow 0) (end)
       (xa-be-wasm-restore-state sv mc) (xa-be-wasm-leave))))
 
 ;; Leave through the exit tag, or trap with `unreachable` under --wasm-no-eh (which emits no exception handling).
@@ -2562,7 +2575,8 @@
          (wasi (xa-tgt-wasi-p td))
          (has-ffi (or (not (null exps)) (not (null exts))))
          (lmod1 (if shake-p (xa-be-wasm-shake-user-lmod lmod cmod top-fn fn-lbl-map lib-p exps) lmod))
-         (lmod2 (xa-be-wasm-spec-print-mod lmod1 data-map))
+         (lmod2a (xa-be-wasm-spec-print-mod lmod1 data-map))
+         (lmod2 (xa-be-wasm-spec-f64-mod lmod2a cmod))
          (bclo-tbl (xa-air-rt-bclo-table))
          (bclo-refs0 (xa-air-rt-collect-bclo-refs lmod2 cmod))
          (bclo-flbls (xa-be-a64-collect-bclo-flbls bclo-refs0 bclo-tbl nil))

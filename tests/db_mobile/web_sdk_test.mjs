@@ -2017,4 +2017,401 @@ await test('Shared module-level Worker enforces 4-slot limit across create/open/
   }
 });
 
+// ===========================================================================
+// 5. Live Wasm32 E2E: maintainCheckpoint() & Two-Replica CRDT Sync Parity
+// ===========================================================================
+
+await test('Live Wasm32 E2E: maintainCheckpoint() + close + reopen + obsolete cleanup', async () => {
+  const opfs = new MockOpfs();
+  const host = new AlienDBWorkerHost({
+    storage: opfs.storageProvider,
+    locks: opfs.locks,
+    randomBytes: makeDetRng(901),
+    wasmModules: { core: coreWasmMod },
+    reqBufBytes: 1024 * 1024,
+    respBufBytes: 1024 * 1024,
+  });
+
+  await AlienDBMobile.create({
+    name: 'CkptApp',
+    tables: NOTES_SCHEMA,
+    durabilityMode: 'normal',
+    profile: 'core',
+    host,
+  });
+
+  const db = await AlienDBMobile.open({ name: 'CkptApp', profile: 'core', host });
+  await db.write([
+    { kind: 'insert', tableId: 1n, row: { pk: 1n, values: [1n, 'alpha-before-ckpt', 10n] } },
+    { kind: 'insert', tableId: 1n, row: { pk: 2n, values: [2n, 'beta-before-ckpt', 20n] } },
+  ]);
+
+  // First checkpoint writes seg-1-0.adms and publishes manifest gen+1.
+  const ck1 = await db.maintainCheckpoint();
+  assert.equal(ck1.checkpointId, 1n);
+  assert.ok(ck1.segmentName.startsWith('seg-1-'), `expected seg-1-*, got ${ck1.segmentName}`);
+  assert.equal(ck1.registerSegmentName, null);
+
+  // Write another row and run a second checkpoint -> first row segment becomes obsolete and is deleted!
+  await db.write([
+    { kind: 'insert', tableId: 1n, row: { pk: 3n, values: [3n, 'gamma-after-ck1', 30n] } },
+  ]);
+  const ck2 = await db.maintainCheckpoint();
+  assert.equal(ck2.checkpointId, 2n);
+  assert.ok(ck2.obsoleteFiles.includes(ck1.segmentName), 'second checkpoint must retire first row segment');
+
+  // Verify the retired segment file was physically removed from OPFS edition directory.
+  const dbInt = host.getDbInternalForTest(db.dbId);
+  const edFiles = [];
+  for await (const [fname] of dbInt.session.edDir.entries()) {
+    edFiles.push(fname);
+  }
+  assert.equal(edFiles.includes(ck1.segmentName), false, 'obsolete segment must be deleted from OPFS');
+  assert.equal(edFiles.includes(ck2.segmentName), true, 'active checkpoint segment must exist in OPFS');
+
+  await db.close();
+
+  // Reopen in fresh Wasm instance and verify all 3 rows survived!
+  const db2 = await AlienDBMobile.open({ name: 'CkptApp', profile: 'core', host });
+  assert.deepEqual(await db2.get(1n, 1n), { pk: 1n, values: [1n, 'alpha-before-ckpt', 10n] });
+  assert.deepEqual(await db2.get(1n, 2n), { pk: 2n, values: [2n, 'beta-before-ckpt', 20n] });
+  assert.deepEqual(await db2.get(1n, 3n), { pk: 3n, values: [3n, 'gamma-after-ck1', 30n] });
+  const st = await db2.stats();
+  assert.ok(st.cutLsn >= 2n, `expected cutLsn >= 2 after checkpoint reopen, got ${st.cutLsn}`);
+  await db2.close();
+  await AlienDBMobile.destroy('CkptApp', { host });
+});
+
+await test('Live Wasm32 E2E: two-replica CRDT syncCreateGroup/syncJoin/syncPass/syncStep convergence', async () => {
+  const opfs = new MockOpfs();
+  const host = new AlienDBWorkerHost({
+    storage: opfs.storageProvider,
+    locks: opfs.locks,
+    randomBytes: makeDetRng(902),
+    wasmModules: { core: coreWasmMod },
+    reqBufBytes: 1024 * 1024,
+    respBufBytes: 1024 * 1024,
+  });
+
+  const SYNC_SCHEMA = [
+    {
+      id: 1n,
+      name: 'tasks',
+      version: 1n,
+      pkColumn: 'id',
+      syncGranularity: 'cell',
+      columns: [
+        { id: 1n, name: 'id', type: 'i64', nullable: false },
+        { id: 2n, name: 'title', type: 'str', nullable: false, maxBytes: 256n },
+        { id: 3n, name: 'score', type: 'i64', nullable: false },
+      ],
+    },
+  ];
+
+  await AlienDBMobile.create({
+    name: 'SyncRepA',
+    tables: SYNC_SCHEMA,
+    durabilityMode: 'full',
+    replicaId: 101n,
+    profile: 'core',
+    host,
+  });
+  await AlienDBMobile.create({
+    name: 'SyncRepB',
+    tables: SYNC_SCHEMA,
+    durabilityMode: 'full',
+    replicaId: 202n,
+    profile: 'core',
+    host,
+  });
+
+  const dbA = await AlienDBMobile.open({ name: 'SyncRepA', profile: 'core', host });
+  const dbB = await AlienDBMobile.open({ name: 'SyncRepB', profile: 'core', host });
+
+  const gA = await dbA.syncCreateGroup(888n);
+  assert.equal(gA.groupId, 888n);
+  assert.equal(gA.flushBeforePublish, true);
+
+  const gB = await dbB.syncJoin(888n);
+  assert.equal(gB.groupId, 888n);
+  assert.equal(gB.flushBeforePublish, true);
+
+  await dbA.write(
+    [{ kind: 'insert', tableId: 1n, row: { pk: 1n, values: [1n, 'web-from-A', 10n] } }],
+    { physicalTimeMs: 1000n },
+  );
+  await dbB.write(
+    [{ kind: 'insert', tableId: 1n, row: { pk: 2n, values: [2n, 'web-from-B', 20n] } }],
+    { physicalTimeMs: 1001n },
+  );
+
+  // Run full sync pass from A -> B until kind === 2n (Done).
+  let stepA = await dbA.syncPass('repB', 1n, 16n);
+  assert.equal(stepA.kind, 1n);
+  assert.ok(stepA.wire instanceof Uint8Array && stepA.wire.length > 0);
+
+  for (let rt = 0; rt < 16 && stepA.kind === 1n && stepA.wire; rt++) {
+    const respB = await dbB.syncStep({
+      role: 0n,
+      peerId: 'repA',
+      wire: stepA.wire,
+      physicalTimeMs: BigInt(2000 + rt),
+      maxRespRows: 256n,
+    });
+    assert.equal(respB.role, 0n);
+    assert.ok(respB.responseWire instanceof Uint8Array && respB.responseWire.length > 0);
+
+    stepA = await dbA.syncStep({
+      role: 1n,
+      peerId: 'repB',
+      wire: respB.responseWire,
+      physicalTimeMs: BigInt(2100 + rt),
+      maxRespRows: 256n,
+    });
+    assert.equal(stepA.role, 1n);
+  }
+  assert.equal(stepA.kind, 2n, 'Web two-replica CRDT sync pass must converge to Done (kind=2n)');
+
+  // Checkpoint both synced replicas (writes ADMS + ADRG register segments!), close, reopen, verify!
+  const ckA = await dbA.maintainCheckpoint();
+  const ckB = await dbB.maintainCheckpoint();
+  assert.ok(ckA.registerSegmentName && ckA.registerSegmentName.startsWith('seg-1-2'), 'A checkpoint must write ADRG');
+  assert.ok(ckB.registerSegmentName && ckB.registerSegmentName.startsWith('seg-1-2'), 'B checkpoint must write ADRG');
+
+  await dbA.close();
+  await dbB.close();
+
+  const dbA2 = await AlienDBMobile.open({ name: 'SyncRepA', profile: 'core', host });
+  const dbB2 = await AlienDBMobile.open({ name: 'SyncRepB', profile: 'core', host });
+  for (const rep of [dbA2, dbB2]) {
+    assert.deepEqual(await rep.get(1n, 1n), { pk: 1n, values: [1n, 'web-from-A', 10n] });
+    assert.deepEqual(await rep.get(1n, 2n), { pk: 2n, values: [2n, 'web-from-B', 20n] });
+  }
+
+  // Test syncAbort on a started pass.
+  const p2 = await dbA2.syncPass('repB', 2n, 8n);
+  assert.equal(p2.kind, 1n);
+  const ab = await dbA2.syncAbort('repB');
+  assert.equal(ab.remainingPasses, 0n);
+
+  await dbA2.close();
+  await dbB2.close();
+  await AlienDBMobile.destroy('SyncRepA', { host });
+  await AlienDBMobile.destroy('SyncRepB', { host });
+});
+
+await test('Adversarial regression: Web protected-file delete refusal, raw maintain guard, manifest-fail keeps segment, close flush-fail rejects', async () => {
+  const opfs = new MockOpfs();
+  const host = new AlienDBWorkerHost({
+    storage: opfs.storageProvider,
+    locks: opfs.locks,
+    randomBytes: makeDetRng(951),
+    wasmModules: { core: coreWasmMod },
+    reqBufBytes: 1024 * 1024,
+    respBufBytes: 1024 * 1024,
+  });
+
+  await AlienDBMobile.create({ name: 'AdvWebDb', profile: 'core', durabilityMode: 'normal', tables: NOTES_SCHEMA, host });
+  const db = await AlienDBMobile.open({ name: 'AdvWebDb', profile: 'core', host });
+
+  // 1. Raw maintain([1n, ...]) and maintain([2n, ...]) must be rejected!
+  await assert.rejects(
+    () => db.maintain([1n, 1n, 1000n]),
+    (err) => err instanceof AlienDBError && err.code === 'bad-arg',
+    'raw maintain action 1 must reject with bad-arg',
+  );
+  await assert.rejects(
+    () => db.maintain([2n, 2n, new Uint8Array(8)]),
+    (err) => err instanceof AlienDBError && err.code === 'bad-arg',
+    'raw maintain action 2 must reject with bad-arg',
+  );
+
+  // 2. OpfsSession.deleteFile must refuse manifest.0, manifest.1, genesis.adms, .lock, and activeLogName!
+  const dbRec = host.getDbInternalForTest(db.dbId);
+  assert.ok(dbRec && dbRec.session, 'worker dbRec must exist');
+  for (const prot of ['manifest.0', 'manifest.1', 'genesis.adms', '.lock', '.stable', '.destroying', dbRec.activeLogName]) {
+    await assert.rejects(
+      () => dbRec.session.deleteFile(prot),
+      (err) => err instanceof AlienDBError && err.code === 'bad-arg',
+      `deleteFile must refuse protected file ${prot}`,
+    );
+  }
+
+  // 3. Manifest write failure during maintainCheckpoint MUST NOT delete the newly written segment!
+  await db.write(
+    [{ kind: 'insert', tableId: 1n, row: { pk: 1n, values: [1n, 'keep-seg', 10n] } }],
+    { explicitFlush: true },
+  );
+  const origWriteManifest = dbRec.session.writeManifestSlot.bind(dbRec.session);
+  dbRec.session.writeManifestSlot = async () => {
+    throw new AlienDBError('persist-failed', 'injected ambiguous manifest failure');
+  };
+  await assert.rejects(
+    () => db.maintainCheckpoint(),
+    (err) => err instanceof AlienDBError && err.code === 'persist-failed',
+    'maintainCheckpoint must reject on manifest failure',
+  );
+  dbRec.session.writeManifestSlot = origWriteManifest;
+  const filesAfterManifestFail = await dbRec.session.listEngineFiles();
+  assert.ok(
+    filesAfterManifestFail.some((f) => /^seg-[0-9]+-[0-9]+\.adms$/.test(f)),
+    `newly written checkpoint segment must NOT be deleted on ambiguous manifest failure (files=${filesAfterManifestFail.join(',')})`,
+  );
+  await db.close();
+  await AlienDBMobile.destroy('AdvWebDb', { host });
+
+  // 4. Close-time flush failure in normal mode must emit durability-lost AND reject close() with durability-lost!
+  await AlienDBMobile.create({ name: 'AdvCloseFailDb', profile: 'core', durabilityMode: 'normal', tables: NOTES_SCHEMA, host });
+  const db2 = await AlienDBMobile.open({ name: 'AdvCloseFailDb', profile: 'core', host });
+  const sub = db2.subscribe({ targetTableIds: [1n], query: { tableId: 1n } });
+  const receivedEvents = [];
+  const subPump = (async () => {
+    for await (const ev of sub) {
+      receivedEvents.push(ev);
+    }
+  })();
+
+  await db2.write([{ kind: 'insert', tableId: 1n, row: { pk: 7n, values: [7n, 'unflushed-normal', 77n] } }]);
+  const db2Rec = host.getDbInternalForTest(db2.dbId);
+  const origFlushFile = db2Rec.session.flushFile.bind(db2Rec.session);
+  db2Rec.session.flushFile = async () => {
+    throw new AlienDBError('persist-failed', 'injected close flush failure');
+  };
+  await assert.rejects(
+    () => db2.close(),
+    (err) => err instanceof AlienDBError && err.code === 'durability-lost',
+    'close() must reject with durability-lost on close-time flush failure',
+  );
+  db2Rec.session.flushFile = origFlushFile;
+  await subPump;
+  assert.ok(
+    receivedEvents.some((ev) => ev.type === 'durability-lost'),
+    'close-time flush failure must emit durability-lost to live observers',
+  );
+  await AlienDBMobile.destroy('AdvCloseFailDb', { host });
+});
+
+await test('Live Wasm32 E2E: full profile search + vector queries survive maintainCheckpoint -> close -> reopen', async () => {
+  const opfs = new MockOpfs();
+  const host = new AlienDBWorkerHost({
+    storage: opfs.storageProvider,
+    locks: opfs.locks,
+    randomBytes: makeDetRng(952),
+    wasmModules: { full: fullWasmMod },
+    reqBufBytes: 1024 * 1024,
+    respBufBytes: 1024 * 1024,
+  });
+
+  await AlienDBMobile.create({ name: 'FullCkptReopenDb', profile: 'full', durabilityMode: 'full', tables: NOTES_SCHEMA, host });
+  const db = await AlienDBMobile.open({ name: 'FullCkptReopenDb', profile: 'full', host });
+
+  await db.write([
+    { kind: 'insert', tableId: 1n, row: { pk: 1n, values: [1n, 'quantum vector engine', 10n] } },
+    { kind: 'insert', tableId: 1n, row: { pk: 2n, values: [2n, 'solar wind turbine', 20n] } },
+  ]);
+  await db.maintain([10n, 1n, 1n, [[1n, 1.5]], false, 0n, false]);
+  await db.maintain([20n, 100n, 2n, 4n, 1048576n, 1n]);
+  await db.maintain([21n, 100n, 1n, [1.0, 0.0, 0.0, 0.0], 1n, 0n]);
+  await db.maintain([21n, 100n, 2n, [0.0, 1.0, 0.0, 0.0], 2n, 0n]);
+
+  // Flush & encode search (act 11 + 13) and encode vector (act 25), then maintainCheckpoint -> close -> reopen!
+  await db.maintain([11n, 1n]);
+  const [sGen, sNextSegId, sPairs] = await db.maintain([13n, 1n]);
+  const [admvBytes] = await db.maintain([25n, 100n]);
+  assert.ok(Array.isArray(sPairs) && sPairs.length === 1, 'encoded search segment pairs');
+  assert.ok(admvBytes instanceof Uint8Array && admvBytes.length > 0, 'encoded ADMV vector bytes');
+
+  const ck = await db.maintainCheckpoint();
+  assert.ok(ck.segmentName && ck.segmentName.startsWith('seg-1-'), `full checkpoint wrote ADMS segment, got ${ck.segmentName}`);
+  await db.close();
+
+  const db2 = await AlienDBMobile.open({ name: 'FullCkptReopenDb', profile: 'full', host });
+  assert.deepEqual(await db2.get(1n, 1n), { pk: 1n, values: [1n, 'quantum vector engine', 10n] });
+
+  // Restore search & vector sidecars and execute LIVE search + vectorSearch!
+  await db2.maintain([10n, 1n, 1n, [[1n, 1.5]], false, 0n, false]);
+  await db2.maintain([14n, 1n, sGen, sNextSegId, sPairs]);
+  await db2.maintain([26n, 100n, 1048576n, admvBytes, 1n]);
+
+  const sRes = await db2.search({ tableId: 1n, query: 'quant', k: 5n, allPrefix: true });
+  assert.equal(sRes.hits.length, 1);
+  assert.equal(sRes.hits[0].pk, 1n);
+
+  const vHits = await db2.vectorSearch({
+    structId: 100n,
+    vector: [0.95, 0.05, 0.0, 0.0],
+    k: 2n,
+    efSearch: 16n,
+    exact: true,
+  });
+  assert.equal(vHits.length, 2);
+  assert.equal(vHits[0].pk, 1n);
+
+  await db2.close();
+  await AlienDBMobile.destroy('FullCkptReopenDb', { host });
+});
+
+await test('Close fences concurrent admissions & errorCodeFromStatus(207) == database-corrupt', async () => {
+  assert.equal(errorCodeFromStatus(207), 'database-corrupt', 'QryBadPayload (207) maps to database-corrupt');
+  const opfs = new MockOpfs();
+  const host = new AlienDBWorkerHost({
+    storage: opfs.storageProvider,
+    locks: opfs.locks,
+    randomBytes: makeDetRng(953),
+    wasmModules: { core: coreWasmMod },
+    reqBufBytes: 1024 * 1024,
+    respBufBytes: 1024 * 1024,
+  });
+  await AlienDBMobile.create({
+    name: 'CloseFenceDb',
+    profile: 'core',
+    tables: NOTES_SCHEMA,
+    durabilityMode: 'full',
+    host,
+  });
+  const db = await AlienDBMobile.open({ name: 'CloseFenceDb', profile: 'core', host });
+
+  // Pause an in-flight write's appendLog so close() queues behind it while a post-close write arrives!
+  const dbEntry = host._openDbs.get(db._dbId);
+  const origAppend = dbEntry.session.appendLog.bind(dbEntry.session);
+  let releaseAppend;
+  let appendStarted;
+  const appendGate = new Promise((r) => { releaseAppend = r; });
+  const appendEntered = new Promise((r) => { appendStarted = r; });
+  let interceptFirst = true;
+  dbEntry.session.appendLog = async (name, bytes) => {
+    if (interceptFirst) {
+      interceptFirst = false;
+      appendStarted();
+      await appendGate;
+    }
+    return await origAppend(name, bytes);
+  };
+
+  const preWrite = db.write([{ kind: 'insert', tableId: 1n, row: { pk: 1n, values: [1n, 'pre-close', 10n] } }]);
+  await appendEntered;
+
+  // Start two concurrent closes AND a post-close write while preWrite is suspended inside appendLog!
+  const closing1 = db.close();
+  const closing2 = db.close();
+  const postWrite = db.write([{ kind: 'insert', tableId: 1n, row: { pk: 2n, values: [2n, 'post-close', 20n] } }]);
+
+  // Post-close write MUST reject immediately while closing, never entering storage!
+  await assert.rejects(postWrite, (err) => err instanceof AlienDBError && err.code === 'handle-poisoned');
+
+  // Release preWrite -> preWrite succeeds cleanly, then both close() promises resolve!
+  releaseAppend();
+  const [preRes, c1Res, c2Res] = await Promise.allSettled([preWrite, closing1, closing2]);
+  assert.equal(preRes.status, 'fulfilled', 'pre-close in-flight write completes before close teardown');
+  assert.equal(c1Res.status, 'fulfilled', 'first close resolves cleanly');
+  assert.equal(c2Res.status, 'fulfilled', 'concurrent shared close resolves cleanly');
+
+  // Reopen and confirm row 1 survived while rejected row 2 never existed!
+  const db2 = await AlienDBMobile.open({ name: 'CloseFenceDb', profile: 'core', host });
+  assert.deepEqual(await db2.get(1n, 1n), { pk: 1n, values: [1n, 'pre-close', 10n] });
+  assert.equal(await db2.get(1n, 2n), null);
+  await db2.close();
+  await AlienDBMobile.destroy('CloseFenceDb', { host });
+});
+
 console.log(`[PASS] web_sdk_test.mjs: all ${passed} test suites passed`);

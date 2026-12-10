@@ -1217,6 +1217,22 @@ export function xaBuiltinInfoFfi(name: unknown): unknown {
     return [0n, "rt_ffi_state_get", "rt_clo_ffi_state_get"];
   } else if (al_equal(name, "ffi-state-set")) {
     return [1n, "rt_ffi_state_set", "rt_clo_ffi_state_set"];
+  } else if (al_equal(name, "ffi-handle-new")) {
+    return [1n, "rt_ffi_handle_new", "rt_clo_ffi_handle_new"];
+  } else if (al_equal(name, "ffi-handle-get")) {
+    return [1n, "rt_ffi_handle_get", "rt_clo_ffi_handle_get"];
+  } else if (al_equal(name, "ffi-handle-set")) {
+    return [2n, "rt_ffi_handle_set", "rt_clo_ffi_handle_set"];
+  } else if (al_equal(name, "ffi-handle-take")) {
+    return [1n, "rt_ffi_handle_take", "rt_clo_ffi_handle_take"];
+  } else if (al_equal(name, "ffi-handle-put")) {
+    return [2n, "rt_ffi_handle_put", "rt_clo_ffi_handle_put"];
+  } else if (al_equal(name, "ffi-handle-poison")) {
+    return [1n, "rt_ffi_handle_poison", "rt_clo_ffi_handle_poison"];
+  } else if (al_equal(name, "ffi-handle-free")) {
+    return [1n, "rt_ffi_handle_free", "rt_clo_ffi_handle_free"];
+  } else if (al_equal(name, "ffi-handle-valid-p")) {
+    return [1n, "rt_ffi_handle_valid_p", "rt_clo_ffi_handle_valid_p"];
   } else if (al_equal(name, "ffi-secret-alloc")) {
     return [1n, "rt_ffi_secret_alloc", "rt_clo_ffi_secret_alloc"];
   } else if (al_equal(name, "ffi-zeroize!")) {
@@ -3980,14 +3996,14 @@ export function xaTypBuiltinRetFix(hname: unknown, argc: unknown): unknown {
       return 0n;
     }
   } else if (al_equal(argc, 1n)) {
-    if (al_truthy(xaStrIn(hname, "fx-", "string-length", "char-code", "length", "vec-len", "len", "map-len", "pvec-len", "slice-len", "f64-vec-len", "i64-vec-len", "f32-vec-len", "i32-vec-len", "u8-vec-len", "u8-vec-sum", "strbuf-len", "ffi-alloc-buf", "ffi-secret-alloc", "i64-popcnt", "i64-ctz", "i64-clz"))) {
+    if (al_truthy(xaStrIn(hname, "fx-", "string-length", "char-code", "length", "vec-len", "len", "map-len", "pvec-len", "slice-len", "f64-vec-len", "i64-vec-len", "f32-vec-len", "i32-vec-len", "u8-vec-len", "u8-vec-sum", "strbuf-len", "ffi-alloc-buf", "ffi-secret-alloc", "ffi-handle-new", "ffi-handle-poison", "ffi-handle-free", "ffi-handle-valid-p", "i64-popcnt", "i64-ctz", "i64-clz"))) {
       return 1n;
     } else {
       return 0n;
     }
   } else if (al_equal(argc, 2n)) {
     if ((al_truthy(xaWordPure2P(hname)) ||
-      al_truthy(xaStrIn(hname, "fx-", "fx+", "fx*", "fx/", "fxmod", "fxand", "fxor", "fxxor", "fxshl", "fxshr", "char-code-at", "byte", "bytes-skip-ws", "bytes-scan-atom", "bytes-find-html-special", "slice-ref", "i32-vec-ref", "u8-vec-ref", "i64-vec-count-distinct-sel", "ffi-ptr-add", "ffi-read-i64", "ffi-read-i64-fx", "ffi-read-i32", "ffi-read-u32", "ffi-read-u32-be", "ffi-read-u8", "ffi-zeroize!")))) {
+      al_truthy(xaStrIn(hname, "fx-", "fx+", "fx*", "fx/", "fxmod", "fxand", "fxor", "fxxor", "fxshl", "fxshr", "char-code-at", "byte", "bytes-skip-ws", "bytes-scan-atom", "bytes-find-html-special", "slice-ref", "i32-vec-ref", "u8-vec-ref", "i64-vec-count-distinct-sel", "ffi-ptr-add", "ffi-read-i64", "ffi-read-i64-fx", "ffi-read-i32", "ffi-read-u32", "ffi-read-u32-be", "ffi-read-u8", "ffi-zeroize!", "ffi-handle-set", "ffi-handle-put")))) {
       return 1n;
     } else {
       return 0n;

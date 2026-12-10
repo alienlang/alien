@@ -1,0 +1,899 @@
+;;; lib/ml/cuda_hstu_sm90a.aln -- Pure-Alien Hopper sm_90a 4-Stage SW128 + Warp-Specialized Flash-HSTU.
+;;;
+;;; 100% pure (--caps none, zero !dyn, zero bra.uni). Completes Hopper sm_90a WGMMA coverage across
+;;; all 3 core RecSys pillars (DCN-V2, Sparse MoE, Jagged Flash-HSTU):
+;;;   * 6 Pipelined 4-Stage SW128 Jagged Flash-HSTU Forward Kernels (bf16/f16/fp8_e4m3 x D in {64, 128}):
+;;;     wgmma.mma_async.sync.aligned.m64n64k16 (bf16/f16) and m64n64k32 (fp8_e4m3) for S = Q @ K^T,
+;;;     causal + jagged CSR masking, exact HSTU pointwise P = SiLU(S * scale) (with 2^4=16.0 pre-scale
+;;;     on fp8_e4m3 to eliminate e4m3 subnormal underflow), second wgmma for O += P @ V over the
+;;;     4-stage SW128 ring, and deferred FP32 epilogue scaling by inv_norm (inv_norm * 2^-4 on fp8).
+;;;   * 3 Warp-Specialized 2-Warpgroup (256-thread) cp.async.bulk + mbarrier Jagged Flash-HSTU Kernels
+;;;     (bf16/f16/fp8_e4m3, D=64): producer warpgroup (tid >= 128) issues cp.async.bulk +
+;;;     mbarrier.arrive.expect_tx into ping-pong sK[2], consumer warpgroup (tid < 128) executes
+;;;     wgmma S=Q@K^T, HSTU SiLU, and O += P @ V synchronized by empty_mbar/full_mbar.
+;;;   * Strict fail-closed 719 traps: B/H in [1..65535], total_tokens/max_seq in [1..16777216],
+;;;     D in {64, 128}, exact %ntid/%nctaid.{x,y,z}, 64-bit mul.wide.u32 buffer lengths, CSR offset
+;;;     checks (offsets[0]==0, offsets[B]==total_tokens, and each CTA's local pair
+;;;     0<=offsets[b]<=offsets[b+1]<=total_tokens), alignment, and non-aliasing out range checks.
+
+(module ml.cuda_hstu_sm90a
+  (import ml.cuda_recsys_sm90a :as s90)
+  (import ml.cuda_recsys_sm90a_pipe :as p90)
+  (export HstuSm90aCfg make-hstusm90acfg hstusm90acfg-p
+          hstusm90acfg-prec hstusm90acfg-b hstusm90acfg-h hstusm90acfg-total-tokens
+          hstusm90acfg-max-seq hstusm90acfg-d hstusm90acfg-causal hstusm90acfg-ws
+          hstusm90acfg-scale hstusm90acfg-inv-norm
+          HstuSm90aPlan make-hstusm90aplan hstusm90aplan-p
+          hstusm90aplan-lines hstusm90aplan-out-regs hstusm90aplan-out-names
+          hstu-sm90a-prec-ok-p hstu-sm90a-dim-ok-p hstu-sm90a-cfg-ok-p
+          hstu-sm90a-available-p hstu-sm90a-grid hstu-sm90a-block
+          hstu-sm90a-pipe-fwd-name hstu-sm90a-ws-fwd-name
+          hstu-sm90a-pipe-fwd-ptx hstu-sm90a-ws-fwd-ptx
+          hstu-sm90a-all-kernels hstu-sm90a-all-kernels-for
+          hstu-sm90a-sp-store-off hstu-sm90a-verify-sp-bijection
+          hstu-sm90a-verify-pipe4 hstu-sm90a-verify-ws-pingpong
+          hstu-sm90a-input-keys hstu-sm90a-plan-build)
+
+  ;; ---------------------------------------------------------------------------
+  ;; Configs, Validation, Geometry, and Verifiers
+  ;; ---------------------------------------------------------------------------
+
+  ;; Hopper sm_90a Jagged Flash-HSTU forward configuration.
+  (struct HstuSm90aCfg
+    (prec sym) (b i64) (h i64) (total-tokens i64) (max-seq i64) (d i64)
+    (causal bool) (ws bool) (scale f64) (inv-norm f64))
+
+  ;; Compiled PLAN_CREATE plan payload for Hopper Flash-HSTU forward.
+  (struct HstuSm90aPlan
+    (lines (list str)) (out-regs (list i64)) (out-names (list str)))
+
+  ;; True when prec is a supported Hopper WGMMA precision ('bf16, 'f16, or 'fp8_e4m3).
+  (def hstu-sm90a-prec-ok-p ((prec sym)) -> bool
+    (or (eq prec 'bf16) (eq prec 'f16) (eq prec 'fp8_e4m3)))
+
+  ;; True when d is a supported Hopper Flash-HSTU head dimension (64 or 128).
+  (def hstu-sm90a-dim-ok-p ((d i64)) -> bool
+    (or (fx= d 64) (fx= d 128)))
+
+  ;; True when x is finite (neither NaN nor +/-Inf).
+  (def- finite-f64-p ((x f64)) -> bool
+    (and (f64= x x) (f64= (f64- x x) 0.0)))
+
+  ;; True when cfg satisfies all Hopper Flash-HSTU shape, mode, and finite scalar contracts.
+  (def hstu-sm90a-cfg-ok-p ((c HstuSm90aCfg)) -> bool
+    (let ((b (hstusm90acfg-b c)) (h (hstusm90acfg-h c))
+          (tt (hstusm90acfg-total-tokens c)) (ms (hstusm90acfg-max-seq c))
+          (d (hstusm90acfg-d c)) (ws (hstusm90acfg-ws c)))
+      (and (hstu-sm90a-prec-ok-p (hstusm90acfg-prec c))
+           (if ws (fx= d 64) (hstu-sm90a-dim-ok-p d))
+           (fx>= b 1) (fx<= b 65535)
+           (fx>= h 1) (fx<= h 65535)
+           (fx>= tt 1) (fx<= tt 16777216)
+           (fx>= ms 1) (fx<= ms 16777216)
+           (finite-f64-p (hstusm90acfg-scale c))
+           (finite-f64-p (hstusm90acfg-inv-norm c)))))
+
+  ;; True when sm-arch supports Hopper sm_90a WGMMA execution.
+  (def hstu-sm90a-available-p ((sm-arch str)) -> bool
+    (s90/recsys-sm90a-wgmma-available-p sm-arch))
+
+  ;; Launch grid (ceil_div(max_seq, 64), H, B) for Hopper Flash-HSTU kernels.
+  (def hstu-sm90a-grid ((b i64) (h i64) (max-seq i64)) -> (list i64)
+    (let ((gx (fx/ (fx+ max-seq 63) 64)))
+      (list (if (fx< gx 1) 1 gx) h b)))
+
+  ;; Block thread count: 256 for warp-specialized 2-warpgroup kernels, 128 for 4-stage pipelined.
+  (def hstu-sm90a-block ((ws bool)) -> i64
+    (if ws 256 128))
+
+  ;; Canonical precision suffix string or raises.
+  (def- prec-tag ((prec sym)) -> str
+    (cond ((eq prec 'bf16) "bf16")
+          ((eq prec 'f16) "f16")
+          ((eq prec 'fp8_e4m3) "fp8_e4m3")
+          (t (error (cat "ml.cuda_hstu_sm90a: unsupported precision: " (symbol-to-string prec))))))
+
+  ;; Validates head dim d for pipelined (64 or 128) or ws (64 only).
+  (def- check-dim! ((d i64) (ws bool)) -> bool
+    (if (if ws (fx= d 64) (hstu-sm90a-dim-ok-p d)) t
+      (error (cat "ml.cuda_hstu_sm90a: unsupported head dim: " (str d)))))
+
+  ;; Entry name for 4-stage SW128 pipelined Hopper Flash-HSTU forward kernel.
+  (def hstu-sm90a-pipe-fwd-name ((prec sym) (d i64)) -> str
+    (let ((_ (check-dim! d nil)))
+      (cat "hstu_sm90a_pipe_fwd_" (prec-tag prec) "_d" (str d))))
+
+  ;; Entry name for 2-warpgroup warp-specialized mbarrier Hopper Flash-HSTU forward kernel (D=64).
+  (def hstu-sm90a-ws-fwd-name ((prec sym)) -> str
+    (cat "hstu_sm90a_ws_fwd_" (prec-tag prec) "_d64"))
+
+  ;; Element byte size (2 for bf16/f16, 1 for fp8_e4m3).
+  (def- elem-bytes ((prec sym)) -> i64
+    (if (eq prec 'fp8_e4m3) 1 2))
+
+  ;; WGMMA K-step elements (16 for bf16/f16, 32 for fp8_e4m3).
+  (def- wgmma-bk ((prec sym)) -> i64
+    (if (eq prec 'fp8_e4m3) 32 16))
+
+  ;; Physical SW128 SMEM byte offset written by Stage-B sP store for (r-loc 0..63, g 0..7, tig 0..3).
+  (def hstu-sm90a-sp-store-off ((r-loc i64) (g i64) (tig i64) (eb i64)) -> i64
+    (let* ((rg (fxshr r-loc 3))
+           (r-in (fxand r-loc 7))
+           (chunk (if (fx= eb 2) g (fxshr g 1)))
+           (sw-chunk (fxxor chunk r-in))
+           (b-in (if (fx= eb 2) (fxshl tig 2) (fx+ (fxshl (fxand g 1) 3) (fxshl tig 1)))))
+      (fx+ (fx+ (fxshl rg 10) (fxshl r-in 7)) (fx+ (fxshl sw-chunk 4) b-in))))
+
+  ;; Verifies sP store offset matches wgmma-sw128-fetch-off for all r in 0..63, g in 0..7, tig in 0..3.
+  (def- verify-sp-loop ((eb i64) (r i64) (g i64) (tig i64)) -> bool
+    (cond
+      ((fx>= r 64) t)
+      ((fx>= g 8) (verify-sp-loop eb (fx+ r 1) 0 0))
+      ((fx>= tig 4) (verify-sp-loop eb r (fx+ g 1) 0))
+      (t (let* ((c0 (fx+ (fx* g 8) (fx* tig 2)))
+                (kb-total (fx* c0 eb))
+                (stg (fxshr kb-total 5))
+                (kb (fxand kb-total 31))
+                (got (hstu-sm90a-sp-store-off r g tig eb))
+                (exp (p90/wgmma-sw128-fetch-off r kb stg)))
+           (if (fx= got exp)
+             (verify-sp-loop eb r g (fx+ tig 1))
+             nil)))))
+
+  ;; Pure proof that Stage-B sP register-to-SW128 store matches WGMMA hardware fetch for eb in {1, 2}.
+  (def hstu-sm90a-verify-sp-bijection () -> bool
+    (and (verify-sp-loop 2 0 0 0) (verify-sp-loop 1 0 0 0)))
+
+  ;; Pure proof that 4-stage SW128 wait_group 2 is per-warp race-free and 0-bank-conflict.
+  (def hstu-sm90a-verify-pipe4 ((max-k-tiles i64)) -> bool
+    (and (p90/wgmma-sw128-verify-bijection)
+         (p90/wgmma-sw128-verify-bank-conflicts)
+         (p90/wgmma-pipe4-verify-state-machine max-k-tiles)))
+
+  ;; Simulates 2-stage ping-pong producer/consumer mbarrier protocol for num-tiles KV tiles.
+  (def- sim-pingpong ((num-t i64) (p-it i64) (c-it i64)
+                      (p-ph i64) (c-ph i64) (em !i32-vec) (fl !i32-vec)) -> bool
+    (cond
+      ((and (fx>= p-it num-t) (fx>= c-it num-t)) t)
+      ((and (fx< p-it num-t)
+            (let ((ps (fxand p-it 1)))
+              (or (fx< p-it 2) (not (fx= (at em ps) p-ph)))))
+       (let* ((ps (fxand p-it 1))
+              ((fl1 !i32-vec) (put fl ps (fxxor (at fl ps) 1)))
+              (np (if (fx= ps 1) (fxxor p-ph 1) p-ph)))
+         (sim-pingpong num-t (fx+ p-it 1) c-it np c-ph em fl1)))
+      ((and (fx< c-it num-t)
+            (not (fx= (at fl (fxand c-it 1)) c-ph)))
+       (let* ((cs (fxand c-it 1))
+              ((em1 !i32-vec) (put em cs (fxxor (at em cs) 1)))
+              (nc (if (fx= cs 1) (fxxor c-ph 1) c-ph)))
+         (sim-pingpong num-t p-it (fx+ c-it 1) p-ph nc em1 fl)))
+      (t nil)))
+
+  ;; Verifies 2-stage ping-pong mbarrier protocol across 1..max-tiles KV tiles.
+  (def- verify-pingpong-range ((k i64) (max-k i64)) -> bool
+    (cond ((fx> k max-k) t)
+          ((not (sim-pingpong k 0 0 1 0 (i32-vec-make 2 0) (i32-vec-make 2 0))) nil)
+          (t (verify-pingpong-range (fx+ k 1) max-k))))
+
+  ;; Pure proof that the 2-warpgroup ping-pong empty_mbar/full_mbar protocol never deadlocks.
+  (def hstu-sm90a-verify-ws-pingpong ((max-tiles i64)) -> bool
+    (and (fx>= max-tiles 1) (verify-pingpong-range 1 max-tiles)))
+
+  ;; ---------------------------------------------------------------------------
+  ;; Shared PTX Building Blocks
+  ;; ---------------------------------------------------------------------------
+
+  ;; Joins PTX lines with trailing newline.
+  (def- ptx-lines ((xs (list str))) -> str
+    (cat (string-join xs "\n") "\n"))
+
+  ;; Builds comma-separated register list %<pfx><start>..%<pfx><start+31>.
+  (def- acc-reg-list ((pfx str) (start i64) (i i64) (acc (list str))) -> str
+    (if (fx>= i 32) (string-join (reverse acc) ",")
+      (acc-reg-list pfx start (fx+ i 1) (cons (cat "%" pfx (str (fx+ start i))) acc))))
+
+  ;; Emits zero-init of count f32 registers starting at start.
+  (def- zero-regs ((pfx str) (start i64) (i i64) (cnt i64) (acc (list str))) -> (list str)
+    (if (fx>= i cnt) (reverse acc)
+      (zero-regs pfx start (fx+ i 1) cnt
+                 (cons (cat "  mov.f32 %" pfx (str (fx+ start i)) ", 0f00000000;") acc))))
+
+  ;; Emits one m64n64 WGMMA multiply-accumulate instruction (bf16/f16 k16 or fp8_e4m3 k32).
+  (def- emit-wgmma ((prec sym) (pfx str) (start i64) (da str) (db str)) -> str
+    (let ((regs (cat "{" (acc-reg-list pfx start 0 nil) "}")))
+      (cond
+        ((eq prec 'bf16)
+         (cat "  wgmma.mma_async.sync.aligned.m64n64k16.f32.bf16.bf16 " regs ", " da ", " db ", 1, 1, 1, 0, 0;"))
+        ((eq prec 'f16)
+         (cat "  wgmma.mma_async.sync.aligned.m64n64k16.f32.f16.f16 " regs ", " da ", " db ", 1, 1, 1, 0, 0;"))
+        (t
+         (cat "  wgmma.mma_async.sync.aligned.m64n64k32.f32.e4m3.e4m3 " regs ", " da ", " db ", 1, 1, 1;")))))
+
+  ;; Emits base SW128 GMMA descriptor construction for smem[base-off] (stage 0).
+  (def- emit-sw128-base-desc ((dst str) (base-off i64)) -> (list str)
+    (list
+      (cat "  add.u32 %u32_t, %smem_base, " (str base-off) ";")
+      "  shr.u32 %u32_t, %u32_t, 4;"
+      "  and.b32 %u32_t, %u32_t, 16383;"
+      (cat "  cvt.u64.u32 " dst ", %u32_t;")
+      (cat "  or.b64 " dst ", " dst ", 0x4000004000010000;")))
+
+  ;; Emits stage-indexed SW128 descriptor: dst = base_desc + (stg << 1).
+  (def- emit-sw128-stage-desc ((dst str) (base-desc str) (stg-reg str)) -> (list str)
+    (list
+      (cat "  shl.b32 %u32_t, " stg-reg ", 1;")
+      "  cvt.u64.u32 %g_tmp, %u32_t;"
+      (cat "  add.u64 " dst ", " base-desc ", %g_tmp;")))
+
+  ;; Emits non-aliasing range trap: traps 719 if [pa, pa+la) overlaps [pb, pb+lb).
+  (def- emit-no-alias ((pa str) (la str) (pb str) (lb str)) -> (list str)
+    (list
+      (cat "  add.u64 %g_e1, " pa ", " la ";")
+      (cat "  add.u64 %g_e2, " pb ", " lb ";")
+      (cat "  setp.lt.u64 %p_a1, " pa ", %g_e2;")
+      (cat "  setp.lt.u64 %p_a2, " pb ", %g_e1;")
+      "  and.pred %p_bad, %p_a1, %p_a2;"
+      "  @%p_bad trap;"))
+
+  ;; Emits common PTX header, params, shared memory, registers, and param loads.
+  (def- emit-hstu-header ((nm str) (d i64) (smem-bytes i64) (ws bool)) -> (list str)
+    (let ((d128 (fx= d 128)))
+      (append
+        (list
+          ".version 8.4"
+          ".target sm_90a"
+          ".address_size 64"
+          ""
+          (cat ".visible .entry " nm "(")
+          "  .param .u64 p_q, .param .u64 p_q_len,"
+          "  .param .u64 p_k, .param .u64 p_k_len,"
+          "  .param .u64 p_v, .param .u64 p_v_len,"
+          "  .param .u64 p_offsets, .param .u64 p_offsets_len,"
+          "  .param .u64 p_out, .param .u64 p_out_len,"
+          "  .param .u32 p_b, .param .u32 p_h, .param .u32 p_total_tokens,"
+          "  .param .u32 p_max_seq, .param .u32 p_d, .param .u32 p_causal,"
+          "  .param .f32 p_scale, .param .f32 p_inv_norm"
+          ") {"
+          (cat "  .shared .align 1024 .b8 smem[" (str smem-bytes) "];"))
+        (if ws
+          (list "  .shared .align 8 .b64 mbar_empty[2];"
+                "  .shared .align 8 .b64 mbar_full[2];"
+                "  .reg .pred %p_bad, %p_ok, %p_a1, %p_a2, %p_al, %p_val, %p_wg, %p_rdy, %p_full;")
+          (list "  .reg .pred %p_bad, %p_ok, %p_a1, %p_a2, %p_al, %p_val;"))
+        (list
+          (if d128
+            "  .reg .f32 %s<32>, %o<64>, %f_scale, %f_invn, %f_t, %f_p0, %f_p1;"
+            "  .reg .f32 %s<32>, %o<32>, %f_scale, %f_invn, %f_t, %f_p0, %f_p1;")
+          "  .reg .u16 %u16_t; .reg .b16 %b16_t; .reg .b32 %b32_t;"
+          "  .reg .u32 %r_tid, %r_wtid, %u_b, %u_h, %u_tt, %u_ms, %u_d, %u_causal, %u32_t;"
+          "  .reg .u32 %seq_s, %seq_e, %seq_len, %q_base, %kv_base, %kv_end, %h_idx, %hd, %stride_b, %h_off_b;"
+          "  .reg .u32 %smem_base, %k_step, %stg, %k_bytes, %v_j, %v_d, %v_c, %v_pos, %v_rg, %v_rin;"
+          "  .reg .u32 %t_rg, %t_rin, %t_c, %t_r, %t_pos, %s_off, %s_addr, %v0, %v1, %v2, %v3;"
+          "  .reg .u32 %warp_id, %lane, %grp, %tig, %e_r0, %e_r1, %c_base, %q_pos, %k_pos, %d_col;")
+        (if ws
+          (list "  .reg .u32 %iter, %phase, %mbar_em_base, %mbar_fl_base, %mbar_em_a, %mbar_full_a, %sk_off;"
+                "  .reg .u64 %tok, %dk0, %dk1, %dk_cur;")
+          nil)
+        (list
+          "  .reg .u64 %p_q, %l_q, %p_k, %l_k, %p_v, %l_v, %p_off, %l_off, %p_out, %l_out;"
+          "  .reg .u64 %g_need, %g_tmp, %g_off, %g_addr, %g_e1, %g_e2, %g_nb_eb, %g_nb_4, %g_ob;"
+          "  .reg .u64 %dq0, %dq1, %dkv, %dp, %da_s, %db_s;"
+          "  ld.param.u64 %p_q, [p_q]; ld.param.u64 %l_q, [p_q_len];"
+          "  ld.param.u64 %p_k, [p_k]; ld.param.u64 %l_k, [p_k_len];"
+          "  ld.param.u64 %p_v, [p_v]; ld.param.u64 %l_v, [p_v_len];"
+          "  ld.param.u64 %p_off, [p_offsets]; ld.param.u64 %l_off, [p_offsets_len];"
+          "  ld.param.u64 %p_out, [p_out]; ld.param.u64 %l_out, [p_out_len];"
+          "  ld.param.u32 %u_b, [p_b]; ld.param.u32 %u_h, [p_h];"
+          "  ld.param.u32 %u_tt, [p_total_tokens]; ld.param.u32 %u_ms, [p_max_seq];"
+          "  ld.param.u32 %u_d, [p_d]; ld.param.u32 %u_causal, [p_causal];"
+          "  ld.param.f32 %f_scale, [p_scale]; ld.param.f32 %f_invn, [p_inv_norm];"))))
+
+  ;; Emits all fail-closed 719 guards (dims, grid, finite scalars, u64 lengths, align, non-alias, CSR).
+  (def- emit-hstu-guards ((prec sym) (d i64) (ntid i64)) -> (list str)
+    (let ((eb (elem-bytes prec)))
+      (append
+        (list
+          (cat "  mov.u32 %u32_t, %ntid.x; setp.ne.u32 %p_bad, %u32_t, " (str ntid) "; @%p_bad trap;")
+          "  mov.u32 %u32_t, %ntid.y; setp.ne.u32 %p_bad, %u32_t, 1; @%p_bad trap;"
+          "  mov.u32 %u32_t, %ntid.z; setp.ne.u32 %p_bad, %u32_t, 1; @%p_bad trap;"
+          "  setp.eq.u32 %p_bad, %u_b, 0; @%p_bad trap;"
+          "  setp.gt.u32 %p_bad, %u_b, 65535; @%p_bad trap;"
+          "  setp.eq.u32 %p_bad, %u_h, 0; @%p_bad trap;"
+          "  setp.gt.u32 %p_bad, %u_h, 65535; @%p_bad trap;"
+          "  setp.eq.u32 %p_bad, %u_tt, 0; @%p_bad trap;"
+          "  setp.gt.u32 %p_bad, %u_tt, 16777216; @%p_bad trap;"
+          "  setp.eq.u32 %p_bad, %u_ms, 0; @%p_bad trap;"
+          "  setp.gt.u32 %p_bad, %u_ms, 16777216; @%p_bad trap;"
+          (cat "  setp.ne.u32 %p_bad, %u_d, " (str d) "; @%p_bad trap;")
+          "  setp.gt.u32 %p_bad, %u_causal, 1; @%p_bad trap;"
+          "  mov.u32 %u32_t, %nctaid.z; setp.ne.u32 %p_bad, %u32_t, %u_b; @%p_bad trap;"
+          "  mov.u32 %u32_t, %nctaid.y; setp.ne.u32 %p_bad, %u32_t, %u_h; @%p_bad trap;"
+          "  add.u32 %u32_t, %u_ms, 63; shr.u32 %u32_t, %u32_t, 6;"
+          "  mov.u32 %r_tid, %nctaid.x; setp.ne.u32 %p_bad, %r_tid, %u32_t; @%p_bad trap;"
+          "  sub.rn.f32 %f_t, %f_scale, %f_scale; setp.neu.f32 %p_bad, %f_t, 0f00000000; @%p_bad trap;"
+          "  sub.rn.f32 %f_t, %f_invn, %f_invn; setp.neu.f32 %p_bad, %f_t, 0f00000000; @%p_bad trap;"
+          "  mul.wide.u32 %g_tmp, %u_h, %u_d;"
+          "  cvt.u64.u32 %g_need, %u_tt;"
+          "  mul.hi.u64 %g_addr, %g_tmp, %g_need; setp.ne.u64 %p_bad, %g_addr, 0; @%p_bad trap;"
+          "  mul.lo.u64 %g_need, %g_tmp, %g_need;"
+          "  shr.u64 %g_addr, %g_need, 60; setp.ne.u64 %p_bad, %g_addr, 0; @%p_bad trap;"
+          "  setp.lt.u64 %p_bad, %l_q, %g_need; @%p_bad trap;"
+          "  setp.lt.u64 %p_bad, %l_k, %g_need; @%p_bad trap;"
+          "  setp.lt.u64 %p_bad, %l_v, %g_need; @%p_bad trap;"
+          "  setp.lt.u64 %p_bad, %l_out, %g_need; @%p_bad trap;"
+          "  cvt.u64.u32 %g_tmp, %u_b; add.u64 %g_tmp, %g_tmp, 1;"
+          "  setp.lt.u64 %p_bad, %l_off, %g_tmp; @%p_bad trap;"
+          "  or.b64 %g_addr, %p_off, %p_out; and.b64 %g_addr, %g_addr, 3;"
+          "  setp.ne.u64 %p_bad, %g_addr, 0; @%p_bad trap;")
+        (if (fx= eb 2)
+          (list "  or.b64 %g_addr, %p_q, %p_k; or.b64 %g_addr, %g_addr, %p_v;"
+                "  and.b64 %g_addr, %g_addr, 1; setp.ne.u64 %p_bad, %g_addr, 0; @%p_bad trap;")
+          nil)
+        (list
+          (cat "  mul.lo.u64 %g_nb_eb, %g_need, " (str eb) ";")
+          "  shl.b64 %g_nb_4, %g_need, 2;"
+          "  shl.b64 %g_ob, %g_tmp, 2;")
+        (emit-no-alias "%p_out" "%g_nb_4" "%p_q" "%g_nb_eb")
+        (emit-no-alias "%p_out" "%g_nb_4" "%p_k" "%g_nb_eb")
+        (emit-no-alias "%p_out" "%g_nb_4" "%p_v" "%g_nb_eb")
+        (emit-no-alias "%p_out" "%g_nb_4" "%p_off" "%g_ob")
+        (list
+          ;; Validate CSR offsets[0]==0, offsets[B]==total_tokens, 0<=offsets[b]<=offsets[b+1]<=total_tokens.
+          "  ld.global.nc.s32 %u32_t, [%p_off]; setp.ne.s32 %p_bad, %u32_t, 0; @%p_bad trap;"
+          "  mul.wide.u32 %g_off, %u_b, 4; add.u64 %g_addr, %p_off, %g_off;"
+          "  ld.global.nc.s32 %u32_t, [%g_addr]; setp.ne.u32 %p_bad, %u32_t, %u_tt; @%p_bad trap;"
+          "  mov.u32 %u32_t, %ctaid.z; mul.wide.u32 %g_off, %u32_t, 4; add.u64 %g_addr, %p_off, %g_off;"
+          "  ld.global.nc.s32 %seq_s, [%g_addr]; ld.global.nc.s32 %seq_e, [%g_addr+4];"
+          "  setp.lt.s32 %p_bad, %seq_s, 0; @%p_bad trap;"
+          "  setp.lt.s32 %p_bad, %seq_e, %seq_s; @%p_bad trap;"
+          "  setp.gt.u32 %p_bad, %seq_e, %u_tt; @%p_bad trap;"
+          "  sub.u32 %seq_len, %seq_e, %seq_s;"
+          "  setp.gt.u32 %p_bad, %seq_len, %u_ms; @%p_bad trap;"
+          "  mov.u32 %q_base, %ctaid.x; shl.b32 %q_base, %q_base, 6;"
+          "  setp.ge.u32 %p_ok, %q_base, %seq_len; @%p_ok ret;"
+          "  mov.u32 %h_idx, %ctaid.y;"
+          "  mul.lo.u32 %hd, %u_h, %u_d;"
+          (cat "  mul.lo.u32 %stride_b, %hd, " (str eb) ";")
+          (cat "  mul.lo.u32 %h_off_b, %h_idx, " (str (fx* d eb)) ";")
+          "  mov.u32 %r_tid, %tid.x;"
+          "  or.b64 %g_addr, %p_q, %p_k; and.b64 %g_addr, %g_addr, 15;"
+          "  setp.eq.u64 %p_al, %g_addr, 0;"
+          "  add.u32 %kv_end, %q_base, 64; min.u32 %kv_end, %kv_end, %seq_len;"
+          "  setp.eq.u32 %p_ok, %u_causal, 1; selp.u32 %kv_end, %kv_end, %seq_len, %p_ok;"))))
+
+  ;; ---------------------------------------------------------------------------
+  ;; SW128 Loaders (Q/K Jagged Safe, K Bulk TMA, V Transposed SW128)
+  ;; ---------------------------------------------------------------------------
+
+  ;; Emits 128-thread SW128 cooperative 16B load for Q or K with OOB zeroing and unaligned fallback.
+  (def- emit-sw128-qk-load ((tag str) (eb i64) (tid-reg str) (smem-off-reg str)
+                            (ptr str) (pos-base str) (k-bytes-reg str) (stg-reg str)) -> (list str)
+    (append
+      (list
+        (cat "  shr.u32 %t_rg, " tid-reg ", 4;")
+        (cat "  and.b32 %t_rin, " tid-reg ", 7;")
+        (cat "  shr.u32 %t_c, " tid-reg ", 3; and.b32 %t_c, %t_c, 1;")
+        "  shl.b32 %t_r, %t_rg, 3; or.b32 %t_r, %t_r, %t_rin;"
+        (cat "  add.u32 %t_pos, " pos-base ", %t_r;")
+        (cat "  shl.b32 %u32_t, " stg-reg ", 1; add.u32 %u32_t, %u32_t, %t_c;")
+        "  xor.b32 %u32_t, %u32_t, %t_rin; shl.b32 %u32_t, %u32_t, 4;"
+        "  shl.b32 %s_off, %t_rg, 10; shl.b32 %s_addr, %t_rin, 7;"
+        "  add.u32 %s_off, %s_off, %s_addr; add.u32 %s_off, %s_off, %u32_t;"
+        (cat "  add.u32 %s_off, %s_off, " smem-off-reg ";")
+        "  add.u32 %s_addr, %smem_base, %s_off;"
+        "  mov.u32 %v0, 0; mov.u32 %v1, 0; mov.u32 %v2, 0; mov.u32 %v3, 0;"
+        "  setp.lt.u32 %p_val, %t_pos, %seq_len;"
+        (cat "  @!%p_val bra L_" tag "_ST;")
+        "  add.u32 %u32_t, %seq_s, %t_pos;"
+        "  mul.wide.u32 %g_off, %u32_t, %stride_b;"
+        "  cvt.u64.u32 %g_tmp, %h_off_b; add.u64 %g_off, %g_off, %g_tmp;"
+        (cat "  cvt.u64.u32 %g_tmp, " k-bytes-reg "; add.u64 %g_off, %g_off, %g_tmp;")
+        "  shl.b32 %u32_t, %t_c, 4; cvt.u64.u32 %g_tmp, %u32_t; add.u64 %g_off, %g_off, %g_tmp;"
+        (cat "  add.u64 %g_addr, " ptr ", %g_off;")
+        (cat "  @!%p_al bra L_" tag "_UNAL;")
+        "  ld.global.nc.v4.u32 {%v0,%v1,%v2,%v3}, [%g_addr];"
+        (cat "L_" tag "_ST:")
+        "  st.shared.v4.u32 [%s_addr], {%v0,%v1,%v2,%v3};"
+        (cat "  bra L_" tag "_DONE;")
+        (cat "L_" tag "_UNAL:")
+        "  mov.u32 %v_j, 0;"
+        (cat "L_" tag "_ULOOP:")
+        (cat "  setp.ge.u32 %p_ok, %v_j, 16; @%p_ok bra L_" tag "_DONE;")
+        "  cvt.u64.u32 %g_tmp, %v_j; add.u64 %g_tmp, %g_addr, %g_tmp;"
+        "  add.u32 %u32_t, %s_addr, %v_j;")
+      (if (fx= eb 2)
+        (list "  ld.global.nc.u16 %u16_t, [%g_tmp]; st.shared.u16 [%u32_t], %u16_t;"
+              "  add.u32 %v_j, %v_j, 2;")
+        (list "  ld.global.nc.u8 %u16_t, [%g_tmp]; st.shared.u8 [%u32_t], %u16_t;"
+              "  add.u32 %v_j, %v_j, 1;"))
+      (list (cat "  bra L_" tag "_ULOOP;")
+            (cat "L_" tag "_DONE:"))))
+
+  ;; Emits 128-thread cp.async.bulk 16B load for full aligned K tile into sK[sk_off] at stage %k_step.
+  (def- emit-sw128-k-bulk ((tid-reg str)) -> (list str)
+    (list
+      (cat "  shr.u32 %t_rg, " tid-reg ", 4;")
+      (cat "  and.b32 %t_rin, " tid-reg ", 7;")
+      (cat "  shr.u32 %t_c, " tid-reg ", 3; and.b32 %t_c, %t_c, 1;")
+      "  shl.b32 %t_r, %t_rg, 3; or.b32 %t_r, %t_r, %t_rin;"
+      "  add.u32 %t_pos, %kv_base, %t_r; add.u32 %u32_t, %seq_s, %t_pos;"
+      "  mul.wide.u32 %g_off, %u32_t, %stride_b;"
+      "  cvt.u64.u32 %g_tmp, %h_off_b; add.u64 %g_off, %g_off, %g_tmp;"
+      "  cvt.u64.u32 %g_tmp, %k_bytes; add.u64 %g_off, %g_off, %g_tmp;"
+      "  shl.b32 %u32_t, %t_c, 4; cvt.u64.u32 %g_tmp, %u32_t; add.u64 %g_off, %g_off, %g_tmp;"
+      "  add.u64 %g_addr, %p_k, %g_off;"
+      "  shl.b32 %u32_t, %k_step, 1; add.u32 %u32_t, %u32_t, %t_c;"
+      "  xor.b32 %u32_t, %u32_t, %t_rin; shl.b32 %u32_t, %u32_t, 4;"
+      "  shl.b32 %s_off, %t_rg, 10; shl.b32 %s_addr, %t_rin, 7;"
+      "  add.u32 %s_off, %s_off, %s_addr; add.u32 %s_off, %s_off, %u32_t;"
+      "  add.u32 %s_off, %s_off, %sk_off;"
+      "  add.u32 %s_addr, %smem_base, %s_off;"
+      "  cp.async.bulk.shared::cluster.global.mbarrier::complete_tx::bytes [%s_addr], [%g_addr], 16, [%mbar_full_a];"))
+
+  ;; Emits 128-thread transposed SW128 load of V[kv_base + k_step*bk .., d_base + 0..63] into sV stage %stg.
+  (def- emit-sw128-v-load ((tag str) (eb i64) (d-base i64) (sv-off i64)) -> (list str)
+    (let ((bk (if (fx= eb 1) 32 16))
+          (half-bk (if (fx= eb 1) 16 8)))
+      (append
+        (list
+          "  shr.u32 %v_d, %r_wtid, 1; and.b32 %v_c, %r_wtid, 1;"
+          "  shr.u32 %v_rg, %v_d, 3; and.b32 %v_rin, %v_d, 7;"
+          "  shl.b32 %u32_t, %stg, 1; add.u32 %u32_t, %u32_t, %v_c;"
+          "  xor.b32 %u32_t, %u32_t, %v_rin; shl.b32 %u32_t, %u32_t, 4;"
+          "  shl.b32 %s_off, %v_rg, 10; shl.b32 %s_addr, %v_rin, 7;"
+          "  add.u32 %s_off, %s_off, %s_addr; add.u32 %s_off, %s_off, %u32_t;"
+          (cat "  add.u32 %s_off, %s_off, " (str sv-off) ";")
+          "  add.u32 %s_addr, %smem_base, %s_off;"
+          "  mov.u32 %v_j, 0;"
+          (cat "L_" tag "_VLOOP:")
+          (cat "  setp.ge.u32 %p_ok, %v_j, " (str half-bk) "; @%p_ok bra L_" tag "_VDONE;")
+          (cat "  mul.lo.u32 %v_pos, %k_step, " (str bk) ";")
+          (cat "  mul.lo.u32 %u32_t, %v_c, " (str half-bk) "; add.u32 %v_pos, %v_pos, %u32_t;")
+          "  add.u32 %v_pos, %v_pos, %v_j; add.u32 %v_pos, %v_pos, %kv_base;"
+          "  mov.u16 %u16_t, 0;"
+          "  setp.lt.u32 %p_val, %v_pos, %seq_len;"
+          (cat "  @!%p_val bra L_" tag "_VST;")
+          "  add.u32 %u32_t, %seq_s, %v_pos;"
+          "  mul.wide.u32 %g_off, %u32_t, %stride_b;"
+          "  cvt.u64.u32 %g_tmp, %h_off_b; add.u64 %g_off, %g_off, %g_tmp;"
+          (cat "  add.u32 %u32_t, %v_d, " (str d-base) ";")
+          (cat "  mul.lo.u32 %u32_t, %u32_t, " (str eb) ";")
+          "  cvt.u64.u32 %g_tmp, %u32_t; add.u64 %g_off, %g_off, %g_tmp;"
+          "  add.u64 %g_addr, %p_v, %g_off;"
+          (if (fx= eb 2) "  ld.global.nc.u16 %u16_t, [%g_addr];" "  ld.global.nc.u8 %u16_t, [%g_addr];")
+          (cat "L_" tag "_VST:")
+          (cat "  mul.lo.u32 %u32_t, %v_j, " (str eb) "; add.u32 %u32_t, %s_addr, %u32_t;")
+          (if (fx= eb 2) "  st.shared.u16 [%u32_t], %u16_t;" "  st.shared.u8 [%u32_t], %u16_t;")
+          "  add.u32 %v_j, %v_j, 1;"
+          (cat "  bra L_" tag "_VLOOP;")
+          (cat "L_" tag "_VDONE:")))))
+
+  ;; ---------------------------------------------------------------------------
+  ;; Stage B (HSTU SiLU + Causal/Jagged Mask -> sP SW128) & Epilogue (O -> Global)
+  ;; ---------------------------------------------------------------------------
+
+  ;; Emits HSTU pointwise SiLU(s * scale) + causal/jagged mask into dst (inv_norm deferred to
+  ;; FP32 epilogue; fp8_e4m3 pre-scales by 2^4=16.0 to stay in e4m3's normal range).
+  (def- emit-silu-mask-elem ((prec sym) (r-reg str) (c-off i64) (s-reg str) (dst str)) -> (list str)
+    (append
+      (list
+        (cat "  add.u32 %q_pos, %q_base, " r-reg ";")
+        (cat "  add.u32 %k_pos, %kv_base, %c_base; add.u32 %k_pos, %k_pos, " (str c-off) ";")
+        "  setp.lt.u32 %p_val, %q_pos, %seq_len;"
+        "  setp.lt.u32 %p_ok, %k_pos, %seq_len; and.pred %p_val, %p_val, %p_ok;"
+        "  setp.eq.u32 %p_ok, %u_causal, 0; setp.le.u32 %p_a1, %k_pos, %q_pos;"
+        "  or.pred %p_ok, %p_ok, %p_a1; and.pred %p_val, %p_val, %p_ok;"
+        (cat "  mul.rn.f32 " dst ", " s-reg ", %f_scale;")
+        (cat "  mul.rn.f32 %f_t, " dst ", 0fBFB8AA3B; ex2.approx.f32 %f_t, %f_t;")
+        "  add.rn.f32 %f_t, %f_t, 0f3F800000; rcp.approx.f32 %f_t, %f_t;"
+        (cat "  mul.rn.f32 " dst ", " dst ", %f_t;"))
+      (if (eq prec 'fp8_e4m3)
+        (list (cat "  mul.rn.f32 " dst ", " dst ", 0f41800000;"))
+        nil)
+      (list (cat "  selp.f32 " dst ", " dst ", 0f00000000, %p_val;"))))
+
+  ;; Emits SW128 pack+store of one (p0, p1) pair at row r-reg, group g into sP[sp-off].
+  (def- emit-sp-pair-store ((prec sym) (sp-off i64) (r-reg str) (g i64)) -> (list str)
+    (let* ((eb (elem-bytes prec))
+           (chunk (if (fx= eb 2) g (fxshr g 1)))
+           (b-add (if (fx= eb 2) 0 (fxshl (fxand g 1) 3))))
+      (append
+        (list
+          (cat "  shr.u32 %t_rg, " r-reg ", 3; and.b32 %t_rin, " r-reg ", 7;")
+          (cat "  xor.b32 %u32_t, %t_rin, " (str chunk) "; shl.b32 %u32_t, %u32_t, 4;")
+          "  shl.b32 %s_off, %t_rg, 10; shl.b32 %s_addr, %t_rin, 7;"
+          "  add.u32 %s_off, %s_off, %s_addr; add.u32 %s_off, %s_off, %u32_t;"
+          (if (fx= eb 2)
+            "  shl.b32 %u32_t, %tig, 2;"
+            (cat "  shl.b32 %u32_t, %tig, 1; add.u32 %u32_t, %u32_t, " (str b-add) ";"))
+          "  add.u32 %s_off, %s_off, %u32_t;"
+          (cat "  add.u32 %s_off, %s_off, " (str sp-off) ";")
+          "  add.u32 %s_addr, %smem_base, %s_off;")
+        (cond
+          ((eq prec 'bf16)
+           (list "  cvt.rn.bf16x2.f32 %b32_t, %f_p1, %f_p0;"
+                 "  st.shared.b32 [%s_addr], %b32_t;"))
+          ((eq prec 'f16)
+           (list "  cvt.rn.f16x2.f32 %b32_t, %f_p1, %f_p0;"
+                 "  st.shared.b32 [%s_addr], %b32_t;"))
+          (t
+           (list "  cvt.rn.satfinite.e4m3x2.f32 %b16_t, %f_p1, %f_p0;"
+                 "  st.shared.b16 [%s_addr], %b16_t;"))))))
+
+  ;; Emits all 16 pairs (32 accumulators) of Stage-B HSTU SiLU + mask + sP SW128 store.
+  (def- emit-stage-b-loop ((prec sym) (sp-off i64) (g i64) (acc (list str))) -> (list str)
+    (if (fx>= g 8) acc
+      (let ((bi (fx* g 4)) (c0 (fx* g 8)) (c1 (fx+ (fx* g 8) 1)))
+        (emit-stage-b-loop
+          prec sp-off (fx+ g 1)
+          (append acc
+                  (emit-silu-mask-elem prec "%e_r0" c0 (cat "%s" (str bi)) "%f_p0")
+                  (emit-silu-mask-elem prec "%e_r0" c1 (cat "%s" (str (fx+ bi 1))) "%f_p1")
+                  (emit-sp-pair-store prec sp-off "%e_r0" g)
+                  (emit-silu-mask-elem prec "%e_r1" c0 (cat "%s" (str (fx+ bi 2))) "%f_p0")
+                  (emit-silu-mask-elem prec "%e_r1" c1 (cat "%s" (str (fx+ bi 3))) "%f_p1")
+                  (emit-sp-pair-store prec sp-off "%e_r1" g))))))
+
+  ;; Emits deferred-inv_norm scaled global f32 store for one O accumulator element if q_pos < seq_len.
+  (def- emit-o-epi-elem ((r-reg str) (d-off i64) (o-reg str)) -> (list str)
+    (list
+      (cat "  add.u32 %q_pos, %q_base, " r-reg ";")
+      "  setp.lt.u32 %p_val, %q_pos, %seq_len;"
+      "  add.u32 %u32_t, %seq_s, %q_pos;"
+      "  mul.wide.u32 %g_off, %u32_t, %hd;"
+      "  mul.lo.u32 %u32_t, %h_idx, %u_d; cvt.u64.u32 %g_tmp, %u32_t; add.u64 %g_off, %g_off, %g_tmp;"
+      (cat "  add.u32 %d_col, %c_base, " (str d-off) "; cvt.u64.u32 %g_tmp, %d_col; add.u64 %g_off, %g_off, %g_tmp;")
+      "  shl.b64 %g_off, %g_off, 2; add.u64 %g_addr, %p_out, %g_off;"
+      (cat "  mul.rn.f32 %f_t, " o-reg ", %f_invn;")
+      "  @%p_val st.global.f32 [%g_addr], %f_t;"))
+
+  ;; Emits all 32 O epilogue stores for one 64-col output block starting at acc-base / d-base.
+  (def- emit-o-epi-loop ((acc-base i64) (d-base i64) (g i64) (acc (list str))) -> (list str)
+    (if (fx>= g 8) acc
+      (let ((bi (fx+ acc-base (fx* g 4)))
+            (c0 (fx+ d-base (fx* g 8)))
+            (c1 (fx+ d-base (fx+ (fx* g 8) 1))))
+        (emit-o-epi-loop
+          acc-base d-base (fx+ g 1)
+          (append acc
+                  (emit-o-epi-elem "%e_r0" c0 (cat "%o" (str bi)))
+                  (emit-o-epi-elem "%e_r0" c1 (cat "%o" (str (fx+ bi 1))))
+                  (emit-o-epi-elem "%e_r1" c0 (cat "%o" (str (fx+ bi 2))))
+                  (emit-o-epi-elem "%e_r1" c1 (cat "%o" (str (fx+ bi 3)))))))))
+
+  ;; Emits warpgroup thread-to-(e_r0, e_r1, c_base) coordinate setup from %r_wtid.
+  (def- emit-wg-coords () -> (list str)
+    (list
+      "  shr.u32 %warp_id, %r_wtid, 5; and.b32 %lane, %r_wtid, 31;"
+      "  shr.u32 %grp, %lane, 2; and.b32 %tig, %lane, 3;"
+      "  shl.b32 %e_r0, %warp_id, 4; add.u32 %e_r0, %e_r0, %grp;"
+      "  add.u32 %e_r1, %e_r0, 8; shl.b32 %c_base, %tig, 1;"))
+
+  ;; ---------------------------------------------------------------------------
+  ;; 1. 6 Pipelined 4-Stage SW128 Jagged Flash-HSTU Forward Kernels (128t)
+  ;; ---------------------------------------------------------------------------
+
+  ;; Emits Q tile preload into sQ (1 block for D=64 or fp8 D=128; 2 blocks for bf16/f16 D=128).
+  (def- emit-q-preload ((prec sym) (d i64)) -> (list str)
+    (let* ((eb (elem-bytes prec))
+           (bk (wgmma-bk prec))
+           (n-steps (fx/ d bk)))
+      (append
+        (list
+          "  mov.u32 %k_step, 0;"
+          "Q_PRE_LOOP:"
+          (cat "  setp.ge.u32 %p_ok, %k_step, " (str n-steps) "; @%p_ok bra Q_PRE_DONE;")
+          "  and.b32 %stg, %k_step, 3;"
+          "  shl.b32 %k_bytes, %k_step, 5;"
+          "  shr.u32 %u32_t, %k_step, 2; shl.b32 %v_d, %u32_t, 13;")
+        (emit-sw128-qk-load "QP" eb "%r_wtid" "%v_d" "%p_q" "%q_base" "%k_bytes" "%stg")
+        (list
+          "  add.u32 %k_step, %k_step, 1; bra Q_PRE_LOOP;"
+          "Q_PRE_DONE:"
+          "  fence.proxy.async.shared::cta;"
+          "  bar.sync 0;"))))
+
+  ;; Emits pipelined 4-stage SW128 O += P @ V block for d-base (0 or 64) into %o[acc-base..+31].
+  (def- emit-pipe-pv-block ((tag str) (prec sym) (d-base i64) (acc-base i64)
+                            (sv-off i64) (bar-cmd str)) -> (list str)
+    (let* ((eb (elem-bytes prec))
+           (n-kv-steps (fx/ 64 (wgmma-bk prec))))
+      (append
+        (list
+          "  mov.u32 %k_step, 0; mov.u32 %stg, 0;"
+          (cat "PV_" tag "_LOOP:")
+          (cat "  setp.ge.u32 %p_ok, %k_step, " (str n-kv-steps) "; @%p_ok bra PV_" tag "_DRAIN;"))
+        (emit-sw128-v-load tag eb d-base sv-off)
+        (list
+          "  fence.proxy.async.shared::cta;"
+          bar-cmd)
+        (emit-sw128-stage-desc "%da_s" "%dp" "%stg")
+        (emit-sw128-stage-desc "%db_s" "%dkv" "%stg")
+        (list
+          "  wgmma.fence.sync.aligned;"
+          (emit-wgmma prec "o" acc-base "%da_s" "%db_s")
+          "  wgmma.commit_group.sync.aligned;"
+          "  wgmma.wait_group.sync.aligned 2;"
+          "  add.u32 %k_step, %k_step, 1; add.u32 %stg, %stg, 1; and.b32 %stg, %stg, 3;"
+          (cat "  bra PV_" tag "_LOOP;")
+          (cat "PV_" tag "_DRAIN:")
+          "  wgmma.wait_group.sync.aligned 0;"
+          bar-cmd))))
+
+  ;; Emits 4-stage SW128 pipelined Hopper sm_90a Jagged Flash-HSTU Forward PTX (D in {64, 128}).
+  (def hstu-sm90a-pipe-fwd-ptx ((prec sym) (d i64)) -> str
+    (let* ((nm (hstu-sm90a-pipe-fwd-name prec d))
+           (eb (elem-bytes prec))
+           (bk (wgmma-bk prec))
+           (n-d-steps (fx/ d bk))
+           (two-q (and (fx= d 128) (fx= eb 2)))
+           (sp-off (if two-q 16384 8192))
+           (skv-off (if two-q 24576 16384))
+           (smem-b (if two-q 32768 24576))
+           (o-cnt (if (fx= d 128) 64 32)))
+      (ptx-lines
+        (append
+          (emit-hstu-header nm d smem-b nil)
+          (emit-hstu-guards prec d 128)
+          (list
+            "  mov.u32 %r_wtid, %r_tid;"
+            "  mov.u32 %smem_base, smem;")
+          (emit-wg-coords)
+          (emit-sw128-base-desc "%dq0" 0)
+          (if two-q (emit-sw128-base-desc "%dq1" 8192) (list "  mov.u64 %dq1, %dq0;"))
+          (emit-sw128-base-desc "%dp" sp-off)
+          (emit-sw128-base-desc "%dkv" skv-off)
+          (emit-q-preload prec d)
+          (zero-regs "o" 0 0 o-cnt nil)
+          (list
+            "  mov.u32 %kv_base, 0;"
+            "KV_LOOP:"
+            "  setp.ge.u32 %p_ok, %kv_base, %kv_end; @%p_ok bra HSTU_EPI;")
+          (zero-regs "s" 0 0 32 nil)
+          (list
+            "  mov.u32 %k_step, 0; mov.u32 %stg, 0;"
+            "QK_PIPE_LOOP:"
+            (cat "  setp.ge.u32 %p_ok, %k_step, " (str n-d-steps) "; @%p_ok bra QK_PIPE_DRAIN;")
+            "  shl.b32 %k_bytes, %k_step, 5;"
+            (cat "  mov.u32 %v_d, " (str skv-off) ";"))
+          (emit-sw128-qk-load "KP" eb "%r_wtid" "%v_d" "%p_k" "%kv_base" "%k_bytes" "%stg")
+          (list "  fence.proxy.async.shared::cta;" "  bar.sync 0;")
+          (list "  setp.lt.u32 %p_ok, %k_step, 4; selp.u64 %g_addr, %dq0, %dq1, %p_ok;")
+          (emit-sw128-stage-desc "%da_s" "%g_addr" "%stg")
+          (emit-sw128-stage-desc "%db_s" "%dkv" "%stg")
+          (list
+            "  wgmma.fence.sync.aligned;"
+            (emit-wgmma prec "s" 0 "%da_s" "%db_s")
+            "  wgmma.commit_group.sync.aligned;"
+            "  wgmma.wait_group.sync.aligned 2;"
+            "  add.u32 %k_step, %k_step, 1; add.u32 %stg, %stg, 1; and.b32 %stg, %stg, 3;"
+            "  bra QK_PIPE_LOOP;"
+            "QK_PIPE_DRAIN:"
+            "  wgmma.wait_group.sync.aligned 0;"
+            "  bar.sync 0;")
+          (emit-stage-b-loop prec sp-off 0 nil)
+          (list "  fence.proxy.async.shared::cta;" "  bar.sync 0;")
+          (emit-pipe-pv-block "LO" prec 0 0 skv-off "  bar.sync 0;")
+          (if (fx= d 128) (emit-pipe-pv-block "HI" prec 64 32 skv-off "  bar.sync 0;") nil)
+          (list
+            "  add.u32 %kv_base, %kv_base, 64; bra KV_LOOP;"
+            "HSTU_EPI:")
+          (if (eq prec 'fp8_e4m3) (list "  mul.rn.f32 %f_invn, %f_invn, 0f3D800000;") nil)
+          (emit-o-epi-loop 0 0 0 nil)
+          (if (fx= d 128) (emit-o-epi-loop 32 64 0 nil) nil)
+          (list "  ret;" "}")))))
+
+  ;; ---------------------------------------------------------------------------
+  ;; 2. 3 Warp-Specialized 2-Warpgroup (256t) cp.async.bulk + mbarrier Kernels
+  ;; ---------------------------------------------------------------------------
+
+  ;; Emits producer warpgroup (tid >= 128) ping-pong cp.async.bulk + mbarrier K loader (D=64).
+  (def- emit-ws-producer ((prec sym)) -> (list str)
+    (let* ((eb (elem-bytes prec))
+           (n-steps (fx/ 64 (wgmma-bk prec)))
+           (tx-per-thread (fx* n-steps 16)))
+      (append
+        (list
+          "WS_PRODUCER:"
+          "  sub.u32 %r_wtid, %r_tid, 128;"
+          "  mov.u32 %kv_base, 0; mov.u32 %stg, 0; mov.u32 %iter, 0; mov.u32 %phase, 1;"
+          "WS_PROD_LOOP:"
+          "  setp.ge.u32 %p_ok, %kv_base, %kv_end; @%p_ok bra WS_DONE;"
+          "  shl.b32 %u32_t, %stg, 3;"
+          "  add.u32 %mbar_em_a, %mbar_em_base, %u32_t;"
+          "  add.u32 %mbar_full_a, %mbar_fl_base, %u32_t;"
+          "  setp.lt.u32 %p_ok, %iter, 2; @%p_ok bra WS_PROD_LOAD;"
+          "WS_PROD_WAIT:"
+          "  mbarrier.try_wait.parity.shared::cta.b64 %p_rdy, [%mbar_em_a], %phase;"
+          "  @!%p_rdy bra WS_PROD_WAIT;"
+          "WS_PROD_LOAD:"
+          "  shl.b32 %sk_off, %stg, 13; add.u32 %sk_off, %sk_off, 24576;"
+          "  add.u32 %u32_t, %kv_base, 64; setp.le.u32 %p_full, %u32_t, %seq_len;"
+          "  and.pred %p_full, %p_full, %p_al;"
+          "  @!%p_full bra WS_PROD_SAFE;"
+          (cat "  mbarrier.arrive.expect_tx.release.cta.shared::cta.b64 %tok, [%mbar_full_a], " (str tx-per-thread) ";")
+          "  mov.u32 %k_step, 0;"
+          "WS_BULK_LOOP:"
+          (cat "  setp.ge.u32 %p_ok, %k_step, " (str n-steps) "; @%p_ok bra WS_PROD_NEXT;")
+          "  shl.b32 %k_bytes, %k_step, 5;")
+        (emit-sw128-k-bulk "%r_wtid")
+        (list
+          "  add.u32 %k_step, %k_step, 1; bra WS_BULK_LOOP;"
+          "WS_PROD_SAFE:"
+          "  mov.u32 %k_step, 0;"
+          "WS_SAFE_LOOP:"
+          (cat "  setp.ge.u32 %p_ok, %k_step, " (str n-steps) "; @%p_ok bra WS_SAFE_ARR;")
+          "  shl.b32 %k_bytes, %k_step, 5;")
+        (emit-sw128-qk-load "WSK" eb "%r_wtid" "%sk_off" "%p_k" "%kv_base" "%k_bytes" "%k_step")
+        (list
+          "  add.u32 %k_step, %k_step, 1; bra WS_SAFE_LOOP;"
+          "WS_SAFE_ARR:"
+          "  fence.proxy.async.shared::cta;"
+          "  mbarrier.arrive.release.cta.shared::cta.b64 %tok, [%mbar_full_a];"
+          "WS_PROD_NEXT:"
+          "  add.u32 %kv_base, %kv_base, 64; add.u32 %iter, %iter, 1;"
+          "  xor.b32 %stg, %stg, 1;"
+          "  setp.eq.u32 %p_ok, %stg, 0; xor.b32 %u32_t, %phase, 1;"
+          "  selp.u32 %phase, %u32_t, %phase, %p_ok;"
+          "  bra WS_PROD_LOOP;"))))
+
+  ;; Emits consumer warpgroup (tid < 128) mbarrier wait + WGMMA QK + SiLU + PV + epilogue (D=64).
+  (def- emit-ws-consumer ((prec sym)) -> (list str)
+    (let ((n-steps (fx/ 64 (wgmma-bk prec))))
+      (append
+        (list "WS_CONSUMER:" "  mov.u32 %r_wtid, %r_tid;")
+        (emit-wg-coords)
+        (emit-sw128-base-desc "%dq0" 0)
+        (emit-sw128-base-desc "%dp" 8192)
+        (emit-sw128-base-desc "%dkv" 16384)
+        (emit-sw128-base-desc "%dk0" 24576)
+        (emit-sw128-base-desc "%dk1" 32768)
+        (zero-regs "o" 0 0 32 nil)
+        (list
+          "  mov.u32 %kv_base, 0; mov.u32 %iter, 0; mov.u32 %phase, 0;"
+          "WS_CONS_LOOP:"
+          "  setp.ge.u32 %p_ok, %kv_base, %kv_end; @%p_ok bra WS_CONS_EPI;"
+          "  and.b32 %u32_t, %iter, 1; shl.b32 %v_d, %u32_t, 3;"
+          "  add.u32 %mbar_em_a, %mbar_em_base, %v_d;"
+          "  add.u32 %mbar_full_a, %mbar_fl_base, %v_d;"
+          "  setp.eq.u32 %p_ok, %u32_t, 0; selp.u64 %dk_cur, %dk0, %dk1, %p_ok;"
+          "WS_CONS_WAIT:"
+          "  mbarrier.try_wait.parity.shared::cta.b64 %p_rdy, [%mbar_full_a], %phase;"
+          "  @!%p_rdy bra WS_CONS_WAIT;")
+        (zero-regs "s" 0 0 32 nil)
+        (list
+          "  mov.u32 %k_step, 0;"
+          "WS_QK_LOOP:"
+          (cat "  setp.ge.u32 %p_ok, %k_step, " (str n-steps) "; @%p_ok bra WS_QK_DRAIN;"))
+        (emit-sw128-stage-desc "%da_s" "%dq0" "%k_step")
+        (emit-sw128-stage-desc "%db_s" "%dk_cur" "%k_step")
+        (list
+          "  wgmma.fence.sync.aligned;"
+          (emit-wgmma prec "s" 0 "%da_s" "%db_s")
+          "  wgmma.commit_group.sync.aligned;"
+          "  add.u32 %k_step, %k_step, 1; bra WS_QK_LOOP;"
+          "WS_QK_DRAIN:"
+          "  wgmma.wait_group.sync.aligned 0;"
+          "  mbarrier.arrive.release.cta.shared::cta.b64 %tok, [%mbar_em_a];")
+        (emit-stage-b-loop prec 8192 0 nil)
+        (list "  fence.proxy.async.shared::cta;" "  bar.sync 1, 128;")
+        (emit-pipe-pv-block "WS" prec 0 0 16384 "  bar.sync 1, 128;")
+        (list
+          "  add.u32 %kv_base, %kv_base, 64; add.u32 %iter, %iter, 1;"
+          "  and.b32 %u32_t, %iter, 1; setp.eq.u32 %p_ok, %u32_t, 0;"
+          "  xor.b32 %v_d, %phase, 1; selp.u32 %phase, %v_d, %phase, %p_ok;"
+          "  bra WS_CONS_LOOP;"
+          "WS_CONS_EPI:")
+        (if (eq prec 'fp8_e4m3) (list "  mul.rn.f32 %f_invn, %f_invn, 0f3D800000;") nil)
+        (emit-o-epi-loop 0 0 0 nil)
+        (list "  bra WS_DONE;"))))
+
+  ;; Emits 2-warpgroup (256-thread) warp-specialized cp.async.bulk + mbarrier Flash-HSTU PTX (D=64).
+  (def hstu-sm90a-ws-fwd-ptx ((prec sym)) -> str
+    (let* ((nm (hstu-sm90a-ws-fwd-name prec))
+           (eb (elem-bytes prec))
+           (n-steps (fx/ 64 (wgmma-bk prec))))
+      (ptx-lines
+        (append
+          (emit-hstu-header nm 64 40960 t)
+          (emit-hstu-guards prec 64 256)
+          (list
+            "  mov.u32 %smem_base, smem;"
+            "  mov.u32 %mbar_em_base, mbar_empty;"
+            "  mov.u32 %mbar_fl_base, mbar_full;"
+            "  setp.eq.u32 %p_ok, %r_tid, 0; @!%p_ok bra WS_INIT_DONE;"
+            "  mbarrier.init.shared::cta.b64 [%mbar_em_base], 128;"
+            "  add.u32 %u32_t, %mbar_em_base, 8; mbarrier.init.shared::cta.b64 [%u32_t], 128;"
+            "  mbarrier.init.shared::cta.b64 [%mbar_fl_base], 128;"
+            "  add.u32 %u32_t, %mbar_fl_base, 8; mbarrier.init.shared::cta.b64 [%u32_t], 128;"
+            "WS_INIT_DONE:"
+            "  fence.mbarrier_init.release.cluster;"
+            "  setp.lt.u32 %p_wg, %r_tid, 128; @!%p_wg bra WS_Q_SKIP;"
+            "  mov.u32 %r_wtid, %r_tid;"
+            "  mov.u32 %k_step, 0;"
+            "WS_Q_LOOP:"
+            (cat "  setp.ge.u32 %p_ok, %k_step, " (str n-steps) "; @%p_ok bra WS_Q_SKIP;")
+            "  shl.b32 %k_bytes, %k_step, 5; mov.u32 %v_d, 0;")
+          (emit-sw128-qk-load "WSQ" eb "%r_wtid" "%v_d" "%p_q" "%q_base" "%k_bytes" "%k_step")
+          (list
+            "  add.u32 %k_step, %k_step, 1; bra WS_Q_LOOP;"
+            "WS_Q_SKIP:"
+            "  fence.proxy.async.shared::cta;"
+            "  bar.sync 0;"
+            "  setp.lt.u32 %p_wg, %r_tid, 128; @%p_wg bra WS_CONSUMER;")
+          (emit-ws-producer prec)
+          (emit-ws-consumer prec)
+          (list "WS_DONE:" "  ret;" "}")))))
+
+  ;; ---------------------------------------------------------------------------
+  ;; Kernel Catalog & Pure PLAN_CREATE Builder
+  ;; ---------------------------------------------------------------------------
+
+  ;; Returns all 9 Hopper sm_90a Jagged Flash-HSTU kernel specs (6 pipelined + 3 warp-specialized).
+  (def hstu-sm90a-all-kernels () -> (list s90/RecsysSm90aKSpec)
+    (list
+      (s90/make-recsyssm90akspec (hstu-sm90a-pipe-fwd-name 'bf16 64) (hstu-sm90a-pipe-fwd-ptx 'bf16 64) 128 0 "sm_90a")
+      (s90/make-recsyssm90akspec (hstu-sm90a-pipe-fwd-name 'f16 64) (hstu-sm90a-pipe-fwd-ptx 'f16 64) 128 0 "sm_90a")
+      (s90/make-recsyssm90akspec (hstu-sm90a-pipe-fwd-name 'fp8_e4m3 64) (hstu-sm90a-pipe-fwd-ptx 'fp8_e4m3 64) 128 0 "sm_90a")
+      (s90/make-recsyssm90akspec (hstu-sm90a-pipe-fwd-name 'bf16 128) (hstu-sm90a-pipe-fwd-ptx 'bf16 128) 128 0 "sm_90a")
+      (s90/make-recsyssm90akspec (hstu-sm90a-pipe-fwd-name 'f16 128) (hstu-sm90a-pipe-fwd-ptx 'f16 128) 128 0 "sm_90a")
+      (s90/make-recsyssm90akspec (hstu-sm90a-pipe-fwd-name 'fp8_e4m3 128) (hstu-sm90a-pipe-fwd-ptx 'fp8_e4m3 128) 128 0 "sm_90a")
+      (s90/make-recsyssm90akspec (hstu-sm90a-ws-fwd-name 'bf16) (hstu-sm90a-ws-fwd-ptx 'bf16) 256 0 "sm_90a")
+      (s90/make-recsyssm90akspec (hstu-sm90a-ws-fwd-name 'f16) (hstu-sm90a-ws-fwd-ptx 'f16) 256 0 "sm_90a")
+      (s90/make-recsyssm90akspec (hstu-sm90a-ws-fwd-name 'fp8_e4m3) (hstu-sm90a-ws-fwd-ptx 'fp8_e4m3) 256 0 "sm_90a")))
+
+  ;; Returns all 9 Hopper sm_90a Flash-HSTU kernel specs when sm-arch supports sm_90a, else nil.
+  (def hstu-sm90a-all-kernels-for ((sm-arch str)) -> (list s90/RecsysSm90aKSpec)
+    (if (hstu-sm90a-available-p sm-arch) (hstu-sm90a-all-kernels) nil))
+
+  ;; Ordered input keys required by hstu-sm90a-plan-build.
+  (def hstu-sm90a-input-keys () -> (list str)
+    (list "q" "k" "v" "offsets"))
+
+  ;; Looks up required string ref in map or raises.
+  (def- ref-of ((refs (map str str)) (key str)) -> str
+    (let ((v (map-get-or refs key "")))
+      (if (fx> (len v) 0) v (error (cat "hstu-sm90a-plan-build: missing ref " key)))))
+
+  ;; Looks up required kernel id in map or raises.
+  (def- kid-of ((kids (map str i64)) (name str)) -> i64
+    (let ((v (map-get-or kids name 0)))
+      (if (fx> v 0) v (error (cat "hstu-sm90a-plan-build: missing kernel id " name)))))
+
+  ;; Pure PLAN_CREATE builder for Hopper sm_90a Jagged Flash-HSTU forward.
+  (def hstu-sm90a-plan-build ((c HstuSm90aCfg) (refs (map str str)) (kids (map str i64))) -> HstuSm90aPlan
+    (if (not (hstu-sm90a-cfg-ok-p c))
+      (error "hstu-sm90a-plan-build: invalid HstuSm90aCfg")
+      (let* ((prec (hstusm90acfg-prec c))
+             (b (hstusm90acfg-b c))
+             (h (hstusm90acfg-h c))
+             (tt (hstusm90acfg-total-tokens c))
+             (ms (hstusm90acfg-max-seq c))
+             (d (hstusm90acfg-d c))
+             (ws (hstusm90acfg-ws c))
+             (nm (if ws (hstu-sm90a-ws-fwd-name prec) (hstu-sm90a-pipe-fwd-name prec d)))
+             (kid (kid-of kids nm))
+             (blk (hstu-sm90a-block ws))
+             (grid (hstu-sm90a-grid b h ms))
+             (dt-s (if (eq prec 'fp8_e4m3) "u8" (str prec)))
+             (n-out (fx* tt (fx* h d)))
+             (alloc-ln (cat "ALLOC 1 f32 " (str n-out)))
+             (args (list
+                     (cat "r:" dt-s ":" (ref-of refs "q"))
+                     (cat "r:" dt-s ":" (ref-of refs "k"))
+                     (cat "r:" dt-s ":" (ref-of refs "v"))
+                     (cat "r:i32:" (ref-of refs "offsets"))
+                     "w:f32:r1"
+                     (cat "s:u32:" (str b))
+                     (cat "s:u32:" (str h))
+                     (cat "s:u32:" (str tt))
+                     (cat "s:u32:" (str ms))
+                     (cat "s:u32:" (str d))
+                     (cat "s:u32:" (str (if (hstusm90acfg-causal c) 1 0)))
+                     (cat "s:f32:" (str (hstusm90acfg-scale c)))
+                     (cat "s:f32:" (str (hstusm90acfg-inv-norm c)))))
+             (launch-ln (cat "KLAUNCH " (str kid) " "
+                             (str (at grid 0)) " " (str (at grid 1)) " " (str (at grid 2)) " "
+                             (str blk) " 1 1 0 " (string-join args " "))))
+        (make-hstusm90aplan (list alloc-ln launch-ln) (list 1) (list "out"))))))

@@ -1108,10 +1108,19 @@ fun xaBeX64RtFixedArity2(rtName: Any?): Any? {
                     rtName == "rt_ffi_alloc_buf" ||
                     rtName == "rt_ffi_state_set" ||
                     rtName == "rt_ffi_secret_alloc" ||
+                    rtName == "rt_ffi_handle_new" ||
+                    rtName == "rt_ffi_handle_get" ||
+                    rtName == "rt_ffi_handle_take" ||
+                    rtName == "rt_ffi_handle_poison" ||
+                    rtName == "rt_ffi_handle_free" ||
+                    rtName == "rt_ffi_handle_valid_p" ||
                     rtName == "rt_ffi_bmi2_probe") -> {
                     return 1L
                 }
-                (rtName == "rt_ffi_free_buf" || rtName == "rt_ffi_zeroize") -> {
+                (rtName == "rt_ffi_free_buf" ||
+                    rtName == "rt_ffi_zeroize" ||
+                    rtName == "rt_ffi_handle_set" ||
+                    rtName == "rt_ffi_handle_put") -> {
                     return 2L
                 }
                 (rtName == "rt_fbip_vec_set" ||

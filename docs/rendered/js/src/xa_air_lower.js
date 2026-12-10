@@ -3205,6 +3205,22 @@ function xaAirLRtBuiltinLo(hn) {
     return [0n, 0n, "rt_ffi_state_get", "ffi"];
   } else if (al_equal(hn, "ffi-state-set")) {
     return [1n, 1n, "rt_ffi_state_set", "ffi"];
+  } else if (al_equal(hn, "ffi-handle-new")) {
+    return [1n, 1n, "rt_ffi_handle_new", "ffi"];
+  } else if (al_equal(hn, "ffi-handle-get")) {
+    return [1n, 1n, "rt_ffi_handle_get", "ffi"];
+  } else if (al_equal(hn, "ffi-handle-set")) {
+    return [2n, 2n, "rt_ffi_handle_set", "ffi"];
+  } else if (al_equal(hn, "ffi-handle-take")) {
+    return [1n, 1n, "rt_ffi_handle_take", "ffi"];
+  } else if (al_equal(hn, "ffi-handle-put")) {
+    return [2n, 2n, "rt_ffi_handle_put", "ffi"];
+  } else if (al_equal(hn, "ffi-handle-poison")) {
+    return [1n, 1n, "rt_ffi_handle_poison", "ffi"];
+  } else if (al_equal(hn, "ffi-handle-free")) {
+    return [1n, 1n, "rt_ffi_handle_free", "ffi"];
+  } else if (al_equal(hn, "ffi-handle-valid-p")) {
+    return [1n, 1n, "rt_ffi_handle_valid_p", "ffi"];
   } else if (al_equal(hn, "ffi-secret-alloc")) {
     return [1n, 1n, "rt_ffi_secret_alloc", "ffi"];
   } else if (al_equal(hn, "ffi-zeroize!")) {

@@ -1,4 +1,4 @@
-// [Alien pure view (cpp) | 128 fns, 0 structs | 0 effectful]
+// [Alien pure view (cpp) | 132 fns, 0 structs | 0 effectful]
 
 #include <any>
 #include <cstddef>
@@ -189,6 +189,30 @@ template <typename T> inline bool al_is_null(const T& x) {
   else { (void)x; return false; }
 }
 template <typename T> inline bool al_truthy(const T& x) { return !al_is_null(x); }
+template <typename R, typename T> inline R al_narrow(T&& x) {
+  using D = std::decay_t<T>;
+  if constexpr (std::is_same_v<D, R>) return static_cast<T&&>(x);
+  else if constexpr (std::is_same_v<D, std::nullptr_t>) { (void)x; return R{}; }
+  else if constexpr (requires { typename R::value_type; std::declval<const R&>().has_value(); *std::declval<const R&>(); }) {
+    if constexpr (requires { x.is_null(); }) return x.is_null() ? R{} : R(al_narrow<typename R::value_type>(static_cast<T&&>(x)));
+    else if constexpr (requires { x.has_value(); *x; }) return x.has_value() ? R(al_narrow<typename R::value_type>(*x)) : R{};
+    else return R(al_narrow<typename R::value_type>(static_cast<T&&>(x)));
+  } else if constexpr (requires { x.template try_as<R>(); }) {
+    if (const auto* p = x.template try_as<R>()) return *p;
+    if constexpr (requires { R(static_cast<T&&>(x)); }) return R(static_cast<T&&>(x));
+    else return R{};
+  } else if constexpr (requires { R(static_cast<T&&>(x)); }) return R(static_cast<T&&>(x));
+  else if constexpr (requires { x.has_value(); *x; }) return x.has_value() ? al_narrow<R>(*x) : R{};
+  else if constexpr (!std::is_pointer_v<D> && requires { static_cast<bool>(x); *x; }) return static_cast<bool>(x) ? al_narrow<R>(*x) : R{};
+  else if constexpr (!std::is_same_v<R, std::string> && !std::is_same_v<D, std::string> &&
+                     requires { typename R::value_type; std::declval<R&>().push_back(std::declval<typename R::value_type>()); } &&
+                     requires { x.begin(); x.end(); x.size(); }) {
+    R out;
+    if constexpr (requires { out.reserve(x.size()); }) out.reserve(x.size());
+    for (const auto& e : x) out.push_back(al_narrow<typename R::value_type>(e));
+    return out;
+  } else { (void)x; return R{}; }
+}
 template <typename A, typename F> inline AlVal al_and(const A& a, F&& b) { return al_truthy(a) ? AlVal(b()) : AlVal(nullptr); }
 template <typename A, typename F> inline AlVal al_or(const A& a, F&& b) { return al_truthy(a) ? AlVal(a) : AlVal(b()); }
 template <typename F1, typename F2> inline auto al_if(bool c, F1&& a, F2&& b) {
@@ -1380,13 +1404,100 @@ template <typename C> inline auto al_reverse(const C& xs) {
   }
 }
 
+/// Return `k` in `1..59` when fixnum `v` equals `2^k`, else `-1`.
+// local
+[[nodiscard]] int64_t xa_be_a64_pow2_shift_loop(int64_t v, int64_t k) {
+  if (v == int64_t{1}) {
+    return k;
+  } else if (k >= int64_t{59}) {
+    return int64_t{-1};
+  } else {
+    return xa_be_a64_pow2_shift_loop(al_shr(v, int64_t{1}), al_fx_add(k, int64_t{1}));
+  }
+}
+
+/// Return exact shift count `k` in `1..59` when integer `c` is an exact power of two `2^k`, else `-1`.
+[[nodiscard]] int64_t xa_be_a64_imm_pow2_k(auto c) {
+  if (al_is_int(c) &&
+    (!al_is_f64(c)) &&
+    (c >= int64_t{2}) &&
+    (c <= int64_t{576460752303423488LL}) &&
+    ((c & al_fx_sub(c, int64_t{1})) == int64_t{0})) {
+    return xa_be_a64_pow2_shift_loop(al_narrow<int64_t>(c), int64_t{0});
+  } else {
+    return int64_t{-1};
+  }
+}
+
+/// Emit a single-instruction ARMv8 strength-reduced multiply by `imm` (`0`, `±1`, `2^k`, `2^k+1`, `1-2^k`), or return nil.
+// local
+[[nodiscard]] AlVal xa_be_a64_try_mul_imm(auto r_d, auto ra, auto imm, auto st) {
+  if (al_equal(imm, int64_t{0})) {
+    return xa_be_a64_emit(al_list(al_sym("movz"), r_d, int64_t{0}, int64_t{0}), st);
+  } else if (al_equal(imm, int64_t{1})) {
+    if (r_d == ra) {
+      return st;
+    } else {
+      return xa_be_a64_emit(al_list(al_sym("mov-rr"), r_d, ra), st);
+    }
+  } else if (al_equal(imm, int64_t{-1})) {
+    return xa_be_a64_emit(al_list(al_sym("neg-r"), r_d, ra), st);
+  } else {
+    const auto k0 = xa_be_a64_imm_pow2_k(imm);
+    if (k0 > int64_t{0}) {
+      return xa_be_a64_emit(
+        al_list(al_sym("ubfm"), r_d, ra, al_fx_sub(int64_t{64}, k0), al_fx_sub(int64_t{63}, k0)),
+        st
+      );
+    } else {
+      const auto k1 = al_if((imm > int64_t{2}), [&]() { return xa_be_a64_imm_pow2_k((imm - int64_t{1})); }, [&]() { return int64_t{-1}; });
+      if (k1 > int64_t{0}) {
+        return xa_be_a64_emit(al_list(al_sym("add-r-lsl"), r_d, ra, ra, k1), st);
+      } else {
+        const auto k2 = al_if((imm < int64_t{-1}), [&]() { return xa_be_a64_imm_pow2_k((int64_t{1} - imm)); }, [&]() { return int64_t{-1}; });
+        if (k2 > int64_t{0}) {
+          return xa_be_a64_emit(al_list(al_sym("sub-r-lsl"), r_d, ra, ra, k2), st);
+        } else {
+          return nullptr;
+        }
+      }
+    }
+  }
+}
+
+/// Emit 2-instruction 24-bit `add-i12 + add-i` / `sub-i12 + sub-i` when `|imm|` in `(65535, 16777215]` avoids 3-insn `movz+movk+add`.
+// local
+[[nodiscard]] AlVal xa_be_a64_try_addsub24(auto kind, auto r_d, auto ra, auto imm, auto st) {
+  const auto neg_p = (imm < int64_t{0});
+  const auto mag = al_if(al_truthy(neg_p), [&]() { return (int64_t{0} - imm); }, [&]() { return imm; });
+  if ((mag > int64_t{65535}) &&
+    (mag <= int64_t{16777215}) &&
+    (!(al_mod(mag, int64_t{4096}) == int64_t{0}))) {
+    const auto sub_p = al_if(al_eq(kind, al_sym("add")), [&]() { return neg_p; }, [&]() { return (!al_truthy(neg_p)); });
+    const auto hi = al_div(mag, int64_t{4096});
+    const auto lo = al_mod(mag, int64_t{4096});
+    [[maybe_unused]] const auto _x_th_1 = st;
+    [[maybe_unused]] const auto _x_th_2 = xa_be_a64_emit(
+      al_list((al_truthy(sub_p) ? al_sym("sub-i12") : al_sym("add-i12")), r_d, ra, hi),
+      _x_th_1
+    );
+    return xa_be_a64_emit(
+      al_list((al_truthy(sub_p) ? al_sym("sub-i") : al_sym("add-i")), r_d, r_d, lo),
+      _x_th_2
+    );
+  } else {
+    return nullptr;
+  }
+}
+
 /// Helper for 3-address GPR ALU
 /// Lower 3-address GPR ALU ops (`l.add/sub/mul/and/or/xor`), exploiting commuted immediates,
-/// 12-bit/shifted ADD/SUB immediates, and ARMv8 logical bitmask encodings before falling back to register ops.
+/// 12-bit/shifted/24-bit ADD/SUB immediates, 1-insn MUL strength reduction, and ARMv8 bitmask encodings.
 [[nodiscard]] AlVal xa_be_a64_emit_alu_gpr(auto rr_op, auto kind, auto dst_xloc, auto op_a, auto op_b, auto dty, auto loc_map, auto vmap, auto fr, auto data_map, auto st) {
   const auto swap_p = (al_eq(xa_air_v_op_tag(op_a), al_sym("imm-i")) &&
     (!(al_eq(xa_air_v_op_tag(op_b), al_sym("imm-i")))) &&
     (al_eq(kind, al_sym("add")) ||
+      al_eq(kind, al_sym("mul")) ||
       al_eq(kind, al_sym("and")) ||
       al_eq(kind, al_sym("or")) ||
       al_eq(kind, al_sym("xor"))));
@@ -1455,6 +1566,38 @@ template <typename C> inline auto al_reverse(const C& xs) {
     [[maybe_unused]] const auto _x_th_2 = xa_be_a64_emit(al_list(al_head(as_imm), r_d, ra, al_tail(as_imm)), _x_th_1);
     [[maybe_unused]] const auto _x_th_3 = xa_be_a64_wrap_reg_width(r_d, dty, true, _x_th_2);
     return xa_be_a64_store_gpr(dst_xloc, r_d, _x_th_3);
+  } else if (al_truthy(is_addsub) &&
+    al_truthy(r_imm_p) &&
+    al_truthy([&]() -> AlVal {
+      const auto mag = al_if((r_imm < int64_t{0}), [&]() { return (int64_t{0} - r_imm); }, [&]() { return r_imm; });
+      return ((mag >= int64_t{65536}) &&
+        (mag <= int64_t{16777215}) &&
+        (!(al_mod(mag, int64_t{4096}) == int64_t{0})));
+    }())) {
+    const auto ra = al_if((lg >= int64_t{0}), [&]() { return lg; }, [&]() { return int64_t{16}; });
+    const auto s0 = al_if((lg >= int64_t{0}), [&]() { return st; }, [&]() { return xa_be_a64_load_op_gpr(lhs, ra, loc_map, vmap, fr, nullptr, data_map, st); });
+    [[maybe_unused]] const auto _x_th_1 = xa_be_a64_try_addsub24(kind, r_d, ra, r_imm, s0);
+    [[maybe_unused]] const auto _x_th_2 = xa_be_a64_wrap_reg_width(r_d, dty, true, _x_th_1);
+    return xa_be_a64_store_gpr(dst_xloc, r_d, _x_th_2);
+  } else if (al_eq(kind, al_sym("mul")) && al_truthy(r_imm_p) && al_equal(r_imm, int64_t{0})) {
+    [[maybe_unused]] const auto _x_th_1 = st;
+    [[maybe_unused]] const auto _x_th_2 = xa_be_a64_emit(al_list(al_sym("movz"), r_d, int64_t{0}, int64_t{0}), _x_th_1);
+    [[maybe_unused]] const auto _x_th_3 = xa_be_a64_wrap_reg_width(r_d, dty, true, _x_th_2);
+    return xa_be_a64_store_gpr(dst_xloc, r_d, _x_th_3);
+  } else if (al_eq(kind, al_sym("mul")) &&
+    al_truthy(r_imm_p) &&
+    al_truthy([&]() -> AlVal {
+      const auto ra = al_if((lg >= int64_t{0}), [&]() { return lg; }, [&]() { return int64_t{16}; });
+      [[maybe_unused]] const auto _x_th_1 = al_if((lg >= int64_t{0}), [&]() { return st; }, [&]() { return xa_be_a64_load_op_gpr(lhs, ra, loc_map, vmap, fr, nullptr, data_map, st); });
+      [[maybe_unused]] const auto _x_th_2 = xa_be_a64_try_mul_imm(r_d, ra, r_imm, _x_th_1);
+      [[maybe_unused]] const auto _x_th_3 = al_is_null(_x_th_2);
+      return (!al_truthy(_x_th_3));
+    }())) {
+    const auto ra = al_if((lg >= int64_t{0}), [&]() { return lg; }, [&]() { return int64_t{16}; });
+    const auto s0 = al_if((lg >= int64_t{0}), [&]() { return st; }, [&]() { return xa_be_a64_load_op_gpr(lhs, ra, loc_map, vmap, fr, nullptr, data_map, st); });
+    [[maybe_unused]] const auto _x_th_1 = xa_be_a64_try_mul_imm(r_d, ra, r_imm, s0);
+    [[maybe_unused]] const auto _x_th_2 = xa_be_a64_wrap_reg_width(r_d, dty, true, _x_th_1);
+    return xa_be_a64_store_gpr(dst_xloc, r_d, _x_th_2);
   } else if (!al_is_null(bm)) {
     const auto ra = al_if((lg >= int64_t{0}), [&]() { return lg; }, [&]() { return int64_t{16}; });
     const auto base_bm = [&]() -> AlVal {
@@ -4116,18 +4259,39 @@ template <typename C> inline auto al_reverse(const C& xs) {
   }
 }
 
-/// Tail-recursively overwrite staged GC slots with tagged nil (`x16 = 7`).
+/// Tail-recursively overwrite staged GC slots with tagged nil (`x16 = 7`), pairing adjacent slots into `stp-off` when in range.
 [[nodiscard]] AlVal xa_be_a64_scrub_stage_slots_loop(auto idx, auto cnt, auto fr, auto st) {
   if (idx >= cnt) {
     return st;
   } else {
     const auto off = xa_be_a64_stage_slot_off(fr, idx);
-    return xa_be_a64_scrub_stage_slots_loop(
-      al_fx_add(idx, int64_t{1}),
-      cnt,
-      fr,
-      xa_be_a64_emit_store_off(al_sym("x"), int64_t{16}, int64_t{29}, off, int64_t{17}, st)
-    );
+    if ((al_fx_add(idx, int64_t{1}) < cnt) &&
+      (al_fx_sub(off, int64_t{8}) >= int64_t{-512}) &&
+      (al_fx_sub(off, int64_t{8}) <= int64_t{504}) &&
+      (al_mod(off, int64_t{8}) == int64_t{0})) {
+      return xa_be_a64_scrub_stage_slots_loop(
+        al_fx_add(idx, int64_t{2}),
+        cnt,
+        fr,
+        xa_be_a64_emit(
+          al_list(
+            al_sym("stp-off"),
+            int64_t{16},
+            int64_t{16},
+            int64_t{29},
+            al_div(al_fx_sub(off, int64_t{8}), int64_t{8})
+          ),
+          st
+        )
+      );
+    } else {
+      return xa_be_a64_scrub_stage_slots_loop(
+        al_fx_add(idx, int64_t{1}),
+        cnt,
+        fr,
+        xa_be_a64_emit_store_off(al_sym("x"), int64_t{16}, int64_t{29}, off, int64_t{17}, st)
+      );
+    }
   }
 }
 

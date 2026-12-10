@@ -173,29 +173,46 @@
                 (xa-be-a64-emit-add-off 31 31 (fx- 0 total-frame) 17 st)
                 st))
          ;; 2. For call.ext: write FP-segment node {prev=[x28+70056], outer_fp=x29} at [sp + spill-bytes] and flush hp/hl.
-         (st2 (if raw-p
-                st1
-                (->> st1
-                  (xa-be-a64-emit-load-off 'x 16 28 70056 17)
-                  (xa-be-a64-emit-store-off 'x 16 31 spill-bytes 17)
-                  (xa-be-a64-emit-store-off 'x 29 31 (fx+ spill-bytes 8) 17)
-                  (xa-be-a64-emit-sp-addr 16 spill-bytes)
-                  (xa-be-a64-emit-store-off 'x 16 28 70056 17)
-                  (xa-be-a64-emit-store-off 'x 27 28 70016 17)
-                  (xa-be-a64-emit-store-off 'x 26 28 70024 17))))
+         ;; Share one `add x17, x28, #17, lsl #12` (`69632`) across offsets 70016 (+384), 70024 (+392), and 70056 (+424).
+         (st2 (cond
+                (raw-p st1)
+                ((fx<= spill-bytes 504)
+                 (->> st1
+                   (xa-be-a64-emit (list 'add-i12 17 28 17))
+                   (xa-be-a64-emit (list 'ldr-x 16 17 424))
+                   (xa-be-a64-emit (list 'stp-off 16 29 31 (/ spill-bytes 8)))
+                   (xa-be-a64-emit-sp-addr 16 spill-bytes)
+                   (xa-be-a64-emit (list 'str-x 16 17 424))
+                   (xa-be-a64-emit (list 'stp-off 27 26 17 48))))
+                (t
+                 (->> st1
+                   (xa-be-a64-emit-load-off 'x 16 28 70056 17)
+                   (xa-be-a64-emit-store-off 'x 16 31 spill-bytes 17)
+                   (xa-be-a64-emit-store-off 'x 29 31 (fx+ spill-bytes 8) 17)
+                   (xa-be-a64-emit-sp-addr 16 spill-bytes)
+                   (xa-be-a64-emit (list 'add-i12 17 28 17))
+                   (xa-be-a64-emit (list 'str-x 16 17 424))
+                   (xa-be-a64-emit (list 'stp-off 27 26 17 48))))))
          ;; 3. Store stack-spilled args into [sp + slot] using x16/x17/d30, then load register args and emit `bl`.
          (st3 (->> st2
                 (xa-be-a64-emit-ext-stack-args-loop cls-list cargs arg-tys apple-p nfixed loc-map vmap fr data-map)
                 (xa-be-a64-emit-ext-reg-args cls-list cargs loc-map vmap fr data-map)
                 (xa-be-a64-emit (list 'bl c-name))))
          ;; 4. For call.ext: reload hp/hl and pop FP-segment node from [sp + spill-bytes] without clobbering x0/d0.
-         (st4 (if raw-p
-                st3
-                (->> st3
-                  (xa-be-a64-emit-load-off 'x 27 28 70016 17)
-                  (xa-be-a64-emit-load-off 'x 26 28 70024 17)
-                  (xa-be-a64-emit-load-off 'x 16 31 spill-bytes 17)
-                  (xa-be-a64-emit-store-off 'x 16 28 70056 17))))
+         (st4 (cond
+                (raw-p st3)
+                ((fx<= spill-bytes 32760)
+                 (->> st3
+                   (xa-be-a64-emit (list 'add-i12 17 28 17))
+                   (xa-be-a64-emit (list 'ldp-off 27 26 17 48))
+                   (xa-be-a64-emit (list 'ldr-x 16 31 spill-bytes))
+                   (xa-be-a64-emit (list 'str-x 16 17 424))))
+                (t
+                 (->> st3
+                   (xa-be-a64-emit (list 'add-i12 17 28 17))
+                   (xa-be-a64-emit (list 'ldp-off 27 26 17 48))
+                   (xa-be-a64-emit-load-off 'x 16 31 spill-bytes 17)
+                   (xa-be-a64-emit-store-off 'x 16 28 70056 17)))))
          ;; 5. Reclaim the combined frame.
          (st5 (if (fx> total-frame 0)
                 (xa-be-a64-emit-add-off 31 31 total-frame 17 st4)
@@ -290,12 +307,10 @@
       (xa-be-a64-emit (list 'lbl lzer))
       (xa-be-a64-emit-add-off 2 28 8704 17)
       (xa-be-a64-emit (list 'lbl lpush))
-      (xa-be-a64-emit (list 'str-x 1 2 0))
-      (xa-be-a64-emit (list 'str-x 29 2 8))
+      (xa-be-a64-emit (list 'stp-off 1 29 2 0))
       (xa-be-a64-emit (list 'mov-rr 0 31))
-      (xa-be-a64-emit (list 'str-x 0 2 16))
-      (xa-be-a64-emit (list 'adr-lbl 0 hlbl))
-      (xa-be-a64-emit (list 'str-x 0 2 24))
+      (xa-be-a64-emit (list 'adr-lbl 16 hlbl))
+      (xa-be-a64-emit (list 'stp-off 0 16 2 2))
       (xa-be-a64-emit (list 'str-x 2 28 208)))))
 
 ;; Scalar FP & Conversions
@@ -1588,6 +1603,20 @@
                        (if (fx= rf 17) (xa-be-a64-load-op-gpr op-f 17 loc-map vmap fr nil data-map s-t) s-t)))))
          (xa-be-a64-emit (list 'csel dg rt rf cc) st2))))))
 
+;; Emit branchless `fcsel-d` selecting between two f64 operands into FPR `dx` after NZCV flags are set (flag-preserving loads).
+(def xa-be-a64-emit-select-fcsel (dx cc op-t op-f loc-map vmap fr data-map st)
+  (let* ((tx (if (eq (xa-air-v-op-tag op-t) 'var)
+               (xa-be-a64-op-fpr-id (xa-be-a64-vreg-loc (xa-air-v-op-arg1 op-t) loc-map vmap fr))
+               -1))
+         (fx (if (eq (xa-air-v-op-tag op-f) 'var)
+               (xa-be-a64-op-fpr-id (xa-be-a64-vreg-loc (xa-air-v-op-arg1 op-f) loc-map vmap fr))
+               -1))
+         (rt (if (fx>= tx 0) tx 30))
+         (rf (if (fx>= fx 0) fx 31))
+         (st1 (if (fx>= tx 0) st (xa-be-a64-load-op-fpr op-t 30 loc-map vmap fr data-map st)))
+         (st2 (if (fx>= fx 0) st1 (xa-be-a64-load-op-fpr op-f 31 loc-map vmap fr data-map st1))))
+    (xa-be-a64-emit (list 'fcsel-d dx rt rf cc) st2)))
+
 ;; Main per-instruction lowering dispatcher
 ;; Classify a `l.select` arm (`gpr`, `zero` for XZR, `dmem`, `mem`, or `imm`) to choose branchless `csel` vs branch.
 (def xa-be-a64-sel-arm-kind (op loc-map vmap fr)
@@ -1853,32 +1882,45 @@
                (op-t (nth 1 args))
                (op-f (nth 2 args))
                (dg (xa-be-a64-op-gpr-id d0-xloc))
+               (dx (xa-be-a64-op-fpr-id d0-xloc))
                (kt (if (fx>= dg 0) (xa-be-a64-sel-arm-kind op-t loc-map vmap fr) nil))
                (kf (if (fx>= dg 0) (xa-be-a64-sel-arm-kind op-f loc-map vmap fr) nil)))
-          (if (and (fx>= dg 0)
-                   (not (xa-air-v-float-type-p d0-ty))
-                   (not (and (eq (car kt) 'mem) (eq (car kf) 'mem))))
-            (let* ((cg (if (eq (xa-air-v-op-tag op-c) 'var)
-                         (xa-be-a64-op-gpr-id (xa-be-a64-vreg-loc (xa-air-v-op-arg1 op-c) loc-map vmap fr))
-                         -1))
-                   (st1 (if (fx>= cg 0)
-                          (xa-be-a64-emit (list 'cmp-i cg 0) st)
-                          (->> st
-                            (xa-be-a64-load-op-gpr op-c 16 loc-map vmap fr nil data-map)
-                            (xa-be-a64-emit (list 'cmp-i 16 0))))))
-              (xa-be-a64-emit-select-csel dg "ne" kt kf op-t op-f loc-map vmap fr data-map st1))
-            (let* ((lf-r (xa-be-a64-new-lbl ".Lself_" st))
-                   (lf (car lf-r))
-                   (ldn-r (xa-be-a64-new-lbl ".Lseldn_" (cdr lf-r)))
-                   (ldn (car ldn-r)))
-              (->> (cdr ldn-r)
-                (xa-be-a64-load-op-gpr op-c 16 loc-map vmap fr nil data-map)
-                (xa-be-a64-emit (list 'cbz 16 lf))
-                (xa-be-a64-move-op-to-xloc d0-xloc op-t loc-map vmap fr nil data-map)
-                (xa-be-a64-emit (list 'b ldn))
-                (xa-be-a64-emit (list 'lbl lf))
-                (xa-be-a64-move-op-to-xloc d0-xloc op-f loc-map vmap fr nil data-map)
-                (xa-be-a64-emit (list 'lbl ldn)))))))
+          (cond
+            ((and (fx>= dg 0)
+                  (not (xa-air-v-float-type-p d0-ty))
+                  (not (and (eq (car kt) 'mem) (eq (car kf) 'mem))))
+             (let* ((cg (if (eq (xa-air-v-op-tag op-c) 'var)
+                          (xa-be-a64-op-gpr-id (xa-be-a64-vreg-loc (xa-air-v-op-arg1 op-c) loc-map vmap fr))
+                          -1))
+                    (st1 (if (fx>= cg 0)
+                           (xa-be-a64-emit (list 'cmp-i cg 0) st)
+                           (->> st
+                             (xa-be-a64-load-op-gpr op-c 16 loc-map vmap fr nil data-map)
+                             (xa-be-a64-emit (list 'cmp-i 16 0))))))
+               (xa-be-a64-emit-select-csel dg "ne" kt kf op-t op-f loc-map vmap fr data-map st1)))
+            ((and (fx>= dx 0) (equal (str d0-ty) "f64"))
+             (let* ((cg (if (eq (xa-air-v-op-tag op-c) 'var)
+                          (xa-be-a64-op-gpr-id (xa-be-a64-vreg-loc (xa-air-v-op-arg1 op-c) loc-map vmap fr))
+                          -1))
+                    (st1 (if (fx>= cg 0)
+                           (xa-be-a64-emit (list 'cmp-i cg 0) st)
+                           (->> st
+                             (xa-be-a64-load-op-gpr op-c 16 loc-map vmap fr nil data-map)
+                             (xa-be-a64-emit (list 'cmp-i 16 0))))))
+               (xa-be-a64-emit-select-fcsel dx "ne" op-t op-f loc-map vmap fr data-map st1)))
+            (t
+             (let* ((lf-r (xa-be-a64-new-lbl ".Lself_" st))
+                    (lf (car lf-r))
+                    (ldn-r (xa-be-a64-new-lbl ".Lseldn_" (cdr lf-r)))
+                    (ldn (car ldn-r)))
+               (->> (cdr ldn-r)
+                 (xa-be-a64-load-op-gpr op-c 16 loc-map vmap fr nil data-map)
+                 (xa-be-a64-emit (list 'cbz 16 lf))
+                 (xa-be-a64-move-op-to-xloc d0-xloc op-t loc-map vmap fr nil data-map)
+                 (xa-be-a64-emit (list 'b ldn))
+                 (xa-be-a64-emit (list 'lbl lf))
+                 (xa-be-a64-move-op-to-xloc d0-xloc op-f loc-map vmap fr nil data-map)
+                 (xa-be-a64-emit (list 'lbl ldn))))))))
        ((equal opstr "l.sym.addr")
         (let* ((lbl (str (xa-air-v-op-arg1 (nth 0 args))))
                (dg (xa-be-a64-op-gpr-id d0-xloc))

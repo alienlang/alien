@@ -1197,7 +1197,7 @@ fun xaBeA64R12Selftest(): Any? {
         )
     )
     val smOk = (xaBeA64IrIndexExact(smOut, listOf("movz", 5L, 7L, 0L), 0L) >= 0L &&
-        xaBeA64IrIndexExact(smOut, listOf("movz", 5L, 7L, 0L), 0L) < xaBeA64IrIndexExact(smOut, listOf("cbnz", 9L, 11L), 0L) &&
+        xaBeA64IrIndexExact(smOut, listOf("movz", 5L, 7L, 0L), 0L) < xaBeA64IrIndexExact(smOut, listOf("cbnz", 9L, 12L), 0L) &&
         xaBeA64IrIndexExact(smRev, listOf("movz", 5L, 7L, 0L), 0L) >= 0L &&
         xaBeA64IrIndexExact(smRev, listOf("movz", 5L, 7L, 0L), 0L) < xaBeA64IrIndexExact(smRev, listOf("cbnz", 9L, 11L), 0L) &&
         xaBeA64IrIndexExact(smEnt, listOf("movz", 5L, 7L, 0L), 0L) > xaBeA64IrIndexExact(smEnt, listOf("add-r", 0L, 0L, 5L), 0L))
@@ -2614,8 +2614,8 @@ private fun xaBeA64SelftestR5Ok(cmod0: Any?, erNojit: Any?, sbTrIr: Any?, irClo:
     val irR1R16 = nth(2L, r1Irs)
     val irR1U32 = nth(3L, r1Irs)
     val r1AuwIdx = xaBeA64IrIndexExact(irR1Cr, listOf("bl", "rt_arena_unwind_to"), 0L)
-    val r1MvcIdx = xaBeA64IrIndexExact(irR1Cr, listOf("str-x", 16L, 28L, 216L), 0L)
-    val r1MvmIdx = xaBeA64IrIndexExact(irR1Cr, listOf("str-x", 16L, 28L, 224L), 0L)
+    val r1MvcIdx = xaBeA64IrIndexExact(irR1Cr, listOf("stp-off", 17L, 16L, 28L, 26L), 0L)
+    val r1MvmIdx = xaBeA64IrIndexExact(irR1Cr, listOf("str-x", 29L, 28L, 224L), 0L)
     val wbOnlyPr = xaAirParseStr("(air-module wb_only_a64\n                (func wb ((p val) (v val)) -> (val)\n                  (attrs (effects write) (caps))\n                  (block entry ((p val) (v val))\n                    (l.store.wb (type val) p (i 7) v)\n                    (ret p))))")
     val wbOnlyMod = if (wbOnlyPr.first != null) wbOnlyPr.second else error("wb parse: " + wbOnlyPr.second)
     val wbOnlyRefs = xaBeA64ShakeScanModFns(xaAirModFuncs(wbOnlyMod), null)

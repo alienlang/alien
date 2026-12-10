@@ -222,6 +222,12 @@ func xaAirRtPalData() any {
 			"string",
 			"FFI: ffi-state-get/set requires main thread\n",
 		},
+		[]any{
+			alSym("data"),
+			"rt_d_ffi_handle_thread",
+			"string",
+			"FFI: ffi-handle-* is not supported on ACR green actors or par-pool workers\n",
+		},
 		[]any{alSym("data"), "rt_d_ffi_bmi2_flags", "raw", []any{0, 0, 0, 0, 0, 0, 0, 0}},
 		[]any{
 			alSym("data"),
