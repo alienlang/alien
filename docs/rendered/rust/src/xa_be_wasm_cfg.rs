@@ -1097,6 +1097,7 @@ pub fn xa_be_wasm_may_grow_p(ins: Val, ng: Val) -> Val {
         true
     } else if ((op == "call.ext.raw") ||
         (op == "l.sys") ||
+        (op == "l.store.wb") ||
         (op == "call") ||
         (op == "call.u") ||
         (op == "call.clo")) {

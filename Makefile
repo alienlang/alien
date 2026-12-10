@@ -1394,7 +1394,8 @@ test-os-vault: build/alien-compiler build/alien build/alien-lean build/alien-run
 	build/alien-run --lib-dir lib tests/run_os_vault_access_test.aln; \
 	build/alien-run --lib-dir lib tests/run_os_vault_store_test.aln; \
 	build/alien-run --lib-dir lib tests/run_os_vault_broker_test.aln; \
-	build/alien-run --lib-dir lib tests/run_os_vault_modularity_test.aln
+	build/alien-run --lib-dir lib tests/run_os_vault_modularity_test.aln; \
+	build/alien-run --lib-dir lib bench/alien_os/alienvault_bench.aln --check
 
 # Verify AlienKey Vault Lean 4 formal proofs (bench/verify/vault/*, 18 roots, V1..V14 + LockDAG, 0 sorry).
 verify-alienvault: build/alien-compiler build/alien build/alien-lean build/alien-run
@@ -1406,7 +1407,8 @@ verify-alienvault: build/alien-compiler build/alien build/alien-lean build/alien
 	build/alien-run --lib-dir lib tests/run_os_vault_access_test.aln --require-lean; \
 	build/alien-run --lib-dir lib tests/run_os_vault_store_test.aln; \
 	build/alien-run --lib-dir lib tests/run_os_vault_broker_test.aln; \
-	build/alien-run --lib-dir lib tests/run_os_vault_modularity_test.aln
+	build/alien-run --lib-dir lib tests/run_os_vault_modularity_test.aln; \
+	build/alien-run --lib-dir lib bench/alien_os/alienvault_bench.aln --check
 
 verify-os-whole-access: build/alien-compiler build/alien build/alien-lean build/alien-run
 	@set -eu; $(SCRIPT_CACHE_SH); PATH="$(TOOL_PATH)"; \
@@ -1458,6 +1460,7 @@ verify-alienboot: build/alien-compiler build/alien build/alien-lean build/alien-
 	@set -eu; $(SCRIPT_CACHE_SH); PATH="$(TOOL_PATH)"; \
 	command -v lean >/dev/null 2>&1 || { echo "ERROR: lean not found in PATH" >&2; exit 1; }; \
 	build/alien-run --lib-dir lib tests/run_os_boot_access_test.aln --require-lean; \
+	build/alien-run --lib-dir lib tests/run_os_boot_sm_test.aln --require-lean; \
 	build/alien-run --lib-dir lib tests/run_os_bpk_codec_test.aln; \
 	build/alien-run --lib-dir lib tests/run_os_vboot_test.aln; \
 	build/alien-run --lib-dir lib tests/run_os_keystore_tpm_s1_test.aln; \
@@ -1522,7 +1525,7 @@ test-os-desktop: build/alien-compiler build/alien build/alien-lean build/alien-r
 	build/alien-run --lib-dir lib examples/alien_os/desktop/render_showcase_gif.aln --check; \
 	d=$$(mktemp -d); trap 'rm -rf "$$d"' EXIT; \
 	ALIEN_DESKTOP_DIST="$$d" build/alien-run --lib-dir lib examples/alien_os/desktop/build_desktop.aln; \
-	if command -v node >/dev/null 2>&1; then ALIEN_DESKTOP_DIST="$$d" node tests/web/desktop_e2e_test.mjs; else echo "[SKIP] tests/web/desktop_e2e_test.mjs: node not found"; fi
+	if command -v node >/dev/null 2>&1; then ALIEN_DESKTOP_DIST="$$d" node tests/web/desktop_e2e_test.mjs && ALIEN_DESKTOP_DIST="$$d" node tests/web/desktop_vault_e2e_test.mjs; else echo "[SKIP] tests/web/desktop_e2e_test.mjs: node not found"; fi
 	build/alien-run --lib-dir lib tests/run_alienfs_desktop_sync_test.aln
 
 # Run the AlienOS /os/ Wasm32 interactive demo suite (pure properties, compiled wasm32-web E2E, Capstone V2/V2.1

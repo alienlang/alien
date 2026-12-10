@@ -1665,7 +1665,7 @@ function xaBeA64PeepFoldCselOp(ins, ins1) {
     return null;
   } else {
     const cop = ((al_eq(op, sym("add-i")) && al_equal(nth(3n, ins), 1n)) ? sym("csinc") : (al_eq(op, sym("neg-r")) ? sym("csneg") : (al_eq(op, sym("mvn-r")) ? sym("csinv") : null)));
-    if (((cop === null) || (!(nth(2n, ins) < 31n)))) {
+    if (((cop === null) || (!(nth(1n, ins) < 31n)) || (!(nth(2n, ins) < 31n)))) {
       return null;
     } else {
       const d = nth(1n, ins);
@@ -2144,6 +2144,17 @@ function xaBeA64ScalarPeepAdvSelftest() {
   );
   const irNilRef1 = xaBeA64PeepPostLoop(xaBeA64ParseIr("((tbz 0 63 10) (b 20) (lbl 10) (cmp-i 0 100) (bcond \"gt\" 20) (ret) (lbl 20) (ret))"), new Map(), null);
   const irNilRef2 = xaBeA64PeepPostLoop(xaBeA64ParseIr("((cmp-i 0 5) (bcond \"ge\" 10) (b 20) (lbl 10) (cmp-i 0 100) (bcond \"gt\" 20) (ret) (lbl 20) (ret))"), new Map(), null);
+  const irC16 = xaBeA64PeepPairLdst(
+    xaBeA64ParseIr("((lbl \"xfn_c16\") (ldur-x 16 29 -24) (str-x 16 28 216) (ldur-x 16 29 -16) (str-x 16 28 224) (ret))"),
+    null
+  );
+  const irOv = xaBeA64PeepPairLdst(
+    xaBeA64ParseIr("((lbl \"xfn_ov\") (movz 16 7 0) (stp-off 16 16 29 -4) (ldur-x 1 29 -28) (stur-x 0 29 -32) (ret))"),
+    null
+  );
+  const irBlr = xaBeA64PeepDedupTraps(xaBeA64ParseIr("((cbz 0 10) (cbz 1 11) (ret) (lbl 10) (blr 2) (brk 0) (lbl 11) (blr 2) (brk 0))"));
+  const irBlx = xaBeA64PeepDedupTraps(xaBeA64ParseIr("((cbz 0 10) (cbz 1 11) (ret) (lbl 10) (bl \"xfn_foo\") (brk 0) (lbl 11) (bl \"xfn_foo\") (brk 0))"));
+  const irCtu = xaBeA64PeepDedupTraps(xaBeA64ParseIr("((stur-x 2 28 208) (cbz 0 10) (cbz 1 11) (ret) (lbl 10) (bl \"rt_prim_oob\") (brk 0) (lbl 11) (bl \"rt_prim_oob\") (brk 0))"));
   return (
     al_truthy(xaBeA64IrHasExactOpP(irJtb, [sym("add-i"), 16n, 0n, 16n]))
       ? (
@@ -2178,7 +2189,37 @@ function xaBeA64ScalarPeepAdvSelftest() {
                                                                 al_truthy(xaBeA64IrHasExactOpP(irFpInit4, [sym("stp-off"), 16n, 16n, 29n, -4n]))
                                                                   ? (
                                                                     al_truthy(xaBeA64IrHasOpP(irNilRef1, sym("tbnz")))
-                                                                      ? xaBeA64IrHasOpP(irNilRef2, sym("cmp-i"))
+                                                                      ? (
+                                                                        al_truthy(xaBeA64IrHasOpP(irNilRef2, sym("cmp-i")))
+                                                                          ? (
+                                                                            (!(al_truthy(xaBeA64IrHasOpP(irC16, sym("stp-off")))))
+                                                                              ? (
+                                                                                al_truthy(xaBeA64IrHasExactOpP(irOv, [sym("stp-off"), 16n, 16n, 29n, -4n]))
+                                                                                  ? (
+                                                                                    al_truthy(xaBeA64IrHasExactOpP(irBlr, [sym("lbl"), 11n]))
+                                                                                      ? (
+                                                                                        al_truthy(xaBeA64IrHasExactOpP(irBlx, [sym("lbl"), 11n]))
+                                                                                          ? (
+                                                                                            al_truthy(xaBeA64IrHasExactOpP(irCtu, [sym("lbl"), 11n]))
+                                                                                              ? (
+                                                                                                al_bool((xaBeA64PeepFoldCselOp([sym("add-i"), 31n, 0n, 1n], [sym("csel"), 1n, 31n, 2n, "eq"]) === null)) &&
+                                                                                                (
+                                                                                                  al_bool((xaBeA64PeepFoldCselOp([sym("neg-r"), 31n, 0n], [sym("csel"), 1n, 31n, 2n, "eq"]) === null)) &&
+                                                                                                  al_bool((xaBeA64PeepFoldCselOp([sym("mvn-r"), 31n, 0n], [sym("csel"), 1n, 2n, 31n, "eq"]) === null))
+                                                                                                )
+                                                                                              )
+                                                                                              : null
+                                                                                          )
+                                                                                          : null
+                                                                                      )
+                                                                                      : null
+                                                                                  )
+                                                                                  : null
+                                                                              )
+                                                                              : null
+                                                                          )
+                                                                          : null
+                                                                      )
                                                                       : null
                                                                   )
                                                                   : null

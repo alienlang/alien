@@ -1119,12 +1119,12 @@ func xatCheckP17dRejects(cliBin any, comp any, td any) any {
 				"--auto-xao",
 				"--target",
 				"aarch64-linux",
-				"-O2",
+				"--acr",
 				"--bin",
 				badOut,
 			),
-			("does not support -O2")(),
-			"Phase17D-rej-autoxao-a64-o2",
+			"--acr"("x86-64-linux only"),
+			"Phase17D-rej-autoxao-a64-acr",
 		),
 		_fail(
 			cliBin(

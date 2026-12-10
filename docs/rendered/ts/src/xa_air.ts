@@ -2223,7 +2223,8 @@ export function xaAirOpInfo(op: unknown): unknown {
 export function xaAirVErrFmt(fnName: unknown, blkName: unknown, src: unknown, msg: string): string {
   const p0 = ("[AIR verify] " + al_str(fnName));
   const p1 = ((blkName === null) ? p0 : xaCat4(p0, " (", al_str(blkName), ")"));
-  const p2 = ((src === null) ? p1 : xaCat4(p1, " (src ", al_str(src), ")"));
+  const spos = (numberp(src) ? src : ((vecp(src) && (al_len(src) >= 2n) && al_eq(al_vec_ref(src, 0n), sym("inl"))) ? al_vec_ref(src, 1n) : src));
+  const p2 = ((spos === null) ? p1 : xaCat4(p1, " (src ", al_str(spos), ")"));
   return xaCat3(p2, ": ", msg);
 }
 

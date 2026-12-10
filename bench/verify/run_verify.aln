@@ -3591,6 +3591,12 @@
     (vec "OsBootAccessSafety" 'proof "bench/verify/os/OsBootAccessSafety.lean" nil nil)
     (vec "OsBootAccessObligations" 'proof "bench/verify/os/OsBootAccessObligations.lean" nil nil)
     (vec "AlienOsBootCert" 'proof "bench/verify/os/AlienOsBootCert.lean" nil nil)
+    (vec "OsBootSmExtracted" 'extracted "bench/verify/os/OsBootSmExtracted.lean" "lib/os_boot_sm.aln"
+         (rv-os-boot-sm-roots))
+    (vec "OsBootCtlSafety" 'proof "bench/verify/os/OsBootCtlSafety.lean" nil nil)
+    (vec "OsBootCommitSafety" 'proof "bench/verify/os/OsBootCommitSafety.lean" nil nil)
+    (vec "OsKeystoreSafety" 'proof "bench/verify/os/OsKeystoreSafety.lean" nil nil)
+    (vec "OsInitSafety" 'proof "bench/verify/os/OsInitSafety.lean" nil nil)
     (vec "OsDevAccessExtracted" 'extracted "bench/verify/os/OsDevAccessExtracted.lean" "lib/os_dev_access.aln"
          (rv-os-dev-access-roots))
     (vec "OsDevAccessSafety" 'proof "bench/verify/os/OsDevAccessSafety.lean" nil nil)
@@ -3673,6 +3679,18 @@
 ;; alien-lean roots of OsBootAccessExtracted: the 24 pure boot, package and keystore decision roots in
 ;; lib/os_boot_access.aln (docs/ALIEN-OS-BOOT-PKG-KEYSTORE-DESIGN.md Section 3.2), extracted from the parsed module
 ;; itself (no declaration slicing), so the extracted bodies are exactly the ones Alien compiles.
+;; The 21 stateful Boot/Commit/Keystore/Init state-machine roots in lib/os_boot_sm.aln.
+(def rv-os-boot-sm-roots ()
+  (cat "os_boot_sm/sm-ctl-mirror-winner,os_boot_sm/sm-ctl-trial-next-state,"
+       "os_boot_sm/sm-ctl-trial-next-tries,os_boot_sm/sm-ctl-seq-next,os_boot_sm/sm-ctl-anchor-copy-safe,"
+       "os_boot_sm/sm-com-claim-admit,os_boot_sm/sm-com-c3-next-latch,os_boot_sm/sm-com-c2-confirm-ok,"
+       "os_boot_sm/sm-com-c6-ram-ok,os_boot_sm/sm-com-unit-precedence,"
+       "os_boot_sm/sm-ks-freeze-next,os_boot_sm/sm-ks-prepare-ok,os_boot_sm/sm-ks-commit-ok,"
+       "os_boot_sm/sm-ks-abort-next-reconciled,os_boot_sm/sm-ks-oneshot-next-active,os_boot_sm/sm-ks-cap-live,"
+       "os_boot_sm/sm-init-svc-next,os_boot_sm/sm-init-health-ok,os_boot_sm/sm-init-launch-cut-ok,"
+       "os_boot_sm/sm-init-kahn-step-ok,os_boot_sm/sm-init-kahn-next-rem"))
+
+;; The 24 boot-pkg decision roots in lib/os_boot_access.aln.
 (def rv-os-boot-access-roots ()
   (cat "os_boot_access/os-ba-valid-id-p,os_boot_access/os-ba-valid-ctr-p,"
        "os_boot_access/os-ba-release-admit-core,os_boot_access/os-ba-update-admit-core,"
@@ -9245,6 +9263,11 @@
     ((equal label "OsBootAccessObligations.lean")
      (list "Init" "AlienPrelude" "OsBootAccessExtracted" "OsBootAccessSafety"))
     ((equal label "AlienOsBootCert.lean") (list "Init" "AlienPrelude" "OsBootAccessExtracted" "OsBootAccessSafety"))
+    ((equal label "OsBootSmExtracted.lean") (list "Init" "AlienPrelude"))
+    ((equal label "OsBootCtlSafety.lean") (list "Init" "AlienPrelude" "OsBootSmExtracted"))
+    ((equal label "OsBootCommitSafety.lean") (list "Init" "AlienPrelude" "OsBootSmExtracted"))
+    ((equal label "OsKeystoreSafety.lean") (list "Init" "AlienPrelude" "OsBootSmExtracted"))
+    ((equal label "OsInitSafety.lean") (list "Init" "AlienPrelude" "OsBootSmExtracted"))
     ((equal label "OsUiAccessExtracted.lean") (list "Init" "AlienPrelude"))
     ((equal label "OsUiAccessSafety.lean") (list "Init" "AlienPrelude" "OsUiAccessExtracted" "OsAccessExtracted"))
     ((equal label "OsUiAccessObligations.lean")
@@ -10317,6 +10340,41 @@
     ((equal label "OsUiProtoSmSafety.lean") (rv-os-ui-proto-sm-required))
     ((equal label "OsUiMediaSmSafety.lean") (rv-os-ui-media-sm-required))
     ((equal label "OsUiCompositorSafety.lean") (rv-os-ui-comp-sm-required))
+    ((equal label "OsBootCtlSafety.lean")
+     (rv-prefix-names "OsBootCtlSafety."
+       (list "ctl_mirror_both_invalid" "ctl_mirror_only_a_valid" "ctl_mirror_only_b_valid"
+             "ctl_mirror_higher_a_wins" "ctl_mirror_higher_b_wins" "ctl_mirror_equal_seq_conflict"
+             "ctl_mirror_equal_seq_match" "ctl_frozen_preserves_state" "ctl_frozen_preserves_tries"
+             "ctl_pending_final_try_stays_pending_zero" "ctl_pending_exhausted_retires_bad"
+             "ctl_pending_step_decrements" "ctl_trial_terminates_bad" "ctl_seq_strict_monotone"
+             "ctl_seq_overflow_refused" "ctl_seq_frozen_preserved" "ctl_anchor_copy_free_allowed"
+             "ctl_anchor_copy_never_clobbers_match" "ctl_anchor_copy_never_clobbers_reserved")))
+    ((equal label "OsBootCommitSafety.lean")
+     (rv-prefix-names "OsBootCommitSafety."
+       (list "com_claim_mutual_exclusion" "com_c3_fence_blocks_all_claims" "com_frozen_blocks_aosc_claim"
+             "com_frozen_permits_non_aosc_claim" "com_c3_latch_sticky" "com_c3_latch_sets"
+             "com_c3_trace_irreversible" "com_c2_admit_sound" "com_c2_allows_final_try_zero"
+             "com_c2_refuses_frozen" "com_c2_refuses_short_watchdog" "com_c6_ram_allowed_even_frozen"
+             "com_c6_refuses_c3_latched" "com_prec_irrefl" "com_prec_asym" "com_prec_trans"
+             "com_prec_normative_chain")))
+    ((equal label "OsKeystoreSafety.lean")
+     (rv-prefix-names "OsKeystoreSafety."
+       (list "ks_freeze_sticky" "ks_indet_freezes" "ks_freeze_trace_irreversible"
+             "ks_frozen_blocks_prepare" "ks_frozen_blocks_commit" "ks_prepare_requires_reconciled"
+             "ks_prepare_refuses_double_inflight" "ks_prepare_strict_successor" "ks_commit_requires_inflight"
+             "ks_commit_refuses_gen_mismatch" "ks_commit_refuses_digest_mismatch"
+             "ks_abort_forces_reconcile_and_blocks_prepare" "ks_oneshot_burns_on_dispatch"
+             "ks_inactive_never_reactivates" "ks_oneshot_trace_never_reusable"
+             "ks_revoked_ancestor_kills_cap" "ks_burned_cap_not_live")))
+    ((equal label "OsInitSafety.lean")
+     (rv-prefix-names "OsInitSafety."
+       (list "init_quarantined_absorbing_without_release" "init_quarantined_authorized_release"
+             "init_quarantined_trace_absorbing" "init_crash_exhausted_quarantines"
+             "init_crash_with_budget_backoff" "init_clean_lifecycle" "init_health_refuses_any_exit"
+             "init_health_refuses_incomplete_ready" "init_health_refuses_unsettled"
+             "init_x19_m13_blocks_unpublished" "init_x19_m13_blocks_retired_slot"
+             "init_x19_m13_blocks_quarantined_or_mismatched" "init_kahn_refuses_nonzero_indeg"
+             "init_kahn_step_strict_decrease" "init_kahn_terminates_exact")))
     ((equal label "OsNetAccessSafety.lean")
      (rv-prefix-names "OsNetAccessSafety." (append (rv-aliennet-safety-stems) (rv-aliennet-safety-parts))))
     ((equal label "OsNetAccessObligations.lean") (rv-aliennet-obligations-required))

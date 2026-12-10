@@ -3641,14 +3641,27 @@ private func xaBeA64CompileAirFnSvIpra(_ airLFn0: Any?, _ fnLblMap: Any?, _ data
         let irList = (isrP != nil ? irPp : xaBeA64CompactRawFrame(irPp, noTcP, noguardP, xaBeA64FrCountedP(fr), hasFp, ipraLblM))
         let minGuard = (xaBeA64FrFramelessP(fr) != nil ? 0 : totBytes + 16)
         let chk = (checkP != nil ? xaBeA64CheckIrFull(irList, xaBeA64FrCountedP(fr), nGcSlots, noguardP, minGuard) : (true, nil))
+        let dfin = xaDwsA64FinishFn(
+            irList,
+            em.1,
+            xaBeA64FnLbl(fname, fnLblMap),
+            airLFn,
+            locMap,
+            vmap,
+            fr,
+            !(irRcs == irTco),
+            !(irList == irPp),
+            newCmod,
+            evP
+        )
         if chk.0 == nil {
             return xaAirErr("Post-emission A64 IR check failed in " + fname + ": " + xaBeA64JoinErrs(chk.1))
         } else {
             return xaAirOk(
                 xaBeA64EvPayload(
                     evP,
-                    (evP != nil ? irList : xaDwsA64Label(irList, em.1, xaBeA64FnLbl(fname, fnLblMap))),
-                    xaDwsX64Reset(newCmod),
+                    dfin.0,
+                    dfin.1,
                     [nVregs, nGcSlots, totBytes, xaAirRaResMode(raRes)],
                     [
                         airLFn,
@@ -3792,7 +3805,7 @@ func xaBeA64CompileModLoop(_ funcs: Any?, _ fnLblMap: Any?, _ dataMap: Any?, _ c
 /// Fork a clean per-worker `cmod` with a disjoint label-id base and empty local intern logs for parallel compilation.
 func xaBeA64CmodChunkInit(_ mod: Any?, _ baseId: Any?) -> Any? {
     let v = mod.1.1.1
-    let nv = (((((v.merging([5: Optional<Any>.none as Any]) { _, new in new }).merging([7: Optional<Any>.none as Any]) { _, new in new }).merging([9: Optional<Any>.none as Any]) { _, new in new }).merging([11: Optional<Any>.none as Any]) { _, new in new }).merging([12: Optional<Any>.none as Any]) { _, new in new }).merging([13: Optional<Any>.none as Any]) { _, new in new }
+    let nv = ((((((v.merging([5: Optional<Any>.none as Any]) { _, new in new }).merging([7: Optional<Any>.none as Any]) { _, new in new }).merging([9: Optional<Any>.none as Any]) { _, new in new }).merging([11: Optional<Any>.none as Any]) { _, new in new }).merging([12: Optional<Any>.none as Any]) { _, new in new }).merging([13: Optional<Any>.none as Any]) { _, new in new }).merging([23: xaDwsDbgWorker(v[23], baseId)]) { _, new in new }
     return (nil, (nil, (baseId, nv)))
 }
 
@@ -3914,7 +3927,7 @@ func xaBeA64ParMergeRes(_ resVec: Any?, _ idx: Any?, _ nchunks: Any?, _ cmod: An
                 resVec,
                 idx + 1,
                 nchunks,
-                cmod,
+                xaDwsMergeDbgCm(cmod, cm),
                 newId,
                 xaRevPrepend(cirs, irsRev),
                 xaBeA64ParMergeIntern(csymord, syms),
@@ -4090,7 +4103,7 @@ func xaBeA64ParMergePackedRes(_ resVec: Any?, _ idx: Any?, _ nchunks: Any?, _ cm
                 resVec,
                 idx + 1,
                 nchunks,
-                cmod,
+                xaDwsMergeDbgCm(cmod, cm),
                 newId,
                 (ch, chunksRev),
                 xaBeA64ParMergeIntern(csymord, syms),
@@ -4875,7 +4888,7 @@ func xaBeA64ParMergeFusedRes(_ resVec: Any?, _ idx: Any?, _ nchunks: Any?, _ cmo
                 resVec,
                 idx + 1,
                 nchunks,
-                cmod,
+                xaDwsMergeDbgCm(cmod, cm),
                 newId,
                 (ch, chunksRev),
                 xaRevPrepend(curefs, urefsRev),

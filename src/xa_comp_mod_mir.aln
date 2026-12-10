@@ -143,7 +143,8 @@
          (nogc-fns (if (pairp facts) (car facts) nil))
          (nhr-ctx (if (pairp facts) (cdr facts) 'local))
          (m0 (xa-cmod-upd mod1b :code nil :cold nil :id base-id :lams nil
-               :symord nil :strord nil :bigord nil :quos nil :data nil))
+               :symord nil :strord nil :bigord nil :quos nil :data nil
+               :dbg (xa-dws-dbg-worker (xa-cmod-xcmdbg mod1b) base-id)))
          (target (xa-air-ra-target-x64))
          (res (xa-air-par-compile-chunk-loop chunk-funcs fn-lbl-map data-map m0 fast-ra-p (xa-stream-new 0 nil) nil target nogc-fns nhr-ctx))
          (mf (car res))
@@ -164,7 +165,8 @@
           (xa-cmod-xcmstrord mf)
           (xa-cmod-xcmbigord mf)
           (xa-cmod-xcmquos mf)
-          (xa-cmod-xcmdata mf))))
+          (xa-cmod-xcmdata mf)
+          (xa-cmod-xcmdbg mf))))
 
 ;; Deterministic round-robin bucket distributor for balanced parallel compilation chunks
 (def xa-air-rr-deal-loop (items k nworkers bmap)
@@ -1172,7 +1174,8 @@
       :bigs (xa-par-merge-intern-map cbigs (xa-cmod-xcmbigs mod))
       :bigord (xa-append-fast cbigs (xa-cmod-xcmbigord mod))
       :quos (xa-append-fast (nth 9 cres) (xa-cmod-xcmquos mod))
-      :data (xa-append-fast (nth 10 cres) (xa-cmod-xcmdata mod)))))
+      :data (xa-append-fast (nth 10 cres) (xa-cmod-xcmdata mod))
+      :dbg (xa-dws-merge-dbg (xa-cmod-xcmdbg mod) (if (fx> (xa-list-len cres) 11) (nth 11 cres) nil)))))
 
 ;; Append a compiled worker chunk's aligned machine bytes and shifted symbol definitions onto `sst`.
 (def xa-air-append-chunk-code (cres vbase sst)
@@ -1289,9 +1292,6 @@
     (xa-rt-data-q "rt_node_id" 0)
     (xa-rt-data-q "rt_next_local_id" 2)
     (xa-rt-data-q "rt_ffi_handle_next_gen" 0)
-    (xa-air-m4b-data-eb-reg)
-    (xa-rt-data-q "rt_ext_bytes_reg_ptr" 0)
-    (xa-rt-data-q "rt_ext_bytes_state" 0)
     (xa-rt-data-q "rt_actor_lock" 0)
     (xa-rt-data-q "rt_mon_fl_lock" 0)
     (xa-rt-data-q "rt_mon_freelist" 0)
@@ -1322,6 +1322,9 @@
     (xa-rt-data-q "rt_pool_fut_tail" 0)
     (xa-rt-data-q "rt_peer_lock" 0)
     (xa-rt-data-q "rt_listen_fd" -1)
+    (xa-air-m4b-data-eb-reg)
+    (xa-rt-data-q "rt_ext_bytes_reg_ptr" 0)
+    (xa-rt-data-q "rt_ext_bytes_state" 0)
     (xa-rt-data-q "rt_listen_port" 0)
     (xa-rt-data-q "rt_tcp_conn_cnt" 0)
     (xa-rt-data-q "rt_remote_pend" 0)

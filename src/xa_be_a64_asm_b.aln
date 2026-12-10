@@ -861,6 +861,19 @@
          (xa-be-a64-peep-trap-nonbr-refs (cdr xs) (put m (nth 3 ins) t)))
         (else (xa-be-a64-peep-trap-nonbr-refs (cdr xs) m))))))
 
+;; True when `lbl` is a verified noreturn trap target safe inside a deduplicated cold `(brk ...)` stub.
+(def- xa-be-a64-peep-trap-bl-ok-p (lbl)
+  (and (stringp lbl)
+       (or (xa-be-a64-peep-noreturn-trap-p lbl)
+           (xa-be-a64-str-pfx-p lbl "rt_err_")
+           (equal lbl "rt_b_error")
+           (equal lbl "rt_fatal_str")
+           (equal lbl "rt_fx_ovf")
+           (equal lbl "rt_type_err")
+           (equal lbl "rt_bad_ret")
+           (equal lbl "rt_error")
+           (equal lbl "rt_unwind_return"))))
+
 ;; Extract a short (`1..6` insns) branch-free noreturn trap body ending in `(brk ...)` starting at `xs`; returns `(body . after)` or nil.
 (def- xa-be-a64-peep-trap-take (xs acc n)
   (if (or (null xs) (fx>= n 6))
@@ -871,7 +884,9 @@
         ((eq op 'brk) (cons (reverse (cons ins acc)) (cdr xs)))
         ((or (eq op 'lbl) (eq op 'b) (eq op 'b-far) (eq op 'bcond) (eq op 'bcond-far)
              (eq op 'cbz) (eq op 'cbnz) (eq op 'cbz-far) (eq op 'cbnz-far)
-             (eq op 'tbz) (eq op 'tbnz) (eq op 'tbz-far) (eq op 'tbnz-far) (eq op 'ret) (eq op 'br))
+             (eq op 'tbz) (eq op 'tbnz) (eq op 'tbz-far) (eq op 'tbnz-far)
+             (eq op 'ret) (eq op 'br) (eq op 'blr)
+             (and (eq op 'bl) (not (xa-be-a64-peep-trap-bl-ok-p (nth 1 ins)))))
          nil)
         (t (xa-be-a64-peep-trap-take (cdr xs) (cons ins acc) (fx+ n 1)))))))
 
@@ -919,13 +934,24 @@
            (xa-be-a64-peep-trap-rw r1 dup-m (cons (if (null hit) ins (list op (nth 1 ins) (nth 2 ins) hit)) acc))))
         (t (xa-be-a64-peep-trap-rw r1 dup-m (cons ins acc)))))))
 
-;; Deduplicate identical local-labeled cold `(brk ...)` trap stubs inside a function (zero-alloc when <2 `brk`s or no dups).
+;; True when store `ins` writes any byte of the TC catch-record top `[x28 + 208, x28 + 216)`.
+(def- xa-be-a64-peep-ctop-store-p (ins)
+  (let* ((op (car ins))
+         (w (case op
+              ((str-x stur-x str-d stur-d) 8) ((str-w stur-w str-s stur-s) 4) ((str-h stur-h) 2) ((str-b stur-b) 1)
+              ((str-q stur-q stp-off stp-d-off) 16) (stp-q-off 32) (else 0)))
+         (pp (or (eq op 'stp-off) (eq op 'stp-d-off) (eq op 'stp-q-off)))
+         (o (cond ((fx= w 0) 0) ((not pp) (nth 3 ins)) ((eq op 'stp-q-off) (fx* (nth 4 ins) 16)) (t (fx* (nth 4 ins) 8)))))
+    (and (fx> w 0) (equal (if pp (nth 3 ins) (nth 2 ins)) 28) (fx< o 216) (fx> (fx+ o w) 208))))
+
+;; True when `xs` writes the TC catch-record top `[x28 + 208]`, disabling trap deduplication across handler depths.
 (def- xa-be-a64-peep-has-catch-top-p (xs)
   (cond
     ((null xs) nil)
-    ((and (eq (car (car xs)) 'str-x) (equal (nth 2 (car xs)) 28) (equal (nth 3 (car xs)) 208)) t)
+    ((xa-be-a64-peep-ctop-store-p (car xs)) t)
     (t (xa-be-a64-peep-has-catch-top-p (cdr xs)))))
 
+;; Deduplicate identical local-labeled cold `(brk ...)` trap stubs inside a function (zero-alloc when <2 `brk`s or no dups).
 (def xa-be-a64-peep-dedup-traps (xs)
   (if (or (fx< (xa-be-a64-ir-count-op-loop xs 'brk 0) 2) (xa-be-a64-peep-has-catch-top-p xs))
     xs

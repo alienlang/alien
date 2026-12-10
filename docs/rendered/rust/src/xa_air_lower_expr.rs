@@ -3373,7 +3373,10 @@ pub fn xa_air_l_lower_def(def_item: Val, st: Val) -> Val {
                 nth(1, bi),
                 nth(2, bi),
                 nth(3, bi),
-                xa_air_w13b_def_attrs(fname, xa_air_l_st_fnsigs(st), xa_air_l_def_fn_attrs(def_item, retcnt))
+                xa_dws_l_attach_locals(
+                    st2,
+                    xa_air_w13b_def_attrs(fname, xa_air_l_st_fnsigs(st), xa_air_l_def_fn_attrs(def_item, retcnt))
+                )
             );
             cons(xa_air_ok(fn_), st2)
         }

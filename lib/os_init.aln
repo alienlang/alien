@@ -12,6 +12,7 @@
   (import result :as res)
   (import os_sys :as sys)
   (import os_boot_access :as ba)
+  (import os_boot_sm :as sm)
   (export
     ;; Lifecycle constants
     INIT-ST-STOPPED INIT-ST-STARTING INIT-ST-READY INIT-ST-BACKOFF INIT-ST-QUARANTINED INIT-ST-FAILED INIT-ST-STOPPING
@@ -1185,6 +1186,7 @@
                (ba/os-ba-confirm-ok st-run 1 1 0 now-ms (initsup-handoff-ms sup) (initplan-trial-settle-ms pl))
              (and (fx>= nc 1) (fx>= rs 1)
                   (or (not first-issuance) (not is-trial) (fx< now-ms dl))
+                  (fx= (sm/sm-init-health-ok nc nr es now-ms rs (initplan-trial-settle-ms pl)) 1)
                   (ba/os-ba-confirm-ok st-run nc nr es now-ms rs (initplan-trial-settle-ms pl)))))))
 
   ;; Authoritative Section 9.7 capability table minted to os_init (dom=2) for plan (commit-req true on every system boot).

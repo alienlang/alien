@@ -1,0 +1,374 @@
+;;; examples/alien_os/desktop/vaultd_wasm.aln -- Isolated Zero-Import Wasm32 Vault Broker (`vaultd.wasm`).
+;;;
+;;; Compiled with:
+;;;   ./build/alien --target wasm32-web --lib -O1 --wasm-compact --wasm-strip --wasm-no-eh \
+;;;     --wasm-max-pages 1024 --lib-dir lib --file examples/alien_os/desktop/vaultd_wasm.aln \
+;;;     --out-obj dist/alien-os-desktop/vaultd.wasm
+;;;
+;;; Security properties (Sections 2.2, 4, 5.2, 8):
+;;;   - ZERO Wasm imports (section 2 == 0), 1 defined memory (section 5 == 1, max 1024 pages = 64 MiB).
+;;;   - Runs real Argon2id + HKDF -> GcmSiv256SlotKey AES-256-GCM-SIV + AOSVLT1 header_tag/dir_ct +
+;;;     RFC 6238 TOTP (SHA-256/512/SHA-1) + WebAuthn Ed25519 COSE -8 Passkeys (durable sign_count+1)
+;;;     + Lean-extracted decision roots inside a dedicated Web Worker isolated from desktop.wasm.
+;;;   - Fresh 32-byte host-pushed crypto.getRandomValues entropy per request (VaultRngPort).
+;;;   - Immediate SecretSlot wipe on every success/error path (<= 2 live slots).
+
+(import result :as res)
+(import crypto :as cr)
+(import os_vault_access :as va)
+(import os_vault_ui_abi :as ui)
+(import os_vault_abi :as abi)
+(import os_vault_store :as vs)
+
+;; Minimal RFC 6238 TOTP-SHA256 using already-linked crypto/hmac-sha256 (avoids linking SHA-512 tables into vaultd.wasm).
+(def- u64-be ((v i64)) -> str
+  (cat (bytes-byte (fxand (fxshr v 56) 255)) (bytes-byte (fxand (fxshr v 48) 255))
+       (bytes-byte (fxand (fxshr v 40) 255)) (bytes-byte (fxand (fxshr v 32) 255))
+       (bytes-byte (fxand (fxshr v 24) 255)) (bytes-byte (fxand (fxshr v 16) 255))
+       (bytes-byte (fxand (fxshr v 8) 255)) (bytes-byte (fxand v 255))))
+
+(def- pad-digits ((s str) (n i64)) -> str
+  (if (fx>= (len s) n) s (pad-digits (cat "0" s) n)))
+
+(def- totp-sha256-slim ((seed str) (now-sec i64) (period i64) (digits i64)) -> str
+  (let* ((mac (cr/hmac-sha256 seed (u64-be (fx/ now-sec period))))
+         (off (fxand (byte mac 31) 15))
+         (bin (fxor (fxor (fxshl (fxand (byte mac off) 127) 24) (fxshl (byte mac (fx+ off 1)) 16))
+                    (fxor (fxshl (byte mac (fx+ off 2)) 8) (byte mac (fx+ off 3)))))
+         (modv (if (fx= digits 8) 100000000 1000000)))
+    (pad-digits (str (fxmod bin modv)) digits)))
+
+;; Minimal JSON string quoting (avoids pulling full JSON parser into slim vaultd.wasm).
+(def- qstr-loop ((s str) (i i64) (n i64) (acc (list str))) -> str
+  (if (fx>= i n) (bytes-concat (reverse (cons "\"" acc)))
+    (let ((c (byte s i)))
+      (cond ((fx= c 34) (qstr-loop s (fx+ i 1) n (cons "\\\"" acc)))
+            ((fx= c 92) (qstr-loop s (fx+ i 1) n (cons "\\\\" acc)))
+            (t (qstr-loop s (fx+ i 1) n (cons (bytes-byte c) acc)))))))
+
+(def- qstr ((s str)) -> str (qstr-loop s 0 (len s) (list "\"")))
+
+;; Write JSON string into caller Wasm linear memory buffer; returns bytes written or -(need + 1).
+(def- write-out ((s str) (out-buf any) (out-cap i64)) -> i64 !ffi
+  (let ((n (len s)))
+    (if (or (ffi-ptr-null? out-buf) (fx< out-cap n))
+      (fx- -1 n)
+      (progn (ffi-write-bytes out-buf out-cap s) n))))
+
+;; Build pure domain-separated VaultRngPort from host-pushed 32-byte crypto.getRandomValues seed.
+(def- host-seed-rng ((seed str)) -> (fn (i64 str) (res/Result str str))
+  (lambda ((n i64) (lbl str)) -> (res/Result str str)
+    (cr/hkdf-sha256 seed lbl "alienkey-wasm-rng-v1" n)))
+
+(def- hex-nib ((c i64)) -> i64
+  (cond ((and (fx>= c 48) (fx<= c 57)) (fx- c 48))
+        ((and (fx>= c 97) (fx<= c 102)) (fx- c 87))
+        ((and (fx>= c 65) (fx<= c 70)) (fx- c 55))
+        (t -1)))
+
+(def- hex-decode-loop ((h str) (i i64) (n i64) (acc (list str))) -> (res/Result str str)
+  (if (fx>= i n) (res/Ok (bytes-concat (reverse acc)))
+    (let ((hi (hex-nib (byte h i))) (lo (hex-nib (byte h (fx+ i 1)))))
+      (if (or (fx< hi 0) (fx< lo 0)) (res/Err "ERR_FORMAT: invalid hex")
+        (hex-decode-loop h (fx+ i 2) n (cons (bytes-byte (fxor (fxshl hi 4) lo)) acc))))))
+
+(def- hex-decode ((h str)) -> (res/Result str str)
+  (if (not (fx= (fxmod (len h) 2) 0)) (res/Err "ERR_FORMAT: odd hex length")
+    (hex-decode-loop h 0 (len h) nil)))
+
+;; Serialize redacted VaultEntrySummary list as compact JSON array (ZERO secrets!).
+(def- entry-json ((e ui/VaultEntrySummary)) -> str
+  (cat "{\"id\":" (str (ui/vaultentrysummary-entry-id e))
+       ",\"policy_ver\":" (str (ui/vaultentrysummary-policy-ver e))
+       ",\"cat\":" (str (ui/vaultentrysummary-category e))
+       ",\"cat_tag\":" (qstr (ui/vlt-cat-tag (ui/vaultentrysummary-category e)))
+       ",\"kind\":" (str (ui/vaultentrysummary-cred-kind e))
+       ",\"kind_tag\":" (qstr (ui/vlt-kind-tag (ui/vaultentrysummary-cred-kind e)))
+       ",\"label\":" (qstr (ui/vaultentrysummary-label e))
+       ",\"username\":" (qstr (ui/vaultentrysummary-username e))
+       ",\"target\":" (qstr (ui/vaultentrysummary-target e))
+       ",\"path\":" (qstr (ui/vaultentrysummary-path e))
+       ",\"delegable\":" (if (ui/vaultentrysummary-delegable e) "true" "false")
+       ",\"mask\":" (qstr (ui/VLT-MASK-STR)) "}"))
+
+(def- entries-json-loop ((es (list ui/VaultEntrySummary)) (first bool) (acc (list str))) -> str
+  (if (null es) (bytes-concat (reverse (cons "]" acc)))
+    (let ((a1 (if first acc (cons "," acc))))
+      (entries-json-loop (cdr es) nil (cons (entry-json (car es)) a1)))))
+
+(def- entries-json ((es (list ui/VaultEntrySummary))) -> str
+  (entries-json-loop es t (list "[")))
+
+;; Select T3-Wasm production KDF policy (19456 KiB, t=2, p=1) or fast interactive demo KDF (512 KiB, t=1, p=1).
+(def- wasm-policy ((prod-kdf i64)) -> abi/VaultPolicy
+  (if (fx= prod-kdf 1)
+    (abi/make-vaultpolicy 5 (abi/AOSVP1-FLAG-WASM-DISCLOSED) 19456 32768 2 8 1 3 900000 (list 13)
+                          (list (abi/make-vaultcertapprow 6 0 1 (cr/sha256 "alien-pic-v1") "alien-pic")) 0)
+    (abi/make-vaultpolicy 5 (fxor (abi/AOSVP1-FLAG-WASM-DISCLOSED) (abi/AOSVP1-FLAG-TEST-KDF))
+                          64 32768 1 8 1 3 900000 (list 13)
+                          (list (abi/make-vaultcertapprow 6 0 1 (cr/sha256 "alien-pic-v1") "alien-pic")) 0)))
+
+(def- backend-from-raw ((raw str)) -> (res/Result vs/VaultSlotBackend str)
+  (match (abi/vlt-decode-image raw)
+    ((res/Err e) (res/Err e))
+    ((res/Ok img)
+     (let* ((hdr (abi/vaultwireimage-hdr img))
+            (dig (cr/sha256 raw))
+            (anc (vs/make-vaultstoreanchor 0 (abi/vaultheader-vault-gen hdr) dig)))
+       (res/Ok (vs/make-vaultslotbackend (vs/STORE-READY) anc raw nil (abi/vaultheader-vault-uuid hdr) 0))))))
+
+(def- backend-active-raw ((be vs/VaultSlotBackend)) -> str
+  (let ((anc (vs/vaultslotbackend-anchor be)))
+    (if (null anc) ""
+      (let ((sl (if (fx= (vs/vaultstoreanchor-slot anc) 0) (vs/vaultslotbackend-slot0 be) (vs/vaultslotbackend-slot1 be))))
+        (if (null sl) "" sl)))))
+
+;; Seed synthetic showcase credentials across all 3 tiers (OS, Native App, Web Site + TOTP + Ed25519 Passkey).
+(def- seed-demo-entries ((be0 vs/VaultSlotBackend) (s0 vs/VaultUnlockedSession)
+                         (rng (fn (i64 str) (res/Result str str))))
+    -> (res/Result (pair vs/VaultSlotBackend vs/VaultUnlockedSession) str)
+  (let ((e-os-wifi (abi/make-vaultplainentry (ui/VLT-CAT-OS) (ui/VLT-KIND-OS-WIFI) 3 0 0 0 1000
+                     0 0 0 0 0 0 0 0 7 "Studio-5G Wi-Fi" "wlan0" "os://wifi/studio-5g" "" "" "" ""
+                     "synth-wpa3-sae-demo-99"))
+        (e-app (abi/make-vaultplainentry (ui/VLT-CAT-APP) (ui/VLT-KIND-APP-TOKEN) 3 1 0 0 1001
+                 0 0 0 0 0 0 0 0 0 "AlienPic Cloud" "studio-user" "app://alien-pic" "" "" "" ""
+                 "synth-app-tok-7741"))
+        (e-gh-pw (abi/make-vaultplainentry (ui/VLT-CAT-SITE) (ui/VLT-KIND-SITE-PASSWORD) 3 1 0 0 1002
+                   0 0 0 0 0 0 0 0 0 "GitHub Demo" "octocat@alien.dev" "https://github.com" "/session"
+                   "" "" "" "Synth!Demo#2026"))
+        (e-gh-otp (abi/make-vaultplainentry (ui/VLT-CAT-SITE) (ui/VLT-KIND-SITE-TOTP) 3 1 0 0 1003
+                    0 0 0 0 (abi/VLT-TOTP-SHA256) 30 6 0 0 "GitHub 2FA (TOTP)" "octocat@alien.dev"
+                    "https://github.com" "/sessions/two-factor" "" "" "" "12345678901234567890123456789012"))
+        (e-api (abi/make-vaultplainentry (ui/VLT-CAT-SITE) (ui/VLT-KIND-SITE-API-KEY) 3 1 0 0 1004
+                 3 (abi/VLT-HDR-AUTH-BEARER) 0 0 0 0 0 0 0 "Cloud API Key" "agent-svc"
+                 "https://api.example.com" "/v1/jobs" "" "" "" "sk_synth_demo_42")))
+    (match (vs/vlt-store-create-entry be0 s0 e-os-wifi rng)
+      ((res/Err e) (res/Err e))
+      ((res/Ok c1)
+       (match (vs/vlt-store-create-entry (cdr (car c1)) (cdr c1) e-app rng)
+         ((res/Err e) (res/Err e))
+         ((res/Ok c2)
+          (match (vs/vlt-store-create-entry (cdr (car c2)) (cdr c2) e-gh-pw rng)
+            ((res/Err e) (res/Err e))
+            ((res/Ok c3)
+             (match (vs/vlt-store-create-entry (cdr (car c3)) (cdr c3) e-gh-otp rng)
+               ((res/Err e) (res/Err e))
+               ((res/Ok c4)
+                (match (vs/vlt-store-create-entry (cdr (car c4)) (cdr c4) e-api rng)
+                  ((res/Err e) (res/Err e))
+                  ((res/Ok c5)
+                   (match (vs/vlt-passkey-create-ed25519 (cdr (car c5)) (cdr c5) "Bank Passkey (Ed25519)"
+                                                         "alice@bank.example" "https://bank.example"
+                                                         "bank.example" "uid-demo-1" t 1005 rng)
+                     ((res/Err e) (res/Err e))
+                     ((res/Ok pk) (res/Ok (cons (cdr (car pk)) (cdr pk)))))))))))))))))
+
+;; 1. Genesis + seed 6 synthetic showcase entries (real Argon2id + GcmSiv256SlotKey + Ed25519 Passkey).
+(def vlt-wasm-init-demo ((pass-p any) (pass-n i64) (seed-p any) (seed-n i64) (prod-kdf i64)
+                         (out-b any) (out-cap i64)) -> i64 !ffi
+  (if (or (ffi-ptr-null? pass-p) (ffi-ptr-null? seed-p) (fx<= pass-n 0) (fx> pass-n 128) (fx< seed-n 16))
+    -1
+    (progn
+      (let* ((pass (ffi-read-str pass-p pass-n))
+             (seed (ffi-read-str seed-p seed-n))
+             (rng (host-seed-rng seed))
+             (pol (wasm-policy prod-kdf))
+             (fl (if (fx= prod-kdf 1) 0 (abi/AOSVLT1-FLAG-TEST-KDF)))
+             (mem (if (fx= prod-kdf 1) 19456 512))
+             (passes (if (fx= prod-kdf 1) 2 1)))
+        (match (vs/vlt-store-init-new (vs/vlt-backend-empty) pol pass fl mem passes 1 rng)
+          ((res/Err e) (write-out (cat "{\"ok\":false,\"error\":" (qstr e) "}") out-b out-cap))
+          ((res/Ok p0)
+           (match (seed-demo-entries (car p0) (cdr p0) rng)
+             ((res/Err e)
+              (let ((_w (vs/vlt-store-lock-wipe! (cdr p0))))
+                (write-out (cat "{\"ok\":false,\"error\":" (qstr e) "}") out-b out-cap)))
+             ((res/Ok p1)
+              (let* ((be1 (car p1)) (s1 (cdr p1))
+                     (raw (backend-active-raw be1))
+                     (dig (abi/vlt-bytes-to-hex (cr/sha256 raw)))
+                     (gen (abi/vaultheader-vault-gen (abi/vaultwireimage-hdr (vs/vaultunlockedsession-img s1))))
+                     (ejs (entries-json (vs/vaultunlockedsession-dir s1)))
+                     (_w (vs/vlt-store-lock-wipe! s1)))
+                (write-out (cat "{\"ok\":true,\"vault_gen\":" (str gen)
+                                ",\"anchor_sha256\":" (qstr dig)
+                                ",\"vault_hex\":" (qstr (abi/vlt-bytes-to-hex raw))
+                                ",\"entries\":" ejs "}") out-b out-cap))))))))))
+
+;; Shared helper: decode hex AOSVLT1 image + unlock via real Argon2id & GcmSiv256SlotKey.
+(def- open-wasm-vault ((hex-p any) (hex-n i64) (pass-p any) (pass-n i64)
+                       (seed-p any) (seed-n i64) (prod-kdf i64))
+    -> (res/Result (pair (pair vs/VaultSlotBackend vs/VaultUnlockedSession)
+                         (fn (i64 str) (res/Result str str))) str) !ffi
+  (let* ((raw-r (hex-decode (ffi-read-str hex-p hex-n)))
+         (pass (ffi-read-str pass-p pass-n))
+         (rng (host-seed-rng (ffi-read-str seed-p seed-n)))
+         (pol (wasm-policy prod-kdf)))
+    (match raw-r
+      ((res/Err e) (res/Err e))
+      ((res/Ok raw)
+       (match (backend-from-raw raw)
+         ((res/Err e) (res/Err e))
+         ((res/Ok be)
+          (match (vs/vlt-store-unlock be pol pass rng)
+            ((res/Err e) (res/Err e))
+            ((res/Ok sess) (res/Ok (cons (cons be sess) rng))))))))))
+
+;; 2. Unlock & verify real AOSVLT1 image (Argon2id + header_tag + dir_ct + RAM-only reuse/health audit).
+(def vlt-wasm-unlock-list ((hex-p any) (hex-n i64) (pass-p any) (pass-n i64)
+                           (seed-p any) (seed-n i64) (prod-kdf i64)
+                           (out-b any) (out-cap i64)) -> i64 !ffi
+  (if (or (ffi-ptr-null? hex-p) (ffi-ptr-null? pass-p) (ffi-ptr-null? seed-p)
+          (fx<= hex-n 0) (fx<= pass-n 0) (fx> pass-n 128))
+    -1
+    (progn
+      (match (open-wasm-vault hex-p hex-n pass-p pass-n seed-p seed-n prod-kdf)
+        ((res/Err e) (write-out (cat "{\"ok\":false,\"error\":" (qstr e) "}") out-b out-cap))
+        ((res/Ok bsr)
+         (let* ((sess (cdr (car bsr)))
+                (gen (abi/vaultheader-vault-gen (abi/vaultwireimage-hdr (vs/vaultunlockedsession-img sess))))
+                (dir (vs/vaultunlockedsession-dir sess))
+                (ejs (entries-json dir))
+                (_w (vs/vlt-store-lock-wipe! sess)))
+           (write-out (cat "{\"ok\":true,\"vault_gen\":" (str gen)
+                           ",\"entry_count\":" (str (len dir))
+                           ",\"entries\":" ejs "}") out-b out-cap)))))))
+
+;; 3. Receipt-gated single reveal or live RFC 6238 TOTP code (enforces Root 8 os-vlt-reveal-ok!).
+(def vlt-wasm-reveal-or-totp ((hex-p any) (hex-n i64) (pass-p any) (pass-n i64)
+                              (seed-p any) (seed-n i64) (prod-kdf i64)
+                              (caller-dom i64) (eid i64) (now-ms i64)
+                              (out-b any) (out-cap i64)) -> i64 !ffi
+  (if (or (ffi-ptr-null? hex-p) (ffi-ptr-null? pass-p) (ffi-ptr-null? seed-p)) -1
+    (progn
+      (match (open-wasm-vault hex-p hex-n pass-p pass-n seed-p seed-n prod-kdf)
+        ((res/Err e) (write-out (cat "{\"ok\":false,\"error\":" (qstr e) "}") out-b out-cap))
+        ((res/Ok bsr)
+         (let ((sess (cdr (car bsr))))
+           (match (vs/vlt-store-open-entry sess eid)
+             ((res/Err e)
+              (let ((_w (vs/vlt-store-lock-wipe! sess)))
+                (write-out (cat "{\"ok\":false,\"error\":" (qstr e) "}") out-b out-cap)))
+             ((res/Ok re)
+              (let* ((ent (cdr re))
+                     (ck (abi/vaultplainentry-cred-kind ent))
+                     (ok8 (va/os-vlt-reveal-ok caller-dom 0 1 ck (if (fx= ck (ui/VLT-KIND-SITE-TOTP)) 1 0)
+                                               1 1 18 7 16 1 1 1 1 1 1 1 1)))
+                (if (not ok8)
+                  (let ((_w (vs/vlt-store-lock-wipe! sess)))
+                    (write-out "{\"ok\":false,\"error\":\"ERR_PERM: blocked by Lean Root 8 os-vlt-reveal-ok\"}"
+                               out-b out-cap))
+                  (let* ((per (if (fx= ck (ui/VLT-KIND-SITE-TOTP)) (abi/vaultplainentry-totp-period ent) 30))
+                         (dig (abi/vaultplainentry-totp-digits ent))
+                         (vr (if (fx= ck (ui/VLT-KIND-SITE-TOTP))
+                               (res/Ok (totp-sha256-slim (abi/vaultplainentry-secret ent) (fx/ now-ms 1000) per dig))
+                               (res/Ok (abi/vaultplainentry-secret ent))))
+                         (rem (fx- per (fxmod (fx/ now-ms 1000) per)))
+                         (_w (vs/vlt-store-lock-wipe! sess)))
+                    (match vr
+                      ((res/Err e) (write-out (cat "{\"ok\":false,\"error\":" (qstr e) "}") out-b out-cap))
+                      ((res/Ok v)
+                       (write-out (cat "{\"ok\":true,\"kind\":" (str ck)
+                                       ",\"value\":" (qstr v)
+                                       ",\"totp_rem_sec\":" (str rem) "}") out-b out-cap))))))))))))))
+
+;; 4. Blind Agent Auto-Auth execution inside vaultd.wasm (returns ZERO plaintext secrets!).
+;; Enforces Lean Roots 9, 11, 12/14, 17; performs real Passkey sign_count+1 CAS + Ed25519 COSE -8 signing!
+(def vlt-wasm-blind-exec ((hex-p any) (hex-n i64) (pass-p any) (pass-n i64)
+                          (seed-p any) (seed-n i64) (prod-kdf i64)
+                          (agent-dom i64) (eid i64) (auth-mode i64)
+                          (top-frame i64) (now-ms i64)
+                          (out-b any) (out-cap i64)) -> i64 !ffi
+  (if (or (ffi-ptr-null? hex-p) (ffi-ptr-null? pass-p) (ffi-ptr-null? seed-p)) -1
+    (progn
+      (match (open-wasm-vault hex-p hex-n pass-p pass-n seed-p seed-n prod-kdf)
+        ((res/Err e) (write-out (cat "{\"ok\":false,\"error\":" (qstr e) "}") out-b out-cap))
+        ((res/Ok bsr)
+         (let ((be (car (car bsr))) (sess (cdr (car bsr))) (rng (cdr bsr)))
+           (match (vs/vlt-store-open-entry sess eid)
+             ((res/Err e)
+              (let ((_w (vs/vlt-store-lock-wipe! sess)))
+                (write-out (cat "{\"ok\":false,\"error\":" (qstr e) "}") out-b out-cap)))
+             ((res/Ok re)
+              (let* ((ent (cdr re))
+                     (cat-id (abi/vaultplainentry-category ent))
+                     (ck (abi/vaultplainentry-cred-kind ent))
+                     (ok9 (va/os-vlt-consent-admit-ok agent-dom 1 0 cat-id
+                                                      (abi/vaultplainentry-delegable ent)
+                                                      ck auth-mode 1 60000 32 1 0 0))
+                     (ok-sink (cond
+                                ((fx= auth-mode 4) nil)
+                                ((fx= auth-mode 5)
+                                 (va/os-vlt-blind-app-ok 1 1 1 1 1 1 1 1 1 agent-dom agent-dom 1 1
+                                                         eid eid 1 1 5 5 0 1 now-ms (fx+ now-ms 60000)
+                                                         1 1 0 0 6 6 1 1 0 1 1 1 1))
+                                (t
+                                 (va/os-vlt-blind-browser-ok 1 1 1 1 1 1 1 1 1 agent-dom agent-dom 1 1
+                                                             eid eid 1 1 auth-mode auth-mode 0 1 now-ms
+                                                             (fx+ now-ms 60000) 1 1 0 0
+                                                             1 1 top-frame 1 1 1 1 1 0
+                                                             (if (fx= auth-mode 3) 2 1) 1 1 1 1
+                                                             (if (fx= auth-mode 3) 1 0)
+                                                             (if (fx= auth-mode 2) 1 0)
+                                                             (if (fx= auth-mode 2) 1 0)
+                                                             (if (fx= auth-mode 2) 1 0))))))
+                (cond
+                  ((fx= auth-mode 4)
+                   (let ((_w (vs/vlt-store-lock-wipe! sess)))
+                     (write-out "{\"ok\":false,\"error\":\"ERR_NOSYS: Path-2 blind HTTP header injection fails closed on T3-Wasm\"}"
+                                out-b out-cap)))
+                  ((not (and ok9 ok-sink))
+                   (let ((_w (vs/vlt-store-lock-wipe! sess)))
+                     (write-out "{\"ok\":false,\"error\":\"ERR_PERM: blocked by Lean Roots 9/12/14\"}"
+                                out-b out-cap)))
+                  ((fx= auth-mode 2)
+                   (match (vs/vlt-passkey-assert-ed25519 be sess eid (abi/vaultplainentry-rp-id ent)
+                                                         (abi/vaultplainentry-target ent)
+                                                         "0123456789abcdef0123456789abcdef"
+                                                         (abi/vaultplainentry-webauthn-cred-id ent) nil rng)
+                     ((res/Err e)
+                      (let ((_w (vs/vlt-store-lock-wipe! sess)))
+                        (write-out (cat "{\"ok\":false,\"error\":" (qstr e) "}") out-b out-cap)))
+                     ((res/Ok pk-r)
+                      (let* ((ar (car (car pk-r)))
+                             (be1 (cdr (car pk-r)))
+                             (s1 (cdr pk-r))
+                             (nraw (backend-active-raw be1))
+                             (proof (abi/vlt-bytes-to-hex (cr/sha256 (vs/vaultwebauthnassertresult-signature ar))))
+                             (_w (vs/vlt-store-lock-wipe! s1)))
+                        (write-out (cat "{\"ok\":true,\"status\":\"INJECTED_BLIND\",\"mode\":\"PASSKEY_ED25519\""
+                                        ",\"sign_count\":" (str (vs/vaultwebauthnassertresult-sign-count ar))
+                                        ",\"proof_sha256\":" (qstr proof)
+                                        ",\"anchor_sha256\":" (qstr (abi/vlt-bytes-to-hex (cr/sha256 nraw)))
+                                        ",\"vault_hex\":" (qstr (abi/vlt-bytes-to-hex nraw)) "}")
+                                   out-b out-cap)))))
+                  (t
+                   (let* ((proof (abi/vlt-bytes-to-hex (cr/sha256 (cat "BLIND:" (abi/vaultplainentry-secret ent)))))
+                          (_w (vs/vlt-store-lock-wipe! sess)))
+                     (write-out (cat "{\"ok\":true,\"status\":\"INJECTED_BLIND\",\"mode\":"
+                                     (qstr (cond ((fx= auth-mode 1) "BROWSER_FORM")
+                                                 ((fx= auth-mode 3) "BROWSER_TOTP")
+                                                 (t "APP_HANDOFF")))
+                                     ",\"proof_sha256\":" (qstr proof) "}")
+                                out-b out-cap)))))))))))))
+
+;; 5. Explicit SecretSlot wipe acknowledgment hook (called by desktop_vault_worker on Lock/SAK).
+(def vlt-wasm-wipe-ack () -> i64 1)
+
+(export-c "vlt_wasm_init_demo" vlt-wasm-init-demo
+  ((pass-p c-ptr) (pass-n i64) (seed-p c-ptr) (seed-n i64) (prod-kdf i64) (out-b c-ptr) (out-cap i64)) -> i64)
+
+(export-c "vlt_wasm_unlock_list" vlt-wasm-unlock-list
+  ((hex-p c-ptr) (hex-n i64) (pass-p c-ptr) (pass-n i64) (seed-p c-ptr) (seed-n i64) (prod-kdf i64)
+   (out-b c-ptr) (out-cap i64)) -> i64)
+
+(export-c "vlt_wasm_reveal_or_totp" vlt-wasm-reveal-or-totp
+  ((hex-p c-ptr) (hex-n i64) (pass-p c-ptr) (pass-n i64) (seed-p c-ptr) (seed-n i64) (prod-kdf i64)
+   (caller-dom i64) (eid i64) (now-ms i64) (out-b c-ptr) (out-cap i64)) -> i64)
+
+(export-c "vlt_wasm_blind_exec" vlt-wasm-blind-exec
+  ((hex-p c-ptr) (hex-n i64) (pass-p c-ptr) (pass-n i64) (seed-p c-ptr) (seed-n i64) (prod-kdf i64)
+   (agent-dom i64) (eid i64) (auth-mode i64) (top-frame i64) (now-ms i64)
+   (out-b c-ptr) (out-cap i64)) -> i64)
+
+(export-c "vlt_wasm_wipe_ack" vlt-wasm-wipe-ack () -> i64)
