@@ -336,7 +336,7 @@ KV ampk_k_embed(KA, G1) {
     AB; if (g >= a.n_rows) R;
     int tk = int(ld32(I0(g))); if (tk < 0 || I(tk) >= a.dim1) { if (!t) FL(1); R; }
     I r = I(tk), K = a.dim0; DU *ob = O0(g); DF *d = (DF *)ob; DC *wq = W + a.wq_off, *ws = W + a.ws_off;
-    if (!a.dt) { FR(j, t, K, p) st32(ob + L(j) * 4, ld32(wq + (L(r) * K + j) * 4)); }
+    if (!a.dt) { device I *du = (device I *)ob; device const I *wu = (device const I *)wq + L(r) * K; FR(j, t, K, p) du[j] = wu[j]; }
     else if (a.dt == 1) { FR(j, t, K, p) d[j] = L1(wq + (L(r) * K + j) * 2); }
     else { FR(k, t * 8, K, p * 8) { V v[8]; dw8(wq, ws, a.dt, a.layout, K, r, k, v); LP(j, 8) d[k + j] = v[j]; } }
 }
@@ -459,6 +459,7 @@ KV ampk_k_kv_write(KA, G1) {
     TG I ku[256]; AB; if (g >= a.n_rows * a.dim1) R;
     I r = g / a.dim1, h = g % a.dim1, hd = a.dim2, hf = hd >> 1;
     DC *kb = I0(r) + L(h) * L(hd) * 4, *vb = S + a.in1_off + L(r) * a.in1_stride + L(h) * L(hd) * 4;
+    device const I *ki = (device const I *)kb, *vi = (device const I *)vb;
     if (a.flags & 8) {
         CF *kp = (CF *)kb; L to = L(a.pos + r) * L(hf) * 4;
         CF *cr = (CF *)(W + a.wq_off + to), *sn = (CF *)(X + a.aux_off + to);
@@ -467,19 +468,19 @@ KV ampk_k_kv_write(KA, G1) {
             V x0 = kp[p0], x1 = kp[p1], c = cr[j], s = sn[j];
             ku[p0] = U(x0 * c - x1 * s); ku[p1] = U(x0 * s + x1 * c);
         }
-    } else FR(j, t, hd, p) ku[j] = ld32(kb + L(j) * 4);
+    } else FR(j, t, hd, p) ku[j] = ki[j];
     TB;
     DU *kd = S + a.kv_base_off + L(h) * a.kv_head_stride + L(a.pos + r) * a.kv_row_bytes, *vd = kd + a.kv_side_stride;
     if (a.dt == 1) {
         FR(j, t, hd, p) {
-            I uk = ku[j], uv = ld32(vb + L(j) * 4);
+            I uk = ku[j], uv = vi[j];
             if ((uk & E3) == E3 || (uv & E3) == E3) { FL(5); continue; }
             H hk = t16_u32(uk), hv = t16_u32(uv);
             if ((hk & 0x7C00u) == 0x7C00u || (hv & 0x7C00u) == 0x7C00u) FL(5); else { st16(kd + 2 * j, hk); st16(vd + 2 * j, hv); }
         }
     } else {
         FR(b, t, hd >> 5, p) {
-            V tk[32], tv[32]; LP(j, 32) { tk[j] = F(ku[b * 32 + j]); tv[j] = F(ld32(vb + L(b * 32 + j) * 4)); }
+            V tk[32], tv[32]; LP(j, 32) { tk[j] = F(ku[b * 32 + j]); tv[j] = F(vi[b * 32 + j]); }
             I rk = q32d(tk, kd + L(b) * 34, true), rv = q32d(tv, vd + L(b) * 34, true);
             if (rk) FL(rk); if (rv) FL(rv);
         }
@@ -533,9 +534,9 @@ KV ampk_k_attn(KA, G1) {
 KV ampk_k_argmax(KA, G1) {
     TG I sv[256], si[256]; AE; if (ab || g) R;
     if (p > 256) { if (!t) FL(1); R; }
-    DC *lg = S + a.in0_off; I bi = ~0u, bu = 0u; int bo = 0; bool bad = false;
+    device const I *lg = (device const I *)(S + a.in0_off); I bi = ~0u, bu = 0u; int bo = 0; bool bad = false;
     FR(i, t, a.dim0, p) {
-        I u = ld32(lg + L(i) * 4);
+        I u = lg[i];
         if ((u & E3) == E3) { bad = true; continue; }
         int o = ord32(u);
         if (bi == ~0u || o > bo || (o == bo && i < bi)) { bu = u; bo = o; bi = i; }
@@ -550,7 +551,7 @@ KV ampk_k_argmax(KA, G1) {
             I cu = sv[k]; int co = ord32(cu);
             if (fi == ~0u || co > fo || (co == fo && ci < fi)) { fu = cu; fo = co; fi = ci; }
         }
-        st32(S + a.status_off + 4, fi); st32(S + a.status_off + 8, fu);
+        device I *so = (device I *)(S + a.status_off); so[1] = fi; so[2] = fu;
     }
 }
 

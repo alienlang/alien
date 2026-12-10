@@ -39,18 +39,6 @@ static void sort_cands(double *vals, uint32_t *ids, uint32_t n) {
     }
 }
 
-int ampk_validate_sampling_params(const ampk_sampling *s, uint32_t vocab) {
-    if (!s || vocab == 0u) return 0;
-    if (!ampk_f64_is_finite(s->temperature)) return 0;
-    if (!(s->temperature == 0.0 || (s->temperature >= 0.001 && s->temperature <= 100.0))) return 0;
-    if (s->top_k < 0 || (uint64_t)s->top_k > (uint64_t)vocab) return 0;
-    if (!ampk_f64_is_finite(s->top_p) || !(s->top_p > 0.0 && s->top_p <= 1.0)) return 0;
-    if (!ampk_f64_is_finite(s->min_p) || !(s->min_p >= 0.0 && s->min_p <= 1.0)) return 0;
-    if (!ampk_f64_is_finite(s->repetition_penalty) ||
-        !(s->repetition_penalty >= 1.0 && s->repetition_penalty <= 10.0)) return 0;
-    return 1;
-}
-
 int ampk_sample_core(const float *logits, uint32_t vocab, const uint8_t *mask,
                      const int32_t *hist, uint32_t hist_len, uint64_t philox_pos,
                      uint8_t *scratch, uint64_t scratch_size,
