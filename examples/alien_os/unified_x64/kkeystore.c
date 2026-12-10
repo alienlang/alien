@@ -920,11 +920,24 @@ void kkeystore_stage1_preload_r3(void) {
     static u8  s_lba[256];
     static u32 s_wctr[256];
     static u8  s_tag[256][16];
+    /* Coalesce Region-3 superblock slots A & B (8 KiB contiguous) into ONE bounded DMA transfer. */
+    if (blk_kernel_read_timeout(CAP_R3_MANIFEST_SLOT_A, 8192ULL, 500) == 0) {
+        ks_cpy(g_r3_disk_slot[0], (const u8 *)(uintptr_t)G_DMA_STAGE, 4096);
+        ks_cpy(g_r3_disk_slot[1], (const u8 *)(uintptr_t)(G_DMA_STAGE + 4096ULL), 4096);
+        g_r3_disk_slot_valid[0] = g_r3_disk_slot_valid[1] = 1u;
+        g_r3_disk_slot_flushed[0] = g_r3_disk_slot_flushed[1] = 1u;
+    } else {
+        for (u32 si = 0; si < 2u; si++) {
+            u64 sec_no = (si == 0u) ? CAP_R3_MANIFEST_SLOT_A : CAP_R3_MANIFEST_SLOT_B;
+            if (blk_kernel_rw4k_timeout(sec_no, g_r3_disk_slot[si], 0, 500) == 0) {
+                g_r3_disk_slot_valid[si] = 1u;
+                g_r3_disk_slot_flushed[si] = 1u;
+            }
+        }
+    }
     for (u32 slot_idx = 0; slot_idx < 2u; slot_idx++) {
-        u64 sec_no = (slot_idx == 0u) ? CAP_R3_MANIFEST_SLOT_A : CAP_R3_MANIFEST_SLOT_B;
-        if (blk_kernel_rw4k_timeout(sec_no, g_r3_disk_slot[slot_idx], 0, 500) != 0) continue;
-        g_r3_disk_slot_valid[slot_idx] = 1u;
-        g_r3_disk_slot_flushed[slot_idx] = 1u;
+        if (!g_r3_disk_slot_valid[slot_idx]) continue;
+        if (!ks_ct_eq(g_r3_disk_slot[slot_idx], (const u8 *)"AOSKBLK1", 8)) continue;
         /* If this slot holds an authenticated AOSKSB01 superblock, verify EVERY referenced
          * live data block directly from disk before handing VirtIO-Blk off to blk_drv! */
         u64 fgen = 0, bgen = 0; u32 bseq = 0, wctr = 0, plen = 0; u16 fl = 0;
@@ -934,11 +947,34 @@ void kkeystore_stage1_preload_r3(void) {
             (((fgen & 1ULL) ? 0u : 1u) == slot_idx)) {
             u32 mlba = 0;
             if (aosk_parse_sb01_manifest(pt, plen, fgen, s_gen, s_lba, s_wctr, s_tag, &mlba)) {
+                u32 min_lba = 256u, max_lba = 0u, live_cnt = 0u;
+                for (u32 s = 1u; s < 256u; s++) {
+                    if (s_gen[s] == 0ULL) continue;
+                    if (s_lba[s] < min_lba) min_lba = s_lba[s];
+                    if (s_lba[s] > max_lba) max_lba = s_lba[s];
+                    live_cnt++;
+                }
                 int all_ok = 1;
+                int batch_ok = 0;
+                if (live_cnt > 1u && max_lba >= min_lba &&
+                    ((u64)(max_lba - min_lba + 1u) * 4096ULL) <= G_DMA_STAGE_LEN) {
+                    u64 span_bytes = (u64)(max_lba - min_lba + 1u) * 4096ULL;
+                    if (blk_kernel_read_timeout(CAP_R3_MANIFEST_SLOT_A + (u64)min_lba * 8ULL,
+                                                span_bytes, 500) == 0) {
+                        batch_ok = 1;
+                    }
+                }
                 for (u32 s = 1u; all_ok && s < 256u; s++) {
                     if (s_gen[s] == 0ULL) continue;
-                    u64 dsec = CAP_R3_MANIFEST_SLOT_A + (u64)s_lba[s] * 8ULL;
-                    if (blk_kernel_rw4k_timeout(dsec, db_sec, 0, 500) != 0) { all_ok = 0; break; }
+                    if (batch_ok) {
+                        /* Copy out of G_DMA_STAGE into non-DMA db_sec BEFORE unsealing (TOCTOU safe). */
+                        ks_cpy(db_sec,
+                               (const u8 *)(uintptr_t)(G_DMA_STAGE + (u64)(s_lba[s] - min_lba) * 4096ULL),
+                               4096);
+                    } else {
+                        u64 dsec = CAP_R3_MANIFEST_SLOT_A + (u64)s_lba[s] * 8ULL;
+                        if (blk_kernel_rw4k_timeout(dsec, db_sec, 0, 500) != 0) { all_ok = 0; break; }
+                    }
                     u64 df = 0, db = 0; u32 ds = 0, dw = 0, dp = 0; u16 dfl = 0;
                     if (aosk_unseal_sector(g_aosk_r3_key, STORE_REGION3, db_sec,
                                            &df, &db, &ds, &dw, &dp, &dfl, db_pt) != 0 ||

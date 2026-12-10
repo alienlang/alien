@@ -363,10 +363,11 @@ static int store_snapshot(u32 dom_id, const u8 *img, u64 len) {
     struct cap_snapshot *sn = &g_snaps[idx];
     memset(sn, 0, sizeof *sn);
     for (u64 i = 0; i < nf; ++i) {
-        u64 pa = frame_alloc(SNAP_OWNER);
+        u64 pa = frame_alloc_raw(SNAP_OWNER);
         if (!pa) return 0;
         u64 take = len - i * PG < PG ? len - i * PG : PG;
         memcpy(pa_ptr(pa), img + i * PG, take);
+        if (take < PG) memset(pa_ptr(pa) + take, 0, PG - take);
         sn->frames[i] = pa;
     }
     sn->dom_id = dom_id;
@@ -609,12 +610,13 @@ static i64 dom_elf_map_snapshot(unsigned d, const struct cap_snapshot *sn) {
         u64 fl = g32(hdr, off + 4), fo = g64(hdr, off + 8), va = g64(hdr, off + 16);
         u64 fsz = g64(hdr, off + 32), msz = g64(hdr, off + 40);
         for (u64 pg = va & ~(PG - 1); pg < va + msz; pg += PG) {
-            u64 pa = frame_alloc((u8)(d + 1));
+            u64 pa = frame_alloc_raw((u8)(d + 1));
             if (!pa) return -13;
             u64 lo = pg > va ? pg : va, hi = pg + PG < va + fsz ? pg + PG : va + fsz;
             if (hi > lo) {
-                u64 rem = hi - lo;
                 u64 dst_off = lo - pg;
+                u64 rem = hi - lo;
+                if (dst_off > 0) memset(pa_ptr(pa), 0, dst_off);
                 u64 src_off = fo + (lo - va);
                 while (rem > 0) {
                     u64 fi = src_off / PG;
@@ -625,6 +627,9 @@ static i64 dom_elf_map_snapshot(unsigned d, const struct cap_snapshot *sn) {
                     src_off += take;
                     rem -= take;
                 }
+                if (dst_off < PG) memset((u8 *)pa_ptr(pa) + dst_off, 0, PG - dst_off);
+            } else {
+                memset(pa_ptr(pa), 0, PG);
             }
             i64 flags = ((fl & 2) ? 1 : 0) | ((fl & 1) ? 2 : 0);
             if (upt_map(dom_pt(d), PG, (i64)pg, (i64)pa, flags) != 0) {
@@ -958,7 +963,14 @@ static void cut1_end_locked(unsigned d, int why, int code) {
 
 void capstone_cut1_fault(u64 *f, unsigned c, u64 vec) {
 #ifdef CAPSTONE_W1_TESTS
-    u64 pf_ns = clock_ns();
+    /* Calibrate AP rdtsc() into BSP's TSC frame using the min-RTT boot probe offset. */
+    __asm__ volatile("lfence" ::: "memory");
+    u64 pf_cyc = rdtsc();
+    __asm__ volatile("lfence" ::: "memory");
+    i64 off_cyc = (c < MAX_CPUS) ? g_ap_tsc_offset_cyc[c] : 0;
+    u64 bsp_cyc = (u64)((i64)pf_cyc - off_cyc);
+    u64 dt = bsp_cyc >= boot_tsc ? (bsp_cyc - boot_tsc) : 0ull;
+    u64 pf_ns = dt / tsc_khz * 1000000ull + dt % tsc_khz * 1000000ull / tsc_khz;
 #endif
     u64 rf = spin_lock_irqsave(&sched_lock);
     i64 d = (i64)g64(st, ST_CPU(c) + P_CUR);
@@ -3098,19 +3110,38 @@ _Noreturn void capstone_boot_stage1(void) {
     if (cap_aosslot1_frame_check(frame20, 20, (i64)CAP_SLOT_A_CAP) < 0 || n1 == 0 || n1 > 65536)
         boot_err("ERR_CORRUPT", "slot_frame");
 
-    /* Reuse sec0[12..512) and coalesce remainder of AOSU1_wire + u32(n2) into ONE read. */
+    /* Reuse sec0[12..512) and coalesce remainder of AOSU1_wire + u32(n2) + typical 1-sig SigBlock + u32(n3)
+     * into ONE bounded non-DMA read strictly within [0, CAP_SLOT_A_CAP) (only after n1 passed frame check!). */
     u64 want1 = (u64)n1 + 4ull;
     u64 from_sec0 = want1 < 500ull ? want1 : 500ull;
     memcpy(cap_aosu1_buf, sec0 + 12, from_sec0);
-    if (want1 > from_sec0 && !blk_read_slot_bytes(12 + from_sec0, want1 - from_sec0, cap_aosu1_buf + from_sec0))
-        boot_err("ERR_CORRUPT", "aosu1_read");
+    u64 rem1 = want1 - from_sec0;
+    u64 sig_pref = 0;
+    if (rem1 > 0) {
+        u64 rd_off = 12ull + from_sec0;
+        u64 slot_rem = CAP_SLOT_A_CAP - rd_off;
+        u64 fetch_len = rem1 + 3410ull; /* 1-entry SigBlock (3406 B) + u32(n3) (4 B) */
+        if (fetch_len > slot_rem) fetch_len = slot_rem;
+        if (fetch_len > sizeof cap_verify_buf) fetch_len = sizeof cap_verify_buf;
+        if (fetch_len < rem1 || !blk_read_slot_bytes(rd_off, fetch_len, cap_verify_buf))
+            boot_err("ERR_CORRUPT", "aosu1_read");
+        memcpy(cap_aosu1_buf + from_sec0, cap_verify_buf, rem1);
+        sig_pref = fetch_len - rem1;
+    } else {
+        sig_pref = 500ull - from_sec0;
+        if (sig_pref > 0) memcpy(cap_verify_buf, sec0 + 12 + from_sec0, sig_pref);
+    }
     u32 n2 = g32(cap_aosu1_buf, n1);
     p32(frame20, 12, n2);
     if (cap_aosslot1_frame_check(frame20, 20, (i64)CAP_SLOT_A_CAP) < 0 || n2 == 0 || n2 > 54481)
         boot_err("ERR_CORRUPT", "slot_frame");
 
-    /* Coalesce SigBlock + u32(n3) into ONE read strictly within [0, slot_cap). */
-    if (!blk_read_slot_bytes(16 + (u64)n1, (u64)n2 + 4ull, cap_sig_buf))
+    /* Copy prefetched SigBlock + u32(n3) bytes from non-DMA buffer and read any tail if multi-sig. */
+    u64 want_sig = (u64)n2 + 4ull;
+    u64 from_pref = sig_pref < want_sig ? sig_pref : want_sig;
+    if (from_pref > 0) memcpy(cap_sig_buf, cap_verify_buf + rem1, from_pref);
+    if (want_sig > from_pref && !blk_read_slot_bytes(16ull + (u64)n1 + from_pref, want_sig - from_pref,
+                                                     cap_sig_buf + from_pref))
         boot_err("ERR_CORRUPT", "sig_read");
     u32 n3 = g32(cap_sig_buf, n2);
     p32(frame20, 16, n3);
@@ -3243,8 +3274,38 @@ _Noreturn void capstone_boot_stage1(void) {
         init_sz > region_len - kernel_sz)
         boot_err("ERR_CORRUPT", "payload_bounds");
 
+    /* 6 & 7. Pre-validate SysBundleRefs & tail in non-DMA AOSU1_wire, then coalesce init + all bundles into
+     * ONE bounded non-DMA transfer when total payload fits in cap_verify_buf (zero DMA verification). */
+    u16 app_cnt = rd_u16(cap_aosu1_buf, 387);
+    u64 pre_ap = 389;
+    u64 pre_expect_off = kernel_sz + init_sz;
+    for (u16 i = 0; i < app_cnt; ++i) {
+        if (pre_ap + 2 > n1) boot_err("ERR_CORRUPT", "app_row");
+        u16 slen = rd_u16(cap_aosu1_buf, pre_ap);
+        pre_ap += 2;
+        if (slen == 0 || slen > 96 || pre_ap + slen + 48 > n1) boot_err("ERR_CORRUPT", "app_row");
+        pre_ap += slen;
+        u64 boff = g64(cap_aosu1_buf, pre_ap + 32);
+        u64 blen = g64(cap_aosu1_buf, pre_ap + 40);
+        pre_ap += 48;
+        if (boff != pre_expect_off || blen < 4 || boff > region_len || blen > region_len - boff)
+            boot_err("ERR_CORRUPT", "bundle_bounds");
+        if (blen > sizeof cap_verify_buf) boot_err("ERR_CORRUPT", "bundle_too_big");
+        pre_expect_off += blen;
+    }
+    if (pre_ap + 2 > n1) boot_err("ERR_CORRUPT", "aosu1_tail");
+    u16 pre_vlen = rd_u16(cap_aosu1_buf, pre_ap);
+    if (pre_ap + 2 + pre_vlen != n1) boot_err("ERR_CORRUPT", "aosu1_trailing");
+
+    u64 total_payload = pre_expect_off - kernel_sz;
+    int batched = (total_payload <= sizeof cap_verify_buf);
+    if (batched) {
+        if (!blk_read_slot_bytes((u64)payload_base + kernel_sz, total_payload, cap_verify_buf))
+            boot_err("ERR_CORRUPT", "init_read");
+    }
+
     /* 6. Verify init ELF over non-DMA copy (AOSB1 Merkle + ELF budget) and store snapshot. */
-    if (!blk_read_slot_bytes((u64)payload_base + kernel_sz, init_sz, cap_verify_buf))
+    if (!batched && !blk_read_slot_bytes((u64)payload_base + kernel_sz, init_sz, cap_verify_buf))
         boot_err("ERR_CORRUPT", "init_read");
     u8 got_cid[32];
     if (!aosb1_merkle_cid(cap_verify_buf, init_sz, got_cid) || !mem_eq(got_cid, init_cid, 32))
@@ -3252,32 +3313,31 @@ _Noreturn void capstone_boot_stage1(void) {
     if (!elf_verify_budget(cap_verify_buf, init_sz)) boot_err("ERR_CORRUPT", "init_elf");
     if (!store_snapshot(DOM_INIT, cap_verify_buf, init_sz)) boot_err("ERR_LIMIT", "init_snap");
 
-    /* 7. Parse SysBundleRefs in AOSU1, verify every bundle AOSA1 + AOSB1 Merkle + ELF budget, store snapshots. */
-    u16 app_cnt = rd_u16(cap_aosu1_buf, 387);
+    /* 7. Verify every bundle AOSA1 + AOSB1 Merkle + ELF budget from non-DMA copy, store snapshots. */
     u64 ap = 389;
     u64 expect_off = kernel_sz + init_sz;
     u64 seen_dom_mask = 0;
     for (u16 i = 0; i < app_cnt; ++i) {
-        if (ap + 2 > n1) boot_err("ERR_CORRUPT", "app_row");
         u16 slen = rd_u16(cap_aosu1_buf, ap);
         ap += 2;
-        if (slen == 0 || slen > 96 || ap + slen + 48 > n1) boot_err("ERR_CORRUPT", "app_row");
         const u8 *aid = cap_aosu1_buf + ap;
         ap += slen;
         const u8 *aosa1_dig = cap_aosu1_buf + ap;
         u64 boff = g64(cap_aosu1_buf, ap + 32);
         u64 blen = g64(cap_aosu1_buf, ap + 40);
         ap += 48;
-        if (boff != expect_off || blen < 4 || boff > region_len || blen > region_len - boff)
-            boot_err("ERR_CORRUPT", "bundle_bounds");
         expect_off += blen;
 
-        if (blen > sizeof cap_verify_buf) boot_err("ERR_CORRUPT", "bundle_too_big");
-        if (!blk_read_slot_bytes((u64)payload_base + boff, blen, cap_verify_buf))
-            boot_err("ERR_CORRUPT", "bundle_read");
-        u32 aosa1_len = g32(cap_verify_buf, 0);
+        const u8 *bbuf = cap_verify_buf;
+        if (batched) {
+            bbuf = cap_verify_buf + (boff - kernel_sz);
+        } else {
+            if (!blk_read_slot_bytes((u64)payload_base + boff, blen, cap_verify_buf))
+                boot_err("ERR_CORRUPT", "bundle_read");
+        }
+        u32 aosa1_len = g32(bbuf, 0);
         if (aosa1_len == 0 || aosa1_len > 4096 || 4ull + aosa1_len > blen) boot_err("ERR_CORRUPT", "aosa1_bounds");
-        const u8 *aosa1_wire = cap_verify_buf + 4;
+        const u8 *aosa1_wire = bbuf + 4;
         u8 aosa1_hash[32];
         if (cap_sha256(aosa1_wire, (i64)aosa1_len, aosa1_hash, 32, cap_scratch, 512) != 0 ||
             !mem_eq(aosa1_hash, aosa1_dig, 32))
@@ -3294,16 +3354,13 @@ _Noreturn void capstone_boot_stage1(void) {
             boot_err("ERR_CORRUPT", sd ? "dup_dom_id" : "unknown_app_id");
         seen_dom_mask |= 1ull << sd->dom_id;
 
-        const u8 *ent_elf = cap_verify_buf + 4 + aosa1_len;
+        const u8 *ent_elf = bbuf + 4 + aosa1_len;
         if (!aosb1_merkle_cid(ent_elf, ent_sz, got_cid) || !mem_eq(got_cid, ent_cid, 32))
             boot_err("ERR_CORRUPT", "bundle_merkle");
         if (!elf_verify_budget(ent_elf, ent_sz)) boot_err("ERR_CORRUPT", "bundle_elf");
         if (!store_snapshot(sd->dom_id, ent_elf, ent_sz)) boot_err("ERR_LIMIT", "bundle_snap");
     }
-    /* Verify version_label consumes exact remaining bytes of AOSU1_wire (zero trailing bytes). */
-    if (ap + 2 > n1) boot_err("ERR_CORRUPT", "aosu1_tail");
-    u16 vlen = rd_u16(cap_aosu1_buf, ap);
-    if (ap + 2 + vlen != n1) boot_err("ERR_CORRUPT", "aosu1_trailing");
+    (void)expect_off;
 
     /* 8. Clean VirtIO-Blk handoff: preload Region-3 A/B slots in TPM mode BEFORE resetting device! */
     if (bi->flags & G_BOOT_INFO_FLAG_TPM) kkeystore_stage1_preload_r3();
@@ -3340,7 +3397,7 @@ _Noreturn void capstone_boot_stage1(void) {
 #ifdef CAPSTONE_W1_TESTS
     if (bi->test_mode == 154 || bi->test_mode == 161 || bi->test_mode == 162 ||
         (bi->test_mode >= 177 && bi->test_mode <= 179) || bi->test_mode == 184 || bi->test_mode == 191 ||
-        bi->test_mode == 192)
+        bi->test_mode == 192 || bi->test_mode == 2107)
         capstone_run_w3_test(bi->test_mode);
     if (bi->test_mode == 134 || (bi->test_mode >= 141 && bi->test_mode <= 153))
         capstone_run_w2_test(bi->test_mode);
@@ -3349,7 +3406,7 @@ _Noreturn void capstone_boot_stage1(void) {
         capstone_run_afs_test(bi->test_mode);
     if (bi->test_mode >= 132 && bi->test_mode <= 183) capstone_run_w1_test(bi->test_mode);
 #else
-    if (bi->test_mode >= 132 && bi->test_mode <= 299) boot_err("ERR_NOSYS", "test_mode_disabled");
+    if ((bi->test_mode >= 132 && bi->test_mode <= 299) || bi->test_mode >= 2100) boot_err("ERR_NOSYS", "test_mode_disabled");
 #endif
 
     /* 9. Spawn init (dom_id = 2) from verified non-DMA snapshot and run SMP scheduler + Cut-2 reaper! */
@@ -3628,6 +3685,7 @@ _Noreturn void capstone_boot_stage1(void) {
 #endif
     print("CAP_TSC_SKEW max_us=");
     num(g_max_vcpu_tsc_skew_us);
+    kv("rtt_us", g_max_vcpu_tsc_rtt_us);
     print("\n");
     if (__atomic_load_n(&g_b1_logged, __ATOMIC_ACQUIRE)) {
         print("CAP_B1_GUEST stage1_us=");
