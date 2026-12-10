@@ -522,20 +522,36 @@
       ;; Both hi < 0 and lo <= hi < 0, so (hi - lo) cannot overflow i61!
       (t (let ((d (fx- hi lo))) (if (fx< d max-span) (fx+ d 1) -1)))))
 
-  ;; Direct O(span) PK-range probe via `(has rmap cur)` without ever calling `map-keys` (100% tail-recursive).
+  ;; Direct O(span) PK-range probe for QPredTrue via single get-or lookup (zero map-keys, zero eval-pred3).
+  (def- direct-range-loop-true ((rmap (map i64 dbt/DbRow)) (cur i64) (hi i64) (cap i64) (seen i64)
+                                (acc (list dbt/DbRow))) -> (res/Result (list dbt/DbRow) QryErr)
+    (let ((r (get-or rmap cur nil)))
+      (cond
+        ((null r)
+         (if (fx= cur hi)
+           (res/Ok (reverse acc))
+           (direct-range-loop-true rmap (fx+ cur 1) hi cap seen acc)))
+        ((fx>= seen cap) (res/Err (QryWorkLimit)))
+        ((fx= cur hi) (res/Ok (reverse (cons r acc))))
+        (t
+         (direct-range-loop-true rmap (fx+ cur 1) hi cap (fx+ seen 1) (cons r acc))))))
+
+  ;; Direct O(span) PK-range probe via single get-or lookup without ever calling `map-keys` (100% tail-recursive).
   ;; Enforces <= cap matching rows (failing QryWorkLimit on overflow per section 6.2).
   (def- direct-range-loop ((rmap (map i64 dbt/DbRow)) (cur i64) (hi i64) (cap i64) (seen i64) (pred QPred)
                            (acc (list dbt/DbRow))) -> (res/Result (list dbt/DbRow) QryErr)
-    (let ((hit (has rmap cur)))
-      (if (and hit (fx>= seen cap))
-        (res/Err (QryWorkLimit))
-        (let* ((seen1 (if hit (fx+ seen 1) seen))
-               (acc1 (if hit
-                       (let ((r (get rmap cur))) (if (fx= (eval-pred3 pred r) 1) (cons r acc) acc))
-                       acc)))
-          (if (fx= cur hi)
-            (res/Ok (reverse acc1))
-            (direct-range-loop rmap (fx+ cur 1) hi cap seen1 pred acc1))))))
+    (let ((r (get-or rmap cur nil)))
+      (cond
+        ((null r)
+         (if (fx= cur hi)
+           (res/Ok (reverse acc))
+           (direct-range-loop rmap (fx+ cur 1) hi cap seen pred acc)))
+        ((fx>= seen cap) (res/Err (QryWorkLimit)))
+        (t
+         (let ((acc1 (if (fx= (eval-pred3 pred r) 1) (cons r acc) acc)))
+           (if (fx= cur hi)
+             (res/Ok (reverse acc1))
+             (direct-range-loop rmap (fx+ cur 1) hi cap (fx+ seen 1) pred acc1)))))))
 
   ;; Bounded PK-range filter over sorted PKs detecting > max-rows overflow (fails QryWorkLimit per section 6.2).
   (def- range-pks-loop ((pks (list i64)) (lo i64) (hi i64) (cap i64) (cnt i64) (acc (list i64)))
@@ -672,7 +688,9 @@
                     (cond
                       ((or (fx< tot-w 0) (fx> tot-w (qrybudget-max-work b))) (res/Err (QryWorkLimit)))
                       ((or (fx< tot-h 0) (fx> tot-h (qrybudget-max-heap b))) (res/Err (QryWorkLimit)))
-                      (t (match (direct-range-loop rmap lo hi cap 0 pred nil)
+                      (t (match (match pred
+                                  ((QPredTrue) (direct-range-loop-true rmap lo hi cap 0 nil))
+                                  (_ (direct-range-loop rmap lo hi cap 0 pred nil)))
                            ((res/Err e) (res/Err e))
                            ((res/Ok rs) (res/Ok (cons rs (cons tot-w tot-h))))))))
                   ;; Wide-range path: precharge map-keys heap (rc * 64 B) + PK-width-weighted key sort + probe!

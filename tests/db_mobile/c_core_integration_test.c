@@ -317,6 +317,84 @@ static void rm_rf_dir(const char *path) {
     (void)r;
 }
 
+static void *wrong_thread_direct_fn(void *arg) {
+    AdmDbHandle *db = (AdmDbHandle *)arg;
+    uint8_t buf[256];
+    size_t n = 0u;
+    int32_t rc = adm_db_get_pk(db, 1, 42, buf, sizeof(buf), &n);
+    return (void *)(intptr_t)rc;
+}
+
+static void run_direct_shell_test(const AdmConfig *cfg) {
+    AdmShell *dsh = NULL;
+    CHECK(adm_shell_create_direct(cfg, &dsh) == ADM_OK && dsh != NULL, "adm_shell_create_direct");
+    adm_shell_store(dsh)->faults.override_class = ADM_DUR_CLASS_POWER;
+
+    uint8_t *resp = (uint8_t *)malloc(262144u);
+    size_t rlen = 0u;
+    Buf body, msg;
+    buf_init(&body, 4096u);
+    buf_init(&msg, 4096u);
+
+    uint8_t salt[8] = {11, 22, 33, 44, 55, 66, 77, 88};
+    mv_list(&body, 9u);
+    mv_list(&body, 1u);
+      mv_list(&body, 7u);
+      mv_int(&body, 1); mv_str(&body, "items"); mv_int(&body, 1); mv_str(&body, "id");
+      mv_int(&body, 0); mv_int(&body, 0);
+      mv_list(&body, 2u);
+        mv_list(&body, 9u); mv_int(&body, 1); mv_str(&body, "id"); mv_int(&body, 0);
+        mv_bool(&body, false); mv_bool(&body, false); mv_int(&body, 0);
+        mv_bool(&body, false); mv_int(&body, 0); mv_int(&body, 0);
+        mv_list(&body, 9u); mv_int(&body, 2); mv_str(&body, "name"); mv_int(&body, 3);
+        mv_bool(&body, false); mv_bool(&body, true); mv_int(&body, 256);
+        mv_bool(&body, false); mv_int(&body, 0); mv_int(&body, 0);
+    mv_int(&body, 1); mv_int(&body, ADM_DUR_MODE_FULL); mv_int(&body, ADM_DUR_CLASS_POWER);
+    mv_int(&body, UINT64_C(8) * 1024u * 1024u); mv_int(&body, 0); mv_int(&body, 1);
+    mv_bytes(&body, salt, sizeof(salt)); mv_int(&body, 1);
+    finish_admq(&msg, 1u, &body);
+    CHECK(adm_db_create(dsh, "direct_r1_db", ADM_DUR_MODE_FULL, UINT64_C(8) * 1024u * 1024u,
+                        msg.data, msg.len, resp, 262144u, &rlen) == ADM_OK,
+          "direct shell adm_db_create");
+
+    AdmDbHandle *ddb = NULL;
+    int32_t dw = 0, dd = 0;
+    CHECK(adm_db_open(dsh, "direct_r1_db", 1, &ddb, &dw, &dd) == ADM_OK && dw == 1,
+          "direct shell adm_db_open");
+
+    body.len = 0u;
+    mv_list(&body, 2u);
+    mv_list(&body, 1u);
+      mv_list(&body, 3u); mv_int(&body, 1); mv_int(&body, 1);
+      mv_list(&body, 2u); mv_int(&body, 42);
+        mv_list(&body, 2u); mv_int(&body, 42); mv_str(&body, "direct-r1");
+    mv_int(&body, INT64_C(100) * 1024 * 1024);
+    finish_admq(&msg, 16u, &body);
+    CHECK(adm_db_write_raw(ddb, msg.data, msg.len, 1, resp, 262144u, &rlen) == ADM_OK,
+          "direct shell adm_db_write_raw");
+
+    size_t dlen = 0u;
+    CHECK(adm_db_get_pk(ddb, 1, 42, resp, 262144u, &dlen) == ADM_OK && dlen > 7u,
+          "direct shell adm_db_get_pk succeeds on owner thread");
+    size_t rglen = 0u;
+    CHECK(adm_db_range_pk(ddb, 1, 40, 45, 10, resp, 262144u, &rglen) == ADM_OK && rglen > 5u,
+          "direct shell adm_db_range_pk succeeds on owner thread");
+
+    pthread_t wth;
+    CHECK(pthread_create(&wth, NULL, wrong_thread_direct_fn, ddb) == 0, "spawn wrong-thread direct check");
+    void *wret = NULL;
+    pthread_join(wth, &wret);
+    CHECK((int32_t)(intptr_t)wret == ADM_ERR_LOCKED,
+          "direct shell fails closed with ADM_ERR_LOCKED on non-owner thread");
+
+    CHECK(adm_db_close(ddb) == ADM_OK, "direct shell close db");
+    CHECK(adm_db_destroy(dsh, "direct_r1_db") == ADM_OK, "direct shell destroy db");
+    CHECK(adm_shell_destroy(dsh) == ADM_OK, "direct shell destroy");
+    buf_free(&body);
+    buf_free(&msg);
+    free(resp);
+}
+
 /* --------------------------------------------------------------------------
  * Profile 1 (core) end-to-end + fork()/SIGKILL flock recovery
  * -------------------------------------------------------------------------- */
@@ -442,6 +520,43 @@ static void run_core_tests(AdmShell *sh, const char *root, const char *tmpdir) {
     found = false;
     CHECK(mv_rd_list(&cur, &cnt) && cnt == 2u && mv_rd_bool(&cur, &found) && found,
           "row 42 survived close & public adm_db_open reopen");
+
+    /* Direct R1 in-process read APIs: adm_db_get_pk & adm_db_range_pk (hit, miss, undersized, bad range). */
+    {
+        size_t glen = 0u;
+        CHECK(adm_db_get_pk(db, 1, 42, resp, 262144u, &glen) == ADM_OK && glen > 7u,
+              "adm_db_get_pk returns hit for pk=42");
+        MvCur gcur = { resp, glen, 0u };
+        uint32_t gcnt = 0u, gpair = 0u, gcols = 0u;
+        bool gfound = false;
+        int64_t gpk = 0, grpk = 0;
+        CHECK(mv_rd_list(&gcur, &gcnt) && gcnt == 2u && mv_rd_bool(&gcur, &gfound) && gfound &&
+                  mv_rd_list(&gcur, &gpair) && gpair == 2u && mv_rd_int(&gcur, &gpk) && gpk == 42 &&
+                  mv_rd_list(&gcur, &gcols) && gcols == 2u && mv_rd_int(&gcur, &grpk) && grpk == 42,
+              "adm_db_get_pk decoded pk=42 cleanly");
+        size_t mlen = 0u;
+        CHECK(adm_db_get_pk(db, 1, 999, resp, 262144u, &mlen) == ADM_OK && mlen == 7u,
+              "adm_db_get_pk returns 7-byte miss for pk=999");
+        uint8_t tiny_g[4];
+        size_t need_g = 0u;
+        CHECK(adm_db_get_pk(db, 1, 42, tiny_g, sizeof(tiny_g), &need_g) == ADM_ERR_CAPACITY_EXCEEDED &&
+                  need_g == glen,
+              "adm_db_get_pk undersized buffer returns CAPACITY_EXCEEDED with exact need");
+
+        size_t rglen = 0u;
+        CHECK(adm_db_range_pk(db, 1, 40, 45, 50, resp, 262144u, &rglen) == ADM_OK && rglen > 5u,
+              "adm_db_range_pk [40..45] succeeds");
+        MvCur rgcur = { resp, rglen, 0u };
+        uint32_t rgcnt = 0u;
+        CHECK(mv_rd_list(&rgcur, &rgcnt) && rgcnt == 1u,
+              "adm_db_range_pk [40..45] returned 1 row");
+        size_t need_rg = 0u;
+        CHECK(adm_db_range_pk(db, 1, 40, 45, 50, tiny_g, sizeof(tiny_g), &need_rg) == ADM_ERR_CAPACITY_EXCEEDED &&
+                  need_rg == rglen,
+              "adm_db_range_pk undersized buffer returns CAPACITY_EXCEEDED with exact need");
+        CHECK(adm_db_range_pk(db, 1, 50, 40, 50, resp, 262144u, &rglen) == ADM_ERR_BAD_ARG,
+              "adm_db_range_pk rejects lo > hi with BAD_ARG");
+    }
     CHECK(adm_db_close(db) == ADM_OK, "close reopened real_e2e_db");
 
     /* Part B: Real multi-process fork() / kill(SIGKILL) cross-process flock exclusion & crash recovery! */
@@ -1369,6 +1484,19 @@ int main(int argc, char **argv) {
     memset(&cfg, 0, sizeof(cfg));
     cfg.root_dir = root;
     cfg.container_dir = tmpdir;
+
+    /* Test adm_shell_create_direct in a fresh pre-init child process (alien_lib_shutdown is one-shot per process). */
+    if (!keep_root) {
+        pid_t dpid = fork();
+        if (dpid == 0) {
+            run_direct_shell_test(&cfg);
+            _exit((g_fails == 0) ? 0 : 1);
+        }
+        int dwst = 0;
+        CHECK(dpid > 0 && waitpid(dpid, &dwst, 0) == dpid && WIFEXITED(dwst) && WEXITSTATUS(dwst) == 0,
+              "direct R1 shell child suite passed");
+    }
+
     AdmShell *sh = NULL;
     CHECK(adm_shell_create(&cfg, &sh) == ADM_OK, "real native shell_create");
     int32_t prof = adm_db_profile_level(sh);
