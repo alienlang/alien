@@ -1040,7 +1040,7 @@
     "f64-beam-merge" "f64-beam-pop" "f64-beam-reset" "f64-beam-sort" "f64-vec-dot-sel" "f64-vec-filter-sel"
     "f64-vec-mask-dot" "f64-vec-mask-filter" "f64-vec-mul-add1" "f64-vec-scatter-add" "f64-vec-scatter-add2"
     "fd-mmap-read-f32-vec" "fd-mmap-read-i32-vec" "i32-vec-filter-range" "i32-vec-filter-sel" "i32-vec-hist"
-    "i32-vec-mask-range" "i32-vec-pack-cond" "i64-vec-count-distinct-sel" "i64-vec-ecc" "i64-vec-hash-sum" "i64-vec-ntt"
+    "i32-vec-mask-range" "i32-vec-pack-cond" "i32-vec-argon2-fill-block" "i64-vec-count-distinct-sel" "i64-vec-ecc" "i64-vec-hash-sum" "i64-vec-ntt"
     "i64-vec-pqmul" "i64-vec-radix-part8" "u8-vec-adc-rows" "u8-vec-blit-2d" "u8-vec-copy" "u8-vec-copy-str-2d"
     "u8-vec-fill" "u8-vec-eq-range" "u8-vec-hamming-rows" "u8-vec-set-u16" "u8-vec-set-u32" "u8-vec-set-u56"
     "secret-slot-aead-seal-into" "secret-slot-aead-open-into"

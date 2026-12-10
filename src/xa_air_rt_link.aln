@@ -117,6 +117,8 @@
     (xa-sb-put "rt_aead_chacha20_avx2" (list "rt_aead_chacha20_avx2" nil 1))
     (xa-sb-put "rt_aead_chacha20_avx512" (list "rt_aead_chacha20_avx512" nil 1))
     (xa-sb-put "rt_aead_aes256_gcm_siv_hw" (list "rt_aead_aes256_gcm_siv_hw" nil 1))
+    (xa-sb-put "rt_argon2_fill_block_avx512" (list "rt_argon2_fill_block_avx512" nil 4))
+    (xa-sb-put "rt_argon2_fill_block_avx2" (list "rt_argon2_fill_block_avx2" nil 4))
     (xa-sb-put "rt_sha512_hw_probe" (list "rt_sha512_hw_probe" nil 1))
     (xa-sb-put "rt_sha512_blocks_hw" (list "rt_sha512_blocks_hw" nil 4))
     (xa-sb-put "rt_sha512_blocks_avx512" (list "rt_sha512_blocks_avx512" nil 4))
@@ -311,7 +313,7 @@
         ("f32_vec_dot" 2) ("f32_vec_add" 2) ("f32_vec_scale" 2) ("f32_vec_sum" 1)
         ("i32_vec_make" 2) ("i32_vec_from_list" 1) ("i32_vecp" 1) ("i32_vec_len" 1)
         ("i32_vec_ref" 2) ("i32_vec_set" 3) ("i32_vec_add" 2) ("i32_vec_dot" 2)
-        ("i32_vec_sum" 1) ("u8_vec_make" 2) ("u8_vec_from_list" 1) ("u8_vecp" 1)
+        ("i32_vec_sum" 1) ("i32_vec_argon2_fill_block" 7) ("u8_vec_make" 2) ("u8_vec_from_list" 1) ("u8_vecp" 1)
         ("u8_vec_len" 1) ("u8_vec_ref" 2) ("u8_vec_set" 3) ("u8_vec_find" 3) ("u8_vec_copy_str" 3)
         ("u8_vec_copy_str_2d" 5) ("u8_vec_blit_2d" 8)
         ("u8_vec_u16_at" 2) ("u8_vec_u32_at" 2) ("u8_vec_u56_at" 2)
@@ -2280,6 +2282,7 @@
                        "rt_aead_hw_probe" "rt_aead_aes128_ecb_hw"
                        "rt_aead_aes128_gcm_hw" "rt_aead_aes256_gcm_hw" "rt_aead_chacha20_avx2"
                        "rt_aead_chacha20_avx512" "rt_aead_aes256_gcm_siv_hw"
+                       "rt_argon2_fill_block_avx512" "rt_argon2_fill_block_avx2"
                        "rt_sha512_hw_probe" "rt_sha512_blocks_hw" "rt_sha512_blocks_avx512"
                        "rt_pqc_hw_probe" "rt_keccak4x_hw" "rt_keccak1x_hw"
                        "rt_keccak1x_avx512" "rt_keccak1x_absorb_avx512" "rt_ntt_avx2"
