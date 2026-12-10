@@ -47,6 +47,10 @@
   (let ((st (if (s/starts-with s "0x") 2 0)))
     (p4-hex-loop s st (len s) 0)))
 
+;; Parse a decimal integer or 0x-prefixed hexadecimal integer (for llvm-readobj fields like decimal RawDataSize).
+(def p4-num ((s str)) -> i64
+  (if (s/starts-with s "0x") (p4-hex s) (int s)))
+
 ;; Return the substring after the first occurrence of needle in s ("" when absent).
 (def p4-after ((s str) (needle str)) -> str
   (let ((at (string-find s needle 0)))
@@ -326,7 +330,7 @@
                       (r-lines (s/split-lines (at rs 1)))
                       (bss-blk (extract-sec-block r-lines ".bss" nil nil nil))
                       (cells-blk (extract-sym-block r-lines "xa_qs_cells" nil nil))
-                      (bss-raw-sz (p4-hex (s/trim (p4-after bss-blk "RawDataSize:"))))
+                      (bss-raw-sz (p4-num (s/trim (p4-after bss-blk "RawDataSize:"))))
                       (h-clean (and (fx= (at hs 0) 0)
                                     (not (s/contains h-out "xa_qs_chk"))
                                     (not (s/contains h-out "xqp_all"))
@@ -335,6 +339,7 @@
                                      (s/contains bss-blk "Name: .bss ")
                                      (s/contains bss-blk "PointerToRawData: 0x0")
                                      (fx> bss-raw-sz 0)
+                                     (fx= (fxand bss-raw-sz 15) 0)
                                      (s/contains cells-blk "Section: .bss (4)")
                                      (s/contains cells-blk "StorageClass: Static (0x3)"))))
                  (add-res
@@ -361,6 +366,85 @@
          (c6 (check-seh-obj objdump readobj multi-obj "Win64 SEH unwind validation on multi_quote_win64.obj")))
     (add-res c0 (add-res c1 (add-res c2 (add-res c3 (add-res c4 (add-res c5 c6))))))))
 
+;; Verify Win64 --lib .bss pruning with static quotes, static-quote cons-root pruning (eager pair quotes and non-COFF
+;; objects keep `rt_b_cons`), and fail-closed DWARF reloc checks (incl. offsets near the fixnum limit).
+(def test-win64-hardening ((alien str) (comp str) (readobj str) (scratch str)) -> (list i64) (!io !fs-ro !fs !exec)
+  (let* ((lib-src (cat scratch "/qs_lib_prune.aln"))
+         (_ (write-file lib-src
+              (cat "(def q () '(1 2 3 4 5 6 7 8 9 10 11 12 13 14 15 16))\n"
+                   "(def f () (if (eq (car (q)) 1) 1 0))\n"
+                   "(export-c \"f\" f () -> i64)\n")))
+         (lib-obj (cat scratch "/qs_lib_prune.obj"))
+         (cons-src (cat scratch "/qs_cons_only.aln"))
+         (_ (write-file cons-src
+              (cat "(def q () '(1 2 3 4 5 6 7 8 9 10 11 12 13 14 15 16))\n"
+                   "(def main () (if (eq (car (q)) 1) 42 0))\n")))
+         (cons-obj (cat scratch "/qs_cons_only.obj"))
+         (atom-src (cat scratch "/qs_atoms.aln"))
+         (_ (write-file atom-src
+              (cat "(def q () '(1 2 3 4 5 6 7 8 9 10 11 12 13 3.14 unique_sym 999999999999999999999999999999))\n"
+                   "(def main () (if (eq (car (q)) 1) 42 0))\n")))
+         (atom-obj (cat scratch "/qs_atoms.obj"))
+         (mix-src (cat scratch "/qs_mix.aln"))
+         (_ (write-file mix-src
+              (cat "(def q () '(1 2 3 4 5 6 7 8 9 10 11 12 13 14 15 16))\n"
+                   "(def r () '(7 8 9))\n"
+                   "(def main () (if (eq (+ (car (q)) (car (r))) 8) 42 0))\n")))
+         (mix-obj (cat scratch "/qs_mix.obj"))
+         (elf-obj (cat scratch "/qs_cons_only.o"))
+         (rl (sh/exec-cmd (list alien "--file" lib-src "--target" "x86_64-pc-windows-msvc" "--lib" "--lib-prefix" "p_" "--out-obj" lib-obj) ""))
+         (rc (sh/exec-cmd (list alien "--file" cons-src "--target" "x86_64-pc-windows-msvc" "--out-obj" cons-obj) ""))
+         (ra (sh/exec-cmd (list alien "--file" atom-src "--target" "x86_64-pc-windows-msvc" "--out-obj" atom-obj) ""))
+         (rm (sh/exec-cmd (list alien "--file" mix-src "--target" "x86_64-pc-windows-msvc" "--out-obj" mix-obj) ""))
+         (re (sh/exec-cmd (list alien "--file" cons-src "--target" "x86-64-linux" "--out-obj" elf-obj) ""))
+         (c0 (chk (and (fx= (at rl 0) 0) (fx= (at rc 0) 0) (fx= (at ra 0) 0) (fx= (at rm 0) 0) (fx= (at re 0) 0))
+               "compile Win64 --lib, cons-only, atom-bearing and eager+static quote objects plus a cons-only x86-64 ELF object"
+               (s/trim (cat (at rl 2) " " (at rc 2) " " (at ra 2) " " (at rm 2) " " (at re 2)))))
+         (c1 (if (equal readobj "")
+               (skp "--lib static-quote .bss pruning + static-quote cons-root diet" "llvm-readobj not found")
+               (let* ((ls (sh/exec-cmd (list readobj "--sections" "--symbols" lib-obj) ""))
+                      (llines (s/split-lines (at ls 1)))
+                      (lbss (extract-sec-block llines ".bss" nil nil nil))
+                      (lcells (extract-sym-block llines "xa_qs_cells" nil nil))
+                      (lbss-sz (p4-num (s/trim (p4-after lbss "RawDataSize:"))))
+                      (lcells-val (p4-num (s/trim (p4-after lcells "Value:"))))
+                      (l-ok (and (fx= (at ls 0) 0) (fx> lbss-sz 0) (fx<= lbss-sz 16384) (fx= (fxand lbss-sz 15) 0)
+                                 (s/contains lcells "Section: .bss (4)") (fx= (fxand lcells-val 15) 0)
+                                 (not (s/contains (at ls 1) "rt_actor_buckets"))
+                                 (not (s/contains (at ls 1) "rt_uring_tab"))
+                                 (not (s/contains (at ls 1) "rt_unix_fd_tab"))))
+                      (cs (sh/exec-cmd (list readobj "--symbols" cons-obj) ""))
+                      (as (sh/exec-cmd (list readobj "--symbols" atom-obj) ""))
+                      (ms (sh/exec-cmd (list readobj "--symbols" mix-obj) ""))
+                      (m-ok (and (fx= (at ms 0) 0) (s/contains (at ms 1) "Name: rt_b_cons\n")
+                                 (s/contains (at ms 1) "Name: xa_qs_fix")))
+                      (c-ok (and (fx= (at cs 0) 0) (not (s/contains (at cs 1) "Name: rt_b_cons"))
+                                 (s/contains (at cs 1) "Name: xa_qs_fix")))
+                      (a-ok (and (fx= (at as 0) 0) (not (s/contains (at as 1) "Name: rt_b_cons"))
+                                 (s/contains (at as 1) "Name: rt_b_f64")
+                                 (s/contains (at as 1) "Name: rt_cstr_to_num")
+                                 (s/contains (at as 1) "Name: rt_intern_buf"))))
+                 (add-res
+                   (chk l-ok
+                     (cat "--lib static-quote .bss pruned to " (str lbss-sz) " B (<= 16384 B vs 77088 B unpruned, 16B-aligned xa_qs_cells at +" (str lcells-val) ")")
+                     (cat "lbss-sz=" (str lbss-sz) " cells=" lcells))
+                   (chk (and c-ok a-ok m-ok)
+                     "static-quote Win64 COFF drops dead rt_b_cons (kept for eager pair quotes) while keeping f64/BigInt/symbol initializers"
+                     (cat "c-ok=" (str c-ok) " a-ok=" (str a-ok) " m-ok=" (str m-ok)))))))
+         (rok (sh/exec-cmd (list comp "--call" "xa-obj-coff-dw-rels-check" "--args" "(((0 1 text 4) (8 10 line 2)) 12)") ""))
+         (roob1 (sh/exec-cmd (list comp "--call" "xa-obj-coff-dw-rels-check" "--args" "(((6 1 text 0)) 12)") ""))
+         (roob2 (sh/exec-cmd (list comp "--call" "xa-obj-coff-dw-rels-check" "--args" "(((-1 10 line 0)) 12)") ""))
+         (rbadty (sh/exec-cmd (list comp "--call" "xa-obj-coff-dw-rels-check" "--args" "(((0 99 line 0)) 12)") ""))
+         (rwrap (sh/exec-cmd (list comp "--call" "xa-obj-coff-dw-rels-check" "--args" "(((1152921504606846972 1 text 0)) 12)") ""))
+         (c2 (chk (and (fx= (at rok 0) 0)
+                       (not (fx= (at roob1 0) 0)) (s/contains (cat (at roob1 1) (at roob1 2)) "out of bounds")
+                       (not (fx= (at roob2 0) 0)) (s/contains (cat (at roob2 1) (at roob2 2)) "out of bounds")
+                       (not (fx= (at rbadty 0) 0)) (s/contains (cat (at rbadty 1) (at rbadty 2)) "unsupported DWARF reloc type")
+                       (not (fx= (at rwrap 0) 0)) (s/contains (cat (at rwrap 1) (at rwrap 2)) "out of bounds"))
+               "xa-obj-coff-dw-rels-check accepts valid ADDR64/SECREL and fails closed on OOB or unknown type"
+               (cat (at rok 2) " | " (at roob1 2) " | " (at roob2 2) " | " (at rbadty 2) " | " (at rwrap 2)))))
+    (add-res c0 (add-res c1 c2))))
+
 ;; Verify Win64 COFF -g DWARF across -O1/-O2/static-quotes/--lib/--link-staticlib, fail-closed --link-exe/-shared,
 ;; optional lld-link + wine probes, and 0-byte .text/.data drift.
 (def test-dwarf ((alien str) (readobj str) (dwdump str) (lld str) (wine str) (repo str) (scratch str)) -> (list i64) (!io !fs-ro !fs !exec)
@@ -375,6 +459,7 @@
          (o2g (cat scratch "/dbg_o2_g.obj"))
          (r16 (cat scratch "/r16_o2.obj"))
          (r16g (cat scratch "/r16_o2_g.obj"))
+         (libobj (cat scratch "/dbg_lib_win64.obj"))
          (liba (cat scratch "/dbg_lib_win64.lib"))
          (r0 (sh/exec-cmd (list alien "--file" src "--target" "x86_64-pc-windows-msvc" "--out-obj" o1) ""))
          (r1 (sh/exec-cmd (list alien "--file" src "--target" "x86_64-pc-windows-msvc" "-g" "--out-obj" o1g) ""))
@@ -382,6 +467,8 @@
          (r3 (sh/exec-cmd (list alien "--file" src "--target" "x86_64-pc-windows-msvc" "-O2" "-g" "--out-obj" o2g) ""))
          (r4 (sh/exec-cmd (list alien "--file" r16-src "--target" "x86_64-pc-windows-msvc" "-O2" "--out-obj" r16) ""))
          (r5 (sh/exec-cmd (list alien "--file" r16-src "--target" "x86_64-pc-windows-msvc" "-O2" "-g" "--out-obj" r16g) ""))
+         (r6a (sh/exec-cmd (list alien "--file" lib-src "--target" "x86_64-pc-windows-msvc" "--lib" "--lib-prefix" "win_"
+                                 "-g" "--debug-prefix-map" (cat scratch "=/src") "--out-obj" libobj) ""))
          (r6 (sh/exec-cmd (list alien "--file" lib-src "--target" "x86_64-pc-windows-msvc" "--lib" "--lib-prefix" "win_"
                                 "-g" "--debug-prefix-map" (cat scratch "=/src") "--link-staticlib" liba) ""))
          (r-exe (sh/exec-cmd (list alien "--file" src "--target" "x86_64-pc-windows-msvc" "-g"
@@ -389,8 +476,8 @@
          (r-dll (sh/exec-cmd (list alien "--file" lib-src "--target" "x86_64-pc-windows-msvc" "--lib" "-g"
                                    "--link-shared" (cat scratch "/bad.dll")) ""))
          (c0 (chk (and (fx= (at r0 0) 0) (fx= (at r1 0) 0) (fx= (at r2 0) 0) (fx= (at r3 0) 0)
-                       (fx= (at r4 0) 0) (fx= (at r5 0) 0) (fx= (at r6 0) 0) (sh/file-p liba))
-               "compile Win64 COFF -O1/-O2/r16/staticlib with and without -g"
+                       (fx= (at r4 0) 0) (fx= (at r5 0) 0) (fx= (at r6a 0) 0) (fx= (at r6 0) 0) (sh/file-p liba))
+               "compile Win64 COFF -O1/-O2/r16/lib/staticlib with and without -g"
                (s/trim (cat (at r1 2) " " (at r3 2) " " (at r5 2) " " (at r6 2)))))
          (c1 (chk (and (not (fx= (at r-exe 0) 0)) (s/contains (at r-exe 2) "lld-link /debug:dwarf")
                        (not (fx= (at r-dll 0) 0)) (s/contains (at r-dll 2) "lld-link /debug:dwarf"))
@@ -398,7 +485,9 @@
                (s/trim (cat (at r-exe 2) " | " (at r-dll 2)))))
          (c2 (check-dwarf-verify dwdump o1g "llvm-dwarfdump --verify Win64 -O1 -g"))
          (c3 (check-dwarf-verify dwdump o2g "llvm-dwarfdump --verify Win64 -O2 -g"))
-         (c4 (check-dwarf-verify dwdump r16g "llvm-dwarfdump --verify Win64 static-quote -O2 -g"))
+         (c4 (add-res
+               (check-dwarf-verify dwdump r16g "llvm-dwarfdump --verify Win64 static-quote -O2 -g")
+               (check-dwarf-verify dwdump liba "llvm-dwarfdump --verify Win64 --link-staticlib -g")))
          (c5 (if (equal dwdump "")
                (skp "DWARF subprogram/formal_parameter/line/frame content" "llvm-dwarfdump not found")
                (let* ((di (sh/exec-cmd (list dwdump "--debug-info" o1g) ""))
@@ -419,12 +508,17 @@
          (c8 (check-zero-drift readobj r16 r16g "0-byte .text/.data drift (r16 -O2 vs -O2 -g)"))
          (c9 (if (equal lld "")
                (skp "lld-link /debug:dwarf linked-image DWARF verify" "lld-link not found")
-               (let* ((dll (cat scratch "/dbg_linked.dll"))
-                      (lk (sh/exec-cmd (list lld "/nologo" "/dll" "/noentry" "/debug:dwarf" (cat "/out:" dll) o1g) "")))
-                 (if (fx= (at lk 0) 0)
-                   (check-dwarf-verify dwdump dll "lld-link /debug:dwarf + llvm-dwarfdump --verify")
-                   (skp "lld-link /debug:dwarf linked-image DWARF verify"
-                     (cat "Windows SDK/CRT import libs unavailable (" (s/trim (at lk 2)) ")"))))))
+               (let* ((dll1 (cat scratch "/dbg_linked.dll"))
+                      (dll2 (cat scratch "/dbg_multi.dll"))
+                      (lk1 (sh/exec-cmd (list lld "/nologo" "/dll" "/noentry" "/force:unresolved" "/debug:dwarf" (cat "/out:" dll1) o1g) ""))
+                      (lk2 (sh/exec-cmd (list lld "/nologo" "/dll" "/noentry" "/force:unresolved" "/debug:dwarf" (cat "/out:" dll2) o1g libobj) "")))
+                 (add-res
+                   (if (fx= (at lk1 0) 0)
+                     (check-dwarf-verify dwdump dll1 "lld-link /debug:dwarf single-obj DLL + llvm-dwarfdump --verify")
+                     (chk nil "lld-link /debug:dwarf single-obj DLL" (s/trim (at lk1 2))))
+                   (if (fx= (at lk2 0) 0)
+                     (check-dwarf-verify dwdump dll2 "lld-link /debug:dwarf multi-obj DLL + llvm-dwarfdump --verify")
+                     (chk nil "lld-link /debug:dwarf multi-obj DLL" (s/trim (at lk2 2))))))))
          (c10 (if (or (equal wine "") (equal lld ""))
                 (skp "Win64 lazy static-quote runtime unpack under wine"
                   (if (equal wine "") "wine not found" "lld-link not found"))
@@ -437,6 +531,7 @@
   (let* ((cwd (sh/cwd))
          (repo (sh/getenv-or "ALIEN_REPO" (if (null cwd) "." cwd)))
          (alien (cat repo "/build/alien"))
+         (comp (cat repo "/build/alien-compiler"))
          (tmp0 (sh/getenv-or "TMPDIR" "/tmp"))
          (mk (sh/exec-cmd (list "mktemp" "-d" "-p" (if (equal tmp0 "") "/tmp" tmp0) "alien-p4-win64.XXXXXX") ""))
          (scratch (s/trim (at mk 1)))
@@ -447,8 +542,9 @@
          (wine (first-exe (list (sh/getenv "WINE") (sh/which "wine") "/usr/bin/wine"))))
     (print "=== Win64 COFF Static-Quote DAG & Native -g DWARF Parity Suite ===")
     (let* ((r1 (test-static-quotes alien readobj objdump repo scratch))
-           (r2 (test-dwarf alien readobj dwdump lld wine repo scratch))
-           (tot (add-res r1 r2)))
+           (r2 (test-win64-hardening alien comp readobj scratch))
+           (r3 (test-dwarf alien readobj dwdump lld wine repo scratch))
+           (tot (add-res r1 (add-res r2 r3))))
       (sh/exec-cmd (list "rm" "-rf" scratch) "")
       (print (cat "=== SUMMARY: PASS=" (str (nth 0 tot)) " FAIL=" (str (nth 1 tot)) " SKIP=" (str (nth 2 tot)) " ==="))
       (if (fx> (nth 1 tot) 0) 1 0))))
