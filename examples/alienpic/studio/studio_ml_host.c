@@ -11,6 +11,7 @@
 #include "ampk_kernels.h"
 #include "ampk_format.h"
 #include "ampk_plan.h"
+#include "ampk_metal.h"
 #include "adsp_abi.h"
 #include <math.h>
 #include <stdio.h>
@@ -21,6 +22,7 @@ ADSP_DECLARE_KERNEL(adsp_studio_shutter);
 ADSP_DECLARE_KERNEL(adsp_w6_comp_lim);
 ADSP_DECLARE_KERNEL(adsp_w1_biquad8);
 ADSP_DECLARE_KERNEL(adsp_studio_delay_fb);
+ADSP_DECLARE_KERNEL(adsp_agc2_48k);
 
 /* Track 6 + Wave 2 Track 2/3 handle-table FFI entrypoints (exact signatures from ext/ml_mobile/ampk_ffi.c). */
 extern int32_t ampk_ffi_open(const char *path, uint32_t weights_mode, uint32_t max_ctx,
@@ -657,6 +659,54 @@ int main(int argc, char **argv) {
         free(raw_d);
     }
 
+    /* 4h. audio_rt Studio v11: live 48 kHz WebRTC AGC2 execution + IEEE-754 hex dump for Wasm32 parity
+     * AND ml_mobile Metal qualification table behavioral check. */
+    {
+        size_t qcnt = 0;
+        const ampk_metal_qual_entry *qt = ampk_metal_qual_table(&qcnt);
+        need(qt != NULL && qcnt == 0U, "ampk_metal_qual_table returns valid built-in empty qualification table on Linux");
+
+        need(adsp_agc2_48k_abi_version() == ADSP_ABI_VERSION_V1, "agc2_48k ABI v1");
+        uint32_t ab = adsp_agc2_48k_slab_bytes();
+        uint32_t aa = adsp_agc2_48k_slab_align();
+        need(ab > 0U && ab <= 262144U && aa >= 8U && (aa & (aa - 1U)) == 0U, "agc2_48k slab bounds");
+        uint8_t *raw_a = (uint8_t *)calloc(1, (size_t)ab + (size_t)aa);
+        need(raw_a != NULL, "alloc agc2_48k slab");
+        uintptr_t amask = (uintptr_t)(aa - 1U);
+        void *aslab = (void *)(((uintptr_t)raw_a + amask) & ~amask);
+        need(adsp_agc2_48k_init(aslab, 48000U) == ADSP_OK, "agc2_48k init 48kHz");
+        need(adsp_agc2_48k_prefault(aslab) == ADSP_OK, "agc2_48k prefault");
+        float ain[480], aprob[480], aout[480];
+        for (uint32_t i = 0; i < 480U; ++i) {
+            ain[i] = ((i & 3U) == 0U) ? 0.25f : -0.125f;
+            aprob[i] = 1.0f;
+            aout[i] = NAN;
+        }
+        const float *ains[2] = { ain, aprob };
+        float *aouts[1] = { aout };
+        /* AGC2 has 480-frame (10 ms) lookahead latency: block 1 primes state, block 2 outputs normalized audio. */
+        need(adsp_agc2_48k_process(aslab, ains, aouts, 480U) == ADSP_OK, "agc2_48k prime block (480 frames)");
+        need(adsp_agc2_48k_process(aslab, ains, aouts, 480U) == ADSP_OK, "agc2_48k active block (480 frames)");
+        float max_abs = 0.0f;
+        for (uint32_t i = 0; i < 480U; ++i) {
+            need(isfinite(aout[i]) && fabsf(aout[i]) <= 2.0f, "agc2_48k finite bounded output");
+            if (fabsf(aout[i]) > max_abs) max_abs = fabsf(aout[i]);
+        }
+        need(max_abs > 0.05f, "agc2_48k produces non-silent gain-normalized audio");
+        const char *agc2_hex = getenv("STUDIO_AGC2_HEX_OUT");
+        if (agc2_hex != NULL && agc2_hex[0] != '\0') {
+            FILE *hf = fopen(agc2_hex, "wb");
+            need(hf != NULL, "open STUDIO_AGC2_HEX_OUT");
+            for (uint32_t i = 0; i < 480U; ++i) {
+                uint32_t bits = 0;
+                memcpy(&bits, &aout[i], sizeof(bits));
+                fprintf(hf, "%08x%s", bits, (i + 1U < 480U) ? " " : "\n");
+            }
+            need(fclose(hf) == 0, "close STUDIO_AGC2_HEX_OUT");
+        }
+        free(raw_a);
+    }
+
     /* 5. Deliver classification result back into AlienTouch State via AM_EV_EFFECT_RESULT! */
     const char *tag = WORLD_NAMES[top_world];
     need(am_ios_host_send_effect_result(h, eff_id, AM_OK, code_epoch,
@@ -668,7 +718,7 @@ int main(int argc, char **argv) {
          "AlienTouch UI updated atomically to Mars");
 
     am_ios_host_destroy(h);
-    printf("[PASS] AlienPic Studio v9 E2E (ml_mobile tier=%s + Llama3/Qwen3/SmolLM2 sparse BPE + audio_rt shutter/comp-lim/biquad8-xfade/delay-fb): tap -> AM_EFF_NATIVE -> A8_32/Q8_0 dot (%.3f vs f32 %.3f) -> UI updated to 'Mars'\n",
+    printf("[PASS] AlienPic Studio v11 E2E (ml_mobile tier=%s + Llama3/Qwen3/SmolLM2 sparse BPE + Metal-qual + audio_rt shutter/comp-lim/biquad8-xfade/delay-fb/agc2-48k): tap -> AM_EFF_NATIVE -> A8_32/Q8_0 dot (%.3f vs f32 %.3f) -> UI updated to 'Mars'\n",
            tier->name, best_q8, best_f32);
     return 0;
 }
