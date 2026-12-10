@@ -30,11 +30,13 @@
     (secret-slot-ct-eq (sl/sealkey-id a) (sl/sealkey-id b)))
 
   ;; Deterministically wipe a SecretSlot key via DSE-immune store-rel + fence.
+  ;; Callers must discard pre-wipe SealKeyRing aliases and use the wiped ring returned by seal-keyring-wipe!.
   (def- native-wipe! ((k sl/SealKey)) -> bool
     (let ((id (sl/sealkey-id k)))
       (if (fx> id 0) (secret-slot-wipe! id) nil)))
 
-  ;; True iff the native SecretSlot handle is non-zero.
+  ;; True iff the native SecretSlot handle is non-zero (SecretSlot length probes trap on wiped slots, so
+  ;; SealKeyRing.wiped tracks liveness on the returned ring without probing a wiped SecretSlot).
   (def- native-live-p ((k sl/SealKey)) -> bool
     (fx> (sl/sealkey-id k) 0))
 
