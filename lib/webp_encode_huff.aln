@@ -1076,18 +1076,23 @@
            ((s4 !i64-vec) (cc-alpha-delta! lut s3 (fx+ oa 1048) (fx+ ob 1048) 256 a3 b3)))
       (cc-alpha-delta! lut s4 (fx+ oa 1304) (fx+ ob 1304) 40 a4 b4)))
 
-  ;; Finds pair (a, b) with 0 <= a < b < nk minimizing cluster-pair-delta!, storing (ba, bb, bd) in cstate[43169..43171].
+  ;; Finds pair (a, b) with 0 <= a < b < nk minimizing cluster-pair-delta!, debiting rem (stored in cstate[43172]).
   (def- find-best-pair! ((lut str) (cstate !i64-vec) (nk i64) (gsz i64) (a i64) (b i64)
-                         (ba i64) (bb i64) (bd i64)) -> !i64-vec
+                         (ba i64) (bb i64) (bd i64) (rem i64)) -> !i64-vec
     (cond
-      ((fx>= a (fx- nk 1)) (i64-vec-set (i64-vec-set (i64-vec-set cstate 43169 ba) 43170 bb) 43171 bd))
-      ((fx>= b nk) (find-best-pair! lut cstate nk gsz (fx+ a 1) (fx+ a 2) ba bb bd))
+      ((fx<= rem 0) (i64-vec-set cstate 43172 rem))
+      ((fx>= a (fx- nk 1))
+       (i64-vec-set (i64-vec-set (i64-vec-set (i64-vec-set cstate 43169 ba) 43170 bb) 43171 bd) 43172 rem))
+      ((fx>= b nk) (find-best-pair! lut cstate nk gsz (fx+ a 1) (fx+ a 2) ba bb bd rem))
       (t
-       (let* (((s1 !i64-vec) (cluster-pair-delta! lut cstate a b gsz))
-              (d (i64-vec-ref s1 43168)))
-         (if (fx< d bd)
-           (find-best-pair! lut s1 nk gsz a (fx+ b 1) a b d)
-           (find-best-pair! lut s1 nk gsz a (fx+ b 1) ba bb bd))))))
+       (let ((rem1 (fx- rem 1344)))
+         (if (fx< rem1 0)
+           (i64-vec-set cstate 43172 rem1)
+           (let* (((s1 !i64-vec) (cluster-pair-delta! lut cstate a b gsz))
+                  (d (i64-vec-ref s1 43168)))
+             (if (fx< d bd)
+               (find-best-pair! lut s1 nk gsz a (fx+ b 1) a b d rem1)
+               (find-best-pair! lut s1 nk gsz a (fx+ b 1) ba bb bd rem1))))))))
 
   ;; Adds cluster b into cluster a in place, then moves last cluster (nk - 1) into slot b if b < nk - 1.
   (def- merge-clusters-in! ((cstate !i64-vec) (oa i64) (ob i64) (ol i64) (move? bool) (i i64) (n i64)) -> !i64-vec
@@ -1109,23 +1114,31 @@
           ((fx= k last) (remap-meta! (i32-vec-set meta i (fxor -16777216 (fxshl b 8))) (fx+ i 1) nmeta a b last))
           (t (remap-meta! meta (fx+ i 1) nmeta a b last))))))
 
-  ;; Bottom-up greedy pairwise merge consolidating fragmented clusters whenever delta < merge-thresh.
+  ;; Bottom-up greedy pairwise merge consolidating fragmented clusters whenever delta < merge-thresh, debiting rem.
   (def- consolidate-clusters! ((lut str) (cstate !i64-vec) (meta !i32-vec) (nmeta i64)
                                (nk i64) (gsz i64) (merge-thresh i64) (rem i64)) -> MetaRes
-    (if (fx<= nk 1)
-      (make-metares nk (unpack-clusters cstate 0 nk nil) meta rem)
-      (let* (((s1 !i64-vec) (find-best-pair! lut cstate nk gsz 0 1 0 1 1152921504606846975))
-             (ba (i64-vec-ref s1 43169))
-             (bb (i64-vec-ref s1 43170))
-             (bd (i64-vec-ref s1 43171)))
-        (if (fx>= bd merge-thresh)
-          (make-metares nk (unpack-clusters s1 0 nk nil) meta rem)
-          (let* ((last (fx- nk 1))
-                 (mv (not (fx= bb last)))
-                 ((s2 !i64-vec) (merge-clusters-in! s1 (fx* ba 1344) (fx* bb 1344) (fx* last 1344) mv 0 1344))
-                 ((s3 !i64-vec) (merge-clusters-in! s2 (fx+ 43008 (fx* ba 5)) (fx+ 43008 (fx* bb 5)) (fx+ 43008 (fx* last 5)) mv 0 5))
-                 ((m1 !i32-vec) (remap-meta! meta 0 nmeta ba bb last)))
-            (consolidate-clusters! lut s3 m1 nmeta last gsz merge-thresh rem))))))
+    (cond
+      ((fx<= rem 0) (make-metares -1 (vec) (i32-vec-make 0 0) rem))
+      ((fx<= nk 1) (make-metares nk (unpack-clusters cstate 0 nk nil) meta rem))
+      (t
+       (let* (((s1 !i64-vec) (find-best-pair! lut cstate nk gsz 0 1 0 1 1152921504606846975 rem))
+              (rem1 (i64-vec-ref s1 43172)))
+         (if (fx<= rem1 0)
+           (make-metares -1 (vec) (i32-vec-make 0 0) rem1)
+           (let ((ba (i64-vec-ref s1 43169))
+                 (bb (i64-vec-ref s1 43170))
+                 (bd (i64-vec-ref s1 43171)))
+             (if (fx>= bd merge-thresh)
+               (make-metares nk (unpack-clusters s1 0 nk nil) meta rem1)
+               (let ((rem2 (fx- rem1 (fx+ 1349 nmeta))))
+                 (if (fx< rem2 0)
+                   (make-metares -1 (vec) (i32-vec-make 0 0) rem2)
+                   (let* ((last (fx- nk 1))
+                          (mv (not (fx= bb last)))
+                          ((s2 !i64-vec) (merge-clusters-in! s1 (fx* ba 1344) (fx* bb 1344) (fx* last 1344) mv 0 1344))
+                          ((s3 !i64-vec) (merge-clusters-in! s2 (fx+ 43008 (fx* ba 5)) (fx+ 43008 (fx* bb 5)) (fx+ 43008 (fx* last 5)) mv 0 5))
+                          ((m1 !i32-vec) (remap-meta! meta 0 nmeta ba bb last)))
+                     (consolidate-clusters! lut s3 m1 nmeta last gsz merge-thresh rem2)))))))))))
 
   ;; Streams tile bands across ty = 0..th-1, clustering into at most 32 Huffman groups in place, then consolidates.
   (def- meta-bands-go! ((lut str) (tok-a i32-vec) (tok-b i32-vec) (ntok i64) (w i64) (h i64)
