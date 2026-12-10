@@ -34,7 +34,7 @@
          emit-call-fn emit-err-check emit-err-tbz emit-err-w1 emit-br-trap-inv emit-br-trap-ovf
          emit-charge-work1
          emit-trap emit-bool-box emit-br-falsy emit-br-truthy emit-sp-adj emit-save-base
-         emit-save-regs emit-restore-regs emit-ctx-trap-w emit-err-stub emit-cold-stubs
+         emit-save-regs emit-restore-regs emit-ctx-trap-w emit-err-stub emit-cold-stubs emit-cold-stubs-leaf
          build-lfix-map build-lfix-map-checked apply-patches shift-trelocs shift-fcalls merge-shifted-labels
          merge-lbl-keys shift-lfix pool-arena-bytes emit-vtable-wrapper build-fcall-map build-fcall-map-checked
          collect-used-stubs intern-stub-relocs append-stubs emit-signed-const-divmod emit-inline-entry
@@ -553,6 +553,43 @@
                (w1 (emit-w w0 (enc/ins-str-x 31 19 12)))
                (w2 (emit-ctx-trap-w w1 (p/AM-ERR-FUEL))))
           (emit-b w2 1)))))
+
+  ;; Leaf-frame-elided trap helper: stores *err, records sticky ctx->trap without BL
+  ;; (preserving x30 and zero stack traffic), sets x0=AM_NIL, w1=1, and returns via RET.
+  (def- emit-leaf-trap-ret ((st FnEmit) (code i64)) -> FnEmit
+    (let* ((skip-lbl (fnemit-next-lbl st))
+           (s0 (make-fnemit (fnemit-words-rev st) (fnemit-wlen st) (fnemit-base-widx st)
+                            (+ skip-lbl 1) (fnemit-labels st) (fnemit-lfix st)
+                            (fnemit-fcalls st) (fnemit-trelocs st)
+                            (fnemit-cur-slot st) (fnemit-max-slot st)
+                            (fnemit-reg-mask st) (fnemit-used-regs st) (fnemit-cold-flags st)
+                            (fnemit-nparams st) (fnemit-pool st)))
+           (s1 (emit-imm64 s0 9 code))
+           (s2 (emit-w s1 (enc/ins-str-w 9 20 0)))
+           (s3 (emit-w s2 (enc/ins-ldr-w 10 19 27)))
+           (s4 (emit-cbnz s3 10 nil skip-lbl))
+           (s5 (emit-w s4 (enc/ins-str-w 9 19 27)))
+           (s6 (bind-lbl s5 skip-lbl))
+           (s7 (emit-w s6 (enc/ins-movz 0 1 0)))
+           (s8 (emit-w s7 (enc/ins-movz 1 1 0))))
+      (emit-w s8 (enc/ins-ret 30))))
+
+  ;; Cold trap stubs for leaf-frame-elided functions (zero BLs -> x30 untouched).
+  (def emit-cold-stubs-leaf ((st FnEmit) (flags i64)) -> FnEmit
+    (let* ((s1 (if (= (fxand flags 1) 0)
+                 st
+                 (let* ((u0 (bind-lbl st 3))
+                        (u1 (emit-w u0 (enc/ins-movz 0 1 0)))
+                        (u2 (emit-w u1 (enc/ins-movz 1 1 0))))
+                   (emit-w u2 (enc/ins-ret 30)))))
+           (s2 (if (= (fxand flags 2) 0) s1 (emit-leaf-trap-ret (bind-lbl s1 4) (p/AM-ERR-INVALID))))
+           (s3 (if (= (fxand flags 4) 0) s2 (emit-leaf-trap-ret (bind-lbl s2 5) (p/AM-ERR-OVERFLOW))))
+           (s4 (if (= (fxand flags 8) 0) s3 (emit-leaf-trap-ret (bind-lbl s3 10) (p/AM-ERR-DIV-ZERO))))
+           (s5 (emit-leaf-trap-ret (emit-w (bind-lbl s4 7) (enc/ins-str-x 31 19 11)) (p/AM-ERR-FUEL)))
+           (s6 (emit-leaf-trap-ret (bind-lbl s5 8) (p/AM-ERR-STACK))))
+      (if (= (fxand flags 64) 0)
+        s6
+        (emit-leaf-trap-ret (emit-w (bind-lbl s6 12) (enc/ins-str-x 31 19 12)) (p/AM-ERR-FUEL)))))
 
   (def- disp-in-range? ((d i64) (lo i64) (hi i64)) -> bool
     (and (>= d lo) (<= d hi)))
