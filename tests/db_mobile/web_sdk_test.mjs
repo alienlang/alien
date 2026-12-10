@@ -2200,4 +2200,155 @@ await test('Live Wasm32 E2E: two-replica CRDT syncCreateGroup/syncJoin/syncPass/
   await AlienDBMobile.destroy('SyncRepB', { host });
 });
 
+await test('Adversarial regression: Web protected-file delete refusal, raw maintain guard, manifest-fail keeps segment, close flush-fail rejects', async () => {
+  const opfs = new MockOpfs();
+  const host = new AlienDBWorkerHost({
+    storage: opfs.storageProvider,
+    locks: opfs.locks,
+    randomBytes: makeDetRng(951),
+    wasmModules: { core: coreWasmMod },
+    reqBufBytes: 1024 * 1024,
+    respBufBytes: 1024 * 1024,
+  });
+
+  await AlienDBMobile.create({ name: 'AdvWebDb', profile: 'core', durabilityMode: 'normal', tables: NOTES_SCHEMA, host });
+  const db = await AlienDBMobile.open({ name: 'AdvWebDb', profile: 'core', host });
+
+  // 1. Raw maintain([1n, ...]) and maintain([2n, ...]) must be rejected!
+  await assert.rejects(
+    () => db.maintain([1n, 1n, 1000n]),
+    (err) => err instanceof AlienDBError && err.code === 'bad-arg',
+    'raw maintain action 1 must reject with bad-arg',
+  );
+  await assert.rejects(
+    () => db.maintain([2n, 2n, new Uint8Array(8)]),
+    (err) => err instanceof AlienDBError && err.code === 'bad-arg',
+    'raw maintain action 2 must reject with bad-arg',
+  );
+
+  // 2. OpfsSession.deleteFile must refuse manifest.0, manifest.1, genesis.adms, .lock, and activeLogName!
+  const dbRec = host.getDbInternalForTest(db.dbId);
+  assert.ok(dbRec && dbRec.session, 'worker dbRec must exist');
+  for (const prot of ['manifest.0', 'manifest.1', 'genesis.adms', '.lock', '.stable', '.destroying', dbRec.activeLogName]) {
+    await assert.rejects(
+      () => dbRec.session.deleteFile(prot),
+      (err) => err instanceof AlienDBError && err.code === 'bad-arg',
+      `deleteFile must refuse protected file ${prot}`,
+    );
+  }
+
+  // 3. Manifest write failure during maintainCheckpoint MUST NOT delete the newly written segment!
+  await db.write(
+    [{ kind: 'insert', tableId: 1n, row: { pk: 1n, values: [1n, 'keep-seg', 10n] } }],
+    { explicitFlush: true },
+  );
+  const origWriteManifest = dbRec.session.writeManifestSlot.bind(dbRec.session);
+  dbRec.session.writeManifestSlot = async () => {
+    throw new AlienDBError('persist-failed', 'injected ambiguous manifest failure');
+  };
+  await assert.rejects(
+    () => db.maintainCheckpoint(),
+    (err) => err instanceof AlienDBError && err.code === 'persist-failed',
+    'maintainCheckpoint must reject on manifest failure',
+  );
+  dbRec.session.writeManifestSlot = origWriteManifest;
+  const filesAfterManifestFail = await dbRec.session.listEngineFiles();
+  assert.ok(
+    filesAfterManifestFail.some((f) => /^seg-[0-9]+-[0-9]+\.adms$/.test(f)),
+    `newly written checkpoint segment must NOT be deleted on ambiguous manifest failure (files=${filesAfterManifestFail.join(',')})`,
+  );
+  await db.close();
+  await AlienDBMobile.destroy('AdvWebDb', { host });
+
+  // 4. Close-time flush failure in normal mode must emit durability-lost AND reject close() with durability-lost!
+  await AlienDBMobile.create({ name: 'AdvCloseFailDb', profile: 'core', durabilityMode: 'normal', tables: NOTES_SCHEMA, host });
+  const db2 = await AlienDBMobile.open({ name: 'AdvCloseFailDb', profile: 'core', host });
+  const sub = db2.subscribe({ targetTableIds: [1n], query: { tableId: 1n } });
+  const receivedEvents = [];
+  const subPump = (async () => {
+    for await (const ev of sub) {
+      receivedEvents.push(ev);
+    }
+  })();
+
+  await db2.write([{ kind: 'insert', tableId: 1n, row: { pk: 7n, values: [7n, 'unflushed-normal', 77n] } }]);
+  const db2Rec = host.getDbInternalForTest(db2.dbId);
+  const origFlushFile = db2Rec.session.flushFile.bind(db2Rec.session);
+  db2Rec.session.flushFile = async () => {
+    throw new AlienDBError('persist-failed', 'injected close flush failure');
+  };
+  await assert.rejects(
+    () => db2.close(),
+    (err) => err instanceof AlienDBError && err.code === 'durability-lost',
+    'close() must reject with durability-lost on close-time flush failure',
+  );
+  db2Rec.session.flushFile = origFlushFile;
+  await subPump;
+  assert.ok(
+    receivedEvents.some((ev) => ev.type === 'durability-lost'),
+    'close-time flush failure must emit durability-lost to live observers',
+  );
+  await AlienDBMobile.destroy('AdvCloseFailDb', { host });
+});
+
+await test('Live Wasm32 E2E: full profile search + vector queries survive maintainCheckpoint -> close -> reopen', async () => {
+  const opfs = new MockOpfs();
+  const host = new AlienDBWorkerHost({
+    storage: opfs.storageProvider,
+    locks: opfs.locks,
+    randomBytes: makeDetRng(952),
+    wasmModules: { full: fullWasmMod },
+    reqBufBytes: 1024 * 1024,
+    respBufBytes: 1024 * 1024,
+  });
+
+  await AlienDBMobile.create({ name: 'FullCkptReopenDb', profile: 'full', durabilityMode: 'full', tables: NOTES_SCHEMA, host });
+  const db = await AlienDBMobile.open({ name: 'FullCkptReopenDb', profile: 'full', host });
+
+  await db.write([
+    { kind: 'insert', tableId: 1n, row: { pk: 1n, values: [1n, 'quantum vector engine', 10n] } },
+    { kind: 'insert', tableId: 1n, row: { pk: 2n, values: [2n, 'solar wind turbine', 20n] } },
+  ]);
+  await db.maintain([10n, 1n, 1n, [[1n, 1.5]], false, 0n, false]);
+  await db.maintain([20n, 100n, 2n, 4n, 1048576n, 1n]);
+  await db.maintain([21n, 100n, 1n, [1.0, 0.0, 0.0, 0.0], 1n, 0n]);
+  await db.maintain([21n, 100n, 2n, [0.0, 1.0, 0.0, 0.0], 2n, 0n]);
+
+  // Flush & encode search (act 11 + 13) and encode vector (act 25), then maintainCheckpoint -> close -> reopen!
+  await db.maintain([11n, 1n]);
+  const [sGen, sNextSegId, sPairs] = await db.maintain([13n, 1n]);
+  const [admvBytes] = await db.maintain([25n, 100n]);
+  assert.ok(Array.isArray(sPairs) && sPairs.length === 1, 'encoded search segment pairs');
+  assert.ok(admvBytes instanceof Uint8Array && admvBytes.length > 0, 'encoded ADMV vector bytes');
+
+  const ck = await db.maintainCheckpoint();
+  assert.ok(ck.segmentName && ck.segmentName.startsWith('seg-1-'), `full checkpoint wrote ADMS segment, got ${ck.segmentName}`);
+  await db.close();
+
+  const db2 = await AlienDBMobile.open({ name: 'FullCkptReopenDb', profile: 'full', host });
+  assert.deepEqual(await db2.get(1n, 1n), { pk: 1n, values: [1n, 'quantum vector engine', 10n] });
+
+  // Restore search & vector sidecars and execute LIVE search + vectorSearch!
+  await db2.maintain([10n, 1n, 1n, [[1n, 1.5]], false, 0n, false]);
+  await db2.maintain([14n, 1n, sGen, sNextSegId, sPairs]);
+  await db2.maintain([26n, 100n, 1048576n, admvBytes, 1n]);
+
+  const sRes = await db2.search({ tableId: 1n, query: 'quant', k: 5n, allPrefix: true });
+  assert.equal(sRes.hits.length, 1);
+  assert.equal(sRes.hits[0].pk, 1n);
+
+  const vHits = await db2.vectorSearch({
+    structId: 100n,
+    vector: [0.95, 0.05, 0.0, 0.0],
+    k: 2n,
+    efSearch: 16n,
+    exact: true,
+  });
+  assert.equal(vHits.length, 2);
+  assert.equal(vHits[0].pk, 1n);
+
+  await db2.close();
+  await AlienDBMobile.destroy('FullCkptReopenDb', { host });
+});
+
 console.log(`[PASS] web_sdk_test.mjs: all ${passed} test suites passed`);
