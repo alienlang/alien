@@ -517,6 +517,7 @@ static int exec_lstm(const ampk_model *m, uint32_t fl, const uint32_t *v, uint32
 
 typedef struct {
     const ampk_model *m;
+    const float *q_fixed; /* non-NULL: the single query row of a POOL attention probe (vision) */
     uint32_t v_q;
     uint32_t v_k;
     uint32_t v_v;
@@ -542,7 +543,7 @@ static int full_attn_worker(void *p, uint32_t tid, uint32_t begin, uint32_t end)
     for (uint32_t item = begin; item < end; item++) {
         uint32_t row = item / kvh;
         uint32_t kh = item % kvh;
-        const float *q_row = (const float *)(const void *)ampk_view_buf_row(m, c->v_q, row);
+        const float *q_row = c->q_fixed ? c->q_fixed : (const float *)(const void *)ampk_view_buf_row(m, c->v_q, row);
         float *out_row = (float *)(void *)ampk_view_buf_row(m, c->v_out, row);
         for (uint32_t qi = 0u; qi < qpk; qi++) {
             uint32_t qh = kh * qpk + qi;
@@ -593,12 +594,19 @@ static int full_attn_worker(void *p, uint32_t tid, uint32_t begin, uint32_t end)
     return AMPK_OK;
 }
 
-/* Op 20 (mode 1): full-mode F32 ATTN over Q, K, V buffer views. */
-static int exec_full_attn(const ampk_model *m, const uint32_t *v, float scale) {
+/* Full-mode F32 attention of `rows` query rows (or one fixed query row, q_fixed) over the T_src key and value
+ * rows of buffer views: op 20 mode 1 (Whisper and vision encoders) and the vision POOL attention probe. */
+int ampk_full_attn(const ampk_model *m, uint32_t v_q, const float *q_fixed, uint32_t v_k, uint32_t v_v,
+                   uint32_t v_out, uint32_t rows, float scale) {
     uint32_t t_src = ampk_meta32(&m->pi, AMPK_M_T_SRC);
     uint32_t kvh = ampk_meta32(&m->pi, AMPK_M_KV_HEADS);
-    full_attn_ctx c = {m, v[0], v[1], v[2], v[3], t_src, scale};
-    return ampk_run_par(m, t_src * kvh, full_attn_worker, &c);
+    full_attn_ctx c = {m, q_fixed, v_q, v_k, v_v, v_out, t_src, scale};
+    return ampk_run_par(m, rows * kvh, full_attn_worker, &c);
+}
+
+/* Op 20 (mode 1): full-mode F32 ATTN over Q, K, V buffer views. */
+static int exec_full_attn(const ampk_model *m, const uint32_t *v, float scale) {
+    return ampk_full_attn(m, v[0], NULL, v[1], v[2], v[3], ampk_meta32(&m->pi, AMPK_M_T_SRC), scale);
 }
 
 /* Closed-form ENCODER_KV strides matching Appendix A.6 and theorem B35. */

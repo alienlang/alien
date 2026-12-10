@@ -18,6 +18,7 @@
 #include "ampk_plan.h"
 #include "ampk_speech_abi.h"
 #include "ampk_validate.h"
+#include "ampk_vision_abi.h"
 
 /* Text state machine states (Section 7.2). */
 enum {
@@ -68,6 +69,7 @@ typedef struct {
     uint64_t vocab_idx_size;
     uint64_t meta_off, tensors_off, plan_off, memplan_off, tok_off;
     uint64_t wasm_ingress_off, wasm_ingress_size;
+    uint64_t vis_ws_off, vis_ws_size; /* vision resize workspace in Region 4 (0 size for other kinds) */
     uint32_t eff_ctx;
     uint32_t eff_threads;
 } ampk_layout;
@@ -148,6 +150,8 @@ struct ampk_model {
     uint32_t audio_op_count;
     uint32_t vad_first_op;
     uint32_t vad_op_count;
+    uint32_t image_first_op;
+    uint32_t image_op_count;
     uint32_t enc_state;
     ampk_whisper_meta wm;
     uint8_t *wasm_ingress_ptr;
@@ -155,6 +159,7 @@ struct ampk_model {
     uint32_t wasm_max_input;
     uint32_t wasm_ingress_valid;
     int32_t ffi_tok_count;
+    int32_t ffi_emb_dim;
     /* Metal backend state (Sections 6.3, 7.3 step 9, 8.4). */
     void *metal_ctx;
     uint32_t metal_active;
@@ -275,6 +280,20 @@ int ampk_exec_logit_rules(ampk_model *m, uint32_t total_len);
 int ampk_exec_cross_attn(const ampk_model *m, const uint32_t *v, uint32_t layer, float scale, uint32_t n);
 int ampk_exec_audio_encode(ampk_model *m);
 int ampk_exec_vad_step(ampk_model *m);
+int ampk_full_attn(const ampk_model *m, uint32_t v_q, const float *q_fixed, uint32_t v_k, uint32_t v_v,
+                   uint32_t v_out, uint32_t rows, float scale);
+
+/* Vision (ampk_ops_vision.c; weak fallbacks in ampk_run.c for builds without AMPK_VISION_STRONG). A row provider
+ * returns source row y (3 * w bytes), decoding it into `scratch` (3 * 4096 bytes) when it has no direct pointer;
+ * the resize requests each needed row exactly once, in ascending order. */
+typedef const uint8_t *(*ampk_img_row_fn)(void *ctx, uint32_t y, uint8_t *scratch);
+int ampk_exec_image_embed(ampk_model *m, const uint8_t *rgb8, size_t len, int32_t w, int32_t h, int32_t stride,
+                          const float **out_embedding, int32_t *out_dim, ampk_err *e);
+int ampk_image_embed_rows(ampk_model *m, ampk_img_row_fn row, void *ctx, int32_t w, int32_t h,
+                          const float **out_embedding, int32_t *out_dim, ampk_err *e);
+int ampk_vis_resize(uint32_t arch, uint32_t s, uint8_t *ws, uint64_t ws_size, ampk_img_row_fn row, void *ctx,
+                    uint32_t w, uint32_t h, uint8_t *out);
+int ampk_exec_image_encode(ampk_model *m);
 
 /* Sampler core (ampk_sample.c), executed under ampk_fenv_call.
  * Validation helper is static inline so it is never exported outside the library and never

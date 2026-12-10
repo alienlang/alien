@@ -11,7 +11,7 @@
 (module ml_mobile.rt
   (export rt-open rt-close rt-prefill rt-append rt-sample rt-decode rt-sample-bits rt-decode-bits
           rt-reset rt-vocab rt-logit-bits rt-token-bytes rt-tokenize rt-audio-encode rt-vad-step
-          rt-vad-reset rt-last-error)
+          rt-vad-reset rt-image-embed rt-last-error)
 
   (extern-c c-open "ampk_ffi_open"
             ((path c-str) (wmode u32) (max-ctx u32) (threads u32) (ceil u64) (no-avail u32)) -> i32)
@@ -36,6 +36,8 @@
   (extern-c c-audio-encode-hex "ampk_ffi_audio_encode_hex" ((h i32) (hex c-str) (n i32)) -> i32)
   (extern-c c-vad-step-hex "ampk_ffi_vad_step_hex" ((h i32) (hex c-str)) -> i64)
   (extern-c c-vad-reset "ampk_ffi_vad_reset" ((h i32)) -> i32)
+  (extern-c c-image-embed-hex "ampk_ffi_image_embed_hex" ((h i32) (hex c-str) (w i32) (ht i32)) -> i32)
+  (extern-c c-embed-bits "ampk_ffi_embed_bits" ((h i32) (idx i32)) -> i64)
   (extern-c c-set-arg-err "ampk_ffi_set_arg_err" () -> i32)
   (extern-c c-last-err "ampk_ffi_last_err" () -> i32)
   (extern-c c-last-err-len "ampk_ffi_last_err_len" () -> i32)
@@ -196,6 +198,33 @@
   ;; Reset Silero VAD v5 recurrent state; returns 0 on success or `-err_code` < 0.
   (def rt-vad-reset ((h i64)) -> i64 !ffi
     (if (pos-i31-ok h) (c-vad-reset h) (c-set-arg-err)))
+
+  ;; Encode RGB8 bytes s[i .. n) as packed lowercase ASCII hex (2 chars per byte, NUL-free for c-str).
+  (def- bytes-hex ((s0 str) (i i64) (n i64) (acc (list str))) -> str
+    (if (fx>= i n)
+      (bytes-concat (reverse acc))
+      (let* ((b (byte s0 i)) (hi (fxshr b 4)) (lo (fxand b 15)))
+        (bytes-hex s0 (fx+ i 1) n (cons (sub "0123456789abcdef" lo (fx+ lo 1))
+                                        (cons (sub "0123456789abcdef" hi (fx+ hi 1)) acc))))))
+
+  ;; Collect embedding values 0 .. n - 1 as unsigned binary32 bit patterns, failing closed on a C error.
+  (def- collect-embed-bits ((h i64) (i i64) (n i64) (acc (list i64))) -> (? (list i64)) !ffi
+    (if (fx>= i n)
+      (reverse acc)
+      (let ((b (c-embed-bits h i)))
+        (if (fx< b 0) nil (collect-embed-bits h (fx+ i 1) n (cons b acc))))))
+
+  ;; Embed a tightly packed w x h RGB8 image (3 * w * h bytes, row-major); returns (dim . binary32 bit patterns of
+  ;; the L2-normalized embedding) on success, or (-err_code . nil) on failure (inspect `rt-last-error`).
+  (def rt-image-embed ((h i64) (rgb str) (w i64) (ht i64)) -> (pair i64 (list i64)) !ffi
+    (if (or (not (pos-i31-ok h)) (fx< w 1) (fx< ht 1) (fx> w 4096) (fx> ht 4096)
+            (not (fx= (len rgb) (fx* 3 (fx* w ht)))))
+      (cons (c-set-arg-err) nil)
+      (let ((dim (c-image-embed-hex h (bytes-hex rgb 0 (len rgb) nil) w ht)))
+        (if (fx< dim 0)
+          (cons dim nil)
+          (let ((bits (collect-embed-bits h 0 dim nil)))
+            (if (null bits) (cons (c-set-arg-err) nil) (cons dim bits)))))))
 
   ;; Gather thread-local error message bytes via fixnum-only FFI (zero raw pointers).
   (def- collect-err-bytes ((i i64) (n i64) (acc (list str))) -> str !ffi

@@ -10,6 +10,8 @@
 (import ml_mobile.gguf_stream :as gs)
 (import ml_mobile.packer_plan :as pp)
 (import ml_mobile.packer_speech :as ps)
+(import ml_mobile.packer_vision :as pv)
+(import ml_mobile.safetensors_stream :as st)
 (import ml_mobile.ref_numerics :as rn)
 (import mlm_test_common :as tc)
 (import sh :as sh)
@@ -191,7 +193,16 @@
       (progn (write-file w-path (cdr wp)) (write-file v-path (cdr vp)) (cons t (cons w-path v-path)))
       (cons nil (cons (cat (cdr wp) (cdr vp)) "")))))
 
-;; Build and run ampk_jni_test (text, plus Whisper + VAD speech entry points) and the recording imageEmbed extent
+;; Pack the synthetic CLIP tower (32 x 32 image, 16 patches + class token, Q8_0 layout 1) the JNI imageEmbed checks
+;; drive; returns (ok . path) or (nil . reason).
+(def- build-vision-fixture ((dir str)) -> (pair bool str) !fs
+  (let* ((f (pv/build-synth-vision-safetensors (pv/make-viscfg 8 64 1 2 128 32 8 32) "F32" 5))
+         (h (cdr (cdr (st/st-parse-header f))))
+         (r (if (null h) (cons nil "vision safetensors parse failed") (pv/pack-safetensors-vision 8 h (st/st-buf-reader f) 2 8 1 2)))
+         (path (cat dir "/jni_vision.ampk")))
+    (if (car r) (progn (write-file path (cdr r)) (cons t path)) r)))
+
+;; Build and run ampk_jni_test (text, plus Whisper + VAD speech and vision entry points) and the recording imageEmbed extent
 ;; probe across clang, UBSan-trap, and gcc.
 (def- check-jni-suite ((dir str) (liba str) (model-path str)) -> (pair i64 i64) (!io !fs !fs-ro !exec)
   (let ((cl (sh/sys-which "clang")) (gc (sh/sys-which "gcc")))
@@ -206,16 +217,18 @@
                 (_ (write-file uni-path (read-file model-path)))
                 (spf (build-speech-fixtures dir))
                 (wp (car (cdr spf))) (vp (cdr (cdr spf)))
+                (vif (build-vision-fixture dir)) (ip (cdr vif))
                 (c1 (sh/exec-cmd (list cl "-std=c11" "-Os" "-Wall" "-Wextra" "-Werror" "-Iext/ml_mobile"
                                        "-Itests/ml_mobile/mock_jni" (input-of "jni-shim") (input-of "jni-test")
                                        liba "-pthread" "-lm" "-o" b-cl) ""))
                 (r1 (cond ((not (car spf)) (vec 1 "" (cat "speech fixtures: " wp)))
-                          ((fx= (at c1 0) 0) (sh/exec-cmd (list b-cl uni-path wp vp) ""))
+                          ((not (car vif)) (vec 1 "" (cat "vision fixture: " ip)))
+                          ((fx= (at c1 0) 0) (sh/exec-cmd (list b-cl uni-path wp vp ip) ""))
                           (t (vec 1 "" (at c1 2)))))
                 (c2 (sh/exec-cmd (list cl "-std=c11" "-O1" "-fsanitize=undefined" "-fsanitize-trap=undefined"
                                        "-Wall" "-Wextra" "-Werror" "-Iext/ml_mobile" "-Itests/ml_mobile/mock_jni"
                                        (input-of "jni-shim") (input-of "jni-test") liba "-pthread" "-lm" "-o" b-ub) ""))
-                (r2 (if (fx= (at c2 0) 0) (sh/exec-cmd (list b-ub uni-path wp vp) "") (vec 1 "" (at c2 2))))
+                (r2 (if (fx= (at c2 0) 0) (sh/exec-cmd (list b-ub uni-path wp vp ip) "") (vec 1 "" (at c2 2))))
                 ;; Standalone recording test double proving ampk_jni forwards real backing capacity (Section 7.2).
                 (ci (sh/exec-cmd (list cl "-std=c11" "-O1" "-DAMPK_JNI_IMG_PROBE" "-fsanitize=undefined"
                                        "-fsanitize-trap=undefined" "-Wall" "-Wextra" "-Werror" "-Iext/ml_mobile"
@@ -227,7 +240,7 @@
                                          "-Itests/ml_mobile/mock_jni" (input-of "jni-shim") (input-of "jni-test")
                                          liba "-pthread" "-lm" "-o" b-gc) "")))
                 (r3 (cond ((null gc) (vec 0 "" ""))
-                          ((fx= (at c3 0) 0) (sh/exec-cmd (list b-gc model-path wp vp) ""))
+                          ((fx= (at c3 0) 0) (sh/exec-cmd (list b-gc model-path wp vp ip) ""))
                           (t (vec 1 "" (at c3 2)))))
                 (sk (if (null gc) (progn (print "[SKIP] mobile jni shim gcc: gcc not found") 1) 0)))
            (if (and (fx= (at r1 0) 0) (fx= (at r2 0) 0) (fx= (at ri 0) 0) (fx= (at r3 0) 0))
