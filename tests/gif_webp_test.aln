@@ -1439,6 +1439,27 @@
 (def webp-alloc-ctl-cc () -> str (alloc-case (photo-256) 3 nil 1))
 (def webp-alloc-cc () -> str (alloc-case (photo-256) 3 nil 1895207))
 
+;; Fills 143x1 opaque grayscale row (0..126 then 16 copies of 126) for tight max-out-bytes match-tail check.
+(def- fill-tight-cap-143! ((i i64) (buf !u8-vec)) -> !u8-vec
+  (if (fx>= i 143)
+    buf
+    (let* ((v (if (fx< i 127) i 126))
+           (o (fxshl i 2))
+           ((b1 !u8-vec) (u8-vec-set buf o v))
+           ((b2 !u8-vec) (u8-vec-set b1 (fx+ o 1) v))
+           ((b3 !u8-vec) (u8-vec-set b2 (fx+ o 2) v)))
+      (fill-tight-cap-143! (fx+ i 1) (u8-vec-set b3 (fx+ o 3) 255)))))
+
+;; Verifies constant-alpha VP8L match tail succeeds at exact tight max-out-bytes=169 (payload 138 B, RIFF 158 B).
+(def- check-vp8l-tight-match-cap () -> bool
+  (let* ((lim (c/codec-default-limits))
+         ((px !u8-vec) (fill-tight-cap-143! 0 (u8-vec-make (fx* 143 4) 0)))
+         (im (ok (img/image-make 143 1 4 8 px)))
+         (opts (webp/webp-encode-opts 0 nil t 169 0)))
+    (match (webp/webp-lossless-encode-with-opts im opts lim)
+      ((res/Ok s) (and (fx<= (len s) 169) (img/image-equal? im (ok (webp/webp-lossless-decode s)))))
+      ((res/Err _) nil))))
+
 ;; Runs all W4B-D targeted regressions: 4x match copy (dist 1..5 x len 1..17 x cache), cache-hit 2-token tile boundary
 ;; (kind 0/1/2) + bit-30 tag clearing, predictor width sweep 1..17, and consolidation/sim-cc budget regressions.
 (def- vp8l-w4b-d-regressions () -> str
@@ -1449,6 +1470,7 @@
     ((not (check-w4b-cache-tile-tag 2)) "cache-tile-2")
     ((not (check-w4b-pred-widths 1)) "pred-widths")
     ((not (check-w4b-budget-regressions)) "budget-regressions")
+    ((not (check-vp8l-tight-match-cap)) "tight-match-cap")
     (t "OK")))
 
 ;; Runs all self-contained cases with a deterministic encoder-byte digest for target parity.
