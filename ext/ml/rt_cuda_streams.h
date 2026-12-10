@@ -2007,6 +2007,8 @@ static int rt_cuda_streams_try_dispatch(RtState *st, const char *verb, char **to
         ss->events[eid] = ev;
         ss->event_used[eid] = true;
         ss->event_recorded[eid] = false;
+        ss->ev_cap_src_idx[eid] = -1;
+        ss->ev_cap_rec_seq[eid] = 0;
         snprintf(payload, payload_sz, "%d", eid);
         return 1;
     }
@@ -2135,6 +2137,11 @@ static int rt_cuda_streams_try_dispatch(RtState *st, const char *verb, char **to
             snprintf(errbuf, errsz, "EVENT_FREE expects eid");
             return -1;
         }
+        if (st->cu.is_capturing) {
+            strcpy(errcode, "ERR_INVALID_ARG");
+            snprintf(errbuf, errsz, "cannot free event during CUDA Graph capture");
+            return -1;
+        }
         RtCudaStreamsState *ss = rt_streams_ensure(st, errcode, errbuf, errsz);
         if (!ss) return -1;
         if (eid < 1 || eid >= RT_MAX_EVENTS || !ss->event_used[eid]) {
@@ -2146,6 +2153,8 @@ static int rt_cuda_streams_try_dispatch(RtState *st, const char *verb, char **to
         ss->events[eid] = NULL;
         ss->event_used[eid] = false;
         ss->event_recorded[eid] = false;
+        ss->ev_cap_src_idx[eid] = -1;
+        ss->ev_cap_rec_seq[eid] = 0;
         if (dr != CUDA_SUCCESS) {
             strcpy(errcode, "ERR_CUDA");
             snprintf(errbuf, errsz, "cuEventDestroy_v2 failed: %d", dr);
