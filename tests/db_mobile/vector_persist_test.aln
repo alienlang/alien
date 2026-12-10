@@ -1,0 +1,375 @@
+;;; Pure tests for lib/db_mobile/vector_seg.aln (`ADMV` v1 persistent HNSW snapshots + `G-HNSW` overlay):
+;;; 1. Round-trip serialize -> reopen -> bit-identical ANN & exact search parity across L2, Cosine, Dot (IP),
+;;;    dimensions 4/32/128, f32 & f64 payloads, empty snapshot, and VecShard/VecSidecar zero-rebuild reopen.
+;;; 2. Incremental post-reopen inserts (>64 chunk boundary), updates (tombstone+delta), deletes, filtered search,
+;;;    tombstone persistence across reopen, and recompaction (`admv-compact` / `admv-compact-encode`).
+;;; 3. Adversarial corruption suite (valid-CRC crafted payloads + truncated/garbage/OOB/bad-magic/bad-CRC):
+;;;    every case fails closed with VecBadSegment (code 6) and zero panics.
+;;; 4. Recall@10 >= 0.95 vs exact brute-force oracle on a deterministic 1,000-vector 64-dim dataset (live & reopened).
+;;; Pure (--caps none --strict-types). Prints 0 when every group passes, else 1-based failing group index.
+
+(import result :as res)
+(import db_mobile.vector :as vc)
+(import db_mobile.vector_seg :as vs)
+
+;; Extract VecErr code (0 when Ok).
+(def- (err-code a) ((r (res/Result a vc/VecErr))) -> i64
+  (match r ((res/Ok _) 0) ((res/Err e) (vc/vec-err-code e))))
+
+;; Deterministic 30-bit LCG step.
+(def- lcg ((s i64)) -> i64
+  (fxand (fx+ (fx* s 1103515245) 12345) 1073741823))
+
+;; Fill a deterministic pseudo-random dim-dimensional vector in [-1.0, 1.0] (tail-rec).
+(def- fill-rand-vec ((i i64) (dim i64) (seed i64) (out (!vec f64))) -> (pair (vec f64) i64)
+  (if (fx>= i dim)
+    (cons out seed)
+    (let* ((s1 (lcg seed))
+           (x (f64- (f64/ (f64 (fxmod s1 20001)) 10000.0) 1.0)))
+      (fill-rand-vec (fx+ i 1) dim s1 (vec-set out i x)))))
+
+;; Build a deterministic dataset of n vectors of dimension dim with PKs `(pk-base + i*pk-step)` (tail-rec).
+(def- mk-dataset-loop ((i i64) (n i64) (dim i64) (pk-base i64) (pk-step i64) (seed i64)
+                       (pks (!vec i64)) (vecs (!vec (vec f64))) (toks (!vec vc/VecToken)))
+    -> (values (vec i64) (vec (vec f64)) (vec vc/VecToken) i64)
+  (if (fx>= i n)
+    (values pks vecs toks seed)
+    (let* ((pr (fill-rand-vec 0 dim seed (vec-make dim 0.0)))
+           (pk (fx+ pk-base (fx* i pk-step))))
+      (mk-dataset-loop (fx+ i 1) n dim pk-base pk-step (cdr pr)
+                       (vec-set pks i pk)
+                       (vec-set vecs i (car pr))
+                       (vec-set toks i (vc/make-vectoken pk (fx+ i 1)))))))
+
+;; Compare two VecHit lists for exact PK and bit-identical f64 score equality (tail-rec).
+(def- hits-bit-eq-p ((a (list vc/VecHit)) (b (list vc/VecHit))) -> bool
+  (cond
+    ((and (null a) (null b)) t)
+    ((or (null a) (null b)) nil)
+    (t (let ((ha (car a)) (hb (car b)))
+         (if (and (fx= (vc/vechit-pk ha) (vc/vechit-pk hb))
+                  (= (f64->bits (vc/vechit-score ha)) (f64->bits (vc/vechit-score hb))))
+           (hits-bit-eq-p (cdr a) (cdr b))
+           nil)))))
+
+;; True iff pk appears in hits (tail-rec).
+(def- hits-has-pk-p ((hs (list vc/VecHit)) (pk i64)) -> bool
+  (cond ((null hs) nil) ((fx= (vc/vechit-pk (car hs)) pk) t) (t (hits-has-pk-p (cdr hs) pk))))
+
+;; Replace 4 bytes at byte offset `off` with u32 LE `val` and recompute trailing CRC32C.
+(def- patch-u32-re-crc ((raw str) (off i64) (val i64)) -> str
+  (let* ((n (len raw))
+         (w (strbuf-to-str (strbuf-push-u32! (strbuf-new 4) val)))
+         (body (cat (sub raw 0 off) (cat w (sub raw (fx+ off 4) (fx- n 4)))))
+         (crc (bytes-crc32c body 0 (len body))))
+    (cat body (strbuf-to-str (strbuf-push-u32! (strbuf-new 4) crc)))))
+
+;; Replace 1 byte at byte offset `off` with `val` and recompute trailing CRC32C.
+(def- patch-byte-re-crc ((raw str) (off i64) (val i64)) -> str
+  (let* ((n (len raw))
+         (body (cat (sub raw 0 off) (cat (bytes-byte val) (sub raw (fx+ off 1) (fx- n 4)))))
+         (crc (bytes-crc32c body 0 (len body))))
+    (cat body (strbuf-to-str (strbuf-push-u32! (strbuf-new 4) crc)))))
+
+;; Check round-trip encode -> decode -> bit-identical ANN & exact search for one (metric, dim, f64?) combo.
+(def- check-roundtrip ((metric vc/VecMetric) (dim i64) (n i64) (use-f64 bool)) -> bool
+  (bind (pks vecs toks seed1) (mk-dataset-loop 0 n dim -50 3 1337
+                                (vec-make n 0) (vec-make n (vec-make dim 0.0))
+                                (vec-make n (vc/make-vectoken 0 0)))
+    (match (vs/admv-index-build 7 2 metric dim 16 64 pks vecs toks)
+      ((res/Err _) nil)
+      ((res/Ok idx)
+       (let* ((raw (if use-f64 (vs/admv-encode-f64 idx) (vs/admv-encode idx)))
+              (q (car (fill-rand-vec 0 dim seed1 (vec-make dim 0.0)))))
+         (match (vs/admv-decode raw)
+           ((res/Err _) nil)
+           ((res/Ok idx2)
+            (let ((h-ann1 (vs/admv-search idx q 10 64 nil nil))
+                  (h-ann2 (vs/admv-search idx2 q 10 64 nil nil))
+                  (h-ex1 (vs/admv-search idx q 10 64 t nil))
+                  (h-ex2 (vs/admv-search idx2 q 10 64 t nil))
+                  (raw2 (if use-f64 (vs/admv-encode-f64 idx2) (vs/admv-encode idx2))))
+              (and (fx= (vs/admv-index-tid idx2) 7)
+                   (fx= (vs/admv-index-col-id idx2) 2)
+                   (fx= (vs/admv-index-dim idx2) dim)
+                   (fx= (vs/admv-index-live-count idx2) n)
+                   (equal raw raw2)
+                   (match h-ann1
+                     ((res/Ok a1) (match h-ann2 ((res/Ok a2) (hits-bit-eq-p a1 a2)) ((res/Err _) nil)))
+                     ((res/Err _) nil))
+                   (match h-ex1
+                     ((res/Ok e1) (match h-ex2 ((res/Ok e2) (hits-bit-eq-p e1 e2)) ((res/Err _) nil)))
+                     ((res/Err _) nil)))))))))))
+
+;; Insert vectors into a VecSidecar for shard-bridge round-trip verification (tail-rec).
+(def- put-sidecar-loop ((i i64) (n i64) (vecs (vec (vec f64))) (s vc/VecSidecar))
+    -> (res/Result vc/VecSidecar vc/VecErr)
+  (if (fx>= i n)
+    (res/Ok s)
+    (match (vc/vec-put s (fx+ i 100) (vec-ref vecs i) (vc/make-vectoken (fx+ i 100) 9))
+      ((res/Err e) (res/Err e))
+      ((res/Ok s1) (put-sidecar-loop (fx+ i 1) n vecs s1)))))
+
+;; Build token map for PKs [100..100+n-1] (tail-rec).
+(def- mk-tok-map ((i i64) (n i64) (acc (map i64 vc/VecToken))) -> (map i64 vc/VecToken)
+  (if (fx>= i n) acc (mk-tok-map (fx+ i 1) n (put acc (fx+ i 100) (vc/make-vectoken (fx+ i 100) 9)))))
+
+;; Group 1: Round-trip serialize -> reopen -> bit-identical search across L2/Cosine/Dot, dims 4/32/128, f32/f64,
+;; empty snapshot, and VecShard/VecSidecar zero-rebuild reopen.
+(def- g1-roundtrip-parity () -> bool
+  (and (check-roundtrip (vc/MetricL2) 4 64 nil)
+       (check-roundtrip (vc/MetricCosine) 4 64 nil)
+       (check-roundtrip (vc/MetricIP) 4 64 nil)
+       (check-roundtrip (vc/MetricL2) 32 80 nil)
+       (check-roundtrip (vc/MetricCosine) 32 80 t)
+       (check-roundtrip (vc/MetricIP) 32 80 nil)
+       (check-roundtrip (vc/MetricL2) 128 60 nil)
+       (check-roundtrip (vc/MetricCosine) 128 60 nil)
+       (check-roundtrip (vc/MetricIP) 128 60 nil)
+       ;; Empty snapshot round-trip.
+       (match (vs/admv-index-new 3 1 (vc/MetricL2) 16 16 64)
+         ((res/Err _) nil)
+         ((res/Ok emp)
+          (let ((raw (vs/admv-encode emp)))
+            (match (vs/admv-decode raw)
+              ((res/Err _) nil)
+              ((res/Ok emp2)
+               (and (fx= (vs/admv-index-n-nodes emp2) 0)
+                    (fx= (vs/admv-index-live-count emp2) 0)
+                    (equal raw (vs/admv-encode emp2))))))))
+       ;; VecSidecar shard -> ADMV v1 -> VecShard -> VecSidecar zero-rebuild reopen parity.
+       (bind (_pks vecs _toks seed1) (mk-dataset-loop 0 50 16 100 1 777
+                                       (vec-make 50 0) (vec-make 50 (vec-make 16 0.0))
+                                       (vec-make 50 (vc/make-vectoken 0 0)))
+         (match (vc/vec-sidecar-new (vc/MetricCosine) 16 4194304)
+           ((res/Err _) nil)
+           ((res/Ok s0)
+            (match (put-sidecar-loop 0 50 vecs s0)
+              ((res/Err _) nil)
+              ((res/Ok s1)
+               (let* ((s2 (vc/vec-delete (vc/vec-promote-delta s1) 105))
+                      (sh (car (vc/vec-sidecar-shards s2)))
+                      (tm (mk-tok-map 0 50 (map)))
+                      (raw (vs/admv-encode-shard 1 1 (vc/MetricCosine) 16 sh tm))
+                      (q (car (fill-rand-vec 0 16 seed1 (vec-make 16 0.0)))))
+                 (match (vs/admv-decode-to-shard raw 1)
+                   ((res/Err _) nil)
+                   ((res/Ok pr)
+                    (match (vc/vec-sidecar-from-shards (vc/MetricCosine) 16 4194304 (list (car pr)) (cdr pr))
+                      ((res/Err _) nil)
+                      ((res/Ok s-rec)
+                       (and (fx= (vc/vec-sidecar-live-count s-rec) 49)
+                            (null (vc/vec-sidecar-get s-rec 105))
+                            (match (vc/vec-search s2 q 10 64 nil nil)
+                              ((res/Ok h1)
+                               (match (vc/vec-search s-rec q 10 64 nil nil)
+                                 ((res/Ok h2) (hits-bit-eq-p h1 h2))
+                                 ((res/Err _) nil)))
+                              ((res/Err _) nil)))))))))))))))
+
+;; Insert incremental vectors `[i..end-1]` into `AdmvIndex` (tail-rec).
+(def- insert-inc-loop ((i i64) (end i64) (dim i64) (seed i64) (idx vs/AdmvIndex))
+    -> (res/Result (pair vs/AdmvIndex i64) vc/VecErr)
+  (if (fx>= i end)
+    (res/Ok (cons idx seed))
+    (let ((pr (fill-rand-vec 0 dim seed (vec-make dim 0.0))))
+      (match (vs/admv-insert idx i (car pr) (vc/make-vectoken i 77))
+        ((res/Err e) (res/Err e))
+        ((res/Ok idx1) (insert-inc-loop (fx+ i 1) end dim (cdr pr) idx1))))))
+
+;; Delete PKs `[lo..hi]` from `AdmvIndex` (tail-rec).
+(def- delete-range-loop ((lo i64) (hi i64) (idx vs/AdmvIndex)) -> vs/AdmvIndex
+  (if (fx> lo hi) idx (delete-range-loop (fx+ lo 1) hi (vs/admv-delete idx lo))))
+
+;; Build an allowed-PK filter keeping even PKs in `[lo..hi]` (tail-rec).
+(def- mk-even-map ((lo i64) (hi i64) (acc (map i64 bool))) -> (map i64 bool)
+  (if (fx> lo hi) acc (mk-even-map (fx+ lo 1) hi (if (fx= (fxmod lo 2) 0) (put acc lo t) acc))))
+
+;; Group 2: Incremental post-reopen inserts (>64 chunk boundary), updates, tombstones, filtered search,
+;; tombstone persistence across reopen, and recompaction (`admv-compact` / `admv-compact-encode`).
+(def- g2-incremental-overlay-and-compact () -> bool
+  (bind (pks vecs toks seed1) (mk-dataset-loop 0 120 16 1 1 2025
+                                (vec-make 120 0) (vec-make 120 (vec-make 16 0.0))
+                                (vec-make 120 (vc/make-vectoken 0 0)))
+    (match (vs/admv-index-build 2 5 (vc/MetricL2) 16 16 64 pks vecs toks)
+      ((res/Err _) nil)
+      ((res/Ok base0)
+       (match (vs/admv-decode (vs/admv-encode base0))
+         ((res/Err _) nil)
+         ((res/Ok reopened)
+          ;; Delete 10 base PKs (1..10), then persist+reopen to verify tombstone bitmap persistence!
+          (let* ((d1 (delete-range-loop 1 10 reopened))
+                 (raw-tomb (vs/admv-encode d1)))
+            (match (vs/admv-decode raw-tomb)
+              ((res/Err _) nil)
+              ((res/Ok d2)
+               ;; Insert 80 new PKs (121..200) + update 15 base PKs (11..25) + delete 5 delta PKs (121..125).
+               (match (insert-inc-loop 121 201 16 seed1 d2)
+                 ((res/Err _) nil)
+                 ((res/Ok pr1)
+                  (match (insert-inc-loop 11 26 16 (cdr pr1) (car pr1))
+                    ((res/Err _) nil)
+                    ((res/Ok pr2)
+                     (let* ((live-idx (delete-range-loop 121 125 (car pr2)))
+                            (q (car (fill-rand-vec 0 16 (cdr pr2) (vec-make 16 0.0))))
+                            (even-f (mk-even-map 1 200 (map)))
+                            (raw-cmp (vs/admv-compact-encode live-idx)))
+                       (match (vs/admv-decode raw-cmp)
+                         ((res/Err _) nil)
+                         ((res/Ok cmp-idx)
+                          (let ((t15 (vs/admv-index-token cmp-idx 15)))
+                            (and (fx= (vs/admv-index-tombstone-count d2) 10)
+                                 (fx= (vs/admv-index-live-count d2) 110)
+                                 (fx= (vs/admv-index-live-count live-idx) 185)
+                                 (fx= (vs/admv-index-delta-count live-idx) 90)
+                                 (fx= (vs/admv-index-tombstone-count live-idx) 25)
+                                 (null (vs/admv-index-get live-idx 5))
+                                 (null (vs/admv-index-get live-idx 123))
+                                 (not (null (vs/admv-index-get live-idx 15)))
+                                 (fx= (vs/admv-index-live-count cmp-idx) 185)
+                                 (fx= (vs/admv-index-delta-count cmp-idx) 0)
+                                 (fx= (vs/admv-index-tombstone-count cmp-idx) 0)
+                                 (not (null t15)) (vc/vectoken-eq t15 (vc/make-vectoken 15 77))
+                                 ;; Exact search parity before and after compaction + filtered search excludes deleted.
+                                 (match (vs/admv-search live-idx q 10 64 t nil)
+                                   ((res/Ok h1)
+                                    (match (vs/admv-search cmp-idx q 10 64 t nil)
+                                      ((res/Ok h2) (hits-bit-eq-p h1 h2))
+                                      ((res/Err _) nil)))
+                                   ((res/Err _) nil))
+                                 (match (vs/admv-search live-idx q 10 64 nil even-f)
+                                   ((res/Ok hf)
+                                    (and (fx= (len hf) 10)
+                                         (not (hits-has-pk-p hf 2))
+                                         (not (hits-has-pk-p hf 122))))
+                                   ((res/Err _) nil))))))))))))))))))))
+
+;; Group 3: Adversarial corruption suite: every malformed snapshot MUST fail closed with VecBadSegment (code 6).
+(def- g3-adversarial-corruption () -> bool
+  (bind (pks vecs toks _s) (mk-dataset-loop 0 24 8 10 2 999
+                             (vec-make 24 0) (vec-make 24 (vec-make 8 0.0))
+                             (vec-make 24 (vc/make-vectoken 0 0)))
+    (match (vs/admv-index-build 1 1 (vc/MetricCosine) 8 16 64 pks vecs toks)
+      ((res/Err _) nil)
+      ((res/Ok idx)
+       (let* ((raw (vs/admv-encode idx))
+              (n (len raw))
+              ;; Header offsets: 0=magic, 4=ver, 16=dim, 20=metric, 24=M, 28=ef, 32=ml, 36=ep, 40=n, 44=nlive,
+              ;; 48=voff, 52=goff, 56=poff, 60=toff, 64=flags, 72=utot, 76=reserved.
+              (goff (bytes-u32-at raw 52))
+              (poff (bytes-u32-at raw 56))
+              (toff (bytes-u32-at raw 60))
+              ;; Layer-0 neighbor array starts at goff + align4(24) + (24+1)*4 = goff + 24 + 100 = goff + 124.
+              (l0-off-pos (fx+ goff 24))
+              (l0-nbr-pos (fx+ l0-off-pos 100))
+              ;; Flip CRC byte without recomputing.
+              (bad-crc (cat (sub raw 0 (fx- n 1)) (bytes-byte (fxxor (char-code-at raw (fx- n 1)) 255))))
+              ;; Append 4 trailing garbage bytes and recompute valid CRC over the longer buffer.
+              (with-trail-body (cat (sub raw 0 (fx- n 4)) "JUNK"))
+              (with-trail (cat with-trail-body
+                               (strbuf-to-str (strbuf-push-u32! (strbuf-new 4)
+                                                (bytes-crc32c with-trail-body 0 (len with-trail-body))))))
+              ;; Corrupt magic with valid CRC.
+              (bad-magic (patch-u32-re-crc raw 0 1111573537))
+              ;; Bad version (2), bad metric (3), bad dim (0, 4097), bad M (1), bad ef (0), bad flags (2), reserved!=0.
+              (bad-ver (patch-u32-re-crc raw 4 2))
+              (bad-dim0 (patch-u32-re-crc raw 16 0))
+              (bad-dim-hi (patch-u32-re-crc raw 16 4097))
+              (bad-metric (patch-u32-re-crc raw 20 3))
+              (bad-m (patch-u32-re-crc raw 24 1))
+              (bad-ef (patch-u32-re-crc raw 28 0))
+              (bad-flags (patch-u32-re-crc raw 64 2))
+              (bad-resv (patch-u32-re-crc raw 76 1))
+              ;; OOB entry point (24 == n_nodes), OOB max_level (65), wrong n_live (23 with 0 tombstones).
+              (bad-ep (patch-u32-re-crc raw 36 24))
+              (bad-ml (patch-u32-re-crc raw 32 65))
+              (bad-nlive (patch-u32-re-crc raw 44 23))
+              ;; OOB neighbor ordinal (24 == n_nodes) and negative neighbor (-1).
+              (bad-nbr-hi (patch-u32-re-crc raw l0-nbr-pos 24))
+              (bad-nbr-neg (patch-u32-re-crc raw l0-nbr-pos 4294967295))
+              ;; Non-zero layer-0 offset[0].
+              (bad-l0-off0 (patch-u32-re-crc raw l0-off-pos 1))
+              ;; Corrupt vector lane: -0.0 (0x80000000), NaN (0x7FC00000), non-unit cosine (2.0 = 0x40000000).
+              (bad-neg0 (patch-u32-re-crc raw 80 2147483648))
+              (bad-nan (patch-u32-re-crc raw 80 2143289344))
+              (bad-cos-norm (patch-u32-re-crc raw 80 1073741824))
+              ;; Corrupt sorted_pk_ord (swap first two ordinals -> breaks bijection) and tombstone bit.
+              (bad-pk-ord (patch-u32-re-crc raw (fx+ poff (fx+ (fx* 24 24) 8)) 1))
+              (bad-tomb (patch-byte-re-crc raw toff 1)))
+         (and (fx= (err-code (vs/admv-decode "")) 6)
+              (fx= (err-code (vs/admv-decode (sub raw 0 40))) 6)
+              (fx= (err-code (vs/admv-decode (sub raw 0 (fx- n 8)))) 6)
+              (fx= (err-code (vs/admv-decode bad-crc)) 6)
+              (fx= (err-code (vs/admv-decode with-trail)) 6)
+              (fx= (err-code (vs/admv-decode bad-magic)) 6)
+              (fx= (err-code (vs/admv-decode bad-ver)) 6)
+              (fx= (err-code (vs/admv-decode bad-dim0)) 6)
+              (fx= (err-code (vs/admv-decode bad-dim-hi)) 6)
+              (fx= (err-code (vs/admv-decode bad-metric)) 6)
+              (fx= (err-code (vs/admv-decode bad-m)) 6)
+              (fx= (err-code (vs/admv-decode bad-ef)) 6)
+              (fx= (err-code (vs/admv-decode bad-flags)) 6)
+              (fx= (err-code (vs/admv-decode bad-resv)) 6)
+              (fx= (err-code (vs/admv-decode bad-ep)) 6)
+              (fx= (err-code (vs/admv-decode bad-ml)) 6)
+              (fx= (err-code (vs/admv-decode bad-nlive)) 6)
+              (fx= (err-code (vs/admv-decode bad-nbr-hi)) 6)
+              (fx= (err-code (vs/admv-decode bad-nbr-neg)) 6)
+              (fx= (err-code (vs/admv-decode bad-l0-off0)) 6)
+              (fx= (err-code (vs/admv-decode bad-neg0)) 6)
+              (fx= (err-code (vs/admv-decode bad-nan)) 6)
+              (fx= (err-code (vs/admv-decode bad-cos-norm)) 6)
+              (fx= (err-code (vs/admv-decode bad-pk-ord)) 6)
+              (fx= (err-code (vs/admv-decode bad-tomb)) 6)))))))
+
+;; Count how many PKs in `ann` appear in exact top-k `truth` (tail-rec).
+(def- count-overlap ((ann (list vc/VecHit)) (truth (list vc/VecHit)) (acc i64)) -> i64
+  (if (null ann)
+    acc
+    (count-overlap (cdr ann) truth
+                   (if (hits-has-pk-p truth (vc/vechit-pk (car ann))) (fx+ acc 1) acc))))
+
+;; Measure Recall@10 over `nq` deterministic queries on both live and reopened index (tail-rec).
+(def- recall-eval-loop ((live vs/AdmvIndex) (reop vs/AdmvIndex) (qi i64) (nq i64) (dim i64)
+                        (seed i64) (hits-sum i64)) -> (values bool i64)
+  (if (fx>= qi nq)
+    (values t hits-sum)
+    (let ((pr (fill-rand-vec 0 dim seed (vec-make dim 0.0))))
+      (match (vs/admv-search live (car pr) 10 64 nil nil)
+        ((res/Err _) (values nil 0))
+        ((res/Ok h-live)
+         (match (vs/admv-search reop (car pr) 10 64 nil nil)
+           ((res/Err _) (values nil 0))
+           ((res/Ok h-reop)
+            (match (vs/admv-search reop (car pr) 10 64 t nil)
+              ((res/Err _) (values nil 0))
+              ((res/Ok h-exact)
+               (if (not (hits-bit-eq-p h-live h-reop))
+                 (values nil 0)
+                 (recall-eval-loop live reop (fx+ qi 1) nq dim (cdr pr)
+                                   (fx+ hits-sum (count-overlap h-reop h-exact 0)))))))))))))
+
+;; Group 4: Recall@10 >= 0.95 vs exact brute-force oracle on deterministic 1,000-vector 64-dim dataset,
+;; plus bit-identical top-10 between live pre-snapshot index and reopened `ADMV` v1 snapshot.
+(def- g4-recall-and-reopen-parity () -> bool
+  (bind (pks vecs toks seed1) (mk-dataset-loop 0 1000 64 1 1 424242
+                                (vec-make 1000 0) (vec-make 1000 (vec-make 64 0.0))
+                                (vec-make 1000 (vc/make-vectoken 0 0)))
+    (match (vs/admv-index-build 10 1 (vc/MetricCosine) 64 16 100 pks vecs toks)
+      ((res/Err _) nil)
+      ((res/Ok live)
+       (match (vs/admv-decode (vs/admv-encode live))
+         ((res/Err _) nil)
+         ((res/Ok reop)
+          (bind (ok overlap) (recall-eval-loop live reop 0 25 64 seed1 0)
+            ;; 25 queries * 10 = 250 possible hits; >= 238 means Recall@10 >= 0.952!
+            (and ok (fx>= overlap 238)))))))))
+
+;; Entrypoint: returns 0 when all 4 groups pass, or 1-based failing group index.
+(def main () -> i64
+  (cond
+    ((not (g1-roundtrip-parity)) 1)
+    ((not (g2-incremental-overlay-and-compact)) 2)
+    ((not (g3-adversarial-corruption)) 3)
+    ((not (g4-recall-and-reopen-parity)) 4)
+    (t 0)))
