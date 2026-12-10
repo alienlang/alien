@@ -247,6 +247,19 @@ static int test_prefix_qualification(const char *q_path) {
           st.object_created == 0u && g_create_calls == 0, "tag reason 0 creates");
     ampk_close(m);
 
+    /* NULL compile_opts_tag in override entry must also fail closed with AMPK_MTL_REJ_BAD_PROFILE. */
+    oe.override_entry.compile_opts_tag = NULL;
+    ampk_metal_test_set_env_hook(&oe);
+    CHECK(ampk_open_path(q_path, &opts, &m, &err) == AMPK_OK, "null tag pref");
+    CHECK(ampk_metal_open_stats_get(m, &st) == AMPK_OK && st.fallback_reason == AMPK_MTL_REJ_BAD_PROFILE &&
+          st.object_created == 0u && g_create_calls == 0, "null tag reason 0 creates");
+    ampk_close(m);
+    /* The prefix-level check itself rejects the NULL tag (the init-level check would otherwise mask it): the
+     * preferred budget stays B_cpu instead of adding the 16 MiB Metal allowance. */
+    ampk_budget_info nt_bi;
+    CHECK(budget_for_path(q_path, &opts, &nt_bi, &err) == AMPK_OK && nt_bi.total_bytes == cpu_bi.total_bytes,
+          "null tag prefix rejects (B_metal == B_cpu)");
+
     oe.override_entry.compile_opts_tag = AMPK_MTL_COMPILE_TAG;
     oe.override_entry.allowance_bytes = 0u;
     ampk_metal_test_set_env_hook(&oe);
@@ -495,7 +508,7 @@ static int test_plan_dtype_and_reduction(const char *q_path, const char *f16_pat
     CHECK(ampk_metal_plan_eligible(&fake, &gen, NULL, &r) == 0 && r == AMPK_MTL_REJ_UNSUPPORTED_OP, "bad op");
     free(pcopy);
 
-    /* 4. Non-text kind -> AMPK_MTL_REJ_NOT_TEXT. */
+    /* 4. Non-text kind -> AMPK_MTL_REJ_NOT_TEXT; head_dim > 256 -> AMPK_MTL_REJ_REDUCTION_LEN. */
     uint8_t mcopy[AMPK_META_PREFIX_BYTES];
     memcpy(mcopy, m->pi.meta, sizeof(mcopy));
     ampk_store_u32(mcopy + AMPK_M_MODEL_KIND, AMPK_KIND_VAD);
@@ -503,10 +516,88 @@ static int test_plan_dtype_and_reduction(const char *q_path, const char *f16_pat
     fake.pi.meta = mcopy;
     CHECK(ampk_metal_plan_eligible(&fake, &gen, NULL, &r) == 0 && r == AMPK_MTL_REJ_NOT_TEXT, "non-text kind");
 
+    memcpy(mcopy, m->pi.meta, sizeof(mcopy));
+    ampk_store_u32(mcopy + AMPK_M_HEAD_DIM, 512u);
+    fake = *m;
+    fake.pi.meta = mcopy;
+    CHECK(ampk_metal_plan_eligible(&fake, &gen, NULL, &r) == 0 && r == AMPK_MTL_REJ_REDUCTION_LEN, "head_dim > 256");
+    static const uint32_t hd_case[3] = {256u, 257u, 0u};
+    for (int i = 0; i < 3; i++) {
+        memcpy(mcopy, m->pi.meta, sizeof(mcopy));
+        ampk_store_u32(mcopy + AMPK_M_HEAD_DIM, hd_case[i]);
+        fake = *m;
+        fake.pi.meta = mcopy;
+        r = AMPK_MTL_OK;
+        int ok = ampk_metal_plan_eligible(&fake, &gen, NULL, &r);
+        CHECK(i == 0 ? (r != AMPK_MTL_REJ_REDUCTION_LEN) : (ok == 0 && r == AMPK_MTL_REJ_REDUCTION_LEN),
+              "head_dim cap boundary (256 passes, 257 and 0 rejected)");
+    }
+
     ampk_close(m);
     CHECK(check_ledger_eq(0u, 0u), "dtype/reduction clean ledger");
     return 0;
 }
+
+#if !defined(__APPLE__) || (AMPK_METAL_MSL_LEN > 0u)
+/* Helper for Test 5: direct ampk_metal_init tag/overflow/span-maxbuf/zero-size guards. */
+static int test_direct_init_and_span_maxbuf(const char *q_path, const ampk_metal_test_env *oe) {
+    ampk_open_opts opts;
+    memset(&opts, 0, sizeof(opts));
+    opts.threads = 2u;
+    opts.disable_avail_check = 1u;
+    opts.memory_ceiling = 256ull * 1024ull * 1024ull;
+    opts.weights = AMPK_WEIGHTS_COPY;
+    opts.backend = AMPK_BACKEND_CPU;
+    ampk_model *m = NULL;
+    ampk_err err = {0, NULL};
+    CHECK(ampk_open_path(q_path, &opts, &m, &err) == AMPK_OK && m != NULL, "direct init checks open");
+    ampk_model fake = *m;
+    int obj_c = 0;
+    ampk_metal_qual_entry bad_tag_qe = oe->override_entry;
+    bad_tag_qe.compile_opts_tag = "fast-math";
+    CHECK(ampk_metal_init(&fake, &bad_tag_qe, &obj_c, &err) == AMPK_ERR_UNSUPPORTED &&
+          obj_c == 0 && fake.metal_stats.fallback_reason == AMPK_MTL_REJ_MSL_HASH, "direct init bad tag rejected");
+    bad_tag_qe.compile_opts_tag = NULL;
+    CHECK(ampk_metal_init(&fake, &bad_tag_qe, &obj_c, &err) == AMPK_ERR_UNSUPPORTED &&
+          obj_c == 0 && fake.metal_stats.fallback_reason == AMPK_MTL_REJ_BAD_PROFILE, "direct init null tag rejected");
+
+    fp_seq fp_ok = {{100ull << 20, 100ull << 20, 100ull << 20, 0u}, 3, 0};
+    ampk_metal_test_set_footprint_hook(fp_seq_fn, &fp_ok);
+    ampk_metal_qual_entry ov_qe = oe->override_entry;
+    ov_qe.allowance_bytes = UINT64_MAX;
+    CHECK(ampk_metal_init(&fake, &ov_qe, &obj_c, &err) == AMPK_ERR_MEMORY &&
+          fake.metal_stats.fallback_reason == AMPK_MTL_REJ_FOOTPRINT, "direct init allowance overflow rejected");
+    ampk_metal_test_set_footprint_hook(NULL, NULL);
+
+    /* Per-span maxBufferLength loop when slab <= max_buf < span_size, plus zero-size span and slab. */
+    size_t tsz = (size_t)m->pi.sec[m->pi.idx[AMPK_SEC_TENSORS]].size;
+    uint8_t *tcopy = (uint8_t *)malloc(tsz);
+    CHECK(tcopy != NULL, "malloc span tcopy");
+    memcpy(tcopy, m->tensors_sec, tsz);
+    uint32_t nt = ampk_le32(tcopy);
+    uint8_t *sp0 = tcopy + AMPK_TENSORS_HEADER + 64u * nt;
+    uint64_t big_sp = m->lay.r5_off + 65536u;
+    ampk_store_u32(sp0 + 8u, (uint32_t)(big_sp & 0xFFFFFFFFu));
+    ampk_store_u32(sp0 + 12u, (uint32_t)(big_sp >> 32));
+    fake.tensors_sec = tcopy;
+    ampk_metal_test_set_max_buf_hook(m->lay.r5_off);
+    CHECK(ampk_metal_init(&fake, &oe->override_entry, &obj_c, &err) == AMPK_ERR_UNSUPPORTED &&
+          obj_c == 1 && fake.metal_stats.fallback_reason == AMPK_MTL_REJ_MAX_BUF_LEN, "per-span maxbuf rejected");
+    ampk_metal_test_set_max_buf_hook(0u);
+    ampk_store_u32(sp0 + 8u, 0u);
+    ampk_store_u32(sp0 + 12u, 0u);
+    CHECK(ampk_metal_init(&fake, &oe->override_entry, &obj_c, &err) == AMPK_ERR_UNSUPPORTED &&
+          obj_c == 1 && fake.metal_stats.fallback_reason == AMPK_MTL_REJ_MAX_BUF_LEN, "zero-size span rejected");
+    fake.tensors_sec = m->tensors_sec;
+    fake.lay.r5_off = 0u;
+    CHECK(ampk_metal_init(&fake, &oe->override_entry, &obj_c, &err) == AMPK_ERR_UNSUPPORTED &&
+          obj_c == 1 && fake.metal_stats.fallback_reason == AMPK_MTL_REJ_MAX_BUF_LEN, "zero-size slab rejected");
+    free(tcopy);
+    ampk_close(m);
+    CHECK(check_ledger_eq(0u, 0u), "span maxbuf clean ledger");
+    return 0;
+}
+#endif
 
 /* Test 5: Post-object-creation maxBufferLength rejection (ledger KEEPS Metal residual) + footprint retry/overrun. */
 static int test_post_create_maxbuf_and_footprint(const char *q_path) {
@@ -587,36 +678,30 @@ static int test_post_create_maxbuf_and_footprint(const char *q_path) {
     ampk_close(m);
     CHECK(check_ledger_eq(0u, 0u), "fp close clean ledger");
 
-    /* Opus L3 regression: failed 2nd footprint query after over-limit 1st MUST fail closed! */
+    /* Failed 2nd footprint query after over-limit 1st MUST fail closed. */
     fp_seq fp_fail2 = {{100ull << 20, (100ull << 20) + allow + 65536u, 0u, 0u}, 2, 0};
     ampk_metal_test_set_footprint_hook(fp_seq_fail_after_n, &fp_fail2);
     opts.backend = AMPK_BACKEND_METAL_REQUIRED;
     CHECK(ampk_open_path(q_path, &opts, &m, &err) == AMPK_ERR_MEMORY, "fp fail-closed on retry query failure");
     CHECK(check_ledger_eq(0u, 0u), "fp fail-closed ledger 0");
+
+    /* Initial footprint query failure (fp_before fails) MUST also fail closed with 0 Metal objects. */
+    fp_seq fp_fail0 = {{0u, 0u, 0u, 0u}, 0, 0};
+    ampk_metal_test_set_footprint_hook(fp_seq_fail_after_n, &fp_fail0);
+    g_create_calls = 0;
+    opts.backend = AMPK_BACKEND_METAL_REQUIRED;
+    CHECK(ampk_open_path(q_path, &opts, &m, &err) == AMPK_ERR_MEMORY && g_create_calls == 0, "fp_before fail-closed req");
+    CHECK(check_ledger_eq(0u, 0u), "fp_before fail-closed ledger 0");
+    fp_fail0.idx = 0;
+    opts.backend = AMPK_BACKEND_METAL_PREFERRED;
+    CHECK(ampk_open_path(q_path, &opts, &m, &err) == AMPK_OK && m != NULL, "fp_before fail-closed pref fallback");
+    CHECK(ampk_metal_open_stats_get(m, &st) == AMPK_OK && st.active == 0u && st.object_created == 0u &&
+          st.fallback_reason == AMPK_MTL_REJ_FOOTPRINT && g_create_calls == 0, "fp_before pref stats 0 creates");
+    ampk_close(m);
+    CHECK(check_ledger_eq(0u, 0u), "fp_before pref close ledger 0");
     ampk_metal_test_set_footprint_hook(NULL, NULL);
 
-    /* Neon L1 regression: per-span maxBufferLength loop when slab <= max_buf < span_size. */
-    opts.backend = AMPK_BACKEND_CPU;
-    CHECK(ampk_open_path(q_path, &opts, &m, &err) == AMPK_OK && m != NULL, "span maxbuf open");
-    ampk_model fake = *m;
-    size_t tsz = (size_t)m->pi.sec[m->pi.idx[AMPK_SEC_TENSORS]].size;
-    uint8_t *tcopy = (uint8_t *)malloc(tsz);
-    CHECK(tcopy != NULL, "malloc span tcopy");
-    memcpy(tcopy, m->tensors_sec, tsz);
-    uint32_t nt = ampk_le32(tcopy);
-    uint8_t *sp0 = tcopy + AMPK_TENSORS_HEADER + 64u * nt;
-    uint64_t big_sp = m->lay.r5_off + 65536u;
-    ampk_store_u32(sp0 + 8u, (uint32_t)(big_sp & 0xFFFFFFFFu));
-    ampk_store_u32(sp0 + 12u, (uint32_t)(big_sp >> 32));
-    fake.tensors_sec = tcopy;
-    ampk_metal_test_set_max_buf_hook(m->lay.r5_off);
-    int obj_c = 0;
-    CHECK(ampk_metal_init(&fake, &oe.override_entry, &obj_c, &err) == AMPK_ERR_UNSUPPORTED &&
-          obj_c == 1 && fake.metal_stats.fallback_reason == AMPK_MTL_REJ_MAX_BUF_LEN, "per-span maxbuf rejected");
-    ampk_metal_test_set_max_buf_hook(0u);
-    free(tcopy);
-    ampk_close(m);
-    CHECK(check_ledger_eq(0u, 0u), "span maxbuf clean ledger");
+    if (test_direct_init_and_span_maxbuf(q_path, &oe) != 0) return 1;
 #endif
     return 0;
 }
@@ -674,6 +759,39 @@ static int test_cmd_err_step_and_sample(const char *q_path) {
     int32_t s_cpu = -1, s_mtl = -1;
     CHECK(ampk_sample(m_cpu, &stoch, &s_cpu, &err) == AMPK_OK, "cpu stoch");
     CHECK(ampk_sample(m_mtl, &stoch, &s_mtl, &err) == AMPK_OK && s_mtl == s_cpu, "mtl stoch matches cpu");
+    /* Every greedy-shortcut condition: out-of-range top_k/top_p/min_p fail like the CPU validator, and temperature
+     * > 0 with no penalty or a repetition penalty with temperature 0 run the CPU sampler bit-for-bit. */
+    const ampk_sampling bad_greedy[5] = {
+        {0.0, -1, 1.0, 0.0, 1.0, 1u}, {0.0, vc + 1, 1.0, 0.0, 1.0, 1u}, {0.0, 0, 1.5, 0.0, 1.0, 1u},
+        {0.0, 0, 1.0, -0.1, 1.0, 1u}, {0.0, 0, 1.0, 1.5, 1.0, 1u}};
+    for (int i = 0; i < 5; i++) {
+        int32_t tb = -1;
+        CHECK(ampk_sample(m_mtl, &bad_greedy[i], &tb, &err) == AMPK_ERR_ARG && tb == -1, "invalid greedy params on metal");
+    }
+    const ampk_sampling hot = {100.0, 0, 1.0, 0.0, 1.0, 7u};
+    int32_t h_cpu = -1, h_mtl = -1;
+    CHECK(ampk_sample(m_cpu, &hot, &h_cpu, &err) == AMPK_OK && h_cpu != t_cpu, "cpu hot sample differs from argmax");
+    CHECK(ampk_sample(m_mtl, &hot, &h_mtl, &err) == AMPK_OK && h_mtl == h_cpu, "mtl hot sample matches cpu");
+    /* Repetition penalty at temperature 0: greedy-decode until the argmax is already in the history, where the
+     * penalty must move the CPU token and Metal must follow it. */
+    const ampk_sampling rep = {0.0, 0, 1.0, 0.0, 10.0, 1u};
+    int32_t hist[40] = {1, 2, 3, 4};
+    int nh = 4, found = 0;
+    int32_t g_now = -1;
+    for (int step = 0; step < 32 && !found; step++) {
+        CHECK(ampk_sample(m_cpu, &greedy, &g_now, &err) == AMPK_OK, "penalty search argmax");
+        for (int j = 0; j < nh; j++) found |= (hist[j] == g_now);
+        if (!found) {
+            hist[nh++] = g_now;
+            CHECK(ampk_append(m_cpu, g_now, &err) == AMPK_OK && ampk_append(m_mtl, g_now, &err) == AMPK_OK,
+                  "penalty search append");
+        }
+    }
+    CHECK(found, "greedy argmax reaches the history");
+    int32_t r_cpu = -1, r_mtl = -1;
+    CHECK(ampk_sample(m_cpu, &rep, &r_cpu, &err) == AMPK_OK && r_cpu != g_now, "penalty moves the cpu token");
+    CHECK(ampk_sample(m_mtl, &rep, &r_mtl, &err) == AMPK_OK && r_mtl == r_cpu, "mtl penalty sample matches cpu");
+    CHECK(ampk_reset(m_cpu, 4, &err) == AMPK_OK && ampk_reset(m_mtl, 4, &err) == AMPK_OK, "rewind after penalty");
 
     /* Forced command-buffer error on STEP: AMPK_ERR_BACKEND, model POISONED, committed_pos unchanged! */
     ampk_metal_test_set_cmd_err_hook(AMPK_MTL_CMD_ERR_STEP, 1);
