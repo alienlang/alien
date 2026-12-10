@@ -3,8 +3,8 @@
 ;;; Llama-3.3-70B GRPO & DPO Post-Training RL Loop
 ;;;
 ;;; Single Alien process driving all 4 CUDA daemons (GPUs 0..3) in parallel over pipelined AF_UNIX:
-;;;   * Real 80-layer Llama-3.3-70B-Instruct AutoAWQ W4A16 base loaded ONCE (~12.0 GiB/GPU) +
-;;;     trainable FP32/BF16 LoRA r=16 adapters on all 4 fused projections (QKV, O, Gate+Up, Down)
+;;;   * Real 80-layer Llama-3.3-70B-Instruct base loaded ONCE (BF16 ~35.6 GiB/GPU or AutoAWQ W4A16
+;;;     ~12.3 GiB/GPU) + trainable FP32/BF16 LoRA r=16 adapters on all 4 fused projections (QKV, O, Gate+Up, Down)
 ;;;   * Phase 1: Shared-prefix prefill + mb=2 zero-bubble CUDA-Graphed 80L TP4 rollout directly on
 ;;;     resident base + live BF16 LoRA shadows (0.00 ms weight sync / 0 copy / 0 recapture)
 ;;;   * Phase 2: Zero-extra-VRAM frozen reference logprobs (alpha=0) + actor logprobs via 4x faster
