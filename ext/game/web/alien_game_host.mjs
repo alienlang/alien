@@ -1,8 +1,4 @@
 // ext/game/web/alien_game_host.mjs -- Zero-dependency AlienGames Wasm32 Web Host Shell.
-// Implements the 12-export ag_* ABI, SlabRegistry, AGIN v1 / AGOV v1 / AGDL v1 / AGST v1 codecs,
-// unified WebGL2 HDR-Bloom + Canvas2D Alien vector renderer, procedural WebAudio synth, lifecycle state machine
-// (boot tick-0 checkpoint, wrap-safe 60-tick checkpoints, bounded Fresh-Instance Recovery,
-// ref-counted wasmCache, opt-in bounded replay ring log), and live AGOV v1 parameter tuning.
 import { AlienCompositeRenderer } from './game_render_gl.mjs';
 
 export const AG_ABI_VERSION = 1;
