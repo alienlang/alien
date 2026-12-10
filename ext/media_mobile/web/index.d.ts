@@ -20,6 +20,7 @@ export declare const AMM_FMT_JPEG: 4;
 
 export declare const WASM_EXCHANGE_IN_BYTES: number;
 export declare const WASM_EXCHANGE_OUT_BYTES: number;
+export declare const WASM_EXCHANGE_MAX_BYTES: number;
 export declare const RUNTIME_EXPORTS: readonly string[];
 export declare const DECODE_EXPORTS: readonly string[];
 export declare const FULL_EXPORTS: readonly string[];
@@ -27,8 +28,8 @@ export declare const FULL_EXPORTS: readonly string[];
 export interface WasmLimits {
   maxWidth: number;
   maxHeight: number;
-  maxPixels: number;
-  maxBytes: number;
+  maxPixels: number | bigint;
+  maxBytes: number | bigint;
   maxFrames: number;
   maxInputBytes: number;
   maxOutputBytes: number;

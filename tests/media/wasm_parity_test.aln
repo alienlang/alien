@@ -1392,24 +1392,32 @@
               (f (+ (run1 node-st "node") (run1 bun-st "bun"))))
          (if (= f 0) (progn (print "[PASS] wasm32 R4 SIMD128 (7 builtins) vs --wasm-no-simd vs native parity + 0xFD check") 0) f))))))
 
-;; Builds zero-import Wasm32 SDK modules and runs ext/media_mobile/web/test_web_sdk.mjs on Node and Bun.
-(def- run-web-sdk-check ((alien str) (tmp str) (node-st (pair str str)) (bun-st (pair str str))) -> i64 (!io !fs !fs-ro !exec)
+;; Builds zero-import Wasm32 SDK modules and runs ext/media_mobile/web/test_web_sdk.mjs on available engines.
+;; Returns (list fail-count status-tag) where status-tag is "ok", "build-only", or "fail".
+(def- run-web-sdk-check ((alien str) (tmp str) (node-st (pair str str)) (bun-st (pair str str))) -> (list i64) (!io !fs !fs-ro !exec)
   (let* ((dist (sh/path-join tmp "web_sdk_dist"))
          (_ (sh/mkdir-p dist))
          (b (sh/exec-cmd (list "build/alien-run" "--lib-dir" "lib" "ext/media_mobile/web/build_web.aln" dist alien) "")))
     (cond
       ((not (= (at b 0) 0))
-       (progn (print (cat "[FAIL] web sdk build_web.aln: " (s/trim (at b 2)))) 1))
+       (progn (print (cat "[FAIL] web sdk build_web.aln: " (s/trim (at b 2)))) (list 1 0)))
       ((and (not (equal (car node-st) "ok")) (not (equal (car bun-st) "ok")))
-       (progn (print "[SKIP] web sdk test_web_sdk.mjs: no node/bun runtime found") 0))
+       (progn (print "[SKIP] web sdk test_web_sdk.mjs: no node/bun runtime found (build-only verified)") (list 0 0)))
       (t
-       (let* ((run1 (lambda ((eng (pair str str)) (nm str))
+       (let* ((has-node (equal (car node-st) "ok"))
+              (has-bun (equal (car bun-st) "ok"))
+              (run1 (lambda ((eng (pair str str)) (nm str))
                       (if (not (equal (car eng) "ok"))
-                        0
+                        (progn (print (cat "[SKIP] web sdk " nm ": runtime unavailable")) 0)
                         (let ((r (sh/exec-cmd (list (cdr eng) "ext/media_mobile/web/test_web_sdk.mjs" dist) "")))
-                          (if (= (at r 0) 0) 0 (progn (print (cat "[FAIL] web sdk " nm ": " (s/trim (at r 2)))) 1))))))
-              (f (+ (run1 node-st "node") (run1 bun-st "bun"))))
-         (if (= f 0) (progn (print "[PASS] ext/media_mobile/web SDK (decode+full, 0 imports, 20/22 exports, raw+bridge) on node+bun") 0) f))))))
+                          (if (= (at r 0) 0)
+                            0
+                            (progn (print (cat "[FAIL] web sdk " nm ": " (s/trim (at r 2)))) 1))))))
+              (f (+ (run1 node-st "node") (run1 bun-st "bun")))
+              (eng-label (cond ((and has-node has-bun) "node+bun") (has-node "node") (t "bun"))))
+         (if (= f 0)
+           (progn (print (cat "[PASS] ext/media_mobile/web SDK (decode+full, 0 imports, 20/22 exports, raw+bridge) on " eng-label)) (list 0 1))
+           (list f 0)))))))
 
 ;; Entry point.
 (def xa-cli-main () -> i64 (!io !fs !fs-ro !exec !try)
@@ -1438,9 +1446,14 @@
              (f-h4 (if (= eng-fail 0) (run-h4-demo-check alien tmp node-st bun-st) 0))
              (f-cstr (if (= eng-fail 0) (run-ffi-cstr-oob-check alien tmp node-st bun-st) 0))
              (f-r4 (if (= eng-fail 0) (run-r4-simd-parity-check alien tmp node-st bun-st) 0))
-             (f-websdk (if (= eng-fail 0) (run-web-sdk-check alien tmp node-st bun-st) 0))
+             (f-websdk-l (if (= eng-fail 0) (run-web-sdk-check alien tmp node-st bun-st) (list 0 0)))
+             (f-websdk (nth 0 f-websdk-l))
+             (websdk-rt (nth 1 f-websdk-l))
              (f-neg-l (if (= eng-fail 0) (run-neg-selftest alien tmp js node-st bun-st) (list 0 0)))
              (tot (+ eng-fail (+ f-probes (+ f-iso (+ f-512 (+ f-w4m (+ f-j512 (+ f-jsoak (+ f-h4 (+ f-cstr (+ f-r4 (+ f-websdk (nth 0 f-neg-l))))))))))))))
         (if (= tot 0)
-          (progn (print "MEDIA_WASM_PARITY_ALL_OK modules=40 cells=4 h4=1 websdk=1 neg=4") 0)
+          (progn
+            (print (cat "MEDIA_WASM_PARITY_ALL_OK modules=40 cells=4 h4=1 websdk="
+                        (if (= websdk-rt 1) "rt" "build-only") " neg=4"))
+            0)
           (progn (print (cat "[FAIL] wasm32 parity: " (str tot) " failure(s)")) 1))))))
