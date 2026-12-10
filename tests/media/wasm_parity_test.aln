@@ -180,14 +180,25 @@
                "(cat (str c0) \":\" (str c1) \":\" (str c2) \":\" (str cs) \"|\" (str a0) \":\" (str a1) \":\" (str a2) \":\" (str as) \"|\" gdec \"|\" zdec \"|\" zsec))")
           "fcaadc1b722262287ef2d4e55a3e2c6182bbde98c0af42be6b35062d4ac93b33")
     (list "webp_w8_vp8_parity"
-          (cat "(import result :as res)\n(import image :as img)\n(import image_codec :as c)\n(import webp :as w)\n" (probe-hex-dec-fn))
+          (cat "(import result :as res)\n(import image :as img)\n(import image_codec :as c)\n(import webp :as w)\n"
+               (probe-hex-dec-fn)
+               "(def- w8-cat-frs ((fs (list w/WebpFrame)) (sb !strbuf)) -> str\n"
+               "  (if (null fs) (strbuf-to-str sb)\n"
+               "    (let ((b (img/image-bytes (w/webpframe-image (car fs)))))\n"
+               "      (w8-cat-frs (cdr fs) (strbuf-push-str! (strbuf-push-str! sb (cat (str (w/webpframe-duration-ms (car fs))) \":\")) (bytes-from-tvec b 0 (u8-vec-len b)))))))\n")
           (cat "(let* ((raw (phex-dec \"52494646520000005745425056503820460000005002009d012a0300030001103425a402744c807e8001d9b75b180000fef93d25b1a3740af900c62427cf8f529d0df2750375408282af5570bf5e0dfa8a8e9c6fad872a000000\")) "
+               "(pal (phex-dec \"52494646d600000057454250565038580a000000100000001f0000000000414c504898000000058504000000900000000000000000000000000000000000000000000000000000000000f8ffffffffff8700000000020200000088fe4f00000000cccb0bc6c505c9ce0ec3c202cfc8884447874a4d8d4141814d4a8a474444888f4f8283438e89498586468b8ccc8080c00c0bcb0605c5090e0e000000cccb0bc6c505c9ce0ec3c202cfc8884447874a4d8d4141814d4a8a474444888f0f56503820170000003001009d012a2000010000001400002453ae000000000000\")) "
+               "(ani (phex-dec \"524946464401000057454250565038580a00000012000000030000030000414e494d06000000000000000200414e4d46500000000000000000000300000300000a0000025650384c370000002f03c000008504000000900000000000000000000000000000000000000000000000000000000000f8ffffffffffaf7d15fa3f0128ef0d00414e4d4650000000000000000000010000010000140000015650384c370000002f014000008504000000900000000000000000000000000000000000000000000000000000000000f8ffffffffffaf7d15fa3f014caf0200414e4d46680000000000000000000100000100001e0000005650384c500000002f014000108504000000900000000000000000000000000000000000000000000000000000000000f8ffffffffff870000000002020000000808000000202600e01f001800e01f206d8e29e03900c03f\")) "
                "(pr (match (w/webp-probe raw (c/codec-default-limits)) ((res/Err e) e) "
                "((res/Ok p) (cat (str (w/webpprobe-width p)) \"x\" (str (w/webpprobe-height p)))))) "
                "(im (match (w/webp-decode raw) ((res/Err e) e) "
-               "((res/Ok d) (let ((b (img/image-bytes d))) (cat (str (img/image-width d)) \"x\" (str (img/image-height d)) \":\" (psha (bytes-from-tvec b 0 (u8-vec-len b))))))))) "
-               "(cat pr \"|\" im))")
-          "bebcb8c6898037a91fd02c257dc31f50ea03e5bd0cd4e0d5223b093071ba4095"))))
+               "((res/Ok d) (let ((b (img/image-bytes d))) (cat (str (img/image-width d)) \"x\" (str (img/image-height d)) \":\" (psha (bytes-from-tvec b 0 (u8-vec-len b)))))))) "
+               "(ap (match (w/webp-decode pal) ((res/Err e) e) "
+               "((res/Ok d) (let ((b (img/image-bytes d))) (cat (str (img/image-width d)) \"x\" (str (img/image-height d)) \":\" (psha (bytes-from-tvec b 0 (u8-vec-len b)))))))) "
+               "(an (match (w/webp-decode-anim ani (w/webp-anim-default-limits)) ((res/Err e) e) "
+               "((res/Ok a) (cat (str (len (w/webpanimation-frames a))) \":\" (str (w/webpanimation-loop-count a)) \":\" (psha (w8-cat-frs (w/webpanimation-frames a) (strbuf-new 256)))))))) "
+               "(cat pr \"|\" im \"|\" ap \"|\" an))")
+          "2e77b263a214ef0179d4054a793b0cf845cfcc8009f08c6dfe955be9803de7bf"))))
 
 ;; Promoted W5 media modules + near-limit repeated-call soak probe (11 probes).
 (def- promoted-media-probes () -> (list (list str))
