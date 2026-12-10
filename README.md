@@ -520,7 +520,7 @@ fun view(s: State): Any? {
 
 ## 4. Games (AlienGames)
 
-**AlienGames (`lib/game/`, 23 modules; `ext/game/`)** is a pure, deterministic 2D & 3D game SDK for WebAssembly, iOS, and Android with zero external toolchains, unified WebGL2 HDR bloom, off-thread `AudioWorklet` synthesis, zero-server rollback P2P netcode, and sub-frame live code mutation.
+**AlienGames (`lib/game/`, 24 modules; `ext/game/`)** is a pure, deterministic 2D & 3D game SDK for WebAssembly, iOS, and Android with zero external toolchains, unified WebGL2 HDR bloom, off-thread `AudioWorklet` synthesis, zero-server rollback P2P netcode, and sub-frame live code mutation.
 
 - **Zero-import Wasm32 performance & footprint ([benchmarks](docs/benchmarks.md#stack-charts-nvidia-a100-gpu-aliendb-alienweb--aliendw), [raw JSON](bench/games/results.json)):**
   - **14.02 ms** (`46.73 us/tick`, min `12.97 ms`) across `6,512` entities x 300 ticks in Bun JSC (**#1, 1.08x** faster than JS `Float64Array` `15.14 ms`, **1.61x** faster than Go Wasm `22.56 ms`; Node V8 `16.50 ms` / `0.95x` vs JS)

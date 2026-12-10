@@ -1,0 +1,443 @@
+;;; audio_rt.hrtf_synth -- License-clean procedural spherical-head HRIR synthesizer, validated custom HRIR
+;;; loader/resampler, and W4-transposed M*P*528 KTable atlas packer (docs/ALIEN-AUDIO-DSP-PHASE2-DESIGN.md
+;;; section 4.1). Pure (`--caps none --strict-types`), zero libm, zero allocations on audio thread.
+;;; Coordinate convention: right-handed listener frame where azimuth `+90 deg` is directly left (left ear
+;;; leads), `-90 deg` is directly right, `0 deg` is front, `elevation in [-45, +90] deg`, `distance >= 0.25 m`.
+(module audio_rt.hrtf_synth
+  (export
+    HrirDir make-hrirdir hrirdir-az-deg hrirdir-el-deg hrirdir-dist-m
+    PreparedHrir make-preparedhrir preparedhrir-left preparedhrir-right preparedhrir-truncated-p
+    HRTF-MAX-TAP HRTF-MAX-L1 hrtf-dir-floats
+    synth-hrir validate-prepare-hrir
+    pack-hrtf-atlas-pairs pack-hrtf-atlas-dirs
+    default-hrtf-dirs-24 default-hrtf-dirs-48 build-default-hrtf-atlas)
+
+  (import result :as res)
+  (import ml.math_pure :as mp)
+  (import fft :as fft)
+  (import audio_rt.f32_exact :as fe)
+
+  ;; Maximum admitted absolute tap value on final kernel-rate HRIR taps (section 4.1).
+  (def HRTF-MAX-TAP () -> f64 16.0)
+
+  ;; Maximum admitted L1 norm on final kernel-rate HRIR taps (section 4.1).
+  (def HRTF-MAX-L1 () -> f64 64.0)
+
+  ;; Packed float count per atlas direction (`P * 528` matching W4 transposed 4 x 132*P layout).
+  (def hrtf-dir-floats ((n-parts i64)) -> i64 (fx* n-parts 528))
+
+  ;; Listener-relative spherical source direction.
+  (struct HrirDir (az-deg f64) (el-deg f64) (dist-m f64))
+
+  ;; Kernel-rate validated stereo HRIR taps plus truncation disclosure flag.
+  (struct PreparedHrir (left f64-vec) (right f64-vec) (truncated-p bool))
+
+  ;; Mathematical constants in f64.
+  (def- pi64 () -> f64 3.1415926535897932384626433832795)
+
+  ;; 2 * pi in f64.
+  (def- two-pi64 () -> f64 6.283185307179586476925286766559)
+
+  ;; True when x is finite (neither NaN nor +/-Inf).
+  (def- finite-p ((x f64)) -> bool (f64= (f64- x x) 0.0))
+
+  ;; Absolute value in f64.
+  (def- fabs ((x f64)) -> f64 (if (f64< x 0.0) (f64- 0.0 x) x))
+
+  ;; Clamp f64 x to [lo, hi].
+  (def- clamp64 ((x f64) (lo f64) (hi f64)) -> f64
+    (cond
+      ((f64< x lo) lo)
+      ((f64> x hi) hi)
+      (t x)))
+
+  ;; Pure f64 atan(t) on [-tan(pi/8), +tan(pi/8)] via odd Taylor/Chebyshev series (< 1e-11 rad).
+  (def- atan-small ((u f64)) -> f64
+    (let* ((u2 (f64* u u))
+           (p (f64+ -0.07692307692307693 (f64* u2 0.06666666666666667)))
+           (p (f64+ 0.09090909090909091 (f64* u2 p)))
+           (p (f64+ -0.1111111111111111 (f64* u2 p)))
+           (p (f64+ 0.14285714285714285 (f64* u2 p)))
+           (p (f64+ -0.2 (f64* u2 p)))
+           (p (f64+ 0.3333333333333333 (f64* u2 p)))
+           (p (f64- 1.0 (f64* u2 p))))
+      (f64* u p)))
+
+  ;; Pure f64 atan2(y, x) in [-pi, +pi] (< 1e-11 rad).
+  (def- atan2-f64 ((y f64) (x f64)) -> f64
+    (let* ((ax (fabs x))
+           (ay (fabs y))
+           (m (if (f64> ax ay) ax ay)))
+      (if (f64= m 0.0)
+        0.0
+        (let* ((mn (if (f64< ax ay) ax ay))
+               (t0 (f64/ mn m))
+               (hi (f64> t0 0.41421356237309503))
+               (u (if hi (f64/ (f64- t0 1.0) (f64+ t0 1.0)) t0))
+               (r0 (f64+ (if hi (f64* 0.25 (pi64)) 0.0) (atan-small u)))
+               (r1 (if (f64> ay ax) (f64- (f64* 0.5 (pi64)) r0) r0))
+               (r2 (if (f64< x 0.0) (f64- (pi64) r1) r1)))
+          (if (f64< y 0.0) (f64- 0.0 r2) r2)))))
+
+  ;; Pure f64 acos(x) on [-1, 1] via atan2(sqrt(1 - x^2), x).
+  (def- acos-f64 ((x f64)) -> f64
+    (let* ((c (clamp64 x -1.0 1.0))
+           (s2 (f64- 1.0 (f64* c c)))
+           (s (f64sqrt (if (f64< s2 0.0) 0.0 s2))))
+      (atan2-f64 s c)))
+
+  ;; Normalized sinc(x) = sin(pi * x) / (pi * x), 1.0 near 0.
+  (def- sinc ((x f64)) -> f64
+    (if (f64< (fabs x) 1.0e-12)
+      1.0
+      (let ((px (f64* (pi64) x)))
+        (f64/ (mp/sin px) px))))
+
+  ;; Blackman window evaluated at offset `d` within half-width `hw`.
+  (def- blackman-at ((d f64) (hw f64)) -> f64
+    (if (not (f64< (fabs d) hw))
+      0.0
+      (let ((u (f64/ (f64+ d hw) (f64* 2.0 hw))))
+        (f64+ (f64- 0.42 (f64* 0.5 (mp/cos (f64* (two-pi64) u))))
+              (f64* 0.08 (mp/cos (f64* 2.0 (f64* (two-pi64) u))))))))
+
+  ;; Fill fractional-sinc ITD impulse at delay `d-samp` (half-width `hw = 12.0`) and return `(vec . sum)`.
+  (def- fill-sinc-itd ((dst !f64-vec) (i i64) (n i64) (d-samp f64) (acc-sum f64)) -> (pair f64-vec f64)
+    (if (fx>= i n)
+      (cons dst acc-sum)
+      (let* ((dt (f64- (f64 i) d-samp))
+             (w (blackman-at dt 12.0))
+             (v (if (f64= w 0.0) 0.0 (f64* (sinc dt) w))))
+        (fill-sinc-itd (f64-vec-set dst i v) (fx+ i 1) n d-samp (f64+ acc-sum v)))))
+
+  ;; Scale every sample of `v` by `g`.
+  (def- scale-vec ((src f64-vec) (dst !f64-vec) (i i64) (n i64) (g f64)) -> f64-vec
+    (if (fx>= i n) dst
+      (scale-vec src (f64-vec-set dst i (f64* (f64-vec-ref src i) g)) (fx+ i 1) n g)))
+
+  ;; Apply 1-pole Brown-Duda shelving head-shadow filter `(b0, b1, a1)` to `src`.
+  (def- apply-shelf1 ((src f64-vec) (dst !f64-vec) (i i64) (n i64)
+                      (b0 f64) (b1 f64) (a1 f64) (x1 f64) (y1 f64)) -> f64-vec
+    (if (fx>= i n)
+      dst
+      (let* ((x0 (f64-vec-ref src i))
+             (y0 (f64- (f64+ (f64* b0 x0) (f64* b1 x1)) (f64* a1 y1))))
+        (apply-shelf1 src (f64-vec-set dst i y0) (fx+ i 1) n b0 b1 a1 x0 y0))))
+
+  ;; Apply TDF-II peaking EQ biquad `(f0, q, gain-db, sr)` to `src` for pinna notch/resonance cues.
+  (def- apply-peak-eq ((src f64-vec) (f0 f64) (q f64) (gain-db f64) (sr f64)) -> f64-vec
+    (let* ((n (f64-vec-len src))
+           (fc (clamp64 f0 100.0 (f64* 0.45 sr)))
+           (a-lin (mp/pow 10.0 (f64/ gain-db 40.0)))
+           (w0 (f64/ (f64* (two-pi64) fc) sr))
+           (cw (mp/cos w0))
+           (sw (mp/sin w0))
+           (al (f64/ sw (f64* 2.0 q)))
+           (a0 (f64+ 1.0 (f64/ al a-lin)))
+           (b0 (f64/ (f64+ 1.0 (f64* al a-lin)) a0))
+           (b1 (f64/ (f64* -2.0 cw) a0))
+           (b2 (f64/ (f64- 1.0 (f64* al a-lin)) a0))
+           (a1 b1)
+           (a2 (f64/ (f64- 1.0 (f64/ al a-lin)) a0)))
+      (apply-biquad-loop src (f64-vec-make n 0.0) 0 n b0 b1 b2 a1 a2 0.0 0.0)))
+
+  ;; Run TDF-II biquad difference equation over `src`.
+  (def- apply-biquad-loop ((src f64-vec) (dst !f64-vec) (i i64) (n i64)
+                           (b0 f64) (b1 f64) (b2 f64) (a1 f64) (a2 f64)
+                           (z1 f64) (z2 f64)) -> f64-vec
+    (if (fx>= i n)
+      dst
+      (let* ((x (f64-vec-ref src i))
+             (y (f64+ (f64* b0 x) z1))
+             (nz1 (f64- (f64+ (f64* b1 x) z2) (f64* a1 y)))
+             (nz2 (f64- (f64* b2 x) (f64* a2 y))))
+        (apply-biquad-loop src (f64-vec-set dst i y) (fx+ i 1) n b0 b1 b2 a1 a2 nz1 nz2))))
+
+  ;; Synthesize one ear HRIR given incidence angle `theta` (`0` = ipsilateral, `pi` = contralateral),
+  ;; elevation `el-deg`, distance gain `dist-gain`, sample rate `sr`, and length `n-taps`.
+  (def- synth-one-ear ((theta f64) (el-deg f64) (dist-gain f64) (sr f64) (n-taps i64)) -> f64-vec
+    (let* ((head-r 0.0875)
+           (c-snd 343.0)
+           (half-pi (f64* 0.5 (pi64)))
+           ;; Woodworth-Schlosberg spherical ITD: 0 at ipsilateral ear, increases smoothly to contralateral side.
+           (tau-s (if (not (f64> theta half-pi))
+                    (f64* (f64/ head-r c-snd) (f64- 1.0 (mp/cos theta)))
+                    (f64* (f64/ head-r c-snd) (f64+ 1.0 (f64- theta half-pi)))))
+           (base-delay 16.0)
+           (d-samp (f64+ base-delay (f64* tau-s sr)))
+           (itd-p (fill-sinc-itd (f64-vec-make n-taps 0.0) 0 n-taps d-samp 0.0))
+           (itd-sum (cdr itd-p))
+           (norm-g (if (f64> (fabs itd-sum) 1.0e-12) (f64/ dist-gain itd-sum) dist-gain))
+           (h0 (scale-vec (car itd-p) (f64-vec-make n-taps 0.0) 0 n-taps norm-g))
+           ;; Brown-Duda spherical head-shadow 1-pole shelf: alpha in [0.1, 2.0], w0 = 2 * c / a.
+           (alpha-min 0.1)
+           (alpha (f64+ (f64+ 1.0 (f64* 0.5 alpha-min))
+                        (f64* (f64- 1.0 (f64* 0.5 alpha-min)) (mp/cos theta))))
+           (w0 (f64/ (f64* 2.0 c-snd) head-r))
+           (k (f64/ w0 (f64* 2.0 sr)))
+           (a0 (f64+ k 1.0))
+           (b0 (f64/ (f64+ k alpha) a0))
+           (b1 (f64/ (f64- k alpha) a0))
+           (a1 (f64/ (f64- k 1.0) a0))
+           (h1 (apply-shelf1 h0 (f64-vec-make n-taps 0.0) 0 n-taps b0 b1 a1 0.0 0.0))
+           ;; Elevation-dependent pinna notch + concha resonance cues.
+           (el-fade (clamp64 (f64/ (f64- 90.0 el-deg) 30.0) 0.0 1.0))
+           (f-notch (clamp64 (f64+ 6000.0 (f64* 40.0 el-deg)) 4200.0 11000.0))
+           (f-res (clamp64 (f64+ 4200.0 (f64* 12.0 el-deg)) 3500.0 5500.0))
+           (h2 (apply-peak-eq h1 f-notch 4.0 (f64* -8.0 el-fade) sr)))
+      (apply-peak-eq h2 f-res 3.0 (f64* 3.0 el-fade) sr)))
+
+  ;; License-clean procedural spherical-head HRIR synthesizer (`az = +90 deg` left ear leads, `-90 deg` right
+  ;; ear leads, `el in [-45, +90]`, `dist >= 0.25 m`, `sr in {44100, 48000}`, `n-taps in 64..4096`).
+  (def synth-hrir ((az-deg f64) (el-deg f64) (dist-m f64) (sr i64) (n-taps i64))
+      -> (res/Result (pair f64-vec f64-vec) str)
+    (cond
+      ((not (and (finite-p az-deg) (finite-p el-deg) (finite-p dist-m)))
+       (res/Err "audio_rt.hrtf_synth: non-finite spatial coordinate"))
+      ((or (f64< el-deg -45.0) (f64> el-deg 90.0))
+       (res/Err "audio_rt.hrtf_synth: elevation must lie in [-45, +90] deg"))
+      ((f64< dist-m 0.25)
+       (res/Err "audio_rt.hrtf_synth: distance must be >= 0.25 m"))
+      ((not (or (fx= sr 44100) (fx= sr 48000)))
+       (res/Err "audio_rt.hrtf_synth: sample rate must be 44100 or 48000 Hz"))
+      ((or (fx< n-taps 64) (fx> n-taps 4096))
+       (res/Err "audio_rt.hrtf_synth: n-taps must lie in 64..4096"))
+      (t
+       (let* ((deg2rad (f64/ (pi64) 180.0))
+              (az (f64* az-deg deg2rad))
+              (el (f64* el-deg deg2rad))
+              ;; Left-ear axis is +y = cos(el) * sin(az), right-ear axis is -y.
+              (y-lat (f64* (mp/cos el) (mp/sin az)))
+              (theta-l (acos-f64 y-lat))
+              (theta-r (acos-f64 (f64- 0.0 y-lat)))
+              (dist-gain (f64/ 0.5 dist-m))
+              (srf (f64 sr))
+              (hl (synth-one-ear theta-l el-deg dist-gain srf n-taps))
+              (hr (synth-one-ear theta-r el-deg dist-gain srf n-taps)))
+         (res/Ok (cons hl hr))))))
+
+  ;; Verify every tap of `v` is finite; return `(max-abs . l1)` or `Err`.
+  (def- scan-taps ((v f64-vec) (i i64) (n i64) (max-a f64) (l1 f64)) -> (res/Result (pair f64 f64) str)
+    (if (fx>= i n)
+      (res/Ok (cons max-a l1))
+      (let ((x (f64-vec-ref v i)))
+        (if (not (finite-p x))
+          (res/Err "audio_rt.hrtf_synth: non-finite HRIR tap")
+          (let ((ax (fabs x)))
+            (scan-taps v (fx+ i 1) n (if (f64> ax max-a) ax max-a) (f64+ l1 ax)))))))
+
+  ;; Inner windowed-sinc accumulation for one resampled output sample at source position `src-pos`.
+  (def- resamp-dot ((src f64-vec) (n-src i64) (k i64) (k-end i64) (src-pos f64) (cutoff f64) (acc f64)) -> f64
+    (if (fx> k k-end)
+      acc
+      (let* ((d (f64- (f64 k) src-pos))
+             (w (blackman-at d 16.0))
+             (s (if (and (fx>= k 0) (fx< k n-src)) (f64-vec-ref src k) 0.0))
+             (h (f64* cutoff (f64* (sinc (f64* cutoff d)) w))))
+        (resamp-dot src n-src (fx+ k 1) k-end src-pos cutoff (f64+ acc (f64* s h))))))
+
+  ;; Resample `src` from `src-sr` to `dst-sr` using Blackman-windowed sinc interpolation.
+  (def- resample-loop ((src f64-vec) (dst !f64-vec) (i i64) (n-dst i64) (n-src i64)
+                       (ratio f64) (cutoff f64)) -> f64-vec
+    (if (fx>= i n-dst)
+      dst
+      (let* ((pos (f64* (f64 i) ratio))
+             (ic (f64->int pos))
+             (k0 (fx- ic 16))
+             (k1 (fx+ ic 16))
+             (y (resamp-dot src n-src k0 k1 pos cutoff 0.0)))
+        (resample-loop src (f64-vec-set dst i y) (fx+ i 1) n-dst n-src ratio cutoff))))
+
+  ;; Resample `src` from `src-sr` to `dst-sr` (exact copy when rates match).
+  (def- resample-hrir ((src f64-vec) (src-sr i64) (dst-sr i64)) -> f64-vec
+    (let ((n-src (f64-vec-len src)))
+      (if (fx= src-sr dst-sr)
+        src
+        (let* ((n-dst (fx/ (fx+ (fx* n-src dst-sr) (fx- src-sr 1)) src-sr))
+               (n-cl
+                 (cond
+                   ((fx< n-dst 1) 1)
+                   ((fx> n-dst 8192) 8192)
+                   (t n-dst)))
+               (ratio (f64/ (f64 src-sr) (f64 dst-sr)))
+               (cutoff (if (fx< dst-sr src-sr) (f64/ (f64 dst-sr) (f64 src-sr)) 1.0)))
+          (resample-loop src (f64-vec-make n-cl 0.0) 0 n-cl n-src ratio cutoff)))))
+
+  ;; Copy `src` truncated or zero-padded to exact length `target-len`.
+  (def- fit-len-loop ((src f64-vec) (dst !f64-vec) (i i64) (n-src i64) (target-len i64)) -> f64-vec
+    (if (fx>= i target-len)
+      dst
+      (let ((v (if (fx< i n-src) (f64-vec-ref src i) 0.0)))
+        (fit-len-loop src (f64-vec-set dst i v) (fx+ i 1) n-src target-len))))
+
+  ;; Validate, resample, truncate/pad to `n-parts * 128`, and enforce `max |h| <= 16.0` & `L1(h) <= 64.0`
+  ;; on the final kernel-rate taps (section 4.1).
+  (def validate-prepare-hrir ((hrir-l f64-vec) (hrir-r f64-vec) (src-sr i64) (dst-sr i64) (n-parts i64))
+      -> (res/Result PreparedHrir str)
+    (let ((nl (f64-vec-len hrir-l))
+          (nr (f64-vec-len hrir-r)))
+      (cond
+        ((not (or (fx= n-parts 1) (fx= n-parts 2) (fx= n-parts 4)))
+         (res/Err "audio_rt.hrtf_synth: n-parts must be 1, 2, or 4"))
+        ((not (or (fx= dst-sr 44100) (fx= dst-sr 48000)))
+         (res/Err "audio_rt.hrtf_synth: dst-sr must be 44100 or 48000 Hz"))
+        ((or (fx< src-sr 8000) (fx> src-sr 192000))
+         (res/Err "audio_rt.hrtf_synth: src-sr must lie in 8000..192000 Hz"))
+        ((or (fx< nl 1) (fx> nl 4096) (fx< nr 1) (fx> nr 4096) (not (fx= nl nr)))
+         (res/Err "audio_rt.hrtf_synth: HRIR tap count must match and lie in 1..4096"))
+        (t
+         (match (scan-taps hrir-l 0 nl 0.0 0.0)
+           ((res/Err m) (res/Err m))
+           ((res/Ok _)
+            (match (scan-taps hrir-r 0 nr 0.0 0.0)
+              ((res/Err m) (res/Err m))
+              ((res/Ok _)
+               (let* ((rl (resample-hrir hrir-l src-sr dst-sr))
+                      (rr (resample-hrir hrir-r src-sr dst-sr))
+                      (target-len (fx* n-parts 128))
+                      (trunc-p (or (fx> (f64-vec-len rl) target-len) (fx> (f64-vec-len rr) target-len)))
+                      (fl (fit-len-loop rl (f64-vec-make target-len 0.0) 0 (f64-vec-len rl) target-len))
+                      (fr (fit-len-loop rr (f64-vec-make target-len 0.0) 0 (f64-vec-len rr) target-len)))
+                 (match (scan-taps fl 0 target-len 0.0 0.0)
+                   ((res/Err m) (res/Err m))
+                   ((res/Ok sl)
+                    (match (scan-taps fr 0 target-len 0.0 0.0)
+                      ((res/Err m) (res/Err m))
+                      ((res/Ok sr0)
+                       (cond
+                         ((or (f64> (car sl) (HRTF-MAX-TAP)) (f64> (car sr0) (HRTF-MAX-TAP)))
+                          (res/Err "audio_rt.hrtf_synth: kernel-rate HRIR exceeds max |h[m]| <= 16.0"))
+                         ((or (f64> (cdr sl) (HRTF-MAX-L1)) (f64> (cdr sr0) (HRTF-MAX-L1)))
+                          (res/Err "audio_rt.hrtf_synth: kernel-rate HRIR exceeds L1(h) <= 64.0"))
+                         (t (res/Ok (make-PreparedHrir fl fr trunc-p)))))))))))))))))
+
+  ;; Copy up to 128 samples of partition `p` into a 256-sample zero-padded FFT buffer.
+  (def- copy-part128 ((src f64-vec) (dst !f64-vec) (i i64) (base i64) (n-src i64)) -> !f64-vec
+    (if (fx>= i 128)
+      dst
+      (let ((k (fx+ base i)))
+        (copy-part128 src (if (fx< k n-src) (f64-vec-set dst i (f64-vec-ref src k)) dst) (fx+ i 1) base n-src))))
+
+  ;; Copy bins `0..128` of one partition FFT into flat `[p * 129 + k]` array.
+  (def- copy-bins129 ((src f64-vec) (dst !f64-vec) (off i64) (k i64)) -> !f64-vec
+    (if (fx>= k 129) dst
+      (copy-bins129 src (f64-vec-set dst (fx+ off k) (f64-vec-ref src k)) off (fx+ k 1))))
+
+  ;; Compute all `n-parts` 256-pt partition FFTs for one channel into `(re . im)` `f64-vec`s (`n-parts * 129`).
+  (def- all-part-ffts ((irv f64-vec) (p i64) (n-parts i64) (plan fft/FftPlan)
+                       (dre !f64-vec) (dim !f64-vec)) -> (res/Result (pair f64-vec f64-vec) str)
+    (if (fx>= p n-parts)
+      (res/Ok (cons dre dim))
+      (let ((blk (copy-part128 irv (f64-vec-make 256 0.0) 0 (fx* p 128) (f64-vec-len irv))))
+        (match (fft/complex-vec-from-real blk)
+          ((res/Err m) (res/Err m))
+          ((res/Ok cv0)
+           (match (fft/fft-with-plan cv0 plan)
+             ((res/Err m) (res/Err m))
+             ((res/Ok cv)
+              (let ((off (fx* p 129)))
+                (all-part-ffts irv (fx+ p 1) n-parts plan
+                               (copy-bins129 (fft/complexvec-re cv) dre off 0)
+                               (copy-bins129 (fft/complexvec-im cv) dim off 0))))))))))
+
+  ;; Append one transposed `[j in 0..32][p in 0..P-1][lane in 0..3]` spectral array (`132 * P` floats) onto
+  ;; reversed accumulator `acc`, rejecting any non-finite binary32 bin.
+  (def- append-transposed ((src f64-vec) (n-parts i64) (is-im bool)
+                           (j i64) (p i64) (lane i64) (acc (list f64))) -> (res/Result (list f64) str)
+    (cond
+      ((fx>= j 33) (res/Ok acc))
+      ((fx>= p n-parts) (append-transposed src n-parts is-im (fx+ j 1) 0 0 acc))
+      ((fx>= lane 4) (append-transposed src n-parts is-im j (fx+ p 1) 0 acc))
+      (t
+       (let* ((k (fx+ (fx* j 4) lane))
+              (v (cond
+                   ((fx> k 128) 0.0)
+                   ((and is-im (or (fx= k 0) (fx= k 128))) 0.0)
+                   (t (f64-vec-ref src (fx+ (fx* p 129) k)))))
+              (vf (fe/f32-round v)))
+         (if (not (finite-p vf))
+           (res/Err "audio_rt.hrtf_synth: non-finite post-FFT HRIR spectral bin")
+           (append-transposed src n-parts is-im j p (fx+ lane 1) (cons vf acc)))))))
+
+  ;; Pack one validated stereo HRIR into `P * 528` floats (`HL_r, HL_m, HR_r, HR_m`) onto reversed `acc`.
+  (def- pack-one-dir ((hl f64-vec) (hr f64-vec) (n-parts i64) (plan fft/FftPlan) (acc (list f64)))
+      -> (res/Result (list f64) str)
+    (let ((sz (fx* n-parts 129)))
+      (match (all-part-ffts hl 0 n-parts plan (f64-vec-make sz 0.0) (f64-vec-make sz 0.0))
+        ((res/Err m) (res/Err m))
+        ((res/Ok pl)
+         (match (all-part-ffts hr 0 n-parts plan (f64-vec-make sz 0.0) (f64-vec-make sz 0.0))
+           ((res/Err m) (res/Err m))
+           ((res/Ok pr)
+            (match (append-transposed (car pl) n-parts nil 0 0 0 acc)
+              ((res/Err m) (res/Err m))
+              ((res/Ok a1)
+               (match (append-transposed (cdr pl) n-parts t 0 0 0 a1)
+                 ((res/Err m) (res/Err m))
+                 ((res/Ok a2)
+                  (match (append-transposed (car pr) n-parts nil 0 0 0 a2)
+                    ((res/Err m) (res/Err m))
+                    ((res/Ok a3) (append-transposed (cdr pr) n-parts t 0 0 0 a3)))))))))))))
+
+  ;; Pack a list of validated `(hrir_L . hrir_R)` pairs into a flat `M * P * 528` KTable atlas.
+  (def- pack-pairs-loop ((pairs (list (pair f64-vec f64-vec))) (src-sr i64) (dst-sr i64) (n-parts i64)
+                         (plan fft/FftPlan) (acc (list f64))) -> (res/Result (list f64) str)
+    (if (null pairs)
+      (res/Ok (reverse acc))
+      (let ((pr (car pairs)))
+        (match (validate-prepare-hrir (car pr) (cdr pr) src-sr dst-sr n-parts)
+          ((res/Err m) (res/Err m))
+          ((res/Ok prep)
+           (match (pack-one-dir (preparedhrir-left prep) (preparedhrir-right prep) n-parts plan acc)
+             ((res/Err m) (res/Err m))
+             ((res/Ok acc2) (pack-pairs-loop (cdr pairs) src-sr dst-sr n-parts plan acc2))))))))
+
+  ;; Validate, resample, and pack `M` `(hrir_L . hrir_R)` pairs into a flat `M * P * 528` `KTable` atlas.
+  (def pack-hrtf-atlas-pairs ((pairs (list (pair f64-vec f64-vec))) (src-sr i64) (dst-sr i64) (n-parts i64))
+      -> (res/Result (list f64) str)
+    (if (null pairs)
+      (res/Err "audio_rt.hrtf_synth: atlas requires >= 1 direction")
+      (match (fft/fft-plan-create 256)
+        ((res/Err m) (res/Err m))
+        ((res/Ok plan) (pack-pairs-loop pairs src-sr dst-sr n-parts plan nil)))))
+
+  ;; Synthesize and pack a list of `HrirDir` directions into a flat `M * P * 528` `KTable` atlas.
+  (def- synth-dirs-loop ((dirs (list HrirDir)) (sr i64) (n-taps i64) (acc (list (pair f64-vec f64-vec))))
+      -> (res/Result (list (pair f64-vec f64-vec)) str)
+    (if (null dirs)
+      (res/Ok (reverse acc))
+      (let ((d (car dirs)))
+        (match (synth-hrir (hrirdir-az-deg d) (hrirdir-el-deg d) (hrirdir-dist-m d) sr n-taps)
+          ((res/Err m) (res/Err m))
+          ((res/Ok pr) (synth-dirs-loop (cdr dirs) sr n-taps (cons pr acc)))))))
+
+  ;; Synthesize procedural spherical-head HRIRs for `dirs` and pack them into an `M * P * 528` atlas.
+  (def pack-hrtf-atlas-dirs ((dirs (list HrirDir)) (sr i64) (n-parts i64)) -> (res/Result (list f64) str)
+    (if (not (or (fx= n-parts 1) (fx= n-parts 2) (fx= n-parts 4)))
+      (res/Err "audio_rt.hrtf_synth: n-parts must be 1, 2, or 4")
+      (match (synth-dirs-loop dirs sr (fx* n-parts 128) nil)
+        ((res/Err m) (res/Err m))
+        ((res/Ok pairs) (pack-hrtf-atlas-pairs pairs sr sr n-parts)))))
+
+  ;; Build `n` horizontal directions at `step-deg` spacing around `el-deg`, `dist = 1.0 m`.
+  (def- ring-dirs ((i i64) (n i64) (step-deg f64) (el-deg f64) (acc (list HrirDir))) -> (list HrirDir)
+    (if (fx>= i n)
+      (reverse acc)
+      (let* ((raw (f64* (f64 i) step-deg))
+             (az (if (f64> raw 180.0) (f64- raw 360.0) raw)))
+        (ring-dirs (fx+ i 1) n step-deg el-deg (cons (make-HrirDir az el-deg 1.0) acc)))))
+
+  ;; Default 24-direction horizontal HRTF ring (15-degree azimuth spacing: idx 0 = 0 deg, idx 6 = +90 deg left,
+  ;; idx 12 = 180 deg back, idx 18 = -90 deg right).
+  (def default-hrtf-dirs-24 () -> (list HrirDir)
+    (ring-dirs 0 24 15.0 0.0 nil))
+
+  ;; 48-direction spherical HRTF grid (`el in {-30, 0, +30}` x 16 azimuths at 22.5-degree spacing).
+  (def default-hrtf-dirs-48 () -> (list HrirDir)
+    (append (ring-dirs 0 16 22.5 -30.0 nil)
+            (append (ring-dirs 0 16 22.5 0.0 nil)
+                    (ring-dirs 0 16 22.5 30.0 nil))))
+
+  ;; Build and pack the default 24-direction horizontal HRTF atlas (`24 * P * 528` floats) for `sr`, `n-parts`.
+  (def build-default-hrtf-atlas ((sr i64) (n-parts i64)) -> (res/Result (list f64) str)
+    (pack-hrtf-atlas-dirs (default-hrtf-dirs-24) sr n-parts)))

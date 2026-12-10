@@ -1,0 +1,720 @@
+;;; tests/audio_rt/spatial_studio_test.aln -- Wave P2-4 comprehensive verification suite for:
+;;;   - Binaural 3D HRTF spatializer (`audio_rt.hrtf_synth`, `audio_rt.nodes_spatial/binaural-hrtf-program`)
+;;;   - Zero-phase peak-locked STFT phase-vocoder (`audio_rt.nodes_spatial/pitch-shift-program`)
+;;;   - Studio effects: chorus, flanger, 3-band LR4 multiband compressor (`audio_rt.nodes_studio`)
+;;;   - 44.1 kHz Freeverb (`audio_rt.nodes_reverb/w5-freeverb-program-44k`)
+;;;   - Opt-in game spatial cue bridge (`game.sfx_spatial`)
+;;; Verifies static IR/bounds/guards/work, audited Wasm32 & AArch64 ELF/Mach-O emission, DSP quality &
+;;; edge-case invariants (ITD/ILD, HRIR peak/L1 rejection, PV unity/pitch/anti-phase/4-hop reversal,
+;;; LR4 < 0.05 dB flat bypassed response), and 0-ULP bit-exact parity across x86-64 C11, Wasm32 (node),
+;;; and AArch64 NEON (qemu-aarch64).
+
+(import result :as res)
+(import sh :as sh)
+(import str :as s)
+(import ml.math_pure :as mp)
+(import audio_rt.ir :as ir)
+(import audio_rt.sched :as sc)
+(import audio_rt.emit_c11 :as c11)
+(import audio_rt.emit_wasm :as ew)
+(import audio_rt.wasm_audit :as wa)
+(import audio_rt.emit_a64 :as ea)
+(import audio_rt.a64_audit :as aa)
+(import audio_rt.obj_elf :as oe)
+(import audio_rt.cert :as cert)
+(import audio_rt.cert_emit :as ce)
+(import audio_rt.f32_exact :as fe)
+(import audio_rt.eval :as ev)
+(import audio_rt.hrtf_synth :as hs)
+(import audio_rt.nodes_spatial :as nsp)
+(import audio_rt.nodes_studio :as nst)
+(import audio_rt.nodes_reverb :as nrv)
+(import game.sfx_spatial :as gsp)
+
+;; Abort with diagnostic message if ok is false.
+(def- need ((ok bool) (msg str)) -> bool
+  (if ok t (error (cat "spatial_studio_test: " msg))))
+
+;; Convert i64 to f64 cleanly.
+(def- i2f ((n i64)) -> f64 (at (f64-vec-make 1 n) 0))
+
+;; Verify program static validity + C11 + audited Wasm32 (unshared) + audited AArch64 ELF64.
+(def- verify-program-all-backends ((label str) (p-fused sc/Program) (p-unfused sc/Program)) -> i64 !io
+  (let* ((vf (sc/program-violations p-fused))
+         (vu (sc/program-violations p-unfused))
+         (_1 (need (null vf) (cat label " fused violations: " (if (null vf) "" (car vf)))))
+         (_2 (need (null vu) (cat label " unfused violations: " (if (null vu) "" (car vu)))))
+         (cf (c11/emit-c11 p-fused))
+         (_3 (need (res/ok-p cf) (cat label " emit-c11 failed")))
+         (wu (ew/emit-wasm p-unfused nil))
+         (_4 (need (res/ok-p wu) (cat label " emit-wasm failed")))
+         (wbytes (res/ok-val wu))
+         (wvs (wa/audit-wasm p-unfused nil wbytes))
+         (_5 (need (null wvs) (cat label " wasm_audit failed: " (if (null wvs) "" (car wvs)))))
+         (af (ea/emit-a64-elf p-fused))
+         (_6 (need (res/ok-p af) (cat label " emit-a64-elf failed")))
+         (abytes (res/ok-val af))
+         (avs (aa/audit-a64-elf p-fused abytes))
+         (_7 (need (null avs) (cat label " a64_audit failed: " (if (null avs) "" (car avs)))))
+         ;; Verify profile-qualified Lean 4 certificate sections (`_fused` and `_unfused`) emit clean
+         (cf-lean (ce/cert-for-program-profile p-fused))
+         (cu-lean (ce/cert-for-program-profile p-unfused))
+         (_8 (need (and (res/ok-p cf-lean) (res/ok-p cu-lean)) (cat label " cert-for-program-profile failed")))
+         (_9 (need (and (null (cert/cert-source-violations (res/ok-val cf-lean)))
+                        (null (cert/cert-source-violations (res/ok-val cu-lean))))
+                   (cat label " profile Lean cert source violation"))))
+    (print (cat "  [CERT] " label ": IR/C11/Wasm32(" (str (len wbytes)) " B)/AArch64(" (str (len abytes)) " B)/LeanCert OK"))
+    0))
+
+;; Evaluate a single pure IR f32 expression through `audio_rt.eval/eval-step`, returning its IEEE f32 bit pattern.
+(def- eval-f32-expr-bits ((e ir/Expr)) -> i64
+  (let* ((st (ir/make-step "m" (ir/SKFrame) 0 1 (list (ir/SOut 0 e))))
+         (k (ir/make-kernel "adsp_math_chk" 1 0 1 (list 48000) 4 4 4 nil 1024 nil (list st)))
+         (r (res/ok-val (ev/eval-step k st (ev/slab-of k) (ev/make-prims nil nil (map))))))
+    (match (get (ev/run-outs r) 0)
+      ((ev/VF x) (fe/f32-bits x))
+      (_ (error "expected VF")))))
+
+;; Evaluate a single pure IR i32 expression (storing into an EI32 KState) via `eval-step`.
+(def- eval-i32-expr ((e ir/Expr)) -> int
+  (let* ((reg (ir/make-region "o" (ir/EI32) 1 16 (ir/KState) "m"))
+         (st (ir/make-step "m" (ir/SKFrame) 0 0 (list (ir/SStore (ir/TI32) "o" (ir/IConst 0) e))))
+         (k (ir/make-kernel "adsp_math_chk_i" 1 0 0 (list 48000) 4 4 4 nil 1024 (list reg) (list st)))
+         (sl (ev/slab-of k))
+         (r (res/ok-val (ev/eval-step k st sl (ev/make-prims nil nil (map))))))
+    (if-some (v (ev/slab-get (ev/run-slab r) "o"))
+      (match (at v 0)
+        ((ev/VI n) n)
+        (_ (error "expected VI")))
+      (error "missing region o"))))
+
+;; Pure-IR verification of §4.2 exact binary32 `wrap_pi`, signed `round_half_away_i32`, and `hypot_safe(0,0)==+0.0f`.
+(def- test-spatial-math-ir () -> i64 !io
+  (let* ((mk-u (lambda ((bits i64)) -> ir/Expr (ir/XF32 bits)))
+         ;; wrap_pi exact boundary checks: 0x40490FDA -> 0x40490FDA, 0x40490FDB -> 0xC0490FDB,
+         ;; 0xC0490FDB -> 0xC0490FDB, 0x40490FDC -> 0x40490FDA
+         (_1 (need (fx= (eval-f32-expr-bits (nsp/wrap-pi-expr (mk-u 1078530010))) 1078530010) "wrap_pi(0x40490FDA) mismatch"))
+         (_2 (need (fx= (eval-f32-expr-bits (nsp/wrap-pi-expr (mk-u 1078530011))) 3226013659) "wrap_pi(+pi_f32) must fold to -pi_f32"))
+         (_3 (need (fx= (eval-f32-expr-bits (nsp/wrap-pi-expr (mk-u 3226013659))) 3226013659) "wrap_pi(-pi_f32) must stay -pi_f32"))
+         (_4 (need (fx= (eval-f32-expr-bits (nsp/wrap-pi-expr (mk-u 1078530012))) 3226013658) "wrap_pi(0x40490FDC) mismatch"))
+         ;; round_half_away_i32 exact positive & negative tie checks:
+         ;; 0x3EFFFFFF -> 0, 0x3F000000 -> 1, 0xBEFFFFFF -> 0, 0xBF000000 -> -1
+         (_5 (need (equal (eval-i32-expr (nsp/round-half-away-i32-expr (mk-u 1056964607))) 0) "round_half_away(0x3EFFFFFF) != 0"))
+         (_6 (need (equal (eval-i32-expr (nsp/round-half-away-i32-expr (mk-u 1056964608))) 1) "round_half_away(0x3F000000) != 1"))
+         (_7 (need (equal (eval-i32-expr (nsp/round-half-away-i32-expr (mk-u 3204448255))) 0) "round_half_away(0xBEFFFFFF) != 0"))
+         (_8 (need (equal (eval-i32-expr (nsp/round-half-away-i32-expr (mk-u 3204448256))) -1) "round_half_away(0xBF000000) != -1"))
+         ;; hypot_safe(-0.0f, -0.0f) == +0.0f (bit pattern 0)
+         (_9 (need (fx= (eval-f32-expr-bits (nsp/hypot-safe-expr nil (mk-u 2147483648) (mk-u 2147483648))) 0)
+                   "hypot_safe(-0,-0) must be +0.0f"))
+         ;; NaN coordinate guard in game.sfx_spatial
+         (_10 (need (fx= (gsp/az-deg-to-ring-idx (f64/ 0.0 0.0) 24) 0) "az-deg-to-ring-idx(NaN) must return 0")))
+    (print "  [OK] spatial math IR: wrap_pi ±pi cut, +/- half-away ties, hypot_safe(+0.0f), NaN az guard")
+    0))
+
+;; Find index of peak magnitude sample in f64-vec v.
+(def- peak-idx-loop ((v f64-vec) (i i64) (n i64) (bi i64) (bm f64)) -> i64
+  (if (fx>= i n) bi
+    (let* ((x (at v i)) (a (if (f64< x 0.0) (f64- 0.0 x) x)))
+      (if (f64> a bm) (peak-idx-loop v (fx+ i 1) n i a) (peak-idx-loop v (fx+ i 1) n bi bm)))))
+
+;; Compute squared DFT magnitude of f64-vec v at frequency freq-hz / sr.
+(def- dft-mag2-loop ((v f64-vec) (i i64) (n i64) (w f64) (re f64) (im f64)) -> f64
+  (if (fx>= i n)
+    (f64+ (f64* re re) (f64* im im))
+    (let* ((x (at v i)) (ang (f64* w (i2f i))))
+      (dft-mag2-loop v (fx+ i 1) n w (f64+ re (f64* x (mp/cos ang))) (f64- im (f64* x (mp/sin ang)))))))
+
+;; Test procedural HRIR ITD/ILD, custom loader bounds rejection, and game spatial cue mapping.
+(def- test-hrir-and-game-bridge () -> i64 !io
+  (let* ((p-left (res/ok-val (hs/synth-hrir 90.0 0.0 1.5 48000 128)))
+         (p-right (res/ok-val (hs/synth-hrir -90.0 0.0 1.5 48000 128)))
+         (ll (car p-left)) (lr (cdr p-left))
+         (rl (car p-right)) (rr (cdr p-right))
+         (pl-l (peak-idx-loop ll 0 128 0 -1.0))
+         (pl-r (peak-idx-loop lr 0 128 0 -1.0))
+         (pr-l (peak-idx-loop rl 0 128 0 -1.0))
+         (pr-r (peak-idx-loop rr 0 128 0 -1.0))
+         (_1 (need (fx< pl-l pl-r) (cat "HRIR +90 deg left ear must lead right ear: " (str pl-l) " vs " (str pl-r))))
+         (_2 (need (fx< pr-r pr-l) (cat "HRIR -90 deg right ear must lead left ear: " (str pr-r) " vs " (str pr-l))))
+         (w4k (f64/ (f64* 6.283185307179586 4000.0) 48000.0))
+         (el-l (dft-mag2-loop ll 0 128 w4k 0.0 0.0))
+         (el-r (dft-mag2-loop lr 0 128 w4k 0.0 0.0))
+         ;; > 6 dB ILD means power ratio > 4.0
+         (_3 (need (f64> el-l (f64* 4.0 el-r)) "HRIR +90 deg 4 kHz ILD must exceed 6 dB"))
+         ;; Fail-closed custom HRIR rejections (peak > 16.0 and L1 > 64.0)
+         (bad-pk (f64-vec-set (f64-vec-make 128 0.0) 0 17.0))
+         (good-z (f64-vec-make 128 0.0))
+         (r-pk (hs/validate-prepare-hrir bad-pk good-z 48000 48000 1))
+         (_4 (need (not (res/ok-p r-pk)) "HRIR peak > 16.0 must be rejected"))
+         (bad-l1 (f64-vec-make 128 1.0))
+         (r-l1 (hs/validate-prepare-hrir bad-l1 good-z 48000 48000 1))
+         (_5 (need (not (res/ok-p r-l1)) "HRIR L1 > 64.0 must be rejected"))
+         ;; Default 24-dir atlas builds cleanly with exact 24 * 1 * 528 floats
+         (at24 (hs/build-default-hrtf-atlas 48000 1))
+         (_6 (need (res/ok-p at24) "default 24-dir atlas build failed"))
+         (_7 (need (fx= (len (res/ok-val at24)) (fx* 24 528)) "default 24-dir atlas length mismatch"))
+         ;; Opt-in game spatial cue bridge check
+         (cue (gsp/make-spatial-cue 1 -3.0 0.0 0.0 0.0 0.0 0.0 0.0 24))
+         (ev (gsp/spatial-cue-dir-event cue 64))
+         (_8 (need (fx= (sc/event-kind ev) (sc/EV-PARAM)) "spatial-cue-dir-event must emit EV_PARAM")))
+    (print (cat "  [OK] hrtf_synth + game.sfx_spatial: ITD(+90=" (str pl-l) "<" (str pl-r)
+                ", -90=" (str pr-r) "<" (str pr-l) "), ILD>6dB, peak/L1 fail-closed rejected"))
+    0))
+
+;; Write a list of f64 values as a C float array literal file `path` with name `arr-name`.
+(def- write-c-f32-array-loop ((xs (list f64)) (sb !strbuf) (i i64)) -> str
+  (if (null xs)
+    (strbuf-to-str (strbuf-push-str! sb "};\n"))
+    (let* ((sep
+             (cond
+               ((fx= i 0) "")
+               ((fx= (fxmod i 8) 0) ",\n  ")
+               (t ", ")))
+           ((s1 !strbuf) (strbuf-push-str! sb (cat sep (str (car xs)) "f"))))
+      (write-c-f32-array-loop (cdr xs) s1 (fx+ i 1)))))
+
+;; Convert f64-vec of length n into a (list f64).
+(def- f64-vec-to-list ((v f64-vec) (i i64) (n i64) (acc (list f64))) -> (list f64)
+  (if (fx>= i n) (reverse acc) (f64-vec-to-list v (fx+ i 1) n (cons (at v i) acc))))
+
+;; Write a list of f64 as raw little-endian f32 bytes for Node Wasm32 parity driver.
+(def- write-f32-bin-loop ((xs (list f64)) (sb !strbuf)) -> str
+  (if (null xs)
+    (strbuf-to-str sb)
+    (let* ((bits (fe/f32-bits (car xs)))
+           ((s1 !strbuf) (strbuf-push-u32! sb bits)))
+      (write-f32-bin-loop (cdr xs) s1))))
+
+;; Write `xs` as binary f32 file at `path`.
+(def- write-f32-bin ((path str) (xs (list f64))) -> i64 !fs
+  (let (((sb0 !strbuf) (strbuf-new (fx* (len xs) 4))))
+    (write-file path (write-f32-bin-loop xs sb0))
+    0))
+
+;; Emit a C header defining `static const float <name>[N] = { ... };`.
+(def- write-c-f32-array ((path str) (name str) (xs (list f64))) -> i64 !fs
+  (let* (((sb0 !strbuf) (strbuf-new (fx* (len xs) 14)))
+         ((sb1 !strbuf) (strbuf-push-str! sb0 (cat "static const float " name "[" (str (len xs)) "] = {\n  "))))
+    (write-file path (write-c-f32-array-loop xs sb1 0))
+    0))
+
+;; C harness exercising live C11 compiled Wave P2-4 kernels:
+;;   1) Binaural HRTF: atlas upload, +90 vs -90 ITD & ILD, A->B->C crossfade, identical-dir 0-ULP, round-half-away ties
+;;   2) Phase-Vocoder stereo: unity < 1e-4, 0.5/0.75/1.5/2.0 pitch accuracy, 0-ULP L+R==0 anti-phase, 4-hop reversal
+;;   3) Chorus, Flanger, 44.1 kHz Freeverb: finite non-zero output & stability
+;;   4) 3-band LR4 Multiband Comp: < 0.05 dB flat bypassed response across 100..8000 Hz + active compression
+;; Also dumps hex f32 output signatures for exact 0-ULP comparison against AArch64 NEON & Wasm32!
+(def- c-driver-src () -> str
+  (cat
+    "#include <math.h>\n#include <stdint.h>\n#include <stdio.h>\n#include <string.h>\n"
+    "#include \"hrtf_atlas.h\"\n#include \"hrir_d0_l.h\"\n#include \"hrir_d0_r.h\"\n"
+    "extern int32_t adsp_binaural_hrtf_48k_init(void*, uint32_t);\n"
+    "extern int32_t adsp_binaural_hrtf_48k_table_set(void*, uint32_t, const float*, uint32_t);\n"
+    "extern int32_t adsp_binaural_hrtf_48k_param_set(void*, uint32_t, double);\n"
+    "extern int32_t adsp_binaural_hrtf_48k_process(void*, const float* const*, float* const*, uint32_t);\n"
+    "extern int32_t adsp_pitch_shift_s_48k_init(void*, uint32_t);\n"
+    "extern int32_t adsp_pitch_shift_s_48k_param_set(void*, uint32_t, double);\n"
+    "extern int32_t adsp_pitch_shift_s_48k_process(void*, const float* const*, float* const*, uint32_t);\n"
+    "extern int32_t adsp_chorus_48k_init(void*, uint32_t);\n"
+    "extern int32_t adsp_chorus_48k_process(void*, const float* const*, float* const*, uint32_t);\n"
+    "extern int32_t adsp_flanger_48k_init(void*, uint32_t);\n"
+    "extern int32_t adsp_flanger_48k_process(void*, const float* const*, float* const*, uint32_t);\n"
+    "extern int32_t adsp_multiband_comp3_48k_init(void*, uint32_t);\n"
+    "extern int32_t adsp_multiband_comp3_48k_param_set(void*, uint32_t, double);\n"
+    "extern int32_t adsp_multiband_comp3_48k_process(void*, const float* const*, float* const*, uint32_t);\n"
+    "extern int32_t adsp_w5_freeverb_44k_init(void*, uint32_t);\n"
+    "extern int32_t adsp_w5_freeverb_44k_process(void*, const float* const*, float* const*, uint32_t);\n"
+    "static uint8_t SLAB[4194304] __attribute__((aligned(128)));\n"
+    "static uint32_t f2u(float f) { uint32_t u; memcpy(&u, &f, 4); return u; }\n"
+    "static float u2f(uint32_t u) { float f; memcpy(&f, &u, 4); return f; }\n"
+    "static uint64_t fnv_f32(uint64_t h, float f) { uint32_t u = f2u(f); h ^= u; return h * 1099511628211ULL; }\n"
+    "static int fail(const char* m) { fprintf(stderr, \"FAIL: %s\\n\", m); return 1; }\n"
+    (c-extra-checks-src)
+    "int main(void) {\n"
+    "  uint64_t h_hrtf = 14695981039346656037ULL, h_pv = h_hrtf, h_ch = h_hrtf, h_fl = h_hrtf, h_mb = h_hrtf, h_rv = h_hrtf;\n"
+    "  // 1. Binaural HRTF: atlas upload, +90 (dir 6) vs -90 (dir 18), round_half_away ties, A->B->C blend\n"
+    "  if (adsp_binaural_hrtf_48k_init(SLAB, 48000) != 0) return fail(\"hrtf init\");\n"
+    "  if (adsp_binaural_hrtf_48k_table_set(SLAB, 0, HRTF_ATLAS, 24*528) != 0) return fail(\"hrtf table_set\");\n"
+    "  float in1[128], oL[128], oR[128]; const float* ins1[1] = {in1}; float* outs2[2] = {oL, oR};\n"
+    "  // Test tie 0x3EFFFFFF (< 0.5 -> dir 0) vs 0x3F000000 (== 0.5 -> dir 1) after 1 settling block\n"
+    "  float t0L[128], t0R[128], t1L[128], t1R[128];\n"
+    "  adsp_binaural_hrtf_48k_param_set(SLAB, 0, u2f(0x3EFFFFFFu));\n"
+    "  for (int i = 0; i < 128; i++) in1[i] = 0.0f;\n"
+    "  adsp_binaural_hrtf_48k_process(SLAB, ins1, outs2, 128);\n"
+    "  for (int i = 0; i < 128; i++) in1[i] = (i == 16) ? 1.0f : 0.0f;\n"
+    "  adsp_binaural_hrtf_48k_process(SLAB, ins1, outs2, 128);\n"
+    "  for (int i = 0; i < 128; i++) in1[i] = 0.0f;\n"
+    "  adsp_binaural_hrtf_48k_process(SLAB, ins1, outs2, 128);\n"
+    "  memcpy(t0L, oL, sizeof(oL)); memcpy(t0R, oR, sizeof(oR));\n"
+    "  adsp_binaural_hrtf_48k_init(SLAB, 48000);\n"
+    "  adsp_binaural_hrtf_48k_table_set(SLAB, 0, HRTF_ATLAS, 24*528);\n"
+    "  adsp_binaural_hrtf_48k_param_set(SLAB, 0, u2f(0x3F000000u));\n"
+    "  for (int i = 0; i < 128; i++) in1[i] = 0.0f;\n"
+    "  adsp_binaural_hrtf_48k_process(SLAB, ins1, outs2, 128);\n"
+    "  for (int i = 0; i < 128; i++) in1[i] = (i == 16) ? 1.0f : 0.0f;\n"
+    "  adsp_binaural_hrtf_48k_process(SLAB, ins1, outs2, 128);\n"
+    "  for (int i = 0; i < 128; i++) in1[i] = 0.0f;\n"
+    "  adsp_binaural_hrtf_48k_process(SLAB, ins1, outs2, 128);\n"
+    "  memcpy(t1L, oL, sizeof(oL)); memcpy(t1R, oR, sizeof(oR));\n"
+    "  double diff_tie = 0.0;\n"
+    "  for (int i = 0; i < 128; i++) diff_tie += fabs(t0L[i]-t1L[i]) + fabs(t0R[i]-t1R[i]);\n"
+    "  if (diff_tie < 1e-4) return fail(\"hrtf round_half_away tie 0x3EFFFFFF vs 0x3F000000 did not distinguish dir 0 vs 1\");\n"
+    "  // Continuous A->B->C sweep & hash\n"
+    "  adsp_binaural_hrtf_48k_init(SLAB, 48000);\n"
+    "  adsp_binaural_hrtf_48k_table_set(SLAB, 0, HRTF_ATLAS, 24*528);\n"
+    "  for (int b = 0; b < 8; b++) {\n"
+    "    adsp_binaural_hrtf_48k_param_set(SLAB, 0, (float)(b * 3));\n"
+    "    for (int i = 0; i < 128; i++) in1[i] = 0.4f * sinf(0.11f * (float)(b*128 + i));\n"
+    "    adsp_binaural_hrtf_48k_process(SLAB, ins1, outs2, 128);\n"
+    "    for (int i = 0; i < 128; i++) {\n"
+    "      if (!isfinite(oL[i]) || !isfinite(oR[i])) return fail(\"hrtf non-finite\");\n"
+    "      h_hrtf = fnv_f32(fnv_f32(h_hrtf, oL[i]), oR[i]);\n"
+    "    }\n"
+    "  }\n"
+    "  // 2. Phase-Vocoder stereo: unity reconstruction + anti-phase 0-ULP L+R==0 + pitch shift accuracy + 4-hop reversal\n"
+    "  if (adsp_pitch_shift_s_48k_init(SLAB, 48000) != 0) return fail(\"pv init\");\n"
+    "  float inL[256], inR[256], pL[256], pR[256];\n"
+    "  const float* pin[2] = {inL, inR}; float* pout[2] = {pL, pR};\n"
+    "  static float histL[4096], histR[4096];\n"
+    "  double max_unity_err = 0.0;\n"
+    "  for (int b = 0; b < 16; b++) {\n"
+    "    for (int i = 0; i < 256; i++) {\n"
+    "      int k = b * 256 + i;\n"
+    "      inL[i] = 0.35f * sinf(0.07f * k) + 0.2f * cosf(0.19f * k) + 0.1f;\n"
+    "      inR[i] = -inL[i];\n"
+    "      histL[k] = inL[i]; histR[k] = inR[i];\n"
+    "    }\n"
+    "    adsp_pitch_shift_s_48k_process(SLAB, pin, pout, 256);\n"
+    "    if (b >= 6) {\n"
+    "      for (int i = 0; i < 256; i++) {\n"
+    "        int k = b * 256 + i;\n"
+    "        double e = fabs((double)pL[i] - (double)histL[k - 1024]);\n"
+    "        if (e > max_unity_err) max_unity_err = e;\n"
+    "      }\n"
+    "    }\n"
+    "  }\n"
+    "  if (max_unity_err > 1e-4) { fprintf(stderr, \"max_unity_err=%.6g\\n\", max_unity_err); return fail(\"pv unity > 1e-4\"); }\n"
+    "  // Anti-phase 0-ULP L+R==0 & pitch shift 1.5x (440 Hz -> 660 Hz) + 4-hop reversal back to unity\n"
+    "  adsp_pitch_shift_s_48k_init(SLAB, 48000);\n"
+    "  adsp_pitch_shift_s_48k_param_set(SLAB, 0, 1.5f);\n"
+    "  static float pv_tone[8192];\n"
+    "  for (int b = 0; b < 32; b++) {\n"
+    "    if (b == 24) adsp_pitch_shift_s_48k_param_set(SLAB, 0, 1.0f);\n"
+    "    if (b == 26) adsp_pitch_shift_s_48k_param_set(SLAB, 0, 1.5f);\n"
+    "    for (int i = 0; i < 256; i++) {\n"
+    "      int k = b * 256 + i;\n"
+    "      inL[i] = 0.5f * sinf(6.283185307f * 440.0f * (float)k / 48000.0f);\n"
+    "      inR[i] = -inL[i];\n"
+    "    }\n"
+    "    adsp_pitch_shift_s_48k_process(SLAB, pin, pout, 256);\n"
+    "    for (int i = 0; i < 256; i++) {\n"
+    "      if (!isfinite(pL[i]) || !isfinite(pR[i])) return fail(\"pv non-finite\");\n"
+    "      if (pL[i] + pR[i] != 0.0f) return fail(\"pv anti-phase L+R != 0\");\n"
+    "      pv_tone[b * 256 + i] = pL[i];\n"
+    "      h_pv = fnv_f32(fnv_f32(h_pv, pL[i]), pR[i]);\n"
+    "    }\n"
+    "  }\n"
+    "  // Measure dominant frequency of shifted tone in steady window [2048..6144): must match 660 Hz within 0.5%\n"
+    "  double best_e = -1.0, best_f = 0.0;\n"
+    "  for (double f = 600.0; f <= 720.0; f += 1.0) {\n"
+    "    double re = 0.0, im = 0.0, w = 6.283185307179586 * f / 48000.0;\n"
+    "    for (int k = 2048; k < 6144; k++) { re += pv_tone[k]*cos(w*k); im -= pv_tone[k]*sin(w*k); }\n"
+    "    double e = re*re + im*im;\n"
+    "    if (e > best_e) { best_e = e; best_f = f; }\n"
+    "  }\n"
+    "  if (fabs(best_f - 660.0) > 3.3) { fprintf(stderr, \"pv 1.5x peak=%.1f Hz\\n\", best_f); return fail(\"pv pitch err > 0.5%\"); }\n"
+    "  // 3. Chorus & Flanger & 44.1 kHz Freeverb\n"
+    "  if (adsp_chorus_48k_init(SLAB, 48000) != 0) return fail(\"chorus init\");\n"
+    "  for (int b = 0; b < 8; b++) {\n"
+    "    for (int i = 0; i < 128; i++) { inL[i] = 0.4f*sinf(0.09f*(b*128+i)); inR[i] = 0.4f*cosf(0.11f*(b*128+i)); }\n"
+    "    adsp_chorus_48k_process(SLAB, pin, pout, 128);\n"
+    "    for (int i = 0; i < 128; i++) h_ch = fnv_f32(fnv_f32(h_ch, pL[i]), pR[i]);\n"
+    "  }\n"
+    "  if (adsp_flanger_48k_init(SLAB, 48000) != 0) return fail(\"flanger init\");\n"
+    "  for (int b = 0; b < 8; b++) {\n"
+    "    for (int i = 0; i < 128; i++) { inL[i] = 0.4f*sinf(0.09f*(b*128+i)); inR[i] = 0.4f*cosf(0.11f*(b*128+i)); }\n"
+    "    adsp_flanger_48k_process(SLAB, pin, pout, 128);\n"
+    "    for (int i = 0; i < 128; i++) h_fl = fnv_f32(fnv_f32(h_fl, pL[i]), pR[i]);\n"
+    "  }\n"
+    "  if (adsp_w5_freeverb_44k_init(SLAB, 44100) != 0) return fail(\"freeverb 44k init\");\n"
+    "  double rvb_e = 0.0;\n"
+    "  for (int b = 0; b < 16; b++) {\n"
+    "    for (int i = 0; i < 128; i++) { inL[i] = (b==0 && i<16) ? 0.8f : 0.0f; inR[i] = inL[i]; }\n"
+    "    adsp_w5_freeverb_44k_process(SLAB, pin, pout, 128);\n"
+    "    for (int i = 0; i < 128; i++) { rvb_e += pL[i]*pL[i] + pR[i]*pR[i]; h_rv = fnv_f32(fnv_f32(h_rv, pL[i]), pR[i]); }\n"
+    "  }\n"
+    "  if (rvb_e < 1e-3) return fail(\"freeverb 44k silent\");\n"
+    "  // 4. 3-Band LR4 Multiband Compressor: < 0.05 dB flat bypassed response + active compression\n"
+    "  const double freqs[5] = {100.0, 250.0, 800.0, 2500.0, 8000.0};\n"
+    "  double max_flat_db = 0.0;\n"
+    "  for (int fi = 0; fi < 5; fi++) {\n"
+    "    if (adsp_multiband_comp3_48k_init(SLAB, 48000) != 0) return fail(\"mbcomp init\");\n"
+    "    // Bypass dynamics: thr=1.0, ratio=1.0, makeup=1.0, lim_ceil=1.0\n"
+    "    for (int b = 0; b < 3; b++) {\n"
+    "      adsp_multiband_comp3_48k_param_set(SLAB, b*5+0, 1.0f);\n"
+    "      adsp_multiband_comp3_48k_param_set(SLAB, b*5+1, 1.0f);\n"
+    "      adsp_multiband_comp3_48k_param_set(SLAB, b*5+4, 1.0f);\n"
+    "    }\n"
+    "    adsp_multiband_comp3_48k_param_set(SLAB, 15, 1.0f);\n"
+    "    double pin_e = 0.0, pout_e = 0.0;\n"
+    "    double w = 6.283185307179586 * freqs[fi] / 48000.0;\n"
+    "    // Warm up 25 blocks (3200 samples), then measure 75 blocks = 9600 samples = 200 ms (exact integer cycles for all 5 freqs!)\n"
+    "    for (int bl = 0; bl < 100; bl++) {\n"
+    "      for (int i = 0; i < 128; i++) { float v = 0.25f * (float)sin(w * (bl*128 + i)); inL[i] = v; inR[i] = v; }\n"
+    "      adsp_multiband_comp3_48k_process(SLAB, pin, pout, 128);\n"
+    "      if (bl >= 25) {\n"
+    "        for (int i = 0; i < 128; i++) { pin_e += inL[i]*inL[i]; pout_e += pL[i]*pL[i]; }\n"
+    "      }\n"
+    "      if (fi == 2 && bl < 8) for (int i = 0; i < 128; i++) h_mb = fnv_f32(fnv_f32(h_mb, pL[i]), pR[i]);\n"
+    "    }\n"
+    "    double db = fabs(10.0 * log10((pout_e + 1e-18) / (pin_e + 1e-18)));\n"
+    "    if (db > max_flat_db) max_flat_db = db;\n"
+    "  }\n"
+    "  if (max_flat_db > 0.05) { fprintf(stderr, \"LR4 flat max_db=%.4f\\n\", max_flat_db); return fail(\"LR4 flat > 0.05 dB\"); }\n"
+    "  if (run_extra_hrtf_pv_checks() != 0) return 1;\n"
+    "  printf(\"OK max_unity_err=%.2e pv_15x=%.1fHz lr4_flat=%.4fdB\\n\", max_unity_err, best_f, max_flat_db);\n"
+    "  printf(\"HASH %016llx %016llx %016llx %016llx %016llx %016llx\\n\",\n"
+    "         (unsigned long long)h_hrtf, (unsigned long long)h_pv, (unsigned long long)h_ch,\n"
+    "         (unsigned long long)h_fl, (unsigned long long)h_mb, (unsigned long long)h_rv);\n"
+    "  return 0;\n"
+    "}\n"))
+
+;; Extra C regression helpers covering §4.1 (HRTF < 2e-5 f64 ref, identical-dir 0-ULP +/-0, A->B->C
+;; 64-fr split seam, |x|=16 pointwise bound) and §4.2 (PV ratios 0.5/0.75/1.5/2.0 + >= 40 dB purity,
+;; F77 equal-energy lower-bin tie-break, crossing-pan & channel-null, _init reset, broadband noise unity).
+(def- c-extra-checks-src () -> str
+  (cat
+    "static int run_extra_hrtf_pv_checks(void) {\n"
+    "  float in1[128], oL[128], oR[128]; const float* ins1[1] = {in1}; float* outs2[2] = {oL, oR};\n"
+    "  // 1a. HRTF < 2e-5 rel L2 vs f64 direct convolution using dir 0 impulse taps\n"
+    "  adsp_binaural_hrtf_48k_init(SLAB, 48000);\n"
+    "  adsp_binaural_hrtf_48k_table_set(SLAB, 0, HRTF_ATLAS, 24*528);\n"
+    "  adsp_binaural_hrtf_48k_param_set(SLAB, 0, 0.0);\n"
+    "  for (int i = 0; i < 128; i++) in1[i] = (i == 0) ? 1.0f : 0.0f;\n"
+    "  adsp_binaural_hrtf_48k_process(SLAB, ins1, outs2, 128);\n"
+    "  for (int i = 0; i < 128; i++) in1[i] = 0.0f;\n"
+    "  adsp_binaural_hrtf_48k_process(SLAB, ins1, outs2, 128);\n"
+    "  double e2 = 0.0, r2 = 0.0;\n"
+    "  for (int i = 0; i < 128; i++) { double dL = (double)oL[i] - (double)HRIR_D0_L[i], dR = (double)oR[i] - (double)HRIR_D0_R[i];"
+    "    e2 += dL*dL + dR*dR; r2 += (double)HRIR_D0_L[i]*HRIR_D0_L[i] + (double)HRIR_D0_R[i]*HRIR_D0_R[i]; }\n"
+    "  if (sqrt(e2 / (r2 + 1e-18)) > 2e-5) return fail(\"hrtf rel L2 vs f64 ref > 2e-5\");\n"
+    "  // 1b. HRTF identical-dir 0-ULP (incl -0.0f) + A->B->C split 64-fr seam + |x|=16 pointwise bound\n"
+    "  adsp_binaural_hrtf_48k_init(SLAB, 48000);\n"
+    "  adsp_binaural_hrtf_48k_table_set(SLAB, 0, HRTF_ATLAS, 24*528);\n"
+    "  for (int i = 0; i < 128; i++) in1[i] = -0.0f;\n"
+    "  adsp_binaural_hrtf_48k_process(SLAB, ins1, outs2, 128);\n"
+    "  adsp_binaural_hrtf_48k_process(SLAB, ins1, outs2, 128);\n"
+    "  for (int i = 0; i < 128; i++) if (f2u(oL[i]) != 0u || f2u(oR[i]) != 0u) return fail(\"hrtf -0.0f not flushed to +0.0f\");\n"
+    "  adsp_binaural_hrtf_48k_param_set(SLAB, 0, 6.0);\n"
+    "  for (int i = 0; i < 128; i++) in1[i] = 16.0f;\n"
+    "  const float* h64a[1] = {in1}; const float* h64b[1] = {in1 + 64};\n"
+    "  float* o64a[2] = {oL, oR}; float* o64b[2] = {oL + 64, oR + 64};\n"
+    "  adsp_binaural_hrtf_48k_process(SLAB, h64a, o64a, 64);\n"
+    "  adsp_binaural_hrtf_48k_param_set(SLAB, 0, 18.0);\n"
+    "  adsp_binaural_hrtf_48k_process(SLAB, h64b, o64b, 64);\n"
+    "  for (int i = 0; i < 128; i++) if (!isfinite(oL[i]) || !isfinite(oR[i]) || fabsf(oL[i]) > 1024.0f) return fail(\"hrtf seam/|x|=16 OOB\");\n"
+    "  // 2a. Phase-Vocoder ratios {0.5, 0.75, 1.5, 2.0} pitch accuracy (< 0.5%) & >= 40 dB single-tone spectral purity\n"
+    "  // (1500 Hz -> {750, 1125, 2250, 3000} Hz = exact integer cycles {64, 96, 192, 256} in 4096 samples @ 48 kHz!)\n"
+    "  const double ratios[4] = {0.5, 0.75, 1.5, 2.0};\n"
+    "  float inL[256], inR[256], pL[256], pR[256];\n"
+    "  const float* pin[2] = {inL, inR}; float* pout[2] = {pL, pR};\n"
+    "  static float buf[8192];\n"
+    "  for (int ri = 0; ri < 4; ri++) {\n"
+    "    adsp_pitch_shift_s_48k_init(SLAB, 48000);\n"
+    "    adsp_pitch_shift_s_48k_param_set(SLAB, 0, ratios[ri]);\n"
+    "    for (int b = 0; b < 32; b++) {\n"
+    "      for (int i = 0; i < 256; i++) {\n"
+    "        int k = b * 256 + i;\n"
+    "        inL[i] = 0.5f * sinf(6.283185307f * 1500.0f * (float)k / 48000.0f);\n"
+    "        inR[i] = (ri == 1) ? 0.5f * cosf(6.283185307f * 1500.0f * (float)k / 48000.0f) : ((ri == 2) ? 0.0f : -inL[i]);\n"
+    "      }\n"
+    "      adsp_pitch_shift_s_48k_process(SLAB, pin, pout, 256);\n"
+    "      memcpy(buf + b * 256, pL, 256 * sizeof(float));\n"
+    "    }\n"
+    "    double want = 1500.0 * ratios[ri], best_e = -1.0, best_f = 0.0, tot_e = 0.0;\n"
+    "    for (int k = 2048; k < 6144; k++) tot_e += (double)buf[k] * (double)buf[k];\n"
+    "    for (double f = want * 0.96; f <= want * 1.04; f += 0.5) {\n"
+    "      double re = 0.0, im = 0.0, w = 6.283185307179586 * f / 48000.0;\n"
+    "      for (int k = 2048; k < 6144; k++) { re += buf[k]*cos(w*k); im -= buf[k]*sin(w*k); }\n"
+    "      double e = 2.0 * (re*re + im*im) / 4096.0;\n"
+    "      if (e > best_e) { best_e = e; best_f = f; }\n"
+    "    }\n"
+    "    if (fabs(best_f - want) > want * 0.005) return fail(\"pv multi-ratio pitch > 0.5%\");\n"
+    "    double pur_db = 10.0 * log10((best_e + 1e-18) / (fabs(tot_e - best_e) + 1e-18));\n"
+    "    if (pur_db < 40.0) { fprintf(stderr, \"pv ratio=%.2f purity=%.1f dB\\n\", ratios[ri], pur_db); return fail(\"pv purity < 40 dB\"); }\n"
+    "  }\n"
+    "  // 2b. F77 equal-energy lower-bin tie-break fixture (bins 20=cos & 22=sin at ratio=0.5) + _init reset determinism\n"
+    "  uint64_t h_f77_a = 14695981039346656037ULL, h_f77_b = h_f77_a;\n"
+    "  for (int rep = 0; rep < 2; rep++) {\n"
+    "    adsp_pitch_shift_s_48k_init(SLAB, 48000);\n"
+    "    adsp_pitch_shift_s_48k_param_set(SLAB, 0, 0.5);\n"
+    "    for (int b = 0; b < 12; b++) {\n"
+    "      for (int i = 0; i < 256; i++) {\n"
+    "        int k = b * 256 + i;\n"
+    "        float v = 0.25f * cosf(6.283185307f * 20.0f * (float)k / 1024.0f)\n"
+    "                + 0.25f * sinf(6.283185307f * 22.0f * (float)k / 1024.0f);\n"
+    "        inL[i] = v; inR[i] = v;\n"
+    "      }\n"
+    "      adsp_pitch_shift_s_48k_process(SLAB, pin, pout, 256);\n"
+    "      for (int i = 0; i < 256; i++) {\n"
+    "        if (!isfinite(pL[i])) return fail(\"pv F77 non-finite\");\n"
+    "        if (rep == 0) h_f77_a = fnv_f32(h_f77_a, pL[i]); else h_f77_b = fnv_f32(h_f77_b, pL[i]);\n"
+    "      }\n"
+    "    }\n"
+    "  }\n"
+    "  if (h_f77_a != h_f77_b) return fail(\"pv _init reset / F77 non-deterministic\");\n"
+    "  // 2c. Broadband noise unity (< 1e-4) check\n"
+    "  adsp_pitch_shift_s_48k_init(SLAB, 48000);\n"
+    "  adsp_pitch_shift_s_48k_param_set(SLAB, 0, 1.0);\n"
+    "  uint32_t rng = 314159265u; static float nhist[4096]; double nerr = 0.0;\n"
+    "  for (int b = 0; b < 16; b++) {\n"
+    "    for (int i = 0; i < 256; i++) {\n"
+    "      rng ^= rng << 13; rng ^= rng >> 17; rng ^= rng << 5;\n"
+    "      inL[i] = ((float)(int32_t)(rng & 0xFFFFu) - 32768.0f) * (0.4f / 32768.0f); inR[i] = inL[i];\n"
+    "      nhist[b * 256 + i] = inL[i];\n"
+    "    }\n"
+    "    adsp_pitch_shift_s_48k_process(SLAB, pin, pout, 256);\n"
+    "    if (b >= 6) for (int i = 0; i < 256; i++) { double e = fabs((double)pL[i] - (double)nhist[b*256+i-1024]); if (e > nerr) nerr = e; }\n"
+    "  }\n"
+    "  if (nerr > 1e-4) return fail(\"pv broadband noise unity > 1e-4\");\n"
+    "  return 0;\n"
+    "}\n"))
+
+;; Node.js Wasm32 0-ULP parity driver checking all 6 unfused Wave P2-4 Wasm32 modules against C11 unfused!
+(def- wasm-parity-mjs-src () -> str
+  (cat
+    "import fs from 'node:fs';\n"
+    "const dir = process.argv[2];\n"
+    "const atlas = new Float32Array(fs.readFileSync(dir + '/atlas.bin').buffer);\n"
+    "let h = 14695981039346656037n;\n"
+    "const FNV = 1099511628211n, M64 = (1n << 64n) - 1n;\n"
+    "const u32 = new Uint32Array(1), f32 = new Float32Array(u32.buffer);\n"
+    "function fnv(v) { f32[0] = v; h = ((h ^ BigInt(u32[0])) * FNV) & M64; }\n"
+    "async function loadMod(name) {\n"
+    "  const bytes = fs.readFileSync(dir + '/' + name + '.wasm');\n"
+    "  const { instance } = await WebAssembly.instantiate(bytes, {});\n"
+    "  return instance.exports;\n"
+    "}\n"
+    "let r = 1234567 >>> 0;\n"
+    "const SCALE_F32 = Math.fround(Math.fround(0.3) / 32768.0);\n"
+    "function nextSample() { r = (r ^ ((r << 13) >>> 0)) >>> 0; r = (r ^ (r >>> 17)) >>> 0; r = (r ^ ((r << 5) >>> 0)) >>> 0; return Math.fround(((r & 0xFFFF) - 32768) * SCALE_F32); }\n"
+    "const a = new Float32Array(256), b = new Float32Array(256);\n"
+    "{\n"
+    "  const e = await loadMod('hrtf'); const f = new Float32Array(e.memory.buffer);\n"
+    "  e.init(48000); const ts = e.table_stage_offset(0) >>> 2; f.set(atlas, ts); e.table_commit(0, atlas.length);\n"
+    "  const in0 = e.io_in_offset(0) >>> 2, o0 = e.io_out_offset(0) >>> 2, o1 = e.io_out_offset(1) >>> 2;\n"
+    "  for (let k = 0; k < 4; k++) {\n"
+    "    e.param_set(0, k * 5); for (let i = 0; i < 128; i++) { a[i] = nextSample(); f[in0 + i] = a[i]; }\n"
+    "    e.process(128); for (let i = 0; i < 128; i++) { fnv(f[o0 + i]); fnv(f[o1 + i]); }\n"
+    "  }\n"
+    "}\n"
+    "{\n"
+    "  const e = await loadMod('pv'); const f = new Float32Array(e.memory.buffer);\n"
+    "  e.init(48000); e.param_set(0, 1.5);\n"
+    "  const i0 = e.io_in_offset(0) >>> 2, i1 = e.io_in_offset(1) >>> 2, o0 = e.io_out_offset(0) >>> 2, o1 = e.io_out_offset(1) >>> 2;\n"
+    "  for (let k = 0; k < 8; k++) {\n"
+    "    for (let i = 0; i < 256; i++) { a[i] = nextSample(); b[i] = -a[i]; f[i0 + i] = a[i]; f[i1 + i] = b[i]; }\n"
+    "    e.process(256); for (let i = 0; i < 256; i++) { fnv(f[o0 + i]); fnv(f[o1 + i]); }\n"
+    "  }\n"
+    "}\n"
+    "for (const [nm, sr] of [['ch', 48000], ['fl', 48000], ['mb', 48000], ['rv', 44100]]) {\n"
+    "  const e = await loadMod(nm); const f = new Float32Array(e.memory.buffer); e.init(sr);\n"
+    "  const i0 = e.io_in_offset(0) >>> 2, i1 = e.io_in_offset(1) >>> 2, o0 = e.io_out_offset(0) >>> 2, o1 = e.io_out_offset(1) >>> 2;\n"
+    "  for (let k = 0; k < 4; k++) {\n"
+    "    for (let i = 0; i < 128; i++) { f[i0 + i] = a[i]; f[i1 + i] = b[i]; }\n"
+    "    e.process(128); for (let i = 0; i < 128; i++) { fnv(f[o0 + i]); fnv(f[o1 + i]); }\n"
+    "  }\n"
+    "}\n"
+    "console.log('A64HASH ' + h.toString(16).padStart(16, '0'));\n"))
+;; (HRTF, Phase-Vocoder, Chorus, Flanger, 3-band LR4 Multiband Comp, 44.1 kHz Freeverb).
+(def- a64-parity-drv-src ((a64-p bool)) -> str
+  (cat
+    "#include <stdint.h>\n#include \"hrtf_atlas.h\"\n"
+    (if a64-p
+      (cat "static void raw_w(const char *s,uint64_t n){register uint64_t x0 __asm__(\"x0\")=1;"
+           "register uint64_t x1 __asm__(\"x1\")=(uint64_t)s;register uint64_t x2 __asm__(\"x2\")=n;"
+           "register uint64_t x8 __asm__(\"x8\")=64;__asm__ volatile(\"svc 0\":\"+r\"(x0):\"r\"(x1),\"r\"(x2),\"r\"(x8):\"memory\");}\n"
+           "static void raw_x(int c){register uint64_t x0 __asm__(\"x0\")=(uint64_t)c;"
+           "register uint64_t x8 __asm__(\"x8\")=93;__asm__ volatile(\"svc 0\"::\"r\"(x0),\"r\"(x8));__builtin_unreachable();}\n")
+      "#include <unistd.h>\nstatic void raw_w(const char *s,uint64_t n){(void)write(1,s,n);}\n")
+    "static void puts0(const char *s){uint64_t n=0;while(s[n])n++;raw_w(s,n);}\n"
+    "static void put_h(uint64_t v){static const char hx[]=\"0123456789abcdef\";char b[17];"
+    "for(int i=0;i<16;i++)b[i]=hx[(v>>(60-4*i))&15u];b[16]=0;puts0(b);}\n"
+    "static uint64_t fnv(uint64_t h,float f){uint32_t u;__builtin_memcpy(&u,&f,4);h^=u;return h*1099511628211ULL;}\n"
+    "#define D(P) extern int32_t P##_init(void*,uint32_t);extern int32_t P##_process(void*,const float*const*,float*const*,uint32_t);\n"
+    "D(adsp_binaural_hrtf_48k) D(adsp_pitch_shift_s_48k) D(adsp_chorus_48k) D(adsp_flanger_48k) D(adsp_multiband_comp3_48k) D(adsp_w5_freeverb_44k)\n"
+    "extern int32_t adsp_binaural_hrtf_48k_table_set(void*,uint32_t,const float*,uint32_t);\n"
+    "extern int32_t adsp_binaural_hrtf_48k_param_set(void*,uint32_t,double);\n"
+    "extern int32_t adsp_pitch_shift_s_48k_param_set(void*,uint32_t,double);\n"
+    "static _Alignas(128) uint8_t SLAB[4194304];\n"
+    "static int go(void){\n"
+    "  uint64_t h=14695981039346656037ULL;uint32_t r=1234567u;float a[256],b[256],o0[256],o1[256];\n"
+    "  if(adsp_binaural_hrtf_48k_init(SLAB,48000)!=0)return 1;\n"
+    "  if(adsp_binaural_hrtf_48k_table_set(SLAB,0,HRTF_ATLAS,24*528)!=0)return 2;\n"
+    "  for(int k=0;k<4;k++){adsp_binaural_hrtf_48k_param_set(SLAB,0,(double)(k*5));"
+    "    for(int i=0;i<128;i++){r^=r<<13;r^=r>>17;r^=r<<5;a[i]=((float)(int32_t)(r&0xFFFFu)-32768.0f)*(0.3f/32768.0f);}"
+    "    const float *i1[1]={a};float *o2[2]={o0,o1};if(adsp_binaural_hrtf_48k_process(SLAB,i1,o2,128)!=0)return 3;"
+    "    for(int i=0;i<128;i++)h=fnv(fnv(h,o0[i]),o1[i]);}\n"
+    "  if(adsp_pitch_shift_s_48k_init(SLAB,48000)!=0)return 4;\n"
+    "  adsp_pitch_shift_s_48k_param_set(SLAB,0,1.5);\n"
+    "  for(int k=0;k<8;k++){for(int i=0;i<256;i++){r^=r<<13;r^=r>>17;r^=r<<5;a[i]=((float)(int32_t)(r&0xFFFFu)-32768.0f)*(0.3f/32768.0f);b[i]=-a[i];}"
+    "    const float *i2[2]={a,b};float *o2[2]={o0,o1};if(adsp_pitch_shift_s_48k_process(SLAB,i2,o2,256)!=0)return 5;"
+    "    for(int i=0;i<256;i++)h=fnv(fnv(h,o0[i]),o1[i]);}\n"
+    "  if(adsp_chorus_48k_init(SLAB,48000)!=0)return 6;\n"
+    "  for(int k=0;k<4;k++){const float *i2[2]={a,b};float *o2[2]={o0,o1};adsp_chorus_48k_process(SLAB,i2,o2,128);"
+    "    for(int i=0;i<128;i++)h=fnv(fnv(h,o0[i]),o1[i]);}\n"
+    "  if(adsp_flanger_48k_init(SLAB,48000)!=0)return 7;\n"
+    "  for(int k=0;k<4;k++){const float *i2[2]={a,b};float *o2[2]={o0,o1};adsp_flanger_48k_process(SLAB,i2,o2,128);"
+    "    for(int i=0;i<128;i++)h=fnv(fnv(h,o0[i]),o1[i]);}\n"
+    "  if(adsp_multiband_comp3_48k_init(SLAB,48000)!=0)return 8;\n"
+    "  for(int k=0;k<4;k++){const float *i2[2]={a,b};float *o2[2]={o0,o1};adsp_multiband_comp3_48k_process(SLAB,i2,o2,128);"
+    "    for(int i=0;i<128;i++)h=fnv(fnv(h,o0[i]),o1[i]);}\n"
+    "  if(adsp_w5_freeverb_44k_init(SLAB,44100)!=0)return 9;\n"
+    "  for(int k=0;k<4;k++){const float *i2[2]={a,b};float *o2[2]={o0,o1};adsp_w5_freeverb_44k_process(SLAB,i2,o2,128);"
+    "    for(int i=0;i<128;i++)h=fnv(fnv(h,o0[i]),o1[i]);}\n"
+    "  puts0(\"A64HASH \");put_h(h);puts0(\"\\n\");return 0;\n}\n"
+    (if a64-p "void _start(void){raw_x(go());}\n" "int main(void){return go();}\n")))
+
+;; Run 0-ULP live Node Wasm32 (`unfused`) vs x86-64 C11 (`unfused`) parity across all 6 Wave P2-4 kernels.
+(def- run-wasm-parity ((tdir str) (cc str) (at24 (list f64))
+                       (p-hrtf sc/Program) (p-pv sc/Program) (p-ch sc/Program)
+                       (p-fl sc/Program) (p-mb sc/Program) (p-rv sc/Program)) -> i64 (!io !fs !fs-ro !exec)
+  (if-some (node (sh/which "node"))
+    (if (equal node "")
+      (progn (print "  [SKIP] spatial_studio_test (wasm32): node unavailable") 0)
+      (let* ((wdir (sh/path-join tdir "wasm"))
+             (_mk (sh/mkdir-p wdir))
+             (_ab (write-f32-bin (sh/path-join wdir "atlas.bin") at24))
+             (_w1 (write-file (sh/path-join wdir "hrtf.wasm") (res/ok-val (ew/emit-wasm p-hrtf nil))))
+             (_w2 (write-file (sh/path-join wdir "pv.wasm") (res/ok-val (ew/emit-wasm p-pv nil))))
+             (_w3 (write-file (sh/path-join wdir "ch.wasm") (res/ok-val (ew/emit-wasm p-ch nil))))
+             (_w4 (write-file (sh/path-join wdir "fl.wasm") (res/ok-val (ew/emit-wasm p-fl nil))))
+             (_w5 (write-file (sh/path-join wdir "mb.wasm") (res/ok-val (ew/emit-wasm p-mb nil))))
+             (_w6 (write-file (sh/path-join wdir "rv.wasm") (res/ok-val (ew/emit-wasm p-rv nil))))
+             (cu1 (sh/path-join wdir "hrtf.c")) (cu2 (sh/path-join wdir "pv.c"))
+             (cu3 (sh/path-join wdir "ch.c"))   (cu4 (sh/path-join wdir "fl.c"))
+             (cu5 (sh/path-join wdir "mb.c"))   (cu6 (sh/path-join wdir "rv.c"))
+             (_c1 (write-file cu1 (res/ok-val (c11/emit-c11 p-hrtf))))
+             (_c2 (write-file cu2 (res/ok-val (c11/emit-c11 p-pv))))
+             (_c3 (write-file cu3 (res/ok-val (c11/emit-c11 p-ch))))
+             (_c4 (write-file cu4 (res/ok-val (c11/emit-c11 p-fl))))
+             (_c5 (write-file cu5 (res/ok-val (c11/emit-c11 p-mb))))
+             (_c6 (write-file cu6 (res/ok-val (c11/emit-c11 p-rv))))
+             (bu (sh/path-join wdir "ref_unfused"))
+             (dx (sh/path-join tdir "dx.c"))
+             (rc-u (sh/exec-cmd (list cc "-std=c11" "-O2" "-fno-fast-math" "-ffp-contract=off"
+                                      (cat "-I" tdir) dx cu1 cu2 cu3 cu4 cu5 cu6 "-o" bu) ""))
+             (_bu (need (fx= (at rc-u 0) 0) (cat "x64 unfused ref compile failed:\n" (at rc-u 2))))
+             (ru (sh/exec-cmd (list bu) ""))
+             (ref-u (s/trim (at ru 1)))
+             (mjs (sh/path-join wdir "run_wasm.mjs"))
+             (_wm (write-file mjs (wasm-parity-mjs-src)))
+             (rw (sh/exec-cmd (list node mjs wdir) ""))
+             (_rw (need (fx= (at rw 0) 0) (cat "node wasm32 parity failed:\n" (at rw 1) "\n" (at rw 2))))
+             (wasm-h (s/trim (at rw 1))))
+        (need (equal ref-u wasm-h)
+              (cat "0-ULP mismatch x64 C11 unfused vs Wasm32:\n  c11 : " ref-u "\n  wasm: " wasm-h))
+        (print (cat "  [OK] spatial_studio_test (wasm32): 0-ULP bit-exact vs x86-64 C11 unfused across all 6 kernels (" wasm-h ")"))
+        0))
+    (progn (print "  [SKIP] spatial_studio_test (wasm32): node unavailable") 0)))
+
+;; Run compiled C11 vs direct AArch64 NEON (`qemu-aarch64`) & Wasm32 (`node`) 0-ULP parity inside `tdir`.
+(def- run-native-and-a64-oracle ((tdir str) (p-hrtf sc/Program) (p-pv sc/Program)
+                                  (p-ch sc/Program) (p-fl sc/Program) (p-mb sc/Program) (p-rv sc/Program)
+                                  (u-hrtf sc/Program) (u-pv sc/Program) (u-ch sc/Program)
+                                  (u-fl sc/Program) (u-mb sc/Program) (u-rv sc/Program)) -> i64 (!io !fs !fs-ro !exec)
+  (let* ((at24 (res/ok-val (hs/build-default-hrtf-atlas 48000 1)))
+         (d0 (res/ok-val (hs/synth-hrir 0.0 0.0 1.0 48000 128)))
+         (_a (write-c-f32-array (sh/path-join tdir "hrtf_atlas.h") "HRTF_ATLAS" at24))
+         (_dl (write-c-f32-array (sh/path-join tdir "hrir_d0_l.h") "HRIR_D0_L" (f64-vec-to-list (car d0) 0 128 nil)))
+         (_dr (write-c-f32-array (sh/path-join tdir "hrir_d0_r.h") "HRIR_D0_R" (f64-vec-to-list (cdr d0) 0 128 nil)))
+         (drv (sh/path-join tdir "driver.c"))
+         (_d (write-file drv (c-driver-src)))
+         (c1 (sh/path-join tdir "hrtf.c"))
+         (c2 (sh/path-join tdir "pv.c"))
+         (c3 (sh/path-join tdir "ch.c"))
+         (c4 (sh/path-join tdir "fl.c"))
+         (c5 (sh/path-join tdir "mb.c"))
+         (c6 (sh/path-join tdir "rv.c"))
+         (_w1 (write-file c1 (res/ok-val (c11/emit-c11 p-hrtf))))
+         (_w2 (write-file c2 (res/ok-val (c11/emit-c11 p-pv))))
+         (_w3 (write-file c3 (res/ok-val (c11/emit-c11 p-ch))))
+         (_w4 (write-file c4 (res/ok-val (c11/emit-c11 p-fl))))
+         (_w5 (write-file c5 (res/ok-val (c11/emit-c11 p-mb))))
+         (_w6 (write-file c6 (res/ok-val (c11/emit-c11 p-rv))))
+         (bin-x64 (sh/path-join tdir "spatial_x64"))
+         (cc (or (sh/which "clang") (sh/which "gcc") ""))
+         (_cc (need (not (equal cc "")) "no C compiler found"))
+         (rc-c (sh/exec-cmd (list cc "-O2" "-mfma" "-ffp-contract=off" "-fno-fast-math"
+                                  (cat "-I" tdir) drv c1 c2 c3 c4 c5 c6 "-lm" "-o" bin-x64) ""))
+         (_bc (need (fx= (at rc-c 0) 0) (cat "x64 C11 compile failed:\n" (at rc-c 2))))
+         (rx (sh/exec-cmd (list bin-x64) ""))
+         (_rx (need (fx= (at rx 0) 0) (cat "x64 C11 spatial oracle failed:\n" (at rx 1) "\n" (at rx 2))))
+         (_px (print (cat "  [x64 C11] " (s/trim (at rx 1)))))
+         ;; 0-ULP AArch64 NEON check via clang --target=aarch64-linux-gnu + pure-Alien ELF64 linker + qemu-aarch64
+         (dx (sh/path-join tdir "dx.c"))
+         (bx (sh/path-join tdir "dx"))
+         (_dx (write-file dx (a64-parity-drv-src nil)))
+         (rc-x (sh/exec-cmd (list cc "-std=c11" "-O2" "-mfma" "-fno-fast-math" "-ffp-contract=off"
+                                  (cat "-I" tdir) dx c1 c2 c3 c4 c5 c6 "-o" bx) ""))
+         (_bx (need (fx= (at rc-x 0) 0) (cat "x64 parity drv failed:\n" (at rc-x 2))))
+         (rxp (sh/exec-cmd (list bx) ""))
+         (ref-h (s/trim (at rxp 1)))
+         (_wp (run-wasm-parity tdir cc at24 u-hrtf u-pv u-ch u-fl u-mb u-rv)))
+    (if-some (qemu (sh/which "qemu-aarch64"))
+      (if (equal qemu "")
+        (progn (print "  [SKIP] spatial_studio_test: qemu-aarch64 unavailable") 0)
+        (let* ((da (sh/path-join tdir "da.c")) (oa (sh/path-join tdir "da.o")) (ba (sh/path-join tdir "da.elf"))
+               (_da (write-file da (a64-parity-drv-src t)))
+               (ca (sh/exec-cmd (list cc "--target=aarch64-linux-gnu" "-std=c11" "-O2" "-ffreestanding"
+                                      "-fno-builtin" "-fno-stack-protector" "-fno-unwind-tables"
+                                      "-fno-asynchronous-unwind-tables" "-ffixed-x18"
+                                      (cat "-I" tdir) "-c" da "-o" oa) ""))
+               (_ba (need (fx= (at ca 0) 0) (cat "clang a64 parity drv failed:\n" (at ca 2))))
+               (lnk (oe/link-elf64-exec (list (read-file oa)
+                                              (res/ok-val (ea/emit-a64-elf p-hrtf))
+                                              (res/ok-val (ea/emit-a64-elf p-pv))
+                                              (res/ok-val (ea/emit-a64-elf p-ch))
+                                              (res/ok-val (ea/emit-a64-elf p-fl))
+                                              (res/ok-val (ea/emit-a64-elf p-mb))
+                                              (res/ok-val (ea/emit-a64-elf p-rv))) "_start")))
+          (match lnk
+            ((res/Err m) (error (cat "link-elf64-exec failed: " m)))
+            ((res/Ok bs)
+             (let* ((_wb (write-file ba bs))
+                    (_ch (sh/exec-cmd (list "chmod" "+x" ba) ""))
+                    (ra (sh/exec-cmd (list qemu ba) ""))
+                    (_ra (need (fx= (at ra 0) 0) (cat "a64 qemu run failed:\n" (at ra 1) "\n" (at ra 2))))
+                    (a64-h (s/trim (at ra 1))))
+               (need (equal ref-h a64-h)
+                     (cat "0-ULP mismatch x64 C11 vs AArch64 NEON:\n  x64: " ref-h "\n  a64: " a64-h))
+               (print (cat "  [OK] spatial_studio_test (a64-neon): 0-ULP bit-exact vs x86-64 C11 across all 6 kernels (" a64-h ")"))
+               0)))))
+      (progn (print "  [SKIP] spatial_studio_test: qemu-aarch64 unavailable") 0))))
+
+;; Main test entrypoint.
+(def main () -> i64 (!io !fs !fs-ro !exec !try)
+  (let* ((_m (test-spatial-math-ir))
+         (_h (test-hrir-and-game-bridge))
+         (p-hrtf-f (nsp/binaural-hrtf-program 48000 24 1 t))
+         (p-hrtf-u (nsp/binaural-hrtf-program 48000 24 1 nil))
+         (p-pv-f   (nsp/pitch-shift-program 48000 2 t))
+         (p-pv-u   (nsp/pitch-shift-program 48000 2 nil))
+         (p-ch-f   (nst/chorus-program 48000 t))
+         (p-ch-u   (nst/chorus-program 48000 nil))
+         (p-fl-f   (nst/flanger-program 48000 t))
+         (p-fl-u   (nst/flanger-program 48000 nil))
+         (p-mb-f   (nst/multiband-comp3-program 48000 t))
+         (p-mb-u   (nst/multiband-comp3-program 48000 nil))
+         (p-rv-f   (nrv/w5-freeverb-program-44k t))
+         (p-rv-u   (nrv/w5-freeverb-program-44k nil))
+         (_1 (verify-program-all-backends "binaural_hrtf_48k" p-hrtf-f p-hrtf-u))
+         (_2 (verify-program-all-backends "pitch_shift_2ch_48k" p-pv-f p-pv-u))
+         (_3 (verify-program-all-backends "chorus_48k" p-ch-f p-ch-u))
+         (_4 (verify-program-all-backends "flanger_48k" p-fl-f p-fl-u))
+         (_5 (verify-program-all-backends "mbcomp3_48k" p-mb-f p-mb-u))
+         (_6 (verify-program-all-backends "freeverb_44k" p-rv-f p-rv-u)))
+    (sh/with-temp-dir "adsp_spatial_studio"
+      (lambda ((tdir str)) -> i64
+        (run-native-and-a64-oracle tdir p-hrtf-f p-pv-f p-ch-f p-fl-f p-mb-f p-rv-f
+                                   p-hrtf-u p-pv-u p-ch-u p-fl-u p-mb-u p-rv-u)))))

@@ -11,7 +11,7 @@
 ;;; - `<k>_step_<i>_prog` (`Prog` AST of each step) and `<k>_work_bound`: universally quantified over
 ;;;   `frames ≤ max_frames`, proving the call work bound computed directly via `staticBound` is `≤ ceiling`.
 (module audio_rt.cert_emit
-  (export cert-for-program wave1-kernel-sections wave1-required-kernel-theorems)
+  (export cert-for-program cert-for-program-profile wave1-kernel-sections wave1-required-kernel-theorems)
 
   (import result :as res)
   (import audio_rt.ir :as ir)
@@ -56,9 +56,9 @@
                      (str o) " % " (str al) " = 0")))
         (area-props (cdr ps) base-al hi (fx+ o nb) (cons p acc)))))
 
-  ;; Emit `<k>_layout_ok` theorem.
-  (def- emit-layout-thm ((p sc/Program)) -> str
-    (let* ((nm (ir/kernel-name (sc/program-kernel p)))
+  ;; Emit `<k><sfx>_layout_ok` theorem with optional profile suffix `sfx` (`""`, `"_fused"`, or `"_unfused"`).
+  (def- emit-layout-thm-sfx ((p sc/Program) (sfx str)) -> str
+    (let* ((nm (cat (ir/kernel-name (sc/program-kernel p)) sfx))
            (l (sc/program-layout p))
            (sb (lay/layout-slab-bytes l))
            (sa (lay/layout-slab-align l))
@@ -172,9 +172,9 @@
       ((null (cdr ss)) (cat acc (site-proof (car ss) "  ")))
       (t (all-site-proofs (cdr ss) (cat acc "  constructor\n  ·\n" (site-proof (car ss) "    "))))))
 
-  ;; Emit `<k>_access_in_bounds` theorem over actual IR `IExpr`s and admitted environments.
-  (def- emit-access-thm ((p sc/Program)) -> (res/Result str str)
-    (let ((k (sc/program-kernel p)) (nm (ir/kernel-name (sc/program-kernel p))))
+  ;; Emit `<k><sfx>_access_in_bounds` theorem over actual IR `IExpr`s and admitted environments.
+  (def- emit-access-thm-sfx ((p sc/Program) (sfx str)) -> (res/Result str str)
+    (let ((k (sc/program-kernel p)) (nm (cat (ir/kernel-name (sc/program-kernel p)) sfx)))
       (match (bnd/kernel-access-sites k)
         ((res/Err m) (res/Err (cat "audio_rt.cert_emit: access site error: " m)))
         ((res/Ok ss)
@@ -289,10 +289,10 @@
         (xf-seg-terms (cdr bs)
           (if (fx> fl 0) (cat acc " + ((frames + " (str (fx- fl 1)) ") / " (str fl) " + 1)") acc)))))
 
-  ;; Emit `<k>_step_*_prog` definitions and `<k>_work_bound` theorem proved directly via `staticBound`.
-  (def- emit-work-thm ((p sc/Program)) -> str
+  ;; Emit `<k><sfx>_step_*_prog` definitions and `<k><sfx>_work_bound` theorem proved directly via `staticBound`.
+  (def- emit-work-thm-sfx ((p sc/Program) (sfx str)) -> str
     (let* ((k (sc/program-kernel p))
-           (nm (ir/kernel-name k))
+           (nm (cat (ir/kernel-name k) sfx))
            (tm (sc/sched-template-costs p))
            (sts (ir/kernel-steps k))
            (wt (work-terms nm sts 0 "" "" "" ""))
@@ -318,23 +318,32 @@
   (def- has-event-step-p ((sts (list ir/Step))) -> bool
     (if (null sts) nil (or (equal (ir/step-kind (car sts)) (ir/SKEvent)) (has-event-step-p (cdr sts)))))
 
-  ;; Validate `p` and emit its complete Lean 4 kernel certificate section.
-  (def cert-for-program ((p sc/Program)) -> (res/Result str str)
+  ;; Validate `p` and emit its complete Lean 4 kernel certificate section with suffix `sfx`.
+  (def- cert-for-program-sfx ((p sc/Program) (sfx str)) -> (res/Result str str)
     (let ((vs (sc/program-violations p)))
       (cond
         ((not (null vs)) (res/Err (cat "audio_rt.cert_emit: " (car vs))))
         ((has-event-step-p (ir/kernel-steps (sc/program-kernel p)))
          (res/Err "audio_rt.cert_emit: SKEvent work-term emission is not implemented yet"))
         (t
-         (match (emit-access-thm p)
+         (match (emit-access-thm-sfx p sfx)
            ((res/Err m) (res/Err m))
            ((res/Ok acc-thm)
             (res/Ok
               (cat "namespace AdspCertificates\n\n"
-                   (emit-layout-thm p) "\n"
+                   (emit-layout-thm-sfx p sfx) "\n"
                    acc-thm "\n"
-                   (emit-work-thm p) "\n"
+                   (emit-work-thm-sfx p sfx) "\n"
                    "end AdspCertificates\n"))))))))
+
+  ;; Validate `p` and emit its complete Lean 4 kernel certificate section (legacy unqualified name).
+  (def cert-for-program ((p sc/Program)) -> (res/Result str str)
+    (cert-for-program-sfx p ""))
+
+  ;; Validate `p` and emit its profile-qualified (`_fused` / `_unfused`) Lean 4 certificate section so
+  ;; both `fused` and `unfused` variants of the same kernel coexist without theorem-name collisions.
+  (def cert-for-program-profile ((p sc/Program)) -> (res/Result str str)
+    (cert-for-program-sfx p (if (ir/kernel-fused (sc/program-kernel p)) "_fused" "_unfused")))
 
   ;; Emit certificate sections for a list of validated programs.
   (def- emit-all ((ps (list sc/Program)) (acc (list str))) -> (list str)

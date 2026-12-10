@@ -1,0 +1,117 @@
+;;; lib/game/sfx_spatial.aln -- Opt-in 3D spatial audio cue helper for AlienGames.
+;;;
+;;; Pure (--caps none --strict-types), zero I/O, zero edits to `lib/game/sfx.aln` (0 B cold game bundle growth).
+;;; Maps 3D listener-relative game coordinates into the right-handed `audio_rt.hrtf_synth` spherical frame
+;;; (`azimuth +90 deg = left ear`, `-90 deg = right ear`, `0 deg = front`, `elevation in [-45, +90]`,
+;;; `distance >= 0.25 m`), discrete HRTF atlas `dir_idx` (`0 .. n-dirs - 1`), distance gain, and `EV_PARAM`
+;;; events targeting `audio_rt.nodes_spatial/binaural-hrtf-program`.
+(module game.sfx_spatial
+  (export
+    SpatialCue make-spatialcue
+    spatialcue-cue-id spatialcue-freq-hz spatialcue-az-deg spatialcue-el-deg
+    spatialcue-dist-m spatialcue-dir-idx spatialcue-gain
+    world-to-hrtf-dir az-deg-to-ring-idx make-spatial-cue
+    spatial-cue-dir-event)
+
+  (import ml.math_pure :as mp)
+  (import game.sfx :as sfx)
+  (import audio_rt.hrtf_synth :as hs)
+  (import audio_rt.sched :as sc)
+
+  ;; Spatialized AlienGames SFX cue descriptor.
+  (struct SpatialCue
+    (cue-id i64)
+    (freq-hz f64)
+    (az-deg f64)
+    (el-deg f64)
+    (dist-m f64)
+    (dir-idx i64)
+    (gain f64))
+
+  ;; Pi in f64.
+  (def- pi64 () -> f64 3.1415926535897932384626433832795)
+
+  ;; Absolute value in f64.
+  (def- fabs ((x f64)) -> f64 (if (f64< x 0.0) (f64- 0.0 x) x))
+
+  ;; Clamp f64 x to [lo, hi].
+  (def- clamp64 ((x f64) (lo f64) (hi f64)) -> f64
+    (cond
+      ((f64< x lo) lo)
+      ((f64> x hi) hi)
+      (t x)))
+
+  ;; Pure f64 atan(u) on [-tan(pi/8), +tan(pi/8)].
+  (def- atan-small ((u f64)) -> f64
+    (let* ((u2 (f64* u u))
+           (p (f64+ -0.07692307692307693 (f64* u2 0.06666666666666667)))
+           (p (f64+ 0.09090909090909091 (f64* u2 p)))
+           (p (f64+ -0.1111111111111111 (f64* u2 p)))
+           (p (f64+ 0.14285714285714285 (f64* u2 p)))
+           (p (f64+ -0.2 (f64* u2 p)))
+           (p (f64+ 0.3333333333333333 (f64* u2 p)))
+           (p (f64- 1.0 (f64* u2 p))))
+      (f64* u p)))
+
+  ;; Pure f64 atan2(y, x) in [-pi, +pi].
+  (def- atan2-f64 ((y f64) (x f64)) -> f64
+    (let* ((ax (fabs x)) (ay (fabs y)) (m (if (f64> ax ay) ax ay)))
+      (if (f64= m 0.0)
+        0.0
+        (let* ((mn (if (f64< ax ay) ax ay))
+               (t0 (f64/ mn m))
+               (hi (f64> t0 0.41421356237309503))
+               (u (if hi (f64/ (f64- t0 1.0) (f64+ t0 1.0)) t0))
+               (r0 (f64+ (if hi (f64* 0.25 (pi64)) 0.0) (atan-small u)))
+               (r1 (if (f64> ay ax) (f64- (f64* 0.5 (pi64)) r0) r0))
+               (r2 (if (f64< x 0.0) (f64- (pi64) r1) r1)))
+          (if (f64< y 0.0) (f64- 0.0 r2) r2)))))
+
+  ;; Convert world-space source `(sx, sy, sz)` relative to listener `(lx, ly, lz)` with listener yaw `yaw-rad`
+  ;; (right-handed: +x front, +y left, +z up) into a validated `HrirDir`.
+  (def world-to-hrtf-dir ((sx f64) (sy f64) (sz f64) (lx f64) (ly f64) (lz f64) (yaw-rad f64)) -> hs/HrirDir
+    (let* ((dx (f64- sx lx))
+           (dy (f64- sy ly))
+           (dz (f64- sz lz))
+           (cy (mp/cos yaw-rad))
+           (sy0 (mp/sin yaw-rad))
+           ;; Rotate world delta into listener local frame (front = +rx, left = +ry, up = +dz).
+           (rx (f64+ (f64* dx cy) (f64* dy sy0)))
+           (ry (f64- (f64* dy cy) (f64* dx sy0)))
+           (horiz (f64sqrt (f64+ (f64* rx rx) (f64* ry ry))))
+           (dist-raw (f64sqrt (f64+ (f64* horiz horiz) (f64* dz dz))))
+           (dist (if (f64< dist-raw 0.25) 0.25 dist-raw))
+           (rad2deg (f64/ 180.0 (pi64)))
+           (az-deg (f64* (atan2-f64 ry rx) rad2deg))
+           (el-deg (clamp64 (f64* (atan2-f64 dz horiz) rad2deg) -45.0 90.0)))
+      (hs/make-HrirDir az-deg el-deg dist)))
+
+  ;; True when x is finite (neither NaN nor +/-Inf).
+  (def- finite64-p ((x f64)) -> bool
+    (and (f64= x x) (f64< (if (f64< x 0.0) (f64- 0.0 x) x) 1.0e300)))
+
+  ;; Quantize azimuth in degrees (`+90 = left`, `-90 = right`) to nearest discrete horizontal ring index `0 .. n-dirs - 1`.
+  (def az-deg-to-ring-idx ((az-deg f64) (n-dirs i64)) -> i64
+    (if (or (fx<= n-dirs 1) (not (finite64-p az-deg)))
+      0
+      (let* ((wrapped (let ((w0 (f64- az-deg (f64* 360.0 (f64 (f64->int (f64/ az-deg 360.0)))))))
+                        (if (f64< w0 0.0) (f64+ w0 360.0) w0)))
+             (step (f64/ 360.0 (f64 n-dirs)))
+             (raw (f64->int (f64+ (f64/ wrapped step) 0.5)))
+             (idx (mod raw n-dirs)))
+        (if (fx< idx 0) (fx+ idx n-dirs) idx))))
+
+  ;; Build a `SpatialCue` pairing canonical `game.sfx` cue metadata with 3D listener-relative HRTF parameters.
+  (def make-spatial-cue ((cue-id i64) (sx f64) (sy f64) (sz f64)
+                         (lx f64) (ly f64) (lz f64) (yaw-rad f64) (n-dirs i64)) -> SpatialCue
+    (let* ((d (world-to-hrtf-dir sx sy sz lx ly lz yaw-rad))
+           (az (hs/hrirdir-az-deg d))
+           (el (hs/hrirdir-el-deg d))
+           (dist (hs/hrirdir-dist-m d))
+           (didx (az-deg-to-ring-idx az n-dirs))
+           (gain (clamp64 (f64/ 1.0 (f64+ 0.75 (f64* 0.25 dist))) 0.05 1.0)))
+      (make-SpatialCue cue-id (sfx/sfx-cue-freq-hz cue-id) az el dist didx gain)))
+
+  ;; Build an `EV_PARAM` scheduler event updating `binaural-hrtf-program`'s `dir_idx` (param 0) at frame `when`.
+  (def spatial-cue-dir-event ((cue SpatialCue) (when i64)) -> sc/Event
+    (sc/make-event (sc/EV-PARAM) (sc/EV-FLAG-SINGLE) 0 when 0 (f64 (spatialcue-dir-idx cue)))))
