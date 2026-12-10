@@ -675,6 +675,7 @@ func xaBeA64PeepFoldRangeCm(_ r: Any?, _ lo: Any?, _ r1: Any?, _ refM: Any?, _ f
                 (nth(1, r1)).0 == "b" &&
                 (nth(2, r1)).0 == "lbl" &&
                 nth(1, nth(2, r1)) == nth(2, b1) &&
+                refM != nil &&
                 refM[nth(2, b1)] == 1 &&
                 (nth(1, b1) == "ge" || lo < 4095)) {
                 return [(nth(1, b1) == "ge" ? lo : lo + 1), nth(1, nth(1, r1)), r1.1.1.1]
@@ -754,6 +755,7 @@ func xaBeA64PeepFoldTbnz63Range(_ ins: Any?, _ r1: Any?, _ refM: Any?, _ flagM: 
                 r1.0.0 == "b" &&
                 (nth(1, r1)).0 == "lbl" &&
                 nth(1, nth(1, r1)) == nth(3, ins) &&
+                refM != nil &&
                 refM[nth(3, ins)] == 1) {
                 return (nth(1, r1.0), r1.1.1)
             } else {

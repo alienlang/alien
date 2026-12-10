@@ -735,6 +735,7 @@ xa_be_a64_peep_fold_range_cm(R, Lo, R1, RefM, FlagM, X16OkP, CopyM) ->
                         (al_car(al_nth(1, R1)) =:= b) andalso
                         (al_car(al_nth(2, R1)) =:= lbl) andalso
                         (al_nth(1, al_nth(2, R1)) =:= al_nth(2, B1)) andalso
+                        (not (RefM =:= nil orelse RefM =:= [])) andalso
                         (maps:get(al_nth(2, B1), RefM, nil) =:= 1) andalso
                         ((al_nth(1, B1) =:= "ge") orelse (Lo < 4095))) of
                         true -> [
@@ -822,6 +823,7 @@ xa_be_a64_peep_fold_tbnz63_range(Ins, R1, RefM, FlagM, CopyM) ->
                     (al_car(al_car(R1)) =:= b) andalso
                     (al_car(al_nth(1, R1)) =:= lbl) andalso
                     (al_nth(1, al_nth(1, R1)) =:= al_nth(3, Ins)) andalso
+                    (not (RefM =:= nil orelse RefM =:= [])) andalso
                     (maps:get(al_nth(3, Ins), RefM, nil) =:= 1)) of
                     true -> al_cons(al_nth(1, al_car(R1)), al_cdr(al_cdr(R1)));
                     false -> nil

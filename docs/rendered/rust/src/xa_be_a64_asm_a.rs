@@ -2060,15 +2060,19 @@ fn xa_be_a64_peep_mid_can_cross_p(mem: Val, mid: Val) -> Val {
             let ld0 = nth(1, mem);
             let rt0 = nth(2, mem);
             if ((al_wrap((o0 + sz0)) <= mo) || (al_wrap((mo + mw)) <= o0)) {
-                if ((!al_truthy(&(mld))) || (!(al_eq(mk, sym("x")))) || ((!(mr1 == 29)) && (!(mr2 == 29)))) {
-                    if (!(al_eq(k0, mk))) {
-                        true
-                    } else {
-                        if al_truthy(&(ld0)) {
-                            ((!(rt0 == mr1)) && (!(rt0 == mr2)))
+                if ((!al_truthy(&(ld0))) || (!(al_eq(k0, sym("x")))) || (!(rt0 == 29))) {
+                    if ((!al_truthy(&(mld))) || (!(al_eq(mk, sym("x")))) || ((!(mr1 == 29)) && (!(mr2 == 29)))) {
+                        if (!(al_eq(k0, mk))) {
+                            true
                         } else {
-                            ((!al_truthy(&(mld))) || ((!(rt0 == mr1)) && (!(rt0 == mr2))))
+                            if al_truthy(&(ld0)) {
+                                ((!(rt0 == mr1)) && (!(rt0 == mr2)))
+                            } else {
+                                ((!al_truthy(&(mld))) || ((!(rt0 == mr1)) && (!(rt0 == mr2))))
+                            }
                         }
+                    } else {
+                        None
                     }
                 } else {
                     None
@@ -2463,21 +2467,46 @@ fn xa_be_a64_peep_fpinit_cross_p(ins: Val, off: Val) -> Val {
         if (nth(3, ins) == 29) {
             {
                 let o = al_wrap((nth(4, ins) * 8));
-                ((!(o == off)) && (!(al_wrap((o + 8)) == off)))
+                ((al_wrap((o + 16)) <= off) || (al_wrap((off + 8)) <= o))
             }
         } else {
             None
         }
-    } else if (al_eq(op, sym("stur-x")) ||
-        al_eq(op, sym("str-x")) ||
-        al_eq(op, sym("ldur-x")) ||
-        al_eq(op, sym("ldr-x"))) {
-        ((nth(2, ins) == 29) && (!(nth(3, ins) == off)))
+    } else if (al_eq(op, sym("stur-x")) || al_eq(op, sym("str-x"))) {
+        if (nth(2, ins) == 29) {
+            {
+                let o = nth(3, ins);
+                ((al_wrap((o + 8)) <= off) || (al_wrap((off + 8)) <= o))
+            }
+        } else {
+            None
+        }
+    } else if (al_eq(op, sym("ldur-x")) || al_eq(op, sym("ldr-x"))) {
+        if (nth(2, ins) == 29) {
+            if (!(nth(1, ins) == 29)) {
+                {
+                    let o = nth(3, ins);
+                    ((al_wrap((o + 8)) <= off) || (al_wrap((off + 8)) <= o))
+                }
+            } else {
+                None
+            }
+        } else {
+            None
+        }
     } else if al_eq(op, sym("ldp-off")) {
         if (nth(3, ins) == 29) {
-            {
-                let o = al_wrap((nth(4, ins) * 8));
-                ((!(o == off)) && (!(al_wrap((o + 8)) == off)))
+            if (!(nth(1, ins) == 29)) {
+                if (!(nth(2, ins) == 29)) {
+                    {
+                        let o = al_wrap((nth(4, ins) * 8));
+                        ((al_wrap((o + 16)) <= off) || (al_wrap((off + 8)) <= o))
+                    }
+                } else {
+                    None
+                }
+            } else {
+                None
             }
         } else {
             None

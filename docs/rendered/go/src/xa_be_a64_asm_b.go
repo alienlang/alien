@@ -872,6 +872,7 @@ func xaBeA64PeepFoldRangeCm(r any, lo any, r1 any, refM any, flagM any, x16OkP a
 				alEq(alHead(nth(1, r1)), alSym("b")) &&
 				alEq(alHead(nth(2, r1)), alSym("lbl")) &&
 				alEqual(nth(1, nth(2, r1)), nth(2, b1)) &&
+				(!(refM == nil)) &&
 				alEqual(alGet(refM, nth(2, b1)), 1) &&
 				(alEqual(nth(1, b1), "ge") || (lo < 4095))) {
 				return []any{
@@ -955,6 +956,7 @@ func xaBeA64PeepFoldTbnz63Range(ins any, r1 any, refM any, flagM any, copyM any)
 				alEq(alHead(alHead(r1)), alSym("b")) &&
 				alEq(alHead(nth(1, r1)), alSym("lbl")) &&
 				alEqual(nth(1, nth(1, r1)), nth(3, ins)) &&
+				(!(refM == nil)) &&
 				alEqual(alGet(refM, nth(3, ins)), 1)) {
 				return alCons(nth(1, alHead(r1)), alTail(alTail(r1)))
 			} else {
