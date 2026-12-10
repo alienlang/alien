@@ -1,0 +1,5 @@
+;; regress: modes=o1,o2,gc64k
+;; Direct host macro evaluator must defer eq on distinct same-type poolable literals to the sandbox, which pools them.
+(defmacro m-eq ()
+  (list 'quote (list (eq "hello" "hello") (eq 1000000000000000000000 1000000000000000000000) (eq 1.5 1.5))))
+(def main () (m-eq))
