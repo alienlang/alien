@@ -2924,6 +2924,11 @@ xa_air_rt_compact_elf_alts_ext(URefs, UAll, ExtraRoots, DaemonP, Cmod, CliMainP,
         _ ->
             xa_air_rt_in_list_p("rt_clo_cli_args", UBoth)
     end,
+    AllZeroEff = case al_truthy(AllZeroP) of
+        true ->
+            (not al_truthy(xa_air_rt_in_list_p("rt_w2s_jit_cli_exec", ExtraRoots)));
+        false -> nil
+    end,
     A0 = xa_air_rt_standalone_jit_alts(),
     A1 = case al_truthy(ParP) of
         true -> A0;
@@ -2992,7 +2997,7 @@ xa_air_rt_compact_elf_alts_ext(URefs, UAll, ExtraRoots, DaemonP, Cmod, CliMainP,
         UBoth,
         Cmod,
         CliMainP,
-        AllZeroP,
+        AllZeroEff,
         HasReplP,
         ScalarP,
         CliArgsP,
@@ -3003,7 +3008,7 @@ xa_air_rt_compact_elf_alts_ext(URefs, UAll, ExtraRoots, DaemonP, Cmod, CliMainP,
         true ->
             case (not al_truthy(TryP)) of
                 true ->
-                    case (al_truthy(CliMainP) orelse al_truthy(AllZeroP)) of
+                    case (al_truthy(CliMainP) orelse al_truthy(AllZeroEff)) of
                         true ->
                             ((not (Cmod =:= nil orelse Cmod =:= [])) andalso
                                 al_null(xa_cmod_xcmsymord(Cmod)) andalso
@@ -3045,7 +3050,7 @@ xa_air_rt_compact_elf_alts_ext(URefs, UAll, ExtraRoots, DaemonP, Cmod, CliMainP,
                 (not al_truthy(ParP)) andalso
                 (not al_truthy(TryP)) andalso
                 al_truthy(ScalarP) andalso
-                (al_truthy(CliMainP) orelse al_truthy(AllZeroP))) of
+                (al_truthy(CliMainP) orelse al_truthy(AllZeroEff))) of
                 true -> xa_append_fast(xa_air_rt_cli_min_elf_alts(), A6);
                 false -> A6
             end
