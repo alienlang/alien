@@ -21,6 +21,7 @@
 #include "rt_interact_ops.h"
 /* CR1-W2 end */
 #include "rt_dist.h"
+#include "rt_cuda_sm90a_wgmma.h"
 #include "rt_cuda_flash_attn.h"
 #include "rt_cuda_graph.h"
 #include "rt_cuda_recsys.h"
@@ -1729,6 +1730,56 @@ static bool exec_compute_op(RtState *st, char **toks, int ntoks, bool in_batch,
         }
         return rt_op_fill(st, dt, numel, &val, out_h, errcode, errbuf, errsz);
     }
+    /* FILL_RAND <f32|bf16|u32> <numel> <seed_i64> <scale_f32>: deterministic counter-based fmix32 uniform [-scale, scale]. */
+    if (strcmp(verb, "FILL_RAND") == 0) {
+        if (ntoks != 5) { strcpy(errcode, "ERR_PARSE"); snprintf(errbuf, errsz, "FILL_RAND expects 4 args"); return false; }
+        RtDtype dt;
+        int64_t numel = 0, seed64 = 0;
+        AlienArg sc_arg;
+        if (!rt_parse_dtype(toks[1], &dt) || !rt_parse_i64(toks[2], &numel) || numel < 0 ||
+            !rt_parse_i64(toks[3], &seed64) || !rt_parse_scalar_val(DT_F32, toks[4], &sc_arg) ||
+            (dt != DT_F32 && dt != DT_BF16 && dt != DT_U32)) {
+            strcpy(errcode, "ERR_PARSE"); snprintf(errbuf, errsz, "bad FILL_RAND args"); return false;
+        }
+        uint32_t seed = (uint32_t)(uint64_t)seed64;
+        float sc = sc_arg.val.f32;
+        if (st->is_cuda) {
+            if (!st->cu.loaded) { strcpy(errcode, "ERR_NO_CUDA"); snprintf(errbuf, errsz, "CUDA not initialized"); return false; }
+            if (numel > 0 && !rt_cuda_ensure_half_mod(st, errcode, errbuf, errsz)) return false;
+            int slot = rt_alloc_slot(st, dt, numel, out_h, errbuf, errsz);
+            if (slot < 0) { strcpy(errcode, st->poisoned ? "ERR_SESSION_POISONED" : "ERR_OOM"); return false; }
+            if (numel > 0) {
+                CUfunction fn = (dt == DT_F32) ? st->cu.fn_fill_rand_f32
+                              : (dt == DT_BF16) ? st->cu.fn_fill_rand_bf16 : st->cu.fn_fill_rand_u32;
+                CUdeviceptr dp = st->slots[slot].dev_ptr;
+                uint64_t un = (uint64_t)numel;
+                void *params[4] = { &dp, &un, &seed, &sc };
+                unsigned int bx = 256u;
+                unsigned int gx = rt_cuda_grid_1d_capped(un, bx);
+                CUresult r = st->cu.cuLaunchKernel(fn, gx, 1u, 1u, bx, 1u, 1u, 0, st->cu.stream, params, NULL);
+                if (r != CUDA_SUCCESS) {
+                    rt_free_slot_idx(st, slot); *out_h = 0;
+                    strcpy(errcode, "ERR_CUDA"); snprintf(errbuf, errsz, "FILL_RAND launch failed: %d", (int)r);
+                    return false;
+                }
+                st->cuda_launches++;
+            }
+            return true;
+        }
+        int slot = rt_alloc_slot(st, dt, numel, out_h, errbuf, errsz);
+        if (slot < 0) { strcpy(errcode, st->poisoned ? "ERR_SESSION_POISONED" : "ERR_OOM"); return false; }
+        float sc2 = sc * 4.656612873077393e-10f;
+        for (int64_t i = 0; i < numel; ++i) {
+            uint32_t x = ((uint32_t)i ^ seed) * 0x9E3779B1u;
+            x = (x ^ (x >> 16)) * 0x85EBCA6Bu;
+            x = (x ^ (x >> 13)) * 0xC2B2AE35u;
+            x = x ^ (x >> 16);
+            if (dt == DT_F32) ((float *)st->slots[slot].host_ptr)[i] = (float)(int32_t)x * sc2;
+            else if (dt == DT_BF16) ((uint16_t *)st->slots[slot].host_ptr)[i] = rt_f32_to_bf16((float)(int32_t)x * sc2);
+            else ((uint32_t *)st->slots[slot].host_ptr)[i] = x;
+        }
+        return true;
+    }
     if (strcmp(verb, "ARANGE") == 0) {
         if (ntoks != 3) { strcpy(errcode, "ERR_PARSE"); snprintf(errbuf, errsz, "ARANGE expects 2 args"); return false; }
         if (st->is_cuda) { strcpy(errcode, "ERR_NO_CUDA"); snprintf(errbuf, errsz, "ARANGE is CPU-only"); return false; }
@@ -2837,7 +2888,7 @@ static bool is_compute_verb(const char *v) {
                    strcmp(v, "EW_TERNARY") == 0 || strcmp(v, "EMBEDDING_BAG") == 0 ||
                    strcmp(v, "EMBEDDING_BAG_BWD") == 0 || strcmp(v, "EW_CHAIN") == 0;
         case 'F':
-            return strcmp(v, "FILL") == 0 || strcmp(v, "FILE_READ") == 0;
+            return strcmp(v, "FILL") == 0 || strcmp(v, "FILL_RAND") == 0 || strcmp(v, "FILE_READ") == 0;
         case 'G':
             return strcmp(v, "GEMM") == 0 || strcmp(v, "GEMM_EPI") == 0 ||
                    strcmp(v, "GEMV_ROWS") == 0 || strcmp(v, "GATHER") == 0;
@@ -3817,6 +3868,174 @@ static bool rt_is_big_ext_verb(const char *verb) {
            strncmp(verb, "HSTUP_", 6) == 0;
 }
 
+static void rt_daemon_fp8_lt_teardown(void *vp) {
+    RtState *st = (RtState *)vp;
+    if (!st || !st->cu.fp8_lt_state) return;
+    RtFp8LtEngine *eng = (RtFp8LtEngine *)st->cu.fp8_lt_state;
+    if (eng->initialized) rt_fp8_lt_engine_free(st, eng);
+    free(eng);
+    st->cu.fp8_lt_state = NULL;
+    st->cu.fp8_lt_teardown = NULL;
+    st->cu.fp8_lt_on_stream_free = NULL;
+}
+
+static void rt_daemon_fp8_lt_on_stream_free(void *vp, CUstream stream) {
+    RtState *st = (RtState *)vp;
+    if (!st || !st->cu.fp8_lt_state) return;
+    rt_fp8_lt_on_stream_free(st, (RtFp8LtEngine *)st->cu.fp8_lt_state, stream);
+}
+
+static RtFp8LtEngine *rt_daemon_fp8_lt_ensure(RtState *st, size_t scratch_bytes,
+                                              char *errcode, char *errbuf, size_t errsz) {
+    if (!st->is_cuda || !st->cu.loaded) {
+        strcpy(errcode, "ERR_NO_CUDA");
+        snprintf(errbuf, errsz, "FP8_LT requires CUDA session");
+        return NULL;
+    }
+    RtFp8LtEngine *eng = (RtFp8LtEngine *)st->cu.fp8_lt_state;
+    if (!eng) {
+        if (st->cu.is_capturing) {
+            strcpy(errcode, "ERR_CAPTURE");
+            snprintf(errbuf, errsz, "call FP8_LT_PREPARE before CUDA Graph capture");
+            return NULL;
+        }
+        eng = (RtFp8LtEngine *)calloc(1, sizeof(*eng));
+        if (!eng) { strcpy(errcode, "ERR_OOM"); snprintf(errbuf, errsz, "FP8_LT OOM"); return NULL; }
+        st->cu.fp8_lt_state = eng;
+        st->cu.fp8_lt_teardown = rt_daemon_fp8_lt_teardown;
+        st->cu.fp8_lt_on_stream_free = rt_daemon_fp8_lt_on_stream_free;
+    }
+    if (!eng->initialized || scratch_bytes > 0) {
+        if (!rt_fp8_lt_engine_warmup_stream(st, eng, st->cu.stream, scratch_bytes, errbuf, errsz)) {
+            strcpy(errcode, "ERR_CUDA");
+            return NULL;
+        }
+    }
+    return eng;
+}
+
+static bool rt_fp8_parse_slot_off(RtState *st, const char *tok, RtSlot **out_s, int64_t *out_off) {
+    uint64_t h = 0;
+    int64_t off = 0;
+    const char *plus = strchr(tok, '+');
+    if (plus) {
+        char hbuf[32];
+        size_t hl = (size_t)(plus - tok);
+        if (hl == 0 || hl >= sizeof(hbuf)) return false;
+        memcpy(hbuf, tok, hl);
+        hbuf[hl] = '\0';
+        if (!rt_parse_u64(hbuf, &h) || !rt_parse_i64(plus + 1, &off) || off < 0) return false;
+    } else {
+        if (!rt_parse_u64(tok, &h)) return false;
+    }
+    RtSlot *s = rt_lookup_handle(st, h);
+    if (!s || off > s->numel) return false;
+    *out_s = s;
+    *out_off = off;
+    return true;
+}
+
+/* Daemon RPC bridge for Hopper/Ada cuBLASLt FP8 GEMM & BF16->E4M3 quantization (rt_cublaslt_fp8.h):
+ *   FP8_LT_PREPARE [scratch_bytes]
+ *   FP8_LT_GEMM a[+off] b[+off] d[+off] scale_a_h scale_b_h M N K [fast_accum]
+ *   FP8_QUANT_BF16 src_bf16[+off] dst_u8[+off] scale_inv_f32_or_0 rows cols */
+static int rt_cuda_fp8_rpc_try_dispatch(RtState *st, const char *verb, char **toks, int ntoks,
+                                        char *errcode, char *errbuf, size_t errsz) {
+    if (strcmp(verb, "FP8_LT_PREPARE") == 0) {
+        int64_t sb = 0;
+        if (ntoks != 3 && ntoks != 4) {
+            strcpy(errcode, "ERR_PARSE"); snprintf(errbuf, errsz, "FP8_LT_PREPARE expects 0 or 1 arg"); return -1;
+        }
+        if (ntoks == 4 && (!rt_parse_i64(toks[3], &sb) || sb < 0)) {
+            strcpy(errcode, "ERR_PARSE"); snprintf(errbuf, errsz, "bad scratch_bytes"); return -1;
+        }
+        return rt_daemon_fp8_lt_ensure(st, (size_t)sb, errcode, errbuf, errsz) ? 1 : -1;
+    }
+    if (strcmp(verb, "FP8_LT_GEMM") == 0) {
+        if (ntoks != 11 && ntoks != 12) {
+            strcpy(errcode, "ERR_PARSE");
+            snprintf(errbuf, errsz, "FP8_LT_GEMM expects a b d sa sb M N K [fast_accum]");
+            return -1;
+        }
+        uint64_t sah = 0, sbh = 0;
+        int64_t m = 0, n = 0, k = 0, fa = 0, mk = 0, nk = 0, mn = 0;
+        int64_t a_off = 0, b_off = 0, d_off = 0;
+        RtSlot *sa_s = NULL, *sb_s = NULL, *sd_s = NULL;
+        if (!rt_fp8_parse_slot_off(st, toks[3], &sa_s, &a_off) ||
+            !rt_fp8_parse_slot_off(st, toks[4], &sb_s, &b_off) ||
+            !rt_fp8_parse_slot_off(st, toks[5], &sd_s, &d_off) ||
+            !rt_parse_u64(toks[6], &sah) || !rt_parse_u64(toks[7], &sbh) ||
+            !rt_parse_i64(toks[8], &m) || !rt_parse_i64(toks[9], &n) || !rt_parse_i64(toks[10], &k) ||
+            (ntoks == 12 && !rt_parse_i64(toks[11], &fa)) || m <= 0 || n <= 0 || k <= 0 ||
+            __builtin_mul_overflow(m, k, &mk) || __builtin_mul_overflow(n, k, &nk) || __builtin_mul_overflow(m, n, &mn)) {
+            strcpy(errcode, "ERR_PARSE"); snprintf(errbuf, errsz, "bad FP8_LT_GEMM args"); return -1;
+        }
+        RtSlot *sca = sah ? rt_lookup_handle(st, sah) : NULL, *scb = sbh ? rt_lookup_handle(st, sbh) : NULL;
+        if ((sah && !sca) || (sbh && !scb)) {
+            strcpy(errcode, "ERR_STALE_HANDLE"); snprintf(errbuf, errsz, "stale FP8_LT_GEMM scale handle"); return -1;
+        }
+        size_t d_eb = (sd_s->dtype == DT_BF16) ? 2u : ((sd_s->dtype == DT_F32) ? 4u : 1u);
+        if (!sa_s->is_cuda || !sb_s->is_cuda || !sd_s->is_cuda || sa_s->dtype != DT_U8 || sb_s->dtype != DT_U8 ||
+            (sd_s->dtype != DT_BF16 && sd_s->dtype != DT_F32 && sd_s->dtype != DT_U8) ||
+            (sca && (!sca->is_cuda || sca->dtype != DT_F32 || sca->numel < 1)) ||
+            (scb && (!scb->is_cuda || scb->dtype != DT_F32 || scb->numel < 1)) ||
+            sa_s->numel - a_off < mk || sb_s->numel - b_off < nk || sd_s->numel - d_off < mn ||
+            sd_s == sa_s || sd_s == sb_s) {
+            strcpy(errcode, "ERR_INVALID_ARG"); snprintf(errbuf, errsz, "invalid FP8_LT_GEMM slot dtype/shape/alias"); return -1;
+        }
+        RtFp8LtEngine *eng = rt_daemon_fp8_lt_ensure(st, 0, errcode, errbuf, errsz);
+        if (!eng) return -1;
+        RtFp8GemmDesc gd;
+        memset(&gd, 0, sizeof(gd));
+        gd.a_ptr = sa_s->dev_ptr + (uint64_t)a_off;
+        gd.b_ptr = sb_s->dev_ptr + (uint64_t)b_off;
+        gd.d_ptr = sd_s->dev_ptr + (uint64_t)d_off * (uint64_t)d_eb;
+        gd.scale_a_ptr = sca ? sca->dev_ptr : 0; gd.scale_b_ptr = scb ? scb->dev_ptr : 0;
+        gd.m = m; gd.n = n; gd.k = k; gd.alpha = 1.0f; gd.beta = 0.0f;
+        gd.a_dtype = RT_FP8_DT_E4M3; gd.b_dtype = RT_FP8_DT_E4M3;
+        gd.d_dtype = (sd_s->dtype == DT_BF16) ? RT_FP8_DT_BF16
+                   : (sd_s->dtype == DT_F32)  ? RT_FP8_DT_F32 : RT_FP8_DT_E4M3;
+        gd.epilogue = RT_FP8_EPI_NONE;
+        gd.scale_mode = (sca || scb) ? RT_FP8_SCALE_TENSOR : RT_FP8_SCALE_NONE;
+        gd.trans_a = 0; gd.trans_b = 1; gd.fast_accum = fa ? 1 : 0;
+        return rt_fp8_lt_gemm_ex_cap(st, eng, &gd, st->cu.is_capturing, errcode, errbuf, errsz) ? 1 : -1;
+    }
+    if (strcmp(verb, "FP8_QUANT_BF16") == 0) {
+        if (ntoks != 8) {
+            strcpy(errcode, "ERR_PARSE");
+            snprintf(errbuf, errsz, "FP8_QUANT_BF16 expects src dst scale_inv_or_0 rows cols");
+            return -1;
+        }
+        uint64_t scih = 0;
+        int64_t rows = 0, cols = 0, rc = 0, s_off = 0, d_off = 0;
+        RtSlot *ss = NULL, *ds = NULL;
+        if (!rt_fp8_parse_slot_off(st, toks[3], &ss, &s_off) ||
+            !rt_fp8_parse_slot_off(st, toks[4], &ds, &d_off) ||
+            !rt_parse_u64(toks[5], &scih) ||
+            !rt_parse_i64(toks[6], &rows) || !rt_parse_i64(toks[7], &cols) || rows <= 0 || cols <= 0 ||
+            __builtin_mul_overflow(rows, cols, &rc)) {
+            strcpy(errcode, "ERR_PARSE"); snprintf(errbuf, errsz, "bad FP8_QUANT_BF16 args"); return -1;
+        }
+        RtSlot *scs = scih ? rt_lookup_handle(st, scih) : NULL;
+        if (scih && !scs) {
+            strcpy(errcode, "ERR_STALE_HANDLE"); snprintf(errbuf, errsz, "stale FP8_QUANT_BF16 scale handle"); return -1;
+        }
+        if (!ss->is_cuda || !ds->is_cuda || ss->dtype != DT_BF16 || ds->dtype != DT_U8 ||
+            (scs && (!scs->is_cuda || scs->dtype != DT_F32 || scs->numel < 1)) ||
+            ss->numel - s_off < rc || ds->numel - d_off < rc || ss == ds) {
+            strcpy(errcode, "ERR_INVALID_ARG"); snprintf(errbuf, errsz, "invalid FP8_QUANT_BF16 slot dtype/shape"); return -1;
+        }
+        RtFp8LtEngine *eng = rt_daemon_fp8_lt_ensure(st, 0, errcode, errbuf, errsz);
+        if (!eng) return -1;
+        return rt_fp8_launch_quant_bf16_vec(st, eng, st->cu.stream,
+                                            ss->dev_ptr + (uint64_t)s_off * 2u,
+                                            ds->dev_ptr + (uint64_t)d_off,
+                                            scs ? scs->dev_ptr : 0, rc,
+                                            errcode, errbuf, errsz) ? 1 : -1;
+    }
+    return 0;
+}
+
 /* Unified extension dispatcher shared by handle_line and EXT_MULTI. */
 static int rt_try_ext_dispatch(RtState *st, const char *verb, char **toks, int ntoks,
                                char *payload, size_t psz, char *big_payload, size_t bpsz,
@@ -3892,6 +4111,7 @@ static int rt_try_ext_dispatch(RtState *st, const char *verb, char **toks, int n
     }
     if (dr == 0) dr = rt_cuda_w4_turbo_try_dispatch(st, verb, toks, ntoks, errcode, errbuf, errsz);
     if (dr == 0) dr = rt_cuda_flash_try_dispatch(st, verb, toks, ntoks, errcode, errbuf, errsz);
+    if (dr == 0) dr = rt_cuda_fp8_rpc_try_dispatch(st, verb, toks, ntoks, errcode, errbuf, errsz);
     if (dr == 0) dr = rt_cuda_vit_try_dispatch(st, verb, toks, ntoks, errcode, errbuf, errsz);
     if (dr == 0) dr = rt_cuda_sp24_try_dispatch(st, verb, toks, ntoks, payload, psz, errcode, errbuf, errsz);
     if (dr == 0) dr = rt_cuda_w8a8_try_dispatch(st, verb, toks, ntoks, payload, psz, errcode, errbuf, errsz);

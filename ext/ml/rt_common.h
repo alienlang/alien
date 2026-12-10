@@ -603,6 +603,9 @@ typedef struct {
     CUfunction fn_f16_to_bf16;
     CUfunction fn_copy_u16;
     CUfunction fn_copy_strided_u16;
+    CUfunction fn_fill_rand_f32;
+    CUfunction fn_fill_rand_bf16;
+    CUfunction fn_fill_rand_u32;
     /* Built-in PTX 7.0 vectorized 64-bit f32 elementwise, broadcast & mask kernels (S15) */
     CUmodule vec_mod;
     CUfunction fn_vec_add_f32;
@@ -689,8 +692,9 @@ typedef struct {
     } flash;
     /* Split-K GQA decode module (additive, rt_cuda_flash_attn.h). */
     struct {
-        CUmodule mod;
+        CUmodule mod, gqa8_mod;
         CUfunction p1[2][3], p2[2][3]; /* [dim:d64/d128][g:g1/g2/g4] */
+        CUfunction gqa8_p1, gqa8_p2;   /* TC m16n8k16 GQA-8 D=128 BF16 */
         CUdeviceptr scratch_O, scratch_M, scratch_S;
         size_t scratch_O_bytes, scratch_meta_bytes;
         bool used_in_cgraph;
@@ -727,6 +731,10 @@ typedef struct {
     CUmodule optim_mod;
     void *optim_ctx;
     void (*optim_ctx_free)(void *);
+    /* Hopper sm_90a WGMMA+TMA engine (RtSm90WgmmaState*, rt_cuda_sm90a_wgmma.h) */
+    void *sm90a_wgmma;
+    void (*sm90a_wgmma_free)(void *, void *);
+    bool sm90a_tried;
     CUmodule quant_mod;
     CUfunction quant_fn[8];
     /* PagedAttention decode + paged KV write state (RtPagedAttnState*, rt_cuda_paged_attn.h) */
