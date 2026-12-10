@@ -1,5 +1,6 @@
 (import crypto :as crypto)
 (import sjson :as json)
+(import regex :as rx)
 (import result :as r)
 
 ;; Build large strings without adding binary fixtures to the repository.
@@ -86,6 +87,26 @@
   (if (equal (crypto/base64-decode (invalid-input)) (r/Err "crypto: invalid base64 character"))
       "BASE64_ALLOC_OK" "FAIL first quantum"))
 
+;; Pure-literal regex $0 expansion must report the 64 MiB string limit before strbuf reserve (never OOB).
+(def- regex-elit-limit () -> bool !try
+  (match (rx/regex-compile (repeated "a" 64))
+    ((r/Err _e) nil)
+    ((r/Ok re)
+     (let* ((s (repeated "a" 64))
+            (tpl-over (repeated "$0" 5000000))
+            (tpl-exact (repeated "$0" 1048576))
+            (exact (rx/regex-replace re s tpl-exact))
+            ;; 2^20 - 1 copies of $0 plus 64 "$$" expand to exactly 64 MiB, but the O(1) bound exceeds it (exact pass).
+            (tpl-slow (cat (repeated "$0" 1048575) (repeated "$$" 64)))
+            (slow (rx/regex-replace re s tpl-slow))
+            ;; Group refs above $0 expand to "" for a pure literal, so 2^24 copies of $1 must not trip the limit.
+            (refs (rx/regex-replace re s (repeated "$1" 16777216))))
+       (and (fx= (len exact) 67108864)
+            (fx= (len slow) 67108864)
+            (fx= (len refs) 0)
+            (limit-error? (xa-try (lambda () (rx/regex-replace re s tpl-over))))
+            (limit-error? (xa-try (lambda () (rx/regex-replace re (cat "x" s) tpl-exact)))))))))
+
 ;; Main checks all length and error boundaries; run the allocation cases separately for clean heap counters.
 (def main () -> str !try
   (cond ((not (json-limit)) "FAIL JSON limit")
@@ -93,4 +114,5 @@
         ((not (encode-limit)) "FAIL Base64 encode limit")
         ((not (encode-large-input)) "FAIL Base64 large input")
         ((not (decode-limit)) "FAIL Base64 decode limit")
+        ((not (regex-elit-limit)) "FAIL Regex elit limit")
         (t "EXP_XLANG_LIMITS_OK")))
