@@ -123,6 +123,12 @@ static bool check_io_span(uint64_t off, size_t len) {
     return true;
 }
 
+#ifdef ADM_TEST_FAULT_INJECT
+typedef ssize_t (*AdmTestPwriteHookFn)(int fd, const char *name, const uint8_t *buf, size_t len, uint64_t off,
+                                       int *out_errno);
+AdmTestPwriteHookFn g_adm_test_pwrite_hook = NULL;
+#endif
+
 static int pwrite_all(AdmStore *store, int fd, const char *name, const uint8_t *buf, size_t len, uint64_t off,
                       int *out_err) {
     if (!check_io_span(off, len)) {
@@ -140,7 +146,20 @@ static int pwrite_all(AdmStore *store, int fd, const char *name, const uint8_t *
     }
     size_t done = 0;
     while (done < len) {
-        ssize_t n = pwrite(fd, buf + done, len - done, (off_t)(off + (uint64_t)done));
+        ssize_t n;
+#ifdef ADM_TEST_FAULT_INJECT
+        if (g_adm_test_pwrite_hook != NULL) {
+            int herr = 0;
+            n = g_adm_test_pwrite_hook(fd, name, buf + done, len - done, off + (uint64_t)done, &herr);
+            if (n < 0) {
+                errno = herr;
+            }
+        } else {
+            n = pwrite(fd, buf + done, len - done, (off_t)(off + (uint64_t)done));
+        }
+#else
+        n = pwrite(fd, buf + done, len - done, (off_t)(off + (uint64_t)done));
+#endif
         if (n < 0) {
             if (errno == EINTR) {
                 continue;
