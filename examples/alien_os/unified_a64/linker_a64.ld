@@ -34,9 +34,12 @@ SECTIONS {
     . = ALIGN(8);
     __bss_end = .;
     . = ALIGN(4096);
-    . += 65536;
+    __el1_stacks_base = .;
+    . += 65536; /* A64_MAX_CPUS (4) * 16384 B per-CPU EL1 stacks */
     __el1_stack_top = .;
   }
   . = ALIGN(4096);
   __kernel_rw_end = .;
+  __kernel_pa_start = __kernel_text_start - 0xffff000000000000;
+  __kernel_pa_end = __kernel_rw_end - 0xffff000000000000;
 }
