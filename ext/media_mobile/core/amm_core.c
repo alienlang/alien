@@ -1,0 +1,865 @@
+/*
+ * Alien Mobile Media C11 Core SDK: Deadlock-free owned-worker lifecycle,
+ * single-pass host output allocation, and strict ABI validation (Wave 11).
+ */
+#if !defined(_POSIX_C_SOURCE)
+#define _POSIX_C_SOURCE 200809L
+#endif
+
+#include "amm_core.h"
+
+#include <limits.h>
+#include <pthread.h>
+#include <stdbool.h>
+#include <stdint.h>
+#include <stdio.h>
+#include <stdlib.h>
+#include <string.h>
+#include <time.h>
+
+/* Linked symbols from amm_decode.o (AMM_PROFILE=0) or amm_full.o (AMM_PROFILE=1). */
+extern int32_t     amm_alien_lib_init(void);
+extern int32_t     amm_alien_lib_thread_detach(void);
+extern int32_t     amm_alien_lib_shutdown(void);
+extern const char *amm_alien_last_error(void);
+extern int64_t     amm_profile_level(void);
+extern int64_t     amm_native_exif_orient(const void *in_ptr, int64_t in_len,
+                                          void *err_ptr, int64_t err_cap);
+extern int64_t     amm_native_decode(const void *in_ptr, int64_t in_len, const void *limits_ptr,
+                                     void *alloc_ctx, void *meta_ptr,
+                                     void *err_ptr, int64_t err_cap);
+
+#if AMM_PROFILE >= 1
+extern int64_t     amm_native_encode(const void *pix_ptr, int64_t pix_len, int64_t w, int64_t h,
+                                     int64_t pix_fmt, int64_t dst_fmt, int64_t quality,
+                                     const void *limits_ptr, void *alloc_ctx, void *meta_ptr,
+                                     void *err_ptr, int64_t err_cap);
+extern int64_t     amm_native_camera_grade(const void *nv21_ptr, int64_t nv21_len,
+                                           int64_t src_w, int64_t src_h,
+                                           int64_t y_stride, int64_t uv_stride,
+                                           int64_t dst_w, int64_t dst_h,
+                                           int64_t preset_id, int64_t frame_seed,
+                                           void *out_ptr, int64_t out_cap,
+                                           void *err_ptr, int64_t err_cap);
+#endif
+
+#define AMM_MAX_SPAN_BYTES UINT64_C(268435456) /* 256 MiB */
+#define AMM_U60_MAX        ((UINT64_C(1) << 60) - UINT64_C(1))
+
+typedef enum AmmLifecycle {
+    AMM_LC_INIT = 0,
+    AMM_LC_STARTING = 1,
+    AMM_LC_RUNNING = 2,
+    AMM_LC_DRAINING = 3,
+    AMM_LC_SHUTDOWN = 4
+} AmmLifecycle;
+
+typedef enum AmmCmdKind {
+    AMM_CMD_NONE = 0,
+    AMM_CMD_EXIF = 1,
+    AMM_CMD_DECODE = 2,
+    AMM_CMD_ENCODE = 3,
+    AMM_CMD_CAMERA = 4,
+    AMM_CMD_STOP = 5
+} AmmCmdKind;
+
+typedef struct AmmAllocCtx {
+    uint8_t *buf;
+    size_t   len;
+} AmmAllocCtx;
+
+typedef struct AmmRequest {
+    AmmCmdKind         kind;
+    const uint8_t     *in_ptr;
+    size_t             in_len;
+    uint8_t            limits_wire[56];
+    uint8_t            meta_wire[24];
+    uint32_t           w;
+    uint32_t           h;
+    uint32_t           y_stride;
+    uint32_t           uv_stride;
+    uint32_t           dst_w;
+    uint32_t           dst_h;
+    uint32_t           pix_fmt;
+    uint32_t           dst_fmt;
+    uint32_t           quality;
+    uint32_t           preset_id;
+    uint32_t           frame_seed;
+    uint8_t           *out_rgba;
+    size_t             out_cap;
+    AmmAllocCtx        alloc_ctx;
+    uint8_t            out_orient;
+    AmmError           rc;
+    bool               done;
+    char               err_msg[512];
+} AmmRequest;
+
+static pthread_mutex_t g_cmd_mu = PTHREAD_MUTEX_INITIALIZER;
+static pthread_cond_t  g_cmd_cv = PTHREAD_COND_INITIALIZER;
+static pthread_cond_t  g_done_cv = PTHREAD_COND_INITIALIZER;
+static pthread_cond_t  g_idle_cv = PTHREAD_COND_INITIALIZER;
+static pthread_cond_t  g_shutdown_cv = PTHREAD_COND_INITIALIZER;
+
+static AmmLifecycle    g_lifecycle = AMM_LC_INIT;
+static bool            g_trapped = false;
+static bool            g_rt_inited = false;
+static int             g_init_done = 0;
+static int             g_init_ok = 0;
+static int             g_slot_busy = 0;
+static int             g_has_cmd = 0;
+static pthread_t       g_worker;
+static AmmRequest     *g_active_req = NULL;
+
+static _Thread_local char amm_tls_err[512];
+
+#ifdef AMM_TESTING
+static AmmTestHooks g_hooks;
+
+void amm_test_set_hooks(const AmmTestHooks *hooks) {
+    pthread_mutex_lock(&g_cmd_mu);
+    if (hooks != NULL) {
+        g_hooks = *hooks;
+    } else {
+        memset(&g_hooks, 0, sizeof(g_hooks));
+    }
+    pthread_mutex_unlock(&g_cmd_mu);
+}
+
+void amm_test_reset_after_shutdown(void) {
+    pthread_mutex_lock(&g_cmd_mu);
+    if (g_lifecycle == AMM_LC_SHUTDOWN && g_slot_busy == 0 && g_has_cmd == 0) {
+        g_lifecycle = AMM_LC_INIT;
+        g_trapped = false;
+        g_rt_inited = false;
+        g_init_done = 0;
+        g_init_ok = 0;
+        g_active_req = NULL;
+        memset(&g_hooks, 0, sizeof(g_hooks));
+    }
+    pthread_mutex_unlock(&g_cmd_mu);
+}
+
+static void amm_sleep_ms(int ms) {
+    if (ms <= 0) {
+        return;
+    }
+    struct timespec ts;
+    ts.tv_sec = ms / 1000;
+    ts.tv_nsec = (long)(ms % 1000) * 1000000L;
+    nanosleep(&ts, NULL);
+}
+#endif
+
+static void amm_set_tls_err(const char *msg) {
+    if (msg == NULL || msg[0] == '\0') {
+        amm_tls_err[0] = '\0';
+        return;
+    }
+    size_t n = strlen(msg);
+    if (n >= sizeof(amm_tls_err)) {
+        n = sizeof(amm_tls_err) - 1u;
+    }
+    memcpy(amm_tls_err, msg, n);
+    amm_tls_err[n] = '\0';
+}
+
+static void amm_store_u32_le(uint8_t *p, uint32_t v) {
+    p[0] = (uint8_t)(v & 0xFFu);
+    p[1] = (uint8_t)((v >> 8) & 0xFFu);
+    p[2] = (uint8_t)((v >> 16) & 0xFFu);
+    p[3] = (uint8_t)((v >> 24) & 0xFFu);
+}
+
+static void amm_store_u64_le(uint8_t *p, uint64_t v) {
+    amm_store_u32_le(p, (uint32_t)(v & UINT64_C(0xFFFFFFFF)));
+    amm_store_u32_le(p + 4, (uint32_t)(v >> 32));
+}
+
+static uint32_t amm_load_u32_le(const uint8_t *p) {
+    return (uint32_t)p[0] |
+           ((uint32_t)p[1] << 8) |
+           ((uint32_t)p[2] << 16) |
+           ((uint32_t)p[3] << 24);
+}
+
+#if AMM_PROFILE >= 1
+static bool amm_spans_overlap(const void *a, size_t alen, const void *b, size_t blen) {
+    uintptr_t a0 = (uintptr_t)a;
+    uintptr_t b0 = (uintptr_t)b;
+    if (a0 == b0) {
+        return true;
+    }
+    if (a0 < b0) {
+        return (b0 - a0) < alen;
+    }
+    return (a0 - b0) < blen;
+}
+#endif
+
+static bool amm_pack_limits(const AmmLimits *lim, uint8_t wire[56]) {
+    if (lim->struct_size != (uint32_t)sizeof(AmmLimits)) {
+        return false;
+    }
+    if (lim->max_width == 0u || lim->max_height == 0u ||
+        lim->max_pixels == 0u || lim->max_pixels > AMM_U60_MAX ||
+        lim->max_bytes == 0u || lim->max_bytes > AMM_U60_MAX ||
+        lim->max_frames == 0u || lim->max_input_bytes == 0u ||
+        lim->max_output_bytes == 0u || lim->auto_orient > 1u) {
+        return false;
+    }
+    amm_store_u64_le(wire + 0, (uint64_t)lim->max_width);
+    amm_store_u64_le(wire + 8, (uint64_t)lim->max_height);
+    amm_store_u64_le(wire + 16, lim->max_pixels);
+    amm_store_u64_le(wire + 24, lim->max_bytes);
+    amm_store_u64_le(wire + 32, (uint64_t)lim->max_frames);
+    amm_store_u64_le(wire + 40, (uint64_t)lim->max_input_bytes);
+    amm_store_u32_le(wire + 48, (uint32_t)lim->auto_orient);
+    amm_store_u32_le(wire + 52, lim->max_output_bytes);
+    return true;
+}
+
+void *amm_host_alloc(void *vctx, int64_t nbytes) {
+    AmmAllocCtx *ctx = (AmmAllocCtx *)vctx;
+    if (ctx == NULL || nbytes < 0 || (uint64_t)nbytes > AMM_MAX_SPAN_BYTES || ctx->buf != NULL) {
+        return NULL;
+    }
+    size_t sz = (nbytes > 0) ? (size_t)nbytes : 1u;
+    uint8_t *p = (uint8_t *)malloc(sz);
+    if (p == NULL) {
+        return NULL;
+    }
+    ctx->buf = p;
+    ctx->len = (size_t)nbytes;
+    return p;
+}
+
+static void amm_worker_fetch_trap_err(char dst[512]) {
+    dst[0] = '\0';
+    const char *e = amm_alien_last_error();
+    if (e != NULL && e[0] != '\0') {
+        size_t n = strlen(e);
+        if (n >= 512u) {
+            n = 511u;
+        }
+        memcpy(dst, e, n);
+        dst[n] = '\0';
+        return;
+    }
+    memcpy(dst, "amm: runtime trap", 18u);
+}
+
+static void amm_worker_exec_req(AmmRequest *req, bool *out_trapped) {
+    *out_trapped = false;
+    req->err_msg[0] = '\0';
+    int64_t raw_rc = 0;
+
+#ifdef AMM_TESTING
+    void (*enter_hook)(void) = NULL;
+    int delay_ms = 0;
+    int force_trap = 0;
+    pthread_mutex_lock(&g_cmd_mu);
+    enter_hook = g_hooks.on_cmd_enter_hook;
+    delay_ms = g_hooks.delay_cmd_ms;
+    if (g_hooks.force_trap_once) {
+        force_trap = 1;
+        g_hooks.force_trap_once = 0;
+    }
+    pthread_mutex_unlock(&g_cmd_mu);
+    if (enter_hook != NULL) {
+        enter_hook();
+    }
+    if (delay_ms > 0) {
+        amm_sleep_ms(delay_ms);
+    }
+    if (force_trap) {
+        raw_rc = 0;
+        goto handle_rc;
+    }
+#endif
+
+    switch (req->kind) {
+    case AMM_CMD_EXIF:
+        raw_rc = amm_native_exif_orient(req->in_ptr, (int64_t)req->in_len,
+                                        req->err_msg, (int64_t)sizeof(req->err_msg));
+        if (raw_rc >= 1 && raw_rc <= 8) {
+            req->out_orient = (uint8_t)raw_rc;
+            req->rc = AMM_OK;
+            return;
+        }
+        break;
+    case AMM_CMD_DECODE:
+        raw_rc = amm_native_decode(req->in_ptr, (int64_t)req->in_len,
+                                   req->limits_wire, &req->alloc_ctx, req->meta_wire,
+                                   req->err_msg, (int64_t)sizeof(req->err_msg));
+        if (raw_rc == 1) {
+            req->rc = AMM_OK;
+            return;
+        }
+        break;
+#if AMM_PROFILE >= 1
+    case AMM_CMD_ENCODE:
+        raw_rc = amm_native_encode(req->in_ptr, (int64_t)req->in_len,
+                                   (int64_t)req->w, (int64_t)req->h,
+                                   (int64_t)req->pix_fmt, (int64_t)req->dst_fmt,
+                                   (int64_t)req->quality, req->limits_wire,
+                                   &req->alloc_ctx, req->meta_wire,
+                                   req->err_msg, (int64_t)sizeof(req->err_msg));
+        if (raw_rc == 1) {
+            req->rc = AMM_OK;
+            return;
+        }
+        break;
+    case AMM_CMD_CAMERA:
+        raw_rc = amm_native_camera_grade(req->in_ptr, (int64_t)req->in_len,
+                                         (int64_t)req->w, (int64_t)req->h,
+                                         (int64_t)req->y_stride, (int64_t)req->uv_stride,
+                                         (int64_t)req->dst_w, (int64_t)req->dst_h,
+                                         (int64_t)req->preset_id, (int64_t)req->frame_seed,
+                                         req->out_rgba, (int64_t)req->out_cap,
+                                         req->err_msg, (int64_t)sizeof(req->err_msg));
+        if (raw_rc == 1) {
+            req->rc = AMM_OK;
+            return;
+        }
+        break;
+#endif
+    default:
+        raw_rc = -AMM_ERR_INVALID_ARG;
+        break;
+    }
+
+#ifdef AMM_TESTING
+handle_rc:
+#endif
+    /* Unconditionally release any single-pass host allocation on error or trap. */
+    if (req->alloc_ctx.buf != NULL) {
+        free(req->alloc_ctx.buf);
+        req->alloc_ctx.buf = NULL;
+        req->alloc_ctx.len = 0u;
+    }
+    if (raw_rc == 0) {
+        *out_trapped = true;
+        req->rc = AMM_ERR_TRAPPED;
+        amm_worker_fetch_trap_err(req->err_msg);
+    } else if (raw_rc < 0 && raw_rc >= -9) {
+        req->rc = (AmmError)(-raw_rc);
+        req->err_msg[sizeof(req->err_msg) - 1u] = '\0';
+    } else {
+        *out_trapped = true;
+        req->rc = AMM_ERR_TRAPPED;
+        amm_worker_fetch_trap_err(req->err_msg);
+    }
+}
+
+static void *amm_worker_main(void *arg) {
+    (void)arg;
+    int init_rc = 0;
+
+#ifdef AMM_TESTING
+    int delay_ms = 0;
+    int force_fail = 0;
+    void (*start_hook)(void) = NULL;
+    pthread_mutex_lock(&g_cmd_mu);
+    delay_ms = g_hooks.delay_start_ms;
+    force_fail = g_hooks.fail_lib_init;
+    start_hook = g_hooks.on_starting_hook;
+    pthread_mutex_unlock(&g_cmd_mu);
+    if (start_hook != NULL) {
+        start_hook();
+    }
+    if (delay_ms > 0) {
+        amm_sleep_ms(delay_ms);
+    }
+    if (force_fail) {
+        init_rc = -1;
+    } else {
+        init_rc = amm_alien_lib_init();
+    }
+#else
+    init_rc = amm_alien_lib_init();
+#endif
+
+    pthread_mutex_lock(&g_cmd_mu);
+    g_init_ok = (init_rc == 0) ? 1 : 0;
+    g_init_done = 1;
+    pthread_cond_broadcast(&g_idle_cv);
+    if (!g_init_ok) {
+        pthread_mutex_unlock(&g_cmd_mu);
+        return NULL;
+    }
+
+    for (;;) {
+        while (!g_has_cmd) {
+            pthread_cond_wait(&g_cmd_cv, &g_cmd_mu);
+        }
+        AmmRequest *req = g_active_req;
+        g_has_cmd = 0;
+        if (req == NULL || req->kind == AMM_CMD_STOP) {
+            bool rt_inited = g_rt_inited;
+            pthread_mutex_unlock(&g_cmd_mu);
+            /* Always detach & shut down Alien runtime when initialized (even after recoverable trap). */
+            if (rt_inited) {
+                (void)amm_alien_lib_thread_detach();
+                (void)amm_alien_lib_shutdown();
+            }
+            return NULL;
+        }
+        pthread_mutex_unlock(&g_cmd_mu);
+
+        bool trapped = false;
+        amm_worker_exec_req(req, &trapped);
+
+        pthread_mutex_lock(&g_cmd_mu);
+        if (trapped) {
+            g_trapped = true;
+        }
+        req->done = true;
+        pthread_cond_signal(&g_done_cv);
+    }
+}
+
+static AmmError amm_submit(AmmRequest *req) {
+    pthread_mutex_lock(&g_cmd_mu);
+
+    for (;;) {
+        if (g_trapped) {
+            pthread_mutex_unlock(&g_cmd_mu);
+            amm_set_tls_err("amm: runtime is trapped");
+            return AMM_ERR_TRAPPED;
+        }
+        if (g_lifecycle >= AMM_LC_DRAINING) {
+            pthread_mutex_unlock(&g_cmd_mu);
+            amm_set_tls_err("amm: runtime is shut down");
+            return AMM_ERR_SHUTDOWN;
+        }
+        if (g_lifecycle == AMM_LC_INIT) {
+            g_lifecycle = AMM_LC_STARTING;
+            g_init_done = 0;
+            g_init_ok = 0;
+
+            int rc_create = 0;
+#ifdef AMM_TESTING
+            if (g_hooks.fail_pthread_create) {
+                rc_create = -1;
+            } else {
+                rc_create = pthread_create(&g_worker, NULL, amm_worker_main, NULL);
+            }
+#else
+            rc_create = pthread_create(&g_worker, NULL, amm_worker_main, NULL);
+#endif
+            if (rc_create != 0) {
+                g_trapped = true;
+                g_lifecycle = AMM_LC_SHUTDOWN;
+                pthread_cond_broadcast(&g_idle_cv);
+                pthread_cond_broadcast(&g_shutdown_cv);
+                pthread_mutex_unlock(&g_cmd_mu);
+                amm_set_tls_err("amm: worker spawn failed");
+                return AMM_ERR_TRAPPED;
+            }
+
+            while (!g_init_done) {
+                pthread_cond_wait(&g_idle_cv, &g_cmd_mu);
+            }
+            if (g_init_ok == 0) {
+                pthread_mutex_unlock(&g_cmd_mu);
+                (void)pthread_join(g_worker, NULL);
+                pthread_mutex_lock(&g_cmd_mu);
+                g_trapped = true;
+                g_lifecycle = AMM_LC_SHUTDOWN;
+                pthread_cond_broadcast(&g_idle_cv);
+                pthread_cond_broadcast(&g_shutdown_cv);
+                pthread_mutex_unlock(&g_cmd_mu);
+                amm_set_tls_err("amm: alien_lib_init failed");
+                return AMM_ERR_TRAPPED;
+            }
+
+            g_rt_inited = true;
+            g_lifecycle = AMM_LC_RUNNING;
+            pthread_cond_broadcast(&g_idle_cv);
+            break;
+        }
+        if (g_lifecycle == AMM_LC_STARTING) {
+            pthread_cond_wait(&g_idle_cv, &g_cmd_mu);
+            continue;
+        }
+        if (g_slot_busy) {
+            pthread_cond_wait(&g_idle_cv, &g_cmd_mu);
+            continue;
+        }
+        break;
+    }
+
+    while (g_slot_busy && g_lifecycle == AMM_LC_RUNNING && !g_trapped) {
+        pthread_cond_wait(&g_idle_cv, &g_cmd_mu);
+    }
+    if (g_trapped) {
+        pthread_mutex_unlock(&g_cmd_mu);
+        amm_set_tls_err("amm: runtime is trapped");
+        return AMM_ERR_TRAPPED;
+    }
+    if (g_lifecycle != AMM_LC_RUNNING) {
+        pthread_mutex_unlock(&g_cmd_mu);
+        amm_set_tls_err("amm: runtime is shut down");
+        return AMM_ERR_SHUTDOWN;
+    }
+
+    req->done = false;
+    g_active_req = req;
+    g_slot_busy = 1;
+    g_has_cmd = 1;
+    pthread_cond_signal(&g_cmd_cv);
+
+    while (!req->done) {
+        pthread_cond_wait(&g_done_cv, &g_cmd_mu);
+    }
+
+    AmmError rc = req->rc;
+    amm_set_tls_err(req->err_msg);
+    g_active_req = NULL;
+    g_slot_busy = 0;
+    pthread_cond_broadcast(&g_idle_cv);
+    pthread_mutex_unlock(&g_cmd_mu);
+    return rc;
+}
+
+uint32_t amm_abi_version(void) {
+    return AMM_ABI_VERSION_CURRENT;
+}
+
+void amm_image_init(AmmImage *img) {
+    if (img == NULL) {
+        return;
+    }
+    memset(img, 0, sizeof(*img));
+    img->struct_size = (uint32_t)sizeof(AmmImage);
+}
+
+AmmLimits amm_limits_default(void) {
+    AmmLimits lim;
+    memset(&lim, 0, sizeof(lim));
+    lim.struct_size = (uint32_t)sizeof(AmmLimits);
+    lim.max_width = 16384u;
+    lim.max_height = 16384u;
+    lim.max_pixels = UINT64_C(16777216);
+    lim.max_bytes = UINT64_C(67108864);
+    lim.max_frames = 64u;
+    lim.max_input_bytes = 67108864u;
+    lim.max_output_bytes = 67108864u;
+    lim.auto_orient = 1u;
+    return lim;
+}
+
+AmmError amm_exif_orientation(const uint8_t *in, size_t in_len, uint8_t *out_orientation) {
+    if (out_orientation == NULL) {
+        amm_set_tls_err("amm: out_orientation is NULL");
+        return AMM_ERR_INVALID_ARG;
+    }
+    *out_orientation = 1u;
+    if (in == NULL || in_len == 0u || (uint64_t)in_len > AMM_MAX_SPAN_BYTES) {
+        amm_set_tls_err("amm: invalid input span");
+        return AMM_ERR_INVALID_ARG;
+    }
+    AmmRequest req;
+    memset(&req, 0, sizeof(req));
+    req.kind = AMM_CMD_EXIF;
+    req.in_ptr = in;
+    req.in_len = in_len;
+    AmmError rc = amm_submit(&req);
+    if (rc == AMM_OK) {
+        *out_orientation = req.out_orient;
+    }
+    return rc;
+}
+
+AmmError amm_decode(const uint8_t *in, size_t in_len, const AmmLimits *limits, AmmImage *out) {
+    if (out == NULL || out->struct_size != (uint32_t)sizeof(AmmImage) || out->data != NULL) {
+        amm_set_tls_err("amm: out must be non-NULL, initialized, with out->data == NULL");
+        return AMM_ERR_INVALID_ARG;
+    }
+    amm_image_init(out);
+
+    AmmLimits eff = (limits != NULL) ? *limits : amm_limits_default();
+    uint8_t lwire[56];
+    if (!amm_pack_limits(&eff, lwire)) {
+        amm_set_tls_err("amm: invalid AmmLimits");
+        return AMM_ERR_INVALID_ARG;
+    }
+    if (in == NULL || in_len == 0u || (uint64_t)in_len > AMM_MAX_SPAN_BYTES) {
+        amm_set_tls_err("amm: invalid input span");
+        return AMM_ERR_INVALID_ARG;
+    }
+    if ((uint64_t)in_len > (uint64_t)eff.max_input_bytes) {
+        amm_set_tls_err("amm: input exceeds max_input_bytes");
+        return AMM_ERR_LIMIT_EXCEEDED;
+    }
+
+    AmmRequest req;
+    memset(&req, 0, sizeof(req));
+    req.kind = AMM_CMD_DECODE;
+    req.in_ptr = in;
+    req.in_len = in_len;
+    memcpy(req.limits_wire, lwire, sizeof(lwire));
+
+    AmmError rc = amm_submit(&req);
+    if (rc != AMM_OK) {
+        amm_image_init(out);
+        return rc;
+    }
+
+    uint32_t w = amm_load_u32_le(req.meta_wire + 0);
+    uint32_t h = amm_load_u32_le(req.meta_wire + 4);
+    uint32_t ch = amm_load_u32_le(req.meta_wire + 8);
+    uint32_t pfmt = amm_load_u32_le(req.meta_wire + 12);
+    uint32_t ori_word = amm_load_u32_le(req.meta_wire + 16);
+    uint32_t olen = amm_load_u32_le(req.meta_wire + 20);
+
+    out->data = req.alloc_ctx.buf;
+    out->len = (size_t)olen;
+    out->width = w;
+    out->height = h;
+    out->channels = (uint8_t)ch;
+    out->pixel_format = pfmt;
+    out->orientation = (uint8_t)(ori_word & 0xFFu);
+    out->orientation_applied = (uint8_t)((ori_word >> 8) & 0xFFu);
+    return AMM_OK;
+}
+
+AmmError amm_encode(const uint8_t *pixels, size_t pixels_len, uint32_t w, uint32_t h,
+                    AmmPixelFormat pix_fmt, AmmContainerFormat dst_fmt, uint8_t quality,
+                    const AmmLimits *limits, uint8_t **out_buf, size_t *out_len) {
+    if (out_buf == NULL || out_len == NULL) {
+        amm_set_tls_err("amm: out_buf and out_len must be non-NULL");
+        return AMM_ERR_INVALID_ARG;
+    }
+    *out_buf = NULL;
+    *out_len = 0u;
+
+#if AMM_PROFILE < 1
+    (void)pixels;
+    (void)pixels_len;
+    (void)w;
+    (void)h;
+    (void)pix_fmt;
+    (void)dst_fmt;
+    (void)quality;
+    (void)limits;
+    amm_set_tls_err("amm: encode disabled in AMM_PROFILE=0 (decode-only)");
+    return AMM_ERR_PROFILE_DISABLED;
+#else
+    AmmLimits eff = (limits != NULL) ? *limits : amm_limits_default();
+    uint8_t lwire[56];
+    if (!amm_pack_limits(&eff, lwire)) {
+        amm_set_tls_err("amm: invalid AmmLimits");
+        return AMM_ERR_INVALID_ARG;
+    }
+    if (dst_fmt < AMM_FMT_PNG || dst_fmt > AMM_FMT_JPEG) {
+        amm_set_tls_err("amm: unsupported destination container format");
+        return AMM_ERR_UNSUPPORTED_FORMAT;
+    }
+    uint64_t bpp = 0u;
+    if (pix_fmt == AMM_PIX_GRAY8) {
+        bpp = 1u;
+    } else if (pix_fmt == AMM_PIX_RGB8) {
+        bpp = 3u;
+    } else if (pix_fmt == AMM_PIX_RGBA8) {
+        bpp = 4u;
+    } else {
+        amm_set_tls_err("amm: invalid pixel format");
+        return AMM_ERR_INVALID_ARG;
+    }
+    if (pix_fmt == AMM_PIX_RGBA8 && (dst_fmt == AMM_FMT_JPEG || dst_fmt == AMM_FMT_WEBP_VP8)) {
+        amm_set_tls_err("amm: RGBA8 is not supported by JPEG or WebP-VP8");
+        return AMM_ERR_INVALID_ARG;
+    }
+    if (pixels == NULL || w == 0u || h == 0u || quality > 100u) {
+        amm_set_tls_err("amm: invalid encode argument");
+        return AMM_ERR_INVALID_ARG;
+    }
+    uint64_t px_prod = (uint64_t)w * (uint64_t)h;
+    if (px_prod > AMM_MAX_SPAN_BYTES / bpp) {
+        amm_set_tls_err("amm: pixel buffer byte count overflow");
+        return AMM_ERR_INVALID_ARG;
+    }
+    uint64_t need_bytes = px_prod * bpp;
+    if ((uint64_t)pixels_len != need_bytes) {
+        amm_set_tls_err("amm: pixels_len does not match w * h * bpp");
+        return AMM_ERR_INVALID_ARG;
+    }
+    if (w > eff.max_width || h > eff.max_height ||
+        px_prod > eff.max_pixels || need_bytes > eff.max_bytes) {
+        amm_set_tls_err("amm: image exceeds encode limits");
+        return AMM_ERR_LIMIT_EXCEEDED;
+    }
+    if (amm_spans_overlap(pixels, pixels_len, out_buf, sizeof(*out_buf)) ||
+        amm_spans_overlap(pixels, pixels_len, out_len, sizeof(*out_len))) {
+        amm_set_tls_err("amm: overlapping encode arguments");
+        return AMM_ERR_INVALID_ARG;
+    }
+
+    AmmRequest req;
+    memset(&req, 0, sizeof(req));
+    req.kind = AMM_CMD_ENCODE;
+    req.in_ptr = pixels;
+    req.in_len = pixels_len;
+    req.w = w;
+    req.h = h;
+    req.pix_fmt = pix_fmt;
+    req.dst_fmt = dst_fmt;
+    req.quality = quality;
+    memcpy(req.limits_wire, lwire, sizeof(lwire));
+
+    AmmError rc = amm_submit(&req);
+    if (rc != AMM_OK) {
+        return rc;
+    }
+    *out_buf = req.alloc_ctx.buf;
+    *out_len = (size_t)amm_load_u32_le(req.meta_wire + 20);
+    return AMM_OK;
+#endif
+}
+
+AmmError amm_camera_nv21_grade(const uint8_t *nv21, size_t nv21_len, uint32_t src_w, uint32_t src_h,
+                               uint32_t y_stride, uint32_t uv_stride, uint32_t dst_w, uint32_t dst_h,
+                               uint32_t preset_id, uint32_t frame_seed, uint8_t *out_rgba, size_t out_cap) {
+#if AMM_PROFILE < 1
+    (void)nv21;
+    (void)nv21_len;
+    (void)src_w;
+    (void)src_h;
+    (void)y_stride;
+    (void)uv_stride;
+    (void)dst_w;
+    (void)dst_h;
+    (void)preset_id;
+    (void)frame_seed;
+    (void)out_rgba;
+    (void)out_cap;
+    amm_set_tls_err("amm: camera grading disabled in AMM_PROFILE=0 (decode-only)");
+    return AMM_ERR_PROFILE_DISABLED;
+#else
+    if (nv21 == NULL || out_rgba == NULL ||
+        src_w == 0u || src_w > 4096u || src_h == 0u || src_h > 4096u ||
+        dst_w == 0u || dst_w > 4096u || dst_h == 0u || dst_h > 4096u ||
+        preset_id > 5u || frame_seed > 2147483647u) {
+        amm_set_tls_err("amm: invalid camera grade argument");
+        return AMM_ERR_INVALID_ARG;
+    }
+    uint64_t uv_w = ((uint64_t)src_w + 1u) >> 1;
+    uint64_t uv_h = ((uint64_t)src_h + 1u) >> 1;
+    uint64_t uv_row = uv_w * 2u;
+    if ((uint64_t)y_stride < (uint64_t)src_w || (uint64_t)uv_stride < uv_row ||
+        y_stride > 67108864u || uv_stride > 67108864u) {
+        amm_set_tls_err("amm: invalid NV21 stride");
+        return AMM_ERR_INVALID_ARG;
+    }
+    uint64_t y_bytes = (uint64_t)src_h * (uint64_t)y_stride;
+    uint64_t uv_bytes = (uv_h - 1u) * (uint64_t)uv_stride + uv_row;
+    uint64_t need_nv21 = y_bytes + uv_bytes;
+    if (need_nv21 > AMM_MAX_SPAN_BYTES || (uint64_t)nv21_len < need_nv21 ||
+        (uint64_t)nv21_len > AMM_MAX_SPAN_BYTES) {
+        amm_set_tls_err("amm: NV21 buffer length invalid");
+        return AMM_ERR_INVALID_ARG;
+    }
+    uint64_t dst_bytes = (uint64_t)dst_w * (uint64_t)dst_h * 4u;
+    if (dst_bytes > UINT64_C(67108864) || (uint64_t)out_cap < dst_bytes) {
+        amm_set_tls_err("amm: out_rgba capacity too small");
+        return AMM_ERR_LIMIT_EXCEEDED;
+    }
+    if (amm_spans_overlap(nv21, nv21_len, out_rgba, out_cap)) {
+        amm_set_tls_err("amm: nv21 and out_rgba must not overlap");
+        return AMM_ERR_INVALID_ARG;
+    }
+
+    AmmRequest req;
+    memset(&req, 0, sizeof(req));
+    req.kind = AMM_CMD_CAMERA;
+    req.in_ptr = nv21;
+    req.in_len = nv21_len;
+    req.w = src_w;
+    req.h = src_h;
+    req.y_stride = y_stride;
+    req.uv_stride = uv_stride;
+    req.dst_w = dst_w;
+    req.dst_h = dst_h;
+    req.preset_id = preset_id;
+    req.frame_seed = frame_seed;
+    req.out_rgba = out_rgba;
+    req.out_cap = out_cap;
+    return amm_submit(&req);
+#endif
+}
+
+const char *amm_last_error(void) {
+    return amm_tls_err;
+}
+
+AmmError amm_shutdown(void) {
+    pthread_mutex_lock(&g_cmd_mu);
+
+    while (g_lifecycle == AMM_LC_STARTING) {
+        pthread_cond_wait(&g_idle_cv, &g_cmd_mu);
+    }
+    if (g_lifecycle == AMM_LC_INIT) {
+        g_lifecycle = AMM_LC_SHUTDOWN;
+        pthread_cond_broadcast(&g_idle_cv);
+        pthread_cond_broadcast(&g_shutdown_cv);
+        bool trapped = g_trapped;
+        pthread_mutex_unlock(&g_cmd_mu);
+        return trapped ? AMM_ERR_TRAPPED : AMM_OK;
+    }
+    if (g_lifecycle == AMM_LC_SHUTDOWN) {
+        bool trapped = g_trapped;
+        pthread_mutex_unlock(&g_cmd_mu);
+        return trapped ? AMM_ERR_TRAPPED : AMM_OK;
+    }
+    if (g_lifecycle == AMM_LC_DRAINING) {
+        while (g_lifecycle != AMM_LC_SHUTDOWN) {
+            pthread_cond_wait(&g_shutdown_cv, &g_cmd_mu);
+        }
+        bool trapped = g_trapped;
+        pthread_mutex_unlock(&g_cmd_mu);
+        return trapped ? AMM_ERR_TRAPPED : AMM_OK;
+    }
+
+    /* AMM_LC_RUNNING: single join owner drains any in-flight request, stops worker, and joins. */
+    g_lifecycle = AMM_LC_DRAINING;
+    pthread_cond_broadcast(&g_idle_cv);
+    while (g_slot_busy) {
+        pthread_cond_wait(&g_idle_cv, &g_cmd_mu);
+    }
+
+    AmmRequest stop_req;
+    memset(&stop_req, 0, sizeof(stop_req));
+    stop_req.kind = AMM_CMD_STOP;
+    g_active_req = &stop_req;
+    g_has_cmd = 1;
+    pthread_cond_signal(&g_cmd_cv);
+    pthread_mutex_unlock(&g_cmd_mu);
+
+    (void)pthread_join(g_worker, NULL);
+
+    pthread_mutex_lock(&g_cmd_mu);
+    g_active_req = NULL;
+    g_lifecycle = AMM_LC_SHUTDOWN;
+    pthread_cond_broadcast(&g_shutdown_cv);
+    pthread_cond_broadcast(&g_idle_cv);
+    bool trapped = g_trapped;
+    pthread_mutex_unlock(&g_cmd_mu);
+    return trapped ? AMM_ERR_TRAPPED : AMM_OK;
+}
+
+void amm_image_free(AmmImage *img) {
+    if (img == NULL) {
+        return;
+    }
+    if (img->data != NULL) {
+        free(img->data);
+    }
+    amm_image_init(img);
+}
+
+void amm_buffer_free(uint8_t *buf) {
+    if (buf != NULL) {
+        free(buf);
+    }
+}
