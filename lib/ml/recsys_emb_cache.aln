@@ -144,16 +144,17 @@
   (def emb-cache-arch-ok-p ((arch str)) -> bool
     (or (equal arch "sm_80") (equal arch "sm_86") (equal arch "sm_90") (equal arch "sm_100")))
 
-  ;; Validates EmbCacheCfg bounds (4-way set-associative slots <= 16M, 1 <= dim <= 65536).
+  ;; Validates EmbCacheCfg bounds (4-way set-associative slots <= 16M, 1 <= dim <= 65536, finite lr/eps).
   (def emb-cache-cfg-ok-p ((c EmbCacheCfg)) -> bool
-    (let ((nt (embcachecfg-num-tables c))
-          (cs (embcachecfg-cache-slots c))
-          (d (embcachecfg-dim c)))
-      (and (emb-cache-dt-ok-p (embcachecfg-dt c))
-           (emb-cache-mode-ok-p (embcachecfg-mode c))
-           (fx> nt 0) (fx<= nt 1048576)
-           (fx>= cs 4) (fx<= cs 16777216) (fx= (fxand cs 3) 0)
-           (fx> d 0) (fx<= d 65536))))
+    (match c
+      ((EmbCacheCfg dt mode nt cs d lr ep)
+       (and (or (eq dt 'f32) (eq dt 'bf16) (eq dt 'f16))
+            (or (eq mode 'sum) (eq mode 'mean))
+            (fx> nt 0) (fx<= nt 1048576)
+            (fx>= cs 4) (fx<= cs 16777216) (fx= (fxand cs 3) 0)
+            (fx> d 0) (fx<= d 65536)
+            (or (fx>= (fxor (fxor lr (fx- 2139095039 lr)) (fxor (fx- ep 1) (fx- 2139095039 ep))) 0)
+                (and (fx= lr 2147483648) (fx>= (fxor (fx- ep 1) (fx- 2139095039 ep)) 0)))))))
 
   ;; Canonical PTX entry symbol for HBM cache scatter-insert.
   (def emb-cache-scatter-name ((dt sym)) -> str
@@ -193,7 +194,7 @@
 
   ;; Initializes an empty 4-way set-associative HBM cache state with an O(1) hash index.
   (def emb-cache-state-init ((num-tables i64) (cache-slots i64)) -> EmbCacheState
-    (if (or (fx<= num-tables 0) (fx< cache-slots 4) (fx> cache-slots 16777216)
+    (if (or (fx<= num-tables 0) (fx> num-tables 1048576) (fx< cache-slots 4) (fx> cache-slots 16777216)
             (not (fx= (fxand cache-slots 3) 0)))
       (error "emb-cache-state-init: invalid num-tables or cache-slots (must be >= 4, multiple of 4)")
       (let ((icap (next-pow2 (if (fx> (fxshl cache-slots 1) 8) (fxshl cache-slots 1) 8) 8)))
@@ -660,11 +661,15 @@
 
   ;; Fails closed if `slots` contains any out-of-range or duplicate `slot_id` (required by Adagrad).
   (def emb-cache-validate-unique-slots! ((slots i32-vec) (cache-slots i64)) -> bool
-    (if (fx<= cache-slots 0)
-      (error "emb-cache-validate-unique-slots!: invalid cache-slots")
-      (let* ((m (len slots))
-             (cap (next-pow2 (if (fx> (fxshl m 1) 8) (fxshl m 1) 8) 8)))
-        (uniq-slot-loop! slots 0 m cache-slots (fx- cap 1) (i64-vec-make cap -1)))))
+    (let ((m (len slots)))
+      (cond
+        ((or (fx<= cache-slots 0) (fx> cache-slots 16777216))
+         (error "emb-cache-validate-unique-slots!: invalid cache-slots"))
+        ((fx> m cache-slots)
+         (error "emb-cache-validate-unique-slots!: slots length exceeds cache-slots (duplicate or OOB)"))
+        (t
+         (let ((cap (next-pow2 (if (fx> (fxshl m 1) 8) (fxshl m 1) 8) 8)))
+           (uniq-slot-loop! slots 0 m cache-slots (fx- cap 1) (i64-vec-make cap -1)))))))
 
   ;; Accumulates `grads[src-base..src-base+d)` into `out[dst-base..dst-base+d)`.
   (def- add-grad-row! ((grads f32-vec) (src-base i64) (out !f32-vec) (dst-base i64)
@@ -716,7 +721,9 @@
                               (dim i64)) -> (pair i32-vec f32-vec)
     (let ((m (len slots)))
       (cond
-        ((or (fx<= cache-slots 0) (fx<= dim 0) (not (fx= (len grads) (fx* m dim))))
+        ((or (fx<= cache-slots 0) (fx> cache-slots 16777216)
+             (fx<= dim 0) (fx> dim 65536) (fx> m 17592186044415)
+             (not (fx= (len grads) (fx* m dim))))
          (error "emb-cache-dedup-grads: invalid cache-slots, dim, or grads length"))
         ((fx= m 0) (cons (i32-vec-make 0 0) (f32-vec-make 0 0.0)))
         (t
@@ -734,7 +741,7 @@
 
   ;; Initializes an empty sparse host BackingStore for `num-tables` tables of width `dim`.
   (def backing-store-init ((num-tables i64) (dim i64)) -> BackingStore
-    (if (or (fx<= num-tables 0) (fx<= dim 0) (fx> dim 65536))
+    (if (or (fx<= num-tables 0) (fx> num-tables 1048576) (fx<= dim 0) (fx> dim 65536))
       (error "backing-store-init: invalid num-tables or dim")
       (make-backingstore num-tables dim (map) (map))))
 
@@ -751,35 +758,49 @@
 
   ;; Reads row `(tid, rid)` from BackingStore, materializing deterministic weights if absent.
   (def backing-store-get-row ((bs BackingStore) (tid i64) (rid i64)) -> f32-vec
-    (let* ((k (backing-store-key tid rid))
-           (rows (backingstore-rows bs)))
-      (if (has rows k)
-        (get rows k)
-        (let ((d (backingstore-dim bs))
-              (seed (fxand (hash-key tid rid) 2147483647)))
-          (init-row-loop! (f32-vec-make d 0.0) 0 d seed)))))
+    (if (or (fx< tid 0) (fx>= tid (backingstore-num-tables bs)) (fx< rid 0))
+      (error (cat "backing-store-get-row: key out of range (" (str tid) ", " (str rid) ")"))
+      (let* ((k (cat (str tid) ":" (str rid)))
+             (rows (backingstore-rows bs)))
+        (if (has rows k)
+          (get rows k)
+          (let ((d (backingstore-dim bs))
+                (seed (fxand (hash-key tid rid) 2147483647)))
+            (init-row-loop! (f32-vec-make d 0.0) 0 d seed))))))
 
-  ;; Stores row `(tid, rid)` into BackingStore (validating width == dim).
+  ;; Stores row `(tid, rid)` into BackingStore (validating bounds and width == dim).
   (def backing-store-put-row ((bs BackingStore) (tid i64) (rid i64) (row f32-vec)) -> BackingStore
-    (if (not (fx= (len row) (backingstore-dim bs)))
-      (error "backing-store-put-row: row length mismatch")
-      (make-backingstore (backingstore-num-tables bs) (backingstore-dim bs)
-                         (put (backingstore-rows bs) (backing-store-key tid rid) row)
-                         (backingstore-opt-state bs))))
+    (let ((nt (backingstore-num-tables bs)) (d (backingstore-dim bs)))
+      (cond
+        ((or (fx< tid 0) (fx>= tid nt) (fx< rid 0))
+         (error (cat "backing-store-put-row: key out of range (" (str tid) ", " (str rid) ")")))
+        ((not (fx= (len row) d))
+         (error "backing-store-put-row: row length mismatch"))
+        (t
+         (make-backingstore nt d
+                            (put (backingstore-rows bs) (cat (str tid) ":" (str rid)) row)
+                            (backingstore-opt-state bs))))))
 
   ;; Reads optimizer state row `(tid, rid)` from BackingStore, defaulting to zeros if absent.
   (def backing-store-get-opt ((bs BackingStore) (tid i64) (rid i64)) -> f32-vec
-    (let* ((k (backing-store-key tid rid))
-           (opt (backingstore-opt-state bs)))
-      (if (has opt k) (get opt k) (f32-vec-make (backingstore-dim bs) 0.0))))
+    (if (or (fx< tid 0) (fx>= tid (backingstore-num-tables bs)) (fx< rid 0))
+      (error (cat "backing-store-get-opt: key out of range (" (str tid) ", " (str rid) ")"))
+      (let* ((k (cat (str tid) ":" (str rid)))
+             (opt (backingstore-opt-state bs)))
+        (if (has opt k) (get opt k) (f32-vec-make (backingstore-dim bs) 0.0)))))
 
   ;; Stores optimizer state row `(tid, rid)` into BackingStore.
   (def backing-store-put-opt ((bs BackingStore) (tid i64) (rid i64) (row f32-vec)) -> BackingStore
-    (if (not (fx= (len row) (backingstore-dim bs)))
-      (error "backing-store-put-opt: row length mismatch")
-      (make-backingstore (backingstore-num-tables bs) (backingstore-dim bs)
-                         (backingstore-rows bs)
-                         (put (backingstore-opt-state bs) (backing-store-key tid rid) row))))
+    (let ((nt (backingstore-num-tables bs)) (d (backingstore-dim bs)))
+      (cond
+        ((or (fx< tid 0) (fx>= tid nt) (fx< rid 0))
+         (error (cat "backing-store-put-opt: key out of range (" (str tid) ", " (str rid) ")")))
+        ((not (fx= (len row) d))
+         (error "backing-store-put-opt: row length mismatch"))
+        (t
+         (make-backingstore nt d
+                            (backingstore-rows bs)
+                            (put (backingstore-opt-state bs) (cat (str tid) ":" (str rid)) row))))))
 
   ;; Copies `row[0..d)` into flat `dst[base..base+d)`.
   (def- copy-row-into! ((row f32-vec) (dst !f32-vec) (base i64) (c i64) (d i64)) -> !f32-vec
@@ -870,24 +891,26 @@
 
   ;; Encodes a flushed BackingStore (weights + opt_state) into a .safetensors v1 image (64 MiB shard cap).
   (def emb-cache-safetensors-encode ((bs BackingStore) (cache-slots i64)) -> (pair sym any)
-    (let* ((kset (add-key-set (map-keys (backingstore-opt-state bs))
-                              (add-key-set (map-keys (backingstore-rows bs)) (map))))
-           (ks (map-keys kset))
-           (n (length ks))
-           (d (backingstore-dim bs))
-           (col (collect-st-rows! bs ks d 0 nil nil
-                                  (f32-vec-make (fx* n d) 0.0)
-                                  (f32-vec-make (fx* n d) 0.0)))
-           (tlist (car col)) (rlist (at col 1)) (fw (at col 2)) (fo (at col 3))
-           (entries (list (rm/make-stentry "opt_state" "F32" (list n d) (rm/st-pack-f32v fo))
-                          (rm/make-stentry "row_ids" "I64" (list n) (rm/st-pack-i64-list rlist))
-                          (rm/make-stentry "table_ids" "I64" (list n) (rm/st-pack-i64-list tlist))
-                          (rm/make-stentry "weights" "F32" (list n d) (rm/st-pack-f32v fw))))
-           (meta (put (put (put (put (map) "format" "alien_emb_cache_v1")
-                                "num_tables" (str (backingstore-num-tables bs)))
-                           "dim" (str d))
-                      "cache_slots" (str cache-slots))))
-      (rm/st-encode entries meta)))
+    (if (or (fx< cache-slots 4) (fx> cache-slots 16777216) (not (fx= (fxand cache-slots 3) 0)))
+      (cons 'err "emb-cache-safetensors-encode: invalid cache-slots (must be in [4, 16777216], multiple of 4)")
+      (let* ((kset (add-key-set (map-keys (backingstore-opt-state bs))
+                                (add-key-set (map-keys (backingstore-rows bs)) (map))))
+             (ks (map-keys kset))
+             (n (length ks))
+             (d (backingstore-dim bs))
+             (col (collect-st-rows! bs ks d 0 nil nil
+                                    (f32-vec-make (fx* n d) 0.0)
+                                    (f32-vec-make (fx* n d) 0.0)))
+             (tlist (car col)) (rlist (at col 1)) (fw (at col 2)) (fo (at col 3))
+             (entries (list (rm/make-stentry "opt_state" "F32" (list n d) (rm/st-pack-f32v fo))
+                            (rm/make-stentry "row_ids" "I64" (list n) (rm/st-pack-i64-list rlist))
+                            (rm/make-stentry "table_ids" "I64" (list n) (rm/st-pack-i64-list tlist))
+                            (rm/make-stentry "weights" "F32" (list n d) (rm/st-pack-f32v fw))))
+             (meta (put (put (put (put (map) "format" "alien_emb_cache_v1")
+                                  "num_tables" (str (backingstore-num-tables bs)))
+                             "dim" (str d))
+                        "cache_slots" (str cache-slots))))
+        (rm/st-encode entries meta))))
 
   ;; Pure non-throwing parser for non-negative decimal integers (<= 18 digits); returns -1 if invalid.
   (def- parse-uint-loop ((s str) (i i64) (n i64) (acc i64)) -> i64
@@ -987,9 +1010,13 @@
                         (has ts "table_ids") (has ts "row_ids") (has ts "weights")))
             (cons 'err "emb-cache-safetensors-decode: missing required metadata or tensors")
             (let ((nt (parse-meta-uint (get meta "num_tables")))
-                  (d (parse-meta-uint (get meta "dim"))))
-              (if (or (fx<= nt 0) (fx> nt 1048576) (fx<= d 0) (fx> d 65536))
-                (cons 'err "emb-cache-safetensors-decode: invalid num_tables or dim metadata")
+                  (d (parse-meta-uint (get meta "dim")))
+                  (cs-ok (if (has meta "cache_slots")
+                           (let ((cs (parse-meta-uint (get meta "cache_slots"))))
+                             (and (fx>= cs 4) (fx<= cs 16777216) (fx= (fxand cs 3) 0)))
+                           t)))
+              (if (or (fx<= nt 0) (fx> nt 1048576) (fx<= d 0) (fx> d 65536) (not cs-ok))
+                (cons 'err "emb-cache-safetensors-decode: invalid num_tables, dim, or cache_slots metadata")
                 (decode-tensors-checked ts nt d))))))))
 
   ;; ---------------------------------------------------------------------------
@@ -1002,9 +1029,9 @@
           ((equal arch "sm_90") ".version 8.0")
           (t ".version 7.8")))
 
-  ;; Joins PTX lines with newlines.
+  ;; Joins PTX lines with newlines in O(N) via string-join (zero quadratic suffix copies).
   (def- join-lines ((ls (list str))) -> str
-    (if (null ls) "" (cat (car ls) "\n" (join-lines (cdr ls)))))
+    (if (null ls) "" (cat (string-join ls "\n") "\n")))
 
   ;; Emits common 256-thread 1-CTA-per-row grid/block + dimension upper-bound prologue.
   (def- ptx-dim-guards () -> (list str)
@@ -1037,41 +1064,49 @@
            (ptr-src (if is-scatter "%src" "%cache"))
            (ptr-dst (if is-scatter "%cache" "%dst"))
            (src-row-idx (if is-scatter "%r" "%slot"))
-           (dst-row-idx (if is-scatter "%slot" "%r")))
-      (list
-        (cat "  and.b64 %tmp64, %slots, 3; setp.ne.u64 %p_bad, %tmp64, 0; @%p_bad trap;")
-        (cat "  and.b64 %tmp64, " ptr-src ", " al-mask "; setp.ne.u64 %p_bad, %tmp64, 0; @%p_bad trap;")
-        (cat "  and.b64 %tmp64, " ptr-dst ", " al-mask "; setp.ne.u64 %p_bad, %tmp64, 0; @%p_bad trap;")
-        "  mov.u32 %r, %ctaid.x; mov.u32 %t, %tid.x;"
-        "  mul.wide.u32 %tmp64, %r, 4; add.u64 %p_s, %slots, %tmp64;"
-        "  ld.global.nc.u32 %slot, [%p_s];"
-        "  setp.ge.u32 %p_bad, %slot, %cslots; @%p_bad trap;"
-        (cat "  mul.wide.u32 %tmp64, " src-row-idx ", %D; shl.b64 %tmp64, %tmp64, " sh "; add.u64 %p_srow, " ptr-src ", %tmp64;")
-        (cat "  mul.wide.u32 %tmp64, " dst-row-idx ", %D; shl.b64 %tmp64, %tmp64, " sh "; add.u64 %p_drow, " ptr-dst ", %tmp64;")
-        (cat "  and.b32 %u0, %D, " d-mask "; setp.eq.u32 %p_fast, %u0, 0;")
-        "  and.b64 %tmp64, %p_srow, 15; setp.eq.and.u64 %p_fast, %tmp64, 0, %p_fast;"
-        "  and.b64 %tmp64, %p_drow, 15; setp.eq.and.u64 %p_fast, %tmp64, 0, %p_fast;"
-        "  @!%p_fast bra L_SCALAR;"
-        (cat "  mul.lo.u32 %col, %t, " v-elems ";")
-        "L_VEC:"
-        "  setp.ge.u32 %p_done, %col, %D; @%p_done bra L_EXIT;"
-        (cat "  cvt.u64.u32 %tmp64, %col; shl.b64 %tmp64, %tmp64, " sh ";")
-        "  add.u64 %p_s, %p_srow, %tmp64; add.u64 %p_d, %p_drow, %tmp64;"
-        "  ld.global.nc.v4.u32 {%r0, %r1, %r2, %r3}, [%p_s];"
-        "  st.global.v4.u32 [%p_d], {%r0, %r1, %r2, %r3};"
-        (cat "  add.u32 %col, %col, " v-step "; bra L_VEC;")
-        "L_SCALAR:"
-        "  mov.u32 %col, %t;"
-        "L_SC_LOOP:"
-        "  setp.ge.u32 %p_done, %col, %D; @%p_done bra L_EXIT;"
-        (cat "  cvt.u64.u32 %tmp64, %col; shl.b64 %tmp64, %tmp64, " sh ";")
-        "  add.u64 %p_s, %p_srow, %tmp64; add.u64 %p_d, %p_drow, %tmp64;"
-        (cat "  " ld-s)
-        (cat "  " st-s)
-        "  add.u32 %col, %col, 256; bra L_SC_LOOP;"
-        "L_EXIT:"
-        "  ret;"
-        "}")))
+           (dst-row-idx (if is-scatter "%slot" "%r"))
+           (m-guard (if is-scatter
+                      (list "  setp.gt.u32 %p_bad, %M, %cslots; @%p_bad trap;")
+                      nil)))
+      (append
+        m-guard
+        (list
+          "  setp.eq.u64 %p_bad, %slots, 0; @%p_bad trap;"
+          (cat "  setp.eq.u64 %p_bad, " ptr-src ", 0; @%p_bad trap;")
+          (cat "  setp.eq.u64 %p_bad, " ptr-dst ", 0; @%p_bad trap;")
+          (cat "  and.b64 %tmp64, %slots, 3; setp.ne.u64 %p_bad, %tmp64, 0; @%p_bad trap;")
+          (cat "  and.b64 %tmp64, " ptr-src ", " al-mask "; setp.ne.u64 %p_bad, %tmp64, 0; @%p_bad trap;")
+          (cat "  and.b64 %tmp64, " ptr-dst ", " al-mask "; setp.ne.u64 %p_bad, %tmp64, 0; @%p_bad trap;")
+          "  mov.u32 %r, %ctaid.x; mov.u32 %t, %tid.x;"
+          "  mul.wide.u32 %tmp64, %r, 4; add.u64 %p_s, %slots, %tmp64;"
+          "  ld.global.nc.u32 %slot, [%p_s];"
+          "  setp.ge.u32 %p_bad, %slot, %cslots; @%p_bad trap;"
+          (cat "  mul.wide.u32 %tmp64, " src-row-idx ", %D; shl.b64 %tmp64, %tmp64, " sh "; add.u64 %p_srow, " ptr-src ", %tmp64;")
+          (cat "  mul.wide.u32 %tmp64, " dst-row-idx ", %D; shl.b64 %tmp64, %tmp64, " sh "; add.u64 %p_drow, " ptr-dst ", %tmp64;")
+          (cat "  and.b32 %u0, %D, " d-mask "; setp.eq.u32 %p_fast, %u0, 0;")
+          "  and.b64 %tmp64, %p_srow, 15; setp.eq.and.u64 %p_fast, %tmp64, 0, %p_fast;"
+          "  and.b64 %tmp64, %p_drow, 15; setp.eq.and.u64 %p_fast, %tmp64, 0, %p_fast;"
+          "  @!%p_fast bra L_SCALAR;"
+          (cat "  mul.lo.u32 %col, %t, " v-elems ";")
+          "L_VEC:"
+          "  setp.ge.u32 %p_done, %col, %D; @%p_done bra L_EXIT;"
+          (cat "  cvt.u64.u32 %tmp64, %col; shl.b64 %tmp64, %tmp64, " sh ";")
+          "  add.u64 %p_s, %p_srow, %tmp64; add.u64 %p_d, %p_drow, %tmp64;"
+          "  ld.global.nc.v4.u32 {%r0, %r1, %r2, %r3}, [%p_s];"
+          "  st.global.v4.u32 [%p_d], {%r0, %r1, %r2, %r3};"
+          (cat "  add.u32 %col, %col, " v-step "; bra L_VEC;")
+          "L_SCALAR:"
+          "  mov.u32 %col, %t;"
+          "L_SC_LOOP:"
+          "  setp.ge.u32 %p_done, %col, %D; @%p_done bra L_EXIT;"
+          (cat "  cvt.u64.u32 %tmp64, %col; shl.b64 %tmp64, %tmp64, " sh ";")
+          "  add.u64 %p_s, %p_srow, %tmp64; add.u64 %p_d, %p_drow, %tmp64;"
+          (cat "  " ld-s)
+          (cat "  " st-s)
+          "  add.u32 %col, %col, 256; bra L_SC_LOOP;"
+          "L_EXIT:"
+          "  ret;"
+          "}"))))
 
   ;; Emits fused HBM cache scatter-insert PTX for `arch` and `dt` ('f32/'bf16/'f16).
   (def emb-cache-scatter-ptx-for ((arch str) (dt sym)) -> str
@@ -1178,8 +1213,11 @@
                 "  ld.param.u64 %dirty, [p_dirty];"
                 "  ld.param.u32 %u0, [p_lr_bits]; mov.b32 %lr, %u0;"
                 "  ld.param.u32 %u1, [p_eps_bits]; mov.b32 %eps, %u1;"
+                "  setp.gt.u32 %p_bad, %M, %cslots; @%p_bad trap;"
                 "  setp.ltu.f32 %p_bad, %lr, 0f00000000; @%p_bad trap;"
+                "  setp.gtu.f32 %p_bad, %lr, 0f7f7fffff; @%p_bad trap;"
                 "  setp.leu.f32 %p_bad, %eps, 0f00000000; @%p_bad trap;"
+                "  setp.gtu.f32 %p_bad, %eps, 0f7f7fffff; @%p_bad trap;"
                 "  ld.param.u64 %len, [p_slots_len]; cvt.u64.u32 %tmp64, %M;"
                 "  setp.lt.u64 %p_bad, %len, %tmp64; @%p_bad trap;"
                 "  ld.param.u64 %len, [p_grads_len]; mul.wide.u32 %tmp64, %M, %D;"
@@ -1190,6 +1228,11 @@
                 "  setp.lt.u64 %p_bad, %len, %tmp64; @%p_bad trap;"
                 "  ld.param.u64 %len, [p_dirty_len]; cvt.u64.u32 %tmp64, %cslots;"
                 "  setp.lt.u64 %p_bad, %len, %tmp64; @%p_bad trap;"
+                "  setp.eq.u64 %p_bad, %slots, 0; @%p_bad trap;"
+                "  setp.eq.u64 %p_bad, %grads, 0; @%p_bad trap;"
+                "  setp.eq.u64 %p_bad, %cache, 0; @%p_bad trap;"
+                "  setp.eq.u64 %p_bad, %state, 0; @%p_bad trap;"
+                "  setp.eq.u64 %p_bad, %dirty, 0; @%p_bad trap;"
                 "  and.b64 %tmp64, %slots, 3; setp.ne.u64 %p_bad, %tmp64, 0; @%p_bad trap;"
                 "  and.b64 %tmp64, %grads, 3; setp.ne.u64 %p_bad, %tmp64, 0; @%p_bad trap;"
                 "  and.b64 %tmp64, %cache, 3; setp.ne.u64 %p_bad, %tmp64, 0; @%p_bad trap;"
@@ -1273,20 +1316,24 @@
 
   ;; Validates EmbCacheStepCfg bounds and dtype/dim compatibility.
   (def- check-step-cfg! ((who str) (c EmbCacheStepCfg)) -> EmbCacheStepCfg
-    (let ((dt (embcachestepcfg-dt c)) (m (embcachestepcfg-mode c))
-          (cs (embcachestepcfg-cache-slots c)) (d (embcachestepcfg-dim c))
-          (nb (embcachestepcfg-num-bags c)) (nnz (embcachestepcfg-nnz c))
-          (me (embcachestepcfg-m-evict c)) (mm (embcachestepcfg-m-miss c))
-          (mu (embcachestepcfg-m-update c)))
-      (if (and (emb-cache-dt-ok-p dt) (emb-cache-mode-ok-p m)
-               (fx> cs 0) (fx<= cs 16777216) (fx> d 0) (fx<= d 65536)
-               (fx>= nb 0) (fx>= nnz 0) (fx>= me 0) (fx<= me 16777216)
-               (fx>= mm 0) (fx<= mm 16777216) (fx>= mu 0) (fx<= mu 16777216)
-               (or (fx= nb 0) (rse/rse-dim-ok-p d))
-               (or (fx= mu 0) (eq dt 'f32))
-               (or (fx> me 0) (fx> mm 0) (fx> nb 0) (fx> mu 0)))
-        c
-        (error (cat who ": invalid EmbCacheStepCfg")))))
+    (match c
+      ((EmbCacheStepCfg dt m cs d nb nnz me mm mu _inc lr ep)
+       (if (and (or (eq dt 'f32) (eq dt 'bf16) (eq dt 'f16))
+                (or (eq m 'sum) (eq m 'mean))
+                (fx> cs 0) (fx<= cs 16777216) (fx> d 0) (fx<= d 65536)
+                (fx>= nb 0) (fx<= nb 16777216)
+                (fx>= nnz 0) (fx<= nnz 2147483647)
+                (fx>= me 0) (fx<= me 16777216)
+                (fx>= mm 0) (fx<= mm cs)
+                (fx>= mu 0) (fx<= mu cs)
+                (or (fx= nb 0) (fx= d 32) (fx= d 64) (fx= d 128))
+                (or (fx= mu 0)
+                    (and (eq dt 'f32)
+                         (or (and (fx>= lr 0) (fx<= lr 2139095039)) (fx= lr 2147483648))
+                         (fx>= ep 1) (fx<= ep 2139095039)))
+                (or (fx> me 0) (fx> mm 0) (fx> nb 0) (fx> mu 0)))
+         c
+         (error (cat who ": invalid EmbCacheStepCfg"))))))
 
   ;; True when optimizer state (`opt_state`) movement is active for this step config.
   (def- step-opt-active-p ((c EmbCacheStepCfg)) -> bool
