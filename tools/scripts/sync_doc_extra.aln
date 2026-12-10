@@ -13,7 +13,8 @@
 (module sync_doc_extra
   (export sde-check-dup-lines sde-check-verify-brace-groups sde-check-code-home-line
           sde-extract-x64-max-opcode sde-check-x64-opcode-doc
-          sde-extract-bench-core-total sde-extract-recsys-svg-count sde-check-bench-output-doc
+          sde-extract-bench-core-total sde-extract-recsys-svg-count sde-extract-audio-rt-svg-count
+          sde-check-bench-output-doc
           sde-extract-browser-bench sde-check-browser-bench-doc)
 
   ;; ===========================================================================
@@ -653,37 +654,42 @@
   (def sde-extract-bench-core-total ((raw str)) -> i64
     (sde-extract-bench-core-loop (sde-split-byte raw 10)))
 
-  ;; Counts live "(bresp/emit-pair " calls on one Lisp line, threading string state and ignoring ";" comments.
-  (def- sde-count-emit-pair-line ((line str) (i i64) (n i64) (in-str bool) (acc i64)) -> (pair bool i64)
+  ;; Counts live occurrences of call prefix tok on one Lisp line, threading string state and ignoring ";" comments.
+  (def- sde-count-call-line ((line str) (i i64) (n i64) (tok str) (tn i64) (in-str bool) (acc i64)) -> (pair bool i64)
     (cond
       ((fx>= i n) (cons in-str acc))
       (in-str
        (let ((c (byte line i)))
          (cond
-           ((and (fx= c 92) (fx< (fx+ i 1) n)) (sde-count-emit-pair-line line (fx+ i 2) n t acc))
-           ((fx= c 34) (sde-count-emit-pair-line line (fx+ i 1) n nil acc))
-           (t (sde-count-emit-pair-line line (fx+ i 1) n t acc)))))
+           ((and (fx= c 92) (fx< (fx+ i 1) n)) (sde-count-call-line line (fx+ i 2) n tok tn t acc))
+           ((fx= c 34) (sde-count-call-line line (fx+ i 1) n tok tn nil acc))
+           (t (sde-count-call-line line (fx+ i 1) n tok tn t acc)))))
       (t
        (let ((c (byte line i)))
          (cond
            ((fx= c 59) (cons nil acc))
-           ((fx= c 34) (sde-count-emit-pair-line line (fx+ i 1) n t acc))
-           ((and (fx= c 40) (fx<= (fx+ i 17) n) (equal (sub line i (fx+ i 17)) "(bresp/emit-pair "))
-            (sde-count-emit-pair-line line (fx+ i 17) n nil (fx+ acc 1)))
-           (t (sde-count-emit-pair-line line (fx+ i 1) n nil acc)))))))
+           ((fx= c 34) (sde-count-call-line line (fx+ i 1) n tok tn t acc))
+           ((and (fx= c 40) (fx<= (fx+ i tn) n) (equal (sub line i (fx+ i tn)) tok))
+            (sde-count-call-line line (fx+ i tn) n tok tn nil (fx+ acc 1)))
+           (t (sde-count-call-line line (fx+ i 1) n tok tn nil acc)))))))
 
-  ;; Accumulates live "(bresp/emit-pair " call counts across all lines of gen-recsys-svgs.aln.
-  (def- sde-count-emit-pairs-loop ((lines (list str)) (in-str bool) (acc i64)) -> i64
+  ;; Accumulates live occurrences of call prefix tok across all lines of a Lisp source file.
+  (def- sde-count-calls-loop ((lines (list str)) (tok str) (tn i64) (in-str bool) (acc i64)) -> i64
     (if (null lines)
       acc
       (let* ((line (sde-strip-cr (car lines)))
-             (st (sde-count-emit-pair-line line 0 (len line) in-str acc)))
-        (sde-count-emit-pairs-loop (cdr lines) (car st) (cdr st)))))
+             (st (sde-count-call-line line 0 (len line) tok tn in-str acc)))
+        (sde-count-calls-loop (cdr lines) tok tn (car st) (cdr st)))))
 
   ;; Computes total Light/Dark SVG count (2 per live bresp/emit-pair call) in gen-recsys-svgs.aln, or -1 if none.
   (def sde-extract-recsys-svg-count ((raw str)) -> i64
-    (let ((pairs (sde-count-emit-pairs-loop (sde-split-byte raw 10) nil 0)))
+    (let ((pairs (sde-count-calls-loop (sde-split-byte raw 10) "(bresp/emit-pair " 17 nil 0)))
       (if (fx> pairs 0) (fx* pairs 2) -1)))
+
+  ;; Computes live audio_rt SVG output count (1 per live sync-one call) in bench/audio_rt/gen_charts.aln, or -1 if none.
+  (def sde-extract-audio-rt-svg-count ((raw str)) -> i64
+    (let ((cnt (sde-count-calls-loop (sde-split-byte raw 10) "(sync-one " 10 nil 0)))
+      (if (fx> cnt 0) cnt -1)))
 
   ;; Scans lline for word-bounded prefix + uint + suffix and records [BENCH-OUTPUT-COUNT] when uint != expected.
   (def- sde-scan-bench-pat ((doc-rel str) (ln i64) (lline str) (pos i64) (n i64)
@@ -755,6 +761,15 @@
                 n
                 "all "
                 " managed benchmark outputs"
+                live-total
+                "managed benchmark output")
+              (sde-scan-bench-pat doc-rel
+                ln
+                lline
+                0
+                n
+                "all "
+                " managed outputs"
                 live-total
                 "managed benchmark output")
               (sde-scan-bench-pat doc-rel
