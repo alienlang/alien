@@ -132,6 +132,9 @@ static ampk_metal_test_env make_override_env(uint64_t allowance, ampk_metal_enve
     te.os_build = "24D81";
     te.has_override_entry = 1;
     te.skip_msl_hash_check = 0;
+    te.has_live_device_mock = 1;
+    te.live_gpu_family = AMPK_MTL_FAMILY_APPLE9;
+    te.live_device_name = "Apple M4 Pro";
     te.override_entry = make_qual_entry("Mac16,", AMPK_MTL_PROF_STRICT, AMPK_MTL_FAMILY_APPLE9,
                                         "Apple M4 Pro", allowance, env);
     return te;
