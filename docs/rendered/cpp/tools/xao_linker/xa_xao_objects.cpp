@@ -1,4 +1,4 @@
-// [Alien pure view (cpp) | 244 fns, 0 structs | 37 effectful]
+// [Alien pure view (cpp) | 245 fns, 0 structs | 37 effectful]
 // effects: sys-exec=6, spawn=1
 
 #include <any>
@@ -5016,17 +5016,30 @@ template <typename V = AlVal>
   }
 }
 
-/// Validate Darwin `.darwin-link.json` sidecar path against symlinks, directories, cache aliasing, and input aliasing.
+/// Human-readable label for a link-plan sidecar path based on its target suffix.
+// local
+[[nodiscard]] std::string xal_plan_label(std::string plan_p) {
+  if (al_string_find(plan_p, ".win64-link.json", int64_t{0}) >= int64_t{0}) {
+    return "Win64 link plan";
+  } else if (al_string_find(plan_p, ".ios-link.json", int64_t{0}) >= int64_t{0}) {
+    return "iOS link plan";
+  } else {
+    return "Darwin link plan";
+  }
+}
+
+/// Validate link-plan sidecar path against symlinks, directories, cache aliasing, and input aliasing.
 // local
 // effects: (!fs-ro !exec !try)
 [[nodiscard]] AlVal xal_macho_plan_safe_err(std::string plan_p, std::string cache_dir, AlVal key_path, AlVal staging_dir, std::string compiler_label, std::string manifest_path, XalStrList user_paths) {
+  const auto lbl = xal_plan_label(plan_p);
   if (al_truthy(xal_lstat_symlink_p(plan_p))) {
-    return al_cat("Refusing symlinked Darwin link plan output: ", plan_p);
+    return al_cat("Refusing symlinked ", lbl, " output: ", plan_p);
   } else if (al_truthy([&]() -> AlVal {
     const auto st = xal_lstat_or_err(plan_p);
     return al_and(al_is_pair(st), [&]() -> AlVal { return al_nth(int64_t{3}, st); });
   }())) {
-    return al_cat("Darwin link plan output is a directory: ", plan_p);
+    return al_cat(lbl, " output is a directory: ", plan_p);
   } else {
     const auto [calias, cerr] = xal_output_cache_alias(plan_p, cache_dir, key_path, nullptr, staging_dir);
     if (al_truthy(cerr)) {
@@ -5041,7 +5054,7 @@ template <typename V = AlVal>
       if (al_truthy(ierr)) {
         return ierr;
       } else if (al_truthy(ialias)) {
-        return al_cat("Darwin link plan output aliases a build input: ", ialias);
+        return al_cat(lbl, " output aliases a build input: ", ialias);
       } else {
         return nullptr;
       }
@@ -5049,11 +5062,12 @@ template <typename V = AlVal>
   }
 }
 
-/// Publish Mach-O archive `out-path` and sidecar `plan-p` (each by rename) from a private mode-0700 staging directory, or
+/// Publish archive `out-path` and sidecar `plan-p` (each by rename) from a private mode-0700 staging directory, or
 /// from temp names inside the preflight-verified private output directory ('priv, zero forks, like xal-publish-elf-with-stage).
 // local
 // effects: (!io !fs !exec !try)
 [[nodiscard]] AlVal xal_macho_publish_pair(std::string out_path, std::string ar_bytes, std::string plan_p, std::string plan_json, AlVal stage_info) {
+  const auto lbl = xal_plan_label(plan_p);
   const auto have_stage = al_and(
     stage_info,
     [&]() -> AlVal {
@@ -5114,13 +5128,13 @@ template <typename V = AlVal>
     }();
     const auto err = [&]() -> AlVal {
       if (!(al_eq(al_at_c<0>(w_ar), al_sym("ok")) && al_truthy(al_at_c<1>(w_ar)))) {
-        return al_cat("Cannot write Mach-O archive: ", out_path);
+        return al_cat("Cannot write archive: ", out_path);
       } else if (!(al_eq(al_at_c<0>(w_pl), al_sym("ok")) && al_truthy(al_at_c<1>(w_pl)))) {
-        return al_cat("Cannot write Darwin link plan: ", plan_p);
+        return al_cat("Cannot write ", lbl, ": ", plan_p);
       } else if (!(al_truthy(sys_rename(ar_tmp, ar_dst)))) {
-        return al_cat("Cannot publish Mach-O archive: ", out_path);
+        return al_cat("Cannot publish archive: ", out_path);
       } else if (!(al_truthy(sys_rename(pl_tmp, pl_dst)))) {
-        return al_cat("Cannot publish Darwin link plan: ", plan_p);
+        return al_cat("Cannot publish ", lbl, ": ", plan_p);
       } else {
         return nullptr;
       }
