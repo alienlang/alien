@@ -137,21 +137,24 @@ xa_air_l_cmod_prim_guard_expr(VarSym, Pt) ->
                                                         true -> ['__xa_b_slicep', VarSym];
                                                         false -> case (Pt =:= "strbuf") of
                                                             true -> ['__xa_b_strbufp', VarSym];
-                                                            false -> case (Pt =:= "pid") of
-                                                                true -> ['__xa_b_pidp', VarSym];
-                                                                false -> case (Pt =:= "future") of
-                                                                    true -> ['__xa_b_futurep', VarSym];
-                                                                    false -> case (Pt =:= "i64-vec") of
-                                                                        true -> ['__xa_b_i64-vecp', VarSym];
-                                                                        false -> case (Pt =:= "f64-vec") of
-                                                                            true -> ['__xa_b_f64-vecp', VarSym];
-                                                                            false -> case (Pt =:= "f32-vec") of
-                                                                                true -> ['__xa_b_f32-vecp', VarSym];
-                                                                                false -> case (Pt =:= "i32-vec") of
-                                                                                    true -> ['__xa_b_i32-vecp', VarSym];
-                                                                                    false -> case (Pt =:= "u8-vec") of
-                                                                                        true -> ['__xa_b_u8-vecp', VarSym];
-                                                                                        false -> nil
+                                                            false -> case (Pt =:= "ext-bytes") of
+                                                                true -> ['__xa_b_ext-bytes-p', VarSym];
+                                                                false -> case (Pt =:= "pid") of
+                                                                    true -> ['__xa_b_pidp', VarSym];
+                                                                    false -> case (Pt =:= "future") of
+                                                                        true -> ['__xa_b_futurep', VarSym];
+                                                                        false -> case (Pt =:= "i64-vec") of
+                                                                            true -> ['__xa_b_i64-vecp', VarSym];
+                                                                            false -> case (Pt =:= "f64-vec") of
+                                                                                true -> ['__xa_b_f64-vecp', VarSym];
+                                                                                false -> case (Pt =:= "f32-vec") of
+                                                                                    true -> ['__xa_b_f32-vecp', VarSym];
+                                                                                    false -> case (Pt =:= "i32-vec") of
+                                                                                        true -> ['__xa_b_i32-vecp', VarSym];
+                                                                                        false -> case (Pt =:= "u8-vec") of
+                                                                                            true -> ['__xa_b_u8-vecp', VarSym];
+                                                                                            false -> nil
+                                                                                        end
                                                                                     end
                                                                                 end
                                                                             end
@@ -523,6 +526,7 @@ xa_air_l_cmod_guard_reserved_names() ->
         "__xa_b_mapp",
         "__xa_b_slicep",
         "__xa_b_strbufp",
+        "__xa_b_ext-bytes-p",
         "__xa_b_pidp",
         "__xa_b_futurep",
         "__xa_b_i64-vecp",

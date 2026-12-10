@@ -1700,19 +1700,22 @@ func xaBeX64EmitLibLifecycleWrappersTd(_ libPfx: Any?, _ td: Any?) -> Any? {
         )
     } else if tcR15P != nil {
         return xaAppendFast(
-            [
-                [0, pfx + "alien_abi_version"],
-                [4, 0, 1],
-                [21],
-                [0, pfx + "alien_lib_init"],
-                [7, "rt_lib_init"],
-                [0, pfx + "alien_lib_thread_detach"],
-                [7, "rt_lib_thread_detach"],
-                [0, pfx + "alien_lib_shutdown"],
-                [7, "rt_lib_shutdown"],
-                [0, pfx + "alien_last_error"],
-                [7, "rt_lib_last_error"]
-            ],
+            xaAppendFast(
+                xaBeX64EmitEbLifecycleWrappers(pfx),
+                [
+                    [0, pfx + "alien_abi_version"],
+                    [4, 0, 1],
+                    [21],
+                    [0, pfx + "alien_lib_init"],
+                    [7, "rt_lib_init"],
+                    [0, pfx + "alien_lib_thread_detach"],
+                    [7, "rt_lib_thread_detach"],
+                    [0, pfx + "alien_lib_shutdown"],
+                    [7, "rt_lib_shutdown"],
+                    [0, pfx + "alien_last_error"],
+                    [7, "rt_lib_last_error"]
+                ]
+            ),
             xaBeX64EmitTcR15LibHelpers()
         )
     } else {

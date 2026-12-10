@@ -2274,6 +2274,8 @@ func xaInlineTypeGuardBase(_ vsym: Any?, _ pt: Any?, _ st0: Any?) -> Any? {
         return ["__xa_b_slicep", vsym]
     } else if pt == "strbuf" {
         return ["__xa_b_strbufp", vsym]
+    } else if pt == "ext-bytes" {
+        return ["__xa_b_ext-bytes-p", vsym]
     } else if pt == "pid" {
         return ["__xa_b_pidp", vsym]
     } else if pt == "future" {
@@ -2514,6 +2516,7 @@ func xaLamRtTailGuardKind(_ pt: Any?) -> Any? {
             "vec",
             "map",
             "slice",
+            "ext-bytes",
             "pid",
             "future",
             "i64-vec",

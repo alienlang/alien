@@ -1572,6 +1572,7 @@ func xaGtypNeverNilP(_ tp: Any?) -> Any? {
                 "sym",
                 "slice",
                 "strbuf",
+                "ext-bytes",
                 "pid",
                 "vec",
                 "pvec",

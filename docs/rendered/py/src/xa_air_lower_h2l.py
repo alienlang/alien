@@ -1149,6 +1149,19 @@ def xa_air_h2l_inst_kind(op, args, facts, kind_map, data_map):
             al_equal(rtn, "rt_b_i32_vec_mask_range") or
             al_equal(rtn, "rt_b_f64_vec_mask_filter")):
             return "u8-vec"
+        elif (al_equal(rtn, "rt_ext_bytes_from_str") or
+            al_equal(rtn, "rt_ext_bytes_slice") or
+            al_equal(rtn, "rt_ffi_ext_bytes_wrap")):
+            return "ext-bytes"
+        elif al_equal(rtn, "rt_ext_bytes_to_str"):
+            return "string"
+        elif (al_equal(rtn, "rt_ext_bytes_len") or
+            al_equal(rtn, "rt_ext_bytes_u8_at") or
+            al_equal(rtn, "rt_ext_bytes_u16_at") or
+            al_equal(rtn, "rt_ext_bytes_u32_at") or
+            al_equal(rtn, "rt_ext_bytes_crc32c") or
+            al_equal(rtn, "rt_ext_bytes_cmp_str_range")):
+            return "fix"
         elif al_equal(rtn, "rt_b_future"):
             return "future"
         elif (al_equal(rtn, "rt_b_len") or
@@ -1224,6 +1237,8 @@ def xa_air_h2l_kind_spec(k):
         return cons(sym("subtags"), [40])
     elif al_equal(k, "f64-vec"):
         return cons(sym("subtags"), [56])
+    elif al_equal(k, "ext-bytes"):
+        return cons(sym("subtags"), [64])
     elif al_equal(k, "pid"):
         return cons(sym("subtags"), [72])
     elif al_equal(k, "f32-vec"):

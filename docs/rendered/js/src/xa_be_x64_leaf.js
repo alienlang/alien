@@ -1821,19 +1821,22 @@ function xaBeX64EmitLibLifecycleWrappersTd(libPfx, td) {
     );
   } else if (al_truthy(tcR15P)) {
     return xaAppendFast(
-      [
-        [0n, (pfx + "alien_abi_version")],
-        [4n, 0n, 1n],
-        [21n],
-        [0n, (pfx + "alien_lib_init")],
-        [7n, "rt_lib_init"],
-        [0n, (pfx + "alien_lib_thread_detach")],
-        [7n, "rt_lib_thread_detach"],
-        [0n, (pfx + "alien_lib_shutdown")],
-        [7n, "rt_lib_shutdown"],
-        [0n, (pfx + "alien_last_error")],
-        [7n, "rt_lib_last_error"]
-      ],
+      xaAppendFast(
+        xaBeX64EmitEbLifecycleWrappers(pfx),
+        [
+          [0n, (pfx + "alien_abi_version")],
+          [4n, 0n, 1n],
+          [21n],
+          [0n, (pfx + "alien_lib_init")],
+          [7n, "rt_lib_init"],
+          [0n, (pfx + "alien_lib_thread_detach")],
+          [7n, "rt_lib_thread_detach"],
+          [0n, (pfx + "alien_lib_shutdown")],
+          [7n, "rt_lib_shutdown"],
+          [0n, (pfx + "alien_last_error")],
+          [7n, "rt_lib_last_error"]
+        ]
+      ),
       xaBeX64EmitTcR15LibHelpers()
     );
   } else {

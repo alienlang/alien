@@ -3104,6 +3104,7 @@ xa_air_rt_w2p_enc_val_piece_4() ->
                 [ret]
             ]
         ],
+        ['if', ['==', sub, 64], [progn, ['call-void', "rt_w2p_enc_abort", est, 0], [ret]]],
         [
             'if',
             ['==', sub, 200],
@@ -3297,6 +3298,7 @@ xa_air_rt_w2p_lock_part_14() ->
             '->',
             [i64, i64],
             [attrs, noguard],
+            ['if', ['!=', [call, "rt_ext_bytes_prescan_no_host_chk", ['val->i64', v]], 0], [ret, 0, 1]],
             [
                 'let',
                 [[msg, i64, [call, "rt_w2p_msg_alloc", 0]]],
@@ -3360,7 +3362,7 @@ xa_air_rt_w2p_lock_part_14() ->
                 [
                     'if',
                     ['==', ek, 1],
-                    ['call-void', "rt_prim_oob"],
+                    ['call-void', "rt_fatal_str", [data, "rt_d_w2p_eb_escape"]],
                     [
                         'if',
                         ['==', ek, 2],

@@ -830,6 +830,45 @@ function xaAirRtW2sIsoCodecPart02() {
             ],
             [
               sym("if"),
+              [sym("=="), sym("sub"), 64n],
+              [
+                sym("let"),
+                [[sym("bk"), sym("i64"), [sym("load"), sym("i64"), [sym("i64->ptr"), sym("obj")], 8n]]],
+                [sym("if"), [sym("=="), sym("bk"), 7n], [sym("ret"), -1n]],
+                [
+                  sym("let"),
+                  [
+                    [sym("off"), sym("i64"), [sym("load"), sym("i64"), [sym("i64->ptr"), sym("obj")], 16n]],
+                    [sym("slen"), sym("i64"), [sym("load"), sym("i64"), [sym("i64->ptr"), sym("obj")], 24n]],
+                    [sym("bko"), sym("i64"), [sym("-"), sym("bk"), 2n]]
+                  ],
+                  [
+                    sym("if"),
+                    [sym("or"), [sym("<"), sym("slen"), 0n], [sym("u>"), sym("slen"), 4194304n]],
+                    [sym("ret"), -1n]
+                  ],
+                  [
+                    sym("if"),
+                    [sym("<"), [sym("call"), "rt_w2s_iso_enc_u8", sym("cur_ptr"), 22n], 0n],
+                    [sym("ret"), -1n]
+                  ],
+                  [
+                    sym("if"),
+                    [sym("<"), [sym("call"), "rt_w2s_iso_enc_u32", sym("cur_ptr"), sym("slen")], 0n],
+                    [sym("ret"), -1n]
+                  ],
+                  [
+                    sym("tailcall"),
+                    "rt_w2s_iso_enc_bytes",
+                    sym("cur_ptr"),
+                    [sym("+"), sym("bko"), 16n, sym("off")],
+                    sym("slen")
+                  ]
+                ]
+              ]
+            ],
+            [
+              sym("if"),
               [sym("=="), sym("sub"), 200n],
               [
                 sym("let*"),
@@ -1139,6 +1178,35 @@ function xaAirRtW2sIsoDecValTagsA() {
               [sym("ret"), [sym("i64->val"), [sym("or"), sym("vp"), 5n]]]
             ]
           ]
+        ]
+      ]
+    ],
+    [
+      sym("if"),
+      [sym("=="), sym("tag"), 22n],
+      [
+        sym("let*"),
+        [
+          [sym("slen"), sym("i64"), [sym("call"), "rt_w2s_iso_dec_u32", sym("cur_ptr")]],
+          [sym("cp"), sym("ptr"), [sym("i64->ptr"), sym("cur_ptr")]],
+          [sym("p"), sym("i64"), [sym("load"), sym("i64"), sym("cp"), 0n]],
+          [sym("e"), sym("i64"), [sym("load"), sym("i64"), sym("cp"), 8n]]
+        ],
+        [
+          sym("if"),
+          [
+            sym("or"),
+            [sym("=="), [sym("load"), sym("i64"), sym("cp"), 16n], 0n],
+            [sym("u>"), sym("slen"), [sym("-"), sym("e"), sym("p")]],
+            [sym("u>"), sym("slen"), 4194304n]
+          ],
+          [sym("progn"), [sym("store"), sym("i64"), sym("cp"), 16n, 0n], [sym("ret"), [null]]]
+        ],
+        [sym("store"), sym("i64"), sym("cp"), 0n, [sym("+"), sym("p"), sym("slen")]],
+        [
+          sym("let"),
+          [[sym("sv"), sym("val"), [sym("call"), "rt_w2s_str_from_buf", sym("p"), sym("slen")]]],
+          [sym("ret"), [sym("call"), "rt_ext_bytes_from_str", sym("sv")]]
         ]
       ]
     ],
@@ -3217,6 +3285,7 @@ function xaAirRtW2sIsoPart04() {
               [sym("storex"), sym("val"), sym("req_pp"), 2n, 8n, 16n, sym("fn_args")],
               [sym("storex"), sym("val"), sym("req_pp"), 3n, 8n, 16n, sym("mem_v")],
               [sym("storex"), sym("val"), sym("req_pp"), 4n, 8n, 16n, sym("steps_v")],
+              [sym("call-void"), "rt_ext_bytes_prescan_no_host", [sym("val->i64"), sym("fn_args")]],
               [
                 sym("let*"),
                 [

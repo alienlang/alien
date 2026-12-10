@@ -1148,6 +1148,19 @@ func xaAirH2lInstKind(_ op: Any?, _ args: Any?, _ facts: Any?, _ kindMap: Any?, 
             rtn == "rt_b_i32_vec_mask_range" ||
             rtn == "rt_b_f64_vec_mask_filter") {
             return "u8-vec"
+        } else if (rtn == "rt_ext_bytes_from_str" ||
+            rtn == "rt_ext_bytes_slice" ||
+            rtn == "rt_ffi_ext_bytes_wrap") {
+            return "ext-bytes"
+        } else if rtn == "rt_ext_bytes_to_str" {
+            return "string"
+        } else if (rtn == "rt_ext_bytes_len" ||
+            rtn == "rt_ext_bytes_u8_at" ||
+            rtn == "rt_ext_bytes_u16_at" ||
+            rtn == "rt_ext_bytes_u32_at" ||
+            rtn == "rt_ext_bytes_crc32c" ||
+            rtn == "rt_ext_bytes_cmp_str_range") {
+            return "fix"
         } else if rtn == "rt_b_future" {
             return "future"
         } else if (rtn == "rt_b_len" ||
@@ -1223,6 +1236,8 @@ func xaAirH2lKindSpec(_ k: Any?) -> Any? {
         return ("subtags", [40])
     } else if k == "f64-vec" {
         return ("subtags", [56])
+    } else if k == "ext-bytes" {
+        return ("subtags", [64])
     } else if k == "pid" {
         return ("subtags", [72])
     } else if k == "f32-vec" {

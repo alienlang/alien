@@ -112,6 +112,7 @@ function xaAirRtW2pXferPart01() {
               sym("or"),
               [sym("=="), sym("sub"), 24n],
               [sym("=="), sym("sub"), 40n],
+              [sym("=="), sym("sub"), 64n],
               [sym("=="), sym("sub"), 120n],
               [sym("=="), sym("sub"), 152n],
               [sym("=="), sym("sub"), 176n],
@@ -905,6 +906,15 @@ function xaAirRtW2pXferPart03() {
           ],
           [
             sym("if"),
+            [
+              sym("and"),
+              [sym("=="), sym("sub"), 64n],
+              [sym("=="), [sym("load"), sym("i64"), [sym("i64->ptr"), sym("obj")], 8n], 7n]
+            ],
+            [sym("progn"), [sym("store"), sym("i64"), [sym("i64->ptr"), sym("st")], 48n, 1n], [sym("ret"), 0n]]
+          ],
+          [
+            sym("if"),
             [sym("and"), [sym("not"), sym("is_sbin")], [sym("!="), [sym("and"), sym("hdr"), 1799n], 0n]],
             [sym("progn"), [sym("store"), sym("i64"), [sym("i64->ptr"), sym("st")], 48n, 4n], [sym("ret"), 0n]]
           ],
@@ -1120,6 +1130,7 @@ function xaAirRtW2pXferFastValue() {
           [
             sym("or"),
             [sym("=="), sym("sub"), 40n],
+            [sym("=="), sym("sub"), 64n],
             [sym("=="), sym("sub"), 144n],
             [sym("=="), sym("sub"), 176n],
             [sym("!="), [sym("and"), sym("hdr"), 1799n], 0n]
@@ -1305,6 +1316,7 @@ function xaAirRtW2pXferPart04() {
                             sym("or"),
                             [sym("=="), sym("sub"), 24n],
                             [sym("=="), sym("sub"), 40n],
+                            [sym("=="), sym("sub"), 64n],
                             [sym("=="), sym("sub"), 120n],
                             [sym("=="), sym("sub"), 152n],
                             [sym("=="), sym("sub"), 176n],
@@ -1349,6 +1361,7 @@ function xaAirRtW2pXferPart04() {
                         [
                           sym("or"),
                           [sym("=="), sym("csub"), 40n],
+                          [sym("=="), sym("csub"), 64n],
                           [sym("=="), sym("csub"), 144n],
                           [sym("=="), sym("csub"), 176n],
                           [sym("!="), [sym("and"), sym("chdr"), 1799n], 0n]
@@ -1886,6 +1899,11 @@ function xaAirRtW2pXferPackOptPiece1() {
     sym("->"),
     [sym("i64"), sym("i64")],
     [sym("attrs"), sym("noguard")],
+    [
+      sym("if"),
+      [sym("!="), [sym("call"), "rt_ext_bytes_prescan_no_host_chk", [sym("val->i64"), sym("v")]], 0n],
+      [sym("ret"), 0n, 4n]
+    ],
     [
       sym("let*"),
       [
@@ -2451,6 +2469,7 @@ function xaAirRtW2pXferPart06() {
       sym("->"),
       [sym("val")],
       [sym("attrs"), sym("noguard")],
+      [sym("if"), [sym("=="), sym("status"), 4n], [sym("ret"), [sym("data"), "rt_d_w2p_eb_escape"]]],
       [sym("if"), [sym("=="), sym("status"), 3n], [sym("ret"), [sym("data"), "rt_d_w2p_msg_xfer_big"]]],
       [sym("if"), [sym("=="), sym("status"), 1n], [sym("ret"), [sym("data"), "rt_d_w2p_msg_xfer_cell"]]],
       [sym("ret"), [sym("data"), "rt_d_w2p_msg_xfer_bad"]]
@@ -2607,6 +2626,7 @@ function xaAirRtW2pXferPart06() {
                             sym("or"),
                             [sym("=="), sym("sub"), 24n],
                             [sym("=="), sym("sub"), 40n],
+                            [sym("=="), sym("sub"), 64n],
                             [sym("=="), sym("sub"), 120n],
                             [sym("=="), sym("sub"), 152n],
                             [sym("=="), sym("sub"), 176n],
@@ -4513,7 +4533,7 @@ function xaAirRtW2pTcpPart05() {
         ],
         [
           sym("if"),
-          [sym("=="), sym("op"), 3n],
+          [sym("or"), [sym("=="), sym("op"), 3n], [sym("=="), sym("op"), 22n]],
           [
             sym("progn"),
             [sym("if"), [sym("u>"), [sym("+"), sym("cur"), 4n], sym("end")], [sym("ret"), 0n]],

@@ -1034,6 +1034,8 @@ function xaBeWasmCapsAllocHdr(opH: unknown, m: unknown): unknown {
       return mapPut(mapPut(mapPut(m, "uses-heap", true), "has-f64s", true), "has-f64", true);
     } else if ((sub === 136n)) {
       return mapPut(mapPut(m, "uses-heap", true), "has-i64v", true);
+    } else if ((sub === 64n)) {
+      return mapPut(mapPut(m, "uses-heap", true), "has-ext-bytes", true);
     } else if ((sub === 152n)) {
       return mapPut(mapPut(m, "uses-heap", true), "has-i64s", true);
     } else if ((sub === 168n)) {
@@ -1116,13 +1118,14 @@ function xaBeWasmCapsRtName(nm: unknown, m: unknown): unknown {
         : m8
     );
     const m10 = (al_truthy(xaBeWasmStrHasP(nm, "slice")) ? mapPut(m9, "has-slice", true) : m9);
+    const m10b = (al_truthy(xaBeWasmStrHasP(nm, "ext_bytes")) ? mapPut(m10, "has-ext-bytes", true) : m10);
     const m11 = (
       (al_truthy(xaBeWasmStrHasP(nm, "_map")) ||
         al_equal(nm, "rt_b_make_map") ||
         al_truthy(xaBeWasmStrHasP(nm, "parse_lisp")) ||
         al_truthy(xaBeWasmStrHasP(nm, "wire_dec")))
-        ? mapPut(m10, "has-map", true)
-        : m10
+        ? mapPut(m10b, "has-map", true)
+        : m10b
     );
     const m12 = (
       (al_truthy(xaBeWasmStrHasP(nm, "_vec")) ||
@@ -1159,6 +1162,8 @@ function xaBeWasmCapsRtName(nm: unknown, m: unknown): unknown {
       al_equal(nm, "rt_b_sys_time_ns") ||
       al_equal(nm, "rt_b_bytes_u64_at") ||
       al_equal(nm, "rt_b_bytes_i64_at") ||
+      al_equal(nm, "rt_ext_bytes_u64_at") ||
+      al_equal(nm, "rt_ext_bytes_i64_at") ||
       al_truthy(xaBeWasmStrHasP(nm, "parse_lisp")) ||
       al_truthy(xaBeWasmStrHasP(nm, "wire_dec")) ||
       al_equal(nm, "rt_ffi_i64_to_val") ||

@@ -2169,19 +2169,22 @@ func xaBeX64EmitLibLifecycleWrappersTd(libPfx any, td any) any {
 		)
 	} else if alTruthy(tcR15P) {
 		return xaAppendFast(
-			[]any{
-				[]any{0, alCat(pfx, "alien_abi_version")},
-				[]any{4, 0, 1},
-				[]any{21},
-				[]any{0, alCat(pfx, "alien_lib_init")},
-				[]any{7, "rt_lib_init"},
-				[]any{0, alCat(pfx, "alien_lib_thread_detach")},
-				[]any{7, "rt_lib_thread_detach"},
-				[]any{0, alCat(pfx, "alien_lib_shutdown")},
-				[]any{7, "rt_lib_shutdown"},
-				[]any{0, alCat(pfx, "alien_last_error")},
-				[]any{7, "rt_lib_last_error"},
-			},
+			xaAppendFast(
+				xaBeX64EmitEbLifecycleWrappers(pfx),
+				[]any{
+					[]any{0, alCat(pfx, "alien_abi_version")},
+					[]any{4, 0, 1},
+					[]any{21},
+					[]any{0, alCat(pfx, "alien_lib_init")},
+					[]any{7, "rt_lib_init"},
+					[]any{0, alCat(pfx, "alien_lib_thread_detach")},
+					[]any{7, "rt_lib_thread_detach"},
+					[]any{0, alCat(pfx, "alien_lib_shutdown")},
+					[]any{7, "rt_lib_shutdown"},
+					[]any{0, alCat(pfx, "alien_last_error")},
+					[]any{7, "rt_lib_last_error"},
+				},
+			),
 			xaBeX64EmitTcR15LibHelpers(),
 		)
 	} else {

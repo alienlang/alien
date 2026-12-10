@@ -695,6 +695,8 @@ pub fn xa_gtyp_pred_kind_must_p(bn: Val, k: Val) -> Val {
         (k == "slice")
     } else if (bn == "strbufp") {
         (k == "strbuf")
+    } else if (bn == "ext-bytes-p") {
+        (k == "ext-bytes")
     } else if (bn == "pidp") {
         (k == "pid")
     } else if (bn == "pairp") {
@@ -1061,6 +1063,7 @@ pub fn xa_gtyp_narrow_pred_type(bn: Val, cur: Val, truth: Val, st0: Val) -> Val 
                 ((bn == "symbolp") && (inner == "sym")) ||
                 ((bn == "slicep") && (inner == "slice")) ||
                 ((bn == "strbufp") && (inner == "strbuf")) ||
+                ((bn == "ext-bytes-p") && (inner == "ext-bytes")) ||
                 ((bn == "pidp") &&
                     ((inner == "pid") || (pairp(inner) && (head(inner) == "g") && (nth(1, inner) == "pid")))) ||
                 al_truthy(&(xa_gtyp_vn_pred_match_p(bn, inner))) ||
@@ -1149,6 +1152,12 @@ pub fn xa_gtyp_narrow_pred_type(bn: Val, cur: Val, truth: Val, st0: Val) -> Val 
     } else if (bn == "strbufp") {
         if al_truthy(&(xa_gtyp_narrow_scalar_ok_p(inner, "strbuf"))) {
             cons(true, "strbuf")
+        } else {
+            cons(true, "__err__")
+        }
+    } else if (bn == "ext-bytes-p") {
+        if al_truthy(&(xa_gtyp_narrow_scalar_ok_p(inner, "ext-bytes"))) {
+            cons(true, "ext-bytes")
         } else {
             cons(true, "__err__")
         }
@@ -2551,7 +2560,21 @@ pub fn xa_gtyp_scalar_str_p(t0: Val) -> Val {
     if stringp(t0) {
         al_or(
             xa_sym_lit_p(t0),
-            || xa_str_in(t0, "i64", "f64", "bool", "str", "sym", "slice", "strbuf", "pid", "fn", "future", "nil")
+            || xa_str_in(
+                t0,
+                "i64",
+                "f64",
+                "bool",
+                "str",
+                "sym",
+                "slice",
+                "strbuf",
+                "ext-bytes",
+                "pid",
+                "fn",
+                "future",
+                "nil"
+            )
         )
     } else {
         None
@@ -2667,7 +2690,7 @@ pub fn xa_gtyp_nolen_known_p(t0: Val) -> Val {
     if (pairp(t0) && (head(t0) == "?")) {
         xa_gtyp_nolen_known_p(nth(1, t0))
     } else if stringp(t0) {
-        xa_str_in(t0, "i64", "f64", "bool", "sym", "strbuf", "pid", "fn", "future")
+        xa_str_in(t0, "i64", "f64", "bool", "sym", "strbuf", "ext-bytes", "pid", "fn", "future")
     } else if (pairp(t0) && (head(t0) == "fn")) {
         true
     } else if (pairp(t0) && ((head(t0) == "g") || (head(t0) == "m"))) {
@@ -2684,7 +2707,7 @@ pub fn xa_gtyp_nolen_known_p(t0: Val) -> Val {
 /// vectors stay legal.
 pub fn xa_gtyp_noidx_known_p(t0: Val) -> Val {
     if stringp(t0) {
-        xa_str_in(t0, "i64", "f64", "bool", "sym", "strbuf", "pid", "fn", "future", "map")
+        xa_str_in(t0, "i64", "f64", "bool", "sym", "strbuf", "ext-bytes", "pid", "fn", "future", "map")
     } else if (pairp(t0) && (head(t0) == "fn")) {
         true
     } else if (pairp(t0) && ((head(t0) == "g") || (head(t0) == "m"))) {

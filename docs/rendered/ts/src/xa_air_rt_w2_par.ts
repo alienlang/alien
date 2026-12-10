@@ -149,6 +149,12 @@ export function xaAirRtW2pData(): unknown {
           "Task value holds a mutable cell and cannot be transferred between threads\n"
         ],
         [sym("data"), "rt_d_w2p_msg_xfer_bad", "string", "Task value has a corrupt object header\n"],
+        [
+          sym("data"),
+          "rt_d_w2p_eb_escape",
+          "string",
+          "ext-bytes: cannot escape thread-local host-mapped view\n"
+        ],
         [sym("data"), "rt_d_w2p_msg_intern_heap", "string", "rt_intern_buf: on-heap buffer > 512 bytes"],
         [sym("data"), "rt_d_w2p_sym_ok", "string", "ok"],
         [sym("data"), "rt_d_w2p_sym_err", "string", "err"],
@@ -2679,6 +2685,7 @@ function xaAirRtW2pActorPart03(): unknown {
                         [
                           sym("or"),
                           [sym("=="), sym("sub"), 24n],
+                          [sym("=="), sym("sub"), 64n],
                           [sym("=="), sym("sub"), 120n],
                           [sym("=="), sym("sub"), 152n],
                           [sym("=="), sym("sub"), 176n],
@@ -3748,6 +3755,8 @@ function xaAirRtW2pSpawnForm(): unknown {
           ]
         ]
       ],
+      [sym("call-void"), "rt_ext_bytes_prescan_no_host", [sym("val->i64"), sym("fn")]],
+      [sym("call-void"), "rt_ext_bytes_prescan_no_host", [sym("val->i64"), sym("args")]],
       [
         sym("impl"),
         [sym("static"), [sym("progn")]],

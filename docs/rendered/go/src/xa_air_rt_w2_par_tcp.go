@@ -134,6 +134,7 @@ func xaAirRtW2pXferPart01() any {
 							alSym("or"),
 							[]any{alSym("=="), alSym("sub"), 24},
 							[]any{alSym("=="), alSym("sub"), 40},
+							[]any{alSym("=="), alSym("sub"), 64},
 							[]any{alSym("=="), alSym("sub"), 120},
 							[]any{alSym("=="), alSym("sub"), 152},
 							[]any{alSym("=="), alSym("sub"), 176},
@@ -1181,6 +1182,23 @@ func xaAirRtW2pXferPart03() any {
 						alSym("if"),
 						[]any{
 							alSym("and"),
+							[]any{alSym("=="), alSym("sub"), 64},
+							[]any{
+								alSym("=="),
+								[]any{alSym("load"), alSym("i64"), []any{alSym("i64->ptr"), alSym("obj")}, 8},
+								7,
+							},
+						},
+						[]any{
+							alSym("progn"),
+							[]any{alSym("store"), alSym("i64"), []any{alSym("i64->ptr"), alSym("st")}, 48, 1},
+							[]any{alSym("ret"), 0},
+						},
+					},
+					[]any{
+						alSym("if"),
+						[]any{
+							alSym("and"),
 							[]any{alSym("not"), alSym("is_sbin")},
 							[]any{alSym("!="), []any{alSym("and"), alSym("hdr"), 1799}, 0},
 						},
@@ -1520,6 +1538,7 @@ func xaAirRtW2pXferFastValue() any {
 					[]any{
 						alSym("or"),
 						[]any{alSym("=="), alSym("sub"), 40},
+						[]any{alSym("=="), alSym("sub"), 64},
 						[]any{alSym("=="), alSym("sub"), 144},
 						[]any{alSym("=="), alSym("sub"), 176},
 						[]any{alSym("!="), []any{alSym("and"), alSym("hdr"), 1799}, 0},
@@ -1819,6 +1838,7 @@ func xaAirRtW2pXferPart04() any {
 														alSym("or"),
 														[]any{alSym("=="), alSym("sub"), 24},
 														[]any{alSym("=="), alSym("sub"), 40},
+														[]any{alSym("=="), alSym("sub"), 64},
 														[]any{alSym("=="), alSym("sub"), 120},
 														[]any{alSym("=="), alSym("sub"), 152},
 														[]any{alSym("=="), alSym("sub"), 176},
@@ -1879,6 +1899,7 @@ func xaAirRtW2pXferPart04() any {
 												[]any{
 													alSym("or"),
 													[]any{alSym("=="), alSym("csub"), 40},
+													[]any{alSym("=="), alSym("csub"), 64},
 													[]any{alSym("=="), alSym("csub"), 144},
 													[]any{alSym("=="), alSym("csub"), 176},
 													[]any{alSym("!="), []any{alSym("and"), alSym("chdr"), 1799}, 0},
@@ -2598,6 +2619,15 @@ func xaAirRtW2pXferPackOptPiece1() any {
 		alSym("->"),
 		[]any{alSym("i64"), alSym("i64")},
 		[]any{alSym("attrs"), alSym("noguard")},
+		[]any{
+			alSym("if"),
+			[]any{
+				alSym("!="),
+				[]any{alSym("call"), "rt_ext_bytes_prescan_no_host_chk", []any{alSym("val->i64"), alSym("v")}},
+				0,
+			},
+			[]any{alSym("ret"), 0, 4},
+		},
 		[]any{
 			alSym("let*"),
 			[]any{
@@ -3380,6 +3410,11 @@ func xaAirRtW2pXferPart06() any {
 			[]any{alSym("attrs"), alSym("noguard")},
 			[]any{
 				alSym("if"),
+				[]any{alSym("=="), alSym("status"), 4},
+				[]any{alSym("ret"), []any{alSym("data"), "rt_d_w2p_eb_escape"}},
+			},
+			[]any{
+				alSym("if"),
 				[]any{alSym("=="), alSym("status"), 3},
 				[]any{alSym("ret"), []any{alSym("data"), "rt_d_w2p_msg_xfer_big"}},
 			},
@@ -3614,6 +3649,7 @@ func xaAirRtW2pXferPart06() any {
 														alSym("or"),
 														[]any{alSym("=="), alSym("sub"), 24},
 														[]any{alSym("=="), alSym("sub"), 40},
+														[]any{alSym("=="), alSym("sub"), 64},
 														[]any{alSym("=="), alSym("sub"), 120},
 														[]any{alSym("=="), alSym("sub"), 152},
 														[]any{alSym("=="), alSym("sub"), 176},
@@ -6172,7 +6208,7 @@ func xaAirRtW2pTcpPart05() any {
 				},
 				[]any{
 					alSym("if"),
-					[]any{alSym("=="), alSym("op"), 3},
+					[]any{alSym("or"), []any{alSym("=="), alSym("op"), 3}, []any{alSym("=="), alSym("op"), 22}},
 					[]any{
 						alSym("progn"),
 						[]any{

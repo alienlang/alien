@@ -838,7 +838,7 @@ template <typename C1, typename C2> inline auto al_append(C1 a, const C2& b) {
             al_sym("=="),
             sexp(
               al_sym("and"),
-              sexp(al_sym("shr"), int64_t{577282104}, sexp(al_sym("shr"), al_sym("sub"), int64_t{3})),
+              sexp(al_sym("shr"), int64_t{577282360}, sexp(al_sym("shr"), al_sym("sub"), int64_t{3})),
               int64_t{1}
             ),
             int64_t{0}
@@ -1969,7 +1969,7 @@ template <typename C1, typename C2> inline auto al_append(C1 a, const C2& b) {
             al_sym("=="),
             sexp(
               al_sym("and"),
-              sexp(al_sym("shr"), int64_t{577282104}, sexp(al_sym("shr"), al_sym("sub"), int64_t{3})),
+              sexp(al_sym("shr"), int64_t{577282360}, sexp(al_sym("shr"), al_sym("sub"), int64_t{3})),
               int64_t{1}
             ),
             int64_t{0}
@@ -4789,7 +4789,7 @@ template <typename C1, typename C2> inline auto al_append(C1 a, const C2& b) {
                     al_sym("=="),
                     sexp(
                       al_sym("and"),
-                      sexp(al_sym("shr"), int64_t{577282104}, sexp(al_sym("shr"), al_sym("sub"), int64_t{3})),
+                      sexp(al_sym("shr"), int64_t{577282360}, sexp(al_sym("shr"), al_sym("sub"), int64_t{3})),
                       int64_t{1}
                     ),
                     int64_t{0}
@@ -5330,6 +5330,7 @@ template <typename C1, typename C2> inline auto al_append(C1 a, const C2& b) {
             al_sym("or"),
             sexp(al_sym("=="), al_sym("sub"), int64_t{24}),
             sexp(al_sym("=="), al_sym("sub"), int64_t{40}),
+            sexp(al_sym("=="), al_sym("sub"), int64_t{64}),
             sexp(al_sym("=="), al_sym("sub"), int64_t{120}),
             sexp(al_sym("=="), al_sym("sub"), int64_t{152}),
             sexp(al_sym("=="), al_sym("sub"), int64_t{176}),
@@ -5608,6 +5609,7 @@ template <typename C1, typename C2> inline auto al_append(C1 a, const C2& b) {
                       sexp(al_sym("=="), al_sym("sub"), int64_t{24}),
                       sexp(al_sym("=="), al_sym("sub"), int64_t{32}),
                       sexp(al_sym("=="), al_sym("sub"), int64_t{40}),
+                      sexp(al_sym("=="), al_sym("sub"), int64_t{64}),
                       sexp(al_sym("=="), al_sym("sub"), int64_t{104}),
                       sexp(al_sym("=="), al_sym("sub"), int64_t{120}),
                       sexp(al_sym("=="), al_sym("sub"), int64_t{152}),

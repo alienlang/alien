@@ -1902,7 +1902,7 @@ xa_obj_finish_x64_tmpl(Cmod0, TopFn, LibP, LibPfx, Exps, Exts, TgtDesc, RaTgt, B
     Ndata = xa_norm_insts(xa_append_fast(al_car(RtSplit), Udata)),
     Watch = xa_obj_str_set_loop(
         case al_truthy(LibP) of
-            true -> xa_ffi_lifecycle_names(LibPfx);
+            true -> xa_ffi_lifecycle_names_for_tgt(LibPfx, TgtDesc);
             false -> ["main"]
         end,
         xa_obj_str_set_loop(xa_obj_export_c_syms(Exps, nil), #{})
@@ -1928,7 +1928,7 @@ xa_obj_finish_x64_tmpl(Cmod0, TopFn, LibP, LibPfx, Exps, Exts, TgtDesc, RaTgt, B
     _Xchk = xa_obj_check_exts(ExtSyms, xa_obj_allowed_exts_td(Exts, TgtDesc)),
     ExpCsyms = xa_obj_export_c_syms(Exps, nil),
     Gdefs = case al_truthy(LibP) of
-        true -> xa_append_fast(xa_ffi_lifecycle_names(LibPfx), ExpCsyms);
+        true -> xa_append_fast(xa_ffi_lifecycle_names_for_tgt(LibPfx, TgtDesc), ExpCsyms);
         false -> al_cons("main", ExpCsyms)
     end,
     Bopts = [
@@ -2183,7 +2183,7 @@ end, ObjAlts)
             Ndata = xa_norm_insts(al_car(RtSplit)),
             Watch = xa_obj_str_set_loop(
                 case al_truthy(LibP) of
-                    true -> xa_ffi_lifecycle_names(LibPfx);
+                    true -> xa_ffi_lifecycle_names_for_tgt(LibPfx, TgtDesc);
                     false -> ["main"]
                 end,
                 xa_obj_str_set_loop(xa_obj_export_c_syms(Exps, nil), #{})
@@ -2200,7 +2200,7 @@ end, ObjAlts)
             _Xchk = xa_obj_check_exts(ExtSyms, xa_obj_allowed_exts_td(Exts, TgtDesc)),
             ExpCsyms = xa_obj_export_c_syms(Exps, nil),
             Gdefs = case al_truthy(LibP) of
-                true -> xa_append_fast(xa_ffi_lifecycle_names(LibPfx), ExpCsyms);
+                true -> xa_append_fast(xa_ffi_lifecycle_names_for_tgt(LibPfx, TgtDesc), ExpCsyms);
                 false -> al_cons("main", ExpCsyms)
             end,
             Bopts = [
@@ -2698,7 +2698,7 @@ end, ObjAlts)
     DataAll = xa_append_fast(al_car(RtSplit), Udata),
     ExpCsyms = xa_obj_export_c_syms(Exps, nil),
     Gdefs = case al_truthy(LibP) of
-        true -> xa_append_fast(xa_ffi_lifecycle_names(LibPfx), ExpCsyms);
+        true -> xa_append_fast(xa_ffi_lifecycle_names_for_tgt(LibPfx, TgtDesc), ExpCsyms);
         false -> al_cons("main", ExpCsyms)
     end,
     Watch = xa_obj_str_set_loop(Gdefs, #{}),
@@ -3467,7 +3467,7 @@ xa_compile_air_obj_opts_ir_fpc(Forms, TgtDesc, OutObjPath, LibP, LibPfx, HdrPath
     end,
     ObjBytes = xa_obj_finish_isa(Prep, Td, LibP, Pfx, Minos, Sdk, NurseryBytes, CheckP, Shk),
     case al_truthy(HasHdr) of
-        true -> write_file(HdrPath, xa_ffi_emit_header_ext(al_car(Ffi), al_cdr(Ffi), Pfx));
+        true -> write_file(HdrPath, xa_ffi_emit_header_for_tgt(al_car(Ffi), al_cdr(Ffi), Pfx, Td));
         false -> nil
     end,
     case al_truthy(HasMm) of

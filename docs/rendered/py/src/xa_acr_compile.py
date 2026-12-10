@@ -2479,7 +2479,10 @@ def xa_acr_compile_x64_obj_td_fpc(forms, td, o2_p, preempt_p, lib_p, lib_pfx, nu
                 al_bool((not (exps is None))) or
                 (al_bool((not (exts is None))) or al_bool((not (cbs is None))))
             )
-            extra_roots = xa_append_fast(u_refs, xa_obj_rt_roots_for(cmod0c, lib_p, has_ffi, bclo_flbls))
+            extra_roots = xa_append_fast(
+                (xa_ffi_eb_rt_roots() if al_truthy(lib_p) else None),
+                xa_append_fast(u_refs, xa_obj_rt_roots_for(cmod0c, lib_p, has_ffi, bclo_flbls))
+            )
             rt_pr = xa_air_rt_shaken_mod_and_lbl_map_opts(td1, None, extra_roots, None)
             rt_mod = head(rt_pr)
             rt_lbl_map = xa_acr_lib_rt_lbls(lib_p, merged_lbls, tail(rt_pr))
@@ -2552,7 +2555,7 @@ def xa_acr_compile_x64_obj_td_fpc(forms, td, o2_p, preempt_p, lib_p, lib_pfx, nu
             ncode = xa_norm_insts(code_all)
             ndata = xa_norm_insts(xa_append_fast(head(rt_split), xa_append_fast(acr_data, udata)))
             watch = xa_obj_str_set_loop(
-                (xa_ffi_lifecycle_names(pfx) if al_truthy(lib_p) else ["main"]),
+                (xa_ffi_lifecycle_names_for_tgt(pfx, td1) if al_truthy(lib_p) else ["main"]),
                 xa_obj_str_set_loop(xa_obj_export_c_syms(exps, None), {})
             )
             _dup = xa_obj_x64_check_dup_labels(ndata, watch, xa_obj_x64_check_dup_labels(ncode, watch, {}))
@@ -2569,7 +2572,7 @@ def xa_acr_compile_x64_obj_td_fpc(forms, td, o2_p, preempt_p, lib_p, lib_pfx, nu
             _xchk = xa_obj_check_exts(ext_syms, xa_obj_str_set_loop(acr_exts, xa_obj_allowed_exts_td(exts, td1)))
             exp_csyms = xa_obj_export_c_syms(exps, None)
             gdefs = (
-                xa_append_fast(xa_ffi_lifecycle_names(pfx), exp_csyms)
+                xa_append_fast(xa_ffi_lifecycle_names_for_tgt(pfx, td1), exp_csyms)
                 if al_truthy(lib_p)
                 else cons("main", exp_csyms)
             )

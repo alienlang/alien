@@ -789,7 +789,7 @@ xa_acr_rt_core_tc_pool_get() ->
                     [
                         progn,
                         ['call-void', "rt_acr_madvise_pages", tc, ['+', tc, 69632], pg],
-                        ['call-void', "rt_acr_madvise_pages", ['+', tc, 73728], ['+', tc, 122880], pg]
+                        ['call-void', "rt_acr_madvise_pages", ['+', tc, 73760], ['+', tc, 122880], pg]
                     ],
                     ['call-void', "rt_acr_madvise_pages", tc, ['+', tc, 122880], pg]
                 ],
@@ -1639,6 +1639,7 @@ xa_acr_rt_core_msg_pool() ->
             '->',
             [i64],
             [attrs, noguard],
+            ['call-void', "rt_ext_bytes_prescan_no_host", ['val->i64', v]],
             [
                 'let',
                 [[msg, i64, [call, "rt_acr_msg_alloc"]]],
@@ -4322,7 +4323,15 @@ xa_acr_rt_core_cap_copy() ->
                                             [progn, ['set!', sbeg, ['+', scan, 8]], ['set!', send, ['+', scan, 24]]],
                                             [
                                                 'if',
-                                                ['or', ['==', sub, 24], ['==', sub, 120], ['==', sub, 152], ['==', sub, 176], ['==', sub, 200]],
+                                                [
+                                                    'or',
+                                                    ['==', sub, 24],
+                                                    ['==', sub, 64],
+                                                    ['==', sub, 120],
+                                                    ['==', sub, 152],
+                                                    ['==', sub, 176],
+                                                    ['==', sub, 200]
+                                                ],
                                                 [progn, ['set!', sbeg, ['+', scan, 8]], ['set!', send, ['+', scan, 16]]],
                                                 [
                                                     'if',

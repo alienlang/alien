@@ -1762,19 +1762,22 @@ pub fn xa_be_x64_emit_lib_lifecycle_wrappers_td(lib_pfx: Val, td: Val) -> Val {
         )
     } else if al_truthy(&(tc_r15_p)) {
         xa_append_fast(
-            vec![
-                vec![0, concat(pfx, "alien_abi_version")],
-                vec![4, 0, 1],
-                vec![21],
-                vec![0, concat(pfx, "alien_lib_init")],
-                vec![7, "rt_lib_init"],
-                vec![0, concat(pfx, "alien_lib_thread_detach")],
-                vec![7, "rt_lib_thread_detach"],
-                vec![0, concat(pfx, "alien_lib_shutdown")],
-                vec![7, "rt_lib_shutdown"],
-                vec![0, concat(pfx, "alien_last_error")],
-                vec![7, "rt_lib_last_error"]
-            ],
+            xa_append_fast(
+                xa_be_x64_emit_eb_lifecycle_wrappers(pfx),
+                vec![
+                    vec![0, concat(pfx, "alien_abi_version")],
+                    vec![4, 0, 1],
+                    vec![21],
+                    vec![0, concat(pfx, "alien_lib_init")],
+                    vec![7, "rt_lib_init"],
+                    vec![0, concat(pfx, "alien_lib_thread_detach")],
+                    vec![7, "rt_lib_thread_detach"],
+                    vec![0, concat(pfx, "alien_lib_shutdown")],
+                    vec![7, "rt_lib_shutdown"],
+                    vec![0, concat(pfx, "alien_last_error")],
+                    vec![7, "rt_lib_last_error"]
+                ]
+            ),
             xa_be_x64_emit_tc_r15_lib_helpers()
         )
     } else {

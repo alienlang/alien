@@ -1020,6 +1020,48 @@ fun xaBuiltinInfoE(name: Any?): Any? {
         name == "error" -> {
             return listOf(-1L, "rt_b_error", "rt_clo_error")
         }
+        name == "ext-bytes-p" -> {
+            return listOf(1L, "rt_ext_bytes_p", "rt_clo_ext_bytes_p")
+        }
+        name == "ext-bytes-from-str" -> {
+            return listOf(1L, "rt_ext_bytes_from_str", "rt_clo_ext_bytes_from_str")
+        }
+        name == "ext-bytes-len" -> {
+            return listOf(1L, "rt_ext_bytes_len", "rt_clo_ext_bytes_len")
+        }
+        name == "ext-bytes-u8-at" -> {
+            return listOf(2L, "rt_ext_bytes_u8_at", "rt_clo_ext_bytes_u8_at")
+        }
+        name == "ext-bytes-u16-at" -> {
+            return listOf(2L, "rt_ext_bytes_u16_at", "rt_clo_ext_bytes_u16_at")
+        }
+        name == "ext-bytes-u32-at" -> {
+            return listOf(2L, "rt_ext_bytes_u32_at", "rt_clo_ext_bytes_u32_at")
+        }
+        name == "ext-bytes-i64-at" -> {
+            return listOf(2L, "rt_ext_bytes_i64_at", "rt_clo_ext_bytes_i64_at")
+        }
+        name == "ext-bytes-u64-at" -> {
+            return listOf(2L, "rt_ext_bytes_u64_at", "rt_clo_ext_bytes_u64_at")
+        }
+        name == "ext-bytes-slice" -> {
+            return listOf(3L, "rt_ext_bytes_slice", "rt_clo_ext_bytes_slice")
+        }
+        name == "ext-bytes-to-str" -> {
+            return listOf(3L, "rt_ext_bytes_to_str", "rt_clo_ext_bytes_to_str")
+        }
+        name == "ext-bytes-crc32c" -> {
+            return listOf(4L, "rt_ext_bytes_crc32c", "rt_clo_ext_bytes_crc32c")
+        }
+        name == "ext-bytes-eq" -> {
+            return listOf(2L, "rt_ext_bytes_eq", "rt_clo_ext_bytes_eq")
+        }
+        name == "ext-bytes-eq-str-at" -> {
+            return listOf(3L, "rt_ext_bytes_eq_str_at", "rt_clo_ext_bytes_eq_str_at")
+        }
+        name == "ext-bytes-cmp-str-range" -> {
+            return listOf(4L, "rt_ext_bytes_cmp_str_range", "rt_clo_ext_bytes_cmp_str_range")
+        }
         else -> {
             return null
         }
@@ -1355,6 +1397,9 @@ fun xaBuiltinInfoFfi(name: Any?): Any? {
         }
         name == "ffi-handle-valid-p" -> {
             return listOf(1L, "rt_ffi_handle_valid_p", "rt_clo_ffi_handle_valid_p")
+        }
+        name == "ffi-ext-bytes-wrap" -> {
+            return listOf(1L, "rt_ffi_ext_bytes_wrap", "rt_clo_ffi_ext_bytes_wrap")
         }
         name == "ffi-secret-alloc" -> {
             return listOf(1L, "rt_ffi_secret_alloc", "rt_clo_ffi_secret_alloc")
@@ -2722,10 +2767,11 @@ fun xaNumericTypeNameP(s: Any?): Any? {
 fun xaBuiltinTypeNameP(s: Any?): Any? {
     return xaStrIn(
         s, "any", "t", "nil", "_", "i64", "int", "fixnum", "f64", "float", "bool",
-        "boolean", "str", "string", "sym", "symbol", "slice", "strbuf", "f64-vec",
-        "i64-vec", "f32-vec", "i32-vec", "u8-vec", "vec", "vector", "pvec", "map",
-        "pid", "pair", "list", "fn", "function", "values", "struct", "data", "type",
-        "module", "import", "?", "tuple", "future", "or", "record", "dyn"
+        "boolean", "str", "string", "sym", "symbol", "slice", "strbuf", "ext-bytes",
+        "f64-vec", "i64-vec", "f32-vec", "i32-vec", "u8-vec", "vec", "vector",
+        "pvec", "map", "pid", "pair", "list", "fn", "function", "values", "struct",
+        "data", "type", "module", "import", "?", "tuple", "future", "or", "record",
+        "dyn"
     )
 }
 
@@ -4503,6 +4549,9 @@ fun xaNormSymType(s: Any?): Any? {
         s == "strbuf" -> {
             return "strbuf"
         }
+        s == "ext-bytes" -> {
+            return "ext-bytes"
+        }
         (s == "f64-vec" || s == "i64-vec" || s == "f32-vec" || s == "i32-vec" || s == "u8-vec") -> {
             return s
         }
@@ -4908,7 +4957,8 @@ fun xaTypBuiltinRetFix(hname: Any?, argc: Any?): Any? {
                 "map-len", "pvec-len", "slice-len", "f64-vec-len", "i64-vec-len",
                 "f32-vec-len", "i32-vec-len", "u8-vec-len", "u8-vec-sum", "strbuf-len",
                 "ffi-alloc-buf", "ffi-secret-alloc", "ffi-handle-new", "ffi-handle-poison",
-                "ffi-handle-free", "ffi-handle-valid-p", "i64-popcnt", "i64-ctz", "i64-clz"
+                "ffi-handle-free", "ffi-handle-valid-p", "ext-bytes-len", "i64-popcnt",
+                "i64-ctz", "i64-clz"
             ) != null) {
                 return 1L
             } else {
@@ -4947,7 +4997,10 @@ fun xaTypBuiltinRetFix(hname: Any?, argc: Any?): Any? {
                     "ffi-read-u8",
                     "ffi-zeroize!",
                     "ffi-handle-set",
-                    "ffi-handle-put"
+                    "ffi-handle-put",
+                    "ext-bytes-u8-at",
+                    "ext-bytes-u16-at",
+                    "ext-bytes-u32-at"
                 ) != null) {
                 return 1L
             } else {
@@ -4982,9 +5035,19 @@ fun xaTypBuiltinRetFix(hname: Any?, argc: Any?): Any? {
         }
         argc == 4L -> {
             if (xaStrIn(
-                hname, "bytes-find-byte-in", "sys-fd-write-bytes", "crc32c-u8-vec",
-                "crc32c-str", "crc32-ieee-u8-vec", "crc32-ieee-str", "adler32-update",
-                "ffi-write-leb128", "ffi-write-zigzag", "ffi-write-i64-dec"
+                hname,
+                "bytes-find-byte-in",
+                "sys-fd-write-bytes",
+                "crc32c-u8-vec",
+                "crc32c-str",
+                "crc32-ieee-u8-vec",
+                "crc32-ieee-str",
+                "adler32-update",
+                "ffi-write-leb128",
+                "ffi-write-zigzag",
+                "ffi-write-i64-dec",
+                "ext-bytes-crc32c",
+                "ext-bytes-cmp-str-range"
             ) != null) {
                 return 1L
             } else {
@@ -5011,7 +5074,7 @@ fun xaTypBuiltinRetFix(hname: Any?, argc: Any?): Any? {
 // Builtin gradual-type return table partition for boolean (`"bool"`) predicates and comparisons by arity.
 fun xaTypBuiltinRetBool(hname: Any?, argc: Any?): Any? {
     when {
-        (argc == 3L && xaStrIn(hname, "bytes-span-eq", "ffi-span-eq") != null) -> {
+        (argc == 3L && xaStrIn(hname, "bytes-span-eq", "ffi-span-eq", "ext-bytes-eq-str-at") != null) -> {
             return "bool"
         }
         (argc == 5L && hname == "ffi-memeq") -> {
@@ -5021,8 +5084,8 @@ fun xaTypBuiltinRetBool(hname: Any?, argc: Any?): Any? {
             if (xaStrIn(
                 hname, "null", "not", "pairp", "numberp", "integerp", "fixnump", "stringp",
                 "symbolp", "vecp", "pvecp", "mapp", "pidp", "slicep", "f64p", "i64-vecp",
-                "f64-vecp", "f32-vecp", "i32-vecp", "u8-vecp", "strbufp", "functionp",
-                "futurep", "unix-close", "ffi-ptr-null?", "shm-ring-close"
+                "f64-vecp", "f32-vecp", "i32-vecp", "u8-vecp", "strbufp", "ext-bytes-p",
+                "functionp", "futurep", "unix-close", "ffi-ptr-null?", "shm-ring-close"
             ) != null) {
                 return "bool"
             } else {
@@ -5031,9 +5094,9 @@ fun xaTypBuiltinRetBool(hname: Any?, argc: Any?): Any? {
         }
         argc == 2L -> {
             if (xaStrIn(
-                hname, "eq", "equal", "map-has", "has", "slice-eq", "unix-write", "fx<",
-                "fx>", "fx<=", "fx>=", "fx=", "f64<", "f64>", "f64=", "<", ">", "<=", ">=",
-                "="
+                hname, "eq", "equal", "map-has", "has", "slice-eq", "ext-bytes-eq",
+                "unix-write", "fx<", "fx>", "fx<=", "fx>=", "fx=", "f64<", "f64>", "f64=",
+                "<", ">", "<=", ">=", "="
             ) != null) {
                 return "bool"
             } else {
@@ -5074,7 +5137,7 @@ fun xaTypBuiltinRetStr(hname: Any?, argc: Any?): Any? {
             }
         }
         argc == 3L -> {
-            if (xaStrIn(hname, "substring", "sub", "bytes-from-tvec") != null) {
+            if (xaStrIn(hname, "substring", "sub", "bytes-from-tvec", "ext-bytes-to-str") != null) {
                 return "str"
             } else {
                 return 0L
@@ -5101,8 +5164,13 @@ fun xaTypBuiltinRet(hname: Any?, argc: Any?): Any? {
                 !(sr == 0L) -> {
                     return sr
                 }
-                (argc == 2L && hname == "ffi-read-u64-be") -> {
+                (argc == 2L &&
+                    xaStrIn(hname, "ffi-read-u64-be", "ext-bytes-i64-at", "ext-bytes-u64-at") != null) -> {
                     return "int"
+                }
+                ((argc == 1L && xaStrIn(hname, "ext-bytes-from-str", "ffi-ext-bytes-wrap") != null) ||
+                    (argc == 3L && hname == "ext-bytes-slice")) -> {
+                    return "ext-bytes"
                 }
                 ((argc == 1L && xaStrIn(hname, "strbuf-new", "strbuf-clear!") != null) ||
                     xaStrbufUpdateP(hname, argc) != null) -> {
