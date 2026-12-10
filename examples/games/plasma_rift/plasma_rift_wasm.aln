@@ -1,0 +1,84 @@
+;;; examples/games/plasma_rift/plasma_rift_wasm.aln -- Wasm32 12-export ABI entrypoint for Game #6: Plasma Rift (2D).
+
+(import result :as r)
+(import game.core :as gcore)
+(import game.ffi_wasm :as gffi)
+(import plasma_rift :as pr)
+
+(def- get-pr-slot () -> (gffi/AgHostSlot pr/PlasmaState) !ffi
+  (gffi/ag-ffi-get-slot))
+
+(def- ex-abi-version () -> i64 1)
+(def- ex-fixed-dt-us () -> i64 (pr/pr-fixed-dt-us))
+
+(def- ex-game-id ((out-ptr int) (out-cap i64)) -> i64 !ffi
+  (let ((_ (get-pr-slot))) (gffi/ag-ffi-write-buf (pr/pr-game-id) out-ptr out-cap)))
+
+(def- ex-schema-hash ((out-ptr int) (out-cap i64)) -> i64 !ffi
+  (let ((_ (get-pr-slot))) (gffi/ag-ffi-write-buf (pr/pr-schema-hash) out-ptr out-cap)))
+
+(def- ex-param-contract ((out-ptr int) (out-cap i64)) -> i64 !ffi
+  (let ((_ (get-pr-slot))) (gffi/ag-ffi-write-buf (pr/pr-param-contract) out-ptr out-cap)))
+
+(def- ex-last-needed () -> i64 !ffi
+  (gffi/aghostslot-last-needed (get-pr-slot)))
+
+(def- ex-init ((seed i64) (vw i64) (vh i64)) -> i64 !ffi
+  (if (or (fx<= vw 0) (fx> vw 8192) (fx<= vh 0) (fx> vh 8192))
+    (gcore/ag-err-bad-input)
+    (gffi/ag-ffi-set-state (pr/pr-init seed vw vh))))
+
+(def- ex-telemetry ((out-ptr int) (out-cap i64)) -> i64 !ffi
+  (match (gffi/aghostslot-state (get-pr-slot))
+    ((r/None) (gcore/ag-err-uninit))
+    ((r/Some st) (gffi/ag-ffi-write-buf (pr/pr-telemetry st) out-ptr out-cap))))
+
+(def- ex-step ((in-ptr int) (in-len i64) (ovr-ptr int) (ovr-len i64) (dt-us i64)) -> i64 !ffi
+  (match (gffi/aghostslot-state (get-pr-slot))
+    ((r/None) (gcore/ag-err-uninit))
+    ((r/Some st)
+     (match (gffi/ag-ffi-read-buf in-ptr in-len 128)
+       ((r/None) (gcore/ag-err-bad-input))
+       ((r/Some in-buf)
+        (match (gffi/ag-ffi-read-buf ovr-ptr ovr-len 2320)
+          ((r/None) (gcore/ag-err-bad-input))
+          ((r/Some ovr-buf)
+           (let* ((res (pr/pr-step st in-buf ovr-buf dt-us)) (rc (car res)))
+             (if (fx< rc 0) rc (progn (gffi/ag-ffi-set-state (cdr res)) rc))))))))))
+
+(def- ex-render ((out-ptr int) (out-cap i64)) -> i64 !ffi
+  (match (gffi/aghostslot-state (get-pr-slot))
+    ((r/None) (gcore/ag-err-uninit))
+    ((r/Some st)
+     (let ((dl (pr/pr-render st)))
+       (if (fx= (len dl) 0) (gcore/ag-err-limit) (gffi/ag-ffi-write-buf dl out-ptr out-cap))))))
+
+(def- ex-snapshot ((out-ptr int) (out-cap i64)) -> i64 !ffi
+  (match (gffi/aghostslot-state (get-pr-slot))
+    ((r/None) (gcore/ag-err-uninit))
+    ((r/Some st)
+     (let ((snap (pr/pr-snapshot st)))
+       (if (fx= (len snap) 0) (gcore/ag-err-internal) (gffi/ag-ffi-write-buf snap out-ptr out-cap))))))
+
+(def- ex-restore ((in-ptr int) (in-len i64)) -> i64 !ffi
+  (if (fx> in-len 262144)
+    (gcore/ag-err-limit)
+    (match (gffi/ag-ffi-read-buf in-ptr in-len 262144)
+      ((r/None) (gcore/ag-err-bad-input))
+      ((r/Some raw)
+       (match (pr/pr-restore raw)
+         ((r/Err rc) rc)
+         ((r/Ok st) (gffi/ag-ffi-set-state st)))))))
+
+(export-c "ag_abi_version" ex-abi-version () -> i32 :on-error -1)
+(export-c "ag_game_id" ex-game-id ((out-ptr c-ptr) (out-cap i32)) -> i32 :on-error -1)
+(export-c "ag_schema_hash" ex-schema-hash ((out-ptr c-ptr) (out-cap i32)) -> i32 :on-error -1)
+(export-c "ag_param_contract" ex-param-contract ((out-ptr c-ptr) (out-cap i32)) -> i32 :on-error -1)
+(export-c "ag_fixed_dt_us" ex-fixed-dt-us () -> i32 :on-error -1)
+(export-c "ag_last_needed" ex-last-needed () -> i32 :on-error -1)
+(export-c "ag_init" ex-init ((seed i32) (vw i32) (vh i32)) -> i32 :on-error -1)
+(export-c "ag_telemetry" ex-telemetry ((out-ptr c-ptr) (out-cap i32)) -> i32 :on-error -1)
+(export-c "ag_step" ex-step ((in-ptr c-ptr) (in-len i32) (ovr-ptr c-ptr) (ovr-len i32) (dt-us i32)) -> i32 :on-error -1)
+(export-c "ag_render" ex-render ((out-ptr c-ptr) (out-cap i32)) -> i32 :on-error -1)
+(export-c "ag_snapshot" ex-snapshot ((out-ptr c-ptr) (out-cap i32)) -> i32 :on-error -1)
+(export-c "ag_restore" ex-restore ((in-ptr c-ptr) (in-len i32)) -> i32 :on-error -1)
