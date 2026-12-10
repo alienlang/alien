@@ -1382,8 +1382,8 @@ inline std::string al_bytes_byte(int64_t b) { return std::string(1, static_cast<
   }
 }
 
-/// Transfer one decoded instruction `pk` over a strong state: the frame fields, then the saved bit, which the push
-/// completing the callee-saved set (kind 21) sets and any frame teardown or other write to rbp clears.
+/// Transfer one decoded instruction `pk` over a strong state: the frame fields, then the saved bit, which the
+/// instruction completing the callee-saved set (kind 21) sets and any frame teardown or other write to fp clears.
 [[nodiscard]] AlVal xa_dwc_step_strong(auto st, auto pk, auto a64) {
   const auto k = xa_dwc_pk_kind(pk);
   const auto r = xa_dwc_step_frame(st, pk, a64);
@@ -1393,6 +1393,7 @@ inline std::string al_bytes_byte(int64_t b) { return std::string(1, static_cast<
     (k == int64_t{7}) ||
     (k == int64_t{14}) ||
     (k == int64_t{15}) ||
+    (k == int64_t{20}) ||
     ((k == int64_t{2}) && (xa_dwc_pk_arg(pk) == int64_t{5}))) {
     return xa_dwc_st_with_cs(r, nullptr);
   } else {
@@ -1401,7 +1402,7 @@ inline std::string al_bytes_byte(int64_t b) { return std::string(1, static_cast<
 }
 
 /// Frame fields after one decoded instruction `pk`. On AArch64 a call while x30 still holds the return address
-/// overwrites it, so the pair's rule is lost.
+/// overwrites it, so the pair's rule is lost; kind 21 on AArch64 is a frame-slot store (sp unchanged).
 [[nodiscard]] AlVal xa_dwc_step_frame(auto st, auto pk, auto a64) {
   const auto a = xa_dwc_pk_arg(pk);
   const auto sp = xa_dwc_st_sp(st);
@@ -1417,7 +1418,11 @@ inline std::string al_bytes_byte(int64_t b) { return std::string(1, static_cast<
       }
       case int64_t{21}:
       {
-        return xa_dwc_st_push(sp, fp, sv, a);
+        if (al_truthy(a64)) {
+          return st;
+        } else {
+          return xa_dwc_st_push(sp, fp, sv, a);
+        }
       }
       case int64_t{2}:
       {
@@ -1589,14 +1594,15 @@ inline std::string al_bytes_byte(int64_t b) { return std::string(1, static_cast<
 }
 
 /// Internal target of a jump, conditional jump or direct call event, or -1 for any other event or a target outside
-/// `[0, fnlen)`. A call with displacement 0 is an unrelocated reference to another section or symbol in an object
-/// file (or a self-call to the next instruction), never a local subroutine.
-[[nodiscard]] AlVal xa_dwc_ev_target(auto ev, auto fnlen) {
+/// `[0, fnlen)`. A call with displacement 0 (or -4 on AArch64, where unrelocated `bl`/`b` has imm26 = 0) is an
+/// unrelocated reference to another section or symbol in an object file, never a local subroutine.
+[[nodiscard]] AlVal xa_dwc_ev_target(auto ev, auto fnlen, auto a64) {
   const auto k = xa_dwc_pk_kind(al_tail(ev));
-  if ((k == int64_t{9}) ||
+  const auto a = xa_dwc_pk_arg(al_tail(ev));
+  if (((k == int64_t{9}) && (!(al_truthy(a64) && (a == int64_t{-4})))) ||
     (k == int64_t{10}) ||
-    ((k == int64_t{18}) && (!(xa_dwc_pk_arg(al_tail(ev)) == int64_t{0})))) {
-    const auto t2 = al_fx_add(al_fx_add(al_head(ev), xa_dwc_pk_len(al_tail(ev))), xa_dwc_pk_arg(al_tail(ev)));
+    ((k == int64_t{18}) && (!(a == int64_t{0})) && (!(al_truthy(a64) && (a == int64_t{-4}))))) {
+    const auto t2 = al_fx_add(al_fx_add(al_head(ev), xa_dwc_pk_len(al_tail(ev))), a);
     if ((t2 >= int64_t{0}) && (t2 < fnlen)) {
       return t2;
     } else {
@@ -1608,15 +1614,16 @@ inline std::string al_bytes_byte(int64_t b) { return std::string(1, static_cast<
 }
 
 /// Internal targets of the (forward) events, unsorted.
-[[nodiscard]] AlVal xa_dwc_fn_targets(auto evs, auto fnlen, auto acc) {
+[[nodiscard]] AlVal xa_dwc_fn_targets(auto evs, auto fnlen, auto acc, auto a64) {
   if (al_is_null(evs)) {
     return acc;
   } else {
-    const auto tg = xa_dwc_ev_target(al_head(evs), fnlen);
+    const auto tg = xa_dwc_ev_target(al_head(evs), fnlen, a64);
     return xa_dwc_fn_targets(
       al_tail(evs),
       fnlen,
-      al_if((tg < int64_t{0}), [&]() { return acc; }, [&]() { return al_cons(tg, acc); })
+      al_if((tg < int64_t{0}), [&]() { return acc; }, [&]() { return al_cons(tg, acc); }),
+      a64
     );
   }
 }
@@ -1731,7 +1738,7 @@ inline std::string al_bytes_byte(int64_t b) { return std::string(1, static_cast<
 /// this sweep) received new information. An internal call's edge carries the callee's entry state, x86-64's
 /// (return address pushed) or AArch64's (`a64`: return address in x30, nothing pushed).
 [[nodiscard]] AlVal xa_dwc_record_edge(auto pending, auto ev, auto fnlen, auto p, auto out, auto a64) {
-  const auto tg = xa_dwc_ev_target(ev, fnlen);
+  const auto tg = xa_dwc_ev_target(ev, fnlen, a64);
   if (tg < int64_t{0}) {
     return al_cons(pending, nullptr);
   } else {
@@ -1786,7 +1793,7 @@ inline std::string al_bytes_byte(int64_t b) { return std::string(1, static_cast<
     const auto pk = al_tail(al_head(es));
     const auto k = xa_dwc_pk_kind(pk);
     const auto a = xa_dwc_pk_arg(pk);
-    const auto tg = xa_dwc_ev_target(al_head(es), fnlen);
+    const auto tg = xa_dwc_ev_target(al_head(es), fnlen, nullptr);
     const auto f = al_fx_sub(fuel, int64_t{1});
     if ((k == int64_t{1}) || (k == int64_t{21})) {
       return xa_dwc_sp_walk(
@@ -2027,7 +2034,7 @@ inline std::string al_bytes_byte(int64_t b) { return std::string(1, static_cast<
   const auto tgts = [&]() -> AlVal {
     if (al_truthy(al_head(dec))) {
       return xa_dwc_dedup(
-        xa_dwc_isort(xa_dwc_fn_targets(evs0, fnlen, nullptr)),
+        xa_dwc_isort(xa_dwc_fn_targets(evs0, fnlen, nullptr, a64)),
         int64_t{-1},
         nullptr
       );
@@ -2035,8 +2042,28 @@ inline std::string al_bytes_byte(int64_t b) { return std::string(1, static_cast<
       return nullptr;
     }
   }();
-  const auto csr = al_if((al_truthy(a64) || (!al_truthy(al_head(dec)))), [&]() { return nullptr; }, [&]() { return xa_dwc_cs_scan(evs0, int64_t{0}, int64_t{0}, int64_t{-1}, nullptr, tgts); });
-  const auto evs = al_if(al_is_null(csr), [&]() { return evs0; }, [&]() { return xa_dwc_cs_mark(evs0, al_tail(csr), nullptr); });
+  const auto csr = [&]() -> AlVal {
+    if (!al_truthy(al_head(dec))) {
+      return nullptr;
+    } else if (al_truthy(a64)) {
+      if (seed == xa_dwc_st_entry_a64()) {
+        return xa_dwa_cs_scan(s, off, fnlen, evs0, tgts);
+      } else {
+        return nullptr;
+      }
+    } else {
+      return xa_dwc_cs_scan(evs0, int64_t{0}, int64_t{0}, int64_t{-1}, nullptr, tgts);
+    }
+  }();
+  const auto evs = [&]() -> AlVal {
+    if (al_is_null(csr)) {
+      return evs0;
+    } else if (al_truthy(a64)) {
+      return xa_dwa_cs_mark(evs0, al_tail(csr), nullptr);
+    } else {
+      return xa_dwc_cs_mark(evs0, al_tail(csr), nullptr);
+    }
+  }();
   if ((!al_truthy(al_head(dec))) ||
     (!(al_truthy(xa_dwc_fn_check_targets(s, off, al_fx_add(off, fnlen), off, tgts, a64))))) {
     return nullptr;

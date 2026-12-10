@@ -438,12 +438,12 @@
       (uncovered-syms (cdr names) syms rows
         (if (and (fx> (cdr sy) 0) (null (row-for rows (car sy)))) (cons (car names) acc) acc)))))
 
-;; Checks that -g refuses the targets it does not cover yet (anything but x86-64 and AArch64 Linux), with a clear
-;; message.
+;; Checks that -g refuses the targets it does not cover yet (anything outside Linux ELF and Apple Mach-O), with a
+;; clear message.
 (def check-unsupported ((cli str) (src-path str) (work str)) -> i64 (!io !exec)
-  (let ((r1 (run (list cli "--file" src-path "--out-obj" (sh/path-join work "darwin.o") "-g" "--target" "aarch64-apple-darwin"))))
-    (check "-g --target aarch64-apple-darwin fails with a clear unsupported message"
-           (and (not (fx= (car r1) 0)) (fx>= (string-find (cdr r1) "-g is not supported for --target aarch64-apple-darwin" 0) 0))
+  (let ((r1 (run (list cli "--file" src-path "--out-obj" (sh/path-join work "win.obj") "-g" "--target" "x86-64-pc-windows-msvc"))))
+    (check "-g --target x86-64-pc-windows-msvc fails with a clear unsupported message"
+           (and (not (fx= (car r1) 0)) (fx>= (string-find (cdr r1) "-g is not supported for --target x86-64-pc-windows-msvc" 0) 0))
            (cdr r1))))
 
 ;; `--out-obj -g`: the object keeps the plain object's code and data bytes and gains the debug sections with their

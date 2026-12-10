@@ -1,4 +1,4 @@
-# [Alien pure view (python) | 34 fns, 0 structs | 0 effectful]
+# [Alien pure view (python) | 44 fns, 0 structs | 0 effectful]
 # Alien semantics helpers used below
 def al_truthy(x): return x is not None and x is not False  # only nil is false (0, "", [] are true)
 def al_bool(x): return True if x else None  # Alien predicates return True or None (nil)
@@ -37,13 +37,28 @@ def xa_dwl_param_name(p):
     else:
         return None
 
-# True when a type-table parameter type is `f64` (aliases are already resolved there; a refinement keeps the base
-# type at its head).
+# True when a type-table parameter type is an FP/SIMD type (passed in xmm/v0..v7 rather than GPRs; aliases are
+# already resolved there; a refinement keeps the base type at its head).
 def xa_dwl_f64_type_p(ty):
     if stringp(ty):
-        return al_equal(ty, "f64")
+        return (
+            al_equal(ty, "f64") or
+            (
+                al_equal(ty, "f32") or
+                (
+                    al_equal(ty, "f64x2") or
+                    (
+                        al_equal(ty, "f32x4") or
+                        (
+                            al_equal(ty, "i64x2") or
+                            (al_equal(ty, "i32x4") or (al_equal(ty, "i16x8") or al_equal(ty, "i8x16")))
+                        )
+                    )
+                )
+            )
+        )
     elif symbolp(ty):
-        return al_equal(symbol_to_string(ty), "f64")
+        return xa_dwl_f64_type_p(symbol_to_string(ty))
     elif pairp(ty):
         return xa_dwl_f64_type_p(head(ty))
     else:
@@ -83,14 +98,29 @@ def xa_dwl_params_loop(ps, acc):
         else:
             return xa_dwl_params_loop(tail(ps), cons(n, acc))
 
-# Mask of the registers a call may change: rax, rcx, rdx, rsi, rdi and r8-r11 (rbx, r14 and r15 are preserved,
-# r12, r13, rbp and rsp pinned).
+# Mask of the x86-64 registers a call may change: rax, rcx, rdx, rsi, rdi and r8-r11 (rbx, r14 and r15 are
+# preserved, r12, r13, rbp and rsp pinned).
 def xa_dwl_call_mask():
     return 4039
+
+# Mask of the AArch64 registers a call may change: x0..x18, x26, x27 and x30 (x19..x25, x28 and x29 survive calls).
+def xa_dwl_call_mask_a64():
+    return 1275592703
 
 # Bit of hardware register `r`.
 def xa_dwl_bit(r):
     return al_wrap((1 << (r & 63)))
+
+# Bit of AArch64 GPR `r` (0 for xzr/sp = 31).
+def xa_dwl_a64_bit(r):
+    if ((r < 0) or (r >= 31)):
+        return 0
+    else:
+        return al_wrap((1 << (r & 63)))
+
+# Write-mask effect for a single AArch64 destination GPR `r` (xzr/sp writes no tracked register).
+def xa_dwl_a64_w1(r):
+    return [1, xa_dwl_a64_bit(r)]
 
 # ModRM reg field extended by REX.R.
 def xa_dwl_reg(m, rex):
@@ -314,13 +344,134 @@ def xa_dwl_eff_0f(s, i, end, rex):
         else:
             return [4]
 
-# Initial states of `n` parameters: parameter k in the k-th argument register when k < 6.
-def xa_dwl_init(k, n, acc):
+# AArch64 branch, exception and system register effects.
+def xa_dwl_eff_a64_br(w):
+    if al_num_eq((w & 4227858432), 335544320):
+        return [0]
+    elif al_num_eq((w & 4227858432), 2483027968):
+        return [3]
+    elif (al_num_eq((w & 4278190096), 1409286144) or
+        al_num_eq((w & 2113929216), 872415232) or
+        al_num_eq((w & 2113929216), 905969664)):
+        return [1, 0]
+    elif al_num_eq((w & 4294966303), 3592355840):
+        return [0]
+    elif al_num_eq((w & 4294966303), 3594452992):
+        return [3]
+    elif al_num_eq((w & 4294966303), 3596550144):
+        return [0]
+    elif (al_num_eq((w & 4292870175), 3558866944) or al_num_eq((w >> 16), 0)):
+        return [0]
+    elif ((al_num_eq((w & 4294967071), 3573751839) and (w <= 3573751999)) or
+        al_num_eq((w & 4294967103), 3573752863) or
+        al_num_eq(w, 3573752479) or
+        al_num_eq((w & 4294963231), 3573755935)):
+        return [1, 0]
+    elif al_num_eq((w & 4293918720), 3576692736):
+        return xa_dwl_a64_w1((w & 31))
+    else:
+        return [4]
+
+# AArch64 data-processing immediate register effects.
+def xa_dwl_eff_a64_imm(w):
+    rd = (w & 31)
+    rn = ((w >> 5) & 31)
+    if (al_num_eq((w & 4294966272), 2432696320) and (rd < 31) and (rn < 31)):
+        return [2, rd, rn]
+    elif (al_num_eq((w & 520093696), 268435456) or
+        al_num_eq((w & 520093696), 285212672) or
+        al_num_eq((w & 528482304), 301989888) or
+        al_num_eq((w & 528482304), 310378496) or
+        al_num_eq((w & 528482304), 318767104) or
+        al_num_eq((w & 528482304), 327155712)):
+        return xa_dwl_a64_w1(rd)
+    else:
+        return [4]
+
+# AArch64 data-processing register effects (GPR instructions).
+def xa_dwl_eff_a64_reg(w):
+    rd = (w & 31)
+    rm = ((w >> 16) & 31)
+    if al_num_eq((w & 4292935648), 2852127712):
+        if ((rd < 31) and (rm < 31)):
+            return [2, rd, rm]
+        else:
+            return xa_dwl_a64_w1(rd)
+    elif al_num_eq((w & 534773760), 440401920):
+        return [1, 0]
+    else:
+        return xa_dwl_a64_w1(rd)
+
+# AArch64 load/store register effects (pairs, single-reg unscaled/scaled/reg-offset, literals).
+def xa_dwl_eff_a64_ldst(w):
+    rt = (w & 31)
+    rn = ((w >> 5) & 31)
+    rt2 = ((w >> 10) & 31)
+    v = al_bool((not al_num_eq((w & 67108864), 0)))
+    if al_num_eq((w & 973078528), 671088640):
+        load = al_bool((not al_num_eq((w & 4194304), 0)))
+        idx = ((w >> 23) & 3)
+        wb = (al_bool(al_num_eq(idx, 1)) or al_bool(al_num_eq(idx, 3)))
+        m0 = ((xa_dwl_a64_bit(rt) | xa_dwl_a64_bit(rt2)) if (al_truthy(load) and (not al_truthy(v))) else 0)
+        return [1, ((m0 | xa_dwl_a64_bit(rn)) if al_truthy(wb) else m0)]
+    elif (al_num_eq((w & 991952896), 941621248) and (not al_num_eq((w & 3072), 2048))):
+        return [4]
+    elif (al_num_eq((w & 989855744), 939524096) or al_num_eq((w & 989855744), 956301312)):
+        opc = ((w >> 22) & 3)
+        wb = al_bool(al_num_eq((w & 18875392), 1024))
+        m0 = (xa_dwl_a64_bit(rt) if ((not al_truthy(v)) and (not al_num_eq(opc, 0))) else 0)
+        return [1, ((m0 | xa_dwl_a64_bit(rn)) if al_truthy(wb) else m0)]
+    elif al_num_eq((w & 989855744), 402653184):
+        if al_truthy(v):
+            return [1, 0]
+        else:
+            return xa_dwl_a64_w1(rt)
+    else:
+        return [4]
+
+# AArch64 scalar FP and Advanced SIMD register effects (vector-only ops write no GPR; FP/SIMD-to-GPR writes Rd).
+def xa_dwl_eff_a64_fp(w):
+    if (al_num_eq((w & 1595935744), 505415680) or
+        al_num_eq((w & 1595964416), 505430016) or
+        al_num_eq((w & 1593835520), 520093696) or
+        al_num_eq((w & 1595935744), 505416704) or
+        al_num_eq((w & 1595939840), 505417728) or
+        al_num_eq((w & 1595948032), 505421824)):
+        return [1, 0]
+    elif al_num_eq((w & 520093696), 234881024):
+        if al_num_eq((w & 2682317824), 234892288):
+            return xa_dwl_a64_w1((w & 31))
+        else:
+            return [1, 0]
+    else:
+        return xa_dwl_a64_w1((w & 31))
+
+# General-register effect of one 32-bit AArch64 instruction word `w`.
+def xa_dwl_effect_a64(w):
+    op0 = ((w >> 25) & 15)
+    if al_num_eq((op0 & 14), 10):
+        return xa_dwl_eff_a64_br(w)
+    elif al_num_eq((op0 & 14), 8):
+        return xa_dwl_eff_a64_imm(w)
+    elif al_num_eq((op0 & 5), 4):
+        return xa_dwl_eff_a64_ldst(w)
+    elif al_num_eq((op0 & 7), 5):
+        return xa_dwl_eff_a64_reg(w)
+    elif al_num_eq((op0 & 7), 7):
+        return xa_dwl_eff_a64_fp(w)
+    else:
+        if al_num_eq((w >> 16), 0):
+            return [0]
+        else:
+            return [4]
+
+# Initial states of `n` parameters: parameter k in the k-th ABI argument register (k < 6 on x86-64, k < 8 on AArch64).
+def xa_dwl_init(k, n, acc, a64):
     if (k >= n):
         return reverse(acc)
     else:
-        r = (nth(k, [7, 6, 2, 1, 8, 9]) if (k < 6) else -1)
-        return xa_dwl_init(al_wrap((k + 1)), n, cons([(0 if (r < 0) else xa_dwl_bit(r)), r, 0, None], acc))
+        r = ((k if (k < 8) else -1) if al_truthy(a64) else (nth(k, [7, 6, 2, 1, 8, 9]) if (k < 6) else -1))
+        return xa_dwl_init(al_wrap((k + 1)), n, cons([(0 if (r < 0) else xa_dwl_bit(r)), r, 0, None], acc), a64)
 
 # Lowest register of a non-zero mask.
 def xa_dwl_low(mask, r):
@@ -333,14 +484,14 @@ def xa_dwl_low(mask, r):
 # range at `nxt`, except across a call, where it ends at `i`: a debugger looks a caller frame up at its return
 # address - 1, inside the call, where the caller-saved registers already hold the callee's values. A surviving copy
 # (after a call, a callee-saved one) takes over from the same point.
-def xa_dwl_step(p, eff, i, nxt):
+def xa_dwl_step(p, eff, i, nxt, a64):
     mask = al_at(p, 0)
     k = head(eff)
-    m2 = ((mask & xa_dwl_not(head(tail(eff)))) if al_num_eq(k, 1) else ((
-        (mask & xa_dwl_not(xa_dwl_bit(head(tail(eff)))))
+    m2 = ((mask & xa_dwl_not(head(tail(eff)), a64)) if al_num_eq(k, 1) else ((
+        (mask & xa_dwl_not(xa_dwl_bit(head(tail(eff))), a64))
         if al_num_eq((mask & xa_dwl_bit(nth(2, eff))), 0)
-        else ((mask & xa_dwl_not(xa_dwl_bit(head(tail(eff))))) | xa_dwl_bit(head(tail(eff))))
-    ) if al_num_eq(k, 2) else ((mask & xa_dwl_not(xa_dwl_call_mask())) if al_num_eq(k, 3) else (0 if al_num_eq(k, 4) else mask))))
+        else ((mask & xa_dwl_not(xa_dwl_bit(head(tail(eff))), a64)) | xa_dwl_bit(head(tail(eff))))
+    ) if al_num_eq(k, 2) else ((mask & xa_dwl_not((xa_dwl_call_mask_a64() if al_truthy(a64) else xa_dwl_call_mask()), a64)) if al_num_eq(k, 3) else (0 if al_num_eq(k, 4) else mask))))
     prim = al_at(p, 1)
     cut = (i if al_num_eq(k, 3) else nxt)
     if ((prim >= 0) and (not al_num_eq((m2 & xa_dwl_bit(prim)), 0))):
@@ -357,16 +508,17 @@ def xa_dwl_step(p, eff, i, nxt):
             )
         ]
 
-# Complement of `x` within the 16 register bits.
-def xa_dwl_not(x):
-    return ((x ^ 65535) & 65535)
+# Complement of `x` within the target's general-purpose register bits (16 on x86-64, 31 on AArch64).
+def xa_dwl_not(x, a64):
+    all = (2147483647 if al_truthy(a64) else 65535)
+    return ((x ^ all) & all)
 
 # States of all parameters after effect `eff` of the instruction `[i, nxt)`.
-def xa_dwl_step_all(ps, eff, i, nxt, acc):
+def xa_dwl_step_all(ps, eff, i, nxt, acc, a64):
     if (ps is None):
         return reverse(acc)
     else:
-        return xa_dwl_step_all(tail(ps), eff, i, nxt, cons(xa_dwl_step(head(ps), eff, i, nxt), acc))
+        return xa_dwl_step_all(tail(ps), eff, i, nxt, cons(xa_dwl_step(head(ps), eff, i, nxt, a64), acc), a64)
 
 # Ranges of all parameters, closing every open range at `e`; each list ascending.
 def xa_dwl_close(ps, e, acc):
@@ -383,14 +535,22 @@ def xa_dwl_close(ps, e, acc):
 
 # True when conditional branch `pk` at `[i, nxt)` targets an out-of-line single-call stub `(call; jmp nxt)`
 # that is the sole internal branch to `nxt` (tcnt[nxt] == 1, tcnt[ctgt] == 1), as emitted by ACR inline polls.
-def xa_dwl_call_stub_p(s, off, fnlen, nxt, pk, tcnt):
+def xa_dwl_call_stub_p(s, off, fnlen, nxt, pk, tcnt, a64):
     if (al_num_eq(xa_dwc_pk_kind(pk), 10) and al_equal(tcnt.get(nxt), 1)):
         ctgt = al_wrap((nxt + xa_dwc_pk_arg(pk)))
         if ((ctgt >= 0) and (ctgt < fnlen) and al_equal(tcnt.get(ctgt), 1)):
-            pk1 = xa_dwc_decode(s, al_wrap((off + ctgt)), al_wrap((off + fnlen)))
+            pk1 = (
+                xa_dwa_decode(s, al_wrap((off + ctgt)), al_wrap((off + fnlen)))
+                if al_truthy(a64)
+                else xa_dwc_decode(s, al_wrap((off + ctgt)), al_wrap((off + fnlen)))
+            )
             if ((not al_num_eq(pk1, 0)) and al_num_eq(xa_dwc_pk_kind(pk1), 18)):
                 c2 = al_wrap((ctgt + xa_dwc_pk_len(pk1)))
-                pk2 = xa_dwc_decode(s, al_wrap((off + c2)), al_wrap((off + fnlen)))
+                pk2 = (
+                    xa_dwa_decode(s, al_wrap((off + c2)), al_wrap((off + fnlen)))
+                    if al_truthy(a64)
+                    else xa_dwc_decode(s, al_wrap((off + c2)), al_wrap((off + fnlen)))
+                )
                 return (
                     al_bool((not al_num_eq(pk2, 0))) and
                     (
@@ -405,24 +565,61 @@ def xa_dwl_call_stub_p(s, off, fnlen, nxt, pk, tcnt):
     else:
         return None
 
+# True when an AArch64 conditional branch `pk` at `[i, nxt)` is a widened external branch `(b.cond i+8; b external)`
+# whose resume offset `i+8` has no other internal predecessor (`tcnt[i+8] == 1`), as emitted by the stack guard.
+def xa_dwl_a64_far_trap_p(s, off, fnlen, nxt, pk, tcnt, a64):
+    if (al_truthy(a64) and
+        al_num_eq(xa_dwc_pk_kind(pk), 10) and
+        al_num_eq(xa_dwc_pk_arg(pk), 4) and
+        (al_wrap((nxt + 4)) < fnlen) and
+        al_equal(tcnt.get(al_wrap((nxt + 4))), 1)):
+        pk1 = xa_dwa_decode(s, al_wrap((off + nxt)), al_wrap((off + fnlen)))
+        return (
+            (
+                True
+                if al_num_eq(xa_dwc_pk_kind(pk1), 12)
+                else (
+                    (
+                        lambda tg:
+                            (al_bool((tg < 0)) or al_bool((tg >= fnlen)))
+                    )(al_wrap((al_wrap((nxt + 4)) + xa_dwc_pk_arg(pk1))))
+                    if al_num_eq(xa_dwc_pk_kind(pk1), 9)
+                    else None
+                )
+            )
+            if (not al_num_eq(pk1, 0))
+            else None
+        )
+    else:
+        return None
+
 # Walk the entry region of the function `[off, off+fnlen)` of `s` from offset `i` (`tcnt` = internal target counts).
-# `skip-p` permits stepping into the single-predecessor resume offset of a verified out-of-line call stub.
-def xa_dwl_walk(s, off, fnlen, i, tcnt, skip_p, ps):
+# `skip-p` permits stepping into the single-predecessor resume offset of a verified out-of-line call stub or AArch64
+# widened external trap branch.
+def xa_dwl_walk(s, off, fnlen, i, tcnt, skip_p, ps, a64):
     if ((i >= fnlen) or ((not al_truthy(skip_p)) and (i > 0) and (i in tcnt))):
         return xa_dwl_close(ps, i, None)
     else:
-        pk = xa_dwc_decode(s, al_wrap((off + i)), al_wrap((off + fnlen)))
+        pk = (
+            xa_dwa_decode(s, al_wrap((off + i)), al_wrap((off + fnlen)))
+            if al_truthy(a64)
+            else xa_dwc_decode(s, al_wrap((off + i)), al_wrap((off + fnlen)))
+        )
         if al_num_eq(pk, 0):
             return xa_dwl_close(ps, i, None)
         else:
             nxt = al_wrap((i + xa_dwc_pk_len(pk)))
-            stub_p = xa_dwl_call_stub_p(s, off, fnlen, nxt, pk, tcnt)
-            eff = ([3] if al_truthy(stub_p) else xa_dwl_effect(s, al_wrap((off + i)), al_wrap((off + nxt))))
-            ps2 = xa_dwl_step_all(ps, eff, i, nxt, None)
-            if al_num_eq(head(eff), 0):
-                return xa_dwl_close(ps2, nxt, None)
+            far_p = xa_dwl_a64_far_trap_p(s, off, fnlen, nxt, pk, tcnt, a64)
+            if al_truthy(far_p):
+                return xa_dwl_walk(s, off, fnlen, al_wrap((nxt + 4)), tcnt, True, ps, a64)
             else:
-                return xa_dwl_walk(s, off, fnlen, nxt, tcnt, stub_p, ps2)
+                stub_p = xa_dwl_call_stub_p(s, off, fnlen, nxt, pk, tcnt, a64)
+                eff = ([3] if al_truthy(stub_p) else (xa_dwl_effect_a64(xa_dwa_word(s, al_wrap((off + i)))) if al_truthy(a64) else xa_dwl_effect(s, al_wrap((off + i)), al_wrap((off + nxt)))))
+                ps2 = xa_dwl_step_all(ps, eff, i, nxt, None, a64)
+                if al_num_eq(head(eff), 0):
+                    return xa_dwl_close(ps2, nxt, None)
+                else:
+                    return xa_dwl_walk(s, off, fnlen, nxt, tcnt, stub_p, ps2, a64)
 
 # Count occurrences of each internal branch target offset in `xs`.
 def xa_dwl_target_counts(xs, m):
@@ -435,32 +632,35 @@ def xa_dwl_target_counts(xs, m):
 
 # Per-parameter ascending `(begin end hardware-register)` ranges (offsets in the function) of `n` parameters of the
 # function `[off, off+fnlen)` of `s`, or nil when its code does not decode.
-def xa_dwl_fn_locs(s, off, fnlen, n):
-    dec = xa_dwc_fn_decode(s, off, al_wrap((off + fnlen)), off, None, None)
+def xa_dwl_fn_locs(s, off, fnlen, n, a64):
+    dec = xa_dwc_fn_decode(s, off, al_wrap((off + fnlen)), off, None, a64)
     if (not al_truthy(head(dec))):
         return None
     else:
-        return xa_dwl_walk(s, off, fnlen, 0, xa_dwl_target_counts(xa_dwc_fn_targets(reverse(tail(dec)), fnlen, None), {}), None, xa_dwl_init(0, n, None))
+        return xa_dwl_walk(s, off, fnlen, 0, xa_dwl_target_counts(xa_dwc_fn_targets(reverse(tail(dec)), fnlen, None, a64), {}), None, xa_dwl_init(0, n, None, a64), a64)
 
-# DWARF number of x86-64 hardware register `r` (rax 0, rdx 1, rcx 2, rbx 3, rsi 4, rdi 5, rbp 6, rsp 7, r8-r15).
-def xa_dwl_dwreg(r):
-    if (r >= 8):
+# DWARF register number of hardware register `r`: on AArch64 x0..x30 map directly to 0..30; on x86-64
+# rax 0, rdx 1, rcx 2, rbx 3, rsi 4, rdi 5, rbp 6, rsp 7, r8-r15.
+def xa_dwl_dwreg(r, a64):
+    if al_truthy(a64):
+        return r
+    elif (r >= 8):
         return r
     else:
         return nth(r, [0, 2, 1, 3, 7, 6, 4, 5])
 
 # Location expression of a value in register `r`: the tagged word, shown untagged (`word >> 3`) when it is a fixnum
 # (low three bits clear), as a computed value.
-def xa_dwl_expr(r):
-    return xa_dwc_bytes(reverse([al_wrap((112 + xa_dwl_dwreg(r))), 0, 18, 55, 26, 40, 2, 0, 51, 38, 159]))
+def xa_dwl_expr(r, a64):
+    return xa_dwc_bytes(reverse([al_wrap((112 + xa_dwl_dwreg(r, a64))), 0, 18, 55, 26, 40, 2, 0, 51, 38, 159]))
 
 # Location-list bytes of ranges `rs` in a function at address `base`, terminated by the end-of-list entry.
-def xa_dwl_loclist(rs, base, acc):
+def xa_dwl_loclist(rs, base, acc, a64):
     if (rs is None):
         return xa_dw_join(reverse(cons(xa_dw_join([xa_dw_u64(0), xa_dw_u64(0)]), acc)))
     else:
         r = head(rs)
-        e = xa_dwl_expr(nth(2, r))
+        e = xa_dwl_expr(nth(2, r), a64)
         return xa_dwl_loclist(tail(rs), base, cons(
             xa_dw_join(
                 [
@@ -471,24 +671,24 @@ def xa_dwl_loclist(rs, base, acc):
                 ]
             ),
             acc
-        ))
+        ), a64)
 
 # Parameter entries `(name . loclist-offset-or-nil)` of one function, appending its lists to `loc` (reversed byte
 # strings, `pos` bytes so far); returns `(entries pos . loc)`.
-def xa_dwl_fn_params(names, ranges, base, pos, loc, acc):
+def xa_dwl_fn_params(names, ranges, base, pos, loc, acc, a64):
     if (names is None):
         return cons(reverse(acc), cons(pos, loc))
     else:
         rs = (head(ranges) if pairp(ranges) else None)
         if (rs is None):
-            return xa_dwl_fn_params(tail(names), (tail(ranges) if pairp(ranges) else None), base, pos, loc, cons(cons(head(names), None), acc))
+            return xa_dwl_fn_params(tail(names), (tail(ranges) if pairp(ranges) else None), base, pos, loc, cons(cons(head(names), None), acc), a64)
         else:
-            ll = xa_dwl_loclist(rs, base, None)
-            return xa_dwl_fn_params(tail(names), tail(ranges), base, al_wrap((pos + al_len(ll))), cons(ll, loc), cons(cons(head(names), pos), acc))
+            ll = xa_dwl_loclist(rs, base, None, a64)
+            return xa_dwl_fn_params(tail(names), tail(ranges), base, al_wrap((pos + al_len(ll))), cons(ll, loc), cons(cons(head(names), pos), acc), a64)
 
 # Parameter information of the user records `fs` over the image `img` (mapped at `vb`), the function table `funs`
 # and the type table `ftypes`: `(start->entries . debug-loc-bytes)`.
-def xa_dwl_cu_params(fs, funs, ftypes, img, vb, m, pos, loc):
+def xa_dwl_cu_params(fs, funs, ftypes, img, vb, m, pos, loc, a64):
     if (fs is None):
         return cons(m, xa_dw_join(reverse(loc)))
     else:
@@ -501,9 +701,9 @@ def xa_dwl_cu_params(fs, funs, ftypes, img, vb, m, pos, loc):
             else None
         )
         if (names is None):
-            return xa_dwl_cu_params(tail(fs), funs, ftypes, img, vb, m, pos, loc)
+            return xa_dwl_cu_params(tail(fs), funs, ftypes, img, vb, m, pos, loc, a64)
         else:
-            rngs = xa_dwl_fn_locs(img, al_wrap((al_at(f, 0) - vb)), al_wrap((al_at(f, 1) - al_at(f, 0))), al_len(names))
-            r = xa_dwl_fn_params(names, rngs, al_at(f, 0), pos, loc, None)
-            return xa_dwl_cu_params(tail(fs), funs, ftypes, img, vb, map_put(m, al_at(f, 0), head(r)), head(tail(r)), tail(tail(r)))
+            rngs = xa_dwl_fn_locs(img, al_wrap((al_at(f, 0) - vb)), al_wrap((al_at(f, 1) - al_at(f, 0))), al_len(names), a64)
+            r = xa_dwl_fn_params(names, rngs, al_at(f, 0), pos, loc, None, a64)
+            return xa_dwl_cu_params(tail(fs), funs, ftypes, img, vb, map_put(m, al_at(f, 0), head(r)), head(tail(r)), tail(tail(r)), a64)
 

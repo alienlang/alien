@@ -1379,12 +1379,15 @@
     bundle))
 
 ;; Emit AArch64 relocatable ELF64 or Apple Mach-O .o bytes from prepared cmod, user lmod, and target options.
-(def xa-obj-finish-a64 (cmod0 lmod top-fn fn-lbl-map data-map lib-p lib-pfx minos sdk exps exts tgt-desc nursery-bytes check-p)
+(def xa-obj-finish-a64 (cmod0 lmod top-fn fn-lbl-map data-map lib-p lib-pfx minos sdk exps exts tgt-desc nursery-bytes check-p) (!fs-ro !try)
   (let ((bundle (xa-obj-a64-build-bundle
                   (xa-obj-a64-build-ir cmod0 lmod top-fn fn-lbl-map data-map lib-p lib-pfx minos exps exts tgt-desc nursery-bytes check-p)
                   lib-p lib-pfx minos sdk exts tgt-desc)))
     (if (xa-tgt-apple-p tgt-desc)
-      (xa-obj-macho-emit bundle)
+      (let* ((pb (xa-obj-prune-bss-bundle bundle))
+             (obj (xa-obj-macho-emit pb))
+             (dbg (nth 8 tgt-desc)))
+        (if (null dbg) obj (xa-dwarf-obj-macho-add obj dbg (cons (xa-obj-b-locals pb) (xa-obj-b-globals pb)))))
       (xa-obj-elf-emit bundle))))
 
 ;; Find the last '/' index in path string s, or -1 if none.
@@ -1630,7 +1633,7 @@
     0))
 
 ;; Dispatch object backend emission by ISA in tail position so `prep` drops before serialization completes.
-(def xa-obj-finish-isa (prep td lib-p pfx minos sdk nursery-bytes check-p shk)
+(def xa-obj-finish-isa (prep td lib-p pfx minos sdk nursery-bytes check-p shk) (!fs-ro !try)
   (let ((isa (xa-tgt-isa td)))
     (cond
       ((equal isa "x86-64")
@@ -1849,8 +1852,11 @@
                     (if (fx> mn mx)
                       (error (cat "--wasm-min-pages (" (str mn) ") exceeds --wasm-max-pages (" (str mx) ")")) t))
                   t))
-         ;; Descriptor slot 8 carries the --wasm-* map to the wasm32 backend (xa-be-wasm-o); unset keeps 8 slots.
-         (td (if (null wo) td0 (xa-append-fast td0 (list wo))))
+         ;; Descriptor slot 8 carries the --wasm-* map (wasm32) or `-g` source description (Apple Mach-O); unset keeps 8 slots.
+         (adbg (if (and (xa-tgt-apple-p td0) (not (null (get opts "debug-comp-dir")))) (xa-dwarf-obj-cli-dbg opts) nil))
+         (td (cond ((not (null wo)) (xa-append-fast td0 (list wo)))
+                   ((not (null adbg)) (xa-append-fast td0 (list adbg)))
+                   (t td0)))
          (lib-p (not (null (get opts "lib"))))
          (lib-pfx (get opts "lib-prefix"))
          (hdr (get opts "emit-header"))

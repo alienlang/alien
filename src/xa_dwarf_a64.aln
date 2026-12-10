@@ -61,8 +61,15 @@
       ((and (fx= (fxand w 469762048) 268435456) (fx= rd 29)) (xa-dwc-pk 4 14 0))
       (t nil))))
 
-;; Classify a load/store word: the frame-record pair forms, any load into x29 (kind 14), any write-back to sp
-;; (kind 13), or nil (plain).
+;; True when load/store word `w` (paired when `pair`) writes back to its base register `Rn` (GPR, FP, or `ldraa!`).
+(def xa-dwa-ldst-wb-p (w pair)
+  (if pair
+    (and (not (fx= (fxand w 25165824) 16777216)) (not (fx= (fxand w 25165824) 0)))
+    (or (and (fx= (fxand w 989855744) 939524096) (fx= (fxand w 2097152) 0) (fx= (fxand w 1024) 1024))
+        (fx= (fxand w 991955968) 941624320))))
+
+;; Classify a load/store word: the frame-record pair forms, any load or write-back into x29 (kind 14), any
+;; write-back to sp (kind 13), or nil (plain).
 (def xa-dwa-cls-ldst (w)
   (let ((rt (fxand w 31))
         (rn (fxand (fxshr w 5) 31))
@@ -75,12 +82,12 @@
       ((fx= (fxand w 4290805759) 2831186941)
        (xa-dwc-pk 4 20 (fx* 8 (xa-dwa-sext (fxand (fxshr w 15) 127) 7))))
       ((and pair load (or (fx= rt 29) (fx= rt2 29))) (xa-dwc-pk 4 14 0))
-      ((and (not pair) load (fx= rt 29) (fx= (fxand w 1006632960) 939524096)) (xa-dwc-pk 4 14 0))
-      ((and (fx= rn 31) pair (not (fx= (fxand w 25165824) 16777216)) (not (fx= (fxand w 25165824) 0)))
-       (xa-dwc-pk 4 13 0))
-      ((and (fx= rn 31) (not pair) (fx= (fxand w 1006632960) 939524096) (fx= (fxand w 16777216) 0)
-            (fx= (fxand w 2097152) 0) (fx= (fxand w 1024) 1024))
-       (xa-dwc-pk 4 13 0))
+      ((and (not pair) (fx= rt 29)
+            (or (and load (fx= (fxand w 1006632960) 939524096))
+                (fx= (fxand w 991953920) 941622272)))
+       (xa-dwc-pk 4 14 0))
+      ((and (fx= rn 29) (xa-dwa-ldst-wb-p w pair)) (xa-dwc-pk 4 14 0))
+      ((and (fx= rn 31) (xa-dwa-ldst-wb-p w pair)) (xa-dwc-pk 4 13 0))
       (t nil))))
 
 ;; Decode the AArch64 instruction at offset `i` of `s` into a packed record (0 when it runs past `end`).
@@ -97,23 +104,160 @@
         (t (if (fx= (fxshr w 16) 0) (xa-dwc-pk 4 12 0) (xa-dwc-pk 4 0 0)))))))
 
 ;; ---------------------------------------------------------------------------
+;; Callee-saved registers (AArch64: x19..x28)
+;; ---------------------------------------------------------------------------
+;; A framed AArch64 function saves its callee-saved GPRs (x19..x28) into `[x29, #off]` or `[sp, #off]` slots right
+;; after `stp x29, x30, [sp, #-N]!` and `mov x29, sp` (with optional `sub sp`, scratch `movz`/`movk` for GC header
+;; or nil fill, and FP/SIMD stores interleaved). The scan verifies that no instruction before the frame record
+;; clobbers x19..x28 or makes a call, then collects each saved `(dwarf-reg . cfa-slot)` and marks the completing
+;; store offset for the shared CFA dataflow.
+
+;; True for an AArch64 callee-saved GPR tracked in `.debug_frame` (x19..x28).
+(def xa-dwa-cs-reg-p (r) (and (fx>= r 19) (fx<= r 28)))
+
+;; True when every instruction in `[off, off + end)` leaves x19..x28 untouched and makes no calls (safe for
+;; shrink-wrapped fast paths before `stp x29, x30, [sp, #-N]!`).
+(def xa-dwa-pre-clean-p (s off i end)
+  (if (fx>= i end)
+    t
+    (let* ((eff (xa-dwl-effect-a64 (xa-dwa-word s (fx+ off i))))
+           (k (car eff)))
+      (cond
+        ((or (fx= k 3) (fx= k 4)) nil)
+        ((and (fx= k 1) (not (fx= (fxand (cadr eff) 536346624) 0))) nil)
+        ((and (fx= k 2) (xa-dwa-cs-reg-p (cadr eff))) nil)
+        (t (xa-dwa-pre-clean-p s off (fx+ i 4) end))))))
+
+;; First `stp x29, x30, [sp, #-N]!` event in `evs` with positive 8-byte-aligned frame push `N`, or nil.
+(def xa-dwa-find-stp (evs)
+  (cond
+    ((null evs) nil)
+    ((let ((pk (cdr (car evs))))
+       (and (fx= (xa-dwc-pk-kind pk) 19)
+            (fx> (xa-dwc-pk-arg pk) 0)
+            (fx= (fxand (xa-dwc-pk-arg pk) 7) 0)))
+     (car evs))
+    (t (xa-dwa-find-stp (cdr evs)))))
+
+;; True when CFA slot `slot` already holds a recorded callee-saved register in `acc`.
+(def xa-dwa-cs-slot-used-p (acc slot)
+  (cond
+    ((null acc) nil)
+    ((fx= (cdr (car acc)) slot) t)
+    (t (xa-dwa-cs-slot-used-p (cdr acc) slot))))
+
+;; Record `(r . slot)` into `#(seen acc last-p)` when `r` is an unseen, unmodified x19..x28 register at a positive
+;; 8-aligned slot; returns `'clobber` if the store overwrites an already-recorded save slot.
+(def xa-dwa-cs-rec (r slot p dirty st)
+  (if (eq st 'clobber)
+    'clobber
+    (let ((seen (at st 0))
+          (acc (at st 1)))
+      (cond
+        ((xa-dwa-cs-slot-used-p acc slot) 'clobber)
+        ((and (xa-dwa-cs-reg-p r) (fx> slot 0) (fx= (fxand slot 7) 0)
+              (fx= (fxand seen (fxshl 1 r)) 0) (fx= (fxand dirty (fxshl 1 r)) 0))
+         (vec (fxor seen (fxshl 1 r)) (cons (cons r slot) acc) p))
+        (t st)))))
+
+;; Try to record callee-saved GPR stores from one non-writeback `[x29]` or `[sp]` GPR store `w` at offset `p`
+;; (including mixed pairs such as `stp x1, x25, [x29, #-48]`), returning updated state, `'clobber`, or nil.
+(def xa-dwa-cs-store (w p fp-d sp-d dirty st)
+  (let ((rt (fxand w 31))
+        (rt2 (fxand (fxshr w 10) 31)))
+    (cond
+      ((and (fx> fp-d 0) (fx= (fxand w 4290773984) 2835350432))
+       (let ((doff (fx* 8 (xa-dwa-sext (fxand (fxshr w 15) 127) 7))))
+         (xa-dwa-cs-rec rt2 (fx- fp-d (fx+ doff 8)) p dirty (xa-dwa-cs-rec rt (fx- fp-d doff) p dirty st))))
+      ((and (fx> fp-d 0) (fx= (fxand w 4292874208) 4160750496))
+       (xa-dwa-cs-rec rt (fx- fp-d (xa-dwa-sext (fxand (fxshr w 12) 511) 9)) p dirty st))
+      ((and (fx> fp-d 0) (fx= (fxand w 4290773984) 4177527712))
+       (xa-dwa-cs-rec rt (fx- fp-d (fx* 8 (fxand (fxshr w 10) 4095))) p dirty st))
+      ((and (fx> sp-d 0) (fx= (fxand w 4290773984) 2835350496))
+       (let ((doff (fx* 8 (xa-dwa-sext (fxand (fxshr w 15) 127) 7))))
+         (xa-dwa-cs-rec rt2 (fx- sp-d (fx+ doff 8)) p dirty (xa-dwa-cs-rec rt (fx- sp-d doff) p dirty st))))
+      ((and (fx> sp-d 0) (fx= (fxand w 4290773984) 4177527776))
+       (xa-dwa-cs-rec rt (fx- sp-d (fx* 8 (fxand (fxshr w 10) 4095))) p dirty st))
+      ((and (fx> sp-d 0) (fx= (fxand w 4292874208) 4160750560))
+       (xa-dwa-cs-rec rt (fx- sp-d (xa-dwa-sext (fxand (fxshr w 12) 511) 9)) p dirty st))
+      (t nil))))
+
+;; Walk up to `left` straight-line prologue instructions from offset `p` collecting callee-saved x19..x28 slot saves,
+;; tracking `dirty` (x19..x28 bits overwritten so far) and stopping at any branch, call, unknown op, or frame change.
+(def xa-dwa-cs-walk (s off fnlen p fp-d sp-d tgts left dirty st)
+  (if (or (fx>= p fnlen) (fx<= left 0) (xa-dwc-cs-target-in-p tgts p))
+    (if (null (at st 1)) nil (cons (reverse (at st 1)) (at st 2)))
+    (let* ((w (xa-dwa-word s (fx+ off p)))
+           (st1 (xa-dwa-cs-store w p fp-d sp-d dirty st)))
+      (cond
+        ((eq st1 'clobber) nil)
+        ((not (null st1))
+         (xa-dwa-cs-walk s off fnlen (fx+ p 4) fp-d sp-d tgts (fx- left 1) dirty st1))
+        ((fx= (fxand w 4286579711) 3506439167)
+         (xa-dwa-cs-walk s off fnlen (fx+ p 4) fp-d (if (fx< sp-d 0) -1 (fx+ sp-d (xa-dwa-addsub-imm w))) tgts
+           (fx- left 1) dirty st))
+        ((fx= (fxand w 4286579711) 2432697343)
+         (let ((imm (xa-dwa-addsub-imm w)))
+           (xa-dwa-cs-walk s off fnlen (fx+ p 4) fp-d (if (fx< sp-d imm) -1 (fx- sp-d imm)) tgts (fx- left 1) dirty st)))
+        ((fx= (fxand w 4292871167) 3407873023)
+         (xa-dwa-cs-walk s off fnlen (fx+ p 4) fp-d -1 tgts (fx- left 1) dirty st))
+        (t
+         (let* ((pk (xa-dwa-decode s (fx+ off p) (fx+ off fnlen)))
+                (eff (if (fx= (xa-dwc-pk-kind pk) 0) (xa-dwl-effect-a64 w) (list 4)))
+                (ek (car eff)))
+           (if (or (fx= ek 0) (fx= ek 3) (fx= ek 4))
+             (if (null (at st 1)) nil (cons (reverse (at st 1)) (at st 2)))
+             (let ((wmask (if (fx= ek 1) (cadr eff) (xa-dwl-a64-bit (cadr eff)))))
+               (if (not (fx= (fxand wmask 536870912) 0))
+                 (if (null (at st 1)) nil (cons (reverse (at st 1)) (at st 2)))
+                 (xa-dwa-cs-walk s off fnlen (fx+ p 4) fp-d sp-d tgts (fx- left 1)
+                   (fxor dirty (fxand wmask 536346624)) st))))))))))
+
+;; Scan an AArch64 function `[off, off+fnlen)` for prologue callee-saved x19..x28 saves: `(saves . completing-offset)`
+;; or nil when none exist or the prologue is unsafe.
+(def xa-dwa-cs-scan (s off fnlen evs tgts)
+  (let ((stp (xa-dwa-find-stp evs)))
+    (if (null stp)
+      nil
+      (let ((p0 (car stp))
+            (n (xa-dwc-pk-arg (cdr stp))))
+        (if (not (xa-dwa-pre-clean-p s off 0 p0))
+          nil
+          (let* ((p1 (fx+ p0 4))
+                 (has-fp (and (fx< p1 fnlen)
+                              (not (xa-dwc-cs-target-in-p tgts p1))
+                              (fx= (xa-dwa-word s (fx+ off p1)) 2432697341))))
+            (xa-dwa-cs-walk s off fnlen (if has-fp (fx+ p0 8) p1) (if has-fp n -1) n tgts 48 0 (vec 0 nil -1))))))))
+
+;; Insert the synthetic kind-21 event at offset `p` (completing the AArch64 callee-saved set) in ascending offset order.
+(def xa-dwa-cs-mark (evs p acc)
+  (cond
+    ((null evs) (reverse (cons (cons p (xa-dwc-pk 4 21 0)) acc)))
+    ((fx= (car (car evs)) p)
+     (xa-dwc-rev-onto (cons (cons p (xa-dwc-pk 4 21 0)) acc) (cdr evs)))
+    ((fx> (car (car evs)) p)
+     (xa-dwc-rev-onto (cons (cons p (xa-dwc-pk 4 21 0)) acc) evs))
+    (t (xa-dwa-cs-mark (cdr evs) p (cons (car evs) acc)))))
+
+;; ---------------------------------------------------------------------------
 ;; `-g` AArch64 static ELF: link hook and compiler entry point
 ;; ---------------------------------------------------------------------------
 
 ;; Final link of every AArch64 static ELF: an ordinary build gets `xa-be-a64-link-runtime-packed` unchanged; a module
-;; flagged `:dbg` gets `#(xa-dwarf-capture parts funs)` instead, the linker parts having the x86-64 finisher's shape.
+;; flagged `:dbg` gets `#(xa-dwarf-capture parts funs ftypes)` instead, matching the x86-64 finisher's shape.
 (def xa-dwarf-a64-link (cmod code-chunks rt-data udata jit-note-p)
   (if (null (xa-cmod-xcmdbg cmod))
     (xa-be-a64-link-runtime-packed code-chunks rt-data udata jit-note-p)
-    (vec 'xa-dwarf-capture (xa-be-a64-link-runtime-parts code-chunks rt-data udata jit-note-p) (xa-cmod-xcmfuns cmod))))
+    (vec 'xa-dwarf-capture (xa-be-a64-link-runtime-parts code-chunks rt-data udata jit-note-p) (xa-cmod-xcmfuns cmod)
+         (let ((tt (xa-cmod-typtbl cmod))) (if (pairp tt) (car tt) nil)))))
 
 ;; `-g` twin of `xa-compile-air-a64-to-elf-full-prof`: compiles exactly as it does with the module flagged `:dbg`, then
-;; appends DWARF 4 debug info, AArch64 CFI and a symbol table to the unchanged image (`dbg` as for
-;; `xa-compile-air-m4b-elf-dbg`). Returns the finished ELF as one byte string.
+;; appends DWARF 4 debug info, statement lines, formal parameters, AArch64 CFI (including callee-saved x19..x28) and a
+;; symbol table to the unchanged image (`dbg` as for `xa-compile-air-m4b-elf-dbg`). Returns the finished ELF bytes.
 (def xa-compile-air-a64-elf-dbg (forms caps-str shk prof pure o2 contracts trace-fn dbg) (!jit !io !fs-ro !try)
   (let* ((cmod0 (xa-be-a64-cmod-with-lse (xa-air-prep-cmod-opts forms caps-str shk prof pure o2 contracts trace-fn t)
                   (xa-be-a64-cli-lse-p)))
-         (cap (xa-be-a64-build-elf-from-cmod (xa-cmod-upd cmod0 :dbg t) prof)))
+         (cap (xa-be-a64-build-elf-from-cmod (xa-cmod-upd cmod0 :dbg (xa-dws-ctx (nth 1 dbg))) prof)))
     (if (and (vecp cap) (eq (at cap 0) 'xa-dwarf-capture))
       (xa-dwarf-elf-from-capture cap dbg t)
       (error "-g: internal error: the AArch64 pipeline dropped the debug-info request"))))

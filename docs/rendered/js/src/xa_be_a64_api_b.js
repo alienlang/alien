@@ -1907,13 +1907,13 @@ function xaBeA64EmitFnBodyEx(airLFn, raRes, locMap, vmap, fr, target, cloSelfVid
     noTcP,
     evP
   ];
-  const st0 = [null, null, tail(epiR)];
+  const st0 = [null, null, xaDwsX64Reset(tail(epiR))];
   const st1 = xaBeA64EmitPrologueOpts(fnLbl, entryAliases, noguardP, fr, st0);
   const st2 = xaBeA64EmitEntryParams(airLFn, raRes, locMap, vmap, fr, target, cloSelfVids, st1);
   const st3 = xaBeA64LowerBlksLoop(emitOrd, airLFn, ctx, st2);
   const cold = reverse(nth(1n, st3));
   const irList = xaRevPrepend(nth(0n, st3), (al_truthy(evP) ? cons([sym("air-mark"), sym("cold")], cold) : cold));
-  return cons(irList, nth(2n, st3));
+  return cons(irList, xaDwsA64SaveMap(nth(2n, st3), xaDwsX64Map(st3)));
 }
 
 /** Emit one function's lowered AArch64 IR using default switch and bool-join settings. */
@@ -4488,8 +4488,8 @@ function xaBeA64CompileAirFnSvIpra(airLFn0, fnLblMap, dataMap, cmod, fastRaP, ch
       return xaAirOk(
         xaBeA64EvPayload(
           evP,
-          irList,
-          newCmod,
+          (al_truthy(evP) ? irList : xaDwsA64Label(irList, tail(em), xaBeA64FnLbl(fname, fnLblMap))),
+          xaDwsX64Reset(newCmod),
           [nVregs, nGcSlots, totBytes, xaAirRaResMode(raRes)],
           [
             airLFn,

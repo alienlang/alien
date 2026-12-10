@@ -3206,7 +3206,7 @@ func xaBeA64EmitFusedMulAddsub(m any, ctx any, st any) any {
 // (`xa-be-a64-try-rotate`), then the 2-instruction isel fusions of `xa-be-a64-lower-blk-insts-fuse`.
 // local
 func xaBeA64LowerBlkInstsOp(insts any, i any, n any, bstart any, airFn any, ctx any, st0 any, ins any, op0 any, c0 any) any {
-	st := xaBeA64EvMark(ctx, i, st0)
+	st := xaBeA64EvMark(ctx, i, xaDwsX64CkptAt(insts, i, st0))
 	rot := func() any { if ((c0 == 108) && (alLen(op0) > 2) && (alAt(op0, 2) == 115)) { return xaBeA64TryRotate(insts, i, n, airFn, ctx, st) }; return nil }()
 	if (rot == nil) {
 		return xaBeA64LowerBlkInstsFuse(insts, i, n, bstart, airFn, ctx, st, ins, op0, c0)
@@ -3561,7 +3561,16 @@ func xaBeA64LowerBlksLoop(ord any, airFn any, ctx any, st any) any {
 				return ni
 			}
 		}()
-		st2 := xaBeA64EvMark(ctx, ni, xaBeA64LowerBlkInsts(insts, 0, emitN, bstart, airFn, ctx, st1))
+		st2 := xaBeA64EvMark(
+			ctx,
+			ni,
+			xaDwsA64CkptEnd(
+				insts,
+				emitN,
+				term,
+				xaBeA64LowerBlkInsts(insts, 0, emitN, bstart, airFn, ctx, st1),
+			),
+		)
 		st3 := func() any {
 			if pairp(bfus) {
 				fk := alHead(bfus)

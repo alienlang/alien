@@ -1692,13 +1692,13 @@ func xaBeA64EmitFnBodyEx(_ airLFn: Any?, _ raRes: Any?, _ locMap: Any?, _ vmap: 
         noTcP,
         evP
     ]
-    let st0 = [nil, nil, epiR.1]
+    let st0 = [nil, nil, xaDwsX64Reset(epiR.1)]
     let st1 = xaBeA64EmitPrologueOpts(fnLbl, entryAliases, noguardP, fr, st0)
     let st2 = xaBeA64EmitEntryParams(airLFn, raRes, locMap, vmap, fr, target, cloSelfVids, st1)
     let st3 = xaBeA64LowerBlksLoop(emitOrd, airLFn, ctx, st2)
     let cold = reverse(nth(1, st3))
     let irList = xaRevPrepend(nth(0, st3), (evP != nil ? (["air-mark", "cold"], cold) : cold))
-    return (irList, nth(2, st3))
+    return (irList, xaDwsA64SaveMap(nth(2, st3), xaDwsX64Map(st3)))
 }
 
 /// Emit one function's lowered AArch64 IR using default switch and bool-join settings.
@@ -3647,8 +3647,8 @@ private func xaBeA64CompileAirFnSvIpra(_ airLFn0: Any?, _ fnLblMap: Any?, _ data
             return xaAirOk(
                 xaBeA64EvPayload(
                     evP,
-                    irList,
-                    newCmod,
+                    (evP != nil ? irList : xaDwsA64Label(irList, em.1, xaBeA64FnLbl(fname, fnLblMap))),
+                    xaDwsX64Reset(newCmod),
                     [nVregs, nGcSlots, totBytes, xaAirRaResMode(raRes)],
                     [
                         airLFn,

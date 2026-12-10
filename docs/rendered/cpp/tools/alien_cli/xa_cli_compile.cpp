@@ -823,8 +823,9 @@ inline int64_t al_sys_unlink(const std::string&) { return 0; }
   return al_cat(al_sub(full, int64_t{0}, al_fx_sub(al_len(full), int64_t{1})), " ", spec, ")");
 }
 
-/// Why `-g` cannot serve these build options (x86-64 and AArch64 Linux static ELF and objects), or nil when it can or
-/// was not given. A `--debug-prefix-map` needs `-g` and the form OLD=NEW with a non-empty OLD.
+/// Why `-g` cannot serve these build options (x86-64/AArch64 Linux static ELF/objects and Apple Silicon Mach-O
+/// `--out-obj` / `--link-staticlib`), or nil when it can or was not given. A `--debug-prefix-map` needs `-g` and the
+/// form OLD=NEW with a non-empty OLD.
 [[nodiscard]] AlVal xac_debug_info_err(XacOpts opts) {
   const auto bad_map = xac_debug_bad_map(al_get(opts, "debug-prefix-map-rev"));
   if ((!(al_is_null(al_get(opts, "debug-prefix-map-rev")))) &&
@@ -834,8 +835,23 @@ inline int64_t al_sys_unlink(const std::string&) { return 0; }
     return al_cat("--debug-prefix-map expects OLD=NEW with a non-empty OLD, got: ", bad_map);
   } else if (al_is_null(al_get(opts, "debug-info"))) {
     return nullptr;
-  } else if (al_truthy(xac_non_x64_target_p(opts)) && (!al_truthy(xac_a64_target_p(opts)))) {
-    return al_cat("-g is not supported for --target ", al_get(opts, "target"), " yet (x86-64 and AArch64 Linux only, see docs/DEBUG-INFO.md)");
+  } else if (al_truthy(xac_non_x64_target_p(opts)) &&
+    (!al_truthy(xac_a64_target_p(opts))) &&
+    (!al_truthy(xac_apple_target_p(opts)))) {
+    return al_cat("-g is not supported for --target ", al_get(opts, "target"), " yet (x86-64/AArch64 Linux and Apple Silicon Mach-O only, see docs/DEBUG-INFO.md)");
+  } else if (al_truthy(xac_apple_target_p(opts)) &&
+    ((!(al_is_null(al_get(opts, "link-exe")))) ||
+      (!(al_is_null(al_get(opts, "link-shared")))) ||
+      (!(al_is_null(al_get(opts, "darwin-tmp-link")))))) {
+    return al_cat("-g is not supported with ", [&]() -> AlVal {
+      if (!(al_is_null(al_get(opts, "link-shared")))) {
+        return "--link-shared";
+      } else if (!(al_is_null(al_get(opts, "link-exe")))) {
+        return "--link-exe";
+      } else {
+        return "temporary linking";
+      }
+    }(), " on Apple targets (Mach-O debug info lives in the .o for dsymutil/lldb; use --out-obj <path.o> -g and link with clang, or --link-staticlib <path.a> -g)");
   } else if (al_truthy(al_get(opts, "xao-cache")) || al_truthy(al_get(opts, "auto-xao"))) {
     return "-g is not supported with --xao-cache or --auto-xao yet";
   } else {
