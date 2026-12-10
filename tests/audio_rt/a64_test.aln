@@ -106,9 +106,26 @@
                                                                     (ir/XLoad (ir/TF32) "arr" (mk-deep-iadd 30))))))
                                    (ir/SOut 0 (ir/XVar "acc")))))
          (k-i (ir/make-kernel "adsp_j30_reg" 64 1 1 (list 48000) 4 8 4 t 16384 regs-i (list st-i)))
-         (p-i (sc/program-build k-i 0 nil nil nil nil (list (list (sc/WireIn 0))) (list (sc/WireOut 0 0)) nil nil nil)))
+         (p-i (sc/program-build k-i 0 nil nil nil nil (list (list (sc/WireIn 0))) (list (sc/WireOut 0 0)) nil nil nil))
+         ;; Regression: pinned `SFor` region base pointers + pinned `TF32x4` vector constants emit & audit cleanly!
+         (st-sh (ir/make-step "sh_ap" (ir/SKFrame) 1 1
+                  (list (ir/SLet "acc" (ir/TF32) (ir/XF32 0))
+                        (ir/SFor "i" 2
+                          (list (ir/SSet "acc" (ir/XFBin (ir/FAdd) (ir/TF32) (ir/XVar "acc")
+                                                 (ir/XFBin (ir/FAdd) (ir/TF32) (ir/XLoad (ir/TF32) "arr" (ir/IVar "i"))
+                                                           (ir/XLoad (ir/TF32) "arr" (ir/IAdd (ir/IVar "i") (ir/IConst 2))))))
+                                (ir/SIf (ir/XICmp (ir/IEqI) (ir/TI32) (ir/XIdx (ir/IVar "i")) (ir/XInt (ir/TI32) 1))
+                                  (list (ir/SLet "j" (ir/TI32) (ir/XInt (ir/TI32) 0))
+                                        (ir/SSet "acc" (ir/XFBin (ir/FAdd) (ir/TF32) (ir/XVar "acc")
+                                                                 (ir/XLoad (ir/TF32) "arr" (ir/IClamp 0 31 (ir/IVar "j"))))))
+                                  nil)))
+                        (ir/SOut 0 (ir/XVar "acc")))))
+         (k-sh (ir/make-kernel "adsp_sh_ap" 64 1 1 (list 48000) 4 8 4 t 16384
+                               (list (ir/make-region "arr" (ir/EF32) 32 16 (ir/KState) "sh_ap")) (list st-sh)))
+         (p-sh (sc/program-build k-sh 0 nil nil nil nil (list (list (sc/WireIn 0))) (list (sc/WireOut 0 0)) nil nil nil)))
     (and (match (ea/emit-a64-elf p-sel) ((res/Ok _) t) (_ nil))
-         (match (ea/emit-a64-elf p-i) ((res/Ok _) t) (_ nil)))))
+         (match (ea/emit-a64-elf p-i) ((res/Ok _) t) (_ nil))
+         (match (ea/emit-a64-elf p-sh) ((res/Ok _) t) (_ nil)))))
 
 ;; Return 0 when all groups pass, else 1-based failing group index.
 (def- first-fail ((xs (list bool)) (i i64)) -> i64

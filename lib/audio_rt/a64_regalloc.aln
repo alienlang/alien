@@ -9,9 +9,12 @@
   (export
     LocSlot make-locslot locslot-is-reg locslot-idx locslot-ty
     LocPool lp-new lp-alloc lp-alloc-cap lp-free lp-free-list lp-reset-to lp-max-spills lp-used-vregs
-    compute-last-use compute-last-use-ext)
+    lp-free-vregs lp-free-gregs
+    compute-last-use compute-last-use-ext
+    stmts-peak-regs collect-v4-consts collect-sfor-aptrs)
 
   (import audio_rt.ir :as ir)
+  (import audio_rt.a64_enc :as enc)
 
   ;; Allocated storage for one IR `SLet` local or loop counter.
   ;; `is-reg`: `t` -> register number in `idx` (`9..14` for int/mask, `8..27` for float/vec);
@@ -48,6 +51,16 @@
           (mv (if (fx> (LocPool-max-v cur) (LocPool-max-v base)) (LocPool-max-v cur) (LocPool-max-v base))))
       (make-LocPool (LocPool-used-g base) (LocPool-used-v base) (LocPool-used-s base) ms mv)))
 
+  ;; Count clear bits in `mask` across `0..limit-1`.
+  (def- count-free-bits ((mask i64) (i i64) (limit i64) (acc i64)) -> i64
+    (if (fx>= i limit) acc
+      (count-free-bits mask (fx+ i 1) limit (if (fx= (fxand mask (fxshl 1 i)) 0) (fx+ acc 1) acc))))
+
+  ;; Number of currently free NEON registers in `lp` (out of 20: `v8..v27`).
+  (def lp-free-vregs ((lp LocPool)) -> i64 (count-free-bits (LocPool-used-v lp) 0 20 0))
+
+  ;; Number of currently free GPR registers in `lp` (out of 6: `x9..x14`).
+  (def lp-free-gregs ((lp LocPool)) -> i64 (count-free-bits (LocPool-used-g lp) 0 6 0))
   ;; Find lowest clear bit in `mask` within `[0, limit)`, or `-1` if full.
   (def- first-free-bit ((mask i64) (i i64) (limit i64)) -> i64
     (cond
@@ -257,4 +270,220 @@
   (def compute-last-use-ext ((hs (list ir/Stmt)) (body-ss (list ir/Stmt))) -> (map i64 i64)
     (let* ((n (len hs))
            (live-out (nested-uses body-ss n nil (map))))
-      (scan-back (reverse hs) (fx- n 1) live-out (map)))))
+      (scan-back (reverse hs) (fx- n 1) live-out (map))))
+
+  ;; ---- Peak Register Usage & Loop-Invariant Constant / Pointer Candidate Scanners ----
+
+  ;; Maximum of two fixnums.
+  (def- rmax ((a i64) (b i64)) -> i64 (if (fx> a b) a b))
+
+  ;; Increment map counter `m[k]` by `delta`.
+  (def- map-inc ((m (map i64 i64)) (k i64) (delta i64)) -> (map i64 i64)
+    (map-put m k (fx+ (or (map-get m k) 0) delta)))
+
+  ;; Increment string-keyed map counter `m[k]` by `1`.
+  (def- smap-inc ((m (map str i64)) (k str)) -> (map str i64)
+    (map-put m k (fx+ (or (map-get m k) 0) 1)))
+
+  ;; Simulate live NEON/GPR counts over `ss` with `lu-map`, returning `(peak-v . peak-g)`.
+  (def- peak-loop ((ss (list ir/Stmt)) (idx i64) (lu (map i64 i64))
+                   (cur-v i64) (cur-g i64) (pv i64) (pg i64)
+                   (fv (map i64 i64)) (fg (map i64 i64))) -> (pair i64 i64)
+    (if (null ss)
+      (cons pv pg)
+      (let* ((st (car ss))
+             (r
+               (match st
+                 ((ir/SLet _ ty _)
+                  (let* ((is-fp (or (ir/ty-float-p ty) (ir/ty-vector-p ty)))
+                         (end-i (or (map-get lu idx) idx))
+                         (cv1 (if is-fp (fx+ cur-v 1) cur-v))
+                         (cg1 (if is-fp cur-g (fx+ cur-g 1)))
+                         (fv1 (if is-fp (map-inc fv end-i 1) fv))
+                         (fg1 (if is-fp fg (map-inc fg end-i 1))))
+                    (cons (cons cv1 cg1) (cons (cons (rmax pv cv1) (rmax pg cg1)) (cons fv1 fg1)))))
+                 ((ir/SIf _ th el)
+                  (let* ((pt (stmts-peak-regs th)) (pe (stmts-peak-regs el))
+                         (pv1 (rmax pv (fx+ cur-v (rmax (car pt) (car pe)))))
+                         (pg1 (rmax pg (fx+ cur-g (rmax (cdr pt) (cdr pe))))))
+                    (cons (cons cur-v cur-g) (cons (cons pv1 pg1) (cons fv fg)))))
+                 ((ir/SFor _ _ body)
+                  (let* ((pb (stmts-peak-regs body))
+                         (pv1 (rmax pv (fx+ cur-v (car pb))))
+                         (pg1 (rmax pg (fx+ cur-g (fx+ 1 (cdr pb))))))
+                    (cons (cons cur-v cur-g) (cons (cons pv1 pg1) (cons fv fg)))))
+                 ((ir/SLoopExit _ _ _ body)
+                  (let* ((pb (stmts-peak-regs body))
+                         (pv1 (rmax pv (fx+ cur-v (car pb))))
+                         (pg1 (rmax pg (fx+ cur-g (fx+ 1 (cdr pb))))))
+                    (cons (cons cur-v cur-g) (cons (cons pv1 pg1) (cons fv fg)))))
+                 (_ (cons (cons cur-v cur-g) (cons (cons pv pg) (cons fv fg))))))
+             (cv2 (fx- (car (car r)) (or (map-get (car (cdr (cdr r))) idx) 0)))
+             (cg2 (fx- (cdr (car r)) (or (map-get (cdr (cdr (cdr r))) idx) 0))))
+        (peak-loop (cdr ss) (fx+ idx 1) lu cv2 cg2 (car (car (cdr r))) (cdr (car (cdr r)))
+                   (car (cdr (cdr r))) (cdr (cdr (cdr r)))))))
+
+  ;; Return conservative exact `(peak-vregs . peak-gregs)` needed by `ss` under last-use recycling.
+  (def stmts-peak-regs ((ss (list ir/Stmt))) -> (pair i64 i64)
+    (peak-loop ss 0 (compute-last-use ss) 0 0 0 0 (map) (map)))
+
+  ;; Accumulate weighted `TF32x4` splat constant frequencies from expression `e` (`bits -> score`).
+  ;; Zero/imm8 splats score `1` per use; 4-instruction non-imm8 splats score `4` per use!
+  (def- scan-v4-expr ((e ir/Expr) (acc (map i64 i64))) -> (map i64 i64)
+    (match e
+      ((ir/XSplat ty a)
+       (if (equal ty (ir/TF32x4))
+         (match a
+           ((ir/XF32 bits)
+            (let* ((u (fxand bits 4294967295))
+                   (w (if (or (fx= u 0) (fx>= (enc/f32-to-imm8 u) 0)) 1 6)))
+              (map-inc acc u w)))
+           (_ (scan-v4-expr a acc)))
+         (scan-v4-expr a acc)))
+      ((ir/XFBin _ _ a b) (scan-v4-expr b (scan-v4-expr a acc)))
+      ((ir/XFUn _ _ a) (scan-v4-expr a acc))
+      ((ir/XFma _ a b c) (scan-v4-expr c (scan-v4-expr b (scan-v4-expr a acc))))
+      ((ir/XFCmp _ _ a b) (scan-v4-expr b (scan-v4-expr a acc)))
+      ((ir/XIBin _ _ a b) (scan-v4-expr b (scan-v4-expr a acc)))
+      ((ir/XIUn _ _ a) (scan-v4-expr a acc))
+      ((ir/XICmp _ _ a b) (scan-v4-expr b (scan-v4-expr a acc)))
+      ((ir/XSelect _ m a b) (scan-v4-expr b (scan-v4-expr a (scan-v4-expr m acc))))
+      ((ir/XGuard _ a r) (scan-v4-expr r (scan-v4-expr a acc)))
+      ((ir/XCvt _ _ _ a) (scan-v4-expr a acc))
+      ((ir/XExtract _ _ a) (scan-v4-expr a acc))
+      ((ir/XInsert _ _ a v) (scan-v4-expr v (scan-v4-expr a acc)))
+      ((ir/XHadd _ a) (scan-v4-expr a acc))
+      ((ir/XDelayRead _ d) (scan-v4-expr d acc))
+      (_ acc)))
+
+  ;; Accumulate weighted `TF32x4` splat constant frequencies across statement list `ss`.
+  (def- scan-v4-stmts ((ss (list ir/Stmt)) (acc (map i64 i64))) -> (map i64 i64)
+    (if (null ss) acc
+      (let ((a1 (match (car ss)
+                  ((ir/SLet _ _ e) (scan-v4-expr e acc))
+                  ((ir/SSet _ e) (scan-v4-expr e acc))
+                  ((ir/SStore _ _ _ v) (scan-v4-expr v acc))
+                  ((ir/SIf c th el) (scan-v4-stmts el (scan-v4-stmts th (scan-v4-expr c acc))))
+                  ((ir/SFor _ _ body) (scan-v4-stmts body acc))
+                  ((ir/SLoopExit _ _ test body) (scan-v4-stmts body (scan-v4-expr test acc)))
+                  ((ir/SOut _ e) (scan-v4-expr e acc))
+                  ((ir/SDelayWrite _ v) (scan-v4-expr v acc)))))
+        (scan-v4-stmts (cdr ss) a1))))
+
+  ;; Pick highest-scoring `(key . score)` from `ks` not already in `picked` with `score >= min-score`.
+  (def- pick-best-i64 ((ks (list i64)) (m (map i64 i64)) (picked (list i64)) (min-s i64)
+                       (best-k i64) (best-s i64)) -> (pair i64 i64)
+    (if (null ks) (cons best-k best-s)
+      (let* ((k (car ks)) (sc (or (map-get m k) 0)))
+        (if (and (null (member k picked)) (fx>= sc min-s) (fx> sc best-s))
+          (pick-best-i64 (cdr ks) m picked min-s k sc)
+          (pick-best-i64 (cdr ks) m picked min-s best-k best-s)))))
+
+  ;; Take top `cap` highest-scoring keys from `m` with `score >= min-s`, excluding `skip`.
+  (def- top-k-i64 ((ks (list i64)) (m (map i64 i64)) (cap i64) (min-s i64)
+                   (skip (list i64)) (acc (list i64))) -> (list i64)
+    (if (fx<= cap 0) (reverse acc)
+      (let ((b (pick-best-i64 ks m (append skip acc) min-s -1 0)))
+        (if (fx<= (cdr b) 0) (reverse acc)
+          (top-k-i64 ks m (fx- cap 1) min-s skip (cons (car b) acc))))))
+
+  ;; Collect top `cap` hottest `TF32x4` splat bit patterns in `ss` (excluding `skip-m`, score `>= min-s`).
+  (def collect-v4-consts ((ss (list ir/Stmt)) (skip-m (map i64 i64)) (cap i64) (min-s i64)) -> (list i64)
+    (if (fx<= cap 0) nil
+      (let ((m (scan-v4-stmts ss (map))))
+        (top-k-i64 (map-keys m) m cap min-s (map-keys skip-m) nil))))
+
+  ;; True when `ix` contains a negative `IMulc` (matches `emit_a64_expr`'s offset-peeling guard).
+  (def- ix-neg-p ((ix ir/IExpr)) -> bool
+    (match ix
+      ((ir/IMulc c a) (or (fx< c 0) (ix-neg-p a)))
+      ((ir/IAdd a b) (or (ix-neg-p a) (ix-neg-p b)))
+      ((ir/IMask _ a) (ix-neg-p a))
+      ((ir/IClamp _ _ a) (ix-neg-p a))
+      (_ nil)))
+
+  ;; Peel non-negative constant from `ix`, returning base `(? IExpr)` (nil if pure constant).
+  (def- ix-base-rec ((ix ir/IExpr)) -> (? ir/IExpr)
+    (match ix
+      ((ir/IConst c) (if (fx>= c 0) nil ix))
+      ((ir/IAdd a b)
+       (let ((ba (ix-base-rec a)) (bb (ix-base-rec b)))
+         (if-some (x ba) (if-some (y bb) (ir/IAdd x y) x) bb)))
+      (_ ix)))
+
+  ;; If `ix` (after peeling const + pow2 shift) is `(IVar vn . extra-sh)`, return `extra-sh` (`0..3`), else `-1`.
+  (def- ix-match-sfor-var ((ix ir/IExpr) (vn str)) -> i64
+    (if (ix-neg-p ix) -1
+      (if-some (b (ix-base-rec ix))
+        (match b
+          ((ir/IVar nm) (if (equal nm vn) 0 -1))
+          ((ir/IMulc c (ir/IVar nm))
+           (if (equal nm vn)
+             (cond ((fx= c 2) 1) ((fx= c 4) 2) ((fx= c 8) 3) (t -1))
+             -1))
+          (_ -1))
+        -1)))
+
+  ;; Scan expression `e` for `XLoad` matching `vn`, recording `"<rn>:<extra-sh>"` counts.
+  (def- scan-ap-expr ((e ir/Expr) (vn str) (acc (map str i64))) -> (map str i64)
+    (match e
+      ((ir/XLoad _ rn ix)
+       (let ((sh (ix-match-sfor-var ix vn)))
+         (if (fx>= sh 0) (smap-inc acc (cat rn ":" (str sh))) acc)))
+      ((ir/XFBin _ _ a b) (scan-ap-expr b vn (scan-ap-expr a vn acc)))
+      ((ir/XFUn _ _ a) (scan-ap-expr a vn acc))
+      ((ir/XFma _ a b c) (scan-ap-expr c vn (scan-ap-expr b vn (scan-ap-expr a vn acc))))
+      ((ir/XFCmp _ _ a b) (scan-ap-expr b vn (scan-ap-expr a vn acc)))
+      ((ir/XIBin _ _ a b) (scan-ap-expr b vn (scan-ap-expr a vn acc)))
+      ((ir/XIUn _ _ a) (scan-ap-expr a vn acc))
+      ((ir/XICmp _ _ a b) (scan-ap-expr b vn (scan-ap-expr a vn acc)))
+      ((ir/XSelect _ m a b) (scan-ap-expr b vn (scan-ap-expr a vn (scan-ap-expr m vn acc))))
+      ((ir/XGuard _ a r) (scan-ap-expr r vn (scan-ap-expr a vn acc)))
+      ((ir/XCvt _ _ _ a) (scan-ap-expr a vn acc))
+      ((ir/XSplat _ a) (scan-ap-expr a vn acc))
+      ((ir/XExtract _ _ a) (scan-ap-expr a vn acc))
+      ((ir/XInsert _ _ a v) (scan-ap-expr v vn (scan-ap-expr a vn acc)))
+      ((ir/XHadd _ a) (scan-ap-expr a vn acc))
+      ((ir/XDelayRead _ d) (scan-ap-expr d vn acc))
+      (_ acc)))
+
+  ;; Scan statements `ss` for `XLoad`/`SStore` matching `vn` (respecting shadowing of `vn`).
+  (def- scan-ap-stmts ((ss (list ir/Stmt)) (vn str) (acc (map str i64))) -> (map str i64)
+    (if (null ss) acc
+      (let ((a1 (match (car ss)
+                  ((ir/SLet nm _ e) (scan-ap-expr e vn acc))
+                  ((ir/SSet _ e) (scan-ap-expr e vn acc))
+                  ((ir/SStore _ rn ix v)
+                   (let* ((a0 (scan-ap-expr v vn acc))
+                          (sh (ix-match-sfor-var ix vn)))
+                     (if (fx>= sh 0) (smap-inc a0 (cat rn ":" (str sh))) a0)))
+                  ((ir/SIf c th el) (scan-ap-stmts el vn (scan-ap-stmts th vn (scan-ap-expr c vn acc))))
+                  ((ir/SFor v2 _ body) (if (equal v2 vn) acc (scan-ap-stmts body vn acc)))
+                  ((ir/SLoopExit v2 _ test body)
+                   (if (equal v2 vn) acc (scan-ap-stmts body vn (scan-ap-expr test vn acc))))
+                  ((ir/SOut _ e) (scan-ap-expr e vn acc))
+                  ((ir/SDelayWrite _ v) (scan-ap-expr v vn acc)))))
+        (match (car ss)
+          ((ir/SLet nm _ _) (if (equal nm vn) a1 (scan-ap-stmts (cdr ss) vn a1)))
+          (_ (scan-ap-stmts (cdr ss) vn a1))))))
+
+  ;; Pick highest-count string key from `ks` not in `picked` with count `>= 2`.
+  (def- pick-best-str ((ks (list str)) (m (map str i64)) (picked (list str)) (bk str) (bs i64)) -> (pair str i64)
+    (if (null ks) (cons bk bs)
+      (let* ((k (car ks)) (c (or (map-get m k) 0)))
+        (if (and (null (member k picked)) (fx>= c 2) (fx> c bs))
+          (pick-best-str (cdr ks) m picked k c)
+          (pick-best-str (cdr ks) m picked bk bs)))))
+
+  ;; Take top `cap` `"<rn>:<extra-sh>"` keys with count `>= 2`.
+  (def- top-k-str ((ks (list str)) (m (map str i64)) (cap i64) (acc (list str))) -> (list str)
+    (if (fx<= cap 0) (reverse acc)
+      (let ((b (pick-best-str ks m acc "" 0)))
+        (if (fx< (cdr b) 2) (reverse acc)
+          (top-k-str ks m (fx- cap 1) (cons (car b) acc))))))
+
+  ;; Collect top `cap` hottest `"<rn>:<extra-sh>"` region accesses indexed by `SFor` variable `vn` (`count >= 2`).
+  (def collect-sfor-aptrs ((ss (list ir/Stmt)) (vn str) (cap i64)) -> (list str)
+    (if (fx<= cap 0) nil
+      (let ((m (scan-ap-stmts ss vn (map))))
+        (top-k-str (map-keys m) m cap nil)))))
