@@ -1919,17 +1919,21 @@ xa_be_a64_peep_mid_can_cross_p(Mem, Mid) ->
                     Rt0 = al_nth(2, Mem),
                     case ((al_wrap((O0 + Sz0)) =< Mo) orelse (al_wrap((Mo + Mw)) =< O0)) of
                         true ->
-                            case ((not al_truthy(Mld)) orelse
-                                (not (Mk =:= x)) orelse
-                                ((not (Mr1 =:= 29)) andalso (not (Mr2 =:= 29)))) of
+                            case ((not al_truthy(Ld0)) orelse (not (K0 =:= x)) orelse (not (Rt0 =:= 29))) of
                                 true ->
-                                    case (not (K0 =:= Mk)) of
-                                        AlOr_1 when AlOr_1 =/= nil, AlOr_1 =/= false -> AlOr_1;
-                                        _ ->
-                                            case al_truthy(Ld0) of
-                                                true -> ((not (Rt0 =:= Mr1)) andalso (not (Rt0 =:= Mr2)));
-                                                false -> ((not al_truthy(Mld)) orelse ((not (Rt0 =:= Mr1)) andalso (not (Rt0 =:= Mr2))))
-                                            end
+                                    case ((not al_truthy(Mld)) orelse
+                                        (not (Mk =:= x)) orelse
+                                        ((not (Mr1 =:= 29)) andalso (not (Mr2 =:= 29)))) of
+                                        true ->
+                                            case (not (K0 =:= Mk)) of
+                                                AlOr_1 when AlOr_1 =/= nil, AlOr_1 =/= false -> AlOr_1;
+                                                _ ->
+                                                    case al_truthy(Ld0) of
+                                                        true -> ((not (Rt0 =:= Mr1)) andalso (not (Rt0 =:= Mr2)));
+                                                        false -> ((not al_truthy(Mld)) orelse ((not (Rt0 =:= Mr1)) andalso (not (Rt0 =:= Mr2))))
+                                                    end
+                                            end;
+                                        false -> nil
                                     end;
                                 false -> nil
                             end;
@@ -2368,24 +2372,53 @@ xa_be_a64_peep_fpinit_cross_p(Ins, Off) ->
                 true ->
                     begin
                         O = al_wrap((al_nth(4, Ins) * 8)),
-                        ((not (O =:= Off)) andalso (not (al_wrap((O + 8)) =:= Off)))
+                        ((al_wrap((O + 16)) =< Off) orelse (al_wrap((Off + 8)) =< O))
                     end;
                 false -> nil
             end;
-            false -> case ((Op =:= 'stur-x') orelse (Op =:= 'str-x') orelse (Op =:= 'ldur-x') orelse (Op =:= 'ldr-x')) of
-                true -> ((al_nth(2, Ins) =:= 29) andalso (not (al_nth(3, Ins) =:= Off)));
-                false -> case (Op =:= 'ldp-off') of
-                    true -> case (al_nth(3, Ins) =:= 29) of
+            false -> case ((Op =:= 'stur-x') orelse (Op =:= 'str-x')) of
+                true -> case (al_nth(2, Ins) =:= 29) of
+                    true ->
+                        begin
+                            O_1 = al_nth(3, Ins),
+                            ((al_wrap((O_1 + 8)) =< Off) orelse (al_wrap((Off + 8)) =< O_1))
+                        end;
+                    false -> nil
+                end;
+                false -> case ((Op =:= 'ldur-x') orelse (Op =:= 'ldr-x')) of
+                    true -> case (al_nth(2, Ins) =:= 29) of
                         true ->
-                            begin
-                                O_1 = al_wrap((al_nth(4, Ins) * 8)),
-                                ((not (O_1 =:= Off)) andalso (not (al_wrap((O_1 + 8)) =:= Off)))
+                            case (not (al_nth(1, Ins) =:= 29)) of
+                                true ->
+                                    begin
+                                        O_2 = al_nth(3, Ins),
+                                        ((al_wrap((O_2 + 8)) =< Off) orelse (al_wrap((Off + 8)) =< O_2))
+                                    end;
+                                false -> nil
                             end;
                         false -> nil
                     end;
-                    false -> case al_truthy(xa_be_a64_peep_pure_reg_mid_p(Ins)) of
-                        true -> (not (al_nth(1, Ins) =:= 29));
-                        false -> nil
+                    false -> case (Op =:= 'ldp-off') of
+                        true -> case (al_nth(3, Ins) =:= 29) of
+                            true ->
+                                case (not (al_nth(1, Ins) =:= 29)) of
+                                    true ->
+                                        case (not (al_nth(2, Ins) =:= 29)) of
+                                            true ->
+                                                begin
+                                                    O_3 = al_wrap((al_nth(4, Ins) * 8)),
+                                                    ((al_wrap((O_3 + 16)) =< Off) orelse (al_wrap((Off + 8)) =< O_3))
+                                                end;
+                                            false -> nil
+                                        end;
+                                    false -> nil
+                                end;
+                            false -> nil
+                        end;
+                        false -> case al_truthy(xa_be_a64_peep_pure_reg_mid_p(Ins)) of
+                            true -> (not (al_nth(1, Ins) =:= 29));
+                            false -> nil
+                        end
                     end
                 end
             end

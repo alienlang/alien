@@ -807,6 +807,7 @@ fun xaBeA64PeepFoldRangeCm(r: Any?, lo: Any?, r1: Any?, refM: Any?, flagM: Any?,
                     (nth(1L, r1)).first == "b" &&
                     (nth(2L, r1)).first == "lbl" &&
                     nth(1L, nth(2L, r1)) == nth(2L, b1) &&
+                    refM != null &&
                     refM[nth(2L, b1)] == 1L &&
                     (nth(1L, b1) == "ge" || lo < 4095L)) -> {
                     listOf(if (nth(1L, b1) == "ge") lo else lo + 1L, nth(1L, nth(1L, r1)), r1.second.second.second)
@@ -896,6 +897,7 @@ fun xaBeA64PeepFoldTbnz63Range(ins: Any?, r1: Any?, refM: Any?, flagM: Any?, cop
                     r1.first.first == "b" &&
                     (nth(1L, r1)).first == "lbl" &&
                     nth(1L, nth(1L, r1)) == nth(3L, ins) &&
+                    refM != null &&
                     refM[nth(3L, ins)] == 1L) -> {
                     Pair(nth(1L, r1.first), r1.second.second)
                 }

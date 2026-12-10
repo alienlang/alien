@@ -3361,15 +3361,19 @@ function xaBeA64PeepMidCanCrossP(mem: unknown, mid: unknown): unknown {
       return (
         ((al_wrap((o0 + sz0)) <= mo) || (al_wrap((mo + mw)) <= o0))
           ? (
-            ((!al_truthy(mld)) || (!(al_eq(mk, sym("x")))) || ((!(mr1 === 29n)) && (!(mr2 === 29n))))
+            ((!al_truthy(ld0)) || (!(al_eq(k0, sym("x")))) || (!(rt0 === 29n)))
               ? (
-                (!(al_eq(k0, mk)))
-                  ? true
-                  : (
-                    al_truthy(ld0)
-                      ? (al_bool((!(rt0 === mr1))) && al_bool((!(rt0 === mr2))))
-                      : (al_bool((!al_truthy(mld))) || (al_bool((!(rt0 === mr1))) && al_bool((!(rt0 === mr2)))))
+                ((!al_truthy(mld)) || (!(al_eq(mk, sym("x")))) || ((!(mr1 === 29n)) && (!(mr2 === 29n))))
+                  ? (
+                    (!(al_eq(k0, mk)))
+                      ? true
+                      : (
+                        al_truthy(ld0)
+                          ? (al_bool((!(rt0 === mr1))) && al_bool((!(rt0 === mr2))))
+                          : (al_bool((!al_truthy(mld))) || (al_bool((!(rt0 === mr1))) && al_bool((!(rt0 === mr2)))))
+                      )
                   )
+                  : null
               )
               : null
           )
@@ -3861,22 +3865,47 @@ function xaBeA64PeepFpinitCrossP(ins: unknown, off: unknown): unknown {
       (nth(3n, ins) === 29n)
         ? (() => {
           const o = al_wrap((nth(4n, ins) * 8n));
-          return (al_bool((!(o === off))) && al_bool((!(al_wrap((o + 8n)) === off))));
+          return (al_bool((al_wrap((o + 16n)) <= off)) || al_bool((al_wrap((off + 8n)) <= o)));
         })()
         : null
     );
-  } else if ((al_eq(op, sym("stur-x")) ||
-    al_eq(op, sym("str-x")) ||
-    al_eq(op, sym("ldur-x")) ||
-    al_eq(op, sym("ldr-x")))) {
-    return (al_bool((nth(2n, ins) === 29n)) && al_bool((!(nth(3n, ins) === off))));
+  } else if ((al_eq(op, sym("stur-x")) || al_eq(op, sym("str-x")))) {
+    return (
+      (nth(2n, ins) === 29n)
+        ? (() => {
+          const o = nth(3n, ins);
+          return (al_bool((al_wrap((o + 8n)) <= off)) || al_bool((al_wrap((off + 8n)) <= o)));
+        })()
+        : null
+    );
+  } else if ((al_eq(op, sym("ldur-x")) || al_eq(op, sym("ldr-x")))) {
+    return (
+      (nth(2n, ins) === 29n)
+        ? (
+          (!(nth(1n, ins) === 29n))
+            ? (() => {
+              const o = nth(3n, ins);
+              return (al_bool((al_wrap((o + 8n)) <= off)) || al_bool((al_wrap((off + 8n)) <= o)));
+            })()
+            : null
+        )
+        : null
+    );
   } else if (al_eq(op, sym("ldp-off"))) {
     return (
       (nth(3n, ins) === 29n)
-        ? (() => {
-          const o = al_wrap((nth(4n, ins) * 8n));
-          return (al_bool((!(o === off))) && al_bool((!(al_wrap((o + 8n)) === off))));
-        })()
+        ? (
+          (!(nth(1n, ins) === 29n))
+            ? (
+              (!(nth(2n, ins) === 29n))
+                ? (() => {
+                  const o = al_wrap((nth(4n, ins) * 8n));
+                  return (al_bool((al_wrap((o + 16n)) <= off)) || al_bool((al_wrap((off + 8n)) <= o)));
+                })()
+                : null
+            )
+            : null
+        )
         : null
     );
   } else if (al_truthy(xaBeA64PeepPureRegMidP(ins))) {
