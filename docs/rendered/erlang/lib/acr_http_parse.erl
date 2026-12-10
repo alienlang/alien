@@ -1,7 +1,7 @@
-% [Alien pure view (erlang) | 128 fns, 4 structs | 37 effectful]
+% [Alien pure view (erlang) | 134 fns, 4 structs | 37 effectful]
 -module(acr_http_parse).
--export([int_to_hex/1, starts_with_p/2, format_status_line/1, wire_atom_p/1, parse_status_line/1, read_header_block/5, read_until_eof_loop/5, tls_read_header_block/5, tls_read_exact_body/4, tls_read_chunked_loop/6, tls_read_until_eof_loop/5, dl_left_ms/1, read_header_range_dl/5, read_exact_loop_dl/4, read_line_crlf_dl/4, read_chunked_trailers_dl/3, read_chunked_loop_dl/6, read_until_eof_dl/5, sanitize_hdr_str/1, format_headers_tracked/9, http_ascii_lower/1, http_trim_ows/1, http_parse_nonneg_int/1, http_eq_ci_slice_p/4, http_token_range_p/3, http_header_has_token_ci_p/2, http_should_keep_alive_p/2, http_head_framing_ok_p/1, http_parse_headers/3, http_read_exact_body/4, http_read_chunked/4, repeat_http_request/3, no_prev_req/0, read_http_request_from/8, read_http_request/4, tls_read_http_request/3]).
--export_type([httpheaders/0, httpcfg/0, rdres/0, reqline/0, statusline/0, hdrstate/0]).
+-export([int_to_hex/1, starts_with_p/2, format_status_line/1, wire_atom_p/1, http_intern_method/1, http_no_ctl_p/3, http_trim_left/3, http_trim_right/3, http_common_prefix_len/4, parse_status_line/1, read_header_block/5, read_until_eof_loop/5, tls_read_header_block/5, tls_read_exact_body/4, tls_read_chunked_loop/6, tls_read_until_eof_loop/5, dl_left_ms/1, read_header_range_dl/5, read_exact_loop_dl/4, read_line_crlf_dl/4, read_chunked_trailers_dl/3, read_chunked_loop_dl/6, read_until_eof_dl/5, sanitize_hdr_str/1, format_headers_tracked/9, http_ascii_lower/1, http_trim_ows/1, http_parse_nonneg_int/1, http_eq_ci_slice_p/4, http_token_range_p/3, http_header_has_token_ci_p/2, http_should_keep_alive_p/2, http_head_framing_ok_p/1, http_parse_headers/3, http_read_exact_body/4, http_read_chunked/4, try_delta_step/5, repeat_http_request/3, make_prev_req/2, no_prev_req/0, read_http_request_from/8, read_http_request/4, tls_read_http_request/3]).
+-export_type([httpheaders/0, httpcfg/0, rdres/0, reqline/0, statusline/0, hdrstate/0, deltamemo/0]).
 
 %% -dl reader result: tag 'ok, 'timeout, 'too-large, 'eof / 'err (nothing read), 'eof-partial / 'err-partial, or
 %% 'bad (malformed framing); the bytes read (or a detail), the bytes buffered past them, and the latest source.
@@ -43,6 +43,9 @@
 %% keeps in memo the bytes of buf around that field's value: everything through its colon, and everything from the
 %% CR ending its line (nil otherwise).
 %% -type tcpreq() :: {atom(), string(), httpparsereq() | nil, string(), integer(), boolean(), {string(), string()} | nil}.
+
+%% Cached framing #(pre suf pre-len suf-len key) around one varying non-framing field value on a keep-alive connection.
+-type deltamemo() :: {string(), string(), integer(), integer(), string()}.
 
 % module acr_http_parse
 
@@ -181,6 +184,52 @@ no_ctl_loop(S, I, N) ->
                     true -> nil;
                     false -> no_ctl_loop(S, al_wrap((I + 1)), N)
                 end
+            end
+        end
+    end.
+
+%% Fast OWS left trim: skips the common single SP followed by a non-OWS byte without entering the loop.
+% local
+% -spec fast_trim_left(string(), integer(), integer()) -> integer().
+fast_trim_left(S, Lo, Hi) ->
+    Lo1 = case ((Lo < Hi) andalso (al_at(S, Lo) =:= 32)) of
+        true -> al_wrap((Lo + 1));
+        false -> Lo
+    end,
+    case ((Lo1 < Hi) andalso (al_at(S, Lo1) =< 32)) of
+        true -> trim_left_idx(S, Lo1, Hi);
+        false -> Lo1
+    end.
+
+%% Fast OWS right trim: checks the last byte before entering the loop.
+% local
+% -spec fast_trim_right(string(), integer(), integer()) -> integer().
+fast_trim_right(S, Lo, Hi) ->
+    case ((Hi > Lo) andalso (al_at(S, al_wrap((Hi - 1))) =< 32)) of
+        true -> trim_right_idx(S, Lo, Hi);
+        false -> Hi
+    end.
+
+%% Fast zero-loop RFC 9112 field-value CTL check over s[lo..hi): 1-2 SWAR 7-byte visible-ASCII tests cover
+%% lengths 0..14 inline (falling back to no-ctl-loop for HTAB, obs-text, CTLs, or longer values).
+% local
+% -spec fast_no_ctl_p(string(), integer(), integer()) -> boolean().
+fast_no_ctl_p(S, Lo, Hi) ->
+    Vlen = al_wrap((Hi - Lo)),
+    case (Vlen =< 0) of
+        true -> true;
+        false -> case (Vlen =< 7) of
+            true -> case ((Hi >= 7) andalso al_truthy(visible_ascii_word_p(bytes_u56_at(S, al_wrap((Hi - 7)))))) of
+                true -> true;
+                false -> no_ctl_loop(S, Lo, Hi)
+            end;
+            false -> case (Vlen =< 14) of
+                true -> case (al_truthy(visible_ascii_word_p(bytes_u56_at(S, Lo))) andalso
+                    al_truthy(visible_ascii_word_p(bytes_u56_at(S, al_wrap((Hi - 7)))))) of
+                    true -> true;
+                    false -> no_ctl_loop(S, Lo, Hi)
+                end;
+                false -> no_ctl_loop(S, Lo, Hi)
             end
         end
     end.
@@ -421,21 +470,61 @@ ci_name_match(Raw, Lo, Target) ->
 common_header_name(Raw, Lo, Hi) ->
     case al_wrap((Hi - Lo)) of
         4 -> ci_name_match(Raw, Lo, "host");
-        6 -> ci_name_match(Raw, Lo, "accept");
-        10 -> B = (al_at(Raw, Lo) bor 32),
-        case (B =:= 99) of
+        6 -> B = (al_at(Raw, Lo) bor 32),
+        case (B =:= 97) of
+            true -> ci_name_match(Raw, Lo, "accept");
+            false -> case (B =:= 99) of
+                true -> ci_name_match(Raw, Lo, "cookie");
+                false -> case (B =:= 111) of
+                    true -> ci_name_match(Raw, Lo, "origin");
+                    false -> nil
+                end
+            end
+        end;
+        7 -> B_1 = (al_at(Raw, Lo) bor 32),
+        case (B_1 =:= 114) of
+            true -> ci_name_match(Raw, Lo, "referer");
+            false -> case (B_1 =:= 117) of
+                true -> ci_name_match(Raw, Lo, "upgrade");
+                false -> nil
+            end
+        end;
+        10 -> B_2 = (al_at(Raw, Lo) bor 32),
+        case (B_2 =:= 99) of
             true -> ci_name_match(Raw, Lo, "connection");
-            false -> case (B =:= 117) of
+            false -> case (B_2 =:= 117) of
                 true -> ci_name_match(Raw, Lo, "user-agent");
-                false -> case (B =:= 115) of
+                false -> case (B_2 =:= 115) of
                     true -> ci_name_match(Raw, Lo, "set-cookie");
                     false -> nil
                 end
             end
         end;
-        12 -> ci_name_match(Raw, Lo, "content-type");
+        12 -> B_3 = (al_at(Raw, Lo) bor 32),
+        case (B_3 =:= 99) of
+            true -> ci_name_match(Raw, Lo, "content-type");
+            false -> case (B_3 =:= 120) of
+                true -> ci_name_match(Raw, Lo, "x-request-id");
+                false -> nil
+            end
+        end;
+        13 -> B_4 = (al_at(Raw, Lo) bor 32),
+        case (B_4 =:= 97) of
+            true -> ci_name_match(Raw, Lo, "authorization");
+            false -> case (B_4 =:= 99) of
+                true -> ci_name_match(Raw, Lo, "cache-control");
+                false -> nil
+            end
+        end;
         14 -> ci_name_match(Raw, Lo, "content-length");
-        15 -> ci_name_match(Raw, Lo, "accept-encoding");
+        15 -> B_5 = (al_at(Raw, Lo) bor 32),
+        case (B_5 =:= 97) of
+            true -> ci_name_match(Raw, Lo, "accept-encoding");
+            false -> case (B_5 =:= 120) of
+                true -> ci_name_match(Raw, Lo, "x-forwarded-for");
+                false -> nil
+            end
+        end;
         17 -> ci_name_match(Raw, Lo, "transfer-encoding");
         _ -> nil
     end.
@@ -627,17 +716,27 @@ parse_headers_loop(Raw, Pos, N, Acc, Dups, RejectDupHost) ->
                         false -> nil
                     end,
                     case ((K =:= nil orelse K =:= []) orelse
-                        (not al_truthy(no_ctl_loop(Raw, al_wrap((Colon + 1)), Eol)))) of
+                        (not al_truthy(fast_no_ctl_p(Raw, al_wrap((Colon + 1)), Eol)))) of
                         true -> nil;
                         false ->
-                            Vlo = trim_left_idx(Raw, al_wrap((Colon + 1)), Eol),
-                            Vhi = trim_right_idx(Raw, Vlo, Eol),
-                            V = case (Vlo < Vhi) of
-                                true -> al_sub(Raw, Vlo, Vhi);
-                                false -> ""
+                            Vlo = fast_trim_left(Raw, al_wrap((Colon + 1)), Eol),
+                            Vhi = fast_trim_right(Raw, Vlo, Eol),
+                            V = case (Vlo >= Vhi) of
+                                true -> "";
+                                false -> case ((K =:= "connection") andalso
+                                    (al_wrap((Vhi - Vlo)) =:= 10) andalso
+                                    al_truthy(string_eq_at(Raw, Vlo, "keep-alive"))) of
+                                    true -> "keep-alive";
+                                    false -> case ((K =:= "connection") andalso
+                                        (al_wrap((Vhi - Vlo)) =:= 5) andalso
+                                        al_truthy(string_eq_at(Raw, Vlo, "close"))) of
+                                        true -> "close";
+                                        false -> al_sub(Raw, Vlo, Vhi)
+                                    end
+                                end
                             end,
                             case al_null(maps:get(K, Acc, nil)) of
-                                true -> parse_headers_loop(Raw, NextPos, N, al_put(Acc, K, V), Dups, RejectDupHost);
+                                true -> parse_headers_loop(Raw, NextPos, N, maps:put(K, V, Acc), Dups, RejectDupHost);
                                 false -> case (al_truthy(RejectDupHost) andalso (K =:= "host")) of
                                     true -> nil;
                                     false -> Extras = case (Dups =:= nil orelse Dups =:= []) of
@@ -649,7 +748,7 @@ parse_headers_loop(Raw, Pos, N, Acc, Dups, RejectDupHost) ->
                                         NextPos,
                                         N,
                                         Acc,
-                                        al_put(Extras, K, al_cons(V, maps:get(K, Extras, nil))),
+                                        maps:put(K, al_cons(V, maps:get(K, Extras, nil)), Extras),
                                         RejectDupHost
                                     )
                                 end
@@ -680,6 +779,46 @@ intern_method(Raw, Lo, Hi) ->
             end
         end
     end.
+
+%% Returns the canonical static string for common HTTP methods so router dispatch matches by pointer identity.
+% -spec http_intern_method(string()) -> string().
+http_intern_method(M) ->
+    case (M =:= "GET") of
+        true -> "GET";
+        false -> case (M =:= "POST") of
+            true -> "POST";
+            false -> case (M =:= "HEAD") of
+                true -> "HEAD";
+                false -> case (M =:= "PUT") of
+                    true -> "PUT";
+                    false -> case (M =:= "DELETE") of
+                        true -> "DELETE";
+                        false -> M
+                    end
+                end
+            end
+        end
+    end.
+
+%% Exported exact RFC 9112 CTL check over s[lo..hi) (cold fallback when inline SWAR check sees non-visible bytes).
+% -spec http_no_ctl_p(string(), integer(), integer()) -> boolean().
+http_no_ctl_p(S, Lo, Hi) ->
+    no_ctl_loop(S, Lo, Hi).
+
+%% Exported OWS left trim over s[lo..hi) (cold fallback for multi-space or HTAB values).
+% -spec http_trim_left(string(), integer(), integer()) -> integer().
+http_trim_left(S, Lo, Hi) ->
+    trim_left_idx(S, Lo, Hi).
+
+%% Exported OWS right trim over s[lo..hi) (cold fallback for trailing OWS values).
+% -spec http_trim_right(string(), integer(), integer()) -> integer().
+http_trim_right(S, Lo, Hi) ->
+    trim_right_idx(S, Lo, Hi).
+
+%% Exported common prefix length over a[i..n) and b[i..n) (cold fallback when last byte of varied value matches).
+% -spec http_common_prefix_len(string(), string(), integer(), integer()) -> integer().
+http_common_prefix_len(A, B, I, N) ->
+    common_prefix_len(A, B, I, N).
 
 %% Returns a canonical static HTTP version string when raw[lo..hi) matches HTTP/1.1 or HTTP/1.0.
 % local
@@ -742,16 +881,22 @@ reuse_range(Raw, Lo, Hi, Old) ->
     end.
 
 %% The fixed-width HTTP version places the second space without scanning the target twice.
-%% GET/HEAD prove their method token by matching the literal; other methods still need validation.
+%% Common methods prove their token by matching the literal; other methods still need validation.
 %% old-path and old-query are the previous request's target parts ("" when none), reused when repeated.
 % local
 % -spec parse_request_line_range(string(), integer(), integer(), string(), string()) -> reqline().
 parse_request_line_range(Raw, Start, N, OldPath, OldQuery) ->
     Known = case al_truthy(string_eq_at(Raw, Start, "GET ")) of
         true -> "GET";
-        false -> case al_truthy(string_eq_at(Raw, Start, "HEAD ")) of
-            true -> "HEAD";
-            false -> nil
+        false -> case al_truthy(string_eq_at(Raw, Start, "POST ")) of
+            true -> "POST";
+            false -> case al_truthy(string_eq_at(Raw, Start, "HEAD ")) of
+                true -> "HEAD";
+                false -> case al_truthy(string_eq_at(Raw, Start, "PUT ")) of
+                    true -> "PUT";
+                    false -> nil
+                end
+            end
         end
     end,
     Sp1 = case (Known =:= nil orelse Known =:= []) of
@@ -782,7 +927,11 @@ parse_request_line_range(Raw, Start, N, OldPath, OldQuery) ->
                             true -> "";
                             false -> reuse_range(Raw, al_wrap((Qidx + 1)), Sp2, OldQuery)
                         end,
-                        intern_version(Raw, al_wrap((Sp2 + 1)), N)
+                        case al_at(Raw, al_wrap((N - 1))) of
+                            49 -> "HTTP/1.1";
+                            48 -> "HTTP/1.0";
+                            _ -> al_sub(Raw, al_wrap((Sp2 + 1)), N)
+                        end
                     ])
             end
     end.
@@ -2194,39 +2343,39 @@ build_tcp_req(Prev, Method, Path, Query, Version, Headers, Body, Fd, Ka, WrTmo) 
         false ->
             R0 = case (maps:get(':method', Pr, nil) =:= Method) of
                 true -> Pr;
-                false -> al_put(Pr, ':method', Method)
+                false -> maps:put(':method', Method, Pr)
             end,
             R1 = case (maps:get(':path', R0, nil) =:= Path) of
                 true -> R0;
-                false -> al_put(R0, ':path', Path)
+                false -> maps:put(':path', Path, R0)
             end,
             R2 = case (maps:get(':query', R1, nil) =:= Query) of
                 true -> R1;
-                false -> al_put(R1, ':query', Query)
+                false -> maps:put(':query', Query, R1)
             end,
             R3 = case (maps:get(':version', R2, nil) =:= Version) of
                 true -> R2;
-                false -> al_put(R2, ':version', Version)
+                false -> maps:put(':version', Version, R2)
             end,
             R4 = case (maps:get(':headers', R3, nil) =:= Headers) of
                 true -> R3;
-                false -> al_put(R3, ':headers', Headers)
+                false -> maps:put(':headers', Headers, R3)
             end,
             R5 = case (maps:get(':body', R4, nil) =:= Body) of
                 true -> R4;
-                false -> al_put(R4, ':body', Body)
+                false -> maps:put(':body', Body, R4)
             end,
             R6 = case (maps:get(':fd', R5, nil) =:= Fd) of
                 true -> R5;
-                false -> al_put(R5, ':fd', Fd)
+                false -> maps:put(':fd', Fd, R5)
             end,
             R7 = case (maps:get(':keep-alive', R6, nil) =:= Ka) of
                 true -> R6;
-                false -> al_put(R6, ':keep-alive', Ka)
+                false -> maps:put(':keep-alive', Ka, R6)
             end,
             case (maps:get(':write-timeout-ms', R7, nil) =:= WrTmo) of
                 true -> R7;
-                false -> al_put(R7, ':write-timeout-ms', WrTmo)
+                false -> maps:put(':write-timeout-ms', WrTmo, R7)
             end
     end.
 
@@ -2417,95 +2566,21 @@ single_field_value(Hdrs, K, W, Lo, Hi) ->
         false -> nil
     end.
 
-%% The delta result for chunk whose field k (value bytes from vlo up to nel, all validated) is the only change to
-%% the request of rr, the previous result, with hdrs its header map and memo the bytes around the value (see
-%% TcpReq). The request is read out of rr rather than passed in, so this per-request step runs no record check of
-%% a request the parser itself built.
-% local
-% -spec delta_result(string(), tcpreq(), httpheaders(), string(), integer(), integer(), {string(), string()}) -> tcpreq() | nil.
-delta_result(Chunk, Rr, Hdrs, K, Vlo0, Nel, Memo) ->
-    Req = al_at(Rr, 2),
-    Vlo = trim_left_idx(Chunk, Vlo0, Nel),
-    Vhi = trim_right_idx(Chunk, Vlo, Nel),
-    case (Req =:= nil orelse Req =:= []) of
-        true -> nil;
-        false ->
-            al_vec([
-                ok,
-                K,
-                al_put(Req, ':headers', al_put(Hdrs, K, case (Vlo < Vhi) of
-                    true -> al_sub(Chunk, Vlo, Vhi);
-                    false -> ""
-                end)),
-                Chunk,
-                al_len(Chunk),
-                true,
-                Memo
-            ])
-    end.
-
-%% The delta result replacing the value of field k (its line in w spans colon..eol, and ends at nel in chunk) in
-%% the request of rr, or nil when k is a framing field or does not occur exactly once in w.
-% local
-% -spec delta_field_result(string(), string(), tcpreq(), string(), integer(), integer(), integer()) -> tcpreq() | nil.
-delta_field_result(Chunk, W, Rr, K, Colon, Eol, Nel) ->
-    Req = al_at(Rr, 2),
-    Hdrs = case ((Req =:= nil orelse Req =:= []) orelse al_truthy(framing_field_p(K))) of
-        true -> nil;
-        false -> maps:get(':headers', Req, nil)
-    end,
-    Ovlo = trim_left_idx(W, al_wrap((Colon + 1)), Eol),
-    case ((Req =:= nil orelse Req =:= []) orelse
-        (Hdrs =:= nil orelse Hdrs =:= []) orelse
-        al_null(single_field_value(Hdrs, K, W, Ovlo, trim_right_idx(W, Ovlo, Eol)))) of
-        true -> nil;
-        false ->
-            delta_result(
-                Chunk,
-                Rr,
-                Hdrs,
-                K,
-                al_wrap((Colon + 1)),
-                Nel,
-                al_cons(al_sub(Chunk, 0, al_wrap((Colon + 1))), al_sub(Chunk, Nel, al_len(Chunk)))
-            )
-    end.
-
-%% The result for chunk when it repeats memo, the bytes of head w around the value of the field the delta of rr
-%% changed (see TcpReq), whose name, single occurrence and non-framing role that delta established: rr itself
-%% when the value bytes repeat too, else a delta result for the new, validated value. nil when memo does not hold.
-% local
-% -spec memo_delta_request(string(), string(), tcpreq(), {string(), string()}) -> tcpreq() | nil.
-memo_delta_request(Chunk, W, Rr, Memo) ->
-    Cn = al_len(Chunk),
-    Pre = al_car(Memo),
-    Vlo = al_len(Pre),
-    Nel = al_wrap((Cn - al_len(al_cdr(Memo)))),
-    Req = al_at(Rr, 2),
-    case (not ((not (Req =:= nil orelse Req =:= [])) andalso
-        (Cn =< 256) andalso
-        (Vlo =< Nel) andalso
-        al_truthy(string_eq_at(Chunk, Nel, al_cdr(Memo))) andalso
-        al_truthy(string_eq_at(Chunk, 0, Pre)))) of
-        true -> nil;
-        false -> case ((Cn =:= al_len(W)) andalso (common_prefix_len(Chunk, W, Vlo, Nel) =:= Nel)) of
-            true -> Rr;
-            false -> case al_truthy(no_ctl_loop(Chunk, Vlo, Nel)) of
-                true -> delta_result(Chunk, Rr, maps:get(':headers', Req, nil), al_at(Rr, 1), Vlo, Nel, Memo);
-                false -> nil
-            end
-        end
-    end.
-
-%% The result for chunk when it differs from head w, the previous reusable GET/HEAD head of result rr, only inside
-%% the value of one field line from byte p on (the common prefix). The name, colon and line ends stay put, the
-%% field occurs once and is no framing field, and the new value passes the checks of parse-headers-loop, so the
-%% request equals a full parse of chunk: only that field's value is replaced. Returns nil for any other chunk.
-% local
-% -spec delta_tcp_request(string(), string(), tcpreq(), integer()) -> tcpreq() | nil.
-delta_tcp_request(Chunk, W, Rr, P) ->
+%% Attempts a single non-framing field delta from w to chunk, returning (values status next-req next-hdrs next-memo).
+%% status 2 = delta matched and memoized, 0 = fall back to full strict parse.
+% -spec try_delta_step(string(), string(), #{atom() => V}, httpheaders(), string()) -> {integer(), #{atom() => V}, httpheaders(), deltamemo() | nil}.
+try_delta_step(Chunk, W, Req, Hdrs, LastKey) ->
     Cn = al_len(Chunk),
     Wn = al_len(W),
+    P = common_prefix_len(
+        Chunk,
+        W,
+        0,
+        case (Cn < Wn) of
+            true -> Cn;
+            false -> Wn
+        end
+    ),
     S = common_suffix_len(
         W,
         Wn,
@@ -2530,54 +2605,73 @@ delta_tcp_request(Chunk, W, Rr, P) ->
         (Colon > Pos) andalso
         (Colon < P) andalso
         (al_wrap((Wn - S)) =< Eol) andalso
-        al_truthy(no_ctl_loop(Chunk, al_wrap((Colon + 1)), Nel)))) of
-        true -> nil;
+        al_truthy(fast_no_ctl_p(Chunk, al_wrap((Colon + 1)), Nel)))) of
+        true -> {values, 0, Req, Hdrs, nil};
         false ->
-            K = delta_field_name(Chunk, Pos, Colon, al_at(Rr, 1)),
-            case (K =:= nil orelse K =:= []) of
-                true -> nil;
-                false -> delta_field_result(Chunk, W, Rr, K, Colon, Eol, Nel)
+            K = delta_field_name(Chunk, Pos, Colon, LastKey),
+            case ((K =:= nil orelse K =:= []) orelse al_truthy(framing_field_p(K))) of
+                true -> {values, 0, Req, Hdrs, nil};
+                false ->
+                    Ovlo = fast_trim_left(W, al_wrap((Colon + 1)), Eol),
+                    case al_null(single_field_value(Hdrs, K, W, Ovlo, fast_trim_right(W, Ovlo, Eol))) of
+                        true -> {values, 0, Req, Hdrs, nil};
+                        false ->
+                            Vlo0 = al_wrap((Colon + 1)),
+                            HasSp = ((Vlo0 < Nel) andalso (al_at(Chunk, Vlo0) =:= 32)),
+                            PreEnd = case al_truthy(HasSp) of
+                                true -> al_wrap((Vlo0 + 1));
+                                false -> Vlo0
+                            end,
+                            Vlo = fast_trim_left(Chunk, PreEnd, Nel),
+                            Vhi = fast_trim_right(Chunk, Vlo, Nel),
+                            Val = case (Vlo < Vhi) of
+                                true -> al_sub(Chunk, Vlo, Vhi);
+                                false -> ""
+                            end,
+                            Nhdrs = maps:put(K, Val, Hdrs),
+                            Nreq = maps:put(':headers', case (0 =:= 1) of
+    true -> maps:get(':headers', Req, nil);
+    false -> Nhdrs
+end, Req),
+                            Pre = al_sub(Chunk, 0, PreEnd),
+                            Suf = al_sub(Chunk, Nel, Cn),
+                            Nmemo = al_vec([Pre, Suf, PreEnd, al_wrap((Cn - Nel)), K]),
+                            {values, 2, Nreq, Nhdrs, Nmemo}
+                    end
             end
     end.
 
-%% The result for chunk, the next read on a keep-alive connection whose previous result rr is a reusable GET/HEAD
-%% parse of head w: rr itself when chunk repeats w byte for byte, a delta result (delta-tcp-request) when chunk
-%% changes only one field value of w, else nil for the full parse. Every read size the caller uses is at most
-%% max-header-bytes + 4, so a chunk ending in the head delimiter fits the header limit. A non-reusable rr (slot 5
-%% false) is nil, so a caller that skips that check still falls back to the full parse.
+%% Exported legacy compatibility wrapper over try-delta-step: reuses rr on exact repeat or derives a TcpReq
+%% for a single non-framing field-value delta, returning nil for any other head.
 % -spec repeat_http_request(string(), string(), tcpreq()) -> tcpreq() | nil.
 repeat_http_request(Chunk, W, Rr) ->
-    case (not al_truthy(al_at(Rr, 5))) of
+    Req = al_at(Rr, 2),
+    case ((not al_truthy(al_at(Rr, 5))) orelse (Req =:= nil orelse Req =:= [])) of
         true -> nil;
-        false ->
-            Memo = al_at(Rr, 6),
-            Mr = case (Memo =:= nil orelse Memo =:= []) of
-                true -> nil;
-                false -> memo_delta_request(Chunk, W, Rr, Memo)
-            end,
-            case (not (Mr =:= nil orelse Mr =:= [])) of
-                true -> Mr;
-                false -> case (Chunk =:= W) of
-                    true -> Rr;
-                    false -> Cn = al_len(Chunk),
-                    Wn = al_len(W),
-                    delta_tcp_request(
-                        Chunk,
-                        W,
-                        Rr,
-                        common_prefix_len(
-                            Chunk,
-                            W,
-                            0,
-                            case (Cn < Wn) of
-                                true -> Cn;
-                                false -> Wn
-                            end
-                        )
-                    )
-                end
+        false -> case ((al_len(Chunk) =:= al_len(W)) andalso al_truthy(string_eq_at(Chunk, 0, W))) of
+            true -> Rr;
+            false -> Hdrs = maps:get(':headers', Req, nil),
+            {values, St, _R, Nhdrs, Nmemo} = try_delta_step(Chunk, W, #{':headers' => Hdrs}, Hdrs, al_at(Rr, 1)),
+            case (St =:= 2) of
+                true ->
+                    M = case (Nmemo =:= nil orelse Nmemo =:= []) of
+                        true -> nil;
+                        false -> al_cons(al_at(Nmemo, 0), al_at(Nmemo, 1))
+                    end,
+                    K = case (Nmemo =:= nil orelse Nmemo =:= []) of
+                        true -> "";
+                        false -> al_at(Nmemo, 4)
+                    end,
+                    al_vec([ok, K, maps:put(':headers', Nhdrs, Req), Chunk, al_len(Chunk), true, M]);
+                false -> nil
             end
+        end
     end.
+
+%% Wraps an existing request record as a prev TcpReq template for fallback to read-http-request-from.
+% -spec make_prev_req(httpparsereq(), string()) -> tcpreq().
+make_prev_req(Req, Wire) ->
+    al_vec([ok, "", Req, Wire, al_len(Wire), true, nil]).
 
 %% A placeholder previous result for a connection's first request: no template request.
 % -spec no_prev_req() -> tcpreq().
