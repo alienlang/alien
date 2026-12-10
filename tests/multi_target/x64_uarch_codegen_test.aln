@@ -150,8 +150,11 @@
 
 ;; Direct IR-level unit tests calling compiled backend passes via `build/alien-compiler --call` on hostile inputs.
 (def- check-ir-units ((comp str)) -> i64 (!io !exec)
-  (let* ((ovf-mv-neg (sh/exec-cmd (list comp "--call" "xa-be-x64-ovf-undo" "--args"
+  (let* ((zfr "#(0 0 0 0 0 0 0 0 0 0 0 0 0 0 0 0 0 0 0 0 0 0 0 0 0 0 0)")
+         (ovf-mv-neg (sh/exec-cmd (list comp "--call" "xa-be-x64-ovf-undo" "--args"
                        "(((0 \"xfn_t\") (1 2 3) (23 2 0) (5 \"o\" 10) (1 3 2) (21) (0 10) (10 0 0) (21)) () t)") ""))
+         (ovf-mv-wr (sh/exec-cmd (list comp "--call" "xa-be-x64-ovf-undo" "--args"
+                      "(((0 \"xfn_t\") (1 2 3) (23 2 0) (5 \"o\" 10) (1 3 2) (71 216 11) (71 224 5) (21) (0 10) (10 0 0) (21)) () ())") ""))
          (ovf-sv-pos (sh/exec-cmd (list comp "--call" "xa-be-x64-ovf-undo" "--args"
                        "(((0 \"xfn_t\") (1 2 3) (23 2 0) (5 \"o\" 10) (1 3 2) (21) (0 10) (10 0 0) (21)) () ())") ""))
          (ovf-lslow-r (sh/exec-cmd (list comp "--call" "xa-be-x64-ovf-undo" "--args"
@@ -160,28 +163,58 @@
                         "(((0 \"xfn_t\") (31 0 255) (5 \"e\" 10) (4 0 1) (21) (0 10) (4 0 2) (21)) () () () () ())") ""))
          (and-rcx-pos (sh/exec-cmd (list comp "--call" "xa-be-x64-liveness-opt-r3" "--args"
                         "(((0 \"xfn_t\") (31 1 255) (5 \"e\" 10) (4 0 1) (21) (0 10) (4 0 2) (21)) () () () () ())") ""))
+         (bsf-live-neg (sh/exec-cmd (list comp "--call" "xa-be-x64-liveness-opt-r3" "--args"
+                         "(((0 \"xfn_t\") (1 0 6) (78 0 0) (21)) () () () () ())") ""))
+         (bsr-live-neg (sh/exec-cmd (list comp "--call" "xa-be-x64-liveness-opt-r3" "--args"
+                         "(((0 \"xfn_t\") (1 0 6) (139 0 0) (21)) () () () () ())") ""))
+         (bsf-dead-pos (sh/exec-cmd (list comp "--call" "xa-be-x64-liveness-opt-r3" "--args"
+                         "(((0 \"xfn_t\") (1 1 6) (78 0 1) (21)) () () () () ())") ""))
          (leasib-rbp-neg (sh/exec-cmd (list comp "--call" "xa-be-x64-lv-fold-leasib" "--args"
                            "((148 1 2 5 0 0) (11 1 -8) 0)") ""))
          (up-esc-neg (sh/exec-cmd (list comp "--call" "xa-be-x64-uarch-post" "--args"
-                       "(((0 \"xfn_t\") (14 0 5 -16) (142 5 -16 7) (2 1 0 0) (3 5 -16 1) (21)) #(0 0 0 0 0 0 0 0 0 0 0 0 0 0 0 0 0 0 0 0 0 0 0 0 0 0 0) ())") ""))
+                       (cat "(((0 \"xfn_t\") (14 0 5 -16) (142 5 -16 7) (2 1 0 0) (3 5 -16 1) (21)) " zfr " ())")) ""))
+         (up-sib-esc (sh/exec-cmd (list comp "--call" "xa-be-x64-uarch-post" "--args"
+                       (cat "(((0 \"xfn_t\") (148 0 5 2 0 -16) (142 5 -16 7) (2 1 0 0) (3 5 -16 1) (21)) " zfr " ())")) ""))
+         (up-mov-esc (sh/exec-cmd (list comp "--call" "xa-be-x64-uarch-post" "--args"
+                       (cat "(((0 \"xfn_t\") (1 0 5) (142 5 -16 7) (2 1 0 -16) (3 5 -16 1) (21)) " zfr " ())")) ""))
+         (up-rsp-ld (sh/exec-cmd (list comp "--call" "xa-be-x64-uarch-post" "--args"
+                      (cat "(((0 \"xfn_t\") (142 5 -16 7) (2 1 4 0) (3 5 -16 1) (21)) " zfr " ())")) ""))
+         (up-dead-pos (sh/exec-cmd (list comp "--call" "xa-be-x64-uarch-post" "--args"
+                        (cat "(((0 \"xfn_t\") (18 5) (1 5 4) (142 5 -16 7) (3 5 -16 1) (1 4 5) (19 5) (21)) " zfr " ())")) ""))
          (up-jcc-inv (sh/exec-cmd (list comp "--call" "xa-be-x64-uarch-post" "--args"
-                       "(((0 \"xfn_t\") (6 \"e\" 10) (7 20) (0 10) (21) (0 20) (21)) #(0 0 0 0 0 0 0 0 0 0 0 0 0 0 0 0 0 0 0 0 0 0 0 0 0 0 0) t)") "")))
+                       (cat "(((0 \"xfn_t\") (6 \"e\" 10) (7 20) (0 10) (21) (0 20) (21)) " zfr " t)")) "")))
     (fx+ (ck (and (fx= (at ovf-mv-neg 0) 0) (not (s/contains (at ovf-mv-neg 1) ".Lovf_")))
              "IR-unit: ovf-undo refuses raw-MV live rdx at ret (M1)" (at ovf-mv-neg 1))
-         (fx+ (ck (and (fx= (at ovf-sv-pos 0) 0) (s/contains (at ovf-sv-pos 1) ".Lovf_xfn_t_0") (s/contains (at ovf-sv-pos 1) "(24 3 0)"))
-                  "IR-unit: ovf-undo rewrites SV add+jo+mov with cold modular sub stub" (at ovf-sv-pos 1))
-              (fx+ (ck (and (fx= (at ovf-lslow-r 0) 0) (not (s/contains (at ovf-lslow-r 1) ".Lovf_")))
-                       "IR-unit: ovf-undo refuses when L_slow reads tmp reg r" (at ovf-lslow-r 1))
-                   (fx+ (ck (and (fx= (at and-rax-neg 0) 0) (s/contains (at and-rax-neg 1) "(31 0 255)"))
-                            "IR-unit: and->test keeps rax imm>=128 as op 31 (GAS parity)" (at and-rax-neg 1))
-                        (fx+ (ck (and (fx= (at and-rcx-pos 0) 0) (s/contains (at and-rcx-pos 1) "(13 1 255)"))
-                                 "IR-unit: and->test folds non-rax imm>=128 to op 13" (at and-rcx-pos 1))
-                             (fx+ (ck (and (fx= (at leasib-rbp-neg 0) 0) (equal (s/trim (at leasib-rbp-neg 1)) "nil"))
-                                      "IR-unit: lv-fold-leasib rejects rbp as SIB index (L5)" (at leasib-rbp-neg 1))
-                                  (fx+ (ck (and (fx= (at up-esc-neg 0) 0) (s/contains (at up-esc-neg 1) "(142 5 -16 7)"))
-                                           "IR-unit: uarch-post preserves [rbp-k] store when lea [rbp-k] escapes (L3)" (at up-esc-neg 1))
-                                       (ck (and (fx= (at up-jcc-inv 0) 0) (s/contains (at up-jcc-inv 1) "(5 \"ne\" 20)"))
-                                           "IR-unit: uarch-post widens inverted short jcc (6->5) (L2)" (at up-jcc-inv 1)))))))))))
+         (fx+ (ck (and (fx= (at ovf-mv-wr 0) 0) (not (s/contains (at ovf-mv-wr 1) ".Lovf_")))
+                  "IR-unit: ovf-undo refuses TC MV-write (gs:[216]/gs:[224]) live rdx at ret" (at ovf-mv-wr 1))
+              (fx+ (ck (and (fx= (at ovf-sv-pos 0) 0) (s/contains (at ovf-sv-pos 1) ".Lovf_xfn_t_0") (s/contains (at ovf-sv-pos 1) "(24 3 0)"))
+                       "IR-unit: ovf-undo rewrites SV add+jo+mov with cold modular sub stub" (at ovf-sv-pos 1))
+                   (fx+ (ck (and (fx= (at ovf-lslow-r 0) 0) (not (s/contains (at ovf-lslow-r 1) ".Lovf_")))
+                            "IR-unit: ovf-undo refuses when L_slow reads tmp reg r" (at ovf-lslow-r 1))
+                        (fx+ (ck (and (fx= (at and-rax-neg 0) 0) (s/contains (at and-rax-neg 1) "(31 0 255)"))
+                                 "IR-unit: and->test keeps rax imm>=128 as op 31 (GAS parity)" (at and-rax-neg 1))
+                             (fx+ (ck (and (fx= (at and-rcx-pos 0) 0) (s/contains (at and-rcx-pos 1) "(13 1 255)"))
+                                      "IR-unit: and->test folds non-rax imm>=128 to op 13" (at and-rcx-pos 1))
+                                  (fx+ (ck (and (fx= (at bsf-live-neg 0) 0) (s/contains (at bsf-live-neg 1) "(1 0 6)"))
+                                           "IR-unit: lv-rw-mov preserves mov before live bsf (src=0 leaves dst unchanged)" (at bsf-live-neg 1))
+                                       (fx+ (ck (and (fx= (at bsr-live-neg 0) 0) (s/contains (at bsr-live-neg 1) "(1 0 6)"))
+                                                "IR-unit: lv-rw-mov preserves mov before live bsr (src=0 leaves dst unchanged)" (at bsr-live-neg 1))
+                                            (fx+ (ck (and (fx= (at bsf-dead-pos 0) 0) (s/contains (at bsf-dead-pos 1) "(78 0 6)") (not (s/contains (at bsf-dead-pos 1) "(1 1 6)")))
+                                                     "IR-unit: lv-rw-mov still substitutes dead src reg into bsf" (at bsf-dead-pos 1))
+                                                 (fx+ (ck (and (fx= (at leasib-rbp-neg 0) 0) (equal (s/trim (at leasib-rbp-neg 1)) "nil"))
+                                                          "IR-unit: lv-fold-leasib rejects rbp as SIB index (L5)" (at leasib-rbp-neg 1))
+                                                      (fx+ (ck (and (fx= (at up-esc-neg 0) 0) (s/contains (at up-esc-neg 1) "(142 5 -16 7)"))
+                                                               "IR-unit: uarch-post preserves [rbp-k] store when lea [rbp-k] escapes (L3)" (at up-esc-neg 1))
+                                                           (fx+ (ck (and (fx= (at up-sib-esc 0) 0) (s/contains (at up-sib-esc 1) "(142 5 -16 7)"))
+                                                                    "IR-unit: uarch-post preserves [rbp-k] store when lea-sib escapes rbp" (at up-sib-esc 1))
+                                                                (fx+ (ck (and (fx= (at up-mov-esc 0) 0) (s/contains (at up-mov-esc 1) "(142 5 -16 7)"))
+                                                                         "IR-unit: uarch-post preserves [rbp-k] store when mov r, rbp escapes" (at up-mov-esc 1))
+                                                                     (fx+ (ck (and (fx= (at up-rsp-ld 0) 0) (s/contains (at up-rsp-ld 1) "(142 5 -16 7)"))
+                                                                              "IR-unit: uarch-post preserves [rbp-k] store across [rsp+d] load" (at up-rsp-ld 1))
+                                                                          (fx+ (ck (and (fx= (at up-dead-pos 0) 0) (not (s/contains (at up-dead-pos 1) "(142 5 -16 7)")))
+                                                                                   "IR-unit: uarch-post still deletes dead [rbp-k] store in normal frame" (at up-dead-pos 1))
+                                                                               (ck (and (fx= (at up-jcc-inv 0) 0) (s/contains (at up-jcc-inv 1) "(5 \"ne\" 20)"))
+                                                                                   "IR-unit: uarch-post widens inverted short jcc (6->5) (L2)" (at up-jcc-inv 1)))))))))))))))))))
 
 ;; CLI entrypoint.
 (def xa-cli-main () -> i64 (!io !fs !exec)
