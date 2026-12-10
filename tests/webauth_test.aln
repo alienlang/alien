@@ -137,19 +137,31 @@
                          (equal (ok-str (w/base32-decode (cdr v))) (car v))) (cat "Base32 " (cdr v)))
              (b32-vectors (cdr cases))))))
 
-;; Use independent RFC 6238 Appendix B SHA-256 and SHA-512 results at every published instant.
-(def- totp-vectors ((cases (list (tuple i64 str str)))) -> bool
+;; Use independent RFC 6238 Appendix B SHA-1, SHA-256, and SHA-512 results at every published instant.
+(def- totp-vectors ((cases (list (tuple i64 str str str)))) -> bool
   (or (null cases)
       (let* ((v (car cases)) (now (at v 0))
+             (k1 "12345678901234567890")
              (k256 "12345678901234567890123456789012")
              (k512 "1234567890123456789012345678901234567890123456789012345678901234"))
-        (and (check (equal (ok-str (w/totp-sha256 k256 now 30 8)) (at v 1)) (cat "RFC 6238 SHA-256 " (str now)))
-             (check (equal (ok-str (w/totp-sha512 k512 now 30 8)) (at v 2)) (cat "RFC 6238 SHA-512 " (str now)))
+        (and (check (equal (ok-str (w/totp-sha1 k1 now 30 8)) (at v 1)) (cat "RFC 6238 SHA-1 " (str now)))
+             (check (r/ok-val (w/totp-verify-sha1 k1 now 30 8 0 (at v 1))) (cat "RFC 6238 SHA-1 verify " (str now)))
+             (check (equal (ok-str (w/totp-sha256 k256 now 30 8)) (at v 2)) (cat "RFC 6238 SHA-256 " (str now)))
+             (check (equal (ok-str (w/totp-sha512 k512 now 30 8)) (at v 3)) (cat "RFC 6238 SHA-512 " (str now)))
+             (check (r/ok-val (w/totp-verify-sha512 k512 now 30 8 0 (at v 3))) (cat "RFC 6238 SHA-512 verify " (str now)))
              (totp-vectors (cdr cases))))))
+
+;; Check RFC 4226 Appendix D HOTP-SHA1 test vectors for counters 0..9.
+(def- hotp-sha1-vectors ((cases (list (pair i64 str)))) -> bool
+  (or (null cases)
+      (let ((v (car cases)) (k1 "12345678901234567890"))
+        (and (check (equal (ok-str (w/hotp-sha1 k1 (car v) 6)) (cdr v)) (cat "RFC 4226 HOTP-SHA1 " (str (car v))))
+             (hotp-sha1-vectors (cdr cases))))))
 
 ;; Cover OTP formatting, exact counter range and full-window acceptance at clock zero.
 (def- t-otp () -> bool
   (let* ((key "12345678901234567890123456789012")
+         (k1 "12345678901234567890")
          (at-zero (ok-str (w/hotp-sha256 key 0 6)))
          (at-one (ok-str (w/hotp-sha256 key 1 6)))
          (at-max (ok-str (w/hotp-sha256 key 18446744073709551615 7))))
@@ -163,9 +175,22 @@
                      (bad-p (w/base32-decode "A=======")) (bad-p (w/base32-encode 7))
                      (bad-p (w/base32-encode (repeat "x" 16))) (bad-p (w/base32-decode (repeat "X" 17))))
            "Base32 malformed or oversized input")
-         (totp-vectors (list (vec 59 "46119246" "90693936") (vec 1111111109 "68084774" "25091201")
-                            (vec 1111111111 "67062674" "99943326") (vec 1234567890 "91819424" "93441116")
-                            (vec 2000000000 "90698825" "38618901") (vec 20000000000 "77737706" "47863826")))
+         (hotp-sha1-vectors (list (cons 0 "755224") (cons 1 "287082") (cons 2 "359152") (cons 3 "969429")
+                                  (cons 4 "338314") (cons 5 "254676") (cons 6 "287922") (cons 7 "162583")
+                                  (cons 8 "399871") (cons 9 "520489")))
+         (totp-vectors (list (vec 59 "94287082" "46119246" "90693936")
+                             (vec 1111111109 "07081804" "68084774" "25091201")
+                             (vec 1111111111 "14050471" "67062674" "99943326")
+                             (vec 1234567890 "89005924" "91819424" "93441116")
+                             (vec 2000000000 "69279037" "90698825" "38618901")
+                             (vec 20000000000 "65353130" "77737706" "47863826")))
+         (check (and (r/ok-val (w/totp-verify-sha1 k1 0 30 6 1 "755224"))
+                     (r/ok-val (w/totp-verify-sha1 k1 0 30 6 1 "287082"))
+                     (not (r/ok-val (w/totp-verify-sha1 k1 0 30 6 0 "287082")))
+                     (not (r/ok-val (w/totp-verify-sha1 k1 59 30 8 0 "46119246")))
+                     (bad-p (w/totp-sha1 "short-15-bytes!" 59 30 6))
+                     (bad-p (w/totp-verify-sha1 k1 59 30 8 0 "9428708x")))
+           "SHA-1 TOTP skew, cross-alg rejection, and key floor")
          (check (and (equal at-one "119246") (equal (ok-str (w/hotp-sha256 key 1 7)) "6119246")
                      (r/ok-p (w/hotp-sha256 key 18446744073709551615 7))
                      (r/ok-val (w/totp-verify-sha256 key 0 30 6 1 at-zero))
