@@ -395,11 +395,28 @@
 ;; Exported Wasm32 extracted-roots benchmark entry.
 (def bpk-wasm-run-roots ((n i64)) -> i64 (roots-loop 0 n 0))
 
+;; Lowercase hex encode 32-byte digest into 64 lowercase hex ASCII characters (for T3-Wasm desktop_wasm host_nonce handoff).
+(def- hex-ch ((n i64)) -> str (bytes-byte (if (fx< n 10) (fx+ 48 n) (fx+ 87 n))))
+(def- bytes-to-hex ((b str) (i i64) (acc str)) -> str
+  (if (fx>= i (len b)) acc
+    (let ((v (byte b i))) (bytes-to-hex b (fx+ i 1) (cat acc (hex-ch (fxshr v 4)) (hex-ch (fxand v 15)))))))
+
+;; Write verified 64-lowercase-hex-char boot measurement digest to out-ptr ONLY AFTER bpk-wasm-boot-init succeeded.
+(def bpk-wasm-handoff-hex ((out-ptr any) (out-cap i64)) -> i64 !ffi
+  (let ((st (ffi-state-get)))
+    (if (or (not (vecp st)) (fx< (len st) 13) (fx< out-cap 64) (ffi-ptr-null? out-ptr)) -1
+      (let ((hx (at st 12))) (if (and (stringp hx) (fx= (len hx) 64)) (progn (ffi-write-bytes out-ptr out-cap hx) 64) -1)))))
+
 ;; Execute full T3-Wasm verified boot fixture & os_init settlement inside Wasm32; returns 1 on full pass, 0 otherwise.
 (def bpk-wasm-boot-init () -> i64 !ffi
   (let ((st (ffi-state-get)))
-    (if (not (vecp st)) 0
-      (boot-verify-once (at st 6) (at st 0) (at st 11) (at st 1) (at st 2) (at st 7) (at st 3) (at st 9) (at st 10) (at st 4)))))
+    (if (or (not (vecp st))
+            (not (fx= (boot-verify-once (at st 6) (at st 0) (at st 11) (at st 1) (at st 2) (at st 7) (at st 3) (at st 9) (at st 10) (at st 4)) 1)))
+        0
+      (let ((hx (bytes-to-hex (sha256 (cat "AOSV1-T3WASM|" (at st 1) "|" (at st 2) "|" (at st 7))) 0 "")))
+        (ffi-state-set (vec (at st 0) (at st 1) (at st 2) (at st 3) (at st 4) (at st 5)
+                            (at st 6) (at st 7) (at st 8) (at st 9) (at st 10) (at st 11) hx))
+        1))))
 
 ;; Pure isolated negative regression checks over Root 3, Section 6.4 companion digests, InitPolicy & AOSA1/AOSI1 join.
 (def- neg-isolated-ok-p ((dset bc/TrustAnchorSet) (board-aosh1 str) (rel bc/ReleaseManifest) (am bc/AppManifest)
@@ -429,31 +446,19 @@
          (ip-bad-ugid (bc/make-initpolicy svcs 100 0 1048576 1 nil nil nil nil))
          (ip-bad-icls (bc/make-initpolicy svcs 100 2 1048576 0 nil nil nil nil))
          (ip-empty (funcall mk-ip nil)))
-    (and (not (blob-exact-p pay-a cid-a (fx+ (len pay-a) 1) 65536))
-         (not (admit-release-root3 1 dset rel-bad-kind))
-         (not (admit-release-root3 1 dset rel-bad-tier))
-         (not (admit-release-root3 1 dset rel-rot-unco))
-         (not (admit-release-root3 1 dset rel-bad-s1))
-         (not (rel-companion-ok-p rel-bad-net board-aosh1))
-         (not (rel-companion-ok-p rel-bad-aosd board-aosh1))
-         (not (rel-companion-ok-p rel-zero-h board-aosh1))
-         (not (rel-companion-ok-p rel-wrong-h board-aosh1))
-         (not (bundle-join-ok-p am "example.alienos.other" 65536 1 ip))
-         (not (bundle-join-ok-p am-bad-tier "example.alienos.wasm" 65536 1 ip))
-         (not (bundle-join-ok-p am-bad-chk "example.alienos.wasm" 65536 1 ip))
-         (not (bundle-join-ok-p am-bad-sinks "example.alienos.wasm" 65536 1 ip))
-         (not (bundle-join-ok-p am-bad-fs "example.alienos.wasm" 65536 1 ip))
-         (not (bundle-join-ok-p am-bad-net "example.alienos.wasm" 65536 1 ip))
-         (not (bundle-join-ok-p am-bad-ipc "example.alienos.wasm" 65536 1 ip))
+    (and (not (blob-exact-p pay-a cid-a (fx+ (len pay-a) 1) 65536)) (not (admit-release-root3 1 dset rel-bad-kind))
+         (not (admit-release-root3 1 dset rel-bad-tier)) (not (admit-release-root3 1 dset rel-rot-unco))
+         (not (admit-release-root3 1 dset rel-bad-s1)) (not (rel-companion-ok-p rel-bad-net board-aosh1))
+         (not (rel-companion-ok-p rel-bad-aosd board-aosh1)) (not (rel-companion-ok-p rel-zero-h board-aosh1))
+         (not (rel-companion-ok-p rel-wrong-h board-aosh1)) (not (bundle-join-ok-p am "example.alienos.other" 65536 1 ip))
+         (not (bundle-join-ok-p am-bad-tier "example.alienos.wasm" 65536 1 ip)) (not (bundle-join-ok-p am-bad-chk "example.alienos.wasm" 65536 1 ip))
+         (not (bundle-join-ok-p am-bad-sinks "example.alienos.wasm" 65536 1 ip)) (not (bundle-join-ok-p am-bad-fs "example.alienos.wasm" 65536 1 ip))
+         (not (bundle-join-ok-p am-bad-net "example.alienos.wasm" 65536 1 ip)) (not (bundle-join-ok-p am-bad-ipc "example.alienos.wasm" 65536 1 ip))
          (not (bundle-join-ok-p am-bad-ui "example.alienos.wasm" 65536 1 ip))
-         (not (bundle-join-ok-p am "example.alienos.wasm" 65536 1 ip-iso2))
-         (not (bundle-join-ok-p am "example.alienos.wasm" 65536 1 ip-bad-sk))
-         (not (bundle-join-ok-p am "example.alienos.wasm" 65536 1 ip-bad-sc))
-         (not (bundle-join-ok-p am "example.alienos.wasm" 65536 1 ip-bad-req))
-         (not (bundle-join-ok-p am "example.alienos.wasm" 65536 1 ip-extra))
-         (not (bundle-join-ok-p am "example.alienos.wasm" 65536 1 ip-bad-ugid))
-         (not (bundle-join-ok-p am "example.alienos.wasm" 65536 1 ip-bad-icls))
-         (not (bundle-join-ok-p am "example.alienos.wasm" 65536 1 ip-empty)))))
+         (not (bundle-join-ok-p am "example.alienos.wasm" 65536 1 ip-iso2)) (not (bundle-join-ok-p am "example.alienos.wasm" 65536 1 ip-bad-sk))
+         (not (bundle-join-ok-p am "example.alienos.wasm" 65536 1 ip-bad-sc)) (not (bundle-join-ok-p am "example.alienos.wasm" 65536 1 ip-bad-req))
+         (not (bundle-join-ok-p am "example.alienos.wasm" 65536 1 ip-extra)) (not (bundle-join-ok-p am "example.alienos.wasm" 65536 1 ip-bad-ugid))
+         (not (bundle-join-ok-p am "example.alienos.wasm" 65536 1 ip-bad-icls)) (not (bundle-join-ok-p am "example.alienos.wasm" 65536 1 ip-empty)))))
 
 ;; Verify 36 independent negative regression cases inside Wasm32 (11 full boot-verify-once cases + 25 isolated checks).
 (def bpk-wasm-neg-checks () -> i64 !ffi
@@ -491,4 +496,5 @@
 (export-c "bpk_wasm_verify_aosa1" bpk-wasm-verify-aosa1 ((n i64)) -> i64)
 (export-c "bpk_wasm_run_roots" bpk-wasm-run-roots ((n i64)) -> i64)
 (export-c "bpk_wasm_boot_init" bpk-wasm-boot-init () -> i64)
+(export-c "bpk_wasm_handoff_hex" bpk-wasm-handoff-hex ((out-ptr c-ptr) (out-cap i64)) -> i64)
 (export-c "bpk_wasm_neg_checks" bpk-wasm-neg-checks () -> i64)
