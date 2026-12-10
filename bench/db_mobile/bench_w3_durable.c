@@ -405,7 +405,7 @@ static void run_alien(const char *wdir) {
             !mv_rd_list(&cur, &rpair) || rpair != 2u || !mv_rd_int(&cur, &pk_key) ||
             !mv_rd_list(&cur, &rcnt) || rcnt != 3u || !mv_rd_int(&cur, &rpk) ||
             !mv_rd_int(&cur, &rval) || !mv_rd_span(&cur, 5u, &bp, &bn) ||
-            pk_key != pk || rpk != pk) {
+            pk_key != pk || rpk != pk || cur.pos != cur.len) {
             die("decode OP-GET");
         }
         pt_lat[i] = now_ns() - t0;
@@ -450,6 +450,9 @@ static void run_alien(const char *wdir) {
             }
             prev_pk = rpk;
             rg_hash = hash_row(rg_hash, rpk, rval, bp, bn);
+        }
+        if (cur.pos != cur.len) {
+            die("decode OP-QUERY trailing bytes");
         }
         rg_lat[i] = now_ns() - t0;
     }
@@ -517,7 +520,7 @@ static void run_alien(const char *wdir) {
     buf_free(&msg);
     free(resp);
 
-    printf("{\"engine\":\"alien_db_mobile\",\"durability\":\"full\",\"seed_rows\":%d,\"seed_ms\":%.3f,"
+    printf("{\"engine\":\"alien_db_mobile\",\"durability\":\"full\",\"read_api\":\"direct_r1\",\"seed_rows\":%d,\"seed_ms\":%.3f,"
            "\"point_get_p50_us\":%.2f,\"point_get_p99_us\":%.2f,\"point_get_ops_s\":%.1f,"
            "\"range50_p50_us\":%.2f,\"range50_p99_us\":%.2f,\"range50_ops_s\":%.1f,"
            "\"single_commit_p50_ms\":%.3f,\"single_commit_p99_ms\":%.3f,\"single_commit_ops_s\":%.1f,"

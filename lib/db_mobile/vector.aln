@@ -21,7 +21,7 @@
     VecToken make-vectoken vectoken-a vectoken-b vectoken-eq
     VecHit make-vechit vechit-pk vechit-score
     VecSidecar vec-sidecar-new vec-sidecar-dim vec-sidecar-metric vec-sidecar-live-count
-    vec-sidecar-delta-count vec-sidecar-shard-count vec-sidecar-est-bytes vec-shard-cap-for-dim
+    vec-sidecar-delta-count vec-sidecar-shard-count vec-sidecar-shards vec-sidecar-tokens vec-sidecar-est-bytes vec-shard-cap-for-dim
     vec-sidecar-needs-promote-p vec-sidecar-shard-needs-rebuild-p vec-sidecar-get vec-sidecar-token
     vec-validate-and-canon vec-validate-canon-f32 vec-scalar-dist
     vec-put vec-delete vec-on-row-incarnation
@@ -381,7 +381,19 @@
   ;; Return number of immutable HNSW shards in vs.
   (def vec-sidecar-shard-count ((vs VecSidecar)) -> i64 (len (vecsidecar-shards vs)))
 
-  ;; Return the list of immutable HNSW shards in vs (for persistent ADMV snapshot encoding).
+  ;; Collect per-PK VecToken map from pk-map keys `ks` (tail-rec).
+  (def- collect-pk-tokens ((pm (map i64 PkEntry)) (ks (list i64)) (acc (map i64 VecToken))) -> (map i64 VecToken)
+    (if (null ks)
+      acc
+      (let ((k (car ks)))
+        (collect-pk-tokens pm (cdr ks) (put acc k (pkentry-token (get pm k)))))))
+
+  ;; Return the per-PK VecToken map for all live vectors in vs (for persistent ADMH snapshot encoding).
+  (def vec-sidecar-tokens ((vs VecSidecar)) -> (map i64 VecToken)
+    (let ((pm (vecsidecar-pk-map vs)))
+      (collect-pk-tokens pm (map-keys pm) (map))))
+
+  ;; Return the list of immutable HNSW shards in vs (for persistent ADMH snapshot encoding).
   (def vec-sidecar-shards ((vs VecSidecar)) -> (list VecShard) (vecsidecar-shards vs))
 
   ;; Return the configured byte capacity ceiling of vs.
@@ -1220,32 +1232,56 @@
              (pm1 (fill-dec-pm batch nsid 0 pm)))
         (build-shards-from-dec rest metric dim cap (fx+ nsid 1) pm1 (cons sh acc)))))
 
-  ;; Populate pk-map entries for a pre-built shard sh using per-PK token map toks (tail-rec).
+  ;; Populate pk-map entries for a pre-built shard sh using per-PK token map toks, rejecting duplicate live PKs
+  ;; and returning (res/Ok (cons live-cnt pm)) or (res/Err (VecBadSegment)) (tail-rec).
   (def- fill-shard-pm ((sh VecShard) (i i64) (n i64) (toks (map i64 VecToken))
-                       (pm (map i64 PkEntry))) -> (map i64 PkEntry)
+                       (live i64) (pm (map i64 PkEntry))) -> (res/Result (pair i64 (map i64 PkEntry)) VecErr)
     (cond
-      ((fx>= i n) pm)
-      ((has (vecshard-deleted sh) i) (fill-shard-pm sh (fx+ i 1) n toks pm))
-      (t (let* ((pk (vec-ref (vecshard-pks sh) i))
-                (tok (if (has toks pk) (get toks pk) (make-vectoken 0 0))))
-           (fill-shard-pm sh (fx+ i 1) n toks
-                          (put pm pk (make-pkentry (LocShard (vecshard-shard-id sh) i) tok)))))))
+      ((fx>= i n) (res/Ok (cons live pm)))
+      ((has (vecshard-deleted sh) i) (fill-shard-pm sh (fx+ i 1) n toks live pm))
+      (t (let ((pk (vec-ref (vecshard-pks sh) i)))
+           (if (has pm pk)
+             (res/Err (VecBadSegment))
+             (let ((tok (if (has toks pk) (get toks pk) (make-vectoken 0 0))))
+               (fill-shard-pm sh (fx+ i 1) n toks (fx+ live 1)
+                              (put pm pk (make-pkentry (LocShard (vecshard-shard-id sh) i) tok)))))))))
 
-  ;; Fold a list of pre-built VecShards into (values live-total alloc-total max-sid pm) (tail-rec).
-  (def- fold-prebuilt-shards ((shs (list VecShard)) (toks (map i64 VecToken)) (live i64)
-                              (alloc i64) (msid i64) (pm (map i64 PkEntry)))
-      -> (values i64 i64 i64 (map i64 PkEntry))
+  ;; Verify two dv/VecDist values match.
+  (def- dv-metric-eq ((a dv/VecDist) (b dv/VecDist)) -> bool
+    (match a
+      ((dv/VecDistL2) (match b ((dv/VecDistL2) t) (_ nil)))
+      ((dv/VecDistCosine) (match b ((dv/VecDistCosine) t) (_ nil)))
+      ((dv/VecDistIP) (match b ((dv/VecDistIP) t) (_ nil)))))
+
+  ;; Fold and validate pre-built VecShards: checks dim, metric, slot count, unique shard IDs >= 1,
+  ;; exact live-count == n - |deleted|, and cross-shard live PK uniqueness (tail-rec).
+  (def- fold-prebuilt-shards ((shs (list VecShard)) (want-m dv/VecDist) (dim i64) (toks (map i64 VecToken))
+                              (seen-sids (map i64 bool)) (live i64) (alloc i64) (msid i64)
+                              (pm (map i64 PkEntry)))
+      -> (res/Result (pair (pair i64 i64) (pair i64 (map i64 PkEntry))) VecErr)
     (if (null shs)
-      (values live alloc msid pm)
+      (res/Ok (cons (cons live alloc) (cons msid pm)))
       (let* ((sh (car shs))
+             (h (vecshard-hnsw sh))
              (n (vec-len (vecshard-pks sh)))
-             (sid (vecshard-shard-id sh))
-             (msid1 (if (fx> sid msid) sid msid))
-             (pm1 (fill-shard-pm sh 0 n toks pm)))
-        (fold-prebuilt-shards (cdr shs) toks (fx+ live (vecshard-live-count sh))
-                              (fx+ alloc n) msid1 pm1))))
+             (sid (vecshard-shard-id sh)))
+        (if (or (fx< sid 1) (has seen-sids sid)
+                (not (fx= (dv/hnsw-dim h) dim))
+                (not (dv-metric-eq (dv/hnswindex-metric h) want-m))
+                (not (fx= (dv/hnsw-slot-count h) n)))
+          (res/Err (VecBadSegment))
+          (match (fill-shard-pm sh 0 n toks 0 pm)
+            ((res/Err e) (res/Err e))
+            ((res/Ok pr)
+             (let ((sh-live (car pr)) (pm1 (cdr pr)))
+               (if (not (fx= sh-live (vecshard-live-count sh)))
+                 (res/Err (VecBadSegment))
+                 (fold-prebuilt-shards (cdr shs) want-m dim toks (put seen-sids sid t)
+                                       (fx+ live sh-live) (fx+ alloc n)
+                                       (if (fx> sid msid) sid msid) pm1)))))))))
 
-  ;; Reconstruct a VecSidecar directly from pre-built/decoded HNSW shards without rebuilding any graph.
+  ;; Reconstruct a VecSidecar directly from pre-built/decoded HNSW shards without rebuilding any graph;
+  ;; fails closed on dim/metric mismatch, duplicate shard IDs, live-count mismatch, or duplicate live PKs.
   (def vec-sidecar-from-shards ((metric VecMetric) (dim i64) (max-bytes i64)
                                 (shards (list VecShard)) (toks (map i64 VecToken)))
       -> (res/Result VecSidecar VecErr)
@@ -1253,11 +1289,17 @@
       ((or (fx< dim (VEC-MIN-DIM)) (fx> dim (VEC-MAX-DIM))) (res/Err (VecBadDim)))
       ((fx<= max-bytes 0) (res/Err (VecBadArg)))
       (t
-       (bind (live alloc msid pm) (fold-prebuilt-shards shards toks 0 0 0 (map))
-         (let ((est-b (est-physical-bytes dim alloc 0 0)))
-           (if (or (fx< est-b 0) (fx> est-b max-bytes))
-             (res/Err (VecCapacityExceeded))
-             (res/Ok (make-vecsidecar metric dim max-bytes (fx+ msid 1) live alloc pm shards (empty-vec-delta)))))))))
+       (match (fold-prebuilt-shards shards (metric-to-dv metric) dim toks (map) 0 0 0 (map))
+         ((res/Err e) (res/Err e))
+         ((res/Ok res0)
+          (let* ((live (car (car res0)))
+                 (alloc (cdr (car res0)))
+                 (msid (car (cdr res0)))
+                 (pm (cdr (cdr res0)))
+                 (est-b (est-physical-bytes dim alloc 0 0)))
+            (if (or (fx< est-b 0) (fx> est-b max-bytes))
+              (res/Err (VecCapacityExceeded))
+              (res/Ok (make-vecsidecar metric dim max-bytes (fx+ msid 1) live alloc pm shards (empty-vec-delta))))))))))
 
   ;; Reconstruct a full VecSidecar with single-copy HNSW shards from validated canonical entries (section 8.4):
   ;; rejects duplicate PKs, wrong dimensions, invalid/non-canonical lanes, and capacity overflow before building.
