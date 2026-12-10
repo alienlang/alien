@@ -21,6 +21,12 @@ def xa_air_rt_core_data():
         [sym("data"), "rt_d_vec_open", "string", "#("],
         [sym("data"), "rt_d_nil", "string", "nil"],
         [sym("data"), "rt_d_t", "string", "t"],
+        [
+            sym("data"),
+            "rt_d_sym_t_obj",
+            "raw",
+            [0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0]
+        ],
         [sym("data"), "rt_d_empty", "string", ""],
         [sym("data"), "rt_d_quote", "string", "\""],
         [sym("data"), "rt_d_esc_q", "string", "\\\""],
@@ -685,6 +691,69 @@ def xa_air_rt_core_io_err_part_1b():
             [sym("call-void"), "rt_print_backtrace"],
             [sym("sys-void"), sym("exit_group"), 1],
             [sym("ret")]
+        ],
+        [
+            sym("routine"),
+            "rt_fatal_str_plain",
+            [[sym("msg"), sym("val")]],
+            sym("->"),
+            None,
+            [sym("attrs"), sym("noguard"), sym("noreturn")],
+            [sym("call-void"), "rt_restore_heap_regs"],
+            [sym("call-void"), "rt_write_cstr", 2, [sym("data"), "rt_d_err_pfx"]],
+            [sym("call-void"), "rt_write_cstr", 2, sym("msg")],
+            [sym("call-void"), "rt_fatal_nl", sym("msg")],
+            [sym("call-void"), "rt_print_backtrace"],
+            [sym("sys-void"), sym("exit_group"), 1],
+            [sym("ret")]
+        ],
+        [
+            sym("routine"),
+            "rt_freeze_noop",
+            None,
+            sym("->"),
+            None,
+            [sym("attrs"), sym("noguard")],
+            [sym("ret")]
+        ],
+        [
+            sym("routine"),
+            "rt_cli_noop_id",
+            [[sym("x"), sym("val")]],
+            sym("->"),
+            [sym("val")],
+            [sym("attrs"), sym("noguard")],
+            [sym("ret"), sym("x")]
+        ],
+        [
+            sym("routine"),
+            "rt_apply_list_zero",
+            [[sym("clo"), sym("val")], [sym("args"), sym("val")]],
+            sym("->"),
+            [sym("val")],
+            [
+                sym("if"),
+                [sym("!="), [sym("val->i64"), sym("args")], 7],
+                [sym("progn"), [sym("call-void"), "rt_err_arity"], [sym("ret"), [None]]]
+            ],
+            [sym("tailcall"), "rt_call_clo", sym("clo"), 0, 0]
+        ],
+        [
+            sym("routine"),
+            "rt_intern_t_only",
+            [[sym("buf"), sym("i64")], [sym("n"), sym("i64")]],
+            sym("->"),
+            [sym("val")],
+            [sym("attrs"), sym("noguard")],
+            [
+                sym("let"),
+                [[sym("p"), sym("ptr"), [sym("i64->ptr"), [sym("val->i64"), [sym("data"), "rt_d_sym_t_obj"]]]]],
+                [sym("store"), sym("i64"), sym("p"), 0, 8216],
+                [sym("store"), sym("val"), sym("p"), 8, [sym("data"), "rt_d_t"]],
+                [sym("store"), sym("i64"), sym("p"), 16, 0],
+                [sym("store"), sym("i64"), sym("p"), 24, 0],
+                [sym("ret"), [sym("i64->val"), [sym("or"), [sym("ptr->i64"), sym("p")], 3]]]
+            ]
         ]
     ]
 

@@ -500,10 +500,27 @@
 (def xa-air-h2l-emit-inst (ins st)
   (xa-air-h2l-st-push-inst st ins))
 
+;; Specialize 1-arg `tailcall.rt rt_b_print` / `rt_b_print_err` on a proven `"string"` argument to `rt_b_print*_str`.
+(def- xa-air-h2l-spec-print-term (term kmap)
+  (if (and (not (null term)) (equal (str (xa-air-term-op term)) "tailcall.rt"))
+    (let ((args (xa-air-term-args term)))
+      (if (and (pairp args) (fx= (xa-list-len args) 2)
+               (eq (xa-air-v-op-tag (nth 0 args)) 'imm-sym)
+               (let ((cn (str (xa-air-v-op-arg1 (nth 0 args)))))
+                 (or (equal cn "rt_b_print") (equal cn "rt_b_print_err")))
+               (xa-air-h2l-op-is-kind-p (nth 1 args) kmap "string"))
+        (let ((cn (if (equal (str (xa-air-v-op-arg1 (nth 0 args))) "rt_b_print")
+                    "rt_b_print_str" "rt_b_print_err_str")))
+          (xa-air-mk-term "tailcall.rt" (list (list 'imm-sym cn) (nth 1 args))
+            (xa-air-term-src term) (xa-air-term-attrs term)))
+        term))
+    term))
+
 ;; Record a raw block in lowering order, unpacking the shared header only once; for cold B3 error-sink blocks
 ;; carrying unboxed `f64` values in `f64map`, materializes `rt_f64_box` immediately before each audited sink use.
 (def xa-air-h2l-close-blk (term st)
-  (let* ((hdr (vec-ref st 4))
+  (let* ((term (xa-air-h2l-spec-print-term term (xa-air-h2l-st-kmap st)))
+         (hdr (vec-ref st 4))
          (insts0 (reverse (xa-air-h2l-st-insts st)))
          (battrs (if (null hdr) nil (vec-ref hdr 2)))
          (f64m (xa-air-h2l-st-f64map st))
@@ -712,7 +729,7 @@
                 (equal rtn "rt_str_append2") (equal rtn "rt_b_string_append")
                 (equal rtn "rt_b_number_to_string") (equal rtn "rt_b_symbol_to_string")
                 (equal rtn "rt_b_mmap_file") (equal rtn "rt_b_read_file") (equal rtn "rt_b_bytes_concat")
-                (equal rtn "rt_b_strbuf_to_str"))
+                (equal rtn "rt_b_strbuf_to_str") (equal rtn "rt_b_print_str") (equal rtn "rt_b_print_err_str"))
             "string")
            ((or (equal rtn "rt_b_vec") (equal rtn "rt_b_vec_set") (equal rtn "rt_fbip_vec_set"))
             "vec")

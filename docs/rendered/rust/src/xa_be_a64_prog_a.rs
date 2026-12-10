@@ -1,4 +1,4 @@
-// [Alien pure view (rust) | 65 fns, 0 structs | 0 effectful]
+// [Alien pure view (rust) | 67 fns, 0 structs | 0 effectful]
 // Alien semantics helpers used below
 // al_truthy(v): false only for nil (0, "", empty vec are true); al_or(a, f): first non-nil
 // al_eq(a, b): identity (numbers by value); al_equal: structural; al_at(v, i): string -> byte, i < 0 counts from the end
@@ -691,14 +691,14 @@ pub fn xa_be_a64_tramp_start_ir() -> Val {
     xa_be_a64_tramp_start_ir_opts(None)
 }
 
-/// Omit generic dispatch when the export table is known to contain the custom CLI entry.
-pub fn xa_be_a64_tramp_start_ir_opts(cli_main_p: Val) -> Val {
+/// Emit `_start` and the CLI dispatcher for AArch64 Linux ELFs (`cli-main-p` drops generic CLI, `dd-p` keeps `--` scan).
+pub fn xa_be_a64_tramp_start_ir_opts_dd(cli_main_p: Val, dd_p: Val) -> Val {
     xa_append_fast(
         xa_be_a64_tramp_start_ir_p1(),
         xa_append_fast(
             xa_be_a64_tramp_start_ir_p2(),
             xa_append_fast(
-                xa_be_a64_tramp_start_ir_p3(cli_main_p),
+                xa_be_a64_tramp_start_ir_p3_opts(cli_main_p, dd_p),
                 if al_truthy(&(cli_main_p)) {
                     xa_be_a64_tramp_start_exit_ir()
                 } else {
@@ -722,6 +722,11 @@ pub fn xa_be_a64_tramp_start_ir_opts(cli_main_p: Val) -> Val {
             )
         )
     )
+}
+
+/// Omit generic dispatch when the export table is known to contain the custom CLI entry.
+pub fn xa_be_a64_tramp_start_ir_opts(cli_main_p: Val) -> Val {
+    xa_be_a64_tramp_start_ir_opts_dd(cli_main_p, true)
 }
 
 /// Part 1 of 9 of the `xa-be-a64-tramp-start-ir` instruction list (concatenated in order), starting at: Helper: a64_cstr_eq(x0=s1, x1=s2) -> x0=1|0.
@@ -958,83 +963,95 @@ fn xa_be_a64_tramp_start_ir_p2() -> Val {
 
 /// Initialize telemetry, the top-level program and argv, then look up the custom CLI entry.
 // local
-fn xa_be_a64_tramp_start_ir_p3(cli_main_p: Val) -> Val {
-    vec![
-        vec![sym("bl"), "rt_sigaction_ign_pipe"],
-        vec![sym("bl"), "rt_init_main_stk"],
-        vec![sym("bl"), "rt_cli_env_telemetry"],
-        vec![sym("tbz"), 0, 0, ".La_env_nogc"],
-        vec![sym("movz"), 16, 1, 0],
-        vec![sym("adr-lbl"), 17, "a64_opt_gcstats"],
-        vec![sym("str-x"), 16, 17, 0],
-        vec![sym("lbl"), ".La_env_nogc"],
-        vec![sym("tbz"), 0, 1, ".La_env_noprof"],
-        vec![sym("movz"), 16, 1, 0],
-        vec![sym("adr-lbl"), 17, "a64_opt_profile"],
-        vec![sym("str-x"), 16, 17, 0],
-        vec![sym("adr-lbl"), 17, "a64_opt_profjson"],
-        vec![sym("str-x"), 16, 17, 0],
-        vec![sym("lbl"), ".La_env_noprof"],
-        vec![sym("adr-lbl"), 0, "a64_str_t_raw"],
-        vec![sym("movz"), 1, 1, 0],
-        vec![sym("bl"), "rt_intern_buf"],
-        vec![sym("adr-lbl"), 16, "rt_val_t"],
-        vec![sym("str-x"), 0, 16, 0],
-        vec![sym("bl"), "xa_init_program"],
-        vec![sym("bl"), "rt_freeze_const_globals"],
-        vec![sym("movz"), 23, 1, 0],
-        vec![sym("adr-lbl"), 16, "rt_cli_argc"],
-        vec![sym("ldr-x"), 24, 16, 0],
-        vec![sym("adr-lbl"), 16, "rt_cli_argv"],
-        vec![sym("ldr-x"), 25, 16, 0],
-        vec![sym("lbl"), ".La_cli_dd_find"],
-        vec![sym("cmp-r"), 23, 24],
-        vec![sym("bcond"), "ge", ".La_cli_dd_done"],
-        vec![sym("add-r-lsl"), 16, 25, 23, 3],
-        vec![sym("ldr-x"), 0, 16, 0],
-        vec![sym("cmp-i"), 0, 0],
-        vec![sym("bcond"), "eq", ".La_cli_dd_done"],
-        vec![sym("adr-lbl"), 1, "a64_fl_dashdash"],
-        vec![sym("bl"), "a64_cstr_eq"],
-        vec![sym("cmp-i"), 0, 0],
-        vec![sym("bcond"), "ne", ".La_cli_dd_found"],
-        vec![sym("add-i"), 23, 23, 1],
-        vec![sym("b"), ".La_cli_dd_find"],
-        vec![sym("lbl"), ".La_cli_dd_found"],
-        vec![sym("add-i"), 23, 23, 1],
-        vec![sym("sub-i"), 24, 24, 1],
-        vec![sym("lbl"), ".La_cli_dd_build"],
-        vec![sym("cmp-r"), 24, 23],
-        vec![sym("bcond"), "lt", ".La_cli_dd_done"],
-        vec![sym("add-r-lsl"), 16, 25, 24, 3],
-        vec![sym("ldr-x"), 0, 16, 0],
-        vec![sym("bl"), "rt_w1s_str_from_cstr"],
-        vec![sym("adr-lbl"), 16, "rt_user_cli_list"],
-        vec![sym("ldr-x"), 1, 16, 0],
-        vec![sym("bl"), "rt_b_cons"],
-        vec![sym("adr-lbl"), 16, "rt_user_cli_list"],
-        vec![sym("str-x"), 0, 16, 0],
-        vec![sym("sub-i"), 24, 24, 1],
-        vec![sym("b"), ".La_cli_dd_build"],
-        vec![sym("lbl"), ".La_cli_dd_done"],
-        vec![sym("adr-lbl"), 16, "rt_opt_sbworker"],
-        vec![sym("ldr-x"), 16, 16, 0],
-        vec![sym("cmp-i"), 16, 0],
-        vec![sym("bcond"), "eq", ".La_cli_sbw_done"],
-        vec![sym("bl"), "rt_sandbox_worker_main"],
-        vec![sym("b"), ".La_cli_exit0"],
-        vec![sym("lbl"), ".La_cli_sbw_done"],
-        vec![sym("adr-lbl"), 0, "xa_exports_table"],
-        vec![sym("adr-lbl"), 1, "a64_cstr_xa_cli_main"],
-        vec![sym("bl"), "rt_find_export"],
-        vec![sym("cmp-i"), 0, 0],
-        vec![sym("bcond"), "eq", (if al_truthy(&(cli_main_p)) { ".La_cli_exit0" } else { ".La_cli_nocli" })],
-        vec![sym("movz"), 1, 0, 0],
-        vec![sym("mov-rr"), 2, 31],
-        vec![sym("bl"), "rt_call_clo"],
-        vec![sym("mov-rr"), 25, 0],
-        vec![sym("b"), ".La_cli_after_call"]
-    ]
+fn xa_be_a64_tramp_start_ir_p3_opts(cli_main_p: Val, dd_p: Val) -> Val {
+    xa_append_fast(
+        vec![
+            vec![sym("bl"), "rt_sigaction_ign_pipe"],
+            vec![sym("bl"), "rt_init_main_stk"],
+            vec![sym("bl"), "rt_cli_env_telemetry"],
+            vec![sym("tbz"), 0, 0, ".La_env_nogc"],
+            vec![sym("movz"), 16, 1, 0],
+            vec![sym("adr-lbl"), 17, "a64_opt_gcstats"],
+            vec![sym("str-x"), 16, 17, 0],
+            vec![sym("lbl"), ".La_env_nogc"],
+            vec![sym("tbz"), 0, 1, ".La_env_noprof"],
+            vec![sym("movz"), 16, 1, 0],
+            vec![sym("adr-lbl"), 17, "a64_opt_profile"],
+            vec![sym("str-x"), 16, 17, 0],
+            vec![sym("adr-lbl"), 17, "a64_opt_profjson"],
+            vec![sym("str-x"), 16, 17, 0],
+            vec![sym("lbl"), ".La_env_noprof"],
+            vec![sym("adr-lbl"), 0, "a64_str_t_raw"],
+            vec![sym("movz"), 1, 1, 0],
+            vec![sym("bl"), "rt_intern_buf"],
+            vec![sym("adr-lbl"), 16, "rt_val_t"],
+            vec![sym("str-x"), 0, 16, 0],
+            vec![sym("bl"), "xa_init_program"],
+            vec![sym("bl"), "rt_freeze_const_globals"]
+        ],
+        xa_append_fast(
+            if al_truthy(&(dd_p)) {
+                vec![
+                    vec![sym("movz"), 23, 1, 0],
+                    vec![sym("adr-lbl"), 16, "rt_cli_argc"],
+                    vec![sym("ldr-x"), 24, 16, 0],
+                    vec![sym("adr-lbl"), 16, "rt_cli_argv"],
+                    vec![sym("ldr-x"), 25, 16, 0],
+                    vec![sym("lbl"), ".La_cli_dd_find"],
+                    vec![sym("cmp-r"), 23, 24],
+                    vec![sym("bcond"), "ge", ".La_cli_dd_done"],
+                    vec![sym("add-r-lsl"), 16, 25, 23, 3],
+                    vec![sym("ldr-x"), 0, 16, 0],
+                    vec![sym("cmp-i"), 0, 0],
+                    vec![sym("bcond"), "eq", ".La_cli_dd_done"],
+                    vec![sym("adr-lbl"), 1, "a64_fl_dashdash"],
+                    vec![sym("bl"), "a64_cstr_eq"],
+                    vec![sym("cmp-i"), 0, 0],
+                    vec![sym("bcond"), "ne", ".La_cli_dd_found"],
+                    vec![sym("add-i"), 23, 23, 1],
+                    vec![sym("b"), ".La_cli_dd_find"],
+                    vec![sym("lbl"), ".La_cli_dd_found"],
+                    vec![sym("add-i"), 23, 23, 1],
+                    vec![sym("sub-i"), 24, 24, 1],
+                    vec![sym("lbl"), ".La_cli_dd_build"],
+                    vec![sym("cmp-r"), 24, 23],
+                    vec![sym("bcond"), "lt", ".La_cli_dd_done"],
+                    vec![sym("add-r-lsl"), 16, 25, 24, 3],
+                    vec![sym("ldr-x"), 0, 16, 0],
+                    vec![sym("bl"), "rt_w1s_str_from_cstr"],
+                    vec![sym("adr-lbl"), 16, "rt_user_cli_list"],
+                    vec![sym("ldr-x"), 1, 16, 0],
+                    vec![sym("bl"), "rt_b_cons"],
+                    vec![sym("adr-lbl"), 16, "rt_user_cli_list"],
+                    vec![sym("str-x"), 0, 16, 0],
+                    vec![sym("sub-i"), 24, 24, 1],
+                    vec![sym("b"), ".La_cli_dd_build"],
+                    vec![sym("lbl"), ".La_cli_dd_done"]
+                ]
+            } else {
+                None
+            },
+            vec![
+                vec![sym("adr-lbl"), 16, "rt_opt_sbworker"],
+                vec![sym("ldr-x"), 16, 16, 0],
+                vec![sym("cmp-i"), 16, 0],
+                vec![sym("bcond"), "eq", ".La_cli_sbw_done"],
+                vec![sym("bl"), "rt_sandbox_worker_main"],
+                vec![sym("b"), ".La_cli_exit0"],
+                vec![sym("lbl"), ".La_cli_sbw_done"],
+                vec![sym("adr-lbl"), 0, "xa_exports_table"],
+                vec![sym("adr-lbl"), 1, "a64_cstr_xa_cli_main"],
+                vec![sym("bl"), "rt_find_export"],
+                vec![sym("cmp-i"), 0, 0],
+                vec![sym("bcond"), "eq", (if al_truthy(&(cli_main_p)) { ".La_cli_exit0" } else { ".La_cli_nocli" })],
+                vec![sym("movz"), 1, 0, 0],
+                vec![sym("mov-rr"), 2, 31],
+                vec![sym("bl"), "rt_call_clo"],
+                vec![sym("mov-rr"), 25, 0],
+                vec![sym("b"), ".La_cli_after_call"]
+            ]
+        )
+    )
 }
 
 /// Without a custom CLI, validate and scan the native runtime options.
@@ -2675,6 +2692,45 @@ pub fn xa_be_a64_tramp_try_ir_c() -> Val {
         vec![sym("ldr-x"), 16, 9, 24],
         vec![sym("br"), 16]
     ]
+}
+
+/// Compact non-JIT AArch64 `rt_sb_longjmp` + raw-mode `rt_jit_invoke_tramp` (omits 1.6 KB sandbox JIT handler).
+pub fn xa_be_a64_tramp_sb_raw_ir(sblj_p: Val, shani_p: Val, crc32c_p: Val, cpu_det_p: Val) -> Val {
+    xa_append_fast(
+        if al_truthy(&(sblj_p)) {
+            vec![
+                vec![sym("lbl"), "rt_jit_invoke_tramp"],
+                vec![sym("cbnz"), 3, ".La_jit_raw_deny"],
+                vec![sym("mov-rr"), 10, 0],
+                vec![sym("movz"), 16, 0, 0],
+                vec![sym("str-x"), 16, 28, 200],
+                vec![sym("cmp-i"), 1, 8],
+                vec![sym("bcond"), "gt", "rt_err_arity"],
+                vec![sym("b"), ".La_cclo_regs"],
+                vec![sym("lbl"), ".La_jit_raw_deny"],
+                vec![sym("movz"), 0, 7, 0],
+                vec![sym("ret")],
+                vec![sym("lbl"), "rt_sb_longjmp"],
+                vec![sym("ldr-x"), 29, 28, 344],
+                vec![sym("ldr-x"), 16, 28, 352],
+                vec![sym("mov-rr"), 31, 16],
+                vec![sym("ldr-x"), 23, 28, 376],
+                vec![sym("ldr-x"), 24, 28, 384],
+                vec![sym("ldr-x"), 25, 28, 392],
+                vec![sym("ldr-x"), 16, 28, 360],
+                vec![sym("br"), 16]
+            ]
+        } else {
+            None
+        },
+        xa_append_fast(
+            (if al_truthy(&(shani_p)) { xa_be_a64_tramp_sha256_hw_ir() } else { None }),
+            xa_append_fast(
+                (if al_truthy(&(crc32c_p)) { xa_be_a64_tramp_crc32c_hw_ir() } else { None }),
+                (if al_truthy(&(cpu_det_p)) { xa_be_a64_tramp_cpu_detect_ir() } else { None })
+            )
+        )
+    )
 }
 
 /// Emit AArch64 JIT/sandbox invocation and unwind trampolines plus optional hardware SHA-256, CRC32C, and CPU detect.

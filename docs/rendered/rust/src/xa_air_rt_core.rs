@@ -14,6 +14,12 @@ pub fn xa_air_rt_core_data() -> Val {
         vec![sym("data"), "rt_d_vec_open", "string", "#("],
         vec![sym("data"), "rt_d_nil", "string", "nil"],
         vec![sym("data"), "rt_d_t", "string", "t"],
+        vec![
+            sym("data"),
+            "rt_d_sym_t_obj",
+            "raw",
+            vec![0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0]
+        ],
         vec![sym("data"), "rt_d_empty", "string", ""],
         vec![sym("data"), "rt_d_quote", "string", "\""],
         vec![sym("data"), "rt_d_esc_q", "string", "\\\""],
@@ -752,6 +758,75 @@ fn xa_air_rt_core_io_err_part_1b() -> Val {
             vec![sym("call-void"), "rt_print_backtrace"],
             vec![sym("sys-void"), sym("exit_group"), 1],
             vec![sym("ret")]
+        ],
+        vec![
+            sym("routine"),
+            "rt_fatal_str_plain",
+            vec![vec![sym("msg"), sym("val")]],
+            sym("->"),
+            None,
+            vec![sym("attrs"), sym("noguard"), sym("noreturn")],
+            vec![sym("call-void"), "rt_restore_heap_regs"],
+            vec![sym("call-void"), "rt_write_cstr", 2, vec![sym("data"), "rt_d_err_pfx"]],
+            vec![sym("call-void"), "rt_write_cstr", 2, sym("msg")],
+            vec![sym("call-void"), "rt_fatal_nl", sym("msg")],
+            vec![sym("call-void"), "rt_print_backtrace"],
+            vec![sym("sys-void"), sym("exit_group"), 1],
+            vec![sym("ret")]
+        ],
+        vec![
+            sym("routine"),
+            "rt_freeze_noop",
+            None,
+            sym("->"),
+            None,
+            vec![sym("attrs"), sym("noguard")],
+            vec![sym("ret")]
+        ],
+        vec![
+            sym("routine"),
+            "rt_cli_noop_id",
+            vec![vec![sym("x"), sym("val")]],
+            sym("->"),
+            vec![sym("val")],
+            vec![sym("attrs"), sym("noguard")],
+            vec![sym("ret"), sym("x")]
+        ],
+        vec![
+            sym("routine"),
+            "rt_apply_list_zero",
+            vec![vec![sym("clo"), sym("val")], vec![sym("args"), sym("val")]],
+            sym("->"),
+            vec![sym("val")],
+            vec![
+                sym("if"),
+                vec![sym("!="), vec![sym("val->i64"), sym("args")], 7],
+                vec![sym("progn"), vec![sym("call-void"), "rt_err_arity"], vec![sym("ret"), vec![None]]]
+            ],
+            vec![sym("tailcall"), "rt_call_clo", sym("clo"), 0, 0]
+        ],
+        vec![
+            sym("routine"),
+            "rt_intern_t_only",
+            vec![vec![sym("buf"), sym("i64")], vec![sym("n"), sym("i64")]],
+            sym("->"),
+            vec![sym("val")],
+            vec![sym("attrs"), sym("noguard")],
+            vec![
+                sym("let"),
+                vec![
+                    vec![
+                        sym("p"),
+                        sym("ptr"),
+                        vec![sym("i64->ptr"), vec![sym("val->i64"), vec![sym("data"), "rt_d_sym_t_obj"]]]
+                    ]
+                ],
+                vec![sym("store"), sym("i64"), sym("p"), 0, 8216],
+                vec![sym("store"), sym("val"), sym("p"), 8, vec![sym("data"), "rt_d_t"]],
+                vec![sym("store"), sym("i64"), sym("p"), 16, 0],
+                vec![sym("store"), sym("i64"), sym("p"), 24, 0],
+                vec![sym("ret"), vec![sym("i64->val"), vec![sym("or"), vec![sym("ptr->i64"), sym("p")], 3]]]
+            ]
         ]
     ]
 }

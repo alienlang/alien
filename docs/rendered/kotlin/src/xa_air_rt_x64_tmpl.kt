@@ -759,14 +759,8 @@ fun xaAirM4bTmplReach(wl: Any?, visited: Any?, recs: Any?, als: Any?, bcloTbl: A
                 }
                 start == null -> {
                     val clo = if (stringEqAt(key, 0L, "rt_clo_") != null) xaSbGetVal(key, bcloTbl) else null
-                    return xaAirM4bTmplReach(
-                        if (clo == null) rest else Pair(clo.first, rest),
-                        xaSbPut(key, true, visited),
-                        recs,
-                        als,
-                        bcloTbl,
-                        index
-                    )
+                    val rest1 = if (clo == null) xaAirRtTrampDeps(key, rest) else Pair(clo.first, rest)
+                    return xaAirM4bTmplReach(rest1, xaSbPut(key, true, visited), recs, als, bcloTbl, index)
                 }
                 else -> {
                     val deps = xaAirM4bTmplStartDeps(index, start, rest)

@@ -896,6 +896,8 @@ pub fn xa_be_x64_rt_fixed_arity_b_hi(rt_name: Val, c5: Val) -> Val {
                 (rt_name == "rt_b_pidp") ||
                 (rt_name == "rt_b_parse_lisp") ||
                 (rt_name == "rt_b_par_run") ||
+                (rt_name == "rt_b_print_str") ||
+                (rt_name == "rt_b_print_err_str") ||
                 (rt_name == "rt_b_proc_spawn") ||
                 (rt_name == "rt_b_proc_read_line") ||
                 (rt_name == "rt_b_proc_wait")) {

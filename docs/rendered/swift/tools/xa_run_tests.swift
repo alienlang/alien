@@ -3112,6 +3112,18 @@ private func xrtWave1CoreJobs(_ repo: Any?, _ needCd: Any?, _ wd: Any?, _ selfEx
         ),
         xrtMkJob(
             "temp-cmd",
+            "p2b-native-diet",
+            "",
+            [
+                repo,
+                needCd,
+                "p2bdiet",
+                xrtAlnScript(repo, "tests/compiler/p2b_native_diet_test.aln", nil),
+                envS
+            ]
+        ),
+        xrtMkJob(
+            "temp-cmd",
             "w13b-layout-sites",
             "",
             [

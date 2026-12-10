@@ -577,7 +577,8 @@ def xa_air_m4b_tmpl_reach(wl, visited, recs, als, bclo_tbl, index):
                 return xa_air_m4b_tmpl_reach(rest, visited, recs, als, bclo_tbl, index)
             elif (start is None):
                 clo = (xa_sb_get_val(key, bclo_tbl) if al_truthy(string_eq_at(key, 0, "rt_clo_")) else None)
-                return xa_air_m4b_tmpl_reach((rest if (clo is None) else cons(head(clo), rest)), xa_sb_put(key, True, visited), recs, als, bclo_tbl, index)
+                rest1 = (xa_air_rt_tramp_deps(key, rest) if (clo is None) else cons(head(clo), rest))
+                return xa_air_m4b_tmpl_reach(rest1, xa_sb_put(key, True, visited), recs, als, bclo_tbl, index)
             else:
                 deps = xa_air_m4b_tmpl_start_deps(index, start, rest)
                 if (deps is None):

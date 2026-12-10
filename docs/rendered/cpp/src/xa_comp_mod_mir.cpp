@@ -1,4 +1,4 @@
-// [Alien pure view (cpp) | 144 fns, 0 structs | 8 effectful]
+// [Alien pure view (cpp) | 145 fns, 0 structs | 8 effectful]
 
 #include <any>
 #include <cstddef>
@@ -1717,10 +1717,10 @@ inline std::vector<AlVal> al_pmap(const AlVal&, const AlVal&) { return {}; }
 /// Returns (cmod sst per-routine-bclo-lists-in-module-order); the lists are nil when `bclo-tbl` is nil.
 [[nodiscard]] AlVal xa_air_par_lower_compile_rt(auto rforms, auto target_s, auto sigs, auto bclo_tbl, auto mod_data, auto fn_lbl_map, auto data_map, auto cmod, auto sst0, auto tmpl) {
   const auto n = xa_list_len(rforms);
-  if ((n >= int64_t{48}) && al_is_null(xa_cmod_sandbox_p(cmod))) {
+  if ((n >= int64_t{1}) && al_is_null(xa_cmod_sandbox_p(cmod))) {
     const auto cmodp = xa_air_preintern_data_loop(mod_data, cmod);
     const auto cmodw = xa_air_strip_cmod_worker(cmodp, xa_cmod_xcmprof(cmodp));
-    const auto nworkers = int64_t{8};
+    const auto nworkers = ((n >= int64_t{48}) ? int64_t{8} : int64_t{1});
     const auto id0 = xa_cmod_xcmid(cmodp);
     const auto starts = xa_comp_rt_tmpl_starts(rforms, tmpl, cmodp, nullptr);
     const auto res_vec = [&]() -> AlVal {
@@ -1737,7 +1737,11 @@ inline std::vector<AlVal> al_pmap(const AlVal&, const AlVal&) { return {}; }
           (!al_is_null(bclo_tbl)),
           nullptr
         );
-        return al_pmap(xa_comp_rt_par_tmpl_chunk, tasks);
+        if (nworkers == int64_t{1}) {
+          return std::vector<AlVal>{xa_comp_rt_par_tmpl_chunk(al_at_c<0>(tasks))};
+        } else {
+          return al_pmap(xa_comp_rt_par_tmpl_chunk, tasks);
+        }
       } else {
         const auto full_forms = xa_air_rt_full_merged_forms();
         const auto sigs1 = al_if(al_is_null(sigs), [&]() { return xa_air_rt_scan_mod_sigs(full_forms, xa_air_rt_default_sigs()); }, [&]() { return sigs; });
@@ -1754,7 +1758,11 @@ inline std::vector<AlVal> al_pmap(const AlVal&, const AlVal&) { return {}; }
           sigs1,
           al_list(target_s, bclo_tbl, tmpl, xa_air_rt_fpre_table())
         );
-        return al_pmap(xa_air_par_rt_lower_compile_chunk, tasks);
+        if (nworkers == int64_t{1}) {
+          return std::vector<AlVal>{xa_air_par_rt_lower_compile_chunk(al_at_c<0>(tasks))};
+        } else {
+          return al_pmap(xa_air_par_rt_lower_compile_chunk, tasks);
+        }
       }
     }();
     const auto pos0 = al_head(sst0);
@@ -4130,12 +4138,40 @@ inline std::vector<AlVal> al_pmap(const AlVal&, const AlVal&) { return {}; }
   }
 }
 
+/// Reconstruct the shaken x86-64 trampoline bitmask directly from `cli-main-p` and defined stub labels in `tbl`.
+// local
+[[nodiscard]] AlVal xa_m4b_pin_tramp_mask(auto cli_main_p, auto tbl) {
+  const auto m0 = (al_truthy(cli_main_p) ? int64_t{1} : int64_t{0});
+  const auto m1 = al_if(al_is_int(xa_lbl_get_val("rt_gc_entry", tbl)), [&]() { return (m0 | int64_t{2}); }, [&]() { return m0; });
+  const auto has_try = al_is_int(xa_lbl_get_val("rt_b_xa_try", tbl));
+  const auto m2 = [&]() -> AlVal {
+    if (al_truthy(has_try)) {
+      return (m1 | int64_t{4});
+    } else if (al_is_int(xa_lbl_get_val("rt_catch_barrier", tbl))) {
+      return (m1 | int64_t{1024});
+    } else {
+      return m1;
+    }
+  }();
+  const auto m3 = al_if(al_is_int(xa_lbl_get_val("rt_clone_thread", tbl)), [&]() { return (m2 | int64_t{8}); }, [&]() { return m2; });
+  const auto m4 = al_if(al_is_int(xa_lbl_get_val("rt_sb_catch", tbl)), [&]() { return (m3 | int64_t{16}); }, [&]() { return m3; });
+  const auto m5 = al_if(al_is_int(xa_lbl_get_val("rt_tail_guard", tbl)), [&]() { return (m4 | int64_t{32}); }, [&]() { return m4; });
+  const auto m6 = al_if(al_is_int(xa_lbl_get_val("rt_call_clo_vec", tbl)), [&]() { return (m5 | int64_t{64}); }, [&]() { return m5; });
+  const auto m7 = al_if(al_is_int(xa_lbl_get_val("m4b_parse_cli_dashdash", tbl)), [&]() { return (m6 | int64_t{128}); }, [&]() { return m6; });
+  const auto m8 = al_if(al_is_int(xa_lbl_get_val("rt_sb_longjmp", tbl)), [&]() { return (m7 | int64_t{256}); }, [&]() { return m7; });
+  if (al_is_int(xa_lbl_get_val("rt_crc32c_hw", tbl))) {
+    return (m8 | int64_t{512});
+  } else {
+    return m8;
+  }
+}
+
 /// Regenerate the contiguous trampoline + non-JIT stub prefix from `(xa-elf-code-off)` using the trusted generators
 /// and resolve against `tbl`, returning `((tramp-len tramp-sha256 stub-vas) . ref-m)`.
 // local
 [[nodiscard]] AlVal xa_m4b_pin_stubs(auto cli_main_p, auto rt_items, auto tbl, auto vbase, auto ref_m) {
   const auto rt_kept = xa_m4b_rt_kept_map(rt_items, AlMap{});
-  const auto tramp_ir = xa_air_m4b_trampoline_ir_opts(cli_main_p);
+  const auto tramp_ir = xa_air_m4b_trampoline_ir_mask(xa_m4b_pin_tramp_mask(cli_main_p, tbl));
   const auto stub_ir = xa_air_m4b_nonjit_stubs_ir(rt_kept);
   const auto code0 = xa_elf_code_off();
   const auto sst0 = al_list(code0, AlMap{}, nullptr);
@@ -4310,7 +4346,7 @@ inline std::vector<AlVal> al_pmap(const AlVal&, const AlVal&) { return {}; }
   const auto init_args = al_nth(int64_t{8}, req);
   const auto o2_p = al_nth(int64_t{0}, opts);
   const auto cli_main_p = al_nth(int64_t{1}, opts);
-  const auto core_roots = xa_air_rt_shake_core_roots();
+  const auto core_roots = xa_air_rt_compact_core_roots();
   const auto err_roots = xa_air_m4b_tmpl_err_roots(core_roots, nullptr);
   const auto fpre_names = al_map_keys(xa_be_x64_fpx_user_table());
   const auto tbl = xa_m4b_lbl_pairs_to_tbl(lbl_pairs, AlMap{});

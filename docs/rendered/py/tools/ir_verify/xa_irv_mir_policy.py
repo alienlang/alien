@@ -1394,6 +1394,8 @@ def xav_amir_rt_arity_b_hi(nm: str, c5: int) -> int:
             al_equal(nm, "rt_b_pidp") or
             al_equal(nm, "rt_b_parse_lisp") or
             al_equal(nm, "rt_b_par_run") or
+            al_equal(nm, "rt_b_print_str") or
+            al_equal(nm, "rt_b_print_err_str") or
             al_equal(nm, "rt_b_proc_spawn") or
             al_equal(nm, "rt_b_proc_read_line") or
             al_equal(nm, "rt_b_proc_wait") or

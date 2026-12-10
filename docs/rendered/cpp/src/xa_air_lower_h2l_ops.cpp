@@ -6929,6 +6929,29 @@ inline bool al_string_eq_at(const std::string& s, int64_t pos, const std::string
       st0
     );
   } else if (al_equal(op, "call.rt") &&
+    (al_is_null(dsts) ||
+      (al_is_null(al_tail(dsts)) && (al_is_null(d0ty) || al_equal(d0ty, "val")))) &&
+    al_is_pair(args) &&
+    (xa_list_len(args) == int64_t{2}) &&
+    al_eq(xa_air_v_op_tag(al_nth(int64_t{0}, args)), al_sym("imm-sym")) &&
+    al_truthy([&]() -> AlVal {
+      const auto cn = al_str(xa_air_v_op_arg1(al_nth(int64_t{0}, args)));
+      return (al_equal(cn, "rt_b_print") || al_equal(cn, "rt_b_print_err"));
+    }()) &&
+    al_truthy(xa_air_h2l_arg_kind_p(int64_t{1}, ak1, orig_args, args, kmap, "string"))) {
+    const auto cn = (al_equal(al_str(xa_air_v_op_arg1(al_nth(int64_t{0}, args))), "rt_b_print") ? "rt_b_print_str" : "rt_b_print_err_str");
+    return xa_air_h2l_emit_inst(
+      xa_air_mk_inst(
+        dsts,
+        "call.rt",
+        al_list(al_list(al_sym("imm-sym"), cn), al_nth(int64_t{1}, args)),
+        facts,
+        src,
+        attrs
+      ),
+      st0
+    );
+  } else if (al_equal(op, "call.rt") &&
     al_is_pair(dsts) &&
     al_is_null(al_tail(dsts)) &&
     (al_is_null(d0ty) || al_equal(d0ty, "val")) &&

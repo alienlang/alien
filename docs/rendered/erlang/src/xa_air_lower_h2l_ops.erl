@@ -4346,47 +4346,67 @@ xa_air_h2l_inst_slow(Ins, Op, Dsts, OrigArgs, Args, Facts, Src, Attrs, Valtbl, B
                                                 St0
                                             );
                                             false -> case ((Op =:= "call.rt") andalso
-                                                (is_list(Dsts) andalso Dsts =/= []) andalso
-                                                al_null(al_cdr(Dsts)) andalso
-                                                ((D0ty =:= nil orelse D0ty =:= []) orelse (D0ty =:= "val")) andalso
-                                                al_null(xa_air_v_get_attr(Attrs, "cap")) andalso
+                                                ((Dsts =:= nil orelse Dsts =:= []) orelse
+                                                    (al_null(al_cdr(Dsts)) andalso ((D0ty =:= nil orelse D0ty =:= []) orelse (D0ty =:= "val")))) andalso
                                                 (is_list(Args) andalso Args =/= []) andalso
-                                                (xa_air_v_op_tag(al_nth(0, Args)) =:= 'imm-sym')) of
-                                                true -> xa_air_h2l_lower_rt_call(
-                                                    Ins,
-                                                    Dsts,
-                                                    OrigArgs,
-                                                    Args,
-                                                    Facts,
-                                                    Src,
-                                                    Attrs,
-                                                    Valtbl,
-                                                    Blocks,
-                                                    St0,
-                                                    Kmap,
-                                                    Dst,
-                                                    Ak1,
-                                                    Ak2
+                                                (xa_list_len(Args) =:= 2) andalso
+                                                (xa_air_v_op_tag(al_nth(0, Args)) =:= 'imm-sym') andalso
+                                                al_truthy(begin
+                                                    Cn_3 = al_str(xa_air_v_op_arg1(al_nth(0, Args))),
+                                                    ((Cn_3 =:= "rt_b_print") orelse (Cn_3 =:= "rt_b_print_err"))
+                                                end) andalso
+                                                al_truthy(xa_air_h2l_arg_kind_p(1, Ak1, OrigArgs, Args, Kmap, "string"))) of
+                                                true -> Cn_4 = case (al_str(xa_air_v_op_arg1(al_nth(0, Args))) =:= "rt_b_print") of
+                                                    true -> "rt_b_print_str";
+                                                    false -> "rt_b_print_err_str"
+                                                end,
+                                                xa_air_h2l_emit_inst(
+                                                    xa_air_mk_inst(Dsts, "call.rt", [['imm-sym', Cn_4], al_nth(1, Args)], Facts, Src, Attrs),
+                                                    St0
                                                 );
-                                                false -> xa_air_h2l_lower_arith_or_rt(
-                                                    Ins,
-                                                    Op,
-                                                    Dsts,
-                                                    OrigArgs,
-                                                    Args,
-                                                    Facts,
-                                                    Src,
-                                                    Attrs,
-                                                    Valtbl,
-                                                    Blocks,
-                                                    St0,
-                                                    Kmap,
-                                                    Dst,
-                                                    HasA0,
-                                                    HasA1,
-                                                    Ak0,
-                                                    Ak1
-                                                )
+                                                false -> case ((Op =:= "call.rt") andalso
+                                                    (is_list(Dsts) andalso Dsts =/= []) andalso
+                                                    al_null(al_cdr(Dsts)) andalso
+                                                    ((D0ty =:= nil orelse D0ty =:= []) orelse (D0ty =:= "val")) andalso
+                                                    al_null(xa_air_v_get_attr(Attrs, "cap")) andalso
+                                                    (is_list(Args) andalso Args =/= []) andalso
+                                                    (xa_air_v_op_tag(al_nth(0, Args)) =:= 'imm-sym')) of
+                                                    true -> xa_air_h2l_lower_rt_call(
+                                                        Ins,
+                                                        Dsts,
+                                                        OrigArgs,
+                                                        Args,
+                                                        Facts,
+                                                        Src,
+                                                        Attrs,
+                                                        Valtbl,
+                                                        Blocks,
+                                                        St0,
+                                                        Kmap,
+                                                        Dst,
+                                                        Ak1,
+                                                        Ak2
+                                                    );
+                                                    false -> xa_air_h2l_lower_arith_or_rt(
+                                                        Ins,
+                                                        Op,
+                                                        Dsts,
+                                                        OrigArgs,
+                                                        Args,
+                                                        Facts,
+                                                        Src,
+                                                        Attrs,
+                                                        Valtbl,
+                                                        Blocks,
+                                                        St0,
+                                                        Kmap,
+                                                        Dst,
+                                                        HasA0,
+                                                        HasA1,
+                                                        Ak0,
+                                                        Ak1
+                                                    )
+                                                end
                                             end
                                         end
                                     end

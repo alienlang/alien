@@ -1226,14 +1226,8 @@ inline std::string al_bytes_byte(int64_t b) { return std::string(1, static_cast<
         return xa_air_m4b_tmpl_reach(rest, visited, recs, als, bclo_tbl, index);
       } else if (al_is_null(start)) {
         const auto clo = al_if(al_string_eq_at(key, int64_t{0}, "rt_clo_"), [&]() { return xa_sb_get_val(key, bclo_tbl); }, [&]() { return nullptr; });
-        return xa_air_m4b_tmpl_reach(
-          al_if(al_is_null(clo), [&]() { return rest; }, [&]() { return al_cons(al_head(clo), rest); }),
-          xa_sb_put(key, true, visited),
-          recs,
-          als,
-          bclo_tbl,
-          index
-        );
+        const auto rest1 = al_if(al_is_null(clo), [&]() { return xa_air_rt_tramp_deps(key, rest); }, [&]() { return al_cons(al_head(clo), rest); });
+        return xa_air_m4b_tmpl_reach(rest1, xa_sb_put(key, true, visited), recs, als, bclo_tbl, index);
       } else {
         const auto deps = xa_air_m4b_tmpl_start_deps(index, start, rest);
         if (al_is_null(deps)) {
