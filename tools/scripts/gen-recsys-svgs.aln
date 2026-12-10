@@ -1,7 +1,7 @@
 #!/usr/bin/env alien-run
-;;; tools/scripts/gen-recsys-svgs.aln -- Generates mobile Light/Dark A100 RecSys/Tabular/GBDT/FP8/LN/HSTU SVGs.
+;;; tools/scripts/gen-recsys-svgs.aln -- Generates mobile Light/Dark A100/H100 ML/RecSys/Tabular/GBDT SVGs.
 ;;;
-;;; Emits up to 60 responsive Light/Dark panel SVGs under docs/assets/bench/:
+;;; Emits up to 64 responsive Light/Dark panel SVGs under docs/assets/bench/:
 ;;;   - ml-recsys-{1..4} (8, 386x416) from bench/ml/results_a100_recsys.json
 ;;;   - ml-tabular-{1..2} (4, 386x330) from bench/ml/results_a100_tabular.json
 ;;;   - ml-tabular-{3..4} (4, 386x330) from bench/ml/results_a100_recsys_cross.json
@@ -16,6 +16,7 @@
 ;;;   - ml-fp8-quant-{1..2} (4, 386x330) from bench/ml/results_a100_fp8_quant_fused.json
 ;;;   - ml-recsys-ln-{1..2} (4, 386x330) from bench/ml/results_a100_recsys_fused_ln.json
 ;;;   - ml-recsys-hstu-{1..2} (4, 386x330) from bench/ml/results_a100_recsys_hstu.json
+;;;   - ml-h100-{1..2} (4, 386x330) from bench/ml/results_msl_2xh100_sm90a_oss.json
 ;;; All badge ratios, win/tie/loss counts, and parity labels are derived dynamically from the JSONs.
 
 (import str :as s)
@@ -734,6 +735,69 @@
         (append (bresp/emit-pair bdir "ml-recsys-hstu-1" hp1)
                 (bresp/emit-pair bdir "ml-recsys-hstu-2" hp2))))))
 
+;; Reads a top-level JSON object map from path, failing closed on parse error or non-object root.
+(def- load-json-obj ((path str) (src str)) -> (map str any) (!fs-ro)
+  (let ((dec (j/decode (read-file path))))
+    (if (and (pairp dec) (eq (car dec) 'ok) (mapp (cdr dec)))
+      (cdr dec)
+      (error (cat "bad JSON object in " src)))))
+
+;; Extracts a validated nested JSON object map at key, failing closed when missing or non-map.
+(def- req-sub-map ((doc (map str any)) (src str) (key str)) -> (map str any)
+  (let ((v (get doc key)))
+    (if (mapp v)
+      v
+      (error (cat "missing or non-object '" key "' in " src)))))
+
+;; Builds 4 Light/Dark 386x330 panel SVGs from bench/ml/results_msl_2xh100_sm90a_oss.json when present.
+(def- build-h100-pairs ((root str) (bdir str)) -> (list (pair str str)) (!fs-ro)
+  (let ((hpath (sh/path-join root "bench/ml/results_msl_2xh100_sm90a_oss.json")))
+    (if (not (sh/file-p hpath))
+      nil
+      (let* ((src "results_msl_2xh100_sm90a_oss.json")
+             (doc (load-json-obj hpath src))
+             (s2 (req-sub-map doc src "suite2_serving_70b_tp2_nv18"))
+             (s3 (req-sub-map doc src "suite3_training_8b_fsdp2_nv18"))
+             (dec-plot (list (pick-cell s2 src "bf16_decode_B1_S512" "BF16 B1" "alien_ms_per_step" "pytorch_ms_per_step")
+                             (pick-cell s2 src "bf16_decode_B8_S512" "BF16 B8" "alien_ms_per_step" "pytorch_ms_per_step")
+                             (pick-cell s2 src "fp8_decode_B1_S512" "FP8 B1" "alien_ms_per_step" "pytorch_ms_per_step")
+                             (pick-cell s2 src "fp8_decode_B32_S512" "FP8 B32" "alien_ms_per_step" "pytorch_ms_per_step")))
+             (dec-b18 (list (pick-cell s2 src "bf16_decode_B1_S512" "a" "alien_ms_per_step" "pytorch_ms_per_step")
+                            (pick-cell s2 src "bf16_decode_B8_S512" "b" "alien_ms_per_step" "pytorch_ms_per_step")
+                            (pick-cell s2 src "fp8_decode_B1_S512" "c" "alien_ms_per_step" "pytorch_ms_per_step")
+                            (pick-cell s2 src "fp8_decode_B8_S512" "d" "alien_ms_per_step" "pytorch_ms_per_step")))
+             (dec-all (cons (pick-cell s2 src "bf16_decode_B32_S512" "e" "alien_ms_per_step" "pytorch_ms_per_step")
+                            (cons (pick-cell s2 src "fp8_decode_B32_S512" "f" "alien_ms_per_step" "pytorch_ms_per_step") dec-b18)))
+             (pref-all (list (pick-cell s2 src "bf16_prefill_S512" "a" "alien_ttft_ms" "pytorch_ttft_ms")
+                             (pick-cell s2 src "bf16_prefill_S2048" "b" "alien_ttft_ms" "pytorch_ttft_ms")
+                             (pick-cell s2 src "fp8_prefill_S512" "c" "alien_ttft_ms" "pytorch_ttft_ms")
+                             (pick-cell s2 src "fp8_prefill_S2048" "d" "alien_ttft_ms" "pytorch_ttft_ms")))
+             (trn-all (list (pick-cell s3 src "bf16_fsdp2_32L_S2048" "BF16 S2048" "alien_ms_per_step" "pytorch_ms_per_step")
+                            (pick-cell s3 src "bf16_fsdp2_32L_S4096" "BF16 S4096" "alien_ms_per_step" "pytorch_ms_per_step")
+                            (pick-cell s3 src "fp8_fsdp2_32L_S2048" "FP8 S2048" "alien_ms_per_step" "pytorch_ms_per_step")
+                            (pick-cell s3 src "fp8_fsdp2_32L_S4096" "FP8 S4096" "alien_ms_per_step" "pytorch_ms_per_step")))
+             (sb18 (rows-stats dec-b18 0.0 0.0 0 0 0))
+             (sall (rows-stats dec-all 0.0 0.0 0 0 0))
+             (sprf (rows-stats pref-all 0.0 0.0 0 0 0))
+             (strn (rows-stats trn-all 0.0 0.0 0 0 0))
+             (leg "Teal: Alien-ML · Amber: PyTorch 2.11")
+             (p1 (render-panel-u
+                   "2xH100 NV18: 70B TP2 Decode (ms)"
+                   "Alien-ML sm_90a 2xH100 70B TP2 decode latency vs PyTorch 2.11 torch.compile + CUDAGraph."
+                   leg "Lower is better (ms/step, S=512)" "ms" dec-plot
+                   (cat "B1/B8: " (fmt-x (at sb18 0)) "-" (fmt-x (at sb18 1)) " (" (fmt-wtl sb18) ")")
+                   (cat "All 6: " (fmt-x (at sall 0)) "-" (fmt-x (at sall 1)) " (" (fmt-wtl sall) ")")
+                   330 44.5))
+             (p2 (render-panel-u
+                   "2xH100 NV18: 8B FSDP2 Train (ms)"
+                   "Alien-ML sm_90a 2xH100 8B FSDP2 training step latency vs PyTorch 2.11 torch.compile."
+                   leg "Lower is better (ms/step, 32L)" "ms" trn-all
+                   (cat "Train: " (fmt-x (at strn 0)) "-" (fmt-x (at strn 1)) " (" (fmt-wtl strn) ")")
+                   (cat "Prefill: " (fmt-x (at sprf 0)) "-" (fmt-x (at sprf 1)) " (" (fmt-wtl sprf) ")")
+                   330 44.5)))
+        (append (bresp/emit-pair bdir "ml-h100-1" p1)
+                (bresp/emit-pair bdir "ml-h100-2" p2))))))
+
 ;; Converts a JSON array of result objects into a name -> object map.
 (def- index-rows ((arr any) (i i64) (n i64) (acc (map str any))) -> (map str any)
   (index-by arr "name" i n acc))
@@ -888,7 +952,7 @@
                         (append (bresp/emit-pair bdir "ml-recsys-3" p3)
                                 (bresp/emit-pair bdir "ml-recsys-4" p4))))))))
 
-;; Reads A100 RecSys/Tabular/GBDT/FP8/LN/HSTU JSONs and writes (or --check verifies) up to 60 SVGs.
+;; Reads A100/H100 ML/RecSys/Tabular/GBDT JSONs and writes (or --check verifies) up to 64 SVGs.
 (def xa-cli-main () -> i64 (!io !fs !fs-ro)
   (let* ((argv (sys-argv))
          (check-p (has-flag-p "--check" argv))
@@ -907,10 +971,11 @@
                                                                                                 (append (build-fullstack-pairs root bdir)
                                                                                                         (append (build-fp8-pairs root bdir)
                                                                                                                 (append (build-ln-pairs root bdir)
-                                                                                                                        (build-hstu-pairs root bdir)))))))))))))))
+                                                                                                                        (append (build-hstu-pairs root bdir)
+                                                                                                                                (build-h100-pairs root bdir))))))))))))))))
          (ntot (len pairs)))
     (sync-all! pairs check-p)
     (print (if check-p
-             (cat "[OK] All " (str ntot) " A100 RecSys/Tabular/GBDT/FullStack/FP8/LN/HSTU SVG charts are up to date.")
-             (cat "[OK] Generated " (str ntot) " A100 RecSys/Tabular/GBDT/FullStack/FP8/LN/HSTU Light/Dark SVG charts under docs/assets/bench/.")))
+             (cat "[OK] All " (str ntot) " A100/H100 ML/RecSys/Tabular/GBDT/FP8/LN/HSTU SVG charts are up to date.")
+             (cat "[OK] Generated " (str ntot) " A100/H100 ML/RecSys/Tabular/GBDT/FP8/LN/HSTU Light/Dark SVG charts under docs/assets/bench/.")))
     0))
