@@ -579,6 +579,53 @@ static const char RT_FP8_AUX_SM80_PTX[] =
     "  ret;\n"
     "}\n"
     "\n"
+    ".visible .entry alien_fp8_quant_bf16_vec(\n"
+    "    .param .u64 p_src,\n"
+    "    .param .u64 p_dst,\n"
+    "    .param .u64 p_scale,\n"
+    "    .param .s64 p_n\n"
+    ") {\n"
+    "  .reg .u64 src, dst, sc_p, n, nv, idx, stride, addr, off, t_al0, t_al1, t_al2;\n"
+    "  .reg .s64 s_t;\n"
+    "  .reg .u32 tx, bx, gdx, r0, r1, r2, r3, u0, u1, o0, o1;\n"
+    "  .reg .b16 h0, h1, h2, h3;\n"
+    "  .reg .f32 f0, f1, sc;\n"
+    "  .reg .pred p, p_sc;\n"
+    "\n"
+    "  ld.param.u64 src, [p_src];\n"
+    "  ld.param.u64 dst, [p_dst];\n"
+    "  ld.param.u64 sc_p, [p_scale];\n"
+    "  ld.param.s64 s_t, [p_n];\n"
+    "  max.s64 s_t, s_t, 0;\n"
+    "  mov.b64 n, s_t;\n"
+    "  setp.ne.u64 p_sc, sc_p, 0;\n"
+    "  mov.f32 sc, 0f3f800000;\n"
+    "  @p_sc ld.global.f32 sc, [sc_p];\n"
+    "\n"
+    "  mov.u32 tx, %tid.x;\n"
+    "  mov.u32 bx, %ctaid.x;\n"
+    "  mov.u32 gdx, %nctaid.x;\n"
+    "  cvt.u64.u32 idx, tx;\n"
+    "  mad.wide.u32 idx, bx, 256, idx;\n"
+    "  mul.wide.u32 stride, gdx, 256;\n"
+    "\n"
+    "L_QBF_SCALAR:\n"
+    "  setp.lt.u64 p, idx, n;\n"
+    "  @!p bra L_QBF_DONE;\n"
+    "  shl.b64 off, idx, 1;\n"
+    "  add.u64 addr, src, off;\n"
+    "  ld.global.u16 h0, [addr];\n"
+    "  cvt.u32.u16 u0, h0; shl.b32 u0, u0, 16; mov.b32 f0, u0;\n"
+    "  @p_sc mul.rn.f32 f0, f0, sc;\n"
+    "  call (o0), _sw_f32_to_e4m3, (f0);\n"
+    "  add.u64 addr, dst, idx;\n"
+    "  st.global.u8 [addr], o0;\n"
+    "  add.u64 idx, idx, stride;\n"
+    "  bra L_QBF_SCALAR;\n"
+    "L_QBF_DONE:\n"
+    "  ret;\n"
+    "}\n"
+    "\n"
     ".visible .entry alien_fp8_post_epilogue(\n"
     "    .param .u64 p_in,\n"
     "    .param .u64 p_c,\n"
@@ -1123,6 +1170,87 @@ static const char RT_FP8_AUX_SM89_PTX[] =
     "  ret;\n"
     "}\n"
     "\n"
+    ".visible .entry alien_fp8_quant_bf16_vec(\n"
+    "    .param .u64 p_src,\n"
+    "    .param .u64 p_dst,\n"
+    "    .param .u64 p_scale,\n"
+    "    .param .s64 p_n\n"
+    ") {\n"
+    "  .reg .u64 src, dst, sc_p, n, nv, idx, stride, addr, off, t_al0, t_al1, t_al2;\n"
+    "  .reg .s64 s_t;\n"
+    "  .reg .u32 tx, bx, gdx, r0, r1, r2, r3, u0, u1, o0, o1;\n"
+    "  .reg .b16 h0, h1, h2, h3;\n"
+    "  .reg .f32 f0, f1, sc;\n"
+    "  .reg .pred p, p_sc;\n"
+    "\n"
+    "  ld.param.u64 src, [p_src];\n"
+    "  ld.param.u64 dst, [p_dst];\n"
+    "  ld.param.u64 sc_p, [p_scale];\n"
+    "  ld.param.s64 s_t, [p_n];\n"
+    "  max.s64 s_t, s_t, 0;\n"
+    "  mov.b64 n, s_t;\n"
+    "  setp.ne.u64 p_sc, sc_p, 0;\n"
+    "  mov.f32 sc, 0f3f800000;\n"
+    "  @p_sc ld.global.f32 sc, [sc_p];\n"
+    "\n"
+    "  mov.u32 tx, %tid.x;\n"
+    "  mov.u32 bx, %ctaid.x;\n"
+    "  mov.u32 gdx, %nctaid.x;\n"
+    "  cvt.u64.u32 idx, tx;\n"
+    "  mad.wide.u32 idx, bx, 256, idx;\n"
+    "  mul.wide.u32 stride, gdx, 256;\n"
+    "\n"
+    "  and.b64 t_al0, src, 15;\n"
+    "  and.b64 t_al1, dst, 7;\n"
+    "  and.b64 t_al2, n, 7;\n"
+    "  or.b64 t_al0, t_al0, t_al1;\n"
+    "  or.b64 t_al0, t_al0, t_al2;\n"
+    "  setp.ne.u64 p, t_al0, 0;\n"
+    "  @p bra L_QBF_SCALAR;\n"
+    "  shr.b64 nv, n, 3;\n"
+    "L_QBF_VEC_LOOP:\n"
+    "  setp.lt.u64 p, idx, nv;\n"
+    "  @!p bra L_QBF_DONE;\n"
+    "  shl.b64 off, idx, 4;\n"
+    "  add.u64 addr, src, off;\n"
+    "  ld.global.v4.b32 {r0, r1, r2, r3}, [addr];\n"
+    "  shl.b32 u0, r0, 16; and.b32 u1, r0, 0xffff0000; mov.b32 f0, u0; mov.b32 f1, u1;\n"
+    "  @p_sc mul.rn.f32 f0, f0, sc; @p_sc mul.rn.f32 f1, f1, sc;\n"
+    "  cvt.rn.satfinite.e4m3x2.f32 h0, f1, f0;\n"
+    "  shl.b32 u0, r1, 16; and.b32 u1, r1, 0xffff0000; mov.b32 f0, u0; mov.b32 f1, u1;\n"
+    "  @p_sc mul.rn.f32 f0, f0, sc; @p_sc mul.rn.f32 f1, f1, sc;\n"
+    "  cvt.rn.satfinite.e4m3x2.f32 h1, f1, f0;\n"
+    "  shl.b32 u0, r2, 16; and.b32 u1, r2, 0xffff0000; mov.b32 f0, u0; mov.b32 f1, u1;\n"
+    "  @p_sc mul.rn.f32 f0, f0, sc; @p_sc mul.rn.f32 f1, f1, sc;\n"
+    "  cvt.rn.satfinite.e4m3x2.f32 h2, f1, f0;\n"
+    "  shl.b32 u0, r3, 16; and.b32 u1, r3, 0xffff0000; mov.b32 f0, u0; mov.b32 f1, u1;\n"
+    "  @p_sc mul.rn.f32 f0, f0, sc; @p_sc mul.rn.f32 f1, f1, sc;\n"
+    "  cvt.rn.satfinite.e4m3x2.f32 h3, f1, f0;\n"
+    "  mov.b32 o0, {h0, h1};\n"
+    "  mov.b32 o1, {h2, h3};\n"
+    "  shl.b64 off, idx, 3;\n"
+    "  add.u64 addr, dst, off;\n"
+    "  st.global.v2.b32 [addr], {o0, o1};\n"
+    "  add.u64 idx, idx, stride;\n"
+    "  bra L_QBF_VEC_LOOP;\n"
+    "L_QBF_SCALAR:\n"
+    "  setp.lt.u64 p, idx, n;\n"
+    "  @!p bra L_QBF_DONE;\n"
+    "  shl.b64 off, idx, 1;\n"
+    "  add.u64 addr, src, off;\n"
+    "  ld.global.u16 h0, [addr];\n"
+    "  cvt.u32.u16 u0, h0; shl.b32 u0, u0, 16; mov.b32 f0, u0;\n"
+    "  @p_sc mul.rn.f32 f0, f0, sc;\n"
+    "  cvt.rn.satfinite.e4m3x2.f32 h0, f0, f0;\n"
+    "  cvt.u32.u16 o0, h0;\n"
+    "  add.u64 addr, dst, idx;\n"
+    "  st.global.u8 [addr], o0;\n"
+    "  add.u64 idx, idx, stride;\n"
+    "  bra L_QBF_SCALAR;\n"
+    "L_QBF_DONE:\n"
+    "  ret;\n"
+    "}\n"
+    "\n"
     ".visible .entry alien_fp8_post_epilogue(\n"
     "    .param .u64 p_in,\n"
     "    .param .u64 p_c,\n"
@@ -1505,6 +1633,7 @@ typedef struct {
     CUmodule aux_mod;
     CUfunction fn_transpose_u8;
     CUfunction fn_dequant_f32;
+    CUfunction fn_quant_bf16_vec;
     CUfunction fn_post_epilogue;
     CUresult (*fn_stream_is_capturing)(CUstream, int *);
     CUresult (*fn_stream_get_capture_info_v2)(CUstream, int *, uint64_t *, void *, void *, size_t *);
@@ -1785,6 +1914,7 @@ static inline bool rt_fp8_lt_engine_init(RtState *st, RtFp8LtEngine *eng, char *
     }
     if (st->cu.cuModuleGetFunction(&eng->fn_transpose_u8, eng->aux_mod, "alien_fp8_transpose_u8") != CUDA_SUCCESS ||
         st->cu.cuModuleGetFunction(&eng->fn_dequant_f32, eng->aux_mod, "alien_fp8_dequant_to_f32") != CUDA_SUCCESS ||
+        st->cu.cuModuleGetFunction(&eng->fn_quant_bf16_vec, eng->aux_mod, "alien_fp8_quant_bf16_vec") != CUDA_SUCCESS ||
         st->cu.cuModuleGetFunction(&eng->fn_post_epilogue, eng->aux_mod, "alien_fp8_post_epilogue") != CUDA_SUCCESS) {
         if (errbuf && errsz) snprintf(errbuf, errsz, "rt_fp8_lt_engine_init: missing auxiliary PTX kernel entry");
         rt_fp8_lt_engine_free(st, eng);
@@ -2212,6 +2342,26 @@ static inline bool rt_fp8_launch_dequant_f32(RtState *st, RtFp8LtEngine *eng, CU
         rt_cgraph_mark_failed(st);
         if (ec) strcpy(ec, "ERR_CUDA");
         if (eb && ez) snprintf(eb, ez, "alien_fp8_dequant_to_f32 launch failed: CUresult=%d", (int)cr);
+        return false;
+    }
+    return true;
+}
+
+static inline bool rt_fp8_launch_quant_bf16_vec(RtState *st, RtFp8LtEngine *eng, CUstream stream,
+                                                CUdeviceptr src, CUdeviceptr dst, CUdeviceptr scale_inv,
+                                                int64_t n, char *ec, char *eb, size_t ez) {
+    bool use_vec = (eng->cc_major > 8 || (eng->cc_major == 8 && eng->cc_minor >= 9)) &&
+                   ((n & 7) == 0) && ((src & 15) == 0) && ((dst & 7) == 0);
+    int64_t work = use_vec ? (n >> 3) : n;
+    int64_t blocks = (work + 255) / 256;
+    if (blocks > 65535) blocks = 65535;
+    if (blocks < 1) blocks = 1;
+    void *params[] = {&src, &dst, &scale_inv, &n};
+    CUresult cr = st->cu.cuLaunchKernel(eng->fn_quant_bf16_vec, (unsigned)blocks, 1, 1, 256, 1, 1, 0, stream, params, NULL);
+    if (cr != CUDA_SUCCESS) {
+        rt_cgraph_mark_failed(st);
+        if (ec) strcpy(ec, "ERR_CUDA");
+        if (eb && ez) snprintf(eb, ez, "alien_fp8_quant_bf16_vec launch failed: CUresult=%d", (int)cr);
         return false;
     }
     return true;

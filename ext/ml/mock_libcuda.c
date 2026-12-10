@@ -23,6 +23,13 @@
 #define MOCK_FUNC_ATTR_MAX_DYNAMIC_SMEM 8
 #define MOCK_DEFAULT_MAX_DYNAMIC_SMEM 49152
 #define MOCK_SM80_MAX_DYNAMIC_SMEM 166912
+#define MOCK_SM90_MAX_DYNAMIC_SMEM 232448
+
+static int mock_max_dynamic_smem(void) {
+    const char *env_maj = getenv("ALIEN_ML_MOCK_CC_MAJOR");
+    int maj = (env_maj && env_maj[0] != '\0') ? (int)strtol(env_maj, NULL, 10) : 8;
+    return (maj >= 9) ? MOCK_SM90_MAX_DYNAMIC_SMEM : MOCK_SM80_MAX_DYNAMIC_SMEM;
+}
 #define MOCK_STREAM_NON_BLOCKING 1u
 #define MOCK_CAPTURE_MAX_PARAMS 32
 
@@ -1339,7 +1346,7 @@ CUresult cuDeviceGetAttribute(int *pi, int attrib, CUdevice dev) {
     } else if (attrib == CU_DEVICE_ATTRIBUTE_MAX_SHARED_MEMORY_PER_BLOCK) {
         *pi = MOCK_DEFAULT_MAX_DYNAMIC_SMEM;
     } else if (attrib == CU_DEVICE_ATTRIBUTE_MAX_SHARED_MEMORY_PER_BLOCK_OPTIN) {
-        *pi = MOCK_SM80_MAX_DYNAMIC_SMEM;
+        *pi = mock_max_dynamic_smem();
     } else {
         *pi = 0;
     }
@@ -1626,7 +1633,7 @@ CUresult cuFuncGetAttribute(int *pi, int attrib, CUfunction hfunc) {
         const char *env_s = getenv("ALIEN_ML_MOCK_STATIC_SMEM");
         if (env_s && env_s[0] != '\0') {
             long v = strtol(env_s, NULL, 10);
-            if (v >= 0 && v <= MOCK_SM80_MAX_DYNAMIC_SMEM) {
+            if (v >= 0 && v <= mock_max_dynamic_smem()) {
                 *pi = (int)v;
                 return CUDA_SUCCESS;
             }
@@ -1647,7 +1654,7 @@ CUresult cuFuncSetAttribute(CUfunction hfunc, int attrib, int value) {
         return CUDA_ERROR_INVALID_VALUE;
     }
     if (attrib == MOCK_FUNC_ATTR_MAX_DYNAMIC_SMEM) {
-        if (value < 0 || value > MOCK_SM80_MAX_DYNAMIC_SMEM) {
+        if (value < 0 || value > mock_max_dynamic_smem()) {
             return CUDA_ERROR_INVALID_VALUE;
         }
         hfunc->max_dynamic_smem = value;
