@@ -172,8 +172,7 @@
   (def- f16-range-ok-p ((v f64)) -> bool
     (and (f64-finite-p v)
          (not (f64> v 65504.0))
-         (not (f64< v -65504.0))
-         (f64-finite-p (bc/bits-to-f16 (bc/f16-to-bits v)))))
+         (not (f64< v -65504.0))))
 
   ;; Validates that all elements of f32-vec v fit finitely in IEEE-754 f16 (|v| <= 65504.0).
   (def- f32v-f16-range-p ((v f32-vec) (i i64) (n i64)) -> bool
@@ -182,8 +181,23 @@
       ((not (f16-range-ok-p (at v i))) nil)
       (t (f32v-f16-range-p v (fx+ i 1) n))))
 
-  ;; Quantizes layers [idx, nl) in O(N) time with fail-closed NaN/Inf and f16 bias range checks.
-  (def- pack-layers-go ((idx i64) (nl i64) (d i64) (bits i64) (hb bool) (f16-b bool)
+  ;; True when v is finite and stays finite after rounding to activation dtype `dt`.
+  ;; For bf16, IEEE RNE overflows at |v| >= 0x7F7F8000 (3.39617752923046e38); f64</f64> also reject NaN/Inf.
+  (def- dt-range-ok-p ((dt sym) (v f64)) -> bool
+    (cond
+      ((eq dt 'bf16) (and (f64< v 3.39617752923046e38) (f64> v -3.39617752923046e38)))
+      ((eq dt 'f16) (f16-range-ok-p v))
+      (t (f64-finite-p v))))
+
+  ;; Validates that all elements of f32-vec v fit finitely in activation dtype `dt`.
+  (def- f32v-dt-range-p ((v f32-vec) (dt sym) (i i64) (n i64)) -> bool
+    (cond
+      ((fx>= i n) t)
+      ((not (dt-range-ok-p dt (at v i))) nil)
+      (t (f32v-dt-range-p v dt (fx+ i 1) n))))
+
+  ;; Quantizes layers [idx, nl) in O(N) time with fail-closed NaN/Inf and f16/bf16 bias range checks.
+  (def- pack-layers-go ((idx i64) (nl i64) (d i64) (bits i64) (hb bool) (dt sym)
                         (ws (list f32-vec)) (bs (list f32-vec))
                         (acc (list DcnQuantLayer))) -> (list DcnQuantLayer)
     (cond
@@ -202,9 +216,12 @@
               (_bf
                 (cond
                   ((not hb) t)
-                  (f16-b
+                  ((eq dt 'f16)
                    (if (f32v-f16-range-p bv 0 d) t
                      (error "dcn-quant-pack-stack-from-fp32: bias exceeds f16 range (|b| > 65504.0) or non-finite")))
+                  ((eq dt 'bf16)
+                   (if (f32v-dt-range-p bv 'bf16 0 d) t
+                     (error "dcn-quant-pack-stack-from-fp32: bias exceeds bf16 range or non-finite")))
                   ((f32v-finite-p bv 0 d) t)
                   (t (error "dcn-quant-pack-stack-from-fp32: non-finite (NaN/Inf) bias"))))
               (pk (if (fx= bits 4)
@@ -212,10 +229,10 @@
                     (qmlp/quant-mlp-int8-pack-f32 wv d d)))
               (ly (make-dcnquantlayer (qmlp/quantmlppack-qbytes pk)
                                       (qmlp/quantmlppack-qparams pk) bv bits d)))
-         (pack-layers-go (fx+ idx 1) nl d bits hb f16-b (cdr ws) (if hb (cdr bs) bs)
+         (pack-layers-go (fx+ idx 1) nl d bits hb dt (cdr ws) (if hb (cdr bs) bs)
                          (cons ly acc))))))
 
-  ;; Quantizes an L-layer FP32 DCN-V2 stack in O(N) linear time, failing closed on NaN/Inf or f16 bias overflow.
+  ;; Quantizes an L-layer FP32 DCN-V2 stack in O(N) linear time, failing closed on NaN/Inf or f16/bf16 bias overflow.
   (def dcn-quant-pack-stack-from-fp32 ((cfg DcnQuantCfg) (ws (list f32-vec))
                                        (bs (list f32-vec))) -> DcnQuantStack
     (let* ((_ok (check-cfg! "dcn-quant-pack-stack-from-fp32" cfg))
@@ -223,7 +240,7 @@
            (_nb (if (or hb (null bs)) t
                   (error "dcn-quant-pack-stack-from-fp32: bias list must be empty when has-bias is nil")))
            (lys (pack-layers-go 0 (dcnquantcfg-layers cfg) (dcnquantcfg-d cfg)
-                                (dcnquantcfg-bits cfg) hb (eq (dcnquantcfg-dt cfg) 'f16)
+                                (dcnquantcfg-bits cfg) hb (dcnquantcfg-dt cfg)
                                 ws bs nil))
            (stats (dcn-quant-memory-stats cfg)))
       (make-dcnquantstack cfg lys stats)))
@@ -271,43 +288,22 @@
           (cat "  setp.lt.and.u64 %p_bad, " b-ptr ", %pw0, %p_bad;")
           "  @%p_bad trap;"))
 
-  ;; Emits strict 719 prologue traps (1<=M<=65535, 1<=D<=65536, grid, lens, aligns, p_out non-overlap).
+  ;; Emits strict 719 prologue traps (1<=M<=65535, 1<=D<=65536, grid, lens, aligns, NULLs, p_out non-overlap).
   (def- ptx-prologue ((bits i64) (dt sym)) -> (list str)
-    (let ((al-mask (if (eq dt 'f32) "3" "1"))
-          (eb-sh (if (eq dt 'f32) "2" "1"))
-          (rb-line (if (fx= bits 4)
+    (let ((rb-line (if (fx= bits 4)
                      "  add.u32 %rb, %D, 1; shr.u32 %rb, %rb, 1;"
-                     "  mov.u32 %rb, %D;")))
+                     "  mov.u32 %rb, %D;"))
+          (tail-chk
+            (if (eq dt 'f32)
+              "  and.b64 %t64, %pqp, 7; setp.ne.u64 %p_bad, %t64, 0; @%p_bad trap;\n  and.b64 %t64, %px0, 3; setp.ne.u64 %p_bad, %t64, 0; @%p_bad trap;\n  and.b64 %t64, %pxl, 3; setp.ne.u64 %p_bad, %t64, 0; @%p_bad trap;\n  and.b64 %t64, %pout, 3; setp.ne.u64 %p_bad, %t64, 0; @%p_bad trap;\n  setp.eq.u64 %p_bad, %px0, 0; @%p_bad trap;\n  setp.eq.u64 %p_bad, %pxl, 0; @%p_bad trap;\n  setp.eq.u64 %p_bad, %pw, 0; @%p_bad trap;\n  setp.eq.u64 %p_bad, %pqp, 0; @%p_bad trap;\n  setp.eq.u64 %p_bad, %pout, 0; @%p_bad trap;\n  and.b32 %u0, %flags, 1; setp.ne.u32 %p_has_b, %u0, 0;\n  @!%p_has_b bra L_CHK_DONE;\n  ld.param.u64 %plen, [p_bias_len]; cvt.u64.u32 %t64, %D;\n  setp.lt.u64 %p_bad, %plen, %t64; @%p_bad trap;\n  and.b64 %t64, %pbias, 3; setp.ne.u64 %p_bad, %t64, 0; @%p_bad trap;\n  setp.eq.u64 %p_bad, %pbias, 0; @%p_bad trap;\n  cvt.u64.u32 %t64, %D; shl.b64 %t64, %t64, 2;"
+              "  and.b64 %t64, %pqp, 7; setp.ne.u64 %p_bad, %t64, 0; @%p_bad trap;\n  and.b64 %t64, %px0, 1; setp.ne.u64 %p_bad, %t64, 0; @%p_bad trap;\n  and.b64 %t64, %pxl, 1; setp.ne.u64 %p_bad, %t64, 0; @%p_bad trap;\n  and.b64 %t64, %pout, 1; setp.ne.u64 %p_bad, %t64, 0; @%p_bad trap;\n  setp.eq.u64 %p_bad, %px0, 0; @%p_bad trap;\n  setp.eq.u64 %p_bad, %pxl, 0; @%p_bad trap;\n  setp.eq.u64 %p_bad, %pw, 0; @%p_bad trap;\n  setp.eq.u64 %p_bad, %pqp, 0; @%p_bad trap;\n  setp.eq.u64 %p_bad, %pout, 0; @%p_bad trap;\n  and.b32 %u0, %flags, 1; setp.ne.u32 %p_has_b, %u0, 0;\n  @!%p_has_b bra L_CHK_DONE;\n  ld.param.u64 %plen, [p_bias_len]; cvt.u64.u32 %t64, %D;\n  setp.lt.u64 %p_bad, %plen, %t64; @%p_bad trap;\n  and.b64 %t64, %pbias, 1; setp.ne.u64 %p_bad, %t64, 0; @%p_bad trap;\n  setp.eq.u64 %p_bad, %pbias, 0; @%p_bad trap;\n  cvt.u64.u32 %t64, %D; shl.b64 %t64, %t64, 1;")))
       (append
-        (list "  mov.u32 %u0, %ntid.x; setp.ne.u32 %p_bad, %u0, 128; @%p_bad trap;"
-              "  mov.u32 %u0, %ntid.y; setp.ne.u32 %p_bad, %u0, 1; @%p_bad trap;"
-              "  mov.u32 %u0, %ntid.z; setp.ne.u32 %p_bad, %u0, 1; @%p_bad trap;"
-              "  mov.u32 %u0, %nctaid.z; setp.ne.u32 %p_bad, %u0, 1; @%p_bad trap;"
-              "  ld.param.u64 %px0, [p_x0];"
-              "  ld.param.u64 %pxl, [p_xl];"
-              "  ld.param.u64 %pw, [p_w];"
-              "  ld.param.u64 %pqp, [p_qp];"
-              "  ld.param.u64 %pbias, [p_bias];"
-              "  ld.param.u64 %pout, [p_out];"
-              "  ld.param.u32 %M, [p_M];"
-              "  ld.param.u32 %D, [p_D];"
-              "  ld.param.u32 %flags, [p_flags];"
-              "  setp.eq.u32 %p_bad, %M, 0; @%p_bad trap;"
-              "  setp.gt.u32 %p_bad, %M, 65535; @%p_bad trap;"
-              "  setp.eq.u32 %p_bad, %D, 0; @%p_bad trap;"
-              "  setp.gt.u32 %p_bad, %D, 65536; @%p_bad trap;"
-              "  setp.gt.u32 %p_bad, %flags, 1; @%p_bad trap;"
-              "  add.u32 %u0, %D, 7; shr.u32 %u0, %u0, 3;"
-              "  mov.u32 %u1, %nctaid.x; setp.ne.u32 %p_bad, %u1, %u0; @%p_bad trap;"
-              "  mov.u32 %u1, %nctaid.y; setp.ne.u32 %p_bad, %u1, %M; @%p_bad trap;"
+        (list "  mov.u32 %u0, %ntid.x; setp.ne.u32 %p_bad, %u0, 128; @%p_bad trap;\n  mov.u32 %u0, %ntid.y; setp.ne.u32 %p_bad, %u0, 1; @%p_bad trap;\n  mov.u32 %u0, %ntid.z; setp.ne.u32 %p_bad, %u0, 1; @%p_bad trap;\n  mov.u32 %u0, %nctaid.z; setp.ne.u32 %p_bad, %u0, 1; @%p_bad trap;\n  ld.param.u64 %px0, [p_x0];\n  ld.param.u64 %pxl, [p_xl];\n  ld.param.u64 %pw, [p_w];\n  ld.param.u64 %pqp, [p_qp];\n  ld.param.u64 %pbias, [p_bias];\n  ld.param.u64 %pout, [p_out];\n  ld.param.u32 %M, [p_M];\n  ld.param.u32 %D, [p_D];\n  ld.param.u32 %flags, [p_flags];\n  setp.eq.u32 %p_bad, %M, 0; @%p_bad trap;\n  setp.gt.u32 %p_bad, %M, 65535; @%p_bad trap;\n  setp.eq.u32 %p_bad, %D, 0; @%p_bad trap;\n  setp.gt.u32 %p_bad, %D, 65536; @%p_bad trap;\n  setp.gt.u32 %p_bad, %flags, 1; @%p_bad trap;\n  add.u32 %u0, %D, 7; shr.u32 %u0, %u0, 3;\n  mov.u32 %u1, %nctaid.x; setp.ne.u32 %p_bad, %u1, %u0; @%p_bad trap;\n  mov.u32 %u1, %nctaid.y; setp.ne.u32 %p_bad, %u1, %M; @%p_bad trap;"
               rb-line
-              "  mul.wide.u32 %t64, %M, %D;"
-              "  ld.param.u64 %plen, [p_x0_len]; setp.lt.u64 %p_bad, %plen, %t64; @%p_bad trap;"
-              "  ld.param.u64 %plen, [p_xl_len]; setp.lt.u64 %p_bad, %plen, %t64; @%p_bad trap;"
-              "  ld.param.u64 %plen, [p_out_len]; setp.lt.u64 %p_bad, %plen, %t64; @%p_bad trap;"
-              (cat "  shl.b64 %t64b, %t64, " eb-sh ";")
-              "  add.u64 %pw0, %pout, %t64b;"
-              "  setp.lt.u64 %p_bad, %pw0, %pout; @%p_bad trap;")
+              "  mul.wide.u32 %t64, %M, %D;\n  ld.param.u64 %plen, [p_x0_len]; setp.lt.u64 %p_bad, %plen, %t64; @%p_bad trap;\n  ld.param.u64 %plen, [p_xl_len]; setp.lt.u64 %p_bad, %plen, %t64; @%p_bad trap;\n  ld.param.u64 %plen, [p_out_len]; setp.lt.u64 %p_bad, %plen, %t64; @%p_bad trap;"
+              (if (eq dt 'f32)
+                "  shl.b64 %t64b, %t64, 2;\n  add.u64 %pw0, %pout, %t64b;\n  setp.lt.u64 %p_bad, %pw0, %pout; @%p_bad trap;"
+                "  shl.b64 %t64b, %t64, 1;\n  add.u64 %pw0, %pout, %t64b;\n  setp.lt.u64 %p_bad, %pw0, %pout; @%p_bad trap;"))
         (ptx-no-overlap "%px0" "%t64b")
         (ptx-no-overlap "%pxl" "%t64b")
         (list "  ld.param.u64 %plen, [p_w_len]; mul.wide.u32 %t64, %D, %rb;"
@@ -317,16 +313,7 @@
               "  setp.lt.u64 %p_bad, %plen, %t64; @%p_bad trap;"
               "  shl.b64 %t64, %t64, 2;")
         (ptx-no-overlap "%pqp" "%t64")
-        (list "  and.b64 %t64, %pqp, 7; setp.ne.u64 %p_bad, %t64, 0; @%p_bad trap;"
-              (cat "  and.b64 %t64, %px0, " al-mask "; setp.ne.u64 %p_bad, %t64, 0; @%p_bad trap;")
-              (cat "  and.b64 %t64, %pxl, " al-mask "; setp.ne.u64 %p_bad, %t64, 0; @%p_bad trap;")
-              (cat "  and.b64 %t64, %pout, " al-mask "; setp.ne.u64 %p_bad, %t64, 0; @%p_bad trap;")
-              "  and.b32 %u0, %flags, 1; setp.ne.u32 %p_has_b, %u0, 0;"
-              "  @!%p_has_b bra L_CHK_DONE;"
-              "  ld.param.u64 %plen, [p_bias_len]; cvt.u64.u32 %t64, %D;"
-              "  setp.lt.u64 %p_bad, %plen, %t64; @%p_bad trap;"
-              (cat "  and.b64 %t64, %pbias, " al-mask "; setp.ne.u64 %p_bad, %t64, 0; @%p_bad trap;")
-              (cat "  cvt.u64.u32 %t64, %D; shl.b64 %t64, %t64, " eb-sh ";"))
+        (list tail-chk)
         (ptx-no-overlap "%pbias" "%t64")
         (list "L_CHK_DONE:"))))
 
@@ -642,16 +629,21 @@
   ;; 5. Exact CPU FP64 Multi-Layer Dequantized Reference
   ;; ---------------------------------------------------------------------------
 
-  ;; Rounds f64 value through activation dtype (`bf16` or `f16`; `f32` is preserved).
+  ;; Rounds f64 value through activation dtype (`bf16` or `f16`; `f32` is preserved; NaN/Inf stay non-finite).
   (def- round-dt ((dt sym) (v f64)) -> f64
     (cond
       ((eq dt 'f32) v)
       ((eq dt 'f16) (bc/bits-to-f16 (bc/f16-to-bits v)))
       (t
        (let* ((u (bc/f32-to-bits v))
-              (r (fx+ 32767 (fxand (fxshr u 16) 1)))
-              (b (fxand (fx+ u r) 4294901760)))
-         (bc/bits-to-f32 b)))))
+              (au (fxand u 2147483647)))
+         (cond
+           ((fx> au 2139095040) (bc/bits-to-f32 2143289344))
+           ((fx= au 2139095040) (bc/bits-to-f32 u))
+           (t
+            (let* ((r (fx+ 32767 (fxand (fxshr u 16) 1)))
+                   (b (fxand (fx+ u r) 4294901760)))
+              (bc/bits-to-f32 b))))))))
 
   ;; Reads one quantized weight element (u4 or u8) as f64.
   (def- read-q-elem ((qb u8-vec) (base i64) (k i64) (bits i64)) -> f64
@@ -697,12 +689,41 @@
              (nxt (eval-dcn-layer! x0 cur (car lys) m d dt hb 0 0 buf)))
         (eval-dcn-stack x0 nxt (cdr lys) m d dt hb))))
 
-  ;; Converts f32-vec to f64-vec rounded through dt, failing closed on non-finite inputs.
+  ;; Validates every packed DcnQuantLayer matches cfg shape, bitwidth, finite qparams, and bias range.
+  (def- validate-layers! ((lys (list DcnQuantLayer)) (bits i64) (d i64) (dt sym) (hb bool)) -> bool
+    (if (null lys)
+      t
+      (let* ((ly (car lys))
+             (rb (dcn-quant-row-bytes bits d))
+             (qp (dcnquantlayer-qparams ly))
+             (bv (dcnquantlayer-bias ly)))
+        (cond
+          ((not (fx= (dcnquantlayer-bits ly) bits))
+           (error "dcn-quant-cpu-fp64-ref: layer bits mismatch"))
+          ((not (fx= (dcnquantlayer-d ly) d))
+           (error "dcn-quant-cpu-fp64-ref: layer D mismatch"))
+          ((not (fx= (len (dcnquantlayer-w-q ly)) (fx* d rb)))
+           (error "dcn-quant-cpu-fp64-ref: layer w-q length mismatch"))
+          ((not (fx= (len qp) (fx* d 2)))
+           (error "dcn-quant-cpu-fp64-ref: layer qparams length mismatch"))
+          ((not (f32v-finite-p qp 0 (fx* d 2)))
+           (error "dcn-quant-cpu-fp64-ref: non-finite layer qparams"))
+          ((and hb (not (fx= (len bv) d)))
+           (error "dcn-quant-cpu-fp64-ref: layer bias length mismatch"))
+          ((and hb (not (f32v-dt-range-p bv dt 0 d)))
+           (error "dcn-quant-cpu-fp64-ref: layer bias exceeds activation dtype range or non-finite"))
+          (t (validate-layers! (cdr lys) bits d dt hb))))))
+
+  ;; Converts f32-vec to f64-vec rounded through dt, failing closed on non-finite or dtype-overflowing inputs.
   (def- f32v-to-f64v! ((src f32-vec) (dt sym) (i i64) (n i64) (dst !f64-vec)) -> !f64-vec
     (if (fx>= i n) dst
       (let* ((v (at src i))
-             (_ok (if (f64-finite-p v) t (error "dcn-quant-cpu-fp64-ref: non-finite x0")))
-             ((d1 !f64-vec) (put dst i (round-dt dt v))))
+             (rv (round-dt dt v))
+             (_ok (if (and (f64-finite-p v) (f64-finite-p rv)
+                           (or (not (eq dt 'f16)) (and (not (f64> v 65504.0)) (not (f64< v -65504.0)))))
+                    t
+                    (error "dcn-quant-cpu-fp64-ref: non-finite or out-of-range x0")))
+             ((d1 !f64-vec) (put dst i rv)))
         (f32v-to-f64v! src dt (fx+ i 1) n d1))))
 
   ;; Exact CPU FP64 multi-layer reference for a packed DcnQuantStack and input x0 [M, D].
@@ -716,6 +737,7 @@
            (lys (dcnquantstack-layers st))
            (_ll (if (fx= (length lys) (dcnquantcfg-layers c)) t
                   (error "dcn-quant-cpu-fp64-ref: layer count mismatch")))
+           (_vl (validate-layers! lys (dcnquantcfg-bits c) d dt hb))
            ((xbuf !f64-vec) (f64-vec-make md 0.0))
            (x0 (f32v-to-f64v! x0-f32 dt 0 md xbuf)))
       (eval-dcn-stack x0 x0 lys m d dt hb))))
