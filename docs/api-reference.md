@@ -2647,23 +2647,23 @@ Pure lexical path manipulation and directory confinement (`100% pure`, `--caps n
 
 Pure JSON Lines (JSONL) parser and formatter (`--caps none` compatible, depends on `json`).
 
-- **[`parse-lines`](../lib/jsonl.aln#L46):**
+- **[`parse-lines`](../lib/jsonl.aln#L67):**
   - **Signature:** `(parse-lines text)`
   - **Cap:** `pure`
   - **Description:** Parse newline-delimited JSON into `(cons t records)` or `(cons nil err-msg)`. Blank lines are skipped and errors count physical lines from 1.
-- **[`parse-lines-recover`](../lib/jsonl.aln#L51):**
+- **[`parse-lines-recover`](../lib/jsonl.aln#L71):**
   - **Signature:** `(parse-lines-recover text)`
   - **Cap:** `pure`
   - **Description:** Return `(values result tail)`. Only a malformed final line without a terminating LF is returned verbatim as `tail` alongside the preceding valid records. Otherwise `tail` is `nil` and a malformed record returns a line error.
-- **[`fold-lines`](../lib/jsonl.aln#L72):**
+- **[`fold-lines`](../lib/jsonl.aln#L92):**
   - **Signature:** `(fold-lines text init f)`
   - **Cap:** `pure` (inherits `f`'s effects)
   - **Description:** Streaming fold: calls `(f acc record line)` for each record in order (1-based physical line), returning `(cons t acc)` or the `parse-lines` error `(cons nil err-msg)`; no record list is built.
-- **[`encode-line`](../lib/jsonl.aln#L77):**
+- **[`encode-line`](../lib/jsonl.aln#L97):**
   - **Signature:** `(encode-line val)`
   - **Cap:** `pure`
   - **Description:** Serialize `val` to JSON string terminated by newline `\n`.
-- **[`encode-lines`](../lib/jsonl.aln#L82):**
+- **[`encode-lines`](../lib/jsonl.aln#L106):**
   - **Signature:** `(encode-lines vals)`
   - **Cap:** `pure`
   - **Description:** Serialize list of values into multi-line JSONL document string.
@@ -2693,79 +2693,79 @@ Syscall-backed canonical filesystem confinement and directory traversal (`!fs-ro
 
 Pure WHATWG Server-Sent Events (SSE) parser and OpenAI Chat Completions streaming accumulator (`--caps none` compatible, depends on `json`).
 
-- **[`parse-chunk-line`](../lib/sse.aln#L268):**
+- **[`parse-chunk-line`](../lib/sse.aln#L315):**
   - **Signature:** `(parse-chunk-line line)`
   - **Cap:** `pure`
   - **Description:** Decode UTF-8 with replacement and classify one SSE line as `(cons kind val)` (`'blank`, `'comment`, `'data`, `'event`, `'id`, `'retry`, or `'other`). For `'other`, `val` is `(cons field field-value)`.
-- **[`sse-state-init`](../lib/sse.aln#L272):**
+- **[`sse-state-init`](../lib/sse.aln#L320):**
   - **Signature:** `(sse-state-init)`
   - **Cap:** `pure`
   - **Description:** Create an empty incremental SSE parser state map.
-- **[`sse-state-retry`](../lib/sse.aln#L280):**
+- **[`sse-state-retry`](../lib/sse.aln#L328):**
   - **Signature:** `(sse-state-retry st)`
   - **Cap:** `pure`
   - **Description:** Return the last valid WHATWG `retry:` interval in milliseconds from an SSE line or chunk state, or `nil`.
-- **[`sse-feed-line`](../lib/sse.aln#L390):**
+- **[`sse-feed-line`](../lib/sse.aln#L438):**
   - **Signature:** `(sse-feed-line st line)`
   - **Cap:** `pure`
   - **Description:** Feed one raw SSE line into `st`, returning `(cons next-st event-or-nil)` (emits an event map on blank line when data is buffered; ignores comments and NUL `id:` values).
-- **[`sse-feed-lf-line`](../lib/sse.aln#L405):**
+- **[`sse-feed-lf-line`](../lib/sse.aln#L453):**
   - **Signature:** `(sse-feed-lf-line st line)`
   - **Cap:** `pure`
   - **Description:** Feed one pre-chomped line from an LF-based reader (e.g. `proc-read-line` or `read-line`), splitting any embedded CR terminators and returning `(cons next-st events-list)`.
-- **[`sse-flush`](../lib/sse.aln#L302):**
+- **[`sse-flush`](../lib/sse.aln#L351):**
   - **Signature:** `(sse-flush st)`
   - **Cap:** `pure`
   - **Description:** Explicitly dispatch buffered `data:` lines in line or chunk state, returning `(cons next-st event-or-nil)`. This does not process a partial line. `parse-events` instead discards incomplete events at EOF.
-- **[`sse-chunk-state-init`](../lib/sse.aln#L513):**
+- **[`sse-chunk-state-init`](../lib/sse.aln#L552):**
   - **Signature:** `(sse-chunk-state-init)`
   - **Cap:** `pure`
   - **Description:** Create an empty byte-chunk streaming SSE parser state handling split UTF-8, split BOM, and split CRLF.
-- **[`sse-feed-chunk`](../lib/sse.aln#L630):**
+- **[`sse-feed-chunk`](../lib/sse.aln#L660):**
   - **Signature:** `(sse-feed-chunk st chunk)`
   - **Cap:** `pure`
   - **Description:** Feed one raw byte chunk, handling arbitrary UTF-8, BOM, and CRLF splits. Returns `(cons next-st events)` and does not accumulate dispatched events from earlier calls.
-- **[`sse-chunk-events`](../lib/sse.aln#L522):**
+- **[`sse-chunk-events`](../lib/sse.aln#L561):**
   - **Signature:** `(sse-chunk-events st)`
   - **Cap:** `pure`
   - **Description:** Return the list of SSE event maps emitted by the most recent `sse-feed-chunk` or `sse-flush` call in stream order.
-- **[`parse-events`](../lib/sse.aln#L499):**
+- **[`parse-events`](../lib/sse.aln#L538):**
   - **Signature:** `(parse-events raw-text)`
   - **Cap:** `pure`
   - **Description:** Parse full WHATWG SSE text (CRLF/LF/CR, optional UTF-8 BOM, multi-line `data:`, `event:`, persistent `id:`, comments) into a list of event maps, dispatching on blank lines and discarding incomplete events at EOF.
-- **[`openai-state-init`](../lib/sse.aln#L671):**
+- **[`openai-state-init`](../lib/sse.aln#L704):**
   - **Signature:** `(openai-state-init)`
   - **Cap:** `pure`
   - **Description:** Create an empty OpenAI Chat Completions stream accumulator state map.
-- **[`openai-state-content`](../lib/sse.aln#L685):**
+- **[`openai-state-content`](../lib/sse.aln#L718):**
   - **Signature:** `(openai-state-content state)`
   - **Cap:** `pure`
   - **Description:** Join all accumulated `choices[0].delta.content` chunks into the complete text string.
-- **[`openai-state-tool-calls`](../lib/sse.aln#L713):**
+- **[`openai-state-tool-calls`](../lib/sse.aln#L750):**
   - **Signature:** `(openai-state-tool-calls state)`
   - **Cap:** `pure`
   - **Description:** Return merged tool-call maps sorted in ascending numeric `index` order (carrying `"index"`, `"id"`, `"type"`, `"name"`, `"arguments"`, and nested `"function"`).
-- **[`openai-state-choice`](../lib/sse.aln#L727):**
+- **[`openai-state-choice`](../lib/sse.aln#L765):**
   - **Signature:** `(openai-state-choice state index)`
   - **Cap:** `pure`
   - **Description:** Return the finalized choice map (`content`, `tool-calls`, `finish-reason`) for a given integer choice `index`.
-- **[`openai-state-choices`](../lib/sse.aln#L743):**
+- **[`openai-state-choices`](../lib/sse.aln#L783):**
   - **Signature:** `(openai-state-choices state)`
   - **Cap:** `pure`
   - **Description:** Return all observed OpenAI choices sorted by ascending integer index as `(cons idx choice-map)` pairs.
-- **[`openai-done-p`](../lib/sse.aln#L689):**
+- **[`openai-done-p`](../lib/sse.aln#L723):**
   - **Signature:** `(openai-done-p state)`
   - **Cap:** `pure`
   - **Description:** Return `t` once the `[DONE]` sentinel has been processed.
-- **[`openai-finish-reason`](../lib/sse.aln#L693):**
+- **[`openai-finish-reason`](../lib/sse.aln#L727):**
   - **Signature:** `(openai-finish-reason state)`
   - **Cap:** `pure`
   - **Description:** Return the last non-empty `choices[0].finish_reason` string, or `""`.
-- **[`accumulate-openai-event`](../lib/sse.aln#L913):**
+- **[`accumulate-openai-event`](../lib/sse.aln#L953):**
   - **Signature:** `(accumulate-openai-event state data-str)`
   - **Cap:** `pure`
   - **Description:** Pure incremental state fold over one OpenAI SSE `data:` payload, returning `(cons t (list next-state delta-str))` or `(cons nil err-msg)`. Handles `[DONE]`, in-stream `{"error": ...}`, malformed JSON, immediate content deltas, and sparse/split `tool_calls`.
-- **[`parse-openai-stream`](../lib/sse.aln#L946):**
+- **[`parse-openai-stream`](../lib/sse.aln#L1456):**
   - **Signature:** `(parse-openai-stream raw-sse)`
   - **Cap:** `pure`
   - **Description:** Full-stream helper over `parse-events` + `accumulate-openai-event`, returning `(cons t (list content tool-calls))` or `(cons nil err-msg)`, rejecting premature streams missing `[DONE]`.
@@ -2774,71 +2774,71 @@ Pure WHATWG Server-Sent Events (SSE) parser and OpenAI Chat Completions streamin
 
 Pure, strict JSON-RPC 2.0 frame parser, validator, dispatcher, and single-line/batch encoder (`--caps none` compatible, depends on `json`).
 
-- **[`err-parse`](../lib/jsonrpc.aln#L82):**
+- **[`err-parse`](../lib/jsonrpc.aln#L76):**
   - **Signature:** `(err-parse)`
   - **Cap:** `pure`
   - **Description:** Returns JSON-RPC 2.0 Parse error code `-32700`.
-- **[`err-invalid-request`](../lib/jsonrpc.aln#L85):**
+- **[`err-invalid-request`](../lib/jsonrpc.aln#L79):**
   - **Signature:** `(err-invalid-request)`
   - **Cap:** `pure`
   - **Description:** Returns JSON-RPC 2.0 Invalid Request error code `-32600`.
-- **[`err-method-not-found`](../lib/jsonrpc.aln#L88):**
+- **[`err-method-not-found`](../lib/jsonrpc.aln#L82):**
   - **Signature:** `(err-method-not-found)`
   - **Cap:** `pure`
   - **Description:** Returns JSON-RPC 2.0 Method not found error code `-32601`.
-- **[`err-invalid-params`](../lib/jsonrpc.aln#L91):**
+- **[`err-invalid-params`](../lib/jsonrpc.aln#L85):**
   - **Signature:** `(err-invalid-params)`
   - **Cap:** `pure`
   - **Description:** Returns JSON-RPC 2.0 Invalid params error code `-32602`.
-- **[`err-internal`](../lib/jsonrpc.aln#L94):**
+- **[`err-internal`](../lib/jsonrpc.aln#L88):**
   - **Signature:** `(err-internal)`
   - **Cap:** `pure`
   - **Description:** Returns JSON-RPC 2.0 Internal error code `-32603`.
-- **[`valid-id-p`](../lib/jsonrpc.aln#L147):**
+- **[`valid-id-p`](../lib/jsonrpc.aln#L131):**
   - **Signature:** `(valid-id-p v)`
   - **Cap:** `pure`
   - **Description:** Predicate accepting `nil`, `'json-null`, strings, exact integers within 4,300 digits, and finite `f64` (rejects >4,300-digit BigInts, non-finite floats, booleans, arrays, lists, maps, and other symbols).
-- **[`valid-error-code-p`](../lib/jsonrpc.aln#L155):**
+- **[`valid-error-code-p`](../lib/jsonrpc.aln#L141):**
   - **Signature:** `(valid-error-code-p v)`
   - **Cap:** `pure`
   - **Description:** Predicate accepting exact integers within 4,300 digits for JSON-RPC error codes (rejects floats, huge BigInts, and non-numbers).
-- **[`valid-params-p`](../lib/jsonrpc.aln#L160):**
+- **[`valid-params-p`](../lib/jsonrpc.aln#L149):**
   - **Signature:** `(valid-params-p v)`
   - **Cap:** `pure`
   - **Description:** Predicate accepting valid JSON-RPC `params` containers (maps, vectors, `nil`, `'json-null`) and rejecting scalars, booleans, lists, and other symbols.
-- **[`parse-single-frame`](../lib/jsonrpc.aln#L271):**
+- **[`parse-single-frame`](../lib/jsonrpc.aln#L297):**
   - **Signature:** `(parse-single-frame line)`
   - **Cap:** `pure`
   - **Description:** Parse and strictly validate one single-object JSON-RPC 2.0 frame into `(cons t frame-map)` (`'request`, `'notification`, or `'response`) or `(cons nil error-map)` (`-32700` / `-32600`).
-- **[`parse-frame`](../lib/jsonrpc.aln#L279):**
+- **[`parse-frame`](../lib/jsonrpc.aln#L325):**
   - **Signature:** `(parse-frame line)`
   - **Cap:** `pure`
   - **Description:** Parse and strictly validate one JSON-RPC 2.0 wire frame (single object or non-empty batch array) into `(cons t frame-map)` (`'request`, `'notification`, `'response`, or `'batch`) or `(cons nil (map "code" ... "message" ... "id" safe-id))` (`-32700` / `-32600`).
-- **[`dispatch-frame`](../lib/jsonrpc.aln#L486):**
+- **[`dispatch-frame`](../lib/jsonrpc.aln#L847):**
   - **Signature:** `(dispatch-frame line handler)`
   - **Cap:** `!e` *(pure for a pure handler)*
   - **Description:** Parse and dispatch a single or batch JSON-RPC 2.0 wire frame through an effect-polymorphic handler. Returns an encoded response or `nil` if no reply is required.
-- **[`encode-request`](../lib/jsonrpc.aln#L425) / [`try-encode-request`](../lib/jsonrpc.aln#L310):**
+- **[`encode-request`](../lib/jsonrpc.aln#L754) / [`try-encode-request`](../lib/jsonrpc.aln#L557):**
   - **Signature:** `(encode-request id method params)`
   - **Cap:** `pure`
   - **Description:** Encode a single-line JSON-RPC 2.0 request frame (omits `"params"` when `nil` or `'json-null`; `try-encode-*` validates container depth `<= 127` and BigInt width, returning `(cons t str)` or `(cons nil err-msg)`).
-- **[`encode-notification`](../lib/jsonrpc.aln#L431) / [`try-encode-notification`](../lib/jsonrpc.aln#L330):**
+- **[`encode-notification`](../lib/jsonrpc.aln#L759) / [`try-encode-notification`](../lib/jsonrpc.aln#L584):**
   - **Signature:** `(encode-notification method params)`
   - **Cap:** `pure`
   - **Description:** Encode a single-line JSON-RPC 2.0 notification frame with no `"id"` field (`try-encode-*` returns `(cons t str)` or `(cons nil err-msg)`).
-- **[`encode-result`](../lib/jsonrpc.aln#L437) / [`try-encode-result`](../lib/jsonrpc.aln#L348):**
+- **[`encode-result`](../lib/jsonrpc.aln#L764) / [`try-encode-result`](../lib/jsonrpc.aln#L625):**
   - **Signature:** `(encode-result id result)`
   - **Cap:** `pure`
   - **Description:** Encode a single-line JSON-RPC 2.0 success response frame (`try-encode-*` returns `(cons t str)` or `(cons nil err-msg)`).
-- **[`encode-error`](../lib/jsonrpc.aln#L443) / [`try-encode-error`](../lib/jsonrpc.aln#L358):**
+- **[`encode-error`](../lib/jsonrpc.aln#L769) / [`try-encode-error`](../lib/jsonrpc.aln#L665):**
   - **Signature:** `(encode-error id code message)`
   - **Cap:** `pure`
   - **Description:** Encode a single-line JSON-RPC 2.0 error response frame, coercing any invalid `id` to `null` (`try-encode-*` returns `(cons t str)` or `(cons nil err-msg)`).
-- **[`encode-error-data`](../lib/jsonrpc.aln#L449) / [`try-encode-error-data`](../lib/jsonrpc.aln#L370):**
+- **[`encode-error-data`](../lib/jsonrpc.aln#L774) / [`try-encode-error-data`](../lib/jsonrpc.aln#L693):**
   - **Signature:** `(encode-error-data id code message data)`
   - **Cap:** `pure`
   - **Description:** Encode a single-line JSON-RPC 2.0 error response frame with an additional `"data"` payload (`try-encode-*` enforces `data` depth `<= 126` and returns `(cons t str)` or `(cons nil err-msg)`).
-- **[`encode-batch`](../lib/jsonrpc.aln#L455) / [`try-encode-batch`](../lib/jsonrpc.aln#L409):**
+- **[`encode-batch`](../lib/jsonrpc.aln#L779) / [`try-encode-batch`](../lib/jsonrpc.aln#L732):**
   - **Signature:** `(encode-batch frames)`
   - **Cap:** `pure`
   - **Description:** Encode a list of single-line JSON-RPC 2.0 object frame strings into a JSON array (`nil` when empty per JSON-RPC 2.0 section 6; `try-encode-batch` returns `(cons t str-or-nil)` or `(cons nil err-msg)`).
@@ -3014,7 +3014,7 @@ Opt-in WebAuthn passkeys, TOTP MFA with recovery codes, and OIDC PKCE login for 
 
 Pure RFC 1950 zlib, RFC 1951 DEFLATE, and RFC 1952 gzip codec (`--caps none --strict-types`, `wasm32`-clean).
 
-- **[`zlib-compress-filtered-level`](../lib/deflate.aln#L1767):**
+- **[`zlib-compress-filtered-level`](../lib/deflate.aln#L1817):**
   - **Signature:** `(zlib-compress-filtered-level data level)` (`str i64 -> str`)
   - **Cap:** `pure`
   - **Description:** Compress filtered residual data (such as PNG scanlines) to an RFC 1950 zlib stream at level `0..9` using the `Z_FILTERED` strategy (level `0` emits stored blocks; levels `1..9` match 6+ byte spans with bounded dynamic Huffman trees).
