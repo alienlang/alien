@@ -5173,6 +5173,596 @@ theorem p6_second_crash_before_and_after_stabilization {State Tx : Type}
     · have := hrec_after.2.2.1; omega
 
 -- ===========================================================================
+-- P5 (Wave 6): Fail-Closed Bounds Safety for RowSegView (ADRS v2) & SearchSegView (ADMF v1)
+-- ===========================================================================
+
+/-- Validated `ADRS` v2 table directory entry mirroring `lib/db_mobile/row_seg_view.aln`. -/
+structure RowSegDirModel where
+  nrows : Nat
+  pkOff : Nat
+  rowOffsOff : Nat
+  rowsEndOff : Nat
+  dataStart : Nat
+  dataEnd : Nat
+  deriving DecidableEq
+
+/-- Structural invariant enforced by `row-seg-open-view` (exact contiguous packing + bounds). -/
+def RowSegDirValid (bufLen : Nat) (td : RowSegDirModel) : Prop :=
+  td.pkOff + td.nrows * 8 = td.rowOffsOff ∧
+  td.rowOffsOff + (td.nrows + 1) * 4 = td.dataStart ∧
+  td.dataStart ≤ td.dataEnd ∧
+  td.dataEnd = td.rowsEndOff ∧
+  td.rowsEndOff ≤ bufLen
+
+/-- Contiguous non-overlapping chain invariant across all directory entries from `startOff` to `bufLen`. -/
+def RowSegDirsContiguous (startOff bufLen : Nat) : List RowSegDirModel → Prop
+  | [] => startOff = bufLen
+  | td :: rest =>
+    td.pkOff = startOff ∧ RowSegDirValid bufLen td ∧ RowSegDirsContiguous td.rowsEndOff bufLen rest
+
+/-- Fixed header size of `ADRS` v2 (`row_seg_view.aln` `ADRS-V2-HEADER-BYTES`). -/
+def ADRS_V2_HEADER_BYTES : Nat := 24
+
+/-- Fixed directory entry size of `ADRS` v2 (`row_seg_view.aln` `ADRS-V2-DIR-ENTRY-BYTES`). -/
+def ADRS_V2_DIR_ENTRY_BYTES : Nat := 24
+
+/-- Signed 61-bit LE integer reader mirroring `codec.aln` `read-i61` (sign-extended from bit 60). -/
+def readI61LE (buf : List UInt8) (off : Nat) : Option (Int × ReadOp) :=
+  if off + 8 ≤ buf.length then
+    let lo := byteAt buf off + 256 * byteAt buf (off + 1) +
+              65536 * byteAt buf (off + 2) + 16777216 * byteAt buf (off + 3)
+    let hi := byteAt buf (off + 4) + 256 * byteAt buf (off + 5) +
+              65536 * byteAt buf (off + 6) + 16777216 * byteAt buf (off + 7)
+    let top := hi / 268435456
+    if top = 0 then
+      some (Int.ofNat (lo + hi * 4294967296), ⟨off, 8⟩)
+    else if top = 15 then
+      some (Int.ofNat (lo + hi * 4294967296) - Int.ofNat 18446744073709551616, ⟨off, 8⟩)
+    else
+      none
+  else
+    none
+
+private theorem readI61LE_in_bounds {buf : List UInt8} {off : Nat} {v : Int} {op : ReadOp}
+    (h : readI61LE buf off = some (v, op)) : op.off + op.len ≤ buf.length := by
+  unfold readI61LE at h
+  split at h
+  · dsimp only at h
+    split at h
+    · injection h with hp; have := congrArg Prod.snd hp; subst this; dsimp only; omega
+    · split at h
+      · injection h with hp; have := congrArg Prod.snd hp; subst this; dsimp only; omega
+      · cases h
+  · cases h
+
+/-- O(N) strict ascending signed-i61 PK scan mirroring `row_seg_view.aln` `scan-pks-strict-asc`. -/
+def scanPksStrictAsc (buf : List UInt8) (pkOff : Nat) :
+    Nat → Nat → Bool → Int → Bool × List ReadOp
+  | 0, _, _, _ => (true, [])
+  | rem + 1, i, hasPrev, prevPk =>
+    match readI61LE buf (pkOff + i * 8) with
+    | none => (false, [])
+    | some (pk, op) =>
+      if hasPrev && decide (pk ≤ prevPk) then
+        (false, [op])
+      else
+        let r := scanPksStrictAsc buf pkOff rem (i + 1) true pk
+        (r.1, op :: r.2)
+
+private theorem scanPksStrictAsc_in_bounds (buf : List UInt8) (pkOff rem i : Nat)
+    (hasPrev : Bool) (prevPk : Int) :
+    AllReadsInBounds buf.length (scanPksStrictAsc buf pkOff rem i hasPrev prevPk).2 := by
+  induction rem generalizing i hasPrev prevPk with
+  | zero => intro _ h; cases h
+  | succ r ih =>
+    unfold scanPksStrictAsc
+    cases h : readI61LE buf (pkOff + i * 8) with
+    | none => intro _ hm; cases hm
+    | some p =>
+      rcases p with ⟨pk, op⟩
+      have hop := readI61LE_in_bounds h
+      dsimp only
+      split
+      · intro x hx; simp only [List.mem_cons, List.not_mem_nil, or_false] at hx
+        rcases hx with rfl; exact hop
+      · intro x hx; simp only [List.mem_cons] at hx
+        rcases hx with rfl | hrest
+        · exact hop
+        · exact ih (i + 1) true pk x hrest
+
+/-- O(N) monotonic u32 row-offset scan mirroring `row_seg_view.aln` `scan-offs-mono`. -/
+def scanOffsMono (buf : List UInt8) (offsOff endOff : Nat) :
+    Nat → Nat → Nat → Bool × List ReadOp
+  | 0, _, prevO => (prevO == endOff, [])
+  | rem + 1, i, prevO =>
+    match readU32LE buf (offsOff + i * 4) with
+    | none => (false, [])
+    | some (oi, op) =>
+      if oi < prevO || oi > endOff then
+        (false, [op])
+      else
+        let r := scanOffsMono buf offsOff endOff rem (i + 1) oi
+        (r.1, op :: r.2)
+
+private theorem scanOffsMono_in_bounds (buf : List UInt8) (offsOff endOff rem i prevO : Nat) :
+    AllReadsInBounds buf.length (scanOffsMono buf offsOff endOff rem i prevO).2 := by
+  induction rem generalizing i prevO with
+  | zero => intro _ h; cases h
+  | succ r ih =>
+    unfold scanOffsMono
+    cases h : readU32LE buf (offsOff + i * 4) with
+    | none => intro _ hm; cases hm
+    | some p =>
+      rcases p with ⟨oi, op⟩
+      have hop := readU32LE_in_bounds h
+      dsimp only
+      split
+      · intro x hx; simp only [List.mem_cons, List.not_mem_nil, or_false] at hx
+        rcases hx with rfl; exact hop
+      · intro x hx; simp only [List.mem_cons] at hx
+        rcases hx with rfl | hrest
+        · exact hop
+        · exact ih (i + 1) oi x hrest
+
+/-- Byte-driven `ADRS` v2 single directory-entry validator matching `row-seg-open-view` `parse-dir-loop`
+    (enforces contiguous packing `pkOff = prevEnd`, `o0 = dstart`, `oN = endOff`, strict PK & offset scans). -/
+def decAdrsV2DirEntry (buf : List UInt8) (rowsOff prevEnd eoff : Nat) :
+    Option RowSegDirModel × List ReadOp :=
+  if eoff + ADRS_V2_DIR_ENTRY_BYTES > buf.length then
+    (none, [])
+  else
+    let hdrOp : ReadOp := ⟨eoff, ADRS_V2_DIR_ENTRY_BYTES⟩
+    match readU32LE buf (eoff + 8), readU32LE buf (eoff + 12),
+          readU32LE buf (eoff + 16), readU32LE buf (eoff + 20) with
+    | some (nrows, opNr), some (pkOff, opPk), some (offsOff, opOf), some (endOff, opEn) =>
+      let ops1 := [hdrOp, opNr, opPk, opOf, opEn]
+      let pkEnd := pkOff + nrows * 8
+      let dstart := offsOff + (nrows + 1) * 4
+      if pkOff < rowsOff || pkOff != prevEnd || pkEnd != offsOff ||
+         dstart > endOff || endOff > buf.length then
+        (none, ops1)
+      else
+        match readU32LE buf offsOff, readU32LE buf (offsOff + nrows * 4) with
+        | some (o0, opO0), some (oN, opON) =>
+          let ops2 := ops1 ++ [opO0, opON]
+          if o0 != dstart || oN != endOff then
+            (none, ops2)
+          else
+            let pkScan := scanPksStrictAsc buf pkOff nrows 0 false 0
+            let offScan := scanOffsMono buf offsOff endOff nrows 1 o0
+            let ops3 := ops2 ++ pkScan.2 ++ offScan.2
+            if pkScan.1 && offScan.1 then
+              (some ⟨nrows, pkOff, offsOff, endOff, o0, oN⟩, ops3)
+            else
+              (none, ops3)
+        | _, _ => (none, ops1)
+    | _, _, _, _ => (none, [hdrOp])
+
+private theorem decAdrsV2DirEntry_safe (buf : List UInt8) (rowsOff prevEnd eoff : Nat) :
+    let r := decAdrsV2DirEntry buf rowsOff prevEnd eoff
+    AllReadsInBounds buf.length r.2 ∧
+    (∀ td, r.1 = some td → td.pkOff = prevEnd ∧ RowSegDirValid buf.length td) := by
+  dsimp only; unfold decAdrsV2DirEntry ADRS_V2_DIR_ENTRY_BYTES
+  split
+  · exact ⟨(fun _ h => by cases h), (fun _ h => by cases h)⟩
+  · rename_i heLe
+    have hDirOp : AllReadsInBounds buf.length [⟨eoff, 24⟩] := by
+      intro op hop; simp only [List.mem_cons, List.not_mem_nil, or_false] at hop
+      rcases hop with rfl; dsimp only; omega
+    dsimp only
+    cases hNr : readU32LE buf (eoff + 8) with
+    | none => exact ⟨hDirOp, (fun _ h => by cases h)⟩
+    | some pNr =>
+      rcases pNr with ⟨nrows, opNr⟩
+      cases hPk : readU32LE buf (eoff + 12) with
+      | none => exact ⟨hDirOp, (fun _ h => by cases h)⟩
+      | some pPk =>
+        rcases pPk with ⟨pkOff, opPk⟩
+        cases hOf : readU32LE buf (eoff + 16) with
+        | none => exact ⟨hDirOp, (fun _ h => by cases h)⟩
+        | some pOf =>
+          rcases pOf with ⟨offsOff, opOf⟩
+          cases hEn : readU32LE buf (eoff + 20) with
+          | none => exact ⟨hDirOp, (fun _ h => by cases h)⟩
+          | some pEn =>
+            rcases pEn with ⟨endOff, opEn⟩
+            have hops1 : AllReadsInBounds buf.length [⟨eoff, 24⟩, opNr, opPk, opOf, opEn] := by
+              intro op hop
+              simp only [List.mem_cons, List.not_mem_nil, or_false] at hop
+              rcases hop with rfl | rfl | rfl | rfl | rfl
+              · dsimp only; omega
+              · exact readU32LE_in_bounds hNr
+              · exact readU32LE_in_bounds hPk
+              · exact readU32LE_in_bounds hOf
+              · exact readU32LE_in_bounds hEn
+            dsimp only
+            split
+            · exact ⟨hops1, (fun _ h => by cases h)⟩
+            · rename_i hReg
+              cases hO0 : readU32LE buf offsOff with
+              | none => exact ⟨hops1, (fun _ h => by cases h)⟩
+              | some pO0 =>
+                rcases pO0 with ⟨o0, opO0⟩
+                cases hON : readU32LE buf (offsOff + nrows * 4) with
+                | none => exact ⟨hops1, (fun _ h => by cases h)⟩
+                | some pON =>
+                  rcases pON with ⟨oN, opON⟩
+                  have hops2 : AllReadsInBounds buf.length
+                      ([⟨eoff, 24⟩, opNr, opPk, opOf, opEn] ++ [opO0, opON]) := by
+                    apply allReads_append hops1
+                    intro op hop
+                    simp only [List.mem_cons, List.not_mem_nil, or_false] at hop
+                    rcases hop with rfl | rfl
+                    · exact readU32LE_in_bounds hO0
+                    · exact readU32LE_in_bounds hON
+                  dsimp only
+                  split
+                  · exact ⟨hops2, (fun _ h => by cases h)⟩
+                  · rename_i hOffs
+                    have hops3 : AllReadsInBounds buf.length
+                        (([⟨eoff, 24⟩, opNr, opPk, opOf, opEn] ++ [opO0, opON]) ++
+                          (scanPksStrictAsc buf pkOff nrows 0 false 0).2 ++
+                          (scanOffsMono buf offsOff endOff nrows 1 o0).2) :=
+                      allReads_append
+                        (allReads_append hops2 (scanPksStrictAsc_in_bounds buf pkOff nrows 0 false 0))
+                        (scanOffsMono_in_bounds buf offsOff endOff nrows 1 o0)
+                    split
+                    · refine ⟨hops3, fun td htd => ?_⟩
+                      injection htd with heq; subst heq
+                      simp only [Bool.or_eq_true, decide_eq_true_eq, bne_iff_ne, ne_eq, not_or] at hReg hOffs
+                      unfold RowSegDirValid
+                      dsimp only
+                      exact ⟨by omega, by omega, by omega, by omega, by omega, by omega⟩
+                    · exact ⟨hops3, (fun _ h => by cases h)⟩
+
+/-- Multi-table directory loop mirroring `row_seg_view.aln` `parse-dir-loop` (tracks `prevEnd` across all `nt`
+    tables and rejects trailing bytes `prevEnd != buf.length`). -/
+def decAdrsV2DirLoop (buf : List UInt8) (dirOff rowsOff : Nat) :
+    Nat → Nat → Nat → Option (List RowSegDirModel) × List ReadOp
+  | 0, _, prevEnd =>
+    if prevEnd == buf.length then (some [], []) else (none, [])
+  | rem + 1, i, prevEnd =>
+    let r := decAdrsV2DirEntry buf rowsOff prevEnd (dirOff + i * ADRS_V2_DIR_ENTRY_BYTES)
+    match r.1 with
+    | none => (none, r.2)
+    | some td =>
+      let tail := decAdrsV2DirLoop buf dirOff rowsOff rem (i + 1) td.rowsEndOff
+      match tail.1 with
+      | none => (none, r.2 ++ tail.2)
+      | some rest => (some (td :: rest), r.2 ++ tail.2)
+
+private theorem decAdrsV2DirLoop_safe (buf : List UInt8) (dirOff rowsOff rem i prevEnd : Nat) :
+    let r := decAdrsV2DirLoop buf dirOff rowsOff rem i prevEnd
+    AllReadsInBounds buf.length r.2 ∧
+    (∀ tds, r.1 = some tds → RowSegDirsContiguous prevEnd buf.length tds) := by
+  induction rem generalizing i prevEnd with
+  | zero =>
+    dsimp only; unfold decAdrsV2DirLoop
+    split
+    · rename_i heq
+      refine ⟨(fun _ h => by cases h), fun tds htds => ?_⟩
+      injection htds with hnil; subst hnil
+      simp only [beq_iff_eq] at heq; exact heq
+    · exact ⟨(fun _ h => by cases h), (fun _ h => by cases h)⟩
+  | succ k ih =>
+    dsimp only; unfold decAdrsV2DirLoop; dsimp only
+    have hEntry := decAdrsV2DirEntry_safe buf rowsOff prevEnd (dirOff + i * ADRS_V2_DIR_ENTRY_BYTES)
+    rcases hEntry with ⟨hRead, hVal⟩
+    cases h1 : (decAdrsV2DirEntry buf rowsOff prevEnd (dirOff + i * ADRS_V2_DIR_ENTRY_BYTES)).1 with
+    | none =>
+      dsimp only
+      exact ⟨hRead, (fun _ h => by cases h)⟩
+    | some td =>
+      dsimp only
+      have hTd := hVal td h1
+      have hTail := ih (i + 1) td.rowsEndOff
+      rcases hTail with ⟨hTailRead, hTailCont⟩
+      cases h2 : (decAdrsV2DirLoop buf dirOff rowsOff k (i + 1) td.rowsEndOff).1 with
+      | none =>
+        dsimp only
+        exact ⟨allReads_append hRead hTailRead, (fun _ h => by cases h)⟩
+      | some rest =>
+        dsimp only
+        refine ⟨allReads_append hRead hTailRead, fun tds htds => ?_⟩
+        injection htds with hcons; subst hcons
+        exact ⟨hTd.1, hTd.2, hTailCont rest h2⟩
+
+/-- Full multi-table `ADRS` v2 open validator matching `row-seg-open-view`. -/
+def decAdrsV2Open (buf : List UInt8) : Option (Nat × List RowSegDirModel) × List ReadOp :=
+  if buf.length < ADRS_V2_HEADER_BYTES then
+    (none, [])
+  else
+    let hOp : ReadOp := ⟨0, ADRS_V2_HEADER_BYTES⟩
+    match readU32LE buf 8, readU32LE buf 12, readU32LE buf 16, readU32LE buf 20 with
+    | some (nt, opNt), some (dirOff, opDir), some (rowsOff, opRows), some (slen, opSl) =>
+      let ops0 := [hOp, opNt, opDir, opRows, opSl]
+      if dirOff != ADRS_V2_HEADER_BYTES + slen ||
+         rowsOff != dirOff + nt * ADRS_V2_DIR_ENTRY_BYTES ||
+         rowsOff > buf.length then
+        (none, ops0)
+      else
+        let r := decAdrsV2DirLoop buf dirOff rowsOff nt 0 rowsOff
+        match r.1 with
+        | none => (none, ops0 ++ r.2)
+        | some tds => (some (rowsOff, tds), ops0 ++ r.2)
+    | _, _, _, _ => (none, [hOp])
+
+private theorem contiguous_all_valid {s n : Nat} {tds : List RowSegDirModel}
+    (hc : RowSegDirsContiguous s n tds) : ∀ td ∈ tds, RowSegDirValid n td := by
+  induction tds generalizing s with
+  | nil => intro _ hm; cases hm
+  | cons x xs ih =>
+    rcases hc with ⟨_, hv, hrest⟩
+    intro td hm
+    simp only [List.mem_cons] at hm
+    rcases hm with rfl | hmem
+    · exact hv
+    · exact ih hrest td hmem
+
+/-- P5(g): Full multi-table `RowSegView` (`ADRS` v2) open validator NEVER reads out of bounds on ANY byte
+    buffer and establishes `RowSegDirsContiguous` (non-overlapping contiguous packing, zero trailing bytes,
+    and `RowSegDirValid` for every table) whenever it returns `some (rowsOff, tds)`. -/
+theorem p5_row_seg_view_open_safe (buf : List UInt8) :
+    let r := decAdrsV2Open buf
+    AllReadsInBounds buf.length r.2 ∧
+    (∀ rowsOff tds, r.1 = some (rowsOff, tds) →
+      RowSegDirsContiguous rowsOff buf.length tds ∧ ∀ td ∈ tds, RowSegDirValid buf.length td) := by
+  dsimp only; unfold decAdrsV2Open ADRS_V2_HEADER_BYTES ADRS_V2_DIR_ENTRY_BYTES
+  split
+  · exact ⟨(fun _ h => by cases h), (fun _ _ h => by cases h)⟩
+  · rename_i hge
+    have hH : AllReadsInBounds buf.length [⟨0, 24⟩] := by
+      intro op hop; simp only [List.mem_cons, List.not_mem_nil, or_false] at hop
+      rcases hop with rfl; dsimp only; omega
+    dsimp only
+    cases hNt : readU32LE buf 8 with
+    | none => exact ⟨hH, (fun _ _ h => by cases h)⟩
+    | some pNt =>
+      rcases pNt with ⟨nt, opNt⟩
+      cases hDir : readU32LE buf 12 with
+      | none => exact ⟨hH, (fun _ _ h => by cases h)⟩
+      | some pDir =>
+        rcases pDir with ⟨dirOff, opDir⟩
+        cases hRows : readU32LE buf 16 with
+        | none => exact ⟨hH, (fun _ _ h => by cases h)⟩
+        | some pRows =>
+          rcases pRows with ⟨rowsOff, opRows⟩
+          cases hSl : readU32LE buf 20 with
+          | none => exact ⟨hH, (fun _ _ h => by cases h)⟩
+          | some pSl =>
+            rcases pSl with ⟨slen, opSl⟩
+            have hops0 : AllReadsInBounds buf.length [⟨0, 24⟩, opNt, opDir, opRows, opSl] := by
+              intro op hop
+              simp only [List.mem_cons, List.not_mem_nil, or_false] at hop
+              rcases hop with rfl | rfl | rfl | rfl | rfl
+              · dsimp only; omega
+              · exact readU32LE_in_bounds hNt
+              · exact readU32LE_in_bounds hDir
+              · exact readU32LE_in_bounds hRows
+              · exact readU32LE_in_bounds hSl
+            dsimp only
+            split
+            · exact ⟨hops0, (fun _ _ h => by cases h)⟩
+            · have hLoop := decAdrsV2DirLoop_safe buf dirOff rowsOff nt 0 rowsOff
+              rcases hLoop with ⟨hLRead, hLCont⟩
+              cases hL : (decAdrsV2DirLoop buf dirOff rowsOff nt 0 rowsOff).1 with
+              | none => exact ⟨allReads_append hops0 hLRead, (fun _ _ h => by cases h)⟩
+              | some tds =>
+                refine ⟨allReads_append hops0 hLRead, fun ro ts heq => ?_⟩
+                injection heq with hp
+                have hro : rowsOff = ro := congrArg Prod.fst hp
+                have hts : tds = ts := congrArg Prod.snd hp
+                subst hro; subst hts
+                have hc := hLCont tds hL
+                exact ⟨hc, contiguous_all_valid hc⟩
+
+/-- P5(h): Direct raw-byte in-bounds proof from `RowSegDirValid` (NOT vacuously via `Option`-returning readers!):
+    For any validated `ADRS` v2 directory entry `td`, every PK read (`pkOff + idx * 8 + 8`), every offset-pair read
+    (`rowOffsOff + idx * 4 + 8`), every binary-search pivot (`mid = lo + (hi - lo) / 2`), and every monotonic
+    row span (`dataStart ≤ o0 ≤ o1 ≤ dataEnd`) is strictly in bounds of `bufLen`! -/
+theorem p5_row_seg_view_lookup_safe (bufLen : Nat) (td : RowSegDirModel)
+    (hv : RowSegDirValid bufLen td) (idx lo hi o0 o1 : Nat) :
+    (idx < td.nrows →
+      td.pkOff + idx * 8 + 8 ≤ td.rowOffsOff ∧
+      td.rowOffsOff ≤ bufLen ∧
+      td.rowOffsOff + idx * 4 + 8 ≤ td.dataStart ∧
+      td.dataStart ≤ bufLen) ∧
+    (lo ≤ hi → hi < td.nrows →
+      let mid := lo + (hi - lo) / 2
+      mid < td.nrows ∧ td.pkOff + mid * 8 + 8 ≤ td.rowOffsOff ∧ td.rowOffsOff ≤ bufLen) ∧
+    (td.dataStart ≤ o0 → o0 ≤ o1 → o1 ≤ td.dataEnd →
+      o0 + (o1 - o0) ≤ td.rowsEndOff ∧ td.rowsEndOff ≤ bufLen) := by
+  rcases hv with ⟨hPkEnd, hDstart, hDsDe, hDeEnd, hEndBuf⟩
+  refine ⟨?_, ?_, ?_⟩
+  · intro hlt
+    have h8 : (idx + 1) * 8 ≤ td.nrows * 8 := Nat.mul_le_mul_right 8 hlt
+    have h4 : (idx + 2) * 4 ≤ (td.nrows + 1) * 4 := Nat.mul_le_mul_right 4 (Nat.succ_le_succ hlt)
+    omega
+  · intro hle hhi
+    dsimp only
+    have hmid : lo + (hi - lo) / 2 < td.nrows := by omega
+    have h8 : (lo + (hi - lo) / 2 + 1) * 8 ≤ td.nrows * 8 := Nat.mul_le_mul_right 8 hmid
+    exact ⟨hmid, by omega, by omega⟩
+  · intro ho0 ho01 ho1
+    exact ⟨by omega, hEndBuf⟩
+
+/-- Validated `ADMF` v1 `SearchSegView` section layout mirroring `lib/db_mobile/search_seg.aln`. -/
+structure SearchSegViewModel where
+  nd : Nat
+  nb : Nat
+  np12 : Nat
+  stride : Nat
+  oDoc : Nat
+  oTb : Nat
+  oBi : Nat
+  oPo : Nat
+  oPi : Nat
+  oPd : Nat
+  bodyEnd : Nat
+  deriving DecidableEq
+
+/-- Layout invariant verified by `search-seg-open-view` in O(1). -/
+def SearchSegViewValid (bufLen : Nat) (v : SearchSegViewModel) : Prop :=
+  v.oDoc = 88 ∧
+  v.oTb = v.oDoc + v.nd * v.stride ∧
+  v.oTb ≤ v.oBi ∧ v.oBi ≤ v.bodyEnd ∧
+  v.oPo = v.oBi + v.nb * 12 ∧
+  v.oPo ≤ v.oPi ∧ v.oPi ≤ v.bodyEnd ∧
+  v.oPd = v.oPi + v.np12 * 28 ∧
+  v.oPd ≤ v.bodyEnd ∧
+  v.bodyEnd + 4 = bufLen
+
+/-- Byte-driven `ADMF` v1 open validator mirroring `search-seg-open-view` (`search_seg.aln`). -/
+def decAdmfOpenView (buf : List UInt8) : Option SearchSegViewModel × List ReadOp :=
+  if buf.length < 92 then
+    (none, [])
+  else
+    let hdrOp : ReadOp := ⟨0, 88⟩
+    let crcOp : ReadOp := ⟨buf.length - 4, 4⟩
+    match readU32LE buf 28, readU32LE buf 36, readU32LE buf 40,
+          readU32LE buf 44, readU32LE buf 52, readU32LE buf 64,
+          readU32LE buf 68, readU32LE buf 72, readU32LE buf 76,
+          readU32LE buf 80, readU32LE buf 84 with
+    | some (nf, o0), some (nd, o1), some (nb, o2), some (np12, o3),
+      some (oDoc, o4), some (oTb, o5), some (oBi, o6), some (oPo, o7),
+      some (oPi, o8), some (oPd, o9), some (bodyEnd, o10) =>
+      let ops := [hdrOp, crcOp, o0, o1, o2, o3, o4, o5, o6, o7, o8, o9, o10]
+      let stride := 21 + nf
+      if oDoc != 88 || oTb != oDoc + nd * stride || oTb > oBi || oBi > bodyEnd ||
+         oPo != oBi + nb * 12 || oPo > oPi || oPi > bodyEnd ||
+         oPd != oPi + np12 * 28 || oPd > bodyEnd || bodyEnd + 4 != buf.length then
+        (none, ops)
+      else
+        (some ⟨nd, nb, np12, stride, oDoc, oTb, oBi, oPo, oPi, oPd, bodyEnd⟩, ops)
+    | _, _, _, _, _, _, _, _, _, _, _ => (none, [hdrOp, crcOp])
+
+/-- P5(i): `decAdmfOpenView` NEVER reads out of bounds on ANY raw `ADMF` byte buffer and establishes
+    `SearchSegViewValid` whenever it returns `some v`. -/
+theorem p5_search_seg_view_open_safe (buf : List UInt8) :
+    let r := decAdmfOpenView buf
+    AllReadsInBounds buf.length r.2 ∧
+    (∀ v, r.1 = some v → SearchSegViewValid buf.length v) := by
+  dsimp only; unfold decAdmfOpenView
+  split
+  · exact ⟨(fun _ h => by cases h), (fun _ h => by cases h)⟩
+  · rename_i hge
+    have hBase : AllReadsInBounds buf.length [⟨0, 88⟩, ⟨buf.length - 4, 4⟩] := by
+      intro op hop; simp only [List.mem_cons, List.not_mem_nil, or_false] at hop
+      rcases hop with rfl | rfl <;> (dsimp only; omega)
+    dsimp only
+    cases h0 : readU32LE buf 28 with | none => exact ⟨hBase, fun _ h => by cases h⟩ | some p0 =>
+    rcases p0 with ⟨nf, o0⟩
+    cases h1 : readU32LE buf 36 with | none => exact ⟨hBase, fun _ h => by cases h⟩ | some p1 =>
+    rcases p1 with ⟨nd, o1⟩
+    cases h2 : readU32LE buf 40 with | none => exact ⟨hBase, fun _ h => by cases h⟩ | some p2 =>
+    rcases p2 with ⟨nb, o2⟩
+    cases h3 : readU32LE buf 44 with | none => exact ⟨hBase, fun _ h => by cases h⟩ | some p3 =>
+    rcases p3 with ⟨np12, o3⟩
+    cases h4 : readU32LE buf 52 with | none => exact ⟨hBase, fun _ h => by cases h⟩ | some p4 =>
+    rcases p4 with ⟨oDoc, o4⟩
+    cases h5 : readU32LE buf 64 with | none => exact ⟨hBase, fun _ h => by cases h⟩ | some p5 =>
+    rcases p5 with ⟨oTb, o5⟩
+    cases h6 : readU32LE buf 68 with | none => exact ⟨hBase, fun _ h => by cases h⟩ | some p6 =>
+    rcases p6 with ⟨oBi, o6⟩
+    cases h7 : readU32LE buf 72 with | none => exact ⟨hBase, fun _ h => by cases h⟩ | some p7 =>
+    rcases p7 with ⟨oPo, o7⟩
+    cases h8 : readU32LE buf 76 with | none => exact ⟨hBase, fun _ h => by cases h⟩ | some p8 =>
+    rcases p8 with ⟨oPi, o8⟩
+    cases h9 : readU32LE buf 80 with | none => exact ⟨hBase, fun _ h => by cases h⟩ | some p9 =>
+    rcases p9 with ⟨oPd, o9⟩
+    cases h10 : readU32LE buf 84 with | none => exact ⟨hBase, fun _ h => by cases h⟩ | some p10 =>
+    rcases p10 with ⟨bodyEnd, o10⟩
+    have hops : AllReadsInBounds buf.length
+        [⟨0, 88⟩, ⟨buf.length - 4, 4⟩, o0, o1, o2, o3, o4, o5, o6, o7, o8, o9, o10] := by
+      intro op hop
+      simp only [List.mem_cons, List.not_mem_nil, or_false] at hop
+      rcases hop with rfl | rfl | rfl | rfl | rfl | rfl | rfl | rfl | rfl | rfl | rfl | rfl | rfl
+      · dsimp only; omega
+      · dsimp only; omega
+      · exact readU32LE_in_bounds h0
+      · exact readU32LE_in_bounds h1
+      · exact readU32LE_in_bounds h2
+      · exact readU32LE_in_bounds h3
+      · exact readU32LE_in_bounds h4
+      · exact readU32LE_in_bounds h5
+      · exact readU32LE_in_bounds h6
+      · exact readU32LE_in_bounds h7
+      · exact readU32LE_in_bounds h8
+      · exact readU32LE_in_bounds h9
+      · exact readU32LE_in_bounds h10
+    dsimp only
+    split
+    · exact ⟨hops, fun _ h => by cases h⟩
+    · rename_i hOk
+      refine ⟨hops, fun v hv => ?_⟩
+      injection hv with heq; subst heq
+      simp only [Bool.or_eq_true, decide_eq_true_eq, bne_iff_ne, ne_eq, not_or] at hOk
+      unfold SearchSegViewValid
+      dsimp only
+      exact ⟨by omega, by omega, by omega, by omega, by omega, by omega, by omega, by omega, by omega, by omega⟩
+
+/-- Fail-closed `SearchSegView` doc-table slice accessor (`docIdx < nd`). -/
+def ssegDocSlice (v : SearchSegViewModel) (docIdx : Nat) : Option ReadOp :=
+  if docIdx < v.nd then some ⟨v.oDoc + docIdx * v.stride, v.stride⟩ else none
+
+/-- Fail-closed `SearchSegView` term-block index slice accessor (`bi < nb`). -/
+def ssegTermBlockIdxSlice (v : SearchSegViewModel) (bi : Nat) : Option ReadOp :=
+  if bi < v.nb then some ⟨v.oBi + bi * 12, 12⟩ else none
+
+/-- Fail-closed `SearchSegView` posting-list slice accessor (`off + len ≤ oPi - oPo`). -/
+def ssegPostingSlice (v : SearchSegViewModel) (off len : Nat) : Option ReadOp :=
+  if off + len ≤ v.oPi - v.oPo then some ⟨v.oPo + off, len⟩ else none
+
+/-- Fail-closed `SearchSegView` pref12 index & data slice accessors (`p < np12`, `poff + plen ≤ bodyEnd - oPd`). -/
+def ssegPref12Slices (v : SearchSegViewModel) (p poff plen : Nat) : List ReadOp :=
+  let iOps := if p < v.np12 then [⟨v.oPi + p * 28, 28⟩] else []
+  let dOps := if poff + plen ≤ v.bodyEnd - v.oPd then [⟨v.oPd + poff, plen⟩] else []
+  iOps ++ dOps
+
+/-- P5(j): Every `SearchSegView` doc, term-block-index, posting-slice, and pref12-slice accessor is
+    strictly in bounds (`off + len ≤ buf.length`) for ANY `v` opened from raw bytes via `decAdmfOpenView`! -/
+theorem p5_search_seg_view_accessors_safe (buf : List UInt8) (v : SearchSegViewModel)
+    (hopen : (decAdmfOpenView buf).1 = some v) (docIdx bi p off len poff plen : Nat) :
+    (∀ op, ssegDocSlice v docIdx = some op → op.off + op.len ≤ buf.length) ∧
+    (∀ op, ssegTermBlockIdxSlice v bi = some op → op.off + op.len ≤ buf.length) ∧
+    (∀ op, ssegPostingSlice v off len = some op → op.off + op.len ≤ buf.length) ∧
+    AllReadsInBounds buf.length (ssegPref12Slices v p poff plen) := by
+  have hv : SearchSegViewValid buf.length v := (p5_search_seg_view_open_safe buf).2 v hopen
+  rcases hv with ⟨hDoc, hTb, hTbBi, hBiEnd, hPo, hPoPi, hPiEnd, hPd, hPdEnd, hEnd⟩
+  refine ⟨?_, ?_, ?_, ?_⟩
+  · intro op hop; unfold ssegDocSlice at hop
+    split at hop
+    · rename_i hlt; injection hop with heq; subst heq; dsimp only
+      have hmul : (docIdx + 1) * v.stride ≤ v.nd * v.stride := Nat.mul_le_mul_right v.stride hlt
+      have : docIdx * v.stride + v.stride = (docIdx + 1) * v.stride := by rw [Nat.succ_mul]
+      omega
+    · cases hop
+  · intro op hop; unfold ssegTermBlockIdxSlice at hop
+    split at hop
+    · rename_i hlt; injection hop with heq; subst heq; dsimp only
+      have hmul : (bi + 1) * 12 ≤ v.nb * 12 := Nat.mul_le_mul_right 12 hlt
+      have : bi * 12 + 12 = (bi + 1) * 12 := by rw [Nat.succ_mul]
+      omega
+    · cases hop
+  · intro op hop; unfold ssegPostingSlice at hop
+    split at hop
+    · rename_i hle; injection hop with heq; subst heq; dsimp only; omega
+    · cases hop
+  · unfold ssegPref12Slices
+    apply allReads_append
+    · split
+      · rename_i hlt; intro op hop; simp only [List.mem_cons, List.not_mem_nil, or_false] at hop
+        rcases hop with rfl; dsimp only
+        have hmul : (p + 1) * 28 ≤ v.np12 * 28 := Nat.mul_le_mul_right 28 hlt
+        have : p * 28 + 28 = (p + 1) * 28 := by rw [Nat.succ_mul]
+        omega
+      · intro _ h; cases h
+    · split
+      · rename_i hle; intro op hop; simp only [List.mem_cons, List.not_mem_nil, or_false] at hop
+        rcases hop with rfl; dsimp only; omega
+      · intro _ h; cases h
+
+-- ===========================================================================
 -- Axiom audits (100% of public theorems; Init-only, 0 sorry, 0 custom axioms)
 -- ===========================================================================
 
@@ -5200,6 +5790,10 @@ theorem p6_second_crash_before_and_after_stabilization {State Tx : Type}
 #print axioms p5_admn_slot_decoder_safe
 #print axioms p5_cursor_decoder_safe
 #print axioms p5_admc_envelope_decoder_safe
+#print axioms p5_row_seg_view_open_safe
+#print axioms p5_row_seg_view_lookup_safe
+#print axioms p5_search_seg_view_open_safe
+#print axioms p5_search_seg_view_accessors_safe
 #print axioms p6_transitions_preserve_inv
 #print axioms p6_recovery_exact_state_and_mode_bounds
 #print axioms p6_second_crash_before_and_after_stabilization
