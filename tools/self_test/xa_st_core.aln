@@ -1220,7 +1220,9 @@
 ;; Reject special forms that cannot legally appear as `->>` thread steps during static auditing.
 (def xat-thread-bad-head-p (h)
   (or (equal h "quote") (equal h "__xa_vec_lit") (equal h "if") (equal h "cond")
-      (equal h "case") (equal h "match") (equal h "recv-match") (equal h "let")
+      (equal h "case") (equal h "match") (equal h "recv-match")
+      (equal h "if-some") (equal h "when-some") (equal h "if-match") (equal h "when-match")
+      (equal h "pack-dyn") (equal h "let")
       (equal h "let*") (equal h "par-let") (equal h "mv-let") (equal h "bind")
       (equal h "lambda") (equal h "progn") (equal h "and") (equal h "or")
       (equal h "def") (equal h "defun") (equal h "def-") (equal h "defun-local")
@@ -1228,7 +1230,8 @@
       (equal h "import") (equal h "export") (equal h "setq") (equal h "defvar")
       (equal h "while") (equal h "with-arena") (equal h "catch-return")
       (equal h "return-val") (equal h "values") (equal h "future")
-      (equal h "map") (equal h "->>") (equal h "newtype")))
+      (equal h "map") (equal h "->>") (equal h "quasiquote") (equal h "unquote")
+      (equal h "unquote-splicing") (equal h "defmacro") (equal h "newtype")))
 
 ;; Check that a list is nil-terminated rather than dotted.
 (def xat-proper-list-p (xs)

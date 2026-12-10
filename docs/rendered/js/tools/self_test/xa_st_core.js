@@ -2340,60 +2340,87 @@ function xatThreadBadHeadP(h) {
               (
                 al_equal(h, "recv-match") ||
                 (
-                  al_equal(h, "let") ||
+                  al_equal(h, "if-some") ||
                   (
-                    al_equal(h, "let*") ||
+                    al_equal(h, "when-some") ||
                     (
-                      al_equal(h, "par-let") ||
+                      al_equal(h, "if-match") ||
                       (
-                        al_equal(h, "mv-let") ||
+                        al_equal(h, "when-match") ||
                         (
-                          al_equal(h, "bind") ||
+                          al_equal(h, "pack-dyn") ||
                           (
-                            al_equal(h, "lambda") ||
+                            al_equal(h, "let") ||
                             (
-                              al_equal(h, "progn") ||
+                              al_equal(h, "let*") ||
                               (
-                                al_equal(h, "and") ||
+                                al_equal(h, "par-let") ||
                                 (
-                                  al_equal(h, "or") ||
+                                  al_equal(h, "mv-let") ||
                                   (
-                                    al_equal(h, "def") ||
+                                    al_equal(h, "bind") ||
                                     (
-                                      al_equal(h, "defun") ||
+                                      al_equal(h, "lambda") ||
                                       (
-                                        al_equal(h, "def-") ||
+                                        al_equal(h, "progn") ||
                                         (
-                                          al_equal(h, "defun-local") ||
+                                          al_equal(h, "and") ||
                                           (
-                                            al_equal(h, "struct") ||
+                                            al_equal(h, "or") ||
                                             (
-                                              al_equal(h, "defstruct") ||
+                                              al_equal(h, "def") ||
                                               (
-                                                al_equal(h, "data") ||
+                                                al_equal(h, "defun") ||
                                                 (
-                                                  al_equal(h, "module") ||
+                                                  al_equal(h, "def-") ||
                                                   (
-                                                    al_equal(h, "import") ||
+                                                    al_equal(h, "defun-local") ||
                                                     (
-                                                      al_equal(h, "export") ||
+                                                      al_equal(h, "struct") ||
                                                       (
-                                                        al_equal(h, "setq") ||
+                                                        al_equal(h, "defstruct") ||
                                                         (
-                                                          al_equal(h, "defvar") ||
+                                                          al_equal(h, "data") ||
                                                           (
-                                                            al_equal(h, "while") ||
+                                                            al_equal(h, "module") ||
                                                             (
-                                                              al_equal(h, "with-arena") ||
+                                                              al_equal(h, "import") ||
                                                               (
-                                                                al_equal(h, "catch-return") ||
+                                                                al_equal(h, "export") ||
                                                                 (
-                                                                  al_equal(h, "return-val") ||
+                                                                  al_equal(h, "setq") ||
                                                                   (
-                                                                    al_equal(h, "values") ||
+                                                                    al_equal(h, "defvar") ||
                                                                     (
-                                                                      al_equal(h, "future") ||
-                                                                      (al_equal(h, "map") || (al_equal(h, "->>") || al_equal(h, "newtype")))
+                                                                      al_equal(h, "while") ||
+                                                                      (
+                                                                        al_equal(h, "with-arena") ||
+                                                                        (
+                                                                          al_equal(h, "catch-return") ||
+                                                                          (
+                                                                            al_equal(h, "return-val") ||
+                                                                            (
+                                                                              al_equal(h, "values") ||
+                                                                              (
+                                                                                al_equal(h, "future") ||
+                                                                                (
+                                                                                  al_equal(h, "map") ||
+                                                                                  (
+                                                                                    al_equal(h, "->>") ||
+                                                                                    (
+                                                                                      al_equal(h, "quasiquote") ||
+                                                                                      (
+                                                                                        al_equal(h, "unquote") ||
+                                                                                        (al_equal(h, "unquote-splicing") || (al_equal(h, "defmacro") || al_equal(h, "newtype")))
+                                                                                      )
+                                                                                    )
+                                                                                  )
+                                                                                )
+                                                                              )
+                                                                            )
+                                                                          )
+                                                                        )
+                                                                      )
                                                                     )
                                                                   )
                                                                 )

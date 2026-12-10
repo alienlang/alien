@@ -1891,7 +1891,9 @@ pub fn xae_thread_validate_step(step: Val) -> Val {
     } else if (pairp(step) && al_truthy(&(xae_proper_list_p(step)))) {
         let shd = head(step);
         if (pairp(shd) ||
-            (symbolp(shd) && (!al_truthy(&(xae_thread_bad_head_p(string_downcase(shd.to_string()))))))) {
+            (symbolp(shd) &&
+                (!shd.is_none()) &&
+                (!al_truthy(&(xae_thread_bad_head_p(string_downcase(shd.to_string()))))))) {
             true
         } else {
             xae_raise(concat("Invalid ->> step: ", xae_format_sexp(step)))

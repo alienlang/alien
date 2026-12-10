@@ -255,7 +255,12 @@ fun xarT21aTestRun(td: Any?): Boolean {
     val txtOk = xarT21aTextOk(py, js, ts, rs, go, cpp, sw, kt, erl)
     val cmpOk = (xarT21aHasAll(csrc, listOf("(newtype UserId i64)", "(make-userid 20)", "(userid-val a)")) &&
         xarT21aHasAll(cast, listOf("(newtype userid i64)", "(make-userid 20)", "(userid-val a)")))
-    val thOk = xarThreadBadHeadP("newtype")
+    val thOk = (xarThreadBadHeadP("newtype") != null &&
+        xarThreadBadHeadP("pack-dyn") != null &&
+        xarThreadBadHeadP("quasiquote") != null &&
+        xarThreadBadHeadP("unquote") != null &&
+        xarThreadBadHeadP("unquote-splicing") != null &&
+        xarThreadBadHeadP("defmacro") != null)
     val pyOk = xarStRunPy(td, "t21a py", py, "print(run_nt())", "42")
     val jsOk = xarStRunJs(td, "t21a js", js, "console.log(runNt().toString());", "42")
     val tsOk = xarT21aCheckTsc(td, "t21a_nt", ts)

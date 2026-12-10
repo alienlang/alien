@@ -1736,7 +1736,31 @@ function xarThreadBadHeadP(hn) {
                                                                                                                                           : (
                                                                                                                                             al_equal(hn, "future")
                                                                                                                                               ? true
-                                                                                                                                              : (al_equal(hn, "map") ? true : (al_equal(hn, "->>") ? true : xarT18BindingP(stringToSymbol(hn))))
+                                                                                                                                              : (
+                                                                                                                                                al_equal(hn, "map")
+                                                                                                                                                  ? true
+                                                                                                                                                  : (
+                                                                                                                                                    al_equal(hn, "->>")
+                                                                                                                                                      ? true
+                                                                                                                                                      : (
+                                                                                                                                                        al_equal(hn, "quasiquote")
+                                                                                                                                                          ? true
+                                                                                                                                                          : (
+                                                                                                                                                            al_equal(hn, "unquote")
+                                                                                                                                                              ? true
+                                                                                                                                                              : (
+                                                                                                                                                                al_equal(hn, "unquote-splicing")
+                                                                                                                                                                  ? true
+                                                                                                                                                                  : (
+                                                                                                                                                                    al_equal(hn, "defmacro")
+                                                                                                                                                                      ? true
+                                                                                                                                                                      : (al_equal(hn, "pack-dyn") ? true : xarT18BindingP(stringToSymbol(hn)))
+                                                                                                                                                                  )
+                                                                                                                                                              )
+                                                                                                                                                          )
+                                                                                                                                                      )
+                                                                                                                                                  )
+                                                                                                                                              )
                                                                                                                                           )
                                                                                                                                       )
                                                                                                                                   )

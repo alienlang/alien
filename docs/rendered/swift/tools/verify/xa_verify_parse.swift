@@ -3947,6 +3947,11 @@ func xanThreadBadHeadP(_ hn: Any?) -> Any? {
         hn == "case" ||
         hn == "match" ||
         hn == "recv-match" ||
+        hn == "if-some" ||
+        hn == "when-some" ||
+        hn == "if-match" ||
+        hn == "when-match" ||
+        hn == "pack-dyn" ||
         hn == "let" ||
         hn == "let*" ||
         hn == "par-let" ||
