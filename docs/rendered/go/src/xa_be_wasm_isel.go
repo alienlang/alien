@@ -1638,15 +1638,9 @@ func xaBeWasmDivremFallback(ins any, kind any, fx any, mc any, acc any) any {
 	ta := alGet(fx, "ta")
 	tb := alGet(fx, "tb")
 	r0 := xaBeWasmOp(nth(0, args), 126, nil, fx, mc, acc)
-	a0 := xaObjWasmLocalSet(
-		ta,
-		func() any { if (alTruthy(unsigned) && alTruthy(zm)) { return alCons(131, xaObjWasmI64Const(zm, alHead(r0))) }; return alHead(r0) }(),
-	)
+	a0 := xaObjWasmLocalSet(ta, xaBeWasmDivremNorm(unsigned, dt, zm, alHead(r0)))
 	r1 := xaBeWasmOp(nth(1, args), 126, nil, fx, alTail(r0), a0)
-	a1 := xaObjWasmLocalSet(
-		tb,
-		func() any { if (alTruthy(unsigned) && alTruthy(zm)) { return alCons(131, xaObjWasmI64Const(zm, alHead(r1))) }; return alHead(r1) }(),
-	)
+	a1 := xaObjWasmLocalSet(tb, xaBeWasmDivremNorm(unsigned, dt, zm, alHead(r1)))
 	a2 := xaBeWasmAsm(
 		a1,
 		lget(tb),

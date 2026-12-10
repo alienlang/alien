@@ -1466,15 +1466,9 @@ func xaBeWasmDivremFallback(_ ins: Any?, _ kind: Any?, _ fx: Any?, _ mc: Any?, _
     let ta = fx["ta"]
     let tb = fx["tb"]
     let r0 = xaBeWasmOp(nth(0, args), 126, nil, fx, mc, acc)
-    let a0 = xaObjWasmLocalSet(
-        ta,
-        ((unsigned != nil && zm != nil) ? (131, xaObjWasmI64Const(zm, r0.0)) : r0.0)
-    )
+    let a0 = xaObjWasmLocalSet(ta, xaBeWasmDivremNorm(unsigned, dt, zm, r0.0))
     let r1 = xaBeWasmOp(nth(1, args), 126, nil, fx, r0.1, a0)
-    let a1 = xaObjWasmLocalSet(
-        tb,
-        ((unsigned != nil && zm != nil) ? (131, xaObjWasmI64Const(zm, r1.0)) : r1.0)
-    )
+    let a1 = xaObjWasmLocalSet(tb, xaBeWasmDivremNorm(unsigned, dt, zm, r1.0))
     let a2 = xaBeWasmAsm(
         a1,
         lget(tb),
