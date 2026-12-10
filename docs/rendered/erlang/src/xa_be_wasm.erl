@@ -3912,13 +3912,14 @@ xa_be_wasm_compile_mod_opts(Cmod, Lmod, TopFn, FnLblMap, DataMap, LibP, LibPfx, 
         _Th15 = xa_be_wasm_mput("typelist", [[nil, nil], [[126, 127, 127], [126]]], _Th14),
         _Th16 = xa_be_wasm_mput("flm-any", FnLblMap, _Th15),
         _Th17 = xa_be_wasm_mput("wo", al_nth(8, Td), _Th16),
+        _Th18 = xa_be_wasm_mput("par-workers", xa_be_wasm_read_par_workers(), _Th17),
         xa_be_wasm_mput(
             "nursery",
             case is_number(NurseryBytes) of
                 true -> NurseryBytes;
                 false -> 4194304
             end,
-            _Th17
+            _Th18
         )
     end,
     Mc0b = case al_truthy(Wasi) of
@@ -3968,9 +3969,9 @@ xa_be_wasm_compile_mod_opts(Cmod, Lmod, TopFn, FnLblMap, DataMap, LibP, LibPfx, 
         _Th2_2 = xa_be_wasm_mput("lbl2name", Lbl2, _Th1_2),
         xa_be_wasm_mput("data-lbls", Dlbls2, _Th2_2)
     end,
-    Cu = xa_be_wasm_compile_fns(Ufns, DataMap, FnLblMap, nil, Mc1, nil),
-    Cr = xa_be_wasm_compile_fns(Rfns, RtDm, RtLblMap, true, al_cdr(Cu), nil),
-    Co = xa_be_wasm_compile_fns(OwnFns, RtDm, RtLblMap, true, al_cdr(Cr), nil),
+    Cu = xa_be_wasm_compile_fns_par(Ufns, DataMap, FnLblMap, nil, Mc1),
+    Cr = xa_be_wasm_compile_fns_par(Rfns, RtDm, RtLblMap, true, al_cdr(Cu)),
+    Co = xa_be_wasm_compile_fns_par(OwnFns, RtDm, RtLblMap, true, al_cdr(Cr)),
     Mc2 = al_cdr(Co),
     Stubs = xa_be_wasm_stub_recs(StubSpecs, Mc2, nil),
     Gi = xa_be_wasm_gen_init_program_diet(
@@ -4021,7 +4022,7 @@ xa_be_wasm_compile_mod_opts(Cmod, Lmod, TopFn, FnLblMap, DataMap, LibP, LibPfx, 
     _Vstubs = xa_be_wasm_verify_live_stubs(StubSpecs, LiveSeen, Mc4),
     Thunks = xa_be_wasm_thunk_recs(maps:get("thunk-ord", Mc4, nil), Mc4, nil),
     AllRecs = xa_append_fast(PreRecs, Thunks),
-    Fin = xa_be_wasm_finish_funcs_live(AllRecs, Nimp, ThunkBase, LiveSeen, Amap, Mc4, nil, nil),
+    Fin = xa_be_wasm_finish_funcs_live_par(AllRecs, Nimp, ThunkBase, LiveSeen, Amap, Mc4),
     Mc5 = al_nth(1, Fin),
     ImpR = xa_be_wasm_import_types(Imports, Mc5, nil),
     Mc6 = al_cdr(ImpR),

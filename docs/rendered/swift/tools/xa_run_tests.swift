@@ -2631,6 +2631,14 @@ func xrtMtMlJobs(_ cfg: Any?) -> Any? {
             120
         ),
         xrtCmdJob(
+            "p5-wasm-par-size",
+            "",
+            xrtAlnScript(repo, "tests/multi_target/p5_wasm_par_size_test.aln", nil),
+            env,
+            wd,
+            120
+        ),
+        xrtCmdJob(
             "wasm32-rt-diet",
             "",
             xrtAlnScript(repo, "tests/multi_target/wasm32_rt_diet_test.aln", nil),
