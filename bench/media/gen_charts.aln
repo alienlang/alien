@@ -34,6 +34,7 @@
         (list "png-encode/ui_840x630.rgb" "alien" "libpng") (list "png-encode/gray_1920x1080.g8" "alien" "libpng")
         (list "vp8l-decode/photo1080_ll" "alien" "libwebp") (list "vp8l-decode/sticker1024_ll" "alien" "libwebp")
         (list "vp8l-decode/ui840_ll" "alien" "libwebp")
+        (list "vp8-decode/photo1080_q75" "alien" "libwebp")
         (list "vp8l-encode/photo_1920x1080.rgba" "alien" "libwebp-p0" "libwebp-p6")
         (list "vp8l-encode/sticker_1024x1024.rgba" "alien" "libwebp-p0" "libwebp-p6")
         (list "vp8l-encode/ui_840x630.rgba" "alien" "libwebp-p0" "libwebp-p6")))
@@ -44,7 +45,7 @@
     (cond
       ((not (equal (jget doc "schema") "alien-media-bench/2")) "schema is not alien-media-bench/2")
       ((not (vecp rows)) "no rows")
-      ((not (fx= (vec-len rows) 18)) (cat "expected the 18 frozen rows, found " (str (vec-len rows))))
+      ((not (fx= (vec-len rows) 19)) (cat "expected the 19 frozen rows, found " (str (vec-len rows))))
       ((not (and (fixnump rounds) (fx> rounds 0))) "missing round count")
       ((not (j/json-bool-p (jget doc "publishable"))) "missing publishable flag")
       ((not (j/json-bool-p (jget (jget doc "host") "pinned"))) "missing pinning record")
@@ -66,7 +67,7 @@
       ((fx> (len (outputs-bad rows 0 (jget o "encode_output_bytes"))) 0) (outputs-bad rows 0 (jget o "encode_output_bytes")))
       ((not (and (vecp (jget o "fault_tests")) (fx= (vec-len (jget o "fault_tests")) 14) (all-fault-ok (jget o "fault_tests") 0))) "fault tests are missing")
       ((not (and (vecp (jget o "memory_telemetry")) (fx> (vec-len (jget o "memory_telemetry")) 0))) "memory telemetry is missing")
-      ((not (and (vecp (jget o "scored_parity")) (fx= (vec-len (jget o "scored_parity")) 36) (parity-complete (jget o "scored_parity") (expected-rows))))
+      ((not (and (vecp (jget o "scored_parity")) (fx= (vec-len (jget o "scored_parity")) 38) (parity-complete (jget o "scored_parity") (expected-rows))))
        "the oracle's scored parity records are missing or not identical")
       ((fx> (len (validate-extra (jget doc "report_rows") 0 rounds "report")) 0) (validate-extra (jget doc "report_rows") 0 rounds "report"))
       ((fx> (len (validate-extra (jget doc "reference_rows") 0 rounds "reference")) 0) (validate-extra (jget doc "reference_rows") 0 rounds "reference"))
@@ -283,7 +284,7 @@
 ;; SHA-256 of the newline-joined sorted "<16-hex input digest> <acc|rej>" pairs of a codec's 2,000 presubmit mutants:
 ;; Alien's per-input outcomes, which the mutant suites print as outcomes= and the media test runner checks offline.
 (def- mutant-outcome-digest ((kind str)) -> str
-  (if (equal kind "png") "57773d2b3e3a4fdd7762a58f09510f88c05ee873bd317a0a2384684a9869b9db"
+  (if (equal kind "png") "6b5d4db54ab30542a421522096653d0ae7127d9138a2150dd92f73cfe9210471"
     "6d5514c4fd5e351d4b7fc16291a240031c196623f866d44a1c1930f6106c558a"))
 
 ;; The number of records Alien accepted.
@@ -315,7 +316,7 @@
 ;; by their seeds (tests/media/png_mutants_test.aln, tests/media/vp8l_mutants_test.aln); changing a mutator changes this
 ;; value together with the verbatim fixtures.
 (def- mutant-set-digest ((kind str)) -> str
-  (if (equal kind "png") "c99e3babc0d0c7bf15f6fb01de5fe85d5135440418b752a0a1a016584b6df5cb"
+  (if (equal kind "png") "79d834c0c5dac643b2c8bae6efa219b775e0e9c23b9a120c8fd8cf2b0dd46b43"
     "65dde20adf2a573ba41167ddad374e07cfbf120c80124ed9c23fc205b58d45e0"))
 
 ;; The 16-hex input digests a non-mutant group must hold: the divergence fixtures of its kind, or the scored,
@@ -331,7 +332,8 @@
 ;; The scored decode input files of a kind.
 (def- scored-files ((kind str) (bs (list (list str))) (acc (list str))) -> (list str)
   (cond ((null bs) acc)
-        ((and (s/ends-with (nth 1 (car bs)) "-decode") (s/ends-with (nth 2 (car bs)) (cat "." (if (equal kind "png") "png" "webp"))))
+        ((and (or (equal (nth 1 (car bs)) "png-decode") (equal (nth 1 (car bs)) "vp8l-decode"))
+              (s/ends-with (nth 2 (car bs)) (cat "." (if (equal kind "png") "png" "webp"))))
          (scored-files kind (cdr bs) (cons (nth 2 (car bs)) acc)))
         (t (scored-files kind (cdr bs) acc))))
 
@@ -455,7 +457,10 @@
 
 ;; The input files of the scored decode rows.
 (def- decode-inputs ((bs (list (list str))) (acc (list str))) -> (list str)
-  (cond ((null bs) acc) ((s/ends-with (nth 1 (car bs)) "-decode") (decode-inputs (cdr bs) (cons (nth 2 (car bs)) acc))) (t (decode-inputs (cdr bs) acc))))
+  (cond ((null bs) acc)
+        ((or (equal (nth 1 (car bs)) "png-decode") (equal (nth 1 (car bs)) "vp8l-decode"))
+         (decode-inputs (cdr bs) (cons (nth 2 (car bs)) acc)))
+        (t (decode-inputs (cdr bs) acc))))
 
 ;; The files of the divergence manifest's fixture rows.
 (def- manifest-fixtures ((ls (list str)) (acc (list str))) -> (list str)
@@ -659,7 +664,8 @@
         (list "png-encode/photo_1920x1080.rgb" "png-encode" "photo_1920x1080.rgb") (list "png-encode/sticker_1024x1024.rgba" "png-encode" "sticker_1024x1024.rgba")
         (list "png-encode/ui_840x630.rgb" "png-encode" "ui_840x630.rgb") (list "png-encode/gray_1920x1080.g8" "png-encode" "gray_1920x1080.g8")
         (list "vp8l-decode/photo1080_ll" "vp8l-decode" "photo1080_ll.webp") (list "vp8l-decode/sticker1024_ll" "vp8l-decode" "sticker1024_ll.webp")
-        (list "vp8l-decode/ui840_ll" "vp8l-decode" "ui840_ll.webp") (list "vp8l-encode/photo_1920x1080.rgba" "vp8l-encode" "photo_1920x1080.rgba")
+        (list "vp8l-decode/ui840_ll" "vp8l-decode" "ui840_ll.webp") (list "vp8-decode/photo1080_q75" "vp8-decode" "photo1080_q75.webp")
+        (list "vp8l-encode/photo_1920x1080.rgba" "vp8l-encode" "photo_1920x1080.rgba")
         (list "vp8l-encode/sticker_1024x1024.rgba" "vp8l-encode" "sticker_1024x1024.rgba") (list "vp8l-encode/ui_840x630.rgba" "vp8l-encode" "ui_840x630.rgba")))
 
 ;; "" when each scored row has exactly its frozen group and input, else the first mismatch.
@@ -744,7 +750,7 @@
 
 ;; The reference row ids, as bench/media/run.aln times them.
 (def- expected-reference () -> (list any)
-  (list "vp8-decode/photo1080_q75" "camera/nv21-rgba-1080p" "camera/bilinear-1080p-720p" "camera/box-1080p-480x270" "camera/rgba-gray-1080p"))
+  (list "camera/nv21-rgba-1080p" "camera/bilinear-1080p-720p" "camera/box-1080p-480x270" "camera/rgba-gray-1080p"))
 
 ;; True when every PNG decode row has positive phase samples and its four phase-noise records.
 (def- phases-ok ((rows (vec any)) (i i64)) -> bool
@@ -850,7 +856,7 @@
                  (list "png-decode/sticker1024_rgba8" "1024x1024x4x8") (list "png-decode/ui840_rgba8" "840x630x4x8")
                  (list "png-decode/ui840_rgb8" "840x630x3x8") (list "png-decode/ui840_pal8" "840x630x3x8")
                  (list "vp8l-decode/photo1080_ll" "1920x1080x4x8") (list "vp8l-decode/sticker1024_ll" "1024x1024x4x8")
-                 (list "vp8l-decode/ui840_ll" "840x630x4x8"))))
+                 (list "vp8l-decode/ui840_ll" "840x630x4x8") (list "vp8-decode/photo1080_q75" "1920x1080x4x8"))))
     (lookup-geometry g id)))
 
 ;; The geometry of id in the table, or "".
@@ -1177,7 +1183,7 @@
       "publishable (Section 9.3)"
       (cat "exploratory: "
            (s/join-nonempty (list (if pinned "" "unpinned") (if (j/json-true-p (jget (jget doc "source") "dirty")) "dirty tree" "")
-                                  (if (fx> loaded 0) (cat "load " (str loaded) "/18") "") (if (fx> noisy 0) (cat "CV " (str noisy) "/18") ""))
+                                  (if (fx> loaded 0) (cat "load " (str loaded) "/19") "") (if (fx> noisy 0) (cat "CV " (str noisy) "/19") ""))
                             ", ")))))
 
 ;; "" when the card's fixed texts fit (title, subtitles, note, and legend, measured like the rows), else the first
@@ -1289,7 +1295,7 @@
              (ms (jget g5 "alien-1core")) " ms** (1 core, serial `media_pipeline`) and **"
              (ms (jget g5 "alien-4core")) " ms** (4 cores, stock `media_par`, bit-identical output SHA-256 `"
              (sub (str (jget g5 "out_sha256")) 0 12) "`).\n"
-             "  - 1080p building blocks (1 core, scalar pure Alien): `nv21-rgba` **"
+             "  - 1080p building blocks (1 core, R4 SIMD + pure Alien): `nv21-rgba` **"
              (ms (jget st "nv21-rgba-reused")) " ms** reused / **"
              (ms (jget st "nv21-rgba-fresh")) " ms** fresh (`" (str (jget w5 "nv21_rgba_c_parity"))
              "` to libyuv `MaskCpuFlags(1)` C path), `bilinear-720p` **"
@@ -1297,7 +1303,7 @@
              (ms (jget st "box-480x270")) " ms**, `rgba-gray` **"
              (ms (jget st "rgba-gray")) " ms**.\n"
              "  - Promoted `wasm32` parity verified on pinned Node `" (str (jget eng "node"))
-             "` and Bun `" (str (jget eng "bun")) "` across all 16 allowlisted modules and 4 cells.\n")))))
+             "` and Bun `" (str (jget eng "bun")) "` across all 21 promoted modules + H4 camera demo and 4 cells.\n")))))
 
 ;; Renders the BENCH:MEDIA block from the results.
 (def- block ((doc any) (dr (pair f64 f64)) (er (pair f64 f64)) (vr (pair f64 f64)) (vt (pair f64 f64)) (vs (pair f64 f64))) -> str
@@ -1307,7 +1313,7 @@
          (picture "media-2" "Mobile media: PNG encode, Alien vs libpng (ms)")
          (picture "media-3" "Mobile media: lossless WebP decode and encode, Alien vs libwebp (ms)")
          "</p>\n\n"
-         "- **Scope:** the frozen 18-row W1 scored set of the [mobile media design](ALIEN-MOBILE-MEDIA-DESIGN.md#102-waves).\n"
+         "- **Scope:** the frozen 19-row scored set of the [mobile media design](ALIEN-MOBILE-MEDIA-DESIGN.md#102-waves) (W1 18-row set + W8 VP8 lossy `photo1080_q75`).\n"
          "  - Alien at `-O2`, library tree `" (sub (str (jget src "lib_tree")) 0 12) "`.\n"
          "  - Pinned libpng 1.6.59 (zlib 1.3.1), Wuffs 0.4.0-alpha.12, and libwebp 1.6.0.\n"
          "  - One " (if (j/json-true-p (jget (jget doc "host") "pinned")) "pinned " "unpinned ") (str (jget (jget doc "host") "cpu_model")) " core, "
@@ -1316,6 +1322,9 @@
          "- **PNG decode:** Alien takes **" (f2 (car dr)) "x to " (f2 (cdr dr)) "x** the libpng time across 8 rows.\n"
          "- **PNG encode:** Alien takes **" (f2 (car er)) "x to " (f2 (cdr er)) "x** the libpng time across 4 rows.\n"
          "- **Lossless WebP decode:** Alien takes **" (f2 (car vr)) "x to " (f2 (cdr vr)) "x** the libwebp time across 3 rows.\n"
+         "- **Lossy WebP decode (`VP8 `):** Alien takes **"
+         (let ((lr (ratio-range (jget doc "rows") (list "vp8-decode/photo1080_q75") "alien" "libwebp" 1000000.0 0.0 nil))) (f2 (car lr)))
+         "x** the libwebp time on `photo1080_q75` (0-diff YUV + RGBA parity vs SIMD-disabled libwebp 1.6.0).\n"
          "- **Lossless WebP encode time:** Alien takes **" (f2 (car vt)) "x to " (f2 (cdr vt)) "x** the libwebp preset 0 time (`exact = 1`).\n"
          "- **Lossless WebP encode size:** Alien's files are **" (f2 (car vs)) "x to " (f2 (cdr vs)) "x** the preset 0 size.\n"
          (w5-camera-lines doc)
@@ -1331,8 +1340,8 @@
          (noisy (noisy-rows rows 0 0)) (loaded (loaded-rows rows 0 cap 0)))
     (cat (if pinned "" "  - CPU pinning was not verified.\n")
          (if (j/json-true-p (jget (jget doc "source") "dirty")) "  - The source tree was dirty.\n" "")
-         (if (fx> loaded 0) (cat "  - Host load was above 10% in " (str loaded) " of 18 rows.\n") "")
-         (if (fx> noisy 0) (cat "  - The CV was 3% or more in " (str noisy) " of 18 rows.\n") ""))))
+         (if (fx> loaded 0) (cat "  - Host load was above 10% in " (str loaded) " of 19 rows.\n") "")
+         (if (fx> noisy 0) (cat "  - The CV was 3% or more in " (str noisy) " of 19 rows.\n") ""))))
 
 ;; Replaces the BENCH:MEDIA block of text (which must exist exactly once).
 (def- with-block ((text str) (blk str)) -> str
