@@ -24,6 +24,7 @@
 #include <string.h>
 #include <sys/ioctl.h>
 #include <sys/mman.h>
+#include <sys/time.h>
 #include <time.h>
 #include <unistd.h>
 
@@ -279,13 +280,17 @@ static RunRes run_once(int kvm_fd, const GuestImage *img, int tamper_ma, int tam
     uint64_t t0 = mono_ns();
     int halted = 0;
 
-    /* Host-side wall-clock deadline (10 s) interrupts spinning/non-exiting guests via SIGALRM -> KVM_RUN EINTR! */
+    /* Host-side repeating deadline (10 s initial, 100 ms repeat) closes any check-to-KVM_RUN race! */
     g_timed_out = 0;
     struct sigaction sa;
     memset(&sa, 0, sizeof(sa));
     sa.sa_handler = on_sigalrm;
     sigaction(SIGALRM, &sa, NULL);
-    alarm(10);
+    struct itimerval itv;
+    memset(&itv, 0, sizeof(itv));
+    itv.it_value.tv_sec = 10;
+    itv.it_interval.tv_usec = 100000;
+    setitimer(ITIMER_REAL, &itv, NULL);
 
     for (int iters = 0; iters < 200000; iters++) {
         if (g_timed_out) break;
@@ -339,7 +344,8 @@ static RunRes run_once(int kvm_fd, const GuestImage *img, int tamper_ma, int tam
             break;
         }
     }
-    alarm(0);
+    memset(&itv, 0, sizeof(itv));
+    setitimer(ITIMER_REAL, &itv, NULL);
     uint64_t t1 = mono_ns();
     out.guest_exec_us = (double)(t1 - t0) / 1000.0;
     out.ok = halted && !g_timed_out;
