@@ -3667,7 +3667,7 @@ private fun xaAirRtPalExtBytesCore(): Any? {
                 "impl",
                 listOf("static", listOf("ret", 4096L)),
                 listOf(
-                    "portable",
+                    "apple",
                     listOf(
                         "let",
                         listOf(
@@ -3685,6 +3685,100 @@ private fun xaAirRtPalExtBytesCore(): Any? {
                                 listOf("==", listOf("and", "pg", listOf("-", "pg", 1L)), 0L)
                             ),
                             listOf("ret", "pg"),
+                            listOf("ret", 4096L)
+                        )
+                    )
+                ),
+                listOf(
+                    "android",
+                    listOf(
+                        "let",
+                        listOf(
+                            listOf(
+                                "pg",
+                                "i64",
+                                listOf("sext", "i64", listOf("trunc", "i32", listOf("call-ext-raw", "getpagesize", 0L)))
+                            )
+                        ),
+                        listOf(
+                            "if",
+                            listOf(
+                                "and",
+                                listOf(">=", "pg", 4096L),
+                                listOf("==", listOf("and", "pg", listOf("-", "pg", 1L)), 0L)
+                            ),
+                            listOf("ret", "pg"),
+                            listOf("ret", 4096L)
+                        )
+                    )
+                ),
+                listOf("windows", listOf("ret", 4096L)),
+                listOf(
+                    "portable",
+                    listOf(
+                        "let",
+                        listOf(
+                            listOf("pth", "ptr", listOf("alloca", 16L)),
+                            listOf("ent", "ptr", listOf("alloca", 16L)),
+                            listOf("got", "i64", 0L),
+                            listOf("pg", "i64", 4096L)
+                        ),
+                        listOf("store", "i32", "pth", 0L, listOf("trunc", "i32", 1869770799L)),
+                        listOf("store", "i32", "pth", 4L, listOf("trunc", "i32", 1702047587L)),
+                        listOf("store", "i32", "pth", 8L, listOf("trunc", "i32", 1630496364L)),
+                        listOf("store", "i32", "pth", 12L, listOf("trunc", "i32", 7764085L)),
+                        listOf(
+                            "let",
+                            listOf(listOf("afd", "i64", listOf("sys", "openat", -100L, listOf("ptr->i64", "pth"), 524288L, 0L))),
+                            listOf("if", listOf("<", "afd", 0L), listOf("ret", 4096L)),
+                            listOf(
+                                "while",
+                                listOf("<", "got", 16L),
+                                listOf(
+                                    "let",
+                                    listOf(
+                                        listOf(
+                                            "nr",
+                                            "i64",
+                                            listOf(
+                                                "sys",
+                                                "read",
+                                                "afd",
+                                                listOf("+", listOf("ptr->i64", "ent"), "got"),
+                                                listOf("-", 16L, "got")
+                                            )
+                                        )
+                                    ),
+                                    listOf("if", listOf("==", "nr", -4L), listOf("continue")),
+                                    listOf("if", listOf("<=", "nr", 0L), listOf("break")),
+                                    listOf("set!", "got", listOf("+", "got", "nr")),
+                                    listOf(
+                                        "if",
+                                        listOf("==", "got", 16L),
+                                        listOf(
+                                            "let",
+                                            listOf(listOf("at", "i64", listOf("load", "i64", "ent", 0L))),
+                                            listOf("if", listOf("==", "at", 6L), listOf("set!", "pg", listOf("load", "i64", "ent", 8L))),
+                                            listOf(
+                                                "if",
+                                                listOf("and", listOf("!=", "at", 0L), listOf("!=", "at", 6L)),
+                                                listOf("set!", "got", 0L)
+                                            )
+                                        )
+                                    )
+                                )
+                            ),
+                            listOf("sys-void", "close", "afd"),
+                            listOf(
+                                "if",
+                                listOf(
+                                    "and",
+                                    listOf(">=", "pg", 4096L),
+                                    listOf("<=", "pg", 65536L),
+                                    listOf("==", listOf("and", "pg", listOf("-", "pg", 1L)), 0L)
+                                ),
+                                listOf("ret", "pg")
+                            ),
                             listOf("ret", 4096L)
                         )
                     )

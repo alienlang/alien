@@ -1,4 +1,4 @@
-// [Alien pure view (js) | 241 fns, 0 structs | 35 effectful]
+// [Alien pure view (js) | 244 fns, 0 structs | 37 effectful]
 // effects: sys-exec=6, spawn=1
 // integer model: every Alien integer is a BigInt (123n; exact, arbitrary precision); f64 values are Numbers;
 // mixing the two throws TypeError as in Alien. String(x) prints an integer without the n suffix.
@@ -3640,6 +3640,19 @@ function xalMachoFileMeta(src) {
   }
 }
 
+/** Return true when `xs` is a proper list containing only strings. */
+// local
+/** @param {unknown} xs @returns {boolean} */
+function xalMachoStrListP(xs) {
+  if ((xs === null)) {
+    return true;
+  } else if ((pairp(xs) && stringp(head(xs)))) {
+    return xalMachoStrListP(tail(xs));
+  } else {
+    return null;
+  }
+}
+
 /** Read a cached per-module metadata entry `(mod-names . import-names)` from `cache-dir`, or nil on miss/corruption. */
 // local
 /** @param {string} path @param {string} mkey @caps (!fs-ro !try) @returns {unknown} */
@@ -3662,7 +3675,12 @@ function xalMachoReadMetaCache(path, mkey) {
         pairp(al_at(pr, 1n)) &&
         (tail(al_at(pr, 1n)) === null) &&
         pairp(head(al_at(pr, 1n))))) {
-        return head(al_at(pr, 1n));
+        const rec = head(al_at(pr, 1n));
+        if ((al_truthy(xalMachoStrListP(head(rec))) && al_truthy(xalMachoStrListP(tail(rec))))) {
+          return rec;
+        } else {
+          return null;
+        }
       } else {
         return null;
       }
@@ -4033,15 +4051,129 @@ function xalMachoEnsureObj(topoIdxs, fvec, orderedHashes, srcMap, compiler, tcMo
             } else {
               const dig = xalSha256Hex(("MACHO-OBJ-V2\n" + okey + "\n" + bs));
               const tmpSha = (shaPath + ".tmp." + tmpTag);
-              sysRename(tmpObj, objPath);
-              bytesWriteFile(dig, tmpSha, 384n);
-              sysRename(tmpSha, shaPath);
-              return [objPath, bs, null, null];
+              const pubOk = (
+                al_truthy(bytesWriteFile(dig, tmpSha, 384n))
+                  ? (al_truthy(sysRename(tmpObj, objPath)) ? sysRename(tmpSha, shaPath) : null)
+                  : null
+              );
+              if (al_truthy(pubOk)) {
+                return [objPath, bs, null, null];
+              } else {
+                xaTry(
+                  (() => {
+                    return sysUnlink(tmpObj);
+                  })
+                );
+                xaTry(
+                  (() => {
+                    return sysUnlink(tmpSha);
+                  })
+                );
+                return [null, null, null, ("Cannot publish cached Mach-O object: " + objPath)];
+              }
             }
           }
         }
       }
     }
+  }
+}
+
+/** Validate Darwin `.darwin-link.json` sidecar path against symlinks, directories, cache aliasing, and input aliasing. */
+// local
+/** @param {string} planP @param {string} cacheDir @param {unknown} keyPath @param {unknown} stagingDir @param {string} compilerLabel @param {string} manifestPath @param {XalStrList} userPaths @caps (!fs-ro !exec !try) @returns {unknown} */
+function xalMachoPlanSafeErr(planP, cacheDir, keyPath, stagingDir, compilerLabel, manifestPath, userPaths) {
+  if (al_truthy(xalLstatSymlinkP(planP))) {
+    return ("Refusing symlinked Darwin link plan output: " + planP);
+  } else if (al_truthy((() => {
+    const st = xalLstatOrErr(planP);
+    return (pairp(st) ? nth(3n, st) : null);
+  })())) {
+    return ("Darwin link plan output is a directory: " + planP);
+  } else {
+    const [calias, cerr] = xalOutputCacheAlias(planP, cacheDir, keyPath, null, stagingDir);
+    if (al_truthy(cerr)) {
+      return cerr;
+    } else if (al_truthy(calias)) {
+      return calias;
+    } else {
+      const [ialias, ierr] = xalOutputInputAlias(planP, cons(compilerLabel, cons(manifestPath, userPaths)));
+      if (al_truthy(ierr)) {
+        return ierr;
+      } else if (al_truthy(ialias)) {
+        return ("Darwin link plan output aliases a build input: " + ialias);
+      } else {
+        return null;
+      }
+    }
+  }
+}
+
+/**
+ * Publish Mach-O archive `out-path` and sidecar `plan-p` (each by rename) from a private mode-0700 staging directory, or
+ * from temp names inside the preflight-verified private output directory ('priv, zero forks, like xal-publish-elf-with-stage).
+ */
+// local
+/** @param {string} outPath @param {string} arBytes @param {string} planP @param {string} planJson @param {unknown} stageInfo @caps (!io !fs !exec !try) @returns {unknown} */
+function xalMachoPublishPair(outPath, arBytes, planP, planJson, stageInfo) {
+  const haveStage = (al_truthy(stageInfo) ? al_eq(al_at(stageInfo, 0n), sym("stage")) : null);
+  const priv = (al_truthy(stageInfo) ? al_eq(al_at(stageInfo, 0n), sym("priv")) : null);
+  const stRes = (al_truthy(haveStage) ? cons(al_at(stageInfo, 1n), null) : (al_truthy(priv) ? cons(al_at(stageInfo, 1n), null) : (() => {
+    const [d, e] = xalOutputStaging(outPath);
+    return cons(d, e);
+  })()));
+  const staging = head(stRes);
+  const serr = tail(stRes);
+  if (al_truthy(serr)) {
+    return serr;
+  } else {
+    const odir = (al_truthy(priv) ? staging : xalPathDirname(staging));
+    const ts = al_str(sysTimeNs());
+    const arTmp = (
+      al_truthy(priv)
+        ? xalPathJoin(odir, (".tmp_mar_" + ts + "_" + al_sub(xalHash16(outPath), 0n, 8n)))
+        : xalPathJoin(staging, "archive.a")
+    );
+    const plTmp = (
+      al_truthy(priv)
+        ? xalPathJoin(odir, (".tmp_mpl_" + ts + "_" + al_sub(xalHash16(planP), 0n, 8n)))
+        : xalPathJoin(staging, "plan.json")
+    );
+    const arDst = xalPathJoin(odir, xalPathBasename(outPath));
+    const plDst = xalPathJoin(odir, xalPathBasename(planP));
+    const wAr = xaTry(
+      (() => {
+        return bytesWriteFile(arBytes, arTmp, 420n);
+      })
+    );
+    const wPl = (
+      (al_eq(al_at(wAr, 0n), sym("ok")) && al_truthy(al_at(wAr, 1n)))
+        ? xaTry(
+          (() => {
+            return bytesWriteFile(planJson, plTmp, 420n);
+          })
+        )
+        : [sym("err"), null]
+    );
+    const err = ((!(al_eq(al_at(wAr, 0n), sym("ok")) && al_truthy(al_at(wAr, 1n)))) ? ("Cannot write Mach-O archive: " + outPath) : ((!(al_eq(al_at(wPl, 0n), sym("ok")) && al_truthy(al_at(wPl, 1n)))) ? ("Cannot write Darwin link plan: " + planP) : ((!(al_truthy(sysRename(arTmp, arDst)))) ? ("Cannot publish Mach-O archive: " + outPath) : ((!(al_truthy(sysRename(plTmp, plDst)))) ? ("Cannot publish Darwin link plan: " + planP) : null))));
+    if (al_truthy(err)) {
+      xaTry(
+        (() => {
+          return sysUnlink(arTmp);
+        })
+      );
+      xaTry(
+        (() => {
+          return sysUnlink(plTmp);
+        })
+      );
+    }
+    if ((al_truthy(haveStage) || al_truthy(priv))) {
+      null;
+    } else {
+      xalRmEmptyStage(staging);
+    }
+    return err;
   }
 }
 
@@ -4055,6 +4187,8 @@ function xalBuildMachoManifest(manifestPath, outPath, compiler, cacheDir, wbPair
   const nw = ((head(wbPair) <= 0n) ? 4n : head(wbPair));
   const compKey = al_at(compiler, 1n);
   const compilerLabel = al_at(compiler, 2n);
+  const keyPath = al_vec_get_or(compiler, 5n, null);
+  const stagingDir = al_vec_get_or(compiler, 6n, null);
   const stageInfo = al_vec_get_or(compiler, 8n, null);
   const preUpaths = al_vec_get_or(compiler, 9n, null);
   const tcMode = al_vec_get_or(compiler, 10n, "");
@@ -4070,94 +4204,91 @@ function xalBuildMachoManifest(manifestPath, outPath, compiler, cacheDir, wbPair
     if (al_truthy(merr)) {
       return xalFailStaged(stageInfo, merr);
     } else {
-      const [fstats, srcMap, ferr] = xalHashAllSourcesWithSrcs(userPaths, nw);
-      if (al_truthy(ferr)) {
-        return xalFailStaged(stageInfo, ferr);
+      const isArOut = (
+        al_bool((al_len(outPath) >= 2n)) &&
+        al_equal(al_sub(outPath, al_wrap((al_len(outPath) - 2n)), al_len(outPath)), ".a")
+      );
+      const useDarwinLd = (al_truthy(xalHostDarwinP()) ? al_bool((!al_truthy(isArOut))) : null);
+      const planP = (outPath + ".darwin-link.json");
+      const planErr = (
+        al_truthy(useDarwinLd)
+          ? null
+          : xalMachoPlanSafeErr(planP, cacheDir, keyPath, stagingDir, compilerLabel, manifestPath, userPaths)
+      );
+      if (al_truthy(planErr)) {
+        return xalFailStaged(stageInfo, planErr);
       } else {
-        const fvec = vec(...fstats);
-        const nUser = al_len(fvec);
-        const [metas, modOwner, parseHits, parseMisses] = xalMachoLoadMetasLoop(0n, nUser, fvec, srcMap, compKey, cacheDir, null, new Map(), 0n, 0n);
-        const scanNs = al_wrap((sysTimeNs() - tScan0));
-        const tComp0 = sysTimeNs();
-        const topoIdxs = xalMachoTopoAll(0n, nUser, metas, modOwner, new Map(), null);
-        const ordHashes = xalMachoIdxField(topoIdxs, fvec, 4n, null);
-        const [objPath, objBytes, objHit, oerr] = xalMachoEnsureObj(topoIdxs, fvec, ordHashes, srcMap, compiler, tcMode, cacheDir);
-        if (al_truthy(oerr)) {
-          return xalFailStaged(stageInfo, oerr);
+        const [fstats, srcMap, ferr] = xalHashAllSourcesWithSrcs(userPaths, nw);
+        if (al_truthy(ferr)) {
+          return xalFailStaged(stageInfo, ferr);
         } else {
-          const compNs = al_wrap((sysTimeNs() - tComp0));
-          const tLnk0 = sysTimeNs();
-          const isArOut = (
-            al_bool((al_len(outPath) >= 2n)) &&
-            al_equal(al_sub(outPath, al_wrap((al_len(outPath) - 2n)), al_len(outPath)), ".a")
-          );
-          const useDarwinLd = (al_truthy(xalHostDarwinP()) ? al_bool((!al_truthy(isArOut))) : null);
-          const planP = (outPath + ".darwin-link.json");
-          const linkErr = (
-            al_truthy(useDarwinLd)
-              ? (() => {
-                const lx = sysExec(["clang", "-arch", "arm64", "-Wl,-dead_strip", objPath, "-o", outPath], "");
-                if ((head(lx) === 0n)) {
-                  return null;
-                } else {
-                  return ("clang arm64 link failed: " + nth(2n, lx));
-                }
-              })()
-              : (() => {
-                const arBytes = xalBsdArPack("app.o", objBytes);
-                const tmpAr = (outPath + ".tmp." + al_str(sysTimeNs()));
-                const planJson = xalMachoLinkPlanJson(outPath, objPath, parseHits, parseMisses, objHit);
-                const tmpPl = (planP + ".tmp." + al_str(sysTimeNs()));
-                if ((al_truthy(bytesWriteFile(arBytes, tmpAr, 420n)) && al_truthy(sysRename(tmpAr, outPath)))) {
-                  if ((al_truthy(bytesWriteFile(planJson, tmpPl, 420n)) && al_truthy(sysRename(tmpPl, planP)))) {
+          const fvec = vec(...fstats);
+          const nUser = al_len(fvec);
+          const [metas, modOwner, parseHits, parseMisses] = xalMachoLoadMetasLoop(0n, nUser, fvec, srcMap, compKey, cacheDir, null, new Map(), 0n, 0n);
+          const scanNs = al_wrap((sysTimeNs() - tScan0));
+          const tComp0 = sysTimeNs();
+          const topoIdxs = xalMachoTopoAll(0n, nUser, metas, modOwner, new Map(), null);
+          const ordHashes = xalMachoIdxField(topoIdxs, fvec, 4n, null);
+          const [objPath, objBytes, objHit, oerr] = xalMachoEnsureObj(topoIdxs, fvec, ordHashes, srcMap, compiler, tcMode, cacheDir);
+          if (al_truthy(oerr)) {
+            return xalFailStaged(stageInfo, oerr);
+          } else {
+            const compNs = al_wrap((sysTimeNs() - tComp0));
+            const tLnk0 = sysTimeNs();
+            const linkErr = (
+              al_truthy(useDarwinLd)
+                ? (() => {
+                  const lx = sysExec(["clang", "-arch", "arm64", "-Wl,-dead_strip", objPath, "-o", outPath], "");
+                  if ((head(lx) === 0n)) {
                     return null;
                   } else {
-                    sysUnlink(tmpPl);
-                    return ("Cannot write Darwin link plan: " + planP);
+                    return ("clang arm64 link failed: " + nth(2n, lx));
                   }
-                } else {
-                  sysUnlink(tmpAr);
-                  return ("Cannot write Mach-O archive: " + outPath);
-                }
-              })()
-          );
-          if (al_truthy(linkErr)) {
-            return xalFailStaged(stageInfo, linkErr);
-          } else {
-            const lnkNs = al_wrap((sysTimeNs() - tLnk0));
-            const totNs = al_wrap((sysTimeNs() - tTot0));
-            const outBs = al_or(xalReadInput(outPath), () => "");
-            const outSz = al_len(outBs);
-            xalCleanupStageInfo(stageInfo);
-            return [[
-              outPath,
-              manifestPath,
-              compilerLabel,
-              cacheDir,
-              nUser,
-              nUser,
-              null,
-              parseHits,
-              parseMisses,
-              parseHits,
-              parseMisses,
-              objHit,
-              null,
-              al_wrap(al_div(al_wrap((scanNs + 50000n)), 100000n)),
-              al_wrap(al_div(al_wrap((compNs + 50000n)), 100000n)),
-              0n,
-              al_wrap(al_div(al_wrap((lnkNs + 50000n)), 100000n)),
-              al_wrap(al_div(al_wrap((totNs + 50000n)), 100000n)),
-              outSz,
-              al_len(objBytes),
-              0n,
-              0n,
-              0n,
-              0n,
-              0n,
-              "aarch64-apple-darwin",
-              (al_truthy(useDarwinLd) ? "" : planP)
-            ], null];
+                })()
+                : (() => {
+                  const arBytes = xalBsdArPack("app.o", objBytes);
+                  const planJson = xalMachoLinkPlanJson(outPath, objPath, parseHits, parseMisses, objHit);
+                  return xalMachoPublishPair(outPath, arBytes, planP, planJson, stageInfo);
+                })()
+            );
+            if (al_truthy(linkErr)) {
+              return xalFailStaged(stageInfo, linkErr);
+            } else {
+              const lnkNs = al_wrap((sysTimeNs() - tLnk0));
+              const totNs = al_wrap((sysTimeNs() - tTot0));
+              const outBs = al_or(xalReadInput(outPath), () => "");
+              const outSz = al_len(outBs);
+              xalCleanupStageInfo(stageInfo);
+              return [[
+                outPath,
+                manifestPath,
+                compilerLabel,
+                cacheDir,
+                nUser,
+                nUser,
+                null,
+                parseHits,
+                parseMisses,
+                parseHits,
+                parseMisses,
+                objHit,
+                null,
+                al_wrap(al_div(al_wrap((scanNs + 50000n)), 100000n)),
+                al_wrap(al_div(al_wrap((compNs + 50000n)), 100000n)),
+                0n,
+                al_wrap(al_div(al_wrap((lnkNs + 50000n)), 100000n)),
+                al_wrap(al_div(al_wrap((totNs + 50000n)), 100000n)),
+                outSz,
+                al_len(objBytes),
+                0n,
+                0n,
+                0n,
+                0n,
+                0n,
+                "aarch64-apple-darwin",
+                (al_truthy(useDarwinLd) ? "" : planP)
+              ], null];
+            }
           }
         }
       }

@@ -1,4 +1,4 @@
-// [Alien pure view (cpp) | 241 fns, 0 structs | 35 effectful]
+// [Alien pure view (cpp) | 244 fns, 0 structs | 37 effectful]
 // effects: sys-exec=6, spawn=1
 
 #include <any>
@@ -4501,6 +4501,18 @@ template <typename V = AlVal>
   }
 }
 
+/// Return true when `xs` is a proper list containing only strings.
+// local
+[[nodiscard]] bool xal_macho_str_list_p(AlVal xs) {
+  if (al_is_null(xs)) {
+    return true;
+  } else if (al_is_pair(xs) && al_is_str(al_head(xs))) {
+    return xal_macho_str_list_p(al_tail(xs));
+  } else {
+    return false;
+  }
+}
+
 /// Read a cached per-module metadata entry `(mod-names . import-names)` from `cache-dir`, or nil on miss/corruption.
 // local
 // effects: (!fs-ro !try)
@@ -4523,7 +4535,12 @@ template <typename V = AlVal>
         al_is_pair(al_at_c<1>(pr)) &&
         al_is_null(al_tail(al_at_c<1>(pr))) &&
         al_is_pair(al_head(al_at_c<1>(pr)))) {
-        return al_head(al_at_c<1>(pr));
+        const auto rec = al_head(al_at_c<1>(pr));
+        if (xal_macho_str_list_p(al_head(rec)) && xal_macho_str_list_p(al_tail(rec))) {
+          return rec;
+        } else {
+          return nullptr;
+        }
       } else {
         return nullptr;
       }
@@ -4969,15 +4986,159 @@ template <typename V = AlVal>
             } else {
               const auto dig = xal_sha256_hex(al_cat("MACHO-OBJ-V2\n", okey, "\n", bs));
               const auto tmp_sha = al_cat(sha_path, ".tmp.", tmp_tag);
-              (void)(sys_rename(tmp_obj, obj_path));
-              (void)(bytes_write_file(dig, tmp_sha, int64_t{384}));
-              (void)(sys_rename(tmp_sha, sha_path));
-              return std::make_tuple(obj_path, bs, nullptr, nullptr);
+              const auto pub_ok = al_and(
+                bytes_write_file(dig, tmp_sha, int64_t{384}),
+                [&]() -> AlVal {
+                  return al_and(
+                    sys_rename(tmp_obj, obj_path),
+                    [&]() -> AlVal {
+                      return sys_rename(tmp_sha, sha_path);
+                    }
+                  );
+                }
+              );
+              if (al_truthy(pub_ok)) {
+                return std::make_tuple(obj_path, bs, nullptr, nullptr);
+              } else {
+                (void)(al_try([=]() -> AlVal {
+                  return al_sys_unlink(tmp_obj);
+                }));
+                (void)(al_try([=]() -> AlVal {
+                  return al_sys_unlink(tmp_sha);
+                }));
+                return std::make_tuple(nullptr, nullptr, nullptr, al_cat("Cannot publish cached Mach-O object: ", obj_path));
+              }
             }
           }
         }
       }
     }
+  }
+}
+
+/// Validate Darwin `.darwin-link.json` sidecar path against symlinks, directories, cache aliasing, and input aliasing.
+// local
+// effects: (!fs-ro !exec !try)
+[[nodiscard]] AlVal xal_macho_plan_safe_err(std::string plan_p, std::string cache_dir, AlVal key_path, AlVal staging_dir, std::string compiler_label, std::string manifest_path, XalStrList user_paths) {
+  if (al_truthy(xal_lstat_symlink_p(plan_p))) {
+    return al_cat("Refusing symlinked Darwin link plan output: ", plan_p);
+  } else if (al_truthy([&]() -> AlVal {
+    const auto st = xal_lstat_or_err(plan_p);
+    return al_and(al_is_pair(st), [&]() -> AlVal { return al_nth(int64_t{3}, st); });
+  }())) {
+    return al_cat("Darwin link plan output is a directory: ", plan_p);
+  } else {
+    const auto [calias, cerr] = xal_output_cache_alias(plan_p, cache_dir, key_path, nullptr, staging_dir);
+    if (al_truthy(cerr)) {
+      return cerr;
+    } else if (al_truthy(calias)) {
+      return calias;
+    } else {
+      const auto [ialias, ierr] = xal_output_input_alias(
+        plan_p,
+        al_cons(compiler_label, al_cons(manifest_path, user_paths))
+      );
+      if (al_truthy(ierr)) {
+        return ierr;
+      } else if (al_truthy(ialias)) {
+        return al_cat("Darwin link plan output aliases a build input: ", ialias);
+      } else {
+        return nullptr;
+      }
+    }
+  }
+}
+
+/// Publish Mach-O archive `out-path` and sidecar `plan-p` (each by rename) from a private mode-0700 staging directory, or
+/// from temp names inside the preflight-verified private output directory ('priv, zero forks, like xal-publish-elf-with-stage).
+// local
+// effects: (!io !fs !exec !try)
+[[nodiscard]] AlVal xal_macho_publish_pair(std::string out_path, std::string ar_bytes, std::string plan_p, std::string plan_json, AlVal stage_info) {
+  const auto have_stage = al_and(
+    stage_info,
+    [&]() -> AlVal {
+      return al_eq(al_at_c<0>(stage_info), al_sym("stage"));
+    }
+  );
+  const auto priv = al_and(stage_info, [&]() -> AlVal { return al_eq(al_at_c<0>(stage_info), al_sym("priv")); });
+  const auto st_res = [&]() -> AlVal {
+    if (al_truthy(have_stage)) {
+      return al_cons(al_at_c<1>(stage_info), nullptr);
+    } else if (al_truthy(priv)) {
+      return al_cons(al_at_c<1>(stage_info), nullptr);
+    } else {
+      const auto [d, e] = xal_output_staging(out_path);
+      return al_cons(d, e);
+    }
+  }();
+  const auto staging = al_head(st_res);
+  const auto serr = al_tail(st_res);
+  if (al_truthy(serr)) {
+    return serr;
+  } else {
+    const auto odir = al_if(al_truthy(priv), [&]() { return staging; }, [&]() { return xal_path_dirname(staging); });
+    const auto ts = al_str(al_sys_time_ns());
+    const auto ar_tmp = [&]() -> AlVal {
+      if (al_truthy(priv)) {
+        return xal_path_join(
+          odir,
+          al_cat(".tmp_mar_", ts, "_", al_sub(xal_hash16(out_path), int64_t{0}, int64_t{8}))
+        );
+      } else {
+        return xal_path_join(staging, "archive.a");
+      }
+    }();
+    const auto pl_tmp = [&]() -> AlVal {
+      if (al_truthy(priv)) {
+        return xal_path_join(
+          odir,
+          al_cat(".tmp_mpl_", ts, "_", al_sub(xal_hash16(plan_p), int64_t{0}, int64_t{8}))
+        );
+      } else {
+        return xal_path_join(staging, "plan.json");
+      }
+    }();
+    const auto ar_dst = xal_path_join(odir, xal_path_basename(out_path));
+    const auto pl_dst = xal_path_join(odir, xal_path_basename(plan_p));
+    const auto w_ar = al_try([=]() -> AlVal {
+      return bytes_write_file(ar_bytes, ar_tmp, int64_t{420});
+    });
+    const auto w_pl = [&]() -> AlVal {
+      if (al_eq(al_at_c<0>(w_ar), al_sym("ok")) && al_truthy(al_at_c<1>(w_ar))) {
+        return al_try([=]() -> AlVal {
+          return bytes_write_file(plan_json, pl_tmp, int64_t{420});
+        });
+      } else {
+        return std::vector<AlVal>{al_sym("err"), nullptr};
+      }
+    }();
+    const auto err = [&]() -> AlVal {
+      if (!(al_eq(al_at_c<0>(w_ar), al_sym("ok")) && al_truthy(al_at_c<1>(w_ar)))) {
+        return al_cat("Cannot write Mach-O archive: ", out_path);
+      } else if (!(al_eq(al_at_c<0>(w_pl), al_sym("ok")) && al_truthy(al_at_c<1>(w_pl)))) {
+        return al_cat("Cannot write Darwin link plan: ", plan_p);
+      } else if (!(al_truthy(sys_rename(ar_tmp, ar_dst)))) {
+        return al_cat("Cannot publish Mach-O archive: ", out_path);
+      } else if (!(al_truthy(sys_rename(pl_tmp, pl_dst)))) {
+        return al_cat("Cannot publish Darwin link plan: ", plan_p);
+      } else {
+        return nullptr;
+      }
+    }();
+    if (al_truthy(err)) {
+      (void)(al_try([=]() -> AlVal {
+        return al_sys_unlink(ar_tmp);
+      }));
+      (void)(al_try([=]() -> AlVal {
+        return al_sys_unlink(pl_tmp);
+      }));
+    }
+    if (al_truthy(have_stage) || al_truthy(priv)) {
+      (void)(nullptr);
+    } else {
+      (void)(xal_rm_empty_stage(staging));
+    }
+    return err;
   }
 }
 
@@ -4989,6 +5150,8 @@ template <typename V = AlVal>
   const auto nw = al_if((al_head(wb_pair) <= int64_t{0}), [&]() { return int64_t{4}; }, [&]() { return al_head(wb_pair); });
   const auto comp_key = al_at_c<1>(compiler);
   const auto compiler_label = al_at_c<2>(compiler);
+  const auto key_path = al_vec_get_or(compiler, int64_t{5}, nullptr);
+  const auto staging_dir = al_vec_get_or(compiler, int64_t{6}, nullptr);
   const auto stage_info = al_vec_get_or(compiler, int64_t{8}, nullptr);
   const auto pre_upaths = al_vec_get_or(compiler, int64_t{9}, nullptr);
   const auto tc_mode = al_vec_get_or(compiler, int64_t{10}, "");
@@ -5010,109 +5173,114 @@ template <typename V = AlVal>
     if (al_truthy(merr)) {
       return xal_fail_staged(stage_info, merr);
     } else {
-      const auto [fstats, src_map, ferr] = xal_hash_all_sources_with_srcs(user_paths, nw);
-      if (al_truthy(ferr)) {
-        return xal_fail_staged(stage_info, ferr);
-      } else {
-        const auto fvec = al_vec_from_list(fstats);
-        const auto n_user = al_len(fvec);
-        const auto [metas, mod_owner, parse_hits, parse_misses] = xal_macho_load_metas_loop(
-          int64_t{0},
-          n_user,
-          fvec,
-          src_map,
-          comp_key,
-          cache_dir,
-          {},
-          {},
-          int64_t{0},
-          int64_t{0}
-        );
-        const auto scan_ns = al_fx_sub(al_sys_time_ns(), t_scan0);
-        const auto t_comp0 = al_sys_time_ns();
-        const auto topo_idxs = xal_macho_topo_all(int64_t{0}, n_user, metas, mod_owner, {}, {});
-        const auto ord_hashes = xal_macho_idx_field(topo_idxs, fvec, int64_t{4}, {});
-        const auto [obj_path, obj_bytes, obj_hit, oerr] = xal_macho_ensure_obj(topo_idxs, fvec, ord_hashes, src_map, compiler, tc_mode, cache_dir);
-        if (al_truthy(oerr)) {
-          return xal_fail_staged(stage_info, oerr);
+      const auto is_ar_out = ((al_len(out_path) >= int64_t{2}) &&
+        al_equal(al_sub(out_path, al_fx_sub(al_len(out_path), int64_t{2}), al_len(out_path)), ".a"));
+      const auto use_darwin_ld = (xal_host_darwin_p() && (!al_truthy(is_ar_out)));
+      const auto plan_p = al_cat(out_path, ".darwin-link.json");
+      const auto plan_err = [&]() -> AlVal {
+        if (al_truthy(use_darwin_ld)) {
+          return nullptr;
         } else {
-          const auto comp_ns = al_fx_sub(al_sys_time_ns(), t_comp0);
-          const auto t_lnk0 = al_sys_time_ns();
-          const auto is_ar_out = ((al_len(out_path) >= int64_t{2}) &&
-            al_equal(al_sub(out_path, al_fx_sub(al_len(out_path), int64_t{2}), al_len(out_path)), ".a"));
-          const auto use_darwin_ld = (xal_host_darwin_p() && (!al_truthy(is_ar_out)));
-          const auto plan_p = al_cat(out_path, ".darwin-link.json");
-          const auto link_err = [&]() -> AlVal {
-            if (al_truthy(use_darwin_ld)) {
-              const auto lx = al_sys_exec(al_list("clang", "-arch", "arm64", "-Wl,-dead_strip", obj_path, "-o", out_path), "");
-              if (al_head(lx) == int64_t{0}) {
-                return nullptr;
-              } else {
-                return al_cat("clang arm64 link failed: ", al_nth(int64_t{2}, lx));
-              }
-            } else {
-              const auto ar_bytes = xal_bsd_ar_pack("app.o", obj_bytes);
-              const auto tmp_ar = al_cat(out_path, ".tmp.", al_str(al_sys_time_ns()));
-              const auto plan_json = xal_macho_link_plan_json(
-                out_path,
-                obj_path,
-                parse_hits,
-                parse_misses,
-                al_truthy(obj_hit)
-              );
-              const auto tmp_pl = al_cat(plan_p, ".tmp.", al_str(al_sys_time_ns()));
-              if (al_truthy(bytes_write_file(ar_bytes, tmp_ar, int64_t{420})) &&
-                al_truthy(sys_rename(tmp_ar, out_path))) {
-                if (al_truthy(bytes_write_file(plan_json, tmp_pl, int64_t{420})) &&
-                  al_truthy(sys_rename(tmp_pl, plan_p))) {
+          return xal_macho_plan_safe_err(
+            plan_p,
+            cache_dir,
+            key_path,
+            staging_dir,
+            compiler_label,
+            manifest_path,
+            user_paths
+          );
+        }
+      }();
+      if (al_truthy(plan_err)) {
+        return xal_fail_staged(stage_info, plan_err);
+      } else {
+        const auto [fstats, src_map, ferr] = xal_hash_all_sources_with_srcs(user_paths, nw);
+        if (al_truthy(ferr)) {
+          return xal_fail_staged(stage_info, ferr);
+        } else {
+          const auto fvec = al_vec_from_list(fstats);
+          const auto n_user = al_len(fvec);
+          const auto [metas, mod_owner, parse_hits, parse_misses] = xal_macho_load_metas_loop(
+            int64_t{0},
+            n_user,
+            fvec,
+            src_map,
+            comp_key,
+            cache_dir,
+            {},
+            {},
+            int64_t{0},
+            int64_t{0}
+          );
+          const auto scan_ns = al_fx_sub(al_sys_time_ns(), t_scan0);
+          const auto t_comp0 = al_sys_time_ns();
+          const auto topo_idxs = xal_macho_topo_all(int64_t{0}, n_user, metas, mod_owner, {}, {});
+          const auto ord_hashes = xal_macho_idx_field(topo_idxs, fvec, int64_t{4}, {});
+          const auto [obj_path, obj_bytes, obj_hit, oerr] = xal_macho_ensure_obj(topo_idxs, fvec, ord_hashes, src_map, compiler, tc_mode, cache_dir);
+          if (al_truthy(oerr)) {
+            return xal_fail_staged(stage_info, oerr);
+          } else {
+            const auto comp_ns = al_fx_sub(al_sys_time_ns(), t_comp0);
+            const auto t_lnk0 = al_sys_time_ns();
+            const auto link_err = [&]() -> AlVal {
+              if (al_truthy(use_darwin_ld)) {
+                const auto lx = al_sys_exec(al_list("clang", "-arch", "arm64", "-Wl,-dead_strip", obj_path, "-o", out_path), "");
+                if (al_head(lx) == int64_t{0}) {
                   return nullptr;
                 } else {
-                  (void)(al_sys_unlink(tmp_pl));
-                  return al_cat("Cannot write Darwin link plan: ", plan_p);
+                  return al_cat("clang arm64 link failed: ", al_nth(int64_t{2}, lx));
                 }
               } else {
-                (void)(al_sys_unlink(tmp_ar));
-                return al_cat("Cannot write Mach-O archive: ", out_path);
+                const auto ar_bytes = xal_bsd_ar_pack("app.o", obj_bytes);
+                const auto plan_json = xal_macho_link_plan_json(
+                  out_path,
+                  obj_path,
+                  parse_hits,
+                  parse_misses,
+                  al_truthy(obj_hit)
+                );
+                return xal_macho_publish_pair(out_path, ar_bytes, plan_p, plan_json, stage_info);
               }
+            }();
+            if (al_truthy(link_err)) {
+              return xal_fail_staged(stage_info, link_err);
+            } else {
+              const auto lnk_ns = al_fx_sub(al_sys_time_ns(), t_lnk0);
+              const auto tot_ns = al_fx_sub(al_sys_time_ns(), t_tot0);
+              const auto out_bs = al_or(xal_read_input(out_path), [&]() -> AlVal { return ""; });
+              const auto out_sz = al_len(out_bs);
+              (void)(xal_cleanup_stage_info(stage_info));
+              return std::make_tuple(std::vector<AlVal>{
+                out_path,
+                manifest_path,
+                compiler_label,
+                cache_dir,
+                n_user,
+                n_user,
+                nullptr,
+                parse_hits,
+                parse_misses,
+                parse_hits,
+                parse_misses,
+                obj_hit,
+                nullptr,
+                al_fx_div(al_fx_add(scan_ns, int64_t{50000}), int64_t{100000}),
+                al_fx_div(al_fx_add(comp_ns, int64_t{50000}), int64_t{100000}),
+                int64_t{0},
+                al_fx_div(al_fx_add(lnk_ns, int64_t{50000}), int64_t{100000}),
+                al_fx_div(al_fx_add(tot_ns, int64_t{50000}), int64_t{100000}),
+                out_sz,
+                al_len(obj_bytes),
+                int64_t{0},
+                int64_t{0},
+                int64_t{0},
+                int64_t{0},
+                int64_t{0},
+                "aarch64-apple-darwin",
+                al_if(al_truthy(use_darwin_ld), [&]() { return ""; }, [&]() { return plan_p; }),
+              }, nullptr);
             }
-          }();
-          if (al_truthy(link_err)) {
-            return xal_fail_staged(stage_info, link_err);
-          } else {
-            const auto lnk_ns = al_fx_sub(al_sys_time_ns(), t_lnk0);
-            const auto tot_ns = al_fx_sub(al_sys_time_ns(), t_tot0);
-            const auto out_bs = al_or(xal_read_input(out_path), [&]() -> AlVal { return ""; });
-            const auto out_sz = al_len(out_bs);
-            (void)(xal_cleanup_stage_info(stage_info));
-            return std::make_tuple(std::vector<AlVal>{
-              out_path,
-              manifest_path,
-              compiler_label,
-              cache_dir,
-              n_user,
-              n_user,
-              nullptr,
-              parse_hits,
-              parse_misses,
-              parse_hits,
-              parse_misses,
-              obj_hit,
-              nullptr,
-              al_fx_div(al_fx_add(scan_ns, int64_t{50000}), int64_t{100000}),
-              al_fx_div(al_fx_add(comp_ns, int64_t{50000}), int64_t{100000}),
-              int64_t{0},
-              al_fx_div(al_fx_add(lnk_ns, int64_t{50000}), int64_t{100000}),
-              al_fx_div(al_fx_add(tot_ns, int64_t{50000}), int64_t{100000}),
-              out_sz,
-              al_len(obj_bytes),
-              int64_t{0},
-              int64_t{0},
-              int64_t{0},
-              int64_t{0},
-              int64_t{0},
-              "aarch64-apple-darwin",
-              al_if(al_truthy(use_darwin_ld), [&]() { return ""; }, [&]() { return plan_p; }),
-            }, nullptr);
           }
         }
       }
