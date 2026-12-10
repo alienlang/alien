@@ -2523,7 +2523,7 @@
 (def xa-be-a64-compile-mod-packed-par-nhr (funcs fn-lbl-map data-map cmod fast-ra-p check-p nhr)
   (let ((nfuncs (xa-list-len funcs))
         (sv-m (xa-be-a64-compute-sv-lbls funcs fn-lbl-map)))
-    (if (< nfuncs 32)
+    (if (or (< nfuncs 32) (not (null (xa-cmod-sandbox-p cmod))))
       (let ((r (xa-be-a64-compile-fns-packed-loop-nhr funcs fn-lbl-map data-map cmod fast-ra-p check-p
                  (xa-air-ra-target-a64) (xa-be-a64-stream-new 0 nil) sv-m nhr)))
         (if (xa-air-err-p r)
@@ -2623,7 +2623,7 @@
          (id0 (xa-cmod-xcmid cmod))
          (id-step 10000000)
          (sv-m (xa-be-a64-rt-sv-init rforms fn-lbl-map (map) nil)))
-    (if (fx< n 48)
+    (if (or (fx< n 48) (not (null (xa-cmod-sandbox-p cmod))))
       (xa-be-a64-compile-mod-packed-par (xa-air-rt-lower-routines rforms "aarch64" sigs) fn-lbl-map data-map cmod nil nil)
       (let* ((bmap (xa-air-rr-deal-loop rforms 0 nworkers (map)))
              (tasks (xa-be-a64-rr-rt-tasks bmap 0 nworkers id0 id-step cmod fn-lbl-map data-map nil (cons sigs sv-m) nil))
