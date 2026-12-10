@@ -230,6 +230,14 @@
           (ins (cat "setp.ne.u64 " ps ", " tmp-rd ", 0"))
           (ins (cat "or.pred " pt ", " pt ", " ps))))
 
+  ;; Traps fail-closed if any pointer parameter in pnames is NULL (0); emitted post-trap for 0 register overhead.
+  (def- guard-nonnull-ptrs ((pnames (list str)) (ps str) (tmp-rd str)) -> (list str)
+    (if (null pnames) nil
+      (cons (ins (cat "ld.param.u64 " tmp-rd ", [" (car pnames) "]"))
+            (cons (ins (cat "setp.eq.u64 " ps ", " tmp-rd ", 0"))
+                  (cons (ins (cat "@" ps " trap"))
+                        (guard-nonnull-ptrs (cdr pnames) ps tmp-rd))))))
+
   ;; Bitwise-ORs pointer parameters pnames into acc-rd using tmp-rd for compact multi-base alignment checks.
   (def- or-ptrs ((pnames (list str)) (acc-rd str) (tmp-rd str) (first bool)) -> (list str)
     (if (null pnames) nil
@@ -374,6 +382,7 @@
              (ins (cat "or.pred " pt ", " pt ", " ps)))
        (if f32-bias (guard-align "p_bias" 3 pt ps tr) nil)
        (list (ins (cat "@" pt " trap")))
+       (guard-nonnull-ptrs (append (gemm-h16-ptrs mode bdt) (if f32-bias (list "p_bias") nil)) ps tr)
        (if f32-bias
          (list (ins (cat "ld.param.u64 " tr ", [p_bias]")) (ins (cat "or.b64 " ao ", " ao ", " tr)))
          nil)
@@ -1002,6 +1011,7 @@
              (ins (cat "or.pred " pt ", " pt ", " ps)))
        (guard-align "p_db" 3 pt ps tr)
        (list (ins (cat "@" pt " trap")))
+       (guard-nonnull-ptrs (list "p_dout" "p_x0" "p_yb" "p_dy" "p_dx0" "p_db") ps tr)
        (if (fx> vecw 1)
          (let ((vm (if (fx= vecw 8) "15" "3")))
            (list (ins (cat "and.b64 " tr ", " ao ", " vm))
@@ -1213,7 +1223,8 @@
              (ins (cat "setp.ne.u64 " ps ", " tr ", 0"))
              (ins (cat "or.pred " pt ", " pt ", " ps)))
        (if (and is-fwd (eq bdt 'f32)) (guard-align "p_bias" 3 pt ps tr) nil)
-       (list (ins (cat "@" pt " trap"))))))
+       (list (ins (cat "@" pt " trap")))
+       (guard-nonnull-ptrs (append (gemm-h16-ptrs mode bdt) (if (and is-fwd (eq bdt 'f32)) (list "p_bias") nil)) ps tr))))
 
   ;; Emits the epilogue for one scalar output element at byte offset %rd10 (row %r5, col %r6) from dot %f0.
   (def- general-ep-lines ((dt sym) (mode sym) (bdt sym)) -> (list str)
