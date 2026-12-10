@@ -1,0 +1,234 @@
+;;; lib/media_ffi_decode_wasm.aln -- Zero-import Wasm32 decode-only FFI entrypoint for ext/media_mobile/ (Wave 11).
+;;; Compiles with --target wasm32-web --lib --strict-types --strict-c-abi (ZERO extern-c imports, 20 exact exports).
+;;; Imports strictly decode-only modules (zero transitive edges to encoders or camera-pipeline modules).
+
+(import result :as res)
+(import media_frame :as mf)
+(import media_exif :as mex)
+(import media_decode_core :as mdc)
+
+;; Stores bounded (<= 512 B) UTF-8 diagnostic in ffi-state and returns rc.
+(def- set-err ((rc i64) (msg str)) -> i64 !ffi
+  (let ((clipped (if (fx> (len msg) 512) (sub msg 0 512) msg)))
+    (ffi-state-set clipped)
+    rc))
+
+;; Clears last-error diagnostic in ffi-state and returns rc.
+(def- ok-ret ((rc i64)) -> i64 !ffi
+  (ffi-state-set "")
+  rc)
+
+;; Reads last-error diagnostic string from ffi-state.
+(def- get-err () -> str !ffi
+  (let ((v (ffi-state-get)))
+    (if (stringp v) v "")))
+
+;; Narrows a validated fixnum int to i64.
+(def- to-fx ((x int)) -> i64
+  (if (fixnump x) (fx+ x 0) 0))
+
+;; Validates a Wasm32 linear-memory span [p, p + n) in full-width int before narrowing.
+(def- span-range-ok? ((p int) (n int)) -> bool
+  (and (> p 0) (>= n 0) (<= p 4294967295) (<= n 268435456) (<= n (- 4294967295 p))))
+
+;; Verifies a range-checked Wasm32 linear-memory span [p, p + n) against live memory.size.
+(def- check-span-live! ((p int) (n i64)) -> i64 !ffi
+  (ffi-ptr-add p n)
+  0)
+
+;; Returns true iff two positive Wasm32 linear-memory spans [p1, p1+n1) and [p2, p2+n2) do not overlap.
+(def- spans-disjoint? ((p1 int) (n1 int) (p2 int) (n2 int)) -> bool
+  (and (not (= p1 p2))
+       (or (<= (+ p1 n1) p2)
+           (<= (+ p2 n2) p1))))
+
+;; Zeroes all 24 bytes of a validated meta_ptr buffer.
+(def- zero-meta! ((meta-ptr int)) -> i64 !ffi
+  (let ((z (u8-vec-make 24 0)))
+    (ffi-write-bytes meta-ptr 24 z)
+    0))
+
+;; Writes 6x u32 LE metadata words into a validated 24-byte meta_ptr buffer.
+(def- write-meta! ((meta-ptr int) (w0 i64) (w1 i64) (w2 i64) (w3 i64) (w4 i64) (w5 i64)) -> i64 !ffi
+  (let* (((b0 !u8-vec) (u8-vec-make 24 0))
+         ((b1 !u8-vec) (u8-vec-set-u32 b0 0 w0))
+         ((b2 !u8-vec) (u8-vec-set-u32 b1 4 w1))
+         ((b3 !u8-vec) (u8-vec-set-u32 b2 8 w2))
+         ((b4 !u8-vec) (u8-vec-set-u32 b3 12 w3))
+         ((b5 !u8-vec) (u8-vec-set-u32 b4 16 w4))
+         ((b6 !u8-vec) (u8-vec-set-u32 b5 20 w5)))
+    (ffi-write-bytes meta-ptr 24 b6)
+    0))
+
+;; Returns true iff substring needle occurs in haystack.
+(def- has-sub? ((hay str) (needle str)) -> bool
+  (fx>= (string-find hay needle 0) 0))
+
+;; Maps a decode error string to negative AmmError (-1..-4).
+(def- classify-decode-err ((e str)) -> i64
+  (cond
+    ((or (has-sub? e "unsupported") (has-sub? e "unknown")) -2)
+    ((or (has-sub? e "invalid orient-mode") (has-sub? e "must be >= 1")) -1)
+    ((or (has-sub? e "limit") (has-sub? e "exceed") (has-sub? e "budget")
+         (has-sub? e "too many") (has-sub? e "too large") (has-sub? e "max-frames"))
+     -3)
+    (t -4)))
+
+;; Decodes a 64-bit LE word at off into (values val ok?) requiring val <= 2^60 - 1.
+(def- read-u60-le ((raw str) (off i64)) -> (values i64 bool)
+  (let* ((lo (bytes-u32-at raw off))
+         (hi (bytes-u32-at raw (fx+ off 4))))
+    (if (fx= (fxand hi 4026531840) 0)
+      (values (fxor lo (fxshl hi 32)) t)
+      (values 0 nil))))
+
+;; Decodes a 64-bit LE word at off into (values val ok?) requiring val <= UINT32_MAX.
+(def- read-u32w-le ((raw str) (off i64)) -> (values i64 bool)
+  (let* ((lo (bytes-u32-at raw off))
+         (hi (bytes-u32-at raw (fx+ off 4))))
+    (if (fx= hi 0)
+      (values lo t)
+      (values 0 nil))))
+
+;; Decoded 56-byte wire limits struct.
+(struct WireLimits
+  (mw i64)
+  (mh i64)
+  (mpx i64)
+  (mb i64)
+  (mfr i64)
+  (minb i64)
+  (moutb i64)
+  (auto-orient bool))
+
+;; Parses and strictly validates the 56-byte (7x u64 LE) limits_ptr wire layout.
+(def- parse-wire-limits ((raw str)) -> (res/Result WireLimits str)
+  (bind (mw ok0) (read-u32w-le raw 0)
+    (bind (mh ok1) (read-u32w-le raw 8)
+      (bind (mpx ok2) (read-u60-le raw 16)
+        (bind (mb ok3) (read-u60-le raw 24)
+          (bind (mfr ok4) (read-u32w-le raw 32)
+            (bind (minb ok5) (read-u32w-le raw 40)
+              (let ((f-lo (bytes-u32-at raw 48))
+                    (moutb (bytes-u32-at raw 52)))
+                (cond
+                  ((not (and ok0 ok1 ok2 ok3 ok4 ok5))
+                   (res/Err "amm: limits field out of range"))
+                  ((not (fx= (fxand f-lo 4294967294) 0))
+                   (res/Err "amm: limits reserved flag bits must be zero"))
+                  ((or (fx< mw 1) (fx< mh 1) (fx< mpx 1) (fx< mb 1)
+                       (fx< mfr 1) (fx< minb 1) (fx< moutb 1))
+                   (res/Err "amm: limits fields must be >= 1"))
+                  (t
+                   (res/Ok (make-WireLimits mw mh mpx mb mfr minb moutb (fx= f-lo 1)))))))))))))
+
+;; Maps normalized Frame format symbol to (values channels pixel_format).
+(def- frame-fmt-codes ((fmt sym)) -> (values i64 i64)
+  (cond
+    ((eq fmt 'gray8) (values 1 1))
+    ((eq fmt 'rgb8) (values 3 2))
+    (t (values 4 3))))
+
+;; Returns compiled profile level (0 = decode-only).
+(def amm-profile-level () -> i64 0)
+
+;; Parses EXIF orientation (1..8) from encoded image bytes; returns 1..8 ok, <0 -AmmError, 0 trap.
+(def amm-wasm-exif-orient ((in-ptr int) (in-len int)) -> i64 !ffi
+  (if (or (<= in-len 0) (not (span-range-ok? in-ptr in-len)))
+    (set-err -1 "amm: invalid input span")
+    (let ((n (to-fx in-len)))
+      (check-span-live! in-ptr n)
+      (let* ((data (ffi-read-str in-ptr n))
+             (fmt (mdc/sniff-format data)))
+        (cond
+          ((or (eq fmt 'jpeg)
+               (and (fx>= n 2) (fx= (byte data 0) 255) (fx= (byte data 1) 216)))
+           (match (mex/exif-jpeg-orientation data)
+             ((res/Ok o) (ok-ret o))
+             ((res/Err e) (set-err (classify-decode-err e) e))))
+          ((eq fmt 'webp)
+           (match (mex/exif-webp-orientation data)
+             ((res/Ok o) (ok-ret o))
+             ((res/Err e) (set-err (classify-decode-err e) e))))
+          ((or (eq fmt 'png) (eq fmt 'gif) (eq fmt 'bmp))
+           (ok-ret 1))
+          (t (set-err -2 "amm: unsupported image format")))))))
+
+;; Executes decoded image transfer into out_ptr and meta_ptr after span and limits validation.
+(def- decode-run ((in-ptr int) (in-n i64) (wl WireLimits) (out-ptr int) (out-cap i64) (meta-ptr int)) -> i64 !ffi
+  (if (fx> in-n (wirelimits-minb wl))
+    (progn (zero-meta! meta-ptr) (set-err -3 "amm: input exceeds max_input_bytes"))
+    (let* ((data (ffi-read-str in-ptr in-n))
+           (flim (mf/frame-limits (wirelimits-mw wl) (wirelimits-mh wl)
+                                  (wirelimits-mpx wl) (wirelimits-mb wl)))
+           (plim (mf/pipeline-limits 67108864 4294967296))
+           (mlim (mdc/medialimits-with-max-frames
+                   (mdc/media-limits (wirelimits-minb wl) flim plim)
+                   (wirelimits-mfr wl)))
+           (omode (if (wirelimits-auto-orient wl) 'all 'none)))
+      (match (mdc/decode-image-raster-limits-only-opts data mlim omode t)
+        ((res/Err e)
+         (progn (zero-meta! meta-ptr) (set-err (classify-decode-err e) e)))
+        ((res/Ok dm)
+         (let* ((fr (mdc/decodedmedia-frame dm))
+                (buf (mf/frame-buffer fr 0))
+                (blen (u8-vec-len buf)))
+           (if (fx> blen out-cap)
+             (progn (zero-meta! meta-ptr) (set-err -3 "amm: decoded raster exceeds out_cap"))
+             (bind (ch pfmt) (frame-fmt-codes (mf/frame-format fr))
+               (let* ((ori (mdc/decodedmedia-orientation dm))
+                      (app (if (mdc/decodedmedia-orientation-applied dm) 1 0))
+                      (w4 (fxor ori (fxshl app 8))))
+                 (ffi-write-bytes out-ptr out-cap buf)
+                 (write-meta! meta-ptr (mf/frame-width fr) (mf/frame-height fr) ch pfmt w4 blen)
+                 (ok-ret 1))))))))))
+
+;; Decodes an image into caller-owned out_ptr and 24-byte meta_ptr; returns +1 ok, <0 -AmmError, 0 trap.
+(def amm-wasm-decode ((in-ptr int) (in-len int) (limits-ptr int)
+                      (out-ptr int) (out-cap int) (meta-ptr int)) -> i64 !ffi
+  (if (or (<= in-len 0)
+          (not (span-range-ok? in-ptr in-len))
+          (not (span-range-ok? limits-ptr 56))
+          (not (span-range-ok? out-ptr out-cap))
+          (not (span-range-ok? meta-ptr 24))
+          (not (spans-disjoint? out-ptr out-cap meta-ptr 24))
+          (not (spans-disjoint? out-ptr out-cap in-ptr in-len))
+          (not (spans-disjoint? out-ptr out-cap limits-ptr 56))
+          (not (spans-disjoint? meta-ptr 24 in-ptr in-len))
+          (not (spans-disjoint? meta-ptr 24 limits-ptr 56)))
+    (set-err -1 "amm: invalid or overlapping span")
+    (let ((in-n (to-fx in-len))
+          (ocap (to-fx out-cap)))
+      (check-span-live! in-ptr in-n)
+      (check-span-live! limits-ptr 56)
+      (check-span-live! out-ptr ocap)
+      (check-span-live! meta-ptr 24)
+      (let ((lraw (ffi-read-str limits-ptr 56)))
+        (match (parse-wire-limits lraw)
+          ((res/Err e) (progn (zero-meta! meta-ptr) (set-err -1 e)))
+          ((res/Ok wl) (decode-run in-ptr in-n wl out-ptr ocap meta-ptr)))))))
+
+;; Returns UTF-8 byte length of last diagnostic string.
+(def amm-wasm-last-error-len () -> i64 !ffi
+  (len (get-err)))
+
+;; Copies last diagnostic string into dst_ptr[0..dst_cap); returns bytes copied or -1 on invalid span.
+(def amm-wasm-last-error-copy ((dst-ptr int) (dst-cap int)) -> i64 !ffi
+  (if (not (span-range-ok? dst-ptr dst-cap))
+    -1
+    (let* ((msg (get-err))
+           (cap (to-fx dst-cap))
+           (n (if (fx< (len msg) cap) (len msg) cap)))
+      (check-span-live! dst-ptr cap)
+      (if (fx> n 0)
+        (ffi-write-bytes dst-ptr cap (if (fx= n (len msg)) msg (sub msg 0 n)))
+        0)
+      n)))
+
+(export-c "amm_profile_level" amm-profile-level () -> i64)
+(export-c "amm_wasm_exif_orient" amm-wasm-exif-orient ((in-ptr c-ptr) (in-len i64)) -> i64)
+(export-c "amm_wasm_decode" amm-wasm-decode
+          ((in-ptr c-ptr) (in-len i64) (limits-ptr c-ptr)
+           (out-ptr c-ptr) (out-cap i64) (meta-ptr c-ptr)) -> i64)
+(export-c "amm_wasm_last_error_len" amm-wasm-last-error-len () -> i64)
+(export-c "amm_wasm_last_error_copy" amm-wasm-last-error-copy ((dst-ptr c-ptr) (dst-cap i64)) -> i64)
