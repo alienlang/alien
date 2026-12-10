@@ -5557,10 +5557,11 @@ func xaBeWasmCompileModOpts(cmod any, lmod any, topFn any, fnLblMap any, dataMap
 		)
 		__th_16 := xaBeWasmMput("flm-any", fnLblMap, __th_15)
 		__th_17 := xaBeWasmMput("wo", nth(8, td), __th_16)
+		__th_18 := xaBeWasmMput("par-workers", xaBeWasmReadParWorkers(), __th_17)
 		return xaBeWasmMput(
 			"nursery",
 			func() any { if numberp(nurseryBytes) { return nurseryBytes }; return 4194304 }(),
-			__th_17,
+			__th_18,
 		)
 	}()
 	mc0b := func() any {
@@ -5616,9 +5617,9 @@ func xaBeWasmCompileModOpts(cmod any, lmod any, topFn any, fnLblMap any, dataMap
 		__th_2 := xaBeWasmMput("lbl2name", lbl2, __th_1)
 		return xaBeWasmMput("data-lbls", dlbls2, __th_2)
 	}()
-	cu := xaBeWasmCompileFns(ufns, dataMap, fnLblMap, nil, mc1, nil)
-	cr := xaBeWasmCompileFns(rfns, rtDm, rtLblMap, true, alTail(cu), nil)
-	co := xaBeWasmCompileFns(ownFns, rtDm, rtLblMap, true, alTail(cr), nil)
+	cu := xaBeWasmCompileFnsPar(ufns, dataMap, fnLblMap, nil, mc1)
+	cr := xaBeWasmCompileFnsPar(rfns, rtDm, rtLblMap, true, alTail(cu))
+	co := xaBeWasmCompileFnsPar(ownFns, rtDm, rtLblMap, true, alTail(cr))
 	mc2 := alTail(co)
 	stubs := xaBeWasmStubRecs(stubSpecs, mc2, nil)
 	gi := xaBeWasmGenInitProgramDiet(
@@ -5660,7 +5661,7 @@ func xaBeWasmCompileModOpts(cmod any, lmod any, topFn any, fnLblMap any, dataMap
 	_vstubs := xaBeWasmVerifyLiveStubs(stubSpecs, liveSeen, mc4)
 	thunks := xaBeWasmThunkRecs(alGet(mc4, "thunk-ord"), mc4, nil)
 	allRecs := xaAppendFast(preRecs, thunks)
-	fin := xaBeWasmFinishFuncsLive(allRecs, nimp, thunkBase, liveSeen, amap, mc4, nil, nil)
+	fin := xaBeWasmFinishFuncsLivePar(allRecs, nimp, thunkBase, liveSeen, amap, mc4)
 	mc5 := nth(1, fin)
 	impR := xaBeWasmImportTypes(imports, mc5, nil)
 	mc6 := alTail(impR)

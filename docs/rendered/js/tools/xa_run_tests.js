@@ -2854,6 +2854,7 @@ function xrtMtMlJobs(cfg) {
     xrtCmdJob("p2b-wasm-diet-speed", "", xrtAlnScript(repo, "tests/multi_target/p2b_wasm_diet_speed_test.aln", null), env, wd, 120n),
     xrtCmdJob("p3-wasm-cfg-loop", "", xrtAlnScript(repo, "tests/multi_target/p3_wasm_cfg_loop_test.aln", null), env, wd, 120n),
     xrtCmdJob("p4-wasm-quotes-dwarf", "", xrtAlnScript(repo, "tests/multi_target/p4_wasm_quotes_dwarf_test.aln", null), env, wd, 120n),
+    xrtCmdJob("p5-wasm-par-size", "", xrtAlnScript(repo, "tests/multi_target/p5_wasm_par_size_test.aln", null), env, wd, 120n),
     xrtCmdJob("wasm32-rt-diet", "", xrtAlnScript(repo, "tests/multi_target/wasm32_rt_diet_test.aln", null), env, wd, 180n),
     xrtCmdJob("wasm32-simd-2x128", "", xrtAlnScript(repo, "tests/multi_target/wasm32_simd_2x128_test.aln", null), env, wd, 300n),
     xrtCmdJob("native-elf-diet", "", xrtAlnScript(repo, "tests/multi_target/native_elf_diet_test.aln", null), env, wd, 180n),
