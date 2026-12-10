@@ -581,14 +581,30 @@
   (def- json-qstr ((v str)) -> str
     (cat "\"" (cat (sj/json-escape v) "\"")))
 
-  ;; Builds deterministic JSON members for __metadata__ (ensuring format=pt if absent).
-  (def- meta-json-loop ((ks (list str)) (m (map str str)) (acc (list str))) -> str
+  ;; Fast single-pass check that s is NUL-free valid UTF-8 (ASCII fast path, UTF-8 fallback on bytes >= 128).
+  (def- valid-meta-str-p ((s str) (i i64) (n i64)) -> bool
+    (if (fx>= i n)
+      t
+      (let ((b (byte s i)))
+        (cond
+          ((fx= b 0) nil)
+          ((fx>= b 128) (and (fx< (bytes-find-byte s i 0) 0) (js/valid-utf8-p s)))
+          (t (valid-meta-str-p s (fx+ i 1) n))))))
+
+  ;; Builds deterministic JSON members for __metadata__, validating NUL-free UTF-8 keys/values in one pass.
+  (def- meta-json-loop ((ks (list str)) (m (map str str)) (acc (list str))) -> (pair sym any)
     (if (null ks)
-      (cat "{\"__metadata__\":{" (cat (string-join (reverse acc) ",") "}"))
+      (cons 'ok (cat "{\"__metadata__\":{" (string-join (reverse acc) ",") "}"))
       (let* ((k (car ks))
              (v (map-get-or m k "")))
-        (meta-json-loop (cdr ks) m
-                        (cons (cat (json-qstr k) ":" (json-qstr v)) acc)))))
+        (cond
+          ((or (fx> (len k) (st-max-name-bytes)) (not (valid-meta-str-p k 0 (len k))))
+           (cons 'err "st-encode: invalid __metadata__ key"))
+          ((not (valid-meta-str-p v 0 (len v)))
+           (cons 'err (cat "st-encode: invalid __metadata__ value for key: " k)))
+          (t
+           (meta-json-loop (cdr ks) m
+                           (cons (cat "\"" (sj/json-escape k) "\":\"" (sj/json-escape v) "\"") acc)))))))
 
   ;; Builds deterministic JSON tensor entries and collects payloads in sorted key order.
   (def- encode-body-loop ((xs (list StEntry)) (off i64) (jacc (list str)) (pacc (list str)))
@@ -615,18 +631,24 @@
         vr
         (let* ((m0 (if (has metadata "format") metadata (put metadata "format" "pt")))
                (mks (sort-strs (map-keys m0)))
-               (meta-prefix (meta-json-loop mks m0 nil))
-               (bp (encode-body-loop sorted 0 nil nil))
-               (tbody (car bp))
-               (payloads (cdr bp))
-               (hdr (cat meta-prefix (if (fx= (len tbody) 0) "" (cat "," tbody)) "}"))
-               (pad (fxmod (fx- 8 (fxmod (fx+ 8 (len hdr)) 8)) 8))
-               (hlen (fx+ (len hdr) pad))
-               (total (fx+ (fx+ 8 hlen) (cdr vr))))
-          (if (fx> total (st-max-image-bytes))
-            (cons 'err "st-encode: encoded image exceeds 64 MiB cap")
-            (cons 'ok (bytes-concat (cons (u64-le-str hlen)
-                                          (cons hdr (cons (s/repeat " " pad) payloads))))))))))
+               (mr (meta-json-loop mks m0 nil)))
+          (if (eq (car mr) 'err)
+            mr
+            (let* ((meta-prefix (cdr mr))
+                   (bp (encode-body-loop sorted 0 nil nil))
+                   (tbody (car bp))
+                   (payloads (cdr bp))
+                   (hdr (cat meta-prefix (if (fx= (len tbody) 0) "" (cat "," tbody)) "}"))
+                   (pad (fxmod (fx- 8 (fxmod (fx+ 8 (len hdr)) 8)) 8))
+                   (hlen (fx+ (len hdr) pad))
+                   (total (fx+ (fx+ 8 hlen) (cdr vr))))
+              (cond
+                ((fx> hlen (st-max-header-bytes))
+                 (cons 'err "st-encode: header exceeds 100 MiB cap"))
+                ((fx> total (st-max-image-bytes))
+                 (cons 'err "st-encode: encoded image exceeds 64 MiB cap"))
+                (t (cons 'ok (bytes-concat (cons (u64-le-str hlen)
+                                                 (cons hdr (cons (s/repeat " " pad) payloads)))))))))))))
 
   ;; Reads a little-endian u64 from img[0..8), returning -1 if >= 2^60.
   (def- read-u64-le ((img str)) -> i64

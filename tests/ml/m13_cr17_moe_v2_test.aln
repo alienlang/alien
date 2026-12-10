@@ -127,21 +127,42 @@
 (def- idx-or-end ((ptx str) (sub str)) -> i64
   (let ((i (string-find ptx sub 0))) (if (fx>= i 0) i (len ptx))))
 
-;; Audits fail-closed trap ordering, 32-bit upper bounds, and grid caps for every MoE v2 PTX kernel.
+;; Audits fail-closed trap ordering, NULL-pointer guards, 32-bit upper bounds, and grid caps for every MoE v2 PTX kernel.
 (def- check-moe-v2-ptx-guards ((ks (list mr/MoeRouteKSpec))) -> bool
   (if (null ks) t
     (let* ((k (car ks))
            (nm (mr/moeroutekspec-name k))
            (ptx (mr/moeroutekspec-ptx k))
-           (tpos (string-find ptx "trap;" 0)))
+           (tpos (string-find ptx "trap;" 0))
+           (is-perm (fx>= (string-find nm "moe_v2_permute_" 0) 0)))
       (check (cat nm ": has trap;") (fx>= tpos 0))
       (check (cat nm ": trap before ld.global") (fx< tpos (idx-or-end ptx "ld.global")))
       (check (cat nm ": trap before st.global") (fx< tpos (idx-or-end ptx "st.global")))
       (check (cat nm ": trap before cp.async") (fx< tpos (idx-or-end ptx "cp.async")))
+      (check (cat nm ": guards %rd1 NULL before trap") (fx< (idx-or-end ptx "mov.u64 %rd30, %rd1") tpos))
+      (check (cat nm ": guards %rd2 NULL before trap") (fx< (idx-or-end ptx "min.u64 %rd30, %rd30, %rd2") tpos))
+      (check (cat nm ": guards %rd3 NULL before trap") (fx< (idx-or-end ptx "min.u64 %rd30, %rd30, %rd3") tpos))
+      (if is-perm t
+        (check (cat nm ": guards %rd4 NULL before trap") (fx< (idx-or-end ptx "min.u64 %rd30, %rd30, %rd4") tpos)))
+      (check (cat nm ": traps NULL min==0 before trap") (fx< (idx-or-end ptx "setp.eq.u64 %p29, %rd30, 0") tpos))
       (check (cat nm ": guards 2^31-1 ceiling before trap") (fx< (idx-or-end ptx "2147483647") tpos))
       (check (cat nm ": guards %nctaid.x before trap") (fx< (idx-or-end ptx "%nctaid.x") tpos))
       (check (cat nm ": guards %nctaid.y before trap") (fx< (idx-or-end ptx "%nctaid.y") tpos))
       (check-moe-v2-ptx-guards (cdr ks)))))
+
+;; Audits scan-slots prefix-sum and scatter-index overflow traps in generated PTX.
+(def- check-scan-overflow-guards ((arch str)) -> bool
+  (let* ((ptx (v2/moe-v2-scan-slots-ptx-for arch))
+         (plp0 (string-find ptx "Lv2s_plp:" 0))
+         (plp1 (string-find ptx "Lv2s_pdone:" 0))
+         (ok0a (string-find ptx "Lv2s_ok0:" 0))
+         (ok0b (string-find ptx "Lv2s_st0:" 0))
+         (ok1a (string-find ptx "Lv2s_ok1:" 0))
+         (ok1b (string-find ptx "Lv2s_st1:" 0)))
+    (check (cat arch " scan prefix-sum trap") (fx>= (string-find (sub ptx plp0 plp1) "trap;" 0) 0))
+    (check (cat arch " scan ok0 overflow trap") (fx>= (string-find (sub ptx ok0a ok0b) "trap;" 0) 0))
+    (check (cat arch " scan ok1 overflow trap") (fx>= (string-find (sub ptx ok1a ok1b) "trap;" 0) 0))
+    t))
 
 ;; Verifies fail-closed config, dtype, arch, missing-kid, missing-ref, and compile! checks.
 (def- gate1b-fail-closed! () -> bool (!io !try)
@@ -151,6 +172,8 @@
          (bad-e (mr/make-moeroutecfg 'bf16 'swiglu 32 64 65 2 64 16))
          (bad-k (mr/make-moeroutecfg 'bf16 'swiglu 32 64 4 5 64 16))
          (bad-huge (mr/make-moeroutecfg 'bf16 'swiglu 1000000000 1000000000 4 2 64 16))
+         (bad-tk (mr/make-moeroutecfg 'bf16 'swiglu 1000000000 1 4 3 1 1))
+         (bad-tt (mr/make-moeroutecfg 'bf16 'swiglu 2147483648 1 1 1 1 1))
          (refs (dummy-refs (v2/moe-v2-input-keys) (map)))
          (kids (dummy-kids (v2/moe-v2-kernels good) (map))))
     (check "good swiglu cfg ok" (v2/moe-v2-cfg-ok-p good))
@@ -159,7 +182,12 @@
     (check "E>64 rejected" (not (v2/moe-v2-cfg-ok-p bad-e)))
     (check "K>E rejected" (not (v2/moe-v2-cfg-ok-p bad-k)))
     (check "huge dims rejected cleanly" (not (v2/moe-v2-cfg-ok-p bad-huge)))
+    (check "TK > 2^31-1 rejected" (not (v2/moe-v2-cfg-ok-p bad-tk)))
+    (check "T > 2^31-1 rejected" (not (v2/moe-v2-cfg-ok-p bad-tt)))
     (check-moe-v2-ptx-guards (v2/moe-v2-all-kernels-for "sm_80"))
+    (check-moe-v2-ptx-guards (v2/moe-v2-all-kernels-for "sm_90"))
+    (check-scan-overflow-guards "sm_80")
+    (check-scan-overflow-guards "sm_90")
     (check "tc rejects f32" (fails-p (lambda () (tc/moe-tc-gateup-swiglu-ptx 'f32))))
     (check "bad arch rejected" (fails-p (lambda () (v2/moe-v2-all-kernels-for "sm_70"))))
     (check "missing kid rejected" (fails-p (lambda () (v2/moe-v2-plan-build good (map) refs))))
