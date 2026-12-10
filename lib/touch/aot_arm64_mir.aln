@@ -699,6 +699,15 @@
          (lower-divmod op lhs rhs t env st))
         ((or (equal op "/") (equal op "mob-div-trunc"))
          (lower-divmod op lhs rhs nil env st))
+        ((or (equal op "shl") (equal op "shr-a") (equal op "shr-l"))
+         (match rhs
+           ((fe/MEInt k)
+            (if (and (>= k 0) (<= k 58))
+              (match (lower-expr lhs env st nil)
+                ((em/LowErr c m) (em/LowErr c m))
+                ((em/LowOk s1) (em/LowOk (emit-inline-shift-imm s1 op k))))
+              (lower-binop-pair op lhs rhs env st)))
+           (_ (lower-binop-pair op lhs rhs env st))))
         (t (lower-binop-pair op lhs rhs env st)))))
 
   ;; Inline exact 59-bit signed multiply: x1 * x0 -> x0 (traps INVALID / OVERFLOW).
@@ -736,6 +745,36 @@
                (s10 (em/emit-w s9 (enc/ins-cmp-reg 13 11)))
                (s11 (em/emit-br-trap-ovf s10 (enc/cc-ne))))
           (em/emit-w s11 (enc/ins-lsl3 0 11))))))
+
+  ;; Inline exact 59-bit shifts by compile-time shift count k in [0, 58]: shl / shr-a / shr-l.
+  ;; Non-fixnum LHS traps AM_ERR_INVALID; shl overflow traps AM_ERR_OVERFLOW (exact am_mob_* parity);
+  ;; out-of-range k (< 0 or > 58) falls back to am_rt_i59_op to preserve exact AM_ERR_SHIFT (-4).
+  (def- emit-inline-shift-imm ((st em/FnEmit) (op str) (k i64)) -> em/FnEmit
+    (let* ((s1 (em/emit-w st (enc/ins-tst-7 0)))
+           (s2 (em/emit-br-trap-inv s1 (enc/cc-ne))))
+      (cond
+        ((= k 0) s2)
+        ((equal op "shl")
+         (let* ((s3 (em/emit-w s2 (enc/ins-asr3 9 0))) ; a
+                (s4 (em/emit-w s3 (enc/ins-lsl-imm 11 9 k))) ; r = a << k
+                (s5 (em/emit-w s4 (enc/ins-lsl5 12 11)))
+                (s6 (em/emit-w s5 (enc/ins-asr5 12 12)))
+                (s7 (em/emit-w s6 (enc/ins-cmp-reg 12 11)))
+                (s8 (em/emit-br-trap-ovf s7 (enc/cc-ne)))
+                (s9 (em/emit-w s8 (enc/ins-asr-imm 13 11 k)))
+                (s10 (em/emit-w s9 (enc/ins-cmp-reg 13 9)))
+                (s11 (em/emit-br-trap-ovf s10 (enc/cc-ne))))
+           (em/emit-w s11 (enc/ins-lsl3 0 11))))
+        ((equal op "shr-a")
+         (let* ((s3 (em/emit-w s2 (enc/ins-asr3 9 0)))
+                (s4 (em/emit-w s3 (enc/ins-asr-imm 11 9 k))))
+           (em/emit-w s4 (enc/ins-lsl3 0 11))))
+        (t ; shr-l: k in [1, 58], u59 >> k < 2^58 so sign bit 58 is 0
+         (let* ((s3 (em/emit-w s2 (enc/ins-asr3 9 0)))
+                (s4 (em/emit-w s3 (enc/ins-lsl5 11 9)))
+                (s5 (em/emit-w s4 (enc/ins-lsr5 11 11)))
+                (s6 (em/emit-w s5 (enc/ins-lsr-imm 11 11 k))))
+           (em/emit-w s6 (enc/ins-lsl3 0 11)))))))
 
   (def- lower-binop-pair ((op str) (lhs fe/MirExpr) (rhs fe/MirExpr)
                           (env (list (pair str em/VarLoc))) (st em/FnEmit)) -> em/LowRes
@@ -903,10 +942,11 @@
        (match (lower-pair-x1-x0 (car args) (cadr args) env st)
          ((em/LowErr c m) (em/LowErr c m))
          ((em/LowOk s1) (em/LowOk (em/emit-err-tbz (em/emit-call-fn s1 (stubs/STUB-MK-VEC2)) 1)))))
-      ((and (equal op "vec") (>= (len args) 3) (<= (len args) 5))
+      ((and (equal op "vec") (>= (len args) 3) (<= (len args) 6))
        (let ((sid (cond ((= (len args) 3) (stubs/STUB-MK-VEC3))
                         ((= (len args) 4) (stubs/STUB-MK-VEC4))
-                        (t (stubs/STUB-MK-VEC5)))))
+                        ((= (len args) 5) (stubs/STUB-MK-VEC5))
+                        (t (stubs/STUB-MK-VEC6)))))
          (match (lower-args-rev-regs args env st)
            ((em/LowErr c m) (em/LowErr c m))
            ((em/LowOk s1) (em/LowOk (em/emit-err-tbz (em/emit-call-fn s1 sid) 1))))))
