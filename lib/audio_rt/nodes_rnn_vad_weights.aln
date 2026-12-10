@@ -1,0 +1,379 @@
+;;; audio_rt.nodes_rnn_vad_weights -- Pre-scaled RNNoise RNN-VAD weights (`int8 * 1/256`), 4-wide SIMD128
+;;; `[out_tile_4][in_elem]` column-major tile packers, 201-entry `TansigApproximated` LUT, 22x22 DCT table,
+;;; half-Vorbis window, 240-bin Opus triangular ramp weights, and 32-tap Blackman `SincResampler` polyphase
+;;; tables (`16/32/48 -> 24 kHz`) (docs/ALIEN-AUDIO-DSP-PHASE2-DESIGN.md section 3.1). Pure.
+;;;
+;;; Upstream provenance:
+;;;   Package:  webrtc-audio-processing 1.3 (SHA-256: 95552fc17faa0202133707bbb3727e8c2cf64d4266fe31bfdb2298d769c1db75)
+;;;   Files:    webrtc/third_party/rnnoise/src/{rnn_vad_weights.cc,rnn_activations.h}
+;;;             webrtc/modules/audio_processing/agc2/rnn_vad/{spectral_features.cc,spectral_features_internal.cc,pitch_search_internal.cc}
+;;;             webrtc/common_audio/resampler/sinc_resampler.cc
+;;;   Licenses: RNNoise BSD-3-Clause (Mozilla, Jean-Marc Valin, Xiph.Org Foundation, Mark Borgerding),
+;;;             rnn_activations.h BSD-3-Clause (Octasic Inc., Jean-Marc Valin), WebRTC BSD-3-Clause + PATENTS.
+;;;             Full verbatim notices retained in `lib/audio_rt/THIRD_PARTY_NOTICES.md`.
+(module audio_rt.nodes_rnn_vad_weights
+  (export
+    output-dense-bias-f64
+    tansig-lut-vals dct22-table-vals half-vorbis-vals opus-ramp-vals opus-bidx-vals
+    sinc-kernel-vals subharm-mult-vals subharm-thr-vals
+    w-in-pack-vals b-in-pack-vals w-gru-pack-vals u-gru-pack-vals b-gru-pack-vals w-out-pack-vals
+    rnn-vad-weight-const-regions rnn-vad-weight-const-inits)
+
+  (import audio_rt.ir :as ir)
+  (import audio_rt.f32_exact :as fe)
+  (import audio_rt.eval :as ev)
+  (import audio_rt.sched :as sc)
+  (import ml.math_pure :as mp)
+
+  ;; Pi in f64 matching `webrtc::rnn_vad::kPi`.
+  (def- k-pi () -> f64 3.14159265358979323846)
+
+  ;; Decode one ASCII hex nibble (`0-9`, `A-F`, `a-f`).
+  (def- hex-nib ((c i64)) -> i64
+    (cond
+      ((and (fx>= c 48) (fx<= c 57)) (fx- c 48))
+      ((and (fx>= c 65) (fx<= c 70)) (fx- c 55))
+      (t (fx- c 87))))
+
+  ;; Decode signed `int8` byte at element index `idx` from uppercase hex string `hx`, scaled by `1/256.0`.
+  (def- hex-s8-scaled ((hx str) (idx i64)) -> f64
+    (let* ((p (fxshl idx 1))
+           (u (fxor (fxshl (hex-nib (byte hx p)) 4) (hex-nib (byte hx (fx+ p 1)))))
+           (s (if (fx>= u 128) (fx- u 256) u)))
+      (fe/f32-round (f64* (f64 s) 0.00390625))))
+
+  ;; Convert f64 list into `ev/Val` f32 list.
+  (def- vf-list ((xs (list f64)) (acc (list ev/Val))) -> (list ev/Val)
+    (if (null xs) (reverse acc) (vf-list (cdr xs) (cons (ev/VF (fe/f32-round (car xs))) acc))))
+
+  ;; Convert i64 list into `ev/Val` i32 list.
+  (def- vi-list ((xs (list i64)) (acc (list ev/Val))) -> (list ev/Val)
+    (if (null xs) (reverse acc) (vi-list (cdr xs) (cons (ev/VI (car xs)) acc))))
+
+  ;; ---- Verbatim RNNoise `int8` weight tensors (hex-encoded two's-complement bytes) ----
+
+  ;; Raw `kInputDenseWeights` (42 * 24 = 1008 int8 weights, row-major `[i][o]`).
+  (def- raw-input-dense-w () -> str
+    (cat
+      "F600FD01F8FA03F30100FDF9FBFD06FFFA00FAFCFFFE0101F902150AFBEC18172508FE21FA160DFE32080D01F11EF61E"
+      "0003051B0104FD293823FE31F30B0DFED105F0C4F14DEF1AFD0EEB13FBEDF3000A0E091FF3D7F6041612D0FAF63EFDEE"
+      "F20C1AE4030E19F3ED060524FDBFF4001FF9F765FC1A1011F4F40EDCFD05F115021EFD26FC01FA07F90E26EAE2FDF903"
+      "D9BA8219225EBDEADF53D18A044621193E80B48A8F31F49CEE8EDF2B203D28F79602249CD8FB14B53DCDF77EE5CC05E8"
+      "EB828EF40F6AFE4983320D88232304C31D8406CBBB8340A7249599F91B79454DDD235F83CF61D3D5E917E4BF8A020882"
+      "1B9F5C05375211C78D250896D229FE15D408B7C6D92259A15F8B78C61F7B01E093923C88D5B6055B1A157252AD827B16"
+      "F0BD19AD2E30DE8784C1DDF71F527B06FD755DFEF3DC7C90FA9AFBDFF12CBB81E9D8DEAB4453FF28085476C6C99A7BC9"
+      "F2852CC1F21523101882F38E2314DC3DF7612213E0934C9863892D83CDE4F8BBF87DD3A37167D7AE34077E00D86837C6"
+      "1184A3C608D30138856CD1E9737F11BCF374AED42D43889BF183788F11D0B77EC0AA8AED70FFBEE5C279AAC63259DAB5"
+      "5F910C8F02BC02A2875BFB004F2BF9EE4F23DA2F01D353CE662037A00F86BB2DE55BC2E22EA116B89FFF0E861C7F3D82"
+      "7909448831C45A032B443622F61C15E8CA168FF452FEEFF77F0874A400BADF7B4274B6FC4AB8EAD101ADC484017AC7D5"
+      "31288280F8E31CE88587BAA3DB820B83DB0BE1CD84748008E76D4BF407080A757C80801DE66515805708D917807F814A"
+      "C94A707F04372CA47B22A32FEBA41131875C0782837CB603C512A503F709387407E32157EB80F3394A09E3C39FEBA1F4"
+      "8E10527DF90AE8094D809AE703820A0DEE331A7FB123330CCEE801F916514178E2DA557AFC96F51B35290898BEDA840A"
+      "0C4C7593090B02EE0371F0B1D985EC80020DDFC60A54980D406D0136F41C183F8276AE2EF4F10ED53C16E0EDD25B9518"
+      "A21AD17D063AF1B5E6DADD67F0EFF33FFE2DD3B7E946A933EF354C0EEEE1F2670815E4DFECD1062728E207B4371FECEB"
+      "C50119F51105F3D900B432DFE3CEF0F5F4FFD228F641ED15D7E0ADEDFC31C476E8D20966EC08ED191FFDDB0019071D02"
+      "D97FC0EC4073E22464237A7F7F817F81137FA7B1E027817DB07E811A0862F8C7A6CE7E3D7F822896BC6883890B0A8142"
+      "C8F482981B4B268482835485D38E807F679B847FF5E9855C85187E29FED9E5A22890D07F3A0E26B5C049756489F50620"
+      "82F22379F636C459FD45E7EC2BAADE181B07AF9DE9F0E60D239F50E3F387F4BFA246A782A15821601DA64572B2415AD1"
+      "D15901F403081E0502E2FF06F90AFC2EE5D816FAEF2D18F717F2C1E6F4C71B1937B4D11522211A110E06091A19E7E7EE"))
+
+  ;; Raw `kInputDenseBias` (24 int8 biases).
+  (def- raw-input-dense-b () -> str "26FA7F7F7FD5814E7F057F7B7F7F80B4821C7F7DE27FA7EC")
+
+  ;; Raw `kHiddenGruWeights` (24 * 72 = 1728 int8 weights, `[i][q*24 + o]`).
+  (def- raw-hidden-gru-w () -> str
+    (cat
+      "841785DFA1FC08AC04658974FC7B67CD1D848ECF1F094B8000CF25CE2EEBC19836522115467FF7B1D9E9816B7AA0D2EE"
+      "D90DE4D00E38CC31FF8719EEDCCCC7E23684E6D10A270C0209818066150BC0B9598F91361F5E79D81E289349F76CA402"
+      "81747F7F865F7FDB811C590A1898C2BDF2260EB916D714CE273F567FEE4F04CD0221758FB238A52522D3D4EA15F0381E"
+      "ACB126B67F09E702523D19E61A0B75BF0CC62AC2A30B0B7C8550830BA62A5E0493FF55CC2DE6E54DFB1E5A005FF9351D"
+      "AE16F74A02F4B77261C07AB32B5B567E6A485AD52E60CD15164416294F4BD297178C7F856639550AE3227D7E7C51F136"
+      "60802784674A7E7FCEB986C05DB547697A7B7E7A8121C1B67CB92129C8130641295A8CFDD24BF362B6D64AA1A0511820"
+      "ED854A376D730020210CEC097F7FC34FD0CACF65F71B964A774D5782E87F7C1F227F2803A67F1739CB7FBBA8DF7F13D2"
+      "F7830D828F7FD72E6AC203F66F31DEE8EC900B65CEDE3241C09646D03C0986D30F90E6FC0127173AD3B07F523A1EA289"
+      "33A75F951E7F7D3ACCD6DAEC867327E605490DD92BE9EC83172335C3BE48EC2108230407121310D3CEB91FE3D7E50A0E"
+      "1B09E96206A25C7F8E3BE69CC281EFABC47ED6FA2188E68281DD8EE119829C82C0D2E11E19B6919FAF988EEDF78CBB16"
+      "1E3B08CD109F12FCA750CE0324BD3845E66BF63AE4FCC7B89100B5890EB5CFBECF088716CA791E36E682853805301581"
+      "F51719AE06E7774E04981B3DD025F3CC32CE2CFFEAD5C5B2BDE0E609FD28101303F714FADB1C2711EDF60106C54A2F03"
+      "89008095E7EABBE991D6A3885AABCA8A4CB17C65B3B5EFB98E44374FFF85EC7FBF8580A97B098DF207FC7FB18D7DE459"
+      "AD315977BBFB0CCF3C39E89D924CAD7D49510B08D301530DBAFE61709F35F7A27C2CCFE8344C92BA8EF448FC8E2BD551"
+      "66ACE53ED8343A7CDDCD85D538B5DEDD965DD50EF02E3E9F151ECB15F5DFECA104820C2D146C550B14D86304E7EEE9F4"
+      "82C9ECD4CD5B817FD4077F4E267DFAA299497E82123BD26A4C74E14BFC5C6620E1492AEBE4397FF895737CA2FC801DC7"
+      "46AE32F3D42643A306D9D238441B3D1A12B87F1612E17F3DBFDA01BDFF08B72E8CA23ACF47D8C1AEECC45D4C459622E1"
+      "04E76BEE2D04C37E36828329132C209E7DE87DA0830F57FCA612D81CBB4316292707D0D40C45F3022CDA6FF982EAF74A"
+      "80DCF985F1B1A5DB8186681E0762DB6F8CD17FD376918588B3C0837C4D6F4D128F75F743B37E31EC84272984DE72A982"
+      "62EC3BEFE87D6B362321D40CE37DB9E4C18E1CEF79DC7F5986CFEED0111813C0800D562D0DCF37543050D9638146DF1E"
+      "327EBF8BF3ECE87F73B8983F7ED639112E15776E9CC4903EDF1C1AEAC4DFCA4E19208E562C1A2B4C791361FEFDB7BC06"
+      "8C06D59F2E8088E189E31010828082D2F7FD5CE1B482FD95F4E9BB05331BD617BA80E3161D82C932B9FD7F2CE5BAC1BE"
+      "BA6856731DA429A62CF5E414F5C1F02B1F11B7E1FFEFF5D938127C48F21C458783227F3F56B0828384D17C4D7CED17F9"
+      "CE6080A366CBDCA977835C82766648FE7D0A617C837D47ECD18C87FCF7E04F84DC2180B67D177FE38DE07CA720952BEF"
+      "1818121DF3F1DC3EA504D75F1CE9062E54424D44BAFFE9FA4146EB094DF4028A040994543402340DF63A921242A1E946"
+      "1FFD3838FDF901E5D0C329FC0AC220F9E809D0C4FC4FECDAB444CF9F00F1059CCFA19D8DF7D80A680D387FE593A28A9A"
+      "D4AB347FFC0E3E7986E6B1D6DE0119DAB1C6E1E1A6E28520C87D427CFF035B99F9174EEE0945BB4CDADFFE9E126A5437"
+      "57D123844029F22E19FE78EB5213B1DBFDF8F01513FBE49027FAE235BB352E7F7B4E141CF9494811D8296F3920A11D1C"
+      "D9BF36ECC11DBD032CC7D10B3DEAD43D309C147D60E8F003BB824A83092DBD85C5B876452D32C7430DBE962F3E16FFEA"
+      "E7D883037D2066C8E7B5E27A3CF324B707AC7C288A11A98AF803E56FD828CD7F7DD3E2CA2E50FFE265EF121A3607F401"
+      "817B86E5B5400A19F1D47F8105ACAFF913E67E0F74820EB42C3E92847DE3A9FDBB525A39857B64EDCDE04525C78084B8"
+      "F333F9D3B70563E68BA09304E1F4001FD6E50CAF7627530E29826BAE5E8C86D193AC80DDC84208BF132AD2B893292B81"
+      "8F3A7F2AB5FF4175C98F857C2BA08DED440F5E034B0022092A6ED05CB463EF1B200D7D32EF38043522F8635082EBBFF5"
+      "D22CAFFD877B42AFAC777F54692DBED6E920E70C6F7F587D1E1881F7CA7F8C8958465E8823A30F16EB199285D308937D"
+      "86AA8208F288D3D34583860651567D5F364D36857EAB8B380B00C3A5F4FE8FFDF186C1A50A54917D5D153EB28C0DC71C"
+      "847E6E0C0F5F0FED839F34F965091483E6C8484D0C8216E32F3E5F70452061ADF8FB43C1854F3B00FAEF0491CC1B4100"))
+
+  ;; Raw `kHiddenGruRecurrentWeights` (24 * 72 = 1728 int8 weights, `[s][q*24 + o]`).
+  (def- raw-hidden-gru-u () -> str
+    (cat
+      "4153233818DEE4FE7D132AF77CCB18A90B23AFDD83E17BEB21A571A32DFA3526A408E557042B2B0A8080D27FDAD319A9"
+      "130534A0E9E37982E8ECFE45CE0647AF835AA201DA245911C447D012F12CEE3B0B72CD206E01046DE87F1B3C58182DC5"
+      "4BDC0839E0E70D7EA7C3B47F12C2BC178F057E2BA81AB2124B1509B614297E8AF109747E8122FA7E80CBCAC987467FF4"
+      "BC52E768827EEBE67CB581880D3DC094C1BFD4DDC3D96DB671FD6CE27D78277D80A19D6F091972B5A4CAF4E0DA0A1F0A"
+      "3F33289D4A043280DCDDF5E482F942C682EAADC381317EF8073E24F5E0D43F742941817E3FE2A04AA47F26EE8044FB65"
+      "FC553A4F00C60877BAFFB1BC72E4A6FA90027FF80A37C5827F7D504823CA5F84844F17D2C3819C63B308A905FE315507"
+      "B95235D716EAA3990634C80EF891551036208AE83DCB60BAFBEFBDACF9AE95A015ADC6320C82FFE4228273115B018148"
+      "0B7EAF0660F84D0FFA3FE514859355B1EF7EA402C3140E11797B1E39787F392A75624327ECBA64077D7A2810B17D5329"
+      "96C718371BBE91D4F9D5BE792A80D3230F8122DDDED8EEFA3F6F1F747F1318B9D9220B13D81B0C6AF638AE96FECECC72"
+      "82DED5BC0A4C398A8025984C7D03B47FE354A2F1377D4F7FC78368BC7E7EB3332D219373F5015F87FBF7828E27448295"
+      "CDD618F833E5D542D33E9E934543008380311F7E8602C9BD82BA8083B31910F89A0BB55226FB0513222F81A315189FEE"
+      "1F2722EC167B07B3AFD2F701172781D5F8CE0AEB3BF7FCF3E52C7F34D146D53465CF1B2D312183377214FF4CE8A06918"
+      "7E4BEB970DD6287EE2D9A17DC10B067D7DF2052AC3FC31580695E413E32F7E06D2A7EE5BECFA76EBEA27730BD63649C9"
+      "B33EE5C59DF481D838FD84A5479106ED52E8DD66D6078282831262CC7F69CC28AD7E866D057F3006058364F01D55A708"
+      "04293E813E7A557A9508835D817F661313BE29D6727FD08BE3FAB79AFDED00582A578BEC027A1C3F4742785D7CD53167"
+      "1F5AA5EA821AE8EB33825799BBF6BEE914612419811EECC11E338C1728D924ADB3E7CE6E0E0D937DBFC9A97C82E0B894"
+      "7F7F83843D7966808110647F84BC48A3802BA3ED839F8FDF537FD47FB57F102C328617762E131A800A0463F2AEF31E7D"
+      "39413CB923621C07012B59464B79C55282CBF08CBF34CC0050232DC32E086B1BE68A5A39F607F100D9FC0C1DFF74544F"
+      "777DC51CFAE7D5025A4F4367AE02FA7D1349009770EF686B7C6A1338D4379006D9AD7EA39E3988E9DA02E1D06A7F7F45"
+      "106E47683EF4EA2ADBA222FFE0F484D1F33CB5BE3A81FE404C9649CFE17F7E1F107F926BF0CB1445F2833BD40F787D7D"
+      "2B0613C67F7F2B105261817FA3D758004DF1741084E1FD5FD882CA82ADF8C50643E3047CF670E4F855EB2D5406F80B48"
+      "2054C24D02DC4B1FCE747E77A8C9F2DB7E2894FAFA3940E4B41E8BA31FA4D4C05E3A4172292F472AE6638239FB4AED8F"
+      "FF43EB7E01FD213CAE25D05972DA7F8E233AFB15D27985D57F737B7A9B7E7F51345981662A75F7FE7D7F6E607842467C"
+      "3754DAC67781F0B17B1281CEDA78AB0107C86CB3FE1525010D97BB1CA92198CD7E2903871C473A56F87F5EC97D28ED7F"
+      "DFA9E90791BC09548937AE4EDBECF7E935F30FD2747E8138827DF9FF2D1A7D791D2FAA1E0A4C83F9175CF4D9EE5C9FF8"
+      "ABD731CE7BDB82E20E4FCFBF09DCDAA055E8F325E7FBC08137C4EEC3C17F38430F7C48787F28F67218E92E4ECB7D567C"
+      "5600265D157F7B4BB80D302153CD0FE0CFDF78400709413C15EBC3CB8F549F65258EE529497EF63B3DF146F352FC4538"
+      "5EA5CE5CB6D035F9957F1C1EE6EBC34D5240A5837A987F7B7A7B4C827FFAB00728BEBF36FE1760C04A02CBF485273CEC"
+      "10EF9F17FCCB8620F0CAA12B47FFBDDF2912481CAD1F9CA5E50A8096024CF32A2270ED2C28F7F5415CD583022FE0197A"
+      "E30C65F882E92B077DEC8452FE0DB796731F74E9D4B954032F5B7F7FF15F075D0571CE360B0D8111482BE905BA140FE5"
+      "63459386A2107F0074682D6CDE5748F2762E2A6DE65F5D7F3C7FA3CA8622973837677DB9CE5FB87F6B15497E3D7F7F18"
+      "C25A495AD2B284487BD6329511E0C2A77C0150FE7577BF81A187CC67424BFDC2817FB67C4F312869BDB9BA2B7F77FC42"
+      "2B175B820F3F8970670F9D1F814574D2BD0282E31E1EBB9ED1A9BA8117B71EF95ECCBF62D3613517F7EACCD106FFABF1"
+      "C3F2446EF687E7DDF1A2851B4B30BEC8D45D6D43DC18468208817E340BE078F3E6E4837F6ACE7C2482F400E94CB982F4"
+      "EFAE0C7C3921044DD247DE487D807CE8804B8845D337217FDF0497D7C5A57B2C817FBD341983BF64E77B060B85A4DF7E"
+      "EFFC1D217F600357D0EEBA7B3A81FDCCFFDCD77F33CCE52EAD39097E7F5E4FDB81D8433452BE7AF3B77FF8B02ED004CA"))
+
+  ;; Raw `kHiddenGruBias` (3 * 24 = 72 int8 biases, `[q*24 + o]`).
+  (def- raw-hidden-gru-b () -> str
+    (cat
+      "7C7DC782357B7FB54466FE747C7F7C7D7E7BF0307D7E4E550B7EE2E2C0FD97E3EF453F02E0F6C271CC70937007D84935"
+      "3E06FE000064F01AE8381AF6DF29466DE37F22BE31351B3E"))
+
+  ;; Raw `kOutputDenseWeights` (24 int8 weights).
+  (def- raw-output-dense-w () -> str "7F7F7F7F7F147F8282CA0E7D82827F83827F8181C7E27F50")
+
+  ;; Exact pre-scaled `kOutputDenseBias[0]` (`-50 / 256.0`).
+  (def output-dense-bias-f64 () -> f64 (f64* -50.0 0.00390625))
+
+  ;; ---- SIMD128 `[out_tile_4][in_elem]` column-major tile packers (§3.1) ----
+
+  ;; Linear decode of `n` scaled `int8` entries from `hx` into `ev/Val` list.
+  (def- pack-linear-loop ((hx str) (i i64) (n i64) (acc (list ev/Val))) -> (list ev/Val)
+    (if (fx>= i n) (reverse acc)
+      (pack-linear-loop hx (fx+ i 1) n (cons (ev/VF (hex-s8-scaled hx i)) acc))))
+
+  ;; Pack input dense weights into `W_in_pack[g * 42 + i][l] = kWeightsScale * W[i * 24 + 4*g + l]`.
+  (def- pack-win-loop ((hx str) (g i64) (i i64) (l i64) (acc (list ev/Val))) -> (list ev/Val)
+    (cond
+      ((fx>= g 6) (reverse acc))
+      ((fx>= i 42) (pack-win-loop hx (fx+ g 1) 0 0 acc))
+      ((fx>= l 4) (pack-win-loop hx g (fx+ i 1) 0 acc))
+      (t (let ((src-ix (fx+ (fx* i 24) (fx+ (fxshl g 2) l))))
+           (pack-win-loop hx g i (fx+ l 1) (cons (ev/VF (hex-s8-scaled hx src-ix)) acc))))))
+
+  ;; Pack GRU weight matrix (`W` or `U`) into `M_pack[(q * 6 + g) * 24 + i][l] = scale * M[i * 72 + q * 24 + 4*g + l]`.
+  (def- pack-gru-loop ((hx str) (q i64) (g i64) (i i64) (l i64) (acc (list ev/Val))) -> (list ev/Val)
+    (cond
+      ((fx>= q 3) (reverse acc))
+      ((fx>= g 6) (pack-gru-loop hx (fx+ q 1) 0 0 0 acc))
+      ((fx>= i 24) (pack-gru-loop hx q (fx+ g 1) 0 0 acc))
+      ((fx>= l 4) (pack-gru-loop hx q g (fx+ i 1) 0 acc))
+      (t (let ((src-ix (fx+ (fx* i 72) (fx+ (fx* q 24) (fx+ (fxshl g 2) l)))))
+           (pack-gru-loop hx q g i (fx+ l 1) (cons (ev/VF (hex-s8-scaled hx src-ix)) acc))))))
+
+  ;; Packed `W_in_pack` (1008 floats = 6 tiles * 42 inputs * 4 lanes).
+  (def w-in-pack-vals () -> (list ev/Val) (pack-win-loop (raw-input-dense-w) 0 0 0 nil))
+
+  ;; Packed `B_in_pack` (24 floats = 6 tiles * 4 lanes).
+  (def b-in-pack-vals () -> (list ev/Val) (pack-linear-loop (raw-input-dense-b) 0 24 nil))
+
+  ;; Packed `W_gru_pack` (1728 floats = 3 gates * 6 tiles * 24 inputs * 4 lanes).
+  (def w-gru-pack-vals () -> (list ev/Val) (pack-gru-loop (raw-hidden-gru-w) 0 0 0 0 nil))
+
+  ;; Packed `U_gru_pack` (1728 floats = 3 gates * 6 tiles * 24 states * 4 lanes).
+  (def u-gru-pack-vals () -> (list ev/Val) (pack-gru-loop (raw-hidden-gru-u) 0 0 0 0 nil))
+
+  ;; Packed `B_gru_pack` (72 floats = 3 gates * 6 tiles * 4 lanes).
+  (def b-gru-pack-vals () -> (list ev/Val) (pack-linear-loop (raw-hidden-gru-b) 0 72 nil))
+
+  ;; Packed `W_out_pack` (24 floats = 6 tiles * 4 lanes).
+  (def w-out-pack-vals () -> (list ev/Val) (pack-linear-loop (raw-output-dense-w) 0 24 nil))
+
+  ;; ---- Verbatim 201-entry `TansigApproximated` LUT (`rnn_activations.h`) ----
+
+  ;; Entries `0..100` of `rnnoise::kTansigTable`.
+  (def- tansig-lut-part1 () -> (list f64)
+    (list
+      0.000000 0.039979 0.079830 0.119427 0.158649 0.197375 0.235496 0.272905 0.309507 0.345214
+      0.379949 0.413644 0.446244 0.477700 0.507977 0.537050 0.564900 0.591519 0.616909 0.641077
+      0.664037 0.685809 0.706419 0.725897 0.744277 0.761594 0.777888 0.793199 0.807569 0.821040
+      0.833655 0.845456 0.856485 0.866784 0.876393 0.885352 0.893698 0.901468 0.908698 0.915420
+      0.921669 0.927473 0.932862 0.937863 0.942503 0.946806 0.950795 0.954492 0.957917 0.961090
+      0.964028 0.966747 0.969265 0.971594 0.973749 0.975743 0.977587 0.979293 0.980869 0.982327
+      0.983675 0.984921 0.986072 0.987136 0.988119 0.989027 0.989867 0.990642 0.991359 0.992020
+      0.992631 0.993196 0.993718 0.994199 0.994644 0.995055 0.995434 0.995784 0.996108 0.996407
+      0.996682 0.996937 0.997172 0.997389 0.997590 0.997775 0.997946 0.998104 0.998249 0.998384
+      0.998508 0.998623 0.998728 0.998826 0.998916 0.999000 0.999076 0.999147 0.999213 0.999273
+      0.999329))
+
+  ;; Entries `101..200` of `rnnoise::kTansigTable`.
+  (def- tansig-lut-part2 () -> (list f64)
+    (list
+      0.999381 0.999428 0.999472 0.999513 0.999550 0.999585 0.999617 0.999646 0.999673 0.999699
+      0.999722 0.999743 0.999763 0.999781 0.999798 0.999813 0.999828 0.999841 0.999853 0.999865
+      0.999875 0.999885 0.999893 0.999902 0.999909 0.999916 0.999923 0.999929 0.999934 0.999939
+      0.999944 0.999948 0.999952 0.999956 0.999959 0.999962 0.999965 0.999968 0.999970 0.999973
+      0.999975 0.999977 0.999978 0.999980 0.999982 0.999983 0.999984 0.999986 0.999987 0.999988
+      0.999989 0.999990 0.999990 0.999991 0.999992 0.999992 0.999993 0.999994 0.999994 0.999994
+      0.999995 0.999995 0.999996 0.999996 0.999996 0.999997 0.999997 0.999997 0.999997 0.999997
+      0.999998 0.999998 0.999998 0.999998 0.999998 0.999998 0.999999 0.999999 0.999999 0.999999
+      0.999999 0.999999 0.999999 0.999999 0.999999 0.999999 0.999999 0.999999 0.999999 1.000000
+      1.000000 1.000000 1.000000 1.000000 1.000000 1.000000 1.000000 1.000000 1.000000 1.000000))
+
+  ;; Exact 201-entry `TansigApproximated` LUT as `ev/Val` list.
+  (def tansig-lut-vals () -> (list ev/Val)
+    (vf-list (append (tansig-lut-part1) (tansig-lut-part2)) nil))
+
+  ;; ---- 22x22 DCT table, half-Vorbis window, Opus 20-band ramp, sub-harmonic pitch tables ----
+
+  ;; Build `22x22` `ComputeDctTable()` entries (`cos((i+0.5)*j*pi/22)`, `j=0` scaled by `sqrt(0.5)`).
+  (def- dct22-loop ((i i64) (j i64) (acc (list ev/Val))) -> (list ev/Val)
+    (cond
+      ((fx>= i 22) (reverse acc))
+      ((fx>= j 22) (dct22-loop (fx+ i 1) 0 acc))
+      (t (let* ((ang (f64/ (f64* (f64* (f64+ (f64 i) 0.5) (f64 j)) (k-pi)) 22.0))
+                (v0 (fe/f32-round (mp/cos ang)))
+                (v (if (fx= j 0) (fe/f32-round (f64* v0 0.7071067811865475244)) v0)))
+           (dct22-loop i (fx+ j 1) (cons (ev/VF v) acc))))))
+
+  ;; Exact `22x22` DCT table matching `spectral_features_internal.cc:ComputeDctTable`.
+  (def dct22-table-vals () -> (list ev/Val) (dct22-loop 0 0 nil))
+
+  ;; Build 240-entry half-Vorbis window scaled by `1/480.0` matching `ComputeScaledHalfVorbisWindow(1/480)`.
+  (def- vorbis-loop ((i i64) (acc (list ev/Val))) -> (list ev/Val)
+    (if (fx>= i 240) (reverse acc)
+      (let* ((s1 (mp/sin (f64/ (f64* (f64* 0.5 (k-pi)) (f64+ (f64 i) 0.5)) 240.0)))
+             (w (f64/ (mp/sin (f64* (f64* 0.5 (k-pi)) (f64* s1 s1))) 480.0)))
+        (vorbis-loop (fx+ i 1) (cons (ev/VF (fe/f32-round w)) acc)))))
+
+  ;; Exact 240-entry scaled half-Vorbis window.
+  (def half-vorbis-vals () -> (list ev/Val) (vorbis-loop 0 nil))
+
+  ;; Band bin widths for the 19 Opus segments covering bins `0..239`.
+  (def- opus-band-widths () -> (list i64)
+    (list 4 4 4 4 4 4 4 4 8 8 8 8 16 16 16 24 24 32 48))
+
+  ;; Emit `j / N_i` ramp weights for one segment of width `ni`.
+  (def- opus-ramp-seg ((j i64) (ni i64) (acc (list ev/Val))) -> (list ev/Val)
+    (if (fx>= j ni) acc
+      (opus-ramp-seg (fx+ j 1) ni (cons (ev/VF (fe/f32-round (f64/ (f64 j) (f64 ni)))) acc))))
+
+  ;; Walk all 19 Opus segments accumulating ramp weights.
+  (def- opus-ramp-all ((ws (list i64)) (acc (list ev/Val))) -> (list ev/Val)
+    (if (null ws) (reverse acc) (opus-ramp-all (cdr ws) (opus-ramp-seg 0 (car ws) acc))))
+
+  ;; 240-entry Opus triangular ramp weights `w[k] = j / N_i`.
+  (def opus-ramp-vals () -> (list ev/Val) (opus-ramp-all (opus-band-widths) nil))
+
+  ;; Emit band index `bi` repeated `ni` times.
+  (def- opus-bidx-seg ((j i64) (ni i64) (bi i64) (acc (list ev/Val))) -> (list ev/Val)
+    (if (fx>= j ni) acc (opus-bidx-seg (fx+ j 1) ni bi (cons (ev/VI bi) acc))))
+
+  ;; Walk all 19 Opus segments accumulating band index map `0..18`.
+  (def- opus-bidx-all ((ws (list i64)) (bi i64) (acc (list ev/Val))) -> (list ev/Val)
+    (if (null ws) (reverse acc) (opus-bidx-all (cdr ws) (fx+ bi 1) (opus-bidx-seg 0 (car ws) bi acc))))
+
+  ;; 240-entry Opus band index map (`bidx[k] in 0..18`).
+  (def opus-bidx-vals () -> (list ev/Val) (opus-bidx-all (opus-band-widths) 0 nil))
+
+  ;; Upstream `kSubHarmonicMultipliers` (14 `i32` entries).
+  (def subharm-mult-vals () -> (list ev/Val)
+    (vi-list (list 3 2 3 2 5 2 3 2 3 2 5 2 3 2) nil))
+
+  ;; Upstream `kInitialPitchPeriodThresholds` (14 `i32` entries).
+  (def subharm-thr-vals () -> (list ev/Val)
+    (vi-list (list 20 45 80 125 180 245 320 405 500 605 720 845 980 1125) nil))
+
+  ;; ---- SincResampler 32-tap Blackman (`kAlpha = 0.16`, 33 offsets) polyphase table ----
+
+  ;; Compute one tap of `SincResampler::InitializeKernel()` at `(offset-idx, i)` with `ssf`.
+  (def- sinc-tap ((offset-idx i64) (i i64) (ssf f64)) -> f64
+    (let* ((sub (fe/f32-round (f64/ (f64 offset-idx) 32.0)))
+           (pre (fe/f32-round (f64* (k-pi) (f64- (f64 (fx- i 16)) sub))))
+           (x (fe/f32-round (f64/ (f64- (f64 i) sub) 32.0)))
+           (win (fe/f32-round (f64+ (f64- 0.42 (f64* 0.5 (mp/cos (f64* (f64* 2.0 (k-pi)) x))))
+                                    (f64* 0.08 (mp/cos (f64* (f64* 4.0 (k-pi)) x))))))
+           (sc (if (f64= pre 0.0) ssf (f64/ (mp/sin (f64* ssf pre)) pre))))
+      (fe/f32-round (f64* win sc))))
+
+  ;; Build `33 * 32 = 1056` Blackman-windowed sinc taps for `sinc_scale_factor = ssf`.
+  (def- sinc-table-loop ((off i64) (i i64) (ssf f64) (acc (list ev/Val))) -> (list ev/Val)
+    (cond
+      ((fx> off 32) (reverse acc))
+      ((fx>= i 32) (sinc-table-loop (fx+ off 1) 0 ssf acc))
+      (t (sinc-table-loop off (fx+ i 1) ssf (cons (ev/VF (sinc-tap off i ssf)) acc)))))
+
+  ;; `SincResampler` 1056-float polyphase kernel for `sr -> 24000 Hz` (`sr in {16000, 32000, 48000}`).
+  (def sinc-kernel-vals ((sr i64)) -> (list ev/Val)
+    (let* ((ratio (f64/ (f64 sr) 24000.0))
+           (ssf (f64* (if (f64> ratio 1.0) (f64/ 1.0 ratio) 1.0) 0.9)))
+      (sinc-table-loop 0 0 ssf nil)))
+
+  ;; ---- Combined `KConst` region declarations and payloads for RNN-VAD ----
+
+  ;; All weight, LUT, spectral, pitch, and optional `SincResampler` `KConst` regions for `sr`.
+  (def rnn-vad-weight-const-regions ((sr i64)) -> (list ir/Region)
+    (append
+      (list
+        (ir/make-region "rv_win_w" (ir/EF32) 1008 16 (ir/KConst) "")
+        (ir/make-region "rv_win_b" (ir/EF32) 24 16 (ir/KConst) "")
+        (ir/make-region "rv_wgru_w" (ir/EF32) 1728 16 (ir/KConst) "")
+        (ir/make-region "rv_wgru_u" (ir/EF32) 1728 16 (ir/KConst) "")
+        (ir/make-region "rv_wgru_b" (ir/EF32) 72 16 (ir/KConst) "")
+        (ir/make-region "rv_wout_w" (ir/EF32) 24 16 (ir/KConst) "")
+        (ir/make-region "rv_tansig" (ir/EF32) 201 16 (ir/KConst) "")
+        (ir/make-region "rv_dct22" (ir/EF32) 484 16 (ir/KConst) "")
+        (ir/make-region "rv_hvorb" (ir/EF32) 240 16 (ir/KConst) "")
+        (ir/make-region "rv_opus_w" (ir/EF32) 240 16 (ir/KConst) "")
+        (ir/make-region "rv_opus_b" (ir/EI32) 240 16 (ir/KConst) "")
+        (ir/make-region "rv_sh_m" (ir/EI32) 14 16 (ir/KConst) "")
+        (ir/make-region "rv_sh_t" (ir/EI32) 14 16 (ir/KConst) ""))
+      (if (fx= sr 24000) nil
+        (list (ir/make-region "rv_sinc_k" (ir/EF32) 1056 16 (ir/KConst) "")))))
+
+  ;; `ConstInit` payloads matching `rnn-vad-weight-const-regions`.
+  (def rnn-vad-weight-const-inits ((sr i64)) -> (list sc/ConstInit)
+    (append
+      (list
+        (sc/make-constinit "rv_win_w" (w-in-pack-vals))
+        (sc/make-constinit "rv_win_b" (b-in-pack-vals))
+        (sc/make-constinit "rv_wgru_w" (w-gru-pack-vals))
+        (sc/make-constinit "rv_wgru_u" (u-gru-pack-vals))
+        (sc/make-constinit "rv_wgru_b" (b-gru-pack-vals))
+        (sc/make-constinit "rv_wout_w" (w-out-pack-vals))
+        (sc/make-constinit "rv_tansig" (tansig-lut-vals))
+        (sc/make-constinit "rv_dct22" (dct22-table-vals))
+        (sc/make-constinit "rv_hvorb" (half-vorbis-vals))
+        (sc/make-constinit "rv_opus_w" (opus-ramp-vals))
+        (sc/make-constinit "rv_opus_b" (opus-bidx-vals))
+        (sc/make-constinit "rv_sh_m" (subharm-mult-vals))
+        (sc/make-constinit "rv_sh_t" (subharm-thr-vals)))
+      (if (fx= sr 24000) nil
+        (list (sc/make-constinit "rv_sinc_k" (sinc-kernel-vals sr)))))))
