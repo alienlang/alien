@@ -166,6 +166,76 @@
   (def- zeros! ((sess rt/RtSession) (dt str) (n i64) (ctx str)) -> i64 (!io !net !try)
     (must (rt/rt-fill sess dt n 0.0) ctx))
 
+  ;; Parses integer payload from an RPC result (0 on error).
+  (def- rpc-int-or0! ((sess rt/RtSession) (cmd str)) -> i64 (!io !net !try)
+    (let ((r (rpc! sess cmd)))
+      (if (eq (car r) 'ok)
+        (let ((v (s/parse-int-strict (s/trim (cdr r))))) (if (null v) 0 v))
+        0)))
+
+  ;; Formats a list of handle ids as space-separated tokens.
+  (def- handles-tokens ((hs (list i64)) (acc (list str))) -> (list str)
+    (if (null hs) (reverse acc) (handles-tokens (cdr hs) (cons (str (car hs)) acc))))
+
+  ;; Prepares Direct Host-SHM CP KV/dKV buffers on pg (returns t if ready, nil for NCCL ring fallback).
+  (def- shm-cp-prepare! ((sess rt/RtSession) (pg i64) (kv-bytes i64) (dkv-bytes i64)) -> bool (!io !net !try)
+    (fx= (rpc-int-or0! sess (string-join (list "SHM_CP_PREPARE" (str pg) (str kv-bytes) (str dkv-bytes)) " ")) 1))
+
+  ;; Uploads 1..4 KV tensors into rank's SHM slot on s_cp_up.
+  (def- shm-cp-kv-put! ((sess rt/RtSession) (pg i64) (slot i64) (wait-eid i64) (done-eid i64)
+                        (hs (list i64))) -> any (!io !net !try)
+    (must (rpc! sess (string-join (append (list "SHM_CP_KV_PUT" (str pg) (str slot)
+                                                (str wait-eid) (str done-eid) (str (len hs)))
+                                          (handles-tokens hs nil)) " ")) "shm cp kv put"))
+
+  ;; Downloads 1..4 KV tensors from src rank's SHM slot on s_cp_dn.
+  (def- shm-cp-kv-get! ((sess rt/RtSession) (pg i64) (src i64) (slot i64) (wait-eid i64) (done-eid i64)
+                        (hs (list i64))) -> any (!io !net !try)
+    (must (rpc! sess (string-join (append (list "SHM_CP_KV_GET" (str pg) (str src) (str slot)
+                                                (str wait-eid) (str done-eid) (str (len hs)))
+                                          (handles-tokens hs nil)) " ")) "shm cp kv get"))
+
+  ;; Marks this rank's reads of SHM KV slot complete on s_cp_dn.
+  (def- shm-cp-kv-done! ((sess rt/RtSession) (pg i64) (slot i64)) -> any (!io !net !try)
+    (must (rpc! sess (string-join (list "SHM_CP_KV_DONE" (str pg) (str slot)) " ")) "shm cp kv done"))
+
+  ;; Starts background AVX-512 accumulation of n-steps incoming FP32 dKV contributions.
+  (def- shm-cp-dkv-start! ((sess rt/RtSession) (pg i64) (n-steps i64) (unit-elems i64)) -> any (!io !net !try)
+    (must (rpc! sess (string-join (list "SHM_CP_DKV_START" (str pg) (str n-steps) (str unit-elems)) " "))
+          "shm cp dkv start"))
+
+  ;; Uploads 2 or 4 FP32 dKV tensors directly into dst rank's SHM ping-pong slot on s_cp_up.
+  (def- shm-cp-dkv-put! ((sess rt/RtSession) (pg i64) (dst i64) (step i64) (wait-eid i64) (done-eid i64)
+                         (hs (list i64))) -> any (!io !net !try)
+    (must (rpc! sess (string-join (append (list "SHM_CP_DKV_PUT" (str pg) (str dst) (str step)
+                                                (str wait-eid) (str done-eid) (str (len hs)))
+                                          (handles-tokens hs nil)) " ")) "shm cp dkv put"))
+
+  ;; Downloads 2 or 4 accumulated FP32 dKV tensors from rank's SHM accumulator on s_cp_dn.
+  (def- shm-cp-dkv-get! ((sess rt/RtSession) (pg i64) (wait-eid i64) (done-eid i64)
+                         (hs (list i64))) -> any (!io !net !try)
+    (must (rpc! sess (string-join (append (list "SHM_CP_DKV_GET" (str pg) (str wait-eid)
+                                                (str done-eid) (str (len hs)))
+                                          (handles-tokens hs nil)) " ")) "shm cp dkv get"))
+
+  ;; Allocates optional local step-0 dKV accumulators and events for Direct Host-SHM CP mode.
+  (def- init-shm-cp-extra! ((sess rt/RtSession) (pg i64) (world i64) (nkv i64)
+                            (bf bool) (need-bwd bool)) -> any (!io !net !try)
+    (let* ((kv-b (fx* 4 (fx* nkv (if bf 2 4))))
+           (dkv-b (if need-bwd (fx* 4 (fx* nkv 4)) 4096))
+           (ready (if (fx> world 1) (shm-cp-prepare! sess pg kv-b dkv-b) nil))
+           (ev-kp (if ready (must (cs/event-create-flags! sess 2) "ev_kp") 0)))
+      (if (and ready need-bwd)
+        (map "shm-cp" t
+             "loc-dk0" (alloc! sess "f32" nkv "loc_dk0")
+             "loc-dv0" (alloc! sess "f32" nkv "loc_dv0")
+             "loc-dk1" (alloc! sess "f32" nkv "loc_dk1")
+             "loc-dv1" (alloc! sess "f32" nkv "loc_dv1")
+             "ev-kp" ev-kp
+             "ev-dg" (must (cs/event-create-flags! sess 2) "ev_dg"))
+        (map "shm-cp" ready "loc-dk0" 0 "loc-dv0" 0 "loc-dk1" 0 "loc-dv1" 0
+             "ev-kp" ev-kp "ev-dg" 0))))
+
   ;; Returns true when the fused BF16 Tensor-Core training FA2 kernels apply (bf16, D in {64, 128}).
   (def- use-train-fa2-p ((cfg RingAttnCfg)) -> bool
     (let ((d (ringattncfg-d cfg)))
@@ -229,10 +299,14 @@
              (dk1b (if need-bwd (alloc! sess "f32" nkv "dk1b") 0))
              (dv0b (if need-bwd (alloc! sess "f32" nkv "dv0b") 0))
              (dv1b (if need-bwd (alloc! sess "f32" nkv "dv1b") 0))
+             (scp (init-shm-cp-extra! sess pg world nkv bf need-bwd))
              (st (map "c" c "q-rows" q-rows "nq" nq "nkv" nkv "need-bwd" need-bwd
                       "o0-acc" o0-acc "o1-acc" o1-acc "o0-out" o0-out "o1-out" o1-out
                       "lse0" lse0 "lse1" lse1 "o-blk" o-blk "lse-blk" lse-blk "norm-blk" norm-blk
                       "ninf" ninf-h "train-fa" train-fa
+                      "shm-cp" (get scp "shm-cp") "ev-kp" (get scp "ev-kp") "ev-dg" (get scp "ev-dg")
+                      "loc-dk0" (get scp "loc-dk0") "loc-dv0" (get scp "loc-dv0")
+                      "loc-dk1" (get scp "loc-dk1") "loc-dv1" (get scp "loc-dv1")
                       "k0a" k0a "k1a" k1a "v0a" v0a "v1a" v1a
                       "k0b" k0b "k1b" k1b "v0b" v0b "v1b" v1b
                       "ev-c0" ev-c0 "ev-c1" ev-c1 "ev-f0" ev-f0 "ev-f1" ev-f1
@@ -254,6 +328,8 @@
       (must (cs/event-free! sess (rg rs "ev-c1")) "free ev-c1")
       (must (cs/event-free! sess (rg rs "ev-f0")) "free ev-f0")
       (must (cs/event-free! sess (rg rs "ev-f1")) "free ev-f1")
+      (if (fx> (rg rs "ev-kp") 0) (must (cs/event-free! sess (rg rs "ev-kp")) "free ev-kp") nil)
+      (if (fx> (rg rs "ev-dg") 0) (must (cs/event-free! sess (rg rs "ev-dg")) "free ev-dg") nil)
       (if (rg rs "need-bwd")
         (progn
           (must (cs/event-free! sess (rg rs "ev-d0")) "free ev-d0")
@@ -273,10 +349,22 @@
   (def ring-attn-norm1 ((rs RingAttnState)) -> i64 (rg rs "norm1"))
   (def ring-attn-dq0 ((rs RingAttnState)) -> i64 (rg rs "dq0"))
   (def ring-attn-dq1 ((rs RingAttnState)) -> i64 (rg rs "dq1"))
-  (def ring-attn-dk0 ((rs RingAttnState)) -> i64 (if (fx= (rg rs "bwd-final-buf") 0) (rg rs "dk0a") (rg rs "dk0b")))
-  (def ring-attn-dk1 ((rs RingAttnState)) -> i64 (if (fx= (rg rs "bwd-final-buf") 0) (rg rs "dk1a") (rg rs "dk1b")))
-  (def ring-attn-dv0 ((rs RingAttnState)) -> i64 (if (fx= (rg rs "bwd-final-buf") 0) (rg rs "dv0a") (rg rs "dv0b")))
-  (def ring-attn-dv1 ((rs RingAttnState)) -> i64 (if (fx= (rg rs "bwd-final-buf") 0) (rg rs "dv1a") (rg rs "dv1b")))
+  (def ring-attn-dk0 ((rs RingAttnState)) -> i64
+    (cond ((fx= (rg rs "bwd-final-buf") 2) (rg rs "loc-dk0"))
+          ((fx= (rg rs "bwd-final-buf") 0) (rg rs "dk0a"))
+          (t (rg rs "dk0b"))))
+  (def ring-attn-dk1 ((rs RingAttnState)) -> i64
+    (cond ((fx= (rg rs "bwd-final-buf") 2) (rg rs "loc-dk1"))
+          ((fx= (rg rs "bwd-final-buf") 0) (rg rs "dk1a"))
+          (t (rg rs "dk1b"))))
+  (def ring-attn-dv0 ((rs RingAttnState)) -> i64
+    (cond ((fx= (rg rs "bwd-final-buf") 2) (rg rs "loc-dv0"))
+          ((fx= (rg rs "bwd-final-buf") 0) (rg rs "dv0a"))
+          (t (rg rs "dv0b"))))
+  (def ring-attn-dv1 ((rs RingAttnState)) -> i64
+    (cond ((fx= (rg rs "bwd-final-buf") 2) (rg rs "loc-dv1"))
+          ((fx= (rg rs "bwd-final-buf") 0) (rg rs "dv1a"))
+          (t (rg rs "dv1b"))))
 
   ;; Extracts rank r's Zig-Zag chunks (chunk r and chunk 2*W-1-r) from a full [B, H, S, D] tensor.
   (def ring-attn-split-zigzag! ((sess rt/RtSession) (full-h i64) (dst0 i64) (dst1 i64)
@@ -383,14 +471,66 @@
             nil)
           (fwd-loop! rs q0 q1 init-kv (fx+ step 1) overlap)))))
 
+  ;; Prefetches peer j's needed KV chunks (k0, v0 if j < r; k0, v0, k1, v1 if j > r) from SHM slot.
+  (def- shm-kv-prefetch! ((rs RingAttnState) (j i64) (shm-slot i64) (buf-idx i64)
+                          (wait-eid i64) (done-eid i64)) -> any (!io !net !try)
+    (let* ((kv (kv-buf rs buf-idx))
+           (k0 (nth 0 kv)) (k1 (nth 1 kv)) (v0 (nth 2 kv)) (v1 (nth 3 kv))
+           (hs (if (fx< j (ringattnstate-rank rs)) (list k0 v0) (list k0 v0 k1 v1))))
+      (shm-cp-kv-get! (ringattnstate-sess rs) (ringattnstate-pg rs) j shm-slot wait-eid done-eid hs)))
+
+  ;; Direct Host-SHM forward loop for steps [step, world) overlapping H2D prefetch with FA2 compute.
+  (def- shm-fwd-loop! ((rs RingAttnState) (q0 i64) (q1 i64) (step i64)) -> any (!io !net !try)
+    (let ((w (ringattnstate-world rs)))
+      (if (fx>= step w)
+        nil
+        (let* ((sess (ringattnstate-sess rs)) (r (ringattnstate-rank rs))
+               (cur (fxmod step 2)) (nxt (fx- 1 cur))
+               (j (fxmod (fx+ (fx- r step) w) w))
+               (ev-c-cur (if (fx= cur 0) (rg rs "ev-c0") (rg rs "ev-c1")))
+               (ev-c-nxt (if (fx= nxt 0) (rg rs "ev-c0") (rg rs "ev-c1")))
+               (ev-f-cur (if (fx= cur 0) (rg rs "ev-f0") (rg rs "ev-f1")))
+               (ev-f-nxt (if (fx= nxt 0) (rg rs "ev-f0") (rg rs "ev-f1"))))
+          (must (cs/stream-wait-event! sess 0 ev-c-cur) "shm fwd wait kv")
+          (if (fx< (fx+ step 1) w)
+            (let ((jn (fxmod (fx+ (fx- r (fx+ step 1)) w) w)))
+              (shm-kv-prefetch! rs jn 0 nxt ev-f-nxt ev-c-nxt))
+            nil)
+          (fwd-step-compute! rs q0 q1 (kv-buf rs cur) j)
+          (must (cs/event-record! sess ev-f-cur 0) "shm fwd rec free")
+          (shm-fwd-loop! rs q0 q1 (fx+ step 1))))))
+
+  ;; Direct Host-SHM forward pass (1x D2H of local KV + minimal H2D of peer KV, zero ring forwarding).
+  (def- shm-fwd-go! ((rs RingAttnState) (q0 i64) (q1 i64) (k0 i64) (k1 i64) (v0 i64) (v1 i64))
+    -> any (!io !net !try)
+    (let* ((sess (ringattnstate-sess rs)) (pg (ringattnstate-pg rs))
+           (r (ringattnstate-rank rs)) (w (ringattnstate-world rs))
+           (put-hs (if (fx= r 0) (list k0 v0) (list k0 v0 k1 v1))))
+      (must (cs/event-record! sess (rg rs "ev-f0") 0) "shm fwd rec init0")
+      (must (cs/event-record! sess (rg rs "ev-f1") 0) "shm fwd rec init1")
+      (shm-cp-kv-put! sess pg 0 (rg rs "ev-f0") (rg rs "ev-kp") put-hs)
+      (must (xf/xf-zero! sess (rg rs "o0-acc") (rg rs "nq")) "zero o0")
+      (must (xf/xf-zero! sess (rg rs "o1-acc") (rg rs "nq")) "zero o1")
+      (must (cg/cg-copy-into! sess (rg rs "ninf") (rg rs "lse0")) "init lse0")
+      (must (cg/cg-copy-into! sess (rg rs "ninf") (rg rs "lse1")) "init lse1")
+      (let ((j1 (fxmod (fx+ (fx- r 1) w) w)))
+        (shm-kv-prefetch! rs j1 0 1 (rg rs "ev-f1") (rg rs "ev-c1")))
+      (fwd-step-compute! rs q0 q1 (list k0 k1 v0 v1) r)
+      (shm-fwd-loop! rs q0 q1 1)
+      (shm-cp-kv-done! sess pg 0)
+      (must (cs/stream-wait-event! sess 0 (rg rs "ev-kp")) "shm fwd wait kv put")))
+
   ;; Runs Zig-Zag Ring FlashAttention-2 forward on rank-local (q0, q1, k0, k1, v0, v1).
   ;; Populates ring-attn-o0/o1, ring-attn-lse0/lse1 (and norm0/norm1 when need-bwd is set).
   (def ring-attn-fwd! ((rs RingAttnState) (q0 i64) (q1 i64) (k0 i64) (k1 i64) (v0 i64) (v1 i64)
                        (overlap bool)) -> any (!io !net !try)
     (let* ((sess (ringattnstate-sess rs)) (cfg (ringattnstate-cfg rs))
            (nq (rg rs "nq")) (q-rows (rg rs "q-rows")) (bf (ringattncfg-bf16 cfg)))
-      (must (cs/event-record! sess (rg rs "ev-f1") 0) "init ev-f1")
-      (fwd-loop! rs q0 q1 (list k0 k1 v0 v1) 0 overlap)
+      (if (and (rg rs "shm-cp") overlap (fx> (ringattnstate-world rs) 1))
+        (shm-fwd-go! rs q0 q1 k0 k1 v0 v1)
+        (progn
+          (must (cs/event-record! sess (rg rs "ev-f1") 0) "init ev-f1")
+          (fwd-loop! rs q0 q1 (list k0 k1 v0 v1) 0 overlap)))
       (if bf
         (progn
           (must (xf/xf-cast! sess (rg rs "o0-acc") (rg rs "o0-out") nq) "cast o0")
@@ -552,6 +692,105 @@
                     "bwd dkv async")))
           (bwd-loop! rs q0 q1 do0 do1 init-kv (fx+ step 1))))))
 
+  ;; Direct Host-SHM backward step 0 (j == r): writes local grads into loc-dk0/dv0/dk1/dv1.
+  (def- shm-bwd-step0! ((rs RingAttnState) (q0 i64) (q1 i64) (do0 i64) (do1 i64)
+                         (k0 i64) (k1 i64) (v0 i64) (v1 i64)) -> any (!io !net !try)
+    (let ((sess (ringattnstate-sess rs))
+          (o0 (rg rs "o0-out")) (o1 (rg rs "o1-out"))
+          (n0 (rg rs "norm0")) (n1 (rg rs "norm1"))
+          (dq0 (rg rs "dq0")) (dq1 (rg rs "dq1"))
+          (dq-blk (rg rs "dq-blk")) (dk-blk (rg rs "dk-blk")) (dv-blk (rg rs "dv-blk"))
+          (ldk0 (rg rs "loc-dk0")) (ldv0 (rg rs "loc-dv0"))
+          (ldk1 (rg rs "loc-dk1")) (ldv1 (rg rs "loc-dv1"))
+          (nq (rg rs "nq")) (nkv (rg rs "nkv")))
+      (bwd-kernel! rs q0 k0 v0 o0 do0 n0 dq0 ldk0 ldv0 t)
+      (bwd-kernel! rs q1 k0 v0 o1 do1 n1 dq1 dk-blk dv-blk nil)
+      (must (scale8-add-inplace! sess ldk0 dk-blk nkv) "shm s0 acc ldk0")
+      (must (scale8-add-inplace! sess ldv0 dv-blk nkv) "shm s0 acc ldv0")
+      (bwd-kernel! rs q1 k1 v1 o1 do1 n1 dq-blk ldk1 ldv1 t)
+      (must (scale8-add-inplace! sess dq1 dq-blk nq) "shm s0 acc dq1")))
+
+  ;; Direct Host-SHM backward loop for steps [step, world) overlapping KV H2D, FA2 bwd, and dKV D2H.
+  (def- shm-bwd-loop! ((rs RingAttnState) (q0 i64) (q1 i64) (do0 i64) (do1 i64) (step i64))
+    -> any (!io !net !try)
+    (let ((w (ringattnstate-world rs)))
+      (if (fx>= step w)
+        nil
+        (let* ((sess (ringattnstate-sess rs)) (pg (ringattnstate-pg rs))
+               (r (ringattnstate-rank rs)) (cur (fxmod step 2)) (nxt (fx- 1 cur))
+               (j (fxmod (fx+ (fx- r step) w) w))
+               (kv (kv-buf rs cur)) (dkv (dkv-buf rs cur))
+               (k0 (nth 0 kv)) (k1 (nth 1 kv)) (v0 (nth 2 kv)) (v1 (nth 3 kv))
+               (dk0 (nth 0 dkv)) (dk1 (nth 1 dkv)) (dv0 (nth 2 dkv)) (dv1 (nth 3 dkv))
+               (ev-c-cur (if (fx= cur 0) (rg rs "ev-c0") (rg rs "ev-c1")))
+               (ev-c-nxt (if (fx= nxt 0) (rg rs "ev-c0") (rg rs "ev-c1")))
+               (ev-f-cur (if (fx= cur 0) (rg rs "ev-f0") (rg rs "ev-f1")))
+               (ev-f-nxt (if (fx= nxt 0) (rg rs "ev-f0") (rg rs "ev-f1")))
+               (ev-d-cur (if (fx= cur 0) (rg rs "ev-d0") (rg rs "ev-d1")))
+               (ev-dc-cur (if (fx= cur 0) (rg rs "ev-dc0") (rg rs "ev-dc1")))
+               (o0 (rg rs "o0-out")) (o1 (rg rs "o1-out"))
+               (n0 (rg rs "norm0")) (n1 (rg rs "norm1"))
+               (dq0 (rg rs "dq0")) (dq1 (rg rs "dq1"))
+               (dq-blk (rg rs "dq-blk")) (dk-blk (rg rs "dk-blk")) (dv-blk (rg rs "dv-blk"))
+               (nq (rg rs "nq")) (nkv (rg rs "nkv")))
+          (must (cs/stream-wait-event! sess 0 ev-c-cur) "shm bwd wait kv")
+          (if (fx> step 2) (must (cs/stream-wait-event! sess 0 ev-dc-cur) "shm bwd wait dkv free") nil)
+          (if (fx< (fx+ step 1) w)
+            (let ((jn (fxmod (fx+ (fx- r (fx+ step 1)) w) w)))
+              (shm-kv-prefetch! rs jn 1 nxt ev-f-nxt ev-c-nxt))
+            nil)
+          (if (fx< j r)
+            (progn
+              (bwd-kernel! rs q0 k0 v0 o0 do0 n0 dq-blk dk0 dv0 nil)
+              (must (scale8-add-inplace! sess dq0 dq-blk nq) "shm acc dq0")
+              (bwd-kernel! rs q1 k0 v0 o1 do1 n1 dq-blk dk-blk dv-blk nil)
+              (must (scale8-add-inplace! sess dq1 dq-blk nq) "shm acc dq1")
+              (must (scale8-add-inplace! sess dk0 dk-blk nkv) "shm acc dk0")
+              (must (scale8-add-inplace! sess dv0 dv-blk nkv) "shm acc dv0"))
+            (progn
+              (bwd-kernel! rs q1 k0 v0 o1 do1 n1 dq-blk dk0 dv0 nil)
+              (must (scale8-add-inplace! sess dq1 dq-blk nq) "shm acc dq1")
+              (bwd-kernel! rs q1 k1 v1 o1 do1 n1 dq-blk dk1 dv1 nil)
+              (must (scale8-add-inplace! sess dq1 dq-blk nq) "shm acc dq1")))
+          (must (cs/event-record! sess ev-f-cur 0) "shm bwd rec kv free")
+          (must (cs/event-record! sess ev-d-cur 0) "shm bwd rec dkv rdy")
+          (shm-cp-dkv-put! sess pg j step ev-d-cur ev-dc-cur
+                           (if (fx< j r) (list dk0 dv0) (list dk0 dv0 dk1 dv1)))
+          (shm-bwd-loop! rs q0 q1 do0 do1 (fx+ step 1))))))
+
+  ;; Direct Host-SHM backward pass: 1x KV upload, direct peer dKV D2H, AVX-512 reduction, 1x dKV H2D.
+  (def- shm-bwd-go! ((rs RingAttnState) (q0 i64) (q1 i64) (k0 i64) (k1 i64) (v0 i64) (v1 i64)
+                     (do0 i64) (do1 i64)) -> RingAttnState (!io !net !try)
+    (let* ((sess (ringattnstate-sess rs)) (pg (ringattnstate-pg rs))
+           (r (ringattnstate-rank rs)) (w (ringattnstate-world rs)) (nkv (rg rs "nkv"))
+           (put-hs (if (fx= r 0) (list k0 v0) (list k0 v0 k1 v1)))
+           (get-hs (if (fx= r 0) (list (rg rs "dk0a") (rg rs "dv0a"))
+                                 (list (rg rs "dk0a") (rg rs "dv0a") (rg rs "dk1a") (rg rs "dv1a")))))
+      (must (cs/event-record! sess (rg rs "ev-f0") 0) "shm bwd init0")
+      (must (cs/event-record! sess (rg rs "ev-f1") 0) "shm bwd init1")
+      (shm-cp-kv-put! sess pg 1 (rg rs "ev-f0") (rg rs "ev-kp") put-hs)
+      (shm-cp-dkv-start! sess pg (fx- w 1) nkv)
+      (let ((j1 (fxmod (fx+ (fx- r 1) w) w)))
+        (shm-kv-prefetch! rs j1 1 1 (rg rs "ev-f1") (rg rs "ev-c1")))
+      (shm-bwd-step0! rs q0 q1 do0 do1 k0 k1 v0 v1)
+      (shm-bwd-loop! rs q0 q1 do0 do1 1)
+      (shm-cp-kv-done! sess pg 1)
+      (must (cs/stream-wait-event! sess 0 (rg rs "ev-kp")) "shm bwd wait kv put")
+      ;; Wait for cur=0 D2H upload (ev-dc0) before H2Ding reduced remote sums into dk0a..dv1a.
+      (shm-cp-dkv-get! sess pg (if (fx>= w 3) (rg rs "ev-dc0") 0) (rg rs "ev-dg") get-hs)
+      (must (cs/stream-wait-event! sess 0 (rg rs "ev-dg")) "shm wait dkv get")
+      (must (cs/stream-wait-event! sess 0 (rg rs "ev-dc1")) "shm wait dkv dc1")
+      (if (fx>= w 3) (must (cs/stream-wait-event! sess 0 (rg rs "ev-dc0")) "shm wait dkv dc0") nil)
+      (must (scale8-add-inplace! sess (rg rs "loc-dk0") (rg rs "dk0a") nkv) "shm fin dk0")
+      (must (scale8-add-inplace! sess (rg rs "loc-dv0") (rg rs "dv0a") nkv) "shm fin dv0")
+      (if (fx> r 0)
+        (progn
+          (must (scale8-add-inplace! sess (rg rs "loc-dk1") (rg rs "dk1a") nkv) "shm fin dk1")
+          (must (scale8-add-inplace! sess (rg rs "loc-dv1") (rg rs "dv1a") nkv) "shm fin dv1"))
+        nil)
+      (make-ringattnstate sess pg r w (ringattnstate-cfg rs)
+                          (put (ringattnstate-st rs) "bwd-final-buf" 2))))
+
   ;; Runs Zig-Zag Ring FlashAttention-2 backward after ring-attn-fwd!.
   ;; Returns updated RingAttnState whose ring-attn-dq0/1, dk0/1, dv0/1 hold this rank's exact grads.
   (def ring-attn-bwd! ((rs RingAttnState) (q0 i64) (q1 i64) (k0 i64) (k1 i64) (v0 i64) (v1 i64)
@@ -559,12 +798,14 @@
     (if (not (rg rs "need-bwd"))
       (error "ring-attn-bwd!: workspace was created with need-bwd=nil")
       nil)
-    (let* ((sess (ringattnstate-sess rs)) (w (ringattnstate-world rs)))
-      (must (cs/event-record! sess (rg rs "ev-f1") 0) "bwd init ev-f1")
-      (bwd-loop! rs q0 q1 do0 do1 (list k0 k1 v0 v1) 0)
-      (let* ((final-buf (if (fx= w 1) 0 (fxmod w 2)))
-             (ev-fin (if (fx= final-buf 0) (rg rs "ev-dc0") (rg rs "ev-dc1"))))
-        (if (fx> w 1) (must (cs/stream-wait-event! sess 0 ev-fin) "bwd wait final dkv") nil)
-        (make-ringattnstate sess (ringattnstate-pg rs) (ringattnstate-rank rs) w
-                            (ringattnstate-cfg rs) (put (ringattnstate-st rs) "bwd-final-buf" final-buf)))))
+    (if (and (rg rs "shm-cp") (fx> (ringattnstate-world rs) 1))
+      (shm-bwd-go! rs q0 q1 k0 k1 v0 v1 do0 do1)
+      (let* ((sess (ringattnstate-sess rs)) (w (ringattnstate-world rs)))
+        (must (cs/event-record! sess (rg rs "ev-f1") 0) "bwd init ev-f1")
+        (bwd-loop! rs q0 q1 do0 do1 (list k0 k1 v0 v1) 0)
+        (let* ((final-buf (if (fx= w 1) 0 (fxmod w 2)))
+               (ev-fin (if (fx= final-buf 0) (rg rs "ev-dc0") (rg rs "ev-dc1"))))
+          (if (fx> w 1) (must (cs/stream-wait-event! sess 0 ev-fin) "bwd wait final dkv") nil)
+          (make-ringattnstate sess (ringattnstate-pg rs) (ringattnstate-rank rs) w
+                              (ringattnstate-cfg rs) (put (ringattnstate-st rs) "bwd-final-buf" final-buf))))))
 )

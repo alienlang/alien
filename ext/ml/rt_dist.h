@@ -188,6 +188,7 @@ static bool rt_streams_comm_idle(RtState *st);
 static bool rt_streams_comm_wedged(void);
 static void rt_os_group_closing(int pg_id);
 static void rt_hr_group_closing(int pg_id); /* Wave 7 host-reduce channel teardown (rt_dist_hostred.h) */
+static void rt_dma_group_closing(int pg_id); /* Full-duplex Host-SHM DMA teardown (rt_dist_shm_dma.h) */
 static bool rt_dist_graph_capture_allreduce(RtState *st, int pg_id, int64_t seq_num, const char *op_str,
                                             uint64_t in_h, uint64_t into_h, uint64_t *out_h,
                                             char *errcode, char *errbuf, size_t errsz);
@@ -1185,6 +1186,7 @@ static void rt_dist_close_group(RtDistGroup *pg) {
     pg->owner = NULL;
     if (pg->is_nccl) rt_os_group_closing((int)(pg - g_dist_groups));
     if (pg->is_nccl) rt_hr_group_closing((int)(pg - g_dist_groups));
+    if (pg->is_nccl) rt_dma_group_closing((int)(pg - g_dist_groups));
     if (pg->send_fd >= 0) { close(pg->send_fd); pg->send_fd = -1; }
     if (pg->recv_fd >= 0) { close(pg->recv_fd); pg->recv_fd = -1; }
     if (pg->is_nccl && pg->nccl_comm && g_nccl.loaded) {
