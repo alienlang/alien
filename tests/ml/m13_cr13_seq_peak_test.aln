@@ -119,6 +119,15 @@
   (check "ln module odd" (raises-p (lambda () (lw/ln-pk-module 'f16 20))))
   (check "sr splits cover rows" (let* ((s (v8/pk-sr-splits 'colsum 65536 384)) (r (v8/pk-sr-rows-per-split 'colsum 65536 384)))
                                   (and (fx>= (fx* s r) 65536) (fx< (fx* (fx- s 1) r) 65536))))
+  (check "cs1k splits rows=0 refused" (raises-p (lambda () (v8/pk-cs-1k-splits 0 384))))
+  (check "cs1k splits cols=0 refused" (raises-p (lambda () (v8/pk-cs-1k-splits 16 0))))
+  (check "cs1k splits negative refused" (raises-p (lambda () (v8/pk-cs-1k-splits -1 384))))
+  (check "cs1k rps rows=0 refused" (raises-p (lambda () (v8/pk-cs-1k-rows-per-split 0 384))))
+  (check "cs1k part-elems rows=0 refused" (raises-p (lambda () (v8/pk-cs-1k-part-elems 0 384))))
+  (check "cs1k grid odd cols" (raises-p (lambda () (v8/pk-cs-1k-grid 'bf16 4 12))))
+  (check "cs1k module f32" (raises-p (lambda () (v8/pk-cs-1k-module 'f32))))
+  (check "cs1k splits cover rows" (let* ((s (v8/pk-cs-1k-splits 65536 384)) (r (v8/pk-cs-1k-rows-per-split 65536 384)))
+                                    (and (fx>= s 1) (fx>= (fx* s r) 65536) (fx< (fx* (fx- s 1) r) 65536))))
   (print "[PASS] Gate 1b: CR13 PTX builders fail closed (dtype, cols % 8, index range, op, activation)")
   (ptx-text!)
   t)
@@ -128,9 +137,11 @@
   (or (null ms) (and (not (s/contains (cdr (car ms)) "bra.uni")) (no-bra-uni (cdr ms)))))
 
 ;; Every CR13 module branches with plain bra (no divergent bra.uni) and carries the launch-geometry guards:
-;; split-row Stage 1 cols bounds + 64-bit vector coverage, Stage 2 cols / blockDim / grid, LayerNorm cols / blockDim.
+;; split-row Stage 1 cols bounds + 64-bit vector coverage, Stage 2 cols / blockDim / grid, LayerNorm cols / blockDim,
+;; and pk-cs-1k gridDim.z == 1, gridDim.x <= 2^26 wrap cap, and part/out non-aliasing + wrap checks.
 (def- ptx-text! () -> bool (!io !try)
-  (let ((ms (cert-modules)) (s1 (v8/pk-sr-s1-module 'dwdb 'bf16)) (s2 (v8/pk-sr-s2-module 'colsum)) (ln (lw/ln-pk-module 'bf16 384)))
+  (let ((ms (cert-modules)) (s1 (v8/pk-sr-s1-module 'dwdb 'bf16)) (s2 (v8/pk-sr-s2-module 'colsum))
+        (c1k (v8/pk-cs-1k-module 'bf16)) (ln (lw/ln-pk-module 'bf16 384)))
     (check "no bra.uni in CR13 PTX" (no-bra-uni ms))
     (check "s1 guard cols == 0" (s/contains s1 "setp.eq.u32 %p31, %r101, 0"))
     (check "s1 guard cols < 2^31" (s/contains s1 "setp.gt.u32 %p31, %r101, 2147483647"))
@@ -139,6 +150,15 @@
     (check "s2 guard cols == 0" (s/contains s2 "setp.eq.u32 %p31, %r100, 0"))
     (check "s2 guard blockDim 512" (s/contains s2 "setp.ne.u32 %p31, %r197, 512"))
     (check "s2 guard grid covers cols" (s/contains s2 "mul.wide.u32 %rd67, %r196, 32"))
+    (check "cs1k guard gridDim.z == 1" (and (s/contains c1k "mov.u32 %r195, %nctaid.z")
+                                            (s/contains c1k "setp.ne.u32 %p31, %r195, 1")))
+    (check "cs1k guard gridDim.x <= 2^26" (s/contains c1k "setp.gt.u32 %p31, %r196, 67108864"))
+    (check "cs1k guard part/out wrap & alias" (and (s/contains c1k "shl.b64 %rd78, %rd66, 2;\n  add.u64 %rd77, %rd2, %rd78")
+                                                   (s/contains c1k "shl.b64 %rd79, %rd67, 2;\n  add.u64 %rd78, %rd3, %rd79")
+                                                   (s/contains c1k "setp.lt.u64 %p31, %rd77, %rd2")
+                                                   (s/contains c1k "setp.lt.u64 %p31, %rd78, %rd3")
+                                                   (s/contains c1k (cat "setp.lt.u64 %p31, %rd2, %rd78;\n  setp.lt.u64 %p32, %rd3, %rd77;\n"
+                                                                        "  and.pred %p31, %p31, %p32"))))
     (check "ln guard cols == 0" (s/contains ln "setp.eq.u32 %p31, %r101, 0"))
     (check "ln guard rows * cols < 2^31" (s/contains ln "setp.gt.u64 %p31, %rd65, 2147483647"))
     (check "ln guard blockDim 256" (s/contains ln "setp.ne.u32 %p31, %r198, 256"))
@@ -855,9 +875,9 @@
   (fru/fmt-cuda-launch (kid ks (v8/pk-sr-s1-name 'colsum 'bf16)) (list gx gy 1) '(256 1 1)
                        (list (ar 'bf16 a) (aw 'f32 p) (au rows) (au cols) (au rps) (au vc))))
 
-;; colsum 1-kernel (bf16) guard launch with grid (gx, gy), block bx, [rows, cols], and rps.
-(def- cs1k-guard-line ((ks (map str i64)) (a i64) (p i64) (y i64) (gx i64) (gy i64) (bx i64) (rows i64) (cols i64) (rps i64)) -> str
-  (fru/fmt-cuda-launch (kid ks (v8/pk-cs-1k-name 'bf16)) (list gx gy 1) (list bx 1 1)
+;; colsum 1-kernel (bf16) guard launch with grid (gx, gy, gz), block bx, [rows, cols], and rps.
+(def- cs1k-guard-line ((ks (map str i64)) (a i64) (p i64) (y i64) (gx i64) (gy i64) (gz i64) (bx i64) (rows i64) (cols i64) (rps i64)) -> str
+  (fru/fmt-cuda-launch (kid ks (v8/pk-cs-1k-name 'bf16)) (list gx gy gz) (list bx 1 1)
                        (list (ar 'bf16 a) (aw 'f32 p) (aw 'f32 y) (au rows) (au cols) (au rps))))
 
 ;; colsum Stage 2 guard launch with grid gx, block bx, cols and splits.
@@ -880,11 +900,13 @@
         ((eq kind 's2-cols0) (s2-guard-line ks p y 1 512 0 4))
         ((eq kind 's2-block) (s2-guard-line ks p y 1 256 32 4))
         ((eq kind 's2-ok) (s2-guard-line ks p y 2 512 64 4))
-        ((eq kind 'cs1k-ok) (cs1k-guard-line ks a p y 2 1 512 8 64 8))
-        ((eq kind 'cs1k-block) (cs1k-guard-line ks a p y 2 1 256 8 64 8))
-        ((eq kind 'cs1k-grid) (cs1k-guard-line ks a p y 1 1 512 8 64 8))
-        ((eq kind 'cs1k-cols0) (cs1k-guard-line ks a p y 1 1 512 8 0 8))
-        ((eq kind 'cs1k-short) (cs1k-guard-line ks a y y 2 2 512 8 64 4))
+        ((eq kind 'cs1k-ok) (cs1k-guard-line ks a p y 2 1 1 512 8 64 8))
+        ((eq kind 'cs1k-block) (cs1k-guard-line ks a p y 2 1 1 256 8 64 8))
+        ((eq kind 'cs1k-grid) (cs1k-guard-line ks a p y 1 1 1 512 8 64 8))
+        ((eq kind 'cs1k-gridz) (cs1k-guard-line ks a p y 2 1 2 512 8 64 8))
+        ((eq kind 'cs1k-cols0) (cs1k-guard-line ks a p y 1 1 1 512 8 0 8))
+        ((eq kind 'cs1k-short) (cs1k-guard-line ks a y y 2 2 1 512 8 64 4))
+        ((eq kind 'cs1k-alias) (cs1k-guard-line ks a p p 2 1 1 512 8 64 8))
         (t (s2-guard-line ks p y 1 512 64 4))))
 
 ;; One guard case on a fresh daemon: kind 'ams-short (output one element short), 'ln-wide (cols beyond the kernel's
@@ -911,7 +933,8 @@
   (guard-case! bin 'ams-short t) (guard-case! bin 'ln-wide t) (guard-case! bin 'ln-cols0 t) (guard-case! bin 'ln-block t)
   (guard-case! bin 'sr-vc0 t) (guard-case! bin 'sr-cols0 t) (guard-case! bin 'sr-grid t)
   (guard-case! bin 's2-cols0 t) (guard-case! bin 's2-block t) (guard-case! bin 's2-grid t)
-  (guard-case! bin 'cs1k-block t) (guard-case! bin 'cs1k-grid t) (guard-case! bin 'cs1k-cols0 t) (guard-case! bin 'cs1k-short t)
+  (guard-case! bin 'cs1k-block t) (guard-case! bin 'cs1k-grid t) (guard-case! bin 'cs1k-gridz t)
+  (guard-case! bin 'cs1k-cols0 t) (guard-case! bin 'cs1k-short t) (guard-case! bin 'cs1k-alias t)
   (guard-case! bin 'ln-ok nil) (guard-case! bin 'sr-ok nil) (guard-case! bin 's2-ok nil) (guard-case! bin 'cs1k-ok nil)
   (print "[PASS] Gate 2d: device launch guards trap short slices, wide rows, cols = 0, vc = 0, wrong blockDim and short grids")
   t)

@@ -1,8 +1,17 @@
 /**
- * AlienAudio DSP Studio — Live Direct Wasm32 SIMD128 AudioWorklet UI
+ * AlienAudio DSP Studio -- Live Direct Wasm32 SIMD128 AudioWorklet UI
  * Zero external dependencies, strict offline CSP, COOP/COEP SharedArrayBuffer + MessagePort fallback.
  */
-import { createAdspWorklet, detectVariant } from "./adsp_main.mjs";
+import { createAdspWorklet } from "./adsp_main.mjs";
+import {
+  ADSP_OK,
+  EV_BANK,
+  EV_BANK_COEF,
+  EV_FLAG_HEAD,
+  EV_FLAG_MEMBER,
+  EV_FLAG_SINGLE,
+  EV_PARAM,
+} from "./adsp_ring.mjs";
 
 const NOTES = [
   { midi: 60, name: "C4", sharp: false }, { midi: 61, name: "C#4", sharp: true },
@@ -20,7 +29,7 @@ const ARP_PATTERN = [60, 64, 67, 71, 72, 67, 64, 62];
 const state = {
   manifest: null,
   ctx: null,
-  variant: detectVariant(),
+  variant: (globalThis.crossOriginIsolated && typeof SharedArrayBuffer === "function") ? "shared" : "unshared",
   handles: {},
   analyser: null,
   masterGain: null,
@@ -77,31 +86,197 @@ function peakingCoeffs(freq, sr, gainDb, q = 1.2) {
   return [b0 / a0, b1 / a0, b2 / a0, a1 / a0, a2 / a0];
 }
 
-function buildEqBank(sr) {
+// The W1 biquad8 kernel commits a bank section only when |coef| <= 100 and the Schur-Cohn margin 0.001 holds
+// (|a2| < 1 - margin, |a1| < 1 + a2 - margin, checked in f32); it silently keeps the previous section otherwise.
+// At 48 kHz a peaking section below ~240 Hz never passes (1 + a2 - |a1| ~ w0^2), so such bands fall back to an
+// exact pass-through section instead of leaving the kernel's default 2 kHz lowpass in the chain.
+const BQ_MAG_BOUND = 100.0;
+const BQ_MARGIN = 0.0011;
+export function biquadSectionAdmissible(c) {
+  for (let j = 0; j < 5; j++) if (!Number.isFinite(c[j]) || Math.abs(c[j]) > BQ_MAG_BOUND) return false;
+  return Math.abs(c[4]) < 1 - BQ_MARGIN && Math.abs(c[3]) < 1 + c[4] - BQ_MARGIN;
+}
+
+export function buildEqBank(sr, gainsDb = state.eqGainsDb) {
   const freqs = [60, 170, 350, 1000, 2500, 5000, 10000, 14000];
   const out = new Float32Array(40);
   for (let i = 0; i < 8; i++) {
-    const c = peakingCoeffs(freqs[i], sr, state.eqGainsDb[i]);
+    let c = peakingCoeffs(freqs[i], sr, gainsDb[i] || 0);
+    if (!biquadSectionAdmissible(c)) c = [1, 0, 0, 0, 0];
     for (let j = 0; j < 5; j++) out[i * 5 + j] = c[j];
   }
   return out;
 }
 
-/** Synthesize deterministic stereo IR preset (Hall / Plate / Chamber) for the 14.4 KB W4 KTable convolver. */
-function synthIrTable(kind, length) {
-  const tbl = new Float32Array(length);
-  const decay = kind === "hall" ? 4.2 : kind === "plate" ? 6.5 : 9.0;
-  let seed = kind === "hall" ? 1337 : kind === "plate" ? 7919 : 4211;
-  const nextRand = () => {
-    seed = (Math.imul(seed, 1664525) + 1013904223) >>> 0;
-    return (seed / 4294967296) * 2 - 1;
-  };
-  for (let i = 0; i < length; i++) {
-    const t = i / Math.max(1, length);
-    const env = Math.exp(-decay * t);
-    tbl[i] = (i === 0 ? 0.5 : 0.12 * env * nextRand());
+/** createAdspWorklet options for one Studio bundle: synth64 starts with all 64 gates closed (the kernel defaults
+ * every gate to 1.0), biquad8 starts with the UI's EQ instead of its default 8 x 2 kHz lowpass bank, and
+ * convolver_1s receives the 4 partitioned IR spectra. */
+export function studioBundleOptions(key, mJson, sr, irKind = "hall", gainsDb = state.eqGainsDb) {
+  const options = {};
+  if (key === "synth64") {
+    options.setupParams = Array.from({ length: 64 }, (_, v) => ({ id: 64 + v, value: 0 }));
+  } else if (key === "biquad8" && Array.isArray(mJson.banks) && mJson.banks.length === 1 && mJson.banks[0].size === 40) {
+    options.setupBanks = [{ id: 0, coeffs: Float64Array.from(buildEqBank(sr, gainsDb)) }];
+  } else if (key === "convolver_1s" && Array.isArray(mJson.tables) && mJson.tables.length === 4) {
+    options.setupTables = buildConvolverSetupTables(irKind, mJson.tables);
   }
-  return tbl;
+  return options;
+}
+
+/** In-place radix-2 256-point forward FFT for W4 partitioned IR spectral table construction. */
+function fft256(re, im) {
+  const n = 256;
+  for (let i = 1, j = 0; i < n; i++) {
+    let bit = n >> 1;
+    for (; j & bit; bit >>= 1) j ^= bit;
+    j ^= bit;
+    if (i < j) {
+      let t = re[i]; re[i] = re[j]; re[j] = t;
+      t = im[i]; im[i] = im[j]; im[j] = t;
+    }
+  }
+  for (let len = 2; len <= n; len <<= 1) {
+    const ang = (-2 * Math.PI) / len;
+    const wlenRe = Math.cos(ang);
+    const wlenIm = Math.sin(ang);
+    const half = len >> 1;
+    for (let i = 0; i < n; i += len) {
+      let wRe = 1.0;
+      let wIm = 0.0;
+      for (let j = 0; j < half; j++) {
+        const uRe = re[i + j];
+        const uIm = im[i + j];
+        const vRe = re[i + j + half] * wRe - im[i + j + half] * wIm;
+        const vIm = re[i + j + half] * wIm + im[i + j + half] * wRe;
+        re[i + j] = uRe + vRe;
+        im[i + j] = uIm + vIm;
+        re[i + j + half] = uRe - vRe;
+        im[i + j + half] = uIm - vIm;
+        const nwRe = wRe * wlenRe - wIm * wlenIm;
+        wIm = wRe * wlenIm + wIm * wlenRe;
+        wRe = nwRe;
+      }
+    }
+  }
+}
+
+/** Synthesize deterministic stereo IR preset (Hall / Plate / Chamber) as 4 transposed W4 KTable buffers. */
+export function buildConvolverSetupTables(kind, manifestTables) {
+  if (!Array.isArray(manifestTables) || manifestTables.length !== 4) return [];
+  const tblLen = manifestTables[0]?.length | 0;
+  if (tblLen <= 0 || tblLen % 132 !== 0) return [];
+  const nParts = (tblLen / 132) | 0;
+  const nSamples = nParts * 128;
+  const decay = kind === "hall" ? 4.2 : kind === "plate" ? 6.5 : 9.0;
+  let sL = kind === "hall" ? 1337 : kind === "plate" ? 7919 : 4211;
+  let sR = kind === "hall" ? 7331 : kind === "plate" ? 9197 : 1124;
+  const nextRandL = () => { sL = (Math.imul(sL, 1664525) + 1013904223) >>> 0; return (sL / 4294967296) * 2 - 1; };
+  const nextRandR = () => { sR = (Math.imul(sR, 1664525) + 1013904223) >>> 0; return (sR / 4294967296) * 2 - 1; };
+  const irL = new Float32Array(nSamples);
+  const irR = new Float32Array(nSamples);
+  for (let i = 0; i < nSamples; i++) {
+    const env = Math.exp(-decay * (i / Math.max(1, nSamples)));
+    irL[i] = i === 0 ? 0.5 : 0.04 * env * nextRandL();
+    irR[i] = i === 0 ? 0.5 : 0.04 * env * nextRandR();
+  }
+  const hLr = new Float32Array(tblLen);
+  const hLm = new Float32Array(tblLen);
+  const hRr = new Float32Array(tblLen);
+  const hRm = new Float32Array(tblLen);
+  const re = new Float64Array(256);
+  const im = new Float64Array(256);
+  for (let p = 0; p < nParts; p++) {
+    const base = p * 128;
+    re.fill(0); im.fill(0);
+    for (let i = 0; i < 128; i++) re[i] = irL[base + i];
+    fft256(re, im);
+    for (let j = 0; j < 33; j++) {
+      const dst = (j * nParts + p) * 4;
+      for (let lane = 0; lane < 4; lane++) {
+        const k = j * 4 + lane;
+        hLr[dst + lane] = k <= 128 ? re[k] : 0;
+        hLm[dst + lane] = k <= 128 ? im[k] : 0;
+      }
+    }
+    re.fill(0); im.fill(0);
+    for (let i = 0; i < 128; i++) re[i] = irR[base + i];
+    fft256(re, im);
+    for (let j = 0; j < 33; j++) {
+      const dst = (j * nParts + p) * 4;
+      for (let lane = 0; lane < 4; lane++) {
+        const k = j * 4 + lane;
+        hRr[dst + lane] = k <= 128 ? re[k] : 0;
+        hRm[dst + lane] = k <= 128 ? im[k] : 0;
+      }
+    }
+  }
+  return [
+    { id: 0, values: hLr },
+    { id: 1, values: hLm },
+    { id: 2, values: hRr },
+    { id: 3, values: hRm },
+  ];
+}
+
+/** Dispatch validated s5.5 EV_PARAM events across both SharedRingProducer and UnsharedGrantProducer. */
+export function sendParamEvents(handle, pairs) {
+  if (!handle || !handle.producer || !Array.isArray(pairs) || pairs.length === 0) return -2;
+  if (handle.variant === "shared") {
+    const pos = handle.producer.position();
+    if (pos < 0) return -1;
+    const evs = pairs.map((p) => ({
+      kind: EV_PARAM,
+      flags: EV_FLAG_SINGLE,
+      target: p.target >>> 0,
+      when: ((pos >>> 0) + ((p.offset || 0) >>> 0)) >>> 0,
+      group: 0,
+      value: Number(p.value),
+    }));
+    return handle.producer.pushBatch(evs);
+  }
+  let rc = ADSP_OK;
+  for (let i = 0; i < pairs.length; i++) {
+    const p = pairs[i];
+    const r = handle.producer.enqueueUnit([{
+      kind: EV_PARAM,
+      flags: EV_FLAG_SINGLE,
+      target: p.target >>> 0,
+      offset: (p.offset || 0) >>> 0,
+      group: 0,
+      value: Number(p.value),
+    }]);
+    if (r !== ADSP_OK) rc = r;
+  }
+  return rc;
+}
+
+/** Dispatch a partial biquad bank update in per-section 6-record s5.5 units (<= group_cap=8). */
+export function sendBankUpdate(handle, bankId, coeffs) {
+  if (!handle || !handle.producer || !coeffs || coeffs.length < 5 || coeffs.length % 5 !== 0) return -2;
+  const sections = (coeffs.length / 5) | 0;
+  let rc = ADSP_OK;
+  for (let s = 0; s < sections; s++) {
+    const base = s * 5;
+    if (handle.variant === "shared") {
+      const pos = handle.producer.position();
+      if (pos < 0) return -1;
+      const when = pos >>> 0;
+      const unit = [{ kind: EV_BANK, flags: EV_FLAG_HEAD, target: bankId >>> 0, when, group: 6, value: 0 }];
+      for (let k = 0; k < 5; k++) {
+        unit.push({ kind: EV_BANK_COEF, flags: EV_FLAG_MEMBER, target: base + k, when, group: 0, value: Number(coeffs[base + k]) });
+      }
+      const r = handle.producer.pushBatch(unit);
+      if (r !== ADSP_OK) rc = r;
+    } else {
+      const unit = [{ kind: EV_BANK, flags: EV_FLAG_HEAD, target: bankId >>> 0, offset: 0, group: 6, value: 0 }];
+      for (let k = 0; k < 5; k++) {
+        unit.push({ kind: EV_BANK_COEF, flags: EV_FLAG_MEMBER, target: base + k, offset: 0, group: 0, value: Number(coeffs[base + k]) });
+      }
+      const r = handle.producer.enqueueUnit(unit);
+      if (r !== ADSP_OK) rc = r;
+    }
+  }
+  return rc;
 }
 
 function buildKeyboard() {
@@ -165,9 +340,9 @@ function triggerNote(midi, velocity) {
   const freq = 440.0 * Math.pow(2, (midi - 69) / 12);
   const dt = Math.min(0.45, Math.max(0.00001, freq / state.ctx.sampleRate));
   const gate = velocity > 0 ? Math.min(1.0, velocity) : 0.0;
-  h.producer.pushBatch([
-    { kind: 1, target: vIdx, value: dt, offset: 0 },
-    { kind: 1, target: 64 + vIdx, value: gate, offset: 0 },
+  sendParamEvents(h, [
+    { target: vIdx, value: dt, offset: 0 },
+    { target: 64 + vIdx, value: gate, offset: 0 },
   ]);
 }
 
@@ -178,19 +353,17 @@ function pushSynthGlobals() {
   const g = Math.min(1.5, Math.max(0.01, Math.tan((Math.PI * cutoffHz) / state.ctx.sampleRate)));
   const relSec = Number($("p-release").value);
   const rel = Math.min(1.0, Math.max(0.0001, 1.0 / (relSec * state.ctx.sampleRate * 0.05)));
-  h.producer.pushBatch([
-    { kind: 1, target: 128, value: g, offset: 0 },
-    { kind: 1, target: 133, value: rel, offset: 0 },
+  sendParamEvents(h, [
+    { target: 128, value: g, offset: 0 },
+    { target: 133, value: rel, offset: 0 },
   ]);
 }
 
 function pushEqUpdate() {
   const h = state.handles.biquad8;
   if (!h || !state.ctx) return;
-  const bank = buildEqBank(state.ctx.sampleRate);
-  if (typeof h.updateBank === "function") {
-    h.updateBank(0, bank);
-  }
+  const bank = buildEqBank(state.ctx.sampleRate, state.eqGainsDb);
+  sendBankUpdate(h, 0, bank);
 }
 
 function pushFreeverbParams() {
@@ -199,10 +372,10 @@ function pushFreeverbParams() {
   const room = Number($("p-rvb-room").value);
   const damp = Number($("p-rvb-damp").value);
   const wet = Number($("p-rvb-wet").value);
-  h.producer.pushBatch([
-    { kind: 1, target: 0, value: room, offset: 0 },
-    { kind: 1, target: 1, value: damp, offset: 0 },
-    { kind: 1, target: 2, value: wet, offset: 0 },
+  sendParamEvents(h, [
+    { target: 0, value: room, offset: 0 },
+    { target: 1, value: damp, offset: 0 },
+    { target: 2, value: wet, offset: 0 },
   ]);
   if (state.fxWetGain && state.ctx) {
     state.fxWetGain.gain.setTargetAtTime(state.fxBypassed ? 0 : wet, state.ctx.currentTime, 0.015);
@@ -212,24 +385,16 @@ function pushFreeverbParams() {
 async function loadWorkletBundle(key) {
   const entry = state.manifest?.modules?.[key];
   if (!entry) return null;
-  const variant = state.variant;
-  const wasmFile = variant === "shared" ? entry.shared : entry.unshared;
-  const [mJson, wasmBytes] = await Promise.all([
+  const wantShared = Boolean(globalThis.crossOriginIsolated && typeof SharedArrayBuffer === "function");
+  const [mJson, wasmShared, wasmUnshared] = await Promise.all([
     fetchJson(`./${entry.manifest}`),
-    fetchBytes(`./${wasmFile}`),
+    wantShared && entry.shared ? fetchBytes(`./${entry.shared}`) : Promise.resolve(null),
+    entry.unshared ? fetchBytes(`./${entry.unshared}`) : Promise.resolve(null),
   ]);
-  const setup = {};
-  if (key === "convolver_1s" && Array.isArray(mJson.tables) && mJson.tables.length > 0) {
-    const tlen = mJson.tables[0].count || 16384;
-    setup.tables = { 0: synthIrTable(state.activeIr, tlen) };
-  }
-  return createAdspWorklet(state.ctx, {
-    manifest: mJson,
-    wasmBytes,
-    variant,
-    setup,
-    processorName: "adsp-processor",
-  });
+  const options = studioBundleOptions(key, mJson, state.ctx.sampleRate, state.activeIr, state.eqGainsDb);
+  const h = await createAdspWorklet(state.ctx, mJson, { wasmShared, wasmUnshared }, options);
+  state.variant = h.variant;
+  return h;
 }
 
 async function startEngine() {
@@ -277,17 +442,17 @@ async function startEngine() {
     // Audio graph: W3 Synth64 -> W1 Biquad8 -> (Dry + W5 Freeverb + W4 1s Convolver) -> Master -> Analyser -> Out
     const synthOut = synth ? synth.node : null;
     const eqNode = eq ? eq.node : null;
-    if (synthOut && eq && eq.inputNodes?.[0]) {
-      synthOut.connect(eq.inputNodes[0]);
+    if (synthOut && eq && eq.inputGains?.[0]) {
+      synthOut.connect(eq.inputGains[0]);
       eqNode.connect(dry);
       dry.connect(master);
-      if (rvb && rvb.inputNodes?.[0]) {
-        eqNode.connect(rvb.inputNodes[0]);
+      if (rvb && rvb.inputGains?.[0]) {
+        eqNode.connect(rvb.inputGains[0]);
         rvb.node.connect(rvbWet);
         rvbWet.connect(master);
       }
-      if (conv && conv.inputNodes?.[0]) {
-        eqNode.connect(conv.inputNodes[0]);
+      if (conv && conv.inputGains?.[0]) {
+        eqNode.connect(conv.inputGains[0]);
         conv.node.connect(convWet);
         convWet.connect(master);
       }
@@ -519,4 +684,6 @@ async function init() {
   });
 }
 
-init();
+if (typeof document !== "undefined") {
+  init();
+}
