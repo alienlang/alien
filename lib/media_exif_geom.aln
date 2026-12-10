@@ -1,0 +1,71 @@
+;;; lib/media_exif_geom.aln -- Pure scalar EXIF TIFF IFD0 bounds predicates and D4 orientation geometry (P15).
+;;; Lean-extractable (--caps none --strict-types): i64 and bool only, zero heap allocations.
+
+(module media_exif_geom
+  (export exif-tiff-slice-ok exif-ifd-hdr-ok exif-ifd-entries-ok
+          d4-dst-w d4-dst-h d4-map-x d4-map-y d4-inv)
+
+  ;; ---------------------------------------------------------------------------
+  ;; EXIF TIFF IFD0 slice and two-stage offset/entry bounds predicates
+  ;; ---------------------------------------------------------------------------
+
+  ;; True iff [off, off+len) lies within [0, buf-len] and has at least 8 bytes for the TIFF header.
+  (def exif-tiff-slice-ok ((buf-len i64) (off i64) (len i64)) -> bool
+    (and (fx>= buf-len 0)
+         (fx>= off 0)
+         (fx<= off buf-len)
+         (fx>= len 8)
+         (fx<= len (fx- buf-len off))))
+
+  ;; True iff IFD0 2-byte entry count at off+ifd0-off lies inside the clamped [0, eff-len] TIFF window (odd or even).
+  (def exif-ifd-hdr-ok ((buf-len i64) (off i64) (eff-len i64) (ifd0-off i64)) -> bool
+    (and (fx>= buf-len 0)
+         (fx>= off 0)
+         (fx<= off buf-len)
+         (fx>= eff-len 8)
+         (fx<= eff-len 65536)
+         (fx<= eff-len (fx- buf-len off))
+         (fx>= ifd0-off 8)
+         (fx<= ifd0-off (fx- eff-len 2))))
+
+  ;; True iff count is in [0, 256] and all 12-byte IFD0 entries plus the 4-byte next-IFD slot fit in eff-len.
+  (def exif-ifd-entries-ok ((buf-len i64) (off i64) (eff-len i64) (ifd0-off i64) (count i64)) -> bool
+    (and (exif-ifd-hdr-ok buf-len off eff-len ifd0-off)
+         (fx>= count 0)
+         (fx<= count 256)
+         (fx<= (fx+ (fx+ ifd0-off 6) (fx* 12 count)) eff-len)))
+
+  ;; ---------------------------------------------------------------------------
+  ;; D4 dihedral group geometry for EXIF orientations 1..8
+  ;; ---------------------------------------------------------------------------
+
+  ;; Output width after applying EXIF orientation o in 1..8 to a w x h image.
+  (def d4-dst-w ((w i64) (h i64) (o i64)) -> i64
+    (if (and (fx>= o 5) (fx<= o 8)) h w))
+
+  ;; Output height after applying EXIF orientation o in 1..8 to a w x h image.
+  (def d4-dst-h ((w i64) (h i64) (o i64)) -> i64
+    (if (and (fx>= o 5) (fx<= o 8)) w h))
+
+  ;; Source X coordinate in [0, w) corresponding to output pixel (dx, dy) under EXIF orientation o in 1..8.
+  (def d4-map-x ((w i64) (h i64) (o i64) (dx i64) (dy i64)) -> i64
+    (cond
+      ((or (fx= o 2) (fx= o 3)) (fx- (fx- w 1) dx))
+      ((or (fx= o 5) (fx= o 6)) dy)
+      ((or (fx= o 7) (fx= o 8)) (fx- (fx- w 1) dy))
+      (t dx)))
+
+  ;; Source Y coordinate in [0, h) corresponding to output pixel (dx, dy) under EXIF orientation o in 1..8.
+  (def d4-map-y ((w i64) (h i64) (o i64) (dx i64) (dy i64)) -> i64
+    (cond
+      ((or (fx= o 3) (fx= o 4)) (fx- (fx- h 1) dy))
+      ((or (fx= o 5) (fx= o 8)) dx)
+      ((or (fx= o 6) (fx= o 7)) (fx- (fx- h 1) dx))
+      (t dy)))
+
+  ;; Group inverse of EXIF orientation o in 1..8 (6 <-> 8; all other elements are involutions).
+  (def d4-inv ((o i64)) -> i64
+    (cond
+      ((fx= o 6) 8)
+      ((fx= o 8) 6)
+      (t o))))
