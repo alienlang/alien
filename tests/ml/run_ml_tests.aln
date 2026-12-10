@@ -1969,6 +1969,8 @@
         nil "xa-cli-main" "M35_CUDA_RECSYS_ADAMW_FUSED_CPU_PASS" (list 'o1))
       (run-modes-entry repo-dir alien "m33_cuda_recsys_hstu_test" "tests/ml/m33_cuda_recsys_hstu_test.aln"
         nil "main" "M33_CUDA_RECSYS_HSTU_CPU_PASS" (list 'o1))
+      (run-modes-entry repo-dir alien "m36_cuda_fused_swiglu_test" "tests/ml/m36_cuda_fused_swiglu_test.aln"
+        nil "xa-cli-main" "M36_CUDA_FUSED_SWIGLU_CPU_PASS" (list 'o1))
       (run-modes-entry repo-dir alien "m27_cuda_recsys_loss_test" "tests/ml/m27_cuda_recsys_loss_test.aln"
         nil "main" "M27_CUDA_RECSYS_LOSS_PASS" (list 'o1))
       (run-modes-entry repo-dir alien "m28_cuda_recsys_sparse_emb_test" "tests/ml/m28_cuda_recsys_sparse_emb_test.aln"
