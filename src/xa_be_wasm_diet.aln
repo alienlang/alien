@@ -1396,21 +1396,26 @@
         (if (and (null (get sm pn)) (xa-be-wasm-all-inc-str-p iedges k sm eff)) (put sm pn t) sm)
         eff))))
 
-;; One pass marking block parameters of reachable non-entry blocks whose every incoming edge arg is proven string.
-(def- xa-be-wasm-bparam-pass (blks bi nb reach rincs eff sm)
+;; One pass marking block parameters of reachable non-entry, non-handler blocks whose every incoming edge carries a proven string.
+(def- xa-be-wasm-bparam-pass (blks bi nb reach in-cnt rincs eff sm)
   (if (fx>= bi nb)
     sm
     (let* ((b (xa-air-v-blk-at blks bi))
            (bn (xa-air-blk-name b))
            (ps (xa-air-blk-params b))
-           (iedges (if (or (fx= bi 0) (null ps) (null (get reach bn))) nil (get rincs bn))))
-      (xa-be-wasm-bparam-pass blks (fx+ bi 1) nb reach rincs eff
+           (ic (get in-cnt bn))
+           (iedges (if (or (fx= bi 0) (null ps) (null (get reach bn)) (null ic)
+                           (xa-air-v-has-attr-p (xa-air-blk-attrs b) "handler"))
+                     nil
+                     (let ((es (get rincs bn)))
+                       (if (and (not (null es)) (fx= (xa-list-len es) ic)) es nil)))))
+      (xa-be-wasm-bparam-pass blks (fx+ bi 1) nb reach in-cnt rincs eff
         (if (null iedges) sm (xa-be-wasm-bparam-loop ps 0 iedges sm eff))))))
 
 ;; Propagate string-proven block parameters across reachable blocks to fixed point.
-(def- xa-be-wasm-bparam-strs (blks nb reach rincs eff sm)
-  (let ((sm1 (xa-be-wasm-bparam-pass blks 0 nb reach rincs eff sm)))
-    (if (fx> (map-len sm1) (map-len sm)) (xa-be-wasm-bparam-strs blks nb reach rincs eff sm1) sm1)))
+(def- xa-be-wasm-bparam-strs (blks nb reach in-cnt rincs eff sm)
+  (let ((sm1 (xa-be-wasm-bparam-pass blks 0 nb reach in-cnt rincs eff sm)))
+    (if (fx> (map-len sm1) (map-len sm)) (xa-be-wasm-bparam-strs blks nb reach in-cnt rincs eff sm1) sm1)))
 
 ;; True when every operand in `ops` is a var proven string in `(sm, gm)`.
 (def- xa-be-wasm-all-str-ops-p (ops sm gm)
@@ -1514,7 +1519,7 @@
                        (rcfg (xa-be-wasm-build-reach-cfg blks 0 nb reach (nth 3 st) (map) (map) (map)))
                        (sg (xa-be-wasm-seed-guards blks 0 nb entry reach (nth 0 rcfg) (map)))
                        (eff (xa-be-wasm-compute-eff blks nb entry reach (nth 1 rcfg) sg))
-                       (sm (xa-be-wasm-bparam-strs blks nb reach (nth 2 rcfg) eff (nth 0 st))))
+                       (sm (xa-be-wasm-bparam-strs blks nb reach (nth 0 rcfg) (nth 2 rcfg) eff (nth 0 st))))
                   (xa-air-mk-fn (xa-air-fn-name fn) (xa-air-fn-params fn) (xa-air-fn-rets fn)
                     (xa-air-fn-effects fn) (xa-air-fn-caps fn)
                     (xa-be-wasm-spec-blks blks 0 nb reach eff sm (nth 1 st) nil)
