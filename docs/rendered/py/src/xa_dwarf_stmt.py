@@ -770,13 +770,14 @@ def xa_dws_x64_ckpt_end(insts, n, st):
 
 # `(instruction . (src . dst-names))` pairs of the reversed IR list `pos`, split by the checkpoints `ks` (latest
 # first) whose list `w` (0 hot, 1 cold) marks where each one began; prepended to `acc` in program order.
+# Cold slow-path stubs (`w = 1`) keep `src` for lines/inlines but drop `dst-names` so they never hijack hot local defs.
 def xa_dws_x64_assign(pos, ks, w, acc):
     if ((ks is None) or (not pairp(pos))):
         return acc
     elif al_eq(pos, nth(w, head(ks))):
         return xa_dws_x64_assign(pos, tail(ks), w, acc)
     else:
-        return xa_dws_x64_assign(tail(pos), ks, w, cons(cons(head(pos), cons(nth(2, head(ks)), nth(3, head(ks)))), acc))
+        return xa_dws_x64_assign(tail(pos), ks, w, cons(cons(head(pos), cons(nth(2, head(ks)), (nth(3, head(ks)) if al_num_eq(w, 0) else None))), acc))
 
 # Bucket the `(instruction . info)` pairs `rev` (reverse program order) by instruction content.
 def xa_dws_x64_bucket(rev, m):
@@ -1061,17 +1062,36 @@ def xa_dws_mk_stmt_lbl(fl, k, src, inl_ctx):
         )
 
 # Walk matched `(ins . info)` pairs, emitting statement/inline labels before instructions and `xdbg_vs_*` labels
-# after fall-through defining instructions. Resets inline chain when a real AIR-L instruction has `src = nil`.
-def xa_dws_emit_labels(pairs, fl, cur, k, seq, sv_m, inl_ctx, a64, acc):
+# after fall-through defining instructions. Resets inline chain when a real AIR-L instruction has `src = nil`
+# or when an unlabeled backend stub (`info = nil`) follows a no-fall-through terminator (`after-nf`).
+def xa_dws_emit_labels(pairs, fl, cur, k, seq, sv_m, inl_ctx, a64, after_nf, acc):
     if (pairs is None):
         return cons(reverse(acc), inl_ctx)
     else:
         p = head(pairs)
         ins = head(p)
         info = tail(p)
+        is_non = (
+            xa_dws_a64_non_ins_p(ins)
+            if al_truthy(a64)
+            else (al_bool((not pairp(ins))) or al_eq(head(ins), 0))
+        )
         src0 = (head(info) if pairp(info) else None)
         cur_ch = xa_dws_src_chain(cur)
-        src = (nth(1, head(cur_ch)) if (pairp(info) and (src0 is None) and pairp(cur_ch)) else src0)
+        close_inl = (
+            (
+                (
+                    True
+                    if (pairp(info) and (src0 is None))
+                    else (al_bool((info is None)) if al_truthy(after_nf) else None)
+                )
+                if pairp(cur_ch)
+                else None
+            )
+            if (not al_truthy(is_non))
+            else None
+        )
+        src = (nth(1, head(cur_ch)) if al_truthy(close_inl) else src0)
         skip_pre = (al_bool((not al_truthy(a64))) and (pairp(ins) and al_eq(head(ins), 150)))
         emit_s = (
             al_bool((not al_truthy(skip_pre))) and
@@ -1086,7 +1106,8 @@ def xa_dws_emit_labels(pairs, fl, cur, k, seq, sv_m, inl_ctx, a64, acc):
         inl1 = (tail(sr) if al_truthy(emit_s) else inl_ctx)
         cur1 = (src if al_truthy(emit_s) else cur)
         k1 = (al_wrap((k + 1)) if al_truthy(emit_s) else k)
-        vidxs = (None if ((sv_m is None) or al_truthy(xa_dws_nofall_ir_p(ins, a64))) else sv_m.get(seq))
+        nf_p = (xa_dws_nofall_ir_p(ins, a64) if (not al_truthy(is_non)) else None)
+        vidxs = (None if ((sv_m is None) or al_truthy(nf_p)) else sv_m.get(seq))
         next_150 = (
             al_bool((not al_truthy(a64))) and
             (
@@ -1099,7 +1120,7 @@ def xa_dws_emit_labels(pairs, fl, cur, k, seq, sv_m, inl_ctx, a64, acc):
             if (pairp(vidxs) and (not al_truthy(next_150)))
             else acc1
         )
-        return xa_dws_emit_labels(tail(pairs), fl, cur1, k1, al_wrap((seq + 1)), sv_m, inl1, a64, acc2)
+        return xa_dws_emit_labels(tail(pairs), fl, cur1, k1, al_wrap((seq + 1)), sv_m, inl1, a64, (after_nf if al_truthy(is_non) else nf_p), acc2)
 
 # Final x86-64 IR labeling & `-g` metadata capture for one function: emits statement, inline-site, and local-var
 # start labels, stores resolved locals and interned inline chains in `cmod`'s `:dbg`, and resets checkpoints.
@@ -1121,7 +1142,7 @@ def xa_dws_x64_finish_fn(ir, dm, fn_lbl, air_l_fn, loc_map, vmap, fr, skip_cs_p,
         mr = xa_dws_match_ir(tail(ir), dm, vm, None, 0, None, {})
         sv_m = (None if (vm is None) else xa_dws_seq_vars(map_keys(vm), vm, tail(mr), {}))
         inl0 = (al_at(d, 3) if (al_len(d) > 3) else [1, {}, {}])
-        er = xa_dws_emit_labels(head(mr), fl, None, 0, 0, sv_m, inl0, None, None)
+        er = xa_dws_emit_labels(head(mr), fl, None, 0, 0, sv_m, inl0, None, None, None)
         flm0 = (al_at(d, 4) if (al_len(d) > 4) else {})
         flm1 = (flm0 if (rlocs is None) else map_put(flm0, fl, rlocs))
         cmod1 = xa_cmod_upd(cmod, _dbg, [al_at(d, 0), al_at(d, 1), None, tail(er), flm1])
@@ -1148,7 +1169,7 @@ def xa_dws_a64_finish_fn(ir, dm_cmod, fn_lbl, air_l_fn, loc_map, vmap, fr, skip_
         mr = xa_dws_match_ir(tail(ir), dm, vm, True, 0, None, {})
         sv_m = (None if (vm is None) else xa_dws_seq_vars(map_keys(vm), vm, tail(mr), {}))
         inl0 = (al_at(d, 3) if (al_len(d) > 3) else [1, {}, {}])
-        er = xa_dws_emit_labels(head(mr), fl, None, 0, 0, sv_m, inl0, True, None)
+        er = xa_dws_emit_labels(head(mr), fl, None, 0, 0, sv_m, inl0, True, None, None)
         flm0 = (al_at(d, 4) if (al_len(d) > 4) else {})
         flm1 = (flm0 if (rlocs is None) else map_put(flm0, fl, rlocs))
         cmod1 = xa_cmod_upd(cmod, _dbg, [al_at(d, 0), al_at(d, 1), None, tail(er), flm1])

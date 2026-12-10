@@ -1754,7 +1754,7 @@ func xaDwAbstractSubs(callees any, lmap any, off any, parts any, m any) any {
 		return alCons(xaDwJoin(reverse(parts)), m)
 	} else {
 		nm := alHead(callees)
-		fl := func() any { if mapp(lmap) { return alGet(lmap, nm) }; return nil }()
+		fl := func() any { if mapp(lmap) { return xaDwGet2(lmap, nm, xaDwLineKey(nm)) }; return nil }()
 		file := func() any { if pairp(fl) { return alHead(fl) }; return 1 }()
 		line := func() any { if pairp(fl) { return alTail(fl) }; return 1 }()
 		die := xaDwJoin([]any{xaDwU8(10), xaDwCstr(nm), xaDwUleb(file), xaDwUleb(line), xaDwU8(1)})
@@ -2031,7 +2031,7 @@ func xaDwCuInfo(fs any, name any, compDir any, rangesOff any, lineOff any, extra
 	needBt := ((mapp(pm) && (alLen(pm) > 0)) || (mapp(vm) && (alLen(vm) > 0)))
 	bt := func() any { if alTruthy(needBt) { return xaDwBaseTypes(off0) }; return alCons("", map[any]any{}) }()
 	off1 := alWrap((off0 + alLen(alHead(bt))))
-	callees := func() any { if (mapp(inlm) && (alLen(inlm) > 0)) { return xaDwAllInlCallees(mapKeys(inlm), inlm, map[any]any{}, nil) }; return nil }()
+	callees := func() any { if (mapp(inlm) && (alLen(inlm) > 0)) { return xaDwAllInlCallees(xaDwcIsort(mapKeys(inlm)), inlm, map[any]any{}, nil) }; return nil }()
 	ab := func() any { if (callees == nil) { return alCons("", map[any]any{}) }; return xaDwAbstractSubs(callees, lmap, off1, nil, map[any]any{}) }()
 	subs := xaDwSubprogramDies(fs, pm, vm, inlm, alTail(bt), alTail(ab), nil)
 	body := xaDwJoin(alCons(cu, alCons(alHead(bt), alCons(alHead(ab), append(subs, []any{xaDwU8(0)})))))

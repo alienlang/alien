@@ -1521,6 +1521,7 @@ inline std::string al_read_file(const std::string&) { return {}; }
 
 /// `(instruction . (src . dst-names))` pairs of the reversed IR list `pos`, split by the checkpoints `ks` (latest
 /// first) whose list `w` (0 hot, 1 cold) marks where each one began; prepended to `acc` in program order.
+/// Cold slow-path stubs (`w = 1`) keep `src` for lines/inlines but drop `dst-names` so they never hijack hot local defs.
 [[nodiscard]] AlVal xa_dws_x64_assign(auto pos, auto ks, auto w, auto acc) {
   if (al_is_null(ks) || (!al_is_pair(pos))) {
     return acc;
@@ -1531,7 +1532,7 @@ inline std::string al_read_file(const std::string&) { return {}; }
       al_tail(pos),
       ks,
       w,
-      al_cons(al_cons(al_head(pos), al_cons(al_nth(int64_t{2}, al_head(ks)), al_nth(int64_t{3}, al_head(ks)))), acc)
+      al_cons(al_cons(al_head(pos), al_cons(al_nth(int64_t{2}, al_head(ks)), al_if((w == int64_t{0}), [&]() { return al_nth(int64_t{3}, al_head(ks)); }, [&]() { return nullptr; }))), acc)
     );
   }
 }
@@ -1964,17 +1965,35 @@ inline std::string al_read_file(const std::string&) { return {}; }
 }
 
 /// Walk matched `(ins . info)` pairs, emitting statement/inline labels before instructions and `xdbg_vs_*` labels
-/// after fall-through defining instructions. Resets inline chain when a real AIR-L instruction has `src = nil`.
-[[nodiscard]] AlVal xa_dws_emit_labels(auto pairs, auto fl, auto cur, auto k, auto seq, auto sv_m, auto inl_ctx, auto a64, auto acc) {
+/// after fall-through defining instructions. Resets inline chain when a real AIR-L instruction has `src = nil`
+/// or when an unlabeled backend stub (`info = nil`) follows a no-fall-through terminator (`after-nf`).
+[[nodiscard]] AlVal xa_dws_emit_labels(auto pairs, auto fl, auto cur, auto k, auto seq, auto sv_m, auto inl_ctx, auto a64, auto after_nf, auto acc) {
   if (al_is_null(pairs)) {
     return al_cons(al_reverse(acc), inl_ctx);
   } else {
     const auto p = al_head(pairs);
     const auto ins = al_head(p);
     const auto info = al_tail(p);
+    const auto is_non = al_if(al_truthy(a64), [&]() { return xa_dws_a64_non_ins_p(ins); }, [&]() { return ((!al_is_pair(ins)) || al_eq(al_head(ins), int64_t{0})); });
     const auto src0 = al_if(al_is_pair(info), [&]() { return al_head(info); }, [&]() { return nullptr; });
     const auto cur_ch = xa_dws_src_chain(cur);
-    const auto src = al_if((al_is_pair(info) && al_is_null(src0) && al_is_pair(cur_ch)), [&]() { return al_nth(int64_t{1}, al_head(cur_ch)); }, [&]() { return src0; });
+    const auto close_inl = al_and(
+      (!al_truthy(is_non)),
+      [&]() -> AlVal {
+        return al_and(
+          al_is_pair(cur_ch),
+          [&]() -> AlVal {
+            return al_or(
+              (al_is_pair(info) && al_is_null(src0)),
+              [&]() -> AlVal {
+                return al_and(after_nf, [&]() -> AlVal { return al_is_null(info); });
+              }
+            );
+          }
+        );
+      }
+    );
+    const auto src = al_if(al_truthy(close_inl), [&]() { return al_nth(int64_t{1}, al_head(cur_ch)); }, [&]() { return src0; });
     const auto skip_pre = ((!al_truthy(a64)) && al_is_pair(ins) && al_eq(al_head(ins), int64_t{150}));
     const auto emit_s = ((!al_truthy(skip_pre)) && (!al_is_null(src)) && (!(al_equal(src, cur))));
     const auto sr = al_if(al_truthy(emit_s), [&]() { return xa_dws_mk_stmt_lbl(fl, k, src, inl_ctx); }, [&]() { return nullptr; });
@@ -1982,7 +2001,8 @@ inline std::string al_read_file(const std::string&) { return {}; }
     const auto inl1 = al_if(al_truthy(emit_s), [&]() { return al_tail(sr); }, [&]() { return inl_ctx; });
     const auto cur1 = al_if(al_truthy(emit_s), [&]() { return src; }, [&]() { return cur; });
     const auto k1 = al_if(al_truthy(emit_s), [&]() { return al_fx_add(k, int64_t{1}); }, [&]() { return k; });
-    const auto vidxs = al_if((al_is_null(sv_m) || al_truthy(xa_dws_nofall_ir_p(ins, a64))), [&]() { return nullptr; }, [&]() { return al_get(sv_m, seq); });
+    const auto nf_p = al_and((!al_truthy(is_non)), [&]() -> AlVal { return xa_dws_nofall_ir_p(ins, a64); });
+    const auto vidxs = al_if((al_is_null(sv_m) || al_truthy(nf_p)), [&]() { return nullptr; }, [&]() { return al_get(sv_m, seq); });
     const auto next_150 = ((!al_truthy(a64)) &&
       al_is_pair(al_tail(pairs)) &&
       al_is_pair(al_head(al_head(al_tail(pairs)))) &&
@@ -1997,6 +2017,7 @@ inline std::string al_read_file(const std::string&) { return {}; }
       sv_m,
       inl1,
       a64,
+      al_if(al_truthy(is_non), [&]() { return after_nf; }, [&]() { return nf_p; }),
       acc2
     );
   }
@@ -2045,6 +2066,7 @@ inline std::string al_read_file(const std::string&) { return {}; }
       int64_t{0},
       sv_m,
       inl0,
+      nullptr,
       nullptr,
       nullptr
     );
@@ -2104,6 +2126,7 @@ inline std::string al_read_file(const std::string&) { return {}; }
       sv_m,
       inl0,
       true,
+      nullptr,
       nullptr
     );
     const auto flm0 = al_if((al_len(d) > int64_t{4}), [&]() { return al_at_c<4>(d); }, [&]() { return AlMap{}; });

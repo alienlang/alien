@@ -1,4 +1,4 @@
-// [Alien pure view (go) | 71 fns, 0 structs | 0 effectful]
+// [Alien pure view (go) | 74 fns, 0 structs | 0 effectful]
 // effects: pmap=1
 package alien
 
@@ -604,7 +604,7 @@ func xaDwlEffA64Fp(w any) any {
 		((w & 1595948032) == 505421824)) {
 		return []any{1, 0}
 	} else if ((w & 520093696) == 234881024) {
-		if ((w & 2682317824) == 234892288) {
+		if (((w & 3219192832) == 234892288) || ((w & 3219192832) == 234896384)) {
 			return xaDwlA64W1((w & 31))
 		} else {
 			return []any{1, 0}
@@ -1045,7 +1045,9 @@ func xaDwlX64Pfx(s any, i any, end any, f2f3 any) any {
 }
 
 // True when x86-64 instruction `[i, end)` of `s` may store to frame slot `[rbp + val, rbp + val + 8)`.
-func xaDwlX64FpStoreP(s any, i any, end any, val any) any {
+// When `def-p` is nil (clobber check), unknown/VEX/indexed stores fail closed as t; when `def-p` is t
+// (defining-store check), only proven overlapping stores to `[rbp + disp]` return t.
+func xaDwlX64FpStoreP(s any, i any, end any, val any, defP any) any {
 	pf := xaDwlX64Pfx(s, i, end, nil)
 	oi := alAt(pf, 0)
 	rex := alAt(pf, 1)
@@ -1055,7 +1057,7 @@ func xaDwlX64FpStoreP(s any, i any, end any, val any) any {
 	} else {
 		op := alAt(s, oi)
 		if ((op == 196) || (op == 197)) {
-			return true
+			return (!alTruthy(defP))
 		} else if (op == 15) {
 			if (alWrap((oi + 2)) >= end) {
 				return nil
@@ -1063,27 +1065,48 @@ func xaDwlX64FpStoreP(s any, i any, end any, val any) any {
 				op2 := alAt(s, alWrap((oi + 1)))
 				mi := alWrap((oi + 2))
 				m := alAt(s, mi)
-				isW := ((op2 == 17) ||
-					(op2 == 41) ||
-					(op2 == 126) ||
-					(op2 == 127) ||
-					(op2 == 214) ||
-					(op2 == 171) ||
-					(op2 == 179) ||
-					(op2 == 187) ||
-					(op2 == 186) ||
-					(op2 == 164) ||
-					(op2 == 165) ||
-					(op2 == 172) ||
-					(op2 == 173) ||
-					(op2 == 176) ||
-					(op2 == 177) ||
-					((op2 >= 144) && (op2 <= 159)))
-				sz := func() any { if (((op2 == 17) || (op2 == 41) || (op2 == 127)) && (!alTruthy(f2f3))) { return 16 }; return 8 }()
-				if alTruthy(isW) {
-					return xaDwlX64RbpHitP(s, mi, end, m, rex, val, sz)
+				if ((op2 == 56) || (op2 == 58)) {
+					return (!alTruthy(defP))
 				} else {
-					return nil
+					isW := ((op2 == 17) ||
+						(op2 == 19) ||
+						(op2 == 23) ||
+						(op2 == 41) ||
+						(op2 == 43) ||
+						(op2 == 126) ||
+						(op2 == 127) ||
+						(op2 == 214) ||
+						(op2 == 231) ||
+						(op2 == 171) ||
+						(op2 == 179) ||
+						(op2 == 187) ||
+						(op2 == 186) ||
+						(op2 == 164) ||
+						(op2 == 165) ||
+						(op2 == 172) ||
+						(op2 == 173) ||
+						(op2 == 176) ||
+						(op2 == 177) ||
+						(op2 == 192) ||
+						(op2 == 193) ||
+						(op2 == 199) ||
+						((op2 >= 144) && (op2 <= 159)))
+					sz := func() any {
+						if ((op2 == 41) ||
+							(op2 == 43) ||
+							(op2 == 127) ||
+							(op2 == 231) ||
+							((op2 == 17) && (!alTruthy(f2f3)))) {
+							return 16
+						} else {
+							return 8
+						}
+					}()
+					if alTruthy(isW) {
+						return xaDwlX64RbpHitP(s, mi, end, m, rex, val, sz, defP)
+					} else {
+						return nil
+					}
 				}
 			}
 		} else {
@@ -1099,6 +1122,7 @@ func xaDwlX64FpStoreP(s any, i any, end any, val any) any {
 					(op == 135) ||
 					(op == 136) ||
 					(op == 137) ||
+					((op == 143) && (g == 0)) ||
 					(op == 192) ||
 					(op == 193) ||
 					(op == 198) ||
@@ -1107,7 +1131,7 @@ func xaDwlX64FpStoreP(s any, i any, end any, val any) any {
 					(((op == 246) || (op == 247)) && ((g == 2) || (g == 3))) ||
 					(((op == 254) || (op == 255)) && (g < 2)))
 				if alTruthy(isW) {
-					return xaDwlX64RbpHitP(s, mi, end, m, rex, val, 8)
+					return xaDwlX64RbpHitP(s, mi, end, m, rex, val, 8, defP)
 				} else {
 					return nil
 				}
@@ -1117,11 +1141,12 @@ func xaDwlX64FpStoreP(s any, i any, end any, val any) any {
 }
 
 // True when ModRM `m` at `mi` targets `[rbp + disp]` overlapping `[rbp + val, rbp + val + 8)` with store width `sz`.
-func xaDwlX64RbpHitP(s any, mi any, end any, m any, rex any, val any, sz any) any {
-	if ((!((rex & 1) == 0)) || (!((m & 7) == 5))) {
+func xaDwlX64RbpHitP(s any, mi any, end any, m any, rex any, val any, sz any, defP any) any {
+	md := alShr(m, 6)
+	rm := (m & 7)
+	if (!((rex & 1) == 0)) {
 		return nil
-	} else {
-		md := alShr(m, 6)
+	} else if (rm == 5) {
 		if ((md == 1) && (alWrap((mi + 1)) < end)) {
 			d := xaDwlS8(alAt(s, alWrap((mi + 1))))
 			return ((d < alWrap((val + 8))) && (alWrap((d + sz)) > val))
@@ -1131,12 +1156,29 @@ func xaDwlX64RbpHitP(s any, mi any, end any, m any, rex any, val any, sz any) an
 		} else {
 			return nil
 		}
+	} else if ((rm == 4) && ((md == 1) || (md == 2)) && (alWrap((mi + 1)) < end)) {
+		sib := alAt(s, alWrap((mi + 1)))
+		if (!((sib & 7) == 5)) {
+			return nil
+		} else if (!(((rex & 2) == 0) && ((alShr(sib, 3) & 7) == 4))) {
+			return (!alTruthy(defP))
+		} else if ((md == 1) && (alWrap((mi + 2)) < end)) {
+			d := xaDwlS8(alAt(s, alWrap((mi + 2))))
+			return ((d < alWrap((val + 8))) && (alWrap((d + sz)) > val))
+		} else if ((md == 2) && (alWrap((mi + 5)) < end)) {
+			d := xaDwlS32(s, alWrap((mi + 2)))
+			return ((d < alWrap((val + 8))) && (alWrap((d + sz)) > val))
+		} else {
+			return nil
+		}
+	} else {
+		return nil
 	}
 }
 
 // True when 32-bit AArch64 instruction `w` may store to frame slot `[x29 + val, x29 + val + 8)`.
-// Tracks `x16`/`x17` relative to `x29` via `x16o`/`x17o`, and fails closed on untracked `x16`/`x17` stores.
-func xaDwlA64FpStoreP(w any, val any, x16o any, x17o any) any {
+// Tracks `x16`/`x17` relative to `x29` via `x16o`/`x17o`; fails closed as `(not def-p)` on untracked base or writeback.
+func xaDwlA64FpStoreP(w any, val any, x16o any, x17o any, defP any) any {
 	op0 := (alShr(w, 25) & 15)
 	if (!((op0 & 5) == 4)) {
 		return nil
@@ -1161,7 +1203,7 @@ func xaDwlA64FpStoreP(w any, val any, x16o any, x17o any) any {
 			if (!((w & 4194304) == 0)) {
 				return nil
 			} else if (boff == nil) {
-				return true
+				return (!alTruthy(defP))
 			} else {
 				imm7 := (alShr(w, 15) & 127)
 				si7 := func() any { if (imm7 >= 64) { return alWrap((imm7 - 128)) }; return imm7 }()
@@ -1183,7 +1225,7 @@ func xaDwlA64FpStoreP(w any, val any, x16o any, x17o any) any {
 			if (!((opc == 0) || (alTruthy(v) && (opc == 2)))) {
 				return nil
 			} else if ((boff == nil) || (!((w & 3072) == 0))) {
-				return true
+				return (!alTruthy(defP))
 			} else {
 				imm9 := (alShr(w, 12) & 511)
 				d := alWrap((boff + func() any { if (imm9 >= 256) { return alWrap((imm9 - 512)) }; return imm9 }()))
@@ -1195,7 +1237,7 @@ func xaDwlA64FpStoreP(w any, val any, x16o any, x17o any) any {
 			if (!((opc == 0) || (alTruthy(v) && (opc == 2)))) {
 				return nil
 			} else if (boff == nil) {
-				return true
+				return (!alTruthy(defP))
 			} else {
 				imm12 := (alShr(w, 10) & 4095)
 				sz := func() any { if (alTruthy(v) && (opc == 2)) { return 16 }; return alWrap(alShl(1, (alShr(w, 30) & 3))) }()
@@ -1270,6 +1312,7 @@ func xaDwlFpWriteMaskX64(s any, i any, end any) any {
 	pf := xaDwlX64Pfx(s, i, end, nil)
 	oi := alAt(pf, 0)
 	rex := alAt(pf, 1)
+	f2f3 := alAt(pf, 2)
 	if (oi >= end) {
 		return 0
 	} else {
@@ -1292,17 +1335,20 @@ func xaDwlFpWriteMaskX64(s any, i any, end any) any {
 				((op2 >= 81) && (op2 <= 95)) ||
 				(op2 == 110) ||
 				(op2 == 111) ||
+				((op2 == 126) && alTruthy(f2f3)) ||
 				(op2 == 194) ||
 				(op2 == 198) ||
 				((op2 >= 208) && (op2 <= 213)) ||
 				((op2 >= 216) && (op2 <= 255))) {
 				return xaDwlBit(reg)
-			} else if ((op2 == 17) || (op2 == 41) || (op2 == 126) || (op2 == 127) || (op2 == 214)) {
+			} else if ((op2 == 17) || (op2 == 41) || (op2 == 127) || (op2 == 214)) {
 				if alTruthy(mod3) {
 					return xaDwlBit(xaDwlRm(m, rex))
 				} else {
 					return 0
 				}
+			} else if (op2 == 126) {
+				return 0
 			} else if ((op2 == 46) ||
 				(op2 == 47) ||
 				(op2 == 44) ||
@@ -1498,6 +1544,22 @@ func xaDwlNofallSet(s any, off any, decs any, m any, a64 any) any {
 	}
 }
 
+// True when decoded instruction `pk` tears down or modifies the frame pointer (`rbp`/`x29`).
+func xaDwlFrameTeardownP(pk any, a64 any) any {
+	kind := xaDwcPkKind(pk)
+	if alTruthy(a64) {
+		return ((kind == 5) || (kind == 6) || (kind == 14) || (kind == 15) || (kind == 20))
+	} else {
+		return ((kind == 5) ||
+			(kind == 6) ||
+			(kind == 7) ||
+			(kind == 14) ||
+			(kind == 15) ||
+			(kind == 17) ||
+			((kind == 2) && (xaDwcPkArg(pk) == 5)))
+	}
+}
+
 // Walk final machine code `[off + i, off + fnlen)` to find the sound end offset of a local variable at `xloc`,
 // stopping at overwrites (GPR/FPR/frame-slot), calls, frame teardown, unknown ops, terminators, and branch targets.
 func xaDwlLocalEndOff(s any, off any, fnlen any, i any, startOff any, tcnt any, xloc any, x16o any, x17o any, a64 any) any {
@@ -1509,18 +1571,17 @@ func xaDwlLocalEndOff(s any, off any, fnlen any, i any, startOff any, tcnt any, 
 			return i
 		} else {
 			nxt := alWrap((i + xaDwcPkLen(pk)))
-			kind := xaDwcPkKind(pk)
 			tag := alHead(xloc)
 			w := func() any { if alTruthy(a64) { return xaDwaWord(s, alWrap((off + i))) }; return 0 }()
 			eff := func() any { if alTruthy(a64) { return xaDwlEffectA64(w) }; return xaDwlEffect(s, alWrap((off + i)), alWrap((off + nxt))) }()
 			k := alHead(eff)
 			if alEq(tag, alSym("mem")) {
-				td := func() any { if alTruthy(a64) { return ((kind == 6) || (kind == 20)) }; return ((kind == 5) || (kind == 6) || (kind == 7)) }()
+				td := xaDwlFrameTeardownP(pk, a64)
 				if (alTruthy(td) || (k == 4)) {
 					return i
 				} else if (k == 0) {
 					return nxt
-				} else if alTruthy(func() any { if alTruthy(a64) { return xaDwlA64FpStoreP(w, alTail(xloc), x16o, x17o) }; return xaDwlX64FpStoreP(s, alWrap((off + i)), alWrap((off + nxt)), alTail(xloc)) }()) {
+				} else if alTruthy(func() any { if alTruthy(a64) { return xaDwlA64FpStoreP(w, alTail(xloc), x16o, x17o, nil) }; return xaDwlX64FpStoreP(s, alWrap((off + i)), alWrap((off + nxt)), alTail(xloc), nil) }()) {
 					return i
 				} else {
 					nx := func() any { if alTruthy(a64) { return xaDwlA64TrackX1617(w, eff, x16o, x17o) }; return nil }()
@@ -1570,6 +1631,63 @@ func xaDwlLocalEndOff(s any, off any, fnlen any, i any, startOff any, tcnt any, 
 	}
 }
 
+// Recover `(x16o . x17o)` offsets relative to `x29` from up to two straight-line AArch64 instructions before `rel`.
+func xaDwlA64PrevX1617(s any, off any, rel any, tcnt any, nofall any, pmap any) any {
+	p1 := func() any { if (mapp(pmap) && (!(mapp(tcnt) && alHas(tcnt, rel))) && (!(mapp(nofall) && alHas(nofall, rel)))) { return alGet(pmap, rel) }; return nil }()
+	if (!numberp(p1)) {
+		return alCons(nil, nil)
+	} else {
+		p2 := func() any { if ((!(mapp(tcnt) && alHas(tcnt, p1))) && (!(mapp(nofall) && alHas(nofall, p1)))) { return alGet(pmap, p1) }; return nil }()
+		st0 := func() any {
+			if numberp(p2) {
+				w2 := xaDwaWord(s, alWrap((off + p2)))
+				return xaDwlA64TrackX1617(w2, xaDwlEffectA64(w2), nil, nil)
+			} else {
+				return alCons(nil, nil)
+			}
+		}()
+		w1 := xaDwaWord(s, alWrap((off + p1)))
+		return xaDwlA64TrackX1617(w1, xaDwlEffectA64(w1), alHead(st0), alTail(st0))
+	}
+}
+
+// True when a proven straight-line store to frame slot `[fp + val, fp + val + 8)` precedes `cur` within `steps`
+// instructions without crossing a branch target, call, frame teardown, or unknown instruction.
+func xaDwlMemWrittenP(s any, off any, fnlen any, cur any, soff any, val any, tcnt any, nofall any, pmap any, a64 any, steps any) any {
+	if ((steps <= 0) ||
+		((cur < soff) && ((mapp(tcnt) && alHas(tcnt, cur)) || (mapp(nofall) && alHas(nofall, cur))))) {
+		return nil
+	} else {
+		prel := func() any { if mapp(pmap) { return alGet(pmap, cur) }; return nil }()
+		if (!numberp(prel)) {
+			return nil
+		} else {
+			pk := func() any { if alTruthy(a64) { return xaDwaDecode(s, alWrap((off + prel)), alWrap((off + fnlen))) }; return xaDwcDecode(s, alWrap((off + prel)), alWrap((off + fnlen))) }()
+			if ((pk == 0) || alTruthy(xaDwlFrameTeardownP(pk, a64))) {
+				return nil
+			} else {
+				w := func() any { if alTruthy(a64) { return xaDwaWord(s, alWrap((off + prel))) }; return 0 }()
+				eff := func() any { if alTruthy(a64) { return xaDwlEffectA64(w) }; return xaDwlEffect(s, alWrap((off + prel)), alWrap((off + cur))) }()
+				k := alHead(eff)
+				if ((k == 0) || (k == 3) || (k == 4)) {
+					return nil
+				} else if alTruthy(func() any {
+					if alTruthy(a64) {
+						xo := xaDwlA64PrevX1617(s, off, prel, tcnt, nofall, pmap)
+						return xaDwlA64FpStoreP(w, val, alHead(xo), alTail(xo), true)
+					} else {
+						return xaDwlX64FpStoreP(s, alWrap((off + prel)), alWrap((off + cur)), val, true)
+					}
+				}()) {
+					return true
+				} else {
+					return xaDwlMemWrittenP(s, off, fnlen, prel, soff, val, tcnt, nofall, pmap, a64, alWrap((steps - 1)))
+				}
+			}
+		}
+	}
+}
+
 // Find the first label in `lbls` that has an entry in `m`, returning `(lbl . val)` or nil.
 func xaDwlFindFnEntry(lbls any, m any) any {
 	if ((lbls == nil) || (!mapp(m))) {
@@ -1589,7 +1707,7 @@ func xaDwlOneLoclist(saddr any, eaddr any, expr any, pos any, rel1 any) any {
 }
 
 // Validate one local record `rec` at its `xdbg_vs_*` start address, verifying branch-target, no-fall-through, and
-// preceding-instruction register-write checks; returns `#(nm file line vty saddr eaddr expr nil)` or nil.
+// preceding-instruction register/frame-slot write checks; returns `#(nm file line vty saddr eaddr expr nil)` or nil.
 func xaDwlTryOneVar(rec any, fstarts any, flo any, fhi any, img any, vb any, tcnt any, nofall any, pmap any, a64 any) any {
 	idx := alAt(rec, 0)
 	saddr := func() any { if mapp(fstarts) { return alGet(fstarts, idx) }; return nil }()
@@ -1602,22 +1720,24 @@ func xaDwlTryOneVar(rec any, fstarts any, flo any, fhi any, img any, vb any, tcn
 		} else {
 			xloc := alAt(rec, 5)
 			off := alWrap((flo - vb))
+			fnlen := alWrap((fhi - flo))
 			prel := func() any { if mapp(pmap) { return alGet(pmap, soff) }; return nil }()
-			wOk := alOr(
-				alEq(alHead(xloc), alSym("mem")),
-				func() any {
+			wOk := func() any {
+				if alEq(alHead(xloc), alSym("mem")) {
+					return xaDwlMemWrittenP(img, off, fnlen, soff, soff, alTail(xloc), tcnt, nofall, pmap, a64, 4)
+				} else {
 					return alAnd(
 						numberp(prel),
 						func() any {
 							return xaDwlInstWritesLocP(img, alWrap((off + prel)), alWrap((off + soff)), xloc, a64)
 						},
 					)
-				},
-			)
+				}
+			}()
 			if (!alTruthy(wOk)) {
 				return nil
 			} else {
-				eoff := xaDwlLocalEndOff(img, off, alWrap((fhi - flo)), soff, soff, tcnt, xloc, nil, nil, a64)
+				eoff := xaDwlLocalEndOff(img, off, fnlen, soff, soff, tcnt, xloc, nil, nil, a64)
 				eaddr := alWrap((flo + eoff))
 				expr := xaDwlLocalExpr(alAt(rec, 4), xloc, a64)
 				if ((eaddr <= saddr) || (eaddr > fhi) || (alLen(expr) == 0)) {
@@ -1664,17 +1784,18 @@ func xaDwlCollectRawVars(recs any, fstarts any, flo any, fhi any, img any, vb an
 	}
 }
 
-// Clip any earlier local record in `done` with the same name as `nm` so its range ends at or before `inner-s`.
-func xaDwlClipOuter(done any, nm any, innerS any, acc any) any {
+// Clip any earlier local record in `done` with the same name as `nm` that overlaps `[inner-s, inner-e)`.
+func xaDwlClipOuter(done any, nm any, innerS any, innerE any, acc any) any {
 	if (done == nil) {
 		return reverse(acc)
 	} else {
 		it := alHead(done)
-		if (alEqual(alAt(it, 0), nm) && (alAt(it, 5) > innerS)) {
+		if (alEqual(alAt(it, 0), nm) && (alAt(it, 4) < innerE) && (alAt(it, 5) > innerS)) {
 			return xaDwlClipOuter(
 				alTail(done),
 				nm,
 				innerS,
+				innerE,
 				func() any {
 					if (alAt(it, 4) < innerS) {
 						return alCons([]any{
@@ -1687,19 +1808,30 @@ func xaDwlClipOuter(done any, nm any, innerS any, acc any) any {
 							alAt(it, 6),
 							alAt(it, 7),
 						}, acc)
+					} else if (alAt(it, 5) > innerE) {
+						return alCons([]any{
+							alAt(it, 0),
+							alAt(it, 1),
+							alAt(it, 2),
+							alAt(it, 3),
+							innerE,
+							alAt(it, 5),
+							alAt(it, 6),
+							alAt(it, 7),
+						}, acc)
 					} else {
 						return acc
 					}
 				}(),
 			)
 		} else {
-			return xaDwlClipOuter(alTail(done), nm, innerS, alCons(it, acc))
+			return xaDwlClipOuter(alTail(done), nm, innerS, innerE, alCons(it, acc))
 		}
 	}
 }
 
 // Resolve shadowed `let` bindings in `raws`: mark each shadowed inner binding for `DW_TAG_lexical_block` and clip
-// any earlier outer binding of the same name at the inner binding's start address.
+// any overlapping earlier binding of the same name while preserving disjoint sibling-branch bindings.
 func xaDwlResolveShadows(raws any, seen any, done any) any {
 	if (raws == nil) {
 		return done
@@ -1707,7 +1839,7 @@ func xaDwlResolveShadows(raws any, seen any, done any) any {
 		it := alHead(raws)
 		nm := alAt(it, 0)
 		if alHas(seen, nm) {
-			done1 := xaDwlClipOuter(done, nm, alAt(it, 4), nil)
+			done1 := xaDwlClipOuter(done, nm, alAt(it, 4), alAt(it, 5), nil)
 			nit := []any{
 				alAt(it, 0),
 				alAt(it, 1),
