@@ -1,0 +1,148 @@
+<p>
+  <picture>
+    <source media="(prefers-color-scheme: dark)" srcset="assets/alien-os-banner-dark.svg">
+    <source media="(prefers-color-scheme: light)" srcset="assets/alien-os-banner-light.svg">
+    <img src="assets/alien-os-banner-light.svg" alt="AlienOS Desktop Shell User Guide" width="440">
+  </picture>
+</p>
+
+# AlienOS Desktop Shell User Guide
+
+**AlienOS Desktop Shell** (`examples/alien_os/desktop/`) is a pure-Alien, capability-isolated microkernel desktop environment running across two execution profiles: a **zero-server `T3-Wasm` browser desktop** with zero ambient Wasm imports and a **bare-metal `T3-HW` KVM desktop** backed by hardware Ring-3 CR3 isolation, LAPIC timer/IPI preemption, and TPM 2.0 CRB NV counters.
+
+**Try the live interactive zero-server demo:** [https://alienlang.github.io/alien/desktop/](https://alienlang.github.io/alien/desktop/) (unlock with fixture passphrase `alien-demo-unlock`, then open **Attack Lab** inside `SecInspector` or toggle the lazy-loaded **V16 HTML5** engine inside `AlienBrowser`).
+
+<p align="center">
+  <img src="assets/alien-os-desktop-showcase.gif" alt="AlienOS Desktop Shell interactive showcase" width="640">
+</p>
+
+*Live-captured zero-server `T3-Wasm` AlienOS Desktop: trusted passphrase unlock, TCB Launcher, interactive window management, camera and photo picker consent with live `CAM` strip indicator, and `SecInspector` grant auditing.*
+
+---
+
+## Architecture & Trusted Path
+
+AlienOS Desktop separates every application, media decoder, browser tab, and system overlay into distinct capability-confined domains governed by a single verified `AOSD1` topology certificate (`lib/os_ui_profiles.aln`).
+
+- **10-Domain `AOSD1` Topology:**
+  - **System & TCB Domains:** `dom=1` (`os_init` / session lock), `dom=2` (system confirm), `dom=11` (`SecInspector` read-only provenance & grant auditor), `dom=14` (TCB display/compositor authority), and `dom=16` (audio/media arbiter).
+  - **Isolated User Apps:** `dom=3` (`AlienFiles` gallery and OPFS storage), `dom=5` (`AlienBrowser` chrome), `dom=6` (`AlienPic` photo viewer and camera client), `dom=17` (`ui_decode` sandboxed PNG decoder under W6 pool limits), and `dom=100` (`AlienBrowser` commit-only `KIND-SUB` tab surface with `c_in_mask = 0`).
+- **TCB Trusted Strip (`[0, W) x [0, 40)`):**
+  - Every frame reserves the top 40 device pixels strictly for the kernel compositor (`os_display_paint`).
+  - Untrusted app windows are clamped strictly below the strip (`title_y >= 40`, content `y >= 68`) and cannot paint, spoof, or overlap the `CAM` / `MIC` hardware indicators, session lock state, or launcher trigger.
+  - All sensitive actions (Launcher, Camera consent, Photo Picker consent, Grant Revocation, and SAK System Menu) render at full luminance on Layer 3 over 35%-dimmed application layers and enforce a 400 ms exposure delay before accepting approval.
+- **Zero-Import `T3-Wasm` Microkernel (`alien_os_desktop.wasm`):**
+  - Compiled from `examples/alien_os/desktop/desktop_wasm.aln` with **0 Wasm imports** and 1 linear memory (`788,148 B` raw / `290,053 B` gzip, `283.3 KiB`).
+  - Exposes only three C-ABI entry points (`os_k_boot`, `os_k_exec`, `os_k_read`) with 52-bit MAC-authenticated disjoint host/app handles, honest two-step presentation handoffs (`host_report_present`), strict 1:1 DPR view qualification, and sticky `framed_ro` view-only latching if embedded in an iframe.
+  - Each of the 5 application and decoder workers (`alien_files`, `alien_browser`, `alien_pic`, `sec_inspector`, `ui_decode`) compiles under `TC1` (`--wasm-import-memory`, zero Section 5 defined memory) and passes binary schema and SHA-256 CID pinning before instantiation.
+- **Bare-Metal `T3-HW` Hardware Profile (`/dev/kvm`):**
+  - Runs the same verified AlienOS decision kernel on x86-64 hardware with per-domain Ring-3 CR3 page tables, LAPIC timer/IPI preemption, PCIe/virtio-gpu scanout authority, and TPM 2.0 CRB NV monotonic counters.
+  - Production `T3-HW` builds exclude the non-confidential browser demo keystore (`os_keystore_fixture`) from every non-test import closure (`0 B` `T2` desktop symbol delta).
+
+---
+
+## Flagship Apps, Lazy V16 HTML5 Engine & Security Attack Lab
+
+- **AlienFiles (`dom=3`) & Sandboxed Decoder (`dom=17`):**
+  - Manages local documents and `.png` images over OPFS persistence with automatic in-memory fallback when OPFS is unavailable.
+  - Supports create, edit, save, delete, and `Open Pic` handoff, with thumbnail decoding routed through the W6-bounded `ui_decode.wasm` worker pool.
+- **AlienPic (`dom=6`):**
+  - Displays user-selected photos only after an explicit single-object `PHOTO-PICK` consent grant from the TCB Photo Picker overlay.
+  - Camera preview and snapshot capture require an active user-approved `CameraCap` overlay, lighting the kernel-verified red `CAM` pill on the top strip until `Stop Cam`, grant revocation, or SAK lock (`Ctrl+Alt+L`).
+- **AlienBrowser (`dom=5` + `dom=100` `SUB`) & Opt-In Lazy V16 Engine:**
+  - Renders browser chrome in `dom=5` hosting a commit-only `dom=100` `KIND-SUB` tab surface framed by a 2 px gold TCB cross-domain border.
+  - Enforces fail-closed offline `TabPolicy` (`alien://` pages only; blocks `javascript:`, `data:`, `file:`, `http:`, and `https:` schemes with zero network fetches).
+  - Includes an opt-in, strictly lazy-loaded **AlienBrowser V16 Wasm Engine** (`examples/alien_os/desktop/web/desktop_browser_v16_bridge.mjs` + `alien_browser_v16.wasm`, `855,978 B` raw / `323,903 B` gzip, **0 Wasm imports**):
+    - Cold desktop boot fetches **0 B** of `alien_browser_v16.wasm`, keeping cold `alien_os_desktop.wasm` untouched.
+    - Activating **V16 HTML5** fetches and SHA-256-verifies `alien_browser_v16.wasm` against `desktop_manifest.json` before `WebAssembly.compile`, then renders local `alien://os/html5-lab` presets (**Grid Dashboard**, **CSS Cards & Tokens**, and **Interactive DOM Test**) directly to RGBA pixels on an isolated `<canvas>` with zero host DOM HTML injection.
+- **SecInspector (`dom=11`) & Live Interactive Attack Lab:**
+  - Displays live domain provenance and active capability grants from kernel `ui_inspect`, with TCB-confirmed single-grant revocation.
+  - Click **Attack Lab** (`examples/alien_os/desktop/web/desktop_attack_lab.mjs`) to run **5 one-click adversarial attacks** (or **Run All 5 Attacks**) directly against the live Wasm32 kernel:
+    1. **Spoof TCB Strip Paint:** Untrusted `dom=6` attempts privileged layer surface creation (`ui_surface_create` kind `2`) and a forged `host_commit_tcb_frame`; kernel rejects both (`ERR_ARG` / `ERR_PERM`) and verifies `strip_verified === true` with live framebuffer digest parity.
+    2. **Rogue Camera Snap (No Consent):** Untrusted `dom=6` calls `ui_media_place` and `ui_media_recv` without an active `CameraCap`; kernel denies both (`ERR_PERM`) and confirms the TCB `CAM` indicator remains OFF.
+    3. **Cross-Domain File Exfiltration (`dom=6 -> dom=4`):** Untrusted `dom=6` calls `ui_object_tile` and `ui_tile_export` on a private `AlienFiles` object without a `PHOTO-PICK` grant; kernel rejects both (`ERR_PERM`) and logs live `ui_inspect` provenance rows.
+    4. **Revoked-Grant / Receipt Replay (`P8`):** Replays a burned single-use receipt (`ui_consent_complete`), a stale gesture epoch (`ui_consent_request`), and an invalid revocation handle (`ui_inspect_revoke`); kernel rejects all three deterministically.
+    5. **Hostile `javascript:` / `data:` / `file:` Navigation:** Attempts navigating `AlienBrowser` (`dom=5`) to `javascript:alert(1)`, `data:text/html,...`, and `file:///etc/passwd` plus covert `net_flow_export`; `TabPolicy` and the kernel block every attempt (`ERR_POLICY` / `ERR_PERM`) with zero script execution.
+
+---
+
+## Performance & Footprint
+
+<p align="center">
+  <picture>
+    <source media="(prefers-color-scheme: dark)" srcset="../bench/alien_os/desktop_bench_dark.svg">
+    <source media="(prefers-color-scheme: light)" srcset="../bench/alien_os/desktop_bench_light.svg">
+    <img src="../bench/alien_os/desktop_bench_light.svg" alt="AlienOS Desktop compositor and routing benchmark" width="520">
+  </picture>
+</p>
+
+Verified metrics from [`bench/alien_os/desktop_results.json`](../bench/alien_os/desktop_results.json) and `build_desktop.aln`:
+
+- **Cold Kernel Footprint (`alien_os_desktop.wasm`):**
+  - **283.3 KiB** gzip (`290,053 B` gzip / `788,148 B` raw)
+  - **0** Wasm imports
+  - **0 B** `T2` desktop symbol delta
+- **Lazy Opt-In Browser Engine (`alien_browser_v16.wasm`):**
+  - **0 B** fetched on cold boot
+  - **316.3 KiB** gzip (`323,903 B` gzip / `855,978 B` raw) when explicitly activated
+  - **0** Wasm imports
+- **Compositor & Input Routing Latency (Native x86-64):**
+  - **9.23 us** p50 10-surface composition (**1.73x** faster than C11 `-O3` at `15.98 us`, **3.18x** faster than V8 JS at `29.36 us`)
+  - **133.99 us** p50 100-surface composition (**4.6%** faster than C11 `-O3` at `140.19 us`)
+  - **0.022 us** (`22 ns`) p50 input focus routing
+  - **8.67 us** p50 TCB strip verification and paint (**10.8x** faster than V8 JS at `93.85 us`)
+- **Compositor & Input Routing Latency (`T3-Wasm`):**
+  - **15.49 us** p50 10-surface composition (**1.90x** faster than V8 JS at `29.36 us`)
+  - **0.23 us** p50 input focus routing
+  - **46.10 us** p50 TCB strip verification and paint (**2.04x** faster than V8 JS at `93.85 us`)
+
+---
+
+## Formal Verification Summary
+
+AlienOS Desktop invariants are machine-checked in Init-only Lean 4 with **0 `sorry`** and **0 custom axioms** (`#print axioms` audited by `make verify-os-ui`; see [`docs/verification-and-security.md`](verification-and-security.md)):
+
+- **Verified Proof Modules (`bench/verify/os/`):** `OsUiAccessExtracted`, `OsUiAccessSafety`, `OsUiAccessObligations`, `AlienOsDesktopCert`, `OsUiHwSmExtracted`, `OsUiHwSmSafety`, `OsUiProtoSmExtracted`, and `OsUiProtoSmSafety`.
+- **Theorem Coverage (8 files):**
+  - **322** public theorems
+  - **381** total theorems (including private helper lemmas)
+- **Proven Properties:**
+  - `U0..U16` display, input routing, focus confinement, and TCB strip non-overlap invariants plus 34 Appendix D witnesses.
+  - `AOSD1` topology certificate soundness across all 10 domains.
+  - 55 wrapper state-machine and multi-step inductive trace theorems covering `P3`, `P7`, `P6`, and Lock-Fence handoffs.
+  - 53 protocol theorems covering UI transfer/custody scrubbing, seqlock slot-reuse, `(HAL + 7-lock)` DAG acyclicity, and `P8` `receipt-burn` single-use consent safety.
+
+---
+
+## Build, Run, Benchmark & Publish
+
+```bash
+# 1. Build the zero-server T3-Wasm desktop bundle (dist/alien-os-desktop/)
+./build/alien-run --lib-dir lib examples/alien_os/desktop/build_desktop.aln
+
+# 2. Run all Node v24 E2E suites (including Attack Lab & lazy V16 bridge) + headless Chromium gate
+node tests/web/desktop_e2e_test.mjs
+
+# 3. Verify the live-captured showcase GIF (GIF89a magic, dimensions, frames, size cap)
+./build/alien-run --lib-dir lib examples/alien_os/desktop/render_showcase_gif.aln --check
+
+# 4. Run the desktop compositor & routing benchmark (Native x86-64, Wasm32, C11 -O3, V8 JS)
+./build/alien-run --lib-dir lib bench/alien_os/desktop_bench.aln
+
+# 5. Run the bare-metal /dev/kvm Ring-3 CR3 + LAPIC + TPM 2.0 suite (on KVM-enabled Linux hosts)
+./build/alien-run --lib-dir lib bench/alien_os/run_kvm_bench.aln
+
+# 6. Run the Lean 4 formal verification gate for AlienOS Desktop
+make verify-os-ui
+
+# 7. Build and verify a reproducible offline GitHub Pages bundle (18 SHA-256-pinned assets, strict CSP)
+./build/alien-run --lib-dir lib examples/alien_os/desktop/publish_pages.aln --out-dir build/desktop-pages
+./build/alien-run --lib-dir lib examples/alien_os/desktop/publish_pages.aln --check-dir build/desktop-pages
+```
+
+**Related documentation:**
+- [AlienOS Desktop Shell Design Specification](ALIEN-OS-DESKTOP-SHELL-DESIGN.md)
+- [AlienOS API & Kernel Guide](ALIEN-OS-API.md)
+- [AlienOS Formal Verification](ALIEN-OS-FORMAL.md)
+- [AlienBrowser User Guide](ALIEN-BROWSER-GUIDE.md)
+- [Verification & Security Overview](verification-and-security.md)

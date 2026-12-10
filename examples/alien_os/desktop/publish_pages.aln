@@ -19,15 +19,18 @@
 ;; Ordered list of every required deployed asset in a zero-server AlienOS Desktop Pages bundle.
 (def- required-files () -> (list str)
   (list "index.html" "desktop.css" "desktop_host.mjs" "desktop_wm_input.mjs"
-        "desktop_media_bridge.mjs" "desktop_worker.mjs" "desktop_worklet.mjs"
-        "alien_os_desktop.wasm" "alien_files.wasm" "alien_browser.wasm"
+        "desktop_media_bridge.mjs" "desktop_attack_lab.mjs" "desktop_browser_v16_bridge.mjs"
+        "desktop_worker.mjs" "desktop_worklet.mjs"
+        "alien_os_desktop.wasm" "alien_browser_v16.wasm"
+        "alien_files.wasm" "alien_browser.wasm"
         "alien_pic.wasm" "sec_inspector.wasm" "ui_decode.wasm"
         "desktop_manifest.json" "manifest.json"))
 
-;; Ordered list of the 7 static web assets pinned in desktop_manifest.json.
+;; Ordered list of the 9 static web assets pinned in desktop_manifest.json.
 (def- required-web-assets () -> (list str)
   (list "index.html" "desktop.css" "desktop_host.mjs" "desktop_wm_input.mjs"
-        "desktop_media_bridge.mjs" "desktop_worker.mjs" "desktop_worklet.mjs"))
+        "desktop_media_bridge.mjs" "desktop_attack_lab.mjs" "desktop_browser_v16_bridge.mjs"
+        "desktop_worker.mjs" "desktop_worklet.mjs"))
 
 ;; Ordered list of the 5 certified TC1 worker keys pinned in desktop_manifest.json.
 (def- required-worker-keys () -> (list str)
@@ -181,9 +184,9 @@
              (fx= (byte raw 6) 0) (fx= (byte raw 7) 0))
         (cat "invalid wasm 1.0 magic/version in " fname))
   (let ((sc (scan-wasm-secs raw 8 0 0)))
-    (if (equal fname "alien_os_desktop.wasm")
+    (if (or (equal fname "alien_os_desktop.wasm") (equal fname "alien_browser_v16.wasm"))
       (need (and (fx= (at sc 0) 0) (fx= (at sc 1) 1))
-            "alien_os_desktop.wasm must have 0 import sections and 1 defined memory")
+            (cat fname " must have 0 import sections and 1 defined memory"))
       (need (and (fx= (at sc 0) 1) (fx= (at sc 1) 0))
             (cat fname " must have 1 import section and 0 defined memories"))))
   t)
@@ -338,6 +341,12 @@
          (_kf (need (equal (get kern "file") "alien_os_desktop.wasm") "desktop_manifest.json kernel.file mismatch"))
          (_kc (need (equal (get kern "cid") (get krec "sha256")) "desktop_manifest.json kernel.cid mismatch"))
          (_kb (need (equal (get kern "bytes") (get krec "bytes")) "desktop_manifest.json kernel.bytes mismatch"))
+         (bv16 (get dman "browser_v16"))
+         (_bm (need (mapp bv16) "desktop_manifest.json missing browser_v16 object"))
+         (brec (get files "alien_browser_v16.wasm"))
+         (_bf (need (equal (get bv16 "file") "alien_browser_v16.wasm") "desktop_manifest.json browser_v16.file mismatch"))
+         (_bc (need (equal (get bv16 "cid") (get brec "sha256")) "desktop_manifest.json browser_v16.cid mismatch"))
+         (_bb (need (equal (get bv16 "bytes") (get brec "bytes")) "desktop_manifest.json browser_v16.bytes mismatch"))
          (_ws (need (equal (get dman "worker_sha256") (get (get files "desktop_worker.mjs") "sha256"))
                     "desktop_manifest.json worker_sha256 mismatch"))
          (_wl (need (equal (get dman "worklet_sha256") (get (get files "desktop_worklet.mjs") "sha256"))
