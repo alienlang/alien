@@ -5,7 +5,7 @@
   (export
     STATUS-OK STATUS-BAD-REQUEST STATUS-NOT-OPEN STATUS-ALREADY-OPEN STATUS-UNSUPPORTED-PROFILE
     STATUS-DURABILITY-UNAVAILABLE STATUS-SCHEMA-TOO-NEW STATUS-SCHEMA-OLDER STATUS-INDEX-UNAVAILABLE
-    STATUS-HANDLE-POISONED STATUS-UNKNOWN-OP STATUS-DUPLICATE-KEY STATUS-NOT-FOUND
+    STATUS-HANDLE-POISONED STATUS-UNKNOWN-OP STATUS-DUPLICATE-KEY STATUS-NOT-FOUND STATUS-BUSY
     PROFILE-LOCAL PROFILE-CORE PROFILE-SEARCH PROFILE-FULL
     status-from-proto status-from-eng status-from-qry status-from-live status-from-rec status-from-sync
     status-from-admc status-from-search status-from-search-seg status-from-vec
@@ -68,6 +68,8 @@
   (def STATUS-DUPLICATE-KEY () -> i64 911)
   ;; Update or delete targeted a primary key that is not currently visible (section 6.1).
   (def STATUS-NOT-FOUND () -> i64 912)
+  ;; Operation rejected because an exclusive streamed checkpoint attempt is currently active.
+  (def STATUS-BUSY () -> i64 913)
 
   ;; Map ProtoErr to ADMR status range 1..16.
   (def status-from-proto ((e pr/ProtoErr)) -> i64 (pr/proto-err-code e))

@@ -1945,6 +1945,135 @@ static void run_sealed_e2e_tests(AdmShell *sh, const char *root_dir) {
 }
 #endif
 
+/* R2 POSIX mmap integration tests: mapped checkpoint + reopen, mmap_enabled=false fallback,
+ * non-blocking FIFO rejection, symlink O_NOFOLLOW rejection, and DUR-MODE-NONE zero-flush mapped ckpt. */
+static void run_r2_mmap_tests(AdmShell *sh) {
+    CHECK(adm_shell_mmap_enabled(sh) == true, "R2: shell mmap_enabled defaults to true in R1 direct mode");
+
+    Buf body, msg;
+    buf_init(&body, 512u);
+    buf_init(&msg, 1024u);
+    uint8_t *resp = (uint8_t *)malloc(262144u);
+    size_t rlen = 0u;
+    uint8_t salt1[8] = {11, 22, 33, 44, 55, 66, 77, 88};
+
+    /* 1. Create DUR-MODE-NONE DB -> write -> checkpoint (0 flushes!) -> same-handle lookup -> reopen mapped! */
+    mv_list(&body, 9u);
+    mv_list(&body, 1u);
+      mv_list(&body, 7u);
+      mv_int(&body, 1);
+      mv_str(&body, "r2_items");
+      mv_int(&body, 1);
+      mv_str(&body, "id");
+      mv_int(&body, 0);
+      mv_int(&body, 0);
+      mv_list(&body, 2u);
+        mv_list(&body, 9u);
+        mv_int(&body, 1); mv_str(&body, "id"); mv_int(&body, 0);
+        mv_bool(&body, false); mv_bool(&body, false); mv_int(&body, 0);
+        mv_bool(&body, false); mv_int(&body, 0); mv_int(&body, 0);
+        mv_list(&body, 9u);
+        mv_int(&body, 2); mv_str(&body, "body"); mv_int(&body, 3);
+        mv_bool(&body, false); mv_bool(&body, true); mv_int(&body, 512);
+        mv_bool(&body, false); mv_int(&body, 0); mv_int(&body, 0);
+    mv_int(&body, 1);
+    mv_int(&body, ADM_DUR_MODE_NONE);
+    mv_int(&body, ADM_DUR_CLASS_NONE);
+    mv_int(&body, INT64_C(8) * 1024 * 1024);
+    mv_int(&body, 0);
+    mv_int(&body, 1);
+    mv_bytes(&body, salt1, sizeof(salt1));
+    mv_int(&body, 1);
+    finish_admq(&msg, 1u, &body);
+
+    CHECK(adm_db_create(sh, "r2_mmap_none_db", ADM_DUR_MODE_NONE, UINT64_C(8) * 1024u * 1024u,
+                        msg.data, msg.len, resp, 262144u, &rlen) == ADM_OK,
+          "R2: create DUR-MODE-NONE db");
+
+    AdmDbHandle *db = NULL;
+    int32_t writable = 0, degraded = 0;
+    CHECK(adm_db_open(sh, "r2_mmap_none_db", 1, &db, &writable, &degraded) == ADM_OK,
+          "R2: open DUR-MODE-NONE db");
+
+    for (int64_t pk = 1; pk <= 10; pk++) {
+        body.len = 0u;
+        mv_list(&body, 2u);
+        mv_list(&body, 1u);
+          mv_list(&body, 3u);
+          mv_int(&body, 1); mv_int(&body, 1);
+          mv_list(&body, 2u);
+            mv_int(&body, pk);
+            mv_list(&body, 2u); mv_int(&body, pk); mv_str(&body, "mapped-row-payload-data");
+        mv_int(&body, INT64_C(100) * 1024 * 1024);
+        finish_admq(&msg, 16u, &body);
+        CHECK(adm_db_write_raw(db, msg.data, msg.len, 0, resp, 262144u, &rlen) == ADM_OK,
+              "R2: insert row before mapped checkpoint");
+    }
+
+    uint64_t fl_before = adm_shell_store(sh)->faults.flush_file_count;
+    uint64_t dfl_before = adm_shell_store(sh)->faults.flush_dir_count;
+    CHECK(adm_db_maintain_checkpoint(db, resp, 262144u, &rlen) == ADM_OK,
+          "R2: DUR-MODE-NONE mapped checkpoint succeeds");
+    CHECK(adm_shell_store(sh)->faults.flush_file_count == fl_before &&
+          adm_shell_store(sh)->faults.flush_dir_count == dfl_before,
+          "R2: DUR-MODE-NONE checkpoint performs 0 file flushes and 0 dir flushes");
+    CHECK(adm_db_mapped_segment_count(db) >= 1u,
+          "R2: mapped checkpoint attaches replacement ADRS via ext-bytes");
+
+    /* Immediate same-handle point lookup after checkpoint rebase (zero ext-bytes: revoked traps!). */
+    uint8_t pk_buf[1024];
+    size_t pk_len = 0u;
+    CHECK(adm_db_get_pk(db, 1, 7, pk_buf, sizeof(pk_buf), &pk_len) == ADM_OK && pk_len > 0u,
+          "R2: same-handle point lookup succeeds immediately after mapped checkpoint rebase");
+
+    /* Test POSIX mmap symlink (O_NOFOLLOW) and FIFO (O_NONBLOCK) fail-closed rejection directly on ed_fd! */
+    {
+        AdmStoreHandle *sth = adm_db_store_handle(db);
+        void *mb = NULL;
+        size_t ml = 0u;
+        if (sth != NULL && sth->ed_fd >= 0) {
+            CHECK(symlinkat("seg-1-0.adms", sth->ed_fd, "seg-99-0.adms") == 0, "R2: create symlink fixture");
+            CHECK(adm_store_handle_mmap_segment(sth, "seg-99-0.adms", 128u, ADM_SEG_KIND_ROWS, &mb, &ml) == ADM_ERR_CORRUPT,
+                  "R2: mmap rejects symlink with O_NOFOLLOW (ADM_ERR_CORRUPT)");
+            (void)unlinkat(sth->ed_fd, "seg-99-0.adms", 0);
+
+            CHECK(mkfifoat(sth->ed_fd, "seg-98-0.adms", 0600) == 0, "R2: create FIFO fixture");
+            CHECK(adm_store_handle_mmap_segment(sth, "seg-98-0.adms", 128u, ADM_SEG_KIND_ROWS, &mb, &ml) == ADM_ERR_CORRUPT,
+                  "R2: mmap rejects FIFO non-blocking without hanging (ADM_ERR_CORRUPT)");
+            (void)unlinkat(sth->ed_fd, "seg-98-0.adms", 0);
+        }
+    }
+
+    CHECK(adm_db_close(db) == ADM_OK, "R2: close DUR-MODE-NONE db");
+
+    /* 2. Reopen with mmap_enabled = true: must map ADRS segment and serve point lookups! */
+    AdmDbHandle *db2 = NULL;
+    CHECK(adm_db_open(sh, "r2_mmap_none_db", 1, &db2, &writable, &degraded) == ADM_OK,
+          "R2: reopen with POSIX mmap enabled");
+    CHECK(adm_db_mapped_segment_count(db2) >= 1u, "R2: reopened DB has >= 1 mmap-backed segment");
+    CHECK(adm_db_get_pk(db2, 1, 7, pk_buf, sizeof(pk_buf), &pk_len) == ADM_OK && pk_len > 0u,
+          "R2: point lookup succeeds on reopened mmap-backed RowSegView");
+    CHECK(adm_db_close(db2) == ADM_OK, "R2: close reopened mmap db");
+
+    /* 3. Reopen with mmap_override = 0 (mmap disabled control arm): 0 mapped segments, identical query! */
+    AdmOpenOpts opts_off;
+    memset(&opts_off, 0, sizeof(opts_off));
+    opts_off.require_writable = 1;
+    opts_off.mmap_override = 0;
+    AdmDbHandle *db3 = NULL;
+    CHECK(adm_db_open_with_opts(sh, "r2_mmap_none_db", &opts_off, &db3, &writable, &degraded) == ADM_OK,
+          "R2: reopen with mmap_override = 0 succeeds");
+    CHECK(adm_db_mapped_segment_count(db3) == 0u, "R2: mmap_override = 0 maps 0 segments");
+    CHECK(adm_db_get_pk(db3, 1, 7, pk_buf, sizeof(pk_buf), &pk_len) == ADM_OK && pk_len > 0u,
+          "R2: point lookup parity on mmap_override = 0 fallback");
+    CHECK(adm_db_close(db3) == ADM_OK, "R2: close mmap_override = 0 db");
+
+    CHECK(adm_db_destroy(sh, "r2_mmap_none_db") == ADM_OK, "R2: destroy r2_mmap_none_db");
+    free(resp);
+    buf_free(&body);
+    buf_free(&msg);
+}
+
 int main(int argc, char **argv) {
     /* Optional mode: --expect-reject <container_dir> <db_name> */
     if (argc == 4 && strcmp(argv[1], "--expect-reject") == 0) {
@@ -2026,6 +2155,7 @@ int main(int argc, char **argv) {
 #endif
     if (prof == 1) {
         run_core_tests(sh, root, tmpdir);
+        run_r2_mmap_tests(sh);
 #ifdef ADM_HAS_SEAL
         run_sealed_e2e_tests(sh, root);
 #endif

@@ -40,10 +40,12 @@
     ADMP-MAX-LIST-ITEMS ADMP-VALUE-CHARGE ADMP-SLOT-CHARGE ADMP-MAX-HEAP-BYTES ADMP-MAX-TOTAL-BYTES
     ADMP-WASM-TOTAL-CAP admq-wasm-budget
     OP-CREATE OP-OPEN-SELECT OP-OPEN-BEGIN OP-INSPECT OP-LOAD OP-OPEN-END OP-STATS OP-POLL
+    OP-LOAD-CHUNK OP-OPEN-DEFS
     OP-WRITE OP-NEW-ID OP-GET OP-QUERY OP-SEARCH OP-VECTOR-SEARCH
     OP-SUBSCRIBE OP-UNSUBSCRIBE OP-SUBSCRIPTION-RESULT
     OP-SYNC-CREATE-GROUP OP-SYNC-JOIN OP-SYNC-PASS OP-SYNC-STEP OP-SYNC-ABORT
     OP-PERSISTED OP-FLUSHED OP-PERSIST-FAILED OP-WRITTEN OP-MANIFEST-PUBLISHED OP-MANIFEST-FAILED OP-MAINTAIN
+    OP-CHECKPOINT-READ-CHUNK OP-CHECKPOINT-ATTACH-EXT
     admq-op-valid-p admr-status-valid-p
     Mv MvNull MvBool MvInt MvReal MvStr MvBytes MvList
     ProtoErr ProtoTooLarge ProtoBadLength ProtoBadMagic ProtoBadVersion ProtoBadCrc ProtoBadCode ProtoTruncated
@@ -121,6 +123,10 @@
   (def OP-STATS () -> i64 7)
   ;; Collect pending notifications and storage work.
   (def OP-POLL () -> i64 8)
+  ;; Stream one <= 1 MiB chunk of a segment during open fallback (plaintext or sealed ADME).
+  (def OP-LOAD-CHUNK () -> i64 9)
+  ;; Deliver pre-replay SearchDef definitions between OP-OPEN-BEGIN and OP-OPEN-END.
+  (def OP-OPEN-DEFS () -> i64 10)
   ;; Data operations.
   (def OP-WRITE () -> i64 16)
   ;; Allocate a new primary key.
@@ -163,11 +169,15 @@
   (def OP-MANIFEST-FAILED () -> i64 69)
   ;; Run budgeted maintenance.
   (def OP-MAINTAIN () -> i64 70)
+  ;; Read one <= 1 MiB chunk of a staged checkpoint output segment.
+  (def OP-CHECKPOINT-READ-CHUNK () -> i64 71)
+  ;; Attach a heap-backed replacement segment before manifest publication.
+  (def OP-CHECKPOINT-ATTACH-EXT () -> i64 72)
 
   ;; True iff op is an ADMQ v1 operation code.
   (def admq-op-valid-p ((op i64)) -> bool
-    (or (and (fx>= op 1) (fx<= op 8)) (and (fx>= op 16) (fx<= op 21)) (and (fx>= op 32) (fx<= op 34))
-        (and (fx>= op 48) (fx<= op 52)) (and (fx>= op 64) (fx<= op 70))))
+    (or (and (fx>= op 1) (fx<= op 10)) (and (fx>= op 16) (fx<= op 21)) (and (fx>= op 32) (fx<= op 34))
+        (and (fx>= op 48) (fx<= op 52)) (and (fx>= op 64) (fx<= op 72))))
 
   ;; True iff status is an ADMR v1 status: 0 (success) or a typed error code below 65,536.
   (def admr-status-valid-p ((status i64)) -> bool
