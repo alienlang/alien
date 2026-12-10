@@ -11,7 +11,7 @@
 
 ;; The suites this runner implements, in report order; the manifest's suites: line must list exactly these.
 (def- suite-ids () -> (list str)
-  (list "manifest" "pure" "fmt" "size" "kernels" "builds" "format" "plan" "runtime" "packer" "tokenizer" "mobile" "wasm" "metal_emu" "metal_host" "speech" "vision"))
+  (list "manifest" "pure" "fmt" "size" "kernels" "builds" "format" "plan" "runtime" "packer" "tokenizer" "mobile" "wasm" "metal_emu" "metal_host" "speech" "vision" "w7_kernels"))
 
 ;; The results each suite must report: every entry is a family of checks, satisfied by a [PASS...] or [SKIP] line
 ;; containing one of its alternatives (case-insensitive), so a child that exits 0 without doing its work, or that
@@ -82,6 +82,11 @@
            (list "vision weak/strong pruning" "vision wasm32 e2e: no clang" "vision wasm32 e2e: wasm-ld")
            (list "vision wasm single memory.grow" "vision wasm32 e2e: no clang" "vision wasm32 e2e: wasm-ld") (list "vision wasm32 e2e")
            (list "vision alien ffi e2e") (list "vision:")))
+    ((equal id "w7_kernels")
+     (list (list "w7 alien ref parity") (list "w7 air-l audit") (list "w7 x86-64 instruction audit")
+           (list "w7 aarch64 instruction audit") (list "w7 x86-64 native parity")
+           (list "w7 aarch64 qemu parity") (list "w7 wasm32 under node") (list "w7 wasm32 under bun")
+           (list "w7_kernels:")))
     (t (list (list "no such suite")))))
 
 ;; The lowercased [PASS...] and [SKIP] lines of a suite's output.
@@ -129,6 +134,7 @@
     ((equal id "metal_host") "tests/ml_mobile/test_metal_host.aln")
     ((equal id "speech") "tests/ml_mobile/test_speech.aln")
     ((equal id "vision") "tests/ml_mobile/test_vision.aln")
+    ((equal id "w7_kernels") "tests/ml_mobile/test_w7_kernels.aln")
     (t nil)))
 
 ;; The directories this program owns (Section 13); the fmt and size suites walk them.

@@ -1,0 +1,122 @@
+;;; tests/ml_mobile/w7_compiler_gaps.aln -- Minimized Wave 7 compiler-gap reproducer fixtures
+;;; (docs/ALIEN-ML-MOBILE-DESIGN.md, Section 12 Wave 7).
+;;;
+;;; Strictly pure (--caps none --strict-types). Each function isolates one expected compiler gap
+;;; for compiler owners to inspect with `--emit-air-l` or target disassembly:
+;;;   1. gap-q8-u8-vsdot: unit-stride signed i8 dot over u8-vec (needs Family-4 u8->v.sdot recognition
+;;;      and AArch64 +dotprod sdot lowering instead of baseline NEON smull/saddlp/addp).
+;;;   2. gap-q4-0-nibble-dot: Q4_0 nibble unpack (b & 15) - 8 and (b >> 4) - 8 (needs vector lane shifts).
+;;;   3. gap-q4-k-nibble-dot: Q4_K 6-bit scale + paired unsigned 4-bit x signed 8-bit dot (needs lane shifts + v.sdot).
+;;;   4. gap-i8mm-smmla-tile: Layout-2 2x8 x 8x2 signed int8 GEMM tile (needs v.smmla / ARMv8.6 +i8mm).
+;;;   5. gap-wasm-relaxed-u4s8-dot: unsigned-4-bit x signed-8-bit dot (needs Wasm32 relaxed_dot_i8x16_i7x16_add_s).
+;;;   6. gap-runtime-dispatch-q8: AArch64 Q8_0 dot needing runtime AT_HWCAP HWCAP_ASIMDDP/I8MM multi-versioning.
+
+(module w7_compiler_gaps
+  (export gap-q8-u8-vsdot gap-q4-0-nibble-dot gap-q4-k-nibble-dot
+          gap-i8mm-smmla-tile gap-wasm-relaxed-u4s8-dot gap-runtime-dispatch-q8
+          gap-verify-all)
+
+  ;; Branchless signed byte decode mapping [0, 255] to [-128, 127].
+  (def- s8 ((b i64)) -> i64
+    (fx- (fxxor b 128) 128))
+
+  ;; Gap 1: Unit-stride signed int8 dot over u8-vec (target AIR: v.sdot; target AArch64: sdot v.4s, v.16b, v.16b).
+  (def gap-q8-u8-vsdot ((w u8-vec) (a u8-vec) (i i64) (n i64) (acc i64)) -> i64
+    (if (fx>= i n)
+      acc
+      (gap-q8-u8-vsdot w a (fx+ i 1) n (fx+ acc (fx* (s8 (u8-vec-ref w i)) (s8 (u8-vec-ref a i)))))))
+
+  ;; Gap 2: Q4_0 nibble-unpacking dot over 16 packed bytes (target: vector lane shift + mask + v.sdot).
+  (def gap-q4-0-nibble-dot ((w u8-vec) (a u8-vec) (j i64) (acc i64)) -> i64
+    (if (fx>= j 16)
+      acc
+      (let* ((b (u8-vec-ref w j))
+             (lo (fx- (fxand b 15) 8))
+             (hi (fx- (fxshr b 4) 8))
+             (a0 (s8 (u8-vec-ref a j)))
+             (a1 (s8 (u8-vec-ref a (fx+ j 16)))))
+        (gap-q4-0-nibble-dot w a (fx+ j 1) (fx+ acc (fx+ (fx* lo a0) (fx* hi a1)))))))
+
+  ;; Gap 3: Q4_K paired 32-byte nibble dot weighted by 6-bit sub-block scales sc0/sc1.
+  (def- q4k-pair-loop ((qs u8-vec) (a u8-vec) (j i64) (s0 i64) (s1 i64)) -> (pair i64 i64)
+    (if (fx>= j 32)
+      (cons s0 s1)
+      (let* ((b (u8-vec-ref qs j))
+             (lo (fxand b 15))
+             (hi (fxshr b 4))
+             (a0 (s8 (u8-vec-ref a j)))
+             (a1 (s8 (u8-vec-ref a (fx+ j 32)))))
+        (q4k-pair-loop qs a (fx+ j 1) (fx+ s0 (fx* lo a0)) (fx+ s1 (fx* hi a1))))))
+
+  ;; Gap 3 entry: combine 6-bit sub-block scales with the paired nibble dot sums.
+  (def gap-q4-k-nibble-dot ((qs u8-vec) (a u8-vec) (sc0 i64) (sc1 i64)) -> i64
+    (let ((ps (q4k-pair-loop qs a 0 0 0)))
+      (fx+ (fx* sc0 (car ps)) (fx* sc1 (cdr ps)))))
+
+  ;; Gap 4: Layout-2 (R=8, C=8) 2x8 x 8x2 signed int8 tile (target: AArch64 ARMv8.6 +i8mm smmla v.4s, v.16b, v.16b).
+  (def- smmla-2x2-loop ((w u8-vec) (a u8-vec) (k i64) (c00 i64) (c01 i64) (c10 i64) (c11 i64)) -> i64
+    (if (fx>= k 8)
+      (fx+ (fx+ c00 c01) (fx+ c10 c11))
+      (let ((w0 (s8 (u8-vec-ref w k)))
+            (w1 (s8 (u8-vec-ref w (fx+ k 8))))
+            (a0 (s8 (u8-vec-ref a k)))
+            (a1 (s8 (u8-vec-ref a (fx+ k 8)))))
+        (smmla-2x2-loop w a (fx+ k 1) (fx+ c00 (fx* w0 a0)) (fx+ c01 (fx* w0 a1))
+                        (fx+ c10 (fx* w1 a0)) (fx+ c11 (fx* w1 a1))))))
+
+  ;; Gap 4 entry: 2x8 weight tile x 8x2 activation tile summed into i32.
+  (def gap-i8mm-smmla-tile ((w u8-vec) (a u8-vec)) -> i64
+    (smmla-2x2-loop w a 0 0 0 0 0))
+
+  ;; Gap 5: Unsigned 4-bit [0..15] x signed 8-bit dot (target: Wasm32 i32x4.relaxed_dot_i8x16_i7x16_add_s).
+  (def gap-wasm-relaxed-u4s8-dot ((u4 u8-vec) (a u8-vec) (i i64) (n i64) (acc i64)) -> i64
+    (if (fx>= i n)
+      acc
+      (let ((q (fxand (u8-vec-ref u4 i) 15))
+            (x (s8 (u8-vec-ref a i))))
+        (gap-wasm-relaxed-u4s8-dot u4 a (fx+ i 1) n (fx+ acc (fx* q x))))))
+
+  ;; Gap 6: AArch64 Q8_0 multi-block kernel needing runtime AT_HWCAP HWCAP_ASIMDDP/HWCAP2_I8MM dispatch.
+  (def gap-runtime-dispatch-q8 ((w u8-vec) (a u8-vec) (b i64) (nb i64) (acc i64)) -> i64
+    (if (fx>= b nb)
+      acc
+      (let* ((wo (fx+ (fx* b 34) 2))
+             (ao (fx+ (fx* b 36) 4))
+             (s (gap-q8-u8-vsdot-off w wo a ao 0 0)))
+        (gap-runtime-dispatch-q8 w a (fx+ b 1) nb (fx+ acc s)))))
+
+  ;; Offset signed-byte block dot helper for gap-runtime-dispatch-q8.
+  (def- gap-q8-u8-vsdot-off ((w u8-vec) (wo i64) (a u8-vec) (ao i64) (j i64) (acc i64)) -> i64
+    (if (fx>= j 32)
+      acc
+      (gap-q8-u8-vsdot-off w wo a ao (fx+ j 1)
+                           (fx+ acc (fx* (s8 (u8-vec-ref w (fx+ wo j))) (s8 (u8-vec-ref a (fx+ ao j))))))))
+
+  ;; Fill u8-vec with deterministic signed-byte pattern.
+  (def- fill-u8 ((v !u8-vec) (i i64) (n i64) (val i64)) -> !u8-vec
+    (if (fx>= i n) v (fill-u8 (u8-vec-set v i val) (fx+ i 1) n val)))
+
+  ;; Self-verify all 6 minimized compiler-gap reproducers against exact analytical sums; returns 0 on pass.
+  (def gap-verify-all () -> i64
+    (let* ((w32 (fill-u8 (u8-vec-make 32 0) 0 32 253))
+           (a32 (fill-u8 (u8-vec-make 32 0) 0 32 5))
+           (g1 (gap-q8-u8-vsdot w32 a32 0 32 0))
+           ;; w byte 0xA3 -> lo = 3 - 8 = -5, hi = 10 - 8 = 2; a = 5 -> 16 * (-5*5 + 2*5) = -240.
+           (q4w (fill-u8 (u8-vec-make 16 0) 0 16 163))
+           (g2 (gap-q4-0-nibble-dot q4w a32 0 0))
+           ;; qs byte 0x53 -> lo = 3, hi = 5; a = 2; sc0 = 7, sc1 = 11 -> 7*(32*6) + 11*(32*10) = 1344 + 3520 = 4864.
+           (q4kw (fill-u8 (u8-vec-make 32 0) 0 32 83))
+           (q4ka (fill-u8 (u8-vec-make 64 0) 0 64 2))
+           (g3 (gap-q4-k-nibble-dot q4kw q4ka 7 11))
+           ;; 2x8 (all -3) x 8x2 (all 5) -> 4 cells * 8 * (-15) = -480.
+           (g4 (gap-i8mm-smmla-tile w32 a32))
+           ;; u4 = 9, a = -3, n = 32 -> 32 * (-27) = -864.
+           (u4v (fill-u8 (u8-vec-make 32 0) 0 32 9))
+           (g5 (gap-wasm-relaxed-u4s8-dot u4v w32 0 32 0))
+           ;; 2 Q8_0 blocks (all quants -3) x 2 A8_32 blocks (all quants 5) -> 64 * (-15) = -960.
+           (wb (fill-u8 (u8-vec-make 68 0) 0 68 253))
+           (ab (fill-u8 (u8-vec-make 72 0) 0 72 5))
+           (g6 (gap-runtime-dispatch-q8 wb ab 0 2 0)))
+      (if (and (fx= g1 -480) (fx= g2 -240) (fx= g3 4864) (fx= g4 -480) (fx= g5 -864) (fx= g6 -960))
+        0
+        1))))

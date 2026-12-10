@@ -1,0 +1,186 @@
+;;; lib/ml_mobile/kernels_q8.aln -- Pure Alien-native Q8_0 Layout-0 dot product and GEMV kernels
+;;; (docs/ALIEN-ML-MOBILE-DESIGN.md, Sections 4.3, 5.1-5.5 and Section 12 Wave 7).
+;;;
+;;; Strictly pure (--caps none --strict-types), zero library imports.
+;;; Implements exact GGUF Q8_0 (34-byte blocks: f16 d + 32 i8 quants) dotted with AMPK A8_32
+;;; (36-byte blocks: f16 d + i16 bsum + 32 i8 quants), bit-identical (0 ULP) to C11
+;;; ext/ml_mobile/ampk_tier_scalar.c, ampk_tier_dotprod.c, ampk_tier_wasm.c and
+;;; lib/ml_mobile/ref_numerics.aln:
+;;;   - Exact i32 integer accumulation of signed i8 products per 32-element block
+;;;   - Binary16 scale widening via native `f16-bits->f32` (`l.f16.widen` -> F16C vcvtph2ps /
+;;;     AArch64 fcvt s, h / Wasm32 rt_f16_to_f32)
+;;;   - Single-rounding IEEE-754 binary32 term `f32(isum) * f32(dw * da)` with zero FMA contraction
+;;;   - Two-accumulator parity fold `acc[b & 1] += p_b`, returning `f32(acc[0] + acc[1])`
+;;;
+;;; Includes both the direct Layout-0 u8-vec kernel (unit-stride signed-byte accumulation in Wave 13
+;;; `v.sdot` shape) and an unpacked i32-vec kernel exercising Alien's live Family-4 4-wide SIMD
+;;; auto-vectorizer across x86-64 SSE2, AArch64 NEON and Wasm32 SIMD128.
+
+(module ml_mobile.kernels_q8
+  (export q8-0-block-bytes a8-32-block-bytes q8-0-block-elems
+          q8-0-f16-widen q8-0-f32-bits
+          q8-0-block-isum q8-0-dot-row-at q8-0-dot-row q8-0-dot-row-bits
+          q8-0-gemv! q8-0-gemv
+          q8-0-block-isum-i32 q8-0-unpack-q8-row! q8-0-unpack-a8-row!
+          q8-0-dot-row-i32 q8-0-dot-row-i32-bits)
+
+  ;; Byte size of one Layout-0 Q8_0 weight block: 2-byte f16 scale + 32 signed int8 quants.
+  (def q8-0-block-bytes () -> i64 34)
+
+  ;; Byte size of one AMPK A8_32 activation block: 2-byte f16 scale + 2-byte i16 sum + 32 int8 quants.
+  (def a8-32-block-bytes () -> i64 36)
+
+  ;; Element count per Q8_0 / A8_32 quantization block.
+  (def q8-0-block-elems () -> i64 32)
+
+  ;; Widen IEEE-754 binary16 bit pattern to exact binary32 via native `l.f16.widen`.
+  (def q8-0-f16-widen ((h i64)) -> f64
+    (f16-bits->f32 h))
+
+  ;; Return exact IEEE-754 binary32 u32 bit pattern of x via inline `l.cvt.f32.f64` (zero imports).
+  (def q8-0-f32-bits ((x f64)) -> i64
+    (let* (((sb !strbuf) (strbuf-new 4))
+           ((sb1 !strbuf) (strbuf-push-f32! sb x)))
+      (bytes-u32-at (strbuf-to-str sb1) 0)))
+
+  ;; Branchless two's-complement signed byte decode mapping [0, 255] to [-128, 127].
+  (def- s8 ((b i64)) -> i64
+    (fx- (fxxor b 128) 128))
+
+  ;; Unit-stride 32-element signed int8 dot loop over Layout-0 u8-vec blocks (Wave 13 v.sdot shape).
+  (def- block-isum-loop ((w u8-vec) (wo i64) (a u8-vec) (ao i64) (j i64) (acc i64)) -> i64
+    (if (fx>= j 32)
+      acc
+      (let ((wb (s8 (u8-vec-ref w (fx+ wo j))))
+            (ab (s8 (u8-vec-ref a (fx+ ao j)))))
+        (block-isum-loop w wo a ao (fx+ j 1) (fx+ acc (fx* wb ab))))))
+
+  ;; Exact i32 dot product of 32 signed int8 quants starting at w[w-off..+32) and a[a-off..+32).
+  (def q8-0-block-isum ((w u8-vec) (w-off i64) (a u8-vec) (a-off i64)) -> i64
+    (block-isum-loop w w-off a a-off 0 0))
+
+  ;; Accumulate nb Layout-0 Q8_0 blocks from w[w-base..) against A8_32 blocks in a[0..), using out[slot]
+  ;; as the exact single-rounding binary32 scratch and storing the final binary32 sum into out[slot].
+  ;; Note: dw * da of two finite f16 scales has <= 22 significand bits and exponent in [-48, 30], so
+  ;; (f64* dw da) is already exact in IEEE-754 binary32 with zero rounding error.
+  (def- dot-row-into-loop ((w u8-vec) (a u8-vec) (w-base i64) (b i64) (nb i64)
+                           (acc0 f64) (acc1 f64) (out !f32-vec) (slot i64)) -> !f32-vec
+    (if (fx>= b nb)
+      (f32-vec-set out slot (f64+ acc0 acc1))
+      (let* ((wb (fx+ w-base (fx* b 34)))
+             (ab (fx* b 36))
+             (isum (block-isum-loop w (fx+ wb 2) a (fx+ ab 4) 0 0))
+             (dw (f16-bits->f32 (u8-vec-u16-at w wb)))
+             (da (f16-bits->f32 (u8-vec-u16-at a ab)))
+             (scale (f64* dw da))
+             ((t1 !f32-vec) (f32-vec-set out slot (f64* (f64 isum) scale)))
+             (term (f32-vec-ref t1 slot)))
+        (if (fx= (fxand b 1) 0)
+          (let* (((t2 !f32-vec) (f32-vec-set t1 slot (f64+ acc0 term)))
+                 (n0 (f32-vec-ref t2 slot)))
+            (dot-row-into-loop w a w-base (fx+ b 1) nb n0 acc1 t2 slot))
+          (let* (((t2 !f32-vec) (f32-vec-set t1 slot (f64+ acc1 term)))
+                 (n1 (f32-vec-ref t2 slot)))
+            (dot-row-into-loop w a w-base (fx+ b 1) nb acc0 n1 t2 slot))))))
+
+  ;; Dot product of one Layout-0 Q8_0 row starting at byte offset w-base against nb A8_32 blocks.
+  (def q8-0-dot-row-at ((w u8-vec) (w-base i64) (a u8-vec) (nb i64)) -> f64
+    (if (fx<= nb 0)
+      0.0
+      (let* (((tmp !f32-vec) (f32-vec-make 1 0.0))
+             (done (dot-row-into-loop w a w-base 0 nb 0.0 0.0 tmp 0)))
+        (f32-vec-ref done 0))))
+
+  ;; Dot product of one Layout-0 Q8_0 row (nb blocks at w[0..)) with nb A8_32 activation blocks.
+  (def q8-0-dot-row ((w u8-vec) (a u8-vec) (nb i64)) -> f64
+    (q8-0-dot-row-at w 0 a nb))
+
+  ;; Exact binary32 u32 bit pattern of q8-0-dot-row over nb Layout-0 Q8_0 and A8_32 blocks.
+  (def q8-0-dot-row-bits ((w u8-vec) (a u8-vec) (nb i64)) -> i64
+    (q8-0-f32-bits (q8-0-dot-row w a nb)))
+
+  ;; Row loop for q8-0-gemv!: evaluates rows r..m-1 directly into out[r] with zero per-row allocation.
+  (def- gemv-loop ((w u8-vec) (a u8-vec) (r i64) (m i64) (nb i64) (row-bytes i64) (out !f32-vec)) -> !f32-vec
+    (if (fx>= r m)
+      out
+      (let (((out1 !f32-vec) (dot-row-into-loop w a (fx* r row-bytes) 0 nb 0.0 0.0 out r)))
+        (gemv-loop w a (fx+ r 1) m nb row-bytes out1))))
+
+  ;; Layout-0 Q8_0 GEMV over m rows x nb blocks into caller-supplied affine output vector out[0..m).
+  (def q8-0-gemv! ((w u8-vec) (a u8-vec) (m i64) (nb i64) (out !f32-vec)) -> !f32-vec
+    (if (fx<= m 0)
+      out
+      (gemv-loop w a 0 m nb (fx* nb 34) out)))
+
+  ;; Layout-0 Q8_0 GEMV over m rows x nb blocks returning a fresh f32-vec of length m.
+  (def q8-0-gemv ((w u8-vec) (a u8-vec) (m i64) (nb i64)) -> f32-vec
+    (let (((out !f32-vec) (f32-vec-make (if (fx> m 0) m 0) 0.0)))
+      (q8-0-gemv! w a m nb out)))
+
+  ;; Unit-stride i32-vec dot loop over [i, n): recognized by Family-4 4-wide SIMD auto-vectorizer.
+  (def- isum-i32-loop ((wq i32-vec) (aq i32-vec) (i i64) (n i64) (acc i64)) -> i64
+    (if (fx>= i n)
+      acc
+      (isum-i32-loop wq aq (fx+ i 1) n (fx+ acc (fx* (i32-vec-ref wq i) (i32-vec-ref aq i))))))
+
+  ;; Exact i32 dot product over unpacked i32-vec lanes [off, off + n) (4-wide SIMD vectorized at -O2).
+  (def q8-0-block-isum-i32 ((wq i32-vec) (aq i32-vec) (off i64) (n i64)) -> i64
+    (isum-i32-loop wq aq off (fx+ off n) 0))
+
+  ;; Copy 32 signed int8 quants from raw[src..+32) into unpacked i32-vec dst[dst-off..+32).
+  (def- unpack-32-loop ((raw u8-vec) (src i64) (dst-off i64) (j i64) (dst !i32-vec)) -> !i32-vec
+    (if (fx>= j 32)
+      dst
+      (let (((d1 !i32-vec) (i32-vec-set dst (fx+ dst-off j) (s8 (u8-vec-ref raw (fx+ src j))))))
+        (unpack-32-loop raw src dst-off (fx+ j 1) d1))))
+
+  ;; Unpack nb Layout-0 blocks (stride blk-bytes, quant offset q-off) into signed i32-vec quants + scales.
+  (def- unpack-blocks-loop ((raw u8-vec) (base i64) (blk-bytes i64) (q-off i64) (b i64) (nb i64)
+                            (qs !i32-vec) (sc !i32-vec)) -> (pair i32-vec i32-vec)
+    (if (fx>= b nb)
+      (cons qs sc)
+      (let* ((off (fx+ base (fx* b blk-bytes)))
+             ((sc1 !i32-vec) (i32-vec-set sc b (u8-vec-u16-at raw off)))
+             ((qs1 !i32-vec) (unpack-32-loop raw (fx+ off q-off) (fx* b 32) 0 qs)))
+        (unpack-blocks-loop raw base blk-bytes q-off (fx+ b 1) nb qs1 sc1))))
+
+  ;; Unpack one Q8_0 row (nb blocks at w[w-base..)) into read-only i32-vec quants (32*nb) and scales (nb).
+  (def q8-0-unpack-q8-row! ((w u8-vec) (w-base i64) (nb i64) (qs !i32-vec) (sc !i32-vec))
+    -> (pair i32-vec i32-vec)
+    (unpack-blocks-loop w w-base 34 2 0 nb qs sc))
+
+  ;; Unpack one A8_32 activation vector (nb blocks at a[0..)) into read-only i32-vec quants and scales.
+  (def q8-0-unpack-a8-row! ((a u8-vec) (nb i64) (qs !i32-vec) (sc !i32-vec))
+    -> (pair i32-vec i32-vec)
+    (unpack-blocks-loop a 0 36 4 0 nb qs sc))
+
+  ;; Accumulate nb unpacked Q8_0/A8_32 blocks via the 4-wide SIMD i32-vec block dot + two-acc parity fold.
+  (def- dot-i32-loop ((wq i32-vec) (ws i32-vec) (aq i32-vec) (as i32-vec) (b i64) (nb i64)
+                      (acc0 f64) (acc1 f64) (tmp !f32-vec)) -> f64
+    (if (fx>= b nb)
+      (f32-vec-ref (f32-vec-set tmp 0 (f64+ acc0 acc1)) 0)
+      (let* ((off (fx* b 32))
+             (isum (isum-i32-loop wq aq off (fx+ off 32) 0))
+             (dw (f16-bits->f32 (i32-vec-ref ws b)))
+             (da (f16-bits->f32 (i32-vec-ref as b)))
+             (scale (f64* dw da))
+             ((t1 !f32-vec) (f32-vec-set tmp 0 (f64* (f64 isum) scale)))
+             (term (f32-vec-ref t1 0)))
+        (if (fx= (fxand b 1) 0)
+          (let* (((t2 !f32-vec) (f32-vec-set t1 0 (f64+ acc0 term)))
+                 (n0 (f32-vec-ref t2 0)))
+            (dot-i32-loop wq ws aq as (fx+ b 1) nb n0 acc1 t2))
+          (let* (((t2 !f32-vec) (f32-vec-set t1 0 (f64+ acc1 term)))
+                 (n1 (f32-vec-ref t2 0)))
+            (dot-i32-loop wq ws aq as (fx+ b 1) nb acc0 n1 t2))))))
+
+  ;; Bit-exact Q8_0 row dot over unpacked i32-vec quants and u16 scale vectors (4-wide SIMD inner loop).
+  (def q8-0-dot-row-i32 ((wq i32-vec) (ws i32-vec) (aq i32-vec) (as i32-vec) (nb i64)) -> f64
+    (if (fx<= nb 0)
+      0.0
+      (let (((tmp !f32-vec) (f32-vec-make 1 0.0)))
+        (dot-i32-loop wq ws aq as 0 nb 0.0 0.0 tmp))))
+
+  ;; Exact binary32 u32 bit pattern of q8-0-dot-row-i32.
+  (def q8-0-dot-row-i32-bits ((wq i32-vec) (ws i32-vec) (aq i32-vec) (as i32-vec) (nb i64)) -> i64
+    (q8-0-f32-bits (q8-0-dot-row-i32 wq ws aq as nb))))
