@@ -1,4 +1,4 @@
-% [Alien pure view (erlang) | 161 fns, 0 structs | 16 effectful]
+% [Alien pure view (erlang) | 182 fns, 0 structs | 16 effectful]
 -module(alien_mod).
 -export([xa_obj_parse_ver_parts/5, xa_obj_parse_ver/1, xa_obj_export_fn_names/2, xa_obj_export_c_syms/2, xa_obj_cb_fn_names/2, xa_air_prep_cmod_mt/7, xa_air_prep_cmod_mt_stash/8, xa_obj_rt_extra_roots/3, xa_obj_rt_extra_roots_opts/4, xa_obj_rt_roots_for/4, xa_obj_allowed_exts/1, xa_obj_allowed_exts_td/2, xa_obj_str_set_loop/2, xa_obj_extern_c_syms/2, xa_obj_check_exts/2, xa_obj_check_extern_collisions/2, xa_obj_x64_check_dup_labels/3, xa_obj_a64_check_dup_labels/3, xa_obj_pair_key_set/2, xa_obj_a64_label_set/2, xa_obj_init_rt_roots_for/2, xa_obj_init_rt_roots/1, xa_obj_resolve_fn_lbl/2, xa_obj_pick_entry_lbl/1, xa_obj_x64_compile_fns_td/7, xa_obj_x64_compile_fns_td_ir/8, xa_obj_x64_compile_rt_td/6, xa_obj_x64_compile_fns/5, xa_obj_flatten_irs_rev/2, xa_obj_x64_emit_tramps_td/5, xa_obj_x64_emit_tramps/4, xa_obj_x64_pro_r15/2, xa_obj_x64_epi_r15/1, xa_obj_x64_init_program_ir_opts/3, xa_obj_x64_init_program_ir/2, xa_obj_x64_collect_defs/2, xa_obj_x64_collect_exts/4, xa_obj_a64_compile_fns/6, xa_obj_a64_compile_fns_nhr/8, xa_obj_a64_emit_tramps_indexed/8, xa_obj_a64_emit_tramps_opts/6, xa_obj_a64_emit_tramps/5, xa_obj_a64_has_fn_p/2, xa_obj_a64_apple_pthread_swap/2, xa_obj_x64_android_pthread_swap/2, xa_obj_a64_darwin_main_roots/3, xa_obj_a64_strip_clone_loop/2, xa_obj_a64_rt_tramps_opts/5, xa_obj_a64_rt_tramps/2, xa_obj_norm_cb_params_loop/2, xa_obj_norm_cbs_for_x64_loop/2, xa_obj_sa_anchor_p/3, xa_obj_ir_insert_after/4, xa_obj_x64_standalone_cb_enter_ir/1, xa_obj_x64_sa_anchor_data/0, xa_obj_a64_sa_anchor_data/0, xa_obj_x64_sa_anchor_main/2, xa_obj_a64_sa_anchor_main/1, xa_obj_finish_x64/12, xa_obj_a64_jit_roots/2, xa_obj_a64_irs_label_set/2, xa_obj_a64_jit_syms/5, xa_obj_a64_build_ir/13, xa_obj_a64_build_bundle/7, xa_obj_finish_a64/14, xa_obj_last_slash_loop/3, xa_obj_path_basename/1, xa_obj_strip_trail_us/1, xa_obj_sanitize_modname_loop/4, xa_obj_path_comps_loop/4, xa_obj_drop_common/2, xa_obj_dotdot_loop/2, xa_obj_join_comps/2, xa_obj_abs_path_p/1, xa_obj_norm_dots_loop/2, xa_obj_abs_comps/2, xa_obj_modmap_hdr_ref/3, xa_obj_safe_cwd/0, xa_obj_modname_ok_p/1, xa_obj_modmap_name/2, xa_compile_air_obj_opts/15, xa_obj_prep_lmod/12, xa_obj_prep_lmod_fpc/13, xa_obj_wasm_no_simd_p/1, xa_obj_no_loop_vec_mod/1, xa_obj_no_loop_vec_fns/2, xa_obj_wasm_nosimd_check_cli/0, xa_obj_finish_isa/9, xa_compile_air_obj_opts_stash/16, xa_compile_air_obj_opts_ir/17, xa_compile_air_obj_opts_ir_fpc/18, xa_compile_air_obj/13, xa_obj_cli_after_dd/1, xa_cli_verify_ir_p/0, xa_obj_split_lines_loop/5, xa_obj_read_forms_loop/2, xa_obj_cli_parse/2, xa_obj_cli_parse_get/2, xa_obj_cli_wasm_pages/2, xa_obj_cli_wasm_opt/3, xa_obj_main_nursery_bytes/1, xa_obj_main_nursery_bytes_td/2, xa_compile_air_obj_cli/0, xa_umac_std_def_names/2, xa_umac_scratch_roots/3, xa_umac_scratch_shake/3, xa_mpm_reject/1, xa_mpm_head/1, xa_mpm_split_body/3, xa_mpm_macro_names/2, xa_mpm_chk_export_syms/2, xa_mpm_chk_headers/2, xa_mpm_export_set/2, xa_mpm_put_syms/2, xa_mpm_def_names/2, xa_mpm_chk_exports_kept/3, xa_mpm_chk_no_decls/1, xa_mpm_body_prep/1, xa_mpm_body_post/2, xa_mpm_flat_prep/1, xa_mpm_flat_post/2, xa_mpm_sym_set_loop/2, xa_mpm_chk_wave_syms_loop/2, xa_mpm_run_waves/3, xa_mpm_flatten/1, xa_mpm_mg_span/1, xa_mpm_digits_end/3, xa_mpm_canon_loop/4, xa_mpm_tokens_eq/2, xa_mpm_alpha_eq/2, xa_mpm_unwrap/2, xa_mpm_chk_mod_shape/2, xa_mpm_chk_deps/1, xa_mpm_butlast/2, xa_mpm_last/1, xa_expand_module_private_macros_source/1]).
 
@@ -482,7 +482,7 @@ xa_obj_x64_compile_fns_td_ir(Funcs, FnLblMap, DataMap, Cmod, RaTgt, Td, CheckP, 
         Acc
     ).
 
-%% Runtime object bodies inherit requirements derived from the full target runtime, never the shaken subset.
+%% Runtime object bodies inherit checked whole-runtime FP feature preconditions from the template shards.
 xa_obj_x64_compile_rt_td(Funcs, FnLblMap, DataMap, Cmod, RaTgt, Td) ->
     xa_obj_x64_compile_fns_td_loop(
         Funcs,
@@ -494,7 +494,7 @@ xa_obj_x64_compile_rt_td(Funcs, FnLblMap, DataMap, Cmod, RaTgt, Td) ->
         nil,
         xa_be_x64_compute_nogc_fns(Funcs),
         xa_be_x64_mk_nhr_ctx(Funcs, RaTgt),
-        xa_be_x64_fpx_preconds(al_car(xa_air_rt_full_mod_and_lbl_map(Td))),
+        xa_be_x64_fpx_user_table(),
         nil
     ).
 
@@ -1247,6 +1247,515 @@ xa_obj_a64_compact_stubs_live(Alts, RtFns, RefM, Seen, Acc) ->
             xa_obj_a64_compact_stubs_live(al_cdr(Alts), RtFns, RefM, Seen1, Next)
     end.
 
+%% True when any `(impl ...)` arm in `arms` names `"static"` (differs between static ELF and Linux .o).
+% local
+xa_obj_x64_impl_static_arm_p(Arms) ->
+    case (Arms =:= nil orelse Arms =:= []) of
+        true -> nil;
+        false -> case (al_pairp(al_car(Arms)) andalso
+            is_atom(al_car(al_car(Arms))) andalso
+            (string:lowercase(al_str(al_car(al_car(Arms)))) =:= "static")) of
+            true -> true;
+            false -> xa_obj_x64_impl_static_arm_p(al_cdr(Arms))
+        end
+    end.
+
+%% True when raw routine S-expression stack `stk` contains any `(impl ... (static ...))` arm.
+% local
+xa_obj_x64_has_static_impl_p(Stk) ->
+    case (Stk =:= nil orelse Stk =:= []) of
+        true -> nil;
+        false ->
+            X = al_car(Stk),
+            Rem = al_cdr(Stk),
+            case (not (is_list(X) andalso X =/= [])) of
+                true -> xa_obj_x64_has_static_impl_p(Rem);
+                false -> case (is_atom(al_car(X)) andalso
+                    (string:lowercase(al_str(al_car(X))) =:= "impl") andalso
+                    al_truthy(xa_obj_x64_impl_static_arm_p(al_cdr(X)))) of
+                    true -> true;
+                    false -> xa_obj_x64_has_static_impl_p([al_car(X) | al_cons(al_cdr(X), Rem)])
+                end
+            end
+    end.
+
+%% Partition shaken raw routines into template-linkable start offsets (no `(static ...)` impl arm) and live forms.
+% local
+xa_obj_x64_split_tmpl_rforms(Rforms, Tmpl, Cmod, KeptM, TmplRev, LiveRev) ->
+    case (Rforms =:= nil orelse Rforms =:= []) of
+        true -> [KeptM, lists:reverse(TmplRev), lists:reverse(LiveRev)];
+        false ->
+            F = al_car(Rforms),
+            Nm = xa_air_rt_routine_name(F),
+            Km1 = xa_sb_put(Nm, true, KeptM),
+            St = case al_truthy(xa_obj_x64_has_static_impl_p([F])) of
+                true -> nil;
+                false -> xa_air_m4b_tmpl_find(Tmpl, Nm, Cmod)
+            end,
+            case (not (St =:= nil orelse St =:= [])) of
+                true -> xa_obj_x64_split_tmpl_rforms(al_cdr(Rforms), Tmpl, Cmod, Km1, al_cons(St, TmplRev), LiveRev);
+                false -> xa_obj_x64_split_tmpl_rforms(al_cdr(Rforms), Tmpl, Cmod, Km1, TmplRev, al_cons(F, LiveRev))
+            end
+    end.
+
+%% Collect all label strings referenced by deferred rel32 entries in a template code accumulator `cacc`.
+% local
+xa_obj_x64_cacc_ref_lbls(Cacc, M) ->
+    case (Cacc =:= nil orelse Cacc =:= []) of
+        true -> M;
+        false ->
+            El = al_car(Cacc),
+            xa_obj_x64_cacc_ref_lbls(
+                al_cdr(Cacc),
+                case (is_list(El) andalso El =/= []) of
+                    true -> al_put(M, al_car(El), true);
+                    false -> M
+                end
+            )
+    end.
+
+%% Scan forward template code accumulator `cacc` for undefined external symbol references not in `def-m`.
+% local
+xa_obj_x64_cacc_collect_exts(Cacc, DefM, Seen, Acc) ->
+    case (Cacc =:= nil orelse Cacc =:= []) of
+        true -> lists:reverse(Acc);
+        false ->
+            El = al_car(Cacc),
+            case ((is_list(El) andalso El =/= []) andalso
+                is_list(al_car(El)) andalso
+                al_null(maps:get(al_car(El), DefM, nil)) andalso
+                al_null(maps:get(al_car(El), Seen, nil))) of
+                true ->
+                    xa_obj_x64_cacc_collect_exts(
+                        al_cdr(Cacc),
+                        DefM,
+                        al_put(Seen, al_car(El), true),
+                        al_cons(al_car(El), Acc)
+                    );
+                false -> xa_obj_x64_cacc_collect_exts(al_cdr(Cacc), DefM, Seen, Acc)
+            end
+    end.
+
+%% Check template-defined labels `sdefs` (`(lbl . off)`) against exported symbol watch set `watch`.
+% local
+xa_obj_x64_sdefs_check_dup(Sdefs, Watch, Seen) ->
+    case (Sdefs =:= nil orelse Sdefs =:= []) of
+        true -> Seen;
+        false ->
+            Lbl = al_car(al_car(Sdefs)),
+            case maps:is_key(Lbl, Watch) of
+                true ->
+                    case maps:is_key(Lbl, Seen) of
+                        true -> error(("FFI error: exported symbol " ++ (al_str(Lbl) ++ " collides with an internal symbol")));
+                        false -> xa_obj_x64_sdefs_check_dup(al_cdr(Sdefs), Watch, al_put(Seen, Lbl, true))
+                    end;
+                false -> xa_obj_x64_sdefs_check_dup(al_cdr(Sdefs), Watch, Seen)
+            end
+    end.
+
+%% Insert all labels defined in template `sdefs` (`(lbl . off)`) into defined-label map `m`.
+% local
+xa_obj_x64_sdefs_add_defs(Sdefs, M) ->
+    case (Sdefs =:= nil orelse Sdefs =:= []) of
+        true -> M;
+        false -> xa_obj_x64_sdefs_add_defs(al_cdr(Sdefs), al_put(M, al_car(al_car(Sdefs)), true))
+    end.
+
+%% Emit compact forwarding stubs using O(1) kept-name membership map `kept-m`.
+% local
+xa_obj_x64_compact_stubs_live_m(Alts, KeptM, RefM, Seen, Acc) ->
+    case (Alts =:= nil orelse Alts =:= []) of
+        true -> lists:reverse(Acc);
+        false ->
+            Edge = al_car(Alts),
+            Orig = al_car(Edge),
+            Alt = al_cdr(Edge),
+            EmitP = case (not al_truthy(xa_sb_has_p(Orig, Seen))) of
+                true ->
+                    case al_truthy(xa_sb_has_p(Orig, RefM)) of
+                        true ->
+                            case al_truthy(xa_sb_has_p(Alt, KeptM)) of
+                                true ->
+                                    (not al_truthy(xa_sb_has_p(Orig, KeptM)));
+                                false -> nil
+                            end;
+                        false -> nil
+                    end;
+                false -> nil
+            end,
+            Next = case al_truthy(EmitP) of
+                true -> [[7, Alt] | al_cons([0, Orig], Acc)];
+                false -> Acc
+            end,
+            Seen1 = case al_truthy(EmitP) of
+                true -> xa_sb_put(Orig, true, Seen);
+                false -> Seen
+            end,
+            xa_obj_x64_compact_stubs_live_m(al_cdr(Alts), KeptM, RefM, Seen1, Next)
+    end.
+
+%% Shift forward-ordered template definitions `sdefs` by `base`, checking duplicates in `text-m`.
+% local
+xa_obj_x64_shift_sdefs(Sdefs, Base, TextM, OrdRev) ->
+    case (Sdefs =:= nil orelse Sdefs =:= []) of
+        true -> al_cons(TextM, lists:reverse(OrdRev));
+        false ->
+            P = al_car(Sdefs),
+            Lbl = al_car(P),
+            Off = al_wrap((Base + al_cdr(P))),
+            case maps:is_key(Lbl, TextM) of
+                true -> error(("xa-emit-x64-obj-bundle: duplicate label definition: " ++ al_str(Lbl)));
+                false ->
+                    xa_obj_x64_shift_sdefs(
+                        al_cdr(Sdefs),
+                        Base,
+                        al_put(TextM, Lbl, Off),
+                        al_cons(al_cons(Lbl, Off), OrdRev)
+                    )
+            end
+    end.
+
+%% Append forward-ordered template chunks `cacc` at `base`, patching intra-.text rel32s and recording cross-section relocs.
+% local
+xa_obj_x64_emit_tmpl_cacc(Cacc, Base, TextM, DataM, BssM, ExtM, BytesAcc, RelsRev) ->
+    case (Cacc =:= nil orelse Cacc =:= []) of
+        true -> al_cons(BytesAcc, lists:reverse(RelsRev));
+        false ->
+            El = al_car(Cacc),
+            case (is_list(El) andalso El =/= []) of
+                true ->
+                    Lbl = al_car(El),
+                    AbsNext = al_wrap((Base + al_cdr(El))),
+                    PatchOff = al_wrap((AbsNext - 4)),
+                    case maps:is_key(Lbl, TextM) of
+                        true ->
+                            xa_obj_x64_emit_tmpl_cacc(
+                                al_cdr(Cacc),
+                                Base,
+                                TextM,
+                                DataM,
+                                BssM,
+                                ExtM,
+                                al_cons(xa_pk_u32(al_wrap((maps:get(Lbl, TextM, nil) - AbsNext))), BytesAcc),
+                                RelsRev
+                            );
+                        false ->
+                            Skind = xa_obj_x64_classify_lbl(Lbl, TextM, DataM, BssM, ExtM),
+                            Rk = case (Skind =:= ext) of
+                                true -> 'x64-plt32';
+                                false -> 'x64-pc32'
+                            end,
+                            xa_obj_x64_emit_tmpl_cacc(
+                                al_cdr(Cacc),
+                                Base,
+                                TextM,
+                                DataM,
+                                BssM,
+                                ExtM,
+                                al_cons(xa_pk_u32(0), BytesAcc),
+                                al_cons([PatchOff, Rk, Skind, Lbl, 0, AbsNext], RelsRev)
+                            )
+                    end;
+                false ->
+                    xa_obj_x64_emit_tmpl_cacc(
+                        al_cdr(Cacc),
+                        Base,
+                        TextM,
+                        DataM,
+                        BssM,
+                        ExtM,
+                        al_cons(El, BytesAcc),
+                        RelsRev
+                    )
+            end
+    end.
+
+%% Assemble a Linux x86-64 ELF64 ObjBundle splicing preassembled runtime template chunks at the end of `.text`.
+% local
+xa_obj_x64_emit_bundle_with_tmpl(CodeInsts, DataInsts, BssSize, GlobalDefs, ExtSyms, Opts, RtPos, RtSdefs, RtCacc) ->
+    Ncode = al_nth(2, xa_relax_code_chunk(xa_norm_insts(CodeInsts), 0, 0, nil)),
+    Ndata = xa_norm_insts(DataInsts),
+    Cp1 = xa_obj_x64_pass1(Ncode, 0, #{}, nil),
+    TextSz0 = al_nth(0, Cp1),
+    RtPad = xa_align16_pad(TextSz0),
+    RtBase = al_wrap((TextSz0 + RtPad)),
+    TextSz = al_wrap((RtBase + RtPos)),
+    Shifted = xa_obj_x64_shift_sdefs(lists:reverse(RtSdefs), RtBase, al_nth(1, Cp1), nil),
+    TextM = al_car(Shifted),
+    TextOrd = xa_append_fast(al_nth(2, Cp1), al_cdr(Shifted)),
+    Dp1 = xa_obj_x64_pass1(Ndata, 0, #{}, nil),
+    DataSz = al_nth(0, Dp1),
+    DataM = al_nth(1, Dp1),
+    DataOrd = al_nth(2, Dp1),
+    BssPairs0 = xa_obj_x64_opt_get(Opts, 'bss-labels', nil),
+    BssPairs = case al_null(assoc("xa_bss_base", BssPairs0)) of
+        true -> al_cons(al_cons("xa_bss_base", 0), BssPairs0);
+        false -> BssPairs0
+    end,
+    BssR = xa_obj_x64_index_bss(BssPairs, #{}, nil),
+    RtBssLabels = xa_obj_x64_opt_get(Opts, 'rt-bss-labels', nil),
+    BssM = xa_rt_bss_bind_labels(RtBssLabels, 0, al_car(BssR)),
+    BssSyms = xa_append_fast(al_cdr(BssR), xa_obj_x64_mk_sec_syms(RtBssLabels, bss, BssSize, obj, nil)),
+    ExtM = xa_obj_x64_str_set(ExtSyms, #{}),
+    TextSyms = xa_obj_x64_mk_sec_syms(TextOrd, text, TextSz, func, nil),
+    DataSyms = xa_obj_x64_mk_sec_syms(DataOrd, data, DataSz, obj, nil),
+    LocalDefs = (TextSyms ++ (DataSyms ++ BssSyms)),
+    SymM = xa_obj_x64_sym_map(LocalDefs, #{}),
+    GdefsResolved = xa_obj_x64_resolve_globals(GlobalDefs, SymM, nil),
+    Cp2 = xa_obj_x64_pass2_code(Ncode, 0, TextM, DataM, BssM, ExtM, nil, nil),
+    Tp2 = xa_obj_x64_emit_tmpl_cacc(
+        lists:reverse(RtCacc),
+        RtBase,
+        TextM,
+        DataM,
+        BssM,
+        ExtM,
+        xa_push_nops(RtPad, al_car(Cp2)),
+        nil
+    ),
+    TextBytes = xa_obj_chunks_str(al_car(Tp2)),
+    _Tchk = case (al_len(TextBytes) =:= TextSz) of
+        true -> true;
+        false -> error(("xa-obj-x64-emit-bundle-with-tmpl: text size mismatch: " ++ (al_str(al_len(TextBytes)) ++ (" vs " ++ al_str(TextSz)))))
+    end,
+    Dp2 = xa_obj_x64_pass2_data(Ndata, 0, TextM, DataM, BssM, ExtM, nil, nil),
+    DataBytes = xa_obj_chunks_str(al_car(Dp2)),
+    _Dchk = case (al_len(DataBytes) =:= DataSz) of
+        true -> true;
+        false -> error(("xa-obj-x64-emit-bundle-with-tmpl: data size mismatch: " ++ (al_str(al_len(DataBytes)) ++ (" vs " ++ al_str(DataSz)))))
+    end,
+    Tmap = xa_obj_map_num_trelocs(xa_append_fast(al_cdr(Cp2), al_cdr(Tp2)), TextM, DataM, #{}, nil, nil),
+    Dmap = xa_obj_map_num_drelocs(al_cdr(Dp2), TextM, DataM, al_nth(2, Tmap), al_nth(1, Tmap), nil),
+    LocalDefsAll = xa_append_fast(LocalDefs, lists:reverse(al_nth(1, Dmap))),
+    LibP = xa_obj_x64_opt_get(Opts, 'lib-p', nil),
+    LibPfx = xa_obj_x64_opt_get(Opts, 'lib-pfx', ""),
+    [
+        "x86-64",
+        "linux",
+        "elf64",
+        LibP,
+        LibPfx,
+        0,
+        0,
+        TextBytes,
+        DataBytes,
+        BssSize,
+        al_nth(0, Tmap),
+        al_nth(0, Dmap),
+        LocalDefsAll,
+        GdefsResolved,
+        ExtSyms
+    ].
+
+%% Hybrid template + live runtime compiler for Linux x86-64 `.o` builds: links all non-`(static ...)` routines
+%% directly from preassembled templates and lowers/compiles only the few target-divergent routines live.
+% local
+xa_obj_x64_compile_rt_hybrid(TgtDesc, URefs0, ExtraRoots, LinkMode, BcloRefs0, BcloTbl, Cmod0, Cmod2, RaTgt) ->
+    Raw = xa_air_rt_shaken_raw_from_refs_opts(TgtDesc, URefs0, ExtraRoots, LinkMode, nil),
+    RtModData = al_nth(0, Raw),
+    KeptRforms = al_nth(1, Raw),
+    Sigs = al_nth(2, Raw),
+    RtLblMap = al_nth(3, Raw),
+    Tmpl = xa_comp_tmpl_index(xa_air_m4b_tmpl_texts()),
+    Sp = xa_obj_x64_split_tmpl_rforms(KeptRforms, Tmpl, Cmod2, #{}, nil, nil),
+    KeptM = al_nth(0, Sp),
+    TmplStarts = al_nth(1, Sp),
+    LiveRforms = al_nth(2, Sp),
+    Tres = xa_comp_rt_tmpl_chunk_loop(TmplStarts, xa_cmod_xcmid(Cmod2), Cmod2, 0, nil, nil, true, nil, Tmpl),
+    Cmod2b = al_nth(0, Tres),
+    Tsst = al_nth(1, Tres),
+    RtPos = al_nth(0, Tsst),
+    RtCacc = al_nth(2, Tsst),
+    RtSdefs = al_nth(2, Tres),
+    RtBcloLists = al_nth(3, Tres),
+    LiveFns = case (LiveRforms =:= nil orelse LiveRforms =:= []) of
+        true -> nil;
+        false -> xa_air_rt_lower_routines(LiveRforms, TgtDesc, Sigs)
+    end,
+    RtDm = case (LiveFns =:= nil orelse LiveFns =:= []) of
+        true -> #{};
+        false -> xa_air_build_data_map_loop(RtModData, #{})
+    end,
+    Rr = case (LiveFns =:= nil orelse LiveFns =:= []) of
+        true -> [Cmod2b];
+        false -> xa_obj_x64_compile_rt_td(LiveFns, RtLblMap, RtDm, Cmod2b, RaTgt, TgtDesc)
+    end,
+    LiveBclos = case (LiveFns =:= nil orelse LiveFns =:= []) of
+        true -> nil;
+        false -> xa_air_rt_collect_bclo_refs(xa_air_mk_mod("xa_rt_live", nil, LiveFns, nil), nil)
+    end,
+    TmplBclos = xa_air_rt_bclo_refs_from_fn_lists(RtBcloLists, RtModData, Cmod0, BcloTbl),
+    BcloRefs1 = xa_air_m4b_merge_bclos(BcloRefs0, xa_air_m4b_merge_bclos(TmplBclos, LiveBclos)),
+    [al_car(Rr), al_cdr(Rr), BcloRefs1, KeptM, RtPos, RtSdefs, RtCacc, LiveFns].
+
+%% Finish a Linux x86-64 ELF64 `.o` using preassembled runtime templates for all non-divergent routines.
+% local
+xa_obj_finish_x64_tmpl(Cmod0, TopFn, FnLblMap, LibP, LibPfx, Exps, Exts, TgtDesc, NurseryBytes, RaTgt, BcloTbl, BcloRefs0, HasFfi, Cmod2, UIrs, ExpIr, CbIr, ExtraRoots, URefs0, ObjAlts, LinkMode, Cbs) ->
+    _ChkChain = case (xa_air_rt_target_chain("x86-64") =:= al_cons("static", xa_air_rt_target_chain("x86-64-linux"))) of
+        true -> nil;
+        false -> error("xa-obj-finish-x64-tmpl: x86-64 impl chain diverged")
+    end,
+    Hyb = xa_obj_x64_compile_rt_hybrid(
+        TgtDesc,
+        URefs0,
+        ExtraRoots,
+        LinkMode,
+        BcloRefs0,
+        BcloTbl,
+        Cmod0,
+        Cmod2,
+        RaTgt
+    ),
+    Cmod3 = al_nth(0, Hyb),
+    RtIrs = al_nth(1, Hyb),
+    BcloRefs1 = al_nth(2, Hyb),
+    KeptM = al_nth(3, Hyb),
+    RtPos = al_nth(4, Hyb),
+    RtSdefs = al_nth(5, Hyb),
+    RtCacc = al_nth(6, Hyb),
+    LiveFns = al_nth(7, Hyb),
+    Ipr = xa_obj_x64_init_program_ir_opts(Cmod3, TopFn, nil),
+    Modf = al_car(Ipr),
+    InitIr = al_cdr(Ipr),
+    BcloRefs = xa_air_m4b_merge_bclos(BcloRefs1, xa_air_rt_collect_bclo_refs(nil, Modf)),
+    TmplRefs = xa_obj_x64_cacc_ref_lbls(RtCacc, #{}),
+    LiveRefs = case (LiveFns =:= nil orelse LiveFns =:= []) of
+        true -> nil;
+        false -> xa_air_rt_shake_scan_mod_fns(LiveFns, nil)
+    end,
+    T0 = xa_air_m4b_tramp_clo_ir_opts(nil, nil),
+    T1 = xa_air_m4b_tramp_try_unwind_ir_td(
+        T0,
+        nil,
+        case LibP of AlOr_1 when AlOr_1 =/= nil, AlOr_1 =/= false -> AlOr_1; _ -> HasFfi end
+    ),
+    T2 = xa_air_m4b_tramp_par_sb_ir_td(T1, nil, nil),
+    T2b = case (maps:is_key("rt_crc32c_hw", TmplRefs) orelse
+        (not al_null(xa_air_rt_in_list_p("rt_crc32c_hw", URefs0))) orelse
+        (not al_null(xa_air_rt_in_list_p("rt_crc32c_hw", LiveRefs)))) of
+        true -> xa_rt_crc32c_hw_onto(T2);
+        false -> T2
+    end,
+    T3 = case (maps:is_key("rt_sha256_blocks_shani", TmplRefs) orelse
+        (not al_null(xa_air_rt_in_list_p("rt_sha256_blocks_shani", URefs0))) orelse
+        (not al_null(xa_air_rt_in_list_p("rt_sha256_blocks_shani", LiveRefs)))) of
+        true -> xa_air_m4b_tramp_shani_only_ir(T2b);
+        false -> T2b
+    end,
+    SaP = xa_obj_sa_anchor_p(LibP, Exps, Cbs),
+    CbEnterIr = case al_truthy(SaP) of
+        true -> xa_obj_x64_standalone_cb_enter_ir(nil);
+        false -> nil
+    end,
+    MainIr0 = case al_truthy(LibP) of
+        true -> nil;
+        false -> xa_be_x64_emit_x64_c_main_td(xa_obj_pick_entry_lbl(FnLblMap), TgtDesc, NurseryBytes)
+    end,
+    EntryIr = case al_truthy(LibP) of
+        true -> xa_be_x64_emit_lib_lifecycle_wrappers_td(LibPfx, TgtDesc);
+        false -> case al_truthy(SaP) of
+            true -> xa_obj_x64_sa_anchor_main(MainIr0, nil);
+            false -> MainIr0
+        end
+    end,
+    PthrIr = xa_be_x64_emit_pthread_start_tramp(SaP),
+    TrampBase0 = lists:reverse(T3),
+    TrampBase = case al_truthy(xa_rt_ffi_bmi2_needed_p(KeptM)) of
+        true -> xa_append_fast(TrampBase0, xa_rt_ffi_bmi2_x64_ir());
+        false -> TrampBase0
+    end,
+    Udata0 = xa_build_user_data_pooled(Modf),
+    Udata = case al_truthy(SaP) of
+        true -> xa_append_fast(Udata0, xa_obj_x64_sa_anchor_data());
+        false -> Udata0
+    end,
+    StubRefs = begin
+        _Th1 = xa_obj_x64_collect_ref_lbls(Udata, TmplRefs),
+        _Th2 = xa_obj_x64_collect_ref_lbls(EntryIr, _Th1),
+        _Th3 = xa_obj_x64_collect_ref_lbls(CbEnterIr, _Th2),
+        _Th4 = xa_obj_x64_collect_ref_lbls(ExpIr, _Th3),
+        _Th5 = xa_obj_x64_collect_ref_lbls(CbIr, _Th4),
+        _Th6 = xa_obj_x64_collect_ref_lbls(TrampBase, _Th5),
+        _Th7 = xa_obj_x64_collect_ref_lbls(PthrIr, _Th6),
+        _Th8 = xa_obj_x64_collect_ref_lbls(InitIr, _Th7),
+        _Th9 = xa_obj_x64_irs_collect_ref_lbls(RtIrs, _Th8),
+        xa_obj_x64_irs_collect_ref_lbls(UIrs, _Th9)
+    end,
+    Cstubs = xa_obj_x64_compact_stubs_live_m(ObjAlts, KeptM, StubRefs, #{}, nil),
+    CodeAll = xa_obj_flatten_irs_rev(
+        [
+            EntryIr,
+            CbEnterIr,
+            ExpIr,
+            CbIr,
+            xa_append_fast(TrampBase, Cstubs),
+            PthrIr,
+            xa_obj_flatten_irs_rev(RtIrs, nil),
+            xa_obj_flatten_irs_rev(UIrs, nil),
+            InitIr
+        ],
+        nil
+    ),
+    Ncode = xa_norm_insts(CodeAll),
+    LiveLbls = xa_obj_x64_collect_ref_lbls(Ncode, xa_obj_x64_collect_ref_lbls(Udata, TmplRefs)),
+    RtBase = xa_air_m4b_rt_data_shaken(BcloRefs, nil, LiveLbls),
+    RtPal = xa_obj_x64_shake_pal_data(xa_air_m4b_rt_data_pal_for(TgtDesc), LiveLbls, nil, nil, nil),
+    RtSplit = xa_rt_bss_split(xa_append_fast(RtBase, RtPal), 0, 49),
+    RtBssLabels = al_cdr(al_cdr(RtSplit)),
+    Ndata = xa_norm_insts(xa_append_fast(al_car(RtSplit), Udata)),
+    Watch = xa_obj_str_set_loop(
+        case al_truthy(LibP) of
+            true -> xa_ffi_lifecycle_names(LibPfx);
+            false -> ["main"]
+        end,
+        xa_obj_str_set_loop(xa_obj_export_c_syms(Exps, nil), #{})
+    ),
+    _Dup = xa_obj_x64_sdefs_check_dup(
+        RtSdefs,
+        Watch,
+        xa_obj_x64_check_dup_labels(Ndata, Watch, xa_obj_x64_check_dup_labels(Ncode, Watch, #{}))
+    ),
+    DefM = begin
+        _Th1_1 = al_put(#{}, "xa_bss_base", true),
+        _Th2_1 = xa_rt_bss_bind_labels(RtBssLabels, 0, _Th1_1),
+        _Th3_1 = xa_obj_x64_collect_defs(Ncode, _Th2_1),
+        _Th4_1 = xa_obj_x64_collect_defs(Ndata, _Th3_1),
+        xa_obj_x64_sdefs_add_defs(RtSdefs, _Th4_1)
+    end,
+    _Xcol = xa_obj_check_extern_collisions(Exts, DefM),
+    ExtSyms0 = xa_obj_x64_collect_exts(Ncode, DefM, #{}, nil),
+    ExtSyms = xa_append_fast(
+        ExtSyms0,
+        xa_obj_x64_cacc_collect_exts(lists:reverse(RtCacc), DefM, xa_obj_str_set_loop(ExtSyms0, #{}), nil)
+    ),
+    _Xchk = xa_obj_check_exts(ExtSyms, xa_obj_allowed_exts_td(Exts, TgtDesc)),
+    ExpCsyms = xa_obj_export_c_syms(Exps, nil),
+    Gdefs = case al_truthy(LibP) of
+        true -> xa_append_fast(xa_ffi_lifecycle_names(LibPfx), ExpCsyms);
+        false -> al_cons("main", ExpCsyms)
+    end,
+    Bopts = [
+        al_cons('lib-p', LibP),
+        al_cons('lib-pfx', case is_list(LibPfx) of
+            true -> LibPfx;
+            false -> ""
+        end),
+        al_cons('rt-bss-labels', RtBssLabels),
+        al_cons(target, TgtDesc)
+    ],
+    Bundle = xa_obj_x64_emit_bundle_with_tmpl(
+        Ncode,
+        Ndata,
+        al_car(al_cdr(RtSplit)),
+        Gdefs,
+        ExtSyms,
+        Bopts,
+        RtPos,
+        RtSdefs,
+        RtCacc
+    ),
+    xa_obj_elf_emit(Bundle).
+
 %% Emit x86-64 relocatable ELF64 or PE/COFF .obj bytes from prepared cmod, user lmod, and target options.
 xa_obj_finish_x64(Cmod0, Lmod, TopFn, FnLblMap, DataMap, LibP, LibPfx, Exps, Exts, TgtDesc, NurseryBytes, CheckP) ->
     TcR15P = case (not (TgtDesc =:= nil orelse TgtDesc =:= [])) of
@@ -1316,174 +1825,206 @@ xa_obj_finish_x64(Cmod0, Lmod, TopFn, FnLblMap, DataMap, LibP, LibPfx, Exps, Ext
     false -> compact
 end, ObjAlts)
     end,
-    RtPr = xa_air_rt_shaken_mod_and_lbl_map_mode(TgtDesc, Lmod, ExtraRoots, nil, LinkMode),
-    RtMod = al_car(RtPr),
-    RtLblMap = al_cdr(RtPr),
-    BcloRefs1 = xa_air_m4b_merge_bclos(BcloRefs0, xa_air_rt_collect_bclo_refs(RtMod, Cmod0)),
-    RtModData = xa_air_mod_data(RtMod),
-    RtDm = xa_air_build_data_map_loop(RtModData, #{}),
-    Pswap = xa_obj_x64_android_pthread_swap(
-        case (not (TgtDesc =:= nil orelse TgtDesc =:= [])) of
-            true ->
-                xa_tgt_android_p(TgtDesc);
-            false -> nil
-        end,
-        xa_air_mod_funcs(RtMod)
-    ),
-    Rr = xa_obj_x64_compile_rt_td(al_car(Pswap), RtLblMap, RtDm, Cmod2, RaTgt, TgtDesc),
-    Cmod3 = al_car(Rr),
-    RtIrs = al_cdr(Rr),
-    Ipr = xa_obj_x64_init_program_ir_opts(Cmod3, TopFn, TcR15P),
-    Modf = al_car(Ipr),
-    InitIr = al_cdr(Ipr),
-    BcloRefs = xa_air_m4b_merge_bclos(BcloRefs1, xa_air_rt_collect_bclo_refs(nil, Modf)),
-    T0 = xa_air_m4b_tramp_clo_ir_opts(nil, TcR15P),
-    T1 = xa_air_m4b_tramp_try_unwind_ir_td(
-        T0,
-        TcR15P,
-        case LibP of AlOr_1 when AlOr_1 =/= nil, AlOr_1 =/= false -> AlOr_1; _ -> HasFfi end
-    ),
-    T2 = xa_air_m4b_tramp_par_sb_ir_td(
-        T1,
-        TcR15P,
-        case (not (TgtDesc =:= nil orelse TgtDesc =:= [])) of
-            true ->
-                xa_tgt_android_p(TgtDesc);
-            false -> nil
-        end
-    ),
-    TRefs = case al_truthy(UsesJitP) of
-        true -> nil;
-        false -> xa_obj_x64_rt_refs(Lmod, RtMod)
-    end,
-    T2b = case (al_truthy(UsesJitP) orelse (not al_null(xa_air_rt_in_list_p("rt_crc32c_hw", TRefs)))) of
-        true -> xa_rt_crc32c_hw_onto(T2);
-        false -> T2
-    end,
-    T3 = case (al_truthy(UsesJitP) orelse (not al_null(xa_air_rt_in_list_p("rt_sha256_blocks_shani", TRefs)))) of
-        true -> xa_air_m4b_tramp_shani_only_ir(T2b);
-        false -> T2b
-    end,
-    SaP = xa_obj_sa_anchor_p(LibP, Exps, Cbs),
-    CbEnterIr = case al_truthy(SaP) of
-        true -> xa_obj_x64_standalone_cb_enter_ir(case TcR15P of AlOr_2 when AlOr_2 =/= nil, AlOr_2 =/= false -> AlOr_2; _ -> Win64P end);
-        false -> nil
-    end,
-    MainIr0 = case al_truthy(LibP) of
-        true -> nil;
-        false -> xa_be_x64_emit_x64_c_main_td(xa_obj_pick_entry_lbl(FnLblMap), TgtDesc, NurseryBytes)
-    end,
-    EntryIr = case al_truthy(LibP) of
-        true -> xa_be_x64_emit_lib_lifecycle_wrappers_td(LibPfx, TgtDesc);
-        false -> case al_truthy(SaP) of
-            true -> xa_obj_x64_sa_anchor_main(
-                MainIr0,
-                case TcR15P of AlOr_3 when AlOr_3 =/= nil, AlOr_3 =/= false -> AlOr_3; _ -> Win64P end
+    case ((not al_truthy(TcR15P)) andalso
+        (not al_truthy(Win64P)) andalso
+        (not al_truthy(UsesJitP)) andalso
+        ((TgtDesc =:= nil orelse TgtDesc =:= []) orelse (xa_tgt_name(TgtDesc) =:= "x86-64-linux")) andalso
+        al_truthy(xa_air_m4b_tmpl_have_p())) of
+        true ->
+            xa_obj_finish_x64_tmpl(
+                Cmod0,
+                TopFn,
+                FnLblMap,
+                LibP,
+                LibPfx,
+                Exps,
+                Exts,
+                TgtDesc,
+                NurseryBytes,
+                RaTgt,
+                BcloTbl,
+                BcloRefs0,
+                HasFfi,
+                Cmod2,
+                UIrs,
+                ExpIr,
+                CbIr,
+                ExtraRoots,
+                URefs0,
+                ObjAlts,
+                LinkMode,
+                Cbs
             );
-            false -> MainIr0
-        end
-    end,
-    PthrIr = case (al_truthy(TcR15P) orelse al_truthy(Win64P)) of
-        true -> nil;
-        false -> xa_be_x64_emit_pthread_start_tramp(SaP)
-    end,
-    TrampBase0 = xa_append_fast(lists:reverse(T3), al_cdr(Pswap)),
-    TrampBase = case ((not al_truthy(Win64P)) andalso
-        al_truthy(xa_rt_ffi_bmi2_needed_p_fns(xa_air_mod_funcs(RtMod)))) of
-        true -> xa_append_fast(TrampBase0, xa_rt_ffi_bmi2_x64_ir());
-        false -> TrampBase0
-    end,
-    Udata0 = xa_build_user_data_pooled(Modf),
-    Udata = case al_truthy(SaP) of
-        true -> xa_append_fast(Udata0, xa_obj_x64_sa_anchor_data());
-        false -> Udata0
-    end,
-    StubRefs = case al_truthy(UsesJitP) of
-        true -> nil;
         false ->
-            _Th1 = xa_obj_x64_collect_ref_lbls(Udata, #{}),
-            _Th2 = xa_obj_x64_collect_ref_lbls(EntryIr, _Th1),
-            _Th3 = xa_obj_x64_collect_ref_lbls(CbEnterIr, _Th2),
-            _Th4 = xa_obj_x64_collect_ref_lbls(ExpIr, _Th3),
-            _Th5 = xa_obj_x64_collect_ref_lbls(CbIr, _Th4),
-            _Th6 = xa_obj_x64_collect_ref_lbls(TrampBase, _Th5),
-            _Th7 = xa_obj_x64_collect_ref_lbls(PthrIr, _Th6),
-            _Th8 = xa_obj_x64_collect_ref_lbls(InitIr, _Th7),
-            _Th9 = xa_obj_x64_irs_collect_ref_lbls(RtIrs, _Th8),
-            xa_obj_x64_irs_collect_ref_lbls(UIrs, _Th9)
-    end,
-    Cstubs = case al_truthy(UsesJitP) of
-        true -> nil;
-        false -> xa_obj_x64_compact_stubs_live(ObjAlts, xa_air_mod_funcs(RtMod), StubRefs, #{}, nil)
-    end,
-    CodeAll = xa_obj_flatten_irs_rev(
-        [
-            EntryIr,
-            CbEnterIr,
-            ExpIr,
-            CbIr,
-            xa_append_fast(TrampBase, Cstubs),
-            PthrIr,
-            xa_obj_flatten_irs_rev(RtIrs, nil),
-            xa_obj_flatten_irs_rev(UIrs, nil),
-            InitIr
-        ],
-        nil
-    ),
-    Ncode = xa_norm_insts(CodeAll),
-    LiveLbls = case al_truthy(UsesJitP) of
-        true -> nil;
-        false -> xa_obj_x64_collect_ref_lbls(Ncode, xa_obj_x64_collect_ref_lbls(Udata, #{}))
-    end,
-    RtBase = case al_truthy(UsesJitP) of
-        true -> xa_air_m4b_rt_data_opts(BcloRefs, nil);
-        false -> xa_air_m4b_rt_data_shaken(BcloRefs, nil, LiveLbls)
-    end,
-    RtPal0 = xa_air_m4b_rt_data_pal_for(TgtDesc),
-    RtPal = case al_truthy(UsesJitP) of
-        true -> RtPal0;
-        false -> xa_obj_x64_shake_pal_data(RtPal0, LiveLbls, nil, nil, nil)
-    end,
-    RtSplit = xa_rt_bss_split(xa_append_fast(RtBase, RtPal), 0, 49),
-    RtBssLabels = al_cdr(al_cdr(RtSplit)),
-    Ndata = xa_norm_insts(xa_append_fast(al_car(RtSplit), Udata)),
-    Watch = xa_obj_str_set_loop(
-        case al_truthy(LibP) of
-            true -> xa_ffi_lifecycle_names(LibPfx);
-            false -> ["main"]
-        end,
-        xa_obj_str_set_loop(xa_obj_export_c_syms(Exps, nil), #{})
-    ),
-    _Dup = xa_obj_x64_check_dup_labels(Ndata, Watch, xa_obj_x64_check_dup_labels(Ncode, Watch, #{})),
-    DefM = begin
-        _Th1_1 = al_put(#{}, "xa_bss_base", true),
-        _Th2_1 = xa_rt_bss_bind_labels(RtBssLabels, 0, _Th1_1),
-        _Th3_1 = xa_obj_x64_collect_defs(Ncode, _Th2_1),
-        xa_obj_x64_collect_defs(Ndata, _Th3_1)
-    end,
-    _Xcol = xa_obj_check_extern_collisions(Exts, DefM),
-    ExtSyms = xa_obj_x64_collect_exts(Ncode, DefM, #{}, nil),
-    _Xchk = xa_obj_check_exts(ExtSyms, xa_obj_allowed_exts_td(Exts, TgtDesc)),
-    ExpCsyms = xa_obj_export_c_syms(Exps, nil),
-    Gdefs = case al_truthy(LibP) of
-        true -> xa_append_fast(xa_ffi_lifecycle_names(LibPfx), ExpCsyms);
-        false -> al_cons("main", ExpCsyms)
-    end,
-    Bopts = [
-        al_cons('lib-p', LibP),
-        al_cons('lib-pfx', case is_list(LibPfx) of
-            true -> LibPfx;
-            false -> ""
-        end),
-        al_cons('rt-bss-labels', RtBssLabels),
-        al_cons('tc-r15', TcR15P),
-        al_cons(win64, Win64P),
-        al_cons(target, TgtDesc)
-    ],
-    Bundle = xa_emit_x64_obj_bundle_opts(Ncode, Ndata, al_car(al_cdr(RtSplit)), Gdefs, ExtSyms, Bopts),
-    case ((not (TgtDesc =:= nil orelse TgtDesc =:= [])) andalso al_truthy(xa_tgt_coff_p(TgtDesc))) of
-        true -> xa_obj_coff_emit(Bundle);
-        false -> xa_obj_elf_emit(Bundle)
+            RtPr = xa_air_rt_shaken_mod_and_lbl_map_mode(TgtDesc, Lmod, ExtraRoots, nil, LinkMode),
+            RtMod = al_car(RtPr),
+            RtLblMap = al_cdr(RtPr),
+            BcloRefs1 = xa_air_m4b_merge_bclos(BcloRefs0, xa_air_rt_collect_bclo_refs(RtMod, Cmod0)),
+            RtModData = xa_air_mod_data(RtMod),
+            RtDm = xa_air_build_data_map_loop(RtModData, #{}),
+            Pswap = xa_obj_x64_android_pthread_swap(
+                case (not (TgtDesc =:= nil orelse TgtDesc =:= [])) of
+                    true ->
+                        xa_tgt_android_p(TgtDesc);
+                    false -> nil
+                end,
+                xa_air_mod_funcs(RtMod)
+            ),
+            Rr = xa_obj_x64_compile_rt_td(al_car(Pswap), RtLblMap, RtDm, Cmod2, RaTgt, TgtDesc),
+            Cmod3 = al_car(Rr),
+            RtIrs = al_cdr(Rr),
+            Ipr = xa_obj_x64_init_program_ir_opts(Cmod3, TopFn, TcR15P),
+            Modf = al_car(Ipr),
+            InitIr = al_cdr(Ipr),
+            BcloRefs = xa_air_m4b_merge_bclos(BcloRefs1, xa_air_rt_collect_bclo_refs(nil, Modf)),
+            T0 = xa_air_m4b_tramp_clo_ir_opts(nil, TcR15P),
+            T1 = xa_air_m4b_tramp_try_unwind_ir_td(
+                T0,
+                TcR15P,
+                case LibP of AlOr_1 when AlOr_1 =/= nil, AlOr_1 =/= false -> AlOr_1; _ -> HasFfi end
+            ),
+            T2 = xa_air_m4b_tramp_par_sb_ir_td(
+                T1,
+                TcR15P,
+                case (not (TgtDesc =:= nil orelse TgtDesc =:= [])) of
+                    true ->
+                        xa_tgt_android_p(TgtDesc);
+                    false -> nil
+                end
+            ),
+            TRefs = case al_truthy(UsesJitP) of
+                true -> nil;
+                false -> xa_obj_x64_rt_refs(Lmod, RtMod)
+            end,
+            T2b = case (al_truthy(UsesJitP) orelse (not al_null(xa_air_rt_in_list_p("rt_crc32c_hw", TRefs)))) of
+                true -> xa_rt_crc32c_hw_onto(T2);
+                false -> T2
+            end,
+            T3 = case (al_truthy(UsesJitP) orelse (not al_null(xa_air_rt_in_list_p("rt_sha256_blocks_shani", TRefs)))) of
+                true -> xa_air_m4b_tramp_shani_only_ir(T2b);
+                false -> T2b
+            end,
+            SaP = xa_obj_sa_anchor_p(LibP, Exps, Cbs),
+            CbEnterIr = case al_truthy(SaP) of
+                true -> xa_obj_x64_standalone_cb_enter_ir(case TcR15P of AlOr_2 when AlOr_2 =/= nil, AlOr_2 =/= false -> AlOr_2; _ -> Win64P end);
+                false -> nil
+            end,
+            MainIr0 = case al_truthy(LibP) of
+                true -> nil;
+                false -> xa_be_x64_emit_x64_c_main_td(xa_obj_pick_entry_lbl(FnLblMap), TgtDesc, NurseryBytes)
+            end,
+            EntryIr = case al_truthy(LibP) of
+                true -> xa_be_x64_emit_lib_lifecycle_wrappers_td(LibPfx, TgtDesc);
+                false -> case al_truthy(SaP) of
+                    true -> xa_obj_x64_sa_anchor_main(
+                        MainIr0,
+                        case TcR15P of AlOr_3 when AlOr_3 =/= nil, AlOr_3 =/= false -> AlOr_3; _ -> Win64P end
+                    );
+                    false -> MainIr0
+                end
+            end,
+            PthrIr = case (al_truthy(TcR15P) orelse al_truthy(Win64P)) of
+                true -> nil;
+                false -> xa_be_x64_emit_pthread_start_tramp(SaP)
+            end,
+            TrampBase0 = xa_append_fast(lists:reverse(T3), al_cdr(Pswap)),
+            TrampBase = case ((not al_truthy(Win64P)) andalso
+                al_truthy(xa_rt_ffi_bmi2_needed_p_fns(xa_air_mod_funcs(RtMod)))) of
+                true -> xa_append_fast(TrampBase0, xa_rt_ffi_bmi2_x64_ir());
+                false -> TrampBase0
+            end,
+            Udata0 = xa_build_user_data_pooled(Modf),
+            Udata = case al_truthy(SaP) of
+                true -> xa_append_fast(Udata0, xa_obj_x64_sa_anchor_data());
+                false -> Udata0
+            end,
+            StubRefs = case al_truthy(UsesJitP) of
+                true -> nil;
+                false ->
+                    _Th1 = xa_obj_x64_collect_ref_lbls(Udata, #{}),
+                    _Th2 = xa_obj_x64_collect_ref_lbls(EntryIr, _Th1),
+                    _Th3 = xa_obj_x64_collect_ref_lbls(CbEnterIr, _Th2),
+                    _Th4 = xa_obj_x64_collect_ref_lbls(ExpIr, _Th3),
+                    _Th5 = xa_obj_x64_collect_ref_lbls(CbIr, _Th4),
+                    _Th6 = xa_obj_x64_collect_ref_lbls(TrampBase, _Th5),
+                    _Th7 = xa_obj_x64_collect_ref_lbls(PthrIr, _Th6),
+                    _Th8 = xa_obj_x64_collect_ref_lbls(InitIr, _Th7),
+                    _Th9 = xa_obj_x64_irs_collect_ref_lbls(RtIrs, _Th8),
+                    xa_obj_x64_irs_collect_ref_lbls(UIrs, _Th9)
+            end,
+            Cstubs = case al_truthy(UsesJitP) of
+                true -> nil;
+                false -> xa_obj_x64_compact_stubs_live(ObjAlts, xa_air_mod_funcs(RtMod), StubRefs, #{}, nil)
+            end,
+            CodeAll = xa_obj_flatten_irs_rev(
+                [
+                    EntryIr,
+                    CbEnterIr,
+                    ExpIr,
+                    CbIr,
+                    xa_append_fast(TrampBase, Cstubs),
+                    PthrIr,
+                    xa_obj_flatten_irs_rev(RtIrs, nil),
+                    xa_obj_flatten_irs_rev(UIrs, nil),
+                    InitIr
+                ],
+                nil
+            ),
+            Ncode = xa_norm_insts(CodeAll),
+            LiveLbls = case al_truthy(UsesJitP) of
+                true -> nil;
+                false -> xa_obj_x64_collect_ref_lbls(Ncode, xa_obj_x64_collect_ref_lbls(Udata, #{}))
+            end,
+            RtBase = case al_truthy(UsesJitP) of
+                true -> xa_air_m4b_rt_data_opts(BcloRefs, nil);
+                false -> xa_air_m4b_rt_data_shaken(BcloRefs, nil, LiveLbls)
+            end,
+            RtPal0 = xa_air_m4b_rt_data_pal_for(TgtDesc),
+            RtPal = case al_truthy(UsesJitP) of
+                true -> RtPal0;
+                false -> xa_obj_x64_shake_pal_data(RtPal0, LiveLbls, nil, nil, nil)
+            end,
+            RtSplit = xa_rt_bss_split(xa_append_fast(RtBase, RtPal), 0, 49),
+            RtBssLabels = al_cdr(al_cdr(RtSplit)),
+            Ndata = xa_norm_insts(xa_append_fast(al_car(RtSplit), Udata)),
+            Watch = xa_obj_str_set_loop(
+                case al_truthy(LibP) of
+                    true -> xa_ffi_lifecycle_names(LibPfx);
+                    false -> ["main"]
+                end,
+                xa_obj_str_set_loop(xa_obj_export_c_syms(Exps, nil), #{})
+            ),
+            _Dup = xa_obj_x64_check_dup_labels(Ndata, Watch, xa_obj_x64_check_dup_labels(Ncode, Watch, #{})),
+            DefM = begin
+                _Th1_1 = al_put(#{}, "xa_bss_base", true),
+                _Th2_1 = xa_rt_bss_bind_labels(RtBssLabels, 0, _Th1_1),
+                _Th3_1 = xa_obj_x64_collect_defs(Ncode, _Th2_1),
+                xa_obj_x64_collect_defs(Ndata, _Th3_1)
+            end,
+            _Xcol = xa_obj_check_extern_collisions(Exts, DefM),
+            ExtSyms = xa_obj_x64_collect_exts(Ncode, DefM, #{}, nil),
+            _Xchk = xa_obj_check_exts(ExtSyms, xa_obj_allowed_exts_td(Exts, TgtDesc)),
+            ExpCsyms = xa_obj_export_c_syms(Exps, nil),
+            Gdefs = case al_truthy(LibP) of
+                true -> xa_append_fast(xa_ffi_lifecycle_names(LibPfx), ExpCsyms);
+                false -> al_cons("main", ExpCsyms)
+            end,
+            Bopts = [
+                al_cons('lib-p', LibP),
+                al_cons('lib-pfx', case is_list(LibPfx) of
+                    true -> LibPfx;
+                    false -> ""
+                end),
+                al_cons('rt-bss-labels', RtBssLabels),
+                al_cons('tc-r15', TcR15P),
+                al_cons(win64, Win64P),
+                al_cons(target, TgtDesc)
+            ],
+            Bundle = xa_emit_x64_obj_bundle_opts(Ncode, Ndata, al_car(al_cdr(RtSplit)), Gdefs, ExtSyms, Bopts),
+            case ((not (TgtDesc =:= nil orelse TgtDesc =:= [])) andalso al_truthy(xa_tgt_coff_p(TgtDesc))) of
+                true -> xa_obj_coff_emit(Bundle);
+                false -> xa_obj_elf_emit(Bundle)
+            end
     end.
 
 %% Shaker roots for a JIT host object: the JIT CLI entry points, every `rt_jit_symtab` candidate and the target of
@@ -1521,6 +2062,196 @@ xa_obj_a64_jit_syms(UsesJitP, RtLblMap, TrampIr, RtIrs, RtData0) ->
             end,
             xa_air_rt_filter_defined_syms(xa_air_rt_jit_syms_from(RtLblMap), DefLbls, nil);
         false -> nil
+    end.
+
+%% Drop the fallback `rt_pal_pthread_trampoline` raw routine form when Apple/Android substitutes the machine trampoline.
+% local
+xa_obj_a64_drop_rform(Rforms, Nm, Acc) ->
+    case (Rforms =:= nil orelse Rforms =:= []) of
+        true -> lists:reverse(Acc);
+        false ->
+            F = al_car(Rforms),
+            xa_obj_a64_drop_rform(
+                al_cdr(Rforms),
+                Nm,
+                case (xa_air_rt_routine_name(F) =:= Nm) of
+                    true -> Acc;
+                    false -> al_cons(F, Acc)
+                end
+            )
+    end.
+
+%% Raw-form twin of `xa-obj-a64-apple-pthread-swap`, returning `(rforms . extra-tramp-ir)`.
+% local
+xa_obj_a64_apple_pthread_swap_rforms(PthreadP, Rforms, NamesM) ->
+    case (al_truthy(PthreadP) andalso al_truthy(xa_sb_has_p("rt_pal_pthread_trampoline", NamesM))) of
+        true -> al_cons(xa_obj_a64_drop_rform(Rforms, "rt_pal_pthread_trampoline", nil), xa_air_rt_pal_a64_pthread_tramp_ir());
+        false -> [Rforms]
+    end.
+
+%% Fused parallel worker: lower one raw runtime slice for `tgt-desc` and compile it to AArch64 IR lists.
+% local
+xa_obj_a64_par_rt_chunk(Task) ->
+    BaseId = al_nth(0, Task),
+    Rforms = al_nth(1, Task),
+    TgtDesc = al_nth(2, Task),
+    Sigs = al_nth(3, Task),
+    RtLblMap = al_nth(4, Task),
+    RtDm = al_nth(5, Task),
+    Cmodw = xa_be_a64_cmod_chunk_init(al_nth(6, Task), BaseId),
+    Fns = xa_air_rt_lower_routines(Rforms, TgtDesc, Sigs),
+    Rr = xa_obj_a64_compile_fns(Fns, RtLblMap, RtDm, Cmodw, xa_air_ra_target_a64(), nil),
+    [al_cdr(Rr), al_car(Rr)].
+
+%% Build vector of fused AArch64 runtime worker tasks from round-robin buckets `bmap`.
+% local
+xa_obj_a64_build_rt_tasks(Bmap, K, Nworkers, Id0, IdStep, TgtDesc, Sigs, RtLblMap, RtDm, Cmodw, Acc) ->
+    case (K >= Nworkers) of
+        true -> xa_air_list_to_vec(lists:reverse(Acc));
+        false ->
+            Task = [
+                (Id0 + ((K + 1) * IdStep)),
+                lists:reverse(xa_sb_get_val(K, Bmap)),
+                TgtDesc,
+                Sigs,
+                RtLblMap,
+                RtDm,
+                Cmodw
+            ],
+            xa_obj_a64_build_rt_tasks(
+                Bmap,
+                al_wrap((K + 1)),
+                Nworkers,
+                Id0,
+                IdStep,
+                TgtDesc,
+                Sigs,
+                RtLblMap,
+                RtDm,
+                Cmodw,
+                al_cons(Task, Acc)
+            )
+    end.
+
+%% Merge parallel AArch64 runtime IR chunks and cmod intern pools in deterministic worker order.
+% local
+xa_obj_a64_merge_rt_res(ResVec, Idx, N, Cmod, NewId, IrsAcc, Syms, Symord, Strs, Strord, Bigs, Bigord, Quos, Data) ->
+    case (Idx >= N) of
+        true -> al_cons(xa_be_a64_cmod_merge_final(Cmod, NewId, Syms, Symord, Strs, Strord, Bigs, Bigord, Quos, Data), IrsAcc);
+        false ->
+            Pl = al_at(ResVec, Idx),
+            Cm = al_nth(1, Pl),
+            Csymord = xa_cmod_xcmsymord(Cm),
+            Cstrord = xa_cmod_xcmstrord(Cm),
+            Cbigord = xa_cmod_xcmbigord(Cm),
+            xa_obj_a64_merge_rt_res(
+                ResVec,
+                al_wrap((Idx + 1)),
+                N,
+                Cmod,
+                NewId,
+                xa_append_fast(al_nth(0, Pl), IrsAcc),
+                xa_be_a64_par_merge_intern(Csymord, Syms),
+                xa_append_fast(Csymord, Symord),
+                xa_be_a64_par_merge_intern(Cstrord, Strs),
+                xa_append_fast(Cstrord, Strord),
+                xa_be_a64_par_merge_intern(Cbigord, Bigs),
+                xa_append_fast(Cbigord, Bigord),
+                xa_append_fast(xa_cmod_xcmquos(Cm), Quos),
+                xa_append_fast(xa_cmod_xcmdata(Cm), Data)
+            )
+    end.
+
+%% Lower and compile shaken AArch64 runtime `rforms` in fused parallel waves (4 workers for <120, 8 for >=120).
+% local
+xa_obj_a64_compile_rt_rforms(Rforms, TgtDesc, Sigs, RtLblMap, RtDm, Cmod, RaTgt) ->
+    N = xa_list_len(Rforms),
+    case ((N >= 48) andalso al_null(xa_cmod_sandbox_p(Cmod))) of
+        true ->
+            Nworkers = case (N >= 120) of
+                true -> 8;
+                false -> 4
+            end,
+            Id0 = xa_cmod_xcmid(Cmod),
+            IdStep = 10000000,
+            Bmap = xa_air_rr_deal_loop(Rforms, 0, Nworkers, #{}),
+            Tasks = xa_obj_a64_build_rt_tasks(Bmap, 0, Nworkers, Id0, IdStep, TgtDesc, Sigs, RtLblMap, RtDm, Cmod, nil),
+            ResVec = pmap_vec(fun xa_obj_a64_par_rt_chunk/1, Tasks),
+            NewId = (Id0 + ((Nworkers + 1) * IdStep)),
+            xa_obj_a64_merge_rt_res(
+                ResVec,
+                0,
+                Nworkers,
+                Cmod,
+                NewId,
+                nil,
+                xa_cmod_xcmsyms(Cmod),
+                xa_cmod_xcmsymord(Cmod),
+                xa_cmod_xcmstrs(Cmod),
+                xa_cmod_xcmstrord(Cmod),
+                xa_cmod_xcmbigs(Cmod),
+                xa_cmod_xcmbigord(Cmod),
+                xa_cmod_xcmquos(Cmod),
+                xa_cmod_xcmdata(Cmod)
+            );
+        false ->
+            xa_obj_a64_compile_fns(
+                xa_air_rt_lower_routines(Rforms, TgtDesc, Sigs),
+                RtLblMap,
+                RtDm,
+                Cmod,
+                RaTgt,
+                nil
+            )
+    end.
+
+%% Emit AArch64 compact forwarding stubs using O(1) kept-routine map `names-m`.
+% local
+xa_obj_a64_compact_stubs_live_m(Alts, NamesM, RefM, Seen, Acc) ->
+    case (Alts =:= nil orelse Alts =:= []) of
+        true -> Acc;
+        false ->
+            Edge = al_car(Alts),
+            Orig = al_car(Edge),
+            Alt = al_cdr(Edge),
+            EmitP = case (not al_truthy(xa_sb_has_p(Orig, Seen))) of
+                true ->
+                    case al_truthy(xa_sb_has_p(Orig, RefM)) of
+                        true ->
+                            case al_truthy(xa_sb_has_p(Alt, NamesM)) of
+                                true ->
+                                    (not al_truthy(xa_sb_has_p(Orig, NamesM)));
+                                false -> nil
+                            end;
+                        false -> nil
+                    end;
+                false -> nil
+            end,
+            Next = case al_truthy(EmitP) of
+                true -> [[lbl, Orig] | al_cons([b, Alt], Acc)];
+                false -> Acc
+            end,
+            Seen1 = case al_truthy(EmitP) of
+                true -> xa_sb_put(Orig, true, Seen);
+                false -> Seen
+            end,
+            xa_obj_a64_compact_stubs_live_m(al_cdr(Alts), NamesM, RefM, Seen1, Next)
+    end.
+
+%% Filter label list `ks` to those registered in `bclo-tbl`.
+% local
+xa_obj_a64_bclo_filter(Ks, BcloTbl, Acc) ->
+    case (Ks =:= nil orelse Ks =:= []) of
+        true -> Acc;
+        false ->
+            xa_obj_a64_bclo_filter(
+                al_cdr(Ks),
+                BcloTbl,
+                case al_truthy(xa_sb_has_p(al_car(Ks), BcloTbl)) of
+                    true -> al_cons(al_car(Ks), Acc);
+                    false -> Acc
+                end
+            )
     end.
 
 %% Compile AArch64 user/runtime IR and validate label/extern invariants, returning (code data bss-sz gdefs bss-lbls)
@@ -1576,10 +2307,7 @@ xa_obj_a64_build_ir(Cmod0, Lmod, TopFn, FnLblMap, DataMap, LibP, LibPfx, Minos, 
             xa_obj_rt_roots_for_opts(Cmod2, LibP, HasFfi, ExactP, nil, IrRefs, BcloFlbls)
         )
     ),
-    URefs0 = case al_truthy(UsesJitP) of
-        true -> nil;
-        false -> xa_air_rt_shake_scan_mod_fns(xa_air_mod_funcs(Lmod), nil)
-    end,
+    URefs0 = xa_air_rt_shake_scan_mod_fns(xa_air_mod_funcs(Lmod), nil),
     FfiFl = case al_truthy(UsesJitP) of
         true -> al_cons(true, true);
         false -> xa_obj_ffi_ty_flags(Exps, Exts, Cbs)
@@ -1596,33 +2324,43 @@ xa_obj_a64_build_ir(Cmod0, Lmod, TopFn, FnLblMap, DataMap, LibP, LibPfx, Minos, 
     false -> compact
 end, ObjAlts)
     end,
-    RtPr = xa_air_rt_shaken_mod_and_lbl_map_mode(TgtDesc, Lmod, ExtraRoots, nil, LinkMode),
-    RtMod = al_car(RtPr),
-    RtLblMap = al_cdr(RtPr),
-    BcloRefs1 = xa_be_a64_merge_bclos(BcloRefs0, xa_air_rt_collect_bclo_refs(RtMod, Cmod0)),
-    RtModData = xa_air_mod_data(RtMod),
+    Raw = xa_air_rt_shaken_raw_from_refs_opts(TgtDesc, URefs0, ExtraRoots, LinkMode, nil),
+    RtModData = al_nth(0, Raw),
+    RtRforms0 = al_nth(1, Raw),
+    RtSigs = al_nth(2, Raw),
+    RtLblMap = al_nth(3, Raw),
+    RtNamesM = xa_air_rt_rform_names_map(RtRforms0, #{}),
     RtDm = xa_be_a64_build_data_map_loop(RtModData, #{}),
-    Pswap = xa_obj_a64_apple_pthread_swap(
+    Cmod2p = xa_air_preintern_data_loop(RtModData, Cmod2),
+    Pswap = xa_obj_a64_apple_pthread_swap_rforms(
         case AppleP of
             AlOr_1 when AlOr_1 =/= nil, AlOr_1 =/= false -> AlOr_1;
             _ ->
                 xa_tgt_android_p(TgtDesc)
         end,
-        xa_air_mod_funcs(RtMod)
+        RtRforms0,
+        RtNamesM
     ),
-    Rr = xa_obj_a64_compile_fns(al_car(Pswap), RtLblMap, RtDm, Cmod2, RaTgt, nil),
+    Rr = xa_obj_a64_compile_rt_rforms(al_car(Pswap), TgtDesc, RtSigs, RtLblMap, RtDm, Cmod2p, RaTgt),
     Cmod3 = al_car(Rr),
     RtIrs = al_cdr(Rr),
     Ipr = xa_be_a64_init_program_ir(Cmod3, TopFn, FnLblMap),
     Modf = al_car(Ipr),
     InitIr = al_cdr(Ipr),
-    BcloRefs = case al_truthy(UsesJitP) of
-        true -> maps:keys(BcloTbl);
-        false -> xa_be_a64_merge_bclos(BcloRefs1, xa_air_rt_collect_bclo_refs(nil, Modf))
-    end,
     TRefs = case al_truthy(UsesJitP) of
         true -> nil;
         false -> xa_obj_a64_irs_collect_ref_lbls(RtIrs, xa_obj_a64_irs_collect_ref_lbls(UIrs, #{}))
+    end,
+    BcloRefs = case al_truthy(UsesJitP) of
+        true -> maps:keys(BcloTbl);
+        false ->
+            xa_be_a64_merge_bclos(
+                BcloRefs0,
+                xa_be_a64_merge_bclos(
+                    xa_obj_a64_bclo_filter(maps:keys(TRefs), BcloTbl, nil),
+                    xa_air_rt_bclo_refs_from_fn_lists(nil, RtModData, Modf, BcloTbl)
+                )
+            )
     end,
     ShaniP = case UsesJitP of
         AlOr_2 when AlOr_2 =/= nil, AlOr_2 =/= false -> AlOr_2;
@@ -1690,7 +2428,7 @@ end, ObjAlts)
     end,
     Cstubs = case al_truthy(UsesJitP) of
         true -> nil;
-        false -> xa_obj_a64_compact_stubs_live(ObjAlts, xa_air_mod_funcs(RtMod), StubRefs, #{}, nil)
+        false -> xa_obj_a64_compact_stubs_live_m(ObjAlts, RtNamesM, StubRefs, #{}, nil)
     end,
     TrampIr = xa_append_fast(TrampBase, Cstubs),
     CodeAll = xa_obj_flatten_irs_rev(

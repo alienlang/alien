@@ -3618,7 +3618,8 @@ func xaRtBssBufferP(_ lbl: Any?) -> Any? {
         lbl == "rt_uring_tab" ||
         lbl == "rt_pal_futex_table" ||
         lbl == "rt_lib_init_errbuf" ||
-        lbl == "rt_lib_pool_thr")
+        lbl == "rt_lib_pool_thr" ||
+        lbl == "xa_qs_cells")
 }
 
 /// Recognize an optional alignment before the next object in either target's data IR.
@@ -3683,10 +3684,11 @@ func xaStreamFinishElfParts(_ sst: Any?, _ rtdata: Any?, _ udata: Any?, _ bsssiz
     let dataoff = xaPageAlign(codeend)
     let datavaddr = vbase + dataoff
     let rtSplit = xaRtBssSplit(rtdata, 0, 49)
+    let uSplit = xaRtBssSplit(udata, 0, 49)
     let prd = xaPass1Data(rtSplit.0, 0, datavaddr, tbl1)
     let rtnorm = prd.0
     let rtdsz = cadr(prd)
-    let pud = xaPass1Data(udata, rtdsz, datavaddr, cddr(prd))
+    let pud = xaPass1Data(uSplit.0, rtdsz, datavaddr, cddr(prd))
     let unorm = pud.0
     let datasz = cadr(pud)
     let tbl2 = cddr(pud)
@@ -3694,13 +3696,23 @@ func xaStreamFinishElfParts(_ sst: Any?, _ rtdata: Any?, _ udata: Any?, _ bsssiz
     let bssend = bssbase + bsssize
     let rtBssSize = cadr(rtSplit)
     let rtBssBase = (rtBssSize == 0 ? bssend : bssend + xaAlign16Pad(bssend))
-    let tbl3 = xaRtBssBindLabels(
+    let uBssSize = cadr(uSplit)
+    let uBssBase = ({
+        let e = rtBssBase + rtBssSize
+        if uBssSize == 0 {
+            return e
+        } else {
+            return e + xaAlign16Pad(e)
+        }
+    }())
+    let tbl3a = xaRtBssBindLabels(
         cddr(rtSplit),
         datavaddr + rtBssBase,
         xaLblPut("xa_bss_base", datavaddr + bssbase, tbl2)
     )
+    let tbl3 = xaRtBssBindLabels(cddr(uSplit), datavaddr + uBssBase, tbl3a)
     let entry = xaLookupLabel("_start", tbl3)
-    let dmemsz = rtBssBase + rtBssSize
+    let dmemsz = uBssBase + uBssSize
     let padlen = dataoff - codeend
     let r5a = xaPass2RawLoop(rtnorm, 0, datavaddr, tbl3, nil)
     let r5 = xaPass2RawLoop(unorm, rtdsz, datavaddr, tbl3, r5a)

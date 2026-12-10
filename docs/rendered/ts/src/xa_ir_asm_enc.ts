@@ -4418,7 +4418,10 @@ export function xaRtBssBufferP(lbl: unknown): unknown {
                         al_equal(lbl, "rt_uring_tab") ||
                         (
                           al_equal(lbl, "rt_pal_futex_table") ||
-                          (al_equal(lbl, "rt_lib_init_errbuf") || al_equal(lbl, "rt_lib_pool_thr"))
+                          (
+                            al_equal(lbl, "rt_lib_init_errbuf") ||
+                            (al_equal(lbl, "rt_lib_pool_thr") || al_equal(lbl, "xa_qs_cells"))
+                          )
                         )
                       )
                     )
@@ -4510,10 +4513,11 @@ export function xaStreamFinishElfParts(sst: unknown, rtdata: unknown, udata: unk
   const dataoff = xaPageAlign(codeend);
   const datavaddr = (vbase + dataoff);
   const rtSplit = xaRtBssSplit(rtdata, 0n, 49n);
+  const uSplit = xaRtBssSplit(udata, 0n, 49n);
   const prd = xaPass1Data(head(rtSplit), 0n, datavaddr, tbl1);
   const rtnorm = head(prd);
   const rtdsz = head(tail(prd));
-  const pud = xaPass1Data(udata, rtdsz, datavaddr, tail(tail(prd)));
+  const pud = xaPass1Data(head(uSplit), rtdsz, datavaddr, tail(tail(prd)));
   const unorm = head(pud);
   const datasz = head(tail(pud));
   const tbl2 = tail(tail(pud));
@@ -4521,9 +4525,19 @@ export function xaStreamFinishElfParts(sst: unknown, rtdata: unknown, udata: unk
   const bssend = al_wrap((bssbase + bsssize));
   const rtBssSize = head(tail(rtSplit));
   const rtBssBase = ((rtBssSize === 0n) ? bssend : al_wrap((bssend + xaAlign16Pad(bssend))));
-  const tbl3 = xaRtBssBindLabels(tail(tail(rtSplit)), al_wrap((datavaddr + rtBssBase)), xaLblPut("xa_bss_base", al_wrap((datavaddr + bssbase)), tbl2));
+  const uBssSize = head(tail(uSplit));
+  const uBssBase = (() => {
+    const e = al_wrap((rtBssBase + rtBssSize));
+    if ((uBssSize === 0n)) {
+      return e;
+    } else {
+      return al_wrap((e + xaAlign16Pad(e)));
+    }
+  })();
+  const tbl3a = xaRtBssBindLabels(tail(tail(rtSplit)), al_wrap((datavaddr + rtBssBase)), xaLblPut("xa_bss_base", al_wrap((datavaddr + bssbase)), tbl2));
+  const tbl3 = xaRtBssBindLabels(tail(tail(uSplit)), al_wrap((datavaddr + uBssBase)), tbl3a);
   const entry = xaLookupLabel("_start", tbl3);
-  const dmemsz = al_wrap((rtBssBase + rtBssSize));
+  const dmemsz = al_wrap((uBssBase + uBssSize));
   const padlen = (dataoff - codeend);
   const r5a = xaPass2RawLoop(rtnorm, 0n, datavaddr, tbl3, null);
   const r5 = xaPass2RawLoop(unorm, rtdsz, datavaddr, tbl3, r5a);
