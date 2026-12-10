@@ -488,7 +488,7 @@ Every detail below defines what a Lean 4 theorem over extracted Alien code **doe
 
 ### Complete Lean 4 Verification Inventory
 
-Across `bench/verify/**/*.lean` (excluding negative refutation fixtures `*_neg_*.lean`), **132** Lean 4 proof files prove **8,563 public / 10,418 total deduplicated theorems** with **`0 sorry`** and **`0 axiom`** (shared `alien-lean` prelude theorems live once in [`bench/verify/AlienPrelude.lean`](../bench/verify/AlienPrelude.lean); totals include private helpers).
+Across `bench/verify/**/*.lean` (excluding negative refutation fixtures `*_neg_*.lean`), **132** Lean 4 proof files prove **8,573 public / 10,428 total deduplicated theorems** with **`0 sorry`** and **`0 axiom`** (shared `alien-lean` prelude theorems live once in [`bench/verify/AlienPrelude.lean`](../bench/verify/AlienPrelude.lean); totals include private helpers).
 
 `make verify` runs the core suites and live compiler gates together with:
 - **Runtime, ML, crypto & MVC:** `make verify-acr`, `make verify-ml`, `make verify-crypto`, `make verify-mvc`
@@ -661,14 +661,14 @@ Across `bench/verify/**/*.lean` (excluding negative refutation fixtures `*_neg_*
 - **AlienGames:**
   - **Directory / Files:** [`bench/verify/game/`](../bench/verify/game/) (`GameExtracted`, `GameProofs`)
   - **Files:** 2
-  - **Public Theorems:** 30
-  - **Total Theorems:** 37
-  - **Make Target / Notes:** `make verify-game` (fresh `alien-lean` extraction check over `lib/game/{core_step,agin_frame,agdl_frame,agst_frame,agmp_guard}.aln` + 30 Init-only theorems covering fixed-timestep bounds G-P1, AGIN/AGDL binary framing G-P2, AGMP v1 fuel/depth/IEEE-754 canonicalizer G-P3, and AGST v1 snapshot envelope bounds G-P4; see [AlienGames Design](ALIEN-GAMES-DESIGN.md))
+  - **Public Theorems:** 40
+  - **Total Theorems:** 47
+  - **Make Target / Notes:** `make verify-game` (fresh `alien-lean` extraction check over `lib/game/{core_step,agin_frame,agdl_frame,agst_frame,agmp_guard,rollback}.aln` + 40 Init-only theorems covering fixed-timestep bounds G-P1, AGIN/AGDL binary framing G-P2, AGMP v1 fuel/depth/IEEE-754 canonicalizer G-P3, AGST v1 snapshot envelope bounds G-P4, and deterministic rollback & ghost replay safety G-P5; see [AlienGames Design](ALIEN-GAMES-DESIGN.md))
 - **Total:**
   - **Directory / Files:** `bench/verify/**/*.lean`
   - **Files:** **132**
-  - **Public Theorems:** **8,563**
-  - **Total Theorems:** **10,418**
+  - **Public Theorems:** **8,573**
+  - **Total Theorems:** **10,428**
   - **Make Target / Notes:** **`0 sorry`, `0 axiom`**
 
 **Additional AlienWeb safety proofs:**
