@@ -6,6 +6,7 @@
 ;;; ADMF/ADMD), and step_full (row-bound vec-put, auto vector drop on delete, RO INDEX-UNAVAILABLE, HNSW + RRF + ADMV).
 ;;; Pure (--caps none --strict-types); runs natively and under wasm32-wasi via make test-db-mobile.
 (import result :as res)
+(import db.types :as dbt)
 (import db_mobile.proto :as pr)
 (import db_mobile.log :as lg)
 (import db_mobile.segment :as sg)
@@ -13,6 +14,8 @@
 (import db_mobile.registers :as rg)
 (import db_mobile.sync :as sy)
 (import db_mobile.sync_persist :as sp)
+(import db_mobile.vector :as vc)
+(import db_mobile.vector_seg :as vseg)
 (import db_mobile.ffi_slot :as sl)
 (import db_mobile.step_codec :as sc)
 (import db_mobile.step_state :as ss)
@@ -997,7 +1000,86 @@
          (chk "fast-4k-under-3072-budget-rejected" (fx= bud-code (sc/status-from-proto (pr/ProtoOverBudget))))
          (chk "fast-dup-pk-bad-tail-is-bad-req" (fx= bt-code (sc/STATUS-BAD-REQUEST))))))
 
-;; Run all Wave 2A pure step & FFI-slot test groups; returns 0 iff all pass, else failing group 1..11.
+;; Build n synthetic DbRows in reverse order for checked range encoder bounds testing (tail-rec).
+(def- mk-many-dbrows ((i i64) (n i64) (acc (list dbt/DbRow))) -> (list dbt/DbRow)
+  (if (fx>= i n) acc (mk-many-dbrows (fx+ i 1) n (cons (dbt/make-dbrow i (vec (dbt/DbInt i))) acc))))
+
+;; Test 12: Wave A audit regressions (core fast-vs-generic upsert drops parity, checked range list limit,
+;; empty ADMH reopen -> 0 shards, >u32 sid fallback to ADMV).
+(def- test-wave-a-audit-regressions () -> bool
+  (let* (;; 1. CoreState fast-step-core-write vs core-step-msg absent-PK kind=2 upsert drops parity.
+         (cst0 (core/core-state-new (sc/PROFILE-CORE) (pr/ADMP-MAX-HEAP-BYTES)))
+         (cr-c (c-call cst0 (pr/OP-CREATE) (create-body 0 (sg/DUR-MODE-FULL) (sg/DUR-CLASS-POWER) 1 "saltC001" 1)))
+         (cst1 (car cr-c))
+         (ups-body (pr/MvList (vec (pr/MvList (vec (pr/MvList (vec (pr/MvInt 2) (pr/MvInt 1) (note-row-mv 77 "u" 7)))))
+                                   (pr/MvInt 67108864))))
+         (ups-raw (enc-req (pr/OP-WRITE) ups-body))
+         (ups-msg (match (pr/admq-decode ups-raw (pr/ADMP-MAX-HEAP-BYTES))
+                    ((res/Ok m) m)
+                    ((res/Err _) (error "step_test: core ups-raw decode"))))
+         (oc-f (core/core-step-raw cst1 ups-raw))
+         (oc-g (core/core-step-msg cst1 ups-msg))
+         ;; DUR-MODE-FULL publishes (and records drops) only at OP-FLUSHED, so read the drops after it.
+         (cst-f (car (c-call (car (c-call (core/stepout-state oc-f) (pr/OP-PERSISTED) (pr/MvList (vec (pr/MvInt 1)))))
+                             (pr/OP-FLUSHED) (pr/MvList (vec (pr/MvInt 1))))))
+         (cst-g (car (c-call (car (c-call (core/stepout-state oc-g) (pr/OP-PERSISTED) (pr/MvList (vec (pr/MvInt 1)))))
+                             (pr/OP-FLUSHED) (pr/MvList (vec (pr/MvInt 1))))))
+         ;; Positive control: re-upserting the now-present pk=77 must record exactly ((1 . 77)) on both paths.
+         (cst-f2 (car (c-call (car (c-call (core/stepout-state (core/core-step-raw cst-f ups-raw)) (pr/OP-PERSISTED)
+                                           (pr/MvList (vec (pr/MvInt 2)))))
+                              (pr/OP-FLUSHED) (pr/MvList (vec (pr/MvInt 2))))))
+         (cst-g2 (car (c-call (car (c-call (core/stepout-state (core/core-step-msg cst-g ups-msg)) (pr/OP-PERSISTED)
+                                           (pr/MvList (vec (pr/MvInt 2)))))
+                              (pr/OP-FLUSHED) (pr/MvList (vec (pr/MvInt 2))))))
+         (core-drops-ok (and (null (core/corestate-last-dropped-pks cst-f))
+                             (null (core/corestate-last-dropped-pks cst-g))
+                             (equal (core/corestate-last-dropped-pks cst-f2) (list (cons 1 77)))
+                             (equal (core/corestate-last-dropped-pks cst-g2) (list (cons 1 77)))))
+         ;; 2. encode-range-body-checked rejects > ADMP-MAX-LIST-ITEMS (65537) fail-closed before allocation.
+         (over-list-ok (null (sc/encode-range-body-checked (mk-many-dbrows 0 65537 nil))))
+         ;; 3. FullState act 26 reopen of empty ADMH v1 snapshot yields 0 shards (matching ADMV).
+         (fst0 (fstep/full-state-new (pr/ADMP-MAX-HEAP-BYTES)))
+         (fr-c (f-call fst0 (pr/OP-CREATE) (create-body 0 (sg/DUR-MODE-FULL) (sg/DUR-CLASS-POWER) 1 "saltF001" 1)))
+         (fst1 (car fr-c))
+         (empty-admh (match (vseg/admv-index-new 1 1 (vc/MetricL2) 4 16 100)
+                       ((res/Ok ix) (vseg/admv-encode ix))
+                       ((res/Err _) "")))
+         (fr-re (f-call fst1 (pr/OP-MAINTAIN)
+                        (pr/MvList (vec (pr/MvInt 26) (pr/MvInt 5) (pr/MvInt 4194304) (pr/MvBytes empty-admh) (pr/MvInt 1)))))
+         (re-body (sc/mv-as-list (pr/msg-body (cdr fr-re))))
+         (empty-reopen-ok (and (fx= (pr/msg-code (cdr fr-re)) (sc/STATUS-OK))
+                               (not (null re-body))
+                               (fx= (vec-len re-body) 2)
+                               (equal (sc/mv-as-int (vec-ref re-body 0)) 0)
+                               (equal (sc/mv-as-int (vec-ref re-body 1)) 0)))
+         ;; 4. FullState act 25 with > u32 sid (4294967297) falls back to ADMV instead of truncating ADMH header.
+         (big-sid 4294967297)
+         (fst2 (car (f-call (car fr-re) (pr/OP-MAINTAIN)
+                            (pr/MvList (vec (pr/MvInt 20) (pr/MvInt big-sid) (pr/MvInt 0) (pr/MvInt 4)
+                                            (pr/MvInt 4194304) (pr/MvInt 1))))))
+         (fw1 (f-call fst2 (pr/OP-WRITE)
+                      (pr/MvList (vec (pr/MvList (vec (pr/MvList (vec (pr/MvInt 1) (pr/MvInt 1) (note-row-mv 1 "v" 1)))))
+                                      (pr/MvInt 67108864)))))
+         (fst3 (car (f-call (car (f-call (car fw1) (pr/OP-PERSISTED) (pr/MvList (vec (pr/MvInt 1)))))
+                            (pr/OP-FLUSHED) (pr/MvList (vec (pr/MvInt 1))))))
+         (fst4 (car (f-call fst3 (pr/OP-MAINTAIN)
+                            (pr/MvList (vec (pr/MvInt 21) (pr/MvInt big-sid) (pr/MvInt 1)
+                                            (pr/MvList (vec (pr/MvReal 1.0) (pr/MvReal 0.0) (pr/MvReal 0.0) (pr/MvReal 0.0)))
+                                            (pr/MvInt 0) (pr/MvInt 0))))))
+         (fst5 (car (f-call fst4 (pr/OP-MAINTAIN) (pr/MvList (vec (pr/MvInt 23) (pr/MvInt big-sid))))))
+         (fenc (f-call fst5 (pr/OP-MAINTAIN) (pr/MvList (vec (pr/MvInt 25) (pr/MvInt big-sid)))))
+         (enc-v (sc/mv-as-list (pr/msg-body (cdr fenc))))
+         (enc-b (if (and (not (null enc-v)) (fx= (vec-len enc-v) 1)) (sc/mv-as-bytes (vec-ref enc-v 0)) nil))
+         (big-sid-ok (and (fx= (pr/msg-code (cdr fenc)) (sc/STATUS-OK))
+                          (not (null enc-b))
+                          (fx>= (len enc-b) 4)
+                          (equal (sub enc-b 0 4) "ADMV"))))
+    (and (chk "core-fast-vs-gen-absent-upsert-drops" core-drops-ok)
+         (chk "encode-range-body-checked-max-items" over-list-ok)
+         (chk "full-empty-admh-reopen-0-shards" empty-reopen-ok)
+         (chk "full-big-sid-falls-back-to-admv" big-sid-ok))))
+
+;; Run all Wave 2A pure step & FFI-slot test groups; returns 0 iff all pass, else failing group 1..12.
 (def main () -> i64
   (cond
     ((not (test-ffi-slot)) 1)
@@ -1011,4 +1093,5 @@
     ((not (test-sync-persist-hardening)) 9)
     ((not (test-sync-merge-quarantine-replay)) 10)
     ((not (test-wave-a-fast-path-parity)) 11)
+    ((not (test-wave-a-audit-regressions)) 12)
     (t 0)))
