@@ -1371,6 +1371,42 @@
               (equal (get (vec-ref r-win2 2) "code") "ERR_RIGHTS"))
          "HARDENING-10f: R2 Sol M7 cfg-seq resv, Sol M9 descendant scrub, Opus L3 latched g=0 init window" t)))
 
+;; Group 10g (R242): os_ui_service host-bind/overflow/clock-regression & os_media resync/speaker-ts hardening.
+(def- test-r242-service-and-media-regressions ((st0 svc/UiKernelState)) -> bool !io
+  (let* ((sv0 (res/ok-val (uisvc/os-ui-service-k-boot (uisvc/os-ui-service-new) st0)))
+         ;; 1. os-ui-service-bind-endpoint refuses non-host dom on "host" and negative/overflow max-surfaces!
+         (r-spoof-host (uisvc/os-ui-service-bind-endpoint sv0 "host" 1 5 1 1))
+         (r-neg-ms (uisvc/os-ui-service-bind-endpoint sv0 "ep-neg" 1 5 1 -1))
+         (r-huge-ms (uisvc/os-ui-service-bind-endpoint sv0 "ep-huge" 1 5 1 10000000000000000))
+         ;; 2. debit-host-rate MUST NOT reset counter on clock regression (now-ms < host-window-ms)!
+         (sv-h (res/ok-val (uisvc/os-ui-service-bind-endpoint sv0 "host" 1 999 1 1)))
+         (sv-sat (uisvc/make-uiservicestate t (svc/os-ui-svc-set-time st0 500 500)
+                                            (uisvc/uiservicestate-endpoints sv-h)
+                                            (uisvc/uiservicestate-dom-credits sv-h)
+                                            (put (map) "host" 2000) 2000 0))
+         (phost (y/make-principal 7 "host" 1))
+         (ex-rew (uisvc/os-ui-service-k-exec sv-sat (uisvc/make-uienvelope "host" 1 phost 1 "{\"op\":\"ui_host_visibility\",\"args\":[true]}" 0 nil)))
+         ;; 3. os-media-on-power-state-resync: rejects regressed pe / negative now-ms, and forces fresh OFF on unconfirmed boot-off SENSOR-ON!
+         (mb0 (res/ok-val (med/os-media-broker-new 7 1 (med/LED-SOFTWARE) nil t 10 20 t 30 t)))
+         (hw0 (get (med/uimediabroker-sensors mb0) (med/SENSOR-CAMERA)))
+         (r-rs-neg (med/os-media-on-power-state-resync mb0 (med/SENSOR-CAMERA) 10 (med/sensorhwstate-resync-gen hw0) 1 0 1 (med/SENSOR-OFF) -10))
+         (r-rs-pe-reg (med/os-media-on-power-state-resync mb0 (med/SENSOR-CAMERA) 10 (med/sensorhwstate-resync-gen hw0) 1 0 0 (med/SENSOR-OFF) 1000))
+         (r-rs-booton (med/os-media-on-power-state-resync mb0 (med/SENSOR-CAMERA) 10 (med/sensorhwstate-resync-gen hw0) 1 0 1 (med/SENSOR-ON) 1000))
+         (hw-booton (if (res/ok-p r-rs-booton) (get (med/uimediabroker-sensors (res/ok-val r-rs-booton)) (med/SENSOR-CAMERA)) hw0))
+         ;; 4. os-media-speaker-enqueue rejects negative now-ms!
+         (r-spk-neg (med/os-media-speaker-enqueue mb0 3 (make-pcm-block 1 960 11) t nil nil nil -5)))
+    (chk (and (res/err-p r-spoof-host)
+              (res/err-p r-neg-ms)
+              (res/err-p r-huge-ms)
+              (s/contains (uisvc/uiexecout-json ex-rew) "ERR_LIMIT")
+              (res/err-p r-rs-neg)
+              (res/err-p r-rs-pe-reg)
+              (res/ok-p r-rs-booton)
+              (fx= (med/sensorhwstate-state hw-booton) (med/SENSOR-OFF-REQUESTED))
+              (fx> (med/sensorhwstate-outstanding-cmd-id hw-booton) 0)
+              (res/err-p r-spk-neg))
+         "HARDENING-10g: R242 os_ui_service host-bind/overflow/clock-reg & os_media resync/speaker-ts" t)))
+
 ;; Group 10 (HARDENING): Pins consent completion, tile slot, prep cancellation, forgery, focus, gestures, media & pixels.
 (def- test-ui-svc-hardening-regressions () -> bool !io
   (let* ((drv (svc/os-ui-driver))
@@ -1381,8 +1417,9 @@
          (ok4 (test-hardening-focus-gestures-and-service drv st0))
          (ok5 (test-hardening-media-derive-and-pixels drv st0))
          (ok6 (test-r2-vis-revoke-resync-and-host drv st0))
-         (ok7 (test-r2-cfgseq-scrub-and-initwin drv st0)))
-    (and ok1 ok2 ok3 ok4 ok5 ok6 ok7)))
+         (ok7 (test-r2-cfgseq-scrub-and-initwin drv st0))
+         (ok8 (test-r242-service-and-media-regressions st0)))
+    (and ok1 ok2 ok3 ok4 ok5 ok6 ok7 ok8)))
 
 ;; Entry point: runs all 10 osh-3 verification groups.
 (def xa-cli-main () -> i64 (!io !fs-ro)

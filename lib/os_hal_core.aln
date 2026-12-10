@@ -388,7 +388,7 @@
            (clr (and (fx= win -1) (fx= lo 0) (fx= hi 0)))
            (rng (and (inr win 0 5) (natp lo) (inr hi 4096 4503599627370495) (fx< lo hi)
                      (fx= (fxand lo 4095) 0) (fx= (fxand hi 4095) 0))))
-      (cond ((not (fx= (haldev-dev-id d) dev)) (no g "ERR_ARG"))
+      (cond ((or (not (idp dev)) (not (fx= (haldev-dev-id d) dev))) (no g "ERR_ARG"))
             ((not (or clr rng)) (no g "ERR_ARG"))
             (t (ok (halreg-with-devs g
                      (put (halreg-devs g) dev
@@ -1169,7 +1169,7 @@
   ;; Invalidate under InstallLock: revoke slot sid and its descendants, then sweep their installed authority
   ;; before returning.
   (def hal-revoke-slot ((g HalReg) (sid i64)) -> HalRes
-    (if (not (fx= (devcaprecord-slot-id (hal-slot g sid)) sid)) (no g "ERR_ARG")
+    (if (or (not (idp sid)) (not (fx= (devcaprecord-slot-id (hal-slot g sid)) sid))) (no g "ERR_ARG")
       (let ((ks (subtree g sid)))
         (sweep (deactivate g ks) ks))))
 
@@ -1177,7 +1177,7 @@
   ;; recorded parent epoch, so they stop being live too and are swept).
   (def hal-bump-slot-epoch ((g HalReg) (sid i64)) -> HalRes
     (let ((c (hal-slot g sid)))
-      (cond ((not (fx= (devcaprecord-slot-id c) sid)) (no g "ERR_ARG"))
+      (cond ((or (not (idp sid)) (not (fx= (devcaprecord-slot-id c) sid))) (no g "ERR_ARG"))
             ((fx>= (devcaprecord-slot-epoch c) 4503599627370495) (no g "ERR_LIMIT"))
             (t (let ((g2 (halreg-with-slots g (put (halreg-slots g) sid (devcaprecord-with-slot-epoch c (fx+ (devcaprecord-slot-epoch c) 1))))))
                  (sweep g2 (subtree g sid)))))))
@@ -1185,7 +1185,7 @@
   ;; Bump the epoch of device dev: every installed entry of its slots is swept.
   (def hal-bump-dev-epoch ((g HalReg) (dev i64)) -> HalRes
     (let ((d (hal-dev g dev)))
-      (cond ((not (fx= (haldev-dev-id d) dev)) (no g "ERR_ARG"))
+      (cond ((or (not (idp dev)) (not (fx= (haldev-dev-id d) dev))) (no g "ERR_ARG"))
             ((fx>= (haldev-dev-epoch d) 4503599627370495) (no g "ERR_LIMIT"))
             (t (let ((g2 (halreg-with-devs g (put (halreg-devs g) dev (haldev-with-dev-epoch d (fx+ (haldev-dev-epoch d) 1))))))
                  (sweep g2 (dev-slots g (map-keys (halreg-slots g)) dev nil)))))))
@@ -1318,7 +1318,7 @@
   ;; invalid record, ERR_KIND wrong class, ERR_STATE already wired; "" when the record may be wired.
   (def- wire-refusal ((g HalReg) (dev i64) (cls i64) (wired bool) (valid bool)) -> str
     (let ((d (hal-dev g dev)))
-      (cond ((not (fx= (haldev-dev-id d) dev)) "ERR_ARG") ((not (fx= (haldev-class d) cls)) "ERR_KIND")
+      (cond ((or (not (idp dev)) (not (fx= (haldev-dev-id d) dev))) "ERR_ARG") ((not (fx= (haldev-class d) cls)) "ERR_KIND")
             (wired "ERR_STATE") ((not valid) "ERR_ARG") (t ""))))
 
   ;; Wire chip c to FLASH device dev (class 2); a writable record is refused with ERR_RO in v1.
@@ -1382,7 +1382,7 @@
                   (ev ht/DevEvent)) -> ht/DrvStep
     (let* ((d (hal-dev g dev)) (gr (hal-group g (haldev-group d))) (s (halgroup-state gr)))
       (cond
-        ((not (and (fx= (haldev-dev-id d) dev) (ht/dev-event-valid-p ev))) (ht/drv-finish st (hal-err 3 "ERR_STATE" 0)))
+        ((not (and (idp dev) (fx= (haldev-dev-id d) dev) (ht/dev-event-valid-p ev))) (ht/drv-finish st (hal-err 3 "ERR_STATE" 0)))
         ((not (has-i64 (halgroup-reservations gr) tk)) (ht/drv-finish st (hal-err (if (start-p ev) 1 3) "ERR_STALE" 0)))
         (t (let ((r (funcall step st (if (or (fx= s (GS-RUNNING)) (fx= s (GS-DRAINING))) ev (ht/EvFault 1)))))
           (if (and (ht/bus-ops-valid-p (ht/drvstep-ops r))

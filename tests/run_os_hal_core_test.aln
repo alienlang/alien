@@ -682,6 +682,15 @@
                      (refused (hc/hal-install gm (hc/make-installreq 0 1 1 40 3 40 3 0 4096 3 0 12288 16384 0 0 0 0 0 0 0)) "ERR_RIGHTS" gm)
                      (refused (hc/hal-install gm (mreq 1 1 40 3 4096 8192)) "ERR_RIGHTS" gm)
                      (inst-ok gm (mreq 1 1 40 3 0 4096) 100))))
+          (ck "r242: hal-set-dev-msix/revoke/bump-epoch refuse unregistered id 0 without inserting phantom records"
+              (let ((r0 (hc/hal-set-dev-msix g 0 0 0 4096))
+                    (rs (hc/hal-revoke-slot g 0))
+                    (rse (hc/hal-bump-slot-epoch g 0))
+                    (rde (hc/hal-bump-dev-epoch g 0)))
+                (and (refused r0 "ERR_ARG" g) (fx= (hc/haldev-msix-win (hc/hal-dev (hc/halres-reg r0) 0)) -1)
+                     (refused rs "ERR_ARG" g)
+                     (refused rse "ERR_ARG" g) (fx= (hc/devcaprecord-slot-epoch (hc/hal-slot (hc/halres-reg rse) 0)) 0)
+                     (refused rde "ERR_ARG" g) (fx= (hc/haldev-dev-epoch (hc/hal-dev (hc/halres-reg rde) 0)) 0))))
           (ck "opus M2: ACT-BIND-VECTOR records delivery mode d (1=MSI, 0=INTx)"
               (let* ((bm (hc/hal-install g (vreq 3 1 0)))
                      (am (car (hc/halres-acts bm)))
@@ -987,6 +996,15 @@
           (ck "flash twice" (refused (hc/hal-wire-flash (rg wf) 30 c) "ERR_STATE" (rg wf)))
           (ck "flash wrong class" (refused (hc/hal-wire-flash g 31 c) "ERR_KIND" g))
           (ck "flash unknown dev" (refused (hc/hal-wire-flash g 99 c) "ERR_ARG" g))
+          (ck "r242b: flash dev 0 is ERR_ARG" (refused (hc/hal-wire-flash g 0 c) "ERR_ARG" g))
+          (ck "r242b: clock dev 0 is ERR_ARG" (refused (hc/hal-wire-clock g 0 clk) "ERR_ARG" g))
+          (ck "r242b: wdt dev 0 is ERR_ARG" (refused (hc/hal-wire-watchdog g 0 wdt) "ERR_ARG" g))
+          (ck "r242b: plat dev 0 is ERR_ARG" (refused (hc/hal-wire-platform g 0 plat) "ERR_ARG" g))
+          (ck "r242b: sensor dev 0 is ERR_ARG" (refused (hc/hal-wire-sensor g 0 sen) "ERR_ARG" g))
+          (ck "r242b: drive dev 99 ends tag 3"
+              (fx= (ht/dev-outcome-tag (ht/drvstep-out (hc/hal-drive g 99 tk demo-step st (ht/EvStart)))) 3))
+          (ck "r242b: drive dev 0 ends tag 3"
+              (fx= (ht/dev-outcome-tag (ht/drvstep-out (hc/hal-drive g 0 tk demo-step st (ht/EvStart)))) 3))
           (ck "flash writable" (refused (hc/hal-wire-flash g 30 (ht/flashchip-with-read-only c nil)) "ERR_RO" g))
           (ck "flash 32MiB 3-byte" (not (hc/hal-flash-ok-p (ht/flashchip-with-density c 33554432))))
           (ck "flash 32MiB 4-byte ops" (hc/hal-flash-ok-p (ht/flashchip-with-has-4b-ops (ht/flashchip-with-addr-bytes (ht/flashchip-with-density c 33554432) 4) t)))

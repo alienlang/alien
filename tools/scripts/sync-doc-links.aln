@@ -2316,7 +2316,7 @@
     (scan-code-lines-home rel (cdr lines) (fx+ ln 1)
       (sde/sde-check-code-home-line rel ln (car lines) errs-rev))))
 
-;; Reads a regular non-symlink .aln file and checks lines only when /home/ or /Users/ appears.
+;; Reads a regular non-symlink .aln file and checks lines only when /home/ or /users/ appears (case-insensitive).
 (def- scan-code-file-home ((root str) (rel str) (errs-rev StrList)) -> StrList (!fs-ro !try)
   (if (code-home-skip-file-p rel)
     errs-rev
@@ -2330,46 +2330,46 @@
          (let ((raw (read-regular-fast raw-p)))
            (if (or (null raw)
                    (and (not (hyg/sdh-ci-contains raw "/home/"))
-                        (not (s/contains raw "/Users/"))))
+                        (not (hyg/sdh-ci-contains raw "/users/"))))
              errs-rev
              (scan-code-lines-home rel (s/split-lines raw) 1 errs-rev))))))))
 
-;; Walks one directory of .aln files (optionally descending one level for subsystem test dirs).
+;; Walks one directory of .aln files (recursing up to depth levels while skipping hidden/regress/data/fixtures dirs).
 (def- scan-code-dir-entries ((root str) (rel-dir str) (abs-dir str) (ents StrList)
-                             (descend bool) (errs-rev StrList)) -> StrList (!fs-ro !try)
+                             (depth i64) (errs-rev StrList)) -> StrList (!fs-ro !try)
   (if (null ents)
     errs-rev
     (let* ((name (car ents))
            (rel (cat rel-dir "/" name))
            (abs (sh/path-join abs-dir name))
+           (can-descend (and (fx> depth 0) (not (equal name "regress")) (not (equal name "data"))
+                             (not (equal name "fixtures")) (not (equal name "testdata"))))
            (next-errs
              (cond
                ((or (equal name ".") (equal name "..") (s/starts-with name ".")) errs-rev)
                ((s/ends-with name ".aln") (scan-code-file-home root rel errs-rev))
-               ((and descend (not (equal name "regress")) (not (equal name "data"))
-                     (not (equal name "fixtures")) (fs/symlink-p abs))
+               ((and can-descend (fs/symlink-p abs))
                 (cons (cat "[SYMLINK] " rel ": refusing symlinked test directory") errs-rev))
-               ((and descend (not (equal name "regress")) (not (equal name "data"))
-                     (not (equal name "fixtures")) (sh/dir-p abs))
+               ((and can-descend (sh/dir-p abs))
                 (let ((sub-ents (sys-readdir abs)))
                   (if (null sub-ents) errs-rev
-                    (scan-code-dir-entries root rel abs (s/sort-strings sub-ents) nil errs-rev))))
+                    (scan-code-dir-entries root rel abs (s/sort-strings sub-ents) (fx- depth 1) errs-rev))))
                (t errs-rev))))
-      (scan-code-dir-entries root rel-dir abs-dir (cdr ents) descend next-errs))))
+      (scan-code-dir-entries root rel-dir abs-dir (cdr ents) depth next-errs))))
 
-;; Checks tools/scripts/*.aln and non-regress tests/**/*.aln for hardcoded local developer home paths.
+;; Checks tools/scripts/**/*.aln and non-regress tests/**/*.aln for hardcoded local developer home paths.
 (def- check-code-home-leaks ((root str)) -> StrList (!fs-ro !try)
   (let* ((ts-abs (path/normalize-lexical (sh/path-join root "tools/scripts")))
          (e1 (if (and (not (fs/symlink-p ts-abs)) (sh/dir-p ts-abs))
                (let ((ents (sys-readdir ts-abs)))
                  (if (null ents) nil
-                   (scan-code-dir-entries root "tools/scripts" ts-abs (s/sort-strings ents) nil nil)))
+                   (scan-code-dir-entries root "tools/scripts" ts-abs (s/sort-strings ents) 3 nil)))
                nil))
          (t-abs (path/normalize-lexical (sh/path-join root "tests")))
          (e2 (if (and (not (fs/symlink-p t-abs)) (sh/dir-p t-abs))
                (let ((ents (sys-readdir t-abs)))
                  (if (null ents) e1
-                   (scan-code-dir-entries root "tests" t-abs (s/sort-strings ents) t e1)))
+                   (scan-code-dir-entries root "tests" t-abs (s/sort-strings ents) 4 e1)))
                e1)))
     (reverse e2)))
 
