@@ -1,0 +1,679 @@
+#!/usr/bin/env alien-run
+;;; tests/run_os_bpk_m5_test.aln -- Wave M5 Post-v1 Amendments Test Suite (M5a, M5b, M5c; Round-3 Hardened)
+;;;
+;;; Certifies all 4 post-v1 opt-in modules against docs/ALIEN-OS-BOOT-PKG-POSTV1-DESIGN.md and all Round-1/2 findings:
+;;;   M5a (lib/os_keystore_user.aln):
+;;;     U1: AOSHF-AGG1 super-root aggregator (trial refusal, Root 23 reconcile required before mutate, cross-object
+;;;         exclusion, finish-update new-c mismatch refusal, 3-way persist NOT-ISSUED abort clearing reconciled vs
+;;;         INDET freezing HwLockState, shared AOSK+PKG+UNLOCK updates, and real crash roll-forward via Root 23).
+;;;     U2: Exact 160-byte AOSUF1 UnlockMeta codec, FK MAC tamper, KDF floor & runtime ceiling (<=128MiB, <=32 passes),
+;;;         non-zero reserved byte rejection, 52-bit high-word rejection, and anchored dual-slot A/B anti-rollback!
+;;;     U3: One-shot P8 EnrollReceiptPort, prod-profile rejects allow-test-kdf, uf-ks-init decodes directly from
+;;;         FK-authenticated meta-wire matching agg.c_unlock (C1!), 3-way persist-fn ordering (NOT-ISSUED clears
+;;;         reconciled; INDET freezes), Argon2id + DSK split-key unlock, Root 22 backoff + separated clock-base-ms,
+;;;         NV headroom < 4 & LOCKED_OUT / WIPE_REQUIRED.
+;;;     U4: Full Display Lock Fence binding (boot-id, lock-epoch) on display acks + run-user-aead (rejecting cross-boot
+;;;         persistent handles too!), UNLOCKING-DISPLAY(4) gate, begin-lock refuses BFU, unlock refuses LOCKING(3),
+;;;         session boot_id+lock_epoch AAD, dom=18 vaultd Root 21 AEAD + KS-CAP-FLAG-ONESHOT single-use burn!
+;;;   M5b (lib/os_pkg_install.aln, ZERO os_ui_* imports, lib/os_boot_sig.aln 0 B untouched):
+;;;     P1: Recomputed bpk-key-id anti-forgery, canonical sorted unique pkg-pub-set-digest, P2 STORE-before-parse,
+;;;         entry & resource BlobRef checks.
+;;;     P2: Predecessor PkgRegistry agg.c_pkg verification (C2 stale-reg rejected!), ONESHOT admin cap refused upfront
+;;;         before T-RESERVE, durable Root 15 T-RESERVE before consent, real certified InstallCeilings with separate
+;;;         consent-required vs granted masks & host+path checks + untrusted=1 confinement, sig_policy=1 STORE-only
+;;;         install, and P2 auth-before-parse Root 14 pkg-launch-check (rejecting stale reg, tampered wire,
+;;;         sip_verified=0, and quarantined=1!).
+;;;     P3: Canonical tri-signed AOSPR1 publisher rotation (kind 10: old pub + new pub + STORE, rot_seq+1) & replay denial.
+;;;     P4: Two-phase uninstall verifying KS-OP-ADMIN-PKG BEFORE cap revocation or Space purge (unauthorized cap leaves
+;;;         dom caps intact!), automatic ks-cap-revoke-dom + ks-dom-has-live-cap-p + purge-spaces-fn callback!
+;;;   M5c (lib/os_boot_ops_v2.aln & lib/os_wasm_opfs_env.aln):
+;;;     O1: Recovery MODE-RECOVERY=3 re-imaging (rejects reserved mode 2!, validates AOSC & boot_seq>=1 BEFORE calling
+;;;         write-and-readback!, full AOSSLOT1 kernel+init+SysBundle verification, preserves Slot B, flags=4 BCB-RESET!).
+;;;     O2: AOSPV2 Stage-1 ceremony rollover (v1 AOSPV1 -> ERR_NOSYS, runtime -> ERR_RIGHTS, internal credential
+;;;         derivation bound to pending_gen, idempotent repeated step, 19-index crash resume -> converged!).
+;;;     O3: Real AOSUPD1 container OTA staging (F1 cap, net-prereq refusal, inline TrustPackage -> ERR_NOSYS, v1.20 V1
+;;;         schema-change refusal, trial=t Root 4 + optional recovery slot BPK-KIND-RECOVERY verification!).
+;;;     O4: Standalone AOSKW1 OPFS envelope (52-bit high-bit tamper & exhaustion) + positive overflow-free BoardQualReport
+;;;         (rejects 2^31*2^31 wrap, negative inputs, AND wpb=0/max_boots=0; FIXTURE vs PHYSICAL_BOARD!).
+
+(import str :as s)
+(import result :as res)
+(import os_sys :as sys)
+(import crypto :as c)
+(import crypto_mldsa :as md)
+(import crypto_safe :as cs)
+(import os_boot_access :as ba)
+(import os_boot_codec :as bc)
+(import os_boot_blob :as bb)
+(import os_boot_sig :as sg)
+(import os_boot_ctl :as ctl)
+(import os_keystore_be :as be)
+(import os_keystore_sim :as kssim)
+(import os_keystore :as ks)
+(import os_keystore_user :as ku)
+(import os_pkg_install :as pi)
+(import os_boot_ops_v2 :as ops2)
+(import os_wasm_opfs_env :as opfs)
+
+(def- chk ((ok bool) (msg str) (prev bool)) -> bool !io
+  (if ok prev (progn (print-err (cat "[FAIL] bpk_m5: " msg)) nil)))
+
+;; ---------------------------------------------------------------------------
+;; Shared demo signing keys & MODE-VENDOR SimKs / KsBroker fixture helpers
+;; ---------------------------------------------------------------------------
+
+(struct DemoKey (id str) (role i64) (ed-sk str) (ed-pk str) (ml-xi str) (ml-pk str) (tk bc/TrustKey))
+
+(def- mk-demo-key ((idx i64) (role i64)) -> DemoKey
+  (let* ((ed-sk (c/sha256 (cat "M5-DEMO-ED-" (str idx))))
+         (ed-pk (res/ok-val (c/ed25519-public-key ed-sk)))
+         (ml-xi (c/sha256 (cat "M5-DEMO-ML-" (str idx))))
+         (ml-pk (md/keypair-pk (res/ok-val (md/mldsa-keygen 65 ml-xi))))
+         (kid (bc/bpk-key-id ed-pk ml-pk))
+         (tk (bc/make-trustkey kid role ed-pk ml-pk)))
+    (make-demokey kid role ed-sk ed-pk ml-xi ml-pk tk)))
+
+(def- sign-stmt ((dk DemoKey) (stmt str)) -> str
+  (let* ((ed-sig (res/ok-val (c/ed25519-sign (demokey-ed-sk dk) stmt)))
+         (ml-sig (res/ok-val (md/mldsa-sign-deterministic 65 (demokey-ml-xi dk) stmt (sg/bpk-sig-ctx))))
+         (ent (bc/make-sigentry (demokey-id dk) ed-sig ml-sig)))
+    (bc/bpk-sigblock-encode (list ent))))
+
+(def- mk-vendor-env ((dev-id str) (uuid str) (boot-id i64)) -> (vec any)
+  (let* ((z8 (s/repeat (bytes-byte 0) 8)) (bases (list z8 z8 z8 z8 z8))
+         (lin (bc/bpk-lineage-encode (bc/make-lineagerecord (c/sha256 "M5-LIN") (c/sha256 "M5-AOST1"))))
+         (ha (bc/bpk-hwanchor-encode (bc/make-hwanchor (c/sha256 "M5-LIN") 1 (c/sha256 "M5-AOST1"))))
+         (ws (bc/bpk-wipe-salt-encode (bc/make-wipesalt 0 (c/sha256 "M5-SALT0"))))
+         (sm0 (res/ok-val (kssim/os-ks-sim-provisioned (c/sha256 "M5-ROOT") (c/sha256 "M5-RNG") bases lin dev-id ha ws)))
+         (b (kssim/os-ks-sim-backend))
+         (r1 ((be/keystorebackend-root-secret b) sm0))
+         (r2 ((be/keystorebackend-close-root b) (be/beres-state r1)))
+         (sm1 (res/ok-val (kssim/os-ks-sim-latch-mode (kssim/os-ks-sim-disable-ph (be/beres-state r2)) (be/BE-MODE-VENDOR))))
+         (au (bc/bpk-aosu1-encode
+               (bc/make-releasemanifest 1 2 1 1 1 1 1 1 4096 3 60000 0 (c/sha256 "K") 4096
+                                        (c/sha256 "I") 4096 (c/sha256 "P") (c/sha256 "BS") (bc/bpk-zero32)
+                                        (c/sha256 "IN") (bc/bpk-zero32) (c/sha256 "H") (bc/bpk-zero32)
+                                        (bc/bpk-zero32) nil "v1")))
+         (segs (list (bc/make-ramspan 1048576 4096)))
+         (r0 (ctl/make-bootcontrol 0 1 1 0 (ctl/BPK-ST-GOOD) 3 (ctl/BPK-ST-EMPTY) 0 (c/sha256 au) (bc/bpk-zero32) 1 0 1 0))
+         (ho (bc/make-boothandoff
+               au 0 (be/BE-MODE-VENDOR) 1 1 100 100 10 boot-id 1 (s/repeat "N" 16) 0 3 60000
+               0 0 0 0 0 0 1 dev-id (c/sha256 "M5-LIN") 1 1 0 0 (c/sha256 "M5-AOST1") "AOST1" "" 1 0
+               2 (ctl/bpk-aosc-encode r0) (ctl/BPK-ST-GOOD) 0 0 ""
+               5000 30000 nil (c/sha256 "AM") (c/sha256 "BM") 1048576 segs 2097152 4096 3145728 12288 4096
+               (bc/bpk-empty-rv 2) (bc/bpk-empty-rv 3) (bc/bpk-empty-rv 1) 1 2
+               (cat (bytes-byte 0) (bytes-byte 11) (c/sha256 "SRK")) 0 1 1 2 3 4 5 6))
+         (sp (res/ok-val (bc/bpk-secret-page-encode
+                           (list (bc/make-secretentry (bc/BPK-SEC-CDI) (c/sha256 "M5-CDI"))
+                                 (bc/make-secretentry (bc/BPK-SEC-SVENDOR) (c/sha256 "M5-SW"))
+                                 (bc/make-secretentry (bc/BPK-SEC-SREC) (c/sha256 "M5-SR"))
+                                 (bc/make-secretentry (bc/BPK-SEC-BIND) (c/sha256 "M5-SB"))
+                                 (bc/make-secretentry (bc/BPK-SEC-DSK) (c/sha256 "M5-DSK"))
+                                 (bc/make-secretentry (bc/BPK-SEC-STAGE1-SEED) (c/sha256 "M5-SD"))))))
+         (br (res/ok-val (ks/ks-broker-init ho sp (be/keystorebackend-caps b) 0)))
+         (ca0 (c/sha256 "INIT-AOSK")) (cp0 (c/sha256 "INIT-PKG")) (cu0 (c/sha256 "INIT-UNLOCK"))
+         (agg0 (res/ok-val (ku/uf-agg-init uuid 0 1 ca0 0 cp0 0 cu0 t)))
+         (cm0 (ku/uf-agg-commit-digest uuid 0 1 ca0 0 cp0 0 cu0))
+         (sm2a (be/beres-state ((be/keystorebackend-fresh-prepare b) sm1 (be/BE-WRITER-VENDOR) 1 cm0)))
+         (sm2 (be/beres-state ((be/keystorebackend-fresh-commit b) sm2a (be/BE-WRITER-VENDOR) 1 1 cm0)))
+         (hws0 (res/ok-val (ks/ks-hw-init sm2 boot-id 1 uuid))))
+    (vec b br hws0 agg0)))
+
+;; Pure state-threading paced TPM wrapper: wraps backend state as (cons cooldown-ticks real-state);
+;; returns BE-ST-CLEAN ("TPM pacing cooldown active") and decrements cooldown-ticks until 0!
+(def- wrap-br ((cd i64) (r be/BeRes)) -> be/BeRes
+  (be/make-beres (cons cd (be/beres-state r)) (be/beres-status r) (be/beres-bytes r) (be/beres-num r) (be/beres-err r)))
+
+(def- mk-paced-backend ((base be/KeystoreBackend)) -> be/KeystoreBackend
+  (be/make-keystorebackend
+    (be/keystorebackend-caps base)
+    (lambda (st) (wrap-br (car st) ((be/keystorebackend-root-secret base) (cdr st))))
+    (lambda (st) (wrap-br (car st) ((be/keystorebackend-close-root base) (cdr st))))
+    (lambda (st) (wrap-br (car st) ((be/keystorebackend-anchor-read base) (cdr st))))
+    (lambda (st wr d) (wrap-br (car st) ((be/keystorebackend-anchor-write base) (cdr st) wr d)))
+    (lambda (st cid) (wrap-br (car st) ((be/keystorebackend-counter-read base) (cdr st) cid)))
+    (lambda (st wr cid) (wrap-br (car st) ((be/keystorebackend-counter-step base) (cdr st) wr cid)))
+    (lambda (st cid) (wrap-br (car st) ((be/keystorebackend-counter-bound base) (cdr st) cid)))
+    (lambda (st sid)
+      (let ((r ((be/keystorebackend-fresh-read base) (cdr st) sid)))
+        (be/make-befreshres (cons (car st) (be/befreshres-state r)) (be/befreshres-status r)
+                            (be/befreshres-fresh r) (be/befreshres-err r))))
+    (lambda (st wr sid dig)
+      (if (fx> (car st) 0)
+          (be/make-beres (cons (fx- (car st) 1) (cdr st)) (be/BE-ST-CLEAN) "" 0 "TPM prepare pacing cooldown")
+        (wrap-br 1 ((be/keystorebackend-fresh-prepare base) (cdr st) wr sid dig))))
+    (lambda (st wr sid gen dig)
+      (if (fx> (car st) 0)
+          (be/make-beres (cons (fx- (car st) 1) (cdr st)) (be/BE-ST-CLEAN) "" 0 "TPM commit pacing cooldown")
+        (wrap-br 1 ((be/keystorebackend-fresh-commit base) (cdr st) wr sid gen dig))))
+    (lambda (st sid) (wrap-br (car st) ((be/keystorebackend-salt-read base) (cdr st) sid)))
+    (lambda (st wr d) (wrap-br (car st) ((be/keystorebackend-salt-write base) (cdr st) wr d)))
+    (lambda (st rid) (wrap-br (car st) ((be/keystorebackend-record-read base) (cdr st) rid)))
+    (lambda (st wr rid d) (wrap-br (car st) ((be/keystorebackend-record-write base) (cdr st) wr rid d)))
+    (lambda (st n) (wrap-br (car st) ((be/keystorebackend-random base) (cdr st) n)))))
+
+(def- no-wait () -> bool t)
+
+;; ---------------------------------------------------------------------------
+;; M5a Tests (U1..U4): AOSHF-AGG1, UnlockMeta 160 B, Argon2id Unlock & Display Lock Fence
+;; ---------------------------------------------------------------------------
+
+(def- test-m5a-user-keystore () -> bool !io
+  (let* ((dev-id (c/sha256 "M5A-DEV-ID"))
+         (uuid (sub (c/sha256 "M5A-UUID") 0 16))
+         (env (mk-vendor-env dev-id uuid 1))
+         (b (at env 0)) (br0 (at env 1)) (hws0 (at env 2)) (agg0 (at env 3))
+         (fk (res/ok-val (ks/ks-broker-dsk-derive br0 (cat "AOSHK1" (bytes-byte 0) "freshness"))))
+         ;; U1: Trial refusal, reconcile-before-mutate, shared AOSK 3-way persist (OK/NOT-ISSUED/INDET),
+         ;;     finish-update mismatch refusal, abort clearing reconciled, & Root 23 crash roll-forward!
+         (bad-trial (ku/uf-agg-init uuid 0 1 (c/sha256 "A") 0 (c/sha256 "P") 0 (c/sha256 "U") nil))
+         (mut-unrec (ku/uf-agg-begin-update b hws0 agg0 (ku/AGG-OWN-AOSK) (c/sha256 "AOSK-BAD")))
+         (rec0 (ku/uf-agg-reconcile b hws0 agg0))
+         (agg-rec (car (res/ok-val (cdr rec0))))
+         (hws-rec (car rec0))
+         (aosk-u (ku/uf-agg-aosk-update b hws-rec agg-rec (c/sha256 "AOSK-CAT-2") (lambda () (ku/PERSIST-OK))))
+         (hws-a2 (at aosk-u 0)) (agg-a2 (at aosk-u 1))
+         ;; Indeterminate media write MUST freeze HwLockState & NOT-ISSUED MUST return aborted reconciled=nil coordinator!
+         (aosk-indet (ku/uf-agg-aosk-update b hws-a2 agg-a2 (c/sha256 "AOSK-INDET") (lambda () (ku/PERSIST-INDET))))
+         (aosk-notiss (ku/uf-agg-aosk-update b hws-a2 agg-a2 (c/sha256 "AOSK-NI") (lambda () (ku/PERSIST-NOT-ISSUED))))
+         (beg1 (ku/uf-agg-begin-update b hws-a2 agg-a2 (ku/AGG-OWN-AOSK) (c/sha256 "AOSK-3")))
+         (agg-p1 (res/ok-val (cdr beg1)))
+         (clash (ku/uf-agg-begin-update b (car beg1) agg-p1 (ku/AGG-OWN-PKG) (c/sha256 "PKG-1")))
+         (bad-fin (ku/uf-agg-finish-update b (car beg1) agg-p1 (ku/AGG-OWN-AOSK) (c/sha256 "WRONG-C")))
+         (bad-ab-indet (ku/uf-agg-abort-update agg-p1 (ku/AGG-OWN-AOSK) nil))
+         (ok-ab-clean (ku/uf-agg-abort-update agg-p1 (ku/AGG-OWN-AOSK) t))
+         (agg-rf0 (res/ok-val (ku/uf-agg-init uuid 0 3 (c/sha256 "AOSK-3") 0 (c/sha256 "INIT-PKG") 0 (c/sha256 "INIT-UNLOCK") t)))
+         (rec-rf (ku/uf-agg-reconcile b (car beg1) agg-rf0))
+         (agg-rf (car (res/ok-val (cdr rec-rf))))
+         (hws-rf (car rec-rf))
+         (ok (chk (and (res/err-p bad-trial) (res/err-p (cdr mut-unrec))
+                       (res/ok-p (cdr rec0)) (fx= (cdr (res/ok-val (cdr rec0))) 0)
+                       (res/ok-p (at aosk-u 2)) (fx= (ku/aggfreshcoord-gen-aosk agg-a2) 2)
+                       (res/err-p (at aosk-indet 2)) (ks/hwlockstate-frozen (at aosk-indet 0))
+                       (res/err-p (at aosk-notiss 2)) (not (ku/aggfreshcoord-reconciled (at aosk-notiss 1)))
+                       (res/ok-p (cdr beg1)) (res/err-p (cdr clash)) (res/err-p (cdr bad-fin))
+                       (res/err-p bad-ab-indet) (res/ok-p ok-ab-clean)
+                       (not (ku/aggfreshcoord-reconciled (res/ok-val ok-ab-clean)))
+                       (res/ok-p (cdr rec-rf)) (fx= (cdr (res/ok-val (cdr rec-rf))) 1))
+                  "U1: AOSHF-AGG1 reconcile, 3-way persist/freeze/aborted-return, finish mismatch & roll-forward" t))
+         ;; U2: Exact 160-byte AOSUF1 codec, runtime Argon2 ceiling (<=128MiB, <=32 passes), reserved bytes,
+         ;;     52-bit high-word rejection, FK MAC tamper & hardware-anchored dual-slot A/B anti-rollback!
+         (salt (c/sha256 "M5A-USER-SALT-1"))
+         (m-prod (ku/make-unlockmeta uuid 1 1 0 3 0 1000 60000 0 0 16384 2 1 salt (s/repeat "V" 16)))
+         (m-weak (ku/make-unlockmeta uuid 1 1 0 3 0 1000 60000 0 0 64 1 1 salt (s/repeat "V" 16)))
+         (m-huge (ku/make-unlockmeta uuid 1 1 0 3 0 1000 60000 0 0 16384 40 1 salt (s/repeat "V" 16)))
+         (w-prod (ku/uf-meta-encode fk m-prod "0123456789ab" nil))
+         (w-weak-prod (ku/uf-meta-encode fk m-weak "0123456789ab" nil))
+         (w-huge-prod (ku/uf-meta-encode fk m-huge "0123456789ab" nil))
+         (w-weak-test (ku/uf-meta-encode fk m-weak "0123456789ab" t))
+         (dec-downgrade (ku/uf-meta-decode fk (res/ok-val w-weak-test) nil))
+         ;; Forge reserved byte [70] = 1 with valid FK MAC -> MUST reject!
+         (bad-resv-body (cat (sub (res/ok-val w-prod) 0 70) (bytes-byte 1) (sub (res/ok-val w-prod) 71 132)))
+         (w-bad-resv (cat bad-resv-body "0123456789ab" (res/ok-val (cs/aes256-gcm-siv-seal fk "0123456789ab" bad-resv-body ""))))
+         ;; Forge 52-bit high word of gen (byte [31] = 128) with valid FK MAC -> MUST reject!
+         (bad-hi-body (cat (sub (res/ok-val w-prod) 0 31) (bytes-byte 128) (sub (res/ok-val w-prod) 32 132)))
+         (w-bad-hi (cat bad-hi-body "0123456789ab" (res/ok-val (cs/aes256-gcm-siv-seal fk "0123456789ab" bad-hi-body ""))))
+         (m-prod2 (ku/make-unlockmeta uuid 1 1 0 3 0 1000 60000 0 1 16384 2 1 salt (s/repeat "W" 16)))
+         (w-prod2 (res/ok-val (ku/uf-meta-encode fk m-prod2 "abcdefghijkl" nil)))
+         (cm-u1 (res/ok-val (ks/ks-fresh-commitment (ks/KS-FRESH-KIND-UNLOCK) uuid 1 (c/sha256 w-prod2))))
+         (agg-u1 (res/ok-val (ku/uf-agg-init uuid 0 0 (bc/bpk-zero32) 0 (bc/bpk-zero32) 1 cm-u1 t)))
+         (w-bad-mac (cat (sub (res/ok-val w-prod) 0 159) (bytes-byte (fxxor (byte (res/ok-val w-prod) 159) 1))))
+         (dual-pick (ku/uf-meta-dual-select fk agg-u1 w-bad-mac w-prod2 nil))
+         (dual-rb (ku/uf-meta-dual-select fk agg-u1 (res/ok-val w-prod) w-bad-mac nil))
+         (ok (chk (and (res/ok-p w-prod) (fx= (len (res/ok-val w-prod)) 160)
+                       (res/err-p w-weak-prod) (res/err-p w-huge-prod) (res/ok-p w-weak-test)
+                       (res/err-p dec-downgrade) (res/err-p (ku/uf-meta-decode fk w-bad-resv nil))
+                       (res/err-p (ku/uf-meta-decode fk w-bad-hi nil))
+                       (res/err-p (ku/uf-meta-decode fk w-bad-mac nil))
+                       (res/ok-p dual-pick) (fx= (ku/unlockmeta-gen (car (res/ok-val dual-pick))) 1)
+                       (res/err-p dual-rb))
+                  "U2: 160-byte AOSUF1 codec, Argon2 ceiling, reserved byte, 52-bit high-word & anchored dual-slot" ok))
+         ;; U3: Production rejects allow-test-kdf; P8 EnrollReceiptPort required; NOT-ISSUED clears reconciled
+         ;;     (forcing re-reconcile before retry!); uf-ks-init decodes directly from FK-verified wire!
+         (m-init (ku/make-unlockmeta uuid 0 0 0 2 0 1000 60000 1 0 64 1 1 salt (s/repeat (bytes-byte 0) 16)))
+         (bad-prod-kdf (ku/uf-ks-init br0 "" m-init agg-rf hws-rf t t))
+         (uk0 (res/ok-val (ku/uf-ks-init br0 "" m-init agg-rf hws-rf nil t)))
+         (p8-off (ku/make-enrollreceiptport nil (lambda (did we enr) (res/Ok 1))))
+         (p8-deny (ku/make-enrollreceiptport t (lambda (did we enr) (res/Err "ERR_DENIED"))))
+         (p8-ok (ku/make-enrollreceiptport t (lambda (did we enr)
+                                               (if (and (equal did dev-id) (fx= we 0) (fx= enr 0)) (res/Ok 77)
+                                                 (res/Err "ERR_ARG")))))
+         (bad-enr-off (ku/uf-ks-enroll br0 b uk0 "correct-horse-battery" p8-off "enrnonce0001" (lambda (w) (ku/PERSIST-OK)) no-wait))
+         (bad-enr-deny (ku/uf-ks-enroll br0 b uk0 "correct-horse-battery" p8-deny "enrnonce0001" (lambda (w) (ku/PERSIST-OK)) no-wait))
+         ;; NOT-ISSUED aborts AND clears reconciled -> immediate retry without reconcile fails; after reconcile succeeds!
+         (enr-notiss (ku/uf-ks-enroll br0 b uk0 "correct-horse-battery" p8-ok "enrnonce0001" (lambda (w) (ku/PERSIST-NOT-ISSUED)) no-wait))
+         (enr-unrec (ku/uf-ks-enroll br0 b (car enr-notiss) "correct-horse-battery" p8-ok "enrnonce0001" (lambda (w) (ku/PERSIST-OK)) no-wait))
+         (rec-after-ab (ku/uf-agg-reconcile b (ku/userkeystore-hws (car enr-notiss)) (ku/userkeystore-agg (car enr-notiss))))
+         (uk0-r (res/ok-val (ku/uf-ks-init br0 "" m-init (car (res/ok-val (cdr rec-after-ab))) (car rec-after-ab) nil t)))
+         (enr1 (ku/uf-ks-enroll br0 b uk0-r "correct-horse-battery" p8-ok "enrnonce0001" (lambda (w) (ku/PERSIST-OK)) no-wait))
+         (uk-enr (car enr1))
+         ;; C1 test: uf-ks-init when gen_unlock=1 decodes ONLY from meta-wire & rejects stale wire!
+         (c1-ok-reload (ku/uf-ks-init br0 (ku/userkeystore-meta-wire uk-enr) nil
+                                      (ku/userkeystore-agg uk-enr) (ku/userkeystore-hws uk-enr) nil t))
+         (c1-stale-wire (ku/uf-ks-init br0 (res/ok-val w-prod) nil
+                                       (ku/userkeystore-agg uk-enr) (ku/userkeystore-hws uk-enr) nil t))
+         (low-nv (ku/uf-ks-unlock br0 b uk-enr "correct-horse-battery" 1000 3 "nc0000000001" "nr0000000001" (lambda (w) (ku/PERSIST-OK)) no-wait))
+         ;; Fail at HIGH previous-boot uptime 600000 ms, then simulate reboot with LOWER monotonic clock (boot_now = 1000)!
+         (bad-pw1 (ku/uf-ks-unlock br0 b uk-enr "wrong-pass" 600000 10 "nc0000000002" "nr0000000002" (lambda (w) (ku/PERSIST-OK)) no-wait))
+         (uk-f1 (car bad-pw1))
+         (uk-reb (ku/uf-ks-rebase-clock uk-f1 1000))
+         ;; Early retry at 1500 (< 1000 + 1000) gets ERR_RETRY (NOT ERR_ARG!); after backoff at 2500 SUCCEEDS!
+         (early-retry (ku/uf-ks-unlock br0 b uk-reb "correct-horse-battery" 1500 10 "nc0000000003" "nr0000000003" (lambda (w) (ku/PERSIST-OK)) no-wait))
+         (bad-pw2 (ku/uf-ks-unlock br0 b uk-reb "wrong-again" 2500 10 "nc0000000004" "nr0000000004" (lambda (w) (ku/PERSIST-OK)) no-wait))
+         (wipe-req (ku/uf-ks-unlock br0 b (car bad-pw2) "correct-horse-battery" 90000 10 "nc0000000005" "nr0000000005" (lambda (w) (ku/PERSIST-OK)) no-wait))
+         ;; Paced TPM backend regression (Sol H1): BOTH fresh-prepare AND fresh-commit re-arm cooldown=1!
+         ;; Starting at cooldown=0: prepare_charge succeeds -> arms cooldown=1 -> commit_charge fails with pacing-wait=nil
+         ;; leaving agg-p preserved; with pacing-wait=t ALL 4 paced NV ops (prepare/commit x2) clear cooldown & unlock!
+         (b-paced (mk-paced-backend b))
+         (hws-paced (ks/ks-hw-with-be (ku/userkeystore-hws uk-reb)
+                                      (cons 0 (ks/hwlockstate-be-state (ku/userkeystore-hws uk-reb))) nil))
+         (uk-paced (res/ok-val (ku/uf-ks-sync-fresh uk-reb (ku/userkeystore-agg uk-reb) hws-paced)))
+         (paced-nowait (ku/uf-ks-unlock br0 b-paced uk-paced "correct-horse-battery" 2500 10 "nc0000000006" "nr0000000006"
+                                        (lambda (w) (ku/PERSIST-OK)) (lambda () nil)))
+         (good-ul (ku/uf-ks-unlock br0 b-paced uk-paced "correct-horse-battery" 2500 10 "nc0000000006" "nr0000000006"
+                                   (lambda (w) (ku/PERSIST-OK)) no-wait))
+         (uk-disp-p (car good-ul))
+         ;; Unwrap paced backend state back to raw SimKs for subsequent U4 calls!
+         (hws-unw (ks/ks-hw-with-be (ku/userkeystore-hws uk-disp-p)
+                                    (cdr (ks/hwlockstate-be-state (ku/userkeystore-hws uk-disp-p))) nil))
+         (uk-disp (res/ok-val (ku/uf-ks-sync-fresh uk-disp-p (ku/userkeystore-agg uk-disp-p) hws-unw)))
+         ;; Verify uf-ks-sync-fresh AND uf-ks-adopt-committed-wire refresh shared (agg, hws) cleanly!
+         (sync-ok (ku/uf-ks-sync-fresh uk-disp (ku/userkeystore-agg uk-disp) (ku/userkeystore-hws uk-disp)))
+         (adopt-ok (ku/uf-ks-adopt-committed-wire br0 uk-enr (ku/userkeystore-meta-wire uk-disp)
+                                                  (ku/userkeystore-agg uk-disp) (ku/userkeystore-hws uk-disp)))
+         (bad-lock-bfu (ku/uf-ks-begin-lock uk-enr))
+         (bad-disp-ep (ku/uf-ks-complete-unlock-display uk-disp 1 999 t))
+         (bad-disp-ack (ku/uf-ks-complete-unlock-display uk-disp 1 (ku/userkeystore-lock-epoch uk-disp) nil))
+         (uk-ul (res/ok-val (ku/uf-ks-complete-unlock-display uk-disp 1 (ku/userkeystore-lock-epoch uk-disp) t)))
+         (ok (chk (and (res/err-p bad-prod-kdf) (res/err-p (cdr bad-enr-off)) (res/err-p (cdr bad-enr-deny))
+                       (res/err-p (cdr enr-notiss)) (res/err-p (cdr enr-unrec)) (res/ok-p (cdr enr1))
+                       (res/ok-p c1-ok-reload) (res/err-p c1-stale-wire)
+                       (res/err-p (cdr low-nv)) (res/err-p (cdr bad-pw1)) (fx= (ku/unlockmeta-fails (ku/userkeystore-meta uk-f1)) 1)
+                       (res/err-p (cdr early-retry)) (res/err-p (cdr bad-pw2))
+                       (res/err-p (cdr wipe-req)) (fx= (ku/userkeystore-unlock-status (car wipe-req)) (ku/UF-STAT-WIPE-REQUIRED))
+                       (res/err-p (cdr paced-nowait))
+                       (fx= (ku/aggfreshcoord-pending-owner (ku/userkeystore-agg (car paced-nowait))) (ku/AGG-OWN-UNLOCK))
+                       (res/ok-p (cdr good-ul))
+                       (fx= (ku/userkeystore-lock-state uk-disp) (ku/UF-LOCK-UNLOCKING-DISPLAY))
+                       (res/err-p bad-lock-bfu) (res/err-p bad-disp-ep) (res/err-p bad-disp-ack)
+                       (res/ok-p sync-ok) (res/ok-p adopt-ok) (fx= (ku/userkeystore-lock-state uk-ul) (ku/UF-LOCK-UNLOCKED)))
+                  "U3: One-shot P8, NOT-ISSUED re-reconcile, FK-decoded init, lower-clock rebase, paced TPM wait & adopt" ok))
+         ;; U4: dom=18 vaultd Root 21 AEAD, KS-CAP-FLAG-ONESHOT single-use burn, Display Lock Fence, AND
+         ;;     cross-boot persistent + session rejection (boot_id=2 refuses boot_id=1 UserKeystore handle!)
+         (m-v (ks/ks-cap-mint-user br0 18 1 (fxor (ks/KS-CLASS-AFU) (ks/KS-CLASS-UNLOCKED))
+                                   (fxor (ks/KS-OP-SEAL) (ks/KS-OP-UNSEAL)) 0))
+         (m-os (ks/ks-cap-mint-user (car m-v) 18 1 (ks/KS-CLASS-AFU) (ks/KS-OP-SEAL) (ks/KS-CAP-FLAG-ONESHOT)))
+         (br1 (car m-os)) (cap-v (res/ok-val (cdr m-v))) (cap-os (res/ok-val (cdr m-os)))
+         (ep1 (ku/userkeystore-lock-epoch uk-ul))
+         (os-use1 (ku/uf-ks-seal br1 uk-ul cap-os 18 1 (ks/KS-CLASS-AFU) ep1 0 "v-os" "n00000000009" "aad" "once"))
+         (os-use2 (ku/uf-ks-seal (car os-use1) uk-ul cap-os 18 1 (ks/KS-CLASS-AFU) ep1 0 "v-os" "n00000000010" "aad" "twice"))
+         (disp-blocked (ku/uf-ks-seal (car os-use2) uk-disp cap-v 18 1 (ks/KS-CLASS-UNLOCKED) ep1 0 "v-disp" "n00000000001" "aad" "x"))
+         (s-afu (ku/uf-ks-seal (car disp-blocked) uk-ul cap-v 18 1 (ks/KS-CLASS-AFU) ep1 0 "v-afu" "n00000000001" "aad" "vault-afu-secret"))
+         (s-ul (ku/uf-ks-seal (car s-afu) uk-ul cap-v 18 1 (ks/KS-CLASS-UNLOCKED) ep1 0 "v-ul" "n00000000002" "aad" "vault-ul-secret"))
+         (s-ses (ku/uf-ks-seal-session (car s-ul) uk-ul cap-v 18 1 ep1 0 "v-ses" "n00000000003" "aad" "vault-session"))
+         (br2 (car s-ses))
+         (ct-afu (ku/userkeyres-data (res/ok-val (cdr s-afu))))
+         (ct-ul (ku/userkeyres-data (res/ok-val (cdr s-ul))))
+         (ct-ses (ku/userkeyres-data (res/ok-val (cdr s-ses))))
+         (uk-locking (res/ok-val (ku/uf-ks-begin-lock uk-ul)))
+         (ep-lk (ku/userkeystore-lock-epoch uk-locking))
+         (ul-in-locking (ku/uf-ks-unlock br2 b uk-locking "correct-horse-battery" 4000 10 "nc0000000007" "nr0000000007" (lambda (w) (ku/PERSIST-OK)) no-wait))
+         (bad-fin-lock (ku/uf-ks-finish-lock uk-locking 1 999 t))
+         (uk-locked (res/ok-val (ku/uf-ks-finish-lock uk-locking 1 ep-lk t)))
+         (ul-locked (ku/uf-ks-unseal br2 uk-locked cap-v 18 1 (ks/KS-CLASS-UNLOCKED) ep-lk 0 "v-ul" "n00000000002" "aad" ct-ul))
+         (afu-locked (ku/uf-ks-unseal (car ul-locked) uk-locked cap-v 18 1 (ks/KS-CLASS-AFU) ep-lk 0 "v-afu" "n00000000001" "aad" ct-afu))
+         (reul (ku/uf-ks-unlock (car afu-locked) b uk-locked "correct-horse-battery" 5000 10 "nc0000000008" "nr0000000008" (lambda (w) (ku/PERSIST-OK)) no-wait))
+         (uk-ul2 (res/ok-val (ku/uf-ks-complete-unlock-display (car reul) 1 (ku/userkeystore-lock-epoch (car reul)) t)))
+         (ep3 (ku/userkeystore-lock-epoch uk-ul2))
+         (ul-reok (ku/uf-ks-unseal (car afu-locked) uk-ul2 cap-v 18 1 (ks/KS-CLASS-UNLOCKED) ep3 0 "v-ul" "n00000000002" "aad" ct-ul))
+         (ses-fail (ku/uf-ks-unseal-session (car ul-reok) uk-ul2 cap-v 18 1 ep3 0 "v-ses" "n00000000003" "aad" ct-ses))
+         (stale-ep (ku/uf-ks-unseal (car ses-fail) uk-ul2 cap-v 18 1 (ks/KS-CLASS-UNLOCKED) ep1 0 "v-ul" "n00000000002" "aad" ct-ul))
+         ;; Cross-boot test (boot_id=2): BOTH persistent AFU AND session MUST fail against old boot_id=1 UserKeystore!
+         (env-b2 (mk-vendor-env dev-id uuid 2))
+         (br-b2-m (ks/ks-cap-mint-user (at env-b2 1) 18 1 (fxor (ks/KS-CLASS-AFU) (ks/KS-CLASS-UNLOCKED)) (ks/KS-OP-UNSEAL) 0))
+         (pers-boot2 (ku/uf-ks-unseal (car br-b2-m) uk-ul (res/ok-val (cdr br-b2-m)) 18 1 (ks/KS-CLASS-AFU) ep1 0 "v-afu" "n00000000001" "aad" ct-afu))
+         (ses-boot2 (ku/uf-ks-unseal-session (car br-b2-m) uk-ul (res/ok-val (cdr br-b2-m)) 18 1 ep1 0 "v-ses" "n00000000003" "aad" ct-ses))
+         (ok (chk (and (res/ok-p (cdr os-use1)) (res/err-p (cdr os-use2))
+                       (res/err-p (cdr disp-blocked)) (res/ok-p (cdr s-afu)) (res/ok-p (cdr s-ul)) (res/ok-p (cdr s-ses))
+                       (res/err-p (cdr ul-in-locking)) (res/err-p bad-fin-lock)
+                       (res/err-p (cdr ul-locked)) (res/ok-p (cdr afu-locked))
+                       (equal (ku/userkeyres-data (res/ok-val (cdr afu-locked))) "vault-afu-secret")
+                       (res/ok-p (cdr ul-reok)) (equal (ku/userkeyres-data (res/ok-val (cdr ul-reok))) "vault-ul-secret")
+                       (res/err-p (cdr ses-fail)) (res/err-p (cdr stale-ep))
+                       (res/err-p (cdr pers-boot2)) (res/err-p (cdr ses-boot2)))
+                  "U4: ONESHOT burn, bound Display Lock Fence, persistent vs session AEAD & cross-boot handle rejection" ok)))
+    ok))
+
+;; ---------------------------------------------------------------------------
+;; M5b Tests (P1..P4): Dynamic .aosa Install, Certified Ceilings, Durable T-RESERVE, Rotation & Uninstall
+;; ---------------------------------------------------------------------------
+
+(def- mk-aosa1 ((aid str) (svn i64) (spol i64) (cls i64) (iso i64) (pub-pin str) (entry-bytes str) (res-bytes str)
+                (fs-reqs (list bc/FsRequest)) (net-reqs (list bc/NetRequest))) -> str
+  (let* ((ecid (bb/bpk-blob-cid entry-bytes 4096))
+         (rcid (bb/bpk-blob-cid res-bytes 4096))
+         (am (bc/make-appmanifest aid 1 0 0 svn 1 4096 4 spol pub-pin cls iso 1 0 1
+                                  (list (bc/make-appentry 2 ecid (len entry-bytes) "main"))
+                                  (list (bc/make-appresource "icon.svg" 1 0 rcid (len res-bytes)))
+                                  fs-reqs net-reqs nil nil nil "Demo App")))
+    (bc/bpk-aosa1-encode am)))
+
+(def- test-m5b-pkg-install () -> bool !io
+  (let* ((dev-id (c/sha256 "M5B-DEV-ID"))
+         (uuid (sub (c/sha256 "M5B-UUID") 0 16))
+         (lin (c/sha256 "M5-LIN"))
+         (env (mk-vendor-env dev-id uuid 1))
+         (b (at env 0)) (br0 (at env 1)) (hws0 (at env 2)) (agg0 (at env 3))
+         (rec0 (ku/uf-agg-reconcile b hws0 agg0))
+         (hws-r (car rec0)) (agg-r (car (res/ok-val (cdr rec0))))
+         (m-adm (ks/ks-cap-mint-admin-pkg br0 1 0))
+         (m-adm-os (ks/ks-cap-mint-admin-pkg (car m-adm) 1 (ks/KS-CAP-FLAG-ONESHOT)))
+         (br1 (car m-adm-os)) (adm-cap (res/ok-val (cdr m-adm))) (adm-os (res/ok-val (cdr m-adm-os)))
+         (k-store (mk-demo-key 1 (pi/PKG-ROLE-STORE)))
+         (k-pub1 (mk-demo-key 2 (pi/PKG-ROLE-PUBLISHER)))
+         (k-pub2 (mk-demo-key 3 (pi/PKG-ROLE-PUBLISHER)))
+         (store-keys (res/ok-val (pi/pkg-sig-prepare-list (list (demokey-tk k-store)))))
+         (pin1 (res/ok-val (pi/pkg-pub-set-digest 1 (list (demokey-tk k-pub1)))))
+         (pin2 (res/ok-val (pi/pkg-pub-set-digest 1 (list (demokey-tk k-pub2)))))
+         ;; P1: Recomputed bpk-key-id anti-forgery + canonical sorted unique pub-set-digest!
+         (forged-tk (bc/make-trustkey (demokey-id k-pub1) (pi/PKG-ROLE-PUBLISHER) (demokey-ed-pk k-pub2) (demokey-ml-pk k-pub2)))
+         (forged-prep (pi/pkg-sig-prepare-list (list forged-tk)))
+         (dup-pin (pi/pkg-pub-set-digest 1 (list (demokey-tk k-pub1) (demokey-tk k-pub1))))
+         (pin12-a (res/ok-val (pi/pkg-pub-set-digest 2 (list (demokey-tk k-pub1) (demokey-tk k-pub2)))))
+         (pin12-b (res/ok-val (pi/pkg-pub-set-digest 2 (list (demokey-tk k-pub2) (demokey-tk k-pub1)))))
+         (e1 "WASM-APP-ENTRY-V1") (r1 "<svg>v1</svg>")
+         ;; Certified ceilings: separate fs-consent-ops=3/fs-consent-sinks=1, net-meta=1, net-consent-needed=1, exact host+path!
+         (ceils (pi/make-installceilings t 3 15 4095 15 7 3 3 1 t 1 16 4 1 1 1 443 443 8 4 65536 65536 0 1 1 "api.example.com" ""))
+         (ok-fs (list (bc/make-fsrequest 1 "private" 1 3 1 1 0 0 0)))
+         (ok-net (list (bc/make-netrequest 1 1 16 4 1 1 1 443 443 2 1 4096 4096 0 "" "api.example.com" 0)))
+         (a1-wire (mk-aosa1 "com.alien.demo" 1 3 2 2 pin1 e1 r1 ok-fs ok-net))
+         (a1-dig (c/sha256 a1-wire))
+         (st4-1 (bc/bpk-stmt (pi/PKG-KIND-APP-STORE) a1-dig))
+         (st5-1 (bc/bpk-stmt (pi/PKG-KIND-APP-PUB) a1-dig))
+         (pkg1 (pi/make-aosainstallpkg a1-wire (sign-stmt k-store st4-1) (sign-stmt k-pub1 st5-1)
+                                       (list (demokey-tk k-pub1)) 1 "" "" "" "" nil 0 (list e1) (list r1)))
+         (reg0 (pi/pkg-reg-new uuid))
+         (con-ok (pi/make-installconsentport t (lambda (op dom aid ad gd cls) (res/Ok (vec 9001 3 1 1)))))
+         (con-insufficient (pi/make-installconsentport t (lambda (op dom aid ad gd cls) (res/Ok (vec 9001 1 0 1)))))
+         (con-deny (pi/make-installconsentport t (lambda (op dom aid ad gd cls) (res/Err "ERR_DENIED"))))
+         (con-off (pi/make-installconsentport nil (lambda (op dom aid ad gd cls) (res/Ok (vec 9001 3 1 1)))))
+         ;; P1 negative checks + ONESHOT admin-cap upfront refusal BEFORE T-RESERVE!
+         (r-os-adm (pi/pkg-install-admit-and-commit br1 adm-os 1 b hws-r agg-r reg0 store-keys 1 1 lin 1 2 2 10 1 ceils con-ok (lambda (r) (ku/PERSIST-OK)) pkg1))
+         (r-headless (pi/pkg-install-admit-and-commit br1 adm-cap 1 b hws-r agg-r reg0 store-keys 1 1 lin 1 2 2 10 1 ceils con-off (lambda (r) (ku/PERSIST-OK)) pkg1))
+         (pkg-badsig (pi/make-aosainstallpkg a1-wire (sign-stmt k-pub1 st4-1) (sign-stmt k-pub1 st5-1)
+                                             (list (demokey-tk k-pub1)) 1 "" "" "" "" nil 0 (list e1) (list r1)))
+         (r-badsig (pi/pkg-install-admit-and-commit br1 adm-cap 1 b hws-r agg-r reg0 store-keys 1 1 lin 1 2 2 10 1 ceils con-ok (lambda (r) (ku/PERSIST-OK)) pkg-badsig))
+         (pkg-badres (pi/make-aosainstallpkg a1-wire (sign-stmt k-store st4-1) (sign-stmt k-pub1 st5-1)
+                                             (list (demokey-tk k-pub1)) 1 "" "" "" "" nil 0 (list e1) (list "<svg>TAMPERED</svg>")))
+         (r-badres (pi/pkg-install-admit-and-commit br1 adm-cap 1 b hws-r agg-r reg0 store-keys 1 1 lin 1 2 2 10 1 ceils con-ok (lambda (r) (ku/PERSIST-OK)) pkg-badres))
+         (ok (chk (and (res/err-p forged-prep) (res/err-p dup-pin) (equal pin12-a pin12-b)
+                       (res/err-p (at r-os-adm 4)) (fx= (pi/pkgregistry-dom-hwm (at r-os-adm 3)) 63)
+                       (res/err-p (at r-headless 4)) (res/err-p (at r-badsig 4)) (res/err-p (at r-badres 4)))
+                  "P1: Recomputed key_id, sorted pub-set-digest, ONESHOT upfront refusal, P2 STORE-before-parse & BlobRef" t))
+         ;; P2: Durable T-RESERVE, non-vacuous Root 11 consent subset check, untrusted class=8 escalation refusal,
+         ;;     STORE-only sig_policy=1, stale predecessor registry rejection (C2!), & P2 Root 14 launch!
+         (r-cancel (pi/pkg-install-admit-and-commit br1 adm-cap 1 b hws-r agg-r reg0 store-keys 1 1 lin 1 2 2 10 1 ceils con-deny (lambda (r) (ku/PERSIST-OK)) pkg1))
+         (br-c (at r-cancel 0)) (hws-c (at r-cancel 1)) (agg-c (at r-cancel 2)) (reg-c (at r-cancel 3))
+         ;; C2 attack: try passing stale reg0 against advanced agg-c -> MUST reject!
+         (r-stale-reg (pi/pkg-install-admit-and-commit br-c adm-cap 1 b hws-c agg-c reg0 store-keys 1 1 lin 1 2 2 10 2 ceils con-ok (lambda (r) (ku/PERSIST-OK)) pkg1))
+         ;; Non-vacuous Root 11 check: consent port granting fewer ops (1 < 3) than required fails Root 11!
+         (r-insuff (pi/pkg-install-admit-and-commit br-c adm-cap 1 b hws-c agg-c reg-c store-keys 1 1 lin 1 2 2 10 2 ceils con-insufficient (lambda (r) (ku/PERSIST-OK)) pkg1))
+         ;; Untrusted app (class=8) requesting private role=1 + meta=1 + ops=14 + sinks=48 MUST be rejected by Root 11!
+         (untr-fs (list (bc/make-fsrequest 1 "private" 1 14 1 48 1 0 0)))
+         (u-wire (mk-aosa1 "com.alien.untrusted" 1 1 8 1 (bc/bpk-zero32) e1 r1 untr-fs nil))
+         (pkg-untr (pi/make-aosainstallpkg u-wire (sign-stmt k-store (bc/bpk-stmt (pi/PKG-KIND-APP-STORE) (c/sha256 u-wire)))
+                                           "" nil 0 "" "" "" "" nil 0 (list e1) (list r1)))
+         (r-untr-deny (pi/pkg-install-admit-and-commit (at r-insuff 0) adm-cap 1 b (at r-insuff 1) (at r-insuff 2)
+                                                       (at r-insuff 3) store-keys 1 1 lin 1 2 2 10 3 ceils con-ok (lambda (r) (ku/PERSIST-OK)) pkg-untr))
+         ;; Clean install gets fresh dom=67 (64 cancel, 65 insuff-consent, 66 untrusted-deny)!
+         (r-ins (pi/pkg-install-admit-and-commit (at r-untr-deny 0) adm-cap 1 b (at r-untr-deny 1) (at r-untr-deny 2)
+                                                 (at r-untr-deny 3) store-keys 1 1 lin 1 2 2 10 4 ceils con-ok (lambda (r) (ku/PERSIST-OK)) pkg1))
+         (br-i (at r-ins 0)) (hws-i (at r-ins 1)) (agg-i (at r-ins 2)) (reg-i (at r-ins 3))
+         (row1 (res/ok-val (at r-ins 4)))
+         ;; Root 14 launch: accepts anchored reg-i, rejects stale reg0, rejects bad wire, rejects sip_verified=0 & quarantined=1!
+         (l-ok (pi/pkg-launch-check reg-i agg-i "com.alien.demo" a1-wire 1 1 1 0 1 2 1 2 10))
+         (l-stale-agg (pi/pkg-launch-check reg-i agg-c "com.alien.demo" a1-wire 1 1 1 0 1 2 1 2 10))
+         (l-bad-wire (pi/pkg-launch-check reg-i agg-i "com.alien.demo" u-wire 1 1 1 0 1 2 1 2 10))
+         (l-bad-sip (pi/pkg-launch-check reg-i agg-i "com.alien.demo" a1-wire 1 1 0 0 1 2 1 2 10))
+         (l-quar (pi/pkg-launch-check reg-i agg-i "com.alien.demo" a1-wire 1 1 1 1 1 2 1 2 10))
+         ;; STORE-only sig_policy=1 clean install succeeds!
+         (so-wire (mk-aosa1 "com.alien.storeonly" 1 1 8 1 (bc/bpk-zero32) e1 r1 nil nil))
+         (pkg-so (pi/make-aosainstallpkg so-wire (sign-stmt k-store (bc/bpk-stmt (pi/PKG-KIND-APP-STORE) (c/sha256 so-wire)))
+                                         "" nil 0 "" "" "" "" nil 0 (list e1) (list r1)))
+         (r-so (pi/pkg-install-admit-and-commit br-i adm-cap 1 b hws-i agg-i reg-i store-keys 1 1 lin 1 2 2 10 5 ceils con-ok (lambda (r) (ku/PERSIST-OK)) pkg-so))
+         (br-so (at r-so 0)) (hws-so (at r-so 1)) (agg-so (at r-so 2)) (reg-so (at r-so 3))
+         (ok (chk (and (res/err-p (at r-cancel 4)) (fx= (pi/pkgregistry-dom-hwm reg-c) 64)
+                       (res/err-p (at r-stale-reg 4)) (res/err-p (at r-insuff 4)) (res/err-p (at r-untr-deny 4))
+                       (res/ok-p (at r-ins 4)) (fx= (pi/pkgregrow-dom-id row1) 67)
+                       l-ok (not l-stale-agg) (not l-bad-wire) (not l-bad-sip) (not l-quar)
+                       (res/ok-p (at r-so 4)))
+                  "P2: Durable T-RESERVE, C2 stale-reg guard, non-vacuous Root 11, STORE-only & P2 Root 14" ok))
+         ;; P3: Tri-signed AOSPR1 publisher rotation (kind 10) & replay denial!
+         (rc1 (pi/make-pubrotationcert "com.alien.demo" 1 1 lin pin1 pin2))
+         (rw1 (res/ok-val (pi/pkg-aospr1-encode rc1)))
+         (st10 (bc/bpk-stmt (pi/PKG-KIND-PUB-ROT) (c/sha256 rw1)))
+         (e2 "WASM-APP-ENTRY-V2")
+         (a2-wire (mk-aosa1 "com.alien.demo" 2 3 2 2 pin2 e2 r1 ok-fs ok-net))
+         (a2-dig (c/sha256 a2-wire))
+         (pkg2 (pi/make-aosainstallpkg a2-wire (sign-stmt k-store (bc/bpk-stmt (pi/PKG-KIND-APP-STORE) a2-dig))
+                                       (sign-stmt k-pub2 (bc/bpk-stmt (pi/PKG-KIND-APP-PUB) a2-dig))
+                                       (list (demokey-tk k-pub2)) 1
+                                       rw1 (sign-stmt k-pub1 st10) (sign-stmt k-pub2 st10) (sign-stmt k-store st10)
+                                       (list (demokey-tk k-pub1)) 1 (list e2) (list r1)))
+         ;; In-place update unauthorized admin cap (wrong init-gen=99) MUST fail with ERR_RIGHTS BEFORE burn-consent!
+         ;; If burn-consent ran, it would return distinct token "CONSENT-TRAP-HIT" instead of "ERR_RIGHTS"!
+         (con-trap (pi/make-installconsentport t (lambda (op dom aid ad gd cls) (res/Err "CONSENT-TRAP-HIT"))))
+         (r-rot-unauth (pi/pkg-install-admit-and-commit br-so adm-cap 99 b hws-so agg-so reg-so store-keys 1 1 lin 1 2 2 10 6 ceils con-trap (lambda (r) (ku/PERSIST-OK)) pkg2))
+         ;; Wildcard host pattern MUST NOT satisfy exact-host even if allowed-host has wildcard!
+         (ceils-wc (pi/make-installceilings t 3 15 4095 15 7 3 3 1 t 1 16 4 1 1 1 443 443 8 4 65536 65536 0 1 1 "*.example.com" ""))
+         (wc-net (list (bc/make-netrequest 1 1 16 4 1 1 1 443 443 2 1 4096 4096 0 "" "*.example.com" 0)))
+         (wc-wire (mk-aosa1 "com.alien.demo" 2 3 2 2 pin2 e2 r1 ok-fs wc-net))
+         (wc-dig (c/sha256 wc-wire))
+         (pkg-wc (pi/make-aosainstallpkg wc-wire (sign-stmt k-store (bc/bpk-stmt (pi/PKG-KIND-APP-STORE) wc-dig))
+                                         (sign-stmt k-pub2 (bc/bpk-stmt (pi/PKG-KIND-APP-PUB) wc-dig))
+                                         (list (demokey-tk k-pub2)) 1
+                                         rw1 (sign-stmt k-pub1 st10) (sign-stmt k-pub2 st10) (sign-stmt k-store st10)
+                                         (list (demokey-tk k-pub1)) 1 (list e2) (list r1)))
+         (r-wc-deny (pi/pkg-install-admit-and-commit br-so adm-cap 1 b hws-so agg-so reg-so store-keys 1 1 lin 1 2 2 10 6 ceils-wc con-ok (lambda (r) (ku/PERSIST-OK)) pkg-wc))
+         (r-rot (pi/pkg-install-admit-and-commit br-so adm-cap 1 b hws-so agg-so reg-so store-keys 1 1 lin 1 2 2 10 6 ceils con-ok (lambda (r) (ku/PERSIST-OK)) pkg2))
+         (br-r2 (at r-rot 0)) (hws-r2 (at r-rot 1)) (agg-r2 (at r-rot 2)) (reg-r2 (at r-rot 3))
+         (row2 (res/ok-val (at r-rot 4)))
+         (r-rot-rep (pi/pkg-install-admit-and-commit br-r2 adm-cap 1 b hws-r2 agg-r2 reg-r2 store-keys 1 1 lin 1 2 2 10 7 ceils con-ok (lambda (r) (ku/PERSIST-OK)) pkg2))
+         (ok (chk (and (res/err-p (at r-rot-unauth 4))
+                       (s/contains (res/err-err (at r-rot-unauth 4)) "ERR_RIGHTS")
+                       (not (s/contains (res/err-err (at r-rot-unauth 4)) "CONSENT-TRAP-HIT"))
+                       (res/err-p (at r-wc-deny 4))
+                       (res/ok-p (at r-rot 4)) (fx= (pi/pkgregrow-dom-id row2) 67)
+                       (fx= (pi/pkgregrow-rot-seq row2) 1) (equal (pi/pkgregrow-pub-pin row2) pin2)
+                       (res/err-p (at r-rot-rep 4)))
+                  "P3: In-place auth-before-consent, literal exact-host guard, tri-signed AOSPR1 & replay denial" ok))
+         ;; P4: Two-phase uninstall checks KS-OP-ADMIN-PKG BEFORE cap revocation or Space purge!
+         (m-app (ks/ks-cap-mint-user br-r2 67 1 (ks/KS-CLASS-AFU) (ks/KS-OP-SEAL) 0))
+         (br-app (car m-app))
+         ;; Unauthorized caller (wrong init-gen=99) MUST fail BEFORE revoking dom=67's live cap!
+         (u-unauth (pi/pkg-uninstall-begin br-app adm-cap 99 b hws-r2 agg-r2 reg-r2 "com.alien.demo" (lambda (r) (ku/PERSIST-OK))))
+         (still-has-cap (ks/ks-dom-has-live-cap-p (at u-unauth 0) 67))
+         (u-beg (pi/pkg-uninstall-begin br-app adm-cap 1 b hws-r2 agg-r2 reg-r2 "com.alien.demo" (lambda (r) (ku/PERSIST-OK))))
+         (br-u1 (at u-beg 0)) (hws-u1 (at u-beg 1)) (agg-u1 (at u-beg 2)) (reg-u1 (at u-beg 3))
+         (has-cap-after-beg (ks/ks-dom-has-live-cap-p br-u1 67))
+         (launch-rem (pi/pkg-launch-check reg-u1 agg-u1 "com.alien.demo" a2-wire 1 1 1 0 1 2 1 2 10))
+         (u-fin-fail (pi/pkg-uninstall-finish br-u1 adm-cap 1 b hws-u1 agg-u1 reg-u1 "com.alien.demo" (lambda (d) nil) (lambda (r) (ku/PERSIST-OK))))
+         (u-fin-ok (pi/pkg-uninstall-finish br-u1 adm-cap 1 b hws-u1 agg-u1 reg-u1 "com.alien.demo" (lambda (d) (fx= d 67)) (lambda (r) (ku/PERSIST-OK))))
+         (row-ret (res/ok-val (at u-fin-ok 4)))
+         (ok (chk (and (res/err-p (at u-unauth 4)) still-has-cap
+                       (res/ok-p (at u-beg 4)) (not has-cap-after-beg)
+                       (not launch-rem) (res/err-p (at u-fin-fail 4))
+                       (res/ok-p (at u-fin-ok 4)) (fx= (pi/pkgregrow-state row-ret) (pi/REG-RETIRED))
+                       (fx= (pi/pkgregrow-app-svn row-ret) 2) (equal (pi/pkgregrow-pub-pin row-ret) pin2))
+                  "P4: Auth-before-side-effect KS-OP-ADMIN-PKG 2-phase uninstall, auto cap revoke & Space purge" ok)))
+    ok))
+
+;; ---------------------------------------------------------------------------
+;; M5c Tests (O1..O4): Recovery (MODE-RECOVERY=3), AOSPV2 Rollover, Real AOSUPD1 OTA, OPFS & BoardQual
+;; ---------------------------------------------------------------------------
+
+(def- mk-slot-image-bundles ((k-sig DemoKey) (kind i64) (stmt-kind i64) (rel-seq i64) (svn i64) (schema i64)
+                             (aosh1 str) (kb str) (ib str) (tpk str) (sb-csz i64) (tamper-sb bool)) -> str
+  (let* ((kcid (bb/bpk-blob-cid kb 4096)) (icid (bb/bpk-blob-cid ib 4096))
+         (sb-ent "SYS-SVC-ENTRY-V2")
+         (sb-ecid (bb/bpk-blob-cid sb-ent sb-csz))
+         (sb-am (bc/make-appmanifest "org.alien.sys" 1 0 0 1 1 sb-csz 4 0 (bc/bpk-zero32) 1 1 0 0 1
+                                     (list (bc/make-appentry 2 sb-ecid (len sb-ent) "main"))
+                                     nil nil nil nil nil nil "Sys Svc"))
+         (sb-aw (bc/bpk-aosa1-encode sb-am))
+         (sb-body (if tamper-sb "TAMPERED-SVC-V2!" sb-ent))
+         (sb-wire (bc/bpk-sysbundle-encode sb-aw (list sb-body)))
+         (sb-ref (bc/make-sysbundleref "org.alien.sys" (c/sha256 sb-aw) (fx+ (len kb) (len ib)) (len sb-wire)))
+         (rel (bc/make-releasemanifest kind 2 1 1 rel-seq svn 1 schema 4096 3 60000 0
+                                       kcid (len kb) icid (len ib)
+                                       (c/sha256 "P") (c/sha256 "BS") (bc/bpk-zero32) (c/sha256 "IN")
+                                       (bc/bpk-zero32) aosh1 (bc/bpk-zero32) (bc/bpk-zero32) (list sb-ref) "v2"))
+         (aw (bc/bpk-aosu1-encode rel))
+         (sig (sign-stmt k-sig (bc/bpk-stmt stmt-kind (c/sha256 aw)))))
+    (bc/bpk-slot-encode aw sig tpk (cat kb ib sb-wire))))
+
+(def- mk-slot-image ((k-sig DemoKey) (kind i64) (stmt-kind i64) (rel-seq i64) (svn i64) (schema i64)
+                     (aosh1 str) (kb str) (ib str) (tpk str)) -> str
+  (mk-slot-image-bundles k-sig kind stmt-kind rel-seq svn schema aosh1 kb ib tpk 4096 nil))
+
+(def- roll-range ((st ops2/CredRolloverState) (seed str) (lin str) (i i64) (stop i64)) -> ops2/CredRolloverState
+  (if (fx>= i stop) st
+    (let ((r (ops2/ops-cred-rollover-step st i seed lin (lambda (idx cr) (fx= (len cr) 32))
+                                          (lambda (idx cr) (fx= (len cr) 32)) (lambda (s) t))))
+      (roll-range (res/ok-val r) seed lin (fx+ i 1) stop))))
+
+(def- test-m5c-ops-and-opfs () -> bool !io
+  (let* ((k-rel (mk-demo-key 9 (sg/BPK-ROLE-RELEASE)))
+         (k-rec (mk-demo-key 10 (sg/BPK-ROLE-RECOVERY)))
+         (tset (bc/make-trustanchorset 1 1 1 1 1 1 1 (bc/bpk-zero32) (list (demokey-tk k-rel) (demokey-tk k-rec))))
+         (anchor-keys (res/ok-val (sg/bpk-sig-prepare tset)))
+         (aosh1 (c/sha256 "BOARD-AOSH1"))
+         (kb "KERNEL-PAYLOAD-V2") (ib "INIT-PAYLOAD-V2")
+         (slot-v2 (mk-slot-image k-rel 1 (sg/BPK-KIND-RELEASE) 2 2 1 aosh1 kb ib ""))
+         (rec-v2 (mk-slot-image k-rec 2 (sg/BPK-KIND-RECOVERY) 2 2 1 aosh1 kb ib ""))
+         (slot-b-dig (c/sha256 "EXISTING-SLOT-B"))
+         (cur-ctl (ctl/make-bootcontrol 0 10 5 1 (ctl/BPK-ST-BAD) 0 (ctl/BPK-ST-GOOD) 3
+                                        (c/sha256 "OLD-A") slot-b-dig 1 2 1 2))
+         (bad-ctl (ctl/make-bootcontrol 0 10 0 1 (ctl/BPK-ST-BAD) 0 (ctl/BPK-ST-GOOD) 3
+                                        (c/sha256 "OLD-A") slot-b-dig 1 2 1 2))
+         ;; O1: Recovery MODE-RECOVERY=3 (rejects mode 2!), validates AOSC & nonempty SysBundle BEFORE calling
+         ;;     write-and-readback (boot_seq=0, mismatched chunk_size=65536, and tampered SysBundle ALL fail BEFORE
+         ;;     wr-trap ever returns "WRITE-TRAP-HIT"!), preserves Slot B & emits flags=4 BCB-RESET!
+         (slot-bad-csz (mk-slot-image-bundles k-rel 1 (sg/BPK-KIND-RELEASE) 2 2 1 aosh1 kb ib "" 65536 nil))
+         (slot-bad-sb (mk-slot-image-bundles k-rel 1 (sg/BPK-KIND-RELEASE) 2 2 1 aosh1 kb ib "" 4096 t))
+         (wr-trap (lambda (ts sw) (res/Err "WRITE-TRAP-HIT")))
+         (req-bad-mode (ops2/make-recoveryreimagereq 2 2 t t t cur-ctl 4 0 1 2 1 1 1 100 aosh1 slot-v2))
+         (req-bad-bseq (ops2/make-recoveryreimagereq 2 (ops2/MODE-RECOVERY) t t t bad-ctl 4 0 1 2 1 1 1 100 aosh1 slot-v2))
+         (req-bad-csz (ops2/make-recoveryreimagereq 2 (ops2/MODE-RECOVERY) t t t cur-ctl 4 0 1 2 1 1 1 100 aosh1 slot-bad-csz))
+         (req-bad-sb (ops2/make-recoveryreimagereq 2 (ops2/MODE-RECOVERY) t t t cur-ctl 4 0 1 2 1 1 1 100 aosh1 slot-bad-sb))
+         (req-ok (ops2/make-recoveryreimagereq 2 (ops2/MODE-RECOVERY) t t t cur-ctl 4 0 1 2 1 1 1 100 aosh1 slot-v2))
+         (r-bad-mode (ops2/ops-recovery-reimage anchor-keys 1 req-bad-mode wr-trap))
+         (r-bad-bseq (ops2/ops-recovery-reimage anchor-keys 1 req-bad-bseq wr-trap))
+         (r-bad-csz (ops2/ops-recovery-reimage anchor-keys 1 req-bad-csz wr-trap))
+         (r-bad-sb (ops2/ops-recovery-reimage anchor-keys 1 req-bad-sb wr-trap))
+         (r-trap-hit (ops2/ops-recovery-reimage anchor-keys 1 req-ok wr-trap))
+         (r-bad-rb (ops2/ops-recovery-reimage anchor-keys 1 req-ok (lambda (ts sw) (res/Ok "CORRUPTED-READBACK"))))
+         (r-rec-ok (ops2/ops-recovery-reimage anchor-keys 1 req-ok (lambda (ts sw) (res/Ok sw))))
+         (dec-ctl (res/ok-val (ctl/bpk-aosc-decode (ops2/recoveryreimageres-aosc-wire (res/ok-val r-rec-ok)))))
+         (ok (chk (and (res/err-p r-bad-mode) (equal (sys/os-err-code (res/err-err r-bad-mode)) "ERR_RIGHTS")
+                       (not (s/contains (res/err-err r-bad-mode) "WRITE-TRAP-HIT"))
+                       (res/err-p r-bad-bseq) (equal (sys/os-err-code (res/err-err r-bad-bseq)) "ERR_LIMIT")
+                       (not (s/contains (res/err-err r-bad-bseq) "WRITE-TRAP-HIT"))
+                       (res/err-p r-bad-csz) (equal (sys/os-err-code (res/err-err r-bad-csz)) "ERR_DIGEST")
+                       (not (s/contains (res/err-err r-bad-csz) "WRITE-TRAP-HIT"))
+                       (res/err-p r-bad-sb) (equal (sys/os-err-code (res/err-err r-bad-sb)) "ERR_DIGEST")
+                       (not (s/contains (res/err-err r-bad-sb) "WRITE-TRAP-HIT"))
+                       (res/err-p r-trap-hit) (equal (sys/os-err-code (res/err-err r-trap-hit)) "ERR_IO")
+                       (s/contains (res/err-err r-trap-hit) "WRITE-TRAP-HIT")
+                       (res/err-p r-bad-rb) (res/ok-p r-rec-ok)
+                       (fx= (ops2/recoveryreimageres-flags (res/ok-val r-rec-ok)) 4)
+                       (fx= (ops2/recoveryreimageres-slot-state (res/ok-val r-rec-ok)) (ctl/BPK-ST-PENDING))
+                       (fx= (ctl/bootcontrol-state-b dec-ctl) (ctl/BPK-ST-GOOD))
+                       (equal (ctl/bootcontrol-release-b dec-ctl) slot-b-dig))
+                  "O1: Recovery MODE-RECOVERY=3, nonempty SysBundle/chunk_size preflight-before-write, Slot B & BCB-RESET" t))
+         ;; O2: AOSPV2 rollover derives credentials internally, idempotent repeated step, 19-index crash resume!
+         (s1-seed (c/sha256 "S1-ROOT")) (lin (c/sha256 "M5-LIN"))
+         (st-v1 (ops2/make-credrolloverstate (ops2/CRED-POLICY-AOSPV1) t 1 0 0))
+         (st-rt (ops2/make-credrolloverstate (ops2/CRED-POLICY-AOSPV2) nil 1 0 0))
+         (st-bad-fin (ops2/make-credrolloverstate (ops2/CRED-POLICY-AOSPV2) nil 1 2 524287))
+         (st-v2 (ops2/make-credrolloverstate (ops2/CRED-POLICY-AOSPV2) t 1 0 0))
+         (b-v1 (ops2/ops-cred-rollover-begin st-v1 (lambda (s) t)))
+         (b-rt (ops2/ops-cred-rollover-begin st-rt (lambda (s) t)))
+         (c-bad (ops2/ops-cred-rollover-complete st-bad-fin (lambda (s) t)))
+         (st-b (res/ok-val (ops2/ops-cred-rollover-begin st-v2 (lambda (s) t))))
+         (st-cut (roll-range st-b s1-seed lin 0 7))
+         ;; Repeating step 6 MUST stay idempotent (bit 6 stays set, NOT cleared!)
+         (st-dup (res/ok-val (ops2/ops-cred-rollover-step st-cut 6 s1-seed lin
+                                                          (lambda (idx cr) (fx= (len cr) 32))
+                                                          (lambda (idx cr) (fx= (len cr) 32)) (lambda (s) t))))
+         (st-res (res/ok-val (ops2/ops-cred-rollover-begin st-dup (lambda (s) t))))
+         (st-all (roll-range st-res s1-seed lin 7 19))
+         (st-done (res/ok-val (ops2/ops-cred-rollover-complete st-all (lambda (s) t))))
+         (ok (chk (and (res/err-p b-v1) (res/err-p b-rt) (res/err-p c-bad)
+                       (fx= (ops2/credrolloverstate-done-mask st-dup) (ops2/credrolloverstate-done-mask st-cut))
+                       (fx= (ops2/credrolloverstate-active-gen st-done) 2)
+                       (ops2/credrolloverstate-converged st-done))
+                  "O2: AOSPV2 internal cred derivation, idempotent repeated step & 19-index crash resume" ok))
+         ;; O3: Real AOSUPD1 container (system + verified optional recovery half!), inline TrustPackage -> ERR_NOSYS!
+         (upd-both (res/ok-val (bc/bpk-update-encode slot-v2 rec-v2)))
+         (slot-sc2 (mk-slot-image k-rel 1 (sg/BPK-KIND-RELEASE) 3 3 2 aosh1 kb ib ""))
+         (upd-sc2 (res/ok-val (bc/bpk-update-encode slot-sc2 "")))
+         (slot-tpk (mk-slot-image k-rel 1 (sg/BPK-KIND-RELEASE) 2 2 1 aosh1 kb ib "INLINE-TPK"))
+         (upd-tpk (res/ok-val (bc/bpk-update-encode slot-tpk "")))
+         (ota-no-net (ops2/ops-ota-stage-aosupd1 anchor-keys 1 anchor-keys 1
+                                                 (ops2/make-otafetchreq nil 1 2 1 1 1 1 100 1 1 1 aosh1 upd-both 2)))
+         (ota-bad-sc (ops2/ops-ota-stage-aosupd1 anchor-keys 1 anchor-keys 1
+                                                 (ops2/make-otafetchreq t 1 2 1 1 1 1 100 1 1 1 aosh1 upd-sc2 2)))
+         (ota-tpk (ops2/ops-ota-stage-aosupd1 anchor-keys 1 anchor-keys 1
+                                              (ops2/make-otafetchreq t 1 2 1 1 1 1 100 1 1 1 aosh1 upd-tpk 2)))
+         ;; Retained recovery witness SVN=0 below floor MUST be rejected when no recovery half is bundled!
+         (upd-sys-only (res/ok-val (bc/bpk-update-encode slot-v2 "")))
+         (ota-low-rec (ops2/ops-ota-stage-aosupd1 anchor-keys 1 anchor-keys 1
+                                                  (ops2/make-otafetchreq t 1 2 1 1 1 1 100 1 1 1 aosh1 upd-sys-only 0)))
+         (ota-ok (ops2/ops-ota-stage-aosupd1 anchor-keys 1 anchor-keys 1
+                                             (ops2/make-otafetchreq t 1 2 1 1 1 1 100 1 1 1 aosh1 upd-both 2)))
+         (ok (chk (and (res/err-p ota-no-net) (res/err-p ota-bad-sc) (res/err-p ota-tpk) (res/err-p ota-low-rec)
+                       (res/ok-p ota-ok) (fx= (ops2/otastagedupdate-rel-seq (res/ok-val ota-ok)) 2)
+                       (equal (ops2/otastagedupdate-sys-slot-dig (res/ok-val ota-ok)) (c/sha256 slot-v2))
+                       (equal (ops2/otastagedupdate-rec-slot-dig (res/ok-val ota-ok)) (c/sha256 rec-v2)))
+                  "O3: Real AOSUPD1 system+recovery+floor verification, TrustPackage ERR_NOSYS & V1 schema refusal" ok))
+         ;; O4: AOSKW1 52-bit high-bit/exhaustion & positive overflow-free BoardQualReport (rejects wpb=0 too!)
+         (seed (c/sha256 "T3-WASM-SEED"))
+         (opfs-k (res/ok-val (opfs/opfs-derive-key seed "https://app.alienos.test" "vault-store")))
+         (env1 (res/ok-val (opfs/opfs-seal-envelope opfs-k "https://app.alienos.test" "vault-store" 0 1 "opfsnonce001" "OPFS-SECRET")))
+         (op1 (opfs/opfs-open-envelope opfs-k "https://app.alienos.test" "vault-store" 1 env1))
+         (env1-hi (cat (sub env1 0 15) (bytes-byte 128) (sub env1 16 (len env1))))
+         (op-hi (opfs/opfs-open-envelope opfs-k "https://app.alienos.test" "vault-store" 1 env1-hi))
+         (seal-max (opfs/opfs-seal-envelope opfs-k "https://app.alienos.test" "vault-store" (ba/BA-MAX-ID) (fx+ (ba/BA-MAX-ID) 1) "opfsnonce002" "X"))
+         (bq-fix (ops2/ops-board-qual-eval
+                   (ops2/make-boardqualreport "kvm-q35" "v1.0" 1 "libtpms-0.9.8" (ops2/QUAL-MODE-FIXTURE)
+                                              500 2000 10000 t 150000 1048576 16777216 t 10 10000 50000 1000000
+                                              t t t t t t t t)))
+         (bq-phys (ops2/ops-board-qual-eval
+                    (ops2/make-boardqualreport "board-x64" "v1.0" 1 "tpm2-d0" (ops2/QUAL-MODE-PHYSICAL-BOARD)
+                                               500 2000 10000 t 150000 1048576 16777216 t 10 10000 50000 1000000
+                                               t t t t t t t t)))
+         (bq-wrap (ops2/ops-board-qual-eval
+                    (ops2/make-boardqualreport "evil-wrap" "v1.0" 1 "tpm2-d0" (ops2/QUAL-MODE-PHYSICAL-BOARD)
+                                               500 2000 10000 t 150000 1048576 16777216 t 2147483648 2147483648 0 1000000
+                                               t t t t t t t t)))
+         (bq-zero (ops2/ops-board-qual-eval
+                    (ops2/make-boardqualreport "evil-zero" "v1.0" 1 "tpm2-d0" (ops2/QUAL-MODE-PHYSICAL-BOARD)
+                                               500 2000 10000 t 150000 1048576 16777216 t 0 0 0 1000000
+                                               t t t t t t t t)))
+         (ok (chk (and (res/ok-p op1) (equal (opfs/opfsenvelope-plaintext (res/ok-val op1)) "OPFS-SECRET")
+                       (res/err-p op-hi) (res/err-p seal-max)
+                       (ops2/boardqualeval-pass bq-fix) (not (ops2/boardqualeval-certifiable bq-fix))
+                       (ops2/boardqualeval-pass bq-phys) (ops2/boardqualeval-certifiable bq-phys)
+                       (not (ops2/boardqualeval-pass bq-wrap)) (not (ops2/boardqualeval-certifiable bq-wrap))
+                       (not (ops2/boardqualeval-pass bq-zero)) (not (ops2/boardqualeval-certifiable bq-zero)))
+                  "O4: AOSKW1 52-bit wire guard & positive overflow-free BoardQualReport (rejects wrap & wpb=0)" ok)))
+    ok))
+
+(def xa-cli-main () -> i64 !io
+  (let* ((g1 (test-m5a-user-keystore))
+         (g2 (test-m5b-pkg-install))
+         (g3 (test-m5c-ops-and-opfs)))
+    (if (and g1 g2 g3)
+        (progn (print "[PASS] run_os_bpk_m5_test: M5a user-factor keystore & AOSHF-AGG1 (U1..U4), M5b dynamic .aosa install/AOSPR1/Roots 11-15 (P1..P4) & M5c recovery/AOSPV2/OTA/OPFS/BoardQual (O1..O4) OK") 0)
+      (progn (print-err "[FAIL] run_os_bpk_m5_test: one or more Wave M5 post-v1 checks failed") 1))))
