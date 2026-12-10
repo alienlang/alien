@@ -6,100 +6,65 @@
 ;;; 8. Public Compilation API (compile-fn & compile-mod)
 ;;; ============================================================================
 
-;; Emit prologue, entry parameter setup, and lowered hot+cold blocks into one x86-64 IR instruction list.
+;; Lookup integer key `k` in peephole alist `al`, returning its cdr or nil.
 (def xa-be-x64-peep-al-get (k al)
-  (cond
-    ((null al) nil)
-    ((fx= (car (car al)) k) (cdr (car al)))
-    (t (xa-be-x64-peep-al-get k (cdr al)))))
+  (cond ((null al) nil) ((fx= (car (car al)) k) (cdr (car al))) (t (xa-be-x64-peep-al-get k (cdr al)))))
 
 ;; Return true if GPR `r` appears as destination or source in register-copy alist `al`.
 (def xa-be-x64-peep-al-has-copy-p (r al)
-  (cond
-    ((null al) nil)
-    ((or (fx= (car (car al)) r) (fx= (cdr (car al)) r)) t)
-    (t (xa-be-x64-peep-al-has-copy-p r (cdr al)))))
+  (cond ((null al) nil) ((or (fx= (car (car al)) r) (fx= (cdr (car al)) r)) t) (t (xa-be-x64-peep-al-has-copy-p r (cdr al)))))
 
 ;; Tail-recursively filter register-copy cache entries involving GPR `r`.
 (def xa-be-x64-peep-al-del-copy-loop (r al acc)
-  (if (null al)
-    acc
+  (if (null al) acc
     (let ((p (car al)))
-      (if (or (fx= (car p) r) (fx= (cdr p) r))
-        (xa-be-x64-peep-al-del-copy-loop r (cdr al) acc)
-        (xa-be-x64-peep-al-del-copy-loop r (cdr al) (cons p acc))))))
+      (xa-be-x64-peep-al-del-copy-loop r (cdr al) (if (or (fx= (car p) r) (fx= (cdr p) r)) acc (cons p acc))))))
 
 ;; Remove all register-copy cache entries involving GPR `r` (zero-alloc when absent).
 (def xa-be-x64-peep-al-del-copy (r al acc)
-  (if (and (null acc) (not (xa-be-x64-peep-al-has-copy-p r al)))
-    al
-    (xa-be-x64-peep-al-del-copy-loop r al acc)))
+  (if (and (null acc) (not (xa-be-x64-peep-al-has-copy-p r al))) al (xa-be-x64-peep-al-del-copy-loop r al acc)))
 
 ;; Return true if GPR `r` appears as result or input in cached `and`-mask alist `al`.
 (def xa-be-x64-peep-al-has-and-p (r al)
-  (cond
-    ((null al) nil)
-    ((or (fx= (car (car al)) r) (fx= (car (cdr (car al))) r)) t)
-    (t (xa-be-x64-peep-al-has-and-p r (cdr al)))))
+  (cond ((null al) nil) ((or (fx= (car (car al)) r) (fx= (car (cdr (car al))) r)) t) (t (xa-be-x64-peep-al-has-and-p r (cdr al)))))
 
 ;; Tail-recursively filter cached `and`-mask facts involving GPR `r`.
 (def xa-be-x64-peep-al-del-and-loop (r al acc)
-  (if (null al)
-    acc
+  (if (null al) acc
     (let ((p (car al)))
-      (if (or (fx= (car p) r) (fx= (car (cdr p)) r))
-        (xa-be-x64-peep-al-del-and-loop r (cdr al) acc)
-        (xa-be-x64-peep-al-del-and-loop r (cdr al) (cons p acc))))))
+      (xa-be-x64-peep-al-del-and-loop r (cdr al) (if (or (fx= (car p) r) (fx= (car (cdr p)) r)) acc (cons p acc))))))
 
 ;; Remove all cached `and`-mask facts involving GPR `r` (zero-alloc when absent).
 (def xa-be-x64-peep-al-del-and (r al acc)
-  (if (and (null acc) (not (xa-be-x64-peep-al-has-and-p r al)))
-    al
-    (xa-be-x64-peep-al-del-and-loop r al acc)))
+  (if (and (null acc) (not (xa-be-x64-peep-al-has-and-p r al))) al (xa-be-x64-peep-al-del-and-loop r al acc)))
 
 ;; Return true if any stack-slot cache entry currently maps to GPR `r`.
 (def xa-be-x64-peep-al-has-slot-reg-p (r al)
-  (cond
-    ((null al) nil)
-    ((fx= (cdr (car al)) r) t)
-    (t (xa-be-x64-peep-al-has-slot-reg-p r (cdr al)))))
+  (cond ((null al) nil) ((fx= (cdr (car al)) r) t) (t (xa-be-x64-peep-al-has-slot-reg-p r (cdr al)))))
 
 ;; Tail-recursively filter stack-slot cache entries whose cached value resides in GPR `r`.
 (def xa-be-x64-peep-al-del-slot-reg-loop (r al acc)
-  (if (null al)
-    acc
+  (if (null al) acc
     (let ((p (car al)))
-      (if (fx= (cdr p) r)
-        (xa-be-x64-peep-al-del-slot-reg-loop r (cdr al) acc)
-        (xa-be-x64-peep-al-del-slot-reg-loop r (cdr al) (cons p acc))))))
+      (xa-be-x64-peep-al-del-slot-reg-loop r (cdr al) (if (fx= (cdr p) r) acc (cons p acc))))))
 
 ;; Invalidate stack-slot cache entries whose cached value resides in GPR `r` (zero-alloc when absent).
 (def xa-be-x64-peep-al-del-slot-reg (r al acc)
-  (if (and (null acc) (not (xa-be-x64-peep-al-has-slot-reg-p r al)))
-    al
-    (xa-be-x64-peep-al-del-slot-reg-loop r al acc)))
+  (if (and (null acc) (not (xa-be-x64-peep-al-has-slot-reg-p r al))) al (xa-be-x64-peep-al-del-slot-reg-loop r al acc)))
 
 ;; Return true if frame offset `off` is present in stack-slot cache `al`.
 (def xa-be-x64-peep-al-has-slot-off-p (off al)
-  (cond
-    ((null al) nil)
-    ((fx= (car (car al)) off) t)
-    (t (xa-be-x64-peep-al-has-slot-off-p off (cdr al)))))
+  (cond ((null al) nil) ((fx= (car (car al)) off) t) (t (xa-be-x64-peep-al-has-slot-off-p off (cdr al)))))
 
 ;; Tail-recursively filter the stack-slot cache entry for frame offset `off`.
 (def xa-be-x64-peep-al-del-slot-off-loop (off al acc)
-  (if (null al)
-    acc
+  (if (null al) acc
     (let ((p (car al)))
-      (if (fx= (car p) off)
-        (xa-be-x64-peep-al-del-slot-off-loop off (cdr al) acc)
-        (xa-be-x64-peep-al-del-slot-off-loop off (cdr al) (cons p acc))))))
+      (xa-be-x64-peep-al-del-slot-off-loop off (cdr al) (if (fx= (car p) off) acc (cons p acc))))))
 
 ;; Invalidate the stack-slot cache entry for frame offset `off` (zero-alloc when absent).
 (def xa-be-x64-peep-al-del-slot-off (off al acc)
-  (if (and (null acc) (not (xa-be-x64-peep-al-has-slot-off-p off al)))
-    al
-    (xa-be-x64-peep-al-del-slot-off-loop off al acc)))
+  (if (and (null acc) (not (xa-be-x64-peep-al-has-slot-off-p off al))) al (xa-be-x64-peep-al-del-slot-off-loop off al acc)))
 
 ;; Invalidate cached stack-slot entries whose `[k, k+w)` byte range overlaps `[off, off+w)`.
 (def xa-be-x64-peep-al-del-slot-overlap (off w al acc)
@@ -355,15 +320,11 @@
 
 ;; Preserve a non-nested base flag fact (`cmp-ri`/`cmp-rr`/`test-ri`/`test-rr`) across a flag-free def of GPR `d`.
 (def xa-be-x64-peep-base-flags-on-def (lf d)
-  (if (or (null lf) (eq (car lf) 'logic))
-    nil
-    (let ((tag (car lf)))
-      (cond
-        ((or (eq tag 'cmp-ri) (eq tag 'test-ri))
-         (if (fx= (nth 1 lf) d) nil lf))
-        ((or (eq tag 'cmp-rr) (eq tag 'test-rr))
-         (if (or (fx= (nth 1 lf) d) (fx= (nth 2 lf) d)) nil lf))
-        (t nil)))))
+  (if (or (null lf) (eq (car lf) 'logic)) nil
+    (case (car lf)
+      ((cmp-ri test-ri) (if (fx= (nth 1 lf) d) nil lf))
+      ((cmp-rr test-rr) (if (or (fx= (nth 1 lf) d) (fx= (nth 2 lf) d)) nil lf))
+      (else nil))))
 
 ;; Preserve non-logic `last-flags` (`cmp-ri`/`cmp-rr`/`test-ri`/`test-rr`/`setcc`) across flag-free defs that do not
 ;; modify any compared register; `'logic` is invalidated to preserve existing `test`-after-`mov` expectations.
@@ -377,47 +338,39 @@
 
 ;; Upsert `(r . v)` into `const-m`, removing any prior binding for `r` (and skipping rsp/rbp).
 (def xa-be-x64-peep-const-set (r v const-m)
-  (if (or (fx= r 4) (fx= r 5))
-    const-m
+  (if (or (fx= r 4) (fx= r 5)) const-m
     (cons (cons r v) (if (null const-m) nil (xa-be-x64-peep-al-del-const r const-m nil)))))
 
 ;; Statically evaluate `(5 cc tgt)` against `last-flags` and `const-m`; returns `'taken`, `'not-taken`, or nil.
 (def xa-be-x64-peep-static-jcc (cc last-flags const-m)
-  (if (or (null last-flags) (null const-m))
-    nil
-    (let ((lf (if (eq (car last-flags) 'setcc) (nth 1 last-flags) last-flags)))
-      (if (null lf)
-        nil
-        (let ((tag (car lf)))
+  (let ((lf
           (cond
-            ((or (and (eq tag 'test-rr) (fx= (nth 1 lf) (nth 2 lf)))
-                 (eq tag 'logic))
-             (let* ((r (if (eq tag 'logic) (cdr lf) (nth 1 lf)))
-                    (k (xa-be-x64-peep-al-get r const-m)))
-               (cond
-                 ((null k) nil)
-                 ((equal k 0) (cond ((equal cc "e") 'taken) ((equal cc "ne") 'not-taken) (t nil)))
-                 ((or (eq k 'nz) (and (numberp k) (not (equal k 0))))
-                  (cond ((equal cc "e") 'not-taken) ((equal cc "ne") 'taken) (t nil)))
-                 (t nil))))
-            ((eq tag 'cmp-ri)
-             (let* ((r (nth 1 lf))
-                    (imm (nth 2 lf))
-                    (k (xa-be-x64-peep-al-get r const-m)))
-               (cond
-                 ((and (eq k 'nz) (equal imm 0))
-                  (cond ((equal cc "e") 'not-taken) ((equal cc "ne") 'taken) (t nil)))
-                 ((and (numberp k) (xa-be-x64-i32-fits k) (xa-be-x64-i32-fits imm))
-                  (cond
-                    ((equal cc "e") (if (equal k imm) 'taken 'not-taken))
-                    ((equal cc "ne") (if (equal k imm) 'not-taken 'taken))
-                    ((equal cc "l") (if (< k imm) 'taken 'not-taken))
-                    ((equal cc "le") (if (<= k imm) 'taken 'not-taken))
-                    ((equal cc "g") (if (> k imm) 'taken 'not-taken))
-                    ((equal cc "ge") (if (>= k imm) 'taken 'not-taken))
-                    (t nil)))
-                 (t nil))))
-            (t nil)))))))
+            ((or (null last-flags) (null const-m)) nil)
+            ((eq (car last-flags) 'setcc) (nth 1 last-flags))
+            (t last-flags))))
+    (if (null lf) nil
+      (let ((tag (car lf)))
+        (cond
+          ((or (and (eq tag 'test-rr) (fx= (nth 1 lf) (nth 2 lf))) (eq tag 'logic))
+           (let ((k (xa-be-x64-peep-al-get (if (eq tag 'logic) (cdr lf) (nth 1 lf)) const-m)))
+             (cond
+               ((null k) nil)
+               ((equal k 0) (case cc ("e" 'taken) ("ne" 'not-taken) (else nil)))
+               ((or (eq k 'nz) (and (numberp k) (not (equal k 0))))
+                (case cc ("e" 'not-taken) ("ne" 'taken) (else nil)))
+               (t nil))))
+          ((eq tag 'cmp-ri)
+           (let ((imm (nth 2 lf)) (k (xa-be-x64-peep-al-get (nth 1 lf) const-m)))
+             (cond
+               ((and (eq k 'nz) (equal imm 0)) (case cc ("e" 'not-taken) ("ne" 'taken) (else nil)))
+               ((and (numberp k) (xa-be-x64-i32-fits k) (xa-be-x64-i32-fits imm))
+                (case cc
+                  ("e" (if (equal k imm) 'taken 'not-taken)) ("ne" (if (equal k imm) 'not-taken 'taken))
+                  ("l" (if (< k imm) 'taken 'not-taken)) ("le" (if (<= k imm) 'taken 'not-taken))
+                  ("g" (if (> k imm) 'taken 'not-taken)) ("ge" (if (>= k imm) 'taken 'not-taken))
+                  (else nil)))
+               (t nil))))
+          (t nil))))))
 
 ;; Refine `const-m` along the taken and fallthrough edges of `(5 cc tgt)` using `last-flags` (`cmp-ri`, `test-rr`,
 ;; `logic`, and `setcc+movzx` boolean flags); returns `(cons taken-const-m fall-const-m)`.
@@ -674,25 +627,16 @@
 
 ;; Return true if key `r` is bound in constant-reg alist `al`.
 (def xa-be-x64-peep-al-has-const-p (r al)
-  (cond
-    ((null al) nil)
-    ((fx= (car (car al)) r) t)
-    (t (xa-be-x64-peep-al-has-const-p r (cdr al)))))
+  (cond ((null al) nil) ((fx= (car (car al)) r) t) (t (xa-be-x64-peep-al-has-const-p r (cdr al)))))
 
 ;; Tail-recursively filter constant-reg binding `r` from `const-m`.
 (def xa-be-x64-peep-al-del-const-loop (r al acc)
-  (if (null al)
-    acc
-    (let ((p (car al)))
-      (if (fx= (car p) r)
-        (xa-be-x64-peep-al-del-const-loop r (cdr al) acc)
-        (xa-be-x64-peep-al-del-const-loop r (cdr al) (cons p acc))))))
+  (if (null al) acc
+    (let ((p (car al))) (xa-be-x64-peep-al-del-const-loop r (cdr al) (if (fx= (car p) r) acc (cons p acc))))))
 
 ;; Remove any constant-reg binding for `r` from `const-m` (zero-alloc when absent).
 (def xa-be-x64-peep-al-del-const (r al acc)
-  (if (and (null acc) (not (xa-be-x64-peep-al-has-const-p r al)))
-    al
-    (xa-be-x64-peep-al-del-const-loop r al acc)))
+  (if (and (null acc) (not (xa-be-x64-peep-al-has-const-p r al))) al (xa-be-x64-peep-al-del-const-loop r al acc)))
 
 ;; Return true for single-value AIR runtime helpers guaranteed to return with `gs:[224] == 0`.
 (def xa-be-x64-peep-rt-sv-p (lbl)
@@ -717,24 +661,13 @@
 
 ;; Fold `(148 r base idx sc disp)` (`lea-sib`) + following load `(2/38/135 r r disp2)` into one direct SIB load.
 (def xa-be-x64-peep-fold-leasib-load (ins ins1)
-  (let* ((r (nth 1 ins))
-         (base (nth 2 ins))
-         (idx (nth 3 ins))
-         (sc (nth 4 ins))
-         (disp (nth 5 ins))
-         (op1 (car ins1))
-         (sop (cond
-                ((and (fx= op1 2) (fx= sc 3)) 44)
-                ((and (fx= op1 2) (fx= sc 0)) 187)
-                ((and (fx= op1 135) (fx= sc 2)) 42)
-                ((and (fx= op1 38) (fx= sc 0)) 40)
-                (t 0))))
-    (if (and (not (fx= sop 0)) (fx= (nth 1 ins1) r) (fx= (nth 2 ins1) r)
-             (xa-be-x64-sib-regs-ok-p base idx))
-      (let ((sum (+ disp (nth 3 ins1))))
+  (let* ((r (nth 1 ins)) (base (nth 2 ins)) (idx (nth 3 ins)) (sc (nth 4 ins)) (op1 (car ins1))
+         (sop (cond ((and (fx= op1 2) (fx= sc 3)) 44) ((and (fx= op1 2) (fx= sc 0)) 187)
+                    ((and (fx= op1 135) (fx= sc 2)) 42) ((and (fx= op1 38) (fx= sc 0)) 40) (t 0))))
+    (if (and (not (fx= sop 0)) (fx= (nth 1 ins1) r) (fx= (nth 2 ins1) r) (xa-be-x64-sib-regs-ok-p base idx))
+      (let ((sum (+ (nth 5 ins) (nth 3 ins1))))
         (if (and (xa-be-x64-i32-fits sum) (not (and (or (fx= base 5) (fx= idx 5)) (fx< sum 0))))
-          (if (fx= sum 0) (list sop r base idx) (list sop r base idx sum))
-          nil))
+          (if (fx= sum 0) (list sop r base idx) (list sop r base idx sum)) nil))
       nil)))
 
 ;; Return true when `(1 d s)` immediately precedes `(7 tgt)`, `(8 tgt)`, or `(0 tgt)` (past markers) whose
@@ -743,30 +676,21 @@
 (def- xa-be-x64-peep-pred-copy-p ((d i64) (s i64) xs copy-m back-m)
   (cond
     ((or (null xs) (not (vecp back-m)) (fx<= (vec-len back-m) 1)) nil)
-    ((let ((op (car (car xs)))) (or (fx= op 51) (fx= op 191)))
-     (xa-be-x64-peep-pred-copy-p d s (cdr xs) copy-m back-m))
+    ((let ((op (car (car xs)))) (or (fx= op 51) (fx= op 191))) (xa-be-x64-peep-pred-copy-p d s (cdr xs) copy-m back-m))
     (t
-     (let* ((ins (car xs))
-            (op (car ins))
-            (pm (vec-ref back-m 1)))
-       (and (not (null pm))
-            (or (fx= op 7) (fx= op 8) (fx= op 0))
+     (let* ((ins (car xs)) (op (car ins)) (pm (vec-ref back-m 1)))
+       (and (not (null pm)) (or (fx= op 7) (fx= op 8) (fx= op 0))
             (let ((fact (get pm (cadr ins))))
               (and (pairp fact) (eq (car fact) 'copy)
-                   (let ((fd (car (cdr fact)))
-                         (fs (cdr (cdr fact))))
-                     (or (and (fx= fd d)
-                              (or (fx= fs s) (fx= (xa-be-x64-peep-copy-root fs copy-m 4) s)))
-                         (and (fx= op 0) (fx= fs d)
-                              (or (fx= fd s) (fx= (xa-be-x64-peep-copy-root fd copy-m 4) s))))))))))))
+                   (let ((fd (car (cdr fact))) (fs (cdr (cdr fact))))
+                     (or (and (fx= fd d) (or (fx= fs s) (fx= (xa-be-x64-peep-copy-root fs copy-m 4) s)))
+                         (and (fx= op 0) (fx= fs d) (or (fx= fd s) (fx= (xa-be-x64-peep-copy-root fd copy-m 4) s))))))))))))
 
 ;; Return true when register `d` feeds a nearby fixnum tag guard (`or`/`test`/`and` with 7) before being
 ;; overwritten or crossing control flow, so `(1 d s)` keeps its copy link for R1 verification.
 (def- xa-be-x64-peep-feeds-fx-guard-p ((d i64) xs (fuel i64))
-  (if (or (null xs) (fx<= fuel 0))
-    nil
-    (let* ((ins (car xs))
-           (op (car ins)))
+  (if (or (null xs) (fx<= fuel 0)) nil
+    (let* ((ins (car xs)) (op (car ins)))
       (cond
         ((and (fx= op 25) (or (fx= (nth 1 ins) d) (fx= (nth 2 ins) d))) t)
         ((and (or (fx= op 13) (fx= op 31)) (fx= (nth 1 ins) d) (equal (nth 2 ins) 7)) t)
@@ -2945,3 +2869,124 @@
            (ix (xa-be-x64-sp-index-ir ir4 0 (map) nil))
            (lt4 (xa-be-x64-pp-lbl-tails ir4 (map))))
       (xa-be-x64-sp-post-polish (car ix) 0 (vec-len (car ix)) (cdr ix) lt4 bad4 nil))))
+
+;; Fold `(23 d s)` (`add d, s`) into a directly following `[d+disp]` load or store as a scale-1 SIB op when `d` and flags die.
+(def xa-be-x64-lv-fold-add-sib (d s o0 l0)
+  (if (or (fx= d 4) (fx= d 5) (fx= s 4) (fx= s 5) (not (fx= (fxand l0 65536) 0)))
+    nil
+    (let ((op0 (car o0)) (d-dead (fx= (fxand l0 (fxshl 1 d)) 0)))
+      (cond
+        ((and (or (fx= op0 11) (fx= op0 12)) (fx= (nth 1 o0) d)
+              (let ((dp (if (fx= op0 11) (nth 2 o0) (fx- 0 (nth 2 o0))))) (xa-be-x64-i32-fits dp)))
+         (list 148 d d s 0 (if (fx= op0 11) (nth 2 o0) (fx- 0 (nth 2 o0)))))
+        ((and (fx= op0 14) (fx= (nth 2 o0) d) (or (fx= (nth 1 o0) d) d-dead)
+              (not (fx= (nth 1 o0) 4)) (not (fx= (nth 1 o0) 5)) (xa-be-x64-i32-fits (nth 3 o0)))
+         (list 148 (nth 1 o0) d s 0 (nth 3 o0)))
+        ((and (or (fx= op0 2) (fx= op0 38)) (fx= (nth 2 o0) d)
+              (or (fx= (nth 1 o0) d) d-dead) (xa-be-x64-i32-fits (nth 3 o0)))
+         (let ((nop (if (fx= op0 2) 187 40)) (dp (nth 3 o0)))
+           (if (fx= dp 0) (list nop (nth 1 o0) d s) (list nop (nth 1 o0) d s dp))))
+        ((and (or (fx= op0 3) (fx= op0 39)) (fx= (nth 1 o0) d) d-dead
+              (not (fx= (nth 3 o0) d)) (xa-be-x64-i32-fits (nth 2 o0)))
+         (let ((nop (if (fx= op0 3) 188 41)) (dp (nth 2 o0)))
+           (if (fx= dp 0) (list nop d s (nth 3 o0)) (list nop d s (nth 3 o0) dp))))
+        (t nil)))))
+
+;; Fold `(34 a k)` (k in 1..3) into following `(23 d b)`, `(148 d b i 0 disp)`, or (k=3) `(187/188)` scaled SIB op.
+(def xa-be-x64-lv-fold-shl-add (a k o0 l0)
+  (if (or (not (numberp k)) (fx< k 1) (fx> k 3) (fx= a 4) (fx= a 5) (not (fx= (fxand l0 65536) 0)))
+    nil
+    (let ((op0 (car o0))
+          (ad (fx= (fxand l0 (fxshl 1 a)) 0)))
+      (cond
+        ((fx= op0 23)
+         (let ((d (nth 1 o0)) (b (nth 2 o0)))
+           (cond ((or (fx= d 4) (fx= d 5) (fx= b 4) (fx= b 5) (fx= d b)) nil)
+                 ((fx= d a) (list 148 a b a k 0)) ((and (fx= b a) ad) (list 148 d d a k 0)) (t nil))))
+        ((and (fx= op0 148) (fx= (nth 4 o0) 0) (or (fx= (nth 1 o0) a) ad))
+         (let* ((b (nth 2 o0)) (ix (nth 3 o0))
+                (other (cond ((and (fx= ix a) (not (fx= b a))) b) ((and (fx= b a) (not (fx= ix a))) ix) (t -1))))
+           (if (or (fx< other 0) (fx= other 5)) nil (list 148 (nth 1 o0) other a k (nth 5 o0)))))
+        ((and (fx= k 3) (fx= op0 187) (or (fx= (nth 1 o0) a) ad))
+         (let* ((b (nth 2 o0))
+                (ix (nth 3 o0))
+                (dp (xa-idx-disp o0))
+                (other (cond ((and (fx= ix a) (not (fx= b a))) b) ((and (fx= b a) (not (fx= ix a))) ix) (t -1))))
+           (cond
+             ((or (fx< other 0) (fx= other 5)) nil)
+             ((fx= dp 0) (list 44 (nth 1 o0) other a))
+             (t (list 44 (nth 1 o0) other a dp)))))
+        ((and (fx= k 3) (fx= op0 188) ad (not (fx= (nth 3 o0) a)))
+         (let* ((b (nth 1 o0))
+                (ix (nth 2 o0))
+                (dp (xa-idx-disp o0))
+                (other (cond ((and (fx= ix a) (not (fx= b a))) b) ((and (fx= b a) (not (fx= ix a))) ix) (t -1))))
+           (cond
+             ((or (fx< other 0) (fx= other 5)) nil)
+             ((fx= dp 0) (list 45 other a (nth 3 o0)))
+             (t (list 45 other a (nth 3 o0) dp)))))
+        (t nil)))))
+
+;; Fold `(148 d b idx sc disp1)` into a directly following displacement add/lea or matching-scale SIB load/store.
+(def xa-be-x64-lv-fold-leasib (ins o0 l0)
+  (let* ((d (nth 1 ins))
+         (b (nth 2 ins))
+         (ix (nth 3 ins))
+         (sc (nth 4 ins))
+         (dp1 (nth 5 ins))
+         (op0 (car o0))
+         (d-dead (fx= (fxand l0 (fxshl 1 d)) 0)))
+    (cond
+      ((or (fx= b 5) (fx= ix 4) (fx= ix 5)) nil)
+      ((and (or (fx= op0 11) (fx= op0 12)) (fx= (nth 1 o0) d) (fx= (fxand l0 65536) 0))
+       (let ((sum (+ dp1 (if (fx= op0 11) (nth 2 o0) (fx- 0 (nth 2 o0))))))
+         (if (xa-be-x64-i32-fits sum) (list 148 d b ix sc sum) nil)))
+      ((and (fx= op0 14) (fx= (nth 2 o0) d) (or (fx= (nth 1 o0) d) d-dead)
+            (not (fx= (nth 1 o0) 4)) (not (fx= (nth 1 o0) 5)) (xa-be-x64-i32-fits (+ dp1 (nth 3 o0))))
+       (list 148 (nth 1 o0) b ix sc (+ dp1 (nth 3 o0))))
+      ((and (or (fx= op0 2) (fx= op0 38) (fx= op0 135)) (fx= (nth 2 o0) d)
+            (or (fx= (nth 1 o0) d) d-dead) (xa-be-x64-i32-fits (+ dp1 (nth 3 o0))))
+       (let ((sum (+ dp1 (nth 3 o0)))
+             (nop (cond ((and (fx= op0 2) (fx= sc 3)) 44) ((and (fx= op0 2) (fx= sc 0)) 187)
+                        ((and (fx= op0 38) (fx= sc 0)) 40) ((and (fx= op0 135) (fx= sc 2)) 42) (t 0))))
+         (cond
+           ((fx= nop 0) nil)
+           ((fx= sum 0) (list nop (nth 1 o0) b ix))
+           (t (list nop (nth 1 o0) b ix sum)))))
+      ((and (or (fx= op0 3) (fx= op0 39) (fx= op0 136)) (fx= (nth 1 o0) d) d-dead
+            (not (fx= (nth 3 o0) d)) (xa-be-x64-i32-fits (+ dp1 (nth 2 o0))))
+       (let ((sum (+ dp1 (nth 2 o0)))
+             (nop (cond ((and (fx= op0 3) (fx= sc 3)) 45) ((and (fx= op0 3) (fx= sc 0)) 188)
+                        ((and (fx= op0 39) (fx= sc 0)) 41) ((and (fx= op0 136) (fx= sc 2)) 43) (t 0))))
+         (cond
+           ((fx= nop 0) nil)
+           ((fx= sum 0) (list nop b ix (nth 3 o0)))
+           (t (list nop b ix (nth 3 o0) sum)))))
+      (t nil))))
+
+;; Match 1..2 consecutive integer `jcc` ops whose targets keep `r` dead for `shl`+`cmp` chain elision.
+(def- xa-be-x64-lv-shl-cmp-jccs (r xs ls lbl-to-bid live-in-m jn acc)
+  (if (and (fx> jn 0) (pairp xs)
+           (let ((x (car xs)))
+             (and (or (fx= (car x) 5) (fx= (car x) 6)) (xa-be-x64-invertible-cc-p (nth 1 x))
+                  (let ((tin (xa-be-x64-lv-tgt-in (nth 2 x) lbl-to-bid live-in-m)))
+                    (and (fx>= tin 0) (fx= (fxand tin (fxshl 1 r)) 0))))))
+    (xa-be-x64-lv-shl-cmp-jccs r (cdr xs) (cdr ls) lbl-to-bid live-in-m (fx- jn 1) (cons (car xs) acc))
+    (list acc xs ls)))
+
+;; Match 1..8 `(10 r K_i)` + `jcc` comparisons right after zero-extended load + `shl r, k` (k in 1..3) with `r` dead at
+;; every exit, returning `(list rev-rewritten live-after tail-out tail-lives)` or nil.
+(def xa-be-x64-lv-shl-cmp-chain (r k mask xs ls lbl-to-bid live-in-m n acc)
+  (if (or (fx<= n 0) (null xs)) nil
+    (let ((x (car xs)) (lx (car ls)))
+      (if (and (fx= (car x) 10) (fx= (nth 1 x) r)
+               (let ((imm (nth 2 x))) (and (numberp imm) (fx>= imm 0) (fx= (fxand imm mask) 0))))
+        (let ((ncmp (list 10 r (fxshr (nth 2 x) k))))
+          (if (fx= (fxand lx (fxshl 1 r)) 0)
+            (if (or (null (cdr xs)) (not (or (fx= (car (cadr xs)) 5) (fx= (car (cadr xs)) 6)))
+                    (xa-be-x64-invertible-cc-p (nth 1 (cadr xs))))
+              (list (cons ncmp acc) lx (cdr xs) (cdr ls)) nil)
+            (let ((jr (xa-be-x64-lv-shl-cmp-jccs r (cdr xs) (cdr ls) lbl-to-bid live-in-m 2 (cons ncmp acc))))
+              (if (eq (nth 1 jr) (cdr xs)) nil
+                (xa-be-x64-lv-shl-cmp-chain r k mask (nth 1 jr) (nth 2 jr) lbl-to-bid live-in-m (fx- n 1) (nth 0 jr))))))
+        nil))))

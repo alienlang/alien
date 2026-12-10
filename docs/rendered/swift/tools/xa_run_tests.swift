@@ -3313,6 +3313,18 @@ private func xrtWave1CoreJobs(_ repo: Any?, _ needCd: Any?, _ wd: Any?, _ selfEx
                 xrtAlnScript(repo, "tests/multi_target/o2_licm_loopsroa_soundness_test.aln", nil),
                 envS
             ]
+        ),
+        xrtMkJob(
+            "temp-cmd",
+            "x64-uarch-codegen",
+            "",
+            [
+                repo,
+                needCd,
+                "x64uarch",
+                xrtAlnScript(repo, "tests/multi_target/x64_uarch_codegen_test.aln", nil),
+                envS
+            ]
         )
     ]
 }
