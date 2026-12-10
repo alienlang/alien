@@ -1,0 +1,295 @@
+;;; lib/os_net_wl_crypto_port.aln -- AlienOS Wireless locked SecretBuf crypto port (WlCryptoPort).
+;;; Effectful (!io !ffi !fs-ro), --strict-types. Zero crypto primitive definitions (CRYPTO_HITS = 0).
+;;; Direct imports: os_sys, os_net_wl_abi, crypto, crypto_aes_ct, crypto_p256, crypto_secret, result.
+;;; Specification: docs/ALIEN-OS-WIRELESS-DESIGN.md Sections 1.2 and 3.1.
+
+(module os_net_wl_crypto_port
+  (export
+    WlKeySlotEntry make-wlkeyslotentry wlkeyslotentry-p wlkeyslotentry-slot-id wlkeyslotentry-gen
+    wlkeyslotentry-boot-id wlkeyslotentry-port-id wlkeyslotentry-owner-sess wlkeyslotentry-key-kind
+    wlkeyslotentry-n-bytes wlkeyslotentry-buf
+    WlCryptoPort make-wlcryptoport wlcryptoport-p wlcryptoport-boot-id wlcryptoport-port-id
+    wlcryptoport-max-slots wlcryptoport-next-slot-id wlcryptoport-next-gen wlcryptoport-slots
+    wl-crypto-port-new wl-crypto-port-new-with-seq wl-crypto-check-locked! wl-crypto-reject-unlocked!
+    wl-crypto-slot-alloc-locked wl-crypto-slot-live-p wl-crypto-slot-nonzero-p
+    wl-crypto-slot-wipe-free! wl-crypto-slot-wipe-session!
+    wl-crypto-exec-op wl-crypto-exec-op-commit wl-crypto-exec-batch!
+    wl-crypto-derive-local-mac wl-crypto-format-local-mac-bytes
+    wl-crypto-slot-count wl-crypto-ct-eq)
+
+  (import os_sys :as os)
+  (import os_net_wl_abi :as abi)
+  (import crypto :as cr)
+  (import crypto_aes_ct :as aes)
+  (import crypto_p256 :as p256)
+  (import crypto_secret :as csec)
+  (import result :as res)
+
+  ;; --- 1. Locked SecretBuf Slot Table Types ---
+
+  ;; Single locked key-slot entry bound to (slot-id, gen, boot-id, port-id) and owning session.
+  (struct WlKeySlotEntry
+    (slot-id i64) (gen i64) (boot-id i64) (port-id i64)
+    (owner-sess i64) (key-kind i64) (n-bytes i64) (buf csec/SecretBuf))
+
+  ;; Port-owned locked key-slot table tracking boot identity, port identity, cap, and counters.
+  (struct WlCryptoPort
+    (boot-id i64) (port-id i64) (max-slots i64)
+    (next-slot-id i64) (next-gen i64) (slots (list WlKeySlotEntry)))
+
+  ;; --- 2. Internal Slot Lookup & Maintenance Helpers ---
+
+  ;; Derive a monotonic per-port identity from boot-id and a positive per-boot port counter.
+  (def- derive-port-id ((boot-id i64) (port-seq i64)) -> i64
+    (let ((b (fxand (if (fx> boot-id 0) boot-id 1) 67108863))
+          (s (fxand (if (fx> port-seq 0) port-seq 1) 65535)))
+      (fx+ (fxshl b 16) s)))
+
+  ;; Match a slot entry against port and opaque KeySlotId by (slot-id, gen, boot-id, port-id).
+  (def- slot-matches-p ((port WlCryptoPort) (e WlKeySlotEntry) (kid abi/KeySlotId)) -> bool
+    (and (fx= (wlkeyslotentry-slot-id e) (abi/keyslotid-slot-id kid))
+         (fx= (wlkeyslotentry-gen e) (abi/keyslotid-gen kid))
+         (fx= (wlkeyslotentry-boot-id e) (wlcryptoport-boot-id port))
+         (fx= (wlkeyslotentry-port-id e) (wlcryptoport-port-id port))))
+
+  ;; Find a slot entry matching (port, kid), returning Some(entry) or None.
+  (def- find-slot-loop ((port WlCryptoPort) (xs (list WlKeySlotEntry))
+                        (kid abi/KeySlotId)) -> (res/Option WlKeySlotEntry)
+    (if (null xs)
+      (res/None)
+      (let ((h (car xs)))
+        (if (slot-matches-p port h kid)
+          (res/Some h)
+          (find-slot-loop port (cdr xs) kid)))))
+
+  ;; Remove the entry matching (port, kid) from xs, preserving all other entries in order.
+  (def- remove-slot-loop ((port WlCryptoPort) (xs (list WlKeySlotEntry)) (kid abi/KeySlotId)
+                          (acc (list WlKeySlotEntry))) -> (list WlKeySlotEntry)
+    (if (null xs)
+      (reverse acc)
+      (let ((h (car xs)))
+        (if (slot-matches-p port h kid)
+          (remove-slot-loop port (cdr xs) kid acc)
+          (remove-slot-loop port (cdr xs) kid (cons h acc))))))
+
+  ;; Wipe and free all non-retired entries belonging to owner-sess, keeping remaining entries.
+  (def- wipe-session-loop ((xs (list WlKeySlotEntry)) (owner-sess i64)
+                           (keep (list WlKeySlotEntry))) -> (list WlKeySlotEntry) (!io !ffi)
+    (if (null xs)
+      (reverse keep)
+      (let ((h (car xs)))
+        (if (fx= (wlkeyslotentry-owner-sess h) owner-sess)
+          (let* ((buf (wlkeyslotentry-buf h))
+                 (_w (if (csec/secret-retired-p buf) nil (csec/secret-wipe-and-free! buf))))
+            (wipe-session-loop (cdr xs) owner-sess keep))
+          (wipe-session-loop (cdr xs) owner-sess (cons h keep))))))
+
+  ;; Verify that every KeySlotId in kids is currently live and non-retired in port.
+  (def- slots-live-all-p ((port WlCryptoPort) (kids (list abi/KeySlotId))) -> bool !ffi
+    (cond
+      ((null kids) t)
+      ((wl-crypto-slot-live-p port (car kids))
+       (slots-live-all-p port (cdr kids)))
+      (t nil)))
+
+  ;; Fail closed for pending C-WL1..C-WL5 seams while preserving the current port state.
+  (def- fail-pending-commit ((port WlCryptoPort) (kids (list abi/KeySlotId)))
+      -> (pair WlCryptoPort (res/Result str str)) !ffi
+    (if (not (slots-live-all-p port kids))
+      (cons port (res/Err (os/os-err "ERR_STALE" "key slot handle not live")))
+      (cons port (res/Err "ERR_NOSYS: C-WL crypto seam pending"))))
+
+  ;; Return true iff every byte in s[i..n) is zero.
+  (def- bytes-all-zero-loop ((s str) (i i64) (n i64)) -> bool
+    (cond
+      ((fx>= i n) t)
+      ((not (fx= (byte s i) 0)) nil)
+      (t (bytes-all-zero-loop s (fx+ i 1) n))))
+
+  ;; Execute a sequence of WlCryptoOps, always threading the latest committed port state.
+  (def- exec-batch-loop ((port WlCryptoPort) (ops (list abi/WlCryptoOp))
+                         (acc (list str))) -> (pair WlCryptoPort (res/Result (list str) str)) (!io !ffi !fs-ro)
+    (if (null ops)
+      (cons port (res/Ok (reverse acc)))
+      (let* ((step (wl-crypto-exec-op-commit port (car ops)))
+             (port2 (car step))
+             (r (cdr step)))
+        (match r
+          ((res/Err e) (cons port2 (res/Err e)))
+          ((res/Ok out) (exec-batch-loop port2 (cdr ops) (cons out acc)))))))
+
+  ;; --- 3. Public WlCryptoPort Lifecycle & Slot Operations ---
+
+  ;; Construct an empty WlCryptoPort bound to (boot-id, port-seq) with a hard cap of max-slots.
+  (def wl-crypto-port-new-with-seq ((boot-id i64) (port-seq i64) (max-slots i64)) -> WlCryptoPort
+    (let ((cap (if (fx> max-slots 0) max-slots 0)))
+      (make-wlcryptoport boot-id (derive-port-id boot-id port-seq) cap 1 1 nil)))
+
+  ;; Construct an empty WlCryptoPort bound to boot-id (port-seq 1) with a hard cap of max-slots.
+  (def wl-crypto-port-new ((boot-id i64) (max-slots i64)) -> WlCryptoPort
+    (wl-crypto-port-new-with-seq boot-id 1 max-slots))
+
+  ;; Return the number of currently live locked key slots held by port.
+  (def wl-crypto-slot-count ((port WlCryptoPort)) -> i64
+    (length (wlcryptoport-slots port)))
+
+  ;; Constant-time byte-string comparison delegated to lib/crypto.
+  (def wl-crypto-ct-eq ((a str) (b str)) -> bool
+    (cr/ct-eq a b))
+
+  ;; Wipe and free a rejected unlocked SecretBuf and return ERR_STATE: secret_lock_refused.
+  (def wl-crypto-reject-unlocked! ((buf csec/SecretBuf)) -> (res/Result csec/SecretBuf str) (!io !ffi)
+    (let ((_w (if (csec/secret-retired-p buf) nil (csec/secret-wipe-and-free! buf))))
+      (res/Err "ERR_STATE: secret_lock_refused")))
+
+  ;; Enforce mlock(2) confirmation on buf; immediately wipe and free on refusal and return ERR_STATE.
+  (def wl-crypto-check-locked! ((buf csec/SecretBuf)) -> (res/Result csec/SecretBuf str) (!io !ffi)
+    (if (csec/secret-locked-p buf)
+      (res/Ok buf)
+      (wl-crypto-reject-unlocked! buf)))
+
+  ;; Allocate a locked SecretBuf slot, enforcing mlock, max-slots cap, and monotonic (slot-id, gen).
+  (def wl-crypto-slot-alloc-locked ((port WlCryptoPort) (n-bytes i64) (owner-sess i64)
+                                    (key-kind i64))
+      -> (res/Result (pair WlCryptoPort abi/KeySlotId) str) (!io !ffi !fs-ro)
+    (let ((sid (wlcryptoport-next-slot-id port))
+          (gen (wlcryptoport-next-gen port)))
+      (cond
+        ((or (fx< n-bytes 1) (fx> n-bytes 4096))
+         (res/Err (os/os-err "ERR_ARG" "key slot byte length must be in 1..4096")))
+        ((fx< owner-sess 1)
+         (res/Err (os/os-err "ERR_ARG" "owner-sess must be positive")))
+        ((fx< key-kind 0)
+         (res/Err (os/os-err "ERR_ARG" "key-kind must be non-negative")))
+        ((fx>= (length (wlcryptoport-slots port)) (wlcryptoport-max-slots port))
+         (res/Err (os/os-err "ERR_LIMIT" "WlCryptoPort slot table full")))
+        ((or (fx> sid (abi/WL-ACC-MAX-ID)) (fx> gen (abi/WL-ACC-MAX-ID)))
+         (res/Err (os/os-err "ERR_LIMIT" "WlCryptoPort slot generation exhausted")))
+        (t
+         (let ((raw (csec/secret-new-locked n-bytes)))
+           (match (wl-crypto-check-locked! raw)
+             ((res/Err e) (res/Err e))
+             ((res/Ok locked-buf)
+              (let* ((entry (make-wlkeyslotentry
+                              sid gen (wlcryptoport-boot-id port) (wlcryptoport-port-id port)
+                              owner-sess key-kind n-bytes locked-buf))
+                     (kid (abi/make-keyslotid sid gen))
+                     (port2 (make-wlcryptoport
+                              (wlcryptoport-boot-id port)
+                              (wlcryptoport-port-id port)
+                              (wlcryptoport-max-slots port)
+                              (fx+ sid 1)
+                              (fx+ gen 1)
+                              (cons entry (wlcryptoport-slots port)))))
+                (res/Ok (cons port2 kid))))))))))
+
+  ;; Return true iff kid names a live, non-retired slot bound to this port's (boot-id, port-id).
+  (def wl-crypto-slot-live-p ((port WlCryptoPort) (kid abi/KeySlotId)) -> bool !ffi
+    (match (find-slot-loop port (wlcryptoport-slots port) kid)
+      ((res/None) nil)
+      ((res/Some entry) (not (csec/secret-retired-p (wlkeyslotentry-buf entry))))))
+
+  ;; Check in constant time whether the live SecretBuf for kid contains at least one nonzero byte.
+  (def wl-crypto-slot-nonzero-p ((port WlCryptoPort) (kid abi/KeySlotId))
+      -> (res/Result bool str) !ffi
+    (match (find-slot-loop port (wlcryptoport-slots port) kid)
+      ((res/None) (res/Err (os/os-err "ERR_STALE" "unknown or retired key slot")))
+      ((res/Some entry)
+       (let ((buf (wlkeyslotentry-buf entry)))
+         (if (csec/secret-retired-p buf)
+           (res/Err (os/os-err "ERR_STALE" "key slot buffer already retired"))
+           (res/Ok (not (csec/secret-all-zero-p buf))))))))
+
+  ;; Wipe and unmap the SecretBuf for kid and remove its table entry; refuse stale handles with ERR_STALE.
+  (def wl-crypto-slot-wipe-free! ((port WlCryptoPort) (kid abi/KeySlotId))
+      -> (res/Result WlCryptoPort str) (!io !ffi)
+    (match (find-slot-loop port (wlcryptoport-slots port) kid)
+      ((res/None) (res/Err (os/os-err "ERR_STALE" "unknown or retired key slot")))
+      ((res/Some entry)
+       (let* ((buf (wlkeyslotentry-buf entry))
+              (rest (remove-slot-loop port (wlcryptoport-slots port) kid nil))
+              (port2 (make-wlcryptoport
+                       (wlcryptoport-boot-id port)
+                       (wlcryptoport-port-id port)
+                       (wlcryptoport-max-slots port)
+                       (wlcryptoport-next-slot-id port)
+                       (wlcryptoport-next-gen port)
+                       rest)))
+         (if (csec/secret-retired-p buf)
+           (res/Err (os/os-err "ERR_STALE" "key slot buffer already retired"))
+           (let ((_w (csec/secret-wipe-and-free! buf)))
+             (res/Ok port2)))))))
+
+  ;; Wipe and free every locked key slot owned by owner-sess on disassociation, fault, or RFKILL.
+  (def wl-crypto-slot-wipe-session! ((port WlCryptoPort) (owner-sess i64)) -> WlCryptoPort (!io !ffi)
+    (let ((kept (wipe-session-loop (wlcryptoport-slots port) owner-sess nil)))
+      (make-wlcryptoport
+        (wlcryptoport-boot-id port)
+        (wlcryptoport-port-id port)
+        (wlcryptoport-max-slots port)
+        (wlcryptoport-next-slot-id port)
+        (wlcryptoport-next-gen port)
+        kept)))
+
+  ;; Execute one WlCryptoOp and ALWAYS return the committed port alongside the Result (no rollback on Err).
+  (def wl-crypto-exec-op-commit ((port WlCryptoPort) (op abi/WlCryptoOp))
+      -> (pair WlCryptoPort (res/Result str str)) (!io !ffi !fs-ro)
+    (match op
+      ((abi/WlOpWipeSlot slot)
+       (match (wl-crypto-slot-wipe-free! port slot)
+         ((res/Err e) (cons port (res/Err e)))
+         ((res/Ok port2) (cons port2 (res/Ok "")))))
+      ((abi/WlOpP256Ecdh priv _peer dst) (fail-pending-commit port (list priv dst)))
+      ((abi/WlOpSaeH2ePt pass _ssid _ident dst) (fail-pending-commit port (list pass dst)))
+      ((abi/WlOpAes128Cmac key _msg _tlen) (fail-pending-commit port (list key)))
+      ((abi/WlOpAes128CcmSeal key _n _aad _pt _tlen) (fail-pending-commit port (list key)))
+      ((abi/WlOpAes128CcmOpen key _n _aad _ct _tlen) (fail-pending-commit port (list key)))
+      ((abi/WlOpAes128KwUnwrap kek _w dst) (fail-pending-commit port (list kek dst)))
+      ((abi/WlOpHmacSha256 key _msg dst) (fail-pending-commit port (list key dst)))
+      ((abi/WlOpHkdfExtract _salt ikm dst) (fail-pending-commit port (list ikm dst)))
+      ((abi/WlOpHkdfExpand prk _info _olen dst) (fail-pending-commit port (list prk dst)))
+      ((abi/WlOpKdfSha256_512 ks _lbl _ctx dk dp) (fail-pending-commit port (list ks dk dp)))
+      ((abi/WlOpKdfSha256_384 pmk _lbl _ctx dk dke dt) (fail-pending-commit port (list pmk dk dke dt)))
+      ((abi/WlOpAes128Block key _blk) (fail-pending-commit port (list key)))
+      ((abi/WlOpKeyFingerprint key) (fail-pending-commit port (list key)))))
+
+  ;; Execute a batch of WlCryptoOps, always returning the committed port even if a later op fails.
+  (def wl-crypto-exec-batch! ((port WlCryptoPort) (ops (list abi/WlCryptoOp)))
+      -> (pair WlCryptoPort (res/Result (list str) str)) (!io !ffi !fs-ro)
+    (exec-batch-loop port ops nil))
+
+  ;; Execute a single WlCryptoOp returning Result((port . out), err) for single-op callers.
+  (def wl-crypto-exec-op ((port WlCryptoPort) (op abi/WlCryptoOp))
+      -> (res/Result (pair WlCryptoPort str) str) (!io !ffi !fs-ro)
+    (let ((step (wl-crypto-exec-op-commit port op)))
+      (match (cdr step)
+        ((res/Err e) (res/Err e))
+        ((res/Ok out) (res/Ok (cons (car step) out))))))
+
+  ;; Format 6 locally-administered unicast MAC bytes from a nonzero 32-byte digest: (b0 & 0xFC) | 0x02.
+  (def wl-crypto-format-local-mac-bytes ((digest32 str)) -> (res/Result str str)
+    (cond
+      ((not (fx= (len digest32) 32))
+       (res/Err (os/os-err "ERR_ARG" "digest32 must be 32 bytes")))
+      ((bytes-all-zero-loop digest32 0 32)
+       (res/Err (os/os-err "ERR_ARG" "digest32 must be nonzero")))
+      (t
+       (let* ((b0 (fxor (fxand (byte digest32 0) 252) 2))
+              ((sb !strbuf) (strbuf-new 6))
+              ((sb !strbuf) (strbuf-push-byte! sb b0))
+              ((sb !strbuf) (strbuf-push-byte! sb (byte digest32 1)))
+              ((sb !strbuf) (strbuf-push-byte! sb (byte digest32 2)))
+              ((sb !strbuf) (strbuf-push-byte! sb (byte digest32 3)))
+              ((sb !strbuf) (strbuf-push-byte! sb (byte digest32 4)))
+              ((sb !strbuf) (strbuf-push-byte! sb (byte digest32 5))))
+         (res/Ok (strbuf-to-str sb))))))
+
+  ;; Derive a locally-administered MAC from an opaque locked boot-mac-slot and SSID (C-WL5 fail-closed).
+  (def wl-crypto-derive-local-mac ((port WlCryptoPort) (boot-mac-slot abi/KeySlotId)
+                                   (ssid str)) -> (res/Result str str) !ffi
+    (cond
+      ((fx= (len ssid) 0) (res/Err (os/os-err "ERR_ARG" "ssid must be non-empty")))
+      ((fx> (len ssid) 32) (res/Err (os/os-err "ERR_ARG" "ssid exceeds 32 bytes")))
+      ((not (wl-crypto-slot-live-p port boot-mac-slot))
+       (res/Err (os/os-err "ERR_STALE" "boot-mac-slot not live")))
+      (t (res/Err "ERR_NOSYS: C-WL5 boot_mac_secret pending")))))

@@ -5,6 +5,7 @@ os_access_profiles
 os_dev_access
 os_fs_core
 os_fs_log
+os_fs_sim
 os_fs_store
 os_fs_wire
 os_hal_core
@@ -24,6 +25,7 @@ os_net_http1_codec
 os_net_l2l3
 os_net_native_core
 os_net_profiles
+os_net_profiles_v5
 os_net_t1_tls_loop
 os_net_tcp
 os_net_tcp_access

@@ -1,0 +1,122 @@
+#!/usr/bin/env alien-run
+;;; examples/alien_os/net/net_t3_hw_wlan.aln -- T3-HW (WL-PROF-T3-HW = 5) Wi-Fi profile root.
+;;;
+;;; Links ONLY Wi-Fi wireless modules + core native net (ZERO ble/wpan/wwan/virtio/host/acr/browser).
+;;; Verifies AOSN1 v5 IPv6 OWE + AOSWL1 T3-HW validation, OWE route guard, wland/wlan_drv control
+;;; plane, and fail-closed production ERR_NOSYS boot gate.
+
+(import result :as res)
+(import crypto :as cr)
+(import os_net_abi :as nabi)
+(import os_net_profiles :as prof)
+(import os_net_core_route :as route)
+(import os_net_hal_link :as hlink)
+(import os_net_entropy_hal :as ent)
+(import os_net_wl_abi :as wlabi)
+(import os_net_wl_access :as wla)
+(import os_net_wl_profiles :as wlp)
+(import os_net_wl_crypto_port :as wlc)
+(import os_net_wpa3 :as wpa3)
+(import os_net_wland :as wland)
+(import os_net_wlan_drv :as wdrv)
+
+;; Build a 16-byte raw IPv6 address from prefix bytes (p0, p1) and host byte tail.
+(def- mk-v6 ((p0 i64) (p1 i64) (tail i64)) -> str
+  (let* (((sb !strbuf) (strbuf-new 16))
+         ((sb !strbuf) (strbuf-push-byte! sb p0))
+         ((sb !strbuf) (strbuf-push-byte! sb p1))
+         ((sb !strbuf) (strbuf-push-str! sb "\0\0\0\0\0\0\0\0\0\0\0\0\0"))
+         ((sb !strbuf) (strbuf-push-byte! sb tail)))
+    (strbuf-to-str sb)))
+
+;; Build a certified T3-HW AOSN1 v5 policy with an IPv6-only OWE wireless interface.
+(def- build-t3-hw-wlan-net-policy () -> prof/NetPolicy
+  (let* ((z32 (prof/os-net-zero-digest32))
+         (v6-ip (mk-v6 32 1 10))
+         (v6-gw (mk-v6 32 1 1))
+         (v6-ll (mk-v6 254 128 10))
+         (doms (list (prof/make-netdomainspec (prof/DOM-COUNTER) nil t)))
+         (ifcs (list (prof/make-netinterfacespec-v5
+                       1 (wlabi/LINK-ETH) 21 1500 "" 0 "" v6-ip 64 v6-gw v6-ll))))
+    (prof/make-netpolicy (prof/PROFILE-T3-HW) (prof/BACKEND-NATIVE)
+                         (fxor (prof/GFLAG-ALLOW-IPV6) (prof/GFLAG-ALLOW-WIRELESS))
+                         z32 z32 doms ifcs nil nil nil nil)))
+
+;; Verify wland REQUAL-INIT -> fw_mode=1 upload -> Step 5 reopen -> ACTIVE -> RFKILL -> DEAD
+;; and wlan_drv RX-only TX rejection plus WPA3-SAE-H2E and OWE suite validation.
+(def- verify-t3-hw-control-plane ((fw-bytes str) (fw-row wlp/WlFwRow)) -> bool
+  (let* ((r0 (wland/wland-radio-new 1 1 1 1001 135 2 t 32 t fw-row 1 1 1))
+         (cmd-bytes (wland/wland-encode-requal-cmd 1 0 nil ""))
+         (tkt (wlabi/make-wltxticket 1 1 1 1 1 1 0 6 1001 0 0 0 0 0 0 0 0 0 nil
+                (cr/sha256 cmd-bytes)))
+         (sae-ok (res/ok-p (wpa3/wpa3-validate-bss-suite
+                             (wpa3/make-wpa3bsssuite (wpa3/AKM-SAE) (wpa3/CIPHER-CCMP-128)
+                               (wpa3/CIPHER-CCMP-128) (wpa3/CIPHER-BIP-CMAC-128) 1 1 1 0 1) 1 1)))
+         (owe-ok (res/ok-p (wpa3/wpa3-validate-bss-suite
+                             (wpa3/make-wpa3bsssuite (wpa3/AKM-OWE) (wpa3/CIPHER-CCMP-128)
+                               (wpa3/CIPHER-CCMP-128) (wpa3/CIPHER-BIP-CMAC-128) 1 1 0 0 2) 1 1)))
+         (drv-ok (match (wdrv/wlan-drv-new 1 1 1 (wdrv/WLAN-BUS-PCI) (wdrv/wlan-link-qual-default))
+                   ((res/Err _) nil)
+                   ((res/Ok drv)
+                    (res/err-p (wdrv/wlan-drv-handle-frame-cmd
+                                 (wdrv/wlan-drv-grant-rx-slice drv 1)
+                                 (nabi/FramePostTx 1 0 1 "FRAME")))))))
+    (match (wland/wland-requal-init-post r0 tkt cmd-bytes)
+      ((res/Err _) nil)
+      ((res/Ok r1)
+       (match (wland/wland-fw-mode1-begin-upload r1 fw-bytes t nil)
+         ((res/Err _) nil)
+         ((res/Ok pr)
+          (match (wland/wland-fw-mode1-finish-upload (car pr) (cdr pr) t nil)
+            ((res/Err _) nil)
+            ((res/Ok r3)
+             (match (wland/wland-path-a-step5-reopen r3)
+               ((res/Err _) nil)
+               ((res/Ok r4)
+                (let ((r5 (wland/wland-rfkill-set r4 t t)))
+                  (and sae-ok owe-ok drv-ok
+                       (fx= (wland/wland-radio-state r4) (wlabi/WL-RADIO-ACTIVE))
+                       (fx= (wland/wland-radio-state r5) (wlabi/WL-RADIO-DEAD))
+                       (fx= (wland/wlandradiostate-term-commit-word r5)
+                            (wland/WLAND-TERM-CONFIRMED-RETIRED))))))))))))))
+
+;; Run the T3-HW Wi-Fi profile root smoke check.
+(def- run-t3-hw-wlan-demo () -> bool (!io !ffi !fs-ro)
+  (let* ((fw-bytes "ALIEN-T3-HW-WLAN-SIGNED-FW-V1")
+         (fw-row (wlp/make-wlfwrow 1 1 1 524288 (cr/sha256 fw-bytes)
+                   (list (wlp/make-wlinitop 1 0) (wlp/make-wlinitop 2 1))))
+         (npol (build-t3-hw-wlan-net-policy))
+         (v5-ok (match (prof/os-net-policy-encode npol)
+                  ((res/Err _) nil)
+                  ((res/Ok w)
+                   (match (prof/os-net-policy-decode-and-validate w)
+                     ((res/Err _) nil)
+                     ((res/Ok p2) (prof/os-net-policy-is-v5-p p2))))))
+         (wpol (wlp/os-wl-demo-policy-t3-wlan))
+         (wl-ok (match (wlp/os-wl-policy-encode wpol)
+                  ((res/Err _) nil)
+                  ((res/Ok w)
+                   (res/ok-p (wlp/os-wl-policy-decode-and-validate
+                               w (wlp/os-wl-demo-net-t3-wlan) (wlp/os-wl-demo-aosh1-t3-wlan)
+                               (wlp/WL-PROF-T3-HW) t)))))
+         (rt-ok (and (route/route-unauth-link-ok 1 0 3 1)
+                     (not (route/route-listen-allowed-p 1))
+                     (fx= (route/route-inbound-peer-zone 1 2) 0)))
+         (br (wland/wland-broker-new 1 8))
+         (nosys-ok (match (wland/wland-boot-production br wpol)
+                     ((res/Err code) (equal code "ERR_NOSYS"))
+                     ((res/Ok _) nil)))
+         (seed (cat "0123456789abcdef" "fedcba9876543210"))
+         (ent-ok (ent/halentropystatev2-qualified (ent/hal-entropy-v2-test-new 1 2 1 seed)))
+         (hal-ok (hlink/hal-link-qual-ok-p (res/Some (wdrv/wlan-link-qual-to-hal (wdrv/wlan-link-qual-default)))))
+         (cp-ok (verify-t3-hw-control-plane fw-bytes fw-row)))
+    (if (and v5-ok wl-ok rt-ok nosys-ok ent-ok hal-ok cp-ok
+             (wla/os-wl-profile-matrix-ok (wlp/WL-PROF-T3-HW) (wlp/WL-FLAG-WLAN))
+             (fx= (wlc/wl-crypto-slot-count (wland/wlandbroker-crypto-port br)) 0))
+      (progn (print "[PASS] net_t3_hw_wlan: T3-HW AOSN1 v5 OWE + AOSWL1 + wland/wlan_drv OK") t)
+      (progn (print-err (cat "[FAIL] net_t3_hw_wlan: v5=" (str v5-ok) " wl=" (str wl-ok)
+                             " rt=" (str rt-ok) " nosys=" (str nosys-ok) " cp=" (str cp-ok))) nil))))
+
+;; CLI entry point for the T3-HW Wi-Fi profile root.
+(def xa-cli-main () -> i64 (!io !ffi !fs-ro)
+  (if (run-t3-hw-wlan-demo) 0 1))

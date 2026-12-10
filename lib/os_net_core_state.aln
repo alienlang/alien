@@ -1878,6 +1878,8 @@
                  (lo-dev (fxand (prof/netpolicy-global-flags pol) 1))
                  (ifcs (boot-build-ifcs (prof/netpolicy-interfaces pol))))
              (cond
+               ((prof/os-net-policy-is-v5-p pol)
+                (res/Err "ERR_NOSYS: AOSN1 v5 wireless broker requires wireless link backend"))
                ((fx= prof-id (prof/PROFILE-T0))
                 ;; T0: empty broker, zero NetCaps, zero admin caps (Section 2.1, V6).
                 (res/Ok (make-netbrokerstate

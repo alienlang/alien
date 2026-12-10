@@ -1,0 +1,159 @@
+#!/usr/bin/env alien-run
+;;; examples/alien_os/embedded/embedded_net_t1_wlan.aln -- T1-WLAN (WL-PROF-T1-WLAN = 7) profile root.
+;;;
+;;; Executable T1-WLAN profile root linking ONLY T1-TLS + os_net_wl_{access,abi,profiles,crypto_port}
+;;; + os_net_wpa3 + os_net_wland + os_net_wlan_drv (ZERO ble/wpan/wwan/virtio/host/acr/browser).
+;;; Enforces SAE-H2E ONLY (rejecting OWE), <= 16 KiB static wireless control buffers, AOSN1 v5 +
+;;; AOSWL1 validation, wlan_drv RX-only TX rejection, and fail-closed production ERR_NOSYS gates.
+;;; Specification: docs/ALIEN-OS-WIRELESS-DESIGN.md Sections 1.1, 2.1, 3.1, 3.2, 6.1, 6.2.
+
+(import result :as res)
+(import crypto :as cr)
+(import os_net_abi :as nabi)
+(import os_net_profiles :as prof)
+(import os_net_core_state :as cs)
+(import os_net_entropy_hal :as ent)
+(import os_net_t1_tls_loop :as t1tls)
+(import os_net_wl_abi :as wlabi)
+(import os_net_wl_access :as wla)
+(import os_net_wl_profiles :as wlp)
+(import os_net_wl_crypto_port :as wlc)
+(import os_net_wpa3 :as wpa3)
+(import os_net_wland :as wland)
+(import os_net_wlan_drv :as wdrv)
+
+;; Build a certified AOSN1 v5 wireless policy for T1-WLAN (PROFILE-T1-TLS + GFLAG-ALLOW-WIRELESS).
+(def- build-t1-wlan-net-policy () -> prof/NetPolicy
+  (let* ((aosp1 (prof/os-net-zero-digest32))
+         (pin (cat "0123456789abcdef" "0123456789abcdef"))
+         (doms (list (prof/make-netdomainspec 9 nil t)))
+         (ifcs (list (prof/make-netinterfacespec-v5
+                       1 (wlabi/LINK-ETH) 3 1500
+                       (prof/os-net-ipv4-bytes 192 168 1 20) 24
+                       (prof/os-net-ipv4-bytes 0 0 0 0) "" 0 "" "")))
+         (pins (list (prof/make-netpinset 1 (list pin))))
+         (hm (list (prof/make-nethostmapentry "sensor.lan"
+                     (list (prof/make-netaddr 4 (prof/os-net-ipv4-bytes 192 168 1 10))))))
+         (grants (list (prof/make-netgrantspec 9 1 0 1 16 2 1 3 0 1 0 0 0 443 443 1 0
+                                               4096 65536 1 63 0 "" "sensor.lan"))))
+    (prof/make-netpolicy (prof/PROFILE-T1-TLS) (prof/BACKEND-NATIVE)
+                         (fxor (prof/GFLAG-ALLOW-NATIVE-TCP) (prof/GFLAG-ALLOW-WIRELESS))
+                         aosp1 (prof/os-net-zero-digest32) doms ifcs nil pins hm grants)))
+
+;; Build a certified AOSWL1 T1-WLAN policy (SAE-H2E ONLY, auth_mode = 1, headless led_class = 2).
+(def- build-t1-wlan-wl-policy ((fw-digest str)) -> wlp/WlPolicy
+  (wlp/make-wlpolicy (wlp/WL-FLAG-WLAN) 0
+    (list (wlp/make-wlradiorow 1 (wlabi/DEV-CLASS-WLAN) 101 201
+                               (wlabi/DOM-WLAN-DRV) (wlabi/DOM-WLAND) 135 2 16))
+    (list (wlp/make-wlfwrow 1 1 1 524288 fw-digest
+            (list (wlp/make-wlinitop 1 0) (wlp/make-wlinitop 2 1))))
+    (list (wlp/make-wlanprofrow 1 1 1 1 0 "AlienOS-T1"))
+    nil nil nil))
+
+;; Build an illegal T1-WLAN OWE policy (auth_mode = 2) to prove T1-WLAN rejects OWE fail-closed.
+(def- build-t1-wlan-owe-policy ((fw-digest str)) -> wlp/WlPolicy
+  (wlp/make-wlpolicy (wlp/WL-FLAG-WLAN) 0
+    (list (wlp/make-wlradiorow 1 (wlabi/DEV-CLASS-WLAN) 101 201
+                               (wlabi/DOM-WLAN-DRV) (wlabi/DOM-WLAND) 135 2 16))
+    (list (wlp/make-wlfwrow 1 1 1 524288 fw-digest
+            (list (wlp/make-wlinitop 1 0) (wlp/make-wlinitop 2 1))))
+    (list (wlp/make-wlanprofrow 1 1 1 2 0 "AlienOS-OWE"))
+    nil nil nil))
+
+;; Verify AOSN1 v5 round-trip encode/decode/validate and v5 discriminator.
+(def- verify-aosn1-v5 ((npol prof/NetPolicy)) -> bool
+  (match (prof/os-net-policy-encode npol)
+    ((res/Err _) nil)
+    ((res/Ok wire)
+     (match (prof/os-net-policy-decode-and-validate wire)
+       ((res/Err _) nil)
+       ((res/Ok p2) (prof/os-net-policy-is-v5-p p2))))))
+
+;; Verify AOSWL1 round-trip encode/decode/validate for SAE-H2E and rejection of OWE on T1-WLAN.
+(def- verify-aoswl1-t1 ((wpol wlp/WlPolicy) (owe-pol wlp/WlPolicy)) -> bool
+  (let* ((aosh1 (wlp/os-wl-demo-aosh1-t3-wlan))
+         (ns (wlp/os-wl-demo-net-t3-wlan))
+         (sae-ok (match (wlp/os-wl-policy-encode wpol)
+                   ((res/Err _) nil)
+                   ((res/Ok wire)
+                    (res/ok-p (wlp/os-wl-policy-decode-and-validate
+                                wire ns aosh1 (wlp/WL-PROF-T1-WLAN) nil)))))
+         (owe-rejected (res/err-p (wlp/os-wl-policy-validate
+                                    owe-pol ns aosh1 (wlp/WL-PROF-T1-WLAN) nil))))
+    (and sae-ok owe-rejected)))
+
+;; Verify wland REQUAL-INIT + fw_mode=1 upload + Step 5 reopen -> ACTIVE + RFKILL -> DEAD,
+;; plus wlan_drv RX-only FramePostTx ERR_RIGHTS and WPA3-SAE-H2E suite admission.
+(def- verify-wlan-control-plane ((fw-bytes str) (fw-row wlp/WlFwRow)) -> bool
+  (let* ((r0 (wland/wland-radio-new 1 1 1 1001 135 2 t 16 t fw-row 1 1 1))
+         (cmd-bytes (wland/wland-encode-requal-cmd 1 0 nil ""))
+         (tkt (wlabi/make-wltxticket 1 1 1 1 1 1 0 6 1001 0 0 0 0 0 0 0 0 0 nil
+                (cr/sha256 cmd-bytes)))
+         (r1-res (wland/wland-requal-init-post r0 tkt cmd-bytes))
+         (suite (wpa3/make-wpa3bsssuite (wpa3/AKM-SAE) (wpa3/CIPHER-CCMP-128)
+                  (wpa3/CIPHER-CCMP-128) (wpa3/CIPHER-BIP-CMAC-128) 1 1 1 0 1))
+         (sae-ok (res/ok-p (wpa3/wpa3-validate-bss-suite suite 1 1)))
+         (drv-tx-blocked (match (wdrv/wlan-drv-new 1 1 1 (wdrv/WLAN-BUS-SPI)
+                                  (wdrv/wlan-link-qual-default))
+                           ((res/Err _) nil)
+                           ((res/Ok drv)
+                            (res/err-p (wdrv/wlan-drv-handle-frame-cmd
+                                         (wdrv/wlan-drv-grant-rx-slice drv 1)
+                                         (nabi/FramePostTx 1 0 1 "FRAME-BYTES")))))))
+    (match r1-res
+      ((res/Err _) nil)
+      ((res/Ok r1)
+       (match (wland/wland-fw-mode1-begin-upload r1 fw-bytes t nil)
+         ((res/Err _) nil)
+         ((res/Ok pr)
+          (match (wland/wland-fw-mode1-finish-upload (car pr) (cdr pr) t nil)
+            ((res/Err _) nil)
+            ((res/Ok r3)
+             (match (wland/wland-path-a-step5-reopen r3)
+               ((res/Err _) nil)
+               ((res/Ok r4)
+                (let ((r5 (wland/wland-rfkill-set r4 t t)))
+                  (and sae-ok drv-tx-blocked
+                       (fx= (wland/wland-radio-state r4) (wlabi/WL-RADIO-ACTIVE))
+                       (fx= (wland/wland-radio-state r5) (wlabi/WL-RADIO-DEAD))
+                       (fx= (wland/wlandradiostate-term-commit-word r5)
+                            (wland/WLAND-TERM-CONFIRMED-RETIRED))))))))))))))
+
+;; Run the T1-WLAN profile root smoke check.
+(def- run-t1-wlan-demo () -> bool (!io !ffi !fs-ro !try)
+  (let* ((fw-bytes "ALIEN-T1-WLAN-SIGNED-FW-V1")
+         (fw-digest (cr/sha256 fw-bytes))
+         (npol (build-t1-wlan-net-policy))
+         (wpol (build-t1-wlan-wl-policy fw-digest))
+         (owe-pol (build-t1-wlan-owe-policy fw-digest))
+         (v5-ok (verify-aosn1-v5 npol))
+         (wl-ok (verify-aoswl1-t1 wpol owe-pol))
+         (ctrl-ok (wland/wland-t1-ctrl-buf-valid-p (wland/WLAND-T1-CTRL-BUF-BYTES)))
+         (tls-bufs (t1tls/t1-tls-touch-backing-pages (t1tls/t1-tls-static-bufs-new)))
+         (tls-env-ok (t1tls/t1-tls-envelope-valid-p tls-bufs))
+         (wland-br (wland/wland-broker-new 1 8))
+         (wland-nosys (match (wland/wland-boot-production wland-br wpol)
+                        ((res/Err code) (equal code "ERR_NOSYS"))
+                        ((res/Ok _) nil)))
+         (cp-ok (verify-wlan-control-plane fw-bytes (car (wlp/wlpolicy-fws wpol))))
+         (t1-nosys (match (cs/net-broker-boot 1 1000 npol nil nil (cs/net-boot-prereqs-ok))
+                     ((res/Err e) (and (fx>= (len e) 9) (equal (sub e 0 9) "ERR_NOSYS")))
+                     ((res/Ok _) nil))))
+    (if (and v5-ok wl-ok ctrl-ok tls-env-ok wland-nosys t1-nosys cp-ok
+             (wla/os-wl-profile-matrix-ok (wlp/WL-PROF-T1-WLAN) (wlp/WL-FLAG-WLAN))
+             (fx= (wlc/wl-crypto-slot-count (wland/wlandbroker-crypto-port wland-br)) 0))
+      (progn
+        (print (cat "[PASS] embedded_net_t1_wlan: AOSN1 v5 + AOSWL1 SAE-H2E-only, ctrl-buf="
+                    (str (wland/WLAND-T1-CTRL-BUF-BYTES))
+                    " B <= 16 KiB, prod ERR_NOSYS & wland/wlan_drv OK"))
+        t)
+      (progn
+        (print-err (cat "[FAIL] embedded_net_t1_wlan: v5=" (str v5-ok)
+                        " wl=" (str wl-ok) " ctrl=" (str ctrl-ok)
+                        " tls-env=" (str tls-env-ok) " wland-nosys=" (str wland-nosys)
+                        " t1-nosys=" (str t1-nosys) " cp=" (str cp-ok)))
+        nil))))
+
+;; CLI entry point for the T1-WLAN profile root.
+(def xa-cli-main () -> i64 (!io !ffi !fs-ro !try)
+  (if (run-t1-wlan-demo) 0 1))

@@ -1,6 +1,6 @@
 ;;; lib/os_net_profiles.aln -- AOSN1 certified network policy structs, codec, validator & demo policies.
 ;;;
-;;; Pure (--caps none --strict-types), imports ONLY os_net_access, os_net_url, result (0 B crypto).
+;;; Pure (--caps none --strict-types), imports ONLY os_net_access, os_net_url, os_net_profiles_v5, result (0 B crypto).
 ;;; Implements Section 9.1 (wire layout v3, magic "AOSN1POL"), Section 9.2 (fail-closed boot
 ;;; validator V1..V15), Section 9.3 (three canonical demo policies), and Appendix A.1 structs.
 ;;; Specification: docs/ALIEN-OS-NETWORKING-DESIGN.md sections 2.3, 8.2, 9.1-9.3, Appendix A.1, A.3.
@@ -8,9 +8,11 @@
 (module os_net_profiles
   (export
     ;; Constants
-    AOSN1-MAGIC AOSN1-VERSION AOSN1-VERSION-V4 AOSN1-MAX-WIRE-BYTES AOSN1-MAX-HTTP-RESP-BYTES
+    AOSN1-MAGIC AOSN1-VERSION AOSN1-VERSION-V4 AOSN1-VERSION-V5
+    AOSN1-MAX-WIRE-BYTES AOSN1-MAX-HTTP-RESP-BYTES
     GFLAG-ALLOW-LOOPBACK GFLAG-ALLOW-PLAINTEXT-LAN GFLAG-ALLOW-NATIVE-TCP
     GFLAG-ALLOW-IPV6 GFLAG-ALLOW-DUPLEX-TLS GFLAG-ALLOW-QUIC-H3 GFLAG-ALLOW-TIMED
+    GFLAG-ALLOW-WIRELESS
     PROFILE-T0 PROFILE-T1 PROFILE-T1-TLS PROFILE-T2 PROFILE-T3-WASM PROFILE-T3-HW
     BACKEND-NONE BACKEND-NATIVE BACKEND-HOST BACKEND-BROWSER-LIVE BACKEND-NATIVE-VMM
     DOM-KERNEL DOM-INIT DOM-FILES DOM-ALIEN-BROWSER DOM-ALIEN-PIC DOM-COUNTER DOM-TIMED
@@ -20,10 +22,12 @@
     NetInterfaceV6Ext make-netinterfacev6ext netinterfacev6ext-p
     netinterfacev6ext-has-v6 netinterfacev6ext-ipv6 netinterfacev6ext-v6-prefix-len
     netinterfacev6ext-gateway-ipv6 netinterfacev6ext-link-local-ipv6
-    NetInterfaceSpec make-netinterfacespec make-netinterfacespec-v4 netinterfacespec-p
-    netinterfacespec-ifc-id netinterfacespec-link-kind netinterfacespec-addr
+    NetInterfaceSpec make-netinterfacespec make-netinterfacespec-v4 make-netinterfacespec-v5
+    netinterfacespec-p netinterfacespec-ifc-id netinterfacespec-link-kind netinterfacespec-addr
     netinterfacespec-prefix-len netinterfacespec-gateway netinterfacespec-mtu
-    netinterfacespec-v6-ext netinterfacespec-has-v6-p
+    netinterfacespec-v6-ext netinterfacespec-has-v6-p netinterfacespec-wl-flags
+    netinterfacespec-is-wireless-p netinterfacespec-has-v4-p netinterfacespec-owe-p
+    netinterfacespec-dynamic-wwan-p os-net-policy-is-v5-p
     NetAddr make-netaddr netaddr-p netaddr-family netaddr-bytes
     NetResolverSpec make-netresolverspec netresolverspec-p
     netresolverspec-resolver-id netresolverspec-mode netresolverspec-tls-mode
@@ -57,6 +61,7 @@
 
   (import os_net_access :as acc)
   (import os_net_url :as url)
+  (import os_net_profiles_v5 :as v5)
   (import result :as res)
 
   ;; ---------------------------------------------------------------------------
@@ -69,6 +74,8 @@
   (def AOSN1-VERSION () -> i64 3)
   ;; AOSN1 v2 canonical wire version 4 (emitted iff >= 1 interface has has_v6 = 1).
   (def AOSN1-VERSION-V4 () -> i64 4)
+  ;; AOSN1 v5 canonical wire version 5 (emitted iff allow_wireless = 1 and >= 1 wireless row).
+  (def AOSN1-VERSION-V5 () -> i64 (v5/AOSN1-VERSION-V5))
   ;; Global flag bit 0: allow_loopback (must remain 0 in v2).
   (def GFLAG-ALLOW-LOOPBACK () -> i64 1)
   ;; Global flag bit 1: allow_plaintext_lan (PLAIN on ZONE-LAN only).
@@ -83,6 +90,8 @@
   (def GFLAG-ALLOW-QUIC-H3 () -> i64 32)
   ;; Global flag bit 6: allow_timed (admits DOM-TIMED = 33 Roughtime UDP port 2002 rows).
   (def GFLAG-ALLOW-TIMED () -> i64 64)
+  ;; Global flag bit 7: allow_wireless (admits wireless v5 interfaces in AOSN1 version 5).
+  (def GFLAG-ALLOW-WIRELESS () -> i64 (v5/GFLAG-ALLOW-WIRELESS))
   ;; Maximum AOSN1 policy wire size in bytes (V1).
   (def AOSN1-MAX-WIRE-BYTES () -> i64 65536)
   ;; HTTP/1.1 response body clamp (64 MiB, V8).
@@ -134,17 +143,17 @@
   ;; Optional v4 IPv6 interface extension carrying global/ULA, prefix, gateway, and link-local (v2 Section 8.1).
   (struct NetInterfaceV6Ext
     (has-v6 bool) (ipv6 str) (v6-prefix-len i64) (gateway-ipv6 str) (link-local-ipv6 str))
-  ;; Internal interface row holding v3 IPv4 fields plus optional v4 IPv6 extension.
+  ;; Internal interface row holding v3 IPv4 fields, optional v4 IPv6 extension, and v5 wl_flags.
   (struct NetInterfaceSpecRec
     (ifc-id i64) (link-kind i64) (addr str) (prefix-len i64) (gateway str) (mtu i64)
-    (v6-ext (? NetInterfaceV6Ext)))
+    (v6-ext (? NetInterfaceV6Ext)) (wl-flags i64))
   ;; Public NetInterfaceSpec type alias preserving all v1 6-arg callers and accessors.
   (type NetInterfaceSpec NetInterfaceSpecRec)
 
   ;; Construct a v3 IPv4-only NetInterfaceSpec with no IPv6 extension (backwards-compatible v1 arity).
   (def make-netinterfacespec ((ifc-id i64) (link-kind i64) (addr str) (prefix-len i64)
                               (gateway str) (mtu i64)) -> NetInterfaceSpec
-    (make-netinterfacespecrec ifc-id link-kind addr prefix-len gateway mtu nil))
+    (make-netinterfacespecrec ifc-id link-kind addr prefix-len gateway mtu nil 2))
 
   ;; Construct a v4 NetInterfaceSpec with optional IPv6 extension (v2 Section 8.1).
   (def make-netinterfacespec-v4 ((ifc-id i64) (link-kind i64) (addr str) (prefix-len i64)
@@ -153,7 +162,17 @@
                                  (link-local-ipv6 str)) -> NetInterfaceSpec
     (make-netinterfacespecrec
       ifc-id link-kind addr prefix-len gateway mtu
-      (if has-v6 (make-netinterfacev6ext t ipv6 v6-prefix-len gateway-ipv6 link-local-ipv6) nil)))
+      (if has-v6 (make-netinterfacev6ext t ipv6 v6-prefix-len gateway-ipv6 link-local-ipv6) nil)
+      (if has-v6 6 2)))
+
+  ;; Construct a v5 NetInterfaceSpec carrying explicit wl_ifc_flags and optional IPv4/IPv6 blocks.
+  (def make-netinterfacespec-v5 ((ifc-id i64) (link-kind i64) (wl-flags i64) (mtu i64)
+                                 (addr str) (prefix-len i64) (gateway str) (ipv6 str)
+                                 (v6-prefix-len i64) (gateway-ipv6 str) (link-local-ipv6 str)) -> NetInterfaceSpec
+    (let ((has-v4 (v5/v5-flag-has-v4-p wl-flags)) (has-v6 (v5/v5-flag-has-v6-p wl-flags)))
+      (make-netinterfacespecrec
+        ifc-id link-kind (if has-v4 addr "") (if has-v4 prefix-len 0) (if has-v4 gateway "") mtu
+        (if has-v6 (make-netinterfacev6ext t ipv6 v6-prefix-len gateway-ipv6 link-local-ipv6) nil) wl-flags)))
 
   ;; True iff x is a NetInterfaceSpec record.
   (def (netinterfacespec-p a) ((x a)) -> bool (netinterfacespecrec-p x))
@@ -171,10 +190,24 @@
   (def netinterfacespec-mtu ((x NetInterfaceSpec)) -> i64 (netinterfacespecrec-mtu x))
   ;; Return optional NetInterfaceV6Ext of NetInterfaceSpec.
   (def netinterfacespec-v6-ext ((x NetInterfaceSpec)) -> (? NetInterfaceV6Ext) (netinterfacespecrec-v6-ext x))
+  ;; Return wl_ifc_flags bitmask of NetInterfaceSpec.
+  (def netinterfacespec-wl-flags ((x NetInterfaceSpec)) -> i64 (netinterfacespecrec-wl-flags x))
   ;; True iff NetInterfaceSpec carries an active IPv6 extension (has_v6 = 1).
   (def netinterfacespec-has-v6-p ((x NetInterfaceSpec)) -> bool
     (let ((ext (netinterfacespecrec-v6-ext x)))
       (and (not (null ext)) (netinterfacev6ext-has-v6 ext))))
+  ;; True iff NetInterfaceSpec is a wireless row (link_kind in {2, 3} or wl_flags bit 0 set).
+  (def netinterfacespec-is-wireless-p ((x NetInterfaceSpec)) -> bool
+    (v5/v5-is-wireless-row-p (netinterfacespecrec-link-kind x) (netinterfacespecrec-wl-flags x)))
+  ;; True iff NetInterfaceSpec carries static IPv4 addressing (wl_flags bit 1 set).
+  (def netinterfacespec-has-v4-p ((x NetInterfaceSpec)) -> bool
+    (v5/v5-flag-has-v4-p (netinterfacespecrec-wl-flags x)))
+  ;; True iff NetInterfaceSpec is an unauthenticated OWE wireless interface.
+  (def netinterfacespec-owe-p ((x NetInterfaceSpec)) -> bool
+    (v5/v5-flag-owe-p (netinterfacespecrec-wl-flags x)))
+  ;; True iff NetInterfaceSpec uses dynamic WWAN PDN addressing.
+  (def netinterfacespec-dynamic-wwan-p ((x NetInterfaceSpec)) -> bool
+    (v5/v5-flag-dynamic-wwan-p (netinterfacespecrec-wl-flags x)))
   ;; Raw address: family 4 (4 B) or 6 (16 B).
   (struct NetAddr (family i64) (bytes str))
   ;; Certified resolver row (Appendix A.1): DoH (mode 1) or DNS over UDP (mode 2).
@@ -329,6 +362,32 @@
                                      (if (netdomainspec-net-recv-ok d) 1 0))))
         (enc-domains sb1 (cdr xs)))))
 
+  ;; True iff at least one interface row is wireless (link_kind in {2, 3} or wl_flags bit 0 set).
+  (def- policy-has-wireless-ifc-p ((xs (list NetInterfaceSpec))) -> bool
+    (cond ((null xs) nil) ((netinterfacespec-is-wireless-p (car xs)) t) (t (policy-has-wireless-ifc-p (cdr xs)))))
+
+  ;; True iff policy p selects canonical AOSN1 version 5 (allow_wireless = 1 and >= 1 wireless row).
+  (def os-net-policy-is-v5-p ((p NetPolicy)) -> bool
+    (v5/v5-needs-v5-p (netpolicy-global-flags p) (policy-has-wireless-ifc-p (netpolicy-interfaces p))))
+
+  ;; Convert NetInterfaceSpec to NetInterfaceV5Wire for v5 encoding and wire-width checks.
+  (def- ifc-to-v5-wire ((ifc NetInterfaceSpec)) -> v5/NetInterfaceV5Wire
+    (let ((ext (netinterfacespec-v6-ext ifc)))
+      (if (and (not (null ext)) (netinterfacev6ext-has-v6 ext))
+        (v5/make-netinterfacev5wire
+          (netinterfacespec-ifc-id ifc) (netinterfacespec-link-kind ifc) (netinterfacespec-wl-flags ifc)
+          (netinterfacespec-mtu ifc) (netinterfacespec-addr ifc) (netinterfacespec-prefix-len ifc)
+          (netinterfacespec-gateway ifc) (netinterfacev6ext-ipv6 ext) (netinterfacev6ext-v6-prefix-len ext)
+          (netinterfacev6ext-gateway-ipv6 ext) (netinterfacev6ext-link-local-ipv6 ext))
+        (v5/make-netinterfacev5wire
+          (netinterfacespec-ifc-id ifc) (netinterfacespec-link-kind ifc) (netinterfacespec-wl-flags ifc)
+          (netinterfacespec-mtu ifc) (netinterfacespec-addr ifc) (netinterfacespec-prefix-len ifc)
+          (netinterfacespec-gateway ifc) "" 0 "" ""))))
+
+  ;; Encode interface rows in canonical version 5 via os_net_profiles_v5.
+  (def- enc-interfaces-v5 ((sb !strbuf) (xs (list NetInterfaceSpec))) -> !strbuf
+    (if (null xs) sb (enc-interfaces-v5 (v5/v5-encode-row sb (ifc-to-v5-wire (car xs))) (cdr xs))))
+
   ;; True iff at least one interface row carries has_v6 = 1 (determines canonical version 4 vs 3).
   (def- policy-has-v6-ifc-p ((xs (list NetInterfaceSpec))) -> bool
     (cond
@@ -463,26 +522,30 @@
       t
       (and (fits-p (netdomainspec-dom-id (car xs)) (acc-max-id)) (domains-wire-ok-p (cdr xs)))))
 
-  ;; True iff every interface row fits the wire (v3 IPv4 fields plus optional v4 IPv6 extension widths).
-  (def- ifcs-wire-ok-p ((xs (list NetInterfaceSpec))) -> bool
+  ;; True iff every interface row fits the wire (v3/v4 IPv4+IPv6 widths or v5 wire widths).
+  (def- ifcs-wire-ok-p ((xs (list NetInterfaceSpec)) (is-v5 bool)) -> bool
     (if (null xs)
       t
-      (let* ((ifc (car xs))
-             (ext (netinterfacespec-v6-ext ifc))
-             (v6-ok (if (or (null ext) (not (netinterfacev6ext-has-v6 ext)))
-                      t
-                      (and (fx= (len (netinterfacev6ext-ipv6 ext)) 16)
-                           (fits-p (netinterfacev6ext-v6-prefix-len ext) 255)
-                           (fx= (len (netinterfacev6ext-gateway-ipv6 ext)) 16)
-                           (fx= (len (netinterfacev6ext-link-local-ipv6 ext)) 16)))))
-        (and (fits-p (netinterfacespec-ifc-id ifc) 255)
-             (fits-p (netinterfacespec-link-kind ifc) 255)
-             (fits-p (netinterfacespec-prefix-len ifc) 255)
-             (fits-p (netinterfacespec-mtu ifc) 65535)
-             (fx= (len (netinterfacespec-addr ifc)) 4)
-             (fx= (len (netinterfacespec-gateway ifc)) 4)
-             v6-ok
-             (ifcs-wire-ok-p (cdr xs))))))
+      (let ((ifc (car xs)))
+        (if is-v5
+          (and (v5/v5-wire-row-ok-p (ifc-to-v5-wire ifc)) (ifcs-wire-ok-p (cdr xs) t))
+          (let* ((ext (netinterfacespec-v6-ext ifc))
+                 (wlf (netinterfacespec-wl-flags ifc))
+                 (v6-ok (if (or (null ext) (not (netinterfacev6ext-has-v6 ext)))
+                          (fx= wlf 2)
+                          (and (fx= wlf 6)
+                               (fx= (len (netinterfacev6ext-ipv6 ext)) 16)
+                               (fits-p (netinterfacev6ext-v6-prefix-len ext) 255)
+                               (fx= (len (netinterfacev6ext-gateway-ipv6 ext)) 16)
+                               (fx= (len (netinterfacev6ext-link-local-ipv6 ext)) 16)))))
+            (and (fits-p (netinterfacespec-ifc-id ifc) 255)
+                 (fits-p (netinterfacespec-link-kind ifc) 255)
+                 (fits-p (netinterfacespec-prefix-len ifc) 255)
+                 (fits-p (netinterfacespec-mtu ifc) 65535)
+                 (fx= (len (netinterfacespec-addr ifc)) 4)
+                 (fx= (len (netinterfacespec-gateway ifc)) 4)
+                 v6-ok
+                 (ifcs-wire-ok-p (cdr xs) nil)))))))
 
   ;; True iff every pin is exactly 32 bytes.
   (def- pins-wire-ok-p ((ps (list str))) -> bool
@@ -565,49 +628,62 @@
   ;; against its wire width first (an out-of-width value is ERR_ARG, never silently truncated), so the
   ;; bytes always decode back to exactly the struct that was encoded.
   (def os-net-policy-encode ((p NetPolicy)) -> (res/Result str str)
-    (cond
-      ((not (fx= (len (netpolicy-aosp1-digest p)) 32))
-       (res/Err "ERR_ARG: aosp1_digest must be 32 bytes"))
-      ((not (fx= (len (netpolicy-ca-bundle-digest p)) 32))
-       (res/Err "ERR_ARG: ca_bundle_digest must be 32 bytes"))
-      ((not (header-wire-ok-p p)) (res/Err "ERR_ARG: V2 header field or table count exceeds wire width"))
-      ((not (domains-wire-ok-p (netpolicy-domains p))) (res/Err "ERR_ARG: V2 domain dom_id exceeds wire width"))
-      ((not (grants-wire-ok-p (netpolicy-grants p))) (res/Err "ERR_ARG: V2 grant field exceeds wire width"))
-      ((not (ifcs-wire-ok-p (netpolicy-interfaces p)))
-       (res/Err "ERR_ARG: V2 interface field exceeds wire width"))
-      ((not (resolvers-wire-ok-p (netpolicy-resolvers p)))
-       (res/Err "ERR_ARG: invalid resolver wire field"))
-      ((not (pinsets-wire-ok-p (netpolicy-pinsets p)))
-       (res/Err "ERR_ARG: invalid pinset wire field"))
-      ((not (hostmap-wire-ok-p (netpolicy-hostmap p)))
-       (res/Err "ERR_ARG: invalid hostmap wire field"))
-      (t
-       (let* ((is-v4 (policy-has-v6-ifc-p (netpolicy-interfaces p)))
-              (ver (if is-v4 (AOSN1-VERSION-V4) (AOSN1-VERSION)))
-              ((sb !strbuf) (strbuf-new 256))
-              ((sb !strbuf) (strbuf-push-str! sb (AOSN1-MAGIC)))
-              ((sb !strbuf) (push-u16-le sb ver))
-              ((sb !strbuf) (push-u8 sb (netpolicy-profile p)))
-              ((sb !strbuf) (push-u8 sb (netpolicy-backend p)))
-              ((sb !strbuf) (push-u8 sb (netpolicy-global-flags p)))
-              ((sb !strbuf) (strbuf-push-str! sb (netpolicy-aosp1-digest p)))
-              ((sb !strbuf) (strbuf-push-str! sb (netpolicy-ca-bundle-digest p)))
-              ((sb !strbuf) (push-u16-le sb (len (netpolicy-domains p))))
-              ((sb !strbuf) (push-u16-le sb (len (netpolicy-interfaces p))))
-              ((sb !strbuf) (push-u16-le sb (len (netpolicy-resolvers p))))
-              ((sb !strbuf) (push-u16-le sb (len (netpolicy-pinsets p))))
-              ((sb !strbuf) (push-u16-le sb (len (netpolicy-hostmap p))))
-              ((sb !strbuf) (push-u16-le sb (len (netpolicy-grants p))))
-              ((sb !strbuf) (enc-domains sb (netpolicy-domains p)))
-              ((sb !strbuf) (enc-interfaces sb (netpolicy-interfaces p) is-v4))
-              ((sb !strbuf) (enc-resolvers sb (netpolicy-resolvers p)))
-              ((sb !strbuf) (enc-pinsets sb (netpolicy-pinsets p)))
-              ((sb !strbuf) (enc-hostmap sb (netpolicy-hostmap p)))
-              ((sb !strbuf) (enc-grants sb (netpolicy-grants p)))
-              (out (strbuf-to-str sb)))
-         (if (fx> (len out) (AOSN1-MAX-WIRE-BYTES))
-           (res/Err "ERR_SIZE: encoded AOSN1 exceeds 65536 B")
-           (res/Ok out))))))
+    (let* ((allow-wl (not (fx= (fxand (netpolicy-global-flags p) (GFLAG-ALLOW-WIRELESS)) 0)))
+           (any-wl (policy-has-wireless-ifc-p (netpolicy-interfaces p)))
+           (is-v5 (and allow-wl any-wl)))
+      (cond
+        ((not (fx= (len (netpolicy-aosp1-digest p)) 32))
+         (res/Err "ERR_ARG: aosp1_digest must be 32 bytes"))
+        ((not (fx= (len (netpolicy-ca-bundle-digest p)) 32))
+         (res/Err "ERR_ARG: ca_bundle_digest must be 32 bytes"))
+        ((and allow-wl (not any-wl))
+         (res/Err "ERR_ARG: V1 allow_wireless requires >= 1 wireless interface"))
+        ((and (not allow-wl) any-wl)
+         (res/Err "ERR_ARG: V1 wireless interface requires allow_wireless"))
+        ((not (header-wire-ok-p p)) (res/Err "ERR_ARG: V2 header field or table count exceeds wire width"))
+        ((not (domains-wire-ok-p (netpolicy-domains p))) (res/Err "ERR_ARG: V2 domain dom_id exceeds wire width"))
+        ((not (grants-wire-ok-p (netpolicy-grants p))) (res/Err "ERR_ARG: V2 grant field exceeds wire width"))
+        ((not (ifcs-wire-ok-p (netpolicy-interfaces p) is-v5))
+         (res/Err "ERR_ARG: V2 interface field exceeds wire width"))
+        ((not (resolvers-wire-ok-p (netpolicy-resolvers p)))
+         (res/Err "ERR_ARG: invalid resolver wire field"))
+        ((not (pinsets-wire-ok-p (netpolicy-pinsets p)))
+         (res/Err "ERR_ARG: invalid pinset wire field"))
+        ((not (hostmap-wire-ok-p (netpolicy-hostmap p)))
+         (res/Err "ERR_ARG: invalid hostmap wire field"))
+        (t
+         (let* ((is-v4 (and (not is-v5) (policy-has-v6-ifc-p (netpolicy-interfaces p))))
+                (ver (cond
+                       (is-v5 (AOSN1-VERSION-V5))
+                       (is-v4 (AOSN1-VERSION-V4))
+                       (t (AOSN1-VERSION))))
+                ((sb !strbuf) (strbuf-new 256))
+                ((sb !strbuf) (strbuf-push-str! sb (AOSN1-MAGIC)))
+                ((sb !strbuf) (push-u16-le sb ver))
+                ((sb !strbuf) (push-u8 sb (netpolicy-profile p)))
+                ((sb !strbuf) (push-u8 sb (netpolicy-backend p)))
+                ((sb !strbuf) (push-u8 sb (netpolicy-global-flags p)))
+                ((sb !strbuf) (strbuf-push-str! sb (netpolicy-aosp1-digest p)))
+                ((sb !strbuf) (strbuf-push-str! sb (netpolicy-ca-bundle-digest p)))
+                ((sb !strbuf) (push-u16-le sb (len (netpolicy-domains p))))
+                ((sb !strbuf) (push-u16-le sb (len (netpolicy-interfaces p))))
+                ((sb !strbuf) (push-u16-le sb (len (netpolicy-resolvers p))))
+                ((sb !strbuf) (push-u16-le sb (len (netpolicy-pinsets p))))
+                ((sb !strbuf) (push-u16-le sb (len (netpolicy-hostmap p))))
+                ((sb !strbuf) (push-u16-le sb (len (netpolicy-grants p))))
+                ((sb !strbuf) (enc-domains sb (netpolicy-domains p)))
+                ((sb !strbuf)
+                 (if is-v5
+                   (enc-interfaces-v5 sb (netpolicy-interfaces p))
+                   (enc-interfaces sb (netpolicy-interfaces p) is-v4)))
+                ((sb !strbuf) (enc-resolvers sb (netpolicy-resolvers p)))
+                ((sb !strbuf) (enc-pinsets sb (netpolicy-pinsets p)))
+                ((sb !strbuf) (enc-hostmap sb (netpolicy-hostmap p)))
+                ((sb !strbuf) (enc-grants sb (netpolicy-grants p)))
+                (out (strbuf-to-str sb)))
+           (if (fx> (len out) (AOSN1-MAX-WIRE-BYTES))
+             (res/Err "ERR_SIZE: encoded AOSN1 exceeds 65536 B")
+             (res/Ok out)))))))
 
   ;; ---------------------------------------------------------------------------
   ;; 4. AOSN1 Wire Decoder (section 9.1, V1 framing)
@@ -690,6 +766,23 @@
                                              iid lk addr plen gw mtu t v6 v6p gw6 ll6)
                                            acc)))))
                 (t (res/Err "ERR_ARG: V1 interface has_v6 must be 0 or 1"))))))))))
+
+  ;; Decode count NetInterfaceSpec_v5 rows via os_net_profiles_v5.
+  (def- dec-interfaces-v5 ((w str) (off i64) (n i64) (cnt i64)
+                           (acc (list NetInterfaceSpec))) -> (res/Result (pair (list NetInterfaceSpec) i64) str)
+    (if (fx<= cnt 0)
+      (res/Ok (cons (reverse acc) off))
+      (let ((rr (v5/v5-decode-row w off n)))
+        (if (res/err-p rr)
+          (res/Err (res/err-err rr))
+          (let* ((pr (res/ok-val rr)) (r (car pr))
+                 (ifc (make-netinterfacespec-v5 (v5/netinterfacev5wire-ifc-id r) (v5/netinterfacev5wire-link-kind r)
+                        (v5/netinterfacev5wire-wl-flags r) (v5/netinterfacev5wire-mtu r)
+                        (v5/netinterfacev5wire-ipv4 r) (v5/netinterfacev5wire-prefix-len r)
+                        (v5/netinterfacev5wire-gateway-ipv4 r) (v5/netinterfacev5wire-ipv6 r)
+                        (v5/netinterfacev5wire-v6-prefix-len r) (v5/netinterfacev5wire-gateway-ipv6 r)
+                        (v5/netinterfacev5wire-link-local-ipv6 r))))
+            (dec-interfaces-v5 w (cdr pr) n (fx- cnt 1) (cons ifc acc)))))))
 
   ;; Decode count NetResolverSpec rows.
   (def- dec-resolvers ((w str) (off i64) (n i64) (cnt i64) (acc (list NetResolverSpec))) -> (res/Result (pair (list NetResolverSpec) i64) str)
@@ -826,9 +919,8 @@
     (and (fx= (byte w 0) 65) (fx= (byte w 1) 79) (fx= (byte w 2) 83) (fx= (byte w 3) 78)
          (fx= (byte w 4) 49) (fx= (byte w 5) 80) (fx= (byte w 6) 79) (fx= (byte w 7) 76)))
 
-  ;; Decode AOSN1 version 3 or canonical version 4 wire bytes: V1 framing (magic, version, canonical
-  ;; v4 requires allow_ipv6=1 and >= 1 has_v6=1 interface, counts, no trailing bytes, <= 65536 B),
-  ;; decoder-level V2 (bools, address families, 52-bit u64s), and V3 canonical order.
+  ;; Decode AOSN1 version 3, canonical version 4, or canonical version 5 wire bytes: V1 framing,
+  ;; canonical version discriminators, decoder-level V2, and V3 canonical order.
   (def os-net-policy-decode ((w str)) -> (res/Result NetPolicy str)
     (let ((n (len w)))
       (cond
@@ -837,12 +929,16 @@
         ((not (has-aosn1-magic-p w)) (res/Err "ERR_CORRUPT: V1 bad AOSN1 magic"))
         (t
          (let ((ver (read-u16-le w 8)))
-           (if (not (or (fx= ver (AOSN1-VERSION)) (fx= ver (AOSN1-VERSION-V4))))
+           (if (not (or (fx= ver (AOSN1-VERSION))
+                        (fx= ver (AOSN1-VERSION-V4))
+                        (fx= ver (AOSN1-VERSION-V5))))
              (res/Err "ERR_CORRUPT: V1 bad AOSN1 version")
              (let* ((is-v4 (fx= ver (AOSN1-VERSION-V4)))
+                    (is-v5 (fx= ver (AOSN1-VERSION-V5)))
                     (prof (read-u8 w 10))
                     (back (read-u8 w 11))
                     (gf (read-u8 w 12))
+                    (has-wl (not (fx= (fxand gf (GFLAG-ALLOW-WIRELESS)) 0)))
                     (aosp1 (sub w 13 45))
                     (ca (sub w 45 77))
                     (dc (read-u16-le w 77))
@@ -851,40 +947,38 @@
                     (pc (read-u16-le w 83))
                     (hc (read-u16-le w 85))
                     (gc (read-u16-le w 87)))
-               (if (and is-v4 (not (fx= (fxand gf (GFLAG-ALLOW-IPV6)) (GFLAG-ALLOW-IPV6))))
-                 (res/Err "ERR_ARG: V1 version 4 requires allow_ipv6")
-                 (let ((dr (dec-domains w 89 n dc nil)))
-                   (if (res/err-p dr)
-                     (res/Err (res/err-err dr))
-                     (let ((ir (dec-interfaces w (cdr (res/ok-val dr)) n ic is-v4 nil)))
-                       (cond
-                         ((res/err-p ir) (res/Err (res/err-err ir)))
-                         ((and is-v4 (not (policy-has-v6-ifc-p (car (res/ok-val ir)))))
-                          (res/Err "ERR_CORRUPT: V1 non-canonical version 4 without has_v6 interface"))
-                         (t
-                          (let ((rr (dec-resolvers w (cdr (res/ok-val ir)) n rc nil)))
-                            (if (res/err-p rr)
-                              (res/Err (res/err-err rr))
-                              (let ((pr (dec-pinsets w (cdr (res/ok-val rr)) n pc nil)))
-                                (if (res/err-p pr)
-                                  (res/Err (res/err-err pr))
-                                  (let ((hr (dec-hostmap w (cdr (res/ok-val pr)) n hc nil)))
-                                    (if (res/err-p hr)
-                                      (res/Err (res/err-err hr))
-                                      (let ((gr (dec-grants w (cdr (res/ok-val hr)) n gc nil)))
-                                        (cond
-                                          ((res/err-p gr) (res/Err (res/err-err gr)))
-                                          ((not (fx= (cdr (res/ok-val gr)) n))
-                                           (res/Err "ERR_CORRUPT: V1 trailing bytes in AOSN1 wire"))
-                                          (t
-                                           (canonical-order-result
-                                             (make-netpolicy prof back gf aosp1 ca
-                                                             (car (res/ok-val dr))
-                                                             (car (res/ok-val ir))
-                                                             (car (res/ok-val rr))
-                                                             (car (res/ok-val pr))
-                                                             (car (res/ok-val hr))
-                                                             (car (res/ok-val gr))))))))))))))))))))))))))
+               (cond
+                 ((and (not is-v5) has-wl) (res/Err "ERR_ARG: V1 allow_wireless forbidden in version 3/4"))
+                 ((and is-v5 (not has-wl)) (res/Err "ERR_CORRUPT: V1 non-canonical version 5 without allow_wireless"))
+                 ((and is-v4 (not (fx= (fxand gf (GFLAG-ALLOW-IPV6)) (GFLAG-ALLOW-IPV6))))
+                  (res/Err "ERR_ARG: V1 version 4 requires allow_ipv6"))
+                 (t
+                  (let ((dr (dec-domains w 89 n dc nil)))
+                    (if (res/err-p dr) (res/Err (res/err-err dr))
+                      (let ((ir (if is-v5 (dec-interfaces-v5 w (cdr (res/ok-val dr)) n ic nil)
+                                  (dec-interfaces w (cdr (res/ok-val dr)) n ic is-v4 nil))))
+                        (cond
+                          ((res/err-p ir) (res/Err (res/err-err ir)))
+                          ((and is-v4 (not (policy-has-v6-ifc-p (car (res/ok-val ir)))))
+                           (res/Err "ERR_CORRUPT: V1 non-canonical version 4 without has_v6 interface"))
+                          ((and is-v5 (not (policy-has-wireless-ifc-p (car (res/ok-val ir)))))
+                           (res/Err "ERR_CORRUPT: V1 non-canonical version 5 without wireless interface"))
+                          (t
+                           (let ((rr (dec-resolvers w (cdr (res/ok-val ir)) n rc nil)))
+                             (if (res/err-p rr) (res/Err (res/err-err rr))
+                               (let ((pr (dec-pinsets w (cdr (res/ok-val rr)) n pc nil)))
+                                 (if (res/err-p pr) (res/Err (res/err-err pr))
+                                   (let ((hr (dec-hostmap w (cdr (res/ok-val pr)) n hc nil)))
+                                     (if (res/err-p hr) (res/Err (res/err-err hr))
+                                       (let ((gr (dec-grants w (cdr (res/ok-val hr)) n gc nil)))
+                                         (cond
+                                           ((res/err-p gr) (res/Err (res/err-err gr)))
+                                           ((not (fx= (cdr (res/ok-val gr)) n))
+                                            (res/Err "ERR_CORRUPT: V1 trailing bytes in AOSN1 wire"))
+                                           (t (canonical-order-result
+                                                (make-netpolicy prof back gf aosp1 ca
+                                                  (car (res/ok-val dr)) (car (res/ok-val ir)) (car (res/ok-val rr))
+                                                  (car (res/ok-val pr)) (car (res/ok-val hr)) (car (res/ok-val gr)))))))))))))))))))))))))))
 
   ;; V3: true iff every table of p is in strictly ascending canonical order with no duplicates.
   (def- canonical-order-p ((p NetPolicy)) -> bool
@@ -924,16 +1018,18 @@
 
   ;; True iff 4-byte IPv4 target is strictly on-link for interface ifc (in prefix, not net/bcast/own).
   (def- v4-on-link-ifc-p ((target str) (ifc NetInterfaceSpec)) -> bool
-    (let* ((tu (ipv4-u32 target))
-           (iu (ipv4-u32 (netinterfacespec-addr ifc)))
-           (plen (netinterfacespec-prefix-len ifc))
-           (hmask (fx- (fxshl 1 (fx- 32 plen)) 1))
-           (nmask (fxand 4294967295 (fxxor 4294967295 hmask)))
-           (th (fxand tu hmask)))
-      (and (fx= (fxand tu nmask) (fxand iu nmask))
-           (not (fx= th 0))
-           (not (fx= th hmask))
-           (not (fx= tu iu)))))
+    (if (not (netinterfacespec-has-v4-p ifc))
+      nil
+      (let* ((tu (ipv4-u32 target))
+             (iu (ipv4-u32 (netinterfacespec-addr ifc)))
+             (plen (netinterfacespec-prefix-len ifc))
+             (hmask (fx- (fxshl 1 (fx- 32 plen)) 1))
+             (nmask (fxand 4294967295 (fxxor 4294967295 hmask)))
+             (th (fxand tu hmask)))
+        (and (fx= (fxand tu nmask) (fxand iu nmask))
+             (not (fx= th 0))
+             (not (fx= th hmask))
+             (not (fx= tu iu))))))
 
   ;; True iff target IPv4 is on-link for at least one certified interface.
   (def- v4-on-link-any-p ((target str) (ifcs (list NetInterfaceSpec))) -> bool
@@ -1109,29 +1205,46 @@
              (res/Err "ERR_ARG: V1 invalid gateway_ipv6"))
             (t (res/Ok t)))))))
 
-  ;; V15 & V1 (v4 IPv6): validate interface rows.
-  (def- validate-ifcs ((xs (list NetInterfaceSpec)) (allow-v6 bool)) -> (res/Result bool str)
+  ;; Validate static IPv4 interface fields per V15 (called only when has_v4 = 1).
+  (def- validate-ifc-v4 ((ifc NetInterfaceSpec)) -> (res/Result bool str)
+    (let ((addr (netinterfacespec-addr ifc))
+          (plen (netinterfacespec-prefix-len ifc))
+          (gw (netinterfacespec-gateway ifc)))
+      (cond
+        ((or (not (fx= (len addr) 4)) (not (fx= (len gw) 4)))
+         (res/Err "ERR_ARG: V15 ipv4 addr/gateway must be 4 B"))
+        ((or (fx< plen 8) (fx> plen 30)) (res/Err "ERR_ARG: V15 prefix_len out of 8..30"))
+        ((not (v4-host-addr-ok-p addr plen)) (res/Err "ERR_ARG: V15 addr is network or broadcast"))
+        ((fx<= (classify-v4-bytes addr) 1) (res/Err "ERR_ARG: V15 addr classifies DENY or LOOPBACK"))
+        ((not (fx= (ipv4-u32 gw) 0)) (res/Err "ERR_ARG: V15 gateway must be 0.0.0.0 in v1"))
+        (t (res/Ok t)))))
+
+  ;; V15 & V1 (v4 IPv6 / v5 wireless): validate interface rows.
+  (def- validate-ifcs ((xs (list NetInterfaceSpec)) (allow-v6 bool) (res-cnt i64)
+                       (is-v5 bool)) -> (res/Result bool str)
     (if (null xs)
       (res/Ok t)
       (let* ((ifc (car xs))
              (iid (netinterfacespec-ifc-id ifc))
              (lk (netinterfacespec-link-kind ifc))
-             (addr (netinterfacespec-addr ifc))
-             (plen (netinterfacespec-prefix-len ifc))
-             (gw (netinterfacespec-gateway ifc))
-             (mtu (netinterfacespec-mtu ifc)))
-        (cond
-          ((or (fx< iid 1) (fx> iid 8)) (res/Err "ERR_ARG: V15 ifc_id out of 1..8"))
-          ((not (fx= lk 1)) (res/Err "ERR_ARG: V15 link_kind must be 1"))
-          ((or (not (fx= (len addr) 4)) (not (fx= (len gw) 4)))
-           (res/Err "ERR_ARG: V15 ipv4 addr/gateway must be 4 B"))
-          ((or (fx< plen 8) (fx> plen 30)) (res/Err "ERR_ARG: V15 prefix_len out of 8..30"))
-          ((not (v4-host-addr-ok-p addr plen)) (res/Err "ERR_ARG: V15 addr is network or broadcast"))
-          ((fx<= (classify-v4-bytes addr) 1) (res/Err "ERR_ARG: V15 addr classifies DENY or LOOPBACK"))
-          ((not (fx= (ipv4-u32 gw) 0)) (res/Err "ERR_ARG: V15 gateway must be 0.0.0.0 in v1"))
-          ((or (fx< mtu 576) (fx> mtu 1500)) (res/Err "ERR_ARG: V15 mtu out of 576..1500"))
-          (t (let ((v6r (validate-ifc-v6 ifc allow-v6)))
-               (if (res/err-p v6r) v6r (validate-ifcs (cdr xs) allow-v6))))))))
+             (mtu (netinterfacespec-mtu ifc))
+             (hdr-r
+               (cond
+                 (is-v5
+                  (v5/v5-validate-ifc-row iid lk (netinterfacespec-wl-flags ifc) mtu allow-v6 res-cnt))
+                 ((or (fx< iid 1) (fx> iid 8)) (res/Err "ERR_ARG: V15 ifc_id out of 1..8"))
+                 ((not (fx= lk 1)) (res/Err "ERR_ARG: V15 link_kind must be 1"))
+                 ((or (fx< mtu 576) (fx> mtu 1500)) (res/Err "ERR_ARG: V15 mtu out of 576..1500"))
+                 (t (res/Ok t)))))
+        (if (res/err-p hdr-r)
+          hdr-r
+          (let ((v4r (if (or (not is-v5) (netinterfacespec-has-v4-p ifc))
+                       (validate-ifc-v4 ifc)
+                       (res/Ok t))))
+            (if (res/err-p v4r)
+              v4r
+              (let ((v6r (validate-ifc-v6 ifc allow-v6)))
+                (if (res/err-p v6r) v6r (validate-ifcs (cdr xs) allow-v6 res-cnt is-v5)))))))))
 
   ;; V5 & V14: validate pinset rows (zero map allocations; pinsets <= 16 entries).
   (def- validate-pinsets ((xs (list NetPinSet))) -> (res/Result bool str)
@@ -1618,6 +1731,8 @@
            (allow-ntcp (fx= (fxand gf (GFLAG-ALLOW-NATIVE-TCP)) (GFLAG-ALLOW-NATIVE-TCP)))
            (allow-dup (fx= (fxand gf (GFLAG-ALLOW-DUPLEX-TLS)) (GFLAG-ALLOW-DUPLEX-TLS)))
            (allow-q (fx= (fxand gf (GFLAG-ALLOW-QUIC-H3)) (GFLAG-ALLOW-QUIC-H3)))
+           (allow-wl (not (fx= (fxand gf (GFLAG-ALLOW-WIRELESS)) 0)))
+           (any-wl (policy-has-wireless-ifc-p (netpolicy-interfaces p)))
            (dc (len (netpolicy-domains p)))
            (ic (len (netpolicy-interfaces p)))
            (rc (len (netpolicy-resolvers p)))
@@ -1635,7 +1750,9 @@
                         (and (fx= prof (PROFILE-T3-HW)) (fx= back (BACKEND-NATIVE))))))
       (cond
         ((not pair-ok) (res/Err "ERR_ARG: V11 invalid profile/backend pair"))
-        ((or (fx< gf 0) (fx> gf 127)) (res/Err "ERR_ARG: V2 invalid global_flags"))
+        ((or (fx< gf 0) (fx> gf 255)) (res/Err "ERR_ARG: V2 invalid global_flags"))
+        ((and allow-wl (not any-wl)) (res/Err "ERR_ARG: V11 allow_wireless requires wireless interface"))
+        ((and any-wl (not allow-wl)) (res/Err "ERR_ARG: V11 wireless interface requires allow_wireless"))
         ((not (fx= (fxand gf 1) 0)) (res/Err "ERR_ARG: V9 allow_loopback must be 0 in v2"))
         ((or (fx> dc 14) (fx> ic 1) (fx> rc 8) (fx> pc 16) (fx> hc 256) (fx> gc 256))
          (res/Err "ERR_ARG: V14 table count exceeds limit"))
@@ -1701,22 +1818,26 @@
                                (len (netgrantspec-host-pattern g))))))
         (wire-size-grants (cdr xs) (fx+ acc row)))))
 
-  ;; Sum wire bytes of interface rows for canonical version 3 (13 B) or version 4 (14 B / 63 B).
-  (def- wire-size-ifcs ((xs (list NetInterfaceSpec)) (is-v4 bool) (acc i64)) -> i64
+  ;; Sum wire bytes of interface rows for canonical version 3 (13 B), 4 (14/63 B), or 5 (5..63 B).
+  (def- wire-size-ifcs ((xs (list NetInterfaceSpec)) (is-v4 bool) (is-v5 bool) (acc i64)) -> i64
     (if (null xs)
       acc
-      (let ((row (cond
-                   ((not is-v4) 13)
-                   ((netinterfacespec-has-v6-p (car xs)) 63)
-                   (t 14))))
-        (wire-size-ifcs (cdr xs) is-v4 (fx+ acc row)))))
+      (let* ((ifc (car xs))
+             (row (cond
+                    (is-v5 (v5/v5-wire-row-size (netinterfacespec-has-v4-p ifc)
+                                                (netinterfacespec-has-v6-p ifc)))
+                    ((not is-v4) 13)
+                    ((netinterfacespec-has-v6-p ifc) 63)
+                    (t 14))))
+        (wire-size-ifcs (cdr xs) is-v4 is-v5 (fx+ acc row)))))
 
-  ;; Compute exact AOSN1 canonical version 3/4 encoded wire byte length in pure arithmetic.
+  ;; Compute exact AOSN1 canonical version 3/4/5 encoded wire byte length in pure arithmetic.
   (def- policy-wire-size ((p NetPolicy)) -> i64
-    (let ((is-v4 (policy-has-v6-ifc-p (netpolicy-interfaces p))))
+    (let* ((is-v5 (os-net-policy-is-v5-p p))
+           (is-v4 (and (not is-v5) (policy-has-v6-ifc-p (netpolicy-interfaces p)))))
       (fx+ 89
            (fx+ (fx* 10 (len (netpolicy-domains p)))
-                (fx+ (wire-size-ifcs (netpolicy-interfaces p) is-v4 0)
+                (fx+ (wire-size-ifcs (netpolicy-interfaces p) is-v4 is-v5 0)
                      (fx+ (wire-size-resolvers (netpolicy-resolvers p) 0)
                           (fx+ (wire-size-pinsets (netpolicy-pinsets p) 0)
                                (fx+ (wire-size-hostmap (netpolicy-hostmap p) 0)
@@ -1748,7 +1869,8 @@
               (pbr (validate-profile-backend p ca-zero)))
          (if (res/err-p pbr)
            pbr
-           (let ((ir (validate-ifcs (netpolicy-interfaces p) allow-v6)))
+           (let ((ir (validate-ifcs (netpolicy-interfaces p) allow-v6
+                                    (len (netpolicy-resolvers p)) (os-net-policy-is-v5-p p))))
              (if (res/err-p ir)
                ir
                (let ((psr (validate-pinsets (netpolicy-pinsets p))))
