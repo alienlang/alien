@@ -1,0 +1,555 @@
+;;; lib/os_net_ws_codec.aln -- Pure RFC 6455 WebSocket client codec & symmetric 6 B envelope.
+;;;
+;;; Pure (--caps none --strict-types), imports ONLY os_net_abi, os_net_access, os_net_url, result.
+;;; Implements incremental RFC 6455 frame & fragmentation decoding (strict masking, RSV, opcode,
+;;; minimal-length, control-frame, close-code, and streaming UTF-8 validation across split scalars),
+;;; <= 1 MiB message reassembly published in <= 64 KiB symmetric 6-byte envelopes, full Close unit
+;;; quota (6 + close_payload_len) with 0-byte K17 "ws_close_truncated" fallback, masked client
+;;; frame encoding, and HTTP 101 Upgrade response/spill splitting.
+;;; Specification: docs/ALIEN-OS-NETWORKING-V2-DESIGN.md Sections 1.1, 5.2, 9.2, Appendix A.3.
+
+(module os_net_ws_codec
+  (export
+    ;; Constants (Section 5.2, Appendix A.3)
+    WS-OP-CONT WS-OP-TEXT WS-OP-BIN WS-OP-CLOSE WS-OP-PING WS-OP-PONG
+    WS-ENV-HDR-LEN WS-ENV-KIND-TEXT WS-ENV-KIND-BIN WS-ENV-KIND-CLOSE WS-ENV-FLAG-FIN
+    WS-MAX-CTRL-BYTES WS-MAX-CHUNK-PAYLOAD WS-MAX-UNIT-BYTES
+    WS-MAX-MSG-BYTES WS-MAX-FRAGS WS-MAX-SPILL-BYTES WS-MAX-PONG-PER-SEC
+    WS-GUID
+    ;; Structs & ADTs
+    WsUtf8State make-wsutf8state wsutf8state-p
+    wsutf8state-need wsutf8state-cp wsutf8state-min-cp
+    WsEnvelope make-wsenvelope wsenvelope-p
+    wsenvelope-kind wsenvelope-fin wsenvelope-payload
+    WsDecoder make-wsdecoder wsdecoder-p
+    wsdecoder-buf wsdecoder-in-frag wsdecoder-frag-kind wsdecoder-frag-count
+    wsdecoder-msg-bytes wsdecoder-msg-buf wsdecoder-utf8 wsdecoder-remaining-quota
+    WsEvent WsEvAppChunks WsEvPing WsEvPong WsEvCloseUnit WsEvCloseTruncated
+    WsDecodeStep make-wsdecodestep wsdecodestep-p
+    wsdecodestep-decoder wsdecodestep-events
+    WsUpgrade101 make-wsupgrade101 wsupgrade101-p
+    wsupgrade101-status wsupgrade101-headers wsupgrade101-spill
+    ;; Symmetric 6-byte envelope & quota helpers
+    os-net-ws-encode-envelope os-net-ws-decode-envelope
+    os-net-ws-encoded-msg-cost os-net-ws-encoded-close-cost
+    os-net-ws-chunk-message os-net-ws-close-delivery-unit
+    ;; Streaming UTF-8 & Close-code validators
+    os-net-ws-utf8-init os-net-ws-utf8-feed os-net-ws-utf8-done-p
+    os-net-ws-close-code-valid-p
+    ;; RFC 6455 client frame encoder & incremental decoder
+    os-net-ws-encode-client-frame os-net-ws-encode-pong-frame os-net-ws-encode-close-frame
+    os-net-ws-decoder-new os-net-ws-decoder-feed
+    ;; HTTP 101 Upgrade response parser & spill splitter
+    os-net-ws-parse-101-response)
+
+  (import os_net_abi :as abi)
+  (import os_net_access :as acc)
+  (import os_net_url :as url)
+  (import result :as res)
+
+  ;; ---------------------------------------------------------------------------
+  ;; 1. Constants & Core Types (Section 5.2, Appendix A.3)
+  ;; ---------------------------------------------------------------------------
+
+  ;; RFC 6455 opcodes.
+  (def WS-OP-CONT () -> i64 0)
+  (def WS-OP-TEXT () -> i64 1)
+  (def WS-OP-BIN () -> i64 2)
+  (def WS-OP-CLOSE () -> i64 8)
+  (def WS-OP-PING () -> i64 9)
+  (def WS-OP-PONG () -> i64 10)
+
+  ;; Symmetric 6-byte in-band application envelope constants (Appendix A.3).
+  (def WS-ENV-HDR-LEN () -> i64 6)
+  (def WS-ENV-KIND-TEXT () -> i64 1)
+  (def WS-ENV-KIND-BIN () -> i64 2)
+  (def WS-ENV-KIND-CLOSE () -> i64 8)
+  (def WS-ENV-FLAG-FIN () -> i64 1)
+
+  ;; Hard protocol bounds (Section 5.2).
+  (def WS-MAX-CTRL-BYTES () -> i64 125)
+  (def WS-MAX-CHUNK-PAYLOAD () -> i64 65530)
+  (def WS-MAX-UNIT-BYTES () -> i64 65536)
+  (def WS-MAX-MSG-BYTES () -> i64 1048576)
+  (def WS-MAX-FRAGS () -> i64 256)
+  (def WS-MAX-SPILL-BYTES () -> i64 65536)
+  (def WS-MAX-PONG-PER-SEC () -> i64 10)
+  ;; RFC 6455 Section 1.3 handshake accept GUID.
+  (def WS-GUID () -> str "258EAFA5-E914-47DA-95CA-C5AB0DC85B11")
+
+  ;; Incremental streaming UTF-8 validator state across split WebSocket fragments.
+  (struct WsUtf8State (need i64) (cp i64) (min-cp i64))
+
+  ;; Decoded symmetric 6-byte WebSocket application delivery / outbound envelope.
+  (struct WsEnvelope (kind i64) (fin bool) (payload str))
+
+  ;; Incremental RFC 6455 client frame & fragmentation decoder state.
+  (struct WsDecoder
+    (buf str) (in-frag bool) (frag-kind i64) (frag-count i64)
+    (msg-bytes i64) (msg-buf str) (utf8 WsUtf8State) (remaining-quota i64))
+
+  ;; Events produced by feeding server bytes into WsDecoder.
+  (data WsEvent
+    (WsEvAppChunks (chunks (list str)) (bytes-charged i64))
+    (WsEvPing (payload str))
+    (WsEvPong (payload str))
+    (WsEvCloseUnit (unit str) (close-code i64) (reason str) (bytes-charged i64))
+    (WsEvCloseTruncated (code-str str) (close-code i64)))
+
+  ;; Result of one incremental decoder feed step.
+  (struct WsDecodeStep (decoder WsDecoder) (events (list WsEvent)))
+
+  ;; Parsed HTTP/1.1 101 Switching Protocols response head and coalesced plaintext spill.
+  (struct WsUpgrade101 (status i64) (headers (list (pair str str))) (spill str))
+
+  ;; ---------------------------------------------------------------------------
+  ;; 2. Byte Helpers & Streaming UTF-8 Validator (RFC 3629)
+  ;; ---------------------------------------------------------------------------
+
+  ;; Read unsigned 16-bit big-endian integer from s at offset off.
+  (def- u16-be ((s str) (off i64)) -> i64
+    (fxor (fxshl (byte s off) 8) (byte s (fx+ off 1))))
+
+  ;; Read unsigned 32-bit little-endian integer from s at offset off.
+  (def- u32-le ((s str) (off i64)) -> i64
+    (fxor (fxor (byte s off) (fxshl (byte s (fx+ off 1)) 8))
+          (fxor (fxshl (byte s (fx+ off 2)) 16) (fxshl (byte s (fx+ off 3)) 24))))
+
+  ;; Append unsigned 32-bit little-endian integer to an affine strbuf.
+  (def- push-u32-le ((sb !strbuf) (v i64)) -> !strbuf
+    (let* (((s1 !strbuf) (strbuf-push-byte! sb (fxand v 255)))
+           ((s2 !strbuf) (strbuf-push-byte! s1 (fxand (fxshr v 8) 255)))
+           ((s3 !strbuf) (strbuf-push-byte! s2 (fxand (fxshr v 16) 255))))
+      (strbuf-push-byte! s3 (fxand (fxshr v 24) 255))))
+
+  ;; Initialize a clean streaming UTF-8 validator state.
+  (def os-net-ws-utf8-init () -> WsUtf8State
+    (make-wsutf8state 0 0 0))
+
+  ;; True iff streaming UTF-8 validator is at a complete scalar boundary.
+  (def os-net-ws-utf8-done-p ((st WsUtf8State)) -> bool
+    (fx= (wsutf8state-need st) 0))
+
+  ;; Advance streaming UTF-8 validation over s[i..n); rejects overlongs, surrogates, and > U+10FFFF.
+  (def- utf8-feed-loop ((s str) (i i64) (n i64) (need i64) (cp i64) (min-cp i64)) -> (res/Result WsUtf8State str)
+    (if (fx>= i n)
+      (res/Ok (make-wsutf8state need cp min-cp))
+      (let ((b (byte s i)))
+        (cond
+          ((fx= need 0)
+           (cond
+             ((fx< b 128) (utf8-feed-loop s (fx+ i 1) n 0 0 0))
+             ((and (fx>= b 194) (fx<= b 223))
+              (utf8-feed-loop s (fx+ i 1) n 1 (fxand b 31) 128))
+             ((and (fx>= b 224) (fx<= b 239))
+              (utf8-feed-loop s (fx+ i 1) n 2 (fxand b 15) 2048))
+             ((and (fx>= b 240) (fx<= b 244))
+              (utf8-feed-loop s (fx+ i 1) n 3 (fxand b 7) 65536))
+             (t (res/Err (abi/net-err-proto)))))
+          ((not (fx= (fxand b 192) 128)) (res/Err (abi/net-err-proto)))
+          (t
+           (let ((ncp (fxor (fxshl cp 6) (fxand b 63)))
+                 (nneed (fx- need 1)))
+             (if (fx= nneed 0)
+               (if (or (fx< ncp min-cp) (fx> ncp 1114111)
+                       (and (fx>= ncp 55296) (fx<= ncp 57343)))
+                 (res/Err (abi/net-err-proto))
+                 (utf8-feed-loop s (fx+ i 1) n 0 0 0))
+               (utf8-feed-loop s (fx+ i 1) n nneed ncp min-cp))))))))
+
+  ;; Feed a chunk of bytes into the streaming UTF-8 validator.
+  (def os-net-ws-utf8-feed ((st WsUtf8State) (chunk str)) -> (res/Result WsUtf8State str)
+    (utf8-feed-loop chunk 0 (len chunk)
+                    (wsutf8state-need st) (wsutf8state-cp st) (wsutf8state-min-cp st)))
+
+  ;; True iff status code is valid on the wire per RFC 6455 Section 7.4.
+  (def os-net-ws-close-code-valid-p ((code i64)) -> bool
+    (cond
+      ((or (fx< code 1000) (fx>= code 5000)) nil)
+      ((or (fx= code 1004) (fx= code 1005) (fx= code 1006) (fx= code 1015)) nil)
+      ((and (fx>= code 1016) (fx<= code 2999)) nil)
+      (t t)))
+
+  ;; ---------------------------------------------------------------------------
+  ;; 3. Symmetric 6-Byte Envelope & Quota Accounting (Section 5.2, Appendix A.3)
+  ;; ---------------------------------------------------------------------------
+
+  ;; Encode one symmetric 6-byte WebSocket application envelope (<= 65,536 B total).
+  (def os-net-ws-encode-envelope ((kind i64) (fin bool) (payload str)) -> (res/Result str str)
+    (let ((plen (len payload)))
+      (cond
+        ((not (or (fx= kind (WS-ENV-KIND-TEXT))
+                  (fx= kind (WS-ENV-KIND-BIN))
+                  (fx= kind (WS-ENV-KIND-CLOSE))))
+         (res/Err "ERR_ARG"))
+        ((fx> plen (WS-MAX-CHUNK-PAYLOAD)) (res/Err "ERR_SIZE"))
+        (t
+         (let* (((sb !strbuf) (strbuf-new (fx+ (WS-ENV-HDR-LEN) plen)))
+                ((s1 !strbuf) (strbuf-push-byte! sb kind))
+                ((s2 !strbuf) (strbuf-push-byte! s1 (if fin (WS-ENV-FLAG-FIN) 0)))
+                ((s3 !strbuf) (push-u32-le s2 plen))
+                ((s4 !strbuf) (strbuf-push-str! s3 payload)))
+           (res/Ok (strbuf-to-str s4)))))))
+
+  ;; Decode and strictly validate one symmetric 6-byte WebSocket application envelope.
+  (def os-net-ws-decode-envelope ((raw str)) -> (res/Result WsEnvelope str)
+    (let ((n (len raw)))
+      (if (fx< n (WS-ENV-HDR-LEN))
+        (res/Err "ERR_ARG")
+        (let* ((kind (byte raw 0))
+               (flags (byte raw 1))
+               (plen (u32-le raw 2)))
+          (cond
+            ((not (or (fx= kind (WS-ENV-KIND-TEXT))
+                      (fx= kind (WS-ENV-KIND-BIN))
+                      (fx= kind (WS-ENV-KIND-CLOSE))))
+             (res/Err "ERR_ARG"))
+            ((not (fx= (fxand flags 254) 0)) (res/Err "ERR_ARG"))
+            ((or (fx< plen 0) (fx> plen (WS-MAX-CHUNK-PAYLOAD))) (res/Err "ERR_ARG"))
+            ((not (fx= n (fx+ (WS-ENV-HDR-LEN) plen))) (res/Err "ERR_ARG"))
+            (t (res/Ok (make-wsenvelope kind (fx= (fxand flags 1) 1) (sub raw 6 n)))))))))
+
+  ;; Compute exact encoded delivery-unit byte cost for a text/binary message of payload-len bytes:
+  ;; payload_len + 6 * ceil(max(1, payload_len) / 65530) (Section 5.2).
+  (def os-net-ws-encoded-msg-cost ((payload-len i64)) -> i64
+    (if (fx<= payload-len 0)
+      (WS-ENV-HDR-LEN)
+      (let ((chunks (fx/ (fx+ payload-len (fx- (WS-MAX-CHUNK-PAYLOAD) 1)) (WS-MAX-CHUNK-PAYLOAD))))
+        (fx+ payload-len (fx* (WS-ENV-HDR-LEN) chunks)))))
+
+  ;; Compute exact encoded delivery-unit byte cost for a Close frame: 6 + close_payload_len (Section 5.2).
+  (def os-net-ws-encoded-close-cost ((close-payload-len i64)) -> i64
+    (fx+ (WS-ENV-HDR-LEN) close-payload-len))
+
+  ;; Split a validated message into <= 64 KiB symmetric 6-byte encoded delivery chunks.
+  (def- chunk-msg-loop ((kind i64) (msg str) (off i64) (total i64) (acc (list str))) -> (list str)
+    (let* ((rem (fx- total off))
+           (take (if (fx> rem (WS-MAX-CHUNK-PAYLOAD)) (WS-MAX-CHUNK-PAYLOAD) rem))
+           (next-off (fx+ off take))
+           (is-fin (fx>= next-off total))
+           (part (if (fx= take 0) "" (sub msg off next-off))))
+      (match (os-net-ws-encode-envelope kind is-fin part)
+        ((res/Err _e) (reverse acc))
+        ((res/Ok env)
+         (if is-fin
+           (reverse (cons env acc))
+           (chunk-msg-loop kind msg next-off total (cons env acc)))))))
+
+  ;; Chunk a validated message into <= 64 KiB encoded delivery units iff remaining-quota >= encoded cost.
+  (def os-net-ws-chunk-message ((kind i64) (msg str) (remaining-quota i64))
+    -> (res/Result (pair (list str) i64) str)
+    (let ((cost (os-net-ws-encoded-msg-cost (len msg))))
+      (if (fx> cost remaining-quota)
+        (res/Err "ERR_LIMIT")
+        (res/Ok (cons (chunk-msg-loop kind msg 0 (len msg) nil) cost)))))
+
+  ;; Build Close delivery event: full 6 + close_payload_len unit iff remaining >= full cost,
+  ;; else 0-byte K17 terminal fallback "ws_close_truncated" with zero extra bytes charged (Section 5.2).
+  (def os-net-ws-close-delivery-unit ((close-payload str) (close-code i64) (reason str)
+                                      (remaining-quota i64)) -> WsEvent
+    (let ((cost (os-net-ws-encoded-close-cost (len close-payload))))
+      (if (fx>= remaining-quota cost)
+        (match (os-net-ws-encode-envelope (WS-ENV-KIND-CLOSE) t close-payload)
+          ((res/Err _e) (WsEvCloseTruncated "ws_close_truncated" close-code))
+          ((res/Ok unit) (WsEvCloseUnit unit close-code reason cost)))
+        (WsEvCloseTruncated "ws_close_truncated" close-code))))
+
+  ;; ---------------------------------------------------------------------------
+  ;; 4. RFC 6455 Masked Client Frame Encoder
+  ;; ---------------------------------------------------------------------------
+
+  ;; XOR payload bytes with 4-byte masking key and push into sb.
+  (def- push-masked-loop ((sb !strbuf) (payload str) (mask4 str) (i i64) (n i64)) -> !strbuf
+    (if (fx>= i n)
+      sb
+      (let* ((mb (byte mask4 (fxand i 3)))
+             (xb (fxxor (byte payload i) mb))
+             ((s1 !strbuf) (strbuf-push-byte! sb xb)))
+        (push-masked-loop s1 payload mask4 (fx+ i 1) n))))
+
+  ;; Encode an outbound RFC 6455 client frame with mandatory MASK=1 and 4-byte masking key.
+  (def os-net-ws-encode-client-frame ((fin bool) (opcode i64) (mask4 str)
+                                      (payload str)) -> (res/Result str str)
+    (let ((plen (len payload)))
+      (cond
+        ((not (fx= (len mask4) 4)) (res/Err "ERR_ARG"))
+        ((and (fx>= opcode 8) (or (not fin) (fx> plen (WS-MAX-CTRL-BYTES)))) (res/Err "ERR_ARG"))
+        ((fx> plen (WS-MAX-MSG-BYTES)) (res/Err "ERR_SIZE"))
+        (t
+         (let* ((b0 (fxor (if fin 128 0) (fxand opcode 15)))
+                (hdr-extra (cond ((fx< plen 126) 0) ((fx<= plen 65535) 2) (t 8)))
+                ((sb !strbuf) (strbuf-new (fx+ 6 (fx+ hdr-extra plen))))
+                ((s1 !strbuf) (strbuf-push-byte! sb b0))
+                ((s2 !strbuf)
+                 (cond
+                   ((fx< plen 126) (strbuf-push-byte! s1 (fxor 128 plen)))
+                   ((fx<= plen 65535)
+                    (let* (((a1 !strbuf) (strbuf-push-byte! s1 (fxor 128 126)))
+                           ((a2 !strbuf) (strbuf-push-byte! a1 (fxand (fxshr plen 8) 255))))
+                      (strbuf-push-byte! a2 (fxand plen 255))))
+                   (t
+                    (let* (((a1 !strbuf) (strbuf-push-byte! s1 (fxor 128 127)))
+                           ((a2 !strbuf) (strbuf-push-byte! a1 0))
+                           ((a3 !strbuf) (strbuf-push-byte! a2 0))
+                           ((a4 !strbuf) (strbuf-push-byte! a3 0))
+                           ((a5 !strbuf) (strbuf-push-byte! a4 0))
+                           ((a6 !strbuf) (strbuf-push-byte! a5 (fxand (fxshr plen 24) 255)))
+                           ((a7 !strbuf) (strbuf-push-byte! a6 (fxand (fxshr plen 16) 255)))
+                           ((a8 !strbuf) (strbuf-push-byte! a7 (fxand (fxshr plen 8) 255))))
+                      (strbuf-push-byte! a8 (fxand plen 255))))))
+                ((s3 !strbuf) (strbuf-push-str! s2 mask4))
+                ((s4 !strbuf) (push-masked-loop s3 payload mask4 0 plen)))
+           (res/Ok (strbuf-to-str s4)))))))
+
+  ;; Encode a masked RFC 6455 Pong frame echoing ping-payload (<= 125 B).
+  (def os-net-ws-encode-pong-frame ((mask4 str) (ping-payload str)) -> (res/Result str str)
+    (os-net-ws-encode-client-frame t (WS-OP-PONG) mask4 ping-payload))
+
+  ;; Encode a masked RFC 6455 Close frame with valid status code and UTF-8 reason.
+  (def os-net-ws-encode-close-frame ((mask4 str) (code i64) (reason str)) -> (res/Result str str)
+    (if (or (not (os-net-ws-close-code-valid-p code))
+            (fx> (fx+ 2 (len reason)) (WS-MAX-CTRL-BYTES)))
+      (res/Err "ERR_ARG")
+      (let* (((sb !strbuf) (strbuf-new (fx+ 2 (len reason))))
+             ((s1 !strbuf) (strbuf-push-byte! sb (fxand (fxshr code 8) 255)))
+             ((s2 !strbuf) (strbuf-push-byte! s1 (fxand code 255)))
+             ((s3 !strbuf) (strbuf-push-str! s2 reason)))
+        (os-net-ws-encode-client-frame t (WS-OP-CLOSE) mask4 (strbuf-to-str s3)))))
+
+  ;; ---------------------------------------------------------------------------
+  ;; 5. Incremental RFC 6455 Client Frame & Fragmentation Decoder
+  ;; ---------------------------------------------------------------------------
+
+  ;; Create a fresh incremental WebSocket client decoder with max-resp-bytes quota.
+  (def os-net-ws-decoder-new ((max-resp-bytes i64)) -> WsDecoder
+    (make-wsdecoder "" nil 0 0 0 "" (os-net-ws-utf8-init) max-resp-bytes))
+
+  ;; True iff opcode is a valid RFC 6455 non-reserved opcode.
+  (def- valid-opcode-p ((op i64)) -> bool
+    (or (fx= op (WS-OP-CONT)) (fx= op (WS-OP-TEXT)) (fx= op (WS-OP-BIN))
+        (fx= op (WS-OP-CLOSE)) (fx= op (WS-OP-PING)) (fx= op (WS-OP-PONG))))
+
+  ;; Decode 64-bit big-endian length in buf[2..10), rejecting high bit set or non-minimal (< 65536).
+  (def- parse-len64 ((buf str)) -> (res/Result i64 str)
+    (let ((b0 (byte buf 2)) (b1 (byte buf 3)) (b2 (byte buf 4)) (b3 (byte buf 5))
+          (b4 (byte buf 6)) (b5 (byte buf 7)) (b6 (byte buf 8)) (b7 (byte buf 9)))
+      (if (or (not (fx= (fxand b0 128) 0))
+              (not (fx= b0 0)) (not (fx= b1 0)) (not (fx= b2 0)) (not (fx= b3 0)))
+        (res/Err (abi/net-err-proto))
+        (let ((v (fxor (fxor (fxshl b4 24) (fxshl b5 16)) (fxor (fxshl b6 8) b7))))
+          (if (or (fx< v 65536) (fx> v (WS-MAX-MSG-BYTES)))
+            (res/Err (abi/net-err-proto))
+            (res/Ok v))))))
+
+  ;; Validate and decode a server Close frame payload (0 B or 2 B code + valid UTF-8 reason).
+  (def- handle-close-frame ((dec WsDecoder) (payload str)) -> (res/Result (pair WsDecoder WsEvent) str)
+    (let ((plen (len payload)))
+      (cond
+        ((fx= plen 1) (res/Err (abi/net-err-proto)))
+        ((fx= plen 0)
+         (let* ((ev (os-net-ws-close-delivery-unit "" 1005 "" (wsdecoder-remaining-quota dec)))
+                (charged (match ev ((WsEvCloseUnit _u _c _r b) b) (_ 0)))
+                (dec2 (make-wsdecoder (wsdecoder-buf dec) (wsdecoder-in-frag dec)
+                                      (wsdecoder-frag-kind dec) (wsdecoder-frag-count dec)
+                                      (wsdecoder-msg-bytes dec) (wsdecoder-msg-buf dec)
+                                      (wsdecoder-utf8 dec)
+                                      (fx- (wsdecoder-remaining-quota dec) charged))))
+           (res/Ok (cons dec2 ev))))
+        (t
+         (let ((code (u16-be payload 0))
+               (reason (sub payload 2 plen)))
+           (if (not (os-net-ws-close-code-valid-p code))
+             (res/Err (abi/net-err-proto))
+             (match (os-net-ws-utf8-feed (os-net-ws-utf8-init) reason)
+               ((res/Err e) (res/Err e))
+               ((res/Ok u1)
+                (if (not (os-net-ws-utf8-done-p u1))
+                  (res/Err (abi/net-err-proto))
+                  (let* ((ev (os-net-ws-close-delivery-unit payload code reason
+                                                            (wsdecoder-remaining-quota dec)))
+                         (charged (match ev ((WsEvCloseUnit _u _c _r b) b) (_ 0)))
+                         (dec2 (make-wsdecoder (wsdecoder-buf dec) (wsdecoder-in-frag dec)
+                                               (wsdecoder-frag-kind dec) (wsdecoder-frag-count dec)
+                                               (wsdecoder-msg-bytes dec) (wsdecoder-msg-buf dec)
+                                               (wsdecoder-utf8 dec)
+                                               (fx- (wsdecoder-remaining-quota dec) charged))))
+                    (res/Ok (cons dec2 ev))))))))))))
+
+  ;; Process one validated data/continuation frame into WsDecoder, publishing chunks on FIN=1.
+  (def- handle-data-frame ((dec WsDecoder) (fin bool) (opcode i64) (payload str)) -> (res/Result (pair WsDecoder (? WsEvent)) str)
+    (let ((in-f (wsdecoder-in-frag dec))
+          (plen (len payload)))
+      (cond
+        ((and (fx= opcode (WS-OP-CONT)) (not in-f)) (res/Err (abi/net-err-proto)))
+        ((and (not (fx= opcode (WS-OP-CONT))) in-f) (res/Err (abi/net-err-proto)))
+        (t
+         (let* ((kind (if in-f (wsdecoder-frag-kind dec) opcode))
+                (fcnt (fx+ (if in-f (wsdecoder-frag-count dec) 0) 1))
+                (tot (fx+ (if in-f (wsdecoder-msg-bytes dec) 0) plen))
+                (u0 (if in-f (wsdecoder-utf8 dec) (os-net-ws-utf8-init)))
+                (rem-q (wsdecoder-remaining-quota dec)))
+           (cond
+             ((fx> fcnt (WS-MAX-FRAGS)) (res/Err (abi/net-err-proto)))
+             ((fx> tot (WS-MAX-MSG-BYTES)) (res/Err (abi/net-err-proto)))
+             ((fx> (os-net-ws-encoded-msg-cost tot) rem-q) (res/Err "ERR_LIMIT"))
+             (t
+              (let ((u-res (if (fx= kind (WS-OP-TEXT))
+                             (os-net-ws-utf8-feed u0 payload)
+                             (res/Ok u0))))
+                (match u-res
+                  ((res/Err e) (res/Err e))
+                  ((res/Ok u1)
+                    (let ((acc-msg (if in-f (cat (wsdecoder-msg-buf dec) payload) payload)))
+                      (cond
+                        ((not fin)
+                         (res/Ok (cons (make-wsdecoder (wsdecoder-buf dec) t kind fcnt tot acc-msg u1 rem-q)
+                                       nil)))
+                        ((and (fx= kind (WS-OP-TEXT)) (not (os-net-ws-utf8-done-p u1)))
+                         (res/Err (abi/net-err-proto)))
+                        (t
+                         (match (os-net-ws-chunk-message kind acc-msg rem-q)
+                           ((res/Err e) (res/Err e))
+                           ((res/Ok ch-pair)
+                            (let ((dec2 (make-wsdecoder (wsdecoder-buf dec) nil 0 0 0 ""
+                                                        (os-net-ws-utf8-init)
+                                                        (fx- rem-q (cdr ch-pair)))))
+                              (res/Ok (cons dec2 (WsEvAppChunks (car ch-pair) (cdr ch-pair))))))))))))))))))))
+
+  ;; Try to parse one complete RFC 6455 server frame from dec's buffer.
+  (def- decode-loop ((dec WsDecoder) (evs-rev (list WsEvent))) -> (res/Result WsDecodeStep str)
+    (let* ((buf (wsdecoder-buf dec))
+           (blen (len buf)))
+      (if (fx< blen 2)
+        (res/Ok (make-wsdecodestep dec (reverse evs-rev)))
+        (let* ((b0 (byte buf 0))
+               (b1 (byte buf 1))
+               (fin (not (fx= (fxand b0 128) 0)))
+               (rsv (fxand b0 112))
+               (op (fxand b0 15))
+               (masked (not (fx= (fxand b1 128) 0)))
+               (len7 (fxand b1 127)))
+          (cond
+            ((not (fx= rsv 0)) (res/Err (abi/net-err-proto)))
+            (masked (res/Err (abi/net-err-proto)))
+            ((not (valid-opcode-p op)) (res/Err (abi/net-err-proto)))
+            ((and (fx>= op 8) (or (not fin) (fx> len7 (WS-MAX-CTRL-BYTES))))
+             (res/Err (abi/net-err-proto)))
+            (t
+             (let ((hdr-len (cond ((fx< len7 126) 2) ((fx= len7 126) 4) (t 10))))
+               (if (fx< blen hdr-len)
+                 (res/Ok (make-wsdecodestep dec (reverse evs-rev)))
+                 (let ((plen-res
+                         (cond
+                           ((fx< len7 126) (res/Ok len7))
+                           ((fx= len7 126)
+                            (let ((v (u16-be buf 2)))
+                              (if (fx< v 126) (res/Err (abi/net-err-proto)) (res/Ok v))))
+                           (t (parse-len64 buf)))))
+                   (match plen-res
+                     ((res/Err e) (res/Err e))
+                     ((res/Ok plen)
+                      (if (fx< blen (fx+ hdr-len plen))
+                        (res/Ok (make-wsdecodestep dec (reverse evs-rev)))
+                        (let* ((payload (if (fx= plen 0) "" (sub buf hdr-len (fx+ hdr-len plen))))
+                               (rest (sub buf (fx+ hdr-len plen) blen))
+                               (dec1 (make-wsdecoder rest (wsdecoder-in-frag dec)
+                                                     (wsdecoder-frag-kind dec)
+                                                     (wsdecoder-frag-count dec)
+                                                     (wsdecoder-msg-bytes dec)
+                                                     (wsdecoder-msg-buf dec)
+                                                     (wsdecoder-utf8 dec)
+                                                     (wsdecoder-remaining-quota dec))))
+                          (cond
+                            ((fx= op (WS-OP-PING))
+                             (decode-loop dec1 (cons (WsEvPing payload) evs-rev)))
+                            ((fx= op (WS-OP-PONG))
+                             (decode-loop dec1 (cons (WsEvPong payload) evs-rev)))
+                            ((fx= op (WS-OP-CLOSE))
+                             (match (handle-close-frame dec1 payload)
+                               ((res/Err e) (res/Err e))
+                               ((res/Ok cp) (decode-loop (car cp) (cons (cdr cp) evs-rev)))))
+                            (t
+                             (match (handle-data-frame dec1 fin op payload)
+                               ((res/Err e) (res/Err e))
+                               ((res/Ok dp)
+                                (let ((ev-opt (cdr dp)))
+                                  (decode-loop (car dp)
+                                               (if (null ev-opt) evs-rev (cons ev-opt evs-rev)))))))))))))))))))))
+
+  ;; Feed newly decrypted server bytes (or HTTP 101 plaintext spill) into WsDecoder incrementally.
+  (def os-net-ws-decoder-feed ((dec WsDecoder) (bytes str)) -> (res/Result WsDecodeStep str)
+    (let ((dec1 (make-wsdecoder (cat (wsdecoder-buf dec) bytes)
+                                (wsdecoder-in-frag dec) (wsdecoder-frag-kind dec)
+                                (wsdecoder-frag-count dec) (wsdecoder-msg-bytes dec)
+                                (wsdecoder-msg-buf dec) (wsdecoder-utf8 dec)
+                                (wsdecoder-remaining-quota dec))))
+      (decode-loop dec1 nil)))
+
+  ;; ---------------------------------------------------------------------------
+  ;; 6. HTTP/1.1 101 Switching Protocols Upgrade Head Parser & Spill Splitter
+  ;; ---------------------------------------------------------------------------
+
+  ;; Scan forward past leading SP/HTAB in s.
+  (def- trim-ows-start ((s str) (i i64) (n i64)) -> i64
+    (if (and (fx< i n) (or (fx= (byte s i) 32) (fx= (byte s i) 9)))
+      (trim-ows-start s (fx+ i 1) n)
+      i))
+
+  ;; Scan backward past trailing SP/HTAB in s.
+  (def- trim-ows-end ((s str) (st i64) (j i64)) -> i64
+    (if (and (fx> j st) (or (fx= (byte s (fx- j 1)) 32) (fx= (byte s (fx- j 1)) 9)))
+      (trim-ows-end s st (fx- j 1))
+      j))
+
+  ;; Trim leading and trailing ASCII SP/HTAB from s.
+  (def- trim-ows ((s str)) -> str
+    (let* ((n (len s))
+           (st (trim-ows-start s 0 n))
+           (en (trim-ows-end s st n)))
+      (sub s st en)))
+
+  ;; Lowercase bytes s[i..n) into affine strbuf b.
+  (def- ascii-lower-loop ((s str) (i i64) (n i64) (b !strbuf)) -> str
+    (if (fx>= i n)
+      (strbuf-to-str b)
+      (let* ((c (byte s i))
+             (lc (if (and (fx>= c 65) (fx<= c 90)) (fx+ c 32) c)))
+        (ascii-lower-loop s (fx+ i 1) n (strbuf-push-byte! b lc)))))
+
+  ;; Lowercase an ASCII header name string.
+  (def- ascii-lower ((s str)) -> str
+    (ascii-lower-loop s 0 (len s) (strbuf-new (len s))))
+
+  ;; Parse CRLF-delimited header lines starting at off in head.
+  (def- parse-hdr-lines ((head str) (off i64) (n i64) (acc (list (pair str str))))
+    -> (res/Result (list (pair str str)) str)
+    (if (fx>= off n)
+      (res/Ok (reverse acc))
+      (let* ((eol0 (string-find head "\r\n" off))
+             (eol (if (fx< eol0 0) n eol0))
+             (line (sub head off eol))
+             (col (string-find line ":" 0)))
+        (if (fx<= col 0)
+          (res/Err (abi/net-err-proto))
+          (let ((k (ascii-lower (sub line 0 col)))
+                (v (trim-ows (sub line (fx+ col 1) (len line)))))
+            (if (or (not (url/os-net-http-token-p k)) (not (url/os-net-http-field-value-p v)))
+              (res/Err (abi/net-err-proto))
+              (parse-hdr-lines head (if (fx< eol0 0) n (fx+ eol 2)) n (cons (cons k v) acc))))))))
+
+  ;; Parse HTTP/1.1 101 Switching Protocols response head and split bounded initial-plaintext-spill.
+  (def os-net-ws-parse-101-response ((raw str)) -> (res/Result WsUpgrade101 str)
+    (let ((sep (string-find raw "\r\n\r\n" 0)))
+      (if (fx< sep 0)
+        (res/Err (abi/net-err-proto))
+        (let* ((head (sub raw 0 sep))
+               (spill (sub raw (fx+ sep 4) (len raw)))
+               (eol (string-find head "\r\n" 0)))
+          (cond
+            ((fx> (len spill) (WS-MAX-SPILL-BYTES)) (res/Err "ERR_SIZE"))
+            ((fx< eol 12) (res/Err (abi/net-err-proto)))
+            ((not (equal (sub head 0 12) "HTTP/1.1 101")) (res/Err (abi/net-err-proto)))
+            (t
+             (match (parse-hdr-lines head (fx+ eol 2) (len head) nil)
+               ((res/Err e) (res/Err e))
+               ((res/Ok hs) (res/Ok (make-wsupgrade101 101 hs spill)))))))))))

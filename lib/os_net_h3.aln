@@ -1,0 +1,856 @@
+;;; lib/os_net_h3.aln -- Pure RFC 9114 HTTP/3 & RFC 9204 static-only QPACK state machine.
+;;;
+;;; Pure (--caps none --strict-types), imports ONLY os_net_abi, os_net_access, os_net_url, result.
+;;; Implements RFC 9000/9114 VLQ framing, singleton critical uni-stream enforcement, bounded
+;;; incremental skipping of unknown/GREASE frames (zero buffering of declared length), unique
+;;; first SETTINGS, monotonic client-stream-ID GOAWAY holding K7 credits until both worker and
+;;; transport confirm retirement, interim 1xx + final + trailer response phases, and static-only
+;;; QPACK (Required Insert Count == 0, Delta Base == 0).
+;;; Specification: docs/ALIEN-OS-NETWORKING-V2-DESIGN.md Sections 1.1, 5.4, 9.2.
+
+(module os_net_h3
+  (export
+    ;; Constants (Section 5.4)
+    H3-FRAME-DATA H3-FRAME-HEADERS H3-FRAME-CANCEL-PUSH H3-FRAME-SETTINGS
+    H3-FRAME-PUSH-PROMISE H3-FRAME-GOAWAY
+    H3-UNI-CONTROL H3-UNI-PUSH H3-UNI-QPACK-ENC H3-UNI-QPACK-DEC
+    H3-SET-QPACK-MAX-TABLE H3-SET-MAX-FIELD-SECTION H3-SET-QPACK-BLOCKED
+    H3-MAX-PEER-UNKNOWN-UNI H3-MAX-HEADERS H3-MAX-HEADER-BLOCK-BYTES
+    H3-PHASE-INIT H3-PHASE-FINAL-HEAD H3-PHASE-DATA H3-PHASE-TRAILERS H3-PHASE-DONE
+    ;; Structs & ADTs
+    H3FrameSkipper make-h3frameskipper h3frameskipper-p
+    h3frameskipper-skip-rem h3frameskipper-buf
+    H3Frame H3FrmData H3FrmHeaders H3FrmSettings H3FrmGoaway H3FrmCancelPush H3FrmUnknownSkipped
+    H3StreamEntry make-h3streamentry h3streamentry-p
+    h3streamentry-stream-id h3streamentry-phase h3streamentry-deliverable
+    h3streamentry-worker-retired h3streamentry-transport-retired h3streamentry-storage-bytes
+    h3streamentry-interim-count h3streamentry-final-status h3streamentry-headers
+    h3streamentry-trailers
+    H3ConnState make-h3connstate h3connstate-p
+    h3connstate-peer-ctrl-id h3connstate-peer-qenc-id h3connstate-peer-qdec-id
+    h3connstate-peer-settings-seen h3connstate-peer-unknown-uni-count
+    h3connstate-goaway-id h3connstate-next-client-stream-id
+    h3connstate-max-conns h3connstate-active-stream-slots h3connstate-held-storage-bytes
+    h3connstate-streams
+    ;; VLQ & QPACK static-table-only codec
+    os-net-h3-vlq-encode os-net-h3-vlq-decode
+    os-net-h3-qpack-static-get os-net-h3-qpack-encode-static os-net-h3-qpack-decode-static
+    ;; Frame codec & bounded incremental unknown-frame skipping
+    os-net-h3-frame-reserved-p os-net-h3-encode-frame os-net-h3-encode-settings-static
+    os-net-h3-encode-goaway os-net-h3-skipper-new os-net-h3-skipper-feed
+    ;; Connection, critical uni-stream, GOAWAY & request-stream state machine
+    os-net-h3-conn-new os-net-h3-on-peer-uni-open os-net-h3-on-peer-uni-close
+    os-net-h3-on-ctrl-frame os-net-h3-admit-stream os-net-h3-on-req-frame
+    os-net-h3-retire-worker os-net-h3-retire-transport)
+
+  (import os_net_abi :as abi)
+  (import os_net_access :as acc)
+  (import os_net_url :as url)
+  (import result :as res)
+
+  ;; ---------------------------------------------------------------------------
+  ;; 1. Constants & Core Types (Section 5.4)
+  ;; ---------------------------------------------------------------------------
+
+  ;; RFC 9114 HTTP/3 frame types.
+  (def H3-FRAME-DATA () -> i64 0)
+  (def H3-FRAME-HEADERS () -> i64 1)
+  (def H3-FRAME-CANCEL-PUSH () -> i64 3)
+  (def H3-FRAME-SETTINGS () -> i64 4)
+  (def H3-FRAME-PUSH-PROMISE () -> i64 5)
+  (def H3-FRAME-GOAWAY () -> i64 7)
+
+  ;; RFC 9114 unidirectional stream types.
+  (def H3-UNI-CONTROL () -> i64 0)
+  (def H3-UNI-PUSH () -> i64 1)
+  (def H3-UNI-QPACK-ENC () -> i64 2)
+  (def H3-UNI-QPACK-DEC () -> i64 3)
+
+  ;; RFC 9114 / RFC 9204 SETTINGS identifiers.
+  (def H3-SET-QPACK-MAX-TABLE () -> i64 1)
+  (def H3-SET-MAX-FIELD-SECTION () -> i64 6)
+  (def H3-SET-QPACK-BLOCKED () -> i64 7)
+
+  ;; Bounded protocol limits (Section 5.4).
+  (def H3-MAX-PEER-UNKNOWN-UNI () -> i64 4)
+  (def H3-MAX-HEADERS () -> i64 128)
+  (def H3-MAX-HEADER-BLOCK-BYTES () -> i64 65536)
+
+  ;; Request/response stream ordering phases.
+  (def H3-PHASE-INIT () -> i64 0)
+  (def H3-PHASE-FINAL-HEAD () -> i64 1)
+  (def H3-PHASE-DATA () -> i64 2)
+  (def H3-PHASE-TRAILERS () -> i64 3)
+  (def H3-PHASE-DONE () -> i64 4)
+
+  ;; Incremental HTTP/3 frame reader with zero-buffer unknown-frame byte skipper.
+  (struct H3FrameSkipper (skip-rem i64) (buf str))
+
+  ;; Parsed HTTP/3 frame payload.
+  (data H3Frame
+    (H3FrmData (payload str))
+    (H3FrmHeaders (block str))
+    (H3FrmSettings (pairs (list (pair i64 i64))))
+    (H3FrmGoaway (stream-id i64))
+    (H3FrmCancelPush (push-id i64))
+    (H3FrmUnknownSkipped (frame-type i64) (skipped-len i64)))
+
+  ;; Active or retiring client request stream entry tracking K7 credits and response phase.
+  (struct H3StreamEntry
+    (stream-id i64)
+    (phase i64)
+    (deliverable bool)
+    (worker-retired bool)
+    (transport-retired bool)
+    (storage-bytes i64)
+    (interim-count i64)
+    (final-status i64)
+    (headers (list (pair str str)))
+    (trailers (list (pair str str))))
+
+  ;; Pure HTTP/3 client connection state tracking singleton uni streams, GOAWAY, and K7 credits.
+  (struct H3ConnState
+    (peer-ctrl-id i64)
+    (peer-qenc-id i64)
+    (peer-qdec-id i64)
+    (peer-settings-seen bool)
+    (peer-unknown-uni-count i64)
+    (goaway-id i64)
+    (next-client-stream-id i64)
+    (max-conns i64)
+    (active-stream-slots i64)
+    (held-storage-bytes i64)
+    (streams (map i64 H3StreamEntry)))
+
+  ;; ---------------------------------------------------------------------------
+  ;; 2. RFC 9000 / RFC 9114 Variable-Length Integer (VLQ) Codec
+  ;; ---------------------------------------------------------------------------
+
+  ;; Encode non-negative integer v into RFC 9000 1/2/4/8-byte VLQ wire representation.
+  (def os-net-h3-vlq-encode ((v i64)) -> (res/Result str str)
+    (cond
+      ((fx< v 0) (res/Err "ERR_ARG"))
+      ((fx<= v 63)
+       (let* (((sb !strbuf) (strbuf-new 1))
+              ((s1 !strbuf) (strbuf-push-byte! sb v)))
+         (res/Ok (strbuf-to-str s1))))
+      ((fx<= v 16383)
+       (let* (((sb !strbuf) (strbuf-new 2))
+              ((s1 !strbuf) (strbuf-push-byte! sb (fxor 64 (fxand (fxshr v 8) 63))))
+              ((s2 !strbuf) (strbuf-push-byte! s1 (fxand v 255))))
+         (res/Ok (strbuf-to-str s2))))
+      ((fx<= v 1073741823)
+       (let* (((sb !strbuf) (strbuf-new 4))
+              ((s1 !strbuf) (strbuf-push-byte! sb (fxor 128 (fxand (fxshr v 24) 63))))
+              ((s2 !strbuf) (strbuf-push-byte! s1 (fxand (fxshr v 16) 255)))
+              ((s3 !strbuf) (strbuf-push-byte! s2 (fxand (fxshr v 8) 255)))
+              ((s4 !strbuf) (strbuf-push-byte! s3 (fxand v 255))))
+         (res/Ok (strbuf-to-str s4))))
+      (t
+       (let* (((sb !strbuf) (strbuf-new 8))
+              ((s1 !strbuf) (strbuf-push-byte! sb (fxor 192 (fxand (fxshr v 56) 63))))
+              ((s2 !strbuf) (strbuf-push-byte! s1 (fxand (fxshr v 48) 255)))
+              ((s3 !strbuf) (strbuf-push-byte! s2 (fxand (fxshr v 40) 255)))
+              ((s4 !strbuf) (strbuf-push-byte! s3 (fxand (fxshr v 32) 255)))
+              ((s5 !strbuf) (strbuf-push-byte! s4 (fxand (fxshr v 24) 255)))
+              ((s6 !strbuf) (strbuf-push-byte! s5 (fxand (fxshr v 16) 255)))
+              ((s7 !strbuf) (strbuf-push-byte! s6 (fxand (fxshr v 8) 255)))
+              ((s8 !strbuf) (strbuf-push-byte! s7 (fxand v 255))))
+         (res/Ok (strbuf-to-str s8))))))
+
+  ;; Decode RFC 9000 VLQ starting at off in s, returning (value . next-off) or nil if truncated.
+  (def os-net-h3-vlq-decode ((s str) (off i64)) -> (? (pair i64 i64))
+    (let ((n (len s)))
+      (if (fx>= off n)
+        nil
+        (let* ((b0 (byte s off))
+               (tag (fxshr b0 6))
+               (v0 (fxand b0 63)))
+          (cond
+            ((fx= tag 0) (cons v0 (fx+ off 1)))
+            ((fx= tag 1)
+             (if (fx> (fx+ off 2) n)
+               nil
+               (cons (fxor (fxshl v0 8) (byte s (fx+ off 1))) (fx+ off 2))))
+            ((fx= tag 2)
+             (if (fx> (fx+ off 4) n)
+               nil
+               (cons (fxor (fxor (fxshl v0 24) (fxshl (byte s (fx+ off 1)) 16))
+                           (fxor (fxshl (byte s (fx+ off 2)) 8) (byte s (fx+ off 3))))
+                     (fx+ off 4))))
+            (t
+             (if (fx> (fx+ off 8) n)
+               nil
+               (let* ((hi (fxor (fxor (fxshl v0 24) (fxshl (byte s (fx+ off 1)) 16))
+                                (fxor (fxshl (byte s (fx+ off 2)) 8) (byte s (fx+ off 3)))))
+                      (lo (fxor (fxor (fxshl (byte s (fx+ off 4)) 24) (fxshl (byte s (fx+ off 5)) 16))
+                                (fxor (fxshl (byte s (fx+ off 6)) 8) (byte s (fx+ off 7))))))
+                 (cons (fxor (fxshl hi 32) lo) (fx+ off 8))))))))))
+
+  ;; ---------------------------------------------------------------------------
+  ;; 3. RFC 9204 QPACK Static Table (99 Entries, Indices 0..98) & Static Codec
+  ;; ---------------------------------------------------------------------------
+
+  ;; Look up RFC 9204 Appendix A static table entry 0..49.
+  (def- qpack-static-lo ((idx i64)) -> (? (pair str str))
+    (case idx
+      (0 (cons ":authority" "")) (1 (cons ":path" "/")) (2 (cons "age" "0"))
+      (3 (cons "content-disposition" "")) (4 (cons "content-length" "0"))
+      (5 (cons "cookie" "")) (6 (cons "date" "")) (7 (cons "etag" ""))
+      (8 (cons "if-modified-since" "")) (9 (cons "if-none-match" ""))
+      (10 (cons "last-modified" "")) (11 (cons "link" "")) (12 (cons "location" ""))
+      (13 (cons "referer" "")) (14 (cons "set-cookie" ""))
+      (15 (cons ":method" "CONNECT")) (16 (cons ":method" "DELETE"))
+      (17 (cons ":method" "GET")) (18 (cons ":method" "HEAD"))
+      (19 (cons ":method" "OPTIONS")) (20 (cons ":method" "POST"))
+      (21 (cons ":method" "PUT")) (22 (cons ":scheme" "http"))
+      (23 (cons ":scheme" "https")) (24 (cons ":status" "103"))
+      (25 (cons ":status" "200")) (26 (cons ":status" "304"))
+      (27 (cons ":status" "404")) (28 (cons ":status" "503"))
+      (29 (cons "accept" "*/*")) (30 (cons "accept" "application/dns-message"))
+      (31 (cons "accept-encoding" "gzip, deflate, br")) (32 (cons "accept-ranges" "bytes"))
+      (33 (cons "access-control-allow-headers" "cache-control"))
+      (34 (cons "access-control-allow-headers" "content-type"))
+      (35 (cons "access-control-allow-origin" "*"))
+      (36 (cons "cache-control" "max-age=0")) (37 (cons "cache-control" "max-age=2592000"))
+      (38 (cons "cache-control" "max-age=604800")) (39 (cons "cache-control" "no-cache"))
+      (40 (cons "cache-control" "no-store")) (41 (cons "cache-control" "public, max-age=31536000"))
+      (42 (cons "content-encoding" "br")) (43 (cons "content-encoding" "gzip"))
+      (44 (cons "content-type" "application/dns-message"))
+      (45 (cons "content-type" "application/javascript"))
+      (46 (cons "content-type" "application/json"))
+      (47 (cons "content-type" "application/x-www-form-urlencoded"))
+      (48 (cons "content-type" "image/gif")) (49 (cons "content-type" "image/jpeg"))
+      (otherwise nil)))
+
+  ;; Look up RFC 9204 Appendix A static table entry 50..98.
+  (def- qpack-static-hi ((idx i64)) -> (? (pair str str))
+    (case idx
+      (50 (cons "content-type" "image/png"))
+      (51 (cons "content-type" "text/css"))
+      (52 (cons "content-type" "text/html; charset=utf-8"))
+      (53 (cons "content-type" "text/plain"))
+      (54 (cons "content-type" "text/plain;charset=utf-8"))
+      (55 (cons "range" "bytes=0-")) (56 (cons "strict-transport-security" "max-age=31536000"))
+      (57 (cons "strict-transport-security" "max-age=31536000; includesubdomains"))
+      (58 (cons "strict-transport-security" "max-age=31536000; includesubdomains; preload"))
+      (59 (cons "vary" "accept-encoding")) (60 (cons "vary" "origin"))
+      (61 (cons "x-content-type-options" "nosniff")) (62 (cons "x-xss-protection" "1; mode=block"))
+      (63 (cons ":status" "100")) (64 (cons ":status" "204")) (65 (cons ":status" "206"))
+      (66 (cons ":status" "302")) (67 (cons ":status" "400")) (68 (cons ":status" "403"))
+      (69 (cons ":status" "421")) (70 (cons ":status" "425")) (71 (cons ":status" "500"))
+      (72 (cons "accept-language" "")) (73 (cons "access-control-allow-credentials" "FALSE"))
+      (74 (cons "access-control-allow-credentials" "TRUE"))
+      (75 (cons "access-control-allow-headers" "*"))
+      (76 (cons "access-control-allow-methods" "get"))
+      (77 (cons "access-control-allow-methods" "get, post, options"))
+      (78 (cons "access-control-allow-methods" "options"))
+      (79 (cons "access-control-expose-headers" "content-length"))
+      (80 (cons "access-control-request-headers" "content-type"))
+      (81 (cons "access-control-request-method" "get"))
+      (82 (cons "access-control-request-method" "post"))
+      (83 (cons "alt-svc" "clear")) (84 (cons "authorization" ""))
+      (85 (cons "content-security-policy" "script-src 'none'; object-src 'none'; base-uri 'none'"))
+      (86 (cons "early-data" "1")) (87 (cons "expect-ct" "")) (88 (cons "forwarded" ""))
+      (89 (cons "if-range" "")) (90 (cons "origin" "")) (91 (cons "purpose" "prefetch"))
+      (92 (cons "server" "")) (93 (cons "timing-allow-origin" "*"))
+      (94 (cons "upgrade-insecure-requests" "1")) (95 (cons "user-agent" ""))
+      (96 (cons "x-forwarded-for" "")) (97 (cons "x-frame-options" "deny"))
+      (98 (cons "x-frame-options" "sameorigin"))
+      (otherwise nil)))
+
+  ;; Look up RFC 9204 static table entry by index 0..98.
+  (def os-net-h3-qpack-static-get ((idx i64)) -> (? (pair str str))
+    (cond
+      ((or (fx< idx 0) (fx> idx 98)) nil)
+      ((fx< idx 50) (qpack-static-lo idx))
+      (t (qpack-static-hi idx))))
+
+  ;; Decode an RFC 7541 / RFC 9204 prefix integer with prefix-bits in 1..8 starting at off.
+  (def- decode-pref-int-cont ((s str) (off i64) (n i64) (val i64) (shift i64))
+    -> (? (pair i64 i64))
+    (if (or (fx>= off n) (fx> shift 28))
+      nil
+      (let* ((b (byte s off))
+             (nv (fx+ val (fxshl (fxand b 127) shift))))
+        (if (fx= (fxand b 128) 0)
+          (cons nv (fx+ off 1))
+          (decode-pref-int-cont s (fx+ off 1) n nv (fx+ shift 7))))))
+
+  ;; Decode prefix integer at off with prefix mask (2^bits - 1).
+  (def- decode-pref-int ((s str) (off i64) (mask i64)) -> (? (pair i64 i64))
+    (let ((n (len s)))
+      (if (fx>= off n)
+        nil
+        (let ((v (fxand (byte s off) mask)))
+          (if (fx< v mask)
+            (cons v (fx+ off 1))
+            (decode-pref-int-cont s (fx+ off 1) n mask 0))))))
+
+  ;; Append RFC 7541 / RFC 9204 prefix integer continuation bytes to sb.
+  (def- push-pref-int-cont ((sb !strbuf) (rem i64)) -> !strbuf
+    (if (fx< rem 128)
+      (strbuf-push-byte! sb rem)
+      (let (((s1 !strbuf) (strbuf-push-byte! sb (fxor 128 (fxand rem 127)))))
+        (push-pref-int-cont s1 (fxshr rem 7)))))
+
+  ;; Append prefix integer with leading tag bits and prefix mask to sb.
+  (def- push-pref-int ((sb !strbuf) (tag i64) (mask i64) (val i64)) -> !strbuf
+    (if (fx< val mask)
+      (strbuf-push-byte! sb (fxor tag val))
+      (let (((s1 !strbuf) (strbuf-push-byte! sb (fxor tag mask))))
+        (push-pref-int-cont s1 (fx- val mask)))))
+
+  ;; Validate an HTTP/3 header name (pseudo-header or lowercase RFC 9110 token) and field value.
+  (def- h3-header-valid-p ((name str) (val str)) -> bool
+    (let ((n-ok (or (equal name ":status") (equal name ":method") (equal name ":scheme")
+                    (equal name ":authority") (equal name ":path")
+                    (url/os-net-http-token-p name))))
+      (and n-ok (url/os-net-http-field-value-p val))))
+
+  ;; Decode a non-Huffman QPACK string literal (mask 127 for 7-bit or 7 for 3-bit name prefix).
+  (def- decode-qpack-str ((s str) (off i64) (h-bit i64) (mask i64)) -> (res/Result (pair str i64) str)
+    (let ((n (len s)))
+      (cond
+        ((fx>= off n) (res/Err (abi/net-err-proto)))
+        ((not (fx= (fxand (byte s off) h-bit) 0))
+         (res/Err (abi/net-err-proto)))
+        (t
+         (let ((lp (decode-pref-int s off mask)))
+           (if (null lp)
+             (res/Err (abi/net-err-proto))
+             (let* ((slen (car lp))
+                    (st (cdr lp))
+                    (en (fx+ st slen)))
+               (if (or (fx< slen 0) (fx> en n))
+                 (res/Err (abi/net-err-proto))
+                 (res/Ok (cons (sub s st en) en))))))))))
+
+  ;; Loop decoding static-only QPACK field lines in block[off..n).
+  (def- qpack-decode-loop ((block str) (off i64) (n i64) (cnt i64)
+                           (acc (list (pair str str)))) -> (res/Result (list (pair str str)) str)
+    (cond
+      ((fx>= off n) (res/Ok (reverse acc)))
+      ((fx>= cnt (H3-MAX-HEADERS)) (res/Err (abi/net-err-proto)))
+      (t
+       (let ((b (byte block off)))
+         (cond
+           ;; Indexed field line: 1 T idx(6+); static requires T=1 (bit 6 = 64).
+           ((not (fx= (fxand b 128) 0))
+            (if (fx= (fxand b 64) 0)
+              (res/Err (abi/net-err-proto))
+              (let ((ip (decode-pref-int block off 63)))
+                (if (null ip)
+                  (res/Err (abi/net-err-proto))
+                  (let ((ent (os-net-h3-qpack-static-get (car ip))))
+                    (if (null ent)
+                      (res/Err (abi/net-err-proto))
+                      (qpack-decode-loop block (cdr ip) n (fx+ cnt 1) (cons ent acc))))))))
+           ;; Literal field line with name reference: 0 1 N T idx(4+); static requires T=1 (bit 4 = 16).
+           ((fx= (fxand b 192) 64)
+            (if (fx= (fxand b 16) 0)
+              (res/Err (abi/net-err-proto))
+              (let ((ip (decode-pref-int block off 15)))
+                (if (null ip)
+                  (res/Err (abi/net-err-proto))
+                  (let ((ent (os-net-h3-qpack-static-get (car ip))))
+                    (if (null ent)
+                      (res/Err (abi/net-err-proto))
+                      (match (decode-qpack-str block (cdr ip) 128 127)
+                        ((res/Err e) (res/Err e))
+                        ((res/Ok vp)
+                         (if (not (h3-header-valid-p (car ent) (car vp)))
+                           (res/Err (abi/net-err-proto))
+                           (qpack-decode-loop block (cdr vp) n (fx+ cnt 1)
+                                              (cons (cons (car ent) (car vp)) acc)))))))))))
+           ;; Literal field line with literal name: 0 0 1 N H len(3+).
+           ((fx= (fxand b 224) 32)
+            (match (decode-qpack-str block off 8 7)
+              ((res/Err e) (res/Err e))
+              ((res/Ok np)
+               (match (decode-qpack-str block (cdr np) 128 127)
+                 ((res/Err e) (res/Err e))
+                 ((res/Ok vp)
+                  (if (not (h3-header-valid-p (car np) (car vp)))
+                    (res/Err (abi/net-err-proto))
+                    (qpack-decode-loop block (cdr vp) n (fx+ cnt 1)
+                                       (cons (cons (car np) (car vp)) acc))))))))
+           ;; Dynamic post-base representations (0001xxxx / 0000xxxx) are forbidden in static-only QPACK.
+           (t (res/Err (abi/net-err-proto))))))))
+
+  ;; Decode a static-only QPACK header block; rejects Required Insert Count > 0 or Delta Base != 0.
+  (def os-net-h3-qpack-decode-static ((block str)) -> (res/Result (list (pair str str)) str)
+    (let ((n (len block)))
+      (cond
+        ((or (fx< n 2) (fx> n (H3-MAX-HEADER-BLOCK-BYTES))) (res/Err (abi/net-err-proto)))
+        (t
+         (let ((ric (decode-pref-int block 0 255)))
+           (if (or (null ric) (not (fx= (car ric) 0)))
+             (res/Err (abi/net-err-proto))
+             (let ((db (decode-pref-int block (cdr ric) 127)))
+               (if (or (null db) (not (fx= (car db) 0)))
+                 (res/Err (abi/net-err-proto))
+                 (qpack-decode-loop block (cdr db) n 0 nil)))))))))
+
+  ;; Search static table for exact (name . val) match; returns index 0..98 or -1.
+  (def- find-static-exact ((name str) (val str) (i i64)) -> i64
+    (if (fx> i 98)
+      -1
+      (let ((e (os-net-h3-qpack-static-get i)))
+        (if (and (not (null e)) (equal (car e) name) (equal (cdr e) val))
+          i
+          (find-static-exact name val (fx+ i 1))))))
+
+  ;; Encode header list into a static-only QPACK field section (RIC=0, Delta Base=0).
+  (def- qpack-encode-loop ((hs (list (pair str str))) (sb !strbuf)) -> str
+    (if (null hs)
+      (strbuf-to-str sb)
+      (let* ((h (car hs))
+             (k (car h))
+             (v (cdr h))
+             (si (find-static-exact k v 0)))
+        (if (fx>= si 0)
+          (qpack-encode-loop (cdr hs) (push-pref-int sb 192 63 si))
+          (let* (((s1 !strbuf) (push-pref-int sb 32 7 (len k)))
+                 ((s2 !strbuf) (strbuf-push-str! s1 k))
+                 ((s3 !strbuf) (push-pref-int s2 0 127 (len v)))
+                 ((s4 !strbuf) (strbuf-push-str! s3 v)))
+            (qpack-encode-loop (cdr hs) s4))))))
+
+  ;; Encode a list of validated HTTP/3 headers using static-only QPACK (RIC=0, Delta Base=0).
+  (def os-net-h3-qpack-encode-static ((hs (list (pair str str)))) -> (res/Result str str)
+    (if (fx> (length hs) (H3-MAX-HEADERS))
+      (res/Err "ERR_SIZE")
+      (let* (((sb !strbuf) (strbuf-new 64))
+             ((s1 !strbuf) (strbuf-push-byte! sb 0))
+             ((s2 !strbuf) (strbuf-push-byte! s1 0))
+             (out (qpack-encode-loop hs s2)))
+        (if (fx> (len out) (H3-MAX-HEADER-BLOCK-BYTES))
+          (res/Err "ERR_SIZE")
+          (res/Ok out)))))
+
+  ;; ---------------------------------------------------------------------------
+  ;; 4. HTTP/3 Frame Codec & Zero-Buffer Incremental Unknown-Frame Skipper
+  ;; ---------------------------------------------------------------------------
+
+  ;; True iff frame-type is a reserved HTTP/2 frame type forbidden in HTTP/3 (0x02, 0x06, 0x08, 0x09).
+  (def os-net-h3-frame-reserved-p ((ft i64)) -> bool
+    (or (fx= ft 2) (fx= ft 6) (fx= ft 8) (fx= ft 9)))
+
+  ;; Encode one HTTP/3 frame (VLQ type || VLQ len || payload).
+  (def os-net-h3-encode-frame ((ft i64) (payload str)) -> (res/Result str str)
+    (match (os-net-h3-vlq-encode ft)
+      ((res/Err e) (res/Err e))
+      ((res/Ok ft-b)
+       (match (os-net-h3-vlq-encode (len payload))
+         ((res/Err e) (res/Err e))
+         ((res/Ok len-b) (res/Ok (cat ft-b len-b payload)))))))
+
+  ;; Encode client static-only SETTINGS frame (QPACK_MAX_TABLE=0, QPACK_BLOCKED=0, MAX_FIELD=65536).
+  (def os-net-h3-encode-settings-static () -> (res/Result str str)
+    (let* (((sb !strbuf) (strbuf-new 4))
+           ((s1 !strbuf) (strbuf-push-byte! sb 1))
+           ((s2 !strbuf) (strbuf-push-byte! s1 0))
+           ((s3 !strbuf) (strbuf-push-byte! s2 7))
+           ((s4 !strbuf) (strbuf-push-byte! s3 0))
+           (p1 (strbuf-to-str s4))
+           (id6 (os-net-h3-vlq-encode (H3-SET-MAX-FIELD-SECTION)))
+           (v6 (os-net-h3-vlq-encode (H3-MAX-HEADER-BLOCK-BYTES))))
+      (match id6
+        ((res/Err e) (res/Err e))
+        ((res/Ok k6)
+         (match v6
+           ((res/Err e) (res/Err e))
+           ((res/Ok val6) (os-net-h3-encode-frame (H3-FRAME-SETTINGS) (cat p1 k6 val6))))))))
+
+  ;; Encode a GOAWAY frame carrying client stream-id.
+  (def os-net-h3-encode-goaway ((stream-id i64)) -> (res/Result str str)
+    (match (os-net-h3-vlq-encode stream-id)
+      ((res/Err e) (res/Err e))
+      ((res/Ok body) (os-net-h3-encode-frame (H3-FRAME-GOAWAY) body))))
+
+  ;; Parse SETTINGS key/value VLQ pairs from payload, rejecting reserved H2 settings (2, 3, 4, 5).
+  (def- parse-settings-loop ((payload str) (off i64) (n i64)
+                             (acc (list (pair i64 i64)))) -> (res/Result (list (pair i64 i64)) str)
+    (if (fx>= off n)
+      (res/Ok (reverse acc))
+      (let ((kp (os-net-h3-vlq-decode payload off)))
+        (if (null kp)
+          (res/Err (abi/net-err-proto))
+          (let ((k (car kp))
+                (vp (os-net-h3-vlq-decode payload (cdr kp))))
+            (if (or (null vp) (and (fx>= k 2) (fx<= k 5)))
+              (res/Err (abi/net-err-proto))
+              (parse-settings-loop payload (cdr vp) n (cons (cons k (car vp)) acc))))))))
+
+  ;; Create a fresh incremental HTTP/3 frame reader with zero-buffer unknown-frame skipper.
+  (def os-net-h3-skipper-new () -> H3FrameSkipper
+    (make-h3frameskipper 0 ""))
+
+  ;; Parse complete frames from skipper state, skipping permitted unknown frames byte-by-byte
+  ;; with ZERO buffering of the declared frame length!
+  (def- skipper-loop ((sk H3FrameSkipper) (acc-rev (list H3Frame)))
+    -> (res/Result (pair H3FrameSkipper (list H3Frame)) str)
+    (let* ((srem (h3frameskipper-skip-rem sk))
+           (buf (h3frameskipper-buf sk))
+           (blen (len buf)))
+      (cond
+        ((fx> srem 0)
+         (if (fx= blen 0)
+           (res/Ok (cons sk (reverse acc-rev)))
+           (let* ((drop (if (fx< blen srem) blen srem))
+                  (rest (sub buf drop blen)))
+             (skipper-loop (make-h3frameskipper (fx- srem drop) rest) acc-rev))))
+        ((fx= blen 0) (res/Ok (cons sk (reverse acc-rev))))
+        (t
+         (let ((ftp (os-net-h3-vlq-decode buf 0)))
+           (if (null ftp)
+             (res/Ok (cons sk (reverse acc-rev)))
+             (let* ((ft (car ftp))
+                    (lp (os-net-h3-vlq-decode buf (cdr ftp))))
+               (if (null lp)
+                 (res/Ok (cons sk (reverse acc-rev)))
+                 (let ((flen (car lp))
+                       (hdr-len (cdr lp)))
+                   (cond
+                     ((os-net-h3-frame-reserved-p ft) (res/Err (abi/net-err-proto)))
+                     ((fx= ft (H3-FRAME-PUSH-PROMISE)) (res/Err (abi/net-err-proto)))
+                     ((or (fx= ft (H3-FRAME-DATA)) (fx= ft (H3-FRAME-HEADERS))
+                          (fx= ft (H3-FRAME-SETTINGS)) (fx= ft (H3-FRAME-GOAWAY))
+                          (fx= ft (H3-FRAME-CANCEL-PUSH)))
+                      (cond
+                        ((and (fx= ft (H3-FRAME-HEADERS)) (fx> flen (H3-MAX-HEADER-BLOCK-BYTES)))
+                         (res/Err (abi/net-err-proto)))
+                        ((fx< blen (fx+ hdr-len flen))
+                         (res/Ok (cons sk (reverse acc-rev))))
+                        (t
+                         (let* ((pl (sub buf hdr-len (fx+ hdr-len flen)))
+                                (rest (sub buf (fx+ hdr-len flen) blen))
+                                (sk2 (make-h3frameskipper 0 rest)))
+                           (cond
+                             ((fx= ft (H3-FRAME-DATA))
+                              (skipper-loop sk2 (cons (H3FrmData pl) acc-rev)))
+                             ((fx= ft (H3-FRAME-HEADERS))
+                              (skipper-loop sk2 (cons (H3FrmHeaders pl) acc-rev)))
+                             ((fx= ft (H3-FRAME-SETTINGS))
+                              (match (parse-settings-loop pl 0 (len pl) nil)
+                                ((res/Err e) (res/Err e))
+                                ((res/Ok ps) (skipper-loop sk2 (cons (H3FrmSettings ps) acc-rev)))))
+                             ((fx= ft (H3-FRAME-GOAWAY))
+                              (let ((gp (os-net-h3-vlq-decode pl 0)))
+                                (if (or (null gp) (not (fx= (cdr gp) (len pl))))
+                                  (res/Err (abi/net-err-proto))
+                                  (skipper-loop sk2 (cons (H3FrmGoaway (car gp)) acc-rev)))))
+                             (t
+                              (let ((cp (os-net-h3-vlq-decode pl 0)))
+                                (if (or (null cp) (not (fx= (cdr cp) (len pl))))
+                                  (res/Err (abi/net-err-proto))
+                                  (skipper-loop sk2 (cons (H3FrmCancelPush (car cp)) acc-rev))))))))))
+                     ;; Permitted unknown/GREASE frame: skip byte-by-byte without buffering flen!
+                     (t
+                      (let* ((avail (fx- blen hdr-len))
+                             (drop (if (fx< avail flen) avail flen))
+                             (rest (sub buf (fx+ hdr-len drop) blen))
+                             (rem2 (fx- flen drop)))
+                        (skipper-loop (make-h3frameskipper rem2 rest)
+                                      (cons (H3FrmUnknownSkipped ft flen) acc-rev))))))))))))))
+
+  ;; Feed bytes into H3FrameSkipper, decoding known frames and incrementally skipping unknown ones.
+  (def os-net-h3-skipper-feed ((sk H3FrameSkipper) (bytes str))
+    -> (res/Result (pair H3FrameSkipper (list H3Frame)) str)
+    (let ((srem (h3frameskipper-skip-rem sk))
+          (blen (len bytes)))
+      (if (and (fx> srem 0) (fx= (len (h3frameskipper-buf sk)) 0))
+        (if (fx<= blen srem)
+          (res/Ok (cons (make-h3frameskipper (fx- srem blen) "") nil))
+          (skipper-loop (make-h3frameskipper 0 (sub bytes srem blen)) nil))
+        (skipper-loop (make-h3frameskipper srem (cat (h3frameskipper-buf sk) bytes)) nil))))
+
+  ;; ---------------------------------------------------------------------------
+  ;; 5. Connection, Critical Uni-Stream, GOAWAY & Request-Stream State Machine
+  ;; ---------------------------------------------------------------------------
+
+  ;; Initialize a fresh HTTP/3 client connection with max-conns K7 budget (1 slot for conn).
+  (def os-net-h3-conn-new ((max-conns i64)) -> H3ConnState
+    (make-h3connstate -1 -1 -1 nil 0 -1 0 max-conns 0 0 (map)))
+
+  ;; Register an incoming peer unidirectional stream type: enforces singleton critical streams
+  ;; (0x00 control, 0x02 QPACK enc, 0x03 QPACK dec) and MAX-H3-PEER-UNKNOWN-UNI = 4.
+  (def os-net-h3-on-peer-uni-open ((st H3ConnState) (stream-id i64) (uni-type i64))
+    -> (res/Result H3ConnState str)
+    (cond
+      ((fx= uni-type (H3-UNI-PUSH)) (res/Err (abi/net-err-proto)))
+      ((fx= uni-type (H3-UNI-CONTROL))
+       (if (fx>= (h3connstate-peer-ctrl-id st) 0)
+         (res/Err (abi/net-err-proto))
+         (res/Ok (make-h3connstate stream-id (h3connstate-peer-qenc-id st) (h3connstate-peer-qdec-id st)
+                                   (h3connstate-peer-settings-seen st)
+                                   (h3connstate-peer-unknown-uni-count st)
+                                   (h3connstate-goaway-id st) (h3connstate-next-client-stream-id st)
+                                   (h3connstate-max-conns st) (h3connstate-active-stream-slots st)
+                                   (h3connstate-held-storage-bytes st) (h3connstate-streams st)))))
+      ((fx= uni-type (H3-UNI-QPACK-ENC))
+       (if (fx>= (h3connstate-peer-qenc-id st) 0)
+         (res/Err (abi/net-err-proto))
+         (res/Ok (make-h3connstate (h3connstate-peer-ctrl-id st) stream-id (h3connstate-peer-qdec-id st)
+                                   (h3connstate-peer-settings-seen st)
+                                   (h3connstate-peer-unknown-uni-count st)
+                                   (h3connstate-goaway-id st) (h3connstate-next-client-stream-id st)
+                                   (h3connstate-max-conns st) (h3connstate-active-stream-slots st)
+                                   (h3connstate-held-storage-bytes st) (h3connstate-streams st)))))
+      ((fx= uni-type (H3-UNI-QPACK-DEC))
+       (if (fx>= (h3connstate-peer-qdec-id st) 0)
+         (res/Err (abi/net-err-proto))
+         (res/Ok (make-h3connstate (h3connstate-peer-ctrl-id st) (h3connstate-peer-qenc-id st) stream-id
+                                   (h3connstate-peer-settings-seen st)
+                                   (h3connstate-peer-unknown-uni-count st)
+                                   (h3connstate-goaway-id st) (h3connstate-next-client-stream-id st)
+                                   (h3connstate-max-conns st) (h3connstate-active-stream-slots st)
+                                   (h3connstate-held-storage-bytes st) (h3connstate-streams st)))))
+      (t
+       (if (fx>= (h3connstate-peer-unknown-uni-count st) (H3-MAX-PEER-UNKNOWN-UNI))
+         (res/Err "ERR_LIMIT")
+         (res/Ok (make-h3connstate (h3connstate-peer-ctrl-id st) (h3connstate-peer-qenc-id st)
+                                   (h3connstate-peer-qdec-id st) (h3connstate-peer-settings-seen st)
+                                   (fx+ (h3connstate-peer-unknown-uni-count st) 1)
+                                   (h3connstate-goaway-id st) (h3connstate-next-client-stream-id st)
+                                   (h3connstate-max-conns st) (h3connstate-active-stream-slots st)
+                                   (h3connstate-held-storage-bytes st) (h3connstate-streams st)))))))
+
+  ;; Handle closure/reset of a peer unidirectional stream: closing any critical stream fails closed.
+  (def os-net-h3-on-peer-uni-close ((st H3ConnState) (stream-id i64)) -> (res/Result H3ConnState str)
+    (if (or (fx= stream-id (h3connstate-peer-ctrl-id st))
+            (fx= stream-id (h3connstate-peer-qenc-id st))
+            (fx= stream-id (h3connstate-peer-qdec-id st)))
+      (res/Err (abi/net-err-proto))
+      (res/Ok st)))
+
+  ;; Mark all active streams with stream_id >= goaway-id non-deliverable WITHOUT releasing credits!
+  (def- mark-goaway-streams-loop ((ks (list i64)) (sm (map i64 H3StreamEntry))
+                                  (gid i64)) -> (map i64 H3StreamEntry)
+    (if (null ks)
+      sm
+      (let* ((k (car ks))
+             (e (get sm k)))
+        (if (fx>= k gid)
+          (let ((e2 (make-h3streamentry k (h3streamentry-phase e) nil
+                                        (h3streamentry-worker-retired e)
+                                        (h3streamentry-transport-retired e)
+                                        (h3streamentry-storage-bytes e)
+                                        (h3streamentry-interim-count e)
+                                        (h3streamentry-final-status e)
+                                        (h3streamentry-headers e)
+                                        (h3streamentry-trailers e))))
+            (mark-goaway-streams-loop (cdr ks) (put sm k e2) gid))
+          (mark-goaway-streams-loop (cdr ks) sm gid)))))
+
+  ;; Process one frame received on the peer's HTTP/3 control stream.
+  ;; Requires unique first SETTINGS; validates client-stream-ID monotonic GOAWAY; rejects DATA/HEADERS.
+  (def os-net-h3-on-ctrl-frame ((st H3ConnState) (frm H3Frame)) -> (res/Result H3ConnState str)
+    (match frm
+      ((H3FrmSettings _ps)
+       (if (h3connstate-peer-settings-seen st)
+         (res/Err (abi/net-err-proto))
+         (res/Ok (make-h3connstate (h3connstate-peer-ctrl-id st) (h3connstate-peer-qenc-id st)
+                                   (h3connstate-peer-qdec-id st) t
+                                   (h3connstate-peer-unknown-uni-count st)
+                                   (h3connstate-goaway-id st) (h3connstate-next-client-stream-id st)
+                                   (h3connstate-max-conns st) (h3connstate-active-stream-slots st)
+                                   (h3connstate-held-storage-bytes st) (h3connstate-streams st)))))
+      ((H3FrmGoaway gid)
+       (let ((prev (h3connstate-goaway-id st)))
+         (cond
+           ((not (h3connstate-peer-settings-seen st)) (res/Err (abi/net-err-proto)))
+           ((or (fx< gid 0) (not (fx= (fxand gid 3) 0))) (res/Err (abi/net-err-proto)))
+           ((and (fx>= prev 0) (fx> gid prev)) (res/Err (abi/net-err-proto)))
+           (t
+            (let ((sm2 (mark-goaway-streams-loop (map-keys (h3connstate-streams st))
+                                                 (h3connstate-streams st) gid)))
+              (res/Ok (make-h3connstate (h3connstate-peer-ctrl-id st) (h3connstate-peer-qenc-id st)
+                                        (h3connstate-peer-qdec-id st) t
+                                        (h3connstate-peer-unknown-uni-count st)
+                                        gid (h3connstate-next-client-stream-id st)
+                                        (h3connstate-max-conns st) (h3connstate-active-stream-slots st)
+                                        (h3connstate-held-storage-bytes st) sm2)))))))
+      ((H3FrmCancelPush _pid)
+       (if (not (h3connstate-peer-settings-seen st)) (res/Err (abi/net-err-proto)) (res/Ok st)))
+      ((H3FrmUnknownSkipped _ft _len)
+       (if (not (h3connstate-peer-settings-seen st)) (res/Err (abi/net-err-proto)) (res/Ok st)))
+      (_ (res/Err (abi/net-err-proto)))))
+
+  ;; Admit a new client bidirectional request stream (1 K7 slot for conn + 1 per active stream).
+  ;; Refuses admission if GOAWAY cutoff reached or K7 max-conns budget is full.
+  (def os-net-h3-admit-stream ((st H3ConnState) (storage-bytes i64))
+    -> (res/Result (pair H3ConnState i64) str)
+    (let* ((sid (h3connstate-next-client-stream-id st))
+           (gid (h3connstate-goaway-id st))
+           (used-slots (fx+ 1 (h3connstate-active-stream-slots st))))
+      (cond
+        ((and (fx>= gid 0) (fx>= sid gid)) (res/Err "ERR_STATE"))
+        ((fx>= used-slots (h3connstate-max-conns st)) (res/Err "ERR_LIMIT"))
+        (t
+         (let* ((ent (make-h3streamentry sid (H3-PHASE-INIT) t nil nil storage-bytes 0 0 nil nil))
+                (st2 (make-h3connstate (h3connstate-peer-ctrl-id st) (h3connstate-peer-qenc-id st)
+                                       (h3connstate-peer-qdec-id st) (h3connstate-peer-settings-seen st)
+                                       (h3connstate-peer-unknown-uni-count st)
+                                       gid (fx+ sid 4) (h3connstate-max-conns st)
+                                       (fx+ (h3connstate-active-stream-slots st) 1)
+                                       (fx+ (h3connstate-held-storage-bytes st) storage-bytes)
+                                       (put (h3connstate-streams st) sid ent))))
+           (res/Ok (cons st2 sid)))))))
+
+  ;; Parse 3-digit ASCII HTTP status code from :status pseudo-header value, or -1 if invalid.
+  (def- parse-status-code ((s str)) -> i64
+    (if (not (fx= (len s) 3))
+      -1
+      (let ((d0 (fx- (byte s 0) 48)) (d1 (fx- (byte s 1) 48)) (d2 (fx- (byte s 2) 48)))
+        (if (and (fx>= d0 1) (fx<= d0 5) (fx>= d1 0) (fx<= d1 9) (fx>= d2 0) (fx<= d2 9))
+          (fx+ (fx* d0 100) (fx+ (fx* d1 10) d2))
+          -1))))
+
+  ;; Extract :status from decoded QPACK header list, returning -1 if missing or invalid.
+  (def- find-status-hdr ((hs (list (pair str str)))) -> i64
+    (cond
+      ((null hs) -1)
+      ((equal (car (car hs)) ":status") (parse-status-code (cdr (car hs))))
+      (t (find-status-hdr (cdr hs)))))
+
+  ;; Process one frame on an active request/response stream: enforces interim 1xx -> final -> DATA -> trailers.
+  (def os-net-h3-on-req-frame ((st H3ConnState) (sid i64) (frm H3Frame))
+    -> (res/Result H3ConnState str)
+    (if (not (has (h3connstate-streams st) sid))
+      (res/Err "ERR_STATE")
+      (let* ((e (get (h3connstate-streams st) sid))
+             (ph (h3streamentry-phase e)))
+        (match frm
+          ((H3FrmHeaders blk)
+           (match (os-net-h3-qpack-decode-static blk)
+             ((res/Err err) (res/Err err))
+             ((res/Ok hs)
+              (cond
+                ((fx= ph (H3-PHASE-INIT))
+                 (let ((code (find-status-hdr hs)))
+                   (cond
+                     ((fx< code 100) (res/Err (abi/net-err-proto)))
+                     ((fx< code 200)
+                      (let ((e2 (make-h3streamentry sid (H3-PHASE-INIT) (h3streamentry-deliverable e)
+                                                    (h3streamentry-worker-retired e)
+                                                    (h3streamentry-transport-retired e)
+                                                    (h3streamentry-storage-bytes e)
+                                                    (fx+ (h3streamentry-interim-count e) 1)
+                                                    0 nil nil)))
+                        (res/Ok (make-h3connstate (h3connstate-peer-ctrl-id st)
+                                                  (h3connstate-peer-qenc-id st)
+                                                  (h3connstate-peer-qdec-id st)
+                                                  (h3connstate-peer-settings-seen st)
+                                                  (h3connstate-peer-unknown-uni-count st)
+                                                  (h3connstate-goaway-id st)
+                                                  (h3connstate-next-client-stream-id st)
+                                                  (h3connstate-max-conns st)
+                                                  (h3connstate-active-stream-slots st)
+                                                  (h3connstate-held-storage-bytes st)
+                                                  (put (h3connstate-streams st) sid e2)))))
+                     (t
+                      (let ((e2 (make-h3streamentry sid (H3-PHASE-FINAL-HEAD)
+                                                    (h3streamentry-deliverable e)
+                                                    (h3streamentry-worker-retired e)
+                                                    (h3streamentry-transport-retired e)
+                                                    (h3streamentry-storage-bytes e)
+                                                    (h3streamentry-interim-count e)
+                                                    code hs nil)))
+                        (res/Ok (make-h3connstate (h3connstate-peer-ctrl-id st)
+                                                  (h3connstate-peer-qenc-id st)
+                                                  (h3connstate-peer-qdec-id st)
+                                                  (h3connstate-peer-settings-seen st)
+                                                  (h3connstate-peer-unknown-uni-count st)
+                                                  (h3connstate-goaway-id st)
+                                                  (h3connstate-next-client-stream-id st)
+                                                  (h3connstate-max-conns st)
+                                                  (h3connstate-active-stream-slots st)
+                                                  (h3connstate-held-storage-bytes st)
+                                                  (put (h3connstate-streams st) sid e2))))))))
+                ((or (fx= ph (H3-PHASE-FINAL-HEAD)) (fx= ph (H3-PHASE-DATA)))
+                 (let ((e2 (make-h3streamentry sid (H3-PHASE-TRAILERS) (h3streamentry-deliverable e)
+                                               (h3streamentry-worker-retired e)
+                                               (h3streamentry-transport-retired e)
+                                               (h3streamentry-storage-bytes e)
+                                               (h3streamentry-interim-count e)
+                                               (h3streamentry-final-status e)
+                                               (h3streamentry-headers e) hs)))
+                   (res/Ok (make-h3connstate (h3connstate-peer-ctrl-id st)
+                                             (h3connstate-peer-qenc-id st)
+                                             (h3connstate-peer-qdec-id st)
+                                             (h3connstate-peer-settings-seen st)
+                                             (h3connstate-peer-unknown-uni-count st)
+                                             (h3connstate-goaway-id st)
+                                             (h3connstate-next-client-stream-id st)
+                                             (h3connstate-max-conns st)
+                                             (h3connstate-active-stream-slots st)
+                                             (h3connstate-held-storage-bytes st)
+                                             (put (h3connstate-streams st) sid e2)))))
+                (t (res/Err (abi/net-err-proto)))))))
+          ((H3FrmData _pl)
+           (if (or (fx= ph (H3-PHASE-FINAL-HEAD)) (fx= ph (H3-PHASE-DATA)))
+             (let ((e2 (make-h3streamentry sid (H3-PHASE-DATA) (h3streamentry-deliverable e)
+                                           (h3streamentry-worker-retired e)
+                                           (h3streamentry-transport-retired e)
+                                           (h3streamentry-storage-bytes e)
+                                           (h3streamentry-interim-count e)
+                                           (h3streamentry-final-status e)
+                                           (h3streamentry-headers e)
+                                           (h3streamentry-trailers e))))
+               (res/Ok (make-h3connstate (h3connstate-peer-ctrl-id st) (h3connstate-peer-qenc-id st)
+                                         (h3connstate-peer-qdec-id st) (h3connstate-peer-settings-seen st)
+                                         (h3connstate-peer-unknown-uni-count st)
+                                         (h3connstate-goaway-id st) (h3connstate-next-client-stream-id st)
+                                         (h3connstate-max-conns st) (h3connstate-active-stream-slots st)
+                                         (h3connstate-held-storage-bytes st)
+                                         (put (h3connstate-streams st) sid e2))))
+             (res/Err (abi/net-err-proto))))
+          ((H3FrmUnknownSkipped _ft _len) (res/Ok st))
+          (_ (res/Err (abi/net-err-proto)))))))
+
+  ;; Release K7 stream slot and held storage ONLY when BOTH worker AND transport confirm retirement.
+  (def- maybe-finish-retire ((st H3ConnState) (sid i64) (e H3StreamEntry)) -> H3ConnState
+    (if (and (h3streamentry-worker-retired e) (h3streamentry-transport-retired e))
+      (make-h3connstate (h3connstate-peer-ctrl-id st) (h3connstate-peer-qenc-id st)
+                        (h3connstate-peer-qdec-id st) (h3connstate-peer-settings-seen st)
+                        (h3connstate-peer-unknown-uni-count st) (h3connstate-goaway-id st)
+                        (h3connstate-next-client-stream-id st) (h3connstate-max-conns st)
+                        (fx- (h3connstate-active-stream-slots st) 1)
+                        (fx- (h3connstate-held-storage-bytes st) (h3streamentry-storage-bytes e))
+                        (del (h3connstate-streams st) sid))
+      (make-h3connstate (h3connstate-peer-ctrl-id st) (h3connstate-peer-qenc-id st)
+                        (h3connstate-peer-qdec-id st) (h3connstate-peer-settings-seen st)
+                        (h3connstate-peer-unknown-uni-count st) (h3connstate-goaway-id st)
+                        (h3connstate-next-client-stream-id st) (h3connstate-max-conns st)
+                        (h3connstate-active-stream-slots st) (h3connstate-held-storage-bytes st)
+                        (put (h3connstate-streams st) sid e))))
+
+  ;; Confirm worker retirement for stream sid (holds K7 credits until transport also retires).
+  (def os-net-h3-retire-worker ((st H3ConnState) (sid i64)) -> H3ConnState
+    (if (not (has (h3connstate-streams st) sid))
+      st
+      (let* ((e (get (h3connstate-streams st) sid))
+             (e2 (make-h3streamentry sid (H3-PHASE-DONE) nil t
+                                     (h3streamentry-transport-retired e)
+                                     (h3streamentry-storage-bytes e)
+                                     (h3streamentry-interim-count e)
+                                     (h3streamentry-final-status e)
+                                     (h3streamentry-headers e)
+                                     (h3streamentry-trailers e))))
+        (maybe-finish-retire st sid e2))))
+
+  ;; Confirm transport retirement for stream sid (holds K7 credits until worker also retires).
+  (def os-net-h3-retire-transport ((st H3ConnState) (sid i64)) -> H3ConnState
+    (if (not (has (h3connstate-streams st) sid))
+      st
+      (let* ((e (get (h3connstate-streams st) sid))
+             (e2 (make-h3streamentry sid (H3-PHASE-DONE) nil
+                                     (h3streamentry-worker-retired e) t
+                                     (h3streamentry-storage-bytes e)
+                                     (h3streamentry-interim-count e)
+                                     (h3streamentry-final-status e)
+                                     (h3streamentry-headers e)
+                                     (h3streamentry-trailers e))))
+        (maybe-finish-retire st sid e2)))))
