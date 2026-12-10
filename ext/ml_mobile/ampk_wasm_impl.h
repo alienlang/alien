@@ -3,7 +3,8 @@
  * relaxed SIMD, AMPK_WASM_RELAXED, then includes this header once. Baseline SIMD128-only kernels
  * (A8_32, A8_256, Q8_0, Q6_K, f32) are emitted once in ampk_tier_wasm.c (built with -msimd128 only)
  * and shared by ampk_tier_wasm_relaxed.c (which emits only the Q4_0 and Q4_K kernels that use
- * i32x4.relaxed_dot_i8x16_i7x16_add_s, isolating -mrelaxed-simd from all floating-point code). */
+ * i32x4.relaxed_dot_i8x16_i7x16_add_s; compiled with -ffp-contract=off so no relaxed floating-point
+ * opcodes are emitted, as audited by test_kernel_builds.aln). */
 #ifndef AMPK_WASM_IMPL_H
 #define AMPK_WASM_IMPL_H
 
