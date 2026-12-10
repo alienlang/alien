@@ -1,6 +1,7 @@
 /-
-  AlienOsVaultCert: certified AOSVP1 vault demo policy digests and profile/disjointness
-  invariants proved directly over OsVaultExtracted (Init-only Lean 4.36.0, zero sorry,
+  AlienOsVaultCert: pinned AOSVP1 vault demo policy SHA-256 digests (cross-checked live against
+  vlt-policy-digest-hex in tests/run_os_vault_access_test.aln) and whole-OS 12-profile matrix /
+  disjointness theorems proved directly over OsVaultExtracted (Init-only Lean 4.36.0, zero sorry,
   zero axiom, zero native_decide, 100% #print axioms audited).
   Specification: docs/ALIEN-OS-VAULT-DESIGN.md Sections 2.3, 4.2, 6.3.
 -/
@@ -80,15 +81,21 @@ theorem cert_demo_agent_sink_disjoint :
     (([5, 6, 7, 18, 19] : List Int).all (fun s => decide (s != 13))) = true := by
   decide
 
-/-- All five pinned AOSVP1 demo policy digests are distinct 64-character SHA-256 hex digests. -/
+/-- All five pinned AOSVP1 demo policy digests are pairwise distinct (all 10 pairs) 64-char SHA-256 hex digests. -/
 theorem cert_demo_digests_distinct_len64 :
     let ds := [aosvp1_demo_t0_empty_digest, aosvp1_demo_t3_wasm_digest,
                aosvp1_demo_t2_testbed_digest, aosvp1_demo_t3_hw_digest,
                aosvp1_demo_t2_tpm_digest]
     (ds.all (fun s => decide (s.length = 64)) &&
      decide (aosvp1_demo_t0_empty_digest != aosvp1_demo_t3_wasm_digest) &&
+     decide (aosvp1_demo_t0_empty_digest != aosvp1_demo_t2_testbed_digest) &&
+     decide (aosvp1_demo_t0_empty_digest != aosvp1_demo_t3_hw_digest) &&
+     decide (aosvp1_demo_t0_empty_digest != aosvp1_demo_t2_tpm_digest) &&
      decide (aosvp1_demo_t3_wasm_digest != aosvp1_demo_t2_testbed_digest) &&
+     decide (aosvp1_demo_t3_wasm_digest != aosvp1_demo_t3_hw_digest) &&
+     decide (aosvp1_demo_t3_wasm_digest != aosvp1_demo_t2_tpm_digest) &&
      decide (aosvp1_demo_t2_testbed_digest != aosvp1_demo_t3_hw_digest) &&
+     decide (aosvp1_demo_t2_testbed_digest != aosvp1_demo_t2_tpm_digest) &&
      decide (aosvp1_demo_t3_hw_digest != aosvp1_demo_t2_tpm_digest)) = true := by
   decide
 
