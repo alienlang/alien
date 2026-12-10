@@ -193,9 +193,11 @@ int ampk_whisper_parse_meta(ampk_model *m, const uint8_t *tail, uint64_t tail_le
             return ampk_set_err(e, AMPK_ERR_FORMAT, "Whisper suppress id outside [eot, first_ts)");
         }
     }
-    if (wm.suppress_blank > 1u || wm.suppress_nst > 1u ||
-        (uint64_t)wm.first_ts + (uint64_t)wm.max_init_ts_ticks >= (uint64_t)vocab) {
+    if (wm.suppress_blank > 1u || (uint64_t)wm.first_ts + (uint64_t)wm.max_init_ts_ticks >= (uint64_t)vocab) {
         return ampk_set_err(e, AMPK_ERR_FORMAT, "Whisper logit-rule params out of range");
+    }
+    if (wm.suppress_nst != 0u) {
+        return ampk_set_err(e, AMPK_ERR_FORMAT, "Whisper non-speech suppression unsupported in v1");
     }
     if (!whisper_check_distinct(&wm)) {
         return ampk_set_err(e, AMPK_ERR_FORMAT, "Whisper named token ids collide");
@@ -295,8 +297,10 @@ static inline void mask_set(uint8_t *mask, uint32_t id) { mask[id >> 3] |= (uint
 static inline void mask_clr(uint8_t *mask, uint32_t id) { mask[id >> 3] &= (uint8_t)~(1u << (id & 7u)); }
 static inline int mask_get(const uint8_t *mask, uint32_t id) { return (int)((mask[id >> 3] >> (id & 7u)) & 1u); }
 
-/* Apply timestamp pairing, monotonicity, initial-timestamp, and binary32 log-softmax comparison
- * when timestamps are enabled (has_nots == 0). */
+/* Apply whisper.cpp's greedy timestamp rules (whisper_process_logits) when timestamps are enabled
+ * (has_nots == 0): timestamp pairing, the max_initial_ts cap at the first sampled position (ticks 0 turns it
+ * off; text stays eligible there), monotonicity masking only ids below the last sampled timestamp > first_ts
+ * (so the same timestamp may repeat), then the binary32 timestamp logsumexp versus best-text comparison. */
 static void apply_timestamp_rules(const ampk_whisper_meta *wm, const float *logits, uint32_t vocab,
                                   const int32_t *sampled, uint32_t s_len, uint8_t *mask) {
     int last_was_ts = (s_len >= 1u && (uint32_t)sampled[s_len - 1u] >= wm->first_ts);
@@ -308,26 +312,15 @@ static void apply_timestamp_rules(const ampk_whisper_meta *wm, const float *logi
             for (uint32_t id = 0u; id < wm->eot; id++) mask_clr(mask, id);
         }
     }
-    int has_prev_ts = 0;
-    uint32_t last_ts = 0u;
+    if (s_len == 0u && wm->max_init_ts_ticks > 0u) {
+        for (uint32_t id = wm->first_ts + wm->max_init_ts_ticks + 1u; id < vocab; id++) mask_clr(mask, id);
+    }
     for (uint32_t i = s_len; i > 0u; i--) {
         uint32_t t = (uint32_t)sampled[i - 1u];
-        if (t >= wm->first_ts) {
-            has_prev_ts = 1;
-            last_ts = t;
+        if (t > wm->first_ts) {
+            for (uint32_t id = wm->first_ts; id < t && id < vocab; id++) mask_clr(mask, id);
             break;
         }
-    }
-    if (has_prev_ts) {
-        uint32_t ts_cut = (last_was_ts && !penult_was_ts) ? last_ts : (last_ts + 1u);
-        if (ts_cut > vocab) ts_cut = vocab;
-        for (uint32_t id = wm->first_ts; id < ts_cut; id++) mask_clr(mask, id);
-    }
-    if (s_len == 0u) {
-        for (uint32_t id = 0u; id < wm->first_ts; id++) mask_clr(mask, id);
-        uint32_t last_allowed = wm->first_ts + wm->max_init_ts_ticks;
-        for (uint32_t id = last_allowed + 1u; id < vocab; id++) mask_clr(mask, id);
-        return;
     }
     float max_text = 0.0f, max_ts = 0.0f;
     int has_text = 0, has_ts = 0;
@@ -363,6 +356,7 @@ static void apply_timestamp_rules(const ampk_whisper_meta *wm, const float *logi
  * LOGITS_OUT and TOKEN_HISTORY[0..total_len-1]. Writes all-zeros when header is incomplete. */
 int ampk_exec_logit_rules(ampk_model *m, uint32_t total_len) {
     if (!m || !m->wm.valid) return AMPK_ERR_UNSUPPORTED;
+    if (m->wm.suppress_nst != 0u) return AMPK_ERR_FORMAT; /* rejected at open; non-speech suppression is not v1 */
     uint32_t vocab = ampk_meta32(&m->pi, AMPK_M_VOCAB);
     const float *logits = (const float *)(const void *)m->role_ptr[AMPK_ROLE_LOGITS_OUT];
     const int32_t *hist = (const int32_t *)(const void *)m->role_ptr[AMPK_ROLE_TOKEN_HISTORY];

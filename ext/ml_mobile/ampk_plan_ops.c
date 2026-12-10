@@ -533,7 +533,9 @@ static int decode_speech_op(const uint8_t *o, const uint8_t *v0, const uint8_t *
         return 1;
     }
     if (op == AMPK_OP_REFLECT_PAD) {
-        if (fl != 0u || n != 2u || !ints_zero_from(o, 3u) || f0 != 0u || f1 != 0u || i0 < 1u || i0 > 480000u || i1 >= i0 || i2 >= i0) return 0;
+        int zero_r = (fl & AMPK_OPF_PAD_ZERO_R) != 0u;
+        if ((fl & ~AMPK_OPF_PAD_ZERO_R) != 0u || n != 2u || !ints_zero_from(o, 3u) || f0 != 0u || f1 != 0u) return 0;
+        if (i0 < 1u || i0 > 480000u || i1 >= i0 || (zero_r ? i2 > 480000u : i2 >= i0)) return 0;
         uint32_t r1, rN; view_rows_minmax(v0 + 32u * v[0], 1u, &r1, &rN);
         set_slot(out, 0, v[0], ACC_R, SRC_BUF, AMPK_REP_F32, -1, r1, rN, 4u * i0, 0u);
         set_slot(out, 1, v[1], ACC_W, SRC_BUF, AMPK_REP_F32, -1, r1, rN, 4u * (i0 + i1 + i2), 0u);
@@ -563,9 +565,10 @@ static int decode_speech_op(const uint8_t *o, const uint8_t *v0, const uint8_t *
     }
     if (op == AMPK_OP_CONV1D) {
         int bias = (fl & AMPK_OPF_BIAS) != 0u;
-        if ((fl & ~AMPK_OPF_BIAS) != 0u || n != (bias ? 4u : 3u) || f0 != 0u || f1 != 0u) return 0;
-        if (i0 < 1u || i1 < 1u || i2 < 1u || i3 < 1u || i4 < i2 || i5 < 1u || i0 > 1024u || i1 > 1024u || i2 > 1024u || i4 > 4096u) return 0;
-        if (i5 != (i4 - i2) / i3 + 1u || !check_f32_mat_ten(v0 + 32u * v[1], ts, i0 * i2, i1, 1)) return 0;
+        uint32_t pad = (fl & AMPK_OPF_CONV_PAD1) != 0u ? 2u : 0u; /* total zero frames, one per side */
+        if ((fl & ~(AMPK_OPF_BIAS | AMPK_OPF_CONV_PAD1)) != 0u || n != (bias ? 4u : 3u) || f0 != 0u || f1 != 0u) return 0;
+        if (i0 < 1u || i1 < 1u || i2 < 1u || i3 < 1u || i4 < 1u || i4 + pad < i2 || i5 < 1u || i0 > 1024u || i1 > 1024u || i2 > 1024u || i4 > 4096u) return 0;
+        if (i5 != (i4 + pad - i2) / i3 + 1u || !check_f32_mat_ten(v0 + 32u * v[1], ts, i0 * i2, i1, 1)) return 0;
         if (bias && !check_f32_vec_ten(v0 + 32u * v[3], ts, i1)) return 0;
         out->scratch = 4u * (uint64_t)i0 * i2;
         set_slot(out, 0, v[0], ACC_R, SRC_BUF, AMPK_REP_F32, -1, i4, i4, 4u * i0, 0u);

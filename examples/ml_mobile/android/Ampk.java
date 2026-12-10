@@ -117,6 +117,30 @@ public final class Ampk implements AutoCloseable {
         return nativeImageEmbed(handle, rgbDirect, width, height, stride, dstF32Direct);
     }
 
+    /**
+     * Encodes {@code nSamples} 16 kHz float32 samples from a direct ByteBuffer in native byte order (Whisper);
+     * returns 0 or an AMPK error code.
+     */
+    public synchronized int audioEncode(ByteBuffer pcmF32Direct, int nSamples) {
+        requireDirect(pcmF32Direct, false, true);
+        return nativeAudioEncode(handle, pcmF32Direct, nSamples);
+    }
+
+    /**
+     * Runs one 512-sample Silero VAD step from a direct native-order float32 ByteBuffer and writes the speech
+     * probability into {@code outProbF32Direct} (only on success); returns 0 or an AMPK error code.
+     */
+    public synchronized int vadStep(ByteBuffer pcm512F32Direct, ByteBuffer outProbF32Direct) {
+        requireDirect(pcm512F32Direct, false, true);
+        requireDirect(outProbF32Direct, true, true);
+        return nativeVadStep(handle, pcm512F32Direct, outProbF32Direct);
+    }
+
+    /** Resets the Silero VAD recurrent state; returns 0 or an AMPK error code. */
+    public synchronized int vadReset() {
+        return nativeVadReset(handle);
+    }
+
     public static String lastError() {
         return nativeLastError();
     }
@@ -138,5 +162,8 @@ public final class Ampk implements AutoCloseable {
     private static native int nativeTokenBytes(long handle, int token, ByteBuffer dstDirect);
     private static native int nativeImageEmbed(long handle, ByteBuffer rgbDirect, int width, int height,
                                                int stride, ByteBuffer dstF32Direct);
+    private static native int nativeAudioEncode(long handle, ByteBuffer pcmF32Direct, int nSamples);
+    private static native int nativeVadStep(long handle, ByteBuffer pcm512F32Direct, ByteBuffer outProbF32Direct);
+    private static native int nativeVadReset(long handle);
     private static native String nativeLastError();
 }

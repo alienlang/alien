@@ -101,6 +101,46 @@ public final class AmpkModel {
         return Data(bytes: base, count: n)
     }
 
+    // Encodes 16 kHz mono float32 samples (Whisper); at most the package's audio window.
+    public func audioEncode(_ pcm: [Float]) throws {
+        guard let h = handle else { throw AmpkSwiftError.runtime(code: Int32(AMPK_ERR_ARG), message: "closed") }
+        var err = ampk_err()
+        let rc = pcm.withUnsafeBufferPointer { buf in
+            ampk_audio_encode(h, buf.baseAddress, Int32(buf.count), &err)
+        }
+        guard rc == Int32(AMPK_OK) else {
+            let msg = err.message.map { String(cString: $0) } ?? "audioEncode failed"
+            throw AmpkSwiftError.runtime(code: rc, message: msg)
+        }
+    }
+
+    // Runs one Silero VAD step over exactly 512 samples and returns the speech probability.
+    public func vadStep(_ pcm512: [Float]) throws -> Float {
+        guard let h = handle else { throw AmpkSwiftError.runtime(code: Int32(AMPK_ERR_ARG), message: "closed") }
+        guard pcm512.count == 512 else { throw AmpkSwiftError.bufferTooSmall }
+        var prob: Float = 0
+        var err = ampk_err()
+        let rc = pcm512.withUnsafeBufferPointer { buf in
+            ampk_vad_step(h, buf.baseAddress, &prob, &err)
+        }
+        guard rc == Int32(AMPK_OK) else {
+            let msg = err.message.map { String(cString: $0) } ?? "vadStep failed"
+            throw AmpkSwiftError.runtime(code: rc, message: msg)
+        }
+        return prob
+    }
+
+    // Resets the Silero VAD recurrent state.
+    public func vadReset() throws {
+        guard let h = handle else { throw AmpkSwiftError.runtime(code: Int32(AMPK_ERR_ARG), message: "closed") }
+        var err = ampk_err()
+        let rc = ampk_vad_reset(h, &err)
+        guard rc == Int32(AMPK_OK) else {
+            let msg = err.message.map { String(cString: $0) } ?? "vadReset failed"
+            throw AmpkSwiftError.runtime(code: rc, message: msg)
+        }
+    }
+
     // Passes the real backing buffer extent (`rgb.count`) to ampk_image_embed (Section 7.2).
     public func imageEmbed(rgb: Data, width: Int32, height: Int32, stride: Int32) throws -> [Float] {
         guard let h = handle else { throw AmpkSwiftError.runtime(code: Int32(AMPK_ERR_ARG), message: "closed") }

@@ -1,7 +1,9 @@
 /* Host test for examples/ml_mobile/android/ampk_jni.c using a lightweight mock JNIEnv:
  *   - Default mode: exercises zero-copy direct ByteBuffer prefill/tokenize/sample/append/decode/
  *     reset/copyLogits/tokenBytes, misaligned & non-direct ByteBuffer refusal, jdouble sNaN FP-env
- *     preservation, stale handle ABA, and bit-exact E2E parity with native ampk_* calls.
+ *     preservation, stale handle ABA, and bit-exact E2E parity with native ampk_* calls. Given a Whisper and a
+ *     Silero VAD package as well, it also drives nativeAudioEncode / nativeVadStep / nativeVadReset through
+ *     their null, short, misaligned, non-direct, wrong-kind and NaN paths and checks parity with ampk_*.
  *   - `-DAMPK_JNI_IMG_PROBE`: links a recording ampk_image_embed test double (no real model needed)
  *     proving ampk_jni.c forwards the exact direct-ByteBuffer capacity as `len` (rejecting short
  *     buffers while succeeding and copying valid embeddings into caller's direct dst buffer). */
@@ -156,6 +158,159 @@ int main(void) {
     return 0;
 }
 #else
+extern jint Java_com_alienlang_ampk_Ampk_nativeAudioEncode(JNIEnv *, jclass, jlong, jobject, jint);
+extern jint Java_com_alienlang_ampk_Ampk_nativeVadStep(JNIEnv *, jclass, jlong, jobject, jobject);
+extern jint Java_com_alienlang_ampk_Ampk_nativeVadReset(JNIEnv *, jclass, jlong);
+static uint64_t hash_f32(const float *p, int n);
+
+/* speech_harness.c's deterministic PCM (s = s * 1664525 + 1013904223, ((s >> 16) & 1023) - 512) * 0.00125f). */
+static void det_pcm(float *dst, uint32_t n, uint32_t seed) {
+    uint32_t st = seed;
+    for (uint32_t i = 0u; i < n; i++) {
+        st = st * 1664525u + 1013904223u;
+        dst[i] = (float)((int32_t)((st >> 16) & 1023u) - 512) * 0.00125f;
+    }
+}
+
+static int open_native(const char *path, ampk_model **out) {
+    ampk_open_opts o;
+    memset(&o, 0, sizeof(o));
+    o.threads = 2u;
+    o.disable_avail_check = 1u;
+    o.memory_ceiling = 256ull * 1024ull * 1024ull;
+    ampk_err e = {0, NULL};
+    return ampk_open_path(path, &o, out, &e);
+}
+
+static jlong open_jni(JNIEnv *env, const char *path) {
+    mock_buf pb = {(void *)(uintptr_t)path, (jlong)strlen(path), 1};
+    return Java_com_alienlang_ampk_Ampk_nativeOpenPath(env, NULL, &pb, (jint)strlen(path), 2, AMPK_WEIGHTS_COPY,
+                                                       (jlong)(256ull * 1024ull * 1024ull), 0, 1);
+}
+
+/* Whisper through JNI (window SPEECH_AW = 1600 samples, the synthetic package's, header [sot = 191]): argument,
+ * buffer and kind errors, then encode + prefill + copyLogits bit-exact with direct ampk_* calls. */
+#define SPEECH_AW 1600u
+static int check_jni_whisper(JNIEnv *env, jlong hw, jlong hv, const char *wpath, uint64_t *out_hash) {
+    static float pcm[SPEECH_AW + 4u];
+    static float logits[512];
+    det_pcm(pcm, SPEECH_AW + 4u, 0x13579BDFu);
+    uint8_t *raw = (uint8_t *)(void *)pcm;
+    mock_buf ok = {pcm, (jlong)SPEECH_AW * 4, 1}, big = {pcm, (jlong)(SPEECH_AW + 1u) * 4, 1};
+    mock_buf shortb = {pcm, (jlong)SPEECH_AW * 4 - 4, 1}, mis = {raw + 1, (jlong)SPEECH_AW * 4, 1};
+    mock_buf nondir = {pcm, (jlong)SPEECH_AW * 4, 0};
+    if (Java_com_alienlang_ampk_Ampk_nativeAudioEncode(env, NULL, hw, NULL, (jint)SPEECH_AW) != AMPK_ERR_ARG ||
+        Java_com_alienlang_ampk_Ampk_nativeAudioEncode(env, NULL, hw, &ok, 0) != AMPK_ERR_ARG ||
+        Java_com_alienlang_ampk_Ampk_nativeAudioEncode(env, NULL, hw, &shortb, (jint)SPEECH_AW) != AMPK_ERR_ARG ||
+        Java_com_alienlang_ampk_Ampk_nativeAudioEncode(env, NULL, hw, &mis, (jint)SPEECH_AW) != AMPK_ERR_ARG ||
+        Java_com_alienlang_ampk_Ampk_nativeAudioEncode(env, NULL, hw, &nondir, (jint)SPEECH_AW) != AMPK_ERR_ARG ||
+        Java_com_alienlang_ampk_Ampk_nativeAudioEncode(env, NULL, hw, &big, (jint)SPEECH_AW + 1) != AMPK_ERR_ARG ||
+        Java_com_alienlang_ampk_Ampk_nativeAudioEncode(env, NULL, hv, &ok, (jint)SPEECH_AW) != AMPK_ERR_UNSUPPORTED) {
+        fprintf(stderr, "[FAIL] jni audioEncode accepted a null/short/misaligned/non-direct/over-window buffer or a VAD handle\n");
+        return 0;
+    }
+    float vp[512] = {0.0f}, prob = 0.25f;
+    mock_buf vpb = {vp, (jlong)sizeof(vp), 1}, prb = {&prob, 4, 1};
+    if (Java_com_alienlang_ampk_Ampk_nativeVadStep(env, NULL, hw, &vpb, &prb) != AMPK_ERR_UNSUPPORTED ||
+        Java_com_alienlang_ampk_Ampk_nativeVadReset(env, NULL, hw) != AMPK_ERR_UNSUPPORTED || prob != 0.25f) {
+        fprintf(stderr, "[FAIL] jni vadStep/vadReset on Whisper did not fail UNSUPPORTED\n");
+        return 0;
+    }
+    int32_t sot[1] = {191};
+    mock_buf tb = {sot, 4, 1}, lb = {logits, (jlong)sizeof(logits), 1};
+    if (Java_com_alienlang_ampk_Ampk_nativeAudioEncode(env, NULL, hw, &ok, (jint)SPEECH_AW) != AMPK_OK ||
+        Java_com_alienlang_ampk_Ampk_nativePrefill(env, NULL, hw, &tb, 1) != AMPK_OK) {
+        fprintf(stderr, "[FAIL] jni Whisper encode/prefill failed: %s\n", (const char *)Java_com_alienlang_ampk_Ampk_nativeLastError(env, NULL));
+        return 0;
+    }
+    jint vocab = Java_com_alienlang_ampk_Ampk_nativeCopyLogits(env, NULL, hw, &lb);
+    ampk_model *cm = NULL;
+    ampk_err err = {0, NULL};
+    if (vocab <= 0 || open_native(wpath, &cm) != AMPK_OK) return 0;
+    int32_t cv = 0;
+    const float *clg = NULL;
+    if (ampk_audio_encode(cm, pcm, (int32_t)SPEECH_AW, &err) == AMPK_OK && ampk_prefill(cm, sot, 1, &err) == AMPK_OK) {
+        clg = ampk_logits(cm, &cv);
+    }
+    int same = clg && cv == (int32_t)vocab && hash_f32(clg, cv) == hash_f32(logits, (int)vocab);
+    ampk_close(cm);
+    if (!same) { fprintf(stderr, "[FAIL] jni Whisper logits != direct ampk_* logits\n"); return 0; }
+    *out_hash = hash_f32(logits, (int)vocab);
+    return 1;
+}
+
+/* Run n VAD steps through JNI (seed 0x9E3779B9 + 7919 i) collecting probability bits. */
+static int jni_vad_steps(JNIEnv *env, jlong hv, uint32_t n, uint32_t *bits) {
+    float pcm[512], prob = 0.0f;
+    mock_buf pb = {pcm, (jlong)sizeof(pcm), 1}, ob = {&prob, 4, 1};
+    for (uint32_t i = 0u; i < n; i++) {
+        det_pcm(pcm, 512u, 0x9E3779B9u + i * 7919u);
+        if (Java_com_alienlang_ampk_Ampk_nativeVadStep(env, NULL, hv, &pb, &ob) != AMPK_OK) return 0;
+        memcpy(&bits[i], &prob, 4u);
+    }
+    return 1;
+}
+
+/* Silero VAD through JNI: argument and buffer errors, 20 steps + reset repeatability, a NaN step leaving the
+ * output untouched, and bit-exact parity with direct ampk_vad_step. */
+static int check_jni_vad(JNIEnv *env, jlong hv, const char *vpath, uint32_t *out_last) {
+    static float pcm[513];
+    uint8_t *raw = (uint8_t *)(void *)pcm;
+    float prob = 0.5f;
+    det_pcm(pcm, 513u, 99u);
+    mock_buf pb = {pcm, 2048, 1}, pshort = {pcm, 2044, 1}, pmis = {raw + 1, 2048, 1}, ob = {&prob, 4, 1};
+    mock_buf oshort = {&prob, 2, 1}, omis = {raw + 2049, 4, 1};
+    if (Java_com_alienlang_ampk_Ampk_nativeVadStep(env, NULL, hv, NULL, &ob) != AMPK_ERR_ARG ||
+        Java_com_alienlang_ampk_Ampk_nativeVadStep(env, NULL, hv, &pb, NULL) != AMPK_ERR_ARG ||
+        Java_com_alienlang_ampk_Ampk_nativeVadStep(env, NULL, hv, &pshort, &ob) != AMPK_ERR_ARG ||
+        Java_com_alienlang_ampk_Ampk_nativeVadStep(env, NULL, hv, &pmis, &ob) != AMPK_ERR_ARG ||
+        Java_com_alienlang_ampk_Ampk_nativeVadStep(env, NULL, hv, &pb, &oshort) != AMPK_ERR_ARG ||
+        Java_com_alienlang_ampk_Ampk_nativeVadStep(env, NULL, hv, &pb, &omis) != AMPK_ERR_ARG || prob != 0.5f) {
+        fprintf(stderr, "[FAIL] jni vadStep accepted a null/short/misaligned buffer\n");
+        return 0;
+    }
+    uint32_t a[20], b[20], c[20];
+    if (!jni_vad_steps(env, hv, 20u, a) || Java_com_alienlang_ampk_Ampk_nativeVadReset(env, NULL, hv) != AMPK_OK ||
+        !jni_vad_steps(env, hv, 20u, b) || memcmp(a, b, sizeof(a)) != 0) {
+        fprintf(stderr, "[FAIL] jni VAD steps failed or reset is not repeatable\n");
+        return 0;
+    }
+    uint32_t qnan = 0x7FC00000u;
+    memcpy(&pcm[7], &qnan, 4u);
+    prob = 0.75f;
+    if (Java_com_alienlang_ampk_Ampk_nativeVadStep(env, NULL, hv, &pb, &ob) != AMPK_ERR_NONFINITE || prob != 0.75f) {
+        fprintf(stderr, "[FAIL] jni NaN VAD step did not fail NONFINITE leaving out_prob untouched\n");
+        return 0;
+    }
+    ampk_model *cm = NULL;
+    ampk_err err = {0, NULL};
+    if (open_native(vpath, &cm) != AMPK_OK) return 0;
+    for (uint32_t i = 0u; i < 20u; i++) {
+        float p = 0.0f;
+        det_pcm(pcm, 512u, 0x9E3779B9u + i * 7919u);
+        if (ampk_vad_step(cm, pcm, &p, &err) != AMPK_OK) { ampk_close(cm); return 0; }
+        memcpy(&c[i], &p, 4u);
+    }
+    ampk_close(cm);
+    if (memcmp(a, c, sizeof(a)) != 0) { fprintf(stderr, "[FAIL] jni VAD probabilities != direct ampk_vad_step\n"); return 0; }
+    *out_last = a[19];
+    return 1;
+}
+
+/* Speech JNI entry: opens both packages through JNI, runs the Whisper and VAD checks, and closes them. */
+static int check_speech_jni(JNIEnv *env, const char *wpath, const char *vpath) {
+    jlong hw = open_jni(env, wpath), hv = open_jni(env, vpath);
+    uint64_t wh = 0u;
+    uint32_t last = 0u;
+    int ok = hw > 0 && hv > 0 && check_jni_whisper(env, hw, hv, wpath, &wh) && check_jni_vad(env, hv, vpath, &last);
+    if (hw > 0) Java_com_alienlang_ampk_Ampk_nativeClose(env, NULL, hw);
+    if (hv > 0) Java_com_alienlang_ampk_Ampk_nativeClose(env, NULL, hv);
+    if (!ok) return 0;
+    printf("[PASS] ampk_jni speech: audioEncode/vadStep/vadReset errors + parity (whisper=%016llx vad20=%08x)\n",
+           (unsigned long long)wh, last);
+    return 1;
+}
+
 static uint64_t hash_f32(const float *p, int n) {
     uint64_t h = 14695981039346656037ull;
     for (int i = 0; i < n; i++) {
@@ -168,7 +323,10 @@ static uint64_t hash_f32(const float *p, int n) {
 }
 
 int main(int argc, char **argv) {
-    if (argc != 2) { fprintf(stderr, "usage: ampk_jni_test <model.ampk>\n"); return 2; }
+    if (argc != 2 && argc != 4) {
+        fprintf(stderr, "usage: ampk_jni_test <model.ampk> [whisper.ampk vad.ampk]\n");
+        return 2;
+    }
     const char *path = argv[1];
     JNINativeInterface iface = {m_get_str, m_rel_str, m_new_str, m_buf_addr, m_buf_cap, m_new_buf};
     JNIEnv env_val = &iface;
@@ -294,6 +452,7 @@ int main(int argc, char **argv) {
     }
     printf("[PASS] ampk_jni: copyLogits/align/sNaN-clean/ABA (%lld!=%lld), hash=%016llx dec=%d,%d bit-exact with C\n",
            (long long)h1, (long long)h2, (unsigned long long)jni_h, (int)d0, (int)d1);
+    if (argc == 4 && !check_speech_jni(env, argv[2], argv[3])) return 1;
     return 0;
 }
 #endif

@@ -617,6 +617,7 @@ typedef struct {
     uint64_t layer_stride;
     uint64_t side_stride;
     uint64_t head_stride;
+    uint64_t row_bytes;
     uint32_t v_q;
     uint32_t v_out;
     uint32_t layer;
@@ -670,7 +671,7 @@ static int attn_worker(void *p, uint32_t tid, uint32_t begin, uint32_t end) {
                 uint32_t tlen = (vis - t0 < 64u) ? (vis - t0) : 64u;
                 float m_t = 0.0f;
                 for (uint32_t j = 0; j < tlen; j++) {
-                    const uint8_t *kp = k_head + (uint64_t)(t0 + j) * m->lay.kv_row_bytes;
+                    const uint8_t *kp = k_head + (uint64_t)(t0 + j) * c->row_bytes;
                     float dot = (kv_fmt == AMPK_DT_F16) ? ampk_dot_f16_f32(kp, qp, hd)
                                                         : m->tier->dot_q8_0(kp, q_a8, nb);
                     float sj = dot * c->scale;
@@ -687,7 +688,7 @@ static int attn_worker(void *p, uint32_t tid, uint32_t begin, uint32_t end) {
                 for (uint32_t j = 0; j < tlen; j++) {
                     float ej = ampk_expdiff_f32(sc[j], m_t);
                     ep[j & 7u] += ej;
-                    const uint8_t *vp = v_head + (uint64_t)(t0 + j) * m->lay.kv_row_bytes;
+                    const uint8_t *vp = v_head + (uint64_t)(t0 + j) * c->row_bytes;
                     if (kv_fmt == AMPK_DT_F16) {
                         for (uint32_t d = 0; d < hd; d++) {
                             float vd = ampk_f16_to_f32(ampk_load_u16(vp + 2u * d));
@@ -729,7 +730,7 @@ static int attn_worker(void *p, uint32_t tid, uint32_t begin, uint32_t end) {
 
 /* Shared KV-backed attention dispatcher for causal ATTN (Region 3) and CROSS_ATTN (ENCODER_KV). */
 int ampk_op_kv_attn(const ampk_model *m, const uint32_t *v, const uint8_t *kv_base,
-                    uint64_t layer_stride, uint64_t side_stride, uint64_t head_stride,
+                    uint64_t layer_stride, uint64_t side_stride, uint64_t head_stride, uint64_t row_bytes,
                     uint32_t layer, float scale, uint32_t pos, uint32_t n, int is_causal, uint32_t vis_fixed) {
     attn_ctx c;
     c.m = m;
@@ -737,6 +738,7 @@ int ampk_op_kv_attn(const ampk_model *m, const uint32_t *v, const uint8_t *kv_ba
     c.layer_stride = layer_stride;
     c.side_stride = side_stride;
     c.head_stride = head_stride;
+    c.row_bytes = row_bytes;
     c.v_q = v[0];
     c.v_out = v[1];
     c.layer = layer;
@@ -752,7 +754,7 @@ int ampk_op_kv_attn(const ampk_model *m, const uint32_t *v, const uint8_t *kv_ba
 /* Op 20: causal ATTN over Region 3. */
 static int exec_attn(const ampk_model *m, const uint32_t *v, uint32_t layer, float scale, uint32_t pos, uint32_t n) {
     return ampk_op_kv_attn(m, v, m->r3_kv, m->lay.kv_layer_stride, m->lay.kv_side_stride,
-                           m->lay.kv_head_stride, layer, scale, pos, n, 1, 0u);
+                           m->lay.kv_head_stride, m->lay.kv_row_bytes, layer, scale, pos, n, 1, 0u);
 }
 
 /* Op 21: LOGITS (projects ONLY row n - 1 into LOGITS_OUT and checks every logit finite). */

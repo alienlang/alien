@@ -25,7 +25,7 @@
           block-elems block-bytes tensor-sizes
           AmpkProgram make-ampkprogram AmpkView make-ampkview ampkview-target AmpkOp make-ampkop ampkop-views AmpkBuffer make-ampkbuffer ampkbuffer-offset ampkbuffer-size AmpkRole make-ampkrole
           plan-section plan-error memplan-section memplan-error
-          meta-section meta-error layout-file-size pack-error pack-ampk pack-ampk-full)
+          meta-section meta-error meta-tail-error layout-file-size pack-error pack-ampk pack-ampk-full)
 
   ;; A tensor to place in WEIGHTS: GGUF type id, layout id, dimensions (fastest first, 1 to 4), the span it
   ;; belongs to, and its quant (or plain) array and scale array bytes ("" for layout 0).
@@ -147,6 +147,66 @@
   ;; 0 .. 508 outside the region's bytes 8 .. 15, with a value in 0 .. 2^32 - 1.
   (def meta-error ((fields (list (pair i64 i64))) (region i64)) -> (? str)
     (if (or (fx< region 0) (fx> region 1152921504606846975)) "META static region size out of range" (fields-error fields)))
+
+  ;; Why a META section's variable tail would be rejected at open (Appendix A.7, ext/ml_mobile/ampk_meta_tail.h),
+  ;; or nil: a u32 count of at most 64 (key, offset, length) records inside the tail, keys 1..16 each once with
+  ;; keys 5..16 (the Whisper inventory) only in Whisper packages, payloads inside the tail after the records,
+  ;; strict RFC 3629 UTF-8 for keys 1..2 and u32 arrays below the META vocab for keys 3..16.
+  (def meta-tail-error ((meta str)) -> (? str)
+    (let ((tl (fx- (len meta) 512)))
+      (cond
+        ((fx<= tl 0) nil)
+        ((fx< tl 4) "META variable tail truncated")
+        (t (let ((cnt (ad/u32 meta 512)))
+             (if (or (fx> cnt 64) (fx> (fx+ 4 (fx* 12 cnt)) tl))
+               "META variable tail count exceeds section"
+               (tail-recs-error meta tl cnt 0 nil)))))))
+
+  ;; Check tail records i .. cnt - 1 (tail at byte 512 of meta); seen holds the earlier keys.
+  (def- tail-recs-error ((meta str) (tl i64) (cnt i64) (i i64) (seen (list i64))) -> (? str)
+    (if (fx>= i cnt)
+      nil
+      (let* ((r (fx+ 516 (fx* 12 i))) (key (ad/u32 meta r)) (off (ad/u32 meta (fx+ r 4))) (ln (ad/u32 meta (fx+ r 8)))
+             (vocab (ad/u32 meta 64)) (p (fx+ 512 off)))
+        (cond
+          ((or (fx< key 1) (fx> key 16)) "unknown META tail key")
+          ((and (fx>= key 5) (not (fx= (ad/u32 meta 0) 2))) "Whisper META tail key in a non-Whisper package")
+          ((ad/member-p key seen) "duplicate META tail key")
+          ((or (fx< off (fx+ 4 (fx* 12 cnt))) (fx> off tl) (fx> ln (fx- tl off))) "META tail entry out of bounds")
+          ((and (fx<= key 2) (not (utf8-ok-p meta p (fx+ p ln)))) "invalid UTF-8 in META tail")
+          ((and (fx> key 2) (or (not (fx= (fxand ln 3) 0)) (fx= vocab 0))) "invalid token-id array in META tail")
+          ((and (fx> key 2) (not (ids-below-p meta p (fx+ p ln) vocab))) "META tail token id >= vocab")
+          (t (tail-recs-error meta tl cnt (fx+ i 1) (cons key seen)))))))
+
+  ;; Whether every u32 in meta[i .. end) is below vocab.
+  (def- ids-below-p ((meta str) (i i64) (end i64) (vocab i64)) -> bool
+    (cond ((fx>= i end) t) ((fx>= (ad/u32 meta i) vocab) nil) (t (ids-below-p meta (fx+ i 4) end vocab))))
+
+  ;; Whether byte i of s is a UTF-8 continuation byte (10xxxxxx) inside [0, end).
+  (def- cont-p ((s str) (i i64) (end i64)) -> bool (and (fx< i end) (fx= (fxand (byte s i) 192) 128)))
+
+  ;; Strict RFC 3629 UTF-8 over s[i .. end): no overlong forms, no surrogates, nothing above U+10FFFF (the same
+  ;; rules as ampk_valid_utf8).
+  (def- utf8-ok-p ((s str) (i i64) (end i64)) -> bool
+    (if (fx>= i end)
+      t
+      (let ((b0 (byte s i)))
+        (cond
+          ((fx< b0 128) (utf8-ok-p s (fx+ i 1) end))
+          ((and (fx>= b0 194) (fx<= b0 223)) (and (cont-p s (fx+ i 1) end) (utf8-ok-p s (fx+ i 2) end)))
+          ((and (fx>= b0 224) (fx<= b0 239))
+           (and (cont-p s (fx+ i 1) end) (cont-p s (fx+ i 2) end)
+                (let ((cp (fxor (fxshl (fxand b0 15) 12) (fxor (fxshl (fxand (byte s (fx+ i 1)) 63) 6) (fxand (byte s (fx+ i 2)) 63)))))
+                  (and (fx>= cp 2048) (or (fx< cp 55296) (fx> cp 57343))))
+                (utf8-ok-p s (fx+ i 3) end)))
+          ((and (fx>= b0 240) (fx<= b0 244))
+           (and (cont-p s (fx+ i 1) end) (cont-p s (fx+ i 2) end) (cont-p s (fx+ i 3) end)
+                (let ((cp (fxor (fxshl (fxand b0 7) 18)
+                                (fxor (fxshl (fxand (byte s (fx+ i 1)) 63) 12)
+                                      (fxor (fxshl (fxand (byte s (fx+ i 2)) 63) 6) (fxand (byte s (fx+ i 3)) 63))))))
+                  (and (fx>= cp 65536) (fx<= cp 1114111)))
+                (utf8-ok-p s (fx+ i 4) end)))
+          (t nil)))))
 
   ;; The first field that cannot be written, or nil.
   (def- fields-error ((fs (list (pair i64 i64)))) -> (? str)

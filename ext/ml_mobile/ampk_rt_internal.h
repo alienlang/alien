@@ -154,7 +154,6 @@ struct ampk_model {
     uint32_t wasm_max_input;
     uint32_t wasm_ingress_valid;
     int32_t ffi_tok_count;
-    float ffi_vad_prob;
     /* Metal backend state (Sections 6.3, 7.3 step 9, 8.4). */
     void *metal_ctx;
     uint32_t metal_active;
@@ -257,7 +256,7 @@ int ampk_op_matmul(const ampk_model *m, uint32_t fl, const uint32_t *v, uint32_t
 int ampk_op_elem(const ampk_model *m, uint32_t op, uint32_t fl, const uint32_t *v,
                  uint32_t i0, uint32_t i1, uint32_t pos, uint32_t n);
 int ampk_op_kv_attn(const ampk_model *m, const uint32_t *v, const uint8_t *kv_base,
-                    uint64_t layer_stride, uint64_t side_stride, uint64_t head_stride,
+                    uint64_t layer_stride, uint64_t side_stride, uint64_t head_stride, uint64_t row_bytes,
                     uint32_t layer, float scale, uint32_t pos, uint32_t n, int is_causal, uint32_t vis_fixed);
 int ampk_exec_step(ampk_model *m, uint32_t pos, uint32_t n, int run_terminal);
 

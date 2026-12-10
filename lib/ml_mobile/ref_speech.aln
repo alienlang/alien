@@ -302,23 +302,25 @@
   ;; ---- REFLECT_PAD, RELU, SIGMOID, CONCAT, COPY, MAGNITUDE ----
 
   ;; Reflect-pad a 1D binary32 sequence x with pad-left on the left and pad-right on the right
-  ;; (PyTorch/whisper.cpp mode='reflect': edge elements are not repeated).
-  (def ref-reflect-pad ((xs (list f64)) (pad-left i64) (pad-right i64)) -> (list f64)
+  ;; (PyTorch/whisper.cpp mode='reflect': edge elements are not repeated); zero-r fills the right pad
+  ;; with zeros instead, as whisper.cpp's log_mel_spectrogram does (AMPK_OPF_PAD_ZERO_R).
+  (def ref-reflect-pad ((xs (list f64)) (pad-left i64) (pad-right i64) (zero-r bool)) -> (list f64)
     (let* ((v (list->pvec-f xs (pvec-empty)))
            (n (pvec-len v)))
-      (if (or (fx< n 1) (fx< pad-left 0) (fx< pad-right 0) (fx>= pad-left n) (fx>= pad-right n))
+      (if (or (fx< n 1) (fx< pad-left 0) (fx< pad-right 0) (fx>= pad-left n) (and (not zero-r) (fx>= pad-right n)))
         nil
-        (reflect-loop v n pad-left 0 (fx+ n (fx+ pad-left pad-right)) nil))))
+        (reflect-loop v n pad-left zero-r 0 (fx+ n (fx+ pad-left pad-right)) nil))))
 
   ;; Loop for ref-reflect-pad.
-  (def- reflect-loop ((v (pvec f64)) (n i64) (pl i64) (i i64) (tot i64) (acc (list f64))) -> (list f64)
+  (def- reflect-loop ((v (pvec f64)) (n i64) (pl i64) (zero-r bool) (i i64) (tot i64) (acc (list f64))) -> (list f64)
     (if (fx>= i tot)
       (reverse acc)
-      (let ((src (cond
-                   ((fx< i pl) (fx- pl i))
-                   ((fx< i (fx+ pl n)) (fx- i pl))
-                   (t (fx- (fx- (fx* 2 n) 2) (fx- i pl))))))
-        (reflect-loop v n pl (fx+ i 1) tot (cons (rn/r32 (pvec-ref v src)) acc)))))
+      (let ((x (cond
+                 ((fx< i pl) (pvec-ref v (fx- pl i)))
+                 ((fx< i (fx+ pl n)) (pvec-ref v (fx- i pl)))
+                 (zero-r 0.0)
+                 (t (pvec-ref v (fx- (fx- (fx* 2 n) 2) (fx- i pl)))))))
+        (reflect-loop v n pl zero-r (fx+ i 1) tot (cons (rn/r32 x) acc)))))
 
   ;; Elementwise binary32 ReLU with non-finite check (AMPK_OP_RELU).
   (def ref-relu ((xs (list f64))) -> (pair i64 (list f64))
@@ -633,19 +635,26 @@
           (cons (rn/err-nonfinite) nil)
           (conv-frames-loop xv w bias kw stride (fx+ t-idx 1) out-len (cons (cdr fr) acc))))))
 
-  ;; Bit-exact 1D valid convolution over index e = k * c_in + c with 8-partial dot and optional bias.
+  ;; Bit-exact 1D convolution over index e = k * c_in + c with 8-partial dot and optional bias; pad 1 adds
+  ;; one zero frame on each side (AMPK_OPF_CONV_PAD1, whisper.cpp ggml_conv_1d_ph), pad 0 is a valid conv.
   (def ref-conv1d ((x (list (list f64))) (w (list (list f64))) (bias (? (list f64)))
-                   (c-in i64) (c-out i64) (k-w i64) (stride i64)) -> (pair i64 (list (list f64)))
-    (let ((in-len (len x)))
+                   (c-in i64) (c-out i64) (k-w i64) (stride i64) (pad i64)) -> (pair i64 (list (list f64)))
+    (let* ((in-len (len x)) (pl (fx+ in-len (fx* 2 pad))))
       (cond
-        ((or (fx< c-in 1) (fx< c-out 1) (fx< k-w 1) (fx< stride 1) (fx< in-len k-w)
-             (not (fx= (len w) c-out)) (and (not (null bias)) (not (fx= (len bias) c-out))))
+        ((or (fx< c-in 1) (fx< c-out 1) (fx< k-w 1) (fx< stride 1) (fx< in-len 1) (fx< pad 0) (fx> pad 1)
+             (fx< pl k-w) (not (fx= (len w) c-out)) (and (not (null bias)) (not (fx= (len bias) c-out))))
          (cons (rn/err-arg) nil))
         ((or (not (all-finite-mat x)) (not (all-finite-mat w))
              (and (not (null bias)) (not (all-finite-list bias))))
          (cons (rn/err-nonfinite) nil))
-        (t (let ((out-len (fx+ (fx/ (fx- in-len k-w) stride) 1)))
-             (conv-frames-loop (rows->pvec x (pvec-empty)) w bias k-w stride 0 out-len nil))))))
+        (t (let* ((zr (zero-row c-in nil))
+                  (xp (if (fx= pad 1) (append (cons zr x) (list zr)) x))
+                  (out-len (fx+ (fx/ (fx- pl k-w) stride) 1)))
+             (conv-frames-loop (rows->pvec xp (pvec-empty)) w bias k-w stride 0 out-len nil))))))
+
+  ;; A row of n binary32 zeros (one CONV1D padding frame).
+  (def- zero-row ((n i64) (acc (list f64))) -> (list f64)
+    (if (fx<= n 0) acc (zero-row (fx- n 1) (cons 0.0 acc))))
 
   ;; ---- LSTM cell step (AMPK_OP_LSTM, ampk_speech_abi.h) ----
 
@@ -746,18 +755,20 @@
       (let ((nv (rn/r32-add (rn/r32-mul (pvec-ref o d) a) (rn/r32-mul (pvec-ref ot d) b))))
         (merge-o-vec (pvec-set o d nv) ot a b (fx+ d 1) hd))))
 
-  ;; Divide final O[0..hd-1] by L and return list of hd binary32 values.
-  (def- div-o-list ((o (pvec f64)) (lv f64) (d i64) (hd i64) (acc (list f64))) -> (list f64)
+  ;; Divide final O[0..hd-1] by L, returning hd binary32 values or nil when any quotient is non-finite
+  ;; (full_attn_worker returns AMPK_ERR_NONFINITE on the same element).
+  (def- div-o-list ((o (pvec f64)) (lv f64) (d i64) (hd i64) (acc (list f64))) -> (? (list f64))
     (if (fx>= d hd)
       (reverse acc)
-      (div-o-list o lv (fx+ d 1) hd (cons (rn/r32-div (pvec-ref o d) lv) acc))))
+      (let ((q (rn/r32-div (pvec-ref o d) lv)))
+        (if (finite32-p q) (div-o-list o lv (fx+ d 1) hd (cons q acc)) nil))))
 
   ;; Tile loop over t0 = 0, 64, ... < t-src for one query head in full-mode attention.
   (def- full-attn-tiles ((qp (list f64)) (kv (pvec (pvec f64))) (vv (pvec (pvec f64)))
                          (kh i64) (hd i64) (scale f64) (t0 i64) (t-src i64)
                          (mv f64) (lv f64) (ov (pvec f64))) -> (pair bool (list f64))
     (if (fx>= t0 t-src)
-      (cons t (div-o-list ov lv 0 hd nil))
+      (let ((ol (div-o-list ov lv 0 hd nil))) (if (null ol) (cons nil nil) (cons t ol)))
       (let* ((rem (fx- t-src t0))
              (tlen (if (fx< rem 64) rem 64))
              (sr (full-tile-scores qp kv kh hd scale t0 0 tlen 0.0 (pvec-empty))))
@@ -944,7 +955,7 @@
                           (hd i64) (kv-fmt i64) (scale f64) (t0 i64) (t-src i64)
                           (mv f64) (lv f64) (ov (pvec f64))) -> (pair bool (list f64))
     (if (fx>= t0 t-src)
-      (cons t (div-o-list ov lv 0 hd nil))
+      (let ((ol (div-o-list ov lv 0 hd nil))) (if (null ol) (cons nil nil) (cons t ol)))
       (let* ((rem (fx- t-src t0))
              (tlen (if (fx< rem 64) rem 64))
              (sr (cross-tile-scores qp qa8 khead hd kv-fmt scale t0 0 tlen 0.0 (pvec-empty))))
@@ -1086,12 +1097,13 @@
       (let ((id (car xs)))
         (mask-ids (if (and (fx>= id 0) (fx< id vocab)) (pvec-set ev id nil) ev) (cdr xs) vocab))))
 
-  ;; Find the last timestamp token id (>= first-ts) in sampled segment, or -1 if none.
+  ;; The last sampled timestamp strictly after first-ts (whisper.cpp's has_ts / seek_delta track only
+  ;; ids > token_beg), or -1 if none.
   (def- find-last-ts ((xs (list i64)) (first-ts i64) (last i64)) -> i64
     (if (null xs)
       last
       (let ((tok (car xs)))
-        (find-last-ts (cdr xs) first-ts (if (fx>= tok first-ts) tok last)))))
+        (find-last-ts (cdr xs) first-ts (if (fx> tok first-ts) tok last)))))
 
   ;; Return element at index idx of integer list xs (or -1).
   (def- nth-i ((xs (list i64)) (idx i64)) -> i64
@@ -1135,29 +1147,27 @@
   (def- zero-bytes-i ((n i64) (acc (list i64))) -> (list i64)
     (if (fx<= n 0) acc (zero-bytes-i (fx- n 1) (cons 0 acc))))
 
-  ;; Apply whisper.cpp greedy timestamp rules to eligibility bitmap ev.
+  ;; Apply whisper.cpp's greedy timestamp rules (whisper_process_logits) to eligibility bitmap ev: timestamp
+  ;; pairing, the max_initial_ts cap at the first sampled position (ticks 0 turns it off; text stays eligible),
+  ;; monotonicity masking only ids below the last sampled timestamp > first_ts (the same timestamp may repeat),
+  ;; then the timestamp logsumexp-versus-best-text rule at every position.
   (def- apply-ts-rules ((ev0 (pvec bool)) (lv (pvec f64)) (sampled (list i64)) (wm WhisperMeta)) -> (pvec bool)
     (let* ((vocab (whispermeta-vocab wm))
            (eot (whispermeta-eot wm))
            (fts (whispermeta-first-ts wm))
            (ns (len sampled))
+           (ticks (whispermeta-max-init-ts-ticks wm))
            (last-ts-p (and (fx>= ns 1) (fx>= (nth-i sampled (fx- ns 1)) fts)))
            (pen-ts-p (or (fx< ns 2) (fx>= (nth-i sampled (fx- ns 2)) fts)))
            (ev1 (cond
                   ((and last-ts-p pen-ts-p) (mask-range ev0 fts vocab))
                   (last-ts-p (mask-range ev0 0 eot))
                   (t ev0)))
-           (last-ts (find-last-ts sampled fts -1))
-           (ev2 (if (fx>= last-ts 0)
-                  (let* ((ts-lim0 (if (and last-ts-p (not pen-ts-p)) last-ts (fx+ last-ts 1)))
-                         (ts-lim (if (fx> ts-lim0 vocab) vocab ts-lim0)))
-                    (mask-range ev1 fts ts-lim))
+           (ev2 (if (and (fx= ns 0) (fx> ticks 0))
+                  (let ((la (fx+ fts (fx+ ticks 1)))) (if (fx< la vocab) (mask-range ev1 la vocab) ev1))
                   ev1))
-           (ev3 (if (fx= ns 0)
-                  (let* ((ev-a (mask-range ev2 0 fts))
-                         (la (fx+ fts (fx+ (whispermeta-max-init-ts-ticks wm) 1))))
-                    (if (fx< la vocab) (mask-range ev-a la vocab) ev-a))
-                  ev2))
+           (last-ts (find-last-ts sampled fts -1))
+           (ev3 (if (fx>= last-ts 0) (mask-range ev2 fts last-ts) ev2))
            (mts (max-elig-logit lv ev3 fts vocab nil 0.0))
            (mtxt (max-elig-logit lv ev3 0 fts nil 0.0)))
       (if (and (car mts) (car mtxt))
@@ -1166,11 +1176,13 @@
           (if (f64> ts-lp (cdr mtxt)) (mask-range ev3 0 fts) ev3))
         ev3)))
 
-  ;; Bit-exact Whisper LOGIT_RULES producing LOGIT_MASK bitset of ceil(vocab / 8) bytes (Sections 7.2, 9.2).
+  ;; Bit-exact Whisper LOGIT_RULES producing LOGIT_MASK bitset of ceil(vocab / 8) bytes (Sections 7.2, 9.2);
+  ;; non-speech suppression is unsupported in v1, so a meta with suppress-nst set fails AMPK_ERR_FORMAT (2).
   (def ref-logit-rules ((logits (list f64)) (history (list i64)) (wm WhisperMeta)) -> (pair i64 (list i64))
     (let* ((vocab (whispermeta-vocab wm))
            (nbytes (fx/ (fx+ vocab 7) 8)))
       (cond
+        ((whispermeta-suppress-nst wm) (cons 2 nil))
         ((not (fx= (len logits) vocab)) (cons (rn/err-arg) nil))
         ((not (all-finite-list logits)) (cons (rn/err-nonfinite) nil))
         (t (let ((gs (ref-whisper-grammar-check history wm)))

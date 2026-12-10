@@ -318,28 +318,37 @@
       if (rc !== 0) throw makeErr(rc, this._errMsg());
     }
 
+    _speechExport(name) {
+      // Text-only modules ship without the speech exports: report AMPK_ERR_UNSUPPORTED, never a TypeError.
+      const fn = this.e[name];
+      if (typeof fn !== 'function') throw makeErr(ERR_UNSUP, 'wasm module lacks speech export ' + name);
+      return fn;
+    }
+
     audioEncode(pcm) {
+      const enc = this._speechExport('ampk_audio_encode');
       const f = pcm instanceof Float32Array ? pcm : new Float32Array(pcm);
       const n = f.length;
       if (n * 4 > STAGE_MAX) throw makeErr(ERR_ARG, 'PCM input exceeds staging buffer');
       const ptr = this._stage, ep = this._ctl + 64;
       if (n > 0) new Float32Array(this.e.memory.buffer, ptr, n).set(f);
-      const rc = this.e.ampk_audio_encode(this._m, n > 0 ? ptr : 0, n | 0, ep);
+      const rc = enc(this._m, n > 0 ? ptr : 0, n | 0, ep);
       if (rc !== 0) throw makeErr(rc, this._errMsg());
     }
 
     vadStep(pcm512) {
+      const step = this._speechExport('ampk_vad_step');
       const f = pcm512 instanceof Float32Array ? pcm512 : new Float32Array(pcm512);
       if (f.length !== 512) throw makeErr(ERR_ARG, 'vadStep requires 512 samples');
       const ptr = this._stage, pp = this._ctl + 252, ep = this._ctl + 64;
       new Float32Array(this.e.memory.buffer, ptr, 512).set(f);
-      const rc = this.e.ampk_vad_step(this._m, ptr, pp, ep);
+      const rc = step(this._m, ptr, pp, ep);
       if (rc !== 0) throw makeErr(rc, this._errMsg());
       return this._dv().getFloat32(pp, true);
     }
 
     vadReset() {
-      const rc = this.e.ampk_vad_reset(this._m, this._ctl + 64);
+      const rc = this._speechExport('ampk_vad_reset')(this._m, this._ctl + 64);
       if (rc !== 0) throw makeErr(rc, this._errMsg());
     }
 

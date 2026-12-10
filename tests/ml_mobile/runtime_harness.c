@@ -821,7 +821,8 @@ static int cmd_evidence(const char *pkg_path) {
 
 /* ---- Subcommand 8: Direct negative checks (bad-tok, bad-meta-tail, norm-ovf, gelu-ovf) ---- */
 
-static int cmd_negatives(const char *bad_tok_p, const char *bad_tail_p, const char *norm_ovf_p, const char *gelu_ovf_p) {
+static int cmd_negatives(const char *bad_tok_p, const char *bad_tail_p, const char *norm_ovf_p, const char *gelu_ovf_p,
+                         const char *wkey_tail_p) {
     ampk_open_opts opts;
     memset(&opts, 0, sizeof(opts));
     opts.threads = 2u;
@@ -834,6 +835,9 @@ static int cmd_negatives(const char *bad_tok_p, const char *bad_tail_p, const ch
     }
     if (ampk_open_path(bad_tail_p, &opts, &m, &err) != AMPK_ERR_FORMAT || m != NULL) {
         fprintf(stderr, "[FAIL] invalid META variable tail opened (rc=%d)\n", err.code); return 1;
+    }
+    if (wkey_tail_p && (ampk_open_path(wkey_tail_p, &opts, &m, &err) != AMPK_ERR_FORMAT || m != NULL)) {
+        fprintf(stderr, "[FAIL] text package with a Whisper META tail key opened (rc=%d)\n", err.code); return 1;
     }
     if (ampk_open_path(norm_ovf_p, &opts, &m, &err) != AMPK_OK) {
         fprintf(stderr, "[FAIL] norm_ovf fixture open failed: %d %s\n", err.code, err.message ? err.message : ""); return 1;
@@ -851,7 +855,8 @@ static int cmd_negatives(const char *bad_tok_p, const char *bad_tail_p, const ch
         ampk_close(m); return 1;
     }
     ampk_close(m);
-    printf("[PASS] runtime negatives: arch/tok mismatch, META tail token>=vocab, RMSNORM +inf overflow, GELU tanh cube overflow rejected\n");
+    printf("[PASS] runtime negatives: arch/tok mismatch, META tail token>=vocab%s, RMSNORM +inf overflow, GELU tanh cube overflow rejected\n",
+           wkey_tail_p ? ", Whisper tail key in a text package" : "");
     return 0;
 }
 
@@ -1183,7 +1188,9 @@ int main(int argc, char **argv) {
     if (strcmp(argv[1], "admission") == 0 && argc == 3) return cmd_admission(argv[2]);
     if (strcmp(argv[1], "hot-alloc") == 0 && argc == 3) return cmd_hot_alloc(argv[2]);
     if (strcmp(argv[1], "evidence") == 0 && argc == 3) return cmd_evidence(argv[2]);
-    if (strcmp(argv[1], "negatives") == 0 && argc == 6) return cmd_negatives(argv[2], argv[3], argv[4], argv[5]);
+    if (strcmp(argv[1], "negatives") == 0 && (argc == 6 || argc == 7)) {
+        return cmd_negatives(argv[2], argv[3], argv[4], argv[5], argc == 7 ? argv[6] : NULL);
+    }
     if (strcmp(argv[1], "ffi") == 0 && argc == 3) return cmd_ffi(argv[2]);
     if (strcmp(argv[1], "ffi-long") == 0 && argc == 3) return cmd_ffi_long(argv[2]);
     if (strcmp(argv[1], "w2-checks") == 0 && argc == 6) return cmd_w2_checks(argv[2], argv[3], argv[4], argv[5]);

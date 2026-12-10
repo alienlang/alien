@@ -1420,10 +1420,13 @@
                    (rf-off (if (null rf-gt) -1 (gs/gguftensor-offset rf-gt)))
                    (rf-len (if (null rf-gt) 0 (gs/gguftensor-nbytes rf-gt)))
                    (m1 (max-src-extent all-ts 0))
-                   (m2 (if (fx>= rf-off 0) (fx+ rf-off rf-len) 0)))
-              (cons t (cons "" (make-llamajob nl emb ffn heads kvh hd vocab tmax p-cap kv-fmt max-threads
-                                              eps-bits rb-bits tied-out rf-off rf-len all-ts spans
-                                              meta tok-sec ten-sec plan-sec mp-sec (if (fx> m2 m1) m2 m1))))))))))
+                   (m2 (if (fx>= rf-off 0) (fx+ rf-off rf-len) 0))
+                   (te (af/meta-tail-error meta)))
+              (if (not (null te))
+                (cons nil (cons (cat "META tail: " te) nil))
+                (cons t (cons "" (make-llamajob nl emb ffn heads kvh hd vocab tmax p-cap kv-fmt max-threads
+                                                eps-bits rb-bits tied-out rf-off rf-len all-ts spans
+                                                meta tok-sec ten-sec plan-sec mp-sec (if (fx> m2 m1) m2 m1)))))))))))
 
   ;; Build & validate structural AMPK prefix (header + section table + META/TOKENIZER/TENSORS/PLAN/MEMPLAN)
   ;; without reading `rope_freqs.weight` or computing RoPE tables. Returns `(ok . (err . (pref . (off-w . (wsize . fsize)))))`.
