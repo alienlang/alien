@@ -200,6 +200,66 @@
                               t))))
     ok2))
 
+;; Compiles and executes the standalone C11 host-guard probe for rt_cuda_nvfp4.h & rt_cuda_mxfp4.h.
+(def- run-nvfp4-mxfp4-c-guards! ((cc str) (tmp str)) -> bool (!io !fs !exec !try)
+  (let* ((cpath (sh/path-join tmp "nvfp4_mxfp4_guards.c"))
+         (bpath (sh/path-join tmp "nvfp4_mxfp4_guards"))
+         (src (cat "#define _GNU_SOURCE\n#include \"ext/ml/rt_common.h\"\n"
+                   "#include \"ext/ml/rt_cuda_nvfp4.h\"\n#include \"ext/ml/rt_cuda_mxfp4.h\"\n"
+                   "static void ss(RtState *st, int i, RtDtype dt, int64_t n, CUdeviceptr p, char *hb) {\n"
+                   "  RtSlot *s = &st->slots[i]; memset(s, 0, sizeof(*s)); s->in_use = true; s->is_cuda = true;\n"
+                   "  s->gen = 1u; s->dtype = dt; s->numel = n; s->nbytes = (size_t)n * rt_dtype_size(dt);\n"
+                   "  s->alloc_bytes = s->nbytes; s->dev_ptr = p;\n"
+                   "  snprintf(hb, 32, \"%llu\", (unsigned long long)((1ULL << RT_HANDLE_SLOT_BITS) | (uint64_t)i));\n"
+                   "}\nint main(void) {\n"
+                   "  RtState *st = (RtState *)calloc(1, sizeof(RtState)); st->is_cuda = true; st->cu.loaded = true;\n"
+                   "  char ec[64] = {0}, eb[256] = {0}, h[11][32];\n"
+                   "  RtSlot m1 = {0}, m2 = {0}, ok1 = {0};\n"
+                   "  m1.dtype = DT_F32; m1.numel = 16; m1.dev_ptr = (CUdeviceptr)0x100002ULL;\n"
+                   "  m2.dtype = DT_BF16; m2.numel = 16; m2.dev_ptr = (CUdeviceptr)0x100001ULL;\n"
+                   "  ok1.dtype = DT_F32; ok1.numel = 16; ok1.dev_ptr = (CUdeviceptr)0x100000ULL;\n"
+                   "  if (rt_nvfp4_fits(&m1, DT_F32, 1u) || rt_nvfp4_fits(&m2, DT_BF16, 1u) || !rt_nvfp4_fits(&ok1, DT_F32, 16u)) return 1;\n"
+                   "  for (int i = 1; i <= 6; ++i) ss(st, i, DT_BF16, 256, (CUdeviceptr)(0x200000ULL + (uint64_t)i * 0x10000ULL), h[i]);\n"
+                   "  ss(st, 7, DT_I32, 256, (CUdeviceptr)0x270000ULL, h[7]);\n"
+                   "  ss(st, 8, DT_U8, 256, (CUdeviceptr)0x280000ULL, h[8]);\n"
+                   "  ss(st, 9, DT_F32, 256, (CUdeviceptr)0x290000ULL, h[9]);\n"
+                   "  ss(st, 10, DT_I32, 256, (CUdeviceptr)0x2a0000ULL, h[10]);\n"
+                   "  char *r1[] = {h[1], h[2], h[3], \"1\", \"16\", \"1e-100\"};\n"
+                   "  if (rt_g4_rmsnorm(st, r1, ec, eb, sizeof(eb)) != -1 || strcmp(ec, \"ERR_INVALID_ARG\") != 0) return 2;\n"
+                   "  char *r2[] = {h[1], h[2], h[3], \"1\", \"16\", \"1e300\"};\n"
+                   "  if (rt_g4_rmsnorm(st, r2, ec, eb, sizeof(eb)) != -1 || strcmp(ec, \"ERR_INVALID_ARG\") != 0) return 3;\n"
+                   "  char *r3[] = {h[1], h[2], h[3], \"0\", h[4], \"1\", \"16\", \"1e-100\"};\n"
+                   "  if (rt_g4_post_norm_res(st, r3, ec, eb, sizeof(eb)) != -1 || strcmp(ec, \"ERR_INVALID_ARG\") != 0) return 4;\n"
+                   "  char *r4[] = {h[1], h[2], h[3], \"0\", h[4], h[5], h[6], \"1\", \"16\", \"1e300\"};\n"
+                   "  if (rt_g4_post_norm_res_rmsnorm(st, r4, ec, eb, sizeof(eb)) != -1 || strcmp(ec, \"ERR_INVALID_ARG\") != 0) return 5;\n"
+                   "  char *r5[] = {h[1], h[2], \"1\", \"16\", \"1e-100\"};\n"
+                   "  if (rt_g4_softcap(st, r5, ec, eb, sizeof(eb)) != -1 || strcmp(ec, \"ERR_INVALID_ARG\") != 0) return 6;\n"
+                   "  char *r6[] = {h[7], h[1], h[2], \"1\", \"16\", \"1e300\"};\n"
+                   "  if (rt_g4_embed_scale(st, r6, ec, eb, sizeof(eb)) != -1 || strcmp(ec, \"ERR_INVALID_ARG\") != 0) return 7;\n"
+                   "  char *r7[] = {h[1], h[8], h[8], h[9], \"0\", h[9], h[2], \"1\", \"8\", \"2147483584\", \"4\"};\n"
+                   "  if (rt_nvfp4_gemm_splitk(st, r7, ec, eb, sizeof(eb)) != -1 || strcmp(ec, \"ERR_INVALID_ARG\") != 0) return 8;\n"
+                   "  RtSlot ma = {0}, mb = {0};\n"
+                   "  ma.is_cuda = true; ma.dtype = DT_U8; ma.numel = 8192; ma.nbytes = 8192; ma.alloc_bytes = 8192; ma.dev_ptr = (CUdeviceptr)0xFFFFFFFFFFFFF000ULL;\n"
+                   "  mb.is_cuda = true; mb.dtype = DT_U8; mb.numel = 4096; mb.nbytes = 4096; mb.alloc_bytes = 4096; mb.dev_ptr = (CUdeviceptr)0xFFFFFFFFFFFFF800ULL;\n"
+                   "  if (!rt_mx_overlap(&ma, &mb)) return 9;\n"
+                   "  char *m3[] = {h[1], \"0\", h[2], h[3], \"1\", \"16\", \"1e300\"};\n"
+                   "  if (rt_mx_add_rmsnorm(st, m3, ec, eb, sizeof(eb)) != -1 || strcmp(ec, \"ERR_INVALID_ARG\") != 0) return 10;\n"
+                   "  char *m4[] = {h[1], h[8], h[8], h[2], h[7], h[7], h[7], h[7], h[7], h[10], h[3], \"4\", \"1\", \"32\", \"32\", \"1e300\", \"1.0\"};\n"
+                   "  if (rt_mx_moe_gate_up(st, m4, ec, eb, sizeof(eb)) != -1 || strcmp(ec, \"ERR_INVALID_ARG\") != 0 || !strstr(eb, \"alpha/limit\")) return 11;\n"
+                   "  char *m5[] = {h[1], h[8], h[8], h[2], h[7], h[7], h[7], h[7], h[7], h[10], h[3], \"4\", \"1\", \"32\", \"32\", \"1.0\", \"1e-100\"};\n"
+                   "  if (rt_mx_moe_gate_up(st, m5, ec, eb, sizeof(eb)) != -1 || strcmp(ec, \"ERR_INVALID_ARG\") != 0 || !strstr(eb, \"alpha/limit\")) return 12;\n"
+                   "  RtSlot oa = {0}, ob = {0}; oa.is_cuda = ob.is_cuda = true; oa.dtype = ob.dtype = DT_F32;\n"
+                   "  oa.dev_ptr = (CUdeviceptr)0x1000ULL; ob.dev_ptr = (CUdeviceptr)0x9000ULL; ob.numel = 16; ob.nbytes = 64;\n"
+                   "  oa.numel = -1; if (!rt_mx_overlap(&oa, &ob)) return 13;\n"
+                   "  oa.numel = (int64_t)1 << 62; if (!rt_mx_overlap(&oa, &ob)) return 14;\n"
+                   "  oa.numel = 16; oa.nbytes = 64; oa.alloc_bytes = 0x10000; if (!rt_mx_overlap(&oa, &ob)) return 15;\n"
+                   "  oa.alloc_bytes = 0; oa.numel = 0; oa.nbytes = 0; oa.dev_ptr = (CUdeviceptr)0x9010ULL; if (rt_mx_overlap(&oa, &ob)) return 16;\n"
+                   "  free(st); return 0;\n}\n"))
+         (_w (write-file cpath src))
+         (ok1 (run-step! "compile NVFP4/MXFP4 C11 host-guard probe"
+                         (list cc "-std=c11" "-O1" "-I." cpath "-o" bpath "-lm") nil nil)))
+    (and ok1 (run-step! "run NVFP4/MXFP4 C11 host-guard probe" (list bpath) nil nil))))
+
 ;; Runs C + mock CUDA/NCCL + Alien FFI suites in an isolated temp directory.
 (def xa-cli-main () -> i64 (!io !fs !exec !try)
   (let* ((cc (or (sh/which "cc") (sh/which "gcc") (sh/which "clang")))
@@ -226,7 +286,8 @@
                                         (list test-bin mock-cu mock-nc nccl-log)
                                         (list (cons "LD_LIBRARY_PATH" (prepend-ld lib-dir)))
                                         t)))
-                  (ok-aln (and ok-c (run-alien-driver! alien-bin lib-dir tmp))))
-             (check! "m15_quant_dist_ffi_test failed" ok-aln)
+                  (ok-aln (and ok-c (run-alien-driver! alien-bin lib-dir tmp)))
+                  (ok-fp4 (and ok-aln (run-nvfp4-mxfp4-c-guards! cc tmp))))
+             (check! "m15_quant_dist_ffi_test failed" ok-fp4)
              (print "M15_QUANT_DIST_FFI_OK")
              0)))))))

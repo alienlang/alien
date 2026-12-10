@@ -39,9 +39,10 @@
   ;; Validation, Geometry, and Naming
   ;; ---------------------------------------------------------------------------
 
-  ;; Ceiling integer division for positive integers.
-  (def- ceil-div ((a i64) (b i64)) -> i64
-    (fx/ (fx+ a (fx- b 1)) b))
+  ;; Overflow-free power-of-two ceiling division: ceil(a / 2^sh) for a >= 0 (sh >= 1).
+  (def- ceil-shr ((a i64) (sh i64)) -> i64
+    (let ((s (fx+ a (fx- (fxshl 1 sh) 1))))
+      (if (fx< s 0) (fx+ (fxshr (fx- a 1) sh) 1) (fxshr s sh))))
 
   ;; True when dt is a supported 16-bit TensorCore dtype ('bf16 or 'f16).
   (def bfm-tc-dt-ok-p ((dt any)) -> bool
@@ -51,32 +52,31 @@
   (def bfm-tc-arch-ok-p ((arch any)) -> bool
     (and (stringp arch) (or (equal arch "sm_80") (equal arch "sm_90"))))
 
-  ;; True when a * b <= 2^32 - 1 without fixnum overflow (for positive a, b).
-  (def- prod-u32-ok-p ((a i64) (b i64)) -> bool
-    (and (fx>= a 1) (fx>= b 1) (fx<= a (fx/ 4294967295 b))))
-
-  ;; Deterministic split-K count S_k in [1, 32] for bwd dV over batch B.
+  ;; Deterministic split-K count S_k in [1, 32] for bwd dV over batch B (overflow-free).
+  ;; For 1 <= d, r <= 2^27, ctas0 < 512 implies d*r <= 1,046,528, so cap-mem >= 128 > 32 never binds.
   (def bfm-tc-dv-splits ((b i64) (d i64) (r i64)) -> i64
-    (let* ((ctas0 (fx* (ceil-div d 32) (ceil-div r 64)))
-           (tgt (if (fx<= ctas0 0) 1 (ceil-div 512 ctas0)))
-           (by-b (fx/ b 128))
-           (cap-mem (if (or (fx<= d 0) (fx<= r 0)) 1 (fx/ 134217728 (fx* d r))))
-           (s0 (if (fx< tgt by-b) tgt by-b))
-           (s1 (if (fx< s0 cap-mem) s0 cap-mem)))
-      (cond ((fx< s1 1) 1) ((fx> s1 32) 32) (t s1))))
+    (if (or (fx< b 256) (not (fx= (fxshr (fxor (fx- d 1) (fx- r 1)) 27) 0)))
+      1
+      (let ((ctas0 (fx* (fxshr (fx+ d 31) 5) (fxshr (fx+ r 63) 6))))
+        (if (fx>= ctas0 512)
+          1
+          (let ((by-b (fxshr b 7)))
+            (if (fx<= ctas0 16)
+              (if (fx> by-b 32) 32 by-b)
+              (let ((tgt (fx/ (fx+ 511 ctas0) ctas0)))
+                (if (fx< tgt by-b) tgt by-b))))))))
 
   ;; True when (dt, B, D, R) can run on the fused TensorCore Bilinear-FM engine.
   (def bfm-tc-eligible-p ((dt any) (b i64) (d i64) (r i64)) -> bool
-    (if (not (and (bfm-tc-dt-ok-p dt) (fx>= b 1) (fx>= d 16) (fx>= r 16)
-                  (fx= (fxmod d 16) 0) (fx= (fxmod r 16) 0)))
+    (if (not (and (bfm-tc-dt-ok-p dt)
+                  (fx>= b 1) (fx<= b 2097120)
+                  (fx>= d 16) (fx<= d 2097120) (fx= (fxand d 15) 0)
+                  (fx>= r 16) (fx<= r 4194240) (fx= (fxand r 15) 0)
+                  (fx<= (fx* b d) 4294967295)
+                  (fx<= (fx* b r) 4294967295)
+                  (fx<= (fx* d r) 4294967295)))
       nil
-      (let* ((gm-b64 (ceil-div b 64)) (gm-b32 (ceil-div b 32))
-             (gn-r64 (ceil-div r 64)) (gm-d (ceil-div d 32)) (gn-d (ceil-div d 64))
-             (sk (bfm-tc-dv-splits b d r)))
-        (and (fx<= gm-b64 65535) (fx<= gm-b32 65535) (fx<= gn-r64 65535)
-             (fx<= gm-d 65535) (fx<= gn-d 65535)
-             (prod-u32-ok-p b d) (prod-u32-ok-p b r)
-             (prod-u32-ok-p d r) (prod-u32-ok-p sk (fx* d r))))))
+      (fx<= (fx* (bfm-tc-dv-splits b d r) (fx* d r)) 4294967295)))
 
   ;; Validate dtype and arch or fail closed.
   (def- check-dt-arch! ((who str) (arch str) (dt sym)) -> bool
@@ -85,19 +85,19 @@
 
   ;; Grid (gx gy gz) for bfm-tc-fwd: (ceil(R/64), ceil(B/32), 1).
   (def bfm-tc-fwd-grid ((b i64) (r i64)) -> (list i64)
-    (list (ceil-div r 64) (ceil-div b 32) 1))
+    (list (ceil-shr r 6) (ceil-shr b 5) 1))
 
   ;; Grid (gx gy gz) for bfm-tc-bwd-dx: (ceil(D/64), ceil(B/32), 1).
   (def bfm-tc-bwd-dx-grid ((b i64) (d i64)) -> (list i64)
-    (list (ceil-div d 64) (ceil-div b 32) 1))
+    (list (ceil-shr d 6) (ceil-shr b 5) 1))
 
   ;; Grid (gx gy gz) for bfm-tc-bwd-dv-s1: (ceil(R/64), ceil(D/32), S_k).
   (def bfm-tc-bwd-dv-s1-grid ((b i64) (d i64) (r i64)) -> (list i64)
-    (list (ceil-div r 64) (ceil-div d 32) (bfm-tc-dv-splits b d r)))
+    (list (ceil-shr r 6) (ceil-shr d 5) (bfm-tc-dv-splits b d r)))
 
   ;; Grid (gx gy gz) for bfm-tc-bwd-dv-s2: (ceil(D*R/256), 1, 1).
   (def bfm-tc-bwd-dv-s2-grid ((d i64) (r i64)) -> (list i64)
-    (list (ceil-div (fx* d r) 256) 1 1))
+    (list (ceil-shr (fx* d r) 8) 1 1))
 
   ;; Entry name for fused TensorCore Bilinear-FM forward (infer or train with XV).
   (def bfm-tc-fwd-name ((dt sym) (train-p bool)) -> str
@@ -119,11 +119,16 @@
   ;; Low-Level PTX Emission Helpers
   ;; ---------------------------------------------------------------------------
 
+  (def- join-nl-lp ((xs (list str)) (sb !strbuf)) -> str
+    (if (null xs) (strbuf-to-str sb)
+      (let (((sb1 !strbuf) (strbuf-push-str! sb (car xs))))
+        (if (null (cdr xs)) (strbuf-to-str sb1)
+          (let (((sb2 !strbuf) (strbuf-push-byte! sb1 10)))
+            (join-nl-lp (cdr xs) sb2))))))
+
   (def- join-nl ((xs (list str))) -> str
-    (cond
-      ((null xs) "")
-      ((null (cdr xs)) (car xs))
-      (t (cat (car xs) "\n" (join-nl (cdr xs))))))
+    (let (((sb !strbuf) (strbuf-new 8192)))
+      (join-nl-lp xs sb)))
 
   (def- lfor ((i i64) (hi i64) (f (fn (i64) (list str)))) -> (list str)
     (if (fx>= i hi) nil (append (funcall f i) (lfor (fx+ i 1) hi f))))
@@ -164,11 +169,16 @@
     (list (cat "  setp.lt.u64 %p1, " lreg ", " rreg ";")
           "  or.pred %p0, %p0, %p1;"))
 
-  ;; Check pointer low-bit mask (1 for 2B, 3 for 4B) and accumulate into %p0.
+  ;; Check pointer low-bit alignment mask (1 for 2B, 3 for 4B, 7 for 8B) into %p0.
   (def- chk-align ((preg str) (mask i64)) -> (list str)
     (list (cat "  and.b64 %rd37, " preg ", " (str mask) ";")
-          "  setp.ne.u64 %p1, %rd37, 0;"
-          "  or.pred %p0, %p0, %p1;"))
+          "  setp.ne.u64 %p1, %rd37, 0; or.pred %p0, %p0, %p1;"))
+
+  ;; Fail-closed non-null pointer traps, emitted right after `@%p0 trap` (register-neutral on every ptxas/arch).
+  (def- chk-nonnull ((pregs (list str))) -> (list str)
+    (if (null pregs) nil
+      (cons (cat "  setp.eq.u64 %p1, " (car pregs) ", 0; @%p1 trap;")
+            (chk-nonnull (cdr pregs)))))
 
   ;; Check block dims = (bx, 1, 1) and initialize %p0.
   (def- chk-block ((bx i64)) -> (list str)
@@ -177,15 +187,17 @@
           "  mov.u32 %r30, %ntid.y; setp.ne.u32 %p1, %r30, 1; or.pred %p0, %p0, %p1;"
           "  mov.u32 %r30, %ntid.z; setp.ne.u32 %p1, %r30, 1; or.pred %p0, %p0, %p1;"))
 
-  ;; Check %nctaid.<axis> == ceil_div(dim-reg, tile) (or exact == dim-reg when tile == 1).
+  ;; Check %nctaid.<axis> == ceil_div(dim-reg, tile) without 32-bit wraparound (tile in {1,32,64,256}).
   (def- chk-grid-ceil ((axis str) (dreg str) (tile i64)) -> (list str)
     (if (fx= tile 1)
       (list (cat "  mov.u32 %r30, %nctaid." axis ";")
             (cat "  setp.ne.u32 %p1, %r30, " dreg "; or.pred %p0, %p0, %p1;"))
-      (list (cat "  add.u32 %r31, " dreg ", " (str (fx- tile 1)) ";")
-            (cat "  div.u32 %r31, %r31, " (str tile) ";")
-            (cat "  mov.u32 %r30, %nctaid." axis ";")
-            "  setp.ne.u32 %p1, %r30, %r31; or.pred %p0, %p0, %p1;")))
+      (let ((sh (cond ((fx= tile 32) "5") ((fx= tile 64) "6") (t "8"))))
+        (list (cat "  sub.u32 %r31, " dreg ", 1;")
+              (cat "  shr.u32 %r31, %r31, " sh ";")
+              "  add.u32 %r31, %r31, 1;"
+              (cat "  mov.u32 %r30, %nctaid." axis ";")
+              "  setp.ne.u32 %p1, %r30, %r31; or.pred %p0, %p0, %p1;"))))
 
   ;; Check a 16-multiple dimension reg: reg >= 16 and (reg & 15) == 0.
   (def- chk-dim16 ((dreg str)) -> (list str)
@@ -299,7 +311,6 @@
             (cat "  bra " lbl-e ";")
             (cat lbl-s ":")
             "  mov.u32 %r48, 0;"
-            "  .pragma \"nounroll\";"
             (cat lbl-l ":")
             "  mov.b16 %h2, 0;"
             "  @%p2 ld.global.nc.b16 %h2, [%rd38];"
@@ -337,7 +348,6 @@
           (cat "  bra " lbl-e ";")
           (cat lbl-s ":")
           "  mov.u32 %r48, 0;"
-          "  .pragma \"nounroll\";"
           (cat lbl-l ":")
           "  mov.b16 %h2, 0;"
           "  @%p2 ld.global.nc.b16 %h2, [%rd38];"
@@ -526,6 +536,7 @@
         (if train-p (chk-len "%rd13" "%rd36") nil)
         (lfor 0 (len pregs) (lambda ((i i64)) (chk-align (at pregs i) 1)))
         (list "  @%p0 trap;")
+        (chk-nonnull pregs)
         ;; Coordinates: wm=(tid>>6)&1, wn=(tid>>5)&1, m0=ctaid.y*32, n0=ctaid.x*64
         (chk-all-16b (list "%rd0" "%rd1"))
         (list "  mov.u32 %r0, %tid.x; and.b32 %r1, %r0, 31;"
@@ -764,6 +775,7 @@
         (chk-prod-u32 "%r6" "%r7") (chk-len "%rd13" "%rd36") (chk-len "%rd14" "%rd36")
         (lfor 0 5 (lambda ((i i64)) (chk-align (at pregs i) 1)))
         (list "  @%p0 trap;")
+        (chk-nonnull pregs)
         (chk-all-16b (list "%rd0" "%rd1" "%rd2"))
         (list "  mov.u32 %r0, %tid.x; and.b32 %r1, %r0, 31;"
               "  shr.u32 %r2, %r0, 6; shr.u32 %r3, %r0, 5; and.b32 %r3, %r3, 1;"
@@ -951,6 +963,7 @@
         (chk-align "%rd0" 1) (chk-align "%rd1" 1) (chk-align "%rd2" 1)
         (chk-align "%rd3" 7) (chk-align "%rd4" 7)
         (list "  @%p0 trap;")
+        (chk-nonnull (list "%rd0" "%rd1" "%rd2" "%rd3" "%rd4"))
         (chk-all-16b (list "%rd0" "%rd1" "%rd2"))
         ;; Exact contiguous B-slice [b_start, b_end) for split sp = %ctaid.z (zero overlap/gaps)
         (list "  mov.u32 %r0, %tid.x; and.b32 %r1, %r0, 31;"
@@ -1047,8 +1060,9 @@
         (chk-len "%rd12" "%rd36") (chk-len "%rd13" "%rd36")
         (chk-align "%rd0" 3) (chk-align "%rd1" 3)
         (chk-align "%rd2" 1) (chk-align "%rd3" 1)
-        (list "  @%p0 trap;"
-              "  mov.u32 %r0, %ctaid.x; shl.b32 %r0, %r0, 8;"
+        (list "  @%p0 trap;")
+        (chk-nonnull (list "%rd0" "%rd1" "%rd2" "%rd3"))
+        (list "  mov.u32 %r0, %ctaid.x; shl.b32 %r0, %r0, 8;"
               "  mov.u32 %r1, %tid.x; add.u32 %r0, %r0, %r1;"
               "  setp.ge.u32 %p2, %r0, %r6; @%p2 bra L_S2_END;"
               "  cvt.u64.u32 %rd20, %r0; shl.b64 %rd20, %rd20, 2;"

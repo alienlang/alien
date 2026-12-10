@@ -201,16 +201,23 @@
 
   ;; True iff 16-byte raw IPv6 address is IPv4-mapped ::ffff:0:0/96.
   (def- v6-is-mapped-p ((b str)) -> bool
-    (and (fx= (len b) 16)
-         (fx= (v6-hextet b 0) 0) (fx= (v6-hextet b 1) 0) (fx= (v6-hextet b 2) 0)
+    (and (fx= (len b) 16) (fx= (byte b 0) 0) (fx= (byte b 1) 0)
+         (fx= (v6-hextet b 1) 0) (fx= (v6-hextet b 2) 0)
          (fx= (v6-hextet b 3) 0) (fx= (v6-hextet b 4) 0) (fx= (v6-hextet b 5) 65535)))
 
   ;; True iff 16-byte raw IPv6 address is NAT64 well-known prefix 64:ff9b::/96 (denied in v2).
   (def- v6-is-nat64-p ((b str)) -> bool
-    (and (fx= (len b) 16)
-         (fx= (v6-hextet b 0) 100) (fx= (v6-hextet b 1) 65435)
-         (fx= (v6-hextet b 2) 0) (fx= (v6-hextet b 3) 0)
-         (fx= (v6-hextet b 4) 0) (fx= (v6-hextet b 5) 0)))
+    (and (fx= (len b) 16) (fx= (byte b 0) 0) (fx= (byte b 1) 100)
+         (fx= (v6-hextet b 1) 65435) (fx= (v6-hextet b 2) 0)
+         (fx= (v6-hextet b 3) 0) (fx= (v6-hextet b 4) 0) (fx= (v6-hextet b 5) 0)))
+
+  ;; True iff 16-byte IPv6 address is all-zeros (::) or multicast (ff00::/8).
+  (def- v6-unspec-or-mcast-p ((b str)) -> bool
+    (let ((b0 (byte b 0)))
+      (or (fx= b0 255)
+          (and (fx= b0 0) (fx= (byte b 1) 0)
+               (fx= (v6-hextet b 1) 0) (fx= (v6-hextet b 2) 0) (fx= (v6-hextet b 3) 0)
+               (fx= (v6-hextet b 4) 0) (fx= (v6-hextet b 5) 0) (fx= (v6-hextet b 6) 0) (fx= (v6-hextet b 7) 0)))))
 
   ;; Compare top rem bits of 16-byte addresses a and b starting at byte index i.
   (def- v6-prefix-eq-loop ((a str) (b str) (i i64) (rem i64)) -> bool
@@ -270,27 +277,29 @@
   ;; reclassifying on-link GUAs to ZONE-LAN (2), denying off-link ULA (0), and preserving PUBLIC (3).
   (def os-net-effective-zone-v6 ((ip6 str) (is-native bool)
                                  (ifcs (map i64 cs/NetInterfaceState))) -> i64
-    (cond
-      ((not (fx= (len ip6) 16)) 0)
-      ((v6-is-mapped-p ip6)
-       (let ((v4 (sub ip6 12 16)))
-         (pipe-effective-zone-v4 v4 is-native (if is-native (map-keys ifcs) nil) ifcs)))
-      ((v6-is-nat64-p ip6) 0)
-      (t
-       (let ((z (acc/os-net-zone-v6 (v6-hextet ip6 0) (v6-hextet ip6 1) (v6-hextet ip6 2)
-                                    (v6-hextet ip6 3) (v6-hextet ip6 4) (v6-hextet ip6 5)
-                                    (v6-hextet ip6 6) (v6-hextet ip6 7))))
-         (if (not is-native)
-           z
-           (let* ((scan (scan-ifcs-eff-v6-loop (map-keys ifcs) ifcs ip6 nil))
-                  (denied (car scan))
-                  (on-link (cdr scan)))
-             (cond
-               (denied 0)
-               ((or (fx= z 0) (fx= z 1)) z)
-               (on-link 2)
-               ((fx= z 2) 0)
-               (t z))))))))
+    (if (not (fx= (len ip6) 16))
+      0
+      (let ((b0 (byte ip6 0)))
+        (cond
+          ((and (fx= b0 0) (v6-is-mapped-p ip6))
+           (let ((v4 (sub ip6 12 16)))
+             (pipe-effective-zone-v4 v4 is-native (if is-native (map-keys ifcs) nil) ifcs)))
+          ((and (fx= b0 0) (v6-is-nat64-p ip6)) 0)
+          (t
+           (let ((z (acc/os-net-zone-v6 (v6-hextet ip6 0) (v6-hextet ip6 1) (v6-hextet ip6 2)
+                                        (v6-hextet ip6 3) (v6-hextet ip6 4) (v6-hextet ip6 5)
+                                        (v6-hextet ip6 6) (v6-hextet ip6 7))))
+             (if (not is-native)
+               z
+               (let* ((scan (scan-ifcs-eff-v6-loop (map-keys ifcs) ifcs ip6 nil))
+                      (denied (car scan))
+                      (on-link (cdr scan)))
+                 (cond
+                   (denied 0)
+                   ((or (fx= z 0) (fx= z 1)) z)
+                   (on-link 2)
+                   ((fx= z 2) 0)
+                   (t z))))))))))
 
   ;; Derive effective route MTU bound into TcpConn: 1,280 B for off-link IPv6, else min(ifc-mtu, 1500).
   (def os-net-route-eff-mtu ((family i64) (is-on-link bool) (ifc-mtu i64)) -> i64
@@ -344,7 +353,7 @@
              (select-native-v6-loop (cdr ks) imap ip6 eff-z k plen (cs/netinterfacestate-ifc-epoch is)
                                     ip6 own6 2)
              (select-native-v6-loop (cdr ks) imap ip6 eff-z best-id best-plen best-ep best-nh best-src best-z)))
-          ((and (fx= eff-z 3) (fx= (len gw6) 16))
+          ((and (fx= eff-z 3) (fx= (len gw6) 16) (not (v6-unspec-or-mcast-p gw6)))
            (if (or (fx<= best-id 0) (fx< k best-id))
              (select-native-v6-loop (cdr ks) imap ip6 eff-z k 0 (cs/netinterfacestate-ifc-epoch is)
                                     gw6 own6 3)
@@ -397,11 +406,13 @@
                 (equal (routechoice-next-hop rt2) (routechoice-next-hop route))
                 (equal (routechoice-src-addr rt2) (routechoice-src-addr route))))))))
 
-  ;; Deterministic native IPv6 route selection: on-link (ZONE-LAN 2) or certified gateway_ipv6 (ZONE-PUBLIC 3).
+  ;; Deterministic native IPv6 route selection: rejects unnormalized IPv4-mapped ::ffff:0:0/96,
+  ;; else selects on-link (ZONE-LAN 2) or certified non-zero gateway_ipv6 (ZONE-PUBLIC 3).
   (def os-net-select-native-route-v6 ((ks (list i64)) (imap (map i64 cs/NetInterfaceState))
                                       (ip6 str)) -> (? RouteChoice)
     (let ((eff-z (os-net-effective-zone-v6 ip6 t imap)))
-      (if (or (fx= eff-z 2) (fx= eff-z 3))
+      (if (and (or (fx= eff-z 2) (fx= eff-z 3))
+               (not (and (fx= (byte ip6 0) 0) (v6-is-mapped-p ip6))))
         (select-native-v6-loop ks imap ip6 eff-z 0 -1 0 "" "" eff-z)
         nil)))
 
