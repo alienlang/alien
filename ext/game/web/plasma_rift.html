@@ -155,35 +155,76 @@
     });
 
     for (const b of agmpDrawer.querySelectorAll('[data-preset]')) {
-      b.addEventListener('click', () => { agmpCode.value = PRESETS[b.dataset.preset]; compileLive(agmpCode.value); });
+      b.addEventListener('click', () => {
+        agmpCode.value = PRESETS[b.dataset.preset];
+        compileLive(agmpCode.value).catch((e) => { agmpStatus.textContent = `Error: ${e.message || e}`; });
+      });
     }
 
     async function ensureWorker() {
       if (mutReady && mutWorker) return;
       if (mutInitPromise) return mutInitPromise;
       mutInitPromise = (async () => {
+        if (mutWorker) mutWorker.terminate();
         const w = new Worker('../assets/game_mutator_worker.mjs', { type: 'module' });
+        mutWorker = w;
         const resp = await fetch('../assets/alien_games_livec.wasm');
-        if (!resp.ok) throw new Error(`HTTP ${resp.status}`);
-        const bytes = new Uint8Array(await resp.arrayBuffer());
+        if (!resp.ok) {
+          if (mutWorker === w) { w.terminate(); mutWorker = null; }
+          throw new Error(`HTTP ${resp.status}`);
+        }
+        const livecBytes = new Uint8Array(await resp.arrayBuffer());
         await new Promise((resolve, reject) => {
-          const to = setTimeout(() => reject(new Error('worker init timeout')), 5000);
-          w.onerror = (e) => { clearTimeout(to); mutBusy = false; reject(new Error(e.message || 'worker error')); };
+          const initTimer = setTimeout(() => {
+            if (mutWorker === w) {
+              w.terminate();
+              mutWorker = null; mutReady = false; mutActive = false; mutBusy = false;
+              agmpMs.textContent = 'Timeout';
+              agmpStatus.textContent = 'Mutator worker init exceeded 2000 ms; worker terminated.';
+            }
+            reject(new Error('Mutator worker init timeout'));
+          }, 2000);
+          w.onerror = (e) => {
+            clearTimeout(initTimer);
+            if (mutWorker === w) {
+              w.terminate();
+              mutWorker = null; mutReady = false; mutActive = false; mutBusy = false;
+              agmpMs.textContent = 'Error';
+              agmpStatus.textContent = `Worker error: ${e.message || e}`;
+            }
+            reject(new Error(e.message || 'worker error'));
+          };
           w.onmessage = (ev) => {
+            if (mutWorker !== w) return;
             const m = ev.data || {};
-            if (m.type === 'ready') { clearTimeout(to); mutWorker = w; mutReady = true; resolve(); }
+            if (m.type === 'init_ok') { clearTimeout(initTimer); mutReady = true; agmpMs.textContent = 'livec ready'; resolve(); }
             else if (m.type === 'compile_res') {
               if (m.id !== latestCompileId) return;
-              if (m.ok) { mutActive = true; agmpMs.textContent = `${m.totalMs.toFixed(2)} ms`; agmpStatus.textContent = `Plasma script live (${m.wasmBytes} B audited Wasm)!`; }
-              else agmpStatus.textContent = `Rejected: ${m.error}`;
+              if (m.ok) {
+                mutActive = true;
+                agmpMs.textContent = `${m.totalMs.toFixed(2)} ms (${m.wasmBytesLen} B)`;
+                agmpStatus.textContent = `Plasma script live (${m.wasmBytesLen} B audited Wasm)!`;
+              } else {
+                agmpStatus.textContent = `Rejected: ${m.error}`;
+              }
             } else if (m.type === 'run_res') {
               mutBusy = false;
               if (mutActive && m.ok && m.agov && m.epoch === mutEpoch) pendingAgov = new Uint8Array(m.agov);
+            } else if (m.type === 'error' && !mutReady) {
+              clearTimeout(initTimer);
+              w.terminate();
+              mutWorker = null; mutReady = false; mutActive = false; mutBusy = false;
+              agmpMs.textContent = 'Error';
+              agmpStatus.textContent = `Worker init error: ${m.error}`;
+              reject(new Error(String(m.error)));
+            } else if (m.type === 'error') {
+              mutBusy = false;
+              agmpStatus.textContent = `Worker error: ${m.error}`;
             }
           };
-          w.postMessage({ type: 'init', id: ++mutReqId, wasmBytes: bytes });
+          w.postMessage({ type: 'init', id: ++mutReqId, livecBytes: livecBytes.buffer }, [livecBytes.buffer]);
         });
-      })().catch((err) => { mutInitPromise = null; throw err; });
+      })().finally(() => { mutInitPromise = null; });
       return mutInitPromise;
     }
 
@@ -194,7 +235,7 @@
       mutWorker.postMessage({ type: 'compile', id: cid, source: src });
     }
 
-    btnApply.addEventListener('click', () => { compileLive(agmpCode.value).catch((e) => { agmpStatus.textContent = `Error: ${e.message}`; }); });
+    btnApply.addEventListener('click', () => { compileLive(agmpCode.value).catch((e) => { agmpStatus.textContent = `Error: ${e.message || e}`; }); });
     btnReset.addEventListener('click', () => { mutEpoch++; latestCompileId = 0; mutActive = false; mutBusy = false; pendingAgov = null; host.resetParamsToDefault(); agmpStatus.textContent = 'Default parameters restored.'; });
     btnRestart.addEventListener('click', () => {
       mutEpoch++; pendingAgov = null; recordedInputs = []; ghostIdx = 0;
