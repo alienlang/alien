@@ -22,6 +22,7 @@ import {
   AlienDBError,
   PROFILE_CORE,
   PROFILE_FULL,
+  PROFILE_LOCAL,
   PROFILE_SEARCH,
   admqEncode,
   admqWasmBudget,
@@ -30,8 +31,9 @@ import {
   errorCodeFromStatus,
 } from './admp_codec.mjs';
 
-/** Map a profile name ('core'|'search'|'full') to its numeric profile level (1|2|3). */
+/** Map a profile name ('local'|'core'|'search'|'full') to its numeric profile level (0|1|2|3). */
 export function profileLevelFromName(profile) {
+  if (profile === 'local') return PROFILE_LOCAL;
   if (profile === 'core') return PROFILE_CORE;
   if (profile === 'search') return PROFILE_SEARCH;
   if (profile === 'full') return PROFILE_FULL;

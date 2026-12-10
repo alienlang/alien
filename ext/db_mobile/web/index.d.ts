@@ -51,6 +51,7 @@ export declare const DUR_MODE_FULL: number;
 export declare const DUR_CLASS_NONE: number;
 export declare const DUR_CLASS_TERM: number;
 export declare const DUR_CLASS_POWER: number;
+export declare const PROFILE_LOCAL: number;
 export declare const PROFILE_CORE: number;
 export declare const PROFILE_SEARCH: number;
 export declare const PROFILE_FULL: number;
@@ -64,7 +65,7 @@ export declare function assertU60(v: bigint | number, name?: string): bigint;
 
 export type DurabilityModeName = 'none' | 'normal' | 'full';
 export type DurabilityClassName = 'none' | 'termination-safe' | 'power-safe';
-export type ProfileName = 'core' | 'search' | 'full';
+export type ProfileName = 'local' | 'core' | 'search' | 'full';
 export type ColumnTypeName = 'i64' | 'f64' | 'bool' | 'str' | 'bytes';
 export type SyncGranularityName = 'local' | 'cell' | 'row';
 
