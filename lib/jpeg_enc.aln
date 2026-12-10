@@ -1178,6 +1178,29 @@
                      (tok (fxor (fxor (fxshl (fx+ ac-base sym-v) 16) (fxshl cat 12)) amp)))
                 (tok-ac-loop! ws (fx+ k 1) lnz 0 cat-lut ac-base (tok-push! t1 tok)))))))))
 
+  ;; Fast unchecked AC token emitter with register-carried write cursor n (caller guarantees n + 65 <= cap).
+  (def- tok-ac-fast! ((ws &i64-vec) (k i64) (lnz i64) (run i64) (cat-lut i64-vec)
+                      (ac-base i64) (n i64) (tb !i32-vec)) -> !i32-vec
+    (if (fx> k lnz)
+      (if (fx< lnz 63)
+        (i32-vec-set (i32-vec-set tb n (fxshl ac-base 16)) 0 (fx+ n 1))
+        (i32-vec-set tb 0 n))
+      (let ((v (i64-vec-ref ws (fx+ 64 k))))
+        (if (fx= v 0)
+          (tok-ac-fast! ws (fx+ k 1) lnz (fx+ run 1) cat-lut ac-base n tb)
+          (let ((av (if (fx< v 0) (fx- 0 v) v)))
+            (cond
+              ((fx> av 1023) (i32-vec-set (i32-vec-set tb 0 n) 2 2))
+              ((fx>= run 16)
+               (tok-ac-fast! ws k lnz (fx- run 16) cat-lut ac-base (fx+ n 1)
+                             (i32-vec-set tb n (fxshl (fx+ ac-base 240) 16))))
+              (t
+               (let* ((cat (i64-vec-ref cat-lut av))
+                      (sym-v (fxor (fxshl run 4) cat))
+                      (amp (if (fx< v 0) (fx+ v (fx- (fxshl 1 cat) 1)) v))
+                      (tok (fxor (fxor (fxshl (fx+ ac-base sym-v) 16) (fxshl cat 12)) amp)))
+                 (tok-ac-fast! ws (fx+ k 1) lnz 0 cat-lut ac-base (fx+ n 1) (i32-vec-set tb n tok))))))))))
+
   ;; Encodes DC + AC tokens for quantized block ws[64..127] (last-nz in ws[0]) into affine tb.
   (def- tok-block! ((ws &i64-vec) (comp i64) (cat-lut i64-vec) (tb !i32-vec)) -> !i32-vec
     (if (not (fx= (i32-vec-ref tb 2) 0))
@@ -1186,11 +1209,14 @@
              (lnz (i64-vec-ref ws 0))
              (dc-base (if (fx= comp 0) 0 256))
              (ac-base (if (fx= comp 0) 512 768))
-             (fslot (fx+ 6 comp)))
+             (fslot (fx+ 6 comp))
+             (n (i32-vec-ref tb 0))
+             (cap (i32-vec-ref tb 1)))
         (if (and (fx= (i32-vec-ref tb 14) 1) (fx= (i32-vec-ref tb fslot) -1))
-          (let* ((idx (i32-vec-ref tb 0))
-                 ((t1 !i32-vec) (i32-vec-set (i32-vec-set (i32-vec-set tb fslot idx) (fx+ 9 comp) dc) (fx+ 3 comp) dc)))
-            (tok-ac-loop! ws 1 lnz 0 cat-lut ac-base (tok-push! t1 -1)))
+          (let (((t1 !i32-vec) (i32-vec-set (i32-vec-set (i32-vec-set tb fslot n) (fx+ 9 comp) dc) (fx+ 3 comp) dc)))
+            (if (fx<= (fx+ n 65) cap)
+              (tok-ac-fast! ws 1 lnz 0 cat-lut ac-base (fx+ n 1) (i32-vec-set t1 n -1))
+              (tok-ac-loop! ws 1 lnz 0 cat-lut ac-base (tok-push! t1 -1))))
           (let* ((prev-dc (i32-vec-ref tb (fx+ 3 comp)))
                  (diff (fx- dc prev-dc))
                  (adiff (if (fx< diff 0) (fx- 0 diff) diff)))
@@ -1200,7 +1226,9 @@
                      (amp (if (fx< diff 0) (fx+ diff (fx- (fxshl 1 dcat) 1)) diff))
                      (dtok (fxor (fxor (fxshl (fx+ dc-base dcat) 16) (fxshl dcat 12)) amp))
                      ((t1 !i32-vec) (i32-vec-set tb (fx+ 3 comp) dc)))
-                (tok-ac-loop! ws 1 lnz 0 cat-lut ac-base (tok-push! t1 dtok)))))))))
+                (if (fx<= (fx+ n 65) cap)
+                  (tok-ac-fast! ws 1 lnz 0 cat-lut ac-base (fx+ n 1) (i32-vec-set t1 n dtok))
+                  (tok-ac-loop! ws 1 lnz 0 cat-lut ac-base (tok-push! t1 dtok))))))))))
 
   ;; Appends dummy luma block tokens (DC diff=0, AC EOB) into tb.
   (def- tok-dummy! ((tb !i32-vec)) -> !i32-vec
