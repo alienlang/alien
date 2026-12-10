@@ -539,7 +539,7 @@ inline std::vector<AlVal> al_pmap(const AlVal&, const AlVal&) { return {}; }
 [[nodiscard]] AlVal xa_be_x64_nzc_defs_insts(auto insts, auto i, auto n, auto m);
 [[nodiscard]] AlVal xa_be_x64_nzc_target(auto blks, auto j, auto n, auto sn, auto v, auto k, auto v_fix_p, auto res);
 [[nodiscard]] AlVal xa_be_x64_nzc_insts_ctz_p(auto insts, auto i, auto n);
-[[nodiscard]] AlVal xa_be_x64_pred_add(auto b, auto ss, auto acc);
+[[nodiscard]] AlMap xa_be_x64_pred_add(auto b, auto ss, AlMap acc);
 [[nodiscard]] AlVal xa_be_x64_ft_align_loop(auto ord, auto prev, auto pc, auto align_m);
 [[nodiscard]] AlVal xa_be_x64_gcd_skip_nils(auto xs, auto n, auto acc);
 [[nodiscard]] AlVal xa_be_x64_gcd_noreturn_lbl_p(auto lbl);
@@ -2817,7 +2817,7 @@ inline std::vector<AlVal> al_pmap(const AlVal&, const AlVal&) { return {}; }
   }
 }
 
-/// Pushes every instruction and terminator of blocks i..n-1 onto acc, the worklist xa-be-x64-nzc-refs scans.
+/// Pushes every instruction's and terminator's args of blocks i..n-1 onto acc, the worklist xa-be-x64-nzc-refs scans.
 // local
 [[nodiscard]] AlVal xa_be_x64_nzc_all_forms(auto blks, auto i, auto n, auto acc) {
   if (i >= n) {
@@ -2825,17 +2825,22 @@ inline std::vector<AlVal> al_pmap(const AlVal&, const AlVal&) { return {}; }
   } else {
     const auto b = xa_air_v_blk_at(blks, i);
     const auto insts = xa_air_blk_insts(b);
-    const auto acc1 = xa_be_x64_nzc_insts_forms(
-      insts,
-      int64_t{0},
-      xa_air_v_ninsts(insts),
-      al_cons(xa_air_blk_term(b), acc)
+    const auto tm = xa_air_blk_term(b);
+    return xa_be_x64_nzc_all_forms(
+      blks,
+      al_fx_add(i, int64_t{1}),
+      n,
+      xa_be_x64_nzc_insts_forms(
+        insts,
+        int64_t{0},
+        xa_air_v_ninsts(insts),
+        al_if(al_is_null(tm), [&]() { return acc; }, [&]() { return al_cons(xa_air_term_args(tm), acc); })
+      )
     );
-    return xa_be_x64_nzc_all_forms(blks, al_fx_add(i, int64_t{1}), n, acc1);
   }
 }
 
-/// Pushes the instructions i..n-1 of one block onto acc.
+/// Pushes the operand lists of instructions i..n-1 of one block onto acc.
 // local
 [[nodiscard]] AlVal xa_be_x64_nzc_insts_forms(auto insts, auto i, auto n, auto acc) {
   if (i >= n) {
@@ -2845,7 +2850,7 @@ inline std::vector<AlVal> al_pmap(const AlVal&, const AlVal&) { return {}; }
       insts,
       al_fx_add(i, int64_t{1}),
       n,
-      al_cons(xa_air_v_inst_at(insts, i), acc)
+      al_cons(xa_air_inst_args(xa_air_v_inst_at(insts, i)), acc)
     );
   }
 }
@@ -3032,10 +3037,10 @@ inline std::vector<AlVal> al_pmap(const AlVal&, const AlVal&) { return {}; }
 // local
 [[nodiscard]] AlVal xa_be_x64_nzc_blk(auto blks, auto i, auto defs, auto refs, auto valtbl, auto entry, auto res) {
   const auto tm = xa_air_blk_term(xa_air_v_blk_at(blks, i));
-  const auto targs = al_if(al_is_pair(tm), [&]() { return xa_air_term_args(tm); }, [&]() { return nullptr; });
+  const auto targs = al_if((!al_is_null(tm)), [&]() { return xa_air_term_args(tm); }, [&]() { return nullptr; });
   const auto c = al_if(al_is_pair(targs), [&]() { return al_head(targs); }, [&]() { return nullptr; });
   const auto cdef = [&]() -> AlVal {
-    if (al_is_pair(tm) &&
+    if ((!al_is_null(tm)) &&
       al_equal(al_str(xa_air_term_op(tm)), "br") &&
       al_eq(xa_air_v_op_tag(c), al_sym("var")) &&
       al_has(defs, xa_air_v_op_arg1(c))) {
@@ -3499,7 +3504,8 @@ inline std::vector<AlVal> al_pmap(const AlVal&, const AlVal&) { return {}; }
 }
 
 /// Map each block id to the ids of its distinct CFG predecessors (terminator and `h.catch.enter` successors).
-[[nodiscard]] AlVal xa_be_x64_pred_sets(auto blks, auto b, auto nb, auto bmap, auto acc) {
+// !unique: acc: !map, -> !map
+[[nodiscard]] AlMap xa_be_x64_pred_sets(auto blks, auto b, auto nb, auto bmap, AlMap acc) {
   if (b >= nb) {
     return acc;
   } else {
@@ -3514,28 +3520,32 @@ inline std::vector<AlVal> al_pmap(const AlVal&, const AlVal&) { return {}; }
 }
 
 /// Record block `b` as a predecessor of every successor id in `ss`.
-[[nodiscard]] AlVal xa_be_x64_pred_add(auto b, auto ss, auto acc) {
+// !unique: acc: !map, -> !map
+[[nodiscard]] AlMap xa_be_x64_pred_add(auto b, auto ss, AlMap acc) {
   if (al_is_null(ss)) {
     return acc;
   } else {
     return xa_be_x64_pred_add(
       b,
       al_tail(ss),
-      al_put(acc, al_head(ss), al_cons(b, al_if(al_has(acc, al_head(ss)), [&]() { return al_get(acc, al_head(ss)); }, [&]() { return nullptr; })))
+      al_put(acc, al_head(ss), al_cons(b, al_get(acc, al_head(ss))))
     );
   }
 }
 
-/// Layout align map with every block whose only predecessor is the block laid out right before it marked `'ft`: such a
-/// block (an unrolled loop copy chained by fallthrough) is never a branch target from elsewhere, so the align16 padding
-/// xa-be-x64-lower-blks-loop gives loop headers would only execute nops on every iteration.
+/// Layout align map with fallthrough-only blocks marked `'ft`; skipped when no non-entry block is a loop header.
 [[nodiscard]] AlVal xa_be_x64_ft_align_m(auto ord, auto blks, auto bmap, auto align_m) {
-  return xa_be_x64_ft_align_loop(
-    ord,
-    nullptr,
-    xa_be_x64_pred_sets(blks, int64_t{0}, xa_air_v_nblks(blks), bmap, AlMap{}),
-    align_m
-  );
+  const auto nb = xa_air_v_nblks(blks);
+  if ((nb <= int64_t{1}) || (!(al_truthy(xa_be_x64_blks_has_lh_p(blks, int64_t{1}, nb))))) {
+    return align_m;
+  } else {
+    return xa_be_x64_ft_align_loop(
+      ord,
+      nullptr,
+      xa_be_x64_pred_sets(blks, int64_t{0}, nb, bmap, {}),
+      align_m
+    );
+  }
 }
 
 /// Walk the layout order `ord` (previous block id `prev`) marking fallthrough-only blocks with no align record.

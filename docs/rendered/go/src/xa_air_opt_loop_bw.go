@@ -1,4 +1,4 @@
-// [Alien pure view (go) | 232 fns, 0 structs | 0 effectful]
+// [Alien pure view (go) | 234 fns, 0 structs | 0 effectful]
 package alien
 
 // Alien semantics helpers used below
@@ -1363,8 +1363,9 @@ func xaAirOptBwAfter(wl any, h int64, cx any, rset any, seen any, zset any, n in
 	}
 }
 
-// Map of every SSA name the blocks `bs` define (parameters and instruction results) to t.
-func xaAirOptBwDefs(bs any, cx any, acc any) any {
+// Map of every SSA name the blocks `bs` define (parameters and instruction results) to t, built in-place via `!map`.
+// !unique: acc: !map, -> !map
+func xaAirOptBwDefs(bs any, cx any, acc map[any]any) map[any]any {
 	if (bs == nil) {
 		return acc
 	} else {
@@ -1378,7 +1379,8 @@ func xaAirOptBwDefs(bs any, cx any, acc any) any {
 }
 
 // `acc` with the names of the `(name type ...)` entries `ds` mapped to t.
-func xaAirOptBwPutNames(ds any, acc any) any {
+// !unique: acc: !map, -> !map
+func xaAirOptBwPutNames(ds any, acc map[any]any) map[any]any {
 	if (ds == nil) {
 		return acc
 	} else {
@@ -1387,7 +1389,8 @@ func xaAirOptBwPutNames(ds any, acc any) any {
 }
 
 // `acc` with the destinations of instructions `insts` from `i` mapped to t.
-func xaAirOptBwDefInsts(insts []any, i int64, acc any) any {
+// !unique: acc: !map, -> !map
+func xaAirOptBwDefInsts(insts []any, i int64, acc map[any]any) map[any]any {
 	if (i >= alLen(insts)) {
 		return acc
 	} else {
@@ -1756,10 +1759,20 @@ func xaAirOptBwOtherGroups(gs any, k any, acc any) any {
 // vector registers are crowded (xa-air-opt-bw-f64-crowded-p).
 func xaAirOptBwPlanRegion(h int64, hs any, inc any, m int64, mems any, ilim int64, cx any) any {
 	w := xaAirOptBwWalk([]any{xaAirOptBwRid(nth(2, hs), cx)}, h, m, cx, map[any]any{}, map[any]any{}, 0)
-	dm := func() any { if (w == nil) { return nil }; return xaAirOptBwDefs(mapKeys(alHead(w)), cx, map[any]any{}) }()
-	ab := func() any { if (w == nil) { return nil }; return xaAirOptBwAbsorb(mapKeys(alTail(w)), cx, alHead(w), dm, nil) }()
+	wk := func() any { if (w == nil) { return nil }; return mapKeys(alHead(w)) }()
+	wOk := ((!(w == nil)) && (xaAirOptBwNinsts(wk, cx, 0) <= ilim))
+	dm := func() any { if alTruthy(wOk) { return xaAirOptBwDefs(wk, cx, map[any]any{}) }; return nil }()
+	ab := func() any { if alTruthy(wOk) { return xaAirOptBwAbsorb(mapKeys(alTail(w)), cx, alHead(w), dm, nil) }; return nil }()
 	rset := func() any { if (ab == nil) { return nil }; return alHead(ab) }()
-	rl := func() any { if (ab == nil) { return nil }; return mapKeys(rset) }()
+	rl := func() any {
+		if (ab == nil) {
+			return nil
+		} else if (alTail(ab) == nil) {
+			return wk
+		} else {
+			return mapKeys(rset)
+		}
+	}()
 	ok := alAnd(
 		(!(ab == nil)),
 		func() any {
@@ -1767,7 +1780,7 @@ func xaAirOptBwPlanRegion(h int64, hs any, inc any, m int64, mems any, ilim int6
 				xaAirOptBwPredsInP(alGet(alVecRef(cx, 3), m), rset),
 				func() any {
 					return alAnd(
-						(xaAirOptBwNinsts(rl, cx, 0) <= ilim),
+						((alTail(ab) == nil) || (xaAirOptBwNinsts(rl, cx, 0) <= ilim)),
 						func() any {
 							return alAnd(
 								xaAirOptBwMemsInP(mems, rset, h),
@@ -1801,7 +1814,15 @@ func xaAirOptBwPlanRegion(h int64, hs any, inc any, m int64, mems any, ilim int6
 			return nil
 		}
 	}()
-	dr := func() any { if (af == nil) { return nil }; return xaAirOptBwDefs(rl, cx, map[any]any{}) }()
+	dr := func() any {
+		if (af == nil) {
+			return nil
+		} else if (alTail(ab) == nil) {
+			return dm
+		} else {
+			return xaAirOptBwDefs(rl, cx, map[any]any{})
+		}
+	}()
 	lo := func() any {
 		if (af == nil) {
 			return nil
@@ -5732,6 +5753,60 @@ func xaAirOptLhRwBlks(bids any, bm any, km any) any {
 	}
 }
 
+// Zero-alloc pre-check: true when `insts` contains an `l.mul`/`l.mulh`/`l.umulh` with a non-imm32 `imm-i` operand.
+// local
+func xaAirOptLhInstsCandP(insts []any, i int64, n int64) bool {
+	if (i >= n) {
+		return nil
+	} else {
+		ins := alVecRef(insts, i)
+		op0 := xaAirInstOp(ins)
+		op := func() any { if stringp(op0) { return op0 }; return alStr(op0) }()
+		if (alTruthy(xaAirOptLhOpOkP(op)) &&
+			alTruthy(func() any {
+				args := xaAirInstArgs(ins)
+				return alAnd(
+					pairp(args),
+					func() any {
+						return alAnd(
+							pairp(alTail(args)),
+							func() any {
+								return alAnd(
+									alEq(xaAirVOpTag(nth(1, args)), alSym("imm-i")),
+									func() any {
+										return func() any {
+											c := xaAirVOpArg1(nth(1, args))
+											return (numberp(c) && (!f64p(c)) && (!alTruthy(xaAirOptKbImm32P(c))))
+										}()
+									},
+								)
+							},
+						)
+					},
+				)
+			}())) {
+			return true
+		} else {
+			return xaAirOptLhInstsCandP(insts, alWrap((i + 1)), n)
+		}
+	}
+}
+
+// Zero-alloc pre-check across blocks `b..nb-1` before running RPO/dominator analysis for imm64 loop hoisting.
+// local
+func xaAirOptLhHasCandP(blocks []any, b int64, nb int64) bool {
+	if (b >= nb) {
+		return nil
+	} else if alTruthy(func() any {
+		is := xaAirBlkInsts(alVecRef(blocks, b))
+		return xaAirOptLhInstsCandP(is, 0, alLen(is))
+	}()) {
+		return true
+	} else {
+		return xaAirOptLhHasCandP(blocks, alWrap((b + 1)), nb)
+	}
+}
+
 // Hoist up to 2 non-imm32 constants from call-free natural loops into loop preheaders.
 func xaAirOptLHoistImm64Fn(fn any) any {
 	blocks := xaAirFnBlocks(fn)
@@ -5739,6 +5814,7 @@ func xaAirOptLHoistImm64Fn(fn any) any {
 	blkidx := xaAirFnBlkidx(fn)
 	if ((nb <= 1) ||
 		(blkidx == nil) ||
+		(!(alTruthy(xaAirOptLhHasCandP(blocks, 0, nb)))) ||
 		(!(alTruthy(xaAirOptLicmHasRetreatP(blocks, 0, nb, blkidx)))) ||
 		alTruthy(xaAirOptHasHandlerP(blocks, 0, nb)) ||
 		alTruthy(xaAirOptRpoHasHcaseP(xaAirOptLicmIota(0, nb, nil), blocks))) {

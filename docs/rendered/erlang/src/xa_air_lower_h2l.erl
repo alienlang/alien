@@ -1,6 +1,6 @@
-% [Alien pure view (erlang) | 160 fns, 0 structs | 0 effectful]
+% [Alien pure view (erlang) | 168 fns, 0 structs | 0 effectful]
 -module(alien_mod).
--export([xa_air_h2l_mk_st/3, xa_air_h2l_st_vid/1, xa_air_h2l_st_insts/1, xa_air_h2l_st_fblks/1, xa_air_h2l_st_bid/1, xa_air_h2l_st_uvals/1, xa_air_h2l_st_ublks/1, xa_air_h2l_st_subst/1, xa_air_h2l_st_src/1, xa_air_h2l_st_kmap/1, xa_air_h2l_st_dkmap/1, xa_air_h2l_st_f64map/1, xa_air_h2l_st_elidebox/1, xa_air_h2l_st_traptype/1, xa_air_h2l_st_with_cold/2, xa_air_h2l_st_set_vid/2, xa_air_h2l_st_set_vid_inst/3, xa_air_h2l_st_push_inst/2, xa_air_h2l_st_set_bid/2, xa_air_h2l_st_set_blk/5, xa_air_h2l_st_add_fblk/2, xa_air_h2l_st_set_src/2, xa_air_h2l_st_set_kinds/3, xa_air_h2l_st_set_f64map/2, xa_air_h2l_st_set_elidebox/2, xa_air_h2l_st_set_traptype/2, xa_air_h2l_st_localf/1, xa_air_h2l_st_set_localf/2, xa_air_h2l_st_set_subst/2, xa_air_h2l_st_vs/1, xa_air_h2l_st_set_vs/2, xa_air_h2l_st_fxw/1, xa_air_h2l_tag0_def_p/2, xa_air_h2l_note_fxw/4, xa_air_h2l_mul_witness_p/3, xa_air_h2l_mul_untag_b_p/5, xa_air_l_r1w_def/2, xa_air_l_r1w_call_ins_p/1, xa_air_l_r1w_calls_p/3, xa_air_l_r1w_targets/2, xa_air_l_r1w_preds_add/3, xa_air_l_r1w_catch_targets/4, xa_air_l_r1w_preds/4, xa_air_l_r1w_local_p/6, xa_air_l_r1w_built_p/5, xa_air_l_r1w_mulh_next_p/2, xa_air_l_r1w_eq2/3, xa_air_l_r1w_mul_ok_p/5, xa_air_l_r1w_tainted_op_p/2, xa_air_l_r1w_any_tainted_p/2, xa_air_l_r1w_clears_p/1, xa_air_l_r1w_taints_p/6, xa_air_l_r1w_taint_insts/7, xa_air_l_r1w_taint_params/3, xa_air_l_r1w_taint_edges/3, xa_air_l_r1w_taint_blks/6, xa_air_l_r1w_taint_fix/5, xa_air_l_r1w_drop_tag0/2, xa_air_l_r1w_strip_p/2, xa_air_l_r1w_insts/6, xa_air_l_r1w_blks/6, xa_air_l_r1w_fn/1, xa_air_h2l_fresh_val/1, xa_air_h2l_fresh_blk/1, xa_air_h2l_trap_find/2, xa_air_h2l_ensure_type_trap_blk/3, xa_air_h2l_finish_local_trap_blk/4, xa_air_h2l_emit_trap_blk_val/5, xa_air_h2l_open_blk/4, xa_air_h2l_emit_inst/2, xa_air_h2l_close_blk/2, xa_air_h2l_emit/5, xa_air_h2l_emit_facts/6, xa_air_h2l_emit_dst/6, xa_air_h2l_emit_fresh/4, xa_air_h2l_emit_fresh_attrs/5, xa_air_h2l_jump_term/3, xa_air_h2l_br_term/6, xa_air_h2l_emit_trap_blk/4, xa_air_h2l_build_data_kinds/2, xa_air_h2l_extract_fact_kind/1, xa_air_h2l_op_is_kind_p/3, xa_air_h2l_norm_kind/1, xa_air_h2l_op_known_kind/4, xa_air_h2l_kind_may_be_p/2, xa_air_h2l_op_may_be_kind_p/5, xa_air_h2l_at_fix_p/3, xa_air_h2l_inst_kind/5, xa_air_h2l_refine_narrows_p/2, xa_air_h2l_kind_spec/1, xa_air_h2l_refine_tag5/2, xa_air_h2l_emit_subtag_loop/5, xa_air_h2l_emit_is_join_res/2, xa_air_h2l_emit_is/4, xa_air_h2l_const_fixnum/3, xa_air_h2l_op_known_fix_p/3, xa_air_h2l_known_vec_new_p/2, xa_air_h2l_pow2_exp_loop/2, xa_air_h2l_pow2_exp/1, xa_air_h2l_pow2_val_loop/2, xa_air_h2l_fx_unbox/3, xa_air_h2l_fx_tag_cond/5, xa_air_h2l_guard_fx2/7, xa_air_h2l_fx_bin_l_op/1, xa_air_h2l_fx_cmp_l_op/1, xa_air_h2l_emit_pow2_divmod_body/6, xa_air_h2l_floor_adjust_mask/3, xa_air_h2l_floor_adjust_const/5, xa_air_h2l_emit_floored_divmod_body/8, xa_air_h2l_emit_fx_divmod/8, xa_air_h2l_odd_split/2, xa_air_h2l_u64_inv_loop/3, xa_air_h2l_u64_inv/1, xa_air_h2l_fxmod_def/5, xa_air_h2l_fx_eq0_mod/7, xa_air_h2l_emit_fx_divisible/4, xa_air_h2l_emit_fx/10, xa_air_h2l_gen_arith_info/1, xa_air_h2l_gen_arith_info_attrs/2, xa_air_h2l_gen_cmp_info/1, xa_air_h2l_mul_untag_p/3, xa_air_h2l_emit_gen_arith_body/11, xa_air_h2l_emit_gen_arith/9, xa_air_h2l_emit_gen_cmp/9, xa_air_h2l_emit_gen_divmod_guards/13, xa_air_h2l_emit_gen_divmod/9, xa_air_h2l_b3_sink_term_p/1, xa_air_h2l_b3_box_args_l/5, xa_air_h2l_b3_rw_insts_l/4, xa_air_h2l_b3_box_at_sink_l/4, xa_air_h2l_b3_sink_blk_p/1, xa_air_h2l_b3_box_args/5, xa_air_h2l_b3_rw_insts/6, xa_air_h2l_b3_box_at_sink/2, xa_air_wproof_load_of_p/3, xa_air_wproof_guard_atoms/8, xa_air_wproof_shape_raw/7, xa_air_wproof_shape_up/3, xa_air_wproof_has_atoms_p/2, xa_air_wproof_struct_fn_p/1, xa_air_wproof_struct_blks_p/2, xa_air_wproof_struct_insts_p/2, xa_air_wproof_needs_map/2, xa_air_wproof_shape_needs/1, xa_air_wproof_needs_ps/4, xa_air_wproof_atom_sym/1, xa_air_wproof_tested_atoms/5, xa_air_l_worker_drop_guards/1, xa_air_wproof_shape_efs/2, xa_air_wproof_fold_blks/6, xa_air_wproof_drop_is/3, xa_air_wproof_vec_drop/4, xa_air_wproof_var_uses/4, xa_air_wproof_tree_uses/4, xa_air_wproof_fold_p/4, xa_air_wproof_ast_scan/4, xa_air_wproof_ast_mk_p/2, xa_air_wproof_ends_p/2, xa_air_wproof_ast_defs_p/2, xa_air_wproof_module_proposals_p/1]).
+-export([xa_air_h2l_mk_st/3, xa_air_h2l_st_vid/1, xa_air_h2l_st_insts/1, xa_air_h2l_st_fblks/1, xa_air_h2l_st_bid/1, xa_air_h2l_st_uvals/1, xa_air_h2l_st_ublks/1, xa_air_h2l_st_subst/1, xa_air_h2l_st_src/1, xa_air_h2l_st_kmap/1, xa_air_h2l_st_dkmap/1, xa_air_h2l_st_f64map/1, xa_air_h2l_st_elidebox/1, xa_air_h2l_st_traptype/1, xa_air_h2l_st_with_cold/2, xa_air_h2l_st_set_vid/2, xa_air_h2l_st_set_vid_inst/3, xa_air_h2l_st_push_inst/2, xa_air_h2l_st_set_bid/2, xa_air_h2l_st_set_blk/5, xa_air_h2l_st_add_fblk/2, xa_air_h2l_st_set_src/2, xa_air_h2l_st_set_kinds/3, xa_air_h2l_st_set_f64map/2, xa_air_h2l_st_set_elidebox/2, xa_air_h2l_st_set_traptype/2, xa_air_h2l_st_localf/1, xa_air_h2l_st_set_localf/2, xa_air_h2l_st_set_subst/2, xa_air_h2l_st_vs/1, xa_air_h2l_st_set_vs/2, xa_air_h2l_st_fxw/1, xa_air_h2l_tag0_def_p/2, xa_air_h2l_note_fxw/4, xa_air_h2l_mul_witness_p/3, xa_air_h2l_mul_untag_b_p/5, xa_air_l_r1w_def/2, xa_air_l_r1w_call_ins_p/1, xa_air_l_r1w_calls_p/3, xa_air_l_r1w_targets/2, xa_air_l_r1w_preds_add/3, xa_air_l_r1w_catch_targets/4, xa_air_l_r1w_preds/4, xa_air_l_r1w_local_p/6, xa_air_l_r1w_built_p/5, xa_air_l_r1w_mulh_next_p/2, xa_air_l_r1w_eq2/3, xa_air_l_r1w_mul_ok_p/5, xa_air_l_r1w_tainted_op_p/2, xa_air_l_r1w_any_tainted_p/2, xa_air_l_r1w_clears_p/1, xa_air_l_r1w_taints_p/6, xa_air_l_r1w_taint_insts/7, xa_air_l_r1w_taint_params/3, xa_air_l_r1w_taint_edges/3, xa_air_l_r1w_taint_blks/6, xa_air_l_r1w_taint_fix/5, xa_air_l_r1w_drop_tag0/2, xa_air_l_r1w_strip_p/2, xa_air_l_r1w_insts/6, xa_air_l_r1w_blks/6, xa_air_l_r1w_fn/1, xa_air_h2l_fresh_val/1, xa_air_h2l_fresh_blk/1, xa_air_h2l_trap_find/2, xa_air_h2l_ensure_type_trap_blk/3, xa_air_h2l_finish_local_trap_blk/4, xa_air_h2l_emit_trap_blk_val/5, xa_air_h2l_open_blk/4, xa_air_h2l_emit_inst/2, xa_air_h2l_close_blk/2, xa_air_h2l_emit/5, xa_air_h2l_emit_facts/6, xa_air_h2l_emit_dst/6, xa_air_h2l_emit_fresh/4, xa_air_h2l_emit_fresh_attrs/5, xa_air_h2l_jump_term/3, xa_air_h2l_br_term/6, xa_air_h2l_emit_trap_blk/4, xa_air_h2l_build_data_kinds/2, xa_air_h2l_extract_fact_kind/1, xa_air_h2l_op_is_kind_p/3, xa_air_h2l_norm_kind/1, xa_air_h2l_op_known_kind/4, xa_air_h2l_kind_may_be_p/2, xa_air_h2l_op_may_be_kind_p/5, xa_air_h2l_at_fix_p/3, xa_air_h2l_inst_kind/5, xa_air_h2l_refine_narrows_p/2, xa_air_h2l_kind_spec/1, xa_air_h2l_refine_tag5/2, xa_air_h2l_emit_subtag_loop/5, xa_air_h2l_emit_is_join_res/2, xa_air_h2l_emit_is/4, xa_air_h2l_const_fixnum/3, xa_air_h2l_op_known_fix_p/3, xa_air_h2l_known_vec_new_p/2, xa_air_h2l_pow2_exp_loop/2, xa_air_h2l_pow2_exp/1, xa_air_h2l_pow2_val_loop/2, xa_air_h2l_fx_unbox/3, xa_air_h2l_fx_tag_cond/5, xa_air_h2l_guard_fx2/7, xa_air_h2l_fx_bin_l_op/1, xa_air_h2l_fx_cmp_l_op/1, xa_air_h2l_emit_pow2_divmod_body/6, xa_air_h2l_floor_adjust_mask/3, xa_air_h2l_floor_adjust_const/5, xa_air_h2l_emit_floored_divmod_body/8, xa_air_h2l_emit_fx_divmod/8, xa_air_h2l_odd_split/2, xa_air_h2l_u64_inv_loop/3, xa_air_h2l_u64_inv/1, xa_air_h2l_fxmod_def/5, xa_air_h2l_fx_eq0_mod/7, xa_air_h2l_emit_fx_divisible/4, xa_air_h2l_emit_fx/10, xa_air_h2l_gen_arith_info/1, xa_air_h2l_gen_arith_info_attrs/2, xa_air_h2l_gen_cmp_info/1, xa_air_h2l_mul_untag_p/3, xa_air_h2l_emit_gen_arith_body/11, xa_air_h2l_emit_gen_arith/9, xa_air_h2l_emit_gen_cmp/9, xa_air_h2l_emit_gen_divmod_guards/13, xa_air_h2l_emit_gen_divmod/9, xa_air_h2l_b3_sink_term_p/1, xa_air_h2l_b3_box_args_l/5, xa_air_h2l_b3_rw_insts_l/4, xa_air_h2l_b3_box_at_sink_l/4, xa_air_h2l_b3_sink_blk_p/1, xa_air_h2l_b3_box_args/5, xa_air_h2l_b3_rw_insts/6, xa_air_h2l_b3_box_at_sink/2, xa_air_wproof_load_of_p/3, xa_air_wproof_guard_atoms/8, xa_air_wproof_shape_raw/7, xa_air_wproof_shape_up/3, xa_air_wproof_has_atoms_p/2, xa_air_wproof_struct_fn_p/1, xa_air_wproof_struct_blks_p/2, xa_air_wproof_struct_insts_p/2, xa_air_wproof_needs_map/2, xa_air_wproof_shape_needs/1, xa_air_wproof_needs_ps/4, xa_air_wproof_atom_sym/1, xa_air_wproof_tested_atoms/5, xa_air_l_worker_drop_guards/1, xa_air_wproof_shape_efs/2, xa_air_wproof_fold_blks/6, xa_air_wproof_drop_is/3, xa_air_wproof_vec_drop/4, xa_air_wproof_var_uses/4, xa_air_wproof_tree_uses/4, xa_air_wproof_fold_p/4, xa_air_wproof_ast_scan/4, xa_air_wproof_ast_mk_p/2, xa_air_wproof_ends_p/2, xa_air_wproof_ast_defs_p/2, xa_air_wproof_module_proposals_p/1, xa_air_opt_add_preds_u/3, xa_air_opt_add_in_edges_u/3, xa_air_opt_h_mv_cands_p/2, xa_air_opt_h_filter_mv_fns/2, xa_air_opt_idom_dense/4]).
 
 %% State vector: 6-slot hot (vec vid insts-rev fblks-rev bid blk-hdr cold) + 12-slot cold
 %% Hot slots:
@@ -390,7 +390,7 @@ xa_air_l_r1w_preds(Blocks, B, Nb, M) ->
             Blk = al_at(Blocks, B),
             Tm = xa_air_blk_term(Blk),
             Insts = xa_air_blk_insts(Blk),
-            Ts = case (is_list(Tm) andalso Tm =/= []) of
+            Ts = case (not (Tm =:= nil orelse Tm =:= [])) of
                 true -> xa_air_l_r1w_targets(xa_air_term_args(Tm), nil);
                 false -> nil
             end,
@@ -682,7 +682,7 @@ xa_air_l_r1w_taint_blks(Blocks, B, Nb, Fn, Preds, Tm) ->
                 Nb,
                 Fn,
                 Preds,
-                case (is_list(Term) andalso Term =/= []) of
+                case (not (Term =:= nil orelse Term =:= [])) of
                     true -> xa_air_l_r1w_taint_edges(xa_air_term_args(Term), Fn, Tm1);
                     false -> Tm1
                 end
@@ -2804,8 +2804,13 @@ xa_air_wproof_shape_raw(Fi, Roots, Lvl, B, I, J, Acc) ->
         true -> Acc;
         false ->
             R = al_car(Roots),
-            W1 = case (is_list(R) andalso al_truthy(xa_air_wproof_ops_kf_p(Fi, Lvl, [[var, R]], B, I))) of
+            Oa = case is_list(R) of
                 true -> xa_air_wproof_obj_atoms(Fi, R);
+                false -> nil
+            end,
+            W1 = case ((is_list(Oa) andalso Oa =/= []) andalso
+                al_truthy(xa_air_wproof_ops_kf_p(Fi, Lvl, [[var, R]], B, I))) of
+                true -> Oa;
                 false -> nil
             end,
             As = case is_list(R) of
@@ -3253,6 +3258,182 @@ xa_air_wproof_module_proposals_p(Cmod) ->
             end;
         false -> nil
     end.
+
+%% In-place `!map` predecessor accumulator matching `xa-air-v-add-preds` semantics with zero HAMT node copies.
+% !unique: PredsM: !map, -> !map
+% -spec xa_air_opt_add_preds_u(integer(), any(), map()) -> map().
+xa_air_opt_add_preds_u(B, Succs, PredsM) ->
+    case (Succs =:= nil orelse Succs =:= []) of
+        true -> PredsM;
+        false ->
+            S = al_car(Succs),
+            xa_air_opt_add_preds_u(B, al_cdr(Succs), al_put(PredsM, S, al_cons(B, maps:get(S, PredsM, nil))))
+    end.
+
+%% In-place `!map` incoming-edge accumulator matching `xa-air-v-add-in-edges` semantics with zero HAMT node copies.
+% !unique: InEdgesM: !map, -> !map
+% -spec xa_air_opt_add_in_edges_u(integer(), any(), map()) -> map().
+xa_air_opt_add_in_edges_u(B, Edges, InEdgesM) ->
+    case (Edges =:= nil orelse Edges =:= []) of
+        true -> InEdgesM;
+        false ->
+            E = al_car(Edges),
+            S = al_car(E),
+            xa_air_opt_add_in_edges_u(
+                B,
+                al_cdr(Edges),
+                al_put(InEdgesM, S, al_cons(al_cons(B, al_cdr(E)), maps:get(S, InEdgesM, nil)))
+            )
+    end.
+
+%% True when any candidate in `cand-map` has >= 2 return values (the only case `xa-air-opt-h-inline-post-slot-facts`
+%% queries `fn-fix-m`).
+% -spec xa_air_opt_h_mv_cands_p(any(), any()) -> boolean().
+xa_air_opt_h_mv_cands_p(Ks, CandMap) ->
+    case (Ks =:= nil orelse Ks =:= []) of
+        true -> nil;
+        false -> case al_truthy(begin
+            Fn = maps:get(al_car(Ks), CandMap, nil),
+            ((not (Fn =:= nil orelse Fn =:= [])) andalso al_pairp(al_cdr(xa_air_fn_rets(Fn))))
+        end) of
+            true -> true;
+            false -> xa_air_opt_h_mv_cands_p(al_cdr(Ks), CandMap)
+        end
+    end.
+
+%% Filters `funcs` to multi-return functions (`nrets >= 2`); tailcalls match return arity so 1-return functions never
+%% affect multi-return slot fixpoint results.
+xa_air_opt_h_filter_mv_fns(Funcs, Acc) ->
+    case (Funcs =:= nil orelse Funcs =:= []) of
+        true -> lists:reverse(Acc);
+        false ->
+            Fn = al_car(Funcs),
+            xa_air_opt_h_filter_mv_fns(
+                al_cdr(Funcs),
+                case al_pairp(al_cdr(xa_air_fn_rets(Fn))) of
+                    true -> al_cons(Fn, Acc);
+                    false -> Acc
+                end
+            )
+    end.
+
+%% Single-function `!i64-vec` CHK dominator pass (state-machine arms keep `idv` uniquely owned without borrows).
+%% Modes: `'blk` (next RPO block), `'fst` (find first processed pred), `'mrg` (merge remaining preds), `'int` (intersect).
+% local
+% !unique: Idv: !i64-vec, -> !i64-vec
+% -spec xa_air_opt_idom_d_step(any(), any(), any(), integer(), integer(), any(), integer(), integer(), integer(), list(integer()), any()) -> list(integer()).
+xa_air_opt_idom_d_step(Mode, Rpo, PredsM, Nb, B, Ps, Cur, F1, F2, Idv, Rnv) ->
+    case (Mode =:= int) of
+        true -> case (F1 =:= F2) of
+            true -> xa_air_opt_idom_d_step(mrg, Rpo, PredsM, Nb, B, Ps, F1, 0, 0, Idv, Rnv);
+            false -> case (al_at(Rnv, F1) > al_at(Rnv, F2)) of
+                true -> xa_air_opt_idom_d_step(int, Rpo, PredsM, Nb, B, Ps, Cur, al_at(Idv, F1), F2, Idv, Rnv);
+                false -> xa_air_opt_idom_d_step(int, Rpo, PredsM, Nb, B, Ps, Cur, F1, al_at(Idv, F2), Idv, Rnv)
+            end
+        end;
+        false -> case (Mode =:= mrg) of
+            true -> case (Ps =:= nil orelse Ps =:= []) of
+                true ->
+                    case (al_at(Idv, B) =:= Cur) of
+                        true -> xa_air_opt_idom_d_step(blk, Rpo, PredsM, Nb, 0, nil, 0, 0, 0, Idv, Rnv);
+                        false ->
+                            xa_air_opt_idom_d_step(
+                                blk,
+                                Rpo,
+                                PredsM,
+                                Nb,
+                                0,
+                                nil,
+                                0,
+                                0,
+                                0,
+                                i64_vec_set(i64_vec_set(Idv, B, Cur), Nb, 1),
+                                Rnv
+                            )
+                    end;
+                false ->
+                    P = al_car(Ps),
+                    case (al_at(Idv, P) < 0) of
+                        true -> xa_air_opt_idom_d_step(mrg, Rpo, PredsM, Nb, B, al_cdr(Ps), Cur, 0, 0, Idv, Rnv);
+                        false -> xa_air_opt_idom_d_step(int, Rpo, PredsM, Nb, B, al_cdr(Ps), Cur, P, Cur, Idv, Rnv)
+                    end
+            end;
+            false -> case (Mode =:= fst) of
+                true -> case (Ps =:= nil orelse Ps =:= []) of
+                    true -> xa_air_opt_idom_d_step(blk, Rpo, PredsM, Nb, 0, nil, 0, 0, 0, Idv, Rnv);
+                    false -> case (al_at(Idv, al_car(Ps)) >= 0) of
+                        true -> xa_air_opt_idom_d_step(mrg, Rpo, PredsM, Nb, B, al_cdr(Ps), al_car(Ps), 0, 0, Idv, Rnv);
+                        false -> xa_air_opt_idom_d_step(fst, Rpo, PredsM, Nb, B, al_cdr(Ps), 0, 0, 0, Idv, Rnv)
+                    end
+                end;
+                false -> case (Rpo =:= nil orelse Rpo =:= []) of
+                    true -> Idv;
+                    false -> Nb0 = al_car(Rpo),
+                    case (Nb0 =:= 0) of
+                        true -> xa_air_opt_idom_d_step(blk, al_cdr(Rpo), PredsM, Nb, 0, nil, 0, 0, 0, Idv, Rnv);
+                        false ->
+                            xa_air_opt_idom_d_step(
+                                fst,
+                                al_cdr(Rpo),
+                                PredsM,
+                                Nb,
+                                Nb0,
+                                maps:get(Nb0, PredsM, nil),
+                                0,
+                                0,
+                                0,
+                                Idv,
+                                Rnv
+                            )
+                    end
+                end
+            end
+        end
+    end.
+
+%% Converges dense CHK dominators in place over `idv[0..nb)` (slot `nb` is the per-sweep changed flag).
+% local
+% !unique: Idv: !i64-vec, -> !i64-vec
+% -spec xa_air_opt_idom_d_fix(any(), any(), integer(), list(integer()), any()) -> list(integer()).
+xa_air_opt_idom_d_fix(Rpo, PredsM, Nb, Idv, Rnv) ->
+    V1 = xa_air_opt_idom_d_step(blk, Rpo, PredsM, Nb, 0, nil, 0, 0, 0, i64_vec_set(Idv, Nb, 0), Rnv),
+    case (al_at(V1, Nb) =:= 0) of
+        true -> V1;
+        false -> xa_air_opt_idom_d_fix(Rpo, PredsM, Nb, V1, Rnv)
+    end.
+
+%% Materializes converged dense `idv` into a `!map` (`b -> idom(b)`) once at the end of dominator computation.
+% local
+% !unique: M: !map, -> !map
+% -spec xa_air_opt_idom_d_tomap(any(), any(), map()) -> map().
+xa_air_opt_idom_d_tomap(Rpo, Idv, M) ->
+    case (Rpo =:= nil orelse Rpo =:= []) of
+        true -> M;
+        false ->
+            B = al_car(Rpo),
+            D = al_at(Idv, B),
+            xa_air_opt_idom_d_tomap(
+                al_cdr(Rpo),
+                Idv,
+                case (D >= 0) of
+                    true -> al_put(M, B, D);
+                    false -> M
+                end
+            )
+    end.
+
+%% Computes the exact Cooper-Harvey-Kennedy immediate-dominator map using dense `!i64-vec` tables for `nb <= dense-cap`.
+% !unique: -> !map
+% -spec xa_air_opt_idom_dense(any(), any(), integer(), any()) -> map().
+xa_air_opt_idom_dense(Rpo, PredsM, Nb, Rnv) ->
+    Idv = xa_air_opt_idom_d_fix(
+        Rpo,
+        PredsM,
+        Nb,
+        i64_vec_set(al_vec(lists:duplicate(al_wrap((Nb + 1)), -1)), 0, 0),
+        Rnv
+    ),
+    xa_air_opt_idom_d_tomap(Rpo, Idv, #{}).
 
 %% Alien semantics helpers
 

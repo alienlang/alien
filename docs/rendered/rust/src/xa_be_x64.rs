@@ -1,4 +1,4 @@
-// [Alien pure view (rust) | 179 fns, 0 structs | 0 effectful]
+// [Alien pure view (rust) | 180 fns, 0 structs | 0 effectful]
 // Alien semantics helpers used below
 // al_truthy(v): false only for nil (0, "", empty vec are true); al_or(a, f): first non-nil
 // al_eq(a, b): identity (numbers by value); al_equal: structural; al_at(v, i): string -> byte, i < 0 counts from the end
@@ -4279,7 +4279,12 @@ pub fn xa_be_x64_build_mir_nogc(air_fn: Val, target: Val, nogc_fns: Val) -> Val 
     let vmap = nth(0, vr);
     let vrep_m = nth(1, vr);
     let vregs = nth(2, vr);
-    let bmap = xa_air_ra_bridge_blk_map_loop(blocks, 0, nblks, HashMap::new());
+    let bi0 = xa_air_fn_blkidx(air_fn);
+    let bmap = if (mapp(bi0) && (bi0.len() == nblks)) {
+        bi0
+    } else {
+        xa_air_ra_bridge_blk_map_loop(blocks, 0, nblks, HashMap::new())
+    };
     let bpvids = xa_air_ra_bridge_blk_param_vids_loop(blocks, 0, nblks, vmap, None);
     let all_caller_clobs = xa_air_ra_tgt_all_caller(target);
     let abn_edges_m = if ((nblks == 0) || (!(al_truthy(&(xa_air_ra_blocks_have_handler_p(blocks, 0, nblks)))))) {
@@ -4527,15 +4532,31 @@ pub fn xa_be_x64_fpx_fold(fn_: Val) -> Val {
     }
 }
 
-/// Classify FP v.fma by result width; non-FP vectors retain their legacy integer lane operations.
-pub fn xa_be_x64_fpx_width(ins: Val) -> Val {
-    let ty = xa_air_v_dst_type(head(xa_air_inst_dsts(ins)));
-    if ((xa_air_inst_op(ins) == "v.fma") &&
-        al_truthy(&(xa_air_v_vec_type_p(ty))) &&
-        al_truthy(&(xa_air_v_float_type_p(nth(1, ty))))) {
-        al_wrap(((if ((nth(1, ty)).to_string() == "f32") { 4 } else { 8 }) * nth(2, ty)))
+/// Zero-alloc scan: true iff any non-entry block in `blks[i..n)` has the `"loop-header"` attribute.
+pub fn xa_be_x64_blks_has_lh_p(blks: Val, i: i64, n: i64) -> bool {
+    if (i >= n) {
+        None
+    } else if al_truthy(&({
+        let attrs = xa_air_blk_attrs(xa_air_v_blk_at(blks, i));
+        (if pairp(attrs) { xa_air_v_has_attr_p(attrs, "loop-header") } else { None })
+    })) {
+        true
     } else {
+        xa_be_x64_blks_has_lh_p(blks, al_wrap((i + 1)), n)
+    }
+}
+
+/// Classify FP v.fma by result width; check opcode first so non-v.fma instructions skip destination unpacking.
+pub fn xa_be_x64_fpx_width(ins: Val) -> Val {
+    if (!(xa_air_inst_op(ins) == "v.fma")) {
         0
+    } else {
+        let ty = xa_air_v_dst_type(head(xa_air_inst_dsts(ins)));
+        if (al_truthy(&(xa_air_v_vec_type_p(ty))) && al_truthy(&(xa_air_v_float_type_p(nth(1, ty))))) {
+            al_wrap(((if ((nth(1, ty)).to_string() == "f32") { 4 } else { 8 }) * nth(2, ty)))
+        } else {
+            0
+        }
     }
 }
 

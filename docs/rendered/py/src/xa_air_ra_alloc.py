@@ -926,30 +926,6 @@ def xa_air_ra_alloc_slot(act_heap, free_heap, next_idx, s, e):
         act2 = xa_air_ra_heap_push(act1, e, next_idx)
         return [next_idx, act2, free1, al_wrap((next_idx + 1))]
 
-# Linear scan records register locations immediately and queues spills for a separate, start-ordered slot pass.
-# An eviction spills the occupant's whole interval, including its history before the current scan position.
-# State: `(vec loc-map active spills wst used pmax)`; only a weighted eviction materializes the lazy spill weights, and
-# `pmax[i]` is the latest end of the occupants dropped from register i's list (xa-air-ra-lx-relocate).
-def xa_air_ra_ls_spill_iv(iv, st):
-    return [st[0], st[1], cons(iv, st[2]), st[3], st[4], st[5]]
-
-# Assigns a register to `iv`, spilling the one interfering occupant when necessary. An occupant's fixed register is
-# only a preference (constraint lowering moves a spilled vreg into the register its fixed operands name), so a fixed
-# hint never shields a cold value from eviction.
-def xa_air_ra_lx_evict_and_take(iv, rs, i, nm, st):
-    s = iv[2]
-    occ = al_vec_ref(st[1], i)
-    ent = xa_air_ra_lx_conflict(occ, rs, s, None)
-    if (ent is None):
-        return xa_air_ra_lx_assign(iv, rs, i, nm, st)
-    elif al_eq(ent, sym("many")):
-        return None
-    else:
-        other = tail(tail(ent))
-        active = map_put(st[1], i, xa_air_ra_occ_drop(occ, ent, None))
-        evicted = [map_del(st[0], other[0]), active, st[2], st[3], st[4], st[5]]
-        return xa_air_ra_ls_spill_iv(other, xa_air_ra_lx_assign(iv, rs, i, nm, evicted))
-
 # Pack spill homes by closed intervals, never reusing a slot at a touching boundary. Keep traced and raw homes separate.
 # Doing this after all evictions gives every spill the same reuse opportunities, regardless of discovery order.
 def xa_air_ra_pack_spill_slots(ivs, allow_gc_p, locs, ga, gf, gn, ra, rf, rn, sizes):
@@ -1182,28 +1158,6 @@ def xa_air_ra_iv_weight(vid, weight_m):
         else:
             return w
 
-# Binds `iv` to register index `i` (name `nm`) in `loc-map` and adds it, with its live ranges `rs`, to the register's
-# occupants (expired ones dropped, their latest end kept in `pmax`; an unreferenced interval occupies nothing).
-def xa_air_ra_lx_assign(iv, rs, i, nm, st):
-    s = iv[2]
-    active = st[1]
-    occ = al_vec_ref(active, i)
-    pm = st[5]
-    dm = (-1 if (s < 0) else xa_air_ra_occ_dropped_max(occ, s, -1))
-    ar1 = (
-        active
-        if (s < 0)
-        else map_put(active, i, cons(cons(iv[3], cons(rs, iv)), xa_air_ra_occ_live(occ, s, None)))
-    )
-    return [
-        map_put(st[0], iv[0], nm),
-        ar1,
-        st[2],
-        st[3],
-        (st[4] | al_wrap((1 << (i & 63)))),
-        (map_put(pm, i, dm) if (dm > al_vec_ref(pm, i)) else pm)
-    ]
-
 # Latest end below `s` among the occupants of `occ` (the ones xa-air-ra-occ-live drops), at least `m`.
 def xa_air_ra_occ_dropped_max(occ, s, m):
     if (occ is None):
@@ -1239,9 +1193,9 @@ def xa_air_ra_lx_reloc_pick(cands, q, v, vrs, vcm, active, pm, used, used_only):
         else:
             return xa_air_ra_lx_reloc_pick(tail(cands), q, v, vrs, vcm, active, pm, used, used_only)
 
-# Register the sole occupant `ent` of register `q` may move to (a used one first), or -1. A `val` of a raw-copied class
-# (xa-air-ra-lx-raw-copied) never moves into a root register, where its raw members could no longer share it.
-def xa_air_ra_lx_reloc_target(ent, q, cx, st):
+# Read-only relocation target search taking `active` and `pm` directly.
+# local
+def xa_air_ra_lx_reloc_target_u(ent, q, cx, active, pm, used: int) -> int:
     v = tail(tail(ent))
     code = xa_air_ra_lx_cand_code(v, cx[3])
     if ((code is None) or (v[2] < 0)):
@@ -1254,45 +1208,29 @@ def xa_air_ra_lx_reloc_target(ent, q, cx, st):
             if (al_num_eq(code, 1) and (xa_air_ra_iv_class(v) in cx[13]))
             else xa_air_ra_lx_clob_mask(v, cx)
         )
-        r = xa_air_ra_lx_reloc_pick(vc, q, v, vrs, vcm, st[1], st[5], st[4], True)
+        r = xa_air_ra_lx_reloc_pick(vc, q, v, vrs, vcm, active, pm, used, True)
         if (r >= 0):
             return r
         else:
-            return xa_air_ra_lx_reloc_pick(vc, q, v, vrs, vcm, st[1], st[5], st[4], None)
+            return xa_air_ra_lx_reloc_pick(vc, q, v, vrs, vcm, active, pm, used, None)
 
-# Moves the occupant `ent` from register `q` to register `r`, then binds `iv` (ranges `rs`) to `q`.
-def xa_air_ra_lx_move_and_take(iv, rs, q, ent, r, cx, st):
-    v = tail(tail(ent))
-    names = cx[4]
-    active = st[1]
-    a1 = map_put(map_put(active, q, xa_air_ra_occ_drop(al_vec_ref(active, q), ent, None)), r, cons(ent, al_vec_ref(active, r)))
-    return xa_air_ra_lx_assign(iv, rs, q, al_vec_ref(names, q), [
-        map_put(st[0], v[0], al_vec_ref(names, r)),
-        a1,
-        st[2],
-        st[3],
-        (st[4] | al_wrap((1 << (r & 63)))),
-        st[5]
-    ])
-
-# Relocation for `iv` (ranges `rs`, start `s`, clobber mask `cm`) over its candidate registers `cands`: the first one
-# whose only conflicting occupant can move to another register (xa-air-ra-lx-reloc-target); returns the state with the
-# occupant moved and `iv` placed there, or nil when no occupant can move.
-def xa_air_ra_lx_relocate(iv, rs, s, cm, cands, cx, st):
+# Read-only relocation search returning `(list q ent r)` or nil (no mutation of `active` or `loc-map`).
+# local
+def xa_air_ra_lx_reloc_find(iv, rs, s, cm, cands, cx, active, pm, used: int):
     if (cands is None):
         return None
     else:
         q = head(cands)
         ent = (
-            xa_air_ra_lx_conflict(al_vec_ref(st[1], q), rs, s, None)
+            xa_air_ra_lx_conflict(al_vec_ref(active, q), rs, s, None)
             if al_num_eq((cm & al_wrap((1 << (q & 63)))), 0)
             else None
         )
-        r = (xa_air_ra_lx_reloc_target(ent, q, cx, st) if pairp(ent) else -1)
+        r = (xa_air_ra_lx_reloc_target_u(ent, q, cx, active, pm, used) if pairp(ent) else -1)
         if (r >= 0):
-            return xa_air_ra_lx_move_and_take(iv, rs, q, ent, r, cx, st)
+            return [q, ent, r]
         else:
-            return xa_air_ra_lx_relocate(iv, rs, s, cm, tail(cands), cx, st)
+            return xa_air_ra_lx_reloc_find(iv, rs, s, cm, tail(cands), cx, active, pm, used)
 
 # Smoothed spill density `w * 1024 / (16 + max(0, e - s))` of a spill cost `w` (operand weights 1 in a cold block,
 # else 10^(min(depth, 4) + 1), xa-air-ra-w-blk-bw) over the positions [s, e]: the cost per register-time unit.
@@ -1344,22 +1282,6 @@ def xa_air_ra_lx_find_evict(cands, active, rs, s, cm, e, iv_d, iv_w, weight_m, b
             return xa_air_ra_lx_find_evict(tail(cands), active, rs, s, cm, e, iv_d, iv_w, weight_m, i, ow, head(ent))
         else:
             return xa_air_ra_lx_find_evict(tail(cands), active, rs, s, cm, e, iv_d, iv_w, weight_m, best, best_w, best_end)
-
-# Spill weights of a linear-scan state, computed on first use from its lazy `(vec 'lazy order blks vregs)` marker
-# (most functions never evict, so they never pay for the weights); nil when the state carries no weights.
-def xa_air_ra_lx_weights(st):
-    w = st[3]
-    if vecp(w):
-        return xa_air_ra_compute_weights(w[1], w[2], (w[3] if (al_len(w) > 3) else None))
-    else:
-        return w
-
-# The state with its weight slot holding the materialized spill weight map.
-def xa_air_ra_lx_with_weights(st, wm):
-    if al_eq(wm, st[3]):
-        return st
-    else:
-        return map_put(st, 3, wm)
 
 # Representation of vreg vid (vregs are indexed by their dense IDs), or nil when the vector disagrees.
 def xa_air_ra_vid_rep(vregs, vid):
@@ -1582,46 +1504,33 @@ def xa_air_ra_lx_cand_idx(r, idx_m, cmask):
         else:
             return -1
 
-# Evicts for `iv` into register index `ev` (xa-air-ra-lx-evict-and-take), spilling `iv` when `ev` is -1 or the eviction
-# is refused.
-def xa_air_ra_lx_evict_or_spill(iv, rs, ev, cx, st):
-    if (ev < 0):
-        return xa_air_ra_ls_spill_iv(iv, st)
-    else:
-        r = xa_air_ra_lx_evict_and_take(iv, rs, ev, al_vec_ref(cx[4], ev), st)
-        if (r is None):
-            return xa_air_ra_ls_spill_iv(iv, st)
-        else:
-            return r
-
 # Linear-scan allocation step honoring must-spill, fixed hints, tied coalescing, edge-copy partners, entry-parameter
 # preferences, free registers and density eviction, in that order. A `val` live where the integer values outnumber the
 # registers raws may use inside a loop (xa-air-ra-raw-hot-p) takes pool 9 (root registers first) and accepts only root
 # registers from its hints, leaving the caller-saved registers to the raws; any other `val` of a raw-copied class
 # (xa-air-ra-lx-raw-copied) accepts only caller-saved hints, so a root register never spreads to it along an edge copy.
-def xa_air_ra_ls_step(iv, cx, st):
-    s = iv[2]
-    code0 = xa_air_ra_lx_cand_code(iv, cx[3])
-    rp = cx[12]
-    val_p = (numberp(code0) and (al_bool(al_num_eq(code0, 1)) and al_bool((s >= 0))))
-    hot = (
-        (xa_air_ra_raw_hot_p(rp, xa_air_ra_iv_ranges(iv)) if (not (rp is None)) else None)
-        if al_truthy(val_p)
-        else None
-    )
-    code = (9 if al_truthy(hot) else code0)
-    cands = (None if (code is None) else al_vec_ref(cx[6], code))
-    pm = cx[7]
-    if (cands is None):
-        return xa_air_ra_ls_spill_iv(iv, st)
-    elif (s < 0):
-        return xa_air_ra_lx_assign(iv, None, head(cands), al_vec_ref(cx[4], head(cands)), st)
-    elif al_truthy(hot):
-        return xa_air_ra_lx_step_live(iv, s, cands, pm[0], cx, st)
-    elif (al_truthy(val_p) and (xa_air_ra_iv_class(iv) in cx[13])):
-        return xa_air_ra_lx_step_live(iv, s, cands, xa_air_ra_bm_andnot(pm[1], pm[0]), cx, st)
+# Copies `src[i..n)` into `!vec` `dst`.
+# local
+# !unique: dst: !vec, -> !vec
+def xa_air_ra_copy_uvec(src, i: int, n: int, dst: list[Any]) -> list[Any]:
+    if (i >= n):
+        return dst
     else:
-        return xa_air_ra_lx_step_live(iv, s, cands, al_vec_ref(pm, code), cx, st)
+        return xa_air_ra_copy_uvec(src, al_wrap((i + 1)), n, vec_set(dst, i, al_vec_ref(src, i)))
+
+# Copies `src[i..n)` (`i64-vec` or `vec`) into `!i64-vec` `dst`.
+# local
+# !unique: dst: !i64-vec, -> !i64-vec
+def xa_air_ra_copy_ui64v(src, i: int, n: int, dst: list[int]) -> list[int]:
+    if (i >= n):
+        return dst
+    else:
+        return xa_air_ra_copy_ui64v(src, al_wrap((i + 1)), n, i64_vec_set(dst, i, (al_vec_ref(src, i) if isinstance(src, list) else al_vec_ref(src, i))))
+
+def xa_air_ra_ls_step(iv, cx, st):
+    p0 = st[5]
+    pn = (al_len(p0) if isinstance(p0, list) else al_len(p0))
+    return xa_air_ra_ls_loop_u([iv], cx, st[0], st[1], st[2], st[3], st[4], (p0 if isinstance(p0, list) else xa_air_ra_copy_ui64v(p0, 0, pn, ([-1] * pn))))
 
 # Adds 1 at the start and -1 past the end of each range of `rs` to the difference vector `dv` (ends past it dropped).
 # local
@@ -1770,28 +1679,69 @@ def xa_air_ra_lx_raw_pressure(ivs, target, allow_raw_root_p, order, blks, spans)
         else:
             return xa_air_ra_raw_pressure(ivs, xa_list_len(xa_air_ra_tgt_idx_pools_vec(target)[4]), order, dv, spans)
 
-# ls-step for a referenced interval with candidate index list `cands` (mask `cmask`): the fixed hint first, then (its
-# register taken) a free candidate, an occupant relocation or an eviction.
-def xa_air_ra_lx_step_live(iv, s, cands, cmask, cx, st):
+# Binds `iv` to register index `i` (name `nm`) in `loc-map` and updates `active` and `pm`, then resumes `ls-loop-u`.
+# local
+def xa_air_ra_lx_assign_u(iv, rs, i: int, nm, rest_ivs, cx, loc_map, active, spills, wst, used: int, pm):
+    s = iv[2]
+    occ = al_vec_ref(active, i)
+    dm = (-1 if (s < 0) else xa_air_ra_occ_dropped_max(occ, s, -1))
+    return xa_air_ra_ls_loop_u(rest_ivs, cx, map_put(loc_map, iv[0], nm), (
+        active
+        if (s < 0)
+        else vec_set(active, i, cons(cons(iv[3], cons(rs, iv)), xa_air_ra_occ_live(occ, s, None)))
+    ), spills, wst, (used | al_wrap((1 << (i & 63)))), (i64_vec_set(pm, i, dm) if (dm > al_vec_ref(pm, i)) else pm))
+
+# Relocates occupant `ent` from `q` to `r`, then assigns `iv` to `q` and resumes `ls-loop-u`.
+# local
+def xa_air_ra_lx_move_u(iv, rs, q: int, ent, r: int, rest_ivs, cx, loc_map, active, spills, wst, used: int, pm):
+    v = tail(tail(ent))
+    names = cx[4]
+    a1 = vec_set(active, q, xa_air_ra_occ_drop(al_vec_ref(active, q), ent, None))
+    a2 = vec_set(a1, r, cons(ent, al_vec_ref(a1, r)))
+    return xa_air_ra_lx_assign_u(iv, rs, q, al_vec_ref(names, q), rest_ivs, cx, map_put(loc_map, v[0], al_vec_ref(names, r)), a2, spills, wst, (used | al_wrap((1 << (r & 63)))), pm)
+
+# Evicts conflicting occupant of `ev` (or spills `iv`), then resumes `ls-loop-u`.
+# local
+def xa_air_ra_lx_evict_u(iv, rs, ev: int, rest_ivs, cx, loc_map, active, spills, wst, used: int, pm):
+    if (ev < 0):
+        return xa_air_ra_ls_loop_u(rest_ivs, cx, loc_map, active, cons(iv, spills), wst, used, pm)
+    else:
+        s = iv[2]
+        occ = al_vec_ref(active, ev)
+        ent = xa_air_ra_lx_conflict(occ, rs, s, None)
+        nm = al_vec_ref(cx[4], ev)
+        if (ent is None):
+            return xa_air_ra_lx_assign_u(iv, rs, ev, nm, rest_ivs, cx, loc_map, active, spills, wst, used, pm)
+        elif al_eq(ent, sym("many")):
+            return xa_air_ra_ls_loop_u(rest_ivs, cx, loc_map, active, cons(iv, spills), wst, used, pm)
+        else:
+            other = tail(tail(ent))
+            return xa_air_ra_lx_assign_u(iv, rs, ev, nm, rest_ivs, cx, map_del(loc_map, other[0]), vec_set(active, ev, xa_air_ra_occ_drop(occ, ent, None)), cons(other, spills), wst, used, pm)
+
+# Unboxed linear-scan step: honors fixed hints, ties, edge-copy partners, free regs, relocation, and eviction.
+# local
+def xa_air_ra_lx_step_live_u(iv, s: int, cands, cmask, rest_ivs, cx, loc_map, active, spills, wst, used: int, pm):
     rs = xa_air_ra_iv_ranges(iv)
     cm = xa_air_ra_lx_clob_mask(iv, cx)
-    active = st[1]
     names = cx[4]
     fi = xa_air_ra_lx_cand_idx(iv[6], cx[5], cmask)
     if (not ((fi >= 0) and al_num_eq((cm & al_wrap((1 << (fi & 63)))), 0))):
-        return xa_air_ra_lx_step_hints(iv, s, rs, cm, cands, cmask, cx, st)
+        return xa_air_ra_lx_step_hints_u(iv, s, rs, cm, cands, cmask, rest_ivs, cx, loc_map, active, spills, wst, used, pm)
     elif al_truthy(xa_air_ra_lx_fits_p(al_vec_ref(active, fi), rs, s)):
-        return xa_air_ra_lx_assign(iv, rs, fi, al_vec_ref(names, fi), st)
+        return xa_air_ra_lx_assign_u(iv, rs, fi, al_vec_ref(names, fi), rest_ivs, cx, loc_map, active, spills, wst, used, pm)
     else:
         alt = xa_air_ra_lx_pick_free(cands, active, rs, s, cm, cx[11], iv[0])
-        rl = (None if (alt >= 0) else xa_air_ra_lx_relocate(iv, rs, s, cm, cands, cx, st))
+        rl = (None if (alt >= 0) else xa_air_ra_lx_reloc_find(iv, rs, s, cm, cands, cx, active, pm, used))
         if (alt >= 0):
-            return xa_air_ra_lx_assign(iv, rs, alt, al_vec_ref(names, alt), st)
+            return xa_air_ra_lx_assign_u(iv, rs, alt, al_vec_ref(names, alt), rest_ivs, cx, loc_map, active, spills, wst, used, pm)
         elif (not (rl is None)):
-            return rl
+            return xa_air_ra_lx_move_u(iv, rs, nth(0, rl), nth(1, rl), nth(2, rl), rest_ivs, cx, loc_map, active, spills, wst, used, pm)
         else:
-            wm = xa_air_ra_lx_weights(st)
-            st1 = xa_air_ra_lx_with_weights(st, wm)
+            wm = (
+                xa_air_ra_compute_weights(wst[1], wst[2], (wst[3] if (al_len(wst) > 3) else None))
+                if vecp(wst)
+                else wst
+            )
             e = iv[3]
             iv_w = xa_air_ra_iv_weight(iv[0], wm)
             iv_d = xa_air_ra_iv_density(iv, iv_w)
@@ -1801,13 +1751,11 @@ def xa_air_ra_lx_step_live(iv, s, cands, cmask, cx, st):
                 if (xa_air_ra_evict_one_w(fconf, s, e, iv_d, iv_w, wm) >= 0)
                 else xa_air_ra_lx_find_evict(cands, active, rs, s, cm, e, iv_d, iv_w, wm, -1, 0, -1)
             )
-            return xa_air_ra_lx_evict_or_spill(iv, rs, ev, cx, st1)
+            return xa_air_ra_lx_evict_u(iv, rs, ev, rest_ivs, cx, loc_map, active, spills, wm, used, pm)
 
-# Hint tiers after the fixed hint: the tied source's register (a pure copy may also share it), then the secondary tie's
-# (x86-64 commutative ops), then xa-air-ra-lx-step-rest.
-def xa_air_ra_lx_step_hints(iv, s, rs, cm, cands, cmask, cx, st):
-    active = st[1]
-    loc_map = st[0]
+# Unboxed hint tiers: primary tied register, secondary tie, then partner/entry/free/evict.
+# local
+def xa_air_ra_lx_step_hints_u(iv, s: int, rs, cm, cands, cmask, rest_ivs, cx, loc_map, active, spills, wst, used: int, pm):
     names = cx[4]
     idx_m = cx[5]
     tied = iv[7]
@@ -1820,7 +1768,7 @@ def xa_air_ra_lx_step_hints(iv, s, rs, cm, cands, cmask, cx, st):
             lambda tocc:
                 al_or(xa_air_ra_lx_fits_p(tocc, rs, s), lambda: xa_air_ra_lx_copy_fits_p(tocc, iv, rs, s))
         )(al_vec_ref(active, ti)))):
-        return xa_air_ra_lx_assign(iv, rs, ti, al_vec_ref(names, ti), st)
+        return xa_air_ra_lx_assign_u(iv, rs, ti, al_vec_ref(names, ti), rest_ivs, cx, loc_map, active, spills, wst, used, pm)
     else:
         t2 = (None if (pf >= 0) else xa_air_ra_iv_tied2(iv))
         t2loc = (None if (t2 is None) else loc_map.get(t2))
@@ -1828,39 +1776,78 @@ def xa_air_ra_lx_step_hints(iv, s, rs, cm, cands, cmask, cx, st):
         if ((t2i >= 0) and
             al_num_eq((cm & al_wrap((1 << (t2i & 63)))), 0) and
             al_truthy(xa_air_ra_lx_fits_p(al_vec_ref(active, t2i), rs, s))):
-            return xa_air_ra_lx_assign(iv, rs, t2i, al_vec_ref(names, t2i), st)
+            return xa_air_ra_lx_assign_u(iv, rs, t2i, al_vec_ref(names, t2i), rest_ivs, cx, loc_map, active, spills, wst, used, pm)
         else:
-            return xa_air_ra_lx_step_rest(iv, s, rs, cm, cands, cmask, cx, st)
+            return xa_air_ra_lx_step_rest_u(iv, s, rs, cm, cands, cmask, rest_ivs, cx, loc_map, active, spills, wst, used, pm)
 
-# Hint tiers after the ties: an edge-copy partner's register, the entry-parameter preference, then a free candidate,
-# else an occupant relocation, density eviction or a spill.
-def xa_air_ra_lx_step_rest(iv, s, rs, cm, cands, cmask, cx, st):
-    active = st[1]
+# Unboxed fallback tiers: edge-copy partner, chain partner, entry preference, free reg, relocation, eviction.
+# local
+def xa_air_ra_lx_step_rest_u(iv, s: int, rs, cm, cands, cmask, rest_ivs, cx, loc_map, active, spills, wst, used: int, pm):
     names = cx[4]
     idx_m = cx[5]
-    pp = xa_air_ra_lx_partner_w(iv, cmask, active, rs, s, cm, st[0], idx_m, cx)
+    pp = xa_air_ra_lx_partner_w(iv, cmask, active, rs, s, cm, loc_map, idx_m, cx)
     if (pp >= 0):
-        return xa_air_ra_lx_assign(iv, rs, pp, al_vec_ref(names, pp), st)
+        return xa_air_ra_lx_assign_u(iv, rs, pp, al_vec_ref(names, pp), rest_ivs, cx, loc_map, active, spills, wst, used, pm)
     else:
-        cp = xa_air_ra_lx_chain_partner(iv, cmask, active, rs, s, cm, st[0], idx_m, cx)
+        cp = xa_air_ra_lx_chain_partner(iv, cmask, active, rs, s, cm, loc_map, idx_m, cx)
         pf = (cp if (cp >= 0) else xa_air_ra_lx_cand_idx(iv[10], idx_m, cmask))
         if ((pf >= 0) and
             al_num_eq((cm & al_wrap((1 << (pf & 63)))), 0) and
             al_truthy(xa_air_ra_lx_fits_p(al_vec_ref(active, pf), rs, s))):
-            return xa_air_ra_lx_assign(iv, rs, pf, al_vec_ref(names, pf), st)
+            return xa_air_ra_lx_assign_u(iv, rs, pf, al_vec_ref(names, pf), rest_ivs, cx, loc_map, active, spills, wst, used, pm)
         else:
-            r = xa_air_ra_lx_pick_free_cs(cands, active, rs, s, cm, cx, st, iv[0])
-            rl = (None if (r >= 0) else xa_air_ra_lx_relocate(iv, rs, s, cm, cands, cx, st))
+            r = xa_air_ra_lx_pick_free_cs_u(cands, active, rs, s, cm, cx, used, iv[0])
+            rl = (None if (r >= 0) else xa_air_ra_lx_reloc_find(iv, rs, s, cm, cands, cx, active, pm, used))
             if (r >= 0):
-                return xa_air_ra_lx_assign(iv, rs, r, al_vec_ref(names, r), st)
+                return xa_air_ra_lx_assign_u(iv, rs, r, al_vec_ref(names, r), rest_ivs, cx, loc_map, active, spills, wst, used, pm)
             elif (not (rl is None)):
-                return rl
+                return xa_air_ra_lx_move_u(iv, rs, nth(0, rl), nth(1, rl), nth(2, rl), rest_ivs, cx, loc_map, active, spills, wst, used, pm)
             else:
-                wm = xa_air_ra_lx_weights(st)
-                st1 = xa_air_ra_lx_with_weights(st, wm)
+                wm = (
+                    xa_air_ra_compute_weights(wst[1], wst[2], (wst[3] if (al_len(wst) > 3) else None))
+                    if vecp(wst)
+                    else wst
+                )
                 iv_w = xa_air_ra_iv_weight(iv[0], wm)
                 ev = xa_air_ra_lx_find_evict(cands, active, rs, s, cm, iv[3], xa_air_ra_iv_density(iv, iv_w), iv_w, wm, -1, 0, -1)
-                return xa_air_ra_lx_evict_or_spill(iv, rs, ev, cx, st1)
+                return xa_air_ra_lx_evict_u(iv, rs, ev, rest_ivs, cx, loc_map, active, spills, wm, used, pm)
+
+# Unboxed linear-scan driver across `sorted-ivs` (zero per-vreg `st` boxing allocations).
+# local
+def xa_air_ra_ls_loop_u(sorted_ivs, cx, loc_map, active, spills, wst, used: int, pm):
+    if (sorted_ivs is None):
+        return [loc_map, active, spills, wst, used, pm]
+    else:
+        iv = head(sorted_ivs)
+        rest = tail(sorted_ivs)
+        s = iv[2]
+        code0 = xa_air_ra_lx_cand_code(iv, cx[3])
+        rp = cx[12]
+        val_p = (numberp(code0) and (al_bool(al_num_eq(code0, 1)) and al_bool((s >= 0))))
+        hot = (
+            (xa_air_ra_raw_hot_p(rp, xa_air_ra_iv_ranges(iv)) if (not (rp is None)) else None)
+            if al_truthy(val_p)
+            else None
+        )
+        code = (9 if al_truthy(hot) else code0)
+        cands = (None if (code is None) else al_vec_ref(cx[6], code))
+        pmask = cx[7]
+        if (cands is None):
+            return xa_air_ra_ls_loop_u(rest, cx, loc_map, active, cons(iv, spills), wst, used, pm)
+        elif (s < 0):
+            return xa_air_ra_lx_assign_u(iv, None, head(cands), al_vec_ref(cx[4], head(cands)), rest, cx, loc_map, active, spills, wst, used, pm)
+        elif al_truthy(hot):
+            return xa_air_ra_lx_step_live_u(iv, s, cands, pmask[0], rest, cx, loc_map, active, spills, wst, used, pm)
+        elif (al_truthy(val_p) and (xa_air_ra_iv_class(iv) in cx[13])):
+            return xa_air_ra_lx_step_live_u(iv, s, cands, xa_air_ra_bm_andnot(pmask[1], pmask[0]), rest, cx, loc_map, active, spills, wst, used, pm)
+        else:
+            return xa_air_ra_lx_step_live_u(iv, s, cands, al_vec_ref(pmask, code), rest, cx, loc_map, active, spills, wst, used, pm)
+
+# Runs the unboxed linear-scan allocator from fresh containers for `target` and weight slot `wst`.
+# local
+def xa_air_ra_ls_run(sorted_ivs, cx, target, wst):
+    n = al_len(xa_air_ra_tgt_reg_names(target))
+    return xa_air_ra_ls_loop_u(sorted_ivs, cx, {}, xa_air_list_to_vec(xa_air_ra_lx_nils(n, None)), None, wst, 0, ([-1] * n))
 
 # Drives the linear-scan allocator across all intervals sorted by start position.
 def xa_air_ra_ls_loop(sorted_ivs, cx, st):
@@ -1872,14 +1859,7 @@ def xa_air_ra_ls_loop(sorted_ivs, cx, st):
 # Initial linear-scan state for `target` (one empty occupancy list per numbered register) with weight slot `wst`.
 def xa_air_ra_lx_init_st(target, wst):
     n = al_len(xa_air_ra_tgt_reg_names(target))
-    return [
-        {},
-        xa_air_list_to_vec(xa_air_ra_lx_nils(n, None)),
-        None,
-        wst,
-        0,
-        xa_air_list_to_vec(xa_air_ra_pa_rep(-1, n, None))
-    ]
+    return [{}, xa_air_list_to_vec(xa_air_ra_lx_nils(n, None)), None, wst, 0, ([-1] * n)]
 
 # A list of `n` nils.
 def xa_air_ra_lx_nils(n, acc):
@@ -1912,7 +1892,8 @@ def xa_air_ra_filter_ordered_used(regs: XaAirRaRegList, used_m: XaAirRaStrSet, a
             return xa_air_ra_filter_ordered_used(tail(regs), used_m, acc)
 
 # Shifts spilled `(gc-slot i)` indices up by `k` to reserve low GC slots `0..k-1` for callee-saved root registers.
-def xa_air_ra_offset_gc_loc_map(vregs, i, n, k, loc_map, acc_m, acc_list):
+# !unique: acc_m: !map
+def xa_air_ra_offset_gc_loc_map(vregs, i, n, k, loc_map, acc_m: dict[Any, Any], acc_list):
     if (i >= n):
         return cons(acc_m, xa_air_list_to_vec(reverse(acc_list)))
     else:
@@ -3116,7 +3097,7 @@ def xa_air_ra_allocate_opts(mfn, target, need_moves_p):
             al_bool((not al_truthy(allow_gc_p))) and
             al_bool((not al_truthy(xa_air_ra_mfn_may_stage_p(mfn))))
         )
-        st = xa_air_ra_ls_loop(sorted_ivs, xa_air_ra_lx_context(target, clob_map, allow_gc_p, allow_raw_root_p, True, None, sorted_ivs), xa_air_ra_lx_init_st(target, None))
+        st = xa_air_ra_ls_run(sorted_ivs, xa_air_ra_lx_context(target, clob_map, allow_gc_p, allow_raw_root_p, True, None, sorted_ivs), target, None)
         homes = xa_air_ra_lx_spill_homes(st, allow_gc_p)
         return xa_air_ra_finalize_frame_and_res_used(sym("full"), mfn, target, order, ivinfo, ivs, homes[0], homes[1], homes[2], homes[3], True, need_moves_p, st[4])
     else:
@@ -3137,14 +3118,14 @@ def xa_air_ra_allocate_opts(mfn, target, need_moves_p):
                 al_bool((not al_truthy(allow_gc_p))) and
                 al_bool((not al_truthy(xa_air_ra_mfn_may_stage_p(mfn))))
             )
-            st = xa_air_ra_ls_loop(sorted_ivs, xa_air_ra_lx_loop_cx(
+            st = xa_air_ra_ls_run(sorted_ivs, xa_air_ra_lx_loop_cx(
                 xa_air_ra_lx_context(target, clob_map, allow_gc_p, allow_raw_root_p, True, xa_air_ra_lx_raw_pressure(sorted_ivs, target, allow_raw_root_p, order, mfn[3], xa_air_ra_ivinfo_blk_spans(ivinfo)), sorted_ivs),
                 target,
                 order,
                 mfn[3],
                 al_len(mfn[2]),
                 sorted_ivs
-            ), xa_air_ra_lx_init_st(target, [sym("lazy"), order, mfn[3], mfn[2]]))
+            ), target, [sym("lazy"), order, mfn[3], mfn[2]])
             homes = xa_air_ra_lx_spill_homes(st, allow_gc_p)
             return xa_air_ra_finalize_frame_and_res_live(sym("full"), mfn, target, order, ivinfo, ivs, homes[0], homes[1], homes[2], homes[3], None, need_moves_p, st[4], live_in)
 
@@ -3455,70 +3436,155 @@ def xa_air_ra_remat_sp_op_p(op):
     else:
         return None
 
-# Pass 1 over one block: records the running safepoint count at each candidate definition (`name -> (b k)`) and
-# returns `(defpos total)`.
-def xa_air_ra_remat_sp_defs(insts, i: int, n: int, b: int, k: int, defs, defpos):
-    if (i >= n):
-        return [defpos, k]
+# Marks a list of variable names into unique `!map` `bad`.
+# local
+# !unique: bad: !map, -> !map
+def xa_air_ra_remat_mark_bad_u(xs, ys, bad: dict[Any, Any]) -> dict[Any, Any]:
+    if pairp(xs):
+        return xa_air_ra_remat_mark_bad_u(tail(xs), ys, map_put(bad, head(xs), True))
+    elif pairp(ys):
+        return xa_air_ra_remat_mark_bad_u(None, tail(ys), map_put(bad, head(ys), True))
     else:
+        return bad
+
+# Fused single-pass pre-split scanner: collects remat `defs`, `bad`, `(b . k)` safepoint `defpos`, per-block safepoint
+# `totals` (`!i64-vec`), and `any-sp` in one pass over all blocks with zero persistent HAMT churn.
+# local
+# !unique: defs: !map, bad: !map, defpos: !map, totals: !i64-vec
+def xa_air_ra_remat_pre_scan(blocks: list[Any], b: int, nb: int, i: int, insts, ni: int, k: int, tname, defs: dict[Any, Any], bad: dict[Any, Any], defpos: dict[Any, Any], totals: list[int], any_sp):
+    if (i < ni):
         ins = al_vec_ref(insts, i)
-        op = str(xa_air_inst_op(ins))
+        op0 = xa_air_inst_op(ins)
+        op = (op0 if stringp(op0) else str(op0))
         dsts = xa_air_inst_dsts(ins)
-        dn = (nth(0, head(dsts)) if (pairp(dsts) and (tail(dsts) is None)) else None)
-        dp = (map_put(defpos, dn, [b, k]) if ((not (dn is None)) and (dn in defs)) else defpos)
-        return xa_air_ra_remat_sp_defs(insts, al_wrap((i + 1)), n, b, (al_wrap((k + 1)) if al_truthy(xa_air_ra_remat_sp_op_p(op)) else k), defs, dp)
-
-# Pass 1 over all blocks: `(defpos totals)` with `totals` mapping block -> safepoint count.
-def xa_air_ra_remat_sp_scan(blocks, b: int, nb: int, defs, defpos, totals):
-    if (b >= nb):
-        return [defpos, totals]
-    else:
-        insts = xa_air_blk_insts(al_vec_ref(blocks, b))
-        r = xa_air_ra_remat_sp_defs(insts, 0, al_len(insts), b, 0, defs, defpos)
-        return xa_air_ra_remat_sp_scan(blocks, al_wrap((b + 1)), nb, defs, nth(0, r), map_put(totals, b, nth(1, r)))
-
-# Adds to `split` the candidates among `vns` whose value is live across a safepoint at a use in block `b` after `k`
-# safepoints: a later safepoint in the defining block, or any safepoint before the use (in either block).
-def xa_air_ra_remat_sp_uses(vns, b: int, k: int, defpos, totals, bad, split):
-    if (vns is None):
-        return split
-    else:
-        vn = head(vns)
-        dp = defpos.get(vn)
-        cross = (
+        args = xa_air_inst_args(ins)
+        pinned = al_equal(op, "h.refine")
+        fvars = xa_air_ra_remat_fact_vars(xa_air_inst_facts(ins), None)
+        pvars = (xa_air_ra_remat_arg_vars(args, None) if al_truthy(pinned) else None)
+        cand = al_or(
             (
                 (
-                    al_bool((k > nth(1, dp)))
-                    if al_num_eq(nth(0, dp), b)
-                    else (al_bool((k > 0)) or al_bool((totals.get(nth(0, dp)) > nth(1, dp))))
+                    (
+                        (
+                            (
+                                (xa_air_ra_remat_imm_p(head(args), tname) if (tail(args) is None) else None)
+                                if pairp(args)
+                                else None
+                            )
+                            if al_truthy((lambda dt: al_equal((dt if stringp(dt) else str(dt)), "val"))(nth(1, head(dsts))))
+                            else None
+                        )
+                        if (tail(dsts) is None)
+                        else None
+                    )
+                    if pairp(dsts)
+                    else None
                 )
-                if (not (vn in bad))
+                if al_equal(op, "h.const")
+                else None
+            ),
+            lambda: xa_air_ra_remat_f64_p(op, dsts, args, tname)
+        )
+        dn = (nth(0, head(dsts)) if al_truthy(cand) else None)
+        dup = (al_bool((dn in defs)) if al_truthy(cand) else None)
+        sp = xa_air_ra_remat_sp_op_p(op)
+        nk = (al_wrap((k + 1)) if al_truthy(sp) else k)
+        return xa_air_ra_remat_pre_scan(blocks, b, nb, al_wrap((i + 1)), insts, ni, nk, tname, (map_put(defs, dn, ins) if (al_truthy(cand) and (not al_truthy(dup))) else defs), (
+            lambda b1:
+                (map_put(b1, dn, True) if al_truthy(dup) else b1)
+        )((
+                bad
+                if ((fvars is None) and (pvars is None))
+                else xa_air_ra_remat_mark_bad_u(fvars, pvars, bad)
+            )), (
+            map_put(defpos, dn, cons(al_wrap((b - 1)), k))
+            if (al_truthy(cand) and (not al_truthy(dup)))
+            else defpos
+        ), totals, (any_sp if al_truthy(any_sp) else sp))
+    elif (b >= nb):
+        return [defs, bad, defpos, (i64_vec_set(totals, al_wrap((b - 1)), k) if (b > 0) else totals), any_sp]
+    else:
+        is_ = xa_air_blk_insts(al_vec_ref(blocks, b))
+        return xa_air_ra_remat_pre_scan(blocks, al_wrap((b + 1)), nb, 0, is_, al_len(is_), 0, tname, defs, bad, defpos, (i64_vec_set(totals, al_wrap((b - 1)), k) if (b > 0) else totals), any_sp)
+
+# Adds to unique `!map` `split` every candidate variable in a flat `blk-ref` edge argument list.
+# local
+# !unique: split: !map, -> !map
+def xa_air_ra_remat_sp_bargs_u(args, b: int, k: int, defpos, totals: list[int], bad, split: dict[Any, Any]) -> dict[Any, Any]:
+    if (args is None):
+        return split
+    else:
+        a = head(args)
+        if (pairp(a) and al_eq(head(a), sym("var"))):
+            vn = nth(1, a)
+            dp = defpos.get(vn)
+            cross = (
+                (
+                    (
+                        al_bool((k > tail(dp)))
+                        if al_num_eq(head(dp), b)
+                        else (al_bool((k > 0)) or al_bool((al_vec_ref(totals, head(dp)) > tail(dp))))
+                    )
+                    if (not (vn in bad))
+                    else None
+                )
+                if (not (dp is None))
                 else None
             )
-            if (not (dp is None))
-            else None
-        )
-        return xa_air_ra_remat_sp_uses(tail(vns), b, k, defpos, totals, bad, (map_put(split, vn, True) if al_truthy(cross) else split))
-
-# Pass 2 over one block's instructions and terminator, collecting safepoint-crossing constants.
-def xa_air_ra_remat_sp_blk(insts, i: int, n: int, term, b: int, k: int, defpos, totals, bad, split):
-    if (i >= n):
-        if (term is None):
-            return split
+            return xa_air_ra_remat_sp_bargs_u(tail(args), b, k, defpos, totals, bad, (map_put(split, vn, True) if al_truthy(cross) else split))
         else:
-            return xa_air_ra_remat_sp_uses(xa_air_ra_remat_all_vars(xa_air_term_args(term), None), b, k, defpos, totals, bad, split)
-    else:
-        ins = al_vec_ref(insts, i)
-        s1 = xa_air_ra_remat_sp_uses(xa_air_ra_remat_all_vars(xa_air_inst_args(ins), None), b, k, defpos, totals, bad, split)
-        return xa_air_ra_remat_sp_blk(insts, al_wrap((i + 1)), n, term, b, (al_wrap((k + 1)) if al_truthy(xa_air_ra_remat_sp_op_p(str(xa_air_inst_op(ins)))) else k), defpos, totals, bad, s1)
+            return xa_air_ra_remat_sp_bargs_u(tail(args), b, k, defpos, totals, bad, split)
 
-# Pass 2 over all blocks.
-def xa_air_ra_remat_sp_split(blocks, b: int, nb: int, defpos, totals, bad, split):
-    if (b >= nb):
+# Adds to unique `!map` `split` every candidate variable referenced in operand list `args` across a safepoint.
+# local
+# !unique: split: !map, -> !map
+def xa_air_ra_remat_sp_args_u(args, b: int, k: int, defpos, totals: list[int], bad, split: dict[Any, Any]) -> dict[Any, Any]:
+    if (args is None):
+        return split
+    else:
+        a = head(args)
+        tag = (head(a) if pairp(a) else None)
+        if al_eq(tag, sym("var")):
+            vn = nth(1, a)
+            dp = defpos.get(vn)
+            cross = (
+                (
+                    (
+                        al_bool((k > tail(dp)))
+                        if al_num_eq(head(dp), b)
+                        else (al_bool((k > 0)) or al_bool((al_vec_ref(totals, head(dp)) > tail(dp))))
+                    )
+                    if (not (vn in bad))
+                    else None
+                )
+                if (not (dp is None))
+                else None
+            )
+            return xa_air_ra_remat_sp_args_u(tail(args), b, k, defpos, totals, bad, (map_put(split, vn, True) if al_truthy(cross) else split))
+        elif al_eq(tag, sym("blk-ref")):
+            return xa_air_ra_remat_sp_args_u(tail(args), b, k, defpos, totals, bad, xa_air_ra_remat_sp_bargs_u(nth(2, a), b, k, defpos, totals, bad, split))
+        elif (al_eq(tag, sym("sw-arm")) and pairp(nth(2, a)) and al_eq(head(nth(2, a)), sym("blk-ref"))):
+            return xa_air_ra_remat_sp_args_u(tail(args), b, k, defpos, totals, bad, xa_air_ra_remat_sp_bargs_u(nth(2, nth(2, a)), b, k, defpos, totals, bad, split))
+        else:
+            return xa_air_ra_remat_sp_args_u(tail(args), b, k, defpos, totals, bad, split)
+
+# Pass 2 over all blocks using `!map` `split` and O(1) `i64-vec` `totals`.
+# local
+# !unique: split: !map, -> !map
+def xa_air_ra_remat_sp_split_u(blocks: list[Any], b: int, nb: int, i: int, insts, ni: int, term, k: int, defpos, totals: list[int], bad, split: dict[Any, Any]) -> dict[Any, Any]:
+    if (i < ni):
+        ins = al_vec_ref(insts, i)
+        op0 = xa_air_inst_op(ins)
+        op = (op0 if stringp(op0) else str(op0))
+        return xa_air_ra_remat_sp_split_u(blocks, b, nb, al_wrap((i + 1)), insts, ni, term, (al_wrap((k + 1)) if al_truthy(xa_air_ra_remat_sp_op_p(op)) else k), defpos, totals, bad, xa_air_ra_remat_sp_args_u(xa_air_inst_args(ins), al_wrap((b - 1)), k, defpos, totals, bad, split))
+    elif (not (term is None)):
+        return xa_air_ra_remat_sp_split_u(blocks, b, nb, 0, None, 0, None, 0, defpos, totals, bad, xa_air_ra_remat_sp_args_u(xa_air_term_args(term), al_wrap((b - 1)), k, defpos, totals, bad, split))
+    elif (b >= nb):
         return split
     else:
         blk = al_vec_ref(blocks, b)
-        return xa_air_ra_remat_sp_split(blocks, al_wrap((b + 1)), nb, defpos, totals, bad, xa_air_ra_remat_sp_blk(xa_air_blk_insts(blk), 0, al_len(xa_air_blk_insts(blk)), xa_air_blk_term(blk), b, 0, defpos, totals, bad, split))
+        is_ = xa_air_blk_insts(blk)
+        return xa_air_ra_remat_sp_split_u(blocks, al_wrap((b + 1)), nb, 0, is_, al_len(is_), xa_air_blk_term(blk), 0, defpos, totals, bad, split)
 
 # Pre-allocation rematerialization: clones every cheap constant whose value is live across a call or safepoint at
 # its uses (where it would otherwise occupy a root register or a GC slot; for an `f64` constant only on x86-64, which
@@ -3529,13 +3595,16 @@ def xa_air_ra_remat_presplit(air_fn0, target):
     air_fn = xa_air_ra_xc_mark_exit_calls(air_fn0, target)
     blocks = xa_air_fn_blocks(air_fn)
     nb = al_len(blocks)
-    sc = xa_air_ra_remat_scan_blks(blocks, 0, nb, xa_air_ra_tgt_name(target), {}, {})
-    if al_num_eq(al_len(nth(0, sc)), 0):
+    sc = (
+        None
+        if al_num_eq(nb, 0)
+        else xa_air_ra_remat_pre_scan(blocks, 0, nb, 0, None, 0, 0, xa_air_ra_tgt_name(target), {}, {}, {}, ([0] * nb), None)
+    )
+    if ((sc is None) or (not al_truthy(nth(4, sc))) or al_num_eq(al_len(nth(0, sc)), 0)):
         return air_fn
     else:
-        p1 = xa_air_ra_remat_sp_scan(blocks, 0, nb, nth(0, sc), {}, {})
         split = xa_air_ra_remat_presplit_keep(
-            xa_air_ra_remat_sp_split(blocks, 0, nb, nth(0, p1), nth(1, p1), nth(1, sc), {}),
+            xa_air_ra_remat_sp_split_u(blocks, 0, nb, 0, None, 0, None, 0, nth(2, sc), nth(3, sc), nth(1, sc), {}),
             nth(0, sc),
             target
         )

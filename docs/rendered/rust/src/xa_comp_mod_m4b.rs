@@ -1,4 +1,4 @@
-// [Alien pure view (rust) | 201 fns, 0 structs | 21 effectful]
+// [Alien pure view (rust) | 203 fns, 0 structs | 21 effectful]
 fn cons<A, B, A0: Into<A>, B0: Into<B>>(a: A0, b: B0) -> (A, B) { (a.into(), b.into()) }
 fn concat(a: impl AsRef<str>, b: impl AsRef<str>) -> String { format!("{}{}", a.as_ref(), b.as_ref()) }
 // Alien semantics helpers used below
@@ -1958,6 +1958,30 @@ pub fn xa_air_weight_hfns_loop(hfns: Val, acc: Val) -> Val {
     }
 }
 
+/// Maps each pre-certification function name to its original weight so LPT chunking preserves exact baseline layout.
+// local
+// !unique: acc: !map, -> !map
+fn xa_air_hfn_weight_map(hfns: Val, acc: HashMap<Val, Val>) -> HashMap<Val, Val> {
+    if hfns.is_none() {
+        acc
+    } else {
+        let f = head(hfns);
+        xa_air_hfn_weight_map(tail(hfns), map_put(acc, xa_air_fn_name(f), xa_air_hfn_weight(f)))
+    }
+}
+
+/// Pairs each function in `hfns` with its pre-certification weight from `wmap` (falling back to current weight).
+// local
+fn xa_air_weight_hfns_orig_loop(hfns: Val, wmap: Val, acc: Val) -> Val {
+    if hfns.is_none() {
+        reverse(acc)
+    } else {
+        let f = head(hfns);
+        let w0 = wmap.get(xa_air_fn_name(f));
+        xa_air_weight_hfns_orig_loop(tail(hfns), wmap, cons(cons((if w0.is_none() { xa_air_hfn_weight(f) } else { w0 }), f), acc))
+    }
+}
+
 /// Find the bucket index in `[0, k)` with minimum current load (breaking ties by smallest index).
 pub fn xa_air_lpt_min_idx(loads: Val, i: Val, k: Val, best_i: Val, best_v: Val) -> Val {
     if (i >= k) {
@@ -3548,7 +3572,7 @@ pub fn xa_air_m4b_finish_hmod_par(cmod0: Val, top_fn: Val, prof: Val, hfuncs: Va
     let fn_lbl_map = xa_air_reg_lifted_lams_loop(hfuncs, fn_lbl_map0, 0);
     let cmod0b = xa_air_emit_lam_clos(hfuncs, fn_lbl_map, top_fn, cmod0);
     let data_map = xa_air_build_data_map_loop(mod_data, HashMap::new());
-    let wcr = xa_air_wproof_certify_fns(hfuncs, xa_air_h2l_build_data_kinds(mod_data, HashMap::new()));
+    let wcr = xa_air_wproof_certify_fns_opt(hfuncs, xa_air_h2l_build_data_kinds(mod_data, HashMap::new()));
     let data_kinds = tail(wcr);
     let cmodp = xa_air_preintern_data_loop(mod_data, cmod0b);
     let f_sp = xa_air_split_top_fn(head(wcr), top_fn, xa_cmod_xcmfuns(cmodp), None, None);
@@ -3561,7 +3585,12 @@ pub fn xa_air_m4b_finish_hmod_par(cmod0: Val, top_fn: Val, prof: Val, hfuncs: Va
     let id0 = xa_cmod_xcmid(cmodp);
     let n_u = xa_list_len(u_hfns);
     let nchunks = xa_air_choose_nchunks(n_u, pre_jit_p);
-    let u_chunks = xa_air_lpt_partition(xa_air_weight_hfns_loop(u_hfns, None), nchunks);
+    let u_weighted = if al_truthy(&(xa_sb_has_p(xa_air_wproof_tbl_key(), data_kinds))) {
+        xa_air_weight_hfns_loop(u_hfns, None)
+    } else {
+        xa_air_weight_hfns_orig_loop(u_hfns, xa_air_hfn_weight_map(hfuncs, HashMap::new()), None)
+    };
+    let u_chunks = xa_air_lpt_partition(u_weighted, nchunks);
     let k_user = xa_list_len(u_chunks);
     let wopts = vec![pre_jit_p, prof];
     if al_truthy(&(pre_jit_p)) {

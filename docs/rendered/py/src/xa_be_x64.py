@@ -1,4 +1,4 @@
-# [Alien pure view (python) | 179 fns, 0 structs | 0 effectful]
+# [Alien pure view (python) | 180 fns, 0 structs | 0 effectful]
 from __future__ import annotations
 # Alien semantics helpers used below
 class _AlSym:  # an Alien symbol: interned by name, so == / is / case compare symbols by name (never equal to a string)
@@ -3807,7 +3807,12 @@ def xa_be_x64_build_mir_nogc(air_fn, target, nogc_fns):
     vmap = nth(0, vr)
     vrep_m = nth(1, vr)
     vregs = nth(2, vr)
-    bmap = xa_air_ra_bridge_blk_map_loop(blocks, 0, nblks, {})
+    bi0 = xa_air_fn_blkidx(air_fn)
+    bmap = (
+        bi0
+        if (mapp(bi0) and al_num_eq(al_len(bi0), nblks))
+        else xa_air_ra_bridge_blk_map_loop(blocks, 0, nblks, {})
+    )
     bpvids = xa_air_ra_bridge_blk_param_vids_loop(blocks, 0, nblks, vmap, None)
     all_caller_clobs = xa_air_ra_tgt_all_caller(target)
     abn_edges_m = (
@@ -4031,15 +4036,28 @@ def xa_be_x64_fpx_fold(fn):
     else:
         return fn
 
-# Classify FP v.fma by result width; non-FP vectors retain their legacy integer lane operations.
-def xa_be_x64_fpx_width(ins):
-    ty = xa_air_v_dst_type(head(xa_air_inst_dsts(ins)))
-    if (al_equal(xa_air_inst_op(ins), "v.fma") and
-        al_truthy(xa_air_v_vec_type_p(ty)) and
-        al_truthy(xa_air_v_float_type_p(nth(1, ty)))):
-        return al_wrap(((4 if al_equal(str(nth(1, ty)), "f32") else 8) * nth(2, ty)))
+# Zero-alloc scan: true iff any non-entry block in `blks[i..n)` has the `"loop-header"` attribute.
+def xa_be_x64_blks_has_lh_p(blks, i: int, n: int) -> bool:
+    if (i >= n):
+        return None
+    elif al_truthy((
+        lambda attrs:
+            (xa_air_v_has_attr_p(attrs, "loop-header") if pairp(attrs) else None)
+    )(xa_air_blk_attrs(xa_air_v_blk_at(blks, i)))):
+        return True
     else:
+        return xa_be_x64_blks_has_lh_p(blks, al_wrap((i + 1)), n)
+
+# Classify FP v.fma by result width; check opcode first so non-v.fma instructions skip destination unpacking.
+def xa_be_x64_fpx_width(ins):
+    if (not al_equal(xa_air_inst_op(ins), "v.fma")):
         return 0
+    else:
+        ty = xa_air_v_dst_type(head(xa_air_inst_dsts(ins)))
+        if (al_truthy(xa_air_v_vec_type_p(ty)) and al_truthy(xa_air_v_float_type_p(nth(1, ty)))):
+            return al_wrap(((4 if al_equal(str(nth(1, ty)), "f32") else 8) * nth(2, ty)))
+        else:
+            return 0
 
 # Identify native operations that require a backend-generated dispatch diamond.
 def xa_be_x64_fpx_marker(op, width):

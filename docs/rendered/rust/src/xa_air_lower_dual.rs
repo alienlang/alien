@@ -1609,10 +1609,10 @@ pub fn xa_air_int_fp_ret_reg_p(lay: Val, fidx: Val) -> bool {
 
 /// Extract the `(convs (params ...) (rets ...))` payload of an instruction or terminator's `(attr abi ...)` clause.
 pub fn xa_air_int_abi_attr(ins: Val) -> Val {
-    if (!pairp(ins)) {
+    let tag = (if vecp(ins) { ins[0] } else { (if pairp(ins) { head(ins) } else { None }) });
+    if tag.is_none() {
         None
     } else {
-        let tag = head(ins);
         let attrs = (if al_eq(tag, sym("air-inst")) { xa_air_inst_attrs(ins) } else { (if al_eq(tag, sym("air-term")) { xa_air_term_attrs(ins) } else { None }) });
         let av = (if attrs.is_none() { None } else { xa_air_v_get_attr(attrs, "abi") });
         if (pairp(av) && pairp(tail(av))) {
@@ -2700,7 +2700,7 @@ pub fn xa_air_w13b_verify_abi_blks(blks: Val, b: Val, nb: Val, fm: Val) -> Val {
             e1
         } else {
             let tm = xa_air_blk_term(blk);
-            let top = (if pairp(tm) { xa_air_term_op(tm).to_string() } else { "" });
+            let top = (if (!tm.is_none()) { xa_air_term_op(tm).to_string() } else { "" });
             let e2 = if ((top == "tailcall") || (top == "tailcall.u")) {
                 xa_air_w13b_verify_abi_site(tm, xa_air_term_args(tm), None, fm)
             } else {

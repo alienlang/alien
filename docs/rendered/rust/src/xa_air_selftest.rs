@@ -1,4 +1,5 @@
-// [Alien pure view (rust) | 145 fns, 0 structs | 0 effectful]
+// [Alien pure view (rust) | 150 fns, 0 structs | 0 effectful]
+// effects: pmap=1
 fn cons<A, B, A0: Into<A>, B0: Into<B>>(a: A0, b: B0) -> (A, B) { (a.into(), b.into()) }
 fn concat(a: impl AsRef<str>, b: impl AsRef<str>) -> String { format!("{}{}", a.as_ref(), b.as_ref()) }
 // Alien semantics helpers used below
@@ -16,6 +17,7 @@ macro_rules! alien_truthy_always { ($($t:ty),+) => { $(impl AlienTruthy for $t {
 alien_truthy_always!(i8, i16, i32, i64, i128, isize, u8, u16, u32, u64, u128, usize, f32, f64, char, str, String);
 fn al_truthy<T: AlienTruthy + ?Sized>(x: &T) -> bool { x.is_alien_truthy() }
 fn al_or<T: AlienTruthy>(a: T, b: impl FnOnce() -> T) -> T { if a.is_alien_truthy() { a } else { b() } } // first non-nil operand
+fn al_vec_ref<T: Clone>(v: impl AsRef<[T]>, i: i64) -> T { let s = v.as_ref(); let k = if i < 0 { (s.len() as i64) + i } else { i }; s[k as usize].clone() }
 fn al_div(a: i64, b: i64) -> i64 { let q = a / b; if a % b != 0 && ((a < 0) != (b < 0)) { q - 1 } else { q } } // floored
 fn al_mod(a: i64, b: i64) -> i64 { let m = a % b; if m != 0 && ((m < 0) != (b < 0)) { m + b } else { m } } // floored
 fn al_wrap(x: i64) -> i64 { (x << 3) >> 3 } // fixnum ops wrap at 61 bits
@@ -1273,99 +1275,90 @@ pub fn xa_air_v_p1_stores_ptr_p(opstr: Val, args: Val, defd: Val) -> Val {
     }
 }
 
-/// Abstractly executes Rule P1 across a block, poisoning raw ptrs at safepoints and snapshotting catch edges.
-pub fn xa_air_v_step_p1_insts(insts: Val, i: Val, n: Val, rstk: Val, defd: Val, poisoned: Val, fn_map: Val, priv_p: Val, ordered_vars: Val, blkidx: Val, emit_p: Val, fn_name: Val, blk_name: Val, errs: Val, handler_states: Val) -> Val {
+/// True iff every block in vector `blks[i..n)` already holds vector-form instructions.
+// local
+fn xa_air_v_p1_blks_vec_p(blks: Val, i: i64, n: i64) -> bool {
     if (i >= n) {
-        vec![rstk, defd, poisoned, errs, handler_states]
+        true
+    } else if (!(vecp(xa_air_blk_insts(al_vec_ref(blks, i))))) {
+        None
     } else {
-        let inst = xa_air_v_inst_at(insts, i);
-        let op = xa_air_inst_op(inst);
-        let opstr = op.to_string();
-        let args = xa_air_inst_args(inst);
-        let dsts = xa_air_inst_dsts(inst);
-        let src = xa_air_inst_src(inst);
-        let flags = xa_air_v_op_flags(xa_air_op_info(op));
-        let ivars = xa_air_v_inst_vars(inst);
-        let e1 = xa_air_v_check_p1_vars(ivars, poisoned, emit_p, fn_name, blk_name, src, errs);
-        let sp_p = xa_air_v_is_safepoint_p(inst, fn_map, priv_p);
-        let is_call = xa_air_v_any_call_op_p(opstr);
-        let callee_known = if ((opstr == "call") || (opstr == "call.u")) {
-            {
-                let cn = xa_air_v_callee_name(args);
-                (if (!cn.is_none()) { xa_sb_has_p(cn, fn_map) } else { None })
-            }
+        xa_air_v_p1_blks_vec_p(blks, al_wrap((i + 1)), n)
+    }
+}
+
+/// Normalizes list-form blocks and per-block instruction lists into flat vectors for dense P1 checking.
+// local
+fn xa_air_v_p1_norm(src: Val, i: i64, n: i64, acc: Val) -> Vec<Val> {
+    if al_truthy(&((if vecp(src) { (i >= n) } else { src.is_none() }))) {
+        xa_air_list_to_vec(reverse(acc))
+    } else {
+        let blk = (if vecp(src) { al_vec_ref(src, i) } else { head(src) });
+        let is = xa_air_blk_insts(blk);
+        let nb = if vecp(is) {
+            blk
         } else {
+            xa_air_mk_blk(
+                xa_air_blk_id(blk),
+                xa_air_blk_name(blk),
+                xa_air_blk_params(blk),
+                xa_air_list_to_vec(is),
+                xa_air_blk_term(blk),
+                xa_air_blk_attrs(blk)
+            )
+        };
+        xa_air_v_p1_norm((if vecp(src) { src } else { tail(src) }), al_wrap((i + 1)), n, cons(nb, acc))
+    }
+}
+
+/// Runs Rule P1 verification on `fn` using dense bitsets (normalizing list-form AIR fixtures once if needed).
+pub fn xa_air_v_p1_run(fn_: Val, rpo_num: Val, rstack_m: Val, fn_map: Val, priv_p: Val, errs: Val) -> Val {
+    let raw = xa_air_fn_blocks(fn_);
+    let blocks = (if vecp(raw) { if al_truthy(&(xa_air_v_p1_blks_vec_p(raw, 0, raw.len()))) {
+        raw
+    } else {
+        xa_air_v_p1_norm(raw, 0, raw.len(), None)
+    } } else { (if raw.is_none() { vec![] } else { xa_air_v_p1_norm(raw, 0, 0, None) }) });
+    let nb = blocks.len();
+    let valtbl = xa_air_fn_valtbl(fn_);
+    if (nb <= 0) {
+        errs
+    } else {
+        let c1 = xa_air_v_p1_col_all(
+            xa_air_fn_params(fn_),
+            blocks,
+            0,
+            nb,
+            None,
+            None,
+            0,
+            None,
+            0,
+            None,
+            valtbl,
+            HashMap::new(),
+            1,
             None
-        };
-        let e2 = if (al_truthy(&(sp_p)) && al_truthy(&(is_call)) && callee_known.is_none()) {
-            xa_air_v_check_p1_call_ptrs(ivars, defd, emit_p, opstr, fn_name, blk_name, src, e1)
+        );
+        if (!(al_truthy(&(nth(2, c1))))) {
+            errs
         } else {
-            e1
-        };
-        let p1 = if al_truthy(&(sp_p)) {
-            if (defd.is_none() || (defd.len() == 0)) {
-                poisoned
-            } else {
-                xa_air_v_poison_all(map_keys(defd), defd, poisoned)
-            }
-        } else {
-            poisoned
-        };
-        let p2 = xa_air_v_set_del_dsts(dsts, p1);
-        let defd_base = (if al_truthy(&(sp_p)) { HashMap::new() } else { defd });
-        let d0 = xa_air_v_add_ptr_dsts(dsts, defd_base);
-        let d1 = if al_truthy(&(xa_air_v_p1_stores_ptr_p(opstr, args, defd))) {
-            xa_sb_put(xa_air_v_p1_mem_key(), true, d0)
-        } else {
-            d0
-        };
-        let p3 = if (al_truthy(&(xa_air_v_args_any_in_map_p(args, poisoned))) ||
-                (al_truthy(&(xa_air_v_ptr_mem_load_op_p(opstr))) &&
-                    al_truthy(&(xa_sb_has_p(xa_air_v_p1_mem_key(), poisoned))))) {
-            xa_air_v_poison_ptr_dsts(dsts, p2)
-        } else {
-            p2
-        };
-        let cf = xa_air_v_stack_catch_frame(rstk);
-        let is_ce = ((!((flags & 128) == 0)) || (opstr == "h.catch.enter"));
-        let need_hs = if al_truthy(&(is_ce)) {
-            is_ce
-        } else {
-            (if (!cf.is_none()) { (if (!(nth(1, cf)).is_none()) { is_call } else { None }) } else { None })
-        };
-        let p3_catch = if al_truthy(&(need_hs)) {
-            (if (d1.is_none() || (d1.len() == 0)) { p3 } else { xa_air_v_poison_all(map_keys(d1), d1, p3) })
-        } else {
-            p3
-        };
-        let hs1 = if ((!cf.is_none()) && (!(nth(1, cf)).is_none()) && al_truthy(&(is_call))) {
-            {
-                let hid = nth(1, cf);
-                cons(vec![vec![vec![hid, None, true]], d1, p3_catch], handler_states)
-            }
-        } else {
-            handler_states
-        };
-        if al_truthy(&(is_ce)) {
-            let hes = xa_air_v_inst_handler_edges_args(args, blkidx, None);
-            let hid = (if pairp(hes) { head(head(hes)) } else { None });
-            let hs2 = cons(vec![hes, d1, p3_catch], hs1);
-            let nr = cons(vec![sym("catch"), hid, 0, 0], rstk);
-            xa_air_v_step_p1_insts(insts, al_wrap((i + 1)), n, nr, d1, p3, fn_map, priv_p, ordered_vars, blkidx, emit_p, fn_name, blk_name, e2, hs2)
-        } else if ((!((flags & 256) == 0)) || (opstr == "h.catch.exit")) {
-            let nr = if (pairp(rstk) && pairp(head(rstk)) && al_eq(head(head(rstk)), sym("catch"))) {
-                tail(rstk)
-            } else {
-                rstk
-            };
-            xa_air_v_step_p1_insts(insts, al_wrap((i + 1)), n, nr, d1, p3, fn_map, priv_p, ordered_vars, blkidx, emit_p, fn_name, blk_name, e2, hs1)
-        } else if ((!((flags & 32) == 0)) || (opstr == "h.arena.enter")) {
-            xa_air_v_step_p1_insts(insts, al_wrap((i + 1)), n, cons(sym("arena"), rstk), d1, p3, fn_map, priv_p, ordered_vars, blkidx, emit_p, fn_name, blk_name, e2, hs1)
-        } else if ((!((flags & 64) == 0)) || (opstr == "h.arena.exit")) {
-            let nr = (if (pairp(rstk) && al_eq(head(rstk), sym("arena"))) { tail(rstk) } else { rstk });
-            xa_air_v_step_p1_insts(insts, al_wrap((i + 1)), n, nr, d1, p3, fn_map, priv_p, ordered_vars, blkidx, emit_p, fn_name, blk_name, e2, hs1)
-        } else {
-            xa_air_v_step_p1_insts(insts, al_wrap((i + 1)), n, rstk, d1, p3, fn_map, priv_p, ordered_vars, blkidx, emit_p, fn_name, blk_name, e2, hs1)
+            let pmap = nth(0, c1);
+            let nbits = nth(1, c1);
+            let nw = al_wrap((al_wrap(al_div(al_wrap((nbits - 1)), 58)) + 1));
+            let zbs = (if (nw == 1) { 0 } else { vec![0; (nw) as usize] });
+            let b0d0 = xa_air_v_p1_bs_seed(xa_air_fn_params(fn_), valtbl, pmap, zbs, nw);
+            let b0d = xa_air_v_p1_bs_seed(xa_air_blk_params(blocks[0]), valtbl, pmap, b0d0, nw);
+            let ctx = vec![pmap, nw, zbs, blocks, xa_air_fn_blkidx(fn_), fn_map, priv_p, rstack_m, xa_air_fn_name(fn_)];
+            let df = xa_air_v_p1_bs_df(
+                vec![0],
+                ctx,
+                vec_set(xa_air_mk_vec_fill(nb, zbs), 0, b0d),
+                xa_air_mk_vec_fill(nb, zbs),
+                i64_vec_set(vec![0; (nb) as usize], 0, 1),
+                i64_vec_set(vec![0; (nb) as usize], 0, 1)
+            );
+            xa_air_v_p1_bs_emit(blocks, 0, nb, rpo_num, nth(0, df), nth(1, df), nth(2, df), ctx, errs)
         }
     }
 }
@@ -1435,66 +1428,6 @@ pub fn xa_air_v_p1_prop_handlers(hstates: Val, blkidx: Val, blocks: Val, din_m: 
     }
 }
 
-/// Forward fixpoint dataflow computing live and safepoint-poisoned ptr sets across reachable blocks.
-pub fn xa_air_v_p1_df_loop(wl: Val, in_wl: Val, blocks: Val, blkidx: Val, rstack_m: Val, din_m: Val, pin_m: Val, fn_map: Val, priv_p: Val, ordered_vars: Val) -> Val {
-    if wl.is_none() {
-        cons(din_m, pin_m)
-    } else {
-        let b = head(wl);
-        let rem_wl = tail(wl);
-        let rem_iwl = xa_air_v_set_del(b, in_wl);
-        let rh = xa_sb_get(b, rstack_m);
-        let rstk = (if rh.is_none() { None } else { tail(rh) });
-        let blk = xa_air_v_blk_at(blocks, b);
-        let insts = xa_air_blk_insts(blk);
-        let di = {
-            let h = xa_sb_get(b, din_m);
-            if h.is_none() {
-                HashMap::new()
-            } else {
-                tail(h)
-            }
-        };
-        let pi = {
-            let h = xa_sb_get(b, pin_m);
-            if h.is_none() {
-                HashMap::new()
-            } else {
-                tail(h)
-            }
-        };
-        let sres = xa_air_v_step_p1_insts(insts, 0, xa_air_v_ninsts(insts), rstk, di, pi, fn_map, priv_p, ordered_vars, blkidx, None, None, None, None, None);
-        let orstk = head(sres);
-        let dout = nth(1, sres);
-        let pout = nth(2, sres);
-        let hstates0 = nth(4, sres);
-        let term = xa_air_blk_term(blk);
-        let cf = xa_air_v_stack_catch_frame(orstk);
-        let hstates = if ((!term.is_none()) &&
-                (!cf.is_none()) &&
-                (!(nth(1, cf)).is_none()) &&
-                (xa_air_term_op(term).to_string() == "h.catch-ret")) {
-            {
-                let dkeys = (if (dout.is_none() || (dout.len() == 0)) { None } else { map_keys(dout) });
-                cons(
-                    vec![vec![vec![nth(1, cf), None, true]], dout, xa_air_v_poison_all(dkeys, dout, pout)],
-                    hstates0
-                )
-            }
-        } else {
-            hstates0
-        };
-        let tedges = if term.is_none() {
-            None
-        } else {
-            xa_air_v_term_edges_loop(xa_air_term_args(term), blkidx, None)
-        };
-        let r1 = xa_air_v_p1_prop_edges(tedges, dout, pout, blocks, din_m, pin_m, rem_wl, rem_iwl, ordered_vars);
-        let r2 = xa_air_v_p1_prop_handlers(hstates, blkidx, blocks, head(r1), nth(1, r1), nth(2, r1), nth(3, r1), ordered_vars);
-        xa_air_v_p1_df_loop(nth(2, r2), nth(3, r2), blocks, blkidx, rstack_m, head(r2), nth(1, r2), fn_map, priv_p, ordered_vars)
-    }
-}
-
 /// Determines whether a tailcall terminator may trigger GC, honoring callee effects and privileged nogc.
 pub fn xa_air_v_tailcall_safepoint_p(term: Val, fn_map: Val, priv_p: Val) -> Val {
     let opstr = xa_air_term_op(term).to_string();
@@ -1529,70 +1462,6 @@ pub fn xa_air_v_tailcall_safepoint_p(term: Val, fn_map: Val, priv_p: Val) -> Val
         }
     } else {
         None
-    }
-}
-
-/// Emits final Rule P1 diagnostics for instructions and terminators across all blocks.
-pub fn xa_air_v_p1_emit_blks(blocks: Val, b: Val, nb: Val, rpo_num: Val, rstack_m: Val, din_m: Val, pin_m: Val, blkidx: Val, fn_map: Val, priv_p: Val, ordered_vars: Val, fn_name: Val, errs: Val) -> Val {
-    if (b >= nb) {
-        errs
-    } else {
-        let blk = xa_air_v_blk_at(blocks, b);
-        let bname = xa_air_blk_name(blk);
-        let insts = xa_air_blk_insts(blk);
-        let rh = xa_sb_get(b, rstack_m);
-        let rstk = (if rh.is_none() { None } else { tail(rh) });
-        let reach = xa_sb_has_p(b, rpo_num);
-        let di = if al_truthy(&(reach)) {
-            {
-                let h = xa_sb_get(b, din_m);
-                if h.is_none() {
-                    HashMap::new()
-                } else {
-                    tail(h)
-                }
-            }
-        } else {
-            HashMap::new()
-        };
-        let pi = if al_truthy(&(reach)) {
-            {
-                let h = xa_sb_get(b, pin_m);
-                if h.is_none() {
-                    HashMap::new()
-                } else {
-                    tail(h)
-                }
-            }
-        } else {
-            HashMap::new()
-        };
-        let sres = xa_air_v_step_p1_insts(insts, 0, xa_air_v_ninsts(insts), rstk, di, pi, fn_map, priv_p, ordered_vars, blkidx, true, fn_name, bname, errs, None);
-        let dout = nth(1, sres);
-        let pout = nth(2, sres);
-        let e1 = nth(3, sres);
-        let term = xa_air_blk_term(blk);
-        if term.is_none() {
-            xa_air_v_p1_emit_blks(blocks, al_wrap((b + 1)), nb, rpo_num, rstack_m, din_m, pin_m, blkidx, fn_map, priv_p, ordered_vars, fn_name, e1)
-        } else {
-            let tvars = xa_air_v_term_vars(term);
-            let e2 = xa_air_v_check_p1_vars(tvars, pout, true, fn_name, bname, xa_air_term_src(term), e1);
-            let tc_op = xa_air_term_op(term).to_string();
-            let tc_known = if ((tc_op == "tailcall") || (tc_op == "tailcall.u")) {
-                {
-                    let cn = xa_air_v_callee_name(xa_air_term_args(term));
-                    (if (!cn.is_none()) { xa_sb_has_p(cn, fn_map) } else { None })
-                }
-            } else {
-                None
-            };
-            let e3 = if (tc_known.is_none() && al_truthy(&(xa_air_v_tailcall_safepoint_p(term, fn_map, priv_p)))) {
-                xa_air_v_check_p1_call_ptrs(tvars, dout, true, tc_op, fn_name, bname, xa_air_term_src(term), e2)
-            } else {
-                e2
-            };
-            xa_air_v_p1_emit_blks(blocks, al_wrap((b + 1)), nb, rpo_num, rstack_m, din_m, pin_m, blkidx, fn_map, priv_p, ordered_vars, fn_name, e3)
-        }
     }
 }
 
@@ -2540,16 +2409,7 @@ pub fn xa_air_v_check_p1_and_alloc_ext(fn_: Val, rpo_num: Val, rstack_m: Val, da
     let e1 = if do_p1.is_none() {
         errs
     } else {
-        {
-            let p1_b0_in0 = xa_air_v_seed_ptr_params(xa_air_fn_params(fn_), valtbl, HashMap::new());
-            let p1_b0_in = if (nb > 0) {
-                xa_air_v_seed_ptr_params(xa_air_blk_params(xa_air_v_blk_at(blocks, 0)), valtbl, p1_b0_in0)
-            } else {
-                p1_b0_in0
-            };
-            let p1res = xa_air_v_p1_df_loop(vec![0], xa_sb_put(0, true, HashMap::new()), blocks, blkidx, rstack_m, xa_sb_put(0, p1_b0_in, HashMap::new()), xa_sb_put(0, HashMap::new(), HashMap::new()), fn_map, priv_p, ordered_vars);
-            xa_air_v_p1_emit_blks(blocks, 0, nb, rpo_num, rstack_m, head(p1res), tail(p1res), blkidx, fn_map, priv_p, ordered_vars, fn_name, errs)
-        }
+        xa_air_v_p1_run(fn_, rpo_num, rstack_m, fn_map, priv_p, errs)
     };
     if do_alloc.is_none() {
         e1
@@ -3857,6 +3717,131 @@ pub fn xa_air_m4a_eff_caps_par_stage(errs: Val) -> Val {
     }
 }
 
+/// Converts vector of AIR instructions `v[i..n)` to cons-list AIR instruction records for list-form verifier tests.
+// local
+fn xa_air_m4a_insts_to_list(v: Val, i: i64, n: i64, acc: Val) -> Val {
+    if (i >= n) {
+        reverse(acc)
+    } else {
+        let ins = al_vec_ref(v, i);
+        xa_air_m4a_insts_to_list(v, al_wrap((i + 1)), n, cons(
+            vec![
+                sym("air-inst"),
+                xa_air_inst_dsts(ins),
+                xa_air_inst_op(ins),
+                xa_air_inst_args(ins),
+                xa_air_inst_facts(ins),
+                xa_air_inst_src(ins),
+                xa_air_inst_attrs(ins)
+            ],
+            acc
+        ))
+    }
+}
+
+/// Rebuilds a parsed AIR module with cons-list blocks, instructions, and terminators to test list-form fixtures.
+// local
+fn xa_air_m4a_blks_to_list(blks: Val, i: i64, n: i64, acc: Val) -> Val {
+    if (i >= n) {
+        reverse(acc)
+    } else {
+        let b = al_vec_ref(blks, i);
+        let is = xa_air_blk_insts(b);
+        let tm = xa_air_blk_term(b);
+        let ltm = if tm.is_none() {
+            None
+        } else {
+            vec![
+                sym("air-term"),
+                xa_air_term_op(tm),
+                xa_air_term_args(tm),
+                xa_air_term_src(tm),
+                xa_air_term_attrs(tm)
+            ]
+        };
+        xa_air_m4a_blks_to_list(blks, al_wrap((i + 1)), n, cons(
+            vec![
+                sym("air-blk"),
+                xa_air_blk_id(b),
+                xa_air_blk_name(b),
+                xa_air_blk_params(b),
+                xa_air_m4a_insts_to_list(is, 0, is.len(), None),
+                ltm,
+                xa_air_blk_attrs(b)
+            ],
+            acc
+        ))
+    }
+}
+
+// local
+fn xa_air_m4a_fns_to_list_blks(fns: Val, acc: Val) -> Val {
+    if fns.is_none() {
+        reverse(acc)
+    } else {
+        let f = head(fns);
+        let bs = xa_air_fn_blocks(f);
+        xa_air_m4a_fns_to_list_blks(tail(fns), cons(
+            xa_air_mk_fn(
+                xa_air_fn_name(f),
+                xa_air_fn_params(f),
+                xa_air_fn_rets(f),
+                xa_air_fn_effects(f),
+                xa_air_fn_caps(f),
+                xa_air_m4a_blks_to_list(bs, 0, bs.len(), None),
+                xa_air_fn_valtbl(f),
+                xa_air_fn_valord(f),
+                xa_air_fn_blkidx(f),
+                xa_air_fn_attrs(f)
+            ),
+            acc
+        ))
+    }
+}
+
+// local
+fn xa_air_m4a_mk_list_mod(pr: Val) -> Val {
+    let m = tail(pr);
+    xa_air_mk_mod(
+        xa_air_mod_name(m),
+        xa_air_mod_data(m),
+        xa_air_m4a_fns_to_list_blks(xa_air_mod_funcs(m), None),
+        xa_air_mod_attrs(m)
+    )
+}
+
+/// Unit check for list-form AIR fixtures passed directly to `xa-air-verify-mod-opts` (blocks, instructions, and terms as lists):
+/// rejects a raw `ptr` used across a safepoint with Rule P1 without crashing, and accepts a clean list-form module.
+// local
+fn xa_air_m4a_list_p1_stage(acc: Val) -> Val {
+    let helper = "(func helper ((x val)) -> (val) (attrs (effects read write alloc move hp trap) (caps)) (block entry ((x val)) (ret x)))";
+    let sig = "(func f ((x val)) -> (i64) (attrs (effects read write alloc move hp trap) (caps)) (block entry ((x val)) ";
+    let pbad = xa_air_parse_str(concat("(air-module lp1 (attrs privileged) ", helper, " ", sig, "(= (p1 ptr) (l.addr x)) (= (_c val) (call helper x)) (= (w i64) (l.load (type i64) p1 (i 0))) (ret w))))"));
+    let pok = xa_air_parse_str(concat("(air-module lp2 (attrs privileged) ", helper, " ", sig, "(= (p1 ptr) (l.addr x)) (= (w i64) (l.load (type i64) p1 (i 0))) (= (_c val) (call helper x)) (ret w))))"));
+    let r_bad = if al_truthy(&(head(pbad))) {
+        xa_air_verify_mod_opts(xa_air_m4a_mk_list_mod(pbad), true)
+    } else {
+        None
+    };
+    let r_ok = if al_truthy(&(head(pok))) {
+        xa_air_verify_mod_opts(xa_air_m4a_mk_list_mod(pok), true)
+    } else {
+        None
+    };
+    let e1 = if (pairp(r_bad) &&
+            head(r_bad).is_none() &&
+            al_truthy(&(xa_air_m4a_errs_have_p(nth(1, r_bad), "Rule P1 violation: ptr p1 used after a safepoint")))) {
+        acc
+    } else {
+        cons(vec!["list-form-p1-reject", r_bad], acc)
+    };
+    if (pairp(r_ok) && al_truthy(&(head(r_ok)))) {
+        e1
+    } else {
+        cons(vec!["list-form-p1-accept", r_ok], e1)
+    }
+}
+
 /// End-to-end M4a self-test covering privileged ops, round-trip printing, negative privilege/P1/TC/data/entry cases
 /// and tail-call return signatures.
 pub fn xa_air_m4a_selftest() -> Val {
@@ -3879,7 +3864,7 @@ pub fn xa_air_m4a_selftest() -> Val {
         vec!["efw", 66560]
     ], None);
     let e8 = xa_air_m4a_ow_stage(xa_air_m4a_r1_stage(xa_air_m4a_data_stage(xa_air_m4a_priv_neg_stage(xa_air_m4a_unpriv_stage(xa_air_m4a_priv_stage(e0))))));
-    let e9 = xa_air_m4a_eff_caps_par_stage(xa_air_m4a_eff_caps_clo_stage(xa_air_m4a_eff_caps_stage(xa_air_m4a_tailcall_stage(xa_air_m4a_mmio_stage(e8)))));
+    let e9 = xa_air_m4a_list_p1_stage(xa_air_m4a_eff_caps_par_stage(xa_air_m4a_eff_caps_clo_stage(xa_air_m4a_eff_caps_stage(xa_air_m4a_tailcall_stage(xa_air_m4a_mmio_stage(e8))))));
     if e9.is_none() {
         vec![true, "xa-air-m4a-selftest"]
     } else {

@@ -779,18 +779,12 @@ private func xaAirOptHFactsInsts(_ insts: [Any], _ i: Int64, _ n: Int64, _ fm: A
         let orig = insts[i]
         let ins0 = (Int64(subst.count) == 0 ? orig : xaAirOptSubstInst(orig, subst))
         let subChg = !(ins0 == orig)
-        let ia = (pairp(ins0) ? ins0.1 : nil)
-        let dsts = (pairp(ia) ? ia.0 : nil)
-        let ib = (pairp(ia) ? ia.1 : nil)
-        let op = (pairp(ib) ? ib.0 : nil)
-        let ic = (pairp(ib) ? ib.1 : nil)
-        let args = (pairp(ic) ? ic.0 : nil)
-        let id = (pairp(ic) ? ic.1 : nil)
-        let facts0 = (pairp(id) ? id.0 : nil)
-        let ie = (pairp(id) ? id.1 : nil)
-        let isrc = (pairp(ie) ? ie.0 : nil)
-        let ig = (pairp(ie) ? ie.1 : nil)
-        let attrs = (pairp(ig) ? ig.0 : nil)
+        let dsts = xaAirInstDsts(ins0)
+        let op = xaAirInstOp(ins0)
+        let args = xaAirInstArgs(ins0)
+        let facts0 = xaAirInstFacts(ins0)
+        let isrc = xaAirInstSrc(ins0)
+        let attrs = xaAirInstAttrs(ins0)
         let opstr = (stringp(op) ? op : String(op))
         let d0 = (pairp(dsts) ? xaAirVDstName(dsts.0) : nil)
         let isCe = (hasCe == nil && opstr == "h.catch.enter")
@@ -1516,23 +1510,18 @@ func xaAirOptHDecidedSucc(_ term: Any?, _ condM: Any?) -> Any? {
 /// only predecessors whose edge is live (`live-m`), so a cascade of joins left with one live edge folds in one walk;
 /// reusable check results still intersect every CFG predecessor, as they must dominate until cfold drops dead edges.
 /// A single snapshot per block contains exit facts, checks, integer metadata and the optional pre-catch state.
-private func xaAirOptHFactsRpoLoop(_ rpo: Any?, _ blocks: [Any], _ predsM: Any?, _ inEdgesM: Any?, _ rpoNum: Any?, _ idom: Any?, _ lhPfacts: Any?, _ exitM: Any?, _ condM: Any?, _ carcdrM: Any?, _ subst: Any?, _ blksM: Any?, _ liveM: Any?) -> Any? {
+// !unique: blksM: !map
+private func xaAirOptHFactsRpoLoop(_ rpo: Any?, _ blocks: [Any], _ predsM: Any?, _ inEdgesM: Any?, _ rpoNum: Any?, _ idom: Any?, _ lhPfacts: Any?, _ exitM: Any?, _ condM: Any?, _ carcdrM: Any?, _ subst: Any?, _ blksM: [AnyHashable: Any], _ liveM: Any?) -> Any? {
     if rpo == nil {
         return [subst, blksM]
     } else {
         let b = rpo.0
         let blk = blocks[b]
-        let ba = (pairp(blk) ? blk.1 : nil)
-        let bb = (pairp(ba) ? ba.1 : nil)
-        let bname = (pairp(bb) ? bb.0 : nil)
-        let bc = (pairp(bb) ? bb.1 : nil)
-        let bparams0 = (pairp(bc) ? bc.0 : nil)
-        let bd = (pairp(bc) ? bc.1 : nil)
-        let insts = (pairp(bd) ? bd.0 : nil)
-        let be = (pairp(bd) ? bd.1 : nil)
-        let term0 = (pairp(be) ? be.0 : nil)
-        let bf = (pairp(be) ? be.1 : nil)
-        let battrs = (pairp(bf) ? bf.0 : nil)
+        let bname = xaAirBlkName(blk)
+        let bparams0 = xaAirBlkParams(blk)
+        let insts = xaAirBlkInsts(blk)
+        let term0 = xaAirBlkTerm(blk)
+        let battrs = xaAirBlkAttrs(blk)
         let lpm = (lhPfacts == nil ? nil : lhPfacts[b])
         let ap = ((lpm == nil || bparams0 == nil) ? (bparams0, nil) : xaAirOptHAttachParamFacts(bparams0, lpm, nil, nil))
         let bparams = ap.0
@@ -1647,7 +1636,6 @@ private func xaAirOptHFactsRpoLoop(_ rpo: Any?, _ blocks: [Any], _ predsM: Any?,
         let ncarcdr = ir10.1.0
         let nterm = xaAirOptSubstTerm(term0, nsubst)
         let bchg = (pchg != nil || ichg != nil || !(nterm == term0))
-        let nblksM = (bchg != nil ? blksM.merging([b: xaAirMkBlk(b, bname, bparams, ninsts, nterm, battrs)]) { _, new in new } : blksM)
         let nlive = ({
             if deadP != nil {
                 return liveM.merging([b: "none"]) { _, new in new }
@@ -1672,7 +1660,7 @@ private func xaAirOptHFactsRpoLoop(_ rpo: Any?, _ blocks: [Any], _ predsM: Any?,
             ncond,
             ncarcdr,
             nsubst,
-            nblksM,
+            (bchg != nil ? blksM.merging([b: xaAirMkBlk(b, bname, bparams, ninsts, nterm, battrs)]) { _, new in new } : blksM),
             nlive
         )
     }
@@ -1688,8 +1676,9 @@ func xaAirOptHMergeBlks(_ blocks: Any?, _ b: Any?, _ nb: Any?, _ blksM: Any?, _ 
     }
 }
 
-/// Builds succs, preds, and in-edges for AIR-H facts, skipping instruction scans when no handler block exists.
-func xaAirOptHCfgLoop(_ blocks: Any?, _ b: Any?, _ nb: Any?, _ blkidx: Any?, _ hasHnd: Any?, _ succsM: Any?, _ predsM: Any?, _ inEdgesM: Any?) -> Any? {
+/// Builds succs, preds, and in-edges for AIR-H facts using in-place `!map`s, skipping instruction scans without handlers.
+// !unique: succsM: !map, predsM: !map, inEdgesM: !map
+func xaAirOptHCfgLoop(_ blocks: Any?, _ b: Any?, _ nb: Any?, _ blkidx: Any?, _ hasHnd: Any?, _ succsM: [AnyHashable: Any], _ predsM: [AnyHashable: Any], _ inEdgesM: [AnyHashable: Any]) -> Any? {
     if b >= nb {
         return [succsM, predsM, inEdgesM]
     } else {
@@ -1713,8 +1702,8 @@ func xaAirOptHCfgLoop(_ blocks: Any?, _ b: Any?, _ nb: Any?, _ blkidx: Any?, _ h
             blkidx,
             hasHnd,
             succsM.merging([b: succs]) { _, new in new },
-            xaAirVAddPreds(b, succs, predsM),
-            xaAirVAddInEdges(b, alledges, inEdgesM)
+            xaAirOptAddPredsU(b, succs, predsM),
+            xaAirOptAddInEdgesU(b, alledges, inEdgesM)
         )
     }
 }
@@ -1790,12 +1779,16 @@ private func xaAirOptHFactsMulti(_ blocks: Any?, _ blkidx: Any?, _ nb: Int64) ->
     let hasLoop = xaAirOptHAnyBackedgeP(rpo, predsM, rpoNum)
     let idom = ({
         if hasLoop != nil {
-            return xaAirVComputeIdomLoop(
-                rpo,
-                predsM,
-                [:].merging([0: 0]) { _, new in new },
-                xaAirOptRnMap(rpo, rpoNum)
-            )
+            if i64Vecp(rpoNum) {
+                return xaAirOptIdomDense(rpo, predsM, nb, rpoNum)
+            } else {
+                return xaAirVComputeIdomLoop(
+                    rpo,
+                    predsM,
+                    [:].merging([0: 0]) { _, new in new },
+                    xaAirOptRnMap(rpo, rpoNum)
+                )
+            }
         } else {
             return [:]
         }
@@ -2013,18 +2006,12 @@ func xaAirOptHCfoldInsts(_ insts: Any?, _ i: Any?, _ n: Any?, _ cvalM: Any?, _ c
         return [(chg != nil ? xaAirListToVec(reverse(acc)) : insts), cvalM, cb1M, chg]
     } else {
         let ins = insts[i]
-        let ia = (pairp(ins) ? ins.1 : nil)
-        let dsts = (pairp(ia) ? ia.0 : nil)
-        let ib = (pairp(ia) ? ia.1 : nil)
-        let op = (pairp(ib) ? ib.0 : nil)
-        let ic = (pairp(ib) ? ib.1 : nil)
-        let args = (pairp(ic) ? ic.0 : nil)
-        let id = (pairp(ic) ? ic.1 : nil)
-        let facts = (pairp(id) ? id.0 : nil)
-        let ie = (pairp(id) ? id.1 : nil)
-        let src = (pairp(ie) ? ie.0 : nil)
-        let ig = (pairp(ie) ? ie.1 : nil)
-        let attrs = (pairp(ig) ? ig.0 : nil)
+        let dsts = xaAirInstDsts(ins)
+        let op = xaAirInstOp(ins)
+        let args = xaAirInstArgs(ins)
+        let facts = xaAirInstFacts(ins)
+        let src = xaAirInstSrc(ins)
+        let attrs = xaAirInstAttrs(ins)
         let opstr = (stringp(op) ? op : String(op))
         let d0 = (pairp(dsts) ? xaAirVDstName(dsts.0) : nil)
         if (opstr == "h.const" && stringp(d0) && pairp(args)) {
@@ -3501,7 +3488,8 @@ func xaAirOptHFnSlotFixVisitBlks(_ blocks: Any?, _ b: Any?, _ nb: Any?, _ valtbl
 }
 
 /// Seeds GFP with all-true booleans for every local fn with at least one return.
-func xaAirOptHFnSlotFixInit(_ funcs: Any?, _ acc: Any?) -> Any? {
+// !unique: acc: !map, -> !map
+func xaAirOptHFnSlotFixInit(_ funcs: Any?, _ acc: [AnyHashable: Any]) -> [AnyHashable: Any] {
     if funcs == nil {
         return acc
     } else {
@@ -3515,7 +3503,8 @@ func xaAirOptHFnSlotFixInit(_ funcs: Any?, _ acc: Any?) -> Any? {
 }
 
 /// One GFP sweep: recomputes every fn's per-slot fix bool list using `prev-map` for tailcall lookups.
-func xaAirOptHFnSlotFixIter(_ funcs: Any?, _ acc: Any?, _ chg: Any?, _ prevMap: Any?) -> Any? {
+// !unique: acc: !map
+func xaAirOptHFnSlotFixIter(_ funcs: Any?, _ acc: [AnyHashable: Any], _ chg: Any?, _ prevMap: Any?) -> Any? {
     if funcs == nil {
         return (acc, chg)
     } else {
@@ -4256,7 +4245,7 @@ func xaAirOptHInlineLocalFns(_ funcs: Any?, _ dataKinds: Any?) -> Any? {
     } else {
         let devirtFns = xaAirOptHTcDevirtFnsLoop(funcs, funcs, candMap, nil, nil)
         let candMap2 = (devirtFns == funcs ? candMap : xaAirOptHInlineUpdateCands(funcs, devirtFns, dataKinds, retsMap, candMap))
-        let fixM1 = xaAirOptHFnSlotFixBuild(devirtFns)
+        let fixM1 = (xaAirOptHMvCandsP(mapKeys(candMap2), candMap2) != nil ? xaAirOptHFnSlotFixBuild(xaAirOptHFilterMvFns(devirtFns, nil)) : [:])
         let pass1 = xaAirOptHInlineFnsLoop(devirtFns, devirtFns, candMap2, fixM1, nil, nil)
         if pass1 == devirtFns {
             return pass1
@@ -4264,7 +4253,7 @@ func xaAirOptHInlineLocalFns(_ funcs: Any?, _ dataKinds: Any?) -> Any? {
             let candP1 = xaAirOptHInlineUpdateCands(devirtFns, pass1, dataKinds, retsMap, candMap2)
             let devirt2 = (Int64(candP1.count) == 0 ? pass1 : xaAirOptHTcDevirtFnsLoop(pass1, pass1, candP1, nil, nil))
             let candMap3 = (devirt2 == pass1 ? candP1 : xaAirOptHInlineUpdateCands(pass1, devirt2, dataKinds, retsMap, candP1))
-            let fixM2 = xaAirOptHFnSlotFixBuild(devirt2)
+            let fixM2 = (xaAirOptHMvCandsP(mapKeys(candMap3), candMap3) != nil ? xaAirOptHFnSlotFixBuild(xaAirOptHFilterMvFns(devirt2, nil)) : [:])
             if Int64(candMap3.count) == 0 {
                 return devirt2
             } else {

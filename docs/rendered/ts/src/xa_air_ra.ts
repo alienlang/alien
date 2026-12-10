@@ -1,6 +1,9 @@
-// [Alien pure view (ts) | 276 fns, 0 structs | 0 effectful]
+// [Alien pure view (ts) | 277 fns, 0 structs | 0 effectful]
 // integer model: every Alien integer is a BigInt (123n; exact, arbitrary precision); f64 values are Numbers;
 // mixing the two throws TypeError as in Alien. String(x) prints an integer without the n suffix.
+function mapPut(m: any, k: any, v: any): any { const out = new Map(m); out.set(k, v); return out; }
+function mapDel(m: any, k: any): any { const out = new Map(m); out.delete(k); return out; }
+function cons<A, B>(a: A, b: B): [A, B] { return [a, b]; }
 // Alien semantics helpers used below
 const sym = (s: string): symbol => Symbol.for(s); // an Alien symbol: interned by name, so === / switch compare symbols by name
 const al_str = (x: any): string => (typeof x === "symbol" ? (Symbol.keyFor(x) ?? x.description ?? "") : (x === null ? "nil" : (x === true ? "t" : (x === false ? "nil" : String(x))))); // str: symbols by name, nil/bool as nil/t, integers without n
@@ -1582,7 +1585,8 @@ export function xaAirRaBridgeVregsScan(vars: unknown, valtbl: unknown, vid: unkn
 }
 
 /** Name -> vreg id map of the ordered variables `vars` (a later duplicate name keeps the later id). */
-export function xaAirRaBridgeVmapLoop(vars: unknown, vid: unknown, vmap: unknown): unknown {
+/** @unique vmap: !map, -> !map */
+export function xaAirRaBridgeVmapLoop(vars: unknown, vid: unknown, vmap: ReadonlyMap<unknown, unknown>): ReadonlyMap<unknown, unknown> {
   if ((vars === null)) {
     return vmap;
   } else {
@@ -1606,7 +1610,8 @@ export function xaAirRaBridgeVregsLoop(vars: unknown, valtbl: unknown, vid: unkn
 }
 
 /** Maps every AIR block label name to its dense integer block ID. */
-export function xaAirRaBridgeBlkMapLoop(blocks: unknown, i: unknown, n: unknown, bmap: unknown): unknown {
+/** @unique bmap: !map, -> !map */
+export function xaAirRaBridgeBlkMapLoop(blocks: unknown, i: unknown, n: unknown, bmap: ReadonlyMap<unknown, unknown>): ReadonlyMap<unknown, unknown> {
   if ((i >= n)) {
     return bmap;
   } else {
@@ -3185,42 +3190,48 @@ export function xaAirRaXcMarkExitCalls(airFn: unknown, target: unknown): unknown
   if (((n < 2n) || (!al_truthy(xaAirRaTgtColdCallsP(target))))) {
     return airFn;
   } else {
-    const bi = xaAirRaXcBlocks(blocks, 0n, n, xaAirRaBridgeBlkMapLoop(blocks, 0n, n, new Map()), null, null, null);
-    const pd = (
-      al_truthy(al_vec_ref(bi, 2n))
-        ? null
-        : xaAirRaXcPreds(al_vec_ref(bi, 0n), 0n, n, new Map(), new Map())
-    );
-    const done = (
-      (pd === null)
-        ? null
-        : xaAirRaXcPeel(xaAirRaXcPick(tail(pd), null, true, 0n, n, null), head(pd), tail(pd), new Map())
-    );
-    const cands = (
-      ((done === null) || (al_len(done) === n))
-        ? cons(new Map(), 0n)
-        : xaAirRaXcCands(blocks, 0n, n, al_vec_ref(bi, 1n), done, xaAirRaXcReach(xaAirRaXcPick(null, done, null, 0n, n, null), al_vec_ref(bi, 0n), new Map()), xaAirRaXcBypass(al_vec_ref(bi, 0n), head(pd), n, done), new Map(), 0n)
-    );
-    const mk = (
-      (al_len(head(cands)) === 0n)
-        ? cands
-        : xaAirRaXcGainers(mapKeys(head(cands)), blocks, al_vec_ref(bi, 0n), done, cons(xaAirRaXcRegionDefs(blocks, 0n, n, done, new Map()), xaAirFnValtbl(airFn)), xaAirListToVec(al_vec_ref(bi, 1n)), new Map(), 0n)
-    );
-    if (((al_len(head(mk)) === 0n) || (tail(mk) > 2n))) {
+    const bi0 = xaAirFnBlkidx(airFn);
+    const bmap = ((mapp(bi0) && (al_len(bi0) === n)) ? bi0 : xaAirRaBridgeBlkMapLoop(blocks, 0n, n, new Map()));
+    if ((!(al_truthy(xaAirOptLicmHasRetreatP(blocks, 0n, n, bmap))))) {
       return airFn;
     } else {
-      return xaAirMkFn(
-        xaAirFnName(airFn),
-        xaAirFnParams(airFn),
-        xaAirFnRets(airFn),
-        xaAirFnEffects(airFn),
-        xaAirFnCaps(airFn),
-        xaAirRaXcMark(blocks, 0n, n, head(mk), null),
-        xaAirFnValtbl(airFn),
-        xaAirFnValord(airFn),
-        xaAirFnBlkidx(airFn),
-        xaAirFnAttrs(airFn)
+      const bi = xaAirRaXcBlocks(blocks, 0n, n, bmap, null, null, null);
+      const pd = (
+        al_truthy(al_vec_ref(bi, 2n))
+          ? null
+          : xaAirRaXcPreds(al_vec_ref(bi, 0n), 0n, n, new Map(), new Map())
       );
+      const done = (
+        (pd === null)
+          ? null
+          : xaAirRaXcPeel(xaAirRaXcPick(tail(pd), null, true, 0n, n, null), head(pd), tail(pd), new Map())
+      );
+      const cands = (
+        ((done === null) || (al_len(done) === n))
+          ? cons(new Map(), 0n)
+          : xaAirRaXcCands(blocks, 0n, n, al_vec_ref(bi, 1n), done, xaAirRaXcReach(xaAirRaXcPick(null, done, null, 0n, n, null), al_vec_ref(bi, 0n), new Map()), xaAirRaXcBypass(al_vec_ref(bi, 0n), head(pd), n, done), new Map(), 0n)
+      );
+      const mk = (
+        (al_len(head(cands)) === 0n)
+          ? cands
+          : xaAirRaXcGainers(mapKeys(head(cands)), blocks, al_vec_ref(bi, 0n), done, cons(xaAirRaXcRegionDefs(blocks, 0n, n, done, new Map()), xaAirFnValtbl(airFn)), xaAirListToVec(al_vec_ref(bi, 1n)), new Map(), 0n)
+      );
+      if (((al_len(head(mk)) === 0n) || (tail(mk) > 2n))) {
+        return airFn;
+      } else {
+        return xaAirMkFn(
+          xaAirFnName(airFn),
+          xaAirFnParams(airFn),
+          xaAirFnRets(airFn),
+          xaAirFnEffects(airFn),
+          xaAirFnCaps(airFn),
+          xaAirRaXcMark(blocks, 0n, n, head(mk), null),
+          xaAirFnValtbl(airFn),
+          xaAirFnValord(airFn),
+          xaAirFnBlkidx(airFn),
+          xaAirFnAttrs(airFn)
+        );
+      }
     }
   }
 }
@@ -3582,10 +3593,10 @@ export function xaAirRaLxPartnerW(iv: unknown, cmask: unknown, active: unknown, 
  * register already used by another interval (its prologue save is paid anyway) is taken instead. Interval candidates
  * are tried in their pool order, so caller-saved registers still come first and call-free leaf functions gain no
  * saves; -1 when no candidate is free.
+ * Free candidate register index for `iv`, taking `used` mask directly (zero `st` boxing).
  */
-export function xaAirRaLxPickFreeCs(cands: unknown, active: unknown, rs: unknown, s: unknown, cm: unknown, cx: unknown, st: unknown, vid: unknown): unknown {
+export function xaAirRaLxPickFreeCsU(cands: unknown, active: unknown, rs: unknown, s: unknown, cm: unknown, cx: unknown, used: bigint, vid: unknown): unknown {
   const r = xaAirRaLxPickFree(cands, active, rs, s, cm, al_vec_ref(cx, 11n), vid);
-  const used = al_vec_ref(st, 4n);
   const bit = ((r < 0n) ? 0n : al_wrap((1n << (r & 63n))));
   if (((bit === 0n) || (!((al_vec_ref(cx, 10n) & bit) === 0n)) || (!((used & bit) === 0n)))) {
     return r;
@@ -3605,6 +3616,10 @@ export function xaAirRaLxPickFreeCs(cands: unknown, active: unknown, rs: unknown
       return r;
     }
   }
+}
+
+export function xaAirRaLxPickFreeCs(cands: unknown, active: unknown, rs: unknown, s: unknown, cm: unknown, cx: unknown, st: unknown, vid: unknown): unknown {
+  return xaAirRaLxPickFreeCsU(cands, active, rs, s, cm, cx, al_vec_ref(st, 4n), vid);
 }
 
 /**

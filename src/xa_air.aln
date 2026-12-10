@@ -277,89 +277,87 @@
          (t7 (if (pairp t6) (cdr t6) nil)))
     (nth 3 t7)))
 
-;; Block: (list 'air-blk id name params insts term attrs). Share the immutable empty attribute tail.
+;; Block: `#('air-blk id name params insts term attrs)`, flat 7-slot vector (1 GC object vs 7 cons cells, O(1) reads).
 (def xa-air-mk-blk (id name params insts term attrs)
-  (cons 'air-blk (cons id (cons name (cons params (cons insts (cons term
-    (if (null attrs) '(nil) (list attrs)))))))))
+  (vec 'air-blk id name params insts term attrs))
 
 ;; Extracts the numeric block index from an air-blk record.
-(def xa-air-blk-id (b) (nth 1 b))
+(def xa-air-blk-id (b) (if (vecp b) (vec-ref b 1) (nth 1 b)))
 
 ;; Extracts the label string from an air-blk record.
-(def xa-air-blk-name (b) (nth 2 b))
+(def xa-air-blk-name (b) (if (vecp b) (vec-ref b 2) (nth 2 b)))
 
 ;; Extracts the block-argument (SSA phi) parameter list from an air-blk record.
-(def xa-air-blk-params (b) (nth 3 b))
+(def xa-air-blk-params (b) (if (vecp b) (vec-ref b 3) (nth 3 b)))
 
-;; Extracts the sequential air-inst instruction list from an air-blk record.
-(def xa-air-blk-insts (b) (nth 3 (if (pairp b) (cdr b) nil)))
+;; Extracts the sequential air-inst instruction vector from an air-blk record.
+(def xa-air-blk-insts (b) (if (vecp b) (vec-ref b 4) (nth 3 (if (pairp b) (cdr b) nil))))
 
 ;; Extracts the terminating air-term record that ends a basic block.
 (def xa-air-blk-term (b)
-  (let* ((t1 (if (pairp b) (cdr b) nil))
-         (t2 (if (pairp t1) (cdr t1) nil)))
-    (nth 3 t2)))
+  (if (vecp b)
+    (vec-ref b 5)
+    (let* ((t1 (if (pairp b) (cdr b) nil))
+           (t2 (if (pairp t1) (cdr t1) nil)))
+      (nth 3 t2))))
 
 ;; Extracts the block-level attribute list from an air-blk record.
 (def xa-air-blk-attrs (b)
-  (let* ((t1 (if (pairp b) (cdr b) nil))
-         (t2 (if (pairp t1) (cdr t1) nil))
-         (t3 (if (pairp t2) (cdr t2) nil)))
-    (nth 3 t3)))
+  (if (vecp b)
+    (vec-ref b 6)
+    (let* ((t1 (if (pairp b) (cdr b) nil))
+           (t2 (if (pairp t1) (cdr t1) nil))
+           (t3 (if (pairp t2) (cdr t2) nil)))
+      (nth 3 t3))))
 
-;; Inst: (list 'air-inst dsts op args facts src attrs). Reuse absent metadata tails.
+;; Inst: `#('air-inst dsts op args facts src attrs)`, flat 7-slot vector (1 GC object vs 4-7 cons cells, O(1) reads).
 (def xa-air-mk-inst (dsts op args facts src attrs)
-  (let ((tail (cond
-                ((not (null attrs)) (list facts src attrs))
-                ((not (null src)) (cons facts (cons src '(nil))))
-                ((not (null facts)) (cons facts '(nil nil)))
-                (t '(nil nil nil)))))
-    (cons 'air-inst (cons dsts (cons op (cons args tail))))))
+  (vec 'air-inst dsts op args facts src attrs))
 
 ;; Extracts the list of (name type) SSA destinations defined by an instruction.
-(def xa-air-inst-dsts (ins) (nth 1 ins))
+(def xa-air-inst-dsts (ins) (if (vecp ins) (vec-ref ins 1) (nth 1 ins)))
 
 ;; Extracts the operation mnemonic string from an air-inst record.
-(def xa-air-inst-op (ins) (nth 2 ins))
+(def xa-air-inst-op (ins) (if (vecp ins) (vec-ref ins 2) (nth 2 ins)))
 
 ;; Extracts the parsed operand list from an air-inst record.
-(def xa-air-inst-args (ins) (nth 3 ins))
+(def xa-air-inst-args (ins) (if (vecp ins) (vec-ref ins 3) (nth 3 ins)))
 
 ;; Extracts the refinement facts attached to an instruction's result.
-(def xa-air-inst-facts (ins) (nth 3 (if (pairp ins) (cdr ins) nil)))
+(def xa-air-inst-facts (ins) (if (vecp ins) (vec-ref ins 4) (nth 3 (if (pairp ins) (cdr ins) nil))))
 
 ;; Extracts the optional source-location span tag from an air-inst record.
 (def xa-air-inst-src (ins)
-  (let* ((t1 (if (pairp ins) (cdr ins) nil))
-         (t2 (if (pairp t1) (cdr t1) nil)))
-    (nth 3 t2)))
+  (if (vecp ins)
+    (vec-ref ins 5)
+    (let* ((t1 (if (pairp ins) (cdr ins) nil))
+           (t2 (if (pairp t1) (cdr t1) nil)))
+      (nth 3 t2))))
 
 ;; Extracts the trailing (key value) attribute alist from an air-inst record.
 (def xa-air-inst-attrs (ins)
-  (let* ((t1 (if (pairp ins) (cdr ins) nil))
-         (t2 (if (pairp t1) (cdr t1) nil))
-         (t3 (if (pairp t2) (cdr t2) nil)))
-    (nth 3 t3)))
+  (if (vecp ins)
+    (vec-ref ins 6)
+    (let* ((t1 (if (pairp ins) (cdr ins) nil))
+           (t2 (if (pairp t1) (cdr t1) nil))
+           (t3 (if (pairp t2) (cdr t2) nil)))
+      (nth 3 t3))))
 
-;; Term: (list 'air-term op args src attrs). Reuse absent metadata tails.
+;; Term: `#('air-term op args src attrs)`, flat 5-slot vector (1 GC object vs 3-5 cons cells, O(1) reads).
 (def xa-air-mk-term (op args src attrs)
-  (let ((tail (cond
-                ((not (null attrs)) (list src attrs))
-                ((not (null src)) (cons src '(nil)))
-                (t '(nil nil)))))
-    (cons 'air-term (cons op (cons args tail)))))
+  (vec 'air-term op args src attrs))
 
 ;; Extracts the terminator mnemonic string from an air-term record.
-(def xa-air-term-op (tm) (nth 1 tm))
+(def xa-air-term-op (tm) (if (vecp tm) (vec-ref tm 1) (nth 1 tm)))
 
 ;; Extracts the parsed operand and branch-target list from an air-term record.
-(def xa-air-term-args (tm) (nth 2 tm))
+(def xa-air-term-args (tm) (if (vecp tm) (vec-ref tm 2) (nth 2 tm)))
 
 ;; Extracts the optional source-location span tag from an air-term record.
-(def xa-air-term-src (tm) (nth 3 tm))
+(def xa-air-term-src (tm) (if (vecp tm) (vec-ref tm 3) (nth 3 tm)))
 
 ;; Extracts the trailing (key value) attribute alist from an air-term record.
-(def xa-air-term-attrs (tm) (nth 3 (if (pairp tm) (cdr tm) nil)))
+(def xa-air-term-attrs (tm) (if (vecp tm) (vec-ref tm 4) (nth 3 (if (pairp tm) (cdr tm) nil))))
 
 ;;; ============================================================================
 ;;; 2. Types, Constants, Effects, Capabilities, Traps, Orderings
@@ -1324,12 +1322,11 @@
     (xa-air-v-set-del-dsts (cdr dsts) (xa-air-v-set-del (xa-air-v-dst-name (car dsts)) m))))
 
 ;; Computes the union of two map-backed verifier sets with first-map values winning: one native unsorted `map-merge`
-;; (m2 overwritten by m1), or `m1` itself when it already holds every key of `m2`.
+;; (m2 overwritten by m1), avoiding a redundant pre-merge subset allocation.
 (def xa-air-v-set-union (m1 m2 ordered-keys)
   (cond
     ((or (null m1) (fx= (map-len m1) 0)) (if (null m2) (map) m2))
     ((or (null m2) (fx= (map-len m2) 0) (eq m1 m2)) m1)
-    ((and (fx>= (map-len m1) (map-len m2)) (xa-air-v-set-keys-sub-p m2 m1)) m1)
     (t (map-merge m2 m1))))
 
 ;; True when every key of the non-empty map `m1` is a key of the map `m2` (one native unsorted merge).
@@ -2609,3 +2606,364 @@
               ((and (equal sdir "w") (equal (nth 1 sinfo) "ro"))
                (xa-air-v-push-err e4 fn-name blk-name src (cat "l.isa cannot write read-only sysreg " sname)))
               (t e4))))))))
+
+;;; ============================================================================
+;;; 6. Dense Bitset Rule P1 Verifier Engine (58 bits/word, single-word i64 fast path)
+;;; ============================================================================
+
+;; True when every word of multi-word bitset `bs` is zero.
+(def- xa-air-v-bs-zero-loop ((bs i64-vec) (i i64) (nw i64)) -> bool
+  (cond
+    ((fx>= i nw) t)
+    ((not (fx= (i64-vec-ref bs i) 0)) nil)
+    (t (xa-air-v-bs-zero-loop bs (fx+ i 1) nw))))
+
+;; True when bitset `bs` (single `i64` for `nw = 1`, else `i64-vec` of `nw` words) is empty.
+(def- xa-air-v-bs-empty-p (bs (nw i64)) -> bool
+  (if (fx= nw 1) (fx= bs 0) (xa-air-v-bs-zero-loop bs 0 nw)))
+
+;; True when bit `bit` is set in bitset `bs`.
+(def- xa-air-v-bs-has-p (bs (bit i64) (nw i64)) -> bool
+  (if (fx= nw 1)
+    (not (fx= (fxand bs (fxshl 1 bit)) 0))
+    (not (fx= (fxand (i64-vec-ref bs (fx/ bit 58)) (fxshl 1 (fxmod bit 58))) 0))))
+
+;; Returns bitset `bs` with `bit` set (reusing `bs` when already set).
+(def- xa-air-v-bs-set (bs (bit i64) (nw i64))
+  (if (fx= nw 1)
+    (fxor bs (fxshl 1 bit))
+    (let* ((w (fx/ bit 58))
+           (m (fxshl 1 (fxmod bit 58)))
+           (old (i64-vec-ref bs w)))
+      (if (not (fx= (fxand old m) 0)) bs (i64-vec-set bs w (fxor old m))))))
+
+;; Returns bitset `bs` with `bit` cleared (reusing `bs` when already clear).
+(def- xa-air-v-bs-del (bs (bit i64) (nw i64))
+  (if (fx= nw 1)
+    (fxand bs (fxxor -1 (fxshl 1 bit)))
+    (let* ((w (fx/ bit 58))
+           (m (fxshl 1 (fxmod bit 58)))
+           (old (i64-vec-ref bs w)))
+      (if (fx= (fxand old m) 0) bs (i64-vec-set bs w (fxand old (fxxor -1 m)))))))
+
+;; True when every bit of `b` is already set in `a`.
+(def- xa-air-v-bs-sub-loop ((a i64-vec) (b i64-vec) (i i64) (nw i64)) -> bool
+  (cond
+    ((fx>= i nw) t)
+    ((not (fx= (fxand (i64-vec-ref b i) (fxxor -1 (i64-vec-ref a i))) 0)) nil)
+    (t (xa-air-v-bs-sub-loop a b (fx+ i 1) nw))))
+
+;; Fills `!i64-vec` `dst` with word-wise OR of `a` and `b`.
+(def- xa-air-v-bs-or-loop ((a i64-vec) (b i64-vec) (i i64) (nw i64) (dst !i64-vec)) -> !i64-vec
+  (if (fx>= i nw)
+    dst
+    (xa-air-v-bs-or-loop a b (fx+ i 1) nw (i64-vec-set dst i (fxor (i64-vec-ref a i) (i64-vec-ref b i))))))
+
+;; Union of bitsets `a` and `b`, returning `a` identically (zero allocation) whenever `b` is a subset of `a`.
+(def- xa-air-v-bs-or (a b (nw i64))
+  (cond
+    ((fx= nw 1) (fxor a b))
+    ((eq a b) a)
+    ((xa-air-v-bs-sub-loop a b 0 nw) a)
+    (t (xa-air-v-bs-or-loop a b 0 nw (i64-vec-make nw 0)))))
+
+;; Registers `ptr` fparams, all block params, and `ptr` inst dsts into `(pmap nid has-ptr)` in one `!map` tail loop.
+(def- xa-air-v-p1-col-all (fparams blocks (b i64) (nb i64) bparams (b0-p bool) (i i64) insts (ni i64) dsts valtbl (pmap !map) (nid i64) has-ptr)
+  (cond
+    ((pairp fparams)
+     (let* ((p (car fparams))
+            (nm (xa-air-v-param-name p))
+            (is-p (or (xa-air-v-type-is-p (xa-air-v-param-type p) "ptr")
+                      (xa-air-v-type-is-p (xa-air-v-val-type nm valtbl) "ptr"))))
+       (if (and is-p (not (has pmap nm)))
+         (xa-air-v-p1-col-all (cdr fparams) blocks b nb bparams b0-p i insts ni dsts valtbl (put pmap nm nid) (fx+ nid 1) t)
+         (xa-air-v-p1-col-all (cdr fparams) blocks b nb bparams b0-p i insts ni dsts valtbl pmap nid (or has-ptr is-p)))))
+    ((pairp bparams)
+     (let* ((p (car bparams))
+            (nm (xa-air-v-param-name p))
+            (is-p (and b0-p (or (xa-air-v-type-is-p (xa-air-v-param-type p) "ptr")
+                                (xa-air-v-type-is-p (xa-air-v-val-type nm valtbl) "ptr")))))
+       (if (not (has pmap nm))
+         (xa-air-v-p1-col-all nil blocks b nb (cdr bparams) b0-p i insts ni dsts valtbl (put pmap nm nid) (fx+ nid 1) (or has-ptr is-p))
+         (xa-air-v-p1-col-all nil blocks b nb (cdr bparams) b0-p i insts ni dsts valtbl pmap nid (or has-ptr is-p)))))
+    ((pairp dsts)
+     (let* ((d (car dsts))
+            (is-p (xa-air-v-type-is-p (xa-air-v-dst-type d) "ptr"))
+            (nm (if is-p (xa-air-v-dst-name d) nil)))
+       (if (and is-p (not (has pmap nm)))
+         (xa-air-v-p1-col-all nil blocks b nb nil nil i insts ni (cdr dsts) valtbl (put pmap nm nid) (fx+ nid 1) t)
+         (xa-air-v-p1-col-all nil blocks b nb nil nil i insts ni (cdr dsts) valtbl pmap nid (or has-ptr is-p)))))
+    ((fx< i ni)
+     (let ((ds (xa-air-inst-dsts (vec-ref insts i))))
+       (xa-air-v-p1-col-all nil blocks b nb nil nil (fx+ i 1) insts ni ds valtbl pmap nid has-ptr)))
+    ((fx>= b nb) (list pmap nid has-ptr))
+    (t
+     (let* ((blk (vec-ref blocks b))
+            (is (xa-air-blk-insts blk)))
+       (xa-air-v-p1-col-all nil blocks (fx+ b 1) nb (xa-air-blk-params blk) (fx= b 0) 0 is (vec-len is) nil valtbl pmap nid has-ptr)))))
+
+;; Seeds entry bitset with `ptr`-typed function or entry-block parameters.
+(def- xa-air-v-p1-bs-seed (params valtbl pmap bs (nw i64))
+  (if (null params)
+    bs
+    (let* ((p (car params))
+           (nm (xa-air-v-param-name p))
+           (is-p (or (xa-air-v-type-is-p (xa-air-v-param-type p) "ptr")
+                     (xa-air-v-type-is-p (xa-air-v-val-type nm valtbl) "ptr")))
+           (bit (if is-p (get pmap nm) nil)))
+      (xa-air-v-p1-bs-seed (cdr params) valtbl pmap (if (null bit) bs (xa-air-v-bs-set bs bit nw)) nw))))
+
+;; Clears all names in `dsts` from bitset `bs`.
+(def- xa-air-v-p1-bs-del-dsts (dsts bs pmap (nw i64))
+  (if (null dsts)
+    bs
+    (let ((bit (get pmap (xa-air-v-dst-name (car dsts)))))
+      (xa-air-v-p1-bs-del-dsts (cdr dsts) (if (null bit) bs (xa-air-v-bs-del bs bit nw)) pmap nw))))
+
+;; Clears all names in `params` from bitset `bs`.
+(def- xa-air-v-p1-bs-del-params (params bs pmap (nw i64))
+  (if (null params)
+    bs
+    (let ((bit (get pmap (xa-air-v-param-name (car params)))))
+      (xa-air-v-p1-bs-del-params (cdr params) (if (null bit) bs (xa-air-v-bs-del bs bit nw)) pmap nw))))
+
+;; Adds all `ptr`-typed names in `dsts` to bitset `bs`.
+(def- xa-air-v-p1-bs-add-ptrs (dsts bs pmap (nw i64))
+  (if (null dsts)
+    bs
+    (let* ((d (car dsts))
+           (bit (if (xa-air-v-type-is-p (xa-air-v-dst-type d) "ptr") (get pmap (xa-air-v-dst-name d)) nil)))
+      (xa-air-v-p1-bs-add-ptrs (cdr dsts) (if (null bit) bs (xa-air-v-bs-set bs bit nw)) pmap nw))))
+
+;; True when any top-level `var` operand of `args` is set in bitset `bs`.
+(def- xa-air-v-p1-bs-args-any-p (args bs pmap (nw i64))
+  (cond
+    ((null args) nil)
+    ((and (eq (xa-air-v-op-tag (car args)) 'var)
+          (let ((bit (get pmap (xa-air-v-op-arg1 (car args)))))
+            (and (not (null bit)) (xa-air-v-bs-has-p bs bit nw))))
+     t)
+    (t (xa-air-v-p1-bs-args-any-p (cdr args) bs pmap nw))))
+
+;; True when a store or atomic writes a live SSA `ptr` (set in `defd`) into memory.
+(def- xa-air-v-p1-bs-stores-ptr-p (opstr args defd pmap (nw i64))
+  (and (xa-air-v-ptr-mem-store-op-p opstr)
+       (let ((v (xa-air-v-last-arg args)))
+         (and (eq (xa-air-v-op-tag v) 'var)
+              (let ((bit (get pmap (xa-air-v-op-arg1 v))))
+                (and (not (null bit)) (xa-air-v-bs-has-p defd bit nw)))))))
+
+;; Emits Rule P1 errors for any variable in `vars` set in `poisoned`.
+(def- xa-air-v-p1-bs-chk-vars (vars poisoned pmap (nw i64) fn-name blk-name src errs)
+  (if (null vars)
+    errs
+    (let* ((vn (car vars))
+           (bit (get pmap vn)))
+      (if (and (not (null bit)) (xa-air-v-bs-has-p poisoned bit nw))
+        (xa-air-v-p1-bs-chk-vars (cdr vars) poisoned pmap nw fn-name blk-name src
+          (xa-air-v-push-err errs fn-name blk-name src
+            (cat "Rule P1 violation: ptr " (cat (str vn) " used after a safepoint"))))
+        (xa-air-v-p1-bs-chk-vars (cdr vars) poisoned pmap nw fn-name blk-name src errs)))))
+
+;; Emits Rule P1 errors for any live heap `ptr` in `vars` passed to a safepointing unknown call.
+(def- xa-air-v-p1-bs-chk-call (vars defd pmap (nw i64) opstr fn-name blk-name src errs)
+  (if (null vars)
+    errs
+    (let* ((vn (car vars))
+           (bit (get pmap vn)))
+      (if (and (not (null bit)) (xa-air-v-bs-has-p defd bit nw))
+        (xa-air-v-p1-bs-chk-call (cdr vars) defd pmap nw opstr fn-name blk-name src
+          (xa-air-v-push-err errs fn-name blk-name src
+            (xa-cat4 "Rule P1 violation: live heap ptr " (str vn) " passed to safepointing " opstr)))
+        (xa-air-v-p1-bs-chk-call (cdr vars) defd pmap nw opstr fn-name blk-name src errs)))))
+
+;; Transfers live and poisoned `ptr` bits from edge arguments `arg-ops` to block parameters `params`.
+(def- xa-air-v-p1-bs-edge-params (arg-ops params dout pout dacc pacc pmap (nw i64))
+  (if (or (null arg-ops) (null params))
+    (cons dacc pacc)
+    (let ((aop (car arg-ops)))
+      (if (eq (xa-air-v-op-tag aop) 'var)
+        (let ((abit (get pmap (xa-air-v-op-arg1 aop)))
+              (pbit (get pmap (xa-air-v-param-name (car params)))))
+          (if (or (null abit) (null pbit))
+            (xa-air-v-p1-bs-edge-params (cdr arg-ops) (cdr params) dout pout dacc pacc pmap nw)
+            (xa-air-v-p1-bs-edge-params (cdr arg-ops) (cdr params) dout pout
+              (if (xa-air-v-bs-has-p dout abit nw) (xa-air-v-bs-set dacc pbit nw) dacc)
+              (if (xa-air-v-bs-has-p pout abit nw) (xa-air-v-bs-set pacc pbit nw) pacc)
+              pmap nw)))
+        (xa-air-v-p1-bs-edge-params (cdr arg-ops) (cdr params) dout pout dacc pacc pmap nw)))))
+
+;; Bitset twin of `xa-air-v-step-p1-insts`: skips `inst-vars` when `emit-p` is nil and operates on 58-bit word bitsets.
+(def- xa-air-v-p1-bs-step (insts (i i64) (n i64) rstk defd poisoned ctx emit-p blk-name errs hs)
+  (if (fx>= i n)
+    (list rstk defd poisoned errs hs)
+    (let* ((inst (vec-ref insts i))
+           (op (xa-air-inst-op inst))
+           (opstr (if (stringp op) op (str op)))
+           (args (xa-air-inst-args inst))
+           (dsts (xa-air-inst-dsts inst))
+           (pmap (vec-ref ctx 0))
+           (nw (vec-ref ctx 1))
+           (zbs (vec-ref ctx 2))
+           (fn-map (vec-ref ctx 5))
+           (priv-p (vec-ref ctx 6))
+           (blkidx (vec-ref ctx 4))
+           (p-empty (xa-air-v-bs-empty-p poisoned nw))
+           (d-empty (xa-air-v-bs-empty-p defd nw))
+           (ivars (if (and emit-p (or (not p-empty) (not d-empty))) (xa-air-v-inst-vars inst) nil))
+           (e1 (if (or (not emit-p) p-empty)
+                 errs
+                 (xa-air-v-p1-bs-chk-vars ivars poisoned pmap nw (vec-ref ctx 8) blk-name (xa-air-inst-src inst) errs)))
+           (sp-p (xa-air-v-is-safepoint-p inst fn-map priv-p))
+           (is-call (xa-air-v-any-call-op-p opstr))
+           (callee-known (and sp-p is-call (or (equal opstr "call") (equal opstr "call.u"))
+                              (let ((cn (xa-air-v-callee-name args)))
+                                (and (not (null cn)) (xa-sb-has-p cn fn-map)))))
+           (e2 (if (and emit-p sp-p is-call (null callee-known) (not d-empty))
+                 (xa-air-v-p1-bs-chk-call ivars defd pmap nw opstr (vec-ref ctx 8) blk-name (xa-air-inst-src inst) e1)
+                 e1))
+           (p1 (if (and sp-p (not d-empty)) (xa-air-v-bs-or poisoned defd nw) poisoned))
+           (p2 (if (or (null dsts) (xa-air-v-bs-empty-p p1 nw)) p1 (xa-air-v-p1-bs-del-dsts dsts p1 pmap nw)))
+           (d0 (if (null dsts) (if sp-p zbs defd) (xa-air-v-p1-bs-add-ptrs dsts (if sp-p zbs defd) pmap nw)))
+           (d1 (if (and (not d-empty) (xa-air-v-p1-bs-stores-ptr-p opstr args defd pmap nw))
+                 (xa-air-v-bs-set d0 0 nw) d0))
+           (p3 (if (and (not (null dsts)) (not p-empty)
+                        (or (xa-air-v-p1-bs-args-any-p args poisoned pmap nw)
+                            (and (xa-air-v-ptr-mem-load-op-p opstr) (xa-air-v-bs-has-p poisoned 0 nw))))
+                 (xa-air-v-p1-bs-add-ptrs dsts p2 pmap nw)
+                 p2))
+           (flags (xa-air-v-op-flags (xa-air-op-info op)))
+           (cf (xa-air-v-stack-catch-frame rstk))
+           (is-ce (or (not (fx= (fxand flags 128) 0)) (equal opstr "h.catch.enter")))
+           (need-hs (or is-ce (and (not (null cf)) (not (null (nth 1 cf))) is-call)))
+           (p3c (if (and need-hs (not (xa-air-v-bs-empty-p d1 nw))) (xa-air-v-bs-or p3 d1 nw) p3))
+           (hs1 (if (and (not (null cf)) (not (null (nth 1 cf))) is-call)
+                  (cons (list (list (list (nth 1 cf) nil t)) d1 p3c) hs)
+                  hs)))
+      (cond
+        (is-ce
+         (let* ((hes (xa-air-v-inst-handler-edges-args args blkidx nil))
+                (hid (if (pairp hes) (car (car hes)) nil)))
+           (xa-air-v-p1-bs-step insts (fx+ i 1) n (cons (list 'catch hid 0 0) rstk) d1 p3 ctx emit-p blk-name e2
+             (cons (list hes d1 p3c) hs1))))
+        ((or (not (fx= (fxand flags 256) 0)) (equal opstr "h.catch.exit"))
+         (let ((nr (if (and (pairp rstk) (pairp (car rstk)) (eq (car (car rstk)) 'catch)) (cdr rstk) rstk)))
+           (xa-air-v-p1-bs-step insts (fx+ i 1) n nr d1 p3 ctx emit-p blk-name e2 hs1)))
+        ((or (not (fx= (fxand flags 32) 0)) (equal opstr "h.arena.enter"))
+         (xa-air-v-p1-bs-step insts (fx+ i 1) n (cons 'arena rstk) d1 p3 ctx emit-p blk-name e2 hs1))
+        ((or (not (fx= (fxand flags 64) 0)) (equal opstr "h.arena.exit"))
+         (let ((nr (if (and (pairp rstk) (eq (car rstk) 'arena)) (cdr rstk) rstk)))
+           (xa-air-v-p1-bs-step insts (fx+ i 1) n nr d1 p3 ctx emit-p blk-name e2 hs1)))
+        (t (xa-air-v-p1-bs-step insts (fx+ i 1) n rstk d1 p3 ctx emit-p blk-name e2 hs1))))))
+
+;; Propagates all queued `(edges dout pout)` groups into dense `!vec`/`!i64-vec` tables, then resumes `xa-air-v-p1-bs-df`.
+(def- xa-air-v-p1-bs-prop (edges dout pout pending wl ctx (din !vec) (pin !vec) (seen !i64-vec) (in-wl !i64-vec))
+  (cond
+    ((pairp edges)
+     (let* ((ed (car edges))
+            (tb (car ed))
+            (blocks (vec-ref ctx 3))
+            (pmap (vec-ref ctx 0))
+            (nw (vec-ref ctx 1))
+            (tparams (xa-air-blk-params (vec-ref blocks tb)))
+            (ep (if (null tparams)
+                  (cons dout pout)
+                  (xa-air-v-p1-bs-edge-params (nth 1 ed) tparams dout pout
+                    (xa-air-v-p1-bs-del-params tparams dout pmap nw)
+                    (xa-air-v-p1-bs-del-params tparams pout pmap nw) pmap nw)))
+            (ed-d (car ep))
+            (ed-p (cdr ep))
+            (was-seen (not (fx= (i64-vec-ref seen tb) 0)))
+            (old-d (vec-ref din tb))
+            (old-p (vec-ref pin tb))
+            (new-d (if was-seen (xa-air-v-bs-or old-d ed-d nw) ed-d))
+            (new-p (if was-seen (xa-air-v-bs-or old-p ed-p nw) ed-p))
+            (chg (or (not was-seen)
+                     (if (fx= nw 1) (or (not (fx= old-d new-d)) (not (fx= old-p new-p)))
+                       (or (not (eq old-d new-d)) (not (eq old-p new-p))))))
+            (push-p (and chg (fx= (i64-vec-ref in-wl tb) 0))))
+       (xa-air-v-p1-bs-prop (cdr edges) dout pout pending (if push-p (cons tb wl) wl) ctx
+         (if chg (vec-set din tb new-d) din)
+         (if chg (vec-set pin tb new-p) pin)
+         (if was-seen seen (i64-vec-set seen tb 1))
+         (if push-p (i64-vec-set in-wl tb 1) in-wl))))
+    ((pairp pending)
+     (let* ((hs (car pending))
+            (raw (car hs))
+            (hedges (if (and (pairp raw) (pairp (car raw)) (numberp (car (car raw))))
+                      raw
+                      (xa-air-v-inst-handler-edges-args raw (vec-ref ctx 4) nil))))
+       (xa-air-v-p1-bs-prop hedges (nth 1 hs) (nth 2 hs) (cdr pending) wl ctx din pin seen in-wl)))
+    (t (xa-air-v-p1-bs-df wl ctx din pin seen in-wl))))
+
+;; Dense bitset forward fixpoint computing per-block Rule P1 live and poisoned `ptr` sets.
+(def- xa-air-v-p1-bs-df (wl ctx (din !vec) (pin !vec) (seen !i64-vec) (in-wl !i64-vec))
+  (if (null wl)
+    (list din pin seen)
+    (let* ((b (car wl))
+           (blocks (vec-ref ctx 3))
+           (nw (vec-ref ctx 1))
+           (rh (xa-sb-get b (vec-ref ctx 7)))
+           (rstk (if (null rh) nil (cdr rh)))
+           (blk (vec-ref blocks b))
+           (insts (xa-air-blk-insts blk))
+           (sres (xa-air-v-p1-bs-step insts 0 (vec-len insts) rstk (vec-ref din b) (vec-ref pin b) ctx nil nil nil nil))
+           (orstk (car sres))
+           (dout (nth 1 sres))
+           (pout (nth 2 sres))
+           (hs0 (nth 4 sres))
+           (term (xa-air-blk-term blk))
+           (cf (xa-air-v-stack-catch-frame orstk))
+           (hs (if (and (not (null term)) (not (null cf)) (not (null (nth 1 cf)))
+                        (equal (let ((to (xa-air-term-op term))) (if (stringp to) to (str to))) "h.catch-ret"))
+                 (cons (list (list (list (nth 1 cf) nil t)) dout
+                         (if (xa-air-v-bs-empty-p dout nw) pout (xa-air-v-bs-or pout dout nw)))
+                   hs0)
+                 hs0))
+           (tedges (if (null term) nil (xa-air-v-term-edges-loop (xa-air-term-args term) (vec-ref ctx 4) nil))))
+      (xa-air-v-p1-bs-prop tedges dout pout hs (cdr wl) ctx din pin seen (i64-vec-set in-wl b 0)))))
+
+;; Emits final Rule P1 diagnostics over all blocks using the converged dense bitsets `din`, `pin`, and `seen`.
+(def- xa-air-v-p1-bs-emit (blocks (b i64) (nb i64) rpo-num din pin seen ctx errs)
+  (if (fx>= b nb)
+    errs
+    (let* ((blk (vec-ref blocks b))
+           (bname (xa-air-blk-name blk))
+           (insts (xa-air-blk-insts blk))
+           (rh (xa-sb-get b (vec-ref ctx 7)))
+           (rstk (if (null rh) nil (cdr rh)))
+           (zbs (vec-ref ctx 2))
+           (ok (and (xa-sb-has-p b rpo-num) (not (fx= (i64-vec-ref seen b) 0))))
+           (sres (xa-air-v-p1-bs-step insts 0 (vec-len insts) rstk (if ok (vec-ref din b) zbs) (if ok (vec-ref pin b) zbs)
+                   ctx t bname errs nil))
+           (dout (nth 1 sres))
+           (pout (nth 2 sres))
+           (e1 (nth 3 sres))
+           (term (xa-air-blk-term blk)))
+      (if (null term)
+        (xa-air-v-p1-bs-emit blocks (fx+ b 1) nb rpo-num din pin seen ctx e1)
+        (let* ((pmap (vec-ref ctx 0))
+               (nw (vec-ref ctx 1))
+               (fn-map (vec-ref ctx 5))
+               (p-empty (xa-air-v-bs-empty-p pout nw))
+               (d-empty (xa-air-v-bs-empty-p dout nw))
+               (tvars (if (and p-empty d-empty) nil (xa-air-v-term-vars term)))
+               (e2 (if p-empty e1
+                     (xa-air-v-p1-bs-chk-vars tvars pout pmap nw (vec-ref ctx 8) bname (xa-air-term-src term) e1)))
+               (to (xa-air-term-op term))
+               (tc-op (if (stringp to) to (str to)))
+               (tc-known (and (not d-empty) (or (equal tc-op "tailcall") (equal tc-op "tailcall.u"))
+                              (let ((cn (xa-air-v-callee-name (xa-air-term-args term))))
+                                (and (not (null cn)) (xa-sb-has-p cn fn-map)))))
+               (e3 (if (and (not d-empty) (null tc-known) (xa-air-v-tailcall-safepoint-p term fn-map (vec-ref ctx 6)))
+                     (xa-air-v-p1-bs-chk-call tvars dout pmap nw tc-op (vec-ref ctx 8) bname (xa-air-term-src term) e2)
+                     e2)))
+          (xa-air-v-p1-bs-emit blocks (fx+ b 1) nb rpo-num din pin seen ctx e3))))))
+
+;; Builds an `n`-element list repeating `v`, tail-recursively.
+(def- xa-air-rep-val ((n i64) v acc) -> list
+  (if (fx<= n 0) acc (xa-air-rep-val (fx- n 1) v (cons v acc))))
+
+;; Allocates a fresh unique `n`-element vector filled with `v` (Stage-0 safe alternative to `vec-make`).
+(def xa-air-mk-vec-fill ((n i64) v) -> !vec
+  (apply vec (xa-air-rep-val n v nil)))

@@ -2634,10 +2634,18 @@ inline bool al_string_eq_at(const std::string& s, int64_t pos, const std::string
 
 /// Extract the `(convs (params ...) (rets ...))` payload of an instruction or terminator's `(attr abi ...)` clause.
 [[nodiscard]] AlVal xa_air_int_abi_attr(auto ins) {
-  if (!al_is_pair(ins)) {
+  const auto tag = [&]() -> AlVal {
+    if (al_is_vec(ins)) {
+      return al_at_c<0>(ins);
+    } else if (al_is_pair(ins)) {
+      return al_head(ins);
+    } else {
+      return nullptr;
+    }
+  }();
+  if (al_is_null(tag)) {
     return nullptr;
   } else {
-    const auto tag = al_head(ins);
     const auto attrs = [&]() -> AlVal {
       if (al_eq(tag, al_sym("air-inst"))) {
         return xa_air_inst_attrs(ins);
@@ -3974,7 +3982,7 @@ inline bool al_string_eq_at(const std::string& s, int64_t pos, const std::string
       return e1;
     } else {
       const auto tm = xa_air_blk_term(blk);
-      const auto top = al_if(al_is_pair(tm), [&]() { return al_str(xa_air_term_op(tm)); }, [&]() { return ""; });
+      const auto top = al_if((!al_is_null(tm)), [&]() { return al_str(xa_air_term_op(tm)); }, [&]() { return ""; });
       const auto e2 = al_if((al_equal(top, "tailcall") || al_equal(top, "tailcall.u")), [&]() { return xa_air_w13b_verify_abi_site(tm, xa_air_term_args(tm), nullptr, fm); }, [&]() { return nullptr; });
       if (!al_is_null(e2)) {
         return e2;

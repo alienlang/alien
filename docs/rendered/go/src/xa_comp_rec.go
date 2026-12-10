@@ -1,4 +1,4 @@
-// [Alien pure view (go) | 155 fns, 0 structs | 0 effectful]
+// [Alien pure view (go) | 160 fns, 0 structs | 0 effectful]
 package alien
 
 // Alien semantics helpers used below
@@ -154,6 +154,7 @@ func alPut(m any, k, v any) any {
 	}
 	return m
 }
+func alHas(m any, k any) bool { if mp, ok := m.(map[any]any); ok { _, ok := mp[k]; return ok }; panic("map-has: expected map") }
 func alDel(m any, k any) map[any]any {
 	mp, ok := m.(map[any]any)
 	if !ok { panic("map-del: expected map") }
@@ -2224,9 +2225,10 @@ func xaCwhMerge(rs any, ps any, oks any, fresh any, ks any, hs any, n any, racc 
 	}
 }
 
-// One closed-world walk under hypotheses `hyps` (the return-kind fixpoint, then the final scan), returning its
-// `(ctx . body-kinds)`; `ir` is xa-air-l-cw-infer-defs of `defs`.
-func xaCwhPass(defs any, sqs any, ir any, cands any, fnSigs any, elig any, hyps any) any {
+// One closed-world walk under hypotheses `hyps`, returning `(list sr ctx1 logs)` so `xa-cwh-solve` can reuse the base
+// pass's converged return kinds, caller graph, and logs for incremental hypothesis iterations.
+// local
+func xaCwhPassRaw(defs any, sqs any, ir any, cands any, fnSigs any, elig any, hyps any) any {
 	names := alTail(ir)
 	bottoms := xaAirLCwBotKinds(names, map[any]any{})
 	eh := alCons(elig, hyps)
@@ -2269,10 +2271,146 @@ func xaCwhPass(defs any, sqs any, ir any, cands any, fnSigs any, elig any, hyps 
 		map[any]any{},
 		map[any]any{},
 	}
-	if (alTail(fx_2) == nil) {
-		return xaAirLCwScanDefs(defs, sqs, sctx, map[any]any{})
+	sr := func() any { if (alTail(fx_2) == nil) { return xaAirLCwScanDefs(defs, sqs, sctx, map[any]any{}) }; return xaAirLCwScanLogged(defs, sqs, alHead(ir), alTail(fx_2), sctx, map[any]any{}) }()
+	return []any{sr, ctx1, alTail(fx_2)}
+}
+
+// One closed-world walk under hypotheses `hyps` (the return-kind fixpoint, then the final scan), returning its
+// `(ctx . body-kinds)`; `ir` is xa-air-l-cw-infer-defs of `defs`.
+func xaCwhPass(defs any, sqs any, ir any, cands any, fnSigs any, elig any, hyps any) any {
+	return nth(0, xaCwhPassRaw(defs, sqs, ir, cands, fnSigs, elig, hyps))
+}
+
+// Seeds the backward BFS queue and seen set with every hypothesis target in `dm`, then runs `xa-cwh-aff-bfs`.
+// local
+// !unique: seen: !map
+func xaCwhAffSeed(ks any, callers any, dm any, wl any, seen map[any]any) any {
+	if (ks == nil) {
+		return xaCwhAffBfs(wl, nil, callers, dm, seen, wl)
 	} else {
-		return xaAirLCwScanLogged(defs, sqs, alHead(ir), alTail(fx_2), sctx, map[any]any{})
+		nm := alHead(ks)
+		if (alTruthy(xaSbHasP(nm, dm)) && (!(alHas(seen, nm)))) {
+			return xaCwhAffSeed(alTail(ks), callers, dm, alCons(nm, wl), alPut(seen, nm, true))
+		} else {
+			return xaCwhAffSeed(alTail(ks), callers, dm, wl, seen)
+		}
+	}
+}
+
+// Backward BFS over caller graph `callers`: collects every inferred def in `dm` that is in `hyps` or transitively calls
+// one, returning `(aff-list . aff-set)`.
+// local
+// !unique: seen: !map
+func xaCwhAffBfs(wl any, csRem any, callers any, dm any, seen map[any]any, acc any) any {
+	if pairp(csRem) {
+		c := alHead(csRem)
+		if (alTruthy(xaSbHasP(c, dm)) && (!(alHas(seen, c)))) {
+			return xaCwhAffBfs(alCons(c, wl), alTail(csRem), callers, dm, alPut(seen, c, true), alCons(c, acc))
+		} else {
+			return xaCwhAffBfs(wl, alTail(csRem), callers, dm, seen, acc)
+		}
+	} else if (wl == nil) {
+		return alCons(acc, seen)
+	} else {
+		nm := alHead(wl)
+		cs := xaSbGetVal(nm, callers)
+		return xaCwhAffBfs(
+			alTail(wl),
+			func() any { if (cs == nil) { return nil }; return mapKeys(cs) }(),
+			callers,
+			dm,
+			seen,
+			acc,
+		)
+	}
+}
+
+// Resets return kinds of affected defs `xs` to `'bot` while leaving all unaffected entries of `rk` intact.
+// local
+func xaCwhResetRk(xs any, rk any) any {
+	if (xs == nil) {
+		return rk
+	} else {
+		return xaCwhResetRk(alTail(xs), xaSbPut(alHead(xs), alSym("bot"), rk))
+	}
+}
+
+// Incremental closed-world walk under `hyps`: re-runs `xa-air-l-cw-fix` only on the backward-reachable affected subset
+// from `hyps` (reusing `base`'s converged return kinds, caller graph, memo caches, and logs for all unaffected defs).
+// local
+func xaCwhPassInc(defs any, sqs any, ir any, cands any, fnSigs any, elig any, hyps any, base any) any {
+	logs0 := nth(2, base)
+	if (logs0 == nil) {
+		return xaCwhPass(defs, sqs, ir, cands, fnSigs, elig, hyps)
+	} else {
+		dm := alHead(ir)
+		names := alTail(ir)
+		ctxB := nth(1, base)
+		rk0 := alVecRef(ctxB, 4)
+		callers0 := alVecRef(ctxB, 5)
+		bcache0 := alVecRef(ctxB, 8)
+		rcache0 := alVecRef(ctxB, 9)
+		aff := xaCwhAffSeed(mapKeys(hyps), callers0, dm, nil, map[any]any{})
+		affList := alHead(aff)
+		affSet := alTail(aff)
+		eh := alCons(elig, hyps)
+		if (affList == nil) {
+			sctx := []any{
+				cands,
+				fnSigs,
+				xaAirLCwInitProofs(mapKeys(cands), cands, map[any]any{}),
+				map[any]any{},
+				rk0,
+				map[any]any{},
+				nil,
+				nil,
+				bcache0,
+				rcache0,
+				eh,
+				map[any]any{},
+				map[any]any{},
+			}
+			return xaAirLCwScanLogged(defs, sqs, dm, logs0, sctx, map[any]any{})
+		} else {
+			rkSeed := xaCwhResetRk(affList, rk0)
+			ctx0 := []any{
+				cands,
+				fnSigs,
+				map[any]any{},
+				map[any]any{},
+				rkSeed,
+				callers0,
+				nil,
+				nil,
+				bcache0,
+				rcache0,
+				eh,
+				map[any]any{},
+				map[any]any{},
+			}
+			fx_2 := xaAirLCwFix(affList, affSet, dm, ctx0, alWrap((alWrap((8 * xaListLen(names))) + 64)), logs0)
+			ctx1 := alHead(fx_2)
+			sctx := []any{
+				cands,
+				fnSigs,
+				xaAirLCwInitProofs(mapKeys(cands), cands, map[any]any{}),
+				map[any]any{},
+				alVecRef(ctx1, 4),
+				map[any]any{},
+				nil,
+				nil,
+				alVecRef(ctx1, 8),
+				alVecRef(ctx1, 9),
+				eh,
+				map[any]any{},
+				map[any]any{},
+			}
+			if (alTail(fx_2) == nil) {
+				return xaAirLCwScanDefs(defs, sqs, sctx, map[any]any{})
+			} else {
+				return xaAirLCwScanLogged(defs, sqs, dm, alTail(fx_2), sctx, map[any]any{})
+			}
+		}
 	}
 }
 
@@ -2280,25 +2418,27 @@ func xaCwhPass(defs any, sqs any, ir any, cands any, fnSigs any, elig any, hyps 
 // else the first walk under which every remaining hypothesis holds (at most 5 rounds, then none).
 func xaCwhSolve(defs any, sqs any, cands any, fnSigs any, elig any) any {
 	ir := xaAirLCwInferDefs(defs, sqs, map[any]any{}, nil)
-	sr0 := xaCwhPass(defs, sqs, ir, cands, fnSigs, elig, map[any]any{})
+	b0 := xaCwhPassRaw(defs, sqs, ir, cands, fnSigs, elig, map[any]any{})
+	sr0 := nth(0, b0)
 	seeds := xaCwhSeeds(defs, sqs, elig, alHead(sr0), map[any]any{})
 	if (alLen(seeds) == 0) {
 		return sr0
 	} else {
-		return xaCwhIter(defs, sqs, ir, cands, fnSigs, elig, seeds, sr0, 0)
+		return xaCwhIterInc(defs, sqs, ir, cands, fnSigs, elig, seeds, sr0, b0, 0)
 	}
 }
 
-// Re-walk under `hyps` until no hypothesis fails; `sr0` is the walk without hypotheses.
-func xaCwhIter(defs any, sqs any, ir any, cands any, fnSigs any, elig any, hyps any, sr0 any, round any) any {
-	sr := xaCwhPass(defs, sqs, ir, cands, fnSigs, elig, hyps)
+// Incremental re-walk under `hyps` until no hypothesis fails; `sr0`/`b0` hold the base walk without hypotheses.
+// local
+func xaCwhIterInc(defs any, sqs any, ir any, cands any, fnSigs any, elig any, hyps any, sr0 any, b0 any, round any) any {
+	sr := xaCwhPassInc(defs, sqs, ir, cands, fnSigs, elig, hyps, b0)
 	pr := xaCwhPrune(mapKeys(hyps), hyps, alVecRef(alHead(sr), 11), alVecRef(alHead(sr), 3), nil)
 	if (!alTruthy(alTail(pr))) {
 		return sr
 	} else if ((round >= 4) || (alLen(alHead(pr)) == 0)) {
 		return sr0
 	} else {
-		return xaCwhIter(defs, sqs, ir, cands, fnSigs, elig, alHead(pr), sr0, alWrap((round + 1)))
+		return xaCwhIterInc(defs, sqs, ir, cands, fnSigs, elig, alHead(pr), sr0, b0, alWrap((round + 1)))
 	}
 }
 

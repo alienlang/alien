@@ -1,4 +1,4 @@
-// [Alien pure view (ts) | 179 fns, 0 structs | 0 effectful]
+// [Alien pure view (ts) | 180 fns, 0 structs | 0 effectful]
 // integer model: every Alien integer is a BigInt (123n; exact, arbitrary precision); f64 values are Numbers;
 // mixing the two throws TypeError as in Alien. String(x) prints an integer without the n suffix.
 // Alien semantics helpers used below
@@ -4496,7 +4496,12 @@ export function xaBeX64BuildMirNogc(airFn: unknown, target: unknown, nogcFns: un
   const vmap = nth(0n, vr);
   const vrepM = nth(1n, vr);
   const vregs = nth(2n, vr);
-  const bmap = xaAirRaBridgeBlkMapLoop(blocks, 0n, nblks, new Map());
+  const bi0 = xaAirFnBlkidx(airFn);
+  const bmap = (
+    (mapp(bi0) && (al_len(bi0) === nblks))
+      ? bi0
+      : xaAirRaBridgeBlkMapLoop(blocks, 0n, nblks, new Map())
+  );
   const bpvids = xaAirRaBridgeBlkParamVidsLoop(blocks, 0n, nblks, vmap, null);
   const allCallerClobs = xaAirRaTgtAllCaller(target);
   const abnEdgesM = (
@@ -4739,15 +4744,31 @@ export function xaBeX64FpxFold(fn: unknown): unknown {
   }
 }
 
-/** Classify FP v.fma by result width; non-FP vectors retain their legacy integer lane operations. */
-export function xaBeX64FpxWidth(ins: unknown): unknown {
-  const ty = xaAirVDstType(head(xaAirInstDsts(ins)));
-  if ((al_equal(xaAirInstOp(ins), "v.fma") &&
-    al_truthy(xaAirVVecTypeP(ty)) &&
-    al_truthy(xaAirVFloatTypeP(nth(1n, ty))))) {
-    return al_wrap(((al_equal(al_str(nth(1n, ty)), "f32") ? 4n : 8n) * nth(2n, ty)));
+/** Zero-alloc scan: true iff any non-entry block in `blks[i..n)` has the `"loop-header"` attribute. */
+export function xaBeX64BlksHasLhP(blks: unknown, i: bigint, n: bigint): boolean {
+  if ((i >= n)) {
+    return null;
+  } else if (al_truthy((() => {
+    const attrs = xaAirBlkAttrs(xaAirVBlkAt(blks, i));
+    return (pairp(attrs) ? xaAirVHasAttrP(attrs, "loop-header") : null);
+  })())) {
+    return true;
   } else {
+    return xaBeX64BlksHasLhP(blks, al_wrap((i + 1n)), n);
+  }
+}
+
+/** Classify FP v.fma by result width; check opcode first so non-v.fma instructions skip destination unpacking. */
+export function xaBeX64FpxWidth(ins: unknown): unknown {
+  if ((!(al_equal(xaAirInstOp(ins), "v.fma")))) {
     return 0n;
+  } else {
+    const ty = xaAirVDstType(head(xaAirInstDsts(ins)));
+    if ((al_truthy(xaAirVVecTypeP(ty)) && al_truthy(xaAirVFloatTypeP(nth(1n, ty))))) {
+      return al_wrap(((al_equal(al_str(nth(1n, ty)), "f32") ? 4n : 8n) * nth(2n, ty)));
+    } else {
+      return 0n;
+    }
   }
 }
 

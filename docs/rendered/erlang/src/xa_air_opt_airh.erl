@@ -850,54 +850,12 @@ xa_air_opt_h_facts_insts(Insts, I, N, Fm, ChkM, CondM, CarcdrM, CintM, Shr1M, Su
                 false -> xa_air_opt_subst_inst(Orig, Subst)
             end,
             SubChg = (not (Ins0 =:= Orig)),
-            Ia = case (is_list(Ins0) andalso Ins0 =/= []) of
-                true -> al_cdr(Ins0);
-                false -> nil
-            end,
-            Dsts = case (is_list(Ia) andalso Ia =/= []) of
-                true -> al_car(Ia);
-                false -> nil
-            end,
-            Ib = case (is_list(Ia) andalso Ia =/= []) of
-                true -> al_cdr(Ia);
-                false -> nil
-            end,
-            Op = case (is_list(Ib) andalso Ib =/= []) of
-                true -> al_car(Ib);
-                false -> nil
-            end,
-            Ic = case (is_list(Ib) andalso Ib =/= []) of
-                true -> al_cdr(Ib);
-                false -> nil
-            end,
-            Args = case (is_list(Ic) andalso Ic =/= []) of
-                true -> al_car(Ic);
-                false -> nil
-            end,
-            Id = case (is_list(Ic) andalso Ic =/= []) of
-                true -> al_cdr(Ic);
-                false -> nil
-            end,
-            Facts0 = case (is_list(Id) andalso Id =/= []) of
-                true -> al_car(Id);
-                false -> nil
-            end,
-            Ie = case (is_list(Id) andalso Id =/= []) of
-                true -> al_cdr(Id);
-                false -> nil
-            end,
-            Isrc = case (is_list(Ie) andalso Ie =/= []) of
-                true -> al_car(Ie);
-                false -> nil
-            end,
-            Ig = case (is_list(Ie) andalso Ie =/= []) of
-                true -> al_cdr(Ie);
-                false -> nil
-            end,
-            Attrs = case (is_list(Ig) andalso Ig =/= []) of
-                true -> al_car(Ig);
-                false -> nil
-            end,
+            Dsts = xa_air_inst_dsts(Ins0),
+            Op = xa_air_inst_op(Ins0),
+            Args = xa_air_inst_args(Ins0),
+            Facts0 = xa_air_inst_facts(Ins0),
+            Isrc = xa_air_inst_src(Ins0),
+            Attrs = xa_air_inst_attrs(Ins0),
             Opstr = case is_list(Op) of
                 true -> Op;
                 false -> al_str(Op)
@@ -1833,57 +1791,19 @@ xa_air_opt_h_decided_succ(Term, CondM) ->
 %% reusable check results still intersect every CFG predecessor, as they must dominate until cfold drops dead edges.
 %% A single snapshot per block contains exit facts, checks, integer metadata and the optional pre-catch state.
 % local
-% -spec xa_air_opt_h_facts_rpo_loop(any(), list(), any(), any(), any(), any(), any(), any(), any(), any(), any(), any(), any()) -> any().
+% !unique: BlksM: !map
+% -spec xa_air_opt_h_facts_rpo_loop(any(), list(), any(), any(), any(), any(), any(), any(), any(), any(), any(), map(), any()) -> any().
 xa_air_opt_h_facts_rpo_loop(Rpo, Blocks, PredsM, InEdgesM, RpoNum, Idom, LhPfacts, ExitM, CondM, CarcdrM, Subst, BlksM, LiveM) ->
     case (Rpo =:= nil orelse Rpo =:= []) of
         true -> [Subst, BlksM];
         false ->
             B = al_car(Rpo),
             Blk = al_at(Blocks, B),
-            Ba = case (is_list(Blk) andalso Blk =/= []) of
-                true -> al_cdr(Blk);
-                false -> nil
-            end,
-            Bb = case (is_list(Ba) andalso Ba =/= []) of
-                true -> al_cdr(Ba);
-                false -> nil
-            end,
-            Bname = case (is_list(Bb) andalso Bb =/= []) of
-                true -> al_car(Bb);
-                false -> nil
-            end,
-            Bc = case (is_list(Bb) andalso Bb =/= []) of
-                true -> al_cdr(Bb);
-                false -> nil
-            end,
-            Bparams0 = case (is_list(Bc) andalso Bc =/= []) of
-                true -> al_car(Bc);
-                false -> nil
-            end,
-            Bd = case (is_list(Bc) andalso Bc =/= []) of
-                true -> al_cdr(Bc);
-                false -> nil
-            end,
-            Insts = case (is_list(Bd) andalso Bd =/= []) of
-                true -> al_car(Bd);
-                false -> nil
-            end,
-            Be = case (is_list(Bd) andalso Bd =/= []) of
-                true -> al_cdr(Bd);
-                false -> nil
-            end,
-            Term0 = case (is_list(Be) andalso Be =/= []) of
-                true -> al_car(Be);
-                false -> nil
-            end,
-            Bf = case (is_list(Be) andalso Be =/= []) of
-                true -> al_cdr(Be);
-                false -> nil
-            end,
-            Battrs = case (is_list(Bf) andalso Bf =/= []) of
-                true -> al_car(Bf);
-                false -> nil
-            end,
+            Bname = xa_air_blk_name(Blk),
+            Bparams0 = xa_air_blk_params(Blk),
+            Insts = xa_air_blk_insts(Blk),
+            Term0 = xa_air_blk_term(Blk),
+            Battrs = xa_air_blk_attrs(Blk),
             Lpm = case (LhPfacts =:= nil orelse LhPfacts =:= []) of
                 true -> nil;
                 false -> maps:get(B, LhPfacts, nil)
@@ -2085,10 +2005,6 @@ end, Ck0)
                             (not (Nterm =:= Term0))
                     end
             end,
-            NblksM = case al_truthy(Bchg) of
-                true -> al_put(BlksM, B, xa_air_mk_blk(B, Bname, Bparams, Ninsts, Nterm, Battrs));
-                false -> BlksM
-            end,
             Nlive = case al_truthy(DeadP) of
                 true -> al_put(LiveM, B, none);
                 false ->
@@ -2122,7 +2038,10 @@ end, Ck0)
                 Ncond,
                 Ncarcdr,
                 Nsubst,
-                NblksM,
+                case al_truthy(Bchg) of
+                    true -> al_put(BlksM, B, xa_air_mk_blk(B, Bname, Bparams, Ninsts, Nterm, Battrs));
+                    false -> BlksM
+                end,
                 Nlive
             )
     end.
@@ -2145,7 +2064,9 @@ xa_air_opt_h_merge_blks(Blocks, B, Nb, BlksM, Acc) ->
             )
     end.
 
-%% Builds succs, preds, and in-edges for AIR-H facts, skipping instruction scans when no handler block exists.
+%% Builds succs, preds, and in-edges for AIR-H facts using in-place `!map`s, skipping instruction scans without handlers.
+% !unique: SuccsM: !map, PredsM: !map, InEdgesM: !map
+% -spec xa_air_opt_h_cfg_loop(any(), any(), any(), any(), any(), map(), map(), map()) -> any().
 xa_air_opt_h_cfg_loop(Blocks, B, Nb, Blkidx, HasHnd, SuccsM, PredsM, InEdgesM) ->
     case (B >= Nb) of
         true -> [SuccsM, PredsM, InEdgesM];
@@ -2171,8 +2092,8 @@ xa_air_opt_h_cfg_loop(Blocks, B, Nb, Blkidx, HasHnd, SuccsM, PredsM, InEdgesM) -
                 Blkidx,
                 HasHnd,
                 al_put(SuccsM, B, Succs),
-                xa_air_v_add_preds(B, Succs, PredsM),
-                xa_air_v_add_in_edges(B, Alledges, InEdgesM)
+                xa_air_opt_add_preds_u(B, Succs, PredsM),
+                xa_air_opt_add_in_edges_u(B, Alledges, InEdgesM)
             )
     end.
 
@@ -2249,7 +2170,11 @@ xa_air_opt_h_facts_multi(Blocks, Blkidx, Nb) ->
     InEdgesM = al_nth(2, Hcfg),
     HasLoop = xa_air_opt_h_any_backedge_p(Rpo, PredsM, RpoNum),
     Idom = case al_truthy(HasLoop) of
-        true -> xa_air_v_compute_idom_loop(Rpo, PredsM, al_put(#{}, 0, 0), xa_air_opt_rn_map(Rpo, RpoNum));
+        true ->
+            case (is_tuple(RpoNum) andalso element(1, RpoNum) =:= al_vec) of
+                true -> xa_air_opt_idom_dense(Rpo, PredsM, Nb, RpoNum);
+                false -> xa_air_v_compute_idom_loop(Rpo, PredsM, al_put(#{}, 0, 0), xa_air_opt_rn_map(Rpo, RpoNum))
+            end;
         false -> #{}
     end,
     Lhs = case al_truthy(HasLoop) of
@@ -2494,54 +2419,12 @@ xa_air_opt_h_cfold_insts(Insts, I, N, CvalM, Cb1M, Acc, Chg) ->
             ];
         false ->
             Ins = al_at(Insts, I),
-            Ia = case (is_list(Ins) andalso Ins =/= []) of
-                true -> al_cdr(Ins);
-                false -> nil
-            end,
-            Dsts = case (is_list(Ia) andalso Ia =/= []) of
-                true -> al_car(Ia);
-                false -> nil
-            end,
-            Ib = case (is_list(Ia) andalso Ia =/= []) of
-                true -> al_cdr(Ia);
-                false -> nil
-            end,
-            Op = case (is_list(Ib) andalso Ib =/= []) of
-                true -> al_car(Ib);
-                false -> nil
-            end,
-            Ic = case (is_list(Ib) andalso Ib =/= []) of
-                true -> al_cdr(Ib);
-                false -> nil
-            end,
-            Args = case (is_list(Ic) andalso Ic =/= []) of
-                true -> al_car(Ic);
-                false -> nil
-            end,
-            Id = case (is_list(Ic) andalso Ic =/= []) of
-                true -> al_cdr(Ic);
-                false -> nil
-            end,
-            Facts = case (is_list(Id) andalso Id =/= []) of
-                true -> al_car(Id);
-                false -> nil
-            end,
-            Ie = case (is_list(Id) andalso Id =/= []) of
-                true -> al_cdr(Id);
-                false -> nil
-            end,
-            Src = case (is_list(Ie) andalso Ie =/= []) of
-                true -> al_car(Ie);
-                false -> nil
-            end,
-            Ig = case (is_list(Ie) andalso Ie =/= []) of
-                true -> al_cdr(Ie);
-                false -> nil
-            end,
-            Attrs = case (is_list(Ig) andalso Ig =/= []) of
-                true -> al_car(Ig);
-                false -> nil
-            end,
+            Dsts = xa_air_inst_dsts(Ins),
+            Op = xa_air_inst_op(Ins),
+            Args = xa_air_inst_args(Ins),
+            Facts = xa_air_inst_facts(Ins),
+            Src = xa_air_inst_src(Ins),
+            Attrs = xa_air_inst_attrs(Ins),
             Opstr = case is_list(Op) of
                 true -> Op;
                 false -> al_str(Op)
@@ -4300,6 +4183,8 @@ xa_air_opt_h_fn_slot_fix_visit_blks(Blocks, B, Nb, Valtbl, FnFixMap, Nrets, Acc)
     end.
 
 %% Seeds GFP with all-true booleans for every local fn with at least one return.
+% !unique: Acc: !map, -> !map
+% -spec xa_air_opt_h_fn_slot_fix_init(any(), map()) -> map().
 xa_air_opt_h_fn_slot_fix_init(Funcs, Acc) ->
     case (Funcs =:= nil orelse Funcs =:= []) of
         true -> Acc;
@@ -4316,6 +4201,8 @@ xa_air_opt_h_fn_slot_fix_init(Funcs, Acc) ->
     end.
 
 %% One GFP sweep: recomputes every fn's per-slot fix bool list using `prev-map` for tailcall lookups.
+% !unique: Acc: !map
+% -spec xa_air_opt_h_fn_slot_fix_iter(any(), map(), any(), any()) -> any().
 xa_air_opt_h_fn_slot_fix_iter(Funcs, Acc, Chg, PrevMap) ->
     case (Funcs =:= nil orelse Funcs =:= []) of
         true -> al_cons(Acc, Chg);
@@ -5156,7 +5043,10 @@ xa_air_opt_h_inline_local_fns(Funcs, DataKinds) ->
                 true -> CandMap;
                 false -> xa_air_opt_h_inline_update_cands(Funcs, DevirtFns, DataKinds, RetsMap, CandMap)
             end,
-            FixM1 = xa_air_opt_h_fn_slot_fix_build(DevirtFns),
+            FixM1 = case al_truthy(xa_air_opt_h_mv_cands_p(maps:keys(CandMap2), CandMap2)) of
+                true -> xa_air_opt_h_fn_slot_fix_build(xa_air_opt_h_filter_mv_fns(DevirtFns, nil));
+                false -> #{}
+            end,
             Pass1 = xa_air_opt_h_inline_fns_loop(DevirtFns, DevirtFns, CandMap2, FixM1, nil, nil),
             case (Pass1 =:= DevirtFns) of
                 true -> Pass1;
@@ -5170,7 +5060,10 @@ xa_air_opt_h_inline_local_fns(Funcs, DataKinds) ->
                         true -> CandP1;
                         false -> xa_air_opt_h_inline_update_cands(Pass1, Devirt2, DataKinds, RetsMap, CandP1)
                     end,
-                    FixM2 = xa_air_opt_h_fn_slot_fix_build(Devirt2),
+                    FixM2 = case al_truthy(xa_air_opt_h_mv_cands_p(maps:keys(CandMap3), CandMap3)) of
+                        true -> xa_air_opt_h_fn_slot_fix_build(xa_air_opt_h_filter_mv_fns(Devirt2, nil));
+                        false -> #{}
+                    end,
                     case (al_len(CandMap3) =:= 0) of
                         true -> Devirt2;
                         false -> xa_air_opt_h_inline_fns_loop(Devirt2, Devirt2, CandMap3, FixM2, nil, nil)

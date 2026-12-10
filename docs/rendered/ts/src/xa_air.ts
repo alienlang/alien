@@ -1,6 +1,10 @@
-// [Alien pure view (ts) | 269 fns, 0 structs | 0 effectful]
+// [Alien pure view (ts) | 293 fns, 0 structs | 0 effectful]
+// effects: pmap=3
 // integer model: every Alien integer is a BigInt (123n; exact, arbitrary precision); f64 values are Numbers;
 // mixing the two throws TypeError as in Alien. String(x) prints an integer without the n suffix.
+function mapPut(m: any, k: any, v: any): any { const out = new Map(m); out.set(k, v); return out; }
+function mapDel(m: any, k: any): any { const out = new Map(m); out.delete(k); return out; }
+function cons<A, B>(a: A, b: B): [A, B] { return [a, b]; }
 // Alien semantics helpers used below
 const sym = (s: string): symbol => Symbol.for(s); // an Alien symbol: interned by name, so === / switch compare symbols by name
 const al_str = (x: any): string => (typeof x === "symbol" ? (Symbol.keyFor(x) ?? x.description ?? "") : (x === null ? "nil" : (x === true ? "t" : (x === false ? "nil" : String(x))))); // str: symbols by name, nil/bool as nil/t, integers without n
@@ -50,6 +54,20 @@ function al_vec_ref(v: any, i: any): any { // negative i counts from the end; ou
   const k = i < 0 ? v.length + al_idx(i) : al_idx(i);
   if (k < 0 || k >= v.length) throw new Error("Index out of bounds");
   return (v instanceof Uint8Array || v instanceof Int32Array) ? BigInt(v[k]) : v[k]; // integer-typed arrays hold Numbers: widen to BigInt
+}
+function al_div(a: any, b: any): any { // integers (BigInt): floored division (rounds toward -infinity); f64: true division; mixing is an error
+  if (typeof a === "bigint" && typeof b === "bigint") {
+    if (b === 0n) throw new Error("division by zero");
+    const q = a / b; return (a % b !== 0n && (a < 0n) !== (b < 0n)) ? q - 1n : q;
+  }
+  if (typeof a === "number" && typeof b === "number") return a / b;
+  throw new TypeError("Cannot mix integer and float operands");
+}
+function al_mod(a: any, b: any): any { // integer floored modulo: result has the sign of b
+  if (typeof a !== "bigint" || typeof b !== "bigint") throw new TypeError("mod expects integer operands");
+  if (b === 0n) throw new Error("division by zero");
+  const m = a % b;
+  return (m !== 0n && (m < 0n) !== (b < 0n)) ? m + b : m;
 }
 const al_wrap = (x: any): any => BigInt.asIntN(61, x); // fixnum ops wrap at 61 bits (BigInt operand required)
 
@@ -512,114 +530,173 @@ export function xaAirFnAttrs(f: unknown): unknown {
   return nth(3n, t7);
 }
 
-/** Block: (list 'air-blk id name params insts term attrs). Share the immutable empty attribute tail. */
+/** Block: `#('air-blk id name params insts term attrs)`, flat 7-slot vector (1 GC object vs 7 cons cells, O(1) reads). */
 export function xaAirMkBlk(id: unknown, name: unknown, params: unknown, insts: unknown, term: unknown, attrs: unknown): unknown {
-  return cons(
-    sym("air-blk"),
-    cons(id, cons(name, cons(params, cons(insts, cons(term, ((attrs === null) ? [null] : [attrs]))))))
-  );
+  return [sym("air-blk"), id, name, params, insts, term, attrs];
 }
 
 /** Extracts the numeric block index from an air-blk record. */
 export function xaAirBlkId(b: unknown): unknown {
-  return nth(1n, b);
+  if (vecp(b)) {
+    return al_vec_ref(b, 1n);
+  } else {
+    return nth(1n, b);
+  }
 }
 
 /** Extracts the label string from an air-blk record. */
 export function xaAirBlkName(b: unknown): unknown {
-  return nth(2n, b);
+  if (vecp(b)) {
+    return al_vec_ref(b, 2n);
+  } else {
+    return nth(2n, b);
+  }
 }
 
 /** Extracts the block-argument (SSA phi) parameter list from an air-blk record. */
 export function xaAirBlkParams(b: unknown): unknown {
-  return nth(3n, b);
+  if (vecp(b)) {
+    return al_vec_ref(b, 3n);
+  } else {
+    return nth(3n, b);
+  }
 }
 
-/** Extracts the sequential air-inst instruction list from an air-blk record. */
+/** Extracts the sequential air-inst instruction vector from an air-blk record. */
 export function xaAirBlkInsts(b: unknown): unknown {
-  return nth(3n, (pairp(b) ? tail(b) : null));
+  if (vecp(b)) {
+    return al_vec_ref(b, 4n);
+  } else {
+    return nth(3n, (pairp(b) ? tail(b) : null));
+  }
 }
 
 /** Extracts the terminating air-term record that ends a basic block. */
 export function xaAirBlkTerm(b: unknown): unknown {
-  const t1 = (pairp(b) ? tail(b) : null);
-  const t2 = (pairp(t1) ? tail(t1) : null);
-  return nth(3n, t2);
+  if (vecp(b)) {
+    return al_vec_ref(b, 5n);
+  } else {
+    const t1 = (pairp(b) ? tail(b) : null);
+    const t2 = (pairp(t1) ? tail(t1) : null);
+    return nth(3n, t2);
+  }
 }
 
 /** Extracts the block-level attribute list from an air-blk record. */
 export function xaAirBlkAttrs(b: unknown): unknown {
-  const t1 = (pairp(b) ? tail(b) : null);
-  const t2 = (pairp(t1) ? tail(t1) : null);
-  const t3 = (pairp(t2) ? tail(t2) : null);
-  return nth(3n, t3);
+  if (vecp(b)) {
+    return al_vec_ref(b, 6n);
+  } else {
+    const t1 = (pairp(b) ? tail(b) : null);
+    const t2 = (pairp(t1) ? tail(t1) : null);
+    const t3 = (pairp(t2) ? tail(t2) : null);
+    return nth(3n, t3);
+  }
 }
 
-/** Inst: (list 'air-inst dsts op args facts src attrs). Reuse absent metadata tails. */
+/** Inst: `#('air-inst dsts op args facts src attrs)`, flat 7-slot vector (1 GC object vs 4-7 cons cells, O(1) reads). */
 export function xaAirMkInst(dsts: unknown, op: unknown, args: unknown, facts: unknown, src: unknown, attrs: unknown): unknown {
-  const tail_2 = ((!(attrs === null)) ? [facts, src, attrs] : ((!(src === null)) ? cons(facts, cons(src, [null])) : ((!(facts === null)) ? cons(facts, [null, null]) : [null, null, null])));
-  return cons(sym("air-inst"), cons(dsts, cons(op, cons(args, tail_2))));
+  return [sym("air-inst"), dsts, op, args, facts, src, attrs];
 }
 
 /** Extracts the list of (name type) SSA destinations defined by an instruction. */
 export function xaAirInstDsts(ins: unknown): unknown {
-  return nth(1n, ins);
+  if (vecp(ins)) {
+    return al_vec_ref(ins, 1n);
+  } else {
+    return nth(1n, ins);
+  }
 }
 
 /** Extracts the operation mnemonic string from an air-inst record. */
 export function xaAirInstOp(ins: unknown): unknown {
-  return nth(2n, ins);
+  if (vecp(ins)) {
+    return al_vec_ref(ins, 2n);
+  } else {
+    return nth(2n, ins);
+  }
 }
 
 /** Extracts the parsed operand list from an air-inst record. */
 export function xaAirInstArgs(ins: unknown): unknown {
-  return nth(3n, ins);
+  if (vecp(ins)) {
+    return al_vec_ref(ins, 3n);
+  } else {
+    return nth(3n, ins);
+  }
 }
 
 /** Extracts the refinement facts attached to an instruction's result. */
 export function xaAirInstFacts(ins: unknown): unknown {
-  return nth(3n, (pairp(ins) ? tail(ins) : null));
+  if (vecp(ins)) {
+    return al_vec_ref(ins, 4n);
+  } else {
+    return nth(3n, (pairp(ins) ? tail(ins) : null));
+  }
 }
 
 /** Extracts the optional source-location span tag from an air-inst record. */
 export function xaAirInstSrc(ins: unknown): unknown {
-  const t1 = (pairp(ins) ? tail(ins) : null);
-  const t2 = (pairp(t1) ? tail(t1) : null);
-  return nth(3n, t2);
+  if (vecp(ins)) {
+    return al_vec_ref(ins, 5n);
+  } else {
+    const t1 = (pairp(ins) ? tail(ins) : null);
+    const t2 = (pairp(t1) ? tail(t1) : null);
+    return nth(3n, t2);
+  }
 }
 
 /** Extracts the trailing (key value) attribute alist from an air-inst record. */
 export function xaAirInstAttrs(ins: unknown): unknown {
-  const t1 = (pairp(ins) ? tail(ins) : null);
-  const t2 = (pairp(t1) ? tail(t1) : null);
-  const t3 = (pairp(t2) ? tail(t2) : null);
-  return nth(3n, t3);
+  if (vecp(ins)) {
+    return al_vec_ref(ins, 6n);
+  } else {
+    const t1 = (pairp(ins) ? tail(ins) : null);
+    const t2 = (pairp(t1) ? tail(t1) : null);
+    const t3 = (pairp(t2) ? tail(t2) : null);
+    return nth(3n, t3);
+  }
 }
 
-/** Term: (list 'air-term op args src attrs). Reuse absent metadata tails. */
+/** Term: `#('air-term op args src attrs)`, flat 5-slot vector (1 GC object vs 3-5 cons cells, O(1) reads). */
 export function xaAirMkTerm(op: unknown, args: unknown, src: unknown, attrs: unknown): unknown {
-  const tail_2 = ((!(attrs === null)) ? [src, attrs] : ((!(src === null)) ? cons(src, [null]) : [null, null]));
-  return cons(sym("air-term"), cons(op, cons(args, tail_2)));
+  return [sym("air-term"), op, args, src, attrs];
 }
 
 /** Extracts the terminator mnemonic string from an air-term record. */
 export function xaAirTermOp(tm: unknown): unknown {
-  return nth(1n, tm);
+  if (vecp(tm)) {
+    return al_vec_ref(tm, 1n);
+  } else {
+    return nth(1n, tm);
+  }
 }
 
 /** Extracts the parsed operand and branch-target list from an air-term record. */
 export function xaAirTermArgs(tm: unknown): unknown {
-  return nth(2n, tm);
+  if (vecp(tm)) {
+    return al_vec_ref(tm, 2n);
+  } else {
+    return nth(2n, tm);
+  }
 }
 
 /** Extracts the optional source-location span tag from an air-term record. */
 export function xaAirTermSrc(tm: unknown): unknown {
-  return nth(3n, tm);
+  if (vecp(tm)) {
+    return al_vec_ref(tm, 3n);
+  } else {
+    return nth(3n, tm);
+  }
 }
 
 /** Extracts the trailing (key value) attribute alist from an air-term record. */
 export function xaAirTermAttrs(tm: unknown): unknown {
-  return nth(3n, (pairp(tm) ? tail(tm) : null));
+  if (vecp(tm)) {
+    return al_vec_ref(tm, 4n);
+  } else {
+    return nth(3n, (pairp(tm) ? tail(tm) : null));
+  }
 }
 
 /** Maximum object byte size (32 KiB) eligible for young-generation nursery allocation. */
@@ -2383,7 +2460,7 @@ export function xaAirVSetDelDsts(dsts: unknown, m: unknown): unknown {
 
 /**
  * Computes the union of two map-backed verifier sets with first-map values winning: one native unsorted `map-merge`
- * (m2 overwritten by m1), or `m1` itself when it already holds every key of `m2`.
+ * (m2 overwritten by m1), avoiding a redundant pre-merge subset allocation.
  */
 export function xaAirVSetUnion(m1: unknown, m2: unknown, orderedKeys: unknown): unknown {
   if (((m1 === null) || (al_len(m1) === 0n))) {
@@ -2393,8 +2470,6 @@ export function xaAirVSetUnion(m1: unknown, m2: unknown, orderedKeys: unknown): 
       return m2;
     }
   } else if (((m2 === null) || (al_len(m2) === 0n) || al_eq(m1, m2))) {
-    return m1;
-  } else if (((al_len(m1) >= al_len(m2)) && al_truthy(xaAirVSetKeysSubP(m2, m1)))) {
     return m1;
   } else {
     return mapMerge(m2, m1);
@@ -4436,5 +4511,591 @@ export function xaAirVCheckIsaInst(inst: unknown, valtbl: unknown, fnName: unkno
       }
     }
   }
+}
+
+/** True when every word of multi-word bitset `bs` is zero. */
+// local
+function xaAirVBsZeroLoop(bs: bigint[], i: bigint, nw: bigint): boolean {
+  if ((i >= nw)) {
+    return true;
+  } else if ((!(al_vec_ref(bs, i) === 0n))) {
+    return null;
+  } else {
+    return xaAirVBsZeroLoop(bs, al_wrap((i + 1n)), nw);
+  }
+}
+
+/** True when bitset `bs` (single `i64` for `nw = 1`, else `i64-vec` of `nw` words) is empty. */
+// local
+function xaAirVBsEmptyP(bs: unknown, nw: bigint): boolean {
+  if ((nw === 1n)) {
+    return al_bool((bs === 0n));
+  } else {
+    return xaAirVBsZeroLoop(bs, 0n, nw);
+  }
+}
+
+/** True when bit `bit` is set in bitset `bs`. */
+// local
+function xaAirVBsHasP(bs: unknown, bit: bigint, nw: bigint): boolean {
+  if ((nw === 1n)) {
+    return al_bool((!((bs & al_wrap((1n << (bit & 63n)))) === 0n)));
+  } else {
+    return al_bool((!((al_vec_ref(bs, al_wrap(al_div(bit, 58n))) & al_wrap((1n << (al_mod(bit, 58n) & 63n)))) === 0n)));
+  }
+}
+
+/** Returns bitset `bs` with `bit` set (reusing `bs` when already set). */
+// local
+function xaAirVBsSet(bs: unknown, bit: bigint, nw: bigint): unknown {
+  if ((nw === 1n)) {
+    return (bs | al_wrap((1n << (bit & 63n))));
+  } else {
+    const w = al_wrap(al_div(bit, 58n));
+    const m = al_wrap((1n << (al_mod(bit, 58n) & 63n)));
+    const old = al_vec_ref(bs, w);
+    if ((!((old & m) === 0n))) {
+      return bs;
+    } else {
+      return i64VecSet(bs, w, (old | m));
+    }
+  }
+}
+
+/** Returns bitset `bs` with `bit` cleared (reusing `bs` when already clear). */
+// local
+function xaAirVBsDel(bs: unknown, bit: bigint, nw: bigint): unknown {
+  if ((nw === 1n)) {
+    return (bs & (-1n ^ al_wrap((1n << (bit & 63n)))));
+  } else {
+    const w = al_wrap(al_div(bit, 58n));
+    const m = al_wrap((1n << (al_mod(bit, 58n) & 63n)));
+    const old = al_vec_ref(bs, w);
+    if (((old & m) === 0n)) {
+      return bs;
+    } else {
+      return i64VecSet(bs, w, (old & (-1n ^ m)));
+    }
+  }
+}
+
+/** True when every bit of `b` is already set in `a`. */
+// local
+function xaAirVBsSubLoop(a: bigint[], b: bigint[], i: bigint, nw: bigint): boolean {
+  if ((i >= nw)) {
+    return true;
+  } else if ((!((al_vec_ref(b, i) & (-1n ^ al_vec_ref(a, i))) === 0n))) {
+    return null;
+  } else {
+    return xaAirVBsSubLoop(a, b, al_wrap((i + 1n)), nw);
+  }
+}
+
+/** Fills `!i64-vec` `dst` with word-wise OR of `a` and `b`. */
+// local
+/** @unique dst: !i64-vec, -> !i64-vec */
+function xaAirVBsOrLoop(a: bigint[], b: bigint[], i: bigint, nw: bigint, dst: bigint[]): bigint[] {
+  if ((i >= nw)) {
+    return dst;
+  } else {
+    return xaAirVBsOrLoop(a, b, al_wrap((i + 1n)), nw, i64VecSet(dst, i, (al_vec_ref(a, i) | al_vec_ref(b, i))));
+  }
+}
+
+/** Union of bitsets `a` and `b`, returning `a` identically (zero allocation) whenever `b` is a subset of `a`. */
+// local
+function xaAirVBsOr(a: unknown, b: unknown, nw: bigint): unknown {
+  if ((nw === 1n)) {
+    return (a | b);
+  } else if (al_eq(a, b)) {
+    return a;
+  } else if (al_truthy(xaAirVBsSubLoop(a, b, 0n, nw))) {
+    return a;
+  } else {
+    return xaAirVBsOrLoop(a, b, 0n, nw, new Array(al_idx(nw)).fill(0n));
+  }
+}
+
+/** Registers `ptr` fparams, all block params, and `ptr` inst dsts into `(pmap nid has-ptr)` in one `!map` tail loop. */
+// local
+/** @unique pmap: !map */
+function xaAirVP1ColAll(fparams: unknown, blocks: unknown, b: bigint, nb: bigint, bparams: unknown, b0P: boolean, i: bigint, insts: unknown, ni: bigint, dsts: unknown, valtbl: unknown, pmap: ReadonlyMap<unknown, unknown>, nid: bigint, hasPtr: unknown): unknown {
+  if (pairp(fparams)) {
+    const p = head(fparams);
+    const nm = xaAirVParamName(p);
+    const isP = al_or(
+      xaAirVTypeIsP(xaAirVParamType(p), "ptr"),
+      () => xaAirVTypeIsP(xaAirVValType(nm, valtbl), "ptr")
+    );
+    if ((al_truthy(isP) && (!pmap.has(nm)))) {
+      return xaAirVP1ColAll(tail(fparams), blocks, b, nb, bparams, b0P, i, insts, ni, dsts, valtbl, mapPut(pmap, nm, nid), al_wrap((nid + 1n)), true);
+    } else {
+      return xaAirVP1ColAll(tail(fparams), blocks, b, nb, bparams, b0P, i, insts, ni, dsts, valtbl, pmap, nid, (al_truthy(hasPtr) ? hasPtr : isP));
+    }
+  } else if (pairp(bparams)) {
+    const p = head(bparams);
+    const nm = xaAirVParamName(p);
+    const isP = (
+      al_truthy(b0P)
+        ? al_or(
+          xaAirVTypeIsP(xaAirVParamType(p), "ptr"),
+          () => xaAirVTypeIsP(xaAirVValType(nm, valtbl), "ptr")
+        )
+        : null
+    );
+    if ((!pmap.has(nm))) {
+      return xaAirVP1ColAll(null, blocks, b, nb, tail(bparams), b0P, i, insts, ni, dsts, valtbl, mapPut(pmap, nm, nid), al_wrap((nid + 1n)), (al_truthy(hasPtr) ? hasPtr : isP));
+    } else {
+      return xaAirVP1ColAll(null, blocks, b, nb, tail(bparams), b0P, i, insts, ni, dsts, valtbl, pmap, nid, (al_truthy(hasPtr) ? hasPtr : isP));
+    }
+  } else if (pairp(dsts)) {
+    const d = head(dsts);
+    const isP = xaAirVTypeIsP(xaAirVDstType(d), "ptr");
+    const nm = (al_truthy(isP) ? xaAirVDstName(d) : null);
+    if ((al_truthy(isP) && (!pmap.has(nm)))) {
+      return xaAirVP1ColAll(null, blocks, b, nb, null, null, i, insts, ni, tail(dsts), valtbl, mapPut(pmap, nm, nid), al_wrap((nid + 1n)), true);
+    } else {
+      return xaAirVP1ColAll(null, blocks, b, nb, null, null, i, insts, ni, tail(dsts), valtbl, pmap, nid, (al_truthy(hasPtr) ? hasPtr : isP));
+    }
+  } else if ((i < ni)) {
+    const ds = xaAirInstDsts(al_vec_ref(insts, i));
+    return xaAirVP1ColAll(null, blocks, b, nb, null, null, al_wrap((i + 1n)), insts, ni, ds, valtbl, pmap, nid, hasPtr);
+  } else if ((b >= nb)) {
+    return [pmap, nid, hasPtr];
+  } else {
+    const blk = al_vec_ref(blocks, b);
+    const is = xaAirBlkInsts(blk);
+    return xaAirVP1ColAll(null, blocks, al_wrap((b + 1n)), nb, xaAirBlkParams(blk), al_bool((b === 0n)), 0n, is, al_len(is), null, valtbl, pmap, nid, hasPtr);
+  }
+}
+
+/** Seeds entry bitset with `ptr`-typed function or entry-block parameters. */
+// local
+function xaAirVP1BsSeed(params: unknown, valtbl: unknown, pmap: unknown, bs: unknown, nw: bigint): unknown {
+  if ((params === null)) {
+    return bs;
+  } else {
+    const p = head(params);
+    const nm = xaAirVParamName(p);
+    const isP = al_or(
+      xaAirVTypeIsP(xaAirVParamType(p), "ptr"),
+      () => xaAirVTypeIsP(xaAirVValType(nm, valtbl), "ptr")
+    );
+    const bit = (al_truthy(isP) ? (pmap.get(nm) ?? null) : null);
+    return xaAirVP1BsSeed(tail(params), valtbl, pmap, ((bit === null) ? bs : xaAirVBsSet(bs, bit, nw)), nw);
+  }
+}
+
+/** Clears all names in `dsts` from bitset `bs`. */
+// local
+function xaAirVP1BsDelDsts(dsts: unknown, bs: unknown, pmap: unknown, nw: bigint): unknown {
+  if ((dsts === null)) {
+    return bs;
+  } else {
+    const bit = (pmap.get(xaAirVDstName(head(dsts))) ?? null);
+    return xaAirVP1BsDelDsts(tail(dsts), ((bit === null) ? bs : xaAirVBsDel(bs, bit, nw)), pmap, nw);
+  }
+}
+
+/** Clears all names in `params` from bitset `bs`. */
+// local
+function xaAirVP1BsDelParams(params: unknown, bs: unknown, pmap: unknown, nw: bigint): unknown {
+  if ((params === null)) {
+    return bs;
+  } else {
+    const bit = (pmap.get(xaAirVParamName(head(params))) ?? null);
+    return xaAirVP1BsDelParams(tail(params), ((bit === null) ? bs : xaAirVBsDel(bs, bit, nw)), pmap, nw);
+  }
+}
+
+/** Adds all `ptr`-typed names in `dsts` to bitset `bs`. */
+// local
+function xaAirVP1BsAddPtrs(dsts: unknown, bs: unknown, pmap: unknown, nw: bigint): unknown {
+  if ((dsts === null)) {
+    return bs;
+  } else {
+    const d = head(dsts);
+    const bit = (
+      al_truthy(xaAirVTypeIsP(xaAirVDstType(d), "ptr"))
+        ? (pmap.get(xaAirVDstName(d)) ?? null)
+        : null
+    );
+    return xaAirVP1BsAddPtrs(tail(dsts), ((bit === null) ? bs : xaAirVBsSet(bs, bit, nw)), pmap, nw);
+  }
+}
+
+/** True when any top-level `var` operand of `args` is set in bitset `bs`. */
+// local
+function xaAirVP1BsArgsAnyP(args: unknown, bs: unknown, pmap: unknown, nw: bigint): unknown {
+  if ((args === null)) {
+    return null;
+  } else if ((al_eq(xaAirVOpTag(head(args)), sym("var")) &&
+    al_truthy((() => {
+      const bit = (pmap.get(xaAirVOpArg1(head(args))) ?? null);
+      return ((!(bit === null)) ? xaAirVBsHasP(bs, bit, nw) : null);
+    })()))) {
+    return true;
+  } else {
+    return xaAirVP1BsArgsAnyP(tail(args), bs, pmap, nw);
+  }
+}
+
+/** True when a store or atomic writes a live SSA `ptr` (set in `defd`) into memory. */
+// local
+function xaAirVP1BsStoresPtrP(opstr: unknown, args: unknown, defd: unknown, pmap: unknown, nw: bigint): unknown {
+  return (
+    al_truthy(xaAirVPtrMemStoreOpP(opstr))
+      ? (() => {
+        const v = xaAirVLastArg(args);
+        return (
+          al_eq(xaAirVOpTag(v), sym("var"))
+            ? (() => {
+              const bit = (pmap.get(xaAirVOpArg1(v)) ?? null);
+              return ((!(bit === null)) ? xaAirVBsHasP(defd, bit, nw) : null);
+            })()
+            : null
+        );
+      })()
+      : null
+  );
+}
+
+/** Emits Rule P1 errors for any variable in `vars` set in `poisoned`. */
+// local
+function xaAirVP1BsChkVars(vars: unknown, poisoned: unknown, pmap: unknown, nw: bigint, fnName: unknown, blkName: unknown, src: unknown, errs: unknown): unknown {
+  if ((vars === null)) {
+    return errs;
+  } else {
+    const vn = head(vars);
+    const bit = (pmap.get(vn) ?? null);
+    if (((!(bit === null)) && al_truthy(xaAirVBsHasP(poisoned, bit, nw)))) {
+      return xaAirVP1BsChkVars(tail(vars), poisoned, pmap, nw, fnName, blkName, src, xaAirVPushErr(errs, fnName, blkName, src, ("Rule P1 violation: ptr " + (al_str(vn) + " used after a safepoint"))));
+    } else {
+      return xaAirVP1BsChkVars(tail(vars), poisoned, pmap, nw, fnName, blkName, src, errs);
+    }
+  }
+}
+
+/** Emits Rule P1 errors for any live heap `ptr` in `vars` passed to a safepointing unknown call. */
+// local
+function xaAirVP1BsChkCall(vars: unknown, defd: unknown, pmap: unknown, nw: bigint, opstr: unknown, fnName: unknown, blkName: unknown, src: unknown, errs: unknown): unknown {
+  if ((vars === null)) {
+    return errs;
+  } else {
+    const vn = head(vars);
+    const bit = (pmap.get(vn) ?? null);
+    if (((!(bit === null)) && al_truthy(xaAirVBsHasP(defd, bit, nw)))) {
+      return xaAirVP1BsChkCall(tail(vars), defd, pmap, nw, opstr, fnName, blkName, src, xaAirVPushErr(errs, fnName, blkName, src, xaCat4("Rule P1 violation: live heap ptr ", al_str(vn), " passed to safepointing ", opstr)));
+    } else {
+      return xaAirVP1BsChkCall(tail(vars), defd, pmap, nw, opstr, fnName, blkName, src, errs);
+    }
+  }
+}
+
+/** Transfers live and poisoned `ptr` bits from edge arguments `arg-ops` to block parameters `params`. */
+// local
+function xaAirVP1BsEdgeParams(argOps: unknown, params: unknown, dout: unknown, pout: unknown, dacc: unknown, pacc: unknown, pmap: unknown, nw: bigint): unknown {
+  if (((argOps === null) || (params === null))) {
+    return cons(dacc, pacc);
+  } else {
+    const aop = head(argOps);
+    if (al_eq(xaAirVOpTag(aop), sym("var"))) {
+      const abit = (pmap.get(xaAirVOpArg1(aop)) ?? null);
+      const pbit = (pmap.get(xaAirVParamName(head(params))) ?? null);
+      if (((abit === null) || (pbit === null))) {
+        return xaAirVP1BsEdgeParams(tail(argOps), tail(params), dout, pout, dacc, pacc, pmap, nw);
+      } else {
+        return xaAirVP1BsEdgeParams(tail(argOps), tail(params), dout, pout, (al_truthy(xaAirVBsHasP(dout, abit, nw)) ? xaAirVBsSet(dacc, pbit, nw) : dacc), (al_truthy(xaAirVBsHasP(pout, abit, nw)) ? xaAirVBsSet(pacc, pbit, nw) : pacc), pmap, nw);
+      }
+    } else {
+      return xaAirVP1BsEdgeParams(tail(argOps), tail(params), dout, pout, dacc, pacc, pmap, nw);
+    }
+  }
+}
+
+/** Bitset twin of `xa-air-v-step-p1-insts`: skips `inst-vars` when `emit-p` is nil and operates on 58-bit word bitsets. */
+// local
+function xaAirVP1BsStep(insts: unknown, i: bigint, n: bigint, rstk: unknown, defd: unknown, poisoned: unknown, ctx: unknown, emitP: unknown, blkName: unknown, errs: unknown, hs: unknown): unknown {
+  if ((i >= n)) {
+    return [rstk, defd, poisoned, errs, hs];
+  } else {
+    const inst = al_vec_ref(insts, i);
+    const op = xaAirInstOp(inst);
+    const opstr = (stringp(op) ? op : al_str(op));
+    const args = xaAirInstArgs(inst);
+    const dsts = xaAirInstDsts(inst);
+    const pmap = al_vec_ref(ctx, 0n);
+    const nw = al_vec_ref(ctx, 1n);
+    const zbs = al_vec_ref(ctx, 2n);
+    const fnMap = al_vec_ref(ctx, 5n);
+    const privP = al_vec_ref(ctx, 6n);
+    const blkidx = al_vec_ref(ctx, 4n);
+    const pEmpty = xaAirVBsEmptyP(poisoned, nw);
+    const dEmpty = xaAirVBsEmptyP(defd, nw);
+    const ivars = (
+      (al_truthy(emitP) && ((!al_truthy(pEmpty)) || (!al_truthy(dEmpty))))
+        ? xaAirVInstVars(inst)
+        : null
+    );
+    const e1 = (
+      ((!al_truthy(emitP)) || al_truthy(pEmpty))
+        ? errs
+        : xaAirVP1BsChkVars(ivars, poisoned, pmap, nw, al_vec_ref(ctx, 8n), blkName, xaAirInstSrc(inst), errs)
+    );
+    const spP = xaAirVIsSafepointP(inst, fnMap, privP);
+    const isCall = xaAirVAnyCallOpP(opstr);
+    const calleeKnown = (
+      al_truthy(spP)
+        ? (
+          al_truthy(isCall)
+            ? (
+              (al_equal(opstr, "call") || al_equal(opstr, "call.u"))
+                ? (() => {
+                  const cn = xaAirVCalleeName(args);
+                  return ((!(cn === null)) ? xaSbHasP(cn, fnMap) : null);
+                })()
+                : null
+            )
+            : null
+        )
+        : null
+    );
+    const e2 = (
+      (al_truthy(emitP) &&
+        al_truthy(spP) &&
+        al_truthy(isCall) &&
+        (calleeKnown === null) &&
+        (!al_truthy(dEmpty)))
+        ? xaAirVP1BsChkCall(ivars, defd, pmap, nw, opstr, al_vec_ref(ctx, 8n), blkName, xaAirInstSrc(inst), e1)
+        : e1
+    );
+    const p1 = ((al_truthy(spP) && (!al_truthy(dEmpty))) ? xaAirVBsOr(poisoned, defd, nw) : poisoned);
+    const p2 = (
+      ((dsts === null) || al_truthy(xaAirVBsEmptyP(p1, nw)))
+        ? p1
+        : xaAirVP1BsDelDsts(dsts, p1, pmap, nw)
+    );
+    const d0 = (
+      (dsts === null)
+        ? (al_truthy(spP) ? zbs : defd)
+        : xaAirVP1BsAddPtrs(dsts, (al_truthy(spP) ? zbs : defd), pmap, nw)
+    );
+    const d1 = (
+      ((!al_truthy(dEmpty)) && al_truthy(xaAirVP1BsStoresPtrP(opstr, args, defd, pmap, nw)))
+        ? xaAirVBsSet(d0, 0n, nw)
+        : d0
+    );
+    const p3 = (
+      ((!(dsts === null)) &&
+        (!al_truthy(pEmpty)) &&
+        (al_truthy(xaAirVP1BsArgsAnyP(args, poisoned, pmap, nw)) ||
+          (al_truthy(xaAirVPtrMemLoadOpP(opstr)) && al_truthy(xaAirVBsHasP(poisoned, 0n, nw)))))
+        ? xaAirVP1BsAddPtrs(dsts, p2, pmap, nw)
+        : p2
+    );
+    const flags = xaAirVOpFlags(xaAirOpInfo(op));
+    const cf = xaAirVStackCatchFrame(rstk);
+    const isCe = (al_bool((!((flags & 128n) === 0n))) || al_equal(opstr, "h.catch.enter"));
+    const needHs = (
+      al_truthy(isCe)
+        ? isCe
+        : ((!(cf === null)) ? ((!(nth(1n, cf) === null)) ? isCall : null) : null)
+    );
+    const p3c = ((al_truthy(needHs) && (!(al_truthy(xaAirVBsEmptyP(d1, nw))))) ? xaAirVBsOr(p3, d1, nw) : p3);
+    const hs1 = (
+      ((!(cf === null)) && (!(nth(1n, cf) === null)) && al_truthy(isCall))
+        ? cons([[[nth(1n, cf), null, true]], d1, p3c], hs)
+        : hs
+    );
+    if (al_truthy(isCe)) {
+      const hes = xaAirVInstHandlerEdgesArgs(args, blkidx, null);
+      const hid = (pairp(hes) ? head(head(hes)) : null);
+      return xaAirVP1BsStep(insts, al_wrap((i + 1n)), n, cons([sym("catch"), hid, 0n, 0n], rstk), d1, p3, ctx, emitP, blkName, e2, cons([hes, d1, p3c], hs1));
+    } else if (((!((flags & 256n) === 0n)) || al_equal(opstr, "h.catch.exit"))) {
+      const nr = (
+        (pairp(rstk) && pairp(head(rstk)) && al_eq(head(head(rstk)), sym("catch")))
+          ? tail(rstk)
+          : rstk
+      );
+      return xaAirVP1BsStep(insts, al_wrap((i + 1n)), n, nr, d1, p3, ctx, emitP, blkName, e2, hs1);
+    } else if (((!((flags & 32n) === 0n)) || al_equal(opstr, "h.arena.enter"))) {
+      return xaAirVP1BsStep(insts, al_wrap((i + 1n)), n, cons(sym("arena"), rstk), d1, p3, ctx, emitP, blkName, e2, hs1);
+    } else if (((!((flags & 64n) === 0n)) || al_equal(opstr, "h.arena.exit"))) {
+      const nr = ((pairp(rstk) && al_eq(head(rstk), sym("arena"))) ? tail(rstk) : rstk);
+      return xaAirVP1BsStep(insts, al_wrap((i + 1n)), n, nr, d1, p3, ctx, emitP, blkName, e2, hs1);
+    } else {
+      return xaAirVP1BsStep(insts, al_wrap((i + 1n)), n, rstk, d1, p3, ctx, emitP, blkName, e2, hs1);
+    }
+  }
+}
+
+/** Propagates all queued `(edges dout pout)` groups into dense `!vec`/`!i64-vec` tables, then resumes `xa-air-v-p1-bs-df`. */
+// local
+/** @unique din: !vec, pin: !vec, seen: !i64-vec, inWl: !i64-vec */
+function xaAirVP1BsProp(edges: unknown, dout: unknown, pout: unknown, pending: unknown, wl: unknown, ctx: unknown, din: readonly unknown[], pin: readonly unknown[], seen: bigint[], inWl: bigint[]): unknown {
+  if (pairp(edges)) {
+    const ed = head(edges);
+    const tb = head(ed);
+    const blocks = al_vec_ref(ctx, 3n);
+    const pmap = al_vec_ref(ctx, 0n);
+    const nw = al_vec_ref(ctx, 1n);
+    const tparams = xaAirBlkParams(al_vec_ref(blocks, tb));
+    const ep = (
+      (tparams === null)
+        ? cons(dout, pout)
+        : xaAirVP1BsEdgeParams(nth(1n, ed), tparams, dout, pout, xaAirVP1BsDelParams(tparams, dout, pmap, nw), xaAirVP1BsDelParams(tparams, pout, pmap, nw), pmap, nw)
+    );
+    const edD = head(ep);
+    const edP = tail(ep);
+    const wasSeen = al_bool((!(al_vec_ref(seen, tb) === 0n)));
+    const oldD = al_vec_ref(din, tb);
+    const oldP = al_vec_ref(pin, tb);
+    const newD = (al_truthy(wasSeen) ? xaAirVBsOr(oldD, edD, nw) : edD);
+    const newP = (al_truthy(wasSeen) ? xaAirVBsOr(oldP, edP, nw) : edP);
+    const chg = (
+      (!al_truthy(wasSeen))
+        ? true
+        : (
+          (nw === 1n)
+            ? (al_bool((!(oldD === newD))) || al_bool((!(oldP === newP))))
+            : (al_bool((!(al_eq(oldD, newD)))) || al_bool((!(al_eq(oldP, newP)))))
+        )
+    );
+    const pushP = (al_truthy(chg) ? al_bool((al_vec_ref(inWl, tb) === 0n)) : null);
+    return xaAirVP1BsProp(tail(edges), dout, pout, pending, (al_truthy(pushP) ? cons(tb, wl) : wl), ctx, (al_truthy(chg) ? vecSet(din, tb, newD) : din), (al_truthy(chg) ? vecSet(pin, tb, newP) : pin), (al_truthy(wasSeen) ? seen : i64VecSet(seen, tb, 1n)), (al_truthy(pushP) ? i64VecSet(inWl, tb, 1n) : inWl));
+  } else if (pairp(pending)) {
+    const hs = head(pending);
+    const raw = head(hs);
+    const hedges = (
+      (pairp(raw) && pairp(head(raw)) && numberp(head(head(raw))))
+        ? raw
+        : xaAirVInstHandlerEdgesArgs(raw, al_vec_ref(ctx, 4n), null)
+    );
+    return xaAirVP1BsProp(hedges, nth(1n, hs), nth(2n, hs), tail(pending), wl, ctx, din, pin, seen, inWl);
+  } else {
+    return xaAirVP1BsDf(wl, ctx, din, pin, seen, inWl);
+  }
+}
+
+/** Dense bitset forward fixpoint computing per-block Rule P1 live and poisoned `ptr` sets. */
+// local
+/** @unique din: !vec, pin: !vec, seen: !i64-vec, inWl: !i64-vec */
+function xaAirVP1BsDf(wl: unknown, ctx: unknown, din: readonly unknown[], pin: readonly unknown[], seen: bigint[], inWl: bigint[]): unknown {
+  if ((wl === null)) {
+    return [din, pin, seen];
+  } else {
+    const b = head(wl);
+    const blocks = al_vec_ref(ctx, 3n);
+    const nw = al_vec_ref(ctx, 1n);
+    const rh = xaSbGet(b, al_vec_ref(ctx, 7n));
+    const rstk = ((rh === null) ? null : tail(rh));
+    const blk = al_vec_ref(blocks, b);
+    const insts = xaAirBlkInsts(blk);
+    const sres = xaAirVP1BsStep(insts, 0n, al_len(insts), rstk, al_vec_ref(din, b), al_vec_ref(pin, b), ctx, null, null, null, null);
+    const orstk = head(sres);
+    const dout = nth(1n, sres);
+    const pout = nth(2n, sres);
+    const hs0 = nth(4n, sres);
+    const term = xaAirBlkTerm(blk);
+    const cf = xaAirVStackCatchFrame(orstk);
+    const hs = (
+      ((!(term === null)) &&
+        (!(cf === null)) &&
+        (!(nth(1n, cf) === null)) &&
+        al_equal((() => {
+          const to_2 = xaAirTermOp(term);
+          if (stringp(to_2)) {
+            return to_2;
+          } else {
+            return al_str(to_2);
+          }
+        })(), "h.catch-ret"))
+        ? cons(
+          [
+            [[nth(1n, cf), null, true]],
+            dout,
+            (al_truthy(xaAirVBsEmptyP(dout, nw)) ? pout : xaAirVBsOr(pout, dout, nw))
+          ],
+          hs0
+        )
+        : hs0
+    );
+    const tedges = ((term === null) ? null : xaAirVTermEdgesLoop(xaAirTermArgs(term), al_vec_ref(ctx, 4n), null));
+    return xaAirVP1BsProp(tedges, dout, pout, hs, tail(wl), ctx, din, pin, seen, i64VecSet(inWl, b, 0n));
+  }
+}
+
+/** Emits final Rule P1 diagnostics over all blocks using the converged dense bitsets `din`, `pin`, and `seen`. */
+// local
+function xaAirVP1BsEmit(blocks: unknown, b: bigint, nb: bigint, rpoNum: unknown, din: unknown, pin: unknown, seen: unknown, ctx: unknown, errs: unknown): unknown {
+  if ((b >= nb)) {
+    return errs;
+  } else {
+    const blk = al_vec_ref(blocks, b);
+    const bname = xaAirBlkName(blk);
+    const insts = xaAirBlkInsts(blk);
+    const rh = xaSbGet(b, al_vec_ref(ctx, 7n));
+    const rstk = ((rh === null) ? null : tail(rh));
+    const zbs = al_vec_ref(ctx, 2n);
+    const ok = (al_truthy(xaSbHasP(b, rpoNum)) ? al_bool((!(al_vec_ref(seen, b) === 0n))) : null);
+    const sres = xaAirVP1BsStep(insts, 0n, al_len(insts), rstk, (al_truthy(ok) ? al_vec_ref(din, b) : zbs), (al_truthy(ok) ? al_vec_ref(pin, b) : zbs), ctx, true, bname, errs, null);
+    const dout = nth(1n, sres);
+    const pout = nth(2n, sres);
+    const e1 = nth(3n, sres);
+    const term = xaAirBlkTerm(blk);
+    if ((term === null)) {
+      return xaAirVP1BsEmit(blocks, al_wrap((b + 1n)), nb, rpoNum, din, pin, seen, ctx, e1);
+    } else {
+      const pmap = al_vec_ref(ctx, 0n);
+      const nw = al_vec_ref(ctx, 1n);
+      const fnMap = al_vec_ref(ctx, 5n);
+      const pEmpty = xaAirVBsEmptyP(pout, nw);
+      const dEmpty = xaAirVBsEmptyP(dout, nw);
+      const tvars = ((al_truthy(pEmpty) && al_truthy(dEmpty)) ? null : xaAirVTermVars(term));
+      const e2 = (
+        al_truthy(pEmpty)
+          ? e1
+          : xaAirVP1BsChkVars(tvars, pout, pmap, nw, al_vec_ref(ctx, 8n), bname, xaAirTermSrc(term), e1)
+      );
+      const to_2 = xaAirTermOp(term);
+      const tcOp = (stringp(to_2) ? to_2 : al_str(to_2));
+      const tcKnown = (
+        (!al_truthy(dEmpty))
+          ? (
+            (al_equal(tcOp, "tailcall") || al_equal(tcOp, "tailcall.u"))
+              ? (() => {
+                const cn = xaAirVCalleeName(xaAirTermArgs(term));
+                return ((!(cn === null)) ? xaSbHasP(cn, fnMap) : null);
+              })()
+              : null
+          )
+          : null
+      );
+      const e3 = (
+        ((!al_truthy(dEmpty)) &&
+          (tcKnown === null) &&
+          al_truthy(xaAirVTailcallSafepointP(term, fnMap, al_vec_ref(ctx, 6n))))
+          ? xaAirVP1BsChkCall(tvars, dout, pmap, nw, tcOp, al_vec_ref(ctx, 8n), bname, xaAirTermSrc(term), e2)
+          : e2
+      );
+      return xaAirVP1BsEmit(blocks, al_wrap((b + 1n)), nb, rpoNum, din, pin, seen, ctx, e3);
+    }
+  }
+}
+
+/** Builds an `n`-element list repeating `v`, tail-recursively. */
+// local
+function xaAirRepVal(n: bigint, v: unknown, acc: unknown): readonly unknown[] {
+  if ((n <= 0n)) {
+    return acc;
+  } else {
+    return xaAirRepVal(al_wrap((n - 1n)), v, cons(v, acc));
+  }
+}
+
+/** Allocates a fresh unique `n`-element vector filled with `v` (Stage-0 safe alternative to `vec-make`). */
+/** @unique -> !vec */
+export function xaAirMkVecFill(n: bigint, v: unknown): readonly unknown[] {
+  return vec(...(xaAirRepVal(n, v, null)));
 }
 

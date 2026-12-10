@@ -1,4 +1,4 @@
-# [Alien pure view (python) | 205 fns, 0 structs | 0 effectful]
+# [Alien pure view (python) | 206 fns, 0 structs | 0 effectful]
 from __future__ import annotations
 # Alien semantics helpers used below
 class _AlSym:  # an Alien symbol: interned by name, so == / is / case compare symbols by name (never equal to a string)
@@ -789,16 +789,25 @@ def xa_air_opt_gvn_av_put(av, key, ent):
     else:
         return xa_air_opt_gvn_av_add(av, key, ent)
 
-# Joins two GVN states: the full maps intersect as before and the safe pmaps intersect alongside (the barrier-safe
-# subset of an intersection is the intersection of the subsets, since equal entries classify alike).
+# Joins two GVN states: the full maps intersect as before and the safe pmaps intersect alongside (reusing `f` directly
+# whenever both inputs are already barrier-safe, cutting AIR-H and pure AIR-L join work in half).
 def xa_air_opt_gvn_av_inter(a1, a2):
     f = xa_air_opt_pmap_inter(a1, a2)
     if al_eq(f, a1):
         return a1
+    elif al_eq(f, a2):
+        return a2
     elif al_num_eq(f[2], 0):
         return xa_air_opt_gvn_av_empty()
     else:
-        return [f[0], f[1], f[2], xa_air_opt_pmap_inter(xa_air_opt_gvn_av_safe(a1), xa_air_opt_gvn_av_safe(a2))]
+        s1 = xa_air_opt_gvn_av_safe(a1)
+        s2 = xa_air_opt_gvn_av_safe(a2)
+        return [
+            f[0],
+            f[1],
+            f[2],
+            (f if (al_eq(s1[0], a1[0]) and al_eq(s2[0], a2[0])) else xa_air_opt_pmap_inter(s1, s2))
+        ]
 
 # Give only the unindexed, plain i64 sandbox load a canonical key. Ordinary GVN barriers
 # invalidate it (including raw stores that may alias TC), and joins require a common definition.
@@ -826,27 +835,18 @@ def xa_air_opt_gvn_insts(insts: list[Any], i: int, n: int, av, cold, subst, test
     else:
         orig = al_vec_ref(insts, i)
         ins = (orig if al_num_eq(al_len(subst), 0) else xa_air_opt_subst_inst(orig, subst))
-        ia = (tail(ins) if pairp(ins) else None)
-        dsts0 = (head(ia) if pairp(ia) else None)
-        ib = (tail(ia) if pairp(ia) else None)
-        op0 = (head(ib) if pairp(ib) else None)
-        ic = (tail(ib) if pairp(ib) else None)
-        iargs = (head(ic) if pairp(ic) else None)
-        id = (tail(ic) if pairp(ic) else None)
-        ie = (tail(id) if pairp(id) else None)
+        dsts0 = xa_air_inst_dsts(ins)
+        op0 = xa_air_inst_op(ins)
+        iargs = xa_air_inst_args(ins)
         op = (op0 if stringp(op0) else str(op0))
         sb_load = (al_bool((not al_truthy(hi))) and al_equal(op, "l.tc.load"))
         eligible = (sb_load if al_truthy(sb_load) else xa_air_opt_gvn_op_p(op, hi))
         dsts = (dsts0 if al_truthy(eligible) else None)
         one = (pairp(dsts) and al_bool((tail(dsts) is None)))
-        facts = (head(id) if (al_truthy(one) and pairp(id)) else None)
+        facts = (xa_air_inst_facts(ins) if al_truthy(one) else None)
         av_m = av[0]
         av_nonempty = al_bool((al_len(av_m) > 0))
-        attrs = (
-            (lambda ig: (head(ig) if pairp(ig) else None))((tail(ie) if pairp(ie) else None))
-            if (al_truthy(one) or al_truthy(av_nonempty))
-            else None
-        )
+        attrs = (xa_air_inst_attrs(ins) if (al_truthy(one) or al_truthy(av_nonempty)) else None)
         key0 = (
             (
                 xa_air_opt_gvn_sandbox_key(iargs, attrs)
@@ -882,7 +882,7 @@ def xa_air_opt_gvn_insts(insts: list[Any], i: int, n: int, av, cold, subst, test
             known = (nth(3, av_m.get(("?" + key))) if (al_truthy(pred) and al_truthy(av_nonempty)) else None)
             if ((not (known is None)) and
                 (al_truthy(hi) or al_truthy(xa_air_v_type_is_p(xa_air_v_dst_type(dst), "b1")))):
-                src = (head(ie) if pairp(ie) else None)
+                src = xa_air_inst_src(ins)
                 truth = al_eq(known, sym("true"))
                 prefix = (acc if al_truthy(chg) else xa_air_opt_gvn_prefix(insts, 0, i, None))
                 return xa_air_opt_gvn_insts(insts, al_wrap((i + 1)), n, av, cold, subst, map_put(tests, name, known), cons(
@@ -940,6 +940,19 @@ def xa_air_opt_gvn_in_rest(preds, exit_m, bname, av):
         else:
             return xa_air_opt_gvn_in_rest(tail(preds), exit_m, bname, xa_air_opt_gvn_av_inter(av, xa_air_opt_gvn_in_edge(state, bname)))
 
+# Fast zero-alloc pre-check for multi-predecessor GVN joins: nil if any predecessor is unvisited or carries an empty
+# exit state with no branch-edge fact (in which case the join is guaranteed empty, skipping all LCA/HAMT intersections).
+# local
+def xa_air_opt_gvn_preds_ok_p(preds, exit_m) -> bool:
+    if (preds is None):
+        return True
+    else:
+        st = exit_m.get(head(preds))
+        if ((st is None) or ((tail(st) is None) and al_num_eq(head(st)[2], 0))):
+            return None
+        else:
+            return xa_air_opt_gvn_preds_ok_p(tail(preds), exit_m)
+
 # Starts handler or loop-entry paths without facts not proven on each incoming edge.
 def xa_air_opt_gvn_in(preds, exit_m, bname):
     if (not pairp(preds)):
@@ -948,12 +961,14 @@ def xa_air_opt_gvn_in(preds, exit_m, bname):
         state = exit_m.get(head(preds))
         if (state is None):
             return xa_air_opt_gvn_av_empty()
+        elif (tail(preds) is None):
+            return xa_air_opt_gvn_in_edge(state, bname)
+        elif ((tail(state) is None) and al_num_eq(head(state)[2], 0)):
+            return xa_air_opt_gvn_av_empty()
+        elif (not al_truthy(xa_air_opt_gvn_preds_ok_p(tail(preds), exit_m))):
+            return xa_air_opt_gvn_av_empty()
         else:
-            av0 = xa_air_opt_gvn_in_edge(state, bname)
-            if (tail(preds) is None):
-                return av0
-            else:
-                return xa_air_opt_gvn_in_rest(tail(preds), exit_m, bname, av0)
+            return xa_air_opt_gvn_in_rest(tail(preds), exit_m, bname, xa_air_opt_gvn_in_edge(state, bname))
 
 # Describes a branch only if its defining test is still available after walking the block.
 def xa_air_opt_gvn_branch(term, av, tests):
@@ -1010,32 +1025,26 @@ def xa_air_opt_gvn_no_blkref_p(args):
 # terminal (a shared trap or bare `ret`) cannot introduce a normal or exceptional successor. Rewrite any operands but
 # skip its potentially quadratic predecessor intersection, instruction walk, and unused exit-state insertion.
 # local
-def xa_air_opt_gvn_rpo_opt(rpo, blocks: list[Any], pred_m, exit_m, subst, tests, edits, cfg_chg, hi, valtbl, has_hnd):
+# !unique: edits: !map
+def xa_air_opt_gvn_rpo_opt(rpo, blocks: list[Any], pred_m, exit_m, subst, tests, edits: dict[Any, Any], cfg_chg, hi, valtbl, has_hnd):
     if (rpo is None):
         return [subst, edits, cfg_chg, exit_m, tests]
     else:
         b = head(rpo)
         blk = al_vec_ref(blocks, b)
-        ba = (tail(blk) if pairp(blk) else None)
-        bb = (tail(ba) if pairp(ba) else None)
-        bname = (head(bb) if pairp(bb) else None)
-        bc = (tail(bb) if pairp(bb) else None)
-        bparams = (head(bc) if pairp(bc) else None)
-        bd = (tail(bc) if pairp(bc) else None)
-        insts = (head(bd) if pairp(bd) else None)
+        bname = xa_air_blk_name(blk)
+        bparams = xa_air_blk_params(blk)
+        insts = xa_air_blk_insts(blk)
         ni = al_len(insts)
-        be = (tail(bd) if pairp(bd) else None)
-        term0 = (head(be) if pairp(be) else None)
-        bf = (tail(be) if pairp(be) else None)
-        battrs = (head(bf) if pairp(bf) else None)
+        term0 = xa_air_blk_term(blk)
+        battrs = xa_air_blk_attrs(blk)
         if (al_num_eq(ni, 0) and al_truthy(xa_air_opt_gvn_no_succ_p(term0))):
             nt = (term0 if al_num_eq(al_len(subst), 0) else xa_air_opt_subst_term(term0, subst))
-            ne = (
+            return xa_air_opt_gvn_rpo_opt(tail(rpo), blocks, pred_m, exit_m, subst, tests, (
                 edits
                 if al_eq(nt, term0)
                 else map_put(edits, b, xa_air_mk_blk(b, bname, bparams, insts, nt, battrs))
-            )
-            return xa_air_opt_gvn_rpo_opt(tail(rpo), blocks, pred_m, exit_m, subst, tests, ne, cfg_chg, hi, valtbl, has_hnd)
+            ), cfg_chg, hi, valtbl, has_hnd)
         else:
             preds = (
                 None
@@ -1050,41 +1059,68 @@ def xa_air_opt_gvn_rpo_opt(rpo, blocks: list[Any], pred_m, exit_m, subst, tests,
             ntests = nth(3, ir)
             term = (term0 if al_num_eq(al_len(nsubst), 0) else xa_air_opt_subst_term(term0, nsubst))
             nterm = xa_air_opt_gvn_term(term, av, ntests)
-            nedits = (
+            ed_p = al_or(head(tail(tail(tail(tail(ir))))), lambda: al_bool((not al_eq(nterm, term0))))
+            no_s = xa_air_opt_gvn_no_succ_p(nterm)
+            return xa_air_opt_gvn_rpo_opt(tail(rpo), blocks, pred_m, (
+                exit_m
+                if al_truthy(no_s)
+                else map_put(exit_m, b, cons(av, xa_air_opt_gvn_branch(nterm, av, ntests)))
+            ), nsubst, ntests, (
                 map_put(edits, b, xa_air_mk_blk(b, bname, bparams, nth(0, ir), nterm, battrs))
-                if (al_truthy(head(tail(tail(tail(tail(ir)))))) or (not al_eq(nterm, term0)))
+                if al_truthy(ed_p)
                 else edits
-            )
-            br = xa_air_opt_gvn_branch(nterm, av, ntests)
-            return xa_air_opt_gvn_rpo_opt(tail(rpo), blocks, pred_m, map_put(exit_m, b, cons(av, br)), nsubst, ntests, nedits, (cfg_chg if al_truthy(cfg_chg) else al_bool((not al_eq(nterm, term)))), hi, valtbl, has_hnd)
+            ), (cfg_chg if al_truthy(cfg_chg) else al_bool((not al_eq(nterm, term)))), hi, valtbl, has_hnd)
 
 # Compatibility wrapper running GVN RPO walk with handler checks enabled.
 def xa_air_opt_gvn_rpo(rpo, blocks, pred_m, exit_m, subst, tests, edits, cfg_chg, hi, valtbl):
-    return xa_air_opt_gvn_rpo_opt(rpo, blocks, pred_m, exit_m, subst, tests, edits, cfg_chg, hi, valtbl, True)
+    return xa_air_opt_gvn_rpo_opt(rpo, blocks, pred_m, exit_m, subst, tests, ({} if al_num_eq(al_len(edits), 0) else xa_air_copy_to_umap(map_keys(edits), edits, {})), cfg_chg, hi, valtbl, True)
+
+# In-place `!map` predecessor-edge builder for `xa-air-opt-gvn-preds-opt`; returns `nil` on `h.case`.
+# local
+# !unique: preds: !map
+def xa_air_opt_gvn_preds_u(rpo, blocks: list[Any], blkidx, scan_insts_p, b: int, targs, insts, i: int, ni: int, ab_args, preds: dict[Any, Any]):
+    if pairp(targs):
+        a = head(targs)
+        tag = (head(a) if pairp(a) else None)
+        s = (blkidx.get(nth(1, a)) if al_eq(tag, sym("blk-ref")) else ((
+            lambda bref:
+                (blkidx.get(nth(1, bref)) if (pairp(bref) and al_eq(head(bref), sym("blk-ref"))) else None)
+        )(nth(2, a)) if al_eq(tag, sym("sw-arm")) else None))
+        prev = (None if (s is None) else preds.get(s))
+        skip = (
+            al_bool((s is None)) or
+            (al_eq(prev, sym("handler")) or (pairp(prev) and al_bool(al_num_eq(head(prev), b))))
+        )
+        return xa_air_opt_gvn_preds_u(rpo, blocks, blkidx, scan_insts_p, b, tail(targs), insts, i, ni, None, (preds if al_truthy(skip) else map_put(preds, s, cons(b, prev))))
+    elif pairp(ab_args):
+        a = head(ab_args)
+        ref = (nth(2, a) if al_eq(xa_air_v_op_tag(a), sym("sw-arm")) else a)
+        s = (blkidx.get(nth(1, ref)) if al_eq(xa_air_v_op_tag(ref), sym("blk-ref")) else None)
+        return xa_air_opt_gvn_preds_u(rpo, blocks, blkidx, scan_insts_p, b, None, insts, i, ni, tail(ab_args), (preds if (s is None) else map_put(preds, s, sym("handler"))))
+    elif (i < ni):
+        ins = al_vec_ref(insts, i)
+        op = xa_air_inst_op(ins)
+        if (al_equal(op, "h.case") or al_eq(op, sym("h.case"))):
+            return None
+        elif (al_equal(op, "h.catch.enter") or al_eq(op, sym("h.catch.enter"))):
+            return xa_air_opt_gvn_preds_u(rpo, blocks, blkidx, scan_insts_p, b, None, insts, al_wrap((i + 1)), ni, xa_air_inst_args(ins), preds)
+        else:
+            return xa_air_opt_gvn_preds_u(rpo, blocks, blkidx, scan_insts_p, b, None, insts, al_wrap((i + 1)), ni, None, preds)
+    elif (rpo is None):
+        return preds
+    else:
+        nb = head(rpo)
+        blk = al_vec_ref(blocks, nb)
+        term = xa_air_blk_term(blk)
+        is_ = (xa_air_blk_insts(blk) if al_truthy(scan_insts_p) else None)
+        return xa_air_opt_gvn_preds_u(tail(rpo), blocks, blkidx, scan_insts_p, nb, (None if (term is None) else xa_air_term_args(term)), is_, 0, (0 if (is_ is None) else al_len(is_)), None, preds)
 
 # Builds predecessor lists from reachable blocks, skipping instruction scans when no handler/h.case is possible.
 def xa_air_opt_gvn_preds_opt(rpo, blocks, blkidx, preds, scan_insts_p):
-    if ((preds is None) or (rpo is None)):
-        return preds
+    if (preds is None):
+        return None
     else:
-        b = head(rpo)
-        blk = al_vec_ref(blocks, b)
-        ba = (tail(blk) if pairp(blk) else None)
-        bb = (tail(ba) if pairp(ba) else None)
-        bc = (tail(bb) if pairp(bb) else None)
-        bd = (tail(bc) if pairp(bc) else None)
-        be = (tail(bd) if pairp(bd) else None)
-        term = (head(be) if pairp(be) else None)
-        p1 = (preds if (term is None) else xa_air_opt_l_spred_args(xa_air_term_args(term), b, blkidx, preds))
-        p2 = (
-            (
-                lambda insts:
-                    xa_air_opt_gvn_body_preds(insts, 0, al_len(insts), blkidx, p1)
-            )((head(bd) if pairp(bd) else None))
-            if al_truthy(scan_insts_p)
-            else p1
-        )
-        return xa_air_opt_gvn_preds_opt(tail(rpo), blocks, blkidx, p2, scan_insts_p)
+        return xa_air_opt_gvn_preds_u(rpo, blocks, blkidx, scan_insts_p, 0, None, None, 0, 0, None, ({} if al_num_eq(al_len(preds), 0) else xa_air_copy_to_umap(map_keys(preds), preds, {})))
 
 # Runs availability-driven GVN and branch folding with precomputed has-hnd and scan-body-p; returns (blocks changed
 # cfg-changed rpo-pair aux), preserving any RPO rebuilt here when edges did not change. aux is the
@@ -1093,6 +1129,28 @@ def xa_air_opt_gvn_opt_aux(blocks, blkidx, rr_opt, hi, valtbl, has_hnd, scan_bod
     nb = al_len(blocks)
     if (not al_truthy(xa_air_opt_gvn_cands_blks_p(blocks, 0, nb, 0, hi))):
         return [blocks, None, None, rr_opt, None]
+    elif (al_num_eq(nb, 1) and
+        (not al_truthy(hi)) and
+        (not al_truthy(has_hnd)) and
+        (not al_truthy(scan_body_p)) and
+        al_truthy(xa_air_opt_gvn_no_succ_p(xa_air_blk_term(blocks[0])))):
+        blk = blocks[0]
+        insts = xa_air_blk_insts(blk)
+        term0 = xa_air_blk_term(blk)
+        battrs = xa_air_blk_attrs(blk)
+        ir = xa_air_opt_gvn_insts(insts, 0, al_len(insts), xa_air_opt_gvn_av_empty(), xa_air_opt_tags_has_p(battrs, "cold"), {}, {}, None, None, None, valtbl)
+        nsubst = nth(2, ir)
+        term = (term0 if al_num_eq(al_len(nsubst), 0) else xa_air_opt_subst_term(term0, nsubst))
+        if (al_truthy(head(tail(tail(tail(tail(ir)))))) or (not al_eq(term, term0))):
+            return [
+                [xa_air_mk_blk(0, xa_air_blk_name(blk), xa_air_blk_params(blk), nth(0, ir), term, battrs)],
+                True,
+                None,
+                rr_opt,
+                None
+            ]
+        else:
+            return [blocks, None, None, rr_opt, None]
     else:
         rr_in = (xa_air_opt_blks_rpo_opt(blocks, blkidx, has_hnd) if (rr_opt is None) else rr_opt)
         rpo = head(rr_in)
@@ -2438,62 +2496,68 @@ def xa_air_opt_gvn(blocks, blkidx, rr_opt, hi, valtbl):
     return xa_air_opt_gvn_opt(blocks, blkidx, rr_opt, hi, valtbl, (None if (nb <= 1) else xa_air_opt_has_handler_p(blocks, 0, nb)), True)
 
 # Records every incoming blk-ref edge count, and edge arguments only for blocks that declare block parameters.
-def xa_air_opt_l_sc_add_edges_ops(args, blocks, blkidx, in_edges_m, in_cnt_m):
-    if (args is None):
-        return cons(in_edges_m, in_cnt_m)
-    else:
-        a = head(args)
+# Unified in-place `!map` scan of reachable blocks in RPO collecting incoming edge lists/counts and abnormal/catch info.
+# local
+# !unique: in_edges_m: !map, in_cnt_m: !map, abnormal_m: !map, has_ce_m: !map
+def xa_air_opt_l_sc_scan_u(rpo, blocks: list[Any], blkidx, scan_body_p, b: int, targs, insts, i: int, ni: int, ab_args, in_edges_m: dict[Any, Any], in_cnt_m: dict[Any, Any], abnormal_m: dict[Any, Any], has_ce_m: dict[Any, Any]):
+    if pairp(targs):
+        a = head(targs)
         tag = (head(a) if pairp(a) else None)
         bref = (a if al_eq(tag, sym("blk-ref")) else (nth(2, a) if (al_eq(tag, sym("sw-arm")) and pairp(nth(2, a)) and al_eq(head(nth(2, a)), sym("blk-ref"))) else None))
         tid = (None if (bref is None) else blkidx.get(nth(1, bref)))
         if (tid is None):
-            return xa_air_opt_l_sc_add_edges_ops(tail(args), blocks, blkidx, in_edges_m, in_cnt_m)
+            return xa_air_opt_l_sc_scan_u(rpo, blocks, blkidx, scan_body_p, b, tail(targs), insts, i, ni, None, in_edges_m, in_cnt_m, abnormal_m, has_ce_m)
         else:
             prev_c = in_cnt_m.get(tid)
             nc = (1 if (prev_c is None) else al_wrap((prev_c + 1)))
-            ne = (
+            has_p = pairp(xa_air_blk_params(al_vec_ref(blocks, tid)))
+            return xa_air_opt_l_sc_scan_u(rpo, blocks, blkidx, scan_body_p, b, tail(targs), insts, i, ni, None, (
                 map_put(in_edges_m, tid, cons(nth(2, bref), in_edges_m.get(tid)))
-                if pairp(xa_air_blk_params(al_vec_ref(blocks, tid)))
+                if al_truthy(has_p)
                 else in_edges_m
-            )
-            return xa_air_opt_l_sc_add_edges_ops(tail(args), blocks, blkidx, ne, map_put(in_cnt_m, tid, nc))
-
-# Marks abnormal targets from h.catch.enter or h.case instructions and flags blocks containing h.catch.enter.
-def xa_air_opt_l_sc_scan_body_insts(insts, i, n, b, blkidx, abnormal_m, has_ce_m):
-    if (i >= n):
-        return cons(abnormal_m, has_ce_m)
-    else:
+            ), map_put(in_cnt_m, tid, nc), abnormal_m, has_ce_m)
+    elif pairp(ab_args):
+        a = head(ab_args)
+        ref = (nth(2, a) if al_eq(xa_air_v_op_tag(a), sym("sw-arm")) else a)
+        s = (blkidx.get(nth(1, ref)) if al_eq(xa_air_v_op_tag(ref), sym("blk-ref")) else None)
+        return xa_air_opt_l_sc_scan_u(rpo, blocks, blkidx, scan_body_p, b, None, insts, i, ni, tail(ab_args), in_edges_m, in_cnt_m, (abnormal_m if (s is None) else map_put(abnormal_m, s, True)), has_ce_m)
+    elif (i < ni):
         ins = al_vec_ref(insts, i)
         op = xa_air_inst_op(ins)
         if (al_equal(op, "h.catch.enter") or al_eq(op, sym("h.catch.enter"))):
-            return xa_air_opt_l_sc_scan_body_insts(insts, al_wrap((i + 1)), n, b, blkidx, xa_air_opt_gvn_abnormal_args(xa_air_inst_args(ins), blkidx, abnormal_m), map_put(has_ce_m, b, True))
+            return xa_air_opt_l_sc_scan_u(rpo, blocks, blkidx, scan_body_p, b, None, insts, al_wrap((i + 1)), ni, xa_air_inst_args(ins), in_edges_m, in_cnt_m, abnormal_m, map_put(has_ce_m, b, True))
         elif (al_equal(op, "h.case") or al_eq(op, sym("h.case"))):
-            return xa_air_opt_l_sc_scan_body_insts(insts, al_wrap((i + 1)), n, b, blkidx, xa_air_opt_gvn_abnormal_args(xa_air_inst_args(ins), blkidx, abnormal_m), has_ce_m)
+            return xa_air_opt_l_sc_scan_u(rpo, blocks, blkidx, scan_body_p, b, None, insts, al_wrap((i + 1)), ni, xa_air_inst_args(ins), in_edges_m, in_cnt_m, abnormal_m, has_ce_m)
         else:
-            return xa_air_opt_l_sc_scan_body_insts(insts, al_wrap((i + 1)), n, b, blkidx, abnormal_m, has_ce_m)
-
-# Scans reachable blocks in RPO to collect exact incoming edge lists/counts and abnormal/catch metadata.
-def xa_air_opt_l_sc_scan_rpo(rpo, blocks, blkidx, scan_body_p, in_edges_m, in_cnt_m, abnormal_m, has_ce_m):
-    if (rpo is None):
+            return xa_air_opt_l_sc_scan_u(rpo, blocks, blkidx, scan_body_p, b, None, insts, al_wrap((i + 1)), ni, None, in_edges_m, in_cnt_m, abnormal_m, has_ce_m)
+    elif (rpo is None):
         return [in_edges_m, in_cnt_m, abnormal_m, has_ce_m]
     else:
-        b = head(rpo)
-        blk = al_vec_ref(blocks, b)
+        nb = head(rpo)
+        blk = al_vec_ref(blocks, nb)
         term = xa_air_blk_term(blk)
-        er = (
-            cons(in_edges_m, in_cnt_m)
-            if (term is None)
-            else xa_air_opt_l_sc_add_edges_ops(xa_air_term_args(term), blocks, blkidx, in_edges_m, in_cnt_m)
-        )
-        br = (
-            (
-                lambda insts:
-                    xa_air_opt_l_sc_scan_body_insts(insts, 0, al_len(insts), b, blkidx, abnormal_m, has_ce_m)
-            )(xa_air_blk_insts(blk))
-            if al_truthy(scan_body_p)
-            else cons(abnormal_m, has_ce_m)
-        )
-        return xa_air_opt_l_sc_scan_rpo(tail(rpo), blocks, blkidx, scan_body_p, head(er), tail(er), head(br), tail(br))
+        is_ = (xa_air_blk_insts(blk) if al_truthy(scan_body_p) else None)
+        return xa_air_opt_l_sc_scan_u(tail(rpo), blocks, blkidx, scan_body_p, nb, (None if (term is None) else xa_air_term_args(term)), is_, 0, (0 if (is_ is None) else al_len(is_)), None, in_edges_m, in_cnt_m, abnormal_m, has_ce_m)
+
+# Scans reachable blocks in RPO to collect exact incoming edge lists/counts and abnormal/catch metadata via `!map`.
+def xa_air_opt_l_sc_scan_rpo(rpo, blocks, blkidx, scan_body_p, in_edges_m, in_cnt_m, abnormal_m, has_ce_m):
+    return xa_air_opt_l_sc_scan_u(rpo, blocks, blkidx, scan_body_p, 0, None, None, 0, 0, None, (
+        {}
+        if al_num_eq(al_len(in_edges_m), 0)
+        else xa_air_copy_to_umap(map_keys(in_edges_m), in_edges_m, {})
+    ), (
+        {}
+        if al_num_eq(al_len(in_cnt_m), 0)
+        else xa_air_copy_to_umap(map_keys(in_cnt_m), in_cnt_m, {})
+    ), (
+        {}
+        if al_num_eq(al_len(abnormal_m), 0)
+        else xa_air_copy_to_umap(map_keys(abnormal_m), abnormal_m, {})
+    ), (
+        {}
+        if al_num_eq(al_len(has_ce_m), 0)
+        else xa_air_copy_to_umap(map_keys(has_ce_m), has_ce_m, {})
+    ))
 
 # Checks whether a single fact on a block parameter is safely preserved when substituted with `rep-facts` at AIR-L:
 # `"fix"` is always safe to drop; `("kind" K)` and `("tag" T)` require the exact fact on `rep-facts` (needed by atomic

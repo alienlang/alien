@@ -2251,17 +2251,12 @@ func xaAirH2lCheckKnownP(_ kind: Any?, _ xOp: Any?, _ kmap: Any?) -> Any? {
         xaSbGetVal(xaAirVOpArg1(xOp), kmap) == kind)
 }
 
-/// Dispatch one AIR-H instruction. Walk the fixed record spine once, and do not unpack
-/// facts or attributes when an unchanged instruction can be forwarded verbatim.
+/// Dispatch one AIR-H instruction via O(1) flat-vector field reads; forward unchanged instructions verbatim.
 func xaAirH2lInst(_ ins: Any?, _ valtbl: Any?, _ blocks: Any?, _ st: Any?) -> Any? {
-    let fields = ins.1
-    let opArgs = fields.1
-    let argMeta = opArgs.1
-    let meta = argMeta.1
-    let op0 = opArgs.0
+    let dsts = xaAirInstDsts(ins)
+    let op0 = xaAirInstOp(ins)
     let op = (stringp(op0) ? op0 : String(op0))
-    let dsts = fields.0
-    let src = cadr(meta)
+    let src = xaAirInstSrc(ins)
     let st0 = xaAirH2lStSetSrc(st, src)
     let action = xaAirH2lVsAction(dsts, xaAirH2lStVs(st0))
     if action == "skip" {
@@ -2276,24 +2271,25 @@ func xaAirH2lInst(_ ins: Any?, _ valtbl: Any?, _ blocks: Any?, _ st: Any?) -> An
             st0
         )
     } else {
-        let origArgs = argMeta.0
+        let origArgs = xaAirInstArgs(ins)
         let subst = xaAirH2lStSubst(st0)
         let args = ((origArgs == nil || Int64(subst.count) == 0) ? origArgs : xaAirH2lSubstScan(origArgs, origArgs, subst))
         if op == "h.const" {
             return xaAirH2lF64ConstRaw(dsts, args, xaAirH2lEmitInst(ins, st0))
-        } else if (op == "call" && (xaAirH2lGetorCallee(args, dsts, nth(2, meta), valtbl, blocks, st0)) != nil) {
+        } else if (op == "call" &&
+            (xaAirH2lGetorCallee(args, dsts, xaAirInstAttrs(ins), valtbl, blocks, st0)) != nil) {
             return xaAirH2lLowerGetOr(
-                xaAirH2lGetorCallee(args, dsts, nth(2, meta), valtbl, blocks, st0),
+                xaAirH2lGetorCallee(args, dsts, xaAirInstAttrs(ins), valtbl, blocks, st0),
                 dsts,
                 args,
-                nth(2, meta),
+                xaAirInstAttrs(ins),
                 st0
             )
         } else if (stringEqAt(op, 0, "l.") != nil || op == "call" || op == "call.clo") {
-            let a0 = nth(2, meta)
+            let a0 = xaAirInstAttrs(ins)
             let a1 = ((op == "call" && (xaAirVGetAttr(a0, "bmask")) != nil) ? xaAirH2lDropAttr(a0, "bmask") : a0)
             return xaAirH2lEmitInst(
-                ((args == origArgs && a1 == a0) ? ins : xaAirMkInst(dsts, op0, args, meta.0, src, a1)),
+                ((args == origArgs && a1 == a0) ? ins : xaAirMkInst(dsts, op0, args, xaAirInstFacts(ins), src, a1)),
                 st0
             )
         } else {
@@ -2304,9 +2300,9 @@ func xaAirH2lInst(_ ins: Any?, _ valtbl: Any?, _ blocks: Any?, _ st: Any?) -> An
                 dsts,
                 origArgs,
                 args,
-                meta.0,
+                xaAirInstFacts(ins),
                 src,
-                nth(2, meta),
+                xaAirInstAttrs(ins),
                 subst,
                 valtbl,
                 blocks,

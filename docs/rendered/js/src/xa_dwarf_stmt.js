@@ -581,10 +581,12 @@ function xaDwsLRestore(st, src) {
 
 /** Instruction `ins` stamped with the current position of debug slot `d` when it has no `src` yet. */
 function xaDwsLStamp(ins, d) {
-  if (((!pairp(ins)) ||
-    (!(al_eq(head(ins), sym("air-inst")))) ||
-    (al_at(d, 0n) === null) ||
-    (!(xaAirInstSrc(ins) === null)))) {
+  const isInst = (
+    vecp(ins)
+      ? al_eq(al_vec_ref(ins, 0n), sym("air-inst"))
+      : (pairp(ins) && al_eq(head(ins), sym("air-inst")))
+  );
+  if (((!al_truthy(isInst)) || (al_at(d, 0n) === null) || (!(xaAirInstSrc(ins) === null)))) {
     return ins;
   } else {
     return xaAirMkInst(
@@ -600,10 +602,12 @@ function xaDwsLStamp(ins, d) {
 
 /** Terminator `term` stamped with the current position of debug slot `d` when it has no `src` yet. */
 function xaDwsLStampTerm(term, d) {
-  if (((!pairp(term)) ||
-    (!(al_eq(head(term), sym("air-term")))) ||
-    (al_at(d, 0n) === null) ||
-    (!(xaAirTermSrc(term) === null)))) {
+  const isTerm = (
+    vecp(term)
+      ? al_eq(al_vec_ref(term, 0n), sym("air-term"))
+      : (pairp(term) && al_eq(head(term), sym("air-term")))
+  );
+  if (((!al_truthy(isTerm)) || (al_at(d, 0n) === null) || (!(xaAirTermSrc(term) === null)))) {
     return term;
   } else {
     return xaAirMkTerm(xaAirTermOp(term), xaAirTermArgs(term), al_at(d, 0n), xaAirTermAttrs(term));

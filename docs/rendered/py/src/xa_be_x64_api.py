@@ -1431,7 +1431,7 @@ def xa_be_x64_nzc_refs(stk, m):
     else:
         return xa_be_x64_nzc_refs(cons(head(head(stk)), cons(tail(head(stk)), tail(stk))), m)
 
-# Pushes every instruction and terminator of blocks i..n-1 onto acc, the worklist xa-be-x64-nzc-refs scans.
+# Pushes every instruction's and terminator's args of blocks i..n-1 onto acc, the worklist xa-be-x64-nzc-refs scans.
 # local
 def xa_be_x64_nzc_all_forms(blks, i, n, acc):
     if (i >= n):
@@ -1439,16 +1439,16 @@ def xa_be_x64_nzc_all_forms(blks, i, n, acc):
     else:
         b = xa_air_v_blk_at(blks, i)
         insts = xa_air_blk_insts(b)
-        acc1 = xa_be_x64_nzc_insts_forms(insts, 0, xa_air_v_ninsts(insts), cons(xa_air_blk_term(b), acc))
-        return xa_be_x64_nzc_all_forms(blks, al_wrap((i + 1)), n, acc1)
+        tm = xa_air_blk_term(b)
+        return xa_be_x64_nzc_all_forms(blks, al_wrap((i + 1)), n, xa_be_x64_nzc_insts_forms(insts, 0, xa_air_v_ninsts(insts), (acc if (tm is None) else cons(xa_air_term_args(tm), acc))))
 
-# Pushes the instructions i..n-1 of one block onto acc.
+# Pushes the operand lists of instructions i..n-1 of one block onto acc.
 # local
 def xa_be_x64_nzc_insts_forms(insts, i, n, acc):
     if (i >= n):
         return acc
     else:
-        return xa_be_x64_nzc_insts_forms(insts, al_wrap((i + 1)), n, cons(xa_air_v_inst_at(insts, i), acc))
+        return xa_be_x64_nzc_insts_forms(insts, al_wrap((i + 1)), n, cons(xa_air_inst_args(xa_air_v_inst_at(insts, i)), acc))
 
 # Maps every single-destination instruction's SSA name to that instruction (AIR-L defines each name once).
 # local
@@ -1586,11 +1586,11 @@ def xa_be_x64_nzc_scan(insts, i, n, v, k, v_fix_p, nzs, res):
 # local
 def xa_be_x64_nzc_blk(blks, i, defs, refs, valtbl, entry, res):
     tm = xa_air_blk_term(xa_air_v_blk_at(blks, i))
-    targs = (xa_air_term_args(tm) if pairp(tm) else None)
+    targs = (xa_air_term_args(tm) if (not (tm is None)) else None)
     c = (head(targs) if pairp(targs) else None)
     cdef = (
         defs.get(xa_air_v_op_arg1(c))
-        if (pairp(tm) and
+        if ((not (tm is None)) and
             al_equal(str(xa_air_term_op(tm)), "br") and
             al_eq(xa_air_v_op_tag(c), sym("var")) and
             (xa_air_v_op_arg1(c) in defs))
@@ -1915,24 +1915,28 @@ def xa_be_x64_emit_rmw(e, ctx, st):
         return xa_be_x64_emit([190, nth(0, e), nth(1, e), 11, 0, nth(3, e)], __th_2)
 
 # Map each block id to the ids of its distinct CFG predecessors (terminator and `h.catch.enter` successors).
-def xa_be_x64_pred_sets(blks, b, nb, bmap, acc):
+# !unique: acc: !map, -> !map
+def xa_be_x64_pred_sets(blks, b, nb, bmap, acc: dict[Any, Any]) -> dict[Any, Any]:
     if (b >= nb):
         return acc
     else:
         return xa_be_x64_pred_sets(blks, al_wrap((b + 1)), nb, bmap, xa_be_x64_pred_add(b, xa_air_opt_blk_succs(xa_air_v_blk_at(blks, b), bmap), acc))
 
 # Record block `b` as a predecessor of every successor id in `ss`.
-def xa_be_x64_pred_add(b, ss, acc):
+# !unique: acc: !map, -> !map
+def xa_be_x64_pred_add(b, ss, acc: dict[Any, Any]) -> dict[Any, Any]:
     if (ss is None):
         return acc
     else:
-        return xa_be_x64_pred_add(b, tail(ss), map_put(acc, head(ss), cons(b, (acc.get(head(ss)) if (head(ss) in acc) else None))))
+        return xa_be_x64_pred_add(b, tail(ss), map_put(acc, head(ss), cons(b, acc.get(head(ss)))))
 
-# Layout align map with every block whose only predecessor is the block laid out right before it marked `'ft`: such a
-# block (an unrolled loop copy chained by fallthrough) is never a branch target from elsewhere, so the align16 padding
-# xa-be-x64-lower-blks-loop gives loop headers would only execute nops on every iteration.
+# Layout align map with fallthrough-only blocks marked `'ft`; skipped when no non-entry block is a loop header.
 def xa_be_x64_ft_align_m(ord, blks, bmap, align_m):
-    return xa_be_x64_ft_align_loop(ord, None, xa_be_x64_pred_sets(blks, 0, xa_air_v_nblks(blks), bmap, {}), align_m)
+    nb = xa_air_v_nblks(blks)
+    if ((nb <= 1) or (not al_truthy(xa_be_x64_blks_has_lh_p(blks, 1, nb)))):
+        return align_m
+    else:
+        return xa_be_x64_ft_align_loop(ord, None, xa_be_x64_pred_sets(blks, 0, nb, bmap, {}), align_m)
 
 # Walk the layout order `ord` (previous block id `prev`) marking fallthrough-only blocks with no align record.
 def xa_be_x64_ft_align_loop(ord, prev, pc, align_m):

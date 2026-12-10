@@ -1,4 +1,4 @@
-// [Alien pure view (go) | 201 fns, 0 structs | 21 effectful]
+// [Alien pure view (go) | 203 fns, 0 structs | 21 effectful]
 package alien
 
 // Alien semantics helpers used below
@@ -2302,6 +2302,34 @@ func xaAirWeightHfnsLoop(hfns any, acc any) any {
 	}
 }
 
+// Maps each pre-certification function name to its original weight so LPT chunking preserves exact baseline layout.
+// local
+// !unique: acc: !map, -> !map
+func xaAirHfnWeightMap(hfns any, acc map[any]any) map[any]any {
+	if (hfns == nil) {
+		return acc
+	} else {
+		f := alHead(hfns)
+		return xaAirHfnWeightMap(alTail(hfns), alPut(acc, xaAirFnName(f), xaAirHfnWeight(f)))
+	}
+}
+
+// Pairs each function in `hfns` with its pre-certification weight from `wmap` (falling back to current weight).
+// local
+func xaAirWeightHfnsOrigLoop(hfns any, wmap any, acc any) any {
+	if (hfns == nil) {
+		return reverse(acc)
+	} else {
+		f := alHead(hfns)
+		w0 := alGet(wmap, xaAirFnName(f))
+		return xaAirWeightHfnsOrigLoop(
+			alTail(hfns),
+			wmap,
+			alCons(alCons(func() any { if (w0 == nil) { return xaAirHfnWeight(f) }; return w0 }(), f), acc),
+		)
+	}
+}
+
 // Find the bucket index in `[0, k)` with minimum current load (breaking ties by smallest index).
 func xaAirLptMinIdx(loads any, i any, k any, bestI any, bestV any) any {
 	if (i >= k) {
@@ -3952,7 +3980,7 @@ func xaAirM4bFinishHmodPar(cmod0 any, topFn any, prof any, hfuncs any, modData a
 	fnLblMap := xaAirRegLiftedLamsLoop(hfuncs, fnLblMap0, 0)
 	cmod0b := xaAirEmitLamClos(hfuncs, fnLblMap, topFn, cmod0)
 	dataMap := xaAirBuildDataMapLoop(modData, map[any]any{})
-	wcr := xaAirWproofCertifyFns(hfuncs, xaAirH2lBuildDataKinds(modData, map[any]any{}))
+	wcr := xaAirWproofCertifyFnsOpt(hfuncs, xaAirH2lBuildDataKinds(modData, map[any]any{}))
 	dataKinds := alTail(wcr)
 	cmodp := xaAirPreinternDataLoop(modData, cmod0b)
 	fSp := xaAirSplitTopFn(alHead(wcr), topFn, xaCmodXcmfuns(cmodp), nil, nil)
@@ -3965,7 +3993,8 @@ func xaAirM4bFinishHmodPar(cmod0 any, topFn any, prof any, hfuncs any, modData a
 	id0 := xaCmodXcmid(cmodp)
 	nU := xaListLen(uHfns)
 	nchunks := xaAirChooseNchunks(nU, preJitP)
-	uChunks := xaAirLptPartition(xaAirWeightHfnsLoop(uHfns, nil), nchunks)
+	uWeighted := func() any { if alTruthy(xaSbHasP(xaAirWproofTblKey(), dataKinds)) { return xaAirWeightHfnsLoop(uHfns, nil) }; return xaAirWeightHfnsOrigLoop(uHfns, xaAirHfnWeightMap(hfuncs, map[any]any{}), nil) }()
+	uChunks := xaAirLptPartition(uWeighted, nchunks)
 	kUser := xaListLen(uChunks)
 	wopts := []any{preJitP, prof}
 	if alTruthy(preJitP) {

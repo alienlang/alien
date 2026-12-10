@@ -1683,17 +1683,12 @@
   (and (eq (xa-air-v-op-tag x-op) 'var) (or (equal kind "f64") (equal kind "fix"))
        (equal (xa-sb-get-val (xa-air-v-op-arg1 x-op) kmap) kind)))
 
-;; Dispatch one AIR-H instruction. Walk the fixed record spine once, and do not unpack
-;; facts or attributes when an unchanged instruction can be forwarded verbatim.
+;; Dispatch one AIR-H instruction via O(1) flat-vector field reads; forward unchanged instructions verbatim.
 (def xa-air-h2l-inst (ins valtbl blocks st)
-  (let* ((fields (cdr ins))
-         (op-args (cdr fields))
-         (arg-meta (cdr op-args))
-         (meta (cdr arg-meta))
-         (op0 (car op-args))
+  (let* ((dsts (xa-air-inst-dsts ins))
+         (op0 (xa-air-inst-op ins))
          (op (if (stringp op0) op0 (str op0)))
-         (dsts (car fields))
-         (src (cadr meta))
+         (src (xa-air-inst-src ins))
          (st0 (xa-air-h2l-st-set-src st src))
          (action (xa-air-h2l-vs-action dsts (xa-air-h2l-st-vs st0))))
     (cond
@@ -1703,23 +1698,26 @@
        (xa-air-h2l-emit-dst (car (car dsts)) "b1" "l.eq"
          (list (list 'imm-i 0) (list 'imm-i (if (eq action 't) 0 1))) nil st0))
       (t
-       (let* ((orig-args (car arg-meta))
+       (let* ((orig-args (xa-air-inst-args ins))
               (subst (xa-air-h2l-st-subst st0))
               (args (if (or (null orig-args) (fx= (map-len subst) 0))
                       orig-args
                       (xa-air-h2l-subst-scan orig-args orig-args subst))))
          (cond
            ((equal op "h.const") (xa-air-h2l-f64-const-raw dsts args (xa-air-h2l-emit-inst ins st0)))
-           ((and (equal op "call") (not (null (xa-air-h2l-getor-callee args dsts (nth 2 meta) valtbl blocks st0))))
-            (xa-air-h2l-lower-get-or (xa-air-h2l-getor-callee args dsts (nth 2 meta) valtbl blocks st0) dsts args (nth 2 meta) st0))
+           ((and (equal op "call") (not (null (xa-air-h2l-getor-callee args dsts (xa-air-inst-attrs ins) valtbl blocks st0))))
+            (xa-air-h2l-lower-get-or (xa-air-h2l-getor-callee args dsts (xa-air-inst-attrs ins) valtbl blocks st0)
+              dsts args (xa-air-inst-attrs ins) st0))
            ((or (string-eq-at op 0 "l.") (equal op "call") (equal op "call.clo"))
-            (let* ((a0 (nth 2 meta))
+            (let* ((a0 (xa-air-inst-attrs ins))
                    (a1 (if (and (equal op "call") (not (null (xa-air-v-get-attr a0 "bmask"))))
                          (xa-air-h2l-drop-attr a0 "bmask")
                          a0)))
               (xa-air-h2l-emit-inst
-                (if (and (eq args orig-args) (eq a1 a0)) ins (xa-air-mk-inst dsts op0 args (car meta) src a1)) st0)))
-           (t (xa-air-h2l-inst-h ins op0 op dsts orig-args args (car meta) src (nth 2 meta) subst valtbl blocks st0))))))))
+                (if (and (eq args orig-args) (eq a1 a0)) ins
+                  (xa-air-mk-inst dsts op0 args (xa-air-inst-facts ins) src a1)) st0)))
+           (t (xa-air-h2l-inst-h ins op0 op dsts orig-args args (xa-air-inst-facts ins) src (xa-air-inst-attrs ins)
+                subst valtbl blocks st0))))))))
 
 ;; After an `h.const` of an interned `f64` datum, materialize its raw IEEE-754 bits once with an `l.bitcast` of the
 ;; exact pattern (`-0.0` keeps its sign bit; a NaN keeps the load) and record them in `f64-unbox-map`: every inline f64

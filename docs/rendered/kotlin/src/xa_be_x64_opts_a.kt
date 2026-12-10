@@ -3122,24 +3122,43 @@ fun xaBeX64DdbRootLblsP(lbls: Any?, rootM: Any?): Any? {
     }
 }
 
-// Seed BFS worklist and reachable set with entry block 0 plus all non-local/data-ref/address-taken root blocks.
-fun xaBeX64DdbSeed(blks: Any?, i: Any?, nb: Any?, rootM: Any?, work: Any?, reach: Any?): Any? {
+// Seed BFS worklist and reachable `!map` with entry block 0 plus all non-local/data-ref/address-taken root blocks,
+// then run `xa-be-x64-ddb-bfs` directly to keep `reach` uniquely owned (`!map`).
+// !unique: reach: !map
+fun xaBeX64DdbSeed(blks: Any?, i: Any?, nb: Any?, rootM: Any?, l2b: Any?, work: Any?, reach: Map<Any?, Any?>): Any? {
     if (i >= nb) {
-        return Pair(work, reach)
+        return xaBeX64DdbBfs(blks, nb, l2b, work, reach)
     } else {
         val b = blks[i.toInt()]
         if (i == 0L || xaBeX64DdbRootLblsP(b[1], rootM) != null) {
-            return xaBeX64DdbSeed(blks, i + 1L, nb, rootM, Pair(i, work), (reach + (i to true)))
+            return xaBeX64DdbSeed(blks, i + 1L, nb, rootM, l2b, Pair(i, work), (reach + (i to true)))
         } else {
-            return xaBeX64DdbSeed(blks, i + 1L, nb, rootM, work, reach)
+            return xaBeX64DdbSeed(blks, i + 1L, nb, rootM, l2b, work, reach)
         }
     }
 }
 
-// Push all unseen local branch/jump targets from block instruction list `rev-ins` onto BFS `work` and `reach`.
-fun xaBeX64DdbPushTgts(revIns: Any?, l2b: Any?, work: Any?, reach: Any?): Any? {
+// Iterative BFS over local CFG edges computing the exact `!map` of reachable block ids.
+// !unique: reach: !map
+fun xaBeX64DdbBfs(blks: Any?, nb: Any?, l2b: Any?, work: Any?, reach: Map<Any?, Any?>): Any? {
+    if (work == null) {
+        return reach
+    } else {
+        val bid = work.first
+        val b = blks[bid.toInt()]
+        return xaBeX64DdbBfsIns(b[2], b[3], bid + 1L, blks, nb, l2b, work.second, reach)
+    }
+}
+
+// Walks one block's reversed instructions pushing unseen local branch/jump targets onto BFS `work` and `!map` `reach`.
+// !unique: reach: !map
+private fun xaBeX64DdbBfsIns(revIns: Any?, ftP: Any?, ftId: Any?, blks: Any?, nb: Any?, l2b: Any?, work: Any?, reach: Map<Any?, Any?>): Any? {
     if (revIns == null) {
-        return Pair(work, reach)
+        if (ftP != null && ftId < nb && !reach.containsKey(ftId)) {
+            return xaBeX64DdbBfs(blks, nb, l2b, Pair(ftId, work), (reach + (ftId to true)))
+        } else {
+            return xaBeX64DdbBfs(blks, nb, l2b, work, reach)
+        }
     } else {
         val ins = revIns.first
         val op = ins.first
@@ -3158,28 +3177,18 @@ fun xaBeX64DdbPushTgts(revIns: Any?, l2b: Any?, work: Any?, reach: Any?): Any? {
         }
         val tbid = if (tgt == null) null else l2b[tgt]
         if (tbid != null && !reach.containsKey(tbid)) {
-            return xaBeX64DdbPushTgts(revIns.second, l2b, Pair(tbid, work), (reach + (tbid to true)))
+            return xaBeX64DdbBfsIns(
+                revIns.second,
+                ftP,
+                ftId,
+                blks,
+                nb,
+                l2b,
+                Pair(tbid, work),
+                (reach + (tbid to true))
+            )
         } else {
-            return xaBeX64DdbPushTgts(revIns.second, l2b, work, reach)
-        }
-    }
-}
-
-// Iterative BFS over local CFG edges computing the exact map of reachable block ids.
-fun xaBeX64DdbBfs(blks: Any?, nb: Any?, l2b: Any?, work: Any?, reach: Any?): Any? {
-    if (work == null) {
-        return reach
-    } else {
-        val bid = work.first
-        val b = blks[bid.toInt()]
-        val r1 = xaBeX64DdbPushTgts(b[2], l2b, work.second, reach)
-        val w1 = r1.first
-        val rc1 = r1.second
-        val ftId = bid + 1L
-        if (b[3] != null && ftId < nb && !rc1.containsKey(ftId)) {
-            return xaBeX64DdbBfs(blks, nb, l2b, Pair(ftId, w1), (rc1 + (ftId to true)))
-        } else {
-            return xaBeX64DdbBfs(blks, nb, l2b, w1, rc1)
+            return xaBeX64DdbBfsIns(revIns.second, ftP, ftId, blks, nb, l2b, work, reach)
         }
     }
 }
@@ -3317,8 +3326,7 @@ fun xaBeX64DropDeadBlks(ir: Any?, ref0: Any?): Any? {
             } else {
                 val blks = xaAirListToVec(blksRaw)
                 val nb = blks.size
-                val sd = xaBeX64DdbSeed(blks, 0L, nb, nth(1L, idx), null, emptyMap())
-                val reach = xaBeX64DdbBfs(blks, nb, l2b, sd.first, sd.second)
+                val reach = xaBeX64DdbSeed(blks, 0L, nb, nth(1L, idx), l2b, null, emptyMap())
                 if (reach.size == nb) {
                     return ir1
                 } else {

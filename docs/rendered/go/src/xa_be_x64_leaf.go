@@ -1,4 +1,4 @@
-// [Alien pure view (go) | 208 fns, 0 structs | 0 effectful]
+// [Alien pure view (go) | 213 fns, 0 structs | 0 effectful]
 package alien
 
 // Alien semantics helpers used below
@@ -3067,6 +3067,37 @@ func xaBeX64SimdFltLaneBinop(opc any, ety any, dA any, dB any, tx any, t2 any, s
 	)
 }
 
+// Zero-alloc pre-check: true iff `insts[i..n)` contains any `v.load` or `v.store` instruction.
+// local
+func xaBeX64VsfInstsVmemP(insts []any, i int64, n int64) bool {
+	if (i >= n) {
+		return nil
+	} else {
+		op0 := xaAirInstOp(alVecRef(insts, i))
+		op := func() any { if stringp(op0) { return op0 }; return alStr(op0) }()
+		if ((alLen(op) >= 6) && (alAt(op, 0) == 118) && (alEqual(op, "v.load") || alEqual(op, "v.store"))) {
+			return true
+		} else {
+			return xaBeX64VsfInstsVmemP(insts, alWrap((i + 1)), n)
+		}
+	}
+}
+
+// Zero-alloc pre-check across `blocks[b..nb)`: skips use-count map and pick passes on non-SIMD functions.
+// local
+func xaBeX64VsfHasVmemP(blocks []any, b int64, nb int64) bool {
+	if (b >= nb) {
+		return nil
+	} else if alTruthy(func() any {
+		is := xaAirBlkInsts(alVecRef(blocks, b))
+		return xaBeX64VsfInstsVmemP(is, 0, alLen(is))
+	}()) {
+		return true
+	} else {
+		return xaBeX64VsfHasVmemP(blocks, alWrap((b + 1)), nb)
+	}
+}
+
 // Fold every `o = l.add x (i c)` (either operand order) or `o = l.sub x (i c)`, with o and x i64, into the v.load /
 // v.store ops that take o as their byte offset when those are all of o's uses and sit in o's block: each then reads
 // `[base + x + c]` (operands `base x (i c)`, a store's value before the tail; xa-be-x64-v-mem-addr) and o's add is
@@ -3075,25 +3106,23 @@ func xaBeX64SimdFltLaneBinop(opc any, ety any, dA any, dB any, tx any, t2 any, s
 func xaBeX64VsibFoldFn(fn any) any {
 	blocks := xaAirFnBlocks(fn)
 	nb := xaAirVNblks(blocks)
-	nbs := func() any {
-		if (nb == 0) {
-			return nil
-		} else {
-			return xaBeX64VsfBlks(
-				blocks,
-				0,
-				nb,
-				xaAirFnValtbl(fn),
-				xaBeX64CountFnUses(blocks, nb, nil, 0),
-				nil,
-				nil,
-			)
-		}
-	}()
-	if (nbs == nil) {
+	if ((nb == 0) || (!(alTruthy(xaBeX64VsfHasVmemP(blocks, 0, nb))))) {
 		return fn
 	} else {
-		return xaAirOptRebuildFnBi(fn, nbs, xaAirFnBlkidx(fn))
+		nbs := xaBeX64VsfBlks(
+			blocks,
+			0,
+			nb,
+			xaAirFnValtbl(fn),
+			xaBeX64CountFnUses(blocks, nb, nil, 0),
+			nil,
+			nil,
+		)
+		if (nbs == nil) {
+			return fn
+		} else {
+			return xaAirOptRebuildFnBi(fn, nbs, xaAirFnBlkidx(fn))
+		}
 	}
 }
 
@@ -5474,54 +5503,159 @@ func xaBeX64FpxUserTable() any {
 	}
 }
 
-// Legalize final x86 AIR before MIR. Only trusted runtime compilation can inherit a computed precondition.
-func xaBeX64LegalizeFpx(orig any, p any, runtime any) any {
-	fn := xaBeX64FpxFold(orig)
-	bs := xaAirFnBlocks(fn)
-	d := xaBeX64FpxDefs(bs, 0, 0, nil, 0)
-	mask := (alTail(d) & 3)
-	r := xaBeX64FpxSummary(fn, d, runtime)
-	nm := xaAirFnName(fn)
-	fp := func() any {
-		if (alTruthy(p) || alTruthy(runtime)) {
-			return p
-		} else if (alTruthy(xaBeX64FpxAnyPrivateP(alAt(r, 1))) || alTruthy(xaBeX64FpxAnyPrivateP(alAt(r, 2)))) {
-			return xaBeX64FpxUserTable()
-		} else {
+// Zero-alloc tail-recursive operand scan: true iff any operand (including blk-ref/sw-arm) names a private `rt_*` symbol.
+// local
+func xaBeX64FpxArgsPrivP(args any, rem any) bool {
+	if (!pairp(args)) {
+		if (rem == nil) {
 			return nil
+		} else {
+			return xaBeX64FpxArgsPrivP(alHead(rem), alTail(rem))
 		}
-	}()
-	own := alAnd(runtime, func() any { return alAnd(fp, func() any { return xaSbGetVal(nm, fp) }) })
-	bad := alAnd(fp, func() any { return xaBeX64FpxMember(alAt(r, 2), fp) })
-	need := alOr(
-		alAt(r, 0),
+	} else {
+		o := alHead(args)
+		tag := func() any { if pairp(o) { return alHead(o) }; return nil }()
+		if (alEq(tag, alSym("imm-sym")) || alEq(tag, alSym("imm-data"))) {
+			nm := xaAirVOpArg1(o)
+			if alTruthy(xaBeX64FpxPrivateLabelP(func() any { if stringp(nm) { return nm }; return alStr(nm) }())) {
+				return true
+			} else {
+				return xaBeX64FpxArgsPrivP(alTail(args), rem)
+			}
+		} else if alEq(tag, alSym("blk-ref")) {
+			a2 := xaAirVOpArg2(o)
+			if pairp(a2) {
+				return xaBeX64FpxArgsPrivP(
+					a2,
+					func() any { if pairp(alTail(args)) { return alCons(alTail(args), rem) }; return rem }(),
+				)
+			} else {
+				return xaBeX64FpxArgsPrivP(alTail(args), rem)
+			}
+		} else if alEq(tag, alSym("sw-arm")) {
+			br := xaAirVOpArg2(o)
+			a2 := func() any { if (pairp(br) && alEq(alHead(br), alSym("blk-ref"))) { return xaAirVOpArg2(br) }; return nil }()
+			if pairp(a2) {
+				return xaBeX64FpxArgsPrivP(
+					a2,
+					func() any { if pairp(alTail(args)) { return alCons(alTail(args), rem) }; return rem }(),
+				)
+			} else {
+				return xaBeX64FpxArgsPrivP(alTail(args), rem)
+			}
+		} else {
+			return xaBeX64FpxArgsPrivP(alTail(args), rem)
+		}
+	}
+}
+
+// True when `op` can trigger FP feature legalization or cached-flag folding.
+// local
+func xaBeX64FpxOpInterestingP(op0 any) any {
+	op := func() any { if stringp(op0) { return op0 }; return alStr(op0) }()
+	return alAnd(
+		(alLen(op) >= 5),
 		func() any {
-			return alAnd(fp, func() any { return xaBeX64FpxMember(alAt(r, 1), fp) })
+			return func() any {
+				c0 := alAt(op, 0)
+				c2 := alAt(op, 2)
+				return (((c0 == 118) &&
+						(c2 == 102) &&
+						(alEqual(op, "v.fma") || alEqual(op, "v.f16.widen") || alEqual(op, "v.f16.narrow"))) ||
+					((c0 == 108) &&
+						(((c2 == 102) &&
+								(alEqual(op, "l.fma") ||
+									alEqual(op, "l.fmsub") ||
+									alEqual(op, "l.f16.widen") ||
+									alEqual(op, "l.f16.narrow"))) ||
+							((c2 == 99) && alEqual(op, "l.cpu.has")) ||
+							((c2 == 115) && alEqual(op, "l.sym.addr")))))
+			}()
 		},
 	)
-	_check := func() any { if (alTruthy(bad) || (alTruthy(need) && (!alTruthy(own)))) { return func() any { panic(alCat("unproven x64 FP feature in ", nm)) }() }; return true }()
-	marked := func() any {
-		if alTruthy(own) {
-			return xaAirMkFn(
-				nm,
-				xaAirFnParams(fn),
-				xaAirFnRets(fn),
-				xaAirFnEffects(fn),
-				xaAirFnCaps(fn),
-				bs,
-				xaAirFnValtbl(fn),
-				xaAirFnValord(fn),
-				xaAirFnBlkidx(fn),
-				alCons([]any{"fpre", "avx2-fma"}, xaAirFnAttrs(fn)),
-			)
+}
+
+// One-pass zero-alloc gate for non-runtime user functions: returns t only when an FPX op or private `rt_*` symbol exists.
+// local
+func xaBeX64FpxUserNeedsP(bs any, b int64, nb int64, is any, i int64, ni int64) bool {
+	if (i < ni) {
+		in := alVecRef(is, i)
+		op := xaAirInstOp(in)
+		if (alTruthy(xaBeX64FpxOpInterestingP(op)) ||
+			alTruthy(xaBeX64FpxArgsPrivP(xaAirInstArgs(in), nil))) {
+			return true
 		} else {
-			return fn
+			return xaBeX64FpxUserNeedsP(bs, b, nb, is, alWrap((i + 1)), ni)
 		}
-	}()
-	if (mask == 0) {
-		return marked
+	} else if (b >= nb) {
+		return nil
 	} else {
-		return xaAirOptRebuildFn(marked, xaBeX64FpxRewriteBlocks(bs, 0, fn, []any{"avx2-fma", "f16c"}, 1, nil))
+		blk := alVecRef(bs, b)
+		tm := xaAirBlkTerm(blk)
+		if ((!(tm == nil)) && alTruthy(xaBeX64FpxArgsPrivP(xaAirTermArgs(tm), nil))) {
+			return true
+		} else {
+			nis := xaAirBlkInsts(blk)
+			return xaBeX64FpxUserNeedsP(bs, alWrap((b + 1)), nb, nis, 0, alLen(nis))
+		}
+	}
+}
+
+// Legalize final x86 AIR before MIR. Only trusted runtime compilation can inherit a computed precondition.
+func xaBeX64LegalizeFpx(orig any, p any, runtime any) any {
+	bs0 := xaAirFnBlocks(orig)
+	if ((runtime == nil) &&
+		(p == nil) &&
+		(!(alTruthy(xaBeX64FpxUserNeedsP(bs0, 0, xaAirVNblks(bs0), nil, 0, 0))))) {
+		return orig
+	} else {
+		fn := xaBeX64FpxFold(orig)
+		bs := xaAirFnBlocks(fn)
+		d := xaBeX64FpxDefs(bs, 0, 0, nil, 0)
+		mask := (alTail(d) & 3)
+		r := xaBeX64FpxSummary(fn, d, runtime)
+		nm := xaAirFnName(fn)
+		fp := func() any {
+			if (alTruthy(p) || alTruthy(runtime)) {
+				return p
+			} else if (alTruthy(xaBeX64FpxAnyPrivateP(alAt(r, 1))) || alTruthy(xaBeX64FpxAnyPrivateP(alAt(r, 2)))) {
+				return xaBeX64FpxUserTable()
+			} else {
+				return nil
+			}
+		}()
+		own := alAnd(runtime, func() any { return alAnd(fp, func() any { return xaSbGetVal(nm, fp) }) })
+		bad := alAnd(fp, func() any { return xaBeX64FpxMember(alAt(r, 2), fp) })
+		need := alOr(
+			alAt(r, 0),
+			func() any {
+				return alAnd(fp, func() any { return xaBeX64FpxMember(alAt(r, 1), fp) })
+			},
+		)
+		_check := func() any { if (alTruthy(bad) || (alTruthy(need) && (!alTruthy(own)))) { return func() any { panic(alCat("unproven x64 FP feature in ", nm)) }() }; return true }()
+		marked := func() any {
+			if alTruthy(own) {
+				return xaAirMkFn(
+					nm,
+					xaAirFnParams(fn),
+					xaAirFnRets(fn),
+					xaAirFnEffects(fn),
+					xaAirFnCaps(fn),
+					bs,
+					xaAirFnValtbl(fn),
+					xaAirFnValord(fn),
+					xaAirFnBlkidx(fn),
+					alCons([]any{"fpre", "avx2-fma"}, xaAirFnAttrs(fn)),
+				)
+			} else {
+				return fn
+			}
+		}()
+		if (mask == 0) {
+			return marked
+		} else {
+			return xaAirOptRebuildFn(marked, xaBeX64FpxRewriteBlocks(bs, 0, fn, []any{"avx2-fma", "f16c"}, 1, nil))
+		}
 	}
 }
 

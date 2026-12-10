@@ -1,4 +1,4 @@
-// [Alien pure view (go) | 160 fns, 0 structs | 0 effectful]
+// [Alien pure view (go) | 161 fns, 0 structs | 0 effectful]
 package alien
 
 // Alien semantics helpers used below
@@ -3267,16 +3267,12 @@ func xaAirLRegInstsVt(insts any, i any, n any, blkId any, valtbl any, valordRev 
 		return []any{valtbl, valordRev, vid}
 	} else {
 		ins := alVecRef(insts, i)
-		ia := func() any { if pairp(ins) { return alTail(ins) }; return nil }()
-		dsts := func() any { if pairp(ia) { return alHead(ia) }; return nil }()
+		dsts := xaAirInstDsts(ins)
 		if (dsts == nil) {
 			return xaAirLRegInstsVt(insts, alWrap((i + 1)), n, blkId, valtbl, valordRev, vid)
 		} else {
-			ib := func() any { if pairp(ia) { return alTail(ia) }; return nil }()
-			op := func() any { if pairp(ib) { return alHead(ib) }; return nil }()
-			ic := func() any { if pairp(ib) { return alTail(ib) }; return nil }()
-			id := func() any { if pairp(ic) { return alTail(ic) }; return nil }()
-			facts := func() any { if pairp(id) { return alHead(id) }; return nil }()
+			op := xaAirInstOp(ins)
+			facts := xaAirInstFacts(ins)
 			if (alTail(dsts) == nil) {
 				d := alHead(dsts)
 				dname := alHead(d)
@@ -3297,10 +3293,123 @@ func xaAirLRegInstsVt(insts any, i any, n any, blkId any, valtbl any, valordRev 
 	}
 }
 
-// Finalize raw lowered blocks into indexed AIR block records, attaching `loop-header` where needed and
-// building `valtbl`, `valord`, and `blkidx`.
-func xaAirLBuildBlksLoop(rawBlks any, blkId any, loophdr any, selfTgt any, blkAcc any, valtbl any, valordRev any, vid any, blkidx any) any {
-	if (rawBlks == nil) {
+// Unified in-place `!map` builder for `xa-air-l-build-blks-loop`: populates `valtbl` and `blkidx` with
+// `rt_fbip_map_put` and zero per-block helper tuple allocations.
+// local
+// !unique: valtbl: !map, blkidx: !map
+func xaAirLBuildBlksU(rawBlks any, blkId int64, loophdr any, selfTgt any, blkAcc any, bparams any, curB int64, insts any, i int64, ni int64, dsts any, iop any, ifacts any, valtbl map[any]any, valordRev any, vid int64, blkidx map[any]any) any {
+	if pairp(dsts) {
+		d := alHead(dsts)
+		return xaAirLBuildBlksU(
+			rawBlks,
+			blkId,
+			loophdr,
+			selfTgt,
+			blkAcc,
+			nil,
+			curB,
+			insts,
+			i,
+			ni,
+			alTail(dsts),
+			iop,
+			ifacts,
+			alPut(valtbl, alHead(d), []any{vid, alHead(alTail(d)), ifacts, curB, alWrap((i - 1)), iop}),
+			alCons(alHead(d), valordRev),
+			alWrap((vid + 1)),
+			blkidx,
+		)
+	} else if pairp(bparams) {
+		p := alHead(bparams)
+		return xaAirLBuildBlksU(
+			rawBlks,
+			blkId,
+			loophdr,
+			selfTgt,
+			blkAcc,
+			alTail(bparams),
+			curB,
+			insts,
+			i,
+			ni,
+			nil,
+			nil,
+			nil,
+			alPut(valtbl, alHead(p), []any{vid, alHead(alTail(p)), nth(2, p), curB, -1, "param"}),
+			alCons(alHead(p), valordRev),
+			alWrap((vid + 1)),
+			blkidx,
+		)
+	} else if (i < ni) {
+		ins := alVecRef(insts, i)
+		ds := xaAirInstDsts(ins)
+		if (ds == nil) {
+			return xaAirLBuildBlksU(
+				rawBlks,
+				blkId,
+				loophdr,
+				selfTgt,
+				blkAcc,
+				nil,
+				curB,
+				insts,
+				alWrap((i + 1)),
+				ni,
+				nil,
+				nil,
+				nil,
+				valtbl,
+				valordRev,
+				vid,
+				blkidx,
+			)
+		} else {
+			op := xaAirInstOp(ins)
+			facts := xaAirInstFacts(ins)
+			d0 := alHead(ds)
+			if (alTail(ds) == nil) {
+				return xaAirLBuildBlksU(
+					rawBlks,
+					blkId,
+					loophdr,
+					selfTgt,
+					blkAcc,
+					nil,
+					curB,
+					insts,
+					alWrap((i + 1)),
+					ni,
+					nil,
+					nil,
+					nil,
+					alPut(valtbl, alHead(d0), []any{vid, alHead(alTail(d0)), facts, curB, i, op}),
+					alCons(alHead(d0), valordRev),
+					alWrap((vid + 1)),
+					blkidx,
+				)
+			} else {
+				return xaAirLBuildBlksU(
+					rawBlks,
+					blkId,
+					loophdr,
+					selfTgt,
+					blkAcc,
+					nil,
+					curB,
+					insts,
+					alWrap((i + 1)),
+					ni,
+					ds,
+					op,
+					facts,
+					valtbl,
+					valordRev,
+					vid,
+					blkidx,
+				)
+			}
+		}
+	} else if (rawBlks == nil) {
 		return []any{reverse(blkAcc), valtbl, reverse(valordRev), blkidx}
 	} else {
 		rb := alHead(rawBlks)
@@ -3309,34 +3418,56 @@ func xaAirLBuildBlksLoop(rawBlks any, blkId any, loophdr any, selfTgt any, blkAc
 		r3 := func() any { if pairp(r2) { return alTail(r2) }; return nil }()
 		r4 := func() any { if pairp(r3) { return alTail(r3) }; return nil }()
 		bname := func() any { if pairp(rb) { return alHead(rb) }; return nil }()
-		bparams := func() any { if pairp(r1) { return alHead(r1) }; return nil }()
+		bps := func() any { if pairp(r1) { return alHead(r1) }; return nil }()
 		instsVec := xaAirListToVec(func() any { if pairp(r2) { return alHead(r2) }; return nil }())
 		term := func() any { if pairp(r3) { return alHead(r3) }; return nil }()
 		battrs0 := alHead(r4)
 		battrs := func() any { if (alTruthy(loophdr) && alEqual(bname, selfTgt)) { return alCons("loop-header", battrs0) }; return battrs0 }()
-		blk := xaAirMkBlk(blkId, bname, bparams, instsVec, term, battrs)
-		nblkidx := alPut(blkidx, bname, blkId)
-		instN := alLen(instsVec)
-		sti := func() any {
-			if (bparams == nil) {
-				return xaAirLRegInstsVt(instsVec, 0, instN, blkId, valtbl, valordRev, vid)
-			} else {
-				stp := xaAirLRegParamsVt(bparams, blkId, valtbl, valordRev, vid)
-				return xaAirLRegInstsVt(instsVec, 0, instN, blkId, alHead(stp), alHead(alTail(stp)), nth(2, stp))
-			}
-		}()
-		return xaAirLBuildBlksLoop(
+		blk := xaAirMkBlk(blkId, bname, bps, instsVec, term, battrs)
+		return xaAirLBuildBlksU(
 			alTail(rawBlks),
 			alWrap((blkId + 1)),
 			loophdr,
 			selfTgt,
 			alCons(blk, blkAcc),
-			nth(0, sti),
-			nth(1, sti),
-			nth(2, sti),
-			nblkidx,
+			bps,
+			blkId,
+			instsVec,
+			0,
+			alLen(instsVec),
+			nil,
+			nil,
+			nil,
+			valtbl,
+			valordRev,
+			vid,
+			alPut(blkidx, bname, blkId),
 		)
 	}
+}
+
+// Finalize raw lowered blocks into indexed AIR block records, attaching `loop-header` where needed and
+// building `valtbl`, `valord`, and `blkidx`.
+func xaAirLBuildBlksLoop(rawBlks any, blkId any, loophdr any, selfTgt any, blkAcc any, valtbl any, valordRev any, vid any, blkidx any) any {
+	return xaAirLBuildBlksU(
+		rawBlks,
+		blkId,
+		loophdr,
+		selfTgt,
+		blkAcc,
+		nil,
+		blkId,
+		nil,
+		0,
+		0,
+		nil,
+		nil,
+		nil,
+		func() any { if (alLen(valtbl) == 0) { return map[any]any{} }; return xaAirCopyToUmap(mapKeys(valtbl), valtbl, map[any]any{}) }(),
+		valordRev,
+		vid,
+		func() any { if (alLen(blkidx) == 0) { return map[any]any{} }; return xaAirCopyToUmap(mapKeys(blkidx), blkidx, map[any]any{}) }(),
+	)
 }
 
 // Populate an identity lexical environment and reserved-name set from a function's SSA parameter specs.

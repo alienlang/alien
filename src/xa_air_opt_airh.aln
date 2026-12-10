@@ -474,19 +474,12 @@
     (let* ((orig (vec-ref insts i))
            (ins0 (if (fx= (map-len subst) 0) orig (xa-air-opt-subst-inst orig subst)))
            (sub-chg (not (eq ins0 orig)))
-           ;; One air-inst spine walk: op, dsts, args, facts, src and attrs are all read per instruction here.
-           (ia (if (pairp ins0) (cdr ins0) nil))
-           (dsts (if (pairp ia) (car ia) nil))
-           (ib (if (pairp ia) (cdr ia) nil))
-           (op (if (pairp ib) (car ib) nil))
-           (ic (if (pairp ib) (cdr ib) nil))
-           (args (if (pairp ic) (car ic) nil))
-           (id (if (pairp ic) (cdr ic) nil))
-           (facts0 (if (pairp id) (car id) nil))
-           (ie (if (pairp id) (cdr id) nil))
-           (isrc (if (pairp ie) (car ie) nil))
-           (ig (if (pairp ie) (cdr ie) nil))
-           (attrs (if (pairp ig) (car ig) nil))
+           (dsts (xa-air-inst-dsts ins0))
+           (op (xa-air-inst-op ins0))
+           (args (xa-air-inst-args ins0))
+           (facts0 (xa-air-inst-facts ins0))
+           (isrc (xa-air-inst-src ins0))
+           (attrs (xa-air-inst-attrs ins0))
            (opstr (if (stringp op) op (str op)))
            (d0 (if (pairp dsts) (xa-air-v-dst-name (car dsts)) nil))
            (is-ce (and (null has-ce) (equal opstr "h.catch.enter")))
@@ -964,23 +957,16 @@
 ;; only predecessors whose edge is live (`live-m`), so a cascade of joins left with one live edge folds in one walk;
 ;; reusable check results still intersect every CFG predecessor, as they must dominate until cfold drops dead edges.
 ;; A single snapshot per block contains exit facts, checks, integer metadata and the optional pre-catch state.
-(def- xa-air-opt-h-facts-rpo-loop (rpo (blocks vec) preds-m in-edges-m rpo-num idom lh-pfacts exit-m cond-m carcdr-m subst blks-m live-m)
+(def- xa-air-opt-h-facts-rpo-loop (rpo (blocks vec) preds-m in-edges-m rpo-num idom lh-pfacts exit-m cond-m carcdr-m subst (blks-m !map) live-m)
   (if (null rpo)
     (list subst blks-m)
     (let* ((b (car rpo))
            (blk (vec-ref blocks b))
-           ;; One air-blk spine walk: name, params, insts, term and attrs are all read for every block here.
-           (ba (if (pairp blk) (cdr blk) nil))
-           (bb (if (pairp ba) (cdr ba) nil))
-           (bname (if (pairp bb) (car bb) nil))
-           (bc (if (pairp bb) (cdr bb) nil))
-           (bparams0 (if (pairp bc) (car bc) nil))
-           (bd (if (pairp bc) (cdr bc) nil))
-           (insts (if (pairp bd) (car bd) nil))
-           (be (if (pairp bd) (cdr bd) nil))
-           (term0 (if (pairp be) (car be) nil))
-           (bf (if (pairp be) (cdr be) nil))
-           (battrs (if (pairp bf) (car bf) nil))
+           (bname (xa-air-blk-name blk))
+           (bparams0 (xa-air-blk-params blk))
+           (insts (xa-air-blk-insts blk))
+           (term0 (xa-air-blk-term blk))
+           (battrs (xa-air-blk-attrs blk))
            (lpm (if (null lh-pfacts) nil (get lh-pfacts b)))
            (ap (if (or (null lpm) (null bparams0))
                  (cons bparams0 nil)
@@ -1079,17 +1065,15 @@
            (ncarcdr (car (cdr ir10)))
            (nterm (xa-air-opt-subst-term term0 nsubst))
            (bchg (or pchg ichg (not (eq nterm term0))))
-           (nblks-m (if bchg
-                      (put blks-m b
-                        (xa-air-mk-blk b bname bparams ninsts nterm battrs))
-                      blks-m))
            (nlive (if dead-p
                     (put live-m b 'none)
                     (let ((ls (xa-air-opt-h-decided-succ nterm ncond)))
                       (if (null ls) live-m (put live-m b ls))))))
       (xa-air-opt-h-facts-rpo-loop (cdr rpo) blocks preds-m in-edges-m rpo-num idom lh-pfacts
         (put exit-m b (vec efm echk (cons ecint eshr1) (if has-ce (car ir8) nil) (if has-ce (car ir9) nil)))
-        ncond ncarcdr nsubst nblks-m nlive))))
+        ncond ncarcdr nsubst
+        (if bchg (put blks-m b (xa-air-mk-blk b bname bparams ninsts nterm battrs)) blks-m)
+        nlive))))
 
 ;; Overlays a sparse map of modified blocks onto the original block vector to build the updated vector.
 (def xa-air-opt-h-merge-blks (blocks b nb blks-m acc)
@@ -1099,8 +1083,8 @@
       (xa-air-opt-h-merge-blks blocks (fx+ b 1) nb blks-m
         (cons (if (null nb1) (vec-ref blocks b) nb1) acc)))))
 
-;; Builds succs, preds, and in-edges for AIR-H facts, skipping instruction scans when no handler block exists.
-(def xa-air-opt-h-cfg-loop (blocks b nb blkidx has-hnd succs-m preds-m in-edges-m)
+;; Builds succs, preds, and in-edges for AIR-H facts using in-place `!map`s, skipping instruction scans without handlers.
+(def xa-air-opt-h-cfg-loop (blocks b nb blkidx has-hnd (succs-m !map) (preds-m !map) (in-edges-m !map))
   (if (fx>= b nb)
     (list succs-m preds-m in-edges-m)
     (let* ((blk (vec-ref blocks b))
@@ -1114,8 +1098,8 @@
            (succs (xa-air-v-edges-to-succs alledges nil)))
       (xa-air-opt-h-cfg-loop blocks (fx+ b 1) nb blkidx has-hnd
         (put succs-m b succs)
-        (xa-air-v-add-preds b succs preds-m)
-        (xa-air-v-add-in-edges b alledges in-edges-m)))))
+        (xa-air-opt-add-preds-u b succs preds-m)
+        (xa-air-opt-add-in-edges-u b alledges in-edges-m)))))
 
 ;; Checks in O(B) whether any reachable block has a backedge (predecessor with RPO rank >= block's rank).
 (def xa-air-opt-h-any-backedge-p (rpo preds-m rpo-num)
@@ -1161,7 +1145,9 @@
          (in-edges-m (nth 2 hcfg))
          (has-loop (xa-air-opt-h-any-backedge-p rpo preds-m rpo-num))
          (idom (if has-loop
-                 (xa-air-v-compute-idom-loop rpo preds-m (put (map) 0 0) (xa-air-opt-rn-map rpo rpo-num))
+                 (if (i64-vecp rpo-num)
+                   (xa-air-opt-idom-dense rpo preds-m nb rpo-num)
+                   (xa-air-v-compute-idom-loop rpo preds-m (put (map) 0 0) (xa-air-opt-rn-map rpo rpo-num)))
                  (map)))
          (lhs (if has-loop (xa-air-opt-h-find-lh-bparams rpo blocks preds-m in-edges-m rpo-num nil) nil))
          (lh-pfacts (if (null lhs) nil (xa-air-opt-h-lh-fixpoint lhs rpo blocks preds-m in-edges-m rpo-num idom (map) 3)))
@@ -1287,19 +1273,12 @@
   (if (fx>= i n)
     (list (if chg (xa-air-list-to-vec (reverse acc)) insts) cval-m cb1-m chg)
     (let* ((ins (vec-ref insts i))
-           ;; One air-inst spine walk: op, dsts, args, facts, src and attrs are all read per instruction here.
-           (ia (if (pairp ins) (cdr ins) nil))
-           (dsts (if (pairp ia) (car ia) nil))
-           (ib (if (pairp ia) (cdr ia) nil))
-           (op (if (pairp ib) (car ib) nil))
-           (ic (if (pairp ib) (cdr ib) nil))
-           (args (if (pairp ic) (car ic) nil))
-           (id (if (pairp ic) (cdr ic) nil))
-           (facts (if (pairp id) (car id) nil))
-           (ie (if (pairp id) (cdr id) nil))
-           (src (if (pairp ie) (car ie) nil))
-           (ig (if (pairp ie) (cdr ie) nil))
-           (attrs (if (pairp ig) (car ig) nil))
+           (dsts (xa-air-inst-dsts ins))
+           (op (xa-air-inst-op ins))
+           (args (xa-air-inst-args ins))
+           (facts (xa-air-inst-facts ins))
+           (src (xa-air-inst-src ins))
+           (attrs (xa-air-inst-attrs ins))
            (opstr (if (stringp op) op (str op)))
            (d0 (if (pairp dsts) (xa-air-v-dst-name (car dsts)) nil)))
       (cond
@@ -2254,7 +2233,7 @@
         (t (xa-air-opt-h-mkbs nrets nil nil))))))
 
 ;; Seeds GFP with all-true booleans for every local fn with at least one return.
-(def xa-air-opt-h-fn-slot-fix-init (funcs acc)
+(def xa-air-opt-h-fn-slot-fix-init (funcs (acc !map)) -> !map
   (if (null funcs)
     acc
     (let* ((fn (car funcs))
@@ -2263,7 +2242,7 @@
         (if (fx<= nrets 0) acc (put acc (xa-air-fn-name fn) (xa-air-opt-h-mkbs nrets t nil)))))))
 
 ;; One GFP sweep: recomputes every fn's per-slot fix bool list using `prev-map` for tailcall lookups.
-(def xa-air-opt-h-fn-slot-fix-iter (funcs acc chg prev-map)
+(def xa-air-opt-h-fn-slot-fix-iter (funcs (acc !map) chg prev-map)
   (if (null funcs)
     (cons acc chg)
     (let* ((fn (car funcs))
@@ -2659,7 +2638,9 @@
       (let* ((devirt-fns (xa-air-opt-h-tc-devirt-fns-loop funcs funcs cand-map nil nil))
              (cand-map2 (if (eq devirt-fns funcs) cand-map
                           (xa-air-opt-h-inline-update-cands funcs devirt-fns data-kinds rets-map cand-map)))
-             (fix-m1 (xa-air-opt-h-fn-slot-fix-build devirt-fns))
+             (fix-m1 (if (xa-air-opt-h-mv-cands-p (map-keys cand-map2) cand-map2)
+                       (xa-air-opt-h-fn-slot-fix-build (xa-air-opt-h-filter-mv-fns devirt-fns nil))
+                       (map)))
              (pass1 (xa-air-opt-h-inline-fns-loop devirt-fns devirt-fns cand-map2 fix-m1 nil nil)))
         (if (eq pass1 devirt-fns)
           pass1
@@ -2668,7 +2649,9 @@
                             (xa-air-opt-h-tc-devirt-fns-loop pass1 pass1 cand-p1 nil nil)))
                  (cand-map3 (if (eq devirt2 pass1) cand-p1
                               (xa-air-opt-h-inline-update-cands pass1 devirt2 data-kinds rets-map cand-p1)))
-                 (fix-m2 (xa-air-opt-h-fn-slot-fix-build devirt2)))
+                 (fix-m2 (if (xa-air-opt-h-mv-cands-p (map-keys cand-map3) cand-map3)
+                           (xa-air-opt-h-fn-slot-fix-build (xa-air-opt-h-filter-mv-fns devirt2 nil))
+                           (map))))
             (if (fx= (map-len cand-map3) 0)
               devirt2
               (xa-air-opt-h-inline-fns-loop devirt2 devirt2 cand-map3 fix-m2 nil nil))))))))

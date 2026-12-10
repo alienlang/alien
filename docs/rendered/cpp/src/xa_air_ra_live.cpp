@@ -1,4 +1,4 @@
-// [Alien pure view (cpp) | 215 fns, 0 structs | 0 effectful]
+// [Alien pure view (cpp) | 230 fns, 0 structs | 0 effectful]
 
 #include <any>
 #include <cstddef>
@@ -231,6 +231,24 @@ template <typename F1, typename F2> inline auto al_if(bool c, F1&& a, F2&& b) {
   }
 }
 inline int64_t al_fx_wrap(uint64_t u) { return static_cast<int64_t>(u << 3) >> 3; }
+template <typename A, typename B> inline auto al_div(const A& a, const B& b) {
+  using DA = std::decay_t<A>; using DB = std::decay_t<B>;
+  if constexpr (std::is_floating_point_v<DA> && std::is_floating_point_v<DB>) {
+    return static_cast<double>(a) / static_cast<double>(b);
+  } else if constexpr (std::is_integral_v<DA> && !std::is_same_v<DA, bool> && std::is_integral_v<DB> && !std::is_same_v<DB, bool>) {
+    const int64_t x = static_cast<int64_t>(a), y = static_cast<int64_t>(b);
+    if (y == 0) throw std::runtime_error("division by zero");
+    if (x == (-9223372036854775807LL - 1) && y == -1) return static_cast<int64_t>(-9223372036854775807LL - 1);
+    const int64_t q = x / y, r = x % y;
+    return (r != 0 && ((x < 0) != (y < 0))) ? (q - 1) : q;
+  } else { (void)a; (void)b; return AlVal{}; }
+}
+template <typename A, typename B> inline auto al_fx_div(const A& a, const B& b) {
+  using DA = std::decay_t<A>; using DB = std::decay_t<B>;
+  if constexpr (std::is_integral_v<DA> && !std::is_same_v<DA, bool> && std::is_integral_v<DB> && !std::is_same_v<DB, bool>) {
+    return al_fx_wrap(static_cast<uint64_t>(al_div(a, b)));
+  } else { return al_div(a, b); }
+}
 template <typename A, typename B> inline auto al_shl(const A& a, const B& b) {
   using DA = std::decay_t<A>; using DB = std::decay_t<B>;
   if constexpr (std::is_integral_v<DA> && !std::is_same_v<DA, bool> && std::is_integral_v<DB> && !std::is_same_v<DB, bool>) {
@@ -2723,9 +2741,526 @@ template <typename C> inline auto al_reverse(const C& xs) {
   ));
 }
 
-/// Top-level liveness entry point dispatching to 60-bit, 120-bit, or 240-bit bitmask solvers before falling back
-/// to sorted integer sets; returns `(live-in live-out iters truncated-p has-arena-p)`. A bitmask solver keeps its
-/// in-place state vector within 4000 slots (larger vectors leave the nursery, where every in-place update copies).
+/// Sets bit `v` in `(nw+1)`-word `!i64-vec` `bv` (slot `nw` marks out-of-range); returns updated `bv`.
+// local
+// !unique: bv: !i64-vec, -> !i64-vec
+[[nodiscard]] std::vector<int64_t> xa_air_ra_bmn_set(std::vector<int64_t> bv, auto v, int64_t nw, int64_t lim) {
+  if ((!al_is_int(v)) || (v < int64_t{0}) || (v >= lim)) {
+    return al_vec_set(bv, nw, int64_t{1});
+  } else {
+    const auto w = al_fx_div(v, int64_t{60});
+    const auto b = al_fx_sub(v, al_fx_mul(w, int64_t{60}));
+    return al_vec_set(bv, w, (al_vec_ref(bv, w) | al_shl(int64_t{1}, b)));
+  }
+}
+
+/// Fused single-function `!i64-vec` block use/def scanner (keeps both `uv` and `dv` uniquely owned without borrows).
+// local
+// !unique: uv: !i64-vec, dv: !i64-vec
+[[nodiscard]] AlVal xa_air_ra_liv_bmn_blk_ud(auto minsts, int64_t i, int64_t n, int64_t nw, int64_t lim, auto uops, auto dops, std::vector<int64_t> uv, std::vector<int64_t> dv, auto has_a) {
+  if (al_is_pair(uops)) {
+    const auto v = al_at_c<1>(al_head(uops));
+    if ((!al_is_int(v)) || (v < int64_t{0}) || (v >= lim)) {
+      return xa_air_ra_liv_bmn_blk_ud(
+        minsts,
+        i,
+        n,
+        nw,
+        lim,
+        al_tail(uops),
+        dops,
+        al_vec_set(uv, nw, int64_t{1}),
+        dv,
+        has_a
+      );
+    } else {
+      const auto w = al_fx_div(v, int64_t{60});
+      const auto bit = al_shl(int64_t{1}, al_fx_sub(v, al_fx_mul(w, int64_t{60})));
+      return xa_air_ra_liv_bmn_blk_ud(
+        minsts,
+        i,
+        n,
+        nw,
+        lim,
+        al_tail(uops),
+        dops,
+        al_if(((al_vec_ref(dv, w) & bit) == int64_t{0}), [&]() { return al_vec_set(uv, w, (al_vec_ref(uv, w) | bit)); }, [&]() { return uv; }),
+        dv,
+        has_a
+      );
+    }
+  } else if (al_is_pair(dops)) {
+    return xa_air_ra_liv_bmn_blk_ud(
+      minsts,
+      i,
+      n,
+      nw,
+      lim,
+      nullptr,
+      al_tail(dops),
+      uv,
+      xa_air_ra_bmn_set(dv, al_at_c<1>(al_head(dops)), nw, lim),
+      has_a
+    );
+  } else if (i >= n) {
+    if ((al_vec_ref(uv, nw) == int64_t{0}) && (al_vec_ref(dv, nw) == int64_t{0})) {
+      return al_list(uv, dv, has_a);
+    } else {
+      return nullptr;
+    }
+  } else {
+    const auto mi = al_vec_ref(minsts, i);
+    return xa_air_ra_liv_bmn_blk_ud(
+      minsts,
+      al_fx_add(i, int64_t{1}),
+      n,
+      nw,
+      lim,
+      al_at_c<1>(mi),
+      al_at_c<2>(mi),
+      uv,
+      dv,
+      al_or(has_a, [&]() -> AlVal { return (!((al_at_c<4>(mi) & int64_t{16}) == int64_t{0})); })
+    );
+  }
+}
+
+/// Encodes vreg list `xs` into an `(nw+1)`-word `!i64-vec` (slot `nw` flags OOB).
+// local
+// !unique: bv: !i64-vec, -> !i64-vec
+[[nodiscard]] std::vector<int64_t> xa_air_ra_bmn_from_list(auto xs, int64_t nw, int64_t lim, std::vector<int64_t> bv) {
+  if (al_is_null(xs)) {
+    return bv;
+  } else {
+    return xa_air_ra_bmn_from_list(
+      al_tail(xs),
+      nw,
+      lim,
+      xa_air_ra_bmn_set(bv, al_head(xs), nw, lim)
+    );
+  }
+}
+
+/// Encodes edge-copy source vreg IDs into `(nw+1)`-word `!i64-vec` `bv` (slot `nw` flags OOB).
+// local
+// !unique: bv: !i64-vec, -> !i64-vec
+[[nodiscard]] std::vector<int64_t> xa_air_ra_liv_bmn_ec_srcs(auto pairs, int64_t nw, int64_t lim, std::vector<int64_t> bv) {
+  if (al_is_null(pairs)) {
+    return bv;
+  } else {
+    return xa_air_ra_liv_bmn_ec_srcs(
+      al_tail(pairs),
+      nw,
+      lim,
+      xa_air_ra_bmn_set(bv, al_tail(al_head(pairs)), nw, lim)
+    );
+  }
+}
+
+/// Bitwise-ORs `nw` words of `b` into `!i64-vec` `a`.
+// local
+// !unique: a: !i64-vec, -> !i64-vec
+[[nodiscard]] std::vector<int64_t> xa_air_ra_bmn_or_into(int64_t w, int64_t nw, std::vector<int64_t> a, auto b) {
+  if (w >= nw) {
+    return a;
+  } else {
+    return xa_air_ra_bmn_or_into(
+      al_fx_add(w, int64_t{1}),
+      nw,
+      al_vec_set(a, w, (al_vec_ref(a, w) | al_vec_ref(b, w))),
+      b
+    );
+  }
+}
+
+/// Builds a per-successor assoc list of `nw`-word edge-copy source `i64-vec`s, or nil on out-of-range.
+// local
+[[nodiscard]] AlVal xa_air_ra_liv_bmn_ec_map(auto ecs, int64_t nw, int64_t lim, auto ec_map) {
+  if (al_is_null(ecs)) {
+    if (al_is_null(ec_map)) {
+      return std::vector<AlVal>{};
+    } else {
+      return ec_map;
+    }
+  } else {
+    const auto e = al_head(ecs);
+    const auto sbid = al_nth(int64_t{0}, e);
+    const std::vector<int64_t> srcs = xa_air_ra_liv_bmn_ec_srcs(
+      al_nth(int64_t{1}, e),
+      nw,
+      lim,
+      al_i64_vec_make(al_fx_add(nw, int64_t{1}), int64_t{0})
+    ); // !unique
+    if (!(al_vec_ref(srcs, nw) == int64_t{0})) {
+      return nullptr;
+    } else {
+      const auto prev = al_if(al_is_vec(ec_map), [&]() { return nullptr; }, [&]() { return xa_air_ra_alist_get_int(sbid, ec_map); });
+      const auto merged = al_if(al_is_null(prev), [&]() { return srcs; }, [&]() { return xa_air_ra_bmn_or_into(int64_t{0}, nw, srcs, prev); });
+      return xa_air_ra_liv_bmn_ec_map(
+        al_tail(ecs),
+        nw,
+        lim,
+        xa_air_ra_alist_put_int(
+          sbid,
+          merged,
+          al_if(al_is_vec(ec_map), [&]() { return nullptr; }, [&]() { return ec_map; }),
+          nullptr
+        )
+      );
+    }
+  }
+}
+
+/// Precomputes `nw`-word bitmask tables and arena presence across all blocks.
+// local
+[[nodiscard]] AlVal xa_air_ra_liv_bmn_pre(auto blks, int64_t i, int64_t nblks, int64_t nw, int64_t lim, auto use_acc, auto def_acc, auto param_acc, auto ec_acc, auto has_a) {
+  if (i >= nblks) {
+    return al_list(
+      xa_air_list_to_vec(al_reverse(use_acc)),
+      xa_air_list_to_vec(al_reverse(def_acc)),
+      xa_air_list_to_vec(al_reverse(param_acc)),
+      xa_air_list_to_vec(al_reverse(ec_acc)),
+      has_a
+    );
+  } else {
+    const auto blk = al_vec_ref(blks, i);
+    const auto minsts = al_at_c<4>(blk);
+    const auto ud = xa_air_ra_liv_bmn_blk_ud(
+      minsts,
+      int64_t{0},
+      al_len(minsts),
+      nw,
+      lim,
+      nullptr,
+      nullptr,
+      al_i64_vec_make(al_fx_add(nw, int64_t{1}), int64_t{0}),
+      al_i64_vec_make(al_fx_add(nw, int64_t{1}), int64_t{0}),
+      has_a
+    );
+    if (al_is_null(ud)) {
+      return nullptr;
+    } else {
+      const auto p_bm = xa_air_ra_bmn_from_list(
+        al_at_c<3>(blk),
+        nw,
+        lim,
+        al_i64_vec_make(al_fx_add(nw, int64_t{1}), int64_t{0})
+      );
+      if (!(al_vec_ref(p_bm, nw) == int64_t{0})) {
+        return nullptr;
+      } else {
+        const auto ec_map = xa_air_ra_liv_bmn_ec_map(al_at_c<6>(blk), nw, lim, nullptr);
+        if (al_is_null(ec_map)) {
+          return nullptr;
+        } else {
+          return xa_air_ra_liv_bmn_pre(
+            blks,
+            al_fx_add(i, int64_t{1}),
+            nblks,
+            nw,
+            lim,
+            al_cons(al_nth(int64_t{0}, ud), use_acc),
+            al_cons(al_nth(int64_t{1}, ud), def_acc),
+            al_cons(p_bm, param_acc),
+            al_cons(ec_map, ec_acc),
+            al_nth(int64_t{2}, ud)
+          );
+        }
+      }
+    }
+  }
+}
+
+/// Zeros `nw` scratch words starting at `scr` in `!i64-vec` `st`.
+// local
+// !unique: st: !i64-vec, -> !i64-vec
+[[nodiscard]] std::vector<int64_t> xa_air_ra_liv_bmn_zero(int64_t j, int64_t nw, int64_t scr, std::vector<int64_t> st) {
+  if (j >= nw) {
+    return st;
+  } else {
+    return xa_air_ra_liv_bmn_zero(
+      al_fx_add(j, int64_t{1}),
+      nw,
+      scr,
+      al_vec_set(st, al_fx_add(scr, j), int64_t{0})
+    );
+  }
+}
+
+/// ORs one successor's `(live-in(s) & ~param(s)) | ec(b->s)` into scratch `[scr, scr + nw)`.
+// local
+// !unique: st: !i64-vec, -> !i64-vec
+[[nodiscard]] std::vector<int64_t> xa_air_ra_liv_bmn_or_succ(int64_t j, int64_t nw, int64_t sbase, int64_t scr, auto sp, auto ec, std::vector<int64_t> st) {
+  if (j >= nw) {
+    return st;
+  } else {
+    const auto e = (xa_air_ra_bm_andnot(al_vec_ref(st, al_fx_add(sbase, j)), al_vec_ref(sp, j)) | al_if(al_is_null(ec), [&]() { return int64_t{0}; }, [&]() { return al_vec_ref(ec, j); }));
+    const auto cur = al_vec_ref(st, al_fx_add(scr, j));
+    const auto nv = (cur | e);
+    return xa_air_ra_liv_bmn_or_succ(
+      al_fx_add(j, int64_t{1}),
+      nw,
+      sbase,
+      scr,
+      sp,
+      ec,
+      al_if((nv == cur), [&]() { return st; }, [&]() { return al_vec_set(st, al_fx_add(scr, j), nv); })
+    );
+  }
+}
+
+/// Accumulates `nw`-word live-out over successors `succs` into scratch `[scr, scr + nw)`.
+// local
+// !unique: st: !i64-vec, -> !i64-vec
+[[nodiscard]] std::vector<int64_t> xa_air_ra_liv_bmn_out(auto succs, int64_t n, int64_t nw, int64_t scr, auto param_vec, auto ec_map, std::vector<int64_t> st) {
+  if (al_is_null(succs)) {
+    return st;
+  } else {
+    const auto s = al_head(succs);
+    if ((s >= int64_t{0}) && (s < n)) {
+      const auto sp = al_vec_ref(param_vec, s);
+      const auto ec = al_if(al_is_vec(ec_map), [&]() { return nullptr; }, [&]() { return xa_air_ra_alist_get_int(s, ec_map); });
+      return xa_air_ra_liv_bmn_out(
+        al_tail(succs),
+        n,
+        nw,
+        scr,
+        param_vec,
+        ec_map,
+        xa_air_ra_liv_bmn_or_succ(int64_t{0}, nw, al_fx_mul(nw, s), scr, sp, ec, st)
+      );
+    } else {
+      return xa_air_ra_liv_bmn_out(al_tail(succs), n, nw, scr, param_vec, ec_map, st);
+    }
+  }
+}
+
+/// Commits scratch live-out and recomputes live-in for block `bid`, setting `st[scr]` to 1 iff live-in changed.
+// local
+// !unique: st: !i64-vec, -> !i64-vec
+[[nodiscard]] std::vector<int64_t> xa_air_ra_liv_bmn_commit(int64_t j, int64_t nw, int64_t ib, int64_t ob, int64_t scr, auto uv, auto dv, int64_t chg, std::vector<int64_t> st) {
+  if (j >= nw) {
+    return al_vec_set(st, scr, chg);
+  } else {
+    const auto no = al_vec_ref(st, al_fx_add(scr, j));
+    const auto ni = (al_vec_ref(uv, j) | xa_air_ra_bm_andnot(no, al_vec_ref(dv, j)));
+    const auto oi = al_vec_ref(st, al_fx_add(ib, j));
+    const auto oo = al_vec_ref(st, al_fx_add(ob, j));
+    const std::vector<int64_t> st1 = al_if((no == oo), [&]() { return st; }, [&]() { return al_vec_set(st, al_fx_add(ob, j), no); }); // !unique
+    const std::vector<int64_t> st2 = al_if((ni == oi), [&]() { return st1; }, [&]() { return al_vec_set(st1, al_fx_add(ib, j), ni); }); // !unique
+    return xa_air_ra_liv_bmn_commit(
+      al_fx_add(j, int64_t{1}),
+      nw,
+      ib,
+      ob,
+      scr,
+      uv,
+      dv,
+      ((ni == oi) ? chg : int64_t{1}),
+      st2
+    );
+  }
+}
+
+/// General `nw`-word FIFO worklist liveness solver (same termination/truncation contract as 60/120/240-bit solvers).
+// local
+// !unique: st: !i64-vec
+[[nodiscard]] AlVal xa_air_ra_liv_bmn_wl(auto q, auto wl, int64_t k, int64_t e, auto cx, std::vector<int64_t> st, int64_t iters) {
+  const auto blks = al_at_c<0>(cx);
+  const auto n = al_at_c<1>(cx);
+  const auto nw = al_at_c<2>(cx);
+  const auto fbase = al_at_c<3>(cx);
+  const auto scr = al_at_c<4>(cx);
+  const auto pv = al_at_c<9>(cx);
+  const auto max_iters = al_at_c<10>(cx);
+  if (k < e) {
+    const auto b = al_vec_ref(pv, al_fx_add(al_fx_mul(int64_t{2}, n), k));
+    if (wl >= int64_t{0}) {
+      const auto bit = al_shl(int64_t{1}, b);
+      if ((wl & bit) == int64_t{0}) {
+        return xa_air_ra_liv_bmn_wl(
+          xa_air_ra_q_push(b, q),
+          (wl | bit),
+          al_fx_add(k, int64_t{1}),
+          e,
+          cx,
+          st,
+          iters
+        );
+      } else {
+        return xa_air_ra_liv_bmn_wl(q, wl, al_fx_add(k, int64_t{1}), e, cx, st, iters);
+      }
+    } else if (al_vec_ref(st, al_fx_add(fbase, b)) == int64_t{0}) {
+      return xa_air_ra_liv_bmn_wl(
+        xa_air_ra_q_push(b, q),
+        wl,
+        al_fx_add(k, int64_t{1}),
+        e,
+        cx,
+        al_vec_set(st, al_fx_add(fbase, b), int64_t{1}),
+        iters
+      );
+    } else {
+      return xa_air_ra_liv_bmn_wl(q, wl, al_fx_add(k, int64_t{1}), e, cx, st, iters);
+    }
+  } else if (al_truthy(xa_air_ra_q_empty_p(q))) {
+    return al_list(st, iters, nullptr);
+  } else if ((max_iters > int64_t{0}) && (iters >= max_iters)) {
+    return al_list(st, iters, true);
+  } else {
+    const auto pop = xa_air_ra_q_pop(q);
+    const auto bid = al_head(pop);
+    const auto q1 = al_tail(pop);
+    const std::vector<int64_t> st1 = al_if((wl < int64_t{0}), [&]() { return al_vec_set(st, al_fx_add(fbase, bid), int64_t{0}); }, [&]() { return st; }); // !unique
+    const std::vector<int64_t> st2 = xa_air_ra_liv_bmn_out(
+      al_at_c<5>(al_vec_ref(blks, bid)),
+      n,
+      nw,
+      scr,
+      al_at_c<7>(cx),
+      al_vec_ref(al_at_c<8>(cx), bid),
+      xa_air_ra_liv_bmn_zero(int64_t{0}, nw, scr, st1)
+    ); // !unique
+    const auto ib = al_fx_mul(nw, bid);
+    const auto ob = al_fx_add(al_fx_mul(nw, n), ib);
+    const std::vector<int64_t> st3 = xa_air_ra_liv_bmn_commit(
+      int64_t{0},
+      nw,
+      ib,
+      ob,
+      scr,
+      al_vec_ref(al_at_c<5>(cx), bid),
+      al_vec_ref(al_at_c<6>(cx), bid),
+      int64_t{0},
+      st2
+    ); // !unique
+    const auto chg = al_vec_ref(st3, scr);
+    const auto wl1 = al_if((wl < int64_t{0}), [&]() { return wl; }, [&]() { return xa_air_ra_bm_andnot(wl, al_shl(int64_t{1}, bid)); });
+    if (chg == int64_t{0}) {
+      return xa_air_ra_liv_bmn_wl(
+        q1,
+        wl1,
+        int64_t{0},
+        int64_t{0},
+        cx,
+        st3,
+        al_fx_add(iters, int64_t{1})
+      );
+    } else {
+      return xa_air_ra_liv_bmn_wl(
+        q1,
+        wl1,
+        xa_air_ra_lp_start(pv, bid),
+        al_vec_ref(pv, bid),
+        cx,
+        st3,
+        al_fx_add(iters, int64_t{1})
+      );
+    }
+  }
+}
+
+/// Decodes `nw` words at `[k, k + nw)` into a reversed ascending integer list.
+// local
+[[nodiscard]] AlVal xa_air_ra_liv_bmn_dec_words(auto st, int64_t k, int64_t w, int64_t nw, auto acc) {
+  if (w >= nw) {
+    return acc;
+  } else {
+    return xa_air_ra_liv_bmn_dec_words(
+      st,
+      k,
+      al_fx_add(w, int64_t{1}),
+      nw,
+      xa_air_ra_bm_to_list_rev(
+        al_vec_ref(st, al_fx_add(k, w)),
+        al_fx_mul(int64_t{60}, w),
+        acc
+      )
+    );
+  }
+}
+
+/// Decodes `nw`-word sets of blocks `[i, n)` at word base `base` into canonical ascending integer-set lists.
+// local
+[[nodiscard]] AlVal xa_air_ra_liv_bmn_decode(auto st, int64_t base, int64_t nw, int64_t i, int64_t n, auto acc) {
+  if (i >= n) {
+    return xa_air_list_to_vec(al_reverse(acc));
+  } else {
+    return xa_air_ra_liv_bmn_decode(
+      st,
+      base,
+      nw,
+      al_fx_add(i, int64_t{1}),
+      n,
+      al_cons(al_reverse(xa_air_ra_liv_bmn_dec_words(
+        st,
+        al_fx_add(base, al_fx_mul(nw, i)),
+        int64_t{0},
+        nw,
+        nullptr
+      )), acc)
+    );
+  }
+}
+
+/// General `nw`-word bitmask liveness driver for `240 < nv <= 2400` when state size fits within 4000 slots.
+// local
+[[nodiscard]] AlVal xa_air_ra_liveness_bmn(auto mfn, auto blks, int64_t nblks, int64_t nw, auto order, auto max_iters) {
+  const auto lim = al_fx_mul(int64_t{60}, nw);
+  const auto pre = xa_air_ra_liv_bmn_pre(
+    blks,
+    int64_t{0},
+    nblks,
+    nw,
+    lim,
+    nullptr,
+    nullptr,
+    nullptr,
+    nullptr,
+    nullptr
+  );
+  if (al_is_null(pre)) {
+    return xa_air_ra_liveness_general(mfn, order, max_iters);
+  } else {
+    const auto front = al_reverse(order);
+    const auto wl = xa_air_ra_liv_st_wl(front, nblks);
+    const auto eff = al_if((al_is_int(max_iters) && (max_iters > int64_t{0})), [&]() { return max_iters; }, [&]() { return al_fx_mul(nblks, int64_t{32}); });
+    const auto fbase = al_fx_mul(al_fx_mul(int64_t{2}, nw), nblks);
+    const auto cx = std::vector<AlVal>{
+      blks,
+      nblks,
+      nw,
+      fbase,
+      al_fx_add(fbase, nblks),
+      al_nth(int64_t{0}, pre),
+      al_nth(int64_t{1}, pre),
+      al_nth(int64_t{2}, pre),
+      al_nth(int64_t{3}, pre),
+      xa_air_ra_liv_preds_pv(blks, nblks),
+      eff,
+    };
+    const auto res = xa_air_ra_liv_bmn_wl(
+      al_cons(front, nullptr),
+      wl,
+      int64_t{0},
+      int64_t{0},
+      cx,
+      xa_air_ra_liv_st_new(front, wl, nw, nblks),
+      int64_t{0}
+    );
+    const auto st = al_nth(int64_t{0}, res);
+    return al_list(
+      xa_air_ra_liv_bmn_decode(st, int64_t{0}, nw, int64_t{0}, nblks, nullptr),
+      xa_air_ra_liv_bmn_decode(st, al_fx_mul(nw, nblks), nw, int64_t{0}, nblks, nullptr),
+      al_nth(int64_t{1}, res),
+      al_nth(int64_t{2}, res),
+      al_nth(int64_t{4}, pre)
+    );
+  }
+}
+
+/// Top-level liveness entry point dispatching to 60-bit, 120-bit, 240-bit, or general W-word bitmask solvers before
+/// falling back to sorted integer sets; returns `(live-in live-out iters truncated-p has-arena-p)`.
 [[nodiscard]] AlVal xa_air_ra_liveness(auto mfn, auto order, auto max_iters) {
   const auto blks = al_at_c<3>(mfn);
   const auto nblks = al_len(blks);
@@ -2795,6 +3330,24 @@ template <typename C> inline auto al_reverse(const C& xs) {
       xa_air_ra_liv_bm4_precompute,
       xa_air_ra_liv_bm4_wl_loop,
       xa_air_ra_liv_bm4_decode
+    );
+  } else if ((nv <= int64_t{2400}) &&
+    al_truthy([&]() -> AlVal {
+      const auto nw = al_fx_div(al_fx_add(nv, int64_t{59}), int64_t{60});
+      return al_and(
+        (al_fx_add(al_fx_add(al_fx_mul(al_fx_mul(int64_t{2}, nw), nblks), nblks), nw) <= int64_t{4000}),
+        [&]() -> AlVal {
+          return xa_air_ra_liv_vregs_lim_ok_p(vregs, int64_t{0}, nv, al_fx_mul(int64_t{60}, nw));
+        }
+      );
+    }())) {
+    return xa_air_ra_liveness_bmn(
+      mfn,
+      blks,
+      nblks,
+      al_fx_div(al_fx_add(nv, int64_t{59}), int64_t{60}),
+      order,
+      max_iters
     );
   } else {
     return xa_air_ra_liveness_general(mfn, order, max_iters);

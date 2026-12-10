@@ -459,6 +459,8 @@ inline bool al_string_eq_at(const std::string& s, int64_t pos, const std::string
 [[nodiscard]] AlVal xa_be_x64_lv_rw_setcc(auto ins, auto rem, auto o0, auto out, auto out_lives, auto lbl_to_bid, auto live_in_m, auto call_arity_m, auto ret_mask);
 [[nodiscard]] AlVal xa_be_x64_lv_rw_mov(auto ins, auto rem, auto o0, auto o0_op, auto l0, auto out, auto out_lives, auto lbl_to_bid, auto live_in_m, auto call_arity_m, auto ret_mask);
 [[nodiscard]] AlVal xa_be_x64_lv_rw_mov_subst(auto o0, auto o0_op, auto r, auto s);
+[[nodiscard]] AlVal xa_be_x64_ddb_bfs(auto blks, auto nb, auto l2b, auto work, AlMap reach);
+[[nodiscard]] AlVal xa_be_x64_ddb_bfs_ins(auto rev_ins, auto ft_p, auto ft_id, auto blks, auto nb, auto l2b, auto work, AlMap reach);
 [[nodiscard]] AlVal xa_be_x64_dss_any_dead_p(auto xs, auto gc_floor, auto safe_slot_min, auto used_m);
 [[nodiscard]] AlVal xa_be_x64_list_longer_p(auto xs, auto n);
 [[nodiscard]] AlVal xa_be_x64_ret_body(auto xs, auto k, auto acc);
@@ -5199,10 +5201,12 @@ inline bool al_string_eq_at(const std::string& s, int64_t pos, const std::string
   }
 }
 
-/// Seed BFS worklist and reachable set with entry block 0 plus all non-local/data-ref/address-taken root blocks.
-[[nodiscard]] AlVal xa_be_x64_ddb_seed(auto blks, auto i, auto nb, auto root_m, auto work, auto reach) {
+/// Seed BFS worklist and reachable `!map` with entry block 0 plus all non-local/data-ref/address-taken root blocks,
+/// then run `xa-be-x64-ddb-bfs` directly to keep `reach` uniquely owned (`!map`).
+// !unique: reach: !map
+[[nodiscard]] AlVal xa_be_x64_ddb_seed(auto blks, auto i, auto nb, auto root_m, auto l2b, auto work, AlMap reach) {
   if (i >= nb) {
-    return al_cons(work, reach);
+    return xa_be_x64_ddb_bfs(blks, nb, l2b, work, reach);
   } else {
     const auto b = al_vec_ref(blks, i);
     if ((i == int64_t{0}) || al_truthy(xa_be_x64_ddb_root_lbls_p(al_at_c<1>(b), root_m))) {
@@ -5211,19 +5215,47 @@ inline bool al_string_eq_at(const std::string& s, int64_t pos, const std::string
         al_fx_add(i, int64_t{1}),
         nb,
         root_m,
+        l2b,
         al_cons(i, work),
         al_put(reach, i, true)
       );
     } else {
-      return xa_be_x64_ddb_seed(blks, al_fx_add(i, int64_t{1}), nb, root_m, work, reach);
+      return xa_be_x64_ddb_seed(blks, al_fx_add(i, int64_t{1}), nb, root_m, l2b, work, reach);
     }
   }
 }
 
-/// Push all unseen local branch/jump targets from block instruction list `rev-ins` onto BFS `work` and `reach`.
-[[nodiscard]] AlVal xa_be_x64_ddb_push_tgts(auto rev_ins, auto l2b, auto work, auto reach) {
+/// Iterative BFS over local CFG edges computing the exact `!map` of reachable block ids.
+// !unique: reach: !map
+[[nodiscard]] AlVal xa_be_x64_ddb_bfs(auto blks, auto nb, auto l2b, auto work, AlMap reach) {
+  if (al_is_null(work)) {
+    return reach;
+  } else {
+    const auto bid = al_head(work);
+    const auto b = al_vec_ref(blks, bid);
+    return xa_be_x64_ddb_bfs_ins(
+      al_at_c<2>(b),
+      al_at_c<3>(b),
+      al_fx_add(bid, int64_t{1}),
+      blks,
+      nb,
+      l2b,
+      al_tail(work),
+      reach
+    );
+  }
+}
+
+/// Walks one block's reversed instructions pushing unseen local branch/jump targets onto BFS `work` and `!map` `reach`.
+// local
+// !unique: reach: !map
+[[nodiscard]] AlVal xa_be_x64_ddb_bfs_ins(auto rev_ins, auto ft_p, auto ft_id, auto blks, auto nb, auto l2b, auto work, AlMap reach) {
   if (al_is_null(rev_ins)) {
-    return al_cons(work, reach);
+    if (al_truthy(ft_p) && (ft_id < nb) && (!(al_has(reach, ft_id)))) {
+      return xa_be_x64_ddb_bfs(blks, nb, l2b, al_cons(ft_id, work), al_put(reach, ft_id, true));
+    } else {
+      return xa_be_x64_ddb_bfs(blks, nb, l2b, work, reach);
+    }
   } else {
     const auto ins = al_head(rev_ins);
     const auto op = al_head(ins);
@@ -5238,33 +5270,18 @@ inline bool al_string_eq_at(const std::string& s, int64_t pos, const std::string
     }();
     const auto tbid = al_if(al_is_null(tgt), [&]() { return nullptr; }, [&]() { return al_get(l2b, tgt); });
     if ((!al_is_null(tbid)) && (!(al_has(reach, tbid)))) {
-      return xa_be_x64_ddb_push_tgts(
+      return xa_be_x64_ddb_bfs_ins(
         al_tail(rev_ins),
+        ft_p,
+        ft_id,
+        blks,
+        nb,
         l2b,
         al_cons(tbid, work),
         al_put(reach, tbid, true)
       );
     } else {
-      return xa_be_x64_ddb_push_tgts(al_tail(rev_ins), l2b, work, reach);
-    }
-  }
-}
-
-/// Iterative BFS over local CFG edges computing the exact map of reachable block ids.
-[[nodiscard]] AlVal xa_be_x64_ddb_bfs(auto blks, auto nb, auto l2b, auto work, auto reach) {
-  if (al_is_null(work)) {
-    return reach;
-  } else {
-    const auto bid = al_head(work);
-    const auto b = al_vec_ref(blks, bid);
-    const auto r1 = xa_be_x64_ddb_push_tgts(al_at_c<2>(b), l2b, al_tail(work), reach);
-    const auto w1 = al_head(r1);
-    const auto rc1 = al_tail(r1);
-    const auto ft_id = al_fx_add(bid, int64_t{1});
-    if (al_truthy(al_at_c<3>(b)) && (ft_id < nb) && (!(al_has(rc1, ft_id)))) {
-      return xa_be_x64_ddb_bfs(blks, nb, l2b, al_cons(ft_id, w1), al_put(rc1, ft_id, true));
-    } else {
-      return xa_be_x64_ddb_bfs(blks, nb, l2b, w1, rc1);
+      return xa_be_x64_ddb_bfs_ins(al_tail(rev_ins), ft_p, ft_id, blks, nb, l2b, work, reach);
     }
   }
 }
@@ -5434,8 +5451,7 @@ inline bool al_string_eq_at(const std::string& s, int64_t pos, const std::string
       } else {
         const auto blks = xa_air_list_to_vec(blks_raw);
         const auto nb = al_len(blks);
-        const auto sd = xa_be_x64_ddb_seed(blks, int64_t{0}, nb, al_nth(int64_t{1}, idx), nullptr, AlMap{});
-        const auto reach = xa_be_x64_ddb_bfs(blks, nb, l2b, al_head(sd), al_tail(sd));
+        const auto reach = xa_be_x64_ddb_seed(blks, int64_t{0}, nb, al_nth(int64_t{1}, idx), l2b, nullptr, {});
         if (al_len(reach) == nb) {
           return ir1;
         } else {

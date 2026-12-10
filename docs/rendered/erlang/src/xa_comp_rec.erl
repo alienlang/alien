@@ -1,6 +1,6 @@
-% [Alien pure view (erlang) | 155 fns, 0 structs | 0 effectful]
+% [Alien pure view (erlang) | 160 fns, 0 structs | 0 effectful]
 -module(alien_mod).
--export([xa_rec_head_name/1, xa_rec_type_p/1, xa_rec_unique_p/1, xa_rec_key_byte_ok_p/1, xa_rec_key_chars_ok_p/2, xa_rec_kw_name/1, xa_rec_sym_is_p/2, xa_rec_str_lt/2, xa_rec_str_lt_at/3, xa_rec_insert_field/3, xa_rec_malformed/1, xa_rec_parse_field/1, xa_rec_parse_open_tail/1, xa_rec_push_field/2, xa_rec_parse_items/3, xa_rec_parse/1, xa_rec_p_fields/1, xa_rec_p_open/1, xa_rec_p_row/1, xa_rec_depth_lim/0, xa_rec_chk_depth/1, xa_rec_field_keys/2, xa_rec_join_keys/2, xa_rec_low_sym/1, xa_rec_tparam_p/2, xa_rec_canon_sym/2, xa_rec_canon/3, xa_rec_low_sym_or/1, xa_rec_canon_list/4, xa_rec_canon_fields/4, xa_rec_canon_rec/3, xa_rec_code/2, xa_typ_rec_code_p/1, xa_typ_map_like_p/1, xa_rec_code_canon/1, xa_rec_rd_delim_p/1, xa_rec_rd_tok_end/3, xa_rec_rd_bar_end/3, xa_rec_rd_int_p/2, xa_rec_rd_atom/1, xa_rec_rd_token/3, xa_rec_rd_loop/5, xa_rec_code_tree/1, xa_rec_field_code/1, xa_rec_len_names/2, xa_rec_fnv32_loop/3, xa_rec_fnv32/1, xa_rec_hex_digit/1, xa_rec_hex8/3, xa_rec_default_pred_name/1, xa_rec_pred_name/2, xa_rec_field_guard/3, xa_rec_field_read/3, xa_rec_guard_fields/8, xa_rec_nonnil_code_p/1, xa_rec_exact_guard/3, xa_rec_exact_count/3, xa_rec_mono_get/2, xa_rec_field_of/2, xa_rec_code_parse/1, xa_rec_code_fields/1, xa_rec_code_open_p/1, xa_rec_guard_ast/4, xa_rec_pred_call/3, xa_rec_codes_push/2, xa_rec_codes_push_list/2, xa_rec_codes_push_fields/2, xa_rec_codes_close/2, xa_rec_sig_codes/3, xa_rec_insert_str/3, xa_rec_sort_strs/2, xa_rec_assign_names/4, xa_rec_unique_name/3, xa_rec_pred_frecs/5, xa_rec_cmod_add_preds/1, xa_rec_len_occs/2, xa_rec_len_occs_loop/2, xa_rec_roles_push/2, xa_rec_list_last/1, xa_rec_chk_row_roles/4, xa_rec_forms_use_p/1, xa_rec_forms_use_loop/2, xa_rec_kw_lit_p/1, xa_rec_kw_put_p/2, xa_rec_chk_decl_name/1, xa_rec_raw_field_types/1, xa_rec_raw_field_types_loop/2, xa_rec_sort_raw/1, xa_rec_sort_raw_list/2, xa_rec_sort_raw_fields/2, xa_rec_sort_raw_params/2, xa_rec_collect_aliases/2, xa_rec_alias_entry/3, xa_rec_hdr_params/2, xa_rec_refine_target/2, xa_rec_refine_target_loop/3, xa_rec_palias_p/1, xa_rec_palias_app/2, xa_rec_zip_env/3, xa_rec_psubst/2, xa_rec_psubst_list/3, xa_rec_strip_ref/3, xa_rec_strip_ref_core/3, xa_rec_strip_ref_items/4, xa_rec_rf_var/1, xa_rec_refine_fields/9, xa_rec_refine_one/8, xa_rec_refine_pred/7, xa_rec_ref_scan_p/1, xa_rec_ref_scan_loop/2, xa_rec_ref_scan_items/2, xa_rec_param_guard_refine/3, xa_rec_cw_k_p/1, xa_rec_cw_fkind/1, xa_rec_cw_fkind_nonopt/1, xa_rec_cw_fields/1, xa_rec_cw_fields_loop/2, xa_rec_cw_val_ok_p/2, xa_rec_cw_ent/2, xa_rec_cw_field/2, xa_rec_cw_lit_fields_ok_p/2, xa_rec_cw_lit_keys_in_p/2, xa_rec_cw_lit_sat_p/2, xa_rec_cw_sat_p/2, xa_rec_cw_join_any/2, xa_rec_cw_qkey/1, xa_rec_cw_bi_frame/3, xa_rec_cw_lit_keys/2, xa_rec_cw_lit_kind/3, xa_rec_cw_put_kind/4, xa_rec_cw_drop_ent/3, xa_rec_cw_get_kind/4, xa_rec_cw_step/3, xa_rec_cw_fields_memo/2, xa_rec_cw_memo_fill/2, xa_cwh_plain_kind/0, xa_cwh_plain_k_p/1, xa_cwh_sat_p/2, xa_cwh_elig/5, xa_cwh_elig_p/2, xa_cwh_guards/3, xa_cwh_zip_guards/3, xa_cwh_note/3, xa_cwh_merge/10, xa_cwh_pass/7, xa_cwh_solve/5, xa_cwh_iter/9, xa_cwh_prune/5, xa_cwh_keep/3, xa_cwh_seeds/5, xa_cwh_seed_params/7, xa_cwh_apply_defs/4, xa_cwh_map_facts/3, xa_cwh_wrap_plain/3, xa_cwh_wrap_plain_loop/3]).
+-export([xa_rec_head_name/1, xa_rec_type_p/1, xa_rec_unique_p/1, xa_rec_key_byte_ok_p/1, xa_rec_key_chars_ok_p/2, xa_rec_kw_name/1, xa_rec_sym_is_p/2, xa_rec_str_lt/2, xa_rec_str_lt_at/3, xa_rec_insert_field/3, xa_rec_malformed/1, xa_rec_parse_field/1, xa_rec_parse_open_tail/1, xa_rec_push_field/2, xa_rec_parse_items/3, xa_rec_parse/1, xa_rec_p_fields/1, xa_rec_p_open/1, xa_rec_p_row/1, xa_rec_depth_lim/0, xa_rec_chk_depth/1, xa_rec_field_keys/2, xa_rec_join_keys/2, xa_rec_low_sym/1, xa_rec_tparam_p/2, xa_rec_canon_sym/2, xa_rec_canon/3, xa_rec_low_sym_or/1, xa_rec_canon_list/4, xa_rec_canon_fields/4, xa_rec_canon_rec/3, xa_rec_code/2, xa_typ_rec_code_p/1, xa_typ_map_like_p/1, xa_rec_code_canon/1, xa_rec_rd_delim_p/1, xa_rec_rd_tok_end/3, xa_rec_rd_bar_end/3, xa_rec_rd_int_p/2, xa_rec_rd_atom/1, xa_rec_rd_token/3, xa_rec_rd_loop/5, xa_rec_code_tree/1, xa_rec_field_code/1, xa_rec_len_names/2, xa_rec_fnv32_loop/3, xa_rec_fnv32/1, xa_rec_hex_digit/1, xa_rec_hex8/3, xa_rec_default_pred_name/1, xa_rec_pred_name/2, xa_rec_field_guard/3, xa_rec_field_read/3, xa_rec_guard_fields/8, xa_rec_nonnil_code_p/1, xa_rec_exact_guard/3, xa_rec_exact_count/3, xa_rec_mono_get/2, xa_rec_field_of/2, xa_rec_code_parse/1, xa_rec_code_fields/1, xa_rec_code_open_p/1, xa_rec_guard_ast/4, xa_rec_pred_call/3, xa_rec_codes_push/2, xa_rec_codes_push_list/2, xa_rec_codes_push_fields/2, xa_rec_codes_close/2, xa_rec_sig_codes/3, xa_rec_insert_str/3, xa_rec_sort_strs/2, xa_rec_assign_names/4, xa_rec_unique_name/3, xa_rec_pred_frecs/5, xa_rec_cmod_add_preds/1, xa_rec_len_occs/2, xa_rec_len_occs_loop/2, xa_rec_roles_push/2, xa_rec_list_last/1, xa_rec_chk_row_roles/4, xa_rec_forms_use_p/1, xa_rec_forms_use_loop/2, xa_rec_kw_lit_p/1, xa_rec_kw_put_p/2, xa_rec_chk_decl_name/1, xa_rec_raw_field_types/1, xa_rec_raw_field_types_loop/2, xa_rec_sort_raw/1, xa_rec_sort_raw_list/2, xa_rec_sort_raw_fields/2, xa_rec_sort_raw_params/2, xa_rec_collect_aliases/2, xa_rec_alias_entry/3, xa_rec_hdr_params/2, xa_rec_refine_target/2, xa_rec_refine_target_loop/3, xa_rec_palias_p/1, xa_rec_palias_app/2, xa_rec_zip_env/3, xa_rec_psubst/2, xa_rec_psubst_list/3, xa_rec_strip_ref/3, xa_rec_strip_ref_core/3, xa_rec_strip_ref_items/4, xa_rec_rf_var/1, xa_rec_refine_fields/9, xa_rec_refine_one/8, xa_rec_refine_pred/7, xa_rec_ref_scan_p/1, xa_rec_ref_scan_loop/2, xa_rec_ref_scan_items/2, xa_rec_param_guard_refine/3, xa_rec_cw_k_p/1, xa_rec_cw_fkind/1, xa_rec_cw_fkind_nonopt/1, xa_rec_cw_fields/1, xa_rec_cw_fields_loop/2, xa_rec_cw_val_ok_p/2, xa_rec_cw_ent/2, xa_rec_cw_field/2, xa_rec_cw_lit_fields_ok_p/2, xa_rec_cw_lit_keys_in_p/2, xa_rec_cw_lit_sat_p/2, xa_rec_cw_sat_p/2, xa_rec_cw_join_any/2, xa_rec_cw_qkey/1, xa_rec_cw_bi_frame/3, xa_rec_cw_lit_keys/2, xa_rec_cw_lit_kind/3, xa_rec_cw_put_kind/4, xa_rec_cw_drop_ent/3, xa_rec_cw_get_kind/4, xa_rec_cw_step/3, xa_rec_cw_fields_memo/2, xa_rec_cw_memo_fill/2, xa_cwh_plain_kind/0, xa_cwh_plain_k_p/1, xa_cwh_sat_p/2, xa_cwh_elig/5, xa_cwh_elig_p/2, xa_cwh_guards/3, xa_cwh_zip_guards/3, xa_cwh_note/3, xa_cwh_merge/10, xa_cwh_pass/7, xa_cwh_solve/5, xa_cwh_prune/5, xa_cwh_keep/3, xa_cwh_seeds/5, xa_cwh_seed_params/7, xa_cwh_apply_defs/4, xa_cwh_map_facts/3, xa_cwh_wrap_plain/3, xa_cwh_wrap_plain_loop/3]).
 
 %% Lowercased head name of a record type form (`"record"`, `"!record"` or the Wave-T18 borrow `"&record"`), else nil, so callers can test a raw
 %% annotation without parsing it.
@@ -2005,9 +2005,10 @@ xa_cwh_merge(Rs, Ps, Oks, Fresh, Ks, Hs, N, Racc, Pacc, Oacc) ->
             )
     end.
 
-%% One closed-world walk under hypotheses `hyps` (the return-kind fixpoint, then the final scan), returning its
-%% `(ctx . body-kinds)`; `ir` is xa-air-l-cw-infer-defs of `defs`.
-xa_cwh_pass(Defs, Sqs, Ir, Cands, FnSigs, Elig, Hyps) ->
+%% One closed-world walk under hypotheses `hyps`, returning `(list sr ctx1 logs)` so `xa-cwh-solve` can reuse the base
+%% pass's converged return kinds, caller graph, and logs for incremental hypothesis iterations.
+% local
+xa_cwh_pass_raw(Defs, Sqs, Ir, Cands, FnSigs, Elig, Hyps) ->
     Names = al_cdr(Ir),
     Bottoms = xa_air_l_cw_bot_kinds(Names, #{}),
     Eh = al_cons(Elig, Hyps),
@@ -2036,31 +2037,156 @@ xa_cwh_pass(Defs, Sqs, Ir, Cands, FnSigs, Elig, Hyps) ->
         #{},
         #{}
     ]),
-    case al_null(al_cdr(Fx)) of
+    Sr = case al_null(al_cdr(Fx)) of
         true -> xa_air_l_cw_scan_defs(Defs, Sqs, Sctx, #{});
         false -> xa_air_l_cw_scan_logged(Defs, Sqs, al_car(Ir), al_cdr(Fx), Sctx, #{})
+    end,
+    [Sr, Ctx1, al_cdr(Fx)].
+
+%% One closed-world walk under hypotheses `hyps` (the return-kind fixpoint, then the final scan), returning its
+%% `(ctx . body-kinds)`; `ir` is xa-air-l-cw-infer-defs of `defs`.
+xa_cwh_pass(Defs, Sqs, Ir, Cands, FnSigs, Elig, Hyps) ->
+    al_nth(0, xa_cwh_pass_raw(Defs, Sqs, Ir, Cands, FnSigs, Elig, Hyps)).
+
+%% Seeds the backward BFS queue and seen set with every hypothesis target in `dm`, then runs `xa-cwh-aff-bfs`.
+% local
+% !unique: Seen: !map
+% -spec xa_cwh_aff_seed(any(), any(), any(), any(), map()) -> any().
+xa_cwh_aff_seed(Ks, Callers, Dm, Wl, Seen) ->
+    case (Ks =:= nil orelse Ks =:= []) of
+        true -> xa_cwh_aff_bfs(Wl, nil, Callers, Dm, Seen, Wl);
+        false ->
+            Nm = al_car(Ks),
+            case (al_truthy(xa_sb_has_p(Nm, Dm)) andalso (not maps:is_key(Nm, Seen))) of
+                true -> xa_cwh_aff_seed(al_cdr(Ks), Callers, Dm, al_cons(Nm, Wl), al_put(Seen, Nm, true));
+                false -> xa_cwh_aff_seed(al_cdr(Ks), Callers, Dm, Wl, Seen)
+            end
+    end.
+
+%% Backward BFS over caller graph `callers`: collects every inferred def in `dm` that is in `hyps` or transitively calls
+%% one, returning `(aff-list . aff-set)`.
+% local
+% !unique: Seen: !map
+% -spec xa_cwh_aff_bfs(any(), any(), any(), any(), map(), any()) -> any().
+xa_cwh_aff_bfs(Wl, CsRem, Callers, Dm, Seen, Acc) ->
+    case (is_list(CsRem) andalso CsRem =/= []) of
+        true -> C = al_car(CsRem),
+        case (al_truthy(xa_sb_has_p(C, Dm)) andalso (not maps:is_key(C, Seen))) of
+            true -> xa_cwh_aff_bfs(al_cons(C, Wl), al_cdr(CsRem), Callers, Dm, al_put(Seen, C, true), al_cons(C, Acc));
+            false -> xa_cwh_aff_bfs(Wl, al_cdr(CsRem), Callers, Dm, Seen, Acc)
+        end;
+        false -> case (Wl =:= nil orelse Wl =:= []) of
+            true -> al_cons(Acc, Seen);
+            false -> Nm = al_car(Wl),
+            Cs = xa_sb_get_val(Nm, Callers),
+            xa_cwh_aff_bfs(
+                al_cdr(Wl),
+                case (Cs =:= nil orelse Cs =:= []) of
+                    true -> nil;
+                    false -> maps:keys(Cs)
+                end,
+                Callers,
+                Dm,
+                Seen,
+                Acc
+            )
+        end
+    end.
+
+%% Resets return kinds of affected defs `xs` to `'bot` while leaving all unaffected entries of `rk` intact.
+% local
+xa_cwh_reset_rk(Xs, Rk) ->
+    case (Xs =:= nil orelse Xs =:= []) of
+        true -> Rk;
+        false -> xa_cwh_reset_rk(al_cdr(Xs), xa_sb_put(al_car(Xs), bot, Rk))
+    end.
+
+%% Incremental closed-world walk under `hyps`: re-runs `xa-air-l-cw-fix` only on the backward-reachable affected subset
+%% from `hyps` (reusing `base`'s converged return kinds, caller graph, memo caches, and logs for all unaffected defs).
+% local
+xa_cwh_pass_inc(Defs, Sqs, Ir, Cands, FnSigs, Elig, Hyps, Base) ->
+    Logs0 = al_nth(2, Base),
+    case (Logs0 =:= nil orelse Logs0 =:= []) of
+        true -> xa_cwh_pass(Defs, Sqs, Ir, Cands, FnSigs, Elig, Hyps);
+        false ->
+            Dm = al_car(Ir),
+            Names = al_cdr(Ir),
+            CtxB = al_nth(1, Base),
+            Rk0 = al_at(CtxB, 4),
+            Callers0 = al_at(CtxB, 5),
+            Bcache0 = al_at(CtxB, 8),
+            Rcache0 = al_at(CtxB, 9),
+            Aff = xa_cwh_aff_seed(maps:keys(Hyps), Callers0, Dm, nil, #{}),
+            AffList = al_car(Aff),
+            AffSet = al_cdr(Aff),
+            Eh = al_cons(Elig, Hyps),
+            case (AffList =:= nil orelse AffList =:= []) of
+                true ->
+                    Sctx = al_vec([
+                        Cands,
+                        FnSigs,
+                        xa_air_l_cw_init_proofs(maps:keys(Cands), Cands, #{}),
+                        #{},
+                        Rk0,
+                        #{},
+                        nil,
+                        nil,
+                        Bcache0,
+                        Rcache0,
+                        Eh,
+                        #{},
+                        #{}
+                    ]),
+                    xa_air_l_cw_scan_logged(Defs, Sqs, Dm, Logs0, Sctx, #{});
+                false ->
+                    RkSeed = xa_cwh_reset_rk(AffList, Rk0),
+                    Ctx0 = al_vec([Cands, FnSigs, #{}, #{}, RkSeed, Callers0, nil, nil, Bcache0, Rcache0, Eh, #{}, #{}]),
+                    Fx = xa_air_l_cw_fix(AffList, AffSet, Dm, Ctx0, al_wrap((al_wrap((8 * xa_list_len(Names))) + 64)), Logs0),
+                    Ctx1 = al_car(Fx),
+                    Sctx_1 = al_vec([
+                        Cands,
+                        FnSigs,
+                        xa_air_l_cw_init_proofs(maps:keys(Cands), Cands, #{}),
+                        #{},
+                        al_at(Ctx1, 4),
+                        #{},
+                        nil,
+                        nil,
+                        al_at(Ctx1, 8),
+                        al_at(Ctx1, 9),
+                        Eh,
+                        #{},
+                        #{}
+                    ]),
+                    case al_null(al_cdr(Fx)) of
+                        true -> xa_air_l_cw_scan_defs(Defs, Sqs, Sctx_1, #{});
+                        false -> xa_air_l_cw_scan_logged(Defs, Sqs, Dm, al_cdr(Fx), Sctx_1, #{})
+                    end
+            end
     end.
 
 %% Closed-world analysis with verified parameter kind hypotheses: the walk without hypotheses when no helper seeds one,
 %% else the first walk under which every remaining hypothesis holds (at most 5 rounds, then none).
 xa_cwh_solve(Defs, Sqs, Cands, FnSigs, Elig) ->
     Ir = xa_air_l_cw_infer_defs(Defs, Sqs, #{}, nil),
-    Sr0 = xa_cwh_pass(Defs, Sqs, Ir, Cands, FnSigs, Elig, #{}),
+    B0 = xa_cwh_pass_raw(Defs, Sqs, Ir, Cands, FnSigs, Elig, #{}),
+    Sr0 = al_nth(0, B0),
     Seeds = xa_cwh_seeds(Defs, Sqs, Elig, al_car(Sr0), #{}),
     case (al_len(Seeds) =:= 0) of
         true -> Sr0;
-        false -> xa_cwh_iter(Defs, Sqs, Ir, Cands, FnSigs, Elig, Seeds, Sr0, 0)
+        false -> xa_cwh_iter_inc(Defs, Sqs, Ir, Cands, FnSigs, Elig, Seeds, Sr0, B0, 0)
     end.
 
-%% Re-walk under `hyps` until no hypothesis fails; `sr0` is the walk without hypotheses.
-xa_cwh_iter(Defs, Sqs, Ir, Cands, FnSigs, Elig, Hyps, Sr0, Round) ->
-    Sr = xa_cwh_pass(Defs, Sqs, Ir, Cands, FnSigs, Elig, Hyps),
+%% Incremental re-walk under `hyps` until no hypothesis fails; `sr0`/`b0` hold the base walk without hypotheses.
+% local
+xa_cwh_iter_inc(Defs, Sqs, Ir, Cands, FnSigs, Elig, Hyps, Sr0, B0, Round) ->
+    Sr = xa_cwh_pass_inc(Defs, Sqs, Ir, Cands, FnSigs, Elig, Hyps, B0),
     Pr = xa_cwh_prune(maps:keys(Hyps), Hyps, al_at(al_car(Sr), 11), al_at(al_car(Sr), 3), nil),
     case (not al_truthy(al_cdr(Pr))) of
         true -> Sr;
         false -> case ((Round >= 4) orelse (al_len(al_car(Pr)) =:= 0)) of
             true -> Sr0;
-            false -> xa_cwh_iter(Defs, Sqs, Ir, Cands, FnSigs, Elig, al_car(Pr), Sr0, al_wrap((Round + 1)))
+            false -> xa_cwh_iter_inc(Defs, Sqs, Ir, Cands, FnSigs, Elig, al_car(Pr), Sr0, B0, al_wrap((Round + 1)))
         end
     end.
 

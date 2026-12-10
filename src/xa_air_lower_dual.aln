@@ -1005,15 +1005,15 @@
 
 ;; Extract the `(convs (params ...) (rets ...))` payload of an instruction or terminator's `(attr abi ...)` clause.
 (def xa-air-int-abi-attr (ins)
-  (if (not (pairp ins))
-    nil
-    (let* ((tag (car ins))
-           (attrs (cond
-                    ((eq tag 'air-inst) (xa-air-inst-attrs ins))
-                    ((eq tag 'air-term) (xa-air-term-attrs ins))
-                    (t nil)))
-           (av (if (null attrs) nil (xa-air-v-get-attr attrs "abi"))))
-      (if (and (pairp av) (pairp (cdr av))) (cdr av) nil))))
+  (let ((tag (cond ((vecp ins) (vec-ref ins 0)) ((pairp ins) (car ins)) (t nil))))
+    (if (null tag)
+      nil
+      (let* ((attrs (cond
+                      ((eq tag 'air-inst) (xa-air-inst-attrs ins))
+                      ((eq tag 'air-term) (xa-air-term-attrs ins))
+                      (t nil)))
+             (av (if (null attrs) nil (xa-air-v-get-attr attrs "abi"))))
+        (if (and (pairp av) (pairp (cdr av))) (cdr av) nil)))))
 
 ;; True when call instruction `ins` carries a `raw-mv` ABI clause.
 (def xa-air-int-call-raw-mv-p (ins)
@@ -1717,7 +1717,7 @@
            (e1 (xa-air-w13b-verify-abi-insts insts 0 (vec-len insts) fm)))
       (if (not (null e1)) e1
         (let* ((tm (xa-air-blk-term blk))
-               (top (if (pairp tm) (str (xa-air-term-op tm)) ""))
+               (top (if (not (null tm)) (str (xa-air-term-op tm)) ""))
                (e2 (if (or (equal top "tailcall") (equal top "tailcall.u"))
                      (xa-air-w13b-verify-abi-site tm (xa-air-term-args tm) nil fm)
                      nil)))

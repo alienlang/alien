@@ -924,7 +924,7 @@
         (cons (vec vid nm rep) acc)))))
 
 ;; Name -> vreg id map of the ordered variables `vars` (a later duplicate name keeps the later id).
-(def xa-air-ra-bridge-vmap-loop (vars vid vmap)
+(def xa-air-ra-bridge-vmap-loop (vars vid (vmap !map)) -> !map
   (if (null vars) vmap (xa-air-ra-bridge-vmap-loop (cdr vars) (fx+ vid 1) (put vmap (car vars) vid))))
 
 ;; AIR -> Mock-MIR Bridge (xa-air-ra-from-air-fn)
@@ -944,7 +944,7 @@
         (cons (vec vid nm rep) acc)))))
 
 ;; Maps every AIR block label name to its dense integer block ID.
-(def xa-air-ra-bridge-blk-map-loop (blocks i n bmap)
+(def xa-air-ra-bridge-blk-map-loop (blocks i n (bmap !map)) -> !map
   (if (fx>= i n)
     bmap
     (let* ((blk (xa-air-v-blk-at blocks i))
@@ -2015,25 +2015,29 @@
          (n (if (vecp blocks) (vec-len blocks) 0)))
     (if (or (fx< n 2) (not (xa-air-ra-tgt-cold-calls-p target)))
       air-fn
-      (let* ((bi (xa-air-ra-xc-blocks blocks 0 n (xa-air-ra-bridge-blk-map-loop blocks 0 n (map)) nil nil nil))
-             (pd (if (vec-ref bi 2) nil (xa-air-ra-xc-preds (vec-ref bi 0) 0 n (map) (map))))
-             (done (if (null pd) nil
-                     (xa-air-ra-xc-peel (xa-air-ra-xc-pick (cdr pd) nil t 0 n nil) (car pd) (cdr pd) (map))))
-             (cands (if (or (null done) (fx= (map-len done) n))
-                      (cons (map) 0)
-                      (xa-air-ra-xc-cands blocks 0 n (vec-ref bi 1) done
-                        (xa-air-ra-xc-reach (xa-air-ra-xc-pick nil done nil 0 n nil) (vec-ref bi 0) (map))
-                        (xa-air-ra-xc-bypass (vec-ref bi 0) (car pd) n done) (map) 0)))
-             (mk (if (fx= (map-len (car cands)) 0)
-                   cands
-                   (xa-air-ra-xc-gainers (map-keys (car cands)) blocks (vec-ref bi 0) done
-                     (cons (xa-air-ra-xc-region-defs blocks 0 n done (map)) (xa-air-fn-valtbl air-fn))
-                     (xa-air-list-to-vec (vec-ref bi 1)) (map) 0))))
-        (if (or (fx= (map-len (car mk)) 0) (fx> (cdr mk) 2))
+      (let* ((bi0 (xa-air-fn-blkidx air-fn))
+             (bmap (if (and (mapp bi0) (fx= (map-len bi0) n)) bi0 (xa-air-ra-bridge-blk-map-loop blocks 0 n (map)))))
+        (if (not (xa-air-opt-licm-has-retreat-p blocks 0 n bmap))
           air-fn
-          (xa-air-mk-fn (xa-air-fn-name air-fn) (xa-air-fn-params air-fn) (xa-air-fn-rets air-fn)
-            (xa-air-fn-effects air-fn) (xa-air-fn-caps air-fn) (xa-air-ra-xc-mark blocks 0 n (car mk) nil)
-            (xa-air-fn-valtbl air-fn) (xa-air-fn-valord air-fn) (xa-air-fn-blkidx air-fn) (xa-air-fn-attrs air-fn)))))))
+          (let* ((bi (xa-air-ra-xc-blocks blocks 0 n bmap nil nil nil))
+                 (pd (if (vec-ref bi 2) nil (xa-air-ra-xc-preds (vec-ref bi 0) 0 n (map) (map))))
+                 (done (if (null pd) nil
+                         (xa-air-ra-xc-peel (xa-air-ra-xc-pick (cdr pd) nil t 0 n nil) (car pd) (cdr pd) (map))))
+                 (cands (if (or (null done) (fx= (map-len done) n))
+                          (cons (map) 0)
+                          (xa-air-ra-xc-cands blocks 0 n (vec-ref bi 1) done
+                            (xa-air-ra-xc-reach (xa-air-ra-xc-pick nil done nil 0 n nil) (vec-ref bi 0) (map))
+                            (xa-air-ra-xc-bypass (vec-ref bi 0) (car pd) n done) (map) 0)))
+                 (mk (if (fx= (map-len (car cands)) 0)
+                       cands
+                       (xa-air-ra-xc-gainers (map-keys (car cands)) blocks (vec-ref bi 0) done
+                         (cons (xa-air-ra-xc-region-defs blocks 0 n done (map)) (xa-air-fn-valtbl air-fn))
+                         (xa-air-list-to-vec (vec-ref bi 1)) (map) 0))))
+            (if (or (fx= (map-len (car mk)) 0) (fx> (cdr mk) 2))
+              air-fn
+              (xa-air-mk-fn (xa-air-fn-name air-fn) (xa-air-fn-params air-fn) (xa-air-fn-rets air-fn)
+                (xa-air-fn-effects air-fn) (xa-air-fn-caps air-fn) (xa-air-ra-xc-mark blocks 0 n (car mk) nil)
+                (xa-air-fn-valtbl air-fn) (xa-air-fn-valord air-fn) (xa-air-fn-blkidx air-fn) (xa-air-fn-attrs air-fn)))))))))
 
 ;;; ----------------------------------------------------------------------------
 ;;; 3d. Loop-Aware Copy Coalescing (edge-copy partners weighted by loop depth)
@@ -2267,15 +2271,18 @@
 ;; register already used by another interval (its prologue save is paid anyway) is taken instead. Interval candidates
 ;; are tried in their pool order, so caller-saved registers still come first and call-free leaf functions gain no
 ;; saves; -1 when no candidate is free.
-(def xa-air-ra-lx-pick-free-cs (cands active rs s cm cx st vid)
+;; Free candidate register index for `iv`, taking `used` mask directly (zero `st` boxing).
+(def xa-air-ra-lx-pick-free-cs-u (cands active rs s cm cx (used i64) vid)
   (let* ((r (xa-air-ra-lx-pick-free cands active rs s cm (vec-ref cx 11) vid))
-         (used (vec-ref st 4))
          (bit (if (fx< r 0) 0 (fxshl 1 r))))
     (if (or (fx= bit 0) (not (fx= (fxand (vec-ref cx 10) bit) 0)) (not (fx= (fxand used bit) 0)))
       r
       (let ((r2 (xa-air-ra-lx-free-pass cands active rs s
                   (fxor cm (fx- -1 (xa-air-ra-bm-andnot used (vec-ref cx 10)))) nil vid)))
         (if (fx>= r2 0) r2 r)))))
+
+(def xa-air-ra-lx-pick-free-cs (cands active rs s cm cx st vid)
+  (xa-air-ra-lx-pick-free-cs-u cands active rs s cm cx (vec-ref st 4) vid))
 
 ;; True when the AIR-L instruction `op dsts args` is an `f64` constant (`(l.bitcast (type f64) (i bits))`) that one
 ;; register instruction rebuilds on `tname`, cheaper than a stack reload: `+0.0` (all bits clear, never `-0.0`) on both

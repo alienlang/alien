@@ -1,4 +1,4 @@
-% [Alien pure view (erlang) | 215 fns, 0 structs | 0 effectful]
+% [Alien pure view (erlang) | 230 fns, 0 structs | 0 effectful]
 -module(alien_mod).
 -export([xa_air_ra_liv_opnds_vids/2, xa_air_ra_liv_scan_use_opnds/4, xa_air_ra_liv_scan_def_opnds/3, xa_air_ra_liv_blk_ud_insts/7, xa_air_ra_memq_int/2, xa_air_ra_liv_small_uses/3, xa_air_ra_liv_small_defs/2, xa_air_ra_liv_small_ud_insts/5, xa_air_ra_liv_bs_scan_uses/5, xa_air_ra_liv_bs_scan_defs/4, xa_air_ra_liv_bs_ud_insts/8, xa_air_ra_liv_blk_ud/2, xa_air_ra_liv_ec_srcs/2, xa_air_ra_alist_get_int/2, xa_air_ra_alist_put_int/4, xa_air_ra_liv_ec_map_loop/2, xa_air_ra_lp_nsucc/4, xa_air_ra_lp_edges_succs/5, xa_air_ra_lp_edges/4, xa_air_ra_lp_dat/3, xa_air_ra_lp_ends/6, xa_air_ra_liv_preds_pv/2, xa_air_ra_lp_start/2, xa_air_ra_pa_new/1, xa_air_ra_pa_rep/3, xa_air_ra_pa_ref/2, xa_air_ra_pa_set/3, xa_air_ra_pa_to_vec/4, xa_air_ra_liv_precompute_loop/8, xa_air_ra_liv_wl_init/2, xa_air_ra_liv_q_push_pv/6, xa_air_ra_liv_compute_out/6, xa_air_ra_liv_wl_loop/13, xa_air_ra_liv_bm_scan_uses/3, xa_air_ra_liv_bm_scan_defs/2, xa_air_ra_liv_bm_blk_ud_insts/6, xa_air_ra_liv_bm_ec_srcs/2, xa_air_ra_liv_bm_ec_map_loop/2, xa_air_ra_liv_bm_precompute_loop/8, xa_air_ra_liv_st_wl/2, xa_air_ra_liv_bm_decode/5, xa_air_ra_liveness_general/3, xa_air_ra_liv_vregs_lim_ok_p/4, xa_air_ra_liv_bm2_scan_uses/5, xa_air_ra_liv_bm2_scan_defs/3, xa_air_ra_liv_bm2_blk_ud/8, xa_air_ra_bm2_from_list/3, xa_air_ra_liv_bm2_ec_srcs/3, xa_air_ra_liv_bm2_ec_map/2, xa_air_ra_liv_bm2_precompute/8, xa_air_ra_liv_bm2_decode/5, xa_air_ra_liv_bm4_scan_uses/9, xa_air_ra_liv_bm4_scan_defs/5, xa_air_ra_liv_bm4_blk_ud/12, xa_air_ra_bm4_from_list/5, xa_air_ra_liv_bm4_ec_srcs/5, xa_air_ra_liv_bm4_ec_map/2, xa_air_ra_liv_bm4_precompute/8, xa_air_ra_liv_bm4_decode/5, xa_air_ra_liveness_general_ha/4, xa_air_ra_liveness/3, xa_air_ra_iv_vid/1, xa_air_ra_iv_start/1, xa_air_ra_iv_xp/1, xa_air_ra_iv_ein/1, xa_air_ra_iv_eout/1, xa_air_ra_iv_ranges/1, xa_air_ra_iv_croot/1, xa_air_ra_iv_tied2/1, xa_air_ra_iv_class/1, xa_air_ra_ivinfo_ivs/1, xa_air_ra_ivinfo_flag_ranges/1, xa_air_ra_ivinfo_safepoints/1, xa_air_ra_ivinfo_calls/1, xa_air_ra_ivinfo_clobbers/1, xa_air_ra_ivinfo_arena_exits/1, xa_air_ra_ivinfo_blk_spans/1, xa_air_ra_ivinfo_flag_clobs/1, xa_air_ra_ivinfo_csps/1, xa_air_ra_ivinfo_soft/1, xa_air_ra_ivinfo_clob_map/1, xa_air_ra_arena_id_key/2, xa_air_ra_assign_arena_ids_insts/6, xa_air_ra_assign_arena_ids_blks/5, xa_air_ra_arena_blk_step/9, xa_air_ra_arena_prop_handlers/6, xa_air_ra_arena_prop_succs/8, xa_air_ra_arena_wl_loop/7, xa_air_ra_arena_stk_eq_p/2, xa_air_ra_arena_snap_conflict_p/4, xa_air_ra_arena_hsnap_conflict_blk/3, xa_air_ra_arena_succ_conflict_blk/4, xa_air_ra_arena_conflict_blk/6, xa_air_ra_arena_cfg_probe/1, xa_air_ra_compute_arena_cfg/2, xa_air_ra_compute_must_spill_loop/4, xa_air_ra_iv_extend_span/3, xa_air_ra_iv_note_start/3, xa_air_ra_iv_note_start_min/3, xa_air_ra_iv_note_start_vids/3, xa_air_ra_iv_extend_uses/5, xa_air_ra_iv_extend_defs/9, xa_air_ra_iv_mark_vids_arena/3, xa_air_ra_opnds_plain_p/1, xa_air_ra_walk_soft_uses/3, xa_air_ra_op_hint_kind/3, xa_air_ra_copy_op_p/1, xa_air_ra_iv_copy_hint/3, xa_air_ra_iv_walk_blks/26, xa_air_ra_iv_note_end/4, xa_air_ra_iv_note_end_vids/4, xa_air_ra_iv_note_end_uses/4, xa_air_ra_iv_note_end_max/4, xa_air_ra_iv_note_end_defs/4, xa_air_ra_iv_rev_insts/5, xa_air_ra_iv_rev_blks/7, xa_air_ra_xp_clob_poss/2, xa_air_ra_xp_positions/3, xa_air_ra_xp_drop_below/2, xa_air_ra_xp_kinds/5, xa_air_ra_xp_range_scan/7, xa_air_ra_xp_ranges/6, xa_air_ra_xp_context/4, xa_air_ra_csp_positions/4, xa_air_ra_csp_insts/5, xa_air_ra_allow_gc_spill_p/3, xa_air_ra_ec_partner_pairs/3, xa_air_ra_ec_partner_ecs/3, xa_air_ra_ec_partner_maps/4, xa_air_ra_rng_add/3, xa_air_ra_rng_open/3, xa_air_ra_rng_close/4, xa_air_ra_alist_del_int/3, xa_air_ra_lm_alist_to_map/2, xa_air_ra_lm_get/2, xa_air_ra_lm_put/4, xa_air_ra_lm_del/2, xa_air_ra_lm_keys_al/2, xa_air_ra_lm_keys/1, xa_air_ra_rngl_params/6, xa_air_ra_rngl_transfer/3, xa_air_ra_rngl_close_ins/7, xa_air_ra_rng_open_vids/3, xa_air_ra_rngl_boundary_fast/5, xa_air_ra_rngl_close_ins_fast/3, xa_air_ra_rngl_boundary/9, xa_air_ra_rngl_leftovers/6, xa_air_ra_rng_blks/7, xa_air_ra_rng_build/5, xa_air_ra_rngd_build/6, xa_air_ra_rng_join_dense/2, xa_air_ra_rng_union/3, xa_air_ra_lseg_take/3, xa_air_ra_ranges_max_hi/2, xa_air_ra_rng_join/2, xa_air_ra_rng_final/1, xa_air_ra_ranges_across_p/2, xa_air_ra_cc_want/3, xa_air_ra_cc_count_list/2, xa_air_ra_cc_cnt/2, xa_air_ra_cc_valid_p/3, xa_air_ra_cc_follow/4, xa_air_ra_cc_roots_loop/4, xa_air_ra_ccd_ok_p/3, xa_air_ra_ccd_dense_roots/4, xa_air_ra_cc_roots/4, xa_air_ra_st_level/5, xa_air_ra_st_build_loop/3, xa_air_ra_st_build/1, xa_air_ra_ilog2/2, xa_air_ra_st_query/3, xa_air_ra_xq_packed_vals/8, xa_air_ra_xq_pos_masks/7, xa_air_ra_xq_context/4, xa_air_ra_xq_ranges_packed/4, xa_air_ra_xq_ranges/6, xa_air_ra_xq_csps/3, xa_air_ra_xq_csps_scan/4, xa_air_ra_iv_crosses_any_p/1, xa_air_ra_ev_to_map/3, xa_air_ra_build_intervals_core/5, xa_air_ra_build_intervals_tgt_opt/7, xa_air_ra_build_intervals_tgt/6, xa_air_ra_build_intervals/4]).
 
@@ -2038,9 +2038,496 @@ xa_air_ra_liv_bm_dispatch(W, MaxBlks, PreFn, WlFn, DecFn) ->
     St = 'st#',
     ['let', [[Pre, [PreFn, blks, 0, nblks, nil, nil, nil, nil, nil]]], ['cond', [[null, Pre], ['xa-air-ra-liveness-general', mfn, order, 'max-iters']], [['fx>', nblks, MaxBlks], ['xa-air-ra-liveness-general-ha', mfn, order, 'max-iters', [nth, 4, Pre]]], [true, ['let*', [[Front, [reverse, order]], [Wl, ['xa-air-ra-liv-st-wl', Front, nblks]], [Eff, ['if', ['and', [numberp, 'max-iters'], ['fx>', 'max-iters', 0]], 'max-iters', ['fx*', nblks, 32]]], [Res, [WlFn, [cons, Front, nil], Wl, 0, 0, blks, nblks, [nth, 0, Pre], [nth, 1, Pre], [nth, 2, Pre], [nth, 3, Pre], ['xa-air-ra-liv-preds-pv', blks, nblks], ['xa-air-ra-liv-st-new', Front, Wl, W, nblks], 0, Eff]], [St, [nth, 0, Res]]], [list, [DecFn, St, 0, 0, nblks, nil], [DecFn, St, ['fx*', W, nblks], 0, nblks, nil], [nth, 1, Res], [nth, 2, Res], [nth, 4, Pre]]]]]].
 
-%% Top-level liveness entry point dispatching to 60-bit, 120-bit, or 240-bit bitmask solvers before falling back
-%% to sorted integer sets; returns `(live-in live-out iters truncated-p has-arena-p)`. A bitmask solver keeps its
-%% in-place state vector within 4000 slots (larger vectors leave the nursery, where every in-place update copies).
+%% Sets bit `v` in `(nw+1)`-word `!i64-vec` `bv` (slot `nw` marks out-of-range); returns updated `bv`.
+% local
+% !unique: Bv: !i64-vec, -> !i64-vec
+% -spec xa_air_ra_bmn_set(list(integer()), any(), integer(), integer()) -> list(integer()).
+xa_air_ra_bmn_set(Bv, V, Nw, Lim) ->
+    case ((not is_number(V)) orelse (V < 0) orelse (V >= Lim)) of
+        true -> i64_vec_set(Bv, Nw, 1);
+        false ->
+            W = al_wrap(al_div(V, 60)),
+            B = al_wrap((V - al_wrap((W * 60)))),
+            i64_vec_set(Bv, W, (al_at(Bv, W) bor al_wrap((1 bsl (B band 63)))))
+    end.
+
+%% Fused single-function `!i64-vec` block use/def scanner (keeps both `uv` and `dv` uniquely owned without borrows).
+% local
+% !unique: Uv: !i64-vec, Dv: !i64-vec
+% -spec xa_air_ra_liv_bmn_blk_ud(any(), integer(), integer(), integer(), integer(), any(), any(), list(integer()), list(integer()), any()) -> any().
+xa_air_ra_liv_bmn_blk_ud(Minsts, I, N, Nw, Lim, Uops, Dops, Uv, Dv, HasA) ->
+    case (is_list(Uops) andalso Uops =/= []) of
+        true -> V = al_at(al_car(Uops), 1),
+        case ((not is_number(V)) orelse (V < 0) orelse (V >= Lim)) of
+            true -> xa_air_ra_liv_bmn_blk_ud(
+                Minsts,
+                I,
+                N,
+                Nw,
+                Lim,
+                al_cdr(Uops),
+                Dops,
+                i64_vec_set(Uv, Nw, 1),
+                Dv,
+                HasA
+            );
+            false -> W = al_wrap(al_div(V, 60)),
+            Bit = al_wrap((1 bsl (al_wrap((V - al_wrap((W * 60)))) band 63))),
+            xa_air_ra_liv_bmn_blk_ud(
+                Minsts,
+                I,
+                N,
+                Nw,
+                Lim,
+                al_cdr(Uops),
+                Dops,
+                case ((al_at(Dv, W) band Bit) =:= 0) of
+                    true -> i64_vec_set(Uv, W, (al_at(Uv, W) bor Bit));
+                    false -> Uv
+                end,
+                Dv,
+                HasA
+            )
+        end;
+        false -> case (is_list(Dops) andalso Dops =/= []) of
+            true -> xa_air_ra_liv_bmn_blk_ud(
+                Minsts,
+                I,
+                N,
+                Nw,
+                Lim,
+                nil,
+                al_cdr(Dops),
+                Uv,
+                xa_air_ra_bmn_set(Dv, al_at(al_car(Dops), 1), Nw, Lim),
+                HasA
+            );
+            false -> case (I >= N) of
+                true -> case ((al_at(Uv, Nw) =:= 0) andalso (al_at(Dv, Nw) =:= 0)) of
+                    true -> [Uv, Dv, HasA];
+                    false -> nil
+                end;
+                false -> Mi = al_at(Minsts, I),
+                xa_air_ra_liv_bmn_blk_ud(
+                    Minsts,
+                    al_wrap((I + 1)),
+                    N,
+                    Nw,
+                    Lim,
+                    al_at(Mi, 1),
+                    al_at(Mi, 2),
+                    Uv,
+                    Dv,
+                    case HasA of
+                        AlOr_1 when AlOr_1 =/= nil, AlOr_1 =/= false -> AlOr_1;
+                        _ ->
+                            (not ((al_at(Mi, 4) band 16) =:= 0))
+                    end
+                )
+            end
+        end
+    end.
+
+%% Encodes vreg list `xs` into an `(nw+1)`-word `!i64-vec` (slot `nw` flags OOB).
+% local
+% !unique: Bv: !i64-vec, -> !i64-vec
+% -spec xa_air_ra_bmn_from_list(any(), integer(), integer(), list(integer())) -> list(integer()).
+xa_air_ra_bmn_from_list(Xs, Nw, Lim, Bv) ->
+    case (Xs =:= nil orelse Xs =:= []) of
+        true -> Bv;
+        false -> xa_air_ra_bmn_from_list(al_cdr(Xs), Nw, Lim, xa_air_ra_bmn_set(Bv, al_car(Xs), Nw, Lim))
+    end.
+
+%% Encodes edge-copy source vreg IDs into `(nw+1)`-word `!i64-vec` `bv` (slot `nw` flags OOB).
+% local
+% !unique: Bv: !i64-vec, -> !i64-vec
+% -spec xa_air_ra_liv_bmn_ec_srcs(any(), integer(), integer(), list(integer())) -> list(integer()).
+xa_air_ra_liv_bmn_ec_srcs(Pairs, Nw, Lim, Bv) ->
+    case (Pairs =:= nil orelse Pairs =:= []) of
+        true -> Bv;
+        false ->
+            xa_air_ra_liv_bmn_ec_srcs(
+                al_cdr(Pairs),
+                Nw,
+                Lim,
+                xa_air_ra_bmn_set(Bv, al_cdr(al_car(Pairs)), Nw, Lim)
+            )
+    end.
+
+%% Bitwise-ORs `nw` words of `b` into `!i64-vec` `a`.
+% local
+% !unique: A: !i64-vec, -> !i64-vec
+% -spec xa_air_ra_bmn_or_into(integer(), integer(), list(integer()), any()) -> list(integer()).
+xa_air_ra_bmn_or_into(W, Nw, A, B) ->
+    case (W >= Nw) of
+        true -> A;
+        false -> xa_air_ra_bmn_or_into(al_wrap((W + 1)), Nw, i64_vec_set(A, W, (al_at(A, W) bor al_at(B, W))), B)
+    end.
+
+%% Builds a per-successor assoc list of `nw`-word edge-copy source `i64-vec`s, or nil on out-of-range.
+% local
+% -spec xa_air_ra_liv_bmn_ec_map(any(), integer(), integer(), any()) -> any().
+xa_air_ra_liv_bmn_ec_map(Ecs, Nw, Lim, EcMap) ->
+    case (Ecs =:= nil orelse Ecs =:= []) of
+        true ->
+            case (EcMap =:= nil orelse EcMap =:= []) of
+                true -> al_vec([]);
+                false -> EcMap
+            end;
+        false ->
+            E = al_car(Ecs),
+            Sbid = al_nth(0, E),
+            Srcs = xa_air_ra_liv_bmn_ec_srcs(al_nth(1, E), Nw, Lim, al_vec(lists:duplicate(al_wrap((Nw + 1)), 0))),
+            case (not (al_at(Srcs, Nw) =:= 0)) of
+                true -> nil;
+                false ->
+                    Prev = case (is_tuple(EcMap) andalso element(1, EcMap) =:= al_vec) of
+                        true -> nil;
+                        false -> xa_air_ra_alist_get_int(Sbid, EcMap)
+                    end,
+                    Merged = case (Prev =:= nil orelse Prev =:= []) of
+                        true -> Srcs;
+                        false -> xa_air_ra_bmn_or_into(0, Nw, Srcs, Prev)
+                    end,
+                    xa_air_ra_liv_bmn_ec_map(
+                        al_cdr(Ecs),
+                        Nw,
+                        Lim,
+                        xa_air_ra_alist_put_int(
+                            Sbid,
+                            Merged,
+                            case (is_tuple(EcMap) andalso element(1, EcMap) =:= al_vec) of
+                                true -> nil;
+                                false -> EcMap
+                            end,
+                            nil
+                        )
+                    )
+            end
+    end.
+
+%% Precomputes `nw`-word bitmask tables and arena presence across all blocks.
+% local
+% -spec xa_air_ra_liv_bmn_pre(any(), integer(), integer(), integer(), integer(), any(), any(), any(), any(), any()) -> any().
+xa_air_ra_liv_bmn_pre(Blks, I, Nblks, Nw, Lim, UseAcc, DefAcc, ParamAcc, EcAcc, HasA) ->
+    case (I >= Nblks) of
+        true ->
+            [
+                xa_air_list_to_vec(lists:reverse(UseAcc)),
+                xa_air_list_to_vec(lists:reverse(DefAcc)),
+                xa_air_list_to_vec(lists:reverse(ParamAcc)),
+                xa_air_list_to_vec(lists:reverse(EcAcc)),
+                HasA
+            ];
+        false ->
+            Blk = al_at(Blks, I),
+            Minsts = al_at(Blk, 4),
+            Ud = xa_air_ra_liv_bmn_blk_ud(
+                Minsts,
+                0,
+                al_len(Minsts),
+                Nw,
+                Lim,
+                nil,
+                nil,
+                al_vec(lists:duplicate(al_wrap((Nw + 1)), 0)),
+                al_vec(lists:duplicate(al_wrap((Nw + 1)), 0)),
+                HasA
+            ),
+            case (Ud =:= nil orelse Ud =:= []) of
+                true -> nil;
+                false ->
+                    PBm = xa_air_ra_bmn_from_list(al_at(Blk, 3), Nw, Lim, al_vec(lists:duplicate(al_wrap((Nw + 1)), 0))),
+                    case (not (al_at(PBm, Nw) =:= 0)) of
+                        true -> nil;
+                        false ->
+                            EcMap = xa_air_ra_liv_bmn_ec_map(al_at(Blk, 6), Nw, Lim, nil),
+                            case (EcMap =:= nil orelse EcMap =:= []) of
+                                true -> nil;
+                                false ->
+                                    xa_air_ra_liv_bmn_pre(
+                                        Blks,
+                                        al_wrap((I + 1)),
+                                        Nblks,
+                                        Nw,
+                                        Lim,
+                                        al_cons(al_nth(0, Ud), UseAcc),
+                                        al_cons(al_nth(1, Ud), DefAcc),
+                                        al_cons(PBm, ParamAcc),
+                                        al_cons(EcMap, EcAcc),
+                                        al_nth(2, Ud)
+                                    )
+                            end
+                    end
+            end
+    end.
+
+%% Zeros `nw` scratch words starting at `scr` in `!i64-vec` `st`.
+% local
+% !unique: St: !i64-vec, -> !i64-vec
+% -spec xa_air_ra_liv_bmn_zero(integer(), integer(), integer(), list(integer())) -> list(integer()).
+xa_air_ra_liv_bmn_zero(J, Nw, Scr, St) ->
+    case (J >= Nw) of
+        true -> St;
+        false -> xa_air_ra_liv_bmn_zero(al_wrap((J + 1)), Nw, Scr, i64_vec_set(St, al_wrap((Scr + J)), 0))
+    end.
+
+%% ORs one successor's `(live-in(s) & ~param(s)) | ec(b->s)` into scratch `[scr, scr + nw)`.
+% local
+% !unique: St: !i64-vec, -> !i64-vec
+% -spec xa_air_ra_liv_bmn_or_succ(integer(), integer(), integer(), integer(), any(), any(), list(integer())) -> list(integer()).
+xa_air_ra_liv_bmn_or_succ(J, Nw, Sbase, Scr, Sp, Ec, St) ->
+    case (J >= Nw) of
+        true -> St;
+        false ->
+            E = (xa_air_ra_bm_andnot(al_at(St, al_wrap((Sbase + J))), al_at(Sp, J)) bor case (Ec =:= nil orelse Ec =:= []) of
+    true -> 0;
+    false -> al_at(Ec, J)
+end),
+            Cur = al_at(St, al_wrap((Scr + J))),
+            Nv = (Cur bor E),
+            xa_air_ra_liv_bmn_or_succ(
+                al_wrap((J + 1)),
+                Nw,
+                Sbase,
+                Scr,
+                Sp,
+                Ec,
+                case (Nv =:= Cur) of
+                    true -> St;
+                    false -> i64_vec_set(St, al_wrap((Scr + J)), Nv)
+                end
+            )
+    end.
+
+%% Accumulates `nw`-word live-out over successors `succs` into scratch `[scr, scr + nw)`.
+% local
+% !unique: St: !i64-vec, -> !i64-vec
+% -spec xa_air_ra_liv_bmn_out(any(), integer(), integer(), integer(), any(), any(), list(integer())) -> list(integer()).
+xa_air_ra_liv_bmn_out(Succs, N, Nw, Scr, ParamVec, EcMap, St) ->
+    case (Succs =:= nil orelse Succs =:= []) of
+        true -> St;
+        false ->
+            S = al_car(Succs),
+            case ((S >= 0) andalso (S < N)) of
+                true ->
+                    Sp = al_at(ParamVec, S),
+                    Ec = case (is_tuple(EcMap) andalso element(1, EcMap) =:= al_vec) of
+                        true -> nil;
+                        false -> xa_air_ra_alist_get_int(S, EcMap)
+                    end,
+                    xa_air_ra_liv_bmn_out(
+                        al_cdr(Succs),
+                        N,
+                        Nw,
+                        Scr,
+                        ParamVec,
+                        EcMap,
+                        xa_air_ra_liv_bmn_or_succ(0, Nw, al_wrap((Nw * S)), Scr, Sp, Ec, St)
+                    );
+                false -> xa_air_ra_liv_bmn_out(al_cdr(Succs), N, Nw, Scr, ParamVec, EcMap, St)
+            end
+    end.
+
+%% Commits scratch live-out and recomputes live-in for block `bid`, setting `st[scr]` to 1 iff live-in changed.
+% local
+% !unique: St: !i64-vec, -> !i64-vec
+% -spec xa_air_ra_liv_bmn_commit(integer(), integer(), integer(), integer(), integer(), any(), any(), integer(), list(integer())) -> list(integer()).
+xa_air_ra_liv_bmn_commit(J, Nw, Ib, Ob, Scr, Uv, Dv, Chg, St) ->
+    case (J >= Nw) of
+        true -> i64_vec_set(St, Scr, Chg);
+        false ->
+            No = al_at(St, al_wrap((Scr + J))),
+            Ni = (al_at(Uv, J) bor xa_air_ra_bm_andnot(No, al_at(Dv, J))),
+            Oi = al_at(St, al_wrap((Ib + J))),
+            Oo = al_at(St, al_wrap((Ob + J))),
+            St1 = case (No =:= Oo) of
+                true -> St;
+                false -> i64_vec_set(St, al_wrap((Ob + J)), No)
+            end,
+            St2 = case (Ni =:= Oi) of
+                true -> St1;
+                false -> i64_vec_set(St1, al_wrap((Ib + J)), Ni)
+            end,
+            xa_air_ra_liv_bmn_commit(
+                al_wrap((J + 1)),
+                Nw,
+                Ib,
+                Ob,
+                Scr,
+                Uv,
+                Dv,
+                case (Ni =:= Oi) of
+                    true -> Chg;
+                    false -> 1
+                end,
+                St2
+            )
+    end.
+
+%% General `nw`-word FIFO worklist liveness solver (same termination/truncation contract as 60/120/240-bit solvers).
+% local
+% !unique: St: !i64-vec
+% -spec xa_air_ra_liv_bmn_wl(any(), any(), integer(), integer(), any(), list(integer()), integer()) -> any().
+xa_air_ra_liv_bmn_wl(Q, Wl, K, E, Cx, St, Iters) ->
+    Blks = al_at(Cx, 0),
+    N = al_at(Cx, 1),
+    Nw = al_at(Cx, 2),
+    Fbase = al_at(Cx, 3),
+    Scr = al_at(Cx, 4),
+    Pv = al_at(Cx, 9),
+    MaxIters = al_at(Cx, 10),
+    case (K < E) of
+        true -> B = al_at(Pv, al_wrap((al_wrap((2 * N)) + K))),
+        case (Wl >= 0) of
+            true -> Bit = al_wrap((1 bsl (B band 63))),
+            case ((Wl band Bit) =:= 0) of
+                true -> xa_air_ra_liv_bmn_wl(xa_air_ra_q_push(B, Q), (Wl bor Bit), al_wrap((K + 1)), E, Cx, St, Iters);
+                false -> xa_air_ra_liv_bmn_wl(Q, Wl, al_wrap((K + 1)), E, Cx, St, Iters)
+            end;
+            false -> case (al_at(St, al_wrap((Fbase + B))) =:= 0) of
+                true -> xa_air_ra_liv_bmn_wl(
+                    xa_air_ra_q_push(B, Q),
+                    Wl,
+                    al_wrap((K + 1)),
+                    E,
+                    Cx,
+                    i64_vec_set(St, al_wrap((Fbase + B)), 1),
+                    Iters
+                );
+                false -> xa_air_ra_liv_bmn_wl(Q, Wl, al_wrap((K + 1)), E, Cx, St, Iters)
+            end
+        end;
+        false -> case al_truthy(xa_air_ra_q_empty_p(Q)) of
+            true -> [St, Iters, nil];
+            false -> case ((MaxIters > 0) andalso (Iters >= MaxIters)) of
+                true -> [St, Iters, true];
+                false -> Pop = xa_air_ra_q_pop(Q),
+                Bid = al_car(Pop),
+                Q1 = al_cdr(Pop),
+                St1 = case (Wl < 0) of
+                    true -> i64_vec_set(St, al_wrap((Fbase + Bid)), 0);
+                    false -> St
+                end,
+                St2 = xa_air_ra_liv_bmn_out(
+                    al_at(al_at(Blks, Bid), 5),
+                    N,
+                    Nw,
+                    Scr,
+                    al_at(Cx, 7),
+                    al_at(al_at(Cx, 8), Bid),
+                    xa_air_ra_liv_bmn_zero(0, Nw, Scr, St1)
+                ),
+                Ib = al_wrap((Nw * Bid)),
+                Ob = al_wrap((al_wrap((Nw * N)) + Ib)),
+                St3 = xa_air_ra_liv_bmn_commit(
+                    0,
+                    Nw,
+                    Ib,
+                    Ob,
+                    Scr,
+                    al_at(al_at(Cx, 5), Bid),
+                    al_at(al_at(Cx, 6), Bid),
+                    0,
+                    St2
+                ),
+                Chg = al_at(St3, Scr),
+                Wl1 = case (Wl < 0) of
+                    true -> Wl;
+                    false -> xa_air_ra_bm_andnot(Wl, al_wrap((1 bsl (Bid band 63))))
+                end,
+                case (Chg =:= 0) of
+                    true -> xa_air_ra_liv_bmn_wl(Q1, Wl1, 0, 0, Cx, St3, al_wrap((Iters + 1)));
+                    false ->
+                        xa_air_ra_liv_bmn_wl(
+                            Q1,
+                            Wl1,
+                            xa_air_ra_lp_start(Pv, Bid),
+                            al_at(Pv, Bid),
+                            Cx,
+                            St3,
+                            al_wrap((Iters + 1))
+                        )
+                end
+            end
+        end
+    end.
+
+%% Decodes `nw` words at `[k, k + nw)` into a reversed ascending integer list.
+% local
+% -spec xa_air_ra_liv_bmn_dec_words(any(), integer(), integer(), integer(), any()) -> any().
+xa_air_ra_liv_bmn_dec_words(St, K, W, Nw, Acc) ->
+    case (W >= Nw) of
+        true -> Acc;
+        false ->
+            xa_air_ra_liv_bmn_dec_words(
+                St,
+                K,
+                al_wrap((W + 1)),
+                Nw,
+                xa_air_ra_bm_to_list_rev(al_at(St, al_wrap((K + W))), al_wrap((60 * W)), Acc)
+            )
+    end.
+
+%% Decodes `nw`-word sets of blocks `[i, n)` at word base `base` into canonical ascending integer-set lists.
+% local
+% -spec xa_air_ra_liv_bmn_decode(any(), integer(), integer(), integer(), integer(), any()) -> any().
+xa_air_ra_liv_bmn_decode(St, Base, Nw, I, N, Acc) ->
+    case (I >= N) of
+        true -> xa_air_list_to_vec(lists:reverse(Acc));
+        false ->
+            xa_air_ra_liv_bmn_decode(
+                St,
+                Base,
+                Nw,
+                al_wrap((I + 1)),
+                N,
+                al_cons(lists:reverse(xa_air_ra_liv_bmn_dec_words(St, al_wrap((Base + al_wrap((Nw * I)))), 0, Nw, nil)), Acc)
+            )
+    end.
+
+%% General `nw`-word bitmask liveness driver for `240 < nv <= 2400` when state size fits within 4000 slots.
+% local
+% -spec xa_air_ra_liveness_bmn(any(), any(), integer(), integer(), any(), any()) -> any().
+xa_air_ra_liveness_bmn(Mfn, Blks, Nblks, Nw, Order, MaxIters) ->
+    Lim = al_wrap((60 * Nw)),
+    Pre = xa_air_ra_liv_bmn_pre(Blks, 0, Nblks, Nw, Lim, nil, nil, nil, nil, nil),
+    case (Pre =:= nil orelse Pre =:= []) of
+        true -> xa_air_ra_liveness_general(Mfn, Order, MaxIters);
+        false ->
+            Front = lists:reverse(Order),
+            Wl = xa_air_ra_liv_st_wl(Front, Nblks),
+            Eff = case (is_number(MaxIters) andalso (MaxIters > 0)) of
+                true -> MaxIters;
+                false -> al_wrap((Nblks * 32))
+            end,
+            Fbase = al_wrap((al_wrap((2 * Nw)) * Nblks)),
+            Cx = al_vec([
+                Blks,
+                Nblks,
+                Nw,
+                Fbase,
+                al_wrap((Fbase + Nblks)),
+                al_nth(0, Pre),
+                al_nth(1, Pre),
+                al_nth(2, Pre),
+                al_nth(3, Pre),
+                xa_air_ra_liv_preds_pv(Blks, Nblks),
+                Eff
+            ]),
+            Res = xa_air_ra_liv_bmn_wl([Front], Wl, 0, 0, Cx, xa_air_ra_liv_st_new(Front, Wl, Nw, Nblks), 0),
+            St = al_nth(0, Res),
+            [
+                xa_air_ra_liv_bmn_decode(St, 0, Nw, 0, Nblks, nil),
+                xa_air_ra_liv_bmn_decode(St, al_wrap((Nw * Nblks)), Nw, 0, Nblks, nil),
+                al_nth(1, Res),
+                al_nth(2, Res),
+                al_nth(4, Pre)
+            ]
+    end.
+
+%% Top-level liveness entry point dispatching to 60-bit, 120-bit, 240-bit, or general W-word bitmask solvers before
+%% falling back to sorted integer sets; returns `(live-in live-out iters truncated-p has-arena-p)`.
 xa_air_ra_liveness(Mfn, Order, MaxIters) ->
     Blks = al_at(Mfn, 3),
     Nblks = al_len(Blks),
@@ -2096,7 +2583,18 @@ xa_air_ra_liveness(Mfn, Order, MaxIters) ->
                         fun xa_air_ra_liv_bm4_wl_loop/14,
                         fun xa_air_ra_liv_bm4_decode/5
                     );
-                    false -> xa_air_ra_liveness_general(Mfn, Order, MaxIters)
+                    false -> case ((Nv =< 2400) andalso
+                        al_truthy(begin
+                            Nw = al_wrap(al_div(al_wrap((Nv + 59)), 60)),
+                            case (al_wrap((al_wrap((al_wrap((al_wrap((2 * Nw)) * Nblks)) + Nblks)) + Nw)) =< 4000) of
+                                true ->
+                                    xa_air_ra_liv_vregs_lim_ok_p(Vregs, 0, Nv, al_wrap((60 * Nw)));
+                                false -> nil
+                            end
+                        end)) of
+                        true -> xa_air_ra_liveness_bmn(Mfn, Blks, Nblks, al_wrap(al_div(al_wrap((Nv + 59)), 60)), Order, MaxIters);
+                        false -> xa_air_ra_liveness_general(Mfn, Order, MaxIters)
+                    end
                 end
             end
         end
@@ -5504,6 +6002,15 @@ xa_air_ra_build_intervals(Mfn, Order, LiveIn, LiveOut) ->
 al_truthy(nil) -> false;
 al_truthy(false) -> false;
 al_truthy(_) -> true.
+
+al_div(A, B) when is_integer(A), is_integer(B), B =/= 0 ->
+    Q = A div B,
+    case (A rem B =/= 0) andalso ((A < 0) =/= (B < 0)) of
+        true -> Q - 1;
+        false -> Q
+    end;
+al_div(A, B) when is_float(A), is_float(B) ->
+    A / B.
 
 al_wrap(X) when is_integer(X) ->
     ((X + (1 bsl 60)) band ((1 bsl 61) - 1)) - (1 bsl 60).

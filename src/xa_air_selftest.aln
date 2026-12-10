@@ -872,69 +872,52 @@
        (let ((v (xa-air-v-last-arg args)))
          (and (eq (xa-air-v-op-tag v) 'var) (xa-sb-has-p (xa-air-v-op-arg1 v) defd)))))
 
-;; Abstractly executes Rule P1 across a block, poisoning raw ptrs at safepoints and snapshotting catch edges.
-(def xa-air-v-step-p1-insts (insts i n rstk defd poisoned fn-map priv-p ordered-vars blkidx emit-p fn-name blk-name errs handler-states)
-  (if (fx>= i n)
-    (list rstk defd poisoned errs handler-states)
-    (let* ((inst (xa-air-v-inst-at insts i))
-           (op (xa-air-inst-op inst))
-           (opstr (str op))
-           (args (xa-air-inst-args inst))
-           (dsts (xa-air-inst-dsts inst))
-           (src (xa-air-inst-src inst))
-           (flags (xa-air-v-op-flags (xa-air-op-info op)))
-           (ivars (xa-air-v-inst-vars inst))
-           (e1 (xa-air-v-check-p1-vars ivars poisoned emit-p fn-name blk-name src errs))
-           (sp-p (xa-air-v-is-safepoint-p inst fn-map priv-p))
-           (is-call (xa-air-v-any-call-op-p opstr))
-           (callee-known (and (or (equal opstr "call") (equal opstr "call.u"))
-                              (let ((cn (xa-air-v-callee-name args)))
-                                (and (not (null cn)) (xa-sb-has-p cn fn-map)))))
-           (e2 (if (and sp-p is-call (null callee-known))
-                 (xa-air-v-check-p1-call-ptrs ivars defd emit-p opstr fn-name blk-name src e1)
-                 e1))
-           (p1 (if sp-p
-                 (if (or (null defd) (fx= (map-len defd) 0))
-                   poisoned
-                   (xa-air-v-poison-all (map-keys defd) defd poisoned))
-                 poisoned))
-           (p2 (xa-air-v-set-del-dsts dsts p1))
-           (defd-base (if sp-p (map) defd))
-           (d0 (xa-air-v-add-ptr-dsts dsts defd-base))
-           (d1 (if (xa-air-v-p1-stores-ptr-p opstr args defd) (xa-sb-put (xa-air-v-p1-mem-key) t d0) d0))
-           (p3 (if (or (xa-air-v-args-any-in-map-p args poisoned)
-                       (and (xa-air-v-ptr-mem-load-op-p opstr) (xa-sb-has-p (xa-air-v-p1-mem-key) poisoned)))
-                 (xa-air-v-poison-ptr-dsts dsts p2)
-                 p2))
-           (cf (xa-air-v-stack-catch-frame rstk))
-           (is-ce (or (not (fx= (fxand flags 128) 0)) (equal opstr "h.catch.enter")))
-           (need-hs (or is-ce (and (not (null cf)) (not (null (nth 1 cf))) is-call)))
-           (p3-catch (if need-hs
-                       (if (or (null d1) (fx= (map-len d1) 0))
-                         p3
-                         (xa-air-v-poison-all (map-keys d1) d1 p3))
-                       p3))
-           (hs1 (if (and (not (null cf)) (not (null (nth 1 cf))) is-call)
-                  (let ((hid (nth 1 cf)))
-                    (cons (list (list (list hid nil t)) d1 p3-catch) handler-states))
-                  handler-states)))
-      (cond
-        (is-ce
-         (let* ((hes (xa-air-v-inst-handler-edges-args args blkidx nil))
-                (hid (if (pairp hes) (car (car hes)) nil))
-                (hs2 (cons (list hes d1 p3-catch) hs1))
-                (nr (cons (list 'catch hid 0 0) rstk)))
-           (xa-air-v-step-p1-insts insts (fx+ i 1) n nr d1 p3 fn-map priv-p ordered-vars blkidx emit-p fn-name blk-name e2 hs2)))
-        ((or (not (fx= (fxand flags 256) 0)) (equal opstr "h.catch.exit"))
-         (let ((nr (if (and (pairp rstk) (pairp (car rstk)) (eq (car (car rstk)) 'catch)) (cdr rstk) rstk)))
-           (xa-air-v-step-p1-insts insts (fx+ i 1) n nr d1 p3 fn-map priv-p ordered-vars blkidx emit-p fn-name blk-name e2 hs1)))
-        ((or (not (fx= (fxand flags 32) 0)) (equal opstr "h.arena.enter"))
-         (xa-air-v-step-p1-insts insts (fx+ i 1) n (cons 'arena rstk) d1 p3 fn-map priv-p ordered-vars blkidx emit-p fn-name blk-name e2 hs1))
-        ((or (not (fx= (fxand flags 64) 0)) (equal opstr "h.arena.exit"))
-         (let ((nr (if (and (pairp rstk) (eq (car rstk) 'arena)) (cdr rstk) rstk)))
-           (xa-air-v-step-p1-insts insts (fx+ i 1) n nr d1 p3 fn-map priv-p ordered-vars blkidx emit-p fn-name blk-name e2 hs1)))
-        (t
-         (xa-air-v-step-p1-insts insts (fx+ i 1) n rstk d1 p3 fn-map priv-p ordered-vars blkidx emit-p fn-name blk-name e2 hs1))))))
+;; True iff every block in vector `blks[i..n)` already holds vector-form instructions.
+(def- xa-air-v-p1-blks-vec-p (blks (i i64) (n i64)) -> bool
+  (cond
+    ((fx>= i n) t)
+    ((not (vecp (xa-air-blk-insts (vec-ref blks i)))) nil)
+    (t (xa-air-v-p1-blks-vec-p blks (fx+ i 1) n))))
+
+;; Normalizes list-form blocks and per-block instruction lists into flat vectors for dense P1 checking.
+(def- xa-air-v-p1-norm (src (i i64) (n i64) acc) -> vec
+  (if (if (vecp src) (fx>= i n) (null src))
+    (xa-air-list-to-vec (reverse acc))
+    (let* ((blk (if (vecp src) (vec-ref src i) (car src)))
+           (is (xa-air-blk-insts blk))
+           (nb (if (vecp is)
+                 blk
+                 (xa-air-mk-blk (xa-air-blk-id blk) (xa-air-blk-name blk) (xa-air-blk-params blk)
+                   (xa-air-list-to-vec is) (xa-air-blk-term blk) (xa-air-blk-attrs blk)))))
+      (xa-air-v-p1-norm (if (vecp src) src (cdr src)) (fx+ i 1) n (cons nb acc)))))
+
+;; Runs Rule P1 verification on `fn` using dense bitsets (normalizing list-form AIR fixtures once if needed).
+(def xa-air-v-p1-run (fn rpo-num rstack-m fn-map priv-p errs)
+  (let* ((raw (xa-air-fn-blocks fn))
+         (blocks (cond
+                   ((vecp raw) (if (xa-air-v-p1-blks-vec-p raw 0 (vec-len raw)) raw (xa-air-v-p1-norm raw 0 (vec-len raw) nil)))
+                   ((null raw) (vec))
+                   (t (xa-air-v-p1-norm raw 0 0 nil))))
+         (nb (vec-len blocks))
+         (valtbl (xa-air-fn-valtbl fn)))
+    (if (fx<= nb 0)
+      errs
+      (let ((c1 (xa-air-v-p1-col-all (xa-air-fn-params fn) blocks 0 nb nil nil 0 nil 0 nil valtbl (map) 1 nil)))
+        (if (not (nth 2 c1))
+          errs
+          (let* ((pmap (nth 0 c1))
+                 (nbits (nth 1 c1))
+                 (nw (fx+ (fx/ (fx- nbits 1) 58) 1))
+                 (zbs (if (fx= nw 1) 0 (i64-vec-make nw 0)))
+                 (b0d0 (xa-air-v-p1-bs-seed (xa-air-fn-params fn) valtbl pmap zbs nw))
+                 (b0d (xa-air-v-p1-bs-seed (xa-air-blk-params (vec-ref blocks 0)) valtbl pmap b0d0 nw))
+                 (ctx (vec pmap nw zbs blocks (xa-air-fn-blkidx fn) fn-map priv-p rstack-m (xa-air-fn-name fn)))
+                 (df (xa-air-v-p1-bs-df (list 0) ctx
+                       (vec-set (xa-air-mk-vec-fill nb zbs) 0 b0d)
+                       (xa-air-mk-vec-fill nb zbs)
+                       (i64-vec-set (i64-vec-make nb 0) 0 1)
+                       (i64-vec-set (i64-vec-make nb 0) 0 1))))
+            (xa-air-v-p1-bs-emit blocks 0 nb rpo-num (nth 0 df) (nth 1 df) (nth 2 df) ctx errs)))))))
 
 ;; Transfers live and poisoned ptr status from CFG edge arguments to successor block parameters.
 (def xa-air-v-p1-edge-params (arg-ops params dout pout dacc pacc)
@@ -989,35 +972,6 @@
            (res (xa-air-v-p1-prop-edges hedges (nth 1 hs) (nth 2 hs) blocks din-m pin-m wl in-wl ordered-vars)))
       (xa-air-v-p1-prop-handlers (cdr hstates) blkidx blocks (car res) (nth 1 res) (nth 2 res) (nth 3 res) ordered-vars))))
 
-;; Forward fixpoint dataflow computing live and safepoint-poisoned ptr sets across reachable blocks.
-(def xa-air-v-p1-df-loop (wl in-wl blocks blkidx rstack-m din-m pin-m fn-map priv-p ordered-vars)
-  (if (null wl)
-    (cons din-m pin-m)
-    (let* ((b (car wl))
-           (rem-wl (cdr wl))
-           (rem-iwl (xa-air-v-set-del b in-wl))
-           (rh (xa-sb-get b rstack-m))
-           (rstk (if (null rh) nil (cdr rh)))
-           (blk (xa-air-v-blk-at blocks b))
-           (insts (xa-air-blk-insts blk))
-           (di (let ((h (xa-sb-get b din-m))) (if (null h) (map) (cdr h))))
-           (pi (let ((h (xa-sb-get b pin-m))) (if (null h) (map) (cdr h))))
-           (sres (xa-air-v-step-p1-insts insts 0 (xa-air-v-ninsts insts) rstk di pi fn-map priv-p ordered-vars blkidx nil nil nil nil nil))
-           (orstk (car sres))
-           (dout (nth 1 sres))
-           (pout (nth 2 sres))
-           (hstates0 (nth 4 sres))
-           (term (xa-air-blk-term blk))
-           (cf (xa-air-v-stack-catch-frame orstk))
-           (hstates (if (and (not (null term)) (not (null cf)) (not (null (nth 1 cf))) (equal (str (xa-air-term-op term)) "h.catch-ret"))
-                      (let ((dkeys (if (or (null dout) (fx= (map-len dout) 0)) nil (map-keys dout))))
-                        (cons (list (list (list (nth 1 cf) nil t)) dout (xa-air-v-poison-all dkeys dout pout)) hstates0))
-                      hstates0))
-           (tedges (if (null term) nil (xa-air-v-term-edges-loop (xa-air-term-args term) blkidx nil)))
-           (r1 (xa-air-v-p1-prop-edges tedges dout pout blocks din-m pin-m rem-wl rem-iwl ordered-vars))
-           (r2 (xa-air-v-p1-prop-handlers hstates blkidx blocks (car r1) (nth 1 r1) (nth 2 r1) (nth 3 r1) ordered-vars)))
-      (xa-air-v-p1-df-loop (nth 2 r2) (nth 3 r2) blocks blkidx rstack-m (car r2) (nth 1 r2) fn-map priv-p ordered-vars))))
-
 ;; Determines whether a tailcall terminator may trigger GC, honoring callee effects and privileged nogc.
 (def xa-air-v-tailcall-safepoint-p (term fn-map priv-p)
   (let* ((opstr (str (xa-air-term-op term)))
@@ -1041,37 +995,6 @@
            nil
            t)))
       (t nil))))
-
-;; Emits final Rule P1 diagnostics for instructions and terminators across all blocks.
-(def xa-air-v-p1-emit-blks (blocks b nb rpo-num rstack-m din-m pin-m blkidx fn-map priv-p ordered-vars fn-name errs)
-  (if (fx>= b nb)
-    errs
-    (let* ((blk (xa-air-v-blk-at blocks b))
-           (bname (xa-air-blk-name blk))
-           (insts (xa-air-blk-insts blk))
-           (rh (xa-sb-get b rstack-m))
-           (rstk (if (null rh) nil (cdr rh)))
-           (reach (xa-sb-has-p b rpo-num))
-           (di (if reach (let ((h (xa-sb-get b din-m))) (if (null h) (map) (cdr h))) (map)))
-           (pi (if reach (let ((h (xa-sb-get b pin-m))) (if (null h) (map) (cdr h))) (map)))
-           (sres (xa-air-v-step-p1-insts insts 0 (xa-air-v-ninsts insts) rstk di pi fn-map priv-p ordered-vars blkidx t fn-name bname errs nil))
-           (dout (nth 1 sres))
-           (pout (nth 2 sres))
-           (e1 (nth 3 sres))
-           (term (xa-air-blk-term blk)))
-      (if (null term)
-        (xa-air-v-p1-emit-blks blocks (fx+ b 1) nb rpo-num rstack-m din-m pin-m blkidx fn-map priv-p ordered-vars fn-name e1)
-        (let* ((tvars (xa-air-v-term-vars term))
-               (e2 (xa-air-v-check-p1-vars tvars pout t fn-name bname (xa-air-term-src term) e1))
-               (tc-op (str (xa-air-term-op term)))
-               (tc-known (and (or (equal tc-op "tailcall") (equal tc-op "tailcall.u"))
-                              (let ((cn (xa-air-v-callee-name (xa-air-term-args term))))
-                                (and (not (null cn)) (xa-sb-has-p cn fn-map)))))
-               (e3 (if (and (null tc-known) (xa-air-v-tailcall-safepoint-p term fn-map priv-p))
-                     (xa-air-v-check-p1-call-ptrs tvars dout t tc-op
-                       fn-name bname (xa-air-term-src term) e2)
-                     e2)))
-          (xa-air-v-p1-emit-blks blocks (fx+ b 1) nb rpo-num rstack-m din-m pin-m blkidx fn-map priv-p ordered-vars fn-name e3))))))
 
 ;; Maps a numeric heap header kind byte (8, 16, 24, 32, 48, or default) to its 3-bit runtime pointer tag.
 (def xa-air-v-hdr-kind-tag (kind)
@@ -1603,13 +1526,7 @@
          (fn-name (xa-air-fn-name fn))
          (e1 (if (null do-p1)
                errs
-               (let* ((p1-b0-in0 (xa-air-v-seed-ptr-params (xa-air-fn-params fn) valtbl (map)))
-                      (p1-b0-in (if (fx> nb 0)
-                                  (xa-air-v-seed-ptr-params (xa-air-blk-params (xa-air-v-blk-at blocks 0)) valtbl p1-b0-in0)
-                                  p1-b0-in0))
-                      (p1res (xa-air-v-p1-df-loop (list 0) (xa-sb-put 0 t (map)) blocks blkidx rstack-m
-                               (xa-sb-put 0 p1-b0-in (map)) (xa-sb-put 0 (map) (map)) fn-map priv-p ordered-vars)))
-                 (xa-air-v-p1-emit-blks blocks 0 nb rpo-num rstack-m (car p1res) (cdr p1res) blkidx fn-map priv-p ordered-vars fn-name errs)))))
+               (xa-air-v-p1-run fn rpo-num rstack-m fn-map priv-p errs))))
     (if (null do-alloc)
       e1
       (let ((uin-m (xa-air-v-alloc-df-loop (list 0) (xa-sb-put 0 t (map)) blocks blkidx rstack-m
@@ -2819,6 +2736,64 @@
        (cons (cat "effcap-par-print: parallel and sequential results differ: " (str vp)) errs))
       (t errs))))
 
+;; Converts vector of AIR instructions `v[i..n)` to cons-list AIR instruction records for list-form verifier tests.
+(def- xa-air-m4a-insts-to-list (v (i i64) (n i64) acc)
+  (if (fx>= i n)
+    (reverse acc)
+    (let ((ins (vec-ref v i)))
+      (xa-air-m4a-insts-to-list v (fx+ i 1) n
+        (cons (list 'air-inst (xa-air-inst-dsts ins) (xa-air-inst-op ins) (xa-air-inst-args ins)
+                (xa-air-inst-facts ins) (xa-air-inst-src ins) (xa-air-inst-attrs ins))
+          acc)))))
+
+;; Rebuilds a parsed AIR module with cons-list blocks, instructions, and terminators to test list-form fixtures.
+(def- xa-air-m4a-blks-to-list (blks (i i64) (n i64) acc)
+  (if (fx>= i n)
+    (reverse acc)
+    (let* ((b (vec-ref blks i))
+           (is (xa-air-blk-insts b))
+           (tm (xa-air-blk-term b))
+           (ltm (if (null tm) nil (list 'air-term (xa-air-term-op tm) (xa-air-term-args tm) (xa-air-term-src tm) (xa-air-term-attrs tm)))))
+      (xa-air-m4a-blks-to-list blks (fx+ i 1) n
+        (cons (list 'air-blk (xa-air-blk-id b) (xa-air-blk-name b) (xa-air-blk-params b)
+                (xa-air-m4a-insts-to-list is 0 (vec-len is) nil) ltm (xa-air-blk-attrs b))
+          acc)))))
+
+(def- xa-air-m4a-fns-to-list-blks (fns acc)
+  (if (null fns)
+    (reverse acc)
+    (let* ((f (car fns))
+           (bs (xa-air-fn-blocks f)))
+      (xa-air-m4a-fns-to-list-blks (cdr fns)
+        (cons (xa-air-mk-fn (xa-air-fn-name f) (xa-air-fn-params f) (xa-air-fn-rets f)
+                (xa-air-fn-effects f) (xa-air-fn-caps f) (xa-air-m4a-blks-to-list bs 0 (vec-len bs) nil)
+                (xa-air-fn-valtbl f) (xa-air-fn-valord f) (xa-air-fn-blkidx f) (xa-air-fn-attrs f))
+          acc)))))
+
+(def- xa-air-m4a-mk-list-mod (pr)
+  (let ((m (cdr pr)))
+    (xa-air-mk-mod (xa-air-mod-name m) (xa-air-mod-data m)
+      (xa-air-m4a-fns-to-list-blks (xa-air-mod-funcs m) nil) (xa-air-mod-attrs m))))
+
+;; Unit check for list-form AIR fixtures passed directly to `xa-air-verify-mod-opts` (blocks, instructions, and terms as lists):
+;; rejects a raw `ptr` used across a safepoint with Rule P1 without crashing, and accepts a clean list-form module.
+(def- xa-air-m4a-list-p1-stage (acc)
+  (let* ((helper "(func helper ((x val)) -> (val) (attrs (effects read write alloc move hp trap) (caps)) (block entry ((x val)) (ret x)))")
+         (sig "(func f ((x val)) -> (i64) (attrs (effects read write alloc move hp trap) (caps)) (block entry ((x val)) ")
+         (pbad (xa-air-parse-str
+                 (cat "(air-module lp1 (attrs privileged) " helper " " sig
+                      "(= (p1 ptr) (l.addr x)) (= (_c val) (call helper x)) (= (w i64) (l.load (type i64) p1 (i 0))) (ret w))))")))
+         (pok (xa-air-parse-str
+                (cat "(air-module lp2 (attrs privileged) " helper " " sig
+                     "(= (p1 ptr) (l.addr x)) (= (w i64) (l.load (type i64) p1 (i 0))) (= (_c val) (call helper x)) (ret w))))")))
+         (r-bad (if (car pbad) (xa-air-verify-mod-opts (xa-air-m4a-mk-list-mod pbad) t) nil))
+         (r-ok (if (car pok) (xa-air-verify-mod-opts (xa-air-m4a-mk-list-mod pok) t) nil))
+         (e1 (if (and (pairp r-bad) (null (car r-bad))
+                      (xa-air-m4a-errs-have-p (nth 1 r-bad) "Rule P1 violation: ptr p1 used after a safepoint"))
+               acc
+               (cons (list "list-form-p1-reject" r-bad) acc))))
+    (if (and (pairp r-ok) (car r-ok)) e1 (cons (list "list-form-p1-accept" r-ok) e1))))
+
 ;; End-to-end M4a self-test covering privileged ops, round-trip printing, negative privilege/P1/TC/data/entry cases
 ;; and tail-call return signatures.
 (def xa-air-m4a-selftest ()
@@ -2831,8 +2806,8 @@
                      (list "efw" 66560))
                nil))
          (e8 (xa-air-m4a-ow-stage (xa-air-m4a-r1-stage (xa-air-m4a-data-stage (xa-air-m4a-priv-neg-stage (xa-air-m4a-unpriv-stage (xa-air-m4a-priv-stage e0)))))))
-         (e9 (xa-air-m4a-eff-caps-par-stage (xa-air-m4a-eff-caps-clo-stage
-               (xa-air-m4a-eff-caps-stage (xa-air-m4a-tailcall-stage (xa-air-m4a-mmio-stage e8)))))))
+         (e9 (xa-air-m4a-list-p1-stage (xa-air-m4a-eff-caps-par-stage (xa-air-m4a-eff-caps-clo-stage
+               (xa-air-m4a-eff-caps-stage (xa-air-m4a-tailcall-stage (xa-air-m4a-mmio-stage e8))))))))
     (if (null e9) (list t "xa-air-m4a-selftest") (list nil "xa-air-m4a-selftest" (reverse e9)))))
 
 ;; Audit every audited B3 cold-sink routine in `xa-air-dual-b3-sinks` from its actual AIR-L body in `xa-air-rt-core-mod`,

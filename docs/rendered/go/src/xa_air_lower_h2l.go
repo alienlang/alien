@@ -1,4 +1,4 @@
-// [Alien pure view (go) | 160 fns, 0 structs | 0 effectful]
+// [Alien pure view (go) | 168 fns, 0 structs | 0 effectful]
 package alien
 
 // Alien semantics helpers used below
@@ -600,7 +600,7 @@ func xaAirLR1wPreds(blocks any, b any, nb any, m any) any {
 		blk := alVecRef(blocks, b)
 		tm := xaAirBlkTerm(blk)
 		insts := xaAirBlkInsts(blk)
-		ts := func() any { if pairp(tm) { return xaAirLR1wTargets(xaAirTermArgs(tm), nil) }; return nil }()
+		ts := func() any { if (!(tm == nil)) { return xaAirLR1wTargets(xaAirTermArgs(tm), nil) }; return nil }()
 		return xaAirLR1wPreds(
 			blocks,
 			alWrap((b + 1)),
@@ -904,7 +904,7 @@ func xaAirLR1wTaintBlks(blocks any, b any, nb any, fn any, preds any, tm any) an
 			nb,
 			fn,
 			preds,
-			func() any { if pairp(term) { return xaAirLR1wTaintEdges(xaAirTermArgs(term), fn, tm1) }; return tm1 }(),
+			func() any { if (!(term == nil)) { return xaAirLR1wTaintEdges(xaAirTermArgs(term), fn, tm1) }; return tm1 }(),
 		)
 	}
 }
@@ -3189,7 +3189,8 @@ func xaAirWproofShapeRaw(fi any, roots any, lvl any, b any, i any, j any, acc an
 		return acc
 	} else {
 		r := alHead(roots)
-		w1 := func() any { if (stringp(r) && alTruthy(xaAirWproofOpsKfP(fi, lvl, []any{[]any{alSym("var"), r}}, b, i))) { return xaAirWproofObjAtoms(fi, r) }; return nil }()
+		oa := func() any { if stringp(r) { return xaAirWproofObjAtoms(fi, r) }; return nil }()
+		w1 := func() any { if (pairp(oa) && alTruthy(xaAirWproofOpsKfP(fi, lvl, []any{[]any{alSym("var"), r}}, b, i))) { return oa }; return nil }()
 		as := func() any { if stringp(r) { return xaAirWproofGuardAtoms(fi, lvl, r, b, b, i, 64, w1) }; return nil }()
 		return xaAirWproofShapeRaw(
 			fi,
@@ -3620,5 +3621,169 @@ func xaAirWproofModuleProposalsP(cmod any) any {
 			)
 		},
 	)
+}
+
+// In-place `!map` predecessor accumulator matching `xa-air-v-add-preds` semantics with zero HAMT node copies.
+// !unique: predsM: !map, -> !map
+func xaAirOptAddPredsU(b int64, succs any, predsM map[any]any) map[any]any {
+	if (succs == nil) {
+		return predsM
+	} else {
+		s := alHead(succs)
+		return xaAirOptAddPredsU(b, alTail(succs), alPut(predsM, s, alCons(b, alGet(predsM, s))))
+	}
+}
+
+// In-place `!map` incoming-edge accumulator matching `xa-air-v-add-in-edges` semantics with zero HAMT node copies.
+// !unique: inEdgesM: !map, -> !map
+func xaAirOptAddInEdgesU(b int64, edges any, inEdgesM map[any]any) map[any]any {
+	if (edges == nil) {
+		return inEdgesM
+	} else {
+		e := alHead(edges)
+		s := alHead(e)
+		return xaAirOptAddInEdgesU(
+			b,
+			alTail(edges),
+			alPut(inEdgesM, s, alCons(alCons(b, alTail(e)), alGet(inEdgesM, s))),
+		)
+	}
+}
+
+// True when any candidate in `cand-map` has >= 2 return values (the only case `xa-air-opt-h-inline-post-slot-facts`
+// queries `fn-fix-m`).
+func xaAirOptHMvCandsP(ks any, candMap any) bool {
+	if (ks == nil) {
+		return nil
+	} else if alTruthy(func() any {
+		fn := alGet(candMap, alHead(ks))
+		return ((!(fn == nil)) && pairp(alTail(xaAirFnRets(fn))))
+	}()) {
+		return true
+	} else {
+		return xaAirOptHMvCandsP(alTail(ks), candMap)
+	}
+}
+
+// Filters `funcs` to multi-return functions (`nrets >= 2`); tailcalls match return arity so 1-return functions never
+// affect multi-return slot fixpoint results.
+func xaAirOptHFilterMvFns(funcs any, acc any) any {
+	if (funcs == nil) {
+		return reverse(acc)
+	} else {
+		fn := alHead(funcs)
+		return xaAirOptHFilterMvFns(
+			alTail(funcs),
+			func() any { if pairp(alTail(xaAirFnRets(fn))) { return alCons(fn, acc) }; return acc }(),
+		)
+	}
+}
+
+// Single-function `!i64-vec` CHK dominator pass (state-machine arms keep `idv` uniquely owned without borrows).
+// Modes: `'blk` (next RPO block), `'fst` (find first processed pred), `'mrg` (merge remaining preds), `'int` (intersect).
+// local
+// !unique: idv: !i64-vec, -> !i64-vec
+func xaAirOptIdomDStep(mode any, rpo any, predsM any, nb int64, b int64, ps any, cur int64, f1 int64, f2 int64, idv []int64, rnv any) []int64 {
+	if alEq(mode, alSym("int")) {
+		if (f1 == f2) {
+			return xaAirOptIdomDStep(alSym("mrg"), rpo, predsM, nb, b, ps, f1, 0, 0, idv, rnv)
+		} else if (alVecRef(rnv, f1) > alVecRef(rnv, f2)) {
+			return xaAirOptIdomDStep(alSym("int"), rpo, predsM, nb, b, ps, cur, alVecRef(idv, f1), f2, idv, rnv)
+		} else {
+			return xaAirOptIdomDStep(alSym("int"), rpo, predsM, nb, b, ps, cur, f1, alVecRef(idv, f2), idv, rnv)
+		}
+	} else if alEq(mode, alSym("mrg")) {
+		if (ps == nil) {
+			if (alVecRef(idv, b) == cur) {
+				return xaAirOptIdomDStep(alSym("blk"), rpo, predsM, nb, 0, nil, 0, 0, 0, idv, rnv)
+			} else {
+				return xaAirOptIdomDStep(
+					alSym("blk"),
+					rpo,
+					predsM,
+					nb,
+					0,
+					nil,
+					0,
+					0,
+					0,
+					i64VecSet(i64VecSet(idv, b, cur), nb, 1),
+					rnv,
+				)
+			}
+		} else {
+			p := alHead(ps)
+			if (alVecRef(idv, p) < 0) {
+				return xaAirOptIdomDStep(alSym("mrg"), rpo, predsM, nb, b, alTail(ps), cur, 0, 0, idv, rnv)
+			} else {
+				return xaAirOptIdomDStep(alSym("int"), rpo, predsM, nb, b, alTail(ps), cur, p, cur, idv, rnv)
+			}
+		}
+	} else if alEq(mode, alSym("fst")) {
+		if (ps == nil) {
+			return xaAirOptIdomDStep(alSym("blk"), rpo, predsM, nb, 0, nil, 0, 0, 0, idv, rnv)
+		} else if (alVecRef(idv, alHead(ps)) >= 0) {
+			return xaAirOptIdomDStep(alSym("mrg"), rpo, predsM, nb, b, alTail(ps), alHead(ps), 0, 0, idv, rnv)
+		} else {
+			return xaAirOptIdomDStep(alSym("fst"), rpo, predsM, nb, b, alTail(ps), 0, 0, 0, idv, rnv)
+		}
+	} else if (rpo == nil) {
+		return idv
+	} else {
+		nb0 := alHead(rpo)
+		if (nb0 == 0) {
+			return xaAirOptIdomDStep(alSym("blk"), alTail(rpo), predsM, nb, 0, nil, 0, 0, 0, idv, rnv)
+		} else {
+			return xaAirOptIdomDStep(
+				alSym("fst"),
+				alTail(rpo),
+				predsM,
+				nb,
+				nb0,
+				alGet(predsM, nb0),
+				0,
+				0,
+				0,
+				idv,
+				rnv,
+			)
+		}
+	}
+}
+
+// Converges dense CHK dominators in place over `idv[0..nb)` (slot `nb` is the per-sweep changed flag).
+// local
+// !unique: idv: !i64-vec, -> !i64-vec
+func xaAirOptIdomDFix(rpo any, predsM any, nb int64, idv []int64, rnv any) []int64 {
+	var v1 []int64 = xaAirOptIdomDStep(alSym("blk"), rpo, predsM, nb, 0, nil, 0, 0, 0, i64VecSet(idv, nb, 0), rnv) // !unique
+	if (alVecRef(v1, nb) == 0) {
+		return v1
+	} else {
+		return xaAirOptIdomDFix(rpo, predsM, nb, v1, rnv)
+	}
+}
+
+// Materializes converged dense `idv` into a `!map` (`b -> idom(b)`) once at the end of dominator computation.
+// local
+// !unique: m: !map, -> !map
+func xaAirOptIdomDTomap(rpo any, idv any, m map[any]any) map[any]any {
+	if (rpo == nil) {
+		return m
+	} else {
+		b := alHead(rpo)
+		d := alVecRef(idv, b)
+		return xaAirOptIdomDTomap(
+			alTail(rpo),
+			idv,
+			func() any { if (d >= 0) { return alPut(m, b, d) }; return m }(),
+		)
+	}
+}
+
+// Computes the exact Cooper-Harvey-Kennedy immediate-dominator map using dense `!i64-vec` tables for `nb <= dense-cap`.
+// !unique: -> !map
+func xaAirOptIdomDense(rpo any, predsM any, nb int64, rnv any) map[any]any {
+	var idv []int64 = xaAirOptIdomDFix(rpo, predsM, nb, i64VecSet(i64VecMake(alWrap((nb + 1)), -1), 0, 0), rnv) // !unique
+	return xaAirOptIdomDTomap(rpo, idv, map[any]any{})
 }
 

@@ -486,15 +486,21 @@
 (def xa-air-opt-gvn-av-put (av key ent)
   (if (has (vec-ref av 0) key) av (xa-air-opt-gvn-av-add av key ent)))
 
-;; Joins two GVN states: the full maps intersect as before and the safe pmaps intersect alongside (the barrier-safe
-;; subset of an intersection is the intersection of the subsets, since equal entries classify alike).
+;; Joins two GVN states: the full maps intersect as before and the safe pmaps intersect alongside (reusing `f` directly
+;; whenever both inputs are already barrier-safe, cutting AIR-H and pure AIR-L join work in half).
 (def xa-air-opt-gvn-av-inter (a1 a2)
   (let ((f (xa-air-opt-pmap-inter a1 a2)))
     (cond
       ((eq f a1) a1)
+      ((eq f a2) a2)
       ((fx= (vec-ref f 2) 0) (xa-air-opt-gvn-av-empty))
-      (t (vec (vec-ref f 0) (vec-ref f 1) (vec-ref f 2)
-           (xa-air-opt-pmap-inter (xa-air-opt-gvn-av-safe a1) (xa-air-opt-gvn-av-safe a2)))))))
+      (t
+       (let ((s1 (xa-air-opt-gvn-av-safe a1))
+             (s2 (xa-air-opt-gvn-av-safe a2)))
+         (vec (vec-ref f 0) (vec-ref f 1) (vec-ref f 2)
+           (if (and (eq (vec-ref s1 0) (vec-ref a1 0)) (eq (vec-ref s2 0) (vec-ref a2 0)))
+             f
+             (xa-air-opt-pmap-inter s1 s2))))))))
 
 ;; Give only the unindexed, plain i64 sandbox load a canonical key. Ordinary GVN barriers
 ;; invalidate it (including raw stores that may alias TC), and joins require a common definition.
@@ -515,29 +521,18 @@
     (list (if chg (xa-air-list-to-vec (reverse acc)) insts) av subst tests chg)
     (let* ((orig (vec-ref insts i))
            (ins (if (fx= (map-len subst) 0) orig (xa-air-opt-subst-inst orig subst)))
-           ;; One air-inst spine walk: every constant `nth` here would otherwise re-walk the record.
-           (ia (if (pairp ins) (cdr ins) nil))
-           (dsts0 (if (pairp ia) (car ia) nil))
-           (ib (if (pairp ia) (cdr ia) nil))
-           (op0 (if (pairp ib) (car ib) nil))
-           (ic (if (pairp ib) (cdr ib) nil))
-           (iargs (if (pairp ic) (car ic) nil))
-           (id (if (pairp ic) (cdr ic) nil))
-           (ie (if (pairp id) (cdr id) nil))
+           (dsts0 (xa-air-inst-dsts ins))
+           (op0 (xa-air-inst-op ins))
+           (iargs (xa-air-inst-args ins))
            (op (if (stringp op0) op0 (str op0)))
            (sb-load (and (not hi) (equal op "l.tc.load")))
            (eligible (or sb-load (xa-air-opt-gvn-op-p op hi)))
            (dsts (if eligible dsts0 nil))
            (one (and (pairp dsts) (null (cdr dsts))))
-           (facts
-             (if (and one (pairp id))
-               (car id)
-               nil))
+           (facts (if one (xa-air-inst-facts ins) nil))
            (av-m (vec-ref av 0))
            (av-nonempty (fx> (map-len av-m) 0))
-           (attrs (if (or one av-nonempty)
-                    (let ((ig (if (pairp ie) (cdr ie) nil))) (if (pairp ig) (car ig) nil))
-                    nil))
+           (attrs (if (or one av-nonempty) (xa-air-inst-attrs ins) nil))
            (key0 (if (and one
                           (or (null facts) (not (or (xa-air-opt-tags-has-p facts "unique")
                                                    (xa-air-opt-tags-has-p facts "young"))))
@@ -567,7 +562,7 @@
                (known (if (and pred av-nonempty) (nth 3 (get av-m (cat "?" key))) nil)))
           (cond
             ((and (not (null known)) (or hi (xa-air-v-type-is-p (xa-air-v-dst-type dst) "b1")))
-             (let ((src (if (pairp ie) (car ie) nil))
+             (let ((src (xa-air-inst-src ins))
                    (truth (eq known 'true))
                    (prefix (if chg acc (xa-air-opt-gvn-prefix insts 0 i nil))))
                (xa-air-opt-gvn-insts insts (fx+ i 1) n av cold subst (put tests name known)
@@ -622,17 +617,27 @@
         (xa-air-opt-gvn-in-rest (cdr preds) exit-m bname
           (xa-air-opt-gvn-av-inter av (xa-air-opt-gvn-in-edge state bname)))))))
 
+;; Fast zero-alloc pre-check for multi-predecessor GVN joins: nil if any predecessor is unvisited or carries an empty
+;; exit state with no branch-edge fact (in which case the join is guaranteed empty, skipping all LCA/HAMT intersections).
+(def- xa-air-opt-gvn-preds-ok-p (preds exit-m) -> bool
+  (if (null preds)
+    t
+    (let ((st (get exit-m (car preds))))
+      (if (or (null st) (and (null (cdr st)) (fx= (vec-ref (car st) 2) 0)))
+        nil
+        (xa-air-opt-gvn-preds-ok-p (cdr preds) exit-m)))))
+
 ;; Starts handler or loop-entry paths without facts not proven on each incoming edge.
 (def xa-air-opt-gvn-in (preds exit-m bname)
   (if (not (pairp preds))
     (xa-air-opt-gvn-av-empty)
     (let ((state (get exit-m (car preds))))
-      (if (null state)
-        (xa-air-opt-gvn-av-empty)
-        (let ((av0 (xa-air-opt-gvn-in-edge state bname)))
-          (if (null (cdr preds))
-            av0
-            (xa-air-opt-gvn-in-rest (cdr preds) exit-m bname av0)))))))
+      (cond
+        ((null state) (xa-air-opt-gvn-av-empty))
+        ((null (cdr preds)) (xa-air-opt-gvn-in-edge state bname))
+        ((and (null (cdr state)) (fx= (vec-ref (car state) 2) 0)) (xa-air-opt-gvn-av-empty))
+        ((not (xa-air-opt-gvn-preds-ok-p (cdr preds) exit-m)) (xa-air-opt-gvn-av-empty))
+        (t (xa-air-opt-gvn-in-rest (cdr preds) exit-m bname (xa-air-opt-gvn-in-edge state bname)))))))
 
 ;; Describes a branch only if its defining test is still available after walking the block.
 (def xa-air-opt-gvn-branch (term av tests)
@@ -682,29 +687,22 @@
 ;; Visits reachable blocks in RPO, keeping separate availability, copy, and predicate tables. An instruction-free
 ;; terminal (a shared trap or bare `ret`) cannot introduce a normal or exceptional successor. Rewrite any operands but
 ;; skip its potentially quadratic predecessor intersection, instruction walk, and unused exit-state insertion.
-(def- xa-air-opt-gvn-rpo-opt (rpo (blocks vec) pred-m exit-m subst tests edits cfg-chg hi valtbl has-hnd)
+(def- xa-air-opt-gvn-rpo-opt (rpo (blocks vec) pred-m exit-m subst tests (edits !map) cfg-chg hi valtbl has-hnd)
   (if (null rpo)
     (list subst edits cfg-chg exit-m tests)
     (let* ((b (car rpo))
            (blk (vec-ref blocks b))
-           ;; One air-blk spine walk: name, params, insts, term and attrs are all read on the hot path.
-           (ba (if (pairp blk) (cdr blk) nil))
-           (bb (if (pairp ba) (cdr ba) nil))
-           (bname (if (pairp bb) (car bb) nil))
-           (bc (if (pairp bb) (cdr bb) nil))
-           (bparams (if (pairp bc) (car bc) nil))
-           (bd (if (pairp bc) (cdr bc) nil))
-           (insts (if (pairp bd) (car bd) nil))
+           (bname (xa-air-blk-name blk))
+           (bparams (xa-air-blk-params blk))
+           (insts (xa-air-blk-insts blk))
            (ni (vec-len insts))
-           (be (if (pairp bd) (cdr bd) nil))
-           (term0 (if (pairp be) (car be) nil))
-           (bf (if (pairp be) (cdr be) nil))
-           (battrs (if (pairp bf) (car bf) nil)))
+           (term0 (xa-air-blk-term blk))
+           (battrs (xa-air-blk-attrs blk)))
       (if (and (fx= ni 0) (xa-air-opt-gvn-no-succ-p term0))
-        (let* ((nt (if (fx= (map-len subst) 0) term0 (xa-air-opt-subst-term term0 subst)))
-               (ne (if (eq nt term0) edits
-                     (put edits b (xa-air-mk-blk b bname bparams insts nt battrs)))))
-          (xa-air-opt-gvn-rpo-opt (cdr rpo) blocks pred-m exit-m subst tests ne cfg-chg hi valtbl has-hnd))
+        (let ((nt (if (fx= (map-len subst) 0) term0 (xa-air-opt-subst-term term0 subst))))
+          (xa-air-opt-gvn-rpo-opt (cdr rpo) blocks pred-m exit-m subst tests
+            (if (eq nt term0) edits (put edits b (xa-air-mk-blk b bname bparams insts nt battrs)))
+            cfg-chg hi valtbl has-hnd))
         (let* ((preds (if (or (fx= b 0) (and has-hnd (xa-air-opt-tags-has-p battrs "handler"))) nil (get pred-m b)))
                (in (xa-air-opt-gvn-in preds exit-m bname))
                (ir (xa-air-opt-gvn-insts insts 0 ni in (and (not hi) (xa-air-opt-tags-has-p battrs "cold")) subst tests
@@ -714,61 +712,107 @@
                (ntests (nth 3 ir))
                (term (if (fx= (map-len nsubst) 0) term0 (xa-air-opt-subst-term term0 nsubst)))
                (nterm (xa-air-opt-gvn-term term av ntests))
-               (nedits (if (or (car (cdr (cdr (cdr (cdr ir))))) (not (eq nterm term0)))
-                         (put edits b (xa-air-mk-blk b bname bparams (nth 0 ir) nterm battrs))
-                         edits))
-               (br (xa-air-opt-gvn-branch nterm av ntests)))
-          (xa-air-opt-gvn-rpo-opt (cdr rpo) blocks pred-m (put exit-m b (cons av br)) nsubst ntests nedits
+               (ed-p (or (car (cdr (cdr (cdr (cdr ir))))) (not (eq nterm term0))))
+               (no-s (xa-air-opt-gvn-no-succ-p nterm)))
+          (xa-air-opt-gvn-rpo-opt (cdr rpo) blocks pred-m
+            (if no-s exit-m (put exit-m b (cons av (xa-air-opt-gvn-branch nterm av ntests))))
+            nsubst ntests
+            (if ed-p (put edits b (xa-air-mk-blk b bname bparams (nth 0 ir) nterm battrs)) edits)
             (or cfg-chg (not (eq nterm term))) hi valtbl has-hnd))))))
 
 ;; Compatibility wrapper running GVN RPO walk with handler checks enabled.
 (def xa-air-opt-gvn-rpo (rpo blocks pred-m exit-m subst tests edits cfg-chg hi valtbl)
-  (xa-air-opt-gvn-rpo-opt rpo blocks pred-m exit-m subst tests edits cfg-chg hi valtbl t))
+  (xa-air-opt-gvn-rpo-opt rpo blocks pred-m exit-m subst tests
+    (if (fx= (map-len edits) 0) (map) (xa-air-copy-to-umap (map-keys edits) edits (map)))
+    cfg-chg hi valtbl t))
+
+;; In-place `!map` predecessor-edge builder for `xa-air-opt-gvn-preds-opt`; returns `nil` on `h.case`.
+(def- xa-air-opt-gvn-preds-u (rpo (blocks vec) blkidx scan-insts-p (b i64) targs insts (i i64) (ni i64) ab-args (preds !map))
+  (cond
+    ((pairp targs)
+     (let* ((a (car targs))
+            (tag (if (pairp a) (car a) nil))
+            (s (cond
+                 ((eq tag 'blk-ref) (get blkidx (nth 1 a)))
+                 ((eq tag 'sw-arm)
+                  (let ((bref (nth 2 a)))
+                    (if (and (pairp bref) (eq (car bref) 'blk-ref)) (get blkidx (nth 1 bref)) nil)))
+                 (t nil)))
+            (prev (if (null s) nil (get preds s)))
+            (skip (or (null s) (eq prev 'handler) (and (pairp prev) (fx= (car prev) b)))))
+       (xa-air-opt-gvn-preds-u rpo blocks blkidx scan-insts-p b (cdr targs) insts i ni nil
+         (if skip preds (put preds s (cons b prev))))))
+    ((pairp ab-args)
+     (let* ((a (car ab-args))
+            (ref (if (eq (xa-air-v-op-tag a) 'sw-arm) (nth 2 a) a))
+            (s (if (eq (xa-air-v-op-tag ref) 'blk-ref) (get blkidx (nth 1 ref)) nil)))
+       (xa-air-opt-gvn-preds-u rpo blocks blkidx scan-insts-p b nil insts i ni (cdr ab-args)
+         (if (null s) preds (put preds s 'handler)))))
+    ((fx< i ni)
+     (let* ((ins (vec-ref insts i))
+            (op (xa-air-inst-op ins)))
+       (cond
+         ((or (equal op "h.case") (eq op 'h.case)) nil)
+         ((or (equal op "h.catch.enter") (eq op 'h.catch.enter))
+          (xa-air-opt-gvn-preds-u rpo blocks blkidx scan-insts-p b nil insts (fx+ i 1) ni (xa-air-inst-args ins) preds))
+         (t (xa-air-opt-gvn-preds-u rpo blocks blkidx scan-insts-p b nil insts (fx+ i 1) ni nil preds)))))
+    ((null rpo) preds)
+    (t
+     (let* ((nb (car rpo))
+            (blk (vec-ref blocks nb))
+            (term (xa-air-blk-term blk))
+            (is (if scan-insts-p (xa-air-blk-insts blk) nil)))
+       (xa-air-opt-gvn-preds-u (cdr rpo) blocks blkidx scan-insts-p nb
+         (if (null term) nil (xa-air-term-args term)) is 0 (if (null is) 0 (vec-len is)) nil preds)))))
 
 ;; Builds predecessor lists from reachable blocks, skipping instruction scans when no handler/h.case is possible.
 (def xa-air-opt-gvn-preds-opt (rpo blocks blkidx preds scan-insts-p)
-  (if (or (null preds) (null rpo))
-    preds
-    (let* ((b (car rpo))
-           (blk (vec-ref blocks b))
-           (ba (if (pairp blk) (cdr blk) nil))
-           (bb (if (pairp ba) (cdr ba) nil))
-           (bc (if (pairp bb) (cdr bb) nil))
-           (bd (if (pairp bc) (cdr bc) nil))
-           (be (if (pairp bd) (cdr bd) nil))
-           (term (if (pairp be) (car be) nil))
-           (p1 (if (null term) preds (xa-air-opt-l-spred-args (xa-air-term-args term) b blkidx preds)))
-           (p2 (if scan-insts-p
-                 (let ((insts (if (pairp bd) (car bd) nil)))
-                   (xa-air-opt-gvn-body-preds insts 0 (vec-len insts) blkidx p1))
-                 p1)))
-      (xa-air-opt-gvn-preds-opt (cdr rpo) blocks blkidx p2 scan-insts-p))))
+  (if (null preds)
+    nil
+    (xa-air-opt-gvn-preds-u rpo blocks blkidx scan-insts-p 0 nil nil 0 0 nil
+      (if (fx= (map-len preds) 0) (map) (xa-air-copy-to-umap (map-keys preds) preds (map))))))
 
 ;; Runs availability-driven GVN and branch folding with precomputed has-hnd and scan-body-p; returns (blocks changed
 ;; cfg-changed rpo-pair aux), preserving any RPO rebuilt here when edges did not change. aux is the
 ;; (exit-m tests pred-m rpo-pair cfg-changed) dataflow state for the jump threader whenever the RPO walk ran, else nil.
 (def xa-air-opt-gvn-opt-aux (blocks blkidx rr-opt hi valtbl has-hnd scan-body-p)
   (let ((nb (vec-len blocks)))
-    (if (not (xa-air-opt-gvn-cands-blks-p blocks 0 nb 0 hi))
-      (list blocks nil nil rr-opt nil)
-      (let* ((rr-in (if (null rr-opt) (xa-air-opt-blks-rpo-opt blocks blkidx has-hnd) rr-opt))
-             (rpo (car rr-in))
-             (pred-m (xa-air-opt-gvn-preds-opt rpo blocks blkidx (map) (or hi has-hnd scan-body-p))))
-        (if (null pred-m)
-          (list blocks nil nil rr-in nil)
-          (let* ((rr (xa-air-opt-gvn-rpo-opt rpo blocks pred-m (map) (map) (map) (map) nil hi valtbl has-hnd))
-                 (subst (nth 0 rr))
-                 (edits (nth 1 rr))
-                 (aux (list (nth 3 rr) (nth 4 rr) pred-m rr-in (nth 2 rr))))
-            (if (fx= (map-len edits) 0)
-              (list blocks nil nil rr-in aux)
-              (let* ((merged (xa-air-opt-h-merge-blks blocks 0 nb edits nil))
-                     (all-vis (fx= (xa-list-len rpo) nb))
-                     (cfg-chg (nth 2 rr)))
-                (list (if (or (fx= (map-len subst) 0) all-vis)
-                        merged
-                        (xa-air-opt-apply-subst-blks merged 0 nb subst nil))
-                  t cfg-chg (if cfg-chg nil rr-in) aux)))))))))
+    (cond
+      ((not (xa-air-opt-gvn-cands-blks-p blocks 0 nb 0 hi))
+       (list blocks nil nil rr-opt nil))
+      ((and (fx= nb 1) (not hi) (not has-hnd) (not scan-body-p)
+            (xa-air-opt-gvn-no-succ-p (xa-air-blk-term (vec-ref blocks 0))))
+       (let* ((blk (vec-ref blocks 0))
+              (insts (xa-air-blk-insts blk))
+              (term0 (xa-air-blk-term blk))
+              (battrs (xa-air-blk-attrs blk))
+              (ir (xa-air-opt-gvn-insts insts 0 (vec-len insts) (xa-air-opt-gvn-av-empty)
+                    (xa-air-opt-tags-has-p battrs "cold") (map) (map) nil nil nil valtbl))
+              (nsubst (nth 2 ir))
+              (term (if (fx= (map-len nsubst) 0) term0 (xa-air-opt-subst-term term0 nsubst))))
+         (if (or (car (cdr (cdr (cdr (cdr ir))))) (not (eq term term0)))
+           (list (vec (xa-air-mk-blk 0 (xa-air-blk-name blk) (xa-air-blk-params blk) (nth 0 ir) term battrs))
+             t nil rr-opt nil)
+           (list blocks nil nil rr-opt nil))))
+      (t
+       (let* ((rr-in (if (null rr-opt) (xa-air-opt-blks-rpo-opt blocks blkidx has-hnd) rr-opt))
+              (rpo (car rr-in))
+              (pred-m (xa-air-opt-gvn-preds-opt rpo blocks blkidx (map) (or hi has-hnd scan-body-p))))
+         (if (null pred-m)
+           (list blocks nil nil rr-in nil)
+           (let* ((rr (xa-air-opt-gvn-rpo-opt rpo blocks pred-m (map) (map) (map) (map) nil hi valtbl has-hnd))
+                  (subst (nth 0 rr))
+                  (edits (nth 1 rr))
+                  (aux (list (nth 3 rr) (nth 4 rr) pred-m rr-in (nth 2 rr))))
+             (if (fx= (map-len edits) 0)
+               (list blocks nil nil rr-in aux)
+               (let* ((merged (xa-air-opt-h-merge-blks blocks 0 nb edits nil))
+                      (all-vis (fx= (xa-list-len rpo) nb))
+                      (cfg-chg (nth 2 rr)))
+                 (list (if (or (fx= (map-len subst) 0) all-vis)
+                         merged
+                         (xa-air-opt-apply-subst-blks merged 0 nb subst nil))
+                   t cfg-chg (if cfg-chg nil rr-in) aux))))))))))
 
 ;; Runs availability-driven GVN and branch folding with precomputed has-hnd and scan-body-p;
 ;; returns (blocks changed cfg-changed rpo-pair) preserving any RPO rebuilt here when edges did not change.
@@ -1785,58 +1829,61 @@
 ;; ============================================================================
 
 ;; Records every incoming blk-ref edge count, and edge arguments only for blocks that declare block parameters.
-(def xa-air-opt-l-sc-add-edges-ops (args blocks blkidx in-edges-m in-cnt-m)
-  (if (null args)
-    (cons in-edges-m in-cnt-m)
-    (let* ((a (car args))
-           (tag (if (pairp a) (car a) nil))
-           (bref (cond
-                   ((eq tag 'blk-ref) a)
-                   ((and (eq tag 'sw-arm) (pairp (nth 2 a)) (eq (car (nth 2 a)) 'blk-ref)) (nth 2 a))
-                   (t nil)))
-           (tid (if (null bref) nil (get blkidx (nth 1 bref)))))
-      (if (null tid)
-        (xa-air-opt-l-sc-add-edges-ops (cdr args) blocks blkidx in-edges-m in-cnt-m)
-        (let* ((prev-c (get in-cnt-m tid))
-               (nc (if (null prev-c) 1 (fx+ prev-c 1)))
-               (ne (if (pairp (xa-air-blk-params (vec-ref blocks tid)))
-                     (put in-edges-m tid (cons (nth 2 bref) (get in-edges-m tid)))
-                     in-edges-m)))
-          (xa-air-opt-l-sc-add-edges-ops (cdr args) blocks blkidx ne (put in-cnt-m tid nc)))))))
+;; Unified in-place `!map` scan of reachable blocks in RPO collecting incoming edge lists/counts and abnormal/catch info.
+(def- xa-air-opt-l-sc-scan-u (rpo (blocks vec) blkidx scan-body-p (b i64) targs insts (i i64) (ni i64) ab-args
+                              (in-edges-m !map) (in-cnt-m !map) (abnormal-m !map) (has-ce-m !map))
+  (cond
+    ((pairp targs)
+     (let* ((a (car targs))
+            (tag (if (pairp a) (car a) nil))
+            (bref (cond
+                    ((eq tag 'blk-ref) a)
+                    ((and (eq tag 'sw-arm) (pairp (nth 2 a)) (eq (car (nth 2 a)) 'blk-ref)) (nth 2 a))
+                    (t nil)))
+            (tid (if (null bref) nil (get blkidx (nth 1 bref)))))
+       (if (null tid)
+         (xa-air-opt-l-sc-scan-u rpo blocks blkidx scan-body-p b (cdr targs) insts i ni nil in-edges-m in-cnt-m abnormal-m has-ce-m)
+         (let* ((prev-c (get in-cnt-m tid))
+                (nc (if (null prev-c) 1 (fx+ prev-c 1)))
+                (has-p (pairp (xa-air-blk-params (vec-ref blocks tid)))))
+           (xa-air-opt-l-sc-scan-u rpo blocks blkidx scan-body-p b (cdr targs) insts i ni nil
+             (if has-p (put in-edges-m tid (cons (nth 2 bref) (get in-edges-m tid))) in-edges-m)
+             (put in-cnt-m tid nc) abnormal-m has-ce-m)))))
+    ((pairp ab-args)
+     (let* ((a (car ab-args))
+            (ref (if (eq (xa-air-v-op-tag a) 'sw-arm) (nth 2 a) a))
+            (s (if (eq (xa-air-v-op-tag ref) 'blk-ref) (get blkidx (nth 1 ref)) nil)))
+       (xa-air-opt-l-sc-scan-u rpo blocks blkidx scan-body-p b nil insts i ni (cdr ab-args)
+         in-edges-m in-cnt-m (if (null s) abnormal-m (put abnormal-m s t)) has-ce-m)))
+    ((fx< i ni)
+     (let* ((ins (vec-ref insts i))
+            (op (xa-air-inst-op ins)))
+       (cond
+         ((or (equal op "h.catch.enter") (eq op 'h.catch.enter))
+          (xa-air-opt-l-sc-scan-u rpo blocks blkidx scan-body-p b nil insts (fx+ i 1) ni (xa-air-inst-args ins)
+            in-edges-m in-cnt-m abnormal-m (put has-ce-m b t)))
+         ((or (equal op "h.case") (eq op 'h.case))
+          (xa-air-opt-l-sc-scan-u rpo blocks blkidx scan-body-p b nil insts (fx+ i 1) ni (xa-air-inst-args ins)
+            in-edges-m in-cnt-m abnormal-m has-ce-m))
+         (t (xa-air-opt-l-sc-scan-u rpo blocks blkidx scan-body-p b nil insts (fx+ i 1) ni nil
+              in-edges-m in-cnt-m abnormal-m has-ce-m)))))
+    ((null rpo) (list in-edges-m in-cnt-m abnormal-m has-ce-m))
+    (t
+     (let* ((nb (car rpo))
+            (blk (vec-ref blocks nb))
+            (term (xa-air-blk-term blk))
+            (is (if scan-body-p (xa-air-blk-insts blk) nil)))
+       (xa-air-opt-l-sc-scan-u (cdr rpo) blocks blkidx scan-body-p nb
+         (if (null term) nil (xa-air-term-args term)) is 0 (if (null is) 0 (vec-len is)) nil
+         in-edges-m in-cnt-m abnormal-m has-ce-m)))))
 
-;; Marks abnormal targets from h.catch.enter or h.case instructions and flags blocks containing h.catch.enter.
-(def xa-air-opt-l-sc-scan-body-insts (insts i n b blkidx abnormal-m has-ce-m)
-  (if (fx>= i n)
-    (cons abnormal-m has-ce-m)
-    (let* ((ins (vec-ref insts i))
-           (op (xa-air-inst-op ins)))
-      (cond
-        ((or (equal op "h.catch.enter") (eq op 'h.catch.enter))
-         (xa-air-opt-l-sc-scan-body-insts insts (fx+ i 1) n b blkidx
-           (xa-air-opt-gvn-abnormal-args (xa-air-inst-args ins) blkidx abnormal-m)
-           (put has-ce-m b t)))
-        ((or (equal op "h.case") (eq op 'h.case))
-         (xa-air-opt-l-sc-scan-body-insts insts (fx+ i 1) n b blkidx
-           (xa-air-opt-gvn-abnormal-args (xa-air-inst-args ins) blkidx abnormal-m)
-           has-ce-m))
-        (t (xa-air-opt-l-sc-scan-body-insts insts (fx+ i 1) n b blkidx abnormal-m has-ce-m))))))
-
-;; Scans reachable blocks in RPO to collect exact incoming edge lists/counts and abnormal/catch metadata.
+;; Scans reachable blocks in RPO to collect exact incoming edge lists/counts and abnormal/catch metadata via `!map`.
 (def xa-air-opt-l-sc-scan-rpo (rpo blocks blkidx scan-body-p in-edges-m in-cnt-m abnormal-m has-ce-m)
-  (if (null rpo)
-    (list in-edges-m in-cnt-m abnormal-m has-ce-m)
-    (let* ((b (car rpo))
-           (blk (vec-ref blocks b))
-           (term (xa-air-blk-term blk))
-           (er (if (null term)
-                 (cons in-edges-m in-cnt-m)
-                 (xa-air-opt-l-sc-add-edges-ops (xa-air-term-args term) blocks blkidx in-edges-m in-cnt-m)))
-           (br (if scan-body-p
-                 (let ((insts (xa-air-blk-insts blk)))
-                   (xa-air-opt-l-sc-scan-body-insts insts 0 (vec-len insts) b blkidx abnormal-m has-ce-m))
-                 (cons abnormal-m has-ce-m))))
-      (xa-air-opt-l-sc-scan-rpo (cdr rpo) blocks blkidx scan-body-p
-        (car er) (cdr er) (car br) (cdr br)))))
+  (xa-air-opt-l-sc-scan-u rpo blocks blkidx scan-body-p 0 nil nil 0 0 nil
+    (if (fx= (map-len in-edges-m) 0) (map) (xa-air-copy-to-umap (map-keys in-edges-m) in-edges-m (map)))
+    (if (fx= (map-len in-cnt-m) 0) (map) (xa-air-copy-to-umap (map-keys in-cnt-m) in-cnt-m (map)))
+    (if (fx= (map-len abnormal-m) 0) (map) (xa-air-copy-to-umap (map-keys abnormal-m) abnormal-m (map)))
+    (if (fx= (map-len has-ce-m) 0) (map) (xa-air-copy-to-umap (map-keys has-ce-m) has-ce-m (map)))))
 
 ;; Checks whether a single fact on a block parameter is safely preserved when substituted with `rep-facts` at AIR-L:
 ;; `"fix"` is always safe to drop; `("kind" K)` and `("tag" T)` require the exact fact on `rep-facts` (needed by atomic

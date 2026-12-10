@@ -1251,6 +1251,21 @@
     (let ((f (car hfns)))
       (xa-air-weight-hfns-loop (cdr hfns) (cons (cons (xa-air-hfn-weight f) f) acc)))))
 
+;; Maps each pre-certification function name to its original weight so LPT chunking preserves exact baseline layout.
+(def- xa-air-hfn-weight-map (hfns (acc !map)) -> !map
+  (if (null hfns)
+    acc
+    (let ((f (car hfns)))
+      (xa-air-hfn-weight-map (cdr hfns) (put acc (xa-air-fn-name f) (xa-air-hfn-weight f))))))
+
+;; Pairs each function in `hfns` with its pre-certification weight from `wmap` (falling back to current weight).
+(def- xa-air-weight-hfns-orig-loop (hfns wmap acc)
+  (if (null hfns)
+    (reverse acc)
+    (let* ((f (car hfns))
+           (w0 (get wmap (xa-air-fn-name f))))
+      (xa-air-weight-hfns-orig-loop (cdr hfns) wmap (cons (cons (if (null w0) (xa-air-hfn-weight f) w0) f) acc)))))
+
 ;; Find the bucket index in `[0, k)` with minimum current load (breaking ties by smallest index).
 (def xa-air-lpt-min-idx (loads i k best-i best-v)
   (if (fx>= i k)
@@ -2223,7 +2238,7 @@
          (fn-lbl-map (xa-air-reg-lifted-lams-loop hfuncs fn-lbl-map0 0))
          (cmod0b (xa-air-emit-lam-clos hfuncs fn-lbl-map top-fn cmod0))
          (data-map (xa-air-build-data-map-loop mod-data (map)))
-         (wcr (xa-air-wproof-certify-fns hfuncs (xa-air-h2l-build-data-kinds mod-data (map))))
+         (wcr (xa-air-wproof-certify-fns-opt hfuncs (xa-air-h2l-build-data-kinds mod-data (map))))
          (data-kinds (cdr wcr))
          (cmodp (xa-air-preintern-data-loop mod-data cmod0b))
          (f-sp (xa-air-split-top-fn (car wcr) top-fn (xa-cmod-xcmfuns cmodp) nil nil))
@@ -2236,7 +2251,10 @@
          (id0 (xa-cmod-xcmid cmodp))
          (n-u (xa-list-len u-hfns))
          (nchunks (xa-air-choose-nchunks n-u pre-jit-p))
-         (u-chunks (xa-air-lpt-partition (xa-air-weight-hfns-loop u-hfns nil) nchunks))
+         (u-weighted (if (xa-sb-has-p (xa-air-wproof-tbl-key) data-kinds)
+                       (xa-air-weight-hfns-loop u-hfns nil)
+                       (xa-air-weight-hfns-orig-loop u-hfns (xa-air-hfn-weight-map hfuncs (map)) nil)))
+         (u-chunks (xa-air-lpt-partition u-weighted nchunks))
          (k-user (xa-list-len u-chunks))
          (wopts (list pre-jit-p prof)))
     (if pre-jit-p

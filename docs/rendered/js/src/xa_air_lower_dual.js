@@ -1686,10 +1686,10 @@ function xaAirIntFpRetRegP(lay, fidx) {
 
 /** Extract the `(convs (params ...) (rets ...))` payload of an instruction or terminator's `(attr abi ...)` clause. */
 function xaAirIntAbiAttr(ins) {
-  if ((!pairp(ins))) {
+  const tag = (vecp(ins) ? al_vec_ref(ins, 0n) : (pairp(ins) ? head(ins) : null));
+  if ((tag === null)) {
     return null;
   } else {
-    const tag = head(ins);
     const attrs = (al_eq(tag, sym("air-inst")) ? xaAirInstAttrs(ins) : (al_eq(tag, sym("air-term")) ? xaAirTermAttrs(ins) : null));
     const av = ((attrs === null) ? null : xaAirVGetAttr(attrs, "abi"));
     if ((pairp(av) && pairp(tail(av)))) {
@@ -2752,7 +2752,7 @@ function xaAirW13bVerifyAbiBlks(blks, b, nb, fm) {
       return e1;
     } else {
       const tm = xaAirBlkTerm(blk);
-      const top = (pairp(tm) ? al_str(xaAirTermOp(tm)) : "");
+      const top = ((!(tm === null)) ? al_str(xaAirTermOp(tm)) : "");
       const e2 = (
         (al_equal(top, "tailcall") || al_equal(top, "tailcall.u"))
           ? xaAirW13bVerifyAbiSite(tm, xaAirTermArgs(tm), null, fm)

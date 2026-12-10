@@ -1964,10 +1964,16 @@ end).
 
 %% Extract the `(convs (params ...) (rets ...))` payload of an instruction or terminator's `(attr abi ...)` clause.
 xa_air_int_abi_attr(Ins) ->
-    case (not (is_list(Ins) andalso Ins =/= [])) of
+    Tag = case (is_tuple(Ins) andalso element(1, Ins) =:= al_vec) of
+        true -> al_at(Ins, 0);
+        false -> case (is_list(Ins) andalso Ins =/= []) of
+            true -> al_car(Ins);
+            false -> nil
+        end
+    end,
+    case (Tag =:= nil orelse Tag =:= []) of
         true -> nil;
         false ->
-            Tag = al_car(Ins),
             Attrs = case (Tag =:= 'air-inst') of
                 true -> xa_air_inst_attrs(Ins);
                 false -> case (Tag =:= 'air-term') of
@@ -3189,7 +3195,7 @@ xa_air_w13b_verify_abi_blks(Blks, B, Nb, Fm) ->
                 true -> E1;
                 false ->
                     Tm = xa_air_blk_term(Blk),
-                    Top = case (is_list(Tm) andalso Tm =/= []) of
+                    Top = case (not (Tm =:= nil orelse Tm =:= [])) of
                         true -> al_str(xa_air_term_op(Tm));
                         false -> ""
                     end,

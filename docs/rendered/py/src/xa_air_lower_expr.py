@@ -1,4 +1,4 @@
-# [Alien pure view (python) | 160 fns, 0 structs | 0 effectful]
+# [Alien pure view (python) | 161 fns, 0 structs | 0 effectful]
 from __future__ import annotations
 # Alien semantics helpers used below
 class _AlSym:  # an Alien symbol: interned by name, so == / is / case compare symbols by name (never equal to a string)
@@ -2673,16 +2673,12 @@ def xa_air_l_reg_insts_vt(insts, i, n, blk_id, valtbl, valord_rev, vid):
         return [valtbl, valord_rev, vid]
     else:
         ins = al_vec_ref(insts, i)
-        ia = (tail(ins) if pairp(ins) else None)
-        dsts = (head(ia) if pairp(ia) else None)
+        dsts = xa_air_inst_dsts(ins)
         if (dsts is None):
             return xa_air_l_reg_insts_vt(insts, al_wrap((i + 1)), n, blk_id, valtbl, valord_rev, vid)
         else:
-            ib = (tail(ia) if pairp(ia) else None)
-            op = (head(ib) if pairp(ib) else None)
-            ic = (tail(ib) if pairp(ib) else None)
-            id = (tail(ic) if pairp(ic) else None)
-            facts = (head(id) if pairp(id) else None)
+            op = xa_air_inst_op(ins)
+            facts = xa_air_inst_facts(ins)
             if (tail(dsts) is None):
                 d = head(dsts)
                 dname = head(d)
@@ -2691,10 +2687,31 @@ def xa_air_l_reg_insts_vt(insts, i, n, blk_id, valtbl, valord_rev, vid):
                 st = xa_air_l_reg_dsts_vt(dsts, op, facts, blk_id, i, valtbl, valord_rev, vid)
                 return xa_air_l_reg_insts_vt(insts, al_wrap((i + 1)), n, blk_id, nth(0, st), nth(1, st), nth(2, st))
 
-# Finalize raw lowered blocks into indexed AIR block records, attaching `loop-header` where needed and
-# building `valtbl`, `valord`, and `blkidx`.
-def xa_air_l_build_blks_loop(raw_blks, blk_id, loophdr, self_tgt, blk_acc, valtbl, valord_rev, vid, blkidx):
-    if (raw_blks is None):
+# Unified in-place `!map` builder for `xa-air-l-build-blks-loop`: populates `valtbl` and `blkidx` with
+# `rt_fbip_map_put` and zero per-block helper tuple allocations.
+# local
+# !unique: valtbl: !map, blkidx: !map
+def xa_air_l_build_blks_u(raw_blks, blk_id: int, loophdr, self_tgt, blk_acc, bparams, cur_b: int, insts, i: int, ni: int, dsts, iop, ifacts, valtbl: dict[Any, Any], valord_rev, vid: int, blkidx: dict[Any, Any]):
+    if pairp(dsts):
+        d = head(dsts)
+        return xa_air_l_build_blks_u(raw_blks, blk_id, loophdr, self_tgt, blk_acc, None, cur_b, insts, i, ni, tail(dsts), iop, ifacts, map_put(valtbl, head(d), [vid, head(tail(d)), ifacts, cur_b, al_wrap((i - 1)), iop]), cons(head(d), valord_rev), al_wrap((vid + 1)), blkidx)
+    elif pairp(bparams):
+        p = head(bparams)
+        return xa_air_l_build_blks_u(raw_blks, blk_id, loophdr, self_tgt, blk_acc, tail(bparams), cur_b, insts, i, ni, None, None, None, map_put(valtbl, head(p), [vid, head(tail(p)), nth(2, p), cur_b, -1, "param"]), cons(head(p), valord_rev), al_wrap((vid + 1)), blkidx)
+    elif (i < ni):
+        ins = al_vec_ref(insts, i)
+        ds = xa_air_inst_dsts(ins)
+        if (ds is None):
+            return xa_air_l_build_blks_u(raw_blks, blk_id, loophdr, self_tgt, blk_acc, None, cur_b, insts, al_wrap((i + 1)), ni, None, None, None, valtbl, valord_rev, vid, blkidx)
+        else:
+            op = xa_air_inst_op(ins)
+            facts = xa_air_inst_facts(ins)
+            d0 = head(ds)
+            if (tail(ds) is None):
+                return xa_air_l_build_blks_u(raw_blks, blk_id, loophdr, self_tgt, blk_acc, None, cur_b, insts, al_wrap((i + 1)), ni, None, None, None, map_put(valtbl, head(d0), [vid, head(tail(d0)), facts, cur_b, i, op]), cons(head(d0), valord_rev), al_wrap((vid + 1)), blkidx)
+            else:
+                return xa_air_l_build_blks_u(raw_blks, blk_id, loophdr, self_tgt, blk_acc, None, cur_b, insts, al_wrap((i + 1)), ni, ds, op, facts, valtbl, valord_rev, vid, blkidx)
+    elif (raw_blks is None):
         return [reverse(blk_acc), valtbl, reverse(valord_rev), blkidx]
     else:
         rb = head(raw_blks)
@@ -2703,7 +2720,7 @@ def xa_air_l_build_blks_loop(raw_blks, blk_id, loophdr, self_tgt, blk_acc, valtb
         r3 = (tail(r2) if pairp(r2) else None)
         r4 = (tail(r3) if pairp(r3) else None)
         bname = (head(rb) if pairp(rb) else None)
-        bparams = (head(r1) if pairp(r1) else None)
+        bps = (head(r1) if pairp(r1) else None)
         insts_vec = xa_air_list_to_vec((head(r2) if pairp(r2) else None))
         term = (head(r3) if pairp(r3) else None)
         battrs0 = head(r4)
@@ -2712,18 +2729,13 @@ def xa_air_l_build_blks_loop(raw_blks, blk_id, loophdr, self_tgt, blk_acc, valtb
             if (al_truthy(loophdr) and al_equal(bname, self_tgt))
             else battrs0
         )
-        blk = xa_air_mk_blk(blk_id, bname, bparams, insts_vec, term, battrs)
-        nblkidx = map_put(blkidx, bname, blk_id)
-        inst_n = al_len(insts_vec)
-        sti = (
-            xa_air_l_reg_insts_vt(insts_vec, 0, inst_n, blk_id, valtbl, valord_rev, vid)
-            if (bparams is None)
-            else (
-                lambda stp:
-                    xa_air_l_reg_insts_vt(insts_vec, 0, inst_n, blk_id, head(stp), head(tail(stp)), nth(2, stp))
-            )(xa_air_l_reg_params_vt(bparams, blk_id, valtbl, valord_rev, vid))
-        )
-        return xa_air_l_build_blks_loop(tail(raw_blks), al_wrap((blk_id + 1)), loophdr, self_tgt, cons(blk, blk_acc), nth(0, sti), nth(1, sti), nth(2, sti), nblkidx)
+        blk = xa_air_mk_blk(blk_id, bname, bps, insts_vec, term, battrs)
+        return xa_air_l_build_blks_u(tail(raw_blks), al_wrap((blk_id + 1)), loophdr, self_tgt, cons(blk, blk_acc), bps, blk_id, insts_vec, 0, al_len(insts_vec), None, None, None, valtbl, valord_rev, vid, map_put(blkidx, bname, blk_id))
+
+# Finalize raw lowered blocks into indexed AIR block records, attaching `loop-header` where needed and
+# building `valtbl`, `valord`, and `blkidx`.
+def xa_air_l_build_blks_loop(raw_blks, blk_id, loophdr, self_tgt, blk_acc, valtbl, valord_rev, vid, blkidx):
+    return xa_air_l_build_blks_u(raw_blks, blk_id, loophdr, self_tgt, blk_acc, None, blk_id, None, 0, 0, None, None, None, ({} if al_num_eq(al_len(valtbl), 0) else xa_air_copy_to_umap(map_keys(valtbl), valtbl, {})), valord_rev, vid, ({} if al_num_eq(al_len(blkidx), 0) else xa_air_copy_to_umap(map_keys(blkidx), blkidx, {})))
 
 # Populate an identity lexical environment and reserved-name set from a function's SSA parameter specs.
 def xa_air_l_seed_param_env(params, env, used):

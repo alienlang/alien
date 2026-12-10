@@ -3393,7 +3393,7 @@ func xaAirOptHlMergeLoop(resVec any, idx any, n any, accRev any) any {
 // Run fused AIR-H opt -> H-to-L -> AIR-L opt across functions, using 8-way `pmap-vec` for >=24 functions; the
 // module-wide W13-C certifier and closed-world `mod-local` seed scan run first, before any split.
 func xaAirOptHlFns(fns0 any, dataKinds0 any, modData any) any {
-	wcr := xaAirWproofCertifyFns(fns0, dataKinds0)
+	wcr := xaAirWproofCertifyFnsOpt(fns0, dataKinds0)
 	fns := alHead(wcr)
 	dataKinds := alTail(wcr)
 	kdCtx := xaAirOptKdCollectSeeds(fns, modData)

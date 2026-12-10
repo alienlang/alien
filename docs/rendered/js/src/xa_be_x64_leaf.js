@@ -1,4 +1,4 @@
-// [Alien pure view (js) | 208 fns, 0 structs | 0 effectful]
+// [Alien pure view (js) | 213 fns, 0 structs | 0 effectful]
 // integer model: every Alien integer is a BigInt (123n; exact, arbitrary precision); f64 values are Numbers;
 // mixing the two throws TypeError as in Alien. String(x) prints an integer without the n suffix.
 // Alien semantics helpers used below
@@ -2726,6 +2726,41 @@ function xaBeX64SimdFltLaneBinop(opc, ety, dA, dB, tx, t2, st) {
   return xaBeX64Emit([(al_truthy(f32P) ? 115n : 96n), 5n, dA, tx], __th_4);
 }
 
+/** Zero-alloc pre-check: true iff `insts[i..n)` contains any `v.load` or `v.store` instruction. */
+// local
+/** @param {readonly unknown[]} insts @param {bigint} i @param {bigint} n @returns {boolean} */
+function xaBeX64VsfInstsVmemP(insts, i, n) {
+  if ((i >= n)) {
+    return null;
+  } else {
+    const op0 = xaAirInstOp(al_vec_ref(insts, i));
+    const op = (stringp(op0) ? op0 : al_str(op0));
+    if (((al_len(op) >= 6n) &&
+      (al_at(op, 0n) === 118n) &&
+      (al_equal(op, "v.load") || al_equal(op, "v.store")))) {
+      return true;
+    } else {
+      return xaBeX64VsfInstsVmemP(insts, al_wrap((i + 1n)), n);
+    }
+  }
+}
+
+/** Zero-alloc pre-check across `blocks[b..nb)`: skips use-count map and pick passes on non-SIMD functions. */
+// local
+/** @param {readonly unknown[]} blocks @param {bigint} b @param {bigint} nb @returns {boolean} */
+function xaBeX64VsfHasVmemP(blocks, b, nb) {
+  if ((b >= nb)) {
+    return null;
+  } else if (al_truthy((() => {
+    const is = xaAirBlkInsts(al_vec_ref(blocks, b));
+    return xaBeX64VsfInstsVmemP(is, 0n, al_len(is));
+  })())) {
+    return true;
+  } else {
+    return xaBeX64VsfHasVmemP(blocks, al_wrap((b + 1n)), nb);
+  }
+}
+
 /**
  * Fold every `o = l.add x (i c)` (either operand order) or `o = l.sub x (i c)`, with o and x i64, into the v.load /
  * v.store ops that take o as their byte offset when those are all of o's uses and sit in o's block: each then reads
@@ -2736,15 +2771,15 @@ function xaBeX64SimdFltLaneBinop(opc, ety, dA, dB, tx, t2, st) {
 function xaBeX64VsibFoldFn(fn) {
   const blocks = xaAirFnBlocks(fn);
   const nb = xaAirVNblks(blocks);
-  const nbs = (
-    (nb === 0n)
-      ? null
-      : xaBeX64VsfBlks(blocks, 0n, nb, xaAirFnValtbl(fn), xaBeX64CountFnUses(blocks, nb, null, 0n), null, null)
-  );
-  if ((nbs === null)) {
+  if (((nb === 0n) || (!(al_truthy(xaBeX64VsfHasVmemP(blocks, 0n, nb)))))) {
     return fn;
   } else {
-    return xaAirOptRebuildFnBi(fn, nbs, xaAirFnBlkidx(fn));
+    const nbs = xaBeX64VsfBlks(blocks, 0n, nb, xaAirFnValtbl(fn), xaBeX64CountFnUses(blocks, nb, null, 0n), null, null);
+    if ((nbs === null)) {
+      return fn;
+    } else {
+      return xaAirOptRebuildFnBi(fn, nbs, xaAirFnBlkidx(fn));
+    }
   }
 }
 
@@ -4730,44 +4765,158 @@ function xaBeX64FpxUserTable() {
   }
 }
 
+/** Zero-alloc tail-recursive operand scan: true iff any operand (including blk-ref/sw-arm) names a private `rt_*` symbol. */
+// local
+/** @returns {boolean} */
+function xaBeX64FpxArgsPrivP(args, rem) {
+  if ((!pairp(args))) {
+    if ((rem === null)) {
+      return null;
+    } else {
+      return xaBeX64FpxArgsPrivP(head(rem), tail(rem));
+    }
+  } else {
+    const o = head(args);
+    const tag = (pairp(o) ? head(o) : null);
+    if ((al_eq(tag, sym("imm-sym")) || al_eq(tag, sym("imm-data")))) {
+      const nm = xaAirVOpArg1(o);
+      if (al_truthy(xaBeX64FpxPrivateLabelP((stringp(nm) ? nm : al_str(nm))))) {
+        return true;
+      } else {
+        return xaBeX64FpxArgsPrivP(tail(args), rem);
+      }
+    } else if (al_eq(tag, sym("blk-ref"))) {
+      const a2 = xaAirVOpArg2(o);
+      if (pairp(a2)) {
+        return xaBeX64FpxArgsPrivP(a2, (pairp(tail(args)) ? cons(tail(args), rem) : rem));
+      } else {
+        return xaBeX64FpxArgsPrivP(tail(args), rem);
+      }
+    } else if (al_eq(tag, sym("sw-arm"))) {
+      const br = xaAirVOpArg2(o);
+      const a2 = ((pairp(br) && al_eq(head(br), sym("blk-ref"))) ? xaAirVOpArg2(br) : null);
+      if (pairp(a2)) {
+        return xaBeX64FpxArgsPrivP(a2, (pairp(tail(args)) ? cons(tail(args), rem) : rem));
+      } else {
+        return xaBeX64FpxArgsPrivP(tail(args), rem);
+      }
+    } else {
+      return xaBeX64FpxArgsPrivP(tail(args), rem);
+    }
+  }
+}
+
+/** True when `op` can trigger FP feature legalization or cached-flag folding. */
+// local
+function xaBeX64FpxOpInterestingP(op0) {
+  const op = (stringp(op0) ? op0 : al_str(op0));
+  return (
+    (al_len(op) >= 5n)
+      ? (() => {
+        const c0 = al_at(op, 0n);
+        const c2 = al_at(op, 2n);
+        return (
+          (
+            al_bool((c0 === 118n)) &&
+            (
+              al_bool((c2 === 102n)) &&
+              (al_equal(op, "v.fma") || (al_equal(op, "v.f16.widen") || al_equal(op, "v.f16.narrow")))
+            )
+          ) ||
+          (
+            al_bool((c0 === 108n)) &&
+            (
+              (
+                al_bool((c2 === 102n)) &&
+                (
+                  al_equal(op, "l.fma") ||
+                  (al_equal(op, "l.fmsub") || (al_equal(op, "l.f16.widen") || al_equal(op, "l.f16.narrow")))
+                )
+              ) ||
+              (
+                (al_bool((c2 === 99n)) && al_equal(op, "l.cpu.has")) ||
+                (al_bool((c2 === 115n)) && al_equal(op, "l.sym.addr"))
+              )
+            )
+          )
+        );
+      })()
+      : null
+  );
+}
+
+/** One-pass zero-alloc gate for non-runtime user functions: returns t only when an FPX op or private `rt_*` symbol exists. */
+// local
+/** @param {bigint} b @param {bigint} nb @param {bigint} i @param {bigint} ni @returns {boolean} */
+function xaBeX64FpxUserNeedsP(bs, b, nb, is, i, ni) {
+  if ((i < ni)) {
+    const in_ = al_vec_ref(is, i);
+    const op = xaAirInstOp(in_);
+    if ((al_truthy(xaBeX64FpxOpInterestingP(op)) ||
+      al_truthy(xaBeX64FpxArgsPrivP(xaAirInstArgs(in_), null)))) {
+      return true;
+    } else {
+      return xaBeX64FpxUserNeedsP(bs, b, nb, is, al_wrap((i + 1n)), ni);
+    }
+  } else if ((b >= nb)) {
+    return null;
+  } else {
+    const blk = al_vec_ref(bs, b);
+    const tm = xaAirBlkTerm(blk);
+    if (((!(tm === null)) && al_truthy(xaBeX64FpxArgsPrivP(xaAirTermArgs(tm), null)))) {
+      return true;
+    } else {
+      const nis = xaAirBlkInsts(blk);
+      return xaBeX64FpxUserNeedsP(bs, al_wrap((b + 1n)), nb, nis, 0n, al_len(nis));
+    }
+  }
+}
+
 /** Legalize final x86 AIR before MIR. Only trusted runtime compilation can inherit a computed precondition. */
 function xaBeX64LegalizeFpx(orig, p, runtime) {
-  const fn = xaBeX64FpxFold(orig);
-  const bs = xaAirFnBlocks(fn);
-  const d = xaBeX64FpxDefs(bs, 0n, 0n, null, 0n);
-  const mask = (tail(d) & 3n);
-  const r = xaBeX64FpxSummary(fn, d, runtime);
-  const nm = xaAirFnName(fn);
-  const fp = ((al_truthy(p) || al_truthy(runtime)) ? p : ((al_truthy(xaBeX64FpxAnyPrivateP(al_at(r, 1n))) ||
-    al_truthy(xaBeX64FpxAnyPrivateP(al_at(r, 2n)))) ? xaBeX64FpxUserTable() : null));
-  const own = (al_truthy(runtime) ? (al_truthy(fp) ? xaSbGetVal(nm, fp) : null) : null);
-  const bad = (al_truthy(fp) ? xaBeX64FpxMember(al_at(r, 2n), fp) : null);
-  const need = al_or(al_at(r, 0n), () => (al_truthy(fp) ? xaBeX64FpxMember(al_at(r, 1n), fp) : null));
-  const _check = (
-    (al_truthy(bad) || (al_truthy(need) && (!al_truthy(own))))
-      ? (() => { throw new Error(("unproven x64 FP feature in " + nm)); })()
-      : true
-  );
-  const marked = (
-    al_truthy(own)
-      ? xaAirMkFn(
-        nm,
-        xaAirFnParams(fn),
-        xaAirFnRets(fn),
-        xaAirFnEffects(fn),
-        xaAirFnCaps(fn),
-        bs,
-        xaAirFnValtbl(fn),
-        xaAirFnValord(fn),
-        xaAirFnBlkidx(fn),
-        cons(["fpre", "avx2-fma"], xaAirFnAttrs(fn))
-      )
-      : fn
-  );
-  if ((mask === 0n)) {
-    return marked;
+  const bs0 = xaAirFnBlocks(orig);
+  if (((runtime === null) &&
+    (p === null) &&
+    (!(al_truthy(xaBeX64FpxUserNeedsP(bs0, 0n, xaAirVNblks(bs0), null, 0n, 0n)))))) {
+    return orig;
   } else {
-    return xaAirOptRebuildFn(marked, xaBeX64FpxRewriteBlocks(bs, 0n, fn, ["avx2-fma", "f16c"], 1n, null));
+    const fn = xaBeX64FpxFold(orig);
+    const bs = xaAirFnBlocks(fn);
+    const d = xaBeX64FpxDefs(bs, 0n, 0n, null, 0n);
+    const mask = (tail(d) & 3n);
+    const r = xaBeX64FpxSummary(fn, d, runtime);
+    const nm = xaAirFnName(fn);
+    const fp = ((al_truthy(p) || al_truthy(runtime)) ? p : ((al_truthy(xaBeX64FpxAnyPrivateP(al_at(r, 1n))) ||
+      al_truthy(xaBeX64FpxAnyPrivateP(al_at(r, 2n)))) ? xaBeX64FpxUserTable() : null));
+    const own = (al_truthy(runtime) ? (al_truthy(fp) ? xaSbGetVal(nm, fp) : null) : null);
+    const bad = (al_truthy(fp) ? xaBeX64FpxMember(al_at(r, 2n), fp) : null);
+    const need = al_or(al_at(r, 0n), () => (al_truthy(fp) ? xaBeX64FpxMember(al_at(r, 1n), fp) : null));
+    const _check = (
+      (al_truthy(bad) || (al_truthy(need) && (!al_truthy(own))))
+        ? (() => { throw new Error(("unproven x64 FP feature in " + nm)); })()
+        : true
+    );
+    const marked = (
+      al_truthy(own)
+        ? xaAirMkFn(
+          nm,
+          xaAirFnParams(fn),
+          xaAirFnRets(fn),
+          xaAirFnEffects(fn),
+          xaAirFnCaps(fn),
+          bs,
+          xaAirFnValtbl(fn),
+          xaAirFnValord(fn),
+          xaAirFnBlkidx(fn),
+          cons(["fpre", "avx2-fma"], xaAirFnAttrs(fn))
+        )
+        : fn
+    );
+    if ((mask === 0n)) {
+      return marked;
+    } else {
+      return xaAirOptRebuildFn(marked, xaBeX64FpxRewriteBlocks(bs, 0n, fn, ["avx2-fma", "f16c"], 1n, null));
+    }
   }
 }
 

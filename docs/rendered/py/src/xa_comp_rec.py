@@ -1,4 +1,5 @@
-# [Alien pure view (python) | 155 fns, 0 structs | 0 effectful]
+# [Alien pure view (python) | 160 fns, 0 structs | 0 effectful]
+from __future__ import annotations
 # Alien semantics helpers used below
 class _AlSym:  # an Alien symbol: interned by name, so == / is / case compare symbols by name (never equal to a string)
     __slots__ = ("name",)
@@ -1648,9 +1649,10 @@ def xa_cwh_merge(rs, ps, oks, fresh, ks, hs, n, racc, pacc, oacc):
         )
         return xa_cwh_merge((tail(rs) if pairp(rs) else None), (tail(ps) if pairp(ps) else None), (tail(oks) if pairp(oks) else None), fresh, (tail(ks) if pairp(ks) else None), (tail(hs) if pairp(hs) else None), al_wrap((n - 1)), cons(r1, racc), cons(p1, pacc), cons(o1, oacc))
 
-# One closed-world walk under hypotheses `hyps` (the return-kind fixpoint, then the final scan), returning its
-# `(ctx . body-kinds)`; `ir` is xa-air-l-cw-infer-defs of `defs`.
-def xa_cwh_pass(defs, sqs, ir, cands, fn_sigs, elig, hyps):
+# One closed-world walk under hypotheses `hyps`, returning `(list sr ctx1 logs)` so `xa-cwh-solve` can reuse the base
+# pass's converged return kinds, caller graph, and logs for incremental hypothesis iterations.
+# local
+def xa_cwh_pass_raw(defs, sqs, ir, cands, fn_sigs, elig, hyps):
     names = tail(ir)
     bottoms = xa_air_l_cw_bot_kinds(names, {})
     eh = cons(elig, hyps)
@@ -1679,32 +1681,148 @@ def xa_cwh_pass(defs, sqs, ir, cands, fn_sigs, elig, hyps):
         {},
         {}
     ]
-    if (tail(fx) is None):
-        return xa_air_l_cw_scan_defs(defs, sqs, sctx, {})
+    sr = (
+        xa_air_l_cw_scan_defs(defs, sqs, sctx, {})
+        if (tail(fx) is None)
+        else xa_air_l_cw_scan_logged(defs, sqs, head(ir), tail(fx), sctx, {})
+    )
+    return [sr, ctx1, tail(fx)]
+
+# One closed-world walk under hypotheses `hyps` (the return-kind fixpoint, then the final scan), returning its
+# `(ctx . body-kinds)`; `ir` is xa-air-l-cw-infer-defs of `defs`.
+def xa_cwh_pass(defs, sqs, ir, cands, fn_sigs, elig, hyps):
+    return nth(0, xa_cwh_pass_raw(defs, sqs, ir, cands, fn_sigs, elig, hyps))
+
+# Seeds the backward BFS queue and seen set with every hypothesis target in `dm`, then runs `xa-cwh-aff-bfs`.
+# local
+# !unique: seen: !map
+def xa_cwh_aff_seed(ks, callers, dm, wl, seen: dict[Any, Any]):
+    if (ks is None):
+        return xa_cwh_aff_bfs(wl, None, callers, dm, seen, wl)
     else:
-        return xa_air_l_cw_scan_logged(defs, sqs, head(ir), tail(fx), sctx, {})
+        nm = head(ks)
+        if (al_truthy(xa_sb_has_p(nm, dm)) and (not (nm in seen))):
+            return xa_cwh_aff_seed(tail(ks), callers, dm, cons(nm, wl), map_put(seen, nm, True))
+        else:
+            return xa_cwh_aff_seed(tail(ks), callers, dm, wl, seen)
+
+# Backward BFS over caller graph `callers`: collects every inferred def in `dm` that is in `hyps` or transitively calls
+# one, returning `(aff-list . aff-set)`.
+# local
+# !unique: seen: !map
+def xa_cwh_aff_bfs(wl, cs_rem, callers, dm, seen: dict[Any, Any], acc):
+    if pairp(cs_rem):
+        c = head(cs_rem)
+        if (al_truthy(xa_sb_has_p(c, dm)) and (not (c in seen))):
+            return xa_cwh_aff_bfs(cons(c, wl), tail(cs_rem), callers, dm, map_put(seen, c, True), cons(c, acc))
+        else:
+            return xa_cwh_aff_bfs(wl, tail(cs_rem), callers, dm, seen, acc)
+    elif (wl is None):
+        return cons(acc, seen)
+    else:
+        nm = head(wl)
+        cs = xa_sb_get_val(nm, callers)
+        return xa_cwh_aff_bfs(tail(wl), (None if (cs is None) else map_keys(cs)), callers, dm, seen, acc)
+
+# Resets return kinds of affected defs `xs` to `'bot` while leaving all unaffected entries of `rk` intact.
+# local
+def xa_cwh_reset_rk(xs, rk):
+    if (xs is None):
+        return rk
+    else:
+        return xa_cwh_reset_rk(tail(xs), xa_sb_put(head(xs), sym("bot"), rk))
+
+# Incremental closed-world walk under `hyps`: re-runs `xa-air-l-cw-fix` only on the backward-reachable affected subset
+# from `hyps` (reusing `base`'s converged return kinds, caller graph, memo caches, and logs for all unaffected defs).
+# local
+def xa_cwh_pass_inc(defs, sqs, ir, cands, fn_sigs, elig, hyps, base):
+    logs0 = nth(2, base)
+    if (logs0 is None):
+        return xa_cwh_pass(defs, sqs, ir, cands, fn_sigs, elig, hyps)
+    else:
+        dm = head(ir)
+        names = tail(ir)
+        ctx_b = nth(1, base)
+        rk0 = ctx_b[4]
+        callers0 = ctx_b[5]
+        bcache0 = ctx_b[8]
+        rcache0 = ctx_b[9]
+        aff = xa_cwh_aff_seed(map_keys(hyps), callers0, dm, None, {})
+        aff_list = head(aff)
+        aff_set = tail(aff)
+        eh = cons(elig, hyps)
+        if (aff_list is None):
+            sctx = [
+                cands,
+                fn_sigs,
+                xa_air_l_cw_init_proofs(map_keys(cands), cands, {}),
+                {},
+                rk0,
+                {},
+                None,
+                None,
+                bcache0,
+                rcache0,
+                eh,
+                {},
+                {}
+            ]
+            return xa_air_l_cw_scan_logged(defs, sqs, dm, logs0, sctx, {})
+        else:
+            rk_seed = xa_cwh_reset_rk(aff_list, rk0)
+            ctx0 = [cands, fn_sigs, {}, {}, rk_seed, callers0, None, None, bcache0, rcache0, eh, {}, {}]
+            fx = xa_air_l_cw_fix(
+                aff_list,
+                aff_set,
+                dm,
+                ctx0,
+                al_wrap((al_wrap((8 * xa_list_len(names))) + 64)),
+                logs0
+            )
+            ctx1 = head(fx)
+            sctx = [
+                cands,
+                fn_sigs,
+                xa_air_l_cw_init_proofs(map_keys(cands), cands, {}),
+                {},
+                ctx1[4],
+                {},
+                None,
+                None,
+                ctx1[8],
+                ctx1[9],
+                eh,
+                {},
+                {}
+            ]
+            if (tail(fx) is None):
+                return xa_air_l_cw_scan_defs(defs, sqs, sctx, {})
+            else:
+                return xa_air_l_cw_scan_logged(defs, sqs, dm, tail(fx), sctx, {})
 
 # Closed-world analysis with verified parameter kind hypotheses: the walk without hypotheses when no helper seeds one,
 # else the first walk under which every remaining hypothesis holds (at most 5 rounds, then none).
 def xa_cwh_solve(defs, sqs, cands, fn_sigs, elig):
     ir = xa_air_l_cw_infer_defs(defs, sqs, {}, None)
-    sr0 = xa_cwh_pass(defs, sqs, ir, cands, fn_sigs, elig, {})
+    b0 = xa_cwh_pass_raw(defs, sqs, ir, cands, fn_sigs, elig, {})
+    sr0 = nth(0, b0)
     seeds = xa_cwh_seeds(defs, sqs, elig, head(sr0), {})
     if al_num_eq(al_len(seeds), 0):
         return sr0
     else:
-        return xa_cwh_iter(defs, sqs, ir, cands, fn_sigs, elig, seeds, sr0, 0)
+        return xa_cwh_iter_inc(defs, sqs, ir, cands, fn_sigs, elig, seeds, sr0, b0, 0)
 
-# Re-walk under `hyps` until no hypothesis fails; `sr0` is the walk without hypotheses.
-def xa_cwh_iter(defs, sqs, ir, cands, fn_sigs, elig, hyps, sr0, round):
-    sr = xa_cwh_pass(defs, sqs, ir, cands, fn_sigs, elig, hyps)
+# Incremental re-walk under `hyps` until no hypothesis fails; `sr0`/`b0` hold the base walk without hypotheses.
+# local
+def xa_cwh_iter_inc(defs, sqs, ir, cands, fn_sigs, elig, hyps, sr0, b0, round):
+    sr = xa_cwh_pass_inc(defs, sqs, ir, cands, fn_sigs, elig, hyps, b0)
     pr = xa_cwh_prune(map_keys(hyps), hyps, head(sr)[11], head(sr)[3], None)
     if (not al_truthy(tail(pr))):
         return sr
     elif ((round >= 4) or al_num_eq(al_len(head(pr)), 0)):
         return sr0
     else:
-        return xa_cwh_iter(defs, sqs, ir, cands, fn_sigs, elig, head(pr), sr0, al_wrap((round + 1)))
+        return xa_cwh_iter_inc(defs, sqs, ir, cands, fn_sigs, elig, head(pr), sr0, b0, al_wrap((round + 1)))
 
 # Hypotheses without the ones a call failed (all of a helper that escaped or was never called); `(hyps . changed)`.
 def xa_cwh_prune(names, hyps, tr, esc, changed):

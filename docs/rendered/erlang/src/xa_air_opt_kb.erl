@@ -1,4 +1,4 @@
-% [Alien pure view (erlang) | 240 fns, 0 structs | 0 effectful]
+% [Alien pure view (erlang) | 242 fns, 0 structs | 0 effectful]
 -module(alien_mod).
 -export([xa_air_opt_kb_two64/0, xa_air_opt_kb_two63/0, xa_air_opt_kb_pow2/1, xa_air_opt_kb_wrap/1, xa_air_opt_kb_u64/1, xa_air_opt_kb_word_p/1, xa_air_opt_kb_bits_slow/3, xa_air_opt_kb_and/2, xa_air_opt_kb_or/2, xa_air_opt_kb_not/1, xa_air_opt_kb_sub_p/2, xa_air_opt_kb_shl/2, xa_air_opt_kb_sar/2, xa_air_opt_kb_shr/2, xa_air_opt_kb_cover/1, xa_air_opt_kb_cover_loop/2, xa_air_opt_kb_tz/1, xa_air_opt_kb_tz_loop/2, xa_air_opt_kb_high_mask/1, xa_air_opt_kb_shcount/1, xa_air_opt_kb_imm32_p/1, xa_air_opt_kb_src/1, xa_air_opt_kb_s/1, xa_air_opt_kb_m/1, xa_air_opt_kb_lo/1, xa_air_opt_kb_hi/1, xa_air_opt_kb_const/1, xa_air_opt_kb_k/1, xa_air_opt_kb_mk/5, xa_air_opt_kb_bf/2, xa_air_opt_kb_lo2/2, xa_air_opt_kb_hi2/2, xa_air_opt_kb_join/2, xa_air_opt_kb_opnd/2, xa_air_opt_kb_opnd_bf/2, xa_air_opt_kb_word/3, xa_air_opt_kb_and_c/2, xa_air_opt_kb_and_vv/2, xa_air_opt_kb_shl_c/2, xa_air_opt_kb_sar_c/2, xa_air_opt_kb_shr_c/2, xa_air_opt_kb_shift_var/2, xa_air_opt_kb_rng_addsub/3, xa_air_opt_kb_rng_mul/2, xa_air_opt_kb_arith/3, xa_air_opt_kb_orxor/3, xa_air_opt_kb_binop/4, xa_air_opt_kb_width/1, xa_air_opt_kb_ext/3, xa_air_opt_kb_load/2, xa_air_opt_kb_hconst/1, xa_air_opt_kb_xfer/6, xa_air_opt_kb_cmp_lt/3, xa_air_opt_kb_cmp_ult/3, xa_air_opt_kb_cmp_eq/2, xa_air_opt_kb_cmp/3, xa_air_opt_kb_attr_int/2, xa_air_opt_kb_mark_refs/3, xa_air_opt_kb_int_op_p/1, xa_air_opt_kb_imm_p/2, xa_air_opt_kb_const_form_p/2, xa_air_opt_kb_link_src/2, xa_air_opt_kb_cand_p/4, xa_air_opt_kb_step_l/8, xa_air_opt_kb_step_h/9, xa_air_opt_kb_insts/10, xa_air_opt_kb_arg_avs/5, xa_air_opt_kb_edge/7, xa_air_opt_kb_edges_all/7, xa_air_opt_kb_edges/8, xa_air_opt_kb_any_top_p/1, xa_air_opt_kb_join_heads/2, xa_air_opt_kb_tails/2, xa_air_opt_kb_params/3, xa_air_opt_kb_back_args/5, xa_air_opt_kb_spec_insts/5, xa_air_opt_kb_spec_scan/4, xa_air_opt_kb_back/5, xa_air_opt_kb_walk/13, xa_air_opt_kb_count_insts/5, xa_air_opt_kb_count/5, xa_air_opt_kb_sweep_insts/4, xa_air_opt_kb_sweep/5, xa_air_opt_kb_link_cost/2, xa_air_opt_kb_old_cost/4, xa_air_opt_kb_plan/3, xa_air_opt_kb_emit/6, xa_air_opt_kb_rw_int/6, xa_air_opt_kb_rw_insts/7, xa_air_opt_kb_rw_blks/7, xa_air_opt_kb_link_shape_p/2, xa_air_opt_kb_def_of/3, xa_air_opt_kb_near_ins/3, xa_air_opt_kb_op_of/1, xa_air_opt_kb_chain_p/3, xa_air_opt_kb_const_len_load_p/3, xa_air_opt_kb_range_op_p/1, xa_air_opt_kb_near_def/4, xa_air_opt_kb_near_av/5, xa_air_opt_kb_near_args/6, xa_air_opt_kb_tag_test_p/3, xa_air_opt_kb_def_av/3, xa_air_opt_kb_cmp_decided_p/5, xa_air_opt_kb_cmp_op_p/2, xa_air_opt_kb_scan_insts/6, xa_air_opt_kb_scan/5, xa_air_opt_kb_apply/6, xa_air_opt_kb_fn/1, xa_air_opt_kb_st_check/2, xa_air_opt_kb_st_conc/3, xa_air_opt_kb_st_abs/3, xa_air_opt_kb_st_run/3, xa_air_opt_kb_st_member_p/3, xa_air_opt_kb_st_chains/4, xa_air_opt_kb_st_xs/4, xa_air_opt_kb_st_chain_list/0, xa_air_opt_kb_st_words/0, xa_air_opt_kb_st_src/0, xa_air_opt_kb_st_src2/0, xa_air_opt_kb_st_src3/0, xa_air_opt_kb_st_src4/0, xa_air_opt_kb_st_long_links/3, xa_air_opt_kb_st_count_op/5, xa_air_opt_kb_st_count_insts/5, xa_air_opt_kb_st_ops/3, xa_air_opt_kb_st_kb_mod/1, xa_air_opt_kb_st_kb_fns/2, xa_air_opt_kb_st_def/3, xa_air_opt_kb_st_folded_p/3, xa_air_opt_kb_st_blk_reads_p/4, xa_air_opt_kb_st_blks_read_p/4, xa_air_opt_kb_st_insts_read_p/3, xa_air_opt_kb_st_has_var_p/2, xa_air_opt_kb_st_review_checks/3, xa_air_opt_kb_selftest/0, xa_air_opt_kb_selftest_core/0, xa_air_opt_l_xor64/2, xa_air_opt_l_eval_bin64/3, xa_air_opt_l_sr_record_bit_def/8, xa_air_opt_l_match_bit_reassoc/7, xa_air_opt_l_match_ctz_bit/5, xa_air_opt_l_cse_imm64_fn/1, xa_air_opt_ci64_st_src/0, xa_air_opt_ci64_st_fns/2, xa_air_opt_ci64_selftest/0, xa_air_opt_l_unswitch_fn/1, xa_air_opt_kb_f64_two_bits/0, xa_air_opt_kb_f64_p52/0, xa_air_opt_kb_f64_fields/1, xa_air_opt_kb_f64_of_bits/1, xa_air_opt_kb_f64_recip_pow2/1, xa_air_opt_kb_f64_result/1, xa_air_opt_kb_f64_bin/3, xa_air_opt_kb_f64_sqrt/1, xa_air_opt_kb_f64_cmp/3, xa_air_opt_kb_f64_opnd/2, xa_air_opt_kb_f64_const_of/2, xa_air_opt_kb_f64_op_p/1, xa_air_opt_kb_f64_scan_insts/5, xa_air_opt_kb_f64_scan/5, xa_air_opt_kb_f64_const_inst/3, xa_air_opt_kb_f64_rw_bin/10, xa_air_opt_kb_f64_rw/6, xa_air_opt_kb_f64_rw_insts/9, xa_air_opt_kb_f64_cc_p/4, xa_air_opt_kb_f64_rw_blks/7, xa_air_opt_kb_f64_fn/1, xa_air_opt_kb_f64_st_pats/0, xa_air_opt_kb_f64_st_nans/0, xa_air_opt_kb_f64_st_rt/1, xa_air_opt_kb_f64_st_nan_p/1, xa_air_opt_kb_f64_st_pow2/2, xa_air_opt_kb_f64_st_ident_p/3, xa_air_opt_kb_f64_st_recip_p/2, xa_air_opt_kb_f64_st_src/0, xa_air_opt_kb_f64_st_ops/3, xa_air_opt_kb_f64_st_bits/3, xa_air_opt_kb_f64_st_mul_by_p/3, xa_air_opt_kb_f64_st_mul_insts_p/5, xa_air_opt_kb_f64_selftest/0, xa_air_opt_kb_f64_st_fns/2, xa_air_opt_kb_sp_key/1, xa_air_opt_kb_sp_km/1, xa_air_opt_kb_sp_put/3, xa_air_opt_kb_sp_take/3, xa_air_opt_kb_sp_add/7, xa_air_opt_kb_sp_mem_p/2, xa_air_opt_kb_sp_refs/2, xa_air_opt_kb_sp_refs1/2, xa_air_opt_kb_sp_succs/1, xa_air_opt_kb_sp_inst_refs/2, xa_air_opt_kb_sp_add_preds/3, xa_air_opt_kb_sp_cfg_add/3, xa_air_opt_kb_sp_new_blks/3, xa_air_opt_kb_sp_cfg/1, xa_air_opt_kb_sp_push/3, xa_air_opt_kb_sp_walk/7, xa_air_opt_kb_sp_dom_p/3, xa_air_opt_kb_sp_find_loop/5, xa_air_opt_kb_sp_find/5, xa_air_opt_kb_sp_opt_struct/1, xa_air_opt_kb_sp_call/6, xa_air_opt_kb_sp_call_done/4, xa_air_opt_kb_sp_narrow/4, xa_air_opt_kb_sp_shape/2, xa_air_opt_kb_sp_guard/4]).
 
@@ -3422,8 +3422,43 @@ xa_air_opt_ci64_rep_p(Ks, CntM) ->
         end
     end.
 
+%% Zero-alloc pre-check: true when `insts` contains at least 2 non-imm32 `imm-i` operands (needed for intra-block CSE).
+% local
+% -spec xa_air_opt_ci64_has2_p(list(), integer(), integer(), integer()) -> boolean().
+xa_air_opt_ci64_has2_p(Insts, I, N, Seen) ->
+    case (Seen >= 2) of
+        true -> true;
+        false -> case (I >= N) of
+            true -> nil;
+            false -> Args = xa_air_inst_args(al_at(Insts, I)),
+            S1 = case ((is_list(Args) andalso Args =/= []) andalso
+                al_pairp(al_cdr(Args)) andalso
+                al_null(al_cdr(al_cdr(Args)))) of
+                true ->
+                    al_wrap((Seen + al_wrap((case al_truthy(xa_air_opt_ci64_big_imm_p(al_car(Args))) of
+    true -> 1;
+    false -> 0
+end + case al_truthy(xa_air_opt_ci64_big_imm_p(al_car(al_cdr(Args)))) of
+    true -> 1;
+    false -> 0
+end))));
+                false -> Seen
+            end,
+            xa_air_opt_ci64_has2_p(Insts, al_wrap((I + 1)), N, S1)
+        end
+    end.
+
+%% Copies unchanged blocks `0..end-1` in reverse onto `acc` on the first edited block in `xa-air-opt-ci64-blks`.
+% local
+% -spec xa_air_opt_ci64_blk_pfx(list(), integer(), integer(), any()) -> any().
+xa_air_opt_ci64_blk_pfx(Blocks, I, End, Acc) ->
+    case (I >= End) of
+        true -> Acc;
+        false -> xa_air_opt_ci64_blk_pfx(Blocks, al_wrap((I + 1)), End, al_cons(al_at(Blocks, I), Acc))
+    end.
+
 %% Walks blocks `b..nb-1` materializing the non-imm32 `imm-i` constants repeated within one barrier-free run of a
-%% block (xa-air-opt-ci64-runs), after a whole-block count rules out the blocks without a repeated constant.
+%% block (xa-air-opt-ci64-runs), skipping map/list allocations on blocks without at least two big immediates.
 % local
 % -spec xa_air_opt_ci64_blks(list(), integer(), integer(), any(), any(), any(), any()) -> any().
 xa_air_opt_ci64_blks(Blocks, B, Nb, Valtbl, Id, Acc, Chg) ->
@@ -3437,7 +3472,7 @@ end, Chg);
             Blk = al_at(Blocks, B),
             Insts = xa_air_blk_insts(Blk),
             Ni = al_len(Insts),
-            R = case (Ni < 2) of
+            R = case ((Ni < 2) orelse (not al_truthy(xa_air_opt_ci64_has2_p(Insts, 0, Ni, 0)))) of
                 true -> nil;
                 false ->
                     Cr = xa_air_opt_ci64_count(Insts, 0, Ni, Valtbl, #{}, nil),
@@ -3457,10 +3492,17 @@ end, Chg);
                             true -> Id;
                             false -> al_nth(1, R)
                         end,
-                        al_cons(Blk, Acc),
+                        case al_truthy(Chg) of
+                            true -> al_cons(Blk, Acc);
+                            false -> Acc
+                        end,
                         Chg
                     );
                 false ->
+                    Pfx = case al_truthy(Chg) of
+                        true -> Acc;
+                        false -> xa_air_opt_ci64_blk_pfx(Blocks, 0, B, nil)
+                    end,
                     xa_air_opt_ci64_blks(
                         Blocks,
                         al_wrap((B + 1)),
@@ -3474,7 +3516,7 @@ end, Chg);
                             xa_air_list_to_vec(lists:reverse(al_nth(0, R))),
                             xa_air_blk_term(Blk),
                             xa_air_blk_attrs(Blk)
-                        ), Acc),
+                        ), Pfx),
                         true
                     )
             end
@@ -4888,7 +4930,7 @@ xa_air_opt_kb_sp_succs(Fblk) ->
     Term = al_nth(3, Fblk),
     xa_air_opt_kb_sp_inst_refs(
         al_nth(2, Fblk),
-        case (is_list(Term) andalso Term =/= []) of
+        case (not (Term =:= nil orelse Term =:= [])) of
             true -> xa_air_opt_kb_sp_refs(xa_air_term_args(Term), nil);
             false -> nil
         end

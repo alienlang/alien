@@ -1438,10 +1438,10 @@ def xa_air_int_fp_ret_reg_p(lay, fidx) -> bool:
 
 # Extract the `(convs (params ...) (rets ...))` payload of an instruction or terminator's `(attr abi ...)` clause.
 def xa_air_int_abi_attr(ins):
-    if (not pairp(ins)):
+    tag = (ins[0] if vecp(ins) else (head(ins) if pairp(ins) else None))
+    if (tag is None):
         return None
     else:
-        tag = head(ins)
         attrs = (xa_air_inst_attrs(ins) if al_eq(tag, sym("air-inst")) else (xa_air_term_attrs(ins) if al_eq(tag, sym("air-term")) else None))
         av = (None if (attrs is None) else xa_air_v_get_attr(attrs, "abi"))
         if (pairp(av) and pairp(tail(av))):
@@ -2371,7 +2371,7 @@ def xa_air_w13b_verify_abi_blks(blks, b, nb, fm):
             return e1
         else:
             tm = xa_air_blk_term(blk)
-            top = (str(xa_air_term_op(tm)) if pairp(tm) else "")
+            top = (str(xa_air_term_op(tm)) if (not (tm is None)) else "")
             e2 = (
                 xa_air_w13b_verify_abi_site(tm, xa_air_term_args(tm), None, fm)
                 if (al_equal(top, "tailcall") or al_equal(top, "tailcall.u"))

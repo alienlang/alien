@@ -1,4 +1,4 @@
-// [Alien pure view (rust) | 276 fns, 0 structs | 0 effectful]
+// [Alien pure view (rust) | 277 fns, 0 structs | 0 effectful]
 fn cons<A, B, A0: Into<A>, B0: Into<B>>(a: A0, b: B0) -> (A, B) { (a.into(), b.into()) }
 fn concat(a: impl AsRef<str>, b: impl AsRef<str>) -> String { format!("{}{}", a.as_ref(), b.as_ref()) }
 // Alien semantics helpers used below
@@ -1500,7 +1500,8 @@ pub fn xa_air_ra_bridge_vregs_scan(vars: Val, valtbl: Val, vid: Val, ok: Val, re
 }
 
 /// Name -> vreg id map of the ordered variables `vars` (a later duplicate name keeps the later id).
-pub fn xa_air_ra_bridge_vmap_loop(vars: Val, vid: Val, vmap: Val) -> Val {
+// !unique: vmap: !map, -> !map
+pub fn xa_air_ra_bridge_vmap_loop(vars: Val, vid: Val, vmap: HashMap<Val, Val>) -> HashMap<Val, Val> {
     if vars.is_none() {
         vmap
     } else {
@@ -1522,7 +1523,8 @@ pub fn xa_air_ra_bridge_vregs_loop(vars: Val, valtbl: Val, vid: Val, vmap: Val, 
 }
 
 /// Maps every AIR block label name to its dense integer block ID.
-pub fn xa_air_ra_bridge_blk_map_loop(blocks: Val, i: Val, n: Val, bmap: Val) -> Val {
+// !unique: bmap: !map, -> !map
+pub fn xa_air_ra_bridge_blk_map_loop(blocks: Val, i: Val, n: Val, bmap: HashMap<Val, Val>) -> HashMap<Val, Val> {
     if (i >= n) {
         bmap
     } else {
@@ -3056,42 +3058,52 @@ pub fn xa_air_ra_xc_mark_exit_calls(air_fn: Val, target: Val) -> Val {
     if ((n < 2) || (!al_truthy(&(xa_air_ra_tgt_cold_calls_p(target))))) {
         air_fn
     } else {
-        let bi = xa_air_ra_xc_blocks(blocks, 0, n, xa_air_ra_bridge_blk_map_loop(blocks, 0, n, HashMap::new()), None, None, None);
-        let pd = if al_truthy(&(bi[2])) {
-            None
+        let bi0 = xa_air_fn_blkidx(air_fn);
+        let bmap = if (mapp(bi0) && (bi0.len() == n)) {
+            bi0
         } else {
-            xa_air_ra_xc_preds(bi[0], 0, n, HashMap::new(), HashMap::new())
+            xa_air_ra_bridge_blk_map_loop(blocks, 0, n, HashMap::new())
         };
-        let done = if pd.is_none() {
-            None
-        } else {
-            xa_air_ra_xc_peel(xa_air_ra_xc_pick(tail(pd), None, true, 0, n, None), head(pd), tail(pd), HashMap::new())
-        };
-        let cands = if (done.is_none() || (done.len() == n)) {
-            cons(HashMap::new(), 0)
-        } else {
-            xa_air_ra_xc_cands(blocks, 0, n, bi[1], done, xa_air_ra_xc_reach(xa_air_ra_xc_pick(None, done, None, 0, n, None), bi[0], HashMap::new()), xa_air_ra_xc_bypass(bi[0], head(pd), n, done), HashMap::new(), 0)
-        };
-        let mk = if (head(cands).len() == 0) {
-            cands
-        } else {
-            xa_air_ra_xc_gainers(map_keys(head(cands)), blocks, bi[0], done, cons(xa_air_ra_xc_region_defs(blocks, 0, n, done, HashMap::new()), xa_air_fn_valtbl(air_fn)), xa_air_list_to_vec(bi[1]), HashMap::new(), 0)
-        };
-        if ((head(mk).len() == 0) || (tail(mk) > 2)) {
+        if (!(al_truthy(&(xa_air_opt_licm_has_retreat_p(blocks, 0, n, bmap))))) {
             air_fn
         } else {
-            xa_air_mk_fn(
-                xa_air_fn_name(air_fn),
-                xa_air_fn_params(air_fn),
-                xa_air_fn_rets(air_fn),
-                xa_air_fn_effects(air_fn),
-                xa_air_fn_caps(air_fn),
-                xa_air_ra_xc_mark(blocks, 0, n, head(mk), None),
-                xa_air_fn_valtbl(air_fn),
-                xa_air_fn_valord(air_fn),
-                xa_air_fn_blkidx(air_fn),
-                xa_air_fn_attrs(air_fn)
-            )
+            let bi = xa_air_ra_xc_blocks(blocks, 0, n, bmap, None, None, None);
+            let pd = if al_truthy(&(bi[2])) {
+                None
+            } else {
+                xa_air_ra_xc_preds(bi[0], 0, n, HashMap::new(), HashMap::new())
+            };
+            let done = if pd.is_none() {
+                None
+            } else {
+                xa_air_ra_xc_peel(xa_air_ra_xc_pick(tail(pd), None, true, 0, n, None), head(pd), tail(pd), HashMap::new())
+            };
+            let cands = if (done.is_none() || (done.len() == n)) {
+                cons(HashMap::new(), 0)
+            } else {
+                xa_air_ra_xc_cands(blocks, 0, n, bi[1], done, xa_air_ra_xc_reach(xa_air_ra_xc_pick(None, done, None, 0, n, None), bi[0], HashMap::new()), xa_air_ra_xc_bypass(bi[0], head(pd), n, done), HashMap::new(), 0)
+            };
+            let mk = if (head(cands).len() == 0) {
+                cands
+            } else {
+                xa_air_ra_xc_gainers(map_keys(head(cands)), blocks, bi[0], done, cons(xa_air_ra_xc_region_defs(blocks, 0, n, done, HashMap::new()), xa_air_fn_valtbl(air_fn)), xa_air_list_to_vec(bi[1]), HashMap::new(), 0)
+            };
+            if ((head(mk).len() == 0) || (tail(mk) > 2)) {
+                air_fn
+            } else {
+                xa_air_mk_fn(
+                    xa_air_fn_name(air_fn),
+                    xa_air_fn_params(air_fn),
+                    xa_air_fn_rets(air_fn),
+                    xa_air_fn_effects(air_fn),
+                    xa_air_fn_caps(air_fn),
+                    xa_air_ra_xc_mark(blocks, 0, n, head(mk), None),
+                    xa_air_fn_valtbl(air_fn),
+                    xa_air_fn_valord(air_fn),
+                    xa_air_fn_blkidx(air_fn),
+                    xa_air_fn_attrs(air_fn)
+                )
+            }
         }
     }
 }
@@ -3432,9 +3444,9 @@ pub fn xa_air_ra_lx_partner_w(iv: Val, cmask: Val, active: Val, rs: Val, s: Val,
 /// register already used by another interval (its prologue save is paid anyway) is taken instead. Interval candidates
 /// are tried in their pool order, so caller-saved registers still come first and call-free leaf functions gain no
 /// saves; -1 when no candidate is free.
-pub fn xa_air_ra_lx_pick_free_cs(cands: Val, active: Val, rs: Val, s: Val, cm: Val, cx: Val, st: Val, vid: Val) -> Val {
+/// Free candidate register index for `iv`, taking `used` mask directly (zero `st` boxing).
+pub fn xa_air_ra_lx_pick_free_cs_u(cands: Val, active: Val, rs: Val, s: Val, cm: Val, cx: Val, used: i64, vid: Val) -> Val {
     let r = xa_air_ra_lx_pick_free(cands, active, rs, s, cm, cx[11], vid);
-    let used = st[4];
     let bit = (if (r < 0) { 0 } else { al_wrap((1 << (r & 63))) });
     if ((bit == 0) || (!((cx[10] & bit) == 0)) || (!((used & bit) == 0))) {
         r
@@ -3454,6 +3466,10 @@ pub fn xa_air_ra_lx_pick_free_cs(cands: Val, active: Val, rs: Val, s: Val, cm: V
             r
         }
     }
+}
+
+pub fn xa_air_ra_lx_pick_free_cs(cands: Val, active: Val, rs: Val, s: Val, cm: Val, cx: Val, st: Val, vid: Val) -> Val {
+    xa_air_ra_lx_pick_free_cs_u(cands, active, rs, s, cm, cx, st[4], vid)
 }
 
 /// True when the AIR-L instruction `op dsts args` is an `f64` constant (`(l.bitcast (type f64) (i bits))`) that one

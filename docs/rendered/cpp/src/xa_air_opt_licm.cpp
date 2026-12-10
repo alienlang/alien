@@ -1,4 +1,4 @@
-// [Alien pure view (cpp) | 214 fns, 0 structs | 0 effectful]
+// [Alien pure view (cpp) | 216 fns, 0 structs | 0 effectful]
 
 #include <any>
 #include <cstddef>
@@ -460,7 +460,6 @@ inline bool al_string_eq_at(const std::string& s, int64_t pos, const std::string
 [[nodiscard]] AlVal xa_air_opt_licm_need_set(auto insts, auto need);
 [[nodiscard]] AlVal xa_air_opt_licm_commit(auto pre, auto bids, auto dd, auto opt, auto bm, auto cx, auto gs);
 [[nodiscard]] AlVal xa_air_opt_licm_vec_to_list(auto v, int64_t i, auto acc);
-[[nodiscard]] AlVal xa_air_opt_licm_iota(int64_t i, int64_t n, auto acc);
 [[nodiscard]] AlVal xa_air_opt_licm_fns(auto fns, auto acc);
 [[nodiscard]] AlVal xa_air_opt_licm_dedupe(auto kept, auto seen, auto subst, auto groups, auto acc);
 [[nodiscard]] AlVal xa_air_opt_licm_dst_names(auto us, auto groups, auto acc);
@@ -2019,7 +2018,8 @@ inline bool al_string_eq_at(const std::string& s, int64_t pos, const std::string
 }
 
 /// Initial block -> instructions map.
-[[nodiscard]] AlVal xa_air_opt_licm_bm_init(auto blocks, int64_t b, int64_t nb, auto bm) {
+// !unique: bm: !map, -> !map
+[[nodiscard]] AlMap xa_air_opt_licm_bm_init(auto blocks, int64_t b, int64_t nb, AlMap bm) {
   if (b >= nb) {
     return bm;
   } else {
@@ -2157,7 +2157,7 @@ inline bool al_string_eq_at(const std::string& s, int64_t pos, const std::string
       blkidx,
       valtbl,
       std::vector<AlVal>{
-        xa_air_opt_licm_bm_init(blocks, int64_t{0}, nb, AlMap{}),
+        xa_air_opt_licm_bm_init(blocks, int64_t{0}, nb, {}),
         AlMap{},
         nullptr,
         int64_t{0},
@@ -2179,6 +2179,36 @@ inline bool al_string_eq_at(const std::string& s, int64_t pos, const std::string
   }
 }
 
+/// Zero-alloc scan for `h.case` in one block's instruction vector.
+// local
+[[nodiscard]] bool xa_air_opt_licm_insts_hcase_p(std::vector<AlVal> insts, int64_t i, int64_t n) {
+  if (i >= n) {
+    return false;
+  } else {
+    const auto op = xa_air_inst_op(al_vec_ref(insts, i));
+    if (al_equal(op, "h.case") || al_eq(op, al_sym("h.case"))) {
+      return true;
+    } else {
+      return xa_air_opt_licm_insts_hcase_p(insts, al_fx_add(i, int64_t{1}), n);
+    }
+  }
+}
+
+/// Zero-alloc scan for `h.case` across blocks `b..nb-1` (avoids allocating `iota` list in `xa-air-opt-licm-fn`).
+// local
+[[nodiscard]] bool xa_air_opt_licm_blks_hcase_p(std::vector<AlVal> blocks, int64_t b, int64_t nb) {
+  if (b >= nb) {
+    return false;
+  } else if (al_truthy([&]() -> AlVal {
+    const auto is = xa_air_blk_insts(al_vec_ref(blocks, b));
+    return xa_air_opt_licm_insts_hcase_p(is, int64_t{0}, al_len(is));
+  }())) {
+    return true;
+  } else {
+    return xa_air_opt_licm_blks_hcase_p(blocks, al_fx_add(b, int64_t{1}), nb);
+  }
+}
+
 /// Public AIR-L LICM entry point: hoists loop-invariant, speculation-safe instructions into loop preheaders.
 /// Returns the input function unchanged when nothing moves; skips handler and `h.case` functions entirely.
 [[nodiscard]] AlVal xa_air_opt_licm_fn(auto fn) {
@@ -2193,7 +2223,7 @@ inline bool al_string_eq_at(const std::string& s, int64_t pos, const std::string
     return fn;
   } else if (al_truthy(xa_air_opt_has_handler_p(blocks, int64_t{0}, nb))) {
     return fn;
-  } else if (al_truthy(xa_air_opt_rpo_has_hcase_p(xa_air_opt_licm_iota(int64_t{0}, nb, nullptr), blocks))) {
+  } else if (xa_air_opt_licm_blks_hcase_p(blocks, int64_t{0}, nb)) {
     return fn;
   } else {
     return xa_air_opt_licm_run(fn, blocks, blkidx, xa_air_fn_valtbl(fn));

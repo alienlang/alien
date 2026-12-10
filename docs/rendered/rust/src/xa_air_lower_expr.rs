@@ -1,4 +1,4 @@
-// [Alien pure view (rust) | 160 fns, 0 structs | 0 effectful]
+// [Alien pure view (rust) | 161 fns, 0 structs | 0 effectful]
 fn cons<A, B, A0: Into<A>, B0: Into<B>>(a: A0, b: B0) -> (A, B) { (a.into(), b.into()) }
 fn concat(a: impl AsRef<str>, b: impl AsRef<str>) -> String { format!("{}{}", a.as_ref(), b.as_ref()) }
 // Alien semantics helpers used below
@@ -2971,16 +2971,12 @@ pub fn xa_air_l_reg_insts_vt(insts: Val, i: Val, n: Val, blk_id: Val, valtbl: Va
         vec![valtbl, valord_rev, vid]
     } else {
         let ins = al_vec_ref(insts, i);
-        let ia = (if pairp(ins) { tail(ins) } else { None });
-        let dsts = (if pairp(ia) { head(ia) } else { None });
+        let dsts = xa_air_inst_dsts(ins);
         if dsts.is_none() {
             xa_air_l_reg_insts_vt(insts, al_wrap((i + 1)), n, blk_id, valtbl, valord_rev, vid)
         } else {
-            let ib = (if pairp(ia) { tail(ia) } else { None });
-            let op = (if pairp(ib) { head(ib) } else { None });
-            let ic = (if pairp(ib) { tail(ib) } else { None });
-            let id = (if pairp(ic) { tail(ic) } else { None });
-            let facts = (if pairp(id) { head(id) } else { None });
+            let op = xa_air_inst_op(ins);
+            let facts = xa_air_inst_facts(ins);
             if tail(dsts).is_none() {
                 let d = head(dsts);
                 let dname = head(d);
@@ -2993,10 +2989,33 @@ pub fn xa_air_l_reg_insts_vt(insts: Val, i: Val, n: Val, blk_id: Val, valtbl: Va
     }
 }
 
-/// Finalize raw lowered blocks into indexed AIR block records, attaching `loop-header` where needed and
-/// building `valtbl`, `valord`, and `blkidx`.
-pub fn xa_air_l_build_blks_loop(raw_blks: Val, blk_id: Val, loophdr: Val, self_tgt: Val, blk_acc: Val, valtbl: Val, valord_rev: Val, vid: Val, blkidx: Val) -> Val {
-    if raw_blks.is_none() {
+/// Unified in-place `!map` builder for `xa-air-l-build-blks-loop`: populates `valtbl` and `blkidx` with
+/// `rt_fbip_map_put` and zero per-block helper tuple allocations.
+// local
+// !unique: valtbl: !map, blkidx: !map
+fn xa_air_l_build_blks_u(raw_blks: Val, blk_id: i64, loophdr: Val, self_tgt: Val, blk_acc: Val, bparams: Val, cur_b: i64, insts: Val, i: i64, ni: i64, dsts: Val, iop: Val, ifacts: Val, valtbl: HashMap<Val, Val>, valord_rev: Val, vid: i64, blkidx: HashMap<Val, Val>) -> Val {
+    if pairp(dsts) {
+        let d = head(dsts);
+        xa_air_l_build_blks_u(raw_blks, blk_id, loophdr, self_tgt, blk_acc, None, cur_b, insts, i, ni, tail(dsts), iop, ifacts, map_put(valtbl, head(d), vec![vid, head(tail(d)), ifacts, cur_b, al_wrap((i - 1)), iop]), cons(head(d), valord_rev), al_wrap((vid + 1)), blkidx)
+    } else if pairp(bparams) {
+        let p = head(bparams);
+        xa_air_l_build_blks_u(raw_blks, blk_id, loophdr, self_tgt, blk_acc, tail(bparams), cur_b, insts, i, ni, None, None, None, map_put(valtbl, head(p), vec![vid, head(tail(p)), nth(2, p), cur_b, -1, "param"]), cons(head(p), valord_rev), al_wrap((vid + 1)), blkidx)
+    } else if (i < ni) {
+        let ins = al_vec_ref(insts, i);
+        let ds = xa_air_inst_dsts(ins);
+        if ds.is_none() {
+            xa_air_l_build_blks_u(raw_blks, blk_id, loophdr, self_tgt, blk_acc, None, cur_b, insts, al_wrap((i + 1)), ni, None, None, None, valtbl, valord_rev, vid, blkidx)
+        } else {
+            let op = xa_air_inst_op(ins);
+            let facts = xa_air_inst_facts(ins);
+            let d0 = head(ds);
+            if tail(ds).is_none() {
+                xa_air_l_build_blks_u(raw_blks, blk_id, loophdr, self_tgt, blk_acc, None, cur_b, insts, al_wrap((i + 1)), ni, None, None, None, map_put(valtbl, head(d0), vec![vid, head(tail(d0)), facts, cur_b, i, op]), cons(head(d0), valord_rev), al_wrap((vid + 1)), blkidx)
+            } else {
+                xa_air_l_build_blks_u(raw_blks, blk_id, loophdr, self_tgt, blk_acc, None, cur_b, insts, al_wrap((i + 1)), ni, ds, op, facts, valtbl, valord_rev, vid, blkidx)
+            }
+        }
+    } else if raw_blks.is_none() {
         vec![reverse(blk_acc), valtbl, reverse(valord_rev), blkidx]
     } else {
         let rb = head(raw_blks);
@@ -3005,7 +3024,7 @@ pub fn xa_air_l_build_blks_loop(raw_blks: Val, blk_id: Val, loophdr: Val, self_t
         let r3 = (if pairp(r2) { tail(r2) } else { None });
         let r4 = (if pairp(r3) { tail(r3) } else { None });
         let bname = (if pairp(rb) { head(rb) } else { None });
-        let bparams = (if pairp(r1) { head(r1) } else { None });
+        let bps = (if pairp(r1) { head(r1) } else { None });
         let insts_vec = xa_air_list_to_vec((if pairp(r2) { head(r2) } else { None }));
         let term = (if pairp(r3) { head(r3) } else { None });
         let battrs0 = head(r4);
@@ -3014,19 +3033,23 @@ pub fn xa_air_l_build_blks_loop(raw_blks: Val, blk_id: Val, loophdr: Val, self_t
         } else {
             battrs0
         };
-        let blk = xa_air_mk_blk(blk_id, bname, bparams, insts_vec, term, battrs);
-        let nblkidx = map_put(blkidx, bname, blk_id);
-        let inst_n = insts_vec.len();
-        let sti = if bparams.is_none() {
-            xa_air_l_reg_insts_vt(insts_vec, 0, inst_n, blk_id, valtbl, valord_rev, vid)
-        } else {
-            {
-                let stp = xa_air_l_reg_params_vt(bparams, blk_id, valtbl, valord_rev, vid);
-                xa_air_l_reg_insts_vt(insts_vec, 0, inst_n, blk_id, head(stp), head(tail(stp)), nth(2, stp))
-            }
-        };
-        xa_air_l_build_blks_loop(tail(raw_blks), al_wrap((blk_id + 1)), loophdr, self_tgt, cons(blk, blk_acc), nth(0, sti), nth(1, sti), nth(2, sti), nblkidx)
+        let blk = xa_air_mk_blk(blk_id, bname, bps, insts_vec, term, battrs);
+        xa_air_l_build_blks_u(tail(raw_blks), al_wrap((blk_id + 1)), loophdr, self_tgt, cons(blk, blk_acc), bps, blk_id, insts_vec, 0, insts_vec.len(), None, None, None, valtbl, valord_rev, vid, map_put(blkidx, bname, blk_id))
     }
+}
+
+/// Finalize raw lowered blocks into indexed AIR block records, attaching `loop-header` where needed and
+/// building `valtbl`, `valord`, and `blkidx`.
+pub fn xa_air_l_build_blks_loop(raw_blks: Val, blk_id: Val, loophdr: Val, self_tgt: Val, blk_acc: Val, valtbl: Val, valord_rev: Val, vid: Val, blkidx: Val) -> Val {
+    xa_air_l_build_blks_u(raw_blks, blk_id, loophdr, self_tgt, blk_acc, None, blk_id, None, 0, 0, None, None, None, if (valtbl.len() == 0) {
+        HashMap::new()
+    } else {
+        xa_air_copy_to_umap(map_keys(valtbl), valtbl, HashMap::new())
+    }, valord_rev, vid, if (blkidx.len() == 0) {
+        HashMap::new()
+    } else {
+        xa_air_copy_to_umap(map_keys(blkidx), blkidx, HashMap::new())
+    })
 }
 
 /// Populate an identity lexical environment and reserved-name set from a function's SSA parameter specs.

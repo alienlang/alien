@@ -1,4 +1,4 @@
-# [Alien pure view (python) | 149 fns, 0 structs | 0 effectful]
+# [Alien pure view (python) | 150 fns, 0 structs | 0 effectful]
 from __future__ import annotations
 # Alien semantics helpers used below
 class _AlSym:  # an Alien symbol: interned by name, so == / is / case compare symbols by name (never equal to a string)
@@ -1013,18 +1013,12 @@ def xa_air_opt_l_sr_insts(insts: list[Any], i: int, n: int, valtbl, blocks, tag0
         orig = al_vec_ref(insts, i)
         ins = (orig if al_num_eq(al_len(subst), 0) else xa_air_opt_subst_inst(orig, subst))
         sub_chg = al_bool((not al_eq(ins, orig)))
-        ia = (tail(ins) if pairp(ins) else None)
-        dsts = (head(ia) if pairp(ia) else None)
-        ib = (tail(ia) if pairp(ia) else None)
-        iop = (head(ib) if pairp(ib) else None)
-        ic = (tail(ib) if pairp(ib) else None)
-        iargs = (head(ic) if pairp(ic) else None)
-        id = (tail(ic) if pairp(ic) else None)
-        ifacts = (head(id) if pairp(id) else None)
-        ie = (tail(id) if pairp(id) else None)
-        isrc = (head(ie) if pairp(ie) else None)
-        ig = (tail(ie) if pairp(ie) else None)
-        iattrs = (head(ig) if pairp(ig) else None)
+        dsts = xa_air_inst_dsts(ins)
+        iop = xa_air_inst_op(ins)
+        iargs = xa_air_inst_args(ins)
+        ifacts = xa_air_inst_facts(ins)
+        isrc = xa_air_inst_src(ins)
+        iattrs = xa_air_inst_attrs(ins)
         d0 = (xa_air_v_dst_name(head(dsts)) if pairp(dsts) else None)
         fit61_m = nth(0, ext)
         alloc_m = nth(1, ext)
@@ -1795,17 +1789,11 @@ def xa_air_opt_l_sr_rpo_loop(rpo, blocks, valtbl, tag0_m, ci64_m, cb1_m, not_b1_
     else:
         b = head(rpo)
         blk = al_vec_ref(blocks, b)
-        ba = (tail(blk) if pairp(blk) else None)
-        bb = (tail(ba) if pairp(ba) else None)
-        bname = (head(bb) if pairp(bb) else None)
-        bc = (tail(bb) if pairp(bb) else None)
-        bparams = (head(bc) if pairp(bc) else None)
-        bd = (tail(bc) if pairp(bc) else None)
-        insts = (head(bd) if pairp(bd) else None)
-        be = (tail(bd) if pairp(bd) else None)
-        orig_term = (head(be) if pairp(be) else None)
-        bf = (tail(be) if pairp(be) else None)
-        battrs = (head(bf) if pairp(bf) else None)
+        bname = xa_air_blk_name(blk)
+        bparams = xa_air_blk_params(blk)
+        insts = xa_air_blk_insts(blk)
+        orig_term = xa_air_blk_term(blk)
+        battrs = xa_air_blk_attrs(blk)
         ir = xa_air_opt_l_sr_insts(insts, 0, al_len(insts), valtbl, blocks, tag0_m, ci64_m, cb1_m, not_b1_m, def_m, subst, [fit61_m, None, None], tmp_id, None, None)
         ir1 = tail(ir)
         nt0 = head(ir1)
@@ -2102,21 +2090,13 @@ def xa_air_opt_l_coalesce(fn):
 # L-level Jump Threading, Unreachable Block Pruning & Effect-Safe DCE
 # Detects an empty, parameterless, non-entry/non-handler/non-loop-header jump-only block and returns its target 'blk-ref.
 def xa_air_opt_l_passthru_target(blk):
-    ba = (tail(blk) if pairp(blk) else None)
-    bb = (tail(ba) if pairp(ba) else None)
-    bc = (tail(bb) if pairp(bb) else None)
-    bparams = (head(bc) if pairp(bc) else None)
-    bd = (tail(bc) if pairp(bc) else None)
-    binsts = (head(bd) if pairp(bd) else None)
-    if (al_num_eq((head(ba) if pairp(ba) else None), 0) or
-        pairp(bparams) or
-        (not al_num_eq(al_len(binsts), 0))):
+    bparams = xa_air_blk_params(blk)
+    binsts = xa_air_blk_insts(blk)
+    if (al_num_eq(xa_air_blk_id(blk), 0) or pairp(bparams) or (not al_num_eq(al_len(binsts), 0))):
         return None
     else:
-        be = (tail(bd) if pairp(bd) else None)
-        term = (head(be) if pairp(be) else None)
-        bf = (tail(be) if pairp(be) else None)
-        battrs = (head(bf) if pairp(bf) else None)
+        term = xa_air_blk_term(blk)
+        battrs = xa_air_blk_attrs(blk)
         targs = (None if (term is None) else xa_air_term_args(term))
         if ((not (term is None)) and
             al_truthy((lambda top: al_equal((top if stringp(top) else str(top)), "jump"))(xa_air_term_op(term))) and
@@ -2125,7 +2105,7 @@ def xa_air_opt_l_passthru_target(blk):
             (not al_truthy(xa_air_opt_tags_has_p(battrs, "loop-header")))):
             tgt = head(targs)
             if (al_eq(xa_air_v_op_tag(tgt), sym("blk-ref")) and
-                (not al_equal(xa_air_v_op_arg1(tgt), (head(bb) if pairp(bb) else None)))):
+                (not al_equal(xa_air_v_op_arg1(tgt), xa_air_blk_name(blk)))):
                 return tgt
             else:
                 return None
@@ -2603,30 +2583,24 @@ def xa_air_opt_l_thread_blks_opt(blocks, b, nb, pt_m, cbr_m, scan_insts_p, acc, 
         return cons(xa_air_list_to_vec(reverse(acc)), chg)
     else:
         blk = al_vec_ref(blocks, b)
-        ba = (tail(blk) if pairp(blk) else None)
-        bb = (tail(ba) if pairp(ba) else None)
-        bc = (tail(bb) if pairp(bb) else None)
-        bd = (tail(bc) if pairp(bc) else None)
-        insts = (head(bd) if pairp(bd) else None)
-        be = (tail(bd) if pairp(bd) else None)
-        bf = (tail(be) if pairp(be) else None)
+        insts = xa_air_blk_insts(blk)
         ir = (
             xa_air_opt_l_thread_insts(insts, 0, al_len(insts), pt_m, None, None)
             if al_truthy(scan_insts_p)
             else cons(insts, None)
         )
-        tr = xa_air_opt_l_thread_term((head(be) if pairp(be) else None), insts, pt_m, cbr_m)
+        tr = xa_air_opt_l_thread_term(xa_air_blk_term(blk), insts, pt_m, cbr_m)
         bchg = al_or(tail(ir), lambda: tail(tr))
         nblk = (
             blk
             if (bchg is None)
             else xa_air_mk_blk(
-                (head(ba) if pairp(ba) else None),
-                (head(bb) if pairp(bb) else None),
-                (head(bc) if pairp(bc) else None),
+                xa_air_blk_id(blk),
+                xa_air_blk_name(blk),
+                xa_air_blk_params(blk),
                 head(ir),
                 head(tr),
-                (head(bf) if pairp(bf) else None)
+                xa_air_blk_attrs(blk)
             )
         )
         return xa_air_opt_l_thread_blks_opt(blocks, al_wrap((b + 1)), nb, pt_m, cbr_m, scan_insts_p, cons(nblk, acc), (chg if al_truthy(chg) else bchg))
@@ -3305,73 +3279,104 @@ def xa_air_opt_l_sbpos_init_fix_v_params(params, acc):
             else acc
         ))
 
-# Scans one block's instructions to collect global pure SSA facts (`zero`, `l.val.bits`, fixnum test, `gt 0`) and candidates.
-def xa_air_opt_l_sbpos_prescan_insts(insts, i, n, has_cand, zero_m, vb_m, a7_m, fix_m, nfix_m, gt0_m):
-    if (i >= n):
-        return [has_cand, zero_m, vb_m, a7_m, fix_m, nfix_m, gt0_m]
-    else:
+# Unified in-place `!map` prescan over reachable blocks in RPO order, tracking `has-cand` and `has-sb` (`l.tc.load sandbox`).
+# local
+# !unique: zero_m: !map, vb_m: !map, a7_m: !map, fix_m: !map, nfix_m: !map, gt0_m: !map
+def xa_air_opt_l_sbpos_prescan_u(rpo, blocks: list[Any], insts, i: int, ni: int, has_cand, has_sb, zero_m: dict[Any, Any], vb_m: dict[Any, Any], a7_m: dict[Any, Any], fix_m: dict[Any, Any], nfix_m: dict[Any, Any], gt0_m: dict[Any, Any]):
+    if (i < ni):
         ins = al_vec_ref(insts, i)
         op0 = xa_air_inst_op(ins)
         op = (op0 if stringp(op0) else str(op0))
-        dsts = xa_air_inst_dsts(ins)
-        d0 = (xa_air_v_dst_name(head(dsts)) if (pairp(dsts) and (tail(dsts) is None)) else None)
-        args = xa_air_inst_args(ins)
-        attrs = xa_air_inst_attrs(ins)
-        z1 = (
-            map_put(zero_m, d0, True)
-            if ((not (d0 is None)) and
-                al_equal(op, "h.const") and
-                pairp(args) and
-                (tail(args) is None) and
-                al_eq(xa_air_v_op_tag(head(args)), sym("imm-i")) and
-                al_equal(xa_air_v_op_arg1(head(args)), 0))
-            else zero_m
-        )
-        vb1 = (
-            map_put(vb_m, d0, xa_air_v_op_arg1(head(args)))
-            if ((not (d0 is None)) and
-                al_equal(op, "l.val.bits") and
-                pairp(args) and
-                (tail(args) is None) and
-                al_eq(xa_air_v_op_tag(head(args)), sym("var")))
-            else vb_m
-        )
-        a7v = (
-            xa_air_opt_l_sbpos_var_imm(args, 7)
-            if ((not (d0 is None)) and al_equal(op, "l.and"))
-            else None
-        )
-        a71 = (map_put(a7_m, d0, vb1.get(a7v)) if ((not (a7v is None)) and (a7v in vb1)) else a7_m)
-        eq0v = (xa_air_opt_l_sbpos_var_imm(args, 0) if ((not (d0 is None)) and al_equal(op, "l.eq")) else None)
-        fix1 = (map_put(fix_m, d0, a71.get(eq0v)) if ((not (eq0v is None)) and (eq0v in a71)) else fix_m)
-        ne0v = (xa_air_opt_l_sbpos_var_imm(args, 0) if ((not (d0 is None)) and al_equal(op, "l.ne")) else None)
-        nfix1 = (map_put(nfix_m, d0, a71.get(ne0v)) if ((not (ne0v is None)) and (ne0v in a71)) else nfix_m)
-        gtv = (xa_air_opt_l_sbpos_gt0_var(op, args) if (not (d0 is None)) else None)
-        gt1 = (map_put(gt0_m, d0, gtv) if (not (gtv is None)) else gt0_m)
-        cand1 = (
-            has_cand
-            if al_truthy(has_cand)
-            else al_or(
-                xa_air_opt_l_sbpos_tc_sb_p(op, args, attrs),
-                lambda: (
-                    al_bool((not (xa_air_opt_l_sbpos_gt0_var(op, args) is None))) or
+        c0 = (al_at(op, 0) if (al_len(op) > 2) else 0)
+        c2 = (al_at(op, 2) if (al_len(op) > 2) else 0)
+        if (not ((al_num_eq(c0, 104) and al_num_eq(c2, 99)) or
+            (al_num_eq(c0, 108) and
+                (al_num_eq(c2, 118) or
+                    al_num_eq(c2, 97) or
+                    al_num_eq(c2, 101) or
+                    al_num_eq(c2, 110) or
+                    al_num_eq(c2, 103) or
+                    al_num_eq(c2, 108) or
+                    al_num_eq(c2, 116))))):
+            return xa_air_opt_l_sbpos_prescan_u(rpo, blocks, insts, al_wrap((i + 1)), ni, has_cand, has_sb, zero_m, vb_m, a7_m, fix_m, nfix_m, gt0_m)
+        else:
+            dsts = xa_air_inst_dsts(ins)
+            d0 = (xa_air_v_dst_name(head(dsts)) if (pairp(dsts) and (tail(dsts) is None)) else None)
+            args = xa_air_inst_args(ins)
+            z_hit = (
+                al_bool((not (d0 is None))) and
+                (
+                    al_bool(al_num_eq(c0, 104)) and
                     (
-                        (al_bool((not (eq0v is None))) and al_bool((eq0v in a71))) or
-                        (al_bool((not (ne0v is None))) and al_bool((ne0v in a71)))
+                        al_equal(op, "h.const") and
+                        (
+                            pairp(args) and
+                            (
+                                al_bool((tail(args) is None)) and
+                                (al_eq(xa_air_v_op_tag(head(args)), sym("imm-i")) and al_equal(xa_air_v_op_arg1(head(args)), 0))
+                            )
+                        )
                     )
                 )
             )
-        )
-        return xa_air_opt_l_sbpos_prescan_insts(insts, al_wrap((i + 1)), n, cand1, z1, vb1, a71, fix1, nfix1, gt1)
-
-# Prescans all reachable blocks in RPO order so every SSA def is seen before its uses.
-def xa_air_opt_l_sbpos_prescan_rpo(rpo, blocks, has_cand, zero_m, vb_m, a7_m, fix_m, nfix_m, gt0_m):
-    if (rpo is None):
-        return [has_cand, zero_m, vb_m, fix_m, nfix_m, gt0_m]
+            vb_hit = (
+                al_bool((not (d0 is None))) and
+                (
+                    al_bool(al_num_eq(c2, 118)) and
+                    (
+                        al_equal(op, "l.val.bits") and
+                        (
+                            pairp(args) and
+                            (al_bool((tail(args) is None)) and al_eq(xa_air_v_op_tag(head(args)), sym("var")))
+                        )
+                    )
+                )
+            )
+            vb1: dict[Any, Any] = (map_put(vb_m, d0, xa_air_v_op_arg1(head(args))) if al_truthy(vb_hit) else vb_m)  # !unique
+            a7v = (
+                xa_air_opt_l_sbpos_var_imm(args, 7)
+                if ((not (d0 is None)) and al_num_eq(c2, 97) and al_equal(op, "l.and"))
+                else None
+            )
+            a71: dict[Any, Any] = (map_put(a7_m, d0, vb1.get(a7v)) if ((not (a7v is None)) and (a7v in vb1)) else a7_m)  # !unique
+            eq0v = (
+                xa_air_opt_l_sbpos_var_imm(args, 0)
+                if ((not (d0 is None)) and al_num_eq(c2, 101) and al_equal(op, "l.eq"))
+                else None
+            )
+            fix_val = (a71.get(eq0v) if (not (eq0v is None)) else None)
+            fix_hit = al_bool((not (fix_val is None)))
+            ne0v = (
+                xa_air_opt_l_sbpos_var_imm(args, 0)
+                if ((not (d0 is None)) and al_num_eq(c2, 110) and al_equal(op, "l.ne"))
+                else None
+            )
+            nfix_val = (a71.get(ne0v) if (not (ne0v is None)) else None)
+            nfix_hit = al_bool((not (nfix_val is None)))
+            gtv = (
+                xa_air_opt_l_sbpos_gt0_var(op, args)
+                if ((al_num_eq(c2, 103) or al_num_eq(c2, 108)) and (not (d0 is None)))
+                else None
+            )
+            sb_hit = (xa_air_opt_l_sbpos_tc_sb_p(op, args, xa_air_inst_attrs(ins)) if al_num_eq(c2, 116) else None)
+            return xa_air_opt_l_sbpos_prescan_u(rpo, blocks, insts, al_wrap((i + 1)), ni, (
+                has_cand
+                if al_truthy(has_cand)
+                else (
+                    sb_hit
+                    if al_truthy(sb_hit)
+                    else (True if (not (gtv is None)) else (fix_hit if al_truthy(fix_hit) else nfix_hit))
+                )
+            ), (has_sb if al_truthy(has_sb) else sb_hit), (map_put(zero_m, d0, True) if al_truthy(z_hit) else zero_m), vb1, a71, (map_put(fix_m, d0, fix_val) if al_truthy(fix_hit) else fix_m), (map_put(nfix_m, d0, nfix_val) if al_truthy(nfix_hit) else nfix_m), (map_put(gt0_m, d0, gtv) if (not (gtv is None)) else gt0_m))
+    elif (rpo is None):
+        return [has_cand, zero_m, vb_m, fix_m, nfix_m, gt0_m, has_sb]
     else:
-        insts = xa_air_blk_insts(al_vec_ref(blocks, head(rpo)))
-        r = xa_air_opt_l_sbpos_prescan_insts(insts, 0, al_len(insts), has_cand, zero_m, vb_m, a7_m, fix_m, nfix_m, gt0_m)
-        return xa_air_opt_l_sbpos_prescan_rpo(tail(rpo), blocks, nth(0, r), nth(1, r), nth(2, r), nth(3, r), nth(4, r), nth(5, r), nth(6, r))
+        nis = xa_air_blk_insts(al_vec_ref(blocks, head(rpo)))
+        return xa_air_opt_l_sbpos_prescan_u(tail(rpo), blocks, nis, 0, al_len(nis), has_cand, has_sb, zero_m, vb_m, a7_m, fix_m, nfix_m, gt0_m)
+
+# Prescans all reachable blocks in RPO order using in-place `!map`s so every SSA def is seen before its uses.
+def xa_air_opt_l_sbpos_prescan_rpo(rpo, blocks, has_cand, zero_m, vb_m, a7_m, fix_m, nfix_m, gt0_m):
+    return xa_air_opt_l_sbpos_prescan_u(rpo, blocks, None, 0, 0, has_cand, None, {}, {}, {}, {}, {}, {})
 
 # Intersects keys of `ks` against `other`, accumulating matching entries into `acc`.
 def xa_air_opt_l_sbpos_map_inter_loop(ks, other, acc):
@@ -3644,10 +3649,37 @@ def xa_air_opt_l_sbpos_meet_preds(ps, dst_b, bparams, blocks, out_m, blkidx, inf
 def xa_air_opt_l_sbpos_bot_init(init_fix_v):
     return [None, {}, {}, {}, init_fix_v]
 
-# Runs one RPO fixpoint sweep, updating `in-m` and `out-m` and tracking whether any block's entry state changed.
-def xa_air_opt_l_sbpos_solve_rpo(rpo, blocks, preds, blkidx, info, init_bot, in_m, out_m, chg):
+# Fast transfer over one block when `has-sb == nil` and `gt0-m` is empty: only tracks `fix-v` additions (zero map allocs).
+# local
+def xa_air_opt_l_sbpos_xfer_fix_only(insts, i: int, n: int, fix_v):
+    if (i >= n):
+        return fix_v
+    else:
+        ins = al_vec_ref(insts, i)
+        dsts = xa_air_inst_dsts(ins)
+        d0 = (xa_air_v_dst_name(head(dsts)) if (pairp(dsts) and (tail(dsts) is None)) else None)
+        if (d0 is None):
+            return xa_air_opt_l_sbpos_xfer_fix_only(insts, al_wrap((i + 1)), n, fix_v)
+        else:
+            op0 = xa_air_inst_op(ins)
+            op = (op0 if stringp(op0) else str(op0))
+            return xa_air_opt_l_sbpos_xfer_fix_only(insts, al_wrap((i + 1)), n, (
+                map_put(fix_v, d0, True)
+                if al_truthy(xa_air_opt_l_sbpos_def_adds_fix_p(op, ins, fix_v))
+                else fix_v
+            ))
+
+# Fused `!map` (`in-m`) bounded optimistic fixpoint solver (up to `max-iter` RPO sweeps).
+# local
+# !unique: in_m: !map
+def xa_air_opt_l_sbpos_fix_u(iter, max_iter, full_rpo, rpo, blocks, preds, blkidx, info, init_bot, in_m: dict[Any, Any], out_m, chg):
     if (rpo is None):
-        return [in_m, out_m, chg]
+        if (not al_truthy(chg)):
+            return cons(in_m, out_m)
+        elif (al_wrap((iter + 1)) >= max_iter):
+            return None
+        else:
+            return xa_air_opt_l_sbpos_fix_u(al_wrap((iter + 1)), max_iter, full_rpo, full_rpo, blocks, preds, blkidx, info, init_bot, in_m, out_m, None)
     else:
         b = head(rpo)
         ps = preds.get(b)
@@ -3673,23 +3705,34 @@ def xa_air_opt_l_sbpos_solve_rpo(rpo, blocks, preds, blkidx, info, init_bot, in_
             al_bool((not al_truthy(xa_air_opt_l_sbpos_state_eq_p(prev_in, st_in))))
         )
         insts = xa_air_blk_insts(al_vec_ref(blocks, b))
+        fix_only = (al_bool((not al_truthy(nth(6, info)))) and al_bool(al_num_eq(al_len(nth(5, info)), 0)))
         out_pair = (
-            xa_air_opt_l_sbpos_xfer_insts(insts, 0, al_len(insts), nth(0, st_in), nth(1, st_in), nth(2, st_in), nth(3, st_in), nth(4, st_in), {}, {}, nth(1, info))
+            (
+                (
+                    lambda fx1:
+                        cons(
+                            (
+                                st_in
+                                if al_eq(fx1, nth(4, st_in))
+                                else [None, nth(1, st_in), nth(2, st_in), nth(3, st_in), fx1]
+                            ),
+                            {}
+                        )
+                )(xa_air_opt_l_sbpos_xfer_fix_only(insts, 0, al_len(insts), nth(4, st_in)))
+                if al_truthy(fix_only)
+                else xa_air_opt_l_sbpos_xfer_insts(insts, 0, al_len(insts), nth(0, st_in), nth(1, st_in), nth(2, st_in), nth(3, st_in), nth(4, st_in), {}, {}, nth(1, info))
+            )
             if (al_truthy(bchg) or (out_m.get(b) is None))
             else out_m.get(b)
         )
-        return xa_air_opt_l_sbpos_solve_rpo(tail(rpo), blocks, preds, blkidx, info, init_bot, (map_put(in_m, b, st_in) if al_truthy(bchg) else in_m), (map_put(out_m, b, out_pair) if al_truthy(bchg) else out_m), (chg if al_truthy(chg) else bchg))
+        return xa_air_opt_l_sbpos_fix_u(iter, max_iter, full_rpo, tail(rpo), blocks, preds, blkidx, info, init_bot, (map_put(in_m, b, st_in) if al_truthy(bchg) else in_m), (map_put(out_m, b, out_pair) if al_truthy(bchg) else out_m), (chg if al_truthy(chg) else bchg))
 
 # Bounded optimistic fixpoint solver (up to `max-iter` RPO sweeps); returns `(cons in-m out-m)` or nil.
 def xa_air_opt_l_sbpos_fixpoint(iter, max_iter, rpo, blocks, preds, blkidx, info, init_bot, in_m, out_m):
     if (iter >= max_iter):
         return None
     else:
-        r = xa_air_opt_l_sbpos_solve_rpo(rpo, blocks, preds, blkidx, info, init_bot, in_m, out_m, None)
-        if (not al_truthy(nth(2, r))):
-            return cons(nth(0, r), nth(1, r))
-        else:
-            return xa_air_opt_l_sbpos_fixpoint(al_wrap((iter + 1)), max_iter, rpo, blocks, preds, blkidx, info, init_bot, nth(0, r), nth(1, r))
+        return xa_air_opt_l_sbpos_fix_u(iter, max_iter, rpo, rpo, blocks, preds, blkidx, info, init_bot, ({} if al_num_eq(al_len(in_m), 0) else xa_air_copy_to_umap(map_keys(in_m), in_m, {})), out_m, None)
 
 # True when `(signed-i64 v) > 0` is guaranteed by `pos-m`, `pos-v`, or `nz-v` + `fix-v`.
 def xa_air_opt_l_sbpos_pos_proven_p(v, pos_m, pos_v, nz_v, fix_v, vb_m):
@@ -4207,7 +4250,7 @@ def xa_air_opt_l_sb_pos_core(blocks, blkidx, rr_opt, has_hnd, has_hcase):
         if (not al_truthy(nth(0, info))):
             return cons(blocks, None)
         else:
-            preds = xa_air_opt_gvn_preds(rpo, blocks, blkidx, {})
+            preds = xa_air_opt_gvn_preds_opt(rpo, blocks, blkidx, {}, (has_hnd if al_truthy(has_hnd) else has_hcase))
             if (preds is None):
                 return cons(blocks, None)
             else:
@@ -4222,6 +4265,8 @@ def xa_air_opt_l_sb_pos_core(blocks, blkidx, rr_opt, has_hnd, has_hcase):
                     blks_m = xa_air_opt_l_sbpos_rw_rpo(rpo, blocks, in_m, info, {}, {})
                     if (al_len(blks_m) > 0):
                         return cons(xa_air_opt_h_merge_blks(blocks, 0, nb, blks_m, None), True)
+                    elif (not al_truthy(nth(6, info))):
+                        return cons(blocks, None)
                     else:
                         cands = xa_air_opt_l_sbpos_split_cands(rpo, blocks, preds, in_m, out_m, blkidx, info, None)
                         s1 = (

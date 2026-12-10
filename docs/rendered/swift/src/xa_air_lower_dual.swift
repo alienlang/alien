@@ -1624,10 +1624,18 @@ func xaAirIntFpRetRegP(_ lay: Any?, _ fidx: Any?) -> Bool {
 
 /// Extract the `(convs (params ...) (rets ...))` payload of an instruction or terminator's `(attr abi ...)` clause.
 func xaAirIntAbiAttr(_ ins: Any?) -> Any? {
-    if !pairp(ins) {
+    let tag = ({
+        if vecp(ins) {
+            return ins[0]
+        } else if pairp(ins) {
+            return ins.0
+        } else {
+            return nil
+        }
+    }())
+    if tag == nil {
         return nil
     } else {
-        let tag = ins.0
         let attrs = ({
             if tag == "air-inst" {
                 return xaAirInstAttrs(ins)
@@ -2697,7 +2705,7 @@ func xaAirW13bVerifyAbiBlks(_ blks: Any?, _ b: Any?, _ nb: Any?, _ fm: Any?) -> 
             return e1
         } else {
             let tm = xaAirBlkTerm(blk)
-            let top = (pairp(tm) ? String(xaAirTermOp(tm)) : "")
+            let top = (tm != nil ? String(xaAirTermOp(tm)) : "")
             let e2 = ((top == "tailcall" || top == "tailcall.u") ? xaAirW13bVerifyAbiSite(tm, xaAirTermArgs(tm), nil, fm) : nil)
             if e2 != nil {
                 return e2

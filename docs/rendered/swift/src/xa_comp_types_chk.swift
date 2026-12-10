@@ -1351,23 +1351,28 @@ func xaGtypInferOne(_ fn: Any?, _ params: Any?, _ body: Any?, _ ptypes: Any?, _ 
     return (inf, w1)
 }
 
-/// Builds a symbol-keyed copy of `nset` mapping exact and lowercased symbols to canonical function names for fast lookup.
-func xaGtypNameSymSet(_ names: Any?, _ nset: Any?, _ acc: Any?) -> Any? {
+/// Builds a symbol-keyed copy of `nset` mapping exact and lowercased symbols to canonical function names via `!map`.
+// !unique: acc: !map, -> !map
+func xaGtypNameSymSet(_ names: Any?, _ nset: Any?, _ acc: [AnyHashable: Any]) -> [AnyHashable: Any] {
     if names == nil {
         return acc
     } else {
         let fn = names.0
         let low = stringDowncase(String(fn))
         let canon = nset[low]
-        let a1 = acc.merging([sym(fn): canon]) { _, new in new }
-        let a2 = (low == fn ? a1 : a1.merging([sym(low): canon]) { _, new in new })
-        return xaGtypNameSymSet(names.1, nset, a2)
+        let a1: [AnyHashable: Any] = acc.merging([sym(fn): canon]) { _, new in new } // !unique
+        return xaGtypNameSymSet(
+            names.1,
+            nset,
+            (low == fn ? a1 : a1.merging([sym(low): canon]) { _, new in new })
+        )
     }
 }
 
 /// Caches non-self edges and case-insensitive self mentions in the original leaf order, using symbol-keyed O(1) lookup
-/// to skip `string-downcase` on lowercase symbols.
-func xaGtypBodyCallees(_ x: Any?, _ stk: Any?, _ nset: Any?, _ nsym: Any?, _ `self`: Any?, _ selfS: Any?, _ selfLs: Any?, _ seen: Any?, _ acc: Any?, _ selfr: Any?) -> Any? {
+/// to skip `string-downcase` on lowercase symbols and in-place `!map` `seen`.
+// !unique: seen: !map
+func xaGtypBodyCallees(_ x: Any?, _ stk: Any?, _ nset: Any?, _ nsym: Any?, _ `self`: Any?, _ selfS: Any?, _ selfLs: Any?, _ seen: [AnyHashable: Any], _ acc: Any?, _ selfr: Any?) -> Any? {
     let hasTail = pairp(x)
     let hd = (hasTail != nil ? x.0 : x)
     let tl = (hasTail != nil ? x.1 : nil)
@@ -1396,15 +1401,36 @@ func xaGtypBodyCallees(_ x: Any?, _ stk: Any?, _ nset: Any?, _ nsym: Any?, _ `se
         } else {
             let r0 = nsym[hd]
             if r0 != nil {
-                let add = !(xaSbHasP(r0, seen) != nil)
+                let add = !(seen.index(forKey: r0) != nil)
                 let a1 = (add != nil ? (r0, acc) : acc)
-                let sn1 = (add != nil ? xaSbPut(r0, true, seen) : seen)
                 if tl != nil {
-                    return xaGtypBodyCallees(tl, stk, nset, nsym, `self`, selfS, selfLs, sn1, a1, selfr)
+                    return xaGtypBodyCallees(
+                        tl,
+                        stk,
+                        nset,
+                        nsym,
+                        `self`,
+                        selfS,
+                        selfLs,
+                        (add != nil ? seen.merging([r0: true]) { _, new in new } : seen),
+                        a1,
+                        selfr
+                    )
                 } else if stk == nil {
                     return (selfr, a1)
                 } else {
-                    return xaGtypBodyCallees(stk.0, stk.1, nset, nsym, `self`, selfS, selfLs, sn1, a1, selfr)
+                    return xaGtypBodyCallees(
+                        stk.0,
+                        stk.1,
+                        nset,
+                        nsym,
+                        `self`,
+                        selfS,
+                        selfLs,
+                        (add != nil ? seen.merging([r0: true]) { _, new in new } : seen),
+                        a1,
+                        selfr
+                    )
                 }
             } else {
                 let s = String(hd)
@@ -1413,16 +1439,37 @@ func xaGtypBodyCallees(_ x: Any?, _ stk: Any?, _ nset: Any?, _ nsym: Any?, _ `se
                     let k = stringDowncase(s)
                     let isSelf = k == `self`
                     let r = (!(isSelf != nil) && nset[k] != nil)
-                    let add = (r != nil && !(xaSbHasP(r, seen) != nil))
+                    let add = (r != nil && !(seen.index(forKey: r) != nil))
                     let a1 = (add != nil ? (r, acc) : acc)
-                    let sn1 = (add != nil ? xaSbPut(r, true, seen) : seen)
                     let s1 = (selfr != nil || isSelf != nil)
                     if tl != nil {
-                        return xaGtypBodyCallees(tl, stk, nset, nsym, `self`, selfS, selfLs, sn1, a1, s1)
+                        return xaGtypBodyCallees(
+                            tl,
+                            stk,
+                            nset,
+                            nsym,
+                            `self`,
+                            selfS,
+                            selfLs,
+                            (add != nil ? seen.merging([r: true]) { _, new in new } : seen),
+                            a1,
+                            s1
+                        )
                     } else if stk == nil {
                         return (s1, a1)
                     } else {
-                        return xaGtypBodyCallees(stk.0, stk.1, nset, nsym, `self`, selfS, selfLs, sn1, a1, s1)
+                        return xaGtypBodyCallees(
+                            stk.0,
+                            stk.1,
+                            nset,
+                            nsym,
+                            `self`,
+                            selfS,
+                            selfLs,
+                            (add != nil ? seen.merging([r: true]) { _, new in new } : seen),
+                            a1,
+                            s1
+                        )
                     }
                 } else if tl != nil {
                     return xaGtypBodyCallees(tl, stk, nset, nsym, `self`, selfS, selfLs, seen, acc, selfr)
@@ -1443,7 +1490,8 @@ func xaGtypBodyCallees(_ x: Any?, _ stk: Any?, _ nset: Any?, _ nsym: Any?, _ `se
 }
 
 /// Keeps the original case-insensitive vertex mapping, including collisions with declared functions.
-func xaGtypNameSet(_ names: Any?, _ acc: Any?) -> Any? {
+// !unique: acc: !map, -> !map
+func xaGtypNameSet(_ names: Any?, _ acc: [AnyHashable: Any]) -> [AnyHashable: Any] {
     if names == nil {
         return acc
     } else {
@@ -1474,14 +1522,15 @@ func xaGtypInferNamesIdx(_ names: Any?, _ funs: Any?, _ gidx: Any?, _ acc: Any?)
 /// Builds the forward dependency map and the self-mention set, retaining all vertices that can affect the old postorder.
 /// A dependency on a declared function can still order inferred functions through its body; the reverse map is
 /// rebuilt from `deps` by `xa-gtyp-rdeps-loop` only when a non-converged fixpoint needs it.
-func xaGtypCallGraph(_ ns: Any?, _ nset: Any?, _ nsym: Any?, _ funs: Any?, _ deps: Any?, _ selfs: Any?) -> Any? {
+// !unique: deps: !map, selfs: !map
+func xaGtypCallGraph(_ ns: Any?, _ nset: Any?, _ nsym: Any?, _ funs: Any?, _ deps: [AnyHashable: Any], _ selfs: [AnyHashable: Any]) -> Any? {
     if ns == nil {
         return (deps, selfs)
     } else {
         let fn = ns.0
         let body = nth(3, funs[fn])
         let low = stringDowncase(fn)
-        let rel = (body != nil ? xaGtypBodyCallees(body, nil, nset, nsym, low, sym(fn), sym(low), nil, nil, nil) : nil)
+        let rel = (body != nil ? xaGtypBodyCallees(body, nil, nset, nsym, low, sym(fn), sym(low), [:], nil, nil) : nil)
         let cs = (rel == nil ? nil : rel.1)
         return xaGtypCallGraph(
             ns.1,
@@ -1489,23 +1538,25 @@ func xaGtypCallGraph(_ ns: Any?, _ nset: Any?, _ nsym: Any?, _ funs: Any?, _ dep
             nsym,
             funs,
             (cs != nil ? deps.merging([fn: cs]) { _, new in new } : deps),
-            ((rel != nil && rel.0 != nil) ? xaSbPut(fn, true, selfs) : selfs)
+            ((rel != nil && rel.0 != nil) ? selfs.merging([fn: true]) { _, new in new } : selfs)
         )
     }
 }
 
 /// Records `fn` as a caller of every callee in `cs` in the reverse call map.
-func xaGtypAddCallers(_ cs: Any?, _ fn: Any?, _ rdeps: Any?) -> Any? {
+// !unique: rdeps: !map, -> !map
+func xaGtypAddCallers(_ cs: Any?, _ fn: Any?, _ rdeps: [AnyHashable: Any]) -> [AnyHashable: Any] {
     if cs == nil {
         return rdeps
     } else {
-        return xaGtypAddCallers(cs.1, fn, xaSbPut(cs.0, (fn, xaSbGetVal(cs.0, rdeps)), rdeps))
+        return xaGtypAddCallers(cs.1, fn, rdeps.merging([cs.0: (fn, rdeps[cs.0])]) { _, new in new })
     }
 }
 
 /// Rebuilds the reverse call map from the forward `deps` of `xa-gtyp-call-graph`, visiting vertices `ns` in the same
 /// order so every callee's caller list matches an eager build.
-func xaGtypRdepsLoop(_ ns: Any?, _ deps: Any?, _ rdeps: Any?) -> Any? {
+// !unique: rdeps: !map, -> !map
+func xaGtypRdepsLoop(_ ns: Any?, _ deps: Any?, _ rdeps: [AnyHashable: Any]) -> [AnyHashable: Any] {
     if ns == nil {
         return rdeps
     } else {
@@ -1514,7 +1565,8 @@ func xaGtypRdepsLoop(_ ns: Any?, _ deps: Any?, _ rdeps: Any?) -> Any? {
 }
 
 /// Marks the exact names to retain after touring the full dependency graph.
-func xaGtypNameSetExact(_ names: Any?, _ acc: Any?) -> Any? {
+// !unique: acc: !map, -> !map
+func xaGtypNameSetExact(_ names: Any?, _ acc: [AnyHashable: Any]) -> [AnyHashable: Any] {
     if names == nil {
         return acc
     } else {
@@ -1523,7 +1575,8 @@ func xaGtypNameSetExact(_ names: Any?, _ acc: Any?) -> Any? {
 }
 
 /// Explicit-stack DFS in the original edge order, yielding only vertices with an inference step.
-func xaGtypTopoLoop(_ todo: Any?, _ stk: Any?, _ deps: Any?, _ seen: Any?, _ active: Any?, _ acc: Any?) -> Any? {
+// !unique: seen: !map
+func xaGtypTopoLoop(_ todo: Any?, _ stk: Any?, _ deps: Any?, _ seen: [AnyHashable: Any], _ active: Any?, _ acc: Any?) -> Any? {
     if pairp(stk) {
         let fr = stk.0
         let fn = fr.0
@@ -1587,7 +1640,7 @@ func xaGtypWidenDeps(_ work: Any?, _ rdeps: Any?, _ grtbl: Any?, _ seen: Any?) -
 /// Rounds re-infer only stale functions unless `full`. Returns `(grtbl . w)`.
 func xaGtypInferFix(_ names: Any?, _ funs: Any?, _ ft2: Any?, _ st0: Any?, _ hasGen: Any?, _ msets: Any?, _ selfs: Any?, _ grtbl: Any?, _ wlim: Any?, _ w: Any?, _ left: Any?, _ cgnames: Any?, _ deps: Any?, _ chg: Any?, _ full: Any?, _ clk: Any?, _ itm: Any?, _ ctm: Any?) -> Any? {
     if left <= 0 {
-        return (xaGtypWidenDeps(chg, xaGtypRdepsLoop(cgnames, deps, nil), grtbl, nil), w)
+        return (xaGtypWidenDeps(chg, xaGtypRdepsLoop(cgnames, deps, [:]), grtbl, nil), w)
     } else {
         let r = xaGtypInferRound(
             names,
@@ -1988,7 +2041,7 @@ func xaGtypInferMod(_ names: Any?, _ eligible: Any?, _ funs: Any?, _ ft2: Any?, 
     let nset = xaGtypNameSet(names, [:])
     let nsym = xaGtypNameSymSet(names, nset, [:])
     let nn = Int64(names.count)
-    let cg = xaGtypCallGraph(names, nset, nsym, funs, [:], nil)
+    let cg = xaGtypCallGraph(names, nset, nsym, funs, [:], [:])
     let deps = cg.0
     let selfs = cg.1
     let full = (wlim != nil || !(Int64(nset.count) == nn))

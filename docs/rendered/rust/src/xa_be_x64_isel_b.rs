@@ -2744,7 +2744,7 @@ pub fn xa_be_x64_wide_abi_blks(blks: Val, b: Val, nb: Val, valtbl: Val) -> Val {
         let insts = xa_air_blk_insts(blk);
         let hit = xa_be_x64_wide_abi_insts(insts, 0, xa_air_v_ninsts(insts), valtbl);
         let tm = xa_air_blk_term(blk);
-        let top = (if pairp(tm) { xa_air_term_op(tm).to_string() } else { "" });
+        let top = (if (!tm.is_none()) { xa_air_term_op(tm).to_string() } else { "" });
         if (!hit.is_none()) {
             hit
         } else if (((top == "ret") || al_truthy(&(xa_air_v_tailcall_op_p(top)))) &&

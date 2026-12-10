@@ -1,4 +1,4 @@
-// [Alien pure view (cpp) | 155 fns, 0 structs | 0 effectful]
+// [Alien pure view (cpp) | 160 fns, 0 structs | 0 effectful]
 
 #include <any>
 #include <cstddef>
@@ -416,6 +416,15 @@ template <typename M, typename K, typename V> inline auto al_put(const M& m, con
     return r;
   } else { (void)m; (void)k; (void)v; return AlMap{}; }
 }
+template <typename M, typename K> inline bool al_has(const M& m, const K& k) {
+  using DM = std::decay_t<M>;
+  if constexpr (requires { typename DM::key_type; m.find(static_cast<typename DM::key_type>(k)); }) {
+    return m.find(static_cast<typename DM::key_type>(k)) != m.end();
+  } else if constexpr (std::is_same_v<DM, AlVal>) {
+    if (const auto* mp = m.template try_as<std::unordered_map<AlVal, AlVal>>()) return al_has(*mp, k);
+    return false;
+  } else { (void)m; (void)k; return false; }
+}
 template <typename M, typename K> inline auto al_del(const M& m, const K& k) {
   using DM = std::decay_t<M>;
   if constexpr (requires { typename DM::key_type; typename DM::mapped_type; }) {
@@ -487,7 +496,8 @@ inline bool al_string_eq_at(const std::string& s, int64_t pos, const std::string
 [[nodiscard]] AlVal xa_rec_cw_memo_fill(auto canon, auto ctx);
 [[nodiscard]] AlVal xa_cwh_zip_guards(auto hs, auto gs, auto acc);
 [[nodiscard]] AlVal xa_cwh_merge(auto rs, auto ps, auto oks, auto fresh, auto ks, auto hs, auto n, auto racc, auto pacc, auto oacc);
-[[nodiscard]] AlVal xa_cwh_iter(auto defs, auto sqs, auto ir, auto cands, auto fn_sigs, auto elig, auto hyps, auto sr0, auto round);
+[[nodiscard]] AlVal xa_cwh_aff_bfs(auto wl, auto cs_rem, auto callers, auto dm, AlMap seen, auto acc);
+[[nodiscard]] AlVal xa_cwh_iter_inc(auto defs, auto sqs, auto ir, auto cands, auto fn_sigs, auto elig, auto hyps, auto sr0, auto b0, auto round);
 [[nodiscard]] AlVal xa_cwh_prune(auto names, auto hyps, auto tr, auto esc, auto changed);
 [[nodiscard]] AlVal xa_cwh_keep(auto hs, auto oks, auto acc);
 [[nodiscard]] AlVal xa_cwh_seeds(auto defs, auto sqs, auto elig, auto ctx, auto acc);
@@ -2721,9 +2731,10 @@ inline bool al_string_eq_at(const std::string& s, int64_t pos, const std::string
   }
 }
 
-/// One closed-world walk under hypotheses `hyps` (the return-kind fixpoint, then the final scan), returning its
-/// `(ctx . body-kinds)`; `ir` is xa-air-l-cw-infer-defs of `defs`.
-[[nodiscard]] AlVal xa_cwh_pass(auto defs, auto sqs, auto ir, auto cands, auto fn_sigs, auto elig, auto hyps) {
+/// One closed-world walk under hypotheses `hyps`, returning `(list sr ctx1 logs)` so `xa-cwh-solve` can reuse the base
+/// pass's converged return kinds, caller graph, and logs for incremental hypothesis iterations.
+// local
+[[nodiscard]] AlVal xa_cwh_pass_raw(auto defs, auto sqs, auto ir, auto cands, auto fn_sigs, auto elig, auto hyps) {
   const auto names = al_tail(ir);
   const auto bottoms = xa_air_l_cw_bot_kinds(names, AlMap{});
   const auto eh = al_cons(elig, hyps);
@@ -2766,10 +2777,160 @@ inline bool al_string_eq_at(const std::string& s, int64_t pos, const std::string
     AlMap{},
     AlMap{},
   };
-  if (al_is_null(al_tail(fx))) {
-    return xa_air_l_cw_scan_defs(defs, sqs, sctx, AlMap{});
+  const auto sr = al_if(al_is_null(al_tail(fx)), [&]() { return xa_air_l_cw_scan_defs(defs, sqs, sctx, AlMap{}); }, [&]() { return xa_air_l_cw_scan_logged(defs, sqs, al_head(ir), al_tail(fx), sctx, AlMap{}); });
+  return al_list(sr, ctx1, al_tail(fx));
+}
+
+/// One closed-world walk under hypotheses `hyps` (the return-kind fixpoint, then the final scan), returning its
+/// `(ctx . body-kinds)`; `ir` is xa-air-l-cw-infer-defs of `defs`.
+[[nodiscard]] AlVal xa_cwh_pass(auto defs, auto sqs, auto ir, auto cands, auto fn_sigs, auto elig, auto hyps) {
+  return al_nth(int64_t{0}, xa_cwh_pass_raw(defs, sqs, ir, cands, fn_sigs, elig, hyps));
+}
+
+/// Seeds the backward BFS queue and seen set with every hypothesis target in `dm`, then runs `xa-cwh-aff-bfs`.
+// local
+// !unique: seen: !map
+[[nodiscard]] AlVal xa_cwh_aff_seed(auto ks, auto callers, auto dm, auto wl, AlMap seen) {
+  if (al_is_null(ks)) {
+    return xa_cwh_aff_bfs(wl, nullptr, callers, dm, seen, wl);
   } else {
-    return xa_air_l_cw_scan_logged(defs, sqs, al_head(ir), al_tail(fx), sctx, AlMap{});
+    const auto nm = al_head(ks);
+    if (al_truthy(xa_sb_has_p(nm, dm)) && (!(al_has(seen, nm)))) {
+      return xa_cwh_aff_seed(al_tail(ks), callers, dm, al_cons(nm, wl), al_put(seen, nm, true));
+    } else {
+      return xa_cwh_aff_seed(al_tail(ks), callers, dm, wl, seen);
+    }
+  }
+}
+
+/// Backward BFS over caller graph `callers`: collects every inferred def in `dm` that is in `hyps` or transitively calls
+/// one, returning `(aff-list . aff-set)`.
+// local
+// !unique: seen: !map
+[[nodiscard]] AlVal xa_cwh_aff_bfs(auto wl, auto cs_rem, auto callers, auto dm, AlMap seen, auto acc) {
+  if (al_is_pair(cs_rem)) {
+    const auto c = al_head(cs_rem);
+    if (al_truthy(xa_sb_has_p(c, dm)) && (!(al_has(seen, c)))) {
+      return xa_cwh_aff_bfs(
+        al_cons(c, wl),
+        al_tail(cs_rem),
+        callers,
+        dm,
+        al_put(seen, c, true),
+        al_cons(c, acc)
+      );
+    } else {
+      return xa_cwh_aff_bfs(wl, al_tail(cs_rem), callers, dm, seen, acc);
+    }
+  } else if (al_is_null(wl)) {
+    return al_cons(acc, seen);
+  } else {
+    const auto nm = al_head(wl);
+    const auto cs = xa_sb_get_val(nm, callers);
+    return xa_cwh_aff_bfs(
+      al_tail(wl),
+      al_if(al_is_null(cs), [&]() { return nullptr; }, [&]() { return al_map_keys(cs); }),
+      callers,
+      dm,
+      seen,
+      acc
+    );
+  }
+}
+
+/// Resets return kinds of affected defs `xs` to `'bot` while leaving all unaffected entries of `rk` intact.
+// local
+[[nodiscard]] AlVal xa_cwh_reset_rk(auto xs, auto rk) {
+  if (al_is_null(xs)) {
+    return rk;
+  } else {
+    return xa_cwh_reset_rk(al_tail(xs), xa_sb_put(al_head(xs), al_sym("bot"), rk));
+  }
+}
+
+/// Incremental closed-world walk under `hyps`: re-runs `xa-air-l-cw-fix` only on the backward-reachable affected subset
+/// from `hyps` (reusing `base`'s converged return kinds, caller graph, memo caches, and logs for all unaffected defs).
+// local
+[[nodiscard]] AlVal xa_cwh_pass_inc(auto defs, auto sqs, auto ir, auto cands, auto fn_sigs, auto elig, auto hyps, auto base) {
+  const auto logs0 = al_nth(int64_t{2}, base);
+  if (al_is_null(logs0)) {
+    return xa_cwh_pass(defs, sqs, ir, cands, fn_sigs, elig, hyps);
+  } else {
+    const auto dm = al_head(ir);
+    const auto names = al_tail(ir);
+    const auto ctx_b = al_nth(int64_t{1}, base);
+    const auto rk0 = al_at_c<4>(ctx_b);
+    const auto callers0 = al_at_c<5>(ctx_b);
+    const auto bcache0 = al_at_c<8>(ctx_b);
+    const auto rcache0 = al_at_c<9>(ctx_b);
+    const auto aff = xa_cwh_aff_seed(al_map_keys(hyps), callers0, dm, nullptr, {});
+    const auto aff_list = al_head(aff);
+    const auto aff_set = al_tail(aff);
+    const auto eh = al_cons(elig, hyps);
+    if (al_is_null(aff_list)) {
+      const auto sctx = std::vector<AlVal>{
+        cands,
+        fn_sigs,
+        xa_air_l_cw_init_proofs(al_map_keys(cands), cands, AlMap{}),
+        AlMap{},
+        rk0,
+        AlMap{},
+        nullptr,
+        nullptr,
+        bcache0,
+        rcache0,
+        eh,
+        AlMap{},
+        AlMap{},
+      };
+      return xa_air_l_cw_scan_logged(defs, sqs, dm, logs0, sctx, AlMap{});
+    } else {
+      const auto rk_seed = xa_cwh_reset_rk(aff_list, rk0);
+      const auto ctx0 = std::vector<AlVal>{
+        cands,
+        fn_sigs,
+        AlMap{},
+        AlMap{},
+        rk_seed,
+        callers0,
+        nullptr,
+        nullptr,
+        bcache0,
+        rcache0,
+        eh,
+        AlMap{},
+        AlMap{},
+      };
+      const auto fx = xa_air_l_cw_fix(
+        aff_list,
+        aff_set,
+        dm,
+        ctx0,
+        al_fx_add(al_fx_mul(int64_t{8}, xa_list_len(names)), int64_t{64}),
+        logs0
+      );
+      const auto ctx1 = al_head(fx);
+      const auto sctx = std::vector<AlVal>{
+        cands,
+        fn_sigs,
+        xa_air_l_cw_init_proofs(al_map_keys(cands), cands, AlMap{}),
+        AlMap{},
+        al_at_c<4>(ctx1),
+        AlMap{},
+        nullptr,
+        nullptr,
+        al_at_c<8>(ctx1),
+        al_at_c<9>(ctx1),
+        eh,
+        AlMap{},
+        AlMap{},
+      };
+      if (al_is_null(al_tail(fx))) {
+        return xa_air_l_cw_scan_defs(defs, sqs, sctx, AlMap{});
+      } else {
+        return xa_air_l_cw_scan_logged(defs, sqs, dm, al_tail(fx), sctx, AlMap{});
+      }
+    }
   }
 }
 
@@ -2777,18 +2938,20 @@ inline bool al_string_eq_at(const std::string& s, int64_t pos, const std::string
 /// else the first walk under which every remaining hypothesis holds (at most 5 rounds, then none).
 [[nodiscard]] AlVal xa_cwh_solve(auto defs, auto sqs, auto cands, auto fn_sigs, auto elig) {
   const auto ir = xa_air_l_cw_infer_defs(defs, sqs, AlMap{}, nullptr);
-  const auto sr0 = xa_cwh_pass(defs, sqs, ir, cands, fn_sigs, elig, AlMap{});
+  const auto b0 = xa_cwh_pass_raw(defs, sqs, ir, cands, fn_sigs, elig, AlMap{});
+  const auto sr0 = al_nth(int64_t{0}, b0);
   const auto seeds = xa_cwh_seeds(defs, sqs, elig, al_head(sr0), AlMap{});
   if (al_len(seeds) == int64_t{0}) {
     return sr0;
   } else {
-    return xa_cwh_iter(defs, sqs, ir, cands, fn_sigs, elig, seeds, sr0, int64_t{0});
+    return xa_cwh_iter_inc(defs, sqs, ir, cands, fn_sigs, elig, seeds, sr0, b0, int64_t{0});
   }
 }
 
-/// Re-walk under `hyps` until no hypothesis fails; `sr0` is the walk without hypotheses.
-[[nodiscard]] AlVal xa_cwh_iter(auto defs, auto sqs, auto ir, auto cands, auto fn_sigs, auto elig, auto hyps, auto sr0, auto round) {
-  const auto sr = xa_cwh_pass(defs, sqs, ir, cands, fn_sigs, elig, hyps);
+/// Incremental re-walk under `hyps` until no hypothesis fails; `sr0`/`b0` hold the base walk without hypotheses.
+// local
+[[nodiscard]] AlVal xa_cwh_iter_inc(auto defs, auto sqs, auto ir, auto cands, auto fn_sigs, auto elig, auto hyps, auto sr0, auto b0, auto round) {
+  const auto sr = xa_cwh_pass_inc(defs, sqs, ir, cands, fn_sigs, elig, hyps, b0);
   const auto pr = xa_cwh_prune(
     al_map_keys(hyps),
     hyps,
@@ -2801,7 +2964,7 @@ inline bool al_string_eq_at(const std::string& s, int64_t pos, const std::string
   } else if ((round >= int64_t{4}) || (al_len(al_head(pr)) == int64_t{0})) {
     return sr0;
   } else {
-    return xa_cwh_iter(
+    return xa_cwh_iter_inc(
       defs,
       sqs,
       ir,
@@ -2810,6 +2973,7 @@ inline bool al_string_eq_at(const std::string& s, int64_t pos, const std::string
       elig,
       al_head(pr),
       sr0,
+      b0,
       al_fx_add(round, int64_t{1})
     );
   }

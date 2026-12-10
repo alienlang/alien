@@ -1,4 +1,4 @@
-// [Alien pure view (rust) | 214 fns, 0 structs | 0 effectful]
+// [Alien pure view (rust) | 216 fns, 0 structs | 0 effectful]
 fn cons<A, B, A0: Into<A>, B0: Into<B>>(a: A0, b: B0) -> (A, B) { (a.into(), b.into()) }
 fn concat(a: impl AsRef<str>, b: impl AsRef<str>) -> String { format!("{}{}", a.as_ref(), b.as_ref()) }
 // Alien semantics helpers used below
@@ -1253,7 +1253,8 @@ pub fn xa_air_opt_licm_loops(hdrs: Val, hm: Val, preds_m: Val, rn: Val, rpo: Val
 }
 
 /// Initial block -> instructions map.
-pub fn xa_air_opt_licm_bm_init(blocks: Val, b: i64, nb: i64, bm: Val) -> Val {
+// !unique: bm: !map, -> !map
+pub fn xa_air_opt_licm_bm_init(blocks: Val, b: i64, nb: i64, bm: HashMap<Val, Val>) -> HashMap<Val, Val> {
     if (b >= nb) {
         bm
     } else {
@@ -1379,6 +1380,36 @@ pub fn xa_air_opt_licm_run(fn_: Val, blocks: Val, blkidx: Val, valtbl: Val) -> V
     }
 }
 
+/// Zero-alloc scan for `h.case` in one block's instruction vector.
+// local
+fn xa_air_opt_licm_insts_hcase_p(insts: Vec<Val>, i: i64, n: i64) -> bool {
+    if (i >= n) {
+        None
+    } else {
+        let op = xa_air_inst_op(al_vec_ref(insts, i));
+        if ((op == "h.case") || al_eq(op, sym("h.case"))) {
+            true
+        } else {
+            xa_air_opt_licm_insts_hcase_p(insts, al_wrap((i + 1)), n)
+        }
+    }
+}
+
+/// Zero-alloc scan for `h.case` across blocks `b..nb-1` (avoids allocating `iota` list in `xa-air-opt-licm-fn`).
+// local
+fn xa_air_opt_licm_blks_hcase_p(blocks: Vec<Val>, b: i64, nb: i64) -> bool {
+    if (b >= nb) {
+        None
+    } else if al_truthy(&({
+        let is = xa_air_blk_insts(al_vec_ref(blocks, b));
+        xa_air_opt_licm_insts_hcase_p(is, 0, is.len())
+    })) {
+        true
+    } else {
+        xa_air_opt_licm_blks_hcase_p(blocks, al_wrap((b + 1)), nb)
+    }
+}
+
 /// Public AIR-L LICM entry point: hoists loop-invariant, speculation-safe instructions into loop preheaders.
 /// Returns the input function unchanged when nothing moves; skips handler and `h.case` functions entirely.
 pub fn xa_air_opt_licm_fn(fn_: Val) -> Val {
@@ -1393,7 +1424,7 @@ pub fn xa_air_opt_licm_fn(fn_: Val) -> Val {
         fn_
     } else if al_truthy(&(xa_air_opt_has_handler_p(blocks, 0, nb))) {
         fn_
-    } else if al_truthy(&(xa_air_opt_rpo_has_hcase_p(xa_air_opt_licm_iota(0, nb, None), blocks))) {
+    } else if al_truthy(&(xa_air_opt_licm_blks_hcase_p(blocks, 0, nb))) {
         fn_
     } else {
         xa_air_opt_licm_run(fn_, blocks, blkidx, xa_air_fn_valtbl(fn_))
