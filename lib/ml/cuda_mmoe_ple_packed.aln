@@ -32,6 +32,8 @@
           mmoe-gate-combine-bwd-exp-relu-ptx-for mmoe-gate-combine-bwd-exp-relu-ptx
           mmoe-gate-combine-bwd-gate-packed-name mmoe-gate-combine-bwd-gate-packed-grid
           mmoe-gate-combine-bwd-gate-packed-ptx-for mmoe-gate-combine-bwd-gate-packed-ptx
+          mmoe-gate-combine-bwd-fused-name mmoe-gate-combine-bwd-fused-grid
+          mmoe-gate-combine-bwd-fused-ptx-for mmoe-gate-combine-bwd-fused-ptx
           mmoe-packed-ptx-module-for)
 
   ;; ---------------------------------------------------------------------------
@@ -87,10 +89,10 @@
   ;; Register name %<pfx><i>.
   (def rg ((pfx str) (i i64)) -> str (cat "%" pfx (str i)))
 
-  ;; Joins entry line lists into a PTX module for arch ("sm_80" -> PTX 7.1, "sm_90" -> PTX 8.0).
+  ;; Joins entry line lists into a PTX module for arch ("sm_80" -> PTX 7.4, "sm_90" -> PTX 8.0).
   (def mmoe-packed-ptx-module-for ((arch str) (entries (list (list str)))) -> str
     (let* ((_a (check-arch! "mmoe-packed-ptx-module-for" arch))
-           (ver (if (equal arch "sm_90") ".version 8.0" ".version 7.1"))
+           (ver (if (equal arch "sm_90") ".version 8.0" ".version 7.4"))
            (tgt (if (equal arch "sm_90") ".target sm_90" ".target sm_80")))
       (cat (string-join (append (list ver tgt ".address_size 64" "") (cat-lines entries)) "\n") "\n")))
 
@@ -272,7 +274,7 @@
           (ins (cat "max.f32 " reg ", " reg ", %f44"))))
 
   ;; ---------------------------------------------------------------------------
-  ;; Kernel A: mmoe-gate-combine-packed-ptx (8 warps/CTA, 0 bar.sync, 100% occ)
+  ;; Kernel A: mmoe-gate-combine-packed-ptx (8 warps/CTA, 0 bar.sync)
   ;; ---------------------------------------------------------------------------
 
   ;; Entry name of mmoe-gate-combine-packed for dtype dt.
@@ -328,8 +330,35 @@
               "Lgcp_tnext:" (ins "add.u32 %r6, %r6, 1") (ins "bra Lgcp_tlp")
               "Lgcp_tdone:" (ins "bar.warp.sync 0xffffffff")))))
 
-  ;; Emits 128-bit single-pass multi-task MMoE combine (E_t == 0, T <= 4): reads each expert_out
-  ;; vector ONCE across all T tasks (up to 4x less HBM read traffic, 4x fewer unpacks/ReLUs).
+  ;; Emits unpack+ReLU+4-task FMA accumulation for one expert (%r16 + eoff) using packed regs at rbase (or fbase for f32).
+  (def- gcp-m4-acc1 ((dt sym) (eoff i64) (rbase i64) (fbase i64)) -> (list str)
+    (let ((vw (dt-vec-w dt)))
+      (cat-lines
+        (list
+          (if (eq dt 'f32)
+            (for-n 4 (lambda ((k i64))
+                       (let ((v (rg "f" (fx+ fbase k))))
+                         (list (ins (cat "max.NaN.f32 " v ", " v ", 0f00000000"))))))
+            (for-n 4 (lambda ((i i64))
+                       (let ((br (rg "r" (fx+ rbase i)))
+                             (v0 (rg "f" (fx+ 42 (fx* 2 i))))
+                             (v1 (rg "f" (fx+ 43 (fx* 2 i)))))
+                         (append (unpack2 dt v0 v1 br)
+                                 (list (ins (cat "max.NaN.f32 " v0 ", " v0 ", 0f00000000"))
+                                       (ins (cat "max.NaN.f32 " v1 ", " v1 ", 0f00000000"))))))))
+          (for-n 4 (lambda ((ti i64))
+                     (append
+                       (list (ins (cat "mad.lo.u32 %r17, " (str ti) ", %r85, %r16")))
+                       (if (fx> eoff 0) (list (ins (cat "add.u32 %r17, %r17, " (str eoff)))) nil)
+                       (list (ins "shl.b32 %r18, %r17, 2") (ins "add.u32 %r18, %r95, %r18")
+                             (ins "ld.shared.f32 %f50, [%r18]"))
+                       (for-n vw (lambda ((k i64))
+                                   (let ((acc (rg "f" (fx+ 10 (fx+ (fx* ti vw) k))))
+                                         (val (rg "f" (fx+ (if (eq dt 'f32) fbase 42) k))))
+                                     (list (ins (cat "fma.rn.f32 " acc ", %f50, " val ", " acc)))))))))))))
+
+  ;; Emits 128-bit single-pass multi-task MMoE combine (E_t == 0, T <= 4): 2x e-unrolled so two
+  ;; 128-bit streaming expert_out loads stay in flight simultaneously, streaming st.global.cs.v4 to y_out.
   (def- gcp-vec-mmoe4-body ((dt sym)) -> (list str)
     (let ((esz (dt-esz dt)) (vw (dt-vec-w dt)))
       (cat-lines
@@ -337,39 +366,33 @@
           ;; Zero 4 * vw accumulators in %f10 .. %f(10 + 4*vw - 1)
           (for-n (fx* 4 vw) (lambda ((i i64)) (list (ins (cat "mov.f32 " (rg "f" (fx+ 10 i)) ", 0f00000000")))))
           (list (ins "mov.u32 %r16, 0")
-                "Lgcp_m4e:" (ins "setp.ge.u32 %p10, %r16, %r85") (ins "@%p10 bra Lgcp_m4d")
-                (ins "mad.lo.u32 %r22, %r1, %r86, %r16")
-                (ins "mad.lo.u32 %r22, %r22, %r81, %r15"))
+                (ins "mul.lo.u32 %r22, %r1, %r86")
+                (ins "mad.lo.u32 %r22, %r22, %r81, %r15")
+                (ins (cat "mul.wide.u32 %rd34, %r81, " (str esz))))
           (addr "%rd32" "%rd2" "%r22" esz)
-          ;; Load expert_out[b, e, d0..d0+vw-1] ONCE, unpack + max.NaN.f32 into %f42..%f(42+vw-1)
+          ;; 2x unrolled main loop: 2 experts in flight per iteration
+          (list "Lgcp_m4e2:"
+                (ins "add.u32 %r19, %r16, 1")
+                (ins "setp.ge.u32 %p10, %r19, %r85") (ins "@%p10 bra Lgcp_m4e1")
+                (ins "add.u64 %rd33, %rd32, %rd34"))
           (if (eq dt 'f32)
-            (list (ins "ld.global.nc.v4.f32 {%f42, %f43, %f44, %f45}, [%rd32]")
-                  (ins "max.NaN.f32 %f42, %f42, 0f00000000")
-                  (ins "max.NaN.f32 %f43, %f43, 0f00000000")
-                  (ins "max.NaN.f32 %f44, %f44, 0f00000000")
-                  (ins "max.NaN.f32 %f45, %f45, 0f00000000"))
-            (cat-lines
-              (list
-                (list (ins "ld.global.nc.v4.b32 {%r30, %r31, %r32, %r33}, [%rd32]"))
-                (for-n 4 (lambda ((i i64))
-                           (let ((br (rg "r" (fx+ 30 i)))
-                                 (v0 (rg "f" (fx+ 42 (fx* 2 i))))
-                                 (v1 (rg "f" (fx+ 43 (fx* 2 i)))))
-                             (append (unpack2 dt v0 v1 br)
-                                     (list (ins (cat "max.NaN.f32 " v0 ", " v0 ", 0f00000000"))
-                                           (ins (cat "max.NaN.f32 " v1 ", " v1 ", 0f00000000"))))))))))
-          ;; Accumulate into all 4 task vectors (ple_smem[wbase + (t*E_s + e)*4] is always in bounds)
-          (for-n 4 (lambda ((ti i64))
-                     (append
-                       (list (ins (cat "mad.lo.u32 %r17, " (str ti) ", %r85, %r16"))
-                             (ins "shl.b32 %r18, %r17, 2") (ins "add.u32 %r18, %r95, %r18")
-                             (ins "ld.shared.f32 %f50, [%r18]"))
-                       (for-n vw (lambda ((k i64))
-                                   (let ((acc (rg "f" (fx+ 10 (fx+ (fx* ti vw) k))))
-                                         (val (rg "f" (fx+ 42 k))))
-                                     (list (ins (cat "fma.rn.f32 " acc ", %f50, " val ", " acc)))))))))
-          (list (ins "add.u32 %r16, %r16, 1") (ins "bra Lgcp_m4e")
-                "Lgcp_m4d:")
+            (list (ins "ld.global.nc.L1::no_allocate.v4.f32 {%f42, %f43, %f44, %f45}, [%rd32]")
+                  (ins "ld.global.nc.L1::no_allocate.v4.f32 {%f46, %f47, %f48, %f49}, [%rd33]"))
+            (list (ins "ld.global.nc.L1::no_allocate.v4.b32 {%r30, %r31, %r32, %r33}, [%rd32]")
+                  (ins "ld.global.nc.L1::no_allocate.v4.b32 {%r34, %r35, %r36, %r37}, [%rd33]")))
+          (gcp-m4-acc1 dt 0 30 42)
+          (gcp-m4-acc1 dt 1 34 46)
+          (list (ins "add.u32 %r16, %r16, 2")
+                (ins "add.u64 %rd32, %rd33, %rd34")
+                (ins "bra Lgcp_m4e2")
+                ;; Odd E_s remainder (0 or 1 expert)
+                "Lgcp_m4e1:"
+                (ins "setp.ge.u32 %p10, %r16, %r85") (ins "@%p10 bra Lgcp_m4d"))
+          (if (eq dt 'f32)
+            (list (ins "ld.global.nc.L1::no_allocate.v4.f32 {%f42, %f43, %f44, %f45}, [%rd32]"))
+            (list (ins "ld.global.nc.L1::no_allocate.v4.b32 {%r30, %r31, %r32, %r33}, [%rd32]")))
+          (gcp-m4-acc1 dt 0 30 42)
+          (list "Lgcp_m4d:")
           ;; Store each active task t < T to y_out[t, b, d0..d0+vw-1]
           (for-n 4 (lambda ((ti i64))
                      (let ((skip-lbl (cat "Lgcp_m4s" (str ti)))
@@ -382,7 +405,7 @@
                                  (ins "mad.lo.u32 %r23, %r23, %r81, %r15"))
                            (addr "%rd33" "%rd3" "%r23" esz)
                            (if (eq dt 'f32)
-                             (list (ins (cat "st.global.v4.f32 [%rd33], {"
+                             (list (ins (cat "st.global.cs.v4.f32 [%rd33], {"
                                              (rg "f" base) ", " (rg "f" (fx+ base 1)) ", "
                                              (rg "f" (fx+ base 2)) ", " (rg "f" (fx+ base 3)) "}")))
                              (cat-lines
@@ -391,7 +414,7 @@
                                             (pack2 dt (rg "r" (fx+ 34 i))
                                                    (rg "f" (fx+ base (fx* 2 i)))
                                                    (rg "f" (fx+ base (fx+ (fx* 2 i) 1))))))
-                                 (list (ins "st.global.v4.b32 [%rd33], {%r34, %r35, %r36, %r37}")))))
+                                 (list (ins "st.global.cs.v4.b32 [%rd33], {%r34, %r35, %r36, %r37}")))))
                            (list (cat skip-lbl ":")))))))))))
 
   ;; Emits 128-bit vectorized combine body for task %r12 and base %r15 = d0.
@@ -558,7 +581,7 @@
   ;; Emits 128-bit vectorized ReLU + dot product step into %f0.
   (def- t1-fwd-vec-step ((dt sym)) -> (list str)
     (if (eq dt 'f32)
-      (list (ins "ld.global.nc.v4.f32 {%f1, %f2, %f3, %f4}, [%rd32]")
+      (list (ins "ld.global.nc.L1::no_allocate.v4.f32 {%f1, %f2, %f3, %f4}, [%rd32]")
             (ins "ld.global.nc.v4.f32 {%f5, %f6, %f7, %f8}, [%rd34]")
             (ins "max.NaN.f32 %f1, %f1, 0f00000000") (ins "fma.rn.f32 %f0, %f1, %f5, %f0")
             (ins "max.NaN.f32 %f2, %f2, 0f00000000") (ins "fma.rn.f32 %f0, %f2, %f6, %f0")
@@ -566,7 +589,7 @@
             (ins "max.NaN.f32 %f4, %f4, 0f00000000") (ins "fma.rn.f32 %f0, %f4, %f8, %f0"))
       (cat-lines
         (list
-          (list (ins "ld.global.nc.v4.b32 {%r20, %r21, %r22, %r23}, [%rd32]")
+          (list (ins "ld.global.nc.L1::no_allocate.v4.b32 {%r20, %r21, %r22, %r23}, [%rd32]")
                 (ins "ld.global.nc.v4.b32 {%r24, %r25, %r26, %r27}, [%rd34]"))
           (for-n 4 (lambda ((i i64))
                      (let ((ar (rg "r" (fx+ 20 i))) (wr (rg "r" (fx+ 24 i))))
@@ -1272,4 +1295,247 @@
 
   ;; Portable sm_80 PTX module for mmoe-tower1-bwd-final.
   (def mmoe-tower1-bwd-final-ptx ((dt sym)) -> str
-    (mmoe-tower1-bwd-final-ptx-for "sm_80" dt)))
+    (mmoe-tower1-bwd-final-ptx-for "sm_80" dt))
+
+  ;; ---------------------------------------------------------------------------
+  ;; Kernel F: mmoe-gate-combine-bwd-fused-ptx (single-pass d_ExpertOut + d_gate for E_t==0, T<=4)
+  ;; ---------------------------------------------------------------------------
+
+  ;; Entry name of mmoe-gate-combine-bwd-fused for dtype dt.
+  (def mmoe-gate-combine-bwd-fused-name ((dt sym)) -> str
+    (let ((_d (check-dt! "mmoe-gate-combine-bwd-fused-name" dt)))
+      (cat "mmoe_gate_combine_bwd_fused_" (str dt))))
+
+  ;; Grid dims (ceil_div(B, 8) 1 1) for mmoe-gate-combine-bwd-fused.
+  (def mmoe-gate-combine-bwd-fused-grid ((bb i64)) -> (list i64)
+    (if (fx<= bb 0) (list 0 1 1) (list (ceil-div bb 8) 1 1)))
+
+  ;; Emits warp-local preload of probs[b, t, lane] into smem[+0] and zeroes dot[t, lane] in smem[+512].
+  (def- bwd-fused-load-probs () -> (list str)
+    (cat-lines
+      (list
+        (list (ins "mov.u32 %r6, 0")
+              "Lbf_pl:" (ins "setp.ge.u32 %p0, %r6, %r82") (ins "@%p0 bra Lbf_pd")
+              (ins "setp.ge.u32 %p1, %r5, %r83") (ins "@%p1 bra Lbf_pn")
+              (ins "mad.lo.u32 %r7, %r1, %r82, %r6") (ins "mad.lo.u32 %r8, %r7, %r83, %r5"))
+        (addr "%rd32" "%rd3" "%r8" 4)
+        (list (ins "ld.global.nc.f32 %f1, [%rd32]")
+              (ins "mad.lo.u32 %r9, %r6, %r83, %r5")
+              (ins "shl.b32 %r10, %r9, 2") (ins "add.u32 %r10, %r95, %r10")
+              (ins "st.shared.f32 [%r10], %f1")
+              (ins "mov.f32 %f0, 0f00000000")
+              (ins "st.shared.f32 [%r10+512], %f0")
+              "Lbf_pn:" (ins "add.u32 %r6, %r6, 1") (ins "bra Lbf_pl")
+              "Lbf_pd:" (ins "bar.warp.sync 0xffffffff")))))
+
+  ;; Emits preload of dY[ti, b, d0..d0+vw-1] for ti = 0..3 (guarded by ti < T).
+  (def- bwd-fused-load-dy ((dt sym)) -> (list str)
+    (let ((esz (dt-esz dt)))
+      (for-n 4
+        (lambda ((ti i64))
+          (let ((sk (cat "Lbf_dy" (str ti))))
+            (cat-lines
+              (list
+                (list (ins (cat "setp.le.u32 %p9, %r82, " (str ti)))
+                      (ins (cat "@%p9 bra " sk))
+                      (ins (cat "mad.lo.u32 %r17, " (str ti) ", %r80, %r1"))
+                      (ins "mad.lo.u32 %r17, %r17, %r81, %r15"))
+                (addr "%rd32" "%rd1" "%r17" esz)
+                (if (eq dt 'f32)
+                  (let ((fb (fx+ 20 (fx* ti 4))))
+                    (list (ins (cat "ld.global.nc.L1::no_allocate.v4.f32 {"
+                                    (rg "f" fb) ", " (rg "f" (fx+ fb 1)) ", "
+                                    (rg "f" (fx+ fb 2)) ", " (rg "f" (fx+ fb 3)) "}, [%rd32]"))))
+                  (let ((rb (fx+ 40 (fx* ti 4))))
+                    (list (ins (cat "ld.global.nc.L1::no_allocate.v4.b32 {"
+                                    (rg "r" rb) ", " (rg "r" (fx+ rb 1)) ", "
+                                    (rg "r" (fx+ rb 2)) ", " (rg "r" (fx+ rb 3)) "}, [%rd32]")))))
+                (list (cat sk ":")))))))))
+
+  ;; Emits one task ti's contribution to d_exp (%f0..vw-1) and dot_t -> smem_dot[ti, e].
+  (def- bwd-fused-vec-task ((dt sym) (ti i64)) -> (list str)
+    (let ((sk (cat "Lbf_vt" (str ti))) (sk0 (cat "Lbf_v0" (str ti))))
+      (cat-lines
+        (list
+          (list (ins (cat "setp.le.u32 %p9, %r82, " (str ti))) (ins (cat "@%p9 bra " sk))
+                (ins (cat "mad.lo.u32 %r17, " (str ti) ", %r83, %r16"))
+                (ins "shl.b32 %r18, %r17, 2") (ins "add.u32 %r18, %r95, %r18")
+                (ins "ld.shared.f32 %f45, [%r18]")
+                (ins "mov.f32 %f46, 0f00000000"))
+          (if (eq dt 'f32)
+            (let ((fb (fx+ 20 (fx* ti 4))))
+              (for-n 4 (lambda ((k i64))
+                         (let ((ac (rg "f" k)) (xv (rg "f" (fx+ 10 k))) (dy (rg "f" (fx+ fb k))))
+                           (list (ins (cat "fma.rn.f32 " ac ", %f45, " dy ", " ac))
+                                 (ins (cat "max.NaN.f32 %f40, " xv ", 0f00000000"))
+                                 (ins (cat "fma.rn.f32 %f46, " dy ", %f40, %f46")))))))
+            (let ((rb (fx+ 40 (fx* ti 4))))
+              (for-n 4 (lambda ((i i64))
+                         (let ((a0 (rg "f" (fx* 2 i))) (a1 (rg "f" (fx+ (fx* 2 i) 1)))
+                               (x0 (rg "f" (fx+ 10 (fx* 2 i)))) (x1 (rg "f" (fx+ 11 (fx* 2 i)))))
+                           (append (unpack2 dt "%f40" "%f41" (rg "r" (fx+ rb i)))
+                                   (list (ins (cat "fma.rn.f32 " a0 ", %f45, %f40, " a0))
+                                         (ins (cat "fma.rn.f32 " a1 ", %f45, %f41, " a1))
+                                         (ins (cat "max.NaN.f32 %f42, " x0 ", 0f00000000"))
+                                         (ins (cat "fma.rn.f32 %f46, %f40, %f42, %f46"))
+                                         (ins (cat "max.NaN.f32 %f43, " x1 ", 0f00000000"))
+                                         (ins (cat "fma.rn.f32 %f46, %f41, %f43, %f46")))))))))
+          (shfl-sum32 "%f46")
+          (list (ins "setp.ne.u32 %p7, %r5, 0") (ins (cat "@%p7 bra " sk0))
+                (ins "ld.shared.f32 %f47, [%r18+512]")
+                (ins "add.rn.f32 %f47, %f47, %f46")
+                (ins "st.shared.f32 [%r18+512], %f47")
+                (cat sk0 ":") (cat sk ":"))))))
+
+  ;; Emits 128-bit streaming load of vw elements from base + idx*esz into %f(fbase..fbase+vw-1).
+  (def- ld-vec128-stream-f ((dt sym) (base str) (idx str) (fbase i64)) -> (list str)
+    (append (addr "%rd32" base idx (dt-esz dt))
+            (if (eq dt 'f32)
+              (list (ins (cat "ld.global.nc.L1::no_allocate.v4.f32 {"
+                              (rg "f" fbase) ", " (rg "f" (fx+ fbase 1)) ", "
+                              (rg "f" (fx+ fbase 2)) ", " (rg "f" (fx+ fbase 3)) "}, [%rd32]")))
+              (cat-lines
+                (list (list (ins "ld.global.nc.L1::no_allocate.v4.b32 {%r30, %r31, %r32, %r33}, [%rd32]"))
+                      (for-n 4 (lambda ((i i64))
+                                 (unpack2 dt (rg "f" (fx+ fbase (fx* 2 i)))
+                                          (rg "f" (fx+ fbase (fx+ (fx* 2 i) 1)))
+                                          (rg "r" (fx+ 30 i))))))))))
+
+  ;; Emits 128-bit vectorized inner loop over e=0..E_s-1 for chunk %r15 = d0.
+  (def- bwd-fused-vec-body ((dt sym)) -> (list str)
+    (let ((esz (dt-esz dt)) (vw (dt-vec-w dt)))
+      (cat-lines
+        (list
+          (bwd-fused-load-dy dt)
+          (list (ins "mov.u32 %r16, 0")
+                "Lbf_ve:" (ins "setp.ge.u32 %p10, %r16, %r83") (ins "@%p10 bra Lbf_ved")
+                (ins "mad.lo.u32 %r22, %r1, %r83, %r16") (ins "mad.lo.u32 %r22, %r22, %r81, %r15"))
+          (ld-vec128-stream-f dt "%rd2" "%r22" 10)
+          (for-n vw (lambda ((k i64)) (list (ins (cat "mov.f32 " (rg "f" k) ", 0f00000000")))))
+          (for-n 4 (lambda ((ti i64)) (bwd-fused-vec-task dt ti)))
+          (for-n vw (lambda ((k i64))
+                      (let ((ac (rg "f" k)) (xv (rg "f" (fx+ 10 k))))
+                        (list (ins (cat "setp.gt.f32 %p2, " xv ", 0f00000000"))
+                              (ins (cat "selp.f32 " ac ", " ac ", 0f00000000, %p2"))))))
+          (addr "%rd33" "%rd4" "%r22" esz)
+          (if (eq dt 'f32)
+            (list (ins "st.global.cs.v4.f32 [%rd33], {%f0, %f1, %f2, %f3}"))
+            (cat-lines
+              (list (for-n 4 (lambda ((i i64))
+                               (pack2 dt (rg "r" (fx+ 34 i))
+                                      (rg "f" (fx* 2 i)) (rg "f" (fx+ (fx* 2 i) 1)))))
+                    (list (ins "st.global.cs.v4.b32 [%rd33], {%r34, %r35, %r36, %r37}")))))
+          (list (ins "add.u32 %r16, %r16, 1") (ins "bra Lbf_ve") "Lbf_ved:")))))
+
+  ;; Emits warp-uniform scalar fallback for odd D or element-aligned DLPack slices.
+  (def- bwd-fused-scalar-body ((dt sym)) -> (list str)
+    (cat-lines
+      (list
+        (list (ins "mov.u32 %r25, 0")
+              "Lbf_sd:" (ins "setp.ge.u32 %p8, %r25, %r81") (ins "@%p8 bra Lbf_jac")
+              (ins "add.u32 %r24, %r25, %r5") (ins "setp.lt.u32 %p11, %r24, %r81")
+              (ins "mov.u32 %r16, 0")
+              "Lbf_se:" (ins "setp.ge.u32 %p10, %r16, %r83") (ins "@%p10 bra Lbf_sdn")
+              (ins "mov.f32 %f0, 0f00000000") (ins "mov.f32 %f10, 0f00000000")
+              (ins "@!%p11 bra Lbf_sxl")
+              (ins "mad.lo.u32 %r22, %r1, %r83, %r16") (ins "mad.lo.u32 %r22, %r22, %r81, %r24"))
+        (ld-elem dt "%f10" "%rd2" "%r22")
+        (list "Lbf_sxl:" (ins "max.NaN.f32 %f11, %f10, 0f00000000")
+              (ins "mov.u32 %r12, 0")
+              "Lbf_st:" (ins "setp.ge.u32 %p9, %r12, %r82") (ins "@%p9 bra Lbf_std")
+              (ins "mov.f32 %f46, 0f00000000")
+              (ins "mad.lo.u32 %r17, %r12, %r83, %r16")
+              (ins "shl.b32 %r18, %r17, 2") (ins "add.u32 %r18, %r95, %r18")
+              (ins "@!%p11 bra Lbf_ssr")
+              (ins "ld.shared.f32 %f45, [%r18]")
+              (ins "mad.lo.u32 %r23, %r12, %r80, %r1") (ins "mad.lo.u32 %r23, %r23, %r81, %r24"))
+        (ld-elem dt "%f40" "%rd1" "%r23")
+        (list (ins "fma.rn.f32 %f0, %f45, %f40, %f0")
+              (ins "mul.rn.f32 %f46, %f40, %f11")
+              "Lbf_ssr:")
+        (shfl-sum32 "%f46")
+        (list (ins "setp.ne.u32 %p7, %r5, 0") (ins "@%p7 bra Lbf_stn")
+              (ins "ld.shared.f32 %f47, [%r18+512]")
+              (ins "add.rn.f32 %f47, %f47, %f46")
+              (ins "st.shared.f32 [%r18+512], %f47")
+              "Lbf_stn:" (ins "add.u32 %r12, %r12, 1") (ins "bra Lbf_st")
+              "Lbf_std:"
+              (ins "@!%p11 bra Lbf_sen")
+              (ins "setp.gt.f32 %p2, %f10, 0f00000000")
+              (ins "selp.f32 %f0, %f0, 0f00000000, %p2"))
+        (st-elem dt "%rd4" "%r22" "%f0")
+        (list "Lbf_sen:" (ins "add.u32 %r16, %r16, 1") (ins "bra Lbf_se")
+              "Lbf_sdn:" (ins "add.u32 %r25, %r25, 32") (ins "bra Lbf_sd")))))
+
+  ;; Emits warp-local softmax Jacobian epilogue writing d_gate_logits[b, t, lane] for t=0..T-1.
+  (def- bwd-fused-jacobian ((dt sym)) -> (list str)
+    (cat-lines
+      (list
+        (list "Lbf_jac:" (ins "bar.warp.sync 0xffffffff") (ins "mov.u32 %r6, 0")
+              "Lbf_jl:" (ins "setp.ge.u32 %p0, %r6, %r82") (ins "@%p0 bra Lbf_end")
+              (ins "mov.f32 %f6, 0f00000000") (ins "mov.f32 %f7, 0f00000000") (ins "mov.f32 %f8, 0f00000000")
+              (ins "setp.ge.u32 %p1, %r5, %r83") (ins "@%p1 bra Lbf_jr")
+              (ins "mad.lo.u32 %r9, %r6, %r83, %r5")
+              (ins "shl.b32 %r10, %r9, 2") (ins "add.u32 %r10, %r95, %r10")
+              (ins "ld.shared.f32 %f7, [%r10]")
+              (ins "ld.shared.f32 %f8, [%r10+512]")
+              (ins "mul.rn.f32 %f6, %f7, %f8")
+              "Lbf_jr:")
+        (shfl-sum32 "%f6")
+        (list (ins "@%p1 bra Lbf_jn")
+              (ins "sub.rn.f32 %f9, %f8, %f6") (ins "mul.rn.f32 %f9, %f7, %f9")
+              (ins "mad.lo.u32 %r7, %r1, %r82, %r6") (ins "mad.lo.u32 %r8, %r7, %r83, %r5"))
+        (st-elem dt "%rd5" "%r8" "%f9")
+        (list "Lbf_jn:" (ins "add.u32 %r6, %r6, 1") (ins "bra Lbf_jl")))))
+
+  ;; Emits PTX entry lines for mmoe-gate-combine-bwd-fused (E_t == 0, 1 <= T <= 4, 1 <= E_s <= 32).
+  (def- bwd-fused-entry ((dt sym)) -> (list str)
+    (let* ((vw (dt-vec-w dt)) (vmask (fx- vw 1)) (vstep (fx* 32 vw)) (amask (fx- (dt-esz dt) 1))
+           (ps (list '(s . "dy") '(s . "expert_out") '(s . "probs")
+                     '(s . "d_expert_out") '(s . "d_gate_logits")
+                     '(u32 . "B") '(u32 . "D") '(u32 . "T") '(u32 . "E_s")))
+           (needs (list '("%rd20" "%r82" "%r80" "%r81") '("%rd21" "%r80" "%r83" "%r81")
+                        '("%rd22" "%r80" "%r82" "%r83") '("%rd23" "%r80" "%r83" "%r81")
+                        '("%rd24" "%r80" "%r82" "%r83")))
+           (extra (list '("setp.eq.u32 %p29, %r80, 0")
+                        '("setp.eq.u32 %p29, %r81, 0")
+                        '("setp.gt.u32 %p29, %r81, 4294967039")
+                        '("setp.eq.u32 %p29, %r82, 0") '("setp.gt.u32 %p29, %r82, 4")
+                        '("setp.eq.u32 %p29, %r83, 0") '("setp.gt.u32 %p29, %r83, 32")
+                        (gridx-ceil8-1 "%r80")
+                        '("mov.u32 %r91, %nctaid.y" "setp.ne.u32 %p29, %r91, 1")
+                        (ptr-align-chk "%rd1" amask) (ptr-align-chk "%rd2" amask)
+                        (ptr-align-chk "%rd3" 3) (ptr-align-chk "%rd4" amask)
+                        (ptr-align-chk "%rd5" amask))))
+      (cat-lines
+        (list
+          (head (mmoe-gate-combine-bwd-fused-name dt) (decl-params ps) 256 8192)
+          (load-params ps 1 80)
+          (guard needs extra)
+          (map-ins (list "mov.u32 %r3, %tid.x" "shr.u32 %r4, %r3, 5" "and.b32 %r5, %r3, 31"
+                         "mov.u32 %r2, %ctaid.x" "mad.lo.u32 %r1, %r2, 8, %r4"
+                         "setp.ge.u32 %p0, %r1, %r80" "@%p0 bra Lbf_end"
+                         "shl.b32 %r95, %r4, 10" "add.u32 %r95, %r94, %r95"))
+          (bwd-fused-load-probs)
+          (map-ins (list (cat "and.b32 %r14, %r81, " (str (fx- vstep 1)))
+                         "setp.ne.u32 %p7, %r14, 0" "@%p7 bra Lbf_sc"
+                         "or.b64 %rd30, %rd1, %rd2" "or.b64 %rd30, %rd30, %rd4"
+                         "and.b64 %rd30, %rd30, 15"
+                         "setp.ne.u64 %p7, %rd30, 0" "@%p7 bra Lbf_sc"
+                         (cat "mul.lo.u32 %r15, %r5, " (str vw))))
+          (list "Lbf_vd:" (ins "setp.ge.u32 %p8, %r15, %r81") (ins "@%p8 bra Lbf_jac"))
+          (bwd-fused-vec-body dt)
+          (list (ins (cat "add.u32 %r15, %r15, " (str vstep))) (ins "bra Lbf_vd")
+                "Lbf_sc:")
+          (bwd-fused-scalar-body dt)
+          (bwd-fused-jacobian dt)
+          (list "Lbf_end:" (ins "ret") "}")))))
+
+  ;; Full PTX module for mmoe-gate-combine-bwd-fused targeting arch ("sm_80" or "sm_90").
+  (def mmoe-gate-combine-bwd-fused-ptx-for ((arch str) (dt sym)) -> str
+    (let ((_d (check-dt! "mmoe-gate-combine-bwd-fused-ptx-for" dt)))
+      (mmoe-packed-ptx-module-for arch (list (bwd-fused-entry dt)))))
+
+  ;; Portable sm_80 PTX module for mmoe-gate-combine-bwd-fused.
+  (def mmoe-gate-combine-bwd-fused-ptx ((dt sym)) -> str
+    (mmoe-gate-combine-bwd-fused-ptx-for "sm_80" dt)))
