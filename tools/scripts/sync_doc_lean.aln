@@ -842,11 +842,57 @@
                 errs)))
       errs))
 
-  ;; Walks README.md checking AlienOS aggregate, os/extract, and AlienDB proof counts.
+  ;; Replaces opening `<tag>` with a space and strips closing `</tag>` so `<strong>N</strong> public` stays adjacent.
+  (def- sdl-strip-html-tags-loop ((s str) (i i64) (n i64) (in-tag bool) (acc (list str))) -> str
+    (if (fx>= i n)
+      (bytes-concat (reverse acc))
+      (let ((c (byte s i)))
+        (cond
+          ((fx= c 60)
+           (let ((is-close (and (fx< (fx+ i 1) n) (fx= (byte s (fx+ i 1)) 47))))
+             (sdl-strip-html-tags-loop s (fx+ i 1) n t (if is-close acc (cons " " acc)))))
+          ((and in-tag (fx= c 62)) (sdl-strip-html-tags-loop s (fx+ i 1) n nil acc))
+          (in-tag (sdl-strip-html-tags-loop s (fx+ i 1) n t acc))
+          (t (sdl-strip-html-tags-loop s (fx+ i 1) n nil (cons (bytes-byte c) acc)))))))
+
+  ;; Identifies a README-ICON-TABLE pillar anchor on vis and returns its live Lean bucket key, or "".
+  (def- sdl-icon-row-key ((vis str)) -> str
+    (cond
+      ((s/contains vis "href=\"#3-mobile-alientouch\"") "touch")
+      ((s/contains vis "href=\"#4-games-aliengames\"") "game")
+      ((s/contains vis "href=\"#5-web-alienweb\"") "web")
+      ((s/contains vis "href=\"#7-data-warehouse-aliendw\"") "dw")
+      ((s/contains vis "href=\"#8-operating-system-alienos\"") "os")
+      (t "")))
+
+  ;; Checks a README-ICON-TABLE pillar row line containing `N public Lean proofs` against its live public count.
+  (def- sdl-check-icon-row ((ln i64) (vis str) (ikey str) (bmap (map str (vec i64)))
+                            (tc-pub i64) (errs (list str))) -> (list str)
+    (if (or (equal ikey "") (not (s/contains vis " public Lean proofs")))
+      errs
+      (let* ((plain (sdl-strip-html-tags-loop vis 0 (len vis) nil nil))
+             (mp (string-find plain " public Lean proofs" 0))
+             (want
+               (cond
+                 ((equal ikey "touch") tc-pub)
+                 ((has bmap ikey) (at (get-or bmap ikey (vec 0 0 0)) 1))
+                 (t 0))))
+        (if (fx<= mp 0)
+          errs
+          (let ((got (sdl-int-before plain 0 mp)))
+            (if (or (null got) (fx= got want))
+              errs
+              (cons (cat "[LEAN-INVENTORY] README.md:" (str ln)
+                         ": stale README-ICON-TABLE " ikey " public theorem count '"
+                         (str got) "' (live has " (str want) ")")
+                    errs)))))))
+
+  ;; Walks README.md checking README-ICON-TABLE pillar counts, AlienOS aggregate, os/extract, and AlienDB proofs.
   (def- sdl-check-readme-loop ((lines (list str)) (ln i64) (fence (? i64)) (in-comm bool)
                                (prev-blank bool) (in-indent bool)
                                (bmap (map str (vec i64))) (fmap (map str (vec i64)))
-                               (ex-pub i64) (ex-tot i64) (errs (list str))) -> (list str)
+                               (ex-pub i64) (ex-tot i64) (tc-pub i64)
+                               (in-icon bool) (icon-key str) (errs (list str))) -> (list str)
     (if (null lines)
       errs
       (let* ((raw-line (car lines))
@@ -855,15 +901,29 @@
              (fr (if ind-now (vec nil nil) (sdl-step-fence raw-line fence)))
              (in-f (or ind-now (at fr 0)))
              (nf (if ind-now nil (at fr 1)))
+             (next-icon (cond
+                          (in-f in-icon)
+                          ((s/contains raw-line "<!-- README-ICON-TABLE:START -->") t)
+                          ((s/contains raw-line "<!-- README-ICON-TABLE:END -->") nil)
+                          (t in-icon)))
              (cr (if in-f (vec "" in-comm)
                    (sdl-strip-html-comments-loop raw-line 0 (len raw-line) in-comm nil)))
              (vis (str (at cr 0)))
+             (row-k (if (and next-icon (not in-f)) (sdl-icon-row-key vis) ""))
+             (cur-key (cond
+                        ((not next-icon) "")
+                        ((not (equal row-k "")) row-k)
+                        (t icon-key)))
+             (next-key (if (or (not next-icon) (s/contains vis "</tr>")) "" cur-key))
              (clean (if (or in-f (fx= (len vis) 0)) "" (sdl-strip-md vis)))
+             (e0 (if (and next-icon (not in-f))
+                   (sdl-check-icon-row ln vis cur-key bmap tc-pub errs)
+                   errs))
              (e1 (if (and (fx> (len clean) 0) (has bmap "os"))
                    (let ((ov (get-or bmap "os" (vec 0 0 0))))
                      (sdl-check-pub-paren-before "README.md" ln clean "AlienOS proofs"
-                       "AlienOS (bench/verify/os/)" (at ov 1) (at ov 2) errs))
-                   errs))
+                       "AlienOS (bench/verify/os/)" (at ov 1) (at ov 2) e0))
+                   e0))
              (e2 (if (and (fx> (len clean) 0) (fx> ex-pub 0))
                    (sdl-check-pub-paren-before "README.md" ln clean
                      "extracted S1, unified_x64, and SMP proofs"
@@ -878,7 +938,8 @@
                      "AlienDbExtractedProof.lean" fmap e3)
                    e3)))
         (sdl-check-readme-loop (cdr lines) (fx+ ln 1) nf (at cr 1)
-          is-blank (or ind-now (and in-indent is-blank)) bmap fmap ex-pub ex-tot e4))))
+          is-blank (or ind-now (and in-indent is-blank)) bmap fmap ex-pub ex-tot tc-pub
+          next-icon next-key e4))))
 
   ;; Walks docs/ALIEN-OS-FORMAL-EXTRACT.md checking UnifiedRefinementProofs.lean and extract total counts.
   (def- sdl-check-os-extract-loop ((lines (list str)) (ln i64) (fence (? i64)) (in-comm bool)
@@ -1033,12 +1094,14 @@
                               (ex-pub i64) (ex-tot i64)) -> (list str) (!fs-ro !try)
     (let* ((e-cli (if (null cli-lines) nil
                     (reverse (sdl-check-cli-doc-loop cli-lines 1 nil nil t nil "" bmap fmap bnmap nil))))
+           (tc-rd (sdl-read-safe-file root "lib/touch/verify_touch_theorems.lean"))
+           (tc-cnt (if (eq (car tc-rd) 'ok) (sdl-analyze-lean-text (str (cdr tc-rd))) (vec 0 0)))
            (rm-rd (sdl-read-safe-file root "README.md"))
            (e-rm (cond
                    ((eq (car rm-rd) 'err) (list (str (cdr rm-rd))))
                    ((eq (car rm-rd) 'ok)
                     (reverse (sdl-check-readme-loop (s/split-lines (str (cdr rm-rd))) 1 nil nil t nil
-                               bmap fmap ex-pub ex-tot nil)))
+                               bmap fmap ex-pub ex-tot (at tc-cnt 0) nil "" nil)))
                    (t nil)))
            (ox-rd (sdl-read-safe-file root "docs/ALIEN-OS-FORMAL-EXTRACT.md"))
            (e-ox (cond
@@ -1047,8 +1110,6 @@
                     (reverse (sdl-check-os-extract-loop (s/split-lines (str (cdr ox-rd))) 1 nil nil t nil
                                fmap ex-pub nil)))
                    (t nil)))
-           (tc-rd (sdl-read-safe-file root "lib/touch/verify_touch_theorems.lean"))
-           (tc-cnt (if (eq (car tc-rd) 'ok) (sdl-analyze-lean-text (str (cdr tc-rd))) (vec 0 0)))
            (bm-rd (sdl-read-safe-file root "docs/benchmarks.md"))
            (e-bm (cond
                    ((eq (car bm-rd) 'err) (list (str (cdr bm-rd))))
