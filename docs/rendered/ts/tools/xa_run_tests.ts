@@ -3025,6 +3025,13 @@ function xrtWave1CoreJobs(repo: unknown, needCd: unknown, wd: unknown, selfExe: 
       "o2licmsroa",
       xrtAlnScript(repo, "tests/multi_target/o2_licm_loopsroa_soundness_test.aln", null),
       envS
+    ]),
+    xrtMkJob(sym("temp-cmd"), "x64-uarch-codegen", "", [
+      repo,
+      needCd,
+      "x64uarch",
+      xrtAlnScript(repo, "tests/multi_target/x64_uarch_codegen_test.aln", null),
+      envS
     ])
   ];
 }
