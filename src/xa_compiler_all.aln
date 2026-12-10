@@ -355184,8 +355184,8 @@ gG U2 ^ !gG0 xA8w
 ;;; `xq_*` slot calls `xa_qs_chk`, which on first use unpacks `xqp_all` into `xa_qs_cells`, populates every `xq_*`
 ;;; root slot under a global spin lock, and sets the done flag while preserving all registers and flags.
 
-;; Smallest cons-cell count shipped as a static image, below the 250..1,000-cell AST parts of 150-line functions.
-(def xa-qs-min-cells () 128)
+;; Smallest cons-cell count shipped as a global-DAG static image; 16 packs medium quoted lists off the startup heap.
+(def xa-qs-min-cells () 16)
 
 ;; Whether the global static quote DAG totals 64Ki+ cells, the compiler-sized case `xa-qs-prefault-ir` serves.
 (def xa-qs-prefault-p (ncells) (fx>= ncells 65536))

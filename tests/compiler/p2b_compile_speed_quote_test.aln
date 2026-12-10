@@ -57,6 +57,9 @@
     "    (row 10 \"k\" (nested (deep (pair . tail)) (deep (pair . tail))) (shared-tail 1 2 3 4 5))\n"
     "    (row 11 \"m\" (nested (deep (pair . tail)) (deep (pair . tail))) (shared-tail 1 2 3 4 5))\n"
     "    (row 12 \"n\" (nested (deep (pair . tail)) (deep (pair . tail))) (shared-tail 1 2 3 4 5))))\n"
+    "(def dag-q15 () '(0 1 2 3 4 5 6 7 8 9 10 11 12 13 14))\n"
+    "(def dag-q16 () '(0 1 2 3 4 5 6 7 8 9 10 11 12 13 14 15))\n"
+    "(def sum-list (xs acc) (if (null xs) acc (sum-list (cdr xs) (fx+ acc (car xs)))))\n"
     "(def eager-vm () (list #(10 20 30) (put (put (map) \"a\" 1) \"b\" 2)))\n"
     "(def gc-churn (n acc) (if (fx<= n 0) acc (gc-churn (fx- n 1) (cons (list n (str n)) acc))))\n"
     "(def walk-worker (i) (fx+ (len (dag-q2)) (fx+ (pad-fn-0 i) (len (nth 1 (dag-q2))))))\n"
@@ -70,13 +73,18 @@
     "       (equal (nth 7 r1) -98765432109876543210)\n"
     "       (f64> (f64/ 1.0 (nth 11 r1)) 0.0)\n"
     "       (f64< (f64/ 1.0 (nth 12 r1)) 0.0)))\n"
-    "(def main () !actors\n"
+    "(def main () (!actors !try)\n"
     "  (let* ((ws (pmap walk-worker '(0 1 2 3 4 5 6 7)))\n"
+    "         (a16 (with-arena (sum-list (dag-q16) 0)))\n"
+    "         (t16 (xa-try (lambda () (sum-list (dag-q16) 0))))\n"
     "         (q1 (dag-q1))\n"
     "         (q2 (dag-q2))\n"
     "         (_c (len (gc-churn 2000 nil)))\n"
     "         (vm (eager-vm))\n"
-    "         (ok (and (eq q1 (dag-q1)) (eq q2 (dag-q2))\n"
+    "         (ok (and (fx= a16 120) (eq (at t16 0) 'ok) (fx= (at t16 1) 120)\n"
+    "                  (eq (dag-q15) (dag-q15)) (eq (dag-q16) (dag-q16))\n"
+    "                  (fx= (sum-list (dag-q15) 0) 105) (fx= (sum-list (dag-q16) 0) 120)\n"
+    "                  (eq q1 (dag-q1)) (eq q2 (dag-q2))\n"
     "                  (fx= (len q1) 10) (fx= (len q2) 10)\n"
     "                  (equal (nth 1 q1) (nth 0 q2))\n"
     "                  (equal (nth 4 q1) (nth 1 q2))\n"
@@ -195,16 +203,46 @@
             (ck (and (fx= (at r2 0) 0) (s/contains (at r2 1) "OBJ_OK=5057"))
                 "a64 --bin -O2 qemu-aarch64 run" (cat (at r2 1) (at r2 2)))))))))
 
+;; Accumulate non-negative decimal digits in `txt` starting at `i` until a non-digit.
+(def- parse-u64-loop ((txt str) (i i64) (n i64) (acc i64)) -> i64
+  (if (or (fx>= i n) (fx< (at txt i) 48) (fx> (at txt i) 57))
+    acc
+    (parse-u64-loop txt (fx+ i 1) n (fx+ (fx* acc 10) (fx- (at txt i) 48)))))
+
+;; Extract non-negative integer immediately following `key` in `txt`, or -1 when absent.
+(def- extract-u64-after ((txt str) (key str)) -> i64
+  (let ((p (string-find txt key 0)))
+    (if (fx< p 0)
+      -1
+      (let ((st (fx+ p (len key))))
+        (if (or (fx>= st (len txt)) (fx< (at txt st) 48) (fx> (at txt st) 57))
+          -1
+          (parse-u64-loop txt st (len txt) 0))))))
+
+;; Check compiler init-prefix headroom on Linux x86-64 (`xa-qs-min-cells == 16`, `ALLOC_BYTES <= 1200000`).
+(def- check-init-prefix ((comp str)) -> i64 (!io !exec)
+  (let ((un (sh/exec-cmd (list "uname" "-sm") "")))
+    (if (not (and (fx= (at un 0) 0) (equal (s/trim (at un 1)) "Linux x86_64")))
+      (let ((_s (print "[SKIP] init-prefix-headroom: Linux x86_64 only"))) 0)
+      (let* ((r (sh/exec-cmd (list comp "--gc-stats" "--call" "xa-qs-min-cells") ""))
+             (mc (s/trim (at r 1)))
+             (ab (extract-u64-after (at r 2) "ALLOC_BYTES=")))
+        (+ (ck (and (fx= (at r 0) 0) (equal mc "16"))
+               (cat "xa-qs-min-cells == 16 (got " mc ")") (at r 2))
+           (ck (and (fx>= ab 0) (fx<= ab 1200000))
+               (cat "compiler init-prefix headroom (" (str ab) " B <= 1200000 B)") (at r 2)))))))
+
 ;; Run all P2b compile-speed, static-quote DAG, and compiler binary-size checks.
 (def- run-all ((alien str) (comp str) (wd str)) -> i64 (!io !exec !fs)
   (let* ((csz (len (read-file comp)))
          (f0 (ck (and (fx> csz 0) (fx<= csz 32000000))
                  (cat "build/alien-compiler size ratchet (" (str csz) " B <= 32000000 B)")
                  ""))
+         (fp (check-init-prefix comp))
          (f1 (check-quote-dag alien wd))
          (f2 (check-x64-obj alien wd))
          (f3 (check-a64 alien wd)))
-    (+ f0 f1 f2 f3)))
+    (+ f0 fp f1 f2 f3)))
 
 ;; Entry point: create isolated scratch dir (or use CLI work-dir) and run P2b checks.
 (def xa-cli-main () -> i64 (!io !fs !exec !try)
