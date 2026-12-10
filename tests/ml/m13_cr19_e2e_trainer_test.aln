@@ -166,14 +166,29 @@
          (_f1 (check "reject init <= 0" (eq (car (rm/loss-scaler-init 0.0 2.0 0.5 2 1.0 4096.0)) 'err)))
          (_f2 (check "reject growth <= 1" (eq (car (rm/loss-scaler-init 16.0 1.0 0.5 2 1.0 4096.0)) 'err)))
          (_f3 (check "reject backoff >= 1" (eq (car (rm/loss-scaler-init 16.0 2.0 1.0 2 1.0 4096.0)) 'err)))
-         ;; Grad norm + clip
+         ;; Grad norm + clip (including huge/tiny overflow- and underflow-safe scaling)
          (g1 (f64-vec-from-list (list 3.0 4.0)))
          (gn (must "grad norm" (rm/grad-norm-f64 (list g1))))
          (_c5 (check "L2 norm(3,4) == 5.0" (near-p gn 5.0 1.0e-12)))
          (cc (must "clip coef" (rm/grad-clip-coef gn 2.5)))
          (gc (rm/grad-clip-f64-vec g1 cc))
          (gn2 (must "clipped norm" (rm/grad-norm-f64 (list gc))))
-         (_c6 (check "clipped norm <= 2.5" (near-p gn2 2.5 1.0e-9))))
+         (_c6 (check "clipped norm <= 2.5" (near-p gn2 2.5 1.0e-9)))
+         (gn-big (must "grad norm 1e200" (rm/grad-norm-f64 (list (f64-vec-from-list (list 3.0e200 4.0e200))))))
+         (_c7 (check "L2 norm(3e200,4e200) == 5e200"
+                     (near-p (f64/ gn-big 5.0e200) 1.0 1.0e-12)))
+         (gn-sml (must "grad norm 1e-200" (rm/grad-norm-f64 (list (f64-vec-from-list (list 3.0e-200 4.0e-200))))))
+         (_c8 (check "L2 norm(3e-200,4e-200) == 5e-200"
+                     (near-p (f64/ gn-sml 5.0e-200) 1.0 1.0e-12)))
+         (gn-sub (must "grad norm 1e-160" (rm/grad-norm-f64 (list (f64-vec-from-list (list 3.0e-160 4.0e-160))))))
+         (_c10 (check "L2 norm(3e-160,4e-160) == 5e-160 (subnormal squares)"
+                      (near-p (f64/ gn-sub 5.0e-160) 1.0 1.0e-12)))
+         (gn-neg (must "grad norm -1e200" (rm/grad-norm-f64 (list (f64-vec-from-list (list -3.0e200 -4.0e200))))))
+         (_c11 (check "L2 norm(-3e200,-4e200) == 5e200" (near-p (f64/ gn-neg 5.0e200) 1.0 1.0e-12)))
+         (gn-zero (must "grad norm zero" (rm/grad-norm-f64 (list (f64-vec-from-list (list 0.0 0.0))))))
+         (_c9 (check "L2 norm(0,0) == 0.0" (f64= gn-zero 0.0)))
+         (_f4 (check "reject genuine L2 norm overflow"
+                     (eq (car (rm/grad-norm-f64 (list (f64-vec-from-list (list 1.5e308 1.5e308))))) 'err))))
     (print "  [OK] LossScaler dynamic backoff/growth & gradient-norm clipping")
     t))
 
@@ -241,9 +256,114 @@
                       (eq (car (rm/st-decode (cat (bytes-u32 (len nul-nm)) (bytes-u32 0) nul-nm "0123"))) 'err)))
          (big-i64-bytes (cat (bytes-u32 4294967295) (bytes-u32 2147483647)))
          (_f12 (check "reject i64 out-of-range wrap"
-                      (eq (car (rm/st-unpack-i64-list (slice big-i64-bytes 0 8))) 'err))))
-    (print "  [OK] Pure .safetensors v1 codec (F32/BF16/F16/I64/I32 round-trip + corruption fail-closed)")
+                      (eq (car (rm/st-unpack-i64-list (slice big-i64-bytes 0 8))) 'err)))
+         ;; Zero-element tensors before, between, and after non-empty tensors must round-trip cleanly.
+         (ze0 (rm/make-stentry "a_empty" "F32" (list 0) ""))
+         (ze1 (rm/make-stentry "b_one" "F32" (list 1) (rm/st-pack-f32v (f32-vec-make 1 2.5))))
+         (ze2 (rm/make-stentry "c_empty" "F32" (list 0 4) ""))
+         (ze3 (rm/make-stentry "d_two" "F32" (list 2) (rm/st-pack-f32v (f32-vec-make 2 -1.25))))
+         (ze4 (rm/make-stentry "e_empty" "F32" (list 3 0) ""))
+         (zimg (must "st-encode zero-element tensors" (rm/st-encode (list ze0 ze1 ze2 ze3 ze4) (make-map))))
+         (zsf (must "st-decode zero-element tensors" (rm/st-decode zimg)))
+         (_c6 (check "zero-element tensors sorted keys exact"
+                     (equal (rm/stfile-keys zsf) (list "a_empty" "b_one" "c_empty" "d_two" "e_empty"))))
+         (zmid-hdr "{\"a\":{\"dtype\":\"F32\",\"shape\":[1],\"data_offsets\":[0,4]},\"z\":{\"dtype\":\"F32\",\"shape\":[0],\"data_offsets\":[2,2]}}")
+         (_f13 (check "reject zero-element tensor inside non-empty span"
+                      (eq (car (rm/st-decode (cat (bytes-u32 (len zmid-hdr)) (bytes-u32 0) zmid-hdr "0123"))) 'err))))
+    (print "  [OK] Pure .safetensors v1 codec (F32/BF16/F16/I64/I32 round-trip + zero-element + corruption fail-closed)")
     t))
+
+;; Verifies dataloader & trainer fail-closed overflow and hyperparameter checks via CPU daemon (no GPU needed).
+(def- gate1-cfg-bounds! ((bin str)) -> bool (!io !fs !net !exec !try)
+  (if (equal bin "")
+    t
+    (let ((rs (rt/rt-start bin "cpu")))
+      (if (eq (car rs) 'err)
+        t
+        (let* ((sess (cdr rs))
+               (dc-nnz (dl/make-dlrmdatacfg 1000000 1000000 16 100 64 50 'f32 1 nil nil))
+               (dc-voc (dl/make-dlrmdatacfg 16 16 8 2 3000000000 2 'f32 1 nil nil))
+               (hc-cu (dl/make-hstudatacfg 1000000 1000000 16 1000 3000 'f32 1 nil nil))
+               (base-dc (dtf/make-dlrmtraincfg 'f32 16 8 2 8 (list 8) (list 8 1) 'bce))
+               (tc-nan (tr/make-recsystraincfg base-dc 64 2 t (num/f64-nan) 0.01 0.9 0.999 1.0e-8 0.0 1.0 42 nil))
+               (tc-b1 (tr/make-recsystraincfg base-dc 64 2 t 0.01 0.01 1.0 0.999 1.0e-8 0.0 1.0 42 nil))
+               (tc-eps (tr/make-recsystraincfg base-dc 64 2 t 0.01 0.01 0.9 0.999 0.0 0.0 1.0 42 nil))
+               (tc-ovf (tr/make-recsystraincfg base-dc 1000000000 2 t 0.01 0.01 0.9 0.999 1.0e-8 0.0 1.0 42 nil))
+               ;; Configs inside the i32 bounds whose batch or table payload exceeds the 64 MiB upload frame, or whose
+               ;; epoch permutation exceeds the i64-vec limit, must fail closed at create (no raise, no leaked handle).
+               (dc-dense (dl/make-dlrmdatacfg 8192 8192 4096 1 64 1 'f32 1 nil nil))
+               (dc-csr (dl/make-dlrmdatacfg 1024 1024 8 128 64 1024 'f32 1 nil nil))
+               (dc-perm (dl/make-dlrmdatacfg 40000000 16 8 2 64 2 'f32 1 nil nil))
+               (hc-tok (dl/make-hstudatacfg 1024 1024 8 4096 4096 'f32 1 nil nil))
+               (tc-tbl (tr/make-recsystraincfg base-dc 1250000 2 t 0.01 0.01 0.9 0.999 1.0e-8 0.0 1.0 42 nil))
+               (tc-tlr (tr/make-recsystraincfg base-dc 64 2 t 0.01 -0.01 0.9 0.999 1.0e-8 0.0 1.0 42 nil))
+               (tc-b2 (tr/make-recsystraincfg base-dc 64 2 t 0.01 0.01 0.9 (num/f64-nan) 1.0e-8 0.0 1.0 42 nil))
+               (tc-wd (tr/make-recsystraincfg base-dc 64 2 t 0.01 0.01 0.9 0.999 1.0e-8 -0.5 1.0 42 nil))
+               (tc-mgn (tr/make-recsystraincfg base-dc 64 2 t 0.01 0.01 0.9 0.999 1.0e-8 0.0 -1.0 42 nil))
+               ;; lr = 0, tbe-lr = 0 and max-grad-norm = 0 (the runtime's no-clipping value) stay valid.
+               (tc-zero (tr/make-recsystraincfg base-dc 64 2 t 0.0 0.0 0.9 0.999 1.0e-8 0.0 0.0 42 nil))
+               (tc-voc (tr/make-recsystraincfg base-dc 3000000000 2 t 0.01 0.01 0.9 0.999 1.0e-8 0.0 1.0 42 nil))
+               (tc-csr (tr/make-recsystraincfg base-dc 64 100000000 t 0.01 0.01 0.9 0.999 1.0e-8 0.0 1.0 42 nil))
+               (r8 (xa-try (lambda () (dl/recsys-loader-create-dlrm! sess dc-dense))))
+               (r9 (xa-try (lambda () (dl/recsys-loader-create-dlrm! sess dc-csr))))
+               (r10 (xa-try (lambda () (dl/recsys-loader-create-dlrm! sess dc-perm))))
+               (r11 (xa-try (lambda () (dl/recsys-loader-create-hstu! sess hc-tok))))
+               (r12 (xa-try (lambda () (tr/recsys-train-create! sess tc-tbl))))
+               (r13 (tr/recsys-train-create! sess tc-tlr))
+               (r14 (tr/recsys-train-create! sess tc-b2))
+               (r15 (tr/recsys-train-create! sess tc-wd))
+               (r16 (tr/recsys-train-create! sess tc-mgn))
+               (r17 (tr/recsys-train-create! sess tc-voc))
+               (r22 (tr/recsys-train-create! sess tc-zero))
+               (_f22 (if (eq (car r22) 'ok) (tr/recsys-train-free! sess (cdr r22)) r22))
+               (r20 (tr/recsys-train-create! sess tc-csr))
+               (r18 (xa-try (lambda () (dl/recsys-loader-create-dlrm! sess (dl/make-dlrmdatacfg 16777216 16777216 1 1 64 1 'f32 1 nil nil)))))
+               (r19 (xa-try (lambda () (dl/recsys-loader-create-hstu! sess (dl/make-hstudatacfg 16777216 16777216 1 1 1 'f32 1 nil nil)))))
+               (r21 (xa-try (lambda () (dl/recsys-loader-create-hstu! sess (dl/make-hstudatacfg 40000000 16 8 4 8 'f32 1 nil nil)))))
+               (live (info-int! sess "active_handles"))
+               (r1 (dl/recsys-loader-create-dlrm! sess dc-nnz))
+               (r2 (dl/recsys-loader-create-dlrm! sess dc-voc))
+               (r3 (dl/recsys-loader-create-hstu! sess hc-cu))
+               (r4 (tr/recsys-train-create! sess tc-nan))
+               (r5 (tr/recsys-train-create! sess tc-b1))
+               (r6 (tr/recsys-train-create! sess tc-eps))
+               (r7 (tr/recsys-train-create! sess tc-ovf))
+               (_st (rt/rt-stop sess)))
+          (check "dlrm loader rejects i32 CSR nnz overflow" (and (eq (car r1) 'err) (s/contains (str (cdr r1)) "CSR")))
+          (check "dlrm loader rejects i32 vocab overflow" (and (eq (car r2) 'err) (s/contains (str (cdr r2)) "vocab")))
+          (check "hstu loader rejects i32 cu_seqlens overflow" (and (eq (car r3) 'err) (s/contains (str (cdr r3)) "cu_seqlens")))
+          (check "trainer rejects NaN lr before GPU" (and (eq (car r4) 'err) (s/contains (str (cdr r4)) "lr")))
+          (check "trainer rejects beta1 >= 1 before GPU" (and (eq (car r5) 'err) (s/contains (str (cdr r5)) "beta1")))
+          (check "trainer rejects eps <= 0 before GPU" (and (eq (car r6) 'err) (s/contains (str (cdr r6)) "eps")))
+          (check "trainer rejects TBE row overflow before GPU" (and (eq (car r7) 'err) (s/contains (str (cdr r7)) "row limit")))
+          (check "dlrm loader rejects a dense batch over the 64 MiB payload at create"
+                 (and (eq (at r8 0) 'ok) (eq (car (at r8 1)) 'err) (s/contains (str (cdr (at r8 1))) "payload")))
+          (check "dlrm loader rejects CSR indices over the 64 MiB payload at create"
+                 (and (eq (at r9 0) 'ok) (eq (car (at r9 1)) 'err) (s/contains (str (cdr (at r9 1))) "CSR")))
+          (check "dlrm loader rejects num-samples over the permutation limit at create"
+                 (and (eq (at r10 0) 'ok) (eq (car (at r10 1)) 'err) (s/contains (str (cdr (at r10 1))) "num-samples")))
+          (check "hstu loader rejects a token batch over the 64 MiB payload at create"
+                 (and (eq (at r11 0) 'ok) (eq (car (at r11 1)) 'err) (s/contains (str (cdr (at r11 1))) "payload")))
+          (check "trainer rejects a TBE table over the 64 MiB upload before GPU"
+                 (and (eq (at r12 0) 'ok) (eq (car (at r12 1)) 'err) (s/contains (str (cdr (at r12 1))) "upload")))
+          (check "trainer rejects tbe-lr < 0 before GPU" (and (eq (car r13) 'err) (s/contains (str (cdr r13)) "tbe-lr")))
+          (check "trainer rejects NaN beta2 before GPU" (and (eq (car r14) 'err) (s/contains (str (cdr r14)) "beta2")))
+          (check "trainer rejects wd < 0 before GPU" (and (eq (car r15) 'err) (s/contains (str (cdr r15)) "wd")))
+          (check "trainer rejects max-grad-norm < 0 before GPU"
+                 (and (eq (car r16) 'err) (s/contains (str (cdr r16)) "max-grad-norm")))
+          (check "trainer rejects i32 vocab overflow before GPU" (and (eq (car r17) 'err) (s/contains (str (cdr r17)) "i32 index")))
+          (check "dlrm loader rejects CSR offsets over the 64 MiB payload at create"
+                 (and (eq (at r18 0) 'ok) (eq (car (at r18 1)) 'err) (s/contains (str (cdr (at r18 1))) "offsets")))
+          (check "hstu loader rejects cu_seqlens over the 64 MiB payload at create"
+                 (and (eq (at r19 0) 'ok) (eq (car (at r19 1)) 'err) (s/contains (str (cdr (at r19 1))) "cu_seqlens payload")))
+          (check "hstu loader rejects num-samples over the permutation limit at create"
+                 (and (eq (at r21 0) 'ok) (eq (car (at r21 1)) 'err) (s/contains (str (cdr (at r21 1))) "num-samples")))
+          (check "trainer rejects i32 CSR nnz overflow before GPU" (and (eq (car r20) 'err) (s/contains (str (cdr r20)) "CSR")))
+          (check "trainer accepts lr = tbe-lr = max-grad-norm = 0"
+                 (or (eq (car r22) 'ok) (not (s/contains (str (cdr r22)) "must be finite"))))
+          (check "rejected configs leave no live device handle" (fx= live 0))
+          (print "  [OK] DataLoader i32 offset guards & Trainer hyperparameter/TBE overflow guards")
+          t)))))
 
 ;; ---------------------------------------------------------------------------
 ;; Gate 2: Live GPU 1 (DataLoader Parity, E2E Convergence, Checkpoint Resume)
@@ -806,6 +926,7 @@
                     (gate1-metrics!)
                     (gate1-scaler!)
                     (gate1-safetensors!)
+                    (gate1-cfg-bounds! bin)
                     (print "[PASS] Gate 1: pure recsys_metrics (--caps none, 0 !dyn, NE, ROC-AUC, LossScaler, .safetensors)")
                     (gate2-cuda! bin dir)
                     (gate3-sanitize! dir bin)

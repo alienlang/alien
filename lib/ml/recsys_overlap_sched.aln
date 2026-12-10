@@ -172,6 +172,53 @@
   ;; Spec validation, table sharding, and deterministic gradient bucketing
   ;; ---------------------------------------------------------------------------
 
+  ;; Maximum signed 61-bit fixnum (2^60 - 1) used for overflow-safe element and byte arithmetic.
+  (def- max-fixnum () -> i64 1152921504606846975)
+
+  ;; True iff non-negative a * b fits in a signed 61-bit fixnum (zero-idiv fast path when both < 2^30).
+  (def- mul-fits-p ((a i64) (b i64)) -> bool
+    (cond
+      ((or (fx<= a 0) (fx<= b 0)) t)
+      ((fx= (fxand (fxor a b) -1073741824) 0) t)
+      (t (fx<= a (fx/ (max-fixnum) b)))))
+
+  ;; Single-pass positive validation and overflow-checked sum: -2 if any element <= 0, -1 if sum > max-fixnum, else sum.
+  (def- sum-pos-checked ((xs (list i64)) (acc i64)) -> i64
+    (if (null xs)
+      acc
+      (let ((x (car xs)))
+        (cond
+          ((fx<= x 0) -2)
+          ((fx> x (fx- 1152921504606846975 acc)) -1)
+          (t (sum-pos-checked (cdr xs) (fx+ acc x)))))))
+
+  ;; True iff per-rank AllToAll payload bytes fit in a signed 61-bit fixnum (zero-idiv fast path for bg,nt,d < 2^15).
+  (def- a2a-bytes-fit-p ((w i64) (bg i64) (nt i64) (d i64) (elem-b i64)) -> bool
+    (cond
+      ((fx<= w 1) t)
+      ((fx= (fxand (fxor (fxor bg nt) d) -32768) 0) t)
+      (t
+       (let ((b-loc (fx/ bg w))
+             (t-loc (fx/ nt w)))
+         (if (not (mul-fits-p d elem-b))
+           nil
+           (let ((de (fx* d elem-b)))
+             (if (not (mul-fits-p t-loc de))
+               nil
+               (let ((tde (fx* t-loc de)))
+                 (if (not (mul-fits-p b-loc tde))
+                   nil
+                   (mul-fits-p (fx- w 1) (fx* b-loc tde)))))))))))
+
+  ;; True iff total dense gradient bytes and ring AllReduce numerator fit in a signed 61-bit fixnum (zero-idiv fast path).
+  (def- dense-bytes-fit-p ((w i64) (dense-elems i64) (elem-b i64)) -> bool
+    (cond
+      ((fx< dense-elems 0) nil)
+      ((fx<= dense-elems 2251799813685247) t)
+      ((not (mul-fits-p dense-elems elem-b)) nil)
+      ((fx<= w 1) t)
+      (t (mul-fits-p (fx* 2 (fx- w 1)) (fx* dense-elems elem-b)))))
+
   ;; Validates an OverlapSpec fail-closed, returning "" when valid or an error message.
   (def overlap-spec-validate ((spec OverlapSpec)) -> str
     (let* ((arch (overlapspec-arch spec))
@@ -182,7 +229,8 @@
            (d (overlapspec-emb-dim spec))
            (dp (overlapspec-dense-param-counts spec))
            (cap (overlapspec-bucket-cap-elems spec))
-           (wp (overlapspec-wire-prec spec)))
+           (wp (overlapspec-wire-prec spec))
+           (eb (wire-elem-bytes wp)))
       (cond
         ((not (or (eq arch 'dlrm-v2) (eq arch 'sharded-hstu)))
          "overlap-spec: arch must be 'dlrm-v2 or 'sharded-hstu")
@@ -196,13 +244,22 @@
          "overlap-spec: table count must be divisible by world-size")
         ((fx<= d 0)
          "overlap-spec: emb-dim must be > 0")
-        ((or (null dp) (not (all-pos-i64-p dp)))
+        ((null dp)
          "overlap-spec: dense-param-counts must be non-empty positive integers")
         ((fx<= cap 0)
          "overlap-spec: bucket-cap-elems must be > 0")
-        ((fx= (wire-elem-bytes wp) 0)
+        ((fx= eb 0)
          "overlap-spec: wire-prec must be 'f32 or 'bf16")
-        (t ""))))
+        ((not (a2a-bytes-fit-p w bg nt d eb))
+         "overlap-spec: AllToAll byte count overflows 61-bit fixnum")
+        (t
+         (let ((ds (sum-pos-checked dp 0)))
+           (cond
+             ((fx= ds -2) "overlap-spec: dense-param-counts must be non-empty positive integers")
+             ((fx< ds 0) "overlap-spec: dense-param-counts sum overflows 61-bit fixnum")
+             ((not (dense-bytes-fit-p w ds eb))
+              "overlap-spec: dense AllReduce byte count overflows 61-bit fixnum")
+             (t "")))))))
 
   ;; Slices table-sizes into world-size equal contiguous shards, one list per rank.
   (def- shard-splits-loop ((ts (list i64)) (t-loc i64) (r i64) (w i64)
@@ -231,7 +288,7 @@
       acc
       (index-layers-rev (cdr counts) (fx+ idx 1) (cons (cons idx (car counts)) acc))))
 
-  ;; Greedily packs (layer-idx . numel) pairs into deterministic GradBuckets bounded by cap.
+  ;; Greedily packs (layer-idx . numel) pairs into deterministic GradBuckets bounded by cap without fixnum wraparound.
   (def- bucket-pack-loop ((items (list (pair i64 i64))) (cap i64) (elem-b i64)
                           (bid i64) (cur-off i64) (cur-layers (list i64)) (cur-n i64)
                           (acc (list GradBucket))) -> (list GradBucket)
@@ -242,7 +299,7 @@
       (let* ((it (car items))
              (lidx (car it))
              (cnt (cdr it)))
-        (if (and (fx> cur-n 0) (fx> (fx+ cur-n cnt) cap))
+        (if (and (fx> cur-n 0) (or (fx>= cur-n cap) (fx> cnt (fx- cap cur-n))))
           (let ((b (make-gradbucket bid (reverse cur-layers) cur-off cur-n (fx* cur-n elem-b))))
             (bucket-pack-loop (cdr items) cap elem-b (fx+ bid 1) (fx+ cur-off cur-n)
                               (list lidx) cnt (cons b acc)))
@@ -254,15 +311,22 @@
     -> (pair sym any)
     (let ((elem-b (wire-elem-bytes wire-prec)))
       (cond
-        ((or (null dense-param-counts) (not (all-pos-i64-p dense-param-counts)))
+        ((null dense-param-counts)
          (cons 'err "overlap-bucket-grads: dense-param-counts must be non-empty positive integers"))
         ((fx<= bucket-cap-elems 0)
          (cons 'err "overlap-bucket-grads: bucket-cap-elems must be > 0"))
         ((fx= elem-b 0)
          (cons 'err "overlap-bucket-grads: wire-prec must be 'f32 or 'bf16"))
         (t
-         (let ((rev-items (index-layers-rev dense-param-counts 0 nil)))
-           (cons 'ok (bucket-pack-loop rev-items bucket-cap-elems elem-b 0 0 nil 0 nil)))))))
+         (let ((tot (sum-pos-checked dense-param-counts 0)))
+           (cond
+             ((fx= tot -2)
+              (cons 'err "overlap-bucket-grads: dense-param-counts must be non-empty positive integers"))
+             ((or (fx< tot 0) (not (mul-fits-p tot elem-b)))
+              (cons 'err "overlap-bucket-grads: dense gradient byte count overflows 61-bit fixnum"))
+             (t
+              (let ((rev-items (index-layers-rev dense-param-counts 0 nil)))
+                (cons 'ok (bucket-pack-loop rev-items bucket-cap-elems elem-b 0 0 nil 0 nil))))))))))
 
   ;; Computes per-rank (alltoall-bytes . allreduce-bytes) for one training step.
   (def overlap-comm-bytes ((spec OverlapSpec)) -> (pair i64 i64)
@@ -620,7 +684,7 @@
   (def- index-layer-counts ((counts (list i64)) (idx i64) (m (map i64 i64))) -> (map i64 i64)
     (if (null counts) m (index-layer-counts (cdr counts) (fx+ idx 1) (put m idx (car counts)))))
 
-  ;; Validates layer indices in one bucket: in-range, zero duplicates, returning (ok . (seen . sum-elems)).
+  ;; Validates layer indices in one bucket: in-range, zero duplicates, overflow-free sum.
   (def- validate-bucket-layers ((lidxs (list i64)) (lmap (map i64 i64)) (seen (map i64 bool)) (acc i64))
     -> (pair sym any)
     (if (null lidxs)
@@ -631,7 +695,11 @@
            (cons 'err (cat "overlap-schedule: bucket layer index out of range: " (str li))))
           ((has seen li)
            (cons 'err (cat "overlap-schedule: duplicate layer index in buckets: " (str li))))
-          (t (validate-bucket-layers (cdr lidxs) lmap (put seen li t) (fx+ acc (map-get-or lmap li 0))))))))
+          (t
+           (let ((cnt (map-get-or lmap li 0)))
+             (if (fx> cnt (fx- (max-fixnum) acc))
+               (cons 'err "overlap-schedule: bucket element sum overflows 61-bit fixnum")
+               (validate-bucket-layers (cdr lidxs) lmap (put seen li t) (fx+ acc cnt)))))))))
 
   ;; Validates buckets for sequential IDs, contiguous offsets, exact layer coverage, numel, and wire bytes.
   (def- validate-buckets-loop ((bs (list GradBucket)) (lmap (map i64 i64)) (seen (map i64 bool))
@@ -646,8 +714,11 @@
            (cons 'err "overlap-schedule: non-contiguous bucket offset"))
           ((or (fx<= (gradbucket-numel b) 0) (null (gradbucket-layer-indices b)))
            (cons 'err "overlap-schedule: empty gradient bucket"))
-          ((not (fx= (gradbucket-bytes b) (fx* (gradbucket-numel b) elem-b)))
+          ((or (not (mul-fits-p (gradbucket-numel b) elem-b))
+               (not (fx= (gradbucket-bytes b) (fx* (gradbucket-numel b) elem-b))))
            (cons 'err "overlap-schedule: bucket wire byte mismatch"))
+          ((fx> (gradbucket-numel b) (fx- (max-fixnum) acc-n))
+           (cons 'err "overlap-schedule: total bucket elements overflow 61-bit fixnum"))
           (t
            (let ((lr (validate-bucket-layers (gradbucket-layer-indices b) lmap seen 0)))
              (if (eq (car lr) 'err)
