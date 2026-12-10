@@ -248,13 +248,40 @@
     (bytes-concat (reverse acc))
     (let ((s1 (fxand (fx+ (fx* s 1664525) 1013904223) 4294967295))) (det-rgb (fx- n 1) s1 (cons (bytes-byte (fxshr s1 24)) acc)))))
 
-;; --vision mode: rt-image-embed of the 97 x 61 image A (seed 1) twice, argument errors, UNSUPPORTED on a VAD package;
+;; Repeat byte string `unit` `cnt` times in O(log cnt) concatenations without overshooting `cnt * len(unit)`.
+(def- repeat-n ((unit str) (cnt i64) (acc str)) -> str
+  (cond
+    ((fx<= cnt 0) acc)
+    ((fx= (fxand cnt 1) 1) (repeat-n (if (fx> cnt 1) (cat unit unit) unit) (fxshr cnt 1) (cat acc unit)))
+    (t (repeat-n (cat unit unit) (fxshr cnt 1) acc))))
+
+;; 16-byte RGB8 pattern starting with 0x00 (and embedded 0x00 bytes) to catch any NUL-truncation bug.
+(def- nul-rgb16 () -> str
+  (bytes-concat (list (bytes-byte 0) (bytes-byte 17) (bytes-byte 34) (bytes-byte 0)
+                      (bytes-byte 68) (bytes-byte 85) (bytes-byte 102) (bytes-byte 0)
+                      (bytes-byte 136) (bytes-byte 153) (bytes-byte 170) (bytes-byte 0)
+                      (bytes-byte 204) (bytes-byte 221) (bytes-byte 238) (bytes-byte 0))))
+
+;; Embed a 4096 x 2800 (34,406,400 B -> >64 MiB hex!) RGB8 image with leading/embedded 0x00 bytes, confirm it
+;; succeeds and differs from an all-zero 4096 x 2800 image, and confirm max-edge 4096 x 4096 (50,331,648 B)
+;; embeds cleanly too.
+(def- check-vision-large ((h i64) (dim i64)) -> bool !ffi
+  (let* ((e-big (rt/rt-image-embed h (repeat-n (nul-rgb16) 2150400 "") 4096 2800))
+         (e-zero (rt/rt-image-embed h (repeat-n (repeat-n (bytes-byte 0) 16 "") 2150400 "") 4096 2800))
+         (e-max (rt/rt-image-embed h (repeat-n (nul-rgb16) 3145728 "") 4096 4096)))
+    (and (fx= (car e-big) dim) (fx= (len (cdr e-big)) dim)
+         (fx= (car e-zero) dim) (not (equal (cdr e-big) (cdr e-zero)))
+         (fx= (car e-max) dim) (fx= (len (cdr e-max)) dim))))
+
+;; --vision mode: rt-image-embed of the 97 x 61 image A (seed 1) twice, large 4096x2800 & 4096x4096 RGB8
+;; images with embedded 0x00 bytes (>64 MiB hex trigger), argument errors, UNSUPPORTED-first on a VAD package;
 ;; prints vision_xa= (XXH64 of the embedding's binary32 words, vision_harness.c xa).
 (def- run-vision ((vpath str) (opath str)) -> i64 (!io !ffi)
   (let* ((img (det-rgb (fx* 3 (fx* 97 61)) 1 nil))
          (h (rt/rt-open vpath 0 0 2 268435456 t))
          (e1 (rt/rt-image-embed h img 97 61))
          (e2 (rt/rt-image-embed h img 97 61))
+         (large-ok (if (fx> (car e1) 0) (check-vision-large h (car e1)) nil))
          (short (rt/rt-image-embed h (sub img 0 (fx- (len img) 1)) 97 61))
          (zero-w (rt/rt-image-embed h img 0 61))
          (big (rt/rt-image-embed h img 4097 1))
@@ -262,14 +289,19 @@
          (stale (rt/rt-image-embed h img 97 61))
          (o (rt/rt-open opath 0 0 1 268435456 t))
          (u (rt/rt-image-embed o (sub img 0 48) 4 4))
+         (u-bad (rt/rt-image-embed o (sub img 0 1) 4 4))
+         (u-zero (rt/rt-image-embed o img 0 61))
          (co (rt/rt-close o)))
     (cond
       ((or (fx<= h 0) (fx<= o 0)) (progn (print-err "[FAIL] rt-ffi-e2e vision: open failed") 1))
       ((or (fx<= (car e1) 0) (not (equal (cdr e1) (cdr e2))) (not (fx= (len (cdr e1)) (car e1))))
        (progn (print-err "[FAIL] rt-ffi-e2e vision: rt-image-embed failed or is not repeatable") 1))
+      ((not large-ok)
+       (progn (print-err "[FAIL] rt-ffi-e2e vision: 4096x2800 / 4096x4096 RGB8 with embedded 0x00 failed") 1))
       ((or (not (fx= (car short) -1)) (not (fx= (car zero-w) -1)) (not (fx= (car big) -1)) (not (fx= (car stale) -1)))
        (progn (print-err "[FAIL] rt-ffi-e2e vision: short buffer, zero width, oversized width or stale handle accepted") 1))
-      ((not (fx= (car u) -4)) (progn (print-err "[FAIL] rt-ffi-e2e vision: rt-image-embed on a VAD package did not fail UNSUPPORTED") 1))
+      ((or (not (fx= (car u) -4)) (not (fx= (car u-bad) -4)) (not (fx= (car u-zero) -4)))
+       (progn (print-err "[FAIL] rt-ffi-e2e vision: rt-image-embed on a VAD package did not fail UNSUPPORTED first") 1))
       ((or (not (fx= c 0)) (not (fx= co 0))) (progn (print-err "[FAIL] rt-ffi-e2e vision: close failed") 1))
       (t (progn (print (cat "[PASS] rt-ffi-e2e vision vision_xa=" (cat (u32s-xxh64-hex (cdr e1)) (cat " dim=" (str (car e1)))))) 0)))))
 

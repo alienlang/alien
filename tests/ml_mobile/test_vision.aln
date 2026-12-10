@@ -26,6 +26,7 @@
 
 (import sh :as sh)
 (import str :as s)
+(import ml_mobile.ampk_check :as ac)
 (import ml_mobile.ampk_defs :as ad)
 (import ml_mobile.ref_numerics :as rn)
 (import ml_mobile.ref_speech :as rs)
@@ -496,7 +497,18 @@
       (t (let* ((ic (pv/vision-infer-config (realhdr-arch r) h 12)) (c2 (cdr (cdr ic))))
            (cond ((null c2) (cat g (cat ": infer: " (car (cdr ic)))))
                  ((not (equal (cfg-list c2) (cfg-list (realhdr-cfg r)))) (cat g (cat ": inferred geometry " (ints->dec (cfg-list c2)))))
-                 (t (let ((ie (pv/vision-inventory-error h c2))) (if (null ie) nil (cat g (cat ": " ie)))))))))))
+                 (t (let ((ie (pv/vision-inventory-error h c2)))
+                      (if (not (null ie))
+                        (cat g (cat ": " ie))
+                        (let* ((p8 (pv/vision-plan-stream (realhdr-arch r) h 12 8 1 4)) (s8 (cdr (cdr p8)))
+                               (pf (pv/vision-plan-stream (realhdr-arch r) h 12 1 0 4)) (sf (cdr (cdr pf))))
+                          (cond
+                            ((or (not (car p8)) (null s8)) (cat g (cat ": Q8_0 L1 stream plan: " (car (cdr p8)))))
+                            ((or (not (car pf)) (null sf)) (cat g (cat ": F16 stream plan: " (car (cdr pf)))))
+                            ((or (fx<= (pv/visstreamlayout-file-size s8) 100000000)
+                                 (fx<= (pv/visstreamlayout-file-size sf) 180000000))
+                             (cat g ": unexpected real checkpoint output AMPK size"))
+                            (t nil))))))))))))
 
 ;; Errors of the real headers.
 (def- real-errors ((rs (list RealHdr)) (acc (list str))) -> (list str) !fs-ro
@@ -1389,25 +1401,119 @@
              (tr (fd-ftruncate fd (fx+ (len (car ho)) (cdr ho)))) (c (fd-close fd)))
         (and (fx= w0 (len (car ho))) (fx= w1 (len data)) (fx= tr 0) (fx= c 0))))))
 
-;; File-backed packing: the synthetic SigLIP and CLIP sources read straight from disk through the `!fs-ro`
-;; positional reader pack byte-identical to the in-memory packer, as does a sparse file above 64 MiB whose tensors
-;; all lie past the read-file limit; a missing file fails cleanly.
+;; Header-only F32 write records for vision-tensor-specs (for >64 MiB output AMPK streaming tests).
+(def- specs->f32-hdr ((specs (list (pair str (list i64)))) (acc (list st/StWriteTensor))) -> (list st/StWriteTensor)
+  (if (null specs)
+    (reverse acc)
+    (specs->f32-hdr (cdr specs) (cons (st/make-stwritetensor (car (car specs)) "F32" (cdr (car specs)) "") acc))))
+
+;; Write a sparse F32 CLIP `.safetensors` whose packed vision weights exceed 64 MiB (~77 MiB), patching
+;; finite non-zero sentinels at the first F32 (1.0f) and final F32 (-0.5f) so real weight bytes stream end-to-end.
+(def- write-big-out-safetensors ((path str) (c pv/VisCfg)) -> (pair bool (pair str i64)) !fs
+  (let* ((ho (st/st-write-header-only (specs->f32-hdr (pv/vision-tensor-specs c) nil) (list (cons "format" "pt"))))
+         (hb (car ho)) (hlen (len hb)) (dlen (cdr ho)) (tot (fx+ hlen dlen))
+         (fd (fd-open path 85 420)))
+    (if (fx< fd 0)
+      (cons nil (cons "" 0))
+      (let* ((w0 (fd-pwrite fd hb 0))
+             (tr (fd-ftruncate fd tot))
+             (w1 (fd-pwrite fd (ad/le32 1065353216) hlen))
+             (w2 (fd-pwrite fd (ad/le32 3204448256) (fx- tot 4)))
+             (cl (fd-close fd)))
+        (cons (and (fx= w0 hlen) (fx= tr 0) (fx= w1 4) (fx= w2 4) (fx= cl 0)) (cons hb tot))))))
+
+;; Stream XXH64 over an on-disk AMPK file in 4 MiB chunks, zeroing the header digest bytes [56..64).
+(def- stream-ampk-xxh ((fd i64) (fsize i64) (off i64) (st gp/XxhState)) -> (pair bool str) !fs-ro
+  (if (fx>= off fsize)
+    (cons t (gp/xxh-final st))
+    (let* ((rem (fx- fsize off)) (step (if (fx> rem 4194304) 4194304 rem))
+           (ch (gp/fd-range-read fd fsize off step)))
+      (if (not (fx= (len ch) step))
+        (cons nil "short read hashing streamed vision AMPK")
+        (let ((c2 (if (fx= off 0) (cat (sub ch 0 56) (cat (ad/zeros 8) (sub ch 64 (len ch)))) ch)))
+          (stream-ampk-xxh fd fsize (fx+ off step) (gp/xxh-update st c2)))))))
+
+;; Validate a >64 MiB on-disk streamed vision AMPK file without materializing it into one string: exact size,
+;; zero temp file leaked, valid AMPK prefix, exact streaming XXH64, and non-zero first/last weight sentinels.
+(def- verify-big-out-ampk ((path str) (sl pv/VisStreamLayout)) -> (pair bool str) (!fs !fs-ro)
+  (let* ((st0 (sys-stat path)) (fsz (if (null st0) -1 (nth 0 st0)))
+         (tmp0 (sys-stat (cat path ".ampk.tmp.0")))
+         (exp-sz (pv/visstreamlayout-file-size sl)))
+    (cond
+      ((not (null tmp0)) (cons nil "sibling temp file left behind after vision stream publish"))
+      ((or (fx<= fsz 67108864) (not (fx= fsz exp-sz)))
+       (cons nil (cat "streamed >64 MiB vision AMPK size mismatch: got " (cat (str fsz) (cat " expected " (str exp-sz))))))
+      (t (let ((fd (fd-open path 64 0)))
+           (if (fx< fd 0)
+             (cons nil "failed to reopen streamed >64 MiB vision AMPK")
+             (let* ((pref (gp/fd-range-read fd fsz 0 1152))
+                    (v0 (if (fx= (len pref) 1152) (ac/check-prefix pref fsz nil) (ac/v-bad 1 0)))
+                    (xh (if (ac/v-ok-p v0) (stream-ampk-xxh fd fsz 0 (gp/xxh-init)) (cons nil "prefix check failed")))
+                    (ts (pv/visstreamlayout-tasks sl))
+                    (tfirst (car ts)) (tlast (car (reverse ts)))
+                    (woff (pv/visstreamlayout-weights-off sl))
+                    (s0 (gp/fd-range-read fd fsz (fx+ woff (pv/vistask-qoff tfirst)) 4))
+                    (s1 (gp/fd-range-read fd fsz (fx- (fx+ (fx+ woff (pv/vistask-qoff tlast)) (pv/vistask-qlen tlast)) 4) 4))
+                    (_cl (fd-close fd)))
+               (cond
+                 ((not (ac/v-ok-p v0)) (cons nil (cat "prefix checker rejected streamed >64 MiB AMPK: rule " (str (ac/verdict-check v0)))))
+                 ((not (car xh)) (cons nil (cdr xh)))
+                 ((not (equal (cdr xh) (sub pref 56 64))) (cons nil "streamed >64 MiB vision AMPK XXH64 mismatch"))
+                 ((or (not (equal s0 (ad/le32 1065353216))) (not (equal s1 (ad/le32 3204448256))))
+                  (cons nil "streamed >64 MiB vision AMPK sentinel weight bytes mismatch"))
+                 (t (cons t (str fsz)))))))))))
+
+;; File-backed streaming vision packing: SigLIP Q8_0 L1, CLIP F16, >64 MiB sparse input, >64 MiB output AMPK
+;; (verifying exact size, prefix, streaming XXH64, sentinels, 0 leaked temps), plus clean error/cleanup paths.
 (def- check-file-pack ((dir str) (pk (list (pair str str)))) -> i64 (!io !fs !fs-ro)
   (let* ((big (cat dir "/vis_big.safetensors")) (sf (pkg-of pk "src_sig")) (h (cdr (cdr (st/st-parse-header sf))))
          (wb (and (not (null h)) (write-big-safetensors big sf h)))
          (st0 (sys-stat big)) (bsz (if (null st0) -1 (nth 0 st0)))
-         (r1 (gp/pack-safetensors-vision-file 7 (cat dir "/vis_src_sig.safetensors") 2 8 1 4))
-         (r2 (gp/pack-safetensors-vision-file 8 (cat dir "/vis_src_clip.safetensors") 2 1 0 4))
-         (r3 (if wb (gp/pack-safetensors-vision-file 7 big 2 8 1 4) (cons nil "big file not written")))
-         (r4 (gp/pack-safetensors-vision-file 7 (cat dir "/vis_missing.safetensors") 2 8 1 4)))
-    (sys-unlink big)
+         (out-sig (cat dir "/vis_out_sig.ampk")) (out-clip (cat dir "/vis_out_clip.ampk"))
+         (out-bigin (cat dir "/vis_out_bigin.ampk")) (out-bad (cat dir "/vis_out_bad.ampk"))
+         (r1 (gp/pack-safetensors-vision-file 7 (cat dir "/vis_src_sig.safetensors") out-sig 2 8 1 4))
+         (r2 (gp/pack-safetensors-vision-file 8 (cat dir "/vis_src_clip.safetensors") out-clip 2 1 0 4))
+         (r3 (if wb (gp/pack-safetensors-vision-file 7 big out-bigin 2 8 1 4) (cons nil "big file not written")))
+         (r4 (gp/pack-safetensors-vision-file 7 (cat dir "/vis_missing.safetensors") out-bad 2 8 1 4))
+         (r-same (gp/pack-safetensors-vision-file 7 (cat dir "/vis_src_sig.safetensors") (cat dir "/vis_src_sig.safetensors") 2 8 1 4))
+         (r-dir (gp/pack-safetensors-vision-file 7 (cat dir "/vis_src_sig.safetensors") dir 2 8 1 4))
+         ;; Real >64 MiB output AMPK test: CLIP emb=512, layers=6, ffn=2048, F32 (~78 MiB output).
+         (big-cfg (pv/make-viscfg 8 512 6 8 2048 32 16 512))
+         (big-out-in (cat dir "/vis_big_out.safetensors")) (big-out-ampk (cat dir "/vis_big_out.ampk"))
+         (bo-w (write-big-out-safetensors big-out-in big-cfg))
+         (bo-tot (cdr (cdr bo-w)))
+         (bo-hr (if (car bo-w) (st/st-stream-header (st/st-buf-reader (car (cdr bo-w))) bo-tot) (cons nil (cons "write failed" nil))))
+         (bo-h (cdr (cdr bo-hr)))
+         (bo-mem (if (null bo-h) (cons nil "no hdr") (pv/pack-safetensors-vision 8 bo-h (st/st-buf-reader "") 8 0 0 4)))
+         (bo-slr (if (null bo-h) (cons nil (cons "no hdr" nil)) (pv/vision-plan-stream 8 bo-h 8 0 0 4)))
+         (bo-sl (cdr (cdr bo-slr)))
+         (r5 (if (car bo-w) (gp/pack-safetensors-vision-file 8 big-out-in big-out-ampk 8 0 0 4) (cons nil "big out source not written")))
+         (v5 (if (and (car r5) (not (null bo-sl))) (verify-big-out-ampk big-out-ampk bo-sl) (cons nil (cdr r5))))
+         ;; Non-finite failure leaves zero temp files behind.
+         (nan-in (cat dir "/vis_nan.safetensors")) (nan-out (cat dir "/vis_nan.ampk"))
+         (_wn (write-file nan-in (with-tensor (pkg-of pk "src_clip") "vision_model.encoder.layers.0.self_attn.q_proj.weight"
+                                              "F32" (list 64 64) (cat (ad/le32 2143289344) (ad/zeros 16380)))))
+         (r-nan (gp/pack-safetensors-vision-file 8 nan-in nan-out 2 8 0 4))
+         (nan-clean (and (not (car r-nan)) (null (sys-stat nan-out)) (null (sys-stat (cat nan-out ".ampk.tmp.0")))))
+         (sig-eq (and (car r1) (equal (read-file out-sig) (pkg-of pk "sig_q8l1"))))
+         (clip-eq (and (car r2) (equal (read-file out-clip) (pkg-of pk "clip_f16"))))
+         (bigin-eq (and (car r3) (fx> bsz 67108864) (equal (read-file out-bigin) (pkg-of pk "sig_q8l1")))))
+    (sys-unlink big) (sys-unlink out-sig) (sys-unlink out-clip) (sys-unlink out-bigin)
+    (sys-unlink big-out-in) (sys-unlink big-out-ampk) (sys-unlink nan-in)
     (cond
-      ((not (and (car r1) (equal (cdr r1) (pkg-of pk "sig_q8l1")))) (progn (print-err (cat "[FAIL] vision file-backed packing SigLIP: " (cdr r1))) 1))
-      ((not (and (car r2) (equal (cdr r2) (pkg-of pk "clip_f16")))) (progn (print-err (cat "[FAIL] vision file-backed packing CLIP: " (cdr r2))) 1))
-      ((not (and (car r3) (fx> bsz 67108864) (equal (cdr r3) (pkg-of pk "sig_q8l1")))) (progn (print-err (cat "[FAIL] vision file-backed packing > 64 MiB: " (cdr r3))) 1))
-      ((or (car r4) (not (s/contains (cdr r4) "not a regular file"))) (progn (print-err "[FAIL] vision file-backed packing: a missing file must fail cleanly") 1))
-      (t (progn (print (cat "[PASS] vision file-backed packing: pack-safetensors-vision-file streams SigLIP Q8_0 L1, CLIP F16 and a sparse "
-                            (cat (str bsz) " B file (every tensor past 64 MiB) through the !fs-ro positional reader, byte-identical to the in-memory packer")))
+      ((not sig-eq) (progn (print-err (cat "[FAIL] vision file-backed packing SigLIP: " (cdr r1))) 1))
+      ((not clip-eq) (progn (print-err (cat "[FAIL] vision file-backed packing CLIP: " (cdr r2))) 1))
+      ((not bigin-eq) (progn (print-err (cat "[FAIL] vision file-backed packing > 64 MiB input: " (cdr r3))) 1))
+      ((not (car v5)) (progn (print-err (cat "[FAIL] vision file-backed packing > 64 MiB output: " (cdr v5))) 1))
+      ((or (car bo-mem) (not (s/contains (cdr bo-mem) "64 MiB")))
+       (progn (print-err "[FAIL] vision in-memory packer must fail cleanly on > 64 MiB output") 1))
+      ((or (car r4) (not (s/contains (cdr r4) "not a regular file"))
+           (car r-same) (not (s/contains (cdr r-same) "same file"))
+           (car r-dir) (not (s/contains (cdr r-dir) "directory"))
+           (not nan-clean))
+       (progn (print-err "[FAIL] vision file-backed packing negative/cleanup checks failed") 1))
+      (t (progn (print (bytes-concat (list "[PASS] vision file-backed packing: pack-safetensors-vision-file streams SigLIP Q8_0 L1, CLIP F16, a "
+                                           (str bsz) " B >64 MiB input and a " (cdr v5) " B >64 MiB output AMPK (valid prefix, exact streaming XXH64, sentinels, 0 leaked temps)")))
                 0)))))
 
 ;; ---- Entry point ----
