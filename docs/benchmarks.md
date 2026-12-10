@@ -901,6 +901,10 @@ In addition to the core language, concurrency, and CPU ML charts above, `update-
   <picture><source media="(prefers-color-scheme: dark)" srcset="assets/bench/audio-rt-mac-dark.svg"><source media="(prefers-color-scheme: light)" srcset="assets/bench/audio-rt-mac-light.svg"><img src="assets/bench/audio-rt-mac-light.svg" alt="Alien Audio DSP: Apple M4 Pro Direct NEON vs JUCE 8.0.6" width="390"></picture>
   <picture><source media="(prefers-color-scheme: dark)" srcset="assets/bench/audio-rt-voice-dark.svg"><source media="(prefers-color-scheme: light)" srcset="assets/bench/audio-rt-voice-light.svg"><img src="assets/bench/audio-rt-voice-light.svg" alt="Alien Audio DSP: Spectral and Voice vs WebRTC 1.3" width="390"></picture>
 </p>
+
+- **AlienGames Wasm32 Compile & In-Browser Live Hot-Reload (`G4`, Node v24.19.0; [`results_g4.json`](../bench/games/results_g4.json), [Design Spec](ALIEN-GAMES-DESIGN.md), [Live Showcase](https://alienlang.github.io/alien/games/)):**
+  - `G4A` (*Saucer Breaker* Wasm32 compile, 5-run median): `-O1` **465.53 ms** (`77.4 KiB` / `79,220 B` gz9, `182.0 KiB` raw) and `-O2` **588.94 ms** (`87.5 KiB` / `89,651 B` gz9, `202.9 KiB` raw).
+  - `G4B` (in-browser `AGMP v1` live `.aln` -> audited Wasm 1.0 -> visible `AGDL v1` frame, `100/100` edits): `livec` compile p50 **0.160 ms**; end-to-end p50 **1.656 ms**, p95 **2.305 ms**, p99 **3.152 ms** (`3.831 ms` max, `100%` within the `16.67 ms` 60 Hz frame budget) in a **53.3 KiB** (`54,570 B` gz9, `0` imports) `alien_games_livec.wasm` binary.
 - **AlienWeb TechEmpower-Style 5-Endpoint HTTP + AlienDB Suite:**
   - Highest medians across all 5 endpoints vs Go, Bun, Node.js, and Python + SQLite (under ~120 host load; `/updates` ranges overlap with Bun and Go):
     - `/json`: **357.9k req/s**
