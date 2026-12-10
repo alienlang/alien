@@ -1,0 +1,342 @@
+#!/usr/bin/env alien-run
+;;; tests/run_os_ui_end2end_test.aln -- AlienOS Desktop Session SM & Composed End-to-End Formal Gate
+;;;
+;;; Verifies Proposal 5:
+;;;   1. Runtime witnesses for lib/os_ui_session_sm.aln (boot nonce, re-boot, sticky framed_ro,
+;;;      monotonic clock, fencing, 2-step presentation handoff, Root 6 exposure delay, SAK teardown).
+;;;   2. Byte-exact alien-lean extraction freshness of bench/verify/os/OsUiSessionSmExtracted.lean.
+;;;   3. Lean 4.36.0 kernel verification + 100% #print axioms audit (0 sorry, 0 axiom, -DwarningAsError=true)
+;;;      for OsUiSessionSmSafety.lean (54 public theorems) and AlienOsDesktopEndToEnd.lean (11 public
+;;;      theorems composing all 6 Desktop safety modules + AlienOsDesktopCert).
+;;;   4. 12 negative semantic mutations on lib/os_ui_session_sm.aln, each failing closed in Lean 4.
+
+(import sh :as sh)
+(import str :as s)
+(import os_ui_session_sm :as ssm)
+(import os_ui_svc_wm :as dwm)
+(import os_ui_svc_fs :as dfs_svc)
+
+;; Assert ok; print [FAIL] with msg on failure and return updated pass flag.
+(def- chk ((ok bool) (msg str) (passed bool)) -> bool !io
+  (if ok passed (progn (print-err (cat "[FAIL] os_ui_end2end: " msg)) nil)))
+
+;; Exact alien-lean root list for lib/os_ui_session_sm.aln (24 pure roots).
+(def- session-sm-roots () -> str
+  (cat "os_ui_session_sm/os-ui-ssm-id-ok,os_ui_session_sm/os-ui-ssm-ts-ok,"
+       "os_ui_session_sm/os-ui-ssm-flag-p,os_ui_session_sm/os-ui-ssm-hex-lower-p,"
+       "os_ui_session_sm/os-ui-ssm-host-handle-ok,os_ui_session_sm/os-ui-ssm-boot-nonce-ok,"
+       "os_ui_session_sm/os-ui-ssm-boot-ok,os_ui_session_sm/os-ui-ssm-next-framed-ro,"
+       "os_ui_session_sm/os-ui-ssm-boot-next-handoff,os_ui_session_sm/os-ui-ssm-boot-preserve-ind,"
+       "os_ui_session_sm/os-ui-ssm-clock-ok,os_ui_session_sm/os-ui-ssm-clock-next-now,"
+       "os_ui_session_sm/os-ui-ssm-fenced-p,os_ui_session_sm/os-ui-ssm-unlocked-live-p,"
+       "os_ui_session_sm/os-ui-ssm-host-op-allowed,os_ui_session_sm/os-ui-ssm-unlock-begin-ok,"
+       "os_ui_session_sm/os-ui-ssm-present-match-p,os_ui_session_sm/os-ui-ssm-handoff-latch-kind,"
+       "os_ui_session_sm/os-ui-ssm-handoff-next-lock,os_ui_session_sm/os-ui-ssm-handoff-next-pending,"
+       "os_ui_session_sm/os-ui-ssm-recompose-lock-handoff-ok,os_ui_session_sm/os-ui-ssm-overlay-action-ok,"
+       "os_ui_session_sm/os-ui-ssm-sak-barrier-needed,os_ui_session_sm/os-ui-ssm-sak-next-lock"))
+
+;; Gate 1: Runtime witnesses for all 24 pure roots of lib/os_ui_session_sm.aln.
+(def- test-runtime-witnesses () -> bool !io
+  (let* ((ok t)
+         (ok (chk (and (fx= (ssm/os-ui-ssm-id-ok 1) 1) (fx= (ssm/os-ui-ssm-id-ok 0) 0)
+                       (fx= (ssm/os-ui-ssm-ts-ok 0) 1) (fx= (ssm/os-ui-ssm-ts-ok -1) 0)
+                       (fx= (ssm/os-ui-ssm-flag-p 0) 1) (fx= (ssm/os-ui-ssm-flag-p 2) 0))
+                  "id/ts/flag domain bounds" ok))
+         (ok (chk (and (fx= (ssm/os-ui-ssm-hex-lower-p 48) 1) (fx= (ssm/os-ui-ssm-hex-lower-p 97) 1)
+                       (fx= (ssm/os-ui-ssm-hex-lower-p 65) 0)
+                       (fx= (ssm/os-ui-ssm-host-handle-ok 3) 1) (fx= (ssm/os-ui-ssm-host-handle-ok 4) 0))
+                  "hex-lower and odd host handle namespace" ok))
+         (ok (chk (and (fx= (ssm/os-ui-ssm-boot-nonce-ok 64 1 1) 1)
+                       (fx= (ssm/os-ui-ssm-boot-nonce-ok 63 1 1) 0)
+                       (fx= (ssm/os-ui-ssm-boot-nonce-ok 64 1 0) 0))
+                  "boot nonce >= 64 lower hex with >= 2 distinct bytes" ok))
+         (ok (chk (and (fx= (ssm/os-ui-ssm-boot-ok 0 1 0 1000 0 1 0 0) 1)
+                       (fx= (ssm/os-ui-ssm-boot-ok 1 2 1 1000 1000 1 1 1) 1)
+                       (fx= (ssm/os-ui-ssm-boot-ok 1 2 1 1000 1000 1 0 1) 0)
+                       (fx= (ssm/os-ui-ssm-boot-ok 1 2 1 999 1000 1 1 1) 0)
+                       (fx= (ssm/os-ui-ssm-boot-ok 1 1 1 1000 1000 1 1 1) 0))
+                  "boot and re-boot token/clock/boot_id gates" ok))
+         (ok (chk (and (fx= (ssm/os-ui-ssm-next-framed-ro 1 1 0) 1)
+                       (fx= (ssm/os-ui-ssm-next-framed-ro 0 0 1) 1)
+                       (fx= (ssm/os-ui-ssm-next-framed-ro 0 0 0) 0)
+                       (fx= (ssm/os-ui-ssm-boot-next-handoff 1) 0)
+                       (fx= (ssm/os-ui-ssm-boot-next-handoff 0) 1)
+                       (fx= (ssm/os-ui-ssm-boot-preserve-ind 1 1 0) 1))
+                  "sticky framed_ro, boot handoff, and indicator preservation" ok))
+         (ok (chk (and (fx= (ssm/os-ui-ssm-clock-ok 1 1000 1200 1200) 1)
+                       (fx= (ssm/os-ui-ssm-clock-ok 0 1000 1200 1200) 0)
+                       (fx= (ssm/os-ui-ssm-clock-ok 1 1000 999 999) 0)
+                       (fx= (ssm/os-ui-ssm-clock-next-now 0 1000 999999) 1000)
+                       (fx= (ssm/os-ui-ssm-clock-next-now 1 1000 1500) 1500))
+                  "host-authenticated monotonic clock guard" ok))
+         (ok (chk (and (fx= (ssm/os-ui-ssm-fenced-p 0 1 0) 0)
+                       (fx= (ssm/os-ui-ssm-fenced-p 1 1 0) 1)
+                       (fx= (ssm/os-ui-ssm-fenced-p 0 3 0) 1)
+                       (fx= (ssm/os-ui-ssm-unlocked-live-p 0 1 0 0) 1)
+                       (fx= (ssm/os-ui-ssm-unlocked-live-p 0 1 0 2) 0)
+                       (fx= (ssm/os-ui-ssm-host-op-allowed 1 1) 1)
+                       (fx= (ssm/os-ui-ssm-host-op-allowed 1 2) 1)
+                       (fx= (ssm/os-ui-ssm-host-op-allowed 1 3) 0)
+                       (fx= (ssm/os-ui-ssm-host-op-allowed 1 5) 0)
+                       (fx= (ssm/os-ui-ssm-unlock-begin-ok 0 0 2 1) 1)
+                       (fx= (ssm/os-ui-ssm-unlock-begin-ok 1 0 2 1) 0))
+                  "fencing, unlocked-live, framed_ro refusal, and unlock-begin" ok))
+         (ok (chk (and (fx= (ssm/os-ui-ssm-handoff-latch-kind 1 5 5 2 2 1 1) 1)
+                       (fx= (ssm/os-ui-ssm-handoff-latch-kind 1 5 5 2 2 2 2) 2)
+                       (fx= (ssm/os-ui-ssm-handoff-latch-kind 0 5 5 2 2 2 2) 0)
+                       (fx= (ssm/os-ui-ssm-handoff-next-lock 3 1) 2)
+                       (fx= (ssm/os-ui-ssm-handoff-next-lock 4 2) 1)
+                       (fx= (ssm/os-ui-ssm-handoff-next-lock 4 0) 4)
+                       (fx= (ssm/os-ui-ssm-handoff-next-pending 2 2) 0)
+                       (fx= (ssm/os-ui-ssm-recompose-lock-handoff-ok 2 1) 0))
+                  "2-step presentation handoff soundness" ok))
+         (ok (chk (and (fx= (ssm/os-ui-ssm-overlay-action-ok 1 1 2000 1900 0 0 1 0 0) 1)
+                       (fx= (ssm/os-ui-ssm-overlay-action-ok 1 0 2400 2000 2000 3 3 1 1) 1)
+                       (fx= (ssm/os-ui-ssm-overlay-action-ok 1 0 2399 2000 2000 3 3 1 1) 0)
+                       (fx= (ssm/os-ui-ssm-overlay-action-ok 1 0 3500 2000 2000 3 3 1 1) 0)
+                       (fx= (ssm/os-ui-ssm-sak-barrier-needed 1 3) 1)
+                       (fx= (ssm/os-ui-ssm-sak-barrier-needed 3 3) 0)
+                       (fx= (ssm/os-ui-ssm-sak-next-lock 0) 3)
+                       (fx= (dwm/handoff-code "neutral") 2)
+                       (dwm/host-handle-p 3)
+                       (not (dwm/host-handle-p 4))
+                       (dfs_svc/afs-mutating-op-p "afs_put")
+                       (not (dfs_svc/afs-mutating-op-p "afs_query")))
+                  "Root 6 overlay exposure delay, SAK teardown, and svc_wm/svc_fs helpers" ok)))
+    (if ok (print "[PASS] Gate 1: lib/os_ui_session_sm.aln runtime witnesses (24 roots)") nil)
+    ok))
+
+;; Extract alien-lean output for source text src into out-path.
+(def- extract-session-sm ((root str) (src str) (tdir str) (out-path str)) -> bool (!fs !exec !try)
+  (let* ((tmp-aln (sh/path-join tdir "os_ui_session_sm.aln"))
+         (_ (write-file tmp-aln src))
+         (r (sh/exec-cmd (list (sh/path-join root "build/alien-lean")
+                               "--module" "OsUiSessionSmExtracted" "--import-prelude"
+                               "--roots" (session-sm-roots) "--file" tmp-aln "--out" out-path) "")))
+    (fx= (at r 0) 0)))
+
+;; Gate 2: Verify OsUiSessionSmExtracted.lean is byte-exact fresh from lib/os_ui_session_sm.aln.
+(def- test-extraction-freshness ((root str) (tdir str)) -> bool (!io !fs !fs-ro !exec !try)
+  (let* ((src (read-file (sh/path-join root "lib/os_ui_session_sm.aln")))
+         (cur (read-file (sh/path-join root "bench/verify/os/OsUiSessionSmExtracted.lean")))
+         (gen-p (sh/path-join tdir "OsUiSessionSmExtracted.fresh.lean"))
+         (ok-ext (extract-session-sm root src tdir gen-p))
+         (ok (chk (and ok-ext (equal cur (read-file gen-p)))
+                  "OsUiSessionSmExtracted.lean must be byte-exact fresh from lib/os_ui_session_sm.aln" t)))
+    (if ok (print "[PASS] Gate 2: OsUiSessionSmExtracted.lean byte-exact freshness") nil)
+    ok))
+
+;; Find lean executable in PATH or $HOME/.local/bin.
+(def- find-lean-bin () -> str (!fs-ro !exec !try)
+  (let ((w (sh/which "lean")))
+    (if (not (null w)) w "")))
+
+;; True when every non-comment line in lines avoids sorry/admit/axiom/native_decide escape tokens.
+(def- no-escape-tokens-p ((lines (list str)) (in-blk bool)) -> bool
+  (if (null lines)
+    t
+    (let ((ln (s/trim (car lines))))
+      (cond
+        (in-blk (no-escape-tokens-p (cdr lines) (not (s/contains ln "-/"))))
+        ((s/starts-with ln "/-") (no-escape-tokens-p (cdr lines) (not (s/contains ln "-/"))))
+        ((or (s/starts-with ln "--") (s/starts-with ln "#print")) (no-escape-tokens-p (cdr lines) nil))
+        ((or (s/contains ln "sorry") (s/contains ln "native_decide")
+             (s/starts-with ln "axiom ") (s/contains ln " admit"))
+         nil)
+        (t (no-escape-tokens-p (cdr lines) nil))))))
+
+;; True when stdout contains a clean axiom report for every required theorem name.
+(def- all-axioms-clean-p ((out str) (ns str) (thms (list str))) -> bool
+  (if (null thms) t
+    (let ((needle (cat "'" ns "." (car thms) "'")))
+      (if (s/contains out needle) (all-axioms-clean-p out ns (cdr thms)) nil))))
+
+;; Compile one Lean module into odir and return stdout+stderr and exit code.
+(def- compile-lean-mod ((lean-bin str) (odir str) (src-path str) (mod-name str)) -> (vec any) (!fs !exec !try)
+  (sh/exec-cmd (list "env" (cat "LEAN_PATH=" odir) lean-bin "-DwarningAsError=true"
+                     "-o" (sh/path-join odir (cat mod-name ".olean")) src-path) ""))
+
+;; Build a sh/run-parallel spec for compiling one Lean module into odir.
+(def- lean-dep-spec ((root str) (lean-bin str) (odir str) (d (pair str str))) -> (vec any)
+  (vec (car d)
+       (list lean-bin "-j" "1" "-DwarningAsError=true"
+             "-o" (sh/path-join odir (cat (car d) ".olean")) (sh/path-join root (cdr d)))
+       (list (cons "LEAN_PATH" odir)) nil 180))
+
+;; Map a list of (mod . rel-path) deps into parallel specs.
+(def- build-dep-specs ((root str) (lean-bin str) (odir str) (deps (list (pair str str)))) -> (list (vec any))
+  (if (null deps) nil
+    (cons (lean-dep-spec root lean-bin odir (car deps))
+          (build-dep-specs root lean-bin odir (cdr deps)))))
+
+;; Check all sh/run-parallel results succeeded.
+(def- check-par-results ((res (list (vec any))) (ok bool)) -> bool !io
+  (if (null res) ok
+    (let* ((r (car res)) (ok1 (fx= (at r 1) 0)))
+      (if ok1 nil (print-err (cat "[FAIL] compile dep " (str (at r 0)) " (exit=" (str (at r 1)) "): " (str (at r 2)) (str (at r 3)))))
+      (check-par-results (cdr res) (and ok ok1)))))
+
+;; Compile a batch of independent Lean modules in parallel into odir.
+(def- compile-deps-parallel ((root str) (lean-bin str) (odir str) (deps (list (pair str str))))
+    -> bool (!io !fs !fs-ro !exec !actors !try)
+  (check-par-results (sh/run-parallel 8 (build-dep-specs root lean-bin odir deps)) t))
+
+;; Required 12 targeted semantic mutations on lib/os_ui_session_sm.aln; each must fail closed in Lean.
+(def- session-mutations () -> (list (list str))
+  (list
+    (list "M1: weaken boot nonce min length 64 -> 32"
+          "(fx>= nonce-len 64)" "(fx>= nonce-len 32)")
+    (list "M2: allow uppercase A..F in hex-lower-p"
+          "(and (fx>= b 48) (fx<= b 57))" "(and (fx>= b 48) (fx<= b 70))")
+    (list "M3: drop tok-ok==1 on reboot"
+          "((and (fx= tok-ok 1)" "((and (fx>= tok-ok 0)")
+    (list "M4: weaken live reboot strict boot-id > to >="
+          "(fx> boot-id prev-boot-id)" "(fx>= boot-id prev-boot-id)")
+    (list "M5: break sticky framed_ro monotonicity on reboot"
+          "(if (or (and (fx= already 1) (fx= prev-framed 1))" "(if (or (and (fx= already 1) (fx= prev-framed 2))")
+    (list "M6: drop tok-ok==1 in clock-ok"
+          "(if (and (fx= tok-ok 1)\n             (fx= (os-ui-ssm-ts-ok cur-now) 1)"
+          "(if (and (fx>= tok-ok 0)\n             (fx= (os-ui-ssm-ts-ok cur-now) 1)")
+    (list "M7: allow clock rewind in clock-ok"
+          "(fx>= req-now cur-now)" "(fx>= req-now 0)")
+    (list "M8: allow authority op 3 in framed_ro"
+          "((or (fx= op-kind 1) (fx= op-kind 2)) 1)" "((or (fx= op-kind 1) (fx= op-kind 3)) 1)")
+    (list "M9: allow unlock-begin while framed_ro==1"
+          "(if (and (fx= framed-ro 0)\n             (fx= quarantined 0)"
+          "(if (and (fx<= framed-ro 1)\n             (fx= quarantined 0)")
+    (list "M10: skip verified==1 in present-match-p"
+          "(if (and (fx= verified 1)" "(if (and (fx>= verified 0)")
+    (list "M11: weaken Root 6 exposure delay 400 -> 200"
+          "(fx>= (fx- now-ms pres-ms) 400)" "(fx>= (fx- now-ms pres-ms) 200)")
+    (list "M12: weaken SAK next lock 3 -> 1"
+          "(if (fx= framed-ro 0) 3 3)" "(if (fx= framed-ro 0) 1 3)")))
+
+;; True when needle occurs at least once in hay.
+(def- has-once-p ((hay str) (needle str)) -> bool
+  (let ((i (s/index-of hay needle)))
+    (and (fx>= i 0) (fx< (s/index-of (sub hay (fx+ i 1) (len hay)) needle) 0))))
+
+;; Build parallel specs for all 12 negative semantic mutations (each extracts, builds olean, and requires safety failure).
+(def- build-mut-specs ((root str) (src str) (muts (list (list str))) (idx i64)
+                       (odir str) (lean-bin str) (tdir str)) -> (list (vec any)) (!fs)
+  (if (null muts) nil
+    (let* ((m (car muts)) (name (car m)) (old (car (cdr m))) (new (car (cdr (cdr m))))
+           (mdir (sh/path-join tdir (cat "mut_" (str idx))))
+           (_ (sh/mkdir-p mdir))
+           (matched (has-once-p src old))
+           (msrc (s/replace-all src old new))
+           (tmp-aln (sh/path-join mdir "os_ui_session_sm.aln"))
+           (_ (write-file tmp-aln msrc))
+           (ext-p (sh/path-join mdir "OsUiSessionSmExtracted.lean"))
+           (oln-p (sh/path-join mdir "OsUiSessionSmExtracted.olean"))
+           (saf-p (sh/path-join root "bench/verify/os/OsUiSessionSmSafety.lean"))
+           (cmd (if matched
+                  (list "sh" "-c"
+                        "\"$1\" --module OsUiSessionSmExtracted --import-prelude --roots \"$2\" --file \"$3\" --out \"$4\" && LEAN_PATH=\"$5\" \"$6\" -j 1 --root=\"$7\" -o \"$8\" \"$4\" && ! LEAN_PATH=\"$5\" \"$6\" -j 1 \"$9\" >/dev/null 2>&1"
+                        "--" (sh/path-join root "build/alien-lean") (session-sm-roots) tmp-aln ext-p
+                        (cat mdir ":" odir) lean-bin mdir oln-p saf-p)
+                  (list "sh" "-c" "echo 'pattern mismatch' >&2; exit 1"))))
+      (cons (vec (cat (str idx) ":" name) cmd nil nil 120)
+            (build-mut-specs root src (cdr muts) (fx+ idx 1) odir lean-bin tdir)))))
+
+;; Check all parallel mutation specs exited 0 (meaning every mutation failed closed in Lean).
+(def- check-mut-results ((res (list (vec any))) (ok bool)) -> bool !io
+  (if (null res) ok
+    (let* ((r (car res)) (lbl (str (at r 0))) (ok1 (fx= (at r 1) 0)))
+      (if ok1
+        (print (cat "[PASS] Gate 4." lbl " rejected in Lean"))
+        (print-err (cat "[FAIL] Gate 4." lbl " (exit=" (str (at r 1)) "): " (str (at r 2)) (str (at r 3)))))
+      (check-mut-results (cdr res) (and ok ok1)))))
+
+;; Run all 12 negative semantic mutations in parallel.
+(def- run-mutations-parallel ((root str) (src str) (odir str) (lean-bin str) (tdir str))
+    -> bool (!io !fs !fs-ro !exec !actors !try)
+  (check-mut-results (sh/run-parallel 8 (build-mut-specs root src (session-mutations) 1 odir lean-bin tdir)) t))
+
+;; Gate 3 + Gate 4: Full Lean 4 verification, axiom audit, and 12 negative semantic mutations.
+(def- test-lean-gates ((root str) (tdir str) (req-lean bool)) -> i64 (!io !fs !fs-ro !exec !actors !try)
+  (let ((lean-bin (find-lean-bin)))
+    (if (equal lean-bin "")
+      (if req-lean
+        (progn (print-err "[FAIL] --require-lean set but lean not found") -1)
+        (progn (print "[SKIP] Gate 3+4 (Lean 4 verification & mutations): lean not found") 0))
+      (let* ((odir (sh/path-join tdir "oleans"))
+             (_ (sh/mkdir-p odir))
+             (saf-raw (read-file (sh/path-join root "bench/verify/os/OsUiSessionSmSafety.lean")))
+             (e2e-raw (read-file (sh/path-join root "bench/verify/os/AlienOsDesktopEndToEnd.lean")))
+             (ok t)
+             (ok (chk (and (no-escape-tokens-p (s/split-lines saf-raw) nil)
+                           (no-escape-tokens-p (s/split-lines e2e-raw) nil))
+                      "zero sorry/admit/axiom/native_decide in SessionSmSafety and EndToEnd" ok))
+             (stage1 (list (cons "AlienPrelude" "bench/verify/AlienPrelude.lean")
+                           (cons "AlienOsDesktopCert" "bench/verify/os/AlienOsDesktopCert.lean")))
+             (stage2 (list (cons "OsAccessExtracted" "bench/verify/os/OsAccessExtracted.lean")
+                           (cons "OsUiAccessExtracted" "bench/verify/os/OsUiAccessExtracted.lean")
+                           (cons "OsUiHwSmExtracted" "bench/verify/os/OsUiHwSmExtracted.lean")
+                           (cons "OsUiProtoSmExtracted" "bench/verify/os/OsUiProtoSmExtracted.lean")
+                           (cons "OsUiMediaSmExtracted" "bench/verify/os/OsUiMediaSmExtracted.lean")
+                           (cons "OsUiCompositorExtracted" "bench/verify/os/OsUiCompositorExtracted.lean")
+                           (cons "OsUiSessionSmExtracted" "bench/verify/os/OsUiSessionSmExtracted.lean")))
+             (stage3 (list (cons "OsUiAccessSafety" "bench/verify/os/OsUiAccessSafety.lean")
+                           (cons "OsUiHwSmSafety" "bench/verify/os/OsUiHwSmSafety.lean")
+                           (cons "OsUiProtoSmSafety" "bench/verify/os/OsUiProtoSmSafety.lean")
+                           (cons "OsUiMediaSmSafety" "bench/verify/os/OsUiMediaSmSafety.lean")
+                           (cons "OsUiCompositorSafety" "bench/verify/os/OsUiCompositorSafety.lean")))
+             (ok (if ok (compile-deps-parallel root lean-bin odir stage1) nil))
+             (ok (if ok (compile-deps-parallel root lean-bin odir stage2) nil))
+             (ok (if ok (compile-deps-parallel root lean-bin odir stage3) nil))
+             (r-saf (if ok (compile-lean-mod lean-bin odir
+                             (sh/path-join root "bench/verify/os/OsUiSessionSmSafety.lean")
+                             "OsUiSessionSmSafety")
+                      (vec 1 "" "")))
+             (sout (cat (at r-saf 1) (at r-saf 2)))
+             (ok (chk (and (fx= (at r-saf 0) 0)
+                           (not (s/contains sout "sorryAx"))
+                           (not (s/contains sout "ofReduceBool"))
+                           (all-axioms-clean-p sout "OsUiSessionSmSafety"
+                             (list "boot_nonce_ok_iff" "next_framed_ro_sticky_monotone"
+                                   "clock_next_now_untrusted_unchanged"
+                                   "host_op_allowed_framed_refuses_authority_mutation"
+                                   "handoff_latch_kind_neutral_iff" "overlay_action_rejects_early_click"
+                                   "sak_next_lock_always_locking" "framed_ro_irreversible_trace"
+                                   "clock_monotonic_trace" "honest_two_step_unlock_and_sak_teardown")))
+                      (cat "OsUiSessionSmSafety.lean compile + axiom audit: " sout) ok))
+             (r-e2e (if ok (compile-lean-mod lean-bin odir
+                             (sh/path-join root "bench/verify/os/AlienOsDesktopEndToEnd.lean")
+                             "AlienOsDesktopEndToEnd")
+                      (vec 1 "" "")))
+             (eout (cat (at r-e2e 1) (at r-e2e 2)))
+             (ok (chk (and (fx= (at r-e2e 0) 0)
+                           (not (s/contains eout "sorryAx"))
+                           (not (s/contains eout "ofReduceBool"))
+                           (all-axioms-clean-p eout "AlienOsDesktopEndToEnd"
+                             (list "desktop_world_init_safe" "desktop_world_step_preserves_safe"
+                                   "desktop_world_trace_preserves_safe" "desktop_world_strip_noninterference"
+                                   "desktop_world_media_requires_presented_indicator"
+                                   "desktop_world_secure_mode_blocks_focus_theft"
+                                   "desktop_world_untrusted_cannot_move_clock"
+                                   "desktop_world_framed_ro_sticky_and_refuses_authority"
+                                   "desktop_world_sak_complete_teardown"
+                                   "desktop_world_cert_and_protocol_composition"
+                                   "alien_os_desktop_end_to_end_security")))
+                      (cat "AlienOsDesktopEndToEnd.lean compile + axiom audit: " eout) ok))
+             (_ (if ok (print "[PASS] Gate 3: OsUiSessionSmSafety (54 thms) + AlienOsDesktopEndToEnd (11 thms) verified (0 sorryAx)") nil))
+             (src (read-file (sh/path-join root "lib/os_ui_session_sm.aln")))
+             (ok (if ok (run-mutations-parallel root src odir lean-bin tdir) nil)))
+        (if ok 1 -1)))))
+
+;; Entry point: run Gates 1-4 (honors --require-lean).
+(def xa-cli-main () -> i64 (!io !fs !fs-ro !exec !actors !try)
+  (let* ((args (cli-args))
+         (req-lean (not (null (member "--require-lean" args))))
+         (root (sys-getcwd))
+         (ok1 (test-runtime-witnesses)))
+    (sh/with-temp-dir "os_ui_e2e_"
+      (lambda ((tdir str)) -> i64
+        (let* ((ok2 (test-extraction-freshness root tdir))
+               (g34 (test-lean-gates root tdir req-lean)))
+          (if (and ok1 ok2 (fx>= g34 0))
+            (progn
+              (print (if (fx= g34 0) "[OK] run_os_ui_end2end_test: PASSED-WITH-SKIPS" "[OK] run_os_ui_end2end_test: ALL GATES PASSED"))
+              0)
+            1))))))

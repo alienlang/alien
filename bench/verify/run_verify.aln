@@ -3619,6 +3619,10 @@
     (vec "OsUiCompositorExtracted" 'extracted "bench/verify/os/OsUiCompositorExtracted.lean" "lib/os_ui_comp_sm.aln"
          (rv-os-ui-comp-sm-roots))
     (vec "OsUiCompositorSafety" 'proof "bench/verify/os/OsUiCompositorSafety.lean" nil nil)
+    (vec "OsUiSessionSmExtracted" 'extracted "bench/verify/os/OsUiSessionSmExtracted.lean" "lib/os_ui_session_sm.aln"
+         (rv-os-ui-session-sm-roots))
+    (vec "OsUiSessionSmSafety" 'proof "bench/verify/os/OsUiSessionSmSafety.lean" nil nil)
+    (vec "AlienOsDesktopEndToEnd" 'proof "bench/verify/os/AlienOsDesktopEndToEnd.lean" nil nil)
     (vec "OsNetAccessExtracted" 'extracted "bench/verify/os/OsNetAccessExtracted.lean" "lib/os_net_access.aln"
          (rv-os-net-access-roots))
     (vec "OsNetAccessSafety" 'proof "bench/verify/os/OsNetAccessSafety.lean" nil nil)
@@ -3785,6 +3789,21 @@
        "os_ui_comp_sm/os-ui-comp-pixel-in-strip-p,os_ui_comp_sm/os-ui-comp-rect-disjoint-strip-p,"
        "os_ui_comp_sm/os-ui-comp-surface-paint-allowed-p,os_ui_comp_sm/os-ui-comp-point-in-rect-p,"
        "os_ui_comp_sm/os-ui-comp-hit-owner,os_ui_comp_sm/os-ui-comp-paint-owner"))
+
+;; alien-lean roots of OsUiSessionSmExtracted: the 24 pure session/boot/clock/handoff/overlay/SAK roots of lib/os_ui_session_sm.aln.
+(def rv-os-ui-session-sm-roots ()
+  (cat "os_ui_session_sm/os-ui-ssm-id-ok,os_ui_session_sm/os-ui-ssm-ts-ok,"
+       "os_ui_session_sm/os-ui-ssm-flag-p,os_ui_session_sm/os-ui-ssm-hex-lower-p,"
+       "os_ui_session_sm/os-ui-ssm-host-handle-ok,os_ui_session_sm/os-ui-ssm-boot-nonce-ok,"
+       "os_ui_session_sm/os-ui-ssm-boot-ok,os_ui_session_sm/os-ui-ssm-next-framed-ro,"
+       "os_ui_session_sm/os-ui-ssm-boot-next-handoff,os_ui_session_sm/os-ui-ssm-boot-preserve-ind,"
+       "os_ui_session_sm/os-ui-ssm-clock-ok,os_ui_session_sm/os-ui-ssm-clock-next-now,"
+       "os_ui_session_sm/os-ui-ssm-fenced-p,os_ui_session_sm/os-ui-ssm-unlocked-live-p,"
+       "os_ui_session_sm/os-ui-ssm-host-op-allowed,os_ui_session_sm/os-ui-ssm-unlock-begin-ok,"
+       "os_ui_session_sm/os-ui-ssm-present-match-p,os_ui_session_sm/os-ui-ssm-handoff-latch-kind,"
+       "os_ui_session_sm/os-ui-ssm-handoff-next-lock,os_ui_session_sm/os-ui-ssm-handoff-next-pending,"
+       "os_ui_session_sm/os-ui-ssm-recompose-lock-handoff-ok,os_ui_session_sm/os-ui-ssm-overlay-action-ok,"
+       "os_ui_session_sm/os-ui-ssm-sak-barrier-needed,os_ui_session_sm/os-ui-ssm-sak-next-lock"))
 
 ;; alien-lean roots of OsNetAccessExtracted: all 44 pure functions of the zero-import AlienNet decision kernel
 ;; lib/os_net_access.aln (docs/ALIEN-OS-NETWORKING-DESIGN.md Section 3.3), extracted from the whole module.
@@ -9012,6 +9031,51 @@
           "hit_owner_top_wins_over_bottom" "hit_owner_hidden_top_falls_through_to_bottom"
           "hit_owner_miss_both_returns_tcb" "hit_owner_strip_overrides_even_covering_untrusted_windows")))
 
+;; Required qualified theorem names for OsUiSessionSmSafety.lean (54 public session/boot/clock/handoff/SAK theorems).
+(def rv-os-ui-session-sm-required ()
+  (rv-prefix-names "OsUiSessionSmSafety."
+    (list "id_ok_iff" "ts_ok_iff" "flag_p_iff" "hex_lower_p_iff" "hex_lower_rejects_uppercase"
+          "host_handle_ok_requires_id_and_odd" "host_handle_rejects_zero_or_neg"
+          "boot_nonce_ok_iff" "boot_nonce_rejects_short" "boot_nonce_rejects_non_hex_or_constant"
+          "boot_ok_fresh_iff" "boot_ok_reboot_requires_token_and_monotonic_clock"
+          "boot_ok_reboot_live_requires_strict_boot_id" "boot_ok_rejects_bad_nonce"
+          "next_framed_ro_sticky_monotone" "next_framed_ro_latches_on_req"
+          "boot_next_handoff_none_when_framed" "boot_next_handoff_lock_when_unframed"
+          "boot_preserve_ind_sticky_on_reboot" "clock_ok_iff"
+          "clock_ok_rejects_untrusted_envelope" "clock_ok_rejects_rewind"
+          "clock_next_now_monotonic" "clock_next_now_untrusted_unchanged"
+          "clock_next_now_advances_when_valid" "fenced_p_iff"
+          "fenced_when_framed_locked_or_quarantined" "unlocked_live_p_iff"
+          "unlocked_live_requires_unfenced_and_no_handoff"
+          "host_op_allowed_framed_refuses_authority_mutation"
+          "host_op_allowed_framed_permits_visibility_and_present"
+          "host_op_allowed_unframed_permits_all_valid" "unlock_begin_ok_iff"
+          "unlock_begin_refuses_framed_or_quarantined_or_unready" "present_match_p_iff"
+          "handoff_latch_kind_lock_iff" "handoff_latch_kind_neutral_iff"
+          "handoff_latch_rejects_unverified_or_mismatched"
+          "handoff_next_lock_locking_to_locked" "handoff_next_lock_unlocking_to_unlocked"
+          "handoff_next_lock_no_shortcut_without_latch" "handoff_next_pending_clears_on_match"
+          "recompose_refuses_lock_handoff_during_neutral"
+          "overlay_action_cancel_allowed_when_active"
+          "overlay_action_positive_requires_400ms_and_match" "overlay_action_rejects_early_click"
+          "overlay_action_rejects_scheduling_gap" "overlay_action_rejects_mismatched_epoch_or_gen"
+          "sak_barrier_needed_iff" "sak_next_lock_always_locking"
+          "sak_transition_triggers_barrier_from_unlocked" "framed_ro_irreversible_trace"
+          "clock_monotonic_trace" "honest_two_step_unlock_and_sak_teardown")))
+
+;; Required qualified theorem names for AlienOsDesktopEndToEnd.lean (11 composed end-to-end desktop security theorems).
+(def rv-os-ui-end2end-required ()
+  (rv-prefix-names "AlienOsDesktopEndToEnd."
+    (list "desktop_world_init_safe" "desktop_world_step_preserves_safe"
+          "desktop_world_trace_preserves_safe" "desktop_world_strip_noninterference"
+          "desktop_world_media_requires_presented_indicator"
+          "desktop_world_secure_mode_blocks_focus_theft"
+          "desktop_world_untrusted_cannot_move_clock"
+          "desktop_world_framed_ro_sticky_and_refuses_authority"
+          "desktop_world_sak_complete_teardown"
+          "desktop_world_cert_and_protocol_composition"
+          "alien_os_desktop_end_to_end_security")))
+
 ;; Required qualified theorem names for AlienOsAccessCert.lean.
 (def rv-alienfs-cert-required ()
   (rv-prefix-names "AlienOsAccessCert."
@@ -9281,6 +9345,13 @@
     ((equal label "OsUiMediaSmSafety.lean") (list "Init" "AlienPrelude" "OsUiMediaSmExtracted"))
     ((equal label "OsUiCompositorExtracted.lean") (list "Init" "AlienPrelude"))
     ((equal label "OsUiCompositorSafety.lean") (list "Init" "AlienPrelude" "OsUiCompositorExtracted"))
+    ((equal label "OsUiSessionSmExtracted.lean") (list "Init" "AlienPrelude"))
+    ((equal label "OsUiSessionSmSafety.lean") (list "Init" "AlienPrelude" "OsUiSessionSmExtracted"))
+    ((equal label "AlienOsDesktopEndToEnd.lean")
+     (list "Init" "AlienPrelude" "AlienOsDesktopCert" "OsUiAccessExtracted" "OsUiAccessSafety"
+           "OsUiHwSmExtracted" "OsUiHwSmSafety" "OsUiProtoSmExtracted" "OsUiProtoSmSafety"
+           "OsUiMediaSmExtracted" "OsUiMediaSmSafety" "OsUiCompositorExtracted" "OsUiCompositorSafety"
+           "OsUiSessionSmExtracted" "OsUiSessionSmSafety"))
     ((equal label "OsNetAccessExtracted.lean") (list "Init" "AlienPrelude"))
     ((equal label "OsNetAccessSafety.lean") (list "Init" "AlienPrelude" "OsNetAccessExtracted"))
     ((equal label "OsNetAccessObligations.lean") (list "Init" "AlienPrelude" "OsNetAccessExtracted" "OsNetAccessSafety"))
@@ -10340,6 +10411,8 @@
     ((equal label "OsUiProtoSmSafety.lean") (rv-os-ui-proto-sm-required))
     ((equal label "OsUiMediaSmSafety.lean") (rv-os-ui-media-sm-required))
     ((equal label "OsUiCompositorSafety.lean") (rv-os-ui-comp-sm-required))
+    ((equal label "OsUiSessionSmSafety.lean") (rv-os-ui-session-sm-required))
+    ((equal label "AlienOsDesktopEndToEnd.lean") (rv-os-ui-end2end-required))
     ((equal label "OsBootCtlSafety.lean")
      (rv-prefix-names "OsBootCtlSafety."
        (list "ctl_mirror_both_invalid" "ctl_mirror_only_a_valid" "ctl_mirror_only_b_valid"
