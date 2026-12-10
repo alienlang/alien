@@ -16,19 +16,19 @@
 
 ## Built-In Node and Workload Catalog
 
-- **Core (Wave 1, `lib/audio_rt/graph.aln`, `lower.aln`, `kernels_w1.aln`)**: gain, mix, pan, DC blocker, one-pole smoother, TDF-II biquad with dual-instance crossfade bank updates (`W1`), topology-preserving state-variable filter (`W2`), integer and fractional delay lines with graph-level delayed feedback cycles.
-- **Synthesis and Dynamics (Wave 2, `nodes_synth.aln`, `nodes_dyn.aln`, `voice_alloc.aln`, `kernels_w2.aln`)**: PolyBLEP saw/square, triangle, polynomial sine, xorshift32 noise, 4-stage ADSR, Padé tanh waveshaper, 64-voice SIMD128 polyphonic synth (`W3`), lookahead dB-domain compressor + brickwall peak limiter (`W6`), and binary64 peak/RMS meter.
-- **Spectral and Reverb (Wave 4, `nodes_fft.aln`, `nodes_spectral.aln`, `nodes_reverb.aln`, `kernels_w4.aln`)**:
+- **Core (`lib/audio_rt/graph.aln`, `lower.aln`, `kernels_w1.aln`)**: gain, mix, pan, DC blocker, one-pole smoother, TDF-II biquad with dual-instance crossfade bank updates (`W1`), topology-preserving state-variable filter (`W2`), integer and fractional delay lines with graph-level delayed feedback cycles.
+- **Synthesis and Dynamics (`nodes_synth.aln`, `nodes_dyn.aln`, `voice_alloc.aln`, `kernels_w2.aln`)**: PolyBLEP saw/square, triangle, polynomial sine, xorshift32 noise, 4-stage ADSR, Padé tanh waveshaper, 64-voice SIMD128 polyphonic synth (`W3`), lookahead dB-domain compressor + brickwall peak limiter (`W6`), and binary64 peak/RMS meter.
+- **Spectral and Reverb (`nodes_fft.aln`, `nodes_spectral.aln`, `nodes_reverb.aln`, `kernels_w4.aln`)**:
   - Mixed-radix SIMD128 FFT/IFFT for all power-of-two lengths `64..4096` (radix-4 stages plus at most one radix-2 stage, precomputed `KConst` twiddles and permutations, verified against `lib/fft.aln` in `f64`).
   - 50% overlap-add periodic sqrt-Hann STFT (`< 1e-5` COLA reconstruction error).
-  - `W4`: 1.0 s stereo uniformly partitioned convolution reverb (`48 kHz`, `375 x 128`-frame partitions, `latency_frames = 128`, 2-in-1 stereo 256-pt FFT/IFFT, transposed `[j][slot]` FDL with 4 live `TF32x4` register accumulators, `< 2e-5` error vs `lib/dsp_spectral.aln`).
+  - `W4`: 1.0 s stereo uniformly partitioned convolution reverb (`48 kHz`, `375 x 128`-frame partitions, `latency_frames = 128`, 2-in-1 stereo 256-pt FFT/IFFT, transposed `[j][slot]` FDL with 4 live `TF32x4` register accumulators, `< 2e-5` error vs `lib/dsp_spectral.aln`), available both with static baked IR (`w4-conv-reverb`) and runtime `KTable` IR upload (`w4-conv-reverb-dynamic`, `14.4 KB` `.wasm`, `26.5 KB` arm64 Mach-O).
   - Streaming log-mel filterbank (`512`-pt FFT, arbitrary `hop >= n_mels` including 10 ms `hop = 160` @ 16 kHz, `< 1e-6` active-band parity vs `lib/dsp_spectral.aln`).
   - `W5`: Stereo Freeverb algorithmic reverb (16 damped combs + 8 series allpasses, matching JUCE `Reverb` 48 kHz tuning) and `W10a` music chain (64-voice synth + SVF -> Freeverb -> lookahead limiter).
-- **Voice Processing (Waves 4 & 5, `nodes_vad*.aln`, `nodes_ns*.aln`, `nodes_agc.aln`, `nodes_aec.aln`, `kernels_w5.aln`)**:
+- **Voice Processing (`nodes_vad*.aln`, `nodes_ns*.aln`, `nodes_agc.aln`, `nodes_aec.aln`, `kernels_w5.aln`)**:
   - `W7` WebRTC VAD port (`lib/audio_rt/nodes_vad.aln`, `nodes_vad_resamp.aln`): 100.00% bit-exact frame-decision agreement across 6,400 frames (all 4 rates `8/16/32/48 kHz` x all 4 modes `0..3`) against upstream `webrtc-audio-processing 1.3`.
   - `W8` WebRTC NoiseSuppressor + 32 kHz 2-band QMF & 48 kHz 3-band polyphase DCT filter bank (`nodes_ns*.aln`): `88.10-119.03 dB` difference SNR across all 12 rate/level configs (`16/32/48 kHz` x `6/12/18/21 dB`, threshold `>= 60 dB`).
   - WebRTC AGC2 components (`nodes_agc.aln`): `NoiseLevelEstimator`, `AdaptiveModeLevelEstimator`, `SaturationProtector`, `AdaptiveDigitalGainApplier`, and `Limiter`, achieving `105.10-106.94 dB` difference SNR across `16/32/48 kHz` (threshold `>= 60 dB`).
-  - `W9` Full-duplex PFDAF Acoustic Echo Canceller (`nodes_aec.aln`): 12-partition overlap-save NLMS with partition-0 causal projection, Benesty NCC double-talk detector, capture-validity freeze, and unity-bypass Wiener residual echo suppressor (`27.11 dB` far-end ERLE, `27.18 dB` double-talk SI-SDR).
+  - `W9` Full-duplex PFDAF Acoustic Echo Canceller (`nodes_aec.aln`): 12-partition overlap-save NLMS with rotating 2-in-1 stereo causal projection (partition 0 every update paired with round-robin tail partitions `1..11` at zero extra FFT cost), Benesty NCC double-talk detector with persistent multi-block echo-path-change divergence recovery, capture-validity freeze, and unity-bypass Wiener residual echo suppressor (`46.33 dB` far-end ERLE, `29.12 dB` double-talk SI-SDR, `30.28 dB` / `20.51 dB` recovery on 1x and `+10 dB` shifted echo paths).
   - `W10b` Voice Component Chain (`kernels_w5.aln`): 10 ms `VAD + NS + AGC2` at 16, 32, and 48 kHz.
   - Upstream BSD-3-Clause licenses and WebRTC PATENTS grant are retained verbatim in [`lib/audio_rt/THIRD_PARTY_NOTICES.md`](../lib/audio_rt/THIRD_PARTY_NOTICES.md).
 
@@ -71,12 +71,13 @@ build/alien-run --lib-dir lib examples/audio_rt/emit_kernel.aln --kernel w6_comp
   - `W2 svf16`: `0.98 us` direct NEON (`2,709x` RT, `2.10x` faster than JUCE 8.0.6 `2.06 us`, `1.35x` faster than C++ scalar).
   - `W6 comp_lim`: `3.64 us` direct NEON (`733x` RT, `1.30x` faster than JUCE 8.0.6 `4.75 us`).
   - `W3 synth64`: `27.00 us` direct NEON (`98.8x` RT, Mach-O `15,296 B`).
-- **Wave 4/5 Spectral & Voice highlights (`bench/audio_rt/results_w45.json`, `[LINUX]` C11 / `[ENGINE]` Node V8 `wasm32`)**:
-  - `W8 NS 16 kHz`: `4.80 us` Alien C11 (`2,085x` RT, `1.10x` faster than WebRTC 1.3 `5.29 us`; `10.52 us` in `wasm32`).
-  - `W10b Voice 16 kHz`: `8.29 us` Alien C11 (`1,206x` RT) vs WebRTC 1.3 `8.34 us` (parity; `38.59 us` in `wasm32`).
-  - `W4 1s Stereo Conv`: `38.05 us` Alien C11 (`70.1x` RT) and `41.20 us` in direct `wasm32` SIMD128 (`64.7x` RT).
-  - `W5 Stereo Freeverb`: `18.37 us` Alien C11 (`145x` RT) and `18.69 us` in `7.7 KB` direct `wasm32` (`143x` RT).
-  - `W9 AEC 16 kHz`: `3.89 us` Alien C11 (`2,059x` RT) and `7.30 us` in `31.9 KB` direct `wasm32` (`1,096x` RT).
+- **Spectral & Voice highlights (`bench/audio_rt/results_w45.json`, interleaved `[LINUX]` C11 vs WebRTC `1.3` `-O3` / `[ENGINE]` Node V8 `wasm32`)**:
+  - `W7 VAD 16 / 48 kHz`: `0.98 us` vs WebRTC `0.99 us` (`1.01x` faster, `10,204x` RT) and `3.43 us` vs WebRTC `4.37 us` (`1.27x` faster, `2,916x` RT); `1.49 / 7.05 us` in `15.0 / 17.5 KB` direct `wasm32`.
+  - `W8 NS 16 / 48 kHz`: `4.39 us` vs WebRTC `5.62 us` (`1.28x` faster, `2,278x` RT; `4.63 us` in `wasm32`, also faster than native WebRTC) and `8.74 us` vs WebRTC `12.91 us` (`1.48x` faster, `1,144x` RT; `17.92 us` in `wasm32`).
+  - `W10b Voice 16 / 48 kHz`: `7.17 us` vs WebRTC `9.42 us` (`1.31x` faster, `1,395x` RT; `6.98 us` in `wasm32`) and `15.95 us` vs WebRTC `25.00 us` (`1.57x` faster, `627x` RT; `24.39 us` in `wasm32`, 128-frame LCM `4.27 us` mean / `18.27 us` p99).
+  - `W4 1s Stereo Conv`: `37.54 us` Alien C11 (`71.0x` RT) and `34.47 us` in direct `wasm32` SIMD128 (`77.4x` RT); dynamic `KTable` variant runs at `37.22 / 34.33 us` in a `14.4 KB` `.wasm` (`56x` smaller) and `26.5 KB` arm64 Mach-O (`31x` smaller).
+  - `W5 Stereo Freeverb`: `3.18 us` Alien C11 (`839x` RT) and `3.24 us` in `6.0 KB` direct `wasm32` (`823x` RT).
+  - `W9 AEC 16 kHz`: `6.22 us` Alien C11 (`1,286x` RT) and `5.26 us` in `29.9 KB` direct `wasm32` (`1,521x` RT), achieving `46.33 dB` far-end ERLE and `29.12 dB` double-talk SI-SDR.
 
 ## Running Tests and Verification
 
