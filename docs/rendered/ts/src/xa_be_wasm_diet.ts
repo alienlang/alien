@@ -1,4 +1,4 @@
-// [Alien pure view (ts) | 109 fns, 0 structs | 0 effectful]
+// [Alien pure view (ts) | 110 fns, 0 structs | 0 effectful]
 // integer model: every Alien integer is a BigInt (123n; exact, arbitrary precision); f64 values are Numbers;
 // mixing the two throws TypeError as in Alien. String(x) prints an integer without the n suffix.
 // Alien semantics helpers used below
@@ -5995,21 +5995,116 @@ function xaBeWasmRootFns(fns: unknown, dm: unknown, acc: unknown): unknown {
   }
 }
 
-/** True when every symbol in `ks` is either in `own-alias`, a non-allocating `rt_wasm_*` stub, or a static runtime data cell. */
+/**
+ * True when `s` is a built-in Wasm32 backend intrinsic or unconditionally emitted Wasm static data cell (safe on the
+ * zero-portable fast path without overlaying `xa-be-wasm-rt-diet-overrides-for`).
+ */
+// local
+function xaBeWasmFastBuiltinP(s: unknown): unknown {
+  return (
+    al_equal(s, "rt_wasm_memory_size") ||
+    (
+      al_equal(s, "rt_wasm_memory_grow") ||
+      (
+        al_equal(s, "rt_wasm_host_write") ||
+        (
+          al_equal(s, "rt_wasm_host_read") ||
+          (
+            al_equal(s, "rt_wasm_host_exit") ||
+            (
+              al_equal(s, "rt_wasm_clock_ns") ||
+              (
+                al_equal(s, "rt_wasm_wall_ns") ||
+                (
+                  al_equal(s, "rt_wasm_stack_trap") ||
+                  (
+                    al_equal(s, "rt_wasm_oob_trap") ||
+                    (
+                      al_equal(s, "rt_wasm_sync_memlim") ||
+                      (
+                        al_equal(s, "rt_wasm_host_return") ||
+                        (
+                          al_equal(s, "rt_wasm_reset_state") ||
+                          (
+                            al_equal(s, "rt_wasm_restore_state") ||
+                            (
+                              al_equal(s, "rt_wasm_image_end") ||
+                              (
+                                al_equal(s, "rt_wasm_mmap_base") ||
+                                (
+                                  al_equal(s, "rt_wasm_mm_brk") ||
+                                  (
+                                    al_equal(s, "rt_wasm_mm_free") ||
+                                    (
+                                      al_equal(s, "rt_wasm_ffi_base") ||
+                                      (
+                                        al_equal(s, "rt_wasm_ffi_extent") ||
+                                        (
+                                          al_equal(s, "rt_wasm_ffi_free_head") ||
+                                          (
+                                            al_equal(s, "rt_wasm_ffi_limit") ||
+                                            (
+                                              al_equal(s, "rt_wasm_msg_oob") ||
+                                              (
+                                                al_equal(s, "rt_wasm_msg_stk") ||
+                                                (
+                                                  al_equal(s, "rt_wasm_sp_nl") ||
+                                                  (
+                                                    al_equal(s, "rt_wasm_tail_argv") ||
+                                                    (
+                                                      al_equal(s, "rt_wasm_scratch_cells") ||
+                                                      (
+                                                        al_equal(s, "rt_wasm_static_str_t") ||
+                                                        (
+                                                          al_equal(s, "rt_wasm_static_sym_t") ||
+                                                          (
+                                                            al_equal(s, "rt_semi_size") ||
+                                                            (
+                                                              al_equal(s, "rt_hash_seed") ||
+                                                              (
+                                                                al_equal(s, "rt_val_empty_str") ||
+                                                                (al_equal(s, "rt_str_empty") || (al_equal(s, "rt_val_t") || al_equal(s, "rt_main_stk_limit")))
+                                                              )
+                                                            )
+                                                          )
+                                                        )
+                                                      )
+                                                    )
+                                                  )
+                                                )
+                                              )
+                                            )
+                                          )
+                                        )
+                                      )
+                                    )
+                                  )
+                                )
+                              )
+                            )
+                          )
+                        )
+                      )
+                    )
+                  )
+                )
+              )
+            )
+          )
+        )
+      )
+    )
+  );
+}
+
+/** True when every symbol in `ks` is either in `own-alias` or a built-in Wasm32 intrinsic/static data cell. */
 // local
 function xaBeWasmAllFastOkP(ks: unknown, ownAlias: unknown): unknown {
   if ((ks === null)) {
     return true;
   } else {
     const s = head(ks);
-    if ((al_truthy(xaSbHasP(s, ownAlias)) ||
-      al_truthy(stringEqAt(s, 0n, "rt_wasm_")) ||
-      al_equal(s, "rt_semi_size") ||
-      al_equal(s, "rt_hash_seed") ||
-      al_equal(s, "rt_val_empty_str") ||
-      al_equal(s, "rt_str_empty") ||
-      al_equal(s, "rt_val_t") ||
-      al_equal(s, "rt_main_stk_limit"))) {
+    if ((al_truthy(xaSbHasP(s, ownAlias)) || al_truthy(xaBeWasmFastBuiltinP(s)))) {
       return xaBeWasmAllFastOkP(tail(ks), ownAlias);
     } else {
       return null;
