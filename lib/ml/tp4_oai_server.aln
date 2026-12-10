@@ -499,12 +499,16 @@
            (mrem (max-pf-rem (get sc-d 'seqs) raw-pfs 0))
            (lockstep-p (and (eq mode 'wlrpf) (fx= n-dec 0) (fx> n-pf 1)
                             (fx<= n-pf win) (fx<= mrem (get sc-d 'chunk))))
+           (burst-lrpf-p (and (eq mode 'wlrpf) (fx= n-dec 0) (fx> n-pf win)
+                              (fx> mrem (fx/ (get sc-d 'chunk) 2))))
            (use-mb (and (fx> n-dec 0) (fx> mb 0)
                         (or (not (eq mode 'wlrpf))
                             (and (fx<= n-dec 16) (fx<= n-pf 4) (fx<= mrem (get sc-d 'chunk))))))
-           (pf-rem (if use-mb (imin (nth 1 dr) (imax 16 (fx- mb n-dec))) (nth 1 dr)))
+           (mix-cap (if (fx> n-dec 0) (imin (nth 1 dr) (imax 16 (fx- (get sc-d 'chunk) n-dec))) (nth 1 dr)))
+           (pf-rem (if use-mb (imin (nth 1 dr) (imax 16 (fx- mb n-dec))) mix-cap))
            (pf-rids (cond
                       (lockstep-p (sort-lrpf (get sc-d 'seqs) raw-pfs nil))
+                      (burst-lrpf-p (sort-lrpf (get sc-d 'seqs) raw-pfs nil))
                       ((and (fx= n-dec 0) (eq mode 'lrpf))
                        (sort-lrpf (get sc-d 'seqs) raw-pfs nil))
                       (t (fair-pf-order raw-pfs (get sc-d 'steps) 8))))
@@ -512,6 +516,8 @@
                       ((fx<= n-pf 1) (get sc-d 'chunk))
                       (lockstep-p
                        (imax 16 (imin (get sc-d 'chunk) (cdiv pf-rem (imin n-pf 8)))))
+                      (burst-lrpf-p
+                       (imax 64 (imin (get sc-d 'chunk) (cdiv pf-rem 4))))
                       ((and (fx= n-dec 0) (eq mode 'lrpf))
                        (imax 16 (imin (get sc-d 'chunk) (cdiv pf-rem (imin n-pf win)))))
                       (t (imin (get sc-d 'chunk) pf-rem))))

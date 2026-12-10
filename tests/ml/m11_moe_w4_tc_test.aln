@@ -114,14 +114,16 @@
 (def- ld! ((sess rt/RtSession) (fid i64) (name str) (dt str)) -> i64 (!io !net !try)
   (must name (st/st-load! sess fid name dt)))
 
-;; DSTC_COUNT as (n8 n32 any).
+;; DSTC_COUNT as (n8 n32 any sk2).
 (def- counts ((sess rt/RtSession)) -> (list i64) (!io !net !try)
   (let ((xs (s/split-char (s/trim (l3/l3-call! sess "DSTC_COUNT")) 32)))
-    (list (s/parse-int-strict (nth 0 xs)) (s/parse-int-strict (nth 1 xs)) (s/parse-int-strict (nth 2 xs)))))
+    (list (s/parse-int-strict (nth 0 xs)) (s/parse-int-strict (nth 1 xs))
+          (s/parse-int-strict (nth 2 xs)) (s/parse-int-strict (nth 3 xs)))))
 
-;; Element-wise b - a of two count lists.
+;; Element-wise b - a of two 4-element count lists.
 (def- delta ((a (list i64)) (b (list i64))) -> (list i64)
-  (list (fx- (nth 0 b) (nth 0 a)) (fx- (nth 1 b) (nth 1 a)) (fx- (nth 2 b) (nth 2 a))))
+  (list (fx- (nth 0 b) (nth 0 a)) (fx- (nth 1 b) (nth 1 a))
+        (fx- (nth 2 b) (nth 2 a)) (fx- (nth 3 b) (nth 3 a))))
 
 ;; ---------------------------------------------------------------------------
 ;; Kernel sections (single GPU)
@@ -132,7 +134,7 @@
   (if (fx> e 256) kimi q3))
 
 ;; One case: DSTC_ (eager and a captured graph replay) and the SIMT grouped kernels on the same stacks; the float64
-;; reference checks the saved outputs; the DSTC_COUNT delta of the eager call must equal want (n8 n32 any).
+;; reference checks the saved outputs; the DSTC_COUNT delta of the eager call must equal want (n8 n32 any sk2).
 (def- case-section! ((sess rt/RtSession) (py str) (dir str) (fid i64) (inp str) (cs str) (dims (list i64))
                      (want (list i64))) -> bool (!io !fs !fs-ro !net !exec !try)
   (let* ((e (nth 0 dims)) (d (nth 1 dims)) (i (nth 2 dims)) (k (nth 3 dims)) (tt (nth 4 dims)) (tot (fx* tt k))
@@ -164,7 +166,7 @@
     (must "save" (st/st-save! sess got (list (list "inter_tc" (list tot i) it) (list "inter_simt" (list tot i) is)
                                              (list "out_tc" (list tt d) ot) (list "out_simt" (list tt d) os)
                                              (list "out_graph" (list tt d) og))))
-    (print (cat "[PASS] " (ref! py (list "check" inp got cs) (cat "case " cs) "PASS") " kernels n8/n32/any="
+    (print (cat "[PASS] " (ref! py (list "check" inp got cs) (cat "case " cs) "PASS") " kernels n8/n32/any/sk2="
                 (str got-counts)))
     (l3/l3-free-all! sess (list gup gus dnp dns x ids wts offs pairs offs2 pairs2 it is ig d1 d2 d3 ot os og))
     t))
@@ -189,14 +191,16 @@
 (def- same-f32 ((a f32-vec) (b f32-vec) (i i64) (n i64)) -> bool
   (cond ((fx>= i n) t) ((f64= (f64 (f32-vec-ref a i)) (f64 (f32-vec-ref b i))) (same-f32 a b (fx+ i 1) n)) (t nil)))
 
-;; The three kernel cases (dims E D I K T; expected launches n8 n32 any).
+;; The four kernel cases (dims E D I K T; expected launches n8 n32 any sk2).
+;; Case d exercises ds_moe_w4_tc_gu_n8_sk2 (D=2048 >= 2048, D%512==0, T*K=64 < E=128) with sk2 counter == 1.
 (def- kernels! ((sess rt/RtSession) (py str) (dir str)) -> bool (!io !fs !fs-ro !net !exec !try)
   (let* ((inp (sh/path-join dir "tc_in.safetensors"))
          (_m (ref! py (list "make" inp) "tensor-core MoE fixture" "MOE_TC_MADE"))
          (fid (car (must "open fixture" (st/st-open! sess inp)))))
-    (case-section! sess py dir fid inp "a" (list 384 640 128 8 24) (list 2 0 0))
-    (case-section! sess py dir fid inp "b" (list 64 1024 128 8 320) (list 0 2 0))
-    (case-section! sess py dir fid inp "c" (list 8 512 384 2 40) (list 0 1 1))
+    (case-section! sess py dir fid inp "a" (list 384 640 128 8 24) (list 2 0 0 0))
+    (case-section! sess py dir fid inp "b" (list 64 1024 128 8 320) (list 0 2 0 0))
+    (case-section! sess py dir fid inp "c" (list 8 512 384 2 40) (list 0 2 0 0))
+    (case-section! sess py dir fid inp "d" (list 128 2048 256 8 8) (list 1 0 0 1))
     (route-case! sess fid "rk" 384 1 1)
     (route-case! sess fid "rd" 256 8 4)
     (st/st-close! sess fid)

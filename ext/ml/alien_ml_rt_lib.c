@@ -3548,6 +3548,12 @@ static void st_shm_verbs(void) {
     dn = st_handle_line_direct(st, "V1 3 SHM_INIT 65536", big, sizeof(big), &ovf);
     st_check(!ovf && dn > 0 && strncmp(big, "ERR 3 0 ERR_UNSUPPORTED ", 24) == 0,
              "M1 handle_line refuses SHM_INIT of an in-process session");
+    st_check(st_rpc(st, "V1 5 EXT_MULTI SHM_DMA_AR_ASYNC 0 1 2 sum 0 0", out, sizeof(out), &n) == RT_FFI_OK &&
+                 strstr(out, " ERR_UNSUPPORTED ") != NULL,
+             "M1 EXT_MULTI refuses SHM_DMA_AR_ASYNC of an in-process session");
+    int32_t em_cnt = -1;
+    st_check(alien_ml_ffi_ext_multi(st, "SHM_DMA_AR_ASYNC 0 1 2 sum 0 0", 30, &em_cnt) == RT_FFI_E_UNSUPPORTED,
+             "M1 alien_ml_ffi_ext_multi refuses SHM_DMA_AR_ASYNC of an in-process session");
     st_check(st_rpc(st, "V1 4 PING", out, sizeof(out), &n) == RT_FFI_OK && strcmp(out, "OK 4 PONG\n") == 0,
              "M1 the session keeps working");
     st_check(alien_ml_ffi_destroy(st) == RT_FFI_OK, "M1 destroy");

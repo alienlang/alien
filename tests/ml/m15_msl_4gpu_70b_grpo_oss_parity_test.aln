@@ -519,7 +519,7 @@
          (hs (append (list emb fnorm lm n1 n2 wq wo wg wd)
                      (append (get lq 'handles) (append (get lo 'handles)
                        (append (get lg 'handles) (get ld 'handles)))))))
-    (map 'cfg c 'bf16-base t 'r 4 'alpha 2.0 'scale 0.5 'embed emb 'fnorm fnorm 'lm lm
+    (map 'cfg c 'bf16-base t 'frozen-base t 'r 4 'alpha 2.0 'scale 0.5 'embed emb 'fnorm fnorm 'lm lm
          'layers (list ly) 'handles hs)))
 
 ;; Allocates one tiny zero-init LoRA r=4 slot for synthetic regression tests.
@@ -532,7 +532,7 @@
 (def- mk-seq-toks ((i i64) (n i64) (acc (list i64))) -> (list i64)
   (if (fx>= i n) (reverse acc) (mk-seq-toks (fx+ i 1) n (cons (fx+ 1 (fxmod (fx* (fx+ i 5) 29) 240)) acc))))
 
-;; Live 4-GPU MED-1 odd batch=3 vs batch=4 exact logprob regression + L4 rollout fail-closed validation.
+;; Live 4-GPU uneven-half odd batch=3 vs batch=4 BF16 logprob parity regression + fail-closed rollout validation.
 (def- check-odd-batch-and-l4! ((ss (list rt/RtSession))) -> bool (!io !fs !fs-ro !net !try)
   (let* ((md (mk-tiny-tp4-model! ss))
          (tr3 (gr/grpo70-train-new! ss md 3 8))
@@ -544,20 +544,20 @@
          (lp3 (car (gr/grpo70-ref-logprobs! ss tr3 toks3 tgts3)))
          (lp4 (car (gr/grpo70-ref-logprobs! ss tr4 toks4 tgts4)))
          (ro (gro/grpo70-rollout-new! ss md 2 2 16)))
-    ;; Every single token of rows 0, 1, AND odd row 2 (indices 0..23) must match batch=4 identically!
+    ;; Every single token of rows 0, 1, AND odd row 2 (indices 0..23) must match batch=4 within BF16 tolerance!
     (check-odd-rows! lp3 lp4 0 24)
     ;; Row 2 must NOT be flat uniform -ln(256) == -5.545177!
     (check! "odd batch=3 row2 non-uniform" (f64> (f64abs (f64- (f64 (at lp3 16)) (f64 (at lp3 17)))) 0.001))
-    ;; L4: mismatched prompt lengths and plen + max_new > max_seq must both fail closed!
+    ;; Mismatched prompt lengths and plen + max_new > max_seq must both fail closed!
     (let ((r-mis (xa-try (lambda () (gro/grpo70-rollout-generate! ss ro (list (list 1 2 3) (list 1 2)) 4))))
           (r-ovf (xa-try (lambda () (gro/grpo70-rollout-generate! ss ro (list (list 1 2 3 4 5 6 7 8) (list 1 2 3 4 5 6 7 8)) 12)))))
-      (check! "L4 rejects mismatched prompt lengths" (not (eq (at r-mis 0) 'ok)))
-      (check! "L4 rejects plen+max_new > max_seq" (not (eq (at r-ovf 0) 'ok))))
+      (check! "rejects mismatched prompt lengths" (not (eq (at r-mis 0) 'ok)))
+      (check! "rejects plen+max_new > max_seq" (not (eq (at r-ovf 0) 'ok))))
     (gro/grpo70-rollout-free! ss ro)
     (gr/grpo70-train-free! ss tr4)
     (gr/grpo70-train-free! ss tr3)
     (tp4/tp4-free4-list! ss (get md 'handles))
-    (print "  [PASS] Live 4-GPU MED-1 odd batch=3 vs batch=4 exact logprob parity + L4 validation OK")
+    (print "  [PASS] Live 4-GPU odd batch=3 vs batch=4 BF16 logprob parity + fail-closed rollout validation OK")
     t))
 
 ;; Takes first n ints from xs.
@@ -571,8 +571,278 @@
       (check-abs! (cat "odd batch=3 vs batch=4 idx=" (str i)) (f64 (at lp3 i)) (f64 (at lp4 i)) 0.08)
       (check-odd-rows! lp3 lp4 (fx+ i 1) n))))
 
+;; Computes (max-abs-err . cosine) over [0, n) of two f32-vecs in f64.
+(def- vec-err-cos ((a f32-vec) (b f32-vec) (i i64) (n i64) (mad f64) (dot f64) (na f64) (nb f64))
+  -> (pair f64 f64)
+  (if (fx>= i n)
+    (let ((den (f64sqrt (f64* na nb))))
+      (cons mad (if (f64> den 0.0) (f64/ dot den) 0.0)))
+    (let* ((x (f64 (at a i))) (y (f64 (at b i))) (d (f64abs (f64- x y))))
+      (vec-err-cos a b (fx+ i 1) n (if (f64> d mad) d mad)
+                   (f64+ dot (f64* x y)) (f64+ na (f64* x x)) (f64+ nb (f64* y y))))))
+
+;; Verifies full-buffer randomized RL_LORA_A_BF16 + RL_LORA_B_ADD_BF16 parity vs XFORM_GEMM on all M*N elements.
+(def- check-rl-lora-one! ((s0 rt/RtSession) (m i64) (n i64) (k i64) (r i64) (seed i64) (lbl str))
+  -> bool (!io !fs-ro !net !try)
+  (let* ((nx (fx* m k)) (na (fx* r k)) (nb (fx* n r)) (nh (fx* m r)) (ny (fx* m n))
+         (x (raw-rpc! s0 (cat "ALLOC bf16 " (str nx)))) (a16 (raw-rpc! s0 (cat "ALLOC bf16 " (str na))))
+         (b16 (raw-rpc! s0 (cat "ALLOC bf16 " (str nb)))) (h1 (raw-rpc! s0 (cat "ALLOC bf16 " (str nh))))
+         (h2 (raw-rpc! s0 (cat "ALLOC bf16 " (str nh)))) (y1 (raw-rpc! s0 (cat "ALLOC bf16 " (str ny))))
+         (y2 (raw-rpc! s0 (cat "ALLOC bf16 " (str ny)))))
+    (raw-rpc! s0 (tp4/tp4-j (list "L3_RANDN" x seed 1 0.0 0.5)))
+    (raw-rpc! s0 (tp4/tp4-j (list "L3_RANDN" a16 (fx+ seed 1) 2 0.0 0.25)))
+    (raw-rpc! s0 (tp4/tp4-j (list "L3_RANDN" b16 (fx+ seed 2) 3 0.0 0.25)))
+    (raw-rpc! s0 (tp4/tp4-j (list "L3_RANDN" y1 (fx+ seed 3) 4 0.0 0.5)))
+    (raw-rpc! s0 (cat "COPY_INTO " y1 " " y2))
+    (raw-rpc! s0 (tp4/tp4-j (list "RL_LORA_A_BF16" x a16 h1 m r k)))
+    (raw-rpc! s0 (tp4/tp4-j (list "RL_LORA_B_ADD_BF16" h1 b16 y1 m n r 0.125)))
+    (raw-rpc! s0 (tp4/tp4-j (list "XFORM_GEMM" x a16 h2 1 m r k 0 1 -1 -1 -1 -1 -1 -1 1.0 0.0)))
+    (raw-rpc! s0 (tp4/tp4-j (list "XFORM_GEMM" h2 b16 y2 1 m n r 0 1 -1 -1 -1 -1 -1 -1 0.125 1.0)))
+    (raw-rpc! s0 "SYNC")
+    (let* ((v1 (must "dl y1" (rt/rt-download-bf16 s0 (tp4/tp4-parse-i! y1 "y1"))))
+           (v2 (must "dl y2" (rt/rt-download-bf16 s0 (tp4/tp4-parse-i! y2 "y2"))))
+           (ec (vec-err-cos v1 v2 0 ny 0.0 0.0 0.0 0.0)))
+      (free-strs! s0 (list x a16 b16 h1 h2 y1 y2))
+      (check! (cat "RL_LORA " lbl " full-buffer mad=" (str (car ec)) " cos=" (str (cdr ec)))
+              (and (f64< (car ec) 0.08) (not (f64< (cdr ec) 0.9999))))
+      t)))
+
+;; Checks every i32 entry of gen_ids[0..n) against expected list xs.
+(def- check-i32-list! ((lbl str) (v i32-vec) (xs (list i64)) (i i64)) -> bool !io
+  (if (null xs) t
+    (progn
+      (check! (cat lbl "[" (str i) "] got=" (str (at v i)) " exp=" (str (car xs))) (fx= (at v i) (car xs)))
+      (check-i32-list! lbl v (cdr xs) (fx+ i 1)))))
+
+;; Exercises RL_RECORD_TOKS across 2 microbatch halves, 4 steps, OOB step clamps, and hostile rejections.
+(def- check-rl-record-toks! ((s0 rt/RtSession)) -> bool (!io !fs-ro !net !try)
+  (let* ((tk0 (raw-rpc! s0 "ALLOC i32 4")) (tk1 (raw-rpc! s0 "ALLOC i32 4"))
+         (gi (raw-rpc! s0 "FILL i32 32 0")) (pos (raw-rpc! s0 "ALLOC i32 1"))
+         (bpos (raw-rpc! s0 "ALLOC i32 1")))
+    (raw-rpc! s0 (cat "SV_SET_I32 " bpos " 10"))
+    ;; Steps 0..3: two halves (col_off=0, hb=4) and (col_off=4, hb=4) into gen_ids[4 x 8].
+    (raw-rpc! s0 (cat "SV_SET_I32 " pos " 10"))
+    (raw-rpc! s0 (cat "SV_SET_I32 " tk0 " 101,102,103,104"))
+    (raw-rpc! s0 (cat "SV_SET_I32 " tk1 " 105,106,107,108"))
+    (raw-rpc! s0 (tp4/tp4-j (list "RL_RECORD_TOKS" tk0 gi pos bpos 0 8 4 4)))
+    (raw-rpc! s0 (tp4/tp4-j (list "RL_RECORD_TOKS" tk1 gi pos bpos 4 8 4 4)))
+    (raw-rpc! s0 (cat "SV_SET_I32 " pos " 11"))
+    (raw-rpc! s0 (cat "SV_SET_I32 " tk0 " 201,202,203,204"))
+    (raw-rpc! s0 (cat "SV_SET_I32 " tk1 " 205,206,207,208"))
+    (raw-rpc! s0 (tp4/tp4-j (list "RL_RECORD_TOKS" tk0 gi pos bpos 0 8 4 4)))
+    (raw-rpc! s0 (tp4/tp4-j (list "RL_RECORD_TOKS" tk1 gi pos bpos 4 8 4 4)))
+    (raw-rpc! s0 (cat "SV_SET_I32 " pos " 12"))
+    (raw-rpc! s0 (cat "SV_SET_I32 " tk0 " 301,302,303,304"))
+    (raw-rpc! s0 (cat "SV_SET_I32 " tk1 " 305,306,307,308"))
+    (raw-rpc! s0 (tp4/tp4-j (list "RL_RECORD_TOKS" tk0 gi pos bpos 0 8 4 4)))
+    (raw-rpc! s0 (tp4/tp4-j (list "RL_RECORD_TOKS" tk1 gi pos bpos 4 8 4 4)))
+    (raw-rpc! s0 (cat "SV_SET_I32 " pos " 13"))
+    (raw-rpc! s0 (cat "SV_SET_I32 " tk0 " 401,402,403,404"))
+    (raw-rpc! s0 (cat "SV_SET_I32 " tk1 " 405,406,407,408"))
+    (raw-rpc! s0 (tp4/tp4-j (list "RL_RECORD_TOKS" tk0 gi pos bpos 0 8 4 4)))
+    (raw-rpc! s0 (tp4/tp4-j (list "RL_RECORD_TOKS" tk1 gi pos bpos 4 8 4 4)))
+    ;; OOB steps (step=-1 and step=4 == msteps) must no-op cleanly without clobbering gen_ids.
+    (raw-rpc! s0 (cat "SV_SET_I32 " tk0 " 9991,9992,9993,9994"))
+    (raw-rpc! s0 (cat "SV_SET_I32 " pos " 9"))
+    (raw-rpc! s0 (tp4/tp4-j (list "RL_RECORD_TOKS" tk0 gi pos bpos 0 8 4 4)))
+    (raw-rpc! s0 (cat "SV_SET_I32 " pos " 14"))
+    (raw-rpc! s0 (tp4/tp4-j (list "RL_RECORD_TOKS" tk0 gi pos bpos 0 8 4 4)))
+    (raw-rpc! s0 "SYNC")
+    (let ((gv (must "dl gi" (rt/rt-download-i32 s0 (tp4/tp4-parse-i! gi "gi"))))
+          (exp (list 101 102 103 104 105 106 107 108 201 202 203 204 205 206 207 208
+                     301 302 303 304 305 306 307 308 401 402 403 404 405 406 407 408))
+          (bad1 (raw-rpc-try! s0 (tp4/tp4-j (list "RL_RECORD_TOKS" tk0 gi pos bpos 6 8 4 4))))
+          (bad2 (raw-rpc-try! s0 (tp4/tp4-j (list "RL_RECORD_TOKS" gi gi pos bpos 0 8 4 4)))))
+      (check-i32-list! "RL_RECORD_TOKS" gv exp 0)
+      (check! "RL_RECORD_TOKS rejects col_off+hb > b_gen" (eq (car bad1) 'err))
+      (check! "RL_RECORD_TOKS rejects gi==tok alias" (eq (car bad2) 'err))
+      (free-strs! s0 (list tk0 tk1 gi pos bpos))
+      t)))
+
+;; Allocates randomized BF16 buffers across 4 ranks and downloads all 4 host copies for exact sum/mean refs.
+(def- mk-rand-bf16-4! ((ss (list rt/RtSession)) (n i64) (seed0 i64)) -> (pair (list i64) (list f32-vec))
+  (!io !fs-ro !net !try)
+  (let ((hs (tp4/tp4-alloc4! ss "bf16" n)))
+    (tp4/tp4-rpc-each! ss (cmds4 r (tp4/tp4-j (list "L3_RANDN" (nth r hs) (fx+ seed0 (fx* r 31)) (fx+ r 1) 0.0 0.5))) 60000)
+    (tp4/tp4-rpc-all! ss "SYNC" 60000)
+    (let ((v0 (must "dl r0" (rt/rt-download-bf16 (nth 0 ss) (nth 0 hs))))
+          (v1 (must "dl r1" (rt/rt-download-bf16 (nth 1 ss) (nth 1 hs))))
+          (v2 (must "dl r2" (rt/rt-download-bf16 (nth 2 ss) (nth 2 hs))))
+          (v3 (must "dl r3" (rt/rt-download-bf16 (nth 3 ss) (nth 3 hs)))))
+      (cons hs (list v0 v1 v2 v3)))))
+
+;; Verifies got[goff..goff+n) against exact host sum/mean of 4 rank f32-vecs over [roff..roff+n).
+(def- check-ar4-slice! ((lbl str) (got f32-vec) (r0 f32-vec) (r1 f32-vec) (r2 f32-vec) (r3 f32-vec)
+                        (goff i64) (roff i64) (n i64) (scale f64) (tol f64)) -> bool !io
+  (let ((mad (ar4-max-err got r0 r1 r2 r3 goff roff 0 n scale 0.0)))
+    (check! (cat lbl " full-slice n=" (str n) " max_err=" (str mad) " <= " (str tol)) (not (f64> mad tol)))
+    t))
+
+;; Tail loop computing max |got[goff+k] - scale*(r0+r1+r2+r3)[roff+k]| over k in [0, n).
+(def- ar4-max-err ((got f32-vec) (r0 f32-vec) (r1 f32-vec) (r2 f32-vec) (r3 f32-vec)
+                   (goff i64) (roff i64) (k i64) (n i64) (scale f64) (mad f64)) -> f64
+  (if (fx>= k n) mad
+    (let* ((ri (fx+ roff k))
+           (ref (f64* scale (f64+ (f64+ (f64 (at r0 ri)) (f64 (at r1 ri))) (f64+ (f64 (at r2 ri)) (f64 (at r3 ri))))))
+           (d (f64abs (f64- (f64 (at got (fx+ goff k))) ref))))
+      (ar4-max-err got r0 r1 r2 r3 goff roff (fx+ k 1) n scale (if (f64> d mad) d mad)))))
+
+;; Checks every element of got[lo..hi) equals exact constant c.
+(def- check-const-range! ((lbl str) (got f32-vec) (lo i64) (hi i64) (c f64)) -> bool !io
+  (cond
+    ((fx>= lo hi) t)
+    ((f64> (f64abs (f64- (f64 (at got lo)) c)) 0.0001)
+     (error (cat lbl ": clobbered sentinel at idx=" (str lo) " got=" (str (at got lo)) " exp=" (str c))))
+    (t (check-const-range! lbl got (fx+ lo 1) hi c))))
+
+;; Verifies randomized multi-job 3 MiB SHM_DMA_AR_ASYNC (slot wraps >8 chunks), op=mean,
+;; len<W*64 tail chunk + elem_off slice sentinels, AR/RS ring mixing, and is_capturing guards.
+(def- check-shm-dma-protocol! ((ss (list rt/RtSession))) -> bool (!io !fs-ro !net !try)
+  (let* ((s0 (nth 0 ss)) (s3 (nth 3 ss))
+         (n3m 1572864) ;; 3 MiB BF16 = 12 chunks at 256 KiB -> 3 jobs = 36 chunks (4.5x ring wraps)
+         (j0 (mk-rand-bf16-4! ss n3m 1100)) (j1 (mk-rand-bf16-4! ss n3m 1200))
+         (j2 (mk-rand-bf16-4! ss n3m 1300))
+         (o0 (tp4/tp4-alloc4! ss "bf16" n3m)) (o1 (tp4/tp4-alloc4! ss "bf16" n3m))
+         (evr (tp4/tp4-map-parse-i (tp4/tp4-rpc-all! ss "EVENT_CREATE 2" 30000) "ev"))
+         (evd (tp4/tp4-map-parse-i (tp4/tp4-rpc-all! ss "EVENT_CREATE 2" 30000) "ev")))
+    ;; 1. Enqueue 3 back-to-back 3 MiB AR jobs BEFORE syncing (jobs 0 & 1 out-of-place, job 2 in-place).
+    (tp4/tp4-rpc-each! ss (cmds4 r (cat "EVENT_RECORD " (str (nth r evr)) " 0")) 30000)
+    (tp4/tp4-rpc-each! ss (cmds4 r (tp4/tp4-j (list "SHM_DMA_AR_ASYNC" 0 (nth r (car j0)) (nth r o0) "sum" (nth r evr) (nth r evd)))) 60000)
+    (tp4/tp4-rpc-each! ss (cmds4 r (tp4/tp4-j (list "SHM_DMA_AR_ASYNC" 0 (nth r (car j1)) (nth r o1) "sum" (nth r evr) (nth r evd)))) 60000)
+    (tp4/tp4-rpc-each! ss (cmds4 r (tp4/tp4-j (list "SHM_DMA_AR_ASYNC" 0 (nth r (car j2)) (nth r (car j2)) "sum" (nth r evr) (nth r evd)))) 60000)
+    (tp4/tp4-rpc-each! ss (cmds4 r (cat "STREAM_WAIT_EVENT 0 " (str (nth r evd)))) 30000)
+    (tp4/tp4-rpc-all! ss "SYNC" 60000)
+    (let ((v0 (must "dl o0" (rt/rt-download-bf16 s0 (nth 0 o0))))
+          (v1 (must "dl o1" (rt/rt-download-bf16 s3 (nth 3 o1))))
+          (v2 (must "dl j2" (rt/rt-download-bf16 s0 (nth 0 (car j2)))))
+          (rs0 (cdr j0)) (rs1 (cdr j1)) (rs2 (cdr j2)))
+      (check-ar4-slice! "DMA 3MiB job0" v0 (nth 0 rs0) (nth 1 rs0) (nth 2 rs0) (nth 3 rs0) 0 0 n3m 1.0 0.08)
+      (check-ar4-slice! "DMA 3MiB job1 r3" v1 (nth 0 rs1) (nth 1 rs1) (nth 2 rs1) (nth 3 rs1) 0 0 n3m 1.0 0.08)
+      (check-ar4-slice! "DMA 3MiB job2 inplace" v2 (nth 0 rs2) (nth 1 rs2) (nth 2 rs2) (nth 3 rs2) 0 0 n3m 1.0 0.08))
+    (tp4/tp4-free4-list! ss (list (car j0) (car j1) (car j2) o0 o1))
+    ;; 2. op=mean + tail chunk len<W*64 (256 KiB + 128 B = 131136 elems -> tail=128B < 256B) + elem_off slice.
+    (let* ((ntot 140000) (off 1024) (slen 131136)
+           (jm (mk-rand-bf16-4! ss 262144 1400))
+           (om (tp4/tp4-alloc4! ss "bf16" 262144))
+           (js (mk-rand-bf16-4! ss ntot 1500))
+           (os (tp4/tp4-map-parse-i (tp4/tp4-rpc-all! ss (cat "FILL bf16 " (str ntot) " 7.5") 30000) "os")))
+      (tp4/tp4-rpc-each! ss (cmds4 r (cat "EVENT_RECORD " (str (nth r evr)) " 0")) 30000)
+      (tp4/tp4-rpc-each! ss (cmds4 r (tp4/tp4-j (list "SHM_DMA_AR_ASYNC" 0 (nth r (car jm)) (nth r om) "mean" (nth r evr) (nth r evd)))) 60000)
+      (tp4/tp4-rpc-each! ss (cmds4 r (tp4/tp4-j (list "SHM_DMA_AR_ASYNC" 0 (nth r (car js)) (nth r os) "sum" (nth r evr) (nth r evd) off slen))) 60000)
+      (tp4/tp4-rpc-each! ss (cmds4 r (cat "STREAM_WAIT_EVENT 0 " (str (nth r evd)))) 30000)
+      (tp4/tp4-rpc-all! ss "SYNC" 60000)
+      (let ((vm (must "dl om" (rt/rt-download-bf16 s0 (nth 0 om))))
+            (vs (must "dl os" (rt/rt-download-bf16 s0 (nth 0 os))))
+            (rm (cdr jm)) (rs (cdr js)))
+        (check-ar4-slice! "DMA op=mean" vm (nth 0 rm) (nth 1 rm) (nth 2 rm) (nth 3 rm) 0 0 262144 0.25 0.04)
+        (check-ar4-slice! "DMA slice+tail<W*64" vs (nth 0 rs) (nth 1 rs) (nth 2 rs) (nth 3 rs) off off slen 1.0 0.08)
+        (check-const-range! "DMA slice prefix sentinel" vs 0 off 7.5)
+        (check-const-range! "DMA slice suffix sentinel" vs (fx+ off slen) ntot 7.5))
+      (tp4/tp4-free4-list! ss (list (car jm) om (car js) os)))
+    ;; 3. AR -> RS -> AR mixing on shared ring (tests prev_ar true->false->true slot transitions).
+    (let* ((jrs (mk-rand-bf16-4! ss 2097152 1600)) (ors (tp4/tp4-alloc4! ss "bf16" 524288))
+           (jar (mk-rand-bf16-4! ss 524288 1700)) (oar (tp4/tp4-alloc4! ss "bf16" 524288)))
+      (tp4/tp4-rpc-each! ss (cmds4 r (cat "EVENT_RECORD " (str (nth r evr)) " 0")) 30000)
+      (tp4/tp4-rpc-each! ss (cmds4 r (tp4/tp4-j (list "SHM_DMA_RS_ASYNC" 0 (nth r (car jrs)) (nth r ors) (nth r evr) (nth r evd)))) 60000)
+      (tp4/tp4-rpc-each! ss (cmds4 r (tp4/tp4-j (list "SHM_DMA_AR_ASYNC" 0 (nth r (car jar)) (nth r oar) "sum" (nth r evr) (nth r evd)))) 60000)
+      (tp4/tp4-rpc-each! ss (cmds4 r (cat "STREAM_WAIT_EVENT 0 " (str (nth r evd)))) 30000)
+      (tp4/tp4-rpc-all! ss "SYNC" 60000)
+      (let ((vrs0 (must "dl rs0" (rt/rt-download-bf16 s0 (nth 0 ors))))
+            (vrs3 (must "dl rs3" (rt/rt-download-bf16 s3 (nth 3 ors))))
+            (var0 (must "dl ar0" (rt/rt-download-bf16 s0 (nth 0 oar))))
+            (rrs (cdr jrs)) (rar (cdr jar)))
+        (check-ar4-slice! "DMA mix RS r0" vrs0 (nth 0 rrs) (nth 1 rrs) (nth 2 rrs) (nth 3 rrs) 0 0 524288 0.25 0.04)
+        (check-ar4-slice! "DMA mix RS r3" vrs3 (nth 0 rrs) (nth 1 rrs) (nth 2 rrs) (nth 3 rrs) 0 1572864 524288 0.25 0.04)
+        (check-ar4-slice! "DMA mix post-RS AR" var0 (nth 0 rar) (nth 1 rar) (nth 2 rar) (nth 3 rar) 0 0 524288 1.0 0.08))
+      ;; 4. L3 is_capturing refusal guard for SHM_DMA_AR_ASYNC and SHM_DMA_SYNC (each failed RPC aborts its capture).
+      (raw-rpc! s0 "CGRAPH_BEGIN")
+      (let ((cap1 (raw-rpc-try! s0 (tp4/tp4-j (list "SHM_DMA_AR_ASYNC" 0 (nth 0 (car jar)) (nth 0 oar) "sum" (nth 0 evr) (nth 0 evd))))))
+        (check! "SHM_DMA_AR_ASYNC rejects during CGRAPH capture" (and (eq (car cap1) 'err) (s/contains (cdr cap1) "ERR_CAPTURE"))))
+      (raw-rpc! s0 "CGRAPH_BEGIN")
+      (let ((cap2 (raw-rpc-try! s0 "SHM_DMA_SYNC 0")))
+        (check! "SHM_DMA_SYNC rejects during CGRAPH capture" (and (eq (car cap2) 'err) (s/contains (cdr cap2) "ERR_CAPTURE"))))
+      (tp4/tp4-free4-list! ss (list (car jrs) ors (car jar) oar)))
+    (tp4/tp4-rpc-each! ss (cmds4 r (cat "EVENT_FREE " (str (nth r evr)))) 30000)
+    (tp4/tp4-rpc-each! ss (cmds4 r (cat "EVENT_FREE " (str (nth r evd)))) 30000)
+    t))
+
+;; Injects a real SHM DMA worker peer timeout on temporary pg 1 and asserts SYNC returns ERR_DIST_TIMEOUT.
+(def- check-shm-dma-fault-propagation! ((ss (list rt/RtSession)) (port i64)) -> bool (!io !net !try)
+  (let* ((s0 (nth 0 ss))
+         (p1 (fx+ port 17))
+         (_di (tp4/tp4-rpc-each! ss (cmds4 r
+                (tp4/tp4-j (list "DIST_INIT" 1 r 4 "nccl" "127.0.0.1" p1 (cat "dma_flt_" (str p1)) 30000))) 60000))
+         (bs (tp4/tp4-map-parse-i (tp4/tp4-rpc-all! ss "FILL bf16 131072 1.0" 30000) "bf"))
+         (evr (tp4/tp4-map-parse-i (tp4/tp4-rpc-all! ss "EVENT_CREATE 2" 30000) "ev"))
+         (evd (tp4/tp4-map-parse-i (tp4/tp4-rpc-all! ss "EVENT_CREATE 2" 30000) "ev")))
+    ;; Warm up pg 1 so g_dma[1] is RT_DMA_READY.
+    (tp4/tp4-rpc-each! ss (cmds4 r (cat "EVENT_RECORD " (str (nth r evr)) " 0")) 30000)
+    (tp4/tp4-rpc-each! ss (cmds4 r (tp4/tp4-j (list "SHM_DMA_AR_ASYNC" 1 (nth r bs) (nth r bs) "sum" (nth r evr) (nth r evd)))) 60000)
+    (tp4/tp4-rpc-each! ss (cmds4 r (cat "STREAM_WAIT_EVENT 0 " (str (nth r evd)))) 30000)
+    (tp4/tp4-rpc-all! ss "SYNC" 60000)
+    ;; Set 300 ms timeout on pg 1 and launch SHM_DMA_AR_ASYNC on rank 0 ONLY -> worker times out & sets rs_fault!
+    (raw-rpc! s0 "DIST_SET_TIMEOUT 1 300")
+    (raw-rpc! s0 (cat "EVENT_RECORD " (str (nth 0 evr)) " 0"))
+    (raw-rpc! s0 (tp4/tp4-j (list "SHM_DMA_AR_ASYNC" 1 (nth 0 bs) (nth 0 bs) "sum" (nth 0 evr) (nth 0 evd))))
+    (raw-rpc! s0 (cat "STREAM_WAIT_EVENT 0 " (str (nth 0 evd))))
+    (let ((sync-r (raw-rpc-try! s0 "SYNC"))
+          (dma-r (raw-rpc-try! s0 "SHM_DMA_SYNC 1")))
+      (check! (cat "SYNC must propagate rs_fault (got: " (cdr sync-r) ")")
+              (and (eq (car sync-r) 'err) (s/contains (cdr sync-r) "ERR_DIST_TIMEOUT")))
+      (check! (cat "SHM_DMA_SYNC must report rs_fault (got: " (cdr dma-r) ")")
+              (and (eq (car dma-r) 'err) (s/contains (cdr dma-r) "ERR_DIST_TIMEOUT"))))
+    ;; Destroy pg 1 across all 4 ranks (tears down g_dma[1]) and confirm clean recovery on pg 0!
+    (tp4/tp4-rpc-all! ss "DIST_DESTROY 1" 30000)
+    (tp4/tp4-rpc-all! ss "SYNC" 30000)
+    (tp4/tp4-rpc-each! ss (cmds4 r (cat "EVENT_FREE " (str (nth r evr)))) 30000)
+    (tp4/tp4-rpc-each! ss (cmds4 r (cat "EVENT_FREE " (str (nth r evd)))) 30000)
+    (tp4/tp4-free4! ss bs)
+    (print "  [PASS] Live 4-GPU SHM DMA worker fault injection -> SYNC ERR_DIST_TIMEOUT propagation & recovery OK")
+    t))
+
+;; Verifies RL_TP_DPO_WEIGHTS, randomized RL_LORA_A/B_ADD_BF16, RL_RECORD_TOKS, and SHM_DMA_AR_ASYNC on 4 live GPUs.
+(def- check-new-rl-and-dma! ((ss (list rt/RtSession)) (port i64)) -> bool (!io !fs !fs-ro !net !try)
+  (let* ((s0 (nth 0 ss))
+         ;; 1. RL_TP_DPO_WEIGHTS exact parity vs pure-host grpo70-dpo-weights
+         (lpt-v (fill-f32 (list -9.0 -0.5 -0.3  -9.0 -1.2 -0.8  -9.0 -0.4 -0.6  -9.0 -0.2 -0.3)
+                          (f32-vec-make 12 0.0) 0))
+         (lpr-v (fill-f32 (list -9.0 -0.9 -0.6  -9.0 -1.0 -0.7  -9.0 -0.5 -0.4  -9.0 -0.4 -0.5)
+                          (f32-vec-make 12 0.0) 0))
+         (tgts (list -100 5 6  -100 7 8  -100 9 10  -100 11 12))
+         (ref (gr/grpo70-dpo-weights lpt-v lpr-v tgts 3 2 0.2))
+         (lpt-h (must "up lpt" (rt/rt-upload-f32 s0 lpt-v)))
+         (lpr-h (must "up lpr" (rt/rt-upload-f32 s0 lpr-v)))
+         (tg-h (tp4/tp4-parse-i! (raw-rpc! s0 "ALLOC i32 12") "tg"))
+         (_tgs (raw-rpc! s0 (cat "SV_SET_I32 " (str tg-h) " -100,5,6,-100,7,8,-100,9,10,-100,11,12")))
+         (wt-h (tp4/tp4-parse-i! (raw-rpc! s0 "ALLOC f32 12") "wt"))
+         (met-h (tp4/tp4-parse-i! (raw-rpc! s0 "FILL f32 4 0.0") "met")))
+    (raw-rpc! s0 (tp4/tp4-j (list "RL_TP_DPO_WEIGHTS" lpt-h lpr-h tg-h wt-h met-h 2 3 -100 0.2)))
+    (raw-rpc! s0 "SYNC")
+    (let ((wv (must "dl dpo wt" (rt/rt-download-f32 s0 wt-h)))
+          (mv (must "dl dpo met" (rt/rt-download-f32 s0 met-h)))
+          (rw (nth 5 ref)))
+      (check-abs! "RL_TP_DPO_WEIGHTS loss" (f64 (at mv 0)) (nth 0 ref) 0.0005)
+      (check-abs! "RL_TP_DPO_WEIGHTS margin" (f64 (at mv 1)) (nth 3 ref) 0.0005)
+      (check-abs! "RL_TP_DPO_WEIGHTS acc" (f64 (at mv 2)) (nth 4 ref) 0.0005)
+      (check-abs! "RL_TP_DPO_WEIGHTS w[0]" (f64 (at wv 0)) (f64 (at rw 0)) 0.0001)
+      (check-abs! "RL_TP_DPO_WEIGHTS w[1]" (f64 (at wv 1)) (f64 (at rw 1)) 0.0002)
+      (check-abs! "RL_TP_DPO_WEIGHTS w[4]" (f64 (at wv 4)) (f64 (at rw 4)) 0.0002)
+      (check-abs! "RL_TP_DPO_WEIGHTS w[7]" (f64 (at wv 7)) (f64 (at rw 7)) 0.0002))
+    (free-strs! s0 (list (str lpt-h) (str lpr-h) (str tg-h) (str wt-h) (str met-h)))
+    ;; 2. Randomized full-buffer RL_LORA_A_BF16 + RL_LORA_B_ADD_BF16 (R=16 fast path + R=8 generic path)
+    (check-rl-lora-one! s0 8 256 512 16 701 "M8_N256_K512_R16")
+    (check-rl-lora-one! s0 6 192 256 8 711 "M6_N192_K256_R8")
+    ;; 3. RL_RECORD_TOKS multi-step 2-half write + OOB step clamp + hostile rejections
+    (check-rl-record-toks! s0)
+    ;; 4. Randomized multi-job 3 MiB SHM_DMA_AR_ASYNC + mean + len<W*64 slice + AR/RS mix + capture guards
+    (check-shm-dma-protocol! ss)
+    ;; 5. Real SHM DMA worker fault injection -> SYNC ERR_DIST_TIMEOUT propagation & recovery
+    (check-shm-dma-fault-propagation! ss port)
+    (print "  [PASS] Live 4-GPU RL_TP_DPO_WEIGHTS + randomized RL_LORA + RL_RECORD_TOKS + full SHM_DMA + fault OK")
+    t))
+
 ;; Gate 4: Live 4-GPU randomized multi-shard RL_TP_* (f32 + bf16, V_loc=521, +60 spikes, PPO clip),
-;; odd batch=3 vs batch=4 regression, L4 rollout validation, negative checks & active_handles == 0.
+;; odd batch=3 vs batch=4 regression, rollout validation, negative checks & active_handles == 0.
 (def- gate-live-4gpu! () -> bool (!io !fs !fs-ro !net !exec !try)
   (let* ((rt-bin (resolve-rt))
          (port (fx+ 29950 (fxmod (fxand (sys-time-ns) 1023) 400)))
@@ -580,6 +850,7 @@
          (s0 (nth 0 ss)))
     (check-rl-tp4-dtype! ss nil)
     (check-rl-tp4-dtype! ss t)
+    (check-new-rl-and-dma! ss port)
     ;; Negative safety checks: aliasing olse==otgt and v0+V overflow must reject cleanly!
     (let* ((lg (raw-rpc! s0 "FILL bf16 128 1.0"))
            (tg (raw-rpc! s0 "ALLOC i32 2"))
