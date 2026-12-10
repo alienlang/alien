@@ -230,6 +230,67 @@
       ((res/err-p w-ok) (res/Err (cat "AOSH1 bytes encoding failed: " (res/err-err w-ok))))
       (t (res/Ok (sha256 (res/ok-val w-ok)))))))
 
+;; Build CAPSTONE-A64-V1 AOSH1-A64 VirtIO-MMIO HalProfile (0x200-stride slots 0/1 at 0x0a000000/0x0a000200).
+;; Per HW-HAL Appendix A, DevGrantSpec IRQ rows use win-index=0 and irq-count=1; QEMU virt GICv3 INTIDs
+;; (48=blk_drv, 49=nic_drv, 50=kernel-only floor_blk at 0x0a000400 with zero EL0 grants) are pinned by
+;; the board map / DTB and exported as CAP_A64_INTID_* constants.
+(def- cap-aosh1-a64-profile ((consts (list dprof/PlatConstSpec))) -> dprof/HalProfile
+  (let ((mid (cap-region3-media-id)))
+    (dprof/make-halprofile
+      (list
+        (dprof/make-devgrantspec 1 1 nil 3 14 4 "" 167772672 512 7 0 0 0 0 1141899264 1142947840 12)
+        (dprof/make-devgrantspec 40 1 t 0 1 4 "" 167772160 512 3 0 0 4096 0 0 0 14)
+        (dprof/make-devgrantspec 40 2 t 2 1 4 "" 167772160 512 8 0 0 0 1 0 0 30)
+        (dprof/make-devgrantspec 40 3 t 3 1 4 "" 167772160 512 7 0 0 0 0 1140850688 1141899264 14)
+        (dprof/make-devgrantspec 46 1 t 0 14 4 "" 167772672 512 3 0 0 4096 0 0 0 14)
+        (dprof/make-devgrantspec 46 2 t 2 14 4 "" 167772672 512 8 0 0 0 1 0 0 30))
+      nil
+      nil
+      nil
+      (list
+        (dprof/make-wdtclientspec 2 1000 1000 t 2)
+        (dprof/make-wdtclientspec 40 500 500 nil 1)
+        (dprof/make-wdtclientspec 46 500 500 nil 1))
+      (list
+        (dprof/make-storepartspec 1 40 1 1 mid (cap-fs-off) (cap-fs-len) 4096 4096 4096 3 1 0 0 0 0))
+      consts
+      nil)))
+
+;; Validate AOSH1-A64 VirtIO-MMIO profile (positive const 16 = 1 and negative omitted/0 fixtures).
+(def- validate-aosh1-a64-gate ((trust (map i64 bool))) -> (res/Result str str)
+  (let* ((p-ok (cap-aosh1-a64-profile (list (dprof/make-platconstspec 16 1))))
+         (p-omit (cap-aosh1-a64-profile nil))
+         (p-zero (cap-aosh1-a64-profile (list (dprof/make-platconstspec 16 0))))
+         (v-ok (dprof/os-dev-prof-validate p-ok trust t))
+         (v-omit (dprof/os-dev-prof-validate p-omit trust t))
+         (v-zero (dprof/os-dev-prof-validate p-zero trust t))
+         (w-ok (dcert/os-dev-cert-aosh1-bytes p-ok trust t)))
+    (cond
+      ((res/err-p v-ok) (res/Err (cat "AOSH1-A64 positive validation failed: " (res/err-err v-ok))))
+      ((res/ok-p v-omit) (res/Err "AOSH1-A64 negative fixture (const 16 omitted) unexpectedly passed"))
+      ((res/ok-p v-zero) (res/Err "AOSH1-A64 negative fixture (const 16 = 0) unexpectedly passed"))
+      ((res/err-p w-ok) (res/Err (cat "AOSH1-A64 bytes encoding failed: " (res/err-err w-ok))))
+      (t (res/Ok (sha256 (res/ok-val w-ok)))))))
+
+;; Build AOSN1-A64 NetPolicy for CAPSTONE-A64-V1 (direct connected-UDP export by trusted files dom 3;
+;; desktop/alien-pic consent is deferred to CAPSTONE-A64-V1.1).
+(def- cap-aosn1-a64-policy ((aosp1-digest str)) -> nprof/NetPolicy
+  (nprof/make-netpolicy
+    (nprof/PROFILE-T3-HW)
+    (nprof/BACKEND-NATIVE)
+    2
+    aosp1-digest
+    (nprof/os-net-zero-digest32)
+    (list (nprof/make-netdomainspec 3 nil t))
+    (list (nprof/make-netinterfacespec 1 1 (nprof/os-net-ipv4-bytes 10 42 0 2) 24
+                                       (nprof/os-net-ipv4-bytes 0 0 0 0) 1500))
+    nil
+    nil
+    (list (nprof/make-nethostmapentry "peer.capstone.lan"
+            (list (nprof/make-netaddr 4 (nprof/os-net-ipv4-bytes 10 42 0 1)))))
+    (list (nprof/make-netgrantspec 3 1 0 1 16 2 32 0 0 0 0 0 0 4242 4242 1 0 1400 48 1 23 0 ""
+                                   "peer.capstone.lan"))))
+
 ;; Build AOSN1 NetPolicy (PROFILE-T3-HW + BACKEND-NATIVE); optionally include untrusted alien-ai (13).
 (def- cap-aosn1-policy ((aosp1-digest str) (include-ai bool)) -> nprof/NetPolicy
   (let ((doms (if include-ai
@@ -296,6 +357,10 @@
                        (mk-svc 6 "alien-pic" "org.alienos.alien-pic" 0 31 '(3 14))
                        (mk-svc 14 "display" "org.alienos.display" 1 31 '(3))
                        (mk-svc 40 "blk_drv" "org.alienos.blk-drv" 1 15 nil)))
+                ((equal kind "a64_v1")
+                 (list (mk-svc 3 "files" "org.alienos.files" 1 31 '(40))
+                       (mk-svc 40 "blk_drv" "org.alienos.blk-drv" 1 15 nil)
+                       (mk-svc 46 "nic_drv" "org.alienos.nic-drv" 0 15 nil)))
                 ((equal kind "neg")
                  (list (mk-svc 3 "files" "org.alienos.files" 1 31 '(40))
                        (mk-svc 6 "alien-pic" "org.alienos.alien-pic" 0 31 '(3 14))
@@ -327,12 +392,12 @@
           (res/Err (cat "AOSI1 round-trip decode failed: " (res/err-err dr)))
           (res/Ok (sha256 wire)))))))
 
-;; Bundle of all validated CAPSTONE-KVM-V1 policy digests.
+;; Bundle of all validated CAPSTONE-KVM-V1 and CAPSTONE-A64-V1 policy digests.
 (struct CapDigests
-  (aosp1 str) (aosbs1 str) (aosn1 str) (aosn1-neg str) (aosd1 str) (aosh1 str)
-  (aosi1-full str) (aosi1-w1 str) (aosi1-mc str) (aosi1-w2 str) (aosi1-neg str))
+  (aosp1 str) (aosbs1 str) (aosn1 str) (aosn1-neg str) (aosn1-a64 str) (aosd1 str) (aosh1 str) (aosh1-a64 str)
+  (aosi1-full str) (aosi1-w1 str) (aosi1-mc str) (aosi1-w2 str) (aosi1-neg str) (aosi1-a64 str))
 
-;; Validate all six certified policies (plus negative AOSH1, AOSN1-neg, AOSI1-neg) and return their 32-byte digests.
+;; Validate all six certified policies (plus negative AOSH1, AOSH1-A64, AOSN1-neg/a64, AOSI1-neg/a64) and return digests.
 (def- validate-all-policies () -> (res/Result CapDigests str)
   (let* ((spaces (cap-aosp1-spaces))
          (grants (cap-aosp1-grants))
@@ -349,34 +414,44 @@
               (d-aosbs1 (sha256 (res/ok-val r-aosbs1)))
               (p-net (cap-aosn1-policy d-aosp1 nil))
               (p-net-neg (cap-aosn1-policy d-aosp1 t))
+              (p-net-a64 (cap-aosn1-a64-policy d-aosp1))
               (v-net1 (nprof/os-net-policy-validate-with-aosp1 p-net d-aosp1 trust))
               (v-net2 (nprof/os-net-policy-validate-with-aosp1 p-net-neg d-aosp1 trust-ai))
+              (v-net3 (nprof/os-net-policy-validate-with-aosp1 p-net-a64 d-aosp1 trust))
               (r-net (ncert/os-net-cert-policy-digest-raw p-net))
               (r-net-neg (ncert/os-net-cert-policy-digest-raw p-net-neg))
+              (r-net-a64 (ncert/os-net-cert-policy-digest-raw p-net-a64))
               (r-aosd1 (validate-aosd1 spaces grants))
               (r-aosh1 (validate-aosh1-gate trust))
+              (r-aosh1-a64 (validate-aosh1-a64-gate trust))
               (r-i-full (validate-aosi1 (cap-aosi1-policy "full")))
               (r-i-w1 (validate-aosi1 (cap-aosi1-policy "w1")))
               (r-i-mc (validate-aosi1 (cap-aosi1-policy "w1_mc")))
               (r-i-w2 (validate-aosi1 (cap-aosi1-policy "w2")))
-              (r-i-neg (validate-aosi1 (cap-aosi1-policy "neg"))))
+              (r-i-neg (validate-aosi1 (cap-aosi1-policy "neg")))
+              (r-i-a64 (validate-aosi1 (cap-aosi1-policy "a64_v1"))))
          (cond
            ((res/err-p v-net1) (res/Err (cat "AOSN1 aosp1-join failed: " (res/err-err v-net1))))
            ((res/err-p v-net2) (res/Err (cat "AOSN1-neg aosp1-join failed: " (res/err-err v-net2))))
+           ((res/err-p v-net3) (res/Err (cat "AOSN1-A64 aosp1-join failed: " (res/err-err v-net3))))
            ((res/err-p r-net) (res/Err (cat "AOSN1 digest failed: " (res/err-err r-net))))
            ((res/err-p r-net-neg) (res/Err (cat "AOSN1-neg digest failed: " (res/err-err r-net-neg))))
+           ((res/err-p r-net-a64) (res/Err (cat "AOSN1-A64 digest failed: " (res/err-err r-net-a64))))
            ((res/err-p r-aosd1) (res/Err (res/err-err r-aosd1)))
            ((res/err-p r-aosh1) (res/Err (res/err-err r-aosh1)))
+           ((res/err-p r-aosh1-a64) (res/Err (res/err-err r-aosh1-a64)))
            ((res/err-p r-i-full) (res/Err (res/err-err r-i-full)))
            ((res/err-p r-i-w1) (res/Err (res/err-err r-i-w1)))
            ((res/err-p r-i-mc) (res/Err (res/err-err r-i-mc)))
            ((res/err-p r-i-w2) (res/Err (res/err-err r-i-w2)))
            ((res/err-p r-i-neg) (res/Err (res/err-err r-i-neg)))
+           ((res/err-p r-i-a64) (res/Err (res/err-err r-i-a64)))
            (t (res/Ok (make-capdigests d-aosp1 d-aosbs1 (res/ok-val r-net) (res/ok-val r-net-neg)
-                                       (res/ok-val r-aosd1) (res/ok-val r-aosh1)
+                                       (res/ok-val r-net-a64) (res/ok-val r-aosd1)
+                                       (res/ok-val r-aosh1) (res/ok-val r-aosh1-a64)
                                        (res/ok-val r-i-full) (res/ok-val r-i-w1)
                                        (res/ok-val r-i-mc) (res/ok-val r-i-w2)
-                                       (res/ok-val r-i-neg))))))))))
+                                       (res/ok-val r-i-neg) (res/ok-val r-i-a64))))))))))
 
 ;; ---------------------------------------------------------------------------
 ;; 3. Deterministic SIG-HYBRID-1 Keys, Signing & Offline Verification
@@ -604,13 +679,49 @@
           (res/Err (cat "AOSA1 decode failed for " app-id ": " (res/err-err dr)))
           (res/Ok (cons (sha256 aosa1) (bc/bpk-sysbundle-encode aosa1 (list elf)))))))))
 
-;; Build a minimal valid ELF64 stub for self-test round-trips.
-(def- dummy-elf64 () -> str
+;; Build a minimal valid ELF64 stub for the requested e_machine (62 = x86_64, 183 = aarch64).
+(def- dummy-elf64-mach ((em i64)) -> str
   (let ((hdr (cat (bc/bpk-u8 127) "ELF" (bc/bpk-u8 2) (bc/bpk-u8 1) (bc/bpk-u8 1) (repeat-byte 0 9)
-                  (bc/bpk-u16 2) (bc/bpk-u16 62) (bc/bpk-u32 1) (bc/bpk-u64 1073741824)
+                  (bc/bpk-u16 2) (bc/bpk-u16 em) (bc/bpk-u32 1) (bc/bpk-u64 1073741824)
                   (bc/bpk-u64 64) (bc/bpk-u64 0) (bc/bpk-u32 0) (bc/bpk-u16 64) (bc/bpk-u16 56)
                   (bc/bpk-u16 0) (bc/bpk-u16 64) (bc/bpk-u16 0) (bc/bpk-u16 0))))
     (cat hdr (repeat-byte 144 64))))
+
+;; Build a minimal valid x86-64 ELF64 stub for self-test round-trips.
+(def- dummy-elf64 () -> str
+  (dummy-elf64-mach 62))
+
+;; True when arch is a supported target architecture ("x86_64" or "aarch64").
+(def- valid-arch-p ((arch str)) -> bool
+  (or (equal arch "x86_64") (equal arch "aarch64")))
+
+;; Expected ELF64 e_machine for arch (62 = EM_X86_64, 183 = EM_AARCH64).
+(def- arch-e-machine ((arch str)) -> i64
+  (if (equal arch "aarch64") 183 62))
+
+;; Verify one non-empty ELF64 binary matches the target architecture's e_machine (62 or 183).
+(def- check-elf-arch ((label str) (elf str) (arch str)) -> (res/Result bool str)
+  (let ((want (arch-e-machine arch)))
+    (cond
+      ((fx< (len elf) 64)
+       (res/Err (cat "ELF too short (< 64 B) for " label " (" (str (len elf)) " B)")))
+      ((or (not (fx= (byte elf 0) 127)) (not (equal (sub elf 1 4) "ELF"))
+           (not (fx= (byte elf 4) 2)) (not (fx= (byte elf 5) 1)))
+       (res/Err (cat "invalid ELF64 LE header on " label)))
+      (t
+       (let ((em (fxor (byte elf 18) (fxshl (byte elf 19) 8))))
+         (if (fx= em want)
+           (res/Ok t)
+           (res/Err (cat "ELF arch mismatch on " label ": got e_machine=" (str em)
+                         ", expected " (str want) " (" arch ")"))))))))
+
+;; Verify every non-empty (label . elf-bytes) pair matches arch; fails closed on first mismatch.
+(def- check-all-elfs-arch ((pairs (list (pair str str))) (arch str)) -> (res/Result bool str)
+  (cond
+    ((null pairs) (res/Ok t))
+    ((equal (cdr (car pairs)) "") (check-all-elfs-arch (cdr pairs) arch))
+    (t (let ((r (check-elf-arch (car (car pairs)) (cdr (car pairs)) arch)))
+         (if (res/err-p r) r (check-all-elfs-arch (cdr pairs) arch))))))
 
 ;; Build SigBlock bytes according to variant (handles normal, mixed_role, and NEG-1 signature/framing variants).
 (def- build-variant-sigblock ((anc CapAnchors) (aosu1-wire str) (variant str)) -> (res/Result str str)
@@ -760,6 +871,30 @@
                (let ((ref-ai (bc/make-sysbundleref "org.alienos.alien-ai" h-ai start-off (len b-ai))))
                  (res/Ok (cons (cons ref-ai refs1) (cat b-ai raw1))))))))))))
 
+;; Assemble reduced CAPSTONE-A64-V1 bundles (blk_drv, files, nic_drv; sorted ascending by app_id).
+(def- build-a64-v1-bundles ((blk-elf str) (files-elf str) (nic-elf str) (pub-kid str)
+                            (pol bc/InitPolicy) (start-off i64))
+    -> (res/Result (pair (list bc/SysBundleRef) str) str)
+  (let* ((r-blk (build-sysbundle "org.alienos.blk-drv" "blk_drv" blk-elf 15 nil pub-kid pol))
+         (r-files (build-sysbundle "org.alienos.files" "files" files-elf 31
+                                   (list (bc/make-ipcrequest "blk_drv" 1)) pub-kid pol))
+         (r-nic (build-sysbundle "org.alienos.nic-drv" "nic_drv" nic-elf 15 nil pub-kid pol)))
+    (cond
+      ((res/err-p r-blk) (res/Err (res/err-err r-blk)))
+      ((res/err-p r-files) (res/Err (res/err-err r-files)))
+      ((res/err-p r-nic) (res/Err (res/err-err r-nic)))
+      (t
+       (let* ((b-blk (cdr (res/ok-val r-blk))) (h-blk (car (res/ok-val r-blk)))
+              (b-files (cdr (res/ok-val r-files))) (h-files (car (res/ok-val r-files)))
+              (b-nic (cdr (res/ok-val r-nic))) (h-nic (car (res/ok-val r-nic)))
+              (off-blk start-off)
+              (off-files (fx+ off-blk (len b-blk)))
+              (off-nic (fx+ off-files (len b-files)))
+              (ref-blk (bc/make-sysbundleref "org.alienos.blk-drv" h-blk off-blk (len b-blk)))
+              (ref-files (bc/make-sysbundleref "org.alienos.files" h-files off-files (len b-files)))
+              (ref-nic (bc/make-sysbundleref "org.alienos.nic-drv" h-nic off-nic (len b-nic))))
+         (res/Ok (cons (list ref-blk ref-files ref-nic) (cat b-blk b-files b-nic))))))))
+
 ;; Find a SysBundleRef by app_id in refs, returning its offset + len - 1 byte index, or -1 if absent.
 (def- find-bundle-last-byte ((refs (list bc/SysBundleRef)) (app-id str)) -> i64
   (cond
@@ -768,9 +903,9 @@
      (fx+ (bc/sysbundleref-offset (car refs)) (fx- (bc/sysbundleref-len (car refs)) 1)))
     (t (find-bundle-last-byte (cdr refs) app-id))))
 
-;; Build ReleaseManifest applying any AOSU1-level variant mutations before signing.
+;; Build ReleaseManifest applying arch-specific AOSH1/AOSI1 digests and AOSU1-level variant mutations before signing.
 (def- build-variant-aosu1 ((d CapDigests) (k-elf str) (i-elf str) (refs (list bc/SysBundleRef))
-                           (aosi1-kind str) (svn i64) (variant str)) -> bc/ReleaseManifest
+                           (aosi1-kind str) (svn i64) (variant str) (arch str)) -> bc/ReleaseManifest
   (let* ((tier (if (equal variant "bad_tier") 5 (cap-tier)))
          (dcls (if (equal variant "bad_dev_class") (fx+ (cap-device-class) 1) (cap-device-class)))
          (ep (if (equal variant "bad_trust_epoch") 2 (cap-trust-epoch)))
@@ -780,23 +915,29 @@
          (i-cid (if (equal variant "bad_init_cid") (flip-bit i-cid0 0) i-cid0))
          (i-sz (if (equal variant "bad_overflow") (cap-slot-a-len) (len i-elf)))
          (d-aosp1 (if (equal variant "bad_policy_digest") (flip-bit (capdigests-aosp1 d) 0) (capdigests-aosp1 d)))
+         (d-aosh1 (if (equal arch "aarch64") (capdigests-aosh1-a64 d) (capdigests-aosh1 d)))
          (d-aosi1 (cond
+                    ((equal aosi1-kind "a64_v1") (capdigests-aosi1-a64 d))
                     ((equal aosi1-kind "neg") (capdigests-aosi1-neg d))
                     ((equal aosi1-kind "full") (capdigests-aosi1-full d))
                     ((equal aosi1-kind "w2") (capdigests-aosi1-w2 d))
                     ((equal aosi1-kind "w1_mc") (capdigests-aosi1-mc d))
                     (t (capdigests-aosi1-w1 d))))
-         (d-aosn1 (if (equal aosi1-kind "neg") (capdigests-aosn1-neg d) (capdigests-aosn1 d)))
+         (d-aosn1 (cond
+                    ((equal arch "aarch64") (capdigests-aosn1-a64 d))
+                    ((equal aosi1-kind "neg") (capdigests-aosn1-neg d))
+                    (t (capdigests-aosn1 d))))
          (tpkg (if (equal variant "bad_nonrot") (sha256 "CAPSTONE-BAD-NONROT") (bc/bpk-zero32)))
          (nrec (if (equal variant "bad_nonrot") (sha256 "CAPSTONE-BAD-NEXTREC") (bc/bpk-zero32)))
          (label (cond
+                  ((equal arch "aarch64") "capstone-a64-v1")
                   ((equal aosi1-kind "neg") "capstone-neg")
                   ((equal aosi1-kind "full") "capstone-w3")
                   ((equal aosi1-kind "w2") "capstone-w2")
                   (t "capstone-w1"))))
     (bc/make-releasemanifest 1 tier ep dcls 1 svn 1 1 4096 3 60000 1 k-cid (len k-elf) i-cid i-sz
                              d-aosp1 (capdigests-aosbs1 d) d-aosn1 d-aosi1
-                             (capdigests-aosd1 d) (capdigests-aosh1 d) tpkg nrec refs label)))
+                             (capdigests-aosd1 d) d-aosh1 tpkg nrec refs label)))
 
 ;; Closed list of supported --variant values for NEG-1 / NEG-2 / NEG-3 / NEG-6C disk packing.
 (def- valid-variant-p ((v str)) -> bool
@@ -829,22 +970,38 @@
            (res/Err (cat "positive slot sig count below threshold: " (str (res/ok-val r-sc)))))
           (t (res/Ok t)))))))
 
-;; Pack an exact 8 MiB capstone_disk.img for Wave-1, Wave-2, Wave-3, or negative-probe ELF payloads, SVN, and variant.
-(def- pack-capstone-disk ((d CapDigests) (anc CapAnchors) (k-elf str) (i-elf str) (blk-elf str)
-                          (files-elf str) (probe-elf str) (disp-elf str) (pic-elf str)
-                          (nic-elf str) (ai-elf str) (svn i64) (variant str)) -> (res/Result str str)
-  (let* ((w2 (and (not (equal disp-elf "")) (not (equal pic-elf ""))))
+;; Pack an exact 8 MiB capstone_disk.img for target arch ("x86_64" or "aarch64"), enforcing ELF e_machine on all inputs.
+(def- pack-capstone-disk-arch ((d CapDigests) (anc CapAnchors) (k-elf str) (i-elf str) (blk-elf str)
+                               (files-elf str) (probe-elf str) (disp-elf str) (pic-elf str)
+                               (nic-elf str) (ai-elf str) (svn i64) (variant str) (arch str))
+    -> (res/Result str str)
+  (let* ((is-a64 (equal arch "aarch64"))
+         (has-d (not (equal disp-elf "")))
+         (has-ap (not (equal pic-elf "")))
+         (w2 (and has-d has-ap))
          (has-nic (not (equal nic-elf "")))
          (has-ai (not (equal ai-elf "")))
+         (has-p (not (equal probe-elf "")))
          (multi (equal variant "multi_caller"))
-         (aosi1-kind (cond (has-ai "neg") (has-nic "full") (w2 "w2") (multi "w1_mc") (t "w1"))))
+         (a64-red (and is-a64 has-nic (not w2)))
+         (aosi1-kind (cond (a64-red "a64_v1") (has-ai "neg") (has-nic "full") (w2 "w2") (multi "w1_mc") (t "w1")))
+         (elf-pairs (list (cons "kernel" k-elf) (cons "init" i-elf) (cons "blk" blk-elf)
+                          (cons "files" files-elf) (cons "probe" probe-elf) (cons "display" disp-elf)
+                          (cons "alienpic" pic-elf) (cons "nic" nic-elf) (cons "alienai" ai-elf)))
+         (r-arch (if (valid-arch-p arch) (check-all-elfs-arch elf-pairs arch)
+                   (res/Err (cat "unknown --arch (expected x86_64 or aarch64): " arch)))))
     (cond
+      ((res/err-p r-arch) (res/Err (res/err-err r-arch)))
       ((not (valid-variant-p variant)) (res/Err (cat "unknown --variant: " variant)))
-      ((and has-nic (not w2)) (res/Err "--nic requires --display and --alienpic"))
-      ((and has-ai (not has-nic)) (res/Err "--alienai requires --nic, --display, and --alienpic"))
+      ((and is-a64 (not has-nic))
+       (res/Err "--arch aarch64 requires --nic (CAPSTONE-A64-V1 profile: blk + files + nic)"))
+      ((and is-a64 (or has-d has-ap has-ai has-p multi (equal variant "bad_bundle_alienpic")))
+       (res/Err "--arch aarch64 rejects --display/--alienpic/--alienai/--probe/multi_caller (CAPSTONE-A64-V1 is blk + files + nic only)"))
+      ((and has-nic (not w2) (not is-a64)) (res/Err "--nic requires --display and --alienpic"))
+      ((and has-ai (not (and has-nic w2))) (res/Err "--alienai requires --nic, --display, and --alienpic"))
       ((and (equal variant "bad_bundle_alienpic") (not w2))
        (res/Err "bad_bundle_alienpic requires Wave-2 --display and --alienpic"))
-      ((and w2 (or multi (not (equal probe-elf ""))))
+      ((and w2 (or multi has-p))
        (res/Err "--probe / multi_caller cannot be combined with Wave-2/Wave-3 ELFs"))
       ((and (equal variant "bad_elf_entry") (fx< (len files-elf) 32))
        (res/Err "bad_elf_entry requires files ELF >= 32 bytes"))
@@ -855,6 +1012,9 @@
                            files-elf))
               (start-off (fx+ (len k-elf) (len i-elf)))
               (r-b (cond
+                     (a64-red
+                      (build-a64-v1-bundles blk-elf files-eff nic-elf
+                                            (hybridanchor-key-id (capanchors-rel anc)) pol start-off))
                      (has-nic
                       (build-w3-bundles blk-elf files-eff disp-elf pic-elf nic-elf ai-elf
                                         (hybridanchor-key-id (capanchors-rel anc)) pol start-off))
@@ -868,7 +1028,7 @@
            (res/Err (res/err-err r-b))
            (let* ((refs (car (res/ok-val r-b)))
                   (bundles-raw (cdr (res/ok-val r-b)))
-                  (m (build-variant-aosu1 d k-elf i-elf refs aosi1-kind svn variant))
+                  (m (build-variant-aosu1 d k-elf i-elf refs aosi1-kind svn variant arch))
                   (aosu1-wire (bc/bpk-aosu1-encode m))
                   (r-sb (build-variant-sigblock anc aosu1-wire variant))
                   (r-r0 (build-region0-aosc (sha256 aosu1-wire) svn variant))
@@ -903,6 +1063,233 @@
                           (if (fx= (len img) (cap-disk-bytes))
                             (res/Ok img)
                             (res/Err (cat "disk image length mismatch: " (str (len img)))))))))))))))))))
+
+;; Backwards-compatible default x86-64 disk packer wrapper.
+(def- pack-capstone-disk ((d CapDigests) (anc CapAnchors) (k-elf str) (i-elf str) (blk-elf str)
+                          (files-elf str) (probe-elf str) (disp-elf str) (pic-elf str)
+                          (nic-elf str) (ai-elf str) (svn i64) (variant str)) -> (res/Result str str)
+  (pack-capstone-disk-arch d anc k-elf i-elf blk-elf files-elf probe-elf disp-elf pic-elf
+                           nic-elf ai-elf svn variant "x86_64"))
+
+;; True when every byte of b in [i, n) is zero.
+(def- all-zero-bytes-p ((b str) (i i64) (n i64)) -> bool
+  (cond
+    ((fx>= i n) t)
+    ((not (fx= (byte b i) 0)) nil)
+    (t (all-zero-bytes-p b (fx+ i 1) n))))
+
+;; Verify EVERY AppEntry in a SysBundle: exact bounds, AOSB1 Merkle CID, and ELF e_machine for ELF entries.
+(def- verify-bundle-entries ((aid str) (ents (list bc/AppEntry)) (bbytes str) (pos i64) (chunk i64) (arch str))
+    -> (res/Result i64 str)
+  (if (null ents)
+    (res/Ok pos)
+    (let* ((ent (car ents))
+           (esz (bc/appentry-size ent)))
+      (if (or (fx< esz 1) (fx> (fx+ pos esz) (len bbytes)))
+        (res/Err (cat "SysBundle entry blob out of bounds: " aid))
+        (let* ((blob (sub bbytes pos (fx+ pos esz)))
+               (cid (bblob/bpk-blob-cid blob chunk))
+               (r-em (if (fx= (bc/appentry-kind ent) 2) (check-elf-arch aid blob arch) (res/Ok t))))
+          (cond
+            ((not (equal cid (bc/appentry-cid ent)))
+             (res/Err (cat "SysBundle entry AOSB1 CID mismatch: " aid)))
+            ((res/err-p r-em) (res/Err (res/err-err r-em)))
+            (t (verify-bundle-entries aid (cdr ents) bbytes (fx+ pos esz) chunk arch))))))))
+
+;; Verify EVERY AppResource in a SysBundle: exact bounds and AOSB1 Merkle CID.
+(def- verify-bundle-resources ((aid str) (ress (list bc/AppResource)) (bbytes str) (pos i64) (chunk i64))
+    -> (res/Result i64 str)
+  (if (null ress)
+    (res/Ok pos)
+    (let* ((res-item (car ress))
+           (rsz (bc/appresource-size res-item)))
+      (if (or (fx< rsz 0) (fx> (fx+ pos rsz) (len bbytes)))
+        (res/Err (cat "SysBundle resource blob out of bounds: " aid))
+        (let* ((blob (sub bbytes pos (fx+ pos rsz)))
+               (cid (bblob/bpk-blob-cid blob chunk)))
+          (if (not (equal cid (bc/appresource-cid res-item)))
+            (res/Err (cat "SysBundle resource AOSB1 CID mismatch: " aid))
+            (verify-bundle-resources aid (cdr ress) bbytes (fx+ pos rsz) chunk)))))))
+
+;; Verify every SysBundleRef in Slot A payload: contiguous offsets (zero gaps), AOSA1 digest, ALL entries/resources,
+;; zero trailing bytes per bundle, and ELF e_machine; returns (bundle-count . end-offset).
+(def- verify-disk-bundles ((refs (list bc/SysBundleRef)) (payload str) (arch str) (start-off i64))
+    -> (res/Result (pair i64 i64) str)
+  (verify-disk-bundles-loop refs payload arch start-off 0))
+
+;; Tail-recursive verifier over SysBundleRef list enforcing contiguous layout and zero trailing bytes.
+(def- verify-disk-bundles-loop ((refs (list bc/SysBundleRef)) (payload str) (arch str) (exp-off i64) (cnt i64))
+    -> (res/Result (pair i64 i64) str)
+  (if (null refs)
+    (res/Ok (cons cnt exp-off))
+    (let* ((ref (car refs))
+           (aid (bc/sysbundleref-app-id ref))
+           (off (bc/sysbundleref-offset ref))
+           (blen (bc/sysbundleref-len ref)))
+      (cond
+        ((not (fx= off exp-off))
+         (res/Err (cat "SysBundleRef non-contiguous offset (gap/overlap) for " aid
+                       ": got " (str off) ", expected " (str exp-off))))
+        ((or (fx< blen 4) (fx> (fx+ off blen) (len payload)))
+         (res/Err (cat "SysBundleRef out of payload bounds: " aid)))
+        (t
+         (let* ((bbytes (sub payload off (fx+ off blen)))
+                (r-sp (bc/bpk-sysbundle-split bbytes)))
+           (if (res/err-p r-sp)
+             (res/Err (cat "SysBundle split failed for " aid ": " (res/err-err r-sp)))
+             (let* ((aosa1 (car (res/ok-val r-sp)))
+                    (boff (cdr (res/ok-val r-sp)))
+                    (r-am (bc/bpk-aosa1-decode aosa1)))
+               (cond
+                 ((not (equal (sha256 aosa1) (bc/sysbundleref-aosa1 ref)))
+                  (res/Err (cat "SysBundle AOSA1 digest mismatch for " aid)))
+                 ((res/err-p r-am)
+                  (res/Err (cat "SysBundle AOSA1 decode failed for " aid ": " (res/err-err r-am))))
+                 (t
+                  (let* ((am (res/ok-val r-am))
+                         (ents (bc/appmanifest-entries am))
+                         (chunk (bc/appmanifest-chunk-size am)))
+                    (if (null ents)
+                      (res/Err (cat "SysBundle has zero entries: " aid))
+                      (let ((r-e (verify-bundle-entries aid ents bbytes boff chunk arch)))
+                        (if (res/err-p r-e)
+                          (res/Err (res/err-err r-e))
+                          (let ((r-r (verify-bundle-resources aid (bc/appmanifest-resources am)
+                                                              bbytes (res/ok-val r-e) chunk)))
+                            (cond
+                              ((res/err-p r-r) (res/Err (res/err-err r-r)))
+                              ((not (fx= (res/ok-val r-r) blen))
+                               (res/Err (cat "SysBundle has unexpected trailing bytes for " aid
+                                             ": consumed " (str (res/ok-val r-r)) " of " (str blen))))
+                              (t (verify-disk-bundles-loop (cdr refs) payload arch
+                                                           (fx+ off blen) (fx+ cnt 1)))))))))))))))))))
+
+;; Verify dual AOSC mirrors (mirror 0 == mirror 1 exact bytes, active Slot A bootable, SVN & release_seq match AOSU1).
+(def- verify-aosc-mirrors ((img str) (u1-wire str) (u1 bc/ReleaseManifest)) -> (res/Result bool str)
+  (let* ((b0 (sub img 0 128))
+         (b1 (sub img 4096 4224))
+         (r-m0 (bctl/bpk-aosc-decode b0))
+         (r-m1 (bctl/bpk-aosc-decode b1)))
+    (cond
+      ((res/err-p r-m0) (res/Err (cat "AOSC mirror 0 decode failed: " (res/err-err r-m0))))
+      ((res/err-p r-m1) (res/Err (cat "AOSC mirror 1 decode failed: " (res/err-err r-m1))))
+      ((not (equal b0 b1)) (res/Err "AOSC mirror 1 does not match mirror 0"))
+      (t
+       (let ((m0 (res/ok-val r-m0)))
+         (cond
+           ((not (fx= (bctl/bootcontrol-active m0) 0))
+            (res/Err "AOSC active slot must be 0 (Slot A)"))
+           ((not (or (fx= (bctl/bootcontrol-state-a m0) (bctl/BPK-ST-GOOD))
+                     (and (fx= (bctl/bootcontrol-state-a m0) (bctl/BPK-ST-PENDING))
+                          (fx> (bctl/bootcontrol-tries-a m0) 0))))
+            (res/Err "AOSC Slot A state is not bootable (GOOD or PENDING with tries > 0)"))
+           ((not (fx= (bctl/bootcontrol-state-b m0) (bctl/BPK-ST-EMPTY)))
+            (res/Err "AOSC Slot B state must be EMPTY"))
+           ((not (equal (bctl/bootcontrol-release-a m0) (sha256 u1-wire)))
+            (res/Err "AOSC release_a digest does not match Slot A AOSU1"))
+           ((not (fx= (bctl/bootcontrol-svn-a m0) (bc/releasemanifest-svn u1)))
+            (res/Err "AOSC svn_a does not match AOSU1 svn"))
+           ((not (fx= (bctl/bootcontrol-rel-seq-a m0) (bc/releasemanifest-release-seq u1)))
+            (res/Err "AOSC rel_seq_a does not match AOSU1 release_seq"))
+           (t (res/Ok t))))))))
+
+;; Verify all 6 AOSU1 policy digests (AOSP1, AOSBS1, AOSN1, AOSI1, AOSD1, AOSH1) and metadata against target arch.
+(def- verify-aosu1-policy-digests ((u1 bc/ReleaseManifest) (d CapDigests) (arch str)) -> (res/Result bool str)
+  (let* ((is-a64 (equal arch "aarch64"))
+         (i1 (bc/releasemanifest-aosi1 u1))
+         (n1 (bc/releasemanifest-aosn1 u1))
+         (x64-i1-ok (or (equal i1 (capdigests-aosi1-w1 d)) (equal i1 (capdigests-aosi1-mc d))
+                        (equal i1 (capdigests-aosi1-w2 d)) (equal i1 (capdigests-aosi1-full d))
+                        (equal i1 (capdigests-aosi1-neg d))))
+         (want-n1 (cond
+                    (is-a64 (capdigests-aosn1-a64 d))
+                    ((equal i1 (capdigests-aosi1-neg d)) (capdigests-aosn1-neg d))
+                    (t (capdigests-aosn1 d))))
+         (want-h1 (if is-a64 (capdigests-aosh1-a64 d) (capdigests-aosh1 d))))
+    (cond
+      ((not (fx= (bc/releasemanifest-tier u1) (cap-tier)))
+       (res/Err "AOSU1 tier mismatch"))
+      ((not (fx= (bc/releasemanifest-trust-epoch u1) (cap-trust-epoch)))
+       (res/Err "AOSU1 trust_epoch mismatch"))
+      ((not (fx= (bc/releasemanifest-device-class u1) (cap-device-class)))
+       (res/Err "AOSU1 device_class mismatch"))
+      ((not (equal (bc/releasemanifest-aosp1 u1) (capdigests-aosp1 d)))
+       (res/Err "AOSU1 AOSP1 digest mismatch"))
+      ((not (equal (bc/releasemanifest-aosbs1 u1) (capdigests-aosbs1 d)))
+       (res/Err "AOSU1 AOSBS1 digest mismatch"))
+      ((not (equal (bc/releasemanifest-aosd1 u1) (capdigests-aosd1 d)))
+       (res/Err "AOSU1 AOSD1 digest mismatch"))
+      ((not (equal (bc/releasemanifest-aosh1 u1) want-h1))
+       (res/Err (cat "AOSU1 AOSH1 digest mismatch for arch=" arch)))
+      ((and is-a64 (not (equal i1 (capdigests-aosi1-a64 d))))
+       (res/Err "AOSU1 AOSI1 digest does not match CAPSTONE-A64-V1 profile"))
+      ((and (not is-a64) (not x64-i1-ok))
+       (res/Err "AOSU1 AOSI1 digest does not match any CAPSTONE-KVM-V1 x86_64 profile"))
+      ((not (equal n1 want-n1))
+       (res/Err (cat "AOSU1 AOSN1 digest mismatch for arch=" arch)))
+      ((and is-a64 (not (equal (bc/releasemanifest-version-label u1) "capstone-a64-v1")))
+       (res/Err "AOSU1 version_label mismatch for arch=aarch64"))
+      ((and is-a64 (not (fx= (len (bc/releasemanifest-apps u1)) 3)))
+       (res/Err "AOSU1 expected exactly 3 bundles (blk_drv, files, nic_drv) for arch=aarch64"))
+      (t (res/Ok t)))))
+
+;; Verify a complete packed 8 MiB Capstone disk image (dual AOSC, AOSSLOT1, AOSU1, all 6 policy digests,
+;; SIG-HYBRID-1, AOSB1, e_machine, contiguous bundles, zero trailing padding, Region 3).
+(def- verify-packed-disk-bytes ((img str) (d CapDigests) (anc CapAnchors) (arch str)) -> (res/Result str str)
+  (cond
+    ((not (valid-arch-p arch)) (res/Err (cat "unknown --arch: " arch)))
+    ((not (fx= (len img) (cap-disk-bytes)))
+     (res/Err (cat "disk image expected " (str (cap-disk-bytes)) " B, got " (str (len img)))))
+    (t
+     (let* ((slot-slice (sub img (cap-slot-a-off) (fx+ (cap-slot-a-off) (cap-slot-a-len))))
+            (r-sf (bc/bpk-slot-split slot-slice (cap-slot-a-len))))
+       (if (res/err-p r-sf)
+         (res/Err (cat "AOSSLOT1 split failed: " (res/err-err r-sf)))
+         (let* ((sf (res/ok-val r-sf))
+                (u1-wire (bc/slotframe-aosu1-wire sf))
+                (r-u1 (bc/bpk-aosu1-decode u1-wire t))
+                (r-sc (bs/bpk-sig-count-doc (capanchors-sig-keys anc) (bs/BPK-KIND-RELEASE)
+                                            u1-wire (bc/slotframe-sigblock sf))))
+           (cond
+             ((res/err-p r-u1) (res/Err (cat "AOSU1 decode failed: " (res/err-err r-u1))))
+             ((res/err-p r-sc) (res/Err (cat "SIG-HYBRID-1 verify failed: " (res/err-err r-sc))))
+             ((fx< (res/ok-val r-sc) (cap-thr-release))
+              (res/Err "SIG-HYBRID-1 signature count below threshold"))
+             (t
+              (let* ((u1 (res/ok-val r-u1))
+                     (r-aosc (verify-aosc-mirrors img u1-wire u1))
+                     (r-pol (verify-aosu1-policy-digests u1 d arch))
+                     (roff (bc/slotframe-region-off sf))
+                     (payload (sub slot-slice roff (len slot-slice)))
+                     (ksz (bc/releasemanifest-kernel-size u1))
+                     (isz (bc/releasemanifest-init-size u1)))
+                (cond
+                  ((res/err-p r-aosc) (res/Err (res/err-err r-aosc)))
+                  ((res/err-p r-pol) (res/Err (res/err-err r-pol)))
+                  ((or (fx< ksz 64) (fx< isz 64) (fx> (fx+ ksz isz) (len payload)))
+                   (res/Err "AOSU1 kernel/init payload sizes out of bounds"))
+                  (t
+                   (let* ((k-elf (sub payload 0 ksz))
+                          (i-elf (sub payload ksz (fx+ ksz isz)))
+                          (r-kem (check-elf-arch "kernel" k-elf arch))
+                          (r-iem (check-elf-arch "init" i-elf arch))
+                          (r-bs (verify-disk-bundles (bc/releasemanifest-apps u1) payload arch (fx+ ksz isz)))
+                          (r-fs (verify-region3-bytes (sub img (cap-fs-off) (cap-disk-bytes)))))
+                     (cond
+                       ((not (equal (sha256 k-elf) (bc/releasemanifest-kernel-cid u1)))
+                        (res/Err "kernel SHA-256 does not match AOSU1 kernel_cid"))
+                       ((not (equal (bblob/bpk-blob-cid i-elf 4096) (bc/releasemanifest-init-cid u1)))
+                        (res/Err "init AOSB1 CID does not match AOSU1 init_cid"))
+                       ((res/err-p r-kem) (res/Err (res/err-err r-kem)))
+                       ((res/err-p r-iem) (res/Err (res/err-err r-iem)))
+                       ((res/err-p r-bs) (res/Err (res/err-err r-bs)))
+                       ((not (all-zero-bytes-p payload (cdr (res/ok-val r-bs)) (len payload)))
+                        (res/Err "Slot A payload has non-zero trailing bytes after last SysBundle"))
+                       ((res/err-p r-fs) (res/Err (cat "Region 3 FS failed: " (res/err-err r-fs))))
+                       (t (res/Ok (cat "arch=" arch " e_machine=" (str (arch-e-machine arch))
+                                       " svn=" (str (bc/releasemanifest-svn u1))
+                                       " bundles=" (str (car (res/ok-val r-bs)))
+                                       " label=" (bc/releasemanifest-version-label u1)))))))))))))))))
 
 ;; ---------------------------------------------------------------------------
 ;; 6. C Header Emitter (--emit-policy-header)
@@ -1212,7 +1599,42 @@
                (res/Ok t)
                (res/Err "self-test neg6c_cls2 missing sunset.ppm or secret.ppm (cls=2 sinks=15)")))))))))
 
-;; Run all packer self-tests (policies, AOSH1 pos+neg, SIG-HYBRID-1 + NEG-1(e), Wave 1-3 disk round-trips, Region-3 FS).
+;; Verify AArch64 (--arch aarch64) positive packing, --verify-disk, policy shape rejection, AOSC mirror 1 tampering,
+;; trailing payload tampering, and strict cross-arch rejection.
+(def- test-a64-pack-roundtrips ((d CapDigests) (anc CapAnchors) (x64-elf str)) -> (res/Result bool str)
+  (let* ((a64-elf (dummy-elf64-mach 183))
+         (r-a64 (pack-capstone-disk-arch d anc a64-elf a64-elf a64-elf a64-elf "" "" "" a64-elf "" 2 "normal" "aarch64"))
+         (r-a64-svn3 (pack-capstone-disk-arch d anc a64-elf a64-elf a64-elf a64-elf "" "" "" a64-elf "" 3 "normal" "aarch64"))
+         (r-no-nic (pack-capstone-disk-arch d anc a64-elf a64-elf a64-elf a64-elf "" "" "" "" "" 2 "normal" "aarch64"))
+         (r-w3-a64 (pack-capstone-disk-arch d anc a64-elf a64-elf a64-elf a64-elf "" a64-elf a64-elf a64-elf "" 2 "normal" "aarch64"))
+         (r-allx64 (pack-capstone-disk-arch d anc x64-elf x64-elf x64-elf x64-elf "" "" "" x64-elf "" 2 "normal" "aarch64"))
+         (r-mix (pack-capstone-disk-arch d anc a64-elf a64-elf a64-elf x64-elf "" "" "" a64-elf "" 2 "normal" "aarch64"))
+         (r-a64-on-x64 (pack-capstone-disk-arch d anc a64-elf a64-elf a64-elf a64-elf "" "" "" "" "" 2 "normal" "x86_64")))
+    (cond
+      ((res/err-p r-a64) (res/Err (cat "self-test AArch64 pack failed: " (res/err-err r-a64))))
+      ((res/err-p r-a64-svn3) (res/Err (cat "self-test AArch64 svn=3 pack failed: " (res/err-err r-a64-svn3))))
+      ((res/ok-p r-no-nic) (res/Err "self-test --arch aarch64 unexpectedly accepted missing --nic"))
+      ((res/ok-p r-w3-a64) (res/Err "self-test --arch aarch64 unexpectedly accepted --display/--alienpic"))
+      ((res/ok-p r-allx64) (res/Err "self-test --arch aarch64 unexpectedly accepted pure x86-64 ELFs"))
+      ((res/ok-p r-mix) (res/Err "self-test --arch aarch64 unexpectedly accepted mixed a64/x64 ELFs"))
+      ((res/ok-p r-a64-on-x64) (res/Err "self-test --arch x86_64 unexpectedly accepted AArch64 ELFs"))
+      (t
+       (let* ((img-a64 (res/ok-val r-a64))
+              (img-svn3 (res/ok-val r-a64-svn3))
+              (img-bad-m1 (splice-bytes img-a64 4096 (sub img-svn3 4096 4224)))
+              (img-bad-pad (flip-bit img-a64 (fx- (fx+ (cap-slot-a-off) (cap-slot-a-len)) 1)))
+              (r-vok (verify-packed-disk-bytes img-a64 d anc "aarch64"))
+              (r-vbad (verify-packed-disk-bytes img-a64 d anc "x86_64"))
+              (r-vm1 (verify-packed-disk-bytes img-bad-m1 d anc "aarch64"))
+              (r-vpad (verify-packed-disk-bytes img-bad-pad d anc "aarch64")))
+         (cond
+           ((res/err-p r-vok) (res/Err (cat "self-test AArch64 --verify-disk failed: " (res/err-err r-vok))))
+           ((res/ok-p r-vbad) (res/Err "self-test AArch64 disk unexpectedly passed --verify-disk --arch x86_64"))
+           ((res/ok-p r-vm1) (res/Err "self-test tampered AOSC mirror 1 unexpectedly passed --verify-disk"))
+           ((res/ok-p r-vpad) (res/Err "self-test non-zero Slot A trailing byte unexpectedly passed --verify-disk"))
+           (t (res/Ok t))))))))
+
+;; Run all packer self-tests (policies, AOSH1 pos+neg, SIG-HYBRID-1 + NEG-1(e), Wave 1-3 + AArch64 round-trips, Region-3 FS).
 (def- run-self-test () -> (res/Result bool str)
   (let ((r-err (verify-error-table)))
     (if (res/err-p r-err)
@@ -1264,7 +1686,7 @@
                            ((res/err-p r-w2-bad) (res/Err (cat "self-test bad_bundle_alienpic failed: " (res/err-err r-w2-bad))))
                            ((res/ok-p r-w1-badpic) (res/Err "self-test bad_bundle_alienpic accepted without Wave-2 ELFs"))
                            ((res/err-p r-w3) r-w3)
-                           (t (res/Ok t))))))))))))))))
+                           (t (test-a64-pack-roundtrips d anc elf))))))))))))))))
 
 ;; Check that s is a non-empty ASCII decimal integer string.
 (def- digits-only-p ((s str) (i i64) (n i64)) -> bool
@@ -1301,23 +1723,55 @@
 (def- print-lines ((xs (list str))) -> bool (!io)
   (if (null xs) t (progn (print (car xs)) (print-lines (cdr xs)))))
 
-;; Handle --emit-policy-header OUT.h.
-(def- cmd-emit-header ((out-path str)) -> i64 (!io !fs)
-  (let ((r-pol (validate-all-policies)))
-    (if (res/err-p r-pol)
-      (progn (print-err (cat "[FAIL] " (res/err-err r-pol))) 1)
-      (let* ((d (res/ok-val r-pol))
-             (r-anc (build-cap-anchors (capdigests-aosbs1 d))))
-        (if (res/err-p r-anc)
-          (progn (print-err (cat "[FAIL] " (res/err-err r-anc))) 1)
-          (progn
-            (write-file out-path (render-policy-header d (res/ok-val r-anc)))
-            (print (cat "[PASS] emitted " out-path))
-            0))))))
+;; Render AArch64 CAPSTONE-A64-V1 policy header suffix (AOSH1-A64 VirtIO-MMIO layout INTID 48/49/50 + AOSI1-A64).
+(def- render-a64-policy-header ((d CapDigests) (anc CapAnchors)) -> str
+  (cat
+    "/* Auto-generated by tools/os_capstone_pack.aln --arch aarch64 -- DO NOT EDIT BY HAND. */\n"
+    "/* TEST ANCHOR: NOT FOR PRODUCTION */\n"
+    "#ifndef CAPSTONE_A64_POLICY_TABLES_H\n"
+    "#define CAPSTONE_A64_POLICY_TABLES_H\n\n"
+    "#include <stdint.h>\n\n"
+    "#define CAP_A64_TEST_ANCHOR 1\n"
+    "#define CAP_A64_E_MACHINE 183u\n"
+    "#define CAP_A64_VIRTIO_BLK_MMIO   0x0a000000ULL\n"
+    "#define CAP_A64_VIRTIO_NET_MMIO   0x0a000200ULL\n"
+    "#define CAP_A64_VIRTIO_FLOOR_MMIO 0x0a000400ULL\n"
+    "#define CAP_A64_VIRTIO_STRIDE     0x00000200ULL\n"
+    "#define CAP_A64_INTID_BLK         48u\n"
+    "#define CAP_A64_INTID_NET         49u\n"
+    "#define CAP_A64_INTID_FLOOR       50u\n\n"
+    (c-u8-array "CAP_A64_AOST1_ED_PK" (hybridanchor-ed-pk (capanchors-rel anc)))
+    (c-u8-array "CAP_A64_AOST1_KEY_ID" (hybridanchor-key-id (capanchors-rel anc)))
+    (c-u8-array "CAP_A64_DIGEST_AOSP1" (capdigests-aosp1 d))
+    (c-u8-array "CAP_A64_DIGEST_AOSBS1" (capdigests-aosbs1 d))
+    (c-u8-array "CAP_A64_DIGEST_AOSN1_A64" (capdigests-aosn1-a64 d))
+    (c-u8-array "CAP_A64_DIGEST_AOSI1_A64" (capdigests-aosi1-a64 d))
+    (c-u8-array "CAP_A64_DIGEST_AOSH1_A64" (capdigests-aosh1-a64 d))
+    "#endif\n"))
 
-;; Handle --pack-disk OUT.img ...
+;; Handle --emit-policy-header OUT.h [--arch x86_64|aarch64].
+(def- cmd-emit-header ((out-path str) (arch str)) -> i64 (!io !fs)
+  (if (not (valid-arch-p arch))
+    (progn (print-err (cat "[FAIL] unknown --arch: " arch)) 1)
+    (let ((r-pol (validate-all-policies)))
+      (if (res/err-p r-pol)
+        (progn (print-err (cat "[FAIL] " (res/err-err r-pol))) 1)
+        (let* ((d (res/ok-val r-pol))
+               (r-anc (build-cap-anchors (capdigests-aosbs1 d))))
+          (if (res/err-p r-anc)
+            (progn (print-err (cat "[FAIL] " (res/err-err r-anc))) 1)
+            (let ((hdr (if (equal arch "aarch64")
+                         (render-a64-policy-header d (res/ok-val r-anc))
+                         (render-policy-header d (res/ok-val r-anc)))))
+              (write-file out-path hdr)
+              (print (cat "[PASS] emitted " out-path " (arch=" arch ")"))
+              0)))))))
+
+;; Handle --pack-disk OUT.img [--arch x86_64|aarch64] ...
 (def- cmd-pack-disk ((args (list str))) -> i64 (!io !fs !fs-ro)
   (let* ((out-path (flag-val args "--pack-disk" ""))
+         (arch (flag-val args "--arch" "x86_64"))
+         (is-a64 (equal arch "aarch64"))
          (k-path (flag-val args "--kernel" ""))
          (i-path (flag-val args "--init" ""))
          (b-path (flag-val args "--blk" ""))
@@ -1341,13 +1795,19 @@
          (in3 (if has-n (append in2 (list n-path)) in2))
          (in-files (if has-ai (append in3 (list ai-path)) in3)))
     (cond
+      ((not (valid-arch-p arch))
+       (progn (print-err (cat "[FAIL] unknown --arch (expected x86_64 or aarch64): " arch)) 1))
       ((or (equal out-path "") (equal k-path "") (equal i-path "") (equal b-path "") (equal f-path ""))
        (progn (print-err "[FAIL] --pack-disk requires OUT.img --kernel --init --blk --files") 1))
+      ((and is-a64 (not has-n))
+       (progn (print-err "[FAIL] --arch aarch64 requires --nic (CAPSTONE-A64-V1 profile: blk + files + nic)") 1))
+      ((and is-a64 (or has-d has-ap has-ai has-p (equal variant "multi_caller")))
+       (progn (print-err "[FAIL] --arch aarch64 rejects --display/--alienpic/--alienai/--probe/multi_caller") 1))
       ((not (eq has-d has-ap))
        (progn (print-err "[FAIL] --display and --alienpic must be passed together") 1))
-      ((and has-n (not (and has-d has-ap)))
+      ((and has-n (not (and has-d has-ap)) (not is-a64))
        (progn (print-err "[FAIL] --nic requires --display and --alienpic") 1))
-      ((and has-ai (not has-n))
+      ((and has-ai (not (and has-n has-d has-ap)))
        (progn (print-err "[FAIL] --alienai requires --nic, --display, and --alienpic") 1))
       ((and has-p (or has-d has-ap has-n has-ai))
        (progn (print-err "[FAIL] --probe cannot be combined with --display/--alienpic/--nic/--alienai") 1))
@@ -1385,14 +1845,14 @@
                    ((and has-ai (fx= (len ai-elf) 0))
                     (progn (print-err "[FAIL] --alienai ELF file is empty (0 bytes)") 1))
                    (t
-                    (let ((r-img (pack-capstone-disk d (res/ok-val r-anc) k-elf i-elf b-elf f-elf
-                                                     p-elf d-elf ap-elf n-elf ai-elf svn variant)))
+                    (let ((r-img (pack-capstone-disk-arch d (res/ok-val r-anc) k-elf i-elf b-elf f-elf
+                                                          p-elf d-elf ap-elf n-elf ai-elf svn variant arch)))
                       (if (res/err-p r-img)
                         (progn (print-err (cat "[FAIL] " (res/err-err r-img))) 1)
                         (progn
                           (write-file out-path (res/ok-val r-img))
                           (print (cat "[PASS] packed " out-path " (" (str (len (res/ok-val r-img)))
-                                      " B, variant=" variant ", svn=" (str svn) ")"))
+                                      " B, arch=" arch ", variant=" variant ", svn=" (str svn) ")"))
                           0))))))))))))))
 
 ;; Decode one ASCII hex nibble (0..15) or -1 on invalid character.
@@ -1481,9 +1941,30 @@
                   (print-lines (res/ok-val r))
                   0)))))))))
 
-;; CLI entrypoint supporting --self-test, --emit-policy-header, --pack-disk, and --verify-fs-region.
+;; Handle --verify-disk DISK.img [--arch x86_64|aarch64].
+(def- cmd-verify-disk ((disk-path str) (arch str)) -> i64 (!io !fs-ro)
+  (cond
+    ((not (valid-arch-p arch))
+     (progn (print-err (cat "[FAIL] unknown --arch (expected x86_64 or aarch64): " arch)) 1))
+    ((or (equal disk-path "") (null (sys-stat disk-path)))
+     (progn (print-err (cat "[FAIL] disk image not found: " disk-path)) 1))
+    (t
+     (let ((r-pol (validate-all-policies)))
+       (if (res/err-p r-pol)
+         (progn (print-err (cat "[FAIL] " (res/err-err r-pol))) 1)
+         (let* ((d (res/ok-val r-pol))
+                (r-anc (build-cap-anchors (capdigests-aosbs1 d))))
+           (if (res/err-p r-anc)
+             (progn (print-err (cat "[FAIL] " (res/err-err r-anc))) 1)
+             (let ((r-v (verify-packed-disk-bytes (read-file disk-path) d (res/ok-val r-anc) arch)))
+               (if (res/err-p r-v)
+                 (progn (print-err (cat "[FAIL] --verify-disk: " (res/err-err r-v))) 1)
+                 (progn (print (cat "[PASS] verified " disk-path " (" (res/ok-val r-v) ")")) 0))))))))))
+
+;; CLI entrypoint supporting --self-test, --emit-policy-header, --pack-disk, --verify-disk, and --verify-fs-region.
 (def xa-cli-main () -> i64 (!io !fs !fs-ro)
-  (let ((args (cdr (sys-argv))))
+  (let* ((args (cdr (sys-argv)))
+         (arch (flag-val args "--arch" "x86_64")))
     (cond
       ((not (null (member "--self-test" args)))
        (let ((r (run-self-test)))
@@ -1491,13 +1972,15 @@
            (progn (print "[PASS] os_capstone_pack self-test") 0)
            (progn (print-err (cat "[FAIL] os_capstone_pack self-test: " (res/err-err r))) 1))))
       ((not (null (member "--emit-policy-header" args)))
-       (cmd-emit-header (flag-val args "--emit-policy-header" "")))
+       (cmd-emit-header (flag-val args "--emit-policy-header" "") arch))
       ((not (null (member "--pack-disk" args)))
        (cmd-pack-disk args))
+      ((not (null (member "--verify-disk" args)))
+       (cmd-verify-disk (flag-val args "--verify-disk" "") arch))
       ((not (null (member "--verify-fs-region" args)))
        (cmd-verify-fs (flag-val args "--verify-fs-region" "")
                       (flag-val args "--aosk-key" "")))
       (t
        (progn
-         (print-err "Usage: os_capstone_pack.aln [--self-test | --emit-policy-header OUT.h | --pack-disk OUT.img ... | --verify-fs-region DISK.img [--aosk-key HEX32]]")
+         (print-err "Usage: os_capstone_pack.aln [--self-test | --emit-policy-header OUT.h [--arch A] | --pack-disk OUT.img [--arch A] ... | --verify-disk DISK.img [--arch A] | --verify-fs-region DISK.img [--aosk-key HEX32]]")
          1)))))

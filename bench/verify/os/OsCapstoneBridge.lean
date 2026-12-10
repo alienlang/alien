@@ -2144,4 +2144,985 @@ theorem capstone_c10b_classical_sig_frame_check (args : Slice)
     · rw [h1] at h; simp only [↓reduceIte] at h; cases h
   · rw [hlen] at h; simp only [↓reduceIte] at h; cases h
 
+/-! ## Section 11: CAPSTONE-A64-V1 Class (c) AArch64 Platform Leaf Refinement Proofs -/
+
+private theorem ult_eq_false_iff (a b : W) : BitVec.ult a b = false ↔ b.toNat ≤ a.toNat := by
+  rw [BitVec.ult_eq_decide]
+  by_cases h : a.toNat < b.toNat
+  · simp [h]
+  · simp [h]; omega
+
+private theorem ule_eq_false_iff (a b : W) : BitVec.ule a b = false ↔ b.toNat < a.toNat := by
+  rw [BitVec.ule_eq_decide]
+  by_cases h : a.toNat ≤ b.toNat
+  · simp [h]
+  · simp [h]; omega
+
+/-- Inner overlap loop helper: if `elf_hdr_check_a64.loop_43` exits with `Flow.next _` starting
+from `0 <= j <= i <= 16`, then for every `k` in `[j, i)` that is a non-zero-`memsz` `PT_LOAD`,
+the page-rounded span `[lo, hi)` is disjoint from `[jlo, jhi)`. -/
+private theorem elf_a64_inner_loop_disjoint :
+    ∀ (fuel : Nat) (img : Slice)
+      (n entry phoff phnum eok i poff ptype pflags foff vaddr filesz memsz lo endv hi j j' : W),
+      (0 : Int) ≤ j.toInt → j.toInt ≤ i.toInt → i.toInt ≤ 16 →
+      elf_hdr_check_a64.loop_43 fuel img n entry phoff phnum eok i poff ptype pflags foff vaddr filesz memsz lo endv hi j =
+        some (Flow.next j') →
+      ∀ (k : Nat), j.toNat ≤ k → k < i.toNat →
+        ∃ jtype jvaddr jmemsz : W,
+          img.load (phoff + BitVec.ofNat 64 k * (56 : W)) 0 4 = some jtype ∧
+          img.load ((phoff + BitVec.ofNat 64 k * (56 : W)) + (16 : W)) 0 8 = some jvaddr ∧
+          img.load ((phoff + BitVec.ofNat 64 k * (56 : W)) + (40 : W)) 0 8 = some jmemsz ∧
+          ((jtype = (1 : W) ∧ jmemsz ≠ (0 : W)) →
+            let jlo := jvaddr &&& (-4096 : W)
+            let jhi := ((jvaddr + jmemsz) + (4095 : W)) &&& (-4096 : W)
+            jhi.toNat ≤ lo.toNat ∨ hi.toNat ≤ jlo.toNat) := by
+  intro fuel
+  induction fuel with
+  | zero => intro _ _ _ _ _ _ _ _ _ _ _ _ _ _ _ _ _ _ _ _ _ _ h; cases h
+  | succ f ih =>
+    intro img n entry phoff phnum eok i poff ptype pflags foff vaddr filesz memsz lo endv hi j j' hj0 hji hi16 h
+    have hj_nat : (j.toNat : Int) = j.toInt := by
+      have hc := BitVec.toInt_eq_toNat_cond j; split at hc <;> omega
+    have hi_nat : (i.toNat : Int) = i.toInt := by
+      have hc := BitVec.toInt_eq_toNat_cond i; split at hc <;> omega
+    unfold elf_hdr_check_a64.loop_43 at h
+    cases hlt : BitVec.slt j i
+    · rw [hlt] at h; simp only [Bool.false_eq_true, ↓reduceIte] at h
+      have hge : i.toInt ≤ j.toInt := (slt_eq_false_iff j i).mp hlt
+      intro k hk1 hk2; omega
+    · rw [hlt] at h; simp only [↓reduceIte] at h
+      have hlt_int : j.toInt < i.toInt := (BitVec.slt_iff_toInt_lt (x := j) (y := i)).mp hlt
+      rw [option_bind_eq_some] at h; rcases h with ⟨jtype, hjtype, h⟩
+      rw [option_bind_eq_some] at h; rcases h with ⟨jvaddr, hjvaddr, h⟩
+      rw [option_bind_eq_some] at h; rcases h with ⟨jmemsz, hjmemsz, h⟩
+      have hj1_toNat : (j + (1 : W)).toNat = j.toNat + 1 := by
+        rw [BitVec.toNat_add]; have h1 : (1 : W).toNat = 1 := rfl; rw [h1]; omega
+      have hj1_toInt : (j + (1 : W)).toInt = j.toInt + 1 := by
+        have hc := BitVec.toInt_eq_toNat_cond (j + (1 : W)); split at hc <;> omega
+      have hj_ofNat : BitVec.ofNat 64 j.toNat = j := by simp
+      cases hcond : ((jtype == (1 : W)) && (jmemsz != (0 : W)))
+      · rw [hcond] at h; simp only [Bool.false_eq_true, ↓reduceIte] at h
+        have hsub := ih img n entry phoff phnum eok i poff ptype pflags foff vaddr filesz memsz lo endv hi (j + (1 : W)) j'
+          (by omega) (by omega) hi16 h
+        intro k hk1 hk2
+        by_cases hkeq : k = j.toNat
+        · subst hkeq
+          refine ⟨jtype, jvaddr, jmemsz, ?_, ?_, ?_, ?_⟩
+          · rw [hj_ofNat]; exact hjtype
+          · rw [hj_ofNat]; exact hjvaddr
+          · rw [hj_ofNat]; exact hjmemsz
+          · rintro ⟨ht1, hms⟩
+            subst ht1
+            simp only [beq_self_eq_true, Bool.true_and] at hcond
+            exact absurd ((bne_eq_false_iff _ _).mp hcond) hms
+        · exact hsub k (by omega) hk2
+      · rw [hcond] at h; simp only [↓reduceIte] at h
+        cases hov : (BitVec.ult lo (((jvaddr + jmemsz) + (4095 : W)) &&& (-4096 : W)) &&
+                     BitVec.ult (jvaddr &&& (-4096 : W)) hi)
+        · rw [hov] at h; simp only [Bool.false_eq_true, ↓reduceIte] at h
+          have hsub := ih img n entry phoff phnum eok i poff ptype pflags foff vaddr filesz memsz lo endv hi (j + (1 : W)) j'
+            (by omega) (by omega) hi16 h
+          intro k hk1 hk2
+          by_cases hkeq : k = j.toNat
+          · subst hkeq
+            refine ⟨jtype, jvaddr, jmemsz, ?_, ?_, ?_, ?_⟩
+            · rw [hj_ofNat]; exact hjtype
+            · rw [hj_ofNat]; exact hjvaddr
+            · rw [hj_ofNat]; exact hjmemsz
+            · intro _
+              rw [Bool.and_eq_false_iff] at hov
+              rcases hov with h1 | h2
+              · exact Or.inl ((ult_eq_false_iff _ _).mp h1)
+              · exact Or.inr ((ult_eq_false_iff _ _).mp h2)
+          · exact hsub k (by omega) hk2
+        · rw [hov] at h; simp only [↓reduceIte] at h; cases h
+
+/-- Outer phdr loop helper: `elf_hdr_check_a64.loop_25` never returns a positive `Flow.ret`. -/
+private theorem elf_a64_outer_loop_no_pos_ret :
+    ∀ (fuel : Nat) (img : Slice) (n entry phoff phnum eok i r : W),
+      elf_hdr_check_a64.loop_25 fuel img n entry phoff phnum eok i = some (Flow.ret r) →
+      r.toInt < 0 := by
+  intro fuel
+  induction fuel with
+  | zero => intro _ _ _ _ _ _ _ _ h; cases h
+  | succ f ih =>
+    intro img n entry phoff phnum eok i r h
+    unfold elf_hdr_check_a64.loop_25 at h
+    cases hlt : BitVec.slt i phnum
+    · rw [hlt] at h; simp only [Bool.false_eq_true, ↓reduceIte] at h; cases h
+    · rw [hlt] at h; simp only [↓reduceIte] at h
+      rw [option_bind_eq_some] at h; rcases h with ⟨ptype, _, h⟩
+      rw [option_bind_eq_some] at h; rcases h with ⟨pflags, _, h⟩
+      rw [option_bind_eq_some] at h; rcases h with ⟨foff, _, h⟩
+      rw [option_bind_eq_some] at h; rcases h with ⟨vaddr, _, h⟩
+      rw [option_bind_eq_some] at h; rcases h with ⟨filesz, _, h⟩
+      rw [option_bind_eq_some] at h; rcases h with ⟨memsz, _, h⟩
+      split at h
+      · split at h
+        · cases h; decide
+        · split at h
+          · cases h; decide
+          · split at h
+            · cases h; decide
+            · split at h
+              · cases h; decide
+              · split at h
+                · split at h
+                  · cases h; decide
+                  · cases hnest : elf_hdr_check_a64.loop_43 loopFuel img n entry phoff phnum eok i
+                        (phoff + i * (56 : W)) ptype pflags foff vaddr filesz memsz
+                        (vaddr &&& (-4096 : W)) (vaddr + memsz) (((vaddr + memsz) + (4095 : W)) &&& (-4096 : W)) (0 : W) with
+                    | none => rw [hnest] at h; cases h
+                    | some fl =>
+                      rw [hnest] at h
+                      cases fl with
+                      | ret r' =>
+                        dsimp only [Flow.nest] at h
+                        cases h
+                        have hinner : ∀ fl' a b c d e g k l m o p q s t u v w x rr,
+                            elf_hdr_check_a64.loop_43 fl' a b c d e g k l m o p q s t u v w x = some (Flow.ret rr) →
+                            rr.toInt < 0 := by
+                          intro fl'
+                          induction fl' with
+                          | zero => intro _ _ _ _ _ _ _ _ _ _ _ _ _ _ _ _ _ _ _ hr; cases hr
+                          | succ ff ihf =>
+                            intro a b c d e g k l m o p q s t u v w x rr hr
+                            unfold elf_hdr_check_a64.loop_43 at hr
+                            dsimp only at hr
+                            cases hlt' : BitVec.slt x k
+                            · rw [hlt'] at hr; simp only [Bool.false_eq_true, ↓reduceIte] at hr; cases hr
+                            · rw [hlt'] at hr; simp only [↓reduceIte] at hr
+                              rw [option_bind_eq_some] at hr; rcases hr with ⟨_, _, hr⟩
+                              rw [option_bind_eq_some] at hr; rcases hr with ⟨_, _, hr⟩
+                              rw [option_bind_eq_some] at hr; rcases hr with ⟨_, _, hr⟩
+                              cases hc1 : (_ == (1 : W) && (_ != (0 : W)))
+                              · rw [hc1] at hr; simp only [Bool.false_eq_true, ↓reduceIte] at hr
+                                exact ihf _ _ _ _ _ _ _ _ _ _ _ _ _ _ _ _ _ _ _ hr
+                              · rw [hc1] at hr; simp only [↓reduceIte] at hr
+                                split at hr
+                                · cases hr; decide
+                                · exact ihf _ _ _ _ _ _ _ _ _ _ _ _ _ _ _ _ _ _ _ hr
+                        exact hinner _ _ _ _ _ _ _ _ _ _ _ _ _ _ _ _ _ _ _ _ hnest
+                      | next _ =>
+                        dsimp only [Flow.nest] at h
+                        split at h
+                        · exact ih _ _ _ _ _ _ _ _ h
+                        · exact ih _ _ _ _ _ _ _ _ h
+                · exact ih _ _ _ _ _ _ _ _ h
+      · exact ih _ _ _ _ _ _ _ _ h
+
+/-- Outer phdr loop invariant: if `elf_hdr_check_a64.loop_25` completes with `Flow.next (eok', i')`
+starting from `0 <= i <= phnum <= 16`, then:
+1. Every `PT_LOAD` entry `m` in `[i, phnum)` obeys strict W^X, `filesz <= memsz`, file bounds,
+   page congruence, checked non-wrapping `[0x40000000, 0x40100000)` rounded bounds for ALL
+   `memsz != 0` (including `memsz >= 2^63`), and pairwise disjointness from all earlier
+   non-zero-`memsz` `PT_LOAD` entries `k < m`.
+2. If `eok' != eok`, then there exists a `PT_LOAD` entry `m` in `[i, phnum)` with `PF_X`,
+   strict W^X, non-zero `memsz` and `filesz`, file-backed `entry` in `[vaddr, vaddr + filesz)`,
+   and page-rounded bounds inside `[0x40000000, 0x40100000)`. -/
+private theorem elf_a64_outer_loop_sound :
+    ∀ (fuel : Nat) (img : Slice) (n entry phoff phnum eok i eok' i' : W),
+      (0 : Int) ≤ i.toInt → i.toInt ≤ phnum.toInt → phnum.toInt ≤ 16 →
+      elf_hdr_check_a64.loop_25 fuel img n entry phoff phnum eok i = some (Flow.next (eok', i')) →
+      (∀ (m : Nat), i.toNat ≤ m → m < phnum.toNat →
+        ∃ ptype pflags foff vaddr filesz memsz : W,
+          img.load (phoff + BitVec.ofNat 64 m * (56 : W)) 0 4 = some ptype ∧
+          img.load ((phoff + BitVec.ofNat 64 m * (56 : W)) + (4 : W)) 0 4 = some pflags ∧
+          img.load ((phoff + BitVec.ofNat 64 m * (56 : W)) + (8 : W)) 0 8 = some foff ∧
+          img.load ((phoff + BitVec.ofNat 64 m * (56 : W)) + (16 : W)) 0 8 = some vaddr ∧
+          img.load ((phoff + BitVec.ofNat 64 m * (56 : W)) + (32 : W)) 0 8 = some filesz ∧
+          img.load ((phoff + BitVec.ofNat 64 m * (56 : W)) + (40 : W)) 0 8 = some memsz ∧
+          (ptype = (1 : W) →
+            (pflags &&& (3 : W)) ≠ (3 : W) ∧
+            filesz.toNat ≤ memsz.toNat ∧
+            foff.toNat ≤ n.toNat ∧
+            filesz.toNat ≤ (n - foff).toNat ∧
+            (foff &&& (4095 : W)) = (vaddr &&& (4095 : W)) ∧
+            (memsz ≠ (0 : W) →
+              let lo := vaddr &&& (-4096 : W)
+              let endv := vaddr + memsz
+              let hi := (endv + (4095 : W)) &&& (-4096 : W)
+              vaddr.toNat ≤ endv.toNat ∧
+              endv.toNat ≤ hi.toNat ∧
+              lo.toNat < hi.toNat ∧
+              (1073741824 : Nat) ≤ lo.toNat ∧
+              hi.toNat ≤ (1074790400 : Nat) ∧
+              ∀ (k : Nat), k < m →
+                ∃ jtype jvaddr jmemsz : W,
+                  img.load (phoff + BitVec.ofNat 64 k * (56 : W)) 0 4 = some jtype ∧
+                  img.load ((phoff + BitVec.ofNat 64 k * (56 : W)) + (16 : W)) 0 8 = some jvaddr ∧
+                  img.load ((phoff + BitVec.ofNat 64 k * (56 : W)) + (40 : W)) 0 8 = some jmemsz ∧
+                  ((jtype = (1 : W) ∧ jmemsz ≠ (0 : W)) →
+                    let jlo := jvaddr &&& (-4096 : W)
+                    let jhi := ((jvaddr + jmemsz) + (4095 : W)) &&& (-4096 : W)
+                    jhi.toNat ≤ lo.toNat ∨ hi.toNat ≤ jlo.toNat)))) ∧
+      (eok' ≠ eok →
+        ∃ (m : Nat) (ptype pflags foff vaddr filesz memsz : W),
+          i.toNat ≤ m ∧ m < phnum.toNat ∧
+          img.load (phoff + BitVec.ofNat 64 m * (56 : W)) 0 4 = some ptype ∧
+          img.load ((phoff + BitVec.ofNat 64 m * (56 : W)) + (4 : W)) 0 4 = some pflags ∧
+          img.load ((phoff + BitVec.ofNat 64 m * (56 : W)) + (8 : W)) 0 8 = some foff ∧
+          img.load ((phoff + BitVec.ofNat 64 m * (56 : W)) + (16 : W)) 0 8 = some vaddr ∧
+          img.load ((phoff + BitVec.ofNat 64 m * (56 : W)) + (32 : W)) 0 8 = some filesz ∧
+          img.load ((phoff + BitVec.ofNat 64 m * (56 : W)) + (40 : W)) 0 8 = some memsz ∧
+          ptype = (1 : W) ∧
+          (pflags &&& (1 : W)) ≠ (0 : W) ∧
+          (pflags &&& (3 : W)) ≠ (3 : W) ∧
+          memsz ≠ (0 : W) ∧
+          filesz ≠ (0 : W) ∧
+          filesz.toNat ≤ memsz.toNat ∧
+          vaddr.toNat ≤ entry.toNat ∧
+          entry.toNat < (vaddr + filesz).toNat ∧
+          (1073741824 : Nat) ≤ (vaddr &&& (-4096 : W)).toNat ∧
+          (((vaddr + memsz) + (4095 : W)) &&& (-4096 : W)).toNat ≤ (1074790400 : Nat)) := by
+  intro fuel
+  induction fuel with
+  | zero => intro _ _ _ _ _ _ _ _ _ _ _ _ h; cases h
+  | succ f ih =>
+    intro img n entry phoff phnum eok i eok' i' hi0 hip hph16 h
+    have hi_nat : (i.toNat : Int) = i.toInt := by
+      have hc := BitVec.toInt_eq_toNat_cond i; split at hc <;> omega
+    have hph_nat : (phnum.toNat : Int) = phnum.toInt := by
+      have hc := BitVec.toInt_eq_toNat_cond phnum; split at hc <;> omega
+    unfold elf_hdr_check_a64.loop_25 at h
+    cases hlt : BitVec.slt i phnum
+    · rw [hlt] at h; simp only [Bool.false_eq_true, ↓reduceIte] at h
+      cases h
+      have hge : phnum.toInt ≤ i.toInt := (slt_eq_false_iff i phnum).mp hlt
+      exact ⟨fun m hm1 hm2 => by omega, fun hne => absurd rfl hne⟩
+    · rw [hlt] at h; simp only [↓reduceIte] at h
+      have hlt_int : i.toInt < phnum.toInt := (BitVec.slt_iff_toInt_lt (x := i) (y := phnum)).mp hlt
+      rw [option_bind_eq_some] at h; rcases h with ⟨ptype, hptype, h⟩
+      rw [option_bind_eq_some] at h; rcases h with ⟨pflags, hpflags, h⟩
+      rw [option_bind_eq_some] at h; rcases h with ⟨foff, hfoff, h⟩
+      rw [option_bind_eq_some] at h; rcases h with ⟨vaddr, hvaddr, h⟩
+      rw [option_bind_eq_some] at h; rcases h with ⟨filesz, hfilesz, h⟩
+      rw [option_bind_eq_some] at h; rcases h with ⟨memsz, hmemsz, h⟩
+      have hi1_toNat : (i + (1 : W)).toNat = i.toNat + 1 := by
+        rw [BitVec.toNat_add]; have h1 : (1 : W).toNat = 1 := rfl; rw [h1]; omega
+      have hi1_toInt : (i + (1 : W)).toInt = i.toInt + 1 := by
+        have hc := BitVec.toInt_eq_toNat_cond (i + (1 : W)); split at hc <;> omega
+      have hi_ofNat : BitVec.ofNat 64 i.toNat = i := by simp
+      cases hpt : (ptype == (1 : W))
+      · rw [hpt] at h; simp only [Bool.false_eq_true, ↓reduceIte] at h
+        rcases ih img n entry phoff phnum eok (i + (1 : W)) eok' i' (by omega) (by omega) hph16 h with ⟨hsub, hesub⟩
+        refine ⟨?_, fun hne => ?_⟩
+        · intro m hm1 hm2
+          by_cases hmeq : m = i.toNat
+          · subst hmeq
+            refine ⟨ptype, pflags, foff, vaddr, filesz, memsz,
+                    by rw [hi_ofNat]; exact hptype, by rw [hi_ofNat]; exact hpflags,
+                    by rw [hi_ofNat]; exact hfoff, by rw [hi_ofNat]; exact hvaddr,
+                    by rw [hi_ofNat]; exact hfilesz, by rw [hi_ofNat]; exact hmemsz, ?_⟩
+            intro h1; subst h1; simp at hpt
+          · exact hsub m (by omega) hm2
+        · rcases hesub hne with ⟨m, pt, pf, fo, va, fs, ms, hm1, hm2, rest⟩
+          exact ⟨m, pt, pf, fo, va, fs, ms, by omega, hm2, rest⟩
+      · rw [hpt] at h; simp only [↓reduceIte] at h
+        have hpt_eq : ptype = (1 : W) := beq_iff_eq.mp hpt
+        cases hwx : ((pflags &&& (3 : W)) == (3 : W))
+        · rw [hwx] at h; simp only [Bool.false_eq_true, ↓reduceIte] at h
+          have hwx_ne : (pflags &&& (3 : W)) ≠ (3 : W) := (beq_eq_false_iff _ _).mp hwx
+          cases hfm : BitVec.ult memsz filesz
+          · rw [hfm] at h; simp only [Bool.false_eq_true, ↓reduceIte] at h
+            have hfm_le : filesz.toNat ≤ memsz.toNat := (ult_eq_false_iff _ _).mp hfm
+            cases hfb : (BitVec.ult n foff || BitVec.ult (n - foff) filesz)
+            · rw [hfb] at h; simp only [Bool.false_eq_true, ↓reduceIte] at h
+              rw [Bool.or_eq_false_iff] at hfb
+              have hfoff_le : foff.toNat ≤ n.toNat := (ult_eq_false_iff _ _).mp hfb.1
+              have hfsz_le : filesz.toNat ≤ (n - foff).toNat := (ult_eq_false_iff _ _).mp hfb.2
+              cases hpg : ((foff &&& (4095 : W)) != (vaddr &&& (4095 : W)))
+              · rw [hpg] at h; simp only [Bool.false_eq_true, ↓reduceIte] at h
+                have hpg_eq : (foff &&& (4095 : W)) = (vaddr &&& (4095 : W)) := (bne_eq_false_iff _ _).mp hpg
+                cases hms : (memsz != (0 : W))
+                · rw [hms] at h; simp only [Bool.false_eq_true, ↓reduceIte] at h
+                  have hms_eq : memsz = (0 : W) := (bne_eq_false_iff _ _).mp hms
+                  rcases ih img n entry phoff phnum eok (i + (1 : W)) eok' i' (by omega) (by omega) hph16 h with ⟨hsub, hesub⟩
+                  refine ⟨?_, fun hne => ?_⟩
+                  · intro m hm1 hm2
+                    by_cases hmeq : m = i.toNat
+                    · subst hmeq
+                      refine ⟨ptype, pflags, foff, vaddr, filesz, memsz,
+                              by rw [hi_ofNat]; exact hptype, by rw [hi_ofNat]; exact hpflags,
+                              by rw [hi_ofNat]; exact hfoff, by rw [hi_ofNat]; exact hvaddr,
+                              by rw [hi_ofNat]; exact hfilesz, by rw [hi_ofNat]; exact hmemsz, ?_⟩
+                      intro _
+                      exact ⟨hwx_ne, hfm_le, hfoff_le, hfsz_le, hpg_eq, fun hne0 => absurd hms_eq hne0⟩
+                    · exact hsub m (by omega) hm2
+                  · rcases hesub hne with ⟨m, pt, pf, fo, va, fs, ms, hm1, hm2, rest⟩
+                    exact ⟨m, pt, pf, fo, va, fs, ms, by omega, hm2, rest⟩
+                · rw [hms] at h; simp only [↓reduceIte] at h
+                  have hms_ne : memsz ≠ (0 : W) := bne_iff_ne.mp hms
+                  cases hspan : (BitVec.ult (vaddr + memsz) vaddr ||
+                                 (BitVec.ult (((vaddr + memsz) + (4095 : W)) &&& (-4096 : W)) (vaddr + memsz) ||
+                                  (BitVec.ule (((vaddr + memsz) + (4095 : W)) &&& (-4096 : W)) (vaddr &&& (-4096 : W)) ||
+                                   (BitVec.ult (vaddr &&& (-4096 : W)) (1073741824 : W) ||
+                                    BitVec.ult (1074790400 : W) (((vaddr + memsz) + (4095 : W)) &&& (-4096 : W))))))
+                  · rw [hspan] at h; simp only [Bool.false_eq_true, ↓reduceIte] at h
+                    simp only [Bool.or_eq_false_iff, ult_eq_false_iff, ule_eq_false_iff] at hspan
+                    rcases hspan with ⟨hs1, hs2, hs3, hs4, hs5⟩
+                    have hc1 : (1073741824 : W).toNat = 1073741824 := rfl
+                    have hc2 : (1074790400 : W).toNat = 1074790400 := rfl
+                    rw [hc1] at hs4; rw [hc2] at hs5
+                    cases hnest : elf_hdr_check_a64.loop_43 loopFuel img n entry phoff phnum eok i
+                        (phoff + i * (56 : W)) ptype pflags foff vaddr filesz memsz
+                        (vaddr &&& (-4096 : W)) (vaddr + memsz) (((vaddr + memsz) + (4095 : W)) &&& (-4096 : W)) (0 : W) with
+                    | none => rw [hnest] at h; cases h
+                    | some fl =>
+                      rw [hnest] at h
+                      cases fl with
+                      | ret _ => dsimp only [Flow.nest] at h; cases h
+                      | next j' =>
+                        dsimp only [Flow.nest] at h
+                        have hdisj := elf_a64_inner_loop_disjoint loopFuel img n entry phoff phnum eok i
+                          (phoff + i * (56 : W)) ptype pflags foff vaddr filesz memsz
+                          (vaddr &&& (-4096 : W)) (vaddr + memsz) (((vaddr + memsz) + (4095 : W)) &&& (-4096 : W))
+                          (0 : W) j' (by decide) hi0 (by omega) hnest
+                        cases hent : (((pflags &&& (1 : W)) != (0 : W)) &&
+                                      ((filesz != (0 : W)) &&
+                                       (BitVec.ule vaddr entry && BitVec.ult entry (vaddr + filesz))))
+                        · rw [hent] at h; simp only [Bool.false_eq_true, ↓reduceIte] at h
+                          rcases ih img n entry phoff phnum eok (i + (1 : W)) eok' i' (by omega) (by omega) hph16 h with ⟨hsub, hesub⟩
+                          refine ⟨?_, fun hne => ?_⟩
+                          · intro m hm1 hm2
+                            by_cases hmeq : m = i.toNat
+                            · subst hmeq
+                              refine ⟨ptype, pflags, foff, vaddr, filesz, memsz,
+                                      by rw [hi_ofNat]; exact hptype, by rw [hi_ofNat]; exact hpflags,
+                                      by rw [hi_ofNat]; exact hfoff, by rw [hi_ofNat]; exact hvaddr,
+                                      by rw [hi_ofNat]; exact hfilesz, by rw [hi_ofNat]; exact hmemsz, ?_⟩
+                              intro _
+                              exact ⟨hwx_ne, hfm_le, hfoff_le, hfsz_le, hpg_eq, fun _ =>
+                                      ⟨hs1, hs2, hs3, hs4, hs5, fun k hk => hdisj k (Nat.zero_le _) hk⟩⟩
+                            · exact hsub m (by omega) hm2
+                          · rcases hesub hne with ⟨m, pt, pf, fo, va, fs, ms, hm1, hm2, rest⟩
+                            exact ⟨m, pt, pf, fo, va, fs, ms, by omega, hm2, rest⟩
+                        · rw [hent] at h; simp only [↓reduceIte] at h
+                          simp only [Bool.and_eq_true, bne_iff_ne, BitVec.ule_eq_decide, BitVec.ult_eq_decide, decide_eq_true_eq] at hent
+                          rcases hent with ⟨hpx, hfs_ne, hva_le, hent_lt⟩
+                          rcases ih img n entry phoff phnum (1 : W) (i + (1 : W)) eok' i' (by omega) (by omega) hph16 h with ⟨hsub, _⟩
+                          refine ⟨?_, fun _ => ?_⟩
+                          · intro m hm1 hm2
+                            by_cases hmeq : m = i.toNat
+                            · subst hmeq
+                              refine ⟨ptype, pflags, foff, vaddr, filesz, memsz,
+                                      by rw [hi_ofNat]; exact hptype, by rw [hi_ofNat]; exact hpflags,
+                                      by rw [hi_ofNat]; exact hfoff, by rw [hi_ofNat]; exact hvaddr,
+                                      by rw [hi_ofNat]; exact hfilesz, by rw [hi_ofNat]; exact hmemsz, ?_⟩
+                              intro _
+                              exact ⟨hwx_ne, hfm_le, hfoff_le, hfsz_le, hpg_eq, fun _ =>
+                                      ⟨hs1, hs2, hs3, hs4, hs5, fun k hk => hdisj k (Nat.zero_le _) hk⟩⟩
+                            · exact hsub m (by omega) hm2
+                          · exact ⟨i.toNat, ptype, pflags, foff, vaddr, filesz, memsz,
+                                   Nat.le_refl _, by omega,
+                                   by rw [hi_ofNat]; exact hptype, by rw [hi_ofNat]; exact hpflags,
+                                   by rw [hi_ofNat]; exact hfoff, by rw [hi_ofNat]; exact hvaddr,
+                                   by rw [hi_ofNat]; exact hfilesz, by rw [hi_ofNat]; exact hmemsz,
+                                   hpt_eq, hpx, hwx_ne, hms_ne, hfs_ne, hfm_le, hva_le, hent_lt, hs4, hs5⟩
+                  · rw [hspan] at h; simp only [↓reduceIte] at h; cases h
+              · rw [hpg] at h; simp only [↓reduceIte] at h; cases h
+            · rw [hfb] at h; simp only [↓reduceIte] at h; cases h
+          · rw [hfm] at h; simp only [↓reduceIte] at h; cases h
+        · rw [hwx] at h; simp only [↓reduceIte] at h; cases h
+
+/-- **A64-C1 (`elf_hdr_check_a64` ELF64 AArch64 Header, Table & File-Backed `PF_X` Entry Invariants)**:
+over extracted `elf_hdr_check_a64`, any positive admission (`= some rc` with `0 < rc.toInt`)
+certifies `img.len >= 64`, ELF64 LE v1 magic, `ET_EXEC (2)`, `EM_AARCH64 (183)` (strictly
+excluding `EM_X86_64 (62)`), `e_version = 1`, `e_ehsize = 64`, `e_phentsize = 56`,
+`1 <= phnum <= 16` with `rc = phnum`, checked `phoff` bounds, AND the existence of a file-backed
+`PT_LOAD` segment `m < rc.toNat` with `PF_X`, strict W^X, non-zero `filesz`/`memsz`,
+`entry` in `[vaddr, vaddr + filesz)`, and page-rounded bounds inside `[0x40000000, 0x40100000)`. -/
+theorem capstone_a64_elf_hdr_invariants (img : Slice) (rc : W)
+    (h : elf_hdr_check_a64 img = some rc) (hpos : (0 : Int) < rc.toInt) :
+    (64 : Int) ≤ img.len.toInt ∧
+    img.load (0 : W) 0 4 = some (1179403647 : W) ∧
+    img.load (4 : W) 0 1 = some (2 : W) ∧
+    img.load (5 : W) 0 1 = some (1 : W) ∧
+    img.load (6 : W) 0 1 = some (1 : W) ∧
+    img.load (16 : W) 0 2 = some (2 : W) ∧
+    img.load (18 : W) 0 2 = some (183 : W) ∧
+    img.load (20 : W) 0 4 = some (1 : W) ∧
+    img.load (52 : W) 0 2 = some (64 : W) ∧
+    img.load (54 : W) 0 2 = some (56 : W) ∧
+    ∃ entry phoff eok' i' : W,
+      img.load (24 : W) 0 8 = some entry ∧
+      img.load (32 : W) 0 8 = some phoff ∧
+      img.load (56 : W) 0 2 = some rc ∧
+      (1 : Int) ≤ rc.toInt ∧ rc.toInt ≤ 16 ∧
+      (64 : Nat) ≤ phoff.toNat ∧ phoff.toNat ≤ img.len.toNat ∧
+      (rc * (56 : W)).toInt ≤ (img.len - phoff).toInt ∧
+      elf_hdr_check_a64.loop_25 loopFuel img img.len entry phoff rc (0 : W) (0 : W) =
+        some (Flow.next (eok', i')) ∧
+      eok' ≠ (0 : W) ∧
+      ∃ (m : Nat) (ptype pflags foff vaddr filesz memsz : W),
+        m < rc.toNat ∧
+        img.load (phoff + BitVec.ofNat 64 m * (56 : W)) 0 4 = some ptype ∧
+        img.load ((phoff + BitVec.ofNat 64 m * (56 : W)) + (4 : W)) 0 4 = some pflags ∧
+        img.load ((phoff + BitVec.ofNat 64 m * (56 : W)) + (8 : W)) 0 8 = some foff ∧
+        img.load ((phoff + BitVec.ofNat 64 m * (56 : W)) + (16 : W)) 0 8 = some vaddr ∧
+        img.load ((phoff + BitVec.ofNat 64 m * (56 : W)) + (32 : W)) 0 8 = some filesz ∧
+        img.load ((phoff + BitVec.ofNat 64 m * (56 : W)) + (40 : W)) 0 8 = some memsz ∧
+        ptype = (1 : W) ∧
+        (pflags &&& (1 : W)) ≠ (0 : W) ∧
+        (pflags &&& (3 : W)) ≠ (3 : W) ∧
+        memsz ≠ (0 : W) ∧
+        filesz ≠ (0 : W) ∧
+        filesz.toNat ≤ memsz.toNat ∧
+        vaddr.toNat ≤ entry.toNat ∧
+        entry.toNat < (vaddr + filesz).toNat ∧
+        (1073741824 : Nat) ≤ (vaddr &&& (-4096 : W)).toNat ∧
+        (((vaddr + memsz) + (4095 : W)) &&& (-4096 : W)).toNat ≤ (1074790400 : Nat) := by
+  unfold elf_hdr_check_a64 at h
+  dsimp only at h
+  cases hlen : BitVec.slt img.len (64 : W)
+  · rw [hlen] at h; simp only [Bool.false_eq_true, ↓reduceIte] at h
+    have hlen_ge : (64 : Int) ≤ img.len.toInt := (slt_eq_false_iff _ _).mp hlen
+    rw [option_bind_eq_some] at h; rcases h with ⟨ld2, hld2, h⟩
+    rw [option_bind_eq_some] at h; rcases h with ⟨sc8, hsc8, h⟩
+    cases sc8
+    · simp only [Bool.false_eq_true, ↓reduceIte] at h
+      cases h2 : (ld2 != (1179403647 : W))
+      · rw [h2] at hsc8; simp only [Bool.false_eq_true, ↓reduceIte] at hsc8
+        have hmag : ld2 = (1179403647 : W) := (bne_eq_false_iff _ _).mp h2
+        rw [option_bind_eq_some] at hsc8; rcases hsc8 with ⟨ld3, hld3, hsc8⟩
+        rw [option_bind_eq_some] at hsc8; rcases hsc8 with ⟨sc7, hsc7, hsc8⟩
+        cases hsc8
+        cases h3 : (ld3 != (2 : W))
+        · rw [h3] at hsc7; simp only [Bool.false_eq_true, ↓reduceIte] at hsc7
+          have hcls : ld3 = (2 : W) := (bne_eq_false_iff _ _).mp h3
+          rw [option_bind_eq_some] at hsc7; rcases hsc7 with ⟨ld4, hld4, hsc7⟩
+          rw [option_bind_eq_some] at hsc7; rcases hsc7 with ⟨sc6, hsc6, hsc7⟩
+          cases hsc7
+          cases h4 : (ld4 != (1 : W))
+          · rw [h4] at hsc6; simp only [Bool.false_eq_true, ↓reduceIte] at hsc6
+            have hend : ld4 = (1 : W) := (bne_eq_false_iff _ _).mp h4
+            rw [option_bind_eq_some] at hsc6; rcases hsc6 with ⟨ld5, hld5, hsc6⟩
+            have heiv : ld5 = (1 : W) := (bne_eq_false_iff _ _).mp (Option.some.inj hsc6)
+            rw [option_bind_eq_some] at h; rcases h with ⟨ld9, hld9, h⟩
+            cases h9 : (ld9 != (2 : W))
+            · rw [h9] at h; simp only [Bool.false_eq_true, ↓reduceIte] at h
+              have hty : ld9 = (2 : W) := (bne_eq_false_iff _ _).mp h9
+              rw [option_bind_eq_some] at h; rcases h with ⟨ld10, hld10, h⟩
+              rw [option_bind_eq_some] at h; rcases h with ⟨sc16, hsc16, h⟩
+              cases sc16
+              · simp only [Bool.false_eq_true, ↓reduceIte] at h
+                cases h10 : (ld10 != (183 : W))
+                · rw [h10] at hsc16; simp only [Bool.false_eq_true, ↓reduceIte] at hsc16
+                  have hmach : ld10 = (183 : W) := (bne_eq_false_iff _ _).mp h10
+                  rw [option_bind_eq_some] at hsc16; rcases hsc16 with ⟨ld11, hld11, hsc16⟩
+                  rw [option_bind_eq_some] at hsc16; rcases hsc16 with ⟨sc15, hsc15, hsc16⟩
+                  cases hsc16
+                  cases h11 : (ld11 != (1 : W))
+                  · rw [h11] at hsc15; simp only [Bool.false_eq_true, ↓reduceIte] at hsc15
+                    have hver : ld11 = (1 : W) := (bne_eq_false_iff _ _).mp h11
+                    rw [option_bind_eq_some] at hsc15; rcases hsc15 with ⟨ld12, hld12, hsc15⟩
+                    rw [option_bind_eq_some] at hsc15; rcases hsc15 with ⟨sc14, hsc14, hsc15⟩
+                    cases hsc15
+                    cases h12 : (ld12 != (64 : W))
+                    · rw [h12] at hsc14; simp only [Bool.false_eq_true, ↓reduceIte] at hsc14
+                      have heh : ld12 = (64 : W) := (bne_eq_false_iff _ _).mp h12
+                      rw [option_bind_eq_some] at hsc14; rcases hsc14 with ⟨ld13, hld13, hsc14⟩
+                      have hpe : ld13 = (56 : W) := (bne_eq_false_iff _ _).mp (Option.some.inj hsc14)
+                      rw [option_bind_eq_some] at h; rcases h with ⟨entry, hentry, h⟩
+                      rw [option_bind_eq_some] at h; rcases h with ⟨phoff, hphoff, h⟩
+                      rw [option_bind_eq_some] at h; rcases h with ⟨phnum, hphnum, h⟩
+                      cases hphn : (BitVec.slt phnum (1 : W) || BitVec.slt (16 : W) phnum)
+                      · rw [hphn] at h; simp only [Bool.false_eq_true, ↓reduceIte] at h
+                        simp only [Bool.or_eq_false_iff, slt_eq_false_iff] at hphn
+                        cases hpho : (BitVec.ult phoff (64 : W) ||
+                                      (BitVec.ult img.len phoff || BitVec.slt (img.len - phoff) (phnum * (56 : W))))
+                        · rw [hpho] at h; simp only [Bool.false_eq_true, ↓reduceIte] at h
+                          simp only [Bool.or_eq_false_iff, ult_eq_false_iff, slt_eq_false_iff] at hpho
+                          cases hloop : elf_hdr_check_a64.loop_25 loopFuel img img.len entry phoff phnum (0 : W) (0 : W) with
+                          | none => rw [hloop] at h; cases h
+                          | some fl =>
+                            rw [hloop] at h
+                            cases fl with
+                            | ret r =>
+                              dsimp only [Flow.done] at h; cases h
+                              have hneg := elf_a64_outer_loop_no_pos_ret loopFuel img img.len entry phoff phnum (0 : W) (0 : W) rc hloop
+                              omega
+                            | next st =>
+                              rcases st with ⟨eok', i'⟩
+                              dsimp only [Flow.done] at h
+                              cases heok : (eok' == (0 : W))
+                              · rw [heok] at h; simp only [Bool.false_eq_true, ↓reduceIte] at h
+                                cases h
+                                subst hmag hcls hend heiv hty hmach hver heh hpe
+                                have h64 : (64 : W).toNat = 64 := rfl
+                                rw [h64] at hpho
+                                have heok_ne : eok' ≠ (0 : W) := (beq_eq_false_iff _ _).mp heok
+                                have h0i : (0 : W).toInt = 0 := rfl
+                                have hsound := (elf_a64_outer_loop_sound loopFuel img img.len entry phoff rc (0 : W) (0 : W) eok' i'
+                                  (by omega) (by omega) hphn.2 hloop).2 heok_ne
+                                rcases hsound with ⟨m, pt, pf, fo, va, fs, ms, _, hm2, rest⟩
+                                exact ⟨hlen_ge, hld2, hld3, hld4, hld5, hld9, hld10, hld11, hld12, hld13,
+                                       entry, phoff, eok', i', hentry, hphoff, hphnum, hphn.1, hphn.2,
+                                       hpho.1, hpho.2.1, hpho.2.2, hloop, heok_ne,
+                                       m, pt, pf, fo, va, fs, ms, hm2, rest⟩
+                              · rw [heok] at h; simp only [↓reduceIte] at h; cases h; have : (-7 : W).toInt = -7 := rfl; omega
+                        · rw [hpho] at h; simp only [↓reduceIte] at h; cases h; have : (-4 : W).toInt = -4 := rfl; omega
+                      · rw [hphn] at h; simp only [↓reduceIte] at h; cases h; have : (-1 : W).toInt = -1 := rfl; omega
+                    · rw [h12] at hsc14; simp only [↓reduceIte] at hsc14; cases hsc14
+                  · rw [h11] at hsc15; simp only [↓reduceIte] at hsc15; cases hsc15
+                · rw [h10] at hsc16; simp only [↓reduceIte] at hsc16; cases hsc16
+              · simp only [↓reduceIte] at h; cases h; have : (-1 : W).toInt = -1 := rfl; omega
+            · rw [h9] at h; simp only [↓reduceIte] at h; cases h; have : (-9 : W).toInt = -9 := rfl; omega
+          · rw [h4] at hsc6; simp only [↓reduceIte] at hsc6; cases hsc6
+        · rw [h3] at hsc7; simp only [↓reduceIte] at hsc7; cases hsc7
+      · rw [h2] at hsc8; simp only [↓reduceIte] at hsc8; cases hsc8
+    · simp only [↓reduceIte] at h; cases h; have : (-1 : W).toInt = -1 := rfl; omega
+  · rw [hlen] at h; simp only [↓reduceIte] at h; cases h; have : (-4 : W).toInt = -4 := rfl; omega
+
+/-- **A64-C2 (`elf_hdr_check_a64` Rejects Non-AArch64 Including x86-64 `e_machine = 62`)**:
+whenever `img` has `e_machine != 183` (in particular x86-64 `e_machine = 62`), `elf_hdr_check_a64`
+never admits the image (any `some rc` satisfies `rc.toInt <= 0`). -/
+theorem capstone_a64_elf_rejects_non_aarch64 (img : Slice) (mach rc : W)
+    (hmach : img.load (18 : W) 0 2 = some mach) (hne : mach ≠ (183 : W))
+    (h : elf_hdr_check_a64 img = some rc) :
+    rc.toInt ≤ 0 := by
+  by_cases hpos : (0 : Int) < rc.toInt
+  · have hin := capstone_a64_elf_hdr_invariants img rc h hpos
+    have h183 := hin.2.2.2.2.2.2.1
+    rw [hmach] at h183
+    cases h183
+    exact absurd rfl hne
+  · omega
+
+/-- **A64-C3 (`elf_hdr_check_a64` Checked `PT_LOAD` W^X, Page-Rounded Bounds & Pairwise Disjointness)**:
+every positively admitted image (`elf_hdr_check_a64 img = some rc`, `0 < rc.toInt`) satisfies for
+every `PT_LOAD` segment `m < rc.toNat`: strict W^X, `filesz <= memsz`, file bounds, page congruence,
+and for every non-zero `memsz` (including `memsz >= 2^63`) non-wrapping `[0x40000000, 0x40100000)`
+page-rounded bounds and strict pairwise disjointness against every earlier non-zero `PT_LOAD` segment `k < m`. -/
+theorem capstone_a64_elf_ptload_bounds_and_disjoint (img : Slice) (rc : W)
+    (h : elf_hdr_check_a64 img = some rc) (hpos : (0 : Int) < rc.toInt) :
+    ∃ phoff : W,
+      img.load (32 : W) 0 8 = some phoff ∧
+      img.load (56 : W) 0 2 = some rc ∧
+      (1 : Int) ≤ rc.toInt ∧ rc.toInt ≤ 16 ∧
+      ∀ (m : Nat), m < rc.toNat →
+        ∃ ptype pflags foff vaddr filesz memsz : W,
+          img.load (phoff + BitVec.ofNat 64 m * (56 : W)) 0 4 = some ptype ∧
+          img.load ((phoff + BitVec.ofNat 64 m * (56 : W)) + (4 : W)) 0 4 = some pflags ∧
+          img.load ((phoff + BitVec.ofNat 64 m * (56 : W)) + (8 : W)) 0 8 = some foff ∧
+          img.load ((phoff + BitVec.ofNat 64 m * (56 : W)) + (16 : W)) 0 8 = some vaddr ∧
+          img.load ((phoff + BitVec.ofNat 64 m * (56 : W)) + (32 : W)) 0 8 = some filesz ∧
+          img.load ((phoff + BitVec.ofNat 64 m * (56 : W)) + (40 : W)) 0 8 = some memsz ∧
+          (ptype = (1 : W) →
+            (pflags &&& (3 : W)) ≠ (3 : W) ∧
+            filesz.toNat ≤ memsz.toNat ∧
+            foff.toNat ≤ img.len.toNat ∧
+            filesz.toNat ≤ (img.len - foff).toNat ∧
+            (foff &&& (4095 : W)) = (vaddr &&& (4095 : W)) ∧
+            (memsz ≠ (0 : W) →
+              let lo := vaddr &&& (-4096 : W)
+              let endv := vaddr + memsz
+              let hi := (endv + (4095 : W)) &&& (-4096 : W)
+              vaddr.toNat ≤ endv.toNat ∧
+              endv.toNat ≤ hi.toNat ∧
+              lo.toNat < hi.toNat ∧
+              (1073741824 : Nat) ≤ lo.toNat ∧
+              hi.toNat ≤ (1074790400 : Nat) ∧
+              ∀ (k : Nat), k < m →
+                ∃ jtype jvaddr jmemsz : W,
+                  img.load (phoff + BitVec.ofNat 64 k * (56 : W)) 0 4 = some jtype ∧
+                  img.load ((phoff + BitVec.ofNat 64 k * (56 : W)) + (16 : W)) 0 8 = some jvaddr ∧
+                  img.load ((phoff + BitVec.ofNat 64 k * (56 : W)) + (40 : W)) 0 8 = some jmemsz ∧
+                  ((jtype = (1 : W) ∧ jmemsz ≠ (0 : W)) →
+                    let jlo := jvaddr &&& (-4096 : W)
+                    let jhi := ((jvaddr + jmemsz) + (4095 : W)) &&& (-4096 : W)
+                    jhi.toNat ≤ lo.toNat ∨ hi.toNat ≤ jlo.toNat))) := by
+  rcases capstone_a64_elf_hdr_invariants img rc h hpos with
+    ⟨_, _, _, _, _, _, _, _, _, _, entry, phoff, eok', i', _, hphoff, hphnum, hrc1, hrc16, _, _, _, hloop, _, _⟩
+  have h0i : (0 : W).toInt = 0 := rfl
+  have hsound := (elf_a64_outer_loop_sound loopFuel img img.len entry phoff rc (0 : W) (0 : W) eok' i'
+    (by omega) (by omega) hrc16 hloop).1
+  exact ⟨phoff, hphoff, hphnum, hrc1, hrc16, fun m hm => hsound m (Nat.zero_le _) hm⟩
+
+/-- **A64-C3b (`elf_hdr_check_a64` Rejects Huge `memsz >= 2^63` / Signed-Negative `memsz`)**:
+whenever any `PT_LOAD` program header `m < phnum` has `memsz.toInt < 0` (i.e. `memsz.toNat >= 2^63`,
+covering `memsz = 2^63` with high kernel `vaddr`), `elf_hdr_check_a64` strictly rejects the image
+(`rc.toInt <= 0`). -/
+theorem capstone_a64_elf_rejects_huge_memsz (img : Slice) (phoff phnum memsz rc : W) (m : Nat)
+    (hphoff : img.load (32 : W) 0 8 = some phoff)
+    (hphnum : img.load (56 : W) 0 2 = some phnum)
+    (hm : m < phnum.toNat)
+    (hpt : img.load (phoff + BitVec.ofNat 64 m * (56 : W)) 0 4 = some (1 : W))
+    (hms : img.load ((phoff + BitVec.ofNat 64 m * (56 : W)) + (40 : W)) 0 8 = some memsz)
+    (hneg : memsz.toInt < 0)
+    (h : elf_hdr_check_a64 img = some rc) :
+    rc.toInt ≤ 0 := by
+  by_cases hpos : (0 : Int) < rc.toInt
+  · rcases capstone_a64_elf_ptload_bounds_and_disjoint img rc h hpos with
+      ⟨phoff', hphoff', hphnum', _, _, hall⟩
+    rw [hphoff] at hphoff'; cases hphoff'
+    rw [hphnum] at hphnum'; cases hphnum'
+    rcases hall m hm with ⟨ptype, _, _, vaddr, _, memsz', hpt', _, _, _, _, hms', hload⟩
+    rw [hpt] at hpt'; cases hpt'
+    rw [hms] at hms'; cases hms'
+    have hms_ne : memsz ≠ (0 : W) := by
+      intro hz; subst hz; have : (0 : W).toInt = 0 := rfl; omega
+    rcases (hload rfl).2.2.2.2.2 hms_ne with ⟨hno_wrap, hend_hi, _, _, hhi_ub, _⟩
+    have hv_lt : vaddr.toNat < 2 ^ 64 := vaddr.isLt
+    have hm_lt : memsz.toNat < 2 ^ 64 := memsz.isLt
+    have hadd : (vaddr + memsz).toNat = (vaddr.toNat + memsz.toNat) % 2 ^ 64 := BitVec.toNat_add vaddr memsz
+    have hms_big : 2 ^ 63 ≤ memsz.toNat := by
+      have hc := BitVec.toInt_eq_toNat_cond memsz; split at hc <;> omega
+    omega
+  · omega
+
+/-- Helper: masking any 64-bit word with `1` yields `0` or `1`. -/
+private theorem bv_and_one_cases (x : W) : (x &&& (1 : W)) = (0 : W) ∨ (x &&& (1 : W)) = (1 : W) := by
+  have hlt : (x &&& (1 : W)).toNat < 2 := by
+    rw [BitVec.toNat_and]
+    have h1 : (1 : W).toNat = 1 := rfl
+    rw [h1]
+    exact Nat.lt_of_le_of_lt (Nat.and_le_right) (by decide)
+  by_cases h0 : (x &&& (1 : W)).toNat = 0
+  · left; exact BitVec.eq_of_toNat_eq (by simpa using h0)
+  · right; exact BitVec.eq_of_toNat_eq (by have : (1 : W).toNat = 1 := rfl; omega)
+
+/-- Helper: if `0 <= phys.toInt`, `(phys >>> 48) = 0`, and `(phys &&& 4095) = 0`, then masking `phys`
+with `281474976706560` (`0x0000_FFFF_FFFF_F000`) is the identity. -/
+private theorem phys_mask_identity (phys : W)
+    (hsh : (phys >>> 48) = (0 : W)) (hal : (phys &&& (4095 : W)) = (0 : W)) :
+    (phys &&& (281474976706560 : W)) = phys := by
+  apply BitVec.eq_of_getElem_eq
+  intro i hi
+  rw [BitVec.getElem_and]
+  by_cases hlo : i < 12
+  · have hzero : (phys &&& (4095 : W))[i] = (0 : W)[i] := congrArg (fun v => v[i]) hal
+    rw [BitVec.getElem_and] at hzero
+    have hmask : (4095 : W)[i] = true := by
+      rw [BitVec.getElem_eq_testBit_toNat]
+      have hv : (4095 : W).toNat = 4095 := rfl
+      rw [hv]
+      have : i = 0 ∨ i = 1 ∨ i = 2 ∨ i = 3 ∨ i = 4 ∨ i = 5 ∨ i = 6 ∨ i = 7 ∨ i = 8 ∨ i = 9 ∨ i = 10 ∨ i = 11 := by omega
+      rcases this with rfl | rfl | rfl | rfl | rfl | rfl | rfl | rfl | rfl | rfl | rfl | rfl <;> decide
+    rw [hmask, Bool.and_true] at hzero
+    have h0 : (0 : W)[i] = false := BitVec.getElem_zero hi
+    rw [hzero, h0]; simp
+  · by_cases hhi : i < 48
+    · have hmask : (281474976706560 : W)[i] = true := by
+        rw [BitVec.getElem_eq_testBit_toNat]
+        have hv : (281474976706560 : W).toNat = 281474976706560 := rfl
+        rw [hv]
+        have : i = 12 ∨ i = 13 ∨ i = 14 ∨ i = 15 ∨ i = 16 ∨ i = 17 ∨ i = 18 ∨ i = 19 ∨
+               i = 20 ∨ i = 21 ∨ i = 22 ∨ i = 23 ∨ i = 24 ∨ i = 25 ∨ i = 26 ∨ i = 27 ∨
+               i = 28 ∨ i = 29 ∨ i = 30 ∨ i = 31 ∨ i = 32 ∨ i = 33 ∨ i = 34 ∨ i = 35 ∨
+               i = 36 ∨ i = 37 ∨ i = 38 ∨ i = 39 ∨ i = 40 ∨ i = 41 ∨ i = 42 ∨ i = 43 ∨
+               i = 44 ∨ i = 45 ∨ i = 46 ∨ i = 47 := by omega
+        rcases this with rfl | rfl | rfl | rfl | rfl | rfl | rfl | rfl |
+                         rfl | rfl | rfl | rfl | rfl | rfl | rfl | rfl |
+                         rfl | rfl | rfl | rfl | rfl | rfl | rfl | rfl |
+                         rfl | rfl | rfl | rfl | rfl | rfl | rfl | rfl |
+                         rfl | rfl | rfl | rfl <;> decide
+      rw [hmask, Bool.and_true]
+    · have hj : i - 48 < 64 := by omega
+      have hzero : (phys >>> 48)[i - 48] = (0 : W)[i - 48] := congrArg (fun v => v[i - 48]) hsh
+      rw [BitVec.getElem_ushiftRight] at hzero
+      have hsum : 48 + (i - 48) = i := by omega
+      have h0 : (0 : W)[i - 48] = false := BitVec.getElem_zero hj
+      have hpi : phys[i] = false := by
+        simpa [hsum, hi, h0] using hzero
+      rw [hpi]; simp
+
+/-- **A64-C4 (`a64_pte_encode` W^X, Device+X & Physical Address Rejection)**:
+`a64_pte_encode` rejects W+X (`(flags &&& 3) = 3`) with `-3`, invalid/unaligned/out-of-48-bit `phys`
+with `-2`, and Device+X with `-3`. -/
+theorem capstone_a64_pte_encode_rejects_wx_and_bad_phys (phys flags : W) :
+    ((flags &&& (3 : W)) = (3 : W) → a64_pte_encode phys flags = some (-3 : W)) ∧
+    ((flags &&& (3 : W)) ≠ (3 : W) →
+      (phys.toInt < 0 ∨ (phys >>> 48) ≠ (0 : W) ∨ (phys &&& (4095 : W)) ≠ (0 : W)) →
+      a64_pte_encode phys flags = some (-2 : W)) ∧
+    ((flags &&& (3 : W)) ≠ (3 : W) →
+      (0 : Int) ≤ phys.toInt → (phys >>> 48) = (0 : W) → (phys &&& (4095 : W)) = (0 : W) →
+      ((flags >>> 3) &&& (1 : W)) = (1 : W) → ((flags >>> 1) &&& (1 : W)) ≠ (0 : W) →
+      a64_pte_encode phys flags = some (-3 : W)) := by
+  refine ⟨?_, ?_, ?_⟩
+  · intro hwx; unfold a64_pte_encode; rw [hwx]; simp only [beq_self_eq_true, ↓reduceIte]
+  · intro hwx hbad
+    unfold a64_pte_encode
+    have hwx' : ((flags &&& (3 : W)) == (3 : W)) = false := (beq_eq_false_iff _ _).mpr hwx
+    rw [hwx']; simp only [Bool.false_eq_true, ↓reduceIte]
+    have hcond : (BitVec.slt phys (0 : W) || (((phys >>> 48) != (0 : W)) || ((phys &&& (4095 : W)) != (0 : W)))) = true := by
+      rcases hbad with hneg | hsh | hal
+      · have hslt : BitVec.slt phys (0 : W) = true := (BitVec.slt_iff_toInt_lt (x := phys) (y := (0 : W))).mpr hneg
+        rw [hslt]; rfl
+      · have hne : ((phys >>> 48) != (0 : W)) = true := by
+          cases hb : ((phys >>> 48) != (0 : W))
+          · exact absurd ((bne_eq_false_iff _ _).mp hb) hsh
+          · rfl
+        rw [hne]; simp only [Bool.true_or, Bool.or_true]
+      · have hne : ((phys &&& (4095 : W)) != (0 : W)) = true := by
+          cases hb : ((phys &&& (4095 : W)) != (0 : W))
+          · exact absurd ((bne_eq_false_iff _ _).mp hb) hal
+          · rfl
+        rw [hne]; simp only [Bool.or_true]
+    rw [hcond]; simp only [↓reduceIte]
+  · intro hwx hnn hsh hal hdev hx
+    unfold a64_pte_encode
+    dsimp only
+    have hwx' : ((flags &&& (3 : W)) == (3 : W)) = false := (beq_eq_false_iff _ _).mpr hwx
+    have hslt : BitVec.slt phys (0 : W) = false := (slt_eq_false_iff _ _).mpr hnn
+    have hxn : (((flags >>> 1) &&& (1 : W)) != (0 : W)) = true := by
+      cases hb : (((flags >>> 1) &&& (1 : W)) != (0 : W))
+      · exact absurd ((bne_eq_false_iff _ _).mp hb) hx
+      · rfl
+    rw [hwx', hslt, hsh, hal, hdev, hxn]
+    simp only [bne_self_eq_false, beq_self_eq_true, Bool.or_self, Bool.and_self, Bool.false_eq_true, ↓reduceIte]
+
+/-- **A64-C5 (`a64_pte_encode` Valid Classification Round-Trip & Exact Physical Frame Recovery)**:
+every non-error PTE emitted by `a64_pte_encode phys flags` (`pte != -2`, `pte != -3`) has valid
+L3 descriptor bits `(pte &&& 3) = 3`, is distinct from `0` and `a64_pte_tombstone`, classifies
+back to `some 1` under `a64_pte_classify`, and recovers `phys` exactly via `(pte &&& 0x0000_FFFF_FFFF_F000)`. -/
+theorem capstone_a64_pte_encode_roundtrip_valid (phys flags pte : W)
+    (henc : a64_pte_encode phys flags = some pte)
+    (hne2 : pte ≠ (-2 : W)) (hne3 : pte ≠ (-3 : W)) :
+    (pte &&& (3 : W)) = (3 : W) ∧
+    pte ≠ (0 : W) ∧
+    pte ≠ (36028797018963968 : W) ∧
+    a64_pte_classify pte = some (1 : W) ∧
+    (pte &&& (281474976706560 : W)) = phys := by
+  unfold a64_pte_encode at henc
+  cases hwx : ((flags &&& (3 : W)) == (3 : W))
+  · rw [hwx] at henc; simp only [Bool.false_eq_true, ↓reduceIte] at henc
+    cases hbp : (BitVec.slt phys (0 : W) || (((phys >>> 48) != (0 : W)) || ((phys &&& (4095 : W)) != (0 : W))))
+    · rw [hbp] at henc; simp only [Bool.false_eq_true, ↓reduceIte] at henc
+      simp only [Bool.or_eq_false_iff, slt_eq_false_iff, bne_eq_false_iff] at hbp
+      rcases hbp with ⟨_, hsh, hal⟩
+      cases hdx : (((flags >>> 3) &&& (1 : W)) == (1 : W) && (((flags >>> 1) &&& (1 : W)) != (0 : W)))
+      · rw [hdx] at henc; simp only [Bool.false_eq_true, ↓reduceIte] at henc
+        cases henc
+        have hlow : ((((phys &&& (281474976706560 : W)) ||| (1795 : W)) |||
+                      (if (((flags >>> 3) &&& (1 : W)) == (1 : W)) then (4 : W) else (0 : W))) |||
+                     ((((if ((flags &&& (1 : W)) == (0 : W)) then (2 : W) else (0 : W)) ||| ((flags >>> 2) &&& (1 : W))) <<< 6) |||
+                      (if (((flags >>> 2) &&& (1 : W)) == (1 : W)) then (2048 : W) else (0 : W))) |||
+                     ((if ((((flags >>> 2) &&& (1 : W)) == (1 : W)) || ((((flags >>> 1) &&& (1 : W)) == (0 : W)) || (((flags >>> 3) &&& (1 : W)) == (1 : W)))) then (9007199254740992 : W) else (0 : W)) |||
+                      (if ((((flags >>> 2) &&& (1 : W)) == (0 : W)) || ((((flags >>> 1) &&& (1 : W)) == (0 : W)) || (((flags >>> 3) &&& (1 : W)) == (1 : W)))) then (18014398509481984 : W) else (0 : W)))) &&& (3 : W) = (3 : W) := by
+          apply BitVec.eq_of_getElem_eq
+          intro i hi
+          rw [BitVec.getElem_and]
+          by_cases h01 : i < 2
+          · have hi01 : i = 0 ∨ i = 1 := by omega
+            rcases hi01 with rfl | rfl <;> simp [BitVec.getElem_or] <;> decide
+          · have h3z : (3 : W)[i] = false := by
+              rw [BitVec.getElem_eq_testBit_toNat]
+              have h3 : (3 : W).toNat = 3 := rfl
+              rw [h3]
+              exact Nat.testBit_lt_two_pow (by
+                have h4 : 3 < 2 ^ 2 := by decide
+                exact Nat.lt_of_lt_of_le h4 (Nat.pow_le_pow_right (by decide) (by omega)))
+            rw [h3z]; simp
+        have hnz : (((phys &&& (281474976706560 : W)) ||| (1795 : W)) |||
+                    (if (((flags >>> 3) &&& (1 : W)) == (1 : W)) then (4 : W) else (0 : W))) |||
+                   ((((if ((flags &&& (1 : W)) == (0 : W)) then (2 : W) else (0 : W)) ||| ((flags >>> 2) &&& (1 : W))) <<< 6) |||
+                    (if (((flags >>> 2) &&& (1 : W)) == (1 : W)) then (2048 : W) else (0 : W))) |||
+                   ((if ((((flags >>> 2) &&& (1 : W)) == (1 : W)) || ((((flags >>> 1) &&& (1 : W)) == (0 : W)) || (((flags >>> 3) &&& (1 : W)) == (1 : W)))) then (9007199254740992 : W) else (0 : W)) |||
+                    (if ((((flags >>> 2) &&& (1 : W)) == (0 : W)) || ((((flags >>> 1) &&& (1 : W)) == (0 : W)) || (((flags >>> 3) &&& (1 : W)) == (1 : W)))) then (18014398509481984 : W) else (0 : W))) ≠ (0 : W) := by
+          intro hz; rw [hz] at hlow; exact absurd hlow (by decide)
+        have hnt : (((phys &&& (281474976706560 : W)) ||| (1795 : W)) |||
+                    (if (((flags >>> 3) &&& (1 : W)) == (1 : W)) then (4 : W) else (0 : W))) |||
+                   ((((if ((flags &&& (1 : W)) == (0 : W)) then (2 : W) else (0 : W)) ||| ((flags >>> 2) &&& (1 : W))) <<< 6) |||
+                    (if (((flags >>> 2) &&& (1 : W)) == (1 : W)) then (2048 : W) else (0 : W))) |||
+                   ((if ((((flags >>> 2) &&& (1 : W)) == (1 : W)) || ((((flags >>> 1) &&& (1 : W)) == (0 : W)) || (((flags >>> 3) &&& (1 : W)) == (1 : W)))) then (9007199254740992 : W) else (0 : W)) |||
+                    (if ((((flags >>> 2) &&& (1 : W)) == (0 : W)) || ((((flags >>> 1) &&& (1 : W)) == (0 : W)) || (((flags >>> 3) &&& (1 : W)) == (1 : W)))) then (18014398509481984 : W) else (0 : W))) ≠ (36028797018963968 : W) := by
+          intro ht; rw [ht] at hlow; exact absurd hlow (by decide)
+        have hcls : a64_pte_classify ((((phys &&& (281474976706560 : W)) ||| (1795 : W)) |||
+                    (if (((flags >>> 3) &&& (1 : W)) == (1 : W)) then (4 : W) else (0 : W))) |||
+                   ((((if ((flags &&& (1 : W)) == (0 : W)) then (2 : W) else (0 : W)) ||| ((flags >>> 2) &&& (1 : W))) <<< 6) |||
+                    (if (((flags >>> 2) &&& (1 : W)) == (1 : W)) then (2048 : W) else (0 : W))) |||
+                   ((if ((((flags >>> 2) &&& (1 : W)) == (1 : W)) || ((((flags >>> 1) &&& (1 : W)) == (0 : W)) || (((flags >>> 3) &&& (1 : W)) == (1 : W)))) then (9007199254740992 : W) else (0 : W)) |||
+                    (if ((((flags >>> 2) &&& (1 : W)) == (0 : W)) || ((((flags >>> 1) &&& (1 : W)) == (0 : W)) || (((flags >>> 3) &&& (1 : W)) == (1 : W)))) then (18014398509481984 : W) else (0 : W)))) = some (1 : W) := by
+          unfold a64_pte_classify
+          have hz' := (beq_eq_false_iff _ _).mpr hnz
+          have ht' := (beq_eq_false_iff _ _).mpr hnt
+          rw [hz', ht', hlow]
+          simp only [Bool.false_eq_true, beq_self_eq_true, ↓reduceIte]
+        have hphys : ((((phys &&& (281474976706560 : W)) ||| (1795 : W)) |||
+                      (if (((flags >>> 3) &&& (1 : W)) == (1 : W)) then (4 : W) else (0 : W))) |||
+                     ((((if ((flags &&& (1 : W)) == (0 : W)) then (2 : W) else (0 : W)) ||| ((flags >>> 2) &&& (1 : W))) <<< 6) |||
+                      (if (((flags >>> 2) &&& (1 : W)) == (1 : W)) then (2048 : W) else (0 : W))) |||
+                     ((if ((((flags >>> 2) &&& (1 : W)) == (1 : W)) || ((((flags >>> 1) &&& (1 : W)) == (0 : W)) || (((flags >>> 3) &&& (1 : W)) == (1 : W)))) then (9007199254740992 : W) else (0 : W)) |||
+                      (if ((((flags >>> 2) &&& (1 : W)) == (0 : W)) || ((((flags >>> 1) &&& (1 : W)) == (0 : W)) || (((flags >>> 3) &&& (1 : W)) == (1 : W)))) then (18014398509481984 : W) else (0 : W)))) &&& (281474976706560 : W) = phys := by
+          have hm_id := phys_mask_identity phys hsh hal
+          have hz_base : (1795 : W) &&& (281474976706560 : W) = (0 : W) := rfl
+          have hz_attr : (if (((flags >>> 3) &&& (1 : W)) == (1 : W)) then (4 : W) else (0 : W)) &&& (281474976706560 : W) = (0 : W) := by
+            split <;> rfl
+          have hz_ap : (((if ((flags &&& (1 : W)) == (0 : W)) then (2 : W) else (0 : W)) ||| ((flags >>> 2) &&& (1 : W))) <<< 6) &&& (281474976706560 : W) = (0 : W) := by
+            rcases bv_and_one_cases (flags >>> 2) with hu | hu <;> rw [hu] <;> split <;> rfl
+          have hz_ng : (if (((flags >>> 2) &&& (1 : W)) == (1 : W)) then (2048 : W) else (0 : W)) &&& (281474976706560 : W) = (0 : W) := by
+            split <;> rfl
+          have hz_pxn : (if ((((flags >>> 2) &&& (1 : W)) == (1 : W)) || ((((flags >>> 1) &&& (1 : W)) == (0 : W)) || (((flags >>> 3) &&& (1 : W)) == (1 : W)))) then (9007199254740992 : W) else (0 : W)) &&& (281474976706560 : W) = (0 : W) := by
+            split <;> rfl
+          have hz_uxn : (if ((((flags >>> 2) &&& (1 : W)) == (0 : W)) || ((((flags >>> 1) &&& (1 : W)) == (0 : W)) || (((flags >>> 3) &&& (1 : W)) == (1 : W)))) then (18014398509481984 : W) else (0 : W)) &&& (281474976706560 : W) = (0 : W) := by
+            split <;> rfl
+          simp only [BitVec.and_or_distrib_right, hm_id, hz_base, hz_attr, hz_ap, hz_ng, hz_pxn, hz_uxn]
+          simp
+        exact ⟨hlow, hnz, hnt, hcls, hphys⟩
+      · rw [hdx] at henc; simp only [↓reduceIte] at henc; cases henc; exact absurd rfl hne3
+    · rw [hbp] at henc; simp only [↓reduceIte] at henc; cases henc; exact absurd rfl hne2
+  · rw [hwx] at henc; simp only [↓reduceIte] at henc; cases henc; exact absurd rfl hne3
+
+/-- **A64-C6 (`a64_pte_tombstone` & `a64_pte_classify` Strict Pairwise Disjointness)**:
+invalid (`0`), moved-tombstone (`a64_pte_tombstone = 1 << 55`), and valid mapped L3 pages
+(`(pte &&& 3) = 3`) are strictly pairwise disjoint and uniquely characterized by `a64_pte_classify`. -/
+theorem capstone_a64_pte_tombstone_and_classify_disjoint (pte : W) :
+    a64_pte_tombstone = some (36028797018963968 : W) ∧
+    a64_pte_classify (0 : W) = some (0 : W) ∧
+    a64_pte_classify (36028797018963968 : W) = some (-2 : W) ∧
+    (a64_pte_classify pte = some (0 : W) ↔ pte = (0 : W)) ∧
+    (a64_pte_classify pte = some (-2 : W) ↔ pte = (36028797018963968 : W)) ∧
+    (a64_pte_classify pte = some (1 : W) ↔ (pte &&& (3 : W)) = (3 : W)) := by
+  refine ⟨rfl, rfl, rfl, ?_, ?_, ?_⟩
+  · constructor
+    · intro h; unfold a64_pte_classify at h
+      cases h0 : (pte == (0 : W))
+      · rw [h0] at h; simp only [Bool.false_eq_true, ↓reduceIte] at h
+        cases ht : (pte == (36028797018963968 : W))
+        · rw [ht] at h; simp only [Bool.false_eq_true, ↓reduceIte] at h
+          cases hv : ((pte &&& (3 : W)) == (3 : W)) <;> (rw [hv] at h; simp at h)
+        · rw [ht] at h; simp at h
+      · exact of_decide_eq_true (by simpa using h0)
+    · intro h; subst h; rfl
+  · constructor
+    · intro h; unfold a64_pte_classify at h
+      cases h0 : (pte == (0 : W))
+      · rw [h0] at h; simp only [Bool.false_eq_true, ↓reduceIte] at h
+        cases ht : (pte == (36028797018963968 : W))
+        · rw [ht] at h; simp only [Bool.false_eq_true, ↓reduceIte] at h
+          cases hv : ((pte &&& (3 : W)) == (3 : W)) <;> (rw [hv] at h; simp at h)
+        · exact of_decide_eq_true (by simpa using ht)
+      · rw [h0] at h; simp at h
+    · intro h; subst h; rfl
+  · constructor
+    · intro h; unfold a64_pte_classify at h
+      cases h0 : (pte == (0 : W))
+      · rw [h0] at h; simp only [Bool.false_eq_true, ↓reduceIte] at h
+        cases ht : (pte == (36028797018963968 : W))
+        · rw [ht] at h; simp only [Bool.false_eq_true, ↓reduceIte] at h
+          cases hv : ((pte &&& (3 : W)) == (3 : W))
+          · rw [hv] at h; simp at h
+          · exact of_decide_eq_true (by simpa using hv)
+        · rw [ht] at h; simp at h
+      · rw [h0] at h; simp at h
+    · intro hv
+      unfold a64_pte_classify
+      have hnz : pte ≠ (0 : W) := by intro hz; rw [hz] at hv; exact absurd hv (by decide)
+      have hnt : pte ≠ (36028797018963968 : W) := by intro ht; rw [ht] at hv; exact absurd hv (by decide)
+      have hz' : (pte == (0 : W)) = false := (beq_eq_false_iff _ _).mpr hnz
+      have ht' : (pte == (36028797018963968 : W)) = false := (beq_eq_false_iff _ _).mpr hnt
+      rw [hz', ht', hv]
+      simp only [Bool.false_eq_true, beq_self_eq_true, ↓reduceIte]
+
+/-- **A64-C7 (`a64_pte_encode` Strict W^X, PXN/UXN & User `nG` Enforcement)**:
+every valid PTE emitted by `a64_pte_encode phys flags` (`pte != -2`, `pte != -3`) enforces:
+1. Writable (`w = 1`) or Device (`dev = 1`) sets BOTH `PXN` (bit 53) and `UXN` (bit 54).
+2. User (`u = 1`) sets `PXN` (bit 53) and `nG` (bit 11).
+3. Kernel (`u = 0`) sets `UXN` (bit 54). -/
+theorem capstone_a64_pte_wx_xn_enforced (phys flags pte : W)
+    (henc : a64_pte_encode phys flags = some pte)
+    (hne2 : pte ≠ (-2 : W)) (hne3 : pte ≠ (-3 : W)) :
+    (((flags &&& (1 : W)) = (1 : W) ∨ ((flags >>> 3) &&& (1 : W)) = (1 : W)) →
+      (pte &&& (27021597764222976 : W)) = (27021597764222976 : W)) ∧
+    (((flags >>> 2) &&& (1 : W)) = (1 : W) →
+      (pte &&& (9007199254743040 : W)) = (9007199254743040 : W)) ∧
+    (((flags >>> 2) &&& (1 : W)) = (0 : W) →
+      (pte &&& (18014398509481984 : W)) = (18014398509481984 : W)) := by
+  unfold a64_pte_encode at henc
+  cases hwx : ((flags &&& (3 : W)) == (3 : W))
+  · rw [hwx] at henc; simp only [Bool.false_eq_true, ↓reduceIte] at henc
+    have hwx_ne : (flags &&& (3 : W)) ≠ (3 : W) := (beq_eq_false_iff _ _).mp hwx
+    cases hbp : (BitVec.slt phys (0 : W) || (((phys >>> 48) != (0 : W)) || ((phys &&& (4095 : W)) != (0 : W))))
+    · rw [hbp] at henc; simp only [Bool.false_eq_true, ↓reduceIte] at henc
+      cases hdx : (((flags >>> 3) &&& (1 : W)) == (1 : W) && (((flags >>> 1) &&& (1 : W)) != (0 : W)))
+      · rw [hdx] at henc; simp only [Bool.false_eq_true, ↓reduceIte] at henc
+        cases henc
+        have hw_imp_x0 : (flags &&& (1 : W)) = (1 : W) → ((flags >>> 1) &&& (1 : W)) = (0 : W) := by
+          intro hw1
+          rcases bv_and_one_cases (flags >>> 1) with hx0 | hx1
+          · exact hx0
+          · exfalso
+            apply hwx_ne
+            apply BitVec.eq_of_getElem_eq
+            intro i hi
+            rw [BitVec.getElem_and]
+            by_cases h0 : i = 0
+            · subst h0
+              have hb0 : (flags &&& (1 : W))[0] = (1 : W)[0] := congrArg (fun v => v[0]) hw1
+              rw [BitVec.getElem_and] at hb0
+              have h10 : (1 : W)[0] = true := by rw [BitVec.getElem_eq_testBit_toNat]; decide
+              rw [h10, Bool.and_true] at hb0
+              rw [hb0, Bool.true_and]
+            · by_cases h1 : i = 1
+              · subst h1
+                have hb1 : ((flags >>> 1) &&& (1 : W))[0] = (1 : W)[0] := congrArg (fun v => v[0]) hx1
+                rw [BitVec.getElem_and, BitVec.getElem_ushiftRight] at hb1
+                have h10 : (1 : W)[0] = true := by rw [BitVec.getElem_eq_testBit_toNat]; decide
+                rw [h10, Bool.and_true] at hb1
+                have hf1 : flags[1] = true := by simpa using hb1
+                rw [hf1, Bool.true_and]
+              · have h3z : (3 : W)[i] = false := by
+                  rw [BitVec.getElem_eq_testBit_toNat]
+                  have h3 : (3 : W).toNat = 3 := rfl
+                  rw [h3]
+                  exact Nat.testBit_lt_two_pow (by
+                    have h4 : 3 < 2 ^ 2 := by decide
+                    exact Nat.lt_of_lt_of_le h4 (Nat.pow_le_pow_right (by decide) (by omega)))
+                rw [h3z]; simp
+        refine ⟨?_, ?_, ?_⟩
+        · intro hwd
+          have hbit : ((((flags >>> 1) &&& (1 : W)) == (0 : W)) || (((flags >>> 3) &&& (1 : W)) == (1 : W))) = true := by
+            rcases hwd with hw1 | hd1
+            · rw [hw_imp_x0 hw1]; simp only [beq_self_eq_true, Bool.true_or]
+            · rw [hd1]; simp only [beq_self_eq_true, Bool.or_true]
+          rw [hbit]
+          simp only [Bool.or_true, ↓reduceIte]
+          apply BitVec.eq_of_getElem_eq; intro i hi
+          rw [BitVec.getElem_and]
+          by_cases h53 : i = 53
+          · subst h53; simp [BitVec.getElem_or]
+          · by_cases h54 : i = 54
+            · subst h54; simp [BitVec.getElem_or]
+            · have hm0 : (27021597764222976 : W)[i] = false := by
+                have hsplit : (27021597764222976 : W) = ((9007199254740992 : W) ||| (18014398509481984 : W)) := rfl
+                rw [hsplit, BitVec.getElem_or, BitVec.getElem_eq_testBit_toNat, BitVec.getElem_eq_testBit_toNat]
+                have hv1 : (9007199254740992 : W).toNat = 2 ^ 53 := rfl
+                have hv2 : (18014398509481984 : W).toNat = 2 ^ 54 := rfl
+                rw [hv1, hv2, Nat.testBit_two_pow, Nat.testBit_two_pow]
+                simp [Ne.symm h53, Ne.symm h54]
+              rw [hm0]; simp
+        · intro hu1
+          simp only [hu1, beq_self_eq_true, Bool.true_or, ↓reduceIte]
+          apply BitVec.eq_of_getElem_eq; intro i hi
+          rw [BitVec.getElem_and]
+          by_cases h11 : i = 11
+          · subst h11; simp [BitVec.getElem_or]
+          · by_cases h53 : i = 53
+            · subst h53; simp [BitVec.getElem_or]
+            · have hm0 : (9007199254743040 : W)[i] = false := by
+                have hsplit : (9007199254743040 : W) = ((2048 : W) ||| (9007199254740992 : W)) := rfl
+                rw [hsplit, BitVec.getElem_or, BitVec.getElem_eq_testBit_toNat, BitVec.getElem_eq_testBit_toNat]
+                have hv1 : (2048 : W).toNat = 2 ^ 11 := rfl
+                have hv2 : (9007199254740992 : W).toNat = 2 ^ 53 := rfl
+                rw [hv1, hv2, Nat.testBit_two_pow, Nat.testBit_two_pow]
+                simp [Ne.symm h11, Ne.symm h53]
+              rw [hm0]; simp
+        · intro hu0
+          simp only [hu0, beq_self_eq_true, Bool.true_or, ↓reduceIte]
+          apply BitVec.eq_of_getElem_eq; intro i hi
+          rw [BitVec.getElem_and]
+          by_cases h54 : i = 54
+          · subst h54; simp [BitVec.getElem_or]
+          · have hm0 : (18014398509481984 : W)[i] = false := by
+              rw [BitVec.getElem_eq_testBit_toNat]
+              have hv : (18014398509481984 : W).toNat = 2 ^ 54 := rfl
+              rw [hv]
+              rw [Nat.testBit_two_pow]
+              exact decide_eq_false (Ne.symm h54)
+            rw [hm0]; simp
+      · rw [hdx] at henc; simp only [↓reduceIte] at henc; cases henc; exact absurd rfl hne3
+    · rw [hbp] at henc; simp only [↓reduceIte] at henc; cases henc; exact absurd rfl hne2
+  · rw [hwx] at henc; simp only [↓reduceIte] at henc; cases henc; exact absurd rfl hne3
+
 end AlienOSCapstoneBridge

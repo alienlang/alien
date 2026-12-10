@@ -83,7 +83,15 @@
         "AlienOSCapstoneBridge.capstone_c8_indet_latches_frozen"
         "AlienOSCapstoneBridge.capstone_c9_ks_op_admit_sound"
         "AlienOSCapstoneBridge.capstone_c10a_hybrid_sig_frame_check"
-        "AlienOSCapstoneBridge.capstone_c10b_classical_sig_frame_check"))
+        "AlienOSCapstoneBridge.capstone_c10b_classical_sig_frame_check"
+        "AlienOSCapstoneBridge.capstone_a64_elf_hdr_invariants"
+        "AlienOSCapstoneBridge.capstone_a64_elf_rejects_non_aarch64"
+        "AlienOSCapstoneBridge.capstone_a64_elf_ptload_bounds_and_disjoint"
+        "AlienOSCapstoneBridge.capstone_a64_elf_rejects_huge_memsz"
+        "AlienOSCapstoneBridge.capstone_a64_pte_encode_rejects_wx_and_bad_phys"
+        "AlienOSCapstoneBridge.capstone_a64_pte_encode_roundtrip_valid"
+        "AlienOSCapstoneBridge.capstone_a64_pte_tombstone_and_classify_disjoint"
+        "AlienOSCapstoneBridge.capstone_a64_pte_wx_xn_enforced"))
 
 ;; Return the first required qualified theorem missing from `pubs`, or "".
 (def- missing-required-theorem ((req (list str)) (pubs (list str))) -> str
@@ -630,17 +638,17 @@
        (let ((st (audit-capstone-static src-dir)))
          (cond
            ((not (at st 0)) (progn (print-err (cat "[FAIL] static-audit: " (at st 3))) 1))
-           ((not (fx= (len (at st 1)) 51))
-            (progn (print-err (cat "[FAIL] expected 51 public theorems, got " (str (len (at st 1))))) 1))
-           ((not (fx= (fx+ (len (at st 1)) (at st 2)) 63))
-            (progn (print-err (cat "[FAIL] expected 63 total theorems, got "
+           ((not (fx= (len (at st 1)) 59))
+            (progn (print-err (cat "[FAIL] expected 59 public theorems, got " (str (len (at st 1))))) 1))
+           ((not (fx= (fx+ (len (at st 1)) (at st 2)) 78))
+            (progn (print-err (cat "[FAIL] expected 78 total theorems, got "
                                    (str (fx+ (len (at st 1)) (at st 2))))) 1))
            ((not (equal (missing-required-theorem (required-headline-theorems) (at st 1)) ""))
             (progn (print-err (cat "[FAIL] missing required theorem: "
                                    (missing-required-theorem (required-headline-theorems) (at st 1)))) 1))
            (t
             (let ((lean (sh/which "lean")))
-              (print (cat "[PASS] static-audit OsCapstoneBridge.lean (51 public, 12 private, 63 total, 0 forbidden)"))
+              (print (cat "[PASS] static-audit OsCapstoneBridge.lean (59 public, 19 private, 78 total, 0 forbidden)"))
               (if (null lean)
                 (if require-lean
                   (progn (print-err "[FAIL] lean not found (--require-lean)") 1)
