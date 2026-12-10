@@ -786,22 +786,208 @@
       (check "w4a invalid BTYPE==3 zlib with 64 KiB suffix rejected"
              (err-is (z/zlib-decompress-limit bad-btype3 67108864) "deflate: invalid block type")))))
 
-;; Builds a 10,945-byte Fibonacci-weighted stream (19 symbols with frequencies F_1..F_19, LCG-permuted)
-;; whose literal histogram forces unconstrained Huffman depth 18 > 15 inside a single 16 KiB block.
-(def- w9-fill-fib ((v !u8-vec) (pos i64) (sym i64) (a i64) (b i64)) -> u8-vec
-  (if (fx>= sym 19)
+;; Reads k LSB-first bits (0 <= k <= 16) from byte string s at bit offset bp.
+(def- w9-bits-at ((s str) (bp i64) (k i64)) -> i64
+  (let* ((bi (fxshr bp 3))
+         (sh (fxand bp 7))
+         (n (len s))
+         (b0 (if (fx< bi n) (byte s bi) 0))
+         (b1 (if (fx< (fx+ bi 1) n) (byte s (fx+ bi 1)) 0))
+         (b2 (if (fx< (fx+ bi 2) n) (byte s (fx+ bi 2)) 0))
+         (w (fxor b0 (fxor (fxshl b1 8) (fxshl b2 16)))))
+    (fxand (fxshr w sh) (fx- (fxshl 1 k) 1))))
+
+;; Reverses the low k bits of x (1 <= k <= 7) for canonical Huffman lookup.
+(def- w9-rev-bits ((x i64) (k i64) (acc i64)) -> i64
+  (if (fx<= k 0) acc (w9-rev-bits (fxshr x 1) (fx- k 1) (fxor (fxshl acc 1) (fxand x 1)))))
+
+;; Computes (kraft-sum max-len active-count) over lens[off..off+n) with maximum bit length lmax.
+(def- w9-kraft-stats ((lens i32-vec) (off i64) (i i64) (n i64) (lmax i64)
+                      (ksum i64) (mlen i64) (act i64)) -> (list i64)
+  (if (fx>= i n)
+    (list ksum mlen act)
+    (let ((l (i32-vec-ref lens (fx+ off i))))
+      (if (fx= l 0)
+        (w9-kraft-stats lens off (fx+ i 1) n lmax ksum mlen act)
+        (w9-kraft-stats lens off (fx+ i 1) n lmax
+                        (if (fx<= l lmax) (fx+ ksum (fxshl 1 (fx- lmax l))) (fx- 0 1))
+                        (if (fx> l mlen) l mlen)
+                        (fx+ act 1))))))
+
+;; Reads hclen 3-bit code-length code lengths in RFC 1951 cl-order into a 19-slot i32-vec.
+(def- w9-read-cll ((s str) (bp i64) (i i64) (hclen i64) (cll !i32-vec)) -> i32-vec
+  (let ((ord #(16 17 18 0 8 7 9 6 10 5 11 4 12 3 13 2 14 1 15)))
+    (if (fx>= i hclen)
+      cll
+      (w9-read-cll s (fx+ bp 3) (fx+ i 1) hclen (i32-vec-set cll (vec-ref ord i) (w9-bits-at s bp 3))))))
+
+;; Fills all 7-bit table slots matching reversed code rc of length l with (sym << 4) | l.
+(def- w9-fill-cl-slot ((tbl !i32-vec) (rc i64) (step i64) (val i64)) -> !i32-vec
+  (if (fx>= rc 128) tbl (w9-fill-cl-slot (i32-vec-set tbl rc val) (fx+ rc step) step val)))
+
+;; Populates canonical 7-bit CL lookup table for code length l across symbols 0..18, then advances to l + 1.
+(def- w9-cl-tbl-syms ((cll i32-vec) (l i64) (sym i64) (code i64) (tbl !i32-vec)) -> i32-vec
+  (cond
+    ((fx>= sym 19) (w9-cl-tbl-loop cll (fx+ l 1) code tbl))
+    ((fx= (i32-vec-ref cll sym) l)
+     (let* ((rc (w9-rev-bits code l 0))
+            (val (fxor (fxshl sym 4) l)))
+       (w9-cl-tbl-syms cll l (fx+ sym 1) (fx+ code 1) (w9-fill-cl-slot tbl rc (fxshl 1 l) val))))
+    (t (w9-cl-tbl-syms cll l (fx+ sym 1) code tbl))))
+
+;; Builds the 128-entry direct lookup table for the 7-bit CL Huffman tree.
+(def- w9-cl-tbl-loop ((cll i32-vec) (l i64) (code i64) (tbl !i32-vec)) -> i32-vec
+  (if (fx> l 7) tbl (w9-cl-tbl-syms cll l 0 (fxshl code 1) tbl)))
+
+;; Fills count copies of val into out[i..i+count).
+(def- w9-fill-i32 ((out !i32-vec) (i i64) (cnt i64) (val i64)) -> !i32-vec
+  (if (fx<= cnt 0) out (w9-fill-i32 (i32-vec-set out i val) (fx+ i 1) (fx- cnt 1) val)))
+
+;; Decodes tot code lengths (hlit + hdist) from raw DEFLATE bitstream s at bit offset bp.
+(def- w9-dec-lens ((s str) (bp i64) (clt i32-vec) (out !i32-vec) (i i64) (tot i64) (prev i64)) -> i32-vec
+  (if (fx>= i tot)
+    out
+    (let* ((ent (i32-vec-ref clt (w9-bits-at s bp 7)))
+           (sym (fxshr ent 4))
+           (nb (fxand ent 15))
+           (bp1 (fx+ bp nb)))
+      (cond
+        ((fx< sym 16) (w9-dec-lens s bp1 clt (i32-vec-set out i sym) (fx+ i 1) tot sym))
+        ((fx= sym 16)
+         (let ((cnt (fx+ 3 (w9-bits-at s bp1 2))))
+           (w9-dec-lens s (fx+ bp1 2) clt (w9-fill-i32 out i cnt prev) (fx+ i cnt) tot prev)))
+        ((fx= sym 17)
+         (let ((cnt (fx+ 3 (w9-bits-at s bp1 3))))
+           (w9-dec-lens s (fx+ bp1 3) clt (w9-fill-i32 out i cnt 0) (fx+ i cnt) tot 0)))
+        (t
+         (let ((cnt (fx+ 11 (w9-bits-at s bp1 7))))
+           (w9-dec-lens s (fx+ bp1 7) clt (w9-fill-i32 out i cnt 0) (fx+ i cnt) tot 0)))))))
+
+;; Parses block 0 of raw DEFLATE stream s; returns (btype k-cl m-cl k-ll m-ll k-dl m-dl).
+(def- w9-inspect-dyn ((raw str)) -> (list i64)
+  (let ((btype (w9-bits-at raw 1 2)))
+    (if (not (fx= btype 2))
+      (list btype 0 0 0 0 0 0)
+      (let* ((hlit (fx+ 257 (w9-bits-at raw 3 5)))
+             (hdist (fx+ 1 (w9-bits-at raw 8 5)))
+             (hclen (fx+ 4 (w9-bits-at raw 13 4)))
+             (cll (w9-read-cll raw 17 0 hclen (i32-vec-make 19 0)))
+             (cl-st (w9-kraft-stats cll 0 0 19 7 0 0 0))
+             (clt (w9-cl-tbl-loop cll 1 0 (i32-vec-make 128 0)))
+             (all (w9-dec-lens raw (fx+ 17 (fx* 3 hclen)) clt (i32-vec-make (fx+ hlit hdist) 0) 0 (fx+ hlit hdist) 0))
+             (ll-st (w9-kraft-stats all 0 0 hlit 15 0 0 0))
+             (dl-st (w9-kraft-stats all hlit 0 hdist 15 0 0 0)))
+        (list 2 (car cl-st) (car (cdr cl-st)) (car ll-st) (car (cdr ll-st)) (car dl-st) (car (cdr dl-st)))))))
+
+;; Asserts raw DEFLATE block 0 is dynamic with exact Kraft completeness and bounded lengths, plus optional exact maxima.
+(def- w9-dyn-ok ((raw str) (want-mcl i64) (want-mll i64)) -> bool
+  (let* ((st (w9-inspect-dyn raw))
+         (bt (nth 0 st)) (kcl (nth 1 st)) (mcl (nth 2 st))
+         (kll (nth 3 st)) (mll (nth 4 st)) (kdl (nth 5 st)) (mdl (nth 6 st)))
+    (and (fx= bt 2)
+         (fx= kcl 128) (fx<= mcl 7)
+         (fx= kll 32768) (fx<= mll 15)
+         (fx= kdl 32768) (fx<= mdl 15)
+         (if (fx> want-mcl 0) (fx= mcl want-mcl) t)
+         (if (fx> want-mll 0) (fx= mll want-mll) t))))
+
+;; Strips the 2-byte zlib header and 4-byte Adler-32 trailer to expose the raw DEFLATE stream.
+(def- w9-zlib-body ((z str)) -> str
+  (sub z 2 (fx- (len z) 6)))
+
+;; Builds a 15,502-byte single-block stream combining a 9-symbol Fibonacci chain (1, 2, 3, 5, 8, 13, 21, 34, 55
+;; plus EOB=1 -> unconstrained chain depth 9) with 192 flat byte symbols (freq 80 -> outer depth 8), forcing
+;; unconstrained Huffman depth 17 > 15 and lmax=15 Kraft-complete redistribution on the wire.
+(def- w9-fill-fib ((v !u8-vec) (pos i64) (sym i64) (a i64) (b i64)) -> !u8-vec
+  (if (fx>= sym 9)
     v
-    (w9-fill-fib (w9-fill-run v pos (fx+ pos a) (fx+ 65 sym)) (fx+ pos a) (fx+ sym 1) b (fx+ a b))))
+    (w9-fill-fib (w9-fill-run v pos (fx+ pos a) sym) (fx+ pos a) (fx+ sym 1) b (fx+ a b))))
+
+;; Fills flat byte symbols sym..hi each with freq copies starting at pos.
+(def- w9-fill-flat ((v !u8-vec) (pos i64) (sym i64) (hi i64) (freq i64)) -> !u8-vec
+  (if (fx>= sym hi)
+    v
+    (w9-fill-flat (w9-fill-run v pos (fx+ pos freq) sym) (fx+ pos freq) (fx+ sym 1) hi freq)))
+
+;; Constructs the shuffled 15,502-byte lmax=15 overflow payload.
+(def- w9-make-fib15-str () -> str
+  (let* (((v0 !u8-vec) (w9-fill-fib (u8-vec-make 15502 0) 0 0 1 2))
+         ((v1 !u8-vec) (w9-fill-flat v0 142 64 256 80)))
+    (w9-u8-to-str (w9-shuffle v1 15501 24681) 0 15502 (strbuf-new 15502))))
 
 ;; Fills v[i..end) with byte val.
 (def- w9-fill-run ((v !u8-vec) (i i64) (end i64) (val i64)) -> !u8-vec
   (if (fx>= i end) v (w9-fill-run (u8-vec-set v i val) (fx+ i 1) end val)))
+
+;; Fisher-Yates shuffles affine u8-vec v[0..i] using a deterministic LCG so LZ77 cannot collapse literal counts.
+(def- w9-shuffle ((v !u8-vec) (i i64) (st i64)) -> u8-vec
+  (if (fx<= i 0)
+    v
+    (let* ((ns (fxand (fx+ (fx* st 1103515245) 12345) 2147483647))
+           (j (fxmod ns (fx+ i 1)))
+           (a (u8-vec-ref v i))
+           (b (u8-vec-ref v j)))
+      (w9-shuffle (u8-vec-set (u8-vec-set v i b) j a) (fx- i 1) ns))))
+
+;; Copies u8-vec v[i..n) into affine strbuf sb and returns the resulting string.
+(def- w9-u8-to-str ((v u8-vec) (i i64) (n i64) (sb !strbuf)) -> str
+  (if (fx>= i n) (strbuf-to-str sb) (w9-u8-to-str v (fx+ i 1) n (strbuf-push-byte! sb (u8-vec-ref v i)))))
 
 ;; Permutes n-byte buffer v by coprime stride 4099 into a string so LZ77 does not collapse literal frequencies.
 (def- w9-permute-str ((v u8-vec) (i i64) (n i64) (sb !strbuf)) -> str
   (if (fx>= i n)
     (strbuf-to-str sb)
     (w9-permute-str v (fx+ i 1) n (strbuf-push-byte! sb (u8-vec-ref v (fxmod (fx* i 4099) n))))))
+
+;; Fills v starting at pos with freq copies of each byte in syms, returning affine !u8-vec.
+(def- w9-fill-cl7-group ((v !u8-vec) (pos i64) (syms (list i64)) (freq i64)) -> !u8-vec
+  (if (null syms)
+    v
+    (w9-fill-cl7-group (w9-fill-run v pos (fx+ pos freq) (car syms)) (fx+ pos freq) (cdr syms) freq)))
+
+;; Assigns interleaved byte values across 0..255 so no 3 consecutive slots share a length (55 isolated 0s + 1x17 + 1x18).
+(def- w9-cl7-syms ((i i64) (k i64) (step i64) (base i64) (acc (list i64))) -> (list i64)
+  (if (fx>= i k) acc (w9-cl7-syms (fx+ i 1) k step base (cons (fx+ base (fx* i step)) acc))))
+
+;; Constructs the 12,593-byte CL-overflow test payload (87 active bytes interleaved with 55 isolated zeros).
+(def- w9-make-cl7-str () -> str
+  (let* ((g6 (w9-cl7-syms 0 34 4 1 nil))
+         (g7 (w9-cl7-syms 0 21 4 3 nil))
+         (g8 (w9-cl7-syms 0 13 4 87 nil))
+         (g9 (w9-cl7-syms 0 8 4 139 nil))
+         (g10 (w9-cl7-syms 0 5 4 171 nil))
+         (g11 (w9-cl7-syms 0 3 4 191 nil))
+         (g12 (w9-cl7-syms 0 2 4 203 nil))
+         (g13 (list 211))
+         ((v0 !u8-vec) (w9-fill-cl7-group (u8-vec-make 12593 0) 0 g6 256))
+         ((v1 !u8-vec) (w9-fill-cl7-group v0 8704 g7 128))
+         ((v2 !u8-vec) (w9-fill-cl7-group v1 11392 g8 64))
+         ((v3 !u8-vec) (w9-fill-cl7-group v2 12224 g9 32))
+         ((v4 !u8-vec) (w9-fill-cl7-group v3 12480 g10 16))
+         ((v5 !u8-vec) (w9-fill-cl7-group v4 12560 g11 8))
+         ((v6 !u8-vec) (w9-fill-cl7-group v5 12584 g12 4))
+         ((v7 !u8-vec) (w9-fill-cl7-group v6 12592 g13 1)))
+    (w9-permute-str v7 0 12593 (strbuf-new 12593))))
+
+;; Generates a deterministic 131,072-byte (128 KiB) LCG-noise + repeated 6+ byte span stream exercising
+;; multi-block compact-block flushes (pl == 0 and pl >= 6) and 32 KiB sliding-window wraparound.
+(def- w9-make-128k ((i i64) (n i64) (st i64) (sb !strbuf)) -> str
+  (cond
+    ((fx>= i n) (strbuf-to-str sb))
+    ((or (fx= i 100) (fx= i 16380) (fx= i 16384) (fx= i 32868) (fx= i 49200) (fx= i 65636) (fx= i 98400))
+     (w9-make-128k (fx+ i 8) n (fxand (fx+ (fx* st 1103515245) 12345) 2147483647) (strbuf-push-str! sb "W9SPAN!!")))
+    ((or (fx= i 16383) (fx= i 32775) (fx= i 81920))
+     (w9-make-128k (fx+ i 6) n (fxand (fx+ (fx* st 1103515245) 12345) 2147483647) (strbuf-push-str! sb "PEND6!")))
+    (t (let ((ns (fxand (fx+ (fx* st 1103515245) 12345) 2147483647)))
+         (w9-make-128k (fx+ i 1) n ns (strbuf-push-byte! sb (fxand (fxshr ns 16) 255)))))))
+
+;; Builds a 32,780-byte stream with an exact distance == 32768 6-byte match ("W9DIST" at 0 and 32768).
+(def- w9-make-dist32k () -> str
+  (let* (((s0 !strbuf) (strbuf-new 32780))
+         ((s1 !strbuf) (strbuf-push-str! s0 "W9DIST"))
+         (mid (w9-make-128k 0 32762 77777 (strbuf-new 32762)))
+         ((s2 !strbuf) (strbuf-push-str! s1 mid)))
+    (strbuf-to-str (strbuf-push-str! s2 "W9DISTtail12"))))
 
 ;; Checks round-trip across levels 0..9 for both deflate-compress-level and zlib-compress-filtered-level.
 (def- w9-check-levels ((data str) (lv i64)) -> bool
@@ -814,19 +1000,54 @@
            (if (fx= lv 0) (equal z-flt (z/zlib-compress-level data 0)) t)
            (w9-check-levels data (fx+ lv 1))))))
 
-;; W9-B regression checks: Fibonacci-weighted Huffman depth-limit overflow (> 15) and Z_FILTERED levels 0..9.
+;; Checks zlib-compress-filtered-level round-trip on a list of levels (with level-0 bit-identity).
+(def- w9-check-filt-lvs ((data str) (lvs (list i64))) -> bool
+  (if (null lvs)
+    t
+    (let* ((lv (car lvs))
+           (z-flt (z/zlib-compress-filtered-level data lv)))
+      (and (ok-is (z/zlib-decompress z-flt) data)
+           (if (fx= lv 0) (equal z-flt (z/zlib-compress-level data 0)) t)
+           (w9-check-filt-lvs data (cdr lvs))))))
+
+;; Checks zlib-compress-filtered-level across all boundary lengths lo..hi (0..16) for levels 0..9.
+(def- w9-check-bounds ((src str) (n i64) (hi i64)) -> bool
+  (if (fx> n hi)
+    t
+    (and (w9-check-levels (sub src 0 n) 0)
+         (w9-check-bounds src (fx+ n 1) hi))))
+
+;; W9-B regression checks: Kraft-complete Huffman depth limits (lmax=15 & lmax=7), 0/1/2-sym edges,
+;; multi-block 128 KiB Z_FILTERED + 32 KiB window wraparound, and 0..16 byte boundary lengths.
 (def- t-w9b ((tl Tally)) -> Tally
-  (let* ((fib-raw (w9-fill-fib (u8-vec-make 10945 0) 0 0 1 1))
-         (fib-str (w9-permute-str fib-raw 0 10945 (strbuf-new 10945)))
-         (rle-str (rep (bytes-byte 0) 2048))
-         (tiny-str "hi"))
+  (let* ((fib-str (w9-make-fib15-str))
+         (cl7-str (w9-make-cl7-str))
+         (rle-str (rep (bytes-byte 0) 65536))
+         (two-dist-str (rep "ABCDEF012345ABCDEF" 1000))
+         (big-128k (w9-make-128k 0 131072 13579 (strbuf-new 131072)))
+         (dist-32k (w9-make-dist32k))
+         (bsrc "0123456789ABCDEF"))
     (->> tl
-      (check "w9b Fibonacci-weighted Huffman depth > 15 round-trips across levels 0..9 (raw & filtered)"
-             (w9-check-levels fib-str 0))
-      (check "w9b Z_FILTERED RLE and tiny-input round-trips across levels 0..9"
-             (and (w9-check-levels rle-str 0)
-                  (w9-check-levels tiny-str 0)
-                  (w9-check-levels "" 0))))))
+      (check "w9b Fibonacci lmax=15 wire Kraft completeness (sum==32768, max==15) & levels 0..9"
+             (and (w9-dyn-ok (w9-zlib-body (z/zlib-compress-filtered-level fib-str 1)) 0 15)
+                  (w9-dyn-ok (z/deflate-compress-level fib-str 1) 0 0)
+                  (w9-check-levels fib-str 0)))
+      (check "w9b CL lmax=7 wire Kraft completeness (sum==128, max==7) & levels 0..9"
+             (and (w9-dyn-ok (w9-zlib-body (z/zlib-compress-filtered-level cl7-str 1)) 7 0)
+                  (w9-check-levels cl7-str 0)))
+      (check "w9b 0/1/2-symbol edge cases wire Kraft completeness & levels 0..9"
+             (and (w9-dyn-ok (w9-zlib-body (z/zlib-compress-filtered-level rle-str 6)) 0 0)
+                  (w9-dyn-ok (w9-zlib-body (z/zlib-compress-filtered-level two-dist-str 6)) 0 0)
+                  (w9-check-levels (rep (bytes-byte 0) 2048) 0)
+                  (w9-check-levels "hi" 0)
+                  (w9-check-levels "" 0)))
+      (check "w9b Z_FILTERED 128 KiB multi-block flush & 32 KiB window/dist==32768 (levels 0,1,6,9)"
+             (and (w9-check-filt-lvs big-128k (list 0 1 6 9))
+                  (w9-check-filt-lvs dist-32k (list 0 1 6 9))))
+      (check "w9b Z_FILTERED boundary lengths 0..16 + ABCDEFABCDEF (12B) & ABCDEFxABCDEF (13B)"
+             (and (w9-check-bounds bsrc 0 16)
+                  (w9-check-levels "ABCDEFABCDEF" 0)
+                  (w9-check-levels "ABCDEFxABCDEF" 0))))))
 
 ;; Pure suite entry.
 (def main () -> str

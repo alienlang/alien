@@ -1718,12 +1718,16 @@
   (def deflate-compress ((data str)) -> str
     (deflate-compress-level data 6))
 
+  ;; Builds the 2-byte RFC 1950 zlib header (CMF=0x78, FLG with FLEVEL and FCHECK) for normalized level lv.
+  (def- zlib-hdr ((lv i64)) -> str
+    (let* ((f0 (fxshl (cond ((fx< lv 2) 0) ((fx< lv 6) 1) ((fx= lv 6) 2) (t 3)) 6))
+           (flg (fx+ f0 (fx- 31 (fxmod (fx+ 30720 f0) 31)))))
+      (cat (bytes-byte 120) (bytes-byte flg))))
+
   ;; Compresses data to a zlib stream (RFC 1950): header 78 01/5e/9c/da by level, DEFLATE data, Adler-32 trailer.
   (def zlib-compress-level ((data str) (level i64)) -> str
-    (let* ((lv (norm-level level))
-           (f0 (fxshl (cond ((fx< lv 2) 0) ((fx< lv 6) 1) ((fx= lv 6) 2) (t 3)) 6))
-           (flg (fx+ f0 (fx- 31 (fxmod (fx+ 30720 f0) 31)))))
-      (bytes-concat (list (bytes-byte 120) (bytes-byte flg) (deflate-compress-level data lv) (be32-str (adler32 data))))))
+    (let ((lv (norm-level level)))
+      (bytes-concat (list (zlib-hdr lv) (deflate-compress-level data lv) (be32-str (adler32 data))))))
 
   ;; Compresses filtered residual data (such as PNG scanlines) to a zlib stream using Z_FILTERED strategy.
   (def zlib-compress-filtered-level ((data str) (level i64)) -> str
@@ -1735,10 +1739,8 @@
                (mask (head-mask n))
                ((dict !i32-vec) (i32-vec-make (fx+ base (fx+ mask 1)) 0))
                ((syms !i32-vec) (i32-vec-make (imin n 16384) 0))
-               (raw (bw-finish (enc-pos-filt data n 0 dict syms 0 0 (make-bitw nil 0 0) 0 (level-cfg lv) base mask t)))
-               (f0 (fxshl (cond ((fx< lv 2) 0) ((fx< lv 6) 1) ((fx= lv 6) 2) (t 3)) 6))
-               (flg (fx+ f0 (fx- 31 (fxmod (fx+ 30720 f0) 31)))))
-          (bytes-concat (list (bytes-byte 120) (bytes-byte flg) raw (be32-str (adler32 data))))))))
+               (raw (bw-finish (enc-pos-filt data n 0 dict syms 0 0 (make-bitw nil 0 0) 0 (level-cfg lv) base mask t))))
+          (bytes-concat (list (zlib-hdr lv) raw (be32-str (adler32 data))))))))
 
   ;; Compresses data to a zlib stream at the default level 6.
   (def zlib-compress ((data str)) -> str

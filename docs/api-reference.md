@@ -2932,6 +2932,15 @@ Opt-in WebAuthn passkeys, TOTP MFA with recovery codes, and OIDC PKCE login for 
   - **Cap:** `!io !actors !try !fs-ro`
   - **Description:** The `/auth` routes and the app helpers of §5.7 (`auth-assurance-guard` is `!io !actors !try`, so it fits a `defadmin` `:guard`; the rotated context of `auth-account-created!` and `auth-set-role!` carries an empty CSRF token, refetched through `GET /auth/session`).
 
+### `deflate` ([`lib/deflate.aln`](../lib/deflate.aln))
+
+Pure RFC 1950 zlib, RFC 1951 DEFLATE, and RFC 1952 gzip codec (`--caps none --strict-types`, `wasm32`-clean).
+
+- **[`zlib-compress-filtered-level`](../lib/deflate.aln#L1719):**
+  - **Signature:** `(zlib-compress-filtered-level data level)` (`str i64 -> str`)
+  - **Cap:** `pure`
+  - **Description:** Compress filtered residual data (such as PNG scanlines) to an RFC 1950 zlib stream at level `0..9` using the `Z_FILTERED` strategy (level `0` emits stored blocks; levels `1..9` match 6+ byte spans with bounded dynamic Huffman trees).
+
 ### Scripting Extensions
 
 See [`lib/SCRIPTING.md`](../lib/SCRIPTING.md) for the complete API, capability tier breakdown, and `build/alien-run` executable `#!` script guide (`str`, `sjson`, `cli`, `sh`, `bench`, `testkit`, `suite_runner`, `san_probe`, `prof`).
