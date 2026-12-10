@@ -7,10 +7,34 @@
 (module os_app_driver
   (export aod-driver aod-wrap aod-unwrap aod-principal aod-launch-rows aod-trap aod-drain)
 
-  (import str :as s)
   (import os_sys :as y)
   (import os_vfs :as v)
   (import os_kernel :as k)
+
+  ;; True when string `x` starts with prefix `p`.
+  (def- starts-p ((x str) (p str)) -> bool
+    (and (fx>= (len x) (len p)) (string-eq-at x 0 p)))
+
+  ;; True when string `x` contains substring `needle`.
+  (def- has-sub-p ((x str) (needle str)) -> bool
+    (fx>= (string-find x needle 0) 0))
+
+  ;; Lexicographic byte comparison `a <= b` on strings.
+  (def- str-le-loop ((a str) (b str) (i i64) (na i64) (nb i64)) -> bool
+    (cond ((fx>= i na) t)
+          ((fx>= i nb) nil)
+          (t (let ((ca (byte a i)) (cb (byte b i)))
+               (if (fx= ca cb) (str-le-loop a b (fx+ i 1) na nb) (fx< ca cb))))))
+
+  ;; Insert `x` into ascending string list `xs`.
+  (def- ins-str ((x str) (xs (list str))) -> (list str)
+    (if (or (null xs) (str-le-loop x (car xs) 0 (len x) (len (car xs))))
+      (cons x xs)
+      (cons (car xs) (ins-str x (cdr xs)))))
+
+  ;; Sort a small list of strings lexicographically without importing `str`.
+  (def- sort-strs ((xs (list str)) (acc (list str))) -> (list str)
+    (if (null xs) acc (sort-strs (cdr xs) (ins-str (car xs) acc))))
 
   ;; ---------------------------------------------------------------------------
   ;; Wrapper state and principals
@@ -39,12 +63,12 @@
   ;; Map a demo kernel diagnostic onto the registry, preserving already-canonical Tier 2 error codes.
   (def- map-err ((msg str)) -> str
     (if (y/os-err-known-p msg) msg
-      (let ((code (cond ((s/starts-with msg "ERR_CAP_REVOKED_SLOT") "ERR_REVOKED")
-                        ((or (s/starts-with msg "ERR_CAP_STALE_EPOCH") (s/starts-with msg "ERR_OBJ")) "ERR_STALE")
-                        ((s/starts-with msg "ERR_CAP_RIGHTS") "ERR_RIGHTS")
-                        ((s/starts-with msg "ERR_CAP_UNKNOWN") "ERR_REVOKED")
-                        ((s/contains msg "ERR_SELF_SEND") "ERR_ARG")
-                        ((s/contains msg "ERR_MOVED") "ERR_MOVED")
+      (let ((code (cond ((starts-p msg "ERR_CAP_REVOKED_SLOT") "ERR_REVOKED")
+                        ((or (starts-p msg "ERR_CAP_STALE_EPOCH") (starts-p msg "ERR_OBJ")) "ERR_STALE")
+                        ((starts-p msg "ERR_CAP_RIGHTS") "ERR_RIGHTS")
+                        ((starts-p msg "ERR_CAP_UNKNOWN") "ERR_REVOKED")
+                        ((has-sub-p msg "ERR_SELF_SEND") "ERR_ARG")
+                        ((has-sub-p msg "ERR_MOVED") "ERR_MOVED")
                         (t "ERR_PERM"))))
         (y/os-err code msg))))
 
@@ -120,7 +144,7 @@
                (err (fs-write-err fs path data (at args 3) (at args 4) create cur)))
           (if (not (equal err "")) (no w err)
             (let ((r (k/os-fs-write st (y/principal-dom p) path data)))
-              (if (not (s/starts-with (at r 1) "RAMFS WRITE OK")) (no w (map-err (at r 1)))
+              (if (not (starts-p (at r 1) "RAMFS WRITE OK")) (no w (map-err (at r 1)))
                 (let ((rv (rev-of data)))
                   (ok (effect w "vfs_write" (list "path" path "rev" rv "size" (len data))) (at r 0) rv)))))))))
 
@@ -135,7 +159,7 @@
   (def- children ((ks (list str)) (prefix str) (acc (map str bool))) -> (map str bool)
     (if (null ks) acc
       (let ((p (car ks)))
-        (if (and (v/os-vfs-canon-p p) (fx> (len p) (len prefix)) (s/starts-with p prefix))
+        (if (and (v/os-vfs-canon-p p) (fx> (len p) (len prefix)) (starts-p p prefix))
           (let* ((sl (string-find p "/" (len prefix))) (e (if (fx< sl 0) (len p) sl)))
             (children (cdr ks) prefix (put acc (sub p (len prefix) e) t)))
           (children (cdr ks) prefix acc)))))
@@ -145,7 +169,7 @@
     (let ((g (fs-gate st p args 2 1)))
       (if (not (at g 0)) (no w (at g 1))
         (let* ((dir (at g 1)) (fs (get st "fs")) (prefix (if (equal dir "/") "/" (cat dir "/")))
-               (names (s/sort-strings (map-keys (children (map-keys fs) prefix (map))))))
+               (names (sort-strs (map-keys (children (map-keys fs) prefix (map))) nil)))
           (cond ((has fs dir) (no w (cat "ERR_ARG: " dir " is a file")))
                 ((and (null names) (not (equal dir "/"))) (no w (cat "ERR_ENOENT: " dir)))
                 (t (ok w st names)))))))
@@ -216,7 +240,7 @@
   (def- alloc-loop ((st (map str any)) (dom str) (n i64) (label str) (data str) (acc (list str))) -> (vec any)
     (if (fx= n 0) (vec t st (apply vec (reverse acc)))
       (let* ((fid (cat "f" (str (get st "next_frame")))) (r (k/os-frame-alloc st dom label data)))
-        (if (not (s/starts-with (at r 1) "ALLOC "))
+        (if (not (starts-p (at r 1) "ALLOC "))
           (vec nil st (at r 1))
           (alloc-loop (at r 0) dom (fx- n 1) label data (cons (y/os-handle-id fid 0) acc))))))
 
@@ -245,7 +269,7 @@
             (t (let ((fc (handle-check st p (at args 1))))
                  (if (not (at fc 0)) (no w (at fc 1))
                    (let* ((seq (get st "next_ipc")) (r (k/os-ipc-send-move st (y/principal-dom p) (at args 2) (get (at fc 1) "id"))))
-                     (if (s/starts-with (at r 1) "IPC MOVE #") (ok w (at r 0) seq) (no w (map-err (at r 1)))))))))))
+                     (if (starts-p (at r 1) "IPC MOVE #") (ok w (at r 0) seq) (no w (map-err (at r 1)))))))))))
 
   ;; Return FIFO arrivals using only the delivery that created each frame's current handle.
   (def- run-arrivals ((w (map str any)) (st (map str any)) (dom str)) -> (list str)
@@ -295,7 +319,7 @@
       (cond ((null d) (no w "ERR_ARG: unknown domain"))
             ((not (equal (get d "supervisor") (y/principal-dom p))) (no w "ERR_PERM: caller does not supervise target"))
             (t (let ((r (k/os-crash-domain st name)))
-                 (if (s/starts-with (at r 1) "CRASH+RECOVERY OK")
+                 (if (starts-p (at r 1) "CRASH+RECOVERY OK")
                    (ok (effect (effect w "crash_domain" (list "dom" name)) "respawn_domain" (list "dom" name)) (at r 0) t)
                    (no w (map-err (at r 1)))))))))
 
@@ -313,7 +337,7 @@
           ((equal op "ipc_send_move") (send-move w st p args))
           ((equal op "ipc_recv") (recv w st p args nil))
           ((equal op "ipc_wait") (recv w st p args t))
-          ((equal op "dom_info") (dom-info w st (s/sort-strings (map-keys (get st "domains"))) nil))
+          ((equal op "dom_info") (dom-info w st (sort-strs (map-keys (get st "domains")) nil) nil))
           ((equal op "clock_ns") (let ((tk (k/os-as-i64 (get st "tick") 1))) (ok w st (if (fx> tk 4503599627) (y/os-ctr-max) (fx* tk 1000000)))))
           ((equal op "yield")
            (if (and (fx= (len args) 1) (fixnump (at args 0)) (fx>= (at args 0) 1) (fx<= (at args 0) 1000000))

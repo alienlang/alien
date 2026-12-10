@@ -1,0 +1,267 @@
+;;; examples/alien_os/os_json_lite.aln -- Compact RFC 8259 unique-key integer JSON codec for AlienOS Wasm32
+;;; Pure (--caps none) parser and O(N) !strbuf serializer tailored to the AlienOS snapshot wire schema,
+;;; avoiding float/BigInt runtime bloat while keeping exact `json` bool/null sentinel compatibility.
+
+(module os_json_lite
+  (export os-json-parse-unique os-json-stringify os-json-quote-str)
+
+  (import json :as json)
+  (import json_scan :as scan)
+
+  ;; Decode one ASCII hex digit byte to 0..15, or -1 on invalid hex.
+  (def- hex-val ((b i64)) -> i64
+    (cond ((and (fx>= b 48) (fx<= b 57)) (fx- b 48))
+          ((and (fx>= b 65) (fx<= b 70)) (fx- b 55))
+          ((and (fx>= b 97) (fx<= b 102)) (fx- b 87))
+          (t -1)))
+
+  ;; Decode `rem` ASCII hex bytes from `s[i..)` into `acc`, returning -1 on invalid hex.
+  (def- hex4-loop ((s str) (i i64) (rem i64) (acc i64)) -> i64
+    (if (fx= rem 0) acc
+      (let ((d (hex-val (byte s i))))
+        (if (fx< d 0) -1 (hex4-loop s (fx+ i 1) (fx- rem 1) (fxor (fxshl acc 4) d))))))
+
+  ;; Decode four hex bytes at `s[i..i+4)` into a 16-bit code unit, or -1 on error.
+  (def- hex4 ((s str) (i i64) (n i64)) -> i64
+    (if (fx> (fx+ i 4) n) -1 (hex4-loop s i 4 0)))
+
+  ;; Append `cnt` UTF-8 continuation bytes (`10xxxxxx`) for `cp` starting at bit shift `sh` down by 6.
+  (def- push-utf8-cont ((out !strbuf) (cp i64) (sh i64)) -> !strbuf
+    (if (fx< sh 0) out
+      (push-utf8-cont (strbuf-push-byte! out (fxor 128 (fxand (fxshr cp sh) 63))) cp (fx- sh 6))))
+
+  ;; Encode Unicode scalar `cp` directly into `!strbuf` as 1..4 UTF-8 bytes.
+  (def- push-utf8 ((out !strbuf) (cp i64)) -> !strbuf
+    (cond
+      ((fx< cp 128) (strbuf-push-byte! out cp))
+      ((fx< cp 2048) (push-utf8-cont (strbuf-push-byte! out (fxor 192 (fxshr cp 6))) cp 0))
+      ((fx< cp 65536) (push-utf8-cont (strbuf-push-byte! out (fxor 224 (fxshr cp 12))) cp 6))
+      (t (push-utf8-cont (strbuf-push-byte! out (fxor 240 (fxshr cp 18))) cp 12))))
+
+  ;; Skip RFC 8259 ASCII whitespace (` `, `\t`, `\n`, `\r`).
+  (def- skip-ws ((s str) (i i64) (n i64)) -> i64
+    (if (and (fx< i n) (fx> (byte s i) 32)) i (bytes-skip-ws s i)))
+
+  ;; Decode one `\uXXXX` escape (and paired UTF-16 low surrogate), returning `(values codepoint next-pos)` or `(-1 i)`.
+  (def- decode-u-esc ((s str) (i i64) (n i64)) -> (values i64 i64)
+    (let ((u1 (hex4 s i n)))
+      (cond
+        ((fx< u1 0) (values -1 i))
+        ((and (fx>= u1 56320) (fx<= u1 57343)) (values -1 i))
+        ((and (fx>= u1 55296) (fx<= u1 56319))
+         (let ((j (fx+ i 4)))
+           (if (and (fx<= (fx+ j 6) n) (fx= (byte s j) 92) (fx= (byte s (fx+ j 1)) 117))
+             (let ((u2 (hex4 s (fx+ j 2) n)))
+               (if (and (fx>= u2 56320) (fx<= u2 57343))
+                 (values (fx+ 65536 (fxor (fxshl (fx- u1 55296) 10) (fx- u2 56320))) (fx+ j 6))
+                 (values -1 j)))
+             (values -1 j))))
+        (t (values u1 (fx+ i 4))))))
+
+  ;; Decode an escaped JSON string body from `s[i..n)` into `!strbuf`.
+  (def- parse-str-sb ((s str) (i i64) (j i64) (n i64) (out !strbuf)) -> (values bool str i64)
+    (let (((o1 !strbuf) (if (fx> j i) (strbuf-push-slice! out s i j) out)))
+      (if (fx>= j n) (values nil "" j)
+        (let ((b (byte s j)))
+          (cond
+            ((fx= b 34) (values t (strbuf-to-str o1) (fx+ j 1)))
+            ((fx< b 32) (values nil "" j))
+            ((fx= b 92)
+             (if (fx>= (fx+ j 1) n) (values nil "" j)
+               (let ((eb (byte s (fx+ j 1))))
+                 (if (fx= eb 117)
+                   (bind ((cp i64) (nx i64)) (decode-u-esc s (fx+ j 2) n)
+                     (if (fx< cp 0) (values nil "" nx)
+                       (parse-str-sb s nx (scan-str s nx n) n (push-utf8 o1 cp))))
+                   (let ((ch (case eb (34 34) (92 92) (47 47) (98 8) (102 12) (110 10) (114 13) (116 9) (else -1))))
+                     (if (fx< ch 0) (values nil "" j)
+                       (let ((nx (fx+ j 2)))
+                         (parse-str-sb s nx (scan-str s nx n) n (strbuf-push-byte! o1 ch)))))))))
+            (t (parse-str-sb s j (scan-str s (fx+ j 1) n) n o1)))))))
+
+  ;; Find the next `"`, `\`, or `< 32` byte in valid UTF-8 `s[i..n)`, skipping non-ASCII bytes.
+  (def- scan-str ((s str) (i i64) (n i64)) -> i64
+    (if (fx>= i n) n
+      (let ((j (bytes-find-json-special s i n)))
+        (if (or (fx>= j n) (fx< (byte s j) 128)) j (scan-str s (fx+ j 1) n)))))
+
+  ;; Parse a JSON string literal starting at its opening `"` byte.
+  (def- parse-str ((s str) (i i64) (n i64)) -> (values bool str i64)
+    (let* ((i1 (fx+ i 1)) (j (scan-str s i1 n)))
+      (cond ((fx>= j n) (values nil "" j))
+            ((fx= (byte s j) 34) (values t (sub s i1 j) (fx+ j 1)))
+            ((fx= (byte s j) 92) (parse-str-sb s i1 j n (strbuf-new (fx+ (fx- j i1) 32))))
+            (t (values nil "" j)))))
+
+  ;; Consume one or more ASCII digits at `s[i..n)`, returning next offset or -1 if zero digits.
+  (def- skip-digits ((s str) (i i64) (n i64) (any-d bool)) -> i64
+    (if (and (fx< i n) (fx>= (byte s i) 48) (fx<= (byte s i) 57))
+      (skip-digits s (fx+ i 1) n t)
+      (if any-d i -1)))
+
+  ;; Scan integer digits, decoding `0..10^15-1` exactly and saturating monotonically at `10^15`
+  ;; so out-of-range integers stay fixnums and fail `os-as-i64`.
+  (def- scan-int ((s str) (i i64) (n i64) (acc i64)) -> (values i64 i64)
+    (if (and (fx< i n) (fx>= (byte s i) 48) (fx<= (byte s i) 57))
+      (let* ((d (fx- (byte s i) 48))
+             (nx (if (fx>= acc 100000000000000) 1000000000000000 (fx+ (fx* acc 10) d))))
+        (scan-int s (fx+ i 1) n nx))
+      (values acc i)))
+
+  ;; Parse a strict RFC 8259 number; integers return i64, fractions/exponents return `'json-float`.
+  (def- parse-num ((s str) (i i64) (n i64)) -> (values bool any i64)
+    (let* ((neg (and (fx< i n) (fx= (byte s i) 45)))
+           (p0 (if neg (fx+ i 1) i)))
+      (if (fx>= p0 n) (values nil nil i)
+        (let ((b0 (byte s p0)))
+          (if (or (fx< b0 48) (fx> b0 57)) (values nil nil i)
+            (bind ((mag i64) (p1 i64))
+                  (if (fx= b0 48) (values 0 (fx+ p0 1)) (scan-int s p0 n 0))
+              (if (and (fx= b0 48) (fx< p1 n) (fx>= (byte s p1) 48) (fx<= (byte s p1) 57))
+                (values nil nil p1)
+                (let* ((has-frac (and (fx< p1 n) (fx= (byte s p1) 46)))
+                       (p2 (if has-frac (skip-digits s (fx+ p1 1) n nil) p1)))
+                  (if (fx< p2 0) (values nil nil p1)
+                    (let ((has-exp (and (fx< p2 n) (or (fx= (byte s p2) 101) (fx= (byte s p2) 69)))))
+                      (if (not has-exp)
+                        (values t (if has-frac 'json-float (if neg (fx- 0 mag) mag)) p2)
+                        (let* ((e0 (fx+ p2 1))
+                               (e1 (if (and (fx< e0 n) (or (fx= (byte s e0) 43) (fx= (byte s e0) 45))) (fx+ e0 1) e0))
+                               (p3 (skip-digits s e1 n nil)))
+                          (if (fx< p3 0) (values nil nil p2) (values t 'json-float p3))))))))))))))
+
+  ;; Parse JSON array elements after `[`.
+  (def- parse-arr ((s str) (i i64) (n i64) (d i64) (acc (list any))) -> (values bool any i64)
+    (let ((p (skip-ws s i n)))
+      (if (fx>= p n) (values nil nil p)
+        (if (and (null acc) (fx= (byte s p) 93)) (values t #() (fx+ p 1))
+          (bind ((ok bool) (v any) (p1 i64)) (parse-val s p n d)
+            (if (not ok) (values nil nil p1)
+              (let ((p2 (skip-ws s p1 n)) (xs (cons v acc)))
+                (cond ((fx>= p2 n) (values nil nil p2))
+                      ((fx= (byte s p2) 44) (parse-arr s (fx+ p2 1) n d xs))
+                      ((fx= (byte s p2) 93) (values t (apply vec (reverse xs)) (fx+ p2 1)))
+                      (t (values nil nil p2))))))))))
+
+  ;; Parse JSON object members after `{`, rejecting any duplicate key.
+  (def- parse-obj ((s str) (i i64) (n i64) (d i64) (acc (map str any)) (first bool)) -> (values bool any i64)
+    (let ((p (skip-ws s i n)))
+      (cond
+        ((fx>= p n) (values nil nil p))
+        ((and first (fx= (byte s p) 125)) (values t acc (fx+ p 1)))
+        ((not (fx= (byte s p) 34)) (values nil nil p))
+        (t
+         (bind ((ok bool) (k str) (p1 i64)) (parse-str s p n)
+           (if (or (not ok) (has acc k)) (values nil nil p1)
+             (let ((p2 (skip-ws s p1 n)))
+               (if (or (fx>= p2 n) (not (fx= (byte s p2) 58))) (values nil nil p2)
+                 (bind ((vok bool) (v any) (p3 i64)) (parse-val s (skip-ws s (fx+ p2 1) n) n d)
+                   (if (not vok) (values nil nil p3)
+                     (let ((p4 (skip-ws s p3 n)) (m1 (put acc k v)))
+                       (cond ((fx>= p4 n) (values nil nil p4))
+                             ((fx= (byte s p4) 44) (parse-obj s (fx+ p4 1) n d m1 nil))
+                             ((fx= (byte s p4) 125) (values t m1 (fx+ p4 1)))
+                             (t (values nil nil p4))))))))))))))
+
+  ;; Parse one JSON value at `s[i..n)` with nesting depth <= 32.
+  (def- parse-val ((s str) (i i64) (n i64) (d i64)) -> (values bool any i64)
+    (if (fx>= i n) (values nil nil i)
+      (let ((b (byte s i)))
+        (cond
+          ((fx= b 34) (parse-str s i n))
+          ((fx= b 123) (if (fx>= d 32) (values nil nil i) (parse-obj s (fx+ i 1) n (fx+ d 1) (map) t)))
+          ((fx= b 91) (if (fx>= d 32) (values nil nil i) (parse-arr s (fx+ i 1) n (fx+ d 1) nil)))
+          ((and (fx= b 116) (fx<= (fx+ i 4) n) (string-eq-at s i "true")) (values t (json/json-true) (fx+ i 4)))
+          ((and (fx= b 102) (fx<= (fx+ i 5) n) (string-eq-at s i "false")) (values t (json/json-false) (fx+ i 5)))
+          ((and (fx= b 110) (fx<= (fx+ i 4) n) (string-eq-at s i "null")) (values t (json/json-null) (fx+ i 4)))
+          ((or (fx= b 45) (and (fx>= b 48) (fx<= b 57))) (parse-num s i n))
+          (t (values nil nil i))))))
+
+  ;; Parse valid UTF-8 RFC 8259 JSON with strict duplicate-key rejection: `(cons t val)` or `(cons nil "")`.
+  (def os-json-parse-unique ((s str)) -> (pair bool any)
+    (if (not (scan/valid-utf8-p s)) (cons nil "")
+      (let ((n (len s)))
+        (bind ((ok bool) (v any) (pos i64)) (parse-val s (skip-ws s 0 n) n 0)
+          (if (and ok (fx= (skip-ws s pos n) n)) (cons t v) (cons nil ""))))))
+
+  ;; Append one JSON-escaped special byte (`"`, `\`, or control < 32) into `!strbuf`.
+  (def- push-esc ((out !strbuf) (b i64)) -> !strbuf
+    (case b
+      (34 (strbuf-push-str! out "\\\""))
+      (92 (strbuf-push-str! out "\\\\"))
+      (8  (strbuf-push-str! out "\\b"))
+      (12 (strbuf-push-str! out "\\f"))
+      (10 (strbuf-push-str! out "\\n"))
+      (13 (strbuf-push-str! out "\\r"))
+      (9  (strbuf-push-str! out "\\t"))
+      (else
+       (let ((hx "0123456789abcdef"))
+         (strbuf-push-byte!
+           (strbuf-push-byte! (strbuf-push-str! out "\\u00") (byte hx (fxshr b 4)))
+           (byte hx (fxand b 15)))))))
+
+  ;; Append `s[i..n)` with JSON escapes and closing `"` into `!strbuf`.
+  (def- write-esc-loop ((s str) (i i64) (j i64) (n i64) (out !strbuf)) -> !strbuf
+    (let (((o1 !strbuf) (if (fx> j i) (strbuf-push-slice! out s i j) out)))
+      (if (fx>= j n) (strbuf-push-byte! o1 34)
+        (let ((nx (fx+ j 1)))
+          (write-esc-loop s nx (scan-str s nx n) n (push-esc o1 (byte s j)))))))
+
+  ;; Append `s[i..n)` byte-by-byte escaping controls, `"`, `\`, and non-ASCII bytes (`>= 128`) as `\u00XX`.
+  (def- write-lossy-loop ((s str) (i i64) (n i64) (out !strbuf)) -> !strbuf
+    (if (fx>= i n) (strbuf-push-byte! out 34)
+      (let ((b (byte s i)))
+        (write-lossy-loop s (fx+ i 1) n
+          (if (or (fx< b 32) (fx= b 34) (fx= b 92) (fx>= b 128))
+            (push-esc out b)
+            (strbuf-push-byte! out b))))))
+
+  ;; Append `s` as a double-quoted JSON string literal into `!strbuf` (lossy `\u00XX` fallback if invalid UTF-8).
+  (def- write-quoted ((s str) (out !strbuf)) -> !strbuf
+    (if (not (scan/valid-utf8-p s))
+      (write-lossy-loop s 0 (len s) (strbuf-push-byte! out 34))
+      (let* ((n (len s)) (j (scan-str s 0 n)) ((o1 !strbuf) (strbuf-push-byte! out 34)))
+        (if (fx= j n)
+          (strbuf-push-byte! (strbuf-push-str! o1 s) 34)
+          (write-esc-loop s 0 j n o1)))))
+
+  ;; Quote a raw string into a double-quoted JSON string literal.
+  (def os-json-quote-str ((s str)) -> str
+    (strbuf-to-str (write-quoted s (strbuf-new (fx+ (len s) 16)))))
+
+  ;; Discard `out` and return an empty `!strbuf` sentinel (`strbuf-len == 0`) to signal a fail-closed type error.
+  (def- fail-buf ((out !strbuf)) -> !strbuf
+    (let ((_ (strbuf-to-str out))) (strbuf-new 0)))
+
+  ;; Serialize vector elements `i..n-1` into `!strbuf`, propagating fail-closed errors immediately.
+  (def- write-vec ((v (vec any)) (i i64) (n i64) (out !strbuf)) -> !strbuf
+    (if (fx>= i n) (strbuf-push-byte! out 93)
+      (let* (((o1 !strbuf) (if (fx= i 0) out (strbuf-push-byte! out 44)))
+             ((o2 !strbuf) (write-val (at v i) o1)))
+        (if (fx= (strbuf-len o2) 0) o2 (write-vec v (fx+ i 1) n o2)))))
+
+  ;; Serialize map entries in key order into `!strbuf`, failing closed on non-string keys or invalid values.
+  (def- write-map ((m (map str any)) (ks (list str)) (first bool) (out !strbuf)) -> !strbuf
+    (if (null ks) (strbuf-push-byte! out 125)
+      (let ((k (car ks)))
+        (if (not (stringp k)) (fail-buf out)
+          (let* (((o1 !strbuf) (if first out (strbuf-push-byte! out 44)))
+                 ((o2 !strbuf) (strbuf-push-byte! (write-quoted k o1) 58))
+                 ((o3 !strbuf) (write-val (get m k) o2)))
+            (if (fx= (strbuf-len o3) 0) o3 (write-map m (cdr ks) nil o3)))))))
+
+  ;; Serialize one AlienOS snapshot value into `!strbuf`; fails closed (empty `!strbuf`) on unexpected types.
+  (def- write-val ((v any) (out !strbuf)) -> !strbuf
+    (cond
+      ((stringp v) (write-quoted v out))
+      ((fixnump v) (strbuf-push-i64! out v))
+      ((mapp v) (write-map v (map-keys v) t (strbuf-push-byte! out 123)))
+      ((vecp v) (write-vec v 0 (len v) (strbuf-push-byte! out 91)))
+      ((json/json-true-p v) (strbuf-push-str! out "true"))
+      ((json/json-false-p v) (strbuf-push-str! out "false"))
+      ((json/json-null-p v) (strbuf-push-str! out "null"))
+      (t (fail-buf out))))
+
+  ;; Serialize an AlienOS snapshot value into compact RFC 8259 JSON, returning `""` on any unexpected type.
+  (def os-json-stringify ((v any)) -> str
+    (strbuf-to-str (write-val v (strbuf-new 2048)))))

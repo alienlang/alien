@@ -4,13 +4,20 @@
 (module os_shell
   (export os-exec-cmd os-exec-cmd-fx)
 
-  (import str :as s)
   (import os :as os)
   (import os_sys :as y)
   (import os_kernel :as k)
   (import os_app_driver :as drv)
   (import os_apps :as apps)
   (import os_capstone_demo :as cap)
+
+  ;; True when string `x` starts with prefix `p`.
+  (def- starts-p ((x str) (p str)) -> bool
+    (and (fx>= (len x) (len p)) (string-eq-at x 0 p)))
+
+  ;; Pad `x` on the right with ASCII spaces to at least `w` bytes.
+  (def- pad-right ((x str) (w i64)) -> str
+    (if (fx>= (len x) w) x (pad-right (cat x " ") w)))
 
   ;; Parse non-negative base-10 integer string `sv`, clamping safely to <= 10^12 to prevent fixnum overflow.
   (def- parse-uint-loop ((sv str) (i i64) (n i64) (acc i64) (defv i64)) -> i64
@@ -150,20 +157,20 @@
   ;; Stops and rolls back `st` on any earlier step failure so errors propagate cleanly instead of being masked.
   (def- run-uam-demo ((st (map str any))) -> (vec any)
     (let ((r1 (k/os-frame-alloc st "shell" "linear-demo-msg" "zero-copy-secret-packet")))
-      (if (not (s/starts-with (at r1 1) "ALLOC "))
+      (if (not (starts-p (at r1 1) "ALLOC "))
         (vec st (cat "UAM-DEMO FAILED (step 1): " (at r1 1)))
         (let* ((st1 (at r1 0))
                (fid (cat "f" (str (fx- (k/os-as-i64 (get-or st1 "next_frame" 9) 9) 1))))
                (r2 (k/os-ipc-send-move st1 "shell" "ramfs" fid)))
-          (if (not (s/starts-with (at r2 1) "IPC MOVE #"))
+          (if (not (starts-p (at r2 1) "IPC MOVE #"))
             (vec st (cat "UAM-DEMO FAILED (step 2, rolled back): " (at r2 1)))
             (let* ((st2 (at r2 0))
                    (r3 (k/os-frame-read st2 "ramfs" fid)))
-              (if (not (s/starts-with (at r3 1) "READ OK"))
+              (if (not (starts-p (at r3 1) "READ OK"))
                 (vec st (cat "UAM-DEMO FAILED (step 3, rolled back): " (at r3 1)))
                 (let* ((st3 (at r3 0))
                        (r4 (k/os-frame-read st3 "shell" fid)))
-                  (if (not (s/starts-with (at r4 1) "TRAP ERR_MOVED:"))
+                  (if (not (starts-p (at r4 1) "TRAP ERR_MOVED:"))
                     (vec st (cat "UAM-DEMO FAILED (step 4, rolled back): " (at r4 1)))
                     (vec (at r4 0) (cat "1. " (at r1 1) "\n2. " (at r2 1) "\n3. " (at r3 1) "\n4. " (at r4 1))))))))))))
 
@@ -176,7 +183,7 @@
   (def- apps-lines ((xs (list os/AppSpec)) (acc (list str))) -> (list str)
     (if (null xs) (reverse acc)
       (let ((a (car xs)))
-        (apps-lines (cdr xs) (cons (cat "  " (s/pad-right (os/appspec-name a) 12 " ") " roles=" (string-join (os/appspec-roles a) ",")
+        (apps-lines (cdr xs) (cons (cat "  " (pad-right (os/appspec-name a) 12) " roles=" (string-join (os/appspec-roles a) ",")
                                         "  " (os/appspec-doc a)) acc)))))
 
   ;; Revoke every active slot minted since `from` (the app's launch-derived authority) after a run.
@@ -233,6 +240,7 @@
          "  ls | cat <path> [dom] | write <path> <dom> <text>\n"
          "  crash <dom>                   Inject fault + Layer-0 reclaim + init supervisor restart\n"
          "  mir-demo [case]               Simulate Phase V1 alien-ir-verify MIR policy checks\n"
+         "  capstone-boot | cap <subcmd>  Capstone V2 & V2.1 (boot, consent, export, vtpm-boot, ks-*, neg-*)\n"
          "  apps | run <app> [args]       List / run SDK apps (os, injected caps only)\n"
          "  tick [n] | reset | help"))
 
@@ -306,7 +314,7 @@
            (q (dispatch-query st cmd args na)))
       (cond
         ((stringp q) (vec st q))
-        ((and (equal cmd "reset") (fx= na 0)) (let ((st0 (k/os-boot))) (vec st0 "AlienOS rebooted to clean initial state.")))
+        ((and (equal cmd "reset") (fx= na 0)) (let ((st0 (k/os-boot))) (cap/os-cap-carry-reset st st0)))
         ((or (equal cmd "capstone-boot") (equal cmd "cap")) (cap/os-cap-dispatch st cmd args))
         ((and (equal cmd "uam-demo") (fx= na 0)) (run-uam-demo st))
         ((and (equal cmd "run") (fx>= na 1)) (run-app st (car args) (cdr args)))
@@ -331,9 +339,9 @@
   ;; Structured host effects implied by one executed command (section 11.4 of docs/ALIEN-OS-API.md).
   (def- cmd-effects ((toks (list str)) (out str)) -> (vec any)
     (let ((cmd (car toks)) (na (len (cdr toks))))
-      (cond ((and (equal cmd "crash") (fx= na 1) (s/starts-with out "CRASH+RECOVERY OK"))
+      (cond ((and (equal cmd "crash") (fx= na 1) (starts-p out "CRASH+RECOVERY OK"))
              (vec (map "kind" "crash_domain" "dom" (nth 1 toks)) (map "kind" "respawn_domain" "dom" (nth 1 toks))))
-            ((and (equal cmd "write") (fx>= na 3) (s/starts-with out "RAMFS WRITE OK")) (vec (map "kind" "vfs_write" "path" (nth 1 toks))))
+            ((and (equal cmd "write") (fx>= na 3) (starts-p out "RAMFS WRITE OK")) (vec (map "kind" "vfs_write" "path" (nth 1 toks))))
             ((and (equal cmd "reset") (fx= na 0)) (vec (map "kind" "reboot")))
             (t (vec)))))
 
@@ -349,8 +357,7 @@
   (def os-exec-cmd-fx ((st (map str any)) (line str)) -> (vec any)
     (let ((err (command-error line)))
       (if (not (equal err "")) (vec st err (vec))
-        (let* ((trimmed (s/trim line))
-               (toks (split-ws-loop trimmed 0 (len trimmed) -1 nil)))
+        (let ((toks (split-ws-loop line 0 (len line) -1 nil)))
           (cond ((null toks) (vec st "" (vec)))
                 ((and (equal (car toks) "run") (fx>= (len toks) 2))
                  (let ((r (run-app-fx st (nth 1 toks) (cdr (cdr toks))))) (vec (at r 0) (at r 1) (at r 2))))
