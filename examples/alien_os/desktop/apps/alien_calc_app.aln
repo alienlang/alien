@@ -3,8 +3,9 @@
 ;;;
 ;;; Pure (--caps none --strict-types); imports ONLY app_ui (ZERO desktop TCB modules).
 ;;; Renders an Obsidian Bioluminescence FMT-COMPACT scientific/desktop calculator UI with
-;;; >= 44 px touch targets, checked 64-bit signed integer arithmetic (ERR_OVERFLOW / ERR_DIV0),
-;;; and bounded expression history.
+;;; >= 44 px touch targets that fit cleanly inside all admitted viewport heights (>= 120 px)
+;;; via adaptive paging, checked signed 61-bit fixnum arithmetic ([-2^60, 2^60 - 1],
+;;; ERR_OVERFLOW / ERR_DIV0), and bounded expression history.
 ;;; Specification: docs/ALIEN-OS-DESKTOP-V2-DESIGN.md Sections 2.1, 2.2.3, 4.
 
 (module alien_calc_app
@@ -12,15 +13,15 @@
     CALC-I64-MAX CALC-I64-MIN CALC-MAX-HIST
     CalcApp make-calcapp calcapp-p
     calcapp-w calcapp-h calcapp-frame-seq calcapp-acc calcapp-entry
-    calcapp-pending-op calcapp-has-acc calcapp-err calcapp-history calcapp-status
+    calcapp-pending-op calcapp-has-acc calcapp-err calcapp-history calcapp-status calcapp-pad-page
     calc-app-new calc-app-resize calc-app-eval-bin calc-app-press
     calc-app-handle-tap calc-app-build-frame)
 
   (import app_ui :as ui)
 
-  ;; Maximum representable checked signed integer (2^60 - 1, zero bignum promotion).
+  ;; Maximum representable checked signed 61-bit fixnum (2^60 - 1, exact range [-2^60, 2^60 - 1]).
   (def CALC-I64-MAX () -> i64 1152921504606846975)
-  ;; Minimum representable checked signed integer (-2^60, zero bignum promotion).
+  ;; Minimum representable checked signed 61-bit fixnum (-2^60, exact range [-2^60, 2^60 - 1]).
   (def CALC-I64-MIN () -> i64 -1152921504606846976)
   ;; Maximum expression history entries retained.
   (def CALC-MAX-HIST () -> i64 8)
@@ -36,20 +37,50 @@
     (has-acc bool)
     (err str)
     (history (list str))
-    (status str))
+    (status str)
+    (pad-page i64))
 
   ;; Checked integer result carrying value or ERR_OVERFLOW / ERR_DIV0 / ERR_ARG.
   (struct CalcVal (ok bool) (val i64) (err str))
 
+  ;; Shared calculator layout geometry used identically by render and pointer/touch hit-test.
+  (struct CalcLayout
+    (hdr ui/UiRect)
+    (pri ui/UiRect)
+    (sec ui/UiRect)
+    (disp ui/UiRect)
+    (krc ui/UiRect)
+    (cols i64)
+    (gap i64)
+    (cell-h i64)
+    (num-pages i64)
+    (keys (list str)))
+
   ;; Construct a fresh AlienCalc instance at viewport (w, h).
   (def calc-app-new ((w i64) (h i64)) -> CalcApp
-    (make-calcapp w h 0 0 "0" "" nil "" nil "ready"))
+    (make-calcapp w h 0 0 "0" "" nil "" nil "ready" 0))
 
   ;; Resize AlienCalc viewport cleanly.
   (def calc-app-resize ((a CalcApp) (w i64) (h i64)) -> CalcApp
     (make-calcapp w h (calcapp-frame-seq a) (calcapp-acc a) (calcapp-entry a)
                   (calcapp-pending-op a) (calcapp-has-acc a) (calcapp-err a)
-                  (calcapp-history a) "resized"))
+                  (calcapp-history a) "resized" 0))
+
+  ;; Checked signed 61-bit fixnum multiplication over [-2^60, 2^60 - 1], allowing exact-MIN negative products.
+  (def- eval-mul-raw ((a i64) (b i64)) -> CalcVal
+    (cond
+      ((or (fx= a 0) (fx= b 0)) (make-calcval t 0 ""))
+      ((fx= a 1) (make-calcval t b ""))
+      ((fx= b 1) (make-calcval t a ""))
+      ((or (fx= a (CALC-I64-MIN)) (fx= b (CALC-I64-MIN))) (make-calcval nil 0 "ERR_OVERFLOW"))
+      (t
+       (let* ((aa (if (fx< a 0) (fx- 0 a) a))
+              (bb (if (fx< b 0) (fx- 0 b) b))
+              (same-sign (or (and (fx> a 0) (fx> b 0)) (and (fx< a 0) (fx< b 0))))
+              (lim (if same-sign (fx/ (CALC-I64-MAX) bb) (fx- 0 (fx/ (CALC-I64-MIN) bb)))))
+         (if (fx> aa lim)
+           (make-calcval nil 0 "ERR_OVERFLOW")
+           (make-calcval t (fx* a b) ""))))))
 
   ;; Checked binary arithmetic (+, -, *, /, %) returning CalcVal with ERR_OVERFLOW or ERR_DIV0.
   (def- eval-bin-raw ((a i64) (op str) (b i64)) -> CalcVal
@@ -64,18 +95,7 @@
          ((and (fx< b 0) (fx> a (fx+ (CALC-I64-MAX) b))) (make-calcval nil 0 "ERR_OVERFLOW"))
          ((and (fx> b 0) (fx< a (fx+ (CALC-I64-MIN) b))) (make-calcval nil 0 "ERR_OVERFLOW"))
          (t (make-calcval t (fx- a b) ""))))
-      ((equal op "*")
-       (cond
-         ((or (fx= a 0) (fx= b 0)) (make-calcval t 0 ""))
-         ((fx= a 1) (make-calcval t b ""))
-         ((fx= b 1) (make-calcval t a ""))
-         ((or (fx= a (CALC-I64-MIN)) (fx= b (CALC-I64-MIN))) (make-calcval nil 0 "ERR_OVERFLOW"))
-         (t
-          (let* ((aa (if (fx< a 0) (fx- 0 a) a))
-                 (bb (if (fx< b 0) (fx- 0 b) b)))
-            (if (fx> aa (fx/ (CALC-I64-MAX) bb))
-              (make-calcval nil 0 "ERR_OVERFLOW")
-              (make-calcval t (fx* a b) ""))))))
+      ((equal op "*") (eval-mul-raw a b))
       ((equal op "/")
        (cond
          ((fx= b 0) (make-calcval nil 0 "ERR_DIV0"))
@@ -131,103 +151,151 @@
 
   ;; Commit pending binary operation if present, returning updated CalcApp.
   (def- commit-op ((a CalcApp) (next-op str)) -> CalcApp
-    (let ((ev (parse-entry (calcapp-entry a))))
+    (let ((ev (parse-entry (calcapp-entry a)))
+          (pg (calcapp-pad-page a)))
       (if (not (calcval-ok ev))
         (make-calcapp (calcapp-w a) (calcapp-h a) (calcapp-frame-seq a) 0 "0" "" nil
-                      (calcval-err ev) (calcapp-history a) "err")
+                      (calcval-err ev) (calcapp-history a) "err" pg)
         (let ((v (calcval-val ev)) (pop (calcapp-pending-op a)))
           (if (or (not (calcapp-has-acc a)) (equal pop ""))
             (make-calcapp (calcapp-w a) (calcapp-h a) (calcapp-frame-seq a) v
                           (if (equal next-op "") (str v) "0") next-op (not (equal next-op ""))
-                          "" (calcapp-history a) "ok")
+                          "" (calcapp-history a) "ok" pg)
             (let ((r (eval-bin-raw (calcapp-acc a) pop v)))
               (if (not (calcval-ok r))
                 (make-calcapp (calcapp-w a) (calcapp-h a) (calcapp-frame-seq a) 0 "0" "" nil
-                              (calcval-err r) (calcapp-history a) "err")
+                              (calcval-err r) (calcapp-history a) "err" pg)
                 (let* ((rv (calcval-val r))
                        (hist-line (cat (str (calcapp-acc a)) " " pop " " (str v) " = " (str rv)))
                        (nh (trim-hist (append (calcapp-history a) (list hist-line)))))
                   (make-calcapp (calcapp-w a) (calcapp-h a) (calcapp-frame-seq a) rv
                                 (if (equal next-op "") (str rv) "0") next-op (not (equal next-op ""))
-                                "" nh "ok")))))))))
+                                "" nh "ok" pg)))))))))
 
-  ;; Apply one calculator key press ("0".."9", "+", "-", "*", "/", "%", "=", "C", "BS", "+/-").
+  ;; Apply one calculator key press ("0".."9", "+", "-", "*", "/", "%", "=", "C", "BS", "+/-", "PG").
   (def calc-app-press ((a CalcApp) (key str)) -> CalcApp
+    (let ((pg (calcapp-pad-page a)))
+      (cond
+        ((equal key "PG")
+         (let* ((lay (calc-layout a))
+                (np (ui/ui-max 1 (calclayout-num-pages lay))))
+           (make-calcapp (calcapp-w a) (calcapp-h a) (calcapp-frame-seq a) (calcapp-acc a)
+                         (calcapp-entry a) (calcapp-pending-op a) (calcapp-has-acc a)
+                         (calcapp-err a) (calcapp-history a) "page" (fxmod (fx+ pg 1) np))))
+        ((equal key "C")
+         (make-calcapp (calcapp-w a) (calcapp-h a) (calcapp-frame-seq a) 0 "0" "" nil ""
+                       (calcapp-history a) "cleared" pg))
+        ((digit-key-p key)
+         (let* ((cur (if (not (equal (calcapp-err a) "")) "0" (calcapp-entry a)))
+                (nxt (cond ((equal cur "0") key)
+                           ((equal cur "-0") (cat "-" key))
+                           ((fx>= (len cur) 19) cur)
+                           (t (cat cur key)))))
+           (make-calcapp (calcapp-w a) (calcapp-h a) (calcapp-frame-seq a) (calcapp-acc a) nxt
+                         (calcapp-pending-op a) (calcapp-has-acc a) "" (calcapp-history a) "entry" pg)))
+        ((equal key "BS")
+         (let* ((cur (calcapp-entry a))
+                (nxt (if (fx<= (len cur) 1) "0" (sub cur 0 (fx- (len cur) 1)))))
+           (make-calcapp (calcapp-w a) (calcapp-h a) (calcapp-frame-seq a) (calcapp-acc a)
+                         (if (equal nxt "-") "0" nxt)
+                         (calcapp-pending-op a) (calcapp-has-acc a) "" (calcapp-history a) "entry" pg)))
+        ((equal key "+/-")
+         (let* ((cur (calcapp-entry a))
+                (nxt (cond ((equal cur "0") "0")
+                           ((fx= (byte cur 0) 45) (sub cur 1 (len cur)))
+                           (t (cat "-" cur)))))
+           (make-calcapp (calcapp-w a) (calcapp-h a) (calcapp-frame-seq a) (calcapp-acc a) nxt
+                         (calcapp-pending-op a) (calcapp-has-acc a) "" (calcapp-history a) "entry" pg)))
+        ((op-key-p key) (commit-op a key))
+        ((equal key "=") (commit-op a ""))
+        (t a))))
+
+  ;; Select keypad labels for 4-row full mode (16 keys), 2-row paged mode (2 pages x 10 keys),
+  ;; or 1-row ultra-short mode (4 pages x 6 keys), keeping every visible button >= 44 px inside frame.
+  (def- keypad-page-keys ((mode i64) (page i64)) -> (list str)
     (cond
-      ((equal key "C")
-       (make-calcapp (calcapp-w a) (calcapp-h a) (calcapp-frame-seq a) 0 "0" "" nil ""
-                     (calcapp-history a) "cleared"))
-      ((digit-key-p key)
-       (let* ((cur (if (not (equal (calcapp-err a) "")) "0" (calcapp-entry a)))
-              (nxt (cond ((equal cur "0") key)
-                         ((equal cur "-0") (cat "-" key))
-                         ((fx>= (len cur) 19) cur)
-                         (t (cat cur key)))))
-         (make-calcapp (calcapp-w a) (calcapp-h a) (calcapp-frame-seq a) (calcapp-acc a) nxt
-                       (calcapp-pending-op a) (calcapp-has-acc a) "" (calcapp-history a) "entry")))
-      ((equal key "BS")
-       (let* ((cur (calcapp-entry a))
-              (nxt (if (fx<= (len cur) 1) "0" (sub cur 0 (fx- (len cur) 1)))))
-         (make-calcapp (calcapp-w a) (calcapp-h a) (calcapp-frame-seq a) (calcapp-acc a)
-                       (if (equal nxt "-") "0" nxt)
-                       (calcapp-pending-op a) (calcapp-has-acc a) "" (calcapp-history a) "entry")))
-      ((equal key "+/-")
-       (let* ((cur (calcapp-entry a))
-              (nxt (cond ((equal cur "0") "0")
-                         ((fx= (byte cur 0) 45) (sub cur 1 (len cur)))
-                         (t (cat "-" cur)))))
-         (make-calcapp (calcapp-w a) (calcapp-h a) (calcapp-frame-seq a) (calcapp-acc a) nxt
-                       (calcapp-pending-op a) (calcapp-has-acc a) "" (calcapp-history a) "entry")))
-      ((op-key-p key) (commit-op a key))
-      ((equal key "=") (commit-op a ""))
-      (t a)))
+      ((fx= mode 4)
+       (list "7" "8" "9" "/"
+             "4" "5" "6" "*"
+             "1" "2" "3" "-"
+             "C" "0" "=" "+"))
+      ((fx= mode 2)
+       (if (fx= (fxmod page 2) 0)
+         (list "7" "8" "9" "/" "+"
+               "4" "5" "6" "*" "PG")
+         (list "1" "2" "3" "-" "C"
+               "0" "+/-" "BS" "=" "PG")))
+      (t
+       (let ((p (fxmod page 4)))
+         (cond
+           ((fx= p 0) (list "7" "8" "9" "0" "+" "PG"))
+           ((fx= p 1) (list "4" "5" "6" "-" "*" "PG"))
+           ((fx= p 2) (list "1" "2" "3" "/" "=" "PG"))
+           (t (list "C" "BS" "+/-" "%" "=" "PG")))))))
 
-  ;; Canonical 16-key 4x4 keypad labels (4x4 grid fits <= 48 FMT-COMPACT commands with >= 44 px cells).
-  (def- keypad-labels () -> (list str)
-    (list "7" "8" "9" "/"
-          "4" "5" "6" "*"
-          "1" "2" "3" "-"
-          "C" "0" "=" "+"))
+  ;; Compute exact non-clipping layout for any admitted viewport (w >= 320, h >= 120), shared by draw and hit-test.
+  (def- calc-layout ((a CalcApp)) -> CalcLayout
+    (let* ((w (calcapp-w a))
+           (h (calcapp-h a))
+           (short-p (fx< h 200))
+           (cmp (ui/ui-compact-p w h))
+           (hdr-h (if short-p 20 36))
+           (pad (if (or cmp short-p) 4 12))
+           (disp-h (if short-p 24 44))
+           (gap 4)
+           (hdr (ui/make-uirect 0 0 w hdr-h))
+           (body-y (fx+ hdr-h pad))
+           (body-h (ui/ui-max 64 (fx- h (fx+ body-y pad))))
+           (wide-side (and (not cmp) (fx>= h 320)))
+           (bot-side (and (not wide-side) (fx>= h 420)))
+           (sw (if wide-side (ui/ui-clamp 200 160 (fx/ w 3)) 0))
+           (sec-h (if bot-side (ui/ui-clamp (fx/ body-h 4) 64 140) 0))
+           (pri-w (if wide-side (ui/ui-max 160 (fx- w (fx+ sw (fx* pad 3)))) (ui/ui-max 64 (fx- w (fx* pad 2)))))
+           (pri-h (if bot-side (ui/ui-max 196 (fx- body-h (fx+ sec-h pad))) body-h))
+           (pri (ui/make-uirect pad body-y pri-w pri-h))
+           (sec (cond
+                  (wide-side (ui/make-uirect (fx+ pad (fx+ pri-w pad)) body-y sw body-h))
+                  (bot-side (ui/make-uirect pad (fx+ body-y (fx+ pri-h pad)) pri-w sec-h))
+                  (t (ui/make-uirect pad (fx+ body-y pri-h) 0 0))))
+           (disp (ui/make-uirect (ui/uirect-x pri) (ui/uirect-y pri) (ui/uirect-w pri) disp-h))
+           (krc-y (fx+ (ui/uirect-y pri) (fx+ disp-h pad)))
+           (krc-h (ui/ui-max 52 (fx- pri-h (fx+ disp-h pad))))
+           (krc (ui/make-uirect (ui/uirect-x pri) krc-y (ui/uirect-w pri) krc-h))
+           (mode (cond ((fx>= krc-h 196) 4) ((fx>= krc-h 100) 2) (t 1)))
+           (cols (cond ((fx= mode 4) 4) ((fx= mode 2) 5) (t 6)))
+           (npages (cond ((fx= mode 4) 1) ((fx= mode 2) 2) (t 4)))
+           (ch (ui/ui-max (ui/UI-TOUCH-MIN-H) (fx/ (fx- krc-h (fx* gap (fx+ mode 1))) mode)))
+           (ks (keypad-page-keys mode (calcapp-pad-page a))))
+      (make-calclayout hdr pri sec disp krc cols gap ch npages ks)))
 
-  ;; Compute keypad container rectangle inside primary pane pri (below 48 px readout bar).
-  (def- keypad-rect ((pri ui/UiRect)) -> ui/UiRect
-    (let* ((disp-h 48)
-           (y (fx+ (ui/uirect-y pri) (fx+ disp-h 8)))
-           (h (ui/ui-max 176 (fx- (ui/uirect-h pri) (fx+ disp-h 8)))))
-      (ui/make-uirect (ui/uirect-x pri) y (ui/uirect-w pri) h)))
-
-  ;; Compute touch-friendly >= 44 px cell height for 4 keypad rows inside krc.
-  (def- keypad-cell-h ((krc ui/UiRect)) -> i64
-    (ui/ui-max (ui/UI-TOUCH-MIN-H) (fx/ (fx- (ui/uirect-h krc) 30) 4)))
-
-  ;; Hit-test pointer/touch coordinates (px, py) across the 16-key keypad and apply key press.
-  (def- tap-key-loop ((ks (list str)) (krc ui/UiRect) (ch i64) (i i64) (px i64) (py i64)) -> str
+  ;; Hit-test pointer/touch coordinates (px, py) across visible keypad cells using shared CalcLayout.
+  (def- tap-key-loop ((ks (list str)) (lay CalcLayout) (i i64) (px i64) (py i64)) -> str
     (if (null ks) ""
-      (let ((cell (ui/ui-grid-cell krc i 4 6 ch)))
+      (let ((cell (ui/ui-grid-cell (calclayout-krc lay) i (calclayout-cols lay) (calclayout-gap lay) (calclayout-cell-h lay))))
         (if (ui/ui-hit-rect-p px py cell)
           (car ks)
-          (tap-key-loop (cdr ks) krc ch (fx+ i 1) px py)))))
+          (tap-key-loop (cdr ks) lay (fx+ i 1) px py)))))
 
-  ;; Handle touch or pointer tap on AlienCalc keypad buttons.
+  ;; Handle touch or pointer tap on AlienCalc keypad buttons using exact shared layout geometry.
   (def calc-app-handle-tap ((a CalcApp) (px i64) (py i64)) -> CalcApp
-    (let* ((sp (ui/ui-responsive-split (calcapp-w a) (calcapp-h a) 36 200))
-           (krc (keypad-rect (ui/uisplit-primary sp)))
-           (ch (keypad-cell-h krc))
-           (k (tap-key-loop (keypad-labels) krc ch 0 px py)))
+    (let* ((lay (calc-layout a))
+           (k (tap-key-loop (calclayout-keys lay) lay 0 px py)))
       (if (equal k "") a (calc-app-press a k))))
 
-  ;; Emit 16 keypad button rect + label commands (32 commands total, >= 44 px touch height).
-  (def- keypad-cmds ((ks (list str)) (krc ui/UiRect) (ch i64) (i i64) (acc (list str))) -> (list str)
+  ;; Emit visible keypad button rect + label commands using shared CalcLayout (all >= 44 px, zero clip).
+  (def- keypad-cmds ((ks (list str)) (lay CalcLayout) (i i64) (acc (list str))) -> (list str)
     (if (null ks) acc
       (let* ((k (car ks))
-             (cell (ui/ui-grid-cell krc i 4 6 ch))
+             (ch (calclayout-cell-h lay))
+             (cell (ui/ui-grid-cell (calclayout-krc lay) i (calclayout-cols lay) (calclayout-gap lay) ch))
              (bg (cond ((equal k "=") (ui/ui-rgba 16 128 112 255))
                        ((equal k "C") (ui/ui-rgba 110 38 56 255))
+                       ((equal k "PG") (ui/ui-rgba 48 64 96 255))
                        ((op-key-p k) (ui/ui-rgba 24 52 72 255))
                        (t (ui/ui-rgba 18 28 38 255))))
              (fg (ui/ui-rgba 232 250 246 255)))
-        (keypad-cmds (cdr ks) krc ch (fx+ i 1)
-                     (cons (ui/ui-cmd-text (fx+ (ui/uirect-x cell) 14) (fx+ (ui/uirect-y cell) (fx/ ch 2)) 14 fg k)
+        (keypad-cmds (cdr ks) lay (fx+ i 1)
+                     (cons (ui/ui-cmd-text (fx+ (ui/uirect-x cell) 10) (fx+ (ui/uirect-y cell) (fx/ ch 2)) 14 fg k)
                            (cons (ui/ui-cmd-rrect (ui/uirect-x cell) (ui/uirect-y cell)
                                                   (ui/uirect-w cell) (ui/uirect-h cell) 6 bg) acc))))))
 
@@ -239,16 +307,14 @@
           (hist-cmds (cdr hs) sec (fx+ i 1)
                      (cons (ui/ui-cmd-text (fx+ (ui/uirect-x sec) 10) y 11 (ui/ui-rgba 168 218 212 255) (car hs)) acc))))))
 
-  ;; Build Obsidian Bioluminescence CompactDisplayFrame for AlienCalc (<= 48 cmds, >= 44 px buttons).
+  ;; Build Obsidian Bioluminescence CompactDisplayFrame for AlienCalc (<= 48 cmds, >= 44 px buttons, zero clip).
   (def calc-app-build-frame ((a CalcApp) (next-seq i64)) -> str
     (let* ((w (calcapp-w a))
            (h (calcapp-h a))
-           (sp (ui/ui-responsive-split w h 36 200))
-           (hdr (ui/uisplit-header sp))
-           (pri (ui/uisplit-primary sp))
-           (sec (ui/uisplit-secondary sp))
-           (krc (keypad-rect pri))
-           (ch (keypad-cell-h krc))
+           (lay (calc-layout a))
+           (hdr (calclayout-hdr lay))
+           (sec (calclayout-sec lay))
+           (disp (calclayout-disp lay))
            (readout
              (cond
                ((not (equal (calcapp-err a) "")) (calcapp-err a))
@@ -258,11 +324,11 @@
            (rcol (if (not (equal (calcapp-err a) "")) (ui/ui-rgba 251 113 133 255) (ui/ui-rgba 52 211 153 255)))
            (c0 (list
                  (ui/ui-cmd-rect (ui/uirect-x hdr) (ui/uirect-y hdr) (ui/uirect-w hdr) (ui/uirect-h hdr) (ui/ui-rgba 14 22 31 255))
-                 (ui/ui-cmd-text 12 22 14 (ui/ui-rgba 103 232 249 255) "AlienCalc [STORE]")
-                 (ui/ui-cmd-rrect (ui/uirect-x pri) (ui/uirect-y pri) (ui/uirect-w pri) 48 8 (ui/ui-rgba 12 18 25 255))
-                 (ui/ui-cmd-stroke (ui/uirect-x pri) (ui/uirect-y pri) (ui/uirect-w pri) 48 1 (ui/ui-rgba 32 76 84 255))
-                 (ui/ui-cmd-text (fx+ (ui/uirect-x pri) 12) (fx+ (ui/uirect-y pri) 28) 18 rcol readout)))
-           (c1 (append c0 (reverse (keypad-cmds (keypad-labels) krc ch 0 nil))))
+                 (ui/ui-cmd-text 12 (fx- (ui/uirect-h hdr) 6) 13 (ui/ui-rgba 103 232 249 255) "AlienCalc [STORE]")
+                 (ui/ui-cmd-rrect (ui/uirect-x disp) (ui/uirect-y disp) (ui/uirect-w disp) (ui/uirect-h disp) 8 (ui/ui-rgba 12 18 25 255))
+                 (ui/ui-cmd-stroke (ui/uirect-x disp) (ui/uirect-y disp) (ui/uirect-w disp) (ui/uirect-h disp) 1 (ui/ui-rgba 32 76 84 255))
+                 (ui/ui-cmd-text (fx+ (ui/uirect-x disp) 10) (fx+ (ui/uirect-y disp) (fx- (ui/uirect-h disp) 8)) 16 rcol readout)))
+           (c1 (append c0 (reverse (keypad-cmds (calclayout-keys lay) lay 0 nil))))
            (c2 (if (fx> (ui/uirect-h sec) 0)
                  (append c1
                          (cons (ui/ui-cmd-rrect (ui/uirect-x sec) (ui/uirect-y sec) (ui/uirect-w sec) (ui/uirect-h sec) 8 (ui/ui-rgba 15 24 34 255))
