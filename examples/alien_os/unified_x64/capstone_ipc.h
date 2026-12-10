@@ -144,6 +144,7 @@ struct afs_policy_info {
 #define OP_FS_BROKER_FETCH 0x0105u
 #define OP_FS_PICKER_LIST 0x0106u
 #define OP_FS_DELETE 0x0107u
+#define OP_FS_ATTACH_KEYSTORE 0x0107u /* V2.1 bootstrap only: DOM_INIT -> DOM_FILES while ready_ver == 0 (8 B cap) */
 #define OP_FS_SNAP_CREATE 0x0108u
 #define OP_FS_SNAP_DELETE 0x0109u
 #define OP_FS_SNAP_READ 0x010au
