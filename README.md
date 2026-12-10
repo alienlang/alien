@@ -963,7 +963,7 @@ It runs across **AlienOS**, native CLI/desktop hosts, **AlienTouch** shared UI, 
   - **9 us** dirty-tile repaint (**1.22x** faster than flat C11/Rust, **3.33x-23.7x** full-fidelity rivals)
   - **191 us** cold `.amlb` first frame (**1.69x** faster than `323 us` HTML5+CSS4 after 4.14x legacy parser acceleration) and **1 us** incremental relayout (`10 us` E2E)
   - **3.57x** faster AML parse+audit than Legacy HTML5+CSS4 (`35 us` vs `125 us`)
-  - **3.27x-3.34x** faster cold TTFR (`65.6-68.3 ms` vs `215.7-223.4 ms`) and **1.91x-2.13x** faster warm TTFR (`3.99-4.20 ms` vs `7.79-8.96 ms`) than Apple `WKWebView` on Apple M4 Pro (**72/72** paired wins)
+  - **3.27x-3.34x** faster cold TTFR (`65.6-68.3 ms` vs `215.7-223.4 ms`) and **1.91x-2.13x** faster warm TTFR (`3.99-4.20 ms` vs `7.79-8.96 ms`) than Apple `WKWebView` on Apple M4 Pro
   - **3.27 ms** live QUIC HTTP/3 fetch-to-pixel
   - **7 us** idle / **91 us** loaded AlienOS tab recycle (vs `124-509 us` OS process/VM teardown in C/Rust/Bun/Node)
   - Sandboxed `AMLV1` (**57 ns**, **5.21x** V8 / **8.42x** JSC) and Legacy JS `JBC` (**70 ns**, **4.24x** V8 / **6.86x** JSC)
