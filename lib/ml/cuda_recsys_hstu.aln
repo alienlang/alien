@@ -84,23 +84,24 @@
   (def- rab-mode-code ((rm sym)) -> i64
     (cond ((eq rm 'shared) 1) ((eq rm 'per-head) 2) (t 0)))
 
-  ;; True when x is finite (neither NaN nor +/-Inf).
-  (def- finite-f64-p ((x f64)) -> bool
-    (and (f64= x x) (f64= (f64- x x) 0.0)))
+  ;; True when x rounds to a finite positive float32 value (> 0 and < +Inf).
+  (def- f32-pos-finite-p ((x f64)) -> bool
+    (and (f64> x 7.006492321624085e-46) (f64< x 3.4028235677973366e38)))
 
-  ;; True when cfg satisfies all shape, mode, finite scalar, and 32-bit element ceilings.
+  ;; True when cfg satisfies all shape, mode, f32-finite scalar, and 32-bit element ceilings.
   (def hstu-cfg-ok-p ((c HstuCfg)) -> bool
     (let ((b (hstucfg-b c)) (h (hstucfg-h c)) (l (hstucfg-l c)) (d (hstucfg-d c))
-          (sc (hstucfg-scale c)) (al (hstucfg-alpha c)))
+          (rm (hstucfg-rab-mode c)) (sc (hstucfg-scale c)) (al (hstucfg-alpha c)))
       (and (hstu-dt-ok-p (hstucfg-dt c))
            (hstu-dim-ok-p d)
-           (hstu-rab-mode-ok-p (hstucfg-rab-mode c))
+           (hstu-rab-mode-ok-p rm)
            (fx> b 0) (fx<= b 65535)
            (fx> h 0) (fx<= h 65535)
            (fx> l 0) (fx<= l 65535)
            (fx<= (fx* (fx* b h) (fx* l d)) 2147483647)
-           (finite-f64-p sc) (f64> sc 0.0)
-           (finite-f64-p al) (f64> al 0.0))))
+           (or (not (eq rm 'per-head)) (fx<= (fx* h (fx* l l)) 4294967295))
+           (f32-pos-finite-p sc)
+           (f32-pos-finite-p al))))
 
   ;; Validates arch, dtype, and head dim, failing closed with an error.
   (def- check-kargs! ((who str) (arch str) (dt sym) (d i64)) -> bool
@@ -217,8 +218,8 @@
   ;; Shared launch guards.
   ;; Expects u32 params: %r10=B, %r11=H, %r12=L, %r13=causal(0..1), %r14=has_seqlens(0..1),
   ;; %r15=rab_mode(0..2); f32 %f0=scale (>0, finite), %f1=alpha (>0, finite).
-  (def- hstu-guards ((d i64) (bhld-lens (list str)) (sl-len str) (rab-len str)
-                     (aligns (list (pair str i64)))) -> (list str)
+  (def- hstu-guards ((d i64) (bhld-lens (list str)) (sl-ptr str) (sl-len str)
+                     (rab-ptr str) (rab-len str) (aligns (list (pair str i64)))) -> (list str)
     (append
       (map-ins (list
         "mov.u32 %r50, %ntid.x" "setp.ne.u32 %p28, %r50, 64"
@@ -241,13 +242,15 @@
         "setp.leu.f32 %p29, %f1, 0f00000000" "or.pred %p28, %p28, %p29"
         "setp.geu.f32 %p29, %f1, 0f7F800000" "or.pred %p28, %p28, %p29"))
       (chk-prod-u32 (list "%r10" "%r11" "%r12" (str d)) bhld-lens)
-      ;; seq_lens check when has_seqlens == 1
+      ;; seq_lens length & 4B alignment check when has_seqlens == 1
       (map-ins (list
         "setp.ne.u32 %p27, %r14, 0"
         "cvt.u64.u32 %rd36, %r10"
         (cat "setp.lt.u64 %p29, " sl-len ", %rd36")
         "and.pred %p29, %p29, %p27" "or.pred %p28, %p28, %p29"
-        ;; rab check when rab_mode != 0 (rab_mode==1 -> L*L; rab_mode==2 -> H*L*L)
+        (cat "and.b64 %rd38, " sl-ptr ", 3")
+        "setp.ne.u64 %p29, %rd38, 0" "and.pred %p29, %p29, %p27" "or.pred %p28, %p28, %p29"
+        ;; rab length & 4B alignment check when rab_mode != 0 (1 -> L*L; 2 -> H*L*L)
         "setp.ne.u32 %p27, %r15, 0"
         "setp.eq.u32 %p26, %r15, 2"
         "selp.u32 %r52, %r11, 1, %p26"
@@ -257,7 +260,9 @@
         "mul.lo.u64 %rd36, %rd36, %rd37"
         "setp.gt.u64 %p29, %rd36, 4294967295" "and.pred %p29, %p29, %p27" "or.pred %p28, %p28, %p29"
         (cat "setp.lt.u64 %p29, " rab-len ", %rd36")
-        "and.pred %p29, %p29, %p27" "or.pred %p28, %p28, %p29"))
+        "and.pred %p29, %p29, %p27" "or.pred %p28, %p28, %p29"
+        (cat "and.b64 %rd38, " rab-ptr ", 3")
+        "setp.ne.u64 %p29, %rd38, 0" "and.pred %p29, %p29, %p27" "or.pred %p28, %p28, %p29"))
       (chk-align aligns)
       (list (ins "@%p28 trap"))))
 
@@ -479,12 +484,11 @@
   ;; Pointwise HSTU SiLU + Causal/Jagged Mask + Optional RAB Transforms
   ;; ---------------------------------------------------------------------------
 
-  ;; Emits stable f32 sigmoid(%f10 = sig(sreg)) using clamped ex2.approx.f32 (0 NaN/Inf for any finite s).
+  ;; Emits IEEE-clean f32 sigmoid(%f10 = sig(sreg)) via ex2.approx + rcp.approx:
+  ;; finite s <= -88.7 -> ex2=+Inf -> rcp=+0.0 (exact 0 SiLU); finite s >= 88.7 -> 1.0; preserves NaN.
   (def- emit-sigmoid-f10 ((sreg str)) -> (list str)
     (map-ins (list
       (cat "mul.rn.f32 %f10, " sreg ", 0fBFB8AA3B")       ;; -s * log2(e)
-      "max.f32 %f10, %f10, 0fC2FC0000"                   ;; clamp >= -126.0
-      "min.f32 %f10, %f10, 0f42B00000"                   ;; clamp <=  88.0
       "ex2.approx.f32 %f10, %f10"
       "add.rn.f32 %f10, %f10, 0f3F800000"
       "rcp.approx.f32 %f10, %f10")))
@@ -544,8 +548,9 @@
         "mul.rn.f32 %f11, %f11, %f2"
         (cat "selp.f32 " dreg ", %f11, 0f00000000, " pv)))))
 
-  ;; Computes pre-act S[0..15] -> stores S[0..15] to sScr (4096 B at `scr-off`) AND transforms S -> A in %s[0..15].
-  (def- hstu-save-s-and-make-a ((scr-off i64) (transposed bool)) -> (list str)
+  ;; Computes pre-act S[0..15] -> stores S[0..15] to sScr (4096 B at `scr-off`), and when `make-a` is true
+  ;; also transforms %s[0..15] into A = pv ? (S * sig(S) * alpha) : 0.0 (skipped by bwd_dq to avoid dead work).
+  (def- hstu-save-s-and-make-a ((scr-off i64) (transposed bool) (make-a bool)) -> (list str)
     (lfor 4 (lambda ((nt i64)) -> (list str)
               (let ((b (fx* nt 4)) (co (str (fx* nt 8))))
                 (append
@@ -580,11 +585,14 @@
                                   "@%p7 ld.global.nc.f32 %f11, [%rd43]"
                                   (cat "add.rn.f32 " sr ", " sr ", %f11")
                                   (cat "st.shared.f32 [%r56+" so "], " sr)))
-                                (emit-sigmoid-f10 sr)
-                                (map-ins (list
-                                  (cat "mul.rn.f32 %f11, " sr ", %f10")
-                                  "mul.rn.f32 %f11, %f11, %f1"
-                                  (cat "selp.f32 " sr ", %f11, 0f00000000, " pv))))))))))))
+                                (if make-a
+                                  (append
+                                    (emit-sigmoid-f10 sr)
+                                    (map-ins (list
+                                      (cat "mul.rn.f32 %f11, " sr ", %f10")
+                                      "mul.rn.f32 %f11, %f11, %f1"
+                                      (cat "selp.f32 " sr ", %f11, 0f00000000, " pv))))
+                                  nil))))))))))
 
   ;; Transforms dA in %s[0..15] -> dS in %s[0..15] using saved S in sScr at `scr-off`.
   (def- hstu-apply-bwd-from-scr ((scr-off i64) (transposed bool)) -> (list str)
@@ -630,8 +638,7 @@
                      (cons 'u32 "b") (cons 'u32 "h") (cons 'u32 "l")
                      (cons 'u32 "causal") (cons 'u32 "has_seqlens") (cons 'u32 "rab_mode")
                      (cons 'f32 "scale") (cons 'f32 "alpha")))
-           (aligns (list (cons "%rd0" 1) (cons "%rd1" 1) (cons "%rd2" 1)
-                         (cons "%rd3" 3) (cons "%rd4" 3) (cons "%rd5" 1))))
+           (aligns (list (cons "%rd0" 1) (cons "%rd1" 1) (cons "%rd2" 1) (cons "%rd5" 1))))
       (ptx-mod arch
         (append
           (list (cat ".visible .entry " (hstu-fwd-name dt d) "(" (string-join (decl-params ps) ", ") ")")
@@ -643,7 +650,7 @@
                 "  .reg .b64 %rd<48>;"
                 (cat "  .shared .align 16 .b8 hstu_smem[" (str smem-sz) "];"))
           (load-params ps 0 10 0)
-          (hstu-guards d (list "%rd10" "%rd11" "%rd12" "%rd15") "%rd13" "%rd14" aligns)
+          (hstu-guards d (list "%rd10" "%rd11" "%rd12" "%rd15") "%rd3" "%rd13" "%rd4" "%rd14" aligns)
           (hstu-setup-coords d "%rd3" "%rd4")
           (map-ins (list
             "add.u64 %rd20, %rd0, %rd31" "add.u64 %rd21, %rd1, %rd31"
@@ -699,8 +706,7 @@
                      (cons 'u32 "b") (cons 'u32 "h") (cons 'u32 "l")
                      (cons 'u32 "causal") (cons 'u32 "has_seqlens") (cons 'u32 "rab_mode")
                      (cons 'f32 "scale") (cons 'f32 "alpha")))
-           (aligns (list (cons "%rd0" 1) (cons "%rd1" 1) (cons "%rd2" 1) (cons "%rd3" 1)
-                         (cons "%rd4" 3) (cons "%rd5" 3) (cons "%rd6" 1))))
+           (aligns (list (cons "%rd0" 1) (cons "%rd1" 1) (cons "%rd2" 1) (cons "%rd3" 1) (cons "%rd6" 1))))
       (ptx-mod arch
         (append
           (list (cat ".visible .entry " (hstu-bwd-dq-name dt d) "(" (string-join (decl-params ps) ", ") ")")
@@ -712,7 +718,7 @@
                 "  .reg .b64 %rd<48>;"
                 (cat "  .shared .align 16 .b8 hstu_smem[" (str smem-sz) "];"))
           (load-params ps 0 10 0)
-          (hstu-guards d (list "%rd10" "%rd11" "%rd12" "%rd13" "%rd16") "%rd14" "%rd15" aligns)
+          (hstu-guards d (list "%rd10" "%rd11" "%rd12" "%rd13" "%rd16") "%rd4" "%rd14" "%rd5" "%rd15" aligns)
           (hstu-setup-coords d "%rd4" "%rd5")
           (map-ins (list
             "mul.rn.f32 %f2, %f0, %f1"
@@ -739,7 +745,7 @@
           (tc-stage-tile "dqv" d "%rd22" "%r33" (fx* 3 tsz) "%p22" t)
           (map-ins (list "cp.async.wait_group 1" "bar.sync 0"))
           (tc-smem-a-smem-bt dt d 0 (fx* 2 tsz) "s")
-          (hstu-save-s-and-make-a scr-off nil)
+          (hstu-save-s-and-make-a scr-off nil nil)
           (map-ins (list "cp.async.wait_group 0" "bar.sync 0"))
           (tc-smem-a-smem-bt dt d tsz (fx* 3 tsz) "s")
           (hstu-apply-bwd-from-scr scr-off nil)
@@ -768,7 +774,7 @@
                      (cons 'u32 "causal") (cons 'u32 "has_seqlens") (cons 'u32 "rab_mode")
                      (cons 'f32 "scale") (cons 'f32 "alpha")))
            (aligns (list (cons "%rd0" 1) (cons "%rd1" 1) (cons "%rd2" 1) (cons "%rd3" 1)
-                         (cons "%rd4" 3) (cons "%rd5" 3) (cons "%rd6" 1) (cons "%rd7" 1))))
+                         (cons "%rd6" 1) (cons "%rd7" 1))))
       (ptx-mod arch
         (append
           (list (cat ".visible .entry " (hstu-bwd-dkv-name dt d) "(" (string-join (decl-params ps) ", ") ")")
@@ -780,7 +786,7 @@
                 "  .reg .b64 %rd<48>;"
                 (cat "  .shared .align 16 .b8 hstu_smem[" (str smem-sz) "];"))
           (load-params ps 0 10 0)
-          (hstu-guards d (list "%rd10" "%rd11" "%rd12" "%rd13" "%rd16" "%rd17") "%rd14" "%rd15" aligns)
+          (hstu-guards d (list "%rd10" "%rd11" "%rd12" "%rd13" "%rd16" "%rd17") "%rd4" "%rd14" "%rd5" "%rd15" aligns)
           (hstu-setup-coords d "%rd4" "%rd5")
           (map-ins (list
             "add.u64 %rd21, %rd1, %rd31" "add.u64 %rd22, %rd2, %rd31"
@@ -809,7 +815,7 @@
           (tc-stage-tile "kdo" d "%rd41" "%r33" (fx* 3 tsz) "%p23" t)
           (map-ins (list "cp.async.wait_group 1" "bar.sync 0"))
           (tc-smem-a-smem-bt dt d 0 (fx* 2 tsz) "s")
-          (hstu-save-s-and-make-a scr-off t)
+          (hstu-save-s-and-make-a scr-off t t)
           (tc-pack-c->a dt "s")
           (map-ins (list "cp.async.wait_group 0" "bar.sync 0"))
           (tc-pv-accum dt d (fx* 3 tsz) "dv")
