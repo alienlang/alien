@@ -75,23 +75,82 @@ export function encodeSyntheticSnapshotPng(w = 16, h = 12, seed = 1) {
   return png;
 }
 
+const BUILTIN_BROWSER_PAGES = {
+  'alien://os/shell': {
+    title: 'AlienOS Zero-Server T3-Wasm Shell',
+    accent: 0x58a6ffff,
+    bg: 0x162236ff,
+    lines: [
+      'Pure Wasm kernel: 0 host imports, 1:1 DPR',
+      '5 certified TC1 Workers (pinned SHA-256)',
+      '40 px TCB strip | Root 6 400ms consent',
+    ],
+  },
+  'alien://os/caps': {
+    title: 'AlienOS Capability & Domain Matrix',
+    accent: 0x3fb950ff,
+    bg: 0x13261dff,
+    lines: [
+      'dom=3 Files | dom=5 Browser | dom=6 Pic',
+      'dom=11 RO Inspector | dom=17 PNG Decode',
+      'dom=100 Commit-Only SUB (c_in_mask=0)',
+    ],
+  },
+  'alien://os/proofs': {
+    title: 'Formal Verification (Lean 4 Init-Only)',
+    accent: 0xd2a8ffff,
+    bg: 0x1f1932ff,
+    lines: [
+      '0 sorry / 0 sorryAx across OS proofs',
+      'W1 single-settlement | W6 decoder cap',
+      'AOSD1 golden attestation + SAK lock fence',
+    ],
+  },
+  'alien://os/bench': {
+    title: 'Runtime & Footprint Telemetry',
+    accent: 0xffd33dff,
+    bg: 0x241f14ff,
+    lines: [
+      'Zero-server offline bundle (CSP strict)',
+      'OPFS local persistence + RAM fallback',
+      'Pinned AudioWorklet + W6 64-tile decode',
+    ],
+  },
+};
+
 // Pure CompactDisplayFrame builder for dom=100 commit-only AlienBrowser SUB surface.
 export function buildBrowserSubFrame(seq, w, h, st = {}) {
-  const url = String(st.url || 'https://alienos.local/home');
+  const url = String(st.url || 'alien://os/shell');
   const navCount = st.navCount || 0;
   const cidShort = st.cidShort || 'dom=100';
-  const isCustom = url !== 'https://alienos.local/home';
-  const boxH = Math.max(24, h - 30);
-  const cmds = [
-    cfRect(8, 22, w - 16, boxH, isCustom ? 0x162236ff : 0x1c2436ff),
-    cfStroke(8, 22, w - 16, boxH, 1, isCustom ? 0x3fb950ff : 0x58a6ffff),
-    cfText(16, 30, 12, isCustom ? 0x7ee787ff : 0x79c0ffff, isCustom ? `Live Page: ${url}` : 'AlienOS Sandbox Page'),
-    cfText(16, 54, 12, 0xf0f6fcff, isCustom ? 'AlienOS Shell - Isolated Wasm App' : 'Commit-only SUB (c_in_mask=0)'),
-    cfText(16, 78, 12, 0x7ee787ff, isCustom ? `Nav #${navCount} | Commit-only SUB (in=0)` : 'Untrusted dom=100 isolated'),
-    cfText(16, 102, 12, 0xffd33dff, isCustom ? `Worker CID:${cidShort} | Gold TCB border` : 'Gold TCB border & corner tag'),
-  ];
-  if (h >= 150) {
-    cmds.push(cfRect(16, 126, Math.max(40, w - 36), 14, isCustom ? 0x238636ff : 0x1f4b82ff));
+  const errMsg = String(st.error || '');
+  const page = BUILTIN_BROWSER_PAGES[url] || BUILTIN_BROWSER_PAGES['alien://os/shell'];
+  const boxH = Math.max(24, h - 28);
+  const cmds = [];
+  if (errMsg) {
+    cmds.push(
+      cfRect(8, 18, w - 16, boxH, 0x2b1418ff),
+      cfStroke(8, 18, w - 16, boxH, 2, 0xf85149ff),
+      cfText(16, 26, 12, 0xff7b72ff, 'TabPolicy BLOCKED (Zero Network Fetch)'),
+      cfText(16, 48, 12, 0xf0f6fcff, errMsg.slice(0, 44)),
+      cfText(16, 72, 12, 0xffd33dff, `Active page: ${url}`),
+      cfText(16, 96, 12, 0x8b949eff, 'Allowed: alien://os/{shell,caps,proofs,bench}'),
+    );
+  } else {
+    cmds.push(
+      cfRect(8, 18, w - 16, boxH, page.bg),
+      cfStroke(8, 18, w - 16, boxH, 1, page.accent),
+      cfText(16, 26, 12, page.accent, page.title),
+      cfText(16, 48, 12, 0xf0f6fcff, page.lines[0]),
+      cfText(16, 70, 12, 0x7ee787ff, page.lines[1]),
+      cfText(16, 92, 12, 0xffd33dff, page.lines[2]),
+    );
+    if (h >= 140) {
+      cmds.push(
+        cfRect(16, 116, Math.max(40, w - 36), 18, 0x1b2638ff),
+        cfText(22, 119, 12, 0xa5d6ffff, `${url} | Nav #${navCount} | CID:${cidShort}`),
+      );
+    }
   }
   return JSON.stringify({ v: 1, seq, w, h, bg: 0x121826ff, mh: 0, c: cmds });
 }
@@ -101,7 +160,9 @@ export function buildAppCompactFrame(ep, seq, w, h, st = {}) {
   const cid = st.cidShort ? `CID:${st.cidShort}` : 'TC1-Wasm';
   if (ep === 'alien-files') {
     const items = Array.isArray(st.items) ? st.items : [];
-    const selIdx = st.selectedFileIdx || 0;
+    const selIdx = Math.min(Math.max(0, st.selectedFileIdx || 0), Math.max(0, items.length - 1));
+    const selItem = items[selIdx] || null;
+    const isPng = Boolean(selItem && String(selItem.name || '').toLowerCase().endsWith('.png'));
     const cols = Math.max(2, Math.min(3, st.cols || 2));
     const cmds = [
       cfRect(8, 8, w - 16, 32, 0x1b6e35ff),
@@ -110,94 +171,146 @@ export function buildAppCompactFrame(ep, seq, w, h, st = {}) {
       cfText(w - 68, 17, 12, 0xffffffff, '+ New'),
     ];
     const cw = Math.floor((w - 20 - (cols - 1) * 8) / cols);
-    const ch = Math.max(44, Math.floor((h - 94) / 2));
+    const ch = Math.max(36, Math.floor((h - 118) / 2));
     const maxShow = Math.min(cols * 2, items.length);
     for (let i = 0; i < maxShow; i++) {
       const tx = 10 + (i % cols) * (cw + 8);
-      const ty = 48 + Math.floor(i / cols) * (ch + 8);
+      const ty = 46 + Math.floor(i / cols) * (ch + 6);
       const sel = i === selIdx;
       cmds.push(
         cfRect(tx, ty, cw, ch, 0x1c2432ff),
-        cfRect(tx + 6, ty + 6, Math.max(20, cw - 12), Math.max(12, ch - 28), items[i].rgba || 0x58a6ffff),
+        cfRect(tx + 5, ty + 5, Math.max(16, cw - 10), Math.max(10, ch - 24), items[i].rgba || 0x58a6ffff),
         cfStroke(tx, ty, cw, ch, sel ? 2 : 1, sel ? 0x58a6ffff : 0x30363dff),
-        cfText(tx + 6, ty + ch - 20, 12, 0xf0f6fcff, items[i].name),
+        cfText(tx + 6, ty + ch - 18, 12, 0xf0f6fcff, items[i].name),
       );
     }
+    const ay = h - 56;
+    const bw = Math.floor((w - 32) / 3);
+    cmds.push(
+      cfRect(8, ay, bw, 22, st.filesEditActive ? 0x1f6febff : 0x263244ff),
+      cfText(14, ay + 4, 12, 0xffffffff, st.filesEditActive ? 'Save Note' : 'Edit Note'),
+      cfRect(14 + bw, ay, bw, 22, items.length > 0 ? 0x7a2323ff : 0x30363dff),
+      cfText(22 + bw, ay + 4, 12, 0xffffffff, 'Del File'),
+      cfRect(20 + bw * 2, ay, bw, 22, isPng ? 0x238636ff : 0x30363dff),
+      cfText(24 + bw * 2, ay + 4, 12, 0xffffffff, 'Open Pic'),
+    );
     if (st.filesInputActive) {
       cmds.push(
-        cfRect(8, h - 32, w - 32, 24, 0x0d1522ff),
-        cfStroke(8, h - 32, w - 32, 24, 1, 0x58a6ffff),
-        cfText(14, h - 27, 12, 0x79c0ffff, `New file: ${st.filesNewName || ''}_`),
+        cfRect(8, h - 30, w - 30, 22, 0x0d1522ff),
+        cfStroke(8, h - 30, w - 30, 22, 1, 0x58a6ffff),
+        cfText(14, h - 26, 12, 0x79c0ffff, `New file: ${st.filesNewName || ''}_`),
+      );
+    } else if (st.filesEditActive) {
+      cmds.push(
+        cfRect(8, h - 30, w - 30, 22, 0x0d1522ff),
+        cfStroke(8, h - 30, w - 30, 22, 1, 0x3fb950ff),
+        cfText(14, h - 26, 12, 0x7ee787ff, `Edit: ${st.filesEditDraft || ''}_`),
       );
     } else {
+      const notePrev = selItem?.content ? ` | ${selItem.content.slice(0, 16)}` : '';
       cmds.push(
         cfRect(8, h - 30, w - 30, 22, 0x161d29ff),
-        cfText(14, h - 27, 12, 0x7ee787ff, `dom=17 decode:${st.decodedTiles || 0} | items:${items.length}`),
+        cfText(14, h - 26, 12, 0x7ee787ff, `d17:${st.decodedTiles || 0} n:${items.length}${notePrev}`),
       );
     }
     cfResizeGrip(cmds, w, h);
     return JSON.stringify({ v: 1, seq, w, h, bg: 0x111722ff, mh: 0, c: cmds });
   }
   if (ep === 'alien-pic') {
-    const vh = Math.max(66, h - 98);
+    const gallery = Array.isArray(st.gallery) ? st.gallery : [];
+    const activeItem = st.activePhoto || gallery[0] || null;
+    const vh = Math.max(54, h - 122);
     const cmds = [
       cfRect(8, 8, w - 16, 32, 0x1f5ec4ff),
-      cfText(16, 16, 12, 0xffffffff, `AlienPic ${cid}`),
-      cfRect(10, 48, w - 20, vh, st.camLive ? 0x181c26ff : 0x162032ff),
-      cfStroke(10, 48, w - 20, vh, 2, st.camLive ? 0xf85149ff : 0x388bfdff),
+      cfText(16, 16, 12, 0xffffffff, `AlienPic ${cid} | Gal:${gallery.length}`),
+      cfRect(10, 46, w - 20, vh, st.camLive ? 0x181c26ff : 0x162032ff),
+      cfStroke(10, 46, w - 20, vh, 2, st.camLive ? 0xf85149ff : 0x388bfdff),
     ];
     if (st.camLive) {
       cmds.push(
-        cfRect(18, 56, 98, 22, 0xb62324ff), cfText(24, 59, 12, 0xffffffff, 'LIVE CAM'),
-        cfRect(18, 86, w - 36, Math.max(16, vh - 68), 0x263b52ff),
-        cfRect(36, 96, Math.max(24, w - 72), Math.max(10, vh - 88), st.snapRgba || 0x3b6e8cff),
-        cfText(20, 48 + vh - 22, 12, 0xffd7a8ff, st.snapInfo || `Shutter still #${st.camFrames || 1} (CAM active)`),
+        cfRect(18, 52, 92, 20, 0xb62324ff), cfText(24, 55, 12, 0xffffffff, 'LIVE CAM'),
+        cfRect(18, 76, w - 36, Math.max(12, vh - 56), 0x263b52ff),
+        cfRect(34, 82, Math.max(20, w - 68), Math.max(8, vh - 68), st.snapRgba || 0x3b6e8cff),
+        cfText(18, 46 + vh - 20, 12, 0xffd7a8ff, st.snapInfo || `Shutter still #${st.camFrames || 1} (CAM active)`),
       );
-    } else if (st.photoGranted) {
-      const hh = Math.max(14, Math.floor((vh - 24) / 2));
+    } else if (st.photoGranted || activeItem) {
+      const hh = Math.max(12, Math.floor((vh - 24) / 2));
+      const topCol = activeItem?.rgba || 0xe87e38ff;
       cmds.push(
-        cfRect(18, 56, w - 36, hh, 0xe87e38ff),
-        cfRect(18, 56 + hh, w - 36, hh, 0x28688aff),
-        cfText(20, 48 + vh - 22, 12, 0xffffffff, `Granted: ${st.photoGranted}`),
+        cfRect(18, 52, w - 36, hh, topCol),
+        cfRect(18, 52 + hh, w - 36, hh, 0x28688aff),
+        cfText(18, 46 + vh - 20, 12, 0xffffffff, st.photoGranted ? `Granted: ${st.photoGranted}` : `Gallery: ${activeItem.name}`),
       );
     } else {
       cmds.push(
-        cfText(20, 68, 12, 0x8b949eff, 'No photo or camera permit yet'),
-        cfText(20, 92, 12, 0xa5d6ffff, 'Click Photo Picker or Camera below'),
+        cfText(18, 62, 12, 0x8b949eff, 'No photo or camera permit yet'),
+        cfText(18, 82, 12, 0xa5d6ffff, 'Pick Photo, Camera, or Export PNG'),
       );
+    }
+    const gy = h - 66;
+    const showGal = Math.min(4, gallery.length);
+    if (showGal > 0) {
+      const gw = Math.floor((w - 20 - (showGal - 1) * 4) / showGal);
+      for (let i = 0; i < showGal; i++) {
+        const g = gallery[i];
+        const gx = 10 + i * (gw + 4);
+        const isSel = activeItem && g.id === activeItem.id;
+        cmds.push(
+          cfRect(gx, gy, gw, 22, 0x1b2434ff),
+          cfRect(gx + 3, gy + 3, 12, 16, g.rgba || 0x58a6ffff),
+          cfStroke(gx, gy, gw, 22, isSel ? 2 : 1, isSel ? 0x58a6ffff : 0x30363dff),
+          cfText(gx + 18, gy + 4, 12, 0xf0f6fcff, g.name.slice(0, 8)),
+        );
+      }
     }
     const by = h - 38;
     if (st.camLive) {
-      const bw = Math.floor((w - 44) / 3);
+      const bw = Math.floor((w - 44) / 4);
       cmds.push(
-        cfRect(10, by, bw, 28, 0x238636ff), cfText(16, by + 6, 12, 0xffffffff, 'Photo'),
-        cfRect(16 + bw, by, bw, 28, 0x1f6febff), cfText(22 + bw, by + 6, 12, 0xffffffff, 'Snap PNG'),
-        cfRect(22 + bw * 2, by, bw, 28, 0xb62324ff), cfText(28 + bw * 2, by + 6, 12, 0xffffffff, 'Stop Cam'),
+        cfRect(10, by, bw, 28, 0x238636ff), cfText(14, by + 6, 12, 0xffffffff, 'Pick'),
+        cfRect(14 + bw, by, bw, 28, 0x1f6febff), cfText(18 + bw, by + 6, 12, 0xffffffff, 'Snap'),
+        cfRect(18 + bw * 2, by, bw, 28, 0x6e40c9ff), cfText(22 + bw * 2, by + 6, 12, 0xffffffff, 'Export'),
+        cfRect(22 + bw * 3, by, bw, 28, 0xb62324ff), cfText(26 + bw * 3, by + 6, 12, 0xffffffff, 'Stop'),
       );
     } else {
-      const bw = Math.floor((w - 38) / 2);
+      const bw = Math.floor((w - 42) / 3);
       cmds.push(
-        cfRect(10, by, bw, 28, 0x238636ff), cfText(18, by + 6, 12, 0xffffffff, 'Photo Picker'),
-        cfRect(18 + bw, by, bw, 28, 0x8957e5ff), cfText(26 + bw, by + 6, 12, 0xffffffff, 'Camera'),
+        cfRect(10, by, bw, 28, 0x238636ff), cfText(14, by + 6, 12, 0xffffffff, 'Pick Photo'),
+        cfRect(15 + bw, by, bw, 28, 0x8957e5ff), cfText(20 + bw, by + 6, 12, 0xffffffff, 'Camera'),
+        cfRect(20 + bw * 2, by, bw, 28, 0x1f6febff), cfText(24 + bw * 2, by + 6, 12, 0xffffffff, 'Export PNG'),
       );
     }
     cfResizeGrip(cmds, w, h);
     return JSON.stringify({ v: 1, seq, w, h, bg: 0x101624ff, mh: 0, c: cmds });
   }
   if (ep === 'alien-browser') {
-    const urlText = `${st.urlDraft || st.url || 'https://alienos.local/home'}${st.urlEditing ? '_' : ''}`;
-    const urlW = Math.max(120, w - 152);
+    const urlText = `${st.urlDraft || st.url || 'alien://os/shell'}${st.urlEditing ? '_' : ''}`;
+    const urlW = Math.max(96, w - 200);
+    const curUrl = String(st.url || 'alien://os/shell');
     const cmds = [
       cfRect(8, 8, w - 16, 36, 0x5c369eff),
-      cfRect(14, 14, urlW, 24, 0x161b22ff),
-      cfStroke(14, 14, urlW, 24, 1, st.urlEditing ? 0x58a6ffff : 0x30363dff),
-      cfText(20, 18, 12, st.urlEditing ? 0x79c0ffff : 0xf0f6fcff, urlText),
-      cfRect(18 + urlW, 14, 34, 24, 0x1f6febff),
-      cfText(25 + urlW, 18, 12, 0xffffffff, 'Go'),
-      cfRect(w - 94, 14, 80, 24, 0x3b2466ff),
-      cfText(w - 88, 18, 12, 0xffd33dff, 'SUB in=0'),
-      cfText(14, h - 18, 12, 0x8b949eff, `Chrome ${st.cidShort || 'dom=5'} | Tab-0 SUB dom=100`),
+      cfRect(12, 14, 22, 24, st.canBack ? 0x2c4a82ff : 0x2a2442ff),
+      cfText(18, 18, 12, st.canBack ? 0xffffffff : 0x6e7681ff, '<'),
+      cfRect(38, 14, 22, 24, st.canForward ? 0x2c4a82ff : 0x2a2442ff),
+      cfText(44, 18, 12, st.canForward ? 0xffffffff : 0x6e7681ff, '>'),
+      cfRect(64, 14, urlW, 24, 0x161b22ff),
+      cfStroke(64, 14, urlW, 24, 1, st.error ? 0xf85149ff : (st.urlEditing ? 0x58a6ffff : 0x30363dff)),
+      cfText(69, 18, 12, st.error ? 0xff7b72ff : (st.urlEditing ? 0x79c0ffff : 0xf0f6fcff), urlText),
+      cfRect(68 + urlW, 14, 34, 24, 0x1f6febff),
+      cfText(75 + urlW, 18, 12, 0xffffffff, 'Go'),
+      cfRect(w - 92, 14, 78, 24, 0x3b2466ff),
+      cfText(w - 86, 18, 12, 0xffd33dff, 'SUB in=0'),
     ];
+    const quick = ['shell', 'caps', 'proofs', 'bench'];
+    const qw = Math.floor((w - 36) / 4);
+    for (let i = 0; i < 4; i++) {
+      const qx = 10 + i * (qw + 2);
+      const active = curUrl === `alien://os/${quick[i]}`;
+      cmds.push(
+        cfRect(qx, h - 22, qw, 16, active ? 0x1f4b82ff : 0x1b2030ff),
+        cfText(qx + 6, h - 20, 12, active ? 0xffffffff : 0x8b949eff, quick[i]),
+      );
+    }
     cfResizeGrip(cmds, w, h);
     return JSON.stringify({ v: 1, seq, w, h, bg: 0x141722ff, mh: 0, c: cmds });
   }
