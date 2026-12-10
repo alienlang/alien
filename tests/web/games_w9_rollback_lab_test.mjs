@@ -9,8 +9,16 @@ import assert from 'node:assert/strict';
 import fs from 'node:fs';
 import path from 'node:path';
 import { AlienGameHost } from '../../ext/game/web/alien_game_host.mjs';
-import { AlienRollbackSession, SimulatedNetworkLink, hashBytes32 } from '../../ext/game/web/game_rollback_net.mjs';
+import {
+  AlienRollbackSession,
+  SimulatedNetworkLink,
+  combinePeerInputs,
+  hashBytes32,
+  inputEqual,
+  sanitizeInput,
+} from '../../ext/game/web/game_rollback_net.mjs';
 import { AlienAudioRtEngine } from '../../ext/game/web/game_audio.mjs';
+import { AlienCompositeRenderer } from '../../ext/game/web/game_render_gl.mjs';
 
 const SITE = path.resolve('build/games-site');
 
@@ -68,22 +76,169 @@ async function verifyRollbackConvergence(gameId, wasmPath) {
   return { totalRb, maxResim, dropped: linkAB.packetsDropped + linkBA.packetsDropped, hash: hashBytes32(snapA) };
 }
 
+async function verifyRollbackEdgeCases() {
+  // 1. NaN / Infinity / malformed input sanitization parity between combinePeerInputs & inputEqual
+  const bad = sanitizeInput({ ptrX: NaN, ptrY: Infinity, keysDown: -1, ptrFlags: 'bad' });
+  assert.equal(bad.ptrX, 180);
+  assert.equal(bad.ptrY, 480);
+  assert.equal(bad.keysDown, 0xffffffff);
+  const blended = combinePeerInputs({ ptrX: 180, ptrY: 480 }, { ptrX: NaN, ptrY: Infinity });
+  assert.ok(Number.isFinite(blended.ptrX) && Number.isFinite(blended.ptrY), 'combinePeerInputs must never emit NaN/Infinity');
+  assert.equal(inputEqual({ ptrX: NaN, ptrY: 480 }, { ptrX: 0, ptrY: 480 }), false, 'NaN defaults to 180, never equals 0');
+  assert.equal(inputEqual({ ptrX: NaN, ptrY: 480 }, { ptrX: 180, ptrY: 480 }), true);
+
+  // 2. Out-of-order remote bundles must not clobber lastKnownRemote backward
+  let fallbackSteps = 0;
+  const fakeHost = {
+    ex: {
+      memory: { buffer: new ArrayBuffer(4096) },
+      ag_step: () => -2, // force fast-path negative rc -> must fall back to stepAndRender
+    },
+    slabs: { ensure: () => ({ ptr: 64, cap: 256 }) },
+    snapshot: () => new Uint8Array(64),
+    restore: () => 0,
+    stepAndRender: async () => {
+      await new Promise((r) => setTimeout(r, 2));
+      fallbackSteps++;
+      return { tick: fallbackSteps };
+    },
+  };
+  const s = new AlienRollbackSession(fakeHost, 0);
+  s.captureBootSnapshot();
+  await Promise.all([s.stepLocal({ keysDown: 1 }), s.stepLocal({ keysDown: 2 })]);
+  assert.equal(s.currentTick, 2, 'serialized concurrent stepLocal calls must preserve exact tick count');
+  await s.receiveRemoteBundle([{ tick: 8, input: { keysDown: 8, ptrX: 220, ptrY: 410 } }]);
+  await s.receiveRemoteBundle([{ tick: 0, input: { keysDown: 4, ptrX: 100, ptrY: 300 } }]);
+  assert.equal(s.lastKnownRemote.keysDown, 8, 'older remote tick must not overwrite newer lastKnownRemote');
+  assert.equal(s.highestRemoteTick, 8);
+  assert.ok(fallbackSteps >= 4, 'negative ag_step rc in fast resim must fall back to stepAndRender');
+}
+
+async function verifyAudioWorkletAndEngine(sfxBytes) {
+  // Instantiate real AlienAudioRtWorkletProcessor with a minimal AudioWorkletProcessor stub
+  let RegisteredCls = null;
+  const prevAWP = globalThis.AudioWorkletProcessor;
+  const prevReg = globalThis.registerProcessor;
+  const prevSR = globalThis.sampleRate;
+  try {
+    globalThis.sampleRate = 48000;
+    globalThis.AudioWorkletProcessor = class {
+      constructor() {
+        this.sent = [];
+        this.port = { onmessage: null, postMessage: (m) => this.sent.push(m) };
+      }
+    };
+    globalThis.registerProcessor = (_name, Cls) => { RegisteredCls = Cls; };
+    await import(`../../ext/game/web/game_audio_worklet.mjs?t=${Date.now()}`);
+    assert.ok(RegisteredCls, 'worklet processor class must register');
+    const proc = new RegisteredCls();
+    const mod = await WebAssembly.compile(sfxBytes);
+    await proc.port.onmessage({ data: { type: 'init', module: mod } });
+    assert.equal(proc.ready, true, 'worklet must initialize with real adsp_game_sfx wasm');
+
+    // Verify gain=0 actually mutes (does not fall back to 0.42!)
+    await proc.port.onmessage({ data: { type: 'gain', value: 0 } });
+    assert.equal(proc.masterGain, 0, 'gain=0 must set masterGain to 0');
+    await proc.port.onmessage({ data: { type: 'cue', freq: 440, dur: 0.1, gain: 0.9 } });
+    const outL = new Float32Array(128);
+    const outR = new Float32Array(128);
+    proc.process([], [[outL, outR]]);
+    assert.ok(outL.every((v) => v === 0) && outR.every((v) => v === 0), 'gain=0 must output silence');
+
+    // Verify mut_gen shimmer uses dedicated shimmerTtl (does not clobber voiceTtl[14])
+    proc.voiceTtl[14] = 9999;
+    await proc.port.onmessage({ data: { type: 'mut_gen', gen: 1 } });
+    assert.equal(proc.voiceTtl[14], 9999, 'mut_gen must not clobber SFX voiceTtl[14]');
+    assert.ok(proc.shimmerTtl > 0, 'mut_gen must arm dedicated shimmerTtl');
+
+    // Verify non-positive max_frames() exits safely without infinite loop
+    const realMax = proc.ex.max_frames;
+    proc.ex = { ...proc.ex, max_frames: () => 0 };
+    assert.equal(proc.process([], [[outL, outR]]), true, 'max_frames()<=0 must fail closed without infinite loop');
+    proc.ex = { ...proc.ex, max_frames: realMax };
+  } finally {
+    globalThis.AudioWorkletProcessor = prevAWP;
+    globalThis.registerProcessor = prevReg;
+    globalThis.sampleRate = prevSR;
+  }
+
+  // Verify AlienAudioRtEngine._initWorklet single-flight guard + setMuted(true) worklet sync
+  let createdNodes = 0;
+  const posted = [];
+  const prevAWN = globalThis.AudioWorkletNode;
+  try {
+    globalThis.AudioWorkletNode = class {
+      constructor() {
+        createdNodes++;
+        this.port = { onmessage: null, postMessage: (m) => posted.push(m) };
+      }
+      connect() {}
+    };
+    const au = new AlienAudioRtEngine();
+    await au.initWasm(sfxBytes);
+    au.ctx = {
+      state: 'running',
+      sampleRate: 48000,
+      destination: {},
+      audioWorklet: { addModule: async () => new Promise((r) => setTimeout(r, 10)) },
+    };
+    await Promise.all([au._initWorklet(), au._initWorklet()]);
+    assert.equal(createdNodes, 1, 'concurrent _initWorklet calls must create exactly 1 AudioWorkletNode');
+    au.setMusicEnabled(true);
+    au.setMuted(true);
+    assert.ok(posted.some((m) => m.type === 'gain' && m.value === 0), 'setMuted(true) must post gain=0 to worklet');
+    assert.ok(posted.some((m) => m.type === 'music' && m.enabled === false), 'setMuted(true) must disable worklet music');
+    posted.length = 0;
+    au.muted = false; // every game page toggles the property directly (never setMuted)
+    assert.ok(posted.some((m) => m.type === 'gain' && m.value === 0.42) && posted.some((m) => m.type === 'music' && m.enabled === true),
+      'unmuting through the muted property must restore worklet gain and music');
+  } finally {
+    globalThis.AudioWorkletNode = prevAWN;
+  }
+}
+
+function verifyHtmlAndRendererGuards() {
+  const sbHtml = fs.readFileSync(path.join(SITE, 'saucer_breaker/index.html'), 'utf8');
+  assert.ok(sbHtml.includes('Content-Security-Policy'), 'saucer_breaker.html must declare CSP');
+  assert.ok(sbHtml.includes("tag === 'TEXTAREA'"), 'saucer_breaker.html keydown must ignore TEXTAREA');
+  assert.ok(!sbHtml.includes('hdr.innerHTML'), 'saucer_breaker.html must not use hdr.innerHTML');
+
+  const rbHtml = fs.readFileSync(path.join(SITE, 'rollback-lab/index.html'), 'utf8');
+  assert.ok(rbHtml.includes('ALLOWED_GAMES'), 'rollback_lab.html must allowlist game ids');
+  assert.ok(rbHtml.includes('Offer error:') && rbHtml.includes('Answer error:'), 'rollback_lab.html must handle WebRTC token errors');
+
+  // Verify AlienCompositeRenderer.render syncs glCanvas dimensions on resize
+  const hudCanvas = { width: 360, height: 640, getContext: () => ({ clearRect() {}, save() {}, scale() {}, restore() {} }) };
+  const comp = new AlienCompositeRenderer(hudCanvas, { webgl2: false });
+  comp.glCanvas = { width: 360, height: 640 };
+  hudCanvas.width = 720;
+  hudCanvas.height = 1280;
+  const fakeDv = new DataView(new ArrayBuffer(40));
+  comp.render({ dv: fakeDv, totalBytes: 40, vw: 360, vh: 640, commitSeq: 1 }, () => {});
+  assert.equal(comp.glCanvas.width, 720, 'AlienCompositeRenderer must sync glCanvas width on resize');
+  assert.equal(comp.glCanvas.height, 1280, 'AlienCompositeRenderer must sync glCanvas height on resize');
+}
+
 async function main() {
   const r2d = await verifyRollbackConvergence('plasma_rift', path.join(SITE, 'plasma_rift/plasma_rift.wasm'));
   const r3d = await verifyRollbackConvergence('hyperion_3d', path.join(SITE, 'hyperion_3d/hyperion_3d.wasm'));
+  await verifyRollbackEdgeCases();
 
   // Verify AudioWorklet asset & reactive synthwave API
   const workletSrc = fs.readFileSync(path.join(SITE, 'assets/game_audio_worklet.mjs'), 'utf8');
   assert.ok(workletSrc.includes("registerProcessor('alien-audio-rt'"), 'AudioWorklet processor missing');
-  const au = new AlienAudioRtEngine();
   const sfxBytes = new Uint8Array(fs.readFileSync(path.join(SITE, 'assets/adsp_game_sfx.unshared.wasm')));
+  await verifyAudioWorkletAndEngine(sfxBytes);
+  verifyHtmlAndRendererGuards();
+
+  const au = new AlienAudioRtEngine();
   await au.initWasm(sfxBytes);
   au.setMusicEnabled(true);
   au.setMutatorGen(1);
   assert.equal(au.musicEnabled, true);
   assert.equal(au.lastMutatorGen, 1);
 
-  console.log(`[PASS] games_w9_rollback_lab: Plasma Rift (${r2d.totalRb} rollbacks, max=${r2d.maxResim}<=16, ${r2d.dropped} drops, bit-exact 0x${r2d.hash.toString(16)}) + Hyperion 3D (${r3d.totalRb} rollbacks, max=${r3d.maxResim}<=16, bit-exact 0x${r3d.hash.toString(16)}) + AudioWorklet verified`);
+  console.log(`[PASS] games_w9_rollback_lab: Plasma Rift (${r2d.totalRb} rollbacks, max=${r2d.maxResim}<=16, ${r2d.dropped} drops, bit-exact 0x${r2d.hash.toString(16)}) + Hyperion 3D (${r3d.totalRb} rollbacks, max=${r3d.maxResim}<=16, bit-exact 0x${r3d.hash.toString(16)}) + AudioWorklet + HTML/GL guards verified`);
 }
 
 main().catch((err) => { console.error('[FAIL] games_w9_rollback_lab:', err); process.exit(1); });

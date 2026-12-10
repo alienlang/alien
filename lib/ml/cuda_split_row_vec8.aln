@@ -1360,24 +1360,31 @@
   ;; 7. Single-pass multi-tile warp-shuffle Last-CTA 16-bit colsum (pk-cs-1k)
   ;; ---------------------------------------------------------------------------
 
-  ;; Launch guard for pk-cs-1k: non-null slices, x >= rows * cols (2B aligned, %p29 if unaligned to 16B),
-  ;; part >= gy * cols + gx (4B aligned), out >= cols (4B aligned), cols > 0 with cols % 8 == 0, blockDim.x == 512,
-  ;; gridDim.x * 32 >= cols, gridDim.y * rps >= rows (< 2^31), and gy * cols + gx < 2^32.
+  ;; Launch guard for pk-cs-1k: non-null non-aliasing slices (part vs out disjoint and non-wrapping),
+  ;; x >= rows * cols (2B aligned, %p29 if unaligned to 16B), part >= gy * cols + gx (4B aligned),
+  ;; out >= cols (4B aligned), cols > 0 with cols % 8 == 0, blockDim.x == 512, gridDim.z == 1,
+  ;; gridDim.x <= 2^26 with gridDim.x * 32 >= cols, gridDim.y * rps >= rows (< 2^31), and gy * cols + gx < 2^32.
   (def- pk-cs-1k-guard () -> (list str)
     (append
       (list (pi "mul.wide.u32 %rd65, %r100, %r101") (pi "mov.u32 %r198, %nctaid.y") (pi "mov.u32 %r196, %nctaid.x")
-            (pi "mov.u32 %r197, %ntid.x") (pi "mul.wide.u32 %rd66, %r198, %r101") (pi "cvt.u64.u32 %rd64, %r196")
-            (pi "add.u64 %rd66, %rd66, %rd64") (pi "cvt.u64.u32 %rd67, %r101") (pi "mul.wide.u32 %rd68, %r198, %r102")
-            (pi "cvt.u64.u32 %rd69, %r100") (pi "mul.wide.u32 %rd76, %r196, 32"))
+            (pi "mov.u32 %r195, %nctaid.z") (pi "mov.u32 %r197, %ntid.x") (pi "mul.wide.u32 %rd66, %r198, %r101")
+            (pi "cvt.u64.u32 %rd64, %r196") (pi "add.u64 %rd66, %rd66, %rd64") (pi "cvt.u64.u32 %rd67, %r101")
+            (pi "mul.wide.u32 %rd68, %r198, %r102") (pi "cvt.u64.u32 %rd69, %r100") (pi "mul.wide.u32 %rd76, %r196, 32")
+            (pi "shl.b64 %rd78, %rd66, 2") (pi "add.u64 %rd77, %rd2, %rd78")
+            (pi "shl.b64 %rd79, %rd67, 2") (pi "add.u64 %rd78, %rd3, %rd79"))
       (pk-guard-align16
         (list (cons "%rd70" "%rd65") (cons "%rd71" "%rd66") (cons "%rd72" "%rd67"))
         (list "%rd1")
         (list (pk-chk-mul8 "%r101") (list (pi "setp.eq.u32 %p31, %r101, 0"))
               (list (pi "setp.gt.u32 %p31, %r101, 2147483647")) (list (pi "setp.ne.u32 %p31, %r197, 512"))
+              (list (pi "setp.ne.u32 %p31, %r195, 1")) (list (pi "setp.gt.u32 %p31, %r196, 67108864"))
               (list (pi "setp.lt.u64 %p31, %rd76, %rd67")) (list (pi "setp.lt.u64 %p31, %rd68, %rd69"))
               (list (pi "setp.gt.u64 %p31, %rd68, 2147483647")) (list (pi "setp.gt.u64 %p31, %rd66, 4294967295"))
               (list (pi "setp.eq.u64 %p31, %rd1, 0")) (list (pi "setp.eq.u64 %p31, %rd2, 0"))
               (list (pi "setp.eq.u64 %p31, %rd3, 0"))
+              (list (pi "setp.lt.u64 %p31, %rd77, %rd2")) (list (pi "setp.lt.u64 %p31, %rd78, %rd3"))
+              (list (pi "setp.lt.u64 %p31, %rd2, %rd78") (pi "setp.lt.u64 %p32, %rd3, %rd77")
+                    (pi "and.pred %p31, %p31, %p32"))
               (list (pi "and.b64 %rd79, %rd2, 3") (pi "setp.ne.u64 %p31, %rd79, 0"))
               (list (pi "and.b64 %rd79, %rd3, 3") (pi "setp.ne.u64 %p31, %rd79, 0"))))))
 
@@ -1490,16 +1497,22 @@
   ;; Block dimensions of pk-cs-1k (512 threads = 128 row lanes x 4 column vectors).
   (def pk-cs-1k-block () -> (list i64) '(512 1 1))
 
-  ;; Split count gy of pk-cs-1k: targets ~432 CTAs (4 waves of 108 SMs, 100% SM occupancy at 512t),
-  ;; >= 128 rows/split, <= 1024 splits.
+  ;; Raises a shape error for non-positive pk-cs-1k dimensions (kept out-of-line for hot-path inlining).
+  (def- pk-cs-1k-bad-shape ((rows i64) (cols i64)) -> i64
+    (error (cat "pk-cs-1k-splits: non-positive shape [" (str rows) ", " (str cols) "]")))
+
+  ;; Split count gy of pk-cs-1k: targets ~216 CTAs (2 waves of 108 SMs, 100% SM occupancy at 512t),
+  ;; >= 128 rows/split, <= 1024 splits; fails closed on non-positive rows or cols.
   (def pk-cs-1k-splits ((rows i64) (cols i64)) -> i64
-    (let* ((gx (ceil-div cols 32))
-           (want (ceil-div 216 (if (fx< gx 1) 1 gx)))
-           (cap (ceil-div rows 128))
-           (s0 (cond ((fx> want cap) cap) ((fx> want 1024) 1024) (t want)))
-           (s1 (if (fx< s0 1) 1 s0))
-           (rps (ceil-div rows s1)))
-      (ceil-div rows rps)))
+    (if (or (fx<= rows 0) (fx<= cols 0))
+      (pk-cs-1k-bad-shape rows cols)
+      (let* ((gx (ceil-div cols 32))
+             (want (ceil-div 216 (if (fx< gx 1) 1 gx)))
+             (cap (ceil-div rows 128))
+             (s0 (cond ((fx> want cap) cap) ((fx> want 1024) 1024) (t want)))
+             (s1 (if (fx< s0 1) 1 s0))
+             (rps (ceil-div rows s1)))
+        (ceil-div rows rps))))
 
   ;; Rows per split (rps scalar) of pk-cs-1k.
   (def pk-cs-1k-rows-per-split ((rows i64) (cols i64)) -> i64
