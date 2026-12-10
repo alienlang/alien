@@ -914,6 +914,7 @@
                            (k-a64 (xal-compiler-cache-key "aarch64-linux" "same"))
                            (fake-fs (list (vec 0 "a.aln" 1 0 (xal-hash16 "x")))))
                       (bind (cli-a64 cli-err1) (xal-parse-cli '("--target" "arm64-linux") (xal-default-cli-opts))
+                        (bind (cli-a64b cli-err1b) (xal-parse-cli '("--target" "aarch64") (xal-default-cli-opts))
                         (cond
                           ((not (fx= w-far-bl 2483027972))
                            (cat "a64 veneer bl mismatch: " (str w-far-bl)))
@@ -935,13 +936,15 @@
                            "manifest key collided across targets")
                           ((or cli-err1 (not (equal (at cli-a64 8) "aarch64-linux")))
                            "alien-link --target arm64-linux normalization failed")
+                          ((or cli-err1b (not (equal (at cli-a64b 8) "aarch64-linux")))
+                           "alien-link --target aarch64 normalization failed")
                           ((null (xal-err-of (xal-parse-cli '("--target" "riscv64-linux") (xal-default-cli-opts))))
                            "alien-link invalid --target was not rejected")
                           ((null (xal-err-of (xal-parse-cli '("--backend" "elf") (xal-default-cli-opts))))
                            "alien-link --backend was not rejected")
                           ((null (xal-err-of (xal-parse-cli '("--target" "x86_64-linux-air") (xal-default-cli-opts))))
                            "alien-link --target x86_64-linux-air was not rejected")
-                          (t nil))))))))))))))
+                          (t nil)))))))))))))))
 
 ;; Self-test verifying forward AArch64 veneer island placement and rejection of invalid ADR21 templates or rd=31.
 (def xal-st-a64-fwd-veneer-and-guards () (!fs !exec !actors !try)
@@ -1010,6 +1013,8 @@
                         ((xal-st-lacks-p (xal-err-of (xal-link-xao-objects (list oxzr) "/dev/null" 65536 1)) "invalid AArch64 ADR21 template or rd=31")
                          "a64 ADR21 rd=31 (XZR/SP) was not rejected")
                         ((not (and (equal (xal-norm-target "arm64-linux") "aarch64-linux")
+                                   (equal (xal-norm-target "aarch64") "aarch64-linux")
+                                   (equal (xal-norm-target "arm64") "aarch64-linux")
                                    (equal (xal-norm-target "x86-64-linux") "x86_64-linux")
                                    (null (xal-norm-target "riscv64-linux"))))
                          "xal-norm-target failed")

@@ -4504,7 +4504,7 @@ function xaAirOptLMod(lmod) {
     return xaAirErr("xa-air-opt-l-mod: expected air-mod record");
   } else {
     const fns0 = xaAirOptKdModPass(xaAirModFuncs(lmod), xaAirModData(lmod));
-    const fns1 = xaAirOptLFnsLoop(fns0, null);
+    const fns1 = xaAirOptParLFns(fns0);
     const privP = xaAirVHasAttrP(xaAirModAttrs(lmod), "privileged");
     const fns = xaAirLFixEffectsOpts(fns1, privP);
     return xaAirOk(xaAirMkMod(xaAirModName(lmod), xaAirModData(lmod), fns, xaAirModAttrs(lmod)));

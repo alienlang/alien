@@ -1,4 +1,4 @@
-// [Alien pure view (rust) | 189 fns, 0 structs | 18 effectful]
+// [Alien pure view (rust) | 191 fns, 0 structs | 18 effectful]
 fn cons<A, B, A0: Into<A>, B0: Into<B>>(a: A0, b: B0) -> (A, B) { (a.into(), b.into()) }
 fn concat(a: impl AsRef<str>, b: impl AsRef<str>) -> String { format!("{}{}", a.as_ref(), b.as_ref()) }
 // Alien semantics helpers used below
@@ -16,6 +16,7 @@ macro_rules! alien_truthy_always { ($($t:ty),+) => { $(impl AlienTruthy for $t {
 alien_truthy_always!(i8, i16, i32, i64, i128, isize, u8, u16, u32, u64, u128, usize, f32, f64, char, str, String);
 fn al_truthy<T: AlienTruthy + ?Sized>(x: &T) -> bool { x.is_alien_truthy() }
 fn al_or<T: AlienTruthy>(a: T, b: impl FnOnce() -> T) -> T { if a.is_alien_truthy() { a } else { b() } } // first non-nil operand
+fn al_vec_ref<T: Clone>(v: impl AsRef<[T]>, i: i64) -> T { let s = v.as_ref(); let k = if i < 0 { (s.len() as i64) + i } else { i }; s[k as usize].clone() }
 fn al_wrap(x: i64) -> i64 { (x << 3) >> 3 } // fixnum ops wrap at 61 bits
 
 /// Parse a dotted major.minor[.patch] Apple version string into packed Mach-O LC_BUILD_VERSION u32 (0 if nil/empty).
@@ -2452,6 +2453,76 @@ pub fn xa_obj_prep_lmod(forms: Val, td: Val, lib_p: Val, pfx: Val, minos: Val, s
     xa_obj_prep_lmod_fpc(forms, td, lib_p, pfx, minos, sdk, caps_str, shk, o2, contracts, tc_mode, allow_stash, None)
 }
 
+/// Collect `xa-air-par-lower-chunk` results into `(funcs . data)`, propagating the first worker error in LPT bucket order if any.
+// local
+fn xa_obj_collect_lower_res(res_vec: Val, i: i64, n: i64, facc_rev: Val, dacc_rev: Val) -> Val {
+    if (i >= n) {
+        xa_air_ok(cons(reverse(facc_rev), reverse(dacc_rev)))
+    } else {
+        let cr = al_vec_ref(res_vec, i);
+        if al_truthy(&(xa_air_err_p(cr))) {
+            cr
+        } else {
+            let pl = tail(cr);
+            xa_obj_collect_lower_res(res_vec, al_wrap((i + 1)), n, xa_rev_prepend(head(pl), facc_rev), xa_rev_prepend(tail(pl), dacc_rev))
+        }
+    }
+}
+
+/// Lower `cmod` to AIR-H using deterministic LPT `pmap-vec` when `>= 64` defs and no FFI callbacks.
+// local
+fn xa_obj_lower_cmod_par(cmod: Val, top_fn: Val) -> Val {
+    if (xa_list_len(xa_cmod_xcmfunord(cmod)) < 64) {
+        xa_air_l_lower_mod_cmod_opts(cmod, top_fn, vec!["module", true, None])
+    } else {
+        let cb_map = xa_ffi_collect_callback_map(cmod);
+        let has_cb = ((!cb_map.is_none()) && (cb_map.len() > 0));
+        if al_truthy(&(has_cb)) {
+            xa_air_l_lower_mod_cmod_opts(cmod, top_fn, vec!["module", true, None])
+        } else {
+            let tfn = (if top_fn.is_none() { "xa_main" } else { (if (stringp(top_fn) && (top_fn.len() > 0)) { top_fn } else { {
+                let ts = xa_air_ident_str(top_fn);
+                if stringp(ts) {
+                    ts
+                } else {
+                    "xa_main"
+                }
+            } }) });
+            let sr = xa_air_l_scan_cmod(cmod, tfn, None);
+            if al_truthy(&(xa_air_err_p(sr))) {
+                sr
+            } else {
+                let sigs = nth(0, tail(sr));
+                let defs = nth(1, tail(sr));
+                let n = xa_list_len(defs);
+                let pure_clo = xa_air_l_cmod_pure_clo_p(cmod, true);
+                let has_ext = xa_air_l_has_extern_c_sigs_p(sigs);
+                let mr = if (n < 64) {
+                    xa_air_par_lower_chunk(vec![0, defs, sigs, tfn, pure_clo])
+                } else {
+                    {
+                        let chunks = xa_air_lpt_partition(xa_air_weight_defs_loop(defs, None), xa_air_choose_nchunks(n, None));
+                        let tasks = xa_air_mk_lower_tasks(chunks, 0, sigs, tfn, pure_clo, None);
+                        xa_obj_collect_lower_res(pmap_vec(xa_air_par_lower_chunk, tasks), 0, tasks.len(), None, None)
+                    }
+                };
+                if al_truthy(&(xa_air_err_p(mr))) {
+                    mr
+                } else {
+                    let fns0 = head(tail(mr));
+                    let fns = xa_air_l_tag_mod_locals(xa_air_l_fix_effects_opts(fns0, has_ext), cmod, tfn, cb_map);
+                    let mattrs = if al_truthy(&(has_ext)) {
+                        vec!["target-independent", "privileged"]
+                    } else {
+                        vec!["target-independent"]
+                    };
+                    xa_air_ok(xa_air_mk_mod("module", tail(tail(mr)), fns, mattrs))
+                }
+            }
+        }
+    }
+}
+
 /// `xa-obj-prep-lmod` with explicit `--fp-contract` override (`"fast"`, `"off"`, or `nil` for `--` CLI fallback).
 // !caps: (!io !try !jit)
 pub fn xa_obj_prep_lmod_fpc(forms: Val, td: Val, lib_p: Val, pfx: Val, minos: Val, sdk: Val, caps_str: Val, shk: Val, o2: Val, contracts: Val, tc_mode: Val, allow_stash: Val, fp_contract: Val) -> Val {
@@ -2465,12 +2536,12 @@ pub fn xa_obj_prep_lmod_fpc(forms: Val, td: Val, lib_p: Val, pfx: Val, minos: Va
     let exps = (if pairp(ffi) { tail(ffi) } else { None });
     let top_fn = xa_air_pick_top_fn(xa_cmod_xcmfuns(cmod0), 0);
     let fn_lbl_map0 = xa_air_build_fn_lbl_map(cmod0, top_fn);
-    let lr = xa_air_l_lower_mod_cmod_opts(cmod0, top_fn, vec!["module", true, None]);
+    let lr = xa_obj_lower_cmod_par(cmod0, top_fn);
     let hmod0 = (if al_truthy(&(xa_air_err_p(lr))) { panic!("{}", tail(lr)) } else { tail(lr) });
     let hmod = (if al_truthy(&(xa_obj_wasm_no_simd_p(td))) { xa_obj_no_loop_vec_mod(hmod0) } else { hmod0 });
     let mod_data = xa_air_mod_data(hmod);
     let data_map = xa_air_build_data_map_loop(mod_data, HashMap::new());
-    let lmod0 = xa_air_opt_compile_hmod_opts(None, hmod, None);
+    let lmod0 = xa_air_opt_compile_hmod(None, hmod);
     let lmod = (if al_truthy(&(xa_tgt_wasm_p(td))) { xa_obj_wasm_unspec_print_mod(lmod0) } else { lmod0 });
     let lfuncs = xa_air_mod_funcs(lmod);
     let fn_lbl_map = xa_air_reg_lifted_lams_loop(lfuncs, fn_lbl_map0, 0);

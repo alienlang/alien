@@ -963,27 +963,24 @@ xac_unsupported_sec_flags_err(Opts, Mode) ->
         end
     end.
 
-%% Reject compiler flags (--caps, --check-contracts, --shake, --profile, --trace, or AArch64 -O2/--acr) unsupported by
+%% Reject compiler flags (--caps, --check-contracts, --shake, --profile, --trace, or AArch64 --acr) unsupported by
 %% XAO linker mode (AIR XAO7 objects for x86-64 or aarch64-linux).
 % -spec xac_unsupported_xao_flags_err(xac_opts(), string()) -> any().
 xac_unsupported_xao_flags_err(Opts, Mode) ->
     SecErr = xac_unsupported_sec_flags_err(Opts, Mode),
     case (not (SecErr =:= nil orelse SecErr =:= [])) of
         true -> SecErr;
-        false -> case (al_truthy(maps:get("o2", Opts, nil)) andalso al_truthy(xac_a64_target_p(Opts))) of
-            true -> (Mode ++ " does not support -O2 for aarch64-linux yet");
-            false -> case (al_truthy(maps:get("acr", Opts, nil)) andalso al_truthy(xac_a64_target_p(Opts))) of
-                true -> (Mode ++ " does not support --acr for aarch64-linux yet");
-                false -> case (al_truthy(maps:get("acr", Opts, nil)) andalso al_truthy(maps:get("acr-rt-qos", Opts, nil))) of
-                    true -> (Mode ++ " does not support --acr-rt-qos");
-                    false -> case al_truthy(maps:get("shake", Opts, nil)) of
-                        true -> (Mode ++ " does not support --shake");
-                        false -> case al_truthy(maps:get("profile", Opts, nil)) of
-                            true -> (Mode ++ " does not support --profile / --profile-json");
-                            false -> case (not al_null(maps:get("trace", Opts, nil))) of
-                                true -> (Mode ++ " does not support --trace");
-                                false -> nil
-                            end
+        false -> case (al_truthy(maps:get("acr", Opts, nil)) andalso al_truthy(xac_a64_target_p(Opts))) of
+            true -> (Mode ++ " does not support --acr for aarch64-linux yet");
+            false -> case (al_truthy(maps:get("acr", Opts, nil)) andalso al_truthy(maps:get("acr-rt-qos", Opts, nil))) of
+                true -> (Mode ++ " does not support --acr-rt-qos");
+                false -> case al_truthy(maps:get("shake", Opts, nil)) of
+                    true -> (Mode ++ " does not support --shake");
+                    false -> case al_truthy(maps:get("profile", Opts, nil)) of
+                        true -> (Mode ++ " does not support --profile / --profile-json");
+                        false -> case (not al_null(maps:get("trace", Opts, nil))) of
+                            true -> (Mode ++ " does not support --trace");
+                            false -> nil
                         end
                     end
                 end

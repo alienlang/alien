@@ -1,4 +1,4 @@
-// [Alien pure view (cpp) | 162 fns, 0 structs | 13 effectful]
+// [Alien pure view (cpp) | 163 fns, 0 structs | 13 effectful]
 
 #include <any>
 #include <cstddef>
@@ -3862,6 +3862,25 @@ template <typename Tk = AlVal, typename Tv = AlVal>
   }
 }
 
+/// Compile AArch64 XAO functions sequentially for verified builds or below 32 functions, else via 8-way `pmap-vec`.
+// local
+[[nodiscard]] AlVal xa_air_xao_a64_compile_par(auto funcs, auto mod_data, auto fn_lbl_map, auto data_map, auto cmod, auto check_p) {
+  if (al_truthy(check_p) || (xa_list_len(funcs) < int64_t{32})) {
+    return xa_be_a64_compile_mod_loop_opts(
+      funcs,
+      fn_lbl_map,
+      data_map,
+      cmod,
+      nullptr,
+      check_p,
+      nullptr
+    );
+  } else {
+    const auto cmodp = al_if(al_is_null(mod_data), [&]() { return cmod; }, [&]() { return xa_air_preintern_data_loop(mod_data, cmod); });
+    return xa_be_a64_compile_mod_par(funcs, fn_lbl_map, data_map, cmodp, nullptr, check_p);
+  }
+}
+
 /// Compile one AArch64 incremental module through AIR lowering and AArch64 codegen into `XAO1` or `XAO7`.
 // effects: (!jit !io !try)
 [[nodiscard]] AlVal xa_compile_xao_a64_core_fmt(auto forms0, auto objid, auto extalist, auto forcehooks, auto ifitems, auto xao7_p, auto xme_p) {
@@ -3872,18 +3891,10 @@ template <typename Tk = AlVal, typename Tv = AlVal>
   [[maybe_unused]] const auto _pchk = xa_check_pure_syntax(mforms);
   const auto no_tc = xa_cli_no_typecheck_p();
   const auto strict_tc = al_if(al_equal(objid, "std_"), [&]() { return nullptr; }, [&]() { return xa_cli_strict_types_p(); });
+  const auto o2 = xa_cli_o2_p();
   const auto mod0a = xa_cmod_new();
-  const auto mod0b = [&]() -> AlVal {
-    if (al_truthy(no_tc) || al_truthy(strict_tc)) {
-      return xa_cmod_upd(
-        mod0a,
-        al_sym(":o2"),
-        al_list(nullptr, nullptr, nullptr, xa_cflags_with_tc(nullptr, no_tc, strict_tc))
-      );
-    } else {
-      return mod0a;
-    }
-  }();
+  const auto cflags = al_if((al_truthy(no_tc) || al_truthy(strict_tc)), [&]() { return xa_cflags_with_tc(nullptr, no_tc, strict_tc); }, [&]() { return nullptr; });
+  const auto mod0b = al_if((al_truthy(o2) || al_truthy(no_tc) || al_truthy(strict_tc)), [&]() { return xa_cmod_upd(mod0a, al_sym(":o2"), al_list(o2, nullptr, nullptr, cflags)); }, [&]() { return mod0a; });
   const auto mod0 = xa_be_a64_cmod_with_lse(
     xa_xao_cmod_fp_contract(xa_cmod_upd(mod0b, al_sym(":objpfx"), objid)),
     xa_be_a64_cli_lse_p()
@@ -3897,7 +3908,9 @@ template <typename Tk = AlVal, typename Tv = AlVal>
   const auto mod1s0 = xa_shake_mod(xa_trm_keep_impls(mod1u), nullptr);
   const auto mod1s = al_if(al_eq(xa_cmod_xcmfunord(mod1s0), xa_cmod_xcmfunord(mod1u)), [&]() { return mod1s0; }, [&]() { return xa_check_fn_caps_mod(mod1s0, nullptr); });
   const auto mod1f = xa_infer_fixparams(mod1s);
-  const auto mod1ty = xa_xao_eta_wrap_effpoly_mod(xa_infer_types_mod(mod1f));
+  const auto mres0 = al_if(al_truthy(o2), [&]() { return xa_o2_mres_build(xa_cmod_xcmfunord(mod1f), xa_cmod_xcmfuns(mod1f), nullptr); }, [&]() { return nullptr; });
+  const auto mod1ty0 = al_if(al_truthy(o2), [&]() { return xa_air_prep_cmod_canon_tail(mod1f, mres0, true); }, [&]() { return xa_infer_types_mod(mod1f); });
+  const auto mod1ty = xa_xao_eta_wrap_effpoly_mod(mod1ty0);
   const auto local_set = xa_build_name_set(xa_cmod_xcmfunord(mod1ty), nullptr);
   const auto extalist1 = xa_xao_gen_ref_externs(gen_refs, local_set, extalist);
   const auto alias_metas = xa_append_fast(ifm, xa_ta_own_metas(mforms, ifm));
@@ -3940,14 +3953,13 @@ template <typename Tk = AlVal, typename Tv = AlVal>
   );
   const auto cmod0b = xa_be_a64_cmod_set_data(mod1ty, lam_dacc);
   const auto f_sp = xa_air_split_top_fn(lfuncs, top_fn, xa_cmod_xcmfuns(cmod0b), nullptr, nullptr);
-  const auto u_res = xa_be_a64_compile_mod_loop_opts(
+  const auto u_res = xa_air_xao_a64_compile_par(
     al_head(f_sp),
+    mod_data,
     fn_lbl_map,
     data_map,
     cmod0b,
-    nullptr,
-    verify_ir,
-    nullptr
+    verify_ir
   );
   const auto u_pl = [&]() -> AlVal {
     if (al_truthy(xa_air_err_p(u_res))) {
@@ -3962,14 +3974,13 @@ template <typename Tk = AlVal, typename Tv = AlVal>
     if (al_is_null(al_tail(f_sp))) {
       return xa_air_ok(al_list(nullptr, cmod0c1));
     } else {
-      return xa_be_a64_compile_mod_loop_opts(
+      return xa_air_xao_a64_compile_par(
         al_tail(f_sp),
+        mod_data,
         fn_lbl_map,
         data_map,
         cmod0c1,
-        nullptr,
-        verify_ir,
-        nullptr
+        verify_ir
       );
     }
   }();

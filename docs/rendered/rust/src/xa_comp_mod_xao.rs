@@ -1,4 +1,4 @@
-// [Alien pure view (rust) | 162 fns, 0 structs | 13 effectful]
+// [Alien pure view (rust) | 163 fns, 0 structs | 13 effectful]
 fn cons<A, B, A0: Into<A>, B0: Into<B>>(a: A0, b: B0) -> (A, B) { (a.into(), b.into()) }
 fn concat(a: impl AsRef<str>, b: impl AsRef<str>) -> String { format!("{}{}", a.as_ref(), b.as_ref()) }
 // Alien semantics helpers used below
@@ -2658,6 +2658,17 @@ pub fn xa_xao_opt_hooks_a64(local_set: Val, force_2: Val) -> Val {
     }
 }
 
+/// Compile AArch64 XAO functions sequentially for verified builds or below 32 functions, else via 8-way `pmap-vec`.
+// local
+fn xa_air_xao_a64_compile_par(funcs: Val, mod_data: Val, fn_lbl_map: Val, data_map: Val, cmod: Val, check_p: Val) -> Val {
+    if (al_truthy(&(check_p)) || (xa_list_len(funcs) < 32)) {
+        xa_be_a64_compile_mod_loop_opts(funcs, fn_lbl_map, data_map, cmod, None, check_p, None)
+    } else {
+        let cmodp = (if mod_data.is_none() { cmod } else { xa_air_preintern_data_loop(mod_data, cmod) });
+        xa_be_a64_compile_mod_par(funcs, fn_lbl_map, data_map, cmodp, None, check_p)
+    }
+}
+
 /// Compile one AArch64 incremental module through AIR lowering and AArch64 codegen into `XAO1` or `XAO7`.
 // !caps: (!jit !io !try)
 pub fn xa_compile_xao_a64_core_fmt(forms0: Val, objid: Val, extalist: Val, forcehooks: Val, ifitems: Val, xao7_p: Val, xme_p: Val) -> Val {
@@ -2668,9 +2679,15 @@ pub fn xa_compile_xao_a64_core_fmt(forms0: Val, objid: Val, extalist: Val, force
     let _pchk = xa_check_pure_syntax(mforms);
     let no_tc = xa_cli_no_typecheck_p();
     let strict_tc = (if (objid == "std_") { None } else { xa_cli_strict_types_p() });
+    let o2 = xa_cli_o2_p();
     let mod0a = xa_cmod_new();
-    let mod0b = if (al_truthy(&(no_tc)) || al_truthy(&(strict_tc))) {
-        xa_cmod_upd(mod0a, _o2, vec![None, None, None, xa_cflags_with_tc(None, no_tc, strict_tc)])
+    let cflags = if (al_truthy(&(no_tc)) || al_truthy(&(strict_tc))) {
+        xa_cflags_with_tc(None, no_tc, strict_tc)
+    } else {
+        None
+    };
+    let mod0b = if (al_truthy(&(o2)) || al_truthy(&(no_tc)) || al_truthy(&(strict_tc))) {
+        xa_cmod_upd(mod0a, _o2, vec![o2, None, None, cflags])
     } else {
         mod0a
     };
@@ -2691,7 +2708,17 @@ pub fn xa_compile_xao_a64_core_fmt(forms0: Val, objid: Val, extalist: Val, force
         xa_check_fn_caps_mod(mod1s0, None)
     };
     let mod1f = xa_infer_fixparams(mod1s);
-    let mod1ty = xa_xao_eta_wrap_effpoly_mod(xa_infer_types_mod(mod1f));
+    let mres0 = if al_truthy(&(o2)) {
+        xa_o2_mres_build(xa_cmod_xcmfunord(mod1f), xa_cmod_xcmfuns(mod1f), None)
+    } else {
+        None
+    };
+    let mod1ty0 = if al_truthy(&(o2)) {
+        xa_air_prep_cmod_canon_tail(mod1f, mres0, true)
+    } else {
+        xa_infer_types_mod(mod1f)
+    };
+    let mod1ty = xa_xao_eta_wrap_effpoly_mod(mod1ty0);
     let local_set = xa_build_name_set(xa_cmod_xcmfunord(mod1ty), None);
     let extalist1 = xa_xao_gen_ref_externs(gen_refs, local_set, extalist);
     let alias_metas = xa_append_fast(ifm, xa_ta_own_metas(mforms, ifm));
@@ -2723,14 +2750,14 @@ pub fn xa_compile_xao_a64_core_fmt(forms0: Val, objid: Val, extalist: Val, force
     );
     let cmod0b = xa_be_a64_cmod_set_data(mod1ty, lam_dacc);
     let f_sp = xa_air_split_top_fn(lfuncs, top_fn, xa_cmod_xcmfuns(cmod0b), None, None);
-    let u_res = xa_be_a64_compile_mod_loop_opts(head(f_sp), fn_lbl_map, data_map, cmod0b, None, verify_ir, None);
+    let u_res = xa_air_xao_a64_compile_par(head(f_sp), mod_data, fn_lbl_map, data_map, cmod0b, verify_ir);
     let u_pl = (if al_truthy(&(xa_air_err_p(u_res))) { panic!("{}", tail(u_res)) } else { tail(u_res) });
     let u_irs = nth(0, u_pl);
     let cmod0c1 = xa_be_a64_cmod_reset_code(nth(1, u_pl));
     let t_res = if tail(f_sp).is_none() {
         xa_air_ok(vec![None, cmod0c1])
     } else {
-        xa_be_a64_compile_mod_loop_opts(tail(f_sp), fn_lbl_map, data_map, cmod0c1, None, verify_ir, None)
+        xa_air_xao_a64_compile_par(tail(f_sp), mod_data, fn_lbl_map, data_map, cmod0c1, verify_ir)
     };
     let t_pl = (if al_truthy(&(xa_air_err_p(t_res))) { panic!("{}", tail(t_res)) } else { tail(t_res) });
     let t_irs = nth(0, t_pl);
