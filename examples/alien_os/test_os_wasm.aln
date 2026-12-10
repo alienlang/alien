@@ -1,9 +1,15 @@
 #!/usr/bin/env alien-run
 ;;; examples/alien_os/test_os_wasm.aln -- Alien-First E2E test harness for compiled `alien_os.wasm`
-;;; Compiles `examples/alien_os/os_wasm.aln` via `--target wasm32-web -O2`, preflights `node`
+;;; Runs native `os_json_lite` vs `lib/json` differential checks, compiles `examples/alien_os/os_wasm.aln` via
+;;; `build_os_wasm.aln` (`--target wasm32-web -O1 --wasm-compact --wasm-no-eh`), preflights `node`
 ;;; (printing `[SKIP]` if absent), and verifies all kernel/shell/idempotency invariants inside live Wasm.
 
 (import sh :as sh)
+(import json :as json)
+(import os_json_lite :as jl)
+(import os_kernel :as k)
+(import os_shell :as shell)
+(import os_snapshot :as snap)
 
 ;; Find a usable `node` executable on PATH or standard directories, or return nil.
 (def- find-node () -> (? str) !exec
@@ -415,6 +421,94 @@
     "  });\n"
     "  capBad('next_h > 1000', (c) => {\n"
     "    c.next_h = 1001;\n"
+    "  });\n"
+    "  // Capstone V2.1: vTPM S0..S6, KeystoreCap (OBJ_KEYSTORE=14), 4-step AOSKBLK1 CoW, NEG-11 rollback & NEG-12 unseal/mint\n"
+    "  assert(step('cap ks-mint').out.includes('ERR_STATE'), 'ks-mint before vtpm-boot must fail');\n"
+    "  const vb = step('cap vtpm-boot').out;\n"
+    "  assert(vb.includes('S0..S6') && vb.includes('TPM_H_MARKER') && vb.includes('TPM_H_SEED') && vb.includes('PCR 12/13'), vb);\n"
+    "  assert.strictEqual(st.capstone.v21.vtpm_stage, 'S6');\n"
+    "  assert.strictEqual(st.capstone.v21.pcr12_closed, 1);\n"
+    "  assert(step('cap ks-mint alien-pic').out.includes('AOS_EPERM'), 'wrong-domain ks-mint must fail AOS_EPERM');\n"
+    "  const km = step('cap ks-mint').out;\n"
+    "  assert(km.includes('KEYSTORECAP MINT OK') && km.includes('OBJ_KEYSTORE=14') && km.includes('REGION3'), km);\n"
+    "  assert.strictEqual(st.capstone.v21.ks_cap, 'ks1');\n"
+    "  const ks = step('cap ks-seal export.log').out;\n"
+    "  assert(ks.includes('AOSKBLK1 SEAL OK') && ks.includes('RESERVE') && ks.includes('AES-256-GCM-SIV'), ks);\n"
+    "  assert.strictEqual(st.capstone.v21.cow_phase, 'SEALED');\n"
+    "  assert(step('cap ks-seal export.log').out.includes('AOS_EAOSK_STALE'), 'double seal before commit must fail');\n"
+    "  assert(step('cap ks-mint').out.includes('AOS_EAOSK_STALE') && st.capstone.v21.ks_cap === 'ks1', 'mint while SEALED must deny without swapping cap');\n"
+    "  assert(step('cap ks-commit wrong.log').out.includes('does not match sealed payload'), 'mismatched commit payload must deny');\n"
+    "  assert.strictEqual(st.capstone.v21.cow_phase, 'SEALED', 'mismatched commit payload must keep SEALED phase');\n"
+    "  const kc = step('cap ks-commit export.log').out;\n"
+    "  assert(kc.includes('AOSKBLK1 COMMIT OK') && kc.includes('STAGE_ROOT') && kc.includes('TPM_H_FRESH'), kc);\n"
+    "  assert.strictEqual(st.capstone.v21.cow_phase, 'IDLE');\n"
+    "  assert.strictEqual(st.capstone.v21.fresh_gen, 2);\n"
+    "  assert.strictEqual(st.capstone.v21.sealed_blocks.length, 1);\n"
+    "  const kc2 = step('cap ks-commit export.log', 16);\n"
+    "  assert(kc2.resized && kc2.out.includes('4-step RESERVE->SEAL->STAGE_ROOT->COMMIT') && st.capstone.v21.fresh_gen === 3, kc2.out);\n"
+    "  // M1/N1: TPM NV monotonicity across re-provisioning (cap vtpm-boot), soft V2 reboot (cap boot), and OS reset.\n"
+    "  const preGen = st.capstone.v21.fresh_gen, preWctr = st.capstone.v21.write_ctr, preBlks = st.capstone.v21.sealed_blocks.length;\n"
+    "  assert(step('cap vtpm-boot').out.includes('AOS_EAOSK_STALE'), 'second vtpm-boot must deny without rollback');\n"
+    "  assert.strictEqual(st.capstone.v21.fresh_gen, preGen, 'vtpm-boot must preserve fresh_gen');\n"
+    "  assert.strictEqual(st.capstone.v21.write_ctr, preWctr, 'vtpm-boot must preserve write_ctr');\n"
+    "  assert.strictEqual(st.capstone.v21.sealed_blocks.length, preBlks, 'vtpm-boot must preserve sealed_blocks');\n"
+    "  assert(step('cap boot').out.includes('TPM NV preserved'), 'cap boot must preserve S6 TPM NV anchors');\n"
+    "  assert.strictEqual(st.capstone.v21.fresh_gen, preGen, 'cap boot must never decrease fresh_gen');\n"
+    "  assert.strictEqual(st.capstone.v21.write_ctr, preWctr, 'cap boot must never decrease write_ctr');\n"
+    "  const rstOut = step('reset').out;\n"
+    "  assert(rstOut.includes('TPM NV preserved: stage=S6'), 'reset must preserve provisioned S6 TPM NV');\n"
+    "  assert.strictEqual(st.capstone.booted, null, 'reset must return Capstone V2 to pre-boot state');\n"
+    "  assert.strictEqual(st.capstone.v21.fresh_gen, preGen, 'reset must never decrease fresh_gen');\n"
+    "  assert.strictEqual(st.capstone.v21.write_ctr, preWctr, 'reset must never decrease write_ctr');\n"
+    "  assert.strictEqual(st.capstone.v21.sealed_blocks.length, preBlks, 'reset must preserve sealed_blocks');\n"
+    "  assert(step('cap consent sunset 450').out.includes('Capstone V2 not booted'), 'consent must fail before cap boot after reset');\n"
+    "  assert(step('cap vtpm-boot').out.includes('AOS_EAOSK_STALE') && st.capstone.v21.fresh_gen === preGen, 'vtpm-boot after reset must deny rollback');\n"
+    "  const postRstStatus = step('cap status').out;\n"
+    "  assert(postRstStatus.includes('pre-boot') && postRstStatus.includes('stage=S6') && postRstStatus.includes('fresh_gen=' + preGen), postRstStatus);\n"
+    "  // Forged V2.1 state with booted=null must fail closed with ERR_STATE.\n"
+    "  const preBootForged = JSON.parse(JSON.stringify(st));\n"
+    "  preBootForged.capstone.v21.pcr12_closed = 0;\n"
+    "  rejectState(request(preBootForged, 'cap status'), 'forged v21 with booted=null');\n"
+    "  assert(step('cap boot').out.includes('TPM NV preserved') && st.capstone.booted === 1 && st.capstone.v21.fresh_gen === preGen, 'cap boot after reset restores V2 while keeping NV');\n"
+    "  // L4/N4: Live predicate evaluation for neg-rollback [gen] (incl. out-of-range) and neg-unseal [caller].\n"
+    "  const nr = step('cap neg-rollback').out;\n"
+    "  assert(nr.includes('AOS_EAOSK_STALE') && nr.includes('NEG-11') && nr.includes('rollback to gen=2 <'), nr);\n"
+    "  assert(step('cap neg-rollback 3').out.includes('single-block replay at gen=3 =='), 'equal gen must hit replay branch');\n"
+    "  assert(step('cap neg-rollback 99').out.includes('unanchored future gen=99 >'), 'future gen must hit unanchored branch');\n"
+    "  assert(step('cap neg-rollback nope').out.includes('ERR_ARG:'), 'non-numeric gen must return ERR_ARG');\n"
+    "  assert(step('cap neg-rollback 1000001').out.includes('out of range (0..1000000)'), 'out-of-range gen must report 0..1000000');\n"
+    "  const nu = step('cap neg-unseal').out;\n"
+    "  assert(nu.includes('AOS_EKEY_SEALED') && nu.includes('AOS_EPERM') && nu.includes('NEG-12'), nu);\n"
+    "  const nuInit = step('cap neg-unseal init').out;\n"
+    "  assert(nuInit.includes('AOS_EKEY_SEALED') && !nuInit.includes('AOS_EPERM'), 'init hits PCR12-only denial');\n"
+    "  const stV21 = step('cap status').out;\n"
+    "  assert(stV21.includes('stage=S6') && stV21.includes('pcr12=CLOSED') && stV21.includes('ks_cap=ks1') && stV21.includes('AOSKBLK1 gen=3'), stV21);\n"
+    "  // M2/N3: Hostile V2.1 snapshot mutations must fail closed with ERR_STATE.\n"
+    "  const v21Base = JSON.parse(JSON.stringify(st));\n"
+    "  const v21Bad = (label, mutateFn) => {\n"
+    "    const h = JSON.parse(JSON.stringify(v21Base));\n"
+    "    mutateFn(h.capstone.v21);\n"
+    "    rejectState(request(h, 'cap status'), 'hostile v21: ' + label);\n"
+    "  };\n"
+    "  v21Bad('S6 with open PCR 12', (v) => { v.pcr12_closed = 0; });\n"
+    "  v21Bad('S0 with forged ks_cap', (v) => { v.vtpm_stage = 'S0'; v.pcr12_closed = 0; v.fresh_gen = 0; v.write_ctr = 0; v.sealed_blocks = []; });\n"
+    "  v21Bad('rewound write_ctr below fresh_gen+2', (v) => { v.write_ctr = 2; });\n"
+    "  v21Bad('IDLE write_ctr inflated (+500)', (v) => { v.write_ctr = v.fresh_gen + 500; });\n"
+    "  v21Bad('fresh_gen=5 with empty sealed_blocks', (v) => { v.fresh_gen = 5; v.write_ctr = 7; v.sealed_blocks = []; });\n"
+    "  v21Bad('forged high counters + forged 20 blocks', (v) => {\n"
+    "    v.fresh_gen = 1000; v.write_ctr = 10000; v.ks_next = 100; v.ks_cap = 'ks99'; v.cow_phase = 'SEALED'; v.cow_payload = 'p';\n"
+    "    v.sealed_blocks = Array.from({length: 20}, () => 'AOSKBLK1 gen=1 wctr=0 forged root=sha256:00000000.. (pwned)');\n"
+    "  });\n"
+    "  v21Bad('forged root hex-tag in sealed_blocks', (v) => {\n"
+    "    v.sealed_blocks[0] = 'AOSKBLK1 gen=2 wctr=3 4096B AES-256-GCM-SIV root=sha256:00000000.. (pwned)';\n"
+    "  });\n"
+    "  v21Bad('mismatched ks_cap vs ks_next', (v) => { v.ks_cap = 'ks9'; });\n"
+    "  v21Bad('fabricated sealed_blocks > fresh_gen-1', (v) => { v.fresh_gen = 1; v.write_ctr = 3; });\n"
+    "  v21Bad('unknown cow_phase', (v) => { v.cow_phase = 'COMMITTED'; });\n"
+    "  v21Bad('non-empty cow_payload in IDLE', (v) => { v.cow_payload = 'stale.log'; });\n"
+    "  v21Bad('extra v21 key', (v) => { v.rogue = 1; });\n"
+    "  v21Bad('control char in sealed_blocks payload', (v) => {\n"
+    "    v.sealed_blocks[0] = v.sealed_blocks[0].replace('(export.log)', '(export\\u001blog)');\n"
     "  });\n"))
 
 ;; Verify `--wasm-compact` stays linear-time and bounded-memory on a large valid 1,500-frame snapshot (no 64 KiB cliff).
@@ -475,7 +569,7 @@
     "  assert.strictEqual(WebAssembly.Module.customSections(mod, 'name').length, 0, 'name section must be stripped');\n"
     "  const instance = await WebAssembly.instantiate(mod);\n"
     "  const exp = instance.exports;\n"
-    "  assert.ok(raw.length <= 532480, 'alien_os.wasm raw size must stay <= 520 KiB, got ' + raw.length);\n"
+    "  assert.ok(raw.length <= 409600, 'alien_os.wasm raw size must stay <= 400 KiB, got ' + raw.length);\n"
     "  assert.ok(exp.memory.buffer.byteLength <= 16 * 65536, 'initial linear memory must stay <= 16 pages (1 MiB)');\n"
     "  assert.strictEqual(exp.alien_lib_init(), 0);\n"
     "  // 1. Force resize retry on os_boot_json (initCap=32) to prove idempotent resize protocol\n"
@@ -591,8 +685,136 @@
          (check-rejects-p root work "leb-2-32" (wasm-module (bytes-of (list 7 9 1 1 109 0 128 128 128 128 16) nil))
                           "truncated export index"))))
 
+;; Assert condition `ok` during native differential checks, aborting with `msg` on failure.
+(def- need ((ok bool) (msg str)) -> bool
+  (if ok t (error (cat "test_os_wasm diff: " msg))))
+
+;; Assert `os-json-parse-unique` and `json/parse-unique` agree (accept/reject and value) on every input in `xs`.
+(def- check-parse-parity ((xs (list str))) -> bool
+  (if (null xs) t
+    (let* ((s (car xs)) (r1 (jl/os-json-parse-unique s)) (r2 (json/parse-unique s)))
+      (need (equal (car r1) (car r2)) (cat "accept/reject mismatch on: " s))
+      (if (car r1) (need (equal (cdr r1) (cdr r2)) (cat "value mismatch on: " s)) t)
+      (check-parse-parity (cdr xs)))))
+
+;; Verify escaping & round-trip parity with `lib/json` for bytes `0..31`, `"`, `\`, and invalid UTF-8 fallback.
+(def- check-esc-bytes ((b i64)) -> bool
+  (if (fx> b 31)
+    (let* ((q-dq (jl/os-json-quote-str "\"")) (q-bs (jl/os-json-quote-str "\\"))
+           (bad-u (jl/os-json-quote-str (cat "a" (bytes-byte 255) "b"))))
+      (need (equal q-dq (json/quote-str "\"")) "quote-str mismatch on double-quote")
+      (need (equal q-bs (json/quote-str "\\")) "quote-str mismatch on backslash")
+      (need (equal (cdr (jl/os-json-parse-unique q-dq)) "\"") "round-trip mismatch on double-quote")
+      (need (equal (cdr (jl/os-json-parse-unique q-bs)) "\\") "round-trip mismatch on backslash")
+      (need (equal bad-u "\"a\\u00ffb\"") "invalid UTF-8 lossy escape mismatch"))
+    (let* ((s (bytes-byte b)) (q1 (jl/os-json-quote-str s)) (q2 (json/quote-str s))
+           (pr (jl/os-json-parse-unique q1)))
+      (need (equal q1 q2) (cat "escape mismatch for byte " (str b)))
+      (need (equal (jl/os-json-stringify s) (json/stringify s)) (cat "stringify mismatch for byte " (str b)))
+      (need (and (car pr) (equal (cdr pr) s)) (cat "round-trip mismatch for byte " (str b)))
+      (check-esc-bytes (fx+ b 1)))))
+
+;; Build a nested JSON array of exact depth `n` (`[[...]]`).
+(def- nest-arr ((n i64) (l str) (r str)) -> str
+  (if (fx= n 0) (cat l r) (nest-arr (fx- n 1) (cat l "[") (cat "]" r))))
+
+;; Verify `os_json_lite` saturation (L1), float sentinel, depth 32/33, and fail-closed stringify (L2).
+(def- check-json-lite-contracts () -> bool
+  (let* ((p-exact (jl/os-json-parse-unique "999999999999999"))
+         (p-nexact (jl/os-json-parse-unique "-999999999999999"))
+         (p-123 (jl/os-json-parse-unique "123456789012345"))
+         (p-sat0 (jl/os-json-parse-unique "1000000000000000"))
+         (p-sat1 (jl/os-json-parse-unique "1000000000000001"))
+         (p-sat2 (jl/os-json-parse-unique "99999999999999999999"))
+         (p-nsat (jl/os-json-parse-unique "-99999999999999999999")))
+    (need (and (car p-exact) (fx= (cdr p-exact) 999999999999999)) "10^15-1 exact decode")
+    (need (and (car p-nexact) (fx= (cdr p-nexact) -999999999999999)) "-(10^15-1) exact decode")
+    (need (and (car p-123) (fx= (cdr p-123) 123456789012345)) "123456789012345 exact decode")
+    (need (and (car p-sat0) (fx= (cdr p-sat0) 1000000000000000)) "10^15 saturation")
+    (need (and (car p-sat1) (fx= (cdr p-sat1) 1000000000000000)) "10^15+1 saturation")
+    (need (and (car p-sat2) (fx= (cdr p-sat2) 1000000000000000)) "big-int saturation")
+    (need (and (car p-nsat) (fx= (cdr p-nsat) -1000000000000000)) "neg big-int saturation")
+    (need (and (fx= (k/os-as-i64 (cdr p-sat0) -7) -7) (fx= (k/os-as-i64 (cdr p-nsat) -7) -7))
+          "saturated integers must fail os-as-i64")
+    (let ((flts (list "1.5" "-0.0" "1e5" "1E-2" "1.25e+3")))
+      (need (check-float-sentinels flts) "fraction/exponent must yield 'json-float"))
+    (need (car (jl/os-json-parse-unique (nest-arr 32 "" ""))) "depth 32 accepted")
+    (need (not (car (jl/os-json-parse-unique (nest-arr 33 "" "")))) "depth 33 rejected")
+    (need (equal (jl/os-json-stringify (json/json-true)) "true") "stringify json-true")
+    (need (equal (jl/os-json-stringify (json/json-false)) "false") "stringify json-false")
+    (need (equal (jl/os-json-stringify (json/json-null)) "null") "stringify json-null")
+    (need (equal (jl/os-json-stringify t) "") "L2: bare t must fail closed")
+    (need (equal (jl/os-json-stringify nil) "") "L2: nil must fail closed")
+    (need (equal (jl/os-json-stringify (list 1 2)) "") "L2: list must fail closed")
+    (need (equal (jl/os-json-stringify 1.5) "") "L2: f64 must fail closed")
+    (need (equal (jl/os-json-stringify 'foo) "") "L2: unknown sym must fail closed")
+    (need (equal (jl/os-json-stringify (vec 1 'foo)) "") "L2: nested bad vec elem must fail closed")
+    (need (equal (jl/os-json-stringify (map "a" (list 1))) "") "L2: nested bad map val must fail closed")))
+
+;; Assert every float literal in `xs` parses to `'json-float` and fails `os-as-i64`.
+(def- check-float-sentinels ((xs (list str))) -> bool
+  (if (null xs) t
+    (let ((pr (jl/os-json-parse-unique (car xs))))
+      (and (car pr) (eq (cdr pr) 'json-float) (fx= (k/os-as-i64 (cdr pr) -99) -99)
+           (check-float-sentinels (cdr xs))))))
+
+;; Walk live shell commands asserting exact byte-for-byte `os-json-stringify` == `json/stringify` parity,
+;; exact reparse parity, snapshot validity, and strict monotonic `fresh_gen` across ALL commands (including `reset`).
+(def- check-live-state-parity ((st (map str any)) (cmds (list str)) (min-fgen i64)) -> bool
+  (if (null cmds) t
+    (let* ((cmd (car cmds))
+           (r (shell/os-exec-cmd st cmd))
+           (st1 (at r 0))
+           (s1 (jl/os-json-stringify st1))
+           (s2 (json/stringify st1))
+           (p1 (jl/os-json-parse-unique s1))
+           (p2 (json/parse-unique s1))
+           (cs (get-or st1 "capstone" nil))
+           (fg (if (mapp cs) (get (get cs "v21") "fresh_gen") 0)))
+      (need (snap/os-valid-snapshot-p st1) (cat "invalid snapshot after: " cmd))
+      (need (equal s1 s2) (cat "stringify byte mismatch after: " cmd))
+      (need (and (car p1) (car p2) (equal (cdr p1) (cdr p2))) (cat "reparse mismatch after: " cmd))
+      (need (fx>= fg min-fgen) (cat "fresh_gen decreased after: " cmd))
+      (check-live-state-parity st1 (cdr cmds) fg))))
+
+;; Run the full native `os_json_lite` vs `lib/json` differential suite (M3 + L1/L2/L3 + M1 monotonicity).
+(def- run-json-lite-diff-suite () -> bool
+  (let ((cases
+          (list
+            ;; Surrogate pairs & Unicode escapes
+            "\"\\uD83D\\uDE00\"" "\"\\uD834\\uDD1E\"" "\"a\\uD83D\\uDE80b\"" "\"\\u0000\"" "\"\\u0041\\u00e9\""
+            "\"\\uD800\"" "\"\\uDFFF\"" "\"\\uD800a\"" "\"\\uD800\\u0041\"" "\"\\uD800\\uD800\"" "\"\\uDC00\\uD800\""
+            "\"\\uD800\\u\"" "\"\\uD80\""
+            ;; Duplicate & escaped-duplicate keys
+            "{\"a\":1,\"a\":2}" "{\"a\":1,\"\\u0061\":2}" "{\"\\u0061\":1,\"a\":2}"
+            "{\"\\u0061\":1,\"\\u0061\":2}" "{\"\\n\":1,\"\\u000a\":2}" "{\"a\":1,\"\\u0062\":2}"
+            ;; Leading zeros, -0, malformed numbers, trailing commas/garbage, BOM, controls, bad UTF-8
+            "0" "-0" "-1" "42" "-999999999999" "true" "false" "null" "[]" "{}" "[1,\"a\",true,false,null]"
+            "00" "01" "-01" "+1" ".5" "1." "1e" "1e+" "-" "01.5" "1.e5" "1e-" "1.2.3"
+            "1 2" "[1,]" "{\"a\":1,}" "" "   "
+            (cat (bytes-byte 11) "1")
+            (cat (bytes-byte 239) (bytes-byte 187) (bytes-byte 191) "1")
+            (cat "\"a" (bytes-byte 0) "b\"") "\"a\nb\"" "\"\\x\""
+            (cat "\"abc" (bytes-byte 255) "\"")
+            "\"</script><!--\""))
+        (cmds
+          (list "status" "write /tmp/u shell café 🐢" "uam-demo" "crash nic" "run app-cat"
+                "cap boot" "cap consent sunset 450" "cap export h1 10.42.0.1 alien-pic"
+                "cap vtpm-boot" "cap ks-mint" "cap ks-seal export.log" "cap ks-mint"
+                "cap ks-commit wrong.log" "cap ks-commit export.log" "cap ks-commit export.log"
+                "cap vtpm-boot" "cap boot" "cap neg-rollback 1" "cap neg-rollback 3"
+                "cap neg-rollback 99" "cap neg-rollback 1000001" "cap neg-unseal init"
+                "cap neg-unseal sandbox" "cap status" "reset" "cap status" "cap vtpm-boot"
+                "cap consent sunset 450" "cap boot" "cap status")))
+    (check-parse-parity cases)
+    (check-esc-bytes 0)
+    (check-json-lite-contracts)
+    (check-live-state-parity (k/os-boot) cmds 0)))
+
 ;; Build the Wasm bundle into a temp scratch dir and run the Node.js E2E test against the live `.wasm`.
 (def xa-cli-main () -> i64 (!fs-ro !fs !io !exec !try)
+  (run-json-lite-diff-suite)
+  (print "[PASS] os_json_lite vs lib/json differential suite (surrogates, escaped dup keys, leading zeros/-0, 10^15 saturation, float sentinel, 0x00..0x1f escapes, fail-closed stringify, 30 live OS state byte-parity & strict NV monotonicity checks incl. reset)")
   (let* ((script (sh/getenv-or "ALIEN_SCRIPT_PATH" ""))
          (root (if (equal script "") "." (sh/dirname (sh/dirname (sh/dirname (sh/abs-path script))))))
          (work (sh/mktemp-dir "alien-os-wasm-test"))

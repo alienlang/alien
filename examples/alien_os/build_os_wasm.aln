@@ -1,6 +1,6 @@
 #!/usr/bin/env alien-run
 ;;; examples/alien_os/build_os_wasm.aln -- Build zero-server AlienOS WebAssembly demo bundle
-;;; Compiles `examples/alien_os/os_wasm.aln` via `build/alien --target wasm32-web -O2 --lib --wasm-strip --wasm-compact --wasm-min-pages 16` and emits
+;;; Compiles `examples/alien_os/os_wasm.aln` via `build/alien --target wasm32-web -O1 --lib --wasm-strip --wasm-compact --wasm-no-eh --wasm-min-pages 16` and emits
 ;;; both a multi-file static site (`index.html`, `alien_os.wasm`, `os_demo.{mjs,css}`) and a
 ;;; portable single-file HTML (`alien_os_standalone.html`) with inlined base64 Wasm.
 ;;; Fails closed: the repo's own `build/alien` is required, the module must parse as Wasm 1.0 with zero
