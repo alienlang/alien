@@ -2977,6 +2977,14 @@ xrt_mt_ml_jobs(Cfg) ->
             Env,
             Wd,
             180
+        ),
+        xrt_cmd_job(
+            "rt-gc-num-perf",
+            "",
+            xrt_aln_script(Repo, "tests/multi_target/rt_gc_num_perf_test.aln", nil),
+            Env,
+            Wd,
+            180
         )
     ].
 
