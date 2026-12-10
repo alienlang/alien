@@ -833,21 +833,198 @@
                    ((res/Err _) nil))))
     (and ok-sing ok-gap ok-eq8)))
 
-;; Tests 1D distance & ring-wraparound boundary on 1024x1025 (> 1,048,576 px): d = 1,048,456 valid, 1,048,457 rejected.
+;; Builds a 15-bit canonical code table with MSB=1 on target symbol(s) for bit-buffer overflow testing.
+(def- w9-mk-15bit-codes ((sz i64) (s0 i64) (s1 i64)) -> i32-vec
+  ;; rev_code = 32767 (0x7FFF, 15 bits with MSB=1 -> packed (32767 << 4) | 15 = 524287).
+  (let* (((v0 !i32-vec) (i32-vec-make sz (fxor (fxshl 21845 4) 15)))
+         ((v1 !i32-vec) (i32-vec-set v0 s0 (fxor (fxshl 32767 4) 15))))
+    (i32-vec-set v1 s1 (fxor (fxshl 32767 4) 15))))
+
+;; Reference sequential BitW emission for one token list (tok-a, tok-b) starting from (bb0, nb0).
+(def- w9-ref-emit-bw ((bw weh/BitW) (tok-a i32-vec) (tok-b i32-vec) (ntok i64) (gc weh/GroupCodes) (i i64)) -> str
+  (if (fx>= i ntok)
+    (weh/bitw-finish bw)
+    (let ((tb (i32-vec-ref tok-b i)))
+      (cond
+        ((fx= tb 0)
+         (let* ((px (i32-vec-ref tok-a i))
+                (ge (i32-vec-ref (weh/groupcodes-g gc) (fxand (fxshr px 8) 255)))
+                (re (i32-vec-ref (weh/groupcodes-r gc) (fxand (fxshr px 16) 255)))
+                (be (i32-vec-ref (weh/groupcodes-b gc) (fxand px 255)))
+                (ae (i32-vec-ref (weh/groupcodes-a gc) (fxand (fxshr px 24) 255)))
+                (b1 (weh/bitw-put bw (fxshr ge 4) (fxand ge 15)))
+                (b2 (weh/bitw-put b1 (fxshr re 4) (fxand re 15)))
+                (b3 (weh/bitw-put b2 (fxshr be 4) (fxand be 15)))
+                (b4 (weh/bitw-put b3 (fxshr ae 4) (fxand ae 15))))
+           (w9-ref-emit-bw b4 tok-a tok-b ntok gc (fx+ i 1))))
+        (t
+         (let* ((lp (weh/prefix-encode tb))
+                (ge (i32-vec-ref (weh/groupcodes-g gc) (fx+ 256 (fxshr lp 24))))
+                (dp (weh/prefix-encode (i32-vec-ref tok-a i)))
+                (de (i32-vec-ref (weh/groupcodes-d gc) (fxshr dp 24)))
+                (b1 (weh/bitw-put bw (fxshr ge 4) (fxand ge 15)))
+                (b2 (weh/bitw-put b1 (fxand lp 524287) (fxand (fxshr lp 19) 31)))
+                (b3 (weh/bitw-put b2 (fxshr de 4) (fxand de 15)))
+                (b4 (weh/bitw-put b3 (fxand dp 524287) (fxand (fxshr dp 19) 31))))
+           (w9-ref-emit-bw b4 tok-a tok-b ntok gc (fx+ i 1))))))))
+
+;; Differential test of emit-tokens-single-sb & emit-tokens-meta-sb vs BitW across all nb in 0..31 with 15-bit codes
+;; and deb = 18 (dcode = 851,969), including Sol's exact nb = 6, len = 4096, dcode = 851,969 counterexample.
+(def- w9-bitbuf-61bit-diff ((nb i64) (gc weh/GroupCodes) (tok-a i32-vec) (tok-b i32-vec) (meta i32-vec)) -> bool
+  (if (fx> nb 31)
+    t
+    (let* ((bb (if (fx= nb 0) 0 (fxand 1431655765 (fx- (fxshl 1 nb) 1))))
+           (bw0 (weh/bitw-put (weh/bitw-new 4096) bb nb))
+           (ref (w9-ref-emit-bw bw0 tok-a tok-b 3 gc 0))
+           (got-s1 (weh/emit-tokens-single-sb (strbuf-new 256) 0 4096 bb nb tok-a tok-b 3 gc 0))
+           (got-meta (weh/emit-tokens-meta-sb (strbuf-new 256) 0 4096 bb nb tok-a tok-b 3 64 2 meta (vec gc) 0 0 0)))
+      (if (and (equal got-s1 ref) (equal got-meta ref))
+        (w9-bitbuf-61bit-diff (fx+ nb 1) gc tok-a tok-b meta)
+        nil))))
+
+;; Exercises 61-bit bit-buffer overflow regressions across all nb in 0..31.
+(def- w9-bitbuf-tests () -> bool
+  (let* ((gt (w9-mk-15bit-codes 280 279 15))
+         (rt (w9-mk-15bit-codes 256 15 14))
+         (bt (w9-mk-15bit-codes 256 15 14))
+         (at0 (w9-mk-15bit-codes 256 15 14))
+         (dt (w9-mk-15bit-codes 40 39 38))
+         (gc (weh/make-groupcodes gt rt bt at0 dt))
+         ;; Token 0: match len=4096 (sym 279, 15b+10b=25b), dcode=851,969 (sym 39, 15b+18b, dev=65536 -> n4=64 at nb=6!)
+         ;; Token 1: literal (R=15, G=15, B=15, A=15 -> 4 x 15b codes with MSB=1 -> n2=61 / n4=61!)
+         ;; Token 2: match len=3, dcode=65656 (deb=15, dev=16384 -> Preset-0 n4=61!)
+         (px15 (fxor 15 (fxor (fxshl 15 8) (fxor (fxshl 15 16) (fxshl 15 24)))))
+         ((ta0 !i32-vec) (i32-vec-set (i32-vec-set (i32-vec-make 3 0) 0 851969) 1 px15))
+         (tok-a (i32-vec-set ta0 2 65656))
+         ((tb0 !i32-vec) (i32-vec-set (i32-vec-set (i32-vec-make 3 0) 0 4096) 1 0))
+         (tok-b (i32-vec-set tb0 2 3))
+         (meta (i32-vec-make 16384 -16777216)))
+    (w9-bitbuf-61bit-diff 0 gc tok-a tok-b meta)))
+
+;; Tests Preset-0 EOF OOB regressions (4x3 Neon counterexample & 373x11 Opus counterexample) across presets 0..6.
+(def- w9-p0-eof-oob ((lim c/CodecLimits)) -> bool
+  (let* (;; 4x3 (n = 12): [A, B, C, E, A, B, C, D, A, B, C, D]
+         (pa (fxor 10 (fxor (fxshl 20 8) (fxor (fxshl 30 16) (fxshl 255 24)))))
+         (pb (fxor 40 (fxor (fxshl 50 8) (fxor (fxshl 60 16) (fxshl 255 24)))))
+         (pc (fxor 70 (fxor (fxshl 80 8) (fxor (fxshl 90 16) (fxshl 255 24)))))
+         (pd (fxor 100 (fxor (fxshl 110 8) (fxor (fxshl 120 16) (fxshl 255 24)))))
+         (pe (fxor 130 (fxor (fxshl 140 8) (fxor (fxshl 150 16) (fxshl 255 24)))))
+         ((u0 !u8-vec) (u8-vec-set-u32 (u8-vec-set-u32 (u8-vec-set-u32 (u8-vec-set-u32 (u8-vec-make 48 0) 0 pa) 4 pb) 8 pc) 12 pe))
+         ((u1 !u8-vec) (u8-vec-set-u32 (u8-vec-set-u32 (u8-vec-set-u32 (u8-vec-set-u32 u0 16 pa) 20 pb) 24 pc) 28 pd))
+         (u2 (u8-vec-set-u32 (u8-vec-set-u32 (u8-vec-set-u32 (u8-vec-set-u32 u1 32 pa) 36 pb) 40 pc) 44 pd))
+         (im-4x3 (ok (img/image-make 4 3 4 8 u2)))
+         ;; 373x11 (n = 4103 = 4096 + 2 + 5) constant color
+         (im-373x11 (ok (img/image-make 373 11 4 8 (u8-vec-make (fx* 4103 4) 77))))
+         ;; 4101x1..4105x1 (n = 4096 + 2 + {3..7})
+         (im-4101 (ok (img/image-make 4101 1 4 8 (u8-vec-make (fx* 4101 4) 88))))
+         (im-4105 (ok (img/image-make 4105 1 4 8 (u8-vec-make (fx* 4105 4) 99)))))
+    (and (w9-check-all-presets im-4x3 0 lim)
+         (w9-check-all-presets im-373x11 0 lim)
+         (w9-check-rt im-4101 0 nil t lim)
+         (w9-check-rt im-4101 0 t t lim)
+         (w9-check-rt im-4105 0 nil t lim)
+         (w9-check-rt im-4105 0 t t lim))))
+
+;; Copies k u32 pixels from src-off to dst-off inside an affine !u8-vec.
+(def- w9-copy-px! ((u !u8-vec) (src-px i64) (dst-px i64) (k i64)) -> !u8-vec
+  (if (fx<= k 0)
+    u
+    (let ((v (u8-vec-u32-at u (fxshl src-px 2))))
+      (w9-copy-px! (u8-vec-set-u32 u (fxshl dst-px 2) v) (fx+ src-px 1) (fx+ dst-px 1) (fx- k 1)))))
+
+;; Fills n pixels with non-repeating 12-bit pseudorandom noise (R,G,B in 0..15, A=255) so every tile picks
+;; Predictor mode 0 (residual == pixel) while accidental 2-pixel matches have probability 1/16,777,216.
+(def- w9-fill-noise-u8! ((i i64) (n i64) (st i64) (u !u8-vec)) -> !u8-vec
+  (if (fx>= i n)
+    u
+    (let* ((st1 (w9-lcg st))
+           (r (fxand (fxshr st1 8) 15))
+           (g (fxand (fxshr st1 12) 15))
+           (b (fxand (fxshr st1 16) 15))
+           (px (fxor r (fxor (fxshl g 8) (fxor (fxshl b 16) (fxshl 255 24))))))
+      (w9-fill-noise-u8! (fx+ i 1) n st1 (u8-vec-set-u32 u (fxshl i 2) px)))))
+
+;; Tests 1D distance & ring-wraparound boundary on 1024x1025 (> 1,048,576 px) over a non-repeating noise background:
+;; ONLY the planted 64-pixel copy at d = 1,048,456 can match (proving d = 1,048,456 is emitted and compresses smaller
+;; than the unplanted control), while d = 1,048,457 is rejected for 1D encoding and both round-trip bit-identically.
 (def- w9-1d-dist-boundary () -> bool
   (let* ((w 1024) (h 1025) (n (fx* w h))
-         ((buf !u8-vec) (u8-vec-make (fxshl n 2) 0))
-         ;; Place distinct 4-pixel pattern at pos 0, repeat at pos 1,048,456 (exact max 1D dist),
-         ;; and place a second pattern at pos 10, repeat at pos 1,048,467 (d = 1,048,457, must be rejected for 1D).
-         ((b1 !u8-vec) (u8-vec-set-u32 (u8-vec-set-u32 (u8-vec-set-u32 (u8-vec-set-u32 buf 0 4278255377) 4 4278321186) 8 4278386995) 12 4278452804))
-         (o1 (fxshl 1048456 2))
-         ((b2 !u8-vec) (u8-vec-set-u32 (u8-vec-set-u32 (u8-vec-set-u32 (u8-vec-set-u32 b1 o1 4278255377) (fx+ o1 4) 4278321186) (fx+ o1 8) 4278386995) (fx+ o1 12) 4278452804))
-         ((b3 !u8-vec) (u8-vec-set-u32 (u8-vec-set-u32 b2 40 4278518613) 44 4278584422))
-         (o2 (fxshl 1048467 2))
-         (b4 (u8-vec-set-u32 (u8-vec-set-u32 b3 o2 4278518613) (fx+ o2 4) 4278584422))
-         (im (ok (img/image-make w h 4 8 b4)))
-         (lim (c/codec-default-limits)))
-    (w9-check-rt im 3 nil t lim)))
+         (lim (c/codec-default-limits))
+         (opts (webp/webp-encode-opts 3 nil t 0 0))
+         ;; Control: pure non-repeating noise with ONLY the out-of-range d = 1,048,457 copy planted (pos 1088 -> 1,049,545).
+         ((c0 !u8-vec) (w9-fill-noise-u8! 0 n 13579 (u8-vec-make (fxshl n 2) 0)))
+         (c1 (w9-copy-px! c0 1088 1049545 48))
+         (im-ctrl (ok (img/image-make w h 4 8 c1)))
+         (enc-ctrl (ok (webp/webp-lossless-encode-with-opts im-ctrl opts lim)))
+         ;; Planted: identical noise + 48-pixel copy at exact max 1D distance d = 1,048,456 (pos 1024 -> 1,049,480).
+         ((p0 !u8-vec) (w9-fill-noise-u8! 0 n 13579 (u8-vec-make (fxshl n 2) 0)))
+         ((p1 !u8-vec) (w9-copy-px! p0 1088 1049545 48))
+         (p2 (w9-copy-px! p1 1024 1049480 48))
+         (im-plant (ok (img/image-make w h 4 8 p2)))
+         (enc-plant (ok (webp/webp-lossless-encode-with-opts im-plant opts lim)))
+         (dec-ctrl (ok (webp/webp-lossless-decode-opts enc-ctrl lim)))
+         (dec-plant (ok (webp/webp-lossless-decode-opts enc-plant lim))))
+    (and (img/image-equal? im-ctrl dec-ctrl)
+         (img/image-equal? im-plant dec-plant)
+         (fx< (len enc-plant) (len enc-ctrl)))))
+
+;; Builds a k-color 128x128 palette image.
+(def- w9-mk-pal128 ((k i64) (i i64) (n i64) (out !u8-vec)) -> img/Image
+  (if (fx>= i n)
+    (ok (img/image-make 128 128 4 8 out))
+    (let* ((idx (fxmod (fx+ (fx* (fxshr i 7) 7) (fx* (fxand i 127) 3)) k))
+           (px (fxor (fxand (fx* idx 53) 255)
+                     (fxor (fxshl (fxand (fx* idx 97) 255) 8)
+                           (fxor (fxshl (fxand (fx* idx 149) 255) 16) (fxshl 255 24))))))
+      (w9-mk-pal128 k (fx+ i 1) n (u8-vec-set-u32 out (fxshl i 2) px)))))
+
+;; Tests missing fixtures (256x256 grad/noise, 128x128 2/4/16/256/257 palettes), crows = 2^60-1 chunked round-trip,
+;; peak-mem-ok? 256 MiB / 64 MiB boundaries, 4096x4096 default budget, and LZ77 rejected-probe / work-exhaustion.
+(def- w9-extra-regressions ((lim c/CodecLimits)) -> str
+  (let* ((im-256g (w9-mk-grad 256 256 0 65536 (u8-vec-make 262144 0)))
+         (im-256n (w9-mk-noise 256 256 0 65536 314159 (u8-vec-make 262144 0)))
+         (p2 (w9-mk-pal128 2 0 16384 (u8-vec-make 65536 0)))
+         (p4 (w9-mk-pal128 4 0 16384 (u8-vec-make 65536 0)))
+         (p16 (w9-mk-pal128 16 0 16384 (u8-vec-make 65536 0)))
+         (p256 (w9-mk-pal128 256 0 16384 (u8-vec-make 65536 0)))
+         (p257 (w9-mk-pal128 257 0 16384 (u8-vec-make 65536 0)))
+         ;; Sol W9C-03: chunk-rows = 2^60 - 1 on valid 1x2 chunked Image via legacy webp-lossless-encode!
+         (ch-max (ok (img/image-make-chunked 1 2 4 8 'rgba (vec (u8-vec-make 8 42)) 1152921504606846975)))
+         (ch-ok (img/image-equal? (ok (c/rgba8 ch-max lim))
+                                  (ok (webp/webp-lossless-decode (ok (webp/webp-lossless-encode ch-max))))))
+         ;; Opus M1: Section 4.4 Phase 1..4 peak-memory preflight at exact CodecLimits / 64 MiB str / 256 MiB u8-vec / i32-vec bounds!
+         (lim16 (webp/webp-16mp-limits))
+         (mem-ok (and (we/peak-mem-ok? 16384 1024 16777216 67108864 0 0 67108864 lim16)
+                      (not (we/peak-mem-ok? 16384 1025 16793600 67174400 0 0 67108864 lim16))
+                      (not (we/peak-mem-ok? 16384 1024 16777216 67108864 0 0 67108865 lim16))
+                      (not (we/peak-mem-ok? 16384 4097 67125248 268500992 0 0 67108864 lim16))
+                      (not (we/peak-mem-ok? 16384 8192 134217728 536870912 0 6 67108864 lim16))))
+         ;; 4096x4096 default budget (max-work = 0) under 16 MP limits
+         (im-4k (ok (img/image-make 4096 4096 4 8 (u8-vec-make (fx* 16777216 4) 55))))
+         (ok-4k (match (webp/webp-lossless-encode-opts im-4k t lim16)
+                  ((res/Ok s) (fx> (len s) 20))
+                  ((res/Err _) nil)))
+         ;; Sol W9C-05: two-candidate 4094/4095 rejected-probe & immediate work-exhaustion regression
+         ;; 64x140 (8960 px): block 0 = 0..4095, block 1 = 4096..8191 (differs at +4094, equals at +4095), block 2 = 4500..
+         ((lz0 !u8-vec) (w9-fill-noise-u8! 0 8960 77777 (u8-vec-make (fx* 8960 4) 0)))
+         ((lz1 !u8-vec) (w9-copy-px! lz0 0 4100 4096))
+         ((lz2 !u8-vec) (u8-vec-set-u32 lz1 (fxshl 4094 2) 4278190081))
+         (im-lz (ok (img/image-make 64 140 4 8 lz2)))
+         (lz-rt (w9-check-rt im-lz 3 nil t lim))
+         ;; Tight max-work just above preflight_min (5*n + 14*n = 19*8960 = 170,240) so work exhausts mid-LZ77 cleanly!
+         (lz-exh (match (webp/webp-lossless-encode-with-opts im-lz (webp/webp-encode-opts 3 nil t 0 180000) lim)
+                   ((res/Err e) (equal e "webp: encode work budget exceeded"))
+                   ((res/Ok _) nil))))
+    (cond
+      ((not (and (w9-check-rt im-256g 0 nil t lim) (w9-check-rt im-256g 6 nil t lim))) "256g")
+      ((not (and (w9-check-rt im-256n 0 nil t lim) (w9-check-rt im-256n 6 nil t lim))) "256n")
+      ((not (and (w9-check-rt p2 0 t t lim) (w9-check-rt p4 0 t t lim) (w9-check-rt p16 0 t t lim)
+                 (w9-check-rt p256 0 t t lim) (w9-check-rt p257 0 t t lim) (w9-check-rt p256 6 t t lim))) "pal128")
+      ((not ch-ok) "crows-max")
+      ((not mem-ok) "peak-mem")
+      ((not ok-4k) "4096x4096")
+      ((not (and lz-rt lz-exh)) "lz-reject-work")
+      (t ""))))
 
 ;; Tests Wave 9 W9-C VP8L encoder: holdout corpus across presets 0..6 x exact {t, nil}, 16-bit & CMYK inputs,
 ;; Huffman singletons/CL/repeats, Cross-Color -128/127, Fibonacci-hash goldens, and 1024x1025 1D boundary.
@@ -901,7 +1078,10 @@
       ((not (w9-check-rt im-16g 6 t t lim)) "16g")
       ((not (w9-check-rt im-16ga 2 nil t lim)) "16ga")
       ((not (w9-check-all-presets rle-im 0 lim)) "rle")
+      ((not (w9-bitbuf-tests)) "bitbuf-61bit")
+      ((not (w9-p0-eof-oob lim)) "p0-eof-oob")
       ((not (w9-1d-dist-boundary)) "1d-dist")
+      ((not (equal (w9-extra-regressions lim) "")) (w9-extra-regressions lim))
       (t ""))))
 
 ;; Runs all self-contained cases with a deterministic encoder-byte digest for target parity.
