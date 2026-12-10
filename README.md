@@ -109,7 +109,7 @@ Explore the Alien Stack at a glance: click any pillar icon or link below to jump
       <a href="#9-browser-alienbrowser"><picture><source media="(prefers-color-scheme: dark)" srcset="docs/assets/alien-browser-icon-dark.svg"><source media="(prefers-color-scheme: light)" srcset="docs/assets/alien-browser-icon.svg"><img src="docs/assets/alien-browser-icon.svg" alt="9. Browser (AlienBrowser)" width="48" height="48"></picture></a>
     </td>
     <td valign="middle">
-      <strong><a href="#9-browser-alienbrowser">9. Browser (AlienBrowser)</a></strong> (<a href="docs/ALIEN-BROWSER-GUIDE.md">Guide</a> · <a href="https://alienlang.github.io/alien/browser/">Live Wasm Demo</a>)<br>
+      <strong><a href="#9-browser-alienbrowser">9. Browser (AlienBrowser)</a></strong> (<a href="docs/ALIEN-BROWSER-GUIDE.md">Guide</a> · <a href="https://alienlang.github.io/alien/browser/">Live Wasm Demo</a> · <a href="docs/assets/alien-browser-showcase.gif">Live GIF</a>)<br>
       • An early-stage capability-isolated browser aiming to be the fastest, most secure browser.<br>
       • <strong>98 us</strong> 720p render (2.27x C11, 16.6x V8), <strong>191 us</strong> cold load (<strong>3.3x</strong> faster cold TTFR than Apple WebKit on M4 Pro), <strong>507 KiB</strong> cold Wasm32, <strong>683</strong> public Lean proofs.
     </td>
@@ -1048,6 +1048,11 @@ pub fn read_motd(ctx: os::Appctx) -> os::Osprog {
 
 **AlienBrowser (`lib/browser/`)** is an early-stage, pure-Alien, capability-isolated web and **AML (Alien Markup Language)** browser platform aiming to become the world's fastest, most secure browser.
 It runs across **AlienOS**, native CLI/desktop hosts, **AlienTouch** shared UI, and zero-server `wasm32-web` embedding with zero `!dyn` closures and zero ambient authority.
+
+<p align="center">
+  <img src="docs/assets/alien-browser-showcase.gif" alt="AlienBrowser Obsidian Bioluminescence and Glacial Porcelain live-rendered showcase GIF" width="640"><br>
+  <em>Live-rendered AlienBrowser showcase (Obsidian Bioluminescence dark &amp; Glacial Porcelain light themes, smooth scrolling, real JS-DOM click execution, and Shield Inspector; rendered natively via AlienBrowser's engine with measured render timings in <code>examples/alien_browser/render_showcase_gif.aln</code>).</em>
+</p>
 
 - **End-to-end rendering, cold load & tab isolation ([full benchmarks](bench/browser/README.md)):**
   - **98 us** full-fidelity 720p page render (**10,204 FPS**: **2.27x** C11 `-O3`, **2.85x** Rust `-O3`, **13.5x** Bun JSC, **16.6x** Node V8)

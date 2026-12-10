@@ -10,6 +10,11 @@
 
 **AlienBrowser** (`lib/browser/`) is a pure-Alien, capability-isolated web & AML browser engine designed for **AlienOS** (`lib/os*.aln`), native CLI/desktop hosts, and zero-server `wasm32-web` embedding.
 
+<p align="center">
+  <img src="assets/alien-browser-showcase.gif" alt="AlienBrowser Obsidian Bioluminescence and Glacial Porcelain live-rendered showcase GIF" width="640"><br>
+  <em>Live-rendered AlienBrowser showcase (Obsidian Bioluminescence dark &amp; Glacial Porcelain light themes, smooth scrolling, real JS-DOM click execution, and Shield Inspector; rendered natively via AlienBrowser's engine with measured render timings and verified via <code>examples/alien_browser/render_showcase_gif.aln --check</code>).</em>
+</p>
+
 It runs **two document tiers** over one shared, formally verified security core (`verify_sec.aln` + `verify_sec_theorems.lean`):
 
 1. **Tier 1 (AML-Native, primary):**
