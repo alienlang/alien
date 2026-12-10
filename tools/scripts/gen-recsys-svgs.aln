@@ -1,7 +1,7 @@
 #!/usr/bin/env alien-run
 ;;; tools/scripts/gen-recsys-svgs.aln -- Generates mobile Light/Dark A100/H100 ML/RecSys/Tabular/GBDT SVGs.
 ;;;
-;;; Emits up to 64 responsive Light/Dark panel SVGs under docs/assets/bench/:
+;;; Emits up to 76 responsive Light/Dark panel SVGs under docs/assets/bench/:
 ;;;   - ml-recsys-{1..4} (8, 386x416) from bench/ml/results_a100_recsys.json
 ;;;   - ml-tabular-{1..2} (4, 386x330) from bench/ml/results_a100_tabular.json
 ;;;   - ml-tabular-{3..4} (4, 386x330) from bench/ml/results_a100_recsys_cross.json
@@ -16,6 +16,9 @@
 ;;;   - ml-fp8-quant-{1..2} (4, 386x330) from bench/ml/results_a100_fp8_quant_fused.json
 ;;;   - ml-recsys-ln-{1..2} (4, 386x330) from bench/ml/results_a100_recsys_fused_ln.json
 ;;;   - ml-recsys-hstu-{1..2} (4, 386x330) from bench/ml/results_a100_recsys_hstu.json
+;;;   - ml-adamw-{1..2} (4, 386x330) from bench/ml/results_a100_recsys_adamw_fused.json
+;;;   - ml-swiglu-{1..2} (4, 386x330) from bench/ml/results_a100_fused_swiglu.json
+;;;   - ml-qkv-rope-{1..2} (4, 386x330) from bench/ml/results_a100_fused_qkv_rope.json
 ;;;   - ml-h100-{1..2} (4, 386x330) from bench/ml/results_msl_2xh100_sm90a_oss.json
 ;;; All badge ratios, win/tie/loss counts, and parity labels are derived dynamically from the JSONs.
 
@@ -735,6 +738,145 @@
         (append (bresp/emit-pair bdir "ml-recsys-hstu-1" hp1)
                 (bresp/emit-pair bdir "ml-recsys-hstu-2" hp2))))))
 
+;; Builds 4 Light/Dark 386x330 panel SVGs from bench/ml/results_a100_recsys_adamw_fused.json when present.
+(def- build-adamw-pairs ((root str) (bdir str)) -> (list (pair str str)) (!fs-ro)
+  (let ((apath (sh/path-join root "bench/ml/results_a100_recsys_adamw_fused.json")))
+    (if (not (sh/file-p apath))
+      nil
+      (let* ((src "results_a100_recsys_adamw_fused.json")
+             (am (load-cell-map apath src))
+             (sh-plot (list (pick-cell am src "adamw_bf16_clip_bf16sh_4m" "BF16 4M Clip" "alien_us" "pt_cudagraph_us")
+                            (pick-cell am src "adamw_bf16_clip_bf16sh_16m" "BF16 16M Clip" "alien_us" "pt_cudagraph_us")
+                            (pick-cell am src "adamw_bf16_noclip_bf16sh_16m" "BF16 16M NoClip" "alien_us" "pt_cudagraph_us")
+                            (pick-cell am src "adamw_bf16_clip_bf16sh_40m" "BF16 40M Clip" "alien_us" "pt_cudagraph_us")))
+             (sh-all-cg (cons (pick-cell am src "adamw_f32_clip_bf16sh_16m" "f" "alien_us" "pt_cudagraph_us") sh-plot))
+             (sh-all-eg (list (pick-cell am src "adamw_bf16_clip_bf16sh_4m" "a" "alien_us" "pt_eager_us")
+                              (pick-cell am src "adamw_bf16_clip_bf16sh_16m" "b" "alien_us" "pt_eager_us")
+                              (pick-cell am src "adamw_bf16_noclip_bf16sh_16m" "c" "alien_us" "pt_eager_us")
+                              (pick-cell am src "adamw_bf16_clip_bf16sh_40m" "d" "alien_us" "pt_eager_us")
+                              (pick-cell am src "adamw_f32_clip_bf16sh_16m" "e" "alien_us" "pt_eager_us")))
+             (fp8-cg (list (pick-cell am src "adamw_bf16_clip_bf16_fp8_16m" "16M BF16+FP8" "alien_us" "pt_cudagraph_us")
+                           (pick-cell am src "adamw_bf16_clip_bf16_fp8_40m" "40M BF16+FP8" "alien_us" "pt_cudagraph_us")
+                           (pick-cell am src "adamw_bf16_clip_bf16_fp8_64m" "64M BF16+FP8" "alien_us" "pt_cudagraph_us")))
+             (fp8-eg (list (pick-cell am src "adamw_bf16_clip_bf16_fp8_16m" "a" "alien_us" "pt_eager_us")
+                           (pick-cell am src "adamw_bf16_clip_bf16_fp8_40m" "b" "alien_us" "pt_eager_us")
+                           (pick-cell am src "adamw_bf16_clip_bf16_fp8_64m" "c" "alien_us" "pt_eager_us")))
+             (ss-cg (rows-stats sh-all-cg 0.0 0.0 0 0 0))
+             (ss-eg (rows-stats sh-all-eg 0.0 0.0 0 0 0))
+             (sf-cg (rows-stats fp8-cg 0.0 0.0 0 0 0))
+             (sf-eg (rows-stats fp8-eg 0.0 0.0 0 0 0))
+             (leg "Teal: Alien-ML · Amber: PyTorch 2.8 CG")
+             (p1 (render-panel-u
+                   "A100-40GB: AdamW BF16 (us)"
+                   "Alien-ML fused multi-tensor AdamW + grad-clip + BF16 shadow vs PyTorch 2.8 fused AdamW CG."
+                   leg "Lower is better (median us; 5 configs)" "us" sh-plot
+                   (cat (fmt-x (at ss-cg 0)) "-" (fmt-x (at ss-cg 1)) " vs PT CG (" (fmt-wtl ss-cg) ")")
+                   (cat (fmt-x (at ss-eg 0)) "-" (fmt-x (at ss-eg 1)) " vs PT Eager (" (fmt-wtl ss-eg) ")")
+                   330 44.5))
+             (p2 (render-panel-h
+                   "A100-40GB: AdamW BF16+FP8 (us)"
+                   "Alien-ML fused multi-tensor AdamW + dual BF16/FP8 shadow vs PyTorch 2.8 fused AdamW CG."
+                   leg fp8-cg
+                   (cat (fmt-x (at sf-cg 0)) "-" (fmt-x (at sf-cg 1)) " vs PT CG (" (fmt-wtl sf-cg) ")")
+                   (cat (fmt-x (at sf-eg 0)) "-" (fmt-x (at sf-eg 1)) " vs PT Eager (" (fmt-wtl sf-eg) ")")
+                   330 44.5)))
+        (append (bresp/emit-pair bdir "ml-adamw-1" p1)
+                (bresp/emit-pair bdir "ml-adamw-2" p2))))))
+
+;; Builds 4 Light/Dark 386x330 panel SVGs from bench/ml/results_a100_fused_swiglu.json when present.
+(def- build-swiglu-pairs ((root str) (bdir str)) -> (list (pair str str)) (!fs-ro)
+  (let ((spath (sh/path-join root "bench/ml/results_a100_fused_swiglu.json")))
+    (if (not (sh/file-p spath))
+      nil
+      (let* ((src "results_a100_fused_swiglu.json")
+             (sm (load-cell-map spath src))
+             (fwd-cg (list (pick-cell sm src "swiglu_bf16_pk_4096x2048_fwd" "SwiGLU 4Kx2K" "alien_us" "pt_cudagraph_us")
+                           (pick-cell sm src "swiglu_bf16_pk_4096x4096_fwd" "SwiGLU 4Kx4K" "alien_us" "pt_cudagraph_us")
+                           (pick-cell sm src "swiglu_bf16_pk_bias_8192x4096_fwd" "SwiGLU+B 8Kx4K" "alien_us" "pt_cudagraph_us")
+                           (pick-cell sm src "geglu_bf16_pk_bias_4096x4096_fwd" "GeGLU+B 4Kx4K" "alien_us" "pt_cudagraph_us")))
+             (fwd-eg (list (pick-cell sm src "swiglu_bf16_pk_4096x2048_fwd" "a" "alien_us" "pt_eager_us")
+                           (pick-cell sm src "swiglu_bf16_pk_4096x4096_fwd" "b" "alien_us" "pt_eager_us")
+                           (pick-cell sm src "swiglu_bf16_pk_bias_8192x4096_fwd" "c" "alien_us" "pt_eager_us")
+                           (pick-cell sm src "geglu_bf16_pk_bias_4096x4096_fwd" "d" "alien_us" "pt_eager_us")))
+             (trn-cg (list (pick-cell sm src "swiglu_bf16_pk_4096x2048_train" "SwiGLU 4Kx2K" "alien_us" "pt_cudagraph_us")
+                           (pick-cell sm src "swiglu_bf16_pk_4096x4096_train" "SwiGLU 4Kx4K" "alien_us" "pt_cudagraph_us")
+                           (pick-cell sm src "swiglu_bf16_pk_bias_8192x4096_train" "SwiGLU+B 8Kx4K" "alien_us" "pt_cudagraph_us")
+                           (pick-cell sm src "geglu_bf16_pk_bias_4096x4096_train" "GeGLU+B 4Kx4K" "alien_us" "pt_cudagraph_us")))
+             (trn-eg (list (pick-cell sm src "swiglu_bf16_pk_4096x2048_train" "a" "alien_us" "pt_eager_us")
+                           (pick-cell sm src "swiglu_bf16_pk_4096x4096_train" "b" "alien_us" "pt_eager_us")
+                           (pick-cell sm src "swiglu_bf16_pk_bias_8192x4096_train" "c" "alien_us" "pt_eager_us")
+                           (pick-cell sm src "geglu_bf16_pk_bias_4096x4096_train" "d" "alien_us" "pt_eager_us")))
+             (sf-cg (rows-stats fwd-cg 0.0 0.0 0 0 0))
+             (sf-eg (rows-stats fwd-eg 0.0 0.0 0 0 0))
+             (st-cg (rows-stats trn-cg 0.0 0.0 0 0 0))
+             (st-eg (rows-stats trn-eg 0.0 0.0 0 0 0))
+             (leg "Teal: Alien-ML · Amber: PyTorch 2.8 CG")
+             (p1 (render-panel-h
+                   "A100-40GB: SwiGLU Fwd (us)"
+                   "Alien-ML fused SwiGLU/GeGLU forward vs PyTorch 2.8 Manual CUDAGraph."
+                   leg fwd-cg
+                   (cat (fmt-x (at sf-cg 0)) "-" (fmt-x (at sf-cg 1)) " vs PT CG (" (fmt-wtl sf-cg) ")")
+                   (cat (fmt-x (at sf-eg 0)) "-" (fmt-x (at sf-eg 1)) " vs PT Eager (" (fmt-wtl sf-eg) ")")
+                   330 44.5))
+             (p2 (render-panel-h
+                   "A100-40GB: SwiGLU Train (us)"
+                   "Alien-ML fused SwiGLU/GeGLU fwd+bwd+bias training vs PyTorch 2.8 Manual CUDAGraph."
+                   leg trn-cg
+                   (cat (fmt-x (at st-cg 0)) "-" (fmt-x (at st-cg 1)) " vs PT CG (" (fmt-wtl st-cg) ")")
+                   (cat (fmt-x (at st-eg 0)) "-" (fmt-x (at st-eg 1)) " vs PT Eager (" (fmt-wtl st-eg) ")")
+                   330 44.5)))
+        (append (bresp/emit-pair bdir "ml-swiglu-1" p1)
+                (bresp/emit-pair bdir "ml-swiglu-2" p2))))))
+
+;; Builds 4 Light/Dark 386x330 panel SVGs from bench/ml/results_a100_fused_qkv_rope.json when present.
+(def- build-qkv-rope-pairs ((root str) (bdir str)) -> (list (pair str str)) (!fs-ro)
+  (let ((qpath (sh/path-join root "bench/ml/results_a100_fused_qkv_rope.json")))
+    (if (not (sh/file-p qpath))
+      nil
+      (let* ((src "results_a100_fused_qkv_rope.json")
+             (qm (load-cell-map qpath src))
+             (fwd-plot (list (pick-cell qm src "llama3_8b_n4096_hnd_fwd" "Llama3 N4K" "alien_us" "pt_cudagraph_us")
+                             (pick-cell qm src "recsys_n8192_qkn_hnd_fwd" "RecSys N8K QKN" "alien_us" "pt_cudagraph_us")
+                             (pick-cell qm src "qwen3_8b_n8192_qkn_hnd_fwd" "Qwen3 N8K QKN" "alien_us" "pt_cudagraph_us")
+                             (pick-cell qm src "gemma3_n4096_qkn_d256_hnd_fwd" "Gemma3 D256" "alien_us" "pt_cudagraph_us")))
+             (fwd-all-cg (cons (pick-cell qm src "qwen3_8b_n4096_qkn_hnd_fwd" "q" "alien_us" "pt_cudagraph_us") fwd-plot))
+             (fwd-all-eg (list (pick-cell qm src "llama3_8b_n4096_hnd_fwd" "a" "alien_us" "pt_eager_us")
+                               (pick-cell qm src "recsys_n8192_qkn_hnd_fwd" "b" "alien_us" "pt_eager_us")
+                               (pick-cell qm src "qwen3_8b_n4096_qkn_hnd_fwd" "c" "alien_us" "pt_eager_us")
+                               (pick-cell qm src "qwen3_8b_n8192_qkn_hnd_fwd" "d" "alien_us" "pt_eager_us")
+                               (pick-cell qm src "gemma3_n4096_qkn_d256_hnd_fwd" "e" "alien_us" "pt_eager_us")))
+             (trn-plot (list (pick-cell qm src "llama3_8b_n4096_hnd_train" "Llama3 N4K" "alien_us" "pt_cudagraph_us")
+                             (pick-cell qm src "recsys_n8192_qkn_hnd_train" "RecSys N8K QKN" "alien_us" "pt_cudagraph_us")
+                             (pick-cell qm src "qwen3_8b_n8192_qkn_hnd_train" "Qwen3 N8K QKN" "alien_us" "pt_cudagraph_us")
+                             (pick-cell qm src "gemma3_n4096_qkn_d256_hnd_train" "Gemma3 D256" "alien_us" "pt_cudagraph_us")))
+             (trn-all-cg (cons (pick-cell qm src "qwen3_8b_n4096_qkn_hnd_train" "q" "alien_us" "pt_cudagraph_us") trn-plot))
+             (trn-all-eg (list (pick-cell qm src "llama3_8b_n4096_hnd_train" "a" "alien_us" "pt_eager_us")
+                               (pick-cell qm src "recsys_n8192_qkn_hnd_train" "b" "alien_us" "pt_eager_us")
+                               (pick-cell qm src "qwen3_8b_n4096_qkn_hnd_train" "c" "alien_us" "pt_eager_us")
+                               (pick-cell qm src "qwen3_8b_n8192_qkn_hnd_train" "d" "alien_us" "pt_eager_us")
+                               (pick-cell qm src "gemma3_n4096_qkn_d256_hnd_train" "e" "alien_us" "pt_eager_us")))
+             (sf-cg (rows-stats fwd-all-cg 0.0 0.0 0 0 0))
+             (sf-eg (rows-stats fwd-all-eg 0.0 0.0 0 0 0))
+             (st-cg (rows-stats trn-all-cg 0.0 0.0 0 0 0))
+             (st-eg (rows-stats trn-all-eg 0.0 0.0 0 0 0))
+             (leg "Teal: Alien-ML · Amber: PyTorch 2.8 CG")
+             (p1 (render-panel-u
+                   "A100-40GB: QKV+RoPE Fwd (us)"
+                   "Alien-ML fused QKV-split + QK-Norm + RoPE forward vs PyTorch 2.8 Manual CUDAGraph."
+                   leg "Lower is better (median us; 5 configs)" "us" fwd-plot
+                   (cat (fmt-x (at sf-cg 0)) "-" (fmt-x (at sf-cg 1)) " vs PT CG (" (fmt-wtl sf-cg) ")")
+                   (cat (fmt-x (at sf-eg 0)) "-" (fmt-x (at sf-eg 1)) " vs PT Eager (" (fmt-wtl sf-eg) ")")
+                   330 44.5))
+             (p2 (render-panel-u
+                   "A100-40GB: QKV+RoPE Train (us)"
+                   "Alien-ML fused QKV-split + QK-Norm + RoPE training vs PyTorch 2.8 Manual CUDAGraph."
+                   leg "Lower is better (median us; 5 configs)" "us" trn-plot
+                   (cat (fmt-x (at st-cg 0)) "-" (fmt-x (at st-cg 1)) " vs PT CG (" (fmt-wtl st-cg) ")")
+                   (cat (fmt-x (at st-eg 0)) "-" (fmt-x (at st-eg 1)) " vs PT Eager (" (fmt-wtl st-eg) ")")
+                   330 44.5)))
+        (append (bresp/emit-pair bdir "ml-qkv-rope-1" p1)
+                (bresp/emit-pair bdir "ml-qkv-rope-2" p2))))))
+
 ;; Reads a top-level JSON object map from path, failing closed on parse error or non-object root.
 (def- load-json-obj ((path str) (src str)) -> (map str any) (!fs-ro)
   (let ((dec (j/decode (read-file path))))
@@ -952,7 +1094,7 @@
                         (append (bresp/emit-pair bdir "ml-recsys-3" p3)
                                 (bresp/emit-pair bdir "ml-recsys-4" p4))))))))
 
-;; Reads A100/H100 ML/RecSys/Tabular/GBDT JSONs and writes (or --check verifies) up to 64 SVGs.
+;; Reads A100/H100 ML/RecSys/Tabular/GBDT JSONs and writes (or --check verifies) up to 76 SVGs.
 (def xa-cli-main () -> i64 (!io !fs !fs-ro)
   (let* ((argv (sys-argv))
          (check-p (has-flag-p "--check" argv))
@@ -972,7 +1114,10 @@
                                                                                                         (append (build-fp8-pairs root bdir)
                                                                                                                 (append (build-ln-pairs root bdir)
                                                                                                                         (append (build-hstu-pairs root bdir)
-                                                                                                                                (build-h100-pairs root bdir))))))))))))))))
+                                                                                                                                (append (build-adamw-pairs root bdir)
+                                                                                                                                        (append (build-swiglu-pairs root bdir)
+                                                                                                                                                (append (build-qkv-rope-pairs root bdir)
+                                                                                                                                                        (build-h100-pairs root bdir)))))))))))))))))))
          (ntot (len pairs)))
     (sync-all! pairs check-p)
     (print (if check-p
