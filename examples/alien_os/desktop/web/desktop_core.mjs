@@ -39,7 +39,7 @@ export function qualifyView(view) {
   const dprExact = Number.isFinite(backingW) && Number.isFinite(backingH) && backingW > 0 && backingH > 0 &&
     Number.isFinite(cssW) && Number.isFinite(cssH) && cssW > 0 && cssH > 0 &&
     Math.round(cssW * dpr) === backingW && Math.round(cssH * dpr) === backingH;
-  return Boolean(view.visible && view.top && !view.opener && view.inViewport && view.inStage !== false && view.identityTransform && dprExact);
+  return Boolean(view.visible && view.top && !view.opener && view.inViewport && view.inStage !== false && view.identityTransform && view.panelOccluded !== true && dprExact);
 }
 
 // OPFS persistence adapter for AlienFiles with graceful in-memory fallback and strict framed_ro fencing.
@@ -93,8 +93,10 @@ export class WasmDesktopKernel {
   #nextBindGen = 1;
   #uiFenceGen = 1;
   #liveOk = false;
-  constructor(instance) {
+  constructor(instance, opts = {}) {
     this.instance = instance; this.e = instance.exports; this._lastNowMs = 0; this._lastAuthGen = 1;
+    this.wasmModule = opts.wasmModule || null;
+    this.wasmBytes = opts.wasmBytes || null;
     this.onFence = null;
     if (typeof this.e.alien_lib_init === 'function') this.e.alien_lib_init();
   }
@@ -106,7 +108,15 @@ export class WasmDesktopKernel {
     const bytes = wasmBytes instanceof Uint8Array ? wasmBytes : new Uint8Array(wasmBytes);
     const mod = await WebAssembly.compile(bytes);
     if (WebAssembly.Module.imports(mod).length !== 0) throw new Error('ERR_CORRUPT: desktop kernel wasm must have zero imports');
-    return new WasmDesktopKernel(await WebAssembly.instantiate(mod, {}));
+    return new WasmDesktopKernel(await WebAssembly.instantiate(mod, {}), { wasmModule: mod, wasmBytes: bytes.slice() });
+  }
+
+  async cloneIsolated() {
+    if (this.wasmModule) {
+      return new WasmDesktopKernel(await WebAssembly.instantiate(this.wasmModule, {}), { wasmModule: this.wasmModule, wasmBytes: this.wasmBytes });
+    }
+    if (this.wasmBytes) return WasmDesktopKernel.fromBytes(this.wasmBytes);
+    throw new Error('ERR_STATE: kernel wasmModule/wasmBytes unavailable for isolated clone');
   }
 
   _allocBytes(bytes) {
@@ -322,11 +332,12 @@ export class PresentationGate {
     const inds = indsOk ? frame.indicators.slice() : [];
     const missingInd = !indsOk || [...this.requiredIndicators].some((ind) => !inds.includes(ind));
     const slotBusy = this.activeDrawId !== 0 && this.pendingDraws.has(this.activeDrawId) && !this.pendingDraws.get(this.activeDrawId).settled;
+    const panelOccluded = Boolean(viewSnap && viewSnap.panelOccluded === true);
     const allowed = frame.authorityGen === this.authorityGen && frame.frameClass === this.permittedClass &&
-      isSafeInt(frame.submissionId) && frame.submissionId > hwm && frame.stripVerified === true && !missingInd && !slotBusy;
+      isSafeInt(frame.submissionId) && frame.submissionId > hwm && frame.stripVerified === true && !missingInd && !slotBusy && !panelOccluded;
     if (!allowed) {
       this.rejectedCount++;
-      const reason = !frame.stripVerified ? 'STRIP_UNVERIFIED' : missingInd ? 'MISSING_INDICATOR' : slotBusy ? 'SLOT_BUSY' : 'RETIRED';
+      const reason = panelOccluded ? 'PANEL_OCCLUDED' : !frame.stripVerified ? 'STRIP_UNVERIFIED' : missingInd ? 'MISSING_INDICATOR' : slotBusy ? 'SLOT_BUSY' : 'RETIRED';
       this.pendingDraws.set(drawId, { drawId, authGen: frame.authorityGen, frameClass: frame.frameClass, subId: frame.submissionId, indicators: inds, written: false, settled: false, retiredByTakeover: false, viewSnap });
       return { drawId, written: false, reason };
     }
@@ -385,7 +396,7 @@ export class InputNormalizer {
   measureView(view) {
     const bw = view.backingW !== undefined ? view.backingW : view.w, bh = view.backingH !== undefined ? view.backingH : view.h;
     const cw = view.cssW !== undefined ? view.cssW : bw, ch = view.cssH !== undefined ? view.cssH : bh;
-    const sig = `${view.visible ? 1 : 0}|${view.w}x${view.h}|${bw}x${bh}|${cw}x${ch}|${view.dpr}|${view.ox},${view.oy}|${view.top ? 1 : 0}|${view.opener ? 1 : 0}|${view.inViewport ? 1 : 0}|${view.inStage !== false ? 1 : 0}|${view.identityTransform ? 1 : 0}`;
+    const sig = `${view.visible ? 1 : 0}|${view.w}x${view.h}|${bw}x${bh}|${cw}x${ch}|${view.dpr}|${view.ox},${view.oy}|${view.top ? 1 : 0}|${view.opener ? 1 : 0}|${view.inViewport ? 1 : 0}|${view.inStage !== false ? 1 : 0}|${view.identityTransform ? 1 : 0}|${view.panelOccluded ? 1 : 0}`;
     if (this.lastViewSig && sig !== this.lastViewSig) this.viewEpoch++;
     this.lastViewSig = sig;
     return { viewEpoch: this.viewEpoch, sig, qualified: qualifyView(view) };
@@ -434,7 +445,7 @@ export class InputNormalizer {
     if ((isSak || isSakMenu) && typeof ev.preventDefault === 'function') ev.preventDefault();
     if (ev.type === 'keydown') this.heldKeys.add(ev.code || ev.key);
     if (ev.type === 'keyup') this.heldKeys.delete(ev.code || ev.key);
-    const rec = { kind: isSak ? 'SAK' : (ev.type === 'keydown' ? 'KEY-DOWN' : 'KEY-UP'), sakMenu: isSakMenu, code: ev.code || '', key: ev.key || '', repeat: Boolean(ev.repeat), ime, viewEpoch: vm.viewEpoch, t: typeof ev.timeStamp === 'number' ? ev.timeStamp : 0 };
+    const rec = { kind: isSak ? 'SAK' : (ev.type === 'keydown' ? 'KEY-DOWN' : 'KEY-UP'), sakMenu: isSakMenu, code: ev.code || '', key: ev.key || '', altKey: Boolean(ev.altKey), ctrlKey: Boolean(ev.ctrlKey), shiftKey: Boolean(ev.shiftKey), repeat: Boolean(ev.repeat), ime, viewEpoch: vm.viewEpoch, t: typeof ev.timeStamp === 'number' ? ev.timeStamp : 0 };
     this._pushEvent(rec); return rec;
   }
   onBlur(view) {
@@ -465,10 +476,23 @@ export function measureLiveView(win, doc, canvas, stage) {
   const inVp = rect.width > 0 && rect.height > 0 && rect.left >= -0.5 && rect.top >= -0.5 && rect.right <= vpW + 0.5 && rect.bottom <= vpH + 0.5 && scaleOk;
   const inStage = !srect || (rect.left >= srect.left - 0.5 && rect.top >= srect.top - 0.5 && rect.right <= srect.right + 0.5 && rect.bottom <= srect.bottom + 0.5);
   const tf = typeof getComputedStyle === 'function' ? getComputedStyle(canvas).transform : 'none';
+  let panelOccluded = false;
+  if (doc && typeof doc.querySelectorAll === 'function' && rect.width > 0 && rect.height > 0) {
+    for (const p of doc.querySelectorAll('.lab-panel')) {
+      if (p.hidden) continue;
+      const pr = p.getBoundingClientRect();
+      if (pr.width <= 0 || pr.height <= 0) continue;
+      if (rect.left < pr.right - 0.5 && rect.right > pr.left + 0.5 && rect.top < pr.bottom - 0.5 && rect.bottom > pr.top + 0.5) {
+        panelOccluded = true;
+        break;
+      }
+    }
+  }
   const v = {
     visible: doc.visibilityState === 'visible', w: canvas.width || Math.round(rect.width * dpr), h: canvas.height || Math.round(rect.height * dpr),
     backingW: canvas.width, backingH: canvas.height, cssW: rect.width, cssH: rect.height, dpr, ox: rect.left || 0, oy: rect.top || 0,
     top: !liveFramed, opener: Boolean(win.opener), inViewport: inVp, inStage, identityTransform: !tf || tf === 'none' || tf === 'matrix(1, 0, 0, 1, 0, 0)',
+    panelOccluded,
   };
   return { ...v, qualified: qualifyView(v) };
 }

@@ -184,10 +184,12 @@ export class AlienBrowserV16Bridge {
     const cw = Math.max(160, Math.min(1280, Math.floor(w)));
     const ch = Math.max(120, Math.min(720, Math.floor(h)));
     const needBytes = cw * ch * 4;
-    const src = this._allocStr(preset.aml);
-    const q = this._allocStr(preset.patchQuery);
+    let src = null;
+    let q = null;
     let outPtr = 0;
     try {
+      src = this._allocStr(preset.aml);
+      q = this._allocStr(preset.patchQuery);
       const audit = this._callJsonOut((op, cap) => this.e.slim_audit_aml_json(src.p, BigInt(src.len), op, BigInt(cap)));
       const patch = this._callJsonOut((op, cap) => this.e.slim_patch_and_a11y_json(src.p, BigInt(src.len), q.p, BigInt(q.len), op, BigInt(cap)));
       outPtr = this.e.alien_wasm_alloc(needBytes);
@@ -214,8 +216,8 @@ export class AlienBrowserV16Bridge {
       this.lastError = String(err?.message || err);
       return { ok: false, code: 'ERR_RENDER', error: this.lastError };
     } finally {
-      this.e.alien_wasm_free(src.p);
-      this.e.alien_wasm_free(q.p);
+      if (src?.p) this.e.alien_wasm_free(src.p);
+      if (q?.p) this.e.alien_wasm_free(q.p);
       if (outPtr > 0) this.e.alien_wasm_free(outPtr);
     }
   }
@@ -303,6 +305,7 @@ export function mountBrowserV16Panel(containerEl, shim, bridge, opts = {}) {
     b.disabled = true;
     b.addEventListener('click', (ev) => {
       if (ev.isTrusted !== true) { shim.input.droppedUntrusted++; return; }
+      if (shim.locked || shim.halted || shim.framedRo) return;
       renderSelected(preset.id);
     });
     presetBar.appendChild(b);
@@ -310,6 +313,11 @@ export function mountBrowserV16Panel(containerEl, shim, bridge, opts = {}) {
 
   loadBtn.addEventListener('click', async (ev) => {
     if (ev.isTrusted !== true) { shim.input.droppedUntrusted++; return; }
+    if (shim.locked || shim.halted || shim.framedRo) {
+      statusEl.textContent = 'V16 Load Refused (fail-closed): desktop is locked, halted, or framed read-only.';
+      statusEl.className = 'lab-summary-banner lab-summary-warn';
+      return;
+    }
     statusEl.textContent = 'Fetching & SHA-256 verifying alien_browser_v16.wasm...';
     const lr = await bridge.loadEngine({ manifest: shim.manifest });
     if (!lr.ok) {
