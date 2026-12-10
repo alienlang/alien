@@ -1,4 +1,4 @@
-// [Alien pure view (js) | 203 fns, 0 structs | 21 effectful]
+// [Alien pure view (js) | 206 fns, 0 structs | 21 effectful]
 // integer model: every Alien integer is a BigInt (123n; exact, arbitrary precision); f64 values are Numbers;
 // mixing the two throws TypeError as in Alien. String(x) prints an integer without the n suffix.
 // Alien semantics helpers used below
@@ -68,13 +68,9 @@ function xaQsMinCells() {
   return 128n;
 }
 
-/** Whether images `imgs` (`(qid bytes ncells)`) total 64Ki+ cells, the compiler-sized case `xa-qs-prefault-ir` serves. */
-function xaQsPrefaultP(imgs, n) {
-  if ((imgs === null)) {
-    return al_bool((n >= 65536n));
-  } else {
-    return xaQsPrefaultP(tail(imgs), al_wrap((n + nth(2n, head(imgs)))));
-  }
+/** Whether the global static quote DAG totals 64Ki+ cells, the compiler-sized case `xa-qs-prefault-ir` serves. */
+function xaQsPrefaultP(ncells) {
+  return al_bool((ncells >= 65536n));
 }
 
 /** True for the `__xa_vec_lit` / `__xa_map_lit` heads that make a quoted pair a vector or map literal. */
@@ -120,145 +116,124 @@ function xaQsCellsLoop(stk, n) {
 }
 
 /**
- * True when quoted datum `qv` ships as a lazily fixed static image: an encodable pair of at least
+ * True when quoted datum `qv` ships as a lazily unpacked static image: an encodable pair of at least
  * `xa-qs-min-cells` cells.
  */
 function xaQsStaticP(qv) {
   return (pairp(qv) && al_bool((xaQsCellsLoop([qv], 0n) >= xaQsMinCells())));
 }
 
-/**
- * `(slot-label . descriptor-label)` pairs for the static quotes one function compile added to the quote list `qs`
- * (its entries in front of the pre-compile list `old`).
- */
+/** Static quote slot labels added to the quote list `qs` in front of the pre-compile list `old`. */
 function xaQsNewLbls(qs, old, mod, acc) {
   if (((qs === null) || al_eq(qs, old))) {
     return acc;
   } else {
     const ent = head(qs);
-    return xaQsNewLbls(tail(qs), old, mod, (
-      al_truthy(xaQsStaticP(tail(ent)))
-        ? cons(cons(xaObjSym("xq_", head(ent), mod), xaObjSym("xqd_", head(ent), mod)), acc)
-        : acc
-    ));
+    return xaQsNewLbls(tail(qs), old, mod, (al_truthy(xaQsStaticP(tail(ent))) ? cons(xaObjSym("xq_", head(ent), mod), acc) : acc));
   }
 }
 
-/** Descriptor label paired with static quote slot label `s` in `lbls`, else nil. */
-function xaQsLblDesc(s, lbls) {
+/** True when slot label `s` appears in `lbls`. */
+function xaQsLblInP(s, lbls) {
   if ((lbls === null)) {
     return null;
-  } else if (al_equal(s, head(head(lbls)))) {
-    return tail(head(lbls));
+  } else if (al_equal(s, head(lbls))) {
+    return true;
   } else {
-    return xaQsLblDesc(s, tail(lbls));
+    return xaQsLblInP(s, tail(lbls));
   }
 }
 
-/** Descriptor label of the first static quote slot among an instruction's operands `ops`, else nil. */
-function xaQsInsDesc(ops, lbls) {
+/** True when an instruction's operand list `ops` references any static quote slot in `lbls`. */
+function xaQsInsHasP(ops, lbls) {
   if ((!pairp(ops))) {
     return null;
-  } else if (stringp(head(ops))) {
-    const d = xaQsLblDesc(head(ops), lbls);
-    if ((d === null)) {
-      return xaQsInsDesc(tail(ops), lbls);
-    } else {
-      return d;
-    }
+  } else if ((stringp(head(ops)) && al_truthy(xaQsLblInP(head(ops), lbls)))) {
+    return true;
   } else {
-    return xaQsInsDesc(tail(ops), lbls);
+    return xaQsInsHasP(tail(ops), lbls);
   }
 }
 
 /**
- * Rewrite one function's final IR so every instruction touching a static quote slot first runs
- * `push rdi; lea rdi, [descriptor]; call xa_qs_chk; pop rdi`, which leaves the flags and all registers intact.
+ * Rewrite one function's final IR so every instruction touching a static quote slot first runs `call xa_qs_chk`,
+ * which leaves the flags and all registers intact.
  */
 function xaQsRewriteIr(ir, lbls, acc) {
   if ((ir === null)) {
     return reverse(acc);
   } else {
     const ins = head(ir);
-    const d = (pairp(ins) ? xaQsInsDesc(tail(ins), lbls) : null);
-    return xaQsRewriteIr(tail(ir), lbls, cons(
-      ins,
-      (
-        (d === null)
-          ? acc
-          : cons([19n, 7n], cons([9n, "xa_qs_chk"], cons([15n, 7n, d], cons([18n, 7n], acc))))
-      )
-    ));
+    const hit = (pairp(ins) ? xaQsInsHasP(tail(ins), lbls) : null);
+    return xaQsRewriteIr(tail(ir), lbls, cons(ins, (al_truthy(hit) ? cons([9n, "xa_qs_chk"], acc) : acc)));
   }
 }
 
 /**
- * Shared source-table index for `lbl`, returning #(word nidx back st) with the field word `(index << 3) | tag`;
- * `st` is #(mod src-map src-rev nsrc header-word).
+ * Shared source-table index for `lbl`, returning `(u32-word . st2)` with `(index << 3) | tag`;
+ * `st` is #(mod src-map src-rev nsrc wide-map wide-rev nwide hc-fast hc-slow bytes-rev ncells).
  */
-function xaQsSrcWord(lbl, tag, nidx, back, st) {
+function xaQsSrcWord(lbl, tag, st) {
   const hit = xaSbGetVal(lbl, al_at(st, 1n));
   if ((hit === null)) {
     const idx = al_at(st, 3n);
-    return [
-      (al_wrap((idx << 3n)) | tag),
-      nidx,
-      back,
-      [
-        al_at(st, 0n),
-        xaSbPut(lbl, idx, al_at(st, 1n)),
-        cons(lbl, al_at(st, 2n)),
-        al_wrap((idx + 1n)),
-        al_at(st, 4n)
-      ]
-    ];
+    const st1 = mapPut(mapPut(mapPut(st, 1n, xaSbPut(lbl, idx, al_at(st, 1n))), 2n, cons(lbl, al_at(st, 2n))), 3n, al_wrap((idx + 1n)));
+    return cons((al_wrap((idx << 3n)) | tag), st1);
   } else {
-    return [(al_wrap((hit << 3n)) | tag), nidx, back, st];
+    return cons((al_wrap((hit << 3n)) | tag), st);
   }
 }
 
-/**
- * Encode one image field: a pair takes the next cell index (queued on `back`), nil and fixnums are literal words,
- * and other atoms become source placeholders (interning symbols, strings and bignums exactly like
- * `xa-init-preintern-qval`, and adding one eager quote per f64 atom). Returns #(word nidx back st).
- */
-function xaQsEnc(x, nidx, back, st) {
+/** Intern a wide 61-bit fixnum (outside signed 29-bit range) into a deduplicated 8-byte data slot, returning `(word . st)`. */
+// local
+function xaQsWideWord(x, st) {
+  const hit = ((al_at(st, 4n)).get(x) ?? null);
+  if ((!(hit === null))) {
+    return xaQsSrcWord(hit, 2n, st);
+  } else {
+    const wi = al_at(st, 6n);
+    const lbl = xaObjSym("xqw_", wi, al_at(st, 0n));
+    const st1 = mapPut(mapPut(mapPut(st, 4n, mapPut(al_at(st, 4n), x, lbl)), 5n, cons(cons(lbl, (x * 8n)), al_at(st, 5n))), 6n, al_wrap((wi + 1n)));
+    return xaQsSrcWord(lbl, 2n, st1);
+  }
+}
+
+/** Encode one non-pair atom into a 32-bit compact DAG field word (`0..2^32-1`), interning symbols/strings/bignums/f64s. */
+function xaQsEncAtom(x, st) {
   if ((x === null)) {
-    return [7n, nidx, back, st];
-  } else if (pairp(x)) {
-    return [al_wrap((al_wrap((nidx * 24n)) + 1n)), al_wrap((nidx + 1n)), cons(x, back), st];
+    return cons(7n, st);
   } else if (f64p(x)) {
     const pr = xaCmodAddQuote(x, al_at(st, 0n));
-    return xaQsSrcWord(xaObjSym("xq_", head(pr), tail(pr)), 2n, nidx, back, mapPut(st, 0n, tail(pr)));
+    return xaQsSrcWord(xaObjSym("xq_", head(pr), tail(pr)), 2n, mapPut(st, 0n, tail(pr)));
   } else if (numberp(x)) {
-    if (al_truthy(xaFixnumFits(x))) {
-      return [(x * 8n), nidx, back, st];
+    if (((x >= -268435456n) && (x <= 268435455n))) {
+      const w0 = al_wrap((x * 8n));
+      return cons(((w0 < 0n) ? (w0 + 4294967296n) : w0), st);
+    } else if (al_truthy(xaFixnumFits(x))) {
+      return xaQsWideWord(x, st);
     } else {
       const pr = xaCmodInternBig(al_str(x), al_at(st, 0n));
-      return xaQsSrcWord(xaObjSym("xbig_", head(pr), tail(pr)), 2n, nidx, back, mapPut(st, 0n, tail(pr)));
+      return xaQsSrcWord(xaObjSym("xbig_", head(pr), tail(pr)), 2n, mapPut(st, 0n, tail(pr)));
     }
   } else if (stringp(x)) {
     if ((al_len(x) === 0n)) {
-      return xaQsSrcWord("rt_val_empty_str", 2n, nidx, back, st);
+      return xaQsSrcWord("rt_val_empty_str", 2n, st);
     } else {
       const pr = xaCmodInternStr(x, al_at(st, 0n));
-      return xaQsSrcWord(xaObjSym("xstr_", head(pr), tail(pr)), 4n, nidx, back, mapPut(st, 0n, tail(pr)));
+      return xaQsSrcWord(xaObjSym("xstr_", head(pr), tail(pr)), 4n, mapPut(st, 0n, tail(pr)));
     }
   } else {
     const low = stringDowncase(al_str(x));
     if (al_equal(low, "t")) {
-      return xaQsSrcWord("rt_val_t", 2n, nidx, back, st);
+      return xaQsSrcWord("rt_val_t", 2n, st);
     } else {
       const pr = xaCmodInternSym(low, al_at(st, 0n));
-      return xaQsSrcWord(xaObjSym("xsym_", head(pr), tail(pr)), 2n, nidx, back, mapPut(st, 0n, tail(pr)));
+      return xaQsSrcWord(xaObjSym("xsym_", head(pr), tail(pr)), 2n, mapPut(st, 0n, tail(pr)));
     }
   }
 }
 
-/**
- * Little-endian 8-byte image word for `w`; a tagged fixnum word may leave the fixnum range, so wide values are
- * split into two's-complement 32-bit halves exactly like `xa-push-u64-raw`.
- */
+/** Little-endian 8-byte image word for wide fixnum `w` (may exceed fixnum range, split into two 32-bit halves). */
 function xaQsWordBytes(w) {
   if (((w >= -1152921504606846976n) && (w <= 1152921504606846975n))) {
     return bytesU64(w);
@@ -269,35 +244,72 @@ function xaQsWordBytes(w) {
   }
 }
 
-/**
- * Emit image cells in index order from the FIFO `front` / `back` (back reversed) of queued pairs, returning
- * #(reversed-8-byte-words next-cell-index st); each cell is the pair header word, its car and its cdr.
- */
-function xaQsImgLoop(front, back, nidx, acc, st) {
-  if (pairp(front)) {
-    const p = head(front);
-    const rc = xaQsEnc(head(p), nidx, back, st);
-    const rd = xaQsEnc(tail(p), al_at(rc, 1n), al_at(rc, 2n), al_at(rc, 3n));
-    const st2 = al_at(rd, 3n);
-    return xaQsImgLoop(tail(front), al_at(rd, 2n), al_at(rd, 1n), cons(xaQsWordBytes(al_at(rd, 0n)), cons(xaQsWordBytes(al_at(rc, 0n)), cons(al_at(st2, 4n), acc))), st2);
-  } else if (pairp(back)) {
-    return xaQsImgLoop(reverse(back), null, nidx, acc, st);
+/** Append packed 8-byte little-endian `[car-w LE32][cdr-w LE32]` onto reversed chunk list `acc`. */
+// local
+function xaQsPushCell(carW, cdrW, acc) {
+  if ((cdrW < 268435456n)) {
+    return cons(bytesU64((carW | al_wrap((cdrW << 32n)))), acc);
   } else {
-    return [acc, nidx, st];
+    return cons(bytesU32(cdrW), cons(bytesU32(carW), acc));
   }
 }
 
-/**
- * Encode every static quote of `sq` (`(qid . datum)` entries in emission order, root pair at cell 0), returning
- * #(image-records st) with forward `(qid bytes ncells)` records.
- */
-function xaQsImagesLoop(sq, acc, st) {
+/** Hash-cons one pair `(car-w, cdr-w)` into the global DAG in `st`, returning `(cell-field-word . st2)`. */
+// local
+function xaQsInternPair(carW, cdrW, st) {
+  const fastP = (al_bool((carW < 1073741824n)) && al_bool((cdrW < 1073741824n)));
+  const k = (al_truthy(fastP) ? (al_wrap((carW << 30n)) | cdrW) : ((carW * 4294967296n) + cdrW));
+  const slot = (al_truthy(fastP) ? 7n : 8n);
+  const tbl = al_at(st, slot);
+  const hit = (tbl.get(k) ?? null);
+  if ((!(hit === null))) {
+    return cons((al_wrap((hit << 3n)) | 1n), st);
+  } else {
+    const idx = al_at(st, 10n);
+    const _chk = (
+      (idx >= 536870912n)
+        ? (() => { throw new Error("xa-qs-intern-pair: DAG cell index overflow"); })()
+        : null
+    );
+    const b1 = xaQsPushCell(carW, cdrW, al_at(st, 9n));
+    const st1 = mapPut(mapPut(mapPut(st, slot, mapPut(tbl, k, idx)), 9n, b1), 10n, al_wrap((idx + 1n)));
+    return cons((al_wrap((idx << 3n)) | 1n), st1);
+  }
+}
+
+/** Bottom-up iterative postorder hash-consing of one quoted datum into the global DAG; returns `(root-idx . st2)`. */
+// local
+function xaQsHcLoop(stk, wStk, st) {
+  if ((stk === null)) {
+    return cons((head(wStk) >> 3n), st);
+  } else {
+    const top = head(stk);
+    const rem = tail(stk);
+    if ((head(top) === 0n)) {
+      const x = tail(top);
+      if (pairp(x)) {
+        return xaQsHcLoop(cons(cons(0n, head(x)), cons(cons(0n, tail(x)), cons(cons(1n, null), rem))), wStk, st);
+      } else {
+        const r = xaQsEncAtom(x, st);
+        return xaQsHcLoop(rem, cons(head(r), wStk), tail(r));
+      }
+    } else {
+      const cdrW = head(wStk);
+      const carW = head(tail(wStk));
+      const r = xaQsInternPair(carW, cdrW, st);
+      return xaQsHcLoop(rem, cons(head(r), tail(tail(wStk))), tail(r));
+    }
+  }
+}
+
+/** Hash-cons every static quote of `sq` (`(qid . datum)` entries) into one shared DAG; returns `#(roots-fwd st)`. */
+function xaQsImagesLoop(sq, rootsRev, st) {
   if ((sq === null)) {
-    return [reverse(acc), st];
+    return [reverse(rootsRev), st];
   } else {
     const ent = head(sq);
-    const r = xaQsImgLoop([tail(ent)], null, 1n, null, st);
-    return xaQsImagesLoop(tail(sq), cons([head(ent), bytesConcat(reverse(al_at(r, 0n))), al_at(r, 1n)], acc), al_at(r, 2n));
+    const r = xaQsHcLoop([cons(0n, tail(ent))], null, st);
+    return xaQsImagesLoop(tail(sq), cons(cons(head(ent), head(r)), rootsRev), tail(r));
   }
 }
 
@@ -312,53 +324,49 @@ function xaQsStaticQuos(rquos, acc) {
   }
 }
 
-/** True when quote id `qid` belongs to one of the static entries `sq`. */
-function xaQsQidInP(qid, sq) {
+/** Build a map of static quote IDs for O(1) filtering in `xa-qs-eager-quos`. */
+// local
+function xaQsQidSet(sq, m) {
   if ((sq === null)) {
-    return null;
-  } else if (al_equal(qid, head(head(sq)))) {
-    return true;
+    return m;
   } else {
-    return xaQsQidInP(qid, tail(sq));
+    return xaQsQidSet(tail(sq), mapPut(m, head(head(sq)), true));
   }
 }
 
-/** The emission-ordered quote list `rquos` without the static entries `sq`: the quotes `xa_init_program` builds. */
-function xaQsEagerQuos(rquos, sq, acc) {
+/** The emission-ordered quote list `rquos` without the static entries in `sq-m`: the quotes `xa_init_program` builds. */
+function xaQsEagerQuos(rquos, sqM, acc) {
   if ((rquos === null)) {
     return reverse(acc);
-  } else if (al_truthy(xaQsQidInP(head(head(rquos)), sq))) {
-    return xaQsEagerQuos(tail(rquos), sq, acc);
+  } else if (sqM.has(head(head(rquos)))) {
+    return xaQsEagerQuos(tail(rquos), sqM, acc);
   } else {
-    return xaQsEagerQuos(tail(rquos), sq, cons(head(rquos), acc));
+    return xaQsEagerQuos(tail(rquos), sqM, cons(head(rquos), acc));
   }
 }
 
-/** Prepend the 8-aligned image records of `imgs` onto the reversed data accumulator `acc`. */
-function xaQsImgItems(imgs, mod, acc) {
-  if ((imgs === null)) {
+/** Prepend wide-fixnum 8-byte data slots onto reversed data accumulator `acc`. */
+// local
+function xaQsWideItems(ws, acc) {
+  if ((ws === null)) {
     return acc;
   } else {
-    const im = head(imgs);
-    return xaQsImgItems(tail(imgs), mod, cons([48n, nth(1n, im)], cons([0n, xaObjSym("xqi_", head(im), mod)], cons([50n], acc))));
+    const w = head(ws);
+    return xaQsWideItems(tail(ws), cons([48n, xaQsWordBytes(tail(w))], cons([0n, head(w)], acc)));
   }
 }
 
-/** Prepend one 40-byte descriptor per image (flag, spin lock, image address, cell count, quote slot address). */
-function xaQsDescItems(imgs, mod, acc) {
-  if ((imgs === null)) {
+/** Prepend `(root-byte-off+1, &xq_<qid>)` pairs for each static quote onto reversed data accumulator `acc`. */
+// local
+function xaQsRootItems(roots, mod, acc) {
+  if ((roots === null)) {
     return acc;
   } else {
-    const qid = head(head(imgs));
-    return xaQsDescItems(tail(imgs), mod, (() => {
-      const __th_1 = acc;
-      const __th_2 = cons([0n, xaObjSym("xqd_", qid, mod)], __th_1);
-      const __th_3 = cons([46n, 0n], __th_2);
-      const __th_4 = cons([46n, 0n], __th_3);
-      const __th_5 = cons([47n, xaObjSym("xqi_", qid, mod)], __th_4);
-      const __th_6 = cons([46n, nth(2n, head(imgs))], __th_5);
-      return cons([47n, xaObjSym("xq_", qid, mod)], __th_6);
-    })());
+    const r = head(roots);
+    return xaQsRootItems(tail(roots), mod, cons(
+      [47n, xaObjSym("xq_", head(r), mod)],
+      cons([46n, al_wrap((al_wrap((tail(r) * 24n)) + 1n))], acc)
+    ));
   }
 }
 
@@ -372,43 +380,57 @@ function xaQsSrcItems(lbls, acc) {
 }
 
 /**
- * User-data records of the static images (images, descriptors, source table) inside the `xa_qs_lo` / `xa_qs_hi`
- * range the pre-COW helper write-faults, then the helper's state word `xa_qs_pf` (0 off, 1 armed, 2 started).
+ * User-data records for the compact global DAG (`xa_qs_state`, wide fixnums, `xa_qs_src`, `xa_qs_roots`, `xqp_all`)
+ * followed by the 16-aligned `.bss` target buffer `xa_qs_cells` (moved to NOBITS by `xa-rt-bss-split`).
  */
-function xaQsData(imgs, srcs, mod) {
+function xaQsData(roots, wideRev, srcs, packedBytes, ncells, mod) {
+  const bssBytes = (al_wrap((al_wrap((ncells * 24n)) + 15n)) & -16n);
   return reverse(
     (() => {
-      const __th_1 = [[0n, "xa_qs_lo"], [50n]];
-      const __th_2 = xaQsImgItems(imgs, mod, __th_1);
-      const __th_3 = cons([50n], __th_2);
-      const __th_4 = xaQsDescItems(imgs, mod, __th_3);
-      const __th_5 = cons([0n, "xa_qs_src"], __th_4);
-      const __th_6 = xaQsSrcItems(srcs, __th_5);
-      const __th_7 = cons([0n, "xa_qs_hi"], __th_6);
-      const __th_8 = cons([50n], __th_7);
-      const __th_9 = cons([0n, "xa_qs_pf"], __th_8);
-      return cons([46n, 0n], __th_9);
+      const __th_1 = [
+        [46n, bssBytes],
+        [46n, xaListLen(roots)],
+        [46n, ncells],
+        [46n, 0n],
+        [46n, 0n],
+        [46n, 0n],
+        [0n, "xa_qs_state"],
+        [50n]
+      ];
+      const __th_2 = xaQsWideItems(reverse(wideRev), __th_1);
+      const __th_3 = cons([0n, "xa_qs_src"], __th_2);
+      const __th_4 = xaQsSrcItems(srcs, __th_3);
+      const __th_5 = cons([0n, "xa_qs_roots"], __th_4);
+      const __th_6 = xaQsRootItems(roots, mod, __th_5);
+      const __th_7 = cons([0n, "xqp_all"], __th_6);
+      const __th_8 = cons([48n, packedBytes], __th_7);
+      const __th_9 = cons([51n], __th_8);
+      const __th_10 = cons([0n, "xa_qs_cells"], __th_9);
+      return cons([49n, bssBytes], __th_10);
     })()
   );
 }
 
 /**
- * Append one field fix of `xa_qs_fix` for the word at `[rdx+off]` (rsi = image base, r8 = source table): tag 1
- * relocates a cell pointer, tag 2 loads the source slot, tag 4 tags the source string address; other words stay.
+ * Append one field unpack of `xa_qs_fix`: load u32 `[rdi+src-off]`, decode tag 1 (DAG cell), 2 (source slot),
+ * 4 (static string), or sign-extended small fixnum / nil (7), and store the 64-bit value at `[rdx+dst-off]`.
  */
-function xaQsFixFieldIr(off, sfx, acc) {
+function xaQsFixFieldIr(srcOff, dstOff, sfx, acc) {
   const la = (".Lxa_qs_fa" + sfx);
   const lb = (".Lxa_qs_fb" + sfx);
+  const lc = (".Lxa_qs_fc" + sfx);
   const le = (".Lxa_qs_fe" + sfx);
   return xaAsm(
     acc,
-    movRm(0n, 2n, off),
+    movRm32(0n, 7n, srcOff),
     movRr(9n, 0n),
     andRi(9n, 7n),
     cmpRi(9n, 1n),
     jcc("ne", la),
+    shrRi(0n, 3n),
+    imulRri(0n, 0n, 24n),
     addRr(0n, 6n),
-    movMr(2n, off, 0n),
+    addRi(0n, 1n),
     jmp(le),
     label(la),
     cmpRi(9n, 2n),
@@ -416,26 +438,27 @@ function xaQsFixFieldIr(off, sfx, acc) {
     shrRi(0n, 3n),
     movRx64(0n, 8n, 0n),
     movRm(0n, 0n, 0n),
-    movMr(2n, off, 0n),
     jmp(le),
     label(lb),
     cmpRi(9n, 4n),
-    jcc("ne", le),
+    jcc("ne", lc),
     shrRi(0n, 3n),
     movRx64(0n, 8n, 0n),
     addRi(0n, 2n),
-    movMr(2n, off, 0n),
-    label(le)
+    jmp(le),
+    label(lc),
+    shlRi(0n, 32n),
+    sarRi(0n, 32n),
+    label(le),
+    movMr(2n, dstOff, 0n)
   );
 }
 
 /**
- * Raw `xa_qs_chk` / `xa_qs_fix` routines (forward IR). `xa_qs_chk` (rdi = descriptor) returns at once when the
- * descriptor flag is set; otherwise it takes the descriptor's spin lock, runs `xa_qs_fix` unless another thread
- * already did, publishes the flag and unlocks, saving the flags and every register it touches; a slow path that finds
- * the image pre-COW helper armed (`xa_qs_pf` 1) calls rt_w2s_qs_pf_kick, which starts it once (1 -> 2), keeping the
- * thread's multiple-value marker (TC+224) the runtime call resets. `xa_qs_fix` fixes every car and cdr of the image,
- * then stores the tagged root (image + 1) into the quote slot.
+ * Raw `xa_qs_chk` / `xa_qs_fix` routines (forward IR). `xa_qs_chk` returns immediately when `[xa_qs_state]` is set;
+ * otherwise it takes the spin lock at `[xa_qs_state+8]`, optionally kicks `rt_w2s_qs_pf_kick` on `xa_qs_cells`,
+ * runs `xa_qs_fix` to unpack `xqp_all` into `.bss` `xa_qs_cells` and populate all `xq_*` root slots, publishes the
+ * flag and unlocks while preserving flags and every register.
  */
 function xaQsRoutinesIr() {
   const pushfq = bytesByte(156n);
@@ -445,50 +468,57 @@ function xaQsRoutinesIr() {
     label("xa_qs_chk"),
     ascii(pushfq),
     push(0n),
-    movRm(0n, 7n, 0n),
+    movRrip(0n, "xa_qs_state"),
     testRr(0n, 0n),
     jcc("e", ".Lxa_qs_slow"),
     pop(0n),
     ascii(popfq),
     ret(),
     label(".Lxa_qs_slow"),
+    push(3n),
     push(1n),
     push(2n),
     push(6n),
+    push(7n),
     push(8n),
     push(9n),
     push(10n),
     push(11n),
-    movRrip(0n, "xa_qs_pf"),
+    leaRip(3n, "xa_qs_state"),
+    movRm(0n, 3n, 16n),
     cmpRi(0n, 1n),
     jcc("ne", ".Lxa_qs_retry"),
-    push(7n),
     movRgs(0n, 224n),
     push(0n),
-    leaRip(7n, "xa_qs_pf"),
-    leaRip(6n, "xa_qs_lo"),
-    leaRip(2n, "xa_qs_hi"),
+    movRr(3n, 4n),
+    andRi(4n, -16n),
+    leaRip(7n, "xa_qs_state"),
+    addRi(7n, 16n),
+    leaRip(6n, "xa_qs_cells"),
+    movRm(2n, 7n, 24n),
+    addRr(2n, 6n),
     call("rt_w2s_qs_pf_kick"),
+    movRr(4n, 3n),
     pop(0n),
     movGsr(224n, 0n),
-    pop(7n),
+    leaRip(3n, "xa_qs_state"),
     label(".Lxa_qs_retry"),
-    movRm(0n, 7n, 0n),
+    movRm(0n, 3n, 0n),
     testRr(0n, 0n),
     jcc("ne", ".Lxa_qs_out"),
     movRi(0n, 0n),
     movRi(1n, 1n),
-    lockCmpxchgMr(7n, 8n, 1n),
+    lockCmpxchgMr(3n, 8n, 1n),
     jcc("ne", ".Lxa_qs_spin"),
-    movRm(0n, 7n, 0n),
+    movRm(0n, 3n, 0n),
     testRr(0n, 0n),
     jcc("ne", ".Lxa_qs_unlock"),
     call("xa_qs_fix"),
     movRi(0n, 1n),
-    movMr(7n, 0n, 0n),
+    movMr(3n, 0n, 0n),
     label(".Lxa_qs_unlock"),
     movRi(0n, 0n),
-    movMr(7n, 8n, 0n),
+    movMr(3n, 8n, 0n),
     jmp(".Lxa_qs_out"),
     label(".Lxa_qs_spin"),
     pause(),
@@ -498,50 +528,66 @@ function xaQsRoutinesIr() {
     pop(10n),
     pop(9n),
     pop(8n),
+    pop(7n),
     pop(6n),
     pop(2n),
     pop(1n),
+    pop(3n),
     pop(0n),
     ascii(popfq),
     ret(),
     label("xa_qs_fix"),
-    movRm(6n, 7n, 16n),
-    movRm(1n, 7n, 24n),
-    leaRm(2n, 6n, 8n),
+    leaRip(6n, "xa_qs_cells"),
+    movRr(2n, 6n),
+    leaRip(7n, "xqp_all"),
+    movRm(1n, 3n, 24n),
     leaRip(8n, "xa_qs_src"),
+    movRi(11n, 6152n),
     label(".Lxa_qs_cell"),
     testRr(1n, 1n),
-    jcc("e", ".Lxa_qs_done")
+    jcc("e", ".Lxa_qs_roots"),
+    movMr(2n, 0n, 11n)
   );
-  const a1 = xaQsFixFieldIr(8n, "d", xaQsFixFieldIr(0n, "a", a0));
+  const a1 = xaQsFixFieldIr(4n, 16n, "d", xaQsFixFieldIr(0n, 8n, "a", a0));
   return reverse(
     xaAsm(
       a1,
+      addRi(7n, 8n),
       addRi(2n, 24n),
       subRi(1n, 1n),
       jmp(".Lxa_qs_cell"),
+      label(".Lxa_qs_roots"),
+      leaRip(7n, "xa_qs_roots"),
+      movRm(1n, 3n, 32n),
+      label(".Lxa_qs_rloop"),
+      testRr(1n, 1n),
+      jcc("e", ".Lxa_qs_done"),
+      movRm(0n, 7n, 0n),
+      addRr(0n, 6n),
+      movRm(9n, 7n, 8n),
+      movMr(9n, 0n, 0n),
+      addRi(7n, 16n),
+      subRi(1n, 1n),
+      jmp(".Lxa_qs_rloop"),
       label(".Lxa_qs_done"),
-      movRm(0n, 7n, 32n),
-      leaRm(9n, 6n, 1n),
-      movMr(0n, 0n, 9n),
       ret()
     )
   );
 }
 
 /**
- * Startup IR run first in `xa_init_program` when static images total 64Ki+ cells (`xa-qs-prefault-p`): it calls
- * rt_w2s_qs_prefault, which prefaults the nursery the small init program first allocates into and arms the image
- * pre-COW helper (`xa_qs_pf`, started at once for a compile run) for the first `xa_qs_chk` slow path, neither for
- * sandbox workers nor under ALIEN_NO_PREFAULT=1.
+ * Startup IR run first in `xa_init_program` when the global DAG has 64Ki+ cells: it calls `rt_w2s_qs_prefault`
+ * over the `.bss` cell buffer `[xa_qs_cells, xa_qs_cells + bss_bytes)`.
  */
 function xaQsPrefaultIr() {
   return reverse(
     xaAsm(
       null,
-      leaRip(7n, "xa_qs_pf"),
-      leaRip(6n, "xa_qs_lo"),
-      leaRip(2n, "xa_qs_hi"),
+      leaRip(7n, "xa_qs_state"),
+      addRi(7n, 16n),
+      leaRip(6n, "xa_qs_cells"),
+      movRm(2n, 7n, 24n),
+      addRr(2n, 6n),
       call("rt_w2s_qs_prefault")
     )
   );
@@ -549,10 +595,8 @@ function xaQsPrefaultIr() {
 
 /**
  * `xa-air-m4b-compile-init-program` for the par-fused M4b paths, whose workers rewrote every static quote slot load
- * (`xa-qs-rewrite-ir`). Returns `((cmod . sst) . qs-data)`: static quotes are left out of `xa_init_program` (their
- * atoms are interned and each f64 atom gets an eager quote), the startup prefault IR and the `xa_qs_*` routines are
- * added, and `qs-data` holds the image records for `xa-air-m4b-user-data-qs`. Without static quotes the result is
- * exactly the plain init program with nil data.
+ * (`xa-qs-rewrite-ir`). Returns `((cmod . sst) . qs-data)`: static quotes are hash-consed into one compact global
+ * DAG unpacked lazily into `.bss` `xa_qs_cells`, while small quotes stay in `xa_init_program`.
  */
 function xaAirM4bCompileInitProgramQs(cmod, topFn, sst) {
   const qmod0 = xaCmodUpd(cmod, _code, null, _cold, null);
@@ -560,15 +604,20 @@ function xaAirM4bCompileInitProgramQs(cmod, topFn, sst) {
   if ((sq === null)) {
     return cons(xaAirM4bInitProgramCore(qmod0, reverse(xaCmodXcmquos(qmod0)), topFn, sst, null), null);
   } else {
-    const st0 = [qmod0, new Map(), null, 0n, bytesU64(6152n)];
+    const st0 = [qmod0, new Map(), null, 0n, new Map(), null, 0n, new Map(), new Map(), null, 0n];
     const ir = xaQsImagesLoop(sq, null, st0);
     const st1 = al_at(ir, 1n);
     const qmod1 = al_at(st1, 0n);
-    const preIr = (al_truthy(xaQsPrefaultP(al_at(ir, 0n), 0n)) ? xaQsPrefaultIr() : null);
-    const eager = xaQsEagerQuos(reverse(xaCmodXcmquos(qmod1)), sq, null);
+    const ncells = al_at(st1, 10n);
+    const preIr = (al_truthy(xaQsPrefaultP(ncells)) ? xaQsPrefaultIr() : null);
+    const eager = xaQsEagerQuos(reverse(xaCmodXcmquos(qmod1)), xaQsQidSet(sq, new Map()), null);
     const ipr = xaAirM4bInitProgramCore(qmod1, eager, topFn, sst, preIr);
     const sst2 = xaStreamAddIr(xaQsRoutinesIr(), 4194304n, tail(ipr));
-    return cons(cons(head(ipr), sst2), xaQsData(al_at(ir, 0n), reverse(al_at(st1, 2n)), qmod1));
+    const packed = bytesConcat(reverse(al_at(st1, 9n)));
+    return cons(
+      cons(head(ipr), sst2),
+      xaQsData(al_at(ir, 0n), al_at(st1, 5n), reverse(al_at(st1, 2n)), packed, ncells, qmod1)
+    );
   }
 }
 

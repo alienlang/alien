@@ -1889,6 +1889,8 @@
       (vec repo need-cd "w13dfpre" (xrt-aln-script repo "tests/compiler/w13d_fpre_verify_test.aln" nil) env-s))
     (xrt-mk-job 'temp-cmd "p2-rt-shake" ""
       (vec repo need-cd "p2rtshake" (xrt-aln-script repo "tests/compiler/p2_rt_shake_test.aln" nil) env-s))
+    (xrt-mk-job 'temp-cmd "p2b-compile-speed-quote" ""
+      (vec repo need-cd "p2bcsq" (xrt-aln-script repo "tests/compiler/p2b_compile_speed_quote_test.aln" nil) env-s))
     (xrt-mk-job 'temp-cmd "w13b-layout-sites" ""
       (vec repo need-cd "w13bsite" (xrt-aln-script repo "tests/compiler/w13b_layout_sites_test.aln" nil) env-s))
     (xrt-mk-job 'temp-cmd "w13b-mv-f64-abi" ""

@@ -1,4 +1,4 @@
-# [Alien pure view (python) | 161 fns, 0 structs | 16 effectful]
+# [Alien pure view (python) | 182 fns, 0 structs | 16 effectful]
 # Alien semantics helpers used below
 class _AlSym:  # an Alien symbol: interned by name, so == / is / case compare symbols by name (never equal to a string)
     __slots__ = ("name",)
@@ -422,9 +422,9 @@ def xa_obj_x64_compile_fns_td(funcs, fn_lbl_map, data_map, cmod, ra_tgt, td, acc
 def xa_obj_x64_compile_fns_td_ir(funcs, fn_lbl_map, data_map, cmod, ra_tgt, td, check_p, acc):
     return xa_obj_x64_compile_fns_td_loop(funcs, xa_be_x64_fpx_label_map(fn_lbl_map), data_map, cmod, ra_tgt, td, check_p, xa_be_x64_compute_nogc_fns(funcs), xa_be_x64_mk_nhr_ctx(funcs, ra_tgt), None, acc)
 
-# Runtime object bodies inherit requirements derived from the full target runtime, never the shaken subset.
+# Runtime object bodies inherit checked whole-runtime FP feature preconditions from the template shards.
 def xa_obj_x64_compile_rt_td(funcs, fn_lbl_map, data_map, cmod, ra_tgt, td):
-    return xa_obj_x64_compile_fns_td_loop(funcs, fn_lbl_map, data_map, cmod, ra_tgt, td, None, xa_be_x64_compute_nogc_fns(funcs), xa_be_x64_mk_nhr_ctx(funcs, ra_tgt), xa_be_x64_fpx_preconds(head(xa_air_rt_full_mod_and_lbl_map(td))), None)
+    return xa_obj_x64_compile_fns_td_loop(funcs, fn_lbl_map, data_map, cmod, ra_tgt, td, None, xa_be_x64_compute_nogc_fns(funcs), xa_be_x64_mk_nhr_ctx(funcs, ra_tgt), xa_be_x64_fpx_user_table(), None)
 
 # Compile a list of AIR-L functions to x86-64 peepholed IR lists, threading cmod.
 def xa_obj_x64_compile_fns(funcs, fn_lbl_map, data_map, cmod, acc):
@@ -1015,6 +1015,419 @@ def xa_obj_a64_compact_stubs_live(alts, rt_fns, ref_m, seen, acc):
         seen1 = (xa_sb_put(orig, True, seen) if al_truthy(emit_p) else seen)
         return xa_obj_a64_compact_stubs_live(tail(alts), rt_fns, ref_m, seen1, next)
 
+# True when any `(impl ...)` arm in `arms` names `"static"` (differs between static ELF and Linux .o).
+# local
+def xa_obj_x64_impl_static_arm_p(arms):
+    if (arms is None):
+        return None
+    elif (pairp(head(arms)) and
+        symbolp(head(head(arms))) and
+        al_equal(string_downcase(str(head(head(arms)))), "static")):
+        return True
+    else:
+        return xa_obj_x64_impl_static_arm_p(tail(arms))
+
+# True when raw routine S-expression stack `stk` contains any `(impl ... (static ...))` arm.
+# local
+def xa_obj_x64_has_static_impl_p(stk):
+    if (stk is None):
+        return None
+    else:
+        x = head(stk)
+        rem = tail(stk)
+        if (not pairp(x)):
+            return xa_obj_x64_has_static_impl_p(rem)
+        elif (symbolp(head(x)) and
+            al_equal(string_downcase(str(head(x))), "impl") and
+            al_truthy(xa_obj_x64_impl_static_arm_p(tail(x)))):
+            return True
+        else:
+            return xa_obj_x64_has_static_impl_p(cons(head(x), cons(tail(x), rem)))
+
+# Partition shaken raw routines into template-linkable start offsets (no `(static ...)` impl arm) and live forms.
+# local
+def xa_obj_x64_split_tmpl_rforms(rforms, tmpl, cmod, kept_m, tmpl_rev, live_rev):
+    if (rforms is None):
+        return [kept_m, reverse(tmpl_rev), reverse(live_rev)]
+    else:
+        f = head(rforms)
+        nm = xa_air_rt_routine_name(f)
+        km1 = xa_sb_put(nm, True, kept_m)
+        st = (None if al_truthy(xa_obj_x64_has_static_impl_p([f])) else xa_air_m4b_tmpl_find(tmpl, nm, cmod))
+        if (not (st is None)):
+            return xa_obj_x64_split_tmpl_rforms(tail(rforms), tmpl, cmod, km1, cons(st, tmpl_rev), live_rev)
+        else:
+            return xa_obj_x64_split_tmpl_rforms(tail(rforms), tmpl, cmod, km1, tmpl_rev, cons(f, live_rev))
+
+# Collect all label strings referenced by deferred rel32 entries in a template code accumulator `cacc`.
+# local
+def xa_obj_x64_cacc_ref_lbls(cacc, m):
+    if (cacc is None):
+        return m
+    else:
+        el = head(cacc)
+        return xa_obj_x64_cacc_ref_lbls(tail(cacc), (map_put(m, head(el), True) if pairp(el) else m))
+
+# Scan forward template code accumulator `cacc` for undefined external symbol references not in `def-m`.
+# local
+def xa_obj_x64_cacc_collect_exts(cacc, def_m, seen, acc):
+    if (cacc is None):
+        return reverse(acc)
+    else:
+        el = head(cacc)
+        if (pairp(el) and
+            stringp(head(el)) and
+            (def_m.get(head(el)) is None) and
+            (seen.get(head(el)) is None)):
+            return xa_obj_x64_cacc_collect_exts(tail(cacc), def_m, map_put(seen, head(el), True), cons(head(el), acc))
+        else:
+            return xa_obj_x64_cacc_collect_exts(tail(cacc), def_m, seen, acc)
+
+# Check template-defined labels `sdefs` (`(lbl . off)`) against exported symbol watch set `watch`.
+# local
+def xa_obj_x64_sdefs_check_dup(sdefs, watch, seen):
+    if (sdefs is None):
+        return seen
+    else:
+        lbl = head(head(sdefs))
+        if (lbl in watch):
+            if (lbl in seen):
+                raise RuntimeError(("FFI error: exported symbol " + (str(lbl) + " collides with an internal symbol")))
+            else:
+                return xa_obj_x64_sdefs_check_dup(tail(sdefs), watch, map_put(seen, lbl, True))
+        else:
+            return xa_obj_x64_sdefs_check_dup(tail(sdefs), watch, seen)
+
+# Insert all labels defined in template `sdefs` (`(lbl . off)`) into defined-label map `m`.
+# local
+def xa_obj_x64_sdefs_add_defs(sdefs, m):
+    if (sdefs is None):
+        return m
+    else:
+        return xa_obj_x64_sdefs_add_defs(tail(sdefs), map_put(m, head(head(sdefs)), True))
+
+# Emit compact forwarding stubs using O(1) kept-name membership map `kept-m`.
+# local
+def xa_obj_x64_compact_stubs_live_m(alts, kept_m, ref_m, seen, acc):
+    if (alts is None):
+        return reverse(acc)
+    else:
+        edge = head(alts)
+        orig = head(edge)
+        alt = tail(edge)
+        emit_p = (
+            (
+                (
+                    al_bool((not al_truthy(xa_sb_has_p(orig, kept_m))))
+                    if al_truthy(xa_sb_has_p(alt, kept_m))
+                    else None
+                )
+                if al_truthy(xa_sb_has_p(orig, ref_m))
+                else None
+            )
+            if (not al_truthy(xa_sb_has_p(orig, seen)))
+            else None
+        )
+        next = (cons([7, alt], cons([0, orig], acc)) if al_truthy(emit_p) else acc)
+        seen1 = (xa_sb_put(orig, True, seen) if al_truthy(emit_p) else seen)
+        return xa_obj_x64_compact_stubs_live_m(tail(alts), kept_m, ref_m, seen1, next)
+
+# Shift forward-ordered template definitions `sdefs` by `base`, checking duplicates in `text-m`.
+# local
+def xa_obj_x64_shift_sdefs(sdefs, base, text_m, ord_rev):
+    if (sdefs is None):
+        return cons(text_m, reverse(ord_rev))
+    else:
+        p = head(sdefs)
+        lbl = head(p)
+        off = al_wrap((base + tail(p)))
+        if (lbl in text_m):
+            raise RuntimeError(("xa-emit-x64-obj-bundle: duplicate label definition: " + str(lbl)))
+        else:
+            return xa_obj_x64_shift_sdefs(tail(sdefs), base, map_put(text_m, lbl, off), cons(cons(lbl, off), ord_rev))
+
+# Append forward-ordered template chunks `cacc` at `base`, patching intra-.text rel32s and recording cross-section relocs.
+# local
+def xa_obj_x64_emit_tmpl_cacc(cacc, base, text_m, data_m, bss_m, ext_m, bytes_acc, rels_rev):
+    if (cacc is None):
+        return cons(bytes_acc, reverse(rels_rev))
+    else:
+        el = head(cacc)
+        if pairp(el):
+            lbl = head(el)
+            abs_next = al_wrap((base + tail(el)))
+            patch_off = al_wrap((abs_next - 4))
+            if (lbl in text_m):
+                return xa_obj_x64_emit_tmpl_cacc(tail(cacc), base, text_m, data_m, bss_m, ext_m, cons(xa_pk_u32(al_wrap((text_m.get(lbl) - abs_next))), bytes_acc), rels_rev)
+            else:
+                skind = xa_obj_x64_classify_lbl(lbl, text_m, data_m, bss_m, ext_m)
+                rk = (sym("x64-plt32") if al_eq(skind, sym("ext")) else sym("x64-pc32"))
+                return xa_obj_x64_emit_tmpl_cacc(tail(cacc), base, text_m, data_m, bss_m, ext_m, cons(xa_pk_u32(0), bytes_acc), cons([patch_off, rk, skind, lbl, 0, abs_next], rels_rev))
+        else:
+            return xa_obj_x64_emit_tmpl_cacc(tail(cacc), base, text_m, data_m, bss_m, ext_m, cons(el, bytes_acc), rels_rev)
+
+# Assemble a Linux x86-64 ELF64 ObjBundle splicing preassembled runtime template chunks at the end of `.text`.
+# local
+def xa_obj_x64_emit_bundle_with_tmpl(code_insts, data_insts, bss_size, global_defs, ext_syms, opts, rt_pos, rt_sdefs, rt_cacc):
+    ncode = nth(2, xa_relax_code_chunk(xa_norm_insts(code_insts), 0, 0, None))
+    ndata = xa_norm_insts(data_insts)
+    cp1 = xa_obj_x64_pass1(ncode, 0, {}, None)
+    text_sz0 = nth(0, cp1)
+    rt_pad = xa_align16_pad(text_sz0)
+    rt_base = al_wrap((text_sz0 + rt_pad))
+    text_sz = al_wrap((rt_base + rt_pos))
+    shifted = xa_obj_x64_shift_sdefs(reverse(rt_sdefs), rt_base, nth(1, cp1), None)
+    text_m = head(shifted)
+    text_ord = xa_append_fast(nth(2, cp1), tail(shifted))
+    dp1 = xa_obj_x64_pass1(ndata, 0, {}, None)
+    data_sz = nth(0, dp1)
+    data_m = nth(1, dp1)
+    data_ord = nth(2, dp1)
+    bss_pairs0 = xa_obj_x64_opt_get(opts, sym("bss-labels"), None)
+    bss_pairs = (
+        cons(cons("xa_bss_base", 0), bss_pairs0)
+        if (assoc("xa_bss_base", bss_pairs0) is None)
+        else bss_pairs0
+    )
+    bss_r = xa_obj_x64_index_bss(bss_pairs, {}, None)
+    rt_bss_labels = xa_obj_x64_opt_get(opts, sym("rt-bss-labels"), None)
+    bss_m = xa_rt_bss_bind_labels(rt_bss_labels, 0, head(bss_r))
+    bss_syms = xa_append_fast(
+        tail(bss_r),
+        xa_obj_x64_mk_sec_syms(rt_bss_labels, sym("bss"), bss_size, sym("obj"), None)
+    )
+    ext_m = xa_obj_x64_str_set(ext_syms, {})
+    text_syms = xa_obj_x64_mk_sec_syms(text_ord, sym("text"), text_sz, sym("func"), None)
+    data_syms = xa_obj_x64_mk_sec_syms(data_ord, sym("data"), data_sz, sym("obj"), None)
+    local_defs = append(text_syms, append(data_syms, bss_syms))
+    sym_m = xa_obj_x64_sym_map(local_defs, {})
+    gdefs_resolved = xa_obj_x64_resolve_globals(global_defs, sym_m, None)
+    cp2 = xa_obj_x64_pass2_code(ncode, 0, text_m, data_m, bss_m, ext_m, None, None)
+    tp2 = xa_obj_x64_emit_tmpl_cacc(reverse(rt_cacc), rt_base, text_m, data_m, bss_m, ext_m, xa_push_nops(rt_pad, head(cp2)), None)
+    text_bytes = xa_obj_chunks_str(head(tp2))
+    _tchk = (
+        True
+        if al_num_eq(al_len(text_bytes), text_sz)
+        else raise_err(("xa-obj-x64-emit-bundle-with-tmpl: text size mismatch: " + (str(al_len(text_bytes)) + (" vs " + str(text_sz)))))
+    )
+    dp2 = xa_obj_x64_pass2_data(ndata, 0, text_m, data_m, bss_m, ext_m, None, None)
+    data_bytes = xa_obj_chunks_str(head(dp2))
+    _dchk = (
+        True
+        if al_num_eq(al_len(data_bytes), data_sz)
+        else raise_err(("xa-obj-x64-emit-bundle-with-tmpl: data size mismatch: " + (str(al_len(data_bytes)) + (" vs " + str(data_sz)))))
+    )
+    tmap = xa_obj_map_num_trelocs(xa_append_fast(tail(cp2), tail(tp2)), text_m, data_m, {}, None, None)
+    dmap = xa_obj_map_num_drelocs(tail(dp2), text_m, data_m, nth(2, tmap), nth(1, tmap), None)
+    local_defs_all = xa_append_fast(local_defs, reverse(nth(1, dmap)))
+    lib_p = xa_obj_x64_opt_get(opts, sym("lib-p"), None)
+    lib_pfx = xa_obj_x64_opt_get(opts, sym("lib-pfx"), "")
+    return [
+        "x86-64",
+        "linux",
+        "elf64",
+        lib_p,
+        lib_pfx,
+        0,
+        0,
+        text_bytes,
+        data_bytes,
+        bss_size,
+        nth(0, tmap),
+        nth(0, dmap),
+        local_defs_all,
+        gdefs_resolved,
+        ext_syms
+    ]
+
+# Hybrid template + live runtime compiler for Linux x86-64 `.o` builds: links all non-`(static ...)` routines
+# directly from preassembled templates and lowers/compiles only the few target-divergent routines live.
+# local
+def xa_obj_x64_compile_rt_hybrid(tgt_desc, u_refs0, extra_roots, link_mode, bclo_refs0, bclo_tbl, cmod0, cmod2, ra_tgt):
+    raw = xa_air_rt_shaken_raw_from_refs_opts(tgt_desc, u_refs0, extra_roots, link_mode, None)
+    rt_mod_data = nth(0, raw)
+    kept_rforms = nth(1, raw)
+    sigs = nth(2, raw)
+    rt_lbl_map = nth(3, raw)
+    tmpl = xa_comp_tmpl_index(xa_air_m4b_tmpl_texts())
+    sp = xa_obj_x64_split_tmpl_rforms(kept_rforms, tmpl, cmod2, {}, None, None)
+    kept_m = nth(0, sp)
+    tmpl_starts = nth(1, sp)
+    live_rforms = nth(2, sp)
+    tres = xa_comp_rt_tmpl_chunk_loop(
+        tmpl_starts,
+        xa_cmod_xcmid(cmod2),
+        cmod2,
+        0,
+        None,
+        None,
+        True,
+        None,
+        tmpl
+    )
+    cmod2b = nth(0, tres)
+    tsst = nth(1, tres)
+    rt_pos = nth(0, tsst)
+    rt_cacc = nth(2, tsst)
+    rt_sdefs = nth(2, tres)
+    rt_bclo_lists = nth(3, tres)
+    live_fns = (None if (live_rforms is None) else xa_air_rt_lower_routines(live_rforms, tgt_desc, sigs))
+    rt_dm = ({} if (live_fns is None) else xa_air_build_data_map_loop(rt_mod_data, {}))
+    rr = (
+        cons(cmod2b, None)
+        if (live_fns is None)
+        else xa_obj_x64_compile_rt_td(live_fns, rt_lbl_map, rt_dm, cmod2b, ra_tgt, tgt_desc)
+    )
+    live_bclos = (
+        None
+        if (live_fns is None)
+        else xa_air_rt_collect_bclo_refs(xa_air_mk_mod("xa_rt_live", None, live_fns, None), None)
+    )
+    tmpl_bclos = xa_air_rt_bclo_refs_from_fn_lists(rt_bclo_lists, rt_mod_data, cmod0, bclo_tbl)
+    bclo_refs1 = xa_air_m4b_merge_bclos(bclo_refs0, xa_air_m4b_merge_bclos(tmpl_bclos, live_bclos))
+    return [head(rr), tail(rr), bclo_refs1, kept_m, rt_pos, rt_sdefs, rt_cacc, live_fns]
+
+# Finish a Linux x86-64 ELF64 `.o` using preassembled runtime templates for all non-divergent routines.
+# local
+def xa_obj_finish_x64_tmpl(cmod0, top_fn, fn_lbl_map, lib_p, lib_pfx, exps, exts, tgt_desc, nursery_bytes, ra_tgt, bclo_tbl, bclo_refs0, has_ffi, cmod2, u_irs, exp_ir, cb_ir, extra_roots, u_refs0, obj_alts, link_mode, cbs):
+    _chk_chain = (
+        None
+        if al_equal(xa_air_rt_target_chain("x86-64"), cons("static", xa_air_rt_target_chain("x86-64-linux")))
+        else raise_err("xa-obj-finish-x64-tmpl: x86-64 impl chain diverged")
+    )
+    hyb = xa_obj_x64_compile_rt_hybrid(tgt_desc, u_refs0, extra_roots, link_mode, bclo_refs0, bclo_tbl, cmod0, cmod2, ra_tgt)
+    cmod3 = nth(0, hyb)
+    rt_irs = nth(1, hyb)
+    bclo_refs1 = nth(2, hyb)
+    kept_m = nth(3, hyb)
+    rt_pos = nth(4, hyb)
+    rt_sdefs = nth(5, hyb)
+    rt_cacc = nth(6, hyb)
+    live_fns = nth(7, hyb)
+    ipr = xa_obj_x64_init_program_ir_opts(cmod3, top_fn, None)
+    modf = head(ipr)
+    init_ir = tail(ipr)
+    bclo_refs = xa_air_m4b_merge_bclos(bclo_refs1, xa_air_rt_collect_bclo_refs(None, modf))
+    tmpl_refs = xa_obj_x64_cacc_ref_lbls(rt_cacc, {})
+    live_refs = (None if (live_fns is None) else xa_air_rt_shake_scan_mod_fns(live_fns, None))
+    t0 = xa_air_m4b_tramp_clo_ir_opts(None, None)
+    t1 = xa_air_m4b_tramp_try_unwind_ir_td(t0, None, (lib_p if al_truthy(lib_p) else has_ffi))
+    t2 = xa_air_m4b_tramp_par_sb_ir_td(t1, None, None)
+    t2b = (
+        xa_rt_crc32c_hw_onto(t2)
+        if (("rt_crc32c_hw" in tmpl_refs) or
+            (not (xa_air_rt_in_list_p("rt_crc32c_hw", u_refs0) is None)) or
+            (not (xa_air_rt_in_list_p("rt_crc32c_hw", live_refs) is None)))
+        else t2
+    )
+    t3 = (
+        xa_air_m4b_tramp_shani_only_ir(t2b)
+        if (("rt_sha256_blocks_shani" in tmpl_refs) or
+            (not (xa_air_rt_in_list_p("rt_sha256_blocks_shani", u_refs0) is None)) or
+            (not (xa_air_rt_in_list_p("rt_sha256_blocks_shani", live_refs) is None)))
+        else t2b
+    )
+    sa_p = xa_obj_sa_anchor_p(lib_p, exps, cbs)
+    cb_enter_ir = (xa_obj_x64_standalone_cb_enter_ir(None) if al_truthy(sa_p) else None)
+    main_ir0 = (
+        None
+        if al_truthy(lib_p)
+        else xa_be_x64_emit_x64_c_main_td(xa_obj_pick_entry_lbl(fn_lbl_map), tgt_desc, nursery_bytes)
+    )
+    entry_ir = (xa_be_x64_emit_lib_lifecycle_wrappers_td(lib_pfx, tgt_desc) if al_truthy(lib_p) else (xa_obj_x64_sa_anchor_main(main_ir0, None) if al_truthy(sa_p) else main_ir0))
+    pthr_ir = xa_be_x64_emit_pthread_start_tramp(sa_p)
+    tramp_base0 = reverse(t3)
+    tramp_base = (
+        xa_append_fast(tramp_base0, xa_rt_ffi_bmi2_x64_ir())
+        if al_truthy(xa_rt_ffi_bmi2_needed_p(kept_m))
+        else tramp_base0
+    )
+    udata0 = xa_build_user_data_pooled(modf)
+    udata = (xa_append_fast(udata0, xa_obj_x64_sa_anchor_data()) if al_truthy(sa_p) else udata0)
+    stub_refs = (
+        lambda __th_1:
+            (
+                lambda __th_2:
+                    (
+                        lambda __th_3:
+                            (
+                                lambda __th_4:
+                                    (
+                                        lambda __th_5:
+                                            (
+                                                lambda __th_6:
+                                                    (
+                                                        lambda __th_7:
+                                                            (
+                                                                lambda __th_8:
+                                                                    (
+                                                                        lambda __th_9:
+                                                                            xa_obj_x64_irs_collect_ref_lbls(u_irs, __th_9)
+                                                                    )(xa_obj_x64_irs_collect_ref_lbls(rt_irs, __th_8))
+                                                            )(xa_obj_x64_collect_ref_lbls(init_ir, __th_7))
+                                                    )(xa_obj_x64_collect_ref_lbls(pthr_ir, __th_6))
+                                            )(xa_obj_x64_collect_ref_lbls(tramp_base, __th_5))
+                                    )(xa_obj_x64_collect_ref_lbls(cb_ir, __th_4))
+                            )(xa_obj_x64_collect_ref_lbls(exp_ir, __th_3))
+                    )(xa_obj_x64_collect_ref_lbls(cb_enter_ir, __th_2))
+            )(xa_obj_x64_collect_ref_lbls(entry_ir, __th_1))
+    )(xa_obj_x64_collect_ref_lbls(udata, tmpl_refs))
+    cstubs = xa_obj_x64_compact_stubs_live_m(obj_alts, kept_m, stub_refs, {}, None)
+    code_all = xa_obj_flatten_irs_rev([
+        entry_ir,
+        cb_enter_ir,
+        exp_ir,
+        cb_ir,
+        xa_append_fast(tramp_base, cstubs),
+        pthr_ir,
+        xa_obj_flatten_irs_rev(rt_irs, None),
+        xa_obj_flatten_irs_rev(u_irs, None),
+        init_ir
+    ], None)
+    ncode = xa_norm_insts(code_all)
+    live_lbls = xa_obj_x64_collect_ref_lbls(ncode, xa_obj_x64_collect_ref_lbls(udata, tmpl_refs))
+    rt_base = xa_air_m4b_rt_data_shaken(bclo_refs, None, live_lbls)
+    rt_pal = xa_obj_x64_shake_pal_data(xa_air_m4b_rt_data_pal_for(tgt_desc), live_lbls, None, None, None)
+    rt_split = xa_rt_bss_split(xa_append_fast(rt_base, rt_pal), 0, 49)
+    rt_bss_labels = tail(tail(rt_split))
+    ndata = xa_norm_insts(xa_append_fast(head(rt_split), udata))
+    watch = xa_obj_str_set_loop((xa_ffi_lifecycle_names(lib_pfx) if al_truthy(lib_p) else ["main"]), xa_obj_str_set_loop(xa_obj_export_c_syms(exps, None), {}))
+    _dup = xa_obj_x64_sdefs_check_dup(rt_sdefs, watch, xa_obj_x64_check_dup_labels(ndata, watch, xa_obj_x64_check_dup_labels(ncode, watch, {})))
+    def_m = (
+        lambda __th_1:
+            (
+                lambda __th_2:
+                    (
+                        lambda __th_3:
+                            (
+                                lambda __th_4:
+                                    xa_obj_x64_sdefs_add_defs(rt_sdefs, __th_4)
+                            )(xa_obj_x64_collect_defs(ndata, __th_3))
+                    )(xa_obj_x64_collect_defs(ncode, __th_2))
+            )(xa_rt_bss_bind_labels(rt_bss_labels, 0, __th_1))
+    )(map_put({}, "xa_bss_base", True))
+    _xcol = xa_obj_check_extern_collisions(exts, def_m)
+    ext_syms0 = xa_obj_x64_collect_exts(ncode, def_m, {}, None)
+    ext_syms = xa_append_fast(
+        ext_syms0,
+        xa_obj_x64_cacc_collect_exts(reverse(rt_cacc), def_m, xa_obj_str_set_loop(ext_syms0, {}), None)
+    )
+    _xchk = xa_obj_check_exts(ext_syms, xa_obj_allowed_exts_td(exts, tgt_desc))
+    exp_csyms = xa_obj_export_c_syms(exps, None)
+    gdefs = (
+        xa_append_fast(xa_ffi_lifecycle_names(lib_pfx), exp_csyms)
+        if al_truthy(lib_p)
+        else cons("main", exp_csyms)
+    )
+    bopts = [
+        cons(sym("lib-p"), lib_p),
+        cons(sym("lib-pfx"), (lib_pfx if stringp(lib_pfx) else "")),
+        cons(sym("rt-bss-labels"), rt_bss_labels),
+        cons(sym("target"), tgt_desc)
+    ]
+    bundle = xa_obj_x64_emit_bundle_with_tmpl(ncode, ndata, head(tail(rt_split)), gdefs, ext_syms, bopts, rt_pos, rt_sdefs, rt_cacc)
+    return xa_obj_elf_emit(bundle)
+
 # Emit x86-64 relocatable ELF64 or PE/COFF .obj bytes from prepared cmod, user lmod, and target options.
 def xa_obj_finish_x64(cmod0, lmod, top_fn, fn_lbl_map, data_map, lib_p, lib_pfx, exps, exts, tgt_desc, nursery_bytes, check_p):
     tc_r15_p = (xa_tgt_tc_r15_p(tgt_desc) if (not (tgt_desc is None)) else None)
@@ -1061,162 +1474,169 @@ def xa_obj_finish_x64(cmod0, lmod, top_fn, fn_lbl_map, data_map, lib_p, lib_pfx,
         if al_truthy(uses_jit_p)
         else cons((sym("compact-lib") if al_truthy(lib_p) else sym("compact")), obj_alts)
     )
-    rt_pr = xa_air_rt_shaken_mod_and_lbl_map_mode(tgt_desc, lmod, extra_roots, None, link_mode)
-    rt_mod = head(rt_pr)
-    rt_lbl_map = tail(rt_pr)
-    bclo_refs1 = xa_air_m4b_merge_bclos(bclo_refs0, xa_air_rt_collect_bclo_refs(rt_mod, cmod0))
-    rt_mod_data = xa_air_mod_data(rt_mod)
-    rt_dm = xa_air_build_data_map_loop(rt_mod_data, {})
-    pswap = xa_obj_x64_android_pthread_swap((xa_tgt_android_p(tgt_desc) if (not (tgt_desc is None)) else None), xa_air_mod_funcs(rt_mod))
-    rr = xa_obj_x64_compile_rt_td(head(pswap), rt_lbl_map, rt_dm, cmod2, ra_tgt, tgt_desc)
-    cmod3 = head(rr)
-    rt_irs = tail(rr)
-    ipr = xa_obj_x64_init_program_ir_opts(cmod3, top_fn, tc_r15_p)
-    modf = head(ipr)
-    init_ir = tail(ipr)
-    bclo_refs = xa_air_m4b_merge_bclos(bclo_refs1, xa_air_rt_collect_bclo_refs(None, modf))
-    t0 = xa_air_m4b_tramp_clo_ir_opts(None, tc_r15_p)
-    t1 = xa_air_m4b_tramp_try_unwind_ir_td(t0, tc_r15_p, (lib_p if al_truthy(lib_p) else has_ffi))
-    t2 = xa_air_m4b_tramp_par_sb_ir_td(
-        t1,
-        tc_r15_p,
-        (xa_tgt_android_p(tgt_desc) if (not (tgt_desc is None)) else None)
-    )
-    t_refs = (None if al_truthy(uses_jit_p) else xa_obj_x64_rt_refs(lmod, rt_mod))
-    t2b = (
-        xa_rt_crc32c_hw_onto(t2)
-        if (al_truthy(uses_jit_p) or (not (xa_air_rt_in_list_p("rt_crc32c_hw", t_refs) is None)))
-        else t2
-    )
-    t3 = (
-        xa_air_m4b_tramp_shani_only_ir(t2b)
-        if (al_truthy(uses_jit_p) or (not (xa_air_rt_in_list_p("rt_sha256_blocks_shani", t_refs) is None)))
-        else t2b
-    )
-    sa_p = xa_obj_sa_anchor_p(lib_p, exps, cbs)
-    cb_enter_ir = (
-        xa_obj_x64_standalone_cb_enter_ir((tc_r15_p if al_truthy(tc_r15_p) else win64_p))
-        if al_truthy(sa_p)
-        else None
-    )
-    main_ir0 = (
-        None
-        if al_truthy(lib_p)
-        else xa_be_x64_emit_x64_c_main_td(xa_obj_pick_entry_lbl(fn_lbl_map), tgt_desc, nursery_bytes)
-    )
-    entry_ir = (xa_be_x64_emit_lib_lifecycle_wrappers_td(lib_pfx, tgt_desc) if al_truthy(lib_p) else (xa_obj_x64_sa_anchor_main(main_ir0, (tc_r15_p if al_truthy(tc_r15_p) else win64_p)) if al_truthy(sa_p) else main_ir0))
-    pthr_ir = (
-        None
-        if (al_truthy(tc_r15_p) or al_truthy(win64_p))
-        else xa_be_x64_emit_pthread_start_tramp(sa_p)
-    )
-    tramp_base0 = xa_append_fast(reverse(t3), tail(pswap))
-    tramp_base = (
-        xa_append_fast(tramp_base0, xa_rt_ffi_bmi2_x64_ir())
-        if ((not al_truthy(win64_p)) and al_truthy(xa_rt_ffi_bmi2_needed_p_fns(xa_air_mod_funcs(rt_mod))))
-        else tramp_base0
-    )
-    udata0 = xa_build_user_data_pooled(modf)
-    udata = (xa_append_fast(udata0, xa_obj_x64_sa_anchor_data()) if al_truthy(sa_p) else udata0)
-    stub_refs = (
-        None
-        if al_truthy(uses_jit_p)
-        else (
+    if ((not al_truthy(tc_r15_p)) and
+        (not al_truthy(win64_p)) and
+        (not al_truthy(uses_jit_p)) and
+        ((tgt_desc is None) or al_equal(xa_tgt_name(tgt_desc), "x86-64-linux")) and
+        al_truthy(xa_air_m4b_tmpl_have_p())):
+        return xa_obj_finish_x64_tmpl(cmod0, top_fn, fn_lbl_map, lib_p, lib_pfx, exps, exts, tgt_desc, nursery_bytes, ra_tgt, bclo_tbl, bclo_refs0, has_ffi, cmod2, u_irs, exp_ir, cb_ir, extra_roots, u_refs0, obj_alts, link_mode, cbs)
+    else:
+        rt_pr = xa_air_rt_shaken_mod_and_lbl_map_mode(tgt_desc, lmod, extra_roots, None, link_mode)
+        rt_mod = head(rt_pr)
+        rt_lbl_map = tail(rt_pr)
+        bclo_refs1 = xa_air_m4b_merge_bclos(bclo_refs0, xa_air_rt_collect_bclo_refs(rt_mod, cmod0))
+        rt_mod_data = xa_air_mod_data(rt_mod)
+        rt_dm = xa_air_build_data_map_loop(rt_mod_data, {})
+        pswap = xa_obj_x64_android_pthread_swap((xa_tgt_android_p(tgt_desc) if (not (tgt_desc is None)) else None), xa_air_mod_funcs(rt_mod))
+        rr = xa_obj_x64_compile_rt_td(head(pswap), rt_lbl_map, rt_dm, cmod2, ra_tgt, tgt_desc)
+        cmod3 = head(rr)
+        rt_irs = tail(rr)
+        ipr = xa_obj_x64_init_program_ir_opts(cmod3, top_fn, tc_r15_p)
+        modf = head(ipr)
+        init_ir = tail(ipr)
+        bclo_refs = xa_air_m4b_merge_bclos(bclo_refs1, xa_air_rt_collect_bclo_refs(None, modf))
+        t0 = xa_air_m4b_tramp_clo_ir_opts(None, tc_r15_p)
+        t1 = xa_air_m4b_tramp_try_unwind_ir_td(t0, tc_r15_p, (lib_p if al_truthy(lib_p) else has_ffi))
+        t2 = xa_air_m4b_tramp_par_sb_ir_td(
+            t1,
+            tc_r15_p,
+            (xa_tgt_android_p(tgt_desc) if (not (tgt_desc is None)) else None)
+        )
+        t_refs = (None if al_truthy(uses_jit_p) else xa_obj_x64_rt_refs(lmod, rt_mod))
+        t2b = (
+            xa_rt_crc32c_hw_onto(t2)
+            if (al_truthy(uses_jit_p) or (not (xa_air_rt_in_list_p("rt_crc32c_hw", t_refs) is None)))
+            else t2
+        )
+        t3 = (
+            xa_air_m4b_tramp_shani_only_ir(t2b)
+            if (al_truthy(uses_jit_p) or (not (xa_air_rt_in_list_p("rt_sha256_blocks_shani", t_refs) is None)))
+            else t2b
+        )
+        sa_p = xa_obj_sa_anchor_p(lib_p, exps, cbs)
+        cb_enter_ir = (
+            xa_obj_x64_standalone_cb_enter_ir((tc_r15_p if al_truthy(tc_r15_p) else win64_p))
+            if al_truthy(sa_p)
+            else None
+        )
+        main_ir0 = (
+            None
+            if al_truthy(lib_p)
+            else xa_be_x64_emit_x64_c_main_td(xa_obj_pick_entry_lbl(fn_lbl_map), tgt_desc, nursery_bytes)
+        )
+        entry_ir = (xa_be_x64_emit_lib_lifecycle_wrappers_td(lib_pfx, tgt_desc) if al_truthy(lib_p) else (xa_obj_x64_sa_anchor_main(main_ir0, (tc_r15_p if al_truthy(tc_r15_p) else win64_p)) if al_truthy(sa_p) else main_ir0))
+        pthr_ir = (
+            None
+            if (al_truthy(tc_r15_p) or al_truthy(win64_p))
+            else xa_be_x64_emit_pthread_start_tramp(sa_p)
+        )
+        tramp_base0 = xa_append_fast(reverse(t3), tail(pswap))
+        tramp_base = (
+            xa_append_fast(tramp_base0, xa_rt_ffi_bmi2_x64_ir())
+            if ((not al_truthy(win64_p)) and al_truthy(xa_rt_ffi_bmi2_needed_p_fns(xa_air_mod_funcs(rt_mod))))
+            else tramp_base0
+        )
+        udata0 = xa_build_user_data_pooled(modf)
+        udata = (xa_append_fast(udata0, xa_obj_x64_sa_anchor_data()) if al_truthy(sa_p) else udata0)
+        stub_refs = (
+            None
+            if al_truthy(uses_jit_p)
+            else (
+                lambda __th_1:
+                    (
+                        lambda __th_2:
+                            (
+                                lambda __th_3:
+                                    (
+                                        lambda __th_4:
+                                            (
+                                                lambda __th_5:
+                                                    (
+                                                        lambda __th_6:
+                                                            (
+                                                                lambda __th_7:
+                                                                    (
+                                                                        lambda __th_8:
+                                                                            (
+                                                                                lambda __th_9:
+                                                                                    xa_obj_x64_irs_collect_ref_lbls(u_irs, __th_9)
+                                                                            )(xa_obj_x64_irs_collect_ref_lbls(rt_irs, __th_8))
+                                                                    )(xa_obj_x64_collect_ref_lbls(init_ir, __th_7))
+                                                            )(xa_obj_x64_collect_ref_lbls(pthr_ir, __th_6))
+                                                    )(xa_obj_x64_collect_ref_lbls(tramp_base, __th_5))
+                                            )(xa_obj_x64_collect_ref_lbls(cb_ir, __th_4))
+                                    )(xa_obj_x64_collect_ref_lbls(exp_ir, __th_3))
+                            )(xa_obj_x64_collect_ref_lbls(cb_enter_ir, __th_2))
+                    )(xa_obj_x64_collect_ref_lbls(entry_ir, __th_1))
+            )(xa_obj_x64_collect_ref_lbls(udata, {}))
+        )
+        cstubs = (
+            None
+            if al_truthy(uses_jit_p)
+            else xa_obj_x64_compact_stubs_live(obj_alts, xa_air_mod_funcs(rt_mod), stub_refs, {}, None)
+        )
+        code_all = xa_obj_flatten_irs_rev([
+            entry_ir,
+            cb_enter_ir,
+            exp_ir,
+            cb_ir,
+            xa_append_fast(tramp_base, cstubs),
+            pthr_ir,
+            xa_obj_flatten_irs_rev(rt_irs, None),
+            xa_obj_flatten_irs_rev(u_irs, None),
+            init_ir
+        ], None)
+        ncode = xa_norm_insts(code_all)
+        live_lbls = (
+            None
+            if al_truthy(uses_jit_p)
+            else xa_obj_x64_collect_ref_lbls(ncode, xa_obj_x64_collect_ref_lbls(udata, {}))
+        )
+        rt_base = (
+            xa_air_m4b_rt_data_opts(bclo_refs, None)
+            if al_truthy(uses_jit_p)
+            else xa_air_m4b_rt_data_shaken(bclo_refs, None, live_lbls)
+        )
+        rt_pal0 = xa_air_m4b_rt_data_pal_for(tgt_desc)
+        rt_pal = (
+            rt_pal0
+            if al_truthy(uses_jit_p)
+            else xa_obj_x64_shake_pal_data(rt_pal0, live_lbls, None, None, None)
+        )
+        rt_split = xa_rt_bss_split(xa_append_fast(rt_base, rt_pal), 0, 49)
+        rt_bss_labels = tail(tail(rt_split))
+        ndata = xa_norm_insts(xa_append_fast(head(rt_split), udata))
+        watch = xa_obj_str_set_loop((xa_ffi_lifecycle_names(lib_pfx) if al_truthy(lib_p) else ["main"]), xa_obj_str_set_loop(xa_obj_export_c_syms(exps, None), {}))
+        _dup = xa_obj_x64_check_dup_labels(ndata, watch, xa_obj_x64_check_dup_labels(ncode, watch, {}))
+        def_m = (
             lambda __th_1:
                 (
                     lambda __th_2:
-                        (
-                            lambda __th_3:
-                                (
-                                    lambda __th_4:
-                                        (
-                                            lambda __th_5:
-                                                (
-                                                    lambda __th_6:
-                                                        (
-                                                            lambda __th_7:
-                                                                (
-                                                                    lambda __th_8:
-                                                                        (
-                                                                            lambda __th_9:
-                                                                                xa_obj_x64_irs_collect_ref_lbls(u_irs, __th_9)
-                                                                        )(xa_obj_x64_irs_collect_ref_lbls(rt_irs, __th_8))
-                                                                )(xa_obj_x64_collect_ref_lbls(init_ir, __th_7))
-                                                        )(xa_obj_x64_collect_ref_lbls(pthr_ir, __th_6))
-                                                )(xa_obj_x64_collect_ref_lbls(tramp_base, __th_5))
-                                        )(xa_obj_x64_collect_ref_lbls(cb_ir, __th_4))
-                                )(xa_obj_x64_collect_ref_lbls(exp_ir, __th_3))
-                        )(xa_obj_x64_collect_ref_lbls(cb_enter_ir, __th_2))
-                )(xa_obj_x64_collect_ref_lbls(entry_ir, __th_1))
-        )(xa_obj_x64_collect_ref_lbls(udata, {}))
-    )
-    cstubs = (
-        None
-        if al_truthy(uses_jit_p)
-        else xa_obj_x64_compact_stubs_live(obj_alts, xa_air_mod_funcs(rt_mod), stub_refs, {}, None)
-    )
-    code_all = xa_obj_flatten_irs_rev([
-        entry_ir,
-        cb_enter_ir,
-        exp_ir,
-        cb_ir,
-        xa_append_fast(tramp_base, cstubs),
-        pthr_ir,
-        xa_obj_flatten_irs_rev(rt_irs, None),
-        xa_obj_flatten_irs_rev(u_irs, None),
-        init_ir
-    ], None)
-    ncode = xa_norm_insts(code_all)
-    live_lbls = (
-        None
-        if al_truthy(uses_jit_p)
-        else xa_obj_x64_collect_ref_lbls(ncode, xa_obj_x64_collect_ref_lbls(udata, {}))
-    )
-    rt_base = (
-        xa_air_m4b_rt_data_opts(bclo_refs, None)
-        if al_truthy(uses_jit_p)
-        else xa_air_m4b_rt_data_shaken(bclo_refs, None, live_lbls)
-    )
-    rt_pal0 = xa_air_m4b_rt_data_pal_for(tgt_desc)
-    rt_pal = (
-        rt_pal0
-        if al_truthy(uses_jit_p)
-        else xa_obj_x64_shake_pal_data(rt_pal0, live_lbls, None, None, None)
-    )
-    rt_split = xa_rt_bss_split(xa_append_fast(rt_base, rt_pal), 0, 49)
-    rt_bss_labels = tail(tail(rt_split))
-    ndata = xa_norm_insts(xa_append_fast(head(rt_split), udata))
-    watch = xa_obj_str_set_loop((xa_ffi_lifecycle_names(lib_pfx) if al_truthy(lib_p) else ["main"]), xa_obj_str_set_loop(xa_obj_export_c_syms(exps, None), {}))
-    _dup = xa_obj_x64_check_dup_labels(ndata, watch, xa_obj_x64_check_dup_labels(ncode, watch, {}))
-    def_m = (
-        lambda __th_1:
-            (
-                lambda __th_2:
-                    (lambda __th_3: xa_obj_x64_collect_defs(ndata, __th_3))(xa_obj_x64_collect_defs(ncode, __th_2))
-            )(xa_rt_bss_bind_labels(rt_bss_labels, 0, __th_1))
-    )(map_put({}, "xa_bss_base", True))
-    _xcol = xa_obj_check_extern_collisions(exts, def_m)
-    ext_syms = xa_obj_x64_collect_exts(ncode, def_m, {}, None)
-    _xchk = xa_obj_check_exts(ext_syms, xa_obj_allowed_exts_td(exts, tgt_desc))
-    exp_csyms = xa_obj_export_c_syms(exps, None)
-    gdefs = (
-        xa_append_fast(xa_ffi_lifecycle_names(lib_pfx), exp_csyms)
-        if al_truthy(lib_p)
-        else cons("main", exp_csyms)
-    )
-    bopts = [
-        cons(sym("lib-p"), lib_p),
-        cons(sym("lib-pfx"), (lib_pfx if stringp(lib_pfx) else "")),
-        cons(sym("rt-bss-labels"), rt_bss_labels),
-        cons(sym("tc-r15"), tc_r15_p),
-        cons(sym("win64"), win64_p),
-        cons(sym("target"), tgt_desc)
-    ]
-    bundle = xa_emit_x64_obj_bundle_opts(ncode, ndata, head(tail(rt_split)), gdefs, ext_syms, bopts)
-    if ((not (tgt_desc is None)) and al_truthy(xa_tgt_coff_p(tgt_desc))):
-        return xa_obj_coff_emit(bundle)
-    else:
-        return xa_obj_elf_emit(bundle)
+                        (lambda __th_3: xa_obj_x64_collect_defs(ndata, __th_3))(xa_obj_x64_collect_defs(ncode, __th_2))
+                )(xa_rt_bss_bind_labels(rt_bss_labels, 0, __th_1))
+        )(map_put({}, "xa_bss_base", True))
+        _xcol = xa_obj_check_extern_collisions(exts, def_m)
+        ext_syms = xa_obj_x64_collect_exts(ncode, def_m, {}, None)
+        _xchk = xa_obj_check_exts(ext_syms, xa_obj_allowed_exts_td(exts, tgt_desc))
+        exp_csyms = xa_obj_export_c_syms(exps, None)
+        gdefs = (
+            xa_append_fast(xa_ffi_lifecycle_names(lib_pfx), exp_csyms)
+            if al_truthy(lib_p)
+            else cons("main", exp_csyms)
+        )
+        bopts = [
+            cons(sym("lib-p"), lib_p),
+            cons(sym("lib-pfx"), (lib_pfx if stringp(lib_pfx) else "")),
+            cons(sym("rt-bss-labels"), rt_bss_labels),
+            cons(sym("tc-r15"), tc_r15_p),
+            cons(sym("win64"), win64_p),
+            cons(sym("target"), tgt_desc)
+        ]
+        bundle = xa_emit_x64_obj_bundle_opts(ncode, ndata, head(tail(rt_split)), gdefs, ext_syms, bopts)
+        if ((not (tgt_desc is None)) and al_truthy(xa_tgt_coff_p(tgt_desc))):
+            return xa_obj_coff_emit(bundle)
+        else:
+            return xa_obj_elf_emit(bundle)
 
 # Shaker roots for a JIT host object: the JIT CLI entry points, every `rt_jit_symtab` candidate and the target of
 # every builtin closure (all `rt_clo_*` are emitted), so JIT-compiled units, which link against the host runtime by
@@ -1266,6 +1686,123 @@ def xa_obj_a64_jit_syms(uses_jit_p, rt_lbl_map, tramp_ir, rt_irs, rt_data0):
     else:
         return None
 
+# Drop the fallback `rt_pal_pthread_trampoline` raw routine form when Apple/Android substitutes the machine trampoline.
+# local
+def xa_obj_a64_drop_rform(rforms, nm, acc):
+    if (rforms is None):
+        return reverse(acc)
+    else:
+        f = head(rforms)
+        return xa_obj_a64_drop_rform(tail(rforms), nm, (acc if al_equal(xa_air_rt_routine_name(f), nm) else cons(f, acc)))
+
+# Raw-form twin of `xa-obj-a64-apple-pthread-swap`, returning `(rforms . extra-tramp-ir)`.
+# local
+def xa_obj_a64_apple_pthread_swap_rforms(pthread_p, rforms, names_m):
+    if (al_truthy(pthread_p) and al_truthy(xa_sb_has_p("rt_pal_pthread_trampoline", names_m))):
+        return cons(
+            xa_obj_a64_drop_rform(rforms, "rt_pal_pthread_trampoline", None),
+            xa_air_rt_pal_a64_pthread_tramp_ir()
+        )
+    else:
+        return cons(rforms, None)
+
+# Fused parallel worker: lower one raw runtime slice for `tgt-desc` and compile it to AArch64 IR lists.
+# local
+def xa_obj_a64_par_rt_chunk(task):
+    base_id = nth(0, task)
+    rforms = nth(1, task)
+    tgt_desc = nth(2, task)
+    sigs = nth(3, task)
+    rt_lbl_map = nth(4, task)
+    rt_dm = nth(5, task)
+    cmodw = xa_be_a64_cmod_chunk_init(nth(6, task), base_id)
+    fns = xa_air_rt_lower_routines(rforms, tgt_desc, sigs)
+    rr = xa_obj_a64_compile_fns(fns, rt_lbl_map, rt_dm, cmodw, xa_air_ra_target_a64(), None)
+    return [tail(rr), head(rr)]
+
+# Build vector of fused AArch64 runtime worker tasks from round-robin buckets `bmap`.
+# local
+def xa_obj_a64_build_rt_tasks(bmap, k, nworkers, id0, id_step, tgt_desc, sigs, rt_lbl_map, rt_dm, cmodw, acc):
+    if (k >= nworkers):
+        return xa_air_list_to_vec(reverse(acc))
+    else:
+        task = [
+            (id0 + ((k + 1) * id_step)),
+            reverse(xa_sb_get_val(k, bmap)),
+            tgt_desc,
+            sigs,
+            rt_lbl_map,
+            rt_dm,
+            cmodw
+        ]
+        return xa_obj_a64_build_rt_tasks(bmap, al_wrap((k + 1)), nworkers, id0, id_step, tgt_desc, sigs, rt_lbl_map, rt_dm, cmodw, cons(task, acc))
+
+# Merge parallel AArch64 runtime IR chunks and cmod intern pools in deterministic worker order.
+# local
+def xa_obj_a64_merge_rt_res(res_vec, idx, n, cmod, new_id, irs_acc, syms, symord, strs, strord, bigs, bigord, quos, data):
+    if (idx >= n):
+        return cons(
+            xa_be_a64_cmod_merge_final(cmod, new_id, syms, symord, strs, strord, bigs, bigord, quos, data),
+            irs_acc
+        )
+    else:
+        pl = al_at(res_vec, idx)
+        cm = nth(1, pl)
+        csymord = xa_cmod_xcmsymord(cm)
+        cstrord = xa_cmod_xcmstrord(cm)
+        cbigord = xa_cmod_xcmbigord(cm)
+        return xa_obj_a64_merge_rt_res(res_vec, al_wrap((idx + 1)), n, cmod, new_id, xa_append_fast(nth(0, pl), irs_acc), xa_be_a64_par_merge_intern(csymord, syms), xa_append_fast(csymord, symord), xa_be_a64_par_merge_intern(cstrord, strs), xa_append_fast(cstrord, strord), xa_be_a64_par_merge_intern(cbigord, bigs), xa_append_fast(cbigord, bigord), xa_append_fast(xa_cmod_xcmquos(cm), quos), xa_append_fast(xa_cmod_xcmdata(cm), data))
+
+# Lower and compile shaken AArch64 runtime `rforms` in fused parallel waves (4 workers for <120, 8 for >=120).
+# local
+def xa_obj_a64_compile_rt_rforms(rforms, tgt_desc, sigs, rt_lbl_map, rt_dm, cmod, ra_tgt):
+    n = xa_list_len(rforms)
+    if ((n >= 48) and (xa_cmod_sandbox_p(cmod) is None)):
+        nworkers = (8 if (n >= 120) else 4)
+        id0 = xa_cmod_xcmid(cmod)
+        id_step = 10000000
+        bmap = xa_air_rr_deal_loop(rforms, 0, nworkers, {})
+        tasks = xa_obj_a64_build_rt_tasks(bmap, 0, nworkers, id0, id_step, tgt_desc, sigs, rt_lbl_map, rt_dm, cmod, None)
+        res_vec = pmap_vec(xa_obj_a64_par_rt_chunk, tasks)
+        new_id = (id0 + ((nworkers + 1) * id_step))
+        return xa_obj_a64_merge_rt_res(res_vec, 0, nworkers, cmod, new_id, None, xa_cmod_xcmsyms(cmod), xa_cmod_xcmsymord(cmod), xa_cmod_xcmstrs(cmod), xa_cmod_xcmstrord(cmod), xa_cmod_xcmbigs(cmod), xa_cmod_xcmbigord(cmod), xa_cmod_xcmquos(cmod), xa_cmod_xcmdata(cmod))
+    else:
+        return xa_obj_a64_compile_fns(xa_air_rt_lower_routines(rforms, tgt_desc, sigs), rt_lbl_map, rt_dm, cmod, ra_tgt, None)
+
+# Emit AArch64 compact forwarding stubs using O(1) kept-routine map `names-m`.
+# local
+def xa_obj_a64_compact_stubs_live_m(alts, names_m, ref_m, seen, acc):
+    if (alts is None):
+        return acc
+    else:
+        edge = head(alts)
+        orig = head(edge)
+        alt = tail(edge)
+        emit_p = (
+            (
+                (
+                    al_bool((not al_truthy(xa_sb_has_p(orig, names_m))))
+                    if al_truthy(xa_sb_has_p(alt, names_m))
+                    else None
+                )
+                if al_truthy(xa_sb_has_p(orig, ref_m))
+                else None
+            )
+            if (not al_truthy(xa_sb_has_p(orig, seen)))
+            else None
+        )
+        next = (cons([sym("lbl"), orig], cons([sym("b"), alt], acc)) if al_truthy(emit_p) else acc)
+        seen1 = (xa_sb_put(orig, True, seen) if al_truthy(emit_p) else seen)
+        return xa_obj_a64_compact_stubs_live_m(tail(alts), names_m, ref_m, seen1, next)
+
+# Filter label list `ks` to those registered in `bclo-tbl`.
+# local
+def xa_obj_a64_bclo_filter(ks, bclo_tbl, acc):
+    if (ks is None):
+        return acc
+    else:
+        return xa_obj_a64_bclo_filter(tail(ks), bclo_tbl, (cons(head(ks), acc) if al_truthy(xa_sb_has_p(head(ks), bclo_tbl)) else acc))
+
 # Compile AArch64 user/runtime IR and validate label/extern invariants, returning (code data bss-sz gdefs bss-lbls)
 # so `lmod`, `cmod`, `u-irs`, and `rt-irs` become unreachable before object assembly and serialization.
 def xa_obj_a64_build_ir(cmod0, lmod, top_fn, fn_lbl_map, data_map, lib_p, lib_pfx, minos, exps, exts, tgt_desc, nursery_bytes, check_p):
@@ -1297,7 +1834,7 @@ def xa_obj_a64_build_ir(cmod0, lmod, top_fn, fn_lbl_map, data_map, lib_p, lib_pf
         else xa_obj_a64_irs_rt_refs(cons(exp_ir, cons(cb_ir, u_irs)), {}, None)
     )
     extra_roots = xa_obj_a64_jit_roots(uses_jit_p, xa_obj_a64_darwin_main_roots(apple_p, lib_p, xa_obj_rt_roots_for_opts(cmod2, lib_p, has_ffi, exact_p, None, ir_refs, bclo_flbls)))
-    u_refs0 = (None if al_truthy(uses_jit_p) else xa_air_rt_shake_scan_mod_fns(xa_air_mod_funcs(lmod), None))
+    u_refs0 = xa_air_rt_shake_scan_mod_fns(xa_air_mod_funcs(lmod), None)
     ffi_fl = (cons(True, True) if al_truthy(uses_jit_p) else xa_obj_ffi_ty_flags(exps, exts, cbs))
     obj_alts = (
         None
@@ -1309,28 +1846,36 @@ def xa_obj_a64_build_ir(cmod0, lmod, top_fn, fn_lbl_map, data_map, lib_p, lib_pf
         if al_truthy(uses_jit_p)
         else cons((sym("compact-lib") if al_truthy(lib_p) else sym("compact")), obj_alts)
     )
-    rt_pr = xa_air_rt_shaken_mod_and_lbl_map_mode(tgt_desc, lmod, extra_roots, None, link_mode)
-    rt_mod = head(rt_pr)
-    rt_lbl_map = tail(rt_pr)
-    bclo_refs1 = xa_be_a64_merge_bclos(bclo_refs0, xa_air_rt_collect_bclo_refs(rt_mod, cmod0))
-    rt_mod_data = xa_air_mod_data(rt_mod)
+    raw = xa_air_rt_shaken_raw_from_refs_opts(tgt_desc, u_refs0, extra_roots, link_mode, None)
+    rt_mod_data = nth(0, raw)
+    rt_rforms0 = nth(1, raw)
+    rt_sigs = nth(2, raw)
+    rt_lbl_map = nth(3, raw)
+    rt_names_m = xa_air_rt_rform_names_map(rt_rforms0, {})
     rt_dm = xa_be_a64_build_data_map_loop(rt_mod_data, {})
-    pswap = xa_obj_a64_apple_pthread_swap((apple_p if al_truthy(apple_p) else xa_tgt_android_p(tgt_desc)), xa_air_mod_funcs(rt_mod))
-    rr = xa_obj_a64_compile_fns(head(pswap), rt_lbl_map, rt_dm, cmod2, ra_tgt, None)
+    cmod2p = xa_air_preintern_data_loop(rt_mod_data, cmod2)
+    pswap = xa_obj_a64_apple_pthread_swap_rforms((apple_p if al_truthy(apple_p) else xa_tgt_android_p(tgt_desc)), rt_rforms0, rt_names_m)
+    rr = xa_obj_a64_compile_rt_rforms(head(pswap), tgt_desc, rt_sigs, rt_lbl_map, rt_dm, cmod2p, ra_tgt)
     cmod3 = head(rr)
     rt_irs = tail(rr)
     ipr = xa_be_a64_init_program_ir(cmod3, top_fn, fn_lbl_map)
     modf = head(ipr)
     init_ir = tail(ipr)
-    bclo_refs = (
-        map_keys(bclo_tbl)
-        if al_truthy(uses_jit_p)
-        else xa_be_a64_merge_bclos(bclo_refs1, xa_air_rt_collect_bclo_refs(None, modf))
-    )
     t_refs = (
         None
         if al_truthy(uses_jit_p)
         else xa_obj_a64_irs_collect_ref_lbls(rt_irs, xa_obj_a64_irs_collect_ref_lbls(u_irs, {}))
+    )
+    bclo_refs = (
+        map_keys(bclo_tbl)
+        if al_truthy(uses_jit_p)
+        else xa_be_a64_merge_bclos(
+            bclo_refs0,
+            xa_be_a64_merge_bclos(
+                xa_obj_a64_bclo_filter(map_keys(t_refs), bclo_tbl, None),
+                xa_air_rt_bclo_refs_from_fn_lists(None, rt_mod_data, modf, bclo_tbl)
+            )
+        )
     )
     shani_p = (uses_jit_p if al_truthy(uses_jit_p) else xa_sb_has_p("rt_sha256_blocks_shani", t_refs))
     crc32c_p = (uses_jit_p if al_truthy(uses_jit_p) else xa_sb_has_p("rt_crc32c_hw", t_refs))
@@ -1375,7 +1920,7 @@ def xa_obj_a64_build_ir(cmod0, lmod, top_fn, fn_lbl_map, data_map, lib_p, lib_pf
     cstubs = (
         None
         if al_truthy(uses_jit_p)
-        else xa_obj_a64_compact_stubs_live(obj_alts, xa_air_mod_funcs(rt_mod), stub_refs, {}, None)
+        else xa_obj_a64_compact_stubs_live_m(obj_alts, rt_names_m, stub_refs, {}, None)
     )
     tramp_ir = xa_append_fast(tramp_base, cstubs)
     code_all = xa_obj_flatten_irs_rev([
