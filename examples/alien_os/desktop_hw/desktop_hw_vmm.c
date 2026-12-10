@@ -1376,6 +1376,12 @@ int main(int argc, char **argv) {
                 munmap(run, (size_t)run_sz); close(vcpu_fd); munmap(ram, DHW_RAM_SIZE); close(vm_fd); close(kvm_fd);
                 return 1;
             }
+        } else if (o.require_tpm_nv && !o.tpm_nv_init) {
+            fprintf(stderr, "desktop_hw_vmm: TPM_ANCHOR_MISSING: %s (pass --tpm-nv-init to initialize)\n",
+                    o.tpm_anchor_file);
+            free(gpu.scanout_rgb); free(gpu.lock_rgb); free(gpu.unlock_rgb);
+            munmap(run, (size_t)run_sz); close(vcpu_fd); munmap(ram, DHW_RAM_SIZE); close(vm_fd); close(kvm_fd);
+            return 1;
         }
     }
 

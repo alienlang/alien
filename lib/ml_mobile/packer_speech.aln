@@ -852,27 +852,29 @@
 
   ;; Why the Silero STFT basis, encoder Conv1d and LSTM weight shapes cannot be packed, or nil: basis
   ;; [256, stft_out] or [256, 1, stft_out] with even stft_out in 2..1024, four kernel-3 convs that chain from
-  ;; n_bins = stft_out / 2, and LSTM weight_ih [c3, 4 * hid] beside weight_hh [hid, 4 * hid].
+  ;; n_bins = stft_out / 2 with outputs in 1..1024, and LSTM weight_ih [c3, 4 * hid] beside weight_hh [hid, 4 * hid]
+  ;; with hid in 1..1024 (bounding GGUF VAD dims before repacking even when hparams is nil).
   (def- vad-shape-error ((sd (list i64)) (d0 (list i64)) (d1 (list i64)) (d2 (list i64)) (d3 (list i64))
                          (dih (list i64)) (dhh (list i64))) -> (? str)
     (let* ((stft-out (cond ((fx= (len sd) 2) (cadr sd)) ((fx= (len sd) 3) (at sd 2)) (t 0)))
            (n-bins (fx/ stft-out 2)))
       (cond
-        ((or (not (fx= (car sd) 256)) (and (fx= (len sd) 3) (not (fx= (cadr sd) 1)))
-             (fx< stft-out 2) (not (fx= (fxand stft-out 1) 0)) (fx> stft-out 1024))
+        ((or (fx< stft-out 2) (fx> stft-out 1024) (not (fx= (fxand stft-out 1) 0))
+             (not (fx= (car sd) 256)) (and (fx= (len sd) 3) (not (fx= (cadr sd) 1))))
          "Silero STFT basis must be [256, d_out] or [256, 1, d_out] with even d_out in 2..1024")
         ((or (not (conv3-dims-p d0 n-bins)) (not (conv3-dims-p d1 (at d0 2)))
              (not (conv3-dims-p d2 (at d1 2))) (not (conv3-dims-p d3 (at d2 2))))
-         "Silero encoder Conv1d shapes do not chain cleanly (expected k_w=3)")
+         "Silero encoder Conv1d shapes do not chain cleanly (expected k_w=3, channels 1..1024)")
         ((or (not (fx= (len dih) 2)) (not (fx= (len dhh) 2))
+             (fx< (car dhh) 1) (fx> (car dhh) 1024)
              (not (fx= (car dih) (at d3 2))) (not (fx= (cadr dih) (cadr dhh)))
              (not (fx= (fx* 4 (car dhh)) (cadr dih))))
          "Silero LSTM weight_ih/weight_hh shape mismatch")
         (t nil))))
 
-  ;; True when d is a kernel-3 Conv1d weight [3, c_in, c_out] reading c-in channels.
+  ;; True when d is a kernel-3 Conv1d weight [3, c_in, c_out] reading c-in channels with c_out in 1..1024.
   (def- conv3-dims-p ((d (list i64)) (c-in i64)) -> bool
-    (and (fx= (len d) 3) (fx= (car d) 3) (fx= (cadr d) c-in)))
+    (and (fx= (len d) 3) (fx= (car d) 3) (fx= (cadr d) c-in) (fx>= (at d 2) 1) (fx<= (at d 2) 1024)))
 
   ;; Why the bias/output byte lengths or the ggml header dims disagree with the tensor shapes, or nil: every
   ;; encoder bias holds its conv's c_out floats, decoder.decoder.2.weight hid floats, and (when present) the LSTM
