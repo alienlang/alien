@@ -1,0 +1,880 @@
+;;; lib/ml/cuda_retrieval_infonce.aln -- Pure-Alien fused GPU Two-Tower In-Batch InfoNCE /
+;;; Log-Q Contrastive Retrieval Loss & L2-Normalization forward+backward PTX kernels and
+;;; end-to-end CUDA-Graph PLAN_CREATE training plans.
+;;;
+;;; 100% pure (--caps none, zero !dyn, zero bra.uni, zero C runtime edits). Emits 6 zero-stack,
+;;; zero-spill sm_80/sm_90 PTX kernels (f32, bf16, f16) with zero atomics:
+;;;   * alien_infonce_logq_fwd_bwd_{f32,bf16,f16}: 1 CTA/query (256 threads, 1 <= B <= 65535,
+;;;     1 <= N <= 8192) fusing temperature-scaled logits + optional canonical Yi et al. RecSys'19
+;;;     / TFRS Log-Q popularity bias correction (logits[i,j] = S[i,j] * inv_tau - log_q[j] on all
+;;;     columns j in [0, N) including j == pos_idx[i] when flags=1) + numerically stable
+;;;     log-softmax InfoNCE loss [B] and exact analytic d_sim [B, N].
+;;;   * alien_l2norm_fwd_bwd_{f32,bf16,f16}: 1 CTA/row (256 threads, 1 <= B <= 65535,
+;;;     1 <= D <= 4096, eps > 0) fusing unit-sphere L2 normalization forward (mode=0) and
+;;;     exact analytic backward d_x = (d_y - y * dot(y, d_y)) * inv_norm (mode=1).
+;;;   * two-tower-infonce-plan-build: complete CUDA-Graph-capturable Two-Tower Retrieval
+;;;     training step (l2norm(Q) -> l2norm(K) -> GEMM(Q, K^T) -> infonce_logq_fwd_bwd ->
+;;;     GEMM(dS, K) -> GEMM(dS^T, Q) -> l2norm_bwd(Q) -> l2norm_bwd(K)).
+
+(module ml.cuda_retrieval_infonce
+  (import ml.cuda_moe_route_fused :as mr)
+  (import ml.math_pure :as mp)
+  (import ml.bin_codec :as bc)
+  (export InfoNceCfg make-infoncecfg infoncecfg-p
+          infoncecfg-dt infoncecfg-b-size infoncecfg-n-items
+          infoncecfg-inv-tau-bits infoncecfg-scale-bits infoncecfg-flags
+          L2NormCfg make-l2normcfg l2normcfg-p
+          l2normcfg-dt l2normcfg-b-size l2normcfg-d-dim l2normcfg-eps-bits l2normcfg-mode
+          TwoTowerCfg make-twotowercfg twotowercfg-p
+          twotowercfg-dt twotowercfg-b-size twotowercfg-n-items twotowercfg-d-dim
+          twotowercfg-inv-tau-bits twotowercfg-scale-bits twotowercfg-eps-bits twotowercfg-flags
+          InceKSpec make-incekspec incekspec-p incekspec-name incekspec-ptx incekspec-threads
+          IncePlan make-inceplan inceplan-p
+          inceplan-lines inceplan-out-regs inceplan-out-names inceplan-regs
+          InceHandle make-incehandle incehandle-p incehandle-pid incehandle-plan incehandle-kids
+          ince-f32-bits ince-finite-nonneg-bits-p ince-finite-pos-bits-p
+          infonce-cfg-ok-p l2norm-cfg-ok-p two-tower-cfg-ok-p
+          infonce-name infonce-grid infonce-ptx-for infonce-ptx
+          l2norm-name l2norm-grid l2norm-ptx-for l2norm-ptx
+          infonce-input-keys infonce-output-keys
+          two-tower-input-keys two-tower-output-keys
+          infonce-kernels-for two-tower-kernels-for ince-all-kernels-for
+          infonce-plan-build two-tower-infonce-plan-build
+          infonce-plan-compile! two-tower-infonce-plan-compile!
+          ince-plan-run! ince-plan-free!
+          infonce-cpu-fp64-ref infonce-fd-grad-max-err
+          l2norm-fwd-cpu-fp64-ref l2norm-bwd-cpu-fp64-ref l2norm-fd-grad-max-err
+          two-tower-cpu-fp64-ref two-tower-fd-grad-max-err)
+
+  ;; ---------------------------------------------------------------------------
+  ;; Configs, structs, and fail-closed validation
+  ;; ---------------------------------------------------------------------------
+
+  ;; InfoNCE + Log-Q config: dtype, batch B (1..65535), items N (1..8192), inv_tau > 0,
+  ;; scale >= 0, and flags in {0, 1} (bit 0 enables canonical Log-Q correction on all columns).
+  (struct InfoNceCfg
+    (dt sym) (b-size i64) (n-items i64) (inv-tau-bits i64) (scale-bits i64) (flags i64))
+
+  ;; L2-normalization forward/backward config: dtype, rows B (1..65535), dim D (1..4096),
+  ;; eps > 0, and mode in {0 (fwd), 1 (bwd)}.
+  (struct L2NormCfg
+    (dt sym) (b-size i64) (d-dim i64) (eps-bits i64) (mode i64))
+
+  ;; End-to-end Two-Tower Retrieval training step config (Q [B,D], K [N,D]).
+  (struct TwoTowerCfg
+    (dt sym) (b-size i64) (n-items i64) (d-dim i64)
+    (inv-tau-bits i64) (scale-bits i64) (eps-bits i64) (flags i64))
+
+  ;; One PTX kernel spec: entry symbol, PTX source text, and threads per CTA.
+  (struct InceKSpec (name str) (ptx str) (threads i64))
+
+  ;; Pure compiled CUDA-Graph PLAN_CREATE plan.
+  (struct IncePlan
+    (lines (list str)) (out-regs (list i64)) (out-names (list str)) (regs (map str i64)))
+
+  ;; Live compiled plan handle.
+  (struct InceHandle (pid i64) (plan IncePlan) (kids (map str i64)))
+
+  ;; Encodes f64 scalar x into its IEEE-754 float32 unsigned 32-bit pattern.
+  (def ince-f32-bits ((x f64)) -> i64 (bc/f32-to-bits x))
+
+  ;; True when IEEE-754 f32 bit pattern is finite and >= +0.0 (sign=0, exp<255).
+  (def ince-finite-nonneg-bits-p ((bits i64)) -> bool
+    (and (fx>= bits 0) (fx< bits 2139095040)))
+
+  ;; True when IEEE-754 f32 bit pattern is finite and strictly > 0.0.
+  (def ince-finite-pos-bits-p ((bits i64)) -> bool
+    (and (fx> bits 0) (fx< bits 2139095040)))
+
+  ;; True when InfoNceCfg satisfies all dtype, grid, item, temperature, scale, and flag invariants.
+  (def infonce-cfg-ok-p ((c InfoNceCfg)) -> bool
+    (and (mr/moe-dt-ok-p (infoncecfg-dt c))
+         (fx>= (infoncecfg-b-size c) 1) (fx<= (infoncecfg-b-size c) 65535)
+         (fx>= (infoncecfg-n-items c) 1) (fx<= (infoncecfg-n-items c) 8192)
+         (ince-finite-pos-bits-p (infoncecfg-inv-tau-bits c))
+         (ince-finite-nonneg-bits-p (infoncecfg-scale-bits c))
+         (or (fx= (infoncecfg-flags c) 0) (fx= (infoncecfg-flags c) 1))))
+
+  ;; True when L2NormCfg satisfies all dtype, grid, dim, eps, and mode invariants.
+  (def l2norm-cfg-ok-p ((c L2NormCfg)) -> bool
+    (and (mr/moe-dt-ok-p (l2normcfg-dt c))
+         (fx>= (l2normcfg-b-size c) 1) (fx<= (l2normcfg-b-size c) 65535)
+         (fx>= (l2normcfg-d-dim c) 1) (fx<= (l2normcfg-d-dim c) 4096)
+         (ince-finite-pos-bits-p (l2normcfg-eps-bits c))
+         (or (fx= (l2normcfg-mode c) 0) (fx= (l2normcfg-mode c) 1))))
+
+  ;; True when TwoTowerCfg satisfies all dtype, query/item/dim, temperature, scale, eps, and flag bounds.
+  (def two-tower-cfg-ok-p ((c TwoTowerCfg)) -> bool
+    (and (mr/moe-dt-ok-p (twotowercfg-dt c))
+         (fx>= (twotowercfg-b-size c) 1) (fx<= (twotowercfg-b-size c) 65535)
+         (fx>= (twotowercfg-n-items c) 1) (fx<= (twotowercfg-n-items c) 8192)
+         (fx>= (twotowercfg-d-dim c) 1) (fx<= (twotowercfg-d-dim c) 4096)
+         (ince-finite-pos-bits-p (twotowercfg-inv-tau-bits c))
+         (ince-finite-nonneg-bits-p (twotowercfg-scale-bits c))
+         (ince-finite-pos-bits-p (twotowercfg-eps-bits c))
+         (or (fx= (twotowercfg-flags c) 0) (fx= (twotowercfg-flags c) 1))))
+
+  ;; Fails closed on an invalid InfoNceCfg.
+  (def- check-in-cfg! ((who str) (c InfoNceCfg)) -> bool
+    (if (infonce-cfg-ok-p c) t
+      (error (cat who ": invalid InfoNceCfg dt=" (str (infoncecfg-dt c))
+                  " B=" (str (infoncecfg-b-size c)) " N=" (str (infoncecfg-n-items c))))))
+
+  ;; Fails closed on an invalid TwoTowerCfg.
+  (def- check-tt-cfg! ((who str) (c TwoTowerCfg)) -> bool
+    (if (two-tower-cfg-ok-p c) t
+      (error (cat who ": invalid TwoTowerCfg dt=" (str (twotowercfg-dt c))
+                  " B=" (str (twotowercfg-b-size c)) " N=" (str (twotowercfg-n-items c))
+                  " D=" (str (twotowercfg-d-dim c))))))
+
+  ;; Element byte width for supported floating-point dtypes (f32=4, bf16/f16=2).
+  (def- dt-esz ((dt sym)) -> i64 (if (eq dt 'f32) 4 2))
+
+  ;; Pointer alignment bitmask for supported floating-point dtypes (f32=3, bf16/f16=1).
+  (def- dt-align-mask ((dt sym)) -> i64 (if (eq dt 'f32) 3 1))
+
+  ;; ---------------------------------------------------------------------------
+  ;; Shared PTX safety prologues & 256-thread SMEM halving-tree reduction
+  ;; ---------------------------------------------------------------------------
+
+  ;; Emits non-overlap check between byte ranges [a, a+na) and [b, b+nb), OR-ing into %p28.
+  (def- emit-no-alias ((a str) (na str) (b str) (nb str)) -> (list str)
+    (mr/map-ins
+      (list (cat "add.u64 %rd34, " a ", " na)
+            (cat "add.u64 %rd35, " b ", " nb)
+            (cat "setp.lt.u64 %p29, " a ", %rd35")
+            (cat "setp.lt.u64 %p30, " b ", %rd34")
+            "and.pred %p29, %p29, %p30"
+            "or.pred %p28, %p28, %p29")))
+
+  ;; Common Stage-A block/grid/B/second-dim checks into %p28 before any 64-bit product.
+  (def- stage-a-common ((max-dim2 i64)) -> (list str)
+    (mr/map-ins
+      (list "mov.u32 %r92, %ntid.x" "setp.ne.u32 %p28, %r92, 256"
+            "mov.u32 %r92, %ntid.y" "setp.ne.u32 %p29, %r92, 1" "or.pred %p28, %p28, %p29"
+            "mov.u32 %r92, %ntid.z" "setp.ne.u32 %p29, %r92, 1" "or.pred %p28, %p28, %p29"
+            "mov.u32 %r92, %nctaid.y" "setp.ne.u32 %p29, %r92, 1" "or.pred %p28, %p28, %p29"
+            "mov.u32 %r92, %nctaid.z" "setp.ne.u32 %p29, %r92, 1" "or.pred %p28, %p28, %p29"
+            "setp.eq.u32 %p29, %r80, 0" "or.pred %p28, %p28, %p29"
+            "setp.gt.u32 %p29, %r80, 65535" "or.pred %p28, %p28, %p29"
+            "mov.u32 %r92, %nctaid.x" "setp.ne.u32 %p29, %r92, %r80" "or.pred %p28, %p28, %p29"
+            "setp.eq.u32 %p29, %r81, 0" "or.pred %p28, %p28, %p29"
+            (cat "setp.gt.u32 %p29, %r81, " (str max-dim2)) "or.pred %p28, %p28, %p29")))
+
+  ;; Two-stage safety prologue for alien_infonce_logq_fwd_bwd_{f32,bf16,f16}.
+  (def- ince-guard ((dt sym)) -> (list str)
+    (let ((sh (if (fx= (dt-esz dt) 4) "2" "1")))
+      (mr/cat-lines
+        (list
+          (stage-a-common 8192)
+          (mr/map-ins
+            (list "setp.eq.u32 %p29, %r82, 0" "or.pred %p28, %p28, %p29"
+                  "setp.ge.u32 %p29, %r82, 2139095040" "or.pred %p28, %p28, %p29"
+                  "setp.ge.u32 %p29, %r83, 2139095040" "or.pred %p28, %p28, %p29"
+                  "setp.gt.u32 %p29, %r84, 1" "or.pred %p28, %p28, %p29"
+                  "@%p28 trap"
+                  ;; Stage B: 64-bit product lengths, alignment, non-aliasing
+                  "mul.wide.u32 %rd28, %r80, %r81"
+                  "cvt.u64.u32 %rd29, %r80"
+                  "cvt.u64.u32 %rd30, %r81"
+                  "setp.lt.u64 %p28, %rd20, %rd28"
+                  "setp.lt.u64 %p29, %rd21, %rd29" "or.pred %p28, %p28, %p29"
+                  "setp.lt.u64 %p29, %rd22, %rd30" "or.pred %p28, %p28, %p29"
+                  "setp.lt.u64 %p29, %rd23, %rd29" "or.pred %p28, %p28, %p29"
+                  "setp.lt.u64 %p29, %rd24, %rd28" "or.pred %p28, %p28, %p29"))
+          (mr/extra-lines
+            (list (mr/elem-align-check (list "%rd1" "%rd5") (dt-align-mask dt))
+                  (mr/elem-align-check (list "%rd2" "%rd3" "%rd4") 3)))
+          (mr/map-ins
+            (list (cat "shl.b64 %rd26, %rd28, " sh)
+                  "shl.b64 %rd27, %rd29, 2"
+                  "cvt.u64.u32 %rd31, %r81"
+                  "shl.b64 %rd31, %rd31, 2"))
+          (emit-no-alias "%rd5" "%rd26" "%rd1" "%rd26")
+          (emit-no-alias "%rd5" "%rd26" "%rd2" "%rd27")
+          (emit-no-alias "%rd5" "%rd26" "%rd3" "%rd31")
+          (emit-no-alias "%rd5" "%rd26" "%rd4" "%rd27")
+          (emit-no-alias "%rd4" "%rd27" "%rd1" "%rd26")
+          (emit-no-alias "%rd4" "%rd27" "%rd2" "%rd27")
+          (emit-no-alias "%rd4" "%rd27" "%rd3" "%rd31")
+          (list (mr/ins "@%p28 trap"))))))
+
+  ;; Two-stage safety prologue for alien_l2norm_fwd_bwd_{f32,bf16,f16}.
+  (def- l2n-guard ((dt sym)) -> (list str)
+    (let ((sh (if (fx= (dt-esz dt) 4) "2" "1")))
+      (mr/cat-lines
+        (list
+          (stage-a-common 4096)
+          (mr/map-ins
+            (list "setp.eq.u32 %p29, %r82, 0" "or.pred %p28, %p28, %p29"
+                  "setp.ge.u32 %p29, %r82, 2139095040" "or.pred %p28, %p28, %p29"
+                  "setp.gt.u32 %p29, %r83, 1" "or.pred %p28, %p28, %p29"
+                  "@%p28 trap"
+                  ;; Stage B: 64-bit product lengths, alignment, non-aliasing
+                  "mul.wide.u32 %rd28, %r80, %r81"
+                  "cvt.u64.u32 %rd29, %r80"
+                  "setp.lt.u64 %p28, %rd20, %rd28"
+                  "setp.lt.u64 %p29, %rd21, %rd28" "or.pred %p28, %p28, %p29"
+                  "setp.lt.u64 %p29, %rd22, %rd29" "or.pred %p28, %p28, %p29"
+                  "setp.lt.u64 %p29, %rd23, %rd28" "or.pred %p28, %p28, %p29"))
+          (mr/extra-lines
+            (list (mr/elem-align-check (list "%rd1" "%rd2" "%rd4") (dt-align-mask dt))
+                  (mr/elem-align-check (list "%rd3") 3)))
+          (mr/map-ins
+            (list (cat "shl.b64 %rd26, %rd28, " sh)
+                  "shl.b64 %rd27, %rd29, 2"))
+          (emit-no-alias "%rd4" "%rd26" "%rd1" "%rd26")
+          (emit-no-alias "%rd4" "%rd26" "%rd2" "%rd26")
+          (emit-no-alias "%rd4" "%rd26" "%rd3" "%rd27")
+          (emit-no-alias "%rd3" "%rd27" "%rd1" "%rd26")
+          (emit-no-alias "%rd3" "%rd27" "%rd2" "%rd26")
+          (list (mr/ins "@%p28 trap"))))))
+
+  ;; Emits 256-thread SMEM halving-tree reduction of %f20 using binary op (result at [%r94]).
+  (def- emit-smem-red1 ((tag str) (op str)) -> (list str)
+    (let ((l-step (cat "L_" tag "_STEP")) (l-sync (cat "L_" tag "_SYNC")))
+      (mr/cat-lines
+        (list
+          (mr/map-ins (list "shl.b32 %r20, %r3, 2"
+                            "add.u32 %r21, %r94, %r20"
+                            "st.shared.f32 [%r21], %f20"
+                            "bar.sync 0"
+                            "mov.u32 %r23, 128"))
+          (list (cat l-step ":"))
+          (mr/map-ins (list "setp.lt.u32 %p12, %r3, %r23"
+                            (cat "@!%p12 bra " l-sync)
+                            "add.u32 %r24, %r3, %r23"
+                            "shl.b32 %r24, %r24, 2"
+                            "add.u32 %r24, %r94, %r24"
+                            "ld.shared.f32 %f28, [%r24]"
+                            (cat op " %f20, %f20, %f28")
+                            "st.shared.f32 [%r21], %f20"))
+          (list (cat l-sync ":"))
+          (mr/map-ins (list "bar.sync 0"
+                            "shr.u32 %r23, %r23, 1"
+                            "setp.gt.u32 %p13, %r23, 0"
+                            (cat "@%p13 bra " l-step)))))))
+
+  ;; ---------------------------------------------------------------------------
+  ;; Kernel 1: alien_infonce_logq_fwd_bwd_{f32,bf16,f16}
+  ;; 1 CTA per query (grid=(B,1,1), block=(256,1,1), 1024B SMEM), 1 <= N <= 8192.
+  ;; ---------------------------------------------------------------------------
+
+  ;; Entry symbol name for the fused InfoNCE + Log-Q forward + backward kernel.
+  (def infonce-name ((dt sym)) -> str
+    (let ((_d (mr/check-dt! "infonce-name" dt))) (cat "alien_infonce_logq_fwd_bwd_" (str dt))))
+
+  ;; Launch grid (B, 1, 1) for the fused InfoNCE + Log-Q kernel.
+  (def infonce-grid ((b i64)) -> (list i64) (list b 1 1))
+
+  ;; Loads sim[i, j] * inv_tau - (log_q[j] if flags != 0 else 0) into %f0.
+  (def- emit-load-logit ((dt sym) (tag str)) -> (list str)
+    (let ((l-skip (cat "L_IN_SLQ_" tag)))
+      (mr/cat-lines
+        (list (mr/ld-elem dt "%f0" "%rd1" "%r6")
+              (mr/map-ins (list "mul.rn.f32 %f0, %f0, %f15"
+                                (cat "@!%p10 bra " l-skip)))
+              (mr/ld-elem 'f32 "%f1" "%rd3" "%r5")
+              (mr/map-ins (list "sub.rn.f32 %f0, %f0, %f1"))
+              (list (cat l-skip ":"))))))
+
+  ;; Emits complete PTX entry for fused InfoNCE + Log-Q forward + backward.
+  (def- infonce-entry ((dt sym)) -> (list str)
+    (let ((ps (list (cons 'ptr "sim") (cons 'ptr "pos_idx") (cons 'ptr "log_q")
+                    (cons 'ptr "losses") (cons 'ptr "d_sim")
+                    (cons 'u32 "b_size") (cons 'u32 "n_items")
+                    (cons 'u32 "inv_tau_bits") (cons 'u32 "scale_bits") (cons 'u32 "flags"))))
+      (mr/cat-lines
+        (list (mr/head (infonce-name dt) (mr/decl-params ps) 256 1024)
+              (mr/load-params ps 1 80)
+              (ince-guard dt)
+              (mr/map-ins (list "mov.u32 %r2, %ctaid.x"
+                                "mov.u32 %r3, %tid.x"
+                                "mov.b32 %f15, %r82"
+                                "mov.b32 %f16, %r83"
+                                "mul.rn.f32 %f17, %f16, %f15"
+                                "setp.ne.u32 %p10, %r84, 0"
+                                "mul.lo.u32 %r4, %r2, %r81"))
+              (mr/addr "%rd32" "%rd2" "%r2" 4)
+              (mr/map-ins (list "ld.global.nc.u32 %r1, [%rd32]"
+                                "setp.ge.u32 %p28, %r1, %r81"
+                                "@%p28 trap"
+                                ;; Pass 1: m = max_j logit[i, j]
+                                "mov.f32 %f20, 0fFF800000"
+                                "mov.u32 %r5, %r3"))
+              (list "L_IN_P1:")
+              (mr/map-ins (list "setp.ge.u32 %p2, %r5, %r81" "@%p2 bra L_IN_P1_RED"
+                                "add.u32 %r6, %r4, %r5"))
+              (emit-load-logit dt "P1")
+              (mr/map-ins (list "max.NaN.f32 %f20, %f20, %f0"
+                                "add.u32 %r5, %r5, 256" "bra L_IN_P1"))
+              (list "L_IN_P1_RED:")
+              (emit-smem-red1 "IN_P1" "max.NaN.f32")
+              (mr/map-ins (list "ld.shared.f32 %f18, [%r94]"
+                                "bar.sync 0"
+                                ;; Pass 2: Z = sum_j exp(logit[i, j] - m)
+                                "mov.f32 %f20, 0f00000000"
+                                "mov.u32 %r5, %r3"))
+              (list "L_IN_P2:")
+              (mr/map-ins (list "setp.ge.u32 %p3, %r5, %r81" "@%p3 bra L_IN_P2_RED"
+                                "add.u32 %r6, %r4, %r5"))
+              (emit-load-logit dt "P2")
+              (mr/map-ins (list "sub.rn.f32 %f2, %f0, %f18"
+                                "mul.rn.f32 %f3, %f2, 0f3FB8AA3B"
+                                "ex2.approx.f32 %f3, %f3"
+                                "add.rn.f32 %f20, %f20, %f3"
+                                "add.u32 %r5, %r5, 256" "bra L_IN_P2"))
+              (list "L_IN_P2_RED:")
+              (emit-smem-red1 "IN_P2" "add.rn.f32")
+              (mr/map-ins (list "setp.ne.u32 %p5, %r3, 0" "@%p5 bra L_IN_BCAST"
+                                "mov.u32 %r5, %r1"
+                                "add.u32 %r6, %r4, %r1"))
+              (emit-load-logit dt "POS")
+              (mr/map-ins (list "sub.rn.f32 %f4, %f0, %f18"
+                                "lg2.approx.f32 %f5, %f20"
+                                "mul.rn.f32 %f5, %f5, 0f3F317218"
+                                "sub.rn.f32 %f5, %f5, %f4"))
+              (mr/st-elem 'f32 "%rd4" "%r2" "%f5")
+              (mr/map-ins (list "div.rn.f32 %f6, 0f3F800000, %f20"
+                                "st.shared.f32 [%r94], %f6"))
+              (list "L_IN_BCAST:")
+              (mr/map-ins (list "bar.sync 0"
+                                "ld.shared.f32 %f24, [%r94]"
+                                ;; Pass 3: d_sim[i, j] = scale * inv_tau * (p_j - 1[j == pos])
+                                "mov.u32 %r5, %r3"))
+              (list "L_IN_P3:")
+              (mr/map-ins (list "setp.ge.u32 %p6, %r5, %r81" "@%p6 bra L_IN_DONE"
+                                "add.u32 %r6, %r4, %r5"))
+              (emit-load-logit dt "P3")
+              (mr/map-ins (list "sub.rn.f32 %f2, %f0, %f18"
+                                "mul.rn.f32 %f3, %f2, 0f3FB8AA3B"
+                                "ex2.approx.f32 %f3, %f3"
+                                "mul.rn.f32 %f3, %f3, %f24"
+                                "setp.eq.u32 %p7, %r5, %r1"
+                                "selp.f32 %f4, 0f3F800000, 0f00000000, %p7"
+                                "sub.rn.f32 %f3, %f3, %f4"
+                                "mul.rn.f32 %f3, %f3, %f17"))
+              (mr/st-elem dt "%rd5" "%r6" "%f3")
+              (mr/map-ins (list "add.u32 %r5, %r5, 256" "bra L_IN_P3"))
+              (list "L_IN_DONE:" (mr/ins "ret") "}")))))
+
+  ;; Emits sm_80 or sm_90 PTX module for fused InfoNCE + Log-Q forward + backward.
+  (def infonce-ptx-for ((arch str) (dt sym)) -> str
+    (let ((_a (mr/check-arch! "infonce-ptx-for" arch)) (_d (mr/check-dt! "infonce-ptx-for" dt)))
+      (mr/moe-ptx-module-for arch (list (infonce-entry dt)))))
+
+  ;; Default sm_80 PTX module for fused InfoNCE + Log-Q forward + backward.
+  (def infonce-ptx ((dt sym)) -> str (infonce-ptx-for "sm_80" dt))
+
+  ;; ---------------------------------------------------------------------------
+  ;; Kernel 2: alien_l2norm_fwd_bwd_{f32,bf16,f16}
+  ;; 1 CTA per row (grid=(B,1,1), block=(256,1,1), 1024B SMEM), 1 <= D <= 4096.
+  ;; mode=0: y = x / sqrt(sum(x^2) + eps), inv_norm[b] = 1/sqrt(sum(x^2) + eps).
+  ;; mode=1: d_x = (d_y - y * dot(y, d_y)) * inv_norm[b].
+  ;; ---------------------------------------------------------------------------
+
+  ;; Entry symbol name for the fused L2-normalization forward/backward kernel.
+  (def l2norm-name ((dt sym)) -> str
+    (let ((_d (mr/check-dt! "l2norm-name" dt))) (cat "alien_l2norm_fwd_bwd_" (str dt))))
+
+  ;; Launch grid (B, 1, 1) for the fused L2-normalization kernel.
+  (def l2norm-grid ((b i64)) -> (list i64) (list b 1 1))
+
+  ;; Emits complete PTX entry for fused L2-normalization forward (mode=0) and backward (mode=1).
+  (def- l2norm-entry ((dt sym)) -> (list str)
+    (let ((ps (list (cons 'ptr "in_a") (cons 'ptr "in_b") (cons 'ptr "inv_norm") (cons 'ptr "out")
+                    (cons 'u32 "b_size") (cons 'u32 "d_dim")
+                    (cons 'u32 "eps_bits") (cons 'u32 "mode"))))
+      (mr/cat-lines
+        (list (mr/head (l2norm-name dt) (mr/decl-params ps) 256 1024)
+              (mr/load-params ps 1 80)
+              (l2n-guard dt)
+              (mr/map-ins (list "mov.u32 %r2, %ctaid.x"
+                                "mov.u32 %r3, %tid.x"
+                                "mov.b32 %f15, %r82"
+                                "mul.lo.u32 %r4, %r2, %r81"
+                                "setp.ne.u32 %p1, %r83, 0"
+                                "@%p1 bra L_L2_BWD"
+                                ;; Mode 0 (Forward): ss = sum_d x^2
+                                "mov.f32 %f20, 0f00000000"
+                                "mov.u32 %r5, %r3"))
+              (list "L_L2_F1:")
+              (mr/map-ins (list "setp.ge.u32 %p2, %r5, %r81" "@%p2 bra L_L2_F1_RED"
+                                "add.u32 %r6, %r4, %r5"))
+              (mr/ld-elem dt "%f0" "%rd1" "%r6")
+              (mr/map-ins (list "fma.rn.f32 %f20, %f0, %f0, %f20"
+                                "add.u32 %r5, %r5, 256" "bra L_L2_F1"))
+              (list "L_L2_F1_RED:")
+              (emit-smem-red1 "L2_F" "add.rn.f32")
+              (mr/map-ins (list "setp.ne.u32 %p3, %r3, 0" "@%p3 bra L_L2_F_BCAST"
+                                "add.rn.f32 %f4, %f20, %f15"
+                                "sqrt.rn.f32 %f4, %f4"
+                                "div.rn.f32 %f4, 0f3F800000, %f4"))
+              (mr/st-elem 'f32 "%rd3" "%r2" "%f4")
+              (mr/map-ins (list "st.shared.f32 [%r94], %f4"))
+              (list "L_L2_F_BCAST:")
+              (mr/map-ins (list "bar.sync 0"
+                                "ld.shared.f32 %f18, [%r94]"
+                                "mov.u32 %r5, %r3"))
+              (list "L_L2_F2:")
+              (mr/map-ins (list "setp.ge.u32 %p4, %r5, %r81" "@%p4 bra L_L2_DONE"
+                                "add.u32 %r6, %r4, %r5"))
+              (mr/ld-elem dt "%f0" "%rd1" "%r6")
+              (mr/map-ins (list "mul.rn.f32 %f0, %f0, %f18"))
+              (mr/st-elem dt "%rd4" "%r6" "%f0")
+              (mr/map-ins (list "add.u32 %r5, %r5, 256" "bra L_L2_F2"))
+              ;; Mode 1 (Backward): dot = sum_d y * d_y; d_x = (d_y - y * dot) * inv_norm[b]
+              (list "L_L2_BWD:")
+              (mr/map-ins (list "mov.f32 %f20, 0f00000000"
+                                "mov.u32 %r5, %r3"))
+              (list "L_L2_B1:")
+              (mr/map-ins (list "setp.ge.u32 %p5, %r5, %r81" "@%p5 bra L_L2_B1_RED"
+                                "add.u32 %r6, %r4, %r5"))
+              (mr/ld-elem dt "%f0" "%rd1" "%r6")
+              (mr/ld-elem dt "%f1" "%rd2" "%r6")
+              (mr/map-ins (list "fma.rn.f32 %f20, %f0, %f1, %f20"
+                                "add.u32 %r5, %r5, 256" "bra L_L2_B1"))
+              (list "L_L2_B1_RED:")
+              (emit-smem-red1 "L2_B" "add.rn.f32")
+              (mr/map-ins (list "ld.shared.f32 %f18, [%r94]"))
+              (mr/ld-elem 'f32 "%f19" "%rd3" "%r2")
+              (mr/map-ins (list "neg.f32 %f21, %f18"
+                                "mov.u32 %r5, %r3"))
+              (list "L_L2_B2:")
+              (mr/map-ins (list "setp.ge.u32 %p6, %r5, %r81" "@%p6 bra L_L2_DONE"
+                                "add.u32 %r6, %r4, %r5"))
+              (mr/ld-elem dt "%f0" "%rd1" "%r6")
+              (mr/ld-elem dt "%f1" "%rd2" "%r6")
+              (mr/map-ins (list "fma.rn.f32 %f2, %f0, %f21, %f1"
+                                "mul.rn.f32 %f2, %f2, %f19"))
+              (mr/st-elem dt "%rd4" "%r6" "%f2")
+              (mr/map-ins (list "add.u32 %r5, %r5, 256" "bra L_L2_B2"))
+              (list "L_L2_DONE:" (mr/ins "ret") "}")))))
+
+  ;; Emits sm_80 or sm_90 PTX module for fused L2-normalization forward/backward.
+  (def l2norm-ptx-for ((arch str) (dt sym)) -> str
+    (let ((_a (mr/check-arch! "l2norm-ptx-for" arch)) (_d (mr/check-dt! "l2norm-ptx-for" dt)))
+      (mr/moe-ptx-module-for arch (list (l2norm-entry dt)))))
+
+  ;; Default sm_80 PTX module for fused L2-normalization forward/backward.
+  (def l2norm-ptx ((dt sym)) -> str (l2norm-ptx-for "sm_80" dt))
+
+  ;; ---------------------------------------------------------------------------
+  ;; CUDA-Graph PLAN_CREATE Builders & Effect-Polymorphic Lifecycles
+  ;; ---------------------------------------------------------------------------
+
+  ;; Ordered input tensor names for standalone InfoNCE + Log-Q plan.
+  (def infonce-input-keys () -> (list str) (list "sim" "pos_idx" "log_q"))
+
+  ;; Ordered output tensor names for standalone InfoNCE + Log-Q plan.
+  (def infonce-output-keys () -> (list str) (list "losses" "d_sim"))
+
+  ;; Ordered input tensor names for end-to-end Two-Tower Retrieval training plan.
+  (def two-tower-input-keys () -> (list str) (list "q" "k" "pos_idx" "log_q"))
+
+  ;; Ordered output tensor names for end-to-end Two-Tower Retrieval training plan.
+  (def two-tower-output-keys () -> (list str) (list "losses" "d_q" "d_k" "d_sim" "sim"))
+
+  ;; Returns the InfoNCE kernel spec required by InfoNceCfg for arch.
+  (def infonce-kernels-for ((arch str) (c InfoNceCfg)) -> (list InceKSpec)
+    (let ((_ok (check-in-cfg! "infonce-kernels-for" c)) (dt (infoncecfg-dt c)))
+      (list (make-incekspec (infonce-name dt) (infonce-ptx-for arch dt) 256))))
+
+  ;; Returns the 2 kernel specs (l2norm + infonce) required by TwoTowerCfg for arch.
+  (def two-tower-kernels-for ((arch str) (c TwoTowerCfg)) -> (list InceKSpec)
+    (let ((_ok (check-tt-cfg! "two-tower-kernels-for" c)) (dt (twotowercfg-dt c)))
+      (list (make-incekspec (l2norm-name dt) (l2norm-ptx-for arch dt) 256)
+            (make-incekspec (infonce-name dt) (infonce-ptx-for arch dt) 256))))
+
+  ;; Full 6-kernel inventory (2 families x 3 dtypes) for ptxas verification sweeps.
+  (def ince-all-kernels-for ((arch str)) -> (list InceKSpec)
+    (list (make-incekspec (infonce-name 'f32) (infonce-ptx-for arch 'f32) 256)
+          (make-incekspec (infonce-name 'bf16) (infonce-ptx-for arch 'bf16) 256)
+          (make-incekspec (infonce-name 'f16) (infonce-ptx-for arch 'f16) 256)
+          (make-incekspec (l2norm-name 'f32) (l2norm-ptx-for arch 'f32) 256)
+          (make-incekspec (l2norm-name 'bf16) (l2norm-ptx-for arch 'bf16) 256)
+          (make-incekspec (l2norm-name 'f16) (l2norm-ptx-for arch 'f16) 256)))
+
+  ;; Encodes an unsigned 32-bit scalar kernel argument for PLAN_CREATE.
+  (def- u32a ((n i64)) -> str (cat "s:u32:" (str n)))
+
+  ;; Encodes a read-only tensor pointer kernel argument for PLAN_CREATE.
+  (def- rd ((dt sym) (r str)) -> str (cat "r:" (str dt) ":" r))
+
+  ;; Encodes a writable tensor pointer kernel argument for PLAN_CREATE.
+  (def- wr ((dt sym) (r str)) -> str (cat "w:" (str dt) ":" r))
+
+  ;; Pure PLAN_CREATE builder for standalone fused InfoNCE + Log-Q forward + backward.
+  (def infonce-plan-build ((c InfoNceCfg) (refs (map str str)) (kids (map str i64))) -> IncePlan
+    (let* ((_ok (check-in-cfg! "infonce-plan-build" c))
+           (dt (infoncecfg-dt c)) (bb (infoncecfg-b-size c)) (nn (infoncecfg-n-items c))
+           (rs (mr/pe-ref-of "infonce-plan" refs "sim"))
+           (rp (mr/pe-ref-of "infonce-plan" refs "pos_idx"))
+           (rq (mr/pe-ref-of "infonce-plan" refs "log_q"))
+           (p0 (mr/make-mpe nil 0))
+           (p1 (mr/pe-alloc p0 'f32 bb nil)) (lo-reg (mr/pe-last-reg p1))
+           (p2 (mr/pe-alloc p1 dt (fx* bb nn) nil)) (ds-reg (mr/pe-last-reg p2))
+           (kargs (list (rd dt rs) (rd 'i32 rp) (rd 'f32 rq)
+                        (wr 'f32 (mr/pe-rref lo-reg)) (wr dt (mr/pe-rref ds-reg))
+                        (u32a bb) (u32a nn)
+                        (u32a (infoncecfg-inv-tau-bits c)) (u32a (infoncecfg-scale-bits c))
+                        (u32a (infoncecfg-flags c))))
+           (p3 (mr/pe-klaunch "infonce-plan" p2 kids (infonce-name dt) (infonce-grid bb) 256 kargs))
+           (rm (put (put (map) "losses" lo-reg) "d_sim" ds-reg)))
+      (make-inceplan (reverse (mr/mpe-rev p3)) (list lo-reg ds-reg) (infonce-output-keys) rm)))
+
+  ;; Pure PLAN_CREATE builder for end-to-end Two-Tower Retrieval training step:
+  ;; l2norm(Q) -> l2norm(K) -> GEMM(Q, K^T) -> infonce_logq_fwd_bwd ->
+  ;; GEMM(dS, K) -> GEMM(dS^T, Q) -> l2norm_bwd(Q) -> l2norm_bwd(K).
+  (def two-tower-infonce-plan-build ((c TwoTowerCfg) (refs (map str str)) (kids (map str i64))) -> IncePlan
+    (let* ((_ok (check-tt-cfg! "two-tower-infonce-plan-build" c))
+           (dt (twotowercfg-dt c)) (bb (twotowercfg-b-size c))
+           (nn (twotowercfg-n-items c)) (dd (twotowercfg-d-dim c))
+           (eps (twotowercfg-eps-bits c))
+           (rq (mr/pe-ref-of "two-tower-plan" refs "q"))
+           (rk (mr/pe-ref-of "two-tower-plan" refs "k"))
+           (rp (mr/pe-ref-of "two-tower-plan" refs "pos_idx"))
+           (rlq (mr/pe-ref-of "two-tower-plan" refs "log_q"))
+           (l2k (l2norm-name dt)) (ink (infonce-name dt))
+           (p0 (mr/make-mpe nil 0))
+           ;; 1. l2norm_fwd(Q) -> q_norm [B, D], inv_q [B]
+           (p1 (mr/pe-alloc p0 'f32 bb nil)) (r-invq (mr/pe-last-reg p1))
+           (p2 (mr/pe-alloc p1 dt (fx* bb dd) nil)) (r-qn (mr/pe-last-reg p2))
+           (p3 (mr/pe-klaunch "two-tower-plan" p2 kids l2k (l2norm-grid bb) 256
+                              (list (rd dt rq) (rd dt rq) (wr 'f32 (mr/pe-rref r-invq))
+                                    (wr dt (mr/pe-rref r-qn)) (u32a bb) (u32a dd) (u32a eps) (u32a 0))))
+           ;; 2. l2norm_fwd(K) -> k_norm [N, D], inv_k [N]
+           (p4 (mr/pe-alloc p3 'f32 nn nil)) (r-invk (mr/pe-last-reg p4))
+           (p5 (mr/pe-alloc p4 dt (fx* nn dd) nil)) (r-kn (mr/pe-last-reg p5))
+           (p6 (mr/pe-klaunch "two-tower-plan" p5 kids l2k (l2norm-grid nn) 256
+                              (list (rd dt rk) (rd dt rk) (wr 'f32 (mr/pe-rref r-invk))
+                                    (wr dt (mr/pe-rref r-kn)) (u32a nn) (u32a dd) (u32a eps) (u32a 0))))
+           ;; 3. S [B, N] = Q_norm [B, D] @ K_norm^T [D, N]
+           (p7 (mr/pe-bmm p6 (mr/pe-rref r-qn) (mr/pe-rref r-kn) 1 bb nn dd nil t))
+           (r-sim (mr/pe-last-reg p7))
+           ;; 4. (losses [B], dS [B, N]) = infonce_logq_fwd_bwd(S, pos_idx, log_q)
+           (p8 (mr/pe-alloc p7 'f32 bb nil)) (r-lo (mr/pe-last-reg p8))
+           (p9 (mr/pe-alloc p8 dt (fx* bb nn) nil)) (r-ds (mr/pe-last-reg p9))
+           (p10 (mr/pe-klaunch "two-tower-plan" p9 kids ink (infonce-grid bb) 256
+                               (list (rd dt (mr/pe-rref r-sim)) (rd 'i32 rp) (rd 'f32 rlq)
+                                     (wr 'f32 (mr/pe-rref r-lo)) (wr dt (mr/pe-rref r-ds))
+                                     (u32a bb) (u32a nn)
+                                     (u32a (twotowercfg-inv-tau-bits c))
+                                     (u32a (twotowercfg-scale-bits c))
+                                     (u32a (twotowercfg-flags c)))))
+           ;; 5. dQ_norm [B, D] = dS [B, N] @ K_norm [N, D]
+           (p11 (mr/pe-bmm p10 (mr/pe-rref r-ds) (mr/pe-rref r-kn) 1 bb dd nn nil nil))
+           (r-dqn (mr/pe-last-reg p11))
+           ;; 6. dK_norm [N, D] = dS^T [N, B] @ Q_norm [B, D]
+           (p12 (mr/pe-bmm p11 (mr/pe-rref r-ds) (mr/pe-rref r-qn) 1 nn dd bb t nil))
+           (r-dkn (mr/pe-last-reg p12))
+           ;; 7. dQ [B, D] = l2norm_bwd(Q_norm, dQ_norm, inv_q)
+           (p13 (mr/pe-alloc p12 dt (fx* bb dd) nil)) (r-dq (mr/pe-last-reg p13))
+           (p14 (mr/pe-klaunch "two-tower-plan" p13 kids l2k (l2norm-grid bb) 256
+                               (list (rd dt (mr/pe-rref r-qn)) (rd dt (mr/pe-rref r-dqn))
+                                     (rd 'f32 (mr/pe-rref r-invq)) (wr dt (mr/pe-rref r-dq))
+                                     (u32a bb) (u32a dd) (u32a eps) (u32a 1))))
+           ;; 8. dK [N, D] = l2norm_bwd(K_norm, dK_norm, inv_k)
+           (p15 (mr/pe-alloc p14 dt (fx* nn dd) nil)) (r-dk (mr/pe-last-reg p15))
+           (p16 (mr/pe-klaunch "two-tower-plan" p15 kids l2k (l2norm-grid nn) 256
+                               (list (rd dt (mr/pe-rref r-kn)) (rd dt (mr/pe-rref r-dkn))
+                                     (rd 'f32 (mr/pe-rref r-invk)) (wr dt (mr/pe-rref r-dk))
+                                     (u32a nn) (u32a dd) (u32a eps) (u32a 1))))
+           (rm (put (put (put (put (put (map) "losses" r-lo) "d_q" r-dq) "d_k" r-dk)
+                         "d_sim" r-ds) "sim" r-sim)))
+      (make-inceplan (reverse (mr/mpe-rev p16))
+                     (list r-lo r-dq r-dk r-ds r-sim)
+                     (two-tower-output-keys) rm)))
+
+  ;; Loads kernel specs in ks via load-k, failing closed on errors or non-positive kernel IDs.
+  (def- (load-ince-ks! !e) ((who str) (load-k (fn (str str i64) (pair sym any) !e))
+                            (ks (list InceKSpec)) (acc (map str i64))) -> (pair sym any) !e
+    (if (null ks) (cons 'ok acc)
+      (let* ((k (car ks)) (nm (incekspec-name k))
+             (r (funcall load-k nm (incekspec-ptx k) (incekspec-threads k))))
+        (cond
+          ((eq (car r) 'err) r)
+          ((not (fx> (cdr r) 0)) (cons 'err (cat who ": non-positive kid for " nm)))
+          (t (load-ince-ks! who load-k (cdr ks) (put acc nm (cdr r))))))))
+
+  ;; Compiles a live CUDA-Graph-capturable standalone InfoNCE plan via runtime callbacks.
+  (def (infonce-plan-compile! !e)
+    ((load-k (fn (str str i64) (pair sym any) !e))
+     (plan-c (fn (i64 (list i64) (list str)) (pair sym any) !e))
+     (c InfoNceCfg) (refs (map str str)) (n-ins i64)) -> (pair sym any) !e
+    (let ((miss (mr/pe-first-missing (infonce-input-keys) refs)))
+      (cond
+        ((not (infonce-cfg-ok-p c)) (cons 'err "infonce-plan-compile!: invalid InfoNceCfg"))
+        ((not (fx> n-ins 0)) (cons 'err "infonce-plan-compile!: n-ins must be > 0"))
+        ((fx> (len miss) 0) (cons 'err (cat "infonce-plan-compile!: missing ref " miss)))
+        (t
+         (let ((rk (load-ince-ks! "infonce-plan-compile!" load-k (infonce-kernels-for "sm_80" c) (map))))
+           (if (eq (car rk) 'err) rk
+             (let* ((kids (cdr rk))
+                    (pl (infonce-plan-build c refs kids))
+                    (rp (funcall plan-c n-ins (inceplan-out-regs pl) (inceplan-lines pl))))
+               (if (eq (car rp) 'err) rp
+                 (cons 'ok (make-incehandle (cdr rp) pl kids))))))))))
+
+  ;; Compiles a live CUDA-Graph-capturable end-to-end Two-Tower Retrieval training plan.
+  (def (two-tower-infonce-plan-compile! !e)
+    ((load-k (fn (str str i64) (pair sym any) !e))
+     (plan-c (fn (i64 (list i64) (list str)) (pair sym any) !e))
+     (c TwoTowerCfg) (refs (map str str)) (n-ins i64)) -> (pair sym any) !e
+    (let ((miss (mr/pe-first-missing (two-tower-input-keys) refs)))
+      (cond
+        ((not (two-tower-cfg-ok-p c)) (cons 'err "two-tower-infonce-plan-compile!: invalid TwoTowerCfg"))
+        ((not (fx> n-ins 0)) (cons 'err "two-tower-infonce-plan-compile!: n-ins must be > 0"))
+        ((fx> (len miss) 0) (cons 'err (cat "two-tower-infonce-plan-compile!: missing ref " miss)))
+        (t
+         (let ((rk (load-ince-ks! "two-tower-infonce-plan-compile!" load-k (two-tower-kernels-for "sm_80" c) (map))))
+           (if (eq (car rk) 'err) rk
+             (let* ((kids (cdr rk))
+                    (pl (two-tower-infonce-plan-build c refs kids))
+                    (rp (funcall plan-c n-ins (inceplan-out-regs pl) (inceplan-lines pl))))
+               (if (eq (car rp) 'err) rp
+                 (cons 'ok (make-incehandle (cdr rp) pl kids))))))))))
+
+  ;; Executes a compiled InfoNCE or Two-Tower plan via plan-r callback.
+  (def (ince-plan-run! !e)
+    ((plan-r (fn (i64 (list i64) (list i64)) (pair sym any) !e))
+     (h InceHandle) (in-hs (list i64)) (out-hs (list i64))) -> (pair sym any) !e
+    (funcall plan-r (incehandle-pid h) in-hs out-hs))
+
+  ;; Frees a compiled InfoNCE or Two-Tower plan via plan-f callback.
+  (def (ince-plan-free! !e)
+    ((plan-f (fn (i64) (pair sym any) !e)) (h InceHandle)) -> (pair sym any) !e
+    (funcall plan-f (incehandle-pid h)))
+
+  ;; ---------------------------------------------------------------------------
+  ;; Pure CPU FP64 References & Central Finite-Difference Gradchecks
+  ;; ---------------------------------------------------------------------------
+
+  ;; Computes temperature-scaled logit with optional canonical Log-Q bias on all columns.
+  (def- logit-at ((sim f64-vec) (lq f64-vec) (base i64) (j i64) (inv-tau f64) (flags i64)) -> f64
+    (let ((z (f64* (at sim (fx+ base j)) inv-tau)))
+      (if (fx= flags 1) (f64- z (at lq j)) z)))
+
+  ;; Tail-recursive row maximum over logits[i, 0..n-1].
+  (def- ince-max-loop ((sim f64-vec) (lq f64-vec) (base i64) (j i64) (n i64)
+                       (inv-tau f64) (flags i64) (mx f64)) -> f64
+    (if (fx>= j n) mx
+      (let ((z (logit-at sim lq base j inv-tau flags)))
+        (ince-max-loop sim lq base (fx+ j 1) n inv-tau flags (if (f64> z mx) z mx)))))
+
+  ;; Tail-recursive shifted partition sum Z = sum_j exp(logit[i, j] - mx).
+  (def- ince-sum-loop ((sim f64-vec) (lq f64-vec) (base i64) (j i64) (n i64)
+                       (inv-tau f64) (flags i64) (mx f64) (acc f64)) -> f64
+    (if (fx>= j n) acc
+      (let ((z (logit-at sim lq base j inv-tau flags)))
+        (ince-sum-loop sim lq base (fx+ j 1) n inv-tau flags mx (f64+ acc (mp/exp (f64- z mx)))))))
+
+  ;; Tail-recursive analytic gradient writer for row i: d_sim[i, j] = scale * inv_tau * (p_j - 1[j == pos]).
+  (def- ince-grad-loop ((sim f64-vec) (lq f64-vec) (ds f64-vec) (base i64) (j i64) (n i64) (pos i64)
+                        (inv-tau f64) (scale f64) (flags i64) (mx f64) (inv-z f64)) -> f64-vec
+    (if (fx>= j n) ds
+      (let* ((z (logit-at sim lq base j inv-tau flags))
+             (p (f64* (mp/exp (f64- z mx)) inv-z))
+             (g (f64* (f64* scale inv-tau) (f64- p (if (fx= j pos) 1.0 0.0)))))
+        (ince-grad-loop sim lq (put ds (fx+ base j) g) base (fx+ j 1) n pos inv-tau scale flags mx inv-z))))
+
+  ;; Tail-recursive batch loop computing InfoNCE losses and d_sim across rows 0..bb-1.
+  (def- ince-row-loop ((sim f64-vec) (pos-v i64-vec) (lq f64-vec) (lo f64-vec) (ds f64-vec)
+                       (b i64) (bb i64) (nn i64) (inv-tau f64) (scale f64) (flags i64)) -> (pair f64-vec f64-vec)
+    (if (fx>= b bb) (cons lo ds)
+      (let* ((base (fx* b nn)) (pos (at pos-v b))
+             (z0 (logit-at sim lq base 0 inv-tau flags))
+             (mx (ince-max-loop sim lq base 1 nn inv-tau flags z0))
+             (zz (ince-sum-loop sim lq base 0 nn inv-tau flags mx 0.0))
+             (zp (logit-at sim lq base pos inv-tau flags))
+             (loss (f64- (mp/log zz) (f64- zp mx)))
+             (ds1 (ince-grad-loop sim lq ds base 0 nn pos inv-tau scale flags mx (f64/ 1.0 zz))))
+        (ince-row-loop sim pos-v lq (put lo b loss) ds1 (fx+ b 1) bb nn inv-tau scale flags))))
+
+  ;; Pure CPU FP64 reference for fused InfoNCE + Log-Q forward + backward.
+  ;; Returns (losses [B] . d_sim [B*N]).
+  (def infonce-cpu-fp64-ref ((sim f64-vec) (pos-v i64-vec) (lq f64-vec)
+                             (bb i64) (nn i64) (inv-tau f64) (scale f64) (flags i64)) -> (pair f64-vec f64-vec)
+    (ince-row-loop sim pos-v lq (f64-vec-make bb 0.0) (f64-vec-make (fx* bb nn) 0.0)
+                   0 bb nn inv-tau scale flags))
+
+  ;; Returns |x| for an f64 scalar.
+  (def- absf ((x f64)) -> f64 (if (f64< x 0.0) (f64- 0.0 x) x))
+
+  ;; Tail-recursive sum of elements v[i..n-1].
+  (def- sum-f64v ((v f64-vec) (i i64) (n i64) (acc f64)) -> f64
+    (if (fx>= i n) acc (sum-f64v v (fx+ i 1) n (f64+ acc (at v i)))))
+
+  ;; Tail-recursive copy of v[i..n-1] into dst.
+  (def- f64-copy ((v f64-vec) (i i64) (n i64) (dst f64-vec)) -> f64-vec
+    (if (fx>= i n) dst (f64-copy v (fx+ i 1) n (put dst i (at v i)))))
+
+  ;; Returns a fresh copy of v with element idx replaced by val.
+  (def- f64-with ((v f64-vec) (idx i64) (val f64)) -> f64-vec
+    (put (f64-copy v 0 (len v) (f64-vec-make (len v) 0.0)) idx val))
+
+  ;; Tail-recursive central finite-difference loop over sim entries for InfoNCE gradcheck.
+  (def- ince-fd-loop ((sim f64-vec) (pos-v i64-vec) (lq f64-vec) (ds f64-vec)
+                      (bb i64) (nn i64) (inv-tau f64) (scale f64) (flags i64)
+                      (eps f64) (idx i64) (tot i64) (merr f64)) -> f64
+    (if (fx>= idx tot) merr
+      (let* ((v0 (at sim idx))
+             (lp (f64* scale (sum-f64v (car (infonce-cpu-fp64-ref (f64-with sim idx (f64+ v0 eps))
+                                                                  pos-v lq bb nn inv-tau scale flags)) 0 bb 0.0)))
+             (lm (f64* scale (sum-f64v (car (infonce-cpu-fp64-ref (f64-with sim idx (f64- v0 eps))
+                                                                  pos-v lq bb nn inv-tau scale flags)) 0 bb 0.0)))
+             (fd (f64/ (f64- lp lm) (f64* 2.0 eps)))
+             (err (absf (f64- fd (at ds idx)))))
+        (ince-fd-loop sim pos-v lq ds bb nn inv-tau scale flags eps (fx+ idx 1) tot (if (f64> err merr) err merr)))))
+
+  ;; Pure CPU FP64 central finite-difference gradcheck max abs error for InfoNCE + Log-Q.
+  (def infonce-fd-grad-max-err ((sim f64-vec) (pos-v i64-vec) (lq f64-vec)
+                                (bb i64) (nn i64) (inv-tau f64) (scale f64) (flags i64) (eps f64)) -> f64
+    (let ((ds (cdr (infonce-cpu-fp64-ref sim pos-v lq bb nn inv-tau scale flags))))
+      (ince-fd-loop sim pos-v lq ds bb nn inv-tau scale flags eps 0 (fx* bb nn) 0.0)))
+
+  ;; Tail-recursive sum of squares for one L2-norm row.
+  (def- l2-ss-loop ((x f64-vec) (base i64) (d i64) (dd i64) (acc f64)) -> f64
+    (if (fx>= d dd) acc
+      (let ((v (at x (fx+ base d)))) (l2-ss-loop x base (fx+ d 1) dd (f64+ acc (f64* v v))))))
+
+  ;; Tail-recursive row scaling y[base+d] = x[base+d] * inv.
+  (def- l2-scale-loop ((x f64-vec) (y f64-vec) (base i64) (d i64) (dd i64) (inv f64)) -> f64-vec
+    (if (fx>= d dd) y
+      (l2-scale-loop x (put y (fx+ base d) (f64* (at x (fx+ base d)) inv)) base (fx+ d 1) dd inv)))
+
+  ;; Tail-recursive batch loop for CPU FP64 L2-normalization forward.
+  (def- l2-fwd-rows ((x f64-vec) (y f64-vec) (invv f64-vec) (b i64) (bb i64) (dd i64) (eps f64))
+    -> (pair f64-vec f64-vec)
+    (if (fx>= b bb) (cons y invv)
+      (let* ((base (fx* b dd))
+             (ss (l2-ss-loop x base 0 dd 0.0))
+             (inv (f64/ 1.0 (f64sqrt (f64+ ss eps))))
+             (y1 (l2-scale-loop x y base 0 dd inv)))
+        (l2-fwd-rows x y1 (put invv b inv) (fx+ b 1) bb dd eps))))
+
+  ;; Pure CPU FP64 reference for L2-normalization forward. Returns (y [B*D] . inv_norm [B]).
+  (def l2norm-fwd-cpu-fp64-ref ((x f64-vec) (bb i64) (dd i64) (eps f64)) -> (pair f64-vec f64-vec)
+    (l2-fwd-rows x (f64-vec-make (fx* bb dd) 0.0) (f64-vec-make bb 0.0) 0 bb dd eps))
+
+  ;; Tail-recursive row dot product dot(y, dy) for L2-normalization backward.
+  (def- l2-dot-loop ((y f64-vec) (dy f64-vec) (base i64) (d i64) (dd i64) (acc f64)) -> f64
+    (if (fx>= d dd) acc
+      (l2-dot-loop y dy base (fx+ d 1) dd (f64+ acc (f64* (at y (fx+ base d)) (at dy (fx+ base d)))))))
+
+  ;; Tail-recursive elementwise backward writer d_x = (d_y - y * dot) * inv.
+  (def- l2-dx-loop ((y f64-vec) (dy f64-vec) (dx f64-vec) (base i64) (d i64) (dd i64) (dot f64) (inv f64)) -> f64-vec
+    (if (fx>= d dd) dx
+      (let* ((idx (fx+ base d))
+             (g (f64* (f64- (at dy idx) (f64* (at y idx) dot)) inv)))
+        (l2-dx-loop y dy (put dx idx g) base (fx+ d 1) dd dot inv))))
+
+  ;; Tail-recursive batch loop for CPU FP64 L2-normalization backward.
+  (def- l2-bwd-rows ((y f64-vec) (dy f64-vec) (invv f64-vec) (dx f64-vec) (b i64) (bb i64) (dd i64)) -> f64-vec
+    (if (fx>= b bb) dx
+      (let* ((base (fx* b dd))
+             (dot (l2-dot-loop y dy base 0 dd 0.0))
+             (dx1 (l2-dx-loop y dy dx base 0 dd dot (at invv b))))
+        (l2-bwd-rows y dy invv dx1 (fx+ b 1) bb dd))))
+
+  ;; Pure CPU FP64 reference for L2-normalization backward. Returns d_x [B*D].
+  (def l2norm-bwd-cpu-fp64-ref ((y f64-vec) (dy f64-vec) (invv f64-vec) (bb i64) (dd i64)) -> f64-vec
+    (l2-bwd-rows y dy invv (f64-vec-make (fx* bb dd) 0.0) 0 bb dd))
+
+  ;; Tail-recursive dot product of two flat f64-vecs over [i..n-1].
+  (def- dot-f64v ((a f64-vec) (b f64-vec) (i i64) (n i64) (acc f64)) -> f64
+    (if (fx>= i n) acc (dot-f64v a b (fx+ i 1) n (f64+ acc (f64* (at a i) (at b i))))))
+
+  ;; Tail-recursive central finite-difference loop over x entries for L2-norm gradcheck.
+  (def- l2-fd-loop ((x f64-vec) (w f64-vec) (dx f64-vec) (bb i64) (dd i64) (eps f64) (h f64)
+                    (idx i64) (tot i64) (merr f64)) -> f64
+    (if (fx>= idx tot) merr
+      (let* ((v0 (at x idx))
+             (lp (dot-f64v (car (l2norm-fwd-cpu-fp64-ref (f64-with x idx (f64+ v0 h)) bb dd eps)) w 0 tot 0.0))
+             (lm (dot-f64v (car (l2norm-fwd-cpu-fp64-ref (f64-with x idx (f64- v0 h)) bb dd eps)) w 0 tot 0.0))
+             (fd (f64/ (f64- lp lm) (f64* 2.0 h)))
+             (err (absf (f64- fd (at dx idx)))))
+        (l2-fd-loop x w dx bb dd eps h (fx+ idx 1) tot (if (f64> err merr) err merr)))))
+
+  ;; Pure CPU FP64 central finite-difference gradcheck max abs error for L2-normalization.
+  (def l2norm-fd-grad-max-err ((x f64-vec) (dy f64-vec) (bb i64) (dd i64) (eps f64) (h f64)) -> f64
+    (let* ((fw (l2norm-fwd-cpu-fp64-ref x bb dd eps))
+           (dx (l2norm-bwd-cpu-fp64-ref (car fw) dy (cdr fw) bb dd)))
+      (l2-fd-loop x dy dx bb dd eps h 0 (fx* bb dd) 0.0)))
+
+  ;; Inner k-reduction loop for CPU FP64 GEMM C[i, j] = sum_k op(A)[i, k] * op(B)[k, j].
+  (def- gemm-k ((a f64-vec) (b f64-vec) (m i64) (n i64) (kk i64) (ta bool) (tb bool)
+                (i i64) (j i64) (k i64) (acc f64)) -> f64
+    (if (fx>= k kk) acc
+      (let ((av (at a (if ta (fx+ (fx* k m) i) (fx+ (fx* i kk) k))))
+            (bv (at b (if tb (fx+ (fx* j kk) k) (fx+ (fx* k n) j)))))
+        (gemm-k a b m n kk ta tb i j (fx+ k 1) (f64+ acc (f64* av bv))))))
+
+  ;; Column loop for CPU FP64 GEMM row i.
+  (def- gemm-j ((a f64-vec) (b f64-vec) (c f64-vec) (m i64) (n i64) (kk i64) (ta bool) (tb bool)
+                (i i64) (j i64)) -> f64-vec
+    (if (fx>= j n) c
+      (gemm-j a b (put c (fx+ (fx* i n) j) (gemm-k a b m n kk ta tb i j 0 0.0)) m n kk ta tb i (fx+ j 1))))
+
+  ;; Row loop for CPU FP64 GEMM.
+  (def- gemm-i ((a f64-vec) (b f64-vec) (c f64-vec) (m i64) (n i64) (kk i64) (ta bool) (tb bool)
+                (i i64)) -> f64-vec
+    (if (fx>= i m) c (gemm-i a b (gemm-j a b c m n kk ta tb i 0) m n kk ta tb (fx+ i 1))))
+
+  ;; Pure CPU FP64 GEMM C[m, n] = op(A) @ op(B) for Two-Tower CPU reference.
+  (def- cpu-gemm ((a f64-vec) (b f64-vec) (m i64) (n i64) (kk i64) (ta bool) (tb bool)) -> f64-vec
+    (gemm-i a b (f64-vec-make (fx* m n) 0.0) m n kk ta tb 0))
+
+  ;; Pure CPU FP64 reference for the complete Two-Tower Retrieval training step.
+  ;; Returns (list losses d_q d_k d_sim sim).
+  (def two-tower-cpu-fp64-ref ((q f64-vec) (k f64-vec) (pos-v i64-vec) (lq f64-vec)
+                               (bb i64) (nn i64) (dd i64)
+                               (inv-tau f64) (scale f64) (eps f64) (flags i64)) -> (list f64-vec)
+    (let* ((fq (l2norm-fwd-cpu-fp64-ref q bb dd eps))
+           (fk (l2norm-fwd-cpu-fp64-ref k nn dd eps))
+           (qn (car fq)) (iq (cdr fq)) (kn (car fk)) (ik (cdr fk))
+           (sim (cpu-gemm qn kn bb nn dd nil t))
+           (in-r (infonce-cpu-fp64-ref sim pos-v lq bb nn inv-tau scale flags))
+           (lo (car in-r)) (ds (cdr in-r))
+           (dqn (cpu-gemm ds kn bb dd nn nil nil))
+           (dkn (cpu-gemm ds qn nn dd bb t nil))
+           (dq (l2norm-bwd-cpu-fp64-ref qn dqn iq bb dd))
+           (dk (l2norm-bwd-cpu-fp64-ref kn dkn ik nn dd)))
+      (list lo dq dk ds sim)))
+
+  ;; Tail-recursive central finite-difference loop over query entries Q for Two-Tower gradcheck.
+  (def- tt-fd-q-loop ((q f64-vec) (k f64-vec) (pos-v i64-vec) (lq f64-vec) (dq f64-vec)
+                      (bb i64) (nn i64) (dd i64) (inv-tau f64) (scale f64) (eps f64) (flags i64)
+                      (h f64) (idx i64) (tot i64) (merr f64)) -> f64
+    (if (fx>= idx tot) merr
+      (let* ((v0 (at q idx))
+             (lp (f64* scale (sum-f64v (car (two-tower-cpu-fp64-ref (f64-with q idx (f64+ v0 h)) k pos-v lq
+                                                                    bb nn dd inv-tau scale eps flags)) 0 bb 0.0)))
+             (lm (f64* scale (sum-f64v (car (two-tower-cpu-fp64-ref (f64-with q idx (f64- v0 h)) k pos-v lq
+                                                                    bb nn dd inv-tau scale eps flags)) 0 bb 0.0)))
+             (fd (f64/ (f64- lp lm) (f64* 2.0 h)))
+             (err (absf (f64- fd (at dq idx)))))
+        (tt-fd-q-loop q k pos-v lq dq bb nn dd inv-tau scale eps flags h (fx+ idx 1) tot (if (f64> err merr) err merr)))))
+
+  ;; Tail-recursive central finite-difference loop over item entries K for Two-Tower gradcheck.
+  (def- tt-fd-k-loop ((q f64-vec) (k f64-vec) (pos-v i64-vec) (lq f64-vec) (dk f64-vec)
+                      (bb i64) (nn i64) (dd i64) (inv-tau f64) (scale f64) (eps f64) (flags i64)
+                      (h f64) (idx i64) (tot i64) (merr f64)) -> f64
+    (if (fx>= idx tot) merr
+      (let* ((v0 (at k idx))
+             (lp (f64* scale (sum-f64v (car (two-tower-cpu-fp64-ref q (f64-with k idx (f64+ v0 h)) pos-v lq
+                                                                    bb nn dd inv-tau scale eps flags)) 0 bb 0.0)))
+             (lm (f64* scale (sum-f64v (car (two-tower-cpu-fp64-ref q (f64-with k idx (f64- v0 h)) pos-v lq
+                                                                    bb nn dd inv-tau scale eps flags)) 0 bb 0.0)))
+             (fd (f64/ (f64- lp lm) (f64* 2.0 h)))
+             (err (absf (f64- fd (at dk idx)))))
+        (tt-fd-k-loop q k pos-v lq dk bb nn dd inv-tau scale eps flags h (fx+ idx 1) tot (if (f64> err merr) err merr)))))
+
+  ;; Pure CPU FP64 central finite-difference gradcheck max abs error over BOTH d_q and d_k.
+  (def two-tower-fd-grad-max-err ((q f64-vec) (k f64-vec) (pos-v i64-vec) (lq f64-vec)
+                                  (bb i64) (nn i64) (dd i64)
+                                  (inv-tau f64) (scale f64) (eps f64) (flags i64) (h f64)) -> f64
+    (let* ((r (two-tower-cpu-fp64-ref q k pos-v lq bb nn dd inv-tau scale eps flags))
+           (dq (car (cdr r))) (dk (car (cdr (cdr r))))
+           (eq-err (tt-fd-q-loop q k pos-v lq dq bb nn dd inv-tau scale eps flags h 0 (fx* bb dd) 0.0)))
+      (tt-fd-k-loop q k pos-v lq dk bb nn dd inv-tau scale eps flags h 0 (fx* nn dd) eq-err))))
