@@ -201,19 +201,30 @@
        (match (img/image-make-cs w h ch 8 cs buf)
          ((res/Err e) (res/Err e))
          ((res/Ok im)
-          (cond
-            ((fx= dst-fmt 2)
-             (let ((clim (ic/codec-limits (wirelimits-mw wl) (wirelimits-mh wl)
-                                          (wirelimits-mpx wl) (wirelimits-mb wl)
-                                          max-out (wirelimits-mfr wl) 524288))
-                   (wopts (wenc/webp-encode-opts 0 t t max-out 0)))
-               (wenc/encode-with-opts im wopts clim)))
-            ((fx= dst-fmt 3)
-             (let ((vopts (vp8e/vp8-enc-opts quality -1 0 max-out 268435456)))
-               (vp8e/webp-encode-vp8-opts im vopts)))
-            (t
-             (let ((jopts (jenc/jpeg-enc-opts quality 'auto t 0 max-out)))
-               (jenc/jpeg-encode-opts im jopts))))))))))
+           (cond
+             ((fx= dst-fmt 2)
+              (let ((clim (ic/codec-limits (wirelimits-mw wl) (wirelimits-mh wl)
+                                           (wirelimits-mpx wl) (wirelimits-mb wl)
+                                           max-out (wirelimits-mfr wl) 524288))
+                    (wopts (wenc/webp-encode-opts 0 t t max-out 0)))
+                (wenc/encode-with-opts im wopts clim)))
+             ((fx= dst-fmt 3)
+              (let* ((emout
+                       (cond
+                         ((fx< max-out 1024) 1024)
+                         ((fx> max-out 67108864) 67108864)
+                         (t max-out)))
+                     (vopts (vp8e/vp8-enc-opts quality -1 0 emout 268435456)))
+                (vp8e/webp-encode-vp8-opts im vopts)))
+             (t
+              (let* ((emout
+                       (cond
+                         ((fx< max-out 1024) 1024)
+                         ((fx> max-out 67108864) 67108864)
+                         (t max-out)))
+                     (jq (if (fx< quality 1) 1 quality))
+                     (jopts (jenc/jpeg-enc-opts jq 'auto t 0 emout)))
+                (jenc/jpeg-encode-opts im jopts))))))))))
 
 ;; Encodes raw pixels allocating output via amm_host_alloc and writing 24-byte meta_ptr; returns +1 ok, <0 -AmmError, 0 trap.
 (def amm-native-encode ((pix-ptr int) (pix-len int) (w int) (h int) (pix-fmt int) (dst-fmt int)

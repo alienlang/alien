@@ -268,7 +268,7 @@ Timing boundaries differ slightly: the Alien arm builds its `Image` and copies t
   - **Alien (ms):** unsupported
   - **libwebp (ms):** 17.9
 
-- Lossy and animated WebP are rejected today ([`find-chunk`](../lib/webp_lossless.aln#L19)).
+- Lossy and animated WebP are rejected today ([`find-chunk`](../lib/webp_lossless_decode.aln#L17)).
 - At W1 baseline, the VP8L fast loop ran only when the image had no color cache and one Huffman group (now unified in [`dispatch-tile`](../lib/webp_pixels.aln#L939)). Every fixture missed it because it uses multiple Huffman groups, a color cache, or both (the photo has 23 Huffman groups and no color cache); W1 records the flags per fixture.
 - `CodecLimits` caps default WebP rasters at 8 MP ([`codec-limits`](../lib/image_codec.aln#L26)), and the default VP8L reader repeats that cap ([`decode-pixels`](../lib/webp_pixels.aln#L1244)), so a 12 MP WebP is rejected under default limits (Wave 7 adds opt-in `webp-16mp-limits`).
 
@@ -314,7 +314,7 @@ These are throughput references, not equal-output comparisons: no pixels were co
 
 - The box row uses a 1/4 scale because libyuv replaces its box filter with bilinear at scales of 0.5 or larger and with point sampling at odd integer steps. At 1/4 it runs `ScaleARGBDown4Box`, two cascaded rounded 2x2 box passes, which is close to but not exactly a single rounded 4x4 mean.
 - A scalar C `-O3` tetrahedral 33-point 3D LUT reference (validated: an identity table is exact and a constant-white table returns 255) takes `28.5 ms` per frame with reused buffers. libyuv has no 3D LUT. The scratch reference precomputes floor positions, not the rounded positions of Section 4.6, so for non-affine tables its bytes can differ by one (input `(0, 13, 7)` on the timed grade table gives `(1, 3, 0)` instead of `(2, 3, 0)`); the timing is directional, and an equal-output comparison needs the rounded rule and a non-affine check first.
-- Cause on the Alien side: [`image_ops`](../lib/image_ops.aln) reads and writes every sample through generic [`read-sample`](../lib/image_ops.aln#L52) and [`write-sample`](../lib/image_ops.aln#L58) calls that branch on bit depth, inside per-channel recursion ([`bilin-px-ch`](../lib/image_ops.aln#L382)).
+- Cause on the Alien side: [`image_ops`](../lib/image_ops.aln) reads and writes every sample through generic [`read-sample`](../lib/image_ops.aln#L53) and [`write-sample`](../lib/image_ops.aln#L59) calls that branch on bit depth, inside per-channel recursion ([`bilin-px-ch`](../lib/image_ops.aln#L383)).
 - Implication for G5, for the scalar C LUT alone and before any other stage:
   - One core: `28.5 ms`.
   - Four cores with perfect scaling: about `7.1 ms`.
@@ -491,8 +491,8 @@ This workstream ships pure APIs, tests, and benchmarks. Each integration is a pr
   - Decoded images map to frames as follows:
   - 8-bit gray, RGB, and RGBA in one `u8-vec`: zero-copy `gray8`, `rgb8`, `rgba8`.
   - 8-bit gray-alpha: expanded to `rgba8`.
-  - 16-bit samples: converted to 8 bits with the existing rounding of [`image-to-8bit`](../lib/image.aln#L245) (`(v * 255 + 32895) >> 16`), then mapped as above.
-  - JPEG CMYK and YCCK (the JPEG decoder returns both as `cmyk`): converted with the same conversion [`image-to-rgb`](../lib/image.aln#L275) uses (`image_ops/convert-to-rgb`), called after the caller-limit check rather than through `image-to-rgb`, whose fixed default limits would reject panoramas wider or taller than 16,384 pixels; then mapped as `rgb8`.
+  - 16-bit samples: converted to 8 bits with the existing rounding of [`image-to-8bit`](../lib/image.aln#L246) (`(v * 255 + 32895) >> 16`), then mapped as above.
+  - JPEG CMYK and YCCK (the JPEG decoder returns both as `cmyk`): converted with the same conversion [`image-to-rgb`](../lib/image.aln#L276) uses (`image_ops/convert-to-rgb`), called after the caller-limit check rather than through `image-to-rgb`, whose fixed default limits would reject panoramas wider or taller than 16,384 pixels; then mapped as `rgb8`.
   - Before any conversion allocates, the normalized raster size is checked against the caller's limits and the 256 MiB single-vector ceiling.
   - Chunked images over 256 MiB: rejected with a size error.
   - Lossy or animated WebP: rejected until their decoders land (Section 4.5).
