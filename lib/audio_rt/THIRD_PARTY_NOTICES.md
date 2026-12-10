@@ -12,6 +12,12 @@ This directory contains pure Alien ADSP IR ports of selected WebRTC voice-proces
 - `lib/audio_rt/nodes_vad.aln`:
   - `webrtc/common_audio/vad/vad_core.c`, `vad_core.h`, `vad_filterbank.c`, `vad_gmm.c`, `vad_sp.c`, `webrtc_vad.c`
   - `webrtc/common_audio/signal_processing/energy.c`, `get_scaling_square.c`, `division_operations.c`, `include/spl_inl.h`
+- `lib/audio_rt/nodes_ns_bands.aln`:
+  - `webrtc/modules/audio_processing/splitting_filter.cc`
+  - `webrtc/modules/audio_processing/three_band_filter_bank.h`, `three_band_filter_bank.cc`
+  - `webrtc/common_audio/signal_processing/splitting_filter.c`
+- `lib/audio_rt/nodes_ns_model.aln` and `lib/audio_rt/nodes_ns.aln`:
+  - `webrtc/modules/audio_processing/ns/fast_math.cc`, `histograms.h`, `histograms.cc`, `noise_estimator.cc`, `noise_suppressor.h`, `noise_suppressor.cc`, `ns_common.h`, `prior_signal_model.h`, `prior_signal_model.cc`, `prior_signal_model_estimator.cc`, `quantile_noise_estimator.h`, `quantile_noise_estimator.cc`, `signal_model.cc`, `signal_model_estimator.h`, `signal_model_estimator.cc`, `speech_probability_estimator.h`, `speech_probability_estimator.cc`, `suppression_params.cc`, `wiener_filter.cc`
 
 ## Upstream License (BSD-3-Clause)
 
