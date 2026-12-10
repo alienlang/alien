@@ -125,19 +125,25 @@
       ((fx= (car (car plans)) si) (cdr (car plans)))
       (t (find-plan (cdr plans) si))))
 
+  ;; Concatenate all `SKFrame` step bodies from `plans` for segment-wide constant-pinning analysis.
+  (def- all-plan-bodies ((plans (list (pair i64 (pair (list ir/Stmt) (map str ex/LocSlot)))))
+                         (acc (list ir/Stmt))) -> (list ir/Stmt)
+    (if (null plans) acc (all-plan-bodies (cdr plans) (append acc (car (cdr (car plans)))))))
+
   ;; Emit all `SKFrame` steps inline inside the inner frame loop (plus crossfade tails for crossfading banks).
   (def- emit-frame-steps ((b buf/A64Buf) (p sc/Program) (sts (list ir/Step)) (sws (list (list sc/Wire)))
                           (plans (list (pair i64 (pair (list ir/Stmt) (map str ex/LocSlot)))))
                           (si i64) (eval-base i64) (loc-base i64) (out-base i64)
                           (out-map (map i64 i64)) (xf-map (map i64 i64)) (dmap (map str i64))
-                          (lp ex/LocPool)) -> (pair buf/A64Buf ex/LocPool)
+                          (lp ex/LocPool) (vconsts (map i64 i64))) -> (pair buf/A64Buf ex/LocPool)
     (if (null sts) (cons b lp)
       (let ((st (car sts)) (ws (car sws)))
         (match (ir/step-kind st)
           ((ir/SKFrame)
            (let* ((a-slot (or (map-get out-map si) (error (cat "emit_a64: missing out-slot for step " (str si)))))
                   (pl (find-plan plans si))
-                  (ctx (ex/make-stepctx p eval-base loc-base out-base ws -1 0 0 a-slot (map) out-map nil dmap))
+                  (ctx0 (ex/make-stepctx p eval-base loc-base out-base ws -1 0 0 a-slot (map) out-map nil dmap))
+                  (ctx (ex/stepctx-with-vconsts ctx0 vconsts))
                   (ra (ex/emit-step-body b ctx lp (cdr pl) (car pl)))
                   (xb (sc/step-xf-bank p si))
                   (rb (if (null xb) ra
@@ -145,9 +151,9 @@
                                                (or (map-get xf-map si) (error (cat "emit_a64: missing xf-slot " (str si))))
                                                eval-base loc-base out-base out-map dmap (cdr ra)))))
              (emit-frame-steps (car rb) p (cdr sts) (cdr sws) plans (fx+ si 1)
-                               eval-base loc-base out-base out-map xf-map dmap (cdr rb))))
+                               eval-base loc-base out-base out-map xf-map dmap (cdr rb) vconsts)))
           (_ (emit-frame-steps b p (cdr sts) (cdr sws) plans (fx+ si 1)
-                               eval-base loc-base out-base out-map xf-map dmap lp))))))
+                               eval-base loc-base out-base out-map xf-map dmap lp vconsts))))))
 
   ;; Write canonicalized f32 frame outputs (`out-wires`) to `_adsp_io_out + (c * max_frames + w25) * 4`.
   (def- emit-out-writes ((b buf/A64Buf) (p sc/Program) (ows (list sc/Wire)) (c i64)
@@ -581,22 +587,24 @@
            (nb (count-blocks sts 0))
            (b26 (emit-seg-min-per b25 p sts 0 0 nb))
            (b27 (xf/emit-seg-min-xf b26 p (sc/program-banks p)))
-           ;; 3. Hoist segment-invariant expressions ONCE before the inner frame loop!
+           ;; 3. Hoist segment-invariant expressions & hot `TF32x4` vector constants ONCE before the frame loop!
            (hr (emit-seg-hoist b27 p sts 0 2048 eval-base loc-base out-base out-map dmap (cdr rev) nil))
-           (b28 (car hr))
-           (lp-h (car (cdr hr)))
+           (b28a (car hr))
+           (lp-ha (car (cdr hr)))
            (plans (cdr (cdr hr)))
-           ;; 4. Inner frame loop: `w25 = seg_start .. seg_start + seg_len - 1` (end stored at `[sp + tmp-off + 36]`)
-           ;; Use scratch `w15` (never `x9..x14` which hold hoisted segment-invariant locals!).
-           (b29 (buf/b-str-sp (buf/buf-emit b28 (enc/enc-add-reg 0 15 23 24)) 0 15 (fx+ tmp-off 36) 16))
+           (pvc (ex/emit-pin-vconsts-for b28a lp-ha (map) (all-plan-bodies plans nil) 2))
+           (b28 (car pvc))
+           (lp-h (car (cdr pvc)))
+           (seg-vc (cdr (cdr pvc)))
+           ;; 4. Inner frame loop: `w25 = seg_start .. seg_start + seg_len - 1`, `w28 = seg_end` (zero stack reload!).
+           (b29 (buf/buf-emit b28 (enc/enc-add-reg 0 28 23 24)))
            (b30 (buf/buf-emit b29 (enc/enc-orr-reg 0 25 (enc/REG-ZR) 23)))
            (lfr-p (buf/buf-new-lbl b30)) (l-fr (car lfr-p)) (b31 (cdr lfr-p))
            (lfd-p (buf/buf-new-lbl b31)) (l-fdn (car lfd-p)) (b32 (cdr lfd-p))
            (b33 (buf/buf-def-lbl b32 l-fr))
-           (b34 (buf/buf-bcond (buf/buf-emit (buf/b-ldr-sp b33 0 15 (fx+ tmp-off 36) 16)
-                                             (enc/enc-subs-reg 0 (enc/REG-ZR) 25 15)) (enc/CC-CS) l-fdn))
+           (b34 (buf/buf-bcond (buf/buf-emit b33 (enc/enc-subs-reg 0 (enc/REG-ZR) 25 28)) (enc/CC-CS) l-fdn))
            (rf (emit-frame-steps b34 p sts (sc/program-step-wires p) plans 0
-                                 eval-base loc-base out-base out-map xf-map dmap lp-h))
+                                 eval-base loc-base out-base out-map xf-map dmap lp-h seg-vc))
            (b35 (emit-out-writes (car rf) p (sc/program-out-wires p) 0 ctx-io))
            (b36 (emit-delay-adv b35 p (sc/program-delays p) 0))
            (b37 (emit-per-frame-periodic b36 p ctx-io sts (sc/program-step-wires p) 0 0 0 nb))

@@ -410,11 +410,12 @@
                                    (fx+ dl-mask-off 8) (enc/enc-and-reg 1 17 17 15))))
          ;; 26. Wrong stride constant (`lsl x17, x8, #2` -> `lsl x17, x8, #3` in `feat` delay write)
          (e-badstride (if (fx< dl-mask-off 0) "" (patch-u32 eb (fx+ dl-mask-off 8) (enc/enc-lsl-imm 1 17 8 3))))
-         ;; 27. Spill redirected into safety-critical stack slot (`str w15, [sp, #196]` -> store `AVTop` `w0`, OR clobber `[sp, #8]` saved x30!)
-         (e-spill-lr (patch-insn-in eb p-lo p-hi (enc/enc-str-imm 0 15 (enc/REG-SP) 196)
-                                    (enc/enc-str-imm 1 15 (enc/REG-SP) 8)))
-         (e-spill-end (patch-insn-in eb p-lo p-hi (enc/enc-str-imm 0 15 (enc/REG-SP) 196)
-                                     (enc/enc-str-imm 0 14 (enc/REG-SP) 196)))
+         ;; 27. Spill redirected into safety-critical stack slot (`str w10, [sp, #200]` -> clobber `[sp, #8]` saved x30!)
+         ;;     and `seg_end` register (`add w28, w23, w24` -> `mov w28, w14` with `AVTop`!).
+         (e-spill-lr (patch-insn-in eb p-lo p-hi (enc/enc-str-imm 0 10 (enc/REG-SP) 200)
+                                    (enc/enc-str-imm 1 10 (enc/REG-SP) 8)))
+         (e-spill-end (patch-insn-in eb p-lo p-hi (enc/enc-add-reg 0 28 23 24)
+                                     (enc/enc-orr-reg 0 28 (enc/REG-ZR) 14)))
          ;; 28. Release store source operand changed: `ring_push_n` `stlr w3, [x10]` -> `stlr w2, [x10]`
          (e-rel-prod (patch-insn-in eb r-lo r-hi (enc/enc-stlr-w 3 10) (enc/enc-stlr-w 2 10)))
          ;; 29. Release store source operand changed: `process` `cons` `stlr w1, [x10]` -> `stlr w0, [x10]`
