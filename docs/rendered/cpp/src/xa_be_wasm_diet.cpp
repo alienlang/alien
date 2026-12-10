@@ -1,4 +1,4 @@
-// [Alien pure view (cpp) | 109 fns, 0 structs | 0 effectful]
+// [Alien pure view (cpp) | 110 fns, 0 structs | 0 effectful]
 
 #include <any>
 #include <cstddef>
@@ -9244,21 +9244,54 @@ inline bool al_string_eq_at(const std::string& s, int64_t pos, const std::string
   }
 }
 
-/// True when every symbol in `ks` is either in `own-alias`, a non-allocating `rt_wasm_*` stub, or a static runtime data cell.
+/// True when `s` is a built-in Wasm32 backend intrinsic or unconditionally emitted Wasm static data cell (safe on the
+/// zero-portable fast path without overlaying `xa-be-wasm-rt-diet-overrides-for`).
+// local
+[[nodiscard]] AlVal xa_be_wasm_fast_builtin_p(auto s) {
+  return (al_equal(s, "rt_wasm_memory_size") ||
+    al_equal(s, "rt_wasm_memory_grow") ||
+    al_equal(s, "rt_wasm_host_write") ||
+    al_equal(s, "rt_wasm_host_read") ||
+    al_equal(s, "rt_wasm_host_exit") ||
+    al_equal(s, "rt_wasm_clock_ns") ||
+    al_equal(s, "rt_wasm_wall_ns") ||
+    al_equal(s, "rt_wasm_stack_trap") ||
+    al_equal(s, "rt_wasm_oob_trap") ||
+    al_equal(s, "rt_wasm_sync_memlim") ||
+    al_equal(s, "rt_wasm_host_return") ||
+    al_equal(s, "rt_wasm_reset_state") ||
+    al_equal(s, "rt_wasm_restore_state") ||
+    al_equal(s, "rt_wasm_image_end") ||
+    al_equal(s, "rt_wasm_mmap_base") ||
+    al_equal(s, "rt_wasm_mm_brk") ||
+    al_equal(s, "rt_wasm_mm_free") ||
+    al_equal(s, "rt_wasm_ffi_base") ||
+    al_equal(s, "rt_wasm_ffi_extent") ||
+    al_equal(s, "rt_wasm_ffi_free_head") ||
+    al_equal(s, "rt_wasm_ffi_limit") ||
+    al_equal(s, "rt_wasm_msg_oob") ||
+    al_equal(s, "rt_wasm_msg_stk") ||
+    al_equal(s, "rt_wasm_sp_nl") ||
+    al_equal(s, "rt_wasm_tail_argv") ||
+    al_equal(s, "rt_wasm_scratch_cells") ||
+    al_equal(s, "rt_wasm_static_str_t") ||
+    al_equal(s, "rt_wasm_static_sym_t") ||
+    al_equal(s, "rt_semi_size") ||
+    al_equal(s, "rt_hash_seed") ||
+    al_equal(s, "rt_val_empty_str") ||
+    al_equal(s, "rt_str_empty") ||
+    al_equal(s, "rt_val_t") ||
+    al_equal(s, "rt_main_stk_limit"));
+}
+
+/// True when every symbol in `ks` is either in `own-alias` or a built-in Wasm32 intrinsic/static data cell.
 // local
 [[nodiscard]] AlVal xa_be_wasm_all_fast_ok_p(auto ks, auto own_alias) {
   if (al_is_null(ks)) {
     return true;
   } else {
     const auto s = al_head(ks);
-    if (al_truthy(xa_sb_has_p(s, own_alias)) ||
-      al_string_eq_at(s, int64_t{0}, "rt_wasm_") ||
-      al_equal(s, "rt_semi_size") ||
-      al_equal(s, "rt_hash_seed") ||
-      al_equal(s, "rt_val_empty_str") ||
-      al_equal(s, "rt_str_empty") ||
-      al_equal(s, "rt_val_t") ||
-      al_equal(s, "rt_main_stk_limit")) {
+    if (al_truthy(xa_sb_has_p(s, own_alias)) || al_truthy(xa_be_wasm_fast_builtin_p(s))) {
       return xa_be_wasm_all_fast_ok_p(al_tail(ks), own_alias);
     } else {
       return nullptr;

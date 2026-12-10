@@ -262107,14 +262107,28 @@ gG U2 ^ !gG0 xA8w
     (let ((blks (xa-air-fn-blocks (car fns))))
       (xa-be-wasm-root-fns (cdr fns) dm (xa-be-wasm-root-blks blks 0 (xa-air-v-nblks blks) dm acc)))))
 
-;; True when every symbol in `ks` is either in `own-alias`, a non-allocating `rt_wasm_*` stub, or a static runtime data cell.
+;; True when `s` is a built-in Wasm32 backend intrinsic or unconditionally emitted Wasm static data cell (safe on the
+;; zero-portable fast path without overlaying `xa-be-wasm-rt-diet-overrides-for`).
+(def- xa-be-wasm-fast-builtin-p (s)
+  (or (equal s "rt_wasm_memory_size") (equal s "rt_wasm_memory_grow") (equal s "rt_wasm_host_write")
+      (equal s "rt_wasm_host_read") (equal s "rt_wasm_host_exit") (equal s "rt_wasm_clock_ns")
+      (equal s "rt_wasm_wall_ns") (equal s "rt_wasm_stack_trap") (equal s "rt_wasm_oob_trap")
+      (equal s "rt_wasm_sync_memlim") (equal s "rt_wasm_host_return") (equal s "rt_wasm_reset_state")
+      (equal s "rt_wasm_restore_state") (equal s "rt_wasm_image_end") (equal s "rt_wasm_mmap_base")
+      (equal s "rt_wasm_mm_brk") (equal s "rt_wasm_mm_free") (equal s "rt_wasm_ffi_base")
+      (equal s "rt_wasm_ffi_extent") (equal s "rt_wasm_ffi_free_head") (equal s "rt_wasm_ffi_limit")
+      (equal s "rt_wasm_msg_oob") (equal s "rt_wasm_msg_stk") (equal s "rt_wasm_sp_nl")
+      (equal s "rt_wasm_tail_argv") (equal s "rt_wasm_scratch_cells") (equal s "rt_wasm_static_str_t")
+      (equal s "rt_wasm_static_sym_t") (equal s "rt_semi_size") (equal s "rt_hash_seed")
+      (equal s "rt_val_empty_str") (equal s "rt_str_empty") (equal s "rt_val_t")
+      (equal s "rt_main_stk_limit")))
+
+;; True when every symbol in `ks` is either in `own-alias` or a built-in Wasm32 intrinsic/static data cell.
 (def- xa-be-wasm-all-fast-ok-p (ks own-alias)
   (if (null ks)
     t
     (let ((s (car ks)))
-      (if (or (xa-sb-has-p s own-alias) (string-eq-at s 0 "rt_wasm_")
-              (equal s "rt_semi_size") (equal s "rt_hash_seed") (equal s "rt_val_empty_str")
-              (equal s "rt_str_empty") (equal s "rt_val_t") (equal s "rt_main_stk_limit"))
+      (if (or (xa-sb-has-p s own-alias) (xa-be-wasm-fast-builtin-p s))
         (xa-be-wasm-all-fast-ok-p (cdr ks) own-alias)
         nil))))
 

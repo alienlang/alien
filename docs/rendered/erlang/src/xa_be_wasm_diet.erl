@@ -1,4 +1,4 @@
-% [Alien pure view (erlang) | 109 fns, 0 structs | 0 effectful]
+% [Alien pure view (erlang) | 110 fns, 0 structs | 0 effectful]
 -module(alien_mod).
 -export([xa_be_wasm_build_rt/9, xa_be_wasm_stub_missing_dep/2, xa_be_wasm_verify_live_stubs/3, xa_be_wasm_spec_print_mod/2, xa_be_wasm_spec_f64_mod/3]).
 
@@ -4014,21 +4014,53 @@ xa_be_wasm_root_fns(Fns, Dm, Acc) ->
             xa_be_wasm_root_fns(al_cdr(Fns), Dm, xa_be_wasm_root_blks(Blks, 0, xa_air_v_nblks(Blks), Dm, Acc))
     end.
 
-%% True when every symbol in `ks` is either in `own-alias`, a non-allocating `rt_wasm_*` stub, or a static runtime data cell.
+%% True when `s` is a built-in Wasm32 backend intrinsic or unconditionally emitted Wasm static data cell (safe on the
+%% zero-portable fast path without overlaying `xa-be-wasm-rt-diet-overrides-for`).
+% local
+xa_be_wasm_fast_builtin_p(S) ->
+    ((S =:= "rt_wasm_memory_size") orelse
+        (S =:= "rt_wasm_memory_grow") orelse
+        (S =:= "rt_wasm_host_write") orelse
+        (S =:= "rt_wasm_host_read") orelse
+        (S =:= "rt_wasm_host_exit") orelse
+        (S =:= "rt_wasm_clock_ns") orelse
+        (S =:= "rt_wasm_wall_ns") orelse
+        (S =:= "rt_wasm_stack_trap") orelse
+        (S =:= "rt_wasm_oob_trap") orelse
+        (S =:= "rt_wasm_sync_memlim") orelse
+        (S =:= "rt_wasm_host_return") orelse
+        (S =:= "rt_wasm_reset_state") orelse
+        (S =:= "rt_wasm_restore_state") orelse
+        (S =:= "rt_wasm_image_end") orelse
+        (S =:= "rt_wasm_mmap_base") orelse
+        (S =:= "rt_wasm_mm_brk") orelse
+        (S =:= "rt_wasm_mm_free") orelse
+        (S =:= "rt_wasm_ffi_base") orelse
+        (S =:= "rt_wasm_ffi_extent") orelse
+        (S =:= "rt_wasm_ffi_free_head") orelse
+        (S =:= "rt_wasm_ffi_limit") orelse
+        (S =:= "rt_wasm_msg_oob") orelse
+        (S =:= "rt_wasm_msg_stk") orelse
+        (S =:= "rt_wasm_sp_nl") orelse
+        (S =:= "rt_wasm_tail_argv") orelse
+        (S =:= "rt_wasm_scratch_cells") orelse
+        (S =:= "rt_wasm_static_str_t") orelse
+        (S =:= "rt_wasm_static_sym_t") orelse
+        (S =:= "rt_semi_size") orelse
+        (S =:= "rt_hash_seed") orelse
+        (S =:= "rt_val_empty_str") orelse
+        (S =:= "rt_str_empty") orelse
+        (S =:= "rt_val_t") orelse
+        (S =:= "rt_main_stk_limit")).
+
+%% True when every symbol in `ks` is either in `own-alias` or a built-in Wasm32 intrinsic/static data cell.
 % local
 xa_be_wasm_all_fast_ok_p(Ks, OwnAlias) ->
     case (Ks =:= nil orelse Ks =:= []) of
         true -> true;
         false ->
             S = al_car(Ks),
-            case (al_truthy(xa_sb_has_p(S, OwnAlias)) orelse
-                al_truthy(string_eq_at(S, 0, "rt_wasm_")) orelse
-                (S =:= "rt_semi_size") orelse
-                (S =:= "rt_hash_seed") orelse
-                (S =:= "rt_val_empty_str") orelse
-                (S =:= "rt_str_empty") orelse
-                (S =:= "rt_val_t") orelse
-                (S =:= "rt_main_stk_limit")) of
+            case (al_truthy(xa_sb_has_p(S, OwnAlias)) orelse al_truthy(xa_be_wasm_fast_builtin_p(S))) of
                 true -> xa_be_wasm_all_fast_ok_p(al_cdr(Ks), OwnAlias);
                 false -> nil
             end
