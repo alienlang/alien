@@ -1129,18 +1129,23 @@
 ;; R2 ext-bytes comparison and !ffi wrap leaves.
 (def- xa-air-rt-w1d-ext-bytes-ops-b ()
   '(
-    ;; Byte-content equality over two ext-bytes views, checking owner/liveness on both first (nogc).
+    ;; Byte-content equality over two ext-bytes views, type-checking both operands before owner/liveness (nogc).
     (routine "rt_ext_bytes_eq" ((a val) (b val)) -> (val)
       (attrs noguard)
-      (let-mv ((ba i64) (la i64)) (call "rt_ext_bytes_resolve" a)
-        (let-mv ((bb i64) (lb i64)) (call "rt_ext_bytes_resolve" b)
-          (if (!= la lb) (ret (nil)))
-          (if (== la 0) (ret (load val (i64->ptr (sym-addr "rt_val_t")) 0)))
-          (if (== (tc-load sandbox) 2)
-            (call-void "rt_w1d_sb_charge" (+ (shr la 12) 1)))
-          (if (!= (call "rt_w1d_eq_bytes_raw" ba la bb lb) 0)
-            (ret (load val (i64->ptr (sym-addr "rt_val_t")) 0))
-            (ret (nil))))))
+      (let ((aw i64 (val->i64 a))
+            (bw i64 (val->i64 b)))
+        (if (or (!= (and aw 7) 5) (!= (and (load i64 (i64->ptr (- aw 5)) 0) 248) 64)
+                (!= (and bw 7) 5) (!= (and (load i64 (i64->ptr (- bw 5)) 0) 248) 64))
+          (progn (call-void "rt_err_type") (ret (nil))))
+        (let-mv ((ba i64) (la i64)) (call "rt_ext_bytes_resolve" a)
+          (let-mv ((bb i64) (lb i64)) (call "rt_ext_bytes_resolve" b)
+            (if (!= la lb) (ret (nil)))
+            (if (== la 0) (ret (load val (i64->ptr (sym-addr "rt_val_t")) 0)))
+            (if (== (tc-load sandbox) 2)
+              (call-void "rt_w1d_sb_charge" (+ (shr la 12) 1)))
+            (if (!= (call "rt_w1d_eq_bytes_raw" ba la bb lb) 0)
+              (ret (load val (i64->ptr (sym-addr "rt_val_t")) 0))
+              (ret (nil)))))))
 
     ;; Zero-alloc string equality at offset; rejects off < 0 with rt_prim_oob, allows empty needle at off == blen (nogc).
     (routine "rt_ext_bytes_eq_str_at" ((v val) (off_v val) (s val)) -> (val)
@@ -1278,13 +1283,13 @@
             (ret 0)))))
 
     ;; Deep transitive pre-scan checking whether any host-mapped ext-bytes is reachable from `root_i`.
-    ;; Returns 0 if clean, 1 if host-mapped ext-bytes found. Gated on sticky TC+73728 != 0 (zero cost when 0).
+    ;; Returns 0 if clean, 1 if host-mapped ext-bytes found. Gated on process-wide sticky USED bit (rt_ext_bytes_state & 2).
     (routine "rt_ext_bytes_prescan_no_host_chk" ((root_i i64)) -> (i64)
       (attrs noguard)
       (impl
         (wasm32 (ret 0))
         (portable
-          (if (== (tc-load ext-bytes-owner-id) 0) (ret 0))
+          (if (== (and (load-acq i64 (i64->ptr (sym-addr "rt_ext_bytes_state")) 0) 2) 0) (ret 0))
           (let ((rtg i64 (and root_i 7)))
             (if (or (== rtg 0) (== root_i 7) (== rtg 3)) (ret 0)))
           (let* ((wl_stk ptr (alloca 512))
@@ -1362,7 +1367,7 @@
       (impl
         (wasm32 (ret))
         (portable
-          (if (== (tc-load ext-bytes-owner-id) 0) (ret))
+          (if (== (and (load-acq i64 (i64->ptr (sym-addr "rt_ext_bytes_state")) 0) 2) 0) (ret))
           (if (!= (call "rt_ext_bytes_prescan_no_host_chk" root_i) 0)
             (call-void "rt_fatal_str" (data "rt_d_eb_escape")))
           (ret))))

@@ -1794,7 +1794,7 @@
       (let-mv ((fmsg i64) (ek i64)) (call "rt_w2p_encode_impl" v is_remote)
         (if (!= fmsg 0) (ret fmsg))
         (if (== ek 1)
-          (call-void "rt_prim_oob")
+          (call-void "rt_fatal_str" (data "rt_d_w2p_eb_escape"))
           (if (== ek 2)
             (call-void "rt_gc_oom")
             (if (== ek 3)
