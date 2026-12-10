@@ -1,0 +1,1348 @@
+;;; Measure native ALNR and PostgreSQL 17.2 on identical four-write TCP transactions.
+;;; Compile with: build/alien --acr -O2 --lib-dir lib --file bench/db/bench_alnr_vs_pg17.aln --out-elf <bin>
+;;; Set ALIEN_MACRO_CACHE to an existing private (0700) directory, then run with PostgreSQL 17.2
+;;; on PATH (or --pg-bin), or pass --alnr-only to benchmark and verify the native ALNR arms alone.
+
+(import acr_net :as net)
+(import sh :as sh)
+(import sjson :as j)
+(import str :as s)
+
+;; ---------------------------------------------------------------------------
+;; Constants and PostgreSQL workload definitions
+;; ---------------------------------------------------------------------------
+
+;; Default client concurrency sweep matching the published benchmark matrix.
+(def- default-clients () -> (list i64)
+  (list 1 4 8 16))
+
+;; Table row counts shared identically between ALNR and PostgreSQL arms.
+(def- accounts-rows () -> i64 100000)
+
+;; Branch table row count.
+(def- branches-rows () -> i64 10)
+
+;; Teller table row count.
+(def- tellers-rows () -> i64 100)
+
+;; Per-command and readiness timeout in seconds.
+(def- timeout-secs () -> i64 120)
+
+;; Maximum ALNR wire frame payload size (1 MiB).
+(def- max-frame () -> i64 1048576)
+
+;; ACR server worker thread count for the benchmarked ALNR server.
+(def- server-workers () -> i64 4)
+
+;; ACR server nursery size in KiB.
+(def- server-nursery-kib () -> i64 256)
+
+;; ACR server reduction budget.
+(def- server-reduction-budget () -> i64 12000)
+
+;; ACR client worker thread count.
+(def- client-workers () -> i64 1)
+
+;; Client count for the pipelined ALNR additional arm.
+(def- pipe-clients () -> i64 8)
+
+;; Pipeline depth for the pipelined ALNR additional arm.
+(def- pipe-depth () -> i64 16)
+
+;; Shared pgbench key arithmetic prefix for both PostgreSQL arms.
+(def- pg-keys-sql () -> str
+  (cat "\n\\set n :n + 1\n"
+       "\\set x :client_id * 1009 + :n * 7919\n"
+       "\\set aid 1 + :x % 100000\n"
+       "\\set bid 1 + :x % 10\n"
+       "\\set tid 1 + :x % 100\n"
+       "\\set delta 2 * (:n % 2) - 1\n"
+       "\\set hid :client_id * :txns + :n\n"))
+
+;; Render the four DML statements using either pgbench :param or PL/pgSQL p_param prefixes.
+(def- pg-writes-sql ((pfx str)) -> str
+  (cat "UPDATE accounts SET balance = balance + " pfx "delta WHERE id = " pfx "aid;\n"
+       "UPDATE branches SET balance = balance + " pfx "delta WHERE id = " pfx "bid;\n"
+       "UPDATE tellers SET balance = balance + " pfx "delta WHERE id = " pfx "tid;\n"
+       "INSERT INTO history VALUES (" pfx "hid, " pfx "aid, " pfx "bid, " pfx "tid, " pfx "delta);\n"))
+
+;; Six-RTT pgbench SQL script.
+(def- sql-script () -> str
+  (cat (pg-keys-sql) "BEGIN;\n" (pg-writes-sql ":") "COMMIT;\n"))
+
+;; One-RTT PL/pgSQL function pgbench script.
+(def- function-script () -> str
+  (cat (pg-keys-sql) "SELECT pg_alnr_transfer(:aid, :bid, :tid, :delta, :hid);\n"))
+
+;; PL/pgSQL transfer function DDL installed during PostgreSQL seeding.
+(def- function-sql () -> str
+  (cat "CREATE OR REPLACE FUNCTION pg_alnr_transfer(p_aid int, p_bid int, p_tid int, p_delta int, p_hid int)\n"
+       "RETURNS int AS $$\nBEGIN\n" (pg-writes-sql "p_") "RETURN 0;\nEND;\n$$ LANGUAGE plpgsql;\n"))
+
+;; Map of arm identifiers to human-readable descriptions.
+(def- arms-map ((alnr-only bool)) -> (map str str)
+  (let ((m0 (put (map) "alnr" "AlienDB ALNR v1 (1-RTT binary RPC)")))
+    (if alnr-only
+      m0
+      (put (put m0 "pg17_function" "PostgreSQL 17.2 (1-RTT PL/pgSQL function)")
+           "pg17_sql" "PostgreSQL 17.2 (6-RTT pgbench SQL)"))))
+
+;; ---------------------------------------------------------------------------
+;; Formatting, parsing, and numeric helpers
+;; ---------------------------------------------------------------------------
+
+;; Round a non-negative f64 value to four decimal places.
+(def- round4 ((x f64)) -> f64
+  (let ((scaled (f64->int (f64+ (f64* x 10000.0) 0.5))))
+    (f64/ (f64 scaled) 10000.0)))
+
+;; Format a non-negative f64 with exactly four decimal places.
+(def- fmt-f64-4 ((x f64)) -> str
+  (let* ((scaled (f64->int (f64+ (f64* x 10000.0) 0.5)))
+         (whole (fx/ scaled 10000))
+         (frac (fxmod scaled 10000))
+         (fstr (s/pad-left (str frac) 4 "0")))
+    (cat (str whole) "." fstr)))
+
+;; Compute integer power of 10 as f64 for decimal fraction scaling.
+(def- pow10-f64 ((n i64) (acc f64)) -> f64
+  (if (fx<= n 0) acc (pow10-f64 (fx- n 1) (f64* acc 10.0))))
+
+;; Parse a non-negative decimal float string (e.g. "1533.74" or "0.652"), returning nil on failure.
+(def- parse-f64-str ((s0 str)) -> (? f64)
+  (let* ((t0 (s/trim s0))
+         (dot (s/index-of t0 ".")))
+    (cond
+      ((fx= (len t0) 0) nil)
+      ((fx< dot 0)
+       (if (s/digits-p t0) (f64 (int t0)) nil))
+      (t
+       (let ((ip (sub t0 0 dot))
+             (fp (sub t0 (fx+ dot 1) (len t0))))
+         (if (and (s/digits-p ip) (s/digits-p fp))
+           (f64+ (f64 (int ip)) (f64/ (f64 (int fp)) (pow10-f64 (len fp) 1.0)))
+           nil))))))
+
+;; Compute the arithmetic mean of a non-empty list of i64 samples as f64.
+(def- mean-i64-loop ((xs (list i64)) (sum i64) (cnt i64)) -> f64
+  (if (null xs)
+    (f64/ (f64 sum) (f64 cnt))
+    (mean-i64-loop (cdr xs) (fx+ sum (car xs)) (fx+ cnt 1))))
+
+;; Return the minimum element of a non-empty i64 list.
+(def- min-i64-list ((xs (list i64)) (cur i64)) -> i64
+  (if (null xs) cur (min-i64-list (cdr xs) (if (fx< (car xs) cur) (car xs) cur))))
+
+;; Extract an f64 field from each trial map in reverse-safe order.
+(def- collect-f64-field ((trials (list (map str any))) (key str) (acc (list f64))) -> (list f64)
+  (if (null trials)
+    (reverse acc)
+    (collect-f64-field (cdr trials) key (cons (get (car trials) key) acc))))
+
+;; Convert a list to a vector for JSON array serialization.
+(def- list-to-vec ((xs (list any))) -> (vec any)
+  (let* ((n (len xs))
+         (v (vec-make n nil)))
+    (list-to-vec-fill v xs 0)))
+
+;; Fill vector v from list xs starting at index i.
+(def- list-to-vec-fill ((v (vec any)) (xs (list any)) (i i64)) -> (vec any)
+  (if (null xs) v (list-to-vec-fill (put v i (car xs)) (cdr xs) (fx+ i 1))))
+
+;; Check whether a trimmed line is a JSON integer token (optional leading comma/minus + digits + optional comma).
+(def- json-int-line-p ((line str)) -> bool
+  (let* ((t0 (s/trim line))
+         (n (len t0))
+         (t1 (if (and (fx> n 0) (fx= (byte t0 (fx- n 1)) 44)) (sub t0 0 (fx- n 1)) t0))
+         (t2 (if (and (fx> (len t1) 0) (fx= (byte t1 0) 45)) (sub t1 1 (len t1)) t1)))
+    (s/digits-p t2)))
+
+;; Collect consecutive integer lines inside a multi-line JSON array; returns (cons items rest-lines) or nil.
+(def- take-int-array ((lines (list str)) (acc (list str))) -> (? (pair (list str) (list str)))
+  (if (null lines)
+    nil
+    (let* ((line (car lines))
+           (t0 (s/trim line)))
+      (cond
+        ((or (equal t0 "]") (equal t0 "],"))
+         (if (fx>= (len acc) 2) (cons (reverse acc) lines) nil))
+        ((json-int-line-p t0)
+         (take-int-array (cdr lines) (cons t0 acc)))
+        (t nil)))))
+
+;; Compact multi-line integer-only JSON arrays onto a single line for readable verification triples.
+(def- compact-json-lines ((lines (list str)) (acc (list str))) -> (list str)
+  (if (null lines)
+    (reverse acc)
+    (let ((line (car lines)))
+      (if (s/ends-with line "[")
+        (let ((taken (take-int-array (cdr lines) nil)))
+          (if (null taken)
+            (compact-json-lines (cdr lines) (cons line acc))
+            (let* ((items (car taken))
+                   (rest (cdr taken))
+                   (close (s/trim (car rest)))
+                   (joined (cat line (s/join-nonempty items " ") close)))
+              (compact-json-lines (cdr rest) (cons joined acc)))))
+        (compact-json-lines (cdr lines) (cons line acc))))))
+
+;; Format the final JSON report with pretty indentation and single-line verification triples.
+(def- report-json ((report (map str any))) -> str
+  (let* ((pretty (j/encode-pretty report))
+         (lines (compact-json-lines (s/split-lines pretty) nil)))
+    (cat (s/join-nonempty lines "\n") "\n")))
+
+;; ---------------------------------------------------------------------------
+;; Environment and managed subprocess helpers
+;; ---------------------------------------------------------------------------
+
+;; Park the calling actor for ms milliseconds.
+(def- sleep-ms ((ms i64)) -> bool !actors
+  (recv-match
+    ((:after ms) t)))
+
+;; Return monotonic nanoseconds from ACR clock.
+(def- now-ns () -> i64 !io
+  (net/acr-monotonic-ns))
+
+;; Split NUL-delimited /usr/bin/env -0 output into variable names matching PG* or ALIEN_ACR_*.
+(def- scan-env-unsets ((raw str) (pos i64) (n i64) (acc (list str))) -> (list str)
+  (if (fx>= pos n)
+    (reverse acc)
+    (let* ((nul (bytes-find-byte raw pos 0))
+           (end (if (fx< nul 0) n nul))
+           (entry (sub raw pos end))
+           (eqp (s/index-of entry "="))
+           (name (if (fx> eqp 0) (sub entry 0 eqp) ""))
+           (drop (or (s/starts-with name "PG") (s/starts-with name "ALIEN_ACR_"))))
+      (scan-env-unsets raw (fx+ end 1) n (if drop (cons name acc) acc)))))
+
+;; Discover all PG* and ALIEN_ACR_* variables in the current environment so children stay isolated.
+(def- discover-env-unsets () -> (list str) !exec
+  (let ((ex (sys-exec (list "/usr/bin/env" "-0") "")))
+    (if (fx= (car ex) 0)
+      (scan-env-unsets (cadr ex) 0 (len (cadr ex)) nil)
+      nil)))
+
+;; Build /usr/bin/env argv prefix from unset variable names and (key . val) overrides.
+(def- env-prefix-argv ((unsets (list str)) (sets (list (pair str str)))) -> (list str)
+  (append (list "/usr/bin/env")
+          (env-unset-flags unsets nil)
+          (env-set-flags sets nil)))
+
+;; Convert variable names into alternating -u NAME arguments.
+(def- env-unset-flags ((names (list str)) (acc (list str))) -> (list str)
+  (if (null names)
+    (reverse acc)
+    (env-unset-flags (cdr names) (cons (car names) (cons "-u" acc)))))
+
+;; Convert (name . value) pairs into NAME=VALUE arguments.
+(def- env-set-flags ((pairs (list (pair str str))) (acc (list str))) -> (list str)
+  (if (null pairs)
+    (reverse acc)
+    (env-set-flags (cdr pairs) (cons (cat (car (car pairs)) "=" (cdr (car pairs))) acc))))
+
+;; Base ACR server environment overrides.
+(def- server-env-sets () -> (list (pair str str))
+  (list (cons "ALIEN_ACR_WORKERS" (str (server-workers)))
+        (cons "ALIEN_ACR_NURSERY_KB" (str (server-nursery-kib)))
+        (cons "ALIEN_ACR_BUDGET" (str (server-reduction-budget)))))
+
+;; ACR client environment overrides (1 worker, compact nursery and budget).
+(def- client-env-sets () -> (list (pair str str))
+  (list (cons "ALIEN_ACR_WORKERS" (str (client-workers)))
+        (cons "ALIEN_ACR_NURSERY_KB" "16")
+        (cons "ALIEN_ACR_BUDGET" "2000")))
+
+;; Tracked child process with its proc-spawn handle, OS PID, and pidfile path.
+(struct ManagedProc (handle i64) (pid i64) (pidfile str))
+
+;; Extract the message string from an xa-try error vector.
+(def- err-msg ((r any)) -> str
+  (if (and (vecp r) (fx>= (len r) 2) (eq (at r 0) 'err))
+    (let ((v (at r 1)))
+      (if (stringp v) v (str v)))
+    (str r)))
+
+;; Evaluate thunk and return fallback on exception (used for /proc polling).
+(def- (try-or a) ((thunk (fn () a (!fs-ro !try))) (fallback a)) -> a (!fs-ro !try)
+  (let ((r (xa-try thunk)))
+    (if (and (vecp r) (eq (at r 0) 'ok)) (at r 1) fallback)))
+
+;; Return true if pid has exited or become a zombie according to /proc/<pid>/stat.
+(def- proc-done-p ((pid i64)) -> bool (!fs-ro !try)
+  (if (fx<= pid 0)
+    t
+    (let* ((st (try-or (lambda () -> str (read-file (cat "/proc/" (str pid) "/stat"))) ""))
+           (rp (s/last-index-of st ")")))
+      (or (fx< rp 0) (fx>= (fx+ rp 2) (len st))
+          (fx= (byte st (fx+ rp 2)) 90) (fx= (byte st (fx+ rp 2)) 88)))))
+
+;; Send a POSIX signal (e.g. "TERM", "INT", "KILL") to pid's process group, falling back to pid.
+(def- kill-pid ((pid i64) (sig str)) -> bool !exec
+  (if (fx<= pid 0)
+    nil
+    (let ((ex (sys-exec (list "kill" (cat "-" sig) (cat "-" (str pid))) "")))
+      (if (fx= (car ex) 0)
+        t
+        (fx= (car (sys-exec (list "kill" (cat "-" sig) (str pid)) "")) 0)))))
+
+;; Return ("setsid") when setsid is available so spawned children lead their own process group.
+(def- setsid-prefix () -> (list str) (!fs-ro !exec)
+  (let ((ss (sh/which "setsid")))
+    (if (null ss) nil (list ss))))
+
+;; Poll until pid exits or deadline-ns passes; returns t if exited.
+(def- wait-pid-done ((pid i64) (deadline-ns i64)) -> bool (!io !fs-ro !try !actors)
+  (cond
+    ((proc-done-p pid) t)
+    ((fx>= (now-ns) deadline-ns) nil)
+    (t (progn (sleep-ms 20) (wait-pid-done pid deadline-ns)))))
+
+;; Poll pidfile until a newline-terminated positive integer PID is written or deadline passes.
+(def- read-pidfile ((path str) (deadline-ns i64)) -> i64 (!io !fs-ro !try !actors)
+  (let* ((txt (try-or (lambda () -> str (read-file path)) ""))
+         (line (s/trim txt))
+         (v (s/parse-pos-int line)))
+    (cond
+      ((and (s/ends-with txt "\n") (not (null v))) v)
+      ((fx>= (now-ns) deadline-ns) -1)
+      (t (progn (sleep-ms 10) (read-pidfile path deadline-ns))))))
+
+;; Spawn argv under env overrides, recording the exec'd child PID into pidfile.
+(def- spawn-managed ((unsets (list str)) (sets (list (pair str str)))
+                     (pidfile str) (argv (list str))) -> ManagedProc (!io !fs-ro !exec !try !actors)
+  (let* ((trampoline "printf '%s\\n' \"$$\" > \"$1\" || exit 125; shift; exec \"$@\"")
+         (full (append (env-prefix-argv unsets sets)
+                       (setsid-prefix)
+                       (list "/bin/sh" "-c" trampoline "sh" pidfile)
+                       argv))
+         (h (proc-spawn full))
+         (pid (read-pidfile pidfile (fx+ (now-ns) 10000000000))))
+    (make-managedproc h pid pidfile)))
+
+;; Spawn argv with stdout/stderr redirected to log-path, stdin from /dev/null, and a parent-death watchdog.
+(def- spawn-managed-logged ((unsets (list str)) (sets (list (pair str str)))
+                            (pidfile str) (log-path str) (argv (list str))) -> ManagedProc (!io !fs-ro !exec !try !actors)
+  (let* ((trampoline
+           (cat "pf=$1; log=$2; shift 2; "
+                "printf '%s\\n' \"$$\" > \"$pf\" || exit 125; "
+                "pp=$PPID; pg=$$; "
+                "(trap '' INT TERM; "
+                "while kill -0 \"$pp\" 2>/dev/null && kill -0 \"$pg\" 2>/dev/null; do sleep 1; done; "
+                "if ! kill -0 \"$pp\" 2>/dev/null && kill -0 \"$pg\" 2>/dev/null; then "
+                "kill -INT \"-$pg\" 2>/dev/null || kill -INT \"$pg\" 2>/dev/null; "
+                "sleep 2; "
+                "if kill -0 \"$pg\" 2>/dev/null; then "
+                "kill -TERM \"-$pg\" 2>/dev/null || kill -TERM \"$pg\" 2>/dev/null; "
+                "sleep 2; "
+                "kill -KILL \"-$pg\" 2>/dev/null || kill -KILL \"$pg\" 2>/dev/null; "
+                "fi; fi) >/dev/null 2>&1 </dev/null & "
+                "exec \"$@\" > \"$log\" 2>&1 < /dev/null"))
+         (full (append (env-prefix-argv unsets sets)
+                       (setsid-prefix)
+                       (list "/bin/sh" "-c" trampoline "sh" pidfile log-path)
+                       argv))
+         (h (proc-spawn full))
+         (pid (read-pidfile pidfile (fx+ (now-ns) 10000000000))))
+    (make-managedproc h pid pidfile)))
+
+;; Terminate (SIGTERM -> wait 10s -> SIGKILL) and reap a managed child process if not already reaped.
+(def- cleanup-managed ((p ManagedProc)) -> bool (!io !fs !fs-ro !exec !try !actors)
+  (let ((pid (managedproc-pid p))
+        (h (managedproc-handle p))
+        (pf (managedproc-pidfile p)))
+    (if (and (fx> pid 0) (not (sh/file-p pf)))
+      t
+      (progn
+        (if (and (fx> pid 0) (not (proc-done-p pid)))
+          (progn
+            (kill-pid pid "TERM")
+            (if (not (wait-pid-done pid (fx+ (now-ns) 10000000000)))
+              (progn (kill-pid pid "KILL") (wait-pid-done pid (fx+ (now-ns) 5000000000)))
+              t))
+          t)
+        (let ((_reap (xa-try (lambda () -> i64 (proc-wait h))))
+              (_ul (xa-try (lambda () -> any (sys-unlink pf)))))
+          t)))))
+
+;; Terminate and reap a list of managed child processes.
+(def- cleanup-managed-list ((ps (list ManagedProc))) -> bool (!io !fs !fs-ro !exec !try !actors)
+  (if (null ps)
+    t
+    (progn (cleanup-managed (car ps)) (cleanup-managed-list (cdr ps)))))
+
+;; Read one trimmed readiness line from a managed process with a monotonic nanosecond deadline.
+(def- ready-line ((p ManagedProc) (deadline-ns i64)) -> str (!io !exec !try !actors)
+  (let* ((rem-ms (fx/ (fx- deadline-ns (now-ns)) 1000000))
+         (wait-ms (if (fx< rem-ms 1) 1 rem-ms))
+         (me (self))
+         (h (managedproc-handle p))
+         (_reader (spawn (lambda () -> any
+                           (let ((r (xa-try (lambda () -> (? str) (proc-read-line h)))))
+                             (send me (list 'ready-line r))))
+                         nil)))
+    (recv-match
+      ((list 'ready-line r)
+       (if (and (vecp r) (eq (at r 0) 'ok))
+         (let ((line (at r 1)))
+           (if (and (stringp line) (fx> (len (s/trim line)) 0))
+             (s/trim line)
+             (error "child ended before readiness")))
+         (error (cat "readiness read failed: " (err-msg r)))))
+      ((:after wait-ms)
+       (error "no readiness marker from child")))))
+
+;; Read all remaining lines from a child's stdout until EOF.
+(def- read-all-lines-loop ((h i64) (acc (list str))) -> (list str) !exec
+  (let ((line (proc-read-line h)))
+    (if (null line)
+      (reverse acc)
+      (read-all-lines-loop h (cons line acc)))))
+
+;; Optionally write stdin-str, close stdin, drain stdout lines with a 120s timeout, and verify exit code 0.
+(def- finish-managed ((p ManagedProc) (stdin-str (? str))) -> (list str) (!io !fs !fs-ro !exec !try !actors)
+  (let* ((h (managedproc-handle p))
+         (me (self))
+         (wait-ms (fx* (timeout-secs) 1000))
+         (_drainer
+           (spawn (lambda () -> any
+                    (let ((r (xa-try (lambda () -> (vec any)
+                                       (if (not (null stdin-str)) (proc-write h stdin-str) nil)
+                                       (proc-write h nil)
+                                       (let* ((lines (read-all-lines-loop h nil))
+                                              (rc (proc-wait h)))
+                                         (vec rc lines))))))
+                      (send me (list 'finish-done h r))))
+                  nil)))
+    (recv-match
+      ((list 'finish-done rh r)
+       (if (fx= rh h)
+         (progn
+           (xa-try (lambda () -> any (sys-unlink (managedproc-pidfile p))))
+           (if (and (vecp r) (eq (at r 0) 'ok))
+             (let* ((res (at r 1))
+                    (rc (at res 0))
+                    (lines (at res 1)))
+               (if (fx= rc 0)
+                 lines
+                 (error (cat "child exited " (str rc) ": " (s/join-nonempty lines "\n")))))
+             (error (cat "child drain failed: " (err-msg r)))))
+         (error "unexpected finish-done handle mismatch")))
+      ((:after wait-ms)
+       (cleanup-managed p)
+       (error (cat "child timed out after " (str (timeout-secs)) "s"))))))
+
+;; Run a bounded noninteractive command with env unsets/sets and optional cwd/stdin; raises on nonzero exit.
+(def- run-cmd ((unsets (list str)) (sets (list (pair str str)))
+               (cwd-opt (? str)) (argv (list str)) (stdin-str str)) -> str (!fs-ro !exec)
+  (let* ((tbin (sh/sys-which "timeout"))
+         (targv (if (null tbin) argv (append (list tbin "-k" "2" "--" (str (timeout-secs))) argv)))
+         (full (append (env-prefix-argv unsets sets) targv))
+         (res (if (null cwd-opt)
+                (sh/exec-cmd full stdin-str)
+                (sh/exec-in-dir cwd-opt nil full stdin-str)))
+         (rc (at res 0))
+         (out (at res 1))
+         (err (at res 2)))
+    (if (fx= rc 0)
+      out
+      (error (cat "command failed (rc=" (str rc) "): " (car argv) "\n" err "\n" out)))))
+
+;; ---------------------------------------------------------------------------
+;; Independent ALNR wire codec and ledger verification
+;; ---------------------------------------------------------------------------
+
+;; Read exactly n bytes from a TCP socket within deadline-ns, raising on EOF or timeout.
+(def- tcp-read-exact-loop ((fd i64) (want i64) (buf !strbuf) (got i64) (deadline-ns i64)) -> str !io
+  (if (fx>= got want)
+    (strbuf-to-str buf)
+    (let* ((rem-ms (fx/ (fx- deadline-ns (now-ns)) 1000000))
+           (chunk (if (fx<= rem-ms 0) nil (net/acr-tcp-read-opt fd (fx- want got) rem-ms))))
+      (cond
+        ((null chunk) (error "ALNR socket read timeout"))
+        ((fx= (len chunk) 0) (error "incomplete ALNR frame"))
+        (t (tcp-read-exact-loop fd want (strbuf-push-str! buf chunk) (fx+ got (len chunk)) deadline-ns))))))
+
+;; Read exactly n bytes from fd with a 10-second deadline.
+(def- tcp-read-exact ((fd i64) (n i64)) -> str !io
+  (if (fx= n 0)
+    ""
+    (tcp-read-exact-loop fd n (strbuf-new n) 0 (fx+ (now-ns) 10000000000))))
+
+;; Write all bytes of data to fd with a 10-second per-write timeout.
+(def- tcp-write-all ((fd i64) (data str) (off i64)) -> bool !io
+  (if (fx>= off (len data))
+    t
+    (let* ((slice (if (fx= off 0) data (sub data off (len data))))
+           (w (net/acr-tcp-write-opt fd slice 10000)))
+      (if (or (null w) (fx<= w 0))
+        (error "ALNR socket write failed")
+        (tcp-write-all fd data (fx+ off w))))))
+
+;; Send one ALNR request (13-byte <4sIBI header + payload) and validate the response envelope and status.
+(def- alnr-rpc ((fd i64) (op i64) (payload str)) -> str !io
+  (let* ((req 17)
+         (frame (cat "ALDB" (bytes-u32 (len payload)) (bytes-byte op) (bytes-u32 req) payload))
+         (_w (tcp-write-all fd frame 0))
+         (hdr (tcp-read-exact fd 13))
+         (size (bytes-u32-at hdr 4))
+         (echo (byte hdr 8))
+         (echoed-req (bytes-u32-at hdr 9)))
+    (if (or (not (string-eq-at hdr 0 "ALDB"))
+            (not (fx= echo op))
+            (not (fx= echoed-req req))
+            (fx< size 1)
+            (fx> size (max-frame)))
+      (error "invalid ALNR response envelope")
+      (let* ((body (tcp-read-exact fd size))
+             (status (byte body 0)))
+        (if (not (fx= status 0))
+          (error (cat "ALNR opcode " (str op) " returned status " (str status)))
+          (sub body 1 size))))))
+
+;; Connect to 127.0.0.1:port, run thunk on the fd, and always close the socket.
+(def- (with-tcp a !e) ((port i64) (thunk (fn (i64) a (!io !e)))) -> a (!io !try !e)
+  (let ((fd (net/acr-tcp-connect-opt "127.0.0.1" port 10000)))
+    (if (null fd)
+      (error (cat "failed to connect to 127.0.0.1:" (str port)))
+      (let* ((r (xa-try (lambda () -> a (thunk fd))))
+             (_c (net/acr-tcp-close fd)))
+        (if (and (vecp r) (eq (at r 0) 'ok)) (at r 1) (error (err-msg r)))))))
+
+;; Apply one client's txns updates to a single mutable balance vector of length size.
+(def- expected-table-txns ((c i64) (n i64) (txns i64) (size i64) (v !i64-vec)) -> !i64-vec
+  (if (fx> n txns)
+    v
+    (let* ((x (fx+ (fx* c 1009) (fx* n 7919)))
+           (delta (fx- (fx* 2 (fxmod n 2)) 1))
+           (idx (fxmod x size))
+           ((v1 !i64-vec) (i64-vec-set v idx (fx+ (i64-vec-ref v idx) delta))))
+      (expected-table-txns c (fx+ n 1) txns size v1))))
+
+;; Run expected-table-txns across clients 0 .. clients-1 for one table of length size.
+(def- expected-table-clients ((c i64) (clients i64) (txns i64) (size i64) (v !i64-vec)) -> !i64-vec
+  (if (fx>= c clients)
+    v
+    (let (((v1 !i64-vec) (expected-table-txns c 1 txns size v)))
+      (expected-table-clients (fx+ c 1) clients txns size v1))))
+
+;; Summarize a balance vector as #(row_count signed_sum positive_sum).
+(def- sum-balance-vec ((v !i64-vec) (i i64) (n i64) (tot i64) (pos i64)) -> (vec i64)
+  (if (fx>= i n)
+    (vec n tot pos)
+    (let ((b (i64-vec-ref v i)))
+      (sum-balance-vec v (fx+ i 1) n (fx+ tot b) (if (fx> b 0) (fx+ pos b) pos)))))
+
+;; Compute expected #(row_count signed_sum positive_sum) for one balance table of length size.
+(def- expected-table ((clients i64) (txns i64) (size i64)) -> (vec i64)
+  (let* (((v0 !i64-vec) (i64-vec-make size 0))
+         ((v !i64-vec) (expected-table-clients 0 clients txns size v0)))
+    (sum-balance-vec v 0 size 0 0)))
+
+;; Compute exact expected row counts and balance checksums independently of both engines.
+(def- expected-ledger ((clients i64) (txns i64)) -> (map str (vec i64))
+  (let* ((m0 (map))
+         (m1 (put m0 "accounts" (expected-table clients txns (accounts-rows))))
+         (m2 (put m1 "branches" (expected-table clients txns (branches-rows))))
+         (m3 (put m2 "tellers" (expected-table clients txns (tellers-rows))))
+         (hist (vec (fx* clients txns)
+                    (fx* clients (fxmod txns 2))
+                    (fx* clients (fx/ (fx+ txns 1) 2)))))
+    (put m3 "history" hist)))
+
+;; Query one table's (count, signed_sum, positive_sum) over ALNR opcode 6 (SIMD SUM/COUNT).
+(def- verify-alnr-table ((fd i64) (tid i64) (col i64)) -> (vec i64) !io
+  (let* ((min-bound -1152921504606846976)
+         (r-all (alnr-rpc fd 6 (cat (bytes-u32 tid) (bytes-u32 col) (bytes-u64 min-bound))))
+         (total (bytes-i64-at r-all 0))
+         (count (bytes-i64-at r-all 8))
+         (r-pos (alnr-rpc fd 6 (cat (bytes-u32 tid) (bytes-u32 col) (bytes-u64 1))))
+         (positive (bytes-i64-at r-pos 0)))
+    (vec count total positive)))
+
+;; Verify all four tables over TCP using signed SIMD SUM/COUNT.
+(def- verify-alnr ((fd i64)) -> (map str (vec i64)) !io
+  (let* ((m0 (map))
+         (m1 (put m0 "accounts" (verify-alnr-table fd 1 1)))
+         (m2 (put m1 "branches" (verify-alnr-table fd 2 1)))
+         (m3 (put m2 "tellers" (verify-alnr-table fd 3 1))))
+    (put m3 "history" (verify-alnr-table fd 4 4))))
+
+;; Compare two verification maps across all four tables.
+(def- checks-equal-p ((a (map str (vec i64))) (b (map str (vec i64)))) -> bool
+  (and (equal (get a "accounts") (get b "accounts"))
+       (equal (get a "branches") (get b "branches"))
+       (equal (get a "tellers") (get b "tellers"))
+       (equal (get a "history") (get b "history"))))
+
+;; ---------------------------------------------------------------------------
+;; ALNR benchmark drivers (TCP and one-shot TLS)
+;; ---------------------------------------------------------------------------
+
+;; Parse a list of decimal integer lines into a list of i64 values.
+(def- parse-i64-lines ((lines (list str)) (acc (list i64))) -> (list i64)
+  (if (null lines)
+    (reverse acc)
+    (let ((v (s/parse-int-strict (s/trim (car lines)))))
+      (if (null v)
+        (error (cat "invalid ALNR timing sample: " (car lines)))
+        (parse-i64-lines (cdr lines) (cons v acc))))))
+
+;; Parse client stdout lines into #((start . end) samples) and validate bounds.
+(def- parse-samples ((lines (list str)) (exchanges i64)) -> (vec any)
+  (if (null lines)
+    (error "invalid ALNR timing samples: empty output")
+    (let* ((parts (s/split-ws (car lines)))
+           (start (if (fx= (len parts) 2) (s/parse-int-strict (nth 0 parts)) nil))
+           (end (if (fx= (len parts) 2) (s/parse-int-strict (nth 1 parts)) nil))
+           (samples (parse-i64-lines (cdr lines) nil)))
+      (if (or (null start) (null end)
+              (not (fx= (len samples) exchanges))
+              (fx<= end start)
+              (fx<= (min-i64-list samples (car samples)) 0))
+        (error "invalid ALNR timing samples")
+        (vec (cons start end) samples)))))
+
+;; Spawn N persistent ALNR client processes.
+(def- spawn-alnr-clients ((unsets (list str)) (work str) (binary str) (port i64)
+                          (i i64) (clients i64) (txns i64) (depth i64)
+                          (acc (list ManagedProc))) -> (list ManagedProc) (!io !fs-ro !exec !try !actors)
+  (if (fx>= i clients)
+    (reverse acc)
+    (let* ((pf (sh/path-join work (cat "client-" (str i) ".pid")))
+           (argv (list binary "client" (str port) (str i) (str txns) (str depth)))
+           (p (spawn-managed unsets (client-env-sets) pf argv)))
+      (spawn-alnr-clients unsets work binary port (fx+ i 1) clients txns depth (cons p acc)))))
+
+;; Wait for every spawned ALNR client to emit its "ready" marker before deadline-ns.
+(def- wait-clients-ready ((ps (list ManagedProc)) (deadline-ns i64)) -> bool (!io !exec !try !actors)
+  (if (null ps)
+    t
+    (let ((line (ready-line (car ps) deadline-ns)))
+      (if (equal line "ready")
+        (wait-clients-ready (cdr ps) deadline-ns)
+        (error (cat "unexpected ALNR client readiness marker: " line))))))
+
+;; Release all waiting ALNR clients simultaneously by writing a newline to each stdin.
+(def- release-clients ((ps (list ManagedProc))) -> bool !exec
+  (if (null ps)
+    t
+    (progn
+      (proc-write (managedproc-handle (car ps)) "\n")
+      (release-clients (cdr ps)))))
+
+;; Collect timing windows and latency samples from all ALNR clients.
+(def- collect-client-samples ((ps (list ManagedProc)) (exchanges i64)
+                              (min-s i64) (max-e i64) (lat (list i64))) -> (vec any) (!io !fs !fs-ro !exec !try !actors)
+  (if (null ps)
+    (vec min-s max-e lat)
+    (let* ((lines (finish-managed (car ps) nil))
+           (parsed (parse-samples lines exchanges))
+           (se (at parsed 0))
+           (s0 (car se))
+           (e0 (cdr se))
+           (ns (if (or (fx< min-s 0) (fx< s0 min-s)) s0 min-s))
+           (ne (if (fx> e0 max-e) e0 max-e)))
+      (collect-client-samples (cdr ps) exchanges ns ne (append (at parsed 1) lat)))))
+
+;; Synchronize independently connected ALNR client processes and measure steady-state TCP.
+(def- drive-alnr ((unsets (list str)) (work str) (binary str) (port i64)
+                  (clients i64) (txns i64) (depth i64)) -> (pair f64 f64) (!io !fs !fs-ro !exec !try !actors)
+  (let* ((ps (spawn-alnr-clients unsets work binary port 0 clients txns depth nil))
+         (r (xa-try (lambda () -> (pair f64 f64)
+                      (let* ((deadline (fx+ (now-ns) (fx* (timeout-secs) 1000000000)))
+                             (_rdy (wait-clients-ready ps deadline))
+                             (_go (release-clients ps))
+                             (step (if (fx> depth 1) depth 1))
+                             (exchanges (fx/ (fx+ txns (fx- step 1)) step))
+                             (agg (collect-client-samples ps exchanges -1 0 nil))
+                             (elapsed (f64/ (f64 (fx- (at agg 1) (at agg 0))) 1000000000.0))
+                             (tps (f64/ (f64 (fx* clients txns)) elapsed))
+                             (mean-ms (f64/ (mean-i64-loop (at agg 2) 0 0) 1000000.0)))
+                        (cons tps mean-ms)))))
+         (_cl (cleanup-managed-list ps)))
+    (if (and (vecp r) (eq (at r 0) 'ok)) (at r 1) (error (err-msg r)))))
+
+;; Run one-shot pinned TLS client using credentials piped over private stdin.
+(def- drive-tls ((unsets (list str)) (work str) (binary str)
+                 (tls-port str) (pin str) (key str) (txns i64)) -> (pair f64 f64) (!io !fs !fs-ro !exec !try !actors)
+  (let* ((pf (sh/path-join work "client-tls.pid"))
+         (p (spawn-managed unsets (client-env-sets) pf (list binary "client-tls" tls-port (str txns))))
+         (r (xa-try (lambda () -> (pair f64 f64)
+                      (let* ((lines (finish-managed p (cat pin "\n" key "\n")))
+                             (parsed (parse-samples lines txns))
+                             (se (at parsed 0))
+                             (tps (f64/ (f64* (f64 txns) 1000000000.0) (f64 (fx- (cdr se) (car se)))))
+                             (mean-ms (f64/ (mean-i64-loop (at parsed 1) 0 0) 1000000.0)))
+                        (cons tps mean-ms)))))
+         (_cl (cleanup-managed p)))
+    (if (and (vecp r) (eq (at r 0) 'ok)) (at r 1) (error (err-msg r)))))
+
+;; Configure sync mode on a live ALNR server and confirm via opcode 11 stats.
+(def- configure-alnr-sync ((port i64) (sync-mode i64)) -> bool (!io !try)
+  (with-tcp port
+    (lambda ((fd i64)) -> bool
+      (let* ((_set (alnr-rpc fd 10 (bytes-byte sync-mode)))
+             (st (alnr-rpc fd 11 ""))
+             (obs (bytes-u64-at st 24)))
+        (if (fx= obs sync-mode)
+          t
+          (error (cat "ALNR did not enter requested sync mode " (str sync-mode))))))))
+
+;; Query verified ledger checksums and opcode 11 group-commit statistics after a trial.
+(def- inspect-alnr-after ((port i64)) -> (vec any) (!io !try)
+  (with-tcp port
+    (lambda ((fd i64)) -> (vec any)
+      (let* ((checks (verify-alnr fd))
+             (st (alnr-rpc fd 11 ""))
+             (commits (bytes-u64-at st 0))
+             (batches (bytes-u64-at st 8))
+             (obs-mode (bytes-u64-at st 24))
+             (peak (bytes-u64-at st 32)))
+        (vec checks commits batches obs-mode peak)))))
+
+;; Time one fresh ALNR server, then validate row counts, balances, sync policy, and batch stats.
+(def- run-alnr ((unsets (list str)) (work str) (binary str) (seed str) (mode str)
+                (clients i64) (txns i64) (want (map str (vec i64)))
+                (depth i64) (tls bool)) -> (map str any) (!io !fs !fs-ro !exec !try !actors)
+  (let* ((db (sh/path-join work "alnr"))
+         (_cp (if (sh/copy-tree seed db) t (error "failed to copy ALNR seed")))
+         (sync-mode (if (equal mode "fsync") 0 2))
+         (srv-argv (if tls (list binary "serve-tls" db (str txns)) (list binary "serve" db)))
+         (srv (spawn-managed unsets (server-env-sets) (sh/path-join work "srv.pid") srv-argv))
+         (r (xa-try
+              (lambda () -> (map str any)
+                (let* ((rdy (s/split-ws (ready-line srv (fx+ (now-ns) (fx* (timeout-secs) 1000000000)))))
+                       (port (s/parse-pos-int (nth 0 rdy)))
+                       (_pok (if (null port) (error "invalid ALNR server port") t))
+                       (_cfg (configure-alnr-sync port sync-mode))
+                       (tm (if tls
+                             (drive-tls unsets work binary (nth 1 rdy) (nth 2 rdy) (nth 3 rdy) txns)
+                             (drive-alnr unsets work binary port clients txns depth)))
+                       (post (inspect-alnr-after port))
+                       (checks (at post 0))
+                       (commits (at post 1))
+                       (batches (at post 2))
+                       (obs-mode (at post 3))
+                       (peak (at post 4))
+                       (_v1 (if (and (checks-equal-p checks want)
+                                     (fx= commits (fx* clients txns))
+                                     (fx= obs-mode sync-mode))
+                              t
+                              (error (cat "ALNR verification failed: commits=" (str commits)
+                                          " mode=" (str obs-mode)))))
+                       (exp-batches (if (fx> depth 0) (fx* clients (fx/ (fx+ txns (fx- depth 1)) depth)) 0))
+                       (exp-peak (if (fx< depth txns) depth txns))
+                       (_v2 (if (and (fx> depth 0) (or (not (fx= batches exp-batches)) (not (fx= peak exp-peak))))
+                              (error (cat "pipeline group counts mismatch: batches=" (str batches)
+                                          " peak=" (str peak)))
+                              t))
+                       (_fin (finish-managed srv "\n")))
+                  (put (put (put (put (put (put (put (map) "tps" (car tm))
+                                                "mean_ms" (cdr tm))
+                                           "verified" checks)
+                                      "sync_mode" obs-mode)
+                                 "group_commit_batches" batches)
+                            "max_group_size" peak)
+                       "mean_group_size" (round4 (f64/ (f64 commits) (f64 batches))))))))
+         (_cl (cleanup-managed srv)))
+    (if (and (vecp r) (eq (at r 0) 'ok)) (at r 1) (error (err-msg r)))))
+
+;; ---------------------------------------------------------------------------
+;; PostgreSQL 17.2 supervision, seeding, and verification
+;; ---------------------------------------------------------------------------
+
+;; Allocate an ephemeral loopback TCP port by binding port 0 and closing immediately.
+(def- find-port () -> i64 !io
+  (let ((lp (net/acr-tcp-listen-opt 0)))
+    (if (null lp)
+      (error "failed to allocate ephemeral TCP port")
+      (let ((_c (net/acr-tcp-close (car lp))))
+        (cdr lp)))))
+
+;; Poll postmaster.pid until PostgreSQL reports "ready" for pid, or fail on exit/timeout.
+(def- wait-pg-ready ((p ManagedProc) (data str) (log-path str) (deadline-ns i64)) -> bool (!io !fs-ro !try !actors)
+  (let ((pid (managedproc-pid p)))
+    (if (or (proc-done-p pid) (fx>= (now-ns) deadline-ns))
+      (let ((log (sh/read-file-or log-path "")))
+        (error (cat "postgres startup failed:\n" log)))
+      (let* ((pm-path (sh/path-join data "postmaster.pid"))
+             (txt (sh/read-file-or pm-path ""))
+             (lines (s/split-lines txt)))
+        (if (and (fx>= (len lines) 8)
+                 (equal (nth 0 lines) (str pid))
+                 (equal (s/trim (nth 7 lines)) "ready"))
+          t
+          (progn (sleep-ms 20) (wait-pg-ready p data log-path deadline-ns)))))))
+
+;; Supervise a private PostgreSQL postmaster directly, shutting down cleanly with SIGINT on exit.
+(def- (with-pg-server a !e) ((unsets (list str)) (pg str) (data str) (work str) (mode str)
+                             (thunk (fn ((list str)) a (!io !fs !fs-ro !exec !try !actors !e))))
+    -> a (!io !fs !fs-ro !exec !try !actors !e)
+  (let* ((port (find-port))
+         (conn (list "-h" "127.0.0.1" "-p" (str port) "-U" "alnr_bench" "postgres"))
+         (log-path (sh/path-join work "postgres.log"))
+         (pf (sh/path-join work "postgres.pid"))
+         (sync-opt (cat "synchronous_commit=" (if (equal mode "fsync") "on" "off")))
+         (argv (list (sh/path-join pg "postgres") "-D" data "-h" "127.0.0.1" "-p" (str port)
+                     "-k" "" "-c" "fsync=on" "-c" sync-opt))
+         (p (spawn-managed-logged unsets nil pf log-path argv))
+         (r (xa-try
+              (lambda () -> a
+                (wait-pg-ready p data log-path (fx+ (now-ns) 30000000000))
+                (thunk conn))))
+         (pid (managedproc-pid p))
+         (_sig (if (not (proc-done-p pid)) (kill-pid pid "INT") nil))
+         (stopped (wait-pid-done pid (fx+ (now-ns) 30000000000)))
+         (clean-rc (if stopped
+                     (let ((w (xa-try (lambda () -> i64 (proc-wait (managedproc-handle p)))))
+                           (_ul (xa-try (lambda () -> any (sys-unlink (managedproc-pidfile p))))))
+                       (if (and (vecp w) (eq (at w 0) 'ok)) (at w 1) -1))
+                     (progn (cleanup-managed p) -1))))
+    (cond
+      ((not (and (vecp r) (eq (at r 0) 'ok))) (error (err-msg r)))
+      ((not (fx= clean-rc 0)) (error "postgres failed clean shutdown"))
+      (t (at r 1)))))
+
+;; Build a durable PostgreSQL seed snapshot once and shut it down cleanly before copying.
+(def- pg-seed ((unsets (list str)) (pg str) (work str)) -> str (!io !fs !fs-ro !exec !try !actors)
+  (let* ((data (sh/path-join work "pg-seed"))
+         (_init (run-cmd unsets nil nil
+                         (list (sh/path-join pg "initdb") "-D" data "-U" "alnr_bench" "-A" "trust" "--no-locale")
+                         ""))
+         (ddl (cat "CREATE TABLE accounts(id bigint PRIMARY KEY,balance bigint NOT NULL);\n"
+                   "INSERT INTO accounts SELECT g, 0 FROM generate_series(1,100000) g;\n"
+                   "CREATE TABLE branches(id bigint PRIMARY KEY,balance bigint NOT NULL);\n"
+                   "INSERT INTO branches SELECT g, 0 FROM generate_series(1,10) g;\n"
+                   "CREATE TABLE tellers(id bigint PRIMARY KEY,balance bigint NOT NULL);\n"
+                   "INSERT INTO tellers SELECT g, 0 FROM generate_series(1,100) g;\n"
+                   "CREATE TABLE history(id bigint PRIMARY KEY,aid bigint NOT NULL,bid bigint NOT NULL,"
+                   "tid bigint NOT NULL,delta bigint NOT NULL);\n"
+                   (function-sql) "\nVACUUM ANALYZE;\nCHECKPOINT;\n"))
+         (_seed (with-pg-server unsets pg data work "fsync"
+                  (lambda ((conn (list str))) -> str
+                    (run-cmd unsets nil nil
+                             (append (list (sh/path-join pg "psql") "-Xq" "-v" "ON_ERROR_STOP=1") conn)
+                             ddl)))))
+    data))
+
+;; Parse pipe-delimited psql verification rows into the standard table -> #(count sum pos) map.
+(def- parse-pg-verify-lines ((lines (list str)) (acc (map str (vec i64)))) -> (map str (vec i64))
+  (if (null lines)
+    acc
+    (let ((line (s/trim (car lines))))
+      (if (fx= (len line) 0)
+        (parse-pg-verify-lines (cdr lines) acc)
+        (let ((parts (s/split-char line "|")))
+          (if (not (fx= (len parts) 4))
+            (error (cat "unexpected psql verify row: " line))
+            (let ((c (s/parse-int-strict (nth 1 parts)))
+                  (tot (s/parse-int-strict (nth 2 parts)))
+                  (pos (s/parse-int-strict (nth 3 parts))))
+              (if (or (null c) (null tot) (null pos))
+                (error (cat "non-integer psql verify row: " line))
+                (parse-pg-verify-lines (cdr lines) (put acc (nth 0 parts) (vec c tot pos)))))))))))
+
+;; Run the same count and signed/positive sums used for the ALNR arm on PostgreSQL.
+(def- verify-pg ((unsets (list str)) (pg str) (conn (list str))) -> (map str (vec i64)) (!fs-ro !exec)
+  (let* ((sql (cat "SELECT 'accounts',count(*),coalesce(sum(balance),0),coalesce(sum(greatest(0,balance)),0) FROM accounts"
+                   " UNION ALL SELECT 'branches',count(*),coalesce(sum(balance),0),coalesce(sum(greatest(0,balance)),0) FROM branches"
+                   " UNION ALL SELECT 'tellers',count(*),coalesce(sum(balance),0),coalesce(sum(greatest(0,balance)),0) FROM tellers"
+                   " UNION ALL SELECT 'history',count(*),coalesce(sum(delta),0),coalesce(sum(greatest(0,delta)),0) FROM history"))
+         (out (run-cmd unsets nil nil
+                       (append (list (sh/path-join pg "psql") "-XAt" "-v" "ON_ERROR_STOP=1" "-c" sql) conn)
+                       "")))
+    (parse-pg-verify-lines (s/split-lines out) (map))))
+
+;; Scan pgbench stdout lines to extract tps, latency average, processed total, and zero-failure check.
+(def- scan-pgbench-lines ((lines (list str)) (total-str str)
+                          (tps (? f64)) (mean (? f64)) (proc-ok bool) (fail-ok bool)) -> (vec any)
+  (if (null lines)
+    (vec tps mean proc-ok fail-ok)
+    (let* ((line (s/trim (car lines)))
+           (ntps (if (and (s/starts-with line "tps = ")
+                          (s/ends-with line " (without initial connection time)"))
+                   (parse-f64-str (sub line 6 (fx- (len line) 34)))
+                   tps))
+           (nmean (if (and (s/starts-with line "latency average = ")
+                           (s/ends-with line " ms"))
+                    (parse-f64-str (sub line 18 (fx- (len line) 3)))
+                    mean))
+           (nproc (or proc-ok
+                      (equal line (cat "number of transactions actually processed: " total-str "/" total-str))))
+           (nfail (or fail-ok
+                      (s/starts-with line "number of failed transactions: 0 "))))
+      (scan-pgbench-lines (cdr lines) total-str ntps nmean nproc nfail))))
+
+;; Measure one PostgreSQL arm under pgbench extended query mode and verify exact ledger state.
+(def- run-pg ((unsets (list str)) (work str) (pg str) (seed str) (mode str)
+              (clients i64) (txns i64) (script str)
+              (want (map str (vec i64)))) -> (map str any) (!io !fs !fs-ro !exec !try !actors)
+  (let* ((data (sh/path-join work "pg"))
+         (_cp (if (sh/copy-tree seed data) t (error "failed to copy PostgreSQL seed")))
+         (jobs (if (fx< clients 4) clients 4)))
+    (with-pg-server unsets pg data work mode
+      (lambda ((conn (list str))) -> (map str any)
+        (let* ((argv (append (list (sh/path-join pg "pgbench") "-n" "-M" "extended"
+                                   "-c" (str clients) "-j" (str jobs) "-t" (str txns)
+                                   "-D" "n=0" "-D" (cat "txns=" (str txns)) "-f" script)
+                             conn))
+               (out (run-cmd unsets (list (cons "LC_ALL" "C")) work argv ""))
+               (parsed (scan-pgbench-lines (s/split-lines out) (str (fx* clients txns)) nil nil nil nil))
+               (tps (at parsed 0))
+               (mean (at parsed 1))
+               (checks (verify-pg unsets pg conn)))
+          (if (or (null tps) (null mean) (not (at parsed 2)) (not (at parsed 3))
+                  (not (checks-equal-p checks want)))
+            (error (cat "PostgreSQL verification failed\n" out))
+            (put (put (put (map) "tps" tps) "mean_ms" mean) "verified" checks)))))))
+
+;; ---------------------------------------------------------------------------
+;; Trial aggregation, rotation, and additional arms
+;; ---------------------------------------------------------------------------
+
+;; Summarize a list of trial maps with median tps, median mean_ms, and full trial list.
+(def- summarize ((trials (list (map str any)))) -> (map str any)
+  (let* ((mt (s/median-f64 (collect-f64-field trials "tps" nil)))
+         (mm (s/median-f64 (collect-f64-field trials "mean_ms" nil)))
+         (tps-med (round4 (if (null mt) 0.0 mt)))
+         (ms-med (round4 (if (null mm) 0.0 mm))))
+    (put (put (put (map) "tps" tps-med) "mean_ms" ms-med) "trials" (list-to-vec trials))))
+
+;; Rotate a list left by offset elements for balanced arm ordering across repeats.
+(def- rotate-list ((xs (list str)) (offset i64)) -> (list str)
+  (if (or (null xs) (fx<= offset 0))
+    xs
+    (rotate-list (append (cdr xs) (list (car xs))) (fx- offset 1))))
+
+;; Run repeats trials of one additional ALNR arm (pipeline or one-shot mTLS).
+(def- run-additional-trials ((unsets (list str)) (work str) (binary str) (seed str)
+                             (mode str) (name str) (clients i64) (depth i64) (tls bool)
+                             (txns i64) (want (map str (vec i64)))
+                             (rep i64) (repeats i64)
+                             (acc (list (map str any)))) -> (list (map str any)) (!io !fs !fs-ro !exec !try !actors)
+  (if (fx>= rep repeats)
+    (reverse acc)
+    (let* ((trial (sh/path-join work (cat mode "-" name "-" (str rep))))
+           (_mk (if (sh/mkdir-p trial) t (error "failed to mkdir trial")))
+           (rec (run-alnr unsets trial binary seed mode clients txns want depth tls))
+           (_rm (sh/rm-rf trial)))
+      (run-additional-trials unsets work binary seed mode name clients depth tls txns want
+                             (fx+ rep 1) repeats (cons rec acc)))))
+
+;; Execute one additional arm row and print its headline summary.
+(def- run-one-additional ((unsets (list str)) (work str) (binary str) (seed str)
+                          (mode str) (name str) (clients i64) (depth i64)
+                          (txns i64) (repeats i64)) -> (map str any) (!io !fs !fs-ro !exec !try !actors)
+  (let* ((tls (equal name "mtls"))
+         (want (expected-ledger clients txns))
+         (trials (run-additional-trials unsets work binary seed mode name clients depth tls txns want 0 repeats nil))
+         (summ (summarize trials))
+         (policy (if tls "fresh TCP + TLS 1.3 + client PSK per exchange" "persistent TCP"))
+         (tpe (if (fx> depth 1) depth 1))
+         (row (put (put (put (put (put (put (put (put (map) "arm" name) "mode" mode)
+                                            "clients" clients)
+                                       "transactions_per_exchange" tpe)
+                                  "connection_policy" policy)
+                             "tps" (get summ "tps"))
+                        "mean_ms" (get summ "mean_ms"))
+                   "trials" (get summ "trials"))))
+    (print (cat (s/pad-right mode 5 " ") " " (s/pad-left (str clients) 2 " ") "c " name ": "
+                (s/fmt-f64-1 (get row "tps")) " TPS, " (fmt-f64-4 (get row "mean_ms")) " ms mean RPC"))
+    row))
+
+;; Report pipelined TCP and one-shot pinned TLS arms across fsync and async modes.
+(def- additional-arms ((unsets (list str)) (work str) (binary str) (seed str)
+                       (txns i64) (repeats i64)) -> (vec any) (!io !fs !fs-ro !exec !try !actors)
+  (let* ((r1 (run-one-additional unsets work binary seed "fsync" "pipeline" (pipe-clients) (pipe-depth) txns repeats))
+         (r2 (run-one-additional unsets work binary seed "fsync" "mtls" 1 0 txns repeats))
+         (r3 (run-one-additional unsets work binary seed "async" "pipeline" (pipe-clients) (pipe-depth) txns repeats))
+         (r4 (run-one-additional unsets work binary seed "async" "mtls" 1 0 txns repeats)))
+    (vec r1 r2 r3 r4)))
+
+;; Run one repetition's ordered arms and append each trial record to its arm bucket.
+(def- run-order-arms ((unsets (list str)) (work str) (binary str) (seed str)
+                      (pg (? str)) (pgdata (? str)) (scripts (map str str))
+                      (mode str) (clients i64) (txns i64) (rep i64)
+                      (want (map str (vec i64))) (order (list str))
+                      (buckets (map str (list (map str any))))) -> (map str (list (map str any))) (!io !fs !fs-ro !exec !try !actors)
+  (if (null order)
+    buckets
+    (let* ((arm (car order))
+           (trial (sh/path-join work (cat mode "-" (str clients) "-" (str rep) "-" arm)))
+           (_mk (if (sh/mkdir-p trial) t (error "failed to mkdir trial")))
+           (rec
+             (cond
+               ((equal arm "alnr")
+                (run-alnr unsets trial binary seed mode clients txns want 0 nil))
+               ((or (null pg) (null pgdata))
+                (error "PostgreSQL arm requested without initialized server"))
+               (t
+                (run-pg unsets trial pg pgdata mode clients txns (get scripts arm) want))))
+           (_rm (sh/rm-rf trial))
+           (prev (get-or buckets arm nil)))
+      (run-order-arms unsets work binary seed pg pgdata scripts mode clients txns rep want
+                      (cdr order) (put buckets arm (cons rec prev))))))
+
+;; Execute all repeats for one (mode, clients) matrix cell with rotated arm order.
+(def- run-cell-repeats ((unsets (list str)) (work str) (binary str) (seed str)
+                        (pg (? str)) (pgdata (? str)) (scripts (map str str))
+                        (mode str) (clients i64) (txns i64) (want (map str (vec i64)))
+                        (arms (list str)) (rep i64) (repeats i64)
+                        (orders (list any))
+                        (buckets (map str (list (map str any))))) -> (pair (vec any) (map str (list (map str any))))
+    (!io !fs !fs-ro !exec !try !actors)
+  (if (fx>= rep repeats)
+    (cons (list-to-vec (reverse orders)) buckets)
+    (let* ((offset (fxmod rep (len arms)))
+           (order (rotate-list arms offset))
+           (nbuckets (run-order-arms unsets work binary seed pg pgdata scripts mode clients txns rep want order buckets)))
+      (run-cell-repeats unsets work binary seed pg pgdata scripts mode clients txns want arms
+                        (fx+ rep 1) repeats (cons (list-to-vec order) orders) nbuckets))))
+
+;; Format one progress line showing each arm's median TPS.
+(def- format-cell-tps ((arms (list str)) (row (map str any)) (acc (list str))) -> str
+  (if (null arms)
+    (s/join-nonempty (reverse acc) ", ")
+    (let* ((arm (car arms))
+           (summ (get row arm)))
+      (format-cell-tps (cdr arms) row (cons (cat arm " " (s/fmt-f64-1 (get summ "tps")) " TPS") acc)))))
+
+;; Insert summarized arm results into a cell map.
+(def- add-arm-summaries ((arms (list str)) (buckets (map str (list (map str any))))
+                         (row (map str any))) -> (map str any)
+  (if (null arms)
+    row
+    (let* ((arm (car arms))
+           (trials (reverse (get buckets arm))))
+      (add-arm-summaries (cdr arms) buckets (put row arm (summarize trials))))))
+
+;; Run all client counts for one durability mode (fsync or async).
+(def- run-mode-cells ((unsets (list str)) (work str) (binary str) (seed str)
+                      (pg (? str)) (pgdata (? str)) (scripts (map str str))
+                      (base-arms (list str)) (mode str) (clients-list (list i64))
+                      (txns i64) (repeats i64) (idx i64)
+                      (acc (list (map str any)))) -> (list (map str any)) (!io !fs !fs-ro !exec !try !actors)
+  (if (null clients-list)
+    acc
+    (let* ((clients (car clients-list))
+           (want (expected-ledger clients txns))
+           (arms (if (fx= (fxmod idx 2) 1) (reverse base-arms) base-arms))
+           (res (run-cell-repeats unsets work binary seed pg pgdata scripts mode clients txns want
+                                  arms 0 repeats nil (map)))
+           (row0 (put (put (put (map) "mode" mode) "clients" clients) "trial_order" (car res)))
+           (row (add-arm-summaries base-arms (cdr res) row0)))
+      (print (cat (s/pad-right mode 5 " ") " " (s/pad-left (str clients) 2 " ") "c: "
+                  (format-cell-tps base-arms row nil)))
+      (run-mode-cells unsets work binary seed pg pgdata scripts base-arms mode (cdr clients-list)
+                      txns repeats (fx+ idx 1) (cons row acc)))))
+
+;; ---------------------------------------------------------------------------
+;; CLI argument parsing, host metadata, and entrypoint
+;; ---------------------------------------------------------------------------
+
+;; Parsed CLI options for bench_alnr_vs_pg17.
+(struct CliOpts (pg-bin (? str)) (out-path (? str)) (txns i64) (repeats i64)
+                (clients (list i64)) (custom-clients bool) (seed-dir (? str))
+                (alnr-only bool) (show-help bool))
+
+;; Print CLI usage and options to stdout.
+(def- print-help () -> i64 !io
+  (print "Usage: bench_alnr_vs_pg17 [OPTIONS]")
+  (print "  --pg-bin DIR       PostgreSQL 17.2 bin directory (default: postgres on PATH)")
+  (print "  --out PATH         Output JSON path (default: bench/db/results_alnr_vs_pg17.json)")
+  (print "  --out-json PATH    Alias for --out")
+  (print "  --txns N           Transactions per client per trial, 1..100000 (default: 1000)")
+  (print "  --repeats N        Repetitions per arm, 1..30 (default: 3)")
+  (print "  --clients LIST     Comma-separated client counts, 1..32 (default: 1,4,8,16; requires --out)")
+  (print "  --seed DIR         Reuse an existing ALNR seed directory")
+  (print "  --alnr-only        Run only the native ALNR arms without PostgreSQL (requires --out)")
+  (print "  -h, --help         Show this help message and exit")
+  0)
+
+;; Parse a comma-separated positive integer list (1..32) for --clients.
+(def- parse-clients-list ((parts (list str)) (acc (list i64))) -> (? (list i64))
+  (if (null parts)
+    (if (null acc) nil (reverse acc))
+    (let ((v (s/parse-pos-int (s/trim (car parts)))))
+      (if (or (null v) (fx< v 1) (fx> v 32))
+        nil
+        (parse-clients-list (cdr parts) (cons v acc))))))
+
+;; Consume one value flag, supporting both "--flag val" and "--flag=val".
+(def- split-flag-eq ((arg str)) -> (pair str (? str))
+  (let ((eqp (s/index-of arg "=")))
+    (if (fx< eqp 0)
+      (cons arg nil)
+      (cons (sub arg 0 eqp) (sub arg (fx+ eqp 1) (len arg))))))
+
+;; Parse command-line arguments into CliOpts or exit with an error message.
+(def- parse-cli-loop ((args (list str)) (opts CliOpts)) -> CliOpts !io
+  (if (null args)
+    opts
+    (let* ((sp (split-flag-eq (car args)))
+           (flag (car sp))
+           (inline-val (cdr sp))
+           (rest (cdr args)))
+      (cond
+        ((or (equal flag "-h") (equal flag "--help"))
+         (make-cliopts (cliopts-pg-bin opts) (cliopts-out-path opts) (cliopts-txns opts)
+                       (cliopts-repeats opts) (cliopts-clients opts) (cliopts-custom-clients opts)
+                       (cliopts-seed-dir opts) (cliopts-alnr-only opts) t))
+        ((equal flag "--alnr-only")
+         (parse-cli-loop rest
+           (make-cliopts (cliopts-pg-bin opts) (cliopts-out-path opts) (cliopts-txns opts)
+                         (cliopts-repeats opts) (cliopts-clients opts) (cliopts-custom-clients opts)
+                         (cliopts-seed-dir opts) t (cliopts-show-help opts))))
+        ((or (equal flag "--pg-bin") (equal flag "--out") (equal flag "--out-json")
+             (equal flag "--txns") (equal flag "--repeats") (equal flag "--clients") (equal flag "--seed"))
+         (let* ((val
+                  (cond
+                    ((not (null inline-val)) inline-val)
+                    ((null rest) nil)
+                    (t (car rest))))
+                (next
+                  (cond
+                    ((not (null inline-val)) rest)
+                    ((null rest) nil)
+                    (t (cdr rest)))))
+           (if (null val)
+             (error (cat "missing value for " flag))
+             (parse-cli-value flag val next opts))))
+        (t (error (cat "unknown option: " flag)))))))
+
+;; Apply one parsed flag/value pair to CliOpts and continue scanning.
+(def- parse-cli-value ((flag str) (val str) (next (list str)) (opts CliOpts)) -> CliOpts !io
+  (cond
+    ((equal flag "--pg-bin")
+     (parse-cli-loop next (make-cliopts val (cliopts-out-path opts) (cliopts-txns opts)
+                                        (cliopts-repeats opts) (cliopts-clients opts)
+                                        (cliopts-custom-clients opts) (cliopts-seed-dir opts)
+                                        (cliopts-alnr-only opts) nil)))
+    ((or (equal flag "--out") (equal flag "--out-json"))
+     (parse-cli-loop next (make-cliopts (cliopts-pg-bin opts) val (cliopts-txns opts)
+                                        (cliopts-repeats opts) (cliopts-clients opts)
+                                        (cliopts-custom-clients opts) (cliopts-seed-dir opts)
+                                        (cliopts-alnr-only opts) nil)))
+    ((equal flag "--seed")
+     (parse-cli-loop next (make-cliopts (cliopts-pg-bin opts) (cliopts-out-path opts) (cliopts-txns opts)
+                                        (cliopts-repeats opts) (cliopts-clients opts)
+                                        (cliopts-custom-clients opts) val (cliopts-alnr-only opts) nil)))
+    ((equal flag "--txns")
+     (let ((n (s/parse-pos-int val)))
+       (if (null n) (error (cat "invalid --txns: " val))
+         (parse-cli-loop next (make-cliopts (cliopts-pg-bin opts) (cliopts-out-path opts) n
+                                            (cliopts-repeats opts) (cliopts-clients opts)
+                                            (cliopts-custom-clients opts) (cliopts-seed-dir opts)
+                                            (cliopts-alnr-only opts) nil)))))
+    ((equal flag "--repeats")
+     (let ((n (s/parse-pos-int val)))
+       (if (null n) (error (cat "invalid --repeats: " val))
+         (parse-cli-loop next (make-cliopts (cliopts-pg-bin opts) (cliopts-out-path opts) (cliopts-txns opts)
+                                            n (cliopts-clients opts) (cliopts-custom-clients opts)
+                                            (cliopts-seed-dir opts) (cliopts-alnr-only opts) nil)))))
+    ((equal flag "--clients")
+     (let ((cs (parse-clients-list (s/split-char val ",") nil)))
+       (if (null cs) (error (cat "invalid --clients: " val))
+         (parse-cli-loop next (make-cliopts (cliopts-pg-bin opts) (cliopts-out-path opts) (cliopts-txns opts)
+                                            (cliopts-repeats opts) cs t
+                                            (cliopts-seed-dir opts) (cliopts-alnr-only opts) nil)))))
+    (t (error (cat "unknown option: " flag)))))
+
+;; Locate the repository root by checking cwd for build/alien and bench/db/bench_alnr_srv.aln.
+(def- find-repo-root () -> str !fs-ro
+  (let ((c (sh/cwd)))
+    (if (and (stringp c)
+             (sh/file-p (sh/path-join c "bench/db/bench_alnr_srv.aln")))
+      c
+      ".")))
+
+;; Verify that ALIEN_MACRO_CACHE is an existing absolute directory with mode 0700.
+(def- validate-macro-cache ((path (? str))) -> bool !fs-ro
+  (if (or (null path) (not (s/starts-with path "/")))
+    nil
+    (let ((st (sys-stat path)))
+      (and (not (null st))
+           (eq (nth 3 st) t)
+           (fx= (fxand (nth 2 st) 511) 448)))))
+
+;; Probe the host architecture string via uname -m.
+(def- probe-arch () -> str !exec
+  (let ((ex (sys-exec (list "uname" "-m") "")))
+    (if (fx= (car ex) 0) (s/trim (cadr ex)) "unknown")))
+
+;; Probe the filesystem type backing work via findmnt, returning json-null if unavailable.
+(def- probe-filesystem ((work str)) -> any (!fs-ro !exec)
+  (let ((fm (sh/which "findmnt")))
+    (if (null fm)
+      (j/json-null)
+      (let ((ex (sys-exec (list fm "-no" "FSTYPE" "-T" work) "")))
+        (if (and (fx= (car ex) 0) (fx> (len (s/trim (cadr ex))) 0))
+          (s/trim (cadr ex))
+          (j/json-null))))))
+
+;; Check that every required executable path is present and executable, returning missing items.
+(def- find-missing-execs ((paths (list str)) (acc (list str))) -> (list str) !fs-ro
+  (if (null paths)
+    (reverse acc)
+    (let ((p (car paths)))
+      (find-missing-execs (cdr paths) (if (sh/exec-p p) acc (cons p acc))))))
+
+;; Print [SKIP] lines for each missing executable.
+(def- print-skips ((missing (list str))) -> i64 !io
+  (if (null missing)
+    1
+    (progn
+      (print (cat "[SKIP] ALNR vs PostgreSQL: " (car missing) " not found"))
+      (print-skips (cdr missing)))))
+
+;; Assemble the final JSON report map matching results_alnr_vs_pg17.json schema.
+(def- build-report ((pg-ver any) (opts CliOpts) (work str)
+                    (results (list (map str any))) (add-arms (vec any))) -> (map str any) (!fs-ro !exec)
+  (let* ((lat (put (put (put (map) "alnr" "Mean client RPC duration from in-memory timings")
+                        "pgbench" "Summary latency average (estimated from runtime and client count); no per-tx log")
+                   "aggregate" "Median of trial means"))
+         (dur (put (put (map) "fsync" "ALNR fdatasync per group; PostgreSQL synchronous_commit=on")
+                   "async_mode" "ALNR pwrite before ack + periodic fdatasync; PostgreSQL synchronous_commit=off"))
+         (trows (put (put (put (map) "accounts" (accounts-rows))
+                          "branches" (branches-rows))
+                     "tellers" (tellers-rows)))
+         (r0 (put (put (put (put (map) "postgres" pg-ver)
+                            "transactions_per_client" (cliopts-txns opts))
+                       "repeats" (cliopts-repeats opts))
+                  "arms" (arms-map (cliopts-alnr-only opts))))
+         (r1 (put (put (put (put r0 "pgbench_query_mode" "extended")
+                            "pgbench_transaction_logging" (j/json-false))
+                       "architecture" (probe-arch))
+                  "filesystem" (probe-filesystem work)))
+         (r2 (put (put (put (put r1 "latency_unit" "ms")
+                            "latency" lat)
+                       "cpu_affinity_count" (sh/nproc))
+                  "alien_server_workers" (server-workers)))
+         (r3 (put (put (put (put r2 "alien_server_nursery_kib" (server-nursery-kib))
+                            "alien_server_reduction_budget" (server-reduction-budget))
+                       "alien_client_workers" (client-workers))
+                  "durability" dur)))
+    (put (put (put (put r3 "verified_fields" (vec "row_count" "signed_sum" "positive_sum"))
+                   "table_rows" trows)
+              "results" (list-to-vec results))
+         "additional_arms" add-arms)))
+
+;; Execute the compiled benchmark suite inside a fresh temporary work directory.
+(def- run-benchmark ((root str) (alien str) (pg (? str)) (pg-ver any)
+                     (opts CliOpts) (cache-override (? str))) -> i64 (!io !fs !fs-ro !exec !try !actors)
+  (let* ((work (sh/mktemp-dir "alnr-vs-pg17"))
+         (_wok (if (null work) (error "failed to create temp work directory") t))
+         (unsets (discover-env-unsets))
+         (build-sets (if (null cache-override)
+                       (server-env-sets)
+                       (cons (cons "ALIEN_MACRO_CACHE" cache-override) (server-env-sets))))
+         (r (xa-try
+              (lambda () -> i64
+                (let* ((binary (sh/path-join work "bench_alnr_srv"))
+                       (_comp (run-cmd unsets build-sets root
+                                       (list alien "--acr" "--lib-dir" "lib" "--strict-types" "-O2"
+                                             "--file" "bench/db/bench_alnr_srv.aln" "--bin" binary)
+                                       ""))
+                       (sd-opt (cliopts-seed-dir opts))
+                       (seed (if (not (null sd-opt))
+                               sd-opt
+                               (let ((sd (sh/path-join work "alnr-seed")))
+                                 (run-cmd unsets (server-env-sets) nil (list binary "seed" sd) "")
+                                 sd)))
+                       (pgdata (if (or (cliopts-alnr-only opts) (null pg)) nil (pg-seed unsets pg work)))
+                       (fn-script (sh/path-join work "pg17_function.pgb"))
+                       (sq-script (sh/path-join work "pg17_sql.pgb"))
+                       (_ws (if (cliopts-alnr-only opts)
+                              nil
+                              (progn (write-file fn-script (function-script))
+                                     (write-file sq-script (sql-script)))))
+                       (scripts (put (put (map) "pg17_function" fn-script) "pg17_sql" sq-script))
+                       (base-arms (if (cliopts-alnr-only opts)
+                                    (list "alnr")
+                                    (list "alnr" "pg17_function" "pg17_sql")))
+                       (res1 (run-mode-cells unsets work binary seed pg pgdata scripts base-arms
+                                             "fsync" (cliopts-clients opts) (cliopts-txns opts)
+                                             (cliopts-repeats opts) 0 nil))
+                       (res2 (run-mode-cells unsets work binary seed pg pgdata scripts base-arms
+                                             "async" (cliopts-clients opts) (cliopts-txns opts)
+                                             (cliopts-repeats opts) (len res1) res1))
+                       (results (reverse res2))
+                       (add-arms (additional-arms unsets work binary seed (cliopts-txns opts) (cliopts-repeats opts)))
+                       (report (build-report pg-ver opts work results add-arms))
+                       (out-opt (cliopts-out-path opts))
+                       (out-path (if (null out-opt)
+                                   (sh/path-join root "bench/db/results_alnr_vs_pg17.json")
+                                   out-opt)))
+                  (write-file out-path (report-json report))
+                  0))))
+         (_rm (sh/rm-rf work)))
+    (if (and (vecp r) (eq (at r 0) 'ok)) (at r 1) (error (err-msg r)))))
+
+;; Resolve PostgreSQL bin directory and validate required binaries and version 17.2.
+(def- preflight-pg ((pg-bin (? str)) (alien str)) -> (vec any) (!io !fs-ro !exec)
+  (let* ((pg-exe (if (null pg-bin) (sh/which "postgres") (sh/path-join pg-bin "postgres"))))
+    (if (or (null pg-exe) (not (sh/exec-p pg-exe)))
+      (progn (print "[SKIP] ALNR vs PostgreSQL: postgres not found") (vec 1 nil nil))
+      (let* ((pg (sh/dirname (sh/realpath-existing pg-exe)))
+             (req (list alien (sh/path-join pg "postgres") (sh/path-join pg "pgbench")
+                        (sh/path-join pg "initdb") (sh/path-join pg "psql")))
+             (missing (find-missing-execs req nil))
+             (m2 (if (null (sh/which "mktemp")) (cons "mktemp" missing) missing))
+             (m3 (if (null (sh/which "rm")) (cons "rm" m2) m2)))
+        (if (not (null m3))
+          (vec (print-skips m3) nil nil)
+          (let* ((ex (sys-exec (list (sh/path-join pg "postgres") "--version") ""))
+                 (ver (if (fx= (car ex) 0) (s/trim (cadr ex)) "")))
+            (if (not (s/ends-with ver " 17.2"))
+              (progn (print-err (cat "error: expected PostgreSQL 17.2, got " ver)) (vec 2 nil nil))
+              (vec 0 pg ver))))))))
+
+;; Preflight, validate arguments and environment, then execute the benchmark suite.
+(def xa-cli-main () -> i64 (!io !fs !fs-ro !exec !try !actors)
+  (let* ((def-opts (make-cliopts nil nil 1000 3 (default-clients) nil nil nil nil))
+         (parsed (xa-try (lambda () -> CliOpts (parse-cli-loop (cdr (sys-argv)) def-opts)))))
+    (if (not (and (vecp parsed) (eq (at parsed 0) 'ok)))
+      (progn (print-err (cat "error: " (err-msg parsed))) 2)
+      (let ((opts (at parsed 1)))
+        (cond
+          ((cliopts-show-help opts) (print-help))
+          ((or (fx< (cliopts-txns opts) 1) (fx> (cliopts-txns opts) 100000)
+               (fx< (cliopts-repeats opts) 1) (fx> (cliopts-repeats opts) 30))
+           (progn (print-err "error: txns must be 1..100000, repeats 1..30") 2))
+          ((and (null (cliopts-out-path opts))
+                (or (cliopts-alnr-only opts) (cliopts-custom-clients opts)))
+           (progn
+             (print-err "error: --alnr-only and --clients require --out PATH (refusing to overwrite bench/db/results_alnr_vs_pg17.json)")
+             2))
+          (t
+           (let* ((root (find-repo-root))
+                  (alien (sh/path-join root "build/alien"))
+                  (cache-env (sh/getenv "ALIEN_MACRO_CACHE")))
+             (if (cliopts-alnr-only opts)
+               (cond
+                 ((not (sh/exec-p alien))
+                  (progn (print (cat "[SKIP] ALNR vs PostgreSQL: " alien " not found")) 1))
+                 ((and (not (null cache-env)) (not (validate-macro-cache cache-env)))
+                  (progn (print-err "error: ALIEN_MACRO_CACHE must be an existing 0700 directory") 2))
+                 (t
+                  (let* ((tmp-cache (if (null cache-env) (sh/mktemp-dir "alnr-mcache") nil))
+                         (r (xa-try (lambda () -> i64
+                                      (if (not (null tmp-cache)) (sh/chmod "700" tmp-cache) t)
+                                      (run-benchmark root alien nil (j/json-null) opts tmp-cache))))
+                         (_rm (if (not (null tmp-cache)) (sh/rm-rf tmp-cache) t)))
+                    (if (and (vecp r) (eq (at r 0) 'ok))
+                      (at r 1)
+                      (progn (print-err (cat "error: " (err-msg r))) 1)))))
+               (let ((pf (preflight-pg (cliopts-pg-bin opts) alien)))
+                 (cond
+                   ((not (fx= (at pf 0) 0)) (at pf 0))
+                   ((not (validate-macro-cache cache-env))
+                    (progn (print-err "error: ALIEN_MACRO_CACHE must be an existing 0700 directory") 2))
+                   (t
+                    (let ((r (xa-try (lambda () -> i64
+                                       (run-benchmark root alien (at pf 1) (at pf 2) opts nil)))))
+                      (if (and (vecp r) (eq (at r 0) 'ok))
+                        (at r 1)
+                        (progn (print-err (cat "error: " (err-msg r))) 1))))))))))))))
