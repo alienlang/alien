@@ -241,7 +241,7 @@ xa_be_wasm_sdot_fixture_bytes(Src) ->
 
 %% Use the production shaker and emitter for raw SIMD tests that require exact runtime fallbacks.
 % local
-% !caps: (!io !try !jit)
+% !caps: (!io !fs-ro !try !jit)
 xa_be_wasm_fpx_fixture_bytes(Src) ->
     Parsed = xa_air_parse_str(Src),
     Raw = case al_truthy(xa_air_err_p(Parsed)) of
@@ -788,21 +788,28 @@ xa_be_wasm_emit_packed_blob(Ents, Acc) ->
             xa_be_wasm_emit_packed_blob(al_cdr(Ents), [[48, S] | al_cons([48, Hdr], Acc)])
     end.
 
-%% Build the globals/slots/blobs prefix `d7` for live BigInts, quotes, symbols, and mutable globals.
+%% Build the globals/slots/blobs prefix `d7` for live BigInts, quotes, symbols, static-quote DAGs, and mutable globals.
 % local
-xa_be_wasm_build_d7(Mod, Lbigs, Lquos, Lsyms) ->
-    D0 = begin
+xa_be_wasm_build_d7(Mod, Lbigs, Lquos, Lsyms, Qbss, Qdata) ->
+    D0a = begin
         _Th1 = xa_asm(nil, label("xa_user_globals_start"), label("xa_const_globals_start")),
         _Th2 = xa_asm_lbl("xa_wasm_big_slots_start", _Th1),
         _Th3 = xa_be_wasm_emit_zero_slots(Lbigs, "xbig_", Mod, _Th2),
         _Th4 = xa_be_wasm_emit_zero_slots(Lquos, "xq_", Mod, _Th3),
         _Th5 = xa_asm_lbl("xa_wasm_sym_slots_start", _Th4),
-        _Th6 = xa_be_wasm_emit_zero_slots(Lsyms, "xsym_", Mod, _Th5),
-        _Th7 = xa_asm_lbl("xa_const_globals_end", _Th6),
-        _Th8 = xa_asm_lbl("xa_mut_globals_start", _Th7),
-        _Th9 = xa_emit_data_globs(lists:reverse(xa_cmod_xcmglobord(Mod)), Mod, _Th8),
-        _Th10 = xa_asm_lbl("xa_mut_globals_end", _Th9),
-        xa_asm_lbl("xa_user_globals_end", _Th10)
+        xa_be_wasm_emit_zero_slots(Lsyms, "xsym_", Mod, _Th5)
+    end,
+    D0b = case (Qbss =:= nil orelse Qbss =:= []) of
+        true -> D0a;
+        false -> xa_append_fast(Qbss, D0a)
+    end,
+    D0 = begin
+        _Th1_1 = D0b,
+        _Th2_1 = xa_asm_lbl("xa_const_globals_end", _Th1_1),
+        _Th3_1 = xa_asm_lbl("xa_mut_globals_start", _Th2_1),
+        _Th4_1 = xa_emit_data_globs(lists:reverse(xa_cmod_xcmglobord(Mod)), Mod, _Th3_1),
+        _Th5_1 = xa_asm_lbl("xa_mut_globals_end", _Th4_1),
+        xa_asm_lbl("xa_user_globals_end", _Th5_1)
     end,
     D1 = case (Lsyms =:= nil orelse Lsyms =:= []) of
         true -> D0;
@@ -812,7 +819,10 @@ xa_be_wasm_build_d7(Mod, Lbigs, Lquos, Lsyms) ->
         true -> D1;
         false -> al_cons([50], xa_be_wasm_emit_packed_blob(Lbigs, xa_asm(D1, label("xa_wasm_big_blob"))))
     end,
-    D2.
+    case (Qdata =:= nil orelse Qdata =:= []) of
+        true -> D2;
+        false -> xa_append_fast(Qdata, D2)
+    end.
 
 %% Build `xa_exports_table` (only for live static closures) and `xa_prof_table` strictly when referenced in `ref-final`.
 % local
@@ -845,7 +855,9 @@ xa_be_wasm_layout_data_shaken(PreRecs, Nimp, ExportFidxs, BcloRefs, Mc3) ->
         Mod,
         maps:get("live-bigs", Mc3, nil),
         maps:get("live-quos", Mc3, nil),
-        maps:get("live-syms", Mc3, nil)
+        maps:get("live-syms", Mc3, nil),
+        maps:get("qs-bss", Mc3, nil),
+        maps:get("qs-data", Mc3, nil)
     ),
     RawBlks = xa_be_wasm_split_data_blocks(
         xa_norm_insts(xa_air_pool_raw_data(xa_cmod_xcmdata(Mod))),
@@ -1750,13 +1762,28 @@ xa_be_wasm_gen_init_program_diet(TopFn, Recs, Mc0) ->
     xa_be_wasm_mput("has-init", nil, _Th4)
 end);
         false ->
-            NeedQ = (is_list(Lquos) andalso Lquos =/= []),
+            Qsr = xa_be_wasm_qs_build(Lquos, Mc),
+            Equos = al_nth(0, Qsr),
+            Qbss = al_nth(1, Qsr),
+            Qdata = al_nth(2, Qsr),
+            Qnc = al_nth(3, Qsr),
+            Qnr = al_nth(4, Qsr),
+            Mc1 = al_nth(5, Qsr),
+            NeedQ = (is_list(Equos) andalso Equos =/= []),
+            Nslots = case al_truthy(NeedQ) of
+                true -> xa_be_wasm_q_need_slots(Equos);
+                false -> 0
+            end,
+            _Chk = case al_truthy(NeedQ) of
+                true -> xa_be_wasm_q_check_cap(Nslots, Mc1);
+                false -> true
+            end,
             Fx = case al_truthy(NeedQ) of
-                true -> xa_be_wasm_gen_fx(0, 256);
+                true -> xa_be_wasm_gen_fx(0, Nslots);
                 false -> nil
             end,
             A0 = case al_truthy(NeedQ) of
-                true -> xa_be_wasm_pro(Fx, Mc, nil);
+                true -> xa_be_wasm_pro(Fx, Mc1, nil);
                 false -> nil
             end,
             A1 = case (Nsyms =:= 0) of
@@ -1766,7 +1793,7 @@ end);
                     _Th2_1 = xa_be_wasm_addr64("xa_wasm_sym_slots_start", 0, _Th1_1),
                     _Th3_1 = xa_obj_wasm_i64_const(Nsyms, _Th2_1),
                     _Th4_1 = xa_be_wasm_addr64("xa_wasm_sym_blob", 0, _Th3_1),
-                    xa_obj_wasm_call(xa_be_wasm_fidx("rt_init_syms_wasm", Mc), _Th4_1)
+                    xa_obj_wasm_call(xa_be_wasm_fidx("rt_init_syms_wasm", Mc1), _Th4_1)
             end,
             A2 = case (Nbigs =:= 0) of
                 true -> A1;
@@ -1775,11 +1802,23 @@ end);
                     _Th2_2 = xa_be_wasm_addr64("xa_wasm_big_slots_start", 0, _Th1_2),
                     _Th3_2 = xa_obj_wasm_i64_const(Nbigs, _Th2_2),
                     _Th4_2 = xa_be_wasm_addr64("xa_wasm_big_blob", 0, _Th3_2),
-                    xa_obj_wasm_call(xa_be_wasm_fidx("rt_init_bigs_wasm", Mc), _Th4_2)
+                    xa_obj_wasm_call(xa_be_wasm_fidx("rt_init_bigs_wasm", Mc1), _Th4_2)
+            end,
+            A2q = case (Qnc =:= 0) of
+                true -> A2;
+                false ->
+                    _Th1_3 = A2,
+                    _Th2_3 = xa_be_wasm_addr32("xa_qs_cells", 0, _Th1_3),
+                    _Th3_3 = xa_be_wasm_addr32("xqp_all", 0, _Th2_3),
+                    _Th4_3 = xa_obj_wasm_i32_const(Qnc, _Th3_3),
+                    _Th5 = xa_be_wasm_addr32("xa_qs_src", 0, _Th4_3),
+                    _Th6 = xa_be_wasm_addr32("xa_qs_roots", 0, _Th5),
+                    _Th7 = xa_obj_wasm_i32_const(Qnr, _Th6),
+                    xa_obj_wasm_call(xa_be_wasm_fidx("rt_wasm_qs_unpack", Mc1), _Th7)
             end,
             R3 = case al_truthy(NeedQ) of
-                true -> xa_be_wasm_init_quotes(Lquos, Fx, Mc, A2);
-                false -> al_cons(A2, Mc)
+                true -> xa_be_wasm_init_quotes(Equos, Fx, Mc1, A2q);
+                false -> al_cons(A2q, Mc1)
             end,
             Mc3 = al_cdr(R3),
             A4 = case al_truthy(HasTop) of
@@ -1806,11 +1845,13 @@ end);
     end,
     A5
 ], begin
-    _Th1_3 = Mc3,
-    _Th2_3 = xa_be_wasm_mput("live-syms", Lsyms, _Th1_3),
-    _Th3_3 = xa_be_wasm_mput("live-bigs", Lbigs, _Th2_3),
-    _Th4_3 = xa_be_wasm_mput("live-quos", Lquos, _Th3_3),
-    xa_be_wasm_mput("has-init", true, _Th4_3)
+    _Th1_4 = Mc3,
+    _Th2_4 = xa_be_wasm_mput("live-syms", Lsyms, _Th1_4),
+    _Th3_4 = xa_be_wasm_mput("live-bigs", Lbigs, _Th2_4),
+    _Th4_4 = xa_be_wasm_mput("live-quos", Lquos, _Th3_4),
+    _Th5_1 = xa_be_wasm_mput("qs-bss", Qbss, _Th4_4),
+    _Th6_1 = xa_be_wasm_mput("qs-data", Qdata, _Th5_1),
+    xa_be_wasm_mput("has-init", true, _Th6_1)
 end)
     end.
 
@@ -3045,17 +3086,19 @@ xa_be_wasm_peep_rw(Xs, Np, Gc, Sc, Tc, Acc) ->
                 true -> R1 = xa_obj_wasm_pp_uleb(al_cdr(Xs), 0, 1),
                 Idx = al_car(R1),
                 Rest = al_cdr(R1),
+                Sk = xa_obj_wasm_pp_skip_dbg(Rest, Acc),
+                Rest2 = al_car(Sk),
                 case ((Idx >= Np) andalso
                     (maps:get(Idx, Sc, nil) =:= 1) andalso
                     (maps:get(Idx, Gc, nil) =:= 1) andalso
                     al_null(maps:get(Idx, Tc, nil)) andalso
-                    (is_list(Rest) andalso Rest =/= []) andalso
-                    (not al_pairp(al_car(Rest))) andalso
-                    (al_car(Rest) =:= 32)) of
+                    (is_list(Rest2) andalso Rest2 =/= []) andalso
+                    (not al_pairp(al_car(Rest2))) andalso
+                    (al_car(Rest2) =:= 32)) of
                     true ->
-                        R2 = xa_obj_wasm_pp_uleb(al_cdr(Rest), 0, 1),
+                        R2 = xa_obj_wasm_pp_uleb(al_cdr(Rest2), 0, 1),
                         case (al_car(R2) =:= Idx) of
-                            true -> xa_be_wasm_peep_rw(al_cdr(R2), Np, Gc, Sc, Tc, Acc);
+                            true -> xa_be_wasm_peep_rw(al_cdr(R2), Np, Gc, Sc, Tc, al_cdr(Sk));
                             false ->
                                 Cp = xa_obj_wasm_pp_copy_imm(33, al_cdr(Xs), al_cons(33, Acc)),
                                 xa_be_wasm_peep_rw(al_car(Cp), Np, Gc, Sc, Tc, al_cdr(Cp))
@@ -3096,7 +3139,14 @@ xa_be_wasm_diet_stub_specs() ->
         ["__wasm_memcpy", ["i64", "i64", "i64"], nil, [126, 126, 126], nil],
         ["__wasm_memset", ["i64", "i32", "i64"], nil, [126, 127, 126], nil],
         ["__wasm_chk32", ["i64"], ["i32"], [126], [127]],
-        ["__wasm_chk32_off", ["i64", "i64"], ["i32"], [126, 126], [127]]
+        ["__wasm_chk32_off", ["i64", "i64"], ["i32"], [126, 126], [127]],
+        [
+            "rt_wasm_qs_unpack",
+            ["i32", "i32", "i32", "i32", "i32", "i32"],
+            nil,
+            [127, 127, 127, 127, 127, 127],
+            nil
+        ]
     ].
 
 %% Body of `__wasm_pro_nat` / `__wasm_pro_nat_ng`: 1-arg shadow-frame prologue for framed `N=0, alloca=0` functions.
@@ -3146,6 +3196,7 @@ xa_be_wasm_pro_nat_body(Ng, Mc) ->
 xa_be_wasm_diet_stub_body(Nm, Mc) ->
     xa_be_wasm_str_case(
         Nm,
+        ("rt_wasm_qs_unpack")(xa_be_wasm_qs_unpack_body()),
         ("__wasm_pro_nat")(xa_be_wasm_pro_nat_body(nil, Mc)),
         ("__wasm_pro_nat_ng")(xa_be_wasm_pro_nat_body(true, Mc)),
         ("__wasm_ld32")([nil, xa_be_wasm_asm(nil, lget(0), call_fn("__wasm_chk4", Mc), mem(52, 2, 0))]),

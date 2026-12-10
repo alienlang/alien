@@ -838,8 +838,9 @@ inline int64_t al_sys_unlink(const std::string&) { return 0; }
   } else if (al_truthy(xac_non_x64_target_p(opts)) &&
     (!al_truthy(xac_a64_target_p(opts))) &&
     (!al_truthy(xac_apple_target_p(opts))) &&
-    (!al_truthy(xac_windows_target_p(opts)))) {
-    return al_cat("-g is not supported for --target ", al_get(opts, "target"), " yet (x86-64/AArch64 Linux, Apple Silicon Mach-O, and Windows x64 COFF only, see docs/DEBUG-INFO.md)");
+    (!al_truthy(xac_windows_target_p(opts))) &&
+    (!al_truthy(xac_wasm_target_p(opts)))) {
+    return al_cat("-g is not supported for --target ", al_get(opts, "target"), " yet (x86-64/AArch64 Linux, Apple Silicon Mach-O, Windows x64 COFF, and wasm32 only, see docs/DEBUG-INFO.md)");
   } else if (al_truthy(xac_apple_target_p(opts)) &&
     ((!(al_is_null(al_get(opts, "link-exe")))) ||
       (!(al_is_null(al_get(opts, "link-shared")))) ||

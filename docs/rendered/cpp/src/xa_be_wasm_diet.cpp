@@ -9102,7 +9102,7 @@ inline bool al_string_eq_at(const std::string& s, int64_t pos, const std::string
         } else if (al_equal(kd, "bigint")) {
           return al_cons("rt_init_bigs_wasm", al_cons("rt_cstr_to_num", acc));
         } else if (al_equal(kd, "pair") || al_equal(kd, "vec") || al_equal(kd, "map")) {
-          return al_cons("rt_b_cons", al_cons("rt_b_vec", al_cons("rt_b_map_from_pairs", al_cons("rt_init_syms_wasm", al_cons("rt_intern_buf_ptr", acc)))));
+          return al_cons("rt_b_cons", al_cons("rt_b_vec", al_cons("rt_w2p_alloc_vec_nil", al_cons("rt_rem_slot", al_cons("rt_b_map_from_pairs", al_cons("rt_init_syms_wasm", al_cons("rt_intern_buf_ptr", acc)))))));
         } else {
           return acc;
         }

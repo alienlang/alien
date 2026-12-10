@@ -2900,6 +2900,14 @@ xrt_mt_ml_jobs(Cfg) ->
             120
         ),
         xrt_cmd_job(
+            "p4-wasm-quotes-dwarf",
+            "",
+            xrt_aln_script(Repo, "tests/multi_target/p4_wasm_quotes_dwarf_test.aln", nil),
+            Env,
+            Wd,
+            120
+        ),
+        xrt_cmd_job(
             "wasm32-rt-diet",
             "",
             xrt_aln_script(Repo, "tests/multi_target/wasm32_rt_diet_test.aln", nil),
