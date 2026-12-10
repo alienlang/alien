@@ -1114,6 +1114,53 @@
         (xat-ms-check-all root want (cdr srcs))
         (cat rel " (" (cdr (car srcs)) "): " d)))))
 
+;; Phase 0 R2 lint: verify all GC/arena/remset/freeze/transfer/capture/sandbox/ACR kind lists include kind 64
+;; and TC+73728..73759 (ext-bytes-*) never overlaps any other TC slot or rt_acr_madvise_pages range.
+(def- xat-r2-kind64-check-file (root rel) !fs-ro
+  (let* ((p (xat-path-join root rel))
+         (txt (if (xat-stat-exists p) (read-file p) "")))
+    (cond
+      ((fx= (len txt) 0) nil)
+      ((xat-contains txt "38305832") (cat rel ": stale one-slot bitmask 38305832 (missing kind 64 -> 38306088)"))
+      ((xat-contains txt "577282104") (cat rel ": stale ptr-bearing bitmask 577282104 (missing kind 64 -> 577282360)"))
+      ((xat-contains txt "577282106") (cat rel ": stale freeze bitmask 577282106 (missing kind 64 -> 577282362)"))
+      ((and (xat-contains txt "(== sub 152) (== sub 176) (== sub 200)")
+            (not (xat-contains txt "(== sub 64)")))
+       (cat rel ": explicit single-slot kind list missing (== sub 64)"))
+      (t nil))))
+
+;; Scan the R2 kind-64 inventory files and return the first violation, or nil.
+(def- xat-r2-kind64-loop (root files) !fs-ro
+  (if (null files)
+    nil
+    (let ((e (xat-r2-kind64-check-file root (car files))))
+      (if (null e) (xat-r2-kind64-loop root (cdr files)) e))))
+
+;; Verify TC+73728..73759 named slots exist in src/xa_air.aln and rt_acr_madvise_pages starts >= 73760.
+(def- xat-r2-tc-overlap-check (root) !fs-ro
+  (let* ((air-p (xat-path-join root "src/xa_air.aln"))
+         (acr-p (xat-path-join root "src/xa_acr_runtime_core.aln"))
+         (air-s (if (xat-stat-exists air-p) (read-file air-p) ""))
+         (acr-s (if (xat-stat-exists acr-p) (read-file acr-p) "")))
+    (cond
+      ((or (fx= (len air-s) 0) (fx= (len acr-s) 0)) nil)
+      ((not (and (xat-contains air-s "\"ext-bytes-owner-id\"") (xat-contains air-s "(73728 nil)")
+                 (xat-contains air-s "\"ext-bytes-tab-ptr\"")  (xat-contains air-s "(73736 nil)")
+                 (xat-contains air-s "\"ext-bytes-tab-cap\"")  (xat-contains air-s "(73744 nil)")
+                 (xat-contains air-s "\"ext-bytes-live-cnt\"") (xat-contains air-s "(73752 nil)")))
+       "src/xa_air.aln: missing ext-bytes TC+73728..73759 named slot definitions")
+      ((xat-contains acr-s "(+ tc 73728)")
+       "src/xa_acr_runtime_core.aln: rt_acr_madvise_pages overlaps TC+73728..73759 (must start at 73760)")
+      (t nil))))
+
+;; Combined Phase 0 R2 lint returning nil on success or an error message.
+(def xat-phase0-r2-lint (root) !fs-ro
+  (let ((kerr (xat-r2-kind64-loop root
+                (list "src/xa_air_rt_core.aln" "src/xa_air_rt_w1_sys_gc.aln" "src/xa_air_rt_w1_sys_gc_b.aln"
+                      "src/xa_air_rt_w2_par.aln" "src/xa_air_rt_w2_par_tcp.aln" "src/xa_air_rt_w2_sb_iso.aln"
+                      "src/xa_acr_runtime_core.aln"))))
+    (if (null kerr) (xat-r2-tc-overlap-check root) kerr)))
+
 ;; Phase 0 module-list parity (docs/REFACTORING-PLAN.md section 3.1): Makefile COMPILER_MODULES must equal, in order,
 ;; xat-compiler-modules and every hardcoded copy; nil on success or when the checkout has no Makefile.
 (def xat-phase0-modlist-sync (root) !fs-ro
@@ -1512,8 +1559,11 @@
                           (size-err (if (or dups w12-sc t7-sc t9a-sc t9b-sc t9c-sc t11-sc sl-sc obj-err embed-err rg-err ml-err t18-err)
                                       nil
                                       (xat-phase0-size-lint root)))
+                          (r2-err (if (or dups w12-sc t7-sc t9a-sc t9b-sc t9c-sc t11-sc sl-sc obj-err embed-err rg-err ml-err t18-err size-err)
+                                    nil
+                                    (xat-phase0-r2-lint root)))
                           (sl-ms (xat-ms-since t-sl))
-                          (ip (if (or dups w12-sc t7-sc t9a-sc t9b-sc t9c-sc t11-sc sl-sc obj-err embed-err rg-err ml-err t18-err size-err)
+                          (ip (if (or dups w12-sc t7-sc t9a-sc t9b-sc t9c-sc t11-sc sl-sc obj-err embed-err rg-err ml-err t18-err size-err r2-err)
                                 nil
                                 (xat-phase0-init-prefix comp)))
                           (ms (xat-ms-since t0)))
@@ -1541,6 +1591,7 @@
                        (ml-err (cat "Phase 0 compiler module-list parity: " ml-err))
                        (t18-err (cat "Phase 0 Wave-T18 Stage-0 source guard: " t18-err))
                        (size-err (cat "Phase 0 size ratchet (docs/REFACTORING-PLAN.md section 2): " size-err))
+                       (r2-err (cat "Phase 0 R2 kind-64 / TC-offset lint: " r2-err))
                        ((stringp ip) (cat "Phase 0 init-prefix budget (docs/internals.md): " ip))
                        ((fx< fcnt 8)
                         (cat "Phase 0 tools scan found only " (str fcnt)

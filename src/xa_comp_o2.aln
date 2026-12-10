@@ -2182,6 +2182,32 @@
              (xa-o2-cse-rw-cont (cons 'mv-let (cons vars (cons val body))) rem rhs repl watched)
              (xa-o2-cse-rw-list body nshad (cons (list 1 (list 'mv-let vars val)) rem) rhs repl watched))))))))
 
+;; Explicit-stack check returning `t` when `scope` contains any `!ffi`, `extern-c`, or impure user call that
+;; could alter external host state (such as revoking an `ext-bytes` mapping), invalidating pure user-fn CSE.
+(def- xa-o2-cse-scope-has-ffi-p (stk funs ctxinfo)
+  (if (null stk)
+    nil
+    (let ((x (car stk))
+          (rem (cdr stk)))
+      (cond
+        ((null (pairp x)) (xa-o2-cse-scope-has-ffi-p rem funs ctxinfo))
+        ((and (symbolp (car x)) (or (equal (str (car x)) "quote") (equal (str (car x)) "__xa_vec_lit")))
+         (xa-o2-cse-scope-has-ffi-p rem funs ctxinfo))
+        ((symbolp (car x))
+         (let* ((hn (str (car x)))
+                (cap (xa-op-required-cap hn))
+                (frec (xa-sb-get-val hn funs)))
+           (cond
+             ((or (equal cap "ffi") (equal cap "io+ffi")) t)
+             ((and (not (null frec))
+                   (null (xa-o2-funs-pure-raw-p hn funs (xa-nth-safe 6 ctxinfo) (xa-nth-safe 7 ctxinfo) (nth 2 ctxinfo))))
+              t)
+             ((and (null frec) (null (xa-o2-special-head-p hn)) (null (xa-o2-noncall-head-p hn))
+                   (null (xa-builtin-info hn)))
+              t)
+             (t (xa-o2-cse-scope-has-ffi-p (xa-rev-prepend (cdr x) rem) funs ctxinfo)))))
+        (t (xa-o2-cse-scope-has-ffi-p (xa-rev-prepend x rem) funs ctxinfo))))))
+
 ;; Attempts dominating CSE for one `let`/`let*` binding: checks eligibility, verifies recurrence, and
 ;; rewrites the scope.
 (def xa-o2-try-cse-in (vname rhs scope allb idx isstar oshad rtenv mset globs ctxinfo)
@@ -2204,6 +2230,10 @@
              (let ((watched (cdr ai)))
                (cond
                  ((and (null isstar) (xa-o2-cse-other-binds-p watched allb idx 0))
+                  nil)
+                 ((and (not (null ctxinfo))
+                       (not (null (xa-sb-get-val opname (nth 1 ctxinfo))))
+                       (xa-o2-cse-scope-has-ffi-p scope (nth 1 ctxinfo) ctxinfo))
                   nil)
                  ((xa-o2-cse-occurs-loop (xa-push-exprs-with nil nil scope) rhs watched)
                   (xa-o2-cse-rw-list scope nil nil rhs (sym vname) watched))
