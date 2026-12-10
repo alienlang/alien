@@ -500,9 +500,10 @@
                    (if (or (not (car pr)) (null hdr))
                      (cons nil (cons (car (cdr pr)) nil))
                      (let ((vr (gguf->vad-tensors (gs/ggufheader-tensors hdr) fsize nil)))
-                       (if (not (car vr))
-                         (cons nil (cons (car (cdr vr)) nil))
-                         (cons t (cons "" (make-ggmlvadmodel nil (cdr (cdr vr)) fsize))))))))))
+                       (cond
+                         ((not (car vr)) (cons nil (cons (car (cdr vr)) nil)))
+                         ((null (cdr (cdr vr))) (cons nil (cons "Silero VAD GGUF contains zero tensors" nil)))
+                         (t (cons t (cons "" (make-ggmlvadmodel nil (cdr (cdr vr)) fsize)))))))))))
             (t (cons nil (cons "bad Silero VAD ggml magic (expected 0x67676d6c or GGUF)" nil))))))))
 
   ;; Pure in-memory buffer wrapper for ggml-stream-vad.
