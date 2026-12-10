@@ -389,7 +389,8 @@
                            (aseg (ss/corestate-active-reg-seg st))
                            (nact (if (null pseg) aseg pseg))
                            (obs0 (en/manifestpubresult-obsolete-files mr))
-                           (obs1 (if (and (not (null pseg)) (not (null aseg)))
+                           (obs1 (if (and (not (null pseg)) (not (null aseg))
+                                          (null (member (sg/segentry-name aseg) obs0)))
                                    (cons (sg/segentry-name aseg) obs0)
                                    obs0))
                            (st1 (ss/core-state-with-reg-segs st (en/manifestpubresult-engine mr) nact nil)))
@@ -398,11 +399,10 @@
                  (match (en/eng-on-manifest-failed eng gen)
                    ((res/Err ee) (ss/core-fail-out st (sc/status-from-eng ee) (en/eng-err-msg ee)))
                    ((res/Ok mr)
-                    (let* ((pseg (ss/corestate-pending-reg-seg st))
-                           (obs0 (en/manifestfailresult-obsolete-files mr))
-                           (obs1 (if (null pseg) obs0 (cons (sg/segentry-name pseg) obs0))))
-                      (ss/make-stepout (ss/core-state-poison st (en/manifestfailresult-engine mr))
-                                       (sc/mv-ok-resp (pr/MvList (vec (sc/str-list-to-mv obs1)))) t))))))))))))
+                    (ss/make-stepout (ss/core-state-poison st (en/manifestfailresult-engine mr))
+                                     (sc/mv-ok-resp (pr/MvList (vec (sc/str-list-to-mv
+                                                                      (en/manifestfailresult-obsolete-files mr)))))
+                                     t)))))))))))
 
   ;; Shared OP-MAINTAIN actions 2..7 (rotate-start, ckpt-abandon, abandoned-step-done, obsolete-deleted, close).
   (def (handle-maintain-common r m) ((st (ss/CoreState r m)) (eng en/Engine) (act i64) (xs (vec pr/Mv)))

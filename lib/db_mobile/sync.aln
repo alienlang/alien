@@ -26,7 +26,7 @@
     syncreplica-strict-clock syncreplica-hlc syncreplica-tables syncreplica-table-ids
     SyncMergeResult make-syncmergeresult syncmergeresult-replica syncmergeresult-changed
     syncmergeresult-clock-skew-diag
-    sync-replica-new sync-create-group sync-join-group sync-confirm-group sync-set-read-only
+    sync-replica-new sync-create-group sync-join-group sync-confirm-group sync-set-read-only sync-set-hlc
     sync-local-upsert-cell sync-local-delete-cell sync-local-upsert-row sync-local-delete-row
     sync-replica-read-row sync-replica-root-summary sync-replica-merge-rows
     SyncMsgHdr make-syncmsghdr syncmsghdr-version syncmsghdr-group-id syncmsghdr-schema-fp
@@ -1676,4 +1676,10 @@
 
   ;; Abort and discard any pass for `peer-id` (retiring its outstanding request id, section 9.6).
   (def sync-mgr-abort ((mgr SyncManager) (peer-id str)) -> SyncManager
-    (make-syncmanager (rem-pass (syncmanager-passes mgr) peer-id nil))))
+    (make-syncmanager (rem-pass (syncmanager-passes mgr) peer-id nil)))
+
+  ;; Restore an exact checkpointed HLC onto a replica (used by ADRG register checkpoint recovery).
+  (def sync-set-hlc ((rep SyncReplica) (hlc rg/Hlc)) -> SyncReplica
+    (make-syncreplica (syncreplica-replica-id rep) (syncreplica-schema-fp rep) (syncreplica-bind rep)
+                      (syncreplica-read-only rep) (syncreplica-strict-clock rep)
+                      (syncreplica-max-skew-ms rep) hlc (syncreplica-tables rep) (syncreplica-table-ids rep))))
