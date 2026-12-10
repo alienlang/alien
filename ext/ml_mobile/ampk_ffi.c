@@ -427,3 +427,96 @@ int32_t ampk_ffi_tok_out(int32_t handle, int32_t idx) {
     ffi_clear_err();
     return tok;
 }
+
+/* Encode Whisper 16 kHz PCM samples supplied as packed lowercase/uppercase hex binary32 bit patterns
+ * (8 hex chars per sample, zero malloc: validates full hex string upfront, decodes into PCM_IN). */
+int32_t ampk_ffi_audio_encode_hex(int32_t handle, const char *hex, int32_t n_samples) {
+    ampk_model *m = NULL;
+    int32_t slot = 0;
+    int32_t acq = acquire_handle(handle, &m, &slot);
+    if (acq != AMPK_OK) return acq;
+    if (ampk_meta32(&m->pi, AMPK_M_MODEL_KIND) != AMPK_KIND_WHISPER || !m->role_ptr[AMPK_ROLE_PCM_IN]) {
+        release_handle(slot);
+        return ffi_record_msg(AMPK_ERR_UNSUPPORTED, "model lacks Whisper AUDIO_ENCODE program");
+    }
+    uint32_t win = ampk_meta32(&m->pi, AMPK_M_AUDIO_WINDOW);
+    if (!hex || n_samples <= 0 || (uint32_t)n_samples > win) {
+        release_handle(slot);
+        return ffi_record_msg(AMPK_ERR_ARG, "invalid PCM input or sample count");
+    }
+    for (int32_t i = 0; i < n_samples; i++) {
+        uint32_t bits = 0u;
+        if (!parse_hex_u32(hex + 8u * (size_t)i, &bits)) {
+            release_handle(slot);
+            return ffi_record_msg(AMPK_ERR_ARG, "invalid hex sample in audio_encode");
+        }
+    }
+    if (hex[8u * (size_t)n_samples] != '\0') {
+        release_handle(slot);
+        return ffi_record_msg(AMPK_ERR_ARG, "audio_encode hex length mismatch");
+    }
+    float *pcm_dst = (float *)(void *)m->role_ptr[AMPK_ROLE_PCM_IN];
+    for (int32_t i = 0; i < n_samples; i++) {
+        uint32_t bits = 0u;
+        (void)parse_hex_u32(hex + 8u * (size_t)i, &bits);
+        pcm_dst[i] = ampk_bits_f32(bits);
+    }
+    ampk_err e = {0, NULL};
+    int rc = ampk_audio_encode(m, pcm_dst, n_samples, &e);
+    release_handle(slot);
+    if (rc != AMPK_OK) return ffi_record_err(rc, &e);
+    ffi_clear_err();
+    return 0;
+}
+
+/* Run one 512-sample Silero VAD v5 step from 4,096-char hex binary32 PCM; returns unsigned f32 bits
+ * (0..0xFFFFFFFF) of speech probability on success, or -err_code < 0 on failure. */
+int64_t ampk_ffi_vad_step_hex(int32_t handle, const char *hex) {
+    ampk_model *m = NULL;
+    int32_t slot = 0;
+    int32_t acq = acquire_handle(handle, &m, &slot);
+    if (acq != AMPK_OK) return (int64_t)acq;
+    if (ampk_meta32(&m->pi, AMPK_M_MODEL_KIND) != AMPK_KIND_VAD) {
+        release_handle(slot);
+        return (int64_t)ffi_record_msg(AMPK_ERR_UNSUPPORTED, "model lacks VAD_STEP program");
+    }
+    if (!hex) {
+        release_handle(slot);
+        return (int64_t)ffi_record_msg(AMPK_ERR_ARG, "null VAD PCM hex");
+    }
+    float pcm[512];
+    for (uint32_t i = 0u; i < 512u; i++) {
+        uint32_t bits = 0u;
+        if (!parse_hex_u32(hex + 8u * (size_t)i, &bits)) {
+            release_handle(slot);
+            return (int64_t)ffi_record_msg(AMPK_ERR_ARG, "invalid hex sample in vad_step");
+        }
+        pcm[i] = ampk_bits_f32(bits);
+    }
+    if (hex[8u * 512u] != '\0') {
+        release_handle(slot);
+        return (int64_t)ffi_record_msg(AMPK_ERR_ARG, "vad_step hex length mismatch");
+    }
+    float prob = 0.0f;
+    ampk_err e = {0, NULL};
+    int rc = ampk_vad_step(m, pcm, &prob, &e);
+    if (rc == AMPK_OK) m->ffi_vad_prob = prob;
+    release_handle(slot);
+    if (rc != AMPK_OK) return (int64_t)ffi_record_err(rc, &e);
+    ffi_clear_err();
+    return (int64_t)ampk_f32_bits(prob);
+}
+
+/* Reset Silero VAD v5 recurrent state; returns 0 on success or -err_code < 0 on failure. */
+int32_t ampk_ffi_vad_reset(int32_t handle) {
+    ampk_model *m = NULL;
+    int32_t slot = 0;
+    int32_t acq = acquire_handle(handle, &m, &slot);
+    if (acq != AMPK_OK) return acq;
+    ampk_err e = {0, NULL};
+    int rc = ampk_vad_reset(m, &e);
+    release_handle(slot);
+    if (rc != AMPK_OK) return ffi_record_err(rc, &e);
+    ffi_clear_err();
+    return 0;
+}
