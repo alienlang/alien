@@ -1374,7 +1374,7 @@
                (sc (score-term-fields tfs (docentry-norm-bytes de) fs avglens idf 0 (vec-len fs) 0.0)))
           (cons sc ic1)))))
 
-  ;; Lookup stored distinct terms list for live doc `pk` in segments (O(doc_terms) on `SegCompact`, zero rebuild).
+  ;; Lookup stored distinct terms list for live doc `pk` in segments (via CSR or O(nt log df) posting scan on lazy `fast2`).
   (def- doc-terms-segs ((segs (list SearchSeg)) (pk i64)) -> (list str)
     (if (null segs)
       nil

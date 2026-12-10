@@ -572,8 +572,8 @@ static void run_alien(const char *wdir) {
 
     uint64_t vmhwm_kb = read_vmhwm_kb();
 
-    (void)adm_db_close(db);
-    (void)adm_shell_destroy(sh);
+    if (adm_db_close(db) != ADM_OK) die("adm_db_close final");
+    if (adm_shell_destroy(sh) != ADM_OK) die("adm_shell_destroy");
     free(sc_lat);
     free(rg_lat);
     free(pt_lat);
@@ -604,13 +604,28 @@ static void sq_exec(sqlite3 *db, const char *sql) {
     }
 }
 
+static void sq_enable_wal(sqlite3 *db) {
+    sqlite3_stmt *st = NULL;
+    if (sqlite3_prepare_v2(db, "PRAGMA journal_mode=WAL;", -1, &st, NULL) != SQLITE_OK) {
+        die("prepare PRAGMA journal_mode=WAL");
+    }
+    sq_check(db, sqlite3_step(st), SQLITE_ROW, "step PRAGMA journal_mode=WAL");
+    const char *mode = (const char *)sqlite3_column_text(st, 0);
+    if (mode == NULL || strcmp(mode, "wal") != 0) {
+        fprintf(stderr, "[BENCH-FAIL] expected WAL journal_mode, got: %s\n", mode ? mode : "NULL");
+        sqlite3_finalize(st);
+        exit(1);
+    }
+    sq_check(db, sqlite3_finalize(st), SQLITE_OK, "finalize PRAGMA journal_mode=WAL");
+}
+
 static void run_sqlite(const char *wdir) {
     char db_path[512];
     snprintf(db_path, sizeof(db_path), "%s/sqlite_w3.db", wdir);
 
     sqlite3 *db = NULL;
     if (sqlite3_open(db_path, &db) != SQLITE_OK) die("sqlite3_open");
-    sq_exec(db, "PRAGMA journal_mode=WAL;");
+    sq_enable_wal(db);
     sq_exec(db, "PRAGMA synchronous=FULL;");
     /* Disable WAL autocheckpoint so both engines measure pure WAL append+fdatasync without asymmetric checkpoints. */
     sq_exec(db, "PRAGMA wal_autocheckpoint=0;");
@@ -743,33 +758,45 @@ static void run_sqlite(const char *wdir) {
     double bc_ms = (double)(now_ns() - t_bc0) / 1e6;
     double bc_rows_s = (double)BATCH_COMMIT_N / (bc_ms / 1000.0);
 
-    sqlite3_finalize(st_ins);
-    sqlite3_finalize(st_get);
-    sqlite3_finalize(st_rng);
-    sqlite3_close(db);
+    sq_check(db, sqlite3_finalize(st_ins), SQLITE_OK, "finalize ins");
+    sq_check(db, sqlite3_finalize(st_get), SQLITE_OK, "finalize get");
+    sq_check(db, sqlite3_finalize(st_rng), SQLITE_OK, "finalize rng");
+    /* Explicit WAL checkpoint before close so both engines checkpoint explicitly before cold reopen. */
+    int log_frames = -1, ckpt_frames = -1;
+    int ck_rc = sqlite3_wal_checkpoint_v2(db, NULL, SQLITE_CHECKPOINT_TRUNCATE, &log_frames, &ckpt_frames);
+    if (ck_rc != SQLITE_OK || log_frames < 0 || ckpt_frames != log_frames) {
+        fprintf(stderr, "[BENCH-FAIL] sqlite3_wal_checkpoint_v2 rc=%d log=%d ckpt=%d\n", ck_rc, log_frames, ckpt_frames);
+        exit(1);
+    }
+    if (sqlite3_close(db) != SQLITE_OK) die("sqlite3_close pre-reopen");
     db = NULL;
 
-    /* 5. Cold reopen + verify PK=11100. */
+    /* 5. Cold reopen + verify PK=11100 (reading id, val, and body to match Alien's full row decode). */
     uint64_t t_re0 = now_ns();
     if (sqlite3_open(db_path, &db) != SQLITE_OK) die("sqlite3_open reopen");
-    sq_exec(db, "PRAGMA journal_mode=WAL;");
+    sq_enable_wal(db);
     sq_exec(db, "PRAGMA synchronous=FULL;");
     sq_exec(db, "PRAGMA wal_autocheckpoint=0;");
-    if (sqlite3_prepare_v2(db, "SELECT id, val FROM items WHERE id = ?;", -1, &st_get, NULL) != SQLITE_OK) {
+    if (sqlite3_prepare_v2(db, "SELECT id, val, body FROM items WHERE id = ?;", -1, &st_get, NULL) != SQLITE_OK) {
         die("prepare reopen get");
     }
     int64_t last_pk = SEED_ROWS + N_SINGLE_COMMITS + BATCH_COMMIT_N;
     sq_check(db, sqlite3_bind_int64(st_get, 1, last_pk), SQLITE_OK, "reopen bind");
-    bool reopen_ok = (sqlite3_step(st_get) == SQLITE_ROW &&
-                      sqlite3_column_int64(st_get, 0) == last_pk &&
-                      sqlite3_column_int64(st_get, 1) == make_row_val(last_pk));
+    bool reopen_ok = false;
+    if (sqlite3_step(st_get) == SQLITE_ROW) {
+        int64_t rpk = sqlite3_column_int64(st_get, 0);
+        int64_t rval = sqlite3_column_int64(st_get, 1);
+        const uint8_t *bp = (const uint8_t *)sqlite3_column_text(st_get, 2);
+        int bn = sqlite3_column_bytes(st_get, 2);
+        reopen_ok = (rpk == last_pk && rval == make_row_val(last_pk) && bp != NULL && bn > 0);
+    }
     double reopen_ms = (double)(now_ns() - t_re0) / 1e6;
     if (!reopen_ok) die("sqlite reopen verify failed");
 
     uint64_t vmhwm_kb = read_vmhwm_kb();
 
-    sqlite3_finalize(st_get);
-    sqlite3_close(db);
+    sq_check(db, sqlite3_finalize(st_get), SQLITE_OK, "finalize reopen get");
+    if (sqlite3_close(db) != SQLITE_OK) die("sqlite3_close final");
     free(sc_lat);
     free(rg_lat);
     free(pt_lat);
