@@ -1006,6 +1006,13 @@
       (ck "the encoder agrees at 512 and 513 levels"
           (and (not (contains? (enc-hex a512) "ERR")) (contains? (enc-hex a513) "max-depth")
                (not (contains? (enc-hex m512) "ERR")) (contains? (enc-hex m513) "max-depth")))
+      (ck "deterministic and standard decode agree at 512 nested maps"
+          (let ((o512 (c/cbor-opts 512 200000 16777216)))
+            (match (c/cbor-encode m512)
+              ((res/Ok wire)
+               (and (match (c/cbor-decode-deterministic-opts wire o512) ((res/Ok v) (c/cbor-equal? v m512)) (_ nil))
+                    (match (c/cbor-decode-opts wire o512) ((res/Ok v) (c/cbor-equal? v m512)) (_ nil))))
+              (_ nil))))
       (ck "the printer agrees at 513 levels" (contains? (diag-of t513) "max-depth")))))
 
 ;; Forges a conventional reader vector using the tag of a valid CBOR value.
