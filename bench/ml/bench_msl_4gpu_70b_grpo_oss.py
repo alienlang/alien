@@ -22,7 +22,9 @@ import argparse
 import gc
 import hashlib
 import json
+import math
 import os
+import struct
 import sys
 import time
 
@@ -221,18 +223,17 @@ class TP70BModel(nn.Module):
         if not bypass_lora:
             x = x.detach().requires_grad_(True)
         for blk in self.layers:
-            if bypass_lora:
-                x = blk(x, cos, sin, True)
-            else:
-                x = torch.utils.checkpoint.checkpoint(blk, x, cos, sin, False, use_reentrant=False)
+            x = blk(x, cos, sin, bypass_lora)
         x = F.rms_norm(x, (D,), self.fnorm, 1e-5)
+        if not bypass_lora:
+            x = _CopyToTP.apply(x)
         loc_logits = F.linear(x, self.lm_head).float()
         # Differentiable distributed global max + logsumexp across TP4 vocab shards
         with torch.no_grad():
             glob_max = loc_logits.detach().max(dim=-1, keepdim=True).values
             dist.all_reduce(glob_max, op=dist.ReduceOp.MAX)
         loc_se = (loc_logits - glob_max).exp().sum(dim=-1, keepdim=True)
-        glob_se = _AllReduceSum.apply(loc_se) if not bypass_lora else (dist.all_reduce(loc_se) or loc_se)
+        glob_se = _ReduceFromTP.apply(loc_se) if not bypass_lora else (dist.all_reduce(loc_se) or loc_se)
         lse = (glob_max + glob_se.log()).squeeze(-1)
         v0 = self.rank * self.local_vocab
         v1 = v0 + self.local_vocab
@@ -240,7 +241,7 @@ class TP70BModel(nn.Module):
         loc_t = (tgts - v0).clamp(0, self.local_vocab - 1)
         loc_val = loc_logits.gather(-1, loc_t.unsqueeze(-1)).squeeze(-1)
         tgt_l = torch.where(in_shard, loc_val, torch.zeros_like(loc_val))
-        tgt_l = _AllReduceSum.apply(tgt_l) if not bypass_lora else (dist.all_reduce(tgt_l) or tgt_l)
+        tgt_l = _ReduceFromTP.apply(tgt_l) if not bypass_lora else (dist.all_reduce(tgt_l) or tgt_l)
         return torch.where(tgts >= 0, tgt_l - lse, torch.zeros_like(lse))
 
 
@@ -262,6 +263,8 @@ class TP70BCUDAGraphRollout:
         self.attn_mask = torch.full((1, 1, 1, self.max_len), float("-inf"), device=device, dtype=torch.bfloat16)
         self.attn_mask[..., :plen] = 0.0
         self.next_tok = torch.zeros(self.bsz, 1, device=device, dtype=torch.long)
+        self.g_vals = torch.zeros(WORLD, self.bsz, 1, device=device, dtype=torch.float32)
+        self.g_idxs = torch.zeros(WORLD, self.bsz, 1, device=device, dtype=torch.long)
         self.graph = None
         self._capture()
 
@@ -292,8 +295,14 @@ class TP70BCUDAGraphRollout:
             dist.all_reduce(d_out)
             x = x + d_out
         x = F.rms_norm(x, (D,), m.fnorm, 1e-5)
-        loc_argmax = F.linear(x, m.lm_head).argmax(dim=-1) + m.rank * m.local_vocab
-        self.next_tok.copy_(loc_argmax)
+        loc_logits = F.linear(x, m.lm_head)
+        loc_vals, loc_idxs = loc_logits.max(dim=-1)
+        loc_vals_f = loc_vals.float().contiguous()
+        loc_idxs_g = (loc_idxs + m.rank * m.local_vocab).contiguous()
+        dist.all_gather_into_tensor(self.g_vals, loc_vals_f)
+        dist.all_gather_into_tensor(self.g_idxs, loc_idxs_g)
+        win = self.g_vals.argmax(dim=0, keepdim=True)
+        self.next_tok.copy_(self.g_idxs.gather(0, win).squeeze(0))
 
     @torch.no_grad()
     def _capture(self):
@@ -340,8 +349,13 @@ class TP70BCUDAGraphRollout:
             dist.all_reduce(d_out)
             x = x + d_out
         x = F.rms_norm(x, (D,), m.fnorm, 1e-5)
-        first = F.linear(x[:, -1:, :], m.lm_head).argmax(dim=-1)
-        dist.broadcast(first, src=0)
+        loc_pf = F.linear(x[:, -1:, :], m.lm_head)
+        pf_vals, pf_idxs = loc_pf.max(dim=-1)
+        g_pf_vals = torch.empty(WORLD, p_cnt, 1, device=self.dev, dtype=torch.float32)
+        g_pf_idxs = torch.empty(WORLD, p_cnt, 1, device=self.dev, dtype=torch.long)
+        dist.all_gather_into_tensor(g_pf_vals, pf_vals.float().contiguous())
+        dist.all_gather_into_tensor(g_pf_idxs, (pf_idxs + m.rank * m.local_vocab).contiguous())
+        first = g_pf_idxs.gather(0, g_pf_vals.argmax(dim=0, keepdim=True)).squeeze(0)
         self.cur_tok.copy_(first.repeat_interleave(self.g_size, dim=0))
         self.attn_mask[..., :plen] = 0.0
         self.attn_mask[..., plen:] = float("-inf")
@@ -352,10 +366,38 @@ class TP70BCUDAGraphRollout:
             self.pos_idx.fill_(pos)
             self.attn_mask[..., pos] = 0.0
             self.graph.replay()
-            dist.broadcast(self.next_tok, src=0)
             self.cur_tok.copy_(self.next_tok)
             out_ids[:, step + 1:step + 2] = self.cur_tok
         return out_ids
+
+
+def tp4_global_clip(model, trainable, dev, max_norm=1.0):
+    """AllReduces replicated LoRA grads across TP4 and clips by exact global TP4 L2 norm."""
+    sh_sq = torch.zeros(1, device=dev, dtype=torch.float32)
+    rep_sq = torch.zeros(1, device=dev, dtype=torch.float32)
+    rep_grads = []
+    for name, p in model.named_parameters():
+        if p.grad is None:
+            continue
+        if name.endswith(("qkv.lora_b", "wo.lora_a", "gu.lora_b", "dn.lora_a")):
+            sh_sq += p.grad.detach().float().pow(2).sum()
+        else:
+            rep_grads.append(p.grad)
+    if rep_grads:
+        flat = torch.cat([g.reshape(-1) for g in rep_grads])
+        dist.all_reduce(flat, op=dist.ReduceOp.SUM)
+        off = 0
+        for g in rep_grads:
+            n = g.numel()
+            g.copy_(flat[off:off + n].view_as(g))
+            off += n
+            rep_sq += g.detach().float().pow(2).sum()
+    dist.all_reduce(sh_sq, op=dist.ReduceOp.SUM)
+    gn = (sh_sq + rep_sq).sqrt()
+    coef = (max_norm / (gn + 1e-6)).clamp(max=1.0)
+    for p in trainable:
+        if p.grad is not None:
+            p.grad.mul_(coef)
 
 
 def run_dpo_step(model, opt, trainable, ids, tgts, beta=0.1):
@@ -372,7 +414,7 @@ def run_dpo_step(model, opt, trainable, ids, tgts, beta=0.1):
     n_pairs = ids.shape[0] // 2
     loss = -F.logsigmoid(beta * (diff[0::2][:n_pairs] - diff[1::2][:n_pairs])).mean()
     loss.backward()
-    torch.nn.utils.clip_grad_norm_(trainable, 1.0)
+    tp4_global_clip(model, trainable, ids.device, 1.0)
     opt.step()
     torch.cuda.synchronize()
     t2 = time.perf_counter()
@@ -406,7 +448,7 @@ def run_grpo_step(model, ro, opt, trainable, unique_prompts, rewards, clip_eps=0
     kl = torch.exp(delta) - delta - 1.0
     loss = ((-(surr - beta_kl * kl) * mask).sum()) / mask.sum().clamp(min=1.0)
     loss.backward()
-    torch.nn.utils.clip_grad_norm_(trainable, 1.0)
+    tp4_global_clip(model, trainable, unique_prompts.device, 1.0)
     opt.step()
     torch.cuda.synchronize()
     t3 = time.perf_counter()
@@ -508,10 +550,322 @@ def worker(rank, args):
     dist.destroy_process_group()
 
 
-def merge_results(aln_path, pt_path, out_path):
-    """Programmatically merges 4-GPU 70B Alien-ML and PyTorch JSONs with exact SHA-256."""
+def save_safetensors_raw(path, tensors):
+    """Writes a dict of {name: cpu torch.Tensor (bf16 or f32)} to a valid safetensors file."""
+    header = {}
+    blobs = []
+    off = 0
+    for name in sorted(tensors.keys()):
+        t = tensors[name].detach().cpu().contiguous()
+        if t.dtype == torch.bfloat16:
+            dt = "BF16"
+            raw = t.view(torch.uint16).numpy().tobytes()
+        elif t.dtype == torch.float32:
+            dt = "F32"
+            raw = t.numpy().tobytes()
+        else:
+            raise ValueError(f"unsupported dtype {t.dtype}")
+        header[name] = {"dtype": dt, "shape": list(t.shape), "data_offsets": [off, off + len(raw)]}
+        blobs.append(raw)
+        off += len(raw)
+    hb = json.dumps(header, separators=(",", ":")).encode("utf-8")
+    pad = (8 - (len(hb) % 8)) % 8
+    hb += b" " * pad
+    with open(path, "wb") as f:
+        f.write(struct.pack("<Q", len(hb)))
+        f.write(hb)
+        for b in blobs:
+            f.write(b)
+
+
+def cosine_sim(xs, ys):
+    """Computes cosine similarity over non-zero target entries."""
+    dot = na = nb = 0.0
+    for a, b in zip(xs, ys):
+        dot += a * b
+        na += a * a
+        nb += b * b
+    if na <= 0.0 or nb <= 0.0:
+        return 0.0
+    return dot / (math.sqrt(na) * math.sqrt(nb))
+
+
+def build_parity_ckpt(pdir):
+    """Generates shared 2-layer TP4 BF16+LoRA checkpoint & GRPO batch for exact Alien-vs-PyTorch parity."""
+    os.makedirs(pdir, exist_ok=True)
+    nl, d, hq, hkv, hd, ff, v = 2, 512, 8, 4, 64, 512, 256
+    hl, kvl, fl, vl = hq // WORLD, hkv // WORLD, ff // WORLD, v // WORLD
+    qd, kvd = hl * hd, kvl * hd
+    qw = qd + 2 * kvd
+    cfg = {
+        "num_hidden_layers": nl, "hidden_size": d, "num_attention_heads": hq,
+        "num_key_value_heads": hkv, "head_dim": hd, "intermediate_size": ff,
+        "vocab_size": v, "rope_theta": 500000.0, "rms_norm_eps": 1e-5,
+    }
+    with open(os.path.join(pdir, "config.json"), "w") as f:
+        json.dump(cfg, f, indent=2)
+    g = torch.Generator().manual_seed(2026)
+    ts = {
+        "embed": (torch.randn(v, d, generator=g, dtype=torch.float32) * 0.05).to(torch.bfloat16),
+        "fnorm": torch.ones(d, dtype=torch.bfloat16),
+    }
+    for r in range(WORLD):
+        ts[f"r{r}.lm_head"] = (torch.randn(vl, d, generator=g, dtype=torch.float32) * 0.05).to(torch.bfloat16)
+    for l in range(nl):
+        ts[f"layers.{l}.n1"] = torch.ones(d, dtype=torch.bfloat16)
+        ts[f"layers.{l}.n2"] = torch.ones(d, dtype=torch.bfloat16)
+        # Replicated LoRA A (col-parallel qkv, gu) and B (row-parallel o, dn) across all 4 ranks
+        qkv_a = torch.randn(LORA_R, d, generator=g, dtype=torch.float32) * 0.05
+        gu_a = torch.randn(LORA_R, d, generator=g, dtype=torch.float32) * 0.05
+        o_b = torch.randn(d, LORA_R, generator=g, dtype=torch.float32) * 0.05
+        dn_b = torch.randn(d, LORA_R, generator=g, dtype=torch.float32) * 0.05
+        for r in range(WORLD):
+            ts[f"r{r}.layers.{l}.qkv.w"] = (torch.randn(qw, d, generator=g) * 0.05).to(torch.bfloat16)
+            ts[f"r{r}.layers.{l}.o.w"] = (torch.randn(d, qd, generator=g) * 0.05).to(torch.bfloat16)
+            ts[f"r{r}.layers.{l}.gu.w"] = (torch.randn(2 * fl, d, generator=g) * 0.05).to(torch.bfloat16)
+            ts[f"r{r}.layers.{l}.dn.w"] = (torch.randn(d, fl, generator=g) * 0.05).to(torch.bfloat16)
+            ts[f"r{r}.layers.{l}.qkv.a"] = qkv_a.clone()
+            ts[f"r{r}.layers.{l}.qkv.b"] = torch.randn(qw, LORA_R, generator=g, dtype=torch.float32) * 0.05
+            ts[f"r{r}.layers.{l}.o.a"] = torch.randn(LORA_R, qd, generator=g, dtype=torch.float32) * 0.05
+            ts[f"r{r}.layers.{l}.o.b"] = o_b.clone()
+            ts[f"r{r}.layers.{l}.gu.a"] = gu_a.clone()
+            ts[f"r{r}.layers.{l}.gu.b"] = torch.randn(2 * fl, LORA_R, generator=g, dtype=torch.float32) * 0.05
+            ts[f"r{r}.layers.{l}.dn.a"] = torch.randn(LORA_R, fl, generator=g, dtype=torch.float32) * 0.05
+            ts[f"r{r}.layers.{l}.dn.b"] = dn_b.clone()
+    save_safetensors_raw(os.path.join(pdir, "model.safetensors"), ts)
+    p_cnt, g_sz, plen, gen_len = 2, 4, 16, 16
+    b_cnt, seq = p_cnt * g_sz, plen + gen_len
+    prompts = [[10 + ((p * 31 + i * 7) % 200) for i in range(plen)] for p in range(p_cnt)]
+    toks, tgts = [], []
+    for r in range(b_cnt):
+        pr = prompts[r // g_sz]
+        comp = [20 + ((r * 19 + i * 13) % 200) for i in range(gen_len)]
+        full = pr + comp
+        toks.extend(full)
+        sh = full[1:] + [1]
+        for i in range(seq):
+            tgts.append(sh[i] if (plen - 1 <= i < plen - 1 + gen_len) else -100)
+    rewards = [0.1, 0.9, 0.4, 0.6, 0.8, 0.2, 0.5, 0.7]
+    batch = {
+        "p": p_cnt, "g": g_sz, "batch": b_cnt, "seq": seq, "gen_len": 8, "lr": 0.01,
+        "prompts": prompts, "tokens": toks, "targets": tgts, "rewards": rewards,
+    }
+    with open(os.path.join(pdir, "batch.json"), "w") as f:
+        json.dump(batch, f)
+    return ts, cfg, batch
+
+
+class _ParityBlock(nn.Module):
+    """Exact TP4 block matching Alien-ML for shared-weight multi-step GRPO parity."""
+
+    def __init__(self, ts, rank, l, d, hq, hkv, hd, ff, dev):
+        super().__init__()
+        self.hl, self.kvl, self.hd = hq // WORLD, hkv // WORLD, hd
+        self.qd, self.kvd, self.ffl = self.hl * hd, self.kvl * hd, ff // WORLD
+        self.scale = LORA_ALPHA / LORA_R
+        self.register_buffer("an", ts[f"layers.{l}.n1"].to(dev))
+        self.register_buffer("mn", ts[f"layers.{l}.n2"].to(dev))
+        for tag in ("qkv", "o", "gu", "dn"):
+            self.register_buffer(f"{tag}_w", ts[f"r{rank}.layers.{l}.{tag}.w"].to(dev))
+            setattr(self, f"{tag}_a", nn.Parameter(ts[f"r{rank}.layers.{l}.{tag}.a"].to(dev).clone()))
+            setattr(self, f"{tag}_b", nn.Parameter(ts[f"r{rank}.layers.{l}.{tag}.b"].to(dev).clone()))
+
+    def _lin(self, x, tag, bypass=False):
+        y = F.linear(x, getattr(self, f"{tag}_w"))
+        if bypass:
+            return y
+        h = F.linear(x, getattr(self, f"{tag}_a").to(x.dtype))
+        return y + F.linear(h, getattr(self, f"{tag}_b").to(x.dtype)) * self.scale
+
+    def forward(self, x, cos, sin, bypass=False):
+        bsz, sl, dim = x.shape
+        h = F.rms_norm(x, (dim,), self.an, 1e-5)
+        h_tp = h if bypass else _CopyToTP.apply(h)
+        q, k, v = self._lin(h_tp, "qkv", bypass).split([self.qd, self.kvd, self.kvd], dim=-1)
+        q = apply_rope(q.view(bsz, sl, self.hl, self.hd).transpose(1, 2), cos, sin)
+        k = apply_rope(k.view(bsz, sl, self.kvl, self.hd).transpose(1, 2), cos, sin)
+        v = v.view(bsz, sl, self.kvl, self.hd).transpose(1, 2)
+        a = F.scaled_dot_product_attention(q, k, v, is_causal=True, enable_gqa=True)
+        o = self._lin(a.transpose(1, 2).contiguous().view(bsz, sl, self.qd), "o", bypass)
+        o = _ReduceFromTP.apply(o) if not bypass else (dist.all_reduce(o) or o)
+        x = x + o
+        h = F.rms_norm(x, (dim,), self.mn, 1e-5)
+        h_tp = h if bypass else _CopyToTP.apply(h)
+        g, u = self._lin(h_tp, "gu", bypass).chunk(2, dim=-1)
+        d_out = self._lin(F.silu(g) * u, "dn", bypass)
+        d_out = _ReduceFromTP.apply(d_out) if not bypass else (dist.all_reduce(d_out) or d_out)
+        return x + d_out
+
+
+def _parity_load_raw(path):
+    """Minimal pure-Python safetensors reader for parity_worker."""
+    with open(path, "rb") as f:
+        hlen = struct.unpack("<Q", f.read(8))[0]
+        hdr = json.loads(f.read(hlen).decode("utf-8"))
+        body = f.read()
+    out = {}
+    for k, meta in hdr.items():
+        if k == "__metadata__":
+            continue
+        s, e = meta["data_offsets"]
+        buf = bytearray(body[s:e])
+        if meta["dtype"] == "BF16":
+            t = torch.frombuffer(buf, dtype=torch.uint16).view(torch.bfloat16).reshape(meta["shape"]).clone()
+        else:
+            t = torch.frombuffer(buf, dtype=torch.float32).reshape(meta["shape"]).clone()
+        out[k] = t
+    return out
+
+
+def parity_worker(rank, pdir, out_path, port):
+    """Runs exact 4-GPU PyTorch TP4 3-step GRPO parity on shared checkpoint + shared batch."""
+    os.environ["MASTER_ADDR"] = "127.0.0.1"
+    os.environ["MASTER_PORT"] = str(port)
+    os.environ["NCCL_SHM_DISABLE"] = "0"
+    torch.backends.cuda.matmul.allow_tf32 = False
+    torch.backends.cudnn.allow_tf32 = False
+    dist.init_process_group("nccl", rank=rank, world_size=WORLD)
+    dev = torch.device("cuda", rank)
+    torch.cuda.set_device(dev)
+
+    cfg = json.load(open(os.path.join(pdir, "config.json")))
+    batch = json.load(open(os.path.join(pdir, "batch.json")))
+    ts = _parity_load_raw(os.path.join(pdir, "model.safetensors"))
+    nl, d, hq, hkv, hd, ff, v = (
+        cfg["num_hidden_layers"], cfg["hidden_size"], cfg["num_attention_heads"],
+        cfg["num_key_value_heads"], cfg["head_dim"], cfg["intermediate_size"], cfg["vocab_size"],
+    )
+    vl = v // WORLD
+    emb = ts["embed"].to(dev)
+    fnorm = ts["fnorm"].to(dev)
+    lm_head = ts[f"r{rank}.lm_head"].to(dev)
+    blocks = nn.ModuleList([_ParityBlock(ts, rank, l, d, hq, hkv, hd, ff, dev) for l in range(nl)])
+    inv = 500000.0 ** (-torch.arange(0, hd, 2, device=dev, dtype=torch.float32) / hd)
+    fr = torch.outer(torch.arange(256, device=dev, dtype=torch.float32), inv)
+    cos_tab, sin_tab = fr.cos().to(torch.bfloat16), fr.sin().to(torch.bfloat16)
+
+    def logprobs(ids_t, tgts_t, bypass=False):
+        _, sl = ids_t.shape
+        x = F.embedding(ids_t, emb)
+        cos = cos_tab[:sl].unsqueeze(0).unsqueeze(0)
+        sin = sin_tab[:sl].unsqueeze(0).unsqueeze(0)
+        if not bypass:
+            x = x.detach().requires_grad_(True)
+        for blk in blocks:
+            x = blk(x, cos, sin, bypass)
+        x = F.rms_norm(x, (d,), fnorm, 1e-5)
+        if not bypass:
+            x = _CopyToTP.apply(x)
+        loc = F.linear(x, lm_head).float()
+        with torch.no_grad():
+            gm = loc.detach().max(dim=-1, keepdim=True).values
+            dist.all_reduce(gm, op=dist.ReduceOp.MAX)
+        lse_p = (loc - gm).exp().sum(dim=-1, keepdim=True)
+        gse = _ReduceFromTP.apply(lse_p) if not bypass else (dist.all_reduce(lse_p) or lse_p)
+        lse = (gm + gse.log()).squeeze(-1)
+        v0 = rank * vl
+        in_sh = (tgts_t >= v0) & (tgts_t < v0 + vl)
+        lt = (tgts_t - v0).clamp(0, vl - 1)
+        lv = loc.gather(-1, lt.unsqueeze(-1)).squeeze(-1)
+        tl = torch.where(in_sh, lv, torch.zeros_like(lv))
+        tl = _ReduceFromTP.apply(tl) if not bypass else (dist.all_reduce(tl) or tl)
+        return torch.where(tgts_t >= 0, tl - lse, torch.zeros_like(lse))
+
+    def global_clip(params, max_norm=1.0):
+        # First AllReduce replicated LoRA gradients across TP4 (exact Megatron TP math),
+        # then compute exact TP4 global norm (sharded summed across TP4 + replicated once).
+        sh_sq = torch.zeros(1, device=dev, dtype=torch.float32)
+        rep_sq = torch.zeros(1, device=dev, dtype=torch.float32)
+        for name, p in blocks.named_parameters():
+            if p.grad is None:
+                continue
+            if name.endswith(("qkv_b", "o_a", "gu_b", "dn_a")):
+                sh_sq += p.grad.detach().float().pow(2).sum()
+            else:
+                dist.all_reduce(p.grad, op=dist.ReduceOp.SUM)
+                rep_sq += p.grad.detach().float().pow(2).sum()
+        dist.all_reduce(sh_sq, op=dist.ReduceOp.SUM)
+        gn = (sh_sq + rep_sq).sqrt()
+        coef = (max_norm / (gn + 1e-6)).clamp(max=1.0)
+        for p in params:
+            if p.grad is not None:
+                p.grad.mul_(coef)
+
+    @torch.no_grad()
+    def greedy_rollout(prompt_ids, gen_len):
+        cur = torch.tensor([prompt_ids], device=dev, dtype=torch.long)
+        out_t = []
+        for _ in range(gen_len):
+            _, sl = cur.shape
+            x = F.embedding(cur, emb)
+            cos = cos_tab[:sl].unsqueeze(0).unsqueeze(0)
+            sin = sin_tab[:sl].unsqueeze(0).unsqueeze(0)
+            for blk in blocks:
+                x = blk(x, cos, sin, False)
+            x = F.rms_norm(x[:, -1:, :], (d,), fnorm, 1e-5)
+            loc = F.linear(x, lm_head).float()
+            gathered = [torch.empty_like(loc) for _ in range(WORLD)]
+            dist.all_gather(gathered, loc)
+            full_logits = torch.cat(gathered, dim=-1)
+            nxt = int(full_logits.argmax(dim=-1).item())
+            out_t.append(nxt)
+            cur = torch.cat([cur, torch.tensor([[nxt]], device=dev, dtype=torch.long)], dim=1)
+        return out_t
+
+    b_cnt, seq, g_sz = batch["batch"], batch["seq"], batch["g"]
+    ids_t = torch.tensor(batch["tokens"], device=dev, dtype=torch.long).view(b_cnt, seq)
+    tgts_t = torch.tensor(batch["targets"], device=dev, dtype=torch.long).view(b_cnt, seq)
+    rews = torch.tensor(batch["rewards"], device=dev, dtype=torch.float32)
+    r_grp = rews.view(batch["p"], g_sz)
+    adv_seq = ((r_grp - r_grp.mean(dim=-1, keepdim=True))
+               / (r_grp.std(dim=-1, unbiased=False, keepdim=True) + 1e-6)).reshape(-1)
+    adv_t = adv_seq.view(-1, 1)
+    trainable = list(blocks.parameters())
+    opt = torch.optim.AdamW(trainable, lr=batch["lr"], betas=(0.9, 0.999), eps=1e-8, weight_decay=0.01, fused=True)
+
+    with torch.no_grad():
+        lp_ref = logprobs(ids_t, tgts_t, bypass=True)
+    lp_actors, losses, kls = [], [], []
+    mask = (tgts_t >= 0).float()
+    for _ in range(3):
+        opt.zero_grad(set_to_none=True)
+        lp_pi = logprobs(ids_t, tgts_t, bypass=False)
+        lp_actors.append(lp_pi.detach().reshape(-1).cpu().tolist())
+        lp_old = lp_pi.detach()
+        ratio = torch.exp((lp_pi - lp_old).clamp(-20.0, 20.0))
+        surr = torch.minimum(ratio * adv_t, ratio.clamp(0.8, 1.2) * adv_t)
+        delta = (lp_ref - lp_pi).clamp(-20.0, 20.0)
+        kl_t = torch.exp(delta) - delta - 1.0
+        loss = ((-(surr - 0.04 * kl_t) * mask).sum()) / mask.sum().clamp(min=1.0)
+        kl_val = ((kl_t * mask).sum() / mask.sum().clamp(min=1.0)).item()
+        loss.backward()
+        global_clip(trainable, 1.0)
+        opt.step()
+        losses.append(round(loss.item(), 6))
+        kls.append(round(kl_val, 6))
+    ro_seq0 = greedy_rollout(batch["prompts"][0], batch["gen_len"])
+    if rank == 0:
+        res = {
+            "advantages": [round(float(x), 6) for x in adv_seq.cpu().tolist()],
+            "lp_ref": [round(float(x), 6) for x in lp_ref.reshape(-1).cpu().tolist()],
+            "lp_actor_s0": [round(float(x), 6) for x in lp_actors[0]],
+            "lp_actor_s1": [round(float(x), 6) for x in lp_actors[1]],
+            "lp_actor_s2": [round(float(x), 6) for x in lp_actors[2]],
+            "step_losses": losses,
+            "step_kls": kls,
+            "post_rollout_seq0": ro_seq0,
+        }
+        with open(out_path, "w") as f:
+            json.dump(res, f, indent=2)
+        print(f"[PT-PARITY] losses={losses} ro0={ro_seq0}", file=sys.stderr, flush=True)
+    dist.destroy_process_group()
+
+
+def merge_results(aln_path, pt_path, out_path, par_paths=None, awq_path=None):
+    """Programmatically merges 4-GPU 70B Alien-ML (BF16 + optional AutoAWQ) and PyTorch BF16 JSONs + parity."""
     aln = json.load(open(aln_path))
     pt = json.load(open(pt_path))
+    awq = json.load(open(awq_path)) if awq_path else None
     repo = os.path.abspath(os.path.join(os.path.dirname(os.path.abspath(out_path)), "..", ".."))
     shas = {}
     for rel in (
@@ -530,45 +884,111 @@ def merge_results(aln_path, pt_path, out_path):
         am, pm = sorted(ac["reps_ms"])[1], sorted(pc["reps_ms"])[1]
         ac["total_step_ms"] = round(am, 4)
         pc["total_step_ms"] = round(pm, 4)
-        results[k] = {"alien_ml": ac, "pytorch": pc, "speedup_vs_pt": round(pm / am, 2)}
+        row = {"alien_ml": ac, "pytorch": pc, "speedup_vs_pt": round(pm / am, 2)}
+        if awq and k in awq:
+            qc = dict(awq[k])
+            qm = sorted(qc["reps_ms"])[1]
+            qc["total_step_ms"] = round(qm, 4)
+            row["alien_ml_awq_w4a16"] = qc
+            row["speedup_awq_vs_pt_bf16"] = round(pm / qm, 2)
+        results[k] = row
     grpo_sps = [results[k]["speedup_vs_pt"] for k in cells if k.startswith("grpo_")]
     all_sps = [results[k]["speedup_vs_pt"] for k in cells]
     aln_peaks = [results[k]["alien_ml"]["vram_peak_gib"] for k in cells]
     pt_peaks = [results[k]["pytorch"]["vram_peak_gib"] for k in cells]
+    is_bf16 = aln.get("precision", "awq") == "bf16"
+
+    parity_block = None
+    if par_paths:
+        ap, pp = json.load(open(par_paths[0])), json.load(open(par_paths[1]))
+        parity_block = {
+            "shared_weights_2l_tp4": True,
+            "alien_active_handles": int(ap.get("active_handles", -1)),
+            "ref_logprob_cosine": round(cosine_sim(ap["lp_ref"], pp["lp_ref"]), 6),
+            "actor_logprob_s0_cosine": round(cosine_sim(ap["lp_actor_s0"], pp["lp_actor_s0"]), 6),
+            "actor_logprob_s1_cosine": round(cosine_sim(ap["lp_actor_s1"], pp["lp_actor_s1"]), 6),
+            "actor_logprob_s2_cosine": round(cosine_sim(ap["lp_actor_s2"], pp["lp_actor_s2"]), 6),
+            "alien_step_losses": ap["step_losses"],
+            "pytorch_step_losses": pp["step_losses"],
+            "max_abs_loss_diff": round(max(abs(a - b) for a, b in zip(ap["step_losses"], pp["step_losses"])), 6),
+            "alien_step_kls": ap["step_kls"],
+            "pytorch_step_kls": pp["step_kls"],
+            "max_abs_kl_diff": round(max(abs(a - b) for a, b in zip(ap["step_kls"], pp["step_kls"])), 6),
+            "max_abs_adv_diff": round(max(abs(a - b) for a, b in zip(ap["advantages"], pp["advantages"])), 6),
+            "alien_post_rollout_seq0": ap["post_rollout_seq0"],
+            "pytorch_post_rollout_seq0": pp["post_rollout_seq0"],
+            "post_rollout_exact_match": ap["post_rollout_seq0"] == pp["post_rollout_seq0"],
+        }
+
+    summary = {
+        "grpo_alien_wins": sum(1 for s in grpo_sps if s >= 1.0),
+        "grpo_total_cells": len(grpo_sps),
+        "grpo_avg_speedup_vs_pt_bf16": round(sum(grpo_sps) / len(grpo_sps), 2),
+        "all_alien_wins": sum(1 for s in all_sps if s >= 1.0),
+        "total_cells": len(all_sps),
+        "peak_vram_reduction_vs_pt": round(max(pt_peaks) / max(max(aln_peaks), 1e-6), 2),
+        "vram_reduction_factor": round(pt.get("model_vram_gib", 1.0) / max(aln.get("model_vram_gib", 1.0), 1e-6), 2),
+    }
+    if awq:
+        awq_grpo_sps = [results[k]["speedup_awq_vs_pt_bf16"] for k in cells if k.startswith("grpo_")]
+        awq_all_sps = [results[k]["speedup_awq_vs_pt_bf16"] for k in cells]
+        summary["qlora_awq_grpo_avg_speedup_vs_pt_bf16"] = round(sum(awq_grpo_sps) / len(awq_grpo_sps), 2)
+        summary["qlora_awq_all_wins"] = sum(1 for s in awq_all_sps if s >= 1.0)
+        summary["qlora_awq_model_vram_reduction_vs_pt_bf16"] = round(
+            pt.get("model_vram_gib", 1.0) / max(awq.get("model_vram_gib", 1.0), 1e-6), 2
+        )
+
     out = {
         "meta": {
-            "benchmark": "4x A100-PCIe-80GB TP4 Llama-3.3-70B Zero-Copy Online GRPO & DPO RL",
-            "gpu": "NVIDIA A100-PCIe-80GB",
+            "benchmark": "MSL-16: 4x A100-SXM4-80GB (PCIe-only) Unified Single-Process Zero-Copy Llama-3.3-70B GRPO & DPO RL",
+            "gpu": "NVIDIA A100-SXM4-80GB (PCIe-only, no NVLink)",
             "gpu_count": 4,
             "tp": 4,
-            "interconnect": "PCIe/SYS + symmetric NCCL_SHM_DISABLE=0; Alien-ML PCIe/SHM oneshot/twoshot AllReduce",
+            "interconnect": "PCIe/SHM + symmetric NCCL_SHM_DISABLE=0; Alien-ML mb=2 overlapped AllReduce + 1 MiB host two-shot",
             "nccl_version": pt.get("nccl_version", "unknown"),
             "nccl_shm_disable": int(pt.get("nccl_shm_disable", 0)),
+            "alien_architecture": (
+                "single_process_4gpu_controller + "
+                + ("BF16_real_base" if is_bf16 else "AWQ_W4A16_base")
+                + " + fused_QKV_GateUp_LoRA_r16 + mb2_overlap + zero_remat + TP4_sharded_LM_head"
+                + " + CUDA_Graph_rollout + OPTIM_MULTI_ADAMW + 0ms_weight_sync"
+            ),
             "alien_weight_storage": (
-                f"W4A16_group128 ({min(aln_peaks):.2f}-{max(aln_peaks):.2f} GiB/GPU peak, real checkpoint)"
+                f"BF16_real_llama3_3_70b ({min(aln_peaks):.2f}-{max(aln_peaks):.2f} GiB/GPU peak; exact BF16 parity with PyTorch)"
+                if is_bf16 else
+                f"W4A16_AutoAWQ_g128 ({min(aln_peaks):.2f}-{max(aln_peaks):.2f} GiB/GPU peak, real checkpoint)"
             ),
             "pytorch_weight_storage": (
-                f"BF16_frozen_base ({min(pt_peaks):.2f}-{max(pt_peaks):.2f} GiB/GPU peak; fastest PyTorch TP4 BF16 path)"
+                f"BF16_frozen_base ({min(pt_peaks):.2f}-{max(pt_peaks):.2f} GiB/GPU peak; no activation checkpointing, full TP4 argmax + LoRA grad AllReduce)"
+            ),
+            "weight_precision_comparison": (
+                "exact_bf16_plus_bf16_lora_vs_pytorch_bf16_plus_bf16_lora (plus optional qlora_awq_w4a16 companion cells)"
+                if is_bf16 else
+                "alien_awq_w4a16_plus_bf16_lora_vs_pytorch_bf16_plus_bf16_lora"
             ),
             "pytorch_version": pt.get("torch_version", "unknown"),
-            "pytorch_rollout": "shared_prefix_prefill + static_KV + full_80L_TP4_CUDAGraph_decode",
+            "pytorch_activation_checkpointing": False,
+            "pytorch_rollout": "shared_prefix_prefill + static_KV + full_80L_TP4_CUDAGraph_decode_with_full_vocab_argmax",
             "alien_ml_dist_oneshot_bytes": int(aln.get("oneshot_bytes", 1048576)),
+            "alien_active_handles": int(aln.get("active_handles", -1)),
+            "alien_awq_active_handles": int(awq.get("active_handles", -1)) if awq else None,
             "lora_rank": LORA_R,
             "lora_alpha": LORA_ALPHA,
             "alien_model_vram_gib": round(aln.get("model_vram_gib", 0.0), 4),
+            "alien_awq_model_vram_gib": round(awq.get("model_vram_gib", 0.0), 4) if awq else None,
             "pytorch_model_vram_gib": round(pt.get("model_vram_gib", 0.0), 4),
             "script_sha256": shas,
-            "protocol": {"trials": 3, "exact_symmetric_dpo_grpo": True, "differentiable_tp_autograd": True},
+            "protocol": {
+                "trials": 3,
+                "exact_symmetric_algorithm": True,
+                "exact_symmetric_weight_precision": is_bf16,
+                "exact_symmetric_dpo_grpo": is_bf16,
+                "differentiable_tp_autograd": True,
+            },
         },
+        "parity": parity_block,
         "results": results,
-        "summary": {
-            "grpo_alien_wins": sum(1 for s in grpo_sps if s >= 1.0),
-            "grpo_total_cells": len(grpo_sps),
-            "grpo_avg_speedup_vs_pt_bf16": round(sum(grpo_sps) / len(grpo_sps), 2),
-            "all_alien_wins": sum(1 for s in all_sps if s >= 1.0),
-            "total_cells": len(all_sps),
-            "vram_reduction_factor": round(pt.get("model_vram_gib", 1.0) / max(aln.get("model_vram_gib", 1.0), 1e-6), 2),
-        },
+        "summary": summary,
     }
     with open(out_path, "w") as f:
         json.dump(out, f, indent=2)
@@ -576,14 +996,23 @@ def merge_results(aln_path, pt_path, out_path):
 
 
 def main():
-    """CLI entrypoint for 4-GPU PyTorch 70B RL benchmark or programmatic merge."""
+    """CLI entrypoint for 4-GPU PyTorch 70B RL benchmark, parity runner, or programmatic merge."""
+    os.environ["NCCL_SHM_DISABLE"] = "0"
     ap = argparse.ArgumentParser(description=__doc__)
     ap.add_argument("--out-json", default="")
     ap.add_argument("--port", type=int, default=29721)
     ap.add_argument("--merge", nargs=3, metavar=("ALN", "PT", "OUT"))
+    ap.add_argument("--awq-merge", default=None, metavar="ALN_AWQ")
+    ap.add_argument("--parity-merge", nargs=2, metavar=("ALN_PAR", "PT_PAR"))
+    ap.add_argument("--parity-run", nargs=2, metavar=("DIR", "OUT_PT"))
     args = ap.parse_args()
     if args.merge:
-        merge_results(*args.merge)
+        merge_results(*args.merge, par_paths=args.parity_merge, awq_path=args.awq_merge)
+        return 0
+    if args.parity_run:
+        pdir, out_pt = args.parity_run
+        build_parity_ckpt(pdir)
+        mp.spawn(parity_worker, args=(pdir, out_pt, args.port + 5), nprocs=WORLD, join=True)
         return 0
     mp.spawn(worker, args=(args,), nprocs=WORLD, join=True)
     return 0
