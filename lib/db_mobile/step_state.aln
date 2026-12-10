@@ -7,6 +7,10 @@
     PHASE-READY PHASE-POISONED PHASE-OPEN-FINISHING DEFAULT-MAX-SKEW-MS
     StagedWriteInfo make-stagedwriteinfo stagedwriteinfo-tids stagedwriteinfo-ops
     stagedwriteinfo-drop-pks stagedwriteinfo-sync-rep
+    R2ExtState make-r2extstate r2-ext-empty r2extstate-loaded-mapped
+    r2extstate-chunk-name r2extstate-chunk-parts r2extstate-chunk-bytes
+    r2extstate-open-search-defs r2extstate-ckpt-active r2extstate-ckpt-out-segs
+    r2extstate-ckpt-attached-ext r2extstate-ckpt-attached-mapped r2extstate-ckpt-rebased-snap
     CoreState make-corestate corestate-profile corestate-handle-id corestate-phase corestate-eng
     corestate-live corestate-sync-rep corestate-staged-sync-rep corestate-sync-mgr
     corestate-pending-group-lsn corestate-pending-flush-lsn corestate-sel-slot corestate-sel-manifest
@@ -17,11 +21,12 @@
     corestate-cut-tbls corestate-open-end-gen corestate-active-structs corestate-active-reg-seg
     corestate-pending-reg-seg corestate-staged-tids corestate-sub-specs
     corestate-decode-budget corestate-last-staged-lsn corestate-last-published-ops corestate-last-dropped-pks
+    corestate-r2
     StepOut make-stepout stepout-state stepout-resp stepout-poisoned
     core-state-new core-state-with-eng core-state-with-live core-state-with-sync core-state-with-reg-segs
-    core-state-with-ready-step core-state-with-pending-flush
+    core-state-with-ready-step core-state-with-pending-flush core-state-with-r2
     core-state-invalidate-struct core-state-poison core-state-clear-step-meta
-    core-state-quiescent-p core-state-register-struct core-state-drop-struct
+    core-state-quiescent-p core-op-allowed-during-ckpt-p core-state-register-struct core-state-drop-struct
     core-profile-allows-struct-p core-profile-allows-seg-p core-structs-supported-p core-segs-supported-p
     patch-manifest-structs patch-manifest-ckpt core-fail-out core-ok-out)
 
@@ -61,6 +66,23 @@
     (group-id i64)
     (is-group bool))
 
+  ;; R2 extension state: host-mapped flags, single in-flight chunked load parts, pre-replay SearchDefs, and active ckpt.
+  (struct R2ExtState
+    (loaded-mapped (map str bool))
+    (chunk-name str)
+    (chunk-parts (list str))
+    (chunk-bytes i64)
+    (open-search-defs (list pr/Mv))
+    (ckpt-active bool)
+    (ckpt-out-segs (map str str))
+    (ckpt-attached-ext (map str ext-bytes))
+    (ckpt-attached-mapped (map str bool))
+    (ckpt-rebased-snap (? en/DbSnap)))
+
+  ;; Empty R2 extension state.
+  (def r2-ext-empty () -> R2ExtState
+    (make-r2extstate (map) "" nil 0 nil nil (map) (map) (map) nil))
+
   ;; Complete pure state held behind one database handle (polymorphic over sync replica r and sync manager m).
   (struct (CoreState r m)
     (profile i64)
@@ -85,7 +107,7 @@
     (has-more-obsolete bool)
     (obsolete-files (list str))
     (pending-suspects (list (pair i64 str)))
-    (loaded-segs (map str str))
+    (loaded-segs (map str ext-bytes))
     (loaded-logs (map str str))
     (loaded-bytes i64)
     (load-verified bool)
@@ -99,7 +121,8 @@
     (decode-budget i64)
     (last-staged-lsn i64)
     (last-published-ops (list cd/WriteOp))
-    (last-dropped-pks (list (pair i64 i64))))
+    (last-dropped-pks (list (pair i64 i64)))
+    (r2 R2ExtState))
 
   ;; Output of executing one ADMQ step: updated state, encoded ADMR bytes, and poison flag.
   (struct (StepOut s)
@@ -112,7 +135,7 @@
     (let* ((lv0 (match (lv/live-empty (lv/LIVE-DEFAULT-SUBS)) ((res/Ok r0) r0) ((res/Err _) (error "live-empty"))))
            (bud (if (fx< decode-budget (pr/ADMP-VALUE-CHARGE)) (pr/ADMP-MAX-HEAP-BYTES) decode-budget)))
       (make-corestate profile 0 (PHASE-UNINIT) nil lv0 init-rep init-rep init-mgr 0 0 -1 nil nil nil nil 0 0 0 0
-                      nil nil nil (map) (map) 0 nil (map) 0 nil nil nil (map) (map) bud 0 nil nil)))
+                      nil nil nil (map) (map) 0 nil (map) 0 nil nil nil (map) (map) bud 0 nil nil (r2-ext-empty))))
 
   ;; Return a copy of st with updated Engine.
   (def (core-state-with-eng r m) ((st (CoreState r m)) (eng (? en/Engine))) -> (CoreState r m)
@@ -128,7 +151,7 @@
                     (corestate-active-structs st) (corestate-active-reg-seg st) (corestate-pending-reg-seg st)
                     (corestate-staged-tids st) (corestate-sub-specs st)
                     (corestate-decode-budget st) (corestate-last-staged-lsn st) (corestate-last-published-ops st)
-                    (corestate-last-dropped-pks st)))
+                    (corestate-last-dropped-pks st) (corestate-r2 st)))
 
   ;; Return a copy of st with updated LiveRegistry and sub-specs map.
   (def (core-state-with-live r m) ((st (CoreState r m)) (reg lv/LiveRegistry) (specs (map i64 pr/Mv))) -> (CoreState r m)
@@ -143,7 +166,7 @@
                     (corestate-cut-tbls st) (corestate-open-end-gen st) (corestate-active-structs st)
                     (corestate-active-reg-seg st) (corestate-pending-reg-seg st)
                     (corestate-staged-tids st) specs (corestate-decode-budget st) (corestate-last-staged-lsn st)
-                    (corestate-last-published-ops st) (corestate-last-dropped-pks st)))
+                    (corestate-last-published-ops st) (corestate-last-dropped-pks st) (corestate-r2 st)))
 
   ;; Return a copy of st with updated sync-rep, staged-sync-rep, and sync-mgr.
   (def (core-state-with-sync r m) ((st (CoreState r m)) (rep r) (srep r) (mgr m)) -> (CoreState r m)
@@ -158,7 +181,7 @@
                     (corestate-open-end-gen st) (corestate-active-structs st) (corestate-active-reg-seg st)
                     (corestate-pending-reg-seg st) (corestate-staged-tids st)
                     (corestate-sub-specs st) (corestate-decode-budget st) (corestate-last-staged-lsn st)
-                    (corestate-last-published-ops st) (corestate-last-dropped-pks st)))
+                    (corestate-last-published-ops st) (corestate-last-dropped-pks st) (corestate-r2 st)))
 
   ;; Return a copy of st with updated Engine, active-reg-seg, and pending-reg-seg (tracks ADRG across checkpoints/rotations).
   (def (core-state-with-reg-segs r m) ((st (CoreState r m)) (eng (? en/Engine)) (act (? sg/SegEntry))
@@ -174,7 +197,23 @@
                     (corestate-load-verified st) (corestate-cut-tbls st) (corestate-open-end-gen st)
                     (corestate-active-structs st) act pend (corestate-staged-tids st) (corestate-sub-specs st)
                     (corestate-decode-budget st) (corestate-last-staged-lsn st) (corestate-last-published-ops st)
-                    (corestate-last-dropped-pks st)))
+                    (corestate-last-dropped-pks st) (corestate-r2 st)))
+
+  ;; Return a copy of st with updated R2ExtState.
+  (def (core-state-with-r2 r m) ((st (CoreState r m)) (r2 R2ExtState)) -> (CoreState r m)
+    (make-corestate (corestate-profile st) (corestate-handle-id st) (corestate-phase st) (corestate-eng st)
+                    (corestate-live st) (corestate-sync-rep st) (corestate-staged-sync-rep st)
+                    (corestate-sync-mgr st) (corestate-pending-group-lsn st) (corestate-pending-flush-lsn st)
+                    (corestate-sel-slot st) (corestate-sel-manifest st) (corestate-require-writable st)
+                    (corestate-read-only-req st) (corestate-dur-degraded st) (corestate-open-free-bytes st)
+                    (corestate-gc-headroom st) (corestate-max-seen-log-seq st) (corestate-max-seen-ckpt-id st)
+                    (corestate-has-more-obsolete st) (corestate-obsolete-files st) (corestate-pending-suspects st)
+                    (corestate-loaded-segs st) (corestate-loaded-logs st) (corestate-loaded-bytes st)
+                    (corestate-load-verified st) (corestate-cut-tbls st) (corestate-open-end-gen st)
+                    (corestate-active-structs st) (corestate-active-reg-seg st) (corestate-pending-reg-seg st)
+                    (corestate-staged-tids st) (corestate-sub-specs st)
+                    (corestate-decode-budget st) (corestate-last-staged-lsn st) (corestate-last-published-ops st)
+                    (corestate-last-dropped-pks st) r2))
 
   ;; Return a copy of st with updated active-structs list.
   (def- (core-state-with-structs r m) ((st (CoreState r m)) (structs (list sg/StructEntry))) -> (CoreState r m)
@@ -190,7 +229,7 @@
                     (corestate-active-reg-seg st) (corestate-pending-reg-seg st)
                     (corestate-staged-tids st) (corestate-sub-specs st) (corestate-decode-budget st)
                     (corestate-last-staged-lsn st) (corestate-last-published-ops st)
-                    (corestate-last-dropped-pks st)))
+                    (corestate-last-dropped-pks st) (corestate-r2 st)))
 
   ;; Update READY-phase engine, live registry, sync state, flush/group LSNs, staged map, and ephemeral step metadata.
   (def (core-state-with-ready-step r m) ((st (CoreState r m)) (eng (? en/Engine)) (reg lv/LiveRegistry)
@@ -204,7 +243,7 @@
                     (corestate-max-seen-ckpt-id st) (corestate-has-more-obsolete st) (corestate-obsolete-files st)
                     nil (map) (map) 0 nil (map) 0 (corestate-active-structs st) (corestate-active-reg-seg st)
                     (corestate-pending-reg-seg st) stm (corestate-sub-specs st) (corestate-decode-budget st)
-                    last-lsn ops drops))
+                    last-lsn ops drops (corestate-r2 st)))
 
   ;; Update held pending-flush-lsn on a READY CoreState via core-state-with-ready-step (resets ephemeral open/step fields).
   (def (core-state-with-pending-flush r m) ((st (CoreState r m)) (npfl i64)) -> (CoreState r m)
@@ -229,7 +268,7 @@
                       (corestate-load-verified st) (corestate-cut-tbls st) (corestate-open-end-gen st)
                       (corestate-active-structs st) (corestate-active-reg-seg st) (corestate-pending-reg-seg st)
                       (corestate-staged-tids st) (corestate-sub-specs st)
-                      (corestate-decode-budget st) 0 nil nil)))
+                      (corestate-decode-budget st) 0 nil nil (corestate-r2 st))))
 
   ;; Return a copy of st with live subscriptions referencing struct-id invalidated at pub-lsn.
   (def (core-state-invalidate-struct r m) ((st (CoreState r m)) (struct-id i64)) -> (CoreState r m)
@@ -247,18 +286,34 @@
                     (corestate-max-seen-log-seq st) (corestate-max-seen-ckpt-id st) nil
                     (corestate-obsolete-files st) nil (map) (map) 0 nil (map) 0 (corestate-active-structs st)
                     (corestate-active-reg-seg st) nil
-                    (map) (corestate-sub-specs st) (corestate-decode-budget st) 0 nil nil))
+                    (map) (corestate-sub-specs st) (corestate-decode-budget st) 0 nil nil (r2-ext-empty)))
 
-  ;; True iff handle is READY, writable, has no staged transactions, and durable frontier equals published LSN.
+  ;; True iff handle is READY, writable, has no staged transactions, no active checkpoint, and durable == published.
   (def (core-state-quiescent-p r m) ((st (CoreState r m))) -> bool
     (let ((eng (corestate-eng st)))
       (and (fx= (corestate-phase st) (PHASE-READY))
            (not (null eng))
            (not (en/engine-read-only eng))
            (not (en/engine-poisoned eng))
+           (not (r2extstate-ckpt-active (corestate-r2 st)))
            (null (map-keys (corestate-staged-tids st)))
            (or (fx= (en/engine-dur-mode eng) (sg/DUR-MODE-NONE))
                (fx= (en/engine-published-lsn eng) (en/engine-durable-frontier eng))))))
+
+  ;; Single outer active-checkpoint gate evaluated BEFORE any profile-specific dispatch (Design sections 6.2 & 6.3).
+  ;; Permits only checkpoint lifecycle ops and read-only queries while a streamed checkpoint attempt is active.
+  (def core-op-allowed-during-ckpt-p ((op i64) (body pr/Mv)) -> bool
+    (cond
+      ((or (fx= op (pr/OP-STATS)) (fx= op (pr/OP-POLL))
+           (fx= op (pr/OP-GET)) (fx= op (pr/OP-QUERY)) (fx= op (pr/OP-SEARCH)) (fx= op (pr/OP-VECTOR-SEARCH))
+           (fx= op (pr/OP-WRITTEN)) (fx= op (pr/OP-MANIFEST-PUBLISHED)) (fx= op (pr/OP-MANIFEST-FAILED))
+           (fx= op (pr/OP-CHECKPOINT-READ-CHUNK)) (fx= op (pr/OP-CHECKPOINT-ATTACH-EXT)))
+       t)
+      ((fx= op (pr/OP-MAINTAIN))
+       (let* ((xs (sc/mv-as-list body))
+              (act (if (and (not (null xs)) (fx>= (vec-len xs) 1)) (sc/mv-as-int (vec-ref xs 0)) nil)))
+         (and (not (null act)) (fx>= act 3) (fx<= act 5))))
+      (t nil)))
 
   ;; True iff xs contains a StructEntry with matching id and DIFFERENT kind (prevents cross-kind ID collision!).
   (def- struct-id-other-kind-p ((xs (list sg/StructEntry)) (id i64) (kind i64)) -> bool

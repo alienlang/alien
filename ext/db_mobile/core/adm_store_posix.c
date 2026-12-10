@@ -32,6 +32,7 @@
 #include <stdlib.h>
 #include <string.h>
 #include <sys/file.h>
+#include <sys/mman.h>
 #include <sys/stat.h>
 #include <sys/statvfs.h>
 #include <sys/types.h>
@@ -45,8 +46,8 @@
 #ifndef O_CLOEXEC
 #define O_CLOEXEC 0
 #endif
-#ifndef O_NOFOLLOW
-#define O_NOFOLLOW 0
+#if !defined(O_NOFOLLOW) || (O_NOFOLLOW == 0)
+#error "AlienDB Mobile POSIX mmap target requires real O_NOFOLLOW != 0"
 #endif
 
 /* Portable non-Apple stubs for adm_apple_hooks.h (Apple builds link adm_apple_hooks.m). */
@@ -759,6 +760,25 @@ bool adm_store_is_intent_quarantined(AdmStore *store, const char *enc_name, cons
     }
     pthread_mutex_lock(&store->mu);
     bool r = is_quar(store->intent_quar, store->intent_quar_overflow, enc_name, ed_id);
+    pthread_mutex_unlock(&store->mu);
+    return r;
+}
+
+void adm_store_mark_unmap_quarantine(AdmStore *store, const char *enc_name, const char *ed_id) {
+    if (store == NULL || enc_name == NULL || ed_id == NULL) {
+        return;
+    }
+    pthread_mutex_lock(&store->mu);
+    mark_quar(store->unmap_quar, &store->unmap_quar_overflow, enc_name, ed_id);
+    pthread_mutex_unlock(&store->mu);
+}
+
+bool adm_store_is_unmap_quarantined(AdmStore *store, const char *enc_name, const char *ed_id) {
+    if (store == NULL || enc_name == NULL || ed_id == NULL) {
+        return true;
+    }
+    pthread_mutex_lock(&store->mu);
+    bool r = is_quar(store->unmap_quar, store->unmap_quar_overflow, enc_name, ed_id);
     pthread_mutex_unlock(&store->mu);
     return r;
 }
@@ -1951,6 +1971,11 @@ AdmStatus adm_store_open_edition(AdmStore *store, const char *raw_name, const Ad
     }
     if (non_garbage_cnt == 0u) {
         for (size_t i = 0; i < ed_cnt; i++) {
+            const char *eid = (strncmp(ed_dirs[i], "ed-", 3u) == 0) ? (ed_dirs[i] + 3u) : ed_dirs[i];
+            if (adm_store_is_unmap_quarantined(store, enc_name, eid)) {
+                st = ADM_ERR_IO;
+                goto fail;
+            }
             (void)remove_garbage_edition(store, out->name_fd, ed_dirs[i]);
         }
         st = ADM_ERR_NOT_FOUND;
@@ -1959,6 +1984,13 @@ AdmStatus adm_store_open_edition(AdmStore *store, const char *raw_name, const Ad
 
     const AdmEdClass *ed = &classes[non_garbage_idx];
     const char *ed_dir = ed_dirs[non_garbage_idx];
+    {
+        const char *eid = (strncmp(ed_dir, "ed-", 3u) == 0) ? (ed_dir + 3u) : ed_dir;
+        if (adm_store_is_unmap_quarantined(store, enc_name, eid)) {
+            st = ADM_ERR_IO;
+            goto fail;
+        }
+    }
     if (ed->state == ADM_ED_UNREADABLE_META) {
         st = ADM_ERR_PERSIST_FAILED;
         goto fail;
@@ -2356,6 +2388,59 @@ AdmStatus adm_store_handle_read_file(AdmStoreHandle *h, const char *fname, uint6
     return ADM_OK;
 }
 
+AdmStatus adm_store_handle_mmap_segment(AdmStoreHandle *h, const char *fname, uint64_t expected_len,
+                                        int seg_kind, void **out_base, size_t *out_len) {
+    if (h == NULL || h->ed_fd < 0 || fname == NULL || out_base == NULL || out_len == NULL ||
+        !adm_engine_file_name_valid(fname)) {
+        return ADM_ERR_BAD_ARG;
+    }
+    *out_base = NULL;
+    *out_len = 0u;
+    if (expected_len < ADM_ADMS_MIN_BYTES || expected_len > ADM_ADMS_MAX_FILE_BYTES) {
+        return ADM_ERR_CORRUPT;
+    }
+    /* Account for 1 transient FD against the 23-FD budget (6 pinned + 16 LRU + 1 transient). */
+    if (adm_store_handle_open_fd_count(h) >= 23u) {
+        return ADM_ERR_CAPACITY_EXCEEDED;
+    }
+    int fd = openat(h->ed_fd, fname, O_RDONLY | O_CLOEXEC | O_NOFOLLOW | O_NONBLOCK);
+    if (fd < 0) {
+        if (errno == ENOENT) {
+            return ADM_ERR_NOT_FOUND;
+        }
+        if (errno == ELOOP || errno == ENXIO) {
+            return ADM_ERR_CORRUPT;
+        }
+        return ADM_ERR_IO;
+    }
+    struct stat st;
+    if (fstat(fd, &st) < 0) {
+        (void)close(fd);
+        return ADM_ERR_IO;
+    }
+    if (!S_ISREG(st.st_mode) || st.st_size < (off_t)ADM_ADMS_MIN_BYTES ||
+        (uint64_t)st.st_size > ADM_ADMS_MAX_FILE_BYTES || (uint64_t)st.st_size != expected_len) {
+        (void)close(fd);
+        return ADM_ERR_CORRUPT;
+    }
+    size_t map_len = (size_t)st.st_size;
+    void *base = mmap(NULL, map_len, PROT_READ, MAP_PRIVATE, fd, 0);
+    int saved_errno = errno;
+    /* Close fd immediately so mapped segments retain 0 FDs against the 23-FD budget. */
+    (void)close(fd);
+    if (base == MAP_FAILED) {
+        return (saved_errno == ENOMEM) ? ADM_ERR_CAPACITY_EXCEEDED : ADM_ERR_IO;
+    }
+#if defined(MADV_RANDOM) && defined(MADV_NORMAL)
+    (void)madvise(base, map_len, (seg_kind == ADM_SEG_KIND_ROWS) ? MADV_RANDOM : MADV_NORMAL);
+#else
+    (void)seg_kind;
+#endif
+    *out_base = base;
+    *out_len = map_len;
+    return ADM_OK;
+}
+
 AdmStatus adm_store_handle_file_size(AdmStoreHandle *h, const char *fname, uint64_t *out_size) {
     if (h == NULL || fname == NULL || out_size == NULL || !adm_engine_file_name_valid(fname)) {
         return ADM_ERR_BAD_ARG;
@@ -2663,6 +2748,26 @@ AdmStatus adm_store_handle_flush_file(AdmStoreHandle *h, const char *fname) {
     return ADM_OK;
 }
 
+AdmStatus adm_store_handle_close_file(AdmStoreHandle *h, const char *fname) {
+    if (h == NULL || fname == NULL || !adm_engine_file_name_valid(fname)) {
+        return ADM_ERR_BAD_ARG;
+    }
+    for (size_t i = 0; i < ADM_HANDLE_CACHE_CAP; i++) {
+        if (h->cache[i].used && strcmp(h->cache[i].name, fname) == 0) {
+            if (h->cache[i].fd >= 0) {
+                (void)close(h->cache[i].fd);
+            }
+            h->cache[i].used = false;
+            h->cache[i].fd = -1;
+            h->cache[i].writable = false;
+            h->cache[i].dirty = false;
+            h->cache[i].name[0] = '\0';
+        }
+    }
+    early_flush_retire(h, fname);
+    return ADM_OK;
+}
+
 AdmStatus adm_store_handle_write_manifest_slot(AdmStoreHandle *h, int slot_idx,
                                                const uint8_t *slot_bytes, size_t len) {
     if (h == NULL || (slot_idx != 0 && slot_idx != 1) || slot_bytes == NULL || len != ADM_ADMN_SLOT_BYTES) {
@@ -2899,6 +3004,14 @@ AdmStatus adm_store_destroy_name(AdmStore *store, const char *raw_name) {
     if (ed_cnt == 0u) {
         st = ADM_OK;
         goto out;
+    }
+    /* Refuse destruction if any edition under this name is unmap-quarantined (Sol #4, under name lock + flock). */
+    for (size_t i = 0; i < ed_cnt; i++) {
+        const char *eid = (strncmp(ed_dirs[i], "ed-", 3u) == 0) ? (ed_dirs[i] + 3u) : ed_dirs[i];
+        if (adm_store_is_unmap_quarantined(store, enc_name, eid)) {
+            st = ADM_ERR_IO;
+            goto out;
+        }
     }
 
     AdmEdClass classes[64];

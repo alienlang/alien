@@ -58,6 +58,8 @@ export const OP = Object.freeze({
   OPEN_END: 6,
   STATS: 7,
   POLL: 8,
+  LOAD_CHUNK: 9,
+  OPEN_DEFS: 10,
   WRITE: 16,
   NEW_ID: 17,
   GET: 18,
@@ -79,6 +81,8 @@ export const OP = Object.freeze({
   MANIFEST_PUBLISHED: 68,
   MANIFEST_FAILED: 69,
   MAINTAIN: 70,
+  CHECKPOINT_READ_CHUNK: 71,
+  CHECKPOINT_ATTACH_EXT: 72,
 });
 
 export const STATUS = Object.freeze({
@@ -95,6 +99,7 @@ export const STATUS = Object.freeze({
   UNKNOWN_OP: 910,
   DUPLICATE_KEY: 911,
   NOT_FOUND: 912,
+  BUSY: 913,
 });
 
 export const ABI_ERR = Object.freeze({
@@ -130,6 +135,7 @@ export function errorCodeFromStatus(status) {
   if (status === STATUS.HANDLE_POISONED) return 'handle-poisoned';
   if (status === STATUS.DUPLICATE_KEY) return 'duplicate-key';
   if (status === STATUS.NOT_FOUND) return 'not-found';
+  if (status === STATUS.BUSY) return 'busy';
   // Engine errors (100 + eng-err-code from lib/db_mobile/engine.aln:86-91)
   if (status === 101) return 'bad-argument';
   if (status === 102) return 'schema-error';

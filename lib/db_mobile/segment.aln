@@ -4,7 +4,7 @@
 (module db_mobile.segment
   (export ADMN-VERSION ADMN-SLOT-BYTES ADMN-HEADER-BYTES ADMN-TRAILER-BYTES ADMN-MAX-STRUCTS ADMN-MAX-SEGS
     ADMN-MAX-LOGS ADMN-STRUCT-BYTES ADMN-SEG-BYTES ADMN-LOG-BYTES
-    ADMS-VERSION ADMS-HEADER-BYTES ADMS-TRAILER-BYTES ADMS-MIN-BYTES ADMS-MAX-PAYLOAD-BYTES
+    ADMS-VERSION ADMS-HEADER-BYTES ADMS-TRAILER-BYTES ADMS-MIN-BYTES ADMS-MAX-PAYLOAD-BYTES ADMS-MAX-FILE-BYTES
     DUR-MODE-NONE DUR-MODE-NORMAL DUR-MODE-FULL DUR-CLASS-NONE DUR-CLASS-TERM DUR-CLASS-POWER
     STRUCT-KIND-INDEX STRUCT-KIND-SEARCH STRUCT-KIND-VECTOR
     SEG-KIND-GENESIS SEG-KIND-ROWS SEG-KIND-REGISTERS SEG-KIND-SEARCH SEG-KIND-SEARCH-DEL SEG-KIND-VECTOR
@@ -21,12 +21,13 @@
     SegHeader make-segheader segheader-kind segheader-schema-fp segheader-schema-version segheader-owner-id
     segheader-def-version segheader-cut-lsn segheader-payload-len segheader-checkpoint-id
     Segment make-segment segment-header segment-payload
+    SegmentExt make-segmentext segmentext-header segmentext-payload
     SegErr SegBadLength SegBadMagic SegBadVersion SegBadCrc SegBadHeader SegBadDurability SegBadCounts
     SegBadPadding SegBadStruct SegBadSeg SegBadLog SegNoGenesis SegActiveLogMissing SegDupEntry SegNoValidSlot
     SegSlotConflict SegPayloadTooLarge seg-err-msg seg-err-code
     durability-valid-p seg-filename-valid-p log-filename-valid-p
     admn-structurally-valid-p admn-slot-header admn-encode admn-decode admn-select
-    adms-encode adms-header-decode adms-decode)
+    adms-encode adms-header-decode adms-decode adms-header-decode-ext adms-decode-ext)
 
   (import result :as res)
 
@@ -55,6 +56,7 @@
   (def ADMS-TRAILER-BYTES () -> i64 4)
   (def ADMS-MIN-BYTES () -> i64 84)
   (def ADMS-MAX-PAYLOAD-BYTES () -> i64 67108864)
+  (def ADMS-MAX-FILE-BYTES () -> i64 67108948)
 
   ;; Durability mode and class tags (fixed at ADMN header offsets 16 and 17).
   (def DUR-MODE-NONE () -> i64 0)
@@ -120,6 +122,9 @@
 
   ;; Complete decoded ADMS v1 segment (header + validated payload slice).
   (struct Segment (header SegHeader) (payload str))
+
+  ;; Complete decoded ADMS v1 segment with zero-copy ext-bytes payload view.
+  (struct SegmentExt (header SegHeader) (payload ext-bytes))
 
   ;; Typed errors with constant messages and stable integer codes (1..17).
   (data SegErr
@@ -658,4 +663,43 @@
              (cond
                ((not (fx= n want)) (res/Err (SegBadLength)))
                ((not (fx= (bytes-crc32c raw 0 (fx- n 4)) (bytes-u32-at raw (fx- n 4)))) (res/Err (SegBadCrc)))
-               (t (res/Ok (make-segment hdr (sub raw (ADMS-HEADER-BYTES) (fx- n 4)))))))))))))
+               (t (res/Ok (make-segment hdr (sub raw (ADMS-HEADER-BYTES) (fx- n 4))))))))))))
+
+  ;; Decode an unsigned 60-bit little-endian integer at off in an ext-bytes view, returning -1 if top 4 bits nonzero.
+  (def- read-u60-ext ((raw ext-bytes) (off i64)) -> i64
+    (let* ((lo (ext-bytes-u32-at raw off))
+           (hi (ext-bytes-u32-at raw (fx+ off 4))))
+      (if (not (fx= (fxand hi 4026531840) 0)) -1 (fxor lo (fxshl hi 32)))))
+
+  ;; True iff every byte of ext-bytes raw[i..end) is 0x00.
+  (def- all-zero-ext-p ((raw ext-bytes) (i i64) (end i64)) -> bool
+    (or (fx>= i end) (and (fx= (ext-bytes-u8-at raw i) 0) (all-zero-ext-p raw (fx+ i 1) end))))
+
+  ;; Decode and validate only the 80-byte ADMS v1 header directly from an ext-bytes view (zero full-segment copy).
+  (def adms-header-decode-ext ((raw ext-bytes)) -> (res/Result SegHeader SegErr)
+    (cond
+      ((fx< (ext-bytes-len raw) (ADMS-HEADER-BYTES)) (res/Err (SegBadLength)))
+      ((not (ext-bytes-eq-str-at raw 0 "ADMS")) (res/Err (SegBadMagic)))
+      ((not (fx= (ext-bytes-u32-at raw 4) (ADMS-VERSION))) (res/Err (SegBadVersion)))
+      ((not (all-zero-ext-p raw 9 12)) (res/Err (SegBadPadding)))
+      (t (let* ((h (make-segheader (ext-bytes-u8-at raw 8) (ext-bytes-to-str raw 12 32) (ext-bytes-u32-at raw 44)
+                                   (ext-bytes-u32-at raw 48) (ext-bytes-u32-at raw 52) (read-u60-ext raw 56)
+                                   (read-u60-ext raw 64) (read-u60-ext raw 72)))
+                (verr (validate-seg-header h)))
+           (if (not (null verr)) (res/Err verr) (res/Ok h))))))
+
+  ;; Decode and validate a complete ADMS v1 segment in place over ext-bytes, returning a zero-copy payload slice.
+  (def adms-decode-ext ((raw ext-bytes)) -> (res/Result SegmentExt SegErr)
+    (let ((n (ext-bytes-len raw)))
+      (if (fx< n (ADMS-MIN-BYTES))
+        (res/Err (SegBadLength))
+        (match (adms-header-decode-ext raw)
+          ((res/Err e) (res/Err e))
+          ((res/Ok hdr)
+           (let ((want (fx+ (ADMS-MIN-BYTES) (segheader-payload-len hdr))))
+             (cond
+               ((not (fx= n want)) (res/Err (SegBadLength)))
+               ((not (fx= (ext-bytes-crc32c 0 raw 0 (fx- n 4)) (ext-bytes-u32-at raw (fx- n 4))))
+                (res/Err (SegBadCrc)))
+               (t (res/Ok (make-segmentext hdr (ext-bytes-slice raw (ADMS-HEADER-BYTES)
+                                                                (segheader-payload-len hdr)))))))))))))

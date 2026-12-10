@@ -293,7 +293,12 @@ class WorkerTransport {
       if (cmd === 'search') return await this._host.search(args.dbId, args.req);
       if (cmd === 'vectorSearch') return await this._host.vectorSearch(args.dbId, args.req);
       if (cmd === 'maintain') return await this._host.maintain(args.dbId, args.args);
-      if (cmd === 'maintainCheckpoint') return await this._host.maintainCheckpoint(args.dbId);
+      if (cmd === 'maintainCheckpoint') {
+        return await this._host.maintainCheckpoint(args.dbId, { cancelToken: args.cancelToken });
+      }
+      if (cmd === 'cancelCheckpoint') {
+        return this._host.cancelCheckpoint(args.dbId, args.cancelToken);
+      }
       if (cmd === 'syncCreateGroup') return await this._host.syncCreateGroup(args.dbId, args.groupId);
       if (cmd === 'syncJoin') return await this._host.syncJoin(args.dbId, args.groupId);
       if (cmd === 'syncPass') {
@@ -315,6 +320,21 @@ class WorkerTransport {
       this._pending.set(id, { resolve, reject });
       this._port.postMessage({ id, cmd, args });
     });
+  }
+
+  /** Allocate a monotonic client-side token (used for out-of-band AbortSignal checkpoint cancellation). */
+  nextToken() {
+    return this._nextRpcId++;
+  }
+
+  /** Post an out-of-band cancel-checkpoint control message bypassing _enqueue (Design §6.2). */
+  postCancelCheckpoint(dbId, cancelToken) {
+    if (this._terminated) return;
+    if (this._host) {
+      this._host.cancelCheckpoint(dbId, cancelToken);
+      return;
+    }
+    this._port.postMessage({ type: 'cancel-checkpoint', dbId, cancelToken });
   }
 
   subscribeStream(dbId, spec, observer) {
@@ -514,8 +534,31 @@ export class AlienDBMobile {
     return await this._transport.call('maintain', { dbId: this._dbId, args });
   }
 
-  async maintainCheckpoint() {
-    return await this._transport.call('maintainCheckpoint', { dbId: this._dbId });
+  /**
+   * Run a durable checkpoint with optional standard Web `AbortSignal` cancellation (Design §6.2).
+   * Rejects locally before posting any RPC or calling `_host` when `signal?.aborted` is already true.
+   */
+  async maintainCheckpoint(options = {}) {
+    const signal = options?.signal ?? null;
+    if (signal && signal.aborted) {
+      throw new AlienDBError('aborted', 'checkpoint aborted before dispatch');
+    }
+    const cancelToken = this._transport.nextToken();
+    const onAbort = signal
+      ? () => {
+          this._transport.postCancelCheckpoint(this._dbId, cancelToken);
+        }
+      : null;
+    if (signal && onAbort) {
+      signal.addEventListener('abort', onAbort, { once: true });
+    }
+    try {
+      return await this._transport.call('maintainCheckpoint', { dbId: this._dbId, cancelToken });
+    } finally {
+      if (signal && onAbort) {
+        signal.removeEventListener('abort', onAbort);
+      }
+    }
   }
 
   async syncCreateGroup(groupId) {
