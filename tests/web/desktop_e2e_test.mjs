@@ -1592,6 +1592,7 @@ async function runInteractiveJourney(browser, baseUrl, label, viewport, deviceSc
   // 1. Boot locked (lock_state === 0), exact 1:1 DPR view qualified, no mutating test harness helpers!
   const step1 = await page.evaluate(() => ({
     prodMut: typeof window.__ALIEN_DESKTOP_HOST__.unlockFixture,
+    prodAttackLab: typeof window.__ALIEN_DESKTOP_HOST__.runAttackLabAll,
     boot: window.__ALIEN_DESKTOP_HOST__.getBoot(),
     status: window.__ALIEN_DESKTOP_HOST__.getStatus(),
     locked: window.__ALIEN_DESKTOP_HOST__.getLocked(),
@@ -1600,12 +1601,27 @@ async function runInteractiveJourney(browser, baseUrl, label, viewport, deviceSc
     canvasData: document.getElementById('desktop-canvas').toDataURL(),
   }));
   assert.equal(step1.prodMut, 'undefined', `${label}: production page must not expose mutating test harness`);
+  assert.equal(step1.prodAttackLab, 'undefined', `${label}: production page must not expose runAttackLabAll without ?test_harness=1`);
   assert.equal(step1.boot.ok, true);
   assert.equal(step1.boot.aosd1_digest, EXPECTED_AOSD1);
   assert.equal(step1.status.lock_state, 0, `${label}: must boot lock_state === 0`);
   assert.equal(step1.locked, true);
   assert.equal(step1.frameClass, 'lock');
   assert.equal(step1.qualified, true, `${label}: canvas MUST qualify exact 1:1 device pixels`);
+
+  // Clicking Attack Lab or V16 HTML5 while locked MUST fail closed (drawers remain hidden).
+  await page.click('#btn-attack-lab');
+  await page.click('#btn-browser-v16');
+  const lockedDrawers = await page.evaluate(() => ({
+    atkHidden: document.getElementById('attack-lab-panel').hidden,
+    v16Hidden: document.getElementById('browser-v16-panel').hidden,
+    atkExp: document.getElementById('btn-attack-lab').getAttribute('aria-expanded'),
+    v16Exp: document.getElementById('btn-browser-v16').getAttribute('aria-expanded'),
+  }));
+  assert.equal(lockedDrawers.atkHidden, true, `${label}: Attack Lab drawer must not open while locked`);
+  assert.equal(lockedDrawers.v16Hidden, true, `${label}: V16 drawer must not open while locked`);
+  assert.equal(lockedDrawers.atkExp, 'false');
+  assert.equal(lockedDrawers.v16Exp, 'false');
   if (isDesktop) await maybeShot(page, 'desktop_locked.png');
 
   // 2. Type passphrase into real DOM input & click Unlock -> honest 2-step neutral handoff -> lock_state === 1!
@@ -1799,19 +1815,56 @@ async function runInteractiveJourney(browser, baseUrl, label, viewport, deviceSc
   assert.equal(afterSynthSak.locked, false, `${label}: synthetic #btn-lock-sak click must NOT lock desktop`);
   assert.equal(afterSynthSak.ov, 'none', `${label}: synthetic #btn-launcher click must NOT open launcher`);
 
-  // 9. Real trusted DOM SAK click (#btn-lock-sak) -> kernel completes SAK lock fence (3 -> 2), extinguishes CAM pill, repaints!
+  // 8b. Docked drawers (#attack-lab-panel and #browser-v16-panel) MUST have ZERO bounding-box overlap
+  // with #desktop-canvas and preserve 1:1 DPR qualification; SAK lock MUST auto-hide both drawers!
+  const checkDrawerNoOverlap = async (panelId) => page.evaluate((pid) => {
+    const c = document.getElementById('desktop-canvas').getBoundingClientRect();
+    const p = document.getElementById(pid).getBoundingClientRect();
+    const overlaps = c.left < p.right - 0.5 && c.right > p.left + 0.5 && c.top < p.bottom - 0.5 && c.bottom > p.top + 0.5;
+    return {
+      hidden: document.getElementById(pid).hidden,
+      overlaps,
+      qualified: window.__ALIEN_DESKTOP_HOST__.getViewQualified(),
+      c: { l: c.left, t: c.top, r: c.right, b: c.bottom },
+      p: { l: p.left, t: p.top, r: p.right, b: p.bottom },
+    };
+  }, panelId);
+
+  await page.click('#btn-attack-lab');
+  await page.waitForTimeout(100);
+  const atkBox = await checkDrawerNoOverlap('attack-lab-panel');
+  assert.equal(atkBox.hidden, false, `${label}: #attack-lab-panel must open when unlocked`);
+  assert.equal(atkBox.overlaps, false, `${label}: #attack-lab-panel MUST NOT overlap #desktop-canvas (c=${JSON.stringify(atkBox.c)}, p=${JSON.stringify(atkBox.p)})`);
+  assert.equal(atkBox.qualified, true, `${label}: canvas must stay 1:1 DPR qualified with #attack-lab-panel docked`);
+
+  await page.click('#btn-browser-v16');
+  await page.waitForTimeout(100);
+  const v16Box = await checkDrawerNoOverlap('browser-v16-panel');
+  assert.equal(v16Box.hidden, false, `${label}: #browser-v16-panel must open when unlocked`);
+  assert.equal(v16Box.overlaps, false, `${label}: #browser-v16-panel MUST NOT overlap #desktop-canvas (c=${JSON.stringify(v16Box.c)}, p=${JSON.stringify(v16Box.p)})`);
+  assert.equal(v16Box.qualified, true, `${label}: canvas must stay 1:1 DPR qualified with #browser-v16-panel docked`);
+
+  // 9. Real trusted DOM SAK click (#btn-lock-sak) -> kernel completes SAK lock fence (3 -> 2), extinguishes CAM pill, auto-hides drawers, repaints!
   await page.click('#btn-lock-sak');
   await page.waitForFunction(() => window.__ALIEN_DESKTOP_HOST__.getStatus().lock_state === 2, { timeout: 10000 });
   const step5 = await page.evaluate(() => ({
     status: window.__ALIEN_DESKTOP_HOST__.getStatus(),
     locked: window.__ALIEN_DESKTOP_HOST__.getLocked(),
     frameClass: window.__ALIEN_DESKTOP_HOST__.getFrameClass(),
+    atkHidden: document.getElementById('attack-lab-panel').hidden,
+    v16Hidden: document.getElementById('browser-v16-panel').hidden,
+    atkExp: document.getElementById('btn-attack-lab').getAttribute('aria-expanded'),
+    v16Exp: document.getElementById('btn-browser-v16').getAttribute('aria-expanded'),
     canvasData: document.getElementById('desktop-canvas').toDataURL(),
   }));
   assert.equal(step5.status.lock_state, 2, `${label}: Sol H1 SAK lock fence must reach SESSION-LOCKED (2)`);
   assert.equal(Boolean(step5.status.cam_live), false, `${label}: SAK lock MUST extinguish red CAM indicator`);
   assert.equal(step5.locked, true);
   assert.equal(step5.frameClass, 'lock');
+  assert.equal(step5.atkHidden, true, `${label}: SAK lock MUST auto-hide #attack-lab-panel`);
+  assert.equal(step5.v16Hidden, true, `${label}: SAK lock MUST auto-hide #browser-v16-panel`);
+  assert.equal(step5.atkExp, 'false');
+  assert.equal(step5.v16Exp, 'false');
   assert.notEqual(step5.canvasData, step3Canvas, `${label}: SAK must repaint lock overlay`);
 
   // 10. R2 Finding 2 (Sol H1): Re-unlock after SAK lock -> returns cleanly to SESSION-UNLOCKED (1)!
@@ -3122,6 +3175,30 @@ async function testWave3ModularAppsUxAndPages() {
     fs.writeFileSync(idxPath, idxTampered);
     rePinFile('index.html', idxTampered);
     assert.notEqual(runCheck().status, 0, 'publish_pages --check-dir MUST reject external URLs even when hash-pinned');
+    fs.writeFileSync(idxPath, idxOrig);
+    restoreManifests();
+
+    // Negative 9: Comment-smuggled CSP in index.html (CSP wrapped in <!-- ... -->) -> MUST fail!
+    const idxCommentCsp = Buffer.from(
+      idxOrig.toString('utf8').replace(/<meta http-equiv="Content-Security-Policy"[^>]*>/i, (m) => `<!-- ${m} -->`),
+      'utf8',
+    );
+    fs.writeFileSync(idxPath, idxCommentCsp);
+    rePinFile('index.html', idxCommentCsp);
+    assert.notEqual(runCheck().status, 0, 'publish_pages --check-dir MUST reject comment-smuggled CSP in index.html');
+    fs.writeFileSync(idxPath, idxOrig);
+    restoreManifests();
+
+    // Negative 10: CSP meta tag placed AFTER a <script> tag -> MUST fail!
+    const idxLateCsp = Buffer.from(
+      idxOrig.toString('utf8').replace('<head>', '<head>\n  <script type="module" src="./desktop_host.mjs"></script>'),
+      'utf8',
+    );
+    fs.writeFileSync(idxPath, idxLateCsp);
+    rePinFile('index.html', idxLateCsp);
+    assert.notEqual(runCheck().status, 0, 'publish_pages --check-dir MUST reject CSP appearing after <script>');
+    fs.writeFileSync(idxPath, idxOrig);
+    restoreManifests();
   } finally {
     fs.rmSync(tmpPages, { recursive: true, force: true });
   }
@@ -3165,19 +3242,35 @@ async function testWave4AttackLabAndLazyBrowserV16() {
   assert.equal(booted.shim.browserV16.getState().loaded, false);
   assert.equal(booted.shim.browserV16.getState().fetchCount, 0);
 
-  // 12b. Live Interactive Security Attack Lab: all 5 attacks against the REAL Wasm32 kernel!
+  // 12b. Live Interactive Security Attack Lab: all 5 attacks against disposable isolated Wasm32 kernels!
+  // Must leave live kernel camera, browser URL, and gesture state 100% untouched!
   const shim = booted.shim;
   assert.equal(shim.unlockWithFixture('alien-demo-unlock', 1100).lock_state, 1);
   assert.equal(shim.launchApp('alien-pic').ok, true);
   assert.equal(shim.launchApp('alien-browser').ok, true);
   assert.equal(shim.launchApp('sec-inspector').ok, true);
+  // Activate live camera indicator on the live session before running Attack Lab.
+  const camBefore = shim.recomposeViewport(1280, 800, { camInd: true });
+  assert.equal(camBefore.ok, true);
+  assert.equal(shim.camLive, true);
+  const liveStatusBefore = shim.kernel.execHostCtrl({ op: 'host_status' });
+  const liveBrowserUrlBefore = shim.browserUrl;
+  const liveBrowserErrBefore = shim.browserError;
 
   assert.equal(ATTACK_SCENARIOS.length, 5);
-  const report = runAllAttackScenarios(shim);
+  const report = await runAllAttackScenarios(shim);
   assert.equal(report.total, 5);
   assert.equal(report.blockedCount, 5, `expected 5/5 blocked, got ${JSON.stringify(report.results)}`);
   assert.equal(report.allBlocked, true);
   assert.equal(report.stripOk, true);
+
+  // Verify live user session state is 100% untouched (non-mutating isolated Attack Lab)!
+  const liveStatusAfter = shim.kernel.execHostCtrl({ op: 'host_status' });
+  assert.equal(shim.camLive, true, 'Attack Lab MUST NOT stop live user camera');
+  assert.equal(Boolean(liveStatusAfter.cam_live), Boolean(liveStatusBefore.cam_live), 'Attack Lab MUST NOT mutate live kernel cam_live');
+  assert.equal(liveStatusAfter.submission_id, liveStatusBefore.submission_id, 'Attack Lab MUST NOT mutate live kernel submission_id');
+  assert.equal(shim.browserUrl, liveBrowserUrlBefore, 'Attack Lab MUST NOT mutate live browserUrl');
+  assert.equal(shim.browserError, liveBrowserErrBefore, 'Attack Lab MUST NOT mutate live browserError');
 
   const byId = Object.fromEntries(report.results.map((r) => [r.id, r]));
   assert.equal(byId['spoof-tcb-strip'].strip_digest_parity, true);
@@ -3185,14 +3278,18 @@ async function testWave4AttackLabAndLazyBrowserV16() {
   assert.equal(byId['rogue-camera-snap'].cam_off, true);
   assert.ok(byId['cross-domain-exfil'].provenance_rows > 0);
   assert.equal(byId['receipt-replay'].blocked, true);
+  assert.equal(byId['receipt-replay'].first_burn_ok, true, 'P8 scenario MUST execute a real first receipt burn (OK)');
+  assert.equal(byId['receipt-replay'].replay_blocked, true, 'P8 scenario MUST reject second replay of the burned receipt (ERR_STALE)');
+  assert.equal(byId['receipt-replay'].gesture_replay_blocked, true, 'P8 scenario MUST reject replay of a burned gesture token');
   assert.equal(byId['hostile-nav'].url_preserved, true);
   assert.equal(byId['hostile-nav'].kernel_replies.js.code, 'ERR_POLICY');
   assert.equal(byId['hostile-nav'].kernel_replies.net.status, 'ERR_PERM');
 
   // Verify single-scenario runner also works cleanly.
-  const single = runAttackScenario(shim, 'spoof-tcb-strip');
+  const single = await runAttackScenario(shim, 'spoof-tcb-strip');
   assert.equal(single.blocked, true);
   assert.equal(single.strip_ok, true);
+  assert.equal(single.strip_digest_parity, true);
 
   // 12c. Lazy-Loaded AlienBrowser V16 Engine: TabPolicy, tamper rejection, and real RGBA render!
   assert.equal(validateV16LabUrl(V16_LAB_URL).ok, true);
@@ -3228,6 +3325,23 @@ async function testWave4AttackLabAndLazyBrowserV16() {
     for (let i = 0; i < rr.rgba.length; i += 64) { if (rr.rgba[i] !== 0) nonZero++; }
     assert.ok(nonZero > 100, `V16 preset ${preset.id} produced blank RGBA output`);
   }
+
+  // Verify PresentationGate & qualifyView reject occluded panels (fail-closed).
+  const occludedView = {
+    visible: true, w: 512, h: 300, backingW: 512, backingH: 300, cssW: 512, cssH: 300,
+    dpr: 1, ox: 0, oy: 0, top: true, opener: false, inViewport: true, inStage: true,
+    identityTransform: true, panelOccluded: true,
+  };
+  assert.equal(qualifyView(occludedView), false, 'qualifyView MUST reject panelOccluded: true');
+  const occGate = new PresentationGate();
+  occGate.installAuthority(1, 'ordinary', []);
+  const occWr = occGate.tryWriteCut(
+    { authorityGen: 1, frameClass: 'ordinary', submissionId: 1, stripVerified: true, indicators: [] },
+    occludedView,
+    () => { throw new Error('must not write occluded frame'); },
+  );
+  assert.equal(occWr.written, false);
+  assert.equal(occWr.reason, 'PANEL_OCCLUDED');
 
   shim.destroy();
   console.log('[PASS] Group 12: Wave 4 Live Attack Lab (5/5 real-kernel denials + TCB strip parity) & Lazy AlienBrowser V16 Wasm32 Engine (0 cold fetch + SHA-256 tamper reject + 3 RGBA presets) OK');
