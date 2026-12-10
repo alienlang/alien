@@ -314,6 +314,302 @@
           (fx>= (s/index-of msg "device-side") 0)
           (fx>= (s/index-of msg "ERR_SESSION_POISONED") 0))))))
 
+;; Gate 1b: Pure-host config validation, host-vs-device plan parity, and PTX guard interpreter.
+
+;; Parses an unsigned hex digit string starting at index i into an i64.
+(def- parse-hex-go ((st str) (i i64) (n i64) (acc i64)) -> i64
+  (if (fx>= i n) acc
+    (let* ((c (byte st i))
+           (d (cond ((and (fx>= c 48) (fx<= c 57)) (fx- c 48))
+                    ((and (fx>= c 97) (fx<= c 102)) (fx- c 87))
+                    ((and (fx>= c 65) (fx<= c 70)) (fx- c 55))
+                    (t 0))))
+      (parse-hex-go st (fx+ i 1) n (fx+ (fxshl acc 4) d)))))
+
+;; Parses a PTX operand token (register name, decimal literal, or hex literal) against reg map.
+(def- ptx-val ((regs (map str i64)) (tok str)) -> i64
+  (let ((t1 (s/trim tok)))
+    (cond
+      ((and (fx> (len t1) 0) (fx= (byte t1 0) 37)) (map-get-or regs t1 0))
+      ((s/starts-with t1 "0x") (parse-hex-go t1 2 (len t1) 0))
+      (t (let ((v (s/parse-int-strict t1))) (if (null v) 0 v))))))
+
+;; Strips trailing punctuation (commas, semicolons, brackets) from a PTX token.
+(def- clean-tok ((tok str)) -> str
+  (let* ((t1 (s/trim tok))
+         (n (len t1))
+         (a (if (and (fx> n 0) (fx= (byte t1 0) 91)) 1 0))
+         (b (if (and (fx> n a) (or (fx= (byte t1 (fx- n 1)) 44) (fx= (byte t1 (fx- n 1)) 59))) (fx- n 1) n))
+         (c (if (and (fx> b a) (fx= (byte t1 (fx- b 1)) 93)) (fx- b 1) b)))
+    (sub t1 a c)))
+
+;; Splits a PTX line into semicolon-separated statements.
+(def- split-stmts ((lines (list str)) (acc (list str))) -> (list str)
+  (if (null lines) (reverse acc)
+    (let* ((ln (s/trim (car lines)))
+           (parts (if (or (fx= (len ln) 0) (s/starts-with ln "//")) nil (s/split-char ln ";"))))
+      (split-stmts (cdr lines) (rev-push-nonempty parts acc)))))
+
+;; Appends non-empty trimmed statements onto acc in reverse.
+(def- rev-push-nonempty ((xs (list str)) (acc (list str))) -> (list str)
+  (if (null xs) acc
+    (let ((t1 (s/trim (car xs))))
+      (rev-push-nonempty (cdr xs) (if (fx> (len t1) 0) (cons t1 acc) acc)))))
+
+;; Unsigned 32-bit mask helper (0..2^32-1).
+(def- u32 ((x i64)) -> i64 (fxand x 4294967295))
+
+;; Evaluates a PTX setp comparison (eq, ne, lt, gt, ge) on two non-negative i64 values.
+(def- eval-cmp ((op str) (a i64) (b i64)) -> i64
+  (cond
+    ((s/starts-with op "setp.eq.") (if (fx= a b) 1 0))
+    ((s/starts-with op "setp.ne.") (if (not (fx= a b)) 1 0))
+    ((s/starts-with op "setp.lt.") (if (fx< a b) 1 0))
+    ((s/starts-with op "setp.gt.") (if (fx> a b) 1 0))
+    ((s/starts-with op "setp.ge.") (if (fx>= a b) 1 0))
+    (t 0)))
+
+;; Evaluates one parsed PTX guard prologue statement up to the first global access or trap/exit.
+;; Returns (status . next-regs) where status is 'cont, 'trap, 'exit, or 'reached.
+(def- step-ptx-stmt ((st str) (regs (map str i64)) (params (map str i64)) (mem (map i64 i64))) -> (pair sym (map str i64))
+  (let* ((ws (s/split-ws st))
+         (op (if (null ws) "" (car ws))))
+    (cond
+      ((or (fx= (len op) 0) (s/starts-with op ".") (equal op "{") (equal op "}") (s/ends-with op ":"))
+       (cons 'cont regs))
+      ((s/starts-with op "@%")
+       (let ((pv (map-get-or regs (sub op 1 (len op)) 0))
+             (act (if (fx> (length ws) 1) (nth 1 ws) "")))
+         (cond
+           ((fx= pv 0) (cons 'cont regs))
+           ((equal act "trap") (cons 'trap regs))
+           ((and (equal act "bra") (fx> (length ws) 2) (equal (clean-tok (nth 2 ws)) "L_EXIT")) (cons 'exit regs))
+           ((and (equal act "bra") (fx> (length ws) 2) (equal (clean-tok (nth 2 ws)) "L_DONE")) (cons 'reached regs))
+           (t (cons 'cont regs)))))
+      ((s/starts-with op "ld.param.")
+       (let ((dst (clean-tok (nth 1 ws))) (pn (clean-tok (nth 2 ws))))
+         (cons 'cont (put regs dst (map-get-or params pn 0)))))
+      ((s/starts-with op "mov.")
+       (let ((dst (clean-tok (nth 1 ws))) (src (clean-tok (nth 2 ws))))
+         (cons 'cont (put regs dst (ptx-val regs src)))))
+      ((s/starts-with op "cvt.u64.u32")
+       (cons 'cont (put regs (clean-tok (nth 1 ws)) (u32 (ptx-val regs (clean-tok (nth 2 ws)))))))
+      ((s/starts-with op "or.b64")
+       (let ((a (ptx-val regs (clean-tok (nth 2 ws)))) (b (ptx-val regs (clean-tok (nth 3 ws)))))
+         (cons 'cont (put regs (clean-tok (nth 1 ws)) (fxor a b)))))
+      ((s/starts-with op "and.b64")
+       (let ((a (ptx-val regs (clean-tok (nth 2 ws)))) (b (ptx-val regs (clean-tok (nth 3 ws)))))
+         (cons 'cont (put regs (clean-tok (nth 1 ws)) (fxand a b)))))
+      ((s/starts-with op "and.b32")
+       (let ((a (u32 (ptx-val regs (clean-tok (nth 2 ws))))) (b (u32 (ptx-val regs (clean-tok (nth 3 ws))))))
+         (cons 'cont (put regs (clean-tok (nth 1 ws)) (fxand a b)))))
+      ((s/starts-with op "shr.u32")
+       (let ((a (u32 (ptx-val regs (clean-tok (nth 2 ws))))) (b (ptx-val regs (clean-tok (nth 3 ws)))))
+         (cons 'cont (put regs (clean-tok (nth 1 ws)) (fxshr a b)))))
+      ((s/starts-with op "shl.b32")
+       (let ((a (u32 (ptx-val regs (clean-tok (nth 2 ws))))) (b (ptx-val regs (clean-tok (nth 3 ws)))))
+         (cons 'cont (put regs (clean-tok (nth 1 ws)) (u32 (fxshl a b))))))
+      ((s/starts-with op "add.u64")
+       (let ((a (ptx-val regs (clean-tok (nth 2 ws)))) (b (ptx-val regs (clean-tok (nth 3 ws)))))
+         (cons 'cont (put regs (clean-tok (nth 1 ws)) (fx+ a b)))))
+      ((s/starts-with op "add.u32")
+       (let ((a (u32 (ptx-val regs (clean-tok (nth 2 ws))))) (b (u32 (ptx-val regs (clean-tok (nth 3 ws))))))
+         (cons 'cont (put regs (clean-tok (nth 1 ws)) (u32 (fx+ a b))))))
+      ((s/starts-with op "sub.u32")
+       (let ((a (u32 (ptx-val regs (clean-tok (nth 2 ws))))) (b (u32 (ptx-val regs (clean-tok (nth 3 ws))))))
+         (cons 'cont (put regs (clean-tok (nth 1 ws)) (u32 (fx- a b))))))
+      ((s/starts-with op "mul.wide.u32")
+       (let ((a (u32 (ptx-val regs (clean-tok (nth 2 ws))))) (b (u32 (ptx-val regs (clean-tok (nth 3 ws))))))
+         (cons 'cont (put regs (clean-tok (nth 1 ws)) (fx* a b)))))
+      ((s/starts-with op "mul.lo.u32")
+       (let ((a (u32 (ptx-val regs (clean-tok (nth 2 ws))))) (b (u32 (ptx-val regs (clean-tok (nth 3 ws))))))
+         (cons 'cont (put regs (clean-tok (nth 1 ws)) (u32 (fx* a b))))))
+      ((s/starts-with op "mad.lo.u32")
+       (let ((a (u32 (ptx-val regs (clean-tok (nth 2 ws))))) (b (u32 (ptx-val regs (clean-tok (nth 3 ws)))))
+             (c (u32 (ptx-val regs (clean-tok (nth 4 ws))))))
+         (cons 'cont (put regs (clean-tok (nth 1 ws)) (u32 (fx+ (fx* a b) c))))))
+      ((s/starts-with op "setp.")
+       (let* ((is32 (s/ends-with op ".u32"))
+              (a0 (ptx-val regs (clean-tok (nth 2 ws)))) (b0 (ptx-val regs (clean-tok (nth 3 ws))))
+              (a (if is32 (u32 a0) a0)) (b (if is32 (u32 b0) b0)))
+         (cons 'cont (put regs (clean-tok (nth 1 ws)) (eval-cmp op a b)))))
+      ((s/starts-with op "ld.global.nc.u32")
+       (let* ((dst (clean-tok (nth 1 ws)))
+              (adr-s (clean-tok (nth 2 ws)))
+              (pi (s/index-of adr-s "+"))
+              (addr (if (fx>= pi 0)
+                      (fx+ (ptx-val regs (sub adr-s 0 pi)) (ptx-val regs (sub adr-s (fx+ pi 1) (len adr-s))))
+                      (ptx-val regs adr-s))))
+         (cons 'cont (put regs dst (map-get-or mem addr 0)))))
+      ((or (s/starts-with op "ld.global.nc.v4") (s/starts-with op "ld.global.nc.f32")
+           (s/starts-with op "st.global.") (s/starts-with op "red.global."))
+       (cons 'reached regs))
+      (t (cons 'cont regs)))))
+
+;; Runs parsed PTX statements sequentially until 'trap, 'exit, or 'reached.
+(def- run-ptx-guard-go ((stmts (list str)) (regs (map str i64)) (params (map str i64)) (mem (map i64 i64))) -> sym
+  (if (null stmts) 'reached
+    (let ((r (step-ptx-stmt (car stmts) regs params mem)))
+      (if (eq (car r) 'cont)
+        (run-ptx-guard-go (cdr stmts) (cdr r) params mem)
+        (car r)))))
+
+;; Runs a PTX kernel's guard prologue with given special regs, kernel params, and optional u32 memory.
+(def- run-ptx-guard ((ptx str) (sregs (map str i64)) (params (map str i64)) (mem (map i64 i64))) -> sym
+  (run-ptx-guard-go (split-stmts (s/split-lines ptx) nil) sregs params mem))
+
+;; Default valid special register set for a 256-thread 1-D CTA launch at tid=0, cta=0.
+(def- base-sregs () -> (map str i64)
+  (map "%ntid.x" 256 "%ntid.y" 1 "%ntid.z" 1 "%nctaid.y" 1 "%nctaid.z" 1 "%tid.x" 0 "%ctaid.x" 0))
+
+;; Default valid aligned params for rse-fwd / rse-bwd-scatter (nb=4, nr=10, nnz=4, d=32).
+(def- base-fwd-params () -> (map str i64)
+  (map "p_w" 4096 "p_w_len" 320 "p_idx" 8192 "p_idx_len" 4
+       "p_off" 12288 "p_off_len" 5 "p_out" 16384 "p_out_len" 128
+       "p_dout" 16384 "p_dout_len" 128 "p_dw" 20480 "p_dw_len" 320
+       "p_nbags" 4 "p_nrows" 10 "p_nnz" 4))
+
+;; Default valid aligned params for rse-bwd-adagrad (nu=2, nb=4, nr=10, nnz=4, d=32).
+(def- base-ada-params () -> (map str i64)
+  (map "p_dout" 4096 "p_dout_len" 128 "p_bscale" 8192 "p_bscale_len" 4
+       "p_urows" 12288 "p_urows_len" 2 "p_rboff" 16384 "p_rboff_len" 3
+       "p_rbids" 20480 "p_rbids_len" 4 "p_win" 24576 "p_win_len" 320
+       "p_min" 28672 "p_min_len" 320 "p_go" 32768 "p_go_len" 64
+       "p_wo" 36864 "p_wo_len" 64 "p_mo" 40960 "p_mo_len" 64
+       "p_nuniq" 2 "p_nbags" 4 "p_nrows" 10 "p_nnz" 4
+       "p_lrb" (rse/rse-f32-bits-lr-default) "p_epsb" (rse/rse-f32-bits-eps-default)))
+
+;; Pure-host Gate 1b verifying cfg bounds/overflow/lr/eps, host/device parity, and all PTX guards.
+(def- test-host-guards! () -> bool !io
+  (let* ((lr0 (rse/rse-f32-bits-lr-default)) (eps0 (rse/rse-f32-bits-eps-default))
+         ;; 1. Host rse-cfg-ok-p overflow, nnz, and lr/eps checks
+         (_1 (assert-true "reject nb*d 61-bit fx* wrap" (not (rse/rse-cfg-ok-p (rse/make-rsecfg 'f32 'sum 36028797018963968 10 0 32 0 lr0 eps0)))))
+         (_2 (assert-true "reject nr*d 61-bit fx* wrap" (not (rse/rse-cfg-ok-p (rse/make-rsecfg 'f32 'sum 4 36028797018963968 0 32 0 lr0 eps0)))))
+         (_3 (assert-true "reject nnz > 2^31-1" (not (rse/rse-cfg-ok-p (rse/make-rsecfg 'f32 'sum 4 10 2147483648 32 0 lr0 eps0)))))
+         (_4 (assert-true "accept max valid nb/nr/nnz" (rse/rse-cfg-ok-p (rse/make-rsecfg 'f32 'mean 67108863 67108863 2147483647 32 0 0 1))))
+         (_5 (assert-true "reject lr=NaN" (not (rse/rse-cfg-ok-p (rse/make-rsecfg 'f32 'sum 4 10 4 32 2 2143289344 eps0)))))
+         (_6 (assert-true "reject lr=+Inf" (not (rse/rse-cfg-ok-p (rse/make-rsecfg 'f32 'sum 4 10 4 32 2 2139095040 eps0)))))
+         (_7 (assert-true "reject lr=-1.0" (not (rse/rse-cfg-ok-p (rse/make-rsecfg 'f32 'sum 4 10 4 32 2 3212836864 eps0)))))
+         (_8 (assert-true "reject eps=0.0 (div-by-zero)" (not (rse/rse-cfg-ok-p (rse/make-rsecfg 'f32 'sum 4 10 4 32 2 lr0 0)))))
+         (_9 (assert-true "reject eps=+Inf" (not (rse/rse-cfg-ok-p (rse/make-rsecfg 'f32 'sum 4 10 4 32 2 lr0 2139095040)))))
+         (_10 (assert-true "accept sm_89 and sm_120" (and (rse/rse-arch-ok-p "sm_89") (rse/rse-arch-ok-p "sm_120")
+                                                          (fx= (length (rse/rse-all-kernels-for "sm_120")) 45))))
+         ;; 2. PTX guard evaluation across all 3 kernels
+         (pf (rse/rse-fwd-ptx 'bf16 'mean 32))
+         (ps (rse/rse-bwd-scatter-ptx 'f32 'mean 32))
+         (pa (rse/rse-bwd-adagrad-ptx 'bf16 32))
+         (sr (base-sregs))
+         (fp (base-fwd-params))
+         (ap (base-ada-params))
+         (fmem (map 12288 0 12292 2 8192 1 8196 3))
+         (amem (map 12288 2 16384 0 16388 2 20480 0 20484 1)))
+    ;; Valid launches reach main body (no false traps!)
+    (assert-true "fwd valid reaches" (eq (run-ptx-guard pf sr fp fmem) 'reached))
+    (assert-true "scatter valid reaches" (eq (run-ptx-guard ps sr fp fmem) 'reached))
+    (assert-true "adagrad valid reaches" (eq (run-ptx-guard pa sr ap amem) 'reached))
+    (assert-true "adagrad nu=0 exits cleanly" (eq (run-ptx-guard pa sr (put ap "p_nuniq" 0) amem) 'exit))
+    ;; Bad blockDim / gridDim trap on all 3 kernels
+    (assert-true "fwd bad ntid.x traps" (eq (run-ptx-guard pf (put sr "%ntid.x" 512) fp fmem) 'trap))
+    (assert-true "scatter bad nctaid.y traps" (eq (run-ptx-guard ps (put sr "%nctaid.y" 2) fp fmem) 'trap))
+    (assert-true "adagrad bad nctaid.z traps" (eq (run-ptx-guard pa (put sr "%nctaid.z" 2) ap amem) 'trap))
+    ;; 32-bit mad wraparound on oversized ctaid.x=2^26 (bpc=64 -> 2^26*64=2^32 wraps to 0 on base!)
+    (assert-true "fwd oversized ctaid.x exits (no wrap)" (eq (run-ptx-guard pf (put sr "%ctaid.x" 67108864) fp fmem) 'exit))
+    (assert-true "scatter oversized ctaid.x exits" (eq (run-ptx-guard ps (put sr "%ctaid.x" 134217728) fp fmem) 'exit))
+    (assert-true "adagrad oversized ctaid.x exits" (eq (run-ptx-guard pa (put sr "%ctaid.x" 67108864) ap amem) 'exit))
+    ;; 32-bit nbags+1 wraparound (nbags=0xFFFFFFFF, p_off_len=0 -> must trap, not wrap to 0!)
+    (assert-true "fwd nbags=2^32-1 off_len=0 traps"
+                 (eq (run-ptx-guard pf sr (put (put (put fp "p_nbags" 4294967295) "p_out_len" 137438953472) "p_off_len" 0) fmem) 'trap))
+    ;; All 4 newly-guarded adagrad _len params trap when short by 1!
+    (assert-true "adagrad short p_bscale_len traps" (eq (run-ptx-guard pa sr (put ap "p_bscale_len" 3) amem) 'trap))
+    (assert-true "adagrad short p_urows_len traps" (eq (run-ptx-guard pa sr (put ap "p_urows_len" 1) amem) 'trap))
+    (assert-true "adagrad short p_rboff_len traps" (eq (run-ptx-guard pa sr (put ap "p_rboff_len" 2) amem) 'trap))
+    (assert-true "adagrad short p_rbids_len traps" (eq (run-ptx-guard pa sr (put ap "p_rbids_len" 3) amem) 'trap))
+    ;; Adagrad lr/eps device guards trap on NaN/Inf/zero/neg!
+    (assert-true "adagrad eps=0 traps" (eq (run-ptx-guard pa sr (put ap "p_epsb" 0) amem) 'trap))
+    (assert-true "adagrad eps=+Inf traps" (eq (run-ptx-guard pa sr (put ap "p_epsb" 2139095040) amem) 'trap))
+    (assert-true "adagrad lr=NaN traps" (eq (run-ptx-guard pa sr (put ap "p_lrb" 2143289344) amem) 'trap))
+    ;; Alignment guards trap on non-16B v4 ptrs and non-4B index ptrs!
+    (assert-true "fwd misaligned p_w (+4) traps" (eq (run-ptx-guard pf sr (put fp "p_w" 4100) fmem) 'trap))
+    (assert-true "fwd misaligned p_idx (+2) traps" (eq (run-ptx-guard pf sr (put fp "p_idx" 8194) fmem) 'trap))
+    (assert-true "scatter misaligned p_dout (+4) traps" (eq (run-ptx-guard ps sr (put fp "p_dout" 16388) fmem) 'trap))
+    (assert-true "adagrad misaligned p_go (+4) traps" (eq (run-ptx-guard pa sr (put ap "p_go" 32772) amem) 'trap))
+    ;; Data OOB traps (inverted offsets, idx>=nrows, bid>=nbags)
+    (assert-true "fwd inverted offsets traps" (eq (run-ptx-guard pf sr fp (map 12288 3 12292 2)) 'trap))
+    (assert-true "fwd OOB idx traps" (eq (run-ptx-guard pf sr fp (map 12288 0 12292 1 8192 10)) 'trap))
+    (assert-true "adagrad OOB rid traps" (eq (run-ptx-guard pa sr ap (put amem 12288 10)) 'trap))
+    (assert-true "adagrad OOB bid traps" (eq (run-ptx-guard pa sr ap (put amem 20480 4)) 'trap))
+    (print "  [PASS] Gate 1b: host cfg bounds/overflow/lr/eps + PTX guard emulator (26/26)")
+    t))
+
+;; Gate 1c: per-guard pins (64-bit n + 1 on scatter/adagrad, last-CTA bound, ntid.y/z, every pointer's
+;; alignment, device lr=+Inf, per-dim host bounds at max/max+1, negative i64 lr/eps bits).
+(def- test-host-guard-pins! () -> bool !io
+  (let* ((lr0 (rse/rse-f32-bits-lr-default)) (eps0 (rse/rse-f32-bits-eps-default))
+         (pf (rse/rse-fwd-ptx 'bf16 'mean 32))
+         (ps (rse/rse-bwd-scatter-ptx 'f32 'mean 32))
+         (pa (rse/rse-bwd-adagrad-ptx 'bf16 32))
+         (sr (base-sregs))
+         (fp (base-fwd-params))
+         (ap (base-ada-params))
+         (fmem (map 12288 0 12292 2 8192 1 8196 3))
+         (amem (map 12288 2 16384 0 16388 2 20480 0 20484 1))
+         (big (fx* 4294967295 32)))
+    (assert-true "scatter nbags=2^32-1 off_len=0 traps"
+                 (eq (run-ptx-guard ps sr (put (put (put fp "p_nbags" 4294967295) "p_dout_len" big) "p_off_len" 0) fmem) 'trap))
+    (assert-true "adagrad nuniq=2^32-1 rboff_len=2^32-1 traps"
+                 (eq (run-ptx-guard pa sr (put (put (put (put (put (put ap "p_nuniq" 4294967295) "p_urows_len" 4294967295)
+                                                                "p_rboff_len" 4294967295) "p_go_len" big) "p_wo_len" big) "p_mo_len" big)
+                                    amem)
+                     'trap))
+    (assert-true "fwd lane of bag == nbags exits" (eq (run-ptx-guard pf (put sr "%tid.x" 16) fp fmem) 'exit))
+    (assert-true "fwd lane of last bag reaches" (eq (run-ptx-guard pf (put sr "%tid.x" 12) fp fmem) 'reached))
+    (assert-true "scatter lane of bag == nbags exits" (eq (run-ptx-guard ps (put sr "%tid.x" 32) fp fmem) 'exit))
+    (assert-true "adagrad lane of row == nuniq exits" (eq (run-ptx-guard pa (put sr "%tid.x" 8) ap amem) 'exit))
+    (assert-true "fwd bad ntid.y traps" (eq (run-ptx-guard pf (put sr "%ntid.y" 2) fp fmem) 'trap))
+    (assert-true "scatter bad ntid.z traps" (eq (run-ptx-guard ps (put sr "%ntid.z" 2) fp fmem) 'trap))
+    (assert-true "adagrad bad ntid.y traps" (eq (run-ptx-guard pa (put sr "%ntid.y" 2) ap amem) 'trap))
+    (assert-true "fwd misaligned p_out (+4) traps" (eq (run-ptx-guard pf sr (put fp "p_out" 16388) fmem) 'trap))
+    (assert-true "fwd misaligned p_off (+2) traps" (eq (run-ptx-guard pf sr (put fp "p_off" 12290) fmem) 'trap))
+    (assert-true "scatter misaligned p_idx (+2) traps" (eq (run-ptx-guard ps sr (put fp "p_idx" 8194) fmem) 'trap))
+    (assert-true "scatter misaligned p_off (+2) traps" (eq (run-ptx-guard ps sr (put fp "p_off" 12290) fmem) 'trap))
+    (assert-true "scatter misaligned p_dw (+2) traps" (eq (run-ptx-guard ps sr (put fp "p_dw" 20482) fmem) 'trap))
+    (assert-true "adagrad misaligned p_bscale (+2) traps" (eq (run-ptx-guard pa sr (put ap "p_bscale" 8194) amem) 'trap))
+    (assert-true "adagrad misaligned p_urows (+2) traps" (eq (run-ptx-guard pa sr (put ap "p_urows" 12290) amem) 'trap))
+    (assert-true "adagrad misaligned p_rboff (+2) traps" (eq (run-ptx-guard pa sr (put ap "p_rboff" 16386) amem) 'trap))
+    (assert-true "adagrad misaligned p_rbids (+2) traps" (eq (run-ptx-guard pa sr (put ap "p_rbids" 20482) amem) 'trap))
+    (assert-true "adagrad misaligned p_dout (+8) traps" (eq (run-ptx-guard pa sr (put ap "p_dout" 4104) amem) 'trap))
+    (assert-true "adagrad misaligned p_win (+8) traps" (eq (run-ptx-guard pa sr (put ap "p_win" 24584) amem) 'trap))
+    (assert-true "adagrad misaligned p_min (+8) traps" (eq (run-ptx-guard pa sr (put ap "p_min" 28680) amem) 'trap))
+    (assert-true "adagrad misaligned p_wo (+8) traps" (eq (run-ptx-guard pa sr (put ap "p_wo" 36872) amem) 'trap))
+    (assert-true "adagrad misaligned p_mo (+4) traps" (eq (run-ptx-guard pa sr (put ap "p_mo" 40964) amem) 'trap))
+    (assert-true "adagrad lr=+Inf traps" (eq (run-ptx-guard pa sr (put ap "p_lrb" 2139095040) amem) 'trap))
+    (assert-true "accept d64/d128 max nb/nr"
+                 (and (rse/rse-cfg-ok-p (rse/make-rsecfg 'bf16 'sum 33554431 33554431 4 64 0 lr0 eps0))
+                      (rse/rse-cfg-ok-p (rse/make-rsecfg 'f16 'sum 16777215 16777215 4 128 0 lr0 eps0))))
+    (assert-true "reject d32 nb/nr = max + 1"
+                 (not (or (rse/rse-cfg-ok-p (rse/make-rsecfg 'f32 'sum 67108864 4 4 32 0 lr0 eps0))
+                          (rse/rse-cfg-ok-p (rse/make-rsecfg 'f32 'sum 4 67108864 4 32 0 lr0 eps0)))))
+    (assert-true "reject d64 nb/nr = max + 1"
+                 (not (or (rse/rse-cfg-ok-p (rse/make-rsecfg 'bf16 'sum 33554432 4 4 64 0 lr0 eps0))
+                          (rse/rse-cfg-ok-p (rse/make-rsecfg 'bf16 'sum 4 33554432 4 64 0 lr0 eps0)))))
+    (assert-true "reject d128 nb/nr = max + 1"
+                 (not (or (rse/rse-cfg-ok-p (rse/make-rsecfg 'f16 'sum 16777216 4 4 128 0 lr0 eps0))
+                          (rse/rse-cfg-ok-p (rse/make-rsecfg 'f16 'sum 4 16777216 4 128 0 lr0 eps0)))))
+    (assert-true "reject negative i64 lr/eps bits"
+                 (not (or (rse/rse-cfg-ok-p (rse/make-rsecfg 'f32 'sum 4 10 4 32 2 -1 eps0))
+                          (rse/rse-cfg-ok-p (rse/make-rsecfg 'f32 'sum 4 10 4 32 2 lr0 -1)))))
+    (print "  [PASS] Gate 1c: per-guard pins (n + 1, last-CTA bound, ntid.y/z, all pointer alignments, lr=+Inf, host max/max+1)")
+    t))
+
+;; Detects whether at least one CUDA GPU is available (0 when ALIEN_ML_SKIP_GPU=1 or nvidia-smi absent).
+(def- has-cuda-gpu-p () -> bool (!io !exec !try)
+  (if (equal (sh/getenv-or "ALIEN_ML_SKIP_GPU" "") "1")
+    nil
+    (let ((r (sh/exec-cmd (list "/bin/sh" "-c" "command -v nvidia-smi >/dev/null 2>&1 && nvidia-smi -L 2>/dev/null | wc -l || echo 0") "")))
+      (if (fx= (at r 0) 0)
+        (let ((v (s/parse-int-strict (s/trim (at r 1))))) (and (not (null v)) (fx> v 0)))
+        nil))))
+
 (def main () -> i64 (!io !fs !net !exec !try)
   (let* ((bin (sh/getenv-or "ALIEN_ML_RT_BIN" "ext/ml/build/alien-ml-rt"))
          (skip-trap (equal (sh/getenv-or "M28_SKIP_TRAP" "0") "1"))
@@ -321,27 +617,31 @@
          (_g1a (assert-true "catalog=45" (fx= (length (rse/rse-all-kernels-for "sm_80")) 45)))
          (_g1b (assert-true "reject bad dim" (not (rse/rse-dim-ok-p 48))))
          (_g1c (assert-true "reject bad dt" (not (rse/rse-dt-ok-p 'i32))))
-         (sess (unwrap "rt" (rt/rt-start bin "cuda")))
-         (_fi (rt/rt-enable-fast-ipc! sess))
-         (_cg (unwrap "cg" (rt/rt-set-plan-cgraph sess t))))
-    ;; Gate 2: FP64 parity across all dtypes, modes, dims
-    (test-parity-cell! sess 'f32  'sum  32)
-    (test-parity-cell! sess 'f32  'mean 64)
-    (test-parity-cell! sess 'f32  'sum  128)
-    (test-parity-cell! sess 'bf16 'sum  32)
-    (test-parity-cell! sess 'bf16 'mean 64)
-    (test-parity-cell! sess 'bf16 'mean 128)
-    (test-parity-cell! sess 'f16  'sum  64)
-    (test-parity-cell! sess 'f16  'mean 128)
-    ;; Gate 3: Bit-exact A/B/A CUDA-Graph replay
-    (test-aba-cgraph! sess)
-    (rt/rt-stop sess)
-    ;; Gate 4: Live 719 traps (skip under compute-sanitizer since intentional trap is a fatal fault)
-    (if (not skip-trap)
-      (progn
-        (test-trap-719! bin '(0 10 2) '(0 2 3) "idx==total_rows")
-        (test-trap-719! bin '(0 -1 2) '(0 2 3) "negative_idx")
-        (test-trap-719! bin '(0 1 2)  '(0 3 2) "inverted_offsets"))
-      t)
+         (_g1d (test-host-guards!))
+         (_g1e (test-host-guard-pins!)))
+    (if (not (has-cuda-gpu-p))
+      (print "[SKIP] m28 live CUDA gates: 0 CUDA GPUs available")
+      (let* ((sess (unwrap "rt" (rt/rt-start bin "cuda")))
+             (_fi (rt/rt-enable-fast-ipc! sess))
+             (_cg (unwrap "cg" (rt/rt-set-plan-cgraph sess t))))
+        ;; Gate 2: FP64 parity across all dtypes, modes, dims
+        (test-parity-cell! sess 'f32  'sum  32)
+        (test-parity-cell! sess 'f32  'mean 64)
+        (test-parity-cell! sess 'f32  'sum  128)
+        (test-parity-cell! sess 'bf16 'sum  32)
+        (test-parity-cell! sess 'bf16 'mean 64)
+        (test-parity-cell! sess 'bf16 'mean 128)
+        (test-parity-cell! sess 'f16  'sum  64)
+        (test-parity-cell! sess 'f16  'mean 128)
+        ;; Gate 3: Bit-exact A/B/A CUDA-Graph replay
+        (test-aba-cgraph! sess)
+        (rt/rt-stop sess)
+        ;; Gate 4: Live 719 traps (skip under compute-sanitizer since intentional trap is a fatal fault)
+        (if (not skip-trap)
+          (progn
+            (test-trap-719! bin '(0 10 2) '(0 2 3) "idx==total_rows")
+            (test-trap-719! bin '(0 -1 2) '(0 2 3) "negative_idx")
+            (test-trap-719! bin '(0 1 2)  '(0 3 2) "inverted_offsets"))
+          t)))
     (print "M28_CUDA_RECSYS_SPARSE_EMB_PASS")
     0))
