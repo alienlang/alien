@@ -7768,4 +7768,625 @@ theorem v16_end_to_end_security_composition
   have h8 := v16_canvas_single_buffer_bound cc cw ch ctpx cops crpx csegs csd clw crd ctnt hc
   omega
 
+-- =============================================================================
+-- Section 45: AlienBrowser V17 Formal Security Proofs (Theorems 611..670)
+-- Exact 1:1 Lean 4 Models of Extracted Contracts #74..#81 (`lib/browser/verify_sec.aln`):
+--   #74 `sec-css-calc-v17-ok` (15 args, exact Int.tdiv Q16 arithmetic, font-size [6, 96])
+--   #75 `sec-object-fit-v17-ok` (13 args, exact 5-mode source/dest equations & containment)
+--   #76 `sec-chrome-non-occlude-v17-ok` (10 args, half-open [ch, ch+vh), z-planes, modal)
+--   #77 `sec-aspect-ratio-v17-ok` (5 args, exact derived dimension equation for axis 0/1)
+--   #78 `sec-form-input-iso-v17-ok` (29 args, UTF-8 scalar/cursor/sel, pwd redaction, 11-field autofill tuple)
+--   #79 `sec-find-highlight-v17-ok` (9 args, qB<=128, sB<=1048576, matches<=1024, pwdEx, rev lock)
+--   #80 `sec-live-v16-fx-budget-v17-ok` (12 args, rbud<=141557760, fcomp==0 => fint==0)
+--   #81 `sec-gif-showcase-v17-ok` (5 args, 640..800 x 360..500, 20..256 frames, 2..300 cs, 32..1572864 B)
+-- =============================================================================
+
+/-- Exact 1:1 model of Contract #74 (`sec-css-calc-v17-ok`, 15 arguments). -/
+def cssCalcV17Ok (inB depth ops isRoot opk ldim rdim lhs rhs resQ16 odim isFs minPx maxPx outPx : Int) : Bool :=
+  let lb : Int := 16777216 + ldim * 34342961152
+  let rb : Int := 16777216 + rdim * 34342961152
+  let ob : Int := 16777216 + odim * 34342961152
+  let qpx : Int := Int.tdiv resQ16 65536
+  let clampOk : Bool :=
+    (qpx < minPx && outPx == minPx) ||
+    (qpx > maxPx && outPx == maxPx) ||
+    (minPx <= qpx && qpx <= maxPx && outPx == qpx)
+  let opOk : Bool :=
+    if ops == 0 then (resQ16 == lhs && odim == ldim)
+    else if opk == 0 then (ldim == rdim && odim == ldim && resQ16 == lhs + rhs)
+    else if opk == 1 then (ldim == rdim && odim == ldim && resQ16 == lhs - rhs)
+    else if opk == 2 then (ldim + rdim <= 1 && odim == ldim + rdim && resQ16 == Int.tdiv (lhs * rhs) 65536)
+    else if opk == 3 then (rhs != 0 && rdim == 0 && odim == ldim && resQ16 == Int.tdiv (lhs * 65536) rhs)
+    else if opk == 4 then (ldim == rdim && odim == ldim && resQ16 <= lhs && resQ16 <= rhs && (resQ16 == lhs || resQ16 == rhs))
+    else (ldim == rdim && odim == ldim && resQ16 >= lhs && resQ16 >= rhs && (resQ16 == lhs || resQ16 == rhs))
+  decide (1 ≤ inB ∧ inB ≤ 512 ∧ 0 ≤ depth ∧ depth ≤ 8 ∧ 0 ≤ ops ∧ ops ≤ 32 ∧
+          (isRoot = 0 ∨ isRoot = 1) ∧ 0 ≤ opk ∧ opk ≤ 5 ∧
+          (ldim = 0 ∨ ldim = 1) ∧ (rdim = 0 ∨ rdim = 1) ∧ (odim = 0 ∨ odim = 1) ∧
+          isRoot ≤ odim ∧ (isFs = 0 ∨ isFs = 1) ∧
+          -65536 ≤ minPx ∧ minPx ≤ maxPx ∧ maxPx ≤ 65536 ∧
+          minPx ≤ outPx ∧ outPx ≤ maxPx ∧
+          -lb ≤ lhs ∧ lhs ≤ lb ∧ -rb ≤ rhs ∧ rhs ≤ rb ∧ -ob ≤ resQ16 ∧ resQ16 ≤ ob ∧
+          (isRoot = 0 ∨ isFs = 0 ∨ (minPx = 6 ∧ maxPx = 96)) ∧
+          clampOk = true ∧ opOk = true)
+
+/-- Exact 1:1 model of Contract #75 (`sec-object-fit-v17-ok`, 13 arguments). -/
+def objectFitV17Ok (mode sw0 sh0 dw0 dh0 sx sy sw sh dx dy dw dh : Int) : Bool :=
+  let modeOk : Bool :=
+    if mode == 0 then
+      (sx == 0 && sy == 0 && sw == sw0 && sh == sh0 && dx == 0 && dy == 0 && dw == dw0 && dh == dh0)
+    else if mode == 3 then
+      (dw == sw && dh == sh && sw <= sw0 && sw <= dw0 && sh <= sh0 && sh <= dh0 &&
+       (sw == sw0 || sw == dw0) && (sh == sh0 || sh == dh0) &&
+       sx == Int.tdiv (sw0 - sw) 2 && sy == Int.tdiv (sh0 - sh) 2 &&
+       dx == Int.tdiv (dw0 - dw) 2 && dy == Int.tdiv (dh0 - dh) 2)
+    else if mode == 4 && sw0 <= dw0 && sh0 <= dh0 then
+      (sx == 0 && sy == 0 && sw == sw0 && sh == sh0 && dw == sw0 && dh == sh0 &&
+       dx == Int.tdiv (dw0 - sw0) 2 && dy == Int.tdiv (dh0 - sh0) 2)
+    else if mode == 2 && sw0 * dh0 >= dw0 * sh0 then
+      (dx == 0 && dy == 0 && dw == dw0 && dh == dh0 && sh == sh0 && sy == 0 &&
+       sx == Int.tdiv (sw0 - sw) 2 &&
+       ((Int.tdiv (sh0 * dw0) dh0 < 1 && sw == 1) || sw == Int.tdiv (sh0 * dw0) dh0))
+    else if mode == 2 then
+      (dx == 0 && dy == 0 && dw == dw0 && dh == dh0 && sw == sw0 && sx == 0 &&
+       sy == Int.tdiv (sh0 - sh) 2 &&
+       ((Int.tdiv (sw0 * dh0) dw0 < 1 && sh == 1) || sh == Int.tdiv (sw0 * dh0) dw0))
+    else if sw0 * dh0 >= dw0 * sh0 then
+      (sx == 0 && sy == 0 && sw == sw0 && sh == sh0 && dw == dw0 && dx == 0 &&
+       dy == Int.tdiv (dh0 - dh) 2 &&
+       ((Int.tdiv (dw0 * sh0) sw0 < 1 && dh == 1) || dh == Int.tdiv (dw0 * sh0) sw0))
+    else
+      (sx == 0 && sy == 0 && sw == sw0 && sh == sh0 && dh == dh0 && dy == 0 &&
+       dx == Int.tdiv (dw0 - dw) 2 &&
+       ((Int.tdiv (sw0 * dh0) sh0 < 1 && dw == 1) || dw == Int.tdiv (sw0 * dh0) sh0))
+  decide (0 ≤ mode ∧ mode ≤ 4 ∧
+          1 ≤ sw0 ∧ sw0 ≤ 8192 ∧ 1 ≤ sh0 ∧ sh0 ≤ 8192 ∧
+          1 ≤ dw0 ∧ dw0 ≤ 8192 ∧ 1 ≤ dh0 ∧ dh0 ≤ 8192 ∧
+          0 ≤ sx ∧ 0 ≤ sy ∧ 1 ≤ sw ∧ 1 ≤ sh ∧ sx ≤ sw0 ∧ sw ≤ sw0 - sx ∧ sy ≤ sh0 ∧ sh ≤ sh0 - sy ∧
+          0 ≤ dx ∧ 0 ≤ dy ∧ 1 ≤ dw ∧ 1 ≤ dh ∧ dx ≤ dw0 ∧ dw ≤ dw0 - dx ∧ dy ≤ dh0 ∧ dh ≤ dh0 - dy ∧
+          modeOk = true)
+
+/-- Exact 1:1 model of Contract #76 (`sec-chrome-non-occlude-v17-ok`, 10 arguments). -/
+def chromeNonOccludeV17Ok (ch vh cz chz mz cy0 cy1 py mact cinp : Int) : Bool :=
+  decide (0 ≤ ch ∧ ch ≤ 512 ∧ 1 ≤ vh ∧ vh ≤ 8192 ∧
+          -1000000 ≤ cz ∧ cz ≤ 1000000 ∧ chz = 2000000 ∧ mz = 3000000 ∧
+          ch ≤ cy0 ∧ cy0 ≤ cy1 ∧ cy1 ≤ ch + vh ∧
+          0 ≤ py ∧ py ≤ 65536 ∧ (mact = 0 ∨ mact = 1) ∧ (cinp = 0 ∨ cinp = 1) ∧
+          ((ch ≤ py ∧ py < ch + vh ∧ mact = 0) ∨ cinp = 0))
+
+/-- Exact 1:1 model of Contract #77 (`sec-aspect-ratio-v17-ok`, 5 arguments). -/
+def aspectRatioV17Ok (axis num den known derived : Int) : Bool :=
+  let raw : Int := if axis == 0 then Int.tdiv (known * den) num else Int.tdiv (known * num) den
+  let exp : Int := if raw < 1 then 1 else if raw > 16384 then 16384 else raw
+  decide ((axis = 0 ∨ axis = 1) ∧ 1 ≤ num ∧ num ≤ 10000 ∧ 1 ≤ den ∧ den ≤ 10000 ∧
+          1 ≤ known ∧ known ≤ 16384 ∧ derived = exp)
+
+/-- Exact 1:1 model of Contract #78 (`sec-form-input-iso-v17-ok`, 29 arguments). -/
+def formInputIsoV17Ok (ibytes clen cur s0 s1 isPwd cpyOk afReq
+    rgen lgen rcid lcid rck lck rfid lfid rah lah rm lm
+    rts dts ro do0 ao ddh ih tv ua : Int) : Bool :=
+  decide (0 ≤ ibytes ∧ ibytes ≤ 8192 ∧ 0 ≤ clen ∧ clen ≤ ibytes ∧
+          0 ≤ cur ∧ cur ≤ clen ∧ 0 ≤ s0 ∧ s0 ≤ s1 ∧ s1 ≤ clen ∧
+          (isPwd = 0 ∨ isPwd = 1) ∧ (cpyOk = 0 ∨ cpyOk = 1) ∧ (afReq = 0 ∨ afReq = 1) ∧
+          (ddh = 0 ∨ ddh = 1) ∧ (ih = 0 ∨ ih = 1) ∧ (tv = 0 ∨ tv = 1) ∧ (ua = 0 ∨ ua = 1) ∧
+          (isPwd = 0 ∨ cpyOk = 0) ∧
+          (afReq = 0 ∨ (rgen > 0 ∧ rgen = lgen ∧ rcid = lcid ∧ rck = lck ∧ rfid = lfid ∧
+                        rah = lah ∧ rm = lm ∧ rts > 0 ∧ ro > 0 ∧ rts = dts ∧ ro = do0 ∧ ao = do0 ∧
+                        ddh = 1 ∧ ih = 1 ∧ tv = 1 ∧ ua = 1)))
+
+/-- Exact 1:1 model of Contract #79 (`sec-find-highlight-v17-ok`, 9 arguments). -/
+def findHighlightV17Ok (qbytes sbytes matchesCnt aidx pwdEx nonOcc qrev frev crev : Int) : Bool :=
+  decide (1 ≤ qbytes ∧ qbytes ≤ 128 ∧ 0 ≤ sbytes ∧ sbytes ≤ 1048576 ∧
+          0 ≤ matchesCnt ∧ matchesCnt ≤ 1024 ∧ pwdEx = 1 ∧ nonOcc = 1 ∧
+          qrev = frev ∧ frev = crev ∧
+          ((matchesCnt = 0 ∧ aidx = -1) ∨ (matchesCnt > 0 ∧ 0 ≤ aidx ∧ aidx < matchesCnt)))
+
+/-- Exact 1:1 model of Contract #80 (`sec-live-v16-fx-budget-v17-ok`, 12 arguments). -/
+def liveV16FxBudgetV17Ok (gcols grows scnt atrf aflt fpx cblits rbud rpx sops fcomp fint : Int) : Bool :=
+  decide (0 ≤ gcols ∧ gcols ≤ 64 ∧ 0 ≤ grows ∧ grows ≤ 256 ∧ 0 ≤ scnt ∧ scnt ≤ 64 ∧
+          0 ≤ atrf ∧ atrf ≤ 256 ∧ 0 ≤ aflt ∧ aflt ≤ 32 ∧ 0 ≤ fpx ∧ fpx ≤ 2097152 ∧
+          0 ≤ cblits ∧ cblits ≤ 8 ∧ 1 ≤ rbud ∧ rbud ≤ 141557760 ∧
+          0 ≤ rpx ∧ rpx ≤ rbud ∧ 0 ≤ sops ∧ sops ≤ 65536 ∧
+          (fcomp = 0 ∨ fcomp = 1) ∧ (fint = 0 ∨ fint = 1) ∧
+          (fcomp = 1 ∨ fint = 0))
+
+/-- Exact 1:1 model of Contract #81 (`sec-gif-showcase-v17-ok`, 5 arguments). -/
+def gifShowcaseV17Ok (w h frames delayCs tbytes : Int) : Bool :=
+  decide (640 ≤ w ∧ w ≤ 800 ∧ 360 ≤ h ∧ h ≤ 500 ∧
+          20 ≤ frames ∧ frames ≤ 256 ∧ 2 ≤ delayCs ∧ delayCs ≤ 300 ∧
+          32 ≤ tbytes ∧ tbytes ≤ 1572864)
+
+-- --- Group A: Contract #74 CSS calc()/min()/max()/clamp() Proofs (Theorems 611..622) ---
+
+/-- Theorem 611 (CSS Math Input, Depth, and Op Count Caps Hold). -/
+theorem v17_calc_budget_caps (inB depth ops isRoot opk ldim rdim lhs rhs resQ16 odim isFs minPx maxPx outPx : Int)
+    (h : cssCalcV17Ok inB depth ops isRoot opk ldim rdim lhs rhs resQ16 odim isFs minPx maxPx outPx = true) :
+    1 ≤ inB ∧ inB ≤ 512 ∧ 0 ≤ depth ∧ depth ≤ 8 ∧ 0 ≤ ops ∧ ops ≤ 32 := by
+  unfold cssCalcV17Ok at h; simp only [decide_eq_true_eq] at h; omega
+
+/-- Theorem 612 (CSS Math Output Always Bounded Within [minPx, maxPx] ⊆ [-65536, 65536]). -/
+theorem v17_calc_output_bounded (inB depth ops isRoot opk ldim rdim lhs rhs resQ16 odim isFs minPx maxPx outPx : Int)
+    (h : cssCalcV17Ok inB depth ops isRoot opk ldim rdim lhs rhs resQ16 odim isFs minPx maxPx outPx = true) :
+    -65536 ≤ minPx ∧ minPx ≤ outPx ∧ outPx ≤ maxPx ∧ maxPx ≤ 65536 := by
+  unfold cssCalcV17Ok at h; simp only [decide_eq_true_eq] at h; omega
+
+/-- Theorem 613 (CSS Math Root Resolution Requires Length Dimension odim = 1). -/
+theorem v17_calc_root_requires_length_dim (inB depth ops opk ldim rdim lhs rhs resQ16 odim isFs minPx maxPx outPx : Int)
+    (h : cssCalcV17Ok inB depth ops 1 opk ldim rdim lhs rhs resQ16 odim isFs minPx maxPx outPx = true) :
+    odim = 1 := by
+  unfold cssCalcV17Ok at h; simp only [decide_eq_true_eq] at h; omega
+
+/-- Theorem 614 (CSS Math Root font-size Resolution Enforces Exact [6, 96] px Range). -/
+theorem v17_calc_root_fontsize_range (inB depth ops opk ldim rdim lhs rhs resQ16 odim minPx maxPx outPx : Int)
+    (h : cssCalcV17Ok inB depth ops 1 opk ldim rdim lhs rhs resQ16 odim 1 minPx maxPx outPx = true) :
+    minPx = 6 ∧ maxPx = 96 ∧ 6 ≤ outPx ∧ outPx ≤ 96 := by
+  unfold cssCalcV17Ok at h; simp only [decide_eq_true_eq] at h; omega
+
+/-- Theorem 615 (CSS Math Unary Single-Term Identity: ops = 0 Implies resQ16 = lhs and odim = ldim). -/
+theorem v17_calc_unary_identity (inB depth isRoot opk ldim rdim lhs rhs resQ16 odim isFs minPx maxPx outPx : Int)
+    (h : cssCalcV17Ok inB depth 0 isRoot opk ldim rdim lhs rhs resQ16 odim isFs minPx maxPx outPx = true) :
+    resQ16 = lhs ∧ odim = ldim := by
+  unfold cssCalcV17Ok at h; simp only [decide_eq_true_eq] at h
+  have hop := h.2.2.2.2.2.2.2.2.2.2.2.2.2.2.2.2.2.2.2.2.2.2.2.2.2.2.2
+  simp at hop; omega
+
+/-- Theorem 616 (CSS Math Addition/Subtraction Require Homogeneous Dimensions and Exact Sum/Difference). -/
+theorem v17_calc_add_sub_exact (inB depth ops isRoot opk ldim rdim lhs rhs resQ16 odim isFs minPx maxPx outPx : Int)
+    (hops : ops ≥ 1) (hop : opk = 0 ∨ opk = 1)
+    (h : cssCalcV17Ok inB depth ops isRoot opk ldim rdim lhs rhs resQ16 odim isFs minPx maxPx outPx = true) :
+    ldim = rdim ∧ odim = ldim ∧ ((opk = 0 ∧ resQ16 = lhs + rhs) ∨ (opk = 1 ∧ resQ16 = lhs - rhs)) := by
+  unfold cssCalcV17Ok at h; simp only [decide_eq_true_eq] at h
+  have hopB := h.2.2.2.2.2.2.2.2.2.2.2.2.2.2.2.2.2.2.2.2.2.2.2.2.2.2.2
+  have hne : (ops == 0) = false := by simp; omega
+  rcases hop with rfl | rfl
+  · simp [hne] at hopB; exact ⟨hopB.1.1, hopB.1.2, Or.inl ⟨rfl, hopB.2⟩⟩
+  · simp [hne] at hopB; exact ⟨hopB.1.1, hopB.1.2, Or.inr ⟨rfl, hopB.2⟩⟩
+
+/-- Theorem 617 (CSS Math Multiplication Rejects Length * Length Product for ops >= 1). -/
+theorem v17_calc_mul_no_length_squared (inB depth ops isRoot lhs rhs resQ16 odim isFs minPx maxPx outPx : Int)
+    (hops : ops ≥ 1) :
+    cssCalcV17Ok inB depth ops isRoot 2 1 1 lhs rhs resQ16 odim isFs minPx maxPx outPx = false := by
+  unfold cssCalcV17Ok
+  have hne : (ops == 0) = false := by simp; omega
+  simp [hne]
+
+/-- Theorem 618 (CSS Math Division Rejects Zero Divisor and Requires Scalar Divisor for ops >= 1). -/
+theorem v17_calc_div_nonzero_scalar (inB depth ops isRoot ldim rdim lhs rhs resQ16 odim isFs minPx maxPx outPx : Int)
+    (hops : ops ≥ 1)
+    (h : cssCalcV17Ok inB depth ops isRoot 3 ldim rdim lhs rhs resQ16 odim isFs minPx maxPx outPx = true) :
+    rhs ≠ 0 ∧ rdim = 0 ∧ odim = ldim ∧ resQ16 = Int.tdiv (lhs * 65536) rhs := by
+  unfold cssCalcV17Ok at h; simp only [decide_eq_true_eq] at h
+  have hopB := h.2.2.2.2.2.2.2.2.2.2.2.2.2.2.2.2.2.2.2.2.2.2.2.2.2.2.2
+  have hne : (ops == 0) = false := by simp; omega
+  simp [hne] at hopB; exact ⟨hopB.1.1.1, hopB.1.1.2, hopB.1.2, hopB.2⟩
+
+/-- Theorem 619 (CSS Math Asymmetric Q16 Multiplication Never Overflows Signed 63-Bit Fixnum: 2^35 * 2^24 = 2^59 < 2^62). -/
+theorem v17_calc_mul_fixnum_safe (a b : Int)
+    (ha : -34359738368 ≤ a ∧ a ≤ 34359738368)
+    (hb : -16777216 ≤ b ∧ b ≤ 16777216) :
+    -576460752303423488 ≤ a * b ∧ a * b ≤ 576460752303423488 := by
+  have hab : a.natAbs ≤ 34359738368 := by omega
+  have hbb : b.natAbs ≤ 16777216 := by omega
+  have hp : a.natAbs * b.natAbs ≤ 34359738368 * 16777216 := Nat.mul_le_mul hab hbb
+  have hnat : (a * b).natAbs ≤ 576460752303423488 := by
+    rw [Int.natAbs_mul]; exact hp
+  omega
+
+/-- Theorem 620 (CSS Math Q16 Division Numerator Never Overflows Signed 63-Bit Fixnum: 2^35 * 65536 = 2^51 < 2^62). -/
+theorem v17_calc_div_num_fixnum_safe (lhs : Int)
+    (hl : -34359738368 ≤ lhs ∧ lhs ≤ 34359738368) :
+    -2251799813685248 ≤ lhs * 65536 ∧ lhs * 65536 ≤ 2251799813685248 := by omega
+
+/-- Theorem 621 (CSS Math clamp(lo, v, hi) = max(lo, min(v, hi)) Honors CSS Values 4 lo > hi Precedence). -/
+theorem v17_calc_clamp_spec (lo v hi : Int) :
+    (lo ≤ hi → lo ≤ max lo (min v hi) ∧ max lo (min v hi) ≤ hi) ∧
+    (lo > hi → max lo (min v hi) = lo) := by
+  constructor <;> intro h <;> omega
+
+/-- Theorem 622 (CSS Math Result Bounds Hold for Both Length and Scalar Dimensions). -/
+theorem v17_calc_res_dim_bounds (inB depth ops isRoot opk ldim rdim lhs rhs resQ16 odim isFs minPx maxPx outPx : Int)
+    (h : cssCalcV17Ok inB depth ops isRoot opk ldim rdim lhs rhs resQ16 odim isFs minPx maxPx outPx = true) :
+    (odim = 0 → -16777216 ≤ resQ16 ∧ resQ16 ≤ 16777216) ∧
+    (odim = 1 → -34359738368 ≤ resQ16 ∧ resQ16 ≤ 34359738368) := by
+  unfold cssCalcV17Ok at h; simp only [decide_eq_true_eq] at h
+  constructor <;> intro hod <;> subst hod <;> omega
+
+-- --- Group B: Contracts #75 & #77 object-fit and aspect-ratio Proofs (Theorems 623..634) ---
+
+/-- Theorem 623 (object-fit Source Crop Strictly Contained Within [0, sw0] x [0, sh0]). -/
+theorem v17_object_fit_src_in_bounds (mode sw0 sh0 dw0 dh0 sx sy sw sh dx dy dw dh : Int)
+    (h : objectFitV17Ok mode sw0 sh0 dw0 dh0 sx sy sw sh dx dy dw dh = true) :
+    0 ≤ sx ∧ 0 ≤ sy ∧ 1 ≤ sw ∧ 1 ≤ sh ∧ sx + sw ≤ sw0 ∧ sy + sh ≤ sh0 := by
+  unfold objectFitV17Ok at h; simp only [decide_eq_true_eq] at h; omega
+
+/-- Theorem 624 (object-fit Destination Blit Strictly Contained Within [0, dw0] x [0, dh0]). -/
+theorem v17_object_fit_dst_in_bounds (mode sw0 sh0 dw0 dh0 sx sy sw sh dx dy dw dh : Int)
+    (h : objectFitV17Ok mode sw0 sh0 dw0 dh0 sx sy sw sh dx dy dw dh = true) :
+    0 ≤ dx ∧ 0 ≤ dy ∧ 1 ≤ dw ∧ 1 ≤ dh ∧ dx + dw ≤ dw0 ∧ dy + dh ≤ dh0 := by
+  unfold objectFitV17Ok at h; simp only [decide_eq_true_eq] at h; omega
+
+/-- Theorem 625 (object-fit fill Mode Maps Full Source Directly to Full Destination). -/
+theorem v17_object_fit_fill_exact (sw0 sh0 dw0 dh0 sx sy sw sh dx dy dw dh : Int)
+    (h : objectFitV17Ok 0 sw0 sh0 dw0 dh0 sx sy sw sh dx dy dw dh = true) :
+    sx = 0 ∧ sy = 0 ∧ sw = sw0 ∧ sh = sh0 ∧ dx = 0 ∧ dy = 0 ∧ dw = dw0 ∧ dh = dh0 := by
+  unfold objectFitV17Ok at h; simp only [decide_eq_true_eq] at h
+  have hm := h.2.2.2.2.2.2.2.2.2.2.2.2.2.2.2.2.2.2.2.2.2.2.2.2.2.2
+  simp at hm; omega
+
+/-- Theorem 626 (object-fit cover Mode Always Fills Full Destination [0, dw0] x [0, dh0]). -/
+theorem v17_object_fit_cover_fills_dst (sw0 sh0 dw0 dh0 sx sy sw sh dx dy dw dh : Int)
+    (h : objectFitV17Ok 2 sw0 sh0 dw0 dh0 sx sy sw sh dx dy dw dh = true) :
+    dx = 0 ∧ dy = 0 ∧ dw = dw0 ∧ dh = dh0 := by
+  unfold objectFitV17Ok at h; simp only [decide_eq_true_eq] at h
+  have hm := h.2.2.2.2.2.2.2.2.2.2.2.2.2.2.2.2.2.2.2.2.2.2.2.2.2.2
+  by_cases hw : sw0 * dh0 ≥ dw0 * sh0
+  · have hge : decide (sw0 * dh0 ≥ dw0 * sh0) = true := by simp [hw]
+    simp [hge] at hm; omega
+  · have hlt : decide (sw0 * dh0 ≥ dw0 * sh0) = false := by simp [hw]
+    simp [hlt] at hm; omega
+
+/-- Theorem 627 (object-fit contain Mode Always Preserves Full Source [0, sw0] x [0, sh0]). -/
+theorem v17_object_fit_contain_preserves_src (sw0 sh0 dw0 dh0 sx sy sw sh dx dy dw dh : Int)
+    (h : objectFitV17Ok 1 sw0 sh0 dw0 dh0 sx sy sw sh dx dy dw dh = true) :
+    sx = 0 ∧ sy = 0 ∧ sw = sw0 ∧ sh = sh0 := by
+  unfold objectFitV17Ok at h; simp only [decide_eq_true_eq] at h
+  have hm := h.2.2.2.2.2.2.2.2.2.2.2.2.2.2.2.2.2.2.2.2.2.2.2.2.2.2
+  by_cases hw : dw0 * sh0 ≤ sw0 * dh0
+  · simp [hw] at hm; omega
+  · simp [hw] at hm; omega
+
+/-- Theorem 628 (object-fit none Mode Preserves 1:1 Source-to-Destination Size and Centering). -/
+theorem v17_object_fit_none_1to1 (sw0 sh0 dw0 dh0 sx sy sw sh dx dy dw dh : Int)
+    (h : objectFitV17Ok 3 sw0 sh0 dw0 dh0 sx sy sw sh dx dy dw dh = true) :
+    dw = sw ∧ dh = sh ∧ sx = Int.tdiv (sw0 - sw) 2 ∧ dx = Int.tdiv (dw0 - dw) 2 := by
+  unfold objectFitV17Ok at h; simp only [decide_eq_true_eq] at h
+  have hm := h.2.2.2.2.2.2.2.2.2.2.2.2.2.2.2.2.2.2.2.2.2.2.2.2.2.2
+  simp at hm; exact ⟨hm.1.1.1.1.1.1.1.1.1.1.1, hm.1.1.1.1.1.1.1.1.1.1.2, hm.1.1.1.2, hm.1.2⟩
+
+/-- Theorem 629 (object-fit scale-down Fits Unscaled When Source Fits Inside Destination). -/
+theorem v17_object_fit_scale_down_small (sw0 sh0 dw0 dh0 sx sy sw sh dx dy dw dh : Int)
+    (hfit : sw0 ≤ dw0 ∧ sh0 ≤ dh0)
+    (h : objectFitV17Ok 4 sw0 sh0 dw0 dh0 sx sy sw sh dx dy dw dh = true) :
+    sx = 0 ∧ sy = 0 ∧ sw = sw0 ∧ sh = sh0 ∧ dw = sw0 ∧ dh = sh0 := by
+  unfold objectFitV17Ok at h; simp only [decide_eq_true_eq] at h
+  have hm := h.2.2.2.2.2.2.2.2.2.2.2.2.2.2.2.2.2.2.2.2.2.2.2.2.2.2
+  have h1 : decide (sw0 ≤ dw0) = true := by simp [hfit.1]
+  have h2 : decide (sh0 ≤ dh0) = true := by simp [hfit.2]
+  simp [h1, h2] at hm; omega
+
+/-- Theorem 630 (object-fit Cross-Product Comparison Never Overflows 2^27: 8192 * 8192 = 67,108,864). -/
+theorem v17_object_fit_cross_product_safe (a b : Int)
+    (ha : 1 ≤ a ∧ a ≤ 8192) (hb : 1 ≤ b ∧ b ≤ 8192) :
+    1 ≤ a * b ∧ a * b ≤ 67108864 := by
+  have hlo : 1 * 1 ≤ a * b := Int.mul_le_mul ha.1 hb.1 (by omega) (by omega)
+  have hhi : a * b ≤ 8192 * 8192 := Int.mul_le_mul ha.2 hb.2 (by omega) (by omega)
+  omega
+
+/-- Theorem 631 (object-fit Rejects Out-of-Range Mode Values Outside 0..4). -/
+theorem v17_object_fit_bad_mode_rejected (mode sw0 sh0 dw0 dh0 sx sy sw sh dx dy dw dh : Int)
+    (hbad : mode < 0 ∨ mode > 4) :
+    objectFitV17Ok mode sw0 sh0 dw0 dh0 sx sy sw sh dx dy dw dh = false := by
+  unfold objectFitV17Ok; simp only [decide_eq_false_iff_not]; omega
+
+/-- Theorem 632 (aspect-ratio Derived Dimension Strictly Within [1, 16384] and Equals Exact Clamped Quotient). -/
+theorem v17_aspect_ratio_bounds (axis num den known derived : Int)
+    (h : aspectRatioV17Ok axis num den known derived = true) :
+    (axis = 0 ∨ axis = 1) ∧ 1 ≤ num ∧ num ≤ 10000 ∧ 1 ≤ den ∧ den ≤ 10000 ∧
+    1 ≤ known ∧ known ≤ 16384 ∧ 1 ≤ derived ∧ derived ≤ 16384 := by
+  unfold aspectRatioV17Ok at h; simp only [decide_eq_true_eq] at h
+  rcases h with ⟨hax, hn1, hn2, hd1, hd2, hk1, hk2, hder⟩
+  subst hder
+  split
+  · omega
+  · split <;> omega
+
+/-- Theorem 633 (aspect-ratio Axis 0 Exact Formula When Unclamped: derived = Int.tdiv (known * den) num). -/
+theorem v17_aspect_ratio_axis0_exact (num den known derived : Int)
+    (hin : 1 ≤ Int.tdiv (known * den) num ∧ Int.tdiv (known * den) num ≤ 16384)
+    (h : aspectRatioV17Ok 0 num den known derived = true) :
+    derived = Int.tdiv (known * den) num := by
+  unfold aspectRatioV17Ok at h; simp only [decide_eq_true_eq] at h
+  have hder := h.2.2.2.2.2.2.2
+  simp at hder
+  split at hder
+  · omega
+  · split at hder <;> omega
+
+/-- Theorem 634 (aspect-ratio Numerator Product Never Overflows 2^28: 16384 * 10000 = 163,840,000). -/
+theorem v17_aspect_ratio_product_safe (known factor : Int)
+    (hk : 1 ≤ known ∧ known ≤ 16384) (hf : 1 ≤ factor ∧ factor ≤ 10000) :
+    1 ≤ known * factor ∧ known * factor ≤ 163840000 := by
+  have hlo : 1 * 1 ≤ known * factor := Int.mul_le_mul hk.1 hf.1 (by omega) (by omega)
+  have hhi : known * factor ≤ 16384 * 10000 := Int.mul_le_mul hk.2 hf.2 (by omega) (by omega)
+  omega
+
+-- --- Group C: Contract #76 Viewport-Clipped Chrome & Modal Isolation (Theorems 635..646) ---
+
+/-- Theorem 635 (Strict Stacking Plane Separation: content_z <= 1M < chrome_z = 2M < modal_z = 3M). -/
+theorem v17_chrome_z_plane_separation (ch vh cz chz mz cy0 cy1 py mact cinp : Int)
+    (h : chromeNonOccludeV17Ok ch vh cz chz mz cy0 cy1 py mact cinp = true) :
+    cz ≤ 1000000 ∧ cz < chz ∧ chz < mz ∧ chz = 2000000 ∧ mz = 3000000 := by
+  unfold chromeNonOccludeV17Ok at h; simp only [decide_eq_true_eq] at h; omega
+
+/-- Theorem 636 (Content Vertical Span Strictly Clipped Within [chrome_h, chrome_h + viewport_h]). -/
+theorem v17_chrome_content_clipped (ch vh cz chz mz cy0 cy1 py mact cinp : Int)
+    (h : chromeNonOccludeV17Ok ch vh cz chz mz cy0 cy1 py mact cinp = true) :
+    0 ≤ ch ∧ ch ≤ cy0 ∧ cy0 ≤ cy1 ∧ cy1 ≤ ch + vh := by
+  unfold chromeNonOccludeV17Ok at h; simp only [decide_eq_true_eq] at h; omega
+
+/-- Theorem 637 (Vertical Partition Disjointness: Chrome [0, ch) Never Overlaps Clipped Content [cy0, cy1)). -/
+theorem v17_chrome_vertical_disjoint (ch vh cz chz mz cy0 cy1 py mact cinp y : Int)
+    (h : chromeNonOccludeV17Ok ch vh cz chz mz cy0 cy1 py mact cinp = true)
+    (hyc : 0 ≤ y ∧ y < ch) :
+    ¬ (cy0 ≤ y ∧ y < cy1) := by
+  unfold chromeNonOccludeV17Ok at h; simp only [decide_eq_true_eq] at h; omega
+
+/-- Theorem 638 (Modal Active Unconditionally Preempts Content Pointer/Keyboard Input). -/
+theorem v17_chrome_modal_preempts_input (ch vh cz chz mz cy0 cy1 py cinp : Int)
+    (h : chromeNonOccludeV17Ok ch vh cz chz mz cy0 cy1 py 1 cinp = true) :
+    cinp = 0 := by
+  unfold chromeNonOccludeV17Ok at h; simp only [decide_eq_true_eq] at h; omega
+
+/-- Theorem 639 (Pointer Above Viewport Boundary py < chrome_h Never Dispatches to Content). -/
+theorem v17_chrome_pointer_above_blocked (ch vh cz chz mz cy0 cy1 py mact cinp : Int)
+    (habove : py < ch)
+    (h : chromeNonOccludeV17Ok ch vh cz chz mz cy0 cy1 py mact cinp = true) :
+    cinp = 0 := by
+  unfold chromeNonOccludeV17Ok at h; simp only [decide_eq_true_eq] at h; omega
+
+/-- Theorem 640 (Pointer At or Below Exclusive Bottom py >= chrome_h + viewport_h Never Dispatches to Content). -/
+theorem v17_chrome_pointer_below_blocked (ch vh cz chz mz cy0 cy1 py mact cinp : Int)
+    (hbelow : py ≥ ch + vh)
+    (h : chromeNonOccludeV17Ok ch vh cz chz mz cy0 cy1 py mact cinp = true) :
+    cinp = 0 := by
+  unfold chromeNonOccludeV17Ok at h; simp only [decide_eq_true_eq] at h; omega
+
+/-- Theorem 641 (Admitted Content Input Requires Half-Open Viewport Membership AND Modal Inactive). -/
+theorem v17_chrome_input_admitted_sound (ch vh cz chz mz cy0 cy1 py mact : Int)
+    (h : chromeNonOccludeV17Ok ch vh cz chz mz cy0 cy1 py mact 1 = true) :
+    ch ≤ py ∧ py < ch + vh ∧ mact = 0 := by
+  unfold chromeNonOccludeV17Ok at h; simp only [decide_eq_true_eq] at h; omega
+
+/-- Theorem 642 (Excessive Chrome Height > 512 px Rejected Fail-Closed). -/
+theorem v17_chrome_height_cap_enforced (ch vh cz chz mz cy0 cy1 py mact cinp : Int)
+    (hhi : ch > 512) :
+    chromeNonOccludeV17Ok ch vh cz chz mz cy0 cy1 py mact cinp = false := by
+  unfold chromeNonOccludeV17Ok; simp only [decide_eq_false_iff_not]; omega
+
+/-- Theorem 643 (Content Z-Index Escalation Above 1,000,000 Rejected Fail-Closed). -/
+theorem v17_chrome_z_escalation_rejected (ch vh cz chz mz cy0 cy1 py mact cinp : Int)
+    (hhi : cz > 1000000) :
+    chromeNonOccludeV17Ok ch vh cz chz mz cy0 cy1 py mact cinp = false := by
+  unfold chromeNonOccludeV17Ok; simp only [decide_eq_false_iff_not]; omega
+
+/-- Theorem 644 (Modal Active + Content Input Allowed Combination Is Unconditionally Rejected). -/
+theorem v17_chrome_modal_and_input_false (ch vh cz chz mz cy0 cy1 py : Int) :
+    chromeNonOccludeV17Ok ch vh cz chz mz cy0 cy1 py 1 1 = false := by
+  unfold chromeNonOccludeV17Ok; simp only [decide_eq_false_iff_not]; omega
+
+/-- Theorem 645 (Content Span Overlapping Chrome Region cy0 < ch Rejected Fail-Closed). -/
+theorem v17_chrome_overlap_rejected (ch vh cz chz mz cy0 cy1 py mact cinp : Int)
+    (hov : cy0 < ch) :
+    chromeNonOccludeV17Ok ch vh cz chz mz cy0 cy1 py mact cinp = false := by
+  unfold chromeNonOccludeV17Ok; simp only [decide_eq_false_iff_not]; omega
+
+/-- Theorem 646 (Viewport Height Strictly Positive and Bounded <= 8192 px). -/
+theorem v17_chrome_viewport_bounds (ch vh cz chz mz cy0 cy1 py mact cinp : Int)
+    (h : chromeNonOccludeV17Ok ch vh cz chz mz cy0 cy1 py mact cinp = true) :
+    1 ≤ vh ∧ vh ≤ 8192 ∧ ch + vh ≤ 8704 := by
+  unfold chromeNonOccludeV17Ok at h; simp only [decide_eq_true_eq] at h; omega
+
+-- --- Group D: Contracts #78 & #79 Form/Password/Autofill & Find Isolation (Theorems 647..658) ---
+
+/-- Theorem 647 (UTF-8 Form Input Byte Cap <= 8,192 B and Scalar/Cursor/Selection Totality). -/
+theorem v17_form_utf8_bounds (ibytes clen cur s0 s1 isPwd cpyOk afReq
+    rgen lgen rcid lcid rck lck rfid lfid rah lah rm lm rts dts ro do0 ao ddh ih tv ua : Int)
+    (h : formInputIsoV17Ok ibytes clen cur s0 s1 isPwd cpyOk afReq
+         rgen lgen rcid lcid rck lck rfid lfid rah lah rm lm rts dts ro do0 ao ddh ih tv ua = true) :
+    0 ≤ ibytes ∧ ibytes ≤ 8192 ∧ 0 ≤ clen ∧ clen ≤ ibytes ∧
+    0 ≤ cur ∧ cur ≤ clen ∧ 0 ≤ s0 ∧ s0 ≤ s1 ∧ s1 ≤ clen := by
+  unfold formInputIsoV17Ok at h; simp only [decide_eq_true_eq] at h; omega
+
+/-- Theorem 648 (Password Fields Unconditionally Forbid Clipboard Copy: isPwd = 1 => cpyOk = 0). -/
+theorem v17_form_password_forbids_copy (ibytes clen cur s0 s1 cpyOk afReq
+    rgen lgen rcid lcid rck lck rfid lfid rah lah rm lm rts dts ro do0 ao ddh ih tv ua : Int)
+    (h : formInputIsoV17Ok ibytes clen cur s0 s1 1 cpyOk afReq
+         rgen lgen rcid lcid rck lck rfid lfid rah lah rm lm rts dts ro do0 ao ddh ih tv ua = true) :
+    cpyOk = 0 := by
+  unfold formInputIsoV17Ok at h; simp only [decide_eq_true_eq] at h; omega
+
+/-- Theorem 649 (Password Copy Attempt isPwd = 1, cpyOk = 1 Always Rejected). -/
+theorem v17_form_password_copy_false (ibytes clen cur s0 s1 afReq
+    rgen lgen rcid lcid rck lck rfid lfid rah lah rm lm rts dts ro do0 ao ddh ih tv ua : Int) :
+    formInputIsoV17Ok ibytes clen cur s0 s1 1 1 afReq
+      rgen lgen rcid lcid rck lck rfid lfid rah lah rm lm rts dts ro do0 ao ddh ih tv ua = false := by
+  unfold formInputIsoV17Ok; simp only [decide_eq_false_iff_not]; omega
+
+/-- Theorem 650 (One-Shot Autofill Requires Exact 11-Field Form/Action/Method/Origin Tuple Equality). -/
+theorem v17_form_autofill_tuple_exact (ibytes clen cur s0 s1 isPwd cpyOk
+    rgen lgen rcid lcid rck lck rfid lfid rah lah rm lm rts dts ro do0 ao ddh ih tv ua : Int)
+    (h : formInputIsoV17Ok ibytes clen cur s0 s1 isPwd cpyOk 1
+         rgen lgen rcid lcid rck lck rfid lfid rah lah rm lm rts dts ro do0 ao ddh ih tv ua = true) :
+    rgen > 0 ∧ rgen = lgen ∧ rcid = lcid ∧ rck = lck ∧ rfid = lfid ∧
+    rah = lah ∧ rm = lm ∧ rts > 0 ∧ ro > 0 ∧ rts = dts ∧ ro = do0 ∧ ao = do0 := by
+  unfold formInputIsoV17Ok at h; simp only [decide_eq_true_eq] at h; omega
+
+/-- Theorem 651 (One-Shot Autofill Requires Direct HTTPS Provenance, HTTPS Action, Visibility, and User Activation). -/
+theorem v17_form_autofill_https_vis_act (ibytes clen cur s0 s1 isPwd cpyOk
+    rgen lgen rcid lcid rck lck rfid lfid rah lah rm lm rts dts ro do0 ao ddh ih tv ua : Int)
+    (h : formInputIsoV17Ok ibytes clen cur s0 s1 isPwd cpyOk 1
+         rgen lgen rcid lcid rck lck rfid lfid rah lah rm lm rts dts ro do0 ao ddh ih tv ua = true) :
+    ddh = 1 ∧ ih = 1 ∧ tv = 1 ∧ ua = 1 := by
+  unfold formInputIsoV17Ok at h; simp only [decide_eq_true_eq] at h; omega
+
+/-- Theorem 652 (Cross-Origin Form Action ao != do0 Always Rejected for Autofill). -/
+theorem v17_form_autofill_cross_origin_rejected (ibytes clen cur s0 s1 isPwd cpyOk
+    rgen lgen rcid lcid rck lck rfid lfid rah lah rm lm rts dts ro do0 ao ddh ih tv ua : Int)
+    (hne : ao ≠ do0) :
+    formInputIsoV17Ok ibytes clen cur s0 s1 isPwd cpyOk 1
+      rgen lgen rcid lcid rck lck rfid lfid rah lah rm lm rts dts ro do0 ao ddh ih tv ua = false := by
+  unfold formInputIsoV17Ok; simp only [decide_eq_false_iff_not]; omega
+
+/-- Theorem 653 (Proxy/Relay or Non-Direct HTTPS Document ddh = 0 Always Rejected for Autofill). -/
+theorem v17_form_autofill_relay_rejected (ibytes clen cur s0 s1 isPwd cpyOk
+    rgen lgen rcid lcid rck lck rfid lfid rah lah rm lm rts dts ro do0 ao ih tv ua : Int) :
+    formInputIsoV17Ok ibytes clen cur s0 s1 isPwd cpyOk 1
+      rgen lgen rcid lcid rck lck rfid lfid rah lah rm lm rts dts ro do0 ao 0 ih tv ua = false := by
+  unfold formInputIsoV17Ok; simp only [decide_eq_false_iff_not]; omega
+
+/-- Theorem 654 (Find-in-Page Query <= 128 B, Scan <= 1 MiB, Matches <= 1,024, Password-Excluded & Non-Occluding). -/
+theorem v17_find_caps_and_isolation (qbytes sbytes matchesCnt aidx pwdEx nonOcc qrev frev crev : Int)
+    (h : findHighlightV17Ok qbytes sbytes matchesCnt aidx pwdEx nonOcc qrev frev crev = true) :
+    1 ≤ qbytes ∧ qbytes ≤ 128 ∧ 0 ≤ sbytes ∧ sbytes ≤ 1048576 ∧
+    0 ≤ matchesCnt ∧ matchesCnt ≤ 1024 ∧ pwdEx = 1 ∧ nonOcc = 1 := by
+  unfold findHighlightV17Ok at h; simp only [decide_eq_true_eq] at h; omega
+
+/-- Theorem 655 (Find-in-Page Stream-Revision Lock: qrev = frev = crev). -/
+theorem v17_find_revision_lock (qbytes sbytes matchesCnt aidx pwdEx nonOcc qrev frev crev : Int)
+    (h : findHighlightV17Ok qbytes sbytes matchesCnt aidx pwdEx nonOcc qrev frev crev = true) :
+    qrev = frev ∧ frev = crev ∧ qrev = crev := by
+  unfold findHighlightV17Ok at h; simp only [decide_eq_true_eq] at h; omega
+
+/-- Theorem 656 (Find-in-Page Zero Matches Fixes Active Index to -1). -/
+theorem v17_find_zero_matches_active (qbytes sbytes aidx pwdEx nonOcc qrev frev crev : Int)
+    (h : findHighlightV17Ok qbytes sbytes 0 aidx pwdEx nonOcc qrev frev crev = true) :
+    aidx = -1 := by
+  unfold findHighlightV17Ok at h; simp only [decide_eq_true_eq] at h; omega
+
+/-- Theorem 657 (Find-in-Page Positive Matches Guarantees Active Index in [0, matches - 1]). -/
+theorem v17_find_positive_matches_active (qbytes sbytes matchesCnt aidx pwdEx nonOcc qrev frev crev : Int)
+    (hm : matchesCnt > 0)
+    (h : findHighlightV17Ok qbytes sbytes matchesCnt aidx pwdEx nonOcc qrev frev crev = true) :
+    0 ≤ aidx ∧ aidx < matchesCnt ∧ aidx ≠ -1 := by
+  unfold findHighlightV17Ok at h; simp only [decide_eq_true_eq] at h; omega
+
+/-- Theorem 658 (Find-in-Page Rejects Over-Cap Query > 128 B and Stale Revisions). -/
+theorem v17_find_overcap_or_stale_rejected (qbytes sbytes matchesCnt aidx pwdEx nonOcc qrev frev crev : Int)
+    (hbad : qbytes > 128 ∨ qrev ≠ crev) :
+    findHighlightV17Ok qbytes sbytes matchesCnt aidx pwdEx nonOcc qrev frev crev = false := by
+  unfold findHighlightV17Ok; simp only [decide_eq_false_iff_not]; omega
+
+-- --- Group E: Contracts #80 & #81 Live FX Budget, PresentedFrame, Viewport-Desc & Rule 14 GIF (Theorems 659..670) ---
+
+/-- Theorem 659 (Live V16+V17 Render Budget Caps Hold Across Grid, Scrollers, Transforms, Filters, Canvas & Raster). -/
+theorem v17_live_fx_budget_bounds (gcols grows scnt atrf aflt fpx cblits rbud rpx sops fcomp fint : Int)
+    (h : liveV16FxBudgetV17Ok gcols grows scnt atrf aflt fpx cblits rbud rpx sops fcomp fint = true) :
+    gcols ≤ 64 ∧ grows ≤ 256 ∧ scnt ≤ 64 ∧ atrf ≤ 256 ∧ aflt ≤ 32 ∧
+    fpx ≤ 2097152 ∧ cblits ≤ 8 ∧ rbud ≤ 141557760 ∧ rpx ≤ rbud ∧ sops ≤ 65536 := by
+  unfold liveV16FxBudgetV17Ok at h; simp only [decide_eq_true_eq] at h; omega
+
+/-- Theorem 660 (Incomplete Frame Unconditionally Disables Interaction: fcomp = 0 => fint = 0). -/
+theorem v17_live_fx_incomplete_non_interactive (gcols grows scnt atrf aflt fpx cblits rbud rpx sops fint : Int)
+    (h : liveV16FxBudgetV17Ok gcols grows scnt atrf aflt fpx cblits rbud rpx sops 0 fint = true) :
+    fint = 0 := by
+  unfold liveV16FxBudgetV17Ok at h; simp only [decide_eq_true_eq] at h; omega
+
+/-- Theorem 661 (Interactive Incomplete Frame fcomp = 0, fint = 1 Always Rejected). -/
+theorem v17_live_fx_incomplete_interactive_false (gcols grows scnt atrf aflt fpx cblits rbud rpx sops : Int) :
+    liveV16FxBudgetV17Ok gcols grows scnt atrf aflt fpx cblits rbud rpx sops 0 1 = false := by
+  unfold liveV16FxBudgetV17Ok; simp only [decide_eq_false_iff_not]; omega
+
+/-- Theorem 662 (Raster Pixel Spend Transitivity: rpx <= rbud <= 141,557,760 for DPR-3 720p Budget). -/
+theorem v17_live_fx_raster_cap (gcols grows scnt atrf aflt fpx cblits rbud rpx sops fcomp fint : Int)
+    (h : liveV16FxBudgetV17Ok gcols grows scnt atrf aflt fpx cblits rbud rpx sops fcomp fint = true) :
+    0 ≤ rpx ∧ rpx ≤ 141557760 := by
+  unfold liveV16FxBudgetV17Ok at h; simp only [decide_eq_true_eq] at h; omega
+
+/-- Theorem 663 (Unified viewport-desc Backing Ceil Formula Strictly Positive for w >= 1, eff_dpr_q4 >= 8). -/
+theorem v17_viewport_desc_backing_pos (w dq : Int) (hw : 1 ≤ w) (hd : 8 ≤ dq) :
+    1 ≤ Int.tdiv (w * dq + 15) 16 := by
+  have hprod : 8 ≤ w * dq := by
+    have h1 : 1 * 8 ≤ w * dq := Int.mul_le_mul hw hd (by omega) (by omega)
+    omega
+  rw [Int.tdiv_eq_ediv_of_nonneg (by omega)]
+  omega
+
+/-- Theorem 664 (Device-Pixel-Center Sample Coordinate Non-Negative Across Full V17 DPR Domain [8, 64]). -/
+theorem v17_dev_px_css_nonneg (ix dq : Int) (hix : 0 ≤ ix) (hdq : 8 ≤ dq ∧ dq ≤ 64) :
+    0 ≤ Int.tdiv ((ix * 2 + 1) * 524288) dq := by
+  have hnum : 0 ≤ (ix * 2 + 1) * 524288 := by omega
+  exact Int.tdiv_nonneg hnum (by omega)
+
+/-- Theorem 665 (Canvas 2D Pixel Byte Size Bounded <= 1,048,576 B for w, h <= 1024, w * h <= 262,144). -/
+theorem v17_canvas_rgba_bytes_bound (w h : Int)
+    (hw : 1 ≤ w ∧ w ≤ 1024) (hh : 1 ≤ h ∧ h ≤ 1024) (ha : w * h ≤ 262144) :
+    4 ≤ w * h * 4 ∧ w * h * 4 ≤ 1048576 := by
+  have hlo : 1 * 1 ≤ w * h := Int.mul_le_mul hw.1 hh.1 (by omega) (by omega)
+  omega
+
+/-- Theorem 666 (Rule 14 Showcase GIF Dimensions, Frames, Delay & 1.5 MiB Cap Hold). -/
+theorem v17_gif_showcase_bounds (w h frames delayCs tbytes : Int)
+    (hg : gifShowcaseV17Ok w h frames delayCs tbytes = true) :
+    640 ≤ w ∧ w ≤ 800 ∧ 360 ≤ h ∧ h ≤ 500 ∧
+    20 ≤ frames ∧ frames ≤ 256 ∧ 2 ≤ delayCs ∧ delayCs ≤ 300 ∧
+    32 ≤ tbytes ∧ tbytes ≤ 1572864 := by
+  unfold gifShowcaseV17Ok at hg; simp only [decide_eq_true_eq] at hg; omega
+
+/-- Theorem 667 (Rule 14 Showcase GIF Rejects Too Few Frames < 20 or Oversized File > 1.5 MiB). -/
+theorem v17_gif_underframe_or_oversize_rejected (w h frames delayCs tbytes : Int)
+    (hbad : frames < 20 ∨ tbytes > 1572864) :
+    gifShowcaseV17Ok w h frames delayCs tbytes = false := by
+  unfold gifShowcaseV17Ok; simp only [decide_eq_false_iff_not]; omega
+
+/-- Theorem 668 (Rule 14 Showcase GIF Delay Millisecond Conversion Strictly Within [20 ms, 3,000 ms]). -/
+theorem v17_gif_delay_ms_bounds (w h frames delayCs tbytes : Int)
+    (h : gifShowcaseV17Ok w h frames delayCs tbytes = true) :
+    20 ≤ delayCs * 10 ∧ delayCs * 10 ≤ 3000 := by
+  unfold gifShowcaseV17Ok at h; simp only [decide_eq_true_eq] at h; omega
+
+/-- Theorem 669 (Rule 14 Side-by-Side Lead Gate: >= 3 Frames at >= 20 ms/frame Implies >= 60 ms Visible Lead). -/
+theorem v17_gif_side_by_side_lead_sound (leadFrames frameDelayMs : Int)
+    (hf : leadFrames ≥ 3) (hd : frameDelayMs ≥ 20) :
+    leadFrames * frameDelayMs ≥ 60 := by
+  have h1 : 3 * 20 ≤ leadFrames * frameDelayMs := Int.mul_le_mul hf hd (by omega) (by omega)
+  omega
+
+/-- Theorem 670 (AlienBrowser V17 Simultaneous Contract Conjunction: All 8 Exact V17 Contracts #74..#81 Hold). -/
+theorem v17_contracts_74_to_81_conjunction
+    (cIn cDep cOps cRoot cOpk cLd cRd cLhs cRhs cRes cOd cFs cMin cMax cOut
+     ofMode ofSw ofSh ofDw ofDh ofSx ofSy ofCw ofCh ofDx ofDy ofOw ofOh
+     chH chVh chZ chChz chMz chCy0 chCy1 chPy chMact chCinp
+     arAx arNum arDen arKnown arDer
+     fmIb fmCl fmCur fmS0 fmS1 fmPwd fmCpy fmAf
+     fmRg fmLg fmRc fmLc fmRk fmLk fmRf fmLf fmRa fmLa fmRm fmLm
+     fmRt fmDt fmRo fmDo fmAo fmDdh fmIh fmTv fmUa
+     fnQb fnSb fnM fnAi fnPe fnNo fnQr fnFr fnCr
+     fxGc fxGr fxSc fxTr fxFl fxFp fxCb fxRb fxRp fxSo fxFc fxFi
+     gfW gfH gfF gfD gfB : Int)
+    (h74 : cssCalcV17Ok cIn cDep cOps cRoot cOpk cLd cRd cLhs cRhs cRes cOd cFs cMin cMax cOut = true)
+    (h75 : objectFitV17Ok ofMode ofSw ofSh ofDw ofDh ofSx ofSy ofCw ofCh ofDx ofDy ofOw ofOh = true)
+    (h76 : chromeNonOccludeV17Ok chH chVh chZ chChz chMz chCy0 chCy1 chPy chMact chCinp = true)
+    (h77 : aspectRatioV17Ok arAx arNum arDen arKnown arDer = true)
+    (h78 : formInputIsoV17Ok fmIb fmCl fmCur fmS0 fmS1 fmPwd fmCpy fmAf
+             fmRg fmLg fmRc fmLc fmRk fmLk fmRf fmLf fmRa fmLa fmRm fmLm
+             fmRt fmDt fmRo fmDo fmAo fmDdh fmIh fmTv fmUa = true)
+    (h79 : findHighlightV17Ok fnQb fnSb fnM fnAi fnPe fnNo fnQr fnFr fnCr = true)
+    (h80 : liveV16FxBudgetV17Ok fxGc fxGr fxSc fxTr fxFl fxFp fxCb fxRb fxRp fxSo fxFc fxFi = true)
+    (h81 : gifShowcaseV17Ok gfW gfH gfF gfD gfB = true) :
+    (-65536 ≤ cOut ∧ cOut ≤ 65536) ∧
+    (ofSx + ofCw ≤ ofSw ∧ ofDx + ofOw ≤ ofDw) ∧
+    (chZ < chChz ∧ chChz < chMz ∧ chH ≤ chCy0 ∧ chCy1 ≤ chH + chVh) ∧
+    (1 ≤ arDer ∧ arDer ≤ 16384) ∧
+    (fmIb ≤ 8192 ∧ (fmPwd = 0 ∨ fmCpy = 0)) ∧
+    (fnQb ≤ 128 ∧ fnQr = fnCr ∧ fnPe = 1) ∧
+    (fxRp ≤ 141557760 ∧ (fxFc = 1 ∨ fxFi = 0)) ∧
+    (20 ≤ gfF ∧ gfB ≤ 1572864) := by
+  have p74 := v17_calc_output_bounded cIn cDep cOps cRoot cOpk cLd cRd cLhs cRhs cRes cOd cFs cMin cMax cOut h74
+  have p75a := v17_object_fit_src_in_bounds ofMode ofSw ofSh ofDw ofDh ofSx ofSy ofCw ofCh ofDx ofDy ofOw ofOh h75
+  have p75b := v17_object_fit_dst_in_bounds ofMode ofSw ofSh ofDw ofDh ofSx ofSy ofCw ofCh ofDx ofDy ofOw ofOh h75
+  have p76a := v17_chrome_z_plane_separation chH chVh chZ chChz chMz chCy0 chCy1 chPy chMact chCinp h76
+  have p76b := v17_chrome_content_clipped chH chVh chZ chChz chMz chCy0 chCy1 chPy chMact chCinp h76
+  have p77 := v17_aspect_ratio_bounds arAx arNum arDen arKnown arDer h77
+  have p78 := v17_form_utf8_bounds fmIb fmCl fmCur fmS0 fmS1 fmPwd fmCpy fmAf
+                fmRg fmLg fmRc fmLc fmRk fmLk fmRf fmLf fmRa fmLa fmRm fmLm
+                fmRt fmDt fmRo fmDo fmAo fmDdh fmIh fmTv fmUa h78
+  have p78p : fmPwd = 0 ∨ fmCpy = 0 := by
+    unfold formInputIsoV17Ok at h78; simp only [decide_eq_true_eq] at h78; omega
+  have p79a := v17_find_caps_and_isolation fnQb fnSb fnM fnAi fnPe fnNo fnQr fnFr fnCr h79
+  have p79b := v17_find_revision_lock fnQb fnSb fnM fnAi fnPe fnNo fnQr fnFr fnCr h79
+  have p80a := v17_live_fx_raster_cap fxGc fxGr fxSc fxTr fxFl fxFp fxCb fxRb fxRp fxSo fxFc fxFi h80
+  have p80b : fxFc = 1 ∨ fxFi = 0 := by
+    unfold liveV16FxBudgetV17Ok at h80; simp only [decide_eq_true_eq] at h80; omega
+  have p81 := v17_gif_showcase_bounds gfW gfH gfF gfD gfB h81
+  omega
+
 end AlienBrowserSec

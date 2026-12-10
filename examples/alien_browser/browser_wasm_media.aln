@@ -225,7 +225,7 @@
            ((res/Ok bs1)
             (write-out (cat "{\"ok\":true,\"version\":\"15.0\",\"domains\":20,\"objects\":60,\"objects_v2\":60,\"caps_v2\":218,\"pool_slots\":12,\"recycled_slot\":\"tab-0\",\"next_nav_id\":"
                             (str (osb/browserosstate-next-nav-id bs1))
-                            ",\"lean4_theorems\":683,\"security_assertions\":1185,\"wasm_tier\":\"3-tier-lazy\",\"anet5\":true,\"anet_v2_manifest\":true,\"bm25_omnibox\":true,\"alienfs_opfs\":true,\"reader_ai_lazy\":true,\"audio_rt_pcm\":true,\"admc_v2\":true,\"wal_format\":\"ADML-v1\",\"wasm_profile\":\"lean-web\",\"aosn1_backend\":3,\"aosd1_confined\":true"
+                            ",\"lean4_theorems\":751,\"security_assertions\":1335,\"wasm_tier\":\"3-tier-lazy\",\"anet5\":true,\"anet_v2_manifest\":true,\"bm25_omnibox\":true,\"alienfs_opfs\":true,\"reader_ai_lazy\":true,\"audio_rt_pcm\":true,\"admc_v2\":true,\"wal_format\":\"ADML-v1\",\"wasm_profile\":\"lean-web\",\"aosn1_backend\":3,\"aosd1_confined\":true"
                             ",\"codecs\":[\"jpeg\",\"png\",\"gif\",\"webp-lossless\",\"bmp\",\"svg\",\"wav-pcm\",\"flac-pcm\",\"pdf\",\"zstd\",\"brotli\",\"gzip\"]}")
                        out-buf out-cap))))))))
 
