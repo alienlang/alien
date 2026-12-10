@@ -1615,7 +1615,7 @@
            (bigord1 (xa-append-fast cbigs bigord))
            (quos1 (xa-append-fast (nth 9 cres) quos))
            (data1 (xa-append-fast (nth 10 cres) data)))
-      (xa-par-merge-chunks-range res-vec (fx+ idx 1) end-idx mod1b vbase (fx+ pos cpos) gtbl1 acc1 cold1 syms1 symord1 strs1 strord1 bigs1 bigord1 quos1 data1 keep-vec-p))))
+      (xa-par-merge-chunks-range res-vec (fx+ idx 1) end-idx (xa-dws-merge-dbg-cmod mod1b cres 11) vbase (fx+ pos cpos) gtbl1 acc1 cold1 syms1 symord1 strs1 strord1 bigs1 bigord1 quos1 data1 keep-vec-p))))
 
 ;; Merge all parallel worker chunk outputs in `res-vec` into the master module.
 (def xa-par-merge-chunks-opts (res-vec idx mod1b vbase pos gtbl acc cold syms symord strs strord bigs bigord quos data keep-vec-p)

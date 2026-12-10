@@ -4600,7 +4600,7 @@ pub fn xa_air_h2l_fn_with_data(fn0: Val, data_map: Val) -> Val {
             nth(1, bi),
             nth(2, bi),
             nth(3, bi),
-            xa_air_fn_attrs(fn_)
+            xa_dws_h2l_remap_locals(xa_air_fn_attrs(fn_), xa_air_h2l_st_f64map(st2))
         )
     )
 }

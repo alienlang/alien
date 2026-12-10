@@ -1,4 +1,4 @@
-// [Alien pure view (cpp) | 57 fns, 0 structs | 2 effectful]
+// [Alien pure view (cpp) | 100 fns, 0 structs | 2 effectful]
 
 #include <any>
 #include <cstddef>
@@ -442,6 +442,15 @@ template <typename M, typename K, typename V> inline auto al_put(const M& m, con
     return r;
   } else { (void)m; (void)k; (void)v; return AlMap{}; }
 }
+template <typename M, typename K> inline bool al_has(const M& m, const K& k) {
+  using DM = std::decay_t<M>;
+  if constexpr (requires { typename DM::key_type; m.find(static_cast<typename DM::key_type>(k)); }) {
+    return m.find(static_cast<typename DM::key_type>(k)) != m.end();
+  } else if constexpr (std::is_same_v<DM, AlVal>) {
+    if (const auto* mp = m.template try_as<std::unordered_map<AlVal, AlVal>>()) return al_has(*mp, k);
+    return false;
+  } else { (void)m; (void)k; return false; }
+}
 template <typename M> inline auto al_map_keys(const M& m) {
   using DM = std::decay_t<M>;
   if constexpr (requires { typename DM::key_type; }) {
@@ -479,24 +488,87 @@ inline std::string al_read_file(const std::string&) { return {}; }
 [[nodiscard]] AlVal xa_dws_step(auto s, auto n, auto fi, auto p, auto stk, auto lp, auto ln, auto acc);
 [[nodiscard]] AlVal xa_dws_bare_dot_p(auto s, auto q, auto n);
 [[nodiscard]] AlVal xa_dws_pad13(auto xs, auto i, auto info, auto acc);
-[[nodiscard]] AlVal xa_dws_x64_label_loop(auto xs, auto dm, auto fl, auto cur, auto k, auto acc);
-[[nodiscard]] AlVal xa_dws_a64_label_loop(auto xs, auto dm, auto fl, auto cur, auto k, auto acc);
+[[nodiscard]] AlVal xa_dws_a64_non_ins_p(auto ins);
 [[nodiscard]] AlVal xa_dws_last_us(auto s, auto i);
 [[nodiscard]] AlVal xa_dws_rows_of(auto as, auto m, auto acc);
+[[nodiscard]] AlVal xa_dws_inl_fns(auto fs, auto as, auto m, auto inl_map, auto acc);
+[[nodiscard]] AlVal xa_dws_skip_below(auto as, auto lo);
+[[nodiscard]] AlVal xa_dws_fn_inl_segs(auto as, auto fhi, auto m, auto inl_map, auto acc);
+[[nodiscard]] AlVal xa_dws_inl_build_level(auto segs, auto depth, auto acc);
+[[nodiscard]] AlVal xa_dws_nth_or_nil(auto xs, auto n);
+[[nodiscard]] AlVal xa_dws_take_same_frame(auto segs, auto depth, auto frame, auto acc);
 
 /// Pack a file index and a 1-based line into a source position.
 [[nodiscard]] AlVal xa_dws_src(auto file, auto line) {
   return al_fx_add(al_fx_mul(file, int64_t{16777216}), line);
 }
 
+/// Raw packed position of a plain fixnum `src` or an inlined `#(inl pos chain)` vector.
+[[nodiscard]] AlVal xa_dws_src_pos(auto src) {
+  if (al_is_int(src)) {
+    return src;
+  } else if (al_is_vec(src) && al_eq(al_at_c<0>(src), al_sym("inl"))) {
+    return al_at_c<1>(src);
+  } else {
+    return int64_t{0};
+  }
+}
+
+/// Outermost-to-innermost inline chain `((callee . call-pos) ...)` of `src`, or nil when not inlined.
+[[nodiscard]] AlVal xa_dws_src_chain(auto src) {
+  if (al_is_vec(src) && al_eq(al_at_c<0>(src), al_sym("inl"))) {
+    return al_at_c<2>(src);
+  } else {
+    return nullptr;
+  }
+}
+
 /// File index of a source position.
 [[nodiscard]] AlVal xa_dws_src_file(auto src) {
-  return al_shr(src, int64_t{24});
+  return al_shr(xa_dws_src_pos(src), int64_t{24});
 }
 
 /// Line of a source position.
 [[nodiscard]] AlVal xa_dws_src_line(auto src) {
-  return (src & int64_t{16777215});
+  return (xa_dws_src_pos(src) & int64_t{16777215});
+}
+
+/// Wrap call-site `call-src` with `callee-name` and per-site `site-id` for AIR-H inlining; skips compiler-internal
+/// wrapper names (`__*`) and returns nil when `-g` is off.
+[[nodiscard]] AlVal xa_dws_inl_ctx(auto call_src, auto callee_name, auto site_id) {
+  if (al_is_null(call_src)) {
+    return nullptr;
+  } else if ((!al_is_str(callee_name)) ||
+    al_truthy(xa_dw_prefix_p(callee_name, "__air_lam_")) ||
+    al_truthy(xa_dw_prefix_p(callee_name, "__"))) {
+    return call_src;
+  } else {
+    return std::vector<AlVal>{al_sym("inl-site"), callee_name, call_src, site_id};
+  }
+}
+
+/// Merge a cloned callee instruction's `inst-src` with `call-src` (nil, plain pos, or `#(inl-site callee orig site)`).
+[[nodiscard]] AlVal xa_dws_inl_merge(auto inst_src, auto call_src) {
+  if (al_is_null(call_src)) {
+    return inst_src;
+  } else if (al_is_vec(call_src) && al_eq(al_at_c<0>(call_src), al_sym("inl-site"))) {
+    const auto callee = al_at_c<1>(call_src);
+    const auto orig = al_at_c<2>(call_src);
+    const auto sid = al_if((al_len(call_src) > int64_t{3}), [&]() { return al_at_c<3>(call_src); }, [&]() { return int64_t{0}; });
+    const auto cpos = xa_dws_src_pos(orig);
+    const auto outer = xa_dws_src_chain(orig);
+    const auto ipos = al_if(al_is_null(inst_src), [&]() { return cpos; }, [&]() { return xa_dws_src_pos(inst_src); });
+    [[maybe_unused]] const auto _x_th_1 = al_if(al_is_null(inst_src), [&]() { return nullptr; }, [&]() { return xa_dws_src_chain(inst_src); });
+    [[maybe_unused]] const auto _x_th_2 = al_cons(al_list(callee, cpos, sid), _x_th_1);
+    [[maybe_unused]] const auto _x_th_3 = al_append(outer, _x_th_2);
+    return std::vector<AlVal>{al_sym("inl"), ipos, _x_th_3};
+  } else {
+    if (al_is_null(inst_src)) {
+      return call_src;
+    } else {
+      return inst_src;
+    }
+  }
 }
 
 /// Number of elements of the proper part of a list.
@@ -935,14 +1007,254 @@ inline std::string al_read_file(const std::string&) { return {}; }
   }
 }
 
-/// The `-g` debug context stored on the compiler module: `#(xa-dwarf tables checkpoints)` for program sources `paths`.
+/// The `-g` debug context stored on the compiler module: `#(xa-dwarf tables checkpoints inl-ctx fn-locals)` for `paths`.
 // effects: (!fs-ro !try)
 [[nodiscard]] AlVal xa_dws_ctx(auto paths) {
   return std::vector<AlVal>{
     al_sym("xa-dwarf"),
     xa_dws_tables(paths, int64_t{1}, AlMap{}),
     nullptr,
+    std::vector<AlVal>{int64_t{1}, AlMap{}, AlMap{}},
+    AlMap{},
   };
+}
+
+/// Rebuild the 5-slot `:dbg` vector preserving slots 3 (`inl-ctx`) and 4 (`fn-locals`) when present.
+[[nodiscard]] AlVal xa_dws_dbg_with_ckpts(auto d, auto ckpts) {
+  return std::vector<AlVal>{
+    al_at_c<0>(d),
+    al_at_c<1>(d),
+    ckpts,
+    al_if((al_len(d) > int64_t{3}), [&]() { return al_at_c<3>(d); }, [&]() { return std::vector<AlVal>{int64_t{1}, AlMap{}, AlMap{}}; }),
+    al_if((al_len(d) > int64_t{4}), [&]() { return al_at_c<4>(d); }, [&]() { return AlMap{}; }),
+  };
+}
+
+/// Initialize a worker chunk's `:dbg` vector with a disjoint `inl-ctx` id range starting at `base-id + 1`.
+[[nodiscard]] AlVal xa_dws_dbg_worker(auto d, auto base_id) {
+  if (!al_is_vec(d)) {
+    return d;
+  } else {
+    return std::vector<AlVal>{
+      al_at_c<0>(d),
+      al_at_c<1>(d),
+      nullptr,
+      std::vector<AlVal>{al_fx_add(base_id, int64_t{1}), AlMap{}, AlMap{}},
+      AlMap{},
+    };
+  }
+}
+
+/// Copy all key/value pairs from map `src` into map `dst`.
+[[nodiscard]] AlVal xa_dws_merge_map_loop(auto ks, auto src, auto dst) {
+  if (al_is_null(ks)) {
+    return dst;
+  } else {
+    return xa_dws_merge_map_loop(
+      al_tail(ks),
+      src,
+      al_put(dst, al_head(ks), al_get(src, al_head(ks)))
+    );
+  }
+}
+
+/// Merge map `src` into map `dst` (nil-safe).
+[[nodiscard]] AlVal xa_dws_merge_map(auto src, auto dst) {
+  if ((!al_is_map(src)) || (al_len(src) == int64_t{0})) {
+    if (al_is_map(dst)) {
+      return dst;
+    } else {
+      return AlMap{};
+    }
+  } else {
+    return xa_dws_merge_map_loop(
+      al_map_keys(src),
+      src,
+      al_if(al_is_map(dst), [&]() { return dst; }, [&]() { return AlMap{}; })
+    );
+  }
+}
+
+/// True when `d` is a genuine `'xa-dwarf` `:dbg` metadata vector.
+[[nodiscard]] AlVal xa_dws_dbg_vec_p(auto d) {
+  return (al_is_vec(d) && (al_len(d) > int64_t{0}) && al_eq(al_at_c<0>(d), al_sym("xa-dwarf")));
+}
+
+/// Merge worker `:dbg` vector `d2` (slots 3 `id->chain` and 4 `fn-locals`) into master `:dbg` vector `d1`.
+[[nodiscard]] AlVal xa_dws_merge_dbg(auto d1, auto d2) {
+  if ((!al_truthy(xa_dws_dbg_vec_p(d1))) || (!al_truthy(xa_dws_dbg_vec_p(d2)))) {
+    return d1;
+  } else {
+    const auto ic1 = al_if((al_len(d1) > int64_t{3}), [&]() { return al_at_c<3>(d1); }, [&]() { return std::vector<AlVal>{int64_t{1}, AlMap{}, AlMap{}}; });
+    const auto ic2 = al_if((al_len(d2) > int64_t{3}), [&]() { return al_at_c<3>(d2); }, [&]() { return nullptr; });
+    const auto icm = [&]() -> AlVal {
+      if (al_is_vec(ic2)) {
+        return std::vector<AlVal>{
+          al_if((al_at_c<0>(ic2) > al_at_c<0>(ic1)), [&]() { return al_at_c<0>(ic2); }, [&]() { return al_at_c<0>(ic1); }),
+          xa_dws_merge_map(al_at_c<1>(ic2), al_at_c<1>(ic1)),
+          xa_dws_merge_map(al_at_c<2>(ic2), al_at_c<2>(ic1)),
+        };
+      } else {
+        return ic1;
+      }
+    }();
+    const auto fl1 = al_if((al_len(d1) > int64_t{4}), [&]() { return al_at_c<4>(d1); }, [&]() { return AlMap{}; });
+    const auto fl2 = al_if((al_len(d2) > int64_t{4}), [&]() { return al_at_c<4>(d2); }, [&]() { return nullptr; });
+    return std::vector<AlVal>{
+      al_at_c<0>(d1),
+      al_at_c<1>(d1),
+      al_at_c<2>(d1),
+      icm,
+      xa_dws_merge_map(fl2, fl1),
+    };
+  }
+}
+
+/// Merge worker `cmod`'s `:dbg` into master `mod` (no-op when `-g` is off).
+[[nodiscard]] AlVal xa_dws_merge_dbg_cm(auto mod, auto cm) {
+  const auto d1 = xa_cmod_xcmdbg(mod);
+  const auto d2 = xa_cmod_xcmdbg(cm);
+  if ((!al_truthy(xa_dws_dbg_vec_p(d1))) || (!al_truthy(xa_dws_dbg_vec_p(d2)))) {
+    return mod;
+  } else {
+    return xa_cmod_upd(mod, al_sym(":dbg"), xa_dws_merge_dbg(d1, d2));
+  }
+}
+
+/// Merge element `idx` (worker `:dbg`) of chunk result `cres` into master `mod` (no-op when `-g` is off).
+[[nodiscard]] AlVal xa_dws_merge_dbg_cmod(auto mod, auto cres, auto idx) {
+  if ((!al_truthy(xa_dws_dbg_vec_p(xa_cmod_xcmdbg(mod)))) || (xa_list_len(cres) <= idx)) {
+    return mod;
+  } else {
+    const auto d2 = al_nth(idx, cres);
+    if (!al_truthy(xa_dws_dbg_vec_p(d2))) {
+      return mod;
+    } else {
+      return xa_cmod_upd(mod, al_sym(":dbg"), xa_dws_merge_dbg(xa_cmod_xcmdbg(mod), d2));
+    }
+  }
+}
+
+/// Intern an inline chain `chain` in `inl-ctx` (`#(next-id id->chain chain->id)`), returning `(id . new-inl-ctx)`.
+[[nodiscard]] AlVal xa_dws_intern_inl(auto chain, auto inl_ctx) {
+  const auto hit = al_get(al_at_c<2>(inl_ctx), chain);
+  if (!al_is_null(hit)) {
+    return al_cons(hit, inl_ctx);
+  } else {
+    const auto id = al_at_c<0>(inl_ctx);
+    return al_cons(id, std::vector<AlVal>{
+      al_fx_add(id, int64_t{1}),
+      al_put(al_at_c<1>(inl_ctx), id, chain),
+      al_put(al_at_c<2>(inl_ctx), chain, id),
+    });
+  }
+}
+
+/// True when lexical binding name `nm` is a user-authored local variable (not a compiler-generated temp or gensym).
+[[nodiscard]] AlVal xa_dws_l_user_local_p(auto nm) {
+  return (al_is_str(nm) &&
+    (al_len(nm) > int64_t{0}) &&
+    (!(al_equal(nm, "_"))) &&
+    (!(al_truthy(xa_dw_prefix_p(nm, "__")))) &&
+    (!(al_truthy(xa_dw_prefix_p(nm, "_xa_")))) &&
+    (!(al_truthy(xa_dw_prefix_p(nm, "tcd_")))) &&
+    (al_string_find(nm, "#", int64_t{0}) < int64_t{0}) &&
+    (al_string_find(nm, "@", int64_t{0}) < int64_t{0}));
+}
+
+/// Record a named `let`/`let*`/`mv-let` binding on the lowering state's `-g` debug slot (no-op without `-g`),
+/// using the just-finished binding initializer's line when available.
+[[nodiscard]] AlVal xa_dws_l_record_local(auto st, auto nm, auto ssa_var) {
+  const auto d = xa_air_l_st_dbg(st);
+  if (al_is_null(d) || (!al_is_str(ssa_var)) || (!al_truthy(xa_dws_l_user_local_p(nm)))) {
+    return st;
+  } else {
+    const auto locs = al_if((al_len(d) > int64_t{2}), [&]() { return al_at_c<2>(d); }, [&]() { return nullptr; });
+    const auto dsrc = al_if(((al_len(d) > int64_t{3}) && al_is_int(al_at_c<3>(d))), [&]() { return al_at_c<3>(d); }, [&]() { return al_at_c<0>(d); });
+    return xa_air_l_st_set_dbg(
+      st,
+      std::vector<AlVal>{
+        al_at_c<0>(d),
+        al_at_c<1>(d),
+        al_cons(std::vector<AlVal>{nm, dsrc, ssa_var, "val"}, locs),
+        nullptr,
+      }
+    );
+  }
+}
+
+/// Remap `"dbg-locals"` SSA names through H2L's `f64map` so unboxed `f64` locals track their `f64` vreg.
+[[nodiscard]] AlVal xa_dws_h2l_remap_locs(auto locs, auto f64map, auto acc) {
+  if (al_is_null(locs)) {
+    return al_reverse(acc);
+  } else {
+    const auto it = al_head(locs);
+    const auto v = al_at_c<2>(it);
+    const auto hit = al_get(f64map, v);
+    return xa_dws_h2l_remap_locs(
+      al_tail(locs),
+      f64map,
+      al_cons(al_if(al_is_str(hit), [&]() { return std::vector<AlVal>{al_at_c<0>(it), al_at_c<1>(it), hit, "f64"}; }, [&]() { return it; }), acc)
+    );
+  }
+}
+
+/// Update the `"dbg-locals"` attribute in `attrs` using H2L's `f64map` (O(1) no-op when `-g` is off or `f64map` empty).
+[[nodiscard]] AlVal xa_dws_h2l_remap_attrs(auto attrs, auto f64map, auto acc) {
+  if (al_is_null(attrs)) {
+    return al_reverse(acc);
+  } else {
+    const auto a = al_head(attrs);
+    if (al_is_pair(a) && al_equal(al_head(a), "dbg-locals") && al_is_pair(al_tail(a))) {
+      return xa_dws_h2l_remap_attrs(
+        al_tail(attrs),
+        f64map,
+        al_cons(al_list("dbg-locals", xa_dws_h2l_remap_locs(al_head(al_tail(a)), f64map, nullptr)), acc)
+      );
+    } else {
+      return xa_dws_h2l_remap_attrs(al_tail(attrs), f64map, al_cons(a, acc));
+    }
+  }
+}
+
+/// Remap `"dbg-locals"` function attribute entries when `f64map` is non-empty (no-op without `-g`).
+[[nodiscard]] AlVal xa_dws_h2l_remap_locals(auto attrs, auto f64map) {
+  if (al_is_null(attrs) ||
+    (!al_is_map(f64map)) ||
+    (al_len(f64map) == int64_t{0}) ||
+    al_is_null(xa_air_v_get_attr(attrs, "dbg-locals"))) {
+    return attrs;
+  } else {
+    return xa_dws_h2l_remap_attrs(attrs, f64map, nullptr);
+  }
+}
+
+/// Deduplicate recorded `(name, ssa-var)` local entries in program order, keeping the first declaration per pair.
+[[nodiscard]] AlVal xa_dws_l_dedup_locals(auto xs, auto seen, auto acc) {
+  if (al_is_null(xs)) {
+    return al_reverse(acc);
+  } else {
+    const auto it = al_head(xs);
+    const auto k = al_cons(al_at_c<0>(it), al_at_c<2>(it));
+    if (al_has(seen, k)) {
+      return xa_dws_l_dedup_locals(al_tail(xs), seen, acc);
+    } else {
+      return xa_dws_l_dedup_locals(al_tail(xs), al_put(seen, k, true), al_cons(it, acc));
+    }
+  }
+}
+
+/// Attach recorded `-g` local bindings as a `"dbg-locals"` function attribute when present (unchanged without `-g`).
+[[nodiscard]] AlVal xa_dws_l_attach_locals(auto st, auto attrs) {
+  const auto d = xa_air_l_st_dbg(st);
+  if (al_is_null(d) || (al_len(d) <= int64_t{2}) || al_is_null(al_at_c<2>(d))) {
+    return attrs;
+  } else {
+    return al_cons(al_list(
+      "dbg-locals",
+      xa_dws_l_dedup_locals(al_reverse(al_at_c<2>(d)), AlMap{}, nullptr)
+    ), attrs);
+  }
 }
 
 /// Debug info of definition `fname` under `-g`: its own table, else that of its source owner (lambda owner or generic
@@ -1055,7 +1367,15 @@ inline std::string al_read_file(const std::string&) { return {}; }
       in_tail,
       want_mv,
       al_cons(al_list(al_sym("dbg-src"), al_at_c<0>(d)), kstk),
-      xa_air_l_st_set_dbg(st, std::vector<AlVal>{s, al_at_c<1>(d)})
+      xa_air_l_st_set_dbg(
+        st,
+        std::vector<AlVal>{
+          s,
+          al_at_c<1>(d),
+          al_if((al_len(d) > int64_t{2}), [&]() { return al_at_c<2>(d); }, [&]() { return nullptr; }),
+          nullptr,
+        }
+      )
     );
   }
 }
@@ -1075,18 +1395,34 @@ inline std::string al_read_file(const std::string&) { return {}; }
       allow_t,
       allow_f,
       al_cons(al_list(al_sym("dbg-src"), al_at_c<0>(d)), kstk),
-      xa_air_l_st_set_dbg(st, std::vector<AlVal>{s, al_at_c<1>(d)})
+      xa_air_l_st_set_dbg(
+        st,
+        std::vector<AlVal>{
+          s,
+          al_at_c<1>(d),
+          al_if((al_len(d) > int64_t{2}), [&]() { return al_at_c<2>(d); }, [&]() { return nullptr; }),
+          nullptr,
+        }
+      )
     );
   }
 }
 
-/// Restore the current source position `src` saved by a `dbg-src` frame.
+/// Restore the current source position `src` saved by a `dbg-src` frame, remembering the popped child line in slot 3.
 [[nodiscard]] AlVal xa_dws_l_restore(auto st, auto src) {
   const auto d = xa_air_l_st_dbg(st);
   if (al_is_null(d)) {
     return st;
   } else {
-    return xa_air_l_st_set_dbg(st, std::vector<AlVal>{src, al_at_c<1>(d)});
+    return xa_air_l_st_set_dbg(
+      st,
+      std::vector<AlVal>{
+        src,
+        al_at_c<1>(d),
+        al_if((al_len(d) > int64_t{2}), [&]() { return al_at_c<2>(d); }, [&]() { return nullptr; }),
+        al_at_c<0>(d),
+      }
+    );
   }
 }
 
@@ -1128,22 +1464,33 @@ inline std::string al_read_file(const std::string&) { return {}; }
   if ((!al_is_vec(d)) || al_is_null(al_at_c<2>(d))) {
     return cmod;
   } else {
-    return xa_cmod_upd(
-      cmod,
-      al_sym(":dbg"),
-      std::vector<AlVal>{al_at_c<0>(d), al_at_c<1>(d), nullptr}
+    return xa_cmod_upd(cmod, al_sym(":dbg"), xa_dws_dbg_with_ckpts(d, nullptr));
+  }
+}
+
+/// Destination vreg names of an AIR-L instruction's `dsts` list.
+[[nodiscard]] AlVal xa_dws_dst_names(auto dsts, auto acc) {
+  if (al_is_null(dsts)) {
+    return al_reverse(acc);
+  } else {
+    const auto nm = xa_air_v_dst_name(al_head(dsts));
+    return xa_dws_dst_names(
+      al_tail(dsts),
+      al_if(al_is_str(nm), [&]() { return al_cons(nm, acc); }, [&]() { return acc; })
     );
   }
 }
 
-/// Codegen state `st` with a checkpoint for AIR-L instruction `i` of `insts` (unchanged without `-g` or position).
+/// Codegen state `st` with a checkpoint for AIR-L instruction `i` of `insts` (unchanged without `-g`).
 [[nodiscard]] AlVal xa_dws_x64_ckpt_at(auto insts, auto i, auto st) {
   const auto d = xa_cmod_xcmdbg(al_nth(int64_t{2}, st));
   if (!al_is_vec(d)) {
     return st;
   } else {
-    const auto src = xa_air_inst_src(xa_air_v_inst_at(insts, i));
-    if (al_is_null(src)) {
+    const auto ins = xa_air_v_inst_at(insts, i);
+    const auto src = xa_air_inst_src(ins);
+    const auto dns = xa_dws_dst_names(xa_air_inst_dsts(ins), nullptr);
+    if (al_is_null(src) && al_is_null(dns)) {
       return st;
     } else {
       return al_list(
@@ -1152,11 +1499,10 @@ inline std::string al_read_file(const std::string&) { return {}; }
         xa_cmod_upd(
           al_nth(int64_t{2}, st),
           al_sym(":dbg"),
-          std::vector<AlVal>{
-            al_at_c<0>(d),
-            al_at_c<1>(d),
-            al_cons(al_list(al_nth(int64_t{0}, st), al_nth(int64_t{1}, st), src), al_at_c<2>(d)),
-          }
+          xa_dws_dbg_with_ckpts(
+            d,
+            al_cons(al_list(al_nth(int64_t{0}, st), al_nth(int64_t{1}, st), src, dns), al_at_c<2>(d))
+          )
         )
       );
     }
@@ -1173,8 +1519,8 @@ inline std::string al_read_file(const std::string&) { return {}; }
   }
 }
 
-/// `(instruction . src)` pairs of the reversed IR list `pos`, split by the checkpoints `ks` (latest first) whose
-/// list `w` (0 hot, 1 cold) marks where each one began; prepended to `acc` in program order.
+/// `(instruction . (src . dst-names))` pairs of the reversed IR list `pos`, split by the checkpoints `ks` (latest
+/// first) whose list `w` (0 hot, 1 cold) marks where each one began; prepended to `acc` in program order.
 [[nodiscard]] AlVal xa_dws_x64_assign(auto pos, auto ks, auto w, auto acc) {
   if (al_is_null(ks) || (!al_is_pair(pos))) {
     return acc;
@@ -1185,12 +1531,12 @@ inline std::string al_read_file(const std::string&) { return {}; }
       al_tail(pos),
       ks,
       w,
-      al_cons(al_cons(al_head(pos), al_nth(int64_t{2}, al_head(ks))), acc)
+      al_cons(al_cons(al_head(pos), al_cons(al_nth(int64_t{2}, al_head(ks)), al_nth(int64_t{3}, al_head(ks)))), acc)
     );
   }
 }
 
-/// Bucket the `(instruction . src)` pairs `rev` (reverse program order) by instruction content.
+/// Bucket the `(instruction . info)` pairs `rev` (reverse program order) by instruction content.
 [[nodiscard]] AlVal xa_dws_x64_bucket(auto rev, auto m) {
   if (al_is_null(rev)) {
     return m;
@@ -1200,7 +1546,7 @@ inline std::string al_read_file(const std::string&) { return {}; }
   }
 }
 
-/// The content -> `(object . src)` map of one function's freshly lowered IR `st3`, or nil without `-g`.
+/// The content -> `(object . (src . dst-names))` map of one function's freshly lowered IR `st3`, or nil without `-g`.
 [[nodiscard]] AlVal xa_dws_x64_map(auto st3) {
   const auto d = xa_cmod_xcmdbg(al_nth(int64_t{2}, st3));
   if ((!al_is_vec(d)) || al_is_null(al_at_c<2>(d))) {
@@ -1212,7 +1558,7 @@ inline std::string al_read_file(const std::string&) { return {}; }
   }
 }
 
-/// Remove the entry for object `ins` from bucket `es`: `(src . remaining)`, or nil when absent.
+/// Remove the entry for object `ins` from bucket `es`: `(info . remaining)`, or nil when absent.
 [[nodiscard]] AlVal xa_dws_take_eq(auto es, auto ins, auto pre) {
   if (al_is_null(es)) {
     return nullptr;
@@ -1223,44 +1569,551 @@ inline std::string al_read_file(const std::string&) { return {}; }
   }
 }
 
-/// Final IR `ir` of function `fn-lbl` with its `xdbg_*` labels and, right after the entry label, the marker label
-/// `xdbg_<fn>_m` that tells the production peephole to look past them (`ir` unchanged when `dm` is nil).
-[[nodiscard]] AlVal xa_dws_x64_label(auto ir, auto dm, auto fn_lbl) {
-  if (al_is_null(dm) || (!al_is_pair(ir))) {
-    return ir;
+/// True when GPR id `r` is callee-saved on `a64` (x19..x25, x28) or x86-64 (rbx=3, r14=14, r15=15).
+[[nodiscard]] AlVal xa_dws_cs_gpr_p(auto r, auto a64) {
+  if (al_truthy(a64)) {
+    return (((r >= int64_t{19}) && (r <= int64_t{25})) || (r == int64_t{28}));
   } else {
-    const auto fl = al_if(al_is_str(fn_lbl), [&]() { return fn_lbl; }, [&]() { return al_format_sexp(fn_lbl); });
-    const auto out = xa_dws_x64_label_loop(al_tail(ir), dm, fl, nullptr, int64_t{0}, nullptr);
-    return al_cons(al_head(ir), al_cons(al_list(int64_t{0}, xa_dw_join(al_list("xdbg_", fl, "_m"))), out));
+    return ((r == int64_t{3}) || (r == int64_t{14}) || (r == int64_t{15}));
   }
 }
 
-/// Walk the final IR, inserting a label wherever the instruction's position differs from `cur`. Never before a
-/// tail-call store (op 150): the encoder fuses it with the instruction before it unless a label intervenes.
-[[nodiscard]] AlVal xa_dws_x64_label_loop(auto xs, auto dm, auto fl, auto cur, auto k, auto acc) {
+/// True when final backend IR instruction `ins` does not fall through (jump, branch-reg, return, trap).
+[[nodiscard]] AlVal xa_dws_nofall_ir_p(auto ins, auto a64) {
+  if (!al_is_pair(ins)) {
+    return nullptr;
+  } else {
+    const auto op = al_head(ins);
+    if (al_truthy(a64)) {
+      return (al_eq(op, al_sym("b")) ||
+        al_eq(op, al_sym("b-far")) ||
+        al_eq(op, al_sym("br")) ||
+        al_eq(op, al_sym("ret")) ||
+        al_eq(op, al_sym("brk")) ||
+        al_eq(op, al_sym("udf")));
+    } else {
+      return (al_is_int(op) &&
+        ((op == int64_t{7}) ||
+          (op == int64_t{8}) ||
+          (op == int64_t{21}) ||
+          (op == int64_t{60}) ||
+          (op == int64_t{115})));
+    }
+  }
+}
+
+/// Scan one AIR-L block's instructions for `f64` boxing (`l.store f64` + `l.tag 5`) and `i64` fixnum tagging
+/// (`l.shl 3` + `l.fix.word`), recording `boxed-var -> (unboxed-var . type)` in `ubm`.
+[[nodiscard]] AlVal xa_dws_unbox_scan_insts(auto insts, auto i, auto n, auto f64p, auto shl3, auto ubm) {
+  if (i >= n) {
+    return std::vector<AlVal>{f64p, shl3, ubm};
+  } else {
+    const auto ins = xa_air_v_inst_at(insts, i);
+    const auto op = al_str(xa_air_inst_op(ins));
+    const auto args = xa_air_inst_args(ins);
+    const auto dsts = xa_air_inst_dsts(ins);
+    const auto d0 = al_if(al_is_pair(dsts), [&]() { return xa_air_v_dst_name(al_head(dsts)); }, [&]() { return nullptr; });
+    if (al_equal(op, "l.store") &&
+      (xa_list_len(args) == int64_t{4}) &&
+      al_eq(xa_air_v_op_tag(al_nth(int64_t{0}, args)), al_sym("imm-type")) &&
+      al_equal(al_str(xa_air_v_op_arg1(al_nth(int64_t{0}, args))), "f64") &&
+      al_eq(xa_air_v_op_tag(al_nth(int64_t{1}, args)), al_sym("var")) &&
+      al_eq(xa_air_v_op_tag(al_nth(int64_t{3}, args)), al_sym("var")) &&
+      al_eq(xa_air_v_op_tag(al_nth(int64_t{2}, args)), al_sym("imm-i")) &&
+      (xa_air_v_op_arg1(al_nth(int64_t{2}, args)) == int64_t{8})) {
+      return xa_dws_unbox_scan_insts(
+        insts,
+        al_fx_add(i, int64_t{1}),
+        n,
+        al_put(f64p, xa_air_v_op_arg1(al_nth(int64_t{1}, args)), xa_air_v_op_arg1(al_nth(int64_t{3}, args))),
+        shl3,
+        ubm
+      );
+    } else if (al_equal(op, "l.tag") &&
+      al_is_str(d0) &&
+      (xa_list_len(args) == int64_t{2}) &&
+      al_eq(xa_air_v_op_tag(al_nth(int64_t{0}, args)), al_sym("var")) &&
+      al_eq(xa_air_v_op_tag(al_nth(int64_t{1}, args)), al_sym("imm-i")) &&
+      (xa_air_v_op_arg1(al_nth(int64_t{1}, args)) == int64_t{5}) &&
+      al_has(f64p, xa_air_v_op_arg1(al_nth(int64_t{0}, args)))) {
+      return xa_dws_unbox_scan_insts(
+        insts,
+        al_fx_add(i, int64_t{1}),
+        n,
+        f64p,
+        shl3,
+        al_put(ubm, d0, al_cons(al_get(f64p, xa_air_v_op_arg1(al_nth(int64_t{0}, args))), "f64"))
+      );
+    } else if (al_equal(op, "l.shl") &&
+      al_is_str(d0) &&
+      (xa_list_len(args) == int64_t{2}) &&
+      al_eq(xa_air_v_op_tag(al_nth(int64_t{0}, args)), al_sym("var")) &&
+      al_eq(xa_air_v_op_tag(al_nth(int64_t{1}, args)), al_sym("imm-i")) &&
+      (xa_air_v_op_arg1(al_nth(int64_t{1}, args)) == int64_t{3})) {
+      return xa_dws_unbox_scan_insts(
+        insts,
+        al_fx_add(i, int64_t{1}),
+        n,
+        f64p,
+        al_put(shl3, d0, xa_air_v_op_arg1(al_nth(int64_t{0}, args))),
+        ubm
+      );
+    } else if (al_equal(op, "l.fix.word") &&
+      al_is_str(d0) &&
+      al_is_pair(args) &&
+      al_eq(xa_air_v_op_tag(al_head(args)), al_sym("var")) &&
+      al_has(shl3, xa_air_v_op_arg1(al_head(args)))) {
+      return xa_dws_unbox_scan_insts(
+        insts,
+        al_fx_add(i, int64_t{1}),
+        n,
+        f64p,
+        shl3,
+        al_put(ubm, d0, al_cons(al_get(shl3, xa_air_v_op_arg1(al_head(args))), "i64"))
+      );
+    } else {
+      return xa_dws_unbox_scan_insts(insts, al_fx_add(i, int64_t{1}), n, f64p, shl3, ubm);
+    }
+  }
+}
+
+/// Scan all blocks of AIR-L function `fn` to recover unboxed `f64`/`i64` SSA variables for boxed `val` locals.
+[[nodiscard]] AlVal xa_dws_unbox_scan_blks(auto blocks, auto b, auto nb, auto f64p, auto shl3, auto ubm) {
+  if (b >= nb) {
+    return ubm;
+  } else {
+    const auto insts = xa_air_blk_insts(xa_air_v_blk_at(blocks, b));
+    const auto r = xa_dws_unbox_scan_insts(insts, int64_t{0}, xa_air_v_ninsts(insts), f64p, shl3, ubm);
+    return xa_dws_unbox_scan_blks(
+      blocks,
+      al_fx_add(b, int64_t{1}),
+      nb,
+      al_at_c<0>(r),
+      al_at_c<1>(r),
+      al_at_c<2>(r)
+    );
+  }
+}
+
+/// Build `boxed-vname -> (unboxed-vname . ty)` map for an AIR-L function.
+[[nodiscard]] AlVal xa_dws_unbox_scan(auto air_l_fn) {
+  const auto blocks = xa_air_fn_blocks(air_l_fn);
+  return xa_dws_unbox_scan_blks(
+    blocks,
+    int64_t{0},
+    xa_air_v_nblks(blocks),
+    AlMap{},
+    AlMap{},
+    AlMap{}
+  );
+}
+
+/// True when AIR type string `ty` is a supported DWARF base type (`val`, `i64`, `f64`, `b1`).
+[[nodiscard]] AlVal xa_dws_dwarf_type(auto ty) {
+  if (al_equal(ty, "i64")) {
+    return "i64";
+  } else if (al_equal(ty, "f64")) {
+    return "f64";
+  } else if (al_equal(ty, "b1")) {
+    return "b1";
+  } else {
+    return "val";
+  }
+}
+
+/// Resolve one SSA variable `vname` of DWARF type `vty` to a backend location `xloc`, or nil when ineligible.
+[[nodiscard]] AlVal xa_dws_resolve_one_xloc(auto vname, auto vty, auto loc_map, auto vmap, auto fr, auto a64, auto skip_cs_p, auto skip_raw_p) {
+  const auto vid = al_if(al_is_map(vmap), [&]() { return xa_air_ra_vmap_get(vmap, vname); }, [&]() { return nullptr; });
+  const auto loc = al_if((al_is_int(vid) && al_is_map(loc_map)), [&]() { return al_get(loc_map, vid); }, [&]() { return nullptr; });
+  const auto frameless = al_if(al_truthy(a64), [&]() { return xa_be_a64_fr_frameless_p(fr); }, [&]() { return xa_be_x64_fr_frameless_p(fr); });
+  const auto raw_p = (al_is_pair(loc) && al_eq(al_head(loc), al_sym("raw-slot")));
+  const auto ok0 = ((!al_is_null(loc)) &&
+    (!(al_truthy(skip_raw_p) && al_truthy(raw_p))) &&
+    (!(al_is_pair(loc) &&
+      (al_eq(al_head(loc), al_sym("simd-slot")) ||
+        al_eq(al_head(loc), al_sym("scratch-slot")) ||
+        al_eq(al_head(loc), al_sym("fp-tmp")) ||
+        al_eq(al_head(loc), al_sym("fp-tmp2")) ||
+        al_eq(al_head(loc), al_sym("simd-tmp")) ||
+        al_eq(al_head(loc), al_sym("simd-tmp2")) ||
+        al_eq(al_head(loc), al_sym("ymm-tmp"))))));
+  const auto xloc = [&]() -> AlVal {
+    if (al_truthy(ok0)) {
+      if (al_truthy(a64)) {
+        return xa_be_a64_resolve_loc(loc, fr);
+      } else {
+        return xa_be_x64_resolve_loc(loc, fr);
+      }
+    } else {
+      return nullptr;
+    }
+  }();
+  if (al_is_pair(xloc) &&
+    (!(al_eq(al_head(xloc), al_sym("mem")) && al_truthy(frameless))) &&
+    (!(al_eq(al_head(xloc), al_sym("gpr")) &&
+      al_truthy(skip_cs_p) &&
+      al_truthy(xa_dws_cs_gpr_p(al_tail(xloc), a64)))) &&
+    (!(al_eq(al_head(xloc), al_sym("ymm")))) &&
+    (al_eq(al_head(xloc), al_sym("gpr")) ||
+      al_eq(al_head(xloc), al_sym("mem")) ||
+      (al_equal(vty, "f64") &&
+        (al_eq(al_head(xloc), al_sym("xmm")) || al_eq(al_head(xloc), al_sym("fpr")))))) {
+    return xloc;
+  } else {
+    return nullptr;
+  }
+}
+
+/// Resolve a function's recorded `"dbg-locals"` against RA `loc-map`, `vmap`, and frame `fr`.
+/// Returns `(resolved-list . vname->idxs-map)` where each resolved entry is `#(idx nm file line vty xloc ssa-var fb)`.
+[[nodiscard]] AlVal xa_dws_resolve_locals(auto locs, auto loc_map, auto vmap, auto fr, auto valtbl, auto ubm, auto a64, auto skip_cs_p, auto skip_raw_p, auto idx, auto acc, auto vm) {
+  if (al_is_null(locs)) {
+    return al_cons(al_reverse(acc), vm);
+  } else {
+    const auto it = al_head(locs);
+    const auto nm = al_at_c<0>(it);
+    const auto dsrc = al_at_c<1>(it);
+    const auto fi = xa_dws_src_file(dsrc);
+    const auto ln = xa_dws_src_line(dsrc);
+    const auto v0 = al_at_c<2>(it);
+    const auto vty00 = al_if(al_is_map(valtbl), [&]() { return xa_air_v_val_type(v0, valtbl); }, [&]() { return al_at_c<3>(it); });
+    const auto vty0 = xa_dws_dwarf_type(al_if(al_is_str(vty00), [&]() { return vty00; }, [&]() { return al_at_c<3>(it); }));
+    const auto xloc0 = xa_dws_resolve_one_xloc(v0, vty0, loc_map, vmap, fr, a64, skip_cs_p, skip_raw_p);
+    const auto uh = al_if(al_is_map(ubm), [&]() { return al_get(ubm, v0); }, [&]() { return nullptr; });
+    const auto xloc_u = [&]() -> AlVal {
+      if (al_is_pair(uh) && (!(al_equal(al_head(uh), v0)))) {
+        return xa_dws_resolve_one_xloc(
+          al_head(uh),
+          al_tail(uh),
+          loc_map,
+          vmap,
+          fr,
+          a64,
+          skip_cs_p,
+          skip_raw_p
+        );
+      } else {
+        return nullptr;
+      }
+    }();
+    if (!al_is_null(xloc_u)) {
+      const auto has_fb = (!al_is_null(xloc0));
+      const auto fb_idx = al_fx_add(idx, int64_t{1});
+      const auto fb = al_if(al_truthy(has_fb), [&]() { return std::vector<AlVal>{fb_idx, nm, fi, ln, vty0, xloc0, v0, nullptr}; }, [&]() { return nullptr; });
+      const auto rec = std::vector<AlVal>{idx, nm, fi, ln, al_tail(uh), xloc_u, al_head(uh), fb};
+      const auto vm1 = al_put(vm, al_head(uh), al_cons(idx, al_get(vm, al_head(uh))));
+      const auto vm2 = al_if(al_truthy(has_fb), [&]() { return al_put(vm1, v0, al_cons(fb_idx, al_get(vm1, v0))); }, [&]() { return vm1; });
+      return xa_dws_resolve_locals(
+        al_tail(locs),
+        loc_map,
+        vmap,
+        fr,
+        valtbl,
+        ubm,
+        a64,
+        skip_cs_p,
+        skip_raw_p,
+        al_if(al_truthy(has_fb), [&]() { return al_fx_add(idx, int64_t{2}); }, [&]() { return al_fx_add(idx, int64_t{1}); }),
+        al_cons(rec, acc),
+        vm2
+      );
+    } else if (!al_is_null(xloc0)) {
+      const auto rec = std::vector<AlVal>{idx, nm, fi, ln, vty0, xloc0, v0, nullptr};
+      return xa_dws_resolve_locals(
+        al_tail(locs),
+        loc_map,
+        vmap,
+        fr,
+        valtbl,
+        ubm,
+        a64,
+        skip_cs_p,
+        skip_raw_p,
+        al_fx_add(idx, int64_t{1}),
+        al_cons(rec, acc),
+        al_put(vm, v0, al_cons(idx, al_get(vm, v0)))
+      );
+    } else {
+      return xa_dws_resolve_locals(
+        al_tail(locs),
+        loc_map,
+        vmap,
+        fr,
+        valtbl,
+        ubm,
+        a64,
+        skip_cs_p,
+        skip_raw_p,
+        idx,
+        acc,
+        vm
+      );
+    }
+  }
+}
+
+/// Update `last-def` map (`vname -> seq`) for all names in `dnames` that appear in `vm`.
+[[nodiscard]] AlVal xa_dws_mark_defs(auto dnames, auto vm, auto seq, auto last_def) {
+  if (al_is_null(dnames)) {
+    return last_def;
+  } else {
+    const auto v = al_head(dnames);
+    return xa_dws_mark_defs(
+      al_tail(dnames),
+      vm,
+      seq,
+      al_if(al_has(vm, v), [&]() { return al_put(last_def, v, seq); }, [&]() { return last_def; })
+    );
+  }
+}
+
+/// Match every instruction in `xs` against `dm`, producing `(matched-list . last-def-map)` in program order.
+[[nodiscard]] AlVal xa_dws_match_ir(auto xs, auto dm, auto vm, auto a64, auto seq, auto acc, auto last_def) {
   if (al_is_null(xs)) {
-    return al_reverse(acc);
+    return al_cons(al_reverse(acc), last_def);
   } else {
     const auto ins = al_head(xs);
-    if ((!al_is_pair(ins)) || al_eq(al_head(ins), int64_t{0}) || al_eq(al_head(ins), int64_t{150})) {
-      return xa_dws_x64_label_loop(al_tail(xs), dm, fl, cur, k, al_cons(ins, acc));
+    if (al_truthy(al_if(al_truthy(a64), [&]() { return xa_dws_a64_non_ins_p(ins); }, [&]() { return ((!al_is_pair(ins)) || al_eq(al_head(ins), int64_t{0})); }))) {
+      return xa_dws_match_ir(
+        al_tail(xs),
+        dm,
+        vm,
+        a64,
+        al_fx_add(seq, int64_t{1}),
+        al_cons(al_cons(ins, nullptr), acc),
+        last_def
+      );
     } else {
       const auto hit = xa_dws_take_eq(al_get(dm, ins), ins, nullptr);
-      const auto src = al_if(al_is_null(hit), [&]() { return nullptr; }, [&]() { return al_head(hit); });
+      const auto info = al_if(al_is_null(hit), [&]() { return nullptr; }, [&]() { return al_head(hit); });
       const auto dm1 = al_if(al_is_null(hit), [&]() { return dm; }, [&]() { return al_put(dm, ins, al_tail(hit)); });
-      if (al_is_null(src) || al_eq(src, cur)) {
-        return xa_dws_x64_label_loop(al_tail(xs), dm1, fl, cur, k, al_cons(ins, acc));
+      const auto ld1 = [&]() -> AlVal {
+        if (al_is_pair(info) &&
+          al_is_pair(al_tail(info)) &&
+          (!al_is_null(vm)) &&
+          (!(al_truthy(xa_dws_nofall_ir_p(ins, a64))))) {
+          return xa_dws_mark_defs(al_tail(info), vm, seq, last_def);
+        } else {
+          return last_def;
+        }
+      }();
+      return xa_dws_match_ir(
+        al_tail(xs),
+        dm1,
+        vm,
+        a64,
+        al_fx_add(seq, int64_t{1}),
+        al_cons(al_cons(ins, info), acc),
+        ld1
+      );
+    }
+  }
+}
+
+/// Build `seq -> (list of var-idxs)` map from `last-def` (`vname -> seq`) and `vm` (`vname -> idxs`).
+[[nodiscard]] AlVal xa_dws_seq_vars(auto vnames, auto vm, auto last_def, auto m) {
+  if (al_is_null(vnames)) {
+    return m;
+  } else {
+    const auto v = al_head(vnames);
+    const auto s = al_get(last_def, v);
+    return xa_dws_seq_vars(
+      al_tail(vnames),
+      vm,
+      last_def,
+      al_if(al_is_null(s), [&]() { return m; }, [&]() { return al_put(m, s, al_append(al_get(vm, v), al_get(m, s))); })
+    );
+  }
+}
+
+/// Prepend `xdbg_vs_<fl>_<idx>` label instructions for each index in `idxs` onto reversed `acc`.
+[[nodiscard]] AlVal xa_dws_emit_vs_lbls(auto idxs, auto fl, auto a64, auto acc) {
+  if (al_is_null(idxs)) {
+    return acc;
+  } else {
+    const auto lbl = xa_dw_join(al_list("xdbg_vs_", fl, "_", al_str(al_head(idxs))));
+    return xa_dws_emit_vs_lbls(
+      al_tail(idxs),
+      fl,
+      a64,
+      al_cons(al_if(al_truthy(a64), [&]() { return al_list(al_sym("lbl"), lbl); }, [&]() { return al_list(int64_t{0}, lbl); }), acc)
+    );
+  }
+}
+
+/// Build a statement or inline-site label name for `src`, updating `inl-ctx`: `(label-name . new-inl-ctx)`.
+[[nodiscard]] AlVal xa_dws_mk_stmt_lbl(auto fl, auto k, auto src, auto inl_ctx) {
+  const auto chain = xa_dws_src_chain(src);
+  if (al_is_null(chain)) {
+    return al_cons(xa_dw_join(al_list("xdbg_", fl, "_", al_str(k), "_", al_str(xa_dws_src_pos(src)))), inl_ctx);
+  } else {
+    const auto ir = xa_dws_intern_inl(chain, inl_ctx);
+    return al_cons(xa_dw_join(
+      al_list(
+        "xdbg_",
+        fl,
+        "_",
+        al_str(k),
+        "_",
+        al_str(xa_dws_src_pos(src)),
+        "_i",
+        al_str(al_head(ir))
+      )
+    ), al_tail(ir));
+  }
+}
+
+/// Walk matched `(ins . info)` pairs, emitting statement/inline labels before instructions and `xdbg_vs_*` labels
+/// after fall-through defining instructions. Resets inline chain when a real AIR-L instruction has `src = nil`.
+[[nodiscard]] AlVal xa_dws_emit_labels(auto pairs, auto fl, auto cur, auto k, auto seq, auto sv_m, auto inl_ctx, auto a64, auto acc) {
+  if (al_is_null(pairs)) {
+    return al_cons(al_reverse(acc), inl_ctx);
+  } else {
+    const auto p = al_head(pairs);
+    const auto ins = al_head(p);
+    const auto info = al_tail(p);
+    const auto src0 = al_if(al_is_pair(info), [&]() { return al_head(info); }, [&]() { return nullptr; });
+    const auto cur_ch = xa_dws_src_chain(cur);
+    const auto src = al_if((al_is_pair(info) && al_is_null(src0) && al_is_pair(cur_ch)), [&]() { return al_nth(int64_t{1}, al_head(cur_ch)); }, [&]() { return src0; });
+    const auto skip_pre = ((!al_truthy(a64)) && al_is_pair(ins) && al_eq(al_head(ins), int64_t{150}));
+    const auto emit_s = ((!al_truthy(skip_pre)) && (!al_is_null(src)) && (!(al_equal(src, cur))));
+    const auto sr = al_if(al_truthy(emit_s), [&]() { return xa_dws_mk_stmt_lbl(fl, k, src, inl_ctx); }, [&]() { return nullptr; });
+    const auto acc1 = al_if(al_truthy(emit_s), [&]() { return al_cons(ins, al_cons(al_if(al_truthy(a64), [&]() { return al_list(al_sym("lbl"), al_head(sr)); }, [&]() { return al_list(int64_t{0}, al_head(sr)); }), acc)); }, [&]() { return al_cons(ins, acc); });
+    const auto inl1 = al_if(al_truthy(emit_s), [&]() { return al_tail(sr); }, [&]() { return inl_ctx; });
+    const auto cur1 = al_if(al_truthy(emit_s), [&]() { return src; }, [&]() { return cur; });
+    const auto k1 = al_if(al_truthy(emit_s), [&]() { return al_fx_add(k, int64_t{1}); }, [&]() { return k; });
+    const auto vidxs = al_if((al_is_null(sv_m) || al_truthy(xa_dws_nofall_ir_p(ins, a64))), [&]() { return nullptr; }, [&]() { return al_get(sv_m, seq); });
+    const auto next_150 = ((!al_truthy(a64)) &&
+      al_is_pair(al_tail(pairs)) &&
+      al_is_pair(al_head(al_head(al_tail(pairs)))) &&
+      al_eq(al_head(al_head(al_head(al_tail(pairs)))), int64_t{150}));
+    const auto acc2 = al_if((al_is_pair(vidxs) && (!al_truthy(next_150))), [&]() { return xa_dws_emit_vs_lbls(vidxs, fl, a64, acc1); }, [&]() { return acc1; });
+    return xa_dws_emit_labels(
+      al_tail(pairs),
+      fl,
+      cur1,
+      k1,
+      al_fx_add(seq, int64_t{1}),
+      sv_m,
+      inl1,
+      a64,
+      acc2
+    );
+  }
+}
+
+/// Final x86-64 IR labeling & `-g` metadata capture for one function: emits statement, inline-site, and local-var
+/// start labels, stores resolved locals and interned inline chains in `cmod`'s `:dbg`, and resets checkpoints.
+[[nodiscard]] AlVal xa_dws_x64_finish_fn(auto ir, auto dm, auto fn_lbl, auto air_l_fn, auto loc_map, auto vmap, auto fr, auto skip_cs_p, auto skip_raw_p, auto cmod) {
+  const auto d = xa_cmod_xcmdbg(cmod);
+  if ((!al_is_vec(d)) || al_is_null(dm) || (!al_is_pair(ir))) {
+    return al_cons(ir, xa_dws_x64_reset(cmod));
+  } else {
+    const auto fl = al_if(al_is_str(fn_lbl), [&]() { return fn_lbl; }, [&]() { return al_format_sexp(fn_lbl); });
+    const auto lattr = xa_air_v_get_attr(xa_air_fn_attrs(air_l_fn), "dbg-locals");
+    const auto ubm = al_if(al_is_null(lattr), [&]() { return nullptr; }, [&]() { return xa_dws_unbox_scan(air_l_fn); });
+    const auto lr = [&]() -> AlVal {
+      if (al_is_null(lattr)) {
+        return al_cons(nullptr, nullptr);
       } else {
-        return xa_dws_x64_label_loop(
-          al_tail(xs),
-          dm1,
-          fl,
-          src,
-          al_fx_add(k, int64_t{1}),
-          al_cons(ins, al_cons(al_list(int64_t{0}, xa_dw_join(al_list("xdbg_", fl, "_", al_str(k), "_", al_str(src)))), acc))
+        return xa_dws_resolve_locals(
+          al_tail(lattr),
+          loc_map,
+          vmap,
+          fr,
+          xa_air_fn_valtbl(air_l_fn),
+          ubm,
+          nullptr,
+          skip_cs_p,
+          skip_raw_p,
+          int64_t{0},
+          nullptr,
+          AlMap{}
         );
       }
-    }
+    }();
+    const auto rlocs = al_head(lr);
+    const auto vm = al_tail(lr);
+    const auto mr = xa_dws_match_ir(al_tail(ir), dm, vm, nullptr, int64_t{0}, nullptr, AlMap{});
+    const auto sv_m = al_if(al_is_null(vm), [&]() { return nullptr; }, [&]() { return xa_dws_seq_vars(al_map_keys(vm), vm, al_tail(mr), AlMap{}); });
+    const auto inl0 = al_if((al_len(d) > int64_t{3}), [&]() { return al_at_c<3>(d); }, [&]() { return std::vector<AlVal>{int64_t{1}, AlMap{}, AlMap{}}; });
+    const auto er = xa_dws_emit_labels(
+      al_head(mr),
+      fl,
+      nullptr,
+      int64_t{0},
+      int64_t{0},
+      sv_m,
+      inl0,
+      nullptr,
+      nullptr
+    );
+    const auto flm0 = al_if((al_len(d) > int64_t{4}), [&]() { return al_at_c<4>(d); }, [&]() { return AlMap{}; });
+    const auto flm1 = al_if(al_is_null(rlocs), [&]() { return flm0; }, [&]() { return al_put(flm0, fl, rlocs); });
+    const auto cmod1 = xa_cmod_upd(
+      cmod,
+      al_sym(":dbg"),
+      std::vector<AlVal>{al_at_c<0>(d), al_at_c<1>(d), nullptr, al_tail(er), flm1}
+    );
+    return al_cons(al_cons(al_head(ir), al_cons(al_list(int64_t{0}, xa_dw_join(al_list("xdbg_", fl, "_m"))), al_head(er))), cmod1);
+  }
+}
+
+/// Final AArch64 IR labeling & `-g` metadata capture for one function (twin of `xa-dws-x64-finish-fn`).
+[[nodiscard]] AlVal xa_dws_a64_finish_fn(auto ir, auto dm_cmod, auto fn_lbl, auto air_l_fn, auto loc_map, auto vmap, auto fr, auto skip_cs_p, auto skip_raw_p, auto cmod, auto ev_p) {
+  const auto d0 = xa_cmod_xcmdbg(dm_cmod);
+  const auto dm = al_if((al_is_vec(d0) && al_is_map(al_at_c<2>(d0))), [&]() { return al_at_c<2>(d0); }, [&]() { return nullptr; });
+  const auto d = xa_cmod_xcmdbg(cmod);
+  if (al_truthy(ev_p) || (!al_is_vec(d)) || al_is_null(dm) || (!al_is_pair(ir))) {
+    return al_cons(ir, xa_dws_x64_reset(cmod));
+  } else {
+    const auto fl = al_if(al_is_str(fn_lbl), [&]() { return fn_lbl; }, [&]() { return al_format_sexp(fn_lbl); });
+    const auto lattr = xa_air_v_get_attr(xa_air_fn_attrs(air_l_fn), "dbg-locals");
+    const auto ubm = al_if(al_is_null(lattr), [&]() { return nullptr; }, [&]() { return xa_dws_unbox_scan(air_l_fn); });
+    const auto lr = [&]() -> AlVal {
+      if (al_is_null(lattr)) {
+        return al_cons(nullptr, nullptr);
+      } else {
+        return xa_dws_resolve_locals(
+          al_tail(lattr),
+          loc_map,
+          vmap,
+          fr,
+          xa_air_fn_valtbl(air_l_fn),
+          ubm,
+          true,
+          skip_cs_p,
+          skip_raw_p,
+          int64_t{0},
+          nullptr,
+          AlMap{}
+        );
+      }
+    }();
+    const auto rlocs = al_head(lr);
+    const auto vm = al_tail(lr);
+    const auto mr = xa_dws_match_ir(al_tail(ir), dm, vm, true, int64_t{0}, nullptr, AlMap{});
+    const auto sv_m = al_if(al_is_null(vm), [&]() { return nullptr; }, [&]() { return xa_dws_seq_vars(al_map_keys(vm), vm, al_tail(mr), AlMap{}); });
+    const auto inl0 = al_if((al_len(d) > int64_t{3}), [&]() { return al_at_c<3>(d); }, [&]() { return std::vector<AlVal>{int64_t{1}, AlMap{}, AlMap{}}; });
+    const auto er = xa_dws_emit_labels(
+      al_head(mr),
+      fl,
+      nullptr,
+      int64_t{0},
+      int64_t{0},
+      sv_m,
+      inl0,
+      true,
+      nullptr
+    );
+    const auto flm0 = al_if((al_len(d) > int64_t{4}), [&]() { return al_at_c<4>(d); }, [&]() { return AlMap{}; });
+    const auto flm1 = al_if(al_is_null(rlocs), [&]() { return flm0; }, [&]() { return al_put(flm0, fl, rlocs); });
+    const auto cmod1 = xa_cmod_upd(
+      cmod,
+      al_sym(":dbg"),
+      std::vector<AlVal>{al_at_c<0>(d), al_at_c<1>(d), nullptr, al_tail(er), flm1}
+    );
+    return al_cons(al_cons(al_head(ir), al_head(er)), cmod1);
   }
 }
 
@@ -1374,17 +2227,19 @@ inline std::string al_read_file(const std::string&) { return {}; }
   if (!al_is_vec(d)) {
     return st;
   } else {
+    const auto in_b = (n < xa_air_v_ninsts(insts));
+    const auto ins = al_if(al_truthy(in_b), [&]() { return xa_air_v_inst_at(insts, n); }, [&]() { return nullptr; });
     const auto src = [&]() -> AlVal {
-      if ((n < xa_air_v_ninsts(insts)) &&
-        (!(al_is_null(xa_air_inst_src(xa_air_v_inst_at(insts, n)))))) {
-        return xa_air_inst_src(xa_air_v_inst_at(insts, n));
+      if (al_truthy(in_b) && (!al_is_null(xa_air_inst_src(ins)))) {
+        return xa_air_inst_src(ins);
       } else if ((!al_is_null(term)) && (!al_is_null(xa_air_term_src(term)))) {
         return xa_air_term_src(term);
       } else {
         return nullptr;
       }
     }();
-    if (al_is_null(src)) {
+    const auto dns = al_if(al_truthy(in_b), [&]() { return xa_dws_dst_names(xa_air_inst_dsts(ins), nullptr); }, [&]() { return nullptr; });
+    if (al_is_null(src) && al_is_null(dns)) {
       return st;
     } else {
       return al_list(
@@ -1393,11 +2248,10 @@ inline std::string al_read_file(const std::string&) { return {}; }
         xa_cmod_upd(
           al_nth(int64_t{2}, st),
           al_sym(":dbg"),
-          std::vector<AlVal>{
-            al_at_c<0>(d),
-            al_at_c<1>(d),
-            al_cons(al_list(al_nth(int64_t{0}, st), al_nth(int64_t{1}, st), src), al_at_c<2>(d)),
-          }
+          xa_dws_dbg_with_ckpts(
+            d,
+            al_cons(al_list(al_nth(int64_t{0}, st), al_nth(int64_t{1}, st), src, dns), al_at_c<2>(d))
+          )
         )
       );
     }
@@ -1411,7 +2265,7 @@ inline std::string al_read_file(const std::string&) { return {}; }
   if (!al_is_vec(d)) {
     return cmod;
   } else {
-    return xa_cmod_upd(cmod, al_sym(":dbg"), std::vector<AlVal>{al_at_c<0>(d), al_at_c<1>(d), dm});
+    return xa_cmod_upd(cmod, al_sym(":dbg"), xa_dws_dbg_with_ckpts(d, dm));
   }
 }
 
@@ -1436,65 +2290,48 @@ inline std::string al_read_file(const std::string&) { return {}; }
   );
 }
 
-/// Final AArch64 IR `ir` of function `fn-lbl` with its zero-size `(lbl "xdbg_<fn>_<k>_<src>")` statement labels
-/// (`ir` unchanged when `-g` is off or `cmod` holds no instruction position map).
-[[nodiscard]] AlVal xa_dws_a64_label(auto ir, auto cmod, auto fn_lbl) {
-  const auto d = xa_cmod_xcmdbg(cmod);
-  if ((!al_is_vec(d)) || (!al_is_map(al_at_c<2>(d))) || (!al_is_pair(ir))) {
-    return ir;
+/// Parse `xdbg_<fn>_<k>_<src>` or `xdbg_<fn>_<k>_<src>_i<id>`: `#(k src inl-id)`, or nil for any other label.
+[[nodiscard]] AlVal xa_dws_parse_label(auto l) {
+  if ((!(al_is_str(l) && al_truthy(xa_dw_prefix_p(l, "xdbg_")))) ||
+    al_truthy(xa_dw_prefix_p(l, "xdbg_vs_"))) {
+    return nullptr;
   } else {
-    const auto fl = al_if(al_is_str(fn_lbl), [&]() { return fn_lbl; }, [&]() { return al_format_sexp(fn_lbl); });
-    return al_cons(al_head(ir), xa_dws_a64_label_loop(al_tail(ir), al_at_c<2>(d), fl, nullptr, int64_t{0}, nullptr));
-  }
-}
-
-/// Walk final AArch64 IR, inserting `(lbl "xdbg_<fn>_<k>_<src>")` wherever the instruction's position changes.
-[[nodiscard]] AlVal xa_dws_a64_label_loop(auto xs, auto dm, auto fl, auto cur, auto k, auto acc) {
-  if (al_is_null(xs)) {
-    return al_reverse(acc);
-  } else {
-    const auto ins = al_head(xs);
-    if (al_truthy(xa_dws_a64_non_ins_p(ins))) {
-      return xa_dws_a64_label_loop(al_tail(xs), dm, fl, cur, k, al_cons(ins, acc));
+    const auto u2 = xa_dws_last_us(l, al_fx_sub(al_len(l), int64_t{1}));
+    const auto has_i = ((u2 > int64_t{5}) &&
+      (al_fx_add(u2, int64_t{2}) < al_len(l)) &&
+      (al_at(l, al_fx_add(u2, int64_t{1})) == int64_t{105}));
+    const auto inl_id = al_if(al_truthy(has_i), [&]() { return xa_dw_digits(l, al_fx_add(u2, int64_t{2})); }, [&]() { return int64_t{0}; });
+    const auto end_s = al_if(al_truthy(has_i), [&]() { return u2; }, [&]() { return al_len(l); });
+    const auto us = al_if(al_truthy(has_i), [&]() { return xa_dws_last_us(l, al_fx_sub(u2, int64_t{1})); }, [&]() { return u2; });
+    const auto uk = al_if((us > int64_t{0}), [&]() { return xa_dws_last_us(l, al_fx_sub(us, int64_t{1})); }, [&]() { return int64_t{-1}; });
+    if (al_is_null(inl_id) || (uk < int64_t{5})) {
+      return nullptr;
     } else {
-      const auto hit = xa_dws_take_eq(al_get(dm, ins), ins, nullptr);
-      const auto src = al_if(al_is_null(hit), [&]() { return nullptr; }, [&]() { return al_head(hit); });
-      const auto dm1 = al_if(al_is_null(hit), [&]() { return dm; }, [&]() { return al_put(dm, ins, al_tail(hit)); });
-      if (al_is_null(src) || al_eq(src, cur)) {
-        return xa_dws_a64_label_loop(al_tail(xs), dm1, fl, cur, k, al_cons(ins, acc));
+      const auto k = xa_dw_digits(al_sub(l, al_fx_add(uk, int64_t{1}), us), int64_t{0});
+      const auto src = xa_dw_digits(al_sub(l, al_fx_add(us, int64_t{1}), end_s), int64_t{0});
+      if (al_is_null(k) || al_is_null(src)) {
+        return nullptr;
       } else {
-        return xa_dws_a64_label_loop(
-          al_tail(xs),
-          dm1,
-          fl,
-          src,
-          al_fx_add(k, int64_t{1}),
-          al_cons(ins, al_cons(al_list(
-            al_sym("lbl"),
-            xa_dw_join(al_list("xdbg_", fl, "_", al_str(k), "_", al_str(src)))
-          ), acc))
-        );
+        return std::vector<AlVal>{k, src, inl_id};
       }
     }
   }
 }
 
-/// Parse `xdbg_<fn>_<k>_<src>`: `(k . src)`, or nil for any other label.
-[[nodiscard]] AlVal xa_dws_parse_label(auto l) {
-  if (!(al_is_str(l) && al_truthy(xa_dw_prefix_p(l, "xdbg_")))) {
+/// Parse `xdbg_vs_<fn>_<idx>`: `(fn . idx)`, or nil for any other label.
+[[nodiscard]] AlVal xa_dws_parse_vs_label(auto l) {
+  if (!(al_is_str(l) && al_truthy(xa_dw_prefix_p(l, "xdbg_vs_")))) {
     return nullptr;
   } else {
-    const auto u2 = xa_dws_last_us(l, al_fx_sub(al_len(l), int64_t{1}));
-    const auto u1 = al_if((u2 > int64_t{0}), [&]() { return xa_dws_last_us(l, al_fx_sub(u2, int64_t{1})); }, [&]() { return int64_t{-1}; });
-    if (u1 < int64_t{5}) {
+    const auto u = xa_dws_last_us(l, al_fx_sub(al_len(l), int64_t{1}));
+    if (u <= int64_t{8}) {
       return nullptr;
     } else {
-      const auto k = xa_dw_digits(al_sub(l, al_fx_add(u1, int64_t{1}), u2), int64_t{0});
-      const auto src = xa_dw_digits(l, al_fx_add(u2, int64_t{1}));
-      if (al_is_null(k) || al_is_null(src)) {
+      const auto idx = xa_dw_digits(l, al_fx_add(u, int64_t{1}));
+      if (al_is_null(idx)) {
         return nullptr;
       } else {
-        return al_cons(k, src);
+        return al_cons(al_sub(l, int64_t{8}, u), idx);
       }
     }
   }
@@ -1511,8 +2348,8 @@ inline std::string al_read_file(const std::string&) { return {}; }
   }
 }
 
-/// Address -> `(k . src)` map of the `xdbg_*` labels of `lbls` in `[lo, hi)`; at one address the label with the
-/// larger k (the later one, which the following bytes belong to) wins.
+/// Address -> `#(k src inl-id)` map of the `xdbg_*` statement labels of `lbls` in `[lo, hi)`; at one address the
+/// label with the larger k (the later one, which the following bytes belong to) wins.
 [[nodiscard]] AlVal xa_dws_label_map(auto lbls, auto tbl, auto lo, auto hi, auto m) {
   if (al_is_null(lbls)) {
     return m;
@@ -1526,7 +2363,16 @@ inline std::string al_read_file(const std::string&) { return {}; }
       tbl,
       lo,
       hi,
-      al_if((al_is_int(a) && (a >= lo) && (a < hi) && (al_is_null(old) || (al_head(ks) > al_head(old)))), [&]() { return al_put(m, a, ks); }, [&]() { return m; })
+      [&]() -> AlVal {
+        if (al_is_int(a) &&
+          (a >= lo) &&
+          (a < hi) &&
+          (al_is_null(old) || (al_at_c<0>(ks) > al_at_c<0>(old)))) {
+          return al_put(m, a, ks);
+        } else {
+          return m;
+        }
+      }()
     );
   }
 }
@@ -1537,7 +2383,7 @@ inline std::string al_read_file(const std::string&) { return {}; }
   return xa_dws_rows_of(xa_dwc_isort(al_map_keys(m)), m, nullptr);
 }
 
-/// `(addr . src)` of the ascending addresses `as` from the address -> `(k . src)` map `m`.
+/// `(addr . src)` of the ascending addresses `as` from the address -> `#(k src inl-id)` map `m`.
 [[nodiscard]] AlVal xa_dws_rows_of(auto as, auto m, auto acc) {
   if (al_is_null(as)) {
     return al_reverse(acc);
@@ -1545,8 +2391,163 @@ inline std::string al_read_file(const std::string&) { return {}; }
     return xa_dws_rows_of(
       al_tail(as),
       m,
-      al_cons(al_cons(al_head(as), al_tail(al_get(m, al_head(as)))), acc)
+      al_cons(al_cons(al_head(as), al_at_c<1>(al_get(m, al_head(as)))), acc)
     );
+  }
+}
+
+/// Collect `fn-lbl -> (idx -> addr)` map from `xdbg_vs_<fn>_<idx>` labels in `tbl` within `[lo, hi)`.
+[[nodiscard]] AlVal xa_dws_var_starts(auto lbls, auto tbl, auto lo, auto hi, auto m) {
+  if (al_is_null(lbls)) {
+    return m;
+  } else {
+    const auto l = al_head(lbls);
+    const auto vs = xa_dws_parse_vs_label(l);
+    const auto a = al_if(al_is_null(vs), [&]() { return nullptr; }, [&]() { return xa_dw_lbl_addr(al_get(tbl, l)); });
+    if (al_is_int(a) && (a >= lo) && (a < hi)) {
+      const auto fn = al_head(vs);
+      const auto sub = al_get(m, fn);
+      const auto sub1 = al_put(al_if(al_is_map(sub), [&]() { return sub; }, [&]() { return AlMap{}; }), al_tail(vs), a);
+      return xa_dws_var_starts(al_tail(lbls), tbl, lo, hi, al_put(m, fn, sub1));
+    } else {
+      return xa_dws_var_starts(al_tail(lbls), tbl, lo, hi, m);
+    }
+  }
+}
+
+/// Build per-function inline span trees from `tbl` and `id->chain` (`inl-map`): returns `fn-start-addr -> tree-list`.
+/// Each tree node is `#(callee call-file call-line low-pc high-pc children)`.
+[[nodiscard]] AlVal xa_dws_inline_spans(auto tbl, auto inl_map, auto ufs, auto lo, auto hi) {
+  if (al_is_null(inl_map) || (al_len(inl_map) == int64_t{0})) {
+    return AlMap{};
+  } else {
+    const auto m = xa_dws_label_map(al_map_keys(tbl), tbl, lo, hi, AlMap{});
+    const auto as = xa_dwc_isort(al_map_keys(m));
+    return xa_dws_inl_fns(ufs, as, m, inl_map, AlMap{});
+  }
+}
+
+/// Build inline span trees for each user function record `fs`, advancing through ascending label addresses `as`.
+[[nodiscard]] AlVal xa_dws_inl_fns(auto fs, auto as, auto m, auto inl_map, auto acc) {
+  if (al_is_null(fs)) {
+    return acc;
+  } else {
+    const auto f = al_head(fs);
+    const auto flo = al_at_c<0>(f);
+    const auto fhi = al_at_c<1>(f);
+    const auto as1 = xa_dws_skip_below(as, flo);
+    const auto segs = xa_dws_fn_inl_segs(as1, fhi, m, inl_map, nullptr);
+    const auto tree = xa_dws_inl_build_level(segs, int64_t{0}, nullptr);
+    return xa_dws_inl_fns(
+      al_tail(fs),
+      as1,
+      m,
+      inl_map,
+      al_if(al_is_null(tree), [&]() { return acc; }, [&]() { return al_put(acc, flo, tree); })
+    );
+  }
+}
+
+/// Skip addresses strictly below `lo`.
+[[nodiscard]] AlVal xa_dws_skip_below(auto as, auto lo) {
+  if (al_is_pair(as) && (al_head(as) < lo)) {
+    return xa_dws_skip_below(al_tail(as), lo);
+  } else {
+    return as;
+  }
+}
+
+/// Collect `(seg-lo seg-hi chain)` segments inside one function `[flo, fhi)` from ascending label addresses `as`.
+[[nodiscard]] AlVal xa_dws_fn_inl_segs(auto as, auto fhi, auto m, auto inl_map, auto acc) {
+  if (al_is_null(as) || (al_head(as) >= fhi)) {
+    return al_reverse(acc);
+  } else {
+    const auto a = al_head(as);
+    const auto nxt = al_if((al_is_pair(al_tail(as)) && (al_head(al_tail(as)) < fhi)), [&]() { return al_head(al_tail(as)); }, [&]() { return fhi; });
+    const auto id = al_at_c<2>(al_get(m, a));
+    const auto ch = al_if((id > int64_t{0}), [&]() { return al_get(inl_map, id); }, [&]() { return nullptr; });
+    return xa_dws_fn_inl_segs(
+      al_tail(as),
+      fhi,
+      m,
+      inl_map,
+      al_if((a < nxt), [&]() { return al_cons(std::vector<AlVal>{a, nxt, ch}, acc); }, [&]() { return acc; })
+    );
+  }
+}
+
+/// Build nested inline children at `depth` (capped at depth 8 so nesting always terminates cleanly).
+[[nodiscard]] AlVal xa_dws_inl_build_kids(auto gsegs, auto depth) {
+  if (depth >= int64_t{8}) {
+    return nullptr;
+  } else {
+    return xa_dws_inl_build_level(gsegs, depth, nullptr);
+  }
+}
+
+/// Group contiguous segments at inline depth `depth` into `#(callee call-file call-line lo hi children)` nodes.
+[[nodiscard]] AlVal xa_dws_inl_build_level(auto segs, auto depth, auto acc) {
+  if (al_is_null(segs)) {
+    return al_reverse(acc);
+  } else {
+    const auto s = al_head(segs);
+    const auto ch = al_at_c<2>(s);
+    const auto frame = xa_dws_nth_or_nil(ch, depth);
+    if (al_is_null(frame)) {
+      return xa_dws_inl_build_level(al_tail(segs), depth, acc);
+    } else {
+      const auto grp = xa_dws_take_same_frame(segs, depth, frame, nullptr);
+      const auto gsegs = al_head(grp);
+      const auto rest = al_tail(grp);
+      const auto glo = al_at_c<0>(al_head(gsegs));
+      const auto ghi = al_at_c<1>(xa_dw_last(gsegs));
+      const auto kids = xa_dws_inl_build_kids(gsegs, al_fx_add(depth, int64_t{1}));
+      const auto cpos = al_nth(int64_t{1}, frame);
+      return xa_dws_inl_build_level(
+        rest,
+        depth,
+        [&]() -> AlVal {
+          if (glo < ghi) {
+            return al_cons(std::vector<AlVal>{
+              al_head(frame),
+              xa_dws_src_file(cpos),
+              xa_dws_src_line(cpos),
+              glo,
+              ghi,
+              kids,
+            }, acc);
+          } else {
+            return acc;
+          }
+        }()
+      );
+    }
+  }
+}
+
+/// Element `n` of list `xs`, or nil if out of range.
+[[nodiscard]] AlVal xa_dws_nth_or_nil(auto xs, auto n) {
+  if (al_is_null(xs)) {
+    return nullptr;
+  } else if (n == int64_t{0}) {
+    return al_head(xs);
+  } else {
+    return xa_dws_nth_or_nil(al_tail(xs), al_fx_sub(n, int64_t{1}));
+  }
+}
+
+/// Take leading contiguous segments in `segs` whose frame at `depth` equals `frame`: `(taken . remaining)`.
+[[nodiscard]] AlVal xa_dws_take_same_frame(auto segs, auto depth, auto frame, auto acc) {
+  if (al_is_null(segs)) {
+    return al_cons(al_reverse(acc), nullptr);
+  } else {
+    const auto s = al_head(segs);
+    if (al_equal(xa_dws_nth_or_nil(al_at_c<2>(s), depth), frame) &&
+      (al_is_null(acc) || (al_at_c<1>(al_head(acc)) == al_at_c<0>(s)))) {
+      return xa_dws_take_same_frame(al_tail(segs), depth, frame, al_cons(s, acc));
+    } else {
+      return al_cons(al_reverse(acc), segs);
+    }
   }
 }
 

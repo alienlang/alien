@@ -3923,7 +3923,9 @@ func xaObjChunksStr(_ xs: Any?) -> Any? {
 
 /// Return true when label string starts with '.' (compiler-internal basic-block label).
 func xaObjDotLblP(_ s: Any?) -> Any? {
-    return (stringp(s) && Int64(s.count) > 0 && charCodeAt(s, 0) == 46)
+    return (stringp(s) &&
+        Int64(s.count) > 0 &&
+        (charCodeAt(s, 0) == 46 || (Int64(s.count) >= 5 && stringEqAt(s, 0, "xdbg_") != nil)))
 }
 
 /// Pass 1 for relocatable .text/.data: compute section size, label map (name -> off), and ordered (name . off) list;

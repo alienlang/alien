@@ -244,12 +244,13 @@
 ;; ---------------------------------------------------------------------------
 
 ;; Final link of every AArch64 static ELF: an ordinary build gets `xa-be-a64-link-runtime-packed` unchanged; a module
-;; flagged `:dbg` gets `#(xa-dwarf-capture parts funs ftypes)` instead, matching the x86-64 finisher's shape.
+;; flagged `:dbg` gets `#(xa-dwarf-capture parts funs ftypes dbg-ctx)` instead, matching the x86-64 finisher's shape.
 (def xa-dwarf-a64-link (cmod code-chunks rt-data udata jit-note-p)
   (if (null (xa-cmod-xcmdbg cmod))
     (xa-be-a64-link-runtime-packed code-chunks rt-data udata jit-note-p)
     (vec 'xa-dwarf-capture (xa-be-a64-link-runtime-parts code-chunks rt-data udata jit-note-p) (xa-cmod-xcmfuns cmod)
-         (let ((tt (xa-cmod-typtbl cmod))) (if (pairp tt) (car tt) nil)))))
+         (let ((tt (xa-cmod-typtbl cmod))) (if (pairp tt) (car tt) nil))
+         (xa-cmod-xcmdbg cmod))))
 
 ;; `-g` twin of `xa-compile-air-a64-to-elf-full-prof`: compiles exactly as it does with the module flagged `:dbg`, then
 ;; appends DWARF 4 debug info, statement lines, formal parameters, AArch64 CFI (including callee-saved x19..x28) and a

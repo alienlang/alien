@@ -4482,14 +4482,27 @@ function xaBeA64CompileAirFnSvIpra(airLFn0: unknown, fnLblMap: unknown, dataMap:
         ? xaBeA64CheckIrFull(irList, xaBeA64FrCountedP(fr), nGcSlots, noguardP, minGuard)
         : cons(true, null)
     );
+    const dfin = xaDwsA64FinishFn(
+      irList,
+      tail(em),
+      xaBeA64FnLbl(fname, fnLblMap),
+      airLFn,
+      locMap,
+      vmap,
+      fr,
+      al_bool((!(al_eq(irRcs, irTco)))),
+      al_bool((!(al_eq(irList, irPp)))),
+      newCmod,
+      evP
+    );
     if ((head(chk) === null)) {
       return xaAirErr(("Post-emission A64 IR check failed in " + (fname + (": " + xaBeA64JoinErrs(tail(chk))))));
     } else {
       return xaAirOk(
         xaBeA64EvPayload(
           evP,
-          (al_truthy(evP) ? irList : xaDwsA64Label(irList, tail(em), xaBeA64FnLbl(fname, fnLblMap))),
-          xaDwsX64Reset(newCmod),
+          head(dfin),
+          tail(dfin),
           [nVregs, nGcSlots, totBytes, xaAirRaResMode(raRes)],
           [
             airLFn,
@@ -4604,7 +4617,7 @@ export function xaBeA64CompileModLoop(funcs: unknown, fnLblMap: unknown, dataMap
 /** Fork a clean per-worker `cmod` with a disjoint label-id base and empty local intern logs for parallel compilation. */
 export function xaBeA64CmodChunkInit(mod: unknown, baseId: unknown): unknown {
   const v = tail(tail(tail(mod)));
-  const nv = mapPut(mapPut(mapPut(mapPut(mapPut(mapPut(v, 5n, null), 7n, null), 9n, null), 11n, null), 12n, null), 13n, null);
+  const nv = mapPut(mapPut(mapPut(mapPut(mapPut(mapPut(mapPut(v, 5n, null), 7n, null), 9n, null), 11n, null), 12n, null), 13n, null), 23n, xaDwsDbgWorker(al_at(v, 23n), baseId));
   return cons(null, cons(null, cons(baseId, nv)));
 }
 
@@ -4692,7 +4705,7 @@ export function xaBeA64ParMergeRes(resVec: unknown, idx: unknown, nchunks: unkno
       const cbigord = xaCmodXcmbigord(cm);
       const cquos = xaCmodXcmquos(cm);
       const cdata = xaCmodXcmdata(cm);
-      return xaBeA64ParMergeRes(resVec, al_wrap((idx + 1n)), nchunks, cmod, newId, xaRevPrepend(cirs, irsRev), xaBeA64ParMergeIntern(csymord, syms), xaAppendFast(csymord, symord), xaBeA64ParMergeIntern(cstrord, strs), xaAppendFast(cstrord, strord), xaBeA64ParMergeIntern(cbigord, bigs), xaAppendFast(cbigord, bigord), xaAppendFast(cquos, quos), xaAppendFast(cdata, data));
+      return xaBeA64ParMergeRes(resVec, al_wrap((idx + 1n)), nchunks, xaDwsMergeDbgCm(cmod, cm), newId, xaRevPrepend(cirs, irsRev), xaBeA64ParMergeIntern(csymord, syms), xaAppendFast(csymord, symord), xaBeA64ParMergeIntern(cstrord, strs), xaAppendFast(cstrord, strord), xaBeA64ParMergeIntern(cbigord, bigs), xaAppendFast(cbigord, bigord), xaAppendFast(cquos, quos), xaAppendFast(cdata, data));
     }
   }
 }
@@ -4781,7 +4794,7 @@ export function xaBeA64ParMergePackedRes(resVec: unknown, idx: unknown, nchunks:
       const cbigord = xaCmodXcmbigord(cm);
       const cquos = xaCmodXcmquos(cm);
       const cdata = xaCmodXcmdata(cm);
-      return xaBeA64ParMergePackedRes(resVec, al_wrap((idx + 1n)), nchunks, cmod, newId, cons(ch, chunksRev), xaBeA64ParMergeIntern(csymord, syms), xaAppendFast(csymord, symord), xaBeA64ParMergeIntern(cstrord, strs), xaAppendFast(cstrord, strord), xaBeA64ParMergeIntern(cbigord, bigs), xaAppendFast(cbigord, bigord), xaAppendFast(cquos, quos), xaAppendFast(cdata, data));
+      return xaBeA64ParMergePackedRes(resVec, al_wrap((idx + 1n)), nchunks, xaDwsMergeDbgCm(cmod, cm), newId, cons(ch, chunksRev), xaBeA64ParMergeIntern(csymord, syms), xaAppendFast(csymord, symord), xaBeA64ParMergeIntern(cstrord, strs), xaAppendFast(cstrord, strord), xaBeA64ParMergeIntern(cbigord, bigs), xaAppendFast(cbigord, bigord), xaAppendFast(cquos, quos), xaAppendFast(cdata, data));
     }
   }
 }
@@ -5639,7 +5652,7 @@ export function xaBeA64ParMergeFusedRes(resVec: unknown, idx: unknown, nchunks: 
       const cbigord = xaCmodXcmbigord(cm);
       const cquos = xaCmodXcmquos(cm);
       const cdata = xaCmodXcmdata(cm);
-      return xaBeA64ParMergeFusedRes(resVec, al_wrap((idx + 1n)), nchunks, cmod, newId, cons(ch, chunksRev), xaRevPrepend(curefs, urefsRev), xaBeA64MergeBclos(bcloRefs, cbclos), (al_truthy(usesJitP) ? usesJitP : cjit), xaBeA64ParMergeIntern(csymord, syms), xaAppendFast(csymord, symord), xaBeA64ParMergeIntern(cstrord, strs), xaAppendFast(cstrord, strord), xaBeA64ParMergeIntern(cbigord, bigs), xaAppendFast(cbigord, bigord), xaAppendFast(cquos, quos), xaAppendFast(cdata, data));
+      return xaBeA64ParMergeFusedRes(resVec, al_wrap((idx + 1n)), nchunks, xaDwsMergeDbgCm(cmod, cm), newId, cons(ch, chunksRev), xaRevPrepend(curefs, urefsRev), xaBeA64MergeBclos(bcloRefs, cbclos), (al_truthy(usesJitP) ? usesJitP : cjit), xaBeA64ParMergeIntern(csymord, syms), xaAppendFast(csymord, symord), xaBeA64ParMergeIntern(cstrord, strs), xaAppendFast(cstrord, strord), xaBeA64ParMergeIntern(cbigord, bigs), xaAppendFast(cbigord, bigord), xaAppendFast(cquos, quos), xaAppendFast(cdata, data));
     }
   }
 }

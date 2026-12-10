@@ -1445,10 +1445,18 @@
     (reverse acc)
     (xa-air-fmt-attrs-clauses (cdr attrs) (cons (xa-air-fmt-attr (car attrs)) acc))))
 
+;; Extracts the integer source position from a plain fixnum or an inlined `#(inl pos chain)` tag.
+(def xa-air-fmt-src-pos (src)
+  (cond
+    ((numberp src) src)
+    ((and (vecp src) (fx>= (vec-len src) 2) (eq (vec-ref src 0) 'inl)) (vec-ref src 1))
+    (t nil)))
+
 ;; Assembles trailing (facts ...), (src ...), and attribute clauses for canonical printing.
 (def xa-air-fmt-tail-clauses (facts src attrs)
   (let* ((c1 (if (null facts) nil (list (xa-cat3 "(facts " (xa-air-join-sp (xa-air-fmt-facts-loop facts nil)) ")"))))
-         (c2 (if (null src) c1 (xa-append-fast c1 (list (xa-cat3 "(src " (number-to-string src) ")")))))
+         (spos (xa-air-fmt-src-pos src))
+         (c2 (if (null spos) c1 (xa-append-fast c1 (list (xa-cat3 "(src " (number-to-string spos) ")")))))
          (c3 (if (null attrs) c2 (xa-append-fast c2 (xa-air-fmt-attrs-clauses attrs nil)))))
     c3))
 

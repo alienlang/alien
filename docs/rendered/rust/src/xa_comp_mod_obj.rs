@@ -1,4 +1,4 @@
-// [Alien pure view (rust) | 193 fns, 0 structs | 19 effectful]
+// [Alien pure view (rust) | 194 fns, 0 structs | 21 effectful]
 fn cons<A, B, A0: Into<A>, B0: Into<B>>(a: A0, b: B0) -> (A, B) { (a.into(), b.into()) }
 fn concat(a: impl AsRef<str>, b: impl AsRef<str>) -> String { format!("{}{}", a.as_ref(), b.as_ref()) }
 // Alien semantics helpers used below
@@ -1641,8 +1641,31 @@ fn xa_obj_x64_tramps_shaken(tc_r15_p: Val, android_p: Val, win64_p: Val, ffi_p: 
     }
 }
 
+/// Emit ELF64 object bytes from `bundle`, enriching with DWARF 4 debug info (locals, params, statement lines,
+/// inlined subroutines) when `td` carries a `-g` source description in slot 8.
+// local
+// !caps: (!fs-ro !try)
+fn xa_obj_emit_elf_with_dbg(bundle: Val, cmod: Val, td: Val) -> Val {
+    let dbg = (if (pairp(td) && (!al_truthy(&(xa_tgt_wasm_p(td))))) { nth(8, td) } else { None });
+    if dbg.is_none() {
+        xa_obj_elf_emit(bundle)
+    } else {
+        let sp = xa_dwo_split_xdbg_bundle(bundle);
+        let obj = xa_obj_elf_emit(head(sp));
+        let tt = xa_cmod_typtbl(cmod);
+        let extra = vec![
+            tail(sp),
+            xa_cmod_xcmdbg(cmod),
+            xa_cmod_xcmfuns(cmod),
+            (if pairp(tt) { head(tt) } else { None })
+        ];
+        xa_dwarf_obj_add_ext(obj, dbg, extra)
+    }
+}
+
 /// Finish a Linux x86-64 ELF64 `.o` using preassembled runtime templates for all non-divergent routines.
 // local
+// !caps: (!fs-ro !try)
 fn xa_obj_finish_x64_tmpl(cmod0: Val, top_fn: Val, lib_p: Val, lib_pfx: Val, exps: Val, exts: Val, tgt_desc: Val, ra_tgt: Val, bclo_tbl: Val, bclo_refs0: Val, has_ffi: Val, cmod2: Val, u_irs: Val, exp_ir: Val, cb_ir: Val, sa_p: Val, cb_enter_ir: Val, entry_ir: Val, extra_roots: Val, u_refs0: Val, obj_alts: Val, link_mode: Val) -> Val {
     let _chk_chain = if (xa_air_rt_target_chain("x86-64") == cons("static", xa_air_rt_target_chain("x86-64-linux"))) {
         None
@@ -1734,7 +1757,7 @@ fn xa_obj_finish_x64_tmpl(cmod0: Val, top_fn: Val, lib_p: Val, lib_pfx: Val, exp
         cons(sym("target"), tgt_desc)
     ];
     let bundle = xa_obj_x64_emit_bundle_with_tmpl(ncode, ndata, head(tail(rt_split)), gdefs, ext_syms, bopts, rt_pos, rt_sdefs, rt_cacc);
-    xa_obj_elf_emit(bundle)
+    xa_obj_emit_elf_with_dbg(bundle, modf, tgt_desc)
 }
 
 /// Emit x86-64 relocatable ELF64 or PE/COFF .obj bytes from prepared cmod, user lmod, and target options.
@@ -1938,7 +1961,7 @@ pub fn xa_obj_finish_x64(cmod0: Val, lmod: Val, top_fn: Val, fn_lbl_map: Val, da
                 xa_obj_coff_emit_dbg(bundle, dbg, xa_cmod_xcmfuns(cmod0), (if pairp(tt) { head(tt) } else { None }))
             }
         } else {
-            xa_obj_elf_emit(bundle)
+            xa_obj_emit_elf_with_dbg(bundle, modf, tgt_desc)
         }
     }
 }
@@ -2291,7 +2314,7 @@ pub fn xa_obj_a64_build_ir(cmod0: Val, lmod: Val, top_fn: Val, fn_lbl_map: Val, 
     let watch = xa_obj_str_set_loop(gdefs, HashMap::new());
     let _dup = xa_obj_a64_check_dup_labels(data_all, watch, xa_obj_a64_check_dup_labels(code_all, watch, HashMap::new()));
     let _xcol = xa_obj_check_extern_collisions(exts, xa_obj_a64_label_set(data_all, xa_obj_a64_label_set(code_all, xa_obj_pair_key_set(tail(tail(rt_split)), HashMap::new()))));
-    vec![code_all, data_all, head(tail(rt_split)), gdefs, tail(tail(rt_split))]
+    vec![code_all, data_all, head(tail(rt_split)), gdefs, tail(tail(rt_split)), xa_cmod_xcmdbg(modf)]
 }
 
 /// Assemble an AArch64 ObjBundle from lowered IR in its own frame so `code-all`/`data-all` die before serialization.
@@ -2311,18 +2334,33 @@ pub fn xa_obj_a64_build_bundle(ir: Val, lib_p: Val, lib_pfx: Val, minos: Val, sd
 /// Emit AArch64 relocatable ELF64 or Apple Mach-O .o bytes from prepared cmod, user lmod, and target options.
 // !caps: (!fs-ro !try)
 pub fn xa_obj_finish_a64(cmod0: Val, lmod: Val, top_fn: Val, fn_lbl_map: Val, data_map: Val, lib_p: Val, lib_pfx: Val, minos: Val, sdk: Val, exps: Val, exts: Val, tgt_desc: Val, nursery_bytes: Val, check_p: Val) -> Val {
-    let bundle = xa_obj_a64_build_bundle(xa_obj_a64_build_ir(cmod0, lmod, top_fn, fn_lbl_map, data_map, lib_p, lib_pfx, minos, exps, exts, tgt_desc, nursery_bytes, check_p), lib_p, lib_pfx, minos, sdk, exts, tgt_desc);
+    let ir = xa_obj_a64_build_ir(cmod0, lmod, top_fn, fn_lbl_map, data_map, lib_p, lib_pfx, minos, exps, exts, tgt_desc, nursery_bytes, check_p);
+    let dctx = nth(5, ir);
+    let bundle = xa_obj_a64_build_bundle(ir, lib_p, lib_pfx, minos, sdk, exts, tgt_desc);
+    let dbg = if (pairp(tgt_desc) && (!al_truthy(&(xa_tgt_wasm_p(tgt_desc))))) {
+        nth(8, tgt_desc)
+    } else {
+        None
+    };
     if al_truthy(&(xa_tgt_apple_p(tgt_desc))) {
-        let pb = xa_obj_prune_bss_bundle(bundle);
+        let sp = (if dbg.is_none() { cons(bundle, None) } else { xa_dwo_split_xdbg_bundle(bundle) });
+        let pb = xa_obj_prune_bss_bundle(head(sp));
         let obj = xa_obj_macho_emit(pb);
-        let dbg = nth(8, tgt_desc);
         if dbg.is_none() {
             obj
         } else {
-            xa_dwarf_obj_macho_add(obj, dbg, cons(xa_obj_b_locals(pb), xa_obj_b_globals(pb)))
+            let tt = xa_cmod_typtbl(cmod0);
+            let extra = vec![tail(sp), dctx, xa_cmod_xcmfuns(cmod0), (if pairp(tt) { head(tt) } else { None })];
+            xa_dwarf_obj_macho_add_ext(obj, dbg, cons(xa_obj_b_locals(pb), xa_obj_b_globals(pb)), extra)
         }
-    } else {
+    } else if dbg.is_none() {
         xa_obj_elf_emit(bundle)
+    } else {
+        let sp = xa_dwo_split_xdbg_bundle(bundle);
+        let obj = xa_obj_elf_emit(head(sp));
+        let tt = xa_cmod_typtbl(cmod0);
+        let extra = vec![tail(sp), dctx, xa_cmod_xcmfuns(cmod0), (if pairp(tt) { head(tt) } else { None })];
+        xa_dwarf_obj_add_ext(obj, dbg, extra)
     }
 }
 
@@ -2589,7 +2627,9 @@ pub fn xa_obj_prep_lmod_fpc(forms: Val, td: Val, lib_p: Val, pfx: Val, minos: Va
     } else {
         None
     };
-    let cmod0 = (if wdbg.is_none() { cmod0a } else { xa_cmod_upd(cmod0a, _dbg, xa_dws_ctx(nth(1, wdbg))) });
+    let odbg = (if (pairp(td) && (!al_truthy(&(xa_tgt_wasm_p(td))))) { nth(8, td) } else { None });
+    let dctx = (if (!wdbg.is_none()) { xa_dws_ctx(nth(1, wdbg)) } else { (if (pairp(odbg) && (xa_list_len(odbg) > 5)) { nth(5, odbg) } else { None }) });
+    let cmod0 = (if dctx.is_none() { cmod0a } else { xa_cmod_upd(cmod0a, _dbg, dctx) });
     let ffi = xa_cmod_ffi(cmod0);
     let exts = (if pairp(ffi) { head(ffi) } else { None });
     let exps = (if pairp(ffi) { tail(ffi) } else { None });
@@ -3170,12 +3210,11 @@ pub fn xa_compile_air_obj_cli() -> Val {
     } else {
         true
     };
-    let adbg = if ((al_truthy(&(xa_tgt_apple_p(td0))) || al_truthy(&(xa_tgt_coff_p(td0)))) &&
-            (!opts.get("debug-comp-dir").is_none())) {
-        xa_dwarf_obj_cli_dbg(opts)
-    } else {
-        None
-    };
+    let tname = xa_tgt_name(td0);
+    let adbg = (if opts.get("debug-comp-dir").is_none() { None } else { (if (al_truthy(&(xa_tgt_apple_p(td0))) || (tname == "x86-64-linux") || (tname == "aarch64-linux")) { {
+        let d0 = xa_dwarf_obj_cli_dbg(opts);
+        append(d0, vec![xa_dws_ctx(nth(1, d0))])
+    } } else { (if al_truthy(&(xa_tgt_coff_p(td0))) { xa_dwarf_obj_cli_dbg(opts) } else { None }) }) });
     let wdbg = if (al_truthy(&(xa_tgt_wasm_p(td0))) && (!opts.get("debug-comp-dir").is_none())) {
         xa_dwarf_obj_cli_dbg(opts)
     } else {

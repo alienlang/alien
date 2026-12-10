@@ -1916,7 +1916,7 @@ xa_air_m4b_inline_block(Ins, I, N, CurName, Params, Attrs, Term, Caller, Candida
                         Blocks,
                         Bmap,
                         al_car(Post),
-                        Src,
+                        xa_dws_inl_ctx(Src, xa_air_fn_name(Cand), al_car(Post)),
                         al_nth(0, Bp),
                         al_nth(1, Bp),
                         al_nth(2, Bp),
@@ -2876,7 +2876,9 @@ xa_air_m4b_par_fused_chunk(Task) ->
                 ':quos',
                 nil,
                 ':data',
-                xa_air_emit_lam_clos_loop(Hfuncs1, FnLblMap, TopFn, FnLblMap0, nil)
+                xa_air_emit_lam_clos_loop(Hfuncs1, FnLblMap, TopFn, FnLblMap0, nil),
+                ':dbg',
+                xa_dws_dbg_worker(xa_cmod_xcmdbg(Cmodp), BaseId)
             ),
             BcloTbl = case al_truthy(InitJitP) of
                 true -> #{};
@@ -2956,7 +2958,8 @@ xa_air_m4b_par_fused_chunk(Task) ->
                 xa_cmod_xcmstrord(Mf),
                 xa_cmod_xcmbigord(Mf),
                 Mfq,
-                Mfd
+                Mfd,
+                xa_cmod_xcmdbg(Mf)
             ],
             [
                 Pchunk,
@@ -3991,7 +3994,9 @@ xa_air_m4b_par_fused_hfunc_chunk(Task) ->
         ':quos',
         nil,
         ':data',
-        nil
+        nil,
+        ':dbg',
+        xa_dws_dbg_worker(xa_cmod_xcmdbg(Cmodw), BaseId)
     ),
     BcloTbl = case al_truthy(InitJitP) of
         true -> #{};
@@ -4067,7 +4072,8 @@ xa_air_m4b_par_fused_hfunc_chunk(Task) ->
         xa_cmod_xcmstrord(Mf),
         xa_cmod_xcmbigord(Mf),
         Mfq,
-        Mfd
+        Mfd,
+        xa_cmod_xcmdbg(Mf)
     ],
     [
         Pchunk,

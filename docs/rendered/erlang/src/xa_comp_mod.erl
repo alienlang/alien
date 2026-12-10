@@ -2266,7 +2266,7 @@ xa_par_merge_chunks_range(ResVec, Idx, EndIdx, Mod1b, Vbase, Pos, Gtbl, Acc, Col
                 ResVec,
                 al_wrap((Idx + 1)),
                 EndIdx,
-                Mod1b,
+                xa_dws_merge_dbg_cmod(Mod1b, Cres, 11),
                 Vbase,
                 al_wrap((Pos + Cpos)),
                 Gtbl1,

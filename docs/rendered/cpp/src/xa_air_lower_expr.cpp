@@ -4895,10 +4895,13 @@ inline bool al_string_eq_at(const std::string& s, int64_t pos, const std::string
         al_nth(int64_t{1}, bi),
         al_nth(int64_t{2}, bi),
         al_nth(int64_t{3}, bi),
-        xa_air_w13b_def_attrs(
-          fname,
-          xa_air_l_st_fnsigs(st),
-          xa_air_l_def_fn_attrs(def_item, retcnt)
+        xa_dws_l_attach_locals(
+          st2,
+          xa_air_w13b_def_attrs(
+            fname,
+            xa_air_l_st_fnsigs(st),
+            xa_air_l_def_fn_attrs(def_item, retcnt)
+          )
         )
       );
       return al_cons(xa_air_ok(fn), st2);
