@@ -331,6 +331,8 @@
        (step g (cat f " (alien-run)") (list runner "--lib-dir" "lib" f) "ALL_SLHDSA_TESTS_PASSED"))
       ((equal name "slhdsa_ct_taint_test.aln")
        (step g (cat f " (alien-run)") (list runner "--lib-dir" "lib" f) "SLHDSA_CT_TAINT_PASSED"))
+      ((equal name "mldsa65_leaf_test.aln")
+       (step g (cat f " (alien-run)") (list runner "--lib-dir" "lib" f) "PASS mldsa65_leaf_test"))
       ((s/starts-with (sh/read-file-or f "") "#!")
        (step g (cat f " (alien-run)") (list runner "--lib-dir" "lib" f) ""))
       (t
