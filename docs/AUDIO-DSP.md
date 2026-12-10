@@ -4,7 +4,7 @@
 
 <p align="center">
   <img src="assets/alien-audio-dsp-showcase.gif" alt="AlienAudio Real-Time DSP Studio Showcase GIF" width="640"><br>
-  <em><a href="https://alienlang.github.io/alien/audio/">Live AudioWorklet DSP Studio</a> showcase (real-time synth, effects, voice chain, and spectrum telemetry; built via <code>examples/audio_rt/studio/render_showcase_gif.aln</code>).</em>
+  <em><a href="../examples/audio_rt/studio/">AudioWorklet DSP Studio</a> showcase (real-time synth, effects, voice chain, and spectrum telemetry; built via <code>examples/audio_rt/studio/render_showcase_gif.aln</code>).</em>
 </p>
 
 - **Direct AArch64 NEON (`audio_rt.emit_a64`)**: freestanding `arm64` Mach-O (macOS 14+, iOS 17+, iOS Simulator 17+) and ELF64 (Android API 29+) relocatable objects with structured linear-scan register allocation (`audio_rt.a64_regalloc`), pure-NEON denormal/NaN guarding, and fail-closed decoded section 6.5/6.6 verification (`audio_rt.a64_audit`).
