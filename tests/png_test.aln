@@ -711,30 +711,78 @@
            (and (fx= (fast-paeth a b c) (rfc-paeth a b c))
                 (check-paeth-grid ai bi (fx+ ci 1))))))))
 
-;; Verifies W9-A exhaustive filter equivalence across bpp 1/2/3/4/6/8, widths 1..1920, heights 1/2/16, flat & chunked.
+;; Fills v[i..n) with constant byte val.
+(def- mk-const-u8 ((v !u8-vec) (i i64) (n i64) (val i64)) -> u8-vec
+  (if (fx>= i n) v (mk-const-u8 (u8-vec-set v i val) (fx+ i 1) n val)))
+
+;; Fills v[i..n) with alternating 0 and 255 bytes.
+(def- mk-alt-u8 ((v !u8-vec) (i i64) (n i64)) -> u8-vec
+  (if (fx>= i n) v (mk-alt-u8 (u8-vec-set v i (if (fx= (fxand i 1) 0) 0 255)) (fx+ i 1) n)))
+
+;; Fills v[i..n) with deterministic LCG pseudorandom bytes (independent consecutive rows).
+(def- mk-lcg-u8 ((v !u8-vec) (i i64) (n i64) (st i64)) -> u8-vec
+  (if (fx>= i n)
+    v
+    (let ((ns (fxand (fx+ (fx* st 1103515245) 12345) 2147483647)))
+      (mk-lcg-u8 (u8-vec-set v i (fxand (fxshr ns 16) 255)) (fx+ i 1) n ns))))
+
+;; Fills h rows of rb bytes with targeted tie-breaking and early-abandon filter patterns.
+(def- mk-tie-abandon-u8 ((v !u8-vec) (y i64) (h i64) (x i64) (rb i64)) -> u8-vec
+  (cond
+    ((fx>= y h) v)
+    ((fx>= x rb) (mk-tie-abandon-u8 v (fx+ y 1) h 0 rb))
+    (t (let* ((m (fxand y 3))
+              (b (cond
+                   ((fx= m 0) 0)
+                   ((fx= m 1) (fxand x 7))
+                   ((fx= m 2) (fxand x 7))
+                   (t (if (fx= (fxand x 1) 0) 128 0)))))
+         (mk-tie-abandon-u8 (u8-vec-set v (fx+ (fx* y rb) x) b) y h (fx+ x 1) rb)))))
+
+;; Checks all 5 byte patterns (zero, const, alt 0/255, LCG, tie+early-abandon) across all 6 filter modes.
+(def- check-patterns-6 ((w i64) (h i64) (ch i64) (depth i64) (cs sym) (crows i64) (seed i64)) -> bool
+  (let* ((rb (fx* w (fx* ch (fxshr depth 3))))
+         (nb (fx* h rb)))
+    (and (check-all-6-modes w h ch depth cs (u8-vec-make nb 0) crows)
+         (check-all-6-modes w h ch depth cs (mk-const-u8 (u8-vec-make nb 0) 0 nb 137) crows)
+         (check-all-6-modes w h ch depth cs (mk-alt-u8 (u8-vec-make nb 0) 0 nb) crows)
+         (check-all-6-modes w h ch depth cs (mk-lcg-u8 (u8-vec-make nb 0) 0 nb seed) crows)
+         (check-all-6-modes w h ch depth cs (mk-tie-abandon-u8 (u8-vec-make nb 0) 0 h 0 rb) crows))))
+
+;; Parameterized W9-A matrix check for one (ch, depth, cs) across widths, heights 1/2/16, flat/chunked, and patterns.
+(def- check-format-matrix ((ws (list i64)) (ch i64) (depth i64) (cs sym) (seed i64)) -> bool
+  (let* ((rb16 (fx* 7 (fx* ch (fxshr depth 3))))
+         (b16 (mk-lcg-u8 (u8-vec-make (fx* 16 rb16) 0) 0 (fx* 16 rb16) seed)))
+    (and (check-widths ws 1 ch depth cs 0)
+         (check-widths ws 2 ch depth cs 0)
+         (check-all-6-modes 7 16 ch depth cs b16 0)
+         (check-all-6-modes 7 16 ch depth cs b16 1)
+         (check-all-6-modes 7 16 ch depth cs b16 3)
+         (check-patterns-6 17 4 ch depth cs 0 (fx+ seed 17))
+         (check-patterns-6 17 4 ch depth cs 3 (fx+ seed 31)))))
+
+;; Verifies W9-A exhaustive filter equivalence across all 8 color/depth formats, widths 1..1920, heights 1/2/16,
+;; contiguous & chunked (crows=1,3) layouts, and diverse byte patterns (zero, const, alt, LCG, tie/early-abandon).
 (def- test-w9a-filter-matrix () -> bool
-  (let* ((ws (list 1 2 3 4 5 7 15 16 17 63 64))
-         (b1920-g (mk-pat-u8 (u8-vec-make 3840 0) 0 3840 19 47))
-         (b1920-rgb (mk-pat-u8 (u8-vec-make 11520 0) 0 11520 23 59))
-         (b1920-rgba (mk-pat-u8 (u8-vec-make 15360 0) 0 15360 31 61))
-         (b16-h (mk-pat-u8 (u8-vec-make (fx* 16 51) 0) 0 (fx* 16 51) 7 43)))
+  (let* ((ws (list 1 2 3 4 5 6 7 15 16 17 63 64))
+         (b1920-g (mk-lcg-u8 (u8-vec-make 3840 0) 0 3840 1901))
+         (b1920-rgb (mk-lcg-u8 (u8-vec-make 11520 0) 0 11520 2303))
+         (b1920-rgba (mk-lcg-u8 (u8-vec-make 15360 0) 0 15360 3107)))
     (and (check-byte-cost-256 0)
          (check-paeth-grid 0 0 0)
-         ;; All 4 color types x depths 8 & 16 -> bpp in {1, 2, 3, 4, 6, 8} across widths 1..64, height 1 & 2
-         (check-widths ws 1 1 8 'gray 0)
-         (check-widths ws 2 1 8 'gray 0)
-         (check-widths ws 2 2 8 'gray-alpha 0)
-         (check-widths ws 2 1 16 'gray 0)
-         (check-widths ws 2 3 8 'rgb 0)
-         (check-widths ws 2 4 8 'rgba 0)
-         (check-widths ws 2 2 16 'gray-alpha 0)
-         (check-widths ws 2 3 16 'rgb 0)
-         (check-widths ws 2 4 16 'rgba 0)
-         ;; Height 16 flat and chunked (crows=3 and crows=1)
-         (check-all-6-modes 17 16 3 8 'rgb b16-h 0)
-         (check-all-6-modes 17 16 3 8 'rgb b16-h 3)
-         (check-all-6-modes 17 16 3 8 'rgb b16-h 1)
-         ;; Width 1920 across bpp 1, 3, 4
+         ;; All 8 color/depth combinations (bpp in {1, 2, 3, 4, 6, 8})
+         (check-format-matrix ws 1 8 'gray 101)
+         (check-format-matrix ws 2 8 'gray-alpha 202)
+         (check-format-matrix ws 1 16 'gray 303)
+         (check-format-matrix ws 3 8 'rgb 404)
+         (check-format-matrix ws 4 8 'rgba 505)
+         (check-format-matrix ws 2 16 'gray-alpha 606)
+         (check-format-matrix ws 3 16 'rgb 707)
+         (check-format-matrix ws 4 16 'rgba 808)
+         ;; Explicit targeted chunked geometries: 1x16 16-bit RGBA (crows=1) & 6x16 8-bit RGBA (crows=3)
+         (check-patterns-6 1 16 4 16 'rgba 1 909)
+         (check-patterns-6 6 16 4 8 'rgba 3 1011)
+         ;; Width 1920 on 8-bit gray, RGB, RGBA
          (check-all-6-modes 1920 2 1 8 'gray b1920-g 0)
          (check-all-6-modes 1920 2 3 8 'rgb b1920-rgb 0)
          (check-all-6-modes 1920 2 4 8 'rgba b1920-rgba 0))))
