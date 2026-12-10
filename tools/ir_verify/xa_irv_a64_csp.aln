@@ -1782,6 +1782,13 @@
 (def- xav-a64-csp-last-owner ((ov vec) (j i64) (s i64)) -> any
   (cond ((fx< j s) nil) ((vecp (at ov j)) (at ov j)) (t (xav-a64-csp-last-owner ov (fx- j 1) s))))
 
+;; Apply a mid-block AIR edge rename from `j - 1` into AIR block `bid` at `j`, clobbering any wrong-operand `csel`.
+(def- xav-a64-csp-mid-ren ((st vec) (v vec) (j i64) (bid i64) (ax vec)) -> vec
+  (let ((ch (xav-a64-csp-edge-ren ax (at (at ax 2) (fx- j 1)) bid (at (at ax 2) j))))
+    (if (pairp ch)
+      (xav-a64-csp-bad-sel-clob-ins st (xav-a64-csp-rename-chain st ch (at ax 8)) (at v (fx- j 1)) ch (at ax 8))
+      st)))
+
 ;; Out-state of block `b` from in-state `st` (mid-block AIR block starts renamed from the previous owner).
 (def- xav-a64-csp-run-blk ((v vec) (j i64) (e i64) (st vec) (cx vec) (ax vec) (bstart map) (s i64)) -> vec
   (if (fx>= j e)
@@ -1792,7 +1799,7 @@
         (let* ((st1 (xav-a64-csp-step st ins j cx))
                (st2 (xav-a64-csp-rename-chain st1 (xav-a64-csp-edge-ren ax (at (at ax 2) (fx- j 1)) bid (at (at ax 2) j)) (at ax 8))))
           (xav-a64-csp-run-blk v (fx+ j 1) e st2 cx ax bstart s))
-        (let ((st1 (if (fx>= bid 0) (xav-a64-csp-rename-chain st (xav-a64-csp-edge-ren ax (at (at ax 2) (fx- j 1)) bid (at (at ax 2) j)) (at ax 8)) st)))
+        (let ((st1 (if (fx>= bid 0) (xav-a64-csp-mid-ren st v j bid ax) st)))
           (xav-a64-csp-run-blk v (fx+ j 1) e (xav-a64-csp-step st1 ins j cx) cx ax bstart s))))))
 
 ;; Sweep budget of the token fixpoint: far above the loop nesting depth plus the lattice height that bound the sweeps
@@ -2068,7 +2075,7 @@
   (if (fx>= j e)
     nil
     (let* ((bid (if (fx> j s) (get-or bstart j -1) -1))
-           (st1 (if (fx>= bid 0) (xav-a64-csp-rename-chain st (xav-a64-csp-edge-ren ax (at (at ax 2) (fx- j 1)) bid (at (at ax 2) j)) (at ax 8)) st))
+           (st1 (if (fx>= bid 0) (xav-a64-csp-mid-ren st v j bid ax) st))
            (err (xav-a64-csp-ins-err st1 (at v j) j k))
            (st2 (if (null err) (xav-a64-csp-step st1 (at v j) j cx) st1))
            (pw (if (null err) (get-or (at k 4) (fx- -2 j) nil) nil))
