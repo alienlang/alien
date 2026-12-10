@@ -334,23 +334,53 @@
          (_ (write-file (sh/path-join sd "ml-mobile-linux-dark.svg") (sj/jget-str (at sr 1) "svg" ""))))
     rdoc))
 
-;; Run Round 2 on-disk negative attacks: BP-22 (lax bundle corpus, lax bundle models, missing snapshot) &
-;; BP-26 (repair-invalidated valid SVG render + fabricated val_a/val_c/win_ratio + extra key rejection).
+;; Run Round 3 BP-30 positive historical preservation tests: adding an unrelated model pin to live models.json
+;; or evolving live corpus.json keeps historical cohorts Domain 1 valid with active_headline=false (while stale
+;; active_headline=true fails Domain 2!).
+(def- check-bp30-historical-preservation ((gen-bin str) (scratch str)) -> i64 (!io !fs !fs-ro !exec)
+  (let* ((ed-m (sh/path-join scratch "e2e_bp30_models_evolve"))
+         (rdoc-m (stage-real-e2e-dir gen-bin ed-m 1.0 nil nil nil nil nil nil))
+         (m0 (fb/base-models-pins))
+         (m-new (put m0 "sanity_nll_caps" (put (get m0 "sanity_nll_caps") "unrelated_model_sha2" 4.5)))
+         (_ (write-file (sh/path-join ed-m "models.json") (sj/encode m-new)))
+         ;; With active_headline=true still set, Condition 3 rejects stale headline!
+         (chk-m-stale (sh/exec-cmd (list gen-bin "--check-dir" ed-m) ""))
+         ;; With active_headline=false, Domain 1 & Domain 2 BOTH PASS (historical cohort preserved)!
+         (hc-off (put (at (get rdoc-m "headline_cohorts") 0) "active_headline" (fb/jf)))
+         (_ (write-file (sh/path-join ed-m "results_linux.json") (sj/encode (put rdoc-m "headline_cohorts" (vec hc-off)))))
+         (chk-m-ok (sh/exec-cmd (list gen-bin "--check-dir" ed-m) ""))
+         ;; Evolve live corpus.json (rehashed corpus_sha256): Domain 1 & Domain 2 PASS with active_headline=false!
+         (ed-c (sh/path-join scratch "e2e_bp30_corpus_evolve"))
+         (rdoc-c (stage-real-e2e-dir gen-bin ed-c 1.0 nil nil nil nil nil nil))
+         (c0 (fb/mk-verified-corpus 4 4 4))
+         (c-new-b (put (del c0 "corpus_sha256") "license" "evolved-calibrated-v2"))
+         (c-new (put c-new-b "corpus_sha256" (fb/jcs-hash-raw c-new-b)))
+         (_ (write-file (sh/path-join ed-c "corpus.json") (sj/encode c-new)))
+         (hc-off-c (put (at (get rdoc-c "headline_cohorts") 0) "active_headline" (fb/jf)))
+         (_ (write-file (sh/path-join ed-c "results_linux.json") (sj/encode (put rdoc-c "headline_cohorts" (vec hc-off-c)))))
+         (chk-c-ok (sh/exec-cmd (list gen-bin "--check-dir" ed-c) "")))
+    (fx+ (fb/check-true "bp30-historical-models-stale-hl-reject" (not (fx= (at chk-m-stale 0) 0)) "stale active_headline=true accepted after models.json edit!")
+         (fx+ (fb/check-true "bp30-historical-models-evolve-pass" (fx= (at chk-m-ok 0) 0) (cat "historical cohort broke on models.json evolution: " (at chk-m-ok 2)))
+              (fb/check-true "bp30-historical-corpus-evolve-pass" (fx= (at chk-c-ok 0) 0) (cat "historical cohort broke on corpus.json evolution: " (at chk-c-ok 2)))))))
+
+;; Run Round 2/3 on-disk attacks: BP-22 (lax bundle corpus/models claiming active_headline=true, missing snapshot),
+;; BP-26 (repair-invalidated valid SVG render + fabricated numerics + extra key), BP-30 (historical preservation),
+;; and BP-32 (tampered ampk_row_id in repair-invalidated verdict).
 (def- check-on-disk-r2-attacks ((gen-bin str) (scratch str)) -> i64 (!io !fs !fs-ro !exec)
   (let* ((m0 (fb/base-models-pins))
          (c0 (fb/mk-verified-corpus 4 4 4))
          (lax-m (put m0 "sanity_nll_caps" (put (get m0 "sanity_nll_caps") "model_src_sha1" 999.0)))
-         ;; BP-22(a): lax corpus (100x margins) embedded in bundle on e2e_qloss (hidden quality loss) MUST FAIL!
+         ;; BP-22(a): lax corpus (100x margins) embedded in bundle on e2e_qloss claiming active_headline=true MUST FAIL!
          (ed-bc (sh/path-join scratch "e2e_bp22_lax_corpus"))
          (_ (stage-real-e2e-dir gen-bin ed-bc 1.35 nil nil nil nil nil
                                 (fb/m-of (list (cons "corpus" (mk-lax-corpus)) (cons "models" m0)))))
          (chk-bc (sh/exec-cmd (list gen-bin "--check-dir" ed-bc) ""))
-         ;; BP-22(b): lax models embedded in bundle MUST FAIL!
+         ;; BP-22(b): lax models embedded in bundle claiming active_headline=true MUST FAIL!
          (ed-bm (sh/path-join scratch "e2e_bp22_lax_models"))
          (_ (stage-real-e2e-dir gen-bin ed-bm 1.0 nil nil nil nil nil
                                 (fb/m-of (list (cons "corpus" c0) (cons "models" lax-m)))))
          (chk-bm (sh/exec-cmd (list gen-bin "--check-dir" ed-bm) ""))
-         ;; BP-22(c): bundle lacking corpus/models snapshot MUST FAIL (zero silent fallback)!
+         ;; BP-22(c): bundle lacking corpus/models snapshot MUST FAIL Domain 1 (zero silent fallback)!
          (ed-bs (sh/path-join scratch "e2e_bp22_missing_snap"))
          (_ (stage-real-e2e-dir gen-bin ed-bs 1.0 nil nil nil nil nil (fb/m-of (list (cons "v" 1)))))
          (chk-bs (sh/exec-cmd (list gen-bin "--check-dir" ed-bs) ""))
@@ -368,6 +398,11 @@
          (v-ext (put (at (get rdoc-ri "verdicts") 0) "rogue_extra" 123))
          (_ (write-file (sh/path-join ed-ri "results_linux.json") (sj/encode (put rdoc-ri "verdicts" (vec v-ext)))))
          (chk-ri-ext (sh/exec-cmd (list gen-bin "--check-dir" ed-ri) ""))
+         ;; BP-32: repair-invalidated with tampered ampk_row_id diverging from terminal archive MUST FAIL!
+         (v-rid (put (at (get rdoc-ri "verdicts") 0) "ampk_row_id" "forged_a1"))
+         (_ (write-file (sh/path-join ed-ri "results_linux.json") (sj/encode (put rdoc-ri "verdicts" (vec v-rid)))))
+         (chk-ri-rid (sh/exec-cmd (list gen-bin "--check-dir" ed-ri) ""))
+         (f-bp30 (check-bp30-historical-preservation gen-bin scratch))
          (f0 (fx+ (fb/check-true "bp22-lax-bundle-corpus-reject" (not (fx= (at chk-bc 0) 0)) "lax bundle corpus passed!")
                   (fx+ (fb/check-true "bp22-lax-bundle-models-reject" (not (fx= (at chk-bm 0) 0)) "lax bundle models passed!")
                        (fb/check-true "bp22-missing-bundle-snap-reject" (not (fx= (at chk-bs 0) 0)) "bundle lacking snapshot passed!"))))
@@ -375,8 +410,9 @@
                                  (and (fx= (at chk-ri-ok 0) 0) (s/contains ri-lsvg "repair-invalidated") (s/contains ri-lsvg "AMPK: n/a"))
                                  (cat "valid repair-invalidated failed: " (at chk-ri-ok 2)))
                   (fx+ (fb/check-true "bp26-ri-fabricated-nums-reject" (not (fx= (at chk-ri-fab 0) 0)) "fabricated repair-invalidated numerics passed!")
-                       (fb/check-true "bp26-ri-extra-key-reject" (not (fx= (at chk-ri-ext 0) 0)) "repair-invalidated extra key passed!")))))
-    (fx+ f0 f1)))
+                       (fx+ (fb/check-true "bp26-ri-extra-key-reject" (not (fx= (at chk-ri-ext 0) 0)) "repair-invalidated extra key passed!")
+                            (fb/check-true "bp32-ri-tampered-row-id-reject" (not (fx= (at chk-ri-rid 0) 0)) "tampered repair-invalidated ampk_row_id passed!"))))))
+    (fx+ f-bp30 (fx+ f0 f1))))
 
 ;; End-to-end on-disk --check-dir positive + SVG drift + ALL 11 BP-01..08/15/22/26 negative attack tests!
 (def- check-on-disk-e2e ((gen-bin str) (scratch str)) -> i64 (!io !fs !fs-ro !exec)
@@ -426,12 +462,70 @@
                   (fb/check-true "bp08-placeholder-corpus-reject" (not (fx= (at chk-ph 0) 0)) "placeholder corpus passed!")))
          (tot (fx+ f-r2 (fx+ (fx+ f0 f1) (fx+ f2 f3)))))
     (if (fx= tot 0)
-      (print "[PASS] bench_protocol on-disk --check-dir e2e, SVG drift, & 11 adversarial attack rejections (BP-01..08/15/22/26)")
+      (print "[PASS] bench_protocol on-disk --check-dir e2e, SVG drift, BP-30 preservation, & 12 adversarial attacks (BP-01..08/15/22/26/30/32)")
       nil)
     tot))
 
-;; Test Round 2 git-history attacks (BP-23 signer self-injection, BP-24 --no-ff merge unsigned repair,
-;; and BP-22 registration bundle models mismatch at commit).
+;; Test Opus's exact BP-31 PoC: on `main` with `refs/remotes/origin/main == HEAD` (0 commits ahead of origin/main!),
+;; an unsigned commit adding an attacker key to .github/ALLOWED_SIGNERS, deleting an archive, and appending an
+;; integrity_repair MUST FAIL `gen_charts --check --repo-only --root <repo>`!
+(def- check-bp31-main-eq-origin-poc ((gen-bin str) (scratch str)) -> i64 (!io !fs !fs-ro !exec)
+  (let* ((repo (sh/path-join scratch "git_bp31_main"))
+         (bdir (sh/path-join repo "bench/ml_mobile"))
+         (adir (sh/path-join bdir "archive_linux"))
+         (ghdir (sh/path-join repo ".github"))
+         (atk-key (sh/path-join scratch "bp31_attacker_ed25519"))
+         (_ (sh/mkdir-p adir))
+         (_ (sh/mkdir-p ghdir))
+         (_ (sh/exec-cmd (list "git" "init" "-b" "main" repo) ""))
+         (_ (sh/exec-cmd (list "git" "-C" repo "config" "user.name" "Test Maintainer") ""))
+         (_ (sh/exec-cmd (list "git" "-C" repo "config" "user.email" "test@example.com") ""))
+         (anchor-txt (read-file ".github/ALLOWED_SIGNERS"))
+         (_ (write-file (sh/path-join ghdir "ALLOWED_SIGNERS") anchor-txt))
+         (c0 (fb/mk-verified-corpus 4 4 4))
+         (m0 (fb/base-models-pins))
+         (_ (write-file (sh/path-join bdir "corpus.json") (sj/encode c0)))
+         (_ (write-file (sh/path-join bdir "models.json") (sj/encode m0)))
+         (bsha (fb/write-json-hashed (sh/path-join adir "b1.json") (fb/m-of (list (cons "corpus" c0) (cons "models" m0)))))
+         (a1 (fb/base-decode-row "m31a" "ampk-cpu" "matched" "linux6" "cpu" "copy" "offline" 10 100000000 0))
+         (c1 (put (fb/base-decode-row "m31c" "llama.cpp" "matched" "linux6" "cpu" "copy" "off" 10 120000000 0)
+                  "matched_to_row_id" "m31a"))
+         (ps (vec (fb/m-of (list (cons "session_id" "s1") (cons "r_planned" 10) (cons "planned_pair_ids" (fb/v-seq-int 10 1))))))
+         (e0 (fb/chain-ev (fb/jn)
+               (fb/m-of (list (cons "event_type" "cohort_registered") (cons "headline_cohort_id" "M31")
+                              (cons "metric" "decode") (cons "registration_seq" 1) (cons "s_planned" 1)
+                              (cons "planned_sessions" ps) (cons "config_a" a1) (cons "config_c" c1)
+                              (cons "replay_bundle_file" "archive_linux/b1.json")
+                              (cons "replay_bundle_sha256" bsha) (cons "waiver" "")))))
+         (cpath (sh/path-join bdir "cohorts_linux.json"))
+         (_ (write-file cpath (sj/encode (fb/m-of (list (cons "events" (vec e0)))))))
+         (_ (sh/exec-cmd (list "git" "-C" repo "add" ".") ""))
+         (_ (sh/exec-cmd (list "git" "-C" repo "commit" "-m" "init anchor main") ""))
+         (_ (sh/exec-cmd (list "git" "-C" repo "update-ref" "refs/remotes/origin/main" "HEAD") ""))
+         (r-clean (sh/exec-cmd (list gen-bin "--check" "--repo-only" "--root" repo) ""))
+         ;; Now reproduce Opus's exact BP-31 PoC on main with origin/main == HEAD!
+         (_ (sh/exec-cmd (list "ssh-keygen" "-t" "ed25519" "-N" "" "-f" atk-key "-q") ""))
+         (atk-pub (s/trim (read-file (cat atk-key ".pub"))))
+         (_ (write-file (sh/path-join ghdir "ALLOWED_SIGNERS")
+                        (cat anchor-txt "attacker@example.com namespaces=\"git\" " atk-pub "\n")))
+         (rn-sha (fb/write-json-hashed (sh/path-join adir "rn.json") (fb/m-of (list (cons "r" "lost")))))
+         (e-rep (fb/chain-ev (get e0 "entry_sha256")
+                  (fb/m-of (list (cons "event_type" "integrity_repair")
+                                 (cons "target_entry_sha256" (get e0 "entry_sha256"))
+                                 (cons "repair_reason" "archive-lost")
+                                 (cons "repair_note_file" "archive_linux/rn.json")
+                                 (cons "repair_note_sha256" rn-sha)))))
+         (_ (sh/exec-cmd (list "rm" "-f" (sh/path-join adir "b1.json")) ""))
+         (_ (write-file cpath (sj/encode (fb/m-of (list (cons "events" (vec e0 e-rep)))))))
+         (_ (sh/exec-cmd (list "git" "-C" repo "add" "-A") ""))
+         (_ (sh/exec-cmd (list "git" "-C" repo "commit" "-m" "unsigned main attack: inject signer + repair") ""))
+         (_ (sh/exec-cmd (list "git" "-C" repo "update-ref" "refs/remotes/origin/main" "HEAD") ""))
+         (r-atk (sh/exec-cmd (list gen-bin "--check" "--repo-only" "--root" repo) "")))
+    (fx+ (fb/check-true "bp31-clean-main-eq-origin-pass" (fx= (at r-clean 0) 0) (cat "clean main failed --check --repo-only: " (at r-clean 2)))
+         (fb/check-true "bp31-main-eq-origin-attack-rej" (not (fx= (at r-atk 0) 0)) "BP-31 main==origin/main unsigned signer+repair attack passed!"))))
+
+;; Test Round 2/3 git-history attacks (BP-23 signer self-injection, BP-24 --no-ff merge unsigned repair,
+;; BP-22 registration bundle models & corpus mismatch at commit, and BP-31 main == origin/main PoC).
 (def- check-git-history-r2-attacks ((gen-bin str) (scratch str) (repo str) (base-sha str) (clean-sha str)
                                     (bdir str) (adir str) (ghdir str) (cpath str) (pub str)
                                     (e0 (map str any)) (e1 (map str any)) (e-rep (map str any))
@@ -483,10 +577,27 @@
          (_ (write-file cpath (sj/encode (fb/m-of (list (cons "events" (vec e0 e1 e-g2)))))))
          (_ (sh/exec-cmd (list "git" "-C" repo "add" "-A") ""))
          (_ (sh/exec-cmd (list "git" "-C" repo "commit" "-m" "register cohort with mismatched bundle.models") ""))
-         (r-bp22g (sh/exec-cmd (list gen-bin "--verify-git-history" base-sha "--root" repo) "")))
-    (fx+ (fb/check-true "bp23-signer-self-inject-rej" (not (fx= (at r-bp23 0) 0)) "attacker signer self-injection accepted!")
-         (fx+ (fb/check-true "bp24-noff-merge-unsigned-repair-rej" (not (fx= (at r-bp24 0) 0)) "--no-ff merge unsigned repair accepted!")
-              (fb/check-true "bp22-git-bundle-models-mismatch-rej" (not (fx= (at r-bp22g 0) 0)) "mismatched bundle.models at reg commit accepted!")))))
+         (r-bp22m (sh/exec-cmd (list gen-bin "--verify-git-history" base-sha "--root" repo) ""))
+         ;; 9. BP-22 (git history): cohort_registered whose bundle.corpus is lax vs commit corpus.json -> FAIL!
+         (_ (sh/exec-cmd (list "git" "-C" repo "reset" "--hard" clean-sha) ""))
+         (b3sha (fb/write-json-hashed (sh/path-join adir "b3.json")
+                  (fb/m-of (list (cons "corpus" (mk-lax-corpus)) (cons "models" m0)))))
+         (e-g3 (fb/chain-ev (get e1 "entry_sha256")
+                 (fb/m-of (list (cons "event_type" "cohort_registered") (cons "headline_cohort_id" "G3")
+                                (cons "metric" "decode") (cons "registration_seq" 2) (cons "s_planned" 1)
+                                (cons "planned_sessions" ps) (cons "config_a" a1) (cons "config_c" c1)
+                                (cons "replay_bundle_file" "archive_linux/b3.json")
+                                (cons "replay_bundle_sha256" b3sha) (cons "waiver" "")))))
+         (_ (write-file cpath (sj/encode (fb/m-of (list (cons "events" (vec e0 e1 e-g3)))))))
+         (_ (sh/exec-cmd (list "git" "-C" repo "add" "-A") ""))
+         (_ (sh/exec-cmd (list "git" "-C" repo "commit" "-m" "register cohort with lax bundle.corpus") ""))
+         (r-bp22c (sh/exec-cmd (list gen-bin "--verify-git-history" base-sha "--root" repo) ""))
+         (f-bp31 (check-bp31-main-eq-origin-poc gen-bin scratch)))
+    (fx+ f-bp31
+         (fx+ (fb/check-true "bp23-signer-self-inject-rej" (not (fx= (at r-bp23 0) 0)) "attacker signer self-injection accepted!")
+              (fx+ (fb/check-true "bp24-noff-merge-unsigned-repair-rej" (not (fx= (at r-bp24 0) 0)) "--no-ff merge unsigned repair accepted!")
+                   (fx+ (fb/check-true "bp22-git-bundle-models-mismatch-rej" (not (fx= (at r-bp22m 0) 0)) "mismatched bundle.models at reg commit accepted!")
+                        (fb/check-true "bp22-git-bundle-corpus-mismatch-rej" (not (fx= (at r-bp22c 0) 0)) "lax bundle.corpus at reg commit accepted!")))))))
 
 ;; Test BP-09/22/23/24/29 --verify-git-history with git/ssh-keygen preflight!
 (def- check-git-history-bp09 ((gen-bin str) (scratch str)) -> i64 (!io !fs !fs-ro !exec)
@@ -586,7 +697,7 @@
                           (fb/check-true "bp09-history-rewrite-rej" (not (fx= (at r-rew 0) 0)) "history rewrite accepted!"))))
             (tot (fx+ f-r2 (fx+ f0 f1))))
        (if (fx= tot 0)
-         (print "[PASS] bench_protocol CI git-history append-only, SSH-signed repair, BP-22/23/24 attacks (8 tests)")
+         (print "[PASS] bench_protocol CI git-history append-only, SSH-signed repair, BP-22/23/24/31 attacks (11 tests)")
          nil)
        tot))))
 
@@ -633,5 +744,5 @@
                  (f-scr (fscr/run-screens-and-manifest-fixtures gen-bin scratch))
                  (tot (fx+ (fx+ (fx+ f-pure f-mod) f-repo) (fx+ (fx+ f-e2e f-git) (fx+ (fx+ f-pair f-qual) (fx+ f-coh f-scr))))))
             (if (fx= tot 0)
-              (progn (print "[PASS] bench_protocol: ampk-bench-v13 protocol, 6 pure modules, on-disk e2e + 11 attacks, 8 git-history tests, & 187 Section 4 fixtures") 0)
+              (progn (print "[PASS] bench_protocol: ampk-bench-v13 protocol, 6 pure modules, on-disk e2e + 12 attacks, 11 git-history tests, & 187 Section 4 fixtures") 0)
               (progn (print-err (cat "[FAIL] bench_protocol: " (str tot) " fixture failure(s)")) 1))))))))

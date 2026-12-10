@@ -580,7 +580,7 @@
            (e1-rep (fb/chain-ev (get e1-t2 "entry_sha256") (mk-repair-ev d1 (get e1-r "entry_sha256") "rn1.json")))
            (_ (sh/exec-cmd (list "rm" "-f" (sh/path-join d1 "brp1.json")) ""))
            (evs1 (vec e1-qa e1-qc e1-r e1-s1 e1-t1 e1-s2 e1-t2 e1-rep))
-           (v-ri-ok (vec (mk-ri-verdict "RP1" "decode" "s1" "s1_a" "s1_c")))
+           (v-ri-ok (vec (mk-ri-verdict "RP1" "decode" "s1" (get (car p1) "row_id") (get (cdr p1) "row_id"))))
            (v-ri-bad (vec (put (at v-ri-ok 0) "val_a" 100.0)))
            (hc-ri (vec (mk-hc "RP1" "decode" "pass" t nil 1 0 (fb/jn) (fb/jn) (fb/jn) 0 0)))
            (fx1 (mk-coh-spec d1 evs1 (get e1-rep "entry_sha256") (vec) hc-ri v-ri-ok corpus models t))
@@ -701,7 +701,7 @@
                               (mk-term-ev dl "RL1" "decode" "s1" "n1" "200" nil (car p1f) (cdr p1f) (vec "QA" "QC") "trl1.json")))
            (el-rep (fb/chain-ev (get el-t "entry_sha256") (mk-repair-ev dl (get el-r "entry_sha256") "rnl.json")))
            (_ (sh/exec-cmd (list "rm" "-f" (sh/path-join dl "brl1.json")) ""))
-           (v-ri (vec (mk-ri-verdict "RL1" "decode" "s1" "s1f_a" "s1f_c")))
+           (v-ri (vec (mk-ri-verdict "RL1" "decode" "s1" (get (car p1f) "row_id") (get (cdr p1f) "row_id"))))
            (hcl (vec (mk-hc "RL1" "decode" "fail" t nil 1 0 (fb/jn) (fb/jn) (fb/jn) 0 0)))
            (fx1 (mk-coh-spec dl (vec el-qa el-qc el-r el-s el-t el-rep) (get el-rep "entry_sha256") (vec) hcl v-ri corpus models t))
            ;; 2. Capacity flip 4096->4352 on decode + config=best A.weights_mode flip map->copy keep identical K!

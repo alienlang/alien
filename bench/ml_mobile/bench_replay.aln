@@ -535,14 +535,18 @@
         ((res/None) m3)
         ((res/Some cid) (put m3 "headline_cohort_id" (bj/JStr cid))))))
 
-  ;; Build exact canonical Domain 2 projection for a repair-invalidated session verdict (BP-26):
-  ;; verdict="insufficient", verdict_qualifier="repair-invalidated", ALL numeric/derived fields null, zero extra keys.
-  (def build-repair-invalidated-verdict-jobj ((aid str) (crid str) (metric str) (sid str) (cid str))
+  ;; Build exact canonical Domain 2 projection for a repair-invalidated session verdict (BP-26 / BP-32):
+  ;; verdict="insufficient", verdict_qualifier="repair-invalidated", archive-derived row IDs (or null when
+  ;; terminal archive was repaired/absent), ALL numeric/derived fields null, zero extra keys.
+  (def build-repair-invalidated-verdict-jobj ((aid-opt (res/Option str)) (crid-opt (res/Option str))
+                                              (metric str) (sid str) (cid str))
     -> bj/JObjMap
-    (let* ((m0 (put (put (put (put (put (put (map)
+    (let* ((aid-jv (match aid-opt ((res/Some s) (bj/JStr s)) ((res/None) (bj/JNull))))
+           (crid-jv (match crid-opt ((res/Some s) (bj/JStr s)) ((res/None) (bj/JNull))))
+           (m0 (put (put (put (put (put (put (map)
                  "metric" (bj/JStr metric))
-                 "ampk_row_id" (bj/JStr aid))
-                 "comparator_row_id" (bj/JStr crid))
+                 "ampk_row_id" aid-jv)
+                 "comparator_row_id" crid-jv)
                  "session_id" (bj/JStr sid))
                  "headline_cohort_id" (bj/JStr cid))
                  "verdict" (bj/JStr "insufficient")))

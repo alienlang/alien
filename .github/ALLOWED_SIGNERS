@@ -7,3 +7,11 @@
 # Maintain strictly fail-closed: gen_charts.aln --verify-git-history refuses any commit
 # appending an integrity_repair event unless git verify-commit succeeds against a pinned
 # maintainer key listed in this file.
+#
+# Bootstrap and key-rotation protocol (BP-31):
+# - Initial state has zero keys and is pinned by TRUST-ANCHOR-SIGNERS-SHA256 in
+#   bench/ml_mobile/gen_charts.aln.
+# - Adding the first real maintainer key requires updating BOTH .github/ALLOWED_SIGNERS
+#   AND TRUST-ANCHOR-SIGNERS-SHA256 in bench/ml_mobile/gen_charts.aln together under code review.
+# - Every subsequent modification to .github/ALLOWED_SIGNERS MUST be SSH-signed by a key
+#   already trusted in the pre-commit .github/ALLOWED_SIGNERS (never self-authorized).
