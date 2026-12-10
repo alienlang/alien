@@ -1,7 +1,7 @@
 #!/usr/bin/env alien-run
 ;;; tools/scripts/verify-ptx-repro.aln -- Verify (or regenerate with --write) Alien-ML CUDA-source-backed PTX
 ;;;
-;;; Run without arguments to verify all 44 generator-backed headers under ext/ml/.
+;;; Run without arguments to verify all 45 generator-backed headers under ext/ml/.
 ;;; Use --write HEADER_STEM to regenerate one header after changing its device source,
 ;;; --only HEADER_STEM to check one generator, or --check-pins-only to verify all 5
 ;;; PTX_ONLY pinned SHA-256 digests without requiring nvcc/libnvrtc.
@@ -21,10 +21,11 @@
        "#define __CUDA_INCLUDE_COMPILER_INTERNAL_HEADERS__\n"
        "#include \"crt/host_defines.h\"\n"))
 
-;; Returns the ordered list of all 44 generator header stems paired with their compiler ("nvrtc" or "nvcc").
+;; Returns the ordered list of all 45 generator header stems paired with their compiler ("nvrtc" or "nvcc").
 (def- generators-list () -> (list (pair str str))
   (list
     (cons "rt_cuda_flash_attn" "nvrtc")
+    (cons "rt_cuda_flash_bwd_v2" "nvcc")
     (cons "rt_cuda_jagged_attn" "nvrtc")
     (cons "rt_cuda_pretrain" "nvrtc")
     (cons "rt_cuda_dcn_prod" "nvcc")
@@ -407,6 +408,9 @@
        (let ((opts (list "-arch=compute_80" "-default-device" "-DRT_CUDA_PRETRAIN_DEVICE")))
          (list (cons "RT_CUDA_PRETRAIN_PTX"
                      (nvrtc-compile rexe nlib nvrtc-ver td source "pretrain.cu" opts)))))
+      ((equal stem "rt_cuda_flash_bwd_v2")
+       (list (cons "RT_FLASH_BWD_V2_PTX"
+                   (nvcc-compile nbin source fname (cuda-shim) (list "-x" "cu" "-O3" "-std=c++17" "-DRT_FLASH_BWD_V2_DEVICE")))))
       ((equal stem "rt_cuda_dcn_prod")
        (list (cons "RT_CUDA_DCN_PROD_PTX"
                    (nvcc-compile nbin source fname "" (list "-x" "cu" "-O3" "-DRT_CUDA_DCN_PROD_DEVICE")))))

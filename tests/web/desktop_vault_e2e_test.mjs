@@ -131,22 +131,30 @@ await test('4. Root 8 reveal rules (dom=19 OK + TOTP; dom=13 agent, OS Wi-Fi & P
   await v.onLockFence();
 });
 
-await test('5. Blind Agent Auth (400ms arming, CAT-OS block, zero plaintext leak, Passkey sign_count+1, Lock/SAK fence)', async () => {
+await test('5. Blind Agent Auth (400ms arming, CAT-OS block, zero plaintext/hash leak, Passkey sign_count+1, Attack Lab & Lock/SAK fence)', async () => {
   const kBytes = fs.readFileSync(path.join(DIST_DIR, 'alien_os_desktop.wasm'));
   const kern = new WasmDesktopKernel(new WebAssembly.Instance(new WebAssembly.Module(kBytes), {}));
   const shim = new DesktopHostShim(kern, { manifest });
-  shim.alienVault = new AlienVaultBridge({ manifest, fetchFn: makeLocalFetch() });
+  shim.alienVault = new AlienVaultBridge({ manifest, fetchFn: makeLocalFetch(), testHarness: true });
   shim.bootDesktop(1280, 800, 1000);
   shim.unlockWithFixture('alien-demo-unlock', 1050);
 
   const v = shim.alienVault;
   await v.unlockVault('AlienKey-Demo-2026!', { prodKdf: false, freshDemo: true });
+  // RT-02: ZERO master passphrase retained on main JS thread!
+  assert.equal(v.sessionPass, undefined, 'master passphrase must NEVER be cached on main thread');
+
+  // RT-01/02: Direct forged receipt & unleased blind exec MUST fail closed inside vaultd.wasm!
+  for (const pid of ['agent-reveal', 'os-delegate', 'forged-receipt', 'unleased-blind', 'path2-wasm']) {
+    const pr = await v.runVaultProbe(pid);
+    assert.equal(pr.blocked, true, `vault probe ${pid} must be blocked inside vaultd.wasm`);
+  }
 
   // CAT-OS delegation MUST fail closed
   const osDel = v.openBlindConsent(1);
   assert.equal(osDel.ok, false);
 
-  // Site password delegation: pre-400ms blocked, Deny blocked, >= 400ms Allow 15m -> INJECTED_BLIND (0 secrets!)
+  // Site password delegation: pre-400ms blocked, Deny blocked, >= 400ms Allow 15m -> INJECTED_BLIND (0 secrets & 0 secret hashes!)
   const m1 = v.openBlindConsent(3);
   assert.equal(m1.ok, true);
   const early = await v.decideBlindConsent(1, 2, { forceElapsedMs: 120 });
@@ -160,12 +168,16 @@ await test('5. Blind Agent Auth (400ms arming, CAT-OS block, zero plaintext leak
   assert.equal(okForm.exec.status, 'INJECTED_BLIND');
   assert.equal(okForm.exec.mode, 'BROWSER_FORM');
   assert.ok(!JSON.stringify(okForm).includes('Synth!Demo#2026'), 'SECRET MUST NEVER LEAK TO AGENT');
+  const secHash = crypto.createHash('sha256').update('Synth!Demo#2026').digest('hex');
+  const blindHash = crypto.createHash('sha256').update('BLIND:Synth!Demo#2026').digest('hex');
+  assert.notEqual(okForm.exec.receipt_hmac, secHash, 'receipt must NEVER equal sha256(secret)');
+  assert.notEqual(okForm.exec.receipt_hmac, blindHash, 'receipt must NEVER equal sha256("BLIND:"||secret)');
 
   // Iframe hijack (topFrame = 0) blocked by Lean Root 12!
   const hij = await v.executeBlindLease(okForm.lease.id, { topFrame: 0 });
   assert.equal(hij.ok, false);
 
-  // Passkey delegation: Allow Once ONLY + durable sign_count=1 + updated anchor_sha256!
+  // Passkey delegation: Allow Once ONLY + concurrent double-exec blocked + durable sign_count=1 + updated anchor_sha256!
   const mPk = v.openBlindConsent(6);
   assert.equal(mPk.ok, true);
   assert.equal(mPk.modal.passkeyOnlyOnce, true);
@@ -175,6 +187,9 @@ await test('5. Blind Agent Auth (400ms arming, CAT-OS block, zero plaintext leak
   assert.equal(okPk.exec.mode, 'PASSKEY_ED25519');
   assert.equal(okPk.exec.sign_count, 1);
   assert.notEqual(v.anchorSha256, prevAnc, 'Passkey sign_count+1 must advance AOSVLT1 anchor');
+  // Second execution on spent Allow-Once Passkey lease MUST fail closed inside vaultd.wasm!
+  const pkReplay = await v.executeBlindLease(okPk.lease.id);
+  assert.equal(pkReplay.ok, false, 'spent Allow-Once lease must reject 2nd use');
 
   // Path-2 HTTP header injection fails closed ERR_NOSYS on T3-Wasm!
   const mApi = v.openBlindConsent(5);
@@ -185,17 +200,23 @@ await test('5. Blind Agent Auth (400ms arming, CAT-OS block, zero plaintext leak
 
   // Desktop Lock / SAK immediately fences AlienKey (wipeAcked=true, locked=true, leases revoked!)
   shim.triggerSak(1);
-  // Allow async onLockFence microtask to finish
-  await new Promise((r) => setTimeout(r, 20));
+  await new Promise((r) => setTimeout(r, 30));
   assert.equal(v.locked, true);
   assert.equal(v.wipeAcked, true);
   assert.equal(v.entries.length, 0);
   assert.equal(v.leases.filter((l) => l.active).length, 0);
   const postLock = await v.executeBlindLease(okForm.lease.id);
   assert.equal(postLock.ok, false);
+
+  // RT-04: Tampered anchor mismatch MUST fail closed on unlock!
+  const vRoll = new AlienVaultBridge({ manifest, fetchFn: makeLocalFetch() });
+  vRoll.vaultHex = v.vaultHex;
+  vRoll.anchorSha256 = '0'.repeat(64);
+  const badAnc = await vRoll.unlockVault('AlienKey-Demo-2026!', { prodKdf: false });
+  assert.equal(badAnc.ok, false, 'mismatched pinned anchor_sha256 must fail closed on unlock');
 });
 
-await test('6. Responsive AlienKey FMT-COMPACT frame budgets (<=48 cmds, <=3900 B across 1280x800 & 390x844)', async () => {
+await test('6. Responsive AlienKey FMT-COMPACT budgets + 5-tab filter & Kill-All tap routing (1280x800 & 390x844)', async () => {
   const probe = `
 (import os_vault_ui_abi :as vui)
 (import alien_key_app :as ak)
@@ -210,7 +231,14 @@ await test('6. Responsive AlienKey FMT-COMPACT frame budgets (<=48 cmds, <=3900 
          (m0 (ak/alien-key-app-new 390 844))
          (m1 (ak/alien-key-app-set-data m0 (list e1 e2) (list l1) nil 2))
          (m3 (ak/alien-key-app-set-consent m1 nil "alien-ai (dom=13)" "https://github.com/session"))
-         (ok (and (fx<= (ak/alien-key-app-cmd-count d0) 48) (fx<= (len (ak/alien-key-app-build-frame d0)) 3900)
+         ;; Verify 5-tab Sites mapping (idx=3 -> FILTER-SITE=3), non-overlapping Kill-All (y=800-80), and Screen D no-dismiss!
+         (tap-site (ak/alien-key-app-handle-tap d1 850 760))
+         (tap-kill (ak/alien-key-app-handle-tap d2 100 710))
+         (tap-d3 (ak/alien-key-app-handle-tap d3 100 760))
+         (ok (and (fx= (ak/alienkeyapp-filter tap-site) (ak/FILTER-SITE))
+                  (null (ak/alienkeyapp-leases tap-kill))
+                  (fx= (ak/alienkeyapp-screen tap-d3) (ak/SCREEN-CONSENT))
+                  (fx<= (ak/alien-key-app-cmd-count d0) 48) (fx<= (len (ak/alien-key-app-build-frame d0)) 3900)
                   (fx<= (ak/alien-key-app-cmd-count d1) 48) (fx<= (len (ak/alien-key-app-build-frame d1)) 3900)
                   (fx<= (ak/alien-key-app-cmd-count d2) 48) (fx<= (len (ak/alien-key-app-build-frame d2)) 3900)
                   (fx<= (ak/alien-key-app-cmd-count d3) 48) (fx<= (len (ak/alien-key-app-build-frame d3)) 3900)

@@ -1,0 +1,380 @@
+;;; lib/os_net_loopback.aln -- Pure TCP-only SINK-NET-LOOPBACK = 8 peer-domain registry, queue & provenance join.
+;;;
+;;; Pure (--caps none --strict-types), imports ONLY os_net_abi, os_net_access, os_access,
+;;; os_net_profiles_v6, os_net_core_state, os_net_core_state_v3, result (zero crypto).
+;;; Specification: docs/ALIEN-OS-NETWORKING-V3-DESIGN.md Sections 1.1, 2.2.
+
+(module os_net_loopback
+  (export
+    ;; Constants
+    SINK-NET-LOOPBACK SINK-IPC-LOCAL LOOPBACK-MAX-QUEUE-BYTES
+    LB-CLASS-ADMISSION LB-CLASS-CTRL-ACK LB-CLASS-DATA LB-CLASS-TERMINAL LB-CLASS-DATA-FIN
+    ;; Structs
+    ProvFloor make-provfloor provfloor-p
+    provfloor-src-hwm provfloor-src-fhwm provfloor-src-sinks provfloor-src-dom
+    LoopbackEvent make-loopbackevent loopbackevent-p
+    loopbackevent-event-class loopbackevent-src-dom loopbackevent-dst-dom
+    loopbackevent-src-rec-id loopbackevent-dst-rec-id
+    loopbackevent-src-conn-gen loopbackevent-dst-conn-gen
+    loopbackevent-is-dst-listener loopbackevent-payload loopbackevent-floor
+    LoopbackConnQueue make-loopbackconnqueue loopbackconnqueue-p
+    loopbackconnqueue-conn-id loopbackconnqueue-client-dom loopbackconnqueue-server-dom
+    loopbackconnqueue-client-rec-id loopbackconnqueue-server-rec-id
+    loopbackconnqueue-client-conn-gen loopbackconnqueue-server-conn-gen
+    loopbackconnqueue-listen-gen loopbackconnqueue-queued-bytes
+    loopbackconnqueue-events loopbackconnqueue-aborted loopbackconnqueue-bind-key
+    LoopbackRegistry make-loopbackregistry loopbackregistry-p
+    loopbackregistry-binds loopbackregistry-queues loopbackregistry-active-bind-conns
+    LoopbackPubResult make-loopbackpubresult loopbackpubresult-p
+    loopbackpubresult-ok loopbackpubresult-code loopbackpubresult-state
+    loopbackpubresult-registry loopbackpubresult-delivered
+    loopbackpubresult-rec-lock-order loopbackpubresult-dom-lock-order
+    ;; Registry, queue, ordering & provenance helpers
+    loopback-registry-new loopback-bind-allowed-p loopback-open-queue loopback-close-queue
+    loopback-enqueue loopback-teardown-confined
+    loopback-ordered-lock-ids loopback-eff-source loopback-cross-dom-hwm-ok-p
+    loopback-prov-join-8scalar loopback-publish-event)
+
+  (import os_net_abi :as abi)
+  (import os_net_access :as acc)
+  (import os_access :as fs)
+  (import os_net_profiles_v6 :as v6)
+  (import os_net_core_state :as cs)
+  (import os_net_core_state_v3 :as v3)
+  (import result :as res)
+
+  ;; ---------------------------------------------------------------------------
+  ;; 1. Constants & Structs
+  ;; ---------------------------------------------------------------------------
+
+  ;; Distinct loopback sink bit (never substitutes for SINK-IPC-LOCAL = 4).
+  (def SINK-NET-LOOPBACK () -> i64 8)
+  ;; Distinct local IPC sink bit (never substitutes for SINK-NET-LOOPBACK = 8).
+  (def SINK-IPC-LOCAL () -> i64 4)
+  ;; Per-connection bounded in-memory loopback queue cap (64 KiB).
+  (def LOOPBACK-MAX-QUEUE-BYTES () -> i64 65536)
+  ;; Permit class 1: ADMISSION (SYN, SYN-ACK, accept readiness).
+  (def LB-CLASS-ADMISSION () -> i64 1)
+  ;; Permit class 2: CTRL-ACK (final 3-way handshake ACK, 0-payload ACK/window update).
+  (def LB-CLASS-CTRL-ACK () -> i64 2)
+  ;; Permit class 3: DATA (payload chunk len >= 1).
+  (def LB-CLASS-DATA () -> i64 3)
+  ;; Permit class 4: TERMINAL (0-byte FIN/EOF or RST).
+  (def LB-CLASS-TERMINAL () -> i64 4)
+  ;; Permit class 5: payload-bearing FIN (enforces BOTH DATA and TERMINAL).
+  (def LB-CLASS-DATA-FIN () -> i64 5)
+
+  ;; Immutable provenance floor stamped on a queued loopback event at enqueue time.
+  (struct ProvFloor (src-hwm i64) (src-fhwm i64) (src-sinks i64) (src-dom i64))
+
+  ;; Queued loopback event bound to its immutable ProvFloor and both live incarnations.
+  (struct LoopbackEvent
+    (event-class i64) (src-dom i64) (dst-dom i64)
+    (src-rec-id i64) (dst-rec-id i64)
+    (src-conn-gen i64) (dst-conn-gen i64)
+    (is-dst-listener bool) (payload str) (floor ProvFloor))
+
+  ;; Bounded per-connection loopback queue with live incarnation bindings, stored bind-key, and abort state.
+  (struct LoopbackConnQueue
+    (conn-id i64) (client-dom i64) (server-dom i64)
+    (client-rec-id i64) (server-rec-id i64)
+    (client-conn-gen i64) (server-conn-gen i64) (listen-gen i64)
+    (queued-bytes i64) (events (list LoopbackEvent)) (aborted bool) (bind-key str))
+
+  ;; Pure TCP-only loopback peer-domain binding registry and bounded queue table.
+  (struct LoopbackRegistry
+    (binds (list v6/LoopbackBindSpec))
+    (queues (map i64 LoopbackConnQueue))
+    (active-bind-conns (map str i64)))
+
+  ;; Result of one ordered dual-endpoint loopback publication transaction (Steps A..D).
+  (struct LoopbackPubResult
+    (ok bool) (code str) (state cs/NetBrokerState) (registry LoopbackRegistry)
+    (delivered (? LoopbackEvent))
+    (rec-lock-order (list i64)) (dom-lock-order (list i64)))
+
+  ;; ---------------------------------------------------------------------------
+  ;; 2. Registry & Bounded Queue Operations
+  ;; ---------------------------------------------------------------------------
+
+  ;; Construct an empty LoopbackRegistry initialized from certified LoopbackBindSpec rows.
+  (def loopback-registry-new ((binds (list v6/LoopbackBindSpec))) -> LoopbackRegistry
+    (make-loopbackregistry binds (map) (map)))
+
+  ;; Build quota map key for one LoopbackBindSpec row.
+  (def- bind-quota-key ((cdom i64) (sdom i64) (pmin i64) (pmax i64)) -> str
+    (cat (str cdom) ":" (str sdom) ":" (str pmin) ":" (str pmax)))
+
+  ;; Recursive search for matching LoopbackBindSpec row.
+  (def- find-bind-row ((bs (list v6/LoopbackBindSpec)) (cdom i64) (sdom i64)
+                       (fbit i64) (port i64)) -> (? v6/LoopbackBindSpec)
+    (if (null bs)
+      nil
+      (let ((b (car bs)))
+        (if (and (fx= (v6/loopbackbindspec-client-dom b) cdom)
+                 (fx= (v6/loopbackbindspec-server-dom b) sdom)
+                 (not (fx= (fxand (v6/loopbackbindspec-family-mask b) fbit) 0))
+                 (fx>= port (v6/loopbackbindspec-port-min b))
+                 (fx<= port (v6/loopbackbindspec-port-max b)))
+          b
+          (find-bind-row (cdr bs) cdom sdom fbit port)))))
+
+  ;; True iff (client-dom, server-dom, family-bit, port) is certified and below max_conns.
+  (def loopback-bind-allowed-p ((reg LoopbackRegistry) (client-dom i64) (server-dom i64)
+                                (family-bit i64) (port i64)) -> bool
+    (let ((b (find-bind-row (loopbackregistry-binds reg) client-dom server-dom family-bit port)))
+      (if (null b)
+        nil
+        (let* ((k (bind-quota-key client-dom server-dom
+                                  (v6/loopbackbindspec-port-min b) (v6/loopbackbindspec-port-max b)))
+               (cur (get-or (loopbackregistry-active-bind-conns reg) k 0)))
+          (fx< cur (v6/loopbackbindspec-max-conns b))))))
+
+  ;; Open a bounded loopback queue for conn-id, enforcing LoopbackBindSpec and max_conns quota.
+  (def loopback-open-queue ((reg LoopbackRegistry) (conn-id i64) (client-dom i64) (server-dom i64)
+                            (client-rec-id i64) (server-rec-id i64)
+                            (client-gen i64) (server-gen i64) (listen-gen i64)
+                            (family-bit i64) (port i64)) -> (res/Result LoopbackRegistry str)
+    (let ((b (find-bind-row (loopbackregistry-binds reg) client-dom server-dom family-bit port)))
+      (cond
+        ((null b) (res/Err "ERR_PERM: no certified LoopbackBindSpec for peer pair and port"))
+        ((fx= client-rec-id server-rec-id) (res/Err "ERR_ARG: loopback endpoints require distinct rec-ids"))
+        ((has (loopbackregistry-queues reg) conn-id) (res/Err "ERR_STATE: loopback queue already exists"))
+        (t
+         (let* ((k (bind-quota-key client-dom server-dom
+                                   (v6/loopbackbindspec-port-min b) (v6/loopbackbindspec-port-max b)))
+                (cur (get-or (loopbackregistry-active-bind-conns reg) k 0)))
+           (if (fx>= cur (v6/loopbackbindspec-max-conns b))
+             (res/Err "ERR_QUOTA: LoopbackBindSpec max_conns exhausted")
+             (let ((q (make-loopbackconnqueue conn-id client-dom server-dom client-rec-id server-rec-id
+                                              client-gen server-gen listen-gen 0 nil nil k)))
+               (res/Ok (make-loopbackregistry
+                         (loopbackregistry-binds reg)
+                         (put (loopbackregistry-queues reg) conn-id q)
+                         (put (loopbackregistry-active-bind-conns reg) k (fx+ cur 1)))))))))))
+
+  ;; Close a loopback queue and refund its stored LoopbackBindSpec max_conns credit ONLY if conn-id existed.
+  (def loopback-close-queue ((reg LoopbackRegistry) (conn-id i64)) -> LoopbackRegistry
+    (if (not (has (loopbackregistry-queues reg) conn-id))
+      reg
+      (let* ((q (get (loopbackregistry-queues reg) conn-id))
+             (k (loopbackconnqueue-bind-key q))
+             (qs (del (loopbackregistry-queues reg) conn-id))
+             (cur (get-or (loopbackregistry-active-bind-conns reg) k 0))
+             (ac (cond ((fx<= cur 0) (loopbackregistry-active-bind-conns reg))
+                       ((fx= cur 1) (del (loopbackregistry-active-bind-conns reg) k))
+                       (t (put (loopbackregistry-active-bind-conns reg) k (fx- cur 1))))))
+        (make-loopbackregistry (loopbackregistry-binds reg) qs ac))))
+
+  ;; Immediately abort a loopback queue locally on mid-connection confinement, dropping all buffered data.
+  (def loopback-teardown-confined ((reg LoopbackRegistry) (conn-id i64)) -> LoopbackRegistry
+    (if (not (has (loopbackregistry-queues reg) conn-id))
+      reg
+      (let* ((q (get (loopbackregistry-queues reg) conn-id))
+             (q2 (loopbackconnqueue-with-aborted
+                   (loopbackconnqueue-with-events
+                     (loopbackconnqueue-with-queued-bytes q 0) nil) t)))
+        (make-loopbackregistry (loopbackregistry-binds reg)
+                               (put (loopbackregistry-queues reg) conn-id q2)
+                               (loopbackregistry-active-bind-conns reg)))))
+
+  ;; True iff event-class is one of the 4 total classes (or payload-bearing DATA-FIN = 5).
+  (def- valid-event-class-p ((cls i64)) -> bool
+    (and (fx>= cls (LB-CLASS-ADMISSION)) (fx<= cls (LB-CLASS-DATA-FIN))))
+
+  ;; Enqueue an event onto conn-id's bounded 64 KiB loopback queue (refusing unknown class or overflow).
+  (def loopback-enqueue ((reg LoopbackRegistry) (conn-id i64)
+                         (ev LoopbackEvent)) -> (res/Result LoopbackRegistry str)
+    (if (not (has (loopbackregistry-queues reg) conn-id))
+      (res/Err "ERR_ENOENT: loopback queue missing")
+      (let* ((q (get (loopbackregistry-queues reg) conn-id))
+             (plen (len (loopbackevent-payload ev)))
+             (new-bytes (fx+ (loopbackconnqueue-queued-bytes q) plen)))
+        (cond
+          ((loopbackconnqueue-aborted q) (res/Err "ERR_NET_RESET: loopback queue aborted"))
+          ((not (valid-event-class-p (loopbackevent-event-class ev)))
+           (res/Err "ERR_ARG: unclassified loopback event dropped fail-closed"))
+          ((fx> new-bytes (LOOPBACK-MAX-QUEUE-BYTES))
+           (res/Err "ERR_LIMIT: loopback queue exceeds 64 KiB bound"))
+          (t
+           (let ((q2 (loopbackconnqueue-with-events
+                       (loopbackconnqueue-with-queued-bytes q new-bytes)
+                       (append (loopbackconnqueue-events q) (list ev)))))
+             (res/Ok (make-loopbackregistry (loopbackregistry-binds reg)
+                                            (put (loopbackregistry-queues reg) conn-id q2)
+                                            (loopbackregistry-active-bind-conns reg)))))))))
+
+  ;; ---------------------------------------------------------------------------
+  ;; 3. Dual-Endpoint Lock Ordering & 8-Scalar Provenance Join
+  ;; ---------------------------------------------------------------------------
+
+  ;; Compute ascending-ID lock acquisition order; returns a single lock when id-a == id-b.
+  (def loopback-ordered-lock-ids ((id-a i64) (id-b i64)) -> (list i64)
+    (cond
+      ((fx= id-a id-b) (list id-a))
+      ((fx< id-a id-b) (list id-a id-b))
+      (t (list id-b id-a))))
+
+  ;; Compute effective source provenance as monotone join of immutable ProvFloor and current src_dom.
+  (def loopback-eff-source ((floor ProvFloor) (cur-hwm i64) (cur-fhwm i64)
+                            (cur-sinks i64)) -> (list i64)
+    (let ((eh (if (fx>= (provfloor-src-hwm floor) cur-hwm) (provfloor-src-hwm floor) cur-hwm))
+          (ef (if (fx>= (provfloor-src-fhwm floor) cur-fhwm) (provfloor-src-fhwm floor) cur-fhwm))
+          (es (fxand (provfloor-src-sinks floor) cur-sinks)))
+      (list eh ef es)))
+
+  ;; Enforce SINK-NET-LOOPBACK = 8 provenance and cross-domain hwm <= 1 lifetime confinement
+  ;; (same-domain client_dom == server_dom allows CLS-PRIVATE hwm == 2 bidirectionally).
+  (def loopback-cross-dom-hwm-ok-p ((src-dom i64) (dst-dom i64)
+                                    (eff-src-hwm i64) (eff-src-fhwm i64) (eff-src-sinks i64)
+                                    (dst-hwm i64) (dst-fhwm i64) (dst-sinks i64)) -> bool
+    (and (acc/os-net-prov-ok eff-src-hwm eff-src-fhwm eff-src-sinks (SINK-NET-LOOPBACK))
+         (acc/os-net-prov-ok dst-hwm dst-fhwm dst-sinks (SINK-NET-LOOPBACK))
+         (or (fx= src-dom dst-dom)
+             (and (fx<= eff-src-hwm 1) (fx<= dst-hwm 1)))))
+
+  ;; Invoke exact 8-scalar os_access/os-acc-hwm-recv, rejecting -1 fail-closed (never unpacking -1),
+  ;; and unpack (hwm' = r mod 16, fhwm' = (r / 16) mod 16, sinks' = r / 256).
+  (def loopback-prov-join-8scalar ((dst-hwm i64) (dst-fhwm i64) (dst-sinks i64)
+                                   (eff-src-hwm i64) (eff-src-fhwm i64) (eff-src-sinks i64)
+                                   (src-dom i64) (dst-dom i64)) -> (res/Result (list i64) str)
+    (let ((r (fs/os-acc-hwm-recv dst-hwm dst-fhwm dst-sinks
+                                 eff-src-hwm eff-src-fhwm eff-src-sinks
+                                 src-dom dst-dom)))
+      (if (fx< r 0)
+        (res/Err "ERR_PERM: os-acc-hwm-recv returned -1 fail-closed")
+        (let ((nh (fxand r 15))
+              (nf (fxand (fxshr r 4) 15))
+              (ns (fxshr r 8)))
+          (res/Ok (list nh nf ns))))))
+
+  ;; Verify event payload/openness rules for each of the 4 total classes (+ payload-bearing DATA-FIN).
+  (def- class-payload-ok-p ((cls i64) (plen i64) (src-open bool) (dst-open bool)) -> bool
+    (cond
+      ((fx= cls (LB-CLASS-ADMISSION)) (fx= plen 0))
+      ((fx= cls (LB-CLASS-CTRL-ACK)) (and (fx= plen 0) src-open dst-open))
+      ((fx= cls (LB-CLASS-DATA))
+       (and src-open dst-open (fx>= plen 1) (fx<= plen (LOOPBACK-MAX-QUEUE-BYTES))))
+      ((fx= cls (LB-CLASS-TERMINAL)) (and (fx= plen 0) src-open dst-open))
+      ;; Payload-bearing FIN MUST satisfy BOTH DATA (len >= 1) AND TERMINAL!
+      ((fx= cls (LB-CLASS-DATA-FIN))
+       (and src-open dst-open (fx>= plen 1) (fx<= plen (LOOPBACK-MAX-QUEUE-BYTES))))
+      (t nil)))
+
+  ;; Verify queued event's endpoints and stamped incarnations match the live queue (direction via src-rec-id).
+  (def- incarnations-live-p ((q LoopbackConnQueue) (ev LoopbackEvent)) -> bool
+    (let ((sdom (loopbackevent-src-dom ev))
+          (ddom (loopbackevent-dst-dom ev))
+          (srid (loopbackevent-src-rec-id ev))
+          (drid (loopbackevent-dst-rec-id ev))
+          (sg (loopbackevent-src-conn-gen ev))
+          (dg (loopbackevent-dst-conn-gen ev)))
+      (cond
+        ((fx= srid (loopbackconnqueue-client-rec-id q))
+         (and (fx= sdom (loopbackconnqueue-client-dom q))
+              (fx= ddom (loopbackconnqueue-server-dom q))
+              (fx= drid (loopbackconnqueue-server-rec-id q))
+              (fx= sg (loopbackconnqueue-client-conn-gen q))
+              (if (loopbackevent-is-dst-listener ev)
+                (fx= dg (loopbackconnqueue-listen-gen q))
+                (fx= dg (loopbackconnqueue-server-conn-gen q)))))
+        ((fx= srid (loopbackconnqueue-server-rec-id q))
+         (and (fx= sdom (loopbackconnqueue-server-dom q))
+              (fx= ddom (loopbackconnqueue-client-dom q))
+              (fx= drid (loopbackconnqueue-client-rec-id q))
+              (fx= sg (loopbackconnqueue-server-conn-gen q))
+              (not (loopbackevent-is-dst-listener ev))
+              (fx= dg (loopbackconnqueue-client-conn-gen q))))
+        (t nil))))
+
+  ;; Check live ancestor chain at sample-ms for slot-id (0 means no slot walk required).
+  (def- slot-chain-alive-at-p ((st cs/NetBrokerState) (slot-id i64) (sample-ms i64) (rem i64)) -> bool
+    (cond
+      ((fx<= slot-id 0) t)
+      ((fx<= rem 0) nil)
+      ((not (has (cs/netbrokerstate-slots st) slot-id)) nil)
+      (t
+       (let ((s (get (cs/netbrokerstate-slots st) slot-id)))
+         (and (cs/netcaprecord-active s)
+              (fx= (cs/netcaprecord-boot-id s) (cs/netbrokerstate-boot-id st))
+              (fx= (cs/netcaprecord-net-epoch s) (cs/netbrokerstate-net-epoch st))
+              (cs/net-owner-gen-live-p st (cs/netcaprecord-owner-dom s) (cs/netcaprecord-owner-gen s))
+              (acc/os-net-lease-ok sample-ms (cs/netcaprecord-lease-exp s))
+              (let ((pid (cs/netcaprecord-parent-slot-id s)))
+                (if (fx<= pid 0)
+                  t
+                  (and (has (cs/netbrokerstate-slots st) pid)
+                       (fx= (cs/netcaprecord-slot-epoch (get (cs/netbrokerstate-slots st) pid))
+                            (cs/netcaprecord-parent-slot-epoch s))
+                       (slot-chain-alive-at-p st pid sample-ms (fx- rem 1))))))))))
+
+  ;; Helper building a failed LoopbackPubResult.
+  (def- pub-fail ((code str) (st cs/NetBrokerState) (reg LoopbackRegistry)
+                  (rl (list i64)) (dl (list i64))) -> LoopbackPubResult
+    (make-loopbackpubresult nil code st reg nil rl dl))
+
+  ;; Execute Steps A..D of one dual-endpoint ordered loopback publication cut at sample-ms,
+  ;; publishing ONLY the head of q.events, popping it, and subtracting its payload length from queued-bytes.
+  (def loopback-publish-event ((st cs/NetBrokerState) (reg LoopbackRegistry) (conn-id i64)
+                               (sample-ms i64) (src-slot-id i64) (dst-slot-id i64)
+                               (src-lease-exp i64) (dst-lease-exp i64)
+                               (src-open bool) (dst-open bool)) -> LoopbackPubResult
+    (let ((q (get-or (loopbackregistry-queues reg) conn-id nil)))
+      (cond
+        ((not (fx= (cs/netbrokerstate-quar-state st) (cs/NET-QUAR-NORMAL)))
+         (pub-fail "ERR_STATE" st reg nil nil))
+        ((or (null q) (loopbackconnqueue-aborted q))
+         (pub-fail "ERR_NET_RESET" st reg nil nil))
+        ((null (loopbackconnqueue-events q))
+         (pub-fail "ERR_ENOENT" st reg nil nil))
+        (t
+         (let* ((ev (car (loopbackconnqueue-events q)))
+                (rest-evs (cdr (loopbackconnqueue-events q)))
+                (sdom (loopbackevent-src-dom ev))
+                (ddom (loopbackevent-dst-dom ev))
+                (rl (loopback-ordered-lock-ids (loopbackevent-src-rec-id ev) (loopbackevent-dst-rec-id ev)))
+                (dl (loopback-ordered-lock-ids sdom ddom))
+                (pmap (cs/netbrokerstate-principals st))
+                (sp (get-or pmap sdom nil))
+                (dp (get-or pmap ddom nil)))
+           (cond
+             ((not (incarnations-live-p q ev))
+              (pub-fail "ERR_STALE" st reg rl dl))
+             ((or (null sp) (null dp) (not (cs/netprincipal-live sp)) (not (cs/netprincipal-live dp)))
+              (pub-fail "ERR_PRINCIPAL" st (loopback-teardown-confined reg conn-id) rl dl))
+             ((not (and (acc/os-net-lease-ok sample-ms src-lease-exp)
+                        (acc/os-net-lease-ok sample-ms dst-lease-exp)
+                        (slot-chain-alive-at-p st src-slot-id sample-ms 9)
+                        (slot-chain-alive-at-p st dst-slot-id sample-ms 9)))
+              (pub-fail "ERR_PERM" st (loopback-teardown-confined reg conn-id) rl dl))
+             ((not (class-payload-ok-p (loopbackevent-event-class ev) (len (loopbackevent-payload ev))
+                                       src-open dst-open))
+              (pub-fail "ERR_ARG" st reg rl dl))
+             (t
+              (let* ((eff (loopback-eff-source (loopbackevent-floor ev)
+                                               (cs/netprincipal-hwm-cls sp)
+                                               (cs/netprincipal-foreign-hwm sp)
+                                               (cs/netprincipal-sinks-ceil sp)))
+                     (eh (car eff)) (ef (car (cdr eff))) (es (car (cdr (cdr eff))))
+                     (dh (cs/netprincipal-hwm-cls dp))
+                     (df (cs/netprincipal-foreign-hwm dp))
+                     (ds (cs/netprincipal-sinks-ceil dp)))
+                (if (not (loopback-cross-dom-hwm-ok-p sdom ddom eh ef es dh df ds))
+                  (pub-fail "ERR_PERM" st (loopback-teardown-confined reg conn-id) rl dl)
+                  (match (loopback-prov-join-8scalar dh df ds eh ef es sdom ddom)
+                    ((res/Err ec)
+                     (pub-fail "ERR_PERM" st (loopback-teardown-confined reg conn-id) rl dl))
+                    ((res/Ok tri)
+                     (let* ((nh (car tri)) (nf (car (cdr tri))) (ns (car (cdr (cdr tri))))
+                            (dp2 (cs/net-principal-with-prov dp nh nf ns (cs/netprincipal-ramfs-frozen dp)))
+                            (st2 (cs/net-broker-with-principals st (put pmap ddom dp2)
+                                                                (cs/netbrokerstate-next-gen st)))
+                            (plen (len (loopbackevent-payload ev)))
+                            (rem-b (fx- (loopbackconnqueue-queued-bytes q) plen))
+                            (q2 (loopbackconnqueue-with-events
+                                  (loopbackconnqueue-with-queued-bytes q (if (fx< rem-b 0) 0 rem-b))
+                                  rest-evs))
+                            (reg2 (make-loopbackregistry (loopbackregistry-binds reg)
+                                                         (put (loopbackregistry-queues reg) conn-id q2)
+                                                         (loopbackregistry-active-bind-conns reg))))
+                       (make-loopbackpubresult t "" st2 reg2 ev rl dl))))))))))))))

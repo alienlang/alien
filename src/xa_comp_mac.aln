@@ -1071,6 +1071,8 @@
      (list 4 "rt_b_i32_vec_filter_sel" "rt_clo_i32_vec_filter_sel"))
     ((equal name "i32-vec-mask-range")
      (list 5 "rt_b_i32_vec_mask_range" "rt_clo_i32_vec_mask_range"))
+    ((equal name "i32-vec-argon2-fill-block")
+     (list 7 "rt_b_i32_vec_argon2_fill_block" "rt_clo_i32_vec_argon2_fill_block"))
     (t nil)))
 
 ;; Builtin table partition (`i*`): `int` conversion, the exact-integer predicate, unboxed `i64-vec*`, and fallback to `i32-vec*`.
@@ -2594,7 +2596,7 @@
                    (and (equal argc 3) (xa-str-in hname "i32-vec-set" "fd-mmap-read-i32-vec" "bytes-to-i32-vec"))
                    (and (equal argc 4) (equal hname "i32-vec-filter-sel"))
                    (and (equal argc 5) (xa-str-in hname "i32-vec-filter-range" "f64-vec-filter-sel"))
-                   (and (equal argc 7) (equal hname "i32-vec-pack-cond"))
+                   (and (equal argc 7) (xa-str-in hname "i32-vec-pack-cond" "i32-vec-argon2-fill-block"))
                    (and (equal argc 8) (equal hname "u8-vec-resample-h"))
                    (and (equal argc 10) (equal hname "f32-vec-rng-select")))
                "i32-vec")

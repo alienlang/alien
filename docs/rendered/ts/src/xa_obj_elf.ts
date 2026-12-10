@@ -1208,7 +1208,7 @@ function xaObjBssSecP(sec: unknown): unknown {
   return (al_eq(sec, sym("bss")) || al_equal(sec, "bss"));
 }
 
-/** True when `nm` is one of the standalone 16-byte-aligned runtime `.bss` buffers moved by `xa-rt-bss-split`. */
+/** True when `nm` is one of the standalone 16-byte-aligned runtime or static-quote `.bss` buffers moved by `xa-rt-bss-split`. */
 // local
 function xaObjRtBssPrunableP(nm: unknown): unknown {
   return (
@@ -1237,7 +1237,10 @@ function xaObjRtBssPrunableP(nm: unknown): unknown {
                           al_equal(nm, "rt_uring_tab") ||
                           (
                             al_equal(nm, "rt_pal_futex_table") ||
-                            (al_equal(nm, "rt_lib_init_errbuf") || al_equal(nm, "rt_lib_pool_thr"))
+                            (
+                              al_equal(nm, "rt_lib_init_errbuf") ||
+                              (al_equal(nm, "rt_lib_pool_thr") || al_equal(nm, "xa_qs_cells"))
+                            )
                           )
                         )
                       )

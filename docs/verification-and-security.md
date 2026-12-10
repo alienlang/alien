@@ -488,7 +488,7 @@ Every detail below defines what a Lean 4 theorem over extracted Alien code **doe
 
 ### Complete Lean 4 Verification Inventory
 
-Across `bench/verify/**/*.lean` (excluding negative refutation fixtures `*_neg_*.lean`), **154** Lean 4 proof files prove **9,051 public / 11,082 total deduplicated theorems** with **`0 sorry`** and **`0 axiom`** (shared `alien-lean` prelude theorems live once in [`bench/verify/AlienPrelude.lean`](../bench/verify/AlienPrelude.lean); totals include private helpers).
+Across `bench/verify/**/*.lean` (excluding negative refutation fixtures `*_neg_*.lean`), **156** Lean 4 proof files prove **9,073 public / 11,107 total deduplicated theorems** with **`0 sorry`** and **`0 axiom`** (shared `alien-lean` prelude theorems live once in [`bench/verify/AlienPrelude.lean`](../bench/verify/AlienPrelude.lean); totals include private helpers).
 
 `make verify` runs the core suites and live compiler gates together with:
 - **Runtime, ML, crypto & MVC:** `make verify-acr`, `make verify-ml`, `make verify-crypto`, `make verify-mvc`
@@ -666,16 +666,16 @@ Across `bench/verify/**/*.lean` (excluding negative refutation fixtures `*_neg_*
   - **Total Theorems:** 57
   - **Make Target / Notes:** `make verify-game` (fresh `alien-lean` extraction check over `lib/game/{core_step,agin_frame,agdl_frame,agst_frame,agmp_guard,rollback,math3d_guard}.aln` + 50 Init-only theorems covering fixed-timestep bounds G-P1, AGIN/AGDL binary framing G-P2, AGMP v1 fuel/depth/IEEE-754 canonicalizer G-P3, AGST v1 snapshot envelope bounds G-P4, deterministic rollback & ghost replay safety G-P5, and 3D projection near-plane & budget safety G-P6; see [AlienGames Design](ALIEN-GAMES-DESIGN.md))
 - **AlienKey Credential Vault & Blind Agent Auth:**
-  - **Directory / Files:** [`bench/verify/vault/`](../bench/verify/vault/) (`OsVaultExtracted`, `OsVaultLockDag`, `AlienOsVaultCert`, `OsVaultSafety`, `OsVaultObligations`)
-  - **Files:** 5
-  - **Public Theorems:** 100
-  - **Total Theorems:** 112
-  - **Make Target / Notes:** `make verify-alienvault` (also run by `make verify` and `make check`; byte-exact `alien-lean` extraction of all 18 roots of `lib/os_vault_access.aln`, universal `V1..V14` blind-auth and zero-reveal safety theorems, strict lock DAG acyclicity, 60 executable witnesses, and 5 pinned `AOSVP1` policy digests; see [AlienKey Vault Design](ALIEN-OS-VAULT-DESIGN.md))
+  - **Directory / Files:** [`bench/verify/vault/`](../bench/verify/vault/) (`OsVaultExtracted`, `OsVaultLockDag`, `AlienOsVaultCert`, `OsVaultSafety`, `OsVaultObligations`, `OsVaultSmExtracted`, `OsVaultStateSafety`)
+  - **Files:** 7
+  - **Public Theorems:** 122
+  - **Total Theorems:** 137
+  - **Make Target / Notes:** `make verify-alienvault` (also run by `make verify` and `make check`; byte-exact `alien-lean` extraction of all 18 roots of `lib/os_vault_access.aln` plus stateful `lib/os_vault_sm.aln`, universal `V1..V20` blind-auth and zero-reveal safety theorems, multi-step inductive stateful `S1..S6` proofs, strict lock DAG acyclicity, 60 executable witnesses, and 5 pinned `AOSVP1` policy digests; see [AlienKey Vault Design](ALIEN-OS-VAULT-DESIGN.md))
 - **Total:**
   - **Directory / Files:** `bench/verify/**/*.lean`
-  - **Files:** **154**
-  - **Public Theorems:** **9,051**
-  - **Total Theorems:** **11,082**
+  - **Files:** **156**
+  - **Public Theorems:** **9,073**
+  - **Total Theorems:** **11,107**
   - **Make Target / Notes:** **`0 sorry`, `0 axiom`**
 
 **Additional AlienWeb safety proofs:**
@@ -687,7 +687,7 @@ Across `bench/verify/**/*.lean` (excluding negative refutation fixtures `*_neg_*
   - `make verify-wave8` enforces canonical path/marker line, Init-only imports, explicit `#print axioms` on every public theorem, witness-map completeness, whole-prefix SHA-256 pinning ([`AlienWebWave8Safety.pins`](../bench/verify/web/AlienWebWave8Safety.pins)), exact vector freshness (`--gen-w8-vectors --check`), and `lean -DwarningAsError=true`; rejection paths are tested by [`tests/web/w8_verify_neg_test.aln`](../tests/web/w8_verify_neg_test.aln).
 
 **Library-local Lean 4 proofs:**
-- **[`lib/browser/`](../lib/browser/):** `verify_sec_theorems.lean` (**610 public / 631 total** including 21 private helpers) plus 73 extracted public theorems from `verify_sec.aln` (**683 public / 704 total**, verified by `make verify-browser` via `verify-domains`; paired with **1,185/1,185** security assertions, **12.0M** fuzz trials, **100/100** offline corpus pages, and **21/21** unified verification gates).
+- **[`lib/browser/`](../lib/browser/):** `verify_sec_theorems.lean` (**670 public / 691 total** including 21 private helpers) plus 81 extracted public theorems from `verify_sec.aln` (**751 public / 772 total**, verified by `make verify-browser` via `verify-domains`; paired with **1,335/1,335** security assertions, **15.0M** fuzz trials, **120/120** offline corpus pages, and **22/22** unified verification gates).
 - **[`lib/touch/`](../lib/touch/):** `verify_touch_theorems.lean` (**425 public / 444 total** Init-only theorems including 19 private helpers, verified by `make verify-touch` via `verify-domains`).
 
 ---

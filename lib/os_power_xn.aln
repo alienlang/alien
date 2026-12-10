@@ -32,6 +32,7 @@
     permitstate-burned-consents permitstate-receipts
     permit-init permit-mint-receipt permit-bump-minter-gen permit-bump-consent-epoch
     permit-bump-consumer-gen permit-set-lock-fence permit-consumed-p
+    permit-lock-held-p permit-lock-acquire permit-lock-release
     ;; Transition request, state and result
     power-xn-action-digest
     PowerConsentReq make-powerconsentreq powerconsentreq-p powerconsentreq-req-id
@@ -49,7 +50,7 @@
     PowerXnRes make-powerxnres powerxnres-p powerxnres-xn powerxnres-broker powerxnres-reg
     powerxnres-permit powerxnres-outcome powerxnres-burned powerxnres-acts
     ;; Steps 1..7 and brown-out latch
-    power-xn-init power-xn-preflight power-xn-admit-and-latch
+    power-xn-init power-xn-preflight power-xn-admit-and-latch power-xn-admit-and-latch-under-hal-lock
     power-xn-final-pet-begin power-xn-final-pet-complete
     power-xn-fs-quiesce power-xn-net-quiesce power-xn-quiesce-timeout
     power-xn-drain-groups power-xn-planned-fence-group
@@ -118,17 +119,36 @@
     (minter-gen i64) (consent-epoch i64) (consumer-gen i64) (expires-ms i64)
     (holder-dom i64) (holder-gen i64) (oneshot i64) (kind-mask i64))
 
-  ;; Kernel leaf PermitLock state tracking live receipt generations, lock fence, burned IDs and minted receipts.
+  ;; Kernel leaf PermitLock state tracking live receipt generations, lock fence, burned IDs, receipts, and lock bit.
   (struct PermitState
     (boot-id i64) (live-minter-gen i64) (live-consent-epoch i64) (live-consumer-gen i64)
-    (lock-fence-active bool) (burned-consents (list i64)) (receipts (map i64 PermitReceipt)))
+    (lock-fence-active bool) (burned-consents (list i64)) (receipts (map i64 PermitReceipt))
+    (lock-held bool))
+
+  ;; Backward-compatible 7-arg PermitState constructor (leaf PermitLock initially unheld).
+  (def- mk-permit ((boot-id i64) (mg i64) (ce i64) (cg i64) (lf bool)
+                   (bc (list i64)) (rc (map i64 PermitReceipt))) -> PermitState
+    (make-permitstate boot-id mg ce cg lf bc rc nil))
+
+  ;; True iff leaf PermitLock is currently held on pm.
+  (def permit-lock-held-p ((pm PermitState)) -> bool (permitstate-lock-held pm))
+
+  ;; Acquire leaf PermitLock (fails closed ERR_STATE if already held).
+  (def permit-lock-acquire ((pm PermitState)) -> (res/Result PermitState str)
+    (if (permitstate-lock-held pm) (res/Err "ERR_STATE")
+      (res/Ok (permitstate-with-lock-held pm t))))
+
+  ;; Release leaf PermitLock (fails closed ERR_STATE if not held).
+  (def permit-lock-release ((pm PermitState)) -> (res/Result PermitState str)
+    (if (not (permitstate-lock-held pm)) (res/Err "ERR_STATE")
+      (res/Ok (permitstate-with-lock-held pm nil))))
 
   ;; Initialize PermitState for a fresh boot.
   (def permit-init ((boot-id i64) (minter-gen i64) (consent-epoch i64) (consumer-gen i64))
       -> (res/Result PermitState str)
     (if (not (and (idp boot-id) (idp minter-gen) (idp consent-epoch) (idp consumer-gen)))
       (res/Err "ERR_ARG")
-      (res/Ok (make-permitstate boot-id minter-gen consent-epoch consumer-gen nil nil (map)))))
+      (res/Ok (mk-permit boot-id minter-gen consent-epoch consumer-gen nil nil (map)))))
 
   ;; Mint and store a kernel-held PermitReceipt under PermitLock.
   (def permit-mint-receipt ((pm PermitState) (rcpt PermitReceipt)) -> (res/Result PermitState str)
@@ -147,49 +167,31 @@
              (res/Err "ERR_ARG"))
             ((or (has (permitstate-receipts pm) cid) (permit-consumed-p pm cid))
              (res/Err "ERR_ONESHOT"))
-            (t (res/Ok (make-permitstate (permitstate-boot-id pm) (permitstate-live-minter-gen pm)
-                                         (permitstate-live-consent-epoch pm) (permitstate-live-consumer-gen pm)
-                                         (permitstate-lock-fence-active pm) (permitstate-burned-consents pm)
-                                         (put (permitstate-receipts pm) cid rcpt)))))))
+            (t (res/Ok (permitstate-with-receipts pm (put (permitstate-receipts pm) cid rcpt)))))))
 
   ;; Invalidate outstanding receipts on minter (input router) restart under PermitLock.
   (def permit-bump-minter-gen ((pm PermitState)) -> PermitState
-    (make-permitstate (permitstate-boot-id pm) (fx+ (permitstate-live-minter-gen pm) 1)
-                      (permitstate-live-consent-epoch pm) (permitstate-live-consumer-gen pm)
-                      (permitstate-lock-fence-active pm) (permitstate-burned-consents pm)
-                      (permitstate-receipts pm)))
+    (permitstate-with-live-minter-gen pm (fx+ (permitstate-live-minter-gen pm) 1)))
 
   ;; Invalidate outstanding receipts on display epoch change under PermitLock.
   (def permit-bump-consent-epoch ((pm PermitState)) -> PermitState
-    (make-permitstate (permitstate-boot-id pm) (permitstate-live-minter-gen pm)
-                      (fx+ (permitstate-live-consent-epoch pm) 1) (permitstate-live-consumer-gen pm)
-                      (permitstate-lock-fence-active pm) (permitstate-burned-consents pm)
-                      (permitstate-receipts pm)))
+    (permitstate-with-live-consent-epoch pm (fx+ (permitstate-live-consent-epoch pm) 1)))
 
   ;; Invalidate outstanding receipts on consumer (powerd) restart under PermitLock.
   (def permit-bump-consumer-gen ((pm PermitState)) -> PermitState
-    (make-permitstate (permitstate-boot-id pm) (permitstate-live-minter-gen pm)
-                      (permitstate-live-consent-epoch pm) (fx+ (permitstate-live-consumer-gen pm) 1)
-                      (permitstate-lock-fence-active pm) (permitstate-burned-consents pm)
-                      (permitstate-receipts pm)))
+    (permitstate-with-live-consumer-gen pm (fx+ (permitstate-live-consumer-gen pm) 1)))
 
   ;; Set or clear the desktop lock fence under PermitLock (active fence sets lock_ok = 0).
   (def permit-set-lock-fence ((pm PermitState) (active bool)) -> PermitState
-    (make-permitstate (permitstate-boot-id pm) (permitstate-live-minter-gen pm)
-                      (permitstate-live-consent-epoch pm) (permitstate-live-consumer-gen pm)
-                      active (permitstate-burned-consents pm) (permitstate-receipts pm)))
+    (permitstate-with-lock-fence-active pm active))
 
   ;; True iff consent-id has already been burned under PermitLock.
   (def permit-consumed-p ((pm PermitState) (consent-id i64)) -> bool
     (mem-i64 (permitstate-burned-consents pm) consent-id))
 
-  ;; Record consent-id as burned under PermitLock.
+  ;; Record consent-id as burned under PermitLock (caller must hold leaf PermitLock).
   (def- permit-burn ((pm PermitState) (consent-id i64)) -> PermitState
-    (make-permitstate (permitstate-boot-id pm) (permitstate-live-minter-gen pm)
-                      (permitstate-live-consent-epoch pm) (permitstate-live-consumer-gen pm)
-                      (permitstate-lock-fence-active pm)
-                      (cons consent-id (permitstate-burned-consents pm))
-                      (permitstate-receipts pm)))
+    (permitstate-with-burned-consents pm (cons consent-id (permitstate-burned-consents pm))))
 
   ;; ---------------------------------------------------------------------------
   ;; 3. Transition request, state and Steps 1-2 (Preflight, Reserve/Burn/Latch)
@@ -309,23 +311,44 @@
         (hc/hal-ok (ht/DvInt (powerconsentreq-req-id req)) 0)
         (hc/hal-err 1 why 0))))
 
-  ;; Step 2 Atomic Reserve + Burn + Latch under PowerResLock -> PetLock -> PermitLock (Roots 28 & 20).
+  ;; Step 2 inner critical section with Rank-10 HalRegLock ALREADY held: acquires strictly-leaf PermitLock,
+  ;; revalidates and burns receipt under PermitLock BEFORE releasing PermitLock and HalRegLock, then invokes
+  ;; lock-held hal-power-latch-locked and releases HalRegLock; zero burn and zero closure on any refusal.
+  (def power-xn-admit-and-latch-under-hal-lock ((xn PowerXnState) (pb pwr/PowerBroker) (reg-lk hc/HalReg)
+                                                (pm PermitState) (req PowerConsentReq)) -> PowerXnRes
+    (if (not (hc/hal-reg-lock-held-p reg-lk))
+      (xn-err xn pb reg-lk pm "ERR_STATE")
+      (let* ((reg-rel (hc/halres-reg (hc/hal-reg-lock-release reg-lk)))
+             (pa (permit-lock-acquire pm)))
+        (if (res/err-p pa)
+          (xn-err xn pb reg-rel pm (res/err-err pa))
+          (let* ((pm-lk (res/ok-val pa))
+                 (why (check-admit-preconds xn pb reg-lk pm-lk req)))
+            (if (not (equal why ""))
+              (xn-err xn pb reg-rel (res/ok-val (permit-lock-release pm-lk)) why)
+              (let* ((rid (powerconsentreq-req-id req))
+                     (pm-burned (permit-burn pm-lk (powerconsentreq-consent-id req)))
+                     (pm2 (res/ok-val (permit-lock-release pm-burned)))
+                     (lr (hc/hal-power-latch-locked reg-lk rid)))
+                (if (not (hc/halres-ok lr))
+                  (xn-err xn pb reg-rel (res/ok-val (permit-lock-release pm-lk)) (hc/halres-code lr))
+                  (let* ((reg2 (hc/halres-reg (hc/hal-reg-lock-release (hc/halres-reg lr))))
+                         (pb2 (pb-set-admitted pb rid (powerconsentreq-kind req)))
+                         (xn2 (make-powerxnstate (XN-LATCHED) rid (powerconsentreq-kind req)
+                                                 (powerconsentreq-plat-dev req) 0 0 nil
+                                                 (powerxnstate-net-ifcs xn) nil (null (powerxnstate-net-ifcs xn))
+                                                 nil nil (powerxnstate-power-fail-latched xn) (PLAT-ACT-NONE))))
+                    (make-powerxnres xn2 pb2 reg2 pm2 (hc/hal-ok (ht/DvInt rid) 0) t nil))))))))))
+
+  ;; Step 2 Atomic Reserve + Burn + Latch under PowerResLock -> PetLock -> HalRegLock -> PermitLock
+  ;; (Roots 28 & 20; PermitLock stays strictly leaf per HW-HAL Section 5.4, revalidating and burning
+  ;; under PermitLock while HalRegLock is held, with zero burn/closure on refusal).
   (def power-xn-admit-and-latch ((xn PowerXnState) (pb pwr/PowerBroker) (reg hc/HalReg)
                                  (pm PermitState) (req PowerConsentReq)) -> PowerXnRes
-    (let ((why (check-admit-preconds xn pb reg pm req)))
-      (if (not (equal why ""))
-        (xn-err xn pb reg pm why)
-        (let* ((rid (powerconsentreq-req-id req))
-               (lr (hc/hal-power-latch reg rid)))
-          (if (not (hc/halres-ok lr))
-            (xn-err xn pb reg pm (hc/halres-code lr))
-            (let* ((pm2 (permit-burn pm (powerconsentreq-consent-id req)))
-                   (pb2 (pb-set-admitted pb rid (powerconsentreq-kind req)))
-                   (xn2 (make-powerxnstate (XN-LATCHED) rid (powerconsentreq-kind req)
-                                           (powerconsentreq-plat-dev req) 0 0 nil
-                                           (powerxnstate-net-ifcs xn) nil (null (powerxnstate-net-ifcs xn))
-                                           nil nil (powerxnstate-power-fail-latched xn) (PLAT-ACT-NONE))))
-              (make-powerxnres xn2 pb2 (hc/halres-reg lr) pm2 (hc/hal-ok (ht/DvInt rid) 0) t nil)))))))
+    (let ((acq (hc/hal-reg-lock-acquire reg)))
+      (if (not (hc/halres-ok acq))
+        (xn-err xn pb reg pm (hc/halres-code acq))
+        (power-xn-admit-and-latch-under-hal-lock xn pb (hc/halres-reg acq) pm req))))
 
   ;; ---------------------------------------------------------------------------
   ;; 4. Step 3 Final Pet and Step 4 Quiesce (strictly before Step 5)
@@ -408,12 +431,12 @@
   ;; 5. Step 5 Planned Device Teardown (strictly after Step 4 Quiesce)
   ;; ---------------------------------------------------------------------------
 
-  ;; Move every RUNNING group in ks to DRAINING; already-QUARANTINING groups stay with their owner.
+  ;; Move every RUNNING (or admin-DRAINING) group in ks to DRAINING; QUARANTINING groups stay with their owner.
   (def- drain-loop ((reg hc/HalReg) (ks (list i64)) (req-id i64)) -> hc/HalReg
     (if (null ks)
       reg
       (let* ((gid (car ks)) (gr (hc/hal-group reg gid)) (st (hc/halgroup-state gr)))
-        (if (or (fx= st (hc/GS-RUNNING)) (fx= st (hc/GS-QUARANTINING)))
+        (if (or (fx= st (hc/GS-RUNNING)) (fx= st (hc/GS-DRAINING)) (fx= st (hc/GS-QUARANTINING)))
           (let ((hr (hc/hal-begin-drain reg gid req-id)))
             (drain-loop (if (hc/halres-ok hr) (hc/halres-reg hr) reg) (cdr ks) req-id))
           (drain-loop reg (cdr ks) req-id)))))
@@ -465,14 +488,17 @@
     (hc/hal-teardown-complete reg grp worker fence-ok barrier-ok))
 
   ;; True iff every isolation group in ks is DETACHED or an acknowledged completed fence
-  ;; (GS-FENCED + PH-SWEPT + cleared), matching os_power/all-groups-fenced-p.
+  ;; (GS-FENCED + PH-SWEPT + cleared) with zero active_ops on GateCell[group_id], matching os_power.
   (def- groups-fenced-loop ((reg hc/HalReg) (ks (list i64))) -> bool
     (if (null ks)
       t
-      (let* ((gr (hc/hal-group reg (car ks)))
-             (st (hc/halgroup-state gr)))
-        (if (or (fx= st (hc/GS-DETACHED))
-                (and (fx= st (hc/GS-FENCED)) (fx= (hc/halgroup-phase gr) (hc/PH-SWEPT)) (hc/halgroup-cleared gr)))
+      (let* ((gid (car ks))
+             (gr (hc/hal-group reg gid))
+             (st (hc/halgroup-state gr))
+             (ops (hc/hal-gate-active-ops (hc/hal-gate-load reg gid))))
+        (if (and (fx= ops 0)
+                 (or (fx= st (hc/GS-DETACHED))
+                     (and (fx= st (hc/GS-FENCED)) (fx= (hc/halgroup-phase gr) (hc/PH-SWEPT)) (hc/halgroup-cleared gr))))
           (groups-fenced-loop reg (cdr ks))
           nil))))
 

@@ -1328,7 +1328,7 @@ func xaObjBssSecP(sec any) any {
 	return (alEq(sec, alSym("bss")) || alEqual(sec, "bss"))
 }
 
-// True when `nm` is one of the standalone 16-byte-aligned runtime `.bss` buffers moved by `xa-rt-bss-split`.
+// True when `nm` is one of the standalone 16-byte-aligned runtime or static-quote `.bss` buffers moved by `xa-rt-bss-split`.
 // local
 func xaObjRtBssPrunableP(nm any) any {
 	return (stringp(nm) &&
@@ -1345,7 +1345,8 @@ func xaObjRtBssPrunableP(nm any) any {
 			alEqual(nm, "rt_uring_tab") ||
 			alEqual(nm, "rt_pal_futex_table") ||
 			alEqual(nm, "rt_lib_init_errbuf") ||
-			alEqual(nm, "rt_lib_pool_thr")))
+			alEqual(nm, "rt_lib_pool_thr") ||
+			alEqual(nm, "xa_qs_cells")))
 }
 
 // Mark every target symbol referenced by `.text` relocations regardless of `skind` so no backend tagging quirk drops a `.bss` target.

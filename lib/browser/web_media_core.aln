@@ -18,7 +18,7 @@
   (import html5 :as h5)
   (import raster_scan :as r)
   (import browser.bitmap_types :as pt)
-  (import browser.legacy_html :as lh)
+  (import browser.legacy_parse :as lh)
 
   ;; Clamp integer v into [lo, hi].
   (def- clampi ((v i64) (lo i64) (hi i64)) -> i64
@@ -99,22 +99,17 @@
                  ((and https-base (equal sch "http")) "")
                  (t can)))))))))
 
-  ;; True when ASCII whitespace-delimited token list `rel` contains `stylesheet` (case-insensitive).
   (def- rel-tok-end ((s str) (i i64) (n i64)) -> i64
     (if (and (fx< i n) (not (ws? (byte s i)))) (rel-tok-end s (fx+ i 1) n) i))
 
   (def- has-rel-tok? ((s str) (i i64) (n i64)) -> bool
     (let ((i0 (skip-ws s i n)))
-      (if (fx>= i0 n)
-        nil
+      (if (fx>= i0 n) nil
         (let ((e (rel-tok-end s i0 n)))
-          (if (and (fx= (fx- e i0) 10) (string-eq-at s i0 "stylesheet"))
-            t
-            (has-rel-tok? s e n))))))
+          (if (and (fx= (fx- e i0) 10) (string-eq-at s i0 "stylesheet")) t (has-rel-tok? s e n))))))
 
   (def- has-rel-stylesheet? ((rel str)) -> bool
-    (let ((lo (bytes-ascii-downcase rel)))
-      (has-rel-tok? lo 0 (len lo))))
+    (let ((lo (bytes-ascii-downcase rel))) (has-rel-tok? lo 0 (len lo))))
 
   (struct H5SubAcc
     (css (list str)) (css-n i64) (css-seen (map str bool))
@@ -122,26 +117,22 @@
     (aud (list str)) (aud-n i64) (aud-seen (map str bool))
     (visited i64))
 
-  (def- h5-sub-add-css ((a H5SubAcc) (u0 str) (cap i64)) -> H5SubAcc
-    (if (or (fx= (len u0) 0) (fx>= (h5subacc-css-n a) cap) (has (h5subacc-css-seen a) u0))
-      a
-      (make-h5subacc (cons u0 (h5subacc-css a)) (fx+ (h5subacc-css-n a) 1) (put (h5subacc-css-seen a) u0 t)
-        (h5subacc-img a) (h5subacc-img-n a) (h5subacc-img-seen a)
-        (h5subacc-aud a) (h5subacc-aud-n a) (h5subacc-aud-seen a) (h5subacc-visited a))))
-
-  (def- h5-sub-add-img ((a H5SubAcc) (u0 str) (cap i64)) -> H5SubAcc
-    (if (or (fx= (len u0) 0) (fx>= (h5subacc-img-n a) cap) (has (h5subacc-img-seen a) u0))
-      a
-      (make-h5subacc (h5subacc-css a) (h5subacc-css-n a) (h5subacc-css-seen a)
-        (cons u0 (h5subacc-img a)) (fx+ (h5subacc-img-n a) 1) (put (h5subacc-img-seen a) u0 t)
-        (h5subacc-aud a) (h5subacc-aud-n a) (h5subacc-aud-seen a) (h5subacc-visited a))))
-
-  (def- h5-sub-add-aud ((a H5SubAcc) (u0 str) (cap i64)) -> H5SubAcc
-    (if (or (fx= (len u0) 0) (fx>= (h5subacc-aud-n a) cap) (has (h5subacc-aud-seen a) u0))
-      a
-      (make-h5subacc (h5subacc-css a) (h5subacc-css-n a) (h5subacc-css-seen a)
-        (h5subacc-img a) (h5subacc-img-n a) (h5subacc-img-seen a)
-        (cons u0 (h5subacc-aud a)) (fx+ (h5subacc-aud-n a) 1) (put (h5subacc-aud-seen a) u0 t) (h5subacc-visited a))))
+  (def- h5-sub-add ((a H5SubAcc) (k i64) (u0 str) (cap i64)) -> H5SubAcc
+    (let ((cnt (cond ((fx= k 0) (h5subacc-css-n a)) ((fx= k 1) (h5subacc-img-n a)) (t (h5subacc-aud-n a))))
+          (sn (cond ((fx= k 0) (h5subacc-css-seen a)) ((fx= k 1) (h5subacc-img-seen a)) (t (h5subacc-aud-seen a)))))
+      (if (or (fx= (len u0) 0) (fx>= cnt cap) (has sn u0))
+        a
+        (make-h5subacc
+          (if (fx= k 0) (cons u0 (h5subacc-css a)) (h5subacc-css a))
+          (if (fx= k 0) (fx+ cnt 1) (h5subacc-css-n a))
+          (if (fx= k 0) (put sn u0 t) (h5subacc-css-seen a))
+          (if (fx= k 1) (cons u0 (h5subacc-img a)) (h5subacc-img a))
+          (if (fx= k 1) (fx+ cnt 1) (h5subacc-img-n a))
+          (if (fx= k 1) (put sn u0 t) (h5subacc-img-seen a))
+          (if (fx= k 2) (cons u0 (h5subacc-aud a)) (h5subacc-aud a))
+          (if (fx= k 2) (fx+ cnt 1) (h5subacc-aud-n a))
+          (if (fx= k 2) (put sn u0 t) (h5subacc-aud-seen a))
+          (h5subacc-visited a)))))
 
   (def- h5-attr-str ((doc h5/HtmlDoc) (nid i64) (name str)) -> str
     (match (h5/html-attr doc nid name) ((res/Some v) v) ((res/None) "")))
@@ -156,23 +147,19 @@
                    (fx+ (h5subacc-visited acc) 1)))
              (k (h5/html-node-kind doc nid)))
         (if (or (equal k 'document) (equal k 'element))
-          (let* ((el? (equal k 'element))
-                 (tg (if el? (h5/html-tag-name doc nid) ""))
+          (let* ((el? (equal k 'element)) (tg (if el? (h5/html-tag-name doc nid) ""))
                  (html-ns? (and el? (equal (h5/html-namespace doc nid) 'html))))
             (if (or (equal tg "template") (equal tg "script") (equal tg "style") (equal tg "noscript"))
               a0
-              (let* ((a1
-                       (cond
-                         ((not html-ns?) a0)
-                         ((and (equal tg "link") (has-rel-stylesheet? (h5-attr-str doc nid "rel")))
-                          (h5-sub-add-css a0 (audit-sub-url base hb (h5-attr-str doc nid "href")) mc))
-                         ((equal tg "img")
-                          (h5-sub-add-img a0 (audit-sub-url base hb (h5-attr-str doc nid "src")) mi))
-                         ((equal tg "audio")
-                          (h5-sub-add-aud a0 (audit-sub-url base hb (h5-attr-str doc nid "src")) ma))
-                         ((and in-aud (equal tg "source"))
-                          (h5-sub-add-aud a0 (audit-sub-url base hb (h5-attr-str doc nid "src")) ma))
-                         (t a0)))
+              (let* ((a1 (cond
+                           ((not html-ns?) a0)
+                           ((and (equal tg "link") (has-rel-stylesheet? (h5-attr-str doc nid "rel")))
+                            (h5-sub-add a0 0 (audit-sub-url base hb (h5-attr-str doc nid "href")) mc))
+                           ((equal tg "img")
+                            (h5-sub-add a0 1 (audit-sub-url base hb (h5-attr-str doc nid "src")) mi))
+                           ((or (equal tg "audio") (and in-aud (equal tg "source")))
+                            (h5-sub-add a0 2 (audit-sub-url base hb (h5-attr-str doc nid "src")) ma))
+                           (t a0)))
                      (next-aud (or in-aud (and html-ns? (equal tg "audio")))))
                 (h5-sub-kids doc (h5/html-children doc nid) base hb mc mi ma next-aud (fx+ depth 1) a1))))
           a0))))
@@ -206,8 +193,7 @@
                    (h5inlacc-sidx acc) (fx+ (h5inlacc-visited acc) 1)))
              (k (h5/html-node-kind doc nid)))
         (if (or (equal k 'document) (equal k 'element))
-          (let* ((el? (equal k 'element))
-                 (tg (if el? (h5/html-tag-name doc nid) ""))
+          (let* ((el? (equal k 'element)) (tg (if el? (h5/html-tag-name doc nid) ""))
                  (ns (if el? (h5/html-namespace doc nid) 'html)))
             (cond
               ((or (equal tg "template") (equal tg "script") (equal tg "style") (equal tg "noscript")) a0)
@@ -220,7 +206,7 @@
                      (make-h5inlacc (cons it (h5inlacc-items a0)) (fx+ (h5inlacc-cnt a0) 1)
                        (fx+ di 1) (h5inlacc-sidx a0) (h5inlacc-visited a0)))
                    a0)))
-              ((and (equal ns 'svg) (equal tg "svg"))
+              ((equal tg "svg")
                (let ((xml (web-serialize-h5-svg doc nid 65536)))
                  (if (fx> (len xml) 0)
                    (let* ((si (h5inlacc-sidx a0))
@@ -474,36 +460,11 @@
 
   ;; Blit a BitmapAsset into `[x0, x0+rw) x [y0, y0+rh)` clipped to `[0, w) x [0, h)`: uses single-call
   ;; `u8-vec-blit-2d` fast path when 1:1 unscaled and fully opaque, else `pfx/blit-bitmap-raw!`.
+  ;; Blit a BitmapAsset into `[x0, x0+rw) x [y0, y0+rh)` clipped to `[0, w) x [0, h)` (unified with web-blit-image-styled!).
   (def web-blit-image-clipped! ((buf !u8-vec) (w i64) (h i64) (x0 i64) (y0 i64) (rw i64) (rh i64)
                                 (bm pt/BitmapAsset)) -> !u8-vec
-    (let* ((bw (pt/bitmapasset-w bm))
-           (bh (pt/bitmapasset-h bm))
-           (src (pt/bitmapasset-rgba bm)))
-      (if (or (fx<= w 0) (fx<= h 0) (fx> w 16384) (fx> h 16384)
-              (fx<= rw 0) (fx<= rh 0) (fx> rw 65536) (fx> rh 65536)
-              (fx<= bw 0) (fx<= bh 0) (fx> bw 16384) (fx> bh 16384))
-        buf
-        (let ((need (fxshl (fx* bw bh) 2)))
-          (if (or (fx< (u8-vec-len buf) (fxshl (fx* w h) 2)) (fx< (u8-vec-len src) need))
-            buf
-            (let* ((cx0 (if (fx> x0 0) x0 0))
-                   (cy0 (if (fx> y0 0) y0 0))
-                   (cx1 (if (fx< (fx+ x0 rw) w) (fx+ x0 rw) w))
-                   (cy1 (if (fx< (fx+ y0 rh) h) (fx+ y0 rh) h)))
-              (cond
-                ((or (fx>= cx0 cx1) (fx>= cy0 cy1)) buf)
-                ((and (fx= rw bw) (fx= rh bh) (all-opaque-go src 3 need))
-                 (let ((sx0 (fx- cx0 x0))
-                       (sy0 (fx- cy0 y0))
-                       (cw (fx- cx1 cx0))
-                       (ch (fx- cy1 cy0)))
-                   (u8-vec-blit-2d buf (fxshl (fx+ (fx* cy0 w) cx0) 2) (fxshl w 2)
-                                   src (fxshl (fx+ (fx* sy0 bw) sx0) 2) (fxshl bw 2)
-                                   (fxshl cw 2) ch)))
-                (t
-                 (pt/blit-bitmap-xy! buf w h (r/make-cliprect 0 0 w h) x0 y0 rw rh src bw bh)))))))))
+    (web-blit-image-styled! buf w h x0 y0 rw rh bm 255 0 (r/make-cliprect 0 0 w h)))
 
-  ;; Integer square root (floor) for rounded-corner clipping.
   (def- isqrt-go ((n i64) (x i64)) -> i64
     (let ((y (fxshr (fx+ x (fx/ n x)) 1))) (if (fx>= y x) x (isqrt-go n y))))
 
@@ -563,18 +524,13 @@
         buf
         (let* ((need (fxshl (fx* bw bh) 2))
                (rad (let ((half (fxshr (if (fx< rw rh) rw rh) 1))) (if (fx< rad0 half) rad0 half))))
-          (cond
-            ((or (fx< (u8-vec-len buf) (fxshl (fx* w h) 2)) (fx< (u8-vec-len src) need))
-             buf)
-            ((and (fx>= op 255) (fx<= rad 1) (fx<= (r/cliprect-x0 clip) 0) (fx<= (r/cliprect-y0 clip) 0)
-                  (fx>= (r/cliprect-x1 clip) w) (fx>= (r/cliprect-y1 clip) h))
-             (web-blit-image-clipped! buf w h x0 y0 rw rh bm))
-            (t
-             (let* ((clx0 (clampi (r/cliprect-x0 clip) 0 w)) (cly0 (clampi (r/cliprect-y0 clip) 0 h))
-                    (clx1 (clampi (r/cliprect-x1 clip) 0 w)) (cly1 (clampi (r/cliprect-y1 clip) 0 h))
-                    (cx0 (if (fx> x0 clx0) x0 clx0)) (cy0 (if (fx> y0 cly0) y0 cly0))
-                    (cx1 (if (fx< (fx+ x0 rw) clx1) (fx+ x0 rw) clx1))
-                    (cy1 (if (fx< (fx+ y0 rh) cly1) (fx+ y0 rh) cly1)))
-               (if (or (fx>= cx0 cx1) (fx>= cy0 cy1))
-                 buf
-                 (blit-styled-rows! buf w src bw bh x0 y0 rw rh cx0 cx1 cy0 cy1 (clampi op 0 255) rad))))))))))
+          (if (or (fx< (u8-vec-len buf) (fxshl (fx* w h) 2)) (fx< (u8-vec-len src) need))
+            buf
+            (let* ((clx0 (clampi (r/cliprect-x0 clip) 0 w)) (cly0 (clampi (r/cliprect-y0 clip) 0 h))
+                   (clx1 (clampi (r/cliprect-x1 clip) 0 w)) (cly1 (clampi (r/cliprect-y1 clip) 0 h))
+                   (cx0 (if (fx> x0 clx0) x0 clx0)) (cy0 (if (fx> y0 cly0) y0 cly0))
+                   (cx1 (if (fx< (fx+ x0 rw) clx1) (fx+ x0 rw) clx1))
+                   (cy1 (if (fx< (fx+ y0 rh) cly1) (fx+ y0 rh) cly1)))
+              (if (or (fx>= cx0 cx1) (fx>= cy0 cy1))
+                buf
+                (blit-styled-rows! buf w src bw bh x0 y0 rw rh cx0 cx1 cy0 cy1 (clampi op 0 255) rad)))))))))

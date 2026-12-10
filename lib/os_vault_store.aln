@@ -34,6 +34,9 @@
     CAS-MODE-OK CAS-MODE-MISMATCH CAS-MODE-UNCERTAIN-AFTER CAS-MODE-UNCERTAIN-BEFORE CAS-MODE-IO-ERR
     HEALTH-WEAK HEALTH-REUSED HEALTH-LEGACY-TOTP
     ;; Structs & constructors
+    VaultStoreCommitErr make-vaultstorecommiterr
+    vaultstorecommiterr-backend vaultstorecommiterr-session
+    vaultstorecommiterr-indeterminate vaultstorecommiterr-msg
     VaultStoreAnchor make-vaultstoreanchor
     vaultstoreanchor-slot vaultstoreanchor-vault-gen vaultstoreanchor-img-sha256
     VaultSlotBackend make-vaultslotbackend
@@ -61,11 +64,15 @@
     vlt-store-unlock
     vlt-store-lock-wipe!
     vlt-store-rotate-passphrase!
+    vlt-store-rotate-passphrase-ex!
     vlt-store-list-entries
     vlt-store-open-entry
     vlt-store-create-entry
+    vlt-store-create-entry-ex
     vlt-store-update-entry
+    vlt-store-update-entry-ex
     vlt-store-delete-entry
+    vlt-store-delete-entry-ex
     ;; Password generator, RAM-only health audit, TOTP, WebAuthn & SSH signing
     vlt-generate-password
     vlt-audit-health
@@ -75,6 +82,7 @@
     vlt-passkey-create
     vlt-passkey-create-ed25519
     vlt-passkey-assert
+    vlt-passkey-assert-ex
     vlt-passkey-assert-ed25519
     vlt-ssh-sign)
 
@@ -87,6 +95,13 @@
   (def STORE-UNCERTAIN () -> i64 2)
   (def STORE-CORRUPT () -> i64 3)
   (def STORE-IO-ERR () -> i64 4)
+
+  ;; Authoritative commit error preserving STORE-UNCERTAIN backend and any committed session state.
+  (struct VaultStoreCommitErr
+    (backend VaultSlotBackend)
+    (session (? VaultUnlockedSession))
+    (indeterminate bool)
+    (msg str))
 
   (def CAS-MODE-OK () -> i64 0)
   (def CAS-MODE-MISMATCH () -> i64 1)
@@ -220,10 +235,11 @@
   ;; 3. CS-V1..CS-V4 Crypto Primitives (Argon2id, KEK->VMK, SecretSlot DEK/Dir/Hdr)
   ;; ---------------------------------------------------------------------------
 
-  ;; CS-V1: Enforce pre-allocation KDF & flag ceilings against active AOSVP1 policy.
+  ;; CS-V1: Enforce BOTH absolute hard KDF ceilings AND active AOSVP1 policy bounds before allocation.
   (def- check-kdf-params ((pol abi/VaultPolicy) (flags i64) (mem i64) (passes i64)
                           (lanes i64) (salt str)) -> (res/Result bool str)
-    (let* ((pf (abi/vaultpolicy-flags pol))
+    (let* ((pid (abi/vaultpolicy-profile-id pol))
+           (pf (abi/vaultpolicy-flags pol))
            (allow-test (not (fx= (fxand pf (abi/AOSVP1-FLAG-TEST-KDF)) 0)))
            (req-tpm (not (fx= (fxand pf (abi/AOSVP1-FLAG-TPM-REQ)) 0)))
            (is-tpm (not (fx= (fxand flags (abi/AOSVLT1-FLAG-TPM)) 0)))
@@ -231,9 +247,22 @@
       (cond
         ((not (fx= (fxand flags (fxxor -1 3)) 0)) (res/Err "ERR_FORMAT: reserved header flags"))
         ((and is-test (not allow-test)) (res/Err "ERR_POLICY: test_kdf_profile disallowed"))
+        ((and is-test (not (or (fx= pid 11) (fx= pid 5))))
+         (res/Err "ERR_POLICY: test_kdf_profile disallowed on production profile"))
         ((not (equal is-tpm req-tpm)) (res/Err "ERR_POLICY: tpm_bound profile mismatch"))
         (is-tpm (res/Err "ERR_NOSYS: TPM-bound VMK requires PREREQ-KS"))
         ((not (fx= (len salt) 16)) (res/Err "ERR_FORMAT: kdf_salt must be 16 B"))
+        ;; Absolute pre-allocation ceilings independent of caller-constructed policy bounds
+        ((or (fx< mem 64) (fx> mem 32768))
+         (res/Err "ERR_POLICY: kdf_mem_kib exceeds absolute 32768 KiB ceiling"))
+        ((and (not is-test) (fx< mem 19456))
+         (res/Err "ERR_POLICY: production kdf_mem_kib below 19456 KiB floor"))
+        ((or (fx< passes 1) (fx> passes 8))
+         (res/Err "ERR_POLICY: kdf_passes exceeds absolute 8-pass ceiling"))
+        ((and (not is-test) (fx< passes 2))
+         (res/Err "ERR_POLICY: production kdf_passes below 2-pass floor"))
+        ((or (fx< lanes 1) (fx> lanes 4) (and (fx= pid 5) (not (fx= lanes 1))))
+         (res/Err "ERR_POLICY: kdf_lanes outside absolute ceiling"))
         ((or (fx< mem (abi/vaultpolicy-kdf-mem-min pol))
              (fx> mem (abi/vaultpolicy-kdf-mem-max pol)))
          (res/Err "ERR_POLICY: kdf_mem_kib outside policy bounds"))
@@ -659,28 +688,29 @@
        (res/Err "ERR_STATE: vault backend not STORE-READY"))
       (t (res/Ok t))))
 
-  ;; Commit updated (next-entry-id, recs, rows, audit-head) via digest-bound A/B CAS.
-  (def- commit-ab-cas ((be VaultSlotBackend) (sess VaultUnlockedSession) (next-eid i64)
-                       (recs (list abi/VaultWireRecord)) (rows (list ui/VaultEntrySummary))
-                       (audit-tag str) (rng (fn (i64 str) (res/Result str str))))
-      -> (res/Result (pair VaultSlotBackend VaultUnlockedSession) str)
+  ;; Commit updated (next-entry-id, recs, rows, audit-head) via digest-bound A/B CAS preserving STORE-UNCERTAIN.
+  (def- commit-ab-cas-ex ((be VaultSlotBackend) (sess VaultUnlockedSession) (next-eid i64)
+                          (recs (list abi/VaultWireRecord)) (rows (list ui/VaultEntrySummary))
+                          (audit-tag str) (rng (fn (i64 str) (res/Result str str))))
+      -> (res/Result (pair VaultSlotBackend VaultUnlockedSession) VaultStoreCommitErr)
     (let* ((old-img (vaultunlockedsession-img sess))
            (oh (abi/vaultwireimage-hdr old-img))
            (old-gen (abi/vaultheader-vault-gen oh)))
       (cond
-        ((fx>= old-gen (ui/VLT-MAX-ID)) (res/Err "ERR_LIMIT: vault_gen exhausted"))
+        ((fx>= old-gen (ui/VLT-MAX-ID))
+         (res/Err (make-vaultstorecommiterr be sess nil "ERR_LIMIT: vault_gen exhausted")))
         (t
          (match (rng-exact rng 12 (cat "cas-hn:" (u64-le old-gen) ":" audit-tag))
-           ((res/Err e) (res/Err e))
+           ((res/Err e) (res/Err (make-vaultstorecommiterr be sess nil e)))
            ((res/Ok hnonce)
             (match (rng-exact rng 12 (cat "cas-dn:" (u64-le old-gen) ":" audit-tag))
-              ((res/Err e) (res/Err e))
+              ((res/Err e) (res/Err (make-vaultstorecommiterr be sess nil e)))
               ((res/Ok dnonce)
                (let* ((new-gen (fx+ old-gen 1))
                       (new-audit (cr/sha256 (cat (abi/vaultheader-audit-head oh) audit-tag)))
                       (vslot (vaultunlockedsession-vmk-slot sess)))
                  (match (seal-dir-ct vslot (abi/vaultheader-vault-uuid oh) new-gen dnonce rows)
-                   ((res/Err e) (res/Err e))
+                   ((res/Err e) (res/Err (make-vaultstorecommiterr be sess nil e)))
                    ((res/Ok dct)
                     (let ((nh (abi/make-vaultheader
                                 (abi/vaultheader-flags oh) (abi/vaultheader-vault-uuid oh)
@@ -690,19 +720,19 @@
                                 (abi/vaultheader-vmk-wrap-nonce oh) (abi/vaultheader-wrapped-vmk oh)
                                 hnonce (len recs) new-audit dnonce (len dct))))
                       (match (compute-header-tag vslot nh dct recs)
-                        ((res/Err e) (res/Err e))
+                        ((res/Err e) (res/Err (make-vaultstorecommiterr be sess nil e)))
                         ((res/Ok tag)
                          (let ((nimg (abi/make-vaultwireimage nh dct recs tag)))
                            (match (abi/vlt-encode-image nimg)
-                             ((res/Err e) (res/Err e))
+                             ((res/Err e) (res/Err (make-vaultstorecommiterr be sess nil e)))
                              ((res/Ok raw)
-                              (apply-ab-cas be sess old-gen new-gen nimg rows raw))))))))))))))))))
+                              (apply-ab-cas-ex be sess old-gen new-gen nimg rows raw))))))))))))))))))
 
-  ;; Execute inactive-slot write + anchor CAS with deterministic fault-mode handling.
-  (def- apply-ab-cas ((be VaultSlotBackend) (sess VaultUnlockedSession)
-                      (old-gen i64) (new-gen i64) (nimg abi/VaultWireImage)
-                      (rows (list ui/VaultEntrySummary)) (raw str))
-      -> (res/Result (pair VaultSlotBackend VaultUnlockedSession) str)
+  ;; Execute inactive-slot write + anchor CAS preserving authoritative STORE-UNCERTAIN backend on indeterminate ack.
+  (def- apply-ab-cas-ex ((be VaultSlotBackend) (sess VaultUnlockedSession)
+                         (old-gen i64) (new-gen i64) (nimg abi/VaultWireImage)
+                         (rows (list ui/VaultEntrySummary)) (raw str))
+      -> (res/Result (pair VaultSlotBackend VaultUnlockedSession) VaultStoreCommitErr)
     (let* ((cur-sl (vaultunlockedsession-active-slot sess))
            (next-sl (fx- 1 cur-sl))
            (prev-dig (vaultunlockedsession-img-sha256 sess))
@@ -711,25 +741,30 @@
            (mode (vaultslotbackend-cas-mode be)))
       (cond
         ((fx= mode (CAS-MODE-IO-ERR))
-         (res/Err "ERR_IO: inactive slot write failed"))
+         (res/Err (make-vaultstorecommiterr be sess nil "ERR_IO: inactive slot write failed")))
         ((or (null anc)
              (not (fx= (vaultstoreanchor-slot anc) cur-sl))
              (not (fx= (vaultstoreanchor-vault-gen anc) old-gen))
              (not (cr/ct-eq (vaultstoreanchor-img-sha256 anc) prev-dig))
              (fx= mode (CAS-MODE-MISMATCH)))
-         (res/Err "ERR_CONFLICT: digest-bound anchor CAS mismatch"))
+         (res/Err (make-vaultstorecommiterr be sess nil "ERR_CONFLICT: digest-bound anchor CAS mismatch")))
         ((fx= mode (CAS-MODE-UNCERTAIN-BEFORE))
-         ;; Inactive slot written, anchor still old, ack lost -> STORE-UNCERTAIN!
+         ;; Inactive slot written, anchor still old, ack lost -> latch STORE-UNCERTAIN!
          (let* ((be1 (backend-write-slot be next-sl raw))
                 (be2 (make-vaultslotbackend (STORE-UNCERTAIN) anc
                                             (vaultslotbackend-slot0 be1)
                                             (vaultslotbackend-slot1 be1)
                                             (vaultslotbackend-vault-uuid be1) 0)))
-           (res/Err (cat "ERR_STATE: STORE-UNCERTAIN (pre-anchor) uuid="
-                         (if (null (vaultslotbackend-vault-uuid be2)) "" "present")))))
+           (res/Err (make-vaultstorecommiterr be2 sess t "ERR_STATE: STORE-UNCERTAIN (pre-anchor)"))))
         ((fx= mode (CAS-MODE-UNCERTAIN-AFTER))
-         ;; Anchor updated on medium, ack lost -> caller must treat as STORE-UNCERTAIN!
-         (res/Err "ERR_STATE: STORE-UNCERTAIN (post-anchor)"))
+         ;; Inactive slot written AND anchor updated on medium, ack lost -> latch STORE-UNCERTAIN!
+         (let* ((be1 (backend-write-slot be next-sl raw))
+                (nanc (make-vaultstoreanchor next-sl new-gen new-dig))
+                (be2 (make-vaultslotbackend (STORE-UNCERTAIN) nanc
+                                            (vaultslotbackend-slot0 be1)
+                                            (vaultslotbackend-slot1 be1)
+                                            (vaultslotbackend-vault-uuid be1) 0)))
+           (res/Err (make-vaultstorecommiterr be2 sess t "ERR_STATE: STORE-UNCERTAIN (post-anchor)"))))
         (t
          (let* ((be1 (backend-write-slot be next-sl raw))
                 (nanc (make-vaultstoreanchor next-sl new-gen new-dig))
@@ -742,6 +777,15 @@
                                                   next-sl nimg new-dig rows
                                                   (vaultunlockedsession-policy sess) nil)))
            (res/Ok (cons be2 nsess)))))))
+
+  ;; Thin string-error adapter around commit-ab-cas-ex for internal callers that propagate str.
+  (def- commit-ab-cas ((be VaultSlotBackend) (sess VaultUnlockedSession) (next-eid i64)
+                       (recs (list abi/VaultWireRecord)) (rows (list ui/VaultEntrySummary))
+                       (audit-tag str) (rng (fn (i64 str) (res/Result str str))))
+      -> (res/Result (pair VaultSlotBackend VaultUnlockedSession) str)
+    (match (commit-ab-cas-ex be sess next-eid recs rows audit-tag rng)
+      ((res/Err ce) (res/Err (vaultstorecommiterr-msg ce)))
+      ((res/Ok p) (res/Ok p))))
 
   ;; ---------------------------------------------------------------------------
   ;; 5. Passphrase Change / Compromise Recovery (Fresh Random VMK' Rotation)
@@ -768,49 +812,68 @@
                 ((res/Ok nrec)
                  (reencrypt-records-loop old-vmk new-vmk uuid (cdr recs) rng (cons nrec acc)))))))))))
 
-  ;; CS-V2: Rotate passphrase + fresh random VMK', commit at vault_gen+1, wipe BOTH slots (locked).
-  (def vlt-store-rotate-passphrase! ((be VaultSlotBackend) (sess VaultUnlockedSession)
-                                     (new-pass str) (flags i64) (kdf-mem i64)
-                                     (kdf-passes i64) (kdf-lanes i64)
-                                     (rng (fn (i64 str) (res/Result str str))))
-      -> (res/Result (pair VaultSlotBackend VaultUnlockedSession) str)
+  ;; CS-V2: Rotate passphrase + fresh random VMK', preserving STORE-UNCERTAIN and wiping old VMK on EVERY exit!
+  (def vlt-store-rotate-passphrase-ex! ((be VaultSlotBackend) (sess VaultUnlockedSession)
+                                        (new-pass str) (flags i64) (kdf-mem i64)
+                                        (kdf-passes i64) (kdf-lanes i64)
+                                        (rng (fn (i64 str) (res/Result str str))))
+      -> (res/Result (pair VaultSlotBackend VaultUnlockedSession) VaultStoreCommitErr)
     (match (check-live-session be sess)
-      ((res/Err e) (res/Err e))
+      ((res/Err e) (res/Err (make-vaultstorecommiterr be (vlt-store-lock-wipe! sess) nil e)))
       ((res/Ok _l)
        (let* ((pol (vaultunlockedsession-policy sess))
               (oh (abi/vaultwireimage-hdr (vaultunlockedsession-img sess)))
               (uuid (abi/vaultheader-vault-uuid oh)))
          (match (rng-exact rng 16 (cat "rot-salt:" (u64-le (abi/vaultheader-vault-gen oh))))
-           ((res/Err e) (res/Err e))
+           ((res/Err e) (res/Err (make-vaultstorecommiterr be (vlt-store-lock-wipe! sess) nil e)))
            ((res/Ok nsalt)
             (match (check-kdf-params pol flags kdf-mem kdf-passes kdf-lanes nsalt)
-              ((res/Err e) (res/Err e))
+              ((res/Err e) (res/Err (make-vaultstorecommiterr be (vlt-store-lock-wipe! sess) nil e)))
               ((res/Ok _k)
                (rotate-with-new-vmk be sess new-pass uuid flags kdf-mem kdf-passes kdf-lanes
                                     nsalt rng)))))))))
 
-  ;; Second half of VMK rotation: allocate vmk_slot', re-encrypt all records, CAS commit, wipe all.
+  (def vlt-store-rotate-passphrase! ((be VaultSlotBackend) (sess VaultUnlockedSession)
+                                     (new-pass str) (flags i64) (kdf-mem i64)
+                                     (kdf-passes i64) (kdf-lanes i64)
+                                     (rng (fn (i64 str) (res/Result str str))))
+      -> (res/Result (pair VaultSlotBackend VaultUnlockedSession) str)
+    (match (vlt-store-rotate-passphrase-ex! be sess new-pass flags kdf-mem kdf-passes kdf-lanes rng)
+      ((res/Err ce) (res/Err (vaultstorecommiterr-msg ce)))
+      ((res/Ok p) (res/Ok p))))
+
+  ;; Second half of VMK rotation: allocate vmk_slot', re-encrypt all records, CAS commit, wipe all on every path.
   (def- rotate-with-new-vmk ((be VaultSlotBackend) (sess VaultUnlockedSession)
                              (new-pass str) (uuid str) (flags i64) (kdf-mem i64)
                              (kdf-passes i64) (kdf-lanes i64) (nsalt str)
-                             (rng (fn (i64 str) (res/Result str str)))) -> (res/Result (pair VaultSlotBackend VaultUnlockedSession) str)
+                             (rng (fn (i64 str) (res/Result str str))))
+      -> (res/Result (pair VaultSlotBackend VaultUnlockedSession) VaultStoreCommitErr)
     (match (rng-exact rng 32 (cat "rot-vmk:" nsalt))
-      ((res/Err e) (res/Err e))
+      ((res/Err e) (res/Err (make-vaultstorecommiterr be (vlt-store-lock-wipe! sess) nil e)))
       ((res/Ok nvmk32)
         (match (rng-exact rng 12 (cat "rot-wn:" nsalt))
-          ((res/Err e) (res/Err e))
+          ((res/Err e) (res/Err (make-vaultstorecommiterr be (vlt-store-lock-wipe! sess) nil e)))
           ((res/Ok wnonce)
             (match (wrap-vmk-with-pass new-pass uuid flags kdf-mem kdf-passes kdf-lanes
                                        nsalt wnonce nvmk32)
-              ((res/Err e) (res/Err e))
+              ((res/Err e) (res/Err (make-vaultstorecommiterr be (vlt-store-lock-wipe! sess) nil e)))
               ((res/Ok nwvmk)
                 (match (cs/gcm-siv256-slot-key nvmk32)
-                  ((res/Err e) (res/Err (cat "ERR_CRYPTO: new vmk slot: " e)))
+                  ((res/Err e)
+                   (res/Err (make-vaultstorecommiterr be (vlt-store-lock-wipe! sess) nil
+                                                      (cat "ERR_CRYPTO: new vmk slot: " e))))
                   ((res/Ok nvslot)
                     (let* ((r (rotate-commit-and-wipe be sess nvslot uuid flags kdf-mem kdf-passes
                                                       kdf-lanes nsalt wnonce nwvmk rng))
                            (_wn (cs/gcm-siv256-slot-key-wipe! nvslot)))
-                      r))))))))))
+                      (match r
+                        ((res/Ok p) (res/Ok p))
+                        ((res/Err ce)
+                         (res/Err (make-vaultstorecommiterr
+                                    (vaultstorecommiterr-backend ce)
+                                    (vlt-store-lock-wipe! sess)
+                                    (vaultstorecommiterr-indeterminate ce)
+                                    (vaultstorecommiterr-msg ce)))))))))))))))
 
   ;; Commit re-encrypted vault image under nvslot and wipe old vmk_slot on success.
   (def- rotate-commit-and-wipe ((be VaultSlotBackend) (sess VaultUnlockedSession)
@@ -818,26 +881,26 @@
                                 (kdf-mem i64) (kdf-passes i64) (kdf-lanes i64)
                                 (nsalt str) (wnonce str) (nwvmk str)
                                 (rng (fn (i64 str) (res/Result str str))))
-      -> (res/Result (pair VaultSlotBackend VaultUnlockedSession) str)
+      -> (res/Result (pair VaultSlotBackend VaultUnlockedSession) VaultStoreCommitErr)
     (let* ((oimg (vaultunlockedsession-img sess))
            (oh (abi/vaultwireimage-hdr oimg))
            (old-gen (abi/vaultheader-vault-gen oh)))
       (if (fx>= old-gen (ui/VLT-MAX-ID))
-        (res/Err "ERR_LIMIT: vault_gen exhausted")
+        (res/Err (make-vaultstorecommiterr be sess nil "ERR_LIMIT: vault_gen exhausted"))
         (match (reencrypt-records-loop (vaultunlockedsession-vmk-slot sess) nvslot uuid
                                        (abi/vaultwireimage-records oimg) rng nil)
-          ((res/Err e) (res/Err e))
+          ((res/Err e) (res/Err (make-vaultstorecommiterr be sess nil e)))
           ((res/Ok nrecs)
            (match (rng-exact rng 12 (cat "rot-hn:" (u64-le old-gen)))
-             ((res/Err e) (res/Err e))
+             ((res/Err e) (res/Err (make-vaultstorecommiterr be sess nil e)))
              ((res/Ok hnonce)
               (match (rng-exact rng 12 (cat "rot-dn:" (u64-le old-gen)))
-                ((res/Err e) (res/Err e))
+                ((res/Err e) (res/Err (make-vaultstorecommiterr be sess nil e)))
                 ((res/Ok dnonce)
                  (let ((new-gen (fx+ old-gen 1))
                        (rows (vaultunlockedsession-dir sess)))
                    (match (seal-dir-ct nvslot uuid new-gen dnonce rows)
-                     ((res/Err e) (res/Err e))
+                     ((res/Err e) (res/Err (make-vaultstorecommiterr be sess nil e)))
                      ((res/Ok dct)
                       (let* ((naudit (cr/sha256 (cat (abi/vaultheader-audit-head oh) "ROTATE")))
                              (nh (abi/make-vaultheader flags uuid new-gen
@@ -846,14 +909,14 @@
                                                        wnonce nwvmk hnonce (len nrecs)
                                                        naudit dnonce (len dct))))
                         (match (compute-header-tag nvslot nh dct nrecs)
-                          ((res/Err e) (res/Err e))
+                          ((res/Err e) (res/Err (make-vaultstorecommiterr be sess nil e)))
                           ((res/Ok tag)
                            (let ((nimg (abi/make-vaultwireimage nh dct nrecs tag)))
                              (match (abi/vlt-encode-image nimg)
-                               ((res/Err e) (res/Err e))
+                               ((res/Err e) (res/Err (make-vaultstorecommiterr be sess nil e)))
                                ((res/Ok raw)
-                                (match (apply-ab-cas be sess old-gen new-gen nimg rows raw)
-                                  ((res/Err e) (res/Err e))
+                                (match (apply-ab-cas-ex be sess old-gen new-gen nimg rows raw)
+                                  ((res/Err ce) (res/Err ce))
                                   ((res/Ok p)
                                    ;; CS-V2: latch VLT-LOCK-LOCKED by wiping old VMK too!
                                    (res/Ok (cons (car p) (vlt-store-lock-wipe! (cdr p))))))))))))))))))))))))
@@ -891,36 +954,47 @@
             ((res/Err e) (res/Err e))
             ((res/Ok ent) (res/Ok (cons rec ent))))))))
 
-  ;; Create a new entry with monotonic next_entry_id (never reused after deletion).
-  (def vlt-store-create-entry ((be VaultSlotBackend) (sess VaultUnlockedSession)
-                               (ent abi/VaultPlainEntry)
-                               (rng (fn (i64 str) (res/Result str str))))
-      -> (res/Result (pair (pair i64 VaultSlotBackend) VaultUnlockedSession) str)
+  ;; Create a new entry preserving authoritative STORE-UNCERTAIN backend on indeterminate CAS.
+  (def vlt-store-create-entry-ex ((be VaultSlotBackend) (sess VaultUnlockedSession)
+                                  (ent abi/VaultPlainEntry)
+                                  (rng (fn (i64 str) (res/Result str str))))
+      -> (res/Result (pair (pair i64 VaultSlotBackend) VaultUnlockedSession) VaultStoreCommitErr)
     (match (check-live-session be sess)
-      ((res/Err e) (res/Err e))
+      ((res/Err e) (res/Err (make-vaultstorecommiterr be sess nil e)))
       ((res/Ok _l)
        (let* ((img (vaultunlockedsession-img sess))
               (hdr (abi/vaultwireimage-hdr img))
               (recs (abi/vaultwireimage-records img))
               (eid (abi/vaultheader-next-entry-id hdr)))
          (cond
-           ((fx>= (len recs) (ui/VLT-MAX-ENTRIES)) (res/Err "ERR_LIMIT: max 256 entries reached"))
-           ((fx>= eid (ui/VLT-MAX-ID)) (res/Err "ERR_LIMIT: next_entry_id exhausted"))
+           ((fx>= (len recs) (ui/VLT-MAX-ENTRIES))
+            (res/Err (make-vaultstorecommiterr be sess nil "ERR_LIMIT: max 256 entries reached")))
+           ((fx>= eid (ui/VLT-MAX-ID))
+            (res/Err (make-vaultstorecommiterr be sess nil "ERR_LIMIT: next_entry_id exhausted")))
            (t
             (match (rng-exact rng 12 (cat "create-n12:" (u64-le eid)))
-              ((res/Err e) (res/Err e))
+              ((res/Err e) (res/Err (make-vaultstorecommiterr be sess nil e)))
               ((res/Ok n12)
                (match (seal-entry-record (vaultunlockedsession-vmk-slot sess)
                                          (abi/vaultheader-vault-uuid hdr) eid 1 0 n12 ent)
-                 ((res/Err e) (res/Err e))
+                 ((res/Err e) (res/Err (make-vaultstorecommiterr be sess nil e)))
                  ((res/Ok nrec)
                   (let ((nrecs (append recs (list nrec)))
                         (nrows (append (vaultunlockedsession-dir sess)
                                        (list (summary-of-entry eid 1 ent)))))
-                    (match (commit-ab-cas be sess (fx+ eid 1) nrecs nrows
-                                          (cat "CREATE:" (u64-le eid)) rng)
-                      ((res/Err e) (res/Err e))
+                    (match (commit-ab-cas-ex be sess (fx+ eid 1) nrecs nrows
+                                             (cat "CREATE:" (u64-le eid)) rng)
+                      ((res/Err ce) (res/Err ce))
                       ((res/Ok p) (res/Ok (cons (cons eid (car p)) (cdr p))))))))))))))))
+
+  ;; Create a new entry with monotonic next_entry_id (never reused after deletion).
+  (def vlt-store-create-entry ((be VaultSlotBackend) (sess VaultUnlockedSession)
+                               (ent abi/VaultPlainEntry)
+                               (rng (fn (i64 str) (res/Result str str))))
+      -> (res/Result (pair (pair i64 VaultSlotBackend) VaultUnlockedSession) str)
+    (match (vlt-store-create-entry-ex be sess ent rng)
+      ((res/Err ce) (res/Err (vaultstorecommiterr-msg ce)))
+      ((res/Ok r) (res/Ok r))))
 
   ;; Replace one record by entry_id preserving ascending order.
   (def- replace-record ((recs (list abi/VaultWireRecord)) (eid i64) (nrec abi/VaultWireRecord)
@@ -940,41 +1014,86 @@
        (replace-summary (cdr rows) eid nrow (cons nrow acc)))
       (t (replace-summary (cdr rows) eid nrow (cons (car rows) acc)))))
 
-  ;; Update an existing entry checking exact base policy_ver and carrying forward live sign_count.
-  (def vlt-store-update-entry ((be VaultSlotBackend) (sess VaultUnlockedSession)
-                               (eid i64) (expected-policy-ver i64) (meta-only bool)
-                               (ent abi/VaultPlainEntry)
-                               (rng (fn (i64 str) (res/Result str str))))
-      -> (res/Result (pair VaultSlotBackend VaultUnlockedSession) str)
+  ;; Verify meta-only update modifies strictly label, group_id, and updated_ms (every sensitive field byte-equal).
+  (def- meta-only-unchanged-p ((a abi/VaultPlainEntry) (b abi/VaultPlainEntry)) -> bool
+    (and (fx= (abi/vaultplainentry-category a) (abi/vaultplainentry-category b))
+         (fx= (abi/vaultplainentry-cred-kind a) (abi/vaultplainentry-cred-kind b))
+         (fx= (abi/vaultplainentry-conf-cls a) (abi/vaultplainentry-conf-cls b))
+         (fx= (abi/vaultplainentry-delegable a) (abi/vaultplainentry-delegable b))
+         (fx= (abi/vaultplainentry-rec-flags a) (abi/vaultplainentry-rec-flags b))
+         (fx= (abi/vaultplainentry-method-mask a) (abi/vaultplainentry-method-mask b))
+         (fx= (abi/vaultplainentry-header-kind a) (abi/vaultplainentry-header-kind b))
+         (fx= (abi/vaultplainentry-ssh-alg a) (abi/vaultplainentry-ssh-alg b))
+         (fx= (abi/vaultplainentry-passkey-alg a) (abi/vaultplainentry-passkey-alg b))
+         (fx= (abi/vaultplainentry-totp-alg a) (abi/vaultplainentry-totp-alg b))
+         (fx= (abi/vaultplainentry-totp-period a) (abi/vaultplainentry-totp-period b))
+         (fx= (abi/vaultplainentry-totp-digits a) (abi/vaultplainentry-totp-digits b))
+         (fx= (abi/vaultplainentry-vol-id a) (abi/vaultplainentry-vol-id b))
+         (fx= (abi/vaultplainentry-prof-id a) (abi/vaultplainentry-prof-id b))
+         (equal (abi/vaultplainentry-username a) (abi/vaultplainentry-username b))
+         (equal (abi/vaultplainentry-target a) (abi/vaultplainentry-target b))
+         (equal (abi/vaultplainentry-path a) (abi/vaultplainentry-path b))
+         (equal (abi/vaultplainentry-rp-id a) (abi/vaultplainentry-rp-id b))
+         (equal (abi/vaultplainentry-webauthn-cred-id a) (abi/vaultplainentry-webauthn-cred-id b))
+         (equal (abi/vaultplainentry-webauthn-user-handle a) (abi/vaultplainentry-webauthn-user-handle b))
+         (cr/ct-eq (abi/vaultplainentry-secret a) (abi/vaultplainentry-secret b))))
+
+  ;; Update an existing entry checking exact base policy_ver, category/kind immutability, meta-only invariant & STORE-UNCERTAIN.
+  (def vlt-store-update-entry-ex ((be VaultSlotBackend) (sess VaultUnlockedSession)
+                                  (eid i64) (expected-policy-ver i64) (meta-only bool)
+                                  (ent abi/VaultPlainEntry)
+                                  (rng (fn (i64 str) (res/Result str str))))
+      -> (res/Result (pair VaultSlotBackend VaultUnlockedSession) VaultStoreCommitErr)
     (match (check-live-session be sess)
-      ((res/Err e) (res/Err e))
+      ((res/Err e) (res/Err (make-vaultstorecommiterr be sess nil e)))
       ((res/Ok _l)
        (let* ((img (vaultunlockedsession-img sess))
               (hdr (abi/vaultwireimage-hdr img))
               (recs (abi/vaultwireimage-records img))
               (old (find-record recs eid)))
          (cond
-           ((null old) (res/Err "ERR_NOENT: entry not found"))
+           ((null old) (res/Err (make-vaultstorecommiterr be sess nil "ERR_NOENT: entry not found")))
            ((not (fx= (abi/vaultwirerecord-policy-ver old) expected-policy-ver))
-            (res/Err "ERR_CONFLICT: stale base policy_ver"))
+            (res/Err (make-vaultstorecommiterr be sess nil "ERR_CONFLICT: stale base policy_ver")))
            ((and (not meta-only) (fx>= expected-policy-ver (ui/VLT-MAX-ID)))
-            (res/Err "ERR_LIMIT: policy_ver exhausted"))
+            (res/Err (make-vaultstorecommiterr be sess nil "ERR_LIMIT: policy_ver exhausted")))
            (t
-            (let ((new-pv (if meta-only expected-policy-ver (fx+ expected-policy-ver 1)))
-                  (live-sc (abi/vaultwirerecord-sign-count old)))
-              (match (rng-exact rng 12 (cat "upd-n12:" (u64-le eid) ":" (u64-le new-pv) ":" (u64-le (abi/vaultheader-vault-gen hdr))))
-                ((res/Err e) (res/Err e))
-                ((res/Ok n12)
-                 (match (seal-entry-record (vaultunlockedsession-vmk-slot sess)
-                                           (abi/vaultheader-vault-uuid hdr)
-                                           eid new-pv live-sc n12 ent)
-                   ((res/Err e) (res/Err e))
-                   ((res/Ok nrec)
-                    (commit-ab-cas be sess (abi/vaultheader-next-entry-id hdr)
-                                   (replace-record recs eid nrec nil)
-                                   (replace-summary (vaultunlockedsession-dir sess) eid
-                                                    (summary-of-entry eid new-pv ent) nil)
-                                   (cat "UPD:" (u64-le eid) ":" (u64-le new-pv)) rng))))))))))))
+            (match (open-entry-record (vaultunlockedsession-vmk-slot sess)
+                                      (abi/vaultheader-vault-uuid hdr) old)
+              ((res/Err e) (res/Err (make-vaultstorecommiterr be sess nil e)))
+              ((res/Ok old-ent)
+               (cond
+                 ((or (not (fx= (abi/vaultplainentry-category old-ent) (abi/vaultplainentry-category ent)))
+                      (not (fx= (abi/vaultplainentry-cred-kind old-ent) (abi/vaultplainentry-cred-kind ent))))
+                  (res/Err (make-vaultstorecommiterr be sess nil "ERR_ARG: update cannot change entry category or cred_kind")))
+                 ((and meta-only (not (meta-only-unchanged-p old-ent ent)))
+                  (res/Err (make-vaultstorecommiterr be sess nil "ERR_ARG: meta-only update attempted to mutate sensitive fields")))
+                 (t
+                  (let ((new-pv (if meta-only expected-policy-ver (fx+ expected-policy-ver 1)))
+                        (live-sc (abi/vaultwirerecord-sign-count old)))
+                    (match (rng-exact rng 12 (cat "upd-n12:" (u64-le eid) ":" (u64-le new-pv) ":" (u64-le (abi/vaultheader-vault-gen hdr))))
+                      ((res/Err e) (res/Err (make-vaultstorecommiterr be sess nil e)))
+                      ((res/Ok n12)
+                       (match (seal-entry-record (vaultunlockedsession-vmk-slot sess)
+                                                 (abi/vaultheader-vault-uuid hdr)
+                                                 eid new-pv live-sc n12 ent)
+                         ((res/Err e) (res/Err (make-vaultstorecommiterr be sess nil e)))
+                         ((res/Ok nrec)
+                          (commit-ab-cas-ex be sess (abi/vaultheader-next-entry-id hdr)
+                                            (replace-record recs eid nrec nil)
+                                            (replace-summary (vaultunlockedsession-dir sess) eid
+                                                             (summary-of-entry eid new-pv ent) nil)
+                                            (cat "UPD:" (u64-le eid) ":" (u64-le new-pv)) rng))))))))))))))))
+
+  ;; Update an existing entry checking exact base policy_ver and carrying forward live sign_count.
+  (def vlt-store-update-entry ((be VaultSlotBackend) (sess VaultUnlockedSession)
+                               (eid i64) (expected-policy-ver i64) (meta-only bool)
+                               (ent abi/VaultPlainEntry)
+                               (rng (fn (i64 str) (res/Result str str))))
+      -> (res/Result (pair VaultSlotBackend VaultUnlockedSession) str)
+    (match (vlt-store-update-entry-ex be sess eid expected-policy-ver meta-only ent rng)
+      ((res/Err ce) (res/Err (vaultstorecommiterr-msg ce)))
+      ((res/Ok p) (res/Ok p))))
 
   ;; Remove one record by entry_id.
   (def- remove-record ((recs (list abi/VaultWireRecord)) (eid i64)
@@ -994,27 +1113,36 @@
        (remove-summary (cdr rows) eid acc))
       (t (remove-summary (cdr rows) eid (cons (car rows) acc)))))
 
-  ;; Delete an entry checking exact expected policy_ver; preserves monotonic next_entry_id.
-  (def vlt-store-delete-entry ((be VaultSlotBackend) (sess VaultUnlockedSession)
-                               (eid i64) (expected-policy-ver i64)
-                               (rng (fn (i64 str) (res/Result str str))))
-      -> (res/Result (pair VaultSlotBackend VaultUnlockedSession) str)
+  ;; Delete an entry preserving authoritative STORE-UNCERTAIN backend on indeterminate CAS.
+  (def vlt-store-delete-entry-ex ((be VaultSlotBackend) (sess VaultUnlockedSession)
+                                  (eid i64) (expected-policy-ver i64)
+                                  (rng (fn (i64 str) (res/Result str str))))
+      -> (res/Result (pair VaultSlotBackend VaultUnlockedSession) VaultStoreCommitErr)
     (match (check-live-session be sess)
-      ((res/Err e) (res/Err e))
+      ((res/Err e) (res/Err (make-vaultstorecommiterr be sess nil e)))
       ((res/Ok _l)
        (let* ((img (vaultunlockedsession-img sess))
               (hdr (abi/vaultwireimage-hdr img))
               (recs (abi/vaultwireimage-records img))
               (old (find-record recs eid)))
          (cond
-           ((null old) (res/Err "ERR_NOENT: entry not found"))
+           ((null old) (res/Err (make-vaultstorecommiterr be sess nil "ERR_NOENT: entry not found")))
            ((not (fx= (abi/vaultwirerecord-policy-ver old) expected-policy-ver))
-            (res/Err "ERR_CONFLICT: stale base policy_ver"))
+            (res/Err (make-vaultstorecommiterr be sess nil "ERR_CONFLICT: stale base policy_ver")))
            (t
-            (commit-ab-cas be sess (abi/vaultheader-next-entry-id hdr)
-                           (remove-record recs eid nil)
-                           (remove-summary (vaultunlockedsession-dir sess) eid nil)
-                           (cat "DEL:" (u64-le eid)) rng)))))))
+            (commit-ab-cas-ex be sess (abi/vaultheader-next-entry-id hdr)
+                              (remove-record recs eid nil)
+                              (remove-summary (vaultunlockedsession-dir sess) eid nil)
+                              (cat "DEL:" (u64-le eid)) rng)))))))
+
+  ;; Delete an entry checking exact expected policy_ver; preserves monotonic next_entry_id.
+  (def vlt-store-delete-entry ((be VaultSlotBackend) (sess VaultUnlockedSession)
+                               (eid i64) (expected-policy-ver i64)
+                               (rng (fn (i64 str) (res/Result str str))))
+      -> (res/Result (pair VaultSlotBackend VaultUnlockedSession) str)
+    (match (vlt-store-delete-entry-ex be sess eid expected-policy-ver rng)
+      ((res/Err ce) (res/Err (vaultstorecommiterr-msg ce)))
+      ((res/Ok p) (res/Ok p))))
 
   ;; ---------------------------------------------------------------------------
   ;; 7. Password Generator (CS-V7) & RAM-Only Password Reuse Health Audit (CS-V8)
@@ -1133,10 +1261,11 @@
   ;; 8. RFC 6238 TOTP & Step-Interval Qualification (CS-V6)
   ;; ---------------------------------------------------------------------------
 
-  ;; True iff authenticated time interval [t-lo-ms, t-hi-ms] lies strictly within one TOTP step.
+  ;; True iff authenticated time interval [t-lo-ms, t-hi-ms] lies strictly within one TOTP step and <= 5000 ms wide.
   (def vlt-totp-interval-ok-p ((t-lo-ms i64) (t-hi-ms i64) (period-sec i64)) -> bool
     (and (fx>= t-lo-ms 0)
          (fx<= t-lo-ms t-hi-ms)
+         (fx<= (fx- t-hi-ms t-lo-ms) 5000)
          (or (fx= period-sec 30) (fx= period-sec 60))
          (let ((step-ms (fx* period-sec 1000)))
            (fx= (fx/ t-lo-ms step-ms) (fx/ t-hi-ms step-ms)))))
@@ -1263,11 +1392,16 @@
     (not (fx= (fxand (abi/vaultpolicy-flags (vaultunlockedsession-policy sess))
                      (abi/AOSVP1-FLAG-DEV-LOOPBACK)) 0)))
 
-  ;; True iff rp_id is an exact match or registrable domain suffix of origin host (WebAuthn L2).
+  ;; True iff string s contains ASCII '.' (at least 2 DNS labels; rejects TLD suffixes like "com").
+  (def- has-dot-loop ((s str) (i i64) (n i64)) -> bool
+    (cond ((fx>= i n) nil) ((fx= (byte s i) 46) t) (t (has-dot-loop s (fx+ i 1) n))))
+
+  ;; True iff rp_id is an exact match or multi-label registrable domain suffix of origin host (WebAuthn L2).
   (def- rp-id-matches-host-p ((rp-id str) (host str)) -> bool
     (let ((nr (len rp-id)) (nh (len host)))
       (or (equal rp-id host)
-          (and (fx> nh (fx+ nr 1))
+          (and (has-dot-loop rp-id 0 nr)
+               (fx> nh (fx+ nr 1))
                (fx= (byte host (fx- nh (fx+ nr 1))) 46)
                (equal (sub host (fx- nh nr) nh) rp-id)))))
 
@@ -1326,29 +1460,40 @@
          ((res/Ok sk) (p256/sign-p256-der sk sig-base))))
       (t (res/Err "ERR_FORMAT: unsupported passkey_alg"))))
 
+  ;; CS-V5: WebAuthn assertion preserving STORE-UNCERTAIN AND committed sign_count+1 state even on sign error!
+  (def vlt-passkey-assert-ex ((be VaultSlotBackend) (sess VaultUnlockedSession) (eid i64)
+                              (rp-id str) (origin-str str) (rp-challenge str)
+                              (expected-cred-id str) (uv-required bool)
+                              (rng (fn (i64 str) (res/Result str str))))
+      -> (res/Result (pair (pair VaultWebAuthnAssertResult VaultSlotBackend) VaultUnlockedSession) VaultStoreCommitErr)
+    (cond
+      (uv-required
+       (res/Err (make-vaultstorecommiterr be sess nil "ERR_NOSYS: userVerification=required unsupported (v1 emits UP=1 UV=0)")))
+      ((or (fx< (len rp-challenge) 16) (fx> (len rp-challenge) 128))
+       (res/Err (make-vaultstorecommiterr be sess nil "ERR_ARG: rp_challenge length must be 16..128 B")))
+      (t
+       (match (check-live-session be sess)
+         ((res/Err e) (res/Err (make-vaultstorecommiterr be sess nil e)))
+         ((res/Ok _l)
+          (match (abi/vlt-origin-parse origin-str (policy-dev-loopback-p sess))
+            ((res/Err e) (res/Err (make-vaultstorecommiterr be sess nil e)))
+            ((res/Ok org)
+             (match (vlt-store-open-entry sess eid)
+               ((res/Err e) (res/Err (make-vaultstorecommiterr be sess nil e)))
+               ((res/Ok re)
+                (passkey-assert-commit-and-sign be sess eid (car re) (cdr re)
+                                                rp-id (abi/vlt-origin-display org)
+                                                rp-challenge expected-cred-id rng))))))))))
+
   ;; CS-V5: WebAuthn assertion -- refuses UV=required, commits sign_count+1 FIRST, then signs!
   (def vlt-passkey-assert ((be VaultSlotBackend) (sess VaultUnlockedSession) (eid i64)
                            (rp-id str) (origin-str str) (rp-challenge str)
                            (expected-cred-id str) (uv-required bool)
                            (rng (fn (i64 str) (res/Result str str))))
       -> (res/Result (pair (pair VaultWebAuthnAssertResult VaultSlotBackend) VaultUnlockedSession) str)
-    (cond
-      (uv-required (res/Err "ERR_NOSYS: userVerification=required unsupported (v1 emits UP=1 UV=0)"))
-      ((or (fx< (len rp-challenge) 16) (fx> (len rp-challenge) 128))
-       (res/Err "ERR_ARG: rp_challenge length must be 16..128 B"))
-      (t
-       (match (check-live-session be sess)
-         ((res/Err e) (res/Err e))
-         ((res/Ok _l)
-          (match (abi/vlt-origin-parse origin-str (policy-dev-loopback-p sess))
-            ((res/Err e) (res/Err e))
-            ((res/Ok org)
-             (match (vlt-store-open-entry sess eid)
-               ((res/Err e) (res/Err e))
-               ((res/Ok re)
-                (passkey-assert-commit-and-sign be sess eid (car re) (cdr re)
-                                                rp-id (abi/vlt-origin-display org)
-                                                rp-challenge expected-cred-id rng))))))))))
+    (match (vlt-passkey-assert-ex be sess eid rp-id origin-str rp-challenge expected-cred-id uv-required rng)
+      ((res/Err ce) (res/Err (vaultstorecommiterr-msg ce)))
+      ((res/Ok r) (res/Ok r))))
 
   ;; Durable sign_count+1 CAS commit FIRST (without bumping policy_ver), then raw signature.
   (def- passkey-assert-commit-and-sign ((be VaultSlotBackend) (sess VaultUnlockedSession)
@@ -1356,36 +1501,37 @@
                                        (rp-id str) (disp-org str) (rp-challenge str)
                                        (expected-cred-id str)
                                        (rng (fn (i64 str) (res/Result str str))))
-      -> (res/Result (pair (pair VaultWebAuthnAssertResult VaultSlotBackend) VaultUnlockedSession) str)
+      -> (res/Result (pair (pair VaultWebAuthnAssertResult VaultSlotBackend) VaultUnlockedSession) VaultStoreCommitErr)
     (let ((sc (abi/vaultwirerecord-sign-count rec))
           (pv (abi/vaultwirerecord-policy-ver rec))
           (img (vaultunlockedsession-img sess)))
       (cond
         ((not (fx= (abi/vaultplainentry-cred-kind ent) (ui/VLT-KIND-SITE-PASSKEY)))
-         (res/Err "ERR_ARG: entry is not CRED-SITE-PASSKEY"))
+         (res/Err (make-vaultstorecommiterr be sess nil "ERR_ARG: entry is not CRED-SITE-PASSKEY")))
         ((not (equal (abi/vaultplainentry-rp-id ent) rp-id))
-         (res/Err "ERR_PERM: rp_id mismatch"))
+         (res/Err (make-vaultstorecommiterr be sess nil "ERR_PERM: rp_id mismatch")))
         ((not (equal (abi/vaultplainentry-target ent) disp-org))
-         (res/Err "ERR_PERM: origin mismatch"))
+         (res/Err (make-vaultstorecommiterr be sess nil "ERR_PERM: origin mismatch")))
         ((not (cr/ct-eq (abi/vaultplainentry-webauthn-cred-id ent) expected-cred-id))
-         (res/Err "ERR_PERM: webauthn_cred_id mismatch"))
-        ((fx>= sc (MAX-SIGN-COUNT)) (res/Err "ERR_LIMIT: sign_count exhausted"))
+         (res/Err (make-vaultstorecommiterr be sess nil "ERR_PERM: webauthn_cred_id mismatch")))
+        ((fx>= sc (MAX-SIGN-COUNT))
+         (res/Err (make-vaultstorecommiterr be sess nil "ERR_LIMIT: sign_count exhausted")))
         (t
          (let ((new-sc (fx+ sc 1))
                (hdr (abi/vaultwireimage-hdr img)))
            (match (rng-exact rng 12 (cat "pk-n12:" (u64-le eid) ":" (u32-le new-sc)))
-             ((res/Err e) (res/Err e))
+             ((res/Err e) (res/Err (make-vaultstorecommiterr be sess nil e)))
              ((res/Ok n12)
               (match (seal-entry-record (vaultunlockedsession-vmk-slot sess)
                                         (abi/vaultheader-vault-uuid hdr) eid pv new-sc n12 ent)
-                ((res/Err e) (res/Err e))
+                ((res/Err e) (res/Err (make-vaultstorecommiterr be sess nil e)))
                 ((res/Ok nrec)
-                 ;; DURABLE CAS COMMIT FIRST -- abort before signing if commit fails/uncertain!
-                 (match (commit-ab-cas be sess (abi/vaultheader-next-entry-id hdr)
-                                       (replace-record (abi/vaultwireimage-records img) eid nrec nil)
-                                       (vaultunlockedsession-dir sess)
-                                       (cat "PKASSERT:" (u64-le eid) ":" (u32-le new-sc)) rng)
-                   ((res/Err e) (res/Err e))
+                 ;; DURABLE CAS COMMIT FIRST -- preserve STORE-UNCERTAIN or committed counter even if sign fails!
+                 (match (commit-ab-cas-ex be sess (abi/vaultheader-next-entry-id hdr)
+                                          (replace-record (abi/vaultwireimage-records img) eid nrec nil)
+                                          (vaultunlockedsession-dir sess)
+                                          (cat "PKASSERT:" (u64-le eid) ":" (u32-le new-sc)) rng)
+                   ((res/Err ce) (res/Err ce))
                    ((res/Ok p)
                     (let* ((cdj (cat "{\"type\":\"webauthn.get\",\"challenge\":\""
                                      (vlt-b64url-encode rp-challenge)
@@ -1395,7 +1541,7 @@
                            (sbase (cat ad cdh)))
                       (match (sign-passkey-payload (abi/vaultplainentry-passkey-alg ent)
                                                    (abi/vaultplainentry-secret ent) sbase)
-                        ((res/Err e) (res/Err e))
+                        ((res/Err e) (res/Err (make-vaultstorecommiterr (car p) (cdr p) nil e)))
                         ((res/Ok sig)
                          (let ((ares (make-vaultwebauthnassertresult eid new-sc ad cdj cdh sig)))
                            (res/Ok (cons (cons ares (car p)) (cdr p))))))))))))))))))

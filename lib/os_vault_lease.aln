@@ -32,7 +32,7 @@
     vaultpublishtoken-policy-ver vaultpublishtoken-policy-ep vaultpublishtoken-auth-mode
     vaultpublishtoken-target-digest vaultpublishtoken-method-mask vaultpublishtoken-target-dom
     vaultpublishtoken-target-gen vaultpublishtoken-sink-ep vaultpublishtoken-totp-step
-    vaultpublishtoken-lease-exp-ms vaultpublishtoken-state
+    vaultpublishtoken-lease-exp-ms vaultpublishtoken-state vaultpublishtoken-custody-sha256
     VaultStagedPayload make-vaultstagedpayload
     vaultstagedpayload-pub-id vaultstagedpayload-entry-id vaultstagedpayload-policy-ver
     vaultstagedpayload-auth-mode vaultstagedpayload-payload-sha256 vaultstagedpayload-bytes
@@ -68,6 +68,8 @@
     vlt-k-find-pub
     vlt-k-list-lease-summaries
     vlt-k-audit-append
+    vlt-k-audit-head-hex
+    vlt-k-audit-chain-valid-p
     ;; Consent admission, receipt burn & lease mint
     vlt-k-admit-lease-consent
     vlt-k-admit-action-consent
@@ -86,6 +88,7 @@
     vlt-k-update-policy
     vlt-k-respawn-dom
     vlt-k-open-unlock-attempt
+    vlt-k-mark-unlock-verified
     vlt-k-record-unlock-fail
     vlt-k-invalidate-unlock-evidence
     vlt-k-verify-and-install-unlock
@@ -93,6 +96,9 @@
     vlt-k-phase1-reserve-browser
     vlt-k-phase1-reserve-net
     vlt-k-phase1-reserve-app
+    vlt-k-register-custody
+    vlt-k-rebind-net-custody
+    vlt-k-cancel-pub
     vlt-k-phase3-publish-commit
     ;; dom = 19 provenance confinement, svc-vault-ui-req & reveal delivery fence
     vlt-k-merge-dom19-prov
@@ -132,13 +138,13 @@
     (target-digest str) (method-mask i64) (ceremony-id i64) (rp-chal-digest str) (cred-id str)
     (used-count i64) (max-uses i64) (exp-ms i64) (active i64) (revoked i64))
 
-  ;; Kernel-owned two-phase blind publication token (dom = 1).
+  ;; Kernel-owned two-phase blind publication token (dom = 1) with write-once TCB custody digest.
   (struct VaultPublishToken
     (pub-id i64) (lease-id i64) (boot-id i64) (lock-ep i64) (disp-ep i64)
     (agent-dom i64) (agent-gen i64) (broker-gen i64) (entry-id i64) (policy-ver i64)
     (policy-ep i64) (auth-mode i64) (target-digest str) (method-mask i64)
     (target-dom i64) (target-gen i64) (sink-ep i64) (totp-step i64)
-    (lease-exp-ms i64) (state i64))
+    (lease-exp-ms i64) (state i64) (custody-sha256 str))
 
   ;; Immutable Phase-2 staged payload bound by (pub-id, entry-id, policy-ver, auth-mode, sha256).
   (struct VaultStagedPayload
@@ -265,10 +271,50 @@
     (if (or (null xs) (fx<= n 0)) (reverse acc)
       (drop-tail-128 (cdr xs) (fx- n 1) (cons (car xs) acc))))
 
+  ;; Genesis audit head hex (32 zero bytes).
+  (def- AUDIT-GENESIS-HEX () -> str
+    "0000000000000000000000000000000000000000000000000000000000000000")
+
+  ;; Compute canonical next SHA-256 link in the RAM audit hash chain.
+  (def- audit-step-hex ((prev-hex str) (aid i64) (ev-kind i64) (agent-dom i64)
+                        (entry-id i64) (ts-ms i64) (summary str)) -> str
+    (abi/vlt-bytes-to-hex
+      (cr/sha256 (cat "AOSVLT-AUDIT-V1" (bytes-byte 0) prev-hex "|" (str aid) "|"
+                      (str ev-kind) "|" (str agent-dom) "|" (str entry-id) "|"
+                      (str ts-ms) "|" summary))))
+
+  ;; Return current SHA-256 hash-chain head of the RAM audit ring (stored in target-display of each link).
+  (def vlt-k-audit-head-hex ((k VaultKernel)) -> str
+    (let ((ring (vaultkernel-audit-ring k)))
+      (if (null ring) (AUDIT-GENESIS-HEX) (ui/vaultauditsummary-target-display (car ring)))))
+
+  ;; Verify continuity of the retained RAM audit hash chain from oldest retained link to head.
+  (def- audit-chain-loop ((chron (list ui/VaultAuditSummary)) (prev-hex str)) -> bool
+    (if (null chron) t
+      (let* ((ev (car chron))
+             (exp (audit-step-hex prev-hex (ui/vaultauditsummary-seq ev)
+                                  (ui/vaultauditsummary-event-kind ev)
+                                  (ui/vaultauditsummary-agent-dom ev)
+                                  (ui/vaultauditsummary-entry-id ev)
+                                  (ui/vaultauditsummary-now-ms ev)
+                                  (ui/vaultauditsummary-outcome-tag ev))))
+        (and (equal exp (ui/vaultauditsummary-target-display ev))
+             (audit-chain-loop (cdr chron) exp)))))
+
+  (def vlt-k-audit-chain-valid-p ((k VaultKernel)) -> bool
+    (let ((chron (reverse (vaultkernel-audit-ring k))))
+      (if (null chron) t
+        (if (fx= (ui/vaultauditsummary-seq (car chron)) 1)
+          (audit-chain-loop chron (AUDIT-GENESIS-HEX))
+          ;; If ring wrapped past 128 events, verify every step starting after the oldest retained anchor.
+          (audit-chain-loop (cdr chron) (ui/vaultauditsummary-target-display (car chron)))))))
+
   (def vlt-k-audit-append ((k VaultKernel) (ev-kind i64) (agent-dom i64) (entry-id i64)
                            (ts-ms i64) (summary str)) -> VaultKernel
     (let* ((aid (vaultkernel-next-audit-id k))
-           (ev (ui/make-vaultauditsummary aid ts-ms ev-kind agent-dom entry-id 0 "" summary))
+           (prev-hex (vlt-k-audit-head-hex k))
+           (head-hex (audit-step-hex prev-hex aid ev-kind agent-dom entry-id ts-ms summary))
+           (ev (ui/make-vaultauditsummary aid ts-ms ev-kind agent-dom entry-id 0 head-hex summary))
            (ring (drop-tail-128 (cons ev (vaultkernel-audit-ring k)) 128 nil)))
       (make-vaultkernel
         (vaultkernel-boot-id k) (vaultkernel-vault-lock-state k) (vaultkernel-desktop-state k)
@@ -325,12 +371,13 @@
   ;; 3. Lease Queries, Consent Admission, Receipt Burn & Lease Mint (Roots 9 & 10)
   ;; ---------------------------------------------------------------------------
 
-  (def- count-active-leases ((ls (list VaultAuthLease)) (dom-filter i64) (acc i64)) -> i64
+  (def- count-active-leases ((ls (list VaultAuthLease)) (dom-filter i64) (now-ms i64) (acc i64)) -> i64
     (if (null ls) acc
       (let* ((l (car ls))
              (hit (and (fx= (vaultauthlease-active l) 1) (fx= (vaultauthlease-revoked l) 0)
+                       (va/os-vlt-lease-time-ok now-ms (vaultauthlease-exp-ms l))
                        (or (fx= dom-filter 0) (fx= (vaultauthlease-agent-dom l) dom-filter)))))
-        (count-active-leases (cdr ls) dom-filter (if hit (fx+ acc 1) acc)))))
+        (count-active-leases (cdr ls) dom-filter now-ms (if hit (fx+ acc 1) acc)))))
 
   (def- prune-60s ((ts (list i64)) (now-ms i64) (acc (list i64))) -> (list i64)
     (if (null ts) (reverse acc)
@@ -382,8 +429,8 @@
     (let* ((agen (vlt-k-dom-gen k agent-dom))
            (allowed (if (vlt-k-policy-agent-allowed-p k agent-dom) 1 0))
            (is-sink (if (vlt-k-policy-dom-is-sink-p k agent-dom) 1 0))
-           (tot-l (count-active-leases (vaultkernel-leases k) 0 0))
-           (ag-l (count-active-leases (vaultkernel-leases k) agent-dom 0))
+           (tot-l (count-active-leases (vaultkernel-leases k) 0 now-ms 0))
+           (ag-l (count-active-leases (vaultkernel-leases k) agent-dom now-ms 0))
            (unlk (if (vlt-k-unlocked-ok-p k) 1 0))
            (ok9 (and (va/os-vlt-valid-id-p agen)
                      (va/os-vlt-consent-admit-ok
@@ -406,19 +453,22 @@
                (res/Ok (cons (k-with-ledger k (oc/uiadmitout-ledger aout) (cons now-ms vrec))
                              (oc/uiadmitout-consent-id aout))))))))))
 
-  ;; Admit SYSTGT-VAULT-ACTION(7) consent for reveal, sensitive edit/delete, OS mutate, SSH sign or rotate.
+  ;; Admit SYSTGT-VAULT-ACTION(7) consent strictly from dom=19 (UI) or dom=18 (broker SSH sign).
   (def vlt-k-admit-action-consent ((k VaultKernel) (caller-dom i64) (sys-req-id i64)
                                    (recipient-dom i64) (recipient-gen i64)
                                    (entry-id i64) (policy-ver i64) (vlt-op i64)
                                    (old-rec-sha256 str) (new-or-msg-sha256 str)
                                    (page-visible bool) (now-ms i64))
       -> (res/Result (pair VaultKernel i64) str)
-    (let* ((cgen (vlt-k-dom-gen k caller-dom))
+    (let* ((caller-ok (or (fx= caller-dom (ui/VLT-DOM-ALIEN-KEY))
+                          (and (fx= caller-dom (ui/VLT-DOM-VAULTD)) (fx= vlt-op (ui/VLT-OP-SIGN)))))
+           (cgen (if (fx= caller-dom (ui/VLT-DOM-VAULTD)) (vaultkernel-broker-gen k)
+                   (vlt-k-dom-gen k caller-dom)))
            (vrec (prune-60s (vaultkernel-vault-recent-admits k) now-ms nil))
            (adig (vlt-k-action-op-digest k caller-dom cgen recipient-dom recipient-gen
                                          entry-id policy-ver vlt-op old-rec-sha256 new-or-msg-sha256)))
-      (if (not (and (vlt-k-unlocked-ok-p k) (va/os-vlt-valid-id-p cgen)))
-        (res/Err "ERR_STATE: vault locked or invalid caller")
+      (if (not (and caller-ok (vlt-k-unlocked-ok-p k) (va/os-vlt-valid-id-p cgen)))
+        (res/Err "ERR_PERM: action consent requires dom=19 (or dom=18 for sign) while unlocked")
         (match (oc/os-consent-admit-vault
                  (vaultkernel-ledger k) caller-dom cgen sys-req-id adig
                  (oc/SYSTGT-VAULT-ACTION) entry-id policy-ver vlt-op new-or-msg-sha256
@@ -497,42 +547,56 @@
               (cons t (append (reverse (cons t1 acc)) (cdr ts)))))
           (mark-burn-used (cdr ts) tid (cons t0 acc))))))
 
-  ;; Consume one-shot burned action token verifying op-bit, entry-id, lock-ep, old/new TLV digests.
-  (def vlt-k-consume-burn-token ((k VaultKernel) (tok-id i64) (op-bit i64) (entry-id i64)
-                                 (live-pver i64) (live-old-sha str) (live-new-sha str))
-      -> (res/Result VaultKernel str)
+  ;; Helper to rebuild VaultKernel with updated burn-tokens list.
+  (def- k-with-burn-tokens ((k VaultKernel) (ts (list VaultBurnAuthToken))) -> VaultKernel
+    (make-vaultkernel
+      (vaultkernel-boot-id k) (vaultkernel-vault-lock-state k)
+      (vaultkernel-desktop-state k) (vaultkernel-qstate k)
+      (vaultkernel-framed-ro k) (vaultkernel-lock-ep k)
+      (vaultkernel-disp-ep k) (vaultkernel-policy-ep k)
+      (vaultkernel-input-ev-gen k) (vaultkernel-broker-gen k)
+      (vaultkernel-dom19-gen k) (vaultkernel-dom19-hwm k)
+      (vaultkernel-dom19-fhwm k) (vaultkernel-dom19-sinks k)
+      (vaultkernel-fail-streak k) (vaultkernel-backoff-until-ms k)
+      (vaultkernel-next-lease-id k) (vaultkernel-next-pub-id k)
+      (vaultkernel-next-attempt-id k) (vaultkernel-next-burn-tok-id k)
+      (vaultkernel-next-audit-id k) (vaultkernel-leases k)
+      (vaultkernel-pub-tokens k) (vaultkernel-unlock-attempt k)
+      ts (vaultkernel-vault-recent-admits k)
+      (vaultkernel-ledger k) (vaultkernel-policy k)
+      (vaultkernel-live-dom-gens k) (vaultkernel-audit-ring k)))
+
+  ;; Consume one-shot burned action token verifying op-bit, recipient (dom, live gen), entry-id,
+  ;; expected_next_eid (for CREATE), lock-ep, and old/new TLV digests; burns token even on mismatch!
+  (def vlt-k-consume-burn-token ((k VaultKernel) (tok-id i64) (op-bit i64)
+                                 (caller-dom i64) (caller-gen i64) (entry-id i64)
+                                 (live-pver i64) (live-old-sha str) (live-new-sha str)
+                                 (live-next-eid i64))
+      -> (res/Result VaultKernel (pair VaultKernel str))
     (let ((tok (find-burn-tok (vaultkernel-burn-tokens k) tok-id)))
       (cond
-        ((null tok) (res/Err "ERR_PERM: unknown burn token"))
-        ((vaultburnauthtoken-used tok) (res/Err "ERR_ONESHOT: burn token already consumed"))
-        ((not (and (vlt-k-unlocked-ok-p k)
-                   (fx= (vaultburnauthtoken-expected-lock-ep tok) (vaultkernel-lock-ep k))
-                   (fx= (vaultburnauthtoken-op-bit tok) op-bit)
-                   (fx= (vaultburnauthtoken-entry-id tok) entry-id)
-                   (fx= (vaultburnauthtoken-expected-pver tok) live-pver)
-                   (cr/ct-eq (vaultburnauthtoken-old-tlv-sha256 tok) live-old-sha)
-                   (cr/ct-eq (vaultburnauthtoken-new-tlv-sha256 tok) live-new-sha)))
-         (res/Err "ERR_STATE: burned receipt base/target/epoch mismatch"))
+        ((null tok) (res/Err (cons k "ERR_PERM: unknown burn token")))
+        ((vaultburnauthtoken-used tok) (res/Err (cons k "ERR_ONESHOT: burn token already consumed")))
         (t
-         (let ((res-m (mark-burn-used (vaultkernel-burn-tokens k) tok-id nil)))
-           (if (not (car res-m))
-             (res/Err "ERR_ONESHOT: burn token already consumed")
-             (res/Ok (make-vaultkernel
-                       (vaultkernel-boot-id k) (vaultkernel-vault-lock-state k)
-                       (vaultkernel-desktop-state k) (vaultkernel-qstate k)
-                       (vaultkernel-framed-ro k) (vaultkernel-lock-ep k)
-                       (vaultkernel-disp-ep k) (vaultkernel-policy-ep k)
-                       (vaultkernel-input-ev-gen k) (vaultkernel-broker-gen k)
-                       (vaultkernel-dom19-gen k) (vaultkernel-dom19-hwm k)
-                       (vaultkernel-dom19-fhwm k) (vaultkernel-dom19-sinks k)
-                       (vaultkernel-fail-streak k) (vaultkernel-backoff-until-ms k)
-                       (vaultkernel-next-lease-id k) (vaultkernel-next-pub-id k)
-                       (vaultkernel-next-attempt-id k) (vaultkernel-next-burn-tok-id k)
-                       (vaultkernel-next-audit-id k) (vaultkernel-leases k)
-                       (vaultkernel-pub-tokens k) (vaultkernel-unlock-attempt k)
-                       (cdr res-m) (vaultkernel-vault-recent-admits k)
-                       (vaultkernel-ledger k) (vaultkernel-policy k)
-                       (vaultkernel-live-dom-gens k) (vaultkernel-audit-ring k)))))))))
+         (let* ((res-m (mark-burn-used (vaultkernel-burn-tokens k) tok-id nil))
+                (k-spent (k-with-burn-tokens k (cdr res-m)))
+                (live-rgen (vlt-k-dom-gen k (vaultburnauthtoken-recipient-dom tok)))
+                (next-ok (or (not (fx= op-bit (ui/VLT-OP-CREATE)))
+                             (fx= (vaultburnauthtoken-expected-next-eid tok) live-next-eid)))
+                (recip-ok (and (fx= (vaultburnauthtoken-recipient-dom tok) caller-dom)
+                               (va/os-vlt-valid-id-p caller-gen)
+                               (fx= (vaultburnauthtoken-recipient-gen tok) caller-gen)
+                               (fx= live-rgen caller-gen))))
+           (if (not (and (car res-m) (vlt-k-unlocked-ok-p k) recip-ok next-ok
+                         (fx= (vaultburnauthtoken-expected-lock-ep tok) (vaultkernel-lock-ep k))
+                         (fx= (vaultburnauthtoken-op-bit tok) op-bit)
+                         (fx= (vaultburnauthtoken-entry-id tok) entry-id)
+                         (fx= (vaultburnauthtoken-expected-pver tok) live-pver)
+                         (cr/ct-eq (vaultburnauthtoken-old-tlv-sha256 tok) live-old-sha)
+                         (cr/ct-eq (vaultburnauthtoken-new-tlv-sha256 tok) live-new-sha)))
+             ;; VLT5-M1: receipt stays burned/consumed even on stale-base/recipient/epoch mismatch!
+             (res/Err (cons k-spent "ERR_STATE: burned receipt base/recipient/target/epoch mismatch"))
+             (res/Ok k-spent)))))))
 
   (def- find-burn-tok ((ts (list VaultBurnAuthToken)) (tid i64)) -> (? VaultBurnAuthToken)
     (cond ((null ts) nil) ((fx= (vaultburnauthtoken-tok-id (car ts)) tid) (car ts))
@@ -581,8 +645,8 @@
                         (if (vlt-k-policy-dom-is-sink-p k agent-dom) 1 0)
                         cred-cat entry-delegable cred-kind auth-mode req-uses req-ttl-ms
                         ch-u ch-t target-len (if (vlt-k-unlocked-ok-p k) 1 0)
-                        (count-active-leases (vaultkernel-leases k) 0 0)
-                        (count-active-leases (vaultkernel-leases k) agent-dom 0))))
+                        (count-active-leases (vaultkernel-leases k) 0 now-ms 0)
+                        (count-active-leases (vaultkernel-leases k) agent-dom now-ms 0))))
            (if (not ok10)
              (res/Err "ERR_PERM: lease mint denied by Root 10")
              (match (oc/os-consent-receipt-burn
@@ -655,7 +719,7 @@
                     (vaultpublishtoken-target-digest p) (vaultpublishtoken-method-mask p)
                     (vaultpublishtoken-target-dom p) (vaultpublishtoken-target-gen p)
                     (vaultpublishtoken-sink-ep p) (vaultpublishtoken-totp-step p)
-                    (vaultpublishtoken-lease-exp-ms p) (PUB-CANCELLED)) acc))
+                    (vaultpublishtoken-lease-exp-ms p) (PUB-CANCELLED) "") acc))
           (cancel-pubs-in-list (cdr ps) lid (cons p acc))))))
 
   ;; Revoke one lease (including spent lease tombstones!) and cancel referencing PREPARED tokens.
@@ -822,11 +886,13 @@
         (vaultkernel-burn-tokens k) (vaultkernel-vault-recent-admits k) (vaultkernel-ledger k)
         (vaultkernel-policy k) lgens (vaultkernel-audit-ring k))))
 
-  ;; Root 6 + VaultLockThrottle: open single-flight VaultUnlockAttempt (state=OPEN).
+  ;; Root 6 + VaultLockThrottle: open STRICT single-flight VaultUnlockAttempt (state=OPEN).
   (def vlt-k-open-unlock-attempt ((k VaultKernel) (now-ms i64) (pass-len i64)
                                   (vault-gen i64) (img-sha256 str))
       -> (res/Result (pair VaultKernel VaultUnlockAttempt) str)
     (cond
+      ((not (null (vaultkernel-unlock-attempt k)))
+       (res/Err "ERR_BUSY: single-flight unlock attempt already in progress"))
       ((fx>= (vaultkernel-next-attempt-id k) (ui/VLT-MAX-ID))
        (res/Err "ERR_LIMIT: attempt_id exhausted"))
       ((not (va/os-vlt-unlock-admit-ok
@@ -854,6 +920,36 @@
                     (vaultkernel-ledger k) (vaultkernel-policy k) (vaultkernel-live-dom-gens k)
                     (vaultkernel-audit-ring k))))
          (res/Ok (cons k1 att))))))
+
+  ;; Transition single-flight VaultUnlockAttempt OPEN -> VERIFIED strictly after Argon2id + VMK unwrap succeeds!
+  (def vlt-k-mark-unlock-verified ((k VaultKernel) (attempt-id i64)) -> (res/Result VaultKernel str)
+    (let ((att (vaultkernel-unlock-attempt k)))
+      (cond
+        ((null att) (res/Err "ERR_STALE: no active unlock attempt"))
+        ((or (not (fx= (vaultunlockattempt-attempt-id att) attempt-id))
+             (not (fx= (vaultunlockattempt-state att) (ATTEMPT-OPEN)))
+             (not (fx= (vaultunlockattempt-unused att) 1)))
+         (res/Err "ERR_STALE: unlock attempt not OPEN or id mismatch"))
+        (t
+         (let ((att1 (make-vaultunlockattempt
+                       (vaultunlockattempt-attempt-id att) (vaultunlockattempt-boot-id att)
+                       (vaultunlockattempt-lock-ep att) (vaultunlockattempt-disp-ep att)
+                       (vaultunlockattempt-input-ev-gen att) (vaultunlockattempt-broker-gen att)
+                       (vaultunlockattempt-vault-gen att) (vaultunlockattempt-img-sha256 att)
+                       (ATTEMPT-VERIFIED) 1)))
+           (res/Ok (make-vaultkernel
+                     (vaultkernel-boot-id k) (vaultkernel-vault-lock-state k)
+                     (vaultkernel-desktop-state k) (vaultkernel-qstate k) (vaultkernel-framed-ro k)
+                     (vaultkernel-lock-ep k) (vaultkernel-disp-ep k) (vaultkernel-policy-ep k)
+                     (vaultkernel-input-ev-gen k) (vaultkernel-broker-gen k) (vaultkernel-dom19-gen k)
+                     (vaultkernel-dom19-hwm k) (vaultkernel-dom19-fhwm k) (vaultkernel-dom19-sinks k)
+                     (vaultkernel-fail-streak k) (vaultkernel-backoff-until-ms k)
+                     (vaultkernel-next-lease-id k) (vaultkernel-next-pub-id k)
+                     (vaultkernel-next-attempt-id k) (vaultkernel-next-burn-tok-id k)
+                     (vaultkernel-next-audit-id k) (vaultkernel-leases k) (vaultkernel-pub-tokens k)
+                     att1 (vaultkernel-burn-tokens k) (vaultkernel-vault-recent-admits k)
+                     (vaultkernel-ledger k) (vaultkernel-policy k) (vaultkernel-live-dom-gens k)
+                     (vaultkernel-audit-ring k))))))))
 
   ;; Boot-scoped VaultLockThrottle fail update: saturate-before-multiply min(30000, 500 << min(s-1, 6)).
   (def vlt-k-record-unlock-fail ((k VaultKernel) (now-ms i64)) -> VaultKernel
@@ -894,25 +990,27 @@
         (vaultkernel-vault-recent-admits k) (vaultkernel-ledger k) (vaultkernel-policy k)
         (vaultkernel-live-dom-gens k) (vaultkernel-audit-ring k))))
 
-  ;; Root 18 (os-vlt-unlock-install-ok): verify & consume pending unlock attempt before installing VMK!
-  (def vlt-k-verify-and-install-unlock ((k VaultKernel) (attempt-id i64) (live-broker-gen i64)
+  ;; Root 18 (os-vlt-unlock-install-ok): verify live VERIFIED attempt & kernel broker-gen before installing VMK!
+  (def vlt-k-verify-and-install-unlock ((k VaultKernel) (attempt-id i64) (worker-broker-gen i64)
                                         (live-vault-gen i64) (live-img-sha256 str))
       -> (res/Result VaultKernel str)
     (let ((att (vaultkernel-unlock-attempt k)))
       (if (null att)
         (res/Err "ERR_STALE: unlock attempt voided or missing")
         (let* ((dig-eq (if (cr/ct-eq (vaultunlockattempt-img-sha256 att) live-img-sha256) 1 0))
-               (ok18 (va/os-vlt-unlock-install-ok
-                       (vaultunlockattempt-attempt-id att) attempt-id
-                       (ATTEMPT-VERIFIED) (vaultunlockattempt-unused att)
-                       (vaultunlockattempt-boot-id att) (vaultkernel-boot-id k)
-                       (vaultunlockattempt-lock-ep att) (vaultkernel-lock-ep k)
-                       (vaultunlockattempt-disp-ep att) (vaultkernel-disp-ep k)
-                       (vaultunlockattempt-input-ev-gen att) (vaultkernel-input-ev-gen k)
-                       (vaultunlockattempt-broker-gen att) live-broker-gen
-                       (vaultunlockattempt-vault-gen att) live-vault-gen
-                       dig-eq (vaultkernel-desktop-state k) (vaultkernel-vault-lock-state k)
-                       (vaultkernel-qstate k) (vaultkernel-framed-ro k))))
+               (k-bgen (vaultkernel-broker-gen k))
+               (ok18 (and (fx= worker-broker-gen k-bgen)
+                          (va/os-vlt-unlock-install-ok
+                            (vaultunlockattempt-attempt-id att) attempt-id
+                            (vaultunlockattempt-state att) (vaultunlockattempt-unused att)
+                            (vaultunlockattempt-boot-id att) (vaultkernel-boot-id k)
+                            (vaultunlockattempt-lock-ep att) (vaultkernel-lock-ep k)
+                            (vaultunlockattempt-disp-ep att) (vaultkernel-disp-ep k)
+                            (vaultunlockattempt-input-ev-gen att) (vaultkernel-input-ev-gen k)
+                            (vaultunlockattempt-broker-gen att) k-bgen
+                            (vaultunlockattempt-vault-gen att) live-vault-gen
+                            dig-eq (vaultkernel-desktop-state k) (vaultkernel-vault-lock-state k)
+                            (vaultkernel-qstate k) (vaultkernel-framed-ro k)))))
           (if (not ok18)
             (res/Err "ERR_STALE: late unlock rejected by Root 18 fence")
             (res/Ok (make-vaultkernel
@@ -933,10 +1031,12 @@
   ;; 5. Two-Phase Blind Authorization Cuts (Roots 11..14, 17)
   ;; ---------------------------------------------------------------------------
 
-  (def- count-prepared-pubs ((ps (list VaultPublishToken)) (acc i64)) -> i64
+  (def- count-prepared-pubs ((ps (list VaultPublishToken)) (dom-filter i64) (acc i64)) -> i64
     (if (null ps) acc
-      (count-prepared-pubs (cdr ps)
-        (if (fx= (vaultpublishtoken-state (car ps)) (PUB-PREPARED)) (fx+ acc 1) acc))))
+      (let* ((p (car ps))
+             (hit (and (fx= (vaultpublishtoken-state p) (PUB-PREPARED))
+                       (or (fx= dom-filter 0) (fx= (vaultpublishtoken-agent-dom p) dom-filter)))))
+        (count-prepared-pubs (cdr ps) dom-filter (if hit (fx+ acc 1) acc)))))
 
   ;; Increment lease.used_count += 1 (deactivating active=0 on last use while keeping revoked=0 tombstone!).
   (def- debit-lease-in-list ((ls (list VaultAuthLease)) (lid i64) (acc (list VaultAuthLease)))
@@ -959,13 +1059,15 @@
                       (vaultauthlease-exp-ms l) act1 (vaultauthlease-revoked l)) acc)))
           (debit-lease-in-list (cdr ls) lid (cons l acc))))))
 
-  ;; Common Phase-1 mint helper after Path 1/2/3 composed root succeeds.
+  ;; Common Phase-1 mint helper after Path 1/2/3 composed root succeeds (global cap 8, per-agent cap 2).
   (def- phase1-mint-token ((k VaultKernel) (l VaultAuthLease) (target-dom i64) (target-gen i64)
                            (sink-ep i64) (totp-step i64) (now-ms i64))
       -> (res/Result (pair VaultKernel VaultPublishToken) str)
     (cond
-      ((fx>= (count-prepared-pubs (vaultkernel-pub-tokens k) 0) 8)
+      ((fx>= (count-prepared-pubs (vaultkernel-pub-tokens k) 0 0) 8)
        (res/Err "ERR_LIMIT: max 8 PREPARED publish tokens reached"))
+      ((fx>= (count-prepared-pubs (vaultkernel-pub-tokens k) (vaultauthlease-agent-dom l) 0) 2)
+       (res/Err "ERR_LIMIT: per-agent PREPARED publish token cap reached"))
       ((fx>= (vaultkernel-next-pub-id k) (ui/VLT-MAX-ID))
        (res/Err "ERR_LIMIT: pub_id exhausted"))
       (t
@@ -978,7 +1080,7 @@
                     (vaultauthlease-policy-ver l) (vaultkernel-policy-ep k)
                     (vaultauthlease-auth-mode l) (vaultauthlease-target-digest l)
                     (vaultauthlease-method-mask l) target-dom target-gen sink-ep
-                    totp-step (vaultauthlease-exp-ms l) (PUB-PREPARED)))
+                    totp-step (vaultauthlease-exp-ms l) (PUB-PREPARED) ""))
               (k1 (make-vaultkernel
                     (vaultkernel-boot-id k) (vaultkernel-vault-lock-state k)
                     (vaultkernel-desktop-state k) (vaultkernel-qstate k) (vaultkernel-framed-ro k)
@@ -1032,9 +1134,10 @@
                             top-site-match nav-match doc-gen-match tab-drained
                             ctl-kind act-org-match act-path-match method-post ctl-match
                             totp-int-ok rp-match cd-chrome chal-match))))
-          (if (not ok12) (res/Err "ERR_PERM: blind browser auth denied by Root 12")
-            (phase1-mint-token k l (ui/VLT-DOM-BROWSER) (if (fx> bgen 0) bgen 1)
-                               sink-ep totp-step now-ms))))))
+          (cond
+            ((not (va/os-vlt-valid-id-p bgen)) (res/Err "ERR_STATE: browser domain inactive"))
+            ((not ok12) (res/Err "ERR_PERM: blind browser auth denied by Root 12"))
+            (t (phase1-mint-token k l (ui/VLT-DOM-BROWSER) bgen sink-ep totp-step now-ms)))))))
 
   ;; Phase 1 (Path 2 AlienNet): evaluates composed Root 13, burns 1 use, mints PREPARED token.
   (def vlt-k-phase1-reserve-net ((k VaultKernel) (lease-id i64) (caller-dom i64)
@@ -1098,12 +1201,12 @@
           (if (not ok14) (res/Err "ERR_PERM: blind app auth denied by Root 14")
             (phase1-mint-token k l target-dom tgen sink-ep 0 now-ms))))))
 
-  (def- update-pub-state ((ps (list VaultPublishToken)) (pid i64) (nst i64)
+  (def- update-pub-entry ((ps (list VaultPublishToken)) (pid i64) (nst i64) (ncust str)
                           (acc (list VaultPublishToken))) -> (list VaultPublishToken)
     (if (null ps) (reverse acc)
       (let ((p (car ps)))
         (if (fx= (vaultpublishtoken-pub-id p) pid)
-          (update-pub-state (cdr ps) pid nst
+          (update-pub-entry (cdr ps) pid nst ncust
             (cons (make-vaultpublishtoken
                     (vaultpublishtoken-pub-id p) (vaultpublishtoken-lease-id p)
                     (vaultpublishtoken-boot-id p) (vaultpublishtoken-lock-ep p)
@@ -1114,74 +1217,125 @@
                     (vaultpublishtoken-target-digest p) (vaultpublishtoken-method-mask p)
                     (vaultpublishtoken-target-dom p) (vaultpublishtoken-target-gen p)
                     (vaultpublishtoken-sink-ep p) (vaultpublishtoken-totp-step p)
-                    (vaultpublishtoken-lease-exp-ms p) nst) acc))
-          (update-pub-state (cdr ps) pid nst (cons p acc))))))
+                    (vaultpublishtoken-lease-exp-ms p) nst ncust) acc))
+          (update-pub-entry (cdr ps) pid nst ncust (cons p acc))))))
 
-  ;; Phase 3 (Final Bounded Publication Cut): verifies exact VaultStagedPayload binding AND Root 17.
-  (def vlt-k-phase3-publish-commit ((k VaultKernel) (pub-id i64) (staged VaultStagedPayload)
+  (def- k-with-pubs ((k VaultKernel) (ps (list VaultPublishToken))) -> VaultKernel
+    (make-vaultkernel
+      (vaultkernel-boot-id k) (vaultkernel-vault-lock-state k)
+      (vaultkernel-desktop-state k) (vaultkernel-qstate k) (vaultkernel-framed-ro k)
+      (vaultkernel-lock-ep k) (vaultkernel-disp-ep k) (vaultkernel-policy-ep k)
+      (vaultkernel-input-ev-gen k) (vaultkernel-broker-gen k) (vaultkernel-dom19-gen k)
+      (vaultkernel-dom19-hwm k) (vaultkernel-dom19-fhwm k) (vaultkernel-dom19-sinks k)
+      (vaultkernel-fail-streak k) (vaultkernel-backoff-until-ms k)
+      (vaultkernel-next-lease-id k) (vaultkernel-next-pub-id k)
+      (vaultkernel-next-attempt-id k) (vaultkernel-next-burn-tok-id k)
+      (vaultkernel-next-audit-id k) (vaultkernel-leases k)
+      ps (vaultkernel-unlock-attempt k) (vaultkernel-burn-tokens k)
+      (vaultkernel-vault-recent-admits k) (vaultkernel-ledger k)
+      (vaultkernel-policy k) (vaultkernel-live-dom-gens k) (vaultkernel-audit-ring k)))
+
+  ;; Register immutable TCB custody digest from dom=18 Phase-2 staging (write-once while PREPARED).
+  (def vlt-k-register-custody ((k VaultKernel) (pub-id i64) (payload-sha256 str)) -> (res/Result VaultKernel str)
+    (let ((pt (vlt-k-find-pub k pub-id)))
+      (cond
+        ((null pt) (res/Err "ERR_PERM: unknown pub_id for custody"))
+        ((not (fx= (vaultpublishtoken-state pt) (PUB-PREPARED)))
+         (res/Err "ERR_STATE: publish token not PREPARED"))
+        ((not (fx= (len (vaultpublishtoken-custody-sha256 pt)) 0))
+         (res/Err "ERR_STATE: custody already bound"))
+        ((not (fx= (len payload-sha256) 32))
+         (res/Err "ERR_FORMAT: custody digest must be 32 B"))
+        (t (res/Ok (k-with-pubs k (update-pub-entry (vaultkernel-pub-tokens k) pub-id
+                                                    (PUB-PREPARED) payload-sha256 nil)))))))
+
+  ;; Rebind custody digest inside TCB Path-2 HTTP/1.1 wire serializer after verifying prior dom=18 secret digest.
+  (def vlt-k-rebind-net-custody ((k VaultKernel) (pub-id i64) (expected-secret-sha256 str)
+                                 (wire-sha256 str)) -> (res/Result VaultKernel str)
+    (let ((pt (vlt-k-find-pub k pub-id)))
+      (cond
+        ((null pt) (res/Err "ERR_PERM: unknown pub_id for net custody"))
+        ((or (not (fx= (vaultpublishtoken-state pt) (PUB-PREPARED)))
+             (not (fx= (vaultpublishtoken-auth-mode pt) (ui/VLT-AUTH-HTTP-HEADER))))
+         (res/Err "ERR_STATE: net custody requires PREPARED HTTP-HEADER token"))
+        ((or (not (fx= (len wire-sha256) 32))
+             (not (cr/ct-eq (vaultpublishtoken-custody-sha256 pt) expected-secret-sha256)))
+         (res/Err "ERR_PERM: secret custody digest mismatch"))
+        (t (res/Ok (k-with-pubs k (update-pub-entry (vaultkernel-pub-tokens k) pub-id
+                                                    (PUB-PREPARED) wire-sha256 nil)))))))
+
+  ;; Cancel an outstanding PREPARED token on any post-Phase-1 error path (keeps PUBLISHED terminal!).
+  (def vlt-k-cancel-pub ((k VaultKernel) (pub-id i64) (now-ms i64)) -> VaultKernel
+    (let ((pt (vlt-k-find-pub k pub-id)))
+      (if (or (null pt) (not (fx= (vaultpublishtoken-state pt) (PUB-PREPARED))))
+        k
+        (vlt-k-audit-append
+          (k-with-pubs k (update-pub-entry (vaultkernel-pub-tokens k) pub-id (PUB-CANCELLED) "" nil))
+          (ui/VLT-AUDIT-CANCELLED) (vaultpublishtoken-agent-dom pt)
+          (vaultpublishtoken-entry-id pt) now-ms (cat "BLIND_AUTH_CANCELLED pub=" (str pub-id))))))
+
+  ;; Phase 3 (Final Bounded Publication Cut): verifies TCB custody digest (blocks same-tag substitution!),
+  ;; caller_dom authentication, and Root 17; keeps PUB-PUBLISHED strictly terminal!
+  (def vlt-k-phase3-publish-commit ((k VaultKernel) (pub-id i64) (caller-dom i64)
+                                    (staged VaultStagedPayload)
                                     (now-ms i64) (live-entry-id i64) (live-pver i64)
                                     (live-target-dom i64) (live-target-gen i64)
                                     (live-sink-ep i64) (live-totp-step i64) (req-mode i64))
       -> (res/Result (pair VaultKernel str) (pair VaultKernel abi/VaultCommittedErr))
     (let ((pt (vlt-k-find-pub k pub-id)))
-      (if (null pt)
-        (res/Err (cons k (abi/make-vaultcommittederr "ERR_PERM" "unknown pub_id" nil)))
-        (let* ((l (vlt-k-find-lease k (vaultpublishtoken-lease-id pt)))
-               (lrev (if (null l) 1 (vaultauthlease-revoked l)))
-               (live-agen (vlt-k-dom-gen k (vaultpublishtoken-agent-dom pt)))
-               (staged-ok
-                 (and (fx= (vaultstagedpayload-pub-id staged) pub-id)
-                      (fx= (vaultstagedpayload-entry-id staged) (vaultpublishtoken-entry-id pt))
-                      (fx= (vaultstagedpayload-policy-ver staged) (vaultpublishtoken-policy-ver pt))
-                      (fx= (vaultstagedpayload-auth-mode staged) (vaultpublishtoken-auth-mode pt))
-                      (cr/ct-eq (cr/sha256 (vaultstagedpayload-bytes staged))
-                                (vaultstagedpayload-payload-sha256 staged))))
-               (totp-eq (if (fx= (vaultpublishtoken-totp-step pt) live-totp-step) 1 0))
-               (ok17 (and staged-ok
-                          (va/os-vlt-publish-commit-ok
-                            (vaultpublishtoken-state pt)
-                            (vaultpublishtoken-boot-id pt) (vaultkernel-boot-id k)
-                            (vaultpublishtoken-lock-ep pt) (vaultkernel-lock-ep k)
-                            (vaultpublishtoken-disp-ep pt) (vaultkernel-disp-ep k)
-                            (vaultkernel-desktop-state k) (vaultkernel-vault-lock-state k)
-                            (vaultkernel-qstate k) (vaultkernel-framed-ro k)
-                            lrev now-ms (vaultpublishtoken-lease-exp-ms pt)
-                            (vaultpublishtoken-agent-dom pt) (vaultpublishtoken-agent-dom pt)
-                            (vaultpublishtoken-agent-gen pt) live-agen
-                            (vaultpublishtoken-broker-gen pt) (vaultkernel-broker-gen k)
-                            (vaultpublishtoken-entry-id pt) live-entry-id
-                            (vaultpublishtoken-policy-ver pt) live-pver
-                            (vaultpublishtoken-policy-ep pt) (vaultkernel-policy-ep k)
-                            (vaultpublishtoken-target-dom pt) live-target-dom
-                            (vaultpublishtoken-target-gen pt) live-target-gen
-                            (vaultpublishtoken-sink-ep pt) live-sink-ep
-                            (vaultpublishtoken-auth-mode pt) req-mode totp-eq)))
-               (nst (if ok17 (PUB-PUBLISHED) (PUB-CANCELLED)))
-               (k1 (make-vaultkernel
-                     (vaultkernel-boot-id k) (vaultkernel-vault-lock-state k)
-                     (vaultkernel-desktop-state k) (vaultkernel-qstate k) (vaultkernel-framed-ro k)
-                     (vaultkernel-lock-ep k) (vaultkernel-disp-ep k) (vaultkernel-policy-ep k)
-                     (vaultkernel-input-ev-gen k) (vaultkernel-broker-gen k) (vaultkernel-dom19-gen k)
-                     (vaultkernel-dom19-hwm k) (vaultkernel-dom19-fhwm k) (vaultkernel-dom19-sinks k)
-                     (vaultkernel-fail-streak k) (vaultkernel-backoff-until-ms k)
-                     (vaultkernel-next-lease-id k) (vaultkernel-next-pub-id k)
-                     (vaultkernel-next-attempt-id k) (vaultkernel-next-burn-tok-id k)
-                     (vaultkernel-next-audit-id k) (vaultkernel-leases k)
-                     (update-pub-state (vaultkernel-pub-tokens k) pub-id nst nil)
-                     (vaultkernel-unlock-attempt k) (vaultkernel-burn-tokens k)
-                     (vaultkernel-vault-recent-admits k) (vaultkernel-ledger k)
-                     (vaultkernel-policy k) (vaultkernel-live-dom-gens k) (vaultkernel-audit-ring k))))
-          (if ok17
-            (res/Ok (cons (vlt-k-audit-append k1 (ui/VLT-AUDIT-PUBLISHED)
-                            (vaultpublishtoken-agent-dom pt) (vaultpublishtoken-entry-id pt)
-                            now-ms (cat "BLIND_AUTH_PUBLISHED pub=" (str pub-id)))
-                          (vaultstagedpayload-bytes staged)))
-            (res/Err (cons (vlt-k-audit-append k1 (ui/VLT-AUDIT-CANCELLED)
+      (cond
+        ((null pt)
+         (res/Err (cons k (abi/make-vaultcommittederr "ERR_PERM" "unknown pub_id" nil))))
+        ((not (fx= (vaultpublishtoken-state pt) (PUB-PREPARED)))
+         ;; Keep PUB-PUBLISHED and PUB-CANCELLED strictly terminal on replay!
+         (res/Err (cons k (abi/make-vaultcommittederr "ERR_ONESHOT" "publish token already settled" nil))))
+        (t
+         (let* ((l (vlt-k-find-lease k (vaultpublishtoken-lease-id pt)))
+                (lrev (if (null l) 1 (vaultauthlease-revoked l)))
+                (live-agen (vlt-k-dom-gen k caller-dom))
+                (cust (vaultpublishtoken-custody-sha256 pt))
+                (staged-ok
+                  (and (fx= (len cust) 32)
+                       (fx= (vaultstagedpayload-pub-id staged) pub-id)
+                       (fx= (vaultstagedpayload-entry-id staged) (vaultpublishtoken-entry-id pt))
+                       (fx= (vaultstagedpayload-policy-ver staged) (vaultpublishtoken-policy-ver pt))
+                       (fx= (vaultstagedpayload-auth-mode staged) (vaultpublishtoken-auth-mode pt))
+                       (cr/ct-eq cust (vaultstagedpayload-payload-sha256 staged))
+                       (cr/ct-eq (cr/sha256 (vaultstagedpayload-bytes staged))
+                                 (vaultstagedpayload-payload-sha256 staged))))
+                (totp-eq (if (fx= (vaultpublishtoken-totp-step pt) live-totp-step) 1 0))
+                (ok17 (and staged-ok
+                           (va/os-vlt-publish-commit-ok
+                             (vaultpublishtoken-state pt)
+                             (vaultpublishtoken-boot-id pt) (vaultkernel-boot-id k)
+                             (vaultpublishtoken-lock-ep pt) (vaultkernel-lock-ep k)
+                             (vaultpublishtoken-disp-ep pt) (vaultkernel-disp-ep k)
+                             (vaultkernel-desktop-state k) (vaultkernel-vault-lock-state k)
+                             (vaultkernel-qstate k) (vaultkernel-framed-ro k)
+                             lrev now-ms (vaultpublishtoken-lease-exp-ms pt)
+                             (vaultpublishtoken-agent-dom pt) caller-dom
+                             (vaultpublishtoken-agent-gen pt) live-agen
+                             (vaultpublishtoken-broker-gen pt) (vaultkernel-broker-gen k)
+                             (vaultpublishtoken-entry-id pt) live-entry-id
+                             (vaultpublishtoken-policy-ver pt) live-pver
+                             (vaultpublishtoken-policy-ep pt) (vaultkernel-policy-ep k)
+                             (vaultpublishtoken-target-dom pt) live-target-dom
+                             (vaultpublishtoken-target-gen pt) live-target-gen
+                             (vaultpublishtoken-sink-ep pt) live-sink-ep
+                             (vaultpublishtoken-auth-mode pt) req-mode totp-eq)))
+                (nst (if ok17 (PUB-PUBLISHED) (PUB-CANCELLED)))
+                (k1 (k-with-pubs k (update-pub-entry (vaultkernel-pub-tokens k) pub-id nst "" nil))))
+           (if ok17
+             (res/Ok (cons (vlt-k-audit-append k1 (ui/VLT-AUDIT-PUBLISHED)
                              (vaultpublishtoken-agent-dom pt) (vaultpublishtoken-entry-id pt)
-                             now-ms (cat "BLIND_AUTH_CANCELLED pub=" (str pub-id)))
-                           (abi/make-vaultcommittederr
-                             (if (fx= lrev 1) "ERR_REVOKED" "ERR_STATE")
-                             "Phase-3 Root 17 fence cancelled publication" nil))))))))
+                             now-ms (cat "BLIND_AUTH_PUBLISHED pub=" (str pub-id)))
+                           (vaultstagedpayload-bytes staged)))
+             (res/Err (cons (vlt-k-audit-append k1 (ui/VLT-AUDIT-CANCELLED)
+                              (vaultpublishtoken-agent-dom pt) (vaultpublishtoken-entry-id pt)
+                              now-ms (cat "BLIND_AUTH_CANCELLED pub=" (str pub-id)))
+                            (abi/make-vaultcommittederr
+                              (if (fx= lrev 1) "ERR_REVOKED" "ERR_STATE")
+                              "Phase-3 Root 17 fence cancelled publication" nil)))))))))
 
   ;; ---------------------------------------------------------------------------
   ;; 6. dom = 19 Provenance Confinement (os-acc-hwm-recv), svc-vault-ui-req & Reveal Cut
@@ -1209,11 +1363,18 @@
         (vaultkernel-burn-tokens k) (vaultkernel-vault-recent-admits k) (vaultkernel-ledger k)
         (vaultkernel-policy k) (vaultkernel-live-dom-gens k) (vaultkernel-audit-ring k))))
 
-  ;; Check whether confined dom = 19 may perform ordinary egress to req-sink (1 LOCAL, 2 UI, 4 IPC, 8/16 NET).
+  ;; Check whether confined dom = 19 may perform ordinary egress to ONE canonical sink (1,2,4,8,16,32).
   (def vlt-k-dom19-egress-allowed-p ((k VaultKernel) (req-sink i64)) -> bool
-    (and (fx= (fxand (vaultkernel-dom19-sinks k) req-sink) req-sink)
-         (or (and (fx< (vaultkernel-dom19-hwm k) 3) (fx< (vaultkernel-dom19-fhwm k) 2))
-             (fx<= req-sink 2))))
+    (let ((valid-sink (or (fx= req-sink 1) (fx= req-sink 2) (fx= req-sink 4)
+                          (fx= req-sink 8) (fx= req-sink 16) (fx= req-sink 32)))
+          (hwm (vaultkernel-dom19-hwm k))
+          (fhwm (vaultkernel-dom19-fhwm k)))
+      (and valid-sink
+           (fx= (fxand (vaultkernel-dom19-sinks k) req-sink) req-sink)
+           (cond
+             ((or (fx>= hwm 3) (fx>= fhwm 3)) (fx<= req-sink 2))
+             ((or (fx= hwm 2) (fx= fhwm 2)) (fx<= req-sink 8))
+             (t t)))))
 
   ;; Authenticate one-way kernel trap svc-vault-ui-req (strictly caller-dom == 19 && live gen!).
   (def vlt-k-svc-vault-ui-req-ok ((k VaultKernel) (caller-dom i64) (caller-gen i64)) -> bool
