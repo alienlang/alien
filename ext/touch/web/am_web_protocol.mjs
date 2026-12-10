@@ -197,64 +197,15 @@ export const AM_CAP_NET = 8;
 export const AM_CAP_STORAGE = 16;
 export const AM_CAP_NATIVE = 32;
 
-export function amProfileValid(profile) {
-  return profile === AM_PROFILE_LEGACY_V1 || profile === AM_PROFILE_WAVE3_V1 || profile === AM_PROFILE_UI_V1;
-}
-
-export function amProfileViewCount(profile) {
-  if (profile === AM_PROFILE_UI_V1) return AM_VIEW_KIND_COUNT_UI;
-  if (profile === AM_PROFILE_LEGACY_V1 || profile === AM_PROFILE_WAVE3_V1) return AM_VIEW_KIND_COUNT;
-  return 0;
-}
-
-export function amProfileViewAdmitted(profile, kind) {
-  return Number.isInteger(kind) && kind >= 0 && kind < amProfileViewCount(profile);
-}
-
-export function amProfilePropI32Admitted(profile, propId) {
-  if (profile === AM_PROFILE_LEGACY_V1) return propId >= AM_PROP_BG_RGBA && propId <= AM_PROP_SCROLL_CONTENT_H;
-  if (profile === AM_PROFILE_WAVE3_V1) return propId >= AM_PROP_BG_RGBA && propId <= AM_PROP_A11Y_TRAITS;
-  if (profile === AM_PROFILE_UI_V1) return propId >= AM_PROP_BG_RGBA && propId <= AM_PROP_SHEET_DETENT;
-  return false;
-}
-
-export function amProfilePropStrAdmitted(profile, propId) {
-  if (profile === AM_PROFILE_LEGACY_V1) return propId >= AM_PROP_TEXT && propId <= AM_PROP_TEST_ID;
-  if (profile === AM_PROFILE_WAVE3_V1) return propId >= AM_PROP_TEXT && propId <= AM_PROP_IMAGE_PLACEHOLDER;
-  if (profile === AM_PROFILE_UI_V1) return propId >= AM_PROP_TEXT && propId <= AM_PROP_NATIVE_CONFIG;
-  return false;
-}
-
-export function amProfileEventAdmitted(profile, evKind) {
-  const legacy = evKind >= AM_EV_VIEWPORT && evKind <= AM_EV_EFFECT_RESULT;
-  if (profile === AM_PROFILE_LEGACY_V1) return legacy;
-  if (profile === AM_PROFILE_WAVE3_V1) return legacy || (evKind >= AM_EV_SWIPE && evKind <= AM_EV_DEEP_LINK);
-  if (profile === AM_PROFILE_UI_V1) return legacy || (evKind >= AM_EV_SWIPE && evKind <= AM_EV_NATIVE_EVENT);
-  return false;
-}
-
-export function amProfileEventBindable(profile, viewKind, evKind) {
-  if (!amProfileViewAdmitted(profile, viewKind)) return false;
-  const base = evKind >= AM_EV_TAP && evKind <= AM_EV_SCROLL;
-  const w3 = evKind === AM_EV_SWIPE || evKind === AM_EV_REFRESH;
-  const uig = evKind === AM_EV_PINCH || evKind === AM_EV_PAN || evKind === AM_EV_DOUBLE_TAP;
-  if (profile === AM_PROFILE_LEGACY_V1) return base;
-  if (profile === AM_PROFILE_WAVE3_V1) return base || w3;
-  if (profile === AM_PROFILE_UI_V1) return base || w3 || uig || (evKind === AM_EV_NATIVE_EVENT && viewKind === AM_VIEW_NATIVE);
-  return false;
-}
-
-export function amProfileEffectAdmitted(profile, effKind) {
-  if (profile === AM_PROFILE_LEGACY_V1 || profile === AM_PROFILE_WAVE3_V1) return effKind >= AM_EFF_TIMER && effKind <= AM_EFF_STORAGE;
-  if (profile === AM_PROFILE_UI_V1) return effKind >= AM_EFF_TIMER && effKind <= AM_EFF_NATIVE;
-  return false;
-}
-
-export function amProfileCapMask(profile) {
-  if (profile === AM_PROFILE_LEGACY_V1 || profile === AM_PROFILE_WAVE3_V1) return 0x1F;
-  if (profile === AM_PROFILE_UI_V1) return 0x3F;
-  return 0;
-}
+export function amProfileValid(p) { return p === AM_PROFILE_LEGACY_V1 || p === AM_PROFILE_WAVE3_V1 || p === AM_PROFILE_UI_V1; }
+export function amProfileViewCount(p) { return p === AM_PROFILE_UI_V1 ? AM_VIEW_KIND_COUNT_UI : p === AM_PROFILE_LEGACY_V1 || p === AM_PROFILE_WAVE3_V1 ? AM_VIEW_KIND_COUNT : 0; }
+export function amProfileViewAdmitted(p, k) { return Number.isInteger(k) && k >= 0 && k < amProfileViewCount(p); }
+export function amProfilePropI32Admitted(p, i) { return amProfileValid(p) && Number.isInteger(i) && i >= AM_PROP_BG_RGBA && i <= [AM_PROP_SCROLL_CONTENT_H, AM_PROP_A11Y_TRAITS, AM_PROP_SHEET_DETENT][p]; }
+export function amProfilePropStrAdmitted(p, i) { return amProfileValid(p) && Number.isInteger(i) && i >= AM_PROP_TEXT && i <= [AM_PROP_TEST_ID, AM_PROP_IMAGE_PLACEHOLDER, AM_PROP_NATIVE_CONFIG][p]; }
+export function amProfileEventAdmitted(p, e) { return amProfileValid(p) && Number.isInteger(e) && ((e >= AM_EV_VIEWPORT && e <= AM_EV_EFFECT_RESULT) || (p > 0 && e >= AM_EV_SWIPE && e <= (p === AM_PROFILE_UI_V1 ? AM_EV_NATIVE_EVENT : AM_EV_DEEP_LINK))); }
+export function amProfileEventBindable(p, k, e) { return amProfileViewAdmitted(p, k) && Number.isInteger(e) && ((e >= AM_EV_TAP && e <= AM_EV_SCROLL) || (p > 0 && (e === AM_EV_SWIPE || e === AM_EV_REFRESH)) || (p === AM_PROFILE_UI_V1 && ((e >= AM_EV_PINCH && e <= AM_EV_DOUBLE_TAP) || (e === AM_EV_NATIVE_EVENT && k === AM_VIEW_NATIVE)))); }
+export function amProfileEffectAdmitted(p, e) { return amProfileValid(p) && Number.isInteger(e) && e >= AM_EFF_TIMER && e <= (p === AM_PROFILE_UI_V1 ? AM_EFF_NATIVE : AM_EFF_STORAGE); }
+export function amProfileCapMask(p) { return p === AM_PROFILE_UI_V1 ? 0x3F : p === AM_PROFILE_LEGACY_V1 || p === AM_PROFILE_WAVE3_V1 ? 0x1F : 0; }
 
 export function amPropI32Default(propId) {
   switch (propId) {

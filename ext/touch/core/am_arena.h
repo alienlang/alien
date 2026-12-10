@@ -82,7 +82,15 @@ AM_OUT_LINK void *am_arena_alloc_raw(AmArena *a, size_t bytes) {
 #endif
 
 /* Allocates a headered object with payload_len payload bytes (zero-filled). */
-static inline AmObjHdr *am_arena_alloc_obj(AmArena *a, uint8_t kind_tag, uint32_t payload_len) {
+#if defined(AM_WASM_AOT_ONLY) && defined(AM_WASM_OUTLINE_HELPERS) && !defined(AM_WASM_OUTLINE_IMPL)
+AmObjHdr *am_arena_alloc_obj(AmArena *a, uint8_t kind_tag, uint32_t payload_len);
+#else
+#if defined(AM_WASM_AOT_ONLY) && defined(AM_WASM_OUTLINE_HELPERS)
+AM_OUT_LINK
+#else
+static inline
+#endif
+AmObjHdr *am_arena_alloc_obj(AmArena *a, uint8_t kind_tag, uint32_t payload_len) {
     size_t total = 8U + am_align8((size_t)payload_len);
     if (total > a->cap - a->used) {
         return NULL;
@@ -96,11 +104,20 @@ static inline AmObjHdr *am_arena_alloc_obj(AmArena *a, uint8_t kind_tag, uint32_
     am_memset((uint8_t *)h + 8, 0, am_align8((size_t)payload_len));
     return h;
 }
+#endif
 
 /* Allocates a headered object whose caller immediately initializes all payload_len bytes.
  * Only the 0..7 trailing 8-byte alignment pad bytes are zeroed so the arena remains
  * deterministic with zero redundant memset traffic. */
-static inline AmObjHdr *am_arena_alloc_obj_uninit(AmArena *a, uint8_t kind_tag, uint32_t payload_len) {
+#if defined(AM_WASM_AOT_ONLY) && defined(AM_WASM_OUTLINE_HELPERS) && !defined(AM_WASM_OUTLINE_IMPL)
+AmObjHdr *am_arena_alloc_obj_uninit(AmArena *a, uint8_t kind_tag, uint32_t payload_len);
+#else
+#if defined(AM_WASM_AOT_ONLY) && defined(AM_WASM_OUTLINE_HELPERS)
+AM_OUT_LINK
+#else
+static inline
+#endif
+AmObjHdr *am_arena_alloc_obj_uninit(AmArena *a, uint8_t kind_tag, uint32_t payload_len) {
     size_t aligned = am_align8((size_t)payload_len);
     size_t total = 8U + aligned;
     if (total > a->cap - a->used) {
@@ -118,6 +135,7 @@ static inline AmObjHdr *am_arena_alloc_obj_uninit(AmArena *a, uint8_t kind_tag, 
     }
     return h;
 }
+#endif
 
 static inline size_t am_obj_total_bytes(const AmObjHdr *h) {
     return 8U + am_align8((size_t)h->payload_len);
@@ -127,7 +145,15 @@ static inline size_t am_obj_total_bytes(const AmObjHdr *h) {
  * Provenance check (TOUCH 2.2): 8-byte aligned, header and payload fully
  * inside [base, base + used], header arena_id matches, and kind_tag matches.
  */
-static inline bool am_ptr_valid(const AmArena *a, const void *p, uint8_t kind_tag) {
+#if defined(AM_WASM_AOT_ONLY) && defined(AM_WASM_OUTLINE_HELPERS) && !defined(AM_WASM_OUTLINE_IMPL)
+bool am_ptr_valid(const AmArena *a, const void *p, uint8_t kind_tag);
+#else
+#if defined(AM_WASM_AOT_ONLY) && defined(AM_WASM_OUTLINE_HELPERS)
+AM_OUT_LINK
+#else
+static inline
+#endif
+bool am_ptr_valid(const AmArena *a, const void *p, uint8_t kind_tag) {
     if (((uintptr_t)p & 7U) != 0U) return false;
     if (!am_arena_contains(a, p, 8U)) return false;
     const AmObjHdr *h = (const AmObjHdr *)p;
@@ -135,6 +161,7 @@ static inline bool am_ptr_valid(const AmArena *a, const void *p, uint8_t kind_ta
     if (h->arena_id != a->arena_id) return false;
     return am_arena_contains(a, p, 8U + (size_t)h->payload_len);
 }
+#endif
 
 #ifdef __cplusplus
 }
