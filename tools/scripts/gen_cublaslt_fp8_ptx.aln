@@ -471,6 +471,111 @@
       "  ret;"
       "}"))
 
+  ;; Vectorized 1D grid-stride BF16 -> E4M3FN quantization kernel (8 elems/thread on sm_89+, scalar fallback).
+  (def- quant-bf16-head-lines () -> (list str)
+    '(""
+      ".visible .entry alien_fp8_quant_bf16_vec("
+      "    .param .u64 p_src,"
+      "    .param .u64 p_dst,"
+      "    .param .u64 p_scale,"
+      "    .param .s64 p_n"
+      ") {"
+      "  .reg .u64 src, dst, sc_p, n, nv, idx, stride, addr, off, t_al0, t_al1, t_al2;"
+      "  .reg .s64 s_t;"
+      "  .reg .u32 tx, bx, gdx, r0, r1, r2, r3, u0, u1, o0, o1;"
+      "  .reg .b16 h0, h1, h2, h3;"
+      "  .reg .f32 f0, f1, sc;"
+      "  .reg .pred p, p_sc;"
+      ""
+      "  ld.param.u64 src, [p_src];"
+      "  ld.param.u64 dst, [p_dst];"
+      "  ld.param.u64 sc_p, [p_scale];"
+      "  ld.param.s64 s_t, [p_n];"
+      "  max.s64 s_t, s_t, 0;"
+      "  mov.b64 n, s_t;"
+      "  setp.ne.u64 p_sc, sc_p, 0;"
+      "  mov.f32 sc, 0f3f800000;"
+      "  @p_sc ld.global.f32 sc, [sc_p];"
+      ""
+      "  mov.u32 tx, %tid.x;"
+      "  mov.u32 bx, %ctaid.x;"
+      "  mov.u32 gdx, %nctaid.x;"
+      "  cvt.u64.u32 idx, tx;"
+      "  mad.wide.u32 idx, bx, 256, idx;"
+      "  mul.wide.u32 stride, gdx, 256;"))
+
+  ;; Body of alien_fp8_quant_bf16_vec for sm_89+ (128-bit ld + cvt.e4m3x2 + 64-bit st) or sm_80 scalar fallback.
+  (def- quant-bf16-body-lines ((is-sm89 bool)) -> (list str)
+    (if is-sm89
+      '(""
+        "  and.b64 t_al0, src, 15;"
+        "  and.b64 t_al1, dst, 7;"
+        "  and.b64 t_al2, n, 7;"
+        "  or.b64 t_al0, t_al0, t_al1;"
+        "  or.b64 t_al0, t_al0, t_al2;"
+        "  setp.ne.u64 p, t_al0, 0;"
+        "  @p bra L_QBF_SCALAR;"
+        "  shr.b64 nv, n, 3;"
+        "L_QBF_VEC_LOOP:"
+        "  setp.lt.u64 p, idx, nv;"
+        "  @!p bra L_QBF_DONE;"
+        "  shl.b64 off, idx, 4;"
+        "  add.u64 addr, src, off;"
+        "  ld.global.v4.b32 {r0, r1, r2, r3}, [addr];"
+        "  shl.b32 u0, r0, 16; and.b32 u1, r0, 0xffff0000; mov.b32 f0, u0; mov.b32 f1, u1;"
+        "  @p_sc mul.rn.f32 f0, f0, sc; @p_sc mul.rn.f32 f1, f1, sc;"
+        "  cvt.rn.satfinite.e4m3x2.f32 h0, f1, f0;"
+        "  shl.b32 u0, r1, 16; and.b32 u1, r1, 0xffff0000; mov.b32 f0, u0; mov.b32 f1, u1;"
+        "  @p_sc mul.rn.f32 f0, f0, sc; @p_sc mul.rn.f32 f1, f1, sc;"
+        "  cvt.rn.satfinite.e4m3x2.f32 h1, f1, f0;"
+        "  shl.b32 u0, r2, 16; and.b32 u1, r2, 0xffff0000; mov.b32 f0, u0; mov.b32 f1, u1;"
+        "  @p_sc mul.rn.f32 f0, f0, sc; @p_sc mul.rn.f32 f1, f1, sc;"
+        "  cvt.rn.satfinite.e4m3x2.f32 h2, f1, f0;"
+        "  shl.b32 u0, r3, 16; and.b32 u1, r3, 0xffff0000; mov.b32 f0, u0; mov.b32 f1, u1;"
+        "  @p_sc mul.rn.f32 f0, f0, sc; @p_sc mul.rn.f32 f1, f1, sc;"
+        "  cvt.rn.satfinite.e4m3x2.f32 h3, f1, f0;"
+        "  mov.b32 o0, {h0, h1};"
+        "  mov.b32 o1, {h2, h3};"
+        "  shl.b64 off, idx, 3;"
+        "  add.u64 addr, dst, off;"
+        "  st.global.v2.b32 [addr], {o0, o1};"
+        "  add.u64 idx, idx, stride;"
+        "  bra L_QBF_VEC_LOOP;"
+        "L_QBF_SCALAR:"
+        "  setp.lt.u64 p, idx, n;"
+        "  @!p bra L_QBF_DONE;"
+        "  shl.b64 off, idx, 1;"
+        "  add.u64 addr, src, off;"
+        "  ld.global.u16 h0, [addr];"
+        "  cvt.u32.u16 u0, h0; shl.b32 u0, u0, 16; mov.b32 f0, u0;"
+        "  @p_sc mul.rn.f32 f0, f0, sc;"
+        "  cvt.rn.satfinite.e4m3x2.f32 h0, f0, f0;"
+        "  cvt.u32.u16 o0, h0;"
+        "  add.u64 addr, dst, idx;"
+        "  st.global.u8 [addr], o0;"
+        "  add.u64 idx, idx, stride;"
+        "  bra L_QBF_SCALAR;"
+        "L_QBF_DONE:"
+        "  ret;"
+        "}")
+      '(""
+        "L_QBF_SCALAR:"
+        "  setp.lt.u64 p, idx, n;"
+        "  @!p bra L_QBF_DONE;"
+        "  shl.b64 off, idx, 1;"
+        "  add.u64 addr, src, off;"
+        "  ld.global.u16 h0, [addr];"
+        "  cvt.u32.u16 u0, h0; shl.b32 u0, u0, 16; mov.b32 f0, u0;"
+        "  @p_sc mul.rn.f32 f0, f0, sc;"
+        "  call (o0), _sw_f32_to_e4m3, (f0);"
+        "  add.u64 addr, dst, idx;"
+        "  st.global.u8 [addr], o0;"
+        "  add.u64 idx, idx, stride;"
+        "  bra L_QBF_SCALAR;"
+        "L_QBF_DONE:"
+        "  ret;"
+        "}")))
+
   ;; Fused post-epilogue PTX kernel header, parameter loads, and scale preloads.
   (def- post-epilogue-head-lines () -> (list str)
     '(""
@@ -771,6 +876,8 @@
                         (store-typed-func-lines)
                         (transpose-kernel-lines)
                         (dequant-kernel-lines)
+                        (quant-bf16-head-lines)
+                        (quant-bf16-body-lines is-sm89)
                         (post-epilogue-head-lines)
                         (post-epilogue-loop-lines)
                         (post-epilogue-reduce-lines)))
