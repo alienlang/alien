@@ -1,4 +1,4 @@
-// [Alien pure view (ts) | 262 fns, 0 structs | 2 effectful]
+// [Alien pure view (ts) | 263 fns, 0 structs | 2 effectful]
 // integer model: every Alien integer is a BigInt (123n; exact, arbitrary precision); f64 values are Numbers;
 // mixing the two throws TypeError as in Alien. String(x) prints an integer without the n suffix.
 // Alien semantics helpers used below
@@ -2640,14 +2640,31 @@ export function xaBeWasmHostReturnBody(mc: unknown): unknown {
   return xaBeWasmAsm(null, callFn("rt_wasm_sync_memlim", mc), xaBeWasmRestoreImpRec(mc), lget(0n), mem(41n, 3n, 40n), op(167n), gset(xaBeWasmGAct()), lget(0n), mem(41n, 3n, 0n), gset(xaBeWasmGImpRec()), lget(0n), op(173n), i64(xaBeWasmHostRecSize()), op(124n), gset(xaBeWasmGSsp()));
 }
 
+/** Poison any busy R1 library handles (TC+73704 != 0) when the module links rt_ffi_handle_poison_busy. */
+export function xaBeWasmPoisonBusyHandles(mc: unknown, acc: unknown): unknown {
+  const info = xaBeWasmFnInfo("rt_ffi_handle_poison_busy", mc);
+  if ((info === null)) {
+    return acc;
+  } else {
+    const __th_1 = acc;
+    const __th_2 = xaObjWasmI32Const(al_wrap((xaBeWasmTcBase() + 73704n)), __th_1);
+    const __th_3 = xaObjWasmMem(41n, 3n, 0n, __th_2);
+    const __th_4 = xaObjWasmI64Const(0n, __th_3);
+    const __th_5 = xaObjWasmOp(82n, __th_4);
+    const __th_6 = xaObjWasmIf(64n, __th_5);
+    const __th_7 = xaObjWasmCall(nth(0n, info), __th_6);
+    return xaObjWasmEnd(__th_7);
+  }
+}
+
 /**
  * Body of rt_wasm_reset_state, run when a host entry finds the in-wasm flag still set (an uncatchable trap killed the
  * previous activation): with no suspended host import return to the idle baseline, else roll back to the innermost
- * import record, whose caller may still be live. Clears the flag.
+ * import record, whose caller may still be live. Poisons any busy R1 handles and clears the flag.
  */
 export function xaBeWasmResetStateBody(mc: unknown): unknown {
   const zero = xaObjWasmI64Const(0n, null);
-  return xaBeWasmAsm(null, gget(xaBeWasmGImpRec()), op(80n), if_(64n), i64(xaBeWasmShadowHi(mc)), gset(xaBeWasmGSsp()), i64(0n), gset(xaBeWasmGFp()), xaBeWasmUnwindArenaTo(zero, mc), xaBeWasmUnwindFfiTo(zero, mc), xaBeWasmSetCstrTop(zero), else_(), xaBeWasmRestoreImpRec(mc), end(), i32(0n), gset(xaBeWasmGAct()));
+  return xaBeWasmAsm(null, gget(xaBeWasmGImpRec()), op(80n), if_(64n), i64(xaBeWasmShadowHi(mc)), gset(xaBeWasmGSsp()), i64(0n), gset(xaBeWasmGFp()), xaBeWasmUnwindArenaTo(zero, mc), xaBeWasmUnwindFfiTo(zero, mc), xaBeWasmSetCstrTop(zero), else_(), xaBeWasmRestoreImpRec(mc), end(), xaBeWasmPoisonBusyHandles(mc), i32(0n), gset(xaBeWasmGAct()));
 }
 
 /** Root a variadic tail handoff before calling code that can allocate or enter another closure. */
@@ -3454,7 +3471,7 @@ export function xaBeWasmHelperGuard(sv: unknown, bt: unknown, body: unknown, dfl
   if (al_truthy(xaBeWasmO(mc, "no-eh"))) {
     return xaBeWasmAsm(null, xaBeWasmEnter(mc), xaBeWasmSaveState(sv), xaBeWasmAccAppend(body), xaBeWasmRestoreState(sv, mc), xaBeWasmLeave());
   } else {
-    return xaBeWasmAsm(null, xaBeWasmEnter(mc), xaBeWasmSaveState(sv), try_(bt), xaBeWasmAccAppend(body), catch_(xaBeWasmExitTag()), xaBeWasmAccAppend(dflt), catchAll(), xaBeWasmRestoreState(sv, mc), xaBeWasmLeave(), rethrow(0n), end(), xaBeWasmRestoreState(sv, mc), xaBeWasmLeave());
+    return xaBeWasmAsm(null, xaBeWasmEnter(mc), xaBeWasmSaveState(sv), try_(bt), xaBeWasmAccAppend(body), catch_(xaBeWasmExitTag()), xaBeWasmPoisonBusyHandles(mc), xaBeWasmAccAppend(dflt), catchAll(), xaBeWasmPoisonBusyHandles(mc), xaBeWasmRestoreState(sv, mc), xaBeWasmLeave(), rethrow(0n), end(), xaBeWasmRestoreState(sv, mc), xaBeWasmLeave());
   }
 }
 
@@ -4101,7 +4118,8 @@ export function xaBeWasmCompileModOpts(cmod: unknown, lmod: unknown, topFn: unkn
   const wasi = xaTgtWasiP(td);
   const hasFfi = (al_bool((!(exps === null))) || al_bool((!(exts === null))));
   const lmod1 = (al_truthy(shakeP) ? xaBeWasmShakeUserLmod(lmod, cmod, topFn, fnLblMap, libP, exps) : lmod);
-  const lmod2 = xaBeWasmSpecPrintMod(lmod1, dataMap);
+  const lmod2a = xaBeWasmSpecPrintMod(lmod1, dataMap);
+  const lmod2 = xaBeWasmSpecF64Mod(lmod2a, cmod);
   const bcloTbl = xaAirRtBcloTable();
   const bcloRefs0 = xaAirRtCollectBcloRefs(lmod2, cmod);
   const bcloFlbls = xaBeA64CollectBcloFlbls(bcloRefs0, bcloTbl, null);

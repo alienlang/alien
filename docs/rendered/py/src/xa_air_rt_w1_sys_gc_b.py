@@ -3880,6 +3880,46 @@ def xa_air_rt_w1s_gc_arena_routines_b_part_05():
             [
                 sym("let"),
                 [
+                    [
+                        sym("hmask"),
+                        sym("i64"),
+                        [sym("load"), sym("i64"), [sym("i64->ptr"), [sym("+"), sym("tc"), 73696]], 0]
+                    ]
+                ],
+                [
+                    sym("if"),
+                    [sym("!="), sym("hmask"), 0],
+                    [
+                        sym("let"),
+                        [[sym("hi"), sym("i64"), 0]],
+                        [
+                            sym("while"),
+                            [sym("<"), sym("hi"), 62],
+                            [
+                                sym("if"),
+                                [sym("!="), [sym("and"), [sym("shr"), sym("hmask"), sym("hi")], 1], 0],
+                                [
+                                    sym("let"),
+                                    [[sym("hslot"), sym("i64"), [sym("+"), [sym("+"), sym("tc"), 72704], [sym("shl"), sym("hi"), 4]]]],
+                                    [
+                                        sym("call-void"),
+                                        "rt_w1s_gc_scan_range_minor",
+                                        sym("hslot"),
+                                        [sym("+"), sym("hslot"), 8],
+                                        sym("ns"),
+                                        sym("nsz"),
+                                        sym("to_slot")
+                                    ]
+                                ]
+                            ],
+                            [sym("set!"), sym("hi"), [sym("+"), sym("hi"), 1]]
+                        ]
+                    ]
+                ]
+            ],
+            [
+                sym("let"),
+                [
                     [sym("rcnt"), sym("i64"), [sym("tc-load"), sym("remset-count")]],
                     [sym("rbuf"), sym("i64"), [sym("tc-load"), sym("remset-buf")]],
                     [sym("ri"), sym("i64"), 0]
@@ -4665,6 +4705,49 @@ def xa_air_rt_w1s_gc_arena_routines_b_part_07():
                                 ]
                             ],
                             [sym("set!"), sym("ri"), [sym("+"), sym("ri"), 1]]
+                        ]
+                    ]
+                ]
+            ],
+            [
+                sym("let"),
+                [
+                    [
+                        sym("hmask"),
+                        sym("i64"),
+                        [sym("load"), sym("i64"), [sym("i64->ptr"), [sym("+"), sym("tc"), 73696]], 0]
+                    ]
+                ],
+                [
+                    sym("if"),
+                    [sym("!="), sym("hmask"), 0],
+                    [
+                        sym("let"),
+                        [[sym("hi"), sym("i64"), 0]],
+                        [
+                            sym("while"),
+                            [sym("<"), sym("hi"), 62],
+                            [
+                                sym("if"),
+                                [sym("!="), [sym("and"), [sym("shr"), sym("hmask"), sym("hi")], 1], 0],
+                                [
+                                    sym("let"),
+                                    [[sym("hslot"), sym("i64"), [sym("+"), [sym("+"), sym("tc"), 72704], [sym("shl"), sym("hi"), 4]]]],
+                                    [
+                                        sym("call-void"),
+                                        "rt_w1s_gc_scan_range_2gen",
+                                        sym("hslot"),
+                                        [sym("+"), sym("hslot"), 8],
+                                        sym("ns"),
+                                        sym("ne"),
+                                        sym("os"),
+                                        sym("oe"),
+                                        sym("to_slot"),
+                                        sym("is_maj")
+                                    ]
+                                ]
+                            ],
+                            [sym("set!"), sym("hi"), [sym("+"), sym("hi"), 1]]
                         ]
                     ]
                 ]
@@ -6246,6 +6329,38 @@ def xa_air_rt_w1s_gc_arena_routines_b_part_13():
                             sym("if"),
                             [sym("u<"), sym("mg_s"), sym("mg_e")],
                             [sym("call-void"), "rt_w1s_fwd_range", sym("mg_s"), sym("mg_e")]
+                        ]
+                    ]
+                ],
+                [
+                    sym("let"),
+                    [
+                        [
+                            sym("hmask"),
+                            sym("i64"),
+                            [sym("load"), sym("i64"), [sym("i64->ptr"), [sym("+"), sym("tc"), 73696]], 0]
+                        ]
+                    ],
+                    [
+                        sym("if"),
+                        [sym("!="), sym("hmask"), 0],
+                        [
+                            sym("let"),
+                            [[sym("hi"), sym("i64"), 0]],
+                            [
+                                sym("while"),
+                                [sym("<"), sym("hi"), 62],
+                                [
+                                    sym("if"),
+                                    [sym("!="), [sym("and"), [sym("shr"), sym("hmask"), sym("hi")], 1], 0],
+                                    [
+                                        sym("let"),
+                                        [[sym("hslot"), sym("i64"), [sym("+"), [sym("+"), sym("tc"), 72704], [sym("shl"), sym("hi"), 4]]]],
+                                        [sym("call-void"), "rt_w1s_fwd_range", sym("hslot"), [sym("+"), sym("hslot"), 8]]
+                                    ]
+                                ],
+                                [sym("set!"), sym("hi"), [sym("+"), sym("hi"), 1]]
+                            ]
                         ]
                     ]
                 ],

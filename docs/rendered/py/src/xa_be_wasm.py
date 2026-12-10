@@ -1,4 +1,4 @@
-# [Alien pure view (python) | 262 fns, 0 structs | 2 effectful]
+# [Alien pure view (python) | 263 fns, 0 structs | 2 effectful]
 from __future__ import annotations
 from typing import Annotated
 # Alien semantics helpers used below
@@ -2312,12 +2312,27 @@ def xa_be_wasm_restore_imp_rec(mc, acc):
 def xa_be_wasm_host_return_body(mc):
     return xa_be_wasm_asm(None, call_fn("rt_wasm_sync_memlim", mc), xa_be_wasm_restore_imp_rec(mc), lget(0), mem(41, 3, 40), op(167), gset(xa_be_wasm_g_act()), lget(0), mem(41, 3, 0), gset(xa_be_wasm_g_imp_rec()), lget(0), op(173), i64(xa_be_wasm_host_rec_size()), op(124), gset(xa_be_wasm_g_ssp()))
 
+# Poison any busy R1 library handles (TC+73704 != 0) when the module links rt_ffi_handle_poison_busy.
+def xa_be_wasm_poison_busy_handles(mc, acc):
+    info = xa_be_wasm_fn_info("rt_ffi_handle_poison_busy", mc)
+    if (info is None):
+        return acc
+    else:
+        __th_1 = acc
+        __th_2 = xa_obj_wasm_i32_const(al_wrap((xa_be_wasm_tc_base() + 73704)), __th_1)
+        __th_3 = xa_obj_wasm_mem(41, 3, 0, __th_2)
+        __th_4 = xa_obj_wasm_i64_const(0, __th_3)
+        __th_5 = xa_obj_wasm_op(82, __th_4)
+        __th_6 = xa_obj_wasm_if(64, __th_5)
+        __th_7 = xa_obj_wasm_call(nth(0, info), __th_6)
+        return xa_obj_wasm_end(__th_7)
+
 # Body of rt_wasm_reset_state, run when a host entry finds the in-wasm flag still set (an uncatchable trap killed the
 # previous activation): with no suspended host import return to the idle baseline, else roll back to the innermost
-# import record, whose caller may still be live. Clears the flag.
+# import record, whose caller may still be live. Poisons any busy R1 handles and clears the flag.
 def xa_be_wasm_reset_state_body(mc):
     zero = xa_obj_wasm_i64_const(0, None)
-    return xa_be_wasm_asm(None, gget(xa_be_wasm_g_imp_rec()), op(80), if_(64), i64(xa_be_wasm_shadow_hi(mc)), gset(xa_be_wasm_g_ssp()), i64(0), gset(xa_be_wasm_g_fp()), xa_be_wasm_unwind_arena_to(zero, mc), xa_be_wasm_unwind_ffi_to(zero, mc), xa_be_wasm_set_cstr_top(zero), else_(), xa_be_wasm_restore_imp_rec(mc), end(), i32(0), gset(xa_be_wasm_g_act()))
+    return xa_be_wasm_asm(None, gget(xa_be_wasm_g_imp_rec()), op(80), if_(64), i64(xa_be_wasm_shadow_hi(mc)), gset(xa_be_wasm_g_ssp()), i64(0), gset(xa_be_wasm_g_fp()), xa_be_wasm_unwind_arena_to(zero, mc), xa_be_wasm_unwind_ffi_to(zero, mc), xa_be_wasm_set_cstr_top(zero), else_(), xa_be_wasm_restore_imp_rec(mc), end(), xa_be_wasm_poison_busy_handles(mc), i32(0), gset(xa_be_wasm_g_act()))
 
 # Root a variadic tail handoff before calling code that can allocate or enter another closure.
 def xa_be_wasm_thunk_var(info, rvt, mc, acc):
@@ -3059,7 +3074,7 @@ def xa_be_wasm_helper_guard(sv, bt, body, dflt, mc):
     if al_truthy(xa_be_wasm_o(mc, "no-eh")):
         return xa_be_wasm_asm(None, xa_be_wasm_enter(mc), xa_be_wasm_save_state(sv), xa_be_wasm_acc_append(body), xa_be_wasm_restore_state(sv, mc), xa_be_wasm_leave())
     else:
-        return xa_be_wasm_asm(None, xa_be_wasm_enter(mc), xa_be_wasm_save_state(sv), try_(bt), xa_be_wasm_acc_append(body), catch(xa_be_wasm_exit_tag()), xa_be_wasm_acc_append(dflt), catch_all(), xa_be_wasm_restore_state(sv, mc), xa_be_wasm_leave(), rethrow(0), end(), xa_be_wasm_restore_state(sv, mc), xa_be_wasm_leave())
+        return xa_be_wasm_asm(None, xa_be_wasm_enter(mc), xa_be_wasm_save_state(sv), try_(bt), xa_be_wasm_acc_append(body), catch(xa_be_wasm_exit_tag()), xa_be_wasm_poison_busy_handles(mc), xa_be_wasm_acc_append(dflt), catch_all(), xa_be_wasm_poison_busy_handles(mc), xa_be_wasm_restore_state(sv, mc), xa_be_wasm_leave(), rethrow(0), end(), xa_be_wasm_restore_state(sv, mc), xa_be_wasm_leave())
 
 # Leave through the exit tag, or trap with `unreachable` under --wasm-no-eh (which emits no exception handling).
 def xa_be_wasm_exit_throw(mc, acc):
@@ -3632,7 +3647,8 @@ def xa_be_wasm_compile_mod_opts(cmod, lmod, top_fn, fn_lbl_map, data_map, lib_p,
         if al_truthy(shake_p)
         else lmod
     )
-    lmod2 = xa_be_wasm_spec_print_mod(lmod1, data_map)
+    lmod2a = xa_be_wasm_spec_print_mod(lmod1, data_map)
+    lmod2 = xa_be_wasm_spec_f64_mod(lmod2a, cmod)
     bclo_tbl = xa_air_rt_bclo_table()
     bclo_refs0 = xa_air_rt_collect_bclo_refs(lmod2, cmod)
     bclo_flbls = xa_be_a64_collect_bclo_flbls(bclo_refs0, bclo_tbl, None)

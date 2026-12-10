@@ -1,4 +1,4 @@
-% [Alien pure view (erlang) | 18 fns, 0 structs | 0 effectful]
+% [Alien pure view (erlang) | 20 fns, 0 structs | 0 effectful]
 -module(alien_mod).
 -export([xa_air_rt_pal_lib_routines/0, xa_air_rt_pal_fs_routines/0]).
 
@@ -381,6 +381,23 @@ xa_air_rt_pal_lib_thread_contexts() ->
             nil,
             [attrs, noguard, 'no-tc'],
             ['if', ['==', tc, 0], [ret]],
+            [store, i64, ['i64->ptr', ['+', tc, 73696]], 0, 0],
+            [store, i64, ['i64->ptr', ['+', tc, 73704]], 0, 0],
+            [
+                'let',
+                [[hi, i64, 0]],
+                [
+                    while,
+                    ['<', hi, 62],
+                    [
+                        'let',
+                        [[sb, i64, ['+', ['+', tc, 72704], [shl, hi, 4]]]],
+                        [store, i64, ['i64->ptr', sb], 0, 7],
+                        [store, i64, ['i64->ptr', sb], 8, 0]
+                    ],
+                    ['set!', hi, ['+', hi, 1]]
+                ]
+            ],
             [
                 'if',
                 ['!=', [load, i64, ['i64->ptr', ['+', tc, 70048]], 0], 0],
@@ -1036,7 +1053,9 @@ xa_air_rt_pal_lib_detach_and_stop_check() ->
                             [
                                 'or',
                                 ['!=', [load, i64, ['i64->ptr', ['+', tc, 70040]], 0], 0],
-                                ['!=', [load, i64, ['i64->ptr', ['+', tc, 70072]], 0], 0]
+                                ['!=', [load, i64, ['i64->ptr', ['+', tc, 70072]], 0], 0],
+                                ['!=', [load, i64, ['i64->ptr', ['+', tc, 73696]], 0], 0],
+                                ['!=', [load, i64, ['i64->ptr', ['+', tc, 73704]], 0], 0]
                             ],
                             [progn, ['call-void', "rt_lib_lock_release"], [ret, -1]]
                         ],
@@ -2139,19 +2158,565 @@ xa_air_rt_pal_lib_shutdown_and_error() ->
         ]
     ].
 
+%% Per-thread GC-rooted R1 library handle table: 62 slots at TC+72704..73695 (16B each: val @+0, meta @+8),
+%% 64-bit live-slot bitmask at TC+73696, and 64-bit busy-slot bitmask at TC+73704.
+%% Fail-closed on Tier-1 sandboxes (sandbox == 2), par-pool workers (non-main == 2), and ACR green actors (TC+122888 != 0).
+% local
+xa_air_rt_pal_ffi_handles_rw() ->
+    [
+        [
+            routine,
+            "rt_ffi_handle_bad_thread",
+            nil,
+            '->',
+            [val],
+            [attrs, noguard],
+            ['call-void', "rt_ffi_trap_msg", [data, "rt_d_ffi_handle_thread"]],
+            [ret, [nil]]
+        ],
+        [
+            routine,
+            "rt_ffi_handle_poison_busy",
+            nil,
+            '->',
+            nil,
+            [attrs, noguard],
+            [
+                'let*',
+                [[tc, i64, ['tc-load', base]], [bm, i64, [load, i64, ['i64->ptr', ['+', tc, 73704]], 0]]],
+                ['if', ['==', bm, 0], [ret]],
+                [store, i64, ['i64->ptr', ['+', tc, 73704]], 0, 0],
+                [
+                    'let',
+                    [[lm, i64, [load, i64, ['i64->ptr', ['+', tc, 73696]], 0]], [i, i64, 0]],
+                    [
+                        while,
+                        ['<', i, 62],
+                        [
+                            'if',
+                            ['!=', ['and', bm, [shl, 1, i]], 0],
+                            [
+                                'let*',
+                                [[sb, i64, ['+', ['+', tc, 72704], [shl, i, 4]]], [meta, i64, [load, i64, ['i64->ptr', sb], 8]]],
+                                [store, val, ['i64->ptr', sb], 0, [nil]],
+                                [store, i64, ['i64->ptr', sb], 8, ['or', ['and', meta, -5], 2]],
+                                ['set!', lm, ['and', lm, ['xor', [shl, 1, i], -1]]]
+                            ]
+                        ],
+                        ['set!', i, ['+', i, 1]]
+                    ],
+                    [store, i64, ['i64->ptr', ['+', tc, 73696]], 0, lm]
+                ]
+            ]
+        ],
+        [
+            routine,
+            "rt_ffi_handle_new",
+            [[v, val]],
+            '->',
+            [val],
+            [attrs, noguard],
+            ['if', ['==', ['tc-load', sandbox], 2], [tailcall, "rt_ffi_sb_cap_val"]],
+            [
+                'let',
+                [[tc, i64, ['tc-load', base]]],
+                [
+                    'if',
+                    [
+                        'or',
+                        ['==', ['tc-load', 'non-main'], 2],
+                        ['!=', [load, i64, ['i64->ptr', ['+', tc, 122888]], 0], 0]
+                    ],
+                    [tailcall, "rt_ffi_handle_bad_thread"]
+                ],
+                [
+                    'let',
+                    [[base, i64, ['+', tc, 72704]], [i, i64, 0]],
+                    [
+                        while,
+                        ['<', i, 62],
+                        [
+                            'let*',
+                            [[sb, i64, ['+', base, [shl, i, 4]]], [meta, i64, [load, i64, ['i64->ptr', sb], 8]]],
+                            [
+                                'if',
+                                ['==', ['and', meta, 1], 0],
+                                [
+                                    'let*',
+                                    [
+                                        [raw_g, i64, ['+', [xadd, i64, ['i64->ptr', ['sym-addr', "rt_ffi_handle_next_gen"]], 0, 1], 1]],
+                                        [ng0, i64, ['and', raw_g, 281474976710655]],
+                                        [ng, i64, ['if', ['==', ng0, 0], 1, ng0]],
+                                        [depth, i64, ['tc-load', 'arena-depth']]
+                                    ],
+                                    [
+                                        'if',
+                                        ['>', depth, 0],
+                                        [
+                                            'let',
+                                            [[arr, i64, ['+', tc, 63424]], [ai, i64, 0]],
+                                            [
+                                                while,
+                                                ['<', ai, depth],
+                                                [
+                                                    'let',
+                                                    [[ent, i64, ['+', arr, [shl, ai, 5]]]],
+                                                    [store, i64, ['i64->ptr', ent], 16, ['or', [load, i64, ['i64->ptr', ent], 16], 1]]
+                                                ],
+                                                ['set!', ai, ['+', ai, 1]]
+                                            ]
+                                        ]
+                                    ],
+                                    [store, val, ['i64->ptr', sb], 0, v],
+                                    [store, i64, ['i64->ptr', sb], 8, ['or', [shl, ng, 8], 1]],
+                                    [
+                                        store,
+                                        i64,
+                                        ['i64->ptr', ['+', tc, 73696]],
+                                        0,
+                                        ['or', [load, i64, ['i64->ptr', ['+', tc, 73696]], 0], [shl, 1, i]]
+                                    ],
+                                    [ret, ['fix-word', [shl, ['or', [shl, ng, 8], ['+', i, 1]], 3]]]
+                                ]
+                            ]
+                        ],
+                        ['set!', i, ['+', i, 1]]
+                    ],
+                    [ret, ['fix-word', 0]]
+                ]
+            ]
+        ],
+        [
+            routine,
+            "rt_ffi_handle_get",
+            [[h, val]],
+            '->',
+            [val],
+            [attrs, noguard],
+            ['if', ['==', ['tc-load', sandbox], 2], [tailcall, "rt_ffi_sb_cap_val"]],
+            [
+                'let',
+                [[tc, i64, ['tc-load', base]]],
+                [
+                    'if',
+                    [
+                        'or',
+                        ['==', ['tc-load', 'non-main'], 2],
+                        ['!=', [load, i64, ['i64->ptr', ['+', tc, 122888]], 0], 0]
+                    ],
+                    [tailcall, "rt_ffi_handle_bad_thread"]
+                ],
+                [
+                    'let',
+                    [[hw, i64, ['val->i64', h]]],
+                    ['if', ['!=', ['and', hw, 7], 0], [ret, [nil]]],
+                    [
+                        'let*',
+                        [[tok, i64, [sar, hw, 3]], [slot, i64, ['-', ['and', tok, 255], 1]], [wgen, i64, [shr, tok, 8]]],
+                        ['if', ['or', ['<=', tok, 0], ['<', slot, 0], ['>=', slot, 62], ['==', wgen, 0]], [ret, [nil]]],
+                        [
+                            'let*',
+                            [[sb, i64, ['+', ['+', tc, 72704], [shl, slot, 4]]], [meta, i64, [load, i64, ['i64->ptr', sb], 8]]],
+                            [
+                                'if',
+                                ['or', ['!=', ['and', meta, 7], 1], ['!=', ['and', [shr, meta, 8], 281474976710655], wgen]],
+                                [ret, [nil]]
+                            ],
+                            [ret, [load, val, ['i64->ptr', sb], 0]]
+                        ]
+                    ]
+                ]
+            ]
+        ],
+        [
+            routine,
+            "rt_ffi_handle_set",
+            [[h, val], [v, val]],
+            '->',
+            [val],
+            [attrs, noguard],
+            ['if', ['==', ['tc-load', sandbox], 2], [tailcall, "rt_ffi_sb_cap_val"]],
+            [
+                'let',
+                [[tc, i64, ['tc-load', base]]],
+                [
+                    'if',
+                    [
+                        'or',
+                        ['==', ['tc-load', 'non-main'], 2],
+                        ['!=', [load, i64, ['i64->ptr', ['+', tc, 122888]], 0], 0]
+                    ],
+                    [tailcall, "rt_ffi_handle_bad_thread"]
+                ],
+                [
+                    'let',
+                    [[hw, i64, ['val->i64', h]]],
+                    ['if', ['!=', ['and', hw, 7], 0], [ret, ['fix-word', 0]]],
+                    [
+                        'let*',
+                        [[tok, i64, [sar, hw, 3]], [slot, i64, ['-', ['and', tok, 255], 1]], [wgen, i64, [shr, tok, 8]]],
+                        [
+                            'if',
+                            ['or', ['<=', tok, 0], ['<', slot, 0], ['>=', slot, 62], ['==', wgen, 0]],
+                            [ret, ['fix-word', 0]]
+                        ],
+                        [
+                            'let*',
+                            [[sb, i64, ['+', ['+', tc, 72704], [shl, slot, 4]]], [meta, i64, [load, i64, ['i64->ptr', sb], 8]]],
+                            [
+                                'if',
+                                ['or', ['!=', ['and', meta, 7], 1], ['!=', ['and', [shr, meta, 8], 281474976710655], wgen]],
+                                [ret, ['fix-word', 0]]
+                            ],
+                            [
+                                'let',
+                                [[depth, i64, ['tc-load', 'arena-depth']]],
+                                [
+                                    'if',
+                                    ['>', depth, 0],
+                                    [
+                                        'let',
+                                        [[arr, i64, ['+', tc, 63424]], [ai, i64, 0]],
+                                        [
+                                            while,
+                                            ['<', ai, depth],
+                                            [
+                                                'let',
+                                                [[ent, i64, ['+', arr, [shl, ai, 5]]]],
+                                                [store, i64, ['i64->ptr', ent], 16, ['or', [load, i64, ['i64->ptr', ent], 16], 1]]
+                                            ],
+                                            ['set!', ai, ['+', ai, 1]]
+                                        ]
+                                    ]
+                                ]
+                            ],
+                            [store, val, ['i64->ptr', sb], 0, v],
+                            [ret, ['fix-word', 8]]
+                        ]
+                    ]
+                ]
+            ]
+        ]
+    ].
+
+%% Per-thread R1 library handle busy-transition, poison, free, and status-query primitives.
+% local
+xa_air_rt_pal_ffi_handles_ctl() ->
+    [
+        [
+            routine,
+            "rt_ffi_handle_take",
+            [[h, val]],
+            '->',
+            [val],
+            [attrs, noguard],
+            ['if', ['==', ['tc-load', sandbox], 2], [tailcall, "rt_ffi_sb_cap_val"]],
+            [
+                'let',
+                [[tc, i64, ['tc-load', base]]],
+                [
+                    'if',
+                    [
+                        'or',
+                        ['==', ['tc-load', 'non-main'], 2],
+                        ['!=', [load, i64, ['i64->ptr', ['+', tc, 122888]], 0], 0]
+                    ],
+                    [tailcall, "rt_ffi_handle_bad_thread"]
+                ],
+                [
+                    'let',
+                    [[hw, i64, ['val->i64', h]]],
+                    ['if', ['!=', ['and', hw, 7], 0], [ret, [nil]]],
+                    [
+                        'let*',
+                        [[tok, i64, [sar, hw, 3]], [slot, i64, ['-', ['and', tok, 255], 1]], [wgen, i64, [shr, tok, 8]]],
+                        ['if', ['or', ['<=', tok, 0], ['<', slot, 0], ['>=', slot, 62], ['==', wgen, 0]], [ret, [nil]]],
+                        [
+                            'let*',
+                            [[sb, i64, ['+', ['+', tc, 72704], [shl, slot, 4]]], [meta, i64, [load, i64, ['i64->ptr', sb], 8]]],
+                            [
+                                'if',
+                                ['or', ['!=', ['and', meta, 7], 1], ['!=', ['and', [shr, meta, 8], 281474976710655], wgen]],
+                                [ret, [nil]]
+                            ],
+                            [store, i64, ['i64->ptr', sb], 8, ['or', meta, 4]],
+                            [
+                                store,
+                                i64,
+                                ['i64->ptr', ['+', tc, 73704]],
+                                0,
+                                ['or', [load, i64, ['i64->ptr', ['+', tc, 73704]], 0], [shl, 1, slot]]
+                            ],
+                            [ret, [load, val, ['i64->ptr', sb], 0]]
+                        ]
+                    ]
+                ]
+            ]
+        ],
+        [
+            routine,
+            "rt_ffi_handle_put",
+            [[h, val], [v, val]],
+            '->',
+            [val],
+            [attrs, noguard],
+            ['if', ['==', ['tc-load', sandbox], 2], [tailcall, "rt_ffi_sb_cap_val"]],
+            [
+                'let',
+                [[tc, i64, ['tc-load', base]]],
+                [
+                    'if',
+                    [
+                        'or',
+                        ['==', ['tc-load', 'non-main'], 2],
+                        ['!=', [load, i64, ['i64->ptr', ['+', tc, 122888]], 0], 0]
+                    ],
+                    [tailcall, "rt_ffi_handle_bad_thread"]
+                ],
+                [
+                    'let',
+                    [[hw, i64, ['val->i64', h]]],
+                    ['if', ['!=', ['and', hw, 7], 0], [ret, ['fix-word', 0]]],
+                    [
+                        'let*',
+                        [[tok, i64, [sar, hw, 3]], [slot, i64, ['-', ['and', tok, 255], 1]], [wgen, i64, [shr, tok, 8]]],
+                        [
+                            'if',
+                            ['or', ['<=', tok, 0], ['<', slot, 0], ['>=', slot, 62], ['==', wgen, 0]],
+                            [ret, ['fix-word', 0]]
+                        ],
+                        [
+                            'let*',
+                            [[sb, i64, ['+', ['+', tc, 72704], [shl, slot, 4]]], [meta, i64, [load, i64, ['i64->ptr', sb], 8]]],
+                            [
+                                'if',
+                                ['or', ['!=', ['and', meta, 7], 5], ['!=', ['and', [shr, meta, 8], 281474976710655], wgen]],
+                                [ret, ['fix-word', 0]]
+                            ],
+                            [
+                                'let',
+                                [[depth, i64, ['tc-load', 'arena-depth']]],
+                                [
+                                    'if',
+                                    ['>', depth, 0],
+                                    [
+                                        'let',
+                                        [[arr, i64, ['+', tc, 63424]], [ai, i64, 0]],
+                                        [
+                                            while,
+                                            ['<', ai, depth],
+                                            [
+                                                'let',
+                                                [[ent, i64, ['+', arr, [shl, ai, 5]]]],
+                                                [store, i64, ['i64->ptr', ent], 16, ['or', [load, i64, ['i64->ptr', ent], 16], 1]]
+                                            ],
+                                            ['set!', ai, ['+', ai, 1]]
+                                        ]
+                                    ]
+                                ]
+                            ],
+                            [store, val, ['i64->ptr', sb], 0, v],
+                            [store, i64, ['i64->ptr', sb], 8, ['and', meta, -5]],
+                            [
+                                store,
+                                i64,
+                                ['i64->ptr', ['+', tc, 73704]],
+                                0,
+                                ['and', [load, i64, ['i64->ptr', ['+', tc, 73704]], 0], ['xor', [shl, 1, slot], -1]]
+                            ],
+                            [ret, ['fix-word', 8]]
+                        ]
+                    ]
+                ]
+            ]
+        ],
+        [
+            routine,
+            "rt_ffi_handle_poison",
+            [[h, val]],
+            '->',
+            [val],
+            [attrs, noguard],
+            ['if', ['==', ['tc-load', sandbox], 2], [tailcall, "rt_ffi_sb_cap_val"]],
+            [
+                'let',
+                [[tc, i64, ['tc-load', base]]],
+                [
+                    'if',
+                    [
+                        'or',
+                        ['==', ['tc-load', 'non-main'], 2],
+                        ['!=', [load, i64, ['i64->ptr', ['+', tc, 122888]], 0], 0]
+                    ],
+                    [tailcall, "rt_ffi_handle_bad_thread"]
+                ],
+                [
+                    'let',
+                    [[hw, i64, ['val->i64', h]]],
+                    ['if', ['!=', ['and', hw, 7], 0], [ret, ['fix-word', 0]]],
+                    [
+                        'let*',
+                        [[tok, i64, [sar, hw, 3]], [slot, i64, ['-', ['and', tok, 255], 1]], [wgen, i64, [shr, tok, 8]]],
+                        [
+                            'if',
+                            ['or', ['<=', tok, 0], ['<', slot, 0], ['>=', slot, 62], ['==', wgen, 0]],
+                            [ret, ['fix-word', 0]]
+                        ],
+                        [
+                            'let*',
+                            [[sb, i64, ['+', ['+', tc, 72704], [shl, slot, 4]]], [meta, i64, [load, i64, ['i64->ptr', sb], 8]]],
+                            [
+                                'if',
+                                ['or', ['==', ['and', meta, 1], 0], ['!=', ['and', [shr, meta, 8], 281474976710655], wgen]],
+                                [ret, ['fix-word', 0]]
+                            ],
+                            [store, val, ['i64->ptr', sb], 0, [nil]],
+                            [store, i64, ['i64->ptr', sb], 8, ['or', ['and', meta, -5], 2]],
+                            [
+                                store,
+                                i64,
+                                ['i64->ptr', ['+', tc, 73696]],
+                                0,
+                                ['and', [load, i64, ['i64->ptr', ['+', tc, 73696]], 0], ['xor', [shl, 1, slot], -1]]
+                            ],
+                            [
+                                store,
+                                i64,
+                                ['i64->ptr', ['+', tc, 73704]],
+                                0,
+                                ['and', [load, i64, ['i64->ptr', ['+', tc, 73704]], 0], ['xor', [shl, 1, slot], -1]]
+                            ],
+                            [ret, ['fix-word', 8]]
+                        ]
+                    ]
+                ]
+            ]
+        ],
+        [
+            routine,
+            "rt_ffi_handle_free",
+            [[h, val]],
+            '->',
+            [val],
+            [attrs, noguard],
+            ['if', ['==', ['tc-load', sandbox], 2], [tailcall, "rt_ffi_sb_cap_val"]],
+            [
+                'let',
+                [[tc, i64, ['tc-load', base]]],
+                [
+                    'if',
+                    [
+                        'or',
+                        ['==', ['tc-load', 'non-main'], 2],
+                        ['!=', [load, i64, ['i64->ptr', ['+', tc, 122888]], 0], 0]
+                    ],
+                    [tailcall, "rt_ffi_handle_bad_thread"]
+                ],
+                [
+                    'let',
+                    [[hw, i64, ['val->i64', h]]],
+                    ['if', ['!=', ['and', hw, 7], 0], [ret, ['fix-word', 0]]],
+                    [
+                        'let*',
+                        [[tok, i64, [sar, hw, 3]], [slot, i64, ['-', ['and', tok, 255], 1]], [wgen, i64, [shr, tok, 8]]],
+                        [
+                            'if',
+                            ['or', ['<=', tok, 0], ['<', slot, 0], ['>=', slot, 62], ['==', wgen, 0]],
+                            [ret, ['fix-word', 0]]
+                        ],
+                        [
+                            'let*',
+                            [[sb, i64, ['+', ['+', tc, 72704], [shl, slot, 4]]], [meta, i64, [load, i64, ['i64->ptr', sb], 8]]],
+                            [
+                                'if',
+                                [
+                                    'or',
+                                    ['==', ['and', meta, 1], 0],
+                                    ['!=', ['and', meta, 4], 0],
+                                    ['!=', ['and', [shr, meta, 8], 281474976710655], wgen]
+                                ],
+                                [ret, ['fix-word', 0]]
+                            ],
+                            [store, val, ['i64->ptr', sb], 0, [nil]],
+                            [store, i64, ['i64->ptr', sb], 8, ['and', meta, -8]],
+                            [
+                                store,
+                                i64,
+                                ['i64->ptr', ['+', tc, 73696]],
+                                0,
+                                ['and', [load, i64, ['i64->ptr', ['+', tc, 73696]], 0], ['xor', [shl, 1, slot], -1]]
+                            ],
+                            [ret, ['fix-word', 8]]
+                        ]
+                    ]
+                ]
+            ]
+        ],
+        [
+            routine,
+            "rt_ffi_handle_valid_p",
+            [[h, val]],
+            '->',
+            [val],
+            [attrs, noguard],
+            ['if', ['==', ['tc-load', sandbox], 2], [tailcall, "rt_ffi_sb_cap_val"]],
+            [
+                'let',
+                [[tc, i64, ['tc-load', base]]],
+                [
+                    'if',
+                    [
+                        'or',
+                        ['==', ['tc-load', 'non-main'], 2],
+                        ['!=', [load, i64, ['i64->ptr', ['+', tc, 122888]], 0], 0]
+                    ],
+                    [tailcall, "rt_ffi_handle_bad_thread"]
+                ],
+                [
+                    'let',
+                    [[hw, i64, ['val->i64', h]]],
+                    ['if', ['!=', ['and', hw, 7], 0], [ret, ['fix-word', 0]]],
+                    [
+                        'let*',
+                        [[tok, i64, [sar, hw, 3]], [slot, i64, ['-', ['and', tok, 255], 1]], [wgen, i64, [shr, tok, 8]]],
+                        [
+                            'if',
+                            ['or', ['<=', tok, 0], ['<', slot, 0], ['>=', slot, 62], ['==', wgen, 0]],
+                            [ret, ['fix-word', 0]]
+                        ],
+                        [
+                            'let*',
+                            [[sb, i64, ['+', ['+', tc, 72704], [shl, slot, 4]]], [meta, i64, [load, i64, ['i64->ptr', sb], 8]]],
+                            [
+                                'if',
+                                ['or', ['==', ['and', meta, 1], 0], ['!=', ['and', [shr, meta, 8], 281474976710655], wgen]],
+                                [ret, ['fix-word', 0]]
+                            ],
+                            ['if', ['!=', ['and', meta, 2], 0], [ret, ['fix-word', -8]]],
+                            ['if', ['!=', ['and', meta, 4], 0], [ret, ['fix-word', 16]]],
+                            [ret, ['fix-word', 8]]
+                        ]
+                    ]
+                ]
+            ]
+        ]
+    ].
+
 %% Return linearizable --lib lifecycle routines (rt_lib_lifecycle_lock, init, attach, detach, shutdown, last_error).
 xa_air_rt_pal_lib_routines() ->
     _Th1 = xa_air_rt_pal_lib_shutdown_and_error(),
-    _Th2 = xa_append_fast(xa_air_rt_pal_lib_stop_threads(), _Th1),
-    _Th3 = xa_append_fast(xa_air_rt_pal_lib_stop_pool(), _Th2),
-    _Th4 = xa_append_fast(xa_air_rt_pal_lib_reap_and_free(), _Th3),
-    _Th5 = xa_append_fast(xa_air_rt_pal_lib_wake_and_evict(), _Th4),
-    _Th6 = xa_append_fast(xa_air_rt_pal_lib_detach_and_stop_check(), _Th5),
-    _Th7 = xa_append_fast(xa_air_rt_pal_lib_init_and_attach(), _Th6),
-    _Th8 = xa_append_fast(xa_air_rt_pal_lib_init_and_rollback(), _Th7),
-    _Th9 = xa_append_fast(xa_air_rt_pal_lib_thread_contexts(), _Th8),
-    _Th10 = xa_append_fast(xa_air_rt_pal_lib_messages_and_actors(), _Th9),
-    xa_append_fast(xa_air_rt_pal_lib_lifecycle_state(), _Th10).
+    _Th2 = xa_append_fast(xa_air_rt_pal_ffi_handles_ctl(), _Th1),
+    _Th3 = xa_append_fast(xa_air_rt_pal_ffi_handles_rw(), _Th2),
+    _Th4 = xa_append_fast(xa_air_rt_pal_lib_stop_threads(), _Th3),
+    _Th5 = xa_append_fast(xa_air_rt_pal_lib_stop_pool(), _Th4),
+    _Th6 = xa_append_fast(xa_air_rt_pal_lib_reap_and_free(), _Th5),
+    _Th7 = xa_append_fast(xa_air_rt_pal_lib_wake_and_evict(), _Th6),
+    _Th8 = xa_append_fast(xa_air_rt_pal_lib_detach_and_stop_check(), _Th7),
+    _Th9 = xa_append_fast(xa_air_rt_pal_lib_init_and_attach(), _Th8),
+    _Th10 = xa_append_fast(xa_air_rt_pal_lib_init_and_rollback(), _Th9),
+    _Th11 = xa_append_fast(xa_air_rt_pal_lib_thread_contexts(), _Th10),
+    _Th12 = xa_append_fast(xa_air_rt_pal_lib_messages_and_actors(), _Th11),
+    xa_append_fast(xa_air_rt_pal_lib_lifecycle_state(), _Th12).
 
 %% Provide fd I/O and normalize path and fd stat results.
 % local

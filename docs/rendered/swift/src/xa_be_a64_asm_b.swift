@@ -3705,7 +3705,7 @@ func xaBeA64PeepAligned8LblP(_ lbl: Any?) -> Any? {
                     case 100:
                         return (n == 16 && (lbl == "rt_dead_thr_head" || lbl == "rt_dead_thr_lock"))
                     case 102:
-                        return (n == 17 && lbl == "rt_ffi_state_root")
+                        return ((n == 17 && lbl == "rt_ffi_state_root") || (n == 22 && lbl == "rt_ffi_handle_next_gen"))
                     case 104:
                         switch n {
                         case 10:

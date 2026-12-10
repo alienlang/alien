@@ -244,7 +244,7 @@ Symbols are interned with **ASCII-only case folding** (e.g., `Foo` and `foo` are
 
 Every reader in the Alien ecosystem implements the exact same lexical and grammar rules (`|...|` symbols, bare-`.` dotted pairs, `#(...)` vectors, `f64` literals, and `->>` expansion):
 
-- Native [`rt_parse_lisp`](../src/xa_air_rt_w1_sys_gc_b.aln#L2637) (compiler source files and `--aln-file-arg`)
+- Native [`rt_parse_lisp`](../src/xa_air_rt_w1_sys_gc_b.aln#L2664) (compiler source files and `--aln-file-arg`)
 - Embedded stdlib [`parse-lisp`](api-reference.md#higher-order-call-parsing-formatting-error-trapping--io-15) (runtime `parse-lisp` builtin)
 - `alien-eval` (reference interpreter)
 - `alien-opt` (E-graph optimizer)
@@ -2619,7 +2619,7 @@ The embedded standard library ([`src/xa_stdlib_embed.aln`](../src/xa_stdlib_embe
 ### Tail Calls
 
 Tail calls execute in constant stack space on both x86-64 and AArch64:
-- **Guarded & indirect tail calls:** `funcall`, `apply`, and functions with scalar or built-in collection return types (`any`, `bool`, `i64`, `f64`, `str`, `sym`, `pair`, `list`, `vec`, `map`, `fn`, `slice`, `pid`, packed SIMD vectors) run in O(1) stack via [`rt_tail_guard`](../src/xa_air_rt_link.aln#L2143).
+- **Guarded & indirect tail calls:** `funcall`, `apply`, and functions with scalar or built-in collection return types (`any`, `bool`, `i64`, `f64`, `str`, `sym`, `pair`, `list`, `vec`, `map`, `fn`, `slice`, `pid`, packed SIMD vectors) run in O(1) stack via [`rt_tail_guard`](../src/xa_air_rt_link.aln#L2151).
 - **Direct & raw-`f64` tail calls:** Direct tail calls (including mutual recursion) to known callees with matching `struct`, `data`/ADT, or `pvec` return types jump in O(1) stack. A `def-` returning raw unboxed `f64` ([AIR §7.2](AIR.md#72-entries-and-representations)) executes an indirect closure/`funcall`/`apply`/`dyn` tail call as an ordinary call that checks and unboxes the result (no tail-call loop passes through one).
 
 > **Caveat (Composite Return Guards on Indirect/Cross-Type Tail Calls)**:

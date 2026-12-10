@@ -503,6 +503,7 @@ private func xaAirRtPalFfiErrorsAndPointers() -> Any? {
             "->",
             nil,
             ["attrs", "noguard"],
+            ["call-void", "rt_ffi_handle_poison_busy"],
             [
                 "let*",
                 [["w", "i64", ["val->i64", "v"]], ["tg", "i64", ["and", "w", 7]]],

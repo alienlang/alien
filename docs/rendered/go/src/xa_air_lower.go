@@ -3443,6 +3443,22 @@ func xaAirLRtBuiltinLo(hn any) any {
 		return []any{0, 0, "rt_ffi_state_get", "ffi"}
 	} else if alEqual(hn, "ffi-state-set") {
 		return []any{1, 1, "rt_ffi_state_set", "ffi"}
+	} else if alEqual(hn, "ffi-handle-new") {
+		return []any{1, 1, "rt_ffi_handle_new", "ffi"}
+	} else if alEqual(hn, "ffi-handle-get") {
+		return []any{1, 1, "rt_ffi_handle_get", "ffi"}
+	} else if alEqual(hn, "ffi-handle-set") {
+		return []any{2, 2, "rt_ffi_handle_set", "ffi"}
+	} else if alEqual(hn, "ffi-handle-take") {
+		return []any{1, 1, "rt_ffi_handle_take", "ffi"}
+	} else if alEqual(hn, "ffi-handle-put") {
+		return []any{2, 2, "rt_ffi_handle_put", "ffi"}
+	} else if alEqual(hn, "ffi-handle-poison") {
+		return []any{1, 1, "rt_ffi_handle_poison", "ffi"}
+	} else if alEqual(hn, "ffi-handle-free") {
+		return []any{1, 1, "rt_ffi_handle_free", "ffi"}
+	} else if alEqual(hn, "ffi-handle-valid-p") {
+		return []any{1, 1, "rt_ffi_handle_valid_p", "ffi"}
 	} else if alEqual(hn, "ffi-secret-alloc") {
 		return []any{1, 1, "rt_ffi_secret_alloc", "ffi"}
 	} else if alEqual(hn, "ffi-zeroize!") {
