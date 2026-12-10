@@ -29,7 +29,6 @@
                                "-DCMAKE_BUILD_TYPE=Release"
                                "-DCMAKE_C_FLAGS=-DWEBP_DISABLE_SIMD -O2"
                                "-DBUILD_SHARED_LIBS=OFF"
-                               "-DWEBP_ENABLE_SIMD=OFF"
                                "-DWEBP_BUILD_ANIM_UTILS=OFF" "-DWEBP_BUILD_CWEBP=OFF" "-DWEBP_BUILD_DWEBP=OFF"
                                "-DWEBP_BUILD_GIF2WEBP=OFF" "-DWEBP_BUILD_IMG2WEBP=OFF" "-DWEBP_BUILD_VWEBP=OFF"
                                "-DWEBP_BUILD_WEBPINFO=OFF" "-DWEBP_BUILD_WEBPMUX=OFF" "-DWEBP_BUILD_EXTRAS=OFF"))
@@ -37,15 +36,23 @@
       (sh/rm-rf out-bin)
       (run-step root (append (list cc "-O2" "-std=c11" "-DWEBP_DISABLE_SIMD"
                                    "-Ibench/media/c" (cat "-I" (sh/path-join src "src"))
-                                   "bench/media/c/vp8_portable_oracle.c" "-o" out-bin
+                                   "bench/media/c/vp8_portable_oracle.c"
+                                   "bench/media/c/alloc_hooks.c" "-o" out-bin
                                    libd libw)
                              (if (sh/file-p libs) (list libs "-lm") (list "-lm"))))
       out-bin))
 
+  ;; Strips matching outer double quotes from Alien --call main printed output.
+  (def- unquote ((x str)) -> str
+    (let ((n (len x)))
+      (if (and (fx>= n 2) (fx= (byte x 0) 34) (fx= (byte x (fx- n 1)) 34))
+        (sub x 1 (fx- n 1))
+        x)))
+
   ;; Compares Alien w8-oracle vs SIMD-disabled vp8_portable_oracle on one (mode file) pair.
   (def- check-one ((alien-bin str) (c-bin str) (mode str) (file str) (tmp-out str)) -> str (!exec !try)
     (let* ((c-out (run-step "." (list c-bin mode file tmp-out)))
-           (a-out (run-step "." (list alien-bin "--call" "main" "--args" (str (list "w8-oracle" file "0" mode "0" "0" "0"))))))
+           (a-out (unquote (run-step "." (list alien-bin "--call" "main" "--args" (str (list "w8-oracle" file "0" mode "0" "0" "0")))))))
       (if (equal a-out c-out)
         (cat mode ":" (s/trim a-out))
         (error (cat "w8_oracle mismatch on " file " (" mode "):\n  alien=" a-out "\n  libwebp=" c-out)))))
