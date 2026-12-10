@@ -281,22 +281,26 @@ public actor AlienDB {
         }
     }
 
+    private struct UncheckedOpaquePtr: @unchecked Sendable {
+        let raw: OpaquePointer?
+    }
+
     deinit {
-        let leakedHandle = handle
-        let leakedShell = shell
+        let leakedHandle = UncheckedOpaquePtr(raw: handle)
+        let leakedShell = UncheckedOpaquePtr(raw: shell)
         handle = nil
         shell = nil
         let hub = durabilityHub
         let exec = executor
         let shouldShutdown = ownsExecutor
 
-        if leakedHandle != nil || leakedShell != nil {
+        if leakedHandle.raw != nil || leakedShell.raw != nil {
             _ = exec.scheduleCleanup {
-                if let h = leakedHandle {
+                if let h = leakedHandle.raw {
                     _ = adm_db_set_durability_lost_cb(h, nil, nil)
                     _ = adm_db_close(h)
                 }
-                if let s = leakedShell {
+                if let s = leakedShell.raw {
                     _ = adm_shell_destroy(s)
                 }
                 hub.finishAll()
