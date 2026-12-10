@@ -31,12 +31,13 @@
     IFC-MIN-HEALTHY-RX-BUFS IFC-MIN-HEALTHY-TX-BUFS IFC-MAX-CTRL-PKTS-PER-SEC
     IfcPassiveWaiter make-ifcpassivewaiter ifcpassivewaiter-p
     ifcpassivewaiter-op-id ifcpassivewaiter-handle ifcpassivewaiter-handle-gen
-    HalResumeWitness make-halresumewitness halresumewitness-p
+    HalResumeWitness make-halresumewitness make-halresumewitness-v3 halresumewitness-p
     halresumewitness-group-gen halresumewitness-expected-group-gen
     halresumewitness-state-running halresumewitness-power-latch-clear
     halresumewitness-all-fenced halresumewitness-checked-interlock-ok
     halresumewitness-healthy-rx-bufs halresumewitness-healthy-tx-bufs
     halresumewitness-act-release-frames-done halresumewitness-old-epoch-flushed
+    halresumewitness-net-ep halresumewitness-admin-fence-present
     IfcLifecycle make-ifclifecycle make-ifclifecycle-v1 ifclifecycle-p
     ifclifecycle-ifc-id ifclifecycle-fsm-state ifclifecycle-cause ifclifecycle-ticket
     ifclifecycle-ticket-epoch ifclifecycle-owner-op-id ifclifecycle-owner-handle
@@ -45,12 +46,12 @@
     ifclifecycle-partial-start-pending ifclifecycle-superseded-ticket
     ifclifecycle-hal-latched ifclifecycle-recovery-exhausted
     ifclifecycle-respawn-retries ifclifecycle-last-respawn-try-ms
-    ifclifecycle-hal-checked-interlock-present
+    ifclifecycle-hal-checked-interlock-present ifclifecycle-hal-admin-fence-present
     IfcFsmResult make-ifcfsmresult ifcfsmresult-p
     ifcfsmresult-ok ifcfsmresult-code ifcfsmresult-broker ifcfsmresult-ifc
     ifcfsmresult-tuple-tbl ifcfsmresult-outcome ifcfsmresult-needs-quarantine
-    net-ifc-supports-lifecycle-p net-ifc-supports-resume-p net-ifc-lifecycle-new
-    net-ifc-test-with-interlock-present net-ifc-with-hal-disposition
+    net-ifc-supports-lifecycle-p net-ifc-supports-resume-p net-ifc-policy-allow-resume-p net-ifc-lifecycle-new
+    net-ifc-with-hal-interlocks net-ifc-test-with-interlock-present net-ifc-with-hal-disposition
     net-ifc-on-fault net-ifc-on-hal-latch net-ifc-on-fatal-buf-loss
     net-ifc-on-quiesce net-ifc-complete-fence
     net-ifc-starter-relinquish net-ifc-note-respawn-refusal
@@ -147,14 +148,25 @@
   (struct IfcPassiveWaiter (op-id i64) (handle i64) (handle-gen i64))
 
   ;; Pure scalar HW-HAL resume witness passed by os_net_hal_link into net-ifc-publish-up-hal
-  ;; under exclusive NetDeliveryGate (keeps os_net_core_ifc 100% HAL-import-free, v2 Section 3.2).
+  ;; under exclusive NetDeliveryGate (keeps os_net_core_ifc 100% HAL-import-free, v3 Section 2.3).
   (struct HalResumeWitness
     (group-gen i64) (expected-group-gen i64) (state-running bool) (power-latch-clear bool)
     (all-fenced bool) (checked-interlock-ok bool)
     (healthy-rx-bufs i64) (healthy-tx-bufs i64)
-    (act-release-frames-done bool) (old-epoch-flushed bool))
+    (act-release-frames-done bool) (old-epoch-flushed bool)
+    (net-ep i64) (admin-fence-present bool))
 
-  ;; Per-interface lifecycle FSM state (Sections 7.2, 7.5; v2 Section 3.2).
+  ;; Construct a v3 HalResumeWitness explicitly binding net-ep and admin-fence-present (V24).
+  (def make-halresumewitness-v3 ((group-gen i64) (expected-group-gen i64) (state-running bool)
+                                 (power-latch-clear bool) (all-fenced bool) (checked-interlock-ok bool)
+                                 (healthy-rx-bufs i64) (healthy-tx-bufs i64)
+                                 (act-release-frames-done bool) (old-epoch-flushed bool)
+                                 (net-ep i64) (admin-fence-present bool)) -> HalResumeWitness
+    (make-halresumewitness group-gen expected-group-gen state-running power-latch-clear
+                           all-fenced checked-interlock-ok healthy-rx-bufs healthy-tx-bufs
+                           act-release-frames-done old-epoch-flushed net-ep admin-fence-present))
+
+  ;; Per-interface lifecycle FSM state (Sections 7.2, 7.5; v2 Section 3.2; v3 Section 2.3).
   (struct IfcLifecycle
     (ifc-id i64) (fsm-state i64) (cause i64) (ticket i64) (ticket-epoch i64)
     (owner-op-id i64) (owner-handle i64) (owner-handle-gen i64)
@@ -164,9 +176,9 @@
     (partial-start-pending bool) (superseded-ticket i64)
     (hal-latched bool) (recovery-exhausted bool)
     (respawn-retries i64) (last-respawn-try-ms i64)
-    (hal-checked-interlock-present bool))
+    (hal-checked-interlock-present bool) (hal-admin-fence-present bool))
 
-  ;; Backwards-compatible v1 15-argument IfcLifecycle constructor (defaults v2 fields safely).
+  ;; Backwards-compatible v1 15-argument IfcLifecycle constructor (defaults v2/v3 fields safely).
   (def make-ifclifecycle-v1 ((ifc-id i64) (fsm-state i64) (cause i64) (ticket i64)
                              (ticket-epoch i64) (owner-op-id i64) (owner-handle i64)
                              (owner-handle-gen i64) (owner-slot-id i64) (owner-slot-epoch i64)
@@ -176,7 +188,7 @@
     (make-ifclifecycle ifc-id fsm-state cause ticket ticket-epoch owner-op-id owner-handle
                        owner-handle-gen owner-slot-id owner-slot-epoch passive-waiters
                        hw-hal-present lent-fenced partial-start-pending superseded-ticket
-                       nil nil 0 0 nil))
+                       nil nil 0 0 nil nil))
 
   ;; Result of an interface lifecycle FSM transition (Sections 7.2, 7.5).
   (struct IfcFsmResult
@@ -450,9 +462,13 @@
     (let ((b (prof/netpolicy-backend pol)))
       (or (fx= b (prof/BACKEND-NATIVE)) (fx= b (prof/BACKEND-NATIVE-VMM)))))
 
-  ;; True iff Path A automatic fault recovery is permitted on this policy and interface (v2 Section 3.2).
-  ;; Positive allowlist {PROFILE-T2, PROFILE-T3-HW} excluding T1, T1-TLS, and native-vmm, AND gated
-  ;; fail-closed on hal-checked-interlock-present (nil until HW-HAL checked-commit/post interlock lands).
+  ;; True iff the live certified policy on NetBrokerState has allow_hal_admin_resume (V24) set.
+  (def net-ifc-policy-allow-resume-p ((st cs/NetBrokerState)) -> bool
+    (prof/netpolicy-allow-hal-admin-resume-p (cs/netbrokerstate-policy st)))
+
+  ;; True iff Path A/B resume is permitted on this policy and interface (v3 Section 2.3):
+  ;; Positive allowlist {PROFILE-T2, PROFILE-T3-HW} on BACKEND-NATIVE, gated fail-closed on
+  ;; hal-checked-interlock-present && hal-admin-fence-present && allow_hal_admin_resume == 1 (V24).
   (def net-ifc-supports-resume-p ((pol prof/NetPolicy) (ifc IfcLifecycle)) -> bool
     (let ((p (prof/netpolicy-profile pol)))
       (and (fx= (prof/netpolicy-backend pol) (prof/BACKEND-NATIVE))
@@ -461,61 +477,35 @@
            (ifclifecycle-lent-fenced ifc)
            (not (ifclifecycle-hal-latched ifc))
            (not (ifclifecycle-recovery-exhausted ifc))
-           (ifclifecycle-hal-checked-interlock-present ifc))))
+           (ifclifecycle-hal-checked-interlock-present ifc)
+           (ifclifecycle-hal-admin-fence-present ifc)
+           (prof/netpolicy-allow-hal-admin-resume-p pol))))
 
-  ;; Construct initial UP lifecycle state for a certified native interface (v2 Section 3.2).
-  ;; hal-checked-interlock-present defaults to nil (fail-closed) until HW-HAL interlock lands.
+  ;; Construct initial UP lifecycle state for a certified native interface (v3 Section 2.3).
+  ;; Interlock flags default to nil (fail-closed) until wired via net-ifc-with-hal-interlocks.
   (def net-ifc-lifecycle-new ((ifc-id i64) (ifc-epoch i64) (hw-hal-present bool)) -> IfcLifecycle
     (make-ifclifecycle ifc-id (IFC-FSM-UP) (IFC-CAUSE-NONE) 0 ifc-epoch 0 0 0 0 0 nil
-                       hw-hal-present t nil 0 nil nil 0 0 nil))
+                       hw-hal-present t nil 0 nil nil 0 0 nil nil))
 
-  ;; Test-only contract hook: return an IfcLifecycle copy with updated hal-checked-interlock-present.
-  ;; Production code MUST NOT call this; net-ifc-lifecycle-new always initializes the flag to nil (L3).
+  ;; Update hal-checked-interlock-present and hal-admin-fence-present on IfcLifecycle (v3 Section 2.3).
+  (def net-ifc-with-hal-interlocks ((ifc IfcLifecycle) (checked-present bool)
+                                    (admin-fence-present bool)) -> IfcLifecycle
+    (ifclifecycle-with-hal-admin-fence-present
+      (ifclifecycle-with-hal-checked-interlock-present ifc checked-present)
+      admin-fence-present))
+
+  ;; Test-only contract hook: return an IfcLifecycle copy with both v3 HAL interlock flags set to present.
   (def net-ifc-test-with-interlock-present ((ifc IfcLifecycle) (present bool)) -> IfcLifecycle
-    (make-ifclifecycle
-      (ifclifecycle-ifc-id ifc) (ifclifecycle-fsm-state ifc) (ifclifecycle-cause ifc)
-      (ifclifecycle-ticket ifc) (ifclifecycle-ticket-epoch ifc)
-      (ifclifecycle-owner-op-id ifc) (ifclifecycle-owner-handle ifc)
-      (ifclifecycle-owner-handle-gen ifc) (ifclifecycle-owner-slot-id ifc)
-      (ifclifecycle-owner-slot-epoch ifc) (ifclifecycle-passive-waiters ifc)
-      (ifclifecycle-hw-hal-present ifc) (ifclifecycle-lent-fenced ifc)
-      (ifclifecycle-partial-start-pending ifc) (ifclifecycle-superseded-ticket ifc)
-      (ifclifecycle-hal-latched ifc) (ifclifecycle-recovery-exhausted ifc)
-      (ifclifecycle-respawn-retries ifc) (ifclifecycle-last-respawn-try-ms ifc)
-      present))
+    (net-ifc-with-hal-interlocks ifc present present))
 
-  ;; Update hw-hal-present and lent-fenced while preserving all v2 recovery/latch fields.
+  ;; Update hw-hal-present and lent-fenced while preserving all v2/v3 recovery/latch/interlock fields.
   (def net-ifc-with-hal-disposition ((ifc IfcLifecycle) (hw-hal bool) (lent-fenced bool)) -> IfcLifecycle
-    (make-ifclifecycle
-      (ifclifecycle-ifc-id ifc) (ifclifecycle-fsm-state ifc) (ifclifecycle-cause ifc)
-      (ifclifecycle-ticket ifc) (ifclifecycle-ticket-epoch ifc)
-      (ifclifecycle-owner-op-id ifc) (ifclifecycle-owner-handle ifc)
-      (ifclifecycle-owner-handle-gen ifc) (ifclifecycle-owner-slot-id ifc)
-      (ifclifecycle-owner-slot-epoch ifc) (ifclifecycle-passive-waiters ifc)
-      hw-hal lent-fenced
-      (ifclifecycle-partial-start-pending ifc) (ifclifecycle-superseded-ticket ifc)
-      (ifclifecycle-hal-latched ifc) (ifclifecycle-recovery-exhausted ifc)
-      (ifclifecycle-respawn-retries ifc) (ifclifecycle-last-respawn-try-ms ifc)
-      (ifclifecycle-hal-checked-interlock-present ifc)))
+    (ifclifecycle-with-lent-fenced (ifclifecycle-with-hw-hal-present ifc hw-hal) lent-fenced))
 
-  ;; Update NetBrokerState's interfaces map and next-gen counter.
+  ;; Update NetBrokerState's interfaces map and next-gen counter while preserving v2-ext and v3-ext.
   (def- broker-with-ifcs-gen ((st cs/NetBrokerState) (ifcs (map i64 cs/NetInterfaceState))
                               (next-gen i64)) -> cs/NetBrokerState
-    (cs/make-netbrokerstate
-      (cs/netbrokerstate-boot-id st) (cs/netbrokerstate-net-epoch st)
-      (cs/netbrokerstate-now-ms st) (cs/netbrokerstate-policy st)
-      (cs/netbrokerstate-quar-state st) (cs/netbrokerstate-quar-reason st)
-      (cs/netbrokerstate-fs-quar-latched st) (cs/netbrokerstate-next-slot-id st)
-      (cs/netbrokerstate-next-rec-id st) (cs/netbrokerstate-next-handle-id st) next-gen
-      (cs/netbrokerstate-principals st) (cs/netbrokerstate-slots st)
-      (cs/netbrokerstate-ops st) (cs/netbrokerstate-handles st)
-      (cs/netbrokerstate-conns st) (cs/netbrokerstate-resolves st)
-      (cs/netbrokerstate-staged st) ifcs
-      (cs/netbrokerstate-dom-counters st) (cs/netbrokerstate-total-slots st)
-      (cs/netbrokerstate-total-ops st) (cs/netbrokerstate-total-conns st)
-      (cs/netbrokerstate-total-resolves st) (cs/netbrokerstate-allow-loopback st)
-      (cs/netbrokerstate-t1-mode st) (cs/netbrokerstate-k18-interlock st)
-      (cs/netbrokerstate-quar-token st)))
+    (cs/net-broker-with-ifcs-gen st ifcs next-gen))
 
   ;; Close every ConnRecord bound to ifc-id (Section 7.2 step 1).
   (def- close-conns-for-ifc-loop ((ks (list i64)) (cmap (map i64 cs/ConnRecord))
@@ -613,7 +603,8 @@
                                     (ifclifecycle-recovery-exhausted ifc)
                                     (ifclifecycle-respawn-retries ifc)
                                     (ifclifecycle-last-respawn-try-ms ifc)
-                                    (ifclifecycle-hal-checked-interlock-present ifc))))
+                                    (ifclifecycle-hal-checked-interlock-present ifc)
+                                    (ifclifecycle-hal-admin-fence-present ifc))))
       (cons st3 (cons ifc2 tbl2))))
 
   ;; Orderly terminal transition to DEAD electing admin owner & passive waiters WITHOUT broker quarantine.
@@ -632,7 +623,8 @@
                    (ifclifecycle-lent-fenced ifc) nil 0
                    hal-latched rec-exh
                    (ifclifecycle-respawn-retries ifc) (ifclifecycle-last-respawn-try-ms ifc)
-                   (ifclifecycle-hal-checked-interlock-present ifc))))
+                   (ifclifecycle-hal-checked-interlock-present ifc)
+                   (ifclifecycle-hal-admin-fence-present ifc))))
       (make-ifcfsmresult t code st2 ifc2 tbl
                          (abi/make-netoutcome (abi/NetErrReset) code 1 0 0 0 ""
                                               (ifclifecycle-owner-handle ifc)
@@ -665,17 +657,7 @@
           (q (core/net-quarantined-p st)))
       (cond
         ((fx= fs (IFC-FSM-UP))
-         (let* ((ifc0 (make-ifclifecycle
-                        (ifclifecycle-ifc-id ifc) fs (ifclifecycle-cause ifc)
-                        (ifclifecycle-ticket ifc) (ifclifecycle-ticket-epoch ifc)
-                        (ifclifecycle-owner-op-id ifc) (ifclifecycle-owner-handle ifc)
-                        (ifclifecycle-owner-handle-gen ifc) (ifclifecycle-owner-slot-id ifc)
-                        (ifclifecycle-owner-slot-epoch ifc) (ifclifecycle-passive-waiters ifc)
-                        (ifclifecycle-hw-hal-present ifc) (ifclifecycle-lent-fenced ifc)
-                        (ifclifecycle-partial-start-pending ifc) (ifclifecycle-superseded-ticket ifc)
-                        t (ifclifecycle-recovery-exhausted ifc)
-                        (ifclifecycle-respawn-retries ifc) (ifclifecycle-last-respawn-try-ms ifc)
-                        (ifclifecycle-hal-checked-interlock-present ifc)))
+         (let* ((ifc0 (ifclifecycle-with-hal-latched ifc t))
                 (r (ifc-run-step1-fence st ifc0 tbl (IFC-CAUSE-PLANNED) 0 0 0 0 0 nil 0))
                 (st2 (car r)) (ifc2 (car (cdr r))) (tbl2 (cdr (cdr r))))
            (make-ifcfsmresult t "fencing_hal_latch" st2 ifc2 tbl2
@@ -687,33 +669,17 @@
                                            (ifclifecycle-owner-handle-gen ifc)
                                            (abi/NetErrReset) "interface_reset")
                        st))
-                (ifc0 (make-ifclifecycle
-                        (ifclifecycle-ifc-id ifc) fs (ifclifecycle-cause ifc)
-                        (ifclifecycle-ticket ifc) (ifclifecycle-ticket-epoch ifc)
-                        (ifclifecycle-owner-op-id ifc) (ifclifecycle-owner-handle ifc)
-                        (ifclifecycle-owner-handle-gen ifc) (ifclifecycle-owner-slot-id ifc)
-                        (ifclifecycle-owner-slot-epoch ifc) (ifclifecycle-passive-waiters ifc)
-                        (ifclifecycle-hw-hal-present ifc) (ifclifecycle-lent-fenced ifc)
-                        t (ifclifecycle-ticket ifc)
-                        t (ifclifecycle-recovery-exhausted ifc)
-                        (ifclifecycle-respawn-retries ifc) (ifclifecycle-last-respawn-try-ms ifc)
-                        (ifclifecycle-hal-checked-interlock-present ifc)))
+                (ifc0 (ifclifecycle-with-hal-latched
+                        (ifclifecycle-with-superseded-ticket
+                          (ifclifecycle-with-partial-start-pending ifc t)
+                          (ifclifecycle-ticket ifc))
+                        t))
                 (r (ifc-run-step1-fence st0 ifc0 tbl (IFC-CAUSE-PLANNED) 0 0 0 0 0 t (ifclifecycle-ticket ifc)))
                 (st2 (car r)) (ifc2 (car (cdr r))) (tbl2 (cdr (cdr r))))
            (make-ifcfsmresult t "superseded_by_hal_latch" st2 ifc2 tbl2
                               (cs/net-outcome-ok "superseded_by_hal_latch" 1 0 0 0 "" 0 0 q) nil)))
         ((fx= fs (IFC-FSM-FENCING))
-         (let ((ifc2 (make-ifclifecycle
-                       (ifclifecycle-ifc-id ifc) (IFC-FSM-FENCING) (ifclifecycle-cause ifc)
-                       (ifclifecycle-ticket ifc) (ifclifecycle-ticket-epoch ifc)
-                       (ifclifecycle-owner-op-id ifc) (ifclifecycle-owner-handle ifc)
-                       (ifclifecycle-owner-handle-gen ifc) (ifclifecycle-owner-slot-id ifc)
-                       (ifclifecycle-owner-slot-epoch ifc) (ifclifecycle-passive-waiters ifc)
-                       (ifclifecycle-hw-hal-present ifc) (ifclifecycle-lent-fenced ifc)
-                       (ifclifecycle-partial-start-pending ifc) (ifclifecycle-superseded-ticket ifc)
-                       t (ifclifecycle-recovery-exhausted ifc)
-                       (ifclifecycle-respawn-retries ifc) (ifclifecycle-last-respawn-try-ms ifc)
-                       (ifclifecycle-hal-checked-interlock-present ifc))))
+         (let ((ifc2 (ifclifecycle-with-hal-latched ifc t)))
            (make-ifcfsmresult t "fencing_latched" st ifc2 tbl
                               (cs/net-outcome-ok "fencing_latched" 0 0 0 0 "" 0 0 q) nil)))
         ((fx= fs (IFC-FSM-DOWN))
@@ -726,7 +692,8 @@
                        (ifclifecycle-lent-fenced ifc) nil 0
                        t (ifclifecycle-recovery-exhausted ifc)
                        (ifclifecycle-respawn-retries ifc) (ifclifecycle-last-respawn-try-ms ifc)
-                       (ifclifecycle-hal-checked-interlock-present ifc))))
+                       (ifclifecycle-hal-checked-interlock-present ifc)
+                       (ifclifecycle-hal-admin-fence-present ifc))))
            (make-ifcfsmresult t "dead_hal_latched" st ifc2 tbl
                               (cs/net-outcome-ok "dead_hal_latched" 0 0 0 0 "" 0 0 q) nil))))))
 
@@ -789,24 +756,14 @@
                              (ifclifecycle-partial-start-pending ifc) (ifclifecycle-superseded-ticket ifc)
                              (ifclifecycle-hal-latched ifc) (ifclifecycle-recovery-exhausted ifc)
                              (ifclifecycle-respawn-retries ifc) (ifclifecycle-last-respawn-try-ms ifc)
-                             (ifclifecycle-hal-checked-interlock-present ifc))))
+                             (ifclifecycle-hal-checked-interlock-present ifc)
+                             (ifclifecycle-hal-admin-fence-present ifc))))
                 (make-ifcfsmresult t "joined_fault_fence" st1 ifc2 tbl
                                    (cs/net-outcome-pending "" handle handle-gen q) nil)))
              ;; FENCING(planned): join as PASSIVE waiter (no M1).
              ((fx= fs (IFC-FSM-FENCING))
               (let* ((pw (make-ifcpassivewaiter op-id handle handle-gen))
-                     (ifc2 (make-ifclifecycle
-                             (ifclifecycle-ifc-id ifc) (IFC-FSM-FENCING) (IFC-CAUSE-PLANNED)
-                             (ifclifecycle-ticket ifc) (ifclifecycle-ticket-epoch ifc)
-                             (ifclifecycle-owner-op-id ifc) (ifclifecycle-owner-handle ifc)
-                             (ifclifecycle-owner-handle-gen ifc) (ifclifecycle-owner-slot-id ifc)
-                             (ifclifecycle-owner-slot-epoch ifc)
-                             (cons pw (ifclifecycle-passive-waiters ifc))
-                             (ifclifecycle-hw-hal-present ifc) (ifclifecycle-lent-fenced ifc)
-                             (ifclifecycle-partial-start-pending ifc) (ifclifecycle-superseded-ticket ifc)
-                             (ifclifecycle-hal-latched ifc) (ifclifecycle-recovery-exhausted ifc)
-                             (ifclifecycle-respawn-retries ifc) (ifclifecycle-last-respawn-try-ms ifc)
-                             (ifclifecycle-hal-checked-interlock-present ifc))))
+                     (ifc2 (ifclifecycle-with-passive-waiters ifc (cons pw (ifclifecycle-passive-waiters ifc)))))
                 (make-ifcfsmresult t "joined_passive" st ifc2 tbl
                                    (cs/net-outcome-pending "" handle handle-gen q) nil)))
              ;; DOWN(fault) -> DOWN(planned): M1 reached, cancels automatic recovery, NetOk immediately.
@@ -820,7 +777,8 @@
                              (ifclifecycle-lent-fenced ifc) nil 0
                              (ifclifecycle-hal-latched ifc) (ifclifecycle-recovery-exhausted ifc)
                              (ifclifecycle-respawn-retries ifc) (ifclifecycle-last-respawn-try-ms ifc)
-                             (ifclifecycle-hal-checked-interlock-present ifc))))
+                             (ifclifecycle-hal-checked-interlock-present ifc)
+                             (ifclifecycle-hal-admin-fence-present ifc))))
                 (make-ifcfsmresult t "down_planned" st2 ifc2 tbl
                                    (cs/net-outcome-ok "" 1 0 0 0 "" handle handle-gen q) nil)))
              ;; DOWN(planned): explicit no-op, NetOk immediately, no M1.
@@ -857,7 +815,8 @@
                    0 0 0 0 0 nil (ifclifecycle-hw-hal-present ifc) nil nil 0
                    (ifclifecycle-hal-latched ifc) (ifclifecycle-recovery-exhausted ifc)
                    (ifclifecycle-respawn-retries ifc) (ifclifecycle-last-respawn-try-ms ifc)
-                   (ifclifecycle-hal-checked-interlock-present ifc))))
+                   (ifclifecycle-hal-checked-interlock-present ifc)
+                   (ifclifecycle-hal-admin-fence-present ifc))))
       (make-ifcfsmresult nil "device_dead" st3 ifc2 tbl
                          (abi/make-netoutcome (abi/NetErrReset) "device_dead" 1 0 0 0 ""
                                               (ifclifecycle-owner-handle ifc)
@@ -895,7 +854,8 @@
                         (ifclifecycle-lent-fenced ifc) nil 0
                         (ifclifecycle-hal-latched ifc) (ifclifecycle-recovery-exhausted ifc)
                         (ifclifecycle-respawn-retries ifc) (ifclifecycle-last-respawn-try-ms ifc)
-                        (ifclifecycle-hal-checked-interlock-present ifc))))
+                        (ifclifecycle-hal-checked-interlock-present ifc)
+                        (ifclifecycle-hal-admin-fence-present ifc))))
            (make-ifcfsmresult t "down" st2 ifc2 tbl2
                               (cs/net-outcome-ok "" 1 0 0 0 "" (ifclifecycle-owner-handle ifc)
                                                  (ifclifecycle-owner-handle-gen ifc) q)
@@ -912,16 +872,7 @@
               (fx= (ifclifecycle-superseded-ticket ifc) old-ticket))
          (if (not confirmed)
            (ifc-fail-to-dead st ifc tbl)
-           (let ((ifc2 (make-ifclifecycle
-                         (ifclifecycle-ifc-id ifc) (IFC-FSM-FENCING) (ifclifecycle-cause ifc)
-                         (ifclifecycle-ticket ifc) (ifclifecycle-ticket-epoch ifc)
-                         (ifclifecycle-owner-op-id ifc) (ifclifecycle-owner-handle ifc)
-                         (ifclifecycle-owner-handle-gen ifc) (ifclifecycle-owner-slot-id ifc)
-                         (ifclifecycle-owner-slot-epoch ifc) (ifclifecycle-passive-waiters ifc)
-                         (ifclifecycle-hw-hal-present ifc) (ifclifecycle-lent-fenced ifc) nil 0
-                         (ifclifecycle-hal-latched ifc) (ifclifecycle-recovery-exhausted ifc)
-                         (ifclifecycle-respawn-retries ifc) (ifclifecycle-last-respawn-try-ms ifc)
-                         (ifclifecycle-hal-checked-interlock-present ifc))))
+           (let ((ifc2 (ifclifecycle-with-superseded-ticket (ifclifecycle-with-partial-start-pending ifc nil) 0)))
              (make-ifcfsmresult t "relinquished_for_fence" st ifc2 tbl
                                 (cs/net-outcome-ok "relinquished_for_fence" 1 0 0 0 "" 0 0 q) nil))))
         ;; Active starter abandoning: STARTING -> DOWN(same cause) or DEAD.
@@ -940,7 +891,8 @@
                           (ifclifecycle-lent-fenced ifc) nil 0
                           (ifclifecycle-hal-latched ifc) (ifclifecycle-recovery-exhausted ifc)
                           (ifclifecycle-respawn-retries ifc) (ifclifecycle-last-respawn-try-ms ifc)
-                          (ifclifecycle-hal-checked-interlock-present ifc))))
+                          (ifclifecycle-hal-checked-interlock-present ifc)
+                          (ifclifecycle-hal-admin-fence-present ifc))))
              (make-ifcfsmresult t "abandoned_to_down" st1 ifc2 tbl
                                 (abi/make-netoutcome (abi/NetErrReset) abandon-code 1 0 0 0 ""
                                                      (ifclifecycle-owner-handle ifc)
@@ -964,16 +916,13 @@
            (last-try (if (or hal-latched-now perm)
                        (ifclifecycle-last-respawn-try-ms ifc)
                        now-ms)))
-      (make-ifclifecycle
-        (ifclifecycle-ifc-id ifc) (ifclifecycle-fsm-state ifc) (ifclifecycle-cause ifc)
-        (ifclifecycle-ticket ifc) (ifclifecycle-ticket-epoch ifc)
-        (ifclifecycle-owner-op-id ifc) (ifclifecycle-owner-handle ifc)
-        (ifclifecycle-owner-handle-gen ifc) (ifclifecycle-owner-slot-id ifc)
-        (ifclifecycle-owner-slot-epoch ifc) (ifclifecycle-passive-waiters ifc)
-        (ifclifecycle-hw-hal-present ifc) (ifclifecycle-lent-fenced ifc)
-        (ifclifecycle-partial-start-pending ifc) (ifclifecycle-superseded-ticket ifc)
-        (or (ifclifecycle-hal-latched ifc) hal-latched-now) exh2 retries2 last-try
-        (ifclifecycle-hal-checked-interlock-present ifc))))
+      (ifclifecycle-with-last-respawn-try-ms
+        (ifclifecycle-with-respawn-retries
+          (ifclifecycle-with-recovery-exhausted
+            (ifclifecycle-with-hal-latched ifc (or (ifclifecycle-hal-latched ifc) hal-latched-now))
+            exh2)
+          retries2)
+        last-try)))
 
   ;; One-shot CAS DOWN(fault) -> STARTING(fault) for automatic HW-HAL recovery (v2 Section 3.2).
   ;; Enforces positive allowlist + interlock gate, >= 100 ms backoff, and MAX-RESPAWN-RETRIES = 3.
@@ -999,19 +948,55 @@
                         (ifclifecycle-hw-hal-present ifc) (ifclifecycle-lent-fenced ifc) nil 0
                         (ifclifecycle-hal-latched ifc) (ifclifecycle-recovery-exhausted ifc)
                         (ifclifecycle-respawn-retries ifc) (ifclifecycle-last-respawn-try-ms ifc)
-                        (ifclifecycle-hal-checked-interlock-present ifc))))
+                        (ifclifecycle-hal-checked-interlock-present ifc)
+                        (ifclifecycle-hal-admin-fence-present ifc))))
            (make-ifcfsmresult t "starting_recovery" st1 ifc2 tbl
                               (cs/net-outcome-ok "starting_recovery" 1 0 0 0 "" 0 0 q) nil))))))
 
-  ;; Path B admin net-resume after net-quiesce: fail-closed ERR_NOSYS in v2 (pending HW-HAL hal-admin-fence).
+  ;; Path B admin net-resume after net-quiesce (v3 Section 2.3): lifted strictly when
+  ;; hal-checked-interlock-present && hal-admin-fence-present && allow_hal_admin_resume == 1 (V24)
+  ;; on {PROFILE-T2, PROFILE-T3-HW} with BACKEND-NATIVE; fails closed ERR_NOSYS / ERR_PERM otherwise.
   (def net-ifc-on-resume ((st cs/NetBrokerState) (ifc IfcLifecycle) (tbl TupleTable)
                           (caller cs/NetCaller) (slot-id i64) (op-id i64)
                           (handle i64) (handle-gen i64)) -> IfcFsmResult
-    (let ((q (core/net-quarantined-p st)))
-      (make-ifcfsmresult nil "ERR_NOSYS" st ifc tbl (cs/net-outcome-clean "ERR_NOSYS" q) nil)))
+    (let* ((q (core/net-quarantined-p st))
+           (pol (cs/netbrokerstate-policy st))
+           (p (prof/netpolicy-profile pol)))
+      (cond
+        ((or (not (net-ifc-supports-lifecycle-p pol))
+             (not (and (fx= (prof/netpolicy-backend pol) (prof/BACKEND-NATIVE))
+                       (or (fx= p (prof/PROFILE-T2)) (fx= p (prof/PROFILE-T3-HW)))))
+             (not (ifclifecycle-hal-checked-interlock-present ifc))
+             (not (ifclifecycle-hal-admin-fence-present ifc)))
+         (make-ifcfsmresult nil "ERR_NOSYS" st ifc tbl (cs/net-outcome-clean "ERR_NOSYS" q) nil))
+        ((not (prof/netpolicy-allow-hal-admin-resume-p pol))
+         (make-ifcfsmresult nil "ERR_PERM" st ifc tbl (cs/net-outcome-clean "ERR_PERM" q) nil))
+        ((not (ifc-admin-auth-ok-p st caller slot-id -1 op-id))
+         (make-ifcfsmresult nil "ERR_RIGHTS" st ifc tbl (cs/net-outcome-clean "ERR_RIGHTS" q) nil))
+        ((or q (not (net-ifc-supports-resume-p pol ifc))
+             (not (fx= (ifclifecycle-fsm-state ifc) (IFC-FSM-DOWN)))
+             (not (fx= (ifclifecycle-cause ifc) (IFC-CAUSE-PLANNED)))
+             (fx>= (ifclifecycle-ticket-epoch ifc) (cs/NET-MAX-ID)))
+         (make-ifcfsmresult nil "ERR_STATE" st ifc tbl (cs/net-outcome-clean "ERR_STATE" q) nil))
+        (t
+         (let* ((tkt (cs/netbrokerstate-next-gen st))
+                (sep (cs/netcaprecord-slot-epoch (get (cs/netbrokerstate-slots st) slot-id)))
+                (st1 (broker-with-ifcs-gen st (cs/netbrokerstate-ifcs st) (fx+ tkt 1)))
+                (st2 (if (fx> op-id 0) (core/net-op-record-progress st1 op-id 1 0 0) st1))
+                (ifc2 (make-ifclifecycle
+                        (ifclifecycle-ifc-id ifc) (IFC-FSM-STARTING) (IFC-CAUSE-PLANNED)
+                        tkt (ifclifecycle-ticket-epoch ifc) op-id handle handle-gen slot-id sep nil
+                        (ifclifecycle-hw-hal-present ifc) (ifclifecycle-lent-fenced ifc) nil 0
+                        (ifclifecycle-hal-latched ifc) (ifclifecycle-recovery-exhausted ifc)
+                        (ifclifecycle-respawn-retries ifc) (ifclifecycle-last-respawn-try-ms ifc)
+                        (ifclifecycle-hal-checked-interlock-present ifc)
+                        (ifclifecycle-hal-admin-fence-present ifc))))
+           (make-ifcfsmresult t "starting_resume" st2 ifc2 tbl
+                              (cs/net-outcome-pending "" handle handle-gen q) nil))))))
 
   ;; Unified publication interlock inside net-ifc-publish-up-hal validating pure scalar HalResumeWitness
-  ;; under exclusive NetDeliveryGate without importing any HAL module (v2 Section 3.2).
+  ;; (including V24 allow_hal_admin_resume bound to witness net_ep and hal-admin-fence-present)
+  ;; under exclusive NetDeliveryGate without importing any HAL module (v3 Section 2.3).
   (def net-ifc-hal-ready-p ((st cs/NetBrokerState) (ifc IfcLifecycle) (ticket i64)
                             (w HalResumeWitness)) -> bool
     (let* ((iid (ifclifecycle-ifc-id ifc))
@@ -1025,6 +1010,10 @@
            (not (ifclifecycle-hal-latched ifc))
            (not (ifclifecycle-recovery-exhausted ifc))
            (ifclifecycle-hal-checked-interlock-present ifc)
+           (ifclifecycle-hal-admin-fence-present ifc)
+           (halresumewitness-admin-fence-present w)
+           (prof/netpolicy-allow-hal-admin-resume-p (cs/netbrokerstate-policy st))
+           (fx= (halresumewitness-net-ep w) (cs/netbrokerstate-net-epoch st))
            (fx> (halresumewitness-group-gen w) 0)
            (fx= (halresumewitness-group-gen w) (halresumewitness-expected-group-gen w))
            (halresumewitness-state-running w)
@@ -1070,7 +1059,8 @@
                 (ifc2 (make-ifclifecycle
                         iid (IFC-FSM-UP) (IFC-CAUSE-NONE) 0 live-ep 0 0 0 0 0 nil
                         (ifclifecycle-hw-hal-present ifc) (ifclifecycle-lent-fenced ifc) nil 0
-                        nil nil 0 0 (ifclifecycle-hal-checked-interlock-present ifc))))
+                        nil nil 0 0 (ifclifecycle-hal-checked-interlock-present ifc)
+                        (ifclifecycle-hal-admin-fence-present ifc))))
            (make-ifcfsmresult t "up" st2 ifc2 tbl
                               (cs/net-outcome-ok "" 1 0 0 0 "" (ifclifecycle-owner-handle ifc)
                                                  (ifclifecycle-owner-handle-gen ifc) nil)

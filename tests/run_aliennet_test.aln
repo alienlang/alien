@@ -983,11 +983,11 @@
          (or1 (cs/nethandleentry-op-id
                 (get (cs/netbrokerstate-handles str1) (abi/netoutcome-handle (cs/netcallresult-outcome rq-r)))))
          (rr1 (cs/make-resolverecord 50 1 or1 1 (prof/DOM-ALIEN-BROWSER) 1 br-slot 1 1 "a.example"
-                                     "1.1.1.1" 0 1 "" 0 6000 1 6000 1 1 0 0 0 0 nil "" 0 nil))
+                                     "1.1.1.1" 0 1 "" 0 6000 1 6000 1 1 0 0 0 0 nil "" 0 nil 1 1))
          (rr2 (cs/make-resolverecord 51 1 or1 1 (prof/DOM-ALIEN-BROWSER) 1 br-slot 1 1 "b.example"
-                                     "1.1.1.1" 0 1 "" 0 6000 1 6000 1 1 0 0 0 0 nil "" 0 nil))
+                                     "1.1.1.1" 0 1 "" 0 6000 1 6000 1 1 0 0 0 0 nil "" 0 nil 1 1))
          (rr3 (cs/make-resolverecord 52 1 or1 1 (prof/DOM-ALIEN-BROWSER) 1 br-slot 1 1 "c.example"
-                                     "1.1.1.1" 0 1 "" 0 6000 1 6000 1 1 0 0 0 0 nil "" 0 nil))
+                                     "1.1.1.1" 0 1 "" 0 6000 1 6000 1 1 0 0 0 0 nil "" 0 nil 1 1))
          (str2 (match (core/net-attach-resolve str1 rr1) ((res/Ok x) x) ((res/Err e) (error e))))
          (str3 (match (core/net-attach-resolve str2 rr2) ((res/Ok x) x) ((res/Err e) (error e))))
          (ok (chk (res/err-p (core/net-attach-resolve str3 rr3))

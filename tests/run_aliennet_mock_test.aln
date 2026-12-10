@@ -1752,7 +1752,7 @@
          (oidk (cs/nethandleentry-op-id (get (cs/netbrokerstate-handles st-k) hk)))
          (puk (res/ok-val (url/os-net-url-parse "https://example.com/redir")))
          (rtk (pipe/make-routechoice 0 1 (prof/os-net-ipv4-bytes 93 184 216 34) "" (prof/os-net-ipv4-bytes 93 184 216 34) 3))
-         (tktk (pipe/make-dnssourceticket 1 1 0 1))
+         (tktk (pipe/make-dnssourceticket (pipe/DNS-SRC-DOH) 1 0 1 1 301000 0 0 0))
          (s4k (pipe/net-s4-commit (pipe/net-pipe-with-broker p-k st-k) oidk rtk tktk puk hk hgk nil))
          (cidk (pipe/piperesult-conn-id s4k))
          (s5k (pipe/net-s5-hdial-claim (pipe/piperesult-pipe s4k) cidk))
