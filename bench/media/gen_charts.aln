@@ -10,6 +10,7 @@
 (import sh :as sh)
 (import str :as s)
 (import sjson :as j)
+(import w10_charts :as w10c)
 
 ;; The committed results file.
 (def- results-path () -> str "bench/media/results.json")
@@ -22,8 +23,12 @@
 (def- jget ((m any) (k str)) -> any
   (if (mapp m) (get m k) nil))
 
-;; The frozen 23 rows with their arms (the same table bench/media/run.aln times).
-(def- expected-rows () -> (list (list str))
+;; True when doc uses schema alien-media-bench/3 (false for legacy v2).
+(def- v3-p ((doc any)) -> bool
+  (equal (jget doc "schema") "alien-media-bench/3"))
+
+;; The frozen 19 rows of alien-media-bench/2 (W1 18 + W8 VP8).
+(def- expected-rows-v2 () -> (list (list str))
   (list (list "png-decode/photo1080_rgb8" "alien" "libpng" "wuffs") (list "png-decode/photo1080_rgb8_adam7" "alien" "libpng" "wuffs")
         (list "png-decode/photo12mp_rgb8" "alien" "libpng" "wuffs") (list "png-decode/gray1080_g8" "alien" "libpng" "wuffs")
         (list "png-decode/sticker1024_rgba8" "alien" "libpng" "wuffs") (list "png-decode/ui840_rgba8" "alien" "libpng" "wuffs")
@@ -35,50 +40,59 @@
         (list "vp8-decode/photo1080_q75" "alien" "libwebp")
         (list "vp8l-encode/photo_1920x1080.rgba" "alien" "libwebp-p0" "libwebp-p6")
         (list "vp8l-encode/sticker_1024x1024.rgba" "alien" "libwebp-p0" "libwebp-p6")
-        (list "vp8l-encode/ui_840x630.rgba" "alien" "libwebp-p0" "libwebp-p6")
-        (list "jpeg-decode/photo1080_q75" "alien" "libjpeg-turbo" "libjpeg-turbo-c")
-        (list "jpeg-decode/photo12mp_prog_q85" "alien" "libjpeg-turbo" "libjpeg-turbo-c")
-        (list "jpeg-encode/photo_1920x1080_q75" "alien" "alien-fast" "libjpeg-turbo-opt" "libjpeg-turbo-fast")
-        (list "jpeg-encode/gray_1920x1080_q75" "alien" "alien-fast" "libjpeg-turbo-opt" "libjpeg-turbo-fast")))
+        (list "vp8l-encode/ui_840x630.rgba" "alien" "libwebp-p0" "libwebp-p6")))
+
+;; The frozen rows for doc's schema (19 for v2, 23 for v3).
+(def- expected-rows-for ((v3 bool)) -> (list (list str))
+  (if (not v3)
+    (expected-rows-v2)
+    (append (expected-rows-v2)
+            (list (list "jpeg-decode/photo1080_q75" "alien" "libjpeg-turbo" "libjpeg-turbo-c")
+                  (list "jpeg-decode/photo12mp_prog_q85" "alien" "libjpeg-turbo" "libjpeg-turbo-c")
+                  (list "jpeg-encode/photo_1920x1080_q75" "alien" "alien-fast" "libjpeg-turbo-opt" "libjpeg-turbo-fast")
+                  (list "jpeg-encode/gray_1920x1080_q75" "alien" "alien-fast" "libjpeg-turbo-opt" "libjpeg-turbo-fast")))))
 
 ;; "" when the results document is complete, well formed, and consistent, else the first problem.
 (def- validate ((doc any)) -> str !fs-ro
-  (let ((rows (jget doc "rows")) (rounds (jget doc "rounds")) (o (jget doc "oracle")))
+  (let* ((sc (jget doc "schema")) (v3 (equal sc "alien-media-bench/3"))
+         (exp (expected-rows-for v3)) (nrows (if v3 23 19)) (npar (if v3 46 38))
+         (rows (jget doc "rows")) (rounds (jget doc "rounds")) (o (jget doc "oracle")))
     (cond
-      ((not (equal (jget doc "schema") "alien-media-bench/3")) "schema is not alien-media-bench/3")
+      ((not (or (equal sc "alien-media-bench/2") v3)) "schema is not alien-media-bench/2 or alien-media-bench/3")
       ((not (vecp rows)) "no rows")
-      ((not (fx= (vec-len rows) 23)) (cat "expected the 23 frozen rows, found " (str (vec-len rows))))
+      ((not (fx= (vec-len rows) nrows)) (cat "expected the " (str nrows) " frozen rows, found " (str (vec-len rows))))
       ((not (and (fixnump rounds) (fx> rounds 0))) "missing round count")
       ((not (j/json-bool-p (jget doc "publishable"))) "missing publishable flag")
       ((not (j/json-bool-p (jget (jget doc "host") "pinned"))) "missing pinning record")
       ((not (and (stringp (jget (jget doc "source") "commit")) (j/json-bool-p (jget (jget doc "source") "dirty")))) "missing source binding")
       ((not (equal (j/json-true-p (jget doc "publishable")) (publishable-p doc)))
-       "the publishable flag contradicts the recorded pinning, source, loads, or CVs")
+       "the publishable flag contradicts the recorded pinning, source, loads, CVs, or JPEG SIMD status")
       ((not (and (vecp (jget o "groups")) (equal (group-ids (jget o "groups") 0 nil) (expected-groups)) (groups-clean (jget o "groups") 0)))
        "the oracle groups are not exactly the expected eight with their input counts, or one failed")
       ((not (groups-evidence (jget o "groups") 0)) "an oracle group's records or class tally do not account for its inputs")
       ((fx> (len (records-bad (jget o "groups") 0 (allowed-classes))) 0) (records-bad (jget o "groups") 0 (allowed-classes)))
       ((not (equal (fault-names (jget o "fault_tests") 0 nil) (expected-faults))) "the fault tests are not exactly the expected fourteen")
       ((not (telemetry-ok (jget o "memory_telemetry"))) "the memory telemetry is not one complete record per expected input")
-      ((fx> (len (provenance-missing doc)) 0) (provenance-missing doc))
+      ((fx> (len (provenance-missing doc v3)) 0) (provenance-missing doc v3))
       ((fx> (len (rows-bound rows 0)) 0) (rows-bound rows 0))
-      ((fx> (len (fixtures-bound doc)) 0) (fixtures-bound doc))
+      ((fx> (len (fixtures-bound doc v3)) 0) (fixtures-bound doc v3))
       ((not (equal (row-ids (jget doc "report_rows") 0 nil) (expected-report))) "the report-only rows are not the expected inventory")
       ((not (equal (row-ids (jget doc "reference_rows") 0 nil) (expected-reference))) "the reference rows are not the expected inventory")
       ((not (phases-ok rows 0)) "a PNG decode row lacks its phase samples and noise terms")
       ((fx> (len (outputs-bad rows 0 (jget o "encode_output_bytes"))) 0) (outputs-bad rows 0 (jget o "encode_output_bytes")))
       ((not (and (vecp (jget o "fault_tests")) (fx= (vec-len (jget o "fault_tests")) 14) (all-fault-ok (jget o "fault_tests") 0))) "fault tests are missing")
       ((not (and (vecp (jget o "memory_telemetry")) (fx> (vec-len (jget o "memory_telemetry")) 0))) "memory telemetry is missing")
-      ((not (and (vecp (jget o "scored_parity")) (fx= (vec-len (jget o "scored_parity")) 46) (parity-complete (jget o "scored_parity") (expected-rows))))
+      ((not (and (vecp (jget o "scored_parity")) (fx= (vec-len (jget o "scored_parity")) npar) (parity-complete (jget o "scored_parity") exp)))
        "the oracle's scored parity records are missing or not identical")
-      ((not (and (mapp (jget o "w10_jpeg_oracle")) (equal (jget (jget o "w10_jpeg_oracle") "inputs") 2000)
-                 (vecp (jget (jget o "w10_jpeg_oracle") "failures")) (fx= (vec-len (jget (jget o "w10_jpeg_oracle") "failures")) 0)))
-       "the W10 JPEG 2000-mutant oracle evidence is missing or has failures")
-      ((not (j/json-bool-p (jget o "turbo_simd_active"))) "missing oracle.turbo_simd_active boolean")
+      ((and v3 (fx> (len (w10c/validate-w10-oracle o)) 0)) (w10c/validate-w10-oracle o))
+      ((and v3 (fx> (len (w10c/validate-jpeg-parity o)) 0)) (w10c/validate-jpeg-parity o))
+      ((and v3 (not (j/json-bool-p (jget o "turbo_simd_active")))) "missing oracle.turbo_simd_active boolean")
+      ((and v3 (not (equal (j/json-true-p (jget o "turbo_simd_active")) (j/json-true-p (jget (jget doc "toolchain") "jpeg_simd")))))
+       "toolchain.jpeg_simd contradicts oracle.turbo_simd_active")
       ((fx> (len (validate-extra (jget doc "report_rows") 0 rounds "report")) 0) (validate-extra (jget doc "report_rows") 0 rounds "report"))
       ((fx> (len (validate-extra (jget doc "reference_rows") 0 rounds "reference")) 0) (validate-extra (jget doc "reference_rows") 0 rounds "reference"))
       ((fx> (len (validate-w5-camera (jget doc "w5_camera") rounds)) 0) (validate-w5-camera (jget doc "w5_camera") rounds))
-      (t (validate-rows rows 0 (expected-rows) rounds)))))
+      (t (validate-rows rows 0 exp rounds)))))
 
 ;; True iff s has exact length n and contains only lowercase hex digits.
 (def- hex-str ((s str) (n i64)) -> bool
@@ -516,17 +530,37 @@
 (def- nonneg ((r any) (ks (list str))) -> bool
   (cond ((null ks) t) ((let ((v (jget r (car ks)))) (and (fixnump v) (fx>= v 0))) (nonneg r (cdr ks))) (t nil)))
 
+;; Returns fixtures.manifest text for v2 (excluding the 2 W10 .jpg lines) or full text for v3.
+(def- manifest-text ((v3 bool)) -> str !fs-ro
+  (let ((raw (read-file "bench/media/fixtures.manifest")))
+    (if v3 raw (filter-non-jpg-lines (s/split-lines raw) (strbuf-new (len raw))))))
+
+;; Reconstructs manifest text omitting .jpg fixture lines (exact v2 manifest).
+(def- filter-non-jpg-lines ((ls (list str)) (sb !strbuf)) -> str
+  (if (null ls)
+    (strbuf-to-str sb)
+    (let ((l (car ls)))
+      (if (s/ends-with l ".jpg")
+        (filter-non-jpg-lines (cdr ls) sb)
+        (filter-non-jpg-lines (cdr ls) (if (and (null (cdr ls)) (fx= (len l) 0)) sb (strbuf-push-str! (strbuf-push-str! sb l) "\n")))))))
+
 ;; "" when the provenance the claims cite is present (sources with libyuv, toolchain, every arm's settings, the source
 ;; trees, the dependency stamps, and the binaries' digests), else the first gap.
-(def- provenance-missing ((doc any)) -> str !fs-ro
-  (let ((srcs (jget doc "sources")) (tc (jget doc "toolchain")) (as (jget doc "arm_settings")) (o (jget doc "oracle"))
-        (req-arms (list "alien" "alien-fast" "libpng" "wuffs" "libwebp" "libwebp-p0" "libwebp-p6"
-                        "libjpeg-turbo" "libjpeg-turbo-c" "libjpeg-turbo-opt" "libjpeg-turbo-fast"
-                        "libyuv-reused" "libyuv-fresh")))
-    (cond ((not (and (vecp srcs) (fx= (vec-len srcs) 6))) "results.json lacks its six pinned sources")
+(def- provenance-missing ((doc any) (v3 bool)) -> str !fs-ro
+  (let* ((srcs (jget doc "sources")) (tc (jget doc "toolchain")) (as (jget doc "arm_settings")) (o (jget doc "oracle"))
+         (nsrcs (if v3 6 5))
+         (req-arms (if v3
+                     (list "alien" "alien-fast" "libpng" "wuffs" "libwebp" "libwebp-p0" "libwebp-p6"
+                           "libjpeg-turbo" "libjpeg-turbo-c" "libjpeg-turbo-opt" "libjpeg-turbo-fast"
+                           "libyuv-reused" "libyuv-fresh")
+                     (list "alien" "libpng" "wuffs" "libwebp" "libwebp-p0" "libwebp-p6" "libyuv-reused" "libyuv-fresh")))
+         (jarm-err (if v3 (w10c/validate-jpeg-arm-settings as) "")))
+    (cond ((not (and (vecp srcs) (fx= (vec-len srcs) nsrcs))) (cat "results.json lacks its " (str nsrcs) " pinned sources"))
           ((not (and (mapp tc) (stringp (jget tc "cc")) (stringp (jget tc "c_flags")) (stringp (jget tc "alien_flags"))
-                     (j/json-bool-p (jget tc "jpeg_simd")))) "results.json lacks the toolchain or jpeg_simd flag")
+                     (or (not v3) (j/json-bool-p (jget tc "jpeg_simd")))))
+           "results.json lacks the toolchain or jpeg_simd flag")
           ((not (and (mapp as) (all-keys as req-arms))) "results.json lacks an arm's settings")
+          ((fx> (len jarm-err) 0) jarm-err)
           ((and (has-arm-in-rows (jget doc "rows") 0 "alien-p6") (not (and (stringp (jget as "alien-p6")) (fx> (len (str (jget as "alien-p6"))) 0))))
            "results.json lacks alien-p6 arm settings")
           ((not (and (stringp (jget (jget doc "source") "lib_tree")) (stringp (jget (jget doc "source") "bench_media_tree")))) "results.json lacks the source trees")
@@ -541,11 +575,12 @@
            "results.json's source commit or trees are not hexadecimal object names")
           ((not (equal (j/encode (jget o "source")) (j/encode (jget doc "source")))) "the oracle job and the timed rows ran from different source trees")
           ((fx> (len (oracle-scalars o)) 0) (oracle-scalars o))
-          ((not (sources-pinned srcs 0 (pinned-sources))) "results.json's sources are not exactly the pinned sources")
+          ((not (sources-pinned srcs 0 (pinned-sources-for v3) (if v3 5 4))) "results.json's sources are not exactly the pinned sources")
           ((not (equal (s/sort-strings (map-keys (jget o "artifacts"))) (expected-artifacts))) "results.json's artifact names are not exactly the job's binaries")
           ((not (all-hex64 (jget o "artifacts") (expected-artifacts))) "an artifact digest is not 64 hexadecimal digits")
           ((not (fx> (len (jget tc "cc")) 0)) "results.json's toolchain names no compiler")
-          ((not (equal (jget (jget o "binding") "fixtures_manifest") (file-sha "bench/media/fixtures.manifest"))) "the oracle ran against a different fixtures manifest")
+          ((not (equal (jget (jget o "binding") "fixtures_manifest") (hex-of (sha256 (manifest-text v3)) 0 "")))
+           "the oracle ran against a different fixtures manifest")
           ((not (equal (jget (jget o "binding") "divergences_manifest") (file-sha "bench/media/divergences.manifest"))) "the oracle ran against a different divergence manifest")
           (t ""))))
 
@@ -615,28 +650,28 @@
 (def- host-path-p ((raw str) (ps (list str))) -> bool
   (cond ((null ps) nil) ((s/contains raw (car ps)) t) (t (host-path-p raw (cdr ps)))))
 
-;; The pinned sources (name url digest), in the job's order; the last is pinned by git commit and by the canonical
-;; SHA-256 of its tracked source files.
-(def- pinned-sources () -> (list (list str))
-  (list (list "zlib 1.3.1" "https://github.com/madler/zlib/archive/refs/tags/v1.3.1.tar.gz" "17e88863f3600672ab49182f217281b6fc4d3c762bde361935e436a95214d05c")
-        (list "libpng 1.6.59" "https://github.com/pnggroup/libpng/archive/refs/tags/v1.6.59.tar.gz" "2540302a1844ad2b2b501977abecfa850f265f97b78f065a712ab4074a89f5b5")
-        (list "libwebp 1.6.0" "https://github.com/webmproject/libwebp/archive/refs/tags/v1.6.0.tar.gz" "93a852c2b3efafee3723efd4636de855b46f9fe1efddd607e1f42f60fc8f2136")
-        (list "Wuffs 0.4.0-alpha.12" "https://raw.githubusercontent.com/google/wuffs/v0.4.0-alpha.12/release/c/wuffs-v0.4.c"
-              "458066457347bd6d9bc3c906aa8292bea4488577727569ddd9436fdd89d5f04d")
-        (list "libjpeg-turbo 3.1.0" "https://github.com/libjpeg-turbo/libjpeg-turbo/releases/download/3.1.0/libjpeg-turbo-3.1.0.tar.gz"
-              "9564c72b1dfd1d6fe6274c5f95a8d989b59854575d4bbee44ade7bc17aa9bc93")
-        (list "libyuv (LIBYUV_VERSION 1990)" "https://chromium.googlesource.com/libyuv/libyuv" "71532fdadc99176c54241cc23b54e47d9371104c"
-              "4808a48c2f411464d7704d85c99986239e8ede3ae444aff13ea79a187997cde7")))
+;; The pinned sources (name url digest) for v2 (5 sources) or v3 (6 sources with libjpeg-turbo 3.1.0).
+(def- pinned-sources-for ((v3 bool)) -> (list (list str))
+  (let ((base (list (list "zlib 1.3.1" "https://github.com/madler/zlib/archive/refs/tags/v1.3.1.tar.gz" "17e88863f3600672ab49182f217281b6fc4d3c762bde361935e436a95214d05c")
+                    (list "libpng 1.6.59" "https://github.com/pnggroup/libpng/archive/refs/tags/v1.6.59.tar.gz" "2540302a1844ad2b2b501977abecfa850f265f97b78f065a712ab4074a89f5b5")
+                    (list "libwebp 1.6.0" "https://github.com/webmproject/libwebp/archive/refs/tags/v1.6.0.tar.gz" "93a852c2b3efafee3723efd4636de855b46f9fe1efddd607e1f42f60fc8f2136")
+                    (list "Wuffs 0.4.0-alpha.12" "https://raw.githubusercontent.com/google/wuffs/v0.4.0-alpha.12/release/c/wuffs-v0.4.c"
+                          "458066457347bd6d9bc3c906aa8292bea4488577727569ddd9436fdd89d5f04d")))
+        (jpeg (list (list "libjpeg-turbo 3.1.0" "https://github.com/libjpeg-turbo/libjpeg-turbo/releases/download/3.1.0/libjpeg-turbo-3.1.0.tar.gz"
+                          "9564c72b1dfd1d6fe6274c5f95a8d989b59854575d4bbee44ade7bc17aa9bc93")))
+        (yuv (list (list "libyuv (LIBYUV_VERSION 1990)" "https://chromium.googlesource.com/libyuv/libyuv" "71532fdadc99176c54241cc23b54e47d9371104c"
+                         "4808a48c2f411464d7704d85c99986239e8ede3ae444aff13ea79a187997cde7"))))
+    (if v3 (append base (append jpeg yuv)) (append base yuv))))
 
-;; True when the source records are exactly the pinned sources, in order.
-(def- sources-pinned ((srcs any) (i i64) (pins (list (list str)))) -> bool
+;; True when the source records are exactly the pinned sources, in order (yuv-idx is 4 for v2, 5 for v3).
+(def- sources-pinned ((srcs any) (i i64) (pins (list (list str))) (yuv-idx i64)) -> bool
   (cond ((null pins) (and (vecp srcs) (fx= i (vec-len srcs))))
         ((not (and (vecp srcs) (fx< i (vec-len srcs)))) nil)
         ((let ((r (vec-ref srcs i)) (p (car pins)))
            (and (equal (jget r "name") (nth 0 p)) (equal (jget r "url") (nth 1 p))
-                (equal (if (fx< i 5) (jget r "sha256") (jget r "git_commit")) (nth 2 p))
-                (or (fx< i 5) (equal (jget r "tree_sha256") (nth 3 p)))))
-         (sources-pinned srcs (fx+ i 1) (cdr pins)))
+                (equal (if (fx< i yuv-idx) (jget r "sha256") (jget r "git_commit")) (nth 2 p))
+                (or (fx< i yuv-idx) (equal (jget r "tree_sha256") (nth 3 p)))))
+         (sources-pinned srcs (fx+ i 1) (cdr pins) yuv-idx))
         (t nil)))
 
 ;; The binaries whose digests the oracle job records, sorted.
@@ -716,8 +751,8 @@
 
 ;; "" when results.json's fixture records equal bench/media/fixtures.manifest (name and SHA-256) and every scored row's
 ;; input is one of them, else the first problem.
-(def- fixtures-bound ((doc any)) -> str !fs-ro
-  (let* ((fs (jget doc "fixtures")) (want (manifest-pairs (s/split-lines (read-file "bench/media/fixtures.manifest")) nil))
+(def- fixtures-bound ((doc any) (v3 bool)) -> str !fs-ro
+  (let* ((fs (jget doc "fixtures")) (want (manifest-pairs (s/split-lines (manifest-text v3)) nil))
          (got (fixture-pairs fs 0 nil)))
     (cond ((not (equal (s/sort-strings got) (s/sort-strings want))) "results.json's fixture digests differ from bench/media/fixtures.manifest")
           ((not (inputs-listed (jget doc "rows") 0 got)) "a scored row's input is not a pinned fixture")
@@ -1190,18 +1225,35 @@
 (def- rows-with ((xs (list (list str))) (pfx str) (acc (list (list str)))) -> (list (list str))
   (cond ((null xs) (reverse acc)) ((s/starts-with (car (car xs)) pfx) (rows-with (cdr xs) pfx (cons (car xs) acc))) (t (rows-with (cdr xs) pfx acc))))
 
+;; Labeled encode rows: specs are (row-id label arm1 arm2 ...), showing times and MB sizes.
+(def- labeled-encode-rows ((rows (vec any)) (specs (list (list str))) (acc (list Row))) -> (list Row)
+  (if (null specs)
+    (reverse acc)
+    (let* ((sp (car specs)) (r (row rows (nth 0 sp) 0)) (lbl (nth 1 sp)) (arms (cdr (cdr sp))) (vals (arm-ms r arms nil)))
+      (labeled-encode-rows rows (cdr specs) (cons (make-row lbl (fmt-ms vals nil) (size-texts r arms nil) vals) acc)))))
+
 ;; The card form of the status (it must fit one card line): "publishable (Section 9.3)" or the failed conditions as
-;; counts, for example "exploratory: load 18/18, CV 12/18".
+;; counts, falling back to a concise count when the full list would exceed the 354px card line budget.
 (def- card-status ((doc any)) -> str
-  (let* ((rows (jget doc "rows")) (pinned (j/json-true-p (jget (jget doc "host") "pinned")))
+  (let* ((v3 (v3-p doc)) (rows (jget doc "rows")) (nrows (if v3 "23" "19"))
+         (pinned (j/json-true-p (jget (jget doc "host") "pinned")))
          (cpus (jget (jget doc "host") "online_cpus")) (cap (if (fixnump cpus) (f64* 0.10 (f64 cpus)) 0.0))
-         (noisy (noisy-rows rows 0 0)) (loaded (loaded-rows rows 0 cap 0)))
-    (if (publishable-p doc)
-      "publishable (Section 9.3)"
-      (cat "exploratory: "
-           (s/join-nonempty (list (if pinned "" "unpinned") (if (j/json-true-p (jget (jget doc "source") "dirty")) "dirty tree" "")
-                                  (if (fx> loaded 0) (cat "load " (str loaded) "/23") "") (if (fx> noisy 0) (cat "CV " (str noisy) "/23") ""))
-                            ", ")))))
+         (noisy (noisy-rows rows 0 0)) (loaded (loaded-rows rows 0 cap 0))
+         (no-jsimd (and v3 (not (j/json-true-p (jget (jget doc "toolchain") "jpeg_simd")))))
+         (parts (list (if pinned "" "unpinned")
+                      (if (j/json-true-p (jget (jget doc "source") "dirty")) "dirty tree" "")
+                      (if no-jsimd "no JPEG SIMD" "")
+                      (if (fx> loaded 0) (cat "load " (str loaded) "/" nrows) "")
+                      (if (fx> noisy 0) (cat "CV " (str noisy) "/" nrows) "")))
+         (full (cat "exploratory: " (s/join-nonempty parts ", "))))
+    (cond
+      ((publishable-p doc) "publishable (Section 9.3)")
+      ((not (f64> (text-width full 13.5 nil) 354.0)) full)
+      (t (cat "exploratory (" (str (count-nonempty parts 0)) " gates failed; see Markdown)")))))
+
+;; Counts nonempty strings in xs.
+(def- count-nonempty ((xs (list str)) (n i64)) -> i64
+  (if (null xs) n (count-nonempty (cdr xs) (if (fx> (len (car xs)) 0) (fx+ n 1) n))))
 
 ;; "" when the card's fixed texts fit (title, subtitles, note, and legend, measured like the rows), else the first
 ;; overflow.
@@ -1221,11 +1273,15 @@
         (t (legend-end (cdr names) (f64+ x (f64+ 34.0 (text-width (car names) 13.0 t)))))))
 
 ;; The Section 9.3 publication rule, derived from the recorded data: verified pinning, a clean source tree, every
-;; round's load below 10% of the CPUs, and every arm's CV below 3%.
+;; round's load below 10% of the CPUs, every arm's CV below 3%, and (for v3) active libjpeg-turbo SIMD.
 (def- publishable-p ((doc any)) -> bool
-  (let* ((rows (jget doc "rows")) (cpus (jget (jget doc "host") "online_cpus")) (cap (if (fixnump cpus) (f64* 0.10 (f64 cpus)) 0.0)))
+  (let* ((v3 (v3-p doc)) (rows (jget doc "rows")) (cpus (jget (jget doc "host") "online_cpus"))
+         (cap (if (fixnump cpus) (f64* 0.10 (f64 cpus)) 0.0))
+         (jsimd-ok (or (not v3)
+                       (and (j/json-true-p (jget (jget doc "toolchain") "jpeg_simd"))
+                            (j/json-true-p (jget (jget doc "oracle") "turbo_simd_active"))))))
     (and (j/json-true-p (jget (jget doc "host") "pinned")) (not (j/json-true-p (jget (jget doc "source") "dirty")))
-         (fx= (loaded-rows rows 0 cap 0) 0) (fx= (noisy-rows rows 0 0) 0))))
+         jsimd-ok (fx= (loaded-rows rows 0 cap 0) 0) (fx= (noisy-rows rows 0 0) 0))))
 
 ;; Counts rows with an arm whose CV is at least 3%.
 (def- noisy-rows ((rows (vec any)) (i i64) (n i64)) -> i64
@@ -1253,34 +1309,39 @@
 
 ;; Every (path contents) pair the generator owns, writing cards under out-dir and doc under doc-out.
 (def- outputs-in ((doc any) (out-dir str) (doc-out str)) -> (list (list str)) !fs-ro
-  (let* ((rows (jget doc "rows"))
-         (st (card-status doc))
-         (exp (expected-rows))
+  (let* ((v3 (v3-p doc)) (rows (jget doc "rows")) (st (card-status doc)) (exp (expected-rows-for v3))
          (dec (time-rows rows (rows-with exp "png-decode/" nil) nil))
          (enc (time-rows rows (rows-with exp "png-encode/" nil) nil))
          (vrows (append (time-rows rows (rows-with exp "vp8l-decode/" nil) nil) (encode-rows rows (rows-with exp "vp8l-encode/" nil) nil)))
-         (jenc-spec (list (list "jpeg-encode/photo_1920x1080_q75" "alien" "libjpeg-turbo-opt" "libjpeg-turbo-fast")
-                          (list "jpeg-encode/gray_1920x1080_q75" "alien" "libjpeg-turbo-opt" "libjpeg-turbo-fast")))
-         (jrows (append (time-rows rows (rows-with exp "jpeg-decode/" nil) nil) (encode-rows rows jenc-spec nil)))
+         (jenc-spec (list (list "jpeg-encode/photo_1920x1080_q75" "enc photo opt" "alien" "libjpeg-turbo-opt")
+                          (list "jpeg-encode/photo_1920x1080_q75" "enc photo fast" "alien-fast" "libjpeg-turbo-fast")
+                          (list "jpeg-encode/gray_1920x1080_q75" "enc gray opt" "alien" "libjpeg-turbo-opt")
+                          (list "jpeg-encode/gray_1920x1080_q75" "enc gray fast" "alien-fast" "libjpeg-turbo-fast")))
+         (jrows (if v3 (append (time-rows rows (rows-with exp "jpeg-decode/" nil) nil) (labeled-encode-rows rows jenc-spec nil)) nil))
          (dr (ratio-range rows (ids-of exp "png-decode/" nil) "alien" "libpng" 1000000.0 0.0 nil))
          (er (ratio-range rows (ids-of exp "png-encode/" nil) "alien" "libpng" 1000000.0 0.0 nil))
          (vr (ratio-range rows (ids-of exp "vp8l-decode/" nil) "alien" "libwebp" 1000000.0 0.0 nil))
          (vt (ratio-range rows (ids-of exp "vp8l-encode/" nil) "alien" "libwebp-p0" 1000000.0 0.0 nil))
          (vs (ratio-range rows (ids-of exp "vp8l-encode/" nil) "alien" "libwebp-p0" 1000000.0 0.0 t))
-         (jdr (ratio-range rows (ids-of exp "jpeg-decode/" nil) "alien" "libjpeg-turbo" 1000000.0 0.0 nil))
-         (jer (ratio-range rows (ids-of exp "jpeg-encode/" nil) "alien" "libjpeg-turbo-opt" 1000000.0 0.0 nil))
-         (jes (ratio-range rows (ids-of exp "jpeg-encode/" nil) "alien" "libjpeg-turbo-opt" 1000000.0 0.0 t))
-         (h (max-f64 (list (card-height dec) (card-height enc) (card-height vrows) (card-height jrows)) 0.0))
+         (jdr (if v3 (ratio-range rows (ids-of exp "jpeg-decode/" nil) "alien" "libjpeg-turbo" 1000000.0 0.0 nil) (cons 0.0 0.0)))
+         (jer (if v3 (ratio-range rows (ids-of exp "jpeg-encode/" nil) "alien" "libjpeg-turbo-opt" 1000000.0 0.0 nil) (cons 0.0 0.0)))
+         (jfr (if v3 (ratio-range rows (ids-of exp "jpeg-encode/" nil) "alien-fast" "libjpeg-turbo-fast" 1000000.0 0.0 nil) (cons 0.0 0.0)))
+         (jes (if v3 (ratio-range rows (ids-of exp "jpeg-encode/" nil) "alien" "libjpeg-turbo-opt" 1000000.0 0.0 t) (cons 0.0 0.0)))
+         (hs (append (list (card-height dec) (card-height enc) (card-height vrows)) (if v3 (list (card-height jrows)) nil)))
+         (h (max-f64 hs 0.0))
          (_ (let ((o (overflow (append dec (append enc (append vrows jrows)))))) (if (fx> (len o) 0) (error o) nil)))
-         (cards (list (list "media-1" "PNG decode (ms)" "8 scored rows · lower is better" (list "Alien -O2" "libpng 1.6.59" "Wuffs 0.4") dec
-                            (cat "Alien " (f2 (car dr)) "x-" (f2 (cdr dr)) "x the libpng time"))
-                      (list "media-2" "PNG encode (ms)" "level 6, adaptive filters · lower is better" (list "Alien -O2" "libpng 1.6.59") enc
-                            (cat "Alien " (f2 (car er)) "x-" (f2 (cdr er)) "x the libpng time"))
-                      (list "media-3" "Lossless WebP (ms)" "decode; encode, exact = 1 · lower is better" (list "Alien -O2" "libwebp (encode p0)" "p6")
-                            vrows (cat "Alien decode " (f2 (car vr)) "x-" (f2 (cdr vr)) "x the libwebp time"))
-                      (list "media-4" "JPEG (ms)" "islow decode; Q75 encode · lower is better" (list "Alien -O2" "libjpeg-turbo" "c / fast")
-                            jrows (cat "Alien decode " (f2 (car jdr)) "x-" (f2 (cdr jdr)) "x libjpeg-turbo"))))
-         (blk (block doc dr er vr vt vs jdr jer jes)))
+         (base-cards (list (list "media-1" "PNG decode (ms)" "8 scored rows · lower is better" (list "Alien -O2" "libpng 1.6.59" "Wuffs 0.4") dec
+                                 (cat "Alien " (f2 (car dr)) "x-" (f2 (cdr dr)) "x the libpng time"))
+                           (list "media-2" "PNG encode (ms)" "level 6, adaptive filters · lower is better" (list "Alien -O2" "libpng 1.6.59") enc
+                                 (cat "Alien " (f2 (car er)) "x-" (f2 (cdr er)) "x the libpng time"))
+                           (list "media-3" "Lossless WebP (ms)" "decode; encode, exact = 1 · lower is better" (list "Alien -O2" "libwebp (encode p0)" "p6")
+                                 vrows (cat "Alien decode " (f2 (car vr)) "x-" (f2 (cdr vr)) "x the libwebp time"))))
+         (cards (if v3
+                  (append base-cards
+                          (list (list "media-4" "JPEG (ms)" "islow decode; Q75 opt/fast · lower is better" (list "Alien -O2" "libjpeg-turbo" "portable C")
+                                      jrows (cat "Alien decode " (f2 (car jdr)) "x-" (f2 (cdr jdr)) "x libjpeg-turbo"))))
+                  base-cards))
+         (blk (if v3 (block-v3 doc dr er vr vt vs jdr jer jfr jes) (block-v2 doc dr er vr vt vs))))
     (append (card-files-in (check-cards cards st) out-dir st h nil)
             (if (equal doc-out (doc-path))
               (list (list (doc-path) (with-block (read-file (doc-path)) blk)))
@@ -1337,20 +1398,17 @@
              "  - Promoted `wasm32` parity verified on pinned Node `" (str (jget eng "node"))
              "` and Bun `" (str (jget eng "bun")) "` across all 21 promoted modules + H4 camera demo and 4 cells.\n")))))
 
-;; Renders the BENCH:MEDIA block from the results.
-(def- block ((doc any) (dr (pair f64 f64)) (er (pair f64 f64)) (vr (pair f64 f64)) (vt (pair f64 f64)) (vs (pair f64 f64))
-             (jdr (pair f64 f64)) (jer (pair f64 f64)) (jes (pair f64 f64))) -> str
+;; Renders the BENCH:MEDIA block from legacy v2 results (19 rows, 3 cards).
+(def- block-v2 ((doc any) (dr (pair f64 f64)) (er (pair f64 f64)) (vr (pair f64 f64)) (vt (pair f64 f64)) (vs (pair f64 f64))) -> str
   (let ((src (jget doc "source")))
     (cat "<!-- BENCH:MEDIA:START -->\n<p align=\"center\">\n"
          (picture "media-1" "Mobile media: PNG decode, Alien vs libpng and Wuffs (ms)")
          (picture "media-2" "Mobile media: PNG encode, Alien vs libpng (ms)")
          (picture "media-3" "Mobile media: lossless WebP decode and encode, Alien vs libwebp (ms)")
-         (picture "media-4" "Mobile media: JPEG decode and encode, Alien vs libjpeg-turbo (ms)")
          "</p>\n\n"
-         "- **Scope:** the frozen 23-row scored set of the [mobile media design](ALIEN-MOBILE-MEDIA-DESIGN.md#102-waves) (W1 18-row set + W8 VP8 lossy `photo1080_q75` + W10 4 JPEG rows).\n"
+         "- **Scope:** the frozen 19-row scored set of the [mobile media design](ALIEN-MOBILE-MEDIA-DESIGN.md#102-waves) (W1 18-row set + W8 VP8 lossy `photo1080_q75`).\n"
          "  - Alien at `-O2`, library tree `" (sub (str (jget src "lib_tree")) 0 12) "`.\n"
-         "  - Pinned libpng 1.6.59 (zlib 1.3.1), Wuffs 0.4.0-alpha.12, libwebp 1.6.0, and libjpeg-turbo 3.1.0 (`jpeg_simd="
-         (if (j/json-true-p (jget (jget doc "toolchain") "jpeg_simd")) "true" "false") "`).\n"
+         "  - Pinned libpng 1.6.59 (zlib 1.3.1), Wuffs 0.4.0-alpha.12, and libwebp 1.6.0.\n"
          "  - One " (if (j/json-true-p (jget (jget doc "host") "pinned")) "pinned " "unpinned ") (str (jget (jget doc "host") "cpu_model")) " core, "
          (str (jget doc "rounds")) " rotated rounds.\n"
          "  - Every row has identical plain and sanitized parity (bytes and geometry) before timing.\n"
@@ -1362,9 +1420,41 @@
          "x** the libwebp time on `photo1080_q75` (0-diff YUV + RGBA parity vs SIMD-disabled libwebp 1.6.0).\n"
          "- **Lossless WebP encode time:** Alien takes **" (f2 (car vt)) "x to " (f2 (cdr vt)) "x** the libwebp preset 0 time (`exact = 1`).\n"
          "- **Lossless WebP encode size:** Alien's files are **" (f2 (car vs)) "x to " (f2 (cdr vs)) "x** the preset 0 size.\n"
+         (w5-camera-lines doc)
+         (if (publishable-p doc) "- **Status:** publishable under the Section 9.3 run contract.\n"
+           (cat "- **Status:** exploratory (Section 9.3), so these are exploratory measurements, not published results:\n" (status-lines doc)))
+         "- **Data:** raw samples, report-only rows, oracle classes, fault tests, and memory telemetry are in [`bench/media/results.json`](../bench/media/results.json).\n"
+         "<!-- BENCH:MEDIA:END -->")))
+
+;; Renders the BENCH:MEDIA block from v3 results (23 rows, 4 cards).
+(def- block-v3 ((doc any) (dr (pair f64 f64)) (er (pair f64 f64)) (vr (pair f64 f64)) (vt (pair f64 f64)) (vs (pair f64 f64))
+                 (jdr (pair f64 f64)) (jer (pair f64 f64)) (jfr (pair f64 f64)) (jes (pair f64 f64))) -> str
+  (let ((src (jget doc "source")))
+    (cat "<!-- BENCH:MEDIA:START -->\n<p align=\"center\">\n"
+         (picture "media-1" "Mobile media: PNG decode, Alien vs libpng and Wuffs (ms)")
+         (picture "media-2" "Mobile media: PNG encode, Alien vs libpng (ms)")
+         (picture "media-3" "Mobile media: lossless WebP decode and encode, Alien vs libwebp (ms)")
+         (picture "media-4" "JPEG decode and encode, Alien vs libjpeg-turbo (ms)")
+         "</p>\n\n"
+         "- **Scope:** the frozen 23-row scored set of the [mobile media design](ALIEN-MOBILE-MEDIA-DESIGN.md#102-waves) (W1 18-row set + W8 VP8 lossy `photo1080_q75` + W10 4 JPEG rows).\n"
+         "  - Alien at `-O2`, library tree `" (sub (str (jget src "lib_tree")) 0 12) "`.\n"
+         "  - Pinned libpng 1.6.59 (zlib 1.3.1), Wuffs 0.4.0-alpha.12, libwebp 1.6.0, and libjpeg-turbo 3.1.0 (`jpeg_simd="
+         (if (j/json-true-p (jget (jget doc "toolchain") "jpeg_simd")) "true" "false") "`).\n"
+         "  - One " (if (j/json-true-p (jget (jget doc "host") "pinned")) "pinned " "unpinned ") (str (jget (jget doc "host") "cpu_model")) " core, "
+         (str (jget doc "rounds")) " rotated rounds.\n"
+         "  - Plain and sanitized parity verified before timing: 0-diff pixels and geometry on all decode and lossless encode rows; zero warnings, exact geometry, PSNR (`>= -0.25 dB`), and size-ratio (`<= 1.02x`) gates on JPEG encode rows.\n"
+         "- **PNG decode:** Alien takes **" (f2 (car dr)) "x to " (f2 (cdr dr)) "x** the libpng time across 8 rows.\n"
+         "- **PNG encode:** Alien takes **" (f2 (car er)) "x to " (f2 (cdr er)) "x** the libpng time across 4 rows.\n"
+         "- **Lossless WebP decode:** Alien takes **" (f2 (car vr)) "x to " (f2 (cdr vr)) "x** the libwebp time across 3 rows.\n"
+         "- **Lossy WebP decode (`VP8 `):** Alien takes **"
+         (let ((lr (ratio-range (jget doc "rows") (list "vp8-decode/photo1080_q75") "alien" "libwebp" 1000000.0 0.0 nil))) (f2 (car lr)))
+         "x** the libwebp time on `photo1080_q75` (0-diff YUV + RGBA parity vs SIMD-disabled libwebp 1.6.0).\n"
+         "- **Lossless WebP encode time:** Alien takes **" (f2 (car vt)) "x to " (f2 (cdr vt)) "x** the libwebp preset 0 time (`exact = 1`).\n"
+         "- **Lossless WebP encode size:** Alien's files are **" (f2 (car vs)) "x to " (f2 (cdr vs)) "x** the preset 0 size.\n"
          "- **JPEG decode:** Alien takes **" (f2 (car jdr)) "x to " (f2 (cdr jdr)) "x** the libjpeg-turbo 3.1.0 time across 2 rows (0-diff parity vs `JDCT_ISLOW`).\n"
-         "- **JPEG encode:** Alien takes **" (f2 (car jer)) "x to " (f2 (cdr jer)) "x** the libjpeg-turbo `optimize_coding=TRUE` time at Q75 (output size **"
-         (f2 (car jes)) "x to " (f2 (cdr jes)) "x**).\n"
+         "- **JPEG encode:** Alien takes **" (f2 (car jer)) "x to " (f2 (cdr jer)) "x** the libjpeg-turbo `optimize_coding=TRUE` time and **"
+         (f2 (car jfr)) "x to " (f2 (cdr jfr)) "x** the `optimize_coding=FALSE` time at Q75 (output size **"
+         (f2 (car jes)) "x to " (f2 (cdr jes)) "x**, passing zero-warning, PSNR, and size gates).\n"
          (w5-camera-lines doc)
          (if (publishable-p doc) "- **Status:** publishable under the Section 9.3 run contract.\n"
            (cat "- **Status:** exploratory (Section 9.3), so these are exploratory measurements, not published results:\n" (status-lines doc)))
@@ -1373,13 +1463,16 @@
 
 ;; One sub-bullet per failed Section 9.3 condition of an exploratory run.
 (def- status-lines ((doc any)) -> str
-  (let* ((rows (jget doc "rows")) (pinned (j/json-true-p (jget (jget doc "host") "pinned")))
+  (let* ((v3 (v3-p doc)) (rows (jget doc "rows")) (nrows (if v3 "23" "19"))
+         (pinned (j/json-true-p (jget (jget doc "host") "pinned")))
          (cpus (jget (jget doc "host") "online_cpus")) (cap (if (fixnump cpus) (f64* 0.10 (f64 cpus)) 0.0))
-         (noisy (noisy-rows rows 0 0)) (loaded (loaded-rows rows 0 cap 0)))
+         (noisy (noisy-rows rows 0 0)) (loaded (loaded-rows rows 0 cap 0))
+         (no-jsimd (and v3 (not (j/json-true-p (jget (jget doc "toolchain") "jpeg_simd"))))))
     (cat (if pinned "" "  - CPU pinning was not verified.\n")
          (if (j/json-true-p (jget (jget doc "source") "dirty")) "  - The source tree was dirty.\n" "")
-         (if (fx> loaded 0) (cat "  - Host load was above 10% in " (str loaded) " of 23 rows.\n") "")
-         (if (fx> noisy 0) (cat "  - The CV was 3% or more in " (str noisy) " of 23 rows.\n") ""))))
+         (if no-jsimd "  - libjpeg-turbo SIMD was inactive (`jpeg_simd=false`, scalar exploratory build).\n" "")
+         (if (fx> loaded 0) (cat "  - Host load was above 10% in " (str loaded) " of " nrows " rows.\n") "")
+         (if (fx> noisy 0) (cat "  - The CV was 3% or more in " (str noisy) " of " nrows " rows.\n") ""))))
 
 ;; Replaces the BENCH:MEDIA block of text (which must exist exactly once).
 (def- with-block ((text str) (blk str)) -> str
