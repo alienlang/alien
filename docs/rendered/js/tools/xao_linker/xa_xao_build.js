@@ -2298,12 +2298,15 @@ function xalOutputInputAlias(output, inputs) {
   }
 }
 
-/** Normalize target triples (x86-64-linux/x86_64-linux, aarch64-linux/arm64-linux) or return nil on invalid targets. */
+/** Normalize target triples (x86-64-linux/x86_64-linux, aarch64-linux/arm64-linux/aarch64/arm64) or return nil on invalid targets. */
 /** @param {string} tgt */
 function xalNormTarget(tgt) {
   if ((al_equal(tgt, "x86_64-linux") || al_equal(tgt, "x86-64-linux"))) {
     return "x86_64-linux";
-  } else if ((al_equal(tgt, "aarch64-linux") || al_equal(tgt, "arm64-linux"))) {
+  } else if ((al_equal(tgt, "aarch64-linux") ||
+    al_equal(tgt, "arm64-linux") ||
+    al_equal(tgt, "aarch64") ||
+    al_equal(tgt, "arm64"))) {
     return "aarch64-linux";
   } else {
     return null;
@@ -2820,13 +2823,14 @@ function xalPipeFail(err) {
   return [null, null, 0n, 0n, err, null];
 }
 
-/** Probe the exact compiler snapshot used for the cache key before enabling verified jobs. */
+/**
+ * Validate target/mode flags (`-O2` works on x86_64-linux and aarch64-linux; `--acr` is x86_64-linux only)
+ * and probe the exact compiler snapshot before enabling verified jobs.
+ */
 /** @caps (!io !fs !exec !actors !try) */
 function xalRunMissBuild(userPaths, fstats, srcMap, mkey, planPath, manifestPath, outElf, compilerBin, compBytes, compKey, compilerLabel, secret, target, isA64, cacheDir, nw, bssSize, tTot0, tScan0, stageInfo, tcMode) {
   if ((al_truthy(isA64) && (!(al_equal(xalAcrModeOf(tcMode), ""))))) {
     return xalFailStaged(stageInfo, "--acr / --acr-coop in alien-link is currently supported for x86_64-linux only");
-  } else if ((al_truthy(isA64) && al_truthy(xalO2ModeP(tcMode)))) {
-    return xalFailStaged(stageInfo, "-O2 in alien-link is currently supported for x86_64-linux only");
   } else if ((al_truthy(xalVerifyIrModeP(tcMode)) && (!al_truthy(xalCompilerVerifyIrP(compilerBin))))) {
     return xalFailStaged(stageInfo, "Compiler does not support --verify-ir");
   } else {

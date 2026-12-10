@@ -929,14 +929,12 @@ pub fn xac_unsupported_sec_flags_err(opts: XacOpts, mode: String) -> Val {
     }
 }
 
-/// Reject compiler flags (--caps, --check-contracts, --shake, --profile, --trace, or AArch64 -O2/--acr) unsupported by
+/// Reject compiler flags (--caps, --check-contracts, --shake, --profile, --trace, or AArch64 --acr) unsupported by
 /// XAO linker mode (AIR XAO7 objects for x86-64 or aarch64-linux).
 pub fn xac_unsupported_xao_flags_err(opts: XacOpts, mode: String) -> Val {
     let sec_err = xac_unsupported_sec_flags_err(opts, mode);
     if (!sec_err.is_none()) {
         sec_err
-    } else if (al_truthy(&(opts.get("o2"))) && al_truthy(&(xac_a64_target_p(opts)))) {
-        concat(mode, " does not support -O2 for aarch64-linux yet")
     } else if (al_truthy(&(opts.get("acr"))) && al_truthy(&(xac_a64_target_p(opts)))) {
         concat(mode, " does not support --acr for aarch64-linux yet")
     } else if (al_truthy(&(opts.get("acr"))) && al_truthy(&(opts.get("acr-rt-qos")))) {

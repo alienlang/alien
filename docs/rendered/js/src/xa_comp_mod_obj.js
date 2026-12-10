@@ -1,4 +1,4 @@
-// [Alien pure view (js) | 189 fns, 0 structs | 18 effectful]
+// [Alien pure view (js) | 191 fns, 0 structs | 18 effectful]
 // integer model: every Alien integer is a BigInt (123n; exact, arbitrary precision); f64 values are Numbers;
 // mixing the two throws TypeError as in Alien. String(x) prints an integer without the n suffix.
 // Alien semantics helpers used below
@@ -2347,6 +2347,73 @@ function xaObjPrepLmod(forms, td, libP, pfx, minos, sdk, capsStr, shk, o2, contr
   return xaObjPrepLmodFpc(forms, td, libP, pfx, minos, sdk, capsStr, shk, o2, contracts, tcMode, allowStash, null);
 }
 
+/** Collect `xa-air-par-lower-chunk` results into `(funcs . data)`, propagating the first worker error in LPT bucket order if any. */
+// local
+/** @param {bigint} i @param {bigint} n */
+function xaObjCollectLowerRes(resVec, i, n, faccRev, daccRev) {
+  if ((i >= n)) {
+    return xaAirOk(cons(reverse(faccRev), reverse(daccRev)));
+  } else {
+    const cr = al_vec_ref(resVec, i);
+    if (al_truthy(xaAirErrP(cr))) {
+      return cr;
+    } else {
+      const pl = tail(cr);
+      return xaObjCollectLowerRes(resVec, al_wrap((i + 1n)), n, xaRevPrepend(head(pl), faccRev), xaRevPrepend(tail(pl), daccRev));
+    }
+  }
+}
+
+/** Lower `cmod` to AIR-H using deterministic LPT `pmap-vec` when `>= 64` defs and no FFI callbacks. */
+// local
+function xaObjLowerCmodPar(cmod, topFn) {
+  if ((xaListLen(xaCmodXcmfunord(cmod)) < 64n)) {
+    return xaAirLLowerModCmodOpts(cmod, topFn, ["module", true, null]);
+  } else {
+    const cbMap = xaFfiCollectCallbackMap(cmod);
+    const hasCb = (al_bool((!(cbMap === null))) && al_bool((al_len(cbMap) > 0n)));
+    if (al_truthy(hasCb)) {
+      return xaAirLLowerModCmodOpts(cmod, topFn, ["module", true, null]);
+    } else {
+      const tfn = ((topFn === null) ? "xa_main" : ((stringp(topFn) && (al_len(topFn) > 0n)) ? topFn : (() => {
+        const ts = xaAirIdentStr(topFn);
+        if (stringp(ts)) {
+          return ts;
+        } else {
+          return "xa_main";
+        }
+      })()));
+      const sr = xaAirLScanCmod(cmod, tfn, null);
+      if (al_truthy(xaAirErrP(sr))) {
+        return sr;
+      } else {
+        const sigs = nth(0n, tail(sr));
+        const defs = nth(1n, tail(sr));
+        const n = xaListLen(defs);
+        const pureClo = xaAirLCmodPureCloP(cmod, true);
+        const hasExt = xaAirLHasExternCSigsP(sigs);
+        const mr = (
+          (n < 64n)
+            ? xaAirParLowerChunk([0n, defs, sigs, tfn, pureClo])
+            : (() => {
+              const chunks = xaAirLptPartition(xaAirWeightDefsLoop(defs, null), xaAirChooseNchunks(n, null));
+              const tasks = xaAirMkLowerTasks(chunks, 0n, sigs, tfn, pureClo, null);
+              return xaObjCollectLowerRes(pmapVec(xaAirParLowerChunk, tasks), 0n, al_len(tasks), null, null);
+            })()
+        );
+        if (al_truthy(xaAirErrP(mr))) {
+          return mr;
+        } else {
+          const fns0 = head(tail(mr));
+          const fns = xaAirLTagModLocals(xaAirLFixEffectsOpts(fns0, hasExt), cmod, tfn, cbMap);
+          const mattrs = (al_truthy(hasExt) ? ["target-independent", "privileged"] : ["target-independent"]);
+          return xaAirOk(xaAirMkMod("module", tail(tail(mr)), fns, mattrs));
+        }
+      }
+    }
+  }
+}
+
 /** `xa-obj-prep-lmod` with explicit `--fp-contract` override (`"fast"`, `"off"`, or `nil` for `--` CLI fallback). */
 /** @caps (!io !try !jit) */
 function xaObjPrepLmodFpc(forms, td, libP, pfx, minos, sdk, capsStr, shk, o2, contracts, tcMode, allowStash, fpContract) {
@@ -2360,12 +2427,12 @@ function xaObjPrepLmodFpc(forms, td, libP, pfx, minos, sdk, capsStr, shk, o2, co
   const exps = (pairp(ffi) ? tail(ffi) : null);
   const topFn = xaAirPickTopFn(xaCmodXcmfuns(cmod0), 0n);
   const fnLblMap0 = xaAirBuildFnLblMap(cmod0, topFn);
-  const lr = xaAirLLowerModCmodOpts(cmod0, topFn, ["module", true, null]);
+  const lr = xaObjLowerCmodPar(cmod0, topFn);
   const hmod0 = (al_truthy(xaAirErrP(lr)) ? (() => { throw new Error(tail(lr)); })() : tail(lr));
   const hmod = (al_truthy(xaObjWasmNoSimdP(td)) ? xaObjNoLoopVecMod(hmod0) : hmod0);
   const modData = xaAirModData(hmod);
   const dataMap = xaAirBuildDataMapLoop(modData, new Map());
-  const lmod0 = xaAirOptCompileHmodOpts(null, hmod, null);
+  const lmod0 = xaAirOptCompileHmod(null, hmod);
   const lmod = (al_truthy(xaTgtWasmP(td)) ? xaObjWasmUnspecPrintMod(lmod0) : lmod0);
   const lfuncs = xaAirModFuncs(lmod);
   const fnLblMap = xaAirRegLiftedLamsLoop(lfuncs, fnLblMap0, 0n);

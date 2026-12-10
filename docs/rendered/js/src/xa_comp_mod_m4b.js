@@ -1,4 +1,4 @@
-// [Alien pure view (js) | 216 fns, 0 structs | 21 effectful]
+// [Alien pure view (js) | 217 fns, 0 structs | 21 effectful]
 // integer model: every Alien integer is a BigInt (123n; exact, arbitrary precision); f64 values are Numbers;
 // mixing the two throws TypeError as in Alien. String(x) prints an integer without the n suffix.
 // Alien semantics helpers used below
@@ -1807,16 +1807,16 @@ function xaAirM4bInlineBlocks(blocks, i, n, caller, candidates, ctx) {
 }
 
 /**
- * Rewrite callers with a small per-function expansion budget (`thin` names the thin callees), retaining original
- * exported definitions.
+ * Rewrite one caller with a small per-function expansion budget (`thin` names thin callees) and jump merging,
+ * skipping callers with zero matching `call` sites before allocating block-name maps.
  */
-function xaAirM4bInlineAirFns(fns, candidates, thin, acc) {
-  if ((fns === null)) {
-    return reverse(acc);
+function xaAirM4bInlineAirOne(fn, candidates, thin) {
+  const blocks = xaAirFnBlocks(fn);
+  const nb = al_len(blocks);
+  if (((nb <= 0n) ||
+    (!(al_truthy(xaAirOptHInlineHasSiteP(blocks, 0n, nb, candidates, xaAirFnName(fn))))))) {
+    return fn;
   } else {
-    const fn = head(fns);
-    const blocks = xaAirFnBlocks(fn);
-    const nb = al_len(blocks);
     const nf = xaAirM4bInlineBlocks(blocks, 0n, nb, fn, candidates, [
       xaAirFnValtbl(fn),
       0n,
@@ -1826,9 +1826,25 @@ function xaAirM4bInlineAirFns(fns, candidates, thin, acc) {
       0n,
       thin,
       0n,
-      ((nb > 0n) ? xaAirVHasAttrP(xaAirBlkAttrs(al_at(blocks, 0n)), "cold") : null)
+      xaAirVHasAttrP(xaAirBlkAttrs(al_at(blocks, 0n)), "cold")
     ]);
-    return xaAirM4bInlineAirFns(tail(fns), candidates, thin, cons((al_eq(nf, fn) ? fn : xaAirM4bMergeJumps(nf)), acc));
+    if (al_eq(nf, fn)) {
+      return fn;
+    } else {
+      return xaAirM4bMergeJumps(nf);
+    }
+  }
+}
+
+/**
+ * Rewrite callers with a small per-function expansion budget (`thin` names the thin callees), retaining original
+ * exported definitions.
+ */
+function xaAirM4bInlineAirFns(fns, candidates, thin, acc) {
+  if ((fns === null)) {
+    return reverse(acc);
+  } else {
+    return xaAirM4bInlineAirFns(tail(fns), candidates, thin, cons(xaAirM4bInlineAirOne(head(fns), candidates, thin), acc));
   }
 }
 
@@ -2337,11 +2353,11 @@ function xaAirChooseNchunks(n, unifiedJitP) {
   }
 }
 
-/** Lower a list of scanned definitions to AIR-H, using LPT-balanced parallel chunks only when `>= 160` defs justify CFG marshaling. */
+/** Lower a list of scanned definitions to AIR-H, using LPT-balanced parallel chunks from 64 defs on. */
 function xaAirM4bLowerDefsPar(defs, sigs, topFn, pureClo) {
   const n = xaListLen(defs);
-  if ((n >= 160n)) {
-    const k = 16n;
+  if ((n >= 64n)) {
+    const k = ((n >= 160n) ? 16n : 8n);
     const chunks = xaAirLptPartition(xaAirWeightDefsLoop(defs, null), k);
     const tasks = xaAirMkLowerTasks(chunks, 0n, sigs, topFn, pureClo, null);
     return xaAirMergeLowerChunks(pmapVec(xaAirParLowerChunk, tasks), 0n, null, null);
@@ -4179,7 +4195,7 @@ function xaAirM4bO2InlineSinglePass(cmod, plan0, chk) {
   const finalCmod = nth(0n, pk);
   const finalFns = nth(1n, pk);
   const data = nth(2n, pk);
-  if ((xaListLen(finalFns) >= 128n)) {
+  if ((xaListLen(finalFns) >= 64n)) {
     return xaAirM4bFinishHmodPar(finalCmod, topFn, null, finalFns, data, chk);
   } else {
     const _c = xaAirRunDeferredChk(chk);

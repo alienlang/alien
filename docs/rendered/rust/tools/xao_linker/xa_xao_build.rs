@@ -2242,11 +2242,11 @@ pub fn xal_output_input_alias(output: Val, inputs: Val) -> Val {
     }
 }
 
-/// Normalize target triples (x86-64-linux/x86_64-linux, aarch64-linux/arm64-linux) or return nil on invalid targets.
+/// Normalize target triples (x86-64-linux/x86_64-linux, aarch64-linux/arm64-linux/aarch64/arm64) or return nil on invalid targets.
 pub fn xal_norm_target(tgt: String) -> Val {
     if ((tgt == "x86_64-linux") || (tgt == "x86-64-linux")) {
         "x86_64-linux"
-    } else if ((tgt == "aarch64-linux") || (tgt == "arm64-linux")) {
+    } else if ((tgt == "aarch64-linux") || (tgt == "arm64-linux") || (tgt == "aarch64") || (tgt == "arm64")) {
         "aarch64-linux"
     } else {
         None
@@ -2791,13 +2791,12 @@ fn xal_pipe_fail(err: Val) -> Vec<Val> {
     vec![None, None, 0, 0, err, None]
 }
 
-/// Probe the exact compiler snapshot used for the cache key before enabling verified jobs.
+/// Validate target/mode flags (`-O2` works on x86_64-linux and aarch64-linux; `--acr` is x86_64-linux only)
+/// and probe the exact compiler snapshot before enabling verified jobs.
 // !caps: (!io !fs !exec !actors !try)
 pub fn xal_run_miss_build(user_paths: Val, fstats: Val, src_map: Val, mkey: Val, plan_path: Val, manifest_path: Val, out_elf: Val, compiler_bin: Val, comp_bytes: Val, comp_key: Val, compiler_label: Val, secret: Val, target: Val, is_a64: Val, cache_dir: Val, nw: Val, bss_size: Val, t_tot0: Val, t_scan0: Val, stage_info: Val, tc_mode: Val) -> Val {
     if (al_truthy(&(is_a64)) && (!(xal_acr_mode_of(tc_mode) == ""))) {
         xal_fail_staged(stage_info, "--acr / --acr-coop in alien-link is currently supported for x86_64-linux only")
-    } else if (al_truthy(&(is_a64)) && al_truthy(&(xal_o2_mode_p(tc_mode)))) {
-        xal_fail_staged(stage_info, "-O2 in alien-link is currently supported for x86_64-linux only")
     } else if (al_truthy(&(xal_verify_ir_mode_p(tc_mode))) &&
         (!al_truthy(&(xal_compiler_verify_ir_p(compiler_bin))))) {
         xal_fail_staged(stage_info, "Compiler does not support --verify-ir")

@@ -1120,17 +1120,25 @@
         (list (nth 1 r) (nth 2 r) (nth 3 r) (nth 4 r) (nth 0 r) (nth 5 r) (nth 6 ctx) (nth 6 r)
               (and (fx< (fx+ i 1) n) (xa-air-v-has-attr-p (xa-air-blk-attrs (at blocks (fx+ i 1))) "cold")))))))
 
+;; Rewrite one caller with a small per-function expansion budget (`thin` names thin callees) and jump merging,
+;; skipping callers with zero matching `call` sites before allocating block-name maps.
+(def xa-air-m4b-inline-air-one (fn candidates thin)
+  (let* ((blocks (xa-air-fn-blocks fn))
+         (nb (len blocks)))
+    (if (or (fx<= nb 0) (not (xa-air-opt-h-inline-has-site-p blocks 0 nb candidates (xa-air-fn-name fn))))
+      fn
+      (let ((nf (xa-air-m4b-inline-blocks blocks 0 nb fn candidates
+                  (list (xa-air-fn-valtbl fn) 0 (xa-air-opt-h-inline-seed-bnames blocks 0 nb (map)) 0 nil 0 thin 0
+                        (xa-air-v-has-attr-p (xa-air-blk-attrs (at blocks 0)) "cold")))))
+        (if (eq nf fn) fn (xa-air-m4b-merge-jumps nf))))))
+
 ;; Rewrite callers with a small per-function expansion budget (`thin` names the thin callees), retaining original
 ;; exported definitions.
 (def xa-air-m4b-inline-air-fns (fns candidates thin acc)
-  (if (null fns) (reverse acc)
-    (let* ((fn (car fns))
-           (blocks (xa-air-fn-blocks fn))
-           (nb (len blocks))
-           (nf (xa-air-m4b-inline-blocks blocks 0 nb fn candidates
-                 (list (xa-air-fn-valtbl fn) 0 (xa-air-opt-h-inline-seed-bnames blocks 0 nb (map)) 0 nil 0 thin 0
-                       (and (fx> nb 0) (xa-air-v-has-attr-p (xa-air-blk-attrs (at blocks 0)) "cold"))))))
-      (xa-air-m4b-inline-air-fns (cdr fns) candidates thin (cons (if (eq nf fn) fn (xa-air-m4b-merge-jumps nf)) acc)))))
+  (if (null fns)
+    (reverse acc)
+    (xa-air-m4b-inline-air-fns (cdr fns) candidates thin
+      (cons (xa-air-m4b-inline-air-one (car fns) candidates thin) acc))))
 
 ;; Count each terminator edge into a block (`blk-ref`, also inside `sw-arm`) in `cnt`.
 (def- xa-air-m4b-mj-count (ops cnt)
@@ -1442,11 +1450,11 @@
     (unified-jit-p 7)
     (t 8)))
 
-;; Lower a list of scanned definitions to AIR-H, using LPT-balanced parallel chunks only when `>= 160` defs justify CFG marshaling.
+;; Lower a list of scanned definitions to AIR-H, using LPT-balanced parallel chunks from 64 defs on.
 (def xa-air-m4b-lower-defs-par (defs sigs top-fn pure-clo)
   (let ((n (xa-list-len defs)))
-    (if (fx>= n 160)
-      (let* ((k 16)
+    (if (fx>= n 64)
+      (let* ((k (if (fx>= n 160) 16 8))
              (chunks (xa-air-lpt-partition (xa-air-weight-defs-loop defs nil) k))
              (tasks (xa-air-mk-lower-tasks chunks 0 sigs top-fn pure-clo nil)))
         (xa-air-merge-lower-chunks (pmap-vec xa-air-par-lower-chunk tasks) 0 nil nil))
@@ -2585,7 +2593,7 @@
          (final-cmod (nth 0 pk))
          (final-fns (nth 1 pk))
          (data (nth 2 pk)))
-    (if (fx>= (xa-list-len final-fns) 128)
+    (if (fx>= (xa-list-len final-fns) 64)
       (xa-air-m4b-finish-hmod-par final-cmod top-fn nil final-fns data chk)
       (let ((_c (xa-air-run-deferred-chk chk)))
         (xa-air-m4b-finish-hmod final-cmod top-fn nil nil t

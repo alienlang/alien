@@ -3264,11 +3264,14 @@ inline AlVal al_send(const AlVal&, const AlVal&) { return nullptr; }
   }
 }
 
-/// Normalize target triples (x86-64-linux/x86_64-linux, aarch64-linux/arm64-linux) or return nil on invalid targets.
+/// Normalize target triples (x86-64-linux/x86_64-linux, aarch64-linux/arm64-linux/aarch64/arm64) or return nil on invalid targets.
 [[nodiscard]] AlVal xal_norm_target(std::string tgt) {
   if (al_equal(tgt, "x86_64-linux") || al_equal(tgt, "x86-64-linux")) {
     return "x86_64-linux";
-  } else if (al_equal(tgt, "aarch64-linux") || al_equal(tgt, "arm64-linux")) {
+  } else if (al_equal(tgt, "aarch64-linux") ||
+    al_equal(tgt, "arm64-linux") ||
+    al_equal(tgt, "aarch64") ||
+    al_equal(tgt, "arm64")) {
     return "aarch64-linux";
   } else {
     return nullptr;
@@ -3862,18 +3865,14 @@ inline AlVal al_send(const AlVal&, const AlVal&) { return nullptr; }
   return std::vector<AlVal>{nullptr, nullptr, int64_t{0}, int64_t{0}, err, nullptr};
 }
 
-/// Probe the exact compiler snapshot used for the cache key before enabling verified jobs.
+/// Validate target/mode flags (`-O2` works on x86_64-linux and aarch64-linux; `--acr` is x86_64-linux only)
+/// and probe the exact compiler snapshot before enabling verified jobs.
 // effects: (!io !fs !exec !actors !try)
 [[nodiscard]] AlVal xal_run_miss_build(auto user_paths, auto fstats, auto src_map, auto mkey, auto plan_path, auto manifest_path, auto out_elf, auto compiler_bin, auto comp_bytes, auto comp_key, auto compiler_label, auto secret, auto target, auto is_a64, auto cache_dir, auto nw, auto bss_size, auto t_tot0, auto t_scan0, auto stage_info, auto tc_mode) {
   if (al_truthy(is_a64) && (!(al_equal(xal_acr_mode_of(al_narrow<std::string>(tc_mode)), "")))) {
     return xal_fail_staged(
       stage_info,
       "--acr / --acr-coop in alien-link is currently supported for x86_64-linux only"
-    );
-  } else if (al_truthy(is_a64) && xal_o2_mode_p(al_narrow<std::string>(tc_mode))) {
-    return xal_fail_staged(
-      stage_info,
-      "-O2 in alien-link is currently supported for x86_64-linux only"
     );
   } else if (al_truthy(xal_verify_ir_mode_p(tc_mode)) &&
     (!xal_compiler_verify_ir_p(al_narrow<std::string>(compiler_bin)))) {

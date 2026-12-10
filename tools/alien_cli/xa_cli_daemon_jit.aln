@@ -626,14 +626,12 @@ $me\" ] || exit 2; exit 0; fi; exit 1"))
      (cat mode " does not support --check-contracts"))
     (t nil)))
 
-;; Reject compiler flags (--caps, --check-contracts, --shake, --profile, --trace, or AArch64 -O2/--acr) unsupported by
+;; Reject compiler flags (--caps, --check-contracts, --shake, --profile, --trace, or AArch64 --acr) unsupported by
 ;; XAO linker mode (AIR XAO7 objects for x86-64 or aarch64-linux).
 (def xac-unsupported-xao-flags-err ((opts xac-Opts) (mode str)) -> any
   (let ((sec-err (xac-unsupported-sec-flags-err opts mode)))
     (cond
       ((not (null sec-err)) sec-err)
-      ((and (get opts "o2") (xac-a64-target-p opts))
-       (cat mode " does not support -O2 for aarch64-linux yet"))
       ((and (get opts "acr") (xac-a64-target-p opts))
        (cat mode " does not support --acr for aarch64-linux yet"))
       ((and (get opts "acr") (get opts "acr-rt-qos"))

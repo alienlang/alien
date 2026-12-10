@@ -3735,7 +3735,7 @@ pub fn xa_air_sroa_clo_fns_loop(fs: Val, orig: Val, fm: Val, dk: Val, acc: Val, 
 /// Module entry of closure devirtualization, run before the AIR-H inliner: escape-free local closures of `-O2` functions
 /// become direct inlined calls of their lambdas (captures passed as values), and their allocations disappear.
 pub fn xa_air_sroa_clo_fns(fns: Val, dk: Val) -> Val {
-    xa_air_sroa_clo_fns_loop(fns, fns, xa_air_sroa_fn_map(fns, HashMap::new()), (if dk.is_none() { HashMap::new() } else { dk }), None, None)
+    xa_air_opt_par_sroa_clo_fns(fns, dk)
 }
 
 /// Repeats SROA rounds (bounded by `fuel`) so a record that only escaped into another record's fields (`Point` inside

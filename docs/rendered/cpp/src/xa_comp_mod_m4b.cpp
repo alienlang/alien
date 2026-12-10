@@ -1,4 +1,4 @@
-// [Alien pure view (cpp) | 216 fns, 0 structs | 21 effectful]
+// [Alien pure view (cpp) | 217 fns, 0 structs | 21 effectful]
 
 #include <any>
 #include <cstddef>
@@ -2768,15 +2768,15 @@ inline std::vector<AlVal> al_pmap(const AlVal&, const AlVal&) { return {}; }
   }
 }
 
-/// Rewrite callers with a small per-function expansion budget (`thin` names the thin callees), retaining original
-/// exported definitions.
-[[nodiscard]] AlVal xa_air_m4b_inline_air_fns(auto fns, auto candidates, auto thin, auto acc) {
-  if (al_is_null(fns)) {
-    return al_reverse(acc);
+/// Rewrite one caller with a small per-function expansion budget (`thin` names thin callees) and jump merging,
+/// skipping callers with zero matching `call` sites before allocating block-name maps.
+[[nodiscard]] AlVal xa_air_m4b_inline_air_one(auto fn, auto candidates, auto thin) {
+  const auto blocks = xa_air_fn_blocks(fn);
+  const auto nb = al_len(blocks);
+  if ((nb <= int64_t{0}) ||
+    (!(al_truthy(xa_air_opt_h_inline_has_site_p(blocks, int64_t{0}, nb, candidates, xa_air_fn_name(fn)))))) {
+    return fn;
   } else {
-    const auto fn = al_head(fns);
-    const auto blocks = xa_air_fn_blocks(fn);
-    const auto nb = al_len(blocks);
     const auto nf = xa_air_m4b_inline_blocks(
       blocks,
       int64_t{0},
@@ -2792,19 +2792,28 @@ inline std::vector<AlVal> al_pmap(const AlVal&, const AlVal&) { return {}; }
         int64_t{0},
         thin,
         int64_t{0},
-        al_and(
-          (nb > int64_t{0}),
-          [&]() -> AlVal {
-            return xa_air_v_has_attr_p(xa_air_blk_attrs(al_at_c<0>(blocks)), "cold");
-          }
-        )
+        xa_air_v_has_attr_p(xa_air_blk_attrs(al_at_c<0>(blocks)), "cold")
       )
     );
+    if (al_eq(nf, fn)) {
+      return fn;
+    } else {
+      return xa_air_m4b_merge_jumps(nf);
+    }
+  }
+}
+
+/// Rewrite callers with a small per-function expansion budget (`thin` names the thin callees), retaining original
+/// exported definitions.
+[[nodiscard]] AlVal xa_air_m4b_inline_air_fns(auto fns, auto candidates, auto thin, auto acc) {
+  if (al_is_null(fns)) {
+    return al_reverse(acc);
+  } else {
     return xa_air_m4b_inline_air_fns(
       al_tail(fns),
       candidates,
       thin,
-      al_cons(al_if(al_eq(nf, fn), [&]() { return fn; }, [&]() { return xa_air_m4b_merge_jumps(nf); }), acc)
+      al_cons(xa_air_m4b_inline_air_one(al_head(fns), candidates, thin), acc)
     );
   }
 }
@@ -3430,11 +3439,11 @@ inline std::vector<AlVal> al_pmap(const AlVal&, const AlVal&) { return {}; }
   }
 }
 
-/// Lower a list of scanned definitions to AIR-H, using LPT-balanced parallel chunks only when `>= 160` defs justify CFG marshaling.
+/// Lower a list of scanned definitions to AIR-H, using LPT-balanced parallel chunks from 64 defs on.
 [[nodiscard]] AlVal xa_air_m4b_lower_defs_par(auto defs, auto sigs, auto top_fn, auto pure_clo) {
   const auto n = xa_list_len(defs);
-  if (n >= int64_t{160}) {
-    const auto k = int64_t{16};
+  if (n >= int64_t{64}) {
+    const auto k = ((n >= int64_t{160}) ? int64_t{16} : int64_t{8});
     const auto chunks = xa_air_lpt_partition(xa_air_weight_defs_loop(defs, nullptr), k);
     const auto tasks = xa_air_mk_lower_tasks(chunks, int64_t{0}, sigs, top_fn, pure_clo, nullptr);
     return xa_air_merge_lower_chunks(
@@ -5714,7 +5723,7 @@ inline std::vector<AlVal> al_pmap(const AlVal&, const AlVal&) { return {}; }
   const auto final_cmod = al_nth(int64_t{0}, pk);
   const auto final_fns = al_nth(int64_t{1}, pk);
   const auto data = al_nth(int64_t{2}, pk);
-  if (xa_list_len(final_fns) >= int64_t{128}) {
+  if (xa_list_len(final_fns) >= int64_t{64}) {
     return xa_air_m4b_finish_hmod_par(final_cmod, top_fn, nullptr, final_fns, data, chk);
   } else {
     [[maybe_unused]] const auto _c = xa_air_run_deferred_chk(chk);

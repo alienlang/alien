@@ -1,4 +1,4 @@
-// [Alien pure view (go) | 216 fns, 0 structs | 21 effectful]
+// [Alien pure view (go) | 217 fns, 0 structs | 21 effectful]
 package alien
 
 // Alien semantics helpers used below
@@ -2105,15 +2105,15 @@ func xaAirM4bInlineBlocks(blocks any, i any, n any, caller any, candidates any, 
 	}
 }
 
-// Rewrite callers with a small per-function expansion budget (`thin` names the thin callees), retaining original
-// exported definitions.
-func xaAirM4bInlineAirFns(fns any, candidates any, thin any, acc any) any {
-	if (fns == nil) {
-		return reverse(acc)
+// Rewrite one caller with a small per-function expansion budget (`thin` names thin callees) and jump merging,
+// skipping callers with zero matching `call` sites before allocating block-name maps.
+func xaAirM4bInlineAirOne(fn any, candidates any, thin any) any {
+	blocks := xaAirFnBlocks(fn)
+	nb := alLen(blocks)
+	if ((nb <= 0) ||
+		(!(alTruthy(xaAirOptHInlineHasSiteP(blocks, 0, nb, candidates, xaAirFnName(fn)))))) {
+		return fn
 	} else {
-		fn := alHead(fns)
-		blocks := xaAirFnBlocks(fn)
-		nb := alLen(blocks)
 		nf := xaAirM4bInlineBlocks(
 			blocks,
 			0,
@@ -2129,14 +2129,28 @@ func xaAirM4bInlineAirFns(fns any, candidates any, thin any, acc any) any {
 				0,
 				thin,
 				0,
-				alAnd((nb > 0), func() any { return xaAirVHasAttrP(xaAirBlkAttrs(alAt(blocks, 0)), "cold") }),
+				xaAirVHasAttrP(xaAirBlkAttrs(alAt(blocks, 0)), "cold"),
 			},
 		)
+		if alEq(nf, fn) {
+			return fn
+		} else {
+			return xaAirM4bMergeJumps(nf)
+		}
+	}
+}
+
+// Rewrite callers with a small per-function expansion budget (`thin` names the thin callees), retaining original
+// exported definitions.
+func xaAirM4bInlineAirFns(fns any, candidates any, thin any, acc any) any {
+	if (fns == nil) {
+		return reverse(acc)
+	} else {
 		return xaAirM4bInlineAirFns(
 			alTail(fns),
 			candidates,
 			thin,
-			alCons(func() any { if alEq(nf, fn) { return fn }; return xaAirM4bMergeJumps(nf) }(), acc),
+			alCons(xaAirM4bInlineAirOne(alHead(fns), candidates, thin), acc),
 		)
 	}
 }
@@ -2694,11 +2708,11 @@ func xaAirChooseNchunks(n any, unifiedJitP any) any {
 	}
 }
 
-// Lower a list of scanned definitions to AIR-H, using LPT-balanced parallel chunks only when `>= 160` defs justify CFG marshaling.
+// Lower a list of scanned definitions to AIR-H, using LPT-balanced parallel chunks from 64 defs on.
 func xaAirM4bLowerDefsPar(defs any, sigs any, topFn any, pureClo any) any {
 	n := xaListLen(defs)
-	if (n >= 160) {
-		k := 16
+	if (n >= 64) {
+		k := func() any { if (n >= 160) { return 16 }; return 8 }()
 		chunks := xaAirLptPartition(xaAirWeightDefsLoop(defs, nil), k)
 		tasks := xaAirMkLowerTasks(chunks, 0, sigs, topFn, pureClo, nil)
 		return xaAirMergeLowerChunks(pmapVec(xaAirParLowerChunk, tasks), 0, nil, nil)
@@ -4716,7 +4730,7 @@ func xaAirM4bO2InlineSinglePass(cmod any, plan0 any, chk any) any {
 	finalCmod := nth(0, pk)
 	finalFns := nth(1, pk)
 	data := nth(2, pk)
-	if (xaListLen(finalFns) >= 128) {
+	if (xaListLen(finalFns) >= 64) {
 		return xaAirM4bFinishHmodPar(finalCmod, topFn, nil, finalFns, data, chk)
 	} else {
 		_c := xaAirRunDeferredChk(chk)

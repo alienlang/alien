@@ -3209,7 +3209,7 @@ def xa_air_sroa_clo_fns_loop(fs, orig, fm, dk, acc, chg):
 # Module entry of closure devirtualization, run before the AIR-H inliner: escape-free local closures of `-O2` functions
 # become direct inlined calls of their lambdas (captures passed as values), and their allocations disappear.
 def xa_air_sroa_clo_fns(fns, dk):
-    return xa_air_sroa_clo_fns_loop(fns, fns, xa_air_sroa_fn_map(fns, {}), ({} if (dk is None) else dk), None, None)
+    return xa_air_opt_par_sroa_clo_fns(fns, dk)
 
 # Repeats SROA rounds (bounded by `fuel`) so a record that only escaped into another record's fields (`Point` inside
 # `Rect`) is replaced once its container is gone. Guard tails become extensible once this invocation versions a

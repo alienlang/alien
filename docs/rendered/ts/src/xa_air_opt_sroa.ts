@@ -3823,7 +3823,7 @@ export function xaAirSroaCloFnsLoop(fs: unknown, orig: unknown, fm: unknown, dk:
  * become direct inlined calls of their lambdas (captures passed as values), and their allocations disappear.
  */
 export function xaAirSroaCloFns(fns: unknown, dk: unknown): unknown {
-  return xaAirSroaCloFnsLoop(fns, fns, xaAirSroaFnMap(fns, new Map()), ((dk === null) ? new Map() : dk), null, null);
+  return xaAirOptParSroaCloFns(fns, dk);
 }
 
 /**
