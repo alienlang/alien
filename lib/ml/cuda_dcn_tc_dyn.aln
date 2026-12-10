@@ -522,23 +522,25 @@
                (ins "setp.lt.u32 %p7, %r53, 4") (ins (cat "@%p7 bra " lb))
                (ins "shl.b64 %rd23, %rd18, 2") (ins "add.u64 %rd14, %rd14, %rd23"))))))
 
-  ;; Emits unpredicated fast-interior 4-row cp.async.cg.L2::256B burst for A or B into literal stage offset woff.
-  (def- tc-emit-cp-fast ((is-a bool) (tb bool) (woff i64)) -> (list str)
+  ;; Emits 2 rows (pair in {0, 1}) of unpredicated fast-interior cp.async.cg.L2::256B for A or B into stage offset woff.
+  ;; When commit-p is true (pair == 1 of the second operand), appends cp.async.commit_group.
+  (def- tc-emit-cp-fast-2 ((is-a bool) (tb bool) (woff i64) (pair i64) (commit-p bool)) -> (list str)
     (let ((sm (if is-a "%r20" "%r21"))
           (gp (if is-a "%rd10" "%rd14"))
-          (st (if (or is-a tb) "%rd19" "%rd18")))
+          (st (if (or is-a tb) "%rd19" "%rd18"))
+          (i0 (fx* pair 2)))
       (append
-       (list (ins (cat "mov.u64 %rd22, " gp)))
-       (for-range 0 4
-         (lambda ((i i64))
-           (append
-            (list (ins (cat "cp.async.cg.shared.global.L2::256B [" sm "+" (str (fx+ woff (fx* i 2048))) "], [%rd22], 16")))
-            (if (fx< i 3) (list (ins (cat "add.u64 %rd22, %rd22, " st))) nil)))
-         nil)
-       (if (or is-a tb)
-         (list (ins (cat "add.u64 " gp ", " gp ", 64")))
-         (list (ins "add.u64 %rd14, %rd14, %rd17")))
-       (if is-a nil (list (ins "cp.async.commit_group"))))))
+       (if (fx= pair 0) (list (ins (cat "mov.u64 %rd22, " gp))) nil)
+       (list (ins (cat "cp.async.cg.shared.global.L2::256B [" sm "+" (str (fx+ woff (fx* i0 2048))) "], [%rd22], 16"))
+             (ins (cat "add.u64 %rd22, %rd22, " st))
+             (ins (cat "cp.async.cg.shared.global.L2::256B [" sm "+" (str (fx+ woff (fx* (fx+ i0 1) 2048))) "], [%rd22], 16")))
+       (if (fx= pair 0)
+         (list (ins (cat "add.u64 %rd22, %rd22, " st)))
+         (append
+          (if (or is-a tb)
+            (list (ins (cat "add.u64 " gp ", " gp ", 64")))
+            (list (ins "add.u64 %rd14, %rd14, %rd17")))
+          (if commit-p (list (ins "cp.async.commit_group")) nil))))))
 
   ;; Emits ldmatrix.x4(.trans) for BK=32 B slice np in {0..3}, ksub in {0..1}, literal stage offset soff.
   (def- tc-load-b1 ((tb bool) (ksub i64) (np i64) (soff i64) (rb i64)) -> str
@@ -547,7 +549,7 @@
       (emit-ldm4 t rb (rg (fx+ 26 np)) (fx+ soff (fx* ksub 4096)))))
 
   ;; Emits 1 ksub step (np = 0..3) of the 64x64 warp tile (32 MMAs + ping-pong B + rolling A reload).
-  ;; Spreads cp.async across ks=0,np=0 (A) and ks=1,np=0 (B) in L_kfast; uses wait_group 2 for 4-stage overlap.
+  ;; Spreads B-first 2-row cp.async in L_kfast (B at ks=0, np=0,2; A at ks=1, np=0,2 with cp.async.commit_group at ks=1, np=2); uses wait_group 2 for 4-stage overlap.
   ;; In L_ktail (fast-p = nil), guards next-stage ldmatrix loads on (r60 + 1 < r7) so final K-tiles never read uninit SMEM.
   (def- tc-ksub-body ((dt sym) (tb bool) (stg i64) (ks i64) (fast-p bool)) -> (list str)
     (let* ((r-off (fx* stg 8192))
@@ -574,8 +576,10 @@
                          (t (list (ins "cp.async.wait_group 2") (ins "bar.sync 0")
                                   (tc-load-b1 tb 0 0 next-r-off 96)))))
                  (cp-ins (cond
-                           ((and fast-p (fx= ks 0) (fx= np 0)) (tc-emit-cp-fast t tb w-off))
-                           ((and fast-p (fx= ks 1) (fx= np 0)) (tc-emit-cp-fast nil tb w-off))
+                           ((and fast-p (fx= ks 0) (fx= np 0)) (tc-emit-cp-fast-2 nil tb w-off 0 nil))
+                           ((and fast-p (fx= ks 0) (fx= np 2)) (tc-emit-cp-fast-2 nil tb w-off 1 nil))
+                           ((and fast-p (fx= ks 1) (fx= np 0)) (tc-emit-cp-fast-2 t tb w-off 0 nil))
+                           ((and fast-p (fx= ks 1) (fx= np 2)) (tc-emit-cp-fast-2 t tb w-off 1 t))
                            ((and (not fast-p) (fx= ks 0) (fx= np 0))
                             (append (list (ins "add.u32 %r58, %r60, 3")
                                           (ins "setp.lt.u32 %p11, %r58, %r7")
@@ -835,14 +839,14 @@
            (st-r0 (append
                    (list (ins "st.global.v4.b32 [%rd6], {%r81, %r82, %r83, %r84}"))
                    (if (eq mode 'fwd-train)
-                     (list (ins "st.global.v4.b32 [%rd7], {%r85, %r86, %r87, %r88}"))
+                     (list (ins "st.global.cs.v4.b32 [%rd7], {%r85, %r86, %r87, %r88}"))
                      nil)))
            (st-r1 (append
                    (list (ins "add.u64 %rd26, %rd6, %rd21")
                          (ins "st.global.v4.b32 [%rd26], {%r97, %r98, %r99, %r100}"))
                    (if (eq mode 'fwd-train)
                      (list (ins "add.u64 %rd26, %rd7, %rd21")
-                           (ins "st.global.v4.b32 [%rd26], {%r101, %r102, %r103, %r104}"))
+                           (ins "st.global.cs.v4.b32 [%rd26], {%r101, %r102, %r103, %r104}"))
                      nil)))
            (ptr-adv (append
                      (list (ins "add.u32 %r67, %r67, 8192"))

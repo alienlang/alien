@@ -1108,10 +1108,10 @@
     (list (cat "ALLOC f32 " (str (fx* n k)) " UNINIT") (dcn-transpose-launch kid n k "p:0" "r:0")))
 
   ;; True when a strict-f32 [out, in] plan transposes each weight in-plan so forward and backward GEMMs run in the
-  ;; NN layout (enabled for cols < 1024 and cols >= 4096; widths 1024..2048 use direct NT without transposes).
+  ;; NN layout (enabled for cols < 1024; widths >= 1024 use direct NT without transposes).
   (def dcn-f32-nn-p ((c DcnCfg)) -> bool
     (let ((cols (dcncfg-cols c)))
-      (and (eq (dcncfg-dt c) 'f32) (not (dcncfg-w-kn c)) (or (fx< cols 1024) (fx>= cols 4096)))))
+      (and (eq (dcncfg-dt c) 'f32) (not (dcncfg-w-kn c)) (fx< cols 1024))))
 
   ;; Plan input count: x, W_0.., b_0.., head.w, head.b and (train) y.
   (def dcn-n-inputs ((c DcnCfg)) -> i64
