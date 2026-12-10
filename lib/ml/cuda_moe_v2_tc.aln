@@ -1,12 +1,13 @@
 ;;; lib/ml/cuda_moe_v2_tc.aln -- Count-skipping sm_80/sm_90 TensorCore Grouped-MoE PTX kernels.
 ;;;
 ;;; 100% pure (--caps none, zero !dyn, zero bra.uni). Emits mma.sync.aligned.m16n8k16 TensorCore
-;;; kernels (bf16 & f16, FP32 accumulation) with 3-stage cp.async.cg, bank-conflict-free
-;;; XOR-swizzled static shared memory, ldmatrix.sync.aligned.m8n8.x4(.trans), and GPU-side
-;;; count-skipping (CTAs with row_start >= min(counts[e], cap) exit at entry with zero host sync):
-;;;   * moe-tc-gateup-swiglu-ptx: 128x128x32 (48 KiB SMEM) [E, cap, D] @ [E, D, 2*H] + register SwiGLU -> [E, cap, H]
-;;;   * moe-tc-gateup-relu-ptx:   128x128x32 (48 KiB SMEM) [E, cap, D] @ [E, D, H]   + ReLU (max.NaN)  -> [E, cap, H]
-;;;   * moe-tc-down-ptx:           64x128x32 (36 KiB SMEM) [E, cap, H] @ [E, H, D]                     -> [E, cap, D]
+;;; kernels (bf16 & f16, FP32 accumulation) with 64x128x32 CTA tiles, 128 threads (2x2 warps,
+;;; 32x64 warp tile = 64 f32 accumulators, 128 regs, 0 spills), ping-pong B + rolling A
+;;; ldmatrix.x4(.trans), cp.async.cg.L2::256B, 0-bank-conflict padded SMEM epilogue,
+;;; cvt.rn.{bf16x2,f16x2}.f32 packing, and GPU-side count-skipping:
+;;;   * moe-tc-gateup-swiglu-ptx: 3-stage 36 KiB static SMEM (4 CTAs/SM on sm_80/sm_90) + fast interleaved SwiGLU
+;;;   * moe-tc-gateup-relu-ptx:   3-stage 36 KiB static SMEM (4 CTAs/SM on sm_80/sm_90) + ReLU (max.NaN)
+;;;   * moe-tc-down-ptx:          4-stage 49280 B dyn SMEM (3 CTAs/SM on sm_80/sm_90, wait_group 2)
 ;;; Fast TC path runs when K % 8 == 0, N_out % 8 == 0, and base pointers are 16-byte aligned;
 ;;; otherwise the same kernel executes a count-skipping scalar FP32-accumulated fallback.
 
@@ -14,11 +15,11 @@
   (import ml.cuda_moe_route_fused :as mr)
   (export moe-tc-dt-ok-p
           moe-tc-gateup-swiglu-name moe-tc-gateup-swiglu-threads moe-tc-gateup-swiglu-grid
-          moe-tc-gateup-swiglu-ptx-for moe-tc-gateup-swiglu-ptx
+          moe-tc-gateup-swiglu-smem moe-tc-gateup-swiglu-ptx-for moe-tc-gateup-swiglu-ptx
           moe-tc-gateup-relu-name moe-tc-gateup-relu-threads moe-tc-gateup-relu-grid
-          moe-tc-gateup-relu-ptx-for moe-tc-gateup-relu-ptx
+          moe-tc-gateup-relu-smem moe-tc-gateup-relu-ptx-for moe-tc-gateup-relu-ptx
           moe-tc-down-name moe-tc-down-threads moe-tc-down-grid
-          moe-tc-down-ptx-for moe-tc-down-ptx
+          moe-tc-down-smem moe-tc-down-ptx-for moe-tc-down-ptx
           moe-tc-all-kernels-for)
 
   ;; ---------------------------------------------------------------------------
@@ -41,36 +42,45 @@
   ;; Block thread count of moe-tc-gateup-swiglu (128 = 4 warps).
   (def moe-tc-gateup-swiglu-threads () -> i64 128)
 
-  ;; Grid dims (ceil(H/64), ceil(cap/128), E) for 128x128x32 moe-tc-gateup-swiglu.
+  ;; Dynamic SMEM bytes required by moe-tc-gateup-swiglu (0: uses 36 KiB static SMEM -> 4 CTAs/SM).
+  (def moe-tc-gateup-swiglu-smem () -> i64 0)
+
+  ;; Grid dims (ceil(H/64), ceil(cap/64), E) for 64x128x32 moe-tc-gateup-swiglu.
   (def moe-tc-gateup-swiglu-grid ((ee i64) (cap i64) (hh i64)) -> (list i64)
-    (list (mr/ceil-div hh 64) (mr/ceil-div cap 128) ee))
+    (list (mr/ceil-div hh 64) (mr/ceil-div cap 64) ee))
 
   ;; Entry name of moe-tc-gateup-relu for dtype dt.
   (def moe-tc-gateup-relu-name ((dt sym)) -> str
     (let ((_d (check-tc-dt! "moe-tc-gateup-relu-name" dt)))
       (cat "moe_tc_gateup_relu_" (str dt))))
 
-  ;; Block thread count of moe-tc-gateup-relu.
+  ;; Block thread count of moe-tc-gateup-relu (128 = 4 warps).
   (def moe-tc-gateup-relu-threads () -> i64 128)
 
-  ;; Grid dims (ceil(H/128), ceil(cap/128), E) for 128x128x32 moe-tc-gateup-relu.
+  ;; Dynamic SMEM bytes required by moe-tc-gateup-relu (0: uses 36 KiB static SMEM -> 4 CTAs/SM).
+  (def moe-tc-gateup-relu-smem () -> i64 0)
+
+  ;; Grid dims (ceil(H/128), ceil(cap/64), E) for 64x128x32 moe-tc-gateup-relu.
   (def moe-tc-gateup-relu-grid ((ee i64) (cap i64) (hh i64)) -> (list i64)
-    (list (mr/ceil-div hh 128) (mr/ceil-div cap 128) ee))
+    (list (mr/ceil-div hh 128) (mr/ceil-div cap 64) ee))
 
   ;; Entry name of moe-tc-down for dtype dt.
   (def moe-tc-down-name ((dt sym)) -> str
     (let ((_d (check-tc-dt! "moe-tc-down-name" dt)))
       (cat "moe_tc_down_" (str dt))))
 
-  ;; Block thread count of moe-tc-down.
+  ;; Block thread count of moe-tc-down (128 = 4 warps).
   (def moe-tc-down-threads () -> i64 128)
+
+  ;; Dynamic SMEM bytes required by moe-tc-down (4 stages x 12 KiB = 49152 B + 128 B optin trigger).
+  (def moe-tc-down-smem () -> i64 49280)
 
   ;; Grid dims (ceil(D/128), ceil(cap/64), E) for 64x128x32 moe-tc-down.
   (def moe-tc-down-grid ((ee i64) (cap i64) (dd i64)) -> (list i64)
     (list (mr/ceil-div dd 128) (mr/ceil-div cap 64) ee))
 
   ;; ---------------------------------------------------------------------------
-  ;; Low-level PTX helpers (parameterized by BM = 128 for GateUp, BM = 64 for Down)
+  ;; Low-level PTX helpers (64x128x32, 3-stage static 36 KiB / 4-stage dyn 49280 B)
   ;; ---------------------------------------------------------------------------
 
   ;; Formats %r<i>.
@@ -79,9 +89,16 @@
   ;; Formats %f<i>.
   (def- ff ((i i64)) -> str (mr/rg "f" i))
 
-  ;; CTA M-tile height: 128 for GateUp (swiglu/relu), 64 for Down.
-  (def- mode-bm ((mode sym)) -> i64
-    (if (eq mode 'down) 64 128))
+  ;; Number of cp.async pipeline stages: 4 for Down (dyn SMEM), 3 for GateUp (static SMEM).
+  (def- mode-nstg ((mode sym)) -> i64 (if (eq mode 'down) 4 3))
+
+  ;; Wraps entry lines into a PTX 8.0 module for arch ("sm_80" or "sm_90"), optional extern SMEM.
+  (def- tc-ptx-module-for ((arch str) (dyn-p bool) (entries (list (list str)))) -> str
+    (let* ((tgt (if (equal arch "sm_90") ".target sm_90" ".target sm_80"))
+           (hdr (if dyn-p
+                  (list ".version 8.0" tgt ".address_size 64" "" ".extern .shared .align 128 .b8 smem[];" "")
+                  (list ".version 8.0" tgt ".address_size 64" ""))))
+      (cat (string-join (append hdr (mr/cat-lines entries)) "\n") "\n")))
 
   ;; Emits one ldmatrix.sync.aligned.m8n8.x4(.trans).shared.b16 instruction.
   (def- ldm4 ((trans bool) (dst i64) (base str) (off i64)) -> str
@@ -100,152 +117,150 @@
                    (rr b) ", " (rr (fx+ b 1)) "}, {"
                    (ff d) ", " (ff (fx+ d 1)) ", " (ff (fx+ d 2)) ", " (ff (fx+ d 3)) "}"))))
 
-  ;; Header with static SMEM (48 KiB for BM=128, 36 KiB for BM=64) and register declarations.
-  (def- tc-head ((name str) (ps (list any)) (mode sym)) -> (list str)
-    (let* ((bm128 (fx= (mode-bm mode) 128))
-           (smem-b (if bm128 "49152" "36864"))
-           (n-r (if bm128 "168" "152"))
-           (n-f (if bm128 "136" "80")))
-      (list (cat ".visible .entry " name "(" (string-join (mr/decl-params ps) ", ") ")")
-            ".maxntid 128, 1, 1" "{"
-            (cat "  .shared .align 16 .b8 smem[" smem-b "];")
-            "  .reg .pred %p<32>;"
-            "  .reg .b16 %h<16>;"
-            (cat "  .reg .b32 %r<" n-r ">;")
-            (cat "  .reg .f32 %f<" n-f ">;")
-            "  .reg .b64 %rd<48>;"
-            "  mov.u32 %r94, smem;"
-            "  mov.b16 %h15, 0;")))
+  ;; Packs f32 pair (f0=lo, f1=hi) into one 32-bit bf16x2/f16x2 register.
+  (def- pack2-fast ((dt sym) (dst str) (f0 str) (f1 str)) -> (list str)
+    (let ((op (if (eq dt 'bf16) "cvt.rn.bf16x2.f32 " "cvt.rn.f16x2.f32 ")))
+      (list (mr/ins (cat op dst ", " f1 ", " f0)))))
 
-  ;; Fail-closed CTA-uniform guard for grouped-MoE TC kernel.
+  ;; Interleaved fast SwiGLU pair: %f64 = silu(g0)*u0, %f65 = silu(g1)*u1 using 1-inst rcp.approx.ftz.f32.
+  (def- silu-mul-pair ((g0 str) (u0 str) (g1 str) (u1 str)) -> (list str)
+    (mr/map-ins (list (cat "mul.rn.f32 %f66, " g0 ", 0fBFB8AA3B")
+                      (cat "mul.rn.f32 %f67, " g1 ", 0fBFB8AA3B")
+                      "ex2.approx.f32 %f66, %f66"
+                      "ex2.approx.f32 %f67, %f67"
+                      "add.rn.f32 %f66, %f66, 0f3F800000"
+                      "add.rn.f32 %f67, %f67, 0f3F800000"
+                      "rcp.approx.ftz.f32 %f66, %f66"
+                      "rcp.approx.ftz.f32 %f67, %f67"
+                      (cat "mul.rn.f32 %f64, " g0 ", %f66")
+                      (cat "mul.rn.f32 %f65, " g1 ", %f67")
+                      (cat "mul.rn.f32 %f64, %f64, " u0)
+                      (cat "mul.rn.f32 %f65, %f65, " u1))))
+
+  ;; Header with static 36 KiB SMEM or extern dynamic SMEM and compact <= 128 regs.
+  (def- tc-head ((name str) (ps (list any)) (mode sym)) -> (list str)
+    (let ((dyn-p (fx= (mode-nstg mode) 4)))
+      (append (list (cat ".visible .entry " name "(" (string-join (mr/decl-params ps) ", ") ")")
+                    ".maxntid 128, 1, 1" "{")
+              (if dyn-p nil (list "  .shared .align 16 .b8 smem[36864];"))
+              (list "  .reg .pred %p<32>;"
+                    "  .reg .b16 %h<8>;"
+                    "  .reg .b32 %r<100>;"
+                    "  .reg .f32 %f<72>;"
+                    "  .reg .b64 %rd<36>;"
+                    "  mov.u32 %r69, smem;"
+                    "  mov.b16 %h7, 0;"))))
+
+  ;; Fail-closed CTA-uniform guard for 64x128x32 grouped-MoE TC kernel.
   (def- tc-guard ((mode sym)) -> (list str)
     (let* ((swiglu (eq mode 'swiglu))
-           (bm (mode-bm mode))
+           (dyn-p (fx= (mode-nstg mode) 4))
            (bn (if swiglu 64 128))
-           (nw-need (if swiglu '("%rd21" "%r80" "%r83" "%r82" "2") '("%rd21" "%r80" "%r83" "%r82")))
-           (needs (list '("%rd20" "%r80" "%r81" "%r83") nw-need
-                        '("%rd22" "%r80") '("%rd23" "%r80" "%r81" "%r82")))
-           (extra (list '("setp.eq.u32 %p29, %r80, 0")
-                        '("setp.gt.u32 %p29, %r80, 64")
-                        '("setp.eq.u32 %p29, %r81, 0") '("setp.gt.u32 %p29, %r81, 2147483647")
-                        '("setp.eq.u32 %p29, %r82, 0") '("setp.gt.u32 %p29, %r82, 2147483647")
-                        '("setp.eq.u32 %p29, %r83, 0") '("setp.gt.u32 %p29, %r83, 2147483647")
-                        (mr/elem-align-check '("%rd1" "%rd2" "%rd4") 1)
-                        (mr/elem-align-check '("%rd3") 3)
-                        '("mov.u32 %r91, %nctaid.z" "setp.ne.u32 %p29, %r91, %r80")
-                        (list "mov.u32 %r91, %nctaid.x" (cat "setp.gt.u32 %p29, %r91, " (str (fx/ 2147483648 bn))))
-                        (list "mov.u32 %r91, %nctaid.x" (cat "mul.wide.u32 %rd30, %r91, " (str bn))
-                              "cvt.u64.u32 %rd31, %r82" "setp.lt.u64 %p29, %rd30, %rd31")
-                        (list "mov.u32 %r91, %nctaid.y" (cat "setp.gt.u32 %p29, %r91, " (str (fx/ 2147483648 bm))))
-                        (list "mov.u32 %r91, %nctaid.y" (cat "mul.wide.u32 %rd30, %r91, " (str bm))
-                              "cvt.u64.u32 %rd31, %r81" "setp.lt.u64 %p29, %rd30, %rd31"))))
+           (nw-need (if swiglu '("%rd21" "%r70" "%r73" "%r72" "2") '("%rd21" "%r70" "%r73" "%r72")))
+           (needs (list '("%rd20" "%r70" "%r71" "%r73") nw-need
+                        '("%rd22" "%r70") '("%rd23" "%r70" "%r71" "%r72")))
+           (smem-chk (if dyn-p (list '("mov.u32 %r91, %dynamic_smem_size" "setp.lt.u32 %p29, %r91, 49280")) nil))
+           (extra (append smem-chk
+                    (list '("setp.eq.u32 %p29, %r70, 0")
+                          '("setp.gt.u32 %p29, %r70, 64")
+                          '("setp.eq.u32 %p29, %r71, 0") '("setp.gt.u32 %p29, %r71, 2147483647")
+                          '("setp.eq.u32 %p29, %r72, 0") '("setp.gt.u32 %p29, %r72, 2147483647")
+                          '("setp.eq.u32 %p29, %r73, 0") '("setp.gt.u32 %p29, %r73, 2147483647")
+                          (mr/elem-align-check '("%rd1" "%rd2" "%rd4") 1)
+                          (mr/elem-align-check '("%rd3") 3)
+                          '("mov.u32 %r91, %nctaid.z" "setp.ne.u32 %p29, %r91, %r70")
+                          (list "mov.u32 %r91, %nctaid.x" (cat "setp.gt.u32 %p29, %r91, " (str (fx/ 2147483648 bn))))
+                          (list "mov.u32 %r91, %nctaid.x" (cat "mul.wide.u32 %rd30, %r91, " (str bn))
+                                "cvt.u64.u32 %rd31, %r72" "setp.lt.u64 %p29, %rd30, %rd31")
+                          '("mov.u32 %r91, %nctaid.y" "setp.gt.u32 %p29, %r91, 33554432")
+                          '("mov.u32 %r91, %nctaid.y" "mul.wide.u32 %rd30, %r91, 64"
+                            "cvt.u64.u32 %rd31, %r71" "setp.lt.u64 %p29, %rd30, %rd31")))))
       (mr/guard-dims 128 nil nil needs extra)))
 
   ;; Emits count-skipping prologue, expert base pointers, and fast-path check.
+  ;; Params: %rd1=x_perm, %rd2=w, %rd3=counts, %rd4=out; %r70=E, %r71=cap, %r72=N_out, %r73=K.
   (def- tc-prologue ((mode sym)) -> (list str)
-    (let* ((bm (mode-bm mode))
-           (m-sh (if (fx= bm 128) "7" "6"))
-           (bn (if (eq mode 'swiglu) 64 128))
-           (nw-line (if (eq mode 'swiglu) "shl.b32 %r6, %r82, 1" "mov.u32 %r6, %r82")))
+    (let* ((bn (if (eq mode 'swiglu) 64 128))
+           (nw-line (if (eq mode 'swiglu) "shl.b32 %r6, %r72, 1" "mov.u32 %r6, %r72")))
       (mr/map-ins
         (list "mov.u32 %r0, %tid.x"
               "mov.u32 %r1, %ctaid.z"
-              "mov.u32 %r2, %ctaid.y" (cat "shl.b32 %r2, %r2, " m-sh)
+              "mov.u32 %r2, %ctaid.y" "shl.b32 %r2, %r2, 6"
               "mov.u32 %r3, %ctaid.x" (cat "mul.lo.u32 %r3, %r3, " (str bn))
-              "setp.ge.u32 %p0, %r2, %r81" "@%p0 bra L_exit"
-              "setp.ge.u32 %p0, %r3, %r82" "@%p0 bra L_exit"
+              "setp.ge.u32 %p0, %r2, %r71" "@%p0 bra L_exit"
+              "setp.ge.u32 %p0, %r3, %r72" "@%p0 bra L_exit"
               "mul.wide.u32 %rd30, %r1, 4" "add.u64 %rd30, %rd3, %rd30"
               "ld.global.nc.s32 %r4, [%rd30]"
-              "max.s32 %r4, %r4, 0" "min.u32 %r4, %r4, %r81"
+              "max.s32 %r4, %r4, 0" "min.u32 %r4, %r4, %r71"
               "setp.ge.u32 %p0, %r2, %r4" "@%p0 bra L_exit"
-              "sub.u32 %r5, %r4, %r2" (cat "min.u32 %r5, %r5, " (str bm))
+              "sub.u32 %r5, %r4, %r2" "min.u32 %r5, %r5, 64"
               nw-line
-              "mul.wide.u32 %rd30, %r81, %r83" "cvt.u64.u32 %rd31, %r1"
+              "mul.wide.u32 %rd30, %r71, %r73" "cvt.u64.u32 %rd31, %r1"
               "mul.lo.u64 %rd30, %rd30, %rd31" "shl.b64 %rd30, %rd30, 1" "add.u64 %rd5, %rd1, %rd30"
-              "mul.wide.u32 %rd30, %r83, %r6" "mul.lo.u64 %rd30, %rd30, %rd31"
+              "mul.wide.u32 %rd30, %r73, %r6" "mul.lo.u64 %rd30, %rd30, %rd31"
               "shl.b64 %rd30, %rd30, 1" "add.u64 %rd6, %rd2, %rd30"
-              "mul.wide.u32 %rd30, %r81, %r82" "mul.lo.u64 %rd30, %rd30, %rd31"
+              "mul.wide.u32 %rd30, %r71, %r72" "mul.lo.u64 %rd30, %rd30, %rd31"
               "shl.b64 %rd30, %rd30, 1" "add.u64 %rd7, %rd4, %rd30"
-              "or.b32 %r9, %r82, %r83" "and.b32 %r9, %r9, 7" "setp.ne.u32 %p1, %r9, 0"
+              "or.b32 %r9, %r72, %r73" "and.b32 %r9, %r9, 7" "setp.ne.u32 %p1, %r9, 0"
               "or.b64 %rd30, %rd1, %rd2" "or.b64 %rd30, %rd30, %rd4"
               "and.b64 %rd30, %rd30, 15" "setp.ne.u64 %p2, %rd30, 0"
               "or.pred %p1, %p1, %p2" "@%p1 bra L_scalar"
               "shr.u32 %r7, %r0, 5" "and.b32 %r8, %r0, 31"))))
 
-  ;; Sets up cp.async and ldmatrix SMEM & global pointers.
-  ;; BM=128: A[128x32] at +0 (8 KiB, 4 cp.async %rd10..%rd13, %p3/%p4/%p7/%p8), B[32x128] at +8192 (8 KiB).
-  ;; BM=64:  A[64x32]  at +0 (4 KiB, 2 cp.async %rd10..%rd11, %p3/%p4),         B[32x128] at +4096 (8 KiB).
+  ;; Sets up cp.async and ldmatrix SMEM & global pointers (A at +0, B at +nstg*4096).
   (def- tc-setup-ptrs ((mode sym)) -> (list str)
     (let* ((swiglu (eq mode 'swiglu))
-           (bm128 (fx= (mode-bm mode) 128))
-           (b-off (if bm128 "8192" "4096"))
-           (wm-sh (if bm128 "6" "5")))
+           (b-off (str (fx* (mode-nstg mode) 4096))))
       (mr/cat-lines
         (list
-          (mr/map-ins '("shr.u32 %r10, %r0, 2"
-                        "and.b32 %r11, %r0, 3"
-                        "shr.u32 %r12, %r10, 1" "and.b32 %r12, %r12, 3"
-                        "xor.b32 %r12, %r11, %r12"
-                        "shl.b32 %r13, %r10, 6" "shl.b32 %r12, %r12, 4"
-                        "add.u32 %r20, %r94, %r13" "add.u32 %r20, %r20, %r12"
-                        "setp.lt.u32 %p3, %r10, %r5"
-                        "add.u32 %r14, %r10, 32" "setp.lt.u32 %p4, %r14, %r5"
-                        "sub.u32 %r16, %r4, 1"
-                        "shl.b32 %r17, %r11, 3" "cvt.u64.u32 %rd31, %r17"
-                        "add.u32 %r15, %r2, %r10" "min.u32 %r15, %r15, %r16"
-                        "mul.wide.u32 %rd30, %r15, %r83" "add.u64 %rd30, %rd30, %rd31"
-                        "shl.b64 %rd30, %rd30, 1" "add.u64 %rd10, %rd5, %rd30"
-                        "add.u32 %r15, %r2, %r14" "min.u32 %r15, %r15, %r16"
-                        "mul.wide.u32 %rd30, %r15, %r83" "add.u64 %rd30, %rd30, %rd31"
-                        "shl.b64 %rd30, %rd30, 1" "add.u64 %rd11, %rd5, %rd30"))
-          (if bm128
-            (mr/map-ins '("add.u32 %r14, %r10, 64" "setp.lt.u32 %p7, %r14, %r5"
-                          "add.u32 %r15, %r2, %r14" "min.u32 %r15, %r15, %r16"
-                          "mul.wide.u32 %rd30, %r15, %r83" "add.u64 %rd30, %rd30, %rd31"
-                          "shl.b64 %rd30, %rd30, 1" "add.u64 %rd12, %rd5, %rd30"
-                          "add.u32 %r14, %r10, 96" "setp.lt.u32 %p8, %r14, %r5"
-                          "add.u32 %r15, %r2, %r14" "min.u32 %r15, %r15, %r16"
-                          "mul.wide.u32 %rd30, %r15, %r83" "add.u64 %rd30, %rd30, %rd31"
-                          "shl.b64 %rd30, %rd30, 1" "add.u64 %rd13, %rd5, %rd30"))
-            nil)
-          (mr/map-ins (list "shr.u32 %r10, %r0, 4" "and.b32 %r11, %r0, 15"
+          (mr/map-ins (list "shr.u32 %r10, %r0, 2"
+                            "and.b32 %r11, %r0, 3"
+                            "shr.u32 %r12, %r10, 1" "and.b32 %r12, %r12, 3"
+                            "xor.b32 %r12, %r11, %r12"
+                            "shl.b32 %r13, %r10, 6" "shl.b32 %r12, %r12, 4"
+                            "add.u32 %r20, %r69, %r13" "add.u32 %r20, %r20, %r12"
+                            "setp.lt.u32 %p3, %r10, %r5"
+                            "add.u32 %r14, %r10, 32" "setp.lt.u32 %p4, %r14, %r5"
+                            "sub.u32 %r16, %r4, 1"
+                            "shl.b32 %r37, %r11, 3" "cvt.u64.u32 %rd31, %r37"
+                            "add.u32 %r15, %r2, %r10" "min.u32 %r15, %r15, %r16"
+                            "mul.wide.u32 %rd30, %r15, %r73" "add.u64 %rd30, %rd30, %rd31"
+                            "shl.b64 %rd30, %rd30, 1" "add.u64 %rd10, %rd5, %rd30"
+                            "add.u32 %r15, %r2, %r14" "min.u32 %r15, %r15, %r16"
+                            "mul.wide.u32 %rd30, %r15, %r73" "add.u64 %rd30, %rd30, %rd31"
+                            "shl.b64 %rd30, %rd30, 1" "add.u64 %rd11, %rd5, %rd30"
+                            "shr.u32 %r10, %r0, 4" "and.b32 %r11, %r0, 15"
                             "xor.b32 %r12, %r11, %r10"
                             "shl.b32 %r13, %r10, 8" "shl.b32 %r12, %r12, 4"
-                            (cat "add.u32 %r21, %r94, " b-off)
+                            (cat "add.u32 %r21, %r69, " b-off)
                             "add.u32 %r21, %r21, %r13" "add.u32 %r21, %r21, %r12"))
           (if swiglu
             (mr/map-ins '("and.b32 %r14, %r11, 7" "shl.b32 %r14, %r14, 3"
-                          "add.u32 %r15, %r3, %r14" "setp.lt.u32 %p5, %r15, %r82"
-                          "setp.ge.u32 %p6, %r11, 8" "add.u32 %r16, %r15, %r82"
+                          "add.u32 %r15, %r3, %r14" "setp.lt.u32 %p5, %r15, %r72"
+                          "setp.ge.u32 %p6, %r11, 8" "add.u32 %r16, %r15, %r72"
                           "selp.u32 %r15, %r16, %r15, %p6"))
             (mr/map-ins '("shl.b32 %r14, %r11, 3" "add.u32 %r15, %r3, %r14"
-                          "setp.lt.u32 %p5, %r15, %r82")))
+                          "setp.lt.u32 %p5, %r15, %r72")))
           (mr/map-ins (list "mul.wide.u32 %rd19, %r6, 2"
-                            "shl.b64 %rd29, %rd19, 3"
-                            "shl.b64 %rd18, %rd19, 5"
+                            "shl.b64 %rd18, %rd19, 3"
+                            "shl.b64 %rd17, %rd19, 5"
                             "sub.u32 %r16, %r6, 8" "min.u32 %r15, %r15, %r16"
                             "mul.wide.u32 %rd30, %r10, %r6" "cvt.u64.u32 %rd31, %r15"
                             "add.u64 %rd30, %rd30, %rd31" "shl.b64 %rd30, %rd30, 1"
                             "add.u64 %rd14, %rd6, %rd30"
-                            "add.u64 %rd15, %rd14, %rd29"
-                            "add.u64 %rd16, %rd15, %rd29"
-                            "add.u64 %rd17, %rd16, %rd29"
                             "mov.u32 %r36, %r10"
-                            "and.b32 %r37, %r0, 3" "shl.b32 %r37, %r37, 3"
-                            ;; Warp ldmatrix A addrs
-                            "shr.u32 %r10, %r7, 1" (cat "shl.b32 %r10, %r10, " wm-sh)
+                            "shr.u32 %r10, %r7, 1" "shl.b32 %r10, %r10, 5"
                             "and.b32 %r11, %r8, 15" "add.u32 %r10, %r10, %r11"
                             "shr.u32 %r12, %r8, 4"
                             "shr.u32 %r13, %r10, 1" "and.b32 %r13, %r13, 3"
                             "xor.b32 %r14, %r12, %r13"
                             "shl.b32 %r15, %r10, 6" "shl.b32 %r14, %r14, 4"
-                            "add.u32 %r22, %r94, %r15" "add.u32 %r22, %r22, %r14"
+                            "add.u32 %r22, %r69, %r15" "add.u32 %r22, %r22, %r14"
                             "add.u32 %r12, %r12, 2"
                             "xor.b32 %r14, %r12, %r13" "shl.b32 %r14, %r14, 4"
-                            "add.u32 %r23, %r94, %r15" "add.u32 %r23, %r23, %r14"
-                            ;; Warp ldmatrix B addrs
+                            "add.u32 %r23, %r69, %r15" "add.u32 %r23, %r23, %r14"
                             "and.b32 %r10, %r8, 15" "and.b32 %r11, %r10, 7"
-                            "shl.b32 %r15, %r10, 8" (cat "add.u32 %r15, %r15, " b-off) "add.u32 %r15, %r15, %r94"
+                            "shl.b32 %r15, %r10, 8" (cat "add.u32 %r15, %r15, " b-off) "add.u32 %r15, %r15, %r69"
                             "shr.u32 %r12, %r8, 4" "and.b32 %r13, %r7, 1"))
           (if swiglu
             (mr/map-ins '("shl.b32 %r13, %r13, 2"
@@ -267,190 +282,181 @@
                           "add.u32 %r14, %r13, 6" "add.u32 %r14, %r14, %r12"
                           "xor.b32 %r14, %r14, %r11" "shl.b32 %r14, %r14, 4" "add.u32 %r27, %r15, %r14")))))))
 
-  ;; Emits tail-safe cp.async.cg for K-tile kt-reg into stage byte offset woff-reg.
-  (def- emit-cp-tail ((bm128 bool) (kt-reg str) (woff-reg str)) -> (list str)
-    (append
-      (mr/map-ins
-        (list (cat "shl.b32 %r50, " kt-reg ", 5")
-              "add.u32 %r51, %r50, %r37"
-              "setp.lt.u32 %p9, %r51, %r83"
-              "and.pred %p10, %p3, %p9" "selp.u32 %r52, 16, 0, %p10"
-              "and.pred %p10, %p4, %p9" "selp.u32 %r53, 16, 0, %p10"
-              (cat "add.u32 %r54, %r20, " woff-reg)
-              "cp.async.cg.shared.global [%r54], [%rd10], 16, %r52"
-              "cp.async.cg.shared.global [%r54+2048], [%rd11], 16, %r53"
-              "add.u64 %rd10, %rd10, 64" "add.u64 %rd11, %rd11, 64"))
-      (if bm128
-        (mr/map-ins '("and.pred %p10, %p7, %p9" "selp.u32 %r52, 16, 0, %p10"
-                      "and.pred %p10, %p8, %p9" "selp.u32 %r53, 16, 0, %p10"
-                      "cp.async.cg.shared.global [%r54+4096], [%rd12], 16, %r52"
-                      "cp.async.cg.shared.global [%r54+6144], [%rd13], 16, %r53"
-                      "add.u64 %rd12, %rd12, 64" "add.u64 %rd13, %rd13, 64"))
-        nil)
-      (mr/map-ins
-        (list "add.u32 %r51, %r50, %r36"
-              "setp.lt.u32 %p9, %r51, %r83" "and.pred %p9, %p5, %p9" "selp.u32 %r52, 16, 0, %p9"
-              "add.u32 %r55, %r51, 8"
-              "setp.lt.u32 %p9, %r55, %r83" "and.pred %p9, %p5, %p9" "selp.u32 %r53, 16, 0, %p9"
-              "add.u32 %r55, %r51, 16"
-              "setp.lt.u32 %p9, %r55, %r83" "and.pred %p9, %p5, %p9" "selp.u32 %r56, 16, 0, %p9"
-              "add.u32 %r55, %r51, 24"
-              "setp.lt.u32 %p9, %r55, %r83" "and.pred %p9, %p5, %p9" "selp.u32 %r57, 16, 0, %p9"
-              (cat "add.u32 %r54, %r21, " woff-reg)
-              "cp.async.cg.shared.global [%r54], [%rd14], 16, %r52"
-              "cp.async.cg.shared.global [%r54+2048], [%rd15], 16, %r53"
-              "cp.async.cg.shared.global [%r54+4096], [%rd16], 16, %r56"
-              "cp.async.cg.shared.global [%r54+6144], [%rd17], 16, %r57"
-              "add.u64 %rd14, %rd14, %rd18" "add.u64 %rd15, %rd15, %rd18"
-              "add.u64 %rd16, %rd16, %rd18" "add.u64 %rd17, %rd17, %rd18"
-              "cp.async.commit_group"))))
-
-  ;; Emits 3-operand interior cp.async.cg (zero ZFILL overhead) into literal stage offset woff.
-  (def- emit-cp-int ((bm128 bool) (woff i64)) -> (list str)
-    (let ((w0 (if (fx= woff 0) "" (cat "+" (str woff)))))
+  ;; Emits tail-safe cp.async.cg.L2::256B for A (2 rows) and B (4 rows) into stage stg.
+  (def- emit-cp-tail ((kt-reg str) (stg i64) (tag str)) -> (list str)
+    (let ((a-off (fx* stg 4096)) (b-off (fx* stg 8192)) (lb (cat "L_cpb_" tag)))
       (append
         (mr/map-ins
-          (list (cat "cp.async.cg.shared.global [%r20" w0 "], [%rd10], 16")
-                (cat "cp.async.cg.shared.global [%r20+" (str (fx+ woff 2048)) "], [%rd11], 16")
-                "add.u64 %rd10, %rd10, 64" "add.u64 %rd11, %rd11, 64"))
-        (if bm128
-          (mr/map-ins
-            (list (cat "cp.async.cg.shared.global [%r20+" (str (fx+ woff 4096)) "], [%rd12], 16")
-                  (cat "cp.async.cg.shared.global [%r20+" (str (fx+ woff 6144)) "], [%rd13], 16")
-                  "add.u64 %rd12, %rd12, 64" "add.u64 %rd13, %rd13, 64"))
-          nil)
+          (list (cat "shl.b32 %r50, " kt-reg ", 5")
+                "add.u32 %r51, %r50, %r37"
+                "setp.lt.u32 %p9, %r51, %r73"
+                "and.pred %p10, %p3, %p9" "selp.u32 %r52, 16, 0, %p10"
+                "and.pred %p10, %p4, %p9" "selp.u32 %r53, 16, 0, %p10"
+                (cat "add.u32 %r54, %r20, " (str a-off))
+                "cp.async.cg.shared.global.L2::256B [%r54], [%rd10], 16, %r52"
+                "cp.async.cg.shared.global.L2::256B [%r54+2048], [%rd11], 16, %r53"
+                "add.u64 %rd10, %rd10, 64" "add.u64 %rd11, %rd11, 64"
+                "add.u32 %r51, %r50, %r36"
+                "mov.u64 %rd26, %rd14"
+                (cat "add.u32 %r54, %r21, " (str b-off))
+                "mov.u32 %r55, 0"))
+        (list (cat lb ":"))
         (mr/map-ins
-          (list (cat "cp.async.cg.shared.global [%r21" w0 "], [%rd14], 16")
-                (cat "cp.async.cg.shared.global [%r21+" (str (fx+ woff 2048)) "], [%rd15], 16")
-                (cat "cp.async.cg.shared.global [%r21+" (str (fx+ woff 4096)) "], [%rd16], 16")
-                (cat "cp.async.cg.shared.global [%r21+" (str (fx+ woff 6144)) "], [%rd17], 16")
-                "add.u64 %rd14, %rd14, %rd18" "add.u64 %rd15, %rd15, %rd18"
-                "add.u64 %rd16, %rd16, %rd18" "add.u64 %rd17, %rd17, %rd18"
+          (list "setp.lt.u32 %p9, %r51, %r73"
+                "and.pred %p9, %p5, %p9" "selp.u32 %r52, 16, 0, %p9"
+                "cp.async.cg.shared.global.L2::256B [%r54], [%rd26], 16, %r52"
+                "add.u32 %r51, %r51, 8" "add.u64 %rd26, %rd26, %rd18"
+                "add.u32 %r54, %r54, 2048" "add.u32 %r55, %r55, 1"
+                "setp.lt.u32 %p10, %r55, 4" (cat "@%p10 bra " lb)
+                "add.u64 %rd14, %rd14, %rd17")))))
+
+  ;; Emits unpredicated fast-interior cp.async.cg.L2::256B burst for A (is-a=t) or B (is-a=nil).
+  (def- emit-cp-fast ((is-a bool) (stg i64)) -> (list str)
+    (if is-a
+      (let ((a0 (fx* stg 4096)))
+        (mr/map-ins
+          (list (cat "cp.async.cg.shared.global.L2::256B [%r20" (if (fx= a0 0) "" (cat "+" (str a0))) "], [%rd10], 16")
+                (cat "cp.async.cg.shared.global.L2::256B [%r20+" (str (fx+ a0 2048)) "], [%rd11], 16")
+                "add.u64 %rd10, %rd10, 64" "add.u64 %rd11, %rd11, 64")))
+      (let ((b0 (fx* stg 8192)))
+        (mr/map-ins
+          (list "mov.u64 %rd26, %rd14"
+                (cat "cp.async.cg.shared.global.L2::256B [%r21" (if (fx= b0 0) "" (cat "+" (str b0))) "], [%rd26], 16")
+                "add.u64 %rd26, %rd26, %rd18"
+                (cat "cp.async.cg.shared.global.L2::256B [%r21+" (str (fx+ b0 2048)) "], [%rd26], 16")
+                "add.u64 %rd26, %rd26, %rd18"
+                (cat "cp.async.cg.shared.global.L2::256B [%r21+" (str (fx+ b0 4096)) "], [%rd26], 16")
+                "add.u64 %rd26, %rd26, %rd18"
+                (cat "cp.async.cg.shared.global.L2::256B [%r21+" (str (fx+ b0 6144)) "], [%rd26], 16")
+                "add.u64 %rd14, %rd14, %rd17"
                 "cp.async.commit_group")))))
 
-  ;; Emits ldmatrix.x4 loads for A (2 for BM=64, 4 for BM=128) at literal stage offset soff.
-  (def- load-a-lit ((bm128 bool) (ksub i64) (soff i64) (ra i64)) -> (list str)
-    (let ((base (if (fx= ksub 0) "%r22" "%r23")))
-      (append (list (ldm4 nil ra base soff)
-                    (ldm4 nil (fx+ ra 4) base (fx+ soff 1024)))
-              (if bm128
-                (list (ldm4 nil (fx+ ra 8) base (fx+ soff 2048))
-                      (ldm4 nil (fx+ ra 12) base (fx+ soff 3072)))
-                nil))))
+  ;; Emits ldmatrix.x4.trans for B slice np in {0..3}, ksub in {0..1}, stage stg.
+  (def- load-b1 ((ksub i64) (np i64) (stg i64) (rb i64)) -> str
+    (ldm4 t rb (rr (fx+ 24 np)) (fx+ (fx* stg 8192) (if (fx= ksub 0) 0 4096))))
 
-  ;; Emits 4 ldmatrix.x4.trans loads for B (16x64 warp tile) at literal stage offset soff.
-  (def- load-b-lit ((ksub i64) (soff i64) (rb i64)) -> (list str)
-    (let ((koff (fx+ soff (if (fx= ksub 0) 0 4096))))
-      (list (ldm4 t rb "%r24" koff)
-            (ldm4 t (fx+ rb 4) "%r25" koff)
-            (ldm4 t (fx+ rb 8) "%r26" koff)
-            (ldm4 t (fx+ rb 12) "%r27" koff))))
+  ;; Emits 1 ksub step (np = 0..3) of 32x64 warp tile (ping-pong B + rolling A reload, nstg in {3, 4}).
+  (def- ksub-body ((dt sym) (nstg i64) (stg i64) (ks i64) (fast-p bool)) -> (list str)
+    (let* ((nxt-stg (fxmod (fx+ stg 1) nstg))
+           (w-stg (fxmod (fx+ stg (fx- nstg 1)) nstg))
+           (wait-n (str (fx- nstg 2)))
+           (pref-ahead (str (fx- nstg 1)))
+           (a-r-off (fx* stg 4096))
+           (a-nr-off (fx* nxt-stg 4096))
+           (next-ks (fxmod (fx+ ks 1) 2))
+           (nxt-a-br (rr (fx+ 22 next-ks)))
+           (next-a-off (if (fx< ks 1) a-r-off a-nr-off))
+           (stgs (str stg)))
+      (mr/for-n 4
+        (lambda ((np i64))
+          (let* ((cur-b (if (fx= (fxmod np 2) 1) 92 88))
+                 (nxt-b (if (fx= (fxmod np 2) 1) 88 92))
+                 (tail-end (and (not fast-p) (fx= ks 1) (fx= np 3)))
+                 (ld-b (cond
+                         ((fx< np 3) (list (load-b1 ks (fx+ np 1) stg nxt-b)))
+                         ((fx< ks 1) (list (load-b1 1 0 stg nxt-b)))
+                         (tail-end (list (mr/ins "add.u32 %r58, %r60, 1")
+                                         (mr/ins "setp.lt.u32 %p11, %r58, %r66")
+                                         (mr/ins (cat "@!%p11 bra L_skb_" stgs))
+                                         (mr/ins (cat "cp.async.wait_group " wait-n)) (mr/ins "bar.sync 0")
+                                         (load-b1 0 0 nxt-stg 88)
+                                         (cat "L_skb_" stgs ":")))
+                         (t (list (mr/ins (cat "cp.async.wait_group " wait-n)) (mr/ins "bar.sync 0")
+                                  (load-b1 0 0 nxt-stg 88)))))
+                 (cp-ins (cond
+                           ((and fast-p (fx= ks 0) (fx= np 0)) (emit-cp-fast t w-stg))
+                           ((and fast-p (fx= ks 1) (fx= np 0)) (emit-cp-fast nil w-stg))
+                           ((and (not fast-p) (fx= ks 0) (fx= np 0))
+                            (append (list (mr/ins (cat "add.u32 %r58, %r60, " pref-ahead))
+                                          (mr/ins "setp.lt.u32 %p11, %r58, %r66")
+                                          (mr/ins (cat "@!%p11 bra L_cpj_" stgs)))
+                                    (emit-cp-tail "%r58" w-stg stgs)
+                                    (list (cat "L_cpj_" stgs ":") (mr/ins "cp.async.commit_group"))))
+                           (t nil)))
+                 (mmas (mr/for-n 2
+                         (lambda ((mi i64))
+                           (let ((c0 (fx+ (fx* mi 32) (fx* np 8)))
+                                 (ra (fx+ 80 (fx* mi 4))))
+                             (append
+                               (list (mma16816 dt c0 ra cur-b)
+                                     (mma16816 dt (fx+ c0 4) ra (fx+ cur-b 2)))
+                               (if (and (fx= np 3) (not tail-end))
+                                 (list (ldm4 nil ra nxt-a-br (fx+ next-a-off (fx* mi 1024))))
+                                 nil))))))
+                 (tail-a (if tail-end
+                           (append
+                             (list (mr/ins "@!%p11 bra L_kdone"))
+                             (mr/for-n 2
+                               (lambda ((mi i64))
+                                 (list (ldm4 nil (fx+ 80 (fx* mi 4)) nxt-a-br (fx+ a-nr-off (fx* mi 1024)))))))
+                           nil)))
+            (append ld-b cp-ins mmas tail-a))))))
 
-  ;; Emits dynamic-offset A + B ldmatrix loads for tail loop.
-  (def- load-ab-dyn ((bm128 bool) (ksub i64) (roff str) (ra i64) (rb i64)) -> (list str)
-    (let ((abase (if (fx= ksub 0) "%r22" "%r23"))
-          (koff (if (fx= ksub 0) 0 4096)))
+  ;; Emits one stage iteration of the 3-stage or 4-stage 64x128x32 mainloop.
+  (def- stage-step ((dt sym) (nstg i64) (stg i64) (fast-p bool)) -> (list str)
+    (if fast-p
+      (mr/for-n 2 (lambda ((ks i64)) (ksub-body dt nstg stg ks t)))
       (append
-        (list (mr/ins (cat "add.u32 %r54, " abase ", " roff))
-              (ldm4 nil ra "%r54" 0) (ldm4 nil (fx+ ra 4) "%r54" 1024))
-        (if bm128 (list (ldm4 nil (fx+ ra 8) "%r54" 2048) (ldm4 nil (fx+ ra 12) "%r54" 3072)) nil)
-        (list (mr/ins (cat "add.u32 %r54, %r24, " roff)) (ldm4 t rb "%r54" koff)
-              (mr/ins (cat "add.u32 %r54, %r25, " roff)) (ldm4 t (fx+ rb 4) "%r54" koff)
-              (mr/ins (cat "add.u32 %r54, %r26, " roff)) (ldm4 t (fx+ rb 8) "%r54" koff)
-              (mr/ins (cat "add.u32 %r54, %r27, " roff)) (ldm4 t (fx+ rb 12) "%r54" koff)))))
+        (list (mr/ins "setp.ge.u32 %p10, %r60, %r66") (mr/ins "@%p10 bra L_kdone"))
+        (mr/for-n 2 (lambda ((ks i64)) (ksub-body dt nstg stg ks nil)))
+        (list (mr/ins "add.u32 %r60, %r60, 1")))))
 
-  ;; Emits 8 mma.sync.m16n8k16 instructions for M-tiles [m0, m1) x all 8 N-tiles.
-  (def- emit-mma-half ((dt sym) (ra i64) (rb i64) (m0 i64) (m1 i64)) -> (list str)
-    (mr/for-n (fx- m1 m0)
-      (lambda ((dm i64))
-        (let ((mi (fx+ m0 dm)))
-          (mr/for-n 8 (lambda ((ni i64))
-                        (list (mma16816 dt (fx+ (fx* mi 32) (fx* ni 4))
-                                        (fx+ ra (fx* mi 4)) (fx+ rb (fx* ni 2))))))))))
-
-  ;; Emits one unrolled interior stage: prefetch woff, compute roff k0/k1, wait, preload noff k0.
-  ;; BM=128: A0=100..115, B0=116..131, A1=132..147, B1=148..163.
-  ;; BM=64:  A0=100..107, B0=108..123, A1=124..131, B1=132..147.
-  (def- emit-int-stage ((dt sym) (bm128 bool) (roff i64) (woff i64) (noff i64)) -> (list str)
-    (let ((a0 100) (b0 (if bm128 116 108))
-          (a1 (if bm128 132 124)) (b1 (if bm128 148 132))
-          (mh (if bm128 2 1)) (mt (if bm128 4 2)))
-      (mr/cat-lines
-        (list (emit-cp-int bm128 woff)
-              (load-a-lit bm128 1 roff a1)
-              (emit-mma-half dt a0 b0 0 mh)
-              (load-b-lit 1 roff b1)
-              (emit-mma-half dt a0 b0 mh mt)
-              (list (mr/ins "cp.async.wait_group 1") (mr/ins "bar.sync 0"))
-              (load-a-lit bm128 0 noff a0)
-              (emit-mma-half dt a1 b1 0 mh)
-              (load-b-lit 0 noff b0)
-              (emit-mma-half dt a1 b1 mh mt)))))
-
-  ;; Emits zero-init, 3-stage cp.async prologue, unrolled-by-3 interior hot loop + tail loop.
+  ;; Emits zero-init, 3-stage or 4-stage cp.async.cg.L2::256B prologue, unrolled L_kfast + L_ktail.
   (def- tc-mainloop ((dt sym) (mode sym)) -> (list str)
-    (let* ((bm (mode-bm mode)) (bm128 (fx= bm 128))
-           (bn (if (eq mode 'swiglu) 64 128))
-           (st (if bm128 16384 12288))
-           (st2 (fx* 2 st)) (st3 (fx* 3 st))
-           (n-acc (if bm128 128 64))
-           (a0 100) (b0 (if bm128 116 108))
-           (a1 (if bm128 132 124)) (b1 (if bm128 148 132))
-           (mt (if bm128 4 2)))
+    (let* ((nstg (mode-nstg mode))
+           (s4 (fx= nstg 4))
+           (bn (if (eq mode 'swiglu) 64 128)))
       (mr/cat-lines
         (list
-          (mr/for-n n-acc (lambda ((i i64)) (list (mr/ins (cat "mov.f32 " (ff i) ", 0f00000000")))))
-          (mr/map-ins '("add.u32 %r76, %r83, 31" "shr.u32 %r76, %r76, 5"
-                        "shr.u32 %r77, %r83, 5"
-                        "mov.u32 %r58, 0" "mov.u32 %r59, 0"))
-          (emit-cp-tail bm128 "%r58" "%r59")
-          (mr/map-ins (list "mov.u32 %r58, 1" (cat "mov.u32 %r59, " (str st))))
-          (emit-cp-tail bm128 "%r58" "%r59")
-          (mr/map-ins (list "cp.async.wait_group 1" "bar.sync 0"
-                            "mov.u32 %r60, 0" "mov.u32 %r61, 2"
-                            "mov.u32 %r62, 0" (cat "mov.u32 %r63, " (str st2))))
-          (load-a-lit bm128 0 0 a0)
-          (load-b-lit 0 0 b0)
-          (mr/map-ins (list (cat "setp.eq.u32 %p10, %r5, " (str bm))
-                            (cat "add.u32 %r51, %r3, " (str bn))
-                            "setp.le.u32 %p11, %r51, %r82"
-                            "and.pred %p10, %p10, %p11"
-                            "@!%p10 bra L_kloop"))
-          (list "L_int_chk:")
-          (mr/map-ins '("add.u32 %r50, %r61, 2"
-                        "setp.lt.u32 %p10, %r50, %r77"
-                        "@!%p10 bra L_kloop"))
-          (emit-int-stage dt bm128 0 st2 st)
-          (emit-int-stage dt bm128 st 0 st2)
-          (emit-int-stage dt bm128 st2 st 0)
-          (mr/map-ins '("add.u32 %r60, %r60, 3" "add.u32 %r61, %r61, 3"
-                        "bra L_int_chk"))
-          (list "L_kloop:")
-          (mr/map-ins '("setp.ge.u32 %p10, %r60, %r76" "@%p10 bra L_kdone"))
-          (emit-cp-tail bm128 "%r61" "%r63")
-          (load-ab-dyn bm128 1 "%r62" a1 b1)
-          (emit-mma-half dt a0 b0 0 mt)
-          (mr/map-ins (list "cp.async.wait_group 1" "bar.sync 0"
-                            (cat "add.u32 %r62, %r62, " (str st))
-                            (cat "setp.eq.u32 %p11, %r62, " (str st3)) "selp.u32 %r62, 0, %r62, %p11"
-                            (cat "add.u32 %r63, %r63, " (str st))
-                            (cat "setp.eq.u32 %p11, %r63, " (str st3)) "selp.u32 %r63, 0, %r63, %p11"))
-          (load-ab-dyn bm128 0 "%r62" a0 b0)
-          (emit-mma-half dt a1 b1 0 mt)
-          (mr/map-ins '("add.u32 %r60, %r60, 1" "add.u32 %r61, %r61, 1"
-                        "bra L_kloop"))
-          (list "L_kdone:")
-          (mr/map-ins '("cp.async.wait_group 0" "bar.sync 0"))))))
+          (mr/for-n 64 (lambda ((i i64)) (list (mr/ins (cat "mov.f32 " (ff i) ", 0f00000000")))))
+          (mr/map-ins (append
+                        (list "add.u32 %r66, %r73, 31" "shr.u32 %r66, %r66, 5"
+                              "shr.u32 %r67, %r73, 5"
+                              "setp.eq.u32 %p10, %r5, 64"
+                              (cat "add.u32 %r51, %r3, " (str bn))
+                              "setp.le.u32 %p11, %r51, %r72"
+                              "and.pred %p10, %p10, %p11")
+                        (if s4
+                          '("setp.ge.u32 %p11, %r67, 7" "and.pred %p10, %p10, %p11"
+                            "sub.u32 %r50, %r67, 3" "and.b32 %r50, %r50, 4294967292")
+                          '("setp.ge.u32 %p11, %r67, 5" "and.pred %p10, %p10, %p11"
+                            "sub.u32 %r50, %r67, 2" "div.u32 %r50, %r50, 3" "mul.lo.u32 %r50, %r50, 3"))
+                        '("selp.u32 %r67, %r50, 0, %p10" "mov.u32 %r58, 0")))
+          (emit-cp-tail "%r58" 0 "pre0")
+          (mr/map-ins '("cp.async.commit_group"
+                        "mov.u32 %r58, 1"
+                        "setp.lt.u32 %p11, %r58, %r66" "@!%p11 bra L_pre_sk_1"))
+          (emit-cp-tail "%r58" 1 "pre1")
+          (if s4
+            (mr/cat-lines
+              (list (list "L_pre_sk_1:"
+                          (mr/ins "cp.async.commit_group")
+                          (mr/ins "mov.u32 %r58, 2")
+                          (mr/ins "setp.lt.u32 %p11, %r58, %r66") (mr/ins "@!%p11 bra L_pre_sk_2"))
+                    (emit-cp-tail "%r58" 2 "pre2")
+                    (list "L_pre_sk_2:" (mr/ins "cp.async.commit_group")
+                          (mr/ins "cp.async.wait_group 2") (mr/ins "bar.sync 0"))))
+            (list "L_pre_sk_1:" (mr/ins "cp.async.commit_group")
+                  (mr/ins "cp.async.wait_group 1") (mr/ins "bar.sync 0")))
+          (list (mr/ins "mov.u32 %r60, 0")
+                (ldm4 nil 80 "%r22" 0) (ldm4 nil 84 "%r22" 1024)
+                (load-b1 0 0 0 88)
+                (mr/ins "setp.eq.u32 %p10, %r67, 0") (mr/ins "@%p10 bra L_ktail")
+                "L_kfast:")
+          (mr/for-n nstg (lambda ((s i64)) (stage-step dt nstg s t)))
+          (mr/map-ins (list (cat "add.u32 %r60, %r60, " (str nstg))
+                            "setp.lt.u32 %p10, %r60, %r67" "@%p10 bra L_kfast"))
+          (list "L_ktail:")
+          (mr/for-n nstg (lambda ((s i64)) (stage-step dt nstg s nil)))
+          (list (mr/ins "bra L_ktail")
+                "L_kdone:"
+                (mr/ins "cp.async.wait_group 0") (mr/ins "bar.sync 0"))))))
 
-  ;; Emits SMEM-staged epilogue for one (mi, ni) MMA output tile (2 packed b32 pairs).
+  ;; Emits SMEM-staged epilogue for one (mi, ni) MMA output tile (0-bank-conflict padded stride 144/272 B).
   (def- epi-tile-to-smem ((dt sym) (mode sym) (mi i64) (ni i64)) -> (list str)
     (let* ((swiglu (eq mode 'swiglu))
            (relu (eq mode 'relu))
-           (bm128 (fx= (mode-bm mode) 128))
-           (fbase (if bm128 128 64))
-           (f0 (ff fbase)) (f1 (ff (fx+ fbase 1)))
-           (s0 (ff (fx+ fbase 2))) (s1 (ff (fx+ fbase 3)))
-           (row-stride (if swiglu 128 256))
+           (row-stride (if swiglu 144 272))
            (g0 (fx+ (fx* mi 32) (fx* ni 4)))
            (u0 (fx+ g0 16))
            (r0-off (fx+ (fx* (fx* mi 16) row-stride) (fx* ni 16)))
@@ -458,55 +464,50 @@
            (act-pair
             (lambda ((a0 i64) (a1 i64) (b0 i64) (b1 i64))
               (cond
-                (swiglu (mr/cat-lines (list (mr/silu-mul-with f0 (ff a0) (ff b0) s0 s1)
-                                            (mr/silu-mul-with f1 (ff a1) (ff b1) s0 s1)
-                                            (mr/pack2 dt "%r50" f0 f1))))
-                (relu (mr/cat-lines (list (list (mr/ins (cat "max.NaN.f32 " f0 ", " (ff a0) ", 0f00000000"))
-                                                (mr/ins (cat "max.NaN.f32 " f1 ", " (ff a1) ", 0f00000000")))
-                                          (mr/pack2 dt "%r50" f0 f1))))
-                (t (mr/pack2 dt "%r50" (ff a0) (ff a1)))))))
+                (swiglu (mr/cat-lines (list (silu-mul-pair (ff a0) (ff b0) (ff a1) (ff b1))
+                                            (pack2-fast dt "%r50" "%f64" "%f65"))))
+                (relu (mr/cat-lines (list (list (mr/ins (cat "max.NaN.f32 %f64, " (ff a0) ", 0f00000000"))
+                                                (mr/ins (cat "max.NaN.f32 %f65, " (ff a1) ", 0f00000000")))
+                                          (pack2-fast dt "%r50" "%f64" "%f65"))))
+                (t (pack2-fast dt "%r50" (ff a0) (ff a1)))))))
       (mr/cat-lines
         (list (funcall act-pair g0 (fx+ g0 1) u0 (fx+ u0 1))
               (list (mr/ins (cat "st.shared.b32 [%r28+" (str r0-off) "], %r50")))
               (funcall act-pair (fx+ g0 2) (fx+ g0 3) (fx+ u0 2) (fx+ u0 3))
               (list (mr/ins (cat "st.shared.b32 [%r28+" (str r1-off) "], %r50")))))))
 
-  ;; Emits full SMEM-staged 128-bit coalesced epilogue writing [m_rem x min(BN_out, N_out-n0)].
+  ;; Emits full SMEM-staged 0-bank-conflict 128-bit coalesced epilogue writing [m_rem x min(BN_out, N_out-n0)].
   (def- tc-epilogue ((dt sym) (mode sym)) -> (list str)
     (let* ((swiglu (eq mode 'swiglu))
-           (bm128 (fx= (mode-bm mode) 128))
-           (mt (if bm128 4 2))
-           (wm-sh (if bm128 "6" "5"))
            (n-tiles (if swiglu 4 8))
-           (row-stride (if swiglu 128 256))
-           (row-shift (if swiglu "7" "8"))
+           (row-stride (if swiglu 144 272))
            (chunks-per-row (if swiglu 8 16))
            (c-mask (str (fx- chunks-per-row 1)))
            (r-shift (if swiglu "3" "4"))
            (r-step (if swiglu 16 8))
-           (iters (fx/ (mode-bm mode) r-step)))
+           (iters (fx/ 64 r-step)))
       (mr/cat-lines
         (list
-          (mr/map-ins (list "shr.u32 %r10, %r7, 1" (cat "shl.b32 %r10, %r10, " wm-sh)
+          (mr/map-ins (list "shr.u32 %r10, %r7, 1" "shl.b32 %r10, %r10, 5"
                             "shr.u32 %r11, %r8, 2" "add.u32 %r10, %r10, %r11"
-                            (cat "shl.b32 %r10, %r10, " row-shift)
+                            (cat "mul.lo.u32 %r10, %r10, " (str row-stride))
                             "and.b32 %r11, %r7, 1"
                             (cat "shl.b32 %r11, %r11, " (if swiglu "6" "7"))
                             "and.b32 %r12, %r8, 3" "shl.b32 %r12, %r12, 2"
-                            "add.u32 %r28, %r94, %r10" "add.u32 %r28, %r28, %r11"
+                            "add.u32 %r28, %r69, %r10" "add.u32 %r28, %r28, %r11"
                             "add.u32 %r28, %r28, %r12"))
-          (mr/for-n mt (lambda ((mi i64))
-                         (mr/for-n n-tiles (lambda ((ni i64))
-                                             (epi-tile-to-smem dt mode mi ni)))))
+          (mr/for-n 2 (lambda ((mi i64))
+                        (mr/for-n n-tiles (lambda ((ni i64))
+                                            (epi-tile-to-smem dt mode mi ni)))))
           (mr/map-ins (list "bar.sync 0"
                             (cat "shr.u32 %r10, %r0, " r-shift)
                             (cat "and.b32 %r11, %r0, " c-mask)
                             "shl.b32 %r12, %r11, 3"
                             "add.u32 %r13, %r3, %r12"
-                            "setp.ge.u32 %p12, %r13, %r82" "@%p12 bra L_exit"
-                            (cat "shl.b32 %r14, %r10, " row-shift)
+                            "setp.ge.u32 %p12, %r13, %r72" "@%p12 bra L_exit"
+                            (cat "mul.lo.u32 %r14, %r10, " (str row-stride))
                             "shl.b32 %r15, %r11, 4"
-                            "add.u32 %r29, %r94, %r14" "add.u32 %r29, %r29, %r15"))
+                            "add.u32 %r29, %r69, %r14" "add.u32 %r29, %r29, %r15"))
           (mr/for-n iters
             (lambda ((bi i64))
               (let* ((r-off (fx* bi r-step))
@@ -518,7 +519,7 @@
                           "setp.ge.u32 %p13, %r16, %r5" (cat "@%p13 bra " lbl)
                           (cat "ld.shared.v4.b32 {%r50, %r51, %r52, %r53}, [%r29+" (str s-off) "]")
                           "add.u32 %r17, %r2, %r16"
-                          "mul.wide.u32 %rd30, %r17, %r82"
+                          "mul.wide.u32 %rd30, %r17, %r72"
                           "cvt.u64.u32 %rd31, %r13" "add.u64 %rd30, %rd30, %rd31"
                           "shl.b64 %rd30, %rd30, 1" "add.u64 %rd30, %rd7, %rd30"
                           "st.global.v4.b32 [%rd30], {%r50, %r51, %r52, %r53}"))
@@ -529,7 +530,7 @@
   (def- ld16-ptr ((dt sym) (dst str) (ptr str)) -> (list str)
     (if (eq dt 'bf16)
       (list (mr/ins (cat "ld.global.nc.b16 %h0, [" ptr "]"))
-            (mr/ins (cat "mov.b32 " dst ", {%h15, %h0}")))
+            (mr/ins (cat "mov.b32 " dst ", {%h7, %h0}")))
       (list (mr/ins (cat "ld.global.nc.b16 %h0, [" ptr "]"))
             (mr/ins (cat "cvt.f32.f16 " dst ", %h0")))))
 
@@ -546,7 +547,7 @@
       (mr/cat-lines
         (list
           (list "L_scalar:")
-          (mr/map-ins (list "sub.u32 %r10, %r82, %r3"
+          (mr/map-ins (list "sub.u32 %r10, %r72, %r3"
                             (cat "min.u32 %r10, %r10, " (str bn))
                             "mul.lo.u32 %r11, %r5, %r10"
                             "mov.u32 %r12, %r0"))
@@ -555,7 +556,7 @@
                         "div.u32 %r13, %r12, %r10"
                         "mul.lo.u32 %r14, %r13, %r10" "sub.u32 %r14, %r12, %r14"
                         "add.u32 %r15, %r2, %r13" "add.u32 %r16, %r3, %r14"
-                        "mul.wide.u32 %rd30, %r15, %r83" "shl.b64 %rd30, %rd30, 1"
+                        "mul.wide.u32 %rd30, %r15, %r73" "shl.b64 %rd30, %rd30, 1"
                         "add.u64 %rd32, %rd5, %rd30"
                         "cvt.u64.u32 %rd31, %r16" "shl.b64 %rd31, %rd31, 1"
                         "add.u64 %rd33, %rd6, %rd31"
@@ -563,13 +564,13 @@
                         "mov.f32 %f0, 0f00000000" "mov.f32 %f1, 0f00000000"
                         "mov.u32 %r17, 0"))
           (list "L_sc_k:")
-          (mr/map-ins '("setp.ge.u32 %p15, %r17, %r83" "@%p15 bra L_sc_kdone"))
+          (mr/map-ins '("setp.ge.u32 %p15, %r17, %r73" "@%p15 bra L_sc_kdone"))
           (ld16-ptr dt "%f2" "%rd32")
           (ld16-ptr dt "%f3" "%rd33")
           (list (mr/ins "fma.rn.f32 %f0, %f2, %f3, %f0"))
           (if swiglu
             (mr/cat-lines
-              (list (list (mr/ins "cvt.u64.u32 %rd35, %r82") (mr/ins "shl.b64 %rd35, %rd35, 1")
+              (list (list (mr/ins "cvt.u64.u32 %rd35, %r72") (mr/ins "shl.b64 %rd35, %rd35, 1")
                           (mr/ins "add.u64 %rd35, %rd33, %rd35"))
                     (ld16-ptr dt "%f4" "%rd35")
                     (list (mr/ins "fma.rn.f32 %f1, %f2, %f4, %f1"))))
@@ -581,20 +582,20 @@
             (swiglu (mr/silu-mul-with "%f0" "%f0" "%f1" "%f6" "%f7"))
             (relu (list (mr/ins "max.NaN.f32 %f0, %f0, 0f00000000")))
             (t nil))
-          (mr/map-ins '("mul.wide.u32 %rd30, %r15, %r82"
+          (mr/map-ins '("mul.wide.u32 %rd30, %r15, %r72"
                         "cvt.u64.u32 %rd31, %r16" "add.u64 %rd30, %rd30, %rd31"
                         "shl.b64 %rd30, %rd30, 1" "add.u64 %rd32, %rd7, %rd30"))
           (st16-ptr dt "%rd32" "%f0")
           (mr/map-ins '("add.u32 %r12, %r12, 128" "bra L_sc_loop"))
           (list "L_exit:" (mr/ins "ret") "}")))))
 
-  ;; Builds one complete count-skipping TensorCore grouped-MoE kernel entry.
+  ;; Builds one complete count-skipping 64x128x32 TensorCore grouped-MoE kernel entry.
   (def- tc-entry ((dt sym) (mode sym) (name str)) -> (list str)
     (let ((ps (list '(s . "x_perm") '(s . "w") '(s . "counts") '(s . "out")
                     '(u32 . "E") '(u32 . "cap") '(u32 . "N_out") '(u32 . "K"))))
       (mr/cat-lines
         (list (tc-head name ps mode)
-              (mr/load-params ps 1 80)
+              (mr/load-params ps 1 70)
               (tc-guard mode)
               (tc-prologue mode)
               (tc-setup-ptrs mode)
@@ -606,7 +607,7 @@
   (def moe-tc-gateup-swiglu-ptx-for ((arch str) (dt sym)) -> str
     (let ((_a (mr/check-arch! "moe-tc-gateup-swiglu-ptx-for" arch))
           (_d (check-tc-dt! "moe-tc-gateup-swiglu-ptx-for" dt)))
-      (mr/moe-ptx-module-for arch (list (tc-entry dt 'swiglu (moe-tc-gateup-swiglu-name dt))))))
+      (tc-ptx-module-for arch nil (list (tc-entry dt 'swiglu (moe-tc-gateup-swiglu-name dt))))))
 
   ;; Portable sm_80 PTX module for moe-tc-gateup-swiglu.
   (def moe-tc-gateup-swiglu-ptx ((dt sym)) -> str
@@ -616,7 +617,7 @@
   (def moe-tc-gateup-relu-ptx-for ((arch str) (dt sym)) -> str
     (let ((_a (mr/check-arch! "moe-tc-gateup-relu-ptx-for" arch))
           (_d (check-tc-dt! "moe-tc-gateup-relu-ptx-for" dt)))
-      (mr/moe-ptx-module-for arch (list (tc-entry dt 'relu (moe-tc-gateup-relu-name dt))))))
+      (tc-ptx-module-for arch nil (list (tc-entry dt 'relu (moe-tc-gateup-relu-name dt))))))
 
   ;; Portable sm_80 PTX module for moe-tc-gateup-relu.
   (def moe-tc-gateup-relu-ptx ((dt sym)) -> str
@@ -626,7 +627,7 @@
   (def moe-tc-down-ptx-for ((arch str) (dt sym)) -> str
     (let ((_a (mr/check-arch! "moe-tc-down-ptx-for" arch))
           (_d (check-tc-dt! "moe-tc-down-ptx-for" dt)))
-      (mr/moe-ptx-module-for arch (list (tc-entry dt 'down (moe-tc-down-name dt))))))
+      (tc-ptx-module-for arch t (list (tc-entry dt 'down (moe-tc-down-name dt))))))
 
   ;; Portable sm_80 PTX module for moe-tc-down.
   (def moe-tc-down-ptx ((dt sym)) -> str

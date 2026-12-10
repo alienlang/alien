@@ -2905,6 +2905,14 @@ fun xrtMtMlJobs(cfg: Any?): Any? {
             300L
         ),
         xrtCmdJob(
+            "a64-scalar-codegen",
+            "",
+            xrtAlnScript(repo, "tests/multi_target/a64_scalar_codegen_test.aln", null),
+            env,
+            wd,
+            300L
+        ),
+        xrtCmdJob(
             "r1-u8-vec-word-copy-fill",
             "",
             xrtAlnScript(repo, "tests/multi_target/r1_u8_vec_word_copy_fill_test.aln", null),

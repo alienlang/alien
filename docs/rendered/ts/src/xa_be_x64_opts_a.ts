@@ -4992,14 +4992,17 @@ export function xaBeX64ListLongerP(xs: unknown, n: unknown): unknown {
   }
 }
 
-/** True when inverted loop body starting at `xs` reaches back-edge `(7 h)` within `k` ops without indirect jumps. */
+/** True when inverted loop body starting at `xs` reaches back-edge `(7 h)` within `k` ops without calls or indirect jumps. */
 // local
 function xaBeX64TightB1P(xs: unknown, h: unknown, k: unknown): unknown {
   if (((xs === null) || (k <= 0n))) {
     return null;
   } else if (((head(head(xs)) === 7n) && al_equal(nth(1n, head(xs)), h))) {
     return true;
-  } else if ((head(head(xs)) === 60n)) {
+  } else if (al_truthy((() => {
+    const op = head(head(xs));
+    return (al_bool((op === 9n)) || (al_bool((op === 59n)) || al_bool((op === 60n))));
+  })())) {
     return null;
   } else {
     return xaBeX64TightB1P(tail(xs), h, al_wrap((k - 1n)));

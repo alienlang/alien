@@ -114,9 +114,10 @@
   (def js-array-index ((x f64) (n i64)) -> i64
     (if (and (js-safe-int? x) (not (f64< x 0.0)) (f64< x (f64 n))) (int x) -1))
 
-  ;; Reject prototype-pollution property names across object literals, member access, and indexing.
+  ;; Reject prototype-pollution and engine-internal `" __*"` sentinel property names across object literals, member access, and indexing.
   (def js-prop-forbidden? ((k str)) -> bool
-    (or (equal k "__proto__") (equal k "constructor") (equal k "prototype")))
+    (or (equal k "__proto__") (equal k "constructor") (equal k "prototype")
+        (and (fx>= (len k) 3) (fx= (byte k 0) 32) (fx= (byte k 1) 95) (fx= (byte k 2) 95))))
 
   ;; Token-level security check rejecting unconditionally forbidden v1 dynamic/DOM XSS sinks
   ;; (`eval (1)`, `new  Function`, `innerHTML`, `__proto__`, ...); web realms allow innerHTML as an inert text sink.

@@ -3,10 +3,7 @@
 ;;; 100% pure (--caps none --strict-types), zero image/SVG codec imports, zero JS VM imports, Wasm32-clean.
 
 (module browser.web_media_scan
-  (export web-extract-subresources
-          web-extract-audio-subresources
-          web-subresources-json
-          web-scan-subresources-json
+  (export web-extract-all-subresources
           web-collect-inline-media-json
           web-json-escape
           web-parse-base-url
@@ -63,16 +60,6 @@
   ;; Escape a string for safe embedding inside JSON double quotes (without outer quotes).
   (def web-json-escape ((s str)) -> str
     (json-esc-go s 0 (len s) (strbuf-new (fx+ (len s) 16))))
-
-  ;; Push a JSON array of escaped strings into sb.
-  (def- json-str-list-go ((xs (list str)) (first bool) (sb !strbuf)) -> !strbuf
-    (if (null xs)
-      sb
-      (let* (((s1 !strbuf) (if first sb (strbuf-push-byte! sb 44)))
-             ((s2 !strbuf) (strbuf-push-byte! s1 34))
-             ((s3 !strbuf) (strbuf-push-str! s2 (web-json-escape (car xs))))
-             ((s4 !strbuf) (strbuf-push-byte! s3 34)))
-        (json-str-list-go (cdr xs) nil s4))))
 
   ;; --- URL auditing & resolution (http/https only, SSRF/private IPs blocked) ---
 
@@ -202,7 +189,19 @@
       ((ws? (byte s i)) i)
       (t (skip-unq-to s (fx+ i 1) lim))))
 
-  ;; Fast SIMD tag-end scanner: walks `=` inside [i, gt) via bytes-find-byte and skips quoted attribute values.
+  ;; Find closing quote `q` from `i` in s[0, n): straight-line check for 0..4 byte values before SIMD `bytes-find-byte`.
+  (def- find-quote-fast ((s str) (i i64) (n i64) (q i64)) -> i64
+    (cond
+      ((fx>= i n) -1)
+      ((fx= (byte s i) q) i)
+      ((and (fx< (fx+ i 1) n) (fx= (byte s (fx+ i 1)) q)) (fx+ i 1))
+      ((and (fx< (fx+ i 2) n) (fx= (byte s (fx+ i 2)) q)) (fx+ i 2))
+      ((and (fx< (fx+ i 3) n) (fx= (byte s (fx+ i 3)) q)) (fx+ i 3))
+      ((and (fx< (fx+ i 4) n) (fx= (byte s (fx+ i 4)) q)) (fx+ i 4))
+      ((fx>= (fx+ i 5) n) -1)
+      (t (bytes-find-byte s (fx+ i 5) q))))
+
+  ;; Fast SIMD tag-end scanner: walks `=` inside [i, gt) via bytes-find-byte-in and skips quoted attribute values.
   (def- skip-tag-gt ((s str) (i i64) (gt i64) (n i64) (eq i64)) -> i64
     (if (or (fx< eq 0) (fx>= eq gt))
       (fx+ gt 1)
@@ -212,14 +211,14 @@
                       (t (let ((m (rskip-ws s (fx- eq 1) i)))
                            (and (fx>= m i) (not (fx= (byte s m) 47))))))))
         (if (not has-nm)
-          (skip-tag-gt s (fx+ eq 1) gt n (bytes-find-byte-in s (fx+ eq 1) gt 61))
+          (skip-tag-gt s eq gt n (bytes-find-byte-in s (fx+ eq 1) gt 61))
           (let ((vs (let ((v0 (fx+ eq 1)))
                       (if (and (fx< v0 gt) (not (ws? (byte s v0)))) v0 (skip-ws s v0 gt)))))
             (if (fx>= vs gt)
               (fx+ gt 1)
               (let ((q (byte s vs)))
                 (if (or (fx= q 34) (fx= q 39))
-                  (let ((q2 (bytes-find-byte s (fx+ vs 1) q)))
+                  (let ((q2 (find-quote-fast s (fx+ vs 1) n q)))
                     (cond
                       ((or (fx< q2 0) (fx>= q2 n)) n)
                       ((fx> q2 gt)
@@ -307,7 +306,7 @@
                       (t (let ((m (rskip-ws s (fx- eq 1) i)))
                            (and (fx>= m i) (not (fx= (byte s m) 47))))))))
         (if (not has-nm)
-          (skip-tag-gt-sc s (fx+ eq 1) gt n (bytes-find-byte-in s (fx+ eq 1) gt 61) lq)
+          (skip-tag-gt-sc s eq gt n (bytes-find-byte-in s (fx+ eq 1) gt 61) lq)
           (let ((vs (let ((v0 (fx+ eq 1)))
                       (if (and (fx< v0 gt) (not (ws? (byte s v0)))) v0 (skip-ws s v0 gt)))))
             (if (fx>= vs gt)
@@ -788,6 +787,10 @@
           ((fx= (fs-tkey e) (tg/tag template)) t)
           (t (fs-has-foreign-tpl? (cdr fs) tplc))))))
 
+  ;; Index of the first non-`-` byte in s[i, n).
+  (def- skip-dashes ((s str) (i i64) (n i64)) -> i64
+    (if (and (fx< i n) (fx= (byte s i) 45)) (skip-dashes s (fx+ i 1) n) i))
+
   ;; Skip HTML5 `<script>` body in strict O(N) time respecting escaped (`<!--`/`-->`) and double-escaped states.
   (def- skip-script-end ((s str) (i i64) (n i64) (esc bool) (dbl bool) (dd0 i64)) -> i64
     (if (fx>= i n)
@@ -798,7 +801,11 @@
           (cond
             ((fx>= lt n) n)
             ((and (fx<= (fx+ lt 4) n) (fx= (byte s (fx+ lt 1)) 33) (fx= (byte s (fx+ lt 2)) 45) (fx= (byte s (fx+ lt 3)) 45))
-             (skip-script-end s (fx+ lt 4) n t nil -1))
+             ;; `<!--` enters script-data-escaped-dash-dash: further `-` stay there and `>` exits (`<!-->`, `<!--->`).
+             (let ((j (skip-dashes s (fx+ lt 4) n)))
+               (if (and (fx< j n) (fx= (byte s j) 62))
+                 (skip-script-end s (fx+ j 1) n nil nil -1)
+                 (skip-script-end s j n t nil -1))))
             ((and (fx<= (fx+ lt 8) n) (ci-bytes-eq? s lt "</script" 0 8) (raw-end-delim? s (fx+ lt 8) n))
              (skip-tag-end s (fx+ lt 8) n))
             (t (skip-script-end s (fx+ lt 1) n nil nil -1)))
@@ -1212,72 +1219,34 @@
               ((fx= b1 63) (scan-subres s (skip-bogus-comment s (fx+ lt 2) n) n base max-css max-imgs max-aud st fs sqh eqh acc))
               (t (scan-subres s (fx+ lt 1) n base max-css max-imgs max-aud st fs sqh eqh acc))))))))
 
-  ;; Extract audited, deduplicated stylesheet URLs (<= 8) and image URLs (<= 24) from raw HTML.
-  (def web-extract-subresources ((base-url str) (raw-html str) (max-css i64) (max-imgs i64)) -> (pair (list str) (list str))
-    (let* ((mc (clampi max-css 0 8))
-           (mi (clampi max-imgs 0 24))
+  ;; Extract audited, deduplicated stylesheets (<= 8), images (<= 24), and audios (<= 16) from raw HTML.
+  (def web-extract-all-subresources ((base-url str) (raw-html str) (max-css i64) (max-imgs i64) (max-aud i64))
+      -> (tuple (list str) (list str) (list str))
+    (let* ((mc (clampi max-css 0 8)) (mi (clampi max-imgs 0 24)) (ma (clampi max-aud 0 16))
            (src (if (fx> (len raw-html) 2097152) (sub raw-html 0 2097152) raw-html))
            (base (parse-base-url base-url))
-           (sqh (bytes-find-byte src 0 39))
-           (eqh (bytes-find-byte src 0 61))
-           (acc (scan-subres src 0 (len src) base mc mi 0 0 nil sqh eqh (make-subacc nil 0 (map) nil 0 (map) nil 0 (map)))))
-      (cons (reverse (subacc-css acc)) (reverse (subacc-imgs acc)))))
-
-  ;; Extract audited, deduplicated `<audio src=...>` and `<source src=...>` URLs (<= 16, mixed-content checked).
-  (def web-extract-audio-subresources ((base-url str) (raw-html str) (max-aud i64)) -> (list str)
-    (let* ((ma (clampi max-aud 0 16))
-           (src (if (fx> (len raw-html) 2097152) (sub raw-html 0 2097152) raw-html))
-           (base (parse-base-url base-url))
-           (sqh (bytes-find-byte src 0 39))
-           (eqh (bytes-find-byte src 0 61))
-           (acc (scan-subres src 0 (len src) base 0 0 ma 0 nil sqh eqh (make-subacc nil 0 (map) nil 0 (map) nil 0 (map)))))
-      (reverse (subacc-auds acc))))
-
-  ;; Serialize extracted subresources to valid JSON `{"stylesheets":[...],"images":[...]}`.
-  (def web-subresources-json ((base-url str) (raw-html str) (max-css i64) (max-imgs i64)) -> str
-    (let* ((pr (web-extract-subresources base-url raw-html max-css max-imgs))
-           ((s0 !strbuf) (strbuf-push-str! (strbuf-new 256) "{\"stylesheets\":["))
-           ((s1 !strbuf) (json-str-list-go (car pr) t s0))
-           ((s2 !strbuf) (strbuf-push-str! s1 "],\"images\":["))
-           ((s3 !strbuf) (json-str-list-go (cdr pr) t s2))
-           ((s4 !strbuf) (strbuf-push-str! s3 "]}")))
-      (strbuf-to-str s4)))
-
-  ;; Serialize all V10 subresources to JSON `{"styles":[...],"images":[...],"audios":[...]}` (mixed-content checked).
-  (def web-scan-subresources-json ((base-url str) (raw-html str) (max-css i64) (max-imgs i64) (max-aud i64)) -> str
-    (let* ((mc (clampi max-css 0 8))
-           (mi (clampi max-imgs 0 24))
-           (ma (clampi max-aud 0 16))
-           (src (if (fx> (len raw-html) 2097152) (sub raw-html 0 2097152) raw-html))
-           (base (parse-base-url base-url))
-           (sqh (bytes-find-byte src 0 39))
-           (eqh (bytes-find-byte src 0 61))
-           (acc (scan-subres src 0 (len src) base mc mi ma 0 nil sqh eqh (make-subacc nil 0 (map) nil 0 (map) nil 0 (map))))
-           ((s0 !strbuf) (strbuf-push-str! (strbuf-new 256) "{\"styles\":["))
-           ((s1 !strbuf) (json-str-list-go (reverse (subacc-css acc)) t s0))
-           ((s2 !strbuf) (strbuf-push-str! s1 "],\"images\":["))
-           ((s3 !strbuf) (json-str-list-go (reverse (subacc-imgs acc)) t s2))
-           ((s4 !strbuf) (strbuf-push-str! s3 "],\"audios\":["))
-           ((s5 !strbuf) (json-str-list-go (reverse (subacc-auds acc)) t s4))
-           ((s6 !strbuf) (strbuf-push-str! s5 "]}")))
-      (strbuf-to-str s6)))
+           (sqh (bytes-find-byte src 0 39)) (eqh (bytes-find-byte src 0 61))
+           (acc (scan-subres src 0 (len src) base mc mi ma 0 nil sqh eqh (make-subacc nil 0 (map) nil 0 (map) nil 0 (map)))))
+      (vec (reverse (subacc-css acc)) (reverse (subacc-imgs acc)) (reverse (subacc-auds acc)))))
 
   ;; --- Inline media collector (`<img src="data:image/...">` and inline `<svg>...</svg>`) ---
 
-  ;; Find the closing `>` of an opening HTML tag starting at i, respecting single/double quoted attributes.
-  ;; Returns (pair end-idx-after-gt self-closing?).
-  (def- find-tag-close ((s str) (i i64) (n i64) (prev-slash bool)) -> (pair i64 bool)
-    (if (fx>= i n)
-      (cons n nil)
-      (let ((b (byte s i)))
-        (cond
-          ((fx= b 62) (cons (fx+ i 1) prev-slash))
-          ((or (fx= b 34) (fx= b 39))
-           (let ((q2 (bytes-find-byte s (fx+ i 1) b)))
-             (if (fx< q2 0) (cons n nil) (find-tag-close s (fx+ q2 1) n nil))))
-          ((fx= b 47) (find-tag-close s (fx+ i 1) n t))
-          ((ws? b) (find-tag-close s (fx+ i 1) n prev-slash))
-          (t (find-tag-close s (fx+ i 1) n nil))))))
+  ;; Index just past the HTML5 construct opened by `<` at lt inside foreign SVG content (t0 = lt + 1): start and end
+  ;; tags skip their attributes with HTML5 quoted-value semantics, `<![CDATA[ ... ]]>` is skipped whole, `<!`/`<?`/`</`+non-alpha
+  ;; bogus comments end at the first `>`, `</>` is dropped, and any other `<` is text (lt + 1).
+  (def- inline-svg-tag-skip ((s str) (lt i64) (t0 i64) (n i64)) -> i64
+    (let ((b1 (byte s t0)))
+      (cond
+        ((or (ascii-alpha? b1) (and (fx= b1 47) (fx< (fx+ t0 1) n) (ascii-alpha? (byte s (fx+ t0 1)))))
+         (skip-tag-end s (scan-tag-name-end s (fx+ t0 (if (fx= b1 47) 2 1)) n) n))
+        ((fx= b1 47)
+         (cond
+           ((fx>= (fx+ t0 1) n) n)
+           ((fx= (byte s (fx+ t0 1)) 62) (fx+ t0 2))
+           (t (skip-bogus-comment s (fx+ t0 1) n))))
+        ((and (fx= b1 33) (fx<= (fx+ lt 9) n) (string-eq-at s (fx+ lt 2) "[CDATA[")) (skip-cdata-end s lt n))
+        ((or (fx= b1 33) (fx= b1 63)) (skip-bogus-comment s (fx+ t0 1) n))
+        (t (fx+ lt 1)))))
 
   ;; Find the index immediately after the matching `</svg>` for an inline `<svg>` element, tracking nested `<svg`.
   (def- find-svg-end ((s str) (i i64) (n i64) (depth i64)) -> i64
@@ -1286,20 +1255,18 @@
       (let ((lt (bytes-find-byte s i 60)))
         (cond
           ((fx< lt 0) n)
-          ((and (fx<= (fx+ lt 4) n) (equal (sub s lt (fx+ lt 4)) "<!--"))
-           (let ((ce (string-find s "-->" (fx+ lt 4))))
-             (find-svg-end s (if (fx< ce 0) n (fx+ ce 3)) n depth)))
-          ((and (fx<= (fx+ lt 5) n) (equal (bytes-ascii-downcase (sub s lt (fx+ lt 5))) "</svg"))
-           (let ((gt (bytes-find-byte s (fx+ lt 5) 62)))
-             (cond
-               ((fx< gt 0) n)
-               ((fx<= depth 1) (fx+ gt 1))
-               (t (find-svg-end s (fx+ gt 1) n (fx- depth 1))))))
-          ((and (fx<= (fx+ lt 4) n) (equal (bytes-ascii-downcase (sub s lt (fx+ lt 4))) "<svg")
+          ((fx>= (fx+ lt 1) n) n)
+          ((and (fx<= (fx+ lt 4) n) (fx= (byte s (fx+ lt 1)) 33) (fx= (byte s (fx+ lt 2)) 45) (fx= (byte s (fx+ lt 3)) 45))
+           (find-svg-end s (skip-comment-end s lt n) n depth))
+          ((and (fx<= (fx+ lt 5) n) (fx= (byte s (fx+ lt 1)) 47) (ci-bytes-eq? s (fx+ lt 2) "svg" 0 3)
+                (raw-end-delim? s (fx+ lt 5) n))
+           (let ((nx (skip-tag-end s (fx+ lt 5) n)))
+             (if (fx<= depth 1) nx (find-svg-end s nx n (fx- depth 1)))))
+          ((and (fx<= (fx+ lt 4) n) (ci-bytes-eq? s (fx+ lt 1) "svg" 0 3)
                 (raw-end-delim? s (fx+ lt 4) n))
-           (let ((cl (find-tag-close s (fx+ lt 4) n nil)))
-             (find-svg-end s (car cl) n (if (cdr cl) depth (fx+ depth 1)))))
-          (t (find-svg-end s (fx+ lt 1) n depth))))))
+           (let ((r (scan-foreign-open-exact s (fx+ lt 4) n)))
+             (find-svg-end s (fxshr r 1) n (if (fx= (fxand r 1) 1) depth (fx+ depth 1)))))
+          (t (find-svg-end s (inline-svg-tag-skip s lt (fx+ lt 1) n) n depth))))))
 
   ;; Push one inline-media JSON object `{"key":"...","kind":"...","payload":"..."}` into sb.
   (def- push-inline-item! ((sb !strbuf) (first bool) (k str) (kd str) (pay str)) -> !strbuf
@@ -1312,60 +1279,127 @@
            ((s7 !strbuf) (strbuf-push-str! s6 (web-json-escape pay))))
       (strbuf-push-str! s7 "\"}")))
 
+  ;; True when start tag s[t0, te) could be one of the 13 inline-media special tags (zero-alloc 2-byte filter).
+  (def- maybe-inline-special? ((s str) (t0 i64) (te i64) (c0 i64)) -> bool
+    (let ((tlen (fx- te t0)))
+      (if (fx< tlen 3)
+        nil
+        (let ((c1 (fxor (byte s (fx+ t0 1)) 32)))
+          (cond
+            ((fx= c0 105) (or (and (fx= tlen 3) (fx= c1 109)) (and (fx= tlen 6) (fx= c1 102))))
+            ((fx= c0 115)
+             (or (and (fx= tlen 3) (fx= c1 118)) (and (fx= tlen 5) (fx= c1 116)) (and (fx= tlen 6) (fx= c1 99))))
+            ((fx= c0 116) (or (and (fx= tlen 5) (fx= c1 105)) (and (fx= tlen 8) (fx= c1 101))))
+            ((fx= c0 110) (and (fx= c1 111) (or (fx= tlen 7) (fx= tlen 8))))
+            ((fx= c0 120) (and (fx= tlen 3) (fx= c1 109)))
+            ((fx= c0 112) (and (fx= tlen 9) (fx= c1 108)))
+            (t nil))))))
+
+  ;; Closing tag prefix for HTML5 raw-text/RCDATA/template elements skipped by inline-media scan, or `""` for normal tags.
+  (def- inline-raw-close ((tag str)) -> str
+    (if (or (equal tag "iframe") (equal tag "style") (equal tag "title") (equal tag "textarea")
+            (equal tag "template") (equal tag "noscript") (equal tag "noembed") (equal tag "noframes") (equal tag "xmp"))
+      (cat "</" tag)
+      ""))
+
+  ;; Handle one candidate special start tag s[t0, te) for inline-media collection and tail-call `scan-inline-media`.
+  (def- handle-inline-special ((s str) (lt i64) (t0 i64) (te i64) (n i64) (max-items i64) (cnt i64)
+                               (svg-idx i64) (data-idx i64) (sqh i64) (eqh i64) (seen (map str bool)) (sb !strbuf)) -> !strbuf
+    (let ((tag (bytes-ascii-downcase (sub s t0 te))))
+      (cond
+        ((equal tag "img")
+         (let* ((pr (parse-tag-attrs s te n (map)))
+                (attrs (car pr)) (nxt (cdr pr))
+                (src (trim (unescape-amp (get-or attrs "src" ""))))
+                (sl (len src)))
+           (if (and (fx>= sl 11) (fx<= sl 524288)
+                    (ci-bytes-eq? src 0 "data:image/" 0 11)
+                    (not (has seen src)))
+             (let* ((dk (cat "idata:" (str data-idx)))
+                    ((sb1 !strbuf) (push-inline-item! sb (fx= cnt 0) dk "data" src)))
+               (scan-inline-media s nxt n max-items (fx+ cnt 1) svg-idx (fx+ data-idx 1) sqh eqh (put seen src t) sb1))
+             (scan-inline-media s nxt n max-items cnt svg-idx data-idx sqh eqh seen sb))))
+        ((equal tag "svg")
+         (let* ((r (scan-foreign-open-sq s te n sqh eqh))
+                (end-idx (if (fx= (fxand r 1) 1) (fxshr r 1) (find-svg-end s (fxshr r 1) n 1)))
+                (pay-len (fx- end-idx lt)))
+           (if (and (fx> pay-len 0) (fx<= pay-len 65536))
+             (let* ((k (cat "iseq:" (str svg-idx)))
+                    ((sb1 !strbuf) (push-inline-item! sb (fx= cnt 0) k "svg" (sub s lt end-idx))))
+               (scan-inline-media s end-idx n max-items (fx+ cnt 1) (fx+ svg-idx 1) data-idx sqh eqh seen sb1))
+             (scan-inline-media s end-idx n max-items cnt (fx+ svg-idx 1) data-idx sqh eqh seen sb))))
+        ((equal tag "plaintext") sb)
+        (t
+         (let* ((gt (skip-tag-end-sq s te n sqh eqh))
+                (nxt (if (equal tag "script")
+                       (skip-script-end s gt n nil nil -1)
+                       (let ((rc (inline-raw-close tag)))
+                         (if (fx> (len rc) 0) (skip-raw-end s gt n rc (len rc)) gt)))))
+           (scan-inline-media s nxt n max-items cnt svg-idx data-idx sqh eqh seen sb))))))
+
   ;; Scan raw HTML for inline `data:image/*` img srcs (keyed `"idata:<idx>"`) and inline `<svg>...</svg>` elements (keyed `"iseq:<idx>"`).
   (def- scan-inline-media ((s str) (i i64) (n i64) (max-items i64) (cnt i64) (svg-idx i64) (data-idx i64)
-                           (seen (map str bool)) (sb !strbuf)) -> !strbuf
+                           (sqh i64) (eqh i64) (seen (map str bool)) (sb !strbuf)) -> !strbuf
     (if (or (fx>= i n) (fx>= cnt max-items))
       sb
       (let ((lt (bytes-find-byte s i 60)))
         (cond
-          ((fx< lt 0) sb)
-          ((and (fx<= (fx+ lt 4) n) (equal (sub s lt (fx+ lt 4)) "<!--"))
-           (let ((ce (string-find s "-->" (fx+ lt 4))))
-             (scan-inline-media s (if (fx< ce 0) n (fx+ ce 3)) n max-items cnt svg-idx data-idx seen sb)))
-          ((fx>= (fx+ lt 1) n) sb)
+          ((or (fx< lt 0) (fx>= (fx+ lt 1) n)) sb)
           (t
-           (let* ((t0 (fx+ lt 1))
-                  (te (scan-tag-name-end s t0 n))
-                  (tg (if (fx> te t0) (bytes-ascii-downcase (sub s t0 te)) "")))
+           (let* ((t0 (fx+ lt 1)) (b1 (byte s t0)))
              (cond
-               ((equal tg "script") (scan-inline-media s (skip-raw-end s te n "</script" 8) n max-items cnt svg-idx data-idx seen sb))
-               ((equal tg "style") (scan-inline-media s (skip-raw-end s te n "</style" 7) n max-items cnt svg-idx data-idx seen sb))
-               ((equal tg "textarea") (scan-inline-media s (skip-raw-end s te n "</textarea" 10) n max-items cnt svg-idx data-idx seen sb))
-               ((equal tg "title") (scan-inline-media s (skip-raw-end s te n "</title" 7) n max-items cnt svg-idx data-idx seen sb))
-               ((equal tg "xmp") (scan-inline-media s (skip-raw-end s te n "</xmp" 5) n max-items cnt svg-idx data-idx seen sb))
-               ((equal tg "noscript") (scan-inline-media s (skip-raw-end s te n "</noscript" 10) n max-items cnt svg-idx data-idx seen sb))
-               ((equal tg "template") (scan-inline-media s (skip-raw-end s te n "</template" 10) n max-items cnt svg-idx data-idx seen sb))
-               ((equal tg "img")
-                (let* ((pr (parse-tag-attrs s te n (map)))
-                       (attrs (car pr)) (nxt (cdr pr))
-                       (src (trim (unescape-amp (get-or attrs "src" ""))))
-                       (sl (len src)))
-                  (if (and (fx>= sl 11) (fx<= sl 524288)
-                           (equal (bytes-ascii-downcase (sub src 0 11)) "data:image/")
-                           (not (has seen src)))
-                    (let* ((dk (cat "idata:" (str data-idx)))
-                           ((sb1 !strbuf) (push-inline-item! sb (fx= cnt 0) dk "data" src)))
-                      (scan-inline-media s nxt n max-items (fx+ cnt 1) svg-idx (fx+ data-idx 1) (put seen src t) sb1))
-                    (scan-inline-media s nxt n max-items cnt svg-idx data-idx seen sb))))
-               ((equal tg "svg")
-                (let* ((cl (find-tag-close s te n nil))
-                       (end-idx (if (cdr cl) (car cl) (find-svg-end s (car cl) n 1)))
-                       (pay-len (fx- end-idx lt)))
-                  (if (and (fx> pay-len 0) (fx<= pay-len 65536))
-                    (let* ((k (cat "iseq:" (str svg-idx)))
-                           ((sb1 !strbuf) (push-inline-item! sb (fx= cnt 0) k "svg" (sub s lt end-idx))))
-                      (scan-inline-media s end-idx n max-items (fx+ cnt 1) (fx+ svg-idx 1) data-idx seen sb1))
-                    (scan-inline-media s end-idx n max-items cnt (fx+ svg-idx 1) data-idx seen sb))))
-               (t (scan-inline-media s (fx+ lt 1) n max-items cnt svg-idx data-idx seen sb)))))))))
+               ((ascii-alpha? b1)
+                (let* ((c0 (fxor b1 32))
+                       (te (scan-tag-name-end s (fx+ t0 1) n)))
+                  (cond
+                    ((fx>= te n) sb)
+                    ((maybe-inline-special? s t0 te c0)
+                     (let ((sq1 (if (and (fx>= sqh 0) (fx< sqh te)) (bytes-find-byte s te 39) sqh)))
+                       (handle-inline-special s lt t0 te n max-items cnt svg-idx data-idx sq1 eqh seen sb)))
+                    ((fx= (byte s te) 62)
+                     (scan-inline-media s (fx+ te 1) n max-items cnt svg-idx data-idx sqh eqh seen sb))
+                    (t
+                     (let ((sq1 (if (and (fx>= sqh 0) (fx< sqh te)) (bytes-find-byte s te 39) sqh)))
+                       (scan-inline-media s (skip-tag-end-sq s te n sq1 eqh) n max-items cnt svg-idx data-idx sq1 eqh seen sb))))))
+               ((fx= b1 47)
+                (let ((t1 (fx+ lt 2)))
+                  (cond
+                    ((fx>= t1 n) sb)
+                    ((ascii-alpha? (byte s t1))
+                     (cond
+                       ((and (fx< (fx+ t1 1) n) (fx= (byte s (fx+ t1 1)) 62))
+                        (scan-inline-media s (fx+ t1 2) n max-items cnt svg-idx data-idx sqh eqh seen sb))
+                       ((and (fx< (fx+ t1 2) n) (fx= (byte s (fx+ t1 2)) 62))
+                        (scan-inline-media s (fx+ t1 3) n max-items cnt svg-idx data-idx sqh eqh seen sb))
+                       ((and (fx< (fx+ t1 3) n) (fx= (byte s (fx+ t1 3)) 62))
+                        (scan-inline-media s (fx+ t1 4) n max-items cnt svg-idx data-idx sqh eqh seen sb))
+                       ((and (fx< (fx+ t1 4) n) (fx= (byte s (fx+ t1 4)) 62))
+                        (scan-inline-media s (fx+ t1 5) n max-items cnt svg-idx data-idx sqh eqh seen sb))
+                       (t
+                        (let* ((te (scan-tag-name-end s (fx+ t1 1) n))
+                               (sq1 (if (and (fx>= sqh 0) (fx< sqh te)) (bytes-find-byte s te 39) sqh))
+                               (nxt (if (and (fx< te n) (fx= (byte s te) 62)) (fx+ te 1) (skip-tag-end-sq s te n sq1 eqh))))
+                          (scan-inline-media s nxt n max-items cnt svg-idx data-idx sq1 eqh seen sb)))))
+                    ((fx= (byte s t1) 62)
+                     (scan-inline-media s (fx+ t1 1) n max-items cnt svg-idx data-idx sqh eqh seen sb))
+                    (t (scan-inline-media s (skip-bogus-comment s t1 n) n max-items cnt svg-idx data-idx sqh eqh seen sb)))))
+               ((fx= b1 33)
+                (if (and (fx<= (fx+ lt 4) n) (fx= (byte s (fx+ lt 2)) 45) (fx= (byte s (fx+ lt 3)) 45))
+                  (scan-inline-media s (skip-comment-end s lt n) n max-items cnt svg-idx data-idx sqh eqh seen sb)
+                  (scan-inline-media s (skip-bogus-comment s (fx+ lt 2) n) n max-items cnt svg-idx data-idx sqh eqh seen sb)))
+               ((fx= b1 63)
+                (scan-inline-media s (skip-bogus-comment s (fx+ lt 2) n) n max-items cnt svg-idx data-idx sqh eqh seen sb))
+               (t (scan-inline-media s (fx+ lt 1) n max-items cnt svg-idx data-idx sqh eqh seen sb)))))))))
 
   ;; Extract inline `<img src="data:image/...">` URIs and inline `<svg>...</svg>` elements as a compact JSON array
   ;; `[{"key":"...","kind":"data|svg","payload":"..."}]` for lazy pure-Alien decoding in `alien_browser_media.wasm`.
   (def web-collect-inline-media-json ((html str) (max-items i64)) -> str
     (let* ((mc (clampi max-items 0 64))
            (n (let ((l (len html))) (if (fx> l 2097152) 2097152 l)))
+           (sqh (bytes-find-byte html 0 39))
+           (eqh (bytes-find-byte html 0 61))
            ((s0 !strbuf) (strbuf-push-byte! (strbuf-new 256) 91))
-           ((s1 !strbuf) (scan-inline-media html 0 n mc 0 0 0 (map) s0))
+           ((s1 !strbuf) (scan-inline-media html 0 n mc 0 0 0 sqh eqh (map) s0))
            ((s2 !strbuf) (strbuf-push-byte! s1 93)))
       (strbuf-to-str s2)))
 

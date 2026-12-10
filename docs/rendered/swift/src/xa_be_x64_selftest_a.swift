@@ -7667,7 +7667,7 @@ func xaBeX64SelftestC17(_ s: Any?) -> Any? {
         !(xaBeX64IrHasExactOpP(p2FwdIr, [1, 1, 7]) != nil) &&
         xaBeX64IrHasExactOpP(p2LoopIr, [10, 1, 0]) != nil &&
         xaBeX64IrHasExactOpP(p2LoopIr, [1, 1, 7]) != nil &&
-        xaBeX64IrHasExactOpP(p2DblMov, [148, 0, 8, 7, 0, 0]) != nil &&
+        xaBeX64IrHasExactOpP(p2DblMov, [148, 0, 7, 7, 0, 0]) != nil &&
         xaBeX64IrHasExactOpP(p2DblLea, [148, 0, 8, 8, 0, 0]) != nil &&
         xaBeX64IrHasExactOpP(p2Boom5, [148, 0, 8, 8, 0, 0]) != nil &&
         xaBeX64IrHasExactOpP(p2Jmps, [1, 0, 1]) != nil &&

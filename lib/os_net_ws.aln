@@ -78,19 +78,30 @@
   (def os-net-ws-compute-accept ((ws-key str)) -> str
     (cr/base64-encode (ch/sha1 (cat ws-key (wsc/WS-GUID)))))
 
-  ;; Find first header value matching lowercase key name in parsed header list.
-  (def- find-hdr ((hs (list (pair str str))) (key str)) -> str
-    (cond
-      ((null hs) "")
-      ((equal (car (car hs)) key) (cdr (car hs)))
-      (t (find-hdr (cdr hs) key))))
-
-  ;; True iff any header in hs has lowercase name equal to key.
-  (def- has-hdr-p ((hs (list (pair str str))) (key str)) -> bool
-    (cond
-      ((null hs) nil)
-      ((equal (car (car hs)) key) t)
-      (t (has-hdr-p (cdr hs) key))))
+  ;; Single-pass RFC 6455 Section 4.1 header verification over parsed 101 headers:
+  ;; requires unique Upgrade: websocket, unique matching Sec-WebSocket-Accept, at least one
+  ;; Connection header containing token "upgrade", and zero extensions/subprotocols.
+  (def- verify-101-hdrs-loop ((hs (list (pair str str))) (want-acc str) (upg-cnt i64)
+                              (acc-cnt i64) (conn-ok bool)) -> bool
+    (if (null hs)
+      (and (fx= upg-cnt 1) (fx= acc-cnt 1) conn-ok)
+      (let* ((h (car hs))
+             (k (car h))
+             (v (cdr h)))
+        (cond
+          ((equal k "upgrade")
+           (if (or (fx>= upg-cnt 1) (not (equal (to-lower v) "websocket")))
+             nil
+             (verify-101-hdrs-loop (cdr hs) want-acc (fx+ upg-cnt 1) acc-cnt conn-ok)))
+          ((equal k "connection")
+           (let ((ok2 (or conn-ok (conn-has-token-loop v 0 (len v) "upgrade"))))
+             (verify-101-hdrs-loop (cdr hs) want-acc upg-cnt acc-cnt ok2)))
+          ((equal k "sec-websocket-accept")
+           (if (or (fx>= acc-cnt 1) (not (equal v want-acc)))
+             nil
+             (verify-101-hdrs-loop (cdr hs) want-acc upg-cnt (fx+ acc-cnt 1) conn-ok)))
+          ((or (equal k "sec-websocket-extensions") (equal k "sec-websocket-protocol")) nil)
+          (t (verify-101-hdrs-loop (cdr hs) want-acc upg-cnt acc-cnt conn-ok))))))
 
   ;; Lowercase an ASCII string for case-insensitive Upgrade/Connection token comparison.
   (def- lower-loop ((s str) (i i64) (n i64) (sb !strbuf)) -> str
@@ -130,24 +141,16 @@
           ((fx< c0 0) nil)
           (t (conn-has-token-loop s (fx+ c0 1) n want))))))
 
-  ;; Verify HTTP/1.1 101 Switching Protocols response head, Upgrade/Connection token headers,
-  ;; absence of unnegotiated extensions/subprotocols, and exact Sec-WebSocket-Accept hash.
+  ;; Verify HTTP/1.1 101 Switching Protocols response head, unique Upgrade/Sec-WebSocket-Accept
+  ;; headers, Connection token across header lines, and absence of unnegotiated extensions/subprotocols.
   (def os-net-ws-verify-101-upgrade ((raw str) (expected-key str)) -> (res/Result wsc/WsUpgrade101 str)
     (match (wsc/os-net-ws-parse-101-response raw)
       ((res/Err e) (res/Err e))
       ((res/Ok up)
-       (let* ((hs (wsc/wsupgrade101-headers up))
-              (upg (to-lower (find-hdr hs "upgrade")))
-              (conn (find-hdr hs "connection"))
-              (acc-val (find-hdr hs "sec-websocket-accept"))
-              (want-acc (os-net-ws-compute-accept expected-key)))
-         (cond
-           ((not (equal upg "websocket")) (res/Err (abi/net-err-proto)))
-           ((not (conn-has-token-loop conn 0 (len conn) "upgrade")) (res/Err (abi/net-err-proto)))
-           ((has-hdr-p hs "sec-websocket-extensions") (res/Err (abi/net-err-proto)))
-           ((has-hdr-p hs "sec-websocket-protocol") (res/Err (abi/net-err-proto)))
-           ((not (equal acc-val want-acc)) (res/Err (abi/net-err-proto)))
-           (t (res/Ok up)))))))
+       (let ((want-acc (os-net-ws-compute-accept expected-key)))
+         (if (verify-101-hdrs-loop (wsc/wsupgrade101-headers up) want-acc 0 0 nil)
+           (res/Ok up)
+           (res/Err (abi/net-err-proto)))))))
 
   ;; False until crypto lands deadline-bounded, generation-safe acr-tls-abort-scrub (Section 5.1).
   (def os-net-ws-live-enabled-p () -> bool nil)
@@ -315,40 +318,54 @@
                                                                (wsduplexsession-pong-count sess))))
                              (res/Ok (cons sess2 wire))))))))))))))))))
 
-  ;; Emit a masked Pong reply enforcing the 10/s WS-MAX-PONG-PER-SEC rate limit (Section 5.2).
-  (def os-net-ws-session-try-pong ((sess WsDuplexSession) (now-ms i64) (mask4 str)
+  ;; Build post-Pong session state after running an owed TX KeyUpdate (cold path).
+  (def- pong-session-with-ku ((sess0 WsDuplexSession) (new-win i64) (new-cnt i64)) -> WsDuplexSession
+    (make-wsduplexsession (wsduplexsession-decoder sess0)
+                          (fx+ (wsduplexsession-tx-gen sess0) 1)
+                          nil nil nil nil nil
+                          (fx+ (wsduplexsession-tx-key-updates sess0) 1)
+                          (wsduplexsession-tx-scrubbed sess0)
+                          (wsduplexsession-rx-scrubbed sess0)
+                          (wsduplexsession-fd-close-count sess0)
+                          (wsduplexsession-post-inval-writes sess0)
+                          (wsduplexsession-tx-in-frag sess0)
+                          (wsduplexsession-tx-frag-kind sess0)
+                          (wsduplexsession-tx-utf8 sess0)
+                          new-win new-cnt))
+
+  ;; Emit a masked Pong reply enforcing the 10/s WS-MAX-PONG-PER-SEC rate limit and owed KeyUpdate (Section 5.1, 5.2).
+  (def os-net-ws-session-try-pong ((sess0 WsDuplexSession) (now-ms i64) (mask4 str)
                                    (ping-payload str)) -> (res/Result (pair WsDuplexSession str) str)
     (cond
-      ((wsduplexsession-invalidated sess) (res/Err "ERR_REVOKED"))
-      ((or (wsduplexsession-local-close-sent sess) (wsduplexsession-peer-close-rcvd sess))
+      ((wsduplexsession-invalidated sess0) (res/Err "ERR_REVOKED"))
+      ((or (wsduplexsession-local-close-sent sess0) (wsduplexsession-peer-close-rcvd sess0))
        (res/Err "ERR_STATE"))
       (t
-       (let* ((win (wsduplexsession-pong-win-ms sess))
+       (let* ((win (wsduplexsession-pong-win-ms sess0))
               (reset-p (fx>= (fx- now-ms win) 1000))
               (new-win (if reset-p now-ms win))
-              (cur-cnt (if reset-p 0 (wsduplexsession-pong-count sess))))
-         (if (fx>= cur-cnt (wsc/WS-MAX-PONG-PER-SEC))
+              (cur-cnt (if reset-p 0 (wsduplexsession-pong-count sess0))))
+         (if (fx>= cur-cnt 10)
            (res/Err "ERR_LIMIT")
            (match (wsc/os-net-ws-encode-pong-frame mask4 ping-payload)
              ((res/Err e) (res/Err e))
              ((res/Ok wire)
-              (let ((sess2 (make-wsduplexsession (wsduplexsession-decoder sess)
-                                                 (wsduplexsession-tx-gen sess)
-                                                 (wsduplexsession-invalidated sess)
-                                                 (wsduplexsession-local-close-sent sess)
-                                                 (wsduplexsession-peer-close-rcvd sess)
-                                                 (wsduplexsession-tx-update-owed sess)
-                                                 (wsduplexsession-tx-woken sess)
-                                                 (wsduplexsession-tx-key-updates sess)
-                                                 (wsduplexsession-tx-scrubbed sess)
-                                                 (wsduplexsession-rx-scrubbed sess)
-                                                 (wsduplexsession-fd-close-count sess)
-                                                 (wsduplexsession-post-inval-writes sess)
-                                                 (wsduplexsession-tx-in-frag sess)
-                                                 (wsduplexsession-tx-frag-kind sess)
-                                                 (wsduplexsession-tx-utf8 sess)
-                                                 new-win (fx+ cur-cnt 1))))
-                (res/Ok (cons sess2 wire))))))))))
+              (if (wsduplexsession-tx-update-owed sess0)
+                (res/Ok (cons (pong-session-with-ku sess0 new-win (fx+ cur-cnt 1)) wire))
+                (res/Ok (cons (make-wsduplexsession (wsduplexsession-decoder sess0)
+                                                    (wsduplexsession-tx-gen sess0)
+                                                    nil nil nil nil
+                                                    (wsduplexsession-tx-woken sess0)
+                                                    (wsduplexsession-tx-key-updates sess0)
+                                                    (wsduplexsession-tx-scrubbed sess0)
+                                                    (wsduplexsession-rx-scrubbed sess0)
+                                                    (wsduplexsession-fd-close-count sess0)
+                                                    (wsduplexsession-post-inval-writes sess0)
+                                                    (wsduplexsession-tx-in-frag sess0)
+                                                    (wsduplexsession-tx-frag-kind sess0)
+                                                    (wsduplexsession-tx-utf8 sess0)
+                                                    new-win (fx+ cur-cnt 1))
+                              wire))))))))))
 
   ;; Stub-only session model: joined retirement when TX fails first.
   (def os-net-ws-session-abort-tx-first ((sess WsDuplexSession)) -> WsDuplexSession
