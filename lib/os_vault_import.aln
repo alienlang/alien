@@ -1,0 +1,507 @@
+;;; lib/os_vault_import.aln -- AlienKey v2 Zero-Leakage Confined Importer/Exporter, Encrypted
+;;; AOSVLTBK1 Backup/Restore & Canonical 56-Char AOSVLT-RK1 Emergency Recovery Kit.
+;;;
+;;; Pure (--caps none --strict-types), CRYPTO_HITS = 0 (read-only crypto/crypto_safe/argon2/webauth),
+;;; 0 B cold delta on headless/Stage-1/Browser-Cold/v1-vaultd.wasm.
+;;; Specification: docs/ALIEN-OS-VAULT-V2-DESIGN.md (Approved v6.1, Sections 1, 2, 3, 4.1).
+
+(module os_vault_import
+  (import result :as res)
+  (import json :as json)
+  (import crypto :as cr)
+  (import crypto_safe :as cs)
+  (import argon2 :as a2)
+  (import webauth :as wa)
+  (import os_vault_ui_abi :as ui)
+  (import os_vault_abi :as abi)
+
+  (export
+    AOSVLTBK1-MAGIC AOSVLTBK1-VERSION AOSVLTBK1-FLAG-RK1 VLT-IMPORT-MAX-BYTES
+    vlt-v2-kind-eligible-p
+    vlt-parse-otpauth-uri
+    vlt-import-csv
+    vlt-import-bitwarden-json
+    vlt-import-1pux-json
+    vlt-import-keepass-xml
+    vlt-import-kdbx4-header-check
+    vlt-rk1-generate
+    vlt-rk1-decode-verify
+    vlt-backup-export-passphrase
+    vlt-backup-export-rk1
+    vlt-backup-restore-passphrase
+    vlt-backup-restore-rk1)
+
+  (def AOSVLTBK1-MAGIC () -> str (cat "AOSVLTBK1" (bytes-byte 0)))
+  (def AOSVLTBK1-VERSION () -> i64 1)
+  (def AOSVLTBK1-FLAG-RK1 () -> i64 2)
+  (def VLT-IMPORT-MAX-BYTES () -> i64 4194304)
+
+  ;; True iff cred_kind is eligible for v2 import/export/sync ({6,7,8,10,11}; never CAT-OS or Passkey 9).
+  (def vlt-v2-kind-eligible-p ((cat-id i64) (kind i64)) -> bool
+    (or (and (fx= cat-id (ui/VLT-CAT-APP)) (or (fx= kind (ui/VLT-KIND-APP-LOGIN)) (fx= kind (ui/VLT-KIND-APP-TOKEN))))
+        (and (fx= cat-id (ui/VLT-CAT-SITE)) (or (fx= kind (ui/VLT-KIND-SITE-PASSWORD))
+                                                (fx= kind (ui/VLT-KIND-SITE-TOTP))
+                                                (fx= kind (ui/VLT-KIND-SITE-API-KEY))))))
+
+  (def- u32-le ((v i64)) -> str
+    (cat (bytes-byte (fxand v 255)) (bytes-byte (fxand (fxshr v 8) 255))
+         (bytes-byte (fxand (fxshr v 16) 255)) (bytes-byte (fxand (fxshr v 24) 255))))
+
+  (def- u32-at ((b str) (pos i64)) -> i64
+    (fxor (byte b pos) (fxor (fxshl (byte b (fx+ pos 1)) 8)
+                             (fxor (fxshl (byte b (fx+ pos 2)) 16) (fxshl (byte b (fx+ pos 3)) 24)))))
+
+  (def- ws-p ((c i64)) -> bool (or (fx= c 32) (fx= c 9) (fx= c 10) (fx= c 13)))
+  (def- trim-l ((s str) (i i64) (n i64)) -> i64
+    (if (or (fx>= i n) (not (ws-p (byte s i)))) i (trim-l s (fx+ i 1) n)))
+  (def- trim-r ((s str) (lo i64) (j i64)) -> i64
+    (if (or (fx<= j lo) (not (ws-p (byte s (fx- j 1))))) j (trim-r s lo (fx- j 1))))
+  (def- trim-ascii ((s str)) -> str
+    (let* ((n (len s)) (lo (trim-l s 0 n)) (hi (trim-r s lo n)))
+      (sub s lo hi)))
+  (def- split-lines-loop ((s str) (pos i64) (n i64) (acc (list str))) -> (list str)
+    (if (fx> pos n) (reverse acc)
+      (let ((nl (string-find s "\n" pos)))
+        (if (fx< nl 0) (reverse (if (fx< pos n) (cons (sub s pos n) acc) acc))
+          (let ((e (if (and (fx> nl pos) (fx= (byte s (fx- nl 1)) 13)) (fx- nl 1) nl)))
+            (split-lines-loop s (fx+ nl 1) n (cons (sub s pos e) acc)))))))
+  (def- split-lines-ascii ((s str)) -> (list str) (split-lines-loop s 0 (len s) nil))
+
+  (def- B32-ALPHA () -> str "ABCDEFGHIJKLMNOPQRSTUVWXYZ234567")
+
+  (def- b32-enc-loop ((b str) (i i64) (n i64) (buf i64) (bits i64) (sb !strbuf)) -> str
+    (cond
+      ((fx>= bits 5)
+       (let ((nb (fx- bits 5)))
+         (b32-enc-loop b i n buf nb (strbuf-push-byte! sb (byte (B32-ALPHA) (fxand (fxshr buf nb) 31))))))
+      ((fx< i n) (b32-enc-loop b (fx+ i 1) n (fxor (fxshl buf 8) (byte b i)) (fx+ bits 8) sb))
+      ((fx> bits 0) (strbuf-to-str (strbuf-push-byte! sb (byte (B32-ALPHA) (fxand (fxshl buf (fx- 5 bits)) 31)))))
+      (t (strbuf-to-str sb))))
+
+  (def- b32-val ((c i64)) -> i64
+    (cond ((and (fx>= c 65) (fx<= c 90)) (fx- c 65))
+          ((and (fx>= c 50) (fx<= c 55)) (fx- c 24))
+          (t -1)))
+
+  ;; Decode 52 Base32 chars into 32 B, strictly verifying the 4 trailing pad bits == 0!
+  (def- b32-dec-52-loop ((s str) (i i64) (buf i64) (bits i64) (sb !strbuf)) -> (res/Result str str)
+    (cond
+      ((fx>= bits 8)
+       (let ((nb (fx- bits 8)))
+         (b32-dec-52-loop s i buf nb (strbuf-push-byte! sb (fxand (fxshr buf nb) 255)))))
+      ((fx< i 52)
+       (let ((v (b32-val (byte s i))))
+         (if (fx< v 0) (res/Err "ERR_FORMAT: invalid Base32 in AOSVLT-RK1")
+           (b32-dec-52-loop s (fx+ i 1) (fxor (fxshl buf 5) v) (fx+ bits 5) sb))))
+      ((not (fx= (fxand buf 15) 0)) (res/Err "ERR_FORMAT: non-zero trailing pad bits in AOSVLT-RK1"))
+      (t (res/Ok (strbuf-to-str sb)))))
+
+  ;; Compute 4-char (20-bit) Base32 checksum from SHA-256("AOSVLT-RK1-CHK\0" || raw32).
+  (def- rk1-chk4 ((raw32 str)) -> str
+    (let* ((h (cr/sha256 (cat "AOSVLT-RK1-CHK" (bytes-byte 0) raw32)))
+           (v20 (fxor (fxshl (byte h 0) 12) (fxor (fxshl (byte h 1) 4) (fxshr (byte h 2) 4))))
+           (a (B32-ALPHA)))
+      (cat (bytes-byte (byte a (fxand (fxshr v20 15) 31)))
+           (bytes-byte (byte a (fxand (fxshr v20 10) 31)))
+           (bytes-byte (byte a (fxand (fxshr v20 5) 31)))
+           (bytes-byte (byte a (fxand v20 31))))))
+
+  (def- rk1-fmt-groups ((s56 str) (i i64) (acc str)) -> str
+    (if (fx>= i 56) (cat "AOSVLT-RK1-" acc)
+      (let ((grp (sub s56 i (fx+ i 7))))
+        (rk1-fmt-groups s56 (fx+ i 7) (if (fx= i 0) grp (cat acc "-" grp))))))
+
+  (def vlt-rk1-generate ((rng (fn (i64 str) (res/Result str str)))) -> (res/Result (pair str str) str)
+    (match (rng 32 "aosvlt-rk1-gen")
+      ((res/Err e) (res/Err (cat "ERR_RNG: " e)))
+      ((res/Ok raw32)
+       (if (not (fx= (len raw32) 32)) (res/Err "ERR_RNG: short RK1 read")
+         (let ((s56 (cat (b32-enc-loop raw32 0 32 0 0 (strbuf-new 56)) (rk1-chk4 raw32))))
+           (res/Ok (cons raw32 (rk1-fmt-groups s56 0 ""))))))))
+
+  (def- rk1-strip-loop ((s str) (i i64) (n i64) (sb !strbuf)) -> (res/Result str str)
+    (if (fx>= i n) (res/Ok (strbuf-to-str sb))
+      (let* ((c (byte s i))
+             (u (if (and (fx>= c 97) (fx<= c 122)) (fx- c 32) c)))
+        (cond
+          ((or (fx= c 45) (fx= c 32) (fx= c 9)) (rk1-strip-loop s (fx+ i 1) n sb))
+          ((fx>= (b32-val u) 0) (rk1-strip-loop s (fx+ i 1) n (strbuf-push-byte! sb u)))
+          (t (res/Err "ERR_FORMAT: illegal char in AOSVLT-RK1"))))))
+
+  (def vlt-rk1-decode-verify ((kit str)) -> (res/Result str str)
+    (let ((tr (trim-ascii kit)))
+      (if (or (fx< (len tr) 67) (not (equal (sub tr 0 11) "AOSVLT-RK1-")))
+        (res/Err "ERR_FORMAT: missing AOSVLT-RK1- prefix")
+        (match (rk1-strip-loop tr 11 (len tr) (strbuf-new 60))
+          ((res/Err e) (res/Err e))
+          ((res/Ok s56)
+           (if (not (fx= (len s56) 56))
+             (res/Err "ERR_FORMAT: AOSVLT-RK1 must be 56 Base32 chars")
+             (match (b32-dec-52-loop (sub s56 0 52) 0 0 0 (strbuf-new 32))
+               ((res/Err e) (res/Err e))
+               ((res/Ok raw32)
+                (if (not (cr/ct-eq (rk1-chk4 raw32) (sub s56 52 56)))
+                  (res/Err "ERR_AUTH: AOSVLT-RK1 checksum mismatch")
+                  (res/Ok raw32))))))))))
+
+  (def- split-url-origin-path ((url str)) -> (res/Result (pair str str) str)
+    (if (or (fx< (len url) 9) (not (equal (sub url 0 8) "https://")))
+      (res/Err "ERR_ARG: imported site URL must use https://")
+      (let* ((sl (string-find url "/" 8))
+             (org-raw (if (fx< sl 0) url (sub url 0 sl)))
+             (pth-raw (if (fx< sl 0) "/" (sub url sl (len url))))
+             (qm (string-find pth-raw "?" 0))
+             (pth (if (fx< qm 0) pth-raw (sub pth-raw 0 qm))))
+        (match (abi/vlt-origin-parse org-raw nil)
+          ((res/Err e) (res/Err e))
+          ((res/Ok org)
+           (if (not (abi/vlt-path-valid-p pth 256))
+             (res/Err "ERR_ARG: imported path invalid")
+             (res/Ok (cons (abi/vlt-origin-display org) pth))))))))
+
+  (def- clip-ascii ((raw str) (mx i64)) -> str
+    (let ((tr (trim-ascii raw))) (if (fx> (len tr) mx) (sub tr 0 mx) tr)))
+
+  (def- parse-kv-loop ((q str) (i i64) (n i64) (acc (map str str))) -> (map str str)
+    (if (fx>= i n) acc
+      (let* ((amp (string-find q "&" i))
+             (end (if (fx< amp 0) n amp))
+             (seg (sub q i end))
+             (eq (string-find seg "=" 0))
+             (m1 (if (fx> eq 0) (put acc (sub seg 0 eq) (sub seg (fx+ eq 1) (len seg))) acc)))
+        (parse-kv-loop q (if (fx< amp 0) n (fx+ amp 1)) n m1))))
+
+  ;; Parse otpauth://totp/ (strictly 16..64 B decoded Base32 seed aligned with os_vault_abi; delegable=0!).
+  (def vlt-parse-otpauth-uri ((uri str) (origin-url str) (now-ms i64)) -> (res/Result abi/VaultPlainEntry str)
+    (let ((u (trim-ascii uri)))
+      (if (or (fx< (len u) 20) (not (equal (sub u 0 15) "otpauth://totp/")))
+        (res/Err "ERR_ARG: only otpauth://totp/ URIs supported")
+        (let ((qm (string-find u "?" 15)))
+          (if (fx< qm 0) (res/Err "ERR_ARG: otpauth URI missing query")
+            (let* ((lbl-raw (sub u 15 qm))
+                   (kv (parse-kv-loop u (fx+ qm 1) (len u) (map)))
+                   (sec-raw (if (has kv "secret") (get kv "secret") ""))
+                   (alg-s (if (has kv "algorithm") (get kv "algorithm") "SHA256"))
+                   (dig-s (if (has kv "digits") (get kv "digits") "6"))
+                   (per-s (if (has kv "period") (get kv "period") "30"))
+                   (alg (cond ((equal alg-s "SHA256") (abi/VLT-TOTP-SHA256))
+                              ((equal alg-s "SHA512") (abi/VLT-TOTP-SHA512))
+                              ((and (fx= (len alg-s) 4) (fx= (byte alg-s 0) 83) (fx= (byte alg-s 1) 72)
+                                    (fx= (byte alg-s 2) 65) (fx= (byte alg-s 3) 49))
+                               (abi/VLT-TOTP-LEGACY))
+                              (t 0)))
+                   (dig (cond ((equal dig-s "6") 6) ((equal dig-s "8") 8) (t 0)))
+                   (per (cond ((equal per-s "30") 30) ((equal per-s "60") 60) (t 0)))
+                   (iss (if (has kv "issuer") (get kv "issuer") "TOTP")))
+              (if (or (fx= alg 0) (fx= dig 0) (fx= per 0))
+                (res/Err "ERR_ARG: unsupported otpauth params")
+                (match (abi/vlt-base32-normalize sec-raw)
+                  ((res/Err e) (res/Err e))
+                  ((res/Ok norm-b32)
+                   (match (wa/base32-decode norm-b32)
+                     ((res/Err e) (res/Err (cat "ERR_ARG: " e)))
+                     ((res/Ok seed-bytes)
+                      (if (or (fx< (len seed-bytes) 16) (fx> (len seed-bytes) 64))
+                        (res/Err "ERR_ARG: TOTP seed must be 16..64 B")
+                        (match (split-url-origin-path origin-url)
+                          ((res/Err e) (res/Err e))
+                          ((res/Ok op)
+                           (let ((ent (abi/make-vaultplainentry
+                                        (ui/VLT-CAT-SITE) (ui/VLT-KIND-SITE-TOTP) 3 0 0 0 now-ms
+                                        0 0 0 0 alg per dig 0 0
+                                        (clip-ascii (if (fx> (len lbl-raw) 0) lbl-raw iss) 64)
+                                        (clip-ascii iss 128) (car op) (cdr op) "" "" "" seed-bytes)))
+                             (match (abi/vlt-encode-entry-tlv ent)
+                               ((res/Err e) (res/Err e))
+                               ((res/Ok _t) (res/Ok ent))))))))))))))))))
+
+  (def- mk-site-from-fields ((lbl str) (usr str) (url str) (pw str) (totp str) (now-ms i64)
+                             (acc (list abi/VaultPlainEntry))) -> (res/Result (list abi/VaultPlainEntry) str)
+    (match (split-url-origin-path url)
+      ((res/Err e) (res/Err e))
+      ((res/Ok op)
+       (let ((ent (abi/make-vaultplainentry (ui/VLT-CAT-SITE) (ui/VLT-KIND-SITE-PASSWORD) 3 0 0 0 now-ms
+                    0 0 0 0 0 0 0 0 0 (clip-ascii lbl 64) (clip-ascii usr 128) (car op) (cdr op) "" "" "" pw)))
+         (match (abi/vlt-encode-entry-tlv ent)
+           ((res/Err e) (res/Err e))
+           ((res/Ok _t)
+            (if (fx= (len totp) 0) (res/Ok (cons ent acc))
+              (match (vlt-parse-otpauth-uri totp url now-ms)
+                ((res/Err e) (res/Err e))
+                ((res/Ok te) (res/Ok (cons te (cons ent acc))))))))))))
+
+  (def- csv-line-fields ((ln str) (i i64) (n i64) (in-q bool) (sb !strbuf) (acc (list str))) -> (list str)
+    (if (fx>= i n) (reverse (cons (strbuf-to-str sb) acc))
+      (let ((c (byte ln i)))
+        (cond
+          ((and in-q (fx= c 34))
+           (if (and (fx< (fx+ i 1) n) (fx= (byte ln (fx+ i 1)) 34))
+             (csv-line-fields ln (fx+ i 2) n t (strbuf-push-byte! sb 34) acc)
+             (csv-line-fields ln (fx+ i 1) n nil sb acc)))
+          ((and (not in-q) (fx= c 34)) (csv-line-fields ln (fx+ i 1) n t sb acc))
+          ((and (not in-q) (fx= c 44))
+           (csv-line-fields ln (fx+ i 1) n nil (strbuf-new 32) (cons (strbuf-to-str sb) acc)))
+          (t (csv-line-fields ln (fx+ i 1) n in-q (strbuf-push-byte! sb c) acc))))))
+
+  (def- csv-rows-loop ((lines (list str)) (now-ms i64) (acc (list abi/VaultPlainEntry)))
+      -> (res/Result (list abi/VaultPlainEntry) str)
+    (if (null lines) (res/Ok (reverse acc))
+      (let ((ln (trim-ascii (car lines))))
+        (cond
+          ((fx= (len ln) 0) (csv-rows-loop (cdr lines) now-ms acc))
+          ((fx>= (len acc) 192) (res/Err "ERR_LIMIT: CSV import exceeds 192 cap"))
+          (t
+           (let ((fs (csv-line-fields ln 0 (len ln) nil (strbuf-new 32) nil)))
+             (if (fx< (len fs) 4) (res/Err "ERR_FORMAT: CSV row requires 4..5 fields")
+               (match (mk-site-from-fields (at fs 0) (at fs 1) (trim-ascii (at fs 2)) (at fs 3)
+                                           (if (fx>= (len fs) 5) (trim-ascii (at fs 4)) "") now-ms acc)
+                 ((res/Err e) (res/Err e))
+                 ((res/Ok acc1) (csv-rows-loop (cdr lines) now-ms acc1))))))))))
+
+  (def vlt-import-csv ((csv-raw str) (now-ms i64)) -> (res/Result (list abi/VaultPlainEntry) str)
+    (if (or (fx<= (len csv-raw) 0) (fx> (len csv-raw) (VLT-IMPORT-MAX-BYTES)))
+      (res/Err "ERR_SIZE: CSV out of bounds")
+      (let ((lines (split-lines-ascii csv-raw)))
+        (if (null lines) (res/Err "ERR_FORMAT: empty CSV")
+          (csv-rows-loop (if (fx>= (string-find (car lines) "url" 0) 0) (cdr lines) lines) now-ms nil)))))
+
+  (def- jstr ((m (map str any)) (k str) (d str)) -> str
+    (if (and (has m k) (stringp (get m k))) (get m k) d))
+
+  (def- bw-items-loop ((items (vec any)) (i i64) (n i64) (now-ms i64) (acc (list abi/VaultPlainEntry)))
+      -> (res/Result (list abi/VaultPlainEntry) str)
+    (if (fx>= i n) (res/Ok (reverse acc))
+      (if (fx>= (len acc) 192) (res/Err "ERR_LIMIT: Bitwarden import exceeds 192 cap")
+        (let ((it (at items i)))
+          (if (not (and (mapp it) (has it "login") (mapp (get it "login"))))
+            (bw-items-loop items (fx+ i 1) n now-ms acc)
+            (let* ((lg (get it "login"))
+                   (uris (if (and (has lg "uris") (vecp (get lg "uris"))) (get lg "uris") (vec)))
+                   (u0 (if (and (fx> (len uris) 0) (mapp (at uris 0))) (jstr (at uris 0) "uri" "") "")))
+              (match (mk-site-from-fields (jstr it "name" "Imported") (jstr lg "username" "") u0
+                                          (jstr lg "password" "") (jstr lg "totp" "") now-ms acc)
+                ((res/Err e) (res/Err e))
+                ((res/Ok acc1) (bw-items-loop items (fx+ i 1) n now-ms acc1)))))))))
+
+  (def vlt-import-bitwarden-json ((raw str) (now-ms i64)) -> (res/Result (list abi/VaultPlainEntry) str)
+    (if (or (fx<= (len raw) 0) (fx> (len raw) (VLT-IMPORT-MAX-BYTES)))
+      (res/Err "ERR_SIZE: Bitwarden JSON out of bounds")
+      (let ((pr (json/parse raw)))
+        (if (not (car pr)) (res/Err "ERR_FORMAT: invalid JSON")
+          (let ((obj (cdr pr)))
+            (cond
+              ((not (mapp obj)) (res/Err "ERR_FORMAT: root must be object"))
+              ((and (has obj "encrypted") (equal (get obj "encrypted") (json/json-true)))
+               (res/Err "ERR_NOSYS: encrypted Bitwarden envelope unsupported"))
+              ((not (and (has obj "items") (vecp (get obj "items"))))
+               (res/Err "ERR_FORMAT: missing items array"))
+              (t (bw-items-loop (get obj "items") 0 (len (get obj "items")) now-ms nil))))))))
+
+  (def- op-items-loop ((items (vec any)) (i i64) (n i64) (now-ms i64) (acc (list abi/VaultPlainEntry)))
+      -> (res/Result (list abi/VaultPlainEntry) str)
+    (if (fx>= i n) (res/Ok (reverse acc))
+      (if (fx>= (len acc) 192) (res/Err "ERR_LIMIT: 1PUX import exceeds 192 cap")
+        (let ((it (at items i)))
+          (if (not (mapp it)) (op-items-loop items (fx+ i 1) n now-ms acc)
+            (let* ((ov (if (and (has it "overview") (mapp (get it "overview"))) (get it "overview") (map)))
+                   (dt (if (and (has it "details") (mapp (get it "details"))) (get it "details") (map))))
+              (match (mk-site-from-fields (jstr ov "title" "1Password") (jstr dt "username" "")
+                                          (jstr ov "url" "") (jstr dt "password" "") (jstr dt "totp" "") now-ms acc)
+                ((res/Err e) (res/Err e))
+                ((res/Ok acc1) (op-items-loop items (fx+ i 1) n now-ms acc1)))))))))
+
+  (def vlt-import-1pux-json ((raw str) (now-ms i64)) -> (res/Result (list abi/VaultPlainEntry) str)
+    (if (or (fx<= (len raw) 0) (fx> (len raw) (VLT-IMPORT-MAX-BYTES)))
+      (res/Err "ERR_SIZE: 1PUX JSON out of bounds")
+      (let ((pr (json/parse raw)))
+        (if (not (car pr)) (res/Err "ERR_FORMAT: invalid 1PUX JSON")
+          (let ((obj (cdr pr)))
+            (if (not (and (mapp obj) (has obj "items") (vecp (get obj "items"))))
+              (res/Err "ERR_FORMAT: 1PUX missing items array")
+              (op-items-loop (get obj "items") 0 (len (get obj "items")) now-ms nil)))))))
+
+  (def- xml-tag-val ((seg str) (key str)) -> str
+    (let* ((needle (cat "<Key>" key "</Key><Value>")) (p (string-find seg needle 0)))
+      (if (fx< p 0) ""
+        (let* ((s0 (fx+ p (len needle))) (e0 (string-find seg "</Value>" s0)))
+          (if (fx< e0 0) "" (sub seg s0 e0))))))
+
+  (def- kp-xml-loop ((xml str) (pos i64) (now-ms i64) (acc (list abi/VaultPlainEntry)))
+      -> (res/Result (list abi/VaultPlainEntry) str)
+    (let ((p0 (string-find xml "<Entry>" pos)))
+      (if (fx< p0 0) (res/Ok (reverse acc))
+        (let ((p1 (string-find xml "</Entry>" p0)))
+          (if (fx< p1 0) (res/Err "ERR_FORMAT: unclosed <Entry>")
+            (if (fx>= (len acc) 192) (res/Err "ERR_LIMIT: KeePass XML exceeds 192 cap")
+              (let ((seg (sub xml p0 p1)))
+                (match (mk-site-from-fields (let ((t0 (xml-tag-val seg "Title"))) (if (fx> (len t0) 0) t0 "KeePass"))
+                                            (xml-tag-val seg "UserName") (xml-tag-val seg "URL")
+                                            (xml-tag-val seg "Password") (xml-tag-val seg "otp") now-ms acc)
+                  ((res/Err e) (res/Err e))
+                  ((res/Ok acc1) (kp-xml-loop xml (fx+ p1 8) now-ms acc1))))))))))
+
+  (def vlt-import-keepass-xml ((xml str) (now-ms i64)) -> (res/Result (list abi/VaultPlainEntry) str)
+    (if (or (fx<= (len xml) 0) (fx> (len xml) (VLT-IMPORT-MAX-BYTES)))
+      (res/Err "ERR_SIZE: KeePass XML out of bounds")
+      (kp-xml-loop xml 0 now-ms nil)))
+
+  (def vlt-import-kdbx4-header-check ((raw str)) -> (res/Result str str)
+    (cond
+      ((or (fx< (len raw) 12) (fx> (len raw) (VLT-IMPORT-MAX-BYTES))) (res/Err "ERR_FORMAT: KDBX4 size"))
+      ((or (not (fx= (u32-at raw 0) 2594363651)) (not (fx= (u32-at raw 4) 3041655655)))
+       (res/Err "ERR_FORMAT: bad KDBX4 magic"))
+      ((not (fx= (fxor (byte raw 10) (fxshl (byte raw 11) 8)) 4)) (res/Err "ERR_FORMAT: expected KDBX v4"))
+      (t (res/Err "ERR_NOSYS: KDBX4 inner stream requires PREREQ-CRYPTO-KDBX4"))))
+
+  ;; Encrypted-only AOSVLTBK1 export & restore (excludes CAT-OS/SSH/Passkey, full-header AAD, delegable=0).
+  (def- enc-entry-list-loop ((es (list abi/VaultPlainEntry)) (sb !strbuf)) -> (res/Result str str)
+    (if (null es) (res/Ok (strbuf-to-str sb))
+      (let ((e (car es)))
+        (if (not (vlt-v2-kind-eligible-p (abi/vaultplainentry-category e) (abi/vaultplainentry-cred-kind e)))
+          (res/Err "ERR_PERM: AOSVLTBK1 forbids CAT-OS, SSH(4) or Passkey(9)")
+          (match (abi/vlt-encode-entry-tlv e)
+            ((res/Err err) (res/Err err))
+            ((res/Ok tlv) (enc-entry-list-loop (cdr es) (strbuf-push-str! (strbuf-push-str! sb (u32-le (len tlv))) tlv))))))))
+
+  (def- dec-entry-list-loop ((b str) (pos i64) (rem i64) (acc (list abi/VaultPlainEntry)))
+      -> (res/Result (list abi/VaultPlainEntry) str)
+    (if (fx<= rem 0)
+      (if (fx= pos (len b)) (res/Ok (reverse acc)) (res/Err "ERR_CORRUPT: trailing AOSVLTBK1 bytes"))
+      (if (fx> (fx+ pos 4) (len b)) (res/Err "ERR_CORRUPT: truncated AOSVLTBK1 len")
+        (let ((tl (u32-at b pos)) (p1 (fx+ pos 4)))
+          (if (or (fx< tl 60) (fx> (fx+ p1 tl) (len b))) (res/Err "ERR_CORRUPT: bad TLV len")
+            (match (abi/vlt-decode-entry-tlv (sub b p1 (fx+ p1 tl)))
+              ((res/Err e) (res/Err e))
+              ((res/Ok e0)
+               (if (not (vlt-v2-kind-eligible-p (abi/vaultplainentry-category e0) (abi/vaultplainentry-cred-kind e0)))
+                 (res/Err "ERR_PERM: ineligible kind in AOSVLTBK1")
+                 (let ((e1 (abi/make-vaultplainentry
+                             (abi/vaultplainentry-category e0) (abi/vaultplainentry-cred-kind e0) 3 0
+                             (abi/vaultplainentry-group-id e0) 0 (abi/vaultplainentry-updated-ms e0)
+                             (abi/vaultplainentry-method-mask e0) (abi/vaultplainentry-header-kind e0)
+                             0 0 (abi/vaultplainentry-totp-alg e0) (abi/vaultplainentry-totp-period e0)
+                             (abi/vaultplainentry-totp-digits e0) 0 0
+                             (abi/vaultplainentry-label e0) (abi/vaultplainentry-username e0)
+                             (abi/vaultplainentry-target e0) (abi/vaultplainentry-path e0) "" "" ""
+                             (abi/vaultplainentry-secret e0))))
+                   (dec-entry-list-loop b (fx+ p1 tl) (fx- rem 1) (cons e1 acc)))))))))))
+
+  (def- build-bk-hdr ((flags i64) (uuid str) (km i64) (kp i64) (kl i64) (salt str) (nonce str) (ct-len i64)) -> str
+    (cat (AOSVLTBK1-MAGIC) (u32-le (AOSVLTBK1-VERSION)) (u32-le flags) uuid
+         (u32-le km) (u32-le kp) (u32-le kl) salt nonce (u32-le ct-len)))
+
+  (def- seal-bk-with-key ((hdr str) (nonce str) (pt str) (kb str)) -> (res/Result str str)
+    (match (cs/gcm-siv256-slot-key kb)
+      ((res/Err e) (res/Err (cat "ERR_CRYPTO: " e)))
+      ((res/Ok ks)
+       (let* ((sr (cs/gcm-siv256-slot-seal ks nonce hdr pt))
+              (_w (cs/gcm-siv256-slot-key-wipe! ks)))
+         (match sr ((res/Err e) (res/Err (cat "ERR_CRYPTO: " e))) ((res/Ok ct) (res/Ok (cat hdr ct))))))))
+
+  (def- restore-open-with-key ((hdr str) (nonce str) (ct str) (kb str)) -> (res/Result (list abi/VaultPlainEntry) str)
+    (match (cs/gcm-siv256-slot-key kb)
+      ((res/Err e) (res/Err (cat "ERR_CRYPTO: " e)))
+      ((res/Ok ks)
+       (let* ((op (cs/gcm-siv256-slot-open ks nonce hdr ct))
+              (_w (cs/gcm-siv256-slot-key-wipe! ks)))
+         (match op
+           ((res/Err _e) (res/Err "ERR_AUTH: AOSVLTBK1 auth failed"))
+           ((res/Ok pt)
+            (if (fx< (len pt) 4) (res/Err "ERR_CORRUPT: empty AOSVLTBK1")
+              (let ((cnt (u32-at pt 0)))
+                (if (fx> cnt 192) (res/Err "ERR_LIMIT: AOSVLTBK1 count > 192")
+                  (dec-entry-list-loop pt 4 cnt nil))))))))))
+
+  (def vlt-backup-export-passphrase ((uuid str) (entries (list abi/VaultPlainEntry))
+                                     (backup-pass str) (km i64) (kp i64) (kl i64)
+                                     (allow-test-kdf bool) (rng (fn (i64 str) (res/Result str str))))
+      -> (res/Result str str)
+    (cond
+      ((not (fx= (len uuid) 16)) (res/Err "ERR_ARG: uuid must be 16 B"))
+      ((fx> (len entries) 192) (res/Err "ERR_LIMIT: export > 192 entries"))
+      ((or (fx< (len backup-pass) 1) (fx> (len backup-pass) 128)) (res/Err "ERR_ARG: bad passphrase len"))
+      ((or (fx< km (if allow-test-kdf 64 19456)) (fx> km 32768)
+           (fx< kp (if allow-test-kdf 1 2)) (fx> kp 8) (fx< kl 1) (fx> kl 4))
+       (res/Err "ERR_POLICY: AOSVLTBK1 KDF outside CS-V1 ceilings"))
+      (t
+       (match (enc-entry-list-loop entries (strbuf-push-str! (strbuf-new 256) (u32-le (len entries))))
+         ((res/Err e) (res/Err e))
+         ((res/Ok pt)
+          (match (rng 16 "bk-salt")
+            ((res/Err e) (res/Err e))
+            ((res/Ok salt)
+             (match (rng 12 "bk-nonce")
+               ((res/Err e) (res/Err e))
+               ((res/Ok nonce)
+                (let ((hdr (build-bk-hdr 0 uuid km kp kl salt nonce (fx+ (len pt) 16))))
+                  (match (a2/argon2id backup-pass salt km kp kl 32)
+                    ((res/Err e) (res/Err (cat "ERR_CRYPTO: " e)))
+                    ((res/Ok raw-kdf)
+                     (match (cr/hkdf-sha256 "alien.vault.v2.bk.pass" raw-kdf (cat "AOSVLTBK1-PASS" (bytes-byte 0) hdr) 32)
+                       ((res/Err e) (res/Err (cat "ERR_CRYPTO: " e)))
+                       ((res/Ok kb) (seal-bk-with-key hdr nonce pt kb)))))))))))))))
+
+  (def vlt-backup-export-rk1 ((uuid str) (entries (list abi/VaultPlainEntry)) (rk1-kit str)
+                              (rng (fn (i64 str) (res/Result str str)))) -> (res/Result str str)
+    (cond
+      ((not (fx= (len uuid) 16)) (res/Err "ERR_ARG: uuid must be 16 B"))
+      ((fx> (len entries) 192) (res/Err "ERR_LIMIT: export > 192 entries"))
+      (t
+       (match (vlt-rk1-decode-verify rk1-kit)
+         ((res/Err e) (res/Err e))
+         ((res/Ok rk1-32)
+          (match (enc-entry-list-loop entries (strbuf-push-str! (strbuf-new 256) (u32-le (len entries))))
+            ((res/Err e) (res/Err e))
+            ((res/Ok pt)
+             (match (rng 16 "bk-rk-salt")
+               ((res/Err e) (res/Err e))
+               ((res/Ok salt)
+                (match (rng 12 "bk-rk-nonce")
+                  ((res/Err e) (res/Err e))
+                  ((res/Ok nonce)
+                   (let ((hdr (build-bk-hdr (AOSVLTBK1-FLAG-RK1) uuid 0 0 0 salt nonce (fx+ (len pt) 16))))
+                     (match (cr/hkdf-sha256 "alien.vault.v2.bk.rk1" rk1-32 (cat "AOSVLTBK1-RK1" (bytes-byte 0) hdr) 32)
+                       ((res/Err e) (res/Err (cat "ERR_CRYPTO: " e)))
+                       ((res/Ok kb) (seal-bk-with-key hdr nonce pt kb)))))))))))))))
+
+  (def vlt-backup-restore-passphrase ((raw str) (backup-pass str) (allow-test-kdf bool))
+      -> (res/Result (list abi/VaultPlainEntry) str)
+    (cond
+      ((or (fx< (len raw) 94) (fx> (len raw) (VLT-IMPORT-MAX-BYTES))) (res/Err "ERR_FORMAT: AOSVLTBK1 size"))
+      ((not (equal (sub raw 0 10) (AOSVLTBK1-MAGIC))) (res/Err "ERR_FORMAT: bad AOSVLTBK1 magic"))
+      ((not (fx= (u32-at raw 10) (AOSVLTBK1-VERSION))) (res/Err "ERR_FORMAT: bad version"))
+      ((not (fx= (u32-at raw 14) 0)) (res/Err "ERR_FORMAT: expected flags==0"))
+      (t
+       (let* ((km (u32-at raw 34)) (kp (u32-at raw 38)) (kl (u32-at raw 42))
+              (salt (sub raw 46 62)) (nonce (sub raw 62 74)) (ct-len (u32-at raw 74)) (hdr (sub raw 0 78)))
+         (cond
+           ((not (fx= (fx+ 78 ct-len) (len raw))) (res/Err "ERR_CORRUPT: ct_len mismatch"))
+           ((or (fx< km (if allow-test-kdf 64 19456)) (fx> km 32768)
+                (fx< kp (if allow-test-kdf 1 2)) (fx> kp 8) (fx< kl 1) (fx> kl 4))
+            (res/Err "ERR_POLICY: AOSVLTBK1 KDF outside CS-V1 ceilings"))
+           (t
+            (match (a2/argon2id backup-pass salt km kp kl 32)
+              ((res/Err e) (res/Err (cat "ERR_CRYPTO: " e)))
+              ((res/Ok raw-kdf)
+               (match (cr/hkdf-sha256 "alien.vault.v2.bk.pass" raw-kdf (cat "AOSVLTBK1-PASS" (bytes-byte 0) hdr) 32)
+                 ((res/Err e) (res/Err (cat "ERR_CRYPTO: " e)))
+                 ((res/Ok kb) (restore-open-with-key hdr nonce (sub raw 78 (len raw)) kb)))))))))))
+
+  (def vlt-backup-restore-rk1 ((raw str) (rk1-kit str)) -> (res/Result (list abi/VaultPlainEntry) str)
+    (cond
+      ((or (fx< (len raw) 94) (fx> (len raw) (VLT-IMPORT-MAX-BYTES))) (res/Err "ERR_FORMAT: AOSVLTBK1 size"))
+      ((not (equal (sub raw 0 10) (AOSVLTBK1-MAGIC))) (res/Err "ERR_FORMAT: bad magic"))
+      ((not (fx= (u32-at raw 10) (AOSVLTBK1-VERSION))) (res/Err "ERR_FORMAT: bad version"))
+      ((not (fx= (u32-at raw 14) (AOSVLTBK1-FLAG-RK1))) (res/Err "ERR_FORMAT: expected flags==2"))
+      ((or (not (fx= (u32-at raw 34) 0)) (not (fx= (u32-at raw 38) 0)) (not (fx= (u32-at raw 42) 0)))
+       (res/Err "ERR_FORMAT: RK1 backup kdf must be 0"))
+      (t
+       (let ((nonce (sub raw 62 74)) (ct-len (u32-at raw 74)) (hdr (sub raw 0 78)))
+         (if (not (fx= (fx+ 78 ct-len) (len raw))) (res/Err "ERR_CORRUPT: ct_len mismatch")
+           (match (vlt-rk1-decode-verify rk1-kit)
+             ((res/Err e) (res/Err e))
+             ((res/Ok rk1-32)
+              (match (cr/hkdf-sha256 "alien.vault.v2.bk.rk1" rk1-32 (cat "AOSVLTBK1-RK1" (bytes-byte 0) hdr) 32)
+                ((res/Err e) (res/Err (cat "ERR_CRYPTO: " e)))
+                ((res/Ok kb) (restore-open-with-key hdr nonce (sub raw 78 (len raw)) kb))))))))))
+)

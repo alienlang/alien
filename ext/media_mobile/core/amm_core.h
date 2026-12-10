@@ -19,33 +19,33 @@ extern "C" {
 #define AMM_PROFILE 0
 #endif
 
-#define AMM_ABI_VERSION_CURRENT UINT32_C(1)
+#define AMM_ABI_VERSION_CURRENT 1U
 
 /* Frozen error codes (0..9), identical across C11, Swift, Kotlin/JNI, and raw Wasm32. */
 typedef int32_t AmmError;
-#define AMM_OK                   INT32_C(0)
-#define AMM_ERR_INVALID_ARG      INT32_C(1)
-#define AMM_ERR_UNSUPPORTED_FORMAT INT32_C(2)
-#define AMM_ERR_LIMIT_EXCEEDED   INT32_C(3)
-#define AMM_ERR_CORRUPT_INPUT    INT32_C(4)
-#define AMM_ERR_OOM              INT32_C(5)
-#define AMM_ERR_ENCODE_FAILED    INT32_C(6)
-#define AMM_ERR_PROFILE_DISABLED INT32_C(7)
-#define AMM_ERR_TRAPPED          INT32_C(8)
-#define AMM_ERR_SHUTDOWN         INT32_C(9)
+#define AMM_OK                     0
+#define AMM_ERR_INVALID_ARG        1
+#define AMM_ERR_UNSUPPORTED_FORMAT 2
+#define AMM_ERR_LIMIT_EXCEEDED     3
+#define AMM_ERR_CORRUPT_INPUT      4
+#define AMM_ERR_OOM                5
+#define AMM_ERR_ENCODE_FAILED      6
+#define AMM_ERR_PROFILE_DISABLED   7
+#define AMM_ERR_TRAPPED            8
+#define AMM_ERR_SHUTDOWN           9
 
 /* Pixel format identifiers (fixed-width uint32_t). */
 typedef uint32_t AmmPixelFormat;
-#define AMM_PIX_GRAY8            UINT32_C(1)
-#define AMM_PIX_RGB8             UINT32_C(2)
-#define AMM_PIX_RGBA8            UINT32_C(3)
+#define AMM_PIX_GRAY8              1U
+#define AMM_PIX_RGB8               2U
+#define AMM_PIX_RGBA8              3U
 
 /* Container format identifiers (fixed-width uint32_t). */
 typedef uint32_t AmmContainerFormat;
-#define AMM_FMT_PNG              UINT32_C(1)
-#define AMM_FMT_WEBP_LL          UINT32_C(2)
-#define AMM_FMT_WEBP_VP8         UINT32_C(3)
-#define AMM_FMT_JPEG             UINT32_C(4)
+#define AMM_FMT_PNG                1U
+#define AMM_FMT_WEBP_LL            2U
+#define AMM_FMT_WEBP_VP8           3U
+#define AMM_FMT_JPEG               4U
 
 /* Caller-supplied decode/encode admission limits (struct_size must equal sizeof(AmmLimits)). */
 typedef struct AmmLimits {

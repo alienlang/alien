@@ -99,8 +99,12 @@
                           "lib/os_vault_ui_abi.aln"
                           "lib/os_vault_abi.aln"
                           "lib/os_vault_profiles.aln"
-                          "lib/os_vault_store.aln"))
-         (caps-mods (list "lib/os_vault_lease.aln"
+                          "lib/os_vault_store.aln"
+                          "lib/os_vault_v2_access.aln"
+                          "lib/os_vault_hw_uv.aln"
+                          "lib/os_vault_sync.aln"))
+         (caps-mods (list "lib/os_vault_import.aln"
+                          "lib/os_vault_lease.aln"
                           "lib/os_vault_broker.aln"
                           "lib/os_vault_browser.aln"
                           "lib/os_vault_net.aln"

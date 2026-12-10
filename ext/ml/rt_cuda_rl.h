@@ -16712,7 +16712,7 @@ static int rt_rl_dispatch_rec_toks(RtState *st, RtRlCtx *cx, char **a, int na, c
     if (!rt_rl_parse_arg(st, a[0], &tk, code, err, sz) || !rt_rl_parse_arg(st, a[1], &gi, code, err, sz) ||
         !rt_rl_parse_arg(st, a[2], &pos, code, err, sz) || !rt_rl_parse_arg(st, a[3], &bpos, code, err, sz)) return -1;
     if (!rt_parse_int(a[4], &col_off) || !rt_parse_int(a[5], &b_gen) || !rt_parse_int(a[6], &hb) ||
-        !rt_parse_int(a[7], &msteps) || col_off < 0 || hb <= 0 || b_gen <= 0 || msteps <= 0 ||
+        !rt_parse_int(a[7], &msteps) || col_off < 0 || hb <= 0 || hb > INT32_MAX - 64 || b_gen <= 0 || msteps <= 0 ||
         (int64_t)col_off + (int64_t)hb > (int64_t)b_gen || msteps > (1 << 20))
         return rt_rl_err(code, err, sz, "ERR_PARSE", "RL_RECORD_TOKS bad scalar args");
     int64_t gtot = (int64_t)msteps * (int64_t)b_gen;
@@ -16723,7 +16723,8 @@ static int rt_rl_dispatch_rec_toks(RtState *st, RtRlCtx *cx, char **a, int na, c
         return rt_rl_err(code, err, sz, "ERR_INVALID_ARG", "RL_RECORD_TOKS dtype/size/aliasing mismatch");
     CUdeviceptr p0 = tk.ptr, p1 = gi.ptr, p2 = pos.ptr, p3 = bpos.ptr;
     void *params[] = {&p0, &p1, &p2, &p3, &col_off, &b_gen, &hb, &msteps};
-    return rt_rl_launch(st, cx, RL_FN_REC_TOKS, (unsigned)((hb + 63) / 64), 64u, params, code, err, sz);
+    unsigned gx = (unsigned)(((uint64_t)(uint32_t)hb + 63ULL) / 64ULL);
+    return rt_rl_launch(st, cx, RL_FN_REC_TOKS, gx, 64u, params, code, err, sz);
 }
 
 static int rt_rl_dispatch_lora_a(RtState *st, RtRlCtx *cx, char **a, int na, char *code, char *err, size_t sz) {
