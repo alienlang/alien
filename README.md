@@ -18,7 +18,7 @@ Its immutable defaults enable automatic extraction of [Lean](https://lean-lang.o
 
 For updates follow [@yarivs](http://x.com/yarivs).
 
-### The 8 Pillars at a Glance
+### The 9 Pillars at a Glance
 
 Explore the Alien Stack at a glance: click any pillar icon or link below to jump straight to its code sample, benchmarks, and docs.
 
@@ -56,50 +56,60 @@ Explore the Alien Stack at a glance: click any pillar icon or link below to jump
   </tr>
   <tr>
     <td align="center" valign="middle" width="64">
-      <a href="#4-machine-learning-alien-ml"><picture><source media="(prefers-color-scheme: dark)" srcset="docs/assets/alien-ml-icon-dark.svg"><source media="(prefers-color-scheme: light)" srcset="docs/assets/alien-ml-icon.svg"><img src="docs/assets/alien-ml-icon.svg" alt="4. Machine Learning (Alien-ML)" width="48" height="48"></picture></a>
+      <a href="#4-games-aliengames"><picture><source media="(prefers-color-scheme: dark)" srcset="docs/assets/alien-games-icon-dark.svg"><source media="(prefers-color-scheme: light)" srcset="docs/assets/alien-games-icon.svg"><img src="docs/assets/alien-games-icon.svg" alt="4. Games (AlienGames)" width="48" height="48"></picture></a>
     </td>
     <td valign="middle">
-      <strong><a href="#4-machine-learning-alien-ml">4. Machine Learning (Alien-ML)</a></strong> (<a href="docs/ML-GUIDE.md">Guide</a> · <a href="https://alienlang.github.io/alien/playground/">Live Playground</a>)<br>
+      <strong><a href="#4-games-aliengames">4. Games (AlienGames)</a></strong> (<a href="docs/ALIEN-GAMES-GUIDE.md">Guide</a> · <a href="https://alienlang.github.io/alien/games/">Live Arcade</a>)<br>
+      • A pure, deterministic Wasm32 &amp; mobile game SDK with sub-frame live coding.<br>
+      • <strong>1.12x</strong> JS &amp; <strong>1.31x</strong> Go Wasm on 6.5k entities, <strong>21.2x</strong> smaller Wasm than Go, <strong>1.68 ms</strong> live edits, <strong>21</strong> public Lean proofs.
+    </td>
+  </tr>
+  <tr>
+    <td align="center" valign="middle" width="64">
+      <a href="#5-machine-learning-alien-ml"><picture><source media="(prefers-color-scheme: dark)" srcset="docs/assets/alien-ml-icon-dark.svg"><source media="(prefers-color-scheme: light)" srcset="docs/assets/alien-ml-icon.svg"><img src="docs/assets/alien-ml-icon.svg" alt="5. Machine Learning (Alien-ML)" width="48" height="48"></picture></a>
+    </td>
+    <td valign="middle">
+      <strong><a href="#5-machine-learning-alien-ml">5. Machine Learning (Alien-ML)</a></strong> (<a href="docs/ML-GUIDE.md">Guide</a> · <a href="https://alienlang.github.io/alien/playground/">Live Playground</a>)<br>
       • A unified ML stack with pure autodiff, direct PTX GPU kernels, and LLM serving.<br>
       • Up to <strong>4.18x</strong> PyTorch on A100 Llama-3, <strong>1.49x</strong> 8xA100 70B TP8, <strong>4.69x-6.49x</strong> faster live 70B &amp; <strong>3.71x-4.36x</strong> faster 235B MoE cold start vs vLLM/SGLang, <strong>352</strong> Lean proofs.
     </td>
   </tr>
   <tr>
     <td align="center" valign="middle" width="64">
-      <a href="#5-database-aliendb"><picture><source media="(prefers-color-scheme: dark)" srcset="docs/assets/alien-db-icon-dark.svg"><source media="(prefers-color-scheme: light)" srcset="docs/assets/alien-db-icon.svg"><img src="docs/assets/alien-db-icon.svg" alt="5. Database (AlienDB)" width="48" height="48"></picture></a>
+      <a href="#6-database-aliendb"><picture><source media="(prefers-color-scheme: dark)" srcset="docs/assets/alien-db-icon-dark.svg"><source media="(prefers-color-scheme: light)" srcset="docs/assets/alien-db-icon.svg"><img src="docs/assets/alien-db-icon.svg" alt="6. Database (AlienDB)" width="48" height="48"></picture></a>
     </td>
     <td valign="middle">
-      <strong><a href="#5-database-aliendb">5. Database (AlienDB)</a></strong> (<a href="docs/ALIEN-DB-GUIDE.md">Guide</a> · <a href="https://alienlang.github.io/alien/playground/">Live Playground</a>)<br>
+      <strong><a href="#6-database-aliendb">6. Database (AlienDB)</a></strong> (<a href="docs/ALIEN-DB-GUIDE.md">Guide</a> · <a href="https://alienlang.github.io/alien/playground/">Live Playground</a>)<br>
       • An embedded-to-distributed AlienQL database scaling from mobile apps to Raft clusters.<br>
       • <strong>14,323 TPS</strong> durable TPCB (1.6x-1.7x Postgres), <strong>3.72x</strong> RocksDB 10M WAL ingest, <strong>82.75 KiB</strong> Wasm (176x Node / 174x Bun PK lookups vs sql.js), <strong>434</strong> public Lean proofs.
     </td>
   </tr>
   <tr>
     <td align="center" valign="middle" width="64">
-      <a href="#6-data-warehouse-aliendw"><picture><source media="(prefers-color-scheme: dark)" srcset="docs/assets/alien-warehouse-icon-dark.svg"><source media="(prefers-color-scheme: light)" srcset="docs/assets/alien-warehouse-icon.svg"><img src="docs/assets/alien-warehouse-icon.svg" alt="6. Data Warehouse (AlienDW)" width="48" height="48"></picture></a>
+      <a href="#7-data-warehouse-aliendw"><picture><source media="(prefers-color-scheme: dark)" srcset="docs/assets/alien-warehouse-icon-dark.svg"><source media="(prefers-color-scheme: light)" srcset="docs/assets/alien-warehouse-icon.svg"><img src="docs/assets/alien-warehouse-icon.svg" alt="7. Data Warehouse (AlienDW)" width="48" height="48"></picture></a>
     </td>
     <td valign="middle">
-      <strong><a href="#6-data-warehouse-aliendw">6. Data Warehouse (AlienDW)</a></strong> (<a href="docs/ALIEN-DW-GUIDE.md">Guide</a> · <a href="https://alienlang.github.io/alien/playground/">Live Playground</a>)<br>
+      <strong><a href="#7-data-warehouse-aliendw">7. Data Warehouse (AlienDW)</a></strong> (<a href="docs/ALIEN-DW-GUIDE.md">Guide</a> · <a href="https://alienlang.github.io/alien/playground/">Live Playground</a>)<br>
       • A columnar lakehouse and GPU OLAP engine with zero-C Parquet and edge Wasm.<br>
       • Faster 22-query TPC-H than DuckDB (<strong>489 ms</strong> vs 1,258 ms), up to <strong>60x</strong> ClickBench vs ClickHouse, <strong>10B-row</strong> 8xA100 GPU in 1.98 s, <strong>150</strong> public Lean proofs.
     </td>
   </tr>
   <tr>
     <td align="center" valign="middle" width="64">
-      <a href="#7-operating-system-alienos"><picture><source media="(prefers-color-scheme: dark)" srcset="docs/assets/alien-os-icon-dark.svg"><source media="(prefers-color-scheme: light)" srcset="docs/assets/alien-os-icon.svg"><img src="docs/assets/alien-os-icon.svg" alt="7. Operating System (AlienOS)" width="48" height="48"></picture></a>
+      <a href="#8-operating-system-alienos"><picture><source media="(prefers-color-scheme: dark)" srcset="docs/assets/alien-os-icon-dark.svg"><source media="(prefers-color-scheme: light)" srcset="docs/assets/alien-os-icon.svg"><img src="docs/assets/alien-os-icon.svg" alt="8. Operating System (AlienOS)" width="48" height="48"></picture></a>
     </td>
     <td valign="middle">
-      <strong><a href="#7-operating-system-alienos">7. Operating System (AlienOS)</a></strong> (<a href="docs/ALIEN-OS-API.md">API</a> · <a href="docs/ALIEN-OS-FORMAL.md">Formal</a> · <a href="https://alienlang.github.io/alien/desktop/">Live Desktop Demo</a> · <a href="https://alienlang.github.io/alien/os/">Live Microkernel</a> · <a href="docs/assets/alien-os-desktop-showcase.gif">Desktop GIF</a>)<br>
+      <strong><a href="#8-operating-system-alienos">8. Operating System (AlienOS)</a></strong> (<a href="docs/ALIEN-OS-API.md">API</a> · <a href="docs/ALIEN-OS-FORMAL.md">Formal</a> · <a href="https://alienlang.github.io/alien/desktop/">Live Desktop Demo</a> · <a href="https://alienlang.github.io/alien/os/">Live Microkernel</a> · <a href="docs/assets/alien-os-desktop-showcase.gif">Desktop GIF</a>)<br>
       • An early-stage capability microkernel aiming to be the fastest, most secure OS.<br>
       • <strong>1,000</strong> KVM domains in 23.7 ms (6.18x Linux), <strong>10.1x</strong> faster IPC than Linux, <strong>1.15x</strong> C11 NVMe HAL leaf, <strong>2,527</strong> public Lean proofs.
     </td>
   </tr>
   <tr>
     <td align="center" valign="middle" width="64">
-      <a href="#8-browser-alienbrowser"><picture><source media="(prefers-color-scheme: dark)" srcset="docs/assets/alien-browser-icon-dark.svg"><source media="(prefers-color-scheme: light)" srcset="docs/assets/alien-browser-icon.svg"><img src="docs/assets/alien-browser-icon.svg" alt="8. Browser (AlienBrowser)" width="48" height="48"></picture></a>
+      <a href="#9-browser-alienbrowser"><picture><source media="(prefers-color-scheme: dark)" srcset="docs/assets/alien-browser-icon-dark.svg"><source media="(prefers-color-scheme: light)" srcset="docs/assets/alien-browser-icon.svg"><img src="docs/assets/alien-browser-icon.svg" alt="9. Browser (AlienBrowser)" width="48" height="48"></picture></a>
     </td>
     <td valign="middle">
-      <strong><a href="#8-browser-alienbrowser">8. Browser (AlienBrowser)</a></strong> (<a href="docs/ALIEN-BROWSER-GUIDE.md">Guide</a> · <a href="https://alienlang.github.io/alien/browser/">Live Wasm Demo</a>)<br>
+      <strong><a href="#9-browser-alienbrowser">9. Browser (AlienBrowser)</a></strong> (<a href="docs/ALIEN-BROWSER-GUIDE.md">Guide</a> · <a href="https://alienlang.github.io/alien/browser/">Live Wasm Demo</a>)<br>
       • An early-stage capability-isolated browser aiming to be the fastest, most secure browser.<br>
       • <strong>98 us</strong> 720p render (2.27x C11, 16.6x V8), <strong>191 us</strong> cold load (<strong>3.3x</strong> faster cold TTFR than Apple WebKit on M4 Pro), <strong>507 KiB</strong> cold Wasm32, <strong>683</strong> public Lean proofs.
     </td>
@@ -501,13 +511,90 @@ fun view(s: State): Any? {
 
 <p>
   <picture>
+    <source media="(prefers-color-scheme: dark)" srcset="docs/assets/alien-games-banner-dark.svg">
+    <source media="(prefers-color-scheme: light)" srcset="docs/assets/alien-games-banner.svg">
+    <img src="docs/assets/alien-games-banner.svg" alt="AlienGames: Mobile-First WebAssembly SDK and Live-Code Arcade" width="440">
+  </picture>
+</p>
+
+## 4. Games (AlienGames)
+
+**AlienGames (`lib/game/`, 20 modules; `ext/game/`)** is a pure, deterministic 2D game SDK for WebAssembly, iOS, and Android with zero external toolchains, WebGL2 instancing, synthesized audio, and sub-frame live code mutation.
+
+- **Zero-import Wasm32 performance & footprint ([benchmarks](docs/benchmarks.md#stack-charts-nvidia-a100-gpu-aliendb-alienweb--aliendw), [raw JSON](bench/games/results.json)):**
+  - **10.39 ms** (`34.62 us/tick`) across `6,512` entities x 300 ticks in Node V8 (**1.12x** faster than JS `Float64Array`, **1.31x** faster than Go Wasm; Bun JSC `0.95x` JS)
+  - **27.5 KiB** gz9 benchmark kernel (**21.17x** smaller than Go Wasm `583.2 KiB`) and **80.4-102.0 KiB** gz9 across 4 live arcade titles
+  - **87.16 us/tick** on 200-circle pairwise collision (`191x` under 60 Hz budget; JS and Go lead due to per-write Wasm vector checks)
+- **In-browser live coding, native mobile hosts & verification:**
+  - **1.68 ms** p50 live `.aln` -> audited Wasm 1.0 mid-gameplay hot-reload (`0.16 ms` compile, `100%` within `16.67 ms`) via a **53.3 KiB** gz9 zero-import in-browser compiler
+  - Zero-dependency WebGL2 instanced renderer (`2.9 KiB` gz9), lazy `audio_rt` 64-voice synth (`4.2 KiB` gz9), signed remote `AGMP1` mutation, and native iOS (`UIKit`/Metal) & Android (`JNI`) hosts
+  - **21** public (**28** total) `0 sorry` Lean 4 proofs over extracted fixed-timestep, framing, fuel-metering, and snapshot-commit kernels ([proofs](bench/verify/game/GameProofs.lean))
+
+**Start here:** **[AlienGames User Guide](docs/ALIEN-GAMES-GUIDE.md)** · **[Play 4 Live Games](https://alienlang.github.io/alien/games/)** · **[Live Remote Mutator](https://alienlang.github.io/alien/games/live-remote/)** · **[Game Examples](examples/games/)**
+
+**Alien** (pure fixed-timestep accumulator from [`lib/game/core_step.aln`](lib/game/core_step.aln), extracted into Lean 4):
+
+```lisp
+(def ag-step-count ((accum i64) (dt-us i64) (fixed-dt i64) (max-sub i64)) -> i64
+  (if (or (fx< accum 0) (fx< dt-us 0) (fx<= fixed-dt 0) (fx<= max-sub 0))
+    0
+    (let ((raw (fx/ (fx+ accum dt-us) fixed-dt)))
+      (if (fx> raw max-sub) max-sub raw))))
+
+(def ag-next-accum ((accum i64) (dt-us i64) (fixed-dt i64) (max-sub i64)) -> i64
+  (if (or (fx< accum 0) (fx< dt-us 0) (fx<= fixed-dt 0) (fx<= max-sub 0))
+    0
+    (let* ((total (fx+ accum dt-us))
+           (steps (ag-step-count accum dt-us fixed-dt max-sub))
+           (rem (fx- total (fx* steps fixed-dt))))
+      (if (fx>= rem fixed-dt) (fx- fixed-dt 1) rem))))
+```
+
+**Rendered TypeScript** (live output of `build/alien-render --lang typescript`, semantics helpers elided):
+
+```ts
+export function agStepCount(accum: bigint, dtUs: bigint, fixedDt: bigint, maxSub: bigint): bigint {
+  if (((accum < 0n) || (dtUs < 0n) || (fixedDt <= 0n) || (maxSub <= 0n))) {
+    return 0n;
+  } else {
+    const raw = al_wrap(al_div(al_wrap((accum + dtUs)), fixedDt));
+    if ((raw > maxSub)) {
+      return maxSub;
+    } else {
+      return raw;
+    }
+  }
+}
+
+export function agNextAccum(accum: bigint, dtUs: bigint, fixedDt: bigint, maxSub: bigint): bigint {
+  if (((accum < 0n) || (dtUs < 0n) || (fixedDt <= 0n) || (maxSub <= 0n))) {
+    return 0n;
+  } else {
+    const total = al_wrap((accum + dtUs));
+    const steps = agStepCount(accum, dtUs, fixedDt, maxSub);
+    const rem = al_wrap((total - al_wrap((steps * fixedDt))));
+    if ((rem >= fixedDt)) {
+      return al_wrap((fixedDt - 1n));
+    } else {
+      return rem;
+    }
+  }
+}
+```
+
+**Deep links:** [User Guide](docs/ALIEN-GAMES-GUIDE.md) · [Architecture & Design](docs/ALIEN-GAMES-DESIGN.md) · [Live 4-Game Showcase](https://alienlang.github.io/alien/games/) · [Benchmarks (`G1`-`G4`)](bench/games/results.json) · [Lean 4 Proofs](bench/verify/game/GameProofs.lean)
+
+---
+
+<p>
+  <picture>
     <source media="(prefers-color-scheme: dark)" srcset="docs/assets/alien-ml-banner-dark.svg">
     <source media="(prefers-color-scheme: light)" srcset="docs/assets/alien-ml-banner-light.svg">
     <img src="docs/assets/alien-ml-banner-light.svg" alt="Alien-ML: Pure Autodiff, Direct PTX GPU and LLM Serving" width="440">
   </picture>
 </p>
 
-## 4. Machine Learning (Alien-ML)
+## 5. Machine Learning (Alien-ML)
 
 **Alien-ML (`lib/ml/`, 297 modules; `ext/ml/`)** unifies pure models, higher-order autodiff, direct PTX 7.x GPU kernels (zero LLVM/CUDA SDK), Metal/Vulkan compute, distributed training, and LLM serving with zero core bloat.
 
@@ -614,7 +701,7 @@ def loss_and_grads(params, x, target):
   </picture>
 </p>
 
-## 5. Database (AlienDB)
+## 6. Database (AlienDB)
 
 **AlienDB (`lib/db/`, 63 modules: 27 core/lite + 36 opt-in)** scales from an **82.75 KiB** gzipped embedded Wasm library to multi-process `ALNR` TCP/mTLS clusters with 2PC, quorum replication, rolling membership, and HA Raft.
 It executes **AlienQL (AQL)** natively over B+Tree, 4 KiB pager, columnar, HNSW, BM25, and `JSONB`/GIN storage (SQL is render-only for export).
@@ -771,7 +858,7 @@ $$;
   </picture>
 </p>
 
-## 6. Data Warehouse (AlienDW)
+## 7. Data Warehouse (AlienDW)
 
 **AlienDW (`lib/dw/`)** is an **AlienQL (`AQL`)-only** columnar lakehouse with staged vectorized queries, disk-spilling external operators, and verified PTX/CUDA kernels for GPU OLAP.
 It integrates natively with zero-C `io_uring` Parquet pushdown, Arrow/Iceberg v2, live AlienDB HTAP deltas, and zero-copy 8xA100 VRAM handoff into Alien-ML.
@@ -850,7 +937,7 @@ ORDER BY region ASC;
   </picture>
 </p>
 
-## 7. Operating System (AlienOS)
+## 8. Operating System (AlienOS)
 
 **AlienOS (`lib/os*.aln`, 163 modules)** is an early-stage, three-layer capability microkernel and SDK aiming to become the world's fastest, most secure operating system.
 It pairs freestanding **Layer-0** `Alien-S` with **Layer-1** hardware MMU/IOMMU domains and **Layer-2** MIR-verified SIPs under `--strict-unpriv`.
@@ -953,7 +1040,7 @@ pub fn read_motd(ctx: os::Appctx) -> os::Osprog {
   </picture>
 </p>
 
-## 8. Browser (AlienBrowser)
+## 9. Browser (AlienBrowser)
 
 **AlienBrowser (`lib/browser/`)** is an early-stage, pure-Alien, capability-isolated web and **AML (Alien Markup Language)** browser platform aiming to become the world's fastest, most secure browser.
 It runs across **AlienOS**, native CLI/desktop hosts, **AlienTouch** shared UI, and zero-server `wasm32-web` embedding with zero `!dyn` closures and zero ambient authority.
