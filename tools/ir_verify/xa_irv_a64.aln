@@ -101,6 +101,7 @@
   (case op
     ((svc hvc smc eret wfi msr mrs msr-tpidr mrs-tpidr mrs-ctr-el0 mrs-cntvct mrs-sysreg msr-sysreg
       dc-cvau dc-zva dc-civac dc-cvac dc-ivac ic-ivau ic-iallu sys sysl at tlbi
+      tlbi-aside1is tlbi-vae1is msr-daifset msr-daifclr
       paciasp autiasp pacibsp autibsp pacia autia pacib autib bti
       retaa retab braa brab blraa blrab xpaclri) t)
     (else nil)))
@@ -503,7 +504,7 @@
        (let ((r1 (xav-i1 ins))) (if (and (fixnump r1) (fx>= r1 0) (fx< r1 31)) (xav-bit r1) 0)))
       ((stp-off stur-x str-x lbl bcond cmp-i b cmp-r) 0)
       ((cbz cbnz tbz tbnz br ret nop align32 dmb-ish dmb-ishld dmb-oshld dmb-osh dsb-ish dsb-ishst dsb-sy isb wfi yield clrex brk
-            msr-sysreg dc-cvac dc-civac dc-ivac ic-ivau
+            msr-sysreg dc-cvac dc-civac dc-ivac ic-ivau tlbi-aside1is tlbi-vae1is msr-daifset msr-daifclr
             cmp-sp cmp-r-asr63 cmp-r-lsl cmp-r-lsr cmp-r-asr cmp-i12 cmn-i cmn-i12
             ccmp-i tst-r tst-r-lsl tst-r-lsr tst-r-asr tst-bm tst-bm0
             str-w str-h str-b str-d str-s str-q stur-w stur-h stur-b stur-d stur-s stur-q
@@ -554,10 +555,11 @@
       ((movz adr-lbl-add lbl bl bcond ldur-x ldr-x ldp-off b) 0)
       ((add-i mov-rr sub-i) (xav-a64-reg-bit (xav-i2 ins) t))
       (stp-off (fxor (xav-a64-reg-bit (xav-i1 ins) nil) (xav-a64-reg-bit (xav-i2 ins) nil)))
-      ((stur-x str-x msr-sysreg dc-cvac dc-civac dc-ivac ic-ivau) (xav-a64-reg-bit (xav-i1 ins) nil))
+      ((stur-x str-x msr-sysreg dc-cvac dc-civac dc-ivac ic-ivau tlbi-aside1is tlbi-vae1is) (xav-a64-reg-bit (xav-i1 ins) nil))
       (cmp-i (xav-a64-reg-bit (xav-i1 ins) t))
       ((hvc smc) 15)
       ((ret nop align32 dmb-ish dmb-ishld dmb-oshld dmb-osh dsb-ish dsb-ishst dsb-sy isb wfi yield clrex brk movn cset mrs-sysreg
+            msr-daifset msr-daifclr
             adr-lbl adr-ldr-x
             ldr-w ldrsw-x ldr-h ldrsh-x ldr-b ldrsb-x ldr-d ldr-s ldr-q
             ldur-w ldursw-x ldur-h ldursh-x ldur-b ldursb-x ldur-d ldur-s ldur-q

@@ -184,7 +184,7 @@ private fun xavA64FpLoadOpP(op: Any?): Boolean {
 // Return true when `op` is a D4a privileged AArch64 ISA instruction allowed in non-strict MIR and rejected under `--strict-unpriv`.
 fun xavA64D4aPrivOpP(op: Any?): Boolean {
     when (op) {
-        "mrs-sysreg", "msr-sysreg", "hvc", "smc", "wfi", "dc-cvac", "dc-civac", "dc-ivac", "ic-ivau" -> {
+        "mrs-sysreg", "msr-sysreg", "hvc", "smc", "wfi", "dc-cvac", "dc-civac", "dc-ivac", "ic-ivau", "tlbi-aside1is", "tlbi-vae1is", "msr-daifset", "msr-daifclr" -> {
             return true
         }
         else -> {
@@ -193,10 +193,10 @@ fun xavA64D4aPrivOpP(op: Any?): Boolean {
     }
 }
 
-// True when 15-bit AArch64 sysreg encoding `enc` is in the 27-entry D4a allowlist with read (`ro` or `rw`) access.
+// True when 15-bit AArch64 sysreg encoding `enc` is in the 28-entry D4a allowlist with read (`ro` or `rw`) access.
 private fun xavA64SysregReadableP(enc: Long): Boolean {
     when (enc) {
-        16389L, 16432L, 16944L, 17984L, 17986L, 17987L, 18011L, 18016L, 18018L, 18019L, 18020L, 18021L, 18022L, 18023L, 22816L, 22817L, 24320L, 24322L, 24344L, 24345L, 24346L -> {
+        16389L, 16432L, 16640L, 16944L, 17984L, 17986L, 17987L, 18011L, 18016L, 18018L, 18019L, 18020L, 18021L, 18022L, 18023L, 22816L, 22817L, 24320L, 24322L, 24344L, 24345L, 24346L -> {
             return true
         }
         else -> {
@@ -205,10 +205,10 @@ private fun xavA64SysregReadableP(enc: Long): Boolean {
     }
 }
 
-// True when 15-bit AArch64 sysreg encoding `enc` is in the 27-entry D4a allowlist with write (`wo` or `rw`) access.
+// True when 15-bit AArch64 sysreg encoding `enc` is in the 28-entry D4a allowlist with write (`wo` or `rw`) access.
 private fun xavA64SysregWritableP(enc: Long): Boolean {
     when (enc) {
-        16944L, 17985L, 17987L, 18009L, 18013L, 18014L, 18015L, 18017L, 18019L, 18020L, 18021L, 18022L, 18023L, 24344L, 24345L, 24346L -> {
+        16640L, 16944L, 17985L, 17987L, 18009L, 18013L, 18014L, 18015L, 18017L, 18019L, 18020L, 18021L, 18022L, 18023L, 24344L, 24345L, 24346L -> {
             return true
         }
         else -> {
@@ -282,6 +282,32 @@ fun xavA64ChkD4aOp(ins: List<Any?>, fnName: String, idx: Long, strictP: Boolean)
                     return ""
                 } else {
                     return fnName + "@" + idx.toString() + ": invalid " + op.toString() + " register operand"
+                }
+            }
+            "tlbi-aside1is", "tlbi-vae1is" -> {
+                when {
+                    !(n == 2L && xavA64Gpr30P(xavI1(ins)) != null) -> {
+                        return fnName + "@" + idx.toString() + ": invalid " + op.toString() + " register operand"
+                    }
+                    xavI1(ins) == 28L -> {
+                        return fnName + "@" + idx.toString() + ": forbidden " + op.toString() + " from x28"
+                    }
+                    else -> {
+                        return ""
+                    }
+                }
+            }
+            "msr-daifset", "msr-daifclr" -> {
+                when {
+                    !(n == 2L && xavA64FxP(xavI1(ins)) != null && xavI1(ins) >= 0L && xavI1(ins) <= 15L) -> {
+                        return fnName + "@" + idx.toString() + ": invalid " + op.toString() + " immediate"
+                    }
+                    !(xavI1(ins) == 2L) -> {
+                        return fnName + "@" + idx.toString() + ": disallowed " + op.toString() + " immediate (only #2 IRQ mask allowed): " + xavI1(ins).toString()
+                    }
+                    else -> {
+                        return ""
+                    }
                 }
             }
             else -> {
@@ -448,13 +474,18 @@ private fun xavA64CheckReservedWrites(ins: List<Any?>, st: List<Any?>, wmask: Lo
     }
 }
 
-// Per-instruction policy of the AArch64 step: reject D4a privileged ops under `--strict-unpriv`, refuse any FP/SIMD
-// load that may read a saved frame link or a private TC word, then run `xav-a64-check-inst-policy`. "" or why.
+// Per-instruction policy of the AArch64 step: reject D4a privileged ops under `--strict-unpriv`, reject TC/frame-derived
+// pointers passed to `msr-sysreg`/`tlbi-*`, refuse any FP/SIMD load that may read a saved frame link or a private TC word,
+// then run `xav-a64-check-inst-policy`. "" or why.
 fun xavA64InstPolicyErr(ins: List<Any?>, st: List<Any?>, fnEntries: XaiStrSet, localLbls: XaiStrSet, strictP: Boolean, fnName: String, idx: Long, t2InB: Long): String {
     val k = if (xavA64FpLoadOpP(ins.first)) xavA64LinkLoadKind(ins, st, t2InB) else 0L
     when {
         (strictP && xavA64D4aPrivOpP(ins.first)) -> {
             return fnName + "@" + idx.toString() + ": forbidden privileged/system instruction under --strict-unpriv: " + ins.first.toString()
+        }
+        ((ins.first == "msr-sysreg" || ins.first == "tlbi-aside1is" || ins.first == "tlbi-vae1is") &&
+            (xavA64TcRegP(xavI1(ins), st) || xavA64UnkPtrRegP(xavI1(ins), st))) -> {
+            return fnName + "@" + idx.toString() + ": forbidden " + ins.first.toString() + " from TC/unknown pointer x" + xavI1(ins).toString()
         }
         k == 1L -> {
             return fnName + "@" + idx.toString() + ": saved frame link escapes into an FP/SIMD register"
