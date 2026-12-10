@@ -198,6 +198,42 @@
                     (res/Err (abi/net-err-proto))
                     (res/Ok (cons val (fx+ off 8)))))))))))))
 
+  ;; Decode RFC 9000 VLQ for frame types, SETTINGS IDs, and SETTINGS values: valid 8-byte values
+  ;; in [2^60, 2^62 - 1] (v0 > 15) map to sentinel -2 advancing off by 8 bytes so 62-bit GREASE
+  ;; frame types and SETTINGS entries are skipped/ignored cleanly.
+  (def- vlq-decode-id-or-sentinel ((s str) (off i64)) -> (res/Result (? (pair i64 i64)) str)
+    (let ((n (len s)))
+      (if (fx>= off n)
+        (res/Ok nil)
+        (let* ((b0 (byte s off))
+               (tag (fxshr b0 6))
+               (v0 (fxand b0 63)))
+          (cond
+            ((fx= tag 0) (res/Ok (cons v0 (fx+ off 1))))
+            ((fx= tag 1)
+             (if (fx> (fx+ off 2) n)
+               (res/Ok nil)
+               (res/Ok (cons (fxor (fxshl v0 8) (byte s (fx+ off 1))) (fx+ off 2)))))
+            ((fx= tag 2)
+             (if (fx> (fx+ off 4) n)
+               (res/Ok nil)
+               (res/Ok (cons (fxor (fxor (fxshl v0 24) (fxshl (byte s (fx+ off 1)) 16))
+                                   (fxor (fxshl (byte s (fx+ off 2)) 8) (byte s (fx+ off 3))))
+                             (fx+ off 4)))))
+            (t
+             (cond
+               ((fx> (fx+ off 8) n) (res/Ok nil))
+               ((fx> v0 15) (res/Ok (cons -2 (fx+ off 8))))
+               (t
+                (let* ((hi (fxor (fxor (fxshl v0 24) (fxshl (byte s (fx+ off 1)) 16))
+                                 (fxor (fxshl (byte s (fx+ off 2)) 8) (byte s (fx+ off 3)))))
+                       (lo (fxor (fxor (fxshl (byte s (fx+ off 4)) 24) (fxshl (byte s (fx+ off 5)) 16))
+                                 (fxor (fxshl (byte s (fx+ off 6)) 8) (byte s (fx+ off 7)))))
+                       (val (fxor (fxshl hi 32) lo)))
+                  (if (fx< val 0)
+                    (res/Ok (cons -2 (fx+ off 8)))
+                    (res/Ok (cons val (fx+ off 8)))))))))))))
+
   ;; Decode RFC 9000 VLQ starting at off in s, returning (value . next-off) or nil if truncated/overflow.
   (def os-net-h3-vlq-decode ((s str) (off i64)) -> (? (pair i64 i64))
     (match (vlq-decode-checked s off)
@@ -502,26 +538,39 @@
       ((res/Err e) (res/Err e))
       ((res/Ok body) (os-net-h3-encode-frame (H3-FRAME-GOAWAY) body))))
 
-  ;; Parse SETTINGS key/value VLQ pairs, rejecting reserved H2 settings (2..5) and duplicate IDs.
+  ;; Parse SETTINGS key/value VLQ pairs, rejecting reserved H2 settings (2..5) and duplicate IDs,
+  ;; while ignoring unknown/GREASE 62-bit IDs >= 2^60 (still rejecting duplicate identical raw keys).
   (def- parse-settings-loop ((payload str) (off i64) (n i64) (seen (map i64 bool))
-                             (acc (list (pair i64 i64)))) -> (res/Result (list (pair i64 i64)) str)
+                             (seen-hi (map str bool)) (acc (list (pair i64 i64)))) -> (res/Result (list (pair i64 i64)) str)
     (if (fx>= off n)
       (res/Ok (reverse acc))
-      (match (vlq-decode-checked payload off)
+      (match (vlq-decode-id-or-sentinel payload off)
         ((res/Err e) (res/Err e))
         ((res/Ok kp)
-         (if (null kp)
-           (res/Err (abi/net-err-proto))
-           (let ((k (car kp)))
-             (if (or (and (fx>= k 2) (fx<= k 5)) (has seen k))
-               (res/Err (abi/net-err-proto))
-               (match (vlq-decode-checked payload (cdr kp))
-                 ((res/Err e) (res/Err e))
-                 ((res/Ok vp)
-                  (if (null vp)
-                    (res/Err (abi/net-err-proto))
-                    (parse-settings-loop payload (cdr vp) n (put seen k t)
-                                         (cons (cons k (car vp)) acc))))))))))))
+          (if (null kp)
+            (res/Err (abi/net-err-proto))
+            (let ((k (car kp)))
+              (cond
+                ((fx= k -2)
+                 (let ((raw-k (sub payload off (cdr kp))))
+                   (if (has seen-hi raw-k)
+                     (res/Err (abi/net-err-proto))
+                     (match (vlq-decode-id-or-sentinel payload (cdr kp))
+                       ((res/Err e) (res/Err e))
+                       ((res/Ok vp)
+                        (if (null vp)
+                          (res/Err (abi/net-err-proto))
+                          (parse-settings-loop payload (cdr vp) n seen (put seen-hi raw-k t) acc)))))))
+                ((or (and (fx>= k 2) (fx<= k 5)) (has seen k))
+                 (res/Err (abi/net-err-proto)))
+                (t
+                 (match (vlq-decode-id-or-sentinel payload (cdr kp))
+                   ((res/Err e) (res/Err e))
+                   ((res/Ok vp)
+                    (if (null vp)
+                      (res/Err (abi/net-err-proto))
+                      (parse-settings-loop payload (cdr vp) n (put seen k t) seen-hi
+                                           (cons (cons k (car vp)) acc)))))))))))))
 
   ;; Create a fresh incremental HTTP/3 frame reader with zero-buffer unknown-frame skipper.
   (def os-net-h3-skipper-new () -> H3FrameSkipper
@@ -532,7 +581,7 @@
     (cond
       ((fx= ft (H3-FRAME-HEADERS)) (res/Ok (H3FrmHeaders pl)))
       ((fx= ft (H3-FRAME-SETTINGS))
-       (match (parse-settings-loop pl 0 (len pl) (map) nil)
+       (match (parse-settings-loop pl 0 (len pl) (map) (map) nil)
          ((res/Err e) (res/Err e))
          ((res/Ok ps) (res/Ok (H3FrmSettings ps)))))
       ((fx= ft (H3-FRAME-GOAWAY))
@@ -585,7 +634,7 @@
                            (cons (H3FrmData chunk) acc-rev)))))
         ((fx= blen 0) (res/Ok (cons sk (reverse acc-rev))))
         (t
-         (match (vlq-decode-checked buf 0)
+         (match (vlq-decode-id-or-sentinel buf 0)
            ((res/Err e) (res/Err e))
            ((res/Ok ftp)
             (if (null ftp)
