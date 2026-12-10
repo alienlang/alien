@@ -5,8 +5,11 @@
 ;;; (Group 1), pure P6 PPM parser (CR comments, VT/FF, byte-0 raster) + strict CLI & unsafe work-dir
 ;;; guards (Group 2), live /dev/kvm Scenario A 1280x800 byte-exact strip + tamper/auth/stale-PPM
 ;;; regressions (Group 3), live /dev/kvm Scenario B 400 ms VirtIO-Input quiet-window consent (Group 4),
-;;; live /dev/kvm Scenario C SAK + P8 wctr anti-rollback + 100% 972,800-px blanking (Group 5), and
-;;; live /dev/kvm Scenario D passphrase unlock restoration + P3/P6 custody & LED lifecycle (Group 6).
+;;; live /dev/kvm Scenario C SAK + P8 wctr anti-rollback + 100% 972,800-px blanking (Group 5),
+;;; live /dev/kvm Scenario D passphrase unlock restoration + P3/P6 custody & LED lifecycle (Group 6),
+;;; live /dev/kvm Scenario E Ring-3 CR3 #PF rogue-app containment + cross-restart TPM 2.0 NV rollback
+;;; rejection (Group 7), and live /dev/kvm Scenario F VirtIO-Input mouse pointer + click hit-test
+;;; confinement with Root 7 differential parity against lib/os_ui_access.aln (Group 8).
 ;;; Usage: build/alien-run --lib-dir lib tests/run_os_desktop_hw_kvm_test.aln [--require-kvm] [--work-dir DIR]
 
 (import sh :as sh)
@@ -510,7 +513,45 @@
                       (has-sub out "unlocked=0"))))
         (progn (sh/exec-timeout 10 nil (list "rm" "-rf" "--" d) "") ok)))))
 
-;; Build bare-metal 1280x800 KVM target into work and run live Scenarios A, B, C, D + tamper/auth/stale regressions.
+;; Run live /dev/kvm Groups 7 & 8 (Scenario E Ring-3 CR3 #PF + TPM 2.0 NV rollback, Scenario F Root 7 pointer).
+(def- test-groups78-live-kvm ((work str) (ppm-dir str) (pin-args (list str))) -> (list sym) (!io !fs-ro !fs !exec)
+  (let* ((re (sh/exec-timeout 60 nil
+               (append (list "build/alien-run" "--lib-dir" "lib"
+                             "examples/alien_os/desktop_hw/desktop_hw_runner.aln"
+                             "--work-dir" work "--save-ppm-dir" ppm-dir "--scenario" "e" "--require-kvm")
+                       pin-args)
+               ""))
+         (ppm-e (if (sh/file-p (cat ppm-dir "/scenario_e_rogue_1280x800.ppm"))
+                  (read-file (cat ppm-dir "/scenario_e_rogue_1280x800.ppm")) ""))
+         (ok-e (and (fx= (at re 0) 0)
+                    (has-sub (at re 1) "[PASS] Scenario E [KVM-GUEST: bare_metal_t3_hw_1280x800]")
+                    (has-sub (at re 1) "cr2=0x01000000,0xFED40000")
+                    (has-sub (at re 1) "strip_fnv=1170699308421657 (0 B altered)")
+                    (has-sub (at re 1) "TPM2-NV wctr=1->2 cold-restart TPM_NV_ROLLBACK=OK corrupt_nv_reject=OK")
+                    (fx= (len ppm-e) 3072016)))
+         (st-e (report ok-e "Group 7 (KVM Scenario E): Ring-3 CR3 #PF containment (strip + TPM MMIO) & cross-restart TPM 2.0 NV rollback"
+                       (if ok-e "cr2=0x01000000,0xFED40000 strip=0B_altered tpm_nv=1->2 rollback=TPM_NV_ROLLBACK"
+                         (cat "rc=" (str (at re 0)) " " (s/trim (cat (at re 1) (at re 2)))))))
+         (rf (sh/exec-timeout 60 nil
+               (append (list "build/alien-run" "--lib-dir" "lib"
+                             "examples/alien_os/desktop_hw/desktop_hw_runner.aln"
+                             "--work-dir" work "--save-ppm-dir" ppm-dir "--scenario" "f" "--require-kvm")
+                       pin-args)
+               ""))
+         (ppm-f (if (sh/file-p (cat ppm-dir "/scenario_f_ptr_locked_1280x800.ppm"))
+                  (read-file (cat ppm-dir "/scenario_f_ptr_locked_1280x800.ppm")) ""))
+         (ok-f (and (fx= (at rf 0) 0)
+                    (has-sub (at rf 1) "[PASS] Scenario F [KVM-GUEST: bare_metal_t3_hw_1280x800]")
+                    (has-sub (at rf 1) "clicks=8/8 (display=3 owner=1 drop=4)")
+                    (has-sub (at rf 1) "[BRIDGE-DIFF: os_ui_access Root 7] 100% parity")
+                    (has-sub (at rf 1) "strip_fnv=375728849693417")
+                    (fx= (len ppm-f) 3072016)))
+         (st-f (report ok-f "Group 8 (KVM Scenario F): live VirtIO-Input pointer + click hit-test confinement & Root 7 parity"
+                       (if ok-f "clicks=8/8 display=3 owner=1 drop=4 root7_parity=100% strip_fnv=375728849693417"
+                         (cat "rc=" (str (at rf 0)) " " (s/trim (cat (at rf 1) (at rf 2))))))))
+    (list st-e st-f)))
+
+;; Build bare-metal 1280x800 KVM target into work and run live Scenarios A..F + regressions (Groups 3..8).
 (def- test-groups3456-live-kvm ((work str)) -> (list sym) (!io !fs-ro !fs !exec)
   (let* ((rb (sh/exec-timeout 120 nil
                (list "build/alien-run" "--lib-dir" "lib"
@@ -533,7 +574,9 @@
                     (cat "rc=" (str (at rb 0)) " " (s/trim (cat (at rb 1) (at rb 2)))))
             (report nil "Group 4 (KVM Scenario B): skipped due to build failure" "")
             (report nil "Group 5 (KVM Scenario C): skipped due to build failure" "")
-            (report nil "Group 6 (KVM Scenario D): skipped due to build failure" ""))
+            (report nil "Group 6 (KVM Scenario D): skipped due to build failure" "")
+            (report nil "Group 7 (KVM Scenario E): skipped due to build failure" "")
+            (report nil "Group 8 (KVM Scenario F): skipped due to build failure" ""))
       (let* ((ppm-dir (cat work "/saved_ppms"))
              (pin-args (list "--pin-vmm-sha256" pin-vmm "--pin-guest-sha256" pin-gst))
              (no-sse-ok (test-elf-no-sse work))
@@ -618,8 +661,9 @@
              (st-d (report ok-d "Group 6 (KVM Scenario D + Overflow + Offline): passphrase unlock, 65B overflow reject, P3 custody & P6 LED"
                            (if ok-d "wrong_reject=1 overflow_65B=REJ unlocked=1 strip_fnv=3644438029601 offline=OK"
                              (cat "rc=" (str (at rd2 0)) " ovf=" (str ovf-d-ok) " off_rc=" (str (at roff 0)) " "
-                                  (s/trim (cat (at rd2 1) (at rd2 2))))))))
-        (list st-a st-b st-c st-d)))))
+                                  (s/trim (cat (at rd2 1) (at rd2 2)))))))
+             (st78 (test-groups78-live-kvm work ppm-dir pin-args)))
+        (append (list st-a st-b st-c st-d) st78)))))
 
 ;; ---------------------------------------------------------------------------
 ;; CLI Parsing & Main

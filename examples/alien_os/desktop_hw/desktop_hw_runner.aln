@@ -9,12 +9,13 @@
 ;;; passphrase unlock restoration, and lib/os_ui_hw.aln P3/P6/P7 state-machine coupling.
 ;;; Usage: desktop_hw_runner.aln [--work-dir DIR] [--save-ppm-dir DIR] [--require-kvm]
 ;;;                              [--pin-vmm-sha256 HEX] [--pin-guest-sha256 HEX]
-;;;                              [--scenario all|a|b|c|d|offline] [--check-profile] [--check-ppm]
+;;;                              [--scenario all|a|b|c|d|e|f|offline] [--check-profile] [--check-ppm]
 ;;;                              [--verify-ppm FILE]
 
 (import sh :as sh)
 (import str :as s)
 (import result :as res)
+(import os_ui_access :as ui)
 (import os_ui_profiles :as prof)
 (import os_display :as disp)
 (import os_display_paint :as paint)
@@ -679,6 +680,7 @@
          (kvm-ok (and pre-absent (fx= (at r 0) 0)
                       (has-sub out "DESKTOP_HW_BOOT mode=1280x800 scenario=1")
                       (has-sub out "DESKTOP_HW_SCEN_A ok=1 w=1280 h=800")
+                      (has-sub out "r3_dom=6 r3_commits=1")
                       (has-sub out "DESKTOP_HW_OK")
                       (fx> g-nb 0) (fx>= g-fl 1)))
          (ppm-fresh (and (not (sh/symlink-p ppm)) (sh/file-p ppm)
@@ -795,15 +797,17 @@
                         " neg1=" (str p7-neg1) " neg2=" (str p7-neg2) " out=" (s/trim out)))
         'fail))))
 
-;; Scenario C: Live /dev/kvm SAK -> P8 wctr anti-rollback + 100% (972,800 px) app blanking + LOCKED strip.
+;; Scenario C: Live /dev/kvm SAK -> TPM 2.0 CRB NV + P8 wctr anti-rollback + 100% app blanking + LOCKED strip.
 (def- run-scenario-c ((work str) (run-dir str) (save-ppm-dir str)) -> sym (!fs-ro !fs !io !exec)
   (let* ((flp (cat run-dir "/floor_scen_c.bin"))
+         (tpm-p (cat run-dir "/tpm_scen_c.nv"))
          (ppm (cat run-dir "/scen_c_locked_1280x800.ppm"))
          (pre-absent (not (sh/exists-p ppm)))
          (_ (write-floor flp 1))
          (r (if pre-absent
               (run-kvm-vmm work
-                (list "--scenario" "c" "--floor-file" flp "--require-floor" "--lock-ppm" ppm
+                (list "--scenario" "c" "--floor-file" flp "--require-floor"
+                      "--tpm-nv" tpm-p "--lock-ppm" ppm
                       "--input-event" "1:99:1:200"))
               (vec 1 "" "pre-existing PPM path rejected" 0)))
          (out (at r 1))
@@ -812,9 +816,11 @@
          (g-rb (parse-kv-uint out "rollback_rejects"))
          (kvm-ok (and pre-absent (fx= (at r 0) 0)
                       (has-sub out "DESKTOP_HW_SCEN_C ok=1 pre_nonblack=972800 wctr_before=1 wctr_after=2")
+                      (has-sub out "tpm_wctr_before=1 tpm_wctr_after=2 tpm_nv_wr_rej=1")
                       (fx>= g-rb 2)
                       (has-sub out "blanked_px=972800")
                       (has-sub out "DESKTOP_HW_OK")
+                      (sh/file-p tpm-p)
                       (fx= wctr-after 2)))
          (ppm-fresh (and (not (sh/symlink-p ppm)) (sh/file-p ppm)
                          (fx= (sh/file-size ppm) (profv/T3-HW-KVM-PPM-BYTES))))
@@ -895,6 +901,171 @@
                         " restored=" (str app-restored) " p36=" (str p36-ok) " out=" (s/trim out)))
         'fail))))
 
+;; Verify corrupt TPM 2.0 NV image file fails closed under --require-tpm-nv.
+(def- verify-tpm-nv-corrupt-fails ((work str) (tpm-p str) (run-dir str)) -> bool (!fs-ro !fs !io !exec)
+  (if (not (sh/file-p tpm-p))
+    nil
+    (let* ((raw (read-file tpm-p))
+           (bad-p (cat run-dir "/tpm_corrupt.nv"))
+           (_w (if (fx> (len raw) 20)
+                 (write-file bad-p
+                             (cat (sub raw 0 16)
+                                  (bytes-byte (fxxor (byte raw 16) 255))
+                                  (sub raw 17 (len raw))))
+                 nil))
+           (rc-bad (run-kvm-vmm work
+                     (list "--scenario" "e" "--tpm-nv" bad-p "--require-tpm-nv" "--sealed-wctr" "1"))))
+      (and (fx> (len raw) 20) (not (fx= (at rc-bad 0) 0))))))
+
+;; Scenario E: Ring-3 CR3 #PF rogue-app containment (strip + TPM MMIO) + cold-restart TPM 2.0 NV rollback check.
+(def- run-scenario-e ((work str) (run-dir str) (save-ppm-dir str)) -> sym (!fs-ro !fs !io !exec)
+  (let* ((tpm-p (cat run-dir "/tpm_scen_e.nv"))
+         (ppm (cat run-dir "/scen_e_rogue_1280x800.ppm"))
+         (pre-absent (and (not (sh/exists-p ppm)) (not (sh/exists-p tpm-p))))
+         (r1 (if pre-absent
+               (run-kvm-vmm work (list "--scenario" "e" "--tpm-nv" tpm-p "--scanout-ppm" ppm))
+               (vec 1 "" "pre-existing output rejected" 0)))
+         (out1 (at r1 1))
+         (g-fnv (parse-kv-uint out1 "strip_fnv"))
+         (r1-ok (and pre-absent (fx= (at r1 0) 0)
+                     (has-sub out1 "DESKTOP_HW_APP_FAULT dom=4 vec=14 cr2=0x01000000 err=6 pf_user=1 action=quarantine_app")
+                     (has-sub out1 "DESKTOP_HW_APP_FAULT dom=6 vec=14 cr2=0xFED40000 err=6 pf_user=1 action=quarantine_app")
+                     (has-sub out1 "DESKTOP_HW_SCEN_E ok=1 r3_commits=1 strip_pf=1 tpm_pf=1")
+                     (has-sub out1 "cr2_strip=0x01000000 cr2_tpm=0xFED40000 commit_strip_rej=1 strip_intact=1")
+                     (has-sub out1 "tpm_wctr_before=1 tpm_wctr_after=2 tpm_nv_wr_rej=1")
+                     (has-sub out1 "DESKTOP_HW_OK")
+                     (sh/file-p tpm-p)))
+         (ppm-fresh (and (not (sh/symlink-p ppm)) (sh/file-p ppm)
+                         (fx= (sh/file-size ppm) (profv/T3-HW-KVM-PPM-BYTES))))
+         (raw (if (and r1-ok ppm-fresh) (read-file ppm) ""))
+         (parsed (if (fx> (len raw) 0) (profv/parse-ppm-p6 raw) (res/Err "Scenario E PPM missing")))
+         (v-strip (if (res/ok-p parsed)
+                    (verify-1280x800-ppm (res/ok-val parsed) (strip-unlocked) "12:00" nil)
+                    (res/Err (res/err-err parsed))))
+         (fnv-lockstep (and (res/ok-p v-strip) (fx= (res/ok-val v-strip) g-fnv)))
+         ;; Run 2: fresh cold KVM VM restart presenting stale sealed_wctr=1 against persisted TPM NV wctr=2.
+         (r2 (if r1-ok
+               (run-kvm-vmm work
+                 (list "--scenario" "e" "--tpm-nv" tpm-p "--require-tpm-nv" "--sealed-wctr" "1"))
+               (vec 1 "" "skipped" 0)))
+         (out2 (at r2 1))
+         (r2-ok (and (fx= (at r2 0) 0)
+                     (has-sub out2 "DESKTOP_HW_TPM_NV_ROLLBACK sealed_wctr=1 tpm_wctr=2 rc=TPM_NV_ROLLBACK")
+                     (has-sub out2 "DESKTOP_HW_SCEN_E_ROLLBACK ok=1 rejected=1 sealed_wctr=1 tpm_wctr=2")
+                     (has-sub out2 "DESKTOP_HW_OK")))
+         (corrupt-ok (if r1-ok (verify-tpm-nv-corrupt-fails work tpm-p run-dir) nil)))
+    (if (and r1-ok ppm-fresh (res/ok-p v-strip) fnv-lockstep r2-ok corrupt-ok)
+      (progn
+        (if (fx> (len save-ppm-dir) 0)
+          (progn
+            (sh/mkdir-p save-ppm-dir)
+            (write-file (cat save-ppm-dir "/scenario_e_rogue_1280x800.ppm") raw))
+          nil)
+        (print (cat "[PASS] Scenario E [KVM-GUEST: bare_metal_t3_hw_1280x800] Ring-3 #PF quarantine"
+                    " cr2=0x01000000,0xFED40000 strip_fnv=" (str g-fnv) " (0 B altered)"
+                    " TPM2-NV wctr=1->2 cold-restart TPM_NV_ROLLBACK=OK corrupt_nv_reject=OK"))
+        'pass)
+      (progn
+        (print-err (cat "[FAIL] Scenario E: r1_ok=" (str r1-ok) " ppm_fresh=" (str ppm-fresh)
+                        " strip=" (if (res/err-p v-strip) (res/err-err v-strip) "ok")
+                        " lockstep=" (str fnv-lockstep) " r2_ok=" (str r2-ok)
+                        " corrupt_ok=" (str corrupt-ok) " out1=" (s/trim out1) " out2=" (s/trim out2)))
+        'fail))))
+
+;; Compute expected 10 Root 7 flags and route via live lib/os_ui_access.aln (os-ui-ptr-route-core) for (x,y,mode,auth).
+(def- expected-ptr-route-entry ((x i64) (y i64) (mode i64) (raw-auth i64)) -> (pair str i64)
+  (let* ((oob (or (fx< x 0) (fx>= x 1280) (fx< y 0) (fx>= y 800)))
+         (eff-auth (if (and (fx= raw-auth 1) (not oob) (not (fx= mode 2))) 1 0))
+         (in-strip (if (and (not oob) (fx< y 40)) 1 0))
+         (sec (if (or (fx= mode 1) (fx= mode 2)) 1 0))
+         (pic-decor (and (not oob) (not (fx= mode 2)) (fx>= x 80) (fx< x 540) (fx>= y 92) (fx< y 120)))
+         (pic-cli (and (not oob) (not (fx= mode 2)) (fx>= x 80) (fx< x 540) (fx>= y 120) (fx< y 440)))
+         (fl-decor (and (not oob) (not (fx= mode 2)) (fx>= x 600) (fx< x 1180) (fx>= y 130) (fx< y 158)))
+         (fl-cli (and (not oob) (not (fx= mode 2)) (fx>= x 600) (fx< x 1180) (fx>= y 158) (fx< y 618)))
+         (in-decor (if (or pic-decor fl-decor) 1 0))
+         (hit-found (if (or pic-decor pic-cli fl-decor fl-cli) 1 0))
+         (hit-in-ok (if (or pic-cli fl-cli) 1 0))
+         (hit-stable hit-in-ok)
+         (flags-s (cat (str eff-auth) "," (str in-strip) "," (str sec) "," (str in-decor)
+                       ",0,0," (str hit-found) "," (str hit-in-ok) "," (str hit-stable) ",0"))
+         (rt (ui/os-ui-ptr-route-core eff-auth in-strip sec in-decor 0 0 hit-found hit-in-ok hit-stable 0)))
+    (cons flags-s rt)))
+
+;; Verify every expected pointer test case appears verbatim in guest COM1 output with exact Root 7 parity.
+(def- verify-ptr-cases ((out str) (cases (list (vec i64))) (idx i64)) -> bool
+  (if (null cases)
+    t
+    (let* ((c (car cases))
+           (x (at c 0)) (y (at c 1)) (mode (at c 2)) (auth (at c 3)) (want-rt (at c 4))
+           (exp (expected-ptr-route-entry x y mode auth))
+           (exp-flags (car exp))
+           (exp-rt (cdr exp))
+           (want-ln (cat "DESKTOP_HW_PTR_ROUTE id=" (str idx)
+                         " x=" (str x) " y=" (str y)
+                         " mode=" (str mode) " raw_auth=" (str auth)
+                         " flags=" exp-flags " route=" (str exp-rt))))
+      (if (and (fx= exp-rt want-rt) (has-sub out want-ln))
+        (verify-ptr-cases out (cdr cases) (fx+ idx 1))
+        nil))))
+
+;; Scenario F: Live VirtIO-Input mouse pointer + click hit-test confinement with 100% Root 7 differential parity.
+(def- run-scenario-f ((work str) (run-dir str) (save-ppm-dir str)) -> sym (!fs-ro !fs !io !exec)
+  (let* ((tpm-p (cat run-dir "/tpm_scen_f.nv"))
+         (lppm (cat run-dir "/scen_f_locked_1280x800.ppm"))
+         (pre-absent (not (sh/exists-p lppm)))
+         ;; Each case: #(x y mode raw-auth expected-route)
+         (cases (list (vec 20 16 0 1 1)
+                      (vec 300 200 0 1 2)
+                      (vec 300 105 0 1 1)
+                      (vec -10 200 0 1 0)
+                      (vec 1400 200 0 1 0)
+                      (vec 300 200 0 0 0)
+                      (vec 300 200 1 1 1)
+                      (vec 300 200 2 1 0)))
+         (vmm-args (list "--scenario" "f" "--tpm-nv" tpm-p "--lock-ppm" lppm
+                         "--ptr-move" "20:16:100" "--ptr-btn" "1:1:1:110"
+                         "--ptr-move" "300:200:150" "--ptr-btn" "1:1:1:160"
+                         "--ptr-move" "300:105:200" "--ptr-btn" "1:1:1:210"
+                         "--ptr-move" "-10:200:250" "--ptr-btn" "1:1:1:260"
+                         "--ptr-move" "1400:200:300" "--ptr-btn" "1:1:1:310"
+                         "--ptr-move" "300:200:350" "--ptr-btn" "1:1:0:360"
+                         "--input-event" "1:18:1:400"
+                         "--ptr-move" "300:200:450" "--ptr-btn" "1:1:1:460"
+                         "--input-event" "1:99:1:500"
+                         "--ptr-move" "300:200:550" "--ptr-btn" "1:1:1:560"))
+         (r (if pre-absent (run-kvm-vmm work vmm-args) (vec 1 "" "pre-existing PPM rejected" 0)))
+         (out (at r 1))
+         (g-fnv (parse-kv-uint out "strip_fnv"))
+         (kvm-ok (and pre-absent (fx= (at r 0) 0)
+                      (has-sub out "DESKTOP_HW_SCEN_F ok=1 total_clicks=8 display_cnt=3 owner_cnt=1 drop_cnt=4")
+                      (has-sub out "DESKTOP_HW_OK")))
+         (diff-ok (if kvm-ok (verify-ptr-cases out cases 1) nil))
+         (ppm-fresh (and (not (sh/symlink-p lppm)) (sh/file-p lppm)
+                         (fx= (sh/file-size lppm) (profv/T3-HW-KVM-PPM-BYTES))))
+         (raw (if (and kvm-ok ppm-fresh) (read-file lppm) ""))
+         (parsed (if (fx> (len raw) 0) (profv/parse-ppm-p6 raw) (res/Err "Scenario F locked PPM missing")))
+         (v-strip (if (res/ok-p parsed)
+                    (verify-1280x800-ppm (res/ok-val parsed) (strip-locked) "12:01" t)
+                    (res/Err (res/err-err parsed))))
+         (fnv-lockstep (and (res/ok-p v-strip) (fx= (res/ok-val v-strip) g-fnv))))
+    (if (and kvm-ok diff-ok ppm-fresh (res/ok-p v-strip) fnv-lockstep)
+      (progn
+        (if (fx> (len save-ppm-dir) 0)
+          (progn
+            (sh/mkdir-p save-ppm-dir)
+            (write-file (cat save-ppm-dir "/scenario_f_ptr_locked_1280x800.ppm") raw))
+          nil)
+        (print (cat "[PASS] Scenario F [KVM-GUEST: bare_metal_t3_hw_1280x800] VirtIO-Input pointer confinement"
+                    " clicks=8/8 (display=3 owner=1 drop=4) [BRIDGE-DIFF: os_ui_access Root 7] 100% parity"
+                    " strip_fnv=" (str g-fnv)))
+        'pass)
+      (progn
+        (print-err (cat "[FAIL] Scenario F: kvm_ok=" (str kvm-ok) " diff_ok=" (str diff-ok)
+                        " ppm_fresh=" (str ppm-fresh)
+                        " strip=" (if (res/err-p v-strip) (res/err-err v-strip) "ok")
+                        " lockstep=" (str fnv-lockstep) " out=" (s/trim out)))
+        'fail))))
+
 ;; Offline software-bridge verification (no /dev/kvm required): P3/P7 lock fence, P3 gap custody & P6 LED.
 (def- run-offline-bridges () -> (list sym) !io
   (let ((ok-c (verify-p3-p7-lock-fence 2))
@@ -912,14 +1083,16 @@
 ;; 6. Strict CLI Parsing & Entrypoint
 ;; ---------------------------------------------------------------------------
 
-;; True when scen is one of the 6 legal --scenario values.
+;; True when scen is one of the 8 legal --scenario values.
 (def- valid-scenario-p ((scen str)) -> bool
   (or (equal scen "all") (equal scen "a") (equal scen "b")
-      (equal scen "c") (equal scen "d") (equal scen "offline")))
+      (equal scen "c") (equal scen "d") (equal scen "e")
+      (equal scen "f") (equal scen "offline")))
 
-;; True when scen executes live /dev/kvm scenarios (all, a, b, c, or d).
+;; True when scen executes live /dev/kvm scenarios (all, a, b, c, d, e, or f).
 (def- scenario-uses-kvm-p ((scen str)) -> bool
-  (or (equal scen "all") (equal scen "a") (equal scen "b") (equal scen "c") (equal scen "d")))
+  (or (equal scen "all") (equal scen "a") (equal scen "b")
+      (equal scen "c") (equal scen "d") (equal scen "e") (equal scen "f")))
 
 ;; True when s is a 64-character lowercase hexadecimal SHA-256 digest.
 (def- valid-sha256-hex-loop ((h str) (i i64)) -> bool
@@ -961,7 +1134,7 @@
     (cond
       ((fx> (len perr) 0) perr)
       ((not (valid-scenario-p scen))
-       (cat "invalid --scenario value '" scen "' (expected one of all|a|b|c|d|offline)"))
+       (cat "invalid --scenario value '" scen "' (expected one of all|a|b|c|d|e|f|offline)"))
       ((not (valid-opt-sha256-p pvmm))
        "invalid --pin-vmm-sha256 (expected 64 lowercase hex chars)")
       ((not (valid-opt-sha256-p pgst))
@@ -979,7 +1152,7 @@
     ((eq (car xs) want) (fx+ 1 (tally (cdr xs) want)))
     (t (tally (cdr xs) want))))
 
-;; Execute selected KVM scenarios (A, B, C, and/or D) inside a fresh per-invocation 0700 run subdirectory.
+;; Execute selected KVM scenarios (A..F) inside a fresh per-invocation 0700 run subdirectory.
 (def- run-kvm-in-work ((scen str) (work str) (save-ppm str) (pin-vmm str) (pin-guest str))
   -> (list sym) (!fs-ro !fs !io !exec)
   (let ((eb (ensure-built work pin-vmm pin-guest)))
@@ -993,13 +1166,17 @@
                  (need-b (or (equal scen "all") (equal scen "b")))
                  (need-c (or (equal scen "all") (equal scen "c")))
                  (need-d (or (equal scen "all") (equal scen "d")))
+                 (need-e (or (equal scen "all") (equal scen "e")))
+                 (need-f (or (equal scen "all") (equal scen "f")))
                  (res-a (if need-a (list (run-scenario-a work run-dir save-ppm)) nil))
                  (res-b (if need-b (list (run-scenario-b work run-dir save-ppm)) nil))
                  (res-c (if need-c (list (run-scenario-c work run-dir save-ppm)) nil))
-                 (res-d (if need-d (list (run-scenario-d work run-dir save-ppm)) nil)))
+                 (res-d (if need-d (list (run-scenario-d work run-dir save-ppm)) nil))
+                 (res-e (if need-e (list (run-scenario-e work run-dir save-ppm)) nil))
+                 (res-f (if need-f (list (run-scenario-f work run-dir save-ppm)) nil)))
             (progn
               (sh/exec-timeout 20 nil (list "rm" "-rf" "--" run-dir) "")
-              (append res-a (append res-b (append res-c res-d))))))))))
+              (append res-a (append res-b (append res-c (append res-d (append res-e res-f))))))))))))
 
 ;; Execute selected KVM scenarios, validating/creating a private work dir and failing closed on --require-kvm.
 (def- run-kvm-part ((scen str) (opts (map str any)) (save-ppm str) (req-kvm bool)) -> (pair i64 (list sym)) (!fs-ro !fs !io !exec)
