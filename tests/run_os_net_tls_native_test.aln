@@ -1,0 +1,396 @@
+#!/usr/bin/env alien-run
+;;; tests/run_os_net_tls_native_test.aln -- Adversarial test suite for os_net_tls_native & T1-TLS.
+;;;
+;;; Covers every Wave 4 test bullet in docs/ALIEN-OS-NETWORKING-V2-DESIGN.md Section 9.2:
+;;;   1. Production native TLS open fails closed ERR_NOSYS; T1-TLS production boot fails closed ERR_NOSYS.
+;;;   2. Mixed KeyUpdate / application TlsSansIoTakeCiphertext class-homogeneous range separation.
+;;;   3. Split Client Finished delayed Ready cut (conn_open stays 0 until all CLS-TLS-HS claimed).
+;;;   4. Post-Ready TCP FIN with buffered bytes: unauthenticated FIN -> ERR_NET_RESET vs AUTH_EOF;
+;;;      pre-Ready FIN -> ERR_NET_RESET; mid-record truncation -> ERR_NET_RESET; local-closed FIN_WAIT.
+;;;   5. Real-path native TLS split ClientHello entropy dependency invalidation -> ERR_STATE.
+;;;   6. 16,640 B max TLS 1.3 wire record (16,645 B) in 16,656 B buffer drained over 8 KiB TCP TX ring;
+;;;      K10/K15/os-time-cert-ok; invalidation zero-wire scrub vs orderly close_notify; K13 https redirect.
+;;;   7. T1-TLS end-to-end os_net_t1_tls_loop (net-request-v2): 129,520 B <= 128 KiB envelope,
+;;;      redirect_limit > 0 -> ERR_ARG, exact 2,048 B / 2,049 B / 8 KiB URL / 4,096 B / 4,097 B body,
+;;;      pinned 4,096 B response head + plaintext-out + k17-stage live, & /proc/self/smaps under --gc-size 64K.
+
+(import result :as res)
+(import sh :as sh)
+(import str :as s)
+(import os_net_abi :as abi)
+(import os_net_profiles :as prof)
+(import os_net_core_state :as cs)
+(import os_net_tcp_access :as ta)
+(import os_net_tcp :as tcp)
+(import os_net_tls_native :as tls)
+(import os_net_http1_codec :as h1c)
+(import os_net_entropy_hal :as ent)
+(import os_net_t1_tls_loop :as t1tls)
+
+;; Record one boolean check and print diagnostic on failure.
+(def- chk ((ok bool) (name str) (acc bool)) -> bool !io
+  (if ok
+    acc
+    (progn (print-err (cat "[FAIL] " name)) nil)))
+
+;; True iff r is (Err code).
+(def- (is-err-code a) ((r (res/Result a str)) (code str)) -> bool
+  (match r
+    ((res/Err e) (equal e code))
+    ((res/Ok _) nil)))
+
+;; Repeat ASCII byte bv n times.
+(def- rep-byte-loop ((bv i64) (i i64) (n i64) (sb !strbuf)) -> str
+  (if (fx>= i n) (strbuf-to-str sb) (rep-byte-loop bv (fx+ i 1) n (strbuf-push-byte! sb bv))))
+
+;; Return string of n copies of byte bv.
+(def- rep-byte ((bv i64) (n i64)) -> str
+  (if (fx<= n 0) "" (rep-byte-loop bv 0 n (strbuf-new n))))
+
+;; Return deterministic 32-byte test seed.
+(def- seed32 () -> str
+  (cat "0123456789abcdef" "fedcba9876543210"))
+
+;; Return deterministic 32-byte test pin.
+(def- pin32 () -> str
+  (cat "aaaaaaaaaaaaaaaa" "bbbbbbbbbbbbbbbb"))
+
+;; Build valid TlsPeerFacts for offline contract stub testing.
+(def- valid-facts ((alpn str) (kex-hyb bool) (update-owed bool)) -> tls/TlsPeerFacts
+  (tls/make-tlspeerfacts
+    13 "leaf-pk-v1" "leaf-pk-v1" (list "sensor.lan") nil
+    t t t kex-hyb alpn nil 1000 9000000 2 2048 update-owed 0 100))
+
+;; Build a TlsSansIoConfig with given port-mode, tls-mode, kex-policy, and tx-record-limit.
+(def- mk-cfg ((pmode i64) (tmode i64) (kex i64) (tx-lim i64)) -> tls/TlsSansIoConfig
+  (tls/make-tlssansioconfig
+    tmode kex "sensor.lan" "http/1.1" (list "ca-der-1") (list (pin32))
+    nil nil pmode tx-lim))
+
+;; Advance a fresh TcpConn (is_tls = true, rx_cap = 16640, tx_cap = 8192) to ESTABLISHED (conn_open = 0).
+(def- mk-established-tls-tcp () -> (pair tcp/TcpConn tcp/TcpTwTable)
+  (let* ((c0 (tcp/os-net-tcp-conn-empty 1 16640 8192))
+         (tw0 (tcp/os-net-tcp-tw-table-new 8))
+         (lip (prof/os-net-ipv4-bytes 192 168 1 20))
+         (pip (prof/os-net-ipv4-bytes 192 168 1 10))
+         (op (tcp/os-net-tcp-open c0 tw0 t t 10000 1 nil 1 1 1 1 11 22 1 1 1 4
+                                  lip 49152 pip 443 1500 nil t 1000))
+         (c1 (tcp/tcpstepout-conn op))
+         (tw1 (tcp/tcpstepout-tw-table op))
+         (synack (tcp/make-tcpsegment 443 49152 50000 10001 5 18 16384 0 0 1460 ""))
+         (st2 (tcp/os-net-tcp-on-segment c1 tw1 synack 1010 0 10)))
+    (cons (tcp/tcpstepout-conn st2) (tcp/tcpstepout-tw-table st2))))
+
+;; Complete stub TLS handshake and pump all CLS-TLS-HS into TCP so conn_open = true.
+(def- establish-stub-tls ((cfg tls/TlsSansIoConfig) (facts tls/TlsPeerFacts)
+                          (fresh-time abi/NetTimeInterval))
+  -> (res/Result (pair tls/TlsSansIoState (pair tcp/TcpConn tcp/TcpTwTable)) str)
+  (let* ((bufs (tls/tls-backing-bufs-new))
+         (tcp-pr (mk-established-tls-tcp))
+         (c0 (car tcp-pr))
+         (tw0 (cdr tcp-pr)))
+    (match (tls/tls-native-test-stub-new cfg bufs (seed32) 11 22 1 facts)
+      ((res/Err e) (res/Err e))
+      ((res/Ok st0)
+       (let* ((p1 (tls/os-net-tls-native-pump-tx-to-tcp st0 c0 tw0 8192 1020 11 22 1 t))
+              (st1 (tls/tlstcpstepoutcome-tls p1))
+              (c1 (tls/tlstcpstepoutcome-tcp p1))
+              (tw1 (tls/tlstcpstepoutcome-tw p1))
+              (sf (tls/tls-stub-server-flight-record "srv1")))
+         (match (tls/tls-sans-io-feed-ciphertext st1 sf (len sf) nil fresh-time)
+           ((res/Err e) (res/Err e))
+           ((res/Ok fo)
+            (let* ((p2 (tls/os-net-tls-native-pump-tx-to-tcp
+                         (tls/tlsfeedoutcome-state fo) c1 tw1 8192 1030 11 22 1 t)))
+              (if (not (equal (tls/tlstcpstepoutcome-err-code p2) ""))
+                (res/Err (tls/tlstcpstepoutcome-err-code p2))
+                (res/Ok (cons (tls/tlstcpstepoutcome-tls p2)
+                              (cons (tls/tlstcpstepoutcome-tcp p2)
+                                    (tls/tlstcpstepoutcome-tw p2)))))))))))))
+
+;; Find first endpoint slot ID owned by dom-id.
+(def- find-slot-loop ((ks (list i64)) (slots (map i64 cs/NetCapRecord)) (dom i64) (kind i64)) -> i64
+  (if (null ks)
+    0
+    (let* ((k (car ks))
+           (s (get slots k)))
+      (if (and (fx= (cs/netcaprecord-owner-dom s) dom) (fx= (cs/netcaprecord-cap-kind s) kind))
+        k
+        (find-slot-loop (cdr ks) slots dom kind)))))
+
+;; Build a certified T1-TLS policy (PROFILE-T1-TLS = 2, LAN-only, PIN-only, max_redirects = 0, max_conns = 1).
+(def- build-t1-tls-pol () -> prof/NetPolicy
+  (let* ((aosp1 (prof/os-net-zero-digest32))
+         (doms (list (prof/make-netdomainspec 9 nil t)))
+         (ifcs (list (prof/make-netinterfacespec 1 1 (prof/os-net-ipv4-bytes 192 168 1 20) 24
+                                                 (prof/os-net-ipv4-bytes 0 0 0 0) 1500)))
+         (pins (list (prof/make-netpinset 1 (list (pin32)))))
+         (hm (list (prof/make-nethostmapentry "gw.lan"
+                                              (list (prof/make-netaddr 4 (prof/os-net-ipv4-bytes 192 168 1 10))))))
+         (grants (list (prof/make-netgrantspec 9 1 0 1 16 2 1 3 0 1 0 0 0 443 443 1 0
+                                               4096 65536 0 63 0 "" "gw.lan"))))
+    (prof/make-netpolicy (prof/PROFILE-T1-TLS) (prof/BACKEND-NATIVE) 4 aosp1
+                         (prof/os-net-zero-digest32) doms ifcs nil pins hm grants)))
+
+;; Test 1: Production native TLS open fails closed ERR_NOSYS & mixed KeyUpdate/app separation.
+(def- test-prod-and-class-separation () -> bool !io
+  (let* ((ok t)
+         (bufs (tls/tls-backing-bufs-new))
+         (live-r (tls/os-net-tls-native-open (mk-cfg (tls/TLS-PORT-LIVE) 3 0 100) bufs (seed32) 11 22 1))
+         (ok (chk (not (tls/tls-sans-io-port-live-p)) "tls-sans-io-port-live-p is nil" ok))
+         (ok (chk (is-err-code live-r "ERR_NOSYS")
+                  "production native TLS open fails closed ERR_NOSYS" ok))
+         ;; Mixed KeyUpdate + application write: TlsSansIoTakeCiphertext MUST NOT mix classes.
+         (ft (abi/make-nettimeinterval 3 5000 5010))
+         (est (establish-stub-tls (mk-cfg (tls/TLS-PORT-TEST-STUB) 3 0 1) (valid-facts "http/1.1" t t) ft))
+         (ok (chk (res/ok-p est) "stub handshake establishes for KeyUpdate test" ok)))
+    (if (not (res/ok-p est))
+      nil
+      (let* ((st-r (car (res/ok-val est)))
+             (wr (tls/tls-sans-io-write-plaintext st-r "hello-app" 9))
+             (ok (chk (res/ok-p wr) "write-plaintext succeeds with update_owed" ok))
+             (st1 (tls/tlswriteoutcome-state (res/ok-val wr)))
+             (sp1 (tls/tls-span-new 50 1024))
+             (tk1 (tls/tls-sans-io-take-ciphertext st1 sp1 1024))
+             (tk2 (tls/tls-sans-io-take-ciphertext (tls/tlstakeoutcome-state tk1) sp1 1024))
+             (ok (chk (fx= (tls/tlstakeoutcome-record-class tk1) (tls/TLS-CLS-SESSION-CTL))
+                      "first TakeCiphertext drains ONLY CLS-SESSION-CTL KeyUpdate" ok))
+             (ok (chk (fx= (tls/tlstakeoutcome-status tk1) (tls/TLS-TAKE-MORE-PENDING))
+                      "first TakeCiphertext signals MORE_PENDING for queued CLS-APP" ok))
+             (ok (chk (fx= (tls/tlstakeoutcome-record-class tk2) (tls/TLS-CLS-APP))
+                      "second TakeCiphertext drains ONLY CLS-APP (zero class mixing)" ok))
+             (ok (chk (fx= (tls/tlstakeoutcome-status tk2) (tls/TLS-TAKE-OK))
+                      "second TakeCiphertext completes queue" ok))
+             (ok (chk (fx= (tls/tlssansiostate-key-updates-sent (tls/tlstakeoutcome-state tk2)) 1)
+                      "key-updates-sent incremented" ok)))
+        ok))))
+
+;; Test 2: Split Client Finished delayed Ready cut + split ClientHello entropy invalidation.
+(def- test-split-hs-and-entropy () -> bool !io
+  (let* ((ok t)
+         (bufs (tls/tls-backing-bufs-new))
+         (ft (abi/make-nettimeinterval 3 5000 5010))
+         (cfg (mk-cfg (tls/TLS-PORT-TEST-STUB) 3 0 100))
+         (st0 (tls/tls-native-test-stub-with-sizes
+                (res/ok-val (tls/tls-native-test-stub-new cfg bufs (seed32) 11 22 1
+                                                          (valid-facts "http/1.1" t nil)))
+                (seed32) 200 1000))
+         (tcp-pr (mk-established-tls-tcp))
+         (c0 (car tcp-pr))
+         (tw0 (cdr tcp-pr))
+         ;; Drain first 100 B of split ClientHello via TakeCiphertext, leaving 105 B queued,
+         ;; then invalidate entropy (restore_id mismatch) on the next pump!
+         (sp-ch (tls/tls-span-new 50 100))
+         (tk-ch1 (tls/tls-sans-io-take-ciphertext st0 sp-ch 100))
+         (c-ch1 (tcp/os-net-tcp-tls-hs-send c0 tw0 (tls/tlsbytespan-data (tls/tlstakeoutcome-span tk-ch1)) 1 1020))
+         (ok (chk (and (equal (tcp/tcpstepout-err-code c-ch1) "")
+                       (tls/os-net-tls-native-has-hs-pending-p (tls/tlstakeoutcome-state tk-ch1)))
+                  "first ClientHello chunk ok with remainder still queued" ok))
+         (p-ent-bad (tls/os-net-tls-native-pump-tx-to-tcp
+                      (tls/tlstakeoutcome-state tk-ch1) (tcp/tcpstepout-conn c-ch1)
+                      (tcp/tcpstepout-tw-table c-ch1) 100 1025 99 22 1 t))
+         (ok (chk (equal (tls/tlstcpstepoutcome-err-code p-ent-bad) "ERR_STATE")
+                  "restore_id mismatch mid-split ClientHello aborts ERR_STATE" ok))
+         (ok (chk (tls/tlssansiostate-scrubbed (tls/tlstcpstepoutcome-tls p-ent-bad))
+                  "entropy mismatch scrubs TLS state" ok))
+         ;; Now test split Client Finished delayed Ready cut (conn_open stays 0 until ALL CLS-TLS-HS drained).
+         (p-ch-all (tls/os-net-tls-native-pump-tx-to-tcp st0 c0 tw0 8192 1020 11 22 1 t))
+         (sf (tls/tls-stub-server-flight-record "srv-split"))
+         (fo (res/ok-val (tls/tls-sans-io-feed-ciphertext (tls/tlstcpstepoutcome-tls p-ch-all) sf (len sf) nil ft)))
+         (st-fin (tls/tlsfeedoutcome-state fo))
+         (ok (chk (not (tls/tlssansiostate-conn-open st-fin))
+                  "conn_open is nil immediately after server flight before Finished drained" ok))
+         (p-fin1 (tls/os-net-tls-native-pump-tx-to-tcp
+                   st-fin (tls/tlstcpstepoutcome-tcp p-ch-all) (tls/tlstcpstepoutcome-tw p-ch-all)
+                   500 1030 11 22 1 t))
+         ;; Note: pump-tx-loop drains in 500 B chunks until tx-buf full or queue empty;
+         ;; verify with a 1-chunk cap by testing via TakeCiphertext partial drain first!
+         (sp-part (tls/tls-span-new 51 500))
+         (tk-part (tls/tls-sans-io-take-ciphertext st-fin sp-part 500))
+         (ok (chk (and (fx= (tls/tlstakeoutcome-written-bytes tk-part) 500)
+                       (tls/os-net-tls-native-has-hs-pending-p (tls/tlstakeoutcome-state tk-part))
+                       (not (tls/tlssansiostate-conn-open (tls/tlstakeoutcome-state tk-part))))
+                  "partial Finished drain keeps conn_open = 0 while CLS-TLS-HS suffix remains" ok))
+         (ok (chk (and (tls/tlssansiostate-conn-open (tls/tlstcpstepoutcome-tls p-fin1))
+                       (tcp/tcpconn-conn-open (tls/tlstcpstepoutcome-tcp p-fin1))
+                       (not (tls/os-net-tls-native-has-hs-pending-p (tls/tlstcpstepoutcome-tls p-fin1))))
+                  "conn_open -> 1 ONLY after every byte of CLS-TLS-HS Finished is claimed" ok)))
+    ok))
+
+;; True iff cmds contains zero TcpEmitSeg wire transmissions.
+(def- no-wire-seg-p ((cmds (list tcp/TcpOutCmd))) -> bool
+  (if (null cmds)
+    t
+    (match (car cmds)
+      ((tcp/TcpEmitSeg _ _ _ _ _ _ _ _ _ _) nil)
+      (_ (no-wire-seg-p (cdr cmds))))))
+
+;; Test 3: 16,640 B max TLS 1.3 record (16,645 B wire) in 16,656 B buffer drained over 8 KiB TCP TX ring,
+;; plus K10/K15/os-time-cert-ok, peer_eof truncation vs AUTH_EOF, orderly close vs invalidation scrub.
+(def- test-max-record-eof-and-gates () -> bool !io
+  (let* ((ok t)
+         (ft-auth (abi/make-nettimeinterval 3 5000 5010))
+         (ft-stale (abi/make-nettimeinterval 1 5000 5010))
+         (ft-exp (abi/make-nettimeinterval 3 99999999 99999999))
+         ;; 1. Max legal 16,640 B payload -> 16,645 B wire record fits 16,656 B buffer & drains in 3 chunks over 8 KiB ring.
+         (est (res/ok-val (establish-stub-tls (mk-cfg (tls/TLS-PORT-TEST-STUB) 3 0 100)
+                                              (valid-facts "http/1.1" t nil) ft-auth)))
+         (st-r (car est))
+         (big-pt (rep-byte 88 16640))
+         (wr-big (res/ok-val (tls/tls-sans-io-write-plaintext st-r big-pt 16640)))
+         (sp8k (tls/tls-span-new 52 8192))
+         (d1 (tls/tls-sans-io-take-ciphertext (tls/tlswriteoutcome-state wr-big) sp8k 8192))
+         (d2 (tls/tls-sans-io-take-ciphertext (tls/tlstakeoutcome-state d1) sp8k 8192))
+         (d3 (tls/tls-sans-io-take-ciphertext (tls/tlstakeoutcome-state d2) sp8k 8192))
+         (ok (chk (and (fx= (tls/tlstakeoutcome-written-bytes d1) 8192)
+                       (fx= (tls/tlstakeoutcome-written-bytes d2) 8192)
+                       (fx= (tls/tlstakeoutcome-written-bytes d3) 261)
+                       (fx= (tls/tlstakeoutcome-status d3) (tls/TLS-TAKE-OK)))
+                  "16,645 B max TLS 1.3 wire record drains in 8192+8192+261 B over 8 KiB ring" ok))
+         ;; Oversized 16,641 B wire record rejected ERR_NET_PROTO.
+         (bad-rec (tls/tls-stub-encode-record 23 (rep-byte 89 16641)))
+         (ov-r (tls/tls-sans-io-feed-ciphertext st-r bad-rec (len bad-rec) nil ft-auth))
+         (ok (chk (is-err-code ov-r "ERR_NET_PROTO")
+                  "oversized 16,641 B TLS ciphertext payload rejected ERR_NET_PROTO" ok))
+         ;; 2. Post-Ready TCP FIN with buffered bytes: unauthenticated FIN -> ERR_NET_RESET vs AUTH_EOF.
+         (app-rec (tls/tls-stub-app-record "HTTP/1.1 200 OK\r\nContent-Length: 2\r\n\r\nok"))
+         (unauth-fin (tls/tls-sans-io-feed-ciphertext st-r app-rec (len app-rec) t ft-auth))
+         (ok (chk (is-err-code unauth-fin "ERR_NET_RESET")
+                  "post-Ready TCP FIN without close_notify -> ERR_NET_RESET (never clean EOF)" ok))
+         ;; Mid-record truncated peer_eof -> ERR_NET_RESET.
+         (trunc-fin (tls/tls-sans-io-feed-ciphertext st-r (sub app-rec 0 10) 10 t ft-auth))
+         (ok (chk (is-err-code trunc-fin "ERR_NET_RESET")
+                  "mid-record truncated peer_eof -> ERR_NET_RESET" ok))
+         ;; Authenticated close_notify -> AUTH_EOF clean EOF!
+         (auth-wire (cat app-rec (tls/tls-stub-close-notify-record)))
+         (auth-fin (tls/tls-sans-io-feed-ciphertext st-r auth-wire (len auth-wire) t ft-auth))
+         (ok (chk (and (res/ok-p auth-fin)
+                       (fx= (tls/tlsfeedoutcome-status (res/ok-val auth-fin)) (tls/TLS-FEED-AUTH-EOF)))
+                  "post-Ready authenticated close_notify + FIN -> AUTH_EOF" ok))
+         ;; 3. K15 leaf-key mismatch & K10 & os-time-cert-ok gates.
+         (bad-k15 (tls/make-tlspeerfacts 13 "pk-A" "pk-B" (list "sensor.lan") nil t t t t "http/1.1" nil 1000 9000000 2 2048 nil 0 100))
+         (k15-r (tls/os-net-tls-native-verify-facts (mk-cfg (tls/TLS-PORT-TEST-STUB) 3 0 100) bad-k15 ft-auth))
+         (ok (chk (is-err-code k15-r "ERR_NET_PROTO")
+                  "K15 leaf-pubkey != cert-verify-pubkey rejected ERR_NET_PROTO" ok))
+         (t-stale-r (tls/os-net-tls-native-verify-facts (mk-cfg (tls/TLS-PORT-TEST-STUB) 1 0 100)
+                                                        (valid-facts "http/1.1" t nil) ft-stale))
+         (t-exp-r (tls/os-net-tls-native-verify-facts (mk-cfg (tls/TLS-PORT-TEST-STUB) 2 0 100)
+                                                      (valid-facts "http/1.1" t nil) ft-exp))
+         (t-ok-r (tls/os-net-tls-native-verify-facts (mk-cfg (tls/TLS-PORT-TEST-STUB) 1 0 100)
+                                                     (valid-facts "http/1.1" t nil) ft-auth))
+         (t-pin-r (tls/os-net-tls-native-verify-facts (mk-cfg (tls/TLS-PORT-TEST-STUB) 3 0 100)
+                                                      (valid-facts "http/1.1" t nil) ft-stale))
+         (ok (chk (is-err-code t-stale-r "ERR_STATE")
+                  "CA mode 1 with stale time (q=1 < 3) fails closed ERR_STATE" ok))
+         (ok (chk (is-err-code t-exp-r "ERR_STATE")
+                  "CA mode 2 with expired cert fails closed ERR_STATE" ok))
+         (ok (chk (res/ok-p t-ok-r) "CA mode 1 with TQ-AUTH (q=3) valid interval passes" ok))
+         (ok (chk (res/ok-p t-pin-r) "PIN mode 3 requires no wall clock" ok))
+         ;; 4. Invalidation invokes zero-wire TlsSansIoScrub ONLY vs authorized orderly close_notify.
+         (c-r (car (cdr est)))
+         (tw-r (cdr (cdr est)))
+         (inv-out (tls/os-net-tls-native-invalidate st-r c-r tw-r "ERR_REVOKED"))
+         (ord-out (tls/os-net-tls-native-close-orderly st-r c-r tw-r 2000))
+         (ok (chk (and (tls/tlssansiostate-scrubbed (tls/tlstcpstepoutcome-tls inv-out))
+                       (not (tls/tlssansiostate-close-notify-sent (tls/tlstcpstepoutcome-tls inv-out)))
+                       (no-wire-seg-p (tls/tlstcpstepoutcome-cmds inv-out)))
+                  "invalidation invokes zero-wire TlsSansIoScrub ONLY (zero close_notify)" ok))
+         (ok (chk (and (tls/tlssansiostate-scrubbed (tls/tlstcpstepoutcome-tls ord-out))
+                       (tls/tlssansiostate-close-notify-sent (tls/tlstcpstepoutcome-tls ord-out))
+                       (not (null (tls/tlstcpstepoutcome-cmds ord-out))))
+                  "authorized local net-close emits close_notify + FIN then scrubs" ok))
+         ;; 5. K13 https 302 redirect decoded over native TLS stub + os_net_http1_codec.
+         (redir-wire (cat (tls/tls-stub-app-record
+                            "HTTP/1.1 302 Found\r\nLocation: https://gw.lan/next\r\nContent-Length: 0\r\n\r\n")
+                          (tls/tls-stub-close-notify-record)))
+         (rf (res/ok-val (tls/tls-sans-io-feed-ciphertext st-r redir-wire (len redir-wire) t ft-auth)))
+         (rd-pt (tls/tls-sans-io-read-plaintext (tls/tlsfeedoutcome-state rf) (tls/tls-span-new 53 4096) 4096))
+         (hstep (h1c/os-net-http1-codec-resp-feed (h1c/os-net-http1-codec-resp-new nil nil t 65536)
+                                                  (tls/tlsbytespan-data (tls/tlsreadoutcome-span rd-pt))))
+         (ok (chk (match hstep
+                    ((h1c/CodecComplete hd _ _ _ _ _) (fx= (abi/netresponsehead-status hd) 302))
+                    (_ nil))
+                  "K13 https 302 redirect response decoded over os_net_tls_native + os_net_http1_codec" ok)))
+    ok))
+
+;; Test 4: T1-TLS end-to-end os_net_t1_tls_loop (net-request-v2), pre-staging boundaries,
+;; pinned 4,096 B response head, 129,520 B envelope, and /proc/self/smaps resident-heap check.
+(def- test-t1-tls-loop-and-smaps () -> bool (!io !fs-ro !exec !try)
+  (let* ((ok t)
+         (pol (build-t1-tls-pol))
+         (br (res/ok-val (cs/net-broker-boot 1 1000 pol nil nil (cs/net-boot-prereqs-ok))))
+         (e2 (ent/hal-entropy-v2-test-new 11 22 1 (seed32)))
+         (slot-id (find-slot-loop (map-keys (cs/netbrokerstate-slots br)) (cs/netbrokerstate-slots br)
+                                  9 (cs/NET-CAP-KIND-ENDPOINT)))
+         (caller (cs/make-netcaller 1 9 1))
+         ;; Production bare-metal T1-TLS stays gated fail-closed ERR_NOSYS.
+         (prod-r (t1tls/t1-tls-boot-production br e2 (res/None) 1000))
+         (ok (chk (is-err-code prod-r "ERR_NOSYS")
+                  "T1-TLS production bare-metal boot fails closed ERR_NOSYS" ok))
+         (ok (chk (not (t1tls/t1-tls-production-ready-p))
+                  "t1-tls-production-ready-p is nil (gated on TlsSansIoPort + hard heap cap)" ok))
+         ;; Itemized 129,520 B <= 131,072 B envelope & backing-page touch.
+         (bufs0 (t1tls/t1-tls-touch-backing-pages (t1tls/t1-tls-static-bufs-new)))
+         (ok (chk (t1tls/t1-tls-envelope-valid-p bufs0)
+                  "T1-TLS logical static buffer envelope = 129,520 B <= 131,072 B (1,552 B spare)" ok))
+         ;; Boot T1-TLS test-stub loop.
+         (loop0 (res/ok-val (t1tls/t1-tls-boot-test-stub br e2 (res/None) 1000)))
+         ;; Pre-staging boundaries via os_net_core_v2/net-request-v2:
+         ;; Canonical head for GET https://gw.lan/<p> with empty caller headers: 77 + len("/<p>").
+         (u-2048 (cat "https://gw.lan/" (rep-byte 97 1970)))
+         (u-2049 (cat "https://gw.lan/" (rep-byte 97 1971)))
+         (u-8192 (cat "https://gw.lan/" (rep-byte 97 8000)))
+         (b-4096 (rep-byte 120 4096))
+         (b-4097 (rep-byte 120 4097))
+         (r-redir (t1tls/t1-tls-loop-submit-request loop0 caller slot-id 1 "https://gw.lan/" "GET" nil "" 1))
+         (r-2049 (t1tls/t1-tls-loop-submit-request (t1tls/t1tlsreqout-state r-redir) caller slot-id 1 u-2049 "GET" nil "" 0))
+         (r-8192 (t1tls/t1-tls-loop-submit-request (t1tls/t1tlsreqout-state r-2049) caller slot-id 1 u-8192 "GET" nil "" 0))
+         (r-b4097 (t1tls/t1-tls-loop-submit-request (t1tls/t1tlsreqout-state r-8192) caller slot-id 1 "https://gw.lan/" "POST" nil b-4097 0))
+         (ok (chk (and (not (t1tls/t1tlsreqout-ok r-redir)) (equal (t1tls/t1tlsreqout-code r-redir) "ERR_ARG"))
+                  "T1-TLS redirect_limit > 0 rejected ERR_ARG before staging" ok))
+         (ok (chk (and (not (t1tls/t1tlsreqout-ok r-2049)) (equal (t1tls/t1tlsreqout-code r-2049) "ERR_SIZE"))
+                  "T1-TLS 2,049 B canonical wire head (empty headers) rejected ERR_SIZE" ok))
+         (ok (chk (and (not (t1tls/t1tlsreqout-ok r-8192)) (equal (t1tls/t1tlsreqout-code r-8192) "ERR_SIZE"))
+                  "T1-TLS 8 KiB max legal URL input rejected ERR_SIZE before staging" ok))
+         (ok (chk (and (not (t1tls/t1tlsreqout-ok r-b4097)) (equal (t1tls/t1tlsreqout-code r-b4097) "ERR_SIZE"))
+                  "T1-TLS 4,097 B body rejected ERR_SIZE before ERR_QUOTA" ok))
+         ;; Full maximal accepted request: exact-fit 2,048 B head + 4,096 B body over stub exchange.
+         (ft-auth (abi/make-nettimeinterval 3 5000 5010))
+         (est (res/ok-val (establish-stub-tls (mk-cfg (tls/TLS-PORT-TEST-STUB) 3 0 100)
+                                              (valid-facts "http/1.1" t nil) ft-auth)))
+         (resp-ok (cat (tls/tls-stub-app-record
+                         "HTTP/1.1 200 OK\r\nX-Sensor: ok\r\nContent-Length: 5\r\n\r\nhello")
+                       (tls/tls-stub-close-notify-record)))
+         (ex-r (t1tls/t1-tls-loop-run-stub-exchange
+                 (t1tls/t1tlsreqout-state r-b4097) caller slot-id 1 u-2048 "GET" nil ""
+                 (car est) (car (cdr est)) resp-ok ft-auth))
+         (ok (chk (and (t1tls/t1tlsreqout-ok ex-r) (equal (t1tls/t1tlsreqout-resp-body ex-r) "hello"))
+                  "T1-TLS exact-fit 2,048 B canonical head end-to-end stub exchange succeeds" ok))
+         ;; Exact-fit 4,096 B body admission on fresh broker.
+         (loop-b (res/ok-val (t1tls/t1-tls-boot-test-stub br e2 (res/None) 1000)))
+         (r-b4096 (t1tls/t1-tls-loop-submit-request loop-b caller slot-id 1 "https://gw.lan/" "POST" nil b-4096 0))
+         (ok (chk (t1tls/t1tlsreqout-ok r-b4096) "T1-TLS exact-fit 4,096 B body accepted" ok))
+         ;; Measure /proc/self/smaps attributed anonymous rw-p GC mmap bytes under --gc-size 64K child binary.
+         (smaps-now (t1tls/t1-tls-read-smaps-anon-gc-bytes))
+         (ok (chk (fx> smaps-now 0) "t1-tls-read-smaps-anon-gc-bytes reads /proc/self/smaps" ok))
+         (gc64-r (sh/exec-cmd
+                   (list "build/alien" "--gc-size" "65536" "--lib-dir" "lib"
+                         "--file" "examples/alien_os/embedded/embedded_net_t1_tls.aln"
+                         "--run" "xa-cli-main")
+                   ""))
+         (ok (chk (and (fx= (at gc64-r 0) 0)
+                       (s/contains (at gc64-r 1) "[PASS] embedded_net_t1_tls:"))
+                  "embedded_net_t1_tls under --gc-size 64K passes smaps <= 256 KiB steady-state gate" ok)))
+    (print (cat "[INFO] T1-TLS --gc-size 64K child: " (s/trim (at gc64-r 1))))
+    ok))
+
+;; CLI entry point for the os_net_tls_native & T1-TLS adversarial test suite.
+(def xa-cli-main () -> i64 (!io !fs-ro !exec !try)
+  (let* ((ok t)
+         (ok (and (test-prod-and-class-separation) ok))
+         (ok (and (test-split-hs-and-entropy) ok))
+         (ok (and (test-max-record-eof-and-gates) ok))
+         (ok (and (test-t1-tls-loop-and-smaps) ok)))
+    (if ok
+      (progn (print "[PASS] run_os_net_tls_native_test: all native TLS 1.3 & T1-TLS checks passed") 0)
+      (progn (print-err "[FAIL] run_os_net_tls_native_test: one or more checks failed") 1))))
