@@ -742,7 +742,23 @@
       (ck "jval-from-json rejects NaN" (match (jp/jval-from-json (f64/ 0.0 0.0)) ((res/Err e) (jp-err? e)) ((res/Ok _) nil)))
       (ck "jval-from-json rejects 4302-digit integers" (match (jp/jval-from-json huge-int) ((res/Err e) (jp-err? e)) ((res/Ok _) nil)))
       (ck "jval-from-json keeps 4300-digit integers"
-        (match (jp/jval-from-json (int (rep "9" 4300))) ((res/Ok (jp/JBig d)) (fx= (len d) 4300)) (_ nil))))))
+        (match (jp/jval-from-json (int (rep "9" 4300))) ((res/Ok (jp/JBig d)) (fx= (len d) 4300)) (_ nil)))
+      (ck "jval-to-json rejects 129 nested objects (linear error path)"
+        (match (jp/jval-to-json (nest-obj 129)) ((res/Err e) (jp-err? e)) ((res/Ok _) nil)))
+      (ck "jval-from-json rejects a 1025-level raw map chain (linear error path)"
+        (match (jp/jval-from-json (raw-chain 1025)) ((res/Err e) (jp-err? e)) ((res/Ok _) nil)))
+      (ck "jval-from-json rejects a non-JSON leaf 60 levels down (linear error path)"
+        (match (jp/jval-from-json (raw-chain 60)) ((res/Err e) (jp-err? e)) ((res/Ok _) nil))))))
+
+;; Erases a value's static type, so raw maps of any depth can be built for the bridge checks.
+(def- (erase a b) ((x a)) -> b (let ((k 1)) (vec-ref (vec 0 x) k)))
+
+;; Tail-recursively wraps acc in k single-member raw maps.
+(def- (raw-chain-acc r) ((k i64) (acc r)) -> r
+  (if (fx<= k 0) acc (raw-chain-acc (fx- k 1) (erase (map "a" acc)))))
+
+;; Raw json chain of k single-member maps ending in the non-JSON symbol bad.
+(def- (raw-chain r) ((k i64)) -> r (raw-chain-acc k (erase 'bad)))
 
 ;; List of k copies of v prepended to acc.
 (def- repeat-val ((v jp/JVal) (k i64) (acc (list jp/JVal))) -> (list jp/JVal)
