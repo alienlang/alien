@@ -131,6 +131,11 @@ pub fn xa_qs_src_word(lbl: Val, tag: Val, st: Val) -> Val {
     let hit = xa_sb_get_val(lbl, al_at(st, 1));
     if hit.is_none() {
         let idx = al_at(st, 3);
+        let _chk = if (idx >= 536870912) {
+            panic!("{}", "xa-qs-src-word: source table index overflow")
+        } else {
+            None
+        };
         let st1 = map_put(map_put(map_put(st, 1, xa_sb_put(lbl, idx, al_at(st, 1))), 2, cons(lbl, al_at(st, 2))), 3, al_wrap((idx + 1)));
         cons((al_wrap((idx << 3)) | tag), st1)
     } else {

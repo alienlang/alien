@@ -2099,22 +2099,33 @@ func xaM4bRtBssObjs(lbls any, base any, tot any, acc any) any {
 }
 
 // Derive the complete static RW (data-objs ...) list in VA coordinates: file-backed runtime+user objects, user BSS
-// (`xa_bss_base`), and every relocated runtime BSS buffer (e.g. `rt_mmap_tab`).
+// (`xa_bss_base`), and every relocated runtime and user BSS buffer (e.g. `rt_mmap_tab`, `xa_qs_cells`).
 func xaM4bDataObjsFromParts(rtdata any, udata any, bsssize any, datavaddr any) any {
 	rtSplit := xaRtBssSplit(rtdata, 0, 49)
+	uSplit := xaRtBssSplit(udata, 0, 49)
 	prd := xaPass1Data(alHead(rtSplit), 0, datavaddr, map[any]any{})
 	rtdsz := alHead(alTail(prd))
-	pud := xaPass1Data(udata, rtdsz, datavaddr, alTail(alTail(prd)))
+	pud := xaPass1Data(alHead(uSplit), rtdsz, datavaddr, alTail(alTail(prd)))
 	datasz := alHead(alTail(pud))
 	bssbase := alWrap((datasz + xaAlign8Pad(datasz)))
 	bssend := alWrap((bssbase + bsssize))
 	rtBssSize := alHead(alTail(rtSplit))
 	rtBssBase := func() any { if (rtBssSize == 0) { return bssend }; return alWrap((bssend + xaAlign16Pad(bssend))) }()
+	uBssSize := alHead(alTail(uSplit))
+	uBssBase := func() any {
+		e := alWrap((rtBssBase + rtBssSize))
+		if (uBssSize == 0) {
+			return e
+		} else {
+			return alWrap((e + xaAlign16Pad(e)))
+		}
+	}()
 	__th_1 := xaM4bDataObjsWalk(alHead(prd), 0, datavaddr, nil, 0, nil)
 	__th_2 := xaM4bDataObjsWalk(alHead(pud), rtdsz, datavaddr, nil, rtdsz, __th_1)
 	__th_3 := alCons([]any{"xa_bss_base", alWrap((datavaddr + bssbase)), bsssize}, __th_2)
 	__th_4 := xaM4bRtBssObjs(alTail(alTail(rtSplit)), alWrap((datavaddr + rtBssBase)), rtBssSize, __th_3)
-	return reverse(__th_4)
+	__th_5 := xaM4bRtBssObjs(alTail(alTail(uSplit)), alWrap((datavaddr + uBssBase)), uBssSize, __th_4)
+	return reverse(__th_5)
 }
 
 // Read a little-endian 64-bit unsigned word from byte string `s` at `off`.

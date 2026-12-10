@@ -134,6 +134,7 @@ def xa_qs_src_word(lbl, tag, st):
     hit = xa_sb_get_val(lbl, al_at(st, 1))
     if (hit is None):
         idx = al_at(st, 3)
+        _chk = (raise_err("xa-qs-src-word: source table index overflow") if (idx >= 536870912) else None)
         st1 = map_put(map_put(map_put(st, 1, xa_sb_put(lbl, idx, al_at(st, 1))), 2, cons(lbl, al_at(st, 2))), 3, al_wrap((idx + 1)))
         return cons((al_wrap((idx << 3)) | tag), st1)
     else:

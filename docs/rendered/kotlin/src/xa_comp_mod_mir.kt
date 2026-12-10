@@ -1853,22 +1853,33 @@ private fun xaM4bRtBssObjs(lbls: Any?, base: Any?, tot: Any?, acc: Any?): Any? {
 }
 
 // Derive the complete static RW (data-objs ...) list in VA coordinates: file-backed runtime+user objects, user BSS
-// (`xa_bss_base`), and every relocated runtime BSS buffer (e.g. `rt_mmap_tab`).
+// (`xa_bss_base`), and every relocated runtime and user BSS buffer (e.g. `rt_mmap_tab`, `xa_qs_cells`).
 fun xaM4bDataObjsFromParts(rtdata: Any?, udata: Any?, bsssize: Any?, datavaddr: Any?): Any? {
     val rtSplit = xaRtBssSplit(rtdata, 0L, 49L)
+    val uSplit = xaRtBssSplit(udata, 0L, 49L)
     val prd = xaPass1Data(rtSplit.first, 0L, datavaddr, emptyMap())
     val rtdsz = cadr(prd)
-    val pud = xaPass1Data(udata, rtdsz, datavaddr, cddr(prd))
+    val pud = xaPass1Data(uSplit.first, rtdsz, datavaddr, cddr(prd))
     val datasz = cadr(pud)
     val bssbase = datasz + xaAlign8Pad(datasz)
     val bssend = bssbase + bsssize
     val rtBssSize = cadr(rtSplit)
     val rtBssBase = if (rtBssSize == 0L) bssend else bssend + xaAlign16Pad(bssend)
+    val uBssSize = cadr(uSplit)
+    val uBssBase = run {
+        val e = rtBssBase + rtBssSize
+        if (uBssSize == 0L) {
+            e
+        } else {
+            e + xaAlign16Pad(e)
+        }
+    }
     val __th_1 = xaM4bDataObjsWalk(prd.first, 0L, datavaddr, null, 0L, null)
     val __th_2 = xaM4bDataObjsWalk(pud.first, rtdsz, datavaddr, null, rtdsz, __th_1)
     val __th_3 = Pair(listOf("xa_bss_base", datavaddr + bssbase, bsssize), __th_2)
     val __th_4 = xaM4bRtBssObjs(cddr(rtSplit), datavaddr + rtBssBase, rtBssSize, __th_3)
-    return reverse(__th_4)
+    val __th_5 = xaM4bRtBssObjs(cddr(uSplit), datavaddr + uBssBase, uBssSize, __th_4)
+    return reverse(__th_5)
 }
 
 // Read a little-endian 64-bit unsigned word from byte string `s` at `off`.

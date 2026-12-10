@@ -6546,6 +6546,9 @@ inline std::vector<std::string> al_sys_argv() { return {}; }
     al_list(int64_t{46}, int64_t{0}),
     al_list(int64_t{0}, "rt_wasm_crc32c_tab"),
     al_list(int64_t{49}, int64_t{4096}),
+    al_list(int64_t{0}, "rt_wasm_sp_nl"),
+    al_list(int64_t{48}, " \n"),
+    al_list(int64_t{50}),
     al_list(int64_t{0}, "rt_wasm_static_str_t"),
     al_list(int64_t{46}, int64_t{6160}),
     al_list(int64_t{46}, int64_t{1}),
@@ -6571,8 +6574,6 @@ inline std::vector<std::string> al_sys_argv() { return {}; }
     al_list(int64_t{48}, xa_be_wasm_msg_oob()),
     al_list(int64_t{0}, "rt_wasm_msg_stk"),
     al_list(int64_t{48}, xa_be_wasm_msg_stk()),
-    al_list(int64_t{0}, "rt_wasm_sp_nl"),
-    al_list(int64_t{48}, " \n"),
     al_list(int64_t{50}),
     al_list(int64_t{0}, "rt_wasm_image_end")
   );

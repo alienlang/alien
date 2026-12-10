@@ -5031,6 +5031,9 @@ func xaBeWasmOwnData() any {
 		[]any{46, 0},
 		[]any{0, "rt_wasm_crc32c_tab"},
 		[]any{49, 4096},
+		[]any{0, "rt_wasm_sp_nl"},
+		[]any{48, " \n"},
+		[]any{50},
 		[]any{0, "rt_wasm_static_str_t"},
 		[]any{46, 6160},
 		[]any{46, 1},
@@ -5056,8 +5059,6 @@ func xaBeWasmOwnData() any {
 		[]any{48, xaBeWasmMsgOob()},
 		[]any{0, "rt_wasm_msg_stk"},
 		[]any{48, xaBeWasmMsgStk()},
-		[]any{0, "rt_wasm_sp_nl"},
-		[]any{48, " \n"},
 		[]any{50},
 		[]any{0, "rt_wasm_image_end"},
 	}

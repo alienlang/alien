@@ -1603,22 +1603,29 @@ def xa_m4b_rt_bss_objs(lbls, base, tot, acc):
         return xa_m4b_rt_bss_objs(nxt, base, tot, cons([head(e), al_wrap((base + off)), al_wrap((end - off))], acc))
 
 # Derive the complete static RW (data-objs ...) list in VA coordinates: file-backed runtime+user objects, user BSS
-# (`xa_bss_base`), and every relocated runtime BSS buffer (e.g. `rt_mmap_tab`).
+# (`xa_bss_base`), and every relocated runtime and user BSS buffer (e.g. `rt_mmap_tab`, `xa_qs_cells`).
 def xa_m4b_data_objs_from_parts(rtdata, udata, bsssize, datavaddr):
     rt_split = xa_rt_bss_split(rtdata, 0, 49)
+    u_split = xa_rt_bss_split(udata, 0, 49)
     prd = xa_pass1_data(head(rt_split), 0, datavaddr, {})
     rtdsz = head(tail(prd))
-    pud = xa_pass1_data(udata, rtdsz, datavaddr, tail(tail(prd)))
+    pud = xa_pass1_data(head(u_split), rtdsz, datavaddr, tail(tail(prd)))
     datasz = head(tail(pud))
     bssbase = al_wrap((datasz + xa_align8_pad(datasz)))
     bssend = al_wrap((bssbase + bsssize))
     rt_bss_size = head(tail(rt_split))
     rt_bss_base = (bssend if al_num_eq(rt_bss_size, 0) else al_wrap((bssend + xa_align16_pad(bssend))))
+    u_bss_size = head(tail(u_split))
+    u_bss_base = (
+        lambda e:
+            (e if al_num_eq(u_bss_size, 0) else al_wrap((e + xa_align16_pad(e))))
+    )(al_wrap((rt_bss_base + rt_bss_size)))
     __th_1 = xa_m4b_data_objs_walk(head(prd), 0, datavaddr, None, 0, None)
     __th_2 = xa_m4b_data_objs_walk(head(pud), rtdsz, datavaddr, None, rtdsz, __th_1)
     __th_3 = cons(["xa_bss_base", al_wrap((datavaddr + bssbase)), bsssize], __th_2)
     __th_4 = xa_m4b_rt_bss_objs(tail(tail(rt_split)), al_wrap((datavaddr + rt_bss_base)), rt_bss_size, __th_3)
-    return reverse(__th_4)
+    __th_5 = xa_m4b_rt_bss_objs(tail(tail(u_split)), al_wrap((datavaddr + u_bss_base)), u_bss_size, __th_4)
+    return reverse(__th_5)
 
 # Read a little-endian 64-bit unsigned word from byte string `s` at `off`.
 # local

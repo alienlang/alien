@@ -3158,20 +3158,37 @@ private func xaBeWasmBparamLoop(_ ps: Any?, _ k: Any?, _ iedges: Any?, _ sm: Any
     }
 }
 
-/// One pass marking block parameters of reachable non-entry blocks whose every incoming edge arg is proven string.
-private func xaBeWasmBparamPass(_ blks: Any?, _ bi: Any?, _ nb: Any?, _ reach: Any?, _ rincs: Any?, _ eff: Any?, _ sm: Any?) -> Any? {
+/// One pass marking block parameters of reachable non-entry, non-handler blocks whose every incoming edge carries a proven string.
+private func xaBeWasmBparamPass(_ blks: Any?, _ bi: Any?, _ nb: Any?, _ reach: Any?, _ inCnt: Any?, _ rincs: Any?, _ eff: Any?, _ sm: Any?) -> Any? {
     if bi >= nb {
         return sm
     } else {
         let b = xaAirVBlkAt(blks, bi)
         let bn = xaAirBlkName(b)
         let ps = xaAirBlkParams(b)
-        let iedges = ((bi == 0 || ps == nil || reach[bn] == nil) ? nil : rincs[bn])
+        let ic = inCnt[bn]
+        let iedges = ({
+            if (bi == 0 ||
+                ps == nil ||
+                reach[bn] == nil ||
+                ic == nil ||
+                xaAirVHasAttrP(xaAirBlkAttrs(b), "handler") != nil) {
+                return nil
+            } else {
+                let es = rincs[bn]
+                if (es != nil && xaListLen(es) == ic) {
+                    return es
+                } else {
+                    return nil
+                }
+            }
+        }())
         return xaBeWasmBparamPass(
             blks,
             bi + 1,
             nb,
             reach,
+            inCnt,
             rincs,
             eff,
             (iedges == nil ? sm : xaBeWasmBparamLoop(ps, 0, iedges, sm, eff))
@@ -3180,10 +3197,10 @@ private func xaBeWasmBparamPass(_ blks: Any?, _ bi: Any?, _ nb: Any?, _ reach: A
 }
 
 /// Propagate string-proven block parameters across reachable blocks to fixed point.
-private func xaBeWasmBparamStrs(_ blks: Any?, _ nb: Any?, _ reach: Any?, _ rincs: Any?, _ eff: Any?, _ sm: Any?) -> Any? {
-    let sm1 = xaBeWasmBparamPass(blks, 0, nb, reach, rincs, eff, sm)
+private func xaBeWasmBparamStrs(_ blks: Any?, _ nb: Any?, _ reach: Any?, _ inCnt: Any?, _ rincs: Any?, _ eff: Any?, _ sm: Any?) -> Any? {
+    let sm1 = xaBeWasmBparamPass(blks, 0, nb, reach, inCnt, rincs, eff, sm)
     if Int64(sm1.count) > Int64(sm.count) {
-        return xaBeWasmBparamStrs(blks, nb, reach, rincs, eff, sm1)
+        return xaBeWasmBparamStrs(blks, nb, reach, inCnt, rincs, eff, sm1)
     } else {
         return sm1
     }
@@ -3379,7 +3396,7 @@ private func xaBeWasmSpecPrintFns(_ fns: Any?, _ dm: Any?, _ acc: Any?) -> Any? 
                     let rcfg = xaBeWasmBuildReachCfg(blks, 0, nb, reach, nth(3, st), [:], [:], [:])
                     let sg = xaBeWasmSeedGuards(blks, 0, nb, entry, reach, nth(0, rcfg), [:])
                     let eff = xaBeWasmComputeEff(blks, nb, entry, reach, nth(1, rcfg), sg)
-                    let sm = xaBeWasmBparamStrs(blks, nb, reach, nth(2, rcfg), eff, nth(0, st))
+                    let sm = xaBeWasmBparamStrs(blks, nb, reach, nth(0, rcfg), nth(2, rcfg), eff, nth(0, st))
                     return xaAirMkFn(
                         xaAirFnName(fn),
                         xaAirFnParams(fn),

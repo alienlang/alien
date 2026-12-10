@@ -3686,6 +3686,9 @@ pub fn xa_be_wasm_own_data() -> Val {
         vec![46, 0],
         vec![0, "rt_wasm_crc32c_tab"],
         vec![49, 4096],
+        vec![0, "rt_wasm_sp_nl"],
+        vec![48, " \n"],
+        vec![50],
         vec![0, "rt_wasm_static_str_t"],
         vec![46, 6160],
         vec![46, 1],
@@ -3711,8 +3714,6 @@ pub fn xa_be_wasm_own_data() -> Val {
         vec![48, xa_be_wasm_msg_oob()],
         vec![0, "rt_wasm_msg_stk"],
         vec![48, xa_be_wasm_msg_stk()],
-        vec![0, "rt_wasm_sp_nl"],
-        vec![48, " \n"],
         vec![50],
         vec![0, "rt_wasm_image_end"]
     ]

@@ -6290,21 +6290,38 @@ inline bool al_string_eq_at(const std::string& s, int64_t pos, const std::string
   }
 }
 
-/// One pass marking block parameters of reachable non-entry blocks whose every incoming edge arg is proven string.
+/// One pass marking block parameters of reachable non-entry, non-handler blocks whose every incoming edge carries a proven string.
 // local
-[[nodiscard]] AlVal xa_be_wasm_bparam_pass(auto blks, auto bi, auto nb, auto reach, auto rincs, auto eff, auto sm) {
+[[nodiscard]] AlVal xa_be_wasm_bparam_pass(auto blks, auto bi, auto nb, auto reach, auto in_cnt, auto rincs, auto eff, auto sm) {
   if (bi >= nb) {
     return sm;
   } else {
     const auto b = xa_air_v_blk_at(blks, bi);
     const auto bn = xa_air_blk_name(b);
     const auto ps = xa_air_blk_params(b);
-    const auto iedges = al_if(((bi == int64_t{0}) || al_is_null(ps) || al_is_null(al_get(reach, bn))), [&]() { return nullptr; }, [&]() { return al_get(rincs, bn); });
+    const auto ic = al_get(in_cnt, bn);
+    const auto iedges = [&]() -> AlVal {
+      if ((bi == int64_t{0}) ||
+        al_is_null(ps) ||
+        al_is_null(al_get(reach, bn)) ||
+        al_is_null(ic) ||
+        al_truthy(xa_air_v_has_attr_p(xa_air_blk_attrs(b), "handler"))) {
+        return nullptr;
+      } else {
+        const auto es = al_get(rincs, bn);
+        if ((!al_is_null(es)) && (xa_list_len(es) == ic)) {
+          return es;
+        } else {
+          return nullptr;
+        }
+      }
+    }();
     return xa_be_wasm_bparam_pass(
       blks,
       al_fx_add(bi, int64_t{1}),
       nb,
       reach,
+      in_cnt,
       rincs,
       eff,
       al_if(al_is_null(iedges), [&]() { return sm; }, [&]() { return xa_be_wasm_bparam_loop(ps, int64_t{0}, iedges, sm, eff); })
@@ -6314,10 +6331,10 @@ inline bool al_string_eq_at(const std::string& s, int64_t pos, const std::string
 
 /// Propagate string-proven block parameters across reachable blocks to fixed point.
 // local
-[[nodiscard]] AlVal xa_be_wasm_bparam_strs(auto blks, auto nb, auto reach, auto rincs, auto eff, auto sm) {
-  const auto sm1 = xa_be_wasm_bparam_pass(blks, int64_t{0}, nb, reach, rincs, eff, sm);
+[[nodiscard]] AlVal xa_be_wasm_bparam_strs(auto blks, auto nb, auto reach, auto in_cnt, auto rincs, auto eff, auto sm) {
+  const auto sm1 = xa_be_wasm_bparam_pass(blks, int64_t{0}, nb, reach, in_cnt, rincs, eff, sm);
   if (al_len(sm1) > al_len(sm)) {
-    return xa_be_wasm_bparam_strs(blks, nb, reach, rincs, eff, sm1);
+    return xa_be_wasm_bparam_strs(blks, nb, reach, in_cnt, rincs, eff, sm1);
   } else {
     return sm1;
   }
@@ -6564,6 +6581,7 @@ inline bool al_string_eq_at(const std::string& s, int64_t pos, const std::string
             blks,
             nb,
             reach,
+            al_nth(int64_t{0}, rcfg),
             al_nth(int64_t{2}, rcfg),
             eff,
             al_nth(int64_t{0}, st)

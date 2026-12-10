@@ -4445,26 +4445,42 @@ fn xa_be_wasm_bparam_loop(ps: Val, k: Val, iedges: Val, sm: Val, eff: Val) -> Va
     }
 }
 
-/// One pass marking block parameters of reachable non-entry blocks whose every incoming edge arg is proven string.
+/// One pass marking block parameters of reachable non-entry, non-handler blocks whose every incoming edge carries a proven string.
 // local
-fn xa_be_wasm_bparam_pass(blks: Val, bi: Val, nb: Val, reach: Val, rincs: Val, eff: Val, sm: Val) -> Val {
+fn xa_be_wasm_bparam_pass(blks: Val, bi: Val, nb: Val, reach: Val, in_cnt: Val, rincs: Val, eff: Val, sm: Val) -> Val {
     if (bi >= nb) {
         sm
     } else {
         let b = xa_air_v_blk_at(blks, bi);
         let bn = xa_air_blk_name(b);
         let ps = xa_air_blk_params(b);
-        let iedges = (if ((bi == 0) || ps.is_none() || reach.get(bn).is_none()) { None } else { rincs.get(bn) });
-        xa_be_wasm_bparam_pass(blks, al_wrap((bi + 1)), nb, reach, rincs, eff, (if iedges.is_none() { sm } else { xa_be_wasm_bparam_loop(ps, 0, iedges, sm, eff) }))
+        let ic = in_cnt.get(bn);
+        let iedges = if ((bi == 0) ||
+                ps.is_none() ||
+                reach.get(bn).is_none() ||
+                ic.is_none() ||
+                al_truthy(&(xa_air_v_has_attr_p(xa_air_blk_attrs(b), "handler")))) {
+            None
+        } else {
+            {
+                let es = rincs.get(bn);
+                if ((!es.is_none()) && (xa_list_len(es) == ic)) {
+                    es
+                } else {
+                    None
+                }
+            }
+        };
+        xa_be_wasm_bparam_pass(blks, al_wrap((bi + 1)), nb, reach, in_cnt, rincs, eff, (if iedges.is_none() { sm } else { xa_be_wasm_bparam_loop(ps, 0, iedges, sm, eff) }))
     }
 }
 
 /// Propagate string-proven block parameters across reachable blocks to fixed point.
 // local
-fn xa_be_wasm_bparam_strs(blks: Val, nb: Val, reach: Val, rincs: Val, eff: Val, sm: Val) -> Val {
-    let sm1 = xa_be_wasm_bparam_pass(blks, 0, nb, reach, rincs, eff, sm);
+fn xa_be_wasm_bparam_strs(blks: Val, nb: Val, reach: Val, in_cnt: Val, rincs: Val, eff: Val, sm: Val) -> Val {
+    let sm1 = xa_be_wasm_bparam_pass(blks, 0, nb, reach, in_cnt, rincs, eff, sm);
     if (sm1.len() > sm.len()) {
-        xa_be_wasm_bparam_strs(blks, nb, reach, rincs, eff, sm1)
+        xa_be_wasm_bparam_strs(blks, nb, reach, in_cnt, rincs, eff, sm1)
     } else {
         sm1
     }
@@ -4655,7 +4671,7 @@ fn xa_be_wasm_spec_print_fns(fns: Val, dm: Val, acc: Val) -> Val {
                     let rcfg = xa_be_wasm_build_reach_cfg(blks, 0, nb, reach, nth(3, st), HashMap::new(), HashMap::new(), HashMap::new());
                     let sg = xa_be_wasm_seed_guards(blks, 0, nb, entry, reach, nth(0, rcfg), HashMap::new());
                     let eff = xa_be_wasm_compute_eff(blks, nb, entry, reach, nth(1, rcfg), sg);
-                    let sm = xa_be_wasm_bparam_strs(blks, nb, reach, nth(2, rcfg), eff, nth(0, st));
+                    let sm = xa_be_wasm_bparam_strs(blks, nb, reach, nth(0, rcfg), nth(2, rcfg), eff, nth(0, st));
                     xa_air_mk_fn(
                         xa_air_fn_name(fn_),
                         xa_air_fn_params(fn_),

@@ -3734,7 +3734,7 @@ def xa_be_a64_compile_mod_packed_par(funcs, fn_lbl_map, data_map, cmod, fast_ra_
 def xa_be_a64_compile_mod_packed_par_nhr(funcs, fn_lbl_map, data_map, cmod, fast_ra_p, check_p, nhr):
     nfuncs = xa_list_len(funcs)
     sv_m = xa_be_a64_compute_sv_lbls(funcs, fn_lbl_map)
-    if (nfuncs < 32):
+    if ((nfuncs < 32) or (not (xa_cmod_sandbox_p(cmod) is None))):
         r = xa_be_a64_compile_fns_packed_loop_nhr(funcs, fn_lbl_map, data_map, cmod, fast_ra_p, check_p, xa_air_ra_target_a64(), xa_be_a64_stream_new(0, None), sv_m, nhr)
         if al_truthy(xa_air_err_p(r)):
             return r
@@ -3876,7 +3876,7 @@ def xa_be_a64_compile_full_rt_packed(rforms, sigs, fn_lbl_map, data_map, cmod):
     id0 = xa_cmod_xcmid(cmod)
     id_step = 10000000
     sv_m = xa_be_a64_rt_sv_init(rforms, fn_lbl_map, {}, None)
-    if (n < 48):
+    if ((n < 48) or (not (xa_cmod_sandbox_p(cmod) is None))):
         return xa_be_a64_compile_mod_packed_par(xa_air_rt_lower_routines(rforms, "aarch64", sigs), fn_lbl_map, data_map, cmod, None, None)
     else:
         bmap = xa_air_rr_deal_loop(rforms, 0, nworkers, {})

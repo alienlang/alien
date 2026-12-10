@@ -2780,17 +2780,27 @@ inline std::vector<AlVal> al_pmap(const AlVal&, const AlVal&) { return {}; }
 }
 
 /// Derive the complete static RW (data-objs ...) list in VA coordinates: file-backed runtime+user objects, user BSS
-/// (`xa_bss_base`), and every relocated runtime BSS buffer (e.g. `rt_mmap_tab`).
+/// (`xa_bss_base`), and every relocated runtime and user BSS buffer (e.g. `rt_mmap_tab`, `xa_qs_cells`).
 [[nodiscard]] AlVal xa_m4b_data_objs_from_parts(auto rtdata, auto udata, auto bsssize, auto datavaddr) {
   const auto rt_split = xa_rt_bss_split(rtdata, int64_t{0}, int64_t{49});
+  const auto u_split = xa_rt_bss_split(udata, int64_t{0}, int64_t{49});
   const auto prd = xa_pass1_data(al_head(rt_split), int64_t{0}, datavaddr, AlMap{});
   const auto rtdsz = al_head(al_tail(prd));
-  const auto pud = xa_pass1_data(udata, rtdsz, datavaddr, al_tail(al_tail(prd)));
+  const auto pud = xa_pass1_data(al_head(u_split), rtdsz, datavaddr, al_tail(al_tail(prd)));
   const auto datasz = al_head(al_tail(pud));
   const auto bssbase = al_fx_add(datasz, xa_align8_pad(datasz));
   const auto bssend = al_fx_add(bssbase, bsssize);
   const auto rt_bss_size = al_head(al_tail(rt_split));
   const auto rt_bss_base = al_if((rt_bss_size == int64_t{0}), [&]() { return bssend; }, [&]() { return al_fx_add(bssend, xa_align16_pad(bssend)); });
+  const auto u_bss_size = al_head(al_tail(u_split));
+  const auto u_bss_base = [&]() -> AlVal {
+    const auto e = al_fx_add(rt_bss_base, rt_bss_size);
+    if (u_bss_size == int64_t{0}) {
+      return e;
+    } else {
+      return al_fx_add(e, xa_align16_pad(e));
+    }
+  }();
   [[maybe_unused]] const auto _x_th_1 = xa_m4b_data_objs_walk(al_head(prd), int64_t{0}, datavaddr, nullptr, int64_t{0}, nullptr);
   [[maybe_unused]] const auto _x_th_2 = xa_m4b_data_objs_walk(al_head(pud), rtdsz, datavaddr, nullptr, rtdsz, _x_th_1);
   [[maybe_unused]] const auto _x_th_3 = al_cons(al_list("xa_bss_base", al_fx_add(datavaddr, bssbase), bsssize), _x_th_2);
@@ -2800,7 +2810,13 @@ inline std::vector<AlVal> al_pmap(const AlVal&, const AlVal&) { return {}; }
     rt_bss_size,
     _x_th_3
   );
-  return al_reverse(_x_th_4);
+  [[maybe_unused]] const auto _x_th_5 = xa_m4b_rt_bss_objs(
+    al_tail(al_tail(u_split)),
+    al_fx_add(datavaddr, u_bss_base),
+    u_bss_size,
+    _x_th_4
+  );
+  return al_reverse(_x_th_5);
 }
 
 /// Read a little-endian 64-bit unsigned word from byte string `s` at `off`.
