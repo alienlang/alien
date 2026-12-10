@@ -1668,8 +1668,10 @@
                                    (bc/bpk-empty-rv 2) (bc/bpk-empty-rv 2) (bc/bpk-empty-rv 2) 0 0 "" 0 0 0 0 0 0 0 0))
          (sw0 (cm/bpk-store-publish-mount (cm/bpk-store-status-init)))
          (cs0 (res/ok-val (cm/bpk-commit-init ho0 (cm/BPK-PROF-T2-HOST) sw0 bn nil nil)))
-         (wgen-bad (pkg/pkg-try-health-issue m1 sup1 cs0 sw0 8 t t 7000 t))
-         (wgen-ok (pkg/pkg-try-health-issue m1 sup1 cs0 sw0 7 t t 7000 t))
+         (sup1-t (res/ok-val (ini/init-on-ready (res/ok-val (ini/init-mark-starting
+                   (res/ok-val (ini/init-sup-new plan 1 bn 0 aosu1 1000 (sha256 "BM") 0 0 "" 1)) 3 1 1 1100)) 3 1 1 1 1200)))
+         (wgen-bad (pkg/pkg-try-health-issue m1 sup1-t cs0 sw0 8 t t 7000 t))
+         (wgen-ok (pkg/pkg-try-health-issue m1 sup1-t cs0 sw0 7 t t 7000 t))
          ;; 4. AOSH1 V4/V5/V9/V11 + AOSN1 V4 DoH / V12 LAN-bootstrap negatives!
          (w2 (dprof/make-wdtclientspec 2 5000 1000 t 1))
          (w40 (dprof/make-wdtclientspec 40 5000 1000 nil 1))
@@ -2076,11 +2078,186 @@
                   "I8k: AOSN1 V4/V7/V12 (IPv4 TLS 0/3, localhost6, %2e%2e, UDP), bounded media & clean-stop->READY @ budget=0" ok)))
     ok))
 
+;; Copy of KernelPkgMgr m with mode md and next-gen ng (all other fields unchanged).
+(def- mgr-copy ((m pkg/KernelPkgMgr) (md i64) (ng i64)) -> pkg/KernelPkgMgr
+  (pkg/make-kernelpkgmgr (pkg/kernelpkgmgr-boot-id m) (pkg/kernelpkgmgr-boot-nonce m) (pkg/kernelpkgmgr-choice m) md
+                         (pkg/kernelpkgmgr-os-svn m) (pkg/kernelpkgmgr-arch-bit m) (pkg/kernelpkgmgr-handoff-ms m)
+                         (pkg/kernelpkgmgr-bound m) (pkg/kernelpkgmgr-next-inst m) ng (pkg/kernelpkgmgr-init-inst m)
+                         (pkg/kernelpkgmgr-init-gen m) (pkg/kernelpkgmgr-slots m) (pkg/kernelpkgmgr-budgets m)
+                         (pkg/kernelpkgmgr-retired-ids m) (pkg/kernelpkgmgr-inflight-preps m) (pkg/kernelpkgmgr-claim-resvs m)
+                         (pkg/kernelpkgmgr-slot-proof m) (pkg/kernelpkgmgr-wdt-acks m) (pkg/kernelpkgmgr-next-res-id m)))
+
+;; I8l: Hardening regressions (cross-boot/forged ConfirmReq pre-burn refusal, unclaimed pkg-hydrate-abort gen
+;; monotonicity, non-monotonic exit/KFAILED/abort/trap-limit rejection, stop dl-map wraparound refusal,
+;; PENDING trial=0 / mode mismatch health refusal, and pkg-mgr-new tier/arch & u32 os_svn bounds).
+(def- test-i8l-hardening () -> bool !io
+  (let* ((env (mk-std-env)) (mgr0 (car (car env))) (rel (cdr (car env))) (reg (cdr env)) (src (pkg/pkg-source-ram reg))
+         (src-m (pkg/pkg-source-media (len reg) (pkg/bundlesource-read-slice src)))
+         (vp (res/ok-val (pkg/pkg-verify-all-slot-bundles mgr0 rel src-m 0 1 1 (std-rams)
+                                                          (lambda ((r bc/ReleaseManifest)) -> (res/Result bool str) (res/Ok t)))))
+         (mgr1 (car vp)) (cp (mk-companion-port "")) (sv0 (pkg/make-sipverdict nil nil 1))
+         (aosu1 (sha256 (bc/bpk-aosu1-encode rel))) (bn (sub (sha256 "N") 0 16))
+         (plan (pkg/pkg-plan-from-aosi1 (pkg/boundpolicy-aosi1 (pkg/kernelpkgmgr-bound mgr1)) 120000 t t t nil))
+         (sup0 (res/ok-val (ini/init-sup-new plan 1 bn 0 aosu1 1000 (sha256 "BM") 0 0 "" 1)))
+         (p3 (res/ok-val (pkg/pkg-launch-prepare mgr1 3 src sv0 0)))
+         (s-s3 (res/ok-val (ini/init-mark-starting sup0 3 1 1 1100)))
+         (h3 (pkg/pkg-hydrate-and-publish-meas (car p3) s-s3 cp nil 3 1 1 (cdr p3) 1150))
+         (m-h3 (res/ok-val (pkg/pkg-mgr-ack-wdt (car (car (car h3))) 2 1 1)))
+         (s-r3 (res/ok-val (ini/init-on-ready (cdr (car (car h3))) 3 1 1 1 1200)))
+         (s-hb3 (res/ok-val (ini/init-on-heartbeat s-r3 3 1 1 5000)))
+         ;; 1. Cross-boot & forged-digest ConfirmReq refused BEFORE calling burn-receipt!
+         (rc3 (res/ok-val (ini/init-issue-confirm s-hb3 3 2))) (req-ok (cdr rc3))
+         (req-xb (ini/make-confirmreq (ini/confirmreq-conf-id req-ok) 999 (ini/confirmreq-dom-id req-ok)
+                                      (ini/confirmreq-inst-id req-ok) (ini/confirmreq-gen req-ok)
+                                      (ini/confirmreq-kind req-ok) (ini/confirmreq-digest req-ok)))
+         (req-bd (ini/make-confirmreq (ini/confirmreq-conf-id req-ok) 1 (ini/confirmreq-dom-id req-ok)
+                                      (ini/confirmreq-inst-id req-ok) (ini/confirmreq-gen req-ok)
+                                      (ini/confirmreq-kind req-ok) (sha256 "FORGED")))
+         (pp-rec (pkg/make-permitport (lambda ((st any) (cid i64) (k i64) (d i64) (i i64) (g i64) (dig str) (ii i64) (ig i64))
+                                        -> (pair any (res/Result bool str)) (cons t (res/Ok t)))))
+         (no-race (lambda ((m pkg/KernelPkgMgr) (s ini/InitSup) (c any)) -> (pair (pair pkg/KernelPkgMgr ini/InitSup) any) (cons (cons m s) c)))
+         (cl-xb (pkg/pkg-burn-and-claim-action m-h3 (car rc3) cp nil pp-rec nil req-xb 5100 no-race))
+         (cl-bd (pkg/pkg-burn-and-claim-action m-h3 (car rc3) cp nil pp-rec nil req-bd 5100 no-race))
+         (cl-ok (pkg/pkg-burn-and-claim-action m-h3 (car rc3) cp nil pp-rec nil req-ok 5100 no-race))
+         ;; 2. Unclaimed pkg-hydrate-abort advances DomSlot.gen & next-gen so init-on-exit & respawn succeed cleanly!
+         (p-ab (res/ok-val (pkg/pkg-launch-prepare mgr1 3 src sv0 0)))
+         (ab-r (pkg/pkg-hydrate-abort (car p-ab) cp nil 3 1 1))
+         (m-ab (car (car ab-r))) (ab-g (res/ok-val (cdr ab-r)))
+         (ab-ex (ini/init-on-exit s-s3 3 1 1 ab-g 1 1150))
+         (p-nxt (res/ok-val (pkg/pkg-launch-prepare m-ab 3 src sv0 0)))
+         (ab-rs (if (res/ok-p ab-ex)
+                    (ini/init-on-timer-start (res/ok-val ab-ex) 3 (pkg/prepcert-inst-id (cdr p-nxt)) (pkg/prepcert-gen (cdr p-nxt)) 1300)
+                  (res/Err "ab-ex failed")))
+         ;; 3. Non-monotonic timestamps rejected on exit, KFAILED, trap-limit & claimed abort!
+         (ex-reg (ini/init-on-exit s-hb3 3 1 1 9 1 10))
+         (kf-reg (ini/init-on-kfailed s-hb3 3 1 1 9 1 10))
+         (ex-bk (res/ok-val (ini/init-on-exit s-hb3 3 1 1 9 1 5100)))
+         (tl-reg (ini/init-on-trap-limit ex-bk 3 10))
+         (ab-q-reg (ini/init-action-abort-quarantine (cdr (car (car cl-ok))) 3 (car (res/ok-val (cdr cl-ok))) 99 10))
+         ;; 4. Stop dl-map overflow (> u32_max) refused & invalid now-ms (2^60-1) in step-stop-deadlines ignored!
+         (stp-ovf (ini/init-begin-stop-per-svc s-hb3 5200 (put (map) 3 1152921504606846975) 500))
+         (stp-zero (ini/init-begin-stop-per-svc s-hb3 5200 (put (map) 3 0) 500))
+         (stp-ok (res/ok-val (ini/init-begin-stop-per-svc s-hb3 5200 (put (map) 3 400) 500)))
+         (stp-bad-now (ini/init-step-stop-deadlines stp-ok 1152921504606846975))
+         ;; 5. PENDING trial=0 bypass & mode mismatch (behind valid SlotVerifyProof) refused in health issuance!
+         (sup-nt (res/ok-val (ini/init-on-ready (res/ok-val (ini/init-mark-starting
+                   (res/ok-val (ini/init-sup-new plan 1 bn 0 aosu1 1000 (sha256 "BM") 0 0 "" 0)) 3 1 1 1100)) 3 1 1 1 1200)))
+         (pend-late (ini/init-health-ok-p sup-nt 1 200000 t))
+         (bcb0 (ctl/make-bootcontrol 0 1 1 0 1 2 0 0 aosu1 (bc/bpk-zero32) 1 0 1 0))
+         (ho-p (bc/make-boothandoff (bc/bpk-aosu1-encode rel) 0 1 0 0 4294967295 4294967295 4294967295
+                                    1 1 bn 0 3 120000 0 0 0 0 0 0 1 (sha256 "D") (sha256 "L")
+                                    1 1 0 0 (bc/bpk-zero32) "" "" 1 0 1 (ctl/bpk-aosc-encode bcb0) 1 0 0 ""
+                                    5000 0 nil (sha256 "AM") (sha256 "BM") 1048576 nil 0 0 0 0 0
+                                    (bc/bpk-empty-rv 2) (bc/bpk-empty-rv 2) (bc/bpk-empty-rv 2) 0 2 (zbytes 34) 0 1 1 2 3 4 5 6))
+         (sw0 (cm/bpk-store-publish-mount (cm/bpk-store-status-init)))
+         (cs-p (res/ok-val (cm/bpk-commit-init ho-p (cm/BPK-PROF-T2-TPM) sw0 bn nil nil)))
+         (tok-tr0 (pkg/pkg-try-health-issue m-h3 sup-nt cs-p sw0 1 t t 5000 t))
+         (tok-mode-ok (pkg/pkg-try-health-issue m-h3 s-hb3 cs-p sw0 1 t t 5000 t))
+         (tok-mode (pkg/pkg-try-health-issue (mgr-copy m-h3 3 (pkg/kernelpkgmgr-next-gen m-h3)) s-hb3 cs-p sw0 1 t t 5000 t))
+         ;; 6. pkg-mgr-new refuses WASM arch-bit=4 on native tier & os_svn > u32_max!
+         (bad-arch (pkg/pkg-mgr-new 1 bn 0 1 1 4 1000 (pkg/kernelpkgmgr-bound mgr1)))
+         (bad-svn (pkg/pkg-mgr-new 1 bn 0 1 5000000000 1 1000 (pkg/kernelpkgmgr-bound mgr1)))
+         (ok t)
+         (ok (chk (and (res/err-p (cdr cl-xb)) (not (cdr (cdr (car cl-xb))))
+                       (res/err-p (cdr cl-bd)) (not (cdr (cdr (car cl-bd))))
+                       (res/ok-p (cdr cl-ok)) (cdr (cdr (car cl-ok)))
+                       (fx> ab-g 1) (res/ok-p ab-ex) (res/ok-p ab-rs)
+                       (res/err-p ex-reg) (res/err-p kf-reg) (res/err-p tl-reg) (res/err-p ab-q-reg)
+                       (res/err-p stp-ovf) (res/err-p stp-zero) (null (cdr stp-bad-now))
+                       (res/ok-p (ini/init-on-exit (car stp-bad-now) 3 1 1 2 0 5300))
+                       (not pend-late) (res/err-p tok-tr0) (res/ok-p tok-mode-ok) (res/err-p tok-mode)
+                       (res/err-p bad-arch) (res/err-p bad-svn))
+                  "I8l: ConfirmReq boot/digest, unclaimed abort gen, monotonic ts, stop dl-map, PENDING trial/mode & tier/arch" ok)))
+    ok))
+
+;; I8m: Pins for every I8l guard clause: T3-Wasm tier/arch, mode binding behind a valid SlotVerifyProof, fixed
+;; AOSCONF1/AOSHS1/AOSHG1 vectors, unclaimed-abort bookkeeping, each monotonic-timestamp clause, dependent rebind
+;; clock clamp, multi-entry dl-map, and out-of-range stop scans.
+(def- test-i8m-guard-pins () -> bool !io
+  (let* ((env (mk-std-env)) (mgr0 (car (car env))) (rel (cdr (car env))) (reg (cdr env)) (src (pkg/pkg-source-ram reg))
+         (src-m (pkg/pkg-source-media (len reg) (pkg/bundlesource-read-slice src)))
+         (vp (res/ok-val (pkg/pkg-verify-all-slot-bundles mgr0 rel src-m 0 1 1 (std-rams)
+                                                          (lambda ((r bc/ReleaseManifest)) -> (res/Result bool str) (res/Ok t)))))
+         (mgr1 (car vp)) (cp (mk-companion-port "")) (sv0 (pkg/make-sipverdict nil nil 1)) (bnd (pkg/kernelpkgmgr-bound mgr1))
+         (aosu1 (sha256 (bc/bpk-aosu1-encode rel))) (bn (sub (sha256 "N") 0 16))
+         (plan (pkg/pkg-plan-from-aosi1 (pkg/boundpolicy-aosi1 bnd) 120000 t t t nil))
+         (sup0 (res/ok-val (ini/init-sup-new plan 1 bn 0 aosu1 1000 (sha256 "BM") 0 0 "" 1)))
+         (p3 (res/ok-val (pkg/pkg-launch-prepare mgr1 3 src sv0 0)))
+         (h3 (pkg/pkg-hydrate-and-publish-meas (car p3) (res/ok-val (ini/init-mark-starting sup0 3 1 1 1100)) cp nil 3 1 1 (cdr p3) 1150))
+         (m-h3 (res/ok-val (pkg/pkg-mgr-ack-wdt (car (car (car h3))) 2 1 1)))
+         (s-hb3 (res/ok-val (ini/init-on-heartbeat (res/ok-val (ini/init-on-ready (cdr (car (car h3))) 3 1 1 1 1200)) 3 1 1 5000)))
+         (bcb0 (ctl/make-bootcontrol 0 1 1 0 1 2 0 0 aosu1 (bc/bpk-zero32) 1 0 1 0))
+         (ho-p (bc/make-boothandoff (bc/bpk-aosu1-encode rel) 0 1 0 0 4294967295 4294967295 4294967295
+                                    1 1 bn 0 3 120000 0 0 0 0 0 0 1 (sha256 "D") (sha256 "L")
+                                    1 1 0 0 (bc/bpk-zero32) "" "" 1 0 1 (ctl/bpk-aosc-encode bcb0) 1 0 0 ""
+                                    5000 0 nil (sha256 "AM") (sha256 "BM") 1048576 nil 0 0 0 0 0
+                                    (bc/bpk-empty-rv 2) (bc/bpk-empty-rv 2) (bc/bpk-empty-rv 2) 0 2 (zbytes 34) 0 1 1 2 3 4 5 6))
+         (sw0 (cm/bpk-store-publish-mount (cm/bpk-store-status-init)))
+         (cs-p (res/ok-val (cm/bpk-commit-init ho-p (cm/BPK-PROF-T2-TPM) sw0 bn nil nil)))
+         (mode-ok (and (res/ok-p (pkg/pkg-try-health-issue m-h3 s-hb3 cs-p sw0 1 t t 5000 t))
+                       (res/err-p (pkg/pkg-try-health-issue (mgr-copy m-h3 3 (pkg/kernelpkgmgr-next-gen m-h3)) s-hb3 cs-p sw0 1 t t 5000 t))))
+         (mk-bnd (lambda ((tier i64)) -> pkg/BoundPolicy
+                   (pkg/make-boundpolicy (car (mk-release 1 tier 65536 (good-kernel-elf) (good-init-elf) "" "" "" "" "" "" nil))
+                                         (pkg/boundpolicy-aosi1 bnd) nil nil nil nil nil nil)))
+         (mn (lambda ((b pkg/BoundPolicy) (svn i64) (ab i64)) -> bool (res/ok-p (pkg/pkg-mgr-new 1 bn 0 1 svn ab 1000 b))))
+         (b5 (funcall mk-bnd 5)) (b6 (funcall mk-bnd 6))
+         (arch-ok (and (not (funcall mn b5 1 1)) (not (funcall mn b5 1 8)) (funcall mn b5 1 4) (not (funcall mn b6 1 4))
+                       (funcall mn b6 1 16) (funcall mn bnd 4294967295 1) (not (funcall mn bnd 4294967296 1))))
+         (dig-ok (equal (s/bytes-to-hex (ini/init-confirm-digest 4503599627370495 3 1234567890123 4398046511104 2 77))
+                        "f3ac3b4eecda9549cfd2070874a3dca1dbad983de0372590e95a7d87da75a062"))
+         (rc3 (res/ok-val (ini/init-issue-confirm s-hb3 3 2))) (rq (cdr rc3))
+         (rq3 (ini/make-confirmreq (ini/confirmreq-conf-id rq) 1 3 1 1 3 (ini/init-confirm-digest 1 3 1 1 3 (ini/confirmreq-conf-id rq))))
+         (pp-rec (pkg/make-permitport (lambda ((st any) (c i64) (k i64) (d i64) (i i64) (g i64) (dg str) (ii i64) (ig i64))
+                                        -> (pair any (res/Result bool str)) (cons t (res/Ok t)))))
+         (cl3 (pkg/pkg-burn-and-claim-action m-h3 (car rc3) cp nil pp-rec nil rq3 5100
+                                             (lambda ((m pkg/KernelPkgMgr) (s ini/InitSup) (c any)) -> (pair (pair pkg/KernelPkgMgr ini/InitSup) any) (cons (cons m s) c))))
+         (kind-ok (and (res/err-p (cdr cl3)) (null (cdr (cdr (car cl3))))))
+         (pa (res/ok-val (pkg/pkg-launch-prepare mgr1 3 src sv0 0)))
+         (ab (pkg/pkg-hydrate-abort (mgr-copy (car pa) 1 10) cp nil 3 1 1)) (mb (car (car ab))) (dsb (must-ds mb 3))
+         (ab-ok (and (res/ok-p (cdr ab)) (fx= (res/ok-val (cdr ab)) 10) (fx= (pkg/domslot-gen dsb) 10) (fx= (pkg/domslot-state dsb) 3)
+                     (fx= (pkg/kernelpkgmgr-next-gen mb) 11) (not (null (member 3 (pkg/kernelpkgmgr-retired-ids mb))))))
+         (mk (lambda ((d i64) (pol i64) (crit i64) (rq (list i64))) -> ini/InitSvc
+               (ini/make-initsvc d (cat "s" (str d)) (cat "sys.s" (str d)) pol crit 0 2 60000 100 1000 5000 10000 63 16 16 rq)))
+         (pl2 (ini/make-initplan (list (funcall mk 3 1 1 nil) (funcall mk 4 1 0 (list 3)) (funcall mk 5 1 0 (list 4)) (funcall mk 6 0 0 nil))
+                                 500 120000 t t t t 0))
+         (q0 (res/ok-val (ini/init-sup-new pl2 1 (zbytes 16) 0 (sha256 "U") 1000 (sha256 "BM") 0 0 "" 0)))
+         (q1 (res/ok-val (ini/init-on-ready (res/ok-val (ini/init-mark-starting q0 3 1 1 1100)) 3 1 1 1 1200)))
+         (q2 (res/ok-val (ini/init-on-ready (res/ok-val (ini/init-mark-starting q1 4 2 1 1300)) 4 2 1 1 1400)))
+         (q3 (res/ok-val (ini/init-on-ready (res/ok-val (ini/init-mark-starting q2 5 3 1 1500)) 5 3 1 1 1600)))
+         (q4 (res/ok-val (ini/init-on-ready (res/ok-val (ini/init-mark-starting q3 6 4 1 1700)) 6 4 1 1 1800)))
+         (qa (res/ok-val (ini/init-on-exit q4 3 1 1 2 1 2000))) (qd (res/ok-val (ini/init-on-exit q4 6 4 1 2 1 2500)))
+         (qh (res/ok-val (ini/init-on-heartbeat q4 4 2 1 9000)))
+         (qcs (res/ok-val (ini/init-begin-stop (res/ok-val (ini/init-on-heartbeat q4 5 3 1 11000)) 10500 500)))
+         (ts-ok (and (res/err-p (ini/init-on-exit qh 4 2 1 2 1 8000)) (res/err-p (ini/init-on-exit qa 4 2 1 2 1 1500))
+                     (res/err-p (ini/init-on-exit qcs 5 3 1 2 0 10800)) (res/ok-p (ini/init-on-exit qcs 5 3 1 2 0 11000))
+                     (res/err-p (ini/init-on-kfailed qa 3 1 2 3 1 1900)) (res/ok-p (ini/init-on-kfailed qa 3 1 2 3 1 2000))
+                     (res/err-p (ini/init-on-trap-limit qa 3 2050)) (res/ok-p (ini/init-on-trap-limit qa 3 2100))
+                     (res/err-p (ini/init-on-trap-limit qd 6 2400)) (res/ok-p (ini/init-on-trap-limit qd 6 2600))))
+         (dl (lambda ((a i64) (b i64)) -> bool (res/ok-p (ini/init-begin-stop-per-svc q4 10000 (put (put (map) 3 a) 5 b) 500))))
+         (qst (res/ok-val (ini/init-begin-stop q4 10000 500)))
+         (k-huge (ini/init-step-stop-deadlines qst 1152921504606846975)) (k-52 (ini/init-step-stop-deadlines qst 4503599627370496))
+         (stop-ok (and (funcall dl 400 400) (not (funcall dl 0 400)) (not (funcall dl 400 0))
+                       (null (cdr k-huge)) (null (cdr k-52)) (fx= (len (cdr (ini/init-step-stop-deadlines qst 10500))) 2)
+                       (res/ok-p (ini/init-on-exit (car k-huge) 5 3 1 2 0 10600))
+                       (fx= (ini/svcrt-state (must-rt (res/ok-val (ini/init-on-exit qst 4 2 1 2 4 10100)) 3)) 6)))
+         (qr (ini/init-on-exit qh 3 1 1 2 1 1250))
+         (q-wide (res/ok-val (ini/init-mark-starting q0 3 1234567890123 4398046511104 1100)))
+         (hdig-ok (and (equal (s/bytes-to-hex (ini/init-health-set-digest q-wide))
+                              "1b1790f558ad3bcd856e9f0ea2e3189b6d4a741a28a755dfb70256daf49cbc9b")
+                       (equal (s/bytes-to-hex (ini/init-health-gen-digest q-wide))
+                              "c10a2ee73ff078543d8aead92d8735aa3f44ac7fa3de3aab25c3a0fbb1d69b94")))
+         (clamp-ok (and (res/ok-p qr) (fx>= (ini/svcrt-start-ms (must-rt (res/ok-val qr) 4)) 9000)
+                        (null (ini/init-check-timeouts (res/ok-val qr) 9001))))
+         (ok t)
+         (ok (chk (and mode-ok arch-ok dig-ok hdig-ok kind-ok ab-ok ts-ok stop-ok clamp-ok)
+                  "I8m: mode/proof, T3-Wasm arch, AOSCONF1/AOSHS1/AOSHG1 vectors, abort gen, ts clauses, clamp, dl-map & stop scans" ok)))
+    ok))
+
 ;; ---------------------------------------------------------------------------
 ;; Main entrypoint
 ;; ---------------------------------------------------------------------------
 
-;; Run all 22 bpk-5 conformance & adversarial test groups.
+;; Run all 24 bpk-5 conformance & adversarial test groups.
 (def xa-cli-main () -> i64 (!io !fs !exec !try)
   (let* ((ok t)
          (ok (and (test-i1a-supervisor) ok))
@@ -2104,7 +2281,9 @@
          (ok (and (test-i8h-r8-regressions) ok))
          (ok (and (test-i8i-r9-regressions) ok))
          (ok (and (test-i8j-r13-regressions) ok))
-         (ok (and (test-i8k-r15-regressions) ok)))
+         (ok (and (test-i8k-r15-regressions) ok))
+         (ok (and (test-i8l-hardening) ok))
+         (ok (and (test-i8m-guard-pins) ok)))
     (if ok
-        (progn (print "[PASS] run_os_init_test: all 22 bpk-5 groups (os_boot_policy companions, os_init, os_init_pkg X19-M13/X19-M7/ELF64/resources/commit, alien-pkg CLI)") 0)
+        (progn (print "[PASS] run_os_init_test: all 24 bpk-5 groups (os_boot_policy companions, os_init, os_init_pkg X19-M13/X19-M7/ELF64/resources/commit, alien-pkg CLI)") 0)
       (progn (print-err "[FAIL] run_os_init_test: one or more checks failed") 1))))
