@@ -695,6 +695,9 @@ typedef struct {
         CUmodule mod, gqa8_mod;
         CUfunction p1[2][3], p2[2][3]; /* [dim:d64/d128][g:g1/g2/g4] */
         CUfunction gqa8_p1, gqa8_p2;   /* TC m16n8k16 GQA-8 D=128 BF16 */
+        CUfunction gqa16_p1;           /* TC m16n8k16 GQA-16 D=128 BF16 */
+        uint64_t gqa16_launches;       /* counter of GQA-16 TC Split-K launches for INFO telemetry */
+        int sm_count;                  /* cached CU_DEVICE_ATTRIBUTE_MULTIPROCESSOR_COUNT */
         CUdeviceptr scratch_O, scratch_M, scratch_S;
         size_t scratch_O_bytes, scratch_meta_bytes;
         bool used_in_cgraph;
