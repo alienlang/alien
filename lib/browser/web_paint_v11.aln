@@ -18,7 +18,7 @@
           extract-base-origin extract-base-nofrag resolve-href-raw
           collapse-ws-go clean-line-ws? chunk-text
           format-ctl-info-json format-focus-ctl-json focus-next-ctl-json focus-next-ctl-clipped-json
-          format-box-click-p find-text-json-p find-ctl-idx-p
+          format-box-click-p find-text-json-p find-ctl-idx-p plan-v15-fx-budget-p
           list-split-rev list-rev-prepend)
 
   (import result :as res)
@@ -36,6 +36,7 @@
   (import browser.web_media_core :as wm)
   (import browser.web_v12 :as w12)
   (import browser.web_v13 :as w13)
+  (import browser.web_v15 :as w15)
 
   ;; The three optional TrueType faces, their glyph atlases, and precomputed 128-entry ASCII advance tables (at 1000px).
   (struct PaintFonts
@@ -594,6 +595,15 @@
                  (t
                   (let ((fw (ws/clampi (fx/ (fx* iw (ws/clampi fpx 0 100)) 100) (ws/imin iw (fx* 3 s)) iw)))
                     (fill-rrect-clip! b1 w h ix0 iy0 (fx+ ix0 fw) iy1 (ws/imin tr (fx/ (ws/imax 2 (fx- iy1 iy0)) 2)) fg clip))))))
+            ((fx= k 9)
+             (let* ((g (w15/v15-parse-gradient txt))
+                    ((b1 !u8-vec) (if (null g) (surface-clip! buf w h x0 y0 x1 y1 rad bg bdr bpx clip)
+                                    (w15/v15-paint-gradient-clip! buf w h x0 y0 (ws/imax 1 (fx- x1 x0)) (ws/imax 1 (fx- y1 y0))
+                                                                  g op (not sh) cx0 cy0 cx1 cy1))))
+               (if (fx> bpx 0) (surface-clip! b1 w h x0 y0 x1 y1 rad 0 bdr bpx clip) b1)))
+            ((fx= k 10)
+             (let ((sv (if sh nil (w15/v15-parse-box-shadow txt))))
+               (if (null sv) buf (w15/v15-paint-shadow-clip! buf w h x0 y0 (fx- x1 x0) (fx- y1 y0) sv op cx0 cy0 cx1 cy1))))
             (t
              (let* (((b1 !u8-vec) (surface-clip! buf w h x0 y0 x1 y1 rad bg bdr bpx clip)) (tw (phys-w f slot px txt)))
                (draw-text! b1 w h f slot px txt (fx+ x0 (ws/imax (fx* 6 s) (fx/ (fx- (fx- x1 x0) tw) 2))) y0 (fx- y1 y0) fg (clip-inter clip x0 y0 x1 y1)))))))))
@@ -1048,6 +1058,49 @@
                                                          ",\"w\":" (str (funcall gw bx)) ",\"h\":" (str (funcall gh bx))
                                                          ",\"snippet\":\"" (wm/web-json-escape snip) "\"}"))))
             (find-text-go-p bs (fx+ i 1) n qlo qlen (fx+ cnt 1) sc1 s2 gx gy gw gh gt))))))
+
+  ;; Pre-plan per-frame V15 FX/raster/shadow budget across boxes `bs` using per-box `scroll-fn` (handles fixed/sticky/doc)!
+  (def- (plan-fx-go b) ((bs (vec b)) (i i64) (n i64) (q i64) (scroll-fn (fn (i64) i64)) (w i64) (h i64) (bd w15/FrameBudget) (sh-cnt i64)
+                        (out (vec bool)) (gk (fn (b) i64)) (gx (fn (b) i64)) (gy (fn (b) i64))
+                        (gw (fn (b) i64)) (gh (fn (b) i64)) (gt (fn (b) str))) -> (vec bool)
+    (if (fx>= i n) out
+      (let* ((bx (at bs i)) (k (funcall gk bx)))
+        (cond
+          ((fx= k 9)
+           (let* ((sc (funcall scroll-fn i))
+                  (x0 (ws/clampi (fx/ (fx* (funcall gx bx) q) 16) 0 w))
+                  (y0 (ws/clampi (fx/ (fx* (fx- (funcall gy bx) sc) q) 16) 0 h))
+                  (x1 (ws/clampi (fx/ (fx* (fx+ (funcall gx bx) (funcall gw bx)) q) 16) x0 w))
+                  (y1 (ws/clampi (fx/ (fx* (fx- (fx+ (funcall gy bx) (funcall gh bx)) sc) q) 16) y0 h))
+                  (px (fx* (fx- x1 x0) (fx- y1 y0)))
+                  (r1 (w15/v15-budget-charge-raster bd px))
+                  (r2 (w15/v15-budget-charge-fx (cdr r1) px))
+                  (drop? (or (not (car r1)) (not (car r2)))))
+             (plan-fx-go bs (fx+ i 1) n q scroll-fn w h (cdr r2) sh-cnt (vec-set out i drop?) gk gx gy gw gh gt)))
+          ((fx= k 10)
+           (let ((sv (w15/v15-parse-box-shadow (funcall gt bx))))
+             (if (null sv)
+               (plan-fx-go bs (fx+ i 1) n q scroll-fn w h bd sh-cnt (vec-set out i t) gk gx gy gw gh gt)
+               (let* ((sc (funcall scroll-fn i))
+                      (sx (fx/ (fx* (funcall gx bx) q) 16))
+                      (sy (fx/ (fx* (fx- (funcall gy bx) sc) q) 16))
+                      (sw (fx/ (fx* (funcall gw bx) q) 16)) (shh (fx/ (fx* (funcall gh bx) q) 16))
+                      (px (w15/v15-shadow-work-px sx sy sw shh sv 0 0 w h))
+                      (ox (w15/cssshadow-ox sv)) (oy (w15/cssshadow-oy sv))
+                      (oa (ws/imax (if (fx< ox 0) (fx- 0 ox) ox) (if (fx< oy 0) (fx- 0 oy) oy)))
+                      ;; Pass (sh-cnt + 1) so strictly at most 64 shadow boxes are admitted!
+                      (sh-ok (fx= (vs/sec-css-shadow-ok 1 (w15/cssshadow-blur sv) (w15/cssshadow-spread sv) oa (fx+ sh-cnt 1)) 1))
+                      (r1 (if sh-ok (w15/v15-budget-charge-raster bd px) (cons nil bd)))
+                      (r2 (if (car r1) (w15/v15-budget-charge-fx (cdr r1) px) r1))
+                      (drop? (or (not sh-ok) (not (car r1)) (not (car r2)))))
+                 (plan-fx-go bs (fx+ i 1) n q scroll-fn w h (cdr r2) (if drop? sh-cnt (fx+ sh-cnt 1))
+                             (vec-set out i drop?) gk gx gy gw gh gt)))))
+          (t (plan-fx-go bs (fx+ i 1) n q scroll-fn w h bd sh-cnt out gk gx gy gw gh gt))))))
+
+  (def (plan-v15-fx-budget-p b) ((bs (vec b)) (q i64) (scroll-fn (fn (i64) i64)) (w i64) (h i64)
+                                 (gk (fn (b) i64)) (gx (fn (b) i64)) (gy (fn (b) i64))
+                                 (gw (fn (b) i64)) (gh (fn (b) i64)) (gt (fn (b) str))) -> (vec bool)
+    (plan-fx-go bs 0 (len bs) q scroll-fn w h (w15/v15-budget-empty) 0 (vec-make (len bs) nil) gk gx gy gw gh gt))
 
   (def (find-text-json-p b) ((bs (vec b)) (query str)
                              (gx (fn (b) i64)) (gy (fn (b) i64)) (gw (fn (b) i64)) (gh (fn (b) i64))
