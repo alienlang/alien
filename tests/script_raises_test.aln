@@ -65,6 +65,11 @@
     (assert-true "JSON rejects a 4301-digit integer" (raises-with-p (lambda () (json/stringify too-wide)) "4300 digits"))
     (assert-true "JSON rejects a negative 4301-digit integer in a vector" (raises-with-p (lambda () (json/stringify (vec too-wide-neg))) "4300 digits"))
     (assert-true "JSONL refuses to emit an unreadable record" (raises-with-p (lambda () (jsonl/encode-lines (list 1 too-wide))) "4300 digits"))
+    (assert-equal "JSONL rejects improper 2-cell pair" "jsonl/encode-lines: expected a list" (raise-msg (lambda () (jsonl/encode-lines (cons 1 2)))))
+    (assert-equal "JSONL rejects improper 3-cell list" "jsonl/encode-lines: expected a list" (raise-msg (lambda () (jsonl/encode-lines (cons 1 (cons 2 3))))))
+    (assert-equal "JSONL rejects non-list scalar" "jsonl/encode-lines: expected a list" (raise-msg (lambda () (jsonl/encode-lines 42))))
+    (assert-equal "JSONL encodes heterogeneous proper list" "1\n\"a\"\n{\"k\":true}\n[2,3]\nnull\n"
+                  (jsonl/encode-lines (list 1 "a" (map "k" t) #(2 3) nil)))
     (assert-equal "sjson 4300-digit integer round-trips"
                    (cons 'ok max-width) (j/decode (j/encode max-width)))
     (assert-equal "sjson negative 4300-digit integer round-trips in pretty mode"

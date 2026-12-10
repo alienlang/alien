@@ -2663,7 +2663,7 @@ Pure JSON Lines (JSONL) parser and formatter (`--caps none` compatible, depends 
   - **Signature:** `(encode-line val)`
   - **Cap:** `pure`
   - **Description:** Serialize `val` to JSON string terminated by newline `\n`.
-- **[`encode-lines`](../lib/jsonl.aln#L106):**
+- **[`encode-lines`](../lib/jsonl.aln#L113):**
   - **Signature:** `(encode-lines vals)`
   - **Cap:** `pure`
   - **Description:** Serialize list of values into multi-line JSONL document string.
