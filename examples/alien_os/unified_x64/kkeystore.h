@@ -104,6 +104,9 @@ int kkeystore_test_r3_disk_slot_valid(u32 slot_idx);
 u64 kkeystore_test_cur_gen(void);
 void kkeystore_test_reset_bitmap_ready(void);
 u64 kkeystore_test_mint_files_cap(u64 fgen);
+u64 kkeystore_test_reap_pending(void);
+u64 kkeystore_test_tx_token(void);
+int kkeystore_test_bitmap_ready(void);
 #endif
 
 #endif

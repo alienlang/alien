@@ -1788,7 +1788,8 @@
                            ((res/err-p r-w2-bad) (res/Err (cat "self-test bad_bundle_alienpic failed: " (res/err-err r-w2-bad))))
                            ((res/ok-p r-w1-badpic) (res/Err "self-test bad_bundle_alienpic accepted without Wave-2 ELFs"))
                            ((res/err-p r-w3) r-w3)
-                           (t (test-a64-pack-roundtrips d anc elf))))))))))))))))
+                           (t (let ((r-a64 (test-a64-pack-roundtrips d anc elf)))
+                                (if (res/err-p r-a64) r-a64 (test-aosk-sector-headers))))))))))))))))))
 
 ;; Check that s is a non-empty ASCII decimal integer string.
 (def- digits-only-p ((s str) (i i64) (n i64)) -> bool
@@ -1981,14 +1982,25 @@
     (res/Err "aosk-key must be 64 hex chars (32 bytes)")
     (parse-hex32-loop h 0 nil)))
 
+;; Read an unsigned 32-bit little-endian integer from raw at byte offset off.
+(def- rd-le32 ((raw str) (off i64)) -> i64
+  (fxor (fxor (byte raw off) (fxshl (byte raw (fx+ off 1)) 8))
+        (fxor (fxshl (byte raw (fx+ off 2)) 16) (fxshl (byte raw (fx+ off 3)) 24))))
+
 ;; Verify one 4096-byte AOSKBLK1 sector using unmodified lib/crypto_safe.aln AES-256-GCM-SIV.
 (def- verify-aosk-sector ((k cs/GcmSiv256Key) (sec str)) -> (res/Result str str)
   (cond
     ((or (fx< (len sec) 4096) (not (equal (sub sec 0 8) "AOSKBLK1")))
      (res/Err "not an AOSKBLK1 sector"))
+    ((not (equal (sub sec 8 10) (cat (bytes-byte 1) (bytes-byte 0))))
+     (res/Err "invalid AOSKBLK1 version (expected 1)"))
     ((or (not (equal (sub sec 40 44) "AAD1"))
          (not (equal (sub sec 44 48) (cat (bytes-byte 0) (bytes-byte 0) (bytes-byte 0) (bytes-byte 0)))))
      (res/Err "invalid AAD1 marker or reserved bytes at 0x28..0x2F"))
+    ((or (fx> (rd-le32 sec 12) 4032)
+         (not (fx= (byte sec 22) 0)) (not (fx= (byte sec 23) 0))
+         (not (fx= (byte sec 35) 0)) (not (fx= (byte sec 39) 0)))
+     (res/Err "AOSKBLK1 header ceiling violated (plen/fgen/bseq/wctr)"))
     (t
      (let* ((flags (sub sec 10 12))
             (plen (sub sec 12 16))
@@ -2001,6 +2013,36 @@
             (aad (cat "AOSKBLK1" store-id fgen bgen bseq wctr plen flags "AAD1"))
             (ct-tag (cat (sub sec 64 4096) (sub sec 48 64))))
        (cs/aes256-gcm-siv-open k nonce aad ct-tag)))))
+
+;; Verify verify-aosk-sector accepts a valid AOSKBLK1 sector and rejects bad version (0xFFFF) and header ceilings.
+(def- test-aosk-sector-headers () -> (res/Result bool str)
+  (let* ((gk (res/ok-val (cs/gcm-siv256-key (s/repeat (bytes-byte 65) 32))))
+         (flags (cat (bytes-byte 0) (bytes-byte 0)))
+         (plen (bc/bpk-u32 8))
+         (fgen (bc/bpk-u64 1))
+         (bgen (bc/bpk-u64 1))
+         (bseq (bc/bpk-u32 0))
+         (wctr (bc/bpk-u32 0))
+         (store-id (cat "AOSKREGION3" (bytes-byte 0) (bytes-byte 0) (bytes-byte 0) (bytes-byte 0) (bytes-byte 1)))
+         (nonce (cat (sub fgen 0 6) (sub bseq 0 3) (sub wctr 0 3)))
+         (aad (cat "AOSKBLK1" store-id fgen bgen bseq wctr plen flags "AAD1"))
+         (pt (cat "AOSKTEST" (repeat-byte 0 4024)))
+         (ct-tag (res/ok-val (cs/aes256-gcm-siv-seal gk nonce aad pt)))
+         (sec (cat "AOSKBLK1" (bytes-byte 1) (bytes-byte 0) flags plen fgen bgen bseq wctr
+                   "AAD1" (repeat-byte 0 4) (sub ct-tag 4032 4048) (sub ct-tag 0 4032)))
+         (bad-ver (splice-bytes sec 8 (cat (bytes-byte 255) (bytes-byte 255))))
+         (bad-plen (splice-bytes sec 12 (bc/bpk-u32 4033)))
+         (bad-fgen (splice-bytes sec 22 (bytes-byte 1)))
+         (bad-bseq (splice-bytes sec 35 (bytes-byte 1)))
+         (bad-wctr (splice-bytes sec 39 (bytes-byte 1))))
+    (cond
+      ((res/err-p (verify-aosk-sector gk sec)) (res/Err "valid AOSKBLK1 sector rejected"))
+      ((res/ok-p (verify-aosk-sector gk bad-ver)) (res/Err "AOSKBLK1 version 0xFFFF unexpectedly accepted"))
+      ((res/ok-p (verify-aosk-sector gk bad-plen)) (res/Err "AOSKBLK1 plen > 4032 unexpectedly accepted"))
+      ((res/ok-p (verify-aosk-sector gk bad-fgen)) (res/Err "AOSKBLK1 fgen >= 2^48 unexpectedly accepted"))
+      ((res/ok-p (verify-aosk-sector gk bad-bseq)) (res/Err "AOSKBLK1 bseq >= 2^24 unexpectedly accepted"))
+      ((res/ok-p (verify-aosk-sector gk bad-wctr)) (res/Err "AOSKBLK1 wctr >= 2^24 unexpectedly accepted"))
+      (t (res/Ok t)))))
 
 ;; Iteratively decrypt and authenticate every AOSKBLK1 4096-byte sector in Region 3.
 (def- verify-aosk-region3-loop ((k cs/GcmSiv256Key) (r3 str) (off i64) (total i64) (verified i64)) -> (res/Result i64 str)
