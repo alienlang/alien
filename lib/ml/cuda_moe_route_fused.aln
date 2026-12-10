@@ -356,11 +356,10 @@
             (ins (cat "cvt.f32.f16 " f0 ", %h0"))
             (ins (cat "cvt.f32.f16 " f1 ", %h1")))))
 
-  ;; Packs two f32 registers into one 16-bit pair b32 register (clobbers %h2, %h3).
+  ;; Packs two f32 registers into one 16-bit pair b32 register (sm_80+ single instruction).
   (def pack2 ((dt sym) (dst str) (f0 str) (f1 str)) -> (list str)
-    (list (ins (cat "cvt.rn." (str dt) ".f32 %h2, " f0))
-          (ins (cat "cvt.rn." (str dt) ".f32 %h3, " f1))
-          (ins (cat "mov.b32 " dst ", {%h2, %h3}"))))
+    (let ((op (if (eq dt 'bf16) "cvt.rn.bf16x2.f32 " "cvt.rn.f16x2.f32 ")))
+      (list (ins (cat op dst ", " f1 ", " f0)))))
 
   ;; Emits silu(g) * u into dst in f32 using caller-specified scratch registers s0, s1.
   (def silu-mul-with ((dst str) (g str) (u str) (s0 str) (s1 str)) -> (list str)
@@ -445,10 +444,16 @@
                           "cvt.u64.u32 %rd31, %r80" "setp.lt.u64 %p29, %rd30, %rd31"))))
       (cat-lines
         (list
-          (head (moe-topk-softmax-route-name) (decl-params ps) 256 512)
+          (head (moe-topk-softmax-route-name) (decl-params ps) 256 768)
           (load-params ps 1 80)
           (guard needs extra)
           (map-ins '("mov.u32 %r1, %tid.x" "mov.u32 %r2, %ctaid.x"
+                     "setp.lt.u32 %p0, %r1, %r81"
+                     "@!%p0 bra Lrt_zdone"
+                     "shl.b32 %r6, %r1, 2" "add.u32 %r6, %r94, %r6"
+                     "st.shared.u32 [%r6+512], 0"))
+          (list "Lrt_zdone:")
+          (map-ins '("bar.sync 0"
                      "shr.u32 %r3, %r1, 5" "and.b32 %r4, %r1, 31"
                      "mad.lo.u32 %r5, %r2, 8, %r3"
                      "setp.ge.u32 %p0, %r5, %r80" "@%p0 bra Lrt_end"
@@ -503,11 +508,19 @@
                 (ins "mad.lo.u32 %r18, %r5, %r82, %r4"))
           (addr "%rd32" "%rd2" "%r18" 4)
           (addr "%rd33" "%rd3" "%r18" 4)
-          (addr "%rd34" "%rd4" "%r17" 4)
           (list (ins "st.global.u32 [%rd32], %r17")
                 (ins "st.global.f32 [%rd33], %f9")
-                (ins "atom.global.add.u32 %r19, [%rd34], 1")
-                "Lrt_end:" (ins "ret") "}")))))
+                (ins "shl.b32 %r19, %r17, 2") (ins "add.u32 %r19, %r94, %r19")
+                (ins "atom.shared.add.u32 %r19, [%r19+512], 1")
+                "Lrt_end:"
+                (ins "bar.sync 0")
+                (ins "setp.ge.u32 %p0, %r1, %r81") (ins "@%p0 bra Lrt_ret")
+                (ins "shl.b32 %r6, %r1, 2") (ins "add.u32 %r6, %r94, %r6")
+                (ins "ld.shared.u32 %r19, [%r6+512]")
+                (ins "setp.eq.u32 %p0, %r19, 0") (ins "@%p0 bra Lrt_ret"))
+          (addr "%rd34" "%rd4" "%r1" 4)
+          (list (ins "atom.global.add.u32 %r19, [%rd34], %r19")
+                "Lrt_ret:" (ins "ret") "}")))))
 
   ;; Full PTX module for moe-topk-softmax-route targeting arch ("sm_80" or "sm_90").
   (def moe-topk-softmax-route-ptx-for ((arch str)) -> str
