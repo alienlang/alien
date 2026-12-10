@@ -179,7 +179,9 @@
          (fx= (err-code (sl/adme-check-manifest-flags 1)) 1)
          (fx= (err-code (sl/adme-check-manifest-flags 5)) 1)
          (fx= (err-code (sl/adme-check-manifest-flags 2)) 14)
-         (fx= (err-code (sl/adme-check-manifest-flags 19)) 14))))
+         (fx= (err-code (sl/adme-check-manifest-flags 19)) 14)
+         (fx= (err-code (sl/adme-check-manifest-flags 65539)) 14)
+         (fx= (err-code (sl/adme-check-manifest-flags -1)) 14))))
 
 ;; Group 2: Key hierarchy creation, separation guard, group_id >= 1, 64-salt history (A->B->A), and wipe.
 (def- g2-keys-salts () -> bool
@@ -187,6 +189,10 @@
          (r-bad-suite (sl/seal-keyring-new be 2 (fx-db-id) (fx-dek) 42 (fx-ksync)))
          (r-no-keys (sl/seal-keyring-new be 1 nil nil 0 nil))
          (r-zero-did (sl/seal-keyring-new be 1 (zeros 32) (fx-dek) 0 nil))
+         (r-zero-dek (sl/seal-keyring-new be 1 (fx-db-id) (zeros 32) 0 nil))
+         (r-zero-ks (sl/seal-keyring-new be 1 nil nil 42 (zeros 32)))
+         (r-zero-dek-both (sl/seal-keyring-new be 1 (fx-db-id) (zeros 32) 42 (fx-ksync)))
+         (r-zero-ks-both (sl/seal-keyring-new be 1 (fx-db-id) (fx-dek) 42 (zeros 32)))
          (r-short-dek (sl/seal-keyring-new be 1 (fx-db-id) "short" 0 nil))
          (r-zero-gid (sl/seal-keyring-new be 1 nil nil 0 (fx-ksync)))
          (r-same-key (sl/seal-keyring-new be 1 (fx-db-id) (fx-dek) 42 (fx-dek)))
@@ -205,6 +211,10 @@
     (and (fx= (err-code r-bad-suite) 1)
          (fx= (err-code r-no-keys) 3)
          (fx= (err-code r-zero-did) 6)
+         (fx= (err-code r-zero-dek) 3)
+         (fx= (err-code r-zero-ks) 3)
+         (fx= (err-code r-zero-dek-both) 3)
+         (fx= (err-code r-zero-ks-both) 3)
          (fx= (err-code r-short-dek) 3)
          (fx= (err-code r-zero-gid) 3)
          (fx= (err-code r-same-key) 2)
@@ -248,9 +258,9 @@
          (seg-hdr (match (sl/open-segment-header seg-env) ((res/Ok h) h) ((res/Err _) (error "seghdr"))))
          (r0 (match (sl/seal-segment-chunk-range seg-hdr 0) ((res/Ok p) p) ((res/Err _) (cons 0 0))))
          (r1 (match (sl/seal-segment-chunk-range seg-hdr 1) ((res/Ok p) p) ((res/Err _) (cons 0 0))))
-         (c0-pt (ok-str (sl/open-segment-chunk kr "seg-1-0.adms" seg-hdr 0
+         (c0-pt (ok-str (sl/open-segment-chunk kr 2 "seg-1-0.adms" seg-hdr 0
                                                (sub seg-env (car r0) (fx+ (car r0) (cdr r0))))))
-         (c1-pt (ok-str (sl/open-segment-chunk kr "seg-1-0.adms" seg-hdr 1
+         (c1-pt (ok-str (sl/open-segment-chunk kr 2 "seg-1-0.adms" seg-hdr 1
                                                (sub seg-env (car r1) (fx+ (car r1) (cdr r1))))))
          ;; KAT 3: ADML sealed log header + 2 frames
          (lhdr (ok-out (sl/seal-log-header kr 2 11 (fx-log-salt))))
@@ -277,7 +287,7 @@
          (equal seg-sha "be4858131b52eb114ab01fa66b902d4e37adbbd536432e07c01f08f8c8c6934a")
          (equal seg-c0-tag "addc16052613fb60a6b897c10767055c")
          (equal seg-c1-tag "6d868e25a52fb6d6e69eb82fb5da82c1")
-         (equal (ok-str (sl/open-segment kr "seg-1-0.adms" seg-env)) pt-seg)
+         (equal (ok-str (sl/open-segment kr 2 "seg-1-0.adms" seg-env)) pt-seg)
          (fx= (car r0) 80)
          (fx= (car r1) (fx+ 80 4112))
          (equal c0-pt (sub pt-seg 0 4096))
@@ -314,13 +324,21 @@
          (s8-bad-crc (flip s8 100))
          ;; Downgraded gen-8 slot: seal_flags zeroed to 0x0000 with valid recomputed CRC32C (Sol H3 counterexample).
          (s8-downgraded (reseal-crc (set-byte (set-byte s8 18 0) 19 0)))
-         ;; Manifest with segment entry exceeding ADME-MAX-SEG-BYTES.
+         (s7-downgraded (reseal-crc (set-byte (set-byte s7 18 0) 19 0)))
+         ;; Higher-gen valid-CRC slot sealed under wrong key (kr2).
+         (s8-wrong-key (ok-out (sl/seal-manifest kr2 (mk-kat-manifest 8 (seq-bytes 6 24)))))
+         ;; Manifest with segment entry exceeding ADME-MAX-SEG-BYTES or below ADME-MIN-SEG-BYTES (100 B).
          (man-huge-seg (sl/make-sealedmanifest 9 1 2 16777216 (fx-db-id) (seq-bytes 4 24) (fx-schema-fp) 1 10 12 2
                          (list (sg/make-structentry 1 1 1 t))
                          (list (sg/make-segentry (sg/SEG-KIND-GENESIS) "genesis.adms"
                                                  (fx+ (sl/ADME-MAX-SEG-BYTES) 1) 123456 0 0 0))
                          (list (sl/make-sealedlogentry 2 "log-2.adml" (fx-log-salt) 11 0))))
-         (s8-alt (ok-out (sl/seal-manifest kr (mk-kat-manifest 8 (seq-bytes 3 24))))))
+         (man-tiny-seg (sl/make-sealedmanifest 9 1 2 16777216 (fx-db-id) (seq-bytes 5 24) (fx-schema-fp) 1 10 12 2
+                         (list (sg/make-structentry 1 1 1 t))
+                         (list (sg/make-segentry (sg/SEG-KIND-GENESIS) "genesis.adms" 99 123456 0 0 0))
+                         (list (sl/make-sealedlogentry 2 "log-2.adml" (fx-log-salt) 11 0))))
+         (s8-alt (ok-out (sl/seal-manifest kr (mk-kat-manifest 8 (seq-bytes 3 24)))))
+         (wiped-kr (sl/seal-keyring-wipe! kr2)))
     (and (fx= (err-code (sl/open-manifest kr s8-bad-ct 0)) 7)
          (fx= (err-code (sl/open-manifest kr s8-bad-tag 0)) 7)
          (fx= (err-code (sl/open-manifest kr s8-bad-gen 0)) 7)
@@ -332,9 +350,12 @@
          (fx= (err-code (sl/open-manifest kr s8-bad-crc 0)) 13)
          (fx= (err-code (sl/open-manifest kr2 s8 0)) 7)
          (fx= (err-code (sl/seal-manifest kr man-huge-seg)) 14)
+         (fx= (err-code (sl/seal-manifest kr man-tiny-seg)) 14)
          ;; Rollback protection via min_generation
          (fx= (err-code (sl/open-manifest kr s7 8)) 8)
          (fx= (err-code (sl/open-manifest kr s7 7)) 0)
+         ;; Wiped keyring fails fast in seal-select-and-open-manifest before CRC passes
+         (fx= (err-code (sl/seal-select-and-open-manifest wiped-kr "" "" 0)) 19)
          ;; Slot selection: highest gen wins
          (match (sl/seal-select-and-open-manifest kr s7 s8 7)
            ((res/Ok p) (and (fx= (sl/sealedslotpick-slot p) 1)
@@ -342,9 +363,12 @@
            ((res/Err _) nil))
          ;; Forged CRC32C on highest-gen slot MUST fail closed (SealAuthFailed), NEVER silently fall back to s7!
          (fx= (err-code (sl/seal-select-and-open-manifest kr s7 s8-bad-ct 0)) 7)
-         ;; Downgraded unsealed (0x0000) highest-gen CRC-valid slot MUST fail closed (SealBadHeader), NEVER fall back!
+         ;; Higher-gen valid-CRC slot under wrong key MUST fail closed (SealAuthFailed), NEVER fall back to s7!
+         (fx= (err-code (sl/seal-select-and-open-manifest kr s7 s8-wrong-key 0)) 7)
+         ;; Downgraded unsealed (0x0000) highest-gen or both plaintext slots MUST fail closed (SealBadHeader)!
          (fx= (err-code (sl/seal-select-and-open-manifest kr s7 s8-downgraded 0)) 14)
          (fx= (err-code (sl/seal-select-and-open-manifest kr s8-downgraded s7 0)) 14)
+         (fx= (err-code (sl/seal-select-and-open-manifest kr s7-downgraded s8-downgraded 0)) 14)
          ;; Equal generation differing bytes fails closed with SealSlotConflict
          (fx= (err-code (sl/seal-select-and-open-manifest kr s8 s8-alt 0)) 17))))
 
@@ -369,30 +393,33 @@
          ;; Oversized 400-byte filename (Opus M2 regression: must return SealBadHeader, never abort native).
          (long-name (seq-bytes 97 400)))
     (and ;; Rename fails AEAD
-         (fx= (err-code (sl/open-segment kr "seg-1-1.adms" env)) 7)
+         (fx= (err-code (sl/open-segment kr 2 "seg-1-1.adms" env)) 7)
          ;; Oversized filename and kind/filename mismatch rejected cleanly
          (fx= (err-code (sl/seal-segment kr 2 long-name (seq-bytes 56 24) 4096 "x")) 14)
-         (fx= (err-code (sl/open-segment kr long-name env)) 14)
-         (fx= (err-code (sl/open-segment-chunk kr long-name hdr 0 c0)) 14)
+         (fx= (err-code (sl/open-segment kr 2 long-name env)) 14)
+         (fx= (err-code (sl/open-segment-chunk kr 2 long-name hdr 0 c0)) 14)
          (fx= (err-code (sl/seal-segment kr 1 "seg-1-0.adms" (seq-bytes 57 24) 4096 "x")) 14)
-         (fx= (err-code (sl/open-segment kr "genesis.adms" env)) 14)
+         (fx= (err-code (sl/open-segment kr 2 "genesis.adms" env)) 14)
+         (fx= (err-code (sl/open-segment kr 3 "seg-1-0.adms" env)) 14)
          ;; Header/ct/tag bit-flips with recomputed CRC
-         (fx= (err-code (sl/open-segment kr "seg-1-0.adms" (reseal-crc (flip env 7)))) 7)
-         (fx= (err-code (sl/open-segment kr "seg-1-0.adms" (reseal-crc (flip env 40)))) 7)
-         (fx= (err-code (sl/open-segment kr "seg-1-0.adms" (reseal-crc (flip env 90)))) 7)
-         (fx= (err-code (sl/open-segment kr "seg-1-0.adms" (reseal-crc (flip env (fx- (len env) 6))))) 7)
+         (fx= (err-code (sl/open-segment kr 2 "seg-1-0.adms" (reseal-crc (flip env 7)))) 14)
+         (fx= (err-code (sl/open-segment kr 3 "seg-1-0.adms" (reseal-crc (flip env 7)))) 7)
+         (fx= (err-code (sl/open-segment kr 2 "seg-1-0.adms" (reseal-crc (flip env 40)))) 7)
+         (fx= (err-code (sl/open-segment kr 2 "seg-1-0.adms" (reseal-crc (flip env 90)))) 7)
+         (fx= (err-code (sl/open-segment kr 2 "seg-1-0.adms" (reseal-crc (flip env (fx- (len env) 6))))) 7)
          ;; Cross-DB and cross-role
-         (fx= (err-code (sl/open-segment kr "seg-1-0.adms" (reseal-crc (flip env 8)))) 6)
-         (fx= (err-code (sl/open-segment kr "seg-1-0.adms" (reseal-crc (set-byte env 5 2)))) 12)
+         (fx= (err-code (sl/open-segment kr 2 "seg-1-0.adms" (reseal-crc (flip env 8)))) 6)
+         (fx= (err-code (sl/open-segment kr 2 "seg-1-0.adms" (reseal-crc (set-byte env 5 2)))) 12)
          ;; Truncation, swap, and duplication
-         (fx= (err-code (sl/open-segment kr "seg-1-0.adms" trunc-env)) 7)
-         (fx= (err-code (sl/open-segment kr "seg-2-0.adms" swap8k)) 7)
-         (fx= (err-code (sl/open-segment kr "seg-2-0.adms" dup8k)) 7)
-         ;; Random-access chunk tampering (wrong filename, wrong idx, bit-flip)
-         (fx= (err-code (sl/open-segment-chunk kr "seg-1-1.adms" hdr 0 c0)) 7)
-         (fx= (err-code (sl/open-segment-chunk kr "seg-1-0.adms" hdr 1 c0)) 9)
-         (fx= (err-code (sl/open-segment-chunk kr "seg-1-0.adms" hdr 0 (flip c0 10))) 7)
-         (fx= (err-code (sl/open-segment-chunk kr "seg-1-0.adms" hdr 1 (flip c1 10))) 7))))
+         (fx= (err-code (sl/open-segment kr 2 "seg-1-0.adms" trunc-env)) 7)
+         (fx= (err-code (sl/open-segment kr 2 "seg-2-0.adms" swap8k)) 7)
+         (fx= (err-code (sl/open-segment kr 2 "seg-2-0.adms" dup8k)) 7)
+         ;; Random-access chunk tampering (wrong expected kind, wrong filename, wrong idx, bit-flip)
+         (fx= (err-code (sl/open-segment-chunk kr 3 "seg-1-0.adms" hdr 0 c0)) 14)
+         (fx= (err-code (sl/open-segment-chunk kr 2 "seg-1-1.adms" hdr 0 c0)) 7)
+         (fx= (err-code (sl/open-segment-chunk kr 2 "seg-1-0.adms" hdr 1 c0)) 9)
+         (fx= (err-code (sl/open-segment-chunk kr 2 "seg-1-0.adms" hdr 0 (flip c0 10))) 7)
+         (fx= (err-code (sl/open-segment-chunk kr 2 "seg-1-0.adms" hdr 1 (flip c1 10))) 7))))
 
 ;; Group 6: Adversarial tampering on ADML sealed logs (header, frames, offset shift, LSN/cross-log splice, tail scan).
 (def- g6-log-tamper () -> bool
@@ -516,7 +543,150 @@
          (equal got-pt pt-rfc)
          (equal got-okm want-okm))))
 
-;; Run all 8 test groups; returns 0 if all pass, else 1-based failing group index.
+;; Build a valid ADMS v1 segment for kind, checkpoint_id, and payload.
+(def- mk-adms ((kind i64) (cid i64) (payload str)) -> str
+  (let ((oid (if (or (fx= kind 4) (fx= kind 5) (fx= kind 6)) 1 0))
+        (dv (if (or (fx= kind 4) (fx= kind 5) (fx= kind 6)) 1 0)))
+    (match (sg/adms-encode (sg/make-segheader kind (fx-schema-fp) 1 oid dv 10 (len payload) cid) payload)
+      ((res/Ok b) b)
+      ((res/Err e) (error (sg/seg-err-msg e))))))
+
+;; Group 9: Forged SealedSegHeader validation, seal/open-adms-segment cross-checks, and segment edge cases.
+(def- g9-seg-edges-and-adms () -> bool
+  (let* ((kr (mk-kat-ring))
+         ;; HIGH-1 forged SealedSegHeader reproducers
+         (hdr-400-salt (sl/make-sealedsegheader 2 (fx-db-id) (seq-bytes 1 400) 4096 1 100))
+         (hdr-zero-salt (sl/make-sealedsegheader 2 (fx-db-id) (zeros 24) 4096 1 100))
+         (hdr-bad-cnt (sl/make-sealedsegheader 2 (fx-db-id) (fx-seg-salt) 4096 10 100))
+         ;; MEDIUM-2 ADMS inner cross-check fixtures
+         (adms-gen (mk-adms 1 0 "genesis-body"))
+         (adms-rows (mk-adms 2 7 "rows-body-payload"))
+         (adms-kind3 (mk-adms 3 7 "reg-body-payload"))
+         (adms-cid9 (mk-adms 2 9 "wrong-cid-payload"))
+         (adms-bad-crc (flip adms-rows (fx- (len adms-rows) 1)))
+         (env-gen (ok-out (sl/seal-adms-segment kr 1 "genesis.adms" (seq-bytes 70 24) 4096 adms-gen)))
+         (env-rows (ok-out (sl/seal-adms-segment kr 2 "seg-7-0.adms" (seq-bytes 71 24) 4096 adms-rows)))
+         (forged-kind (ok-out (sl/seal-segment kr 2 "seg-7-0.adms" (seq-bytes 72 24) 4096 adms-kind3)))
+         (forged-cid (ok-out (sl/seal-segment kr 2 "seg-7-0.adms" (seq-bytes 73 24) 4096 adms-cid9)))
+         (forged-crc (ok-out (sl/seal-segment kr 2 "seg-7-0.adms" (seq-bytes 74 24) 4096 adms-bad-crc)))
+         ;; LOW-4 segment edge cases: 0 B empty segment (100 B envelope) and exact 4096 B chunk multiple
+         (env0 (ok-out (sl/seal-segment kr 2 "seg-3-0.adms" (seq-bytes 75 24) 4096 "")))
+         (hdr0 (match (sl/open-segment-header env0) ((res/Ok h) h) ((res/Err _) (error "h0"))))
+         (pt4k (sub (kat-seg-pt) 0 4096))
+         (env4k (ok-out (sl/seal-segment kr 2 "seg-3-1.adms" (seq-bytes 76 24) 4096 pt4k)))
+         (hdr4k (match (sl/open-segment-header env4k) ((res/Ok h) h) ((res/Err _) (error "h4k"))))
+         (hdr-npot (cat (sub env4k 0 64) (bytes-u32 6000) (sub env4k 68 80)))
+         (hdr-small-csz (cat (sub env4k 0 64) (bytes-u32 2048) (sub env4k 68 80)))
+         (hdr-big-csz (cat (sub env4k 0 64) (bytes-u32 2097152) (sub env4k 68 80)))
+         (hdr-bad-cc (cat (sub env4k 0 68) (bytes-u32 2) (sub env4k 72 80))))
+    (and ;; HIGH-1: forged SealedSegHeader rejected cleanly
+         (fx= (err-code (sl/open-segment-chunk kr 2 "seg-1-0.adms" hdr-400-salt 0 (zeros 116))) 4)
+         (fx= (err-code (sl/seal-segment-chunk-range hdr-400-salt 0)) 4)
+         (fx= (err-code (sl/open-segment-chunk kr 2 "seg-1-0.adms" hdr-zero-salt 0 (zeros 116))) 4)
+         (fx= (err-code (sl/seal-segment-chunk-range hdr-zero-salt 0)) 4)
+         (fx= (err-code (sl/seal-segment-chunk-range hdr-bad-cnt 9)) 14)
+         (fx= (err-code (sl/open-segment-chunk kr 2 "seg-1-0.adms" hdr-bad-cnt 9 (zeros 16))) 14)
+         ;; MEDIUM-2: seal-adms-segment / open-adms-segment valid + negative cross-checks
+         (equal (ok-str (sl/open-adms-segment kr 1 "genesis.adms" env-gen)) adms-gen)
+         (equal (ok-str (sl/open-adms-segment kr 2 "seg-7-0.adms" env-rows)) adms-rows)
+         (fx= (err-code (sl/seal-adms-segment kr 2 "seg-7-0.adms" (seq-bytes 77 24) 4096 adms-kind3)) 14)
+         (fx= (err-code (sl/seal-adms-segment kr 2 "seg-7-0.adms" (seq-bytes 78 24) 4096 adms-cid9)) 14)
+         (fx= (err-code (sl/seal-adms-segment kr 2 "seg-7-0.adms" (seq-bytes 79 24) 4096 adms-bad-crc)) 13)
+         (fx= (err-code (sl/open-adms-segment kr 3 "seg-7-0.adms" env-rows)) 14)
+         (fx= (err-code (sl/open-adms-segment kr 2 "seg-7-0.adms" forged-kind)) 14)
+         (fx= (err-code (sl/open-adms-segment kr 2 "seg-7-0.adms" forged-cid)) 14)
+         (fx= (err-code (sl/open-adms-segment kr 2 "seg-7-0.adms" forged-crc)) 13)
+         ;; LOW-4: 0 B segment (100 B envelope, 1 chunk, is_final=1) and exact 4096 B chunk multiple
+         (fx= (len env0) 100)
+         (fx= (sl/sealedsegheader-chunk-count hdr0) 1)
+         (equal (ok-str (sl/open-segment kr 2 "seg-3-0.adms" env0)) "")
+         (equal (ok-str (sl/open-segment-chunk kr 2 "seg-3-0.adms" hdr0 0 (sub env0 80 96))) "")
+         (fx= (len env4k) 4196)
+         (fx= (sl/sealedsegheader-chunk-count hdr4k) 1)
+         (equal (ok-str (sl/open-segment kr 2 "seg-3-1.adms" env4k)) pt4k)
+         (equal (ok-str (sl/open-segment-chunk kr 2 "seg-3-1.adms" hdr4k 0 (sub env4k 80 (fx+ 80 4112)))) pt4k)
+         ;; LOW-4: non-power-of-2 / out-of-range chunk_size, chunk_count mismatch, trailing bytes
+         (fx= (err-code (sl/seal-segment kr 2 "seg-3-2.adms" (seq-bytes 80 24) 6000 "x")) 14)
+         (fx= (err-code (sl/seal-segment kr 2 "seg-3-2.adms" (seq-bytes 81 24) 2048 "x")) 14)
+         (fx= (err-code (sl/seal-segment kr 2 "seg-3-2.adms" (seq-bytes 82 24) 2097152 "x")) 14)
+         (fx= (err-code (sl/open-segment-header hdr-npot)) 14)
+         (fx= (err-code (sl/open-segment-header hdr-small-csz)) 14)
+         (fx= (err-code (sl/open-segment-header hdr-big-csz)) 14)
+         (fx= (err-code (sl/open-segment-header hdr-bad-cc)) 14)
+         (fx= (err-code (sl/open-segment kr 2 "seg-3-1.adms" (cat env4k "x"))) 9))))
+
+;; Build a distinct 24-byte non-zero salt for index idx.
+(def- idx-salt ((idx i64)) -> str
+  (cat (bytes-u64 (fx+ idx 1)) (bytes-u64 (fx+ idx 1001)) (bytes-u64 (fx+ idx 2001))))
+
+;; Seal n distinct salts sequentially into kr to test the 64-salt history eviction boundary.
+(def- seal-n-salts ((kr sl/SealKeyRing) (i i64) (n i64)) -> sl/SealKeyRing
+  (if (fx>= i n)
+    kr
+    (match (sl/seal-segment kr 2 "seg-9-0.adms" (idx-salt i) 4096 "s")
+      ((res/Ok o) (seal-n-salts (sl/sealout-ring o) (fx+ i 1) n))
+      ((res/Err e) (error (sl/seal-err-msg e))))))
+
+;; Build a string of at least want bytes by doubling chunk (fast O(log N) allocations).
+(def- grow-str ((s str) (want i64)) -> str
+  (if (fx>= (len s) want) s (grow-str (cat s s) want)))
+
+;; Group 10: Log scan edge cases (cut >= first, recorded/unrecorded end, corrupt at end+1, > max),
+;; 64-salt history eviction boundary, and open-sync-msg pt_len > ADME-MAX-SYNC-PT-BYTES rejection.
+(def- g10-edge-log-salt-sync () -> bool
+  (let* ((kr (mk-kat-ring))
+         (lhdr (ok-out (sl/seal-log-header kr 2 11 (fx-log-salt))))
+         (fr1 (ok-str (sl/seal-log-frame kr 2 (fx-log-salt) 100 11 1 "f1")))
+         (off2 (fx+ 100 (len fr1)))
+         (fr2 (ok-str (sl/seal-log-frame kr 2 (fx-log-salt) off2 12 1 "f2")))
+         (off3 (fx+ off2 (len fr2)))
+         (fr3 (ok-str (sl/seal-log-frame kr 2 (fx-log-salt) off3 13 1 "f3")))
+         (fr3-bad (reseal-log-frame-crcs (fx-log-salt) (flip fr3 20)))
+         (log3 (cat lhdr fr1 fr2 fr3))
+         (log-end-bad (cat lhdr fr1 fr2 fr3-bad))
+         (huge-log (sub (grow-str (zeros 65536) (fx+ (sl/ADME-MAX-LOG-BYTES) 1)) 0 (fx+ (sl/ADME-MAX-LOG-BYTES) 1)))
+         ;; 64-salt eviction boundary
+         (kr64 (seal-n-salts kr 0 64))
+         (r-rep0-at-64 (sl/seal-segment kr64 2 "seg-9-0.adms" (idx-salt 0) 4096 "s"))
+         (kr65 (seal-n-salts kr64 64 65))
+         (r-evicted0 (sl/seal-segment kr65 2 "seg-9-0.adms" (idx-salt 0) 4096 "s"))
+         (r-still1 (sl/seal-segment kr65 2 "seg-9-0.adms" (idx-salt 1) 4096 "s"))
+         ;; Forged 64-byte sync envelope claiming pt_len = ADME-MAX-SYNC-PT-BYTES + 1
+         (oversize-sync (cat "ADME" (bytes-byte 1) (bytes-byte 3) (bytes-byte 1) (bytes-byte 1)
+                             (bytes-u64 42) (fx-msg-salt-req)
+                             (bytes-u32 (fx+ (sl/ADME-MAX-SYNC-PT-BYTES) 1)) (bytes-u32 0) (zeros 16))))
+    (and ;; LOW-2: seal-log-frame rejects frame crossing ADME-MAX-LOG-BYTES
+         (fx= (err-code (sl/seal-log-frame kr 2 (fx-log-salt) (fx- (sl/ADME-MAX-LOG-BYTES) 10) 11 1 "abc")) 9)
+         ;; LOW-4: scan-sealed-log rejects raw log > ADME-MAX-LOG-BYTES
+         (fx= (err-code (sl/scan-sealed-log kr huge-log 2 (fx-log-salt) 11 10 12 -1 nil 16)) 9)
+         ;; LOW-4: scan-sealed-log with cut >= first-lsn (cut=11 skips frame 11, keeps 12..13)
+         (match (sl/scan-sealed-log kr log3 2 (fx-log-salt) 11 11 12 -1 nil 16)
+           ((res/Ok sc) (and (fx= (sl/sealedlogscan-last-lsn sc) 13)
+                             (fx= (len (sl/sealedlogscan-frames sc)) 2)
+                             (fx= (sl/sealedlogframe-lsn (car (sl/sealedlogscan-frames sc))) 12)))
+           ((res/Err _) nil))
+         ;; LOW-4: recorded end=12 stops cleanly at 12 even with frame 13 present; unrecorded end=12 detects overlap
+         (match (sl/scan-sealed-log kr log3 2 (fx-log-salt) 11 10 12 12 t 16)
+           ((res/Ok sc) (and (fx= (sl/sealedlogscan-last-lsn sc) 12) (fx= (len (sl/sealedlogscan-frames sc)) 2)))
+           ((res/Err _) nil))
+         (fx= (err-code (sl/scan-sealed-log kr log3 2 (fx-log-salt) 11 10 12 12 nil 16)) 22)
+         ;; LOW-4: corrupt frame at end+1 (lsn 13): ignored past recorded end=12, clean tail-end when optional,
+         ;; and fails closed with SealAuthFailed (7) when required=13
+         (match (sl/scan-sealed-log kr log-end-bad 2 (fx-log-salt) 11 10 12 12 t 16)
+           ((res/Ok sc) (and (fx= (sl/sealedlogscan-last-lsn sc) 12) (not (sl/sealedlogscan-tail-ended sc))))
+           ((res/Err _) nil))
+         (match (sl/scan-sealed-log kr log-end-bad 2 (fx-log-salt) 11 10 12 -1 nil 16)
+           ((res/Ok sc) (and (fx= (sl/sealedlogscan-last-lsn sc) 12) (sl/sealedlogscan-tail-ended sc)))
+           ((res/Err _) nil))
+         (fx= (err-code (sl/scan-sealed-log kr log-end-bad 2 (fx-log-salt) 11 10 13 -1 nil 16)) 7)
+         ;; LOW-4: 64-salt history eviction boundary
+         (fx= (err-code r-rep0-at-64) 5)
+         (fx= (err-code r-evicted0) 0)
+         (fx= (err-code r-still1) 5)
+         ;; LOW-4: open-sync-msg rejects pt_len > ADME-MAX-SYNC-PT-BYTES before allocation
+         (fx= (err-code (sl/open-sync-msg kr 1 oversize-sync)) 9))))
+
+;; Run all 10 test groups; returns 0 if all pass, else 1-based failing group index.
 (def main () -> i64
   (cond
     ((not (g1-errors-hooks)) 1)
@@ -527,4 +697,6 @@
     ((not (g6-log-tamper)) 6)
     ((not (g7-sync-tamper)) 7)
     ((not (g8-rfc-vectors)) 8)
+    ((not (g9-seg-edges-and-adms)) 9)
+    ((not (g10-edge-log-salt-sync)) 10)
     (t 0)))
