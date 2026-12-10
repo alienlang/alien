@@ -160,6 +160,123 @@
       (assert-true "no-bra-uni" (fx< (s/index-of (hs/hstukspec-ptx (car ks)) "bra.uni") 0))
       (check-no-bra-uni (cdr ks)))))
 
+;; Counts occurrences of substring pat in s.
+(def- count-sub ((hay str) (pat str) (pos i64) (acc i64)) -> i64
+  (let ((i (string-find hay pat pos)))
+    (if (fx< i 0) acc (count-sub hay pat (fx+ i (len pat)) (fx+ acc 1)))))
+
+;; Simulates PTX ex2.approx.f32 for finite/NaN inputs to validate emitted sigmoid PTX.
+(def- sim-ex2-f32 ((x f64)) -> f64
+  (cond
+    ((not (f64= x x)) x)
+    ((f64> x 127.99) (f64/ 1.0 0.0))
+    ((f64< x -150.0) 0.0)
+    (t (mp/pow 2.0 x))))
+
+;; Simulates PTX rcp.approx.f32 (rcp(+Inf) = 0.0, rcp(NaN) = NaN).
+(def- sim-rcp-f32 ((x f64)) -> f64
+  (cond
+    ((not (f64= x x)) x)
+    ((not (f64= (f64- x x) 0.0)) 0.0)
+    (t (f64/ 1.0 x))))
+
+;; Evaluates emitted PTX emit-sigmoid-f10 instructions on scalar score s (exact PTX max/min NaN-drop semantics).
+(def- eval-sig-insns ((ls (list str)) (s f64) (f10 f64)) -> f64
+  (if (null ls) f10
+    (let* ((ln (s/trim (car ls)))
+           (nf10 (cond
+                   ((s/contains ln "mul.rn.f32 %f10, %s0, 0fBFB8AA3B") (f64* s -1.4426950408889634))
+                   ((s/contains ln "max.f32 %f10, %f10, 0fC2FC0000")
+                    (if (or (not (f64= f10 f10)) (f64< f10 -126.0)) -126.0 f10))
+                   ((s/contains ln "min.f32 %f10, %f10, 0f42B00000")
+                    (if (or (not (f64= f10 f10)) (f64> f10 88.0)) 88.0 f10))
+                   ((s/contains ln "ex2.approx.f32 %f10, %f10") (sim-ex2-f32 f10))
+                   ((s/contains ln "add.rn.f32 %f10, %f10, 0f3F800000") (f64+ f10 1.0))
+                   ((s/contains ln "rcp.approx.f32 %f10, %f10") (sim-rcp-f32 f10))
+                   (t f10))))
+      (eval-sig-insns (cdr ls) s nf10))))
+
+;; Extracts the first emitted sigmoid block from HSTU forward PTX and evaluates it on s.
+(def- eval-hstu-sig-ptx ((ptx str) (s f64)) -> f64
+  (let* ((i0 (string-find ptx "mul.rn.f32 %f10, %s0, 0fBFB8AA3B;" 0))
+         (_ok0 (assert-true "sig-start" (fx>= i0 0)))
+         (i1 (string-find ptx "rcp.approx.f32 %f10, %f10;" i0))
+         (_ok1 (assert-true "sig-end" (fx>= i1 0)))
+         (blk (sub ptx i0 (fx+ i1 26))))
+    (eval-sig-insns (s/split-lines blk) s 0.0)))
+
+;; Verifies emitted PTX sigmoid semantics, dead-SiLU elimination in bwd_dq, and conditional seq_lens/rab align guards.
+(def- check-ptx-semantics! () -> bool
+  (let* ((pfwd (hs/hstu-fwd-ptx 'bf16 32))
+         (pdq (hs/hstu-bwd-dq-ptx 'bf16 32))
+         (pdkv (hs/hstu-bwd-dkv-ptx 'bf16 32))
+         (s-neg30 (eval-hstu-sig-ptx pfwd -1e30))
+         (s-neg38 (eval-hstu-sig-ptx pfwd -1e38))
+         (s-zero (eval-hstu-sig-ptx pfwd 0.0))
+         (s-pos100 (eval-hstu-sig-ptx pfwd 100.0))
+         (s-nan (eval-hstu-sig-ptx pfwd (f64/ 0.0 0.0))))
+    (assert-true "sig(-1e30)==0" (f64= (f64* -1e30 s-neg30) 0.0))
+    (assert-true "sig(-1e38)==0" (f64= (f64* -1e38 s-neg38) 0.0))
+    (assert-true "sig(0)==0.5" (f64< (f64-abs (f64- s-zero 0.5)) 1e-6))
+    (assert-true "sig(100)==1.0" (f64= s-pos100 1.0))
+    (assert-true "sig(NaN) is NaN" (not (f64= s-nan s-nan)))
+    ;; bwd_dq only needs SiLU'(S) (16 ex2 ops), never dead forward SiLU(S) (would be 32).
+    (assert-true "bwd_dq 16 ex2 (no dead SiLU)" (fx= (count-sub pdq "ex2.approx.f32" 0 0) 16))
+    (assert-true "bwd_dkv 32 ex2 (A + dS)" (fx= (count-sub pdkv "ex2.approx.f32" 0 0) 32))
+    ;; seq_lens and rab 4B alignment checks must be gated by %p27 (has_seqlens!=0 / rab_mode!=0).
+    (assert-true "fwd sl align gated" (s/contains pfwd "and.b64 %rd38, %rd3, 3;\n  setp.ne.u64 %p29, %rd38, 0;\n  and.pred %p29, %p29, %p27;"))
+    (assert-true "fwd rab align gated" (s/contains pfwd "and.b64 %rd38, %rd4, 3;\n  setp.ne.u64 %p29, %rd38, 0;\n  and.pred %p29, %p29, %p27;"))
+    (assert-true "dq sl align gated" (s/contains pdq "and.b64 %rd38, %rd4, 3;\n  setp.ne.u64 %p29, %rd38, 0;\n  and.pred %p29, %p29, %p27;"))
+    (assert-true "fwd sl align under has_seqlens"
+                 (let ((g14 (string-find pfwd "setp.ne.u32 %p27, %r14, 0;" 0)) (g15 (string-find pfwd "setp.ne.u32 %p27, %r15, 0;" 0))
+                       (a3 (string-find pfwd "and.b64 %rd38, %rd3, 3;" 0)))
+                   (and (fx>= g14 0) (fx> a3 g14) (fx< a3 g15))))
+    (assert-true "fwd rab align under rab_mode"
+                 (fx> (string-find pfwd "and.b64 %rd38, %rd4, 3;" 0) (string-find pfwd "setp.ne.u32 %p27, %r15, 0;" 0)))
+    (assert-true "dkv rab align gated" (s/contains pdkv "and.b64 %rd38, %rd5, 3;\n  setp.ne.u64 %p29, %rd38, 0;\n  and.pred %p29, %p29, %p27;"))
+    t))
+
+;; Locates ptxas via PTXAS_BIN, PATH, or standard CUDA locations.
+(def- find-ptxas () -> str (!io !fs-ro !exec !try)
+  (let* ((envp (sh/getenv-or "PTXAS_BIN" ""))
+         (p0 (sh/which "ptxas")))
+    (cond
+      ((and (fx> (len envp) 0) (sh/exec-p envp)) envp)
+      ((and (not (null p0)) (sh/exec-p (str p0))) (str p0))
+      ((sh/exec-p "/usr/local/cuda-12.8/bin/ptxas") "/usr/local/cuda-12.8/bin/ptxas")
+      ((sh/exec-p "/usr/local/cuda/bin/ptxas") "/usr/local/cuda/bin/ptxas")
+      (t ""))))
+
+;; Compiles every HSTU kernel in ks for target arch via ptxas -v, asserting 0 stack/spill/warn.
+(def- ptxas-sweep-hstu! ((ptxas str) (dir str) (arch str) (ks (list hs/HstuKSpec)) (acc i64)) -> i64 (!io !fs !exec)
+  (if (null ks) acc
+    (let* ((k (car ks)) (nm (hs/hstukspec-name k))
+           (p (cat dir "/" arch "_" nm ".ptx")) (o (cat dir "/" arch "_" nm ".cubin"))
+           (_w (write-file p (hs/hstukspec-ptx k)))
+           (r (sh/exec-cmd (list ptxas "-v" (cat "--gpu-name=" arch) p "-o" o) ""))
+           (comb (cat (at r 1) "\n" (at r 2))))
+      (assert-true (cat "ptxas rc [" arch "] " nm ": " comb) (fx= (at r 0) 0))
+      (assert-true (cat "ptxas warn [" arch "] " nm ": " comb) (fx= (count-sub comb "warning" 0 0) 0))
+      (assert-true (cat "ptxas 0-stack/0-spill [" arch "] " nm ": " comb)
+                   (fx= (count-sub comb "0 bytes stack frame, 0 bytes spill stores, 0 bytes spill loads" 0 0) 1))
+      (ptxas-sweep-hstu! ptxas dir arch (cdr ks) (fx+ acc 1)))))
+
+;; Compiles all 18 HSTU kernels across sm_80/86/90/100 (72 compiles) when ptxas is available.
+(def- test-cpu-ptxas! () -> bool (!io !fs !fs-ro !exec !try)
+  (let ((ptxas (find-ptxas)))
+    (if (equal ptxas "")
+      (progn (print "[SKIP] m33 ptxas gate: ptxas not found") t)
+      (sh/with-temp-dir "m33_hstu_ptxas"
+        (lambda ((dir str))
+          (let* ((k80 (hs/hstu-all-kernels-for "sm_80"))
+                 (k90 (hs/hstu-all-kernels-for "sm_90"))
+                 (c1 (ptxas-sweep-hstu! ptxas dir "sm_80" k80 0))
+                 (c2 (ptxas-sweep-hstu! ptxas dir "sm_86" k80 c1))
+                 (c3 (ptxas-sweep-hstu! ptxas dir "sm_90" k90 c2))
+                 (tot (ptxas-sweep-hstu! ptxas dir "sm_100" k90 c3)))
+            (assert-true "72 hstu compiles" (fx= tot 72))
+            t))))))
+
 (def- test-cpu-pure! () -> bool (!try)
   (let* ((k80 (hs/hstu-all-kernels-for "sm_80"))
          (k90 (hs/hstu-all-kernels-for "sm_90")))
@@ -168,11 +285,23 @@
     (assert-true "cfg-ok" (hs/hstu-cfg-ok-p (hs/make-hstucfg 'bf16 4 2 64 64 t t 'per-head 0.125 0.015625)))
     (assert-true "cfg-bad-d" (not (hs/hstu-cfg-ok-p (hs/make-hstucfg 'bf16 4 2 64 48 t nil 'none 0.125 0.015625))))
     (assert-true "cfg-bad-scale" (not (hs/hstu-cfg-ok-p (hs/make-hstucfg 'bf16 4 2 64 64 t nil 'none 0.0 0.015625))))
+    (assert-true "cfg-bad-rab-ovf" (not (hs/hstu-cfg-ok-p (hs/make-hstucfg 'bf16 1 2 65535 32 t nil 'per-head 0.125 0.015625))))
+    (assert-true "cfg-ok-rab-edge" (hs/hstu-cfg-ok-p (hs/make-hstucfg 'bf16 1 1 65535 32 t nil 'per-head 0.125 0.015625)))
+    (assert-true "cfg-bad-scale-under" (not (hs/hstu-cfg-ok-p (hs/make-hstucfg 'bf16 1 1 32 32 t nil 'none 1e-50 0.5))))
+    (assert-true "cfg-bad-scale-over" (not (hs/hstu-cfg-ok-p (hs/make-hstucfg 'bf16 1 1 32 32 t nil 'none 3.4028235677973366e38 0.5))))
+    (assert-true "cfg-bad-alpha-under" (not (hs/hstu-cfg-ok-p (hs/make-hstucfg 'bf16 1 1 32 32 t nil 'none 0.5 1e-50))))
+    (assert-true "cfg-bad-alpha-over" (not (hs/hstu-cfg-ok-p (hs/make-hstucfg 'bf16 1 1 32 32 t nil 'none 0.5 1e39))))
+    (assert-true "cfg-bad-rab-2^32" (not (hs/hstu-cfg-ok-p (hs/make-hstucfg 'bf16 1 4 32768 32 t nil 'per-head 0.125 0.5))))
+    (assert-true "cfg-ok-rab-shared-2^32" (hs/hstu-cfg-ok-p (hs/make-hstucfg 'bf16 1 4 32768 32 t nil 'shared 0.125 0.5)))
+    (assert-true "cfg-bad-scale-2^-150" (not (hs/hstu-cfg-ok-p (hs/make-hstucfg 'bf16 1 1 32 32 t nil 'none 7.006492321624085e-46 0.5))))
+    (assert-true "cfg-ok-scale-2^-149" (hs/hstu-cfg-ok-p (hs/make-hstucfg 'bf16 1 1 32 32 t nil 'none 1.401298464324817e-45 0.5)))
+    (assert-true "cfg-ok-f32-max" (hs/hstu-cfg-ok-p (hs/make-hstucfg 'bf16 1 1 32 32 t nil 'none 3.4028234663852886e38 1e-44)))
     (assert-raises "bad-arch" (lambda () (hs/hstu-fwd-ptx-for "sm_75" 'bf16 64)))
     (assert-raises "bad-dt" (lambda () (hs/hstu-fwd-ptx-for "sm_80" 'f32 64)))
     (assert-raises "bad-cfg" (lambda () (hs/hstu-fwd-plan-build (hs/make-hstucfg 'bf16 0 2 32 64 t nil 'none 0.1 0.1) (map) (map))))
     (check-no-bra-uni k80)
-    (check-no-bra-uni k90)))
+    (check-no-bra-uni k90)
+    (check-ptx-semantics!)))
 
 (def- check-live-cell! ((sess rt/RtSession) (lbl str) (dt sym) (b i64) (h i64) (l i64) (d i64)
                         (causal bool) (has-sl bool) (rm sym) (sl-list (list i64)) (tol f64)) -> bool (!io !fs !net !try)
@@ -243,8 +372,9 @@
     (print "HSTU_TRAP_719_PASS")
     t))
 
-(def main () -> i64 (!io !fs !net !exec !try)
+(def main () -> i64 (!io !fs !fs-ro !net !exec !try)
   (test-cpu-pure!)
+  (test-cpu-ptxas!)
   (if (not (equal (sh/getenv-or "ALIEN_HSTU_CUDA_TEST" "0") "1"))
     (progn (print "M33_CUDA_RECSYS_HSTU_CPU_PASS") 0)
     (let* ((bin (sh/getenv-or "ALIEN_ML_RT_BIN" "ext/ml/build/alien-ml-rt"))
