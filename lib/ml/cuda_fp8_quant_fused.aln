@@ -131,8 +131,10 @@
 
   ;; Deterministic partial-reduction block count S in [1, 256] for per-tensor amax.
   (def fp8-amax-splits ((n i64)) -> i64
-    (let ((s (ceil-div n 2048)))
-      (cond ((fx< s 1) 1) ((fx> s 256) 256) (t s))))
+    (cond
+      ((fx<= n 0) 1)
+      ((fx>= n 524288) 256)
+      (t (fxshr (fx+ n 2047) 11))))
 
   ;; Grid (gx gy gz) for fp8-amax-s1: (S, 1, 1).
   (def fp8-amax-s1-grid ((n i64)) -> (list i64)
@@ -141,8 +143,8 @@
   ;; Grid (gx gy gz) for 1D vectorized fp8-quant-tensor (capped at 65535 grid-strided CTAs).
   (def fp8-quant-1d-grid ((sdt sym) (n i64)) -> (list i64)
     (let* ((vw (if (eq sdt 'f32) 4 8))
-           (g0 (ceil-div n (fx* 256 vw)))
-           (gx (cond ((fx< g0 1) 1) ((fx> g0 65535) 65535) (t g0))))
+           (g0 (if (fx>= n (fx* 16776960 vw)) 65535 (ceil-div n (fx* 256 vw))))
+           (gx (if (fx< g0 1) 1 g0)))
       (list gx 1 1)))
 
   ;; Grid (gx gy gz) for 64x64 tiled transpose/dual kernels: (ceil(K/64), ceil(M/64), 1).
@@ -216,10 +218,10 @@
           (cat "  setp.ne.u32 %p1, %r30, " dreg "; or.pred %p0, %p0, %p1;")))
 
   (def- chk-grid-ceil ((axis str) (dreg str) (tile i64)) -> (list str)
-    (list (cat "  add.u32 %r31, " dreg ", " (str (fx- tile 1)) ";")
-          (cat "  div.u32 %r31, %r31, " (str tile) ";")
-          (cat "  mov.u32 %r30, %nctaid." axis ";")
-          "  setp.ne.u32 %p1, %r30, %r31; or.pred %p0, %p0, %p1;"))
+    (list (if (fx= tile 64)
+            (cat "  sub.u32 %r31, " dreg ", 1; shr.u32 %r31, %r31, 6; add.u32 %r31, %r31, 1;")
+            (cat "  sub.u32 %r31, " dreg ", 1; div.u32 %r31, %r31, " (str tile) "; add.u32 %r31, %r31, 1;"))
+          (cat "  mov.u32 %r30, %nctaid." axis "; setp.ne.u32 %p1, %r30, %r31; or.pred %p0, %p0, %p1;")))
 
   (def- chk-grid-pos-cap ((axis str)) -> (list str)
     (list (cat "  mov.u32 %r30, %nctaid." axis ";")
@@ -241,6 +243,11 @@
   ;; Reject non-positive, +Inf, or NaN f32 register into %p0 (leu/geu catch NaN!).
   (def- chk-pos-finite-f32 ((freg str)) -> (list str)
     (list (cat "  setp.leu.f32 %p1, " freg ", 0f00000000; or.pred %p0, %p0, %p1;")
+          (cat "  setp.geu.f32 %p1, " freg ", 0f7f800000; or.pred %p0, %p0, %p1;")))
+
+  ;; Reject eps < 1e-30 (0f0da24260), +Inf, or NaN f32 register into %p0 (matches host pos-finite-f32-p).
+  (def- chk-eps-f32 ((freg str)) -> (list str)
+    (list (cat "  setp.ltu.f32 %p1, " freg ", 0f0da24260; or.pred %p0, %p0, %p1;")
           (cat "  setp.geu.f32 %p1, " freg ", 0f7f800000; or.pred %p0, %p0, %p1;")))
 
   ;; Unpack 1 packed bf16x2/f16x2 .b32 register into 2 f32 registers (flo, fhi).
@@ -300,11 +307,9 @@
         (cat "  add.u32 %r54, %r54, " rbias "; add.u32 %r54, %r54, %r50;")
         (cat "  shr.u32 %r54, %r54, " mshift ";")
         (cat "  min.u32 %r54, %r54, " max-q ";")
-        ;; Select: subnormal -> %r53, >= max -> max-q, NaN -> 127
-        "  selp.u32 %r54, %r53, %r54, %p16;"
-        (cat "  selp.u32 %r54, " max-q ", %r54, %p15;")
-        "  selp.u32 %r54, 127, %r54, %p14;"
-        (cat "  or.b32 " dst ", %r51, %r54;"))))
+        ;; Select: subnormal -> %r53, >= max -> max-q, canonical NaN -> 0x7F (matches sm_90 HW), else sign-OR
+        (cat "  selp.u32 %r54, %r53, %r54, %p16; selp.u32 %r54, " max-q ", %r54, %p15;")
+        (cat "  selp.u32 " dst ", 127, %r54, %p14; @!%p14 or.b32 " dst ", " dst ", %r51;"))))
 
   ;; Convert 1 f32 -> low byte of u32 dst (sm_90 native cvt.rn.satfinite OR sm_80 IEEE software).
   (def- f32-to-fp8-1 ((arch str) (fmt sym) (dst str) (fsrc str)) -> (list str)
@@ -458,7 +463,7 @@
               (cat "  cvt.u64.u32 %rd20, %r9; shl.b64 %rd20, %rd20, " (str esh) "; add.u64 %rd20, %rd0, %rd20;"))
         (ld-scalar-f32 sdt "%f10" "%rd20")
         (amax-acc "%f0" "%f10")
-        (list "  add.u32 %r9, %r9, %r10; bra L_AM_SLP;"
+        (list "  add.u32 %r9, %r9, %r10; setp.lt.u32 %p6, %r9, %r10; @%p6 bra L_AM_RED; bra L_AM_SLP;"
               "L_AM_RED:")
         (cta-max-256 "sm_m")
         (list "  setp.eq.u32 %p2, %r0, 0; @!%p2 bra L_AM_END;"
@@ -494,7 +499,7 @@
       (list "  setp.eq.u32 %p1, %r6, 0; or.pred %p0, %p0, %p1;"
             "  setp.gt.u32 %p1, %r6, 256; or.pred %p0, %p0, %p1;")
       (chk-pos-finite-f32 "%f4")
-      (chk-pos-finite-f32 "%f5")
+      (chk-eps-f32 "%f5")
       (chk-grid-exact "x" "1") (chk-grid-exact "y" "1") (chk-grid-exact "z" "1")
       (list "  cvt.u64.u32 %rd36, %r6;") (chk-len "%rd10" "%rd36")
       (list "  mov.u64 %rd36, 1;")
@@ -514,8 +519,8 @@
             "  setp.eq.f32 %p4, %f0, %f0; and.pred %p3, %p3, %p4;"
             "  selp.f32 %f6, %f0, %f4, %p3;"
             "  max.f32 %f6, %f6, %f5;"
-            "  div.rn.f32 %f7, %f4, %f6; min.f32 %f7, %f7, 0f7f7fffff;"
-            "  div.rn.f32 %f8, %f6, %f4;"
+            "  div.rn.f32 %f7, %f4, %f6; max.f32 %f7, %f7, 0f00800000; min.f32 %f7, %f7, 0f7f7fffff;"
+            "  div.rn.f32 %f8, 0f3f800000, %f7;"
             "  st.global.f32 [%rd2], %f7;"
             "  st.global.f32 [%rd3], %f8;"
             "L_S2_END:"
@@ -647,7 +652,7 @@
         (list "  setp.eq.u32 %p1, %r6, 0; or.pred %p0, %p0, %p1;"
               "  setp.gt.u32 %p1, %r6, 65535; or.pred %p0, %p0, %p1;"
               "  setp.eq.u32 %p1, %r7, 0; or.pred %p0, %p0, %p1;")
-        (chk-pos-finite-f32 "%f4") (chk-pos-finite-f32 "%f5")
+        (chk-pos-finite-f32 "%f4") (chk-eps-f32 "%f5")
         (chk-grid-exact "x" "%r6") (chk-grid-exact "y" "1") (chk-grid-exact "z" "1")
         (chk-prod-u32 "%r6" "%r7") (chk-len "%rd10" "%rd36") (chk-len "%rd11" "%rd36")
         (list "  cvt.u64.u32 %rd36, %r6;") (chk-len "%rd12" "%rd36")
@@ -688,13 +693,13 @@
               (cat "  cvt.u64.u32 %rd20, %r9; shl.b64 %rd20, %rd20, " (str esh) "; add.u64 %rd20, %rd22, %rd20;"))
         (ld-scalar-f32 sdt "%f10" "%rd20")
         (amax-acc "%f0" "%f10")
-        (list "  add.u32 %r9, %r9, 256; bra L_RW_A_S;"
+        (list "  add.u32 %r9, %r9, 256; setp.lt.u32 %p6, %r9, 256; @%p6 bra L_RW_RED; bra L_RW_A_S;"
               "L_RW_RED:")
         (cta-max-256 "sm_m")
-        ;; Compute scale (%f30, clamped <= FLT_MAX) and inv_scale (%f31); lane 0 writes inv_scale_out[m]
+        ;; Compute scale (%f30, clamped [FLT_MIN, FLT_MAX]) and inv_scale (%f31 = 1/scale); lane 0 writes inv_scale_out[m]
         (list "  setp.ltu.f32 %p3, %f0, 0f7f800000; setp.eq.f32 %p6, %f0, %f0; and.pred %p3, %p3, %p6;"
               "  selp.f32 %f6, %f0, %f4, %p3; max.f32 %f6, %f6, %f5;"
-              "  div.rn.f32 %f30, %f4, %f6; min.f32 %f30, %f30, 0f7f7fffff; div.rn.f32 %f31, %f6, %f4;"
+              "  div.rn.f32 %f30, %f4, %f6; max.f32 %f30, %f30, 0f00800000; min.f32 %f30, %f30, 0f7f7fffff; div.rn.f32 %f31, 0f3f800000, %f30;"
               "  setp.eq.u32 %p2, %r0, 0;"
               "  cvt.u64.u32 %rd20, %r1; shl.b64 %rd20, %rd20, 2; add.u64 %rd20, %rd2, %rd20;"
               "  @%p2 st.global.f32 [%rd20], %f31;"
@@ -737,7 +742,7 @@
         (f32-to-fp8-1 arch fdt "%r59" "%f10")
         (list "  cvt.u64.u32 %rd21, %r9; add.u64 %rd21, %rd23, %rd21;"
               "  st.global.u8 [%rd21], %r59;"
-              "  add.u32 %r9, %r9, 256; bra L_RW_Q_S;"
+              "  add.u32 %r9, %r9, 256; setp.lt.u32 %p6, %r9, 256; @%p6 bra L_RW_END; bra L_RW_Q_S;"
               "L_RW_END:"
               "  ret;" "}"))))
 
