@@ -540,7 +540,7 @@
 
 ;; Forbidden module patterns for T0 (`embedded-min`): forbids all `os_fs_*`, `os_access_profiles`, UI, crypto, actors.
 (def- forbidden-t0 () -> (list str)
-  (list "os_access_cert" "os_access_profiles" "os_fs_*" "os_net*" "os_vfs*" "os_ref*"
+  (list "os_access_cert" "os_access_profiles" "os_fs_*" "os_hal_flash_ej" "os_net*" "os_vfs*" "os_ref*"
         "os_ui*" "os_host" "os_service" "browser*" "touch*" "raster*" "db*" "web*" "crypto*" "acr*"))
 
 ;; Strict allowlist for T1 (`embedded-io`): only core FS, access/profiles, `os_sys`, `result`, and `str`.
@@ -550,7 +550,7 @@
 
 ;; Forbidden module patterns for T1 (`embedded-io`): allows `os_access_profiles` (0 crypto/UI/actors), forbids higher tiers.
 (def- forbidden-t1 () -> (list str)
-  (list "os_access_cert" "os_fs_query" "os_fs_sync" "os_fs_crypto*" "os_fs_service" "os_fs_compat"
+  (list "os_access_cert" "os_fs_query" "os_fs_sync" "os_fs_crypto*" "os_fs_service" "os_fs_compat" "os_fs_flash_hal"
         "os_dev*" "os_boot*" "os_hal*" "os_net*" "os_vfs*" "os_ref*" "os_ui*" "os_host" "os_service"
         "browser*" "touch*" "raster*" "db*" "web*" "crypto*" "acr*"))
 
@@ -565,7 +565,7 @@
 
 ;; Forbidden module patterns for T1-Enc (`embedded-io-enc`): inherits ALL plain T1 headless exclusions, allowing only `os_fs_crypto`/`crypto*`.
 (def- forbidden-t1-enc () -> (list str)
-  (list "os_access_cert" "os_fs_query" "os_fs_sync" "os_fs_service" "os_fs_compat"
+  (list "os_access_cert" "os_fs_query" "os_fs_sync" "os_fs_service" "os_fs_compat" "os_fs_flash_hal"
         "os_dev*" "os_boot*" "os_hal*" "os_net*" "os_vfs*" "os_ref*" "os_ui*" "os_host" "os_service"
         "browser*" "touch*" "raster*" "db*" "web*" "acr*"))
 
@@ -1590,6 +1590,7 @@
              (p-t1-ui (sh/path-join tmp "probe_t1_ui.aln"))
              (p-enc-ui (sh/path-join tmp "probe_t1enc_ui.aln"))
              (p-enc-vfs (sh/path-join tmp "probe_t1enc_vfs.aln"))
+             (p-flash (sh/path-join tmp "probe_raw_flash.aln"))
              (p-mid (sh/path-join tmp "probe_mid.aln"))
              (p-2hop (sh/path-join tmp "probe_entry.aln"))
              (p-dot (sh/path-join tmp "probe_dotted.aln"))
@@ -1600,6 +1601,7 @@
                         (sh/write-atomic p-t1-ui "(import os_fs_core)\n(import os_ui_cert)\n" 420)
                         (sh/write-atomic p-enc-ui "(import os_fs_core)\n(import os_ui_access)\n" 420)
                         (sh/write-atomic p-enc-vfs "(import os_fs_core)\n(import os_vfs)\n" 420)
+                        (sh/write-atomic p-flash "(import os_fs_flash_hal)\n" 420)
                         (sh/write-atomic p-mid "(module probe_mid (import crypto) (def- x () -> i64 0))\n" 420)
                         (sh/write-atomic p-2hop "(import probe_mid)\n" 420)
                         (sh/write-atomic p-dot "(import db.backup_enc)\n" 420)
@@ -1611,6 +1613,9 @@
              (ok (probe-expect-violation root p-t1-ui (forbidden-t1) "os_ui_cert" "T1+os_ui_cert" ok))
              (ok (probe-expect-violation root p-enc-ui (forbidden-t1-enc) "os_ui_access" "T1-Enc+os_ui_access" ok))
              (ok (probe-expect-violation root p-enc-vfs (forbidden-t1-enc) "os_vfs" "T1-Enc+os_vfs" ok))
+             (ok (probe-expect-violation root p-flash (forbidden-t0) "os_hal_flash_ej" "T0+raw flash" ok))
+             (ok (probe-expect-violation root p-flash (forbidden-t1) "os_fs_flash_hal" "T1+raw flash" ok))
+             (ok (probe-expect-violation root p-flash (forbidden-t1-enc) "os_fs_flash_hal" "T1-Enc+raw flash" ok))
              (ok (probe-expect-violation root p-2hop (forbidden-t1) "crypto" "2-hop(probe_entry->probe_mid->crypto)" ok))
              (r-dot (file-import-closure root p-dot))
              (ok (chk (res/ok-p r-dot)
@@ -1621,7 +1626,7 @@
              (ok (probe-expect-violation root p-dot (forbidden-t1) "crypto" "dotted(db.backup_enc->crypto)" ok))
              (r-miss (file-import-closure root p-miss))
              (ok (chk (res/err-p r-miss) "unresolved import no_such_mod_xyz MUST fail closed" ok))
-             (base-passed (if ok 9 0))
+             (base-passed (if ok 12 0))
              (ok (test-shadowing-and-mock-root root tmp ok))
              (sh-passed (if ok 5 0))
              (r-sp (test-self-symlink-and-profile-probes root tmp ok))
@@ -2022,9 +2027,10 @@
         (vec all-ok (or (not all-ok) mode-chg (at p1 1) (at p2 1) (at p3 1))
              (or (at p1 2) (at p2 2) (at p3 2)))))))))
 
-;; True iff `tgt` is one of the Section 7.2 AlienFS Makefile targets.
+;; True iff `tgt` is a whitelisted AlienFS target, including the hardware conformance runner.
 (def- mk-alienfs-target-p ((tgt str)) -> bool ()
-  (or (equal tgt "test-alienfs") (equal tgt "test-alienfs-modularity")
+  (or (equal tgt "test-alienfs") (equal tgt "test-alienfs-hw-storage") (equal tgt "test-alienfs-hw-storage-release")
+      (equal tgt "test-alienfs-modularity")
       (equal tgt "test-alienfs-extensions") (equal tgt "verify-alienfs")
       (equal tgt "bench-alienfs")))
 
@@ -2295,7 +2301,7 @@
 
 ;; Project a `Makefile` line-by-line into either its non-AlienFS remainder (`keep-af=nil`) or its Section 7.2
 ;; AlienFS slice (`keep-af=t`): ONLY `ALIENFS_*` variables, `ifdef ALIENFS_* ... else ... endif` blocks containing
-;; solely `ALIENFS_*`/`export ALIENFS_*` lines, the 5 Section 7.2 AlienFS target blocks, and un-commented AlienFS
+;; solely `ALIENFS_*`/`export ALIENFS_*` lines, whitelisted AlienFS target blocks, and un-commented AlienFS
 ;; tokens on `.PHONY`/`check`/`verify` lines belong to the AlienFS slice.
 (def- mk-project-lines-loop ((lines (list str)) (cur-tgt str) (in-af-if bool) (in-cont bool) (seen-goal bool) (def-depth i64) (after-af bool) (keep-af bool) (acc (list str))) -> (list str)
   ()

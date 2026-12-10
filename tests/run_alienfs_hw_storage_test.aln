@@ -1,0 +1,1242 @@
+#!/usr/bin/env alien-run
+;; AlienFS hardware storage: offline journal, witness conformance, writable NOR/NAND lifecycle and recovery.
+(import result :as res)
+(import str :as s)
+(import sh :as sh)
+(import crypto :as c)
+(import crypto_safe :as cs)
+(import os_boot_codec :as bc)
+(import os_keystore_be :as ksbe)
+(import os_keystore :as ks)
+(import os_keystore_sim :as kssim)
+(import os_access :as acc)
+(import os_fs_wire :as fs)
+(import os_fs_log :as fsl)
+(import os_fs_store :as fss)
+(import os_fs_core :as fsc)
+(import os_fs_crypto_aosk :as aosk)
+(import os_hal_types :as ht)
+(import os_hal_sim_flash :as sf)
+(import os_hal_flash_ej :as ej)
+(import os_fs_flash_hal :as raw)
+
+;; Number of failed assertions, with enough context to locate a failed fixture.
+(def- checks ((group str) (xs (list (pair str bool))) (failed i64)) -> i64 !io
+  (cond ((null xs) failed)
+        ((cdr (car xs)) (checks group (cdr xs) failed))
+        (t (progn (print-err (cat "[FAIL] " group ": " (car (car xs))))
+             (checks group (cdr xs) (fx+ failed 1))))))
+
+;; Return a binary fixture from its checked-in literal hexadecimal spelling.
+(def- hex ((x str)) -> str (res/ok-val (c/hex-decode x)))
+
+;; The Appendix C store identity pins both the AOSB and authenticated AOSK fixtures.
+(def- uuid () -> str (sub (c/sha256 "AOSW1-DEMO-STORE-UUID-V1") 0 16))
+
+;; Metadata is encoded by AlienFS, not by a separate test-only codec.
+(def- superblock () -> str
+  (fs/os-fs-encode-superblock (fs/make-superblock 1 3 1 0 0 16384 86016 16384 16384 4096 1 (uuid) 16384 1)))
+
+;; The appendix KEK is only a public deterministic test fixture.
+(def- table-key () -> cs/GcmSiv256Key
+  (res/ok-val (cs/gcm-siv256-key (c/sha256 "AOSW1-DEMO-KEK-TBL-V1"))))
+
+;; Sign a real catalogue. A different allocation high water can change exact bytes at equal generation.
+(def- keytable ((gen i64) (hwm i64)) -> str
+  (let* ((r (aosk/os-fs-crypto-sign-keytable (table-key) (uuid) (fs/make-keyslottable 1 gen 1 hwm nil nil "")))
+         (b (cdr (res/ok-val r))))
+    (cat b (s/repeat (bytes-byte 255) (fx- 4096 (len b))))))
+
+;; Supply landed AOSK verification at the boundary to the strict companion.
+(def- verify-table ((b str)) -> (res/Result (res/Option str) str)
+  (let ((r (aosk/os-fs-crypto-verify-keytable-raw (table-key) (uuid) b)))
+    (cond ((eq (car r) 'torn) (res/Ok (res/None)))
+          ((res/err-p (cdr r)) (res/Err "ERR_CORRUPT"))
+          (t (res/Ok (res/Some (cdr (res/ok-val (cdr r)))))))))
+
+;; Bind all 21 unused log blocks, not just the next append block.
+(def- empty-descs ((b i64)) -> (list raw/FlashDesc)
+  (if (fx= b 25) nil (cons (raw/make-flashdesc b 4 0 4096) (empty-descs (fx+ b 1)))))
+
+;; Both fixtures are at erase generation one, with identity mapping.
+(def- fixture-map () -> (vec (pair i64 i64)) (vec (cons 0 1) (cons 1 1) (cons 2 1) (cons 3 1)))
+
+;; Verify lengths, full commitments, and semantic hashes from the actual codecs.
+(def- witness-tests () -> i64 !io
+  (let* ((sb (superblock)) (k (keytable 1 0)) (shash (c/sha256 sb)) (khash (c/sha256 k))
+         (e0 (raw/make-flashevidence 25 4096 1 40 nil (empty-descs 0) nil (fixture-map)))
+         (genesis (res/ok-val (raw/flash-genesis-decision sb k)))
+         (s0 (raw/make-flashsemantic 1 nil (res/None) genesis))
+         (w0 (raw/make-flashwitness (raw/make-flashpin 1 (ej/make-ejepoch 1 61 65) 1 1) e0 s0))
+         (dig (list (raw/make-flashdigest 0 0 100 shash) (raw/make-flashdigest 1 0 100 shash)
+                    (raw/make-flashdigest 2 0 4096 khash) (raw/make-flashdigest 3 0 4096 khash)))
+         (des (cons (raw/make-flashdesc 0 4 100 4096) (cons (raw/make-flashdesc 1 4 100 4096) (empty-descs 4))))
+         (slots (list (raw/make-flashslot 1 0 2 0) (raw/make-flashslot 1 1 2 0)
+                      (raw/make-flashslot 2 2 2 0) (raw/make-flashslot 2 3 2 0)))
+         (pin (raw/make-flashpin 1 (ej/make-ejepoch 1 66 78) 1 1))
+         (probe (raw/flash-classify-aosk nil nil nil nil k verify-table))
+         (sources (res/ok-val (raw/flash-select-aosk probe probe)))
+         (sem (raw/make-flashsemantic 2 (list (raw/make-flashrow 0 0 1) (raw/make-flashrow 1 0 1))
+                 (res/Some sources) (raw/flash-clean-empty-decision)))
+         (e1 (raw/make-flashevidence 25 4096 1 40 dig des slots (fixture-map)))
+         (w1 (raw/make-flashwitness pin e1 sem))
+         (h0 (raw/flash-witness-hash w0 526)) (h1 (raw/flash-witness-hash w1 694)))
+    (fx+ (checks "AOSW1" (list
+      (cons "526-byte genesis witness" (and (fx= (raw/flash-witness-size e0) 526)
+        (equal h0 (res/Ok (hex "ef3fa009940032517759e1b342c88eafac785785d059f969d5c8e0cbc629f690")))))
+      (cons "694-byte Row 2 witness" (and (fx= (raw/flash-witness-size e1) 694)
+        (equal h1 (res/Ok (hex "9425c14841ae05a7fe76c353390662b11d4a8d6d85b61283291b27c18b2a4022")))))
+      (cons "genesis semantic hash" (equal (raw/flash-semantic-hash s0 (map))
+        (res/Ok (hex "1b55f4a76d59d5dfb864da24ff5fd41abd755ba5438de5b331975879572b8a91"))))
+      (cons "ordinary semantic hash" (equal (raw/flash-semantic-hash sem (put (put (put (put (map) 0 2) 65536 2) 131072 2) 196608 2))
+        (res/Ok (hex "b4fdd1f541c74d38b15b92627e23f40746c00a6f2e159dc2b9d87d44c4e29833"))))
+      (cons "signed profile size limit" (res/err-p (raw/flash-witness-hash w1 693)))
+      (cons "ordinary Row 1 and Row 4 fail closed" (and (equal (raw/flash-row-check 1) (res/Err "ERR_CORRUPT"))
+                                                        (equal (raw/flash-row-check 4) (res/Err "ERR_CORRUPT"))))
+      (cons "only no-anchor, no-content, no-reset genesis" (and (res/ok-p (raw/flash-genesis-policy t nil nil nil))
+        (res/err-p (raw/flash-genesis-policy nil nil nil nil)) (res/err-p (raw/flash-genesis-policy t t nil nil))
+        (res/err-p (raw/flash-genesis-policy t nil t nil)) (res/err-p (raw/flash-genesis-policy t nil nil t))))) 0)
+      (witness-mutations pin sem genesis e1 dig des slots h1))))
+
+;; Rebuild the envelope with one changed observation and no authority side effects.
+(def- witness-change ((p raw/FlashPin) (sm raw/FlashSemantic) (di (list raw/FlashDigest)) (ds (list raw/FlashDesc))
+                     (sl (list raw/FlashSlot)) (m (vec (pair i64 i64)))) -> (res/Result str str)
+  (raw/flash-witness-hash (raw/make-flashwitness p (raw/make-flashevidence 25 4096 1 40 di ds sl m) sm) 800))
+
+;; Pin canonical coverage, overlap, class order and the complete independent slot list.
+(def- witness-mutations ((p raw/FlashPin) (sm raw/FlashSemantic) (genesis raw/FlashDecision)
+                        (e raw/FlashEvidence) (di (list raw/FlashDigest))
+                        (ds (list raw/FlashDesc)) (sl (list raw/FlashSlot)) (ref (res/Result str str))) -> i64 !io
+  (let* ((m (fixture-map))
+         (h (lambda ((pi raw/FlashPin) (d (list raw/FlashDigest)) (c0 (list raw/FlashDesc)) (q (list raw/FlashSlot))
+                     (m0 (vec (pair i64 i64)))) -> (res/Result str str) (witness-change pi sm d c0 q m0)))
+         (bad (cons (raw/make-flashdesc 0 4 99 4096) (cdr ds)))
+         (dup (cons (car sl) (cons (raw/make-flashslot 1 0 3 0) (cdr sl))))
+         (extra (cons (car sl) (cons (raw/make-flashslot 1 0 3 1) (cdr sl)))))
+    (checks "witness negatives" (list
+      (cons "map is bound" (not (equal ref (h p di ds sl (put m 1 (cons 1 2))))))
+      (cons "token is bound" (not (equal ref (h (raw/make-flashpin 2 (ej/make-ejepoch 1 66 78) 1 1) di ds sl m))))
+      (cons "epoch is bound" (not (equal ref (h (raw/make-flashpin 1 (ej/make-ejepoch 1 66 79) 1 1) di ds sl m))))
+      (cons "anchor version is bound" (not (equal ref (h (raw/make-flashpin 1 (ej/make-ejepoch 1 66 78) 2 1) di ds sl m))))
+      (cons "anchor unavailable" (equal (h (raw/make-flashpin 1 (ej/make-ejepoch 1 66 78) 1 3) di ds sl m) (res/Err "ERR_STALE")))
+      (cons "digest and descriptor overlap" (res/err-p (h p di bad sl m)))
+      (cons "digest and descriptor order" (and (res/err-p (h p (reverse di) ds sl m)) (res/err-p (h p di (reverse ds) sl m))))
+      (cons "missing coverage" (res/err-p (h p di (cdr ds) sl m)))
+      (cons "duplicate indexed slot" (res/err-p (h p di ds dup m)))
+      (cons "semantic-equivalent slot addition changes enclosing witness"
+        (let ((r (h p di ds extra m))) (and (res/ok-p r) (not (equal ref r)))))
+      (cons "pending and torn can independently cover the same bytes"
+        (res/ok-p (h p di (append (list (car ds) (at ds 1)
+                                      (raw/make-flashdesc 4 1 0 4096) (raw/make-flashdesc 4 2 10 11)) (empty-descs 5)) sl m)))
+      (cons "valid metadata slots cannot be physically blank" (res/err-p (h p nil (empty-descs 0) sl m)))
+      (cons "genesis needs full blank certification" (res/err-p (raw/flash-witness-hash
+        (raw/make-flashwitness p e (raw/make-flashsemantic 1 nil (res/None) genesis)) 800)))) 0)))
+
+;; NOR lane strides are 32 B; NAND slots use the full 2 KiB page.
+(def- page ((nand bool)) -> i64 (if nand 2048 32))
+
+;; Keep signed store and reserved-pool offsets disjoint, preserving fixture-relative addressing.
+(def- geom ((nand bool)) -> ej/EjGeometry
+  (if nand (ej/make-ejgeometry 25 31 64 2048 4 4 2048 "fixture-media-01" 0 4194304 6291456 1024)
+    (ej/make-ejgeometry 25 25 4096 1 4 4 32 "fixture-media-01" 0 102400 167936 2048)))
+
+;; Canonical fresh checkpoint with four initial metadata DONE generations.
+(def- snapshot ((nand bool) (seq i64) (seg i64)) -> ej/EjRecord
+  (let* ((eb (if nand 131072 4096)) (n (if nand 31 25)) (pu (if nand 2048 1))
+         (so (if nand 4194304 102400)) (u (fx/ eb pu)))
+    (ej/make-ejrecord 2 seq seg 0 0
+      (cat (bytes-u32 25) (bytes-u32 n) (bytes-u32 u) (bytes-u32 4) (ej/ej-le 4 2)
+           (ej/ej-le (fxmod (fx+ seg 3) 4) 2) (ej/ej-le 65535 2) (ej/ej-le 0 2)
+           "fixture-journal1" "fixture-media-01" (bytes-u64 0) (bytes-u64 (fx* eb n))
+           (bytes-u64 so) (bytes-u64 (fx* 16 eb))
+           (bytes-u32 1) (bytes-u32 1) (bytes-u32 1) (bytes-u32 1) (s/repeat (bytes-byte 0) 69)))))
+
+;; Leave physical room for power-cut fixtures which insert invalid or missing copies.
+(def- padded ((bytes str) (stride i64)) -> str
+  (let ((p (fxmod (len bytes) stride)))
+    (if (fx= p 0) bytes (cat bytes (s/repeat (bytes-byte 255) (fx- stride p))))))
+
+;; Encode one lane with natural program-unit padding and an optional damaged slot.
+(def- lane ((st i64) (xs (list ej/EjRecord)) (out str)) -> str
+  (if (null xs) out
+    (let* ((r (car xs)) (b (if (fx= (ej/ejrecord-kind r) 0) (s/repeat (bytes-byte 255) st) (padded (res/ok-val (ej/ej-encode-record r)) st))))
+      (lane st (cdr xs) (cat out b)))))
+
+;; The raw capture is sparse: erased bytes outside the supplied lane prefix read as FF.
+(def- capture ((base i64) (lb i64) (ls (map i64 str)) (off i64) (n i64)) -> (res/Result str str)
+  (let* ((rel (fx- off base))
+         (i (fx/ rel lb))
+         (pos (fxmod rel lb))
+         (b (get-or ls i "")))
+    (cond
+      ((or (fx< rel 0) (fx> (fx+ pos n) lb)) (res/Err "ERR_IO"))
+      ((fx>= pos (len b)) (res/Ok (s/repeat (bytes-byte 255) n)))
+      (t
+       (let* ((end (fx+ pos n)) (end1 (if (fx< end (len b)) end (len b))))
+         (res/Ok (cat (sub b pos end1) (s/repeat (bytes-byte 255) (fx- end end1)))))))))
+
+;; Open immutable captured lanes at a specific attachment and token.
+(def- replay ((nand bool) (ls (map i64 str))) -> (res/Result ej/EjReplay str)
+  (let ((base (if nand 4194304 102400)) (lb (if nand 262144 8192)))
+    (ej/ej-replay-pool (geom nand) 1 1 (lambda ((off i64) (n i64)) -> (res/Result str str) (capture base lb ls off n)))))
+
+;; A journal candidate enters selection only after START and CONFIRM.
+(def- handshake ((nand bool) (seq i64) (seg i64) (until i64)) -> (list ej/EjRecord)
+  (cons (snapshot nand seq seg) (handshake-tail seq seg 1 until)))
+
+;; Generate the chosen prefix through START, CONFIRM, ACTIVE, LIVE in order.
+(def- handshake-tail ((seq i64) (seg i64) (i i64) (last i64)) -> (list ej/EjRecord)
+  (if (fx> i last) nil (cons (ej/make-ejrecord (fx+ 9 i) (fx+ seq i) seg 0 0 "")
+                       (handshake-tail seq seg (fx+ i 1) last))))
+
+;; The first lane can have an extra valid terminal or a missing record after a cut.
+(def- from-pair ((nand bool) (as (list ej/EjRecord)) (bs (list ej/EjRecord))) -> (res/Result ej/EjReplay str)
+  (replay nand (put (put (map) 0 (lane (page nand) as "")) 1 (lane (page nand) bs ""))))
+
+;; Exercise both stride sizes without substituting an overwritable RAM filesystem.
+(def- replay-tests ((nand bool)) -> i64 !io
+  (let* ((h (handshake nand 61 0 4)) (r (ej/make-ejrecord 5 66 4 0 1 ""))
+         (v (ej/make-ejrecord 8 67 4 0 1 "")) (f (ej/make-ejrecord 7 67 4 0 1 ""))
+         (blank (ej/make-ejrecord 0 0 0 0 0 "")) (prefix (append h (list r)))
+         (open (from-pair nand prefix h)) (rs (from-pair nand (append prefix (list v)) prefix))
+         (closed (from-pair nand (append prefix (list f)) prefix))
+         (f-v (from-pair nand (append prefix (list f (ej/make-ejrecord 8 68 4 0 1 ""))) prefix))
+         (v-f (from-pair nand (append prefix (list v (ej/make-ejrecord 7 68 4 0 1 ""))) prefix))
+         (conflict (from-pair nand (append prefix (list v)) (append prefix (list f))))
+         (retries (from-pair nand (append prefix (list blank r r v)) (append prefix (list v))))
+         (four-copies (from-pair nand (append prefix (list r r r v)) (append prefix (list v))))
+         (e (ej/make-ejepoch 1 61 66)) (blk (if nand 131072 4096)))
+    (if (res/err-p open) (checks "base capture" (list (cons (res/err-err open) nil)) 0)
+     (fx+ (checks (if nand "NAND capture" "NOR capture") (list
+      (cons "single copy PROG is consumed" (and (res/ok-p open) (fx= (ej/ej-torn-count (res/ok-val open)) 1)
+        (not (ej/ej-blank-unit-p (res/ok-val open) 4 0 t t))))
+      (cons "untouched suffix needs clean ECC" (and (ej/ej-blank-unit-p (res/ok-val open) 4 1 t t)
+        (not (ej/ej-blank-unit-p (res/ok-val open) 4 1 t nil))))
+      (cons "single VERIFIED closes PROG" (and (res/ok-p rs) (fx= (ej/ej-torn-count (res/ok-val rs)) 0)))
+      (cons "FAILED closes PROG but damage persists" (and (fx= (ej/ej-torn-count (res/ok-val closed)) 1)
+                                                          (null (ej/ejreplay-open (res/ok-val closed)))))
+      (cons "second logical terminal rejected in either order" (and (res/err-p f-v) (res/err-p v-f)))
+      (cons "different verifying copies with equal sequence" (res/err-p conflict))
+      (cons "retry grouping across a damaged slot" (and (res/err-p retries)
+        (res/ok-p (from-pair nand (append prefix (list blank r v)) (append prefix (list v))))))
+      (cons "no more than three positions in a retry group" (res/err-p four-copies))
+      (cons "full epoch is required for map query" (and
+        (equal (ej/ej-map-query (res/ok-val open) 1 e) (res/Ok (fixture-map)))
+        (equal (ej/ej-map-query (res/ok-val open) 1 (ej/make-ejepoch 1 60 66)) (res/Err "ERR_STALE"))
+        (equal (ej/ej-map-query (res/ok-val open) 2 e) (res/Err "ERR_STALE"))))
+      (cons "crossing an erase boundary and zero length" (and
+        (equal (ej/ej-query-extent (res/ok-val open) 1 e (fx- (fx* 4 blk) 1) 2) (res/Ok (cons nil t)))
+        (equal (ej/ej-query-extent (res/ok-val open) 1 e (fx* 4 blk) 0) (res/Ok (cons nil nil)))
+        (equal (ej/ej-query-extent (res/ok-val open) 1 e (fx* 25 blk) 1) (res/Err "ERR_ARG"))))) 0)
+      (fx+ (recovery-tests nand h) (selection-tests nand h))))))
+
+;; Pack 28 exact damage entries; recovery of block zero must clear exactly one.
+(def- damage ((i i64) (seq i64)) -> (list ej/EjRecord)
+  (if (fx= i 28) nil
+    (let ((blk (if (fx= i 0) 0 5)) (start (if (fx= i 0) 0 (fx- i 1))))
+      (cons (ej/make-ejrecord 5 seq blk start (fx+ start 1) "")
+        (cons (ej/make-ejrecord 7 (fx+ seq 1) blk start (fx+ start 1) "") (damage (fx+ i 1) (fx+ seq 2)))))))
+
+;; Validate the map generation and count against real bytes representing INTENT and DONE copies.
+(def- recovery-tests ((nand bool) (h (list ej/EjRecord))) -> i64 !io
+  (let* ((pre (append h (damage 0 66) (list (ej/make-ejrecord 3 122 0 0 0 ""))))
+         (r0 (res/ok-val (from-pair nand pre pre))) (count (res/ok-val (raw/flash-pressure-pin r0)))
+         (done (if nand (list (ej/make-ejrecord 6 123 0 0 0 "") (ej/make-ejrecord 4 124 0 25 2 ""))
+                 (list (ej/make-ejrecord 4 123 0 0 2 ""))))
+         (r1 (res/ok-val (from-pair nand (append pre done) pre)))
+         (r2 (res/ok-val (from-pair nand (append pre done (list (ej/make-ejrecord 5 (if nand 125 124) 6 0 1 ""))) pre)))
+         (miss (from-pair nand (append pre (list (ej/make-ejrecord 4 123 0 1 2 ""))) pre))
+         (wrap (from-pair nand (append pre (list (ej/make-ejrecord 4 123 0 0 1 ""))) pre))
+         (eb (if nand 131072 4096)) (pu (if nand 2048 1)) (off (fx+ (fx* 7 eb) pu)))
+    (checks "pending erase" (list
+      (cons "independent pending and torn evidence" (equal (ej/ej-query-extent r0 1 (ej/ejreplay-epoch r0) 0 1) (res/Ok (cons t t))))
+      (cons "pre-recovery count 28 remains bound after DONE reducing live count to 27"
+        (and (raw/flash-pressure-reclaim-p count) (fx= (ej/ej-torn-count r1) 27)
+             (res/ok-p (raw/flash-pressure-check count r1)) (res/err-p (raw/flash-pressure-check count r2))))
+      (cons "count five actual blocks at a nonzero offset and admit by the live limit"
+        (and (equal (ej/ej-ordinary-program-blocks r0 off (fx* 4 eb)) (res/Err "ERR_LIMIT"))
+             (equal (ej/ej-ordinary-program-blocks r1 off (fx* 4 eb)) (res/Ok 5))
+             (equal (ej/ej-ordinary-program-blocks r1 off (fx* 5 eb)) (res/Err "ERR_ARG"))))
+      (cons "metadata mapping changes only on DONE" (and
+        (equal (ej/ej-map-query r0 1 (ej/ejreplay-epoch r0)) (res/Ok (fixture-map)))
+        (equal (ej/ej-map-query r1 1 (ej/ejreplay-epoch r1))
+                 (res/Ok (put (fixture-map) 0 (cons (if nand 25 0) 2))))
+        (not (ej/ej-blank-unit-p r0 0 0 t t)) (ej/ej-blank-unit-p r1 0 0 t t)))
+      (cons "duplicate mapping and wrong erase generation fail" (and (res/err-p miss) (res/err-p wrap)))) 0)))
+
+;; Replay does not choose a newer unstarted header, even when older damaged tails are visible.
+(def- selection-tests ((nand bool) (h (list ej/EjRecord))) -> i64 !io
+  (let* ((st (page nand)) (pool (put (map) 0 (lane st h "")))
+         (newer (lane st (handshake nand 90 1 1) ""))
+         (broken (lane st (append (handshake nand 90 1 4) (list (ej/make-ejrecord 5 96 4 0 1 ""))) ""))
+         (old (lane st (append (handshake nand 40 2 4) (list (ej/make-ejrecord 5 47 4 0 1 ""))) ""))
+         (snap (ej/ejrecord-payload (car h)))
+         (wrong (ej/make-ejrecord 2 61 0 0 0 (cat (bytes-u32 24) (sub snap 4 (len snap)))))
+         (r (replay nand (put (put pool 2 newer) 4 old))))
+    (checks "selection" (list
+      (cons "older and newer-unstarted exceptions" (and (res/ok-p r) (equal (ej/ejreplay-epoch (res/ok-val r)) (ej/make-ejepoch 1 61 65))))
+      (cons "no started journal" (res/err-p (replay nand (put (map) 2 newer))))
+      (cons "newer started invalid gap is terminal" (res/err-p (replay nand (put pool 2 broken))))
+      (cons "integrity-valid geometry mismatch in a mirrored snapshot is terminal"
+        (res/err-p (from-pair nand h (cons wrong (cdr h)))))
+      (cons "verified framed payload never opens forged append slots"
+        (or nand (let* ((inner (lane 32 (handshake-tail 90 1 1 4) ""))
+                        (frame (ej/make-ejrecord 2 99 1 0 0 inner))
+                        (outer (lane 32 (list (snapshot nil 90 1) frame) ""))
+                        (rr (replay nil (put pool 2 outer))))
+                   (and (res/ok-p rr) (equal (ej/ejreplay-epoch (res/ok-val rr)) (ej/make-ejepoch 1 61 65))))))) 0)))
+
+;; Authenticated pairs precede witness or anchor selection; canonical bytes end at CRC.
+(def- aosk-tests () -> i64 !io
+  (let* ((classify (lambda ((b str)) -> (res/Result raw/FlashKeyProbe str)
+                     (raw/flash-classify-aosk nil nil nil nil b verify-table)))
+         (real (keytable 1 0)) (a (classify real)) (b (classify (keytable 1 1)))
+         (c2 (classify (keytable 2 0))) (c3 (classify (keytable 3 0)))
+         (pair-ok (raw/flash-select-aosk a a)) (newer (raw/flash-select-aosk a c2))
+         (bad-body (cat (sub real 0 32) (bytes-byte (fxxor (byte real 32) 1)) (sub real 33 48)))
+         (bad-mac (cat bad-body (bytes-u32 (fs/os-fs-crc32c bad-body)) (sub real 52 4096)))
+         (pending (raw/flash-classify-aosk t nil nil nil bad-mac verify-table))
+         (torn (raw/flash-classify-aosk nil t nil nil bad-mac verify-table))
+         (ecc (raw/flash-classify-aosk nil nil t nil bad-mac verify-table)))
+    (checks "AOSK" (list
+      (cons "keep both identical sources" (and (res/ok-p pair-ok) (equal (raw/flashsources-mirrors (res/ok-val pair-ok)) (list 2 3))))
+      (cons "exact adjacent newer source" (and (res/ok-p newer) (equal (raw/flashsources-mirrors (res/ok-val newer)) (list 3))))
+      (cons "authenticated equal gen differing bytes" (and (res/ok-p b) (res/err-p (raw/flash-select-aosk a b))))
+      (cons "authenticated generation gap" (and (res/ok-p c3) (res/err-p (raw/flash-select-aosk a c3))))
+      (cons "no fallback on terminal MAC failure" (res/err-p (raw/flash-select-aosk a (classify bad-mac))))
+      (cons "pending, persisted torn, read ECC suppress authentication aliases" (and
+        (res/ok-p (raw/flash-select-aosk a pending)) (res/ok-p (raw/flash-select-aosk a torn)) (res/ok-p (raw/flash-select-aosk a ecc))
+        (fx= (raw/flashkeyprobe-class (res/ok-val pending)) 0) (fx= (raw/flashkeyprobe-class (res/ok-val torn)) 3)
+        (raw/flashkeyprobe-ecc (res/ok-val ecc))))
+      (cons "anchor digest hashes through tag, not CRC/padding"
+        (equal (raw/flash-aosk-anchor-digest (raw/flashsources-current (res/ok-val pair-ok))) (c/sha256 (sub real 0 48))))
+      (cons "pure anchor verdict distinguishes current, pending, rollback, unavailable" (and
+        (fx= (raw/flash-anchor-verdict t 8 (c/sha256 "cur") (c/sha256 "pend") 8 (c/sha256 "cur")) 0)
+        (fx= (raw/flash-anchor-verdict t 8 (c/sha256 "cur") (c/sha256 "pend") 9 (c/sha256 "pend")) 1)
+        (fx= (raw/flash-anchor-verdict t 8 (c/sha256 "cur") (c/sha256 "pend") 9 (c/sha256 "cur")) 2)
+        (fx= (raw/flash-anchor-verdict nil 8 "" "" 8 "") 3)))) 0)))
+
+;; Check the record envelope against literals and a monotone CRC-only tear alias.
+(def- record-tests () -> i64 !io
+  (let* ((i (res/ok-val (ej/ej-encode-record (ej/make-ejrecord 3 7 4 0 0 ""))))
+         (d (res/ok-val (ej/ej-encode-record (ej/make-ejrecord 4 8 0 0 1 ""))))
+         (a (res/ok-val (ej/ej-encode-record (ej/make-ejrecord 3 9 9236 0 0 ""))))
+         (b (res/ok-val (ej/ej-encode-record (ej/make-ejrecord 3 9 9757 0 0 ""))))
+         (fr (res/ok-val (ej/ej-encode-record (snapshot nil 61 2)))))
+    (checks "AOSEJ2 codec" (list
+      (cons "literal INTENT" (equal i (hex "414f534a0203000007000000000004000000000000000000000085ac68eccc00")))
+      (cons "literal DONE" (equal d (hex "414f534a02040000080000000000000000000000000001000000f7388a80d000")))
+      (cons "Berger rejects monotone CRC-only alias" (res/err-p (ej/ej-decode-record (cat (sub b 0 30) (sub a 30 32)))))
+      (cons "truncated and trailing snapshot bytes" (and (res/ok-p (ej/ej-decode-record fr))
+        (res/err-p (ej/ej-decode-record (sub fr 0 (fx- (len fr) 1)))) (res/err-p (ej/ej-decode-record (cat fr "x")))))) 0)))
+
+;; Parent issue, maintenance, device status and consent disposition remain separate.
+(def- failure-tests () -> i64 !io
+  (let* ((none (raw/make-flashmilestone nil nil nil)) (issued (raw/make-flashmilestone t nil nil))
+         (commit (raw/make-flashmilestone t t t)) (d (ht/DevErrClean "ERR_LIMIT" 0))
+         (we (raw/flash-project-failure (raw/FlashWear) d nil nil nil none none))
+         (limit (raw/flash-project-failure (raw/FlashValidation "ERR_LIMIT") d nil nil nil none none))
+         (ec (raw/flash-project-failure (raw/FlashEcc) (ht/DevErrClean "ERR_DEV_FAULT" 3) nil nil nil none none))
+         (io (raw/flash-project-failure (raw/FlashIo) (ht/DevErrIndeterminate "ERR_DEV_FAULT" 0) nil nil nil none issued))
+         (unknown (raw/flash-project-failure (raw/FlashIo) (ht/DevErrIndeterminate "ERR_DEV_FAULT" 0) nil nil nil none none))
+         (post (raw/flash-project-failure (raw/FlashIo) (ht/DevErrIndeterminate "ERR_DEV_FAULT" 0) t nil nil commit none))
+         (reset (raw/flash-project-failure (raw/FlashRefused) (ht/DevErrReset "ERR_RO" 0) nil t nil none none)))
+    (checks "failure projection" (list
+      (cons "wear and clean limit are distinct" (and (raw/flashfailure-halt we) (not (raw/flashfailure-halt limit))
+        (equal (raw/flash-write-error we) "ERR_NOT_ISSUED: ERR_FLASH_WEAR")))
+      (cons "read ECC preserves legacy context without latching" (and (equal (raw/flash-read-error (raw/FlashEcc)) "ERR_ECC: ERR_FLASH_ECC")
+        (not (raw/flashfailure-halt ec))))
+      (cons "indeterminate maintenance doesn't issue parent" (and (fx= (raw/flashfailure-kind io) 3) (raw/flashfailure-halt io)
+        (equal (raw/flashfailure-parent io) none) (equal (raw/flashfailure-maintenance io) issued)))
+      (cons "unproven issue cannot be reported as a clean refusal" (and (fx= (raw/flashfailure-kind unknown) 3)
+        (equal (raw/flash-write-error unknown) "ERR_IO") (equal (raw/flash-read-error (raw/FlashIo)) "ERR_IO: raw-flash transport failure")))
+      (cons "after parent commit is committed repair" (and (fx= (raw/flashfailure-kind post) 2) (raw/flashfailure-spent post)
+        (equal (raw/flash-write-error post) "ERR_IO")))
+      (cons "reset and sticky read-only latch" (and (raw/flashfailure-halt reset) (raw/flashfailure-spent reset)
+        (fx= (ht/dev-outcome-tag (raw/flashfailure-device reset)) 2) (equal (raw/flashfailure-token reset) "ERR_FLASH_RO")))) 0)))
+
+;; Qualified writable part: NOR flags 44 or NAND flags 48 with the signed media ID (flags/ro override for negatives).
+(def- chip ((nand bool) (flags i64) (ro bool)) -> ht/FlashChip
+  (let ((c (sf/sim-flash-make-chip (if nand (sf/sim-flash-nand 8388608 131072 2048 "") (sf/sim-flash-nor-3b 262144 "")))))
+    (ht/make-flashchip (if nand 2 1) (ht/flashchip-jedec-id c) (if nand 8388608 262144) (if nand 131072 4096)
+      (if nand 2048 1) (if nand 2048 256) 3 nil (if (fx> flags 0) flags (if nand 48 44)) (ht/flashchip-ecc c)
+      (ht/flashchip-max-read-us c) "fixture-media-01" ro (ht/flashchip-id-begin c) (ht/flashchip-read-begin c)
+      (ht/flashchip-step c))))
+
+;; Trusted AOSB codec projection supplied to the device-derived scan.
+(def- view-sb ((b str)) -> (res/Option raw/FlashSbView)
+  (let ((r (fs/os-fs-decode-superblock b)))
+    (if (res/err-p r) (res/None)
+      (let ((sb (res/ok-val r)))
+        (res/Some (raw/make-flashsbview (fs/superblock-sb-seq sb) (fx= (fxand (fs/superblock-flags sb) 2) 2)
+                    (fs/superblock-log-start sb) (fs/superblock-ring-head sb) (fs/superblock-ring-tail sb)
+                    (fs/superblock-durable-seq sb) (fs/superblock-ckpt-seq sb) 0 (c/sha256 "")
+                    (fs/superblock-erase-block-size sb) (fs/superblock-prog-unit sb) (fs/superblock-ring-cap sb)
+                    (fs/superblock-key-epoch sb) (fs/superblock-store-uuid sb)))))))
+
+;; Boundary codecs: landed AOSB decoder and AOSK verifier.
+(def- codecs () -> raw/FlashCodecs (raw/make-flashcodecs view-sb verify-table))
+
+;; AOSB image in the admitted geometry of the medium with an explicit committed-log summary.
+(def- sb-log ((nand bool) (enc bool) (seq i64) (durable i64) (head i64)) -> str
+  (let* ((eb (if nand 131072 4096)) (ls (fx* 4 eb)))
+    (fs/os-fs-encode-superblock (fs/make-superblock 1 (if enc 3 1) seq durable 0 ls (fx* 21 eb) (fx+ ls head) ls eb 1 (uuid)
+                                  16384 (if nand 2048 1)))))
+
+;; Plaintext or encrypted AOSB image at sequence seq with an empty committed log.
+(def- sb-img ((nand bool) (enc bool) (seq i64)) -> str (sb-log nand enc seq 0 0))
+
+;; Harness fault description, converted to the executor's inert probe seam when installed.
+(struct TFault (kind str) (after i64) (blk i64) (step bool) (ecc (map i64 i64)) (wear i64) (seg-wear i64) (gen i64)
+  (more (list TFault)))
+
+;; Op-indexed trigger firing at op-count == after on blk (-1 any).
+(def- mkf ((k str) (after i64) (b i64)) -> TFault (make-tfault k after b nil (map) 0 0 -1 nil))
+
+;; Step-indexed trigger firing at step-count == after (every append, page and lane boundary).
+(def- mkfs ((k str) (after i64) (b i64)) -> TFault (make-tfault k after b t (map) 0 0 -1 nil))
+
+;; No fault.
+(def- nof () -> TFault (mkf "" -1 -1))
+
+;; Report ECC class c on logical block b (only from session generation gen onwards when gen >= 0).
+(def- with-ecc ((f TFault) (b i64) (c i64)) -> TFault (tfault-with-ecc f (put (tfault-ecc f) b c)))
+
+;; Lower the per-block erase limit.
+(def- with-wear ((f TFault) (l i64)) -> TFault (tfault-with-wear f l))
+
+;; Lower the per-segment erase limit.
+(def- with-seg-wear ((f TFault) (l i64)) -> TFault (tfault-with-seg-wear f l))
+
+;; Fire g as well as f.
+(def- also ((f TFault) (g TFault)) -> TFault (tfault-with-more f (cons g (tfault-more f))))
+
+;; Evaluate a fault description for one probe query.
+(def- probe-hit ((f TFault) (k str) (b i64) (op i64) (st i64) (g i64)) -> i64
+  (cond
+    ((equal k "ecc") (if (fx>= g (tfault-gen f)) (get-or (tfault-ecc f) b 0) 0))
+    ((equal k "wear-limit") (tfault-wear f))
+    ((equal k "seg-wear-limit") (tfault-seg-wear f))
+    ((and (equal k (tfault-kind f)) (fx= (if (tfault-step f) st op) (tfault-after f))
+          (or (fx< (tfault-blk f) 0) (fx= (tfault-blk f) b))) 1)
+    (t (probe-any (tfault-more f) k b op st g))))
+
+;; First nonzero answer among the extra faults.
+(def- probe-any ((xs (list TFault)) (k str) (b i64) (op i64) (st i64) (g i64)) -> i64
+  (if (null xs) 0 (let ((v (probe-hit (car xs) k b op st g))) (if (fx> v 0) v (probe-any (cdr xs) k b op st g)))))
+
+;; The probe closure installed into the executor.
+(def- probe-of ((f TFault)) -> (fn (str i64 i64 i64 i64) i64)
+  (lambda ((k str) (b i64) (op i64) (st i64) (g i64)) -> i64 (probe-hit f k b op st g)))
+
+;; Install a harness fault on the session's executor (simulator seam only).
+(def- flt ((d raw/FlashDevice) (f TFault)) -> raw/FlashDevice (raw/flash-dev-sim-probe d (probe-of f)))
+
+;; Install a harness fault directly on an executor.
+(def- eflt ((e ej/EjExec) (f TFault)) -> ej/EjExec (ej/ej-exec-set-probe e (probe-of f)))
+
+;; Deterministic sealed supervisor token over a binding (stands in for the signed supervisor).
+(def- seal ((b str)) -> str (c/sha256 (cat "AOS-SUPERVISOR-SEAL" b)))
+
+;; Signed profile with the fixture supervisor verifier.
+(def- prof ((anc bool) (ri bool) (bs bool) (sc bool)) -> raw/FlashAnchorProfile
+  (raw/make-flashanchorprofile anc ri bs sc (uuid) 1 (lambda ((b str) (tk str)) -> bool (equal tk (seal b)))))
+
+;; Signed no-anchor profile with no boot content.
+(def- noanc () -> raw/FlashAnchorProfile (prof nil nil nil nil))
+
+;; Authorized FORMAT of a qualified part in geometry g.
+(def- fmt-geom ((nand bool) (g ej/EjGeometry)) -> raw/FlashDevice
+  (res/ok-val (raw/flash-dev-format (chip nand 0 nil) g "fixture-journal1" 100 (noanc)
+                (seal (raw/flash-format-binding g "fixture-journal1" (noanc))))))
+
+;; Freshly provisioned qualified device.
+(def- fresh ((nand bool)) -> raw/FlashDevice (fmt-geom nand (geom nand)))
+
+;; True iff the session's executor drives NAND.
+(def- nand-p ((d raw/FlashDevice)) -> bool (not (ej/ejexec-nor-mode (raw/flashdevice-exec d))))
+
+;; Genesis image plan (encrypted adds the signed empty AOSK generation one).
+(def- gplan ((nand bool) (enc bool)) -> raw/FlashGenesisPlan
+  (raw/make-flashgenesisplan (sb-img nand enc 1) (if enc (keytable 1 0) "") (uuid)))
+
+;; Drive the one-use genesis writer to completion or first failure.
+(def- run-plan ((d raw/FlashDevice)) -> (pair raw/FlashDevice (res/Result i64 raw/FlashFailure))
+  (let ((r (raw/flash-genesis-write-next d)))
+    (if (or (res/err-p (cdr r)) (fx= (res/ok-val (cdr r)) 0)) r (run-plan (car r)))))
+
+;; Phase 1 of authorized genesis for plan p with a supervisor that seals exactly this binding.
+(def- genesis-p1 ((d raw/FlashDevice) (p raw/FlashGenesisPlan) (pr raw/FlashAnchorProfile))
+    -> (pair raw/FlashDevice (res/Result raw/FlashPendingHandle raw/FlashFailure))
+  (let* ((ro (raw/flash-open-ro d)) (d1 (car ro)) (tok (car (res/ok-val (cdr ro)))) (ep (cdr (res/ok-val (cdr ro))))
+         (dec (raw/flash-genesis-decision (raw/flashgenesisplan-aosb p) (raw/flashgenesisplan-aosk p)))
+         (w (if (res/ok-p dec) (raw/flash-genesis-witness d1 tok ep (res/ok-val dec) 1) (res/Err "x"))))
+    (raw/flash-promote-genesis d1 pr tok ep (if (res/ok-p w) (res/ok-val w) "") p
+      (seal (raw/flash-genesis-binding d1 tok ep p pr)) (codecs))))
+
+;; Phase 1 + phase 2 of authorized genesis.
+(def- genesis-pub ((d raw/FlashDevice) (enc bool) (pr raw/FlashAnchorProfile))
+    -> (pair raw/FlashDevice (res/Result bool raw/FlashFailure))
+  (let ((g1 (genesis-p1 d (gplan (nand-p d) enc) pr)))
+    (if (res/err-p (cdr g1)) (cons (car g1) (res/Err (res/err-err (cdr g1))))
+      (let ((h (res/ok-val (cdr g1))))
+        (raw/flash-publish-authority (car g1) (raw/flashpendinghandle-token h) (raw/flashpendinghandle-epoch h))))))
+
+;; Complete genesis; afterwards a fresh inspection is required.
+(def- genesis ((d raw/FlashDevice) (enc bool)) -> raw/FlashDevice
+  (let ((g (genesis-pub d enc (noanc)))) (if (res/err-p (cdr g)) (car g) (car (run-plan (car g))))))
+
+;; Unused anchor snapshot and reconcile hooks for no-anchor profiles.
+(def- snap0 () -> raw/FlashAnchorSnapshot (raw/make-flashanchorsnapshot nil 0 "" "" nil))
+
+;; No-anchor typed mount requesting write authority.
+(def- mount-rw ((d raw/FlashDevice)) -> (pair raw/FlashDevice (res/Result raw/FlashMountOk raw/FlashFailure))
+  (let ((m (raw/flash-typed-mount d (noanc) (snap0) 0
+             (lambda ((h i64) (su str) (g i64) (dg str)) -> (pair i64 raw/FlashReconcileStep)
+               (cons h (raw/make-flashreconcilestep nil nil nil "ERR_STATE")))
+             (lambda ((su str) (g i64) (dg str)) -> str "") (codecs) t)))
+    (cons (car m) (cdr (cdr m)))))
+
+;; Mount mode of a successful typed mount, or -1.
+(def- mode-of ((m (pair raw/FlashDevice (res/Result raw/FlashMountOk raw/FlashFailure)))) -> i64
+  (if (res/ok-p (cdr m)) (raw/flashmountok-mode (res/ok-val (cdr m))) -1))
+
+;; Plaintext genesis followed by ordinary typed promotion.
+(def- rw-dev ((nand bool)) -> raw/FlashDevice (car (mount-rw (genesis (fresh nand) nil))))
+
+;; Failure token of a session step.
+(def- (tok-of a) ((r (pair raw/FlashDevice (res/Result a raw/FlashFailure)))) -> str
+  (if (res/ok-p (cdr r)) "" (raw/flashfailure-token (res/err-err (cdr r)))))
+
+;; Pending/torn evidence of [off, off + n) under the session's current pin.
+(def- qx ((d raw/FlashDevice) (off i64) (n i64)) -> (pair bool bool)
+  (let ((p (raw/flash-dev-pin d))) (res/ok-val (cdr (raw/flash-cmd-query-extent d (car p) (cdr p) off n)))))
+
+;; Write n consecutive single-unit records starting at byte off.
+(def- write-n ((d raw/FlashDevice) (off i64) (pu i64) (i i64) (n i64)) -> (pair raw/FlashDevice (res/Result bool raw/FlashFailure))
+  (if (fx>= i n) (cons d (res/Ok t))
+    (let ((r (raw/flash-cmd-write d (fx+ off (fx* i pu)) (s/repeat "Q" pu))))
+      (if (res/err-p (cdr r)) r (write-n (car r) off pu (fx+ i 1) n)))))
+
+;; Repeat erase on logical block blk n times.
+(def- erase-loop ((d raw/FlashDevice) (blk i64) (n i64)) -> (pair raw/FlashDevice (res/Result ej/EjEraseInfo raw/FlashFailure))
+  (let ((r (raw/flash-cmd-erase d blk)))
+    (if (or (res/err-p (cdr r)) (fx<= n 1)) r (erase-loop (car r) blk (fx- n 1)))))
+
+;; Torn count of the session replay.
+(def- torn ((d raw/FlashDevice)) -> i64 (ej/ej-torn-count (raw/flash-dev-replay d)))
+
+;; Executor rotation on a session's executor; the session is reattached without authority.
+(def- rot ((d raw/FlashDevice) (f TFault)) -> (pair ej/EjExec (res/Result bool ej/EjOpErr))
+  (ej/ej-exec-rotate (eflt (raw/flashdevice-exec d) f) 0))
+
+;; Power-cut an executor and attach a fresh session to the replayed state.
+(def- cut-exec ((e ej/EjExec)) -> (res/Result raw/FlashDevice str)
+  (res/result-map (ej/ej-exec-power-cut e) raw/flash-dev-attach))
+
+;; Executor, wear, rotation, journal-capacity, authority and admission regressions.
+(def- writable-executor-tests ((nand bool)) -> i64 !io
+  (let* ((grp (if nand "writable NAND executor" "writable NOR executor"))
+         (eb (if nand 131072 4096)) (pu (if nand 2048 1)) (d0 (rw-dev nand))
+         (p1 (s/repeat "A" pu)) (p2 (s/repeat "B" pu))
+         (w1 (raw/flash-cmd-write d0 (fx* 4 eb) p1)) (rd1 (raw/flash-cmd-read (car w1) (fx* 4 eb) pu))
+         (dbl (raw/flash-cmd-write (car rd1) (fx* 4 eb) p2))
+         (w2 (raw/flash-cmd-write (car dbl) (fx+ (fx* 4 eb) pu) p2)) (d2 (car w2))
+         (bl-used (cdr (raw/flash-cmd-is-blank d2 (fx* 4 eb) pu)))
+         (bl-next (cdr (raw/flash-cmd-is-blank d2 (fx+ (fx* 4 eb) (fx* 2 pu)) pu)))
+         (el-next (cdr (raw/flash-cmd-is-erased-looking d2 (fx+ (fx* 4 eb) (fx* 2 pu)) pu)))
+         (em (raw/flash-cmd-erase d2 5))
+         (many (write-n d0 (fx* 6 eb) pu 0 (if nand 130 300)))
+         (many-cut (raw/flash-dev-power-cut (car many)))
+         (last-rd (if (res/ok-p many-cut) (cdr (raw/flash-cmd-read (res/ok-val many-cut) (fx+ (fx* 6 eb) (fx* (if nand 129 299) pu)) pu))
+                    (res/Err "cut")))
+         (ip (raw/flash-cmd-write (flt d0 (mkf "prog-after-resv" 0 6)) (fx* 6 eb) p1))
+         (ip-m (mount-rw (res/ok-val (raw/flash-dev-power-cut (car ip)))))
+         (ip-w (write-n (car ip-m) (fx* 7 eb) pu 0 (if nand 130 300)))
+         (wr (erase-loop (flt d0 (with-wear (nof) 2)) 8 2))
+         (unauth (raw/flash-cmd-write (genesis (fresh nand) nil) (fx* 4 eb) p1))
+         (arg (raw/flash-cmd-read d0 (fx* 30 eb) 1))
+         (stale (raw/flash-cmd-query-extent d0 (car (raw/flash-dev-pin d0)) (ej/make-ejepoch 1 1 1) 0 1))
+         (pin1 (raw/flash-dev-pin (car w1)))
+         (qs (raw/flash-quiesce (car w1))) (qs-w (raw/flash-cmd-write (car qs) (fx* 9 eb) p1))
+         (qs-pin (raw/flash-cmd-map-query (car qs) (car pin1) (cdr pin1)))
+         (ffl (raw/flash-cmd-flush (flt d0 (mkf "flush-fail" 0 -1)))) (qs-ff (raw/flash-quiesce (car ffl)))
+         (rt (rot d0 (with-seg-wear (nof) 1))) (rt-cut (cut-exec (car rt)))
+         (rt-m (mount-rw (flt (if (res/ok-p rt-cut) (res/ok-val rt-cut) (fresh nand)) (with-seg-wear (nof) 1))))
+         (q-ro (raw/flash-dev-format (chip nand 0 t) (geom nand) "fixture-journal1" 100 (noanc)
+                 (seal (raw/flash-format-binding (geom nand) "fixture-journal1" (noanc)))))
+         (q-fl (raw/flash-dev-format (chip nand 15 nil) (geom nand) "fixture-journal1" 100 (noanc)
+                 (seal (raw/flash-format-binding (geom nand) "fixture-journal1" (noanc)))))
+         (lat (ej/ej-exec-write (ej/ej-exec-latch (raw/flashdevice-exec d0)) (fx* 9 eb) p1 32))
+         (veto (raw/flash-cmd-write (flt d0 (mkf "ro-veto" 0 11)) (fx- (fx* 11 eb) pu) (s/repeat "V" (fx* 2 pu))))
+         (empty (raw/flash-cmd-write d0 -1 "")))
+    (fx+ (checks grp (list
+      (cons "clean write and exact readback" (and (res/ok-p (cdr w1)) (equal (cdr rd1) (res/Ok p1))))
+      (cons "once-programmed double-write rejected without halt" (and (res/err-p (cdr dbl)) (not (raw/flash-dev-halted (car dbl)))))
+      (cons "ascending second unit; blank cert vs erased-looking" (and (res/ok-p (cdr w2))
+        (equal bl-used (res/Ok nil)) (equal bl-next (res/Ok t)) (equal el-next (res/Ok t))))
+      (cons "in-place erase is a certified physical wipe"
+        (and (res/ok-p (cdr em)) (ej/ejeraseinfo-physical-wipe (res/ok-val (cdr em))) (not (ej/ejeraseinfo-remapped (res/ok-val (cdr em))))))
+      (cons "C1: sequential writes rotate the journal and survive cold replay"
+        (and (res/ok-p (cdr many)) (fx>= (ej/ejexec-rotations (raw/flashdevice-exec (car many))) 1) (equal last-rd (res/Ok (s/repeat "Q" pu)))))
+      (cons "C1: interrupted PROG stays torn across promotion rotation and later writes succeed"
+        (and (res/err-p (cdr ip)) (res/ok-p (cdr ip-m)) (fx>= (torn (car ip-m)) 1) (res/ok-p (cdr ip-w)) (fx>= (torn (car ip-w)) 1)))
+      (cons (if nand "H4: NAND wear remap reports a logical, not physical, wipe" "H4: NOR wear exhaustion latches ERR_FLASH_WEAR")
+        (if nand (and (res/ok-p (cdr wr)) (ej/ejeraseinfo-remapped (res/ok-val (cdr wr)))
+                      (not (ej/ejeraseinfo-physical-wipe (res/ok-val (cdr wr)))))
+          (and (equal (tok-of wr) "ERR_FLASH_WEAR") (raw/flash-dev-halted (car wr)))))
+      (cons "M7: write without published authority is clean ERR_PERM; argument errors stay ERR_ARG"
+        (and (equal (tok-of unauth) "ERR_PERM") (not (raw/flash-dev-halted (car unauth)))
+             (fx= (raw/flashfailure-kind (res/err-err (cdr unauth))) 1)
+             (equal (tok-of arg) "ERR_ARG") (not (raw/flash-dev-halted (car arg)))))
+      (cons "evidence queries enforce the caller pin; quiesce releases authority"
+        (and (equal (tok-of stale) "ERR_STALE") (res/ok-p (cdr qs)) (not (raw/flashdevice-rw-promoted (car qs)))
+             (equal (tok-of qs-w) "ERR_PERM")))
+      (cons "R2-S M4: quiesce invalidates the released pin and refuses an uncertain (flush-failed) shutdown"
+        (and (equal (tok-of qs-pin) "ERR_STALE") (res/err-p (cdr ffl)) (res/err-p (cdr qs-ff)) (raw/flash-dev-halted (car qs-ff))))
+      (cons "H5: a rotation that would leave fewer than four segments writes nothing, refuses and is rediscovered"
+        (and (res/err-p (cdr rt)) (equal (ej/ejoperr-token (res/err-err (cdr rt))) "ERR_FLASH_WEAR") (ej/ejexec-halted (car rt))
+             (res/ok-p rt-cut) (fx= (ej/ej-healthy-segments (raw/flash-dev-replay (res/ok-val rt-cut))) 4)
+             (equal (tok-of rt-m) "ERR_FLASH_WEAR")))
+      (cons "unqualified or read-only parts refused with ERR_KIND"
+        (and (equal q-ro (res/Err "ERR_KIND")) (equal q-fl (res/Err "ERR_KIND"))))
+      (cons "R2-S H5: the executor refuses a latched owner and a veto on any touched block at issue"
+        (and (res/err-p (cdr lat)) (equal (ej/ejoperr-token (res/err-err (cdr lat))) "ERR_FLASH_RO")
+             (equal (tok-of veto) "ERR_FLASH_RO")
+             (equal (cdr (raw/flash-cmd-is-blank d0 (fx- (fx* 11 eb) pu) pu)) (res/Ok t))))
+      (cons "R2-S L1: an empty write still validates its offset" (equal (tok-of empty) "ERR_ARG"))) 0)
+      (fx+ (format-resume-tests nand) (fx+ (power-cut-boundary-tests nand) (rotation-tests nand))))))
+
+;; M3: FORMAT provisioning is restartable and never repeats a DONE after a cut.
+(def- format-resume-tests ((nand bool)) -> i64 !io
+  (let* ((s0 (res/ok-val (ej/ej-exec-format-start (geom nand) (not nand) "fixture-journal1" 100 nil nil nil)))
+         (r1 (ej/ej-exec-format-resume (eflt s0 (mkf "format-cut" 0 7))))
+         (c1 (res/ok-val (ej/ej-exec-power-cut (car r1))))
+         (mid (fx= (ej/ejreplay-phase (ej/ejexec-replay c1)) 1))
+         (r2 (ej/ej-exec-format-resume c1)) (rp (ej/ejexec-replay (car r2)))
+         (mq (ej/ej-map-query rp (ej/ejreplay-token rp) (ej/ejreplay-epoch rp)))
+         (pa (prof t nil nil nil)) (fb (raw/flash-format-binding (geom nand) "fixture-journal1" (noanc)))
+         (f-anc (raw/flash-dev-format (chip nand 0 nil) (geom nand) "fixture-journal1" 100 pa (seal fb)))
+         (f-un (raw/flash-dev-format (chip nand 0 nil) (geom nand) "fixture-journal1" 100 (noanc) (seal "other"))))
+    (checks (if nand "NAND provisioning" "NOR provisioning") (list
+      (cons "cut during FORMAT leaves phase 1; resume reaches phase 0 with generations [1,1,1,1]"
+        (and (res/err-p (cdr r1)) mid (res/ok-p (cdr r2)) (fx= (ej/ejreplay-phase rp) 0)
+             (res/ok-p mq) (fx= (cdr (at (res/ok-val mq) 0)) 1) (fx= (cdr (at (res/ok-val mq) 3)) 1)))
+      (cons "R2-S H3: FORMAT requires the no-anchor policy and a sealed supervisor token"
+        (and (equal f-anc (res/Err "ERR_KIND")) (equal f-un (res/Err "ERR_PERM"))))) 0)))
+
+;; Smallest key of a nonempty set.
+(def- min-key ((ks (list i64)) (m i64)) -> i64
+  (if (null ks) m (min-key (cdr ks) (if (or (fx< m 0) (fx< (car ks) m)) (car ks) m))))
+
+;; R2-S C1: a second cut after a provisioning rotation's CONFIRM must leave a cold-replayable journal.
+(def- provisioning-cut-tests () -> i64 !io
+  (let* ((g (ej/make-ejgeometry 250 250 4096 1 4 4 32 "fixture-media-01" 0 1024000 1089536 2048))
+         (s0 (res/ok-val (ej/ej-exec-format-start g t "fixture-journal1" 100 nil nil nil)))
+         (r1 (ej/ej-exec-format-resume (eflt s0 (mkf "rotate-cut" 0 6))))
+         (c1 (ej/ej-exec-power-cut (car r1)))
+         (p1 (if (res/ok-p c1) (min-key (map-keys (ej/ejreplay-pending (ej/ejexec-replay (res/ok-val c1)))) -1) -1))
+         (r2 (if (res/ok-p c1) (ej/ej-exec-format-resume (eflt (res/ok-val c1) (mkf "format-cut" 0 (fx+ p1 1)))) (cons s0 (res/Ok t))))
+         (c2 (ej/ej-exec-power-cut (car r2)))
+         (r3 (if (res/ok-p c2) (ej/ej-exec-format-resume (res/ok-val c2)) (cons s0 (res/Err (ej/make-ejoperr 5 "cut" (ht/DevErrClean "x" 0) nil nil nil))))))
+    (checks "provisioning repeated cut" (list
+      (cons "rotation cut after CONFIRM selects the started, not writer-live, segment"
+        (and (res/err-p (cdr r1)) (res/ok-p c1) (fx= (ej/ejreplay-phase (ej/ejexec-replay (res/ok-val c1))) 1) (fx>= p1 200)
+             (not (ej/ejexec-live (res/ok-val c1)))))
+      (cons "resume rotates to a fresh writer-live journal before its first DONE; the second cut replays cold"
+        (and (res/err-p (cdr r2)) (res/ok-p c2) (not (has (ej/ejreplay-pending (ej/ejexec-replay (res/ok-val c2))) p1))))
+      (cons "provisioning then completes to phase 0" (and (res/ok-p (cdr r3)) (fx= (ej/ejreplay-phase (ej/ejexec-replay (car r3))) 0)))) 0)))
+
+;; Cut write (off, data) at step k of kind; recovery keeps block 4, and the target is all-or-nothing: whole bytes, or torn/blank.
+(def- cut-sweep ((d raw/FlashDevice) (kind str) (k i64) (n i64) (off i64) (data str) (eb i64) (pu i64) (fired i64)) -> i64
+  (if (fx>= k n) fired
+    (let* ((w (raw/flash-cmd-write (flt d (mkfs kind k -1)) off data))
+           (c (raw/flash-dev-power-cut (car w)))
+           (m (mount-rw (if (res/ok-p c) (res/ok-val c) (fresh nil))))
+           (rd (cdr (raw/flash-cmd-read (car m) off (len data))))
+           (frontier (or (equal rd (res/Ok data))
+                         (and (res/err-p (cdr w)) (or (cdr (qx (car m) off (len data)))
+                                                      (equal (cdr (raw/flash-cmd-is-blank (car m) off (len data))) (res/Ok t)))))))
+      (if (and (res/ok-p c) (res/ok-p (cdr m)) frontier
+               (equal (cdr (raw/flash-cmd-read (car m) (fx* 4 eb) pu)) (res/Ok (s/repeat "A" pu))))
+        (cut-sweep d kind (fx+ k 1) n off data eb pu (if (res/err-p (cdr w)) (fx+ fired 1) fired))
+        -1))))
+
+;; Cut a rotation at kind/index k on the base session; cold replay and remount must keep acked data.
+(def- rot-sweep ((d raw/FlashDevice) (kind str) (k i64) (n i64) (eb i64) (pu i64) (fired i64)) -> i64
+  (if (fx>= k n) fired
+    (let* ((r (rot d (mkf kind 0 (if (equal kind "rotate-cut") k -1)))) (c (cut-exec (car r)))
+           (m (mount-rw (if (res/ok-p c) (res/ok-val c) (fresh nil)))))
+      (if (and (res/ok-p c) (fx= (mode-of m) 1) (equal (cdr (raw/flash-cmd-read (car m) (fx* 4 eb) pu)) (res/Ok (s/repeat "A" pu))))
+        (rot-sweep d kind (fx+ k 1) n eb pu (if (res/err-p (cdr r)) (fx+ fired 1) fired))
+        -1))))
+
+;; Cut successive rotations at the given lane-write indices, power-cutting after each (ACTIVE-only, then CONFIRM-only).
+(def- protected-walk ((e ej/EjExec) (cuts (list i64))) -> (res/Result ej/EjExec str)
+  (if (null cuts) (res/Ok e)
+    (let ((c (ej/ej-exec-power-cut (car (ej/ej-exec-rotate (eflt e (mkf "rotate-cut" 0 (car cuts))) 0)))))
+      (if (res/err-p c) c (protected-walk (res/ok-val c) (cdr cuts))))))
+
+;; R2-N H5 / R2-S H6: stepwise rotation cuts, protected targets, retirement into the new snapshot, the exact floor.
+(def- rotation-tests ((nand bool)) -> i64 !io
+  (let* ((grp (if nand "NAND rotation" "NOR rotation")) (eb (if nand 131072 4096)) (pu (if nand 2048 1))
+         (base (car (raw/flash-cmd-write (rw-dev nand) (fx* 4 eb) (s/repeat "A" pu))))
+         (g5 (if nand (ej/make-ejgeometry 25 31 64 2048 4 5 2048 "fixture-media-01" 0 4194304 6815744 1280)
+               (ej/make-ejgeometry 25 25 4096 1 4 5 32 "fixture-media-01" 0 102400 262144 2560)))
+         (d5 (car (mount-rw (genesis (fmt-geom nand g5) nil)))) (k5 (ej/ejexec-seg (raw/flashdevice-exec d5)))
+         (r5 (rot d5 (mkf "retire-seg" 0 (fxmod (fx+ k5 1) 5)))) (c5 (cut-exec (car r5)))
+         (h5 (if (res/ok-p c5) (ej/ej-healthy-segments (raw/flash-dev-replay (res/ok-val c5))) 0))
+         (m5 (mount-rw (if (res/ok-p c5) (res/ok-val c5) d5)))
+         (w5 (raw/flash-cmd-write (car m5) (fx* 9 eb) (s/repeat "F" pu)))
+         (pd (res/ok-val (raw/flash-dev-power-cut (car (raw/flash-cmd-erase (flt (car w5) (mkf "erase-after-intent" 0 4)) 4)))))
+         (ro (raw/flash-open-ro pd)) (pm (raw/flash-accept (car ro) (noanc) (codecs)))
+         (hy (raw/flash-promote-rw (flt (car pm) (mkf "hygiene-fail" 0 -1)) (res/ok-val (cdr pm))
+               (raw/flashpermit-hash (res/ok-val (cdr pm)))))
+         (hc (raw/flash-dev-power-cut (car hy)))
+         (k0 (ej/ejexec-seg (raw/flashdevice-exec base)))
+         (pa (protected-walk (raw/flashdevice-exec base) (list 7 5 5)))
+         (pt (ej/ej-exec-rotate (res/ok-val pa) 0))
+         (mi (rot base (also (mkf "hygiene-fail" 0 k0) (mkf "lane0-torn" 0 k0)))))
+    (checks grp (list
+      (cons "rotate-after-erase and every lane write of the snapshot/START/CONFIRM/ACTIVE/LIVE handshake cut cleanly"
+        (and (fx= (rot-sweep base "rotate-after-erase" 0 1 eb pu 0) 1) (fx= (rot-sweep base "rotate-cut" 0 10 eb pu 0) 10)))
+      (cons "a retired candidate goes into the new snapshot and rotation succeeds at exactly four healthy segments"
+        (and (res/ok-p (cdr r5)) (res/ok-p c5) (fx= h5 4) (fx= (mode-of m5) 1) (res/ok-p (cdr w5))))
+      (cons "R2-N M3: hygiene retirement below four segments still finishes the reserved pending erase, then stays read-only"
+        (and (res/ok-p (cdr pm)) (equal (tok-of hy) "ERR_FLASH_RO") (raw/flash-dev-halted (car hy))
+             (fx= (raw/flashfailure-kind (res/err-err (cdr hy))) 3) (not (raw/flashdevice-rw-promoted (car hy)))
+             (res/ok-p hc) (not (car (qx (res/ok-val hc) (fx* 4 eb) pu)))
+             (fx= (ej/ej-healthy-segments (raw/flash-dev-replay (res/ok-val hc))) 3)))
+      (cons "R2-S H6: Step 1 skips the protected LIVE anchor M and the newer ACTIVE segment, taking the first unprotected one"
+        (and (res/ok-p pa) (res/ok-p (cdr pt)) (fx= (ej/ejexec-seg (car pt)) (fxmod (fx+ k0 2) 4))
+             (fx> (len (get-or (ej/ejexec-pool-lanes (car pt)) (fx* k0 2) "")) 0)
+             (res/ok-p (ej/ej-exec-power-cut (car pt)))))
+      (cons "R2-S M5: a lane cut in a maintenance-only RETIRE append issues maintenance, not the parent"
+        (and (res/err-p (cdr mi)) (not (ej/ejoperr-issued (res/err-err (cdr mi)))) (ej/ejoperr-maint-issued (res/err-err (cdr mi)))))) 0)))
+
+;; Fault injection at erase, program, AOSB, flush, veto, ECC, lane, page and recovery boundaries.
+(def- power-cut-boundary-tests ((nand bool)) -> i64 !io
+  (let* ((grp (if nand "NAND fault boundaries" "NOR fault boundaries"))
+         (eb (if nand 131072 4096)) (pu (if nand 2048 1)) (dat (s/repeat "Z" pu)) (base (rw-dev nand))
+         (r-ebi (raw/flash-cmd-erase (flt base (mkf "erase-before-intent" 0 4)) 4))
+         (r-eai (raw/flash-cmd-erase (flt base (mkf "erase-after-intent" 0 4)) 4))
+         (c-eai (res/ok-val (raw/flash-dev-power-cut (car r-eai)))) (q-eai (qx c-eai (fx* 4 eb) pu))
+         (m-eai (mount-rw c-eai))
+         (r-e1 (raw/flash-cmd-erase (flt base (mkf "erase-mid-e1-erased" 0 5)) 5))
+         (m-e1 (mount-rw (res/ok-val (raw/flash-dev-power-cut (car r-e1)))))
+         (bl-e1 (cdr (raw/flash-cmd-is-blank (car m-e1) (fx* 5 eb) eb)))
+         (r-emf (raw/flash-cmd-erase (flt (car (raw/flash-cmd-write base (fx* 5 eb) dat)) (mkf "erase-mid-fault" 0 5)) 5))
+         (m-emf (mount-rw (res/ok-val (raw/flash-dev-power-cut (car r-emf)))))
+         (r-ead (raw/flash-cmd-erase (flt base (mkf "erase-after-data" 0 5)) 5))
+         (q-ead (qx (res/ok-val (raw/flash-dev-power-cut (car r-ead))) (fx* 5 eb) pu))
+         (r-evf (raw/flash-cmd-erase (flt base (mkfs "erase-verify-fail" 2 9)) 9))
+         (r-eec (raw/flash-cmd-erase (flt base (with-ecc (nof) 9 3)) 9))
+         (r-pbr (raw/flash-cmd-write (flt base (mkf "prog-before-resv" 0 6)) (fx* 6 eb) dat))
+         (cut-torn (lambda ((k str)) -> bool
+                     (let* ((r (raw/flash-cmd-write (flt base (mkf k 0 6)) (fx* 6 eb) dat))
+                            (c (res/ok-val (raw/flash-dev-power-cut (car r)))))
+                       (and (res/err-p (cdr r)) (raw/flash-dev-halted (car r)) (cdr (qx c (fx* 6 eb) pu))))))
+         (r-af (raw/flash-cmd-write (flt base (mkf "aosb-flip" 0 0)) (fx* 2 (if nand pu 100)) dat))
+         (c-af (res/ok-val (raw/flash-dev-power-cut (car r-af))))
+         (m-af (mount-rw c-af)) (w-af (raw/flash-cmd-write (car m-af) (fx* 9 eb) dat))
+         (d-ecc (flt base (with-ecc (with-ecc (nof) 7 3) 8 1)))
+         (r-ecc (cdr (raw/flash-cmd-read d-ecc (fx* 7 eb) pu))) (bl-ecc (cdr (raw/flash-cmd-is-blank d-ecc (fx* 7 eb) pu)))
+         (bl-cor (cdr (raw/flash-cmd-is-blank d-ecc (fx* 8 eb) pu)))
+         (r-ro (raw/flash-cmd-write (flt base (mkf "ro-veto" 0 -1)) (fx* 8 eb) dat))
+         (out-ro (raw/flash-failure-to-outcome fs/make-fsoutcome (res/err-err (cdr r-ro)) nil nil))
+         (r-fl (raw/flash-cmd-flush (flt base (mkf "flush-fail" 0 -1))))
+         (out-fl (raw/flash-failure-to-outcome fs/make-fsoutcome (res/err-err (cdr r-fl)) nil nil))
+         (r-fni (raw/flash-cmd-flush (flt base (mkf "flush-not-issued" 0 -1))))
+         (sw (car (raw/flash-cmd-write base (fx* 4 eb) (s/repeat "A" pu))))
+         (pages (if nand (fx* 3 2048) 768))
+         (rr0 (res/ok-val (raw/flash-dev-power-cut (car r-eai)))) (ro1 (raw/flash-open-ro rr0))
+         (pm1 (raw/flash-accept (car ro1) (noanc) (codecs)))
+         (pr1 (raw/flash-promote-rw (flt (car pm1) (mkf "erase-mid-e1-untouched" 0 4)) (res/ok-val (cdr pm1))
+                (raw/flashpermit-hash (res/ok-val (cdr pm1)))))
+         (m-rr (mount-rw (res/ok-val (raw/flash-dev-power-cut (car pr1))))))
+    (checks grp (list
+      (cons "erase-before-intent is clean without halt"
+        (and (fx= (raw/flashfailure-kind (res/err-err (cdr r-ebi))) 1) (not (raw/flash-dev-halted (car r-ebi)))))
+      (cons "erase-after-intent leaves pending; promotion completes DONE"
+        (and (raw/flash-dev-halted (car r-eai)) (car q-eai) (res/ok-p (cdr m-eai)) (not (car (qx (car m-eai) (fx* 4 eb) pu)))))
+      (cons "E1 complete-erase cut recovers a certified blank block" (and (res/err-p (cdr r-e1)) (res/ok-p (cdr m-e1)) (equal bl-e1 (res/Ok t))))
+      (cons "R2-N H5: erase-mid-fault (garbage left mid-erase) is completed by recovery to a certified blank"
+        (and (res/err-p (cdr r-emf)) (fx= (mode-of m-emf) 1) (equal (cdr (raw/flash-cmd-is-blank (car m-emf) (fx* 5 eb) eb)) (res/Ok t))))
+      (cons "erase-after-data leaves pending until DONE" (and (res/err-p (cdr r-ead)) (car q-ead)))
+      (cons (if nand "R2-N H5: NAND erase-verify-fail records BAD and remaps (logical wipe)" "R2-N M4: NOR erase-verify-fail is ERR_FLASH_WEAR")
+        (if nand (and (res/ok-p (cdr r-evf)) (ej/ejeraseinfo-remapped (res/ok-val (cdr r-evf)))
+                      (not (ej/ejeraseinfo-physical-wipe (res/ok-val (cdr r-evf)))))
+          (and (equal (tok-of r-evf) "ERR_FLASH_WEAR") (raw/flash-dev-halted (car r-evf)))))
+      (cons "R2-S H7: uncorrectable ECC on the erased target never yields DONE with a physical wipe"
+        (and (equal (tok-of r-eec) "ERR_FLASH_WEAR") (raw/flash-dev-halted (car r-eec))))
+      (cons "prog-before-resv is clean with blank block" (and (fx= (raw/flashfailure-kind (res/err-err (cdr r-pbr))) 1)
+        (equal (cdr (raw/flash-cmd-is-blank (car r-pbr) (fx* 6 eb) pu)) (res/Ok t))))
+      (cons "prog-after-resv, prog-partial, prog-before-verify, readback failure persist torn"
+        (and (funcall cut-torn "prog-after-resv") (funcall cut-torn "prog-partial") (funcall cut-torn "prog-before-verify")
+             (funcall cut-torn "prog-readback-fail")))
+      (cons "aosb-flip leaves mirror 0 torn and mirror 1 untouched"
+        (and (res/err-p (cdr r-af)) (cdr (qx c-af 0 eb)) (not (cdr (qx c-af eb eb))) (raw/flash-dev-halted (car r-af))))
+      (cons "R2-N C1 / R2-S H8: a torn AOSB suffix remounts as maintenance-required, not ERR_CORRUPT and not writable"
+        (and (fx= (mode-of m-af) 2) (not (raw/flashdevice-rw-promoted (car m-af))) (equal (tok-of w-af) "ERR_PERM")))
+      (cons "read ECC does not latch; blank certification rejects uncorrectable and corrected ECC"
+        (and (equal (tok-of (cons d-ecc r-ecc)) "ERR_FLASH_ECC") (not (raw/flashfailure-halt (res/err-err r-ecc)))
+             (res/err-p bl-ecc) (equal bl-cor (res/Ok nil))))
+      (cons "RO veto and flush-fail map to FsOutcome with sticky halt; flush-not-issued is a clean refusal"
+        (and (raw/flash-dev-halted (car r-ro)) (fx= (fs/fsoutcome-kind out-ro) (fs/FS-OUTCOME-ERR-CLEAN))
+             (equal (fs/fsoutcome-err out-ro) "ERR_NOT_ISSUED: ERR_FLASH_RO")
+             (raw/flash-dev-halted (car r-fl)) (fx= (fs/fsoutcome-kind out-fl) (fs/FS-OUTCOME-INDETERMINATE))
+             (fx= (raw/flashfailure-kind (res/err-err (cdr r-fni))) 1) (not (raw/flash-dev-halted (car r-fni)))))
+      (cons "R2-S M7: lane cuts at every append leave the exact target frontier (acked bytes or torn/blank) and acked data"
+        (and (fx>= (cut-sweep sw "lane0-torn" 0 6 (fx* 6 eb) (s/repeat "L" pu) eb pu 0) 2)
+             (fx>= (cut-sweep sw "lane0-only" 0 6 (fx* 6 eb) (s/repeat "L" pu) eb pu 0) 2)
+             (fx>= (cut-sweep sw "lane1-torn" 0 6 (fx* 6 eb) (s/repeat "L" pu) eb pu 0) 2)))
+      (cons "R2-S M7: per-page program cuts across a multi-page write leave the exact frontier"
+        (fx>= (cut-sweep sw "page-cut" 0 8 (fx* 6 eb) (s/repeat "P" pages) eb pu 0) 3))
+      (cons "H7: a second cut inside recover-pending still recovers on the next mount"
+        (and (res/err-p (cdr pr1)) (raw/flash-dev-halted (car pr1)) (res/ok-p (cdr m-rr))
+             (not (car (qx (car m-rr) (fx* 4 eb) pu)))))) 0)))
+
+;; Phase 1 via the no-anchor permit on a freshly opened session.
+(def- phase1 ((d raw/FlashDevice)) -> (pair raw/FlashDevice (res/Result raw/FlashPendingHandle raw/FlashFailure))
+  (let* ((ro (raw/flash-open-ro d)) (pm (raw/flash-accept (car ro) (noanc) (codecs))))
+    (if (res/err-p (cdr pm)) (cons (car pm) (res/Err (res/err-err (cdr pm))))
+      (raw/flash-promote-rw (car pm) (res/ok-val (cdr pm)) (raw/flashpermit-hash (res/ok-val (cdr pm)))))))
+
+;; Phase 2 of an outstanding handle after an out-of-band media change between the phases.
+(def- tamper-pub ((p1 (pair raw/FlashDevice (res/Result raw/FlashPendingHandle raw/FlashFailure)))
+                  (f (fn (raw/FlashDevice) raw/FlashDevice))) -> (pair raw/FlashDevice (res/Result bool raw/FlashFailure))
+  (if (res/err-p (cdr p1)) (cons (car p1) (res/Err (res/err-err (cdr p1))))
+    (let ((h (res/ok-val (cdr p1))))
+      (raw/flash-publish-authority (funcall f (car p1)) (raw/flashpendinghandle-token h) (raw/flashpendinghandle-epoch h)))))
+
+;; promotion recomputes AOSW1 from media under a permit and binds phase 2 to unaffected evidence.
+(def- promotion-tests ((nand bool)) -> i64 !io
+  (let* ((grp (if nand "NAND typed promotion" "NOR typed promotion")) (eb (if nand 131072 4096)) (pu (if nand 2048 1))
+         (st (if nand pu 100)) (blank (mount-rw (fresh nand))) (base (rw-dev nand))
+         (pd (res/ok-val (raw/flash-dev-power-cut (car (raw/flash-cmd-erase (flt base (mkf "erase-after-intent" 0 4)) 4)))))
+         (ro (raw/flash-open-ro pd)) (pm (raw/flash-accept (car ro) (noanc) (codecs))) (permit (res/ok-val (cdr pm)))
+         (bogus (raw/flash-promote-rw (car pm) permit (c/sha256 "forged")))
+         (p1 (raw/flash-promote-rw (car bogus) permit (raw/flashpermit-hash permit))) (h (res/ok-val (cdr p1)))
+         (again (raw/flash-promote-rw (car p1) permit (raw/flashpermit-hash permit)))
+         (stale (raw/flash-publish-authority (car again) (fx+ (raw/flashpendinghandle-token h) 1) (raw/flashpendinghandle-epoch h)))
+         (gone (raw/flash-publish-authority (car stale) (raw/flashpendinghandle-token h) (raw/flashpendinghandle-epoch h)))
+         (reopen (raw/flash-promote-rw (car (raw/flash-open-ro (car pm))) permit (raw/flashpermit-hash permit)))
+         (anc (raw/flash-accept (car ro) (prof t nil nil nil) (codecs)))
+         (ok2 (tamper-pub (phase1 base) (lambda ((d raw/FlashDevice)) -> raw/FlashDevice d)))
+         (div (tamper-pub (phase1 base) (lambda ((d raw/FlashDevice)) -> raw/FlashDevice (raw/flash-dev-sim-tamper d 0 st (sb-img nand nil 2)))))
+         (t-log (tamper-pub (phase1 base) (lambda ((d raw/FlashDevice)) -> raw/FlashDevice (raw/flash-dev-sim-tamper d 4 0 (s/repeat "Z" eb)))))
+         (t-sb (tamper-pub (phase1 base) (lambda ((d raw/FlashDevice)) -> raw/FlashDevice
+                 (raw/flash-dev-sim-tamper (raw/flash-dev-sim-tamper d 0 0 (sb-log nand nil 1 99 0)) 1 0 (sb-log nand nil 1 99 0)))))
+         (t-k (tamper-pub (phase1 base) (lambda ((d raw/FlashDevice)) -> raw/FlashDevice
+                (raw/flash-dev-sim-tamper (raw/flash-dev-sim-tamper d 2 0 (keytable 1 99)) 3 0 (keytable 1 99)))))
+         (t-dirt (tamper-pub (phase1 (raw/flash-dev-sim-tamper base 12 0 "junk"))
+                   (lambda ((d raw/FlashDevice)) -> raw/FlashDevice (raw/flash-dev-sim-tamper d 12 0 "JUNK"))))
+         (t-pb-data (tamper-pub (phase1 pd) (lambda ((d raw/FlashDevice)) -> raw/FlashDevice (raw/flash-dev-sim-tamper d 4 0 "EVIL_DATA"))))
+         (t-pb-ecc (tamper-pub (phase1 pd) (lambda ((d raw/FlashDevice)) -> raw/FlashDevice
+                     (raw/flash-dev-sim-probe d (lambda ((op str) (b i64) (oc i64) (sc i64) (sg i64)) -> i64
+                                                  (if (and (equal op "ecc") (fx= b 4)) 3 0))))))
+         (r3 (mount-rw (res/ok-val (raw/flash-dev-power-cut (car (raw/flash-cmd-erase base 1))))))
+         (nonempty (raw/flash-scan (car (raw/flash-open-ro (car (raw/flash-cmd-write base (fx* 9 eb) (s/repeat "N" pu))))) (codecs) 1))
+         (junk (raw/flash-scan (car (raw/flash-open-ro (raw/flash-dev-sim-tamper base 12 0 "junk"))) (codecs) 1)))
+    (checks grp (list
+      (cons "blank media is refused instead of mounting as Row 2" (equal (tok-of blank) "ERR_CORRUPT"))
+      (cons "forged AOSW1 refused before any recovery write"
+        (and (equal (tok-of bogus) "ERR_STALE") (not (raw/flash-dev-halted (car bogus))) (car (qx (car bogus) (fx* 4 eb) pu))))
+      (cons "device-derived promotion recovers the pending erase" (and (res/ok-p (cdr p1)) (not (car (qx (car p1) (fx* 4 eb) pu)))))
+      (cons "L6: a second phase 1 with an outstanding handle is refused" (equal (tok-of again) "ERR_STATE"))
+      (cons "stale phase-2 pin clears the handle cleanly without latching"
+        (and (equal (tok-of stale) "ERR_STALE") (not (raw/flash-dev-halted (car stale))) (equal (tok-of gone) "ERR_STALE")
+             (not (raw/flashdevice-rw-promoted (car gone)))))
+      (cons "R2-S H1: promotion needs a permit for this owner generation; anchored profiles get none from flash-accept"
+        (and (equal (tok-of reopen) "ERR_STALE") (equal (tok-of anc) "ERR_KIND")))
+      (cons "untampered phase 2 publishes authority" (and (res/ok-p (cdr ok2)) (raw/flashdevice-rw-promoted (car ok2))))
+      (cons "phase-2 semantic divergence (out-of-journal AOSB change) latches ERR_CORRUPT"
+        (and (equal (tok-of div) "ERR_CORRUPT") (raw/flash-dev-halted (car div))))
+      (cons "R2-N C2 / R2-S H2: overwriting an unaffected log block between phases latches ERR_CORRUPT"
+        (and (equal (tok-of t-log) "ERR_CORRUPT") (not (raw/flashdevice-rw-promoted (car t-log)))))
+      (cons "R2-N C2: a same-sequence AOSB body change in both mirrors latches ERR_CORRUPT"
+        (and (equal (tok-of t-sb) "ERR_CORRUPT") (not (raw/flashdevice-rw-promoted (car t-sb)))))
+      (cons "R2-N C2 / R2-S H2: replacing both AOSK copies between phases latches ERR_CORRUPT"
+        (and (equal (tok-of t-k) "ERR_CORRUPT") (not (raw/flashdevice-rw-promoted (car t-k)))))
+      (cons "R2-N C2: changed bytes that leave the decision identical are caught by the unaffected-evidence commitment"
+        (and (equal (tok-of t-dirt) "ERR_CORRUPT") (not (raw/flashdevice-rw-promoted (car t-dirt)))))
+      (cons "R3-N H1: overwriting recovered pending block pb=4 between phases latches ERR_CORRUPT"
+        (and (equal (tok-of t-pb-data) "ERR_CORRUPT") (not (raw/flashdevice-rw-promoted (car t-pb-data)))))
+      (cons "R3-N H1: injecting ECC on recovered pending block pb=4 between phases latches ERR_CORRUPT"
+        (and (equal (tok-of t-pb-ecc) "ERR_CORRUPT") (not (raw/flashdevice-rw-promoted (car t-pb-ecc)))))
+      (cons "single-mirror Row 3 fails closed as ERR_KIND" (equal (tok-of r3) "ERR_KIND"))
+      (cons "non-empty log ring is witnessed with an AOSLD2 decision"
+        (and (res/ok-p nonempty) (string-eq-at (raw/flashdecision-bytes (raw/flashsemantic-decision
+               (raw/flashwitness-semantic (raw/flashscan-witness (res/ok-val nonempty))))) 0 "AOSLD2")))
+      (cons "R2-S M2: junk in an unused ring block sets the dirty-tail flag and lists the block with reason 4"
+        (and (res/ok-p junk)
+             (let ((b (raw/flashdecision-bytes (raw/flashsemantic-decision (raw/flashwitness-semantic (raw/flashscan-witness (res/ok-val junk)))))))
+               (and (string-eq-at b 0 "AOSLD2") (fx= (fxand (byte b 6) 1) 1) (fx= (bytes-u16-at b 76) 1)
+                    (fx= (bytes-u32-at b 78) 12) (fx= (byte b 82) 4) (fx= (len b) 123)))))) 0)))
+
+;; genesis is a sealed, validated, ordered, one-use plan.
+(def- genesis-tests ((nand bool)) -> i64 !io
+  (let* ((grp (if nand "NAND genesis" "NOR genesis")) (eb (if nand 131072 4096)) (u (uuid))
+         (pol (lambda ((p raw/FlashAnchorProfile)) -> str (tok-of (genesis-pub (fresh nand) nil p))))
+         (ro (raw/flash-open-ro (fresh nand))) (d1 (car ro)) (tok (car (res/ok-val (cdr ro)))) (ep (cdr (res/ok-val (cdr ro))))
+         (p (gplan nand t)) (dec (res/ok-val (raw/flash-genesis-decision (raw/flashgenesisplan-aosb p) (raw/flashgenesisplan-aosk p))))
+         (w (res/ok-val (raw/flash-genesis-witness d1 tok ep dec 1)))
+         (unauth (raw/flash-promote-genesis d1 (noanc) tok ep w p "unsealed" (codecs)))
+         (forged (raw/flash-promote-genesis d1 (noanc) tok ep (c/sha256 "x") p
+                   (seal (raw/flash-genesis-binding d1 tok ep p (noanc))) (codecs)))
+         (garbage (genesis-p1 (fresh nand) (raw/make-flashgenesisplan (cat "AOSB" (s/repeat (bytes-byte 0) 96)) "" u) (noanc)))
+         (wrong-uuid (genesis-p1 (fresh nand) (raw/make-flashgenesisplan (sb-img nand nil 1) "" (c/sha256 "x")) (noanc)))
+         (fl3 (cut-exec (car (rot (fresh nand) (mkf "hygiene-fail" 0 -1)))))
+         (low (genesis-pub (if (res/ok-p fl3) (res/ok-val fl3) (fresh nand)) nil (noanc)))
+         (g1 (genesis-p1 (fresh nand) (gplan nand nil) (noanc))) (gh (res/ok-val (cdr g1)))
+         (dirty (raw/flash-publish-authority (raw/flash-dev-sim-tamper (car g1) 9 0 "dirt")
+                  (raw/flashpendinghandle-token gh) (raw/flashpendinghandle-epoch gh)))
+         (pub (genesis-pub (fresh nand) t (noanc)))
+         (gw (raw/flash-cmd-write (car pub) (fx* 4 eb) "A")) (ge (raw/flash-cmd-erase (car pub) 0))
+         (gv (raw/flash-genesis-write-next (flt (car pub) (mkf "ro-veto" 0 -1))))
+         (st1 (raw/flash-genesis-write-next (car pub)))
+         (bad (raw/flash-genesis-write-next (flt (car pub) (mkf "prog-partial" 0 2))))
+         (bad2 (raw/flash-genesis-write-next (car bad)))
+         (done (run-plan (car pub))) (dd (car done))
+         (again (genesis-pub dd nil (noanc)))
+         (m (mount-rw dd))
+         (src (raw/flashsemantic-sources (raw/flashwitness-semantic (raw/flashscan-witness
+                (res/ok-val (raw/flash-scan (car (raw/flash-open-ro dd)) (codecs) 1)))))))
+    (checks grp (list
+      (cons "anchored, reset-intent, boot-Space and sealed-content profiles refused before any write"
+        (and (equal (funcall pol (prof t nil nil nil)) "ERR_KIND") (equal (funcall pol (prof nil t nil nil)) "ERR_KIND")
+             (equal (funcall pol (prof nil nil t nil)) "ERR_KIND") (equal (funcall pol (prof nil nil nil t)) "ERR_KIND")))
+      (cons "sealed supervisor authorization and exact witness are required"
+        (and (equal (tok-of unauth) "ERR_PERM") (equal (tok-of forged) "ERR_STALE") (not (raw/flash-dev-halted (car forged)))))
+      (cons "R2-N H2 / R2-S H3: non-canonical AOSB images and a foreign store UUID are refused before any write"
+        (and (equal (tok-of garbage) "ERR_CORRUPT") (equal (tok-of wrong-uuid) "ERR_CORRUPT")))
+      (cons "R2-N H2: genesis enforces the four-segment floor"
+        (and (res/ok-p fl3) (fx= (ej/ej-healthy-segments (raw/flash-dev-replay (res/ok-val fl3))) 3) (equal (tok-of low) "ERR_FLASH_WEAR")))
+      (cons "R2-N H2: phase 1 rotates journal-only; phase 2 rechecks physical blankness and latches on dirt"
+        (and (res/ok-p (cdr g1)) (not (equal (raw/flashpendinghandle-epoch gh) (cdr (raw/flash-dev-pin (fresh nand)))))
+             (equal (tok-of dirty) "ERR_CORRUPT") (raw/flash-dev-halted (car dirty)) (null (raw/flashdevice-plan (car dirty)))))
+      (cons "genesis writer exposes no generic write or erase and honors the hardware veto"
+        (and (res/ok-p (cdr pub)) (equal (tok-of gw) "ERR_PERM") (equal (tok-of ge) "ERR_PERM") (equal (cdr st1) (res/Ok 3))
+             (equal (tok-of gv) "ERR_FLASH_RO")))
+      (cons "any writer failure consumes the plan" (and (res/err-p (cdr bad)) (null (raw/flashdevice-plan (car bad)))
+        (res/err-p (cdr bad2))))
+      (cons "completion consumes the plan and requires a fresh inspection"
+        (and (equal (cdr done) (res/Ok 0)) (null (raw/flashdevice-plan dd)) (not (raw/flashdevice-ro-open dd))
+             (not (raw/flashdevice-rw-promoted dd)) (equal (tok-of again) "ERR_CORRUPT")))
+      (cons "R2-S H8: encrypted genesis mounts as maintenance-required Row 2 selecting both identical AOSK copies"
+        (and (fx= (mode-of m) 2) (not (raw/flashdevice-rw-promoted (car m)))
+             (match src ((res/Some k) (equal (raw/flashsources-mirrors k) (list 2 3))) ((res/None) nil))))) 0)))
+
+;; Provision a clean MODE-VENDOR os_keystore_sim instance for real ks-anchor-reconcile tests.
+(def- mk-ks-vendor () -> kssim/SimKs
+  (let* ((z8 (s/repeat (bytes-byte 0) 8)) (bases (list z8 z8 z8 z8 z8))
+         (lin (bc/bpk-lineage-encode (bc/make-lineagerecord (c/sha256 "LIN-ID") (c/sha256 "AOST1"))))
+         (ha (bc/bpk-hwanchor-encode (bc/make-hwanchor (c/sha256 "LIN-ID") 1 (c/sha256 "AOST1"))))
+         (ws (bc/bpk-wipe-salt-encode (bc/make-wipesalt 0 (c/sha256 "SALT0"))))
+         (sm0 (res/ok-val (kssim/os-ks-sim-provisioned (c/sha256 "ROOT") (c/sha256 "RNG") bases lin (c/sha256 "DEV-ID") ha ws)))
+         (be (kssim/os-ks-sim-backend))
+         (r1 ((ksbe/keystorebackend-root-secret be) sm0))
+         (r2 ((ksbe/keystorebackend-close-root be) (ksbe/beres-state r1)))
+         (sm1 (kssim/os-ks-sim-disable-ph (ksbe/beres-state r2))))
+    (res/ok-val (kssim/os-ks-sim-latch-mode sm1 (ksbe/BE-MODE-VENDOR)))))
+
+;; Non-mutating read-only anchor snapshot from SimKs.
+(def- snap-anchor ((sm kssim/SimKs)) -> raw/FlashAnchorSnapshot
+  (raw/make-flashanchorsnapshot t (kssim/simks-fresh-gen sm) (kssim/simks-fresh-cur sm)
+    (kssim/simks-fresh-pend sm) (kssim/simks-frozen-fresh sm)))
+
+;; Wrap real ks/ks-anchor-reconcile into FlashReconcileStep without losing HwLockState.
+(def- run-real-reconcile ((be ksbe/KeystoreBackend) (hws ks/HwLockState) (su str) (gen i64) (dig str))
+    -> (pair ks/HwLockState raw/FlashReconcileStep)
+  (let* ((out (ks/ks-anchor-reconcile be hws su gen dig))
+         (v (ks/bootoutcome-variant out)) (fl (ks/bootoutcome-flags out)))
+    (cons (ks/bootoutcome-state out)
+      (raw/make-flashreconcilestep (fx= v (ks/BOOT-OK)) (ks/outcomeflags-committed fl)
+        (fx= v (ks/BOOT-ERR-INDET)) (ks/bootoutcome-err out)))))
+
+;; Anchored typed mount on the session using the real reconcile.
+(def- amount ((d raw/FlashDevice) (sm kssim/SimKs) (hws ks/HwLockState))
+    -> (pair raw/FlashDevice (pair ks/HwLockState (res/Result raw/FlashMountOk raw/FlashFailure)))
+  (let ((be (kssim/os-ks-sim-backend)))
+    (raw/flash-typed-mount d (prof t nil nil nil) (snap-anchor sm) hws
+      (lambda ((h ks/HwLockState) (su str) (g i64) (dg str)) -> (pair ks/HwLockState raw/FlashReconcileStep)
+        (run-real-reconcile be h su g dg))
+      (lambda ((su str) (g i64) (dg str)) -> str (res/ok-val (ks/ks-fresh-commitment (ks/KS-FRESH-KIND-AOSK) su g dg)))
+      (codecs) t)))
+
+;; Typed mount derives the catalogue from media; anchor verdicts gate reconcile; NV advance refreshes the pin.
+(def- anchor-tests () -> i64 !io
+  (let* ((u (uuid)) (be (kssim/os-ks-sim-backend)) (sm0 (mk-ks-vendor))
+         (cat-of (lambda ((g i64)) -> raw/FlashCatalogue
+                   (let ((p (raw/flash-classify-aosk nil nil nil nil (keytable g 0) verify-table)))
+                     (raw/flashsources-current (res/ok-val (raw/flash-select-aosk p p))))))
+         (cm1 (res/ok-val (ks/ks-fresh-commitment (ks/KS-FRESH-KIND-AOSK) u 1 (raw/flash-aosk-anchor-digest (funcall cat-of 1)))))
+         (cm2 (res/ok-val (ks/ks-fresh-commitment (ks/KS-FRESH-KIND-AOSK) u 2 (raw/flash-aosk-anchor-digest (funcall cat-of 2)))))
+         (sm1a (ksbe/beres-state ((ksbe/keystorebackend-fresh-prepare be) sm0 (ksbe/BE-WRITER-VENDOR) 1 cm1)))
+         (sm1 (ksbe/beres-state ((ksbe/keystorebackend-fresh-commit be) sm1a (ksbe/BE-WRITER-VENDOR) 1 1 cm1)))
+         (g1 (genesis (fresh nil) t))
+         (sm-trip (kssim/os-ks-sim-set-fault sm1 "fresh-commit" -1 (kssim/SIM-FAULT-INDET-NOOP) -1))
+         (m-sync (amount g1 sm1 (res/ok-val (ks/ks-hw-init sm-trip 1 1 u))))
+         (hs (car (cdr m-sync)))
+         ;; B-only authorized successor: block 3 at generation 2, block 2 still at 1; anchor cur=1, pend=2.
+         (d-b2 (raw/flash-dev-sim-tamper (raw/flash-dev-sim-tamper g1 3 0 (s/repeat (bytes-byte 255) 4096)) 3 0 (keytable 2 0)))
+         (sm-pend (ksbe/beres-state ((ksbe/keystorebackend-fresh-prepare be) sm1 (ksbe/BE-WRITER-VENDOR) 1 cm2)))
+         (b-scan (raw/flash-scan (car (raw/flash-open-ro d-b2)) (codecs) 1))
+         (m-pend (amount (res/ok-val (raw/flash-dev-power-cut d-b2)) sm-pend (res/ok-val (ks/ks-hw-init sm-pend 2 1 u))))
+         (sm-p1 (ks/hwlockstate-be-state (car (cdr m-pend))))
+         (sm-ind (kssim/os-ks-sim-set-fault sm-pend "fresh-commit" -1 (kssim/SIM-FAULT-INDET-NOOP) -1))
+         (m-ind (amount (res/ok-val (raw/flash-dev-power-cut d-b2)) sm-pend (res/ok-val (ks/ks-hw-init sm-ind 3 1 u))))
+         ;; After the NV advance the second inspection fails: the failure keeps the committed NV milestone.
+         (d-g (res/ok-val (raw/flash-dev-power-cut d-b2))) (g0 (ej/ejexec-session-gen (raw/flashdevice-exec d-g)))
+         (m-post (amount (flt d-g (tfault-with-gen (with-ecc (with-ecc (nof) 0 3) 1 3) (fx+ g0 2))) sm-pend
+                   (res/ok-val (ks/ks-hw-init sm-pend 8 1 u))))
+         (m-rb (amount g1 sm-p1 (res/ok-val (ks/ks-hw-init sm-p1 4 1 u))))
+         (m-un (raw/flash-typed-mount g1 (prof t nil nil nil) (raw/make-flashanchorsnapshot nil 0 "" "" nil)
+                 (res/ok-val (ks/ks-hw-init sm1 5 1 u))
+                 (lambda ((h ks/HwLockState) (su str) (g i64) (dg str)) -> (pair ks/HwLockState raw/FlashReconcileStep)
+                   (run-real-reconcile be h su g dg))
+                 (lambda ((su str) (g i64) (dg str)) -> str (res/ok-val (ks/ks-fresh-commitment (ks/KS-FRESH-KIND-AOSK) su g dg)))
+                 (codecs) t))
+         (m-lat (amount (car m-rb) sm1 (res/ok-val (ks/ks-hw-init sm1 6 1 u))))
+         (plain (amount (genesis (fresh nil) nil) sm1 (res/ok-val (ks/ks-hw-init sm1 7 1 u))))
+         ;; R2-S C2: same-sequence AOSB winners naming a missing committed log, or conflicting key modes.
+         (lg (sb-log nil t 2 5 64))
+         (d-log (raw/flash-dev-sim-tamper (raw/flash-dev-sim-tamper d-b2 0 100 lg) 1 100 lg))
+         (m-log (amount d-log sm-pend (res/ok-val (ks/ks-hw-init sm-pend 9 1 u))))
+         (d-mix (raw/flash-dev-sim-tamper (raw/flash-dev-sim-tamper d-b2 0 100 (sb-img nil t 2)) 1 100 (sb-img nil nil 2)))
+         (m-mix (amount d-mix sm-pend (res/ok-val (ks/ks-hw-init sm-pend 10 1 u)))))
+    (checks "anchor" (list
+      (cons "in-sync mount reconciles with zero NV writes under an NV-commit tripwire; Step C keeps it maintenance-only"
+        (and (res/ok-p (cdr (cdr m-sync))) (raw/flashmountok-reconciled (res/ok-val (cdr (cdr m-sync))))
+             (not (raw/flashmountok-nv-wrote (res/ok-val (cdr (cdr m-sync))))) (ks/hwlockstate-reconciled hs)
+             (fx= (kssim/simks-fresh-gen (ks/hwlockstate-be-state hs)) 1)
+             (fx= (raw/flashmountok-mode (res/ok-val (cdr (cdr m-sync)))) 2) (not (raw/flashdevice-rw-promoted (car m-sync)))))
+      (cons "R2-N H1: the B-only successor needs AOSK repair, so its decision is AOSLD2 with mask 1 and Step C, not the literal"
+        (and (res/ok-p b-scan)
+             (let ((b (raw/flashdecision-bytes (raw/flashsemantic-decision (raw/flashwitness-semantic (raw/flashscan-witness (res/ok-val b-scan)))))))
+               (and (string-eq-at b 0 "AOSLD2") (fx= (len b) 118) (fx= (byte b 80) 1) (fx= (byte b 81) 1)))))
+      (cons "B-only successor advances NV 1 -> 2, rebuilds pin and witness, and stays maintenance-required (no writer)"
+        (and (res/ok-p (cdr (cdr m-pend))) (raw/flashmountok-nv-wrote (res/ok-val (cdr (cdr m-pend))))
+             (fx= (kssim/simks-fresh-gen sm-p1) 2) (equal (kssim/simks-fresh-cur sm-p1) cm2)
+             (fx= (raw/flashmountok-mode (res/ok-val (cdr (cdr m-pend)))) 2) (not (raw/flashdevice-rw-promoted (car m-pend)))
+             (fx>= (raw/flashmountok-token (res/ok-val (cdr (cdr m-pend)))) 2)))
+      (cons "indeterminate NV commit latches the session"
+        (and (res/err-p (cdr (cdr m-ind))) (raw/flash-dev-halted (car m-ind))
+             (fx= (raw/flashfailure-kind (res/err-err (cdr (cdr m-ind)))) 3)))
+      (cons "R2-S M5: a failure after the verified NV advance reports the committed maintenance milestone"
+        (and (res/err-p (cdr (cdr m-post))) (fx= (kssim/simks-fresh-gen (ks/hwlockstate-be-state (car (cdr m-post)))) 2)
+             (raw/flashmilestone-committed (raw/flashfailure-maintenance (res/err-err (cdr (cdr m-post)))))))
+      (cons "rollback and unavailable anchor latch without reconcile"
+        (and (equal (raw/flashfailure-token (res/err-err (cdr (cdr m-rb)))) "ERR_CORRUPT") (raw/flash-dev-halted (car m-rb))
+             (not (ks/hwlockstate-reconciled (car (cdr m-rb))))
+             (equal (raw/flashfailure-token (res/err-err (cdr (cdr m-un)))) "ERR_STALE") (raw/flash-dev-halted (car m-un))
+             (not (ks/hwlockstate-reconciled (car (cdr m-un))))))
+      (cons "latched session refused before reconcile"
+        (and (equal (raw/flashfailure-token (res/err-err (cdr (cdr m-lat)))) "ERR_FLASH_RO")
+             (not (ks/hwlockstate-reconciled (car (cdr m-lat))))))
+      (cons "required anchor on a plaintext store has no catalogue and fails closed"
+        (and (res/err-p (cdr (cdr plain))) (not (ks/hwlockstate-reconciled (car (cdr plain))))))
+      (cons "R2-S C2: winners naming an unreplayed committed log are refused before reconcile; NV stays at 1"
+        (and (equal (tok-of (cons (car m-log) (cdr (cdr m-log)))) "ERR_KIND") (not (ks/hwlockstate-reconciled (car (cdr m-log))))
+             (fx= (kssim/simks-fresh-gen (ks/hwlockstate-be-state (car (cdr m-log)))) 1)))
+      (cons "R2-S C2: same-sequence winners with conflicting key modes are ERR_CORRUPT before reconcile"
+        (and (equal (tok-of (cons (car m-mix) (cdr (cdr m-mix)))) "ERR_CORRUPT") (not (ks/hwlockstate-reconciled (car (cdr m-mix))))))) 0)))
+
+;; Accumulate n torn extents on block blk with power-cut and remount between partial programs.
+(def- torn-up ((d raw/FlashDevice) (blk i64) (i i64) (n i64)) -> raw/FlashDevice
+  (if (fx>= i n) d
+    (let* ((w (raw/flash-cmd-write (flt d (mkf "prog-partial" 0 -1)) (fx+ (fx* blk 4096) (fx* i 2)) "TT"))
+           (m (mount-rw (res/ok-val (raw/flash-dev-power-cut (car w))))))
+      (torn-up (car m) blk (fx+ i 1) n))))
+
+;; R2-N M2 / R2-S M3: no caller-held 64-cap override; pressure 28 -> 27 keeps the semantic bit and admits by live count.
+(def- reclaim-tests () -> i64 !io
+  (let* ((eb 4096) (d28 (torn-up (torn-up (rw-dev nil) 6 0 27) 7 0 1))
+         (m28 (mount-rw (res/ok-val (raw/flash-dev-power-cut d28))))
+         (big5 (s/repeat "R" (fx* 4 eb))) (big4 (s/repeat "R" (fx* 3 eb)))
+         (w28-5 (raw/flash-cmd-write (car m28) (fx+ (fx* 8 eb) 1) big5))
+         (w28-4 (raw/flash-cmd-write (car w28-5) (fx+ (fx* 8 eb) 1) big4))
+         (pd (res/ok-val (raw/flash-dev-power-cut (car (raw/flash-cmd-erase (flt (car m28) (mkf "erase-after-intent" 0 7)) 7)))))
+         (p1 (phase1 pd)) (h (res/ok-val (cdr p1)))
+         (m27 (raw/flash-publish-authority (car p1) (raw/flashpendinghandle-token h) (raw/flashpendinghandle-epoch h)))
+         (w27 (raw/flash-cmd-write (car m27) (fx+ (fx* 14 eb) 1) big5))
+         (v (raw/make-flashsbview 1 nil 0 0 0 0 0 0 (c/sha256 "") 4096 1 86016 1 (uuid)))
+         (mp (raw/make-flashmetaplan 0 0 0 0))
+         (dec (raw/flash-ordinary-decision 5 v (list (cons 4 1) (cons 9 6)) mp)))
+    (checks "reclaim and AOSLD2" (list
+      (cons "R2-N H1: AOSLD2 carries the 40-byte metadata tail (128 B for two blocks) and validates its lists"
+        (and (res/ok-p dec) (fx= (len (raw/flashdecision-bytes (res/ok-val dec))) 128) (fx= (byte (raw/flashdecision-bytes (res/ok-val dec)) 6) 5)
+             (res/err-p (raw/flash-ordinary-decision 8 v nil mp))
+             (res/err-p (raw/flash-ordinary-decision 1 v (list (cons 9 1) (cons 4 1)) mp))
+             (res/err-p (raw/flash-ordinary-decision 1 v (list (cons 4 0)) mp))
+             (res/err-p (raw/flash-ordinary-decision 1 v nil (raw/make-flashmetaplan 3 0 0 0)))))
+      (cons "pressure 28 admits by the live count only: a 5-block write is refused, 4 blocks fit"
+        (and (fx= (mode-of m28) 1) (fx= (torn (car m28)) 28) (equal (tok-of w28-5) "ERR_LIMIT") (not (raw/flash-dev-halted (car w28-5)))
+             (res/ok-p (cdr w28-4))))
+      (cons "28 -> 27 on the pinned DONE: the reclaim bit stays in the semantic decision and live 27 admits 5 blocks"
+        (and (res/ok-p (cdr p1)) (raw/flash-pressure-reclaim-p (raw/flashpendinghandle-pressure h))
+             (res/ok-p (cdr m27)) (fx= (torn (car m27)) 27) (res/ok-p (cdr w27))))) 0)))
+
+;; R2-S H4: the legacy FsBackend reads raw flash but every mutation and promotion callback refuses.
+(def- legacy-adapter-tests ((nand bool)) -> i64 !io
+  (let* ((d0 (fresh nand)) (be (raw/os-fs-flash-hal-make-backend fs/make-fsbackend d0))
+         (rf (fss/os-fs-format be d0 1 (uuid) "boot-nonce-1"))
+         (gd (genesis (fresh nand) nil)) (rw (rw-dev nand))
+         (pr ((fs/fsbackend-promote-rw be) gd 1 1 "AOSWIT1:x"))
+         (rd ((fs/fsbackend-read-slice be) gd 0 100))
+         (ws ((fs/fsbackend-write-slice be) rw (fx* 9 (if nand 131072 4096)) "W"))
+         (mt (fss/os-fs-mount be gd 1 nil 0 "boot-nonce-2" (map) nil nil nil 4096)))
+    (checks (if nand "legacy adapter NAND" "legacy adapter NOR") (list
+      (cons "session-derived nor-mode and no erase-evidence claim"
+        (and (equal (fs/fsbackend-nor-mode be) (not nand)) (not (fs/fsbackend-erase-evidence-ok be))))
+      (cons "legacy format and writable mount refuse raw flash" (and (res/err-p rf) (res/err-p mt)))
+      (cons "legacy promote-rw is refused with ERR_KIND"
+        (and (res/err-p (cdr pr)) (s/starts-with (res/err-err (cdr pr)) "ERR_KIND") (not (raw/flashdevice-rw-promoted (car pr)))))
+      (cons "R2-S H4: legacy write-slice refuses even on a typed-promoted session"
+        (and (raw/flashdevice-rw-promoted rw) (equal (cdr ws) (res/Err "ERR_NOT_ISSUED: ERR_KIND"))
+             (equal (cdr (raw/flash-cmd-is-blank rw (fx* 9 (if nand 131072 4096)) 1)) (res/Ok t))))
+      (cons "read-only legacy evidence still reads the genesis AOSB" (equal rd (res/Ok (sb-img nand nil 1))))) 0)))
+
+;; R2-N H3 / R2-S M6: never-written metadata is read and classified, so ECC and tears surface as hazards.
+(def- evidence-tests ((nand bool)) -> i64 !io
+  (let* ((eb (if nand 131072 4096)) (pu (if nand 2048 1)) (st (if nand pu 100)) (base (rw-dev nand))
+         (ecc (flt (car (raw/flash-open-ro base)) (with-ecc (nof) 3 3))) (se (raw/flash-scan ecc (codecs) 1))
+         (me (mount-rw (flt base (with-ecc (nof) 3 3))))
+         (w (raw/flash-cmd-write (flt base (mkf "prog-after-resv" 0 0)) (fx* 3 st) (s/repeat "S" pu)))
+         (sw (raw/flash-scan (car (raw/flash-open-ro (res/ok-val (raw/flash-dev-power-cut (car w))))) (codecs) 1)))
+    (checks (if nand "NAND evidence" "NOR evidence") (list
+      (cons "uncorrectable ECC on an unwritten AOSK block is a class-3 slot and ECC-FAULT descriptor"
+        (and (res/ok-p se)
+             (let ((ev (raw/flashwitness-evidence (raw/flashscan-witness (res/ok-val se)))))
+               (and (member (raw/make-flashslot 2 3 3 0) (raw/flashevidence-slots ev))
+                    (member (raw/make-flashdesc 3 3 0 (fx/ eb pu)) (raw/flashevidence-descs ev))))))
+      (cons "ECC in key metadata keeps the mount maintenance-only" (fx= (mode-of me) 2))
+      (cons "an open PROG reservation on an unwritten AOSB slot is a class-3 slot, with digests kept for valid slots"
+        (and (res/ok-p sw) (member (raw/make-flashslot 1 0 3 3)
+                             (raw/flashevidence-slots (raw/flashwitness-evidence (raw/flashscan-witness (res/ok-val sw)))))))) 0)))
+
+;; Write the strict caps-free smoke program exercised by the flash gate.
+(def- smoke-src () -> str
+  (string-join (list
+    "(import result :as res)" "(import crypto :as c)" "(import os_hal_flash_ej :as ej)" "(import os_fs_flash_hal :as raw)"
+    ";; Fixture AOSB projection (magic, CRC32C and fields) for the strict caps-free smoke."
+    "(def- view ((b str)) -> (res/Option raw/FlashSbView)"
+    "  (if (not (and (fx= (len b) 100) (string-eq-at b 0 \"AOSB\") (fx= (bytes-u32-at b 96) (bytes-crc32c b 0 96)))) (res/None)"
+    "    (res/Some (raw/make-flashsbview (bytes-u64-at b 8) nil (bytes-u64-at b 32) (bytes-u64-at b 48) (bytes-u64-at b 56)"
+    "                (bytes-u64-at b 16) (bytes-u64-at b 24) 0 (c/sha256 \"\") (bytes-u32-at b 64) (bytes-u32-at b 92)"
+    "                (bytes-u64-at b 40) (bytes-u32-at b 68) (sub b 72 88)))))"
+    ";; Fixture plaintext AOSB image: seq 1, key epoch 1, empty log at block 4 of a 25-block NOR store."
+    "(def- image ((u str)) -> str"
+    "  (let ((b (cat \"AOSB\" (ej/ej-le 1 2) (ej/ej-le 1 2) (bytes-u64 1) (bytes-u64 0) (bytes-u64 0) (bytes-u64 16384)"
+    "                (bytes-u64 86016) (bytes-u64 16384) (bytes-u64 16384) (bytes-u32 4096) (bytes-u32 1) u (bytes-u32 16384) (bytes-u32 1))))"
+    "    (cat b (bytes-u32 (bytes-crc32c b 0 96)))))"
+    ";; Plaintext NOR lifecycle: FORMAT, genesis, typed mount, write, power cut, read back."
+    "(def xa-cli-main () -> i64"
+    "  (let* ((u (sub (c/sha256 \"smoke\") 0 16)) (sup (lambda ((b str) (k str)) -> bool (equal k (c/sha256 b))))"
+    "         (pr (raw/make-flashanchorprofile nil nil nil nil u 1 sup))"
+    "         (cd (raw/make-flashcodecs view (lambda ((b str)) -> (res/Result (res/Option str) str) (res/Ok (res/None)))))"
+    "         (g (ej/make-ejgeometry 25 25 4096 1 4 4 32 \"fixture-media-01\" 0 102400 167936 2048))"
+    "         (e (ej/ej-exec-format g t \"fixture-journal1\" 100)))"
+    "    (if (res/err-p e) 1"
+    "      (let* ((d (raw/flash-dev-attach (res/ok-val e))) (ro (raw/flash-open-ro d)) (d1 (car ro))"
+    "             (tok (car (res/ok-val (cdr ro)))) (ep (cdr (res/ok-val (cdr ro)))) (sb (image u))"
+    "             (p (raw/make-flashgenesisplan sb \"\" u)) (dec (res/ok-val (raw/flash-genesis-decision sb \"\")))"
+    "             (w (res/ok-val (raw/flash-genesis-witness d1 tok ep dec 1)))"
+    "             (g1 (raw/flash-promote-genesis d1 pr tok ep w p (c/sha256 (raw/flash-genesis-binding d1 tok ep p pr)) cd)))"
+    "        (if (res/err-p (cdr g1)) 2"
+    "          (let* ((h (res/ok-val (cdr g1)))"
+    "                 (p2 (raw/flash-publish-authority (car g1) (raw/flashpendinghandle-token h) (raw/flashpendinghandle-epoch h)))"
+    "                 (w1 (raw/flash-genesis-write-next (car p2))) (w2 (raw/flash-genesis-write-next (car w1)))"
+    "                 (m (raw/flash-typed-mount (car w2) pr (raw/make-flashanchorsnapshot nil 0 \"\" \"\" nil) 0"
+    "                      (lambda ((x i64) (su str) (k i64) (dg str)) -> (pair i64 raw/FlashReconcileStep)"
+    "                        (cons x (raw/make-flashreconcilestep nil nil nil \"ERR_STATE\")))"
+    "                      (lambda ((su str) (k i64) (dg str)) -> str \"\") cd t))"
+    "                 (wr (raw/flash-cmd-write (car m) 16384 \"smoke\")) (c (raw/flash-dev-power-cut (car wr))))"
+    "            (cond ((res/err-p (cdr p2)) 3) ((res/err-p (cdr (cdr m))) 4) ((res/err-p (cdr wr)) 5) ((res/err-p c) 6)"
+    "                  ((equal (cdr (raw/flash-cmd-read (res/ok-val c) 16384 5)) (res/Ok \"smoke\")) 0) (t 7))))))))"
+    "") "\n"))
+
+;; Count physical newline bytes, including the final one.
+(def- line-count ((s0 str) (i i64) (n i64)) -> i64
+  (if (fx= i (len s0)) n (line-count s0 (fx+ i 1) (if (fx= (byte s0 i) 10) (fx+ n 1) n))))
+
+;; Build (not merely check) one module under --caps none --strict-types.
+(def- compiles-p ((f str)) -> bool !exec
+  (fx= (at (sh/exec-cmd (list "build/alien" "--caps" "none" "--strict-types" "--lib-dir" "lib" "--file" f) "") 0) 0))
+
+;; Compile both opt-in modules for real under --caps none --strict-types and run the caps-free lifecycle smoke.
+(def- compile-adapter () -> i64 (!fs-ro !fs-rw !exec !io !try)
+  (if (not (and (sh/exec-p "build/alien") (sh/exec-p "build/alien-run")))
+    (progn (print-err "[FAIL] build/alien and build/alien-run are required for the strict-type gate") 1)
+    (let* ((p "lib/os_fs_flash_hal.aln") (b (sh/read-file-or p "")) (n (len b)) (lines (line-count b 0 0))
+           (smoke (sh/with-temp-dir "afs-hw-smoke"
+                    (lambda ((dir str)) -> (tuple i64 str str)
+                      (let* ((f (sh/path-join dir "smoke.aln")) (_w (write-file f (smoke-src))))
+                        (sh/exec-cmd (list "build/alien-run" "--caps" "none" "--strict-types" "--lib-dir" "lib" f) ""))))))
+      (progn
+        (if (fx= (at smoke 0) 0) nil (print-err (cat "[FAIL] caps-free smoke: rc=" (str (at smoke 0)) " " (at smoke 2))))
+        (checks "adapter gate" (list
+          (cons "physical LOC and trailing newline" (and (fx> n 0) (fx<= lines 1200) (fx= (byte b (fx- n 1)) 10)))
+          (cons "companion compiles (not just checks) with --caps none --strict-types" (compiles-p p))
+          (cons "executor compiles (not just checks) with --caps none --strict-types" (compiles-p "lib/os_hal_flash_ej.aln"))
+          (cons "caps-free strict NOR lifecycle smoke runs to completion" (fx= (at smoke 0) 0))) 0)))))
+
+;; R3 regressions: full-bad-list NAND erase-verify-fail -> ERR_FLASH_WEAR (M1) and zero-len write on halted executor -> ERR_FLASH_RO (L1).
+(def- r3-wear-and-zero-tests () -> i64 !io
+  (let* ((g (ej/make-ejgeometry 25 26 64 2048 4 4 2048 "nand-1sp-media01" 0 3407872 5505024 1024))
+         (e0 (ej/ej-exec-set-probe (res/ok-val (ej/ej-exec-format g nil "nand-1sp-jrn0001" 100))
+               (lambda ((op str) (b i64) (oc i64) (sc i64) (sg i64)) -> i64 (if (equal op "wear-limit") 1 0))))
+         (r1 (ej/ej-exec-erase e0 8 nil))
+         (e2 (ej/ej-exec-set-probe (car r1)
+               (lambda ((op str) (b i64) (oc i64) (sc i64) (sg i64)) -> i64
+                 (if (and (equal op "erase-verify-fail") (fx= b 9)) 1 0))))
+         (r-bf (ej/ej-exec-erase e2 9 nil))
+         (r-zw (ej/ej-exec-write (car r-bf) (fx* 4 131072) "" 32)))
+    (checks "R3 wear & zero-len guard" (list
+      (cons "R3-N M1: NAND erase-verify-fail with full bad-block list returns ERR_FLASH_WEAR (not ERR_CORRUPT)"
+        (and (res/ok-p (cdr r1)) (ej/ejeraseinfo-remapped (res/ok-val (cdr r1)))
+             (res/err-p (cdr r-bf)) (equal (ej/ejoperr-token (res/err-err (cdr r-bf))) "ERR_FLASH_WEAR")
+             (ej/ejexec-halted (car r-bf))))
+      (cons "R3-N L1: zero-length direct ej-exec-write on halted executor returns ERR_FLASH_RO"
+        (and (res/err-p (cdr r-zw)) (equal (ej/ejoperr-token (res/err-err (cdr r-zw))) "ERR_FLASH_RO")))) 0)))
+
+;; Local simulator conformance never substitutes for release evidence; every --require-* gate fails closed.
+(def xa-cli-main () -> i64 (!io !fs-ro !fs-rw !exec !try)
+  (let ((f (fx+ (compile-adapter)
+             (fx+ (r3-wear-and-zero-tests)
+               (fx+ (record-tests)
+               (fx+ (replay-tests nil)
+                 (fx+ (replay-tests t)
+                   (fx+ (witness-tests)
+                     (fx+ (aosk-tests)
+                       (fx+ (failure-tests)
+                         (fx+ (writable-executor-tests nil)
+                           (fx+ (writable-executor-tests t)
+                             (fx+ (provisioning-cut-tests)
+                               (fx+ (promotion-tests nil)
+                                 (fx+ (promotion-tests t)
+                                   (fx+ (genesis-tests nil)
+                                     (fx+ (genesis-tests t)
+                                       (fx+ (anchor-tests)
+                                         (fx+ (reclaim-tests)
+                                           (fx+ (evidence-tests nil)
+                                             (fx+ (evidence-tests t)
+                                               (fx+ (legacy-adapter-tests nil) (legacy-adapter-tests t))))))))))))))))))))))
+        (args (sys-argv)))
+    (cond
+      ((fx> f 0) (progn (print-err (cat "[FAIL] hardware storage: " (str f) " assertions")) 1))
+      ((or (member "--require-flash" args) (member "--require-kvm" args) (member "--require-footprint" args))
+       (progn
+         (if (member "--require-flash" args)
+           (print-err "[FAIL] --require-flash: restart-closure proof, exhaustive v2.6 model result, D2 ratification, signed part qualification and RAM reports are absent") nil)
+         (if (member "--require-kvm" args)
+           (print-err "[FAIL] --require-kvm: the Capstone filesystem service gate (real KVM guest, strict MIR and parity) is not part of this suite") nil)
+         (if (member "--require-footprint" args)
+           (print-err "[FAIL] --require-footprint: exact-ELF freestanding execution, audits and manifests are not part of this suite") nil)
+         1))
+      (t (progn
+           (print "[SKIP] flash release evidence: restart-closure proof, model check, D2 ratification, signed qualification and RAM reports absent")
+           (print "[SKIP] Capstone filesystem service gate: not part of this local suite")
+           (print "[SKIP] freestanding footprint gate: not part of this local suite")
+           (print "[PASSED-WITH-SKIPS] hardware storage: offline conformance and simulated writable NOR/NAND lifecycle (3 skipped)")
+           0)))))
