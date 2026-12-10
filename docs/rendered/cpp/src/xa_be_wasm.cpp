@@ -7162,10 +7162,11 @@ inline std::vector<std::string> al_sys_argv() { return {}; }
     );
     [[maybe_unused]] const auto _x_th_16 = xa_be_wasm_mput("flm-any", fn_lbl_map, _x_th_15);
     [[maybe_unused]] const auto _x_th_17 = xa_be_wasm_mput("wo", al_nth(int64_t{8}, td), _x_th_16);
+    [[maybe_unused]] const auto _x_th_18 = xa_be_wasm_mput("par-workers", xa_be_wasm_read_par_workers(), _x_th_17);
     return xa_be_wasm_mput(
       "nursery",
       al_if(al_is_int(nursery_bytes), [&]() { return nursery_bytes; }, [&]() { return int64_t{4194304}; }),
-      _x_th_17
+      _x_th_18
     );
   }();
   const auto mc0b = [&]() -> AlVal {
@@ -7221,9 +7222,9 @@ inline std::vector<std::string> al_sys_argv() { return {}; }
     [[maybe_unused]] const auto _x_th_2 = xa_be_wasm_mput("lbl2name", lbl2, _x_th_1);
     return xa_be_wasm_mput("data-lbls", dlbls2, _x_th_2);
   }();
-  const auto cu = xa_be_wasm_compile_fns(ufns, data_map, fn_lbl_map, nullptr, mc1, nullptr);
-  const auto cr = xa_be_wasm_compile_fns(rfns, rt_dm, rt_lbl_map, true, al_tail(cu), nullptr);
-  const auto co = xa_be_wasm_compile_fns(own_fns, rt_dm, rt_lbl_map, true, al_tail(cr), nullptr);
+  const auto cu = xa_be_wasm_compile_fns_par(ufns, data_map, fn_lbl_map, nullptr, mc1);
+  const auto cr = xa_be_wasm_compile_fns_par(rfns, rt_dm, rt_lbl_map, true, al_tail(cu));
+  const auto co = xa_be_wasm_compile_fns_par(own_fns, rt_dm, rt_lbl_map, true, al_tail(cr));
   const auto mc2 = al_tail(co);
   const auto stubs = xa_be_wasm_stub_recs(stub_specs, mc2, nullptr);
   const auto gi = xa_be_wasm_gen_init_program_diet(
@@ -7280,16 +7281,7 @@ inline std::vector<std::string> al_sys_argv() { return {}; }
   [[maybe_unused]] const auto _vstubs = xa_be_wasm_verify_live_stubs(stub_specs, live_seen, mc4);
   const auto thunks = xa_be_wasm_thunk_recs(al_get(mc4, "thunk-ord"), mc4, nullptr);
   const auto all_recs = xa_append_fast(pre_recs, thunks);
-  const auto fin = xa_be_wasm_finish_funcs_live(
-    all_recs,
-    nimp,
-    thunk_base,
-    live_seen,
-    amap,
-    mc4,
-    nullptr,
-    nullptr
-  );
+  const auto fin = xa_be_wasm_finish_funcs_live_par(all_recs, nimp, thunk_base, live_seen, amap, mc4);
   const auto mc5 = al_nth(int64_t{1}, fin);
   const auto imp_r = xa_be_wasm_import_types(imports, mc5, nullptr);
   const auto mc6 = al_tail(imp_r);

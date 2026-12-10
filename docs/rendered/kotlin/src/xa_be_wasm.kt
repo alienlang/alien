@@ -5233,7 +5233,8 @@ fun xaBeWasmCompileModOpts(cmod: Any?, lmod: Any?, topFn: Any?, fnLblMap: Any?, 
         )
         val __th_16 = xaBeWasmMput("flm-any", fnLblMap, __th_15)
         val __th_17 = xaBeWasmMput("wo", nth(8L, td), __th_16)
-        xaBeWasmMput("nursery", if (numberp(nurseryBytes)) nurseryBytes else 4194304L, __th_17)
+        val __th_18 = xaBeWasmMput("par-workers", xaBeWasmReadParWorkers(), __th_17)
+        xaBeWasmMput("nursery", if (numberp(nurseryBytes)) nurseryBytes else 4194304L, __th_18)
     }
     val mc0b = run {
         if (wasi != null) {
@@ -5288,9 +5289,9 @@ fun xaBeWasmCompileModOpts(cmod: Any?, lmod: Any?, topFn: Any?, fnLblMap: Any?, 
         val __th_2 = xaBeWasmMput("lbl2name", lbl2, __th_1)
         xaBeWasmMput("data-lbls", dlbls2, __th_2)
     }
-    val cu = xaBeWasmCompileFns(ufns, dataMap, fnLblMap, null, mc1, null)
-    val cr = xaBeWasmCompileFns(rfns, rtDm, rtLblMap, true, cu.second, null)
-    val co = xaBeWasmCompileFns(ownFns, rtDm, rtLblMap, true, cr.second, null)
+    val cu = xaBeWasmCompileFnsPar(ufns, dataMap, fnLblMap, null, mc1)
+    val cr = xaBeWasmCompileFnsPar(rfns, rtDm, rtLblMap, true, cu.second)
+    val co = xaBeWasmCompileFnsPar(ownFns, rtDm, rtLblMap, true, cr.second)
     val mc2 = co.second
     val stubs = xaBeWasmStubRecs(stubSpecs, mc2, null)
     val gi = xaBeWasmGenInitProgramDiet(topFn, xaAppendFast(cu.first, xaAppendFast(cr.first, co.first)), mc2)
@@ -5328,7 +5329,7 @@ fun xaBeWasmCompileModOpts(cmod: Any?, lmod: Any?, topFn: Any?, fnLblMap: Any?, 
     val _vstubs = xaBeWasmVerifyLiveStubs(stubSpecs, liveSeen, mc4)
     val thunks = xaBeWasmThunkRecs(mc4["thunk-ord"], mc4, null)
     val allRecs = xaAppendFast(preRecs, thunks)
-    val fin = xaBeWasmFinishFuncsLive(allRecs, nimp, thunkBase, liveSeen, amap, mc4, null, null)
+    val fin = xaBeWasmFinishFuncsLivePar(allRecs, nimp, thunkBase, liveSeen, amap, mc4)
     val mc5 = nth(1L, fin)
     val impR = xaBeWasmImportTypes(imports, mc5, null)
     val mc6 = impR.second

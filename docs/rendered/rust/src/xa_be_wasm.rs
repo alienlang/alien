@@ -4168,7 +4168,8 @@ pub fn xa_be_wasm_compile_mod_opts(cmod: Val, lmod: Val, top_fn: Val, fn_lbl_map
         let __th_15 = xa_be_wasm_mput("typelist", vec![vec![None, None], vec![vec![126, 127, 127], vec![126]]], __th_14);
         let __th_16 = xa_be_wasm_mput("flm-any", fn_lbl_map, __th_15);
         let __th_17 = xa_be_wasm_mput("wo", nth(8, td), __th_16);
-        xa_be_wasm_mput("nursery", (if numberp(nursery_bytes) { nursery_bytes } else { 4194304 }), __th_17)
+        let __th_18 = xa_be_wasm_mput("par-workers", xa_be_wasm_read_par_workers(), __th_17);
+        xa_be_wasm_mput("nursery", (if numberp(nursery_bytes) { nursery_bytes } else { 4194304 }), __th_18)
     };
     let mc0b = if al_truthy(&(wasi)) {
         head(xa_be_wasm_reg_named(vec![
@@ -4206,9 +4207,9 @@ pub fn xa_be_wasm_compile_mod_opts(cmod: Val, lmod: Val, top_fn: Val, fn_lbl_map
         let __th_2 = xa_be_wasm_mput("lbl2name", lbl2, __th_1);
         xa_be_wasm_mput("data-lbls", dlbls2, __th_2)
     };
-    let cu = xa_be_wasm_compile_fns(ufns, data_map, fn_lbl_map, None, mc1, None);
-    let cr = xa_be_wasm_compile_fns(rfns, rt_dm, rt_lbl_map, true, tail(cu), None);
-    let co = xa_be_wasm_compile_fns(own_fns, rt_dm, rt_lbl_map, true, tail(cr), None);
+    let cu = xa_be_wasm_compile_fns_par(ufns, data_map, fn_lbl_map, None, mc1);
+    let cr = xa_be_wasm_compile_fns_par(rfns, rt_dm, rt_lbl_map, true, tail(cu));
+    let co = xa_be_wasm_compile_fns_par(own_fns, rt_dm, rt_lbl_map, true, tail(cr));
     let mc2 = tail(co);
     let stubs = xa_be_wasm_stub_recs(stub_specs, mc2, None);
     let gi = xa_be_wasm_gen_init_program_diet(
@@ -4262,7 +4263,7 @@ pub fn xa_be_wasm_compile_mod_opts(cmod: Val, lmod: Val, top_fn: Val, fn_lbl_map
     let _vstubs = xa_be_wasm_verify_live_stubs(stub_specs, live_seen, mc4);
     let thunks = xa_be_wasm_thunk_recs(mc4.get("thunk-ord"), mc4, None);
     let all_recs = xa_append_fast(pre_recs, thunks);
-    let fin = xa_be_wasm_finish_funcs_live(all_recs, nimp, thunk_base, live_seen, amap, mc4, None, None);
+    let fin = xa_be_wasm_finish_funcs_live_par(all_recs, nimp, thunk_base, live_seen, amap, mc4);
     let mc5 = nth(1, fin);
     let imp_r = xa_be_wasm_import_types(imports, mc5, None);
     let mc6 = tail(imp_r);

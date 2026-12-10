@@ -4126,7 +4126,8 @@ export function xaBeWasmCompileModOpts(cmod: unknown, lmod: unknown, topFn: unkn
     const __th_15 = xaBeWasmMput("typelist", [[null, null], [[126n, 127n, 127n], [126n]]], __th_14);
     const __th_16 = xaBeWasmMput("flm-any", fnLblMap, __th_15);
     const __th_17 = xaBeWasmMput("wo", nth(8n, td), __th_16);
-    return xaBeWasmMput("nursery", (numberp(nurseryBytes) ? nurseryBytes : 4194304n), __th_17);
+    const __th_18 = xaBeWasmMput("par-workers", xaBeWasmReadParWorkers(), __th_17);
+    return xaBeWasmMput("nursery", (numberp(nurseryBytes) ? nurseryBytes : 4194304n), __th_18);
   })();
   const mc0b = (
     al_truthy(wasi)
@@ -4164,9 +4165,9 @@ export function xaBeWasmCompileModOpts(cmod: unknown, lmod: unknown, topFn: unkn
     const __th_2 = xaBeWasmMput("lbl2name", lbl2, __th_1);
     return xaBeWasmMput("data-lbls", dlbls2, __th_2);
   })();
-  const cu = xaBeWasmCompileFns(ufns, dataMap, fnLblMap, null, mc1, null);
-  const cr = xaBeWasmCompileFns(rfns, rtDm, rtLblMap, true, tail(cu), null);
-  const co = xaBeWasmCompileFns(ownFns, rtDm, rtLblMap, true, tail(cr), null);
+  const cu = xaBeWasmCompileFnsPar(ufns, dataMap, fnLblMap, null, mc1);
+  const cr = xaBeWasmCompileFnsPar(rfns, rtDm, rtLblMap, true, tail(cu));
+  const co = xaBeWasmCompileFnsPar(ownFns, rtDm, rtLblMap, true, tail(cr));
   const mc2 = tail(co);
   const stubs = xaBeWasmStubRecs(stubSpecs, mc2, null);
   const gi = xaBeWasmGenInitProgramDiet(topFn, xaAppendFast(head(cu), xaAppendFast(head(cr), head(co))), mc2);
@@ -4209,7 +4210,7 @@ export function xaBeWasmCompileModOpts(cmod: unknown, lmod: unknown, topFn: unkn
   const _vstubs = xaBeWasmVerifyLiveStubs(stubSpecs, liveSeen, mc4);
   const thunks = xaBeWasmThunkRecs((mc4.get("thunk-ord") ?? null), mc4, null);
   const allRecs = xaAppendFast(preRecs, thunks);
-  const fin = xaBeWasmFinishFuncsLive(allRecs, nimp, thunkBase, liveSeen, amap, mc4, null, null);
+  const fin = xaBeWasmFinishFuncsLivePar(allRecs, nimp, thunkBase, liveSeen, amap, mc4);
   const mc5 = nth(1n, fin);
   const impR = xaBeWasmImportTypes(imports, mc5, null);
   const mc6 = tail(impR);

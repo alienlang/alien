@@ -1600,3 +1600,482 @@
     (if (and (eq (at r-cmp 0) 'err) (eq (at r-def 0) 'err))
       (progn (print "[PASS] wasm p4 mchk-skip + mixed-width + shadow-cap self-test") 0)
       (error (cat "p4 shadow-cap guard did not fail closed: " (format-sexp (list r-cmp r-def)))))))
+
+;;; ============================================================================
+;;; Phase 5 Track 3: Parallel Wasm32 Lowering, Local Coloring & Peepholes
+;;; ============================================================================
+
+;; Scan NUL-separated `/proc/self/environ` buffer `buf` for `key` (including `=`) and return its value or nil.
+(def- xa-be-wasm-env-find (buf pos n key klen)
+  (if (fx>= pos n)
+    nil
+    (let* ((z (string-find buf (bytes-byte 0) pos))
+           (end (if (fx< z 0) n z)))
+      (if (and (fx>= (fx- end pos) klen) (string-eq-at buf pos key))
+        (sub buf (fx+ pos klen) end)
+        (xa-be-wasm-env-find buf (fx+ end 1) n key klen)))))
+
+;; Parse a non-empty decimal integer from string `s`, returning -1 on any non-digit.
+(def- xa-be-wasm-parse-u64-pos (s i n acc)
+  (if (fx>= i n)
+    (if (fx= n 0) -1 acc)
+    (let ((c (byte s i)))
+      (if (and (fx>= c 48) (fx<= c 57))
+        (xa-be-wasm-parse-u64-pos s (fx+ i 1) n (fx+ (fx* acc 10) (fx- c 48)))
+        -1))))
+
+;; Read `ALIEN_PAR_WORKERS` from `/proc/self/environ` without forking: 0=auto, 1=sequential, 2..64=explicit.
+(def xa-be-wasm-read-par-workers () (!fs-ro !try)
+  (let ((pr (xa-try (lambda () (read-file "/proc/self/environ")))))
+    (if (not (and (eq (at pr 0) 'ok) (stringp (at pr 1))))
+      0
+      (let* ((buf (at pr 1))
+             (v (xa-be-wasm-env-find buf 0 (len buf) "ALIEN_PAR_WORKERS=" 18)))
+        (if (or (null v) (fx= (len v) 0))
+          0
+          (let ((n (xa-be-wasm-parse-u64-pos v 0 (len v) 0)))
+            (cond ((fx< n 1) 0) ((fx> n 64) 64) (t n))))))))
+
+;; Choose parallel worker count for `n` Wasm32 work items honoring `par-workers` in `mc`.
+(def- xa-be-wasm-choose-workers (n mc)
+  (let ((w (get mc "par-workers")))
+    (cond
+      ((and (numberp w) (fx= w 1)) 1)
+      ((and (numberp w) (fx>= w 2)) (if (fx< w n) w n))
+      (t (xa-air-choose-nchunks n nil)))))
+
+;; Pre-intern one AIR operand into `mc` so parallel workers share read-only constant tables.
+(def- xa-be-wasm-preintern-op (op boxed dm rt-p mc)
+  (let ((tag (xa-air-v-op-tag op))
+        (a1 (xa-air-v-op-arg1 op)))
+    (cond
+      ((and (eq tag 'imm-i) boxed (not (xa-be-a64-fixnum-fits a1)))
+       (cdr (xa-be-wasm-int-val a1 mc nil)))
+      ((and (eq tag 'imm-f) boxed)
+       (cdr (xa-be-wasm-static-f64-box (xa-be-wasm-fbits a1) mc nil)))
+      ((eq tag 'imm-sym) (cdr (xa-be-wasm-sym-const (str a1) mc nil)))
+      ((eq tag 'imm-str) (cdr (xa-be-wasm-str-const a1 mc nil)))
+      ((eq tag 'imm-data)
+       (let ((entry (if (null dm) nil (get dm a1))))
+         (if (null entry)
+           mc
+           (let ((k (nth 0 entry)))
+             (if (or (equal k "u8-vec") (equal k "i32-vec") (equal k "i64-vec"))
+               mc
+               (cdr (xa-be-wasm-data-const a1 boxed (put (put (map) "dm" dm) "rt-p" rt-p) mc nil)))))))
+      (t mc))))
+
+;; Pre-intern a list of AIR operands into `mc`.
+(def- xa-be-wasm-preintern-ops (ops boxed dm rt-p mc)
+  (if (null ops)
+    mc
+    (xa-be-wasm-preintern-ops (cdr ops) boxed dm rt-p
+      (xa-be-wasm-preintern-op (car ops) boxed dm rt-p mc))))
+
+;; Pre-intern constant operands of block instructions `i..n-1` into `mc`.
+(def- xa-be-wasm-preintern-insts (insts i n dm rt-p mc)
+  (if (fx>= i n)
+    mc
+    (let* ((ins (xa-air-v-inst-at insts i))
+           (op (str (xa-air-inst-op ins)))
+           (boxed (or (equal op "h.const") (equal op "h.box"))))
+      (xa-be-wasm-preintern-insts insts (fx+ i 1) n dm rt-p
+        (xa-be-wasm-preintern-ops (xa-air-inst-args ins) boxed dm rt-p mc)))))
+
+;; Pre-intern constant operands across blocks `bi..nb-1` of one function into `mc`.
+(def- xa-be-wasm-preintern-blks (blks bi nb dm rt-p mc)
+  (if (fx>= bi nb)
+    mc
+    (let* ((b (xa-air-v-blk-at blks bi))
+           (insts (xa-air-blk-insts b))
+           (mc1 (xa-be-wasm-preintern-insts insts 0 (xa-air-v-ninsts insts) dm rt-p mc))
+           (tm (xa-air-blk-term b))
+           (mc2 (if (null tm) mc1 (xa-be-wasm-preintern-ops (xa-air-term-args tm) nil dm rt-p mc1))))
+      (xa-be-wasm-preintern-blks blks (fx+ bi 1) nb dm rt-p mc2))))
+
+;; Deterministically pre-intern constant operands across `fns` in module order before parallel lowering.
+(def- xa-be-wasm-preintern-fns (fns dm rt-p mc)
+  (if (null fns)
+    mc
+    (let ((blks (xa-air-fn-blocks (car fns))))
+      (xa-be-wasm-preintern-fns (cdr fns) dm rt-p
+        (xa-be-wasm-preintern-blks blks 0 (xa-air-v-nblks blks) dm rt-p mc)))))
+
+;; Worker inner loop compiling one LPT bucket of `(idx . fn)` pairs against read-only `mc`.
+(def- xa-be-wasm-par-compile-loop (items dm flm rt-p mc acc)
+  (if (null items)
+    (reverse acc)
+    (let* ((it (car items))
+           (r (xa-be-wasm-compile-fn (cdr it) dm flm rt-p mc)))
+      (xa-be-wasm-par-compile-loop (cdr items) dm flm rt-p mc
+        (cons (cons (car it) (if (eq (cdr r) mc) (car r) nil)) acc)))))
+
+;; `pmap-vec` worker compiling one LPT chunk of AIR functions into Wasm records.
+(def xa-be-wasm-par-compile-chunk (task)
+  (let ((sh (cdr task)))
+    (xa-be-wasm-par-compile-loop (car task) (nth 0 sh) (nth 1 sh) (nth 2 sh) (nth 3 sh) nil)))
+
+;; Collect non-empty index-sorted chunk result lists from a `pmap-vec` output vector.
+(def- xa-be-wasm-par-collect-runs (res-vec i n acc)
+  (if (fx>= i n)
+    (reverse acc)
+    (let ((ps (vec-ref res-vec i)))
+      (xa-be-wasm-par-collect-runs res-vec (fx+ i 1) n (if (null ps) acc (cons ps acc))))))
+
+;; Reassemble compiled records in `0..n-1` order, recompiling any rare `mc`-mutating function sequentially.
+(def- xa-be-wasm-par-merge-compile (pairs fns-vec dm flm rt-p mc acc)
+  (if (null pairs)
+    (cons acc mc)
+    (let* ((p (car pairs))
+           (rec (cdr p)))
+      (if (not (null rec))
+        (xa-be-wasm-par-merge-compile (cdr pairs) fns-vec dm flm rt-p mc (cons rec acc))
+        (let ((r (xa-be-wasm-compile-fn (vec-ref fns-vec (car p)) dm flm rt-p mc)))
+          (xa-be-wasm-par-merge-compile (cdr pairs) fns-vec dm flm rt-p (cdr r) (cons (car r) acc)))))))
+
+;; Compile AIR functions to Wasm records using deterministic LPT `pmap-vec` waves when large enough.
+(def xa-be-wasm-compile-fns-par (fns dm flm rt-p mc)
+  (if (null fns)
+    (cons nil mc)
+    (let* ((tg (xa-air-opt-par-tag-all fns 0 nil 0))
+           (n (nth 1 tg))
+           (tw (nth 2 tg)))
+      (if (or (fx< n 16) (fx< tw 160))
+        (xa-be-wasm-compile-fns fns dm flm rt-p mc nil)
+        (let* ((mc1 (xa-be-wasm-preintern-fns fns dm rt-p mc))
+               (nw (xa-be-wasm-choose-workers n mc1)))
+          (if (fx<= nw 1)
+            (xa-be-wasm-compile-fns fns dm flm rt-p mc1 nil)
+            (let* ((buckets (xa-air-opt-par-lpt-buckets (nth 0 tg) nw))
+                   (tasks (xa-air-opt-par-mk-tasks buckets (list dm flm rt-p mc1) nil))
+                   (res-vec (pmap-vec xa-be-wasm-par-compile-chunk tasks))
+                   (merged (xa-air-opt-par-merge-runs-idx (xa-be-wasm-par-collect-runs res-vec 0 (vec-len res-vec) nil))))
+              (xa-be-wasm-par-merge-compile merged (xa-air-list-to-vec fns) dm flm rt-p mc1 nil))))))))
+
+;; Pass 1 of bytecode peephole: elide single-use `local.set L; local.get L` and turn dead `local.set L` into `drop`.
+(def- xa-be-wasm-peep-dead-rw (xs np gc sc tc acc)
+  (cond
+    ((null xs) (reverse acc))
+    ((pairp (car xs)) (xa-be-wasm-peep-dead-rw (cdr xs) np gc sc tc (cons (car xs) acc)))
+    ((fx= (car xs) 33)
+     (let* ((r1 (xa-obj-wasm-pp-uleb (cdr xs) 0 1))
+            (idx (car r1))
+            (rest (cdr r1)))
+       (cond
+         ((and (fx>= idx np) (null (get gc idx)) (null (get tc idx)))
+          (xa-be-wasm-peep-dead-rw rest np gc sc tc (cons 26 acc)))
+         ((and (fx>= idx np) (equal (get sc idx) 1) (equal (get gc idx) 1) (null (get tc idx)))
+          (let* ((sk (xa-obj-wasm-pp-skip-dbg rest acc))
+                 (rest2 (car sk)))
+            (if (and (pairp rest2) (not (pairp (car rest2))) (fx= (car rest2) 32))
+              (let ((r2 (xa-obj-wasm-pp-uleb (cdr rest2) 0 1)))
+                (if (fx= (car r2) idx)
+                  (xa-be-wasm-peep-dead-rw (cdr r2) np gc sc tc (cdr sk))
+                  (let ((cp (xa-obj-wasm-pp-copy-imm 33 (cdr xs) (cons 33 acc))))
+                    (xa-be-wasm-peep-dead-rw (car cp) np gc sc tc (cdr cp)))))
+              (let ((cp (xa-obj-wasm-pp-copy-imm 33 (cdr xs) (cons 33 acc))))
+                (xa-be-wasm-peep-dead-rw (car cp) np gc sc tc (cdr cp))))))
+         (t (let ((cp (xa-obj-wasm-pp-copy-imm 33 (cdr xs) (cons 33 acc))))
+              (xa-be-wasm-peep-dead-rw (car cp) np gc sc tc (cdr cp)))))))
+    (t (let ((cp (xa-obj-wasm-pp-copy-imm (car xs) (cdr xs) (cons (car xs) acc))))
+         (xa-be-wasm-peep-dead-rw (car cp) np gc sc tc (cdr cp))))))
+
+;; True for pure side-effect-free 1-push opcodes whose output followed by `drop` can be elided.
+(def- xa-be-wasm-peep-pure-push-p (op)
+  (or (fx= op 32) (fx= op 35) (and (fx>= op 65) (fx<= op 68))))
+
+;; Match `i32.const 0` (`65 0`) followed (across `(dbg src)`) by `i32.eq`, identity binop, `i32.ne+(br_if|if)`, or `drop`.
+(def- xa-be-wasm-peep-i32z (rest acc)
+  (let* ((sk (xa-obj-wasm-pp-skip-dbg rest acc))
+         (r (car sk)))
+    (if (not (and (pairp r) (not (pairp (car r)))))
+      nil
+      (let ((op2 (car r)))
+        (cond
+          ((fx= op2 70) (cons (cdr r) (cons 69 (cdr sk))))
+          ((or (fx= op2 106) (fx= op2 107) (fx= op2 114) (fx= op2 115) (fx= op2 26)) (cons (cdr r) (cdr sk)))
+          ((fx= op2 71)
+           (let* ((sk2 (xa-obj-wasm-pp-skip-dbg (cdr r) (cdr sk)))
+                  (r2 (car sk2)))
+             (if (and (pairp r2) (not (pairp (car r2))) (or (fx= (car r2) 13) (fx= (car r2) 4)))
+               (cons r2 (cdr sk2))
+               nil)))
+          (t nil))))))
+
+;; Match `i64.const 0` (`66 0`) followed (across `(dbg src)`) by `i64.eq`, identity binop, or `drop`.
+(def- xa-be-wasm-peep-i64z (rest acc)
+  (let* ((sk (xa-obj-wasm-pp-skip-dbg rest acc))
+         (r (car sk)))
+    (if (not (and (pairp r) (not (pairp (car r)))))
+      nil
+      (let ((op2 (car r)))
+        (cond
+          ((fx= op2 81) (cons (cdr r) (cons 80 (cdr sk))))
+          ((or (fx= op2 124) (fx= op2 125) (fx= op2 132) (fx= op2 133) (fx= op2 26)) (cons (cdr r) (cdr sk)))
+          (t nil))))))
+
+;; Match `i32.eqz; i32.eqz` followed (across `(dbg src)`) by `br_if` or `if`.
+(def- xa-be-wasm-peep-eqz2 (rest acc)
+  (let* ((sk (xa-obj-wasm-pp-skip-dbg rest acc))
+         (r (car sk)))
+    (if (not (and (pairp r) (not (pairp (car r))) (fx= (car r) 69)))
+      nil
+      (let* ((sk2 (xa-obj-wasm-pp-skip-dbg (cdr r) (cdr sk)))
+             (r2 (car sk2)))
+        (if (and (pairp r2) (not (pairp (car r2))) (or (fx= (car r2) 13) (fx= (car r2) 4)))
+          (cons r2 (cdr sk2))
+          nil)))))
+
+;; Pass 2 of bytecode peephole: fold zero comparisons, identity ops, double-eqz branches, `nop`, and pure-push+`drop`.
+(def- xa-be-wasm-peep-bytes (xs acc)
+  (cond
+    ((null xs) (reverse acc))
+    ((pairp (car xs)) (xa-be-wasm-peep-bytes (cdr xs) (cons (car xs) acc)))
+    ((fx= (car xs) 1) (xa-be-wasm-peep-bytes (cdr xs) acc))
+    (t
+     (let* ((op (car xs))
+            (rest (cdr xs))
+            (m (cond
+                 ((and (fx= op 65) (pairp rest) (not (pairp (car rest))) (fx= (car rest) 0))
+                  (xa-be-wasm-peep-i32z (cdr rest) acc))
+                 ((and (fx= op 66) (pairp rest) (not (pairp (car rest))) (fx= (car rest) 0))
+                  (xa-be-wasm-peep-i64z (cdr rest) acc))
+                 ((fx= op 69) (xa-be-wasm-peep-eqz2 rest acc))
+                 (t nil))))
+       (cond
+         ((not (null m)) (xa-be-wasm-peep-bytes (car m) (cdr m)))
+         ((xa-be-wasm-peep-pure-push-p op)
+          (let* ((after (car (xa-obj-wasm-pp-copy-imm op rest nil)))
+                 (sk (xa-obj-wasm-pp-skip-dbg after acc))
+                 (r (car sk)))
+            (if (and (pairp r) (not (pairp (car r))) (fx= (car r) 26))
+              (xa-be-wasm-peep-bytes (cdr r) (cdr sk))
+              (let ((cp (xa-obj-wasm-pp-copy-imm op rest (cons op acc))))
+                (xa-be-wasm-peep-bytes (car cp) (cdr cp))))))
+         (t
+          (let ((cp (xa-obj-wasm-pp-copy-imm op rest (cons op acc))))
+            (xa-be-wasm-peep-bytes (car cp) (cdr cp)))))))))
+
+;; Run sound post-lowering bytecode peepholes on a resolved forward Wasm body, preserving `(dbg src)` markers.
+(def xa-be-wasm-peep-opt (body np)
+  (let* ((cnt (xa-be-wasm-peep-count body (map) (map) (map)))
+         (b1 (xa-be-wasm-peep-dead-rw body np (nth 0 cnt) (nth 1 cnt) (nth 2 cnt) nil)))
+    (xa-be-wasm-peep-bytes b1 nil)))
+
+;; Map local index `idx + k` -> valtype from declared local type list `locals`.
+(def- xa-be-wasm-clr-lvt-map (locals idx m)
+  (if (null locals)
+    m
+    (xa-be-wasm-clr-lvt-map (cdr locals) (fx+ idx 1) (put m idx (car locals)))))
+
+;; Lowest common ancestor of two control-region IDs `a` and `b` using parent map `par` and depth map `dep`.
+(def- xa-be-wasm-clr-lca (a b par dep)
+  (cond
+    ((fx= a b) a)
+    ((fx> (get dep a) (get dep b)) (xa-be-wasm-clr-lca (get par a) b par dep))
+    ((fx> (get dep b) (get dep a)) (xa-be-wasm-clr-lca a (get par b) par dep))
+    (t (xa-be-wasm-clr-lca (get par a) (get par b) par dep))))
+
+;; Record one `(loc op v)` access at `pos` inside region `cur-rid` into local-info map `linfo`.
+(def- xa-be-wasm-clr-touch (v op pos cur-rid par dep linfo)
+  (let ((is-w (or (fx= op 33) (fx= op 34)))
+        (prev (get linfo v)))
+    (if (null prev)
+      (put linfo v (list pos pos is-w cur-rid cur-rid))
+      (put linfo v (list (nth 0 prev) pos (nth 2 prev) (nth 3 prev)
+                     (xa-be-wasm-clr-lca (nth 4 prev) cur-rid par dep))))))
+
+;; Scan forward post-`pp-body-rw` stream for loop `[start, end]` spans and per-local region/lifetime records.
+(def- xa-be-wasm-clr-scan (xs np pos stk next-rid par dep loops linfo)
+  (if (null xs)
+    (cons loops linfo)
+    (let ((x (car xs)))
+      (cond
+        ((pairp x)
+         (cond
+           ((eq (car x) 'dbg) (xa-be-wasm-clr-scan (cdr xs) np pos stk next-rid par dep loops linfo))
+           ((eq (car x) 'loc)
+            (let* ((v (nth 2 x))
+                   (li2 (if (fx>= v np)
+                          (xa-be-wasm-clr-touch v (nth 1 x) pos (nth 0 (car stk)) par dep linfo)
+                          linfo)))
+              (xa-be-wasm-clr-scan (cdr xs) np (fx+ pos 1) stk next-rid par dep loops li2)))
+           (t (xa-be-wasm-clr-scan (cdr xs) np (fx+ pos 1) stk next-rid par dep loops linfo))))
+        (t
+         (let ((rest (car (xa-obj-wasm-pp-copy-imm x (cdr xs) nil))))
+           (cond
+             ((or (fx= x 2) (fx= x 4) (fx= x 6))
+              (let ((prid (nth 0 (car stk))))
+                (xa-be-wasm-clr-scan rest np (fx+ pos 1) (cons (list next-rid 0 -1) stk) (fx+ next-rid 1)
+                  (put par next-rid prid) (put dep next-rid (fx+ (get dep prid) 1)) loops linfo)))
+             ((fx= x 3)
+              (let ((prid (nth 0 (car stk))))
+                (xa-be-wasm-clr-scan rest np (fx+ pos 1) (cons (list next-rid 1 pos) stk) (fx+ next-rid 1)
+                  (put par next-rid prid) (put dep next-rid (fx+ (get dep prid) 1)) loops linfo)))
+             ((or (fx= x 5) (fx= x 7) (fx= x 25))
+              (let* ((stk1 (if (null (cdr stk)) stk (cdr stk)))
+                     (prid (nth 0 (car stk1))))
+                (xa-be-wasm-clr-scan rest np (fx+ pos 1) (cons (list next-rid 0 -1) stk1) (fx+ next-rid 1)
+                  (put par next-rid prid) (put dep next-rid (fx+ (get dep prid) 1)) loops linfo)))
+             ((fx= x 11)
+              (let* ((top (car stk))
+                     (loops2 (if (fx= (nth 1 top) 1) (cons (cons (nth 2 top) pos) loops) loops))
+                     (stk1 (if (null (cdr stk)) stk (cdr stk))))
+                (xa-be-wasm-clr-scan rest np (fx+ pos 1) stk1 next-rid par dep loops2 linfo)))
+             (t (xa-be-wasm-clr-scan rest np (fx+ pos 1) stk next-rid par dep loops linfo)))))))))
+
+;; Extend interval end `e` past every loop `(ls . le)` that the live range enters from before `ls`.
+(def- xa-be-wasm-clr-ext-loops (loops s e)
+  (if (null loops)
+    e
+    (let* ((lp (car loops))
+           (ls (car lp))
+           (le (cdr lp))
+           (e2 (if (and (fx< s ls) (fx>= e ls) (fx> le e)) le e)))
+      (xa-be-wasm-clr-ext-loops (cdr loops) s e2))))
+
+;; Group conservative `(sort-key . (s v e))` live intervals by valtype.
+(def- xa-be-wasm-clr-group-ivs (ks linfo loops lvt by-vt)
+  (if (null ks)
+    by-vt
+    (let* ((v (car ks))
+           (info (get linfo v))
+           (vt (get lvt v)))
+      (if (null vt)
+        (xa-be-wasm-clr-group-ivs (cdr ks) linfo loops lvt by-vt)
+        (let* ((dom (and (nth 2 info) (fx= (nth 3 info) (nth 4 info))))
+               (s (if dom (nth 0 info) -1))
+               (e (xa-be-wasm-clr-ext-loops loops s (nth 1 info)))
+               (key (fx+ (fx* (fx+ s 1) 1048576) v))
+               (cur (get by-vt vt)))
+          (xa-be-wasm-clr-group-ivs (cdr ks) linfo loops lvt
+            (put by-vt vt (cons (cons key (list s v e)) cur))))))))
+
+;; Find first color bucket with `end < s` to reuse, or open a new bucket for `v`. Returns `(color . new-buckets)`.
+(def- xa-be-wasm-clr-alloc-one (s v e buckets prev)
+  (if (null buckets)
+    (cons v (xa-rev-prepend prev (list (cons e v))))
+    (let ((b (car buckets)))
+      (if (fx< (car b) s)
+        (cons (cdr b) (xa-rev-prepend prev (cons (cons e (cdr b)) (cdr buckets))))
+        (xa-be-wasm-clr-alloc-one s v e (cdr buckets) (cons b prev))))))
+
+;; Greedy linear-scan local coloring for one valtype's start-sorted interval list.
+(def- xa-be-wasm-clr-assign-vt (ivs buckets cmap changed)
+  (if (null ivs)
+    (cons cmap changed)
+    (let* ((iv (cdr (car ivs)))
+           (s (nth 0 iv))
+           (v (nth 1 iv))
+           (e (nth 2 iv))
+           (al (xa-be-wasm-clr-alloc-one s v e buckets nil))
+           (c (car al)))
+      (xa-be-wasm-clr-assign-vt (cdr ivs) (cdr al) (put cmap v c) (or changed (not (fx= c v)))))))
+
+;; Run linear-scan local coloring across all Wasm valtypes.
+(def- xa-be-wasm-clr-assign-all (vts by-vt cmap changed)
+  (if (null vts)
+    (cons cmap changed)
+    (let ((ivs (get by-vt (car vts))))
+      (if (or (null ivs) (null (cdr ivs)))
+        (xa-be-wasm-clr-assign-all (cdr vts) by-vt cmap changed)
+        (let ((r (xa-be-wasm-clr-assign-vt (xa-air-ra-sort-car ivs) nil cmap changed)))
+          (xa-be-wasm-clr-assign-all (cdr vts) by-vt (car r) (cdr r)))))))
+
+;; Rewrite `(loc op v)` placeholders in `rev` through color map `cmap`, keeping parameter indices unchanged.
+(def- xa-be-wasm-clr-rewrite (rev np cmap acc)
+  (if (null rev)
+    (reverse acc)
+    (let ((x (car rev)))
+      (if (and (pairp x) (eq (car x) 'loc) (fx>= (nth 2 x) np))
+        (let ((c (get cmap (nth 2 x))))
+          (xa-be-wasm-clr-rewrite (cdr rev) np cmap
+            (cons (if (null c) x (list 'loc (nth 1 x) c)) acc)))
+        (xa-be-wasm-clr-rewrite (cdr rev) np cmap (cons x acc))))))
+
+;; Color non-interfering same-type Wasm locals in post-`pp-body-rw` reversed body `body-rev`.
+(def xa-be-wasm-color-locals (body-rev np locals)
+  (if (or (null locals) (null (cdr locals)))
+    body-rev
+    (let* ((lvt (xa-be-wasm-clr-lvt-map locals np (map)))
+           (sc (xa-be-wasm-clr-scan (reverse body-rev) np 0 (list (list 0 0 -1)) 1
+                 (put (map) 0 -1) (put (map) 0 0) nil (map)))
+           (linfo (cdr sc)))
+      (if (fx<= (map-len linfo) 1)
+        body-rev
+        (let* ((by-vt (xa-be-wasm-clr-group-ivs (map-keys linfo) linfo (car sc) lvt (map)))
+               (asgn (xa-be-wasm-clr-assign-all (list 127 126 125 124 123) by-vt (map) nil)))
+          (if (not (cdr asgn))
+            body-rev
+            (xa-be-wasm-clr-rewrite body-rev np (car asgn) nil)))))))
+
+;; Finish one live function record through resolve, peepholes, `pp-body-rw`, local coloring, and relocal.
+(def- xa-be-wasm-finish-one (r tidx amap thunks trap-fn)
+  (let* ((np (xa-obj-wasm-len (nth 1 r)))
+         (res0 (xa-be-wasm-resolve-body (nth 4 r) amap thunks nil))
+         (res1 (xa-be-wasm-peep-opt res0 np))
+         (rw (xa-obj-wasm-pp-body-rw res1 np (nth 3 r) (nth 2 r) trap-fn))
+         (crev (xa-be-wasm-color-locals (car rw) np (nth 3 r)))
+         (lr (xa-obj-wasm-pp-relocal crev np (nth 3 r))))
+    (list tidx (car lr) crev (cdr rw) (cdr lr))))
+
+;; Pre-intern function types sequentially and tag live records as `(weight . (pos tidx rec))` for LPT finishing.
+(def- xa-be-wasm-finish-prep (recs idx thunk-base live-seen mc pos witems live-cnt names)
+  (if (null recs)
+    (list mc (reverse names) (reverse witems) live-cnt pos)
+    (let ((r (car recs)))
+      (if (and (fx< idx thunk-base) (null (get live-seen idx)))
+        (xa-be-wasm-finish-prep (cdr recs) (fx+ idx 1) thunk-base live-seen mc (fx+ pos 1) witems live-cnt
+          (cons (nth 0 r) names))
+        (let* ((tr (xa-be-wasm-type-idx (nth 1 r) (nth 2 r) mc))
+               (w (fx+ 1 (xa-list-len (nth 4 r)))))
+          (xa-be-wasm-finish-prep (cdr recs) (fx+ idx 1) thunk-base live-seen (cdr tr) (fx+ pos 1)
+            (cons (cons w (list pos (car tr) r)) witems) (fx+ live-cnt 1) (cons (nth 0 r) names)))))))
+
+;; Worker inner loop finishing one LPT bucket of `(pos tidx rec)` items.
+(def- xa-be-wasm-finish-loop (items amap thunks trap-fn acc)
+  (if (null items)
+    (reverse acc)
+    (let ((it (car items)))
+      (xa-be-wasm-finish-loop (cdr items) amap thunks trap-fn
+        (cons (cons (nth 0 it) (xa-be-wasm-finish-one (nth 2 it) (nth 1 it) amap thunks trap-fn)) acc)))))
+
+;; `pmap-vec` worker finishing one LPT chunk of live Wasm functions.
+(def xa-be-wasm-finish-chunk (task)
+  (let ((sh (cdr task)))
+    (xa-be-wasm-finish-loop (car task) (nth 0 sh) (nth 1 sh) (nth 2 sh) nil)))
+
+;; Reassemble finished live records and empty stubs for dead records in exact `0..total-1` order.
+(def- xa-be-wasm-finish-assemble (pos total live-pairs acc)
+  (cond
+    ((fx>= pos total) (reverse acc))
+    ((and (pairp live-pairs) (fx= (car (car live-pairs)) pos))
+     (xa-be-wasm-finish-assemble (fx+ pos 1) total (cdr live-pairs) (cons (cdr (car live-pairs)) acc)))
+    (t
+     (xa-be-wasm-finish-assemble (fx+ pos 1) total live-pairs (cons (list 0 nil nil nil nil) acc)))))
+
+;; Finish live Wasm records in parallel LPT waves (or sequentially when small / `ALIEN_PAR_WORKERS=1`).
+(def xa-be-wasm-finish-funcs-live-par (recs idx thunk-base live-seen amap mc)
+  (let* ((prep (xa-be-wasm-finish-prep recs idx thunk-base live-seen mc 0 nil 0 nil))
+         (mc2 (nth 0 prep))
+         (names (nth 1 prep))
+         (witems (nth 2 prep))
+         (live-cnt (nth 3 prep))
+         (total (nth 4 prep))
+         (thunks (get mc2 "thunks"))
+         (trap-fn (xa-be-wasm-fidx "rt_wasm_oob_trap" mc2))
+         (nw (xa-be-wasm-choose-workers live-cnt mc2))
+         (live-pairs
+           (if (or (fx< live-cnt 16) (fx<= nw 1))
+             (xa-be-wasm-finish-loop (xa-be-wasm-strip-weights witems nil) amap thunks trap-fn nil)
+             (let* ((buckets (xa-air-opt-par-lpt-buckets witems nw))
+                    (tasks (xa-air-opt-par-mk-tasks buckets (list amap thunks trap-fn) nil))
+                    (res-vec (pmap-vec xa-be-wasm-finish-chunk tasks)))
+               (xa-air-opt-par-merge-runs-idx (xa-be-wasm-par-collect-runs res-vec 0 (vec-len res-vec) nil))))))
+    (list (xa-be-wasm-finish-assemble 0 total live-pairs nil) mc2 names)))
+
+;; Strip `(weight . item)` wrappers from `witems` while preserving sequential order.
+(def- xa-be-wasm-strip-weights (witems acc)
+  (if (null witems)
+    (reverse acc)
+    (xa-be-wasm-strip-weights (cdr witems) (cons (cdr (car witems)) acc))))

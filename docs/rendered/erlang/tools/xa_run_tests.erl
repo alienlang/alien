@@ -2909,6 +2909,14 @@ xrt_mt_ml_jobs(Cfg) ->
             120
         ),
         xrt_cmd_job(
+            "p5-wasm-par-size",
+            "",
+            xrt_aln_script(Repo, "tests/multi_target/p5_wasm_par_size_test.aln", nil),
+            Env,
+            Wd,
+            120
+        ),
+        xrt_cmd_job(
             "wasm32-rt-diet",
             "",
             xrt_aln_script(Repo, "tests/multi_target/wasm32_rt_diet_test.aln", nil),
