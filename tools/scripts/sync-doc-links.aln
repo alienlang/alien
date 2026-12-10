@@ -2417,6 +2417,41 @@
              (list "docs/internals.md" "docs/cli-and-tooling.md" "docs/verification-and-security.md")
              live-max nil)))))))
 
+
+;; Checks managed benchmark output totals and A100/H100 chart counts across core docs.
+(def- check-bench-output-docs-loop ((root str) (rels StrList) (live-total i64) (live-ml i64) (errs-rev StrList)) -> StrList (!fs-ro !try)
+  (if (null rels)
+    (reverse errs-rev)
+    (let* ((rel (car rels))
+           (rr (read-non-symlink-under root rel "doc"))
+           (next-errs
+             (cond
+               ((eq (car rr) 'absent) errs-rev)
+               ((eq (car rr) 'err) (cons (cdr rr) errs-rev))
+               (t (append (reverse (sde/sde-check-bench-output-doc rel (s/split-lines (cdr rr)) live-total live-ml)) errs-rev)))))
+      (check-bench-output-docs-loop root (cdr rels) live-total live-ml next-errs))))
+
+;; Verifies managed benchmark output totals and A100/H100 chart counts against live bench scripts when present.
+(def- check-bench-output-counts ((root str)) -> StrList (!fs-ro !try)
+  (let ((ur (read-non-symlink-under root "tools/scripts/update-bench-docs.aln" "script"))
+        (gr (read-non-symlink-under root "tools/scripts/gen-recsys-svgs.aln" "script")))
+    (cond
+      ((or (eq (car ur) 'absent) (eq (car gr) 'absent)) nil)
+      ((eq (car ur) 'err) (list (cdr ur)))
+      ((eq (car gr) 'err) (list (cdr gr)))
+      (t
+       (let ((core-n (sde/sde-extract-bench-core-total (cdr ur)))
+             (ml-n (sde/sde-extract-recsys-svg-count (cdr gr))))
+         (cond
+           ((fx< core-n 0)
+            (list "[BENCH-OUTPUT-COUNT] tools/scripts/update-bench-docs.aln: failed to parse core managed output total"))
+           ((fx< ml-n 0)
+            (list "[BENCH-OUTPUT-COUNT] tools/scripts/gen-recsys-svgs.aln: failed to count live bresp/emit-pair SVG pairs"))
+           (t
+            (check-bench-output-docs-loop root
+              (list "AGENTS.md" "README.md" "docs/benchmarks.md" "docs/cli-and-tooling.md")
+              (fx+ core-n ml-n) ml-n nil))))))))
+
 ;; Aggregates orphan-doc, Markdown hygiene, benchmark-JSON, code home-path, and opcode-ceiling diagnostics across root.
 (def- collect-hygiene-errors ((root str) (docs StrList) (sdocs (list any)) (extra-toks StrList)) -> StrList (!fs-ro !try)
   (let* ((idx-r (find-docs-readme-targets sdocs))
@@ -2431,8 +2466,9 @@
          (smc-errs (hyg/sdh-check-subsys-mod-counts root))
          (lean-errs (hyg/sdh-check-lean-inventory root))
          (chl-errs (check-code-home-leaks root))
-         (op-errs (check-x64-opcode-max root)))
-    (append orphan-errs (append md-errs (append json-errs (append vt-errs (append tt-errs (append ld-errs (append rl-errs (append cmc-errs (append smc-errs (append lean-errs (append chl-errs op-errs)))))))))))))
+         (op-errs (check-x64-opcode-max root))
+         (bo-errs (check-bench-output-counts root)))
+    (append orphan-errs (append md-errs (append json-errs (append vt-errs (append tt-errs (append ld-errs (append rl-errs (append cmc-errs (append smc-errs (append lean-errs (append chl-errs (append op-errs bo-errs))))))))))))))
 
 ;; Processes all target Markdown files via 3-pass pre-scan, pure pmap-vec parallel indexing, and ordered verification.
 (def- process-all-docs ((root str) (docs StrList) (aliases AliasMap) (move-map MoveMap) (extra-toks StrList)) -> (vec any) (!fs-ro !try)

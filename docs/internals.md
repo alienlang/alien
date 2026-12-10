@@ -101,19 +101,19 @@ The compiler source is organized into **198 modular `.aln` files** (178 core mod
   - **Responsibility:** Shared MIR register allocator: liveness, hole-aware linear scan, parallel-copy resolver, frame layout and scrub plans, `O(N)` sandbox allocator, post-RA checker (`xa-air-ra-*`)
 - **Target Backend Kits:**
   - **Module:** [`src/xa_be_x64.aln`](../src/xa_be_x64.aln)
-  - **Responsibility:** x86-64 kit: MIR builder, instruction selection (AVX2/SSE2 SIMD), frames, streaming peephole, emitter, checker, W^X JIT
+  - **Responsibility:** x86-64 kit: MIR builder, instruction selection (AVX2/SSE2 SIMD and R4 byte-lane leaves in [`src/xa_be_x64_media_leaf.aln`](../src/xa_be_x64_media_leaf.aln)), frames, streaming peephole, emitter, checker, W^X JIT
 - **n/a:**
   - **Module:** [`src/xa_be_a64.aln`](../src/xa_be_a64.aln)
-  - **Responsibility:** AArch64 kit: ARMv8-A encoder, ELF64 writer, MIR builder, instruction selection (128-bit NEON SIMD), frames, emitter, checker, standalone program builder, W^X JIT
+  - **Responsibility:** AArch64 kit: ARMv8-A encoder, ELF64 writer, MIR builder, instruction selection (128-bit NEON SIMD and R4 byte-lane leaves in [`src/xa_be_a64_media_leaf.aln`](../src/xa_be_a64_media_leaf.aln)), frames, emitter, checker, standalone program builder, W^X JIT
 - **n/a:**
   - **Module:** [`src/xa_be_a64_peep.aln`](../src/xa_be_a64_peep.aln)
   - **Responsibility:** AArch64 post-RA peepholes (`cset` sinking, dead/self moves, frame reload forwarding, `cbz`/`cbnz` fusion), no-heap-regs call facts (callers of NHR leaves drop counted GC frames), f64 constants (`movi`, `fmov #imm`, data-pool `adrp`+`ldr d`) ([AIR §11](AIR.md#11-backend-kits))
 - **n/a:**
   - **Module:** [`src/xa_be_wasm.aln`](../src/xa_be_wasm.aln)
-  - **Responsibility:** WebAssembly (`wasm32`) kit (`xa_be_wasm.aln`, `xa_be_wasm_isel.aln`): verified AIR-L -> Wasm32 lowering (SIMD128 `v128` lowering of every `v.*` op), shadow-stack copying GC, WASI/host FFI bridge
-- **Frontend (46 `src/xa_comp_*.aln` modules):**
+  - **Responsibility:** WebAssembly (`wasm32`) kit (`xa_be_wasm.aln`, `xa_be_wasm_isel.aln`, `xa_be_wasm_vec.aln`, [`src/xa_be_wasm_diet.aln`](../src/xa_be_wasm_diet.aln)): verified AIR-L -> Wasm32 lowering (2x128-bit SIMD128 `v128` auto-vec & lowering of every `v.*` op), shadow-stack copying GC, WASI/host FFI bridge, single-pass closed-world runtime shake, fail-closed stub verifier, and flow-sensitive string-print specialization
+- **Frontend (41 core `src/xa_comp_*.aln` modules; 55 `src/xa_comp_*.aln` total with Module Driver/Scope, Word Builtins, and AEAD leaves):**
   - **Module:** [`src/xa_comp_mac.aln`](../src/xa_comp_mac.aln)
-  - **Responsibility:** Module/context structs, 391 builtins across `src/xa_comp_mac.aln` (363) + `src/xa_comp_word.aln` (28), gradual type representation and builtin signatures, type-alias expansion, `struct`/`data`/`match` and module-macro expansion with template hygiene
+  - **Responsibility:** Module/context structs, 484 builtins across `src/xa_comp_mac.aln` (412) + `src/xa_comp_word.aln` (72), gradual type representation and builtin signatures, type-alias expansion, `struct`/`data`/`match` and module-macro expansion with template hygiene
 - **n/a:**
   - **Module:** [`src/xa_comp_traits.aln`](../src/xa_comp_traits.aln)
   - **Responsibility:** Wave-T9C traits and constrained generics (`xa-tr-*` passes A and B, separate-compilation metadata), Wave-T14 cross-unit constrained generic templates (`xa-tgx-*`), cross-module `.xao` interface seeding, and the free-var/purity/caps/shake/fixparam prepasses
