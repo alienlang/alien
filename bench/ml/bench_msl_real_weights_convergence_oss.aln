@@ -345,6 +345,7 @@
          (iters (let ((v (s/parse-int-strict (flag args "--iters" "3")))) (if (null v) 3 v)))
          (rt-bin (resolve-rt))
          (sess (ok! "start" (rt/rt-start-device rt-bin "cuda" 0)))
+         (_fi (ok! "fast ipc" (rt/rt-enable-fast-ipc! sess)))
          (rc (if (equal mode "train")
                (run-train! sess data-dir out-json)
                (run-infer! sess ckpt-dir readme-path ppl-tok-path logits-path out-json iters))))

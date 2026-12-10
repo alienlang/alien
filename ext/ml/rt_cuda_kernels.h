@@ -339,11 +339,14 @@ static void rt_topk_fast_unbind(const RtState *st); /* rt_cuda_topk_fast.h (CR7-
 static void rt_cuda_cast_unbind(RtState *st); /* rt_cuda_cast.h (CR9-W1) */
 
 static void rt_nccl_p2p_on_cuda_dlclose(void *dl_handle); /* rt_nccl_p2p.h */
+static void rt_cu_aux_force_join(RtState *st); /* rt_cuda_graph.h */
 static void rt_cuda_shutdown(RtState *st) {
     if (!st->cu.loaded && !st->cu.dl_handle) return;
 
     if (st->cu.loaded) {
         rt_cgraph_shutdown_all_prepare(st);
+        rt_cu_aux_force_join(st);
+        if (st->cu.aux_stream && st->cu.cuStreamSynchronize) (void)st->cu.cuStreamSynchronize(st->cu.aux_stream);
         if (st->cu.stream) (void)rt_cuda_sync(st);
         /* 1. Destroy every CUDA Graph (and release its pinned/deferred blocks) BEFORE unloading
          *    any PTX module, cuBLAS/cuBLASLt state or side stream that its nodes reference. */
@@ -529,6 +532,21 @@ static void rt_cuda_shutdown(RtState *st) {
             st->cu.cap_rejoin_ev = NULL;
         }
         st->cu.has_batch_events = false;
+        if (st->cu.aux_ev_fork) {
+            st->cu.cuEventDestroy_v2(st->cu.aux_ev_fork);
+            st->cu.aux_ev_fork = NULL;
+        }
+        if (st->cu.aux_ev_join) {
+            st->cu.cuEventDestroy_v2(st->cu.aux_ev_join);
+            st->cu.aux_ev_join = NULL;
+        }
+        if (st->cu.aux_stream) {
+            if (!st->poisoned && st->cu.cuStreamSynchronize) (void)st->cu.cuStreamSynchronize(st->cu.aux_stream);
+            st->cu.cuStreamDestroy_v2(st->cu.aux_stream);
+            st->cu.aux_stream = NULL;
+        }
+        st->cu.aux_saved_stream = NULL;
+        st->cu.aux_forked = false;
 
         for (int i = 1; i < RT_MAX_KERNELS; ++i) {
             if (st->kernels[i].in_use && st->kernels[i].is_ptx && st->kernels[i].cu_mod) {

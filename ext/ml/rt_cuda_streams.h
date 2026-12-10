@@ -1814,6 +1814,11 @@ static int rt_cuda_streams_try_dispatch(RtState *st, const char *verb, char **to
             snprintf(errbuf, errsz, "cannot switch stream during CUDA Graph capture");
             return -1;
         }
+        if (st->cu.aux_forked) {
+            strcpy(errcode, "ERR_INVALID_ARG");
+            snprintf(errbuf, errsz, "cannot switch user stream while aux stream is forked");
+            return -1;
+        }
         /* The bare pool: re-selecting the default stream runs nothing off it, and the non-default
          * branch below joins the default stream and marks user streams live itself. */
         RtCudaStreamsState *ss = rt_streams_pool(st, errcode, errbuf, errsz);
@@ -1852,6 +1857,11 @@ static int rt_cuda_streams_try_dispatch(RtState *st, const char *verb, char **to
         if (!st->cu.is_capturing) {
             strcpy(errcode, "ERR_INVALID_ARG");
             snprintf(errbuf, errsz, "STREAM_CAP_SET requires an active CUDA Graph capture");
+            return -1;
+        }
+        if (st->cu.aux_forked) {
+            strcpy(errcode, "ERR_INVALID_ARG");
+            snprintf(errbuf, errsz, "cannot switch user stream while aux stream is forked");
             return -1;
         }
         RtCudaStreamsState *ss = rt_streams_pool(st, errcode, errbuf, errsz);

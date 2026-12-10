@@ -188,7 +188,7 @@
          (x (l3/l3-alloc! sess "bf16" (fx* nr dd))) (o (l3/l3-alloc! sess "bf16" (fx* nr dd)))
          (zs (up-bf16 sess (rep-f 0.0 dd nil)))
          (lat (up-bf16 sess (rep-f 1.0 64 nil))) (v (up-bf16 sess (rep-f 2.0 64 nil)))
-         (rgb (l3/l3-alloc! sess "u8" (fx* (fx* 4 6) 3)))
+         (rgb (must "rgb" (rt/rt-fill sess 'u8 (fx* (fx* 4 6) 3) 0)))
          (png (cat dir "/fx_test.png")))
     (call! sess (list "L3_RANDN" x 31 0 3.0 2.0))
     (call! sess (list "FX_LN_MOD" x dd 0 0 0 zs zs o dd nr dd 0.000001))

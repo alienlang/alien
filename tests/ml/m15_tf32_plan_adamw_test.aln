@@ -605,13 +605,40 @@
          (dg (f64-mul-l dy xh nil)))
     (list dx dg dy)))
 
-;; Verifies exec_rt warp LayerNorm backward matches exact analytical FP64 gradients.
-(def- test-ln-bwd-warp-parity! ((sess rt/RtSession)) -> bool (!io !fs !fs-ro !net !try)
-  (let* ((rows 1) (cols 128) (eps 1.0e-5)
-         (xh (up-f32v! sess (det-f32-vec cols 31 0.8)))
+;; Elementwise sum of two equal-length f64 lists.
+(def- f64-add-l ((as (list f64)) (bs (list f64)) (acc (list f64))) -> (list f64)
+  (if (or (null as) (null bs))
+    (reverse acc)
+    (f64-add-l (cdr as) (cdr bs) (cons (f64+ (car as) (car bs)) acc))))
+
+;; Takes the first n elements of xs.
+(def- take-f64 ((xs (list f64)) (n i64) (acc (list f64))) -> (list f64)
+  (if (or (fx<= n 0) (null xs)) (reverse acc) (take-f64 (cdr xs) (fx- n 1) (cons (car xs) acc))))
+
+;; Drops the first n elements of xs.
+(def- drop-f64 ((xs (list f64)) (n i64)) -> (list f64)
+  (if (or (fx<= n 0) (null xs)) xs (drop-f64 (cdr xs) (fx- n 1))))
+
+;; Computes multi-row analytical FP64 LayerNorm backward (concatenated dx, summed dgamma, summed dbeta).
+(def- ln-bwd-multi-ref ((xs (list f64)) (g (list f64)) (dys (list f64)) (rows i64) (cols i64) (eps f64)
+                        (dx-acc (list f64)) (dg-acc (list f64)) (db-acc (list f64))) -> (list (list f64))
+  (if (fx<= rows 0)
+    (list dx-acc dg-acc db-acc)
+    (let* ((xr (take-f64 xs cols nil))
+           (dyr (take-f64 dys cols nil))
+           (one (ln-bwd-row-ref xr g dyr cols eps)))
+      (ln-bwd-multi-ref (drop-f64 xs cols) g (drop-f64 dys cols) (fx- rows 1) cols eps
+                        (append dx-acc (at one 0))
+                        (f64-add-l dg-acc (at one 1) nil)
+                        (f64-add-l db-acc (at one 2) nil)))))
+
+;; Verifies exec_rt warp LayerNorm backward matches exact analytical FP64 gradients for rows x cols.
+(def- check-ln-bwd-shape! ((sess rt/RtSession) (label str) (rows i64) (cols i64)) -> bool (!io !fs !fs-ro !net !try)
+  (let* ((eps 1.0e-5) (n (fx* rows cols))
+         (xh (up-f32v! sess (det-f32-vec n (fx+ 31 rows) 0.8)))
          (gh (up-f32v! sess (det-f32-vec cols 53 0.5)))
          (bh (up-f32v! sess (det-f32-vec cols 71 0.2)))
-         (dyh (up-f32v! sess (det-f32-vec cols 97 0.7)))
+         (dyh (up-f32v! sess (det-f32-vec n (fx+ 97 rows) 0.7)))
          (tx (ten/tensor-from-rt-handle xh 'f32 (list rows cols)))
          (tg (ten/tensor-from-rt-handle gh 'f32 (list cols)))
          (tb (ten/tensor-from-rt-handle bh 'f32 (list cols)))
@@ -627,19 +654,26 @@
          (got-dx (dl-f32-list! sess (ten/tensor-rt-handle (at outs 0))))
          (got-dg (dl-f32-list! sess (ten/tensor-rt-handle (at outs 1))))
          (got-db (dl-f32-list! sess (ten/tensor-rt-handle (at outs 2))))
-         (ref (ln-bwd-row-ref (dl-f32-list! sess xh) (dl-f32-list! sess gh)
-                              (dl-f32-list! sess dyh) cols eps))
+         (z (f32v->list (const-f32-vec cols 0.0) (fx- cols 1) nil))
+         (ref (ln-bwd-multi-ref (dl-f32-list! sess xh) (dl-f32-list! sess gh)
+                                (dl-f32-list! sess dyh) rows cols eps nil z z))
          (ddx (max-diff-loop got-dx (at ref 0) 0.0))
          (ddg (max-diff-loop got-dg (at ref 1) 0.0))
-         (ddb (max-diff-loop got-db (at ref 2) 0.0)))
+         (ddb (max-diff-loop got-db (at ref 2) 0.0))
+         (tol (if (fx> rows 1) 5.0e-5 1.0e-5)))
     (ok! "ln-pfree" (xrt/ml-plan-free! sess pl))
     (free-tensor-list! sess outs)
     (free-hs! sess (list xh gh bh dyh))
-    (print (cat "[PASS] Test 4b (Warp LN bwd parity): max_diff dx=" (str ddx)
+    (print (cat "[PASS] " label " (" (str rows) "x" (str cols) "): max_diff dx=" (str ddx)
                 " dgamma=" (str ddg) " dbeta=" (str ddb)))
-    (check! (cat "LN bwd dx < 1e-5 got=" (str ddx)) (f64< ddx 1.0e-5))
-    (check! (cat "LN bwd dgamma < 1e-5 got=" (str ddg)) (f64< ddg 1.0e-5))
-    (check! (cat "LN bwd dbeta < 1e-5 got=" (str ddb)) (f64< ddb 1.0e-5))))
+    (check! (cat label " dx < tol got=" (str ddx)) (f64< ddx tol))
+    (check! (cat label " dgamma < tol got=" (str ddg)) (f64< ddg tol))
+    (check! (cat label " dbeta < tol got=" (str ddb)) (f64< ddb tol))))
+
+;; Verifies exec_rt warp LayerNorm backward across single-row and multi-row (37x128) shapes.
+(def- test-ln-bwd-warp-parity! ((sess rt/RtSession)) -> bool (!io !fs !fs-ro !net !try)
+  (check-ln-bwd-shape! sess "Test 4b (Warp LN bwd parity 1-row)" 1 128)
+  (check-ln-bwd-shape! sess "Test 4c (Warp LN bwd parity multi-row)" 37 128))
 
 ;; Verifies R2 fixes: K=1 ADAMW_MULTI_STEP, eager-after-capture isolation, and PLAN_CG_PATCH guard.
 (def- test-r2-regressions! ((sess rt/RtSession)) -> bool (!io !fs !fs-ro !net !try)

@@ -24077,7 +24077,11 @@ static bool rt_xf_zero(RtState *st, char **toks, int ntoks, char *errcode, char 
         return false;
     }
     if (!rt_xf_need(&a, true, XF_FLOAT | XF_IDX, n, "dst", errcode, errbuf, errsz)) return false;
-    return rt_xf_memset0(st, &a, n, errcode, errbuf, errsz);
+    if (!rt_xf_memset0(st, &a, n, errcode, errbuf, errsz)) return false;
+    if (!st->cu.is_capturing && a.slot) {
+        rt_emb_hist_reset_handle(st, rt_slot_handle(st, a.slot), false);
+    }
+    return true;
 }
 
 /* Shared shape parsing/validation for the fused training attention verbs (head_dim 32).
