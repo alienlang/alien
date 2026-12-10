@@ -3821,7 +3821,10 @@ static bool rt_ext_multi_verb_disallowed(const char *verb) {
     return strncmp(verb, "CGRAPH_", 7) == 0 ||
            strncmp(verb, "DIST_GRAPH_", 11) == 0 ||
            strncmp(verb, "PROF_", 5) == 0 ||
-           strncmp(verb, "SHM_", 4) == 0 ||
+           (strncmp(verb, "SHM_", 4) == 0 &&
+            strcmp(verb, "SHM_DMA_AR_ASYNC") != 0 &&
+            strcmp(verb, "SHM_DMA_AG_ASYNC") != 0 &&
+            strcmp(verb, "SHM_DMA_RS_ASYNC") != 0) ||
            strcmp(verb, "EXT_MULTI") == 0 ||
            strcmp(verb, "UPLOAD_MULTI") == 0 ||
            strcmp(verb, "DOWNLOAD_MULTI") == 0 ||
@@ -4345,6 +4348,10 @@ static bool rt_ext_multi_exec(RtState *st, char *t0, char *t1, char *rest, int *
             if (st->poisoned) {
                 strcpy(sub_code, "ERR_SESSION_POISONED");
                 snprintf(sub_buf, sizeof(sub_buf), "session is poisoned");
+            } else if (st->is_inproc && strncmp(verb, "SHM_", 4) == 0) {
+                /* Same in-process SHM refusal as handle_line (SHM_DMA_*_ASYNC must not bypass it via EXT_MULTI). */
+                strcpy(sub_code, "ERR_UNSUPPORTED");
+                snprintf(sub_buf, sizeof(sub_buf), "SHM transport verbs are not available in-process");
             } else if (rt_ext_multi_verb_disallowed(verb)) {
                 strcpy(sub_code, "ERR_PARSE");
                 snprintf(sub_buf, sizeof(sub_buf), "verb not allowed in EXT_MULTI");
@@ -4650,6 +4657,12 @@ static bool handle_line(RtState *st, int fd, char *line) {
                     rt_p2p_ar_on_stream_sync(st->cu.stream);
                     if (!rt_p2p_ar_check_poison(st, p_ec, p_eb, sizeof(p_eb))) {
                         send_err(fd, req_id, 0, p_ec, p_eb);
+                        return true;
+                    }
+                    if (!rt_dma_sync_all(st)) {
+                        send_err(fd, req_id, 0,
+                                 st->poisoned ? "ERR_SESSION_POISONED" : "ERR_DIST_TIMEOUT",
+                                 "SYNC: SHM DMA channel fault or CUDA stream error");
                         return true;
                     }
                 }

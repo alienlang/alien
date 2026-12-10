@@ -492,6 +492,25 @@ async def benchmark_engine(
             st, body = await http_get(host, port, "/metrics", timeout=10.0)
             if st == 200:
                 metrics_txt = body
+        sglang_srv_args: Dict[str, Any] = {}
+        if name == "sglang":
+            st_si, body_si = await http_get(host, port, "/server_info", timeout=10.0)
+            if st_si == 200:
+                try:
+                    raw_si = json.loads(body_si)
+                    keep_keys = [
+                        "disable_cuda_graph", "disable_decode_cuda_graph", "disable_prefill_cuda_graph",
+                        "cuda_graph_backend_decode", "cuda_graph_backend_prefill",
+                        "cuda_graph_max_bs_decode", "cuda_graph_max_bs_prefill",
+                        "chunked_prefill_size", "disable_radix_cache",
+                        "attention_backend", "prefill_attention_backend", "decode_attention_backend",
+                        "sampling_backend", "quantization", "tp_size", "context_length",
+                        "mem_fraction_static",
+                    ]
+                    sglang_srv_args = {k: raw_si[k] for k in keep_keys if k in raw_si}
+                    print(f"  [sglang] Effective server_args: {sglang_srv_args}", flush=True)
+                except Exception as exc:
+                    print(f"  [sglang] WARN: /server_info parse failed: {exc}", flush=True)
 
         summary_wl: Dict[str, Any] = {}
         for w in wl_names:
@@ -532,6 +551,7 @@ async def benchmark_engine(
             "trial0_texts": trial0_texts,
             "workloads": summary_wl,
             "metrics_snapshot": metrics_txt,
+            "sglang_effective_server_args": sglang_srv_args,
         }
     finally:
         stop_process_group(proc, stop_file=stop_file)
@@ -602,8 +622,8 @@ def main() -> int:
     parser.add_argument("--trials", type=int, default=3)
     parser.add_argument("--engines", default="alien_ml,vllm,sglang")
     parser.add_argument("--base-port", type=int, default=30910)
-    parser.add_argument("--alien-tmax", type=int, default=128)
-    parser.add_argument("--alien-chunk", type=int, default=128)
+    parser.add_argument("--alien-tmax", type=int, default=1024)
+    parser.add_argument("--alien-chunk", type=int, default=576)
     parser.add_argument("--alien-mix-budget", type=int, default=64)
     parser.add_argument("--alien-pf-mode", default="wlrpf")
     parser.add_argument("--alien-pf-win", type=int, default=12)
@@ -668,7 +688,7 @@ def _run_shootout(args: argparse.Namespace, engines_req: List[str], tmpdir: str)
         ]
         if not dense_prefill_on:
             cmd.append("--no-dense-prefill")
-        bkts = ",".join(str(b) for b in [1, 2, 4, 8, 16, 32, 64, 128, 256] if b <= args.alien_tmax)
+        bkts = ",".join(str(b) for b in [1, 2, 4, 8, 16, 32, 64, 128, 256, 384, 512, 544, 576, 640, 768, 1024] if b <= args.alien_tmax)
         launch_flags["alien_ml"] = [
             "--max-seqs 64", "--max-ctx 4096", "--nblocks 2048",
             f"--tmax {args.alien_tmax}", f"--chunk {args.alien_chunk}",
@@ -679,6 +699,7 @@ def _run_shootout(args: argparse.Namespace, engines_req: List[str], tmpdir: str)
             f"dense_prefill_bf16_cache={'on' if dense_prefill_on else 'off'}",
             f"graphs=bucketed({bkts})",
             "dec-graphs=bucketed(1,2,4,8,12,16,20,24,28,32)",
+            "shm-dma-ar=ext_multi(T>=256)",
             "mb=2(T>=12)", "sharded-argmax=2KiB", "oneshot=1MiB",
         ]
         env = os.environ.copy()
@@ -864,6 +885,7 @@ def _run_shootout(args: argparse.Namespace, engines_req: List[str], tmpdir: str)
                 "sglang_nccl": sgl_ver["nccl"],
             },
             "launch_flags": launch_flags,
+            "sglang_effective_server_args": engine_results.get("sglang", {}).get("sglang_effective_server_args", {}),
             "protocol": {
                 "endpoint": "POST /v1/completions (stream=true, stream_options.include_usage=true, temperature=0, ignore_eos=true for timed workloads; ignore_eos=false for quality check)",
                 "trials": args.trials,

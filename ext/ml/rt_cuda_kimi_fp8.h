@@ -2060,7 +2060,7 @@ static int rt_km_moe_gate_up(RtState *st, char **a, char *errcode, char *errbuf,
     uint32_t ut = (uint32_t)T, ui = (uint32_t)I, ud = (uint32_t)D, ue = (uint32_t)E, uk = (uint32_t)K;
     if (!grouped) {
         void *params[] = {&px, &pp, &ps, &pi, &pout, &ut, &ui, &ud, &ue, &uk};
-        return rt_q3_launch(st, RT_Q3_FN_GU_DIRECT, (ui / 8u + 1u) / 2u, (unsigned)total, 64u, params, errcode, errbuf,
+        return rt_q3_launch(st, RT_Q3_FN_GU_DIRECT, ui / 8u, (unsigned)total, 128u, params, errcode, errbuf,
                             errsz);
     }
     CUdeviceptr po = s[4]->dev_ptr, psrt = s[5]->dev_ptr;

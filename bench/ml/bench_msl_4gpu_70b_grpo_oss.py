@@ -5,11 +5,11 @@ Strongest honest PyTorch 2.8 TP4 BF16+LoRA r=16 baseline on 4x NVIDIA A100-PCIe-
 - Full 80-layer TP4 Llama-3 70B (D=8192, H=64->16/rank, Hkv=8->2/rank, FF=28672->7168/rank)
 - Symmetric NCCL_SHM_DISABLE=0 transport matching Alien-ML
 - True differentiable Megatron TP autograd (_CopyToTP before column-parallel qkv/gu for all 160
-  backward TP4 AllReduces, _ReduceFromTP after row-parallel wo/dn, differentiable _AllReduceSum in
-  vocab-parallel token_logprobs -- zero autograd_not_implemented_fallback warnings)
+  backward TP4 AllReduces, _ReduceFromTP after row-parallel wo/dn and in vocab-parallel
+  token_logprobs -- zero autograd_not_implemented_fallback warnings)
 - Shared-prefix prefill (P unique prompts broadcast to P*G) + static KV cache [80, B, 2, max_len, 128]
 - Full 80-layer TP4 torch.cuda.CUDAGraph() decode captured OUTSIDE timed loop (with NCCL AllReduce)
-- Exact TP consensus via dist.broadcast(next_tok, src=0)
+- Exact full-vocab 128k TP4 greedy argmax via dist.all_gather_into_tensor across all 4 shards
 - Exact symmetric DPO (alpha=0 ref bypass + -F.logsigmoid + clip_grad_norm_(1.0) + fused AdamW)
 - Exact symmetric GRPO (CUDA-Graphed rollout -> pack -> alpha=0 ref bypass -> group advantage norm
   + clipped PPO surrogate + exact Schulman KL exp(delta)-delta-1 + clip_grad_norm_(1.0) + fused AdamW)
@@ -944,14 +944,14 @@ def merge_results(aln_path, pt_path, out_path, par_paths=None, awq_path=None):
             "gpu": "NVIDIA A100-SXM4-80GB (PCIe-only, no NVLink)",
             "gpu_count": 4,
             "tp": 4,
-            "interconnect": "PCIe/SHM + symmetric NCCL_SHM_DISABLE=0; Alien-ML mb=2 overlapped AllReduce + 1 MiB host two-shot",
+            "interconnect": "PCIe/SHM + symmetric NCCL_SHM_DISABLE=0; Alien-ML mb=2 overlapped SHM_DMA_AR_ASYNC + 1 MiB host two-shot",
             "nccl_version": pt.get("nccl_version", "unknown"),
             "nccl_shm_disable": int(pt.get("nccl_shm_disable", 0)),
             "alien_architecture": (
                 "single_process_4gpu_controller + "
                 + ("BF16_real_base" if is_bf16 else "AWQ_W4A16_base")
-                + " + fused_QKV_GateUp_LoRA_r16 + mb2_overlap + zero_remat + TP4_sharded_LM_head"
-                + " + CUDA_Graph_rollout + OPTIM_MULTI_ADAMW + 0ms_weight_sync"
+                + " + fused_QKV_GateUp_LoRA_r16 + mb2_SHM_DMA_overlap + EXT_MULTI + zero_remat"
+                + " + TP4_sharded_LM_head + single_RPC_CUDAGraph_rollout + RL_LORA_PTX + OPTIM_MULTI_ADAMW + 0ms_weight_sync"
             ),
             "alien_weight_storage": (
                 f"BF16_real_llama3_3_70b ({min(aln_peaks):.2f}-{max(aln_peaks):.2f} GiB/GPU peak; exact BF16 parity with PyTorch)"

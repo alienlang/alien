@@ -75,7 +75,7 @@
          (sp (tp4/tp4-split-segs seg 256)))
     (check "Qwen3 single-digit encodes '2026' as 4 digit tokens" (fx= (length enc) 4))
     (check "Qwen3 ChatML starts with <|im_start|>" (fx= (car chat) 298))
-    (check "buckets up to 512 include 256 and 512" (equal bs (list 1 2 4 8 16 32 64 128 256 512)))
+    (check "buckets up to 512 include 256, 384, and 512" (equal bs (list 1 2 4 8 16 32 64 128 256 384 512)))
     (check "bucket-of 400 == 512" (fx= (tp4/tp4-bucket-of bs 400) 512))
     (check "mb=2 split half 0 has 256 tokens" (fx= (length (nth 2 (car (car sp)))) 256))
     (check "mb=2 split half 1 has 144 tokens" (fx= (length (nth 2 (car (cdr sp)))) 144))
@@ -175,6 +175,21 @@
       (check "vllm English output coherent" (fx> (len (sj/jget-str par "vllm_sample_text" "")) 20))
       (check "41-prompt greedy parity audit present"
              (and (not (null gm)) (not (null (sj/jget-map gm "alien_ml_vs_vllm" nil)))))
+      (let* ((av (sj/jget-map gm "alien_ml_vs_vllm" (map)))
+             (av-all (sj/jget-map av "all_41_prompts" (map)))
+             (av-c1 (sj/jget-map av "http_c1_interactive" (map)))
+             (av-c8 (sj/jget-map av "http_c8_prefix_cache" (map))))
+        (check "alien_ml_vs_vllm all_41_prompts 64-char prefix match >= 26/41"
+               (fx>= (sj/jget-int av-all "prefix_64char_match" 0) 26))
+        (check "alien_ml_vs_vllm C=1 64-char prefix match == 1/1"
+               (fx>= (sj/jget-int av-c1 "prefix_64char_match" 0) 1))
+        (check "alien_ml_vs_vllm C=8 64-char prefix match >= 5/8"
+               (fx>= (sj/jget-int av-c8 "prefix_64char_match" 0) 5)))
+      (let ((as (sj/jget-map gm "alien_ml_vs_sglang" nil)))
+        (if (not (null as))
+          (check "alien_ml_vs_sglang all_41_prompts 64-char prefix match >= 26/41"
+                 (fx>= (sj/jget-int (sj/jget-map as "all_41_prompts" (map)) "prefix_64char_match" 0) 26))
+          t))
       (check-wl res "http_c1_interactive")
       (check-wl res "http_c8_prefix_cache")
       (check-wl res "http_c32_saturated")

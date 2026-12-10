@@ -147,6 +147,24 @@
       (tp4/tp4-rpc-each! ss (cmds4 rk (tp4/tp4-j (list "OPTIM_PACK_LIST" (nth rk lids) 0))) 60000)
       lids))
 
+  ;; Appends all layers' FP32->BF16 LoRA shadow cast commands onto batch acc (1 EXT_MULTI launch vs 640 RPCs).
+  (def- build-sync-acc ((ls (list any)) (acc (list (list str)))) -> (list (list str))
+    (if (null ls) acc
+      (let* ((ly (car ls))
+             (a1 (add-lora-sync-cmds (get ly 'lq) acc))
+             (a2 (add-lora-sync-cmds (get ly 'lo) a1))
+             (a3 (add-lora-sync-cmds (get ly 'lg) a2))
+             (a4 (add-lora-sync-cmds (get ly 'ld) a3)))
+        (build-sync-acc (cdr ls) a4))))
+
+  ;; Appends one LoRA adapter's (a->a16, b->b16) XFORM_CAST commands onto batch acc.
+  (def- add-lora-sync-cmds ((lo any) (acc (list (list str)))) -> (list (list str))
+    (let* ((na (fx* (get lo 'r) (get lo 'k))) (nb (fx* (get lo 'n) (get lo 'r)))
+           (a1 (tp4/tp4-batch-add4 acc (cmds4 rk
+                 (tp4/tp4-j (list "XFORM_CAST" (nth rk (get lo 'a)) (nth rk (get lo 'a16)) na))))))
+      (tp4/tp4-batch-add4 a1 (cmds4 rk
+        (tp4/tp4-j (list "XFORM_CAST" (nth rk (get lo 'b)) (nth rk (get lo 'b16)) nb))))))
+
   ;; Allocates optimizer state, norm scratch, and packed sharded/replicated/zbuf lists across all 4 ranks.
   (def- build-opt-state! ((ss (list rt/RtSession)) (ls (list any))) -> any (!io !net !try)
     (let* ((ostate (tp4/tp4-map-parse-i
@@ -158,9 +176,10 @@
            (tp (collect-opt-tuples ls nil nil))
            (opt-sh (pack-opt4! ss "ADAM" (car tp)))
            (opt-rep (pack-opt4! ss "ADAM" (cdr tp)))
-           (zlist (pack-opt4! ss "G" (list (list zbuf)))))
+           (zlist (pack-opt4! ss "G" (list (list zbuf))))
+           (sync-b (tp4/tp4-batch-compile (build-sync-acc ls (tp4/tp4-batch-empty)) 2000)))
       (map 'ostate ostate 'nbuf nbuf 'zbuf zbuf 'ev-r ev-r 'ev-d ev-d
-           'opt-sh opt-sh 'opt-rep opt-rep 'zlist zlist)))
+           'opt-sh opt-sh 'opt-rep opt-rep 'zlist zlist 'sync-batches sync-b)))
 
   ;; Queries current allocated GPU bytes on rank 0 via INFO (for honest model_vram_gib reporting).
   (def grpo70-model-bytes ((ss (list rt/RtSession))) -> i64 (!io !net !try)
@@ -195,7 +214,7 @@
                  (list (get opt 'ostate) (get opt 'nbuf) (get opt 'zbuf)))))
            (_sy (tp4/tp4-rpc-all! ss "SYNC" 60000))
            (mb (grpo70-model-bytes ss)))
-      (map 'cfg c 'bf16-base nil 'r r 'alpha alpha 'scale (f64/ alpha (f64 r))
+      (map 'cfg c 'bf16-base nil 'frozen-base t 'r r 'alpha alpha 'scale (f64/ alpha (f64 r))
            'embed (get base 'embed) 'fnorm (get base 'fnorm) 'lm (get base 'lm)
            'layers layers 'opt opt 'handles hs 'model-bytes mb 'load-ms (get base 'load-ms))))
 
@@ -244,7 +263,7 @@
                        (append (bf16-w-hlist layers nil) (lora-hlist layers nil))))
            (_sy (tp4/tp4-rpc-all! ss "SYNC" 60000))
            (mb (grpo70-model-bytes ss)))
-      (map 'cfg c 'bf16-base t 'r r 'alpha alpha 'scale (f64/ alpha (f64 r))
+      (map 'cfg c 'bf16-base t 'frozen-base t 'r r 'alpha alpha 'scale (f64/ alpha (f64 r))
            'embed (get base 'embed) 'fnorm (get base 'fnorm) 'lm (get base 'lm)
            'layers layers 'opt opt 'handles hs 'model-bytes mb 'load-ms (get base 'load-ms))))
 
@@ -318,7 +337,7 @@
            (hs (append (list emb fnorm lm (get opt 'ostate) (get opt 'nbuf) (get opt 'zbuf))
                        (append (bf16-w-hlist layers nil) (lora-hlist layers nil))))
            (_sy (tp4/tp4-rpc-all! ss "SYNC" 60000)))
-      (map 'cfg c 'bf16-base t 'r r 'alpha alpha 'scale (f64/ alpha (f64 r))
+      (map 'cfg c 'bf16-base t 'frozen-base t 'r r 'alpha alpha 'scale (f64/ alpha (f64 r))
            'embed emb 'fnorm fnorm 'lm lm 'layers layers 'opt opt 'handles hs
            'model-bytes (grpo70-model-bytes ss) 'load-ms 0.0)))
 
@@ -388,4 +407,4 @@
                                                          lr 0.9 0.999 0.00000001 wd fl-sh))) 60000)
         (tp4/tp4-rpc-each! ss (cmds4 rk (tp4/tp4-j (list "OPTIM_MULTI_ADAMW" (nth rk rp) (nth rk os)
                                                          lr 0.9 0.999 0.00000001 wd fl-rp))) 60000))
-      (grpo70-sync-shadows! ss (get md 'layers)))))
+      (tp4/tp4-batch-run! ss (get opt 'sync-batches)))))
