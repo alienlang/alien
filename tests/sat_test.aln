@@ -517,7 +517,27 @@
           (test (not (sat/sat-run-model-ok (d/make-flatcnf 2 1 (put (i32-vec-make 2 0) 0 -999)) grun)) "flat: out-of-range literal rejected")
           (test (match (d/drat-parse-flat "c comment\n1 0\n0\n" 2) ((r/Ok v) (equal (len v) 3)) (_ nil)) "drat: first-line comment")
           (test (not (k/check-drup-flat empty-norm 1 (i32-vec-make 0 0) -99 999)) "drup: span checked before empty clause")
-          (test (k/check-drup-flat empty-norm 1 (i32-vec-make 0 0) 0 0) "drup: empty clause refutes"))))
+          (test (k/check-drup-flat empty-norm 1 (i32-vec-make 0 0) 0 0) "drup: empty clause refutes")
+          (test (match (sat/sat-solve-opts 1 '((1)) (sat/make-satopts 9223372036854775807 10 10 10)) ((sat/Sat _) t) (_ nil))
+                "opts: i64max clamps cleanly without trapping")
+          (test (match (sat/sat-solve-opts 1 '((1)) (sat/make-satopts 10 10 1152921504606846976 10)) ((sat/Sat _) t) (_ nil))
+                "opts: 2^60 BigInt field clamps cleanly")
+          (test (unknown (sat/sat-solve-opts 1 '((1)) (sat/make-satopts -9223372036854775808 10 10 10)) "invalid-options")
+                "opts: i64min returns invalid-options")
+          (test (match (sat/dimacs-parse (cat (str-repeat "c\r" 20000) "p cnf 1 1\r1 0\r"))
+                  ((r/Ok c) (and (fx= (sat/cnf-nvars c) 1) (fx= (length (sat/cnf-clauses c)) 1))) (_ nil))
+                "dimacs: 20k CR-only comments parse linearly"))))
+
+;; Repeats s n times in O(log n) concatenations for regression inputs.
+(def- str-repeat ((s str) (n i64)) -> str
+  (str-repeat-go s n ""))
+
+;; Helper for binary-exponentiation string repeat.
+(def- str-repeat-go ((s str) (n i64) (acc str)) -> str
+  (cond
+    ((fx<= n 0) acc)
+    ((fx= (fxand n 1) 1) (str-repeat-go (cat s s) (fxshr n 1) (cat acc s)))
+    (t (str-repeat-go (cat s s) (fxshr n 1) acc))))
 
 ;; Filters out successful checks while retaining a precise failure list.
 (def- failures ((xs (list str)) (acc (list str))) -> (list str)
