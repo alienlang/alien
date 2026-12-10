@@ -516,7 +516,7 @@ fun view(s: State): Any? {
   - **1.68x** faster real-weight `Gemma-4-31B` NVFP4 than PyTorch `CUDAGraph` at **1.95x** less VRAM ([results](bench/ml/results_msl_gemma4_31b_nvfp4_oss.json))
   - **1.90x** faster real-weight `GPT-OSS-120B` MXFP4 (`136.1 tok/s` `B=1`) than PyTorch + Triton ([results](bench/ml/results_msl_gpt_oss_120b_mxfp4_oss.json))
 - **Multi-GPU 70B live serving, training & RL (4x/8xA100 & 2xH100 NV18):**
-  - Live 2xH100 NV18 `sm_90a` vs PyTorch `2.11`: **1.15x-1.31x** faster 70B TP2 `B=1/8` decode (PyTorch leads `B=32`), **1.03x-1.22x** 8B FSDP2 training, and **658 TF** BF16 / **755 TF** FP8 FA3 ([results](bench/ml/results_msl_2xh100_sm90a_oss.json))
+  - Live 2xH100 NV18 `sm_90a` vs PyTorch `2.11` (**0** PyTorch wins across all 14 serving/training configs): **1.15x-1.29x** faster 70B TP2 decode (`1,682 tok/s` FP8 `B=32`), **1.04x-1.22x** 8B FSDP2 training, and **665 TF** BF16 / **751 TF** FP8 FA3 ([results](bench/ml/results_msl_2xh100_sm90a_oss.json))
   - Live 4xA100 `Llama-3.3-70B` HTTP/SSE serving vs vLLM & SGLang ([results](bench/ml/results_msl_4gpu_live_serving_oss.json)):
     - **4.82x** faster cold start than vLLM and **6.46x** faster than SGLang (**19.1 s**) at **30%** less VRAM
     - **1.03x-1.16x** higher throughput than vLLM (**1.02x-1.07x** SGLang) and **2.01x** faster prefix-cache TTFT
