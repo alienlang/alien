@@ -847,14 +847,76 @@
              (list "media_resize:v-area-row!:lanes5" (fx>= (count-live-calls-in-expr f-va "mg/area-v-u8") 5)))))
     (missing-checks checks nil)))
 
-;; Checks structural drift for W10 JPEG decode + encode callers (P12/P13/P14) and decode/encode isolation.
-(def- check-jpeg-caller-links ((jp-raw str) (js-raw str) (jc-raw str) (ji-raw str) (jh-raw str) (je-raw str)) -> (list str)
-  (let* ((jp (strip-aln jp-raw 0 (len jp-raw) nil nil (strbuf-new (len jp-raw))))
-         (js (strip-aln js-raw 0 (len js-raw) nil nil (strbuf-new (len js-raw))))
-         (jc (strip-aln jc-raw 0 (len jc-raw) nil nil (strbuf-new (len jc-raw))))
-         (ji (strip-aln ji-raw 0 (len ji-raw) nil nil (strbuf-new (len ji-raw))))
-         (jh (strip-aln jh-raw 0 (len jh-raw) nil nil (strbuf-new (len jh-raw))))
-         (je (strip-aln je-raw 0 (len je-raw) nil nil (strbuf-new (len je-raw))))
+;; True iff AST e contains an exact S-expression call form pat in a live non-discarded position.
+(def- live-exact-call? ((e any) (pat any)) -> bool
+  (cond
+    ((equal e pat) t)
+    ((not (pairp e)) nil)
+    (t (let ((hd (car e)) (tl (cdr e)))
+         (cond
+           ((and (stringp hd) (equal hd "or")) (and (not (eq (const-truth e) 'true)) (live-exact-sc? tl 'true pat)))
+           ((and (stringp hd) (equal hd "and")) (and (not (eq (const-truth e) 'false)) (live-exact-sc? tl 'false pat)))
+           ((and (stringp hd) (equal hd "if"))
+            (let* ((test (car tl)) (ct (const-truth test))
+                   (t-br (if (pairp (cdr tl)) (car (cdr tl)) nil))
+                   (e-br (if (and (pairp (cdr tl)) (pairp (cdr (cdr tl)))) (car (cdr (cdr tl))) nil)))
+              (cond
+                ((eq ct 'true) (or (live-exact-call? test pat) (live-exact-call? t-br pat)))
+                ((eq ct 'false) (or (live-exact-call? test pat) (live-exact-call? e-br pat)))
+                (t (or (live-exact-call? test pat) (live-exact-call? t-br pat) (live-exact-call? e-br pat))))))
+           ((and (stringp hd) (equal hd "progn")) (live-exact-seq? tl pat))
+           (t (live-exact-list? tl pat)))))))
+
+;; Short-circuit helper for live-exact-call?.
+(def- live-exact-sc? ((xs (list any)) (dead-sym sym) (pat any)) -> bool
+  (cond ((null xs) nil) ((eq (const-truth (car xs)) dead-sym) nil)
+        ((live-exact-call? (car xs) pat) t) (t (live-exact-sc? (cdr xs) dead-sym pat))))
+
+;; Sequence helper for live-exact-call?.
+(def- live-exact-seq? ((xs (list any)) (pat any)) -> bool
+  (cond ((null xs) nil) ((null (cdr xs)) (live-exact-call? (car xs) pat)) (t (live-exact-seq? (cdr xs) pat))))
+
+;; List helper for live-exact-call?.
+(def- live-exact-list? ((xs (list any)) (pat any)) -> bool
+  (cond ((null xs) nil) ((live-exact-call? (car xs) pat) t) (t (live-exact-list? (cdr xs) pat))))
+
+;; True iff exact predicate call pat controls a live conditional with distinct branches in AST e.
+(def- pred-exact-branch? ((e any) (pat any)) -> bool
+  (if (not (pairp e))
+    nil
+    (let ((hd (car e)) (tl (cdr e)))
+      (cond
+        ((and (stringp hd) (equal hd "if") (fx>= (len tl) 3))
+         (let ((test (nth 0 tl)) (br1 (nth 1 tl)) (br2 (nth 2 tl)) (ct (const-truth (nth 0 tl))))
+           (or (and (eq ct 'unknown) (live-exact-call? test pat) (not (equal br1 br2)))
+               (and (not (eq ct 'false)) (pred-exact-branch? br1 pat))
+               (and (not (eq ct 'true)) (pred-exact-branch? br2 pat)))))
+        ((and (stringp hd) (equal hd "cond")) (pred-exact-cond? tl pat))
+        (t (pred-exact-list? tl pat))))))
+
+;; Cond helper for pred-exact-branch?.
+(def- pred-exact-cond? ((clauses (list any)) (pat any)) -> bool
+  (if (null clauses)
+    nil
+    (let* ((c0 (car clauses)) (rest (cdr clauses))
+           (test (if (pairp c0) (car c0) nil))
+           (br0 (if (and (pairp c0) (pairp (cdr c0))) (cdr c0) nil))
+           (br1 (if (and (not (null rest)) (pairp (car rest)) (pairp (cdr (car rest)))) (cdr (car rest)) nil)))
+      (or (and (not (null rest)) (eq (const-truth test) 'unknown) (live-exact-call? test pat) (not (equal br0 br1)))
+          (pred-exact-list? br0 pat)
+          (pred-exact-cond? rest pat)))))
+
+;; List helper for pred-exact-branch?.
+(def- pred-exact-list? ((xs (list any)) (pat any)) -> bool
+  (cond ((null xs) nil) ((pred-exact-branch? (car xs) pat) t) (t (pred-exact-list? (cdr xs) pat))))
+
+;; Checks structural drift for W10 JPEG decode + encode callers (P12/P13/P14) with exact live arg checks and
+;; full 8-root decode/encode isolation.
+(def- check-jpeg-caller-links ((jp-raw str) (js-raw str) (jc-raw str) (ji-raw str) (jh-raw str)
+                               (im-raw str) (mg-raw str) (md-raw str) (je-raw str)) -> (list str)
+  (let* ((strip1 (lambda ((raw str)) (strip-aln raw 0 (len raw) nil nil (strbuf-new (len raw)))))
+         (jp (strip1 jp-raw)) (js (strip1 js-raw)) (jc (strip1 jc-raw)) (ji (strip1 ji-raw))
+         (jh (strip1 jh-raw)) (im (strip1 im-raw)) (mg (strip1 mg-raw)) (md (strip1 md-raw)) (je (strip1 je-raw))
          (f-cfg (parse-def-form jp "(def- check-frame-geom "))
          (f-hsos (parse-def-form jp "(def- handle-sos "))
          (f-psos (parse-def-form jp "(def- parse-sos-comps "))
@@ -864,23 +926,41 @@
          (f-pfd (parse-def-form js "(def- pac-first-dir "))
          (f-dqt (parse-def-form je "(def- build-dqt-loop "))
          (f-dht (parse-def-form je "(def jpeg-enc-validate-dht "))
+         (f-stdh (parse-def-form je "(def- build-std-huff "))
+         (f-opth (parse-def-form je "(def- build-opt-huff "))
          (no-enc? (lambda ((src str)) (and (fx< (s/index-of src "jpeg_enc") 0) (fx< (s/index-of src "jpeg_fdct") 0))))
          (checks
            (list
-             (list "jpeg:check-frame-geom:p12" (pred-controls-distinct-branch? f-cfg "mg/jpeg-mcu-bounds-ok" ""))
-             (list "jpeg:handle-sos:p13" (pred-controls-distinct-branch? f-hsos "mg/jpeg-scan-spec-ok" ""))
-             (list "jpeg:parse-sos-comps:p13" (pred-controls-distinct-branch? f-psos "mg/jpeg-scan-spec-ok" ""))
-             (list "jpeg_scan:base-ac-sym:p13-both" (fx>= (count-pred-branches f-bas "mg/jpeg-ac-step-ok") 2))
-             (list "jpeg_scan:base-ac-reg:p13" (pred-controls-distinct-branch? f-bar "mg/jpeg-ac-step-ok" ""))
-             (list "jpeg_scan:pac-first-sym:p13-both" (fx>= (count-pred-branches f-pfs "mg/jpeg-ac-step-ok") 2))
-             (list "jpeg_scan:pac-first-dir:p13" (pred-controls-distinct-branch? f-pfd "mg/jpeg-ac-step-ok" ""))
+             (list "jpeg:check-frame-geom:p12"
+                   (pred-exact-branch? f-cfg (list "mg/jpeg-mcu-bounds-ok" "w" "h" "nf" "h1" "v1" "h2" "v2" "h3" "v3" "h4" "v4" "prog" "max-bytes")))
+             (list "jpeg:handle-sos:p13"
+                   (pred-exact-branch? f-hsos (list "mg/jpeg-scan-spec-ok" "prog" "ns" "ss" "se" "ah" "al" "1")))
+             (list "jpeg:parse-sos-comps:p13"
+                   (pred-exact-branch? f-psos (list "mg/jpeg-scan-spec-ok" "prog" "ns" "ss" "se" "ah" "al" "blk-sum")))
+             (list "jpeg_scan:base-ac-sym:p13-zrl"
+                   (pred-exact-branch? f-bas (list "mg/jpeg-ac-step-ok" "k" "16" "63" "t")))
+             (list "jpeg_scan:base-ac-sym:p13-ac"
+                   (pred-exact-branch? f-bas (list "mg/jpeg-ac-step-ok" "k" "r" "63" "nil")))
+             (list "jpeg_scan:base-ac-reg:p13"
+                   (pred-exact-branch? f-bar (list "mg/jpeg-ac-step-ok" "k" "r" "63" "nil")))
+             (list "jpeg_scan:pac-first-sym:p13-zrl"
+                   (pred-exact-branch? f-pfs (list "mg/jpeg-ac-step-ok" "k" "16" "se" "t")))
+             (list "jpeg_scan:pac-first-sym:p13-ac"
+                   (pred-exact-branch? f-pfs (list "mg/jpeg-ac-step-ok" "k" "r" "se" "nil")))
+             (list "jpeg_scan:pac-first-dir:p13"
+                   (pred-exact-branch? f-pfd (list "mg/jpeg-ac-step-ok" "k" "r" "se" "nil")))
              (list "jpeg_enc:build-dqt-loop:p14-qscale" (live-call-in-expr? f-dqt "eg/jpeg-enc-qscale"))
              (list "jpeg_enc:validate-dht:p14-kraft" (pred-controls-distinct-branch? f-dht "eg/jpeg-enc-huff-kraft-ok" ""))
+             (list "jpeg_enc:build-std-huff:p14-dht" (live-call-in-expr? f-stdh "jpeg-enc-validate-dht"))
+             (list "jpeg_enc:build-opt-huff:p14-dht" (live-call-in-expr? f-opth "jpeg-enc-validate-dht"))
              (list "jpeg:no-enc-import" (no-enc? jp))
              (list "jpeg_scan:no-enc-import" (no-enc? js))
              (list "jpeg_color:no-enc-import" (no-enc? jc))
              (list "jpeg_idct:no-enc-import" (no-enc? ji))
-             (list "jpeg_huff:no-enc-import" (no-enc? jh)))))
+             (list "jpeg_huff:no-enc-import" (no-enc? jh))
+             (list "image:no-enc-import" (no-enc? im))
+             (list "media_geom:no-enc-import" (no-enc? mg))
+             (list "media_decode:no-enc-import" (no-enc? md)))))
     (missing-checks checks nil)))
 
 ;; Collects labels of failed caller checks.
@@ -995,10 +1075,12 @@
              (jc (read-file "lib/jpeg_color.aln"))
              (ji (read-file "lib/jpeg_idct.aln"))
              (jh (read-file "lib/jpeg_huff.aln"))
+             (mg (read-file "lib/media_geom.aln"))
+             (md (read-file "lib/media_decode.aln"))
              (je (read-file "lib/jpeg_enc.aln"))
              ;; 0) Baseline must be completely clean (0 missing checks) so negative tests cannot pass via baseline failure!
              (base-miss (append (check-all-caller-links pf pu pn im mf mr my ml mz)
-                                (check-jpeg-caller-links jp js jc ji jh je)))
+                                (check-jpeg-caller-links jp js jc ji jh im mg md je)))
              ;; 1) Spoof: import Std + trivial True theorem
              (spoof (cat "import Std\nnamespace MediaProofs\n"
                          "theorem p1_plain : True := True.intro\n#print axioms p1_plain\nend MediaProofs\n"))
@@ -1127,7 +1209,9 @@
                                     (check-jpeg-caller-links
                                       (read-file "lib/jpeg.aln") (read-file "lib/jpeg_scan.aln")
                                       (read-file "lib/jpeg_color.aln") (read-file "lib/jpeg_idct.aln")
-                                      (read-file "lib/jpeg_huff.aln") (read-file "lib/jpeg_enc.aln")))))
+                                      (read-file "lib/jpeg_huff.aln") (read-file "lib/image.aln")
+                                      (read-file "lib/media_geom.aln") (read-file "lib/media_decode.aln")
+                                      (read-file "lib/jpeg_enc.aln")))))
                  (if (not (null caller-miss))
                    (progn (print-err (cat "[FAIL] structural caller drift check failed: "
                                           (string-join caller-miss ", "))) 1)
