@@ -86,6 +86,8 @@
            (or (and (equal fnm "coding-parse") (eq (arg x 0) 'equal) (eq (arg x 1) 's)
                     (member (arg x 2) '("identity" "gzip" "x-gzip" "deflate" "zstd" "br")))
                (and (equal fnm "commas") (equal x '(equal token "")))))
+      ;; Public JWT header base64url prefix ("{\"alg\":\"...\"}") check before signature verification.
+      (and (equal p "lib/webauth.aln") (equal fnm "jwt-header-slice-p") (equal x '(string-eq-at token 0 expected)))
       ;; cron's mac is macro-expanded schedule text, not a message authentication code.
       (and (equal p "lib/cron.aln") (equal fnm "cron-parse-opts") (equal x '(equal mac s)))))
 
@@ -133,6 +135,9 @@
      (or (and (equal fnm "ws-sha1") (equal n "bytes-sha1"))
          (and (equal fnm "ws-accept-key") (equal n "ws-sha1"))))
     ((equal p "lib/websocket.aln") (and (equal fnm "ws-accept-key") (equal n "sha1-pair")))
+    ;; RFC 4226 / RFC 6238 HMAC-SHA1 OTP (PRF security, >= 128-bit key enforced in lib/webauth.aln).
+    ((member n '("hotp-sha1" "totp-sha1" "totp-verify-sha1")) t)
+    ((equal p "lib/webauth.aln") (and (equal fnm "otp-mac") (equal n "bytes-hmac-sha1")))
     ;; Compatibility primitives only; call sites elsewhere are checked independently.
     ((equal p "lib/crypto_hash.aln")
      (or (and (equal fnm "sha1-hex") (equal n "sha1"))
@@ -371,6 +376,8 @@
          (equal (scan auth "(bytes-hmac-sha1 key msg)") "<top>: legacy-alg (bytes-hmac-sha1)")
          (equal (scan "lib/db_mobile/engine.aln" "(bytes-sha1 msg)") "<top>: legacy-alg (bytes-sha1)")
          (equal (scan "lib/privacy/policy.aln" "(bytes-hmac-sha1 k m)") "<top>: legacy-alg (bytes-hmac-sha1)")
+         (null (scan "lib/os_vault_store.aln" "(wa/totp-sha1 key now 30 6)"))
+         (equal (scan "lib/os_vault_store.aln" "(bytes-hmac-sha1 key msg)") "<top>: legacy-alg (bytes-hmac-sha1)")
          (equal (scan "lib/browser/net_live.aln" "(def- new-nonce () (sys-time-ns))") "new-nonce: clock-rng")
          (equal (scan tls "(set-min-version \"TLSv1.1\")") "tls-version")
          (equal (scan auth "(mint-token 32 (sys-time-ns))") "<top>: clock-rng (mint-token)")
