@@ -85,7 +85,8 @@
     ((equal id "w7_kernels")
      (list (list "w7 alien ref parity") (list "w7 air-l audit") (list "w7 x86-64 instruction audit")
            (list "w7 aarch64 instruction audit") (list "w7 x86-64 native parity")
-           (list "w7 aarch64 qemu parity") (list "w7 wasm32 under node") (list "w7 wasm32 under bun")
+           (list "w7 aarch64 qemu parity") (list "w7 wasm32 c11 parity")
+           (list "w7 wasm32 under node") (list "w7 wasm32 under bun")
            (list "w7_kernels:")))
     (t (list (list "no such suite")))))
 
