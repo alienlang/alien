@@ -1034,7 +1034,7 @@ See **[Language Intro: Quickstart](docs/language-intro.md#quickstart)** for dail
 - **[AlienMVC User Guide](docs/ALIEN-MVC-GUIDE.md):** Compile-time MVC (`lib/mvc/`, 58 modules) across Web, AlienTouch, Desktop, and AlienOS (143 Lean proofs).
 - **[AlienTouch Guide](docs/TOUCH.md):** Native iOS UIKit, Android View, and Web/PWA UI (`lib/touch/`), `AMBC v1` hot reload, AOT, and [`AlienPic`](examples/alienpic/README.md).
 - **[AlienAudio DSP Guide](docs/AUDIO-DSP.md):** Zero-alloc real-time audio DSP (`lib/audio_rt/`), freestanding C11, direct AArch64 NEON, Wasm32 SIMD128, and WebRTC-parity voice stack.
-- **[AlienGames Design & Showcase](docs/ALIEN-GAMES-DESIGN.md):** Deterministic Wasm32 game SDK (`lib/game/`), zero-import `53.3 KiB` gz9 live compiler (`1.66 ms` p50 hot-reload), and [Live Showcase](https://alienlang.github.io/alien/games/).
+- **[AlienGames User Guide](docs/ALIEN-GAMES-GUIDE.md):** Deterministic Wasm32 game SDK (`lib/game/`), zero-import `53.3 KiB` gz9 live compiler (`1.88 ms` p50 hot-reload), `21.2x` smaller Wasm than Go, and [Live Showcase](https://alienlang.github.io/alien/games/).
 - **[AlienBrowser User Guide](docs/ALIEN-BROWSER-GUIDE.md):** Capability-isolated AML & Legacy browser (`lib/browser/`, 72 modules; [Design](docs/ALIEN-BROWSER-DESIGN.md)), OPFS persistence, ADMC v2 3-table Merkle sync, Pike VM RegExp, `670 KiB` cold Wasm32, and 611 Lean proofs.
 - **[Alien-ML User Guide](docs/ML-GUIDE.md):** Pure `nn`/`autograd`, direct PTX 7.x & `deftile` GPU kernels, DDP/FSDP/TP training, quantized serving, and 352 proofs.
 - **[AlienDW User Guide](docs/ALIEN-DW-GUIDE.md):** AlienQL lakehouse (`lib/dw/`), `io_uring` Parquet, `AlienDW-Lite` Wasm, GPU kernels, and Lean proofs.
