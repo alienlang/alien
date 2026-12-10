@@ -1,7 +1,7 @@
 {
   "schema": "adsp-bench-mac-a64-v1",
   "tier": "MAC",
-  "note": "Apple Silicon arm64 certification and baseline benchmark snapshot (Wave 3 Slice 5; sections 7.4, 8.1, 10.2, 10.5). Native Alien arms time the full public _process ABI; matched C++ arms time bare DSP kernels; JUCE 8.0.6 arms time static library calls (separate product cohort). Direct NEON baseline uses the Wave 3 Slice 2 stack-eval backend prior to linear-scan NEON register allocation.",
+  "note": "Apple Silicon arm64 certification and benchmark snapshot (sections 7.4, 8.1, 10.2, 10.5). Native Alien arms time the full public _process ABI; matched C++ arms time bare DSP kernels; JUCE 8.0.6 arms time static library calls (separate product cohort). Direct NEON arm uses structured linear-scan register allocation (audio_rt.a64_regalloc), pure-NEON safe32 with pinned v30/v31, fmov #imm8 splats, bit/bif selects, Sethi-Ullman select ordering, and denan CSE.",
   "platform": {
     "arch": "arm64",
     "cpu": "Apple M4 Pro (Virtual)",
@@ -69,11 +69,11 @@
     }
   },
   "object_sizes_bytes": {
-    "adsp_w1_gain_mix_macos_o": 7664,
-    "adsp_w1_biquad8_macos_o": 31512,
-    "adsp_w2_svf16_macos_o": 13584,
-    "adsp_w3_synth64_macos_o": 22960,
-    "adsp_w6_comp_lim_macos_o": 18624
+    "adsp_w1_gain_mix_macos_o": 7488,
+    "adsp_w1_biquad8_macos_o": 17624,
+    "adsp_w2_svf16_macos_o": 8848,
+    "adsp_w3_synth64_macos_o": 15296,
+    "adsp_w6_comp_lim_macos_o": 11680
   },
   "direct_neon_vs_cpp_matched": {
     "parity": "BIT_EXACT_0ULP",
@@ -91,10 +91,10 @@
         "calls_per_round": 19968,
         "warmup_calls": 2000,
         "batch_size": 64,
-        "us_median": 15.5156,
-        "batch_us_p99": 17.125,
-        "batch_us_max": 18.5625,
-        "rtf": 171.9
+        "us_median": 1.9531,
+        "batch_us_p99": 2.5625,
+        "batch_us_max": 2.875,
+        "rtf": 1365.3
       },
       {
         "workload": "W1_biquad8",
@@ -104,10 +104,10 @@
         "calls_per_round": 19968,
         "warmup_calls": 2000,
         "batch_size": 64,
-        "us_median": 1.2656,
-        "batch_us_p99": 1.6094,
-        "batch_us_max": 1.7656,
-        "rtf": 2107.0
+        "us_median": 1.25,
+        "batch_us_p99": 1.6719,
+        "batch_us_max": 1.8281,
+        "rtf": 2133.3
       },
       {
         "workload": "W1_biquad8",
@@ -119,7 +119,7 @@
         "batch_size": 64,
         "us_median": 1.2031,
         "batch_us_p99": 1.6094,
-        "batch_us_max": 1.9531,
+        "batch_us_max": 1.7656,
         "rtf": 2216.5
       },
       {
@@ -130,10 +130,10 @@
         "calls_per_round": 19968,
         "warmup_calls": 2000,
         "batch_size": 64,
-        "us_median": 4.2344,
-        "batch_us_p99": 5.9688,
-        "batch_us_max": 6.3906,
-        "rtf": 629.8
+        "us_median": 0.9844,
+        "batch_us_p99": 1.375,
+        "batch_us_max": 1.5938,
+        "rtf": 2709.0
       },
       {
         "workload": "W2_svf16",
@@ -143,10 +143,10 @@
         "calls_per_round": 19968,
         "warmup_calls": 2000,
         "batch_size": 64,
-        "us_median": 1.4219,
-        "batch_us_p99": 1.9219,
-        "batch_us_max": 2.1719,
-        "rtf": 1875.5
+        "us_median": 1.3281,
+        "batch_us_p99": 1.7812,
+        "batch_us_max": 1.9844,
+        "rtf": 2007.8
       },
       {
         "workload": "W2_svf16",
@@ -156,10 +156,10 @@
         "calls_per_round": 19968,
         "warmup_calls": 2000,
         "batch_size": 64,
-        "us_median": 0.7969,
-        "batch_us_p99": 1.1562,
-        "batch_us_max": 1.4375,
-        "rtf": 3346.4
+        "us_median": 0.7812,
+        "batch_us_p99": 1.0938,
+        "batch_us_max": 1.3594,
+        "rtf": 3413.3
       },
       {
         "workload": "W2_svf16",
@@ -170,8 +170,8 @@
         "warmup_calls": 2000,
         "batch_size": 64,
         "us_median": 0.75,
-        "batch_us_p99": 1.125,
-        "batch_us_max": 1.4531,
+        "batch_us_p99": 1.0312,
+        "batch_us_max": 1.125,
         "rtf": 3555.6
       },
       {
@@ -182,10 +182,10 @@
         "calls_per_round": 4992,
         "warmup_calls": 500,
         "batch_size": 16,
-        "us_median": 141.9375,
-        "batch_us_p99": 171.5,
-        "batch_us_max": 185.0,
-        "rtf": 18.8
+        "us_median": 27.0,
+        "batch_us_p99": 30.0625,
+        "batch_us_max": 36.1875,
+        "rtf": 98.8
       },
       {
         "workload": "W3_synth64",
@@ -195,10 +195,10 @@
         "calls_per_round": 4992,
         "warmup_calls": 500,
         "batch_size": 16,
-        "us_median": 21.9375,
-        "batch_us_p99": 27.875,
-        "batch_us_max": 29.8125,
-        "rtf": 121.6
+        "us_median": 21.0,
+        "batch_us_p99": 24.1875,
+        "batch_us_max": 27.875,
+        "rtf": 127.0
       },
       {
         "workload": "W3_synth64",
@@ -208,10 +208,10 @@
         "calls_per_round": 4992,
         "warmup_calls": 500,
         "batch_size": 16,
-        "us_median": 16.5625,
-        "batch_us_p99": 21.25,
-        "batch_us_max": 22.6875,
-        "rtf": 161.0
+        "us_median": 15.9375,
+        "batch_us_p99": 18.6875,
+        "batch_us_max": 22.5625,
+        "rtf": 167.3
       },
       {
         "workload": "W3_synth64",
@@ -221,10 +221,10 @@
         "calls_per_round": 4992,
         "warmup_calls": 500,
         "batch_size": 16,
-        "us_median": 13.75,
-        "batch_us_p99": 17.875,
-        "batch_us_max": 19.0,
-        "rtf": 193.9
+        "us_median": 13.0,
+        "batch_us_p99": 15.375,
+        "batch_us_max": 17.9375,
+        "rtf": 205.1
       },
       {
         "workload": "W6_comp_lim",
@@ -234,10 +234,10 @@
         "calls_per_round": 19968,
         "warmup_calls": 2000,
         "batch_size": 64,
-        "us_median": 21.9375,
-        "batch_us_p99": 26.125,
-        "batch_us_max": 32.8281,
-        "rtf": 121.6
+        "us_median": 3.6406,
+        "batch_us_p99": 4.4062,
+        "batch_us_max": 5.0156,
+        "rtf": 732.5
       },
       {
         "workload": "W6_comp_lim",
@@ -247,10 +247,10 @@
         "calls_per_round": 19968,
         "warmup_calls": 2000,
         "batch_size": 64,
-        "us_median": 2.8281,
-        "batch_us_p99": 3.5625,
+        "us_median": 2.875,
+        "batch_us_p99": 3.4062,
         "batch_us_max": 4.0625,
-        "rtf": 942.9
+        "rtf": 927.5
       },
       {
         "workload": "W6_comp_lim",
@@ -261,8 +261,8 @@
         "warmup_calls": 2000,
         "batch_size": 64,
         "us_median": 1.5938,
-        "batch_us_p99": 2.1719,
-        "batch_us_max": 2.3438,
+        "batch_us_p99": 2.0312,
+        "batch_us_max": 2.2656,
         "rtf": 1673.2
       }
     ]

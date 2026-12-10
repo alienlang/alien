@@ -356,10 +356,13 @@
              (fx= m22 505544704) (fx= m22 2653028352) (fx= m22 509739008) (fx= m22 2657222656)
              (fx= m22 505610240) (fx= m22 2653093888) (fx= m22 509804544) (fx= m22 2657288192))
          (if (fx= rn 18) (AIUnknown u "gpr-to-fp forbids x18") (AIVecPure rd)))
-        ;; Scalar FP 2-op (`fmul/fdiv/fadd/fsub` S/D), 1-op (`fmov/fabs/fneg/fsqrt` S/D), `fmadd` S/D, `fcvt` S<->D
+        ;; Scalar FP 2-op (`fmul/fdiv/fadd/fsub` S/D), 1-op (`fmov/fabs/fneg/fsqrt` S/D), `fmadd` S/D, `fcvt` S<->D,
+        ;; and FP immediates (`fmov sd, #imm8` & `fmov vd.4s, #imm8`)
         ((or (fx= (fxand u 4288728064) 505415680) ;; fmul/fdiv/fadd/fsub S/D (0xFFA0CC00 -> 0x1E200800)
              (fx= (fxand u 4290673664) 505430016) ;; fmov/fabs/fneg/fsqrt S/D (0xFFBE7C00 -> 0x1E204000)
              (fx= (fxand u 4288708608) 520093696) ;; fmadd S/D (0xFFA08000 -> 0x1F000000)
+             (fx= (fxand u 4292878304) 505417728) ;; fmov sd, #imm8 (0xFFE01FE0 -> 0x1E201000)
+             (fx= (fxand u 4294507520) 1325462528) ;; fmov vd.4s, #imm8 (0xFFF8FC00 -> 0x4F00F400)
              (fx= m22 505593856) (fx= m22 509755392))
          (AIVecPure rd))
         ;; NEON 3-reg / 2-reg allowlist

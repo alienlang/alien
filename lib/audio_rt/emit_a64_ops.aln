@@ -1,0 +1,502 @@
+;;; audio_rt.emit_a64_ops -- register-targeted AArch64 NEON & GPR leaf-operation emitters for `audio_rt.emit_a64_expr`
+;;; (docs/ALIEN-AUDIO-DSP-DESIGN.md sections 5.3, 5.4, 6.5, 6.6, and 7.4). Pure (--caps none --strict-types).
+;;; Every emitter accepts explicit source registers (`ra`, `rb`, `rc`) and destination register `dst` in `v0..v27` /
+;;; `x0..x7` or `x9..x14` (excluding `x8`), using ONLY dedicated leaf scratch registers (`v28..v29`, pinned `v30..v31`,
+;;; `x8`, `x15`, `x16`, `x17`) so active expression temps (`v0..v7`, `x0..x7`) and allocated `SLet` locals (`v8..v27`,
+;;; `x9..x14`) are never clobbered.
+(module audio_rt.emit_a64_ops
+  (export
+    R-SCR-G0 R-SCR-G1 R-SCR-G2 R-SCR-G3
+    R-SCR-V0 R-SCR-V1 R-SCR-V2 R-SCR-V3
+    emit-safe-f32 emit-fbin emit-fma emit-fun emit-guard emit-fcmp
+    emit-ibin emit-iun emit-icmp emit-select emit-select-fcmp emit-select-icmp emit-denan emit-cvt
+    emit-splat emit-extract emit-insert emit-hadd)
+
+  (import audio_rt.ir :as ir)
+  (import audio_rt.a64_enc :as enc)
+  (import audio_rt.a64_buf :as buf)
+
+  ;; Dedicated leaf-op GPR scratch registers (disjoint from `x0..x7` depth temps and `x9..x14` locals).
+  (def R-SCR-G0 () -> i64 8)
+  (def R-SCR-G1 () -> i64 15)
+  (def R-SCR-G2 () -> i64 16)
+  (def R-SCR-G3 () -> i64 17)
+
+  ;; Dedicated leaf-op NEON scratch registers:
+  ;;   `v28`, `v29` are free leaf temporaries;
+  ;;   `v30.4s = 0x0D800000` (`2^-100`) and `v31.4s = 0x72000000` (`0x7F800000 - 0x0D800000`) are pinned
+  ;;   once per `process` call in `emit_a64.aln` and NEVER modified by leaf ops!
+  (def R-SCR-V0 () -> i64 28)
+  (def R-SCR-V1 () -> i64 29)
+  (def R-SCR-V2 () -> i64 30)
+  (def R-SCR-V3 () -> i64 31)
+
+  ;; Emit fused 4-op pure-NEON `FFlush(XGuard(x, 0.0))` from `ra` -> `dst` (`TF32` or `TF32x4`).
+  ;; Uses pinned `v30.4s = 0x0D800000` and `v31.4s = 0x72000000` with ZERO FP<->GPR domain crossing and
+  ;; zero FPSR side effects (`fabs` vector is bitwise sign clear; exact across all 2^32 binary32 values).
+  (def emit-safe-f32 ((b buf/A64Buf) (ty ir/Ty) (dst i64) (ra i64)) -> buf/A64Buf
+    (let* ((v0 (R-SCR-V0)) (vc-lo (R-SCR-V2)) (vc-span (R-SCR-V3))
+           (b1 (buf/buf-emit b (enc/enc-vfabs-4s v0 ra)))
+           (b2 (buf/buf-emit b1 (enc/enc-vsub-4s v0 v0 vc-lo)))
+           (b3 (buf/buf-emit b2 (enc/enc-vcmhi-4s v0 vc-span v0))))
+      (buf/buf-emit b3 (enc/enc-vand-16b dst ra v0))))
+
+  ;; Emit float binary op `op` (`ra`, `rb` -> `dst`). Hazard-free even if `dst == ra` or `dst == rb`.
+  (def emit-fbin ((b buf/A64Buf) (op ir/FBin) (ty ir/Ty) (dst i64) (ra i64) (rb i64)) -> buf/A64Buf
+    (let ((v0 (R-SCR-V0)))
+      (match op
+        ((ir/FAdd)
+         (buf/buf-emit b (match ty ((ir/TF32) (enc/enc-fadd-s dst ra rb)) ((ir/TF64) (enc/enc-fadd-d dst ra rb))
+                                   ((ir/TF32x4) (enc/enc-vfadd-4s dst ra rb)) (_ (enc/enc-vfadd-2d dst ra rb)))))
+        ((ir/FSub)
+         (buf/buf-emit b (match ty ((ir/TF32) (enc/enc-fsub-s dst ra rb)) ((ir/TF64) (enc/enc-fsub-d dst ra rb))
+                                   ((ir/TF32x4) (enc/enc-vfsub-4s dst ra rb)) (_ (enc/enc-vfsub-2d dst ra rb)))))
+        ((ir/FMul)
+         (buf/buf-emit b (match ty ((ir/TF32) (enc/enc-fmul-s dst ra rb)) ((ir/TF64) (enc/enc-fmul-d dst ra rb))
+                                   ((ir/TF32x4) (enc/enc-vfmul-4s dst ra rb)) (_ (enc/enc-vfmul-2d dst ra rb)))))
+        ((ir/FDiv)
+         (buf/buf-emit b (match ty ((ir/TF32) (enc/enc-fdiv-s dst ra rb)) ((ir/TF64) (enc/enc-fdiv-d dst ra rb))
+                                   ((ir/TF32x4) (enc/enc-vfdiv-4s dst ra rb)) (_ (enc/enc-vfdiv-2d dst ra rb)))))
+        ;; `pmin(a, b) = (b < a) ? b : a` (NaN-exact, never `fmin`!)
+        ((ir/FPmin)
+         (match ty
+           ((ir/TF32) (buf/buf-emit (buf/buf-emit b (enc/enc-fcmp-s rb ra)) (enc/enc-fcsel-s dst rb ra (enc/CC-MI))))
+           ((ir/TF64) (buf/buf-emit (buf/buf-emit b (enc/enc-fcmp-d rb ra)) (enc/enc-fcsel-d dst rb ra (enc/CC-MI))))
+           ((ir/TF32x4)
+            (cond
+              ((and (not (fx= dst ra)) (not (fx= dst rb)))
+               (buf/buf-emit (buf/buf-emit b (enc/enc-vfcmgt-4s dst ra rb)) (enc/enc-vbsl-16b dst rb ra)))
+              ((and (fx= dst ra) (not (fx= dst rb)))
+               (buf/buf-emit (buf/buf-emit b (enc/enc-vfcmgt-4s v0 ra rb)) (enc/enc-vbit-16b dst rb v0)))
+              ((and (fx= dst rb) (not (fx= dst ra)))
+               (buf/buf-emit (buf/buf-emit b (enc/enc-vfcmgt-4s v0 ra rb)) (enc/enc-vbif-16b dst ra v0)))
+              (t (buf/buf-emit (buf/buf-emit (buf/buf-emit b (enc/enc-vfcmgt-4s v0 ra rb)) (enc/enc-vbsl-16b v0 rb ra))
+                               (enc/enc-vorr-16b dst v0 v0)))))
+           (_
+            (cond
+              ((and (not (fx= dst ra)) (not (fx= dst rb)))
+               (buf/buf-emit (buf/buf-emit b (enc/enc-vfcmgt-2d dst ra rb)) (enc/enc-vbsl-16b dst rb ra)))
+              ((and (fx= dst ra) (not (fx= dst rb)))
+               (buf/buf-emit (buf/buf-emit b (enc/enc-vfcmgt-2d v0 ra rb)) (enc/enc-vbit-16b dst rb v0)))
+              ((and (fx= dst rb) (not (fx= dst ra)))
+               (buf/buf-emit (buf/buf-emit b (enc/enc-vfcmgt-2d v0 ra rb)) (enc/enc-vbif-16b dst ra v0)))
+              (t (buf/buf-emit (buf/buf-emit (buf/buf-emit b (enc/enc-vfcmgt-2d v0 ra rb)) (enc/enc-vbsl-16b v0 rb ra))
+                               (enc/enc-vorr-16b dst v0 v0)))))))
+        ;; `pmax(a, b) = (a < b) ? b : a` (NaN-exact, never `fmax`!)
+        ((ir/FPmax)
+         (match ty
+           ((ir/TF32) (buf/buf-emit (buf/buf-emit b (enc/enc-fcmp-s ra rb)) (enc/enc-fcsel-s dst rb ra (enc/CC-MI))))
+           ((ir/TF64) (buf/buf-emit (buf/buf-emit b (enc/enc-fcmp-d ra rb)) (enc/enc-fcsel-d dst rb ra (enc/CC-MI))))
+           ((ir/TF32x4)
+            (cond
+              ((and (not (fx= dst ra)) (not (fx= dst rb)))
+               (buf/buf-emit (buf/buf-emit b (enc/enc-vfcmgt-4s dst rb ra)) (enc/enc-vbsl-16b dst rb ra)))
+              ((and (fx= dst ra) (not (fx= dst rb)))
+               (buf/buf-emit (buf/buf-emit b (enc/enc-vfcmgt-4s v0 rb ra)) (enc/enc-vbit-16b dst rb v0)))
+              ((and (fx= dst rb) (not (fx= dst ra)))
+               (buf/buf-emit (buf/buf-emit b (enc/enc-vfcmgt-4s v0 rb ra)) (enc/enc-vbif-16b dst ra v0)))
+              (t (buf/buf-emit (buf/buf-emit (buf/buf-emit b (enc/enc-vfcmgt-4s v0 rb ra)) (enc/enc-vbsl-16b v0 rb ra))
+                               (enc/enc-vorr-16b dst v0 v0)))))
+           (_
+            (cond
+              ((and (not (fx= dst ra)) (not (fx= dst rb)))
+               (buf/buf-emit (buf/buf-emit b (enc/enc-vfcmgt-2d dst rb ra)) (enc/enc-vbsl-16b dst rb ra)))
+              ((and (fx= dst ra) (not (fx= dst rb)))
+               (buf/buf-emit (buf/buf-emit b (enc/enc-vfcmgt-2d v0 rb ra)) (enc/enc-vbit-16b dst rb v0)))
+              ((and (fx= dst rb) (not (fx= dst ra)))
+               (buf/buf-emit (buf/buf-emit b (enc/enc-vfcmgt-2d v0 rb ra)) (enc/enc-vbif-16b dst ra v0)))
+              (t (buf/buf-emit (buf/buf-emit (buf/buf-emit b (enc/enc-vfcmgt-2d v0 rb ra)) (enc/enc-vbsl-16b v0 rb ra))
+                               (enc/enc-vorr-16b dst v0 v0))))))))))
+
+  ;; Emit hardware single-rounding FMA `ra * rb + rc -> dst` (`TF32` or `TF32x4`). Hazard-free for all register aliases!
+  (def emit-fma ((b buf/A64Buf) (ty ir/Ty) (dst i64) (ra i64) (rb i64) (rc i64)) -> buf/A64Buf
+    (cond
+      ((equal ty (ir/TF32)) (buf/buf-emit b (enc/enc-fmadd-s dst ra rb rc)))
+      ((and (fx= rc dst) (not (fx= ra dst)) (not (fx= rb dst)))
+       (buf/buf-emit b (enc/enc-vfmla-4s dst ra rb)))
+      ((and (not (fx= ra dst)) (not (fx= rb dst)))
+       (buf/buf-emit (buf/buf-emit b (enc/enc-vorr-16b dst rc rc)) (enc/enc-vfmla-4s dst ra rb)))
+      (t
+       (let ((v0 (R-SCR-V0)))
+         (buf/buf-emit (buf/buf-emit (buf/buf-emit b (enc/enc-vorr-16b v0 rc rc))
+                                     (enc/enc-vfmla-4s v0 ra rb))
+                       (enc/enc-vorr-16b dst v0 v0))))))
+
+  ;; Emit float unary op `op` (`ra` -> `dst`). Uses only `v28..v30` and `x8` as scratch.
+  (def emit-fun ((b buf/A64Buf) (op ir/FUn) (ty ir/Ty) (dst i64) (ra i64)) -> buf/A64Buf
+    (let ((g0 (R-SCR-G0)) (v0 (R-SCR-V0)) (v1 (R-SCR-V1)) (v2 (R-SCR-V2)))
+      (match op
+        ((ir/FNeg)
+         (buf/buf-emit b (match ty ((ir/TF32) (enc/enc-fneg-s dst ra)) ((ir/TF64) (enc/enc-fneg-d dst ra))
+                                   ((ir/TF32x4) (enc/enc-vfneg-4s dst ra)) (_ (enc/enc-vfneg-2d dst ra)))))
+        ((ir/FAbs)
+         (buf/buf-emit b (match ty ((ir/TF32) (enc/enc-fabs-s dst ra)) ((ir/TF64) (enc/enc-fabs-d dst ra))
+                                   ((ir/TF32x4) (enc/enc-vfabs-4s dst ra)) (_ (enc/enc-vfabs-2d dst ra)))))
+        ((ir/FSqrt)
+         (buf/buf-emit b (match ty ((ir/TF32) (enc/enc-fsqrt-s dst ra)) ((ir/TF64) (enc/enc-fsqrt-d dst ra))
+                                   ((ir/TF32x4) (enc/enc-vfsqrt-4s dst ra)) (_ (enc/enc-vfsqrt-2d dst ra)))))
+        ((ir/FCanon)
+         (match ty
+           ((ir/TF32)
+            (let* ((b1 (buf/b-mov-f32 b v0 g0 2143289344)) ;; 0x7FC00000
+                   (b2 (buf/buf-emit b1 (enc/enc-fcmp-s ra ra))))
+              (buf/buf-emit b2 (enc/enc-fcsel-s dst ra v0 (enc/CC-VC)))))
+           ((ir/TF64)
+            (let* ((b1 (buf/buf-emit (buf/b-mov-u64 b g0 0 2146959360) (enc/enc-fmov-x-to-d v0 g0)))
+                   (b2 (buf/buf-emit b1 (enc/enc-fcmp-d ra ra))))
+              (buf/buf-emit b2 (enc/enc-fcsel-d dst ra v0 (enc/CC-VC)))))
+           ((ir/TF32x4)
+            (let* ((b1 (buf/buf-emit (buf/b-mov-u32 b 0 g0 2143289344) (enc/enc-vdup-4s-gpr v0 g0)))
+                   (b2 (buf/buf-emit b1 (enc/enc-vfcmeq-4s v1 ra ra)))
+                   (b3 (buf/buf-emit b2 (enc/enc-vbsl-16b v1 ra v0))))
+              (buf/buf-emit b3 (enc/enc-vorr-16b dst v1 v1))))
+           (_
+            (let* ((b1 (buf/buf-emit (buf/b-mov-u64 b g0 0 2146959360) (enc/enc-vdup-2d-gpr v0 g0)))
+                   (b2 (buf/buf-emit b1 (enc/enc-vfcmeq-2d v1 ra ra)))
+                   (b3 (buf/buf-emit b2 (enc/enc-vbsl-16b v1 ra v0))))
+              (buf/buf-emit b3 (enc/enc-vorr-16b dst v1 v1))))))
+        ((ir/FFlush)
+         (match ty
+           ((ir/TF32)
+            ;; Pinned `v30` (`v2`) already holds `0x0D800000` (`2^-100`); never clobber `v30`!
+            (let* ((b1 (buf/buf-emit b (enc/enc-fabs-s v0 ra)))
+                   (b2 (buf/buf-emit b1 (enc/enc-fmov-w-to-s v1 (enc/REG-ZR))))
+                   (b3 (buf/buf-emit b2 (enc/enc-fcmp-s v0 v2))))
+              (buf/buf-emit b3 (enc/enc-fcsel-s dst v1 ra (enc/CC-MI)))))
+           ((ir/TF64)
+            (let* ((b1 (buf/buf-emit b (enc/enc-fabs-d v0 ra)))
+                   (b2 (buf/buf-emit (buf/b-mov-u64 b1 g0 0 967835648) (enc/enc-fmov-x-to-d v1 g0)))
+                   (b3 (buf/buf-emit b2 (enc/enc-fcmp-d v0 v1)))
+                   (b4 (buf/buf-emit b3 (enc/enc-fmov-x-to-d v0 (enc/REG-ZR)))))
+              (buf/buf-emit b4 (enc/enc-fcsel-d dst v0 ra (enc/CC-MI)))))
+           ((ir/TF32x4)
+            ;; Pinned `v30` (`v2`) already holds `0x0D800000` (`2^-100`)!
+            (let* ((b1 (buf/buf-emit b (enc/enc-vfabs-4s v0 ra)))
+                   (b2 (buf/buf-emit b1 (enc/enc-vfcmgt-4s v0 v2 v0))))
+              (buf/buf-emit b2 (enc/enc-vbic-16b dst ra v0))))
+           (_
+            (let* ((b1 (buf/buf-emit b (enc/enc-vfabs-2d v0 ra)))
+                   (b2 (buf/buf-emit (buf/b-mov-u64 b1 g0 0 967835648) (enc/enc-vdup-2d-gpr v1 g0)))
+                   (b3 (buf/buf-emit b2 (enc/enc-vfcmgt-2d v0 v1 v0))))
+              (buf/buf-emit b3 (enc/enc-vbic-16b dst ra v0)))))))))
+
+  ;; Emit `XGuard ty a r`: finite check on `ra`, selecting `rb` where `ra` is Inf or NaN -> `dst`.
+  (def emit-guard ((b buf/A64Buf) (ty ir/Ty) (dst i64) (ra i64) (rb i64)) -> buf/A64Buf
+    (let ((g0 (R-SCR-G0)) (g1 (R-SCR-G1)) (v0 (R-SCR-V0)) (v1 (R-SCR-V1)))
+      (match ty
+        ((ir/TF32)
+         (let* ((b1 (buf/buf-emit b (enc/enc-fmov-s-to-w g0 ra)))
+                (b2 (buf/b-mov-u32 b1 0 g1 2139095040)) ;; 0x7F800000
+                (b3 (buf/buf-emit b2 (enc/enc-and-reg 0 g0 g0 g1)))
+                (b4 (buf/buf-emit b3 (enc/enc-subs-reg 0 (enc/REG-ZR) g0 g1))))
+           (buf/buf-emit b4 (enc/enc-fcsel-s dst rb ra (enc/CC-EQ)))))
+        ((ir/TF64)
+         (let* ((b1 (buf/buf-emit b (enc/enc-fmov-d-to-x g0 ra)))
+                (b2 (buf/b-mov-u64 b1 g1 0 2146435072)) ;; 0x7FF0000000000000
+                (b3 (buf/buf-emit b2 (enc/enc-and-reg 1 g0 g0 g1)))
+                (b4 (buf/buf-emit b3 (enc/enc-subs-reg 1 (enc/REG-ZR) g0 g1))))
+           (buf/buf-emit b4 (enc/enc-fcsel-d dst rb ra (enc/CC-EQ)))))
+        ((ir/TF32x4)
+         (let* ((b1 (buf/buf-emit (buf/b-mov-u32 b 0 g0 2139095040) (enc/enc-vdup-4s-gpr v0 g0)))
+                (b2 (buf/buf-emit b1 (enc/enc-vand-16b v1 ra v0)))
+                (b3 (buf/buf-emit b2 (enc/enc-vcmeq-4s v0 v1 v0)))
+                (b4 (buf/buf-emit b3 (enc/enc-vbsl-16b v0 rb ra))))
+           (buf/buf-emit b4 (enc/enc-vorr-16b dst v0 v0))))
+        (_
+         ;; Pure integer bitwise `TF64x2` finite check (zero FP ops, never sets `FPSR.IOC` on sNaN!).
+         (let* ((g2 (R-SCR-G2)) (g3 (R-SCR-G3))
+                (b1 (buf/b-mov-u64 b g1 0 2146435072)) ;; g1 = 0x7FF0000000000000
+                ;; Lane 0
+                (b2 (buf/buf-emit b1 (enc/enc-vumov-d g0 ra 0)))
+                (b3 (buf/buf-emit b2 (enc/enc-vumov-d g2 rb 0)))
+                (b4 (buf/buf-emit b3 (enc/enc-and-reg 1 g3 g0 g1)))
+                (b5 (buf/buf-emit b4 (enc/enc-subs-reg 1 (enc/REG-ZR) g3 g1)))
+                (b6 (buf/buf-emit b5 (enc/enc-csel 1 g0 g2 g0 (enc/CC-EQ))))
+                (b7 (buf/buf-emit b6 (enc/enc-vins-d-gpr v0 0 g0)))
+                ;; Lane 1
+                (b8 (buf/buf-emit b7 (enc/enc-vumov-d g0 ra 1)))
+                (b9 (buf/buf-emit b8 (enc/enc-vumov-d g2 rb 1)))
+                (b10 (buf/buf-emit b9 (enc/enc-and-reg 1 g3 g0 g1)))
+                (b11 (buf/buf-emit b10 (enc/enc-subs-reg 1 (enc/REG-ZR) g3 g1)))
+                (b12 (buf/buf-emit b11 (enc/enc-csel 1 g0 g2 g0 (enc/CC-EQ))))
+                (b13 (buf/buf-emit b12 (enc/enc-vins-d-gpr v0 1 g0))))
+           (buf/buf-emit b13 (enc/enc-vorr-16b dst v0 v0)))))))
+
+  ;; Emit float comparison `op` on `ra` and `rb` -> `dst` (`w[dst]` for scalar mask, `v[dst]` for vector mask).
+  (def emit-fcmp ((b buf/A64Buf) (op ir/FCmp) (ty ir/Ty) (dst i64) (ra i64) (rb i64)) -> buf/A64Buf
+    (let ((cc (match op ((ir/FLt) (enc/CC-MI)) ((ir/FLe) (enc/CC-LS)) (_ (enc/CC-EQ)))))
+      (match ty
+        ((ir/TF32) (buf/buf-emit (buf/buf-emit b (enc/enc-fcmp-s ra rb)) (enc/enc-cset 0 dst cc)))
+        ((ir/TF64) (buf/buf-emit (buf/buf-emit b (enc/enc-fcmp-d ra rb)) (enc/enc-cset 0 dst cc)))
+        ((ir/TF32x4)
+         (buf/buf-emit b (match op ((ir/FLt) (enc/enc-vfcmgt-4s dst rb ra))
+                                   ((ir/FLe) (enc/enc-vfcmge-4s dst rb ra))
+                                   (_ (enc/enc-vfcmeq-4s dst ra rb)))))
+        (_
+         (buf/buf-emit b (match op ((ir/FLt) (enc/enc-vfcmgt-2d dst rb ra))
+                                   ((ir/FLe) (enc/enc-vfcmge-2d dst rb ra))
+                                   (_ (enc/enc-vfcmeq-2d dst ra rb))))))))
+
+  ;; Emit signed 32-bit saturating add (`subp=nil`) or sub (`subp=t`) from `ra, rb -> dst` using `g0..g2`.
+  (def- emit-sat32 ((b buf/A64Buf) (subp bool) (dst i64) (ra i64) (rb i64)) -> buf/A64Buf
+    (let* ((g0 (R-SCR-G0)) (g1 (R-SCR-G1)) (g2 (R-SCR-G2))
+           (b1 (buf/buf-emit (buf/buf-emit b (enc/enc-sxtw g0 ra)) (enc/enc-sxtw g1 rb)))
+           (b2 (buf/buf-emit b1 (if subp (enc/enc-sub-reg 1 g0 g0 g1) (enc/enc-add-reg 1 g0 g0 g1))))
+           (b3 (buf/b-mov-u64 b2 g2 2147483647 0))
+           (b4 (buf/buf-emit (buf/buf-emit b3 (enc/enc-subs-reg 1 (enc/REG-ZR) g0 g2))
+                             (enc/enc-csel 1 g0 g2 g0 (enc/CC-GT))))
+           (b5 (buf/b-mov-u64 b4 g2 2147483648 4294967295))
+           (b6 (buf/buf-emit b5 (enc/enc-subs-reg 1 (enc/REG-ZR) g0 g2))))
+      (buf/buf-emit b6 (enc/enc-csel 1 dst g2 g0 (enc/CC-LT)))))
+
+  ;; Emit signed 64-bit saturating add (`subp=nil`) or sub (`subp=t`) from `ra, rb -> dst` using `g0..g2`.
+  (def- emit-sat64 ((b buf/A64Buf) (subp bool) (dst i64) (ra i64) (rb i64)) -> buf/A64Buf
+    (let* ((g0 (R-SCR-G0)) (g1 (R-SCR-G1)) (g2 (R-SCR-G2))
+           (b1 (buf/buf-emit b (if subp (enc/enc-subs-reg 1 g0 ra rb) (enc/enc-adds-reg 1 g0 ra rb))))
+           (b2 (buf/buf-emit (buf/b-mov-u64 b1 g1 0 2147483648) (enc/enc-asr-imm 1 g2 g0 63)))
+           (b3 (buf/buf-emit b2 (enc/enc-eor-reg 1 g1 g1 g2)))
+           (b4 (buf/buf-emit b3 (if subp (enc/enc-subs-reg 1 g0 ra rb) (enc/enc-adds-reg 1 g0 ra rb)))))
+      (buf/buf-emit b4 (enc/enc-csel 1 dst g1 g0 (enc/CC-VS)))))
+
+  ;; Emit integer binary op `op` (`ra`, `rb` -> `dst`). Hazard-free even if `dst == ra` or `dst == rb`.
+  (def emit-ibin ((b buf/A64Buf) (op ir/IBin) (ty ir/Ty) (dst i64) (ra i64) (rb i64)) -> buf/A64Buf
+    (if (ir/ty-vector-p ty)
+      (let ((is16 (equal ty (ir/TI16x8))))
+        (match op
+          ((ir/IAddW) (buf/buf-emit b (if is16 (enc/enc-vadd-8h dst ra rb) (enc/enc-vadd-4s dst ra rb))))
+          ((ir/ISubW) (buf/buf-emit b (if is16 (enc/enc-vsub-8h dst ra rb) (enc/enc-vsub-4s dst ra rb))))
+          ((ir/IMulW) (buf/buf-emit b (if is16 (enc/enc-vmul-8h dst ra rb) (enc/enc-vmul-4s dst ra rb))))
+          ((ir/IAnd) (buf/buf-emit b (enc/enc-vand-16b dst ra rb)))
+          ((ir/IOr) (buf/buf-emit b (enc/enc-vorr-16b dst ra rb)))
+          ((ir/IXor) (buf/buf-emit b (enc/enc-veor-16b dst ra rb)))
+          ((ir/IAddSatS) (buf/buf-emit b (if is16 (enc/enc-vsqadd-8h dst ra rb) (enc/enc-vsqadd-4s dst ra rb))))
+          ((ir/ISubSatS) (buf/buf-emit b (if is16 (enc/enc-vsqsub-8h dst ra rb) (enc/enc-vsqsub-4s dst ra rb))))
+          (_ (error "emit_a64_ops: unsupported vector IBin"))))
+      (let ((sf (if (equal ty (ir/TI64)) 1 0))
+            (g0 (R-SCR-G0)))
+        (match op
+          ((ir/IAddW) (buf/buf-emit b (enc/enc-add-reg sf dst ra rb)))
+          ((ir/ISubW) (buf/buf-emit b (enc/enc-sub-reg sf dst ra rb)))
+          ((ir/IMulW) (buf/buf-emit b (enc/enc-mul sf dst ra rb)))
+          ((ir/IAnd) (buf/buf-emit b (enc/enc-and-reg sf dst ra rb)))
+          ((ir/IOr) (buf/buf-emit b (enc/enc-orr-reg sf dst ra rb)))
+          ((ir/IXor) (buf/buf-emit b (enc/enc-eor-reg sf dst ra rb)))
+          ((ir/IShl) (buf/buf-emit b (enc/enc-lslv sf dst ra rb)))
+          ((ir/IShrU) (buf/buf-emit b (enc/enc-lsrv sf dst ra rb)))
+          ((ir/IShrS) (buf/buf-emit b (enc/enc-asrv sf dst ra rb)))
+          ((ir/IDivS) (buf/buf-emit b (enc/enc-sdiv sf dst ra rb)))
+          ((ir/IRemS)
+           (let* ((b1 (buf/buf-emit b (enc/enc-sdiv sf g0 ra rb)))
+                  (b2 (buf/buf-emit b1 (enc/enc-msub sf g0 g0 rb ra)))
+                  (b3 (buf/buf-emit b2 (enc/enc-subs-imm sf (enc/REG-ZR) rb 0 0))))
+             (buf/buf-emit b3 (enc/enc-csel sf dst (enc/REG-ZR) g0 (enc/CC-EQ)))))
+          ((ir/IAddSatS) (if (fx= sf 0) (emit-sat32 b nil dst ra rb) (emit-sat64 b nil dst ra rb)))
+          ((ir/ISubSatS) (if (fx= sf 0) (emit-sat32 b t dst ra rb) (emit-sat64 b t dst ra rb)))
+          ((ir/IMulhiS)
+           (if (fx= sf 0)
+             (buf/buf-emit (buf/buf-emit b (enc/enc-smull g0 ra rb)) (enc/enc-lsr-imm 1 dst g0 32))
+             (buf/buf-emit b (enc/enc-smulh dst ra rb))))
+          ((ir/IMulhiU)
+           (if (fx= sf 0)
+             (buf/buf-emit (buf/buf-emit b (enc/enc-umull g0 ra rb)) (enc/enc-lsr-imm 1 dst g0 32))
+             (buf/buf-emit b (enc/enc-umulh dst ra rb))))
+          ((ir/IMul64S) (buf/buf-emit b (enc/enc-smull dst ra rb)))
+          ((ir/IMul64U) (buf/buf-emit b (enc/enc-umull dst ra rb)))))))
+
+  ;; Emit integer unary op `op` (`ra` -> `dst`).
+  (def emit-iun ((b buf/A64Buf) (op ir/IUn) (ty ir/Ty) (dst i64) (ra i64)) -> buf/A64Buf
+    (let ((g0 (R-SCR-G0)) (g1 (R-SCR-G1)))
+      (match op
+        ((ir/INot)
+         (if (ir/ty-vector-p ty)
+           (buf/buf-emit b (enc/enc-vmvn-16b dst ra))
+           (buf/buf-emit b (enc/enc-orn-reg (if (equal ty (ir/TI64)) 1 0) dst (enc/REG-ZR) ra))))
+        ((ir/IClz) (buf/buf-emit b (enc/enc-clz (if (equal ty (ir/TI64)) 1 0) dst ra)))
+        ((ir/ISat16)
+         (let* ((b1 (buf/b-mov-u32 b 0 g0 -32768))
+                (b2 (buf/buf-emit (buf/buf-emit b1 (enc/enc-subs-reg 0 (enc/REG-ZR) ra g0))
+                                  (enc/enc-csel 0 g0 g0 ra (enc/CC-LT))))
+                (b3 (buf/b-mov-u32 b2 0 g1 32767))
+                (b4 (buf/buf-emit b3 (enc/enc-subs-reg 0 (enc/REG-ZR) g0 g1))))
+           (buf/buf-emit b4 (enc/enc-csel 0 dst g1 g0 (enc/CC-GT))))))))
+
+  ;; Emit integer comparison `op` on `ra` and `rb` -> `w[dst]`.
+  (def emit-icmp ((b buf/A64Buf) (op ir/ICmp) (ty ir/Ty) (dst i64) (ra i64) (rb i64)) -> buf/A64Buf
+    (let ((sf (if (equal ty (ir/TI64)) 1 0))
+          (cc (match op ((ir/ILtS) (enc/CC-LT)) ((ir/ILtU) (enc/CC-CC))
+                        ((ir/ILeS) (enc/CC-LE)) ((ir/ILeU) (enc/CC-LS)) (_ (enc/CC-EQ)))))
+      (buf/buf-emit (buf/buf-emit b (enc/enc-subs-reg sf (enc/REG-ZR) ra rb)) (enc/enc-cset 0 dst cc))))
+
+  ;; Emit `XSelect ty m a b` (`rm`, `ra`, `rb` -> `dst`) using 1-insn `bsl`/`bit`/`bif` whenever `dst` matches a source!
+  (def emit-select ((b buf/A64Buf) (ty ir/Ty) (dst i64) (rm i64) (ra i64) (rb i64)) -> buf/A64Buf
+    (if (ir/ty-vector-p ty)
+      (cond
+        ((and (fx= rm dst) (not (fx= ra dst)) (not (fx= rb dst)))
+         (buf/buf-emit b (enc/enc-vbsl-16b dst ra rb)))
+        ((and (fx= rb dst) (not (fx= rm dst)) (not (fx= ra dst)))
+         (buf/buf-emit b (enc/enc-vbit-16b dst ra rm)))
+        ((and (fx= ra dst) (not (fx= rm dst)) (not (fx= rb dst)))
+         (buf/buf-emit b (enc/enc-vbif-16b dst rb rm)))
+        ((and (not (fx= ra dst)) (not (fx= rb dst)))
+         (buf/buf-emit (buf/buf-emit b (enc/enc-vorr-16b dst rm rm)) (enc/enc-vbsl-16b dst ra rb)))
+        (t
+         (let ((v0 (R-SCR-V0)))
+           (buf/buf-emit (buf/buf-emit (buf/buf-emit b (enc/enc-vorr-16b v0 rm rm))
+                                       (enc/enc-vbsl-16b v0 ra rb))
+                         (enc/enc-vorr-16b dst v0 v0)))))
+      (let ((b1 (buf/buf-emit b (enc/enc-subs-imm 0 (enc/REG-ZR) rm 0 0))))
+        (cond
+          ((equal ty (ir/TF32)) (buf/buf-emit b1 (enc/enc-fcsel-s dst ra rb (enc/CC-NE))))
+          ((equal ty (ir/TF64)) (buf/buf-emit b1 (enc/enc-fcsel-d dst ra rb (enc/CC-NE))))
+          ((equal ty (ir/TI64)) (buf/buf-emit b1 (enc/enc-csel 1 dst ra rb (enc/CC-NE))))
+          (t (buf/buf-emit b1 (enc/enc-csel 0 dst ra rb (enc/CC-NE))))))))
+
+  ;; Emit fused scalar `XSelect ty (XFCmp op cty ca cb) ra rb -> dst` (`fcmp` + `fcsel`/`csel`, zero `cset`!).
+  (def emit-select-fcmp ((b buf/A64Buf) (op ir/FCmp) (cty ir/Ty) (ty ir/Ty) (dst i64)
+                         (ca i64) (cb i64) (ra i64) (rb i64)) -> buf/A64Buf
+    (let* ((cc (match op ((ir/FLt) (enc/CC-MI)) ((ir/FLe) (enc/CC-LS)) (_ (enc/CC-EQ))))
+           (b1 (buf/buf-emit b (if (equal cty (ir/TF32)) (enc/enc-fcmp-s ca cb) (enc/enc-fcmp-d ca cb)))))
+      (cond
+        ((equal ty (ir/TF32)) (buf/buf-emit b1 (enc/enc-fcsel-s dst ra rb cc)))
+        ((equal ty (ir/TF64)) (buf/buf-emit b1 (enc/enc-fcsel-d dst ra rb cc)))
+        ((equal ty (ir/TI64)) (buf/buf-emit b1 (enc/enc-csel 1 dst ra rb cc)))
+        (t (buf/buf-emit b1 (enc/enc-csel 0 dst ra rb cc))))))
+
+  ;; Emit fused scalar `XSelect ty (XICmp op cty ca cb) ra rb -> dst` (`cmp` + `fcsel`/`csel`, zero `cset`!).
+  (def emit-select-icmp ((b buf/A64Buf) (op ir/ICmp) (cty ir/Ty) (ty ir/Ty) (dst i64)
+                         (ca i64) (cb i64) (ra i64) (rb i64)) -> buf/A64Buf
+    (let* ((sf (if (equal cty (ir/TI64)) 1 0))
+           (cc (match op ((ir/ILtS) (enc/CC-LT)) ((ir/ILtU) (enc/CC-CC))
+                         ((ir/ILeS) (enc/CC-LE)) ((ir/ILeU) (enc/CC-LS)) (_ (enc/CC-EQ))))
+           (b1 (buf/buf-emit b (enc/enc-subs-reg sf (enc/REG-ZR) ca cb))))
+      (cond
+        ((equal ty (ir/TF32)) (buf/buf-emit b1 (enc/enc-fcsel-s dst ra rb cc)))
+        ((equal ty (ir/TF64)) (buf/buf-emit b1 (enc/enc-fcsel-d dst ra rb cc)))
+        ((equal ty (ir/TI64)) (buf/buf-emit b1 (enc/enc-csel 1 dst ra rb cc)))
+        (t (buf/buf-emit b1 (enc/enc-csel 0 dst ra rb cc))))))
+
+  ;; Emit fused `denan(rx, rfb)` = `(rx == rx) ? rx : rfb -> dst` (evaluates `x` ONCE instead of 3x!).
+  (def emit-denan ((b buf/A64Buf) (ty ir/Ty) (dst i64) (rx i64) (rfb i64)) -> buf/A64Buf
+    (let ((v0 (R-SCR-V0)))
+      (match ty
+        ((ir/TF32) (buf/buf-emit (buf/buf-emit b (enc/enc-fcmp-s rx rx)) (enc/enc-fcsel-s dst rx rfb (enc/CC-VC))))
+        ((ir/TF64) (buf/buf-emit (buf/buf-emit b (enc/enc-fcmp-d rx rx)) (enc/enc-fcsel-d dst rx rfb (enc/CC-VC))))
+        ((ir/TF32x4)
+         (cond
+           ((and (not (fx= dst rx)) (not (fx= dst rfb)))
+            (buf/buf-emit (buf/buf-emit b (enc/enc-vfcmeq-4s dst rx rx)) (enc/enc-vbsl-16b dst rx rfb)))
+           ((and (fx= dst rx) (not (fx= dst rfb)))
+            (buf/buf-emit (buf/buf-emit b (enc/enc-vfcmeq-4s v0 rx rx)) (enc/enc-vbif-16b dst rfb v0)))
+           ((and (fx= dst rfb) (not (fx= dst rx)))
+            (buf/buf-emit (buf/buf-emit b (enc/enc-vfcmeq-4s v0 rx rx)) (enc/enc-vbit-16b dst rx v0)))
+           (t (buf/buf-emit (buf/buf-emit (buf/buf-emit b (enc/enc-vfcmeq-4s v0 rx rx)) (enc/enc-vbsl-16b v0 rx rfb))
+                            (enc/enc-vorr-16b dst v0 v0)))))
+        (_
+         (cond
+           ((and (not (fx= dst rx)) (not (fx= dst rfb)))
+            (buf/buf-emit (buf/buf-emit b (enc/enc-vfcmeq-2d dst rx rx)) (enc/enc-vbsl-16b dst rx rfb)))
+           ((and (fx= dst rx) (not (fx= dst rfb)))
+            (buf/buf-emit (buf/buf-emit b (enc/enc-vfcmeq-2d v0 rx rx)) (enc/enc-vbif-16b dst rfb v0)))
+           ((and (fx= dst rfb) (not (fx= dst rx)))
+            (buf/buf-emit (buf/buf-emit b (enc/enc-vfcmeq-2d v0 rx rx)) (enc/enc-vbit-16b dst rx v0)))
+           (t (buf/buf-emit (buf/buf-emit (buf/buf-emit b (enc/enc-vfcmeq-2d v0 rx rx)) (enc/enc-vbsl-16b v0 rx rfb))
+                            (enc/enc-vorr-16b dst v0 v0))))))))
+
+  ;; Emit conversion `op` from `ra` (`fr`) to `dst` (`to`).
+  (def emit-cvt ((b buf/A64Buf) (op ir/Cvt) (fr ir/Ty) (to ir/Ty) (dst i64) (ra i64)) -> buf/A64Buf
+    (match op
+      ((ir/CvtF32F64) (buf/buf-emit b (enc/enc-fcvt-s-to-d dst ra)))
+      ((ir/CvtF64F32) (buf/buf-emit b (enc/enc-fcvt-d-to-s dst ra)))
+      ((ir/CvtFI32)
+       (buf/buf-emit b (match fr ((ir/TF32) (enc/enc-fcvtzs-s-to-w dst ra))
+                                 ((ir/TF64) (enc/enc-fcvtzs-d-to-w dst ra))
+                                 (_ (enc/enc-vfcvtzs-4s dst ra)))))
+      ((ir/CvtS)
+       (buf/buf-emit b
+         (cond
+           ((equal fr (ir/TI32x4)) (enc/enc-vscvtf-4s dst ra))
+           ((and (equal fr (ir/TI32)) (equal to (ir/TF32))) (enc/enc-scvtf-w-to-s dst ra))
+           ((and (equal fr (ir/TI64)) (equal to (ir/TF32))) (enc/enc-scvtf-x-to-s dst ra))
+           ((and (equal fr (ir/TI32)) (equal to (ir/TF64))) (enc/enc-scvtf-w-to-d dst ra))
+           (t (enc/enc-scvtf-x-to-d dst ra)))))
+      ((ir/CvtU)
+       (buf/buf-emit b
+         (cond
+           ((and (equal fr (ir/TI32)) (equal to (ir/TF32))) (enc/enc-ucvtf-w-to-s dst ra))
+           ((and (equal fr (ir/TI64)) (equal to (ir/TF32))) (enc/enc-ucvtf-x-to-s dst ra))
+           ((and (equal fr (ir/TI32)) (equal to (ir/TF64))) (enc/enc-ucvtf-w-to-d dst ra))
+           (t (enc/enc-ucvtf-x-to-d dst ra)))))
+      ((ir/BitsFI)
+       (buf/buf-emit b (if (equal fr (ir/TF64)) (enc/enc-fmov-d-to-x dst ra) (enc/enc-fmov-s-to-w dst ra))))
+      ((ir/BitsIF)
+       (buf/buf-emit b (if (equal to (ir/TF64)) (enc/enc-fmov-x-to-d dst ra) (enc/enc-fmov-w-to-s dst ra))))))
+
+  ;; Emit `XSplat ty` from scalar `ra` -> vector `dst`.
+  (def emit-splat ((b buf/A64Buf) (ty ir/Ty) (dst i64) (ra i64)) -> buf/A64Buf
+    (let ((g0 (R-SCR-G0)))
+      (match ty
+        ((ir/TF32x4) (buf/buf-emit b (enc/enc-vdup-4s-elem dst ra 0)))
+        ((ir/TF64x2) (buf/buf-emit b (enc/enc-vdup-2d-elem dst ra 0)))
+        ((ir/TI32x4) (buf/buf-emit b (enc/enc-vdup-4s-gpr dst ra)))
+        ((ir/TI16x8) (buf/buf-emit b (enc/enc-vdup-8h-gpr dst ra)))
+        ((ir/TMask4) (buf/buf-emit (buf/buf-emit b (enc/enc-sub-reg 0 g0 (enc/REG-ZR) ra)) (enc/enc-vdup-4s-gpr dst g0)))
+        ((ir/TMask2) (buf/buf-emit (buf/buf-emit b (enc/enc-sub-reg 1 g0 (enc/REG-ZR) ra)) (enc/enc-vdup-2d-gpr dst g0)))
+        ((ir/TMask8) (buf/buf-emit (buf/buf-emit b (enc/enc-sub-reg 0 g0 (enc/REG-ZR) ra)) (enc/enc-vdup-8h-gpr dst g0)))
+        (_ b))))
+
+  ;; Emit `XExtract ty lane` from vector `ra` -> scalar `dst`.
+  (def emit-extract ((b buf/A64Buf) (ty ir/Ty) (lane i64) (dst i64) (ra i64)) -> buf/A64Buf
+    (match ty
+      ((ir/TF32x4)
+       (if (fx= lane 0)
+         (if (fx= dst ra) b (buf/buf-emit b (enc/enc-fmov-s dst ra)))
+         (buf/buf-emit b (enc/enc-vdup-4s-elem dst ra lane))))
+      ((ir/TF64x2)
+       (if (fx= lane 0)
+         (if (fx= dst ra) b (buf/buf-emit b (enc/enc-fmov-d dst ra)))
+         (buf/buf-emit b (enc/enc-vdup-2d-elem dst ra lane))))
+      ((ir/TI32x4) (buf/buf-emit b (enc/enc-vumov-s dst ra lane)))
+      ((ir/TI16x8) (buf/buf-emit b (enc/enc-vsmov-h-w dst ra lane)))
+      ((ir/TMask4) (buf/buf-emit (buf/buf-emit b (enc/enc-vumov-s dst ra lane)) (enc/enc-and-imm-mask 0 dst dst 1)))
+      ((ir/TMask2) (buf/buf-emit (buf/buf-emit b (enc/enc-vumov-d dst ra lane)) (enc/enc-and-imm-mask 0 dst dst 1)))
+      ((ir/TMask8) (buf/buf-emit (buf/buf-emit b (enc/enc-vumov-h dst ra lane)) (enc/enc-and-imm-mask 0 dst dst 1)))
+      (_ b)))
+
+  ;; Emit `XInsert ty lane` with base vector `ra` and lane scalar `rb` -> `dst`.
+  (def emit-insert ((b buf/A64Buf) (ty ir/Ty) (lane i64) (dst i64) (ra i64) (rb i64)) -> buf/A64Buf
+    (let* ((g0 (R-SCR-G0))
+           (v0 (R-SCR-V0))
+           ;; Preserve `rb` if `dst == rb` (only possible for float scalar lane when `dst` overlaps `rb`).
+           (need-tmp (and (or (equal ty (ir/TF32x4)) (equal ty (ir/TF64x2))) (fx= dst rb) (not (fx= dst ra))))
+           (tdst (if need-tmp v0 dst))
+           (b0 (if (fx= tdst ra) b (buf/buf-emit b (enc/enc-vorr-16b tdst ra ra))))
+           (b1 (match ty
+                 ((ir/TF32x4) (buf/buf-emit b0 (enc/enc-vins-s-elem tdst lane rb 0)))
+                 ((ir/TF64x2) (buf/buf-emit b0 (enc/enc-vins-d-elem tdst lane rb 0)))
+                 ((ir/TI32x4) (buf/buf-emit b0 (enc/enc-vins-s-gpr tdst lane rb)))
+                 ((ir/TI16x8) (buf/buf-emit b0 (enc/enc-vins-h-gpr tdst lane rb)))
+                 ((ir/TMask4) (buf/buf-emit (buf/buf-emit b0 (enc/enc-sub-reg 0 g0 (enc/REG-ZR) rb)) (enc/enc-vins-s-gpr tdst lane g0)))
+                 ((ir/TMask2) (buf/buf-emit (buf/buf-emit b0 (enc/enc-sub-reg 1 g0 (enc/REG-ZR) rb)) (enc/enc-vins-d-gpr tdst lane g0)))
+                 ((ir/TMask8) (buf/buf-emit (buf/buf-emit b0 (enc/enc-sub-reg 0 g0 (enc/REG-ZR) rb)) (enc/enc-vins-h-gpr tdst lane g0)))
+                 (_ b0))))
+      (if need-tmp (buf/buf-emit b1 (enc/enc-vorr-16b dst v0 v0)) b1)))
+
+  ;; Sum all 8 signed 16-bit lanes of `ra.8h` into `w[dst]`.
+  (def- emit-hadd-i16x8 ((b buf/A64Buf) (dst i64) (ra i64) (lane i64)) -> buf/A64Buf
+    (if (fx>= lane 8) b
+      (let* ((g0 (R-SCR-G0))
+             (b1 (if (fx= lane 0)
+                   (buf/buf-emit b (enc/enc-vsmov-h-w dst ra 0))
+                   (buf/buf-emit (buf/buf-emit b (enc/enc-vsmov-h-w g0 ra lane)) (enc/enc-add-reg 0 dst dst g0)))))
+        (emit-hadd-i16x8 b1 dst ra (fx+ lane 1)))))
+
+  ;; Emit `XHadd ty` on vector `ra` -> scalar `dst`.
+  (def emit-hadd ((b buf/A64Buf) (ty ir/Ty) (dst i64) (ra i64)) -> buf/A64Buf
+    (let ((v0 (R-SCR-V0)))
+      (match ty
+        ((ir/TF32x4) (buf/buf-emit (buf/buf-emit b (enc/enc-vfaddp-4s v0 ra ra)) (enc/enc-vfaddp-4s dst v0 v0)))
+        ((ir/TF64x2) (buf/buf-emit b (enc/enc-vfaddp-2d dst ra ra)))
+        ((ir/TI32x4)
+         (buf/buf-emit (buf/buf-emit (buf/buf-emit b (enc/enc-vaddp-4s v0 ra ra)) (enc/enc-vaddp-4s v0 v0 v0))
+                       (enc/enc-vumov-s dst v0 0)))
+        (_ (emit-hadd-i16x8 b dst ra 0))))))
