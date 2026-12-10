@@ -3604,6 +3604,9 @@
     (vec "OsUiHwSmExtracted" 'extracted "bench/verify/os/OsUiHwSmExtracted.lean" "lib/os_ui_hw_sm.aln"
          (rv-os-ui-hw-sm-roots))
     (vec "OsUiHwSmSafety" 'proof "bench/verify/os/OsUiHwSmSafety.lean" nil nil)
+    (vec "OsUiProtoSmExtracted" 'extracted "bench/verify/os/OsUiProtoSmExtracted.lean" "lib/os_ui_proto_sm.aln"
+         (rv-os-ui-proto-sm-roots))
+    (vec "OsUiProtoSmSafety" 'proof "bench/verify/os/OsUiProtoSmSafety.lean" nil nil)
     (vec "OsNetAccessExtracted" 'extracted "bench/verify/os/OsNetAccessExtracted.lean" "lib/os_net_access.aln"
          (rv-os-net-access-roots))
     (vec "OsNetAccessSafety" 'proof "bench/verify/os/OsNetAccessSafety.lean" nil nil)
@@ -3716,6 +3719,19 @@
        "os_ui_hw_sm/os-ui-sm-lf-can-burn-receipt,os_ui_hw_sm/os-ui-sm-lf-can-materialize-outcome,"
        "os_ui_hw_sm/os-ui-sm-lf-can-focus-request,os_ui_hw_sm/os-ui-sm-lf-sub-revoke-next-gen,"
        "os_ui_hw_sm/os-ui-sm-lf-can-derive-sub"))
+
+;; alien-lean roots of OsUiProtoSmExtracted: the 19 pure Section 3.3/4.2/7.7 protocol state-machine roots of lib/os_ui_proto_sm.aln.
+(def rv-os-ui-proto-sm-roots ()
+  (cat "os_ui_proto_sm/os-ui-psm-xfer-resv-cap,os_ui_proto_sm/os-ui-psm-xfer-reserve-ok,"
+       "os_ui_proto_sm/os-ui-psm-xfer-detach-ok,os_ui_proto_sm/os-ui-psm-xfer-next-token,"
+       "os_ui_proto_sm/os-ui-psm-xfer-next-state,os_ui_proto_sm/os-ui-psm-xfer-outbound-admit,"
+       "os_ui_proto_sm/os-ui-psm-seq-is-even,os_ui_proto_sm/os-ui-psm-seq-begin-write,"
+       "os_ui_proto_sm/os-ui-psm-seq-end-write,os_ui_proto_sm/os-ui-psm-seq-end-published,"
+       "os_ui_proto_sm/os-ui-psm-seq-reader-accept,os_ui_proto_sm/os-ui-psm-dag-rank,"
+       "os_ui_proto_sm/os-ui-psm-dag-acquire-ok,os_ui_proto_sm/os-ui-psm-dag-hal-exception-ok,"
+       "os_ui_proto_sm/os-ui-psm-ver-is-stable,os_ui_proto_sm/os-ui-psm-ver-snapshot-ok,"
+       "os_ui_proto_sm/os-ui-psm-ver-next,os_ui_proto_sm/os-ui-psm-burn-allowed,"
+       "os_ui_proto_sm/os-ui-psm-burn-next-spent"))
 
 ;; alien-lean roots of OsNetAccessExtracted: all 44 pure functions of the zero-import AlienNet decision kernel
 ;; lib/os_net_access.aln (docs/ALIEN-OS-NETWORKING-DESIGN.md Section 3.3), extracted from the whole module.
@@ -8864,6 +8880,30 @@
           "lf_locked_or_quarantined_never_burns_receipt_or_materializes" "lf_can_focus_request_iff"
           "lf_secure_mode_or_locked_or_hidden_blocks_focus_request")))
 
+;; Required qualified theorem names for OsUiProtoSmSafety.lean (53 public Section 3.3/4.2/7.7 protocol theorems).
+(def rv-os-ui-proto-sm-required ()
+  (rv-prefix-names "OsUiProtoSmSafety."
+    (list "xfer_resv_cap_formula" "xfer_reserve_ok_frame_iff" "xfer_reserve_ok_audio_iff"
+          "xfer_reserve_rejects_bad_purpose_or_quota" "xfer_reserve_audio_rejects_oversize_or_staging_overflow"
+          "xfer_reserve_frame_requires_surface_credit" "xfer_detach_ok_iff" "xfer_next_token_detach_iff"
+          "xfer_next_token_single_detach" "xfer_next_token_retired_never_detaches"
+          "xfer_next_state_fail_always_scrubs" "xfer_next_state_terminal_absorbing" "xfer_next_state_in_range"
+          "xfer_outbound_admit_iff" "xfer_outbound_noninterference" "xfer_outbound_rejects_full_slots_or_cap"
+          "seq_is_even_iff" "seq_begin_write_even_to_odd" "seq_end_write_odd_to_even" "seq_end_published_iff"
+          "seq_write_roundtrip_advances_by_two" "seq_reader_accept_iff" "seq_reader_rejects_torn_or_odd"
+          "seq_reader_rejects_unpublished_or_stale_tag" "dag_rank_iff" "dag_rank_bounds"
+          "dag_acquire_ok_iff" "dag_acquire_blocks_when_hal_held" "dag_acquire_strict_order"
+          "dag_permit_is_innermost_leaf" "dag_hal_exception_ok_iff"
+          "dag_hal_exception_blocks_non_permit_and_post_acquire" "ver_is_stable_iff" "ver_snapshot_ok_iff"
+          "ver_next_begin_update_to_updating" "ver_next_publish_or_recover_to_stable"
+          "ver_next_crash_stall_preserves_updating" "ver_next_monotone" "burn_allowed_iff"
+          "burn_blocked_by_fence_or_stale_or_updating" "burn_blocked_by_non_running_qstates"
+          "burn_next_spent_permanent" "xfer_trace_scrub_terminal" "xfer_trace_no_double_detach"
+          "seqlock_trace_monotone_gen" "seqlock_no_torn_or_stale_accept"
+          "seqlock_trace_write_step_advances_gen" "seqlock_trace_pre_post_snapshot_rejects_write"
+          "dag_no_cycle" "dag_hal_trace_no_followup" "ver_trace_updating_blocks_burn"
+          "burn_trace_single_use_and_unlocked" "burn_trace_spent_never_reburns")))
+
 ;; Required qualified theorem names for AlienOsAccessCert.lean.
 (def rv-alienfs-cert-required ()
   (rv-prefix-names "AlienOsAccessCert."
@@ -9097,6 +9137,8 @@
     ((equal label "AlienOsDesktopCert.lean") (list "Init"))
     ((equal label "OsUiHwSmExtracted.lean") (list "Init" "AlienPrelude"))
     ((equal label "OsUiHwSmSafety.lean") (list "Init" "AlienPrelude" "OsUiHwSmExtracted"))
+    ((equal label "OsUiProtoSmExtracted.lean") (list "Init" "AlienPrelude"))
+    ((equal label "OsUiProtoSmSafety.lean") (list "Init" "AlienPrelude" "OsUiProtoSmExtracted"))
     ((equal label "OsNetAccessExtracted.lean") (list "Init" "AlienPrelude"))
     ((equal label "OsNetAccessSafety.lean") (list "Init" "AlienPrelude" "OsNetAccessExtracted"))
     ((equal label "OsNetAccessObligations.lean") (list "Init" "AlienPrelude" "OsNetAccessExtracted" "OsNetAccessSafety"))
@@ -10146,6 +10188,7 @@
     ((equal label "OsUiAccessObligations.lean") (rv-os-ui-obligations-required))
     ((equal label "AlienOsDesktopCert.lean") (rv-os-ui-cert-required))
     ((equal label "OsUiHwSmSafety.lean") (rv-os-ui-hw-sm-required))
+    ((equal label "OsUiProtoSmSafety.lean") (rv-os-ui-proto-sm-required))
     ((equal label "OsNetAccessSafety.lean")
      (rv-prefix-names "OsNetAccessSafety." (append (rv-aliennet-safety-stems) (rv-aliennet-safety-parts))))
     ((equal label "OsNetAccessObligations.lean") (rv-aliennet-obligations-required))

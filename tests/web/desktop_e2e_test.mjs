@@ -19,6 +19,7 @@
 //      DOM SAK chord locks & repaints -> zero CSP errors, isTrusted, Worker CID/Transferable, iframe framed_ro.
 
 import assert from 'node:assert/strict';
+import { resolveObjectURL } from 'node:buffer';
 import { spawnSync } from 'node:child_process';
 import crypto from 'node:crypto';
 import fs from 'node:fs';
@@ -36,6 +37,10 @@ import {
   DecoderPoolController,
   InputNormalizer,
   qualifyView,
+  verifyPngBytes,
+  validateBrowserUrl,
+  bootVerifiedDesktop,
+  isLoopbackHostname,
 } from '../../examples/alien_os/desktop/web/desktop_host.mjs';
 import {
   validateWorkerWasmSchema,
@@ -1642,7 +1647,11 @@ async function runInteractiveJourney(browser, baseUrl, label, viewport, deviceSc
     return Boolean(wk['alien-files']?.booted && wk['alien-pic']?.booted && wk['alien-browser']?.booted && wk['sec-inspector']?.booted);
   }, { timeout: 10000 });
   await page.click('#btn-audio-chime');
-  await page.waitForFunction(() => window.__ALIEN_DESKTOP_HOST__.getAudioState().chimes >= 1, { timeout: 5000 });
+  await page.waitForFunction(() => {
+    const a = window.__ALIEN_DESKTOP_HOST__.getAudioState();
+    return a.chimes >= 1 && a.workletVerified === true;
+  }, { timeout: 5000 });
+  await page.waitForFunction(() => !String(document.getElementById('shell-status')?.textContent || '').includes('headless-muted'), { timeout: 5000 });
   await page.waitForTimeout(150);
   if (isDesktop) await maybeShot(page, 'desktop_multiapp.png');
   else await maybeShot(page, 'mobile_390x844.png');
@@ -1690,6 +1699,64 @@ async function runInteractiveJourney(browser, baseUrl, label, viewport, deviceSc
     return false;
   });
   assert.equal(hasRedCamPill, true, `${label}: allowing Camera MUST paint red CAM indicator pill in top 40 px TCB strip`);
+
+  // 6b. Wave 3 Live Browser UX: Telemetry HUD toggle, AlienPic Snap+Export, AlienBrowser TabPolicy+Back/Fwd, Alt+Up Maximize/Restore!
+  await page.click('#btn-stats-hud');
+  await page.waitForFunction(() => window.__ALIEN_DESKTOP_HOST__.getTelemetry().visible === true, { timeout: 5000 });
+  const hudCheck = await page.evaluate(() => ({
+    hudText: document.getElementById('telemetry-hud').textContent,
+    hudHidden: document.getElementById('telemetry-hud').hidden,
+    qualified: window.__ALIEN_DESKTOP_HOST__.getViewQualified(),
+    tel: window.__ALIEN_DESKTOP_HOST__.getTelemetry(),
+  }));
+  assert.equal(hudCheck.hudHidden, false, `${label}: Telemetry HUD must be visible after clicking Stats`);
+  assert.match(hudCheck.hudText, /FPS:\d+ \| Wasm:\d+\.\d+MiB \| Win:\d+ \| AOSD1:[0-9a-f]{12}/);
+  assert.equal(hudCheck.qualified, true, `${label}: toggling Telemetry HUD must preserve 1:1 DPR qualification`);
+  await page.click('#btn-stats-hud');
+  await page.waitForFunction(() => window.__ALIEN_DESKTOP_HOST__.getTelemetry().visible === false, { timeout: 5000 });
+
+  // Snap Camera + Export PNG in live AlienPic while camera is live:
+  const picLive = await page.evaluate(() => window.__ALIEN_DESKTOP_HOST__.getWindows().windows.find((w) => w.dom === 6));
+  if (picLive) {
+    const galBefore = await page.evaluate(() => window.__ALIEN_DESKTOP_HOST__.getPicGallery().length);
+    const snapPt = devToCss(picLive.x + Math.floor((picLive.w * 3) / 8), picLive.y + picLive.h - 24);
+    await page.mouse.click(snapPt.x, snapPt.y);
+    await page.waitForFunction((n) => window.__ALIEN_DESKTOP_HOST__.getPicGallery().length > n, galBefore, { timeout: 5000 });
+    const expPt = devToCss(picLive.x + Math.floor((picLive.w * 5) / 8), picLive.y + picLive.h - 24);
+    await page.mouse.click(expPt.x, expPt.y);
+    await page.waitForFunction(() => Boolean(window.__ALIEN_DESKTOP_HOST__.getLastExportedPng()?.validPng), { timeout: 5000 });
+  }
+
+  // AlienBrowser quick-nav (alien://os/caps), Back/Forward history, TabPolicy rejection, and Alt+Up maximize/restore:
+  const brLive = await page.evaluate(() => window.__ALIEN_DESKTOP_HOST__.getWindows().windows.find((w) => w.dom === 5));
+  if (brLive) {
+    const capsChip = devToCss(brLive.x + Math.floor((brLive.w * 3) / 8), brLive.y + brLive.h - 14);
+    await page.mouse.click(capsChip.x, capsChip.y);
+    await page.waitForFunction(() => window.__ALIEN_DESKTOP_HOST__.getBrowserUrl() === 'alien://os/caps', { timeout: 5000 });
+    const backBtn = devToCss(brLive.x + 22, brLive.y + 24);
+    await page.mouse.click(backBtn.x, backBtn.y);
+    await page.waitForFunction(() => window.__ALIEN_DESKTOP_HOST__.getBrowserUrl() === 'alien://os/shell', { timeout: 5000 });
+    const fwdBtn = devToCss(brLive.x + 48, brLive.y + 24);
+    await page.mouse.click(fwdBtn.x, fwdBtn.y);
+    await page.waitForFunction(() => window.__ALIEN_DESKTOP_HOST__.getBrowserUrl() === 'alien://os/caps', { timeout: 5000 });
+    const urlPt = devToCss(brLive.x + 90, brLive.y + 24);
+    await page.mouse.click(urlPt.x, urlPt.y);
+    await page.keyboard.type('javascript:alert(1)');
+    await page.keyboard.press('Enter');
+    await page.waitForFunction(() => window.__ALIEN_DESKTOP_HOST__.getBrowserState().error.includes('TabPolicy'), { timeout: 5000 });
+    assert.equal(await page.evaluate(() => window.__ALIEN_DESKTOP_HOST__.getBrowserUrl()), 'alien://os/caps', `${label}: TabPolicy must refuse javascript: URL`);
+    // Alt+ArrowUp maximizes AlienBrowser strictly below 40 px TCB strip, then Alt+ArrowUp restores it:
+    await page.keyboard.press('Alt+ArrowUp');
+    await page.waitForFunction(() => {
+      const w = window.__ALIEN_DESKTOP_HOST__.getWindows().windows.find((x) => x.dom === 5);
+      return w && w.x === 0 && w.y === 68 && w.title_y === 40;
+    }, { timeout: 5000 });
+    await page.keyboard.press('Alt+ArrowUp');
+    await page.waitForFunction((origW) => {
+      const w = window.__ALIEN_DESKTOP_HOST__.getWindows().windows.find((x) => x.dom === 5);
+      return w && w.w === origW;
+    }, brLive.w, { timeout: 5000 });
+  }
 
   // 7. Close AlienBrowser window via its titlebar [X] close box on canvas!
   const brwBefore = await page.evaluate(() => window.__ALIEN_DESKTOP_HOST__.getWindows().windows.find((w) => w.dom === 5));
@@ -2510,6 +2577,546 @@ async function testWave2AuditRegressions() {
   console.log('[PASS] Group 10: Wave 2 audit regressions (hostile frameBuf/stale cfgSeq/TCB isolation, captureCameraSnapshot SAK race, openOverlay/ime_owned/replay/resize bounds, render_showcase_gif confinement)');
 }
 
+// Group 11: Wave 3 modular ES split + LOC caps + desktop_manifest.json SHA-256 pins, AlienFiles OPFS CRUD +
+// Open-in-Pic, AlienPic camera snap/gallery/PHOTO-PICK/PNG export, AlienBrowser pages/history/TabPolicy,
+// WM Maximize/Restore & Snap-Left/Right + atomic SUB sync, Telemetry HUD, and publish_pages.aln + tamper detection.
+async function testWave3ModularAppsUxAndPages() {
+  // 11a. Split host ES modules exist, stay under LOC caps, zero HTML sinks, and match desktop_manifest.json pins.
+  const manifest = JSON.parse(fs.readFileSync(path.join(DIST_DIR, 'desktop_manifest.json'), 'utf8'));
+  assert.equal(manifest.aosd1_sha256, EXPECTED_AOSD1);
+  assert.ok(manifest.kernel && manifest.workers && manifest.worker_sha256 && manifest.worklet_sha256);
+  const caps = {
+    'desktop_host.mjs': 960,
+    'desktop_wm_input.mjs': 520,
+    'desktop_media_bridge.mjs': 520,
+    'desktop_worker.mjs': 1500,
+    'desktop_worklet.mjs': 1500,
+  };
+  for (const [fname, maxLoc] of Object.entries(caps)) {
+    const fpath = path.join(DIST_DIR, fname);
+    assert.ok(fs.existsSync(fpath), `missing ${fname} in ${DIST_DIR}`);
+    const src = fs.readFileSync(fpath, 'utf8');
+    const loc = src.split('\n').length;
+    assert.ok(loc <= maxLoc, `${fname} exceeded ${maxLoc} LOC cap (${loc})`);
+    assert.ok(!/\.(innerHTML|outerHTML|insertAdjacentHTML)\b/.test(src), `forbidden HTML sink in ${fname}`);
+    assert.equal(sha256Hex(Buffer.from(src, 'utf8')), manifest.assets_sha256[fname], `assets_sha256 mismatch for ${fname}`);
+  }
+  const idxHtml = fs.readFileSync(path.join(DIST_DIR, 'index.html'), 'utf8');
+  assert.match(idxHtml, /Content-Security-Policy/);
+  assert.match(idxHtml, /img-src 'self' blob: data:/);
+  assert.ok(!/https?:\/\//i.test(idxHtml), 'index.html must contain zero external http/https URLs');
+
+  const k = await loadKernel();
+  const shim = new DesktopHostShim(k, { framedRo: false });
+  shim.bootDesktop(1280, 800, 1000);
+  assert.equal(shim.unlockWithFixture('alien-demo-unlock', 1100).lock_state, 1);
+
+  // 11b. AlienFiles OPFS create -> edit -> save -> Open-in-Pic -> delete round-trip.
+  assert.equal(shim.launchApp('alien-files').ok, true);
+  const created = await shim.createFilesEntry('wave3_note.txt', 'initial');
+  assert.equal(created.ok, true);
+  assert.equal(created.item.name, 'wave3_note.txt');
+  assert.equal(shim.startEditSelectedFile().ok, true);
+  const edited = await shim.saveSelectedFileEdit('updated wave3 note');
+  assert.equal(edited.ok, true);
+  assert.equal(shim.opfs.getItem(created.item.id).content, 'updated wave3 note');
+  assert.equal(shim.openFileInPic('wave3_note.txt').ok, false, 'Open in Pic must reject non-.png');
+  const openPic = shim.openFileInPic('sunrise.png');
+  assert.equal(openPic.ok, true);
+  assert.equal(openPic.item.name, 'sunrise.png');
+  const deleted = await shim.deleteFilesEntry(created.item.id);
+  assert.equal(deleted.ok, true);
+  assert.equal(shim.opfs.getItem(created.item.id), null);
+
+  // 11b-fix (Neon H4): idxOrId collision regression -- index 1 is coastline.png (id=2), NOT sunrise.png (id=1)!
+  {
+    const fWin = shim.getWindows().windows.find((w) => w.dom === 3 && w.kind === 0);
+    assert.ok(fWin, 'AlienFiles window must be open');
+    const itemsBefore = shim.opfs.list();
+    assert.equal(itemsBefore[0].id, 1);
+    assert.equal(itemsBefore[0].name, 'sunrise.png');
+    assert.equal(itemsBefore[1].id, 2);
+    assert.equal(itemsBefore[1].name, 'coastline.png');
+
+    // Select index 1 (coastline.png, id=2) and click Open Pic button (right third of action bar) -> must open coastline.png (id=2)!
+    shim.selectedFileIdx = 1;
+    shim.focusWindow(fWin.sid);
+    const openPicX = fWin.x + Math.floor((fWin.w * 5) / 6);
+    const actionBarY = fWin.y + fWin.h - 45;
+    shim.handleCanvasPointer({ kind: 'PTR-DOWN', pointerId: 1, button: 0, x: openPicX, y: actionBarY, viewEpoch: 1 });
+    assert.equal(shim.picSelectedItemId, 2, 'Neon H4: clicking Open Pic at index 1 must open coastline.png (id=2), not sunrise.png (id=1)');
+    assert.equal(shim.photoGranted, 'coastline.png');
+
+    // Re-focus AlienFiles, keep index 1 (coastline.png, id=2) selected, click Del File button (middle third) -> must delete coastline.png (id=2) while sunrise.png (id=1) remains untouched!
+    shim.focusWindow(fWin.sid);
+    shim.selectedFileIdx = 1;
+    const delFileX = fWin.x + Math.floor(fWin.w / 2);
+    shim.handleCanvasPointer({ kind: 'PTR-DOWN', pointerId: 1, button: 0, x: delFileX, y: actionBarY, viewEpoch: 1 });
+    await new Promise((r) => setTimeout(r, 10));
+    assert.equal(shim.opfs.getItem(2), null, 'Neon H4: clicking Del File at index 1 must delete coastline.png (id=2)');
+    assert.equal(shim.opfs.getItem(1)?.name, 'sunrise.png', 'Neon H4: sunrise.png (id=1) MUST remain untouched');
+
+    // Verify explicit ByIndex / ById helpers work unambiguously without numeric collision:
+    assert.equal(shim.openFileInPicByIndex(0).item.id, 1);
+    assert.equal(shim.openFileInPicById(7).item.name, 'beach.png');
+    const tmpAdd = await shim.createFilesEntry('idx_test.txt', 'hello');
+    assert.equal(tmpAdd.ok, true);
+    const idxOfTmp = shim.opfs.list().findIndex((x) => x.id === tmpAdd.item.id);
+    assert.equal((await shim.deleteFilesEntryByIndex(idxOfTmp)).deleted.id, tmpAdd.item.id);
+  }
+
+  // 11g (Neon M1 + Sol H1 + Opus L5 + Neon L1): bootVerifiedDesktop SHA-256 & AOSD1 fail-closed verification + loopback-only harness check!
+  {
+    assert.equal(isLoopbackHostname('127.0.0.1'), true);
+    assert.equal(isLoopbackHostname('localhost'), true);
+    assert.equal(isLoopbackHostname('[::1]'), true);
+    assert.equal(isLoopbackHostname('alienlang.github.io'), false);
+    assert.equal(isLoopbackHostname('evil.example'), false);
+    assert.equal(isLoopbackHostname(''), false);
+
+    const kRaw = fs.readFileSync(path.join(DIST_DIR, 'alien_os_desktop.wasm'));
+    const mkFetcher = (manObj, wasmBytes, counters) => async (u) => {
+      const p = String(u).replace(/^\.\//, '');
+      counters[p] = (counters[p] || 0) + 1;
+      if (p === 'desktop_manifest.json') {
+        if (!manObj) return { ok: false, status: 404 };
+        return { ok: true, json: async () => structuredClone(manObj) };
+      }
+      if (p === 'alien_os_desktop.wasm') {
+        return { ok: true, arrayBuffer: async () => wasmBytes.buffer.slice(wasmBytes.byteOffset, wasmBytes.byteOffset + wasmBytes.byteLength) };
+      }
+      return { ok: false, status: 404 };
+    };
+
+    // Valid verified boot succeeds with 1 manifest fetch and 1 compile:
+    let compiles = 0;
+    const cOk = {};
+    const okBoot = await bootVerifiedDesktop({
+      fetchFn: mkFetcher(manifest, kRaw, cOk),
+      kernelFactory: async (b) => { compiles++; return WasmDesktopKernel.fromBytes(b); },
+      w: 512, h: 300, nowMs: 1000,
+    });
+    assert.equal(compiles, 1);
+    assert.equal(cOk['desktop_manifest.json'], 1, 'manifest must not be double-fetched');
+    assert.equal(okBoot.boot.aosd1_digest, EXPECTED_AOSD1);
+    okBoot.shim.destroy();
+
+    // Tampered kernel bytes MUST fail closed BEFORE WebAssembly.compile (compiles === 0)!
+    const tamperedK = Buffer.from(kRaw);
+    tamperedK[tamperedK.length - 1] ^= 0xff;
+    let badCompiles = 0;
+    await assert.rejects(
+      () => bootVerifiedDesktop({
+        fetchFn: mkFetcher(manifest, tamperedK, {}),
+        kernelFactory: async (b) => { badCompiles++; return WasmDesktopKernel.fromBytes(b); },
+      }),
+      /ERR_CORRUPT.*SHA-256 mismatch/,
+    );
+    assert.equal(badCompiles, 0, 'Sol H1: tampered kernel wasm must NEVER be compiled or instantiated');
+
+    // Missing manifest fails closed before fetching/compiling kernel:
+    let missCompiles = 0;
+    await assert.rejects(
+      () => bootVerifiedDesktop({
+        fetchFn: mkFetcher(null, kRaw, {}),
+        kernelFactory: async (b) => { missCompiles++; return WasmDesktopKernel.fromBytes(b); },
+      }),
+      /ERR_CORRUPT/,
+    );
+    assert.equal(missCompiles, 0);
+
+    // Mismatched manifest aosd1_sha256 fails closed & halts shim:
+    const badAosMan = structuredClone(manifest);
+    badAosMan.aosd1_sha256 = 'f'.repeat(64);
+    badAosMan.aosd1_digest = 'f'.repeat(64);
+    let haltedSeen = false;
+    await assert.rejects(
+      () => bootVerifiedDesktop({
+        fetchFn: mkFetcher(badAosMan, kRaw, {}),
+        shimOpts: { onStatusChange: (s) => { if (s === 'Halted') haltedSeen = true; } },
+      }),
+      /ERR_CORRUPT.*aosd1_digest mismatch/,
+    );
+    assert.equal(haltedSeen, true, 'mismatched boot aosd1_digest must halt shim');
+  }
+
+  // 11h (Sol H2 + Opus L5): Alternating-fetch TOCTOU test proving Worker & AudioWorklet execute exact pinned Blob URL with zero second network fetch!
+  {
+    const origWorker = globalThis.Worker;
+    const origFetch = globalThis.fetch;
+    const origCtx = globalThis.AudioContext;
+    const origNode = globalThis.AudioWorkletNode;
+    const workerPinned = fs.readFileSync(path.join(DIST_DIR, 'desktop_worker.mjs'));
+    const workletPinned = fs.readFileSync(path.join(DIST_DIR, 'desktop_worklet.mjs'));
+    const filesWasm = fs.readFileSync(path.join(DIST_DIR, 'alien_files.wasm'));
+    const fetchCounts = {};
+    let seenWorkerUrl = '';
+    let seenWorkerBlobBytes = null;
+    let seenWorkletUrl = '';
+    let seenWorkletBlobBytes = null;
+    try {
+      globalThis.fetch = async (u) => {
+        const fname = String(u).replace(/^\.\//, '');
+        fetchCounts[fname] = (fetchCounts[fname] || 0) + 1;
+        if (fname === 'desktop_worker.mjs') {
+          const buf = fetchCounts[fname] === 1 ? workerPinned : Buffer.from('/* TAMPERED WORKER */');
+          return { ok: true, arrayBuffer: async () => buf.buffer.slice(buf.byteOffset, buf.byteOffset + buf.byteLength) };
+        }
+        if (fname === 'desktop_worklet.mjs') {
+          const buf = fetchCounts[fname] === 1 ? workletPinned : Buffer.from('/* TAMPERED WORKLET */');
+          return { ok: true, arrayBuffer: async () => buf.buffer.slice(buf.byteOffset, buf.byteOffset + buf.byteLength) };
+        }
+        if (fname === 'alien_files.wasm') {
+          return { ok: true, arrayBuffer: async () => filesWasm.buffer.slice(filesWasm.byteOffset, filesWasm.byteOffset + filesWasm.byteLength) };
+        }
+        return { ok: false, status: 404 };
+      };
+      globalThis.Worker = class BlobInspectWorker {
+        constructor(url) {
+          seenWorkerUrl = String(url);
+          this.blobRef = resolveObjectURL(seenWorkerUrl);
+          this.listeners = new Map();
+        }
+        addEventListener(t, fn) { if (!this.listeners.has(t)) this.listeners.set(t, new Set()); this.listeners.get(t).add(fn); }
+        removeEventListener(t, fn) { this.listeners.get(t)?.delete(fn); }
+        _emit(t, ev) { for (const fn of [...(this.listeners.get(t) || [])]) fn(ev); }
+        postMessage(m) {
+          if (m.type === 'boot') {
+            Promise.resolve(this.blobRef?.arrayBuffer()).then((ab) => {
+              if (ab) seenWorkerBlobBytes = Buffer.from(ab);
+              this._emit('message', { data: { type: 'boot_ok', cid: m.expectedCid, memMin: 16, memMax: m.maxPages } });
+            });
+          } else if (m.type === 'step') {
+            queueMicrotask(() => this._emit('message', { data: { type: 'step_ok', reqId: m.reqId, result: 1 } }));
+          }
+        }
+        terminate() {}
+      };
+      globalThis.AudioContext = class BlobInspectAudioContext {
+        constructor() {
+          this.state = 'running';
+          this.destination = {};
+          this.audioWorklet = {
+            addModule: async (url) => {
+              seenWorkletUrl = String(url);
+              const blob = resolveObjectURL(seenWorkletUrl);
+              assert.ok(blob, 'worklet blob URL must be alive during addModule');
+              seenWorkletBlobBytes = Buffer.from(await blob.arrayBuffer());
+            },
+          };
+        }
+        close() { this.state = 'closed'; return Promise.resolve(); }
+      };
+      globalThis.AudioWorkletNode = class {
+        constructor() { this.port = { postMessage() {} }; }
+        connect() {}
+        disconnect() {}
+      };
+
+      const kBlob = await loadKernel();
+      const sBlob = new DesktopHostShim(kBlob, { framedRo: false, manifest });
+      sBlob.bootDesktop(640, 400, 1000);
+      assert.equal(sBlob.unlockWithFixture('alien-demo-unlock', 1100).lock_state, 1);
+
+      const wm = await sBlob.ensureCertifiedWorker('alien-files');
+      assert.ok(wm && wm.booted, 'worker boot from pinned Blob URL must succeed');
+      assert.equal(fetchCounts['desktop_worker.mjs'], 1, 'Sol H2: desktop_worker.mjs must be fetched ONLY ONCE');
+      assert.ok(seenWorkerUrl.startsWith('blob:'), `Sol H2: new Worker must receive blob: URL, got ${seenWorkerUrl}`);
+      assert.ok(seenWorkerBlobBytes && Buffer.compare(seenWorkerBlobBytes, workerPinned) === 0, 'Sol H2: Worker Blob bytes must match exact pinned bytes');
+      assert.equal(resolveObjectURL(seenWorkerUrl), undefined, 'Worker Blob URL must be revoked right after boot');
+
+      const ch = await sBlob.playSpeakerChime(660, 140);
+      assert.equal(ch.ok, true);
+      assert.equal(fetchCounts['desktop_worklet.mjs'], 1, 'Sol H2: desktop_worklet.mjs must be fetched ONLY ONCE');
+      assert.ok(seenWorkletUrl.startsWith('blob:'), `Sol H2: audioWorklet.addModule must receive blob: URL, got ${seenWorkletUrl}`);
+      assert.ok(seenWorkletBlobBytes && Buffer.compare(seenWorkletBlobBytes, workletPinned) === 0, 'Sol H2: Worklet Blob bytes must match exact pinned bytes');
+      assert.equal(resolveObjectURL(seenWorkletUrl), undefined, 'Worklet Blob URL must be revoked right after addModule');
+      sBlob.destroy();
+    } finally {
+      globalThis.Worker = origWorker;
+      globalThis.fetch = origFetch;
+      globalThis.AudioContext = origCtx;
+      globalThis.AudioWorkletNode = origNode;
+    }
+  }
+
+  // 11i (Neon M3 + Sol M1): Post-await authEpoch/SAK fencing & transactional OPFS rollback across all 4 async mutations!
+  {
+    const kRace = await loadKernel();
+    let statusLog = [];
+    const sRace = new DesktopHostShim(kRace, { framedRo: false, onStatusChange: (txt) => statusLog.push(txt) });
+    sRace.bootDesktop(1280, 800, 1000);
+
+    // Build a controllable mock OPFS directory that pauses on files_index.json writes until released.
+    const backingFiles = new Map();
+    let holdNextWrite = false;
+    let releaseWrite = null;
+    let writePaused = null;
+    const mockDir = {
+      async getFileHandle(name) {
+        return {
+          async createWritable() {
+            let pendingData = null;
+            return {
+              async write(data) {
+                pendingData = data;
+                if (holdNextWrite && name === 'files_index.json') {
+                  holdNextWrite = false;
+                  if (writePaused) writePaused();
+                  await new Promise((res) => { releaseWrite = res; });
+                }
+              },
+              async close() { backingFiles.set(name, pendingData); },
+            };
+          },
+        };
+      },
+      async removeEntry(name) { backingFiles.delete(name); },
+    };
+    sRace.opfs._dir = mockDir;
+    sRace.opfs.backend = 'opfs';
+
+    const runMidAwaitSak = async (label, setupFn, opFn) => {
+      assert.equal(sRace.unlockWithFixture('alien-demo-unlock').lock_state, 1);
+      if (setupFn) await setupFn();
+      const snapItems = JSON.stringify(sRace.opfs.list());
+      holdNextWrite = true;
+      releaseWrite = null;
+      const pausedPromise = new Promise((res) => { writePaused = res; });
+      const opPromise = opFn();
+      await pausedPromise;
+      assert.equal(sRace.triggerSak(1).status, 'OK', `${label}: SAK must succeed mid-await`);
+      const stCountAfterSak = statusLog.length;
+      const stTextAfterSak = statusLog[statusLog.length - 1];
+      releaseWrite();
+      const res = await opPromise;
+      assert.equal(res.ok, false, `${label}: mid-await SAK must fail closed`);
+      assert.equal(res.code, 'ERR_STATE', `${label}: mid-await SAK must return ERR_STATE`);
+      assert.equal(JSON.stringify(sRace.opfs.list()), snapItems, `${label}: in-memory OPFS items must roll back completely`);
+      assert.equal(statusLog.length, stCountAfterSak, `${label}: TCB status bar must NEVER be overwritten after SAK`);
+      assert.equal(statusLog[statusLog.length - 1], stTextAfterSak);
+    };
+
+    await runMidAwaitSak('createFilesEntry', null, () => sRace.createFilesEntry('raced_new.txt', 'secret'));
+    await runMidAwaitSak('saveSelectedFileEdit', null, () => sRace.saveSelectedFileEdit('mutated content', 1));
+    await runMidAwaitSak('deleteFilesEntry', null, () => sRace.deleteFilesEntryById(1));
+    await runMidAwaitSak('captureCameraSnapshot', () => {
+      const ov = sRace.openOverlay('consent_cam', 0);
+      assert.equal(sRace.actOnOverlay('allow', '', ov.overlay_presented_ms + 450).cam_live, true);
+    }, () => sRace.captureCameraSnapshot());
+    assert.equal(backingFiles.has('blob_20.png') || [...backingFiles.keys()].some((k) => k.startsWith('blob_')), false,
+      'Neon M3: rolled-back camera snapshot must remove temporary blob file from OPFS');
+    sRace.destroy();
+  }
+
+  // 11c. AlienPic camera snapshot (requires consent) -> gallery persistence -> PHOTO-PICK -> verified PNG export.
+  assert.equal((await shim.captureCameraSnapshot()).ok, false, 'snapshot without camera consent must fail');
+  const camOv = shim.openOverlay('consent_cam', 0);
+  assert.equal(shim.actOnOverlay('allow', '', camOv.overlay_presented_ms + 450).cam_live, true);
+  const galBefore = shim.getPicGallery().length;
+  const snap = await shim.captureCameraSnapshot();
+  assert.equal(snap.ok, true);
+  assert.equal(shim.getPicGallery().length, galBefore + 1, 'camera snapshot must persist into OPFS gallery');
+  const phOv = shim.openOverlay('consent_photo', 0);
+  const phAllow = shim.actOnOverlay('allow', 'sunrise.png', phOv.overlay_presented_ms + 450);
+  assert.equal(phAllow.ok, true);
+  assert.equal(phAllow.photo_granted, 'sunrise.png');
+  const exp = shim.exportCurrentPng();
+  assert.equal(exp.ok, true);
+  assert.equal(exp.validPng, true);
+  assert.ok(exp.blob instanceof Blob && exp.blob.type === 'image/png');
+  assert.equal(verifyPngBytes(exp.bytes).ok, true);
+  assert.equal(exp.bytes[0], 0x89); assert.equal(exp.bytes[1], 0x50); assert.equal(exp.bytes[2], 0x4e); assert.equal(exp.bytes[3], 0x47);
+  assert.equal(shim.stopCamera().ok, true);
+
+  // 11d. AlienBrowser alien://os/{shell,caps,proofs,bench}, Back/Forward history & fail-closed TabPolicy.
+  const br = shim.launchApp('alien-browser');
+  assert.equal(br.ok, true);
+  assert.equal(shim.browserUrl, 'alien://os/shell');
+  for (const u of ['alien://os/caps', 'alien://os/proofs', 'alien://os/bench']) {
+    const r = shim.navigateBrowser(u);
+    assert.equal(r.ok, true, `navigation to ${u} must succeed`);
+    assert.equal(shim.browserUrl, u);
+  }
+  assert.equal(shim.browserBack().url, 'alien://os/proofs');
+  assert.equal(shim.browserBack().url, 'alien://os/caps');
+  assert.equal(shim.browserForward().url, 'alien://os/proofs');
+  for (const bad of ['javascript:alert(1)', 'file:///etc/passwd', 'http://evil.example/', 'https://evil.example/x', 'alien://os/unknown']) {
+    assert.equal(validateBrowserUrl(bad).ok, false, `TabPolicy must reject ${bad}`);
+    const nr = shim.navigateBrowser(bad);
+    assert.equal(nr.ok, false);
+    assert.equal(nr.code, 'ERR_POLICY');
+    assert.equal(shim.browserUrl, 'alien://os/proofs', `rejected ${bad} must leave active URL intact`);
+    assert.match(shim.browserError, /TabPolicy/);
+  }
+
+  // 11e. Window Maximize/Restore & Snap-Left/Snap-Right clamping strictly below y=40 + atomic dom=100 SUB sync!
+  const brBefore = shim.getWindows().windows.find((w) => w.sid === br.sid);
+  const mx = shim.maximizeWindow(br.sid);
+  assert.equal(mx.ok, true);
+  assert.equal(mx.x, 0); assert.equal(mx.y, 68); assert.equal(mx.title_y, 40);
+  assert.equal(mx.w, 1280); assert.equal(mx.h, 732);
+  assert.ok(mx.sub_sid > 0 && mx.sub_w === 1260 && mx.sub_h === 656, 'Maximize must atomically sync dom=100 SUB');
+  const sl = shim.snapWindow(br.sid, 'left');
+  assert.equal(sl.ok, true);
+  assert.equal(sl.x, 0); assert.equal(sl.y, 68); assert.equal(sl.title_y, 40);
+  assert.equal(sl.w, 640); assert.equal(sl.h, 732);
+  assert.ok(sl.sub_sid > 0 && sl.sub_w === 620 && sl.sub_h === 656, 'Snap-Left must atomically sync dom=100 SUB');
+  const sr = shim.snapWindow(br.sid, 'right');
+  assert.equal(sr.ok, true);
+  assert.equal(sr.x, 640); assert.equal(sr.y, 68); assert.equal(sr.title_y, 40);
+  assert.equal(sr.w, 640); assert.equal(sr.h, 732);
+  assert.ok(sr.sub_sid > 0 && sr.sub_w === 620 && sr.sub_h === 656, 'Snap-Right must atomically sync dom=100 SUB');
+  const rs = shim.restoreWindow(br.sid);
+  assert.equal(rs.ok, true);
+  assert.equal(rs.restored, true);
+  assert.equal(rs.x, brBefore.x); assert.equal(rs.y, brBefore.y); assert.equal(rs.w, brBefore.w); assert.equal(rs.h, brBefore.h);
+  // Keyboard shortcut Alt+ArrowLeft / Alt+ArrowUp and titlebar [+] toggle:
+  shim.focusWindow(br.sid);
+  assert.equal(shim.handleRoutedKey({ kind: 'KEY-DOWN', key: 'ArrowUp', code: 'ArrowUp', altKey: true, ctrlKey: false, repeat: false, ime: 'ordinary' }, null), true);
+  assert.equal(shim.getWindows().windows.find((w) => w.sid === br.sid).w, 1280);
+  const maxWin = shim.getWindows().windows.find((w) => w.sid === br.sid);
+  shim.handleCanvasPointer({ kind: 'PTR-DOWN', pointerId: 1, button: 0, x: maxWin.x + maxWin.w - 40, y: maxWin.title_y + 14, viewEpoch: 1 });
+  assert.equal(shim.getWindows().windows.find((w) => w.sid === br.sid).w, brBefore.w, 'titlebar [+] click must restore maximized window');
+
+  // 11f. Telemetry HUD toggle + publish_pages.aln --out-dir / --check-dir + negative tamper/symlink/URL detection!
+  const tOn = shim.toggleTelemetryHud();
+  assert.equal(tOn.visible, true);
+  assert.ok(tOn.fps > 0 && tOn.wasmMemMiB > 0 && tOn.activeWindows >= 1 && tOn.aosd1Short === EXPECTED_AOSD1.slice(0, 12));
+  assert.equal(shim.toggleTelemetryHud().visible, false);
+
+  const runner = path.join(REPO_ROOT, 'build', 'alien-run');
+  const pubScript = path.join(REPO_ROOT, 'examples', 'alien_os', 'desktop', 'publish_pages.aln');
+  const tmpPages = fs.mkdtempSync(path.join(os.tmpdir(), 'alien_pages_e2e_'));
+  try {
+    const rOut = spawnSync(runner, ['--lib-dir', path.join(REPO_ROOT, 'lib'), pubScript, '--out-dir', tmpPages], {
+      cwd: REPO_ROOT, encoding: 'utf8', timeout: 60000,
+    });
+    assert.equal(rOut.status, 0, `publish_pages --out-dir failed: ${rOut.stdout}\n${rOut.stderr}`);
+    const pagesRaw = fs.readFileSync(path.join(tmpPages, 'pages_sha256.json'));
+    const pagesSha = sha256Hex(pagesRaw);
+    const rChk = spawnSync(runner, ['--lib-dir', path.join(REPO_ROOT, 'lib'), pubScript, '--check-dir', tmpPages, '--expected-manifest-sha256', pagesSha], {
+      cwd: REPO_ROOT, encoding: 'utf8', timeout: 30000,
+    });
+    assert.equal(rChk.status, 0, `publish_pages --check-dir --expected-manifest-sha256 failed: ${rChk.stdout}\n${rChk.stderr}`);
+    const pagesJson = JSON.parse(pagesRaw.toString('utf8'));
+    assert.equal(pagesJson.aosd1_sha256, EXPECTED_AOSD1);
+    assert.equal(Object.keys(pagesJson.files).length, 15);
+
+    const runCheck = (extraArgs = []) => spawnSync(runner, ['--lib-dir', path.join(REPO_ROOT, 'lib'), pubScript, '--check-dir', tmpPages, ...extraArgs], {
+      cwd: REPO_ROOT, encoding: 'utf8', timeout: 30000,
+    });
+    const rePinFile = (fname, buf) => {
+      const dg = sha256Hex(buf);
+      const pj = JSON.parse(fs.readFileSync(path.join(tmpPages, 'pages_sha256.json'), 'utf8'));
+      const dm = JSON.parse(fs.readFileSync(path.join(tmpPages, 'desktop_manifest.json'), 'utf8'));
+      if (dm.assets_sha256 && Object.prototype.hasOwnProperty.call(dm.assets_sha256, fname)) {
+        dm.assets_sha256[fname] = dg;
+        dm.web_digests[fname] = dg;
+        if (fname === 'desktop_worker.mjs') dm.worker_sha256 = dg;
+        if (fname === 'desktop_worklet.mjs') dm.worklet_sha256 = dg;
+      }
+      const dmStr = JSON.stringify(dm);
+      fs.writeFileSync(path.join(tmpPages, 'desktop_manifest.json'), dmStr, 'utf8');
+      fs.writeFileSync(path.join(tmpPages, 'manifest.json'), dmStr, 'utf8');
+      const dmBuf = Buffer.from(dmStr, 'utf8');
+      pj.files[fname] = { sha256: dg, bytes: buf.length };
+      pj.files['desktop_manifest.json'] = { sha256: sha256Hex(dmBuf), bytes: dmBuf.length };
+      pj.files['manifest.json'] = { sha256: sha256Hex(dmBuf), bytes: dmBuf.length };
+      fs.writeFileSync(path.join(tmpPages, 'pages_sha256.json'), JSON.stringify(pj), 'utf8');
+    };
+    const restoreManifests = () => {
+      fs.writeFileSync(path.join(tmpPages, 'pages_sha256.json'), pagesRaw);
+      fs.writeFileSync(path.join(tmpPages, 'desktop_manifest.json'), origDman);
+      fs.writeFileSync(path.join(tmpPages, 'manifest.json'), origDman);
+    };
+    const origDman = fs.readFileSync(path.join(tmpPages, 'desktop_manifest.json'));
+
+    // Negative 0: Wrong --expected-manifest-sha256 -> MUST fail!
+    assert.notEqual(runCheck(['--expected-manifest-sha256', '0'.repeat(64)]).status, 0,
+      'publish_pages --check-dir MUST reject wrong --expected-manifest-sha256');
+
+    // Negative 1: Tamper 1 byte in desktop_host.mjs -> MUST fail!
+    const hostPath = path.join(tmpPages, 'desktop_host.mjs');
+    const hostOrig = fs.readFileSync(hostPath);
+    fs.writeFileSync(hostPath, Buffer.concat([hostOrig, Buffer.from('\n')]));
+    assert.notEqual(runCheck().status, 0, 'publish_pages --check-dir MUST reject tampered file');
+    fs.writeFileSync(hostPath, hostOrig);
+
+    // Negative 2: Replace desktop.css with a symlink -> MUST fail!
+    const cssPath = path.join(tmpPages, 'desktop.css');
+    const cssOrig = fs.readFileSync(cssPath);
+    const extTarget = path.join(os.tmpdir(), `css_sym_${Date.now()}.css`);
+    fs.writeFileSync(extTarget, cssOrig);
+    fs.unlinkSync(cssPath);
+    fs.symlinkSync(extTarget, cssPath);
+    assert.notEqual(runCheck().status, 0, 'publish_pages --check-dir MUST reject symlinks');
+    fs.unlinkSync(cssPath);
+    fs.unlinkSync(extTarget);
+    fs.writeFileSync(cssPath, cssOrig);
+
+    // Negative 3 (Neon M2): Whitespace-prefixed stray file " index.html" -> MUST fail via NUL-delimited find!
+    const wsStray = path.join(tmpPages, ' index.html');
+    fs.writeFileSync(wsStray, '<html>stray</html>', 'utf8');
+    assert.notEqual(runCheck().status, 0, 'Neon M2: publish_pages --check-dir MUST reject whitespace-prefixed " index.html"');
+    fs.unlinkSync(wsStray);
+
+    // Negative 4 (Sol L1): Smuggled evil.js added to pages_sha256.json -> MUST fail exact 15-file set check!
+    const evilPath = path.join(tmpPages, 'evil.js');
+    const evilBuf = Buffer.from('console.log(1);\n', 'utf8');
+    fs.writeFileSync(evilPath, evilBuf);
+    const pjEvil = JSON.parse(pagesRaw.toString('utf8'));
+    pjEvil.files['evil.js'] = { sha256: sha256Hex(evilBuf), bytes: evilBuf.length };
+    fs.writeFileSync(path.join(tmpPages, 'pages_sha256.json'), JSON.stringify(pjEvil), 'utf8');
+    assert.notEqual(runCheck().status, 0, 'Sol L1: publish_pages --check-dir MUST reject smuggled evil.js in pages_sha256.json');
+    fs.unlinkSync(evilPath);
+    restoreManifests();
+
+    // Negative 5 (Sol M3): Weakened connect-src * CSP in index.html (even re-pinned) -> MUST fail!
+    const idxPath = path.join(tmpPages, 'index.html');
+    const idxOrig = fs.readFileSync(idxPath);
+    const idxWeakCsp = Buffer.from(idxOrig.toString('utf8').replace("connect-src 'self'", 'connect-src *'), 'utf8');
+    fs.writeFileSync(idxPath, idxWeakCsp);
+    rePinFile('index.html', idxWeakCsp);
+    assert.notEqual(runCheck().status, 0, 'Sol M3: publish_pages --check-dir MUST reject weakened connect-src * CSP');
+    fs.writeFileSync(idxPath, idxOrig);
+    restoreManifests();
+
+    // Negative 6 (Opus M6): String-split URL smuggling ("https:" + "//evil.example/x.js") in desktop_host.mjs -> MUST fail!
+    const hostSmug = Buffer.concat([hostOrig, Buffer.from('\nconst _s = "https:" + "//evil.example/x.js";\n', 'utf8')]);
+    fs.writeFileSync(hostPath, hostSmug);
+    rePinFile('desktop_host.mjs', hostSmug);
+    assert.notEqual(runCheck().status, 0, 'Opus M6: publish_pages --check-dir MUST reject string-split URL smuggling');
+    fs.writeFileSync(hostPath, hostOrig);
+    restoreManifests();
+
+    // Negative 7 (Opus L4): Zeroed/mismatched aosd1_sha256 across all manifests -> MUST fail live AOSD1 cross-check!
+    const dmZero = JSON.parse(origDman.toString('utf8'));
+    dmZero.aosd1_sha256 = '0'.repeat(64);
+    dmZero.aosd1_digest = '0'.repeat(64);
+    const dmZeroBuf = Buffer.from(JSON.stringify(dmZero), 'utf8');
+    fs.writeFileSync(path.join(tmpPages, 'desktop_manifest.json'), dmZeroBuf);
+    fs.writeFileSync(path.join(tmpPages, 'manifest.json'), dmZeroBuf);
+    const pjZero = JSON.parse(pagesRaw.toString('utf8'));
+    pjZero.aosd1_sha256 = '0'.repeat(64);
+    pjZero.files['desktop_manifest.json'] = { sha256: sha256Hex(dmZeroBuf), bytes: dmZeroBuf.length };
+    pjZero.files['manifest.json'] = { sha256: sha256Hex(dmZeroBuf), bytes: dmZeroBuf.length };
+    fs.writeFileSync(path.join(tmpPages, 'pages_sha256.json'), JSON.stringify(pjZero), 'utf8');
+    assert.notEqual(runCheck().status, 0, 'Opus L4: publish_pages --check-dir MUST reject zeroed/mismatched aosd1_sha256');
+    restoreManifests();
+
+    // Negative 8: Inject external https:// URL into index.html (even with updated sha256) -> MUST fail!
+    const idxTampered = Buffer.from(idxOrig.toString('utf8') + '\n<!-- https://evil.example/cdn.js -->\n', 'utf8');
+    fs.writeFileSync(idxPath, idxTampered);
+    rePinFile('index.html', idxTampered);
+    assert.notEqual(runCheck().status, 0, 'publish_pages --check-dir MUST reject external URLs even when hash-pinned');
+  } finally {
+    fs.rmSync(tmpPages, { recursive: true, force: true });
+  }
+
+  console.log('[PASS] Group 11: Wave 3 modular ES split/pins, AlienFiles CRUD+OpenPic, AlienPic gallery/snap/export, AlienBrowser pages/history/TabPolicy, WM Maximize/Snap+SUB sync, Telemetry HUD & publish_pages.aln (+ tamper/symlink/URL detection) OK');
+}
+
 async function main() {
   await testBootUnlockAndSecurityGates();
   await testServiceCallsAndNegatives();
@@ -2521,10 +3128,11 @@ async function main() {
   await testAdversarialAuditRegressions();
   await testResizeKeyboardAndPngSnapshot();
   await testWave2AuditRegressions();
+  await testWave3ModularAppsUxAndPages();
   const browserRan = await testRealBrowserGate();
   console.log(browserRan
-    ? '[PASS] desktop_e2e_test: ALL 10 Node v24 E2E groups (incl. W1, W6, Interactive Desktop, Audit & Wave 2 Regressions) + REAL-BROWSER Chromium gate OK'
-    : '[PASS-WITH-SKIPS] desktop_e2e_test: ALL 10 Node v24 E2E groups OK; real-browser gate skipped');
+    ? '[PASS] desktop_e2e_test: ALL 11 Node v24 E2E groups (incl. W1, W6, Interactive Desktop, Audit, Wave 2 & Wave 3) + REAL-BROWSER Chromium gate OK'
+    : '[PASS-WITH-SKIPS] desktop_e2e_test: ALL 11 Node v24 E2E groups OK; real-browser gate skipped');
 }
 
 main().catch((err) => {

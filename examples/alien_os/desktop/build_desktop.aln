@@ -105,8 +105,9 @@
          (_mk (sh/exec-cmd (list "mkdir" "-p" out-dir) ""))
          (k-out (sh/path-join out-dir "alien_os_desktop.wasm"))
          (rk (sh/exec-cmd (list "./build/alien" "--target" "wasm32-web" "--lib" "-O1" "--wasm-compact"
-                                "--wasm-strip" "--gc-size" "33554432" "--wasm-max-pages" "8192" "--lib-dir" "lib"
-                                "--file" "examples/alien_os/desktop/desktop_wasm.aln" "--out-obj" k-out) ""))
+                                "--wasm-strip" "--wasm-no-eh" "--gc-size" "33554432" "--wasm-max-pages" "8192"
+                                "--lib-dir" "lib" "--file" "examples/alien_os/desktop/desktop_wasm.aln"
+                                "--out-obj" k-out) ""))
          (_k0 (need (fx= (at rk 0) 0) (cat "kernel compile failed: " (at rk 2))))
          (kb (read-file k-out))
          (ksc (check-wasm-magic kb))
@@ -127,20 +128,31 @@
          (h-idx (copy-web-asset web-dir out-dir "index.html"))
          (h-css (copy-web-asset web-dir out-dir "desktop.css"))
          (h-host (copy-web-asset web-dir out-dir "desktop_host.mjs"))
+         (h-wm (copy-web-asset web-dir out-dir "desktop_wm_input.mjs"))
+         (h-med (copy-web-asset web-dir out-dir "desktop_media_bridge.mjs"))
          (h-wrk (copy-web-asset web-dir out-dir "desktop_worker.mjs"))
          (h-wkl (copy-web-asset web-dir out-dir "desktop_worklet.mjs"))
+         (assets (map "index.html" h-idx "desktop.css" h-css "desktop_host.mjs" h-host
+                      "desktop_wm_input.mjs" h-wm "desktop_media_bridge.mjs" h-med
+                      "desktop_worker.mjs" h-wrk "desktop_worklet.mjs" h-wkl))
          (aosd1-dg (prof/os-ui-prof-bytes-to-hex
                      (sha256 (res/ok-val (prof/os-ui-aosd1-bytes
                                            (prof/os-ui-prof-demo-params) (prof/os-ui-prof-demo-rows)
                                            (prof/os-ui-prof-demo-ceils) (prof/os-ui-prof-demo-platform))))))
-         (man (map "version" 1 "aosd1_digest" aosd1-dg
+         (man (map "version" 1 "aosd1_digest" aosd1-dg "aosd1_sha256" aosd1-dg
+                   "worker_sha256" h-wrk "worklet_sha256" h-wkl
                    "kernel" (map "file" "alien_os_desktop.wasm" "cid" k-cid "bytes" (len kb) "gzip_bytes" kgz "max_pages" 8192)
                    "workers" w-map
-                   "web_digests" (map "index.html" h-idx "desktop.css" h-css "desktop_host.mjs" h-host
-                                      "desktop_worker.mjs" h-wrk "desktop_worklet.mjs" h-wkl)))
-         (_wm (write-file (sh/path-join out-dir "manifest.json") (json/stringify man))))
+                   "assets_sha256" assets
+                   "web_digests" assets))
+         (man-json (json/stringify man))
+         (_wm1 (write-file (sh/path-join out-dir "desktop_manifest.json") man-json))
+         (_wm2 (write-file (sh/path-join out-dir "manifest.json") man-json)))
     (print (cat "[OK] Built zero-server T3-Wasm AlienOS Desktop in " out-dir))
     (print (cat "  kernel alien_os_desktop.wasm: " (str (len kb)) " B raw / " (str kgz) " B gzip (AOSD1=" aosd1-dg ")"))
+    (print (cat "  desktop_host.mjs sha256:      " h-host))
+    (print (cat "  desktop_wm_input.mjs sha256:  " h-wm))
+    (print (cat "  desktop_media_bridge sha256:  " h-med))
     (print (cat "  desktop_worker.mjs sha256:    " h-wrk))
     (print (cat "  desktop_worklet.mjs sha256:   " h-wkl))
     0))
