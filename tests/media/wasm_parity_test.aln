@@ -178,7 +178,16 @@
                "(s43 (phex-dec \"" (w4-sec43-hex) "\")) "
                "(zsec (match (z/deflate-decompress-limit s43 65536) ((res/Ok o) (cat (str (len o)) \":\" (psha o))) ((res/Err e) e)))) "
                "(cat (str c0) \":\" (str c1) \":\" (str c2) \":\" (str cs) \"|\" (str a0) \":\" (str a1) \":\" (str a2) \":\" (str as) \"|\" gdec \"|\" zdec \"|\" zsec))")
-          "fcaadc1b722262287ef2d4e55a3e2c6182bbde98c0af42be6b35062d4ac93b33"))))
+          "fcaadc1b722262287ef2d4e55a3e2c6182bbde98c0af42be6b35062d4ac93b33")
+    (list "webp_w8_vp8_parity"
+          (cat "(import result :as res)\n(import image :as img)\n(import image_codec :as c)\n(import webp :as w)\n" (probe-hex-dec-fn))
+          (cat "(let* ((raw (phex-dec \"52494646520000005745425056503820460000005002009d012a0300030001103425a402744c807e8001d9b75b180000fef93d25b1a3740af900c62427cf8f529d0df2750375408282af5570bf5e0dfa8a8e9c6fad872a000000\")) "
+               "(pr (match (w/webp-probe raw (c/codec-default-limits)) ((res/Err e) e) "
+               "((res/Ok p) (cat (str (w/webpprobe-width p)) \"x\" (str (w/webpprobe-height p)))))) "
+               "(im (match (w/webp-decode raw) ((res/Err e) e) "
+               "((res/Ok d) (let ((b (img/image-bytes d))) (cat (str (img/image-width d)) \"x\" (str (img/image-height d)) \":\" (psha (bytes-from-tvec b 0 (u8-vec-len b))))))))) "
+               "(cat pr \"|\" im))")
+          "bebcb8c6898037a91fd02c257dc31f50ea03e5bd0cd4e0d5223b093071ba4095"))))
 
 ;; Promoted W5 media modules + near-limit repeated-call soak probe (11 probes).
 (def- promoted-media-probes () -> (list (list str))

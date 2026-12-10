@@ -2,6 +2,7 @@
 
 (module webp_pixels
   (export Pixels pixels-data pixels-next decode-pixels decode-pixels-lim decode-pixels-owned
+          decode-pixels-owned-budget
           code-err-msg ceil-shift pack-argb red green blue alpha
           add-components subtract-components signed32-pixel)
   (import result :as res)
@@ -88,12 +89,14 @@
       (-19 "webp: empty Huffman tree")
       (-20 "webp: oversubscribed Huffman tree")
       (-21 "webp: incomplete Huffman tree")
+      (-22 "webp: animation work limit exceeded")
       (else "webp: invalid image stream")))
 
   ;; Maps a webp_huffman error message to its stable negative trailer code.
   (def- err-msg-code ((e str)) -> i64
     (cond
       ((equal e "webp: Huffman tables exceed memory limit") -6)
+      ((equal e "webp: animation work limit exceeded") -22)
       ((equal e "webp: invalid Huffman alphabet size") -11)
       ((equal e "webp: truncated Huffman tree") -12)
       ((equal e "webp: truncated Huffman length alphabet") -13)
@@ -890,6 +893,139 @@
         (res/Err (code-err-msg st))
         (let ((n (fx* w height)))
           (res/Ok (make-pixels (trim-i32 out 0 n (i32-vec-make n 0)) next))))))
+
+  ;; Reads one Huffman tree under both LUT-entry budget rem-lut and work budget rem-work (3x entries).
+  (def- read-tree-two-budget ((in h/BitInput) (p i64) (alpha-sz i64) (rem-lut i64) (rem-work i64))
+                              -> (res/Result (pair (pair h/Huff i64) (pair i64 i64)) str)
+    (let* ((wcap (fx/ rem-work 3))
+           (ecap (if (fx< rem-lut wcap) rem-lut wcap)))
+      (match (h/read-tree-budget in p alpha-sz ecap)
+        ((res/Err e)
+         (if (and (equal e "webp: Huffman tables exceed memory limit") (fx< wcap rem-lut))
+           (res/Err "webp: animation work limit exceeded")
+           (res/Err e)))
+        ((res/Ok r)
+         (let* ((used (fx- ecap (h/treebudgetres-rem r)))
+                (nlut (fx- rem-lut used))
+                (nwork (fx- rem-work (fx* 3 used))))
+           (res/Ok (cons (cons (h/treebudgetres-huff r) (h/treebudgetres-next r)) (cons nlut nwork))))))))
+
+  ;; Reads five prefix trees for one group under dual (rem-lut, rem-work) budgets.
+  (def- read-group-budget ((in h/BitInput) (p i64) (greens i64) (rem-lut i64) (rem-work i64))
+                           -> (res/Result (pair (pair FlatGroup i64) (pair i64 i64)) str)
+    (match (read-tree-two-budget in p greens rem-lut rem-work)
+      ((res/Err e) (res/Err e))
+      ((res/Ok g)
+       (match (read-tree-two-budget in (cdr (car g)) 256 (car (cdr g)) (cdr (cdr g)))
+         ((res/Err e) (res/Err e))
+         ((res/Ok r)
+          (match (read-tree-two-budget in (cdr (car r)) 256 (car (cdr r)) (cdr (cdr r)))
+            ((res/Err e) (res/Err e))
+            ((res/Ok b)
+             (match (read-tree-two-budget in (cdr (car b)) 256 (car (cdr b)) (cdr (cdr b)))
+               ((res/Err e) (res/Err e))
+               ((res/Ok a)
+                (match (read-tree-two-budget in (cdr (car a)) 40 (car (cdr a)) (cdr (cdr a)))
+                  ((res/Err e) (res/Err e))
+                  ((res/Ok d)
+                   (let ((fg (pack-flat-group (car (car g)) (car (car r)) (car (car b))
+                                              (car (car a)) (car (car d)))))
+                     (res/Ok (cons (cons fg (cdr (car d))) (cdr d)))))))))))))))
+
+  ;; Reads n declared groups under dual (rem-lut, rem-work) budgets, returning (groups-res . rem-work).
+  (def- read-groups-budget ((in h/BitInput) (p i64) (n i64) (greens i64) (rem-lut i64) (rem-work i64)
+                            (acc (list FlatGroup))) -> (res/Result (pair GroupsRes i64) str)
+    (if (fx= n 0)
+      (res/Ok (cons (make-groupsres (apply vec (reverse acc)) p rem-lut) rem-work))
+      (match (read-group-budget in p greens rem-lut rem-work)
+        ((res/Err e) (res/Err e))
+        ((res/Ok gr)
+         (read-groups-budget in (cdr (car gr)) (fx- n 1) greens (car (cdr gr)) (cdr (cdr gr))
+                             (cons (car (car gr)) acc))))))
+
+  ;; Builds a 5-slot 20-byte Phase-1 error trailer [err-code, 0, clamped-rem-lut, rw-lo, rw-hi].
+  (def- err-trailer-budget ((code i64) (rem-lut i64) (rem-work i64)) -> !i32-vec
+    (let* ((sr (cond ((fx< rem-lut 0) 0) ((fx> rem-lut 8388608) 8388608) (t rem-lut)))
+           (rw (if (fx< rem-work 0) 0 rem-work))
+           ((v0 !i32-vec) (i32-vec-make 5 0))
+           ((v1 !i32-vec) (i32-vec-set v0 0 code))
+           ((v2 !i32-vec) (i32-vec-set v1 2 sr))
+           ((v3 !i32-vec) (i32-vec-set v2 3 (fxand rw 2147483647))))
+      (i32-vec-set v3 4 (fxshr rw 31))))
+
+  ;; Phase 1 validation & group parsing under dual (rem-lut, rem-work) budgets (Stage 1 + Stage 2).
+  ;; Trailer layout: [status, next-bit, rem-lut, rw-lo, rw-hi] in the final 5 slots.
+  (def- with-meta-owned-budget ((in h/BitInput) (p i64) (w i64) (height i64) (shift i64) (meta i32-vec)
+                                (count i64) (cache i64) (limit i64) (rem-lut i64) (rem-work i64)) -> !i32-vec
+    (let* ((cache-size (if (fx= cache 0) 0 (fxshl 1 cache)))
+           (atot (fx+ 1088 cache-size))
+           (group-build (fx+ (fx* 40 atot) 4096))
+           (stage1 (fx* count group-build)))
+      (cond
+        ((or (fx> count limit) (fx> count 4096) (fx> (fx* count 20) (h/span-bits in p)))
+         (err-trailer-budget -5 rem-lut rem-work))
+        ((fx> stage1 rem-work)
+         (err-trailer-budget -22 rem-lut 0))
+        (t
+         (let ((rw1 (fx- rem-work stage1)))
+           (match (read-groups-budget in p count (fx+ 280 cache-size) rem-lut rw1 nil)
+             ((res/Err e) (err-trailer-budget (err-msg-code e) rem-lut 0))
+             ((res/Ok grw)
+              (let* ((gr (car grw))
+                     (rw2 (cdr grw))
+                     (n (fx* w height))
+                     (tbase (fx+ n cache-size))
+                     (safe-end (fx- (h/bitinput-end in) 128))
+                     (m (make-model in (h/bitinput-data in) safe-end w n tbase shift (ceil-shift w shift)
+                                    meta (groupsres-groups gr) cache (distance-map) (groupsres-rem gr)))
+                     ((o0 !i32-vec) (dispatch-tile m (groupsres-next gr) 0 0 0 (i32-vec-make (fx+ tbase 5) 0)))
+                     ((o1 !i32-vec) (i32-vec-set o0 (fx+ tbase 3) (fxand rw2 2147483647))))
+                (i32-vec-set o1 (fx+ tbase 4) (fxshr rw2 31))))))))))
+
+  ;; Decodes optional entropy sub-image threading both rem-lut and rem-work before reading groups.
+  (def- decode-model-owned-budget ((in h/BitInput) (p i64) (w i64) (height i64) (main bool) (cache i64)
+                                   (limit i64) (max-pixels i64) (rem-lut i64) (rem-work i64)) -> !i32-vec
+    (let* ((flag (if main (h/read-bits in p 1) 0)) (q (if main (fx+ p 1) p)))
+      (cond
+        ((fx< flag 0) (err-trailer-budget -3 rem-lut rem-work))
+        ((fx= flag 0) (with-meta-owned-budget in q w height 0 (i32-vec-make 0 0) 1 cache limit rem-lut rem-work))
+        (t (let ((shift (h/read-bits in q 3)))
+             (if (fx< shift 0)
+               (err-trailer-budget -4 rem-lut rem-work)
+               (let* ((bits (fx+ shift 2))
+                      (ew (ceil-shift w bits))
+                      (eh (ceil-shift height bits))
+                      (epix (decode-pixels-owned-budget in (fx+ q 3) ew eh nil limit max-pixels rem-lut rem-work))
+                      (elen (i32-vec-len epix))
+                      (est (i32-vec-ref epix (fx- elen 5)))
+                      (enext (i32-vec-ref epix (fx- elen 4)))
+                      (erem (i32-vec-ref epix (fx- elen 3)))
+                      (erw (fxor (i32-vec-ref epix (fx- elen 2)) (fxshl (i32-vec-ref epix (fx- elen 1)) 31))))
+                 (if (fx< est 0)
+                   (err-trailer-budget est erem erw)
+                   (let ((count (fx+ 1 (max-id epix 0 (fx* ew eh) 0))))
+                     (with-meta-owned-budget in enext w height bits epix count cache limit erem erw))))))))))
+
+  ;; Dual-budget pixel decoder threading Wave 7's rem-lut (<= 8,388,608) and animation rem-work (<= 1<<36).
+  ;; Final 5 slots hold [status, next-bit, rem-lut, rem-work-lo31, rem-work-hi].
+  (def decode-pixels-owned-budget ((in h/BitInput) (p i64) (w i64) (height i64) (main bool)
+                                   (limit i64) (max-pixels i64) (rem-lut i64) (rem-work i64)) -> !i32-vec
+    (let ((end (h/bitinput-end in)))
+      (cond
+        ((fx< rem-lut 0) (err-trailer-budget -6 0 rem-work))
+        ((fx< rem-work 0) (err-trailer-budget -22 rem-lut 0))
+        ((or (fx<= w 0) (fx<= height 0) (fx<= max-pixels 0) (fx> max-pixels 16777216)
+             (fx> w (fx/ max-pixels height)) (fx> end 2147483647) (fx< p 0) (fx> p end)
+             (fx> rem-lut 8388608))
+         (err-trailer-budget -1 rem-lut rem-work))
+        (t (let ((flag (h/read-bits in p 1)) (q (fx+ p 1)))
+             (cond
+               ((fx< flag 0) (err-trailer-budget -1 rem-lut rem-work))
+               ((fx= flag 0) (decode-model-owned-budget in q w height main 0 limit max-pixels rem-lut rem-work))
+               (t (let ((cache (h/read-bits in q 4)))
+                    (if (or (fx< cache 1) (fx> cache 11))
+                      (err-trailer-budget -2 rem-lut rem-work)
+                      (decode-model-owned-budget in (fx+ q 4) w height main cache limit max-pixels rem-lut rem-work))))))))))
 
   ;; Reads an image without transforms under legacy 8,388,608-pixel default limit.
   (def decode-pixels ((in h/BitInput) (p i64) (w i64) (height i64) (main bool) (limit i64)) -> (res/Result Pixels str)

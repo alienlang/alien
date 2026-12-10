@@ -7,7 +7,8 @@
           plane-row-span plane-total-span plane-row-offset plane-in-bounds? spans-disjoint?
           clamp-u8 yuv-ref-r yuv-ref-g yuv-ref-b
           lut-pos lut-idx lut-frac lut-tet-w0 lut-tet-w1 lut-tet-w2 lut-tet-w3 lut-tet-interp
-          premul-u8)
+          premul-u8
+          vp8-mb-dims vp8-next-part-end anmf-rect-in-canvas?)
 
   ;; Hard dimension ceiling shared by ImageLimits and FrameLimits (1,048,576).
   (def- max-dim-cap () -> i64 1048576)
@@ -255,4 +256,32 @@
 
   ;; Exact division-free straight-to-premultiplied rounding (c * a + 127) / 255 for c, a in 0..255.
   (def premul-u8 ((c i64) (a i64)) -> i64
-    (fxshr (fx* (fx+ (fx* c a) 127) 16843010) 32)))
+    (fxshr (fx* (fx+ (fx* c a) 127) 16843010) 32))
+
+  ;; ---------------------------------------------------------------------------
+  ;; P9-P11: VP8 macroblock grid, token partition stepping, and ANMF canvas rect
+  ;; ---------------------------------------------------------------------------
+
+  ;; Packs VP8 macroblock grid (mb_w << 16) + mb_h for 1 <= w, h <= 16383, or -1 if out of range.
+  (def vp8-mb-dims ((w i64) (h i64)) -> i64
+    (if (or (fx< w 1) (fx> w 16383) (fx< h 1) (fx> h 16383))
+      -1
+      (fx+ (fxshl (fxshr (fx+ w 15) 4) 16) (fxshr (fx+ h 15) 4))))
+
+  ;; Advances a VP8 token partition cursor by part-size within [0, payload-len], or returns -1.
+  (def vp8-next-part-end ((cur i64) (part-size i64) (payload-len i64)) -> i64
+    (if (or (fx< cur 0) (fx< part-size 0) (fx< payload-len 0)
+            (fx> payload-len (max-byte-cap)) (fx> cur payload-len)
+            (fx> part-size (fx- payload-len cur)))
+      -1
+      (fx+ cur part-size)))
+
+  ;; True iff ANMF sub-frame rect [x, x+fw) x [y, y+fh) lies inside canvas [0, cw) x [0, ch).
+  (def anmf-rect-in-canvas? ((x i64) (y i64) (fw i64) (fh i64) (cw i64) (ch i64)) -> bool
+    (and (fx>= x 0) (fx>= y 0)
+         (fx>= fw 1) (fx>= fh 1)
+         (fx>= cw 1) (fx<= cw 65535)
+         (fx>= ch 1) (fx<= ch 65535)
+         (fx<= fw cw) (fx<= fh ch)
+         (fx<= x (fx- cw fw))
+         (fx<= y (fx- ch fh)))))
