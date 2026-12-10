@@ -4034,14 +4034,27 @@ private fun xaBeA64CompileAirFnSvIpra(airLFn0: Any?, fnLblMap: Any?, dataMap: An
         val irList = if (isrP != null) irPp else xaBeA64CompactRawFrame(irPp, noTcP, noguardP, xaBeA64FrCountedP(fr), hasFp, ipraLblM)
         val minGuard = if (xaBeA64FrFramelessP(fr) != null) 0L else totBytes + 16L
         val chk = if (checkP != null) xaBeA64CheckIrFull(irList, xaBeA64FrCountedP(fr), nGcSlots, noguardP, minGuard) else Pair(true, null)
+        val dfin = xaDwsA64FinishFn(
+            irList,
+            em.second,
+            xaBeA64FnLbl(fname, fnLblMap),
+            airLFn,
+            locMap,
+            vmap,
+            fr,
+            !(irRcs == irTco),
+            !(irList == irPp),
+            newCmod,
+            evP
+        )
         if (chk.first == null) {
             return xaAirErr("Post-emission A64 IR check failed in " + fname + ": " + xaBeA64JoinErrs(chk.second))
         } else {
             return xaAirOk(
                 xaBeA64EvPayload(
                     evP,
-                    if (evP != null) irList else xaDwsA64Label(irList, em.second, xaBeA64FnLbl(fname, fnLblMap)),
-                    xaDwsX64Reset(newCmod),
+                    dfin.first,
+                    dfin.second,
                     listOf(nVregs, nGcSlots, totBytes, xaAirRaResMode(raRes)),
                     listOf(
                         airLFn,
@@ -4173,7 +4186,7 @@ fun xaBeA64CompileModLoop(funcs: Any?, fnLblMap: Any?, dataMap: Any?, cmod: Any?
 // Fork a clean per-worker `cmod` with a disjoint label-id base and empty local intern logs for parallel compilation.
 fun xaBeA64CmodChunkInit(mod: Any?, baseId: Any?): Any? {
     val v = mod.second.second.second
-    val nv = ((((((v + (5L to null)) + (7L to null)) + (9L to null)) + (11L to null)) + (12L to null)) + (13L to null))
+    val nv = (((((((v + (5L to null)) + (7L to null)) + (9L to null)) + (11L to null)) + (12L to null)) + (13L to null)) + (23L to xaDwsDbgWorker(v[23], baseId)))
     return Pair(null, Pair(null, Pair(baseId, nv)))
 }
 
@@ -4283,7 +4296,7 @@ fun xaBeA64ParMergeRes(resVec: Any?, idx: Any?, nchunks: Any?, cmod: Any?, newId
                 resVec,
                 idx + 1L,
                 nchunks,
-                cmod,
+                xaDwsMergeDbgCm(cmod, cm),
                 newId,
                 xaRevPrepend(cirs, irsRev),
                 xaBeA64ParMergeIntern(csymord, syms),
@@ -4425,7 +4438,7 @@ fun xaBeA64ParMergePackedRes(resVec: Any?, idx: Any?, nchunks: Any?, cmod: Any?,
                 resVec,
                 idx + 1L,
                 nchunks,
-                cmod,
+                xaDwsMergeDbgCm(cmod, cm),
                 newId,
                 Pair(ch, chunksRev),
                 xaBeA64ParMergeIntern(csymord, syms),
@@ -5255,7 +5268,7 @@ fun xaBeA64ParMergeFusedRes(resVec: Any?, idx: Any?, nchunks: Any?, cmod: Any?, 
                 resVec,
                 idx + 1L,
                 nchunks,
-                cmod,
+                xaDwsMergeDbgCm(cmod, cm),
                 newId,
                 Pair(ch, chunksRev),
                 xaRevPrepend(curefs, urefsRev),

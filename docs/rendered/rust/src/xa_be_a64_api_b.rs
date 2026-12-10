@@ -3935,18 +3935,27 @@ fn xa_be_a64_compile_air_fn_sv_ipra(air_l_fn0: Val, fn_lbl_map: Val, data_map: V
         } else {
             cons(true, None)
         };
+        let dfin = xa_dws_a64_finish_fn(
+            ir_list,
+            tail(em),
+            xa_be_a64_fn_lbl(fname, fn_lbl_map),
+            air_l_fn,
+            loc_map,
+            vmap,
+            fr,
+            (!(al_eq(ir_rcs, ir_tco))),
+            (!(al_eq(ir_list, ir_pp))),
+            new_cmod,
+            ev_p
+        );
         if head(chk).is_none() {
             xa_air_err(concat("Post-emission A64 IR check failed in ", concat(fname, concat(": ", xa_be_a64_join_errs(tail(chk))))))
         } else {
             xa_air_ok(
                 xa_be_a64_ev_payload(
                     ev_p,
-                    if al_truthy(&(ev_p)) {
-                        ir_list
-                    } else {
-                        xa_dws_a64_label(ir_list, tail(em), xa_be_a64_fn_lbl(fname, fn_lbl_map))
-                    },
-                    xa_dws_x64_reset(new_cmod),
+                    head(dfin),
+                    tail(dfin),
                     vec![n_vregs, n_gc_slots, tot_bytes, xa_air_ra_res_mode(ra_res)],
                     vec![
                         air_l_fn,
@@ -4063,7 +4072,7 @@ pub fn xa_be_a64_compile_mod_loop(funcs: Val, fn_lbl_map: Val, data_map: Val, cm
 /// Fork a clean per-worker `cmod` with a disjoint label-id base and empty local intern logs for parallel compilation.
 pub fn xa_be_a64_cmod_chunk_init(mod_: Val, base_id: Val) -> Val {
     let v = tail(tail(tail(mod_)));
-    let nv = map_put(map_put(map_put(map_put(map_put(map_put(v, 5, None), 7, None), 9, None), 11, None), 12, None), 13, None);
+    let nv = map_put(map_put(map_put(map_put(map_put(map_put(map_put(v, 5, None), 7, None), 9, None), 11, None), 12, None), 13, None), 23, xa_dws_dbg_worker(al_at(v, 23), base_id));
     cons(None, cons(None, cons(base_id, nv)))
 }
 
@@ -4151,7 +4160,7 @@ pub fn xa_be_a64_par_merge_res(res_vec: Val, idx: Val, nchunks: Val, cmod: Val, 
             let cbigord = xa_cmod_xcmbigord(cm);
             let cquos = xa_cmod_xcmquos(cm);
             let cdata = xa_cmod_xcmdata(cm);
-            xa_be_a64_par_merge_res(res_vec, al_wrap((idx + 1)), nchunks, cmod, new_id, xa_rev_prepend(cirs, irs_rev), xa_be_a64_par_merge_intern(csymord, syms), xa_append_fast(csymord, symord), xa_be_a64_par_merge_intern(cstrord, strs), xa_append_fast(cstrord, strord), xa_be_a64_par_merge_intern(cbigord, bigs), xa_append_fast(cbigord, bigord), xa_append_fast(cquos, quos), xa_append_fast(cdata, data))
+            xa_be_a64_par_merge_res(res_vec, al_wrap((idx + 1)), nchunks, xa_dws_merge_dbg_cm(cmod, cm), new_id, xa_rev_prepend(cirs, irs_rev), xa_be_a64_par_merge_intern(csymord, syms), xa_append_fast(csymord, symord), xa_be_a64_par_merge_intern(cstrord, strs), xa_append_fast(cstrord, strord), xa_be_a64_par_merge_intern(cbigord, bigs), xa_append_fast(cbigord, bigord), xa_append_fast(cquos, quos), xa_append_fast(cdata, data))
         }
     }
 }
@@ -4240,7 +4249,7 @@ pub fn xa_be_a64_par_merge_packed_res(res_vec: Val, idx: Val, nchunks: Val, cmod
             let cbigord = xa_cmod_xcmbigord(cm);
             let cquos = xa_cmod_xcmquos(cm);
             let cdata = xa_cmod_xcmdata(cm);
-            xa_be_a64_par_merge_packed_res(res_vec, al_wrap((idx + 1)), nchunks, cmod, new_id, cons(ch, chunks_rev), xa_be_a64_par_merge_intern(csymord, syms), xa_append_fast(csymord, symord), xa_be_a64_par_merge_intern(cstrord, strs), xa_append_fast(cstrord, strord), xa_be_a64_par_merge_intern(cbigord, bigs), xa_append_fast(cbigord, bigord), xa_append_fast(cquos, quos), xa_append_fast(cdata, data))
+            xa_be_a64_par_merge_packed_res(res_vec, al_wrap((idx + 1)), nchunks, xa_dws_merge_dbg_cm(cmod, cm), new_id, cons(ch, chunks_rev), xa_be_a64_par_merge_intern(csymord, syms), xa_append_fast(csymord, symord), xa_be_a64_par_merge_intern(cstrord, strs), xa_append_fast(cstrord, strord), xa_be_a64_par_merge_intern(cbigord, bigs), xa_append_fast(cbigord, bigord), xa_append_fast(cquos, quos), xa_append_fast(cdata, data))
         }
     }
 }
@@ -5088,7 +5097,7 @@ pub fn xa_be_a64_par_merge_fused_res(res_vec: Val, idx: Val, nchunks: Val, cmod:
             let cbigord = xa_cmod_xcmbigord(cm);
             let cquos = xa_cmod_xcmquos(cm);
             let cdata = xa_cmod_xcmdata(cm);
-            xa_be_a64_par_merge_fused_res(res_vec, al_wrap((idx + 1)), nchunks, cmod, new_id, cons(ch, chunks_rev), xa_rev_prepend(curefs, urefs_rev), xa_be_a64_merge_bclos(bclo_refs, cbclos), (if al_truthy(&(uses_jit_p)) { uses_jit_p } else { cjit }), xa_be_a64_par_merge_intern(csymord, syms), xa_append_fast(csymord, symord), xa_be_a64_par_merge_intern(cstrord, strs), xa_append_fast(cstrord, strord), xa_be_a64_par_merge_intern(cbigord, bigs), xa_append_fast(cbigord, bigord), xa_append_fast(cquos, quos), xa_append_fast(cdata, data))
+            xa_be_a64_par_merge_fused_res(res_vec, al_wrap((idx + 1)), nchunks, xa_dws_merge_dbg_cm(cmod, cm), new_id, cons(ch, chunks_rev), xa_rev_prepend(curefs, urefs_rev), xa_be_a64_merge_bclos(bclo_refs, cbclos), (if al_truthy(&(uses_jit_p)) { uses_jit_p } else { cjit }), xa_be_a64_par_merge_intern(csymord, syms), xa_append_fast(csymord, symord), xa_be_a64_par_merge_intern(cstrord, strs), xa_append_fast(cstrord, strord), xa_be_a64_par_merge_intern(cbigord, bigs), xa_append_fast(cbigord, bigord), xa_append_fast(cquos, quos), xa_append_fast(cdata, data))
         }
     }
 }

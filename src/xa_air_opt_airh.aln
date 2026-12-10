@@ -1910,7 +1910,7 @@
            (cnt1 (nth 3 dr))
            (sub1 (nth 4 dr))
            (nfacts (xa-air-opt-h-inline-rename-facts cfacts sub1 nil))
-           (csrc (let ((s (xa-air-inst-src cins))) (if (null s) call-src s)))
+           (csrc (xa-dws-inl-merge (xa-air-inst-src cins) call-src))
            (nins (xa-air-mk-inst ndsts op nargs nfacts csrc (xa-air-inst-attrs cins))))
       (xa-air-opt-h-inline-clone-insts cinsts (fx+ i 1) n call-src u1 vt1 cnt1 sub1 (cons nins acc)))))
 
@@ -2014,7 +2014,7 @@
 (def xa-air-opt-h-inline-clone-term (term post-bname call-src inl-subst bname-map)
   (let* ((opstr (str (xa-air-term-op term)))
          (targs (xa-air-term-args term))
-         (tsrc (let ((s (xa-air-term-src term))) (if (null s) call-src s))))
+         (tsrc (xa-dws-inl-merge (xa-air-term-src term) call-src)))
     (if (equal opstr "ret")
       (let ((srets (xa-air-opt-h-inline-subst-ops targs inl-subst nil)))
         (xa-air-mk-term "jump" (list (list 'blk-ref post-bname srets)) tsrc nil))
@@ -2048,7 +2048,7 @@
                                         frets used-names cur-vt cnt)
   (let* ((opstr (str (xa-air-term-op term)))
          (targs (xa-air-term-args term))
-         (tsrc (let ((s (xa-air-term-src term))) (if (null s) call-src s))))
+         (tsrc (xa-dws-inl-merge (xa-air-term-src term) call-src)))
     (cond
       ((equal opstr "ret")
        (let ((srets (xa-air-opt-h-inline-subst-ops targs inl-subst nil)))
@@ -2357,8 +2357,9 @@
                     (cni (vec-len cinsts))
                     (ret-args (xa-air-term-args (xa-air-blk-term cblk0)))
                     (csrc (xa-air-inst-src ins))
+                    (isrc (xa-dws-inl-ctx csrc (xa-air-fn-name callee) (list cur-bid i cnt)))
                     (bp (xa-air-opt-h-inline-bind-params cparams cargs csrc used-names cur-vt cnt (map) acc 0))
-                    (cl (xa-air-opt-h-inline-clone-insts cinsts 0 cni csrc
+                    (cl (xa-air-opt-h-inline-clone-insts cinsts 0 cni isrc
                           (nth 0 bp) (nth 1 bp) (nth 2 bp) (nth 3 bp) (nth 4 bp)))
                     (srets (xa-air-opt-h-inline-subst-ops ret-args (nth 3 cl) nil))
                     (br (xa-air-opt-h-inline-bind-rets dsts srets csrc ret-subst (nth 4 cl) 0))
@@ -2391,7 +2392,8 @@
                     (blks-m1 (if (fx< cur-bid orig-nb) (put blks-m cur-bid pre-blk) blks-m))
                     (ex1 (if (fx>= cur-bid orig-nb) (put extra-blks-m cur-bid pre-blk) extra-blks-m))
                     (crpo (car (xa-air-opt-blks-rpo cblocks (xa-air-fn-blkidx callee))))
-                    (clb (xa-air-opt-h-inline-clone-blks-rpo-tc crpo cblocks bname-map post-bn csrc
+                    (clb (xa-air-opt-h-inline-clone-blks-rpo-tc crpo cblocks bname-map post-bn
+                           (xa-dws-inl-ctx csrc (xa-air-fn-name callee) (list cur-bid i cnt))
                            (xa-air-fn-rets callee) u1 vt1 cnt1 inl-sub1 next-bid ex1))
                     (u2 (nth 0 clb))
                     (vt2 (nth 1 clb))

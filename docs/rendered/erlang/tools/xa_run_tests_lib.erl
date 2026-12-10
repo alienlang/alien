@@ -451,6 +451,7 @@ xrt_fmt_check_test_files_a() ->
         "tests/rt3_tls_check.aln",
         "tests/dwarf_debuginfo_test.aln",
         "tests/compiler/p3_dwarf_a64_macho_test.aln",
+        "tests/compiler/p4_dwarf_locals_inlined_test.aln",
         "tests/run_alien_s_selftest.aln",
         "tests/run_alien_s_num_selftest.aln",
         "tests/run_alien_s_s2_mmio_test.aln",

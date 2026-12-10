@@ -1,4 +1,4 @@
-# [Alien pure view (python) | 193 fns, 0 structs | 19 effectful]
+# [Alien pure view (python) | 194 fns, 0 structs | 21 effectful]
 from __future__ import annotations
 # Alien semantics helpers used below
 class _AlSym:  # an Alien symbol: interned by name, so == / is / case compare symbols by name (never equal to a string)
@@ -1429,8 +1429,24 @@ def xa_obj_x64_tramps_shaken(tc_r15_p, android_p, win64_p, ffi_p, uses_jit_p, gc
     else:
         return tb0
 
+# Emit ELF64 object bytes from `bundle`, enriching with DWARF 4 debug info (locals, params, statement lines,
+# inlined subroutines) when `td` carries a `-g` source description in slot 8.
+# local
+# !caps: (!fs-ro !try)
+def xa_obj_emit_elf_with_dbg(bundle, cmod, td):
+    dbg = (nth(8, td) if (pairp(td) and (not al_truthy(xa_tgt_wasm_p(td)))) else None)
+    if (dbg is None):
+        return xa_obj_elf_emit(bundle)
+    else:
+        sp = xa_dwo_split_xdbg_bundle(bundle)
+        obj = xa_obj_elf_emit(head(sp))
+        tt = xa_cmod_typtbl(cmod)
+        extra = [tail(sp), xa_cmod_xcmdbg(cmod), xa_cmod_xcmfuns(cmod), (head(tt) if pairp(tt) else None)]
+        return xa_dwarf_obj_add_ext(obj, dbg, extra)
+
 # Finish a Linux x86-64 ELF64 `.o` using preassembled runtime templates for all non-divergent routines.
 # local
+# !caps: (!fs-ro !try)
 def xa_obj_finish_x64_tmpl(cmod0, top_fn, lib_p, lib_pfx, exps, exts, tgt_desc, ra_tgt, bclo_tbl, bclo_refs0, has_ffi, cmod2, u_irs, exp_ir, cb_ir, sa_p, cb_enter_ir, entry_ir, extra_roots, u_refs0, obj_alts, link_mode):
     _chk_chain = (
         None
@@ -1538,7 +1554,7 @@ def xa_obj_finish_x64_tmpl(cmod0, top_fn, lib_p, lib_pfx, exps, exts, tgt_desc, 
         cons(sym("target"), tgt_desc)
     ]
     bundle = xa_obj_x64_emit_bundle_with_tmpl(ncode, ndata, head(tail(rt_split)), gdefs, ext_syms, bopts, rt_pos, rt_sdefs, rt_cacc)
-    return xa_obj_elf_emit(bundle)
+    return xa_obj_emit_elf_with_dbg(bundle, modf, tgt_desc)
 
 # Emit x86-64 relocatable ELF64 or PE/COFF .obj bytes from prepared cmod, user lmod, and target options.
 # !caps: (!fs-ro !try)
@@ -1746,7 +1762,7 @@ def xa_obj_finish_x64(cmod0, lmod, top_fn, fn_lbl_map, data_map, lib_p, lib_pfx,
                 tt = xa_cmod_typtbl(cmod0)
                 return xa_obj_coff_emit_dbg(bundle, dbg, xa_cmod_xcmfuns(cmod0), (head(tt) if pairp(tt) else None))
         else:
-            return xa_obj_elf_emit(bundle)
+            return xa_obj_emit_elf_with_dbg(bundle, modf, tgt_desc)
 
 # Shaker roots for a JIT host object: the JIT CLI entry points, every `rt_jit_symtab` candidate and the target of
 # every builtin closure (all `rt_clo_*` are emitted), so JIT-compiled units, which link against the host runtime by
@@ -2081,7 +2097,7 @@ def xa_obj_a64_build_ir(cmod0, lmod, top_fn, fn_lbl_map, data_map, lib_p, lib_pf
     watch = xa_obj_str_set_loop(gdefs, {})
     _dup = xa_obj_a64_check_dup_labels(data_all, watch, xa_obj_a64_check_dup_labels(code_all, watch, {}))
     _xcol = xa_obj_check_extern_collisions(exts, xa_obj_a64_label_set(data_all, xa_obj_a64_label_set(code_all, xa_obj_pair_key_set(tail(tail(rt_split)), {}))))
-    return [code_all, data_all, head(tail(rt_split)), gdefs, tail(tail(rt_split))]
+    return [code_all, data_all, head(tail(rt_split)), gdefs, tail(tail(rt_split)), xa_cmod_xcmdbg(modf)]
 
 # Assemble an AArch64 ObjBundle from lowered IR in its own frame so `code-all`/`data-all` die before serialization.
 def xa_obj_a64_build_bundle(ir, lib_p, lib_pfx, minos, sdk, exts, tgt_desc):
@@ -2099,17 +2115,28 @@ def xa_obj_a64_build_bundle(ir, lib_p, lib_pfx, minos, sdk, exts, tgt_desc):
 # Emit AArch64 relocatable ELF64 or Apple Mach-O .o bytes from prepared cmod, user lmod, and target options.
 # !caps: (!fs-ro !try)
 def xa_obj_finish_a64(cmod0, lmod, top_fn, fn_lbl_map, data_map, lib_p, lib_pfx, minos, sdk, exps, exts, tgt_desc, nursery_bytes, check_p):
-    bundle = xa_obj_a64_build_bundle(xa_obj_a64_build_ir(cmod0, lmod, top_fn, fn_lbl_map, data_map, lib_p, lib_pfx, minos, exps, exts, tgt_desc, nursery_bytes, check_p), lib_p, lib_pfx, minos, sdk, exts, tgt_desc)
+    ir = xa_obj_a64_build_ir(cmod0, lmod, top_fn, fn_lbl_map, data_map, lib_p, lib_pfx, minos, exps, exts, tgt_desc, nursery_bytes, check_p)
+    dctx = nth(5, ir)
+    bundle = xa_obj_a64_build_bundle(ir, lib_p, lib_pfx, minos, sdk, exts, tgt_desc)
+    dbg = (nth(8, tgt_desc) if (pairp(tgt_desc) and (not al_truthy(xa_tgt_wasm_p(tgt_desc)))) else None)
     if al_truthy(xa_tgt_apple_p(tgt_desc)):
-        pb = xa_obj_prune_bss_bundle(bundle)
+        sp = (cons(bundle, None) if (dbg is None) else xa_dwo_split_xdbg_bundle(bundle))
+        pb = xa_obj_prune_bss_bundle(head(sp))
         obj = xa_obj_macho_emit(pb)
-        dbg = nth(8, tgt_desc)
         if (dbg is None):
             return obj
         else:
-            return xa_dwarf_obj_macho_add(obj, dbg, cons(xa_obj_b_locals(pb), xa_obj_b_globals(pb)))
-    else:
+            tt = xa_cmod_typtbl(cmod0)
+            extra = [tail(sp), dctx, xa_cmod_xcmfuns(cmod0), (head(tt) if pairp(tt) else None)]
+            return xa_dwarf_obj_macho_add_ext(obj, dbg, cons(xa_obj_b_locals(pb), xa_obj_b_globals(pb)), extra)
+    elif (dbg is None):
         return xa_obj_elf_emit(bundle)
+    else:
+        sp = xa_dwo_split_xdbg_bundle(bundle)
+        obj = xa_obj_elf_emit(head(sp))
+        tt = xa_cmod_typtbl(cmod0)
+        extra = [tail(sp), dctx, xa_cmod_xcmfuns(cmod0), (head(tt) if pairp(tt) else None)]
+        return xa_dwarf_obj_add_ext(obj, dbg, extra)
 
 # Find the last '/' index in path string s, or -1 if none.
 def xa_obj_last_slash_loop(s, i, last):
@@ -2325,7 +2352,9 @@ def xa_obj_prep_lmod_fpc(forms, td, lib_p, pfx, minos, sdk, caps_str, shk, o2, c
         if (al_truthy(xa_tgt_wasm_p(td)) and (not (nth(8, td) is None)))
         else None
     )
-    cmod0 = (cmod0a if (wdbg is None) else xa_cmod_upd(cmod0a, _dbg, xa_dws_ctx(nth(1, wdbg))))
+    odbg = (nth(8, td) if (pairp(td) and (not al_truthy(xa_tgt_wasm_p(td)))) else None)
+    dctx = (xa_dws_ctx(nth(1, wdbg)) if (not (wdbg is None)) else (nth(5, odbg) if (pairp(odbg) and (xa_list_len(odbg) > 5)) else None))
+    cmod0 = (cmod0a if (dctx is None) else xa_cmod_upd(cmod0a, _dbg, dctx))
     ffi = xa_cmod_ffi(cmod0)
     exts = (head(ffi) if pairp(ffi) else None)
     exps = (tail(ffi) if pairp(ffi) else None)
@@ -2827,12 +2856,10 @@ def xa_compile_air_obj_cli():
         if ((not (wo is None)) and numberp(wo.get("min-pages")))
         else True
     )
-    adbg = (
-        xa_dwarf_obj_cli_dbg(opts)
-        if ((al_truthy(xa_tgt_apple_p(td0)) or al_truthy(xa_tgt_coff_p(td0))) and
-            (not (opts.get("debug-comp-dir") is None)))
-        else None
-    )
+    tname = xa_tgt_name(td0)
+    adbg = (None if (opts.get("debug-comp-dir") is None) else ((lambda d0: append(d0, [xa_dws_ctx(nth(1, d0))]))(xa_dwarf_obj_cli_dbg(opts)) if (al_truthy(xa_tgt_apple_p(td0)) or
+        al_equal(tname, "x86-64-linux") or
+        al_equal(tname, "aarch64-linux")) else (xa_dwarf_obj_cli_dbg(opts) if al_truthy(xa_tgt_coff_p(td0)) else None)))
     wdbg = (
         xa_dwarf_obj_cli_dbg(opts)
         if (al_truthy(xa_tgt_wasm_p(td0)) and (not (opts.get("debug-comp-dir") is None)))

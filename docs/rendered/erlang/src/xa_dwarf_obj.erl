@@ -1,6 +1,6 @@
-% [Alien pure view (erlang) | 72 fns, 0 structs | 5 effectful]
+% [Alien pure view (erlang) | 77 fns, 0 structs | 6 effectful]
 -module(alien_mod).
--export([xa_dwo_rd/3, xa_dwo_rd_loop/4, xa_dwo_cstr_at/2, xa_dwo_shdr/3, xa_dwo_shdrs/5, xa_dwo_sec_data/2, xa_dwo_sec_names/4, xa_dwo_layout_ok_p/2, xa_dwo_syms/4, xa_dwo_code_labels/2, xa_dwo_fid_names/3, xa_dwo_sym_names/2, xa_dwo_dies_pm/6, xa_dwo_dies/4, xa_dwo_cu_info_pm/7, xa_dwo_cu_info/6, xa_dwo_line_rows/5, xa_dwo_line/3, xa_dwo_aranges/3, xa_dwo_aranges_rel/3, xa_dwo_frame_rel/2, xa_dwo_bytes/1, xa_dwo_debug_sections/6, xa_dwo_zero/2, xa_dwo_field_map/2, xa_dwo_zero_loop/5, xa_dwo_rel_runs/1, xa_dwo_sym_index/1, xa_dwo_target_sym/1, xa_dwo_rela/3, xa_dwo_shift_rela/3, xa_dwo_new_name/2, xa_dwo_symtab/5, xa_dwo_symtab_rest/7, xa_dwo_rec_map/2, xa_dwo_keep/3, xa_dwo_sections/8, xa_dwo_assemble/2, xa_dwo_set_nth/5, xa_dw_patch_ehdr_n/4, xa_dwarf_obj_add/2, xa_dwo_add_checked/4, xa_dwo_m_layout_ok_p/1, xa_dwo_m_nlists/6, xa_dwo_m_rel1/1, xa_dwo_m_bundle_syms/5, xa_dwo_m_symtab_lmap/2, xa_dwo_m_dies/5, xa_dwo_m_cu_info/7, xa_dwo_m_line_rows/6, xa_dwo_m_line/4, xa_dwo_m_ranges/5, xa_dwo_m_aranges/4, xa_dwo_m_aranges_tuples/5, xa_dwo_m_frame_rels/3, xa_dwo_m_debug_sections/7, xa_dwo_m_sym_name_set/2, xa_dwo_m_rename_map/7, xa_dwo_m_shift_bss_syms/3, xa_dwo_m_drop/2, xa_dwo_m_syms_to_list/4, xa_dwo_m_enc_rel/1, xa_dwo_m_header/10, xa_dwo_m_push_sects/2, xa_dwo_m_assemble/3, xa_dwarf_obj_macho_add/3, xa_dwarf_obj_cli_dbg/1, xa_dwo_apple_target_p/1, xa_dwarf_obj_cli_opt/3, xa_dwarf_obj_add_file/2, xa_dwarf_obj_cli_post/2]).
+-export([xa_dwo_rd/3, xa_dwo_rd_loop/4, xa_dwo_cstr_at/2, xa_dwo_shdr/3, xa_dwo_shdrs/5, xa_dwo_sec_data/2, xa_dwo_sec_names/4, xa_dwo_layout_ok_p/2, xa_dwo_syms/4, xa_dwo_code_labels/2, xa_dwo_fid_names/3, xa_dwo_sym_names/2, xa_dwo_split_xdbg_locals/3, xa_dwo_split_xdbg_bundle/1, xa_dwo_param_dies/6, xa_dwo_var_dies/7, xa_dwo_inl_dies_kids/5, xa_dwo_inl_dies/6, xa_dwo_dies/10, xa_dwo_cu_info/7, xa_dwo_cu_info_pm/7, xa_dwo_line_rows/6, xa_dwo_line/4, xa_dwo_aranges/3, xa_dwo_aranges_rel/3, xa_dwo_frame_rel/2, xa_dwo_bytes/1, xa_dwo_debug_sections/8, xa_dwo_zero/2, xa_dwo_field_map/2, xa_dwo_zero_loop/5, xa_dwo_rel_runs/1, xa_dwo_sym_index/1, xa_dwo_target_sym/1, xa_dwo_rela/3, xa_dwo_shift_rela/3, xa_dwo_new_name/2, xa_dwo_symtab/5, xa_dwo_symtab_rest/7, xa_dwo_rec_map/2, xa_dwo_keep/3, xa_dwo_sections/8, xa_dwo_assemble/2, xa_dwo_set_nth/5, xa_dw_patch_ehdr_n/4, xa_dwo_build_extra/6, xa_dwarf_obj_add_ext/3, xa_dwarf_obj_add/2, xa_dwo_add_checked/5, xa_dwo_m_layout_ok_p/1, xa_dwo_m_nlists/6, xa_dwo_m_rel1/1, xa_dwo_m_bundle_syms/5, xa_dwo_m_symtab_lmap/2, xa_dwo_m_cu_info/8, xa_dwo_m_line_rows/7, xa_dwo_m_line/5, xa_dwo_m_ranges/5, xa_dwo_m_aranges/4, xa_dwo_m_aranges_tuples/5, xa_dwo_m_frame_rels/3, xa_dwo_m_debug_sections/9, xa_dwo_m_sym_name_set/2, xa_dwo_m_rename_map/7, xa_dwo_m_shift_bss_syms/3, xa_dwo_m_drop/2, xa_dwo_m_syms_to_list/4, xa_dwo_m_enc_rel/1, xa_dwo_m_header/10, xa_dwo_m_push_sects/2, xa_dwo_m_assemble/3, xa_dwarf_obj_macho_add_ext/4, xa_dwarf_obj_cli_dbg/1, xa_dwo_apple_target_p/1, xa_dwarf_obj_cli_opt/3, xa_dwarf_obj_add_file/2, xa_dwarf_obj_cli_post/2]).
 
 %% Unsigned little-endian integer of `n` bytes at `off`.
 xa_dwo_rd(B, Off, N) ->
@@ -160,59 +160,292 @@ xa_dwo_sym_names(Syms, Acc) ->
         false -> xa_dwo_sym_names(al_cdr(Syms), al_cons(al_at(al_car(Syms), 0), Acc))
     end.
 
-%% Collect section-relative (logical type 10, target `'loc`) relocs for abbrev-5 formal parameter DIEs from `pos`.
-% local
-xa_dwo_param_rels(Ps, Pos, Acc) ->
+%% Split `xdbg_*` debug labels out of an ObjBundle's `locals` symbol list: returns `(clean-bundle . xdbg-tbl)`
+%% where `xdbg-tbl` maps each `xdbg_*` label name to its `.text` offset. Non-`-g` bundles have no `xdbg_*` labels.
+xa_dwo_split_xdbg_locals(Locals, Keep, Tbl) ->
+    case (Locals =:= nil orelse Locals =:= []) of
+        true -> al_cons(lists:reverse(Keep), Tbl);
+        false ->
+            S = al_car(Locals),
+            Nm = xa_obj_sym_name(S),
+            case (is_list(Nm) andalso al_truthy(xa_dw_prefix_p(Nm, "xdbg_"))) of
+                true -> xa_dwo_split_xdbg_locals(al_cdr(Locals), Keep, al_put(Tbl, Nm, xa_obj_sym_off(S)));
+                false -> xa_dwo_split_xdbg_locals(al_cdr(Locals), al_cons(S, Keep), Tbl)
+            end
+    end.
+
+%% Return `(clean-bundle . xdbg-tbl)` with all `xdbg_*` symbols moved out of `bundle`'s `locals` list.
+xa_dwo_split_xdbg_bundle(Bundle) ->
+    Sp = xa_dwo_split_xdbg_locals(xa_obj_b_locals(Bundle), nil, #{}),
+    case (al_len(al_cdr(Sp)) =:= 0) of
+        true -> al_cons(Bundle, al_cdr(Sp));
+        false -> al_cons(xa_dwo_set_nth(Bundle, 12, al_car(Sp), 0, nil), al_cdr(Sp))
+    end.
+
+%% Parameter DIEs with optional `.debug_loc` relocations (`elf-rel` true for ELF64, nil for Mach-O 64): `(bytes . rels)`.
+xa_dwo_param_dies(Ps, TyVal, Pos, ElfRel, Acc, Rel) ->
     case (Ps =:= nil orelse Ps =:= []) of
-        true -> Acc;
+        true -> al_cons(xa_dw_join(lists:reverse(Acc)), Rel);
         false ->
             P = al_car(Ps),
-            Nlen = al_len(al_car(P)),
-            LocOff = al_cdr(P),
-            case (LocOff =:= nil orelse LocOff =:= []) of
-                true -> xa_dwo_param_rels(al_cdr(Ps), al_wrap((Pos + al_wrap((Nlen + 6)))), Acc);
+            HasLoc = (not al_null(al_cdr(P))),
+            Die = case al_truthy(HasLoc) of
+                true -> xa_dw_join([xa_dw_u8(5), xa_dw_cstr(al_car(P)), xa_dw_u32(TyVal), xa_dw_u32(al_cdr(P))]);
+                false -> xa_dw_join([xa_dw_u8(6), xa_dw_cstr(al_car(P)), xa_dw_u32(TyVal)])
+            end,
+            Rel1 = case (al_truthy(ElfRel) andalso al_truthy(HasLoc)) of
+                true -> al_cons([al_wrap((Pos + al_wrap((al_len(Die) - 4)))), 10, loc, al_cdr(P)], Rel);
+                false -> Rel
+            end,
+            xa_dwo_param_dies(al_cdr(Ps), TyVal, al_wrap((Pos + al_len(Die))), ElfRel, al_cons(Die, Acc), Rel1)
+    end.
+
+%% Local variable DIEs with optional `.debug_loc` and `DW_TAG_lexical_block` `low_pc` relocations: `(bytes . rels)`.
+xa_dwo_var_dies(Vs, TyMap, Pos, ElfRel, Mrel1, Acc, Rel) ->
+    case (Vs =:= nil orelse Vs =:= []) of
+        true -> al_cons(xa_dw_join(lists:reverse(Acc)), Rel);
+        false ->
+            V = al_car(Vs),
+            Ty0 = maps:get(al_at(V, 3), TyMap, nil),
+            Ty = case is_number(Ty0) of
+                true -> Ty0;
+                false -> maps:get("val", TyMap, nil)
+            end,
+            File = case (al_at(V, 1) > 0) of
+                true -> al_at(V, 1);
+                false -> 1
+            end,
+            Line = case (al_at(V, 2) > 0) of
+                true -> al_at(V, 2);
+                false -> 1
+            end,
+            Expr = al_at(V, 5),
+            Vdie = case is_list(Expr) of
+                true ->
+                    xa_dw_join(
+                        [
+                            xa_dw_u8(9),
+                            xa_dw_cstr(al_at(V, 0)),
+                            xa_dw_uleb(File),
+                            xa_dw_uleb(Line),
+                            xa_dw_u32(Ty),
+                            xa_dw_uleb(al_len(Expr)),
+                            Expr
+                        ]
+                    );
                 false ->
-                    xa_dwo_param_rels(
-                        al_cdr(Ps),
-                        al_wrap((Pos + al_wrap((Nlen + 10)))),
-                        al_cons([al_wrap((Pos + al_wrap((Nlen + 6)))), 10, loc, LocOff], Acc)
+                    xa_dw_join(
+                        [
+                            xa_dw_u8(8),
+                            xa_dw_cstr(al_at(V, 0)),
+                            xa_dw_uleb(File),
+                            xa_dw_uleb(Line),
+                            xa_dw_u32(Ty),
+                            xa_dw_u32(al_at(V, 4))
+                        ]
+                    )
+            end,
+            BlkP = case (al_len(V) > 8) of true -> al_at(V, 6); false -> nil end,
+            Vpos = case al_truthy(BlkP) of
+                true -> al_wrap((Pos + 13));
+                false -> Pos
+            end,
+            Die = case al_truthy(BlkP) of
+                true ->
+                    xa_dw_join(
+                        [
+                            xa_dw_u8(13),
+                            xa_dw_u64(al_at(V, 7)),
+                            xa_dw_u32(al_wrap((al_at(V, 8) - al_at(V, 7)))),
+                            Vdie,
+                            xa_dw_u8(0)
+                        ]
+                    );
+                false -> Vdie
+            end,
+            Rel0 = case al_truthy(BlkP) of
+                true ->
+                    al_cons(case (Mrel1 =:= nil orelse Mrel1 =:= []) of
+    true -> [al_wrap((Pos + 1)), 1, text, al_at(V, 7)];
+    false -> al_cons(al_wrap((Pos + 1)), Mrel1)
+end, Rel);
+                false -> Rel
+            end,
+            Rel1 = case (al_truthy(ElfRel) andalso (not is_list(Expr))) of
+                true -> al_cons([al_wrap((Vpos + al_wrap((al_len(Vdie) - 4)))), 10, loc, al_at(V, 4)], Rel0);
+                false -> Rel0
+            end,
+            xa_dwo_var_dies(
+                al_cdr(Vs),
+                TyMap,
+                al_wrap((Pos + al_len(Die))),
+                ElfRel,
+                Mrel1,
+                al_cons(Die, Acc),
+                Rel1
+            )
+    end.
+
+%% Mutual helper for nested `DW_TAG_inlined_subroutine` DIEs with relocations (`mrel1` non-nil for Mach-O 64).
+xa_dwo_inl_dies_kids(Kids, AbsMap, Pos, Mrel1, Rel) ->
+    xa_dwo_inl_dies(Kids, AbsMap, Pos, Mrel1, nil, Rel).
+
+%% `DW_TAG_inlined_subroutine` DIEs with `DW_AT_low_pc` relocations (ELF64 when `mrel1` is nil, Mach-O 64 otherwise).
+xa_dwo_inl_dies(Nodes, AbsMap, Pos, Mrel1, Acc, Rel) ->
+    case (Nodes =:= nil orelse Nodes =:= []) of
+        true -> al_cons(xa_dw_join(lists:reverse(Acc)), Rel);
+        false ->
+            Nd = al_car(Nodes),
+            Aoff = maps:get(al_at(Nd, 0), AbsMap, nil),
+            Kids = al_at(Nd, 5),
+            Cf = case (al_at(Nd, 1) > 0) of
+                true -> al_at(Nd, 1);
+                false -> 1
+            end,
+            Cl = case (al_at(Nd, 2) > 0) of
+                true -> al_at(Nd, 2);
+                false -> 1
+            end,
+            Lo = al_at(Nd, 3),
+            Hi = al_at(Nd, 4),
+            case ((not is_number(Aoff)) orelse (Lo >= Hi)) of
+                true -> xa_dwo_inl_dies(al_cdr(Nodes), AbsMap, Pos, Mrel1, Acc, Rel);
+                false ->
+                    Head = xa_dw_join(
+                        [
+                            xa_dw_u8(
+                                case (Kids =:= nil orelse Kids =:= []) of
+                                    true -> 11;
+                                    false -> 12
+                                end
+                            ),
+                            xa_dw_u32(Aoff),
+                            xa_dw_u64(Lo),
+                            xa_dw_u32(al_wrap((Hi - Lo))),
+                            xa_dw_uleb(Cf),
+                            xa_dw_uleb(Cl)
+                        ]
+                    ),
+                    Lp = al_wrap((Pos + 5)),
+                    Rel1 = al_cons(case (Mrel1 =:= nil orelse Mrel1 =:= []) of
+    true -> [Lp, 1, text, Lo];
+    false -> al_cons(Lp, Mrel1)
+end, Rel),
+                    Kr = case (Kids =:= nil orelse Kids =:= []) of
+                        true -> al_cons("", Rel1);
+                        false -> xa_dwo_inl_dies_kids(Kids, AbsMap, al_wrap((Pos + al_len(Head))), Mrel1, Rel1)
+                    end,
+                    Die = case (Kids =:= nil orelse Kids =:= []) of
+                        true -> Head;
+                        false -> xa_dw_join([Head, al_car(Kr), xa_dw_u8(0)])
+                    end,
+                    xa_dwo_inl_dies(
+                        al_cdr(Nodes),
+                        AbsMap,
+                        al_wrap((Pos + al_len(Die))),
+                        Mrel1,
+                        al_cons(Die, Acc),
+                        al_cdr(Kr)
                     )
             end
     end.
 
-%% Subprogram DIEs of the records from DIE offset `pos` with optional parameter map `pm` and base type offset `ty`:
-%% returns `(bytes-list . relocs)` with a `.text` relocation on every low_pc and `.debug_loc` relocs on parameters.
-xa_dwo_dies_pm(Fs, Pm, Ty, Pos, Parts, Rel) ->
+%% Subprogram DIEs of the records from DIE offset `pos` with optional children (`pm`, `vm`, `inlm`): `(bytes-list . relocs)`.
+xa_dwo_dies(Fs, Pm, Vm, Inlm, TyMap, AbsMap, Pos, Mrel1, Parts, Rel) ->
     case (Fs =:= nil orelse Fs =:= []) of
         true -> al_cons(lists:reverse(Parts), Rel);
         false ->
             F = al_car(Fs),
-            Ps = case (al_truthy(Pm) andalso (al_at(F, 5) > 0)) of
+            HasLine = (al_at(F, 5) > 0),
+            Ps = case (al_truthy(HasLine) andalso is_map(Pm)) of
                 true -> maps:get(al_at(F, 0), Pm, nil);
                 false -> nil
             end,
-            Die = case (Ps =:= nil orelse Ps =:= []) of
-                true -> xa_dw_subprogram_die(F);
-                false -> xa_dw_subprogram_die_params(F, Ps, Ty)
+            Vs = case (al_truthy(HasLine) andalso is_map(Vm)) of
+                true -> maps:get(al_at(F, 0), Vm, nil);
+                false -> nil
             end,
-            Lp = al_wrap((al_wrap((2 + al_len(al_at(F, 2)))) + case (al_at(F, 5) > 0) of
+            Inls = case (al_truthy(HasLine) andalso is_map(Inlm)) of
+                true -> maps:get(al_at(F, 0), Inlm, nil);
+                false -> nil
+            end,
+            Lp = al_wrap((al_wrap((2 + al_len(al_at(F, 2)))) + case al_truthy(HasLine) of
     true -> al_wrap((al_len(xa_dw_uleb(al_at(F, 4))) + al_len(xa_dw_uleb(al_at(F, 5)))));
     false -> 0
 end)),
-            Rel1 = al_cons([al_wrap((Pos + Lp)), 1, text, al_at(F, 0)], Rel),
-            Rel2 = case (Ps =:= nil orelse Ps =:= []) of
-                true -> Rel1;
-                false -> xa_dwo_param_rels(Ps, al_wrap((Pos + al_wrap((Lp + 12)))), Rel1)
-            end,
-            xa_dwo_dies_pm(al_cdr(Fs), Pm, Ty, al_wrap((Pos + al_len(Die))), al_cons(Die, Parts), Rel2)
+            R0 = al_cons(case (Mrel1 =:= nil orelse Mrel1 =:= []) of
+    true -> [al_wrap((Pos + Lp)), 1, text, al_at(F, 0)];
+    false -> al_cons(al_wrap((Pos + Lp)), Mrel1)
+end, Rel),
+            case ((Ps =:= nil orelse Ps =:= []) andalso
+                (Vs =:= nil orelse Vs =:= []) andalso
+                (Inls =:= nil orelse Inls =:= [])) of
+                true ->
+                    Die = xa_dw_subprogram_die(F),
+                    xa_dwo_dies(
+                        al_cdr(Fs),
+                        Pm,
+                        Vm,
+                        Inlm,
+                        TyMap,
+                        AbsMap,
+                        al_wrap((Pos + al_len(Die))),
+                        Mrel1,
+                        al_cons(Die, Parts),
+                        R0
+                    );
+                false ->
+                    ElfRel = (Mrel1 =:= nil orelse Mrel1 =:= []),
+                    Hdr = xa_dw_join(
+                        [
+                            xa_dw_u8(4),
+                            xa_dw_cstr(al_at(F, 2)),
+                            xa_dw_uleb(al_at(F, 4)),
+                            xa_dw_uleb(al_at(F, 5)),
+                            xa_dw_u64(al_at(F, 0)),
+                            xa_dw_u32(al_wrap((al_at(F, 1) - al_at(F, 0)))),
+                            xa_dw_u8(1),
+                            xa_dw_u8(156)
+                        ]
+                    ),
+                    P1 = al_wrap((Pos + al_len(Hdr))),
+                    Pr = case (Ps =:= nil orelse Ps =:= []) of
+                        true -> al_cons("", R0);
+                        false -> xa_dwo_param_dies(Ps, maps:get("val", TyMap, nil), P1, ElfRel, nil, R0)
+                    end,
+                    P2 = al_wrap((P1 + al_len(al_car(Pr)))),
+                    Vs1 = case (Vs =:= nil orelse Vs =:= []) of
+                        true -> nil;
+                        false -> xa_dw_filter_var_blocks(Vs, xa_dw_inl_ranges(Inls, nil), nil)
+                    end,
+                    Vr = case (Vs1 =:= nil orelse Vs1 =:= []) of
+                        true -> al_cons("", al_cdr(Pr));
+                        false -> xa_dwo_var_dies(Vs1, TyMap, P2, ElfRel, Mrel1, nil, al_cdr(Pr))
+                    end,
+                    P3 = al_wrap((P2 + al_len(al_car(Vr)))),
+                    Ir = case (Inls =:= nil orelse Inls =:= []) of
+                        true -> al_cons("", al_cdr(Vr));
+                        false -> xa_dwo_inl_dies(Inls, AbsMap, P3, Mrel1, nil, al_cdr(Vr))
+                    end,
+                    Die_1 = xa_dw_join([Hdr, al_car(Pr), al_car(Vr), al_car(Ir), xa_dw_u8(0)]),
+                    xa_dwo_dies(
+                        al_cdr(Fs),
+                        Pm,
+                        Vm,
+                        Inlm,
+                        TyMap,
+                        AbsMap,
+                        al_wrap((Pos + al_len(Die_1))),
+                        Mrel1,
+                        al_cons(Die_1, Parts),
+                        al_cdr(Ir)
+                    )
+            end
     end.
 
-%% Subprogram DIEs of the records from DIE offset `pos` without parameter children: `(bytes-list . relocs)`.
-xa_dwo_dies(Fs, Pos, Parts, Rel) ->
-    xa_dwo_dies_pm(Fs, nil, 0, Pos, Parts, Rel).
-
-%% One compile unit at `.debug_info` offset `base` with optional parameter map `pm`: `(bytes . relocs)`.
-xa_dwo_cu_info_pm(Fs, Name, CompDir, RangesOff, LineOff, Base, Pm) ->
+%% One compile unit at `.debug_info` offset `base`: `(bytes . relocs)`, with relocations for the abbreviation offset,
+%% the CU base address, the range list, the line program, and optional params/locals/inlines (`uext`).
+xa_dwo_cu_info(Fs, Name, CompDir, RangesOff, LineOff, Base, Uext) ->
     Pre = xa_dw_join(
         [
             xa_dw_u8(1),
@@ -224,29 +457,51 @@ xa_dwo_cu_info_pm(Fs, Name, CompDir, RangesOff, LineOff, Base, Pm) ->
     ),
     Lowpc = al_wrap((al_wrap((Base + 11)) + al_len(Pre))),
     Cu = xa_dw_join([Pre, xa_dw_u64(0), xa_dw_u32(RangesOff), xa_dw_u32(LineOff)]),
-    HasPm = ((not (Pm =:= nil orelse Pm =:= [])) andalso (not al_null(maps:keys(Pm)))),
-    Ty = al_wrap((11 + al_len(Cu))),
-    Bt = case al_truthy(HasPm) of
-        true -> xa_dw_base_type_die();
-        false -> ""
+    Pm = case (is_tuple(Uext) andalso element(1, Uext) =:= al_vec) of
+        true -> al_at(Uext, 0);
+        false -> nil
     end,
-    Dies = xa_dwo_dies_pm(
+    Vm = case (is_tuple(Uext) andalso element(1, Uext) =:= al_vec) of
+        true -> al_at(Uext, 1);
+        false -> nil
+    end,
+    Inlm = case (is_tuple(Uext) andalso element(1, Uext) =:= al_vec) of
+        true -> al_at(Uext, 2);
+        false -> nil
+    end,
+    Lmap = case (is_tuple(Uext) andalso element(1, Uext) =:= al_vec) of
+        true -> al_at(Uext, 3);
+        false -> nil
+    end,
+    Off0 = al_wrap((al_wrap((Base + 11)) + al_len(Cu))),
+    CuOff0 = al_wrap((11 + al_len(Cu))),
+    NeedBt = ((is_map(Pm) andalso (al_len(Pm) > 0)) orelse (is_map(Vm) andalso (al_len(Vm) > 0))),
+    Bt = case al_truthy(NeedBt) of
+        true -> xa_dw_base_types(CuOff0);
+        false -> al_cons("", #{})
+    end,
+    CuOff1 = al_wrap((CuOff0 + al_len(al_car(Bt)))),
+    Callees = case (is_map(Inlm) andalso (al_len(Inlm) > 0)) of
+        true -> xa_dw_all_inl_callees(maps:keys(Inlm), Inlm, #{}, nil);
+        false -> nil
+    end,
+    Ab = case (Callees =:= nil orelse Callees =:= []) of
+        true -> al_cons("", #{});
+        false -> xa_dw_abstract_subs(Callees, Lmap, CuOff1, nil, #{})
+    end,
+    Dies = xa_dwo_dies(
         Fs,
-        case al_truthy(HasPm) of
-            true -> Pm;
-            false -> nil
-        end,
-        Ty,
-        al_wrap((al_wrap((Base + 11)) + al_wrap((al_len(Cu) + al_len(Bt))))),
+        Pm,
+        Vm,
+        Inlm,
+        al_cdr(Bt),
+        al_cdr(Ab),
+        al_wrap((Off0 + al_wrap((al_len(al_car(Bt)) + al_len(al_car(Ab)))))),
+        nil,
         nil,
         nil
     ),
-    Body = xa_dw_join(
-        al_cons(Cu, case al_truthy(HasPm) of
-            true -> al_cons(Bt, (al_car(Dies) ++ [xa_dw_u8(0)]));
-            false -> (al_car(Dies) ++ [xa_dw_u8(0)])
-        end)
-    ),
+    Body = xa_dw_join([Cu | [al_car(Bt) | al_cons(al_car(Ab), (al_car(Dies) ++ [xa_dw_u8(0)]))]]),
     Hdr = xa_dw_join([xa_dw_u16(4), xa_dw_u32(0), xa_dw_u8(8)]),
     al_cons(xa_dw_join([xa_dw_u32(al_wrap((al_len(Hdr) + al_len(Body)))), Hdr, Body]), ([
     [al_wrap((Base + 6)), 10, abbrev, 0],
@@ -255,44 +510,70 @@ xa_dwo_cu_info_pm(Fs, Name, CompDir, RangesOff, LineOff, Base, Pm) ->
     [al_wrap((Lowpc + 12)), 10, line, LineOff]
 ] ++ al_cdr(Dies))).
 
-%% One compile unit at `.debug_info` offset `base` without parameter DIEs: `(bytes . relocs)`.
-xa_dwo_cu_info(Fs, Name, CompDir, RangesOff, LineOff, Base) ->
-    xa_dwo_cu_info_pm(Fs, Name, CompDir, RangesOff, LineOff, Base, nil).
+%% One compile unit at `.debug_info` offset `base` with optional parameter map `pm` (used by COFF DWARF emitter).
+xa_dwo_cu_info_pm(Fs, Name, CompDir, RangesOff, LineOff, Base, Pm) ->
+    xa_dwo_cu_info(
+        Fs,
+        Name,
+        CompDir,
+        RangesOff,
+        LineOff,
+        Base,
+        case (Pm =:= nil orelse Pm =:= []) of
+            true -> nil;
+            false -> al_vec([Pm, nil, nil, nil])
+        end
+    ).
 
-%% Line-program rows with relocations: like `xa-dw-line-rows`, tracking the byte position `pos` so every sequence
-%% start's address operand gets a `.text` relocation. Returns `(reversed-parts . relocs)`.
-xa_dwo_line_rows(Fs, St, Pos, Acc, Rel) ->
+%% Line-program rows with relocations: like `xa-dw-line-rows`, tracking byte position `pos` so every sequence
+%% start's address operand gets a `.text` relocation, and emitting statement rows `ss` when present.
+xa_dwo_line_rows(Fs, Ss, St, Pos, Acc, Rel) ->
     case ((Fs =:= nil orelse Fs =:= []) andalso (St =:= nil orelse St =:= [])) of
         true -> al_cons(Acc, Rel);
         false -> case ((Fs =:= nil orelse Fs =:= []) orelse
             (al_at(al_car(Fs), 5) =:= 0) orelse
             ((is_list(St) andalso St =/= []) andalso (not (al_nth(3, St) =:= al_at(al_car(Fs), 0))))) of
             true -> case (St =:= nil orelse St =:= []) of
-                true -> xa_dwo_line_rows(al_cdr(Fs), nil, Pos, Acc, Rel);
+                true -> xa_dwo_line_rows(al_cdr(Fs), Ss, nil, Pos, Acc, Rel);
                 false ->
                     C = xa_dw_line_close(St),
-                    xa_dwo_line_rows(Fs, nil, al_wrap((Pos + al_len(C))), al_cons(C, Acc), Rel)
+                    xa_dwo_line_rows(Fs, Ss, nil, al_wrap((Pos + al_len(C))), al_cons(C, Acc), Rel)
             end;
             false -> F = al_car(Fs),
             Row = xa_dw_line_row(F, St),
+            Rel1 = case (St =:= nil orelse St =:= []) of
+                true -> al_cons([al_wrap((Pos + 3)), 1, text, al_at(F, 0)], Rel);
+                false -> Rel
+            end,
+            Pos1 = al_wrap((Pos + al_len(Row))),
+            St1 = [al_at(F, 0), al_at(F, 4), al_at(F, 5), al_at(F, 1)],
+            Sr = case (Ss =:= nil orelse Ss =:= []) of
+                true -> [nil, St1, nil];
+                false -> xa_dw_stmt_rows(xa_dw_rows_from(Ss, al_wrap((al_at(F, 0) + 1))), al_at(F, 1), St1, nil)
+            end,
+            Sbytes = case al_null(al_nth(2, Sr)) of
+                true -> "";
+                false -> xa_dw_join(lists:reverse(al_nth(2, Sr)))
+            end,
             xa_dwo_line_rows(
                 al_cdr(Fs),
-                [al_at(F, 0), al_at(F, 4), al_at(F, 5), al_at(F, 1)],
-                al_wrap((Pos + al_len(Row))),
-                al_cons(Row, Acc),
-                case (St =:= nil orelse St =:= []) of
-                    true -> al_cons([al_wrap((Pos + 3)), 1, text, al_at(F, 0)], Rel);
-                    false -> Rel
-                end
+                al_car(Sr),
+                al_car(al_cdr(Sr)),
+                al_wrap((Pos1 + al_len(Sbytes))),
+                case (al_len(Sbytes) > 0) of
+                    true -> [Sbytes | al_cons(Row, Acc)];
+                    false -> al_cons(Row, Acc)
+                end,
+                Rel1
             )
         end
     end.
 
 %% One line program at `.debug_line` offset `base` (the `xa-dw-line` layout): `(bytes . relocs)`.
-xa_dwo_line(Fs, Paths, Base) ->
+xa_dwo_line(Fs, Paths, Ss, Base) ->
     Fixed = xa_dwc_bytes(lists:reverse([1, 1, 1, 251, 14, 13, 0, 1, 1, 1, 1, 0, 0, 0, 1, 0, 0, 1, 0])),
     Hrest = (Fixed ++ xa_dw_line_files(Paths, nil)),
-    Rows = xa_dwo_line_rows(Fs, nil, al_wrap((al_wrap((Base + 10)) + al_len(Hrest))), nil, nil),
+    Rows = xa_dwo_line_rows(Fs, Ss, nil, al_wrap((al_wrap((Base + 10)) + al_len(Hrest))), nil, nil),
     Prog = xa_dw_join(lists:reverse(al_car(Rows))),
     AfterLen = xa_dw_join([xa_dw_u16(4), xa_dw_u32(al_len(Hrest)), Hrest, Prog]),
     al_cons((xa_dw_u32(al_len(AfterLen)) ++ AfterLen), al_cdr(Rows)).
@@ -336,10 +617,10 @@ xa_dwo_bytes(P) ->
         false -> ""
     end.
 
-xa_dwo_debug_sections(Ufs, Usrcs, Rfs, Rsrcs, CompDir, RtCompDir) ->
-    L1 = xa_dwo_line(Ufs, Usrcs, 0),
+xa_dwo_debug_sections(Ufs, Uss, Uext, Usrcs, Rfs, Rsrcs, CompDir, RtCompDir) ->
+    L1 = xa_dwo_line(Ufs, Usrcs, Uss, 0),
     L1b = xa_dwo_bytes(L1),
-    L2 = xa_dwo_line(Rfs, Rsrcs, al_len(L1b)),
+    L2 = xa_dwo_line(Rfs, Rsrcs, nil, al_len(L1b)),
     URuns = xa_dwo_rel_runs(Ufs),
     RRuns = xa_dwo_rel_runs(Rfs),
     Rg1 = xa_dw_ranges(URuns, nil),
@@ -352,10 +633,11 @@ xa_dwo_debug_sections(Ufs, Usrcs, Rfs, Rsrcs, CompDir, RtCompDir) ->
         CompDir,
         0,
         0,
-        0
+        0,
+        Uext
     ),
     I1b = xa_dwo_bytes(I1),
-    I2 = xa_dwo_cu_info(Rfs, "<alien-runtime>", RtCompDir, al_len(Rg1), al_len(L1b), al_len(I1b)),
+    I2 = xa_dwo_cu_info(Rfs, "<alien-runtime>", RtCompDir, al_len(Rg1), al_len(L1b), al_len(I1b), nil),
     A1 = xa_dwo_aranges(xa_dw_runs(Ufs, 0, nil, nil), 0, 0),
     A1b = xa_dwo_bytes(A1),
     A2 = xa_dwo_aranges(xa_dw_runs(Rfs, 0, nil, nil), al_len(I1b), al_len(A1b)),
@@ -366,7 +648,11 @@ xa_dwo_debug_sections(Ufs, Usrcs, Rfs, Rsrcs, CompDir, RtCompDir) ->
         (al_cdr(L1) ++ al_cdr(L2)),
         (Rg1 ++ xa_dw_ranges(RRuns, nil)),
         xa_dwo_zero((A1b ++ xa_dwo_bytes(A2)), (al_cdr(A1) ++ al_cdr(A2))),
-        (al_cdr(A1) ++ al_cdr(A2))
+        (al_cdr(A1) ++ al_cdr(A2)),
+        case (is_tuple(Uext) andalso element(1, Uext) =:= al_vec) of
+            true -> al_at(Uext, 4);
+            false -> ""
+        end
     ]).
 
 %% Bytes of `s` with every relocated field zeroed (8 bytes for R_X86_64_64, 4 for R_X86_64_32): the value lives in
@@ -415,7 +701,7 @@ xa_dwo_sym_index(I) ->
         true -> I;
         false -> case (I < 4) of
             true -> al_wrap((I + 1));
-            false -> al_wrap((I + 6))
+            false -> al_wrap((I + 7))
         end
     end.
 
@@ -431,7 +717,10 @@ xa_dwo_target_sym(K) ->
                     true -> 7;
                     false -> case (K =:= ranges) of
                         true -> 8;
-                        false -> 9
+                        false -> case (K =:= frame) of
+                            true -> 9;
+                            false -> 10
+                        end
                     end
                 end
             end
@@ -502,12 +791,12 @@ xa_dwo_new_name(S, Recs) ->
     end.
 
 %% New `.symtab` and `.strtab`: the null symbol, an STT_FILE symbol named `file`, the three section symbols, the
-%% five debug section symbols, then the object's other symbols (local `xfn_*` functions renamed). Names are
+%% six debug section symbols, then the object's other symbols (local `xfn_*` functions renamed). Names are
 %% appended to the original `.strtab`.
 xa_dwo_symtab(St, Strs, Syms, Recs, File) ->
     Sec = fun(Shndx) -> xa_dw_join([xa_dw_u32(0), xa_dw_u8(3), xa_dw_u8(0), xa_dw_u16(Shndx), xa_dw_u64(0), xa_dw_u64(0)]) end,
     Fsym = xa_dw_join([xa_dw_u32(al_len(Strs)), xa_dw_u8(4), xa_dw_u8(0), xa_dw_u16(65521), xa_dw_u64(0), xa_dw_u64(0)]),
-    Head = xa_dw_join([al_sub(St, 0, 24), Fsym, al_sub(St, 24, 96), Sec(10), Sec(11), Sec(13), Sec(15), Sec(18)]),
+    Head = xa_dw_join([al_sub(St, 0, 24), Fsym, al_sub(St, 24, 96), Sec(10), Sec(11), Sec(13), Sec(15), Sec(18), Sec(20)]),
     Spos = al_wrap((al_wrap((al_len(Strs) + al_len(File))) + 1)),
     Rest = xa_dwo_symtab_rest(St, al_cdr(al_cdr(al_cdr(al_cdr(Syms)))), 96, Recs, Spos, nil, nil),
     al_cons((Head ++ al_car(Rest)), xa_dw_join([Strs, xa_dw_cstr(File), al_cdr(Rest)])).
@@ -568,7 +857,7 @@ xa_dwo_sections(B, Hs, Names, Dw, Frames, Frel, Symtab, A64) ->
         xa_dwo_keep(H(3), ".bss", nil),
         xa_dwo_keep(H(4), ".rela.text", xa_dwo_shift_rela(D(4), 0, nil)),
         xa_dwo_keep(H(5), ".rela.data", xa_dwo_shift_rela(D(5), 0, nil)),
-        xa_dw_sec(".symtab", 2, 0, 0, 0, 0, 7, al_wrap((al_at(H(6), 7) + 6)), 8, 24, al_car(Symtab)),
+        xa_dw_sec(".symtab", 2, 0, 0, 0, 0, 7, al_wrap((al_at(H(6), 7) + 7)), 8, 24, al_car(Symtab)),
         xa_dw_sec(".strtab", 3, 0, 0, 0, 0, 0, 0, 1, 0, al_cdr(Symtab)),
         xa_dw_sec(".shstrtab", 3, 0, 0, 0, 0, 0, 0, 1, 0, ""),
         xa_dwo_keep(H(9), ".note.GNU-stack", ""),
@@ -581,7 +870,8 @@ xa_dwo_sections(B, Hs, Names, Dw, Frames, Frel, Symtab, A64) ->
         xa_dw_sec(".debug_aranges", 1, 0, 0, 0, 0, 0, 0, 1, 0, al_at(Dw, 5)),
         xa_dw_sec(".rela.debug_aranges", 4, 64, 0, 0, 0, 6, 16, 8, 24, xa_dwo_rela(al_at(Dw, 6), nil, A64)),
         xa_dw_sec(".debug_frame", 1, 0, 0, 0, 0, 0, 0, 8, 0, Frames),
-        xa_dw_sec(".rela.debug_frame", 4, 64, 0, 0, 0, 6, 18, 8, 24, xa_dwo_rela(Frel, nil, A64))
+        xa_dw_sec(".rela.debug_frame", 4, 64, 0, 0, 0, 6, 18, 8, 24, xa_dwo_rela(Frel, nil, A64)),
+        xa_dw_sec(".debug_loc", 1, 0, 0, 0, 0, 0, 0, 1, 0, al_at(Dw, 7))
     ].
 
 %% Lay the sections out after the original ELF header `ehdr`, put `.bss` right after `.data`, append the section
@@ -644,27 +934,72 @@ xa_dwo_set_nth(Xs, N, V, I, Acc) ->
 xa_dw_patch_ehdr_n(H, Shoff, Shnum, Shstrndx) ->
     xa_dw_join([al_sub(H, 0, 40), xa_dw_u64(Shoff), al_sub(H, 48, 60), xa_dw_u16(Shnum), xa_dw_u16(Shstrndx)]).
 
-%% Add DWARF debug info, CFI and source-named symbols to the x86-64/AArch64 ELF object or Apple Mach-O 64 object `b`.
-%% Dispatches automatically on the object magic bytes (`0xFEEDFACF` Mach-O 64 vs `0x7F "ELF"` ELF64); `dbg` is the
-%% source description of `xa-dwarf-elf-from-capture`.
+%% Build `uext` (`#(pm vm inlm lmap loc-bytes loc-rels)`) and statement rows `uss` for an object when `extra`
+%% (`#(tbl dctx funs ftypes)`) is provided; returns `(uss . uext)`.
+xa_dwo_build_extra(Ufs, Text, Sc, Extra, A64, Rel1) ->
+    case (not (is_tuple(Extra) andalso element(1, Extra) =:= al_vec)) of
+        true -> [nil];
+        false ->
+            Tbl = al_at(Extra, 0),
+            Dctx = al_at(Extra, 1),
+            Funs = al_at(Extra, 2),
+            Ftypes = al_at(Extra, 3),
+            Tsz = al_len(Text),
+            Uss = case is_map(Tbl) of
+                true -> xa_dws_label_rows(Tbl, 0, Tsz);
+                false -> nil
+            end,
+            InlMap = case ((is_tuple(Dctx) andalso element(1, Dctx) =:= al_vec) andalso
+                (al_len(Dctx) > 3) andalso
+                al_vecp(al_at(Dctx, 3))) of
+                true -> al_at(al_at(Dctx, 3), 1);
+                false -> nil
+            end,
+            FnLocs = case ((is_tuple(Dctx) andalso element(1, Dctx) =:= al_vec) andalso (al_len(Dctx) > 4)) of
+                true -> al_at(Dctx, 4);
+                false -> nil
+            end,
+            Vstarts = case is_map(Tbl) of
+                true -> xa_dws_var_starts(maps:keys(Tbl), Tbl, 0, Tsz, #{});
+                false -> #{}
+            end,
+            Jts = case is_map(Tbl) of
+                true -> xa_dwl_jt_addrs(maps:keys(Tbl), Tbl, 0, Tsz, nil);
+                false -> nil
+            end,
+            Inlm = case is_map(Tbl) of
+                true -> xa_dws_inline_spans(Tbl, InlMap, Ufs, 0, Tsz);
+                false -> #{}
+            end,
+            Va = xa_dwl_cu_all(Ufs, Funs, Ftypes, Text, 0, FnLocs, Vstarts, Jts, A64, Rel1, #{}, #{}, 0, nil, nil),
+            al_cons(Uss, al_vec([al_at(Va, 0), al_at(Va, 1), Inlm, al_at(Sc, 0), al_at(Va, 2), al_at(Va, 3)]))
+    end.
+
+%% Add DWARF debug info, CFI and source-named symbols to the x86-64/AArch64 ELF object or Apple Mach-O 64 object `b`,
+%% with optional in-memory `extra` (`#(tbl dctx funs ftypes)`) for statement lines, params, locals and inlined frames.
 % !caps: (!fs-ro !try)
-xa_dwarf_obj_add(B, Dbg) ->
+xa_dwarf_obj_add_ext(B, Dbg, Extra) ->
     case ((al_len(B) >= 32) andalso (xa_dwo_rd(B, 0, 4) =:= 4277009103)) of
-        true -> xa_dwarf_obj_macho_add(B, Dbg, nil);
+        true -> xa_dwarf_obj_macho_add_ext(B, Dbg, nil, Extra);
         false ->
             Shoff = xa_dwo_rd(B, 40, 8),
             Hs = xa_dwo_shdrs(B, Shoff, 0, xa_dwo_rd(B, 60, 2), nil),
             Names = xa_dwo_sec_names(B, Hs, al_at(al_nth(xa_dwo_rd(B, 62, 2), Hs), 4), nil),
             case (not al_truthy(xa_dwo_layout_ok_p(B, Names))) of
                 true -> error("-g: debug info supports the x86-64/AArch64 ELF and Apple Mach-O 64 objects of the Alien object writer only");
-                false -> xa_dwo_add_checked(B, Hs, Dbg, (xa_dwo_rd(B, 18, 2) =:= 183))
+                false -> xa_dwo_add_checked(B, Hs, Dbg, (xa_dwo_rd(B, 18, 2) =:= 183), Extra)
             end
     end.
+
+%% Add DWARF debug info, CFI and source-named symbols to the x86-64/AArch64 ELF object or Apple Mach-O 64 object `b`.
+% !caps: (!fs-ro !try)
+xa_dwarf_obj_add(B, Dbg) ->
+    xa_dwarf_obj_add_ext(B, Dbg, nil).
 
 %% `xa-dwarf-obj-add` once the layout is known (`a64` for an AArch64 object): function model, CFI, DWARF, symbol
 %% table and the rewritten object.
 % !caps: (!fs-ro !try)
-xa_dwo_add_checked(B, Hs, Dbg, A64) ->
+xa_dwo_add_checked(B, Hs, Dbg, A64, Extra) ->
     Text = xa_dwo_sec_data(B, al_nth(1, Hs)),
     Data = xa_dwo_sec_data(B, al_nth(2, Hs)),
     St = xa_dwo_sec_data(B, al_nth(6, Hs)),
@@ -690,8 +1025,12 @@ xa_dwo_add_checked(B, Hs, Dbg, A64) ->
     Fr = xa_dwc_debug_frame(Text, 0, xa_dw_cfi_funcs(Fs, 0, nil), A64),
     Frel = xa_dwo_frame_rel(al_at(Fr, 3), nil),
     Disp = xa_dw_display(Dbg),
+    Ufs = xa_dw_filter_user(Fs, true, nil),
+    Ex = xa_dwo_build_extra(Ufs, Text, Sc, Extra, A64, nil),
     Dw = xa_dwo_debug_sections(
-        xa_dw_filter_user(Fs, true, nil),
+        Ufs,
+        al_car(Ex),
+        al_cdr(Ex),
         al_at(Disp, 1),
         xa_dw_filter_user(Fs, nil, nil),
         (al_at(Disp, 3) ++ ["<alien-runtime>"]),
@@ -814,30 +1153,9 @@ xa_dwo_m_symtab_lmap(Syms, M) ->
             )
     end.
 
-%% Mach-O subprogram DIEs from offset `pos`: `(bytes-list . relocs)` with section-relative `ARM64_RELOC_UNSIGNED`
-%% (`rel1`) and `__text`-relative `DW_AT_low_pc` in place (so `llvm-dwarfdump`, `dsymutil` and `objdump` agree).
-xa_dwo_m_dies(Fs, Pos, Rel1, Parts, Rel) ->
-    case (Fs =:= nil orelse Fs =:= []) of
-        true -> al_cons(lists:reverse(Parts), Rel);
-        false ->
-            F = al_car(Fs),
-            Die = xa_dw_subprogram_die(F),
-            Lp = al_wrap((al_wrap((2 + al_len(al_at(F, 2)))) + case (al_at(F, 5) > 0) of
-    true -> al_wrap((al_len(xa_dw_uleb(al_at(F, 4))) + al_len(xa_dw_uleb(al_at(F, 5)))));
-    false -> 0
-end)),
-            xa_dwo_m_dies(
-                al_cdr(Fs),
-                al_wrap((Pos + al_len(Die))),
-                Rel1,
-                al_cons(Die, Parts),
-                al_cons(al_cons(al_wrap((Pos + Lp)), Rel1), Rel)
-            )
-    end.
-
 %% One Mach-O compile unit at `__debug_info` offset `base`: `(bytes . relocs)`. Cross-section offsets are in-place;
-%% CU `DW_AT_low_pc` is unrelocated 0 (base 0 for `__debug_ranges`).
-xa_dwo_m_cu_info(Fs, Name, CompDir, RangesOff, LineOff, Base, Rel1) ->
+%% CU `DW_AT_low_pc` is unrelocated 0 (base 0 for `__debug_ranges` and `__debug_loc`).
+xa_dwo_m_cu_info(Fs, Name, CompDir, RangesOff, LineOff, Base, Rel1, Uext) ->
     Cu = xa_dw_join(
         [
             xa_dw_u8(1),
@@ -850,45 +1168,102 @@ xa_dwo_m_cu_info(Fs, Name, CompDir, RangesOff, LineOff, Base, Rel1) ->
             xa_dw_u32(LineOff)
         ]
     ),
-    Dies = xa_dwo_m_dies(Fs, al_wrap((al_wrap((Base + 11)) + al_len(Cu))), Rel1, nil, nil),
-    Body = xa_dw_join(al_cons(Cu, (al_car(Dies) ++ [xa_dw_u8(0)]))),
+    Pm = case (is_tuple(Uext) andalso element(1, Uext) =:= al_vec) of
+        true -> al_at(Uext, 0);
+        false -> nil
+    end,
+    Vm = case (is_tuple(Uext) andalso element(1, Uext) =:= al_vec) of
+        true -> al_at(Uext, 1);
+        false -> nil
+    end,
+    Inlm = case (is_tuple(Uext) andalso element(1, Uext) =:= al_vec) of
+        true -> al_at(Uext, 2);
+        false -> nil
+    end,
+    Lmap = case (is_tuple(Uext) andalso element(1, Uext) =:= al_vec) of
+        true -> al_at(Uext, 3);
+        false -> nil
+    end,
+    CuOff0 = al_wrap((11 + al_len(Cu))),
+    NeedBt = ((is_map(Pm) andalso (al_len(Pm) > 0)) orelse (is_map(Vm) andalso (al_len(Vm) > 0))),
+    Bt = case al_truthy(NeedBt) of
+        true -> xa_dw_base_types(CuOff0);
+        false -> al_cons("", #{})
+    end,
+    CuOff1 = al_wrap((CuOff0 + al_len(al_car(Bt)))),
+    Callees = case (is_map(Inlm) andalso (al_len(Inlm) > 0)) of
+        true -> xa_dw_all_inl_callees(maps:keys(Inlm), Inlm, #{}, nil);
+        false -> nil
+    end,
+    Ab = case (Callees =:= nil orelse Callees =:= []) of
+        true -> al_cons("", #{});
+        false -> xa_dw_abstract_subs(Callees, Lmap, CuOff1, nil, #{})
+    end,
+    Dies = xa_dwo_dies(
+        Fs,
+        Pm,
+        Vm,
+        Inlm,
+        al_cdr(Bt),
+        al_cdr(Ab),
+        al_wrap((Base + al_wrap((CuOff1 + al_len(al_car(Ab)))))),
+        Rel1,
+        nil,
+        nil
+    ),
+    Body = xa_dw_join([Cu | [al_car(Bt) | al_cons(al_car(Ab), (al_car(Dies) ++ [xa_dw_u8(0)]))]]),
     Hdr = xa_dw_join([xa_dw_u16(4), xa_dw_u32(0), xa_dw_u8(8)]),
     al_cons(xa_dw_join([xa_dw_u32(al_wrap((al_len(Hdr) + al_len(Body)))), Hdr, Body]), al_cdr(Dies)).
 
-%% Mach-O line-program rows with section-relative `ARM64_RELOC_UNSIGNED` (`rel1`) and in-place `__text` offsets.
-xa_dwo_m_line_rows(Fs, St, Pos, Rel1, Acc, Rel) ->
+%% Mach-O line-program rows with section-relative `ARM64_RELOC_UNSIGNED` (`rel1`) and optional statement rows `ss`.
+xa_dwo_m_line_rows(Fs, Ss, St, Pos, Rel1, Acc, Rel) ->
     case ((Fs =:= nil orelse Fs =:= []) andalso (St =:= nil orelse St =:= [])) of
         true -> al_cons(Acc, Rel);
         false -> case ((Fs =:= nil orelse Fs =:= []) orelse
             (al_at(al_car(Fs), 5) =:= 0) orelse
             ((is_list(St) andalso St =/= []) andalso (not (al_nth(3, St) =:= al_at(al_car(Fs), 0))))) of
             true -> case (St =:= nil orelse St =:= []) of
-                true -> xa_dwo_m_line_rows(al_cdr(Fs), nil, Pos, Rel1, Acc, Rel);
+                true -> xa_dwo_m_line_rows(al_cdr(Fs), Ss, nil, Pos, Rel1, Acc, Rel);
                 false ->
                     C = xa_dw_line_close(St),
-                    xa_dwo_m_line_rows(Fs, nil, al_wrap((Pos + al_len(C))), Rel1, al_cons(C, Acc), Rel)
+                    xa_dwo_m_line_rows(Fs, Ss, nil, al_wrap((Pos + al_len(C))), Rel1, al_cons(C, Acc), Rel)
             end;
             false -> F = al_car(Fs),
             Row = xa_dw_line_row(F, St),
+            Rel2 = case (St =:= nil orelse St =:= []) of
+                true -> al_cons(al_cons(al_wrap((Pos + 3)), Rel1), Rel);
+                false -> Rel
+            end,
+            Pos1 = al_wrap((Pos + al_len(Row))),
+            St1 = [al_at(F, 0), al_at(F, 4), al_at(F, 5), al_at(F, 1)],
+            Sr = case (Ss =:= nil orelse Ss =:= []) of
+                true -> [nil, St1, nil];
+                false -> xa_dw_stmt_rows(xa_dw_rows_from(Ss, al_wrap((al_at(F, 0) + 1))), al_at(F, 1), St1, nil)
+            end,
+            Sbytes = case al_null(al_nth(2, Sr)) of
+                true -> "";
+                false -> xa_dw_join(lists:reverse(al_nth(2, Sr)))
+            end,
             xa_dwo_m_line_rows(
                 al_cdr(Fs),
-                [al_at(F, 0), al_at(F, 4), al_at(F, 5), al_at(F, 1)],
-                al_wrap((Pos + al_len(Row))),
+                al_car(Sr),
+                al_car(al_cdr(Sr)),
+                al_wrap((Pos1 + al_len(Sbytes))),
                 Rel1,
-                al_cons(Row, Acc),
-                case (St =:= nil orelse St =:= []) of
-                    true -> al_cons(al_cons(al_wrap((Pos + 3)), Rel1), Rel);
-                    false -> Rel
-                end
+                case (al_len(Sbytes) > 0) of
+                    true -> [Sbytes | al_cons(Row, Acc)];
+                    false -> al_cons(Row, Acc)
+                end,
+                Rel2
             )
         end
     end.
 
 %% One Mach-O line program at `__debug_line` offset `base`: `(bytes . relocs)`.
-xa_dwo_m_line(Fs, Paths, Base, Rel1) ->
+xa_dwo_m_line(Fs, Paths, Ss, Base, Rel1) ->
     Fixed = xa_dwc_bytes(lists:reverse([1, 1, 1, 251, 14, 13, 0, 1, 1, 1, 1, 0, 0, 0, 1, 0, 0, 1, 0])),
     Hrest = (Fixed ++ xa_dw_line_files(Paths, nil)),
-    Rows = xa_dwo_m_line_rows(Fs, nil, al_wrap((al_wrap((Base + 10)) + al_len(Hrest))), Rel1, nil, nil),
+    Rows = xa_dwo_m_line_rows(Fs, Ss, nil, al_wrap((al_wrap((Base + 10)) + al_len(Hrest))), Rel1, nil, nil),
     Prog = xa_dw_join(lists:reverse(al_car(Rows))),
     AfterLen = xa_dw_join([xa_dw_u16(4), xa_dw_u32(al_len(Hrest)), Hrest, Prog]),
     al_cons((xa_dw_u32(al_len(AfterLen)) ++ AfterLen), al_cdr(Rows)).
@@ -948,11 +1323,11 @@ xa_dwo_m_frame_rels(Locs, Rel1, Acc) ->
     end.
 
 %% Build all Mach-O `__DWARF` sections and their `ARM64_RELOC_UNSIGNED` relocation lists:
-%% `#(info info-rel line line-rel ranges ranges-rel aranges aranges-rel)`.
-xa_dwo_m_debug_sections(Ufs, Usrcs, Rfs, Rsrcs, CompDir, RtCompDir, Rel1) ->
-    L1 = xa_dwo_m_line(Ufs, Usrcs, 0, Rel1),
+%% `#(info info-rel line line-rel ranges ranges-rel aranges aranges-rel loc loc-rel)`.
+xa_dwo_m_debug_sections(Ufs, Uss, Uext, Usrcs, Rfs, Rsrcs, CompDir, RtCompDir, Rel1) ->
+    L1 = xa_dwo_m_line(Ufs, Usrcs, Uss, 0, Rel1),
     L1b = xa_dwo_bytes(L1),
-    L2 = xa_dwo_m_line(Rfs, Rsrcs, al_len(L1b), Rel1),
+    L2 = xa_dwo_m_line(Rfs, Rsrcs, nil, al_len(L1b), Rel1),
     URuns = xa_dw_runs(Ufs, 0, nil, nil),
     RRuns = xa_dw_runs(Rfs, 0, nil, nil),
     Rg1 = xa_dwo_m_ranges(URuns, 0, Rel1, nil, nil),
@@ -968,10 +1343,20 @@ xa_dwo_m_debug_sections(Ufs, Usrcs, Rfs, Rsrcs, CompDir, RtCompDir, Rel1) ->
         0,
         0,
         0,
-        Rel1
+        Rel1,
+        Uext
     ),
     I1b = xa_dwo_bytes(I1),
-    I2 = xa_dwo_m_cu_info(Rfs, "<alien-runtime>", RtCompDir, al_len(Rg1b), al_len(L1b), al_len(I1b), Rel1),
+    I2 = xa_dwo_m_cu_info(
+        Rfs,
+        "<alien-runtime>",
+        RtCompDir,
+        al_len(Rg1b),
+        al_len(L1b),
+        al_len(I1b),
+        Rel1,
+        nil
+    ),
     A1 = xa_dwo_m_aranges(URuns, 0, 0, Rel1),
     A1b = xa_dwo_bytes(A1),
     A2 = xa_dwo_m_aranges(RRuns, al_len(I1b), al_len(A1b), Rel1),
@@ -983,7 +1368,15 @@ xa_dwo_m_debug_sections(Ufs, Usrcs, Rfs, Rsrcs, CompDir, RtCompDir, Rel1) ->
         (Rg1b ++ xa_dwo_bytes(Rg2)),
         (al_cdr(Rg1) ++ al_cdr(Rg2)),
         (A1b ++ xa_dwo_bytes(A2)),
-        (al_cdr(A1) ++ al_cdr(A2))
+        (al_cdr(A1) ++ al_cdr(A2)),
+        case (is_tuple(Uext) andalso element(1, Uext) =:= al_vec) of
+            true -> al_at(Uext, 4);
+            false -> ""
+        end,
+        case (is_tuple(Uext) andalso element(1, Uext) =:= al_vec) of
+            true -> al_at(Uext, 5);
+            false -> nil
+        end
     ]).
 
 %% Collect the set of all existing symbol names in parsed `syms` to prevent rename collisions.
@@ -1085,7 +1478,7 @@ xa_dwo_m_enc_rel(Rels) ->
     Sorted = xa_macho_sort_relocs_desc(Rels),
     al_cons(xa_list_len(Sorted), xa_macho_relocs_str_loop(Sorted, nil, 0, nil)).
 
-%% Emit the 960-byte Mach-O 64 header and load commands (`LC_SEGMENT_64` with 9 sections, `LC_BUILD_VERSION`,
+%% Emit the 1040-byte Mach-O 64 header and load commands (`LC_SEGMENT_64` with 10 sections, `LC_BUILD_VERSION`,
 %% `LC_SYMTAB`, `LC_DYSYMTAB`, 8-byte pad).
 xa_dwo_m_header(MhFlags, LcBver, LcDysym, Vmsize, Filesize, Sects, SymOff, Nsyms, StrOff, StrSz) ->
     A0 = begin
@@ -1095,22 +1488,22 @@ xa_dwo_m_header(MhFlags, LcBver, LcDysym, Vmsize, Filesize, Sects, SymOff, Nsyms
         _Th4 = xa_macho_push_u32(0, _Th3),
         _Th5 = xa_macho_push_u32(1, _Th4),
         _Th6 = xa_macho_push_u32(4, _Th5),
-        _Th7 = xa_macho_push_u32(920, _Th6),
+        _Th7 = xa_macho_push_u32(1000, _Th6),
         _Th8 = xa_macho_push_u32(MhFlags, _Th7),
         xa_macho_push_u32(0, _Th8)
     end,
     A1 = begin
         _Th1_1 = A0,
         _Th2_1 = xa_macho_push_u32(25, _Th1_1),
-        _Th3_1 = xa_macho_push_u32(792, _Th2_1),
+        _Th3_1 = xa_macho_push_u32(872, _Th2_1),
         _Th4_1 = xa_macho_push_fixed_str("", 16, _Th3_1),
         _Th5_1 = xa_macho_push_u64(0, _Th4_1),
         _Th6_1 = xa_macho_push_u64(Vmsize, _Th5_1),
-        _Th7_1 = xa_macho_push_u64(960, _Th6_1),
+        _Th7_1 = xa_macho_push_u64(1040, _Th6_1),
         _Th8_1 = xa_macho_push_u64(Filesize, _Th7_1),
         _Th9 = xa_macho_push_u32(7, _Th8_1),
         _Th10 = xa_macho_push_u32(7, _Th9),
-        _Th11 = xa_macho_push_u32(9, _Th10),
+        _Th11 = xa_macho_push_u32(10, _Th10),
         xa_macho_push_u32(0, _Th11)
     end,
     A2 = xa_dwo_m_push_sects(Sects, A1),
@@ -1131,7 +1524,7 @@ xa_dwo_m_header(MhFlags, LcBver, LcDysym, Vmsize, Filesize, Sects, SymOff, Nsyms
     ),
     bytes_concat([Head, LcBver, Symcmd, LcDysym, xa_dw_zeros(8)]).
 
-%% Push a list of 9 section descriptors `#(sect seg addr sz off align reloff nreloc flags)` onto byte accumulator `acc`.
+%% Push a list of 10 section descriptors `#(sect seg addr sz off align reloff nreloc flags)` onto byte accumulator `acc`.
 xa_dwo_m_push_sects(Sects, Acc) ->
     case (Sects =:= nil orelse Sects =:= []) of
         true -> Acc;
@@ -1154,9 +1547,9 @@ xa_dwo_m_push_sects(Sects, Acc) ->
             )
     end.
 
-%% Assemble the rewritten Mach-O 64 object with untouched `__text`/`__data` bytes, 6 `__DWARF` sections, relocations,
+%% Assemble the rewritten Mach-O 64 object with untouched `__text`/`__data` bytes, 7 `__DWARF` sections, relocations,
 %% renamed `LC_SYMTAB` and `strtab`. `orig` carries `#(mh-flags lc-bver lc-dysym text data bss-addr bss-sz text-pad
-%% data-addr trel-n trel-bytes drel-n drel-bytes)` and `dw` carries the 6 DWARF blobs + 5 encoded reloc pairs.
+%% data-addr trel-n trel-bytes drel-n drel-bytes)` and `dw` carries the 7 DWARF blobs + 6 encoded reloc pairs.
 xa_dwo_m_assemble(Orig, Dw, SymList) ->
     Text = al_at(Orig, 3),
     Data = al_at(Orig, 4),
@@ -1164,7 +1557,7 @@ xa_dwo_m_assemble(Orig, Dw, SymList) ->
     DataSz = al_len(Data),
     DataAddr = al_at(Orig, 8),
     TextPad = al_at(Orig, 7),
-    DataOff = al_wrap((960 + DataAddr)),
+    DataOff = al_wrap((1040 + DataAddr)),
     BssAddr = al_at(Orig, 5),
     BssSz = al_at(Orig, 6),
     Ab = al_at(Dw, 0),
@@ -1173,10 +1566,11 @@ xa_dwo_m_assemble(Orig, Dw, SymList) ->
     Rg = al_at(Dw, 3),
     Ar = al_at(Dw, 4),
     Fr = al_at(Dw, 5),
+    Lc = al_at(Dw, 6),
     AfterData = al_wrap((DataOff + DataSz)),
     D0Off = xa_macho_align_up(AfterData, 8),
     D0Pad = al_wrap((D0Off - AfterData)),
-    D0Addr = al_wrap((D0Off - 960)),
+    D0Addr = al_wrap((D0Off - 1040)),
     AbOff = D0Off,
     AbAddr = D0Addr,
     InOff = al_wrap((AbOff + al_len(Ab))),
@@ -1192,21 +1586,24 @@ xa_dwo_m_assemble(Orig, Dw, SymList) ->
     FrOff = xa_macho_align_up(ArEndOff, 8),
     FrPad = al_wrap((FrOff - ArEndOff)),
     FrAddr = xa_macho_align_up(ArEndAddr, 8),
-    FrEndOff = al_wrap((FrOff + al_len(Fr))),
-    NewBssAddr = xa_macho_align_up(al_wrap((FrAddr + al_len(Fr))), 16),
+    LcOff = al_wrap((FrOff + al_len(Fr))),
+    LcAddr = al_wrap((FrAddr + al_len(Fr))),
+    LcEndOff = al_wrap((LcOff + al_len(Lc))),
+    NewBssAddr = xa_macho_align_up(al_wrap((LcAddr + al_len(Lc))), 16),
     Vmsize = al_wrap((NewBssAddr + BssSz)),
-    Filesize = al_wrap((FrEndOff - 960)),
-    Rel0 = xa_macho_align_up(FrEndOff, 8),
-    Rel0Pad = al_wrap((Rel0 - FrEndOff)),
+    Filesize = al_wrap((LcEndOff - 1040)),
+    Rel0 = xa_macho_align_up(LcEndOff, 8),
+    Rel0Pad = al_wrap((Rel0 - LcEndOff)),
     Tn = al_at(Orig, 9),
     Tb = al_at(Orig, 10),
     Dn = al_at(Orig, 11),
     Db = al_at(Orig, 12),
-    InR = al_at(Dw, 6),
-    LnR = al_at(Dw, 7),
-    RgR = al_at(Dw, 8),
-    ArR = al_at(Dw, 9),
-    FrR = al_at(Dw, 10),
+    InR = al_at(Dw, 7),
+    LnR = al_at(Dw, 8),
+    RgR = al_at(Dw, 9),
+    ArR = al_at(Dw, 10),
+    FrR = al_at(Dw, 11),
+    LcR = al_at(Dw, 12),
     TrelOff = case (Tn > 0) of
         true -> Rel0;
         false -> 0
@@ -1242,14 +1639,19 @@ xa_dwo_m_assemble(Orig, Dw, SymList) ->
         false -> 0
     end,
     P7 = al_wrap((P6 + al_len(al_cdr(FrR)))),
-    SymOff = xa_macho_align_up(P7, 8),
-    SymPad = al_wrap((SymOff - P7)),
+    LcrelOff = case (al_car(LcR) > 0) of
+        true -> P7;
+        false -> 0
+    end,
+    P8 = al_wrap((P7 + al_len(al_cdr(LcR)))),
+    SymOff = xa_macho_align_up(P8, 8),
+    SymPad = al_wrap((SymOff - P8)),
     SymList2 = xa_dwo_m_shift_bss_syms(SymList, al_wrap((NewBssAddr - BssAddr)), nil),
     Nsyms = xa_list_len(SymList2),
     StrOff = al_wrap((SymOff + al_wrap((Nsyms * 16)))),
     StRes = xa_macho_build_strtab(SymList2, 1, [bytes_byte(0)], nil),
     Sects = [
-        al_vec(["__text", "__TEXT", 0, TextSz, 960, 4, TrelOff, Tn, 2147484672]),
+        al_vec(["__text", "__TEXT", 0, TextSz, 1040, 4, TrelOff, Tn, 2147484672]),
         al_vec(["__data", "__DATA", DataAddr, DataSz, DataOff, 4, DrelOff, Dn, 0]),
         al_vec(["__bss", "__DATA", NewBssAddr, BssSz, 0, 4, 0, 0, 1]),
         al_vec(["__debug_abbrev", "__DWARF", AbAddr, al_len(Ab), AbOff, 0, 0, 0, 33554432]),
@@ -1257,7 +1659,8 @@ xa_dwo_m_assemble(Orig, Dw, SymList) ->
         al_vec(["__debug_line", "__DWARF", LnAddr, al_len(Ln), LnOff, 0, LrelOff, al_car(LnR), 33554432]),
         al_vec(["__debug_ranges", "__DWARF", RgAddr, al_len(Rg), RgOff, 0, RgrelOff, al_car(RgR), 33554432]),
         al_vec(["__debug_aranges", "__DWARF", ArAddr, al_len(Ar), ArOff, 0, ArelOff, al_car(ArR), 33554432]),
-        al_vec(["__debug_frame", "__DWARF", FrAddr, al_len(Fr), FrOff, 3, FrelOff, al_car(FrR), 33554432])
+        al_vec(["__debug_frame", "__DWARF", FrAddr, al_len(Fr), FrOff, 3, FrelOff, al_car(FrR), 33554432]),
+        al_vec(["__debug_loc", "__DWARF", LcAddr, al_len(Lc), LcOff, 0, LcrelOff, al_car(LcR), 33554432])
     ],
     Hdr = xa_dwo_m_header(
         al_at(Orig, 0),
@@ -1285,6 +1688,7 @@ xa_dwo_m_assemble(Orig, Dw, SymList) ->
             Ar,
             xa_dw_zeros(FrPad),
             Fr,
+            Lc,
             xa_dw_zeros(Rel0Pad),
             Tb,
             Db,
@@ -1293,6 +1697,7 @@ xa_dwo_m_assemble(Orig, Dw, SymList) ->
             al_cdr(RgR),
             al_cdr(ArR),
             al_cdr(FrR),
+            al_cdr(LcR),
             xa_dw_zeros(SymPad),
             xa_macho_nlists_str_loop(al_nth(2, StRes), nil, 0, nil),
             al_nth(1, StRes)
@@ -1300,10 +1705,9 @@ xa_dwo_m_assemble(Orig, Dw, SymList) ->
     ).
 
 %% Add Apple `__DWARF` 4 sections, AArch64 CFI (including callee-saved x19..x28) and `ARM64_RELOC_UNSIGNED`
-%% relocations to the Mach-O 64 `MH_OBJECT` byte string `b`. `sym-info` is `(locals . globals)` from the ObjBundle
-%% (enabling source-named DIEs, lines and local `xfn_*` symbol renaming) or nil for standalone Mach-O `.o` post-pass.
+%% relocations to the Mach-O 64 `MH_OBJECT` byte string `b`, with optional `sym-info` and in-memory `extra`.
 % !caps: (!fs-ro !try)
-xa_dwarf_obj_macho_add(B, Dbg, SymInfo) ->
+xa_dwarf_obj_macho_add_ext(B, Dbg, SymInfo, Extra) ->
     case (not al_truthy(xa_dwo_m_layout_ok_p(B))) of
         true -> error("-g: debug info supports the ARM64 Mach-O 64 objects of the Alien object writer only");
         false ->
@@ -1349,8 +1753,12 @@ xa_dwarf_obj_macho_add(B, Dbg, SymInfo) ->
             Fr0 = xa_dwc_debug_frame(Text, 0, xa_dw_cfi_funcs(Fs, 0, nil), true),
             Frels = xa_dwo_m_frame_rels(al_at(Fr0, 3), Rel1, nil),
             Disp = xa_dw_display(Dbg),
+            Ufs = xa_dw_filter_user(Fs, true, nil),
+            Ex = xa_dwo_build_extra(Ufs, Text, Sc, Extra, true, Rel1),
             Dw0 = xa_dwo_m_debug_sections(
-                xa_dw_filter_user(Fs, true, nil),
+                Ufs,
+                al_car(Ex),
+                al_cdr(Ex),
                 al_at(Disp, 1),
                 xa_dw_filter_user(Fs, nil, nil),
                 (al_at(Disp, 3) ++ ["<alien-runtime>"]),
@@ -1404,11 +1812,13 @@ xa_dwarf_obj_macho_add(B, Dbg, SymInfo) ->
                 al_at(Dw0, 4),
                 al_at(Dw0, 6),
                 al_at(Fr0, 0),
+                al_at(Dw0, 8),
                 xa_dwo_m_enc_rel(al_at(Dw0, 1)),
                 xa_dwo_m_enc_rel(al_at(Dw0, 3)),
                 xa_dwo_m_enc_rel(al_at(Dw0, 5)),
                 xa_dwo_m_enc_rel(al_at(Dw0, 7)),
-                xa_dwo_m_enc_rel(Frels)
+                xa_dwo_m_enc_rel(Frels),
+                xa_dwo_m_enc_rel(al_at(Dw0, 9))
             ]),
             xa_dwo_m_assemble(Orig, Dw, SymList)
     end.
@@ -1478,19 +1888,18 @@ xa_dwarf_obj_add_file(Path, Dbg) ->
     write_file(Path, xa_dwarf_obj_add(read_file(Path), Dbg)),
     0.
 
-%% After `xa-compile-air-obj-cli` wrote `out-obj`: with a `-g` source description, rewrite the object with debug
-%% info (x86-64/AArch64 Linux ELF and Apple Silicon Mach-O 64; Apple objects are already enriched in `xa-obj-finish-a64`).
+%% After `xa-compile-air-obj-cli` wrote `out-obj`: supported targets (`x86-64-linux`, `aarch64-linux`, and Apple
+%% Silicon Mach-O 64) already receive full DWARF in `xa-obj-finish-*`; unsupported targets fail closed here.
 % !caps: (!fs !try)
 xa_dwarf_obj_cli_post(Opts, OutObj) ->
     Tgt = maps:get("target", Opts, nil),
     case al_null(maps:get("debug-comp-dir", Opts, nil)) of
         true -> 0;
-        false -> case al_truthy(xa_dwo_apple_target_p(Tgt)) of
+        false -> case (al_truthy(xa_dwo_apple_target_p(Tgt)) orelse
+            (Tgt =:= "x86-64-linux") orelse
+            (Tgt =:= "aarch64-linux")) of
             true -> 0;
-            false -> case (not ((Tgt =:= "x86-64-linux") orelse (Tgt =:= "aarch64-linux"))) of
-                true -> error(("-g: debug info is not supported for --target " ++ al_str(Tgt) ++ " yet"));
-                false -> xa_dwarf_obj_add_file(OutObj, xa_dwarf_obj_cli_dbg(Opts))
-            end
+            false -> error(("-g: debug info is not supported for --target " ++ al_str(Tgt) ++ " yet"))
         end
     end.
 
@@ -1556,4 +1965,7 @@ al_str(X) -> lists:flatten(io_lib:format("~p", [X])).
 al_null(nil) -> true;
 al_null([]) -> true;
 al_null(_) -> false.
+
+al_vecp({al_vec, _}) -> true;
+al_vecp(_) -> false.
 

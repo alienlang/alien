@@ -2571,7 +2571,18 @@ fun xaBeX64EmitFnBodySvTd(airLFn: Any?, raRes: Any?, locMap: Any?, vmap: Any?, f
     val fxRes = xaBeX64FixExtJcc(swRes.first, fr, swRes.second, !(irRcs == irPeep))
     val irDead = xaBeX64DropDeadBlks(fxRes.first, null)
     val irClean = if (isrP != null) irDead else xaBeX64CompactRawFrame(irDead, airLFn, fr, noguardP, hasFpGet)
-    return Pair(xaDwsX64Label(xaBeX64GuardSink(irClean, fxRes.second), dbgM, fnLbl), xaDwsX64Reset(fxRes.second))
+    return xaDwsX64FinishFn(
+        xaBeX64GuardSink(irClean, fxRes.second),
+        dbgM,
+        fnLbl,
+        airLFn,
+        locMap,
+        vmap,
+        fr,
+        !(irRcs == irPeep),
+        !(irClean == irDead),
+        fxRes.second
+    )
 }
 
 // Emit prologue, entry parameter setup, and lowered hot+cold blocks into one x86-64 IR instruction list with optional `sv-m`.

@@ -2656,7 +2656,7 @@ inline std::vector<AlVal> al_pmap(const AlVal&, const AlVal&) { return {}; }
         blocks,
         bmap,
         al_head(post),
-        src,
+        xa_dws_inl_ctx(src, xa_air_fn_name(cand), al_head(post)),
         al_nth(int64_t{0}, bp),
         al_nth(int64_t{1}, bp),
         al_nth(int64_t{2}, bp),
@@ -3683,7 +3683,9 @@ inline std::vector<AlVal> al_pmap(const AlVal&, const AlVal&) { return {}; }
       al_sym(":quos"),
       nullptr,
       al_sym(":data"),
-      xa_air_emit_lam_clos_loop(hfuncs1, fn_lbl_map, top_fn, fn_lbl_map0, nullptr)
+      xa_air_emit_lam_clos_loop(hfuncs1, fn_lbl_map, top_fn, fn_lbl_map0, nullptr),
+      al_sym(":dbg"),
+      xa_dws_dbg_worker(xa_cmod_xcmdbg(cmodp), base_id)
     );
     const auto bclo_tbl = [&]() -> AlVal {
       if (al_truthy(init_jit_p)) {
@@ -3743,7 +3745,8 @@ inline std::vector<AlVal> al_pmap(const AlVal&, const AlVal&) { return {}; }
       xa_cmod_xcmstrord(mf),
       xa_cmod_xcmbigord(mf),
       mfq,
-      mfd
+      mfd,
+      xa_cmod_xcmdbg(mf)
     );
     return al_list(
       pchunk,
@@ -4854,7 +4857,9 @@ inline std::vector<AlVal> al_pmap(const AlVal&, const AlVal&) { return {}; }
     al_sym(":quos"),
     nullptr,
     al_sym(":data"),
-    nullptr
+    nullptr,
+    al_sym(":dbg"),
+    xa_dws_dbg_worker(xa_cmod_xcmdbg(cmodw), base_id)
   );
   const auto bclo_tbl = [&]() -> AlVal {
     if (al_truthy(init_jit_p)) {
@@ -4913,7 +4918,8 @@ inline std::vector<AlVal> al_pmap(const AlVal&, const AlVal&) { return {}; }
     xa_cmod_xcmstrord(mf),
     xa_cmod_xcmbigord(mf),
     mfq,
-    mfd
+    mfd,
+    xa_cmod_xcmdbg(mf)
   );
   return al_list(
     pchunk,

@@ -4002,7 +4002,19 @@ pub fn xa_obj_chunks_str(xs: Val) -> Val {
 
 /// Return true when label string starts with '.' (compiler-internal basic-block label).
 pub fn xa_obj_dot_lbl_p(s: Val) -> Val {
-    (stringp(s) && ((s.len() > 0) && (al_at(s, 0) == 46)))
+    if stringp(s) {
+        if (s.len() > 0) {
+            if (al_at(s, 0) == 46) {
+                true
+            } else {
+                (if (s.len() >= 5) { string_eq_at(s, 0, "xdbg_") } else { None })
+            }
+        } else {
+            None
+        }
+    } else {
+        None
+    }
 }
 
 /// Pass 1 for relocatable .text/.data: compute section size, label map (name -> off), and ordered (name . off) list;

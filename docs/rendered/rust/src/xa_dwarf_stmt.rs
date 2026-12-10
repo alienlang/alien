@@ -1,4 +1,4 @@
-// [Alien pure view (rust) | 57 fns, 0 structs | 2 effectful]
+// [Alien pure view (rust) | 100 fns, 0 structs | 2 effectful]
 fn cons<A, B, A0: Into<A>, B0: Into<B>>(a: A0, b: B0) -> (A, B) { (a.into(), b.into()) }
 fn concat(a: impl AsRef<str>, b: impl AsRef<str>) -> String { format!("{}{}", a.as_ref(), b.as_ref()) }
 // Alien semantics helpers used below
@@ -22,14 +22,72 @@ pub fn xa_dws_src(file: Val, line: Val) -> Val {
     al_wrap((al_wrap((file * 16777216)) + line))
 }
 
+/// Raw packed position of a plain fixnum `src` or an inlined `#(inl pos chain)` vector.
+pub fn xa_dws_src_pos(src: Val) -> Val {
+    if numberp(src) {
+        src
+    } else if (vecp(src) && al_eq(al_at(src, 0), sym("inl"))) {
+        al_at(src, 1)
+    } else {
+        0
+    }
+}
+
+/// Outermost-to-innermost inline chain `((callee . call-pos) ...)` of `src`, or nil when not inlined.
+pub fn xa_dws_src_chain(src: Val) -> Val {
+    if (vecp(src) && al_eq(al_at(src, 0), sym("inl"))) {
+        al_at(src, 2)
+    } else {
+        None
+    }
+}
+
 /// File index of a source position.
 pub fn xa_dws_src_file(src: Val) -> Val {
-    (src >> 24)
+    (xa_dws_src_pos(src) >> 24)
 }
 
 /// Line of a source position.
 pub fn xa_dws_src_line(src: Val) -> Val {
-    (src & 16777215)
+    (xa_dws_src_pos(src) & 16777215)
+}
+
+/// Wrap call-site `call-src` with `callee-name` and per-site `site-id` for AIR-H inlining; skips compiler-internal
+/// wrapper names (`__*`) and returns nil when `-g` is off.
+pub fn xa_dws_inl_ctx(call_src: Val, callee_name: Val, site_id: Val) -> Val {
+    if call_src.is_none() {
+        None
+    } else if ((!stringp(callee_name)) ||
+        al_truthy(&(xa_dw_prefix_p(callee_name, "__air_lam_"))) ||
+        al_truthy(&(xa_dw_prefix_p(callee_name, "__")))) {
+        call_src
+    } else {
+        vec![sym("inl-site"), callee_name, call_src, site_id]
+    }
+}
+
+/// Merge a cloned callee instruction's `inst-src` with `call-src` (nil, plain pos, or `#(inl-site callee orig site)`).
+pub fn xa_dws_inl_merge(inst_src: Val, call_src: Val) -> Val {
+    if call_src.is_none() {
+        inst_src
+    } else if (vecp(call_src) && al_eq(al_at(call_src, 0), sym("inl-site"))) {
+        let callee = al_at(call_src, 1);
+        let orig = al_at(call_src, 2);
+        let sid = (if (call_src.len() > 3) { al_at(call_src, 3) } else { 0 });
+        let cpos = xa_dws_src_pos(orig);
+        let outer = xa_dws_src_chain(orig);
+        let ipos = (if inst_src.is_none() { cpos } else { xa_dws_src_pos(inst_src) });
+        let __th_1 = (if inst_src.is_none() { None } else { xa_dws_src_chain(inst_src) });
+        let __th_2 = cons(vec![callee, cpos, sid], __th_1);
+        let __th_3 = append(outer, __th_2);
+        vec![sym("inl"), ipos, __th_3]
+    } else {
+        if inst_src.is_none() {
+            call_src
+        } else {
+            inst_src
+        }
+    }
 }
 
 /// Number of elements of the proper part of a list.
@@ -387,10 +445,236 @@ pub fn xa_dws_tables(paths: Val, fi: Val, tb: Val) -> Val {
     }
 }
 
-/// The `-g` debug context stored on the compiler module: `#(xa-dwarf tables checkpoints)` for program sources `paths`.
+/// The `-g` debug context stored on the compiler module: `#(xa-dwarf tables checkpoints inl-ctx fn-locals)` for `paths`.
 // !caps: (!fs-ro !try)
 pub fn xa_dws_ctx(paths: Val) -> Val {
-    vec![sym("xa-dwarf"), xa_dws_tables(paths, 1, HashMap::new()), None]
+    vec![
+        sym("xa-dwarf"),
+        xa_dws_tables(paths, 1, HashMap::new()),
+        None,
+        vec![1, HashMap::new(), HashMap::new()],
+        HashMap::new()
+    ]
+}
+
+/// Rebuild the 5-slot `:dbg` vector preserving slots 3 (`inl-ctx`) and 4 (`fn-locals`) when present.
+pub fn xa_dws_dbg_with_ckpts(d: Val, ckpts: Val) -> Val {
+    vec![
+        al_at(d, 0),
+        al_at(d, 1),
+        ckpts,
+        (if (d.len() > 3) { al_at(d, 3) } else { vec![1, HashMap::new(), HashMap::new()] }),
+        (if (d.len() > 4) { al_at(d, 4) } else { HashMap::new() })
+    ]
+}
+
+/// Initialize a worker chunk's `:dbg` vector with a disjoint `inl-ctx` id range starting at `base-id + 1`.
+pub fn xa_dws_dbg_worker(d: Val, base_id: Val) -> Val {
+    if (!vecp(d)) {
+        d
+    } else {
+        vec![
+            al_at(d, 0),
+            al_at(d, 1),
+            None,
+            vec![al_wrap((base_id + 1)), HashMap::new(), HashMap::new()],
+            HashMap::new()
+        ]
+    }
+}
+
+/// Copy all key/value pairs from map `src` into map `dst`.
+pub fn xa_dws_merge_map_loop(ks: Val, src: Val, dst: Val) -> Val {
+    if ks.is_none() {
+        dst
+    } else {
+        xa_dws_merge_map_loop(tail(ks), src, map_put(dst, head(ks), src.get(head(ks))))
+    }
+}
+
+/// Merge map `src` into map `dst` (nil-safe).
+pub fn xa_dws_merge_map(src: Val, dst: Val) -> Val {
+    if ((!mapp(src)) || (src.len() == 0)) {
+        if mapp(dst) {
+            dst
+        } else {
+            HashMap::new()
+        }
+    } else {
+        xa_dws_merge_map_loop(map_keys(src), src, (if mapp(dst) { dst } else { HashMap::new() }))
+    }
+}
+
+/// True when `d` is a genuine `'xa-dwarf` `:dbg` metadata vector.
+pub fn xa_dws_dbg_vec_p(d: Val) -> Val {
+    (vecp(d) && ((d.len() > 0) && al_eq(al_at(d, 0), sym("xa-dwarf"))))
+}
+
+/// Merge worker `:dbg` vector `d2` (slots 3 `id->chain` and 4 `fn-locals`) into master `:dbg` vector `d1`.
+pub fn xa_dws_merge_dbg(d1: Val, d2: Val) -> Val {
+    if ((!al_truthy(&(xa_dws_dbg_vec_p(d1)))) || (!al_truthy(&(xa_dws_dbg_vec_p(d2))))) {
+        d1
+    } else {
+        let ic1 = (if (d1.len() > 3) { al_at(d1, 3) } else { vec![1, HashMap::new(), HashMap::new()] });
+        let ic2 = (if (d2.len() > 3) { al_at(d2, 3) } else { None });
+        let icm = if vecp(ic2) {
+            vec![
+                (if (al_at(ic2, 0) > al_at(ic1, 0)) { al_at(ic2, 0) } else { al_at(ic1, 0) }),
+                xa_dws_merge_map(al_at(ic2, 1), al_at(ic1, 1)),
+                xa_dws_merge_map(al_at(ic2, 2), al_at(ic1, 2))
+            ]
+        } else {
+            ic1
+        };
+        let fl1 = (if (d1.len() > 4) { al_at(d1, 4) } else { HashMap::new() });
+        let fl2 = (if (d2.len() > 4) { al_at(d2, 4) } else { None });
+        vec![al_at(d1, 0), al_at(d1, 1), al_at(d1, 2), icm, xa_dws_merge_map(fl2, fl1)]
+    }
+}
+
+/// Merge worker `cmod`'s `:dbg` into master `mod` (no-op when `-g` is off).
+pub fn xa_dws_merge_dbg_cm(mod_: Val, cm: Val) -> Val {
+    let d1 = xa_cmod_xcmdbg(mod_);
+    let d2 = xa_cmod_xcmdbg(cm);
+    if ((!al_truthy(&(xa_dws_dbg_vec_p(d1)))) || (!al_truthy(&(xa_dws_dbg_vec_p(d2))))) {
+        mod_
+    } else {
+        xa_cmod_upd(mod_, _dbg, xa_dws_merge_dbg(d1, d2))
+    }
+}
+
+/// Merge element `idx` (worker `:dbg`) of chunk result `cres` into master `mod` (no-op when `-g` is off).
+pub fn xa_dws_merge_dbg_cmod(mod_: Val, cres: Val, idx: Val) -> Val {
+    if ((!al_truthy(&(xa_dws_dbg_vec_p(xa_cmod_xcmdbg(mod_))))) || (xa_list_len(cres) <= idx)) {
+        mod_
+    } else {
+        let d2 = nth(idx, cres);
+        if (!al_truthy(&(xa_dws_dbg_vec_p(d2)))) {
+            mod_
+        } else {
+            xa_cmod_upd(mod_, _dbg, xa_dws_merge_dbg(xa_cmod_xcmdbg(mod_), d2))
+        }
+    }
+}
+
+/// Intern an inline chain `chain` in `inl-ctx` (`#(next-id id->chain chain->id)`), returning `(id . new-inl-ctx)`.
+pub fn xa_dws_intern_inl(chain: Val, inl_ctx: Val) -> Val {
+    let hit = (al_at(inl_ctx, 2)).get(chain);
+    if (!hit.is_none()) {
+        cons(hit, inl_ctx)
+    } else {
+        let id = al_at(inl_ctx, 0);
+        cons(
+            id,
+            vec![
+                al_wrap((id + 1)),
+                map_put(al_at(inl_ctx, 1), id, chain),
+                map_put(al_at(inl_ctx, 2), chain, id)
+            ]
+        )
+    }
+}
+
+/// True when lexical binding name `nm` is a user-authored local variable (not a compiler-generated temp or gensym).
+pub fn xa_dws_l_user_local_p(nm: Val) -> Val {
+    (
+        stringp(nm) &&
+        (
+            (nm.len() > 0) &&
+            (
+                (!(nm == "_")) &&
+                (
+                    (!(al_truthy(&(xa_dw_prefix_p(nm, "__"))))) &&
+                    (
+                        (!(al_truthy(&(xa_dw_prefix_p(nm, "_xa_"))))) &&
+                        (
+                            (!(al_truthy(&(xa_dw_prefix_p(nm, "tcd_"))))) &&
+                            ((string_find(nm, "#", 0) < 0) && (string_find(nm, "@", 0) < 0))
+                        )
+                    )
+                )
+            )
+        )
+    )
+}
+
+/// Record a named `let`/`let*`/`mv-let` binding on the lowering state's `-g` debug slot (no-op without `-g`),
+/// using the just-finished binding initializer's line when available.
+pub fn xa_dws_l_record_local(st: Val, nm: Val, ssa_var: Val) -> Val {
+    let d = xa_air_l_st_dbg(st);
+    if (d.is_none() || (!stringp(ssa_var)) || (!al_truthy(&(xa_dws_l_user_local_p(nm))))) {
+        st
+    } else {
+        let locs = (if (d.len() > 2) { al_at(d, 2) } else { None });
+        let dsrc = (if ((d.len() > 3) && numberp(al_at(d, 3))) { al_at(d, 3) } else { al_at(d, 0) });
+        xa_air_l_st_set_dbg(
+            st,
+            vec![al_at(d, 0), al_at(d, 1), cons(vec![nm, dsrc, ssa_var, "val"], locs), None]
+        )
+    }
+}
+
+/// Remap `"dbg-locals"` SSA names through H2L's `f64map` so unboxed `f64` locals track their `f64` vreg.
+pub fn xa_dws_h2l_remap_locs(locs: Val, f64map: Val, acc: Val) -> Val {
+    if locs.is_none() {
+        reverse(acc)
+    } else {
+        let it = head(locs);
+        let v = al_at(it, 2);
+        let hit = f64map.get(v);
+        xa_dws_h2l_remap_locs(tail(locs), f64map, cons((if stringp(hit) { vec![al_at(it, 0), al_at(it, 1), hit, "f64"] } else { it }), acc))
+    }
+}
+
+/// Update the `"dbg-locals"` attribute in `attrs` using H2L's `f64map` (O(1) no-op when `-g` is off or `f64map` empty).
+pub fn xa_dws_h2l_remap_attrs(attrs: Val, f64map: Val, acc: Val) -> Val {
+    if attrs.is_none() {
+        reverse(acc)
+    } else {
+        let a = head(attrs);
+        if (pairp(a) && (head(a) == "dbg-locals") && pairp(tail(a))) {
+            xa_dws_h2l_remap_attrs(tail(attrs), f64map, cons(vec!["dbg-locals", xa_dws_h2l_remap_locs(head(tail(a)), f64map, None)], acc))
+        } else {
+            xa_dws_h2l_remap_attrs(tail(attrs), f64map, cons(a, acc))
+        }
+    }
+}
+
+/// Remap `"dbg-locals"` function attribute entries when `f64map` is non-empty (no-op without `-g`).
+pub fn xa_dws_h2l_remap_locals(attrs: Val, f64map: Val) -> Val {
+    if (attrs.is_none() ||
+        (!mapp(f64map)) ||
+        (f64map.len() == 0) ||
+        (xa_air_v_get_attr(attrs, "dbg-locals")).is_none()) {
+        attrs
+    } else {
+        xa_dws_h2l_remap_attrs(attrs, f64map, None)
+    }
+}
+
+/// Deduplicate recorded `(name, ssa-var)` local entries in program order, keeping the first declaration per pair.
+pub fn xa_dws_l_dedup_locals(xs: Val, seen: Val, acc: Val) -> Val {
+    if xs.is_none() {
+        reverse(acc)
+    } else {
+        let it = head(xs);
+        let k = cons(al_at(it, 0), al_at(it, 2));
+        if seen.contains_key(k) {
+            xa_dws_l_dedup_locals(tail(xs), seen, acc)
+        } else {
+            xa_dws_l_dedup_locals(tail(xs), map_put(seen, k, true), cons(it, acc))
+        }
+    }
+}
+
+/// Attach recorded `-g` local bindings as a `"dbg-locals"` function attribute when present (unchanged without `-g`).
+pub fn xa_dws_l_attach_locals(st: Val, attrs: Val) -> Val {
+    let d = xa_air_l_st_dbg(st);
+    if (d.is_none() || (d.len() <= 2) || (al_at(d, 2)).is_none()) {
+        attrs
+    } else {
+        cons(vec!["dbg-locals", xa_dws_l_dedup_locals(reverse(al_at(d, 2)), HashMap::new(), None)], attrs)
+    }
 }
 
 /// Debug info of definition `fname` under `-g`: its own table, else that of its source owner (lambda owner or generic
@@ -486,7 +770,10 @@ pub fn xa_dws_l_eval_call(expr: Val, env: Val, in_tail: Val, want_mv: Val, kstk:
             in_tail,
             want_mv,
             cons(vec![sym("dbg-src"), al_at(d, 0)], kstk),
-            xa_air_l_st_set_dbg(st, vec![s, al_at(d, 1)])
+            xa_air_l_st_set_dbg(
+                st,
+                vec![s, al_at(d, 1), (if (d.len() > 2) { al_at(d, 2) } else { None }), None]
+            )
         )
     }
 }
@@ -506,18 +793,24 @@ pub fn xa_dws_l_eval_cond(test: Val, env: Val, true_blk: Val, false_blk: Val, al
             allow_t,
             allow_f,
             cons(vec![sym("dbg-src"), al_at(d, 0)], kstk),
-            xa_air_l_st_set_dbg(st, vec![s, al_at(d, 1)])
+            xa_air_l_st_set_dbg(
+                st,
+                vec![s, al_at(d, 1), (if (d.len() > 2) { al_at(d, 2) } else { None }), None]
+            )
         )
     }
 }
 
-/// Restore the current source position `src` saved by a `dbg-src` frame.
+/// Restore the current source position `src` saved by a `dbg-src` frame, remembering the popped child line in slot 3.
 pub fn xa_dws_l_restore(st: Val, src: Val) -> Val {
     let d = xa_air_l_st_dbg(st);
     if d.is_none() {
         st
     } else {
-        xa_air_l_st_set_dbg(st, vec![src, al_at(d, 1)])
+        xa_air_l_st_set_dbg(
+            st,
+            vec![src, al_at(d, 1), (if (d.len() > 2) { al_at(d, 2) } else { None }), al_at(d, 0)]
+        )
     }
 }
 
@@ -562,18 +855,30 @@ pub fn xa_dws_x64_reset(cmod: Val) -> Val {
     if ((!vecp(d)) || (al_at(d, 2)).is_none()) {
         cmod
     } else {
-        xa_cmod_upd(cmod, _dbg, vec![al_at(d, 0), al_at(d, 1), None])
+        xa_cmod_upd(cmod, _dbg, xa_dws_dbg_with_ckpts(d, None))
     }
 }
 
-/// Codegen state `st` with a checkpoint for AIR-L instruction `i` of `insts` (unchanged without `-g` or position).
+/// Destination vreg names of an AIR-L instruction's `dsts` list.
+pub fn xa_dws_dst_names(dsts: Val, acc: Val) -> Val {
+    if dsts.is_none() {
+        reverse(acc)
+    } else {
+        let nm = xa_air_v_dst_name(head(dsts));
+        xa_dws_dst_names(tail(dsts), (if stringp(nm) { cons(nm, acc) } else { acc }))
+    }
+}
+
+/// Codegen state `st` with a checkpoint for AIR-L instruction `i` of `insts` (unchanged without `-g`).
 pub fn xa_dws_x64_ckpt_at(insts: Val, i: Val, st: Val) -> Val {
     let d = xa_cmod_xcmdbg(nth(2, st));
     if (!vecp(d)) {
         st
     } else {
-        let src = xa_air_inst_src(xa_air_v_inst_at(insts, i));
-        if src.is_none() {
+        let ins = xa_air_v_inst_at(insts, i);
+        let src = xa_air_inst_src(ins);
+        let dns = xa_dws_dst_names(xa_air_inst_dsts(ins), None);
+        if (src.is_none() && dns.is_none()) {
             st
         } else {
             vec![
@@ -582,7 +887,7 @@ pub fn xa_dws_x64_ckpt_at(insts: Val, i: Val, st: Val) -> Val {
                 xa_cmod_upd(
                     nth(2, st),
                     _dbg,
-                    vec![al_at(d, 0), al_at(d, 1), cons(vec![nth(0, st), nth(1, st), src], al_at(d, 2))]
+                    xa_dws_dbg_with_ckpts(d, cons(vec![nth(0, st), nth(1, st), src, dns], al_at(d, 2)))
                 )
             ]
         }
@@ -599,19 +904,19 @@ pub fn xa_dws_x64_ckpt_end(insts: Val, n: Val, st: Val) -> Val {
     }
 }
 
-/// `(instruction . src)` pairs of the reversed IR list `pos`, split by the checkpoints `ks` (latest first) whose
-/// list `w` (0 hot, 1 cold) marks where each one began; prepended to `acc` in program order.
+/// `(instruction . (src . dst-names))` pairs of the reversed IR list `pos`, split by the checkpoints `ks` (latest
+/// first) whose list `w` (0 hot, 1 cold) marks where each one began; prepended to `acc` in program order.
 pub fn xa_dws_x64_assign(pos: Val, ks: Val, w: Val, acc: Val) -> Val {
     if (ks.is_none() || (!pairp(pos))) {
         acc
     } else if al_eq(pos, nth(w, head(ks))) {
         xa_dws_x64_assign(pos, tail(ks), w, acc)
     } else {
-        xa_dws_x64_assign(tail(pos), ks, w, cons(cons(head(pos), nth(2, head(ks))), acc))
+        xa_dws_x64_assign(tail(pos), ks, w, cons(cons(head(pos), cons(nth(2, head(ks)), nth(3, head(ks)))), acc))
     }
 }
 
-/// Bucket the `(instruction . src)` pairs `rev` (reverse program order) by instruction content.
+/// Bucket the `(instruction . info)` pairs `rev` (reverse program order) by instruction content.
 pub fn xa_dws_x64_bucket(rev: Val, m: Val) -> Val {
     if rev.is_none() {
         m
@@ -621,7 +926,7 @@ pub fn xa_dws_x64_bucket(rev: Val, m: Val) -> Val {
     }
 }
 
-/// The content -> `(object . src)` map of one function's freshly lowered IR `st3`, or nil without `-g`.
+/// The content -> `(object . (src . dst-names))` map of one function's freshly lowered IR `st3`, or nil without `-g`.
 pub fn xa_dws_x64_map(st3: Val) -> Val {
     let d = xa_cmod_xcmdbg(nth(2, st3));
     if ((!vecp(d)) || (al_at(d, 2)).is_none()) {
@@ -633,7 +938,7 @@ pub fn xa_dws_x64_map(st3: Val) -> Val {
     }
 }
 
-/// Remove the entry for object `ins` from bucket `es`: `(src . remaining)`, or nil when absent.
+/// Remove the entry for object `ins` from bucket `es`: `(info . remaining)`, or nil when absent.
 pub fn xa_dws_take_eq(es: Val, ins: Val, pre: Val) -> Val {
     if es.is_none() {
         None
@@ -644,43 +949,386 @@ pub fn xa_dws_take_eq(es: Val, ins: Val, pre: Val) -> Val {
     }
 }
 
-/// Final IR `ir` of function `fn-lbl` with its `xdbg_*` labels and, right after the entry label, the marker label
-/// `xdbg_<fn>_m` that tells the production peephole to look past them (`ir` unchanged when `dm` is nil).
-pub fn xa_dws_x64_label(ir: Val, dm: Val, fn_lbl: Val) -> Val {
-    if (dm.is_none() || (!pairp(ir))) {
-        ir
+/// True when GPR id `r` is callee-saved on `a64` (x19..x25, x28) or x86-64 (rbx=3, r14=14, r15=15).
+pub fn xa_dws_cs_gpr_p(r: Val, a64: Val) -> Val {
+    if al_truthy(&(a64)) {
+        (((r >= 19) && (r <= 25)) || (r == 28))
     } else {
-        let fl = (if stringp(fn_lbl) { fn_lbl } else { format_sexp(fn_lbl) });
-        let out = xa_dws_x64_label_loop(tail(ir), dm, fl, None, 0, None);
-        cons(head(ir), cons(vec![0, xa_dw_join(vec!["xdbg_", fl, "_m"])], out))
+        ((r == 3) || ((r == 14) || (r == 15)))
     }
 }
 
-/// Walk the final IR, inserting a label wherever the instruction's position differs from `cur`. Never before a
-/// tail-call store (op 150): the encoder fuses it with the instruction before it unless a label intervenes.
-pub fn xa_dws_x64_label_loop(xs: Val, dm: Val, fl: Val, cur: Val, k: Val, acc: Val) -> Val {
+/// True when final backend IR instruction `ins` does not fall through (jump, branch-reg, return, trap).
+pub fn xa_dws_nofall_ir_p(ins: Val, a64: Val) -> Val {
+    if (!pairp(ins)) {
+        None
+    } else {
+        let op = head(ins);
+        if al_truthy(&(a64)) {
+            (
+                al_eq(op, sym("b")) ||
+                (
+                    al_eq(op, sym("b-far")) ||
+                    (
+                        al_eq(op, sym("br")) ||
+                        (al_eq(op, sym("ret")) || (al_eq(op, sym("brk")) || al_eq(op, sym("udf"))))
+                    )
+                )
+            )
+        } else {
+            (numberp(op) && ((op == 7) || ((op == 8) || ((op == 21) || ((op == 60) || (op == 115))))))
+        }
+    }
+}
+
+/// Scan one AIR-L block's instructions for `f64` boxing (`l.store f64` + `l.tag 5`) and `i64` fixnum tagging
+/// (`l.shl 3` + `l.fix.word`), recording `boxed-var -> (unboxed-var . type)` in `ubm`.
+pub fn xa_dws_unbox_scan_insts(insts: Val, i: Val, n: Val, f64p: Val, shl3: Val, ubm: Val) -> Val {
+    if (i >= n) {
+        vec![f64p, shl3, ubm]
+    } else {
+        let ins = xa_air_v_inst_at(insts, i);
+        let op = xa_air_inst_op(ins).to_string();
+        let args = xa_air_inst_args(ins);
+        let dsts = xa_air_inst_dsts(ins);
+        let d0 = (if pairp(dsts) { xa_air_v_dst_name(head(dsts)) } else { None });
+        if ((op == "l.store") &&
+            (xa_list_len(args) == 4) &&
+            al_eq(xa_air_v_op_tag(nth(0, args)), sym("imm-type")) &&
+            ((xa_air_v_op_arg1(nth(0, args))).to_string() == "f64") &&
+            al_eq(xa_air_v_op_tag(nth(1, args)), sym("var")) &&
+            al_eq(xa_air_v_op_tag(nth(3, args)), sym("var")) &&
+            al_eq(xa_air_v_op_tag(nth(2, args)), sym("imm-i")) &&
+            (xa_air_v_op_arg1(nth(2, args)) == 8)) {
+            xa_dws_unbox_scan_insts(insts, al_wrap((i + 1)), n, map_put(f64p, xa_air_v_op_arg1(nth(1, args)), xa_air_v_op_arg1(nth(3, args))), shl3, ubm)
+        } else if ((op == "l.tag") &&
+            stringp(d0) &&
+            (xa_list_len(args) == 2) &&
+            al_eq(xa_air_v_op_tag(nth(0, args)), sym("var")) &&
+            al_eq(xa_air_v_op_tag(nth(1, args)), sym("imm-i")) &&
+            (xa_air_v_op_arg1(nth(1, args)) == 5) &&
+            f64p.contains_key(xa_air_v_op_arg1(nth(0, args)))) {
+            xa_dws_unbox_scan_insts(insts, al_wrap((i + 1)), n, f64p, shl3, map_put(ubm, d0, cons(f64p.get(xa_air_v_op_arg1(nth(0, args))), "f64")))
+        } else if ((op == "l.shl") &&
+            stringp(d0) &&
+            (xa_list_len(args) == 2) &&
+            al_eq(xa_air_v_op_tag(nth(0, args)), sym("var")) &&
+            al_eq(xa_air_v_op_tag(nth(1, args)), sym("imm-i")) &&
+            (xa_air_v_op_arg1(nth(1, args)) == 3)) {
+            xa_dws_unbox_scan_insts(insts, al_wrap((i + 1)), n, f64p, map_put(shl3, d0, xa_air_v_op_arg1(nth(0, args))), ubm)
+        } else if ((op == "l.fix.word") &&
+            stringp(d0) &&
+            pairp(args) &&
+            al_eq(xa_air_v_op_tag(head(args)), sym("var")) &&
+            shl3.contains_key(xa_air_v_op_arg1(head(args)))) {
+            xa_dws_unbox_scan_insts(insts, al_wrap((i + 1)), n, f64p, shl3, map_put(ubm, d0, cons(shl3.get(xa_air_v_op_arg1(head(args))), "i64")))
+        } else {
+            xa_dws_unbox_scan_insts(insts, al_wrap((i + 1)), n, f64p, shl3, ubm)
+        }
+    }
+}
+
+/// Scan all blocks of AIR-L function `fn` to recover unboxed `f64`/`i64` SSA variables for boxed `val` locals.
+pub fn xa_dws_unbox_scan_blks(blocks: Val, b: Val, nb: Val, f64p: Val, shl3: Val, ubm: Val) -> Val {
+    if (b >= nb) {
+        ubm
+    } else {
+        let insts = xa_air_blk_insts(xa_air_v_blk_at(blocks, b));
+        let r = xa_dws_unbox_scan_insts(insts, 0, xa_air_v_ninsts(insts), f64p, shl3, ubm);
+        xa_dws_unbox_scan_blks(blocks, al_wrap((b + 1)), nb, al_at(r, 0), al_at(r, 1), al_at(r, 2))
+    }
+}
+
+/// Build `boxed-vname -> (unboxed-vname . ty)` map for an AIR-L function.
+pub fn xa_dws_unbox_scan(air_l_fn: Val) -> Val {
+    let blocks = xa_air_fn_blocks(air_l_fn);
+    xa_dws_unbox_scan_blks(blocks, 0, xa_air_v_nblks(blocks), HashMap::new(), HashMap::new(), HashMap::new())
+}
+
+/// True when AIR type string `ty` is a supported DWARF base type (`val`, `i64`, `f64`, `b1`).
+pub fn xa_dws_dwarf_type(ty: Val) -> Val {
+    if (ty == "i64") {
+        "i64"
+    } else if (ty == "f64") {
+        "f64"
+    } else if (ty == "b1") {
+        "b1"
+    } else {
+        "val"
+    }
+}
+
+/// Resolve one SSA variable `vname` of DWARF type `vty` to a backend location `xloc`, or nil when ineligible.
+pub fn xa_dws_resolve_one_xloc(vname: Val, vty: Val, loc_map: Val, vmap: Val, fr: Val, a64: Val, skip_cs_p: Val, skip_raw_p: Val) -> Val {
+    let vid = (if mapp(vmap) { xa_air_ra_vmap_get(vmap, vname) } else { None });
+    let loc = (if (numberp(vid) && mapp(loc_map)) { loc_map.get(vid) } else { None });
+    let frameless = (if al_truthy(&(a64)) { xa_be_a64_fr_frameless_p(fr) } else { xa_be_x64_fr_frameless_p(fr) });
+    let raw_p = (pairp(loc) && al_eq(head(loc), sym("raw-slot")));
+    let ok0 = (
+        (!loc.is_none()) &&
+        (
+            (!(al_truthy(&(skip_raw_p)) && al_truthy(&(raw_p)))) &&
+            (!(pairp(loc) &&
+                (al_eq(head(loc), sym("simd-slot")) ||
+                    al_eq(head(loc), sym("scratch-slot")) ||
+                    al_eq(head(loc), sym("fp-tmp")) ||
+                    al_eq(head(loc), sym("fp-tmp2")) ||
+                    al_eq(head(loc), sym("simd-tmp")) ||
+                    al_eq(head(loc), sym("simd-tmp2")) ||
+                    al_eq(head(loc), sym("ymm-tmp")))))
+        )
+    );
+    let xloc = if al_truthy(&(ok0)) {
+        if al_truthy(&(a64)) {
+            xa_be_a64_resolve_loc(loc, fr)
+        } else {
+            xa_be_x64_resolve_loc(loc, fr)
+        }
+    } else {
+        None
+    };
+    if (pairp(xloc) &&
+        (!(al_eq(head(xloc), sym("mem")) && al_truthy(&(frameless)))) &&
+        (!(al_eq(head(xloc), sym("gpr")) &&
+            al_truthy(&(skip_cs_p)) &&
+            al_truthy(&(xa_dws_cs_gpr_p(tail(xloc), a64))))) &&
+        (!(al_eq(head(xloc), sym("ymm")))) &&
+        (al_eq(head(xloc), sym("gpr")) ||
+            al_eq(head(xloc), sym("mem")) ||
+            ((vty == "f64") && (al_eq(head(xloc), sym("xmm")) || al_eq(head(xloc), sym("fpr")))))) {
+        xloc
+    } else {
+        None
+    }
+}
+
+/// Resolve a function's recorded `"dbg-locals"` against RA `loc-map`, `vmap`, and frame `fr`.
+/// Returns `(resolved-list . vname->idxs-map)` where each resolved entry is `#(idx nm file line vty xloc ssa-var fb)`.
+pub fn xa_dws_resolve_locals(locs: Val, loc_map: Val, vmap: Val, fr: Val, valtbl: Val, ubm: Val, a64: Val, skip_cs_p: Val, skip_raw_p: Val, idx: Val, acc: Val, vm: Val) -> Val {
+    if locs.is_none() {
+        cons(reverse(acc), vm)
+    } else {
+        let it = head(locs);
+        let nm = al_at(it, 0);
+        let dsrc = al_at(it, 1);
+        let fi = xa_dws_src_file(dsrc);
+        let ln = xa_dws_src_line(dsrc);
+        let v0 = al_at(it, 2);
+        let vty00 = (if mapp(valtbl) { xa_air_v_val_type(v0, valtbl) } else { al_at(it, 3) });
+        let vty0 = xa_dws_dwarf_type((if stringp(vty00) { vty00 } else { al_at(it, 3) }));
+        let xloc0 = xa_dws_resolve_one_xloc(v0, vty0, loc_map, vmap, fr, a64, skip_cs_p, skip_raw_p);
+        let uh = (if mapp(ubm) { ubm.get(v0) } else { None });
+        let xloc_u = if (pairp(uh) && (!(head(uh) == v0))) {
+            xa_dws_resolve_one_xloc(head(uh), tail(uh), loc_map, vmap, fr, a64, skip_cs_p, skip_raw_p)
+        } else {
+            None
+        };
+        if (!xloc_u.is_none()) {
+            let has_fb = (!xloc0.is_none());
+            let fb_idx = al_wrap((idx + 1));
+            let fb = (if al_truthy(&(has_fb)) { vec![fb_idx, nm, fi, ln, vty0, xloc0, v0, None] } else { None });
+            let rec = vec![idx, nm, fi, ln, tail(uh), xloc_u, head(uh), fb];
+            let vm1 = map_put(vm, head(uh), cons(idx, vm.get(head(uh))));
+            let vm2 = (if al_truthy(&(has_fb)) { map_put(vm1, v0, cons(fb_idx, vm1.get(v0))) } else { vm1 });
+            xa_dws_resolve_locals(tail(locs), loc_map, vmap, fr, valtbl, ubm, a64, skip_cs_p, skip_raw_p, (if al_truthy(&(has_fb)) { al_wrap((idx + 2)) } else { al_wrap((idx + 1)) }), cons(rec, acc), vm2)
+        } else if (!xloc0.is_none()) {
+            let rec = vec![idx, nm, fi, ln, vty0, xloc0, v0, None];
+            xa_dws_resolve_locals(tail(locs), loc_map, vmap, fr, valtbl, ubm, a64, skip_cs_p, skip_raw_p, al_wrap((idx + 1)), cons(rec, acc), map_put(vm, v0, cons(idx, vm.get(v0))))
+        } else {
+            xa_dws_resolve_locals(tail(locs), loc_map, vmap, fr, valtbl, ubm, a64, skip_cs_p, skip_raw_p, idx, acc, vm)
+        }
+    }
+}
+
+/// Update `last-def` map (`vname -> seq`) for all names in `dnames` that appear in `vm`.
+pub fn xa_dws_mark_defs(dnames: Val, vm: Val, seq: Val, last_def: Val) -> Val {
+    if dnames.is_none() {
+        last_def
+    } else {
+        let v = head(dnames);
+        xa_dws_mark_defs(tail(dnames), vm, seq, (if vm.contains_key(v) { map_put(last_def, v, seq) } else { last_def }))
+    }
+}
+
+/// Match every instruction in `xs` against `dm`, producing `(matched-list . last-def-map)` in program order.
+pub fn xa_dws_match_ir(xs: Val, dm: Val, vm: Val, a64: Val, seq: Val, acc: Val, last_def: Val) -> Val {
     if xs.is_none() {
-        reverse(acc)
+        cons(reverse(acc), last_def)
     } else {
         let ins = head(xs);
-        if ((!pairp(ins)) || al_eq(head(ins), 0) || al_eq(head(ins), 150)) {
-            xa_dws_x64_label_loop(tail(xs), dm, fl, cur, k, cons(ins, acc))
+        if al_truthy(&(if al_truthy(&(a64)) {
+            xa_dws_a64_non_ins_p(ins)
+        } else {
+            ((!pairp(ins)) || al_eq(head(ins), 0))
+        })) {
+            xa_dws_match_ir(tail(xs), dm, vm, a64, al_wrap((seq + 1)), cons(cons(ins, None), acc), last_def)
         } else {
             let hit = xa_dws_take_eq(dm.get(ins), ins, None);
-            let src = (if hit.is_none() { None } else { head(hit) });
+            let info = (if hit.is_none() { None } else { head(hit) });
             let dm1 = (if hit.is_none() { dm } else { map_put(dm, ins, tail(hit)) });
-            if (src.is_none() || al_eq(src, cur)) {
-                xa_dws_x64_label_loop(tail(xs), dm1, fl, cur, k, cons(ins, acc))
+            let ld1 = if (pairp(info) &&
+                    pairp(tail(info)) &&
+                    (!vm.is_none()) &&
+                    (!(al_truthy(&(xa_dws_nofall_ir_p(ins, a64)))))) {
+                xa_dws_mark_defs(tail(info), vm, seq, last_def)
             } else {
-                xa_dws_x64_label_loop(tail(xs), dm1, fl, src, al_wrap((k + 1)), cons(
-                    ins,
-                    cons(
-                        vec![0, xa_dw_join(vec!["xdbg_", fl, "_", number_to_string(k), "_", number_to_string(src)])],
-                        acc
-                    )
-                ))
-            }
+                last_def
+            };
+            xa_dws_match_ir(tail(xs), dm1, vm, a64, al_wrap((seq + 1)), cons(cons(ins, info), acc), ld1)
         }
+    }
+}
+
+/// Build `seq -> (list of var-idxs)` map from `last-def` (`vname -> seq`) and `vm` (`vname -> idxs`).
+pub fn xa_dws_seq_vars(vnames: Val, vm: Val, last_def: Val, m: Val) -> Val {
+    if vnames.is_none() {
+        m
+    } else {
+        let v = head(vnames);
+        let s = last_def.get(v);
+        xa_dws_seq_vars(tail(vnames), vm, last_def, (if s.is_none() { m } else { map_put(m, s, append(vm.get(v), m.get(s))) }))
+    }
+}
+
+/// Prepend `xdbg_vs_<fl>_<idx>` label instructions for each index in `idxs` onto reversed `acc`.
+pub fn xa_dws_emit_vs_lbls(idxs: Val, fl: Val, a64: Val, acc: Val) -> Val {
+    if idxs.is_none() {
+        acc
+    } else {
+        let lbl = xa_dw_join(vec!["xdbg_vs_", fl, "_", number_to_string(head(idxs))]);
+        xa_dws_emit_vs_lbls(tail(idxs), fl, a64, cons((if al_truthy(&(a64)) { vec![sym("lbl"), lbl] } else { vec![0, lbl] }), acc))
+    }
+}
+
+/// Build a statement or inline-site label name for `src`, updating `inl-ctx`: `(label-name . new-inl-ctx)`.
+pub fn xa_dws_mk_stmt_lbl(fl: Val, k: Val, src: Val, inl_ctx: Val) -> Val {
+    let chain = xa_dws_src_chain(src);
+    if chain.is_none() {
+        cons(
+            xa_dw_join(vec!["xdbg_", fl, "_", number_to_string(k), "_", number_to_string(xa_dws_src_pos(src))]),
+            inl_ctx
+        )
+    } else {
+        let ir = xa_dws_intern_inl(chain, inl_ctx);
+        cons(
+            xa_dw_join(
+                vec![
+                    "xdbg_",
+                    fl,
+                    "_",
+                    number_to_string(k),
+                    "_",
+                    number_to_string(xa_dws_src_pos(src)),
+                    "_i",
+                    number_to_string(head(ir))
+                ]
+            ),
+            tail(ir)
+        )
+    }
+}
+
+/// Walk matched `(ins . info)` pairs, emitting statement/inline labels before instructions and `xdbg_vs_*` labels
+/// after fall-through defining instructions. Resets inline chain when a real AIR-L instruction has `src = nil`.
+pub fn xa_dws_emit_labels(pairs: Val, fl: Val, cur: Val, k: Val, seq: Val, sv_m: Val, inl_ctx: Val, a64: Val, acc: Val) -> Val {
+    if pairs.is_none() {
+        cons(reverse(acc), inl_ctx)
+    } else {
+        let p = head(pairs);
+        let ins = head(p);
+        let info = tail(p);
+        let src0 = (if pairp(info) { head(info) } else { None });
+        let cur_ch = xa_dws_src_chain(cur);
+        let src = (if (pairp(info) && src0.is_none() && pairp(cur_ch)) { nth(1, head(cur_ch)) } else { src0 });
+        let skip_pre = ((!al_truthy(&(a64))) && (pairp(ins) && al_eq(head(ins), 150)));
+        let emit_s = ((!al_truthy(&(skip_pre))) && ((!src.is_none()) && (!(src == cur))));
+        let sr = (if al_truthy(&(emit_s)) { xa_dws_mk_stmt_lbl(fl, k, src, inl_ctx) } else { None });
+        let acc1 = if al_truthy(&(emit_s)) {
+            cons(
+                ins,
+                cons((if al_truthy(&(a64)) { vec![sym("lbl"), head(sr)] } else { vec![0, head(sr)] }), acc)
+            )
+        } else {
+            cons(ins, acc)
+        };
+        let inl1 = (if al_truthy(&(emit_s)) { tail(sr) } else { inl_ctx });
+        let cur1 = (if al_truthy(&(emit_s)) { src } else { cur });
+        let k1 = (if al_truthy(&(emit_s)) { al_wrap((k + 1)) } else { k });
+        let vidxs = if (sv_m.is_none() || al_truthy(&(xa_dws_nofall_ir_p(ins, a64)))) {
+            None
+        } else {
+            sv_m.get(seq)
+        };
+        let next_150 = (
+            (!al_truthy(&(a64))) &&
+            (
+                pairp(tail(pairs)) &&
+                (pairp(head(head(tail(pairs)))) && al_eq(head(head(head(tail(pairs)))), 150))
+            )
+        );
+        let acc2 = if (pairp(vidxs) && (!al_truthy(&(next_150)))) {
+            xa_dws_emit_vs_lbls(vidxs, fl, a64, acc1)
+        } else {
+            acc1
+        };
+        xa_dws_emit_labels(tail(pairs), fl, cur1, k1, al_wrap((seq + 1)), sv_m, inl1, a64, acc2)
+    }
+}
+
+/// Final x86-64 IR labeling & `-g` metadata capture for one function: emits statement, inline-site, and local-var
+/// start labels, stores resolved locals and interned inline chains in `cmod`'s `:dbg`, and resets checkpoints.
+pub fn xa_dws_x64_finish_fn(ir: Val, dm: Val, fn_lbl: Val, air_l_fn: Val, loc_map: Val, vmap: Val, fr: Val, skip_cs_p: Val, skip_raw_p: Val, cmod: Val) -> Val {
+    let d = xa_cmod_xcmdbg(cmod);
+    if ((!vecp(d)) || dm.is_none() || (!pairp(ir))) {
+        cons(ir, xa_dws_x64_reset(cmod))
+    } else {
+        let fl = (if stringp(fn_lbl) { fn_lbl } else { format_sexp(fn_lbl) });
+        let lattr = xa_air_v_get_attr(xa_air_fn_attrs(air_l_fn), "dbg-locals");
+        let ubm = (if lattr.is_none() { None } else { xa_dws_unbox_scan(air_l_fn) });
+        let lr = if lattr.is_none() {
+            cons(None, None)
+        } else {
+            xa_dws_resolve_locals(tail(lattr), loc_map, vmap, fr, xa_air_fn_valtbl(air_l_fn), ubm, None, skip_cs_p, skip_raw_p, 0, None, HashMap::new())
+        };
+        let rlocs = head(lr);
+        let vm = tail(lr);
+        let mr = xa_dws_match_ir(tail(ir), dm, vm, None, 0, None, HashMap::new());
+        let sv_m = (if vm.is_none() { None } else { xa_dws_seq_vars(map_keys(vm), vm, tail(mr), HashMap::new()) });
+        let inl0 = (if (d.len() > 3) { al_at(d, 3) } else { vec![1, HashMap::new(), HashMap::new()] });
+        let er = xa_dws_emit_labels(head(mr), fl, None, 0, 0, sv_m, inl0, None, None);
+        let flm0 = (if (d.len() > 4) { al_at(d, 4) } else { HashMap::new() });
+        let flm1 = (if rlocs.is_none() { flm0 } else { map_put(flm0, fl, rlocs) });
+        let cmod1 = xa_cmod_upd(cmod, _dbg, vec![al_at(d, 0), al_at(d, 1), None, tail(er), flm1]);
+        cons(cons(head(ir), cons(vec![0, xa_dw_join(vec!["xdbg_", fl, "_m"])], head(er))), cmod1)
+    }
+}
+
+/// Final AArch64 IR labeling & `-g` metadata capture for one function (twin of `xa-dws-x64-finish-fn`).
+pub fn xa_dws_a64_finish_fn(ir: Val, dm_cmod: Val, fn_lbl: Val, air_l_fn: Val, loc_map: Val, vmap: Val, fr: Val, skip_cs_p: Val, skip_raw_p: Val, cmod: Val, ev_p: Val) -> Val {
+    let d0 = xa_cmod_xcmdbg(dm_cmod);
+    let dm = (if (vecp(d0) && mapp(al_at(d0, 2))) { al_at(d0, 2) } else { None });
+    let d = xa_cmod_xcmdbg(cmod);
+    if (al_truthy(&(ev_p)) || (!vecp(d)) || dm.is_none() || (!pairp(ir))) {
+        cons(ir, xa_dws_x64_reset(cmod))
+    } else {
+        let fl = (if stringp(fn_lbl) { fn_lbl } else { format_sexp(fn_lbl) });
+        let lattr = xa_air_v_get_attr(xa_air_fn_attrs(air_l_fn), "dbg-locals");
+        let ubm = (if lattr.is_none() { None } else { xa_dws_unbox_scan(air_l_fn) });
+        let lr = if lattr.is_none() {
+            cons(None, None)
+        } else {
+            xa_dws_resolve_locals(tail(lattr), loc_map, vmap, fr, xa_air_fn_valtbl(air_l_fn), ubm, true, skip_cs_p, skip_raw_p, 0, None, HashMap::new())
+        };
+        let rlocs = head(lr);
+        let vm = tail(lr);
+        let mr = xa_dws_match_ir(tail(ir), dm, vm, true, 0, None, HashMap::new());
+        let sv_m = (if vm.is_none() { None } else { xa_dws_seq_vars(map_keys(vm), vm, tail(mr), HashMap::new()) });
+        let inl0 = (if (d.len() > 3) { al_at(d, 3) } else { vec![1, HashMap::new(), HashMap::new()] });
+        let er = xa_dws_emit_labels(head(mr), fl, None, 0, 0, sv_m, inl0, true, None);
+        let flm0 = (if (d.len() > 4) { al_at(d, 4) } else { HashMap::new() });
+        let flm1 = (if rlocs.is_none() { flm0 } else { map_put(flm0, fl, rlocs) });
+        let cmod1 = xa_cmod_upd(cmod, _dbg, vec![al_at(d, 0), al_at(d, 1), None, tail(er), flm1]);
+        cons(cons(head(ir), head(er)), cmod1)
     }
 }
 
@@ -770,8 +1418,11 @@ pub fn xa_dws_a64_ckpt_end(insts: Val, n: Val, term: Val, st: Val) -> Val {
     if (!vecp(d)) {
         st
     } else {
-        let src = (if ((n < xa_air_v_ninsts(insts)) && (!(xa_air_inst_src(xa_air_v_inst_at(insts, n))).is_none())) { xa_air_inst_src(xa_air_v_inst_at(insts, n)) } else { (if ((!term.is_none()) && (!xa_air_term_src(term).is_none())) { xa_air_term_src(term) } else { None }) });
-        if src.is_none() {
+        let in_b = (n < xa_air_v_ninsts(insts));
+        let ins = (if al_truthy(&(in_b)) { xa_air_v_inst_at(insts, n) } else { None });
+        let src = (if (al_truthy(&(in_b)) && (!xa_air_inst_src(ins).is_none())) { xa_air_inst_src(ins) } else { (if ((!term.is_none()) && (!xa_air_term_src(term).is_none())) { xa_air_term_src(term) } else { None }) });
+        let dns = (if al_truthy(&(in_b)) { xa_dws_dst_names(xa_air_inst_dsts(ins), None) } else { None });
+        if (src.is_none() && dns.is_none()) {
             st
         } else {
             vec![
@@ -780,7 +1431,7 @@ pub fn xa_dws_a64_ckpt_end(insts: Val, n: Val, term: Val, st: Val) -> Val {
                 xa_cmod_upd(
                     nth(2, st),
                     _dbg,
-                    vec![al_at(d, 0), al_at(d, 1), cons(vec![nth(0, st), nth(1, st), src], al_at(d, 2))]
+                    xa_dws_dbg_with_ckpts(d, cons(vec![nth(0, st), nth(1, st), src, dns], al_at(d, 2)))
                 )
             ]
         }
@@ -794,7 +1445,7 @@ pub fn xa_dws_a64_save_map(cmod: Val, dm: Val) -> Val {
     if (!vecp(d)) {
         cmod
     } else {
-        xa_cmod_upd(cmod, _dbg, vec![al_at(d, 0), al_at(d, 1), dm])
+        xa_cmod_upd(cmod, _dbg, xa_dws_dbg_with_ckpts(d, dm))
     }
 }
 
@@ -828,67 +1479,52 @@ pub fn xa_dws_a64_non_ins_p(ins: Val) -> Val {
     }
 }
 
-/// Final AArch64 IR `ir` of function `fn-lbl` with its zero-size `(lbl "xdbg_<fn>_<k>_<src>")` statement labels
-/// (`ir` unchanged when `-g` is off or `cmod` holds no instruction position map).
-pub fn xa_dws_a64_label(ir: Val, cmod: Val, fn_lbl: Val) -> Val {
-    let d = xa_cmod_xcmdbg(cmod);
-    if ((!vecp(d)) || (!(mapp(al_at(d, 2)))) || (!pairp(ir))) {
-        ir
+/// Parse `xdbg_<fn>_<k>_<src>` or `xdbg_<fn>_<k>_<src>_i<id>`: `#(k src inl-id)`, or nil for any other label.
+pub fn xa_dws_parse_label(l: Val) -> Val {
+    if ((!(stringp(l) && al_truthy(&(xa_dw_prefix_p(l, "xdbg_"))))) ||
+        al_truthy(&(xa_dw_prefix_p(l, "xdbg_vs_")))) {
+        None
     } else {
-        let fl = (if stringp(fn_lbl) { fn_lbl } else { format_sexp(fn_lbl) });
-        cons(head(ir), xa_dws_a64_label_loop(tail(ir), al_at(d, 2), fl, None, 0, None))
-    }
-}
-
-/// Walk final AArch64 IR, inserting `(lbl "xdbg_<fn>_<k>_<src>")` wherever the instruction's position changes.
-pub fn xa_dws_a64_label_loop(xs: Val, dm: Val, fl: Val, cur: Val, k: Val, acc: Val) -> Val {
-    if xs.is_none() {
-        reverse(acc)
-    } else {
-        let ins = head(xs);
-        if al_truthy(&(xa_dws_a64_non_ins_p(ins))) {
-            xa_dws_a64_label_loop(tail(xs), dm, fl, cur, k, cons(ins, acc))
+        let u2 = xa_dws_last_us(l, al_wrap((l.len() - 1)));
+        let has_i = ((u2 > 5) && ((al_wrap((u2 + 2)) < l.len()) && (al_at(l, al_wrap((u2 + 1))) == 105)));
+        let inl_id = (if al_truthy(&(has_i)) { xa_dw_digits(l, al_wrap((u2 + 2))) } else { 0 });
+        let end_s = (if al_truthy(&(has_i)) { u2 } else { l.len() });
+        let us = (if al_truthy(&(has_i)) { xa_dws_last_us(l, al_wrap((u2 - 1))) } else { u2 });
+        let uk = (if (us > 0) { xa_dws_last_us(l, al_wrap((us - 1))) } else { -1 });
+        if (inl_id.is_none() || (uk < 5)) {
+            None
         } else {
-            let hit = xa_dws_take_eq(dm.get(ins), ins, None);
-            let src = (if hit.is_none() { None } else { head(hit) });
-            let dm1 = (if hit.is_none() { dm } else { map_put(dm, ins, tail(hit)) });
-            if (src.is_none() || al_eq(src, cur)) {
-                xa_dws_a64_label_loop(tail(xs), dm1, fl, cur, k, cons(ins, acc))
+            let k = xa_dw_digits(
+                (&l[al_wrap((uk + 1))..us] /* approximate: byte-string sub, panics off a UTF-8 boundary */),
+                0
+            );
+            let src = xa_dw_digits(
+                (&l[al_wrap((us + 1))..end_s] /* approximate: byte-string sub, panics off a UTF-8 boundary */),
+                0
+            );
+            if (k.is_none() || src.is_none()) {
+                None
             } else {
-                xa_dws_a64_label_loop(tail(xs), dm1, fl, src, al_wrap((k + 1)), cons(
-                    ins,
-                    cons(
-                        vec![
-                            sym("lbl"),
-                            xa_dw_join(vec!["xdbg_", fl, "_", number_to_string(k), "_", number_to_string(src)])
-                        ],
-                        acc
-                    )
-                ))
+                vec![k, src, inl_id]
             }
         }
     }
 }
 
-/// Parse `xdbg_<fn>_<k>_<src>`: `(k . src)`, or nil for any other label.
-pub fn xa_dws_parse_label(l: Val) -> Val {
-    if (!(stringp(l) && al_truthy(&(xa_dw_prefix_p(l, "xdbg_"))))) {
+/// Parse `xdbg_vs_<fn>_<idx>`: `(fn . idx)`, or nil for any other label.
+pub fn xa_dws_parse_vs_label(l: Val) -> Val {
+    if (!(stringp(l) && al_truthy(&(xa_dw_prefix_p(l, "xdbg_vs_"))))) {
         None
     } else {
-        let u2 = xa_dws_last_us(l, al_wrap((l.len() - 1)));
-        let u1 = (if (u2 > 0) { xa_dws_last_us(l, al_wrap((u2 - 1))) } else { -1 });
-        if (u1 < 5) {
+        let u = xa_dws_last_us(l, al_wrap((l.len() - 1)));
+        if (u <= 8) {
             None
         } else {
-            let k = xa_dw_digits(
-                (&l[al_wrap((u1 + 1))..u2] /* approximate: byte-string sub, panics off a UTF-8 boundary */),
-                0
-            );
-            let src = xa_dw_digits(l, al_wrap((u2 + 1)));
-            if (k.is_none() || src.is_none()) {
+            let idx = xa_dw_digits(l, al_wrap((u + 1)));
+            if idx.is_none() {
                 None
             } else {
-                cons(k, src)
+                cons((&l[8..u] /* approximate: byte-string sub, panics off a UTF-8 boundary */), idx)
             }
         }
     }
@@ -905,8 +1541,8 @@ pub fn xa_dws_last_us(s: Val, i: Val) -> Val {
     }
 }
 
-/// Address -> `(k . src)` map of the `xdbg_*` labels of `lbls` in `[lo, hi)`; at one address the label with the
-/// larger k (the later one, which the following bytes belong to) wins.
+/// Address -> `#(k src inl-id)` map of the `xdbg_*` statement labels of `lbls` in `[lo, hi)`; at one address the
+/// label with the larger k (the later one, which the following bytes belong to) wins.
 pub fn xa_dws_label_map(lbls: Val, tbl: Val, lo: Val, hi: Val, m: Val) -> Val {
     if lbls.is_none() {
         m
@@ -915,7 +1551,7 @@ pub fn xa_dws_label_map(lbls: Val, tbl: Val, lo: Val, hi: Val, m: Val) -> Val {
         let ks = xa_dws_parse_label(l);
         let a = (if ks.is_none() { None } else { xa_dw_lbl_addr(tbl.get(l)) });
         let old = (if numberp(a) { m.get(a) } else { None });
-        xa_dws_label_map(tail(lbls), tbl, lo, hi, if (numberp(a) && (a >= lo) && (a < hi) && (old.is_none() || (head(ks) > head(old)))) {
+        xa_dws_label_map(tail(lbls), tbl, lo, hi, if (numberp(a) && (a >= lo) && (a < hi) && (old.is_none() || (al_at(ks, 0) > al_at(old, 0)))) {
             map_put(m, a, ks)
         } else {
             m
@@ -929,12 +1565,142 @@ pub fn xa_dws_label_rows(tbl: Val, lo: Val, hi: Val) -> Val {
     xa_dws_rows_of(xa_dwc_isort(map_keys(m)), m, None)
 }
 
-/// `(addr . src)` of the ascending addresses `as` from the address -> `(k . src)` map `m`.
+/// `(addr . src)` of the ascending addresses `as` from the address -> `#(k src inl-id)` map `m`.
 pub fn xa_dws_rows_of(as_: Val, m: Val, acc: Val) -> Val {
     if as_.is_none() {
         reverse(acc)
     } else {
-        xa_dws_rows_of(tail(as_), m, cons(cons(head(as_), tail(m.get(head(as_)))), acc))
+        xa_dws_rows_of(tail(as_), m, cons(cons(head(as_), al_at(m.get(head(as_)), 1)), acc))
+    }
+}
+
+/// Collect `fn-lbl -> (idx -> addr)` map from `xdbg_vs_<fn>_<idx>` labels in `tbl` within `[lo, hi)`.
+pub fn xa_dws_var_starts(lbls: Val, tbl: Val, lo: Val, hi: Val, m: Val) -> Val {
+    if lbls.is_none() {
+        m
+    } else {
+        let l = head(lbls);
+        let vs = xa_dws_parse_vs_label(l);
+        let a = (if vs.is_none() { None } else { xa_dw_lbl_addr(tbl.get(l)) });
+        if (numberp(a) && (a >= lo) && (a < hi)) {
+            let fn_ = head(vs);
+            let sub = m.get(fn_);
+            let sub1 = map_put((if mapp(sub) { sub } else { HashMap::new() }), tail(vs), a);
+            xa_dws_var_starts(tail(lbls), tbl, lo, hi, map_put(m, fn_, sub1))
+        } else {
+            xa_dws_var_starts(tail(lbls), tbl, lo, hi, m)
+        }
+    }
+}
+
+/// Build per-function inline span trees from `tbl` and `id->chain` (`inl-map`): returns `fn-start-addr -> tree-list`.
+/// Each tree node is `#(callee call-file call-line low-pc high-pc children)`.
+pub fn xa_dws_inline_spans(tbl: Val, inl_map: Val, ufs: Val, lo: Val, hi: Val) -> Val {
+    if (inl_map.is_none() || (inl_map.len() == 0)) {
+        HashMap::new()
+    } else {
+        let m = xa_dws_label_map(map_keys(tbl), tbl, lo, hi, HashMap::new());
+        let as_ = xa_dwc_isort(map_keys(m));
+        xa_dws_inl_fns(ufs, as_, m, inl_map, HashMap::new())
+    }
+}
+
+/// Build inline span trees for each user function record `fs`, advancing through ascending label addresses `as`.
+pub fn xa_dws_inl_fns(fs: Val, as_: Val, m: Val, inl_map: Val, acc: Val) -> Val {
+    if fs.is_none() {
+        acc
+    } else {
+        let f = head(fs);
+        let flo = al_at(f, 0);
+        let fhi = al_at(f, 1);
+        let as1 = xa_dws_skip_below(as_, flo);
+        let segs = xa_dws_fn_inl_segs(as1, fhi, m, inl_map, None);
+        let tree = xa_dws_inl_build_level(segs, 0, None);
+        xa_dws_inl_fns(tail(fs), as1, m, inl_map, (if tree.is_none() { acc } else { map_put(acc, flo, tree) }))
+    }
+}
+
+/// Skip addresses strictly below `lo`.
+pub fn xa_dws_skip_below(as_: Val, lo: Val) -> Val {
+    if (pairp(as_) && (head(as_) < lo)) {
+        xa_dws_skip_below(tail(as_), lo)
+    } else {
+        as_
+    }
+}
+
+/// Collect `(seg-lo seg-hi chain)` segments inside one function `[flo, fhi)` from ascending label addresses `as`.
+pub fn xa_dws_fn_inl_segs(as_: Val, fhi: Val, m: Val, inl_map: Val, acc: Val) -> Val {
+    if (as_.is_none() || (head(as_) >= fhi)) {
+        reverse(acc)
+    } else {
+        let a = head(as_);
+        let nxt = (if (pairp(tail(as_)) && (head(tail(as_)) < fhi)) { head(tail(as_)) } else { fhi });
+        let id = al_at(m.get(a), 2);
+        let ch = (if (id > 0) { inl_map.get(id) } else { None });
+        xa_dws_fn_inl_segs(tail(as_), fhi, m, inl_map, (if (a < nxt) { cons(vec![a, nxt, ch], acc) } else { acc }))
+    }
+}
+
+/// Build nested inline children at `depth` (capped at depth 8 so nesting always terminates cleanly).
+pub fn xa_dws_inl_build_kids(gsegs: Val, depth: Val) -> Val {
+    if (depth >= 8) {
+        None
+    } else {
+        xa_dws_inl_build_level(gsegs, depth, None)
+    }
+}
+
+/// Group contiguous segments at inline depth `depth` into `#(callee call-file call-line lo hi children)` nodes.
+pub fn xa_dws_inl_build_level(segs: Val, depth: Val, acc: Val) -> Val {
+    if segs.is_none() {
+        reverse(acc)
+    } else {
+        let s = head(segs);
+        let ch = al_at(s, 2);
+        let frame = xa_dws_nth_or_nil(ch, depth);
+        if frame.is_none() {
+            xa_dws_inl_build_level(tail(segs), depth, acc)
+        } else {
+            let grp = xa_dws_take_same_frame(segs, depth, frame, None);
+            let gsegs = head(grp);
+            let rest = tail(grp);
+            let glo = al_at(head(gsegs), 0);
+            let ghi = al_at(xa_dw_last(gsegs), 1);
+            let kids = xa_dws_inl_build_kids(gsegs, al_wrap((depth + 1)));
+            let cpos = nth(1, frame);
+            xa_dws_inl_build_level(rest, depth, if (glo < ghi) {
+                cons(vec![head(frame), xa_dws_src_file(cpos), xa_dws_src_line(cpos), glo, ghi, kids], acc)
+            } else {
+                acc
+            })
+        }
+    }
+}
+
+/// Element `n` of list `xs`, or nil if out of range.
+pub fn xa_dws_nth_or_nil(xs: Val, n: Val) -> Val {
+    if xs.is_none() {
+        None
+    } else if (n == 0) {
+        head(xs)
+    } else {
+        xa_dws_nth_or_nil(tail(xs), al_wrap((n - 1)))
+    }
+}
+
+/// Take leading contiguous segments in `segs` whose frame at `depth` equals `frame`: `(taken . remaining)`.
+pub fn xa_dws_take_same_frame(segs: Val, depth: Val, frame: Val, acc: Val) -> Val {
+    if segs.is_none() {
+        cons(reverse(acc), None)
+    } else {
+        let s = head(segs);
+        if ((xa_dws_nth_or_nil(al_at(s, 2), depth) == frame) &&
+            (acc.is_none() || (al_at(head(acc), 1) == al_at(s, 0)))) {
+            xa_dws_take_same_frame(tail(segs), depth, frame, cons(s, acc))
+        } else {
+            cons(reverse(acc), segs)
+        }
     }
 }
 

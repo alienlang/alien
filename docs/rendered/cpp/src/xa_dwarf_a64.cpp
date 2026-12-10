@@ -811,7 +811,7 @@ template <typename C> inline auto al_reverse(const C& xs) {
 }
 
 /// Final link of every AArch64 static ELF: an ordinary build gets `xa-be-a64-link-runtime-packed` unchanged; a module
-/// flagged `:dbg` gets `#(xa-dwarf-capture parts funs ftypes)` instead, matching the x86-64 finisher's shape.
+/// flagged `:dbg` gets `#(xa-dwarf-capture parts funs ftypes dbg-ctx)` instead, matching the x86-64 finisher's shape.
 [[nodiscard]] AlVal xa_dwarf_a64_link(auto cmod, auto code_chunks, auto rt_data, auto udata, auto jit_note_p) {
   if (al_is_null(xa_cmod_xcmdbg(cmod))) {
     return xa_be_a64_link_runtime_packed(code_chunks, rt_data, udata, jit_note_p);
@@ -828,6 +828,7 @@ template <typename C> inline auto al_reverse(const C& xs) {
           return nullptr;
         }
       }(),
+      xa_cmod_xcmdbg(cmod),
     };
   }
 }

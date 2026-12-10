@@ -1,9 +1,12 @@
-// [Alien pure view (js) | 44 fns, 0 structs | 0 effectful]
+// [Alien pure view (js) | 71 fns, 0 structs | 0 effectful]
+// effects: pmap=1
 // integer model: every Alien integer is a BigInt (123n; exact, arbitrary precision); f64 values are Numbers;
 // mixing the two throws TypeError as in Alien. String(x) prints an integer without the n suffix.
 // Alien semantics helpers used below
+const sym = (s) => Symbol.for(s); // an Alien symbol: interned by name, so === / switch compare symbols by name
 const al_truthy = (x) => x !== null && x !== undefined && x !== false; // only nil is false (0, "", [] are true)
 const al_bool = (x) => (x ? true : null); // Alien predicates return true or null (nil)
+const al_eq = (a, b) => (a === b ? true : null); // eq: identity (numbers by value; returns true or null)
 function al_equal(a, b) { // equal: structural; returns true or null
   if (a === b) return true;
   if (Array.isArray(a) !== Array.isArray(b)) return null;
@@ -842,6 +845,851 @@ function xaDwlCuParams(fs, funs, ftypes, img, vb, m, pos, loc, a64) {
       const r = xaDwlFnParams(names, rngs, al_at(f, 0n), pos, loc, null, a64);
       return xaDwlCuParams(tail(fs), funs, ftypes, img, vb, mapPut(m, al_at(f, 0n), head(r)), head(tail(r)), tail(tail(r)), a64);
     }
+  }
+}
+
+/**
+ * DWARF 4 location expression bytes for local variable type `vty` (`"val"`, `"i64"`, `"f64"`, `"b1"`) at resolved
+ * location `xloc` (`(gpr . r)`, `(xmm . r)`, `(fpr . r)`, or `(mem . fp-off)`).
+ */
+function xaDwlLocalExpr(vty, xloc, a64) {
+  const tag = head(xloc);
+  const val = tail(xloc);
+  if (al_eq(tag, sym("gpr"))) {
+    if (al_equal(vty, "val")) {
+      return xaDwlExpr(val, a64);
+    } else {
+      return xaDwU8(al_wrap((80n + xaDwlDwreg(val, a64))));
+    }
+  } else if ((al_eq(tag, sym("xmm")) || al_eq(tag, sym("fpr")))) {
+    const dwr = (al_truthy(a64) ? al_wrap((64n + val)) : al_wrap((17n + val)));
+    if ((dwr < 32n)) {
+      return xaDwU8(al_wrap((80n + dwr)));
+    } else {
+      return (xaDwU8(144n) + xaDwUleb(dwr));
+    }
+  } else if (al_eq(tag, sym("mem"))) {
+    const fb = (xaDwU8(145n) + xaDwSleb(al_wrap((val - 16n))));
+    if (al_equal(vty, "val")) {
+      return (fb + xaDwcBytes(reverse([6n, 18n, 55n, 26n, 40n, 2n, 0n, 51n, 38n, 159n])));
+    } else {
+      return fb;
+    }
+  } else {
+    return "";
+  }
+}
+
+/** Sign-extend an 8-bit unsigned byte `b`. */
+function xaDwlS8(b) {
+  if ((b >= 128n)) {
+    return al_wrap((b - 256n));
+  } else {
+    return b;
+  }
+}
+
+/** Read a signed 32-bit little-endian integer at byte offset `i` of `s`. */
+function xaDwlS32(s, i) {
+  const u = (al_at(s, i) | (al_wrap((al_at(s, al_wrap((i + 1n))) << 8n)) | (al_wrap((al_at(s, al_wrap((i + 2n))) << 16n)) | al_wrap((al_at(s, al_wrap((i + 3n))) << 24n)))));
+  if ((u >= 2147483648n)) {
+    return al_wrap((u - 4294967296n));
+  } else {
+    return u;
+  }
+}
+
+/** Skip x86-64 legacy prefixes and optional REX byte: returns `#(op-idx rex has-f2f3)`. */
+function xaDwlX64Pfx(s, i, end, f2f3) {
+  if ((i >= end)) {
+    return [i, 0n, f2f3];
+  } else {
+    const b = al_at(s, i);
+    if (al_truthy(xaDwcLegacyPfxP(b))) {
+      return xaDwlX64Pfx(s, al_wrap((i + 1n)), end, (al_truthy(f2f3) ? f2f3 : (al_bool((b === 242n)) || al_bool((b === 243n)))));
+    } else if (((b >= 64n) && (b <= 79n))) {
+      return [al_wrap((i + 1n)), b, f2f3];
+    } else {
+      return [i, 0n, f2f3];
+    }
+  }
+}
+
+/** True when x86-64 instruction `[i, end)` of `s` may store to frame slot `[rbp + val, rbp + val + 8)`. */
+function xaDwlX64FpStoreP(s, i, end, val) {
+  const pf = xaDwlX64Pfx(s, i, end, null);
+  const oi = al_at(pf, 0n);
+  const rex = al_at(pf, 1n);
+  const f2f3 = al_at(pf, 2n);
+  if ((oi >= end)) {
+    return null;
+  } else {
+    const op = al_at(s, oi);
+    if (((op === 196n) || (op === 197n))) {
+      return true;
+    } else if ((op === 15n)) {
+      if ((al_wrap((oi + 2n)) >= end)) {
+        return null;
+      } else {
+        const op2 = al_at(s, al_wrap((oi + 1n)));
+        const mi = al_wrap((oi + 2n));
+        const m = al_at(s, mi);
+        const isW = (
+          al_bool((op2 === 17n)) ||
+          (
+            al_bool((op2 === 41n)) ||
+            (
+              al_bool((op2 === 126n)) ||
+              (
+                al_bool((op2 === 127n)) ||
+                (
+                  al_bool((op2 === 214n)) ||
+                  (
+                    al_bool((op2 === 171n)) ||
+                    (
+                      al_bool((op2 === 179n)) ||
+                      (
+                        al_bool((op2 === 187n)) ||
+                        (
+                          al_bool((op2 === 186n)) ||
+                          (
+                            al_bool((op2 === 164n)) ||
+                            (
+                              al_bool((op2 === 165n)) ||
+                              (
+                                al_bool((op2 === 172n)) ||
+                                (
+                                  al_bool((op2 === 173n)) ||
+                                  (
+                                    al_bool((op2 === 176n)) ||
+                                    (al_bool((op2 === 177n)) || (al_bool((op2 >= 144n)) && al_bool((op2 <= 159n))))
+                                  )
+                                )
+                              )
+                            )
+                          )
+                        )
+                      )
+                    )
+                  )
+                )
+              )
+            )
+          )
+        );
+        const sz = ((((op2 === 17n) || (op2 === 41n) || (op2 === 127n)) && (!al_truthy(f2f3))) ? 16n : 8n);
+        if (al_truthy(isW)) {
+          return xaDwlX64RbpHitP(s, mi, end, m, rex, val, sz);
+        } else {
+          return null;
+        }
+      }
+    } else {
+      if ((al_wrap((oi + 1n)) >= end)) {
+        return null;
+      } else {
+        const mi = al_wrap((oi + 1n));
+        const m = al_at(s, mi);
+        const g = ((m >> 3n) & 7n);
+        const isW = (
+          (al_bool((op < 56n)) && al_bool(((op & 7n) < 2n))) ||
+          (
+            (al_bool((op >= 128n)) && (al_bool((op <= 131n)) && al_bool((!(g === 7n))))) ||
+            (
+              al_bool((op === 134n)) ||
+              (
+                al_bool((op === 135n)) ||
+                (
+                  al_bool((op === 136n)) ||
+                  (
+                    al_bool((op === 137n)) ||
+                    (
+                      al_bool((op === 192n)) ||
+                      (
+                        al_bool((op === 193n)) ||
+                        (
+                          al_bool((op === 198n)) ||
+                          (
+                            al_bool((op === 199n)) ||
+                            (
+                              (al_bool((op >= 208n)) && al_bool((op <= 211n))) ||
+                              (
+                                (
+                                  (al_bool((op === 246n)) || al_bool((op === 247n))) &&
+                                  (al_bool((g === 2n)) || al_bool((g === 3n)))
+                                ) ||
+                                ((al_bool((op === 254n)) || al_bool((op === 255n))) && al_bool((g < 2n)))
+                              )
+                            )
+                          )
+                        )
+                      )
+                    )
+                  )
+                )
+              )
+            )
+          )
+        );
+        if (al_truthy(isW)) {
+          return xaDwlX64RbpHitP(s, mi, end, m, rex, val, 8n);
+        } else {
+          return null;
+        }
+      }
+    }
+  }
+}
+
+/** True when ModRM `m` at `mi` targets `[rbp + disp]` overlapping `[rbp + val, rbp + val + 8)` with store width `sz`. */
+function xaDwlX64RbpHitP(s, mi, end, m, rex, val, sz) {
+  if (((!((rex & 1n) === 0n)) || (!((m & 7n) === 5n)))) {
+    return null;
+  } else {
+    const md = (m >> 6n);
+    if (((md === 1n) && (al_wrap((mi + 1n)) < end))) {
+      const d = xaDwlS8(al_at(s, al_wrap((mi + 1n))));
+      return (al_bool((d < al_wrap((val + 8n)))) && al_bool((al_wrap((d + sz)) > val)));
+    } else if (((md === 2n) && (al_wrap((mi + 4n)) < end))) {
+      const d = xaDwlS32(s, al_wrap((mi + 1n)));
+      return (al_bool((d < al_wrap((val + 8n)))) && al_bool((al_wrap((d + sz)) > val)));
+    } else {
+      return null;
+    }
+  }
+}
+
+/**
+ * True when 32-bit AArch64 instruction `w` may store to frame slot `[x29 + val, x29 + val + 8)`.
+ * Tracks `x16`/`x17` relative to `x29` via `x16o`/`x17o`, and fails closed on untracked `x16`/`x17` stores.
+ */
+function xaDwlA64FpStoreP(w, val, x16o, x17o) {
+  const op0 = ((w >> 25n) & 15n);
+  if ((!((op0 & 5n) === 4n))) {
+    return null;
+  } else {
+    const rn = ((w >> 5n) & 31n);
+    const v = al_bool((!((w & 67108864n) === 0n)));
+    const hasB = (al_bool((rn === 29n)) || (al_bool((rn === 16n)) || al_bool((rn === 17n))));
+    const boff = ((rn === 29n) ? 0n : ((rn === 16n) ? x16o : ((rn === 17n) ? x17o : null)));
+    if ((!al_truthy(hasB))) {
+      return null;
+    } else if (((w & 973078528n) === 671088640n)) {
+      if ((!((w & 4194304n) === 0n))) {
+        return null;
+      } else if ((boff === null)) {
+        return true;
+      } else {
+        const imm7 = ((w >> 15n) & 127n);
+        const si7 = ((imm7 >= 64n) ? al_wrap((imm7 - 128n)) : imm7);
+        const opc = ((w >> 30n) & 3n);
+        const sc = (al_truthy(v) ? al_wrap((4n << (opc & 63n))) : ((opc === 2n) ? 8n : 4n));
+        const d = al_wrap((boff + al_wrap((si7 * sc))));
+        return (al_bool((d < al_wrap((val + 8n)))) && al_bool((al_wrap((d + al_wrap((2n * sc)))) > val)));
+      }
+    } else if (((w & 989855744n) === 939524096n)) {
+      const opc = ((w >> 22n) & 3n);
+      if ((!((opc === 0n) || (al_truthy(v) && (opc === 2n))))) {
+        return null;
+      } else if (((boff === null) || (!((w & 3072n) === 0n)))) {
+        return true;
+      } else {
+        const imm9 = ((w >> 12n) & 511n);
+        const d = al_wrap((boff + ((imm9 >= 256n) ? al_wrap((imm9 - 512n)) : imm9)));
+        const sz = ((al_truthy(v) && (opc === 2n)) ? 16n : al_wrap((1n << (((w >> 30n) & 3n) & 63n))));
+        return (al_bool((d < al_wrap((val + 8n)))) && al_bool((al_wrap((d + sz)) > val)));
+      }
+    } else if (((w & 989855744n) === 956301312n)) {
+      const opc = ((w >> 22n) & 3n);
+      if ((!((opc === 0n) || (al_truthy(v) && (opc === 2n))))) {
+        return null;
+      } else if ((boff === null)) {
+        return true;
+      } else {
+        const imm12 = ((w >> 10n) & 4095n);
+        const sz = ((al_truthy(v) && (opc === 2n)) ? 16n : al_wrap((1n << (((w >> 30n) & 3n) & 63n))));
+        const d = al_wrap((boff + al_wrap((imm12 * sz))));
+        return (al_bool((d < al_wrap((val + 8n)))) && al_bool((al_wrap((d + sz)) > val)));
+      }
+    } else {
+      return null;
+    }
+  }
+}
+
+/** Update tracked `(x16-off . x17-off)` offsets relative to `x29` after 32-bit AArch64 instruction `w` with `eff`. */
+function xaDwlA64TrackX1617(w, eff, x16o, x17o) {
+  const k = head(eff);
+  const wm = ((k === 1n) ? head(tail(eff)) : ((k === 2n) ? xaDwlA64Bit(head(tail(eff))) : -1n));
+  const n16 = (((wm < 0n) || (!((wm & 65536n) === 0n))) ? null : x16o);
+  const n17 = (((wm < 0n) || (!((wm & 131072n) === 0n))) ? null : x17o);
+  const hi9 = (w & 4286578688n);
+  const isAdd = al_bool((hi9 === 2432696320n));
+  const isSub = al_bool((hi9 === 3506438144n));
+  if ((!(al_truthy(isAdd) || al_truthy(isSub)))) {
+    return cons(n16, n17);
+  } else {
+    const rd = (w & 31n);
+    const rn = ((w >> 5n) & 31n);
+    if ((!((rd === 16n) || (rd === 17n)))) {
+      return cons(n16, n17);
+    } else {
+      const base = ((rn === 29n) ? 0n : ((rn === 16n) ? x16o : ((rn === 17n) ? x17o : null)));
+      const imm12 = ((w >> 10n) & 4095n);
+      const sh = ((w >> 22n) & 1n);
+      const mag = ((sh === 1n) ? al_wrap((imm12 << 12n)) : imm12);
+      const nv = ((base === null) ? null : (al_truthy(isAdd) ? al_wrap((base + mag)) : al_wrap((base - mag))));
+      if ((rd === 16n)) {
+        return cons(nv, n17);
+      } else {
+        return cons(n16, nv);
+      }
+    }
+  }
+}
+
+/** Bitmask of XMM registers written by x86-64 instruction `[i, end)` of `s`, or -1 when unknown/VEX. */
+function xaDwlFpWriteMaskX64(s, i, end) {
+  const pf = xaDwlX64Pfx(s, i, end, null);
+  const oi = al_at(pf, 0n);
+  const rex = al_at(pf, 1n);
+  if ((oi >= end)) {
+    return 0n;
+  } else {
+    const op = al_at(s, oi);
+    if (((op === 196n) || (op === 197n))) {
+      return -1n;
+    } else if ((!(op === 15n))) {
+      return 0n;
+    } else if ((al_wrap((oi + 2n)) >= end)) {
+      return 0n;
+    } else {
+      const op2 = al_at(s, al_wrap((oi + 1n)));
+      const m = al_at(s, al_wrap((oi + 2n)));
+      const reg = xaDwlReg(m, rex);
+      const mod3 = al_bool(((m >> 6n) === 3n));
+      if (((op2 === 16n) ||
+        ((op2 >= 18n) && (op2 <= 22n)) ||
+        (op2 === 40n) ||
+        (op2 === 42n) ||
+        ((op2 >= 81n) && (op2 <= 95n)) ||
+        (op2 === 110n) ||
+        (op2 === 111n) ||
+        (op2 === 194n) ||
+        (op2 === 198n) ||
+        ((op2 >= 208n) && (op2 <= 213n)) ||
+        ((op2 >= 216n) && (op2 <= 255n)))) {
+        return xaDwlBit(reg);
+      } else if (((op2 === 17n) || (op2 === 41n) || (op2 === 126n) || (op2 === 127n) || (op2 === 214n))) {
+        if (al_truthy(mod3)) {
+          return xaDwlBit(xaDwlRm(m, rex));
+        } else {
+          return 0n;
+        }
+      } else if (((op2 === 46n) ||
+        (op2 === 47n) ||
+        (op2 === 44n) ||
+        (op2 === 45n) ||
+        (op2 === 80n) ||
+        (op2 === 197n) ||
+        (op2 === 215n) ||
+        (op2 === 5n) ||
+        (op2 === 11n) ||
+        (op2 === 31n) ||
+        (op2 === 49n) ||
+        (op2 === 162n) ||
+        (op2 === 163n) ||
+        ((op2 >= 64n) && (op2 <= 79n)) ||
+        ((op2 >= 128n) && (op2 <= 159n)) ||
+        (op2 === 164n) ||
+        (op2 === 165n) ||
+        (op2 === 171n) ||
+        (op2 === 172n) ||
+        (op2 === 173n) ||
+        (op2 === 175n) ||
+        (op2 === 179n) ||
+        (op2 === 182n) ||
+        (op2 === 183n) ||
+        (op2 === 184n) ||
+        (op2 === 186n) ||
+        (op2 === 187n) ||
+        (op2 === 188n) ||
+        (op2 === 189n) ||
+        (op2 === 190n) ||
+        (op2 === 191n) ||
+        ((op2 >= 200n) && (op2 <= 207n)))) {
+        return 0n;
+      } else {
+        return -1n;
+      }
+    }
+  }
+}
+
+/** Bitmask of AArch64 FP/SIMD registers `v0..v31` written by 32-bit instruction `w`, or -1 when unknown. */
+function xaDwlFpWriteMaskA64(w) {
+  const op0 = ((w >> 25n) & 15n);
+  if (((op0 & 7n) === 7n)) {
+    if ((((w & 4280351751n) === 505421824n) || ((w & 4280290304n) === 505414656n))) {
+      return 0n;
+    } else {
+      return al_wrap((1n << ((w & 31n) & 63n)));
+    }
+  } else if (((op0 & 5n) === 4n)) {
+    if (((w & 67108864n) === 0n)) {
+      return 0n;
+    } else {
+      const rt = (w & 31n);
+      const rt2 = ((w >> 10n) & 31n);
+      if (((w & 973078528n) === 671088640n)) {
+        if ((!((w & 4194304n) === 0n))) {
+          return (al_wrap((1n << (rt & 63n))) | al_wrap((1n << (rt2 & 63n))));
+        } else {
+          return 0n;
+        }
+      } else if ((((w & 989855744n) === 939524096n) || ((w & 989855744n) === 956301312n))) {
+        const opc = ((w >> 22n) & 3n);
+        if (((opc === 0n) || (opc === 2n))) {
+          return 0n;
+        } else {
+          return al_wrap((1n << (rt & 63n)));
+        }
+      } else if (((w & 989855744n) === 402653184n)) {
+        return al_wrap((1n << (rt & 63n)));
+      } else {
+        return -1n;
+      }
+    }
+  } else {
+    return 0n;
+  }
+}
+
+/** Map each instruction's end offset `nxt` to its start offset `rel` across `[off, off + fnlen)`. */
+function xaDwlPrevMap(s, off, fnlen, rel, m, a64) {
+  if ((rel >= fnlen)) {
+    return m;
+  } else {
+    const pk = (
+      al_truthy(a64)
+        ? xaDwaDecode(s, al_wrap((off + rel)), al_wrap((off + fnlen)))
+        : xaDwcDecode(s, al_wrap((off + rel)), al_wrap((off + fnlen)))
+    );
+    if ((pk === 0n)) {
+      return m;
+    } else {
+      const nxt = al_wrap((rel + xaDwcPkLen(pk)));
+      return xaDwlPrevMap(s, off, fnlen, nxt, mapPut(m, nxt, rel), a64);
+    }
+  }
+}
+
+/**
+ * True when the single machine instruction `[i, end)` of `s` writes the register in `xloc` (`gpr`/`xmm`/`fpr`),
+ * or unconditionally true for `mem` locations.
+ */
+function xaDwlInstWritesLocP(s, i, end, xloc, a64) {
+  const tag = head(xloc);
+  if (al_eq(tag, sym("mem"))) {
+    return true;
+  } else if (al_eq(tag, sym("gpr"))) {
+    const r = tail(xloc);
+    const bit = (al_truthy(a64) ? xaDwlA64Bit(r) : xaDwlBit(r));
+    const eff = (al_truthy(a64) ? xaDwlEffectA64(xaDwaWord(s, i)) : xaDwlEffect(s, i, end));
+    const k = head(eff);
+    if ((k === 1n)) {
+      return al_bool((!((head(tail(eff)) & bit) === 0n)));
+    } else if ((k === 2n)) {
+      return al_bool((head(tail(eff)) === r));
+    } else if ((k === 3n)) {
+      return ((r === 0n) ? true : (al_truthy(a64) ? al_bool((r === 1n)) : al_bool((r === 2n))));
+    } else {
+      return null;
+    }
+  } else {
+    const r = tail(xloc);
+    const w = (al_truthy(a64) ? xaDwaWord(s, i) : 0n);
+    const eff = (al_truthy(a64) ? xaDwlEffectA64(w) : xaDwlEffect(s, i, end));
+    const fpm = (al_truthy(a64) ? xaDwlFpWriteMaskA64(w) : xaDwlFpWriteMaskX64(s, i, end));
+    if ((head(eff) === 3n)) {
+      return al_bool((r === 0n));
+    } else if ((fpm < 0n)) {
+      return null;
+    } else {
+      return al_bool((!((fpm & al_wrap((1n << (r & 63n)))) === 0n)));
+    }
+  }
+}
+
+/** Collect sorted addresses of jump-table landing labels (`xjta_`/`xjtd_`/`xjtb_`) in `tbl` within `[lo, hi)`. */
+function xaDwlJtAddrs(lbls, tbl, lo, hi, acc) {
+  if ((lbls === null)) {
+    return xaDwcIsort(acc);
+  } else {
+    const l = head(lbls);
+    if ((stringp(l) &&
+      (al_truthy(xaDwPrefixP(l, "xjta_")) ||
+        al_truthy(xaDwPrefixP(l, "xjtd_")) ||
+        al_truthy(xaDwPrefixP(l, "xjtb_"))))) {
+      const a = xaDwLblAddr((tbl.get(l) ?? null));
+      return xaDwlJtAddrs(tail(lbls), tbl, lo, hi, ((numberp(a) && (a >= lo) && (a < hi)) ? cons(a, acc) : acc));
+    } else {
+      return xaDwlJtAddrs(tail(lbls), tbl, lo, hi, acc);
+    }
+  }
+}
+
+/** Mark any jump-table landing addresses in `jts` falling within `[flo, fhi)` as internal branch targets in `tcnt`. */
+function xaDwlAddJtTargets(jts, flo, fhi, tcnt) {
+  if (((jts === null) || (head(jts) >= fhi))) {
+    return tcnt;
+  } else if ((head(jts) < flo)) {
+    return xaDwlAddJtTargets(tail(jts), flo, fhi, tcnt);
+  } else {
+    const rel = al_wrap((head(jts) - flo));
+    return xaDwlAddJtTargets(tail(jts), flo, fhi, mapPut(tcnt, rel, al_wrap(((tcnt.has(rel) ? (tcnt.get(rel) ?? null) : 0n) + 1n))));
+  }
+}
+
+/** Collect offsets immediately following no-fall-through instructions in decoded list `decs` of `[off, off+fnlen)`. */
+function xaDwlNofallSet(s, off, decs, m, a64) {
+  if ((decs === null)) {
+    return m;
+  } else {
+    const d = head(decs);
+    const rel = head(d);
+    const pk = tail(d);
+    const nxt = al_wrap((rel + xaDwcPkLen(pk)));
+    const eff = (
+      al_truthy(a64)
+        ? xaDwlEffectA64(xaDwaWord(s, al_wrap((off + rel))))
+        : xaDwlEffect(s, al_wrap((off + rel)), al_wrap((off + nxt)))
+    );
+    return xaDwlNofallSet(s, off, tail(decs), ((head(eff) === 0n) ? mapPut(m, nxt, true) : m), a64);
+  }
+}
+
+/**
+ * Walk final machine code `[off + i, off + fnlen)` to find the sound end offset of a local variable at `xloc`,
+ * stopping at overwrites (GPR/FPR/frame-slot), calls, frame teardown, unknown ops, terminators, and branch targets.
+ */
+function xaDwlLocalEndOff(s, off, fnlen, i, startOff, tcnt, xloc, x16o, x17o, a64) {
+  if (((i >= fnlen) || ((i > startOff) && mapp(tcnt) && tcnt.has(i)))) {
+    return i;
+  } else {
+    const pk = (
+      al_truthy(a64)
+        ? xaDwaDecode(s, al_wrap((off + i)), al_wrap((off + fnlen)))
+        : xaDwcDecode(s, al_wrap((off + i)), al_wrap((off + fnlen)))
+    );
+    if ((pk === 0n)) {
+      return i;
+    } else {
+      const nxt = al_wrap((i + xaDwcPkLen(pk)));
+      const kind = xaDwcPkKind(pk);
+      const tag = head(xloc);
+      const w = (al_truthy(a64) ? xaDwaWord(s, al_wrap((off + i))) : 0n);
+      const eff = (al_truthy(a64) ? xaDwlEffectA64(w) : xaDwlEffect(s, al_wrap((off + i)), al_wrap((off + nxt))));
+      const k = head(eff);
+      if (al_eq(tag, sym("mem"))) {
+        const td = (
+          al_truthy(a64)
+            ? (al_bool((kind === 6n)) || al_bool((kind === 20n)))
+            : (al_bool((kind === 5n)) || (al_bool((kind === 6n)) || al_bool((kind === 7n))))
+        );
+        if ((al_truthy(td) || (k === 4n))) {
+          return i;
+        } else if ((k === 0n)) {
+          return nxt;
+        } else if (al_truthy((
+          al_truthy(a64)
+            ? xaDwlA64FpStoreP(w, tail(xloc), x16o, x17o)
+            : xaDwlX64FpStoreP(s, al_wrap((off + i)), al_wrap((off + nxt)), tail(xloc))
+        ))) {
+          return i;
+        } else {
+          const nx = (al_truthy(a64) ? xaDwlA64TrackX1617(w, eff, x16o, x17o) : null);
+          return xaDwlLocalEndOff(s, off, fnlen, nxt, startOff, tcnt, xloc, (al_truthy(a64) ? head(nx) : null), (al_truthy(a64) ? tail(nx) : null), a64);
+        }
+      } else if ((k === 4n)) {
+        return i;
+      } else if ((k === 0n)) {
+        return nxt;
+      } else if (al_eq(tag, sym("gpr"))) {
+        const r = tail(xloc);
+        const bit = (al_truthy(a64) ? xaDwlA64Bit(r) : xaDwlBit(r));
+        const cs = xaDwsCsGprP(r, a64);
+        if (((k === 3n) && (!al_truthy(cs)))) {
+          return i;
+        } else if (((k === 1n) && (!((head(tail(eff)) & bit) === 0n)))) {
+          return i;
+        } else if (((k === 2n) && (head(tail(eff)) === r))) {
+          return i;
+        } else {
+          return xaDwlLocalEndOff(s, off, fnlen, nxt, startOff, tcnt, xloc, x16o, x17o, a64);
+        }
+      } else {
+        const r = tail(xloc);
+        const csFp = (al_truthy(a64) ? (al_bool((r >= 8n)) && al_bool((r <= 15n))) : null);
+        const fpm = (
+          al_truthy(a64)
+            ? xaDwlFpWriteMaskA64(w)
+            : xaDwlFpWriteMaskX64(s, al_wrap((off + i)), al_wrap((off + nxt)))
+        );
+        if (((k === 3n) && (!al_truthy(csFp)))) {
+          return i;
+        } else if (((fpm < 0n) || (!((fpm & al_wrap((1n << (r & 63n)))) === 0n)))) {
+          return i;
+        } else {
+          return xaDwlLocalEndOff(s, off, fnlen, nxt, startOff, tcnt, xloc, x16o, x17o, a64);
+        }
+      }
+    }
+  }
+}
+
+/** Find the first label in `lbls` that has an entry in `m`, returning `(lbl . val)` or nil. */
+function xaDwlFindFnEntry(lbls, m) {
+  if (((lbls === null) || (!mapp(m)))) {
+    return null;
+  } else if (m.has(head(lbls))) {
+    return cons(head(lbls), (m.get(head(lbls)) ?? null));
+  } else {
+    return xaDwlFindFnEntry(tail(lbls), m);
+  }
+}
+
+/** Append one `.debug_loc` single-range list `(saddr, eaddr, expr)` at offset `pos`, returning `(bytes . relocs)`. */
+function xaDwlOneLoclist(saddr, eaddr, expr, pos, rel1) {
+  const bytes = xaDwJoin([xaDwU64(saddr), xaDwU64(eaddr), xaDwU16(al_len(expr)), expr, xaDwU64(0n), xaDwU64(0n)]);
+  const rels = ((rel1 === null) ? null : [cons(al_wrap((pos + 8n)), rel1), cons(pos, rel1)]);
+  return cons(bytes, rels);
+}
+
+/**
+ * Validate one local record `rec` at its `xdbg_vs_*` start address, verifying branch-target, no-fall-through, and
+ * preceding-instruction register-write checks; returns `#(nm file line vty saddr eaddr expr nil)` or nil.
+ */
+function xaDwlTryOneVar(rec, fstarts, flo, fhi, img, vb, tcnt, nofall, pmap, a64) {
+  const idx = al_at(rec, 0n);
+  const saddr = (mapp(fstarts) ? (fstarts.get(idx) ?? null) : null);
+  if (((!numberp(saddr)) || (saddr < flo) || (saddr >= fhi))) {
+    return null;
+  } else {
+    const soff = al_wrap((saddr - flo));
+    if (((mapp(tcnt) && tcnt.has(soff)) || (mapp(nofall) && nofall.has(soff)))) {
+      return null;
+    } else {
+      const xloc = al_at(rec, 5n);
+      const off = al_wrap((flo - vb));
+      const prel = (mapp(pmap) ? (pmap.get(soff) ?? null) : null);
+      const wOk = (
+        al_eq(head(xloc), sym("mem"))
+          ? true
+          : (
+            numberp(prel)
+              ? xaDwlInstWritesLocP(img, al_wrap((off + prel)), al_wrap((off + soff)), xloc, a64)
+              : null
+          )
+      );
+      if ((!al_truthy(wOk))) {
+        return null;
+      } else {
+        const eoff = xaDwlLocalEndOff(img, off, al_wrap((fhi - flo)), soff, soff, tcnt, xloc, null, null, a64);
+        const eaddr = al_wrap((flo + eoff));
+        const expr = xaDwlLocalExpr(al_at(rec, 4n), xloc, a64);
+        if (((eaddr <= saddr) || (eaddr > fhi) || (al_len(expr) === 0n))) {
+          return null;
+        } else {
+          return [al_at(rec, 1n), al_at(rec, 2n), al_at(rec, 3n), al_at(rec, 4n), saddr, eaddr, expr, null];
+        }
+      }
+    }
+  }
+}
+
+/**
+ * Collect raw local variable records for one function, falling back to the boxed `val` record (slot 7) if an
+ * unboxed candidate fails machine-byte verification.
+ */
+function xaDwlCollectRawVars(recs, fstarts, flo, fhi, img, vb, tcnt, nofall, pmap, a64, acc) {
+  if ((recs === null)) {
+    return reverse(acc);
+  } else {
+    const rec = head(recs);
+    const hit0 = xaDwlTryOneVar(rec, fstarts, flo, fhi, img, vb, tcnt, nofall, pmap, a64);
+    const fb = (((hit0 === null) && (al_len(rec) > 7n)) ? al_at(rec, 7n) : null);
+    const hit = ((!(hit0 === null)) ? hit0 : (vecp(fb) ? xaDwlTryOneVar(fb, fstarts, flo, fhi, img, vb, tcnt, nofall, pmap, a64) : null));
+    return xaDwlCollectRawVars(tail(recs), fstarts, flo, fhi, img, vb, tcnt, nofall, pmap, a64, ((hit === null) ? acc : cons(hit, acc)));
+  }
+}
+
+/** Clip any earlier local record in `done` with the same name as `nm` so its range ends at or before `inner-s`. */
+function xaDwlClipOuter(done, nm, innerS, acc) {
+  if ((done === null)) {
+    return reverse(acc);
+  } else {
+    const it = head(done);
+    if ((al_equal(al_at(it, 0n), nm) && (al_at(it, 5n) > innerS))) {
+      return xaDwlClipOuter(tail(done), nm, innerS, (
+        (al_at(it, 4n) < innerS)
+          ? cons(
+            [
+              al_at(it, 0n),
+              al_at(it, 1n),
+              al_at(it, 2n),
+              al_at(it, 3n),
+              al_at(it, 4n),
+              innerS,
+              al_at(it, 6n),
+              al_at(it, 7n)
+            ],
+            acc
+          )
+          : acc
+      ));
+    } else {
+      return xaDwlClipOuter(tail(done), nm, innerS, cons(it, acc));
+    }
+  }
+}
+
+/**
+ * Resolve shadowed `let` bindings in `raws`: mark each shadowed inner binding for `DW_TAG_lexical_block` and clip
+ * any earlier outer binding of the same name at the inner binding's start address.
+ */
+function xaDwlResolveShadows(raws, seen, done) {
+  if ((raws === null)) {
+    return done;
+  } else {
+    const it = head(raws);
+    const nm = al_at(it, 0n);
+    if (seen.has(nm)) {
+      const done1 = xaDwlClipOuter(done, nm, al_at(it, 4n), null);
+      const nit = [
+        al_at(it, 0n),
+        al_at(it, 1n),
+        al_at(it, 2n),
+        al_at(it, 3n),
+        al_at(it, 4n),
+        al_at(it, 5n),
+        al_at(it, 6n),
+        true
+      ];
+      return xaDwlResolveShadows(tail(raws), seen, append(done1, [nit]));
+    } else {
+      return xaDwlResolveShadows(tail(raws), mapPut(seen, nm, true), append(done, [it]));
+    }
+  }
+}
+
+/**
+ * Emit `.debug_loc` entries for shadow-resolved local records, producing
+ * `#(nm file line vty loc-off expr-or-nil block-p saddr eaddr)`: `(entries pos loc rels)`.
+ */
+function xaDwlEmitVarLocs(items, pos, loc, rels, rel1, acc) {
+  if ((items === null)) {
+    return [reverse(acc), pos, loc, rels];
+  } else {
+    const it = head(items);
+    const saddr = al_at(it, 4n);
+    const eaddr = al_at(it, 5n);
+    const ll = xaDwlOneLoclist(saddr, eaddr, al_at(it, 6n), pos, rel1);
+    return xaDwlEmitVarLocs(tail(items), al_wrap((pos + al_len(head(ll)))), cons(head(ll), loc), append(tail(ll), rels), rel1, cons(
+      [al_at(it, 0n), al_at(it, 1n), al_at(it, 2n), al_at(it, 3n), pos, null, al_at(it, 7n), saddr, eaddr],
+      acc
+    ));
+  }
+}
+
+/**
+ * Build `DW_TAG_variable` entries for one function's resolved locals using branch-target, no-fall-through, and
+ * preceding-instruction write guards. Fails closed (drops locals) when instruction decoding fails.
+ */
+function xaDwlFnVars(recs, fstarts, flo, fhi, img, vb, pos, loc, rels, a64, rel1, jts, acc) {
+  const off = al_wrap((flo - vb));
+  const fnlen = al_wrap((fhi - flo));
+  const dec = xaDwcFnDecode(img, off, al_wrap((off + fnlen)), off, null, a64);
+  if ((!al_truthy(head(dec)))) {
+    return [null, pos, loc, rels];
+  } else {
+    const decs = reverse(tail(dec));
+    const tcnt0 = xaDwlTargetCounts(xaDwcFnTargets(decs, fnlen, null, a64), new Map());
+    const tcnt = xaDwlAddJtTargets(jts, flo, fhi, tcnt0);
+    const nofall = xaDwlNofallSet(img, off, decs, new Map(), a64);
+    const pmap = xaDwlPrevMap(img, off, fnlen, 0n, new Map(), a64);
+    const raws = xaDwlCollectRawVars(recs, fstarts, flo, fhi, img, vb, tcnt, nofall, pmap, a64, null);
+    const resolved = xaDwlResolveShadows(raws, new Map(), null);
+    return xaDwlEmitVarLocs(resolved, pos, loc, rels, rel1, acc);
+  }
+}
+
+/** Parameter location-list relocations for Mach-O 64 (`rel1` non-nil) across ranges `rs` starting at `pos`. */
+function xaDwlParamLocRels(rs, pos, rel1, acc) {
+  if (((rs === null) || (rel1 === null))) {
+    return acc;
+  } else {
+    const r = head(rs);
+    const e = xaDwlExpr(nth(2n, r), true);
+    const esz = al_wrap((18n + al_len(e)));
+    return xaDwlParamLocRels(tail(rs), al_wrap((pos + esz)), rel1, cons(cons(al_wrap((pos + 8n)), rel1), cons(cons(pos, rel1), acc)));
+  }
+}
+
+/** Like `xa-dwl-fn-params`, also collecting Mach-O 64 `rel1` relocations on `.debug_loc` range entries. */
+function xaDwlFnParamsRel(names, ranges, base, pos, loc, rels, acc, a64, rel1) {
+  if ((names === null)) {
+    return [reverse(acc), pos, loc, rels];
+  } else {
+    const rs = (pairp(ranges) ? head(ranges) : null);
+    if ((rs === null)) {
+      return xaDwlFnParamsRel(tail(names), (pairp(ranges) ? tail(ranges) : null), base, pos, loc, rels, cons(cons(head(names), null), acc), a64, rel1);
+    } else {
+      const ll = xaDwlLoclist(rs, base, null, a64);
+      const pr = xaDwlParamLocRels(rs, pos, rel1, rels);
+      return xaDwlFnParamsRel(tail(names), tail(ranges), base, al_wrap((pos + al_len(ll))), cons(ll, loc), pr, cons(cons(head(names), pos), acc), a64, rel1);
+    }
+  }
+}
+
+/**
+ * Compute both formal parameters and local variables for all user records `fs`:
+ * returns `#(param-map var-map debug-loc-bytes loc-rels)`.
+ */
+function xaDwlCuAll(fs, funs, ftypes, img, vb, fnLocalsMap, varStarts, jts, a64, rel1, pm, vm, pos, loc, rels) {
+  if ((fs === null)) {
+    return [pm, vm, xaDwJoin(reverse(loc)), rels];
+  } else {
+    const f = head(fs);
+    const flo = al_at(f, 0n);
+    const fhi = al_at(f, 1n);
+    const jts1 = xaDwsSkipBelow(jts, flo);
+    const pnames = (
+      ((!(funs === null)) &&
+        al_truthy(al_at(f, 3n)) &&
+        (al_at(f, 6n) === 0n) &&
+        (!(al_truthy(xaDwlF64FnP(al_at(f, 2n), ftypes)))))
+        ? xaDwlParams(xaSbGetVal(al_at(f, 2n), funs))
+        : null
+    );
+    const pr = (
+      (pnames === null)
+        ? [null, pos, loc, rels]
+        : xaDwlFnParamsRel(pnames, xaDwlFnLocs(img, al_wrap((flo - vb)), al_wrap((fhi - flo)), al_len(pnames), a64), flo, pos, loc, rels, null, a64, rel1)
+    );
+    const pm1 = ((nth(0n, pr) === null) ? pm : mapPut(pm, flo, nth(0n, pr)));
+    const lhit = (
+      (al_truthy(al_at(f, 3n)) && mapp(fnLocalsMap))
+        ? xaDwlFindFnEntry(al_at(f, 7n), fnLocalsMap)
+        : null
+    );
+    const vr = (
+      (lhit === null)
+        ? [null, nth(1n, pr), nth(2n, pr), nth(3n, pr)]
+        : xaDwlFnVars(tail(lhit), (mapp(varStarts) ? (varStarts.get(head(lhit)) ?? null) : null), flo, fhi, img, vb, nth(1n, pr), nth(2n, pr), nth(3n, pr), a64, rel1, jts1, null)
+    );
+    const vm1 = ((nth(0n, vr) === null) ? vm : mapPut(vm, flo, nth(0n, vr)));
+    return xaDwlCuAll(tail(fs), funs, ftypes, img, vb, fnLocalsMap, varStarts, jts1, a64, rel1, pm1, vm1, nth(1n, vr), nth(2n, vr), nth(3n, vr));
   }
 }
 

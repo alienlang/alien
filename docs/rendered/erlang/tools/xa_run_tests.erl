@@ -3114,6 +3114,18 @@ xrt_wave1_core_jobs(Repo, NeedCd, Wd, SelfExe, ScriptPath, EnvS, EnvM5b) ->
         ),
         xrt_mk_job(
             'temp-cmd',
+            "p4-dwarf-locals-inlined (-g)",
+            "",
+            al_vec([
+                Repo,
+                NeedCd,
+                "p4dwarf",
+                xrt_aln_script(Repo, "tests/compiler/p4_dwarf_locals_inlined_test.aln", nil),
+                EnvS
+            ])
+        ),
+        xrt_mk_job(
+            'temp-cmd',
             "alien-s-selftest",
             "",
             al_vec([Repo, NeedCd, "alien-s", xrt_aln_script(Repo, "tests/run_alien_s_selftest.aln", nil), EnvS])

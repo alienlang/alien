@@ -2104,9 +2104,17 @@ def xa_be_x64_emit_fn_body_sv_td(air_l_fn, ra_res, loc_map, vmap, fr, fn_lbl_map
         if al_truthy(isr_p)
         else xa_be_x64_compact_raw_frame(ir_dead, air_l_fn, fr, noguard_p, has_fp_get)
     )
-    return cons(
-        xa_dws_x64_label(xa_be_x64_guard_sink(ir_clean, tail(fx_res)), dbg_m, fn_lbl),
-        xa_dws_x64_reset(tail(fx_res))
+    return xa_dws_x64_finish_fn(
+        xa_be_x64_guard_sink(ir_clean, tail(fx_res)),
+        dbg_m,
+        fn_lbl,
+        air_l_fn,
+        loc_map,
+        vmap,
+        fr,
+        al_bool((not al_eq(ir_rcs, ir_peep))),
+        al_bool((not al_eq(ir_clean, ir_dead))),
+        tail(fx_res)
     )
 
 # Emit prologue, entry parameter setup, and lowered hot+cold blocks into one x86-64 IR instruction list with optional `sv-m`.

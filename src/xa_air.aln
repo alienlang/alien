@@ -1180,7 +1180,10 @@
 (def xa-air-v-err-fmt (fn-name blk-name src (msg str)) -> str
   (let* ((p0 (cat "[AIR verify] " (str fn-name)))
          (p1 (if (null blk-name) p0 (xa-cat4 p0 " (" (str blk-name) ")")))
-         (p2 (if (null src) p1 (xa-cat4 p1 " (src " (str src) ")"))))
+         (spos (cond ((numberp src) src)
+                     ((and (vecp src) (fx>= (vec-len src) 2) (eq (vec-ref src 0) 'inl)) (vec-ref src 1))
+                     (t src)))
+         (p2 (if (null spos) p1 (xa-cat4 p1 " (src " (str spos) ")"))))
     (xa-cat3 p2 ": " msg)))
 
 ;; Prepends a formatted AIR verifier diagnostic message to the accumulated error list.

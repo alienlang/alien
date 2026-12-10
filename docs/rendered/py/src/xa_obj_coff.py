@@ -833,9 +833,9 @@ def xa_obj_coff_build_dwarf(text_s, data_s, locals, globals, dbg, funs, ftypes):
     )
     pm = head(ppr)
     loc_s = tail(ppr)
-    l1 = xa_dwo_line(ufs, al_at(disp, 1), 0)
+    l1 = xa_dwo_line(ufs, al_at(disp, 1), None, 0)
     l1b = xa_dwo_bytes(l1)
-    l2 = xa_dwo_line(rfs, append(al_at(disp, 3), ["<alien-runtime>"]), al_len(l1b))
+    l2 = xa_dwo_line(rfs, append(al_at(disp, 3), ["<alien-runtime>"]), None, al_len(l1b))
     rg1 = xa_dw_ranges(xa_dwo_rel_runs(ufs), None)
     rg_s = (rg1 + xa_dw_ranges(xa_dwo_rel_runs(rfs), None))
     i1 = xa_dwo_cu_info_pm(

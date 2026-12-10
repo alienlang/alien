@@ -5914,7 +5914,7 @@ xa_air_h2l_fn_with_data(Fn0, DataMap) ->
             al_nth(1, Bi),
             al_nth(2, Bi),
             al_nth(3, Bi),
-            xa_air_fn_attrs(Fn)
+            xa_dws_h2l_remap_locals(xa_air_fn_attrs(Fn), xa_air_h2l_st_f64map(St2))
         )
     ).
 

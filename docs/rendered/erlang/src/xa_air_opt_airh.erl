@@ -3627,13 +3627,7 @@ xa_air_opt_h_inline_clone_insts(Cinsts, I, N, CallSrc, UsedNames, CurVt, Cnt, In
             Cnt1 = al_nth(3, Dr),
             Sub1 = al_nth(4, Dr),
             Nfacts = xa_air_opt_h_inline_rename_facts(Cfacts, Sub1, nil),
-            Csrc = begin
-                S = xa_air_inst_src(Cins),
-                case (S =:= nil orelse S =:= []) of
-                    true -> CallSrc;
-                    false -> S
-                end
-            end,
+            Csrc = xa_dws_inl_merge(xa_air_inst_src(Cins), CallSrc),
             Nins = xa_air_mk_inst(Ndsts, Op, Nargs, Nfacts, Csrc, xa_air_inst_attrs(Cins)),
             xa_air_opt_h_inline_clone_insts(
                 Cinsts,
@@ -3830,13 +3824,7 @@ xa_air_opt_h_inline_rewrite_term_ops(Ops, InlSubst, BnameMap, Acc) ->
 xa_air_opt_h_inline_clone_term(Term, PostBname, CallSrc, InlSubst, BnameMap) ->
     Opstr = al_str(xa_air_term_op(Term)),
     Targs = xa_air_term_args(Term),
-    Tsrc = begin
-        S = xa_air_term_src(Term),
-        case (S =:= nil orelse S =:= []) of
-            true -> CallSrc;
-            false -> S
-        end
-    end,
+    Tsrc = xa_dws_inl_merge(xa_air_term_src(Term), CallSrc),
     case (Opstr =:= "ret") of
         true ->
             Srets = xa_air_opt_h_inline_subst_ops(Targs, InlSubst, nil),
@@ -3881,13 +3869,7 @@ xa_air_opt_h_inline_tc_fresh_dsts(Frets, I, N, UsedNames, CurVt, Cnt, DstsAcc, V
 xa_air_opt_h_inline_clone_term_tc(Term, PostBname, CallSrc, InlSubst, BnameMap, Frets, UsedNames, CurVt, Cnt) ->
     Opstr = al_str(xa_air_term_op(Term)),
     Targs = xa_air_term_args(Term),
-    Tsrc = begin
-        S = xa_air_term_src(Term),
-        case (S =:= nil orelse S =:= []) of
-            true -> CallSrc;
-            false -> S
-        end
-    end,
+    Tsrc = xa_dws_inl_merge(xa_air_term_src(Term), CallSrc),
     case (Opstr =:= "ret") of
         true -> Srets = xa_air_opt_h_inline_subst_ops(Targs, InlSubst, nil),
         [xa_air_mk_term("jump", [['blk-ref', PostBname, Srets]], Tsrc, nil), nil, UsedNames, CurVt, Cnt];
@@ -4455,12 +4437,13 @@ xa_air_opt_h_inline_insts(Insts, I, N, CallerName, CallerCaps, CandMap, FnFixM, 
                             Cni = al_len(Cinsts),
                             RetArgs = xa_air_term_args(xa_air_blk_term(Cblk0)),
                             Csrc = xa_air_inst_src(Ins),
+                            Isrc = xa_dws_inl_ctx(Csrc, xa_air_fn_name(Callee), [CurBid, I, Cnt]),
                             Bp = xa_air_opt_h_inline_bind_params(Cparams, Cargs, Csrc, UsedNames, CurVt, Cnt, #{}, Acc, 0),
                             Cl = xa_air_opt_h_inline_clone_insts(
                                 Cinsts,
                                 0,
                                 Cni,
-                                Csrc,
+                                Isrc,
                                 al_nth(0, Bp),
                                 al_nth(1, Bp),
                                 al_nth(2, Bp),
@@ -4536,7 +4519,7 @@ xa_air_opt_h_inline_insts(Insts, I, N, CallerName, CallerCaps, CandMap, FnFixM, 
                                 Cblocks,
                                 BnameMap,
                                 PostBn,
-                                Csrc_1,
+                                xa_dws_inl_ctx(Csrc_1, xa_air_fn_name(Callee), [CurBid, I, Cnt]),
                                 xa_air_fn_rets(Callee),
                                 U1,
                                 Vt1,

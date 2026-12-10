@@ -1,4 +1,4 @@
-// [Alien pure view (go) | 168 fns, 0 structs | 0 effectful]
+// [Alien pure view (go) | 169 fns, 0 structs | 0 effectful]
 package alien
 
 // Alien semantics helpers used below
@@ -2442,10 +2442,22 @@ func xaAirFmtAttrsClauses(attrs any, acc any) any {
 	}
 }
 
+// Extracts the integer source position from a plain fixnum or an inlined `#(inl pos chain)` tag.
+func xaAirFmtSrcPos(src any) any {
+	if numberp(src) {
+		return src
+	} else if (vecp(src) && (alLen(src) >= 2) && alEq(alVecRef(src, 0), alSym("inl"))) {
+		return alVecRef(src, 1)
+	} else {
+		return nil
+	}
+}
+
 // Assembles trailing (facts ...), (src ...), and attribute clauses for canonical printing.
 func xaAirFmtTailClauses(facts any, src any, attrs any) any {
 	c1 := func() any { if (facts == nil) { return nil }; return []any{xaCat3("(facts ", xaAirJoinSp(xaAirFmtFactsLoop(facts, nil)), ")")} }()
-	c2 := func() any { if (src == nil) { return c1 }; return xaAppendFast(c1, []any{xaCat3("(src ", alStr(src), ")")}) }()
+	spos := xaAirFmtSrcPos(src)
+	c2 := func() any { if (spos == nil) { return c1 }; return xaAppendFast(c1, []any{xaCat3("(src ", alStr(spos), ")")}) }()
 	c3 := func() any { if (attrs == nil) { return c2 }; return xaAppendFast(c2, xaAirFmtAttrsClauses(attrs, nil)) }()
 	return c3
 }

@@ -1,4 +1,4 @@
-// [Alien pure view (go) | 193 fns, 0 structs | 19 effectful]
+// [Alien pure view (go) | 194 fns, 0 structs | 21 effectful]
 package alien
 
 // Alien semantics helpers used below
@@ -1910,8 +1910,31 @@ func xaObjX64TrampsShaken(tcR15P any, androidP any, win64P any, ffiP any, usesJi
 	}
 }
 
+// Emit ELF64 object bytes from `bundle`, enriching with DWARF 4 debug info (locals, params, statement lines,
+// inlined subroutines) when `td` carries a `-g` source description in slot 8.
+// local
+// !caps: (!fs-ro !try)
+func xaObjEmitElfWithDbg(bundle any, cmod any, td any) any {
+	dbg := func() any { if (pairp(td) && (!alTruthy(xaTgtWasmP(td)))) { return nth(8, td) }; return nil }()
+	if (dbg == nil) {
+		return xaObjElfEmit(bundle)
+	} else {
+		sp := xaDwoSplitXdbgBundle(bundle)
+		obj := xaObjElfEmit(alHead(sp))
+		tt := xaCmodTyptbl(cmod)
+		extra := []any{
+			alTail(sp),
+			xaCmodXcmdbg(cmod),
+			xaCmodXcmfuns(cmod),
+			func() any { if pairp(tt) { return alHead(tt) }; return nil }(),
+		}
+		return xaDwarfObjAddExt(obj, dbg, extra)
+	}
+}
+
 // Finish a Linux x86-64 ELF64 `.o` using preassembled runtime templates for all non-divergent routines.
 // local
+// !caps: (!fs-ro !try)
 func xaObjFinishX64Tmpl(cmod0 any, topFn any, libP any, libPfx any, exps any, exts any, tgtDesc any, raTgt any, bcloTbl any, bcloRefs0 any, hasFfi any, cmod2 any, uIrs any, expIr any, cbIr any, saP any, cbEnterIr any, entryIr any, extraRoots any, uRefs0 any, objAlts any, linkMode any) any {
 	_chkChain := func() any { if alEqual(xaAirRtTargetChain("x86-64"), alCons("static", xaAirRtTargetChain("x86-64-linux"))) { return nil }; return func() any { panic("xa-obj-finish-x64-tmpl: x86-64 impl chain diverged") }() }()
 	hyb := xaObjX64CompileRtHybrid(
@@ -2027,7 +2050,7 @@ func xaObjFinishX64Tmpl(cmod0 any, topFn any, libP any, libPfx any, exps any, ex
 		rtSdefs,
 		rtCacc,
 	)
-	return xaObjElfEmit(bundle)
+	return xaObjEmitElfWithDbg(bundle, modf, tgtDesc)
 }
 
 // Emit x86-64 relocatable ELF64 or PE/COFF .obj bytes from prepared cmod, user lmod, and target options.
@@ -2235,7 +2258,7 @@ func xaObjFinishX64(cmod0 any, lmod any, topFn any, fnLblMap any, dataMap any, l
 				)
 			}
 		} else {
-			return xaObjElfEmit(bundle)
+			return xaObjEmitElfWithDbg(bundle, modf, tgtDesc)
 		}
 	}
 }
@@ -2646,7 +2669,14 @@ func xaObjA64BuildIr(cmod0 any, lmod any, topFn any, fnLblMap any, dataMap any, 
 			xaObjA64LabelSet(codeAll, xaObjPairKeySet(alTail(alTail(rtSplit)), map[any]any{})),
 		),
 	)
-	return []any{codeAll, dataAll, alHead(alTail(rtSplit)), gdefs, alTail(alTail(rtSplit))}
+	return []any{
+		codeAll,
+		dataAll,
+		alHead(alTail(rtSplit)),
+		gdefs,
+		alTail(alTail(rtSplit)),
+		xaCmodXcmdbg(modf),
+	}
 }
 
 // Assemble an AArch64 ObjBundle from lowered IR in its own frame so `code-all`/`data-all` die before serialization.
@@ -2666,40 +2696,53 @@ func xaObjA64BuildBundle(ir any, libP any, libPfx any, minos any, sdk any, exts 
 // Emit AArch64 relocatable ELF64 or Apple Mach-O .o bytes from prepared cmod, user lmod, and target options.
 // !caps: (!fs-ro !try)
 func xaObjFinishA64(cmod0 any, lmod any, topFn any, fnLblMap any, dataMap any, libP any, libPfx any, minos any, sdk any, exps any, exts any, tgtDesc any, nurseryBytes any, checkP any) any {
-	bundle := xaObjA64BuildBundle(
-		xaObjA64BuildIr(
-			cmod0,
-			lmod,
-			topFn,
-			fnLblMap,
-			dataMap,
-			libP,
-			libPfx,
-			minos,
-			exps,
-			exts,
-			tgtDesc,
-			nurseryBytes,
-			checkP,
-		),
+	ir := xaObjA64BuildIr(
+		cmod0,
+		lmod,
+		topFn,
+		fnLblMap,
+		dataMap,
 		libP,
 		libPfx,
 		minos,
-		sdk,
+		exps,
 		exts,
 		tgtDesc,
+		nurseryBytes,
+		checkP,
 	)
+	dctx := nth(5, ir)
+	bundle := xaObjA64BuildBundle(ir, libP, libPfx, minos, sdk, exts, tgtDesc)
+	dbg := func() any { if (pairp(tgtDesc) && (!alTruthy(xaTgtWasmP(tgtDesc)))) { return nth(8, tgtDesc) }; return nil }()
 	if alTruthy(xaTgtAppleP(tgtDesc)) {
-		pb := xaObjPruneBssBundle(bundle)
+		sp := func() any { if (dbg == nil) { return alCons(bundle, nil) }; return xaDwoSplitXdbgBundle(bundle) }()
+		pb := xaObjPruneBssBundle(alHead(sp))
 		obj := xaObjMachoEmit(pb)
-		dbg := nth(8, tgtDesc)
 		if (dbg == nil) {
 			return obj
 		} else {
-			return xaDwarfObjMachoAdd(obj, dbg, alCons(xaObjBLocals(pb), xaObjBGlobals(pb)))
+			tt := xaCmodTyptbl(cmod0)
+			extra := []any{
+				alTail(sp),
+				dctx,
+				xaCmodXcmfuns(cmod0),
+				func() any { if pairp(tt) { return alHead(tt) }; return nil }(),
+			}
+			return xaDwarfObjMachoAddExt(obj, dbg, alCons(xaObjBLocals(pb), xaObjBGlobals(pb)), extra)
 		}
-	} else {
+	} else if (dbg == nil) {
 		return xaObjElfEmit(bundle)
+	} else {
+		sp := xaDwoSplitXdbgBundle(bundle)
+		obj := xaObjElfEmit(alHead(sp))
+		tt := xaCmodTyptbl(cmod0)
+		extra := []any{
+			alTail(sp),
+			dctx,
+			xaCmodXcmfuns(cmod0),
+			func() any { if pairp(tt) { return alHead(tt) }; return nil }(),
+		}
+		return xaDwarfObjAddExt(obj, dbg, extra)
 	}
 }
 
@@ -3009,7 +3052,17 @@ func xaObjPrepLmodFpc(forms any, td any, libP any, pfx any, minos any, sdk any, 
 		fpContract,
 	)
 	wdbg := func() any { if (alTruthy(xaTgtWasmP(td)) && (!(nth(8, td) == nil))) { return alGet(nth(8, td), "dbg") }; return nil }()
-	cmod0 := func() any { if (wdbg == nil) { return cmod0a }; return xaCmodUpd(cmod0a, _dbg, xaDwsCtx(nth(1, wdbg))) }()
+	odbg := func() any { if (pairp(td) && (!alTruthy(xaTgtWasmP(td)))) { return nth(8, td) }; return nil }()
+	dctx := func() any {
+		if (!(wdbg == nil)) {
+			return xaDwsCtx(nth(1, wdbg))
+		} else if (pairp(odbg) && (xaListLen(odbg) > 5)) {
+			return nth(5, odbg)
+		} else {
+			return nil
+		}
+	}()
+	cmod0 := func() any { if (dctx == nil) { return cmod0a }; return xaCmodUpd(cmod0a, _dbg, dctx) }()
 	ffi := xaCmodFfi(cmod0)
 	exts := func() any { if pairp(ffi) { return alHead(ffi) }; return nil }()
 	exps := func() any { if pairp(ffi) { return alTail(ffi) }; return nil }()
@@ -3680,9 +3733,16 @@ func xaCompileAirObjCli() any {
 			return true
 		}
 	}()
+	tname := xaTgtName(td0)
 	adbg := func() any {
-		if ((alTruthy(xaTgtAppleP(td0)) || alTruthy(xaTgtCoffP(td0))) &&
-			(!(alGet(opts, "debug-comp-dir") == nil))) {
+		if (alGet(opts, "debug-comp-dir") == nil) {
+			return nil
+		} else if (alTruthy(xaTgtAppleP(td0)) ||
+			alEqual(tname, "x86-64-linux") ||
+			alEqual(tname, "aarch64-linux")) {
+			d0 := xaDwarfObjCliDbg(opts)
+			return append(d0, []any{xaDwsCtx(nth(1, d0))})
+		} else if alTruthy(xaTgtCoffP(td0)) {
 			return xaDwarfObjCliDbg(opts)
 		} else {
 			return nil

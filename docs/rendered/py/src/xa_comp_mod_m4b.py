@@ -1590,7 +1590,7 @@ def xa_air_m4b_inline_block(ins, i, n, cur_name, params, attrs, term, caller, ca
                 blocks,
                 bmap,
                 head(post),
-                src,
+                xa_dws_inl_ctx(src, xa_air_fn_name(cand), head(post)),
                 nth(0, bp),
                 nth(1, bp),
                 nth(2, bp),
@@ -2279,7 +2279,9 @@ def xa_air_m4b_par_fused_chunk(task):
             _quos,
             None,
             _data,
-            xa_air_emit_lam_clos_loop(hfuncs1, fn_lbl_map, top_fn, fn_lbl_map0, None)
+            xa_air_emit_lam_clos_loop(hfuncs1, fn_lbl_map, top_fn, fn_lbl_map0, None),
+            _dbg,
+            xa_dws_dbg_worker(xa_cmod_xcmdbg(cmodp), base_id)
         )
         bclo_tbl = ({} if al_truthy(init_jit_p) else (hoist_bclo if (not (hoist_bclo is None)) else xa_air_rt_bclo_table()))
         target = (xa_air_ra_target_x64() if (hoist_tgt is None) else hoist_tgt)
@@ -2327,7 +2329,8 @@ def xa_air_m4b_par_fused_chunk(task):
             xa_cmod_xcmstrord(mf),
             xa_cmod_xcmbigord(mf),
             mfq,
-            mfd
+            mfd,
+            xa_cmod_xcmdbg(mf)
         ]
         return [pchunk, jit_f, bclos, (None if al_truthy(jit_f) else rt_refs)]
 
@@ -3190,7 +3193,9 @@ def xa_air_m4b_par_fused_hfunc_chunk(task):
         _quos,
         None,
         _data,
-        None
+        None,
+        _dbg,
+        xa_dws_dbg_worker(xa_cmod_xcmdbg(cmodw), base_id)
     )
     bclo_tbl = ({} if al_truthy(init_jit_p) else (hoist_bclo if (not (hoist_bclo is None)) else xa_air_rt_bclo_table()))
     target = (xa_air_ra_target_x64() if (hoist_tgt is None) else hoist_tgt)
@@ -3233,7 +3238,8 @@ def xa_air_m4b_par_fused_hfunc_chunk(task):
         xa_cmod_xcmstrord(mf),
         xa_cmod_xcmbigord(mf),
         mfq,
-        mfd
+        mfd,
+        xa_cmod_xcmdbg(mf)
     ]
     return [pchunk, jit_f, bclos, (None if al_truthy(jit_f) else rt_refs)]
 

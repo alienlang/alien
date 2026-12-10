@@ -1010,9 +1010,9 @@ func xaObjCoffBuildDwarf(textS any, dataS any, locals any, globals any, dbg any,
 	ppr := func() any { if (funs == nil) { return alCons(map[any]any{}, "") }; return xaDwlCuParams(ufs, funs, ftypes, textS, 0, map[any]any{}, 0, nil, nil) }()
 	pm := alHead(ppr)
 	locS := alTail(ppr)
-	l1 := xaDwoLine(ufs, alAt(disp, 1), 0)
+	l1 := xaDwoLine(ufs, alAt(disp, 1), nil, 0)
 	l1b := xaDwoBytes(l1)
-	l2 := xaDwoLine(rfs, append(alAt(disp, 3), []any{"<alien-runtime>"}), alLen(l1b))
+	l2 := xaDwoLine(rfs, append(alAt(disp, 3), []any{"<alien-runtime>"}), nil, alLen(l1b))
 	rg1 := xaDwRanges(xaDwoRelRuns(ufs), nil)
 	rgS := alCat(rg1, xaDwRanges(xaDwoRelRuns(rfs), nil))
 	i1 := xaDwoCuInfoPm(

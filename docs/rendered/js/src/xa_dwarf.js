@@ -1,4 +1,4 @@
-// [Alien pure view (js) | 131 fns, 0 structs | 5 effectful]
+// [Alien pure view (js) | 142 fns, 0 structs | 5 effectful]
 // integer model: every Alien integer is a BigInt (123n; exact, arbitrary precision); f64 values are Numbers;
 // mixing the two throws TypeError as in Alien. String(x) prints an integer without the n suffix.
 // Alien semantics helpers used below
@@ -621,8 +621,11 @@ function xaDwFnLabelP(lbl) {
         (
           al_bool((!(al_truthy(xaDwPrefixP(lbl, "xjta_"))))) &&
           (
-            al_bool((!(al_truthy(xaDwPrefixP(lbl, "xjtd_"))))) &&
-            al_bool((!(al_truthy(xaDwPrefixP(lbl, "xdbg_")))))
+            al_bool((!(al_truthy(xaDwPrefixP(lbl, "xjtb_"))))) &&
+            (
+              al_bool((!(al_truthy(xaDwPrefixP(lbl, "xjtd_"))))) &&
+              al_bool((!(al_truthy(xaDwPrefixP(lbl, "xdbg_")))))
+            )
           )
         )
       )
@@ -1306,9 +1309,11 @@ function xaDwLang() {
 }
 
 /**
- * The abbreviation table: 1 compile unit, 2 subprogram with declaration file/line, 3 subprogram without, 4
- * subprogram with declaration and parameter children, 5 parameter with a location list, 6 parameter without a
- * location, 7 base type.
+ * The abbreviation table:
+ * 1 CU, 2 subprogram (decl, no kids), 3 subprogram (no decl, no kids), 4 subprogram (decl, frame_base, kids),
+ * 5 formal_parameter (loclist), 6 formal_parameter (no loc), 7 base_type,
+ * 8 variable (loclist), 9 variable (exprloc), 10 abstract subprogram (DW_INL_inlined),
+ * 11 inlined_subroutine (no kids), 12 inlined_subroutine (with kids), 13 lexical_block (with kids).
  */
 function xaDwAbbrev() {
   return xaDwcBytes(
@@ -1372,6 +1377,8 @@ function xaDwAbbrev() {
         1n,
         18n,
         6n,
+        64n,
+        24n,
         0n,
         0n,
         5n,
@@ -1405,38 +1412,273 @@ function xaDwAbbrev() {
         11n,
         0n,
         0n,
+        8n,
+        52n,
+        0n,
+        3n,
+        8n,
+        58n,
+        15n,
+        59n,
+        15n,
+        73n,
+        19n,
+        2n,
+        23n,
+        0n,
+        0n,
+        9n,
+        52n,
+        0n,
+        3n,
+        8n,
+        58n,
+        15n,
+        59n,
+        15n,
+        73n,
+        19n,
+        2n,
+        24n,
+        0n,
+        0n,
+        10n,
+        46n,
+        0n,
+        3n,
+        8n,
+        58n,
+        15n,
+        59n,
+        15n,
+        32n,
+        11n,
+        0n,
+        0n,
+        11n,
+        29n,
+        0n,
+        49n,
+        19n,
+        17n,
+        1n,
+        18n,
+        6n,
+        88n,
+        15n,
+        89n,
+        15n,
+        0n,
+        0n,
+        12n,
+        29n,
+        1n,
+        49n,
+        19n,
+        17n,
+        1n,
+        18n,
+        6n,
+        88n,
+        15n,
+        89n,
+        15n,
+        0n,
+        0n,
+        13n,
+        11n,
+        1n,
+        17n,
+        1n,
+        18n,
+        6n,
+        0n,
+        0n,
         0n
       ]
     )
   );
 }
 
-/**
- * DIE of the `aln_value` base type every parameter has: a signed 64-bit word (the location expressions untag
- * fixnums).
- */
-function xaDwBaseTypeDie() {
-  return xaDwJoin([xaDwU8(7n), xaDwCstr("aln_value"), xaDwU8(5n), xaDwU8(8n)]);
+/** DIE of one DWARF 4 base type (`DW_TAG_base_type`, abbrev 7). */
+function xaDwOneBaseType(name, enc, sz) {
+  return xaDwJoin([xaDwU8(7n), xaDwCstr(name), xaDwU8(enc), xaDwU8(sz)]);
 }
 
-/** DIEs of the parameter entries `ps` (`(name . loclist-offset-or-nil)`), typed by the DIE at CU offset `ty`. */
-function xaDwParamDies(ps, ty, acc) {
+/**
+ * Emit the four Alien DWARF base types (`aln_value`, `i64`, `f64`, `b1`) starting at CU offset `off`:
+ * returns `(bytes . type-key->cu-offset-map)`.
+ */
+function xaDwBaseTypes(off) {
+  const bVal = xaDwOneBaseType("aln_value", 5n, 8n);
+  const oI64 = al_wrap((off + al_len(bVal)));
+  const bI64 = xaDwOneBaseType("i64", 5n, 8n);
+  const oF64 = al_wrap((oI64 + al_len(bI64)));
+  const bF64 = xaDwOneBaseType("f64", 4n, 8n);
+  const oB1 = al_wrap((oF64 + al_len(bF64)));
+  const bB1 = xaDwOneBaseType("b1", 2n, 1n);
+  const tm = mapPut(mapPut(mapPut(mapPut(new Map(), "val", off), "i64", oI64), "f64", oF64), "b1", oB1);
+  return cons(xaDwJoin([bVal, bI64, bF64, bB1]), tm);
+}
+
+/** Collect all distinct callee names from an inline node list (using mutual helper for nested children). */
+function xaDwCollectInlCalleesKids(kids, seen, acc) {
+  if ((kids === null)) {
+    return cons(seen, acc);
+  } else {
+    return xaDwCollectInlCallees(kids, seen, acc);
+  }
+}
+
+/** Collect all distinct callee names referenced by inline span nodes `nodes`. */
+function xaDwCollectInlCallees(nodes, seen, acc) {
+  if ((nodes === null)) {
+    return cons(seen, acc);
+  } else {
+    const nd = head(nodes);
+    const nm = al_at(nd, 0n);
+    const s1 = (seen.has(nm) ? seen : mapPut(seen, nm, true));
+    const a1 = (seen.has(nm) ? acc : cons(nm, acc));
+    const kr = xaDwCollectInlCalleesKids(al_at(nd, 5n), s1, a1);
+    return xaDwCollectInlCallees(tail(nodes), head(kr), tail(kr));
+  }
+}
+
+/** Collect all distinct callee names across all functions in `inl-spans` (`fn-start -> node-list`). */
+function xaDwAllInlCallees(ks, inlSpans, seen, acc) {
+  if ((ks === null)) {
+    return reverse(acc);
+  } else {
+    const r = xaDwCollectInlCallees((inlSpans.get(head(ks)) ?? null), seen, acc);
+    return xaDwAllInlCallees(tail(ks), inlSpans, head(r), tail(r));
+  }
+}
+
+/**
+ * Emit abstract `DW_TAG_subprogram` DIEs (abbrev 10, `DW_INL_inlined`) for `callees` starting at CU offset `off`:
+ * returns `(bytes . callee-name->cu-offset-map)`.
+ */
+function xaDwAbstractSubs(callees, lmap, off, parts, m) {
+  if ((callees === null)) {
+    return cons(xaDwJoin(reverse(parts)), m);
+  } else {
+    const nm = head(callees);
+    const fl = (mapp(lmap) ? (lmap.get(nm) ?? null) : null);
+    const file = (pairp(fl) ? head(fl) : 1n);
+    const line = (pairp(fl) ? tail(fl) : 1n);
+    const die = xaDwJoin([xaDwU8(10n), xaDwCstr(nm), xaDwUleb(file), xaDwUleb(line), xaDwU8(1n)]);
+    return xaDwAbstractSubs(tail(callees), lmap, al_wrap((off + al_len(die))), cons(die, parts), mapPut(m, nm, off));
+  }
+}
+
+/** DIEs of the parameter entries `ps` (`(name . loclist-offset-or-nil)`), typed by `ty-val`. */
+function xaDwParamDies(ps, tyVal, acc) {
   if ((ps === null)) {
     return xaDwJoin(reverse(acc));
   } else {
     const p = head(ps);
-    return xaDwParamDies(tail(ps), ty, cons(
+    return xaDwParamDies(tail(ps), tyVal, cons(
       (
         (tail(p) === null)
-          ? xaDwJoin([xaDwU8(6n), xaDwCstr(head(p)), xaDwU32(ty)])
-          : xaDwJoin([xaDwU8(5n), xaDwCstr(head(p)), xaDwU32(ty), xaDwU32(tail(p))])
+          ? xaDwJoin([xaDwU8(6n), xaDwCstr(head(p)), xaDwU32(tyVal)])
+          : xaDwJoin([xaDwU8(5n), xaDwCstr(head(p)), xaDwU32(tyVal), xaDwU32(tail(p))])
       ),
       acc
     ));
   }
 }
 
-/** DIE bytes of one function record. */
+/**
+ * DIEs of local variable entries `vs` (`#(nm file line vty loc-off expr-or-nil block-p saddr eaddr)`),
+ * wrapping shadowed inner bindings in `DW_TAG_lexical_block` (abbrev 13).
+ */
+function xaDwVarDies(vs, tyMap, acc) {
+  if ((vs === null)) {
+    return xaDwJoin(reverse(acc));
+  } else {
+    const v = head(vs);
+    const ty0 = (tyMap.get(al_at(v, 3n)) ?? null);
+    const ty = (numberp(ty0) ? ty0 : (tyMap.get("val") ?? null));
+    const file = ((al_at(v, 1n) > 0n) ? al_at(v, 1n) : 1n);
+    const line = ((al_at(v, 2n) > 0n) ? al_at(v, 2n) : 1n);
+    const expr = al_at(v, 5n);
+    const vdie = (
+      stringp(expr)
+        ? xaDwJoin([
+          xaDwU8(9n),
+          xaDwCstr(al_at(v, 0n)),
+          xaDwUleb(file),
+          xaDwUleb(line),
+          xaDwU32(ty),
+          xaDwUleb(al_len(expr)),
+          expr
+        ])
+        : xaDwJoin([
+          xaDwU8(8n),
+          xaDwCstr(al_at(v, 0n)),
+          xaDwUleb(file),
+          xaDwUleb(line),
+          xaDwU32(ty),
+          xaDwU32(al_at(v, 4n))
+        ])
+    );
+    const die = (
+      ((al_len(v) > 8n) && al_truthy(al_at(v, 6n)))
+        ? xaDwJoin([
+          xaDwU8(13n),
+          xaDwU64(al_at(v, 7n)),
+          xaDwU32(al_wrap((al_at(v, 8n) - al_at(v, 7n)))),
+          vdie,
+          xaDwU8(0n)
+        ])
+        : vdie
+    );
+    return xaDwVarDies(tail(vs), tyMap, cons(die, acc));
+  }
+}
+
+/** Mutual helper for nested `DW_TAG_inlined_subroutine` children. */
+function xaDwInlDiesKids(kids, absMap) {
+  return xaDwInlDies(kids, absMap, null);
+}
+
+/** DIEs of `DW_TAG_inlined_subroutine` nodes `#(callee call-file call-line lo hi kids)`. */
+function xaDwInlDies(nodes, absMap, acc) {
+  if ((nodes === null)) {
+    return xaDwJoin(reverse(acc));
+  } else {
+    const nd = head(nodes);
+    const aoff = (absMap.get(al_at(nd, 0n)) ?? null);
+    const kids = al_at(nd, 5n);
+    const cf = ((al_at(nd, 1n) > 0n) ? al_at(nd, 1n) : 1n);
+    const cl = ((al_at(nd, 2n) > 0n) ? al_at(nd, 2n) : 1n);
+    const lo = al_at(nd, 3n);
+    const hi = al_at(nd, 4n);
+    if (((!numberp(aoff)) || (lo >= hi))) {
+      return xaDwInlDies(tail(nodes), absMap, acc);
+    } else {
+      return xaDwInlDies(tail(nodes), absMap, cons(
+        (
+          (kids === null)
+            ? xaDwJoin([xaDwU8(11n), xaDwU32(aoff), xaDwU64(lo), xaDwU32(al_wrap((hi - lo))), xaDwUleb(cf), xaDwUleb(cl)])
+            : xaDwJoin([
+              xaDwU8(12n),
+              xaDwU32(aoff),
+              xaDwU64(lo),
+              xaDwU32(al_wrap((hi - lo))),
+              xaDwUleb(cf),
+              xaDwUleb(cl),
+              xaDwInlDiesKids(kids, absMap),
+              xaDwU8(0n)
+            ])
+        ),
+        acc
+      ));
+    }
+  }
+}
+
+/** DIE bytes of one function record without children. */
 function xaDwSubprogramDie(f) {
   if ((al_at(f, 5n) > 0n)) {
     return xaDwJoin([
@@ -1457,8 +1699,56 @@ function xaDwSubprogramDie(f) {
   }
 }
 
-/** DIE of a function record with a line and parameters `ps`, typed by the DIE at CU offset `ty`. */
-function xaDwSubprogramDieParams(f, ps, ty) {
+/** Collect top-level `(lo . hi)` PC intervals of inline nodes `inls`. */
+function xaDwInlRanges(inls, acc) {
+  if ((inls === null)) {
+    return acc;
+  } else {
+    const nd = head(inls);
+    return xaDwInlRanges(tail(inls), cons(cons(al_at(nd, 3n), al_at(nd, 4n)), acc));
+  }
+}
+
+/** True when `[s, e)` overlaps any `(lo . hi)` interval in `rs`. */
+function xaDwRangeOverlapsP(s, e, rs) {
+  if ((rs === null)) {
+    return null;
+  } else if (((s < tail(head(rs))) && (e > head(head(rs))))) {
+    return true;
+  } else {
+    return xaDwRangeOverlapsP(s, e, tail(rs));
+  }
+}
+
+/**
+ * Clear `block-p` on any shadowed local variable whose `[saddr, eaddr)` overlaps an inline range or an earlier
+ * lexical block in the same subprogram so sibling DWARF scope ranges are strictly disjoint.
+ */
+function xaDwFilterVarBlocks(vs, used, acc) {
+  if ((vs === null)) {
+    return reverse(acc);
+  } else {
+    const v = head(vs);
+    if (((al_len(v) > 8n) && al_truthy(al_at(v, 6n)))) {
+      const s = al_at(v, 7n);
+      const e = al_at(v, 8n);
+      if (al_truthy(xaDwRangeOverlapsP(s, e, used))) {
+        return xaDwFilterVarBlocks(tail(vs), used, cons(
+          [al_at(v, 0n), al_at(v, 1n), al_at(v, 2n), al_at(v, 3n), al_at(v, 4n), al_at(v, 5n), null, s, e],
+          acc
+        ));
+      } else {
+        return xaDwFilterVarBlocks(tail(vs), cons(cons(s, e), used), cons(v, acc));
+      }
+    } else {
+      return xaDwFilterVarBlocks(tail(vs), used, cons(v, acc));
+    }
+  }
+}
+
+/** DIE of a function record with children (`ps` parameters, `vs` local variables, `inls` inlined subroutines). */
+function xaDwSubprogramDieKids(f, ps, vs, inls, tyMap, absMap) {
+  const vs1 = ((vs === null) ? null : xaDwFilterVarBlocks(vs, xaDwInlRanges(inls, null), null));
   return xaDwJoin([
     xaDwU8(4n),
     xaDwCstr(al_at(f, 2n)),
@@ -1466,31 +1756,41 @@ function xaDwSubprogramDieParams(f, ps, ty) {
     xaDwUleb(al_at(f, 5n)),
     xaDwU64(al_at(f, 0n)),
     xaDwU32(al_wrap((al_at(f, 1n) - al_at(f, 0n)))),
-    xaDwParamDies(ps, ty, null),
+    xaDwU8(1n),
+    xaDwU8(156n),
+    ((ps === null) ? "" : xaDwParamDies(ps, (tyMap.get("val") ?? null), null)),
+    ((vs1 === null) ? "" : xaDwVarDies(vs1, tyMap, null)),
+    ((inls === null) ? "" : xaDwInlDies(inls, absMap, null)),
     xaDwU8(0n)
   ]);
 }
 
-/**
- * DIE byte strings of the function records, in order; `pm` maps a record start to its parameter entries (nil when
- * the CU has no parameter information).
- */
-function xaDwSubprogramDies(fs, pm, ty, acc) {
+/** DIE byte strings of the function records, in order; `pm`/`vm`/`inlm` map record start to params/vars/inlines. */
+function xaDwSubprogramDies(fs, pm, vm, inlm, tyMap, absMap, acc) {
   if ((fs === null)) {
     return reverse(acc);
   } else {
     const f = head(fs);
-    const ps = ((al_truthy(pm) && (al_at(f, 5n) > 0n)) ? (pm.get(al_at(f, 0n)) ?? null) : null);
-    return xaDwSubprogramDies(tail(fs), pm, ty, cons(((ps === null) ? xaDwSubprogramDie(f) : xaDwSubprogramDieParams(f, ps, ty)), acc));
+    const hasLine = al_bool((al_at(f, 5n) > 0n));
+    const ps = ((al_truthy(hasLine) && mapp(pm)) ? (pm.get(al_at(f, 0n)) ?? null) : null);
+    const vs = ((al_truthy(hasLine) && mapp(vm)) ? (vm.get(al_at(f, 0n)) ?? null) : null);
+    const inls = ((al_truthy(hasLine) && mapp(inlm)) ? (inlm.get(al_at(f, 0n)) ?? null) : null);
+    return xaDwSubprogramDies(tail(fs), pm, vm, inlm, tyMap, absMap, cons(
+      (
+        ((ps === null) && (vs === null) && (inls === null))
+          ? xaDwSubprogramDie(f)
+          : xaDwSubprogramDieKids(f, ps, vs, inls, tyMap, absMap)
+      ),
+      acc
+    ));
   }
 }
 
 /**
- * One compile unit of `.debug_info`: header (version 4, abbrev offset 0, 8-byte addresses), the CU DIE (its range
- * list at `ranges-off`, its line program at `line-off`), the `aln_value` base type when parameter map `pm` is given,
- * and the subprograms of `fs`.
+ * One compile unit of `.debug_info`: header (version 4, abbrev offset 0, 8-byte addresses), the CU DIE, optional
+ * base types and abstract inlined subprograms when `extra` (`#(pm vm inlm lmap)`) is given, and the subprograms.
  */
-function xaDwCuInfo(fs, name, compDir, rangesOff, lineOff, pm) {
+function xaDwCuInfo(fs, name, compDir, rangesOff, lineOff, extra) {
   const cu = xaDwJoin([
     xaDwU8(1n),
     xaDwCstr(xaDwProducer()),
@@ -1501,9 +1801,26 @@ function xaDwCuInfo(fs, name, compDir, rangesOff, lineOff, pm) {
     xaDwU32(rangesOff),
     xaDwU32(lineOff)
   ]);
-  const ty = al_wrap((11n + al_len(cu)));
-  const bt = ((pm === null) ? null : [xaDwBaseTypeDie()]);
-  const body = xaDwJoin(cons(cu, append(bt, append(xaDwSubprogramDies(fs, pm, ty, null), [xaDwU8(0n)]))));
+  const pm = (vecp(extra) ? al_at(extra, 0n) : null);
+  const vm = (vecp(extra) ? al_at(extra, 1n) : null);
+  const inlm = (vecp(extra) ? al_at(extra, 2n) : null);
+  const lmap = (vecp(extra) ? al_at(extra, 3n) : null);
+  const off0 = al_wrap((11n + al_len(cu)));
+  const needBt = ((mapp(pm) && al_bool((al_len(pm) > 0n))) || (mapp(vm) && al_bool((al_len(vm) > 0n))));
+  const bt = (al_truthy(needBt) ? xaDwBaseTypes(off0) : cons("", new Map()));
+  const off1 = al_wrap((off0 + al_len(head(bt))));
+  const callees = (
+    (mapp(inlm) && (al_len(inlm) > 0n))
+      ? xaDwAllInlCallees(mapKeys(inlm), inlm, new Map(), null)
+      : null
+  );
+  const ab = (
+    (callees === null)
+      ? cons("", new Map())
+      : xaDwAbstractSubs(callees, lmap, off1, null, new Map())
+  );
+  const subs = xaDwSubprogramDies(fs, pm, vm, inlm, tail(bt), tail(ab), null);
+  const body = xaDwJoin(cons(cu, cons(head(bt), cons(head(ab), append(subs, [xaDwU8(0n)])))));
   const hdr = xaDwJoin([xaDwU16(4n), xaDwU32(0n), xaDwU8(8n)]);
   return xaDwJoin([xaDwU32(al_wrap((al_len(hdr) + al_len(body)))), hdr, body]);
 }
@@ -1652,24 +1969,24 @@ function xaDwLine(fs, paths, ss) {
 }
 
 /**
- * The DWARF sections for the program CU (records `ufs`, statement rows `uss`, parameter information `upar` =
- * `(start->entries . debug-loc)` or nil, displayed sources `usrcs`, directory `comp-dir`) and the runtime CU (records
- * `rfs`, displayed sources `rsrcs`, directory `rt-comp-dir`): `#(info line ranges aranges loc)`.
+ * The DWARF sections for the program CU (records `ufs`, statement rows `uss`, extra `#(pm vm inlm lmap loc-bytes)`
+ * or nil, displayed sources `usrcs`, directory `comp-dir`) and the runtime CU (records `rfs`, displayed sources
+ * `rsrcs`, directory `rt-comp-dir`): `#(info line ranges aranges loc)`.
  */
-function xaDwDebugSections(ufs, uss, upar, usrcs, rfs, rsrcs, compDir, rtCompDir) {
+function xaDwDebugSections(ufs, uss, uext, usrcs, rfs, rsrcs, compDir, rtCompDir) {
   const l1 = xaDwLine(ufs, usrcs, uss);
   const l2 = xaDwLine(rfs, rsrcs, null);
   const uRuns = xaDwRuns(ufs, 0n, null, null);
   const rRuns = xaDwRuns(rfs, 0n, null, null);
   const rg1 = xaDwRanges(uRuns, null);
-  const i1 = xaDwCuInfo(ufs, ((usrcs === null) ? "<unknown>" : head(usrcs)), compDir, 0n, 0n, ((upar === null) ? null : head(upar)));
+  const i1 = xaDwCuInfo(ufs, ((usrcs === null) ? "<unknown>" : head(usrcs)), compDir, 0n, 0n, uext);
   const i2 = xaDwCuInfo(rfs, "<alien-runtime>", rtCompDir, al_len(rg1), al_len(l1), null);
   return [
     (i1 + i2),
     (l1 + l2),
     (rg1 + xaDwRanges(rRuns, null)),
     (xaDwAranges(uRuns, 0n) + xaDwAranges(rRuns, al_len(i1))),
-    ((upar === null) ? "" : tail(upar))
+    (vecp(uext) ? al_at(uext, 4n) : "")
   ];
 }
 
@@ -1867,8 +2184,8 @@ function xaDwFlatten(chunks, blk, nblk, done) {
 
 /**
  * ELF finisher of every M4b x86-64 codegen path: an ordinary build gets `xa-stream-finish-elf-opts` unchanged; a
- * module flagged `:dbg` gets `#(xa-dwarf-capture layout funs)` instead, carrying the finisher's layout and the
- * module's function table up to `xa-compile-air-m4b-elf-dbg`.
+ * module flagged `:dbg` gets `#(xa-dwarf-capture layout funs ftypes dbg-ctx)` instead, carrying the finisher's
+ * layout, function table, type table, and `:dbg` metadata up to `xa-compile-air-m4b-elf-dbg`.
  */
 function xaDwarfFinishElf(cmod, sst, rtdata, udata, noteDesc) {
   if ((xaCmodXcmdbg(cmod) === null)) {
@@ -1885,7 +2202,8 @@ function xaDwarfFinishElf(cmod, sst, rtdata, udata, noteDesc) {
         } else {
           return null;
         }
-      })()
+      })(),
+      xaCmodXcmdbg(cmod)
     ];
   }
 }
@@ -1971,17 +2289,35 @@ function xaDwarfElfFromCapture(cap, dbg, a64) {
   const frames = xaDwcDebugFrame(al_sub(img, codeoff, al_at(parts, 2n)), lo, xaDwCfiFuncs(fs, lo, null), a64);
   const disp = xaDwDisplay(dbg);
   const ufs = xaDwFilterUser(fs, true, null);
-  const dw = xaDwDebugSections(ufs, xaDwsLabelRows(tbl, lo, hi), xaDwlCuParams(
+  const dctx = ((al_len(cap) > 4n) ? al_at(cap, 4n) : null);
+  const inlMap = (
+    (vecp(dctx) && (al_len(dctx) > 3n) && vecp(al_at(dctx, 3n)))
+      ? al_at(al_at(dctx, 3n), 1n)
+      : null
+  );
+  const fnLocs = ((vecp(dctx) && (al_len(dctx) > 4n)) ? al_at(dctx, 4n) : null);
+  const vstarts = xaDwsVarStarts(mapKeys(tbl), tbl, lo, hi, new Map());
+  const jts = xaDwlJtAddrs(mapKeys(tbl), tbl, lo, hi, null);
+  const inlm = xaDwsInlineSpans(tbl, inlMap, ufs, lo, hi);
+  const va = xaDwlCuAll(
     ufs,
     funs,
     ((al_len(cap) > 3n) ? al_at(cap, 3n) : null),
     img,
     4194304n,
+    fnLocs,
+    vstarts,
+    jts,
+    a64,
+    null,
+    new Map(),
     new Map(),
     0n,
     null,
-    a64
-  ), al_at(disp, 1n), xaDwFilterUser(fs, null, null), append(al_at(disp, 3n), ["<alien-runtime>"]), al_at(disp, 0n), al_at(disp, 2n));
+    null
+  );
+  const uext = [al_at(va, 0n), al_at(va, 1n), inlm, al_at(sc, 0n), al_at(va, 2n)];
+  const dw = xaDwDebugSections(ufs, xaDwsLabelRows(tbl, lo, hi), uext, al_at(disp, 1n), xaDwFilterUser(fs, null, null), append(al_at(disp, 3n), ["<alien-runtime>"]), al_at(disp, 0n), al_at(disp, 2n));
   const lay = [
     codeoff,
     al_at(parts, 2n),

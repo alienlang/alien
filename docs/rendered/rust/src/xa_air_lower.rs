@@ -3642,7 +3642,8 @@ pub fn xa_air_l_lookup_var(vh: Val, st: Val) -> Val {
 /// Bind a lexical variable in the environment, allocating a threaded `(mut key)` slot when the name is
 /// mutated by `__xa_setq`.
 pub fn xa_air_l_bind_lex(nm: Val, ssa_var: Val, env: Val, st0: Val) -> Val {
-    let st = (if xa_air_l_st_fbip(st0).is_none() { st0 } else { xa_air_l_uniq_bind(st0, nm, ssa_var) });
+    let st_d = (if xa_air_l_st_dbg(st0).is_none() { st0 } else { xa_dws_l_record_local(st0, nm, ssa_var) });
+    let st = (if xa_air_l_st_fbip(st_d).is_none() { st_d } else { xa_air_l_uniq_bind(st_d, nm, ssa_var) });
     let sq = xa_air_l_st_setqnames(st);
     if (sq.is_none() || (xa_sb_has_p(nm, sq)).is_none()) {
         cons(xa_sb_put(nm, ssa_var, env), st)

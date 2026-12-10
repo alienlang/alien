@@ -807,7 +807,9 @@ inline std::vector<AlVal> al_pmap(const AlVal&, const AlVal&) { return {}; }
     al_sym(":quos"),
     nullptr,
     al_sym(":data"),
-    nullptr
+    nullptr,
+    al_sym(":dbg"),
+    xa_dws_dbg_worker(xa_cmod_xcmdbg(mod1b), base_id)
   );
   const auto target = xa_air_ra_target_x64();
   const auto res = xa_air_par_compile_chunk_loop(
@@ -841,7 +843,8 @@ inline std::vector<AlVal> al_pmap(const AlVal&, const AlVal&) { return {}; }
     xa_cmod_xcmstrord(mf),
     xa_cmod_xcmbigord(mf),
     xa_cmod_xcmquos(mf),
-    xa_cmod_xcmdata(mf)
+    xa_cmod_xcmdata(mf),
+    xa_cmod_xcmdbg(mf)
   );
 }
 
@@ -3693,7 +3696,12 @@ inline std::vector<AlVal> al_pmap(const AlVal&, const AlVal&) { return {}; }
     al_sym(":quos"),
     xa_append_fast(al_nth(int64_t{9}, cres), xa_cmod_xcmquos(mod)),
     al_sym(":data"),
-    xa_append_fast(al_nth(int64_t{10}, cres), xa_cmod_xcmdata(mod))
+    xa_append_fast(al_nth(int64_t{10}, cres), xa_cmod_xcmdata(mod)),
+    al_sym(":dbg"),
+    xa_dws_merge_dbg(
+      xa_cmod_xcmdbg(mod),
+      al_if((xa_list_len(cres) > int64_t{11}), [&]() { return al_nth(int64_t{11}, cres); }, [&]() { return nullptr; })
+    )
   );
 }
 

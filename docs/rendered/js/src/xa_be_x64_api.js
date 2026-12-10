@@ -2679,7 +2679,18 @@ function xaBeX64EmitFnBodySvTd(airLFn, raRes, locMap, vmap, fr, fnLblMap, dataMa
   const fxRes = xaBeX64FixExtJcc(head(swRes), fr, tail(swRes), al_bool((!(al_eq(irRcs, irPeep)))));
   const irDead = xaBeX64DropDeadBlks(head(fxRes), null);
   const irClean = (al_truthy(isrP) ? irDead : xaBeX64CompactRawFrame(irDead, airLFn, fr, noguardP, hasFpGet));
-  return cons(xaDwsX64Label(xaBeX64GuardSink(irClean, tail(fxRes)), dbgM, fnLbl), xaDwsX64Reset(tail(fxRes)));
+  return xaDwsX64FinishFn(
+    xaBeX64GuardSink(irClean, tail(fxRes)),
+    dbgM,
+    fnLbl,
+    airLFn,
+    locMap,
+    vmap,
+    fr,
+    al_bool((!(al_eq(irRcs, irPeep)))),
+    al_bool((!(al_eq(irClean, irDead)))),
+    tail(fxRes)
+  );
 }
 
 /** Emit prologue, entry parameter setup, and lowered hot+cold blocks into one x86-64 IR instruction list with optional `sv-m`. */

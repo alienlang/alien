@@ -2992,14 +2992,7 @@ func xaAirOptHInlineCloneInsts(_ cinsts: Any?, _ i: Any?, _ n: Any?, _ callSrc: 
         let cnt1 = nth(3, dr)
         let sub1 = nth(4, dr)
         let nfacts = xaAirOptHInlineRenameFacts(cfacts, sub1, nil)
-        let csrc = ({
-            let s = xaAirInstSrc(cins)
-            if s == nil {
-                return callSrc
-            } else {
-                return s
-            }
-        }())
+        let csrc = xaDwsInlMerge(xaAirInstSrc(cins), callSrc)
         let nins = xaAirMkInst(ndsts, op, nargs, nfacts, csrc, xaAirInstAttrs(cins))
         return xaAirOptHInlineCloneInsts(cinsts, i + 1, n, callSrc, u1, vt1, cnt1, sub1, (nins, acc))
     }
@@ -3165,14 +3158,7 @@ func xaAirOptHInlineRewriteTermOps(_ ops: Any?, _ inlSubst: Any?, _ bnameMap: An
 func xaAirOptHInlineCloneTerm(_ term: Any?, _ postBname: Any?, _ callSrc: Any?, _ inlSubst: Any?, _ bnameMap: Any?) -> Any? {
     let opstr = String(xaAirTermOp(term))
     let targs = xaAirTermArgs(term)
-    let tsrc = ({
-        let s = xaAirTermSrc(term)
-        if s == nil {
-            return callSrc
-        } else {
-            return s
-        }
-    }())
+    let tsrc = xaDwsInlMerge(xaAirTermSrc(term), callSrc)
     if opstr == "ret" {
         let srets = xaAirOptHInlineSubstOps(targs, inlSubst, nil)
         return xaAirMkTerm("jump", [["blk-ref", postBname, srets]], tsrc, nil)
@@ -3218,14 +3204,7 @@ func xaAirOptHInlineTcFreshDsts(_ frets: Any?, _ i: Any?, _ n: Any?, _ usedNames
 func xaAirOptHInlineCloneTermTc(_ term: Any?, _ postBname: Any?, _ callSrc: Any?, _ inlSubst: Any?, _ bnameMap: Any?, _ frets: Any?, _ usedNames: Any?, _ curVt: Any?, _ cnt: Any?) -> Any? {
     let opstr = String(xaAirTermOp(term))
     let targs = xaAirTermArgs(term)
-    let tsrc = ({
-        let s = xaAirTermSrc(term)
-        if s == nil {
-            return callSrc
-        } else {
-            return s
-        }
-    }())
+    let tsrc = xaDwsInlMerge(xaAirTermSrc(term), callSrc)
     if opstr == "ret" {
         let srets = xaAirOptHInlineSubstOps(targs, inlSubst, nil)
         return [xaAirMkTerm("jump", [["blk-ref", postBname, srets]], tsrc, nil), nil, usedNames, curVt, cnt]
@@ -3729,12 +3708,13 @@ func xaAirOptHInlineInsts(_ insts: Any?, _ i: Any?, _ n: Any?, _ callerName: Any
                 let cni = Int64(cinsts.count)
                 let retArgs = xaAirTermArgs(xaAirBlkTerm(cblk0))
                 let csrc = xaAirInstSrc(ins)
+                let isrc = xaDwsInlCtx(csrc, xaAirFnName(callee), [curBid, i, cnt])
                 let bp = xaAirOptHInlineBindParams(cparams, cargs, csrc, usedNames, curVt, cnt, [:], acc, 0)
                 let cl = xaAirOptHInlineCloneInsts(
                     cinsts,
                     0,
                     cni,
-                    csrc,
+                    isrc,
                     nth(0, bp),
                     nth(1, bp),
                     nth(2, bp),
@@ -3798,7 +3778,7 @@ func xaAirOptHInlineInsts(_ insts: Any?, _ i: Any?, _ n: Any?, _ callerName: Any
                     cblocks,
                     bnameMap,
                     postBn,
-                    csrc,
+                    xaDwsInlCtx(csrc, xaAirFnName(callee), [curBid, i, cnt]),
                     xaAirFnRets(callee),
                     u1,
                     vt1,

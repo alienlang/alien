@@ -4745,7 +4745,15 @@ export function xaObjChunksStr(xs: unknown): unknown {
 
 /** Return true when label string starts with '.' (compiler-internal basic-block label). */
 export function xaObjDotLblP(s: unknown): unknown {
-  return (stringp(s) && (al_bool((al_len(s) > 0n)) && al_bool((al_at(s, 0n) === 46n))));
+  return (
+    stringp(s)
+      ? (
+        (al_len(s) > 0n)
+          ? ((al_at(s, 0n) === 46n) ? true : ((al_len(s) >= 5n) ? stringEqAt(s, 0n, "xdbg_") : null))
+          : null
+      )
+      : null
+  );
 }
 
 /**

@@ -1,4 +1,4 @@
-// [Alien pure view (rust) | 131 fns, 0 structs | 5 effectful]
+// [Alien pure view (rust) | 142 fns, 0 structs | 5 effectful]
 fn cons<A, B, A0: Into<A>, B0: Into<B>>(a: A0, b: B0) -> (A, B) { (a.into(), b.into()) }
 fn concat(a: impl AsRef<str>, b: impl AsRef<str>) -> String { format!("{}{}", a.as_ref(), b.as_ref()) }
 // Alien semantics helpers used below
@@ -573,8 +573,11 @@ pub fn xa_dw_fn_label_p(lbl: Val) -> Val {
                 (
                     (!(al_truthy(&(xa_dw_prefix_p(lbl, "xjta_"))))) &&
                     (
-                        (!(al_truthy(&(xa_dw_prefix_p(lbl, "xjtd_"))))) &&
-                        (!(al_truthy(&(xa_dw_prefix_p(lbl, "xdbg_")))))
+                        (!(al_truthy(&(xa_dw_prefix_p(lbl, "xjtb_"))))) &&
+                        (
+                            (!(al_truthy(&(xa_dw_prefix_p(lbl, "xjtd_"))))) &&
+                            (!(al_truthy(&(xa_dw_prefix_p(lbl, "xdbg_")))))
+                        )
                     )
                 )
             )
@@ -1247,9 +1250,11 @@ pub fn xa_dw_lang() -> Val {
     32768
 }
 
-/// The abbreviation table: 1 compile unit, 2 subprogram with declaration file/line, 3 subprogram without, 4
-/// subprogram with declaration and parameter children, 5 parameter with a location list, 6 parameter without a
-/// location, 7 base type.
+/// The abbreviation table:
+/// 1 CU, 2 subprogram (decl, no kids), 3 subprogram (no decl, no kids), 4 subprogram (decl, frame_base, kids),
+/// 5 formal_parameter (loclist), 6 formal_parameter (no loc), 7 base_type,
+/// 8 variable (loclist), 9 variable (exprloc), 10 abstract subprogram (DW_INL_inlined),
+/// 11 inlined_subroutine (no kids), 12 inlined_subroutine (with kids), 13 lexical_block (with kids).
 pub fn xa_dw_abbrev() -> Val {
     xa_dwc_bytes(
         reverse(
@@ -1312,6 +1317,8 @@ pub fn xa_dw_abbrev() -> Val {
                 1,
                 18,
                 6,
+                64,
+                24,
                 0,
                 0,
                 5,
@@ -1345,36 +1352,274 @@ pub fn xa_dw_abbrev() -> Val {
                 11,
                 0,
                 0,
+                8,
+                52,
+                0,
+                3,
+                8,
+                58,
+                15,
+                59,
+                15,
+                73,
+                19,
+                2,
+                23,
+                0,
+                0,
+                9,
+                52,
+                0,
+                3,
+                8,
+                58,
+                15,
+                59,
+                15,
+                73,
+                19,
+                2,
+                24,
+                0,
+                0,
+                10,
+                46,
+                0,
+                3,
+                8,
+                58,
+                15,
+                59,
+                15,
+                32,
+                11,
+                0,
+                0,
+                11,
+                29,
+                0,
+                49,
+                19,
+                17,
+                1,
+                18,
+                6,
+                88,
+                15,
+                89,
+                15,
+                0,
+                0,
+                12,
+                29,
+                1,
+                49,
+                19,
+                17,
+                1,
+                18,
+                6,
+                88,
+                15,
+                89,
+                15,
+                0,
+                0,
+                13,
+                11,
+                1,
+                17,
+                1,
+                18,
+                6,
+                0,
+                0,
                 0
             ]
         )
     )
 }
 
-/// DIE of the `aln_value` base type every parameter has: a signed 64-bit word (the location expressions untag
-/// fixnums).
-pub fn xa_dw_base_type_die() -> Val {
-    xa_dw_join(vec![xa_dw_u8(7), xa_dw_cstr("aln_value"), xa_dw_u8(5), xa_dw_u8(8)])
+/// DIE of one DWARF 4 base type (`DW_TAG_base_type`, abbrev 7).
+pub fn xa_dw_one_base_type(name: Val, enc: Val, sz: Val) -> Val {
+    xa_dw_join(vec![xa_dw_u8(7), xa_dw_cstr(name), xa_dw_u8(enc), xa_dw_u8(sz)])
 }
 
-/// DIEs of the parameter entries `ps` (`(name . loclist-offset-or-nil)`), typed by the DIE at CU offset `ty`.
-pub fn xa_dw_param_dies(ps: Val, ty: Val, acc: Val) -> Val {
+/// Emit the four Alien DWARF base types (`aln_value`, `i64`, `f64`, `b1`) starting at CU offset `off`:
+/// returns `(bytes . type-key->cu-offset-map)`.
+pub fn xa_dw_base_types(off: Val) -> Val {
+    let b_val = xa_dw_one_base_type("aln_value", 5, 8);
+    let o_i64 = al_wrap((off + b_val.len()));
+    let b_i64 = xa_dw_one_base_type("i64", 5, 8);
+    let o_f64 = al_wrap((o_i64 + b_i64.len()));
+    let b_f64 = xa_dw_one_base_type("f64", 4, 8);
+    let o_b1 = al_wrap((o_f64 + b_f64.len()));
+    let b_b1 = xa_dw_one_base_type("b1", 2, 1);
+    let tm = map_put(map_put(map_put(map_put(HashMap::new(), "val", off), "i64", o_i64), "f64", o_f64), "b1", o_b1);
+    cons(xa_dw_join(vec![b_val, b_i64, b_f64, b_b1]), tm)
+}
+
+/// Collect all distinct callee names from an inline node list (using mutual helper for nested children).
+pub fn xa_dw_collect_inl_callees_kids(kids: Val, seen: Val, acc: Val) -> Val {
+    if kids.is_none() {
+        cons(seen, acc)
+    } else {
+        xa_dw_collect_inl_callees(kids, seen, acc)
+    }
+}
+
+/// Collect all distinct callee names referenced by inline span nodes `nodes`.
+pub fn xa_dw_collect_inl_callees(nodes: Val, seen: Val, acc: Val) -> Val {
+    if nodes.is_none() {
+        cons(seen, acc)
+    } else {
+        let nd = head(nodes);
+        let nm = al_at(nd, 0);
+        let s1 = (if seen.contains_key(nm) { seen } else { map_put(seen, nm, true) });
+        let a1 = (if seen.contains_key(nm) { acc } else { cons(nm, acc) });
+        let kr = xa_dw_collect_inl_callees_kids(al_at(nd, 5), s1, a1);
+        xa_dw_collect_inl_callees(tail(nodes), head(kr), tail(kr))
+    }
+}
+
+/// Collect all distinct callee names across all functions in `inl-spans` (`fn-start -> node-list`).
+pub fn xa_dw_all_inl_callees(ks: Val, inl_spans: Val, seen: Val, acc: Val) -> Val {
+    if ks.is_none() {
+        reverse(acc)
+    } else {
+        let r = xa_dw_collect_inl_callees(inl_spans.get(head(ks)), seen, acc);
+        xa_dw_all_inl_callees(tail(ks), inl_spans, head(r), tail(r))
+    }
+}
+
+/// Emit abstract `DW_TAG_subprogram` DIEs (abbrev 10, `DW_INL_inlined`) for `callees` starting at CU offset `off`:
+/// returns `(bytes . callee-name->cu-offset-map)`.
+pub fn xa_dw_abstract_subs(callees: Val, lmap: Val, off: Val, parts: Val, m: Val) -> Val {
+    if callees.is_none() {
+        cons(xa_dw_join(reverse(parts)), m)
+    } else {
+        let nm = head(callees);
+        let fl = (if mapp(lmap) { lmap.get(nm) } else { None });
+        let file = (if pairp(fl) { head(fl) } else { 1 });
+        let line = (if pairp(fl) { tail(fl) } else { 1 });
+        let die = xa_dw_join(vec![xa_dw_u8(10), xa_dw_cstr(nm), xa_dw_uleb(file), xa_dw_uleb(line), xa_dw_u8(1)]);
+        xa_dw_abstract_subs(tail(callees), lmap, al_wrap((off + die.len())), cons(die, parts), map_put(m, nm, off))
+    }
+}
+
+/// DIEs of the parameter entries `ps` (`(name . loclist-offset-or-nil)`), typed by `ty-val`.
+pub fn xa_dw_param_dies(ps: Val, ty_val: Val, acc: Val) -> Val {
     if ps.is_none() {
         xa_dw_join(reverse(acc))
     } else {
         let p = head(ps);
-        xa_dw_param_dies(tail(ps), ty, cons(
+        xa_dw_param_dies(tail(ps), ty_val, cons(
             if tail(p).is_none() {
-                xa_dw_join(vec![xa_dw_u8(6), xa_dw_cstr(head(p)), xa_dw_u32(ty)])
+                xa_dw_join(vec![xa_dw_u8(6), xa_dw_cstr(head(p)), xa_dw_u32(ty_val)])
             } else {
-                xa_dw_join(vec![xa_dw_u8(5), xa_dw_cstr(head(p)), xa_dw_u32(ty), xa_dw_u32(tail(p))])
+                xa_dw_join(vec![xa_dw_u8(5), xa_dw_cstr(head(p)), xa_dw_u32(ty_val), xa_dw_u32(tail(p))])
             },
             acc
         ))
     }
 }
 
-/// DIE bytes of one function record.
+/// DIEs of local variable entries `vs` (`#(nm file line vty loc-off expr-or-nil block-p saddr eaddr)`),
+/// wrapping shadowed inner bindings in `DW_TAG_lexical_block` (abbrev 13).
+pub fn xa_dw_var_dies(vs: Val, ty_map: Val, acc: Val) -> Val {
+    if vs.is_none() {
+        xa_dw_join(reverse(acc))
+    } else {
+        let v = head(vs);
+        let ty0 = ty_map.get(al_at(v, 3));
+        let ty = (if numberp(ty0) { ty0 } else { ty_map.get("val") });
+        let file = (if (al_at(v, 1) > 0) { al_at(v, 1) } else { 1 });
+        let line = (if (al_at(v, 2) > 0) { al_at(v, 2) } else { 1 });
+        let expr = al_at(v, 5);
+        let vdie = if stringp(expr) {
+            xa_dw_join(vec![
+                xa_dw_u8(9),
+                xa_dw_cstr(al_at(v, 0)),
+                xa_dw_uleb(file),
+                xa_dw_uleb(line),
+                xa_dw_u32(ty),
+                xa_dw_uleb(expr.len()),
+                expr
+            ])
+        } else {
+            xa_dw_join(vec![
+                xa_dw_u8(8),
+                xa_dw_cstr(al_at(v, 0)),
+                xa_dw_uleb(file),
+                xa_dw_uleb(line),
+                xa_dw_u32(ty),
+                xa_dw_u32(al_at(v, 4))
+            ])
+        };
+        let die = if ((v.len() > 8) && al_truthy(&(al_at(v, 6)))) {
+            xa_dw_join(vec![
+                xa_dw_u8(13),
+                xa_dw_u64(al_at(v, 7)),
+                xa_dw_u32(al_wrap((al_at(v, 8) - al_at(v, 7)))),
+                vdie,
+                xa_dw_u8(0)
+            ])
+        } else {
+            vdie
+        };
+        xa_dw_var_dies(tail(vs), ty_map, cons(die, acc))
+    }
+}
+
+/// Mutual helper for nested `DW_TAG_inlined_subroutine` children.
+pub fn xa_dw_inl_dies_kids(kids: Val, abs_map: Val) -> Val {
+    xa_dw_inl_dies(kids, abs_map, None)
+}
+
+/// DIEs of `DW_TAG_inlined_subroutine` nodes `#(callee call-file call-line lo hi kids)`.
+pub fn xa_dw_inl_dies(nodes: Val, abs_map: Val, acc: Val) -> Val {
+    if nodes.is_none() {
+        xa_dw_join(reverse(acc))
+    } else {
+        let nd = head(nodes);
+        let aoff = abs_map.get(al_at(nd, 0));
+        let kids = al_at(nd, 5);
+        let cf = (if (al_at(nd, 1) > 0) { al_at(nd, 1) } else { 1 });
+        let cl = (if (al_at(nd, 2) > 0) { al_at(nd, 2) } else { 1 });
+        let lo = al_at(nd, 3);
+        let hi = al_at(nd, 4);
+        if ((!numberp(aoff)) || (lo >= hi)) {
+            xa_dw_inl_dies(tail(nodes), abs_map, acc)
+        } else {
+            xa_dw_inl_dies(tail(nodes), abs_map, cons(
+                if kids.is_none() {
+                    xa_dw_join(vec![
+                        xa_dw_u8(11),
+                        xa_dw_u32(aoff),
+                        xa_dw_u64(lo),
+                        xa_dw_u32(al_wrap((hi - lo))),
+                        xa_dw_uleb(cf),
+                        xa_dw_uleb(cl)
+                    ])
+                } else {
+                    xa_dw_join(vec![
+                        xa_dw_u8(12),
+                        xa_dw_u32(aoff),
+                        xa_dw_u64(lo),
+                        xa_dw_u32(al_wrap((hi - lo))),
+                        xa_dw_uleb(cf),
+                        xa_dw_uleb(cl),
+                        xa_dw_inl_dies_kids(kids, abs_map),
+                        xa_dw_u8(0)
+                    ])
+                },
+                acc
+            ))
+        }
+    }
+}
+
+/// DIE bytes of one function record without children.
 pub fn xa_dw_subprogram_die(f: Val) -> Val {
     if (al_at(f, 5) > 0) {
         xa_dw_join(vec![
@@ -1395,8 +1640,58 @@ pub fn xa_dw_subprogram_die(f: Val) -> Val {
     }
 }
 
-/// DIE of a function record with a line and parameters `ps`, typed by the DIE at CU offset `ty`.
-pub fn xa_dw_subprogram_die_params(f: Val, ps: Val, ty: Val) -> Val {
+/// Collect top-level `(lo . hi)` PC intervals of inline nodes `inls`.
+pub fn xa_dw_inl_ranges(inls: Val, acc: Val) -> Val {
+    if inls.is_none() {
+        acc
+    } else {
+        let nd = head(inls);
+        xa_dw_inl_ranges(tail(inls), cons(cons(al_at(nd, 3), al_at(nd, 4)), acc))
+    }
+}
+
+/// True when `[s, e)` overlaps any `(lo . hi)` interval in `rs`.
+pub fn xa_dw_range_overlaps_p(s: Val, e: Val, rs: Val) -> Val {
+    if rs.is_none() {
+        None
+    } else if ((s < tail(head(rs))) && (e > head(head(rs)))) {
+        true
+    } else {
+        xa_dw_range_overlaps_p(s, e, tail(rs))
+    }
+}
+
+/// Clear `block-p` on any shadowed local variable whose `[saddr, eaddr)` overlaps an inline range or an earlier
+/// lexical block in the same subprogram so sibling DWARF scope ranges are strictly disjoint.
+pub fn xa_dw_filter_var_blocks(vs: Val, used: Val, acc: Val) -> Val {
+    if vs.is_none() {
+        reverse(acc)
+    } else {
+        let v = head(vs);
+        if ((v.len() > 8) && al_truthy(&(al_at(v, 6)))) {
+            let s = al_at(v, 7);
+            let e = al_at(v, 8);
+            if al_truthy(&(xa_dw_range_overlaps_p(s, e, used))) {
+                xa_dw_filter_var_blocks(tail(vs), used, cons(
+                    vec![al_at(v, 0), al_at(v, 1), al_at(v, 2), al_at(v, 3), al_at(v, 4), al_at(v, 5), None, s, e],
+                    acc
+                ))
+            } else {
+                xa_dw_filter_var_blocks(tail(vs), cons(cons(s, e), used), cons(v, acc))
+            }
+        } else {
+            xa_dw_filter_var_blocks(tail(vs), used, cons(v, acc))
+        }
+    }
+}
+
+/// DIE of a function record with children (`ps` parameters, `vs` local variables, `inls` inlined subroutines).
+pub fn xa_dw_subprogram_die_kids(f: Val, ps: Val, vs: Val, inls: Val, ty_map: Val, abs_map: Val) -> Val {
+    let vs1 = if vs.is_none() {
+        None
+    } else {
+        xa_dw_filter_var_blocks(vs, xa_dw_inl_ranges(inls, None), None)
+    };
     xa_dw_join(vec![
         xa_dw_u8(4),
         xa_dw_cstr(al_at(f, 2)),
@@ -1404,30 +1699,39 @@ pub fn xa_dw_subprogram_die_params(f: Val, ps: Val, ty: Val) -> Val {
         xa_dw_uleb(al_at(f, 5)),
         xa_dw_u64(al_at(f, 0)),
         xa_dw_u32(al_wrap((al_at(f, 1) - al_at(f, 0)))),
-        xa_dw_param_dies(ps, ty, None),
+        xa_dw_u8(1),
+        xa_dw_u8(156),
+        (if ps.is_none() { "" } else { xa_dw_param_dies(ps, ty_map.get("val"), None) }),
+        (if vs1.is_none() { "" } else { xa_dw_var_dies(vs1, ty_map, None) }),
+        (if inls.is_none() { "" } else { xa_dw_inl_dies(inls, abs_map, None) }),
         xa_dw_u8(0)
     ])
 }
 
-/// DIE byte strings of the function records, in order; `pm` maps a record start to its parameter entries (nil when
-/// the CU has no parameter information).
-pub fn xa_dw_subprogram_dies(fs: Val, pm: Val, ty: Val, acc: Val) -> Val {
+/// DIE byte strings of the function records, in order; `pm`/`vm`/`inlm` map record start to params/vars/inlines.
+pub fn xa_dw_subprogram_dies(fs: Val, pm: Val, vm: Val, inlm: Val, ty_map: Val, abs_map: Val, acc: Val) -> Val {
     if fs.is_none() {
         reverse(acc)
     } else {
         let f = head(fs);
-        let ps = (if (al_truthy(&(pm)) && (al_at(f, 5) > 0)) { pm.get(al_at(f, 0)) } else { None });
-        xa_dw_subprogram_dies(tail(fs), pm, ty, cons(
-            (if ps.is_none() { xa_dw_subprogram_die(f) } else { xa_dw_subprogram_die_params(f, ps, ty) }),
+        let has_line = (al_at(f, 5) > 0);
+        let ps = (if (al_truthy(&(has_line)) && mapp(pm)) { pm.get(al_at(f, 0)) } else { None });
+        let vs = (if (al_truthy(&(has_line)) && mapp(vm)) { vm.get(al_at(f, 0)) } else { None });
+        let inls = (if (al_truthy(&(has_line)) && mapp(inlm)) { inlm.get(al_at(f, 0)) } else { None });
+        xa_dw_subprogram_dies(tail(fs), pm, vm, inlm, ty_map, abs_map, cons(
+            if (ps.is_none() && vs.is_none() && inls.is_none()) {
+                xa_dw_subprogram_die(f)
+            } else {
+                xa_dw_subprogram_die_kids(f, ps, vs, inls, ty_map, abs_map)
+            },
             acc
         ))
     }
 }
 
-/// One compile unit of `.debug_info`: header (version 4, abbrev offset 0, 8-byte addresses), the CU DIE (its range
-/// list at `ranges-off`, its line program at `line-off`), the `aln_value` base type when parameter map `pm` is given,
-/// and the subprograms of `fs`.
-pub fn xa_dw_cu_info(fs: Val, name: Val, comp_dir: Val, ranges_off: Val, line_off: Val, pm: Val) -> Val {
+/// One compile unit of `.debug_info`: header (version 4, abbrev offset 0, 8-byte addresses), the CU DIE, optional
+/// base types and abstract inlined subprograms when `extra` (`#(pm vm inlm lmap)`) is given, and the subprograms.
+pub fn xa_dw_cu_info(fs: Val, name: Val, comp_dir: Val, ranges_off: Val, line_off: Val, extra: Val) -> Val {
     let cu = xa_dw_join(vec![
         xa_dw_u8(1),
         xa_dw_cstr(xa_dw_producer()),
@@ -1438,9 +1742,26 @@ pub fn xa_dw_cu_info(fs: Val, name: Val, comp_dir: Val, ranges_off: Val, line_of
         xa_dw_u32(ranges_off),
         xa_dw_u32(line_off)
     ]);
-    let ty = al_wrap((11 + cu.len()));
-    let bt = (if pm.is_none() { None } else { vec![xa_dw_base_type_die()] });
-    let body = xa_dw_join(cons(cu, append(bt, append(xa_dw_subprogram_dies(fs, pm, ty, None), vec![xa_dw_u8(0)]))));
+    let pm = (if vecp(extra) { al_at(extra, 0) } else { None });
+    let vm = (if vecp(extra) { al_at(extra, 1) } else { None });
+    let inlm = (if vecp(extra) { al_at(extra, 2) } else { None });
+    let lmap = (if vecp(extra) { al_at(extra, 3) } else { None });
+    let off0 = al_wrap((11 + cu.len()));
+    let need_bt = ((mapp(pm) && (pm.len() > 0)) || (mapp(vm) && (vm.len() > 0)));
+    let bt = (if al_truthy(&(need_bt)) { xa_dw_base_types(off0) } else { cons("", HashMap::new()) });
+    let off1 = al_wrap((off0 + head(bt).len()));
+    let callees = if (mapp(inlm) && (inlm.len() > 0)) {
+        xa_dw_all_inl_callees(map_keys(inlm), inlm, HashMap::new(), None)
+    } else {
+        None
+    };
+    let ab = if callees.is_none() {
+        cons("", HashMap::new())
+    } else {
+        xa_dw_abstract_subs(callees, lmap, off1, None, HashMap::new())
+    };
+    let subs = xa_dw_subprogram_dies(fs, pm, vm, inlm, tail(bt), tail(ab), None);
+    let body = xa_dw_join(cons(cu, cons(head(bt), cons(head(ab), append(subs, vec![xa_dw_u8(0)])))));
     let hdr = xa_dw_join(vec![xa_dw_u16(4), xa_dw_u32(0), xa_dw_u8(8)]);
     xa_dw_join(vec![xa_dw_u32(al_wrap((hdr.len() + body.len()))), hdr, body])
 }
@@ -1596,23 +1917,23 @@ pub fn xa_dw_line(fs: Val, paths: Val, ss: Val) -> Val {
     concat(xa_dw_u32(after_len.len()), after_len)
 }
 
-/// The DWARF sections for the program CU (records `ufs`, statement rows `uss`, parameter information `upar` =
-/// `(start->entries . debug-loc)` or nil, displayed sources `usrcs`, directory `comp-dir`) and the runtime CU (records
-/// `rfs`, displayed sources `rsrcs`, directory `rt-comp-dir`): `#(info line ranges aranges loc)`.
-pub fn xa_dw_debug_sections(ufs: Val, uss: Val, upar: Val, usrcs: Val, rfs: Val, rsrcs: Val, comp_dir: Val, rt_comp_dir: Val) -> Val {
+/// The DWARF sections for the program CU (records `ufs`, statement rows `uss`, extra `#(pm vm inlm lmap loc-bytes)`
+/// or nil, displayed sources `usrcs`, directory `comp-dir`) and the runtime CU (records `rfs`, displayed sources
+/// `rsrcs`, directory `rt-comp-dir`): `#(info line ranges aranges loc)`.
+pub fn xa_dw_debug_sections(ufs: Val, uss: Val, uext: Val, usrcs: Val, rfs: Val, rsrcs: Val, comp_dir: Val, rt_comp_dir: Val) -> Val {
     let l1 = xa_dw_line(ufs, usrcs, uss);
     let l2 = xa_dw_line(rfs, rsrcs, None);
     let u_runs = xa_dw_runs(ufs, 0, None, None);
     let r_runs = xa_dw_runs(rfs, 0, None, None);
     let rg1 = xa_dw_ranges(u_runs, None);
-    let i1 = xa_dw_cu_info(ufs, (if usrcs.is_none() { "<unknown>" } else { head(usrcs) }), comp_dir, 0, 0, (if upar.is_none() { None } else { head(upar) }));
+    let i1 = xa_dw_cu_info(ufs, (if usrcs.is_none() { "<unknown>" } else { head(usrcs) }), comp_dir, 0, 0, uext);
     let i2 = xa_dw_cu_info(rfs, "<alien-runtime>", rt_comp_dir, rg1.len(), l1.len(), None);
     vec![
         concat(i1, i2),
         concat(l1, l2),
         concat(rg1, xa_dw_ranges(r_runs, None)),
         concat(xa_dw_aranges(u_runs, 0), xa_dw_aranges(r_runs, i1.len())),
-        (if upar.is_none() { "" } else { tail(upar) })
+        (if vecp(uext) { al_at(uext, 4) } else { "" })
     ]
 }
 
@@ -1812,8 +2133,8 @@ pub fn xa_dw_flatten(chunks: Val, blk: Val, nblk: Val, done: Val) -> Val {
 }
 
 /// ELF finisher of every M4b x86-64 codegen path: an ordinary build gets `xa-stream-finish-elf-opts` unchanged; a
-/// module flagged `:dbg` gets `#(xa-dwarf-capture layout funs)` instead, carrying the finisher's layout and the
-/// module's function table up to `xa-compile-air-m4b-elf-dbg`.
+/// module flagged `:dbg` gets `#(xa-dwarf-capture layout funs ftypes dbg-ctx)` instead, carrying the finisher's
+/// layout, function table, type table, and `:dbg` metadata up to `xa-compile-air-m4b-elf-dbg`.
 pub fn xa_dwarf_finish_elf(cmod: Val, sst: Val, rtdata: Val, udata: Val, note_desc: Val) -> Val {
     if xa_cmod_xcmdbg(cmod).is_none() {
         xa_stream_finish_elf_opts(sst, rtdata, udata, 0, note_desc)
@@ -1829,7 +2150,8 @@ pub fn xa_dwarf_finish_elf(cmod: Val, sst: Val, rtdata: Val, udata: Val, note_de
                 } else {
                     None
                 }
-            }
+            },
+            xa_cmod_xcmdbg(cmod)
         ]
     }
 }
@@ -1916,17 +2238,35 @@ pub fn xa_dwarf_elf_from_capture(cap: Val, dbg: Val, a64: Val) -> Val {
     );
     let disp = xa_dw_display(dbg);
     let ufs = xa_dw_filter_user(fs, true, None);
-    let dw = xa_dw_debug_sections(ufs, xa_dws_label_rows(tbl, lo, hi), xa_dwl_cu_params(
+    let dctx = (if (cap.len() > 4) { al_at(cap, 4) } else { None });
+    let inl_map = if (vecp(dctx) && (dctx.len() > 3) && vecp(al_at(dctx, 3))) {
+        al_at(al_at(dctx, 3), 1)
+    } else {
+        None
+    };
+    let fn_locs = (if (vecp(dctx) && (dctx.len() > 4)) { al_at(dctx, 4) } else { None });
+    let vstarts = xa_dws_var_starts(map_keys(tbl), tbl, lo, hi, HashMap::new());
+    let jts = xa_dwl_jt_addrs(map_keys(tbl), tbl, lo, hi, None);
+    let inlm = xa_dws_inline_spans(tbl, inl_map, ufs, lo, hi);
+    let va = xa_dwl_cu_all(
         ufs,
         funs,
         (if (cap.len() > 3) { al_at(cap, 3) } else { None }),
         img,
         4194304,
+        fn_locs,
+        vstarts,
+        jts,
+        a64,
+        None,
+        HashMap::new(),
         HashMap::new(),
         0,
         None,
-        a64
-    ), al_at(disp, 1), xa_dw_filter_user(fs, None, None), append(al_at(disp, 3), vec!["<alien-runtime>"]), al_at(disp, 0), al_at(disp, 2));
+        None
+    );
+    let uext = vec![al_at(va, 0), al_at(va, 1), inlm, al_at(sc, 0), al_at(va, 2)];
+    let dw = xa_dw_debug_sections(ufs, xa_dws_label_rows(tbl, lo, hi), uext, al_at(disp, 1), xa_dw_filter_user(fs, None, None), append(al_at(disp, 3), vec!["<alien-runtime>"]), al_at(disp, 0), al_at(disp, 2));
     let lay = vec![
         codeoff,
         al_at(parts, 2),

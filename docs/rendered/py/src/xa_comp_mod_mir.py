@@ -243,7 +243,9 @@ def xa_air_par_compile_chunk(task):
         _quos,
         None,
         _data,
-        None
+        None,
+        _dbg,
+        xa_dws_dbg_worker(xa_cmod_xcmdbg(mod1b), base_id)
     )
     target = xa_air_ra_target_x64()
     res = xa_air_par_compile_chunk_loop(chunk_funcs, fn_lbl_map, data_map, m0, fast_ra_p, xa_stream_new(0, None), None, target, nogc_fns, nhr_ctx)
@@ -266,7 +268,8 @@ def xa_air_par_compile_chunk(task):
         xa_cmod_xcmstrord(mf),
         xa_cmod_xcmbigord(mf),
         xa_cmod_xcmquos(mf),
-        xa_cmod_xcmdata(mf)
+        xa_cmod_xcmdata(mf),
+        xa_cmod_xcmdbg(mf)
     ]
 
 # Deterministic round-robin bucket distributor for balanced parallel compilation chunks
@@ -1862,7 +1865,9 @@ def xa_air_merge_chunk_cmod(cres, mod):
         _quos,
         xa_append_fast(nth(9, cres), xa_cmod_xcmquos(mod)),
         _data,
-        xa_append_fast(nth(10, cres), xa_cmod_xcmdata(mod))
+        xa_append_fast(nth(10, cres), xa_cmod_xcmdata(mod)),
+        _dbg,
+        xa_dws_merge_dbg(xa_cmod_xcmdbg(mod), (nth(11, cres) if (xa_list_len(cres) > 11) else None))
     )
 
 # Append a compiled worker chunk's aligned machine bytes and shifted symbol definitions onto `sst`.

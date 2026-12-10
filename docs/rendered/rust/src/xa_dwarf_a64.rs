@@ -362,7 +362,7 @@ pub fn xa_dwa_cs_mark(evs: Val, p: Val, acc: Val) -> Val {
 }
 
 /// Final link of every AArch64 static ELF: an ordinary build gets `xa-be-a64-link-runtime-packed` unchanged; a module
-/// flagged `:dbg` gets `#(xa-dwarf-capture parts funs ftypes)` instead, matching the x86-64 finisher's shape.
+/// flagged `:dbg` gets `#(xa-dwarf-capture parts funs ftypes dbg-ctx)` instead, matching the x86-64 finisher's shape.
 pub fn xa_dwarf_a64_link(cmod: Val, code_chunks: Val, rt_data: Val, udata: Val, jit_note_p: Val) -> Val {
     if xa_cmod_xcmdbg(cmod).is_none() {
         xa_be_a64_link_runtime_packed(code_chunks, rt_data, udata, jit_note_p)
@@ -378,7 +378,8 @@ pub fn xa_dwarf_a64_link(cmod: Val, code_chunks: Val, rt_data: Val, udata: Val, 
                 } else {
                     None
                 }
-            }
+            },
+            xa_cmod_xcmdbg(cmod)
         ]
     }
 }

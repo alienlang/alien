@@ -1741,7 +1741,7 @@ function xaAirM4bInlineBlock(ins, i, n, curName, params, attrs, term, caller, ca
         blocks,
         bmap,
         head(post),
-        src,
+        xaDwsInlCtx(src, xaAirFnName(cand), head(post)),
         nth(0n, bp),
         nth(1n, bp),
         nth(2n, bp),
@@ -2555,7 +2555,9 @@ function xaAirM4bParFusedChunk(task) {
       _quos,
       null,
       _data,
-      xaAirEmitLamClosLoop(hfuncs1, fnLblMap, topFn, fnLblMap0, null)
+      xaAirEmitLamClosLoop(hfuncs1, fnLblMap, topFn, fnLblMap0, null),
+      _dbg,
+      xaDwsDbgWorker(xaCmodXcmdbg(cmodp), baseId)
     );
     const bcloTbl = (al_truthy(initJitP) ? new Map() : ((!(hoistBclo === null)) ? hoistBclo : xaAirRtBcloTable()));
     const target = ((hoistTgt === null) ? xaAirRaTargetX64() : hoistTgt);
@@ -2603,7 +2605,8 @@ function xaAirM4bParFusedChunk(task) {
       xaCmodXcmstrord(mf),
       xaCmodXcmbigord(mf),
       mfq,
-      mfd
+      mfd,
+      xaCmodXcmdbg(mf)
     ];
     return [pchunk, jitF, bclos, (al_truthy(jitF) ? null : rtRefs)];
   }
@@ -3510,7 +3513,9 @@ function xaAirM4bParFusedHfuncChunk(task) {
     _quos,
     null,
     _data,
-    null
+    null,
+    _dbg,
+    xaDwsDbgWorker(xaCmodXcmdbg(cmodw), baseId)
   );
   const bcloTbl = (al_truthy(initJitP) ? new Map() : ((!(hoistBclo === null)) ? hoistBclo : xaAirRtBcloTable()));
   const target = ((hoistTgt === null) ? xaAirRaTargetX64() : hoistTgt);
@@ -3553,7 +3558,8 @@ function xaAirM4bParFusedHfuncChunk(task) {
     xaCmodXcmstrord(mf),
     xaCmodXcmbigord(mf),
     mfq,
-    mfd
+    mfd,
+    xaCmodXcmdbg(mf)
   ];
   return [pchunk, jitF, bclos, (al_truthy(jitF) ? null : rtRefs)];
 }

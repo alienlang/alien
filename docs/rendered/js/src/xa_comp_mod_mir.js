@@ -288,7 +288,9 @@ function xaAirParCompileChunk(task) {
     _quos,
     null,
     _data,
-    null
+    null,
+    _dbg,
+    xaDwsDbgWorker(xaCmodXcmdbg(mod1b), baseId)
   );
   const target = xaAirRaTargetX64();
   const res = xaAirParCompileChunkLoop(chunkFuncs, fnLblMap, dataMap, m0, fastRaP, xaStreamNew(0n, null), null, target, nogcFns, nhrCtx);
@@ -311,7 +313,8 @@ function xaAirParCompileChunk(task) {
     xaCmodXcmstrord(mf),
     xaCmodXcmbigord(mf),
     xaCmodXcmquos(mf),
-    xaCmodXcmdata(mf)
+    xaCmodXcmdata(mf),
+    xaCmodXcmdbg(mf)
   ];
 }
 
@@ -2120,7 +2123,9 @@ function xaAirMergeChunkCmod(cres, mod) {
     _quos,
     xaAppendFast(nth(9n, cres), xaCmodXcmquos(mod)),
     _data,
-    xaAppendFast(nth(10n, cres), xaCmodXcmdata(mod))
+    xaAppendFast(nth(10n, cres), xaCmodXcmdata(mod)),
+    _dbg,
+    xaDwsMergeDbg(xaCmodXcmdbg(mod), ((xaListLen(cres) > 11n) ? nth(11n, cres) : null))
   );
 }
 

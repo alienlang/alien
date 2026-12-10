@@ -2503,7 +2503,7 @@ func xaParMergeChunksRange(resVec any, idx any, endIdx any, mod1b any, vbase any
 			resVec,
 			alWrap((idx + 1)),
 			endIdx,
-			mod1b,
+			xaDwsMergeDbgCmod(mod1b, cres, 11),
 			vbase,
 			alWrap((pos + cpos)),
 			gtbl1,

@@ -1972,7 +1972,8 @@ def xa_air_op_info(op):
 def xa_air_v_err_fmt(fn_name, blk_name, src, msg: str) -> str:
     p0 = ("[AIR verify] " + str(fn_name))
     p1 = (p0 if (blk_name is None) else xa_cat4(p0, " (", str(blk_name), ")"))
-    p2 = (p1 if (src is None) else xa_cat4(p1, " (src ", str(src), ")"))
+    spos = (src if numberp(src) else (src[1] if (vecp(src) and (al_len(src) >= 2) and al_eq(src[0], sym("inl"))) else src))
+    p2 = (p1 if (spos is None) else xa_cat4(p1, " (src ", str(spos), ")"))
     return xa_cat3(p2, ": ", msg)
 
 # Prepends a formatted AIR verifier diagnostic message to the accumulated error list.
