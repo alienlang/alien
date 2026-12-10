@@ -49,7 +49,7 @@
     init-meas-new init-meas-extend init-sup-new init-rt-of init-svc-of
     init-next-startable init-next-startable-at init-mark-starting init-on-ready init-on-heartbeat init-check-timeouts
     init-on-exit init-on-clean-stop init-on-kfailed init-timer-due-p init-on-timer-start init-on-trap-limit
-    init-issue-confirm init-claim-release init-claim-restart init-mark-claim-prepared init-action-abort-quarantine
+    init-issue-confirm init-confirm-digest init-claim-release init-claim-restart init-mark-claim-prepared init-action-abort-quarantine
     init-begin-stop init-begin-stop-per-svc init-cancel-reserved-stop init-step-stop-deadlines init-all-stopped-p
     init-health-ok-p init-self-caps init-self-caps-least-priv-p init-extend-meas)
 
@@ -194,9 +194,23 @@
            (sb (strbuf-push-byte! sb (fxand (fxshr v 24) 255))))
       (strbuf-to-str sb)))
 
+  ;; Push non-negative 52-bit integer as 8 little-endian bytes directly into sb (zero intermediate strings).
+  (def- push-u64-le ((sb !strbuf) (v i64)) -> !strbuf
+    (let* (((sb !strbuf) (strbuf-push-byte! sb (fxand v 255)))
+           ((sb !strbuf) (strbuf-push-byte! sb (fxand (fxshr v 8) 255)))
+           ((sb !strbuf) (strbuf-push-byte! sb (fxand (fxshr v 16) 255)))
+           ((sb !strbuf) (strbuf-push-byte! sb (fxand (fxshr v 24) 255)))
+           ((sb !strbuf) (strbuf-push-byte! sb (fxand (fxshr v 32) 255)))
+           ((sb !strbuf) (strbuf-push-byte! sb (fxand (fxshr v 40) 255)))
+           ((sb !strbuf) (strbuf-push-byte! sb (fxand (fxshr v 48) 255))))
+      (strbuf-push-byte! sb (fxand (fxshr v 56) 255))))
+
   ;; Encode non-negative 52-bit integer as u64 little-endian.
   (def- u64-le ((v i64)) -> str
-    (cat (u32-le (fxand v 4294967295)) (u32-le (fxand (fxshr v 32) 4294967295))))
+    (strbuf-to-str (push-u64-le (strbuf-new 8) v)))
+
+  ;; True when x is a positive 52-bit ID/timestamp in [1, 2^52 - 1] (local inline mirror of ba/os-ba-valid-id-p).
+  (def- valid-id-p ((x i64)) -> bool (and (fx>= x 1) (fx<= x 4503599627370495)))
 
   ;; True when d is in ds.
   (def- mem-i ((d i64) (ds (list i64))) -> bool
@@ -522,18 +536,19 @@
   ;; 6. Dependency generation invalidation, exits, KFAILED & backoff
   ;; ---------------------------------------------------------------------------
 
-  ;; Bump ready-ver, clear ready-at-ms, and reset rebind start-ms=now-ms on every active dependent; emit peer-restarted.
+  ;; Bump ready-ver, clear ready-at-ms, and reset rebind start-ms to now-ms (never below the dependent's own start-ms or
+  ;; last-hb-ms, so a regressed event time cannot pre-expire its rebind deadline) on every active dependent; emit peer-restarted.
   (def- notify-dependents ((svcs (list InitSvc)) (dep-dom i64) (dep-inst i64) (dep-gen i64) (now-ms i64)
                            (rts (list SvcRt)) (ns (list InitNotice))) -> (pair (list SvcRt) (list InitNotice))
     (if (null svcs) (cons rts ns)
-      (let* ((sv (car svcs)) (d (initsvc-dom-id sv)))
-        (if (not (mem-i dep-dom (initsvc-requires sv)))
+      (let* ((sv (car svcs)) (rs (initsvc-requires sv)))
+        (if (or (null rs) (not (mem-i dep-dom rs)))
             (notify-dependents (cdr svcs) dep-dom dep-inst dep-gen now-ms rts ns)
-          (let ((rt (rt-find rts d)))
+          (let* ((d (initsvc-dom-id sv)) (rt (rt-find rts d)))
             (if (or (null rt) (fx= (svcrt-state rt) 0)) (notify-dependents (cdr svcs) dep-dom dep-inst dep-gen now-ms rts ns)
               (let ((rt1 (make-svcrt d (svcrt-state rt) (svcrt-inst-id rt) (svcrt-gen rt)
                                      (fx+ (svcrt-ready-ver rt) 1) 0
-                                     (if (fx= (svcrt-state rt) 2) now-ms (svcrt-start-ms rt))
+                                     (if (fx= (svcrt-state rt) 2) (let* ((s0 (svcrt-start-ms rt)) (h0 (svcrt-last-hb-ms rt)) (lo (if (fx> s0 h0) s0 h0))) (if (fx> now-ms lo) now-ms lo)) (svcrt-start-ms rt))
                                      (svcrt-last-hb-ms rt)
                                      (svcrt-backoff-until-ms rt) (svcrt-win-count rt) (svcrt-win-start-ms rt)
                                      (svcrt-total-restarts rt) (svcrt-action-claimed rt) (svcrt-pending-conf-id rt)
@@ -575,64 +590,65 @@
   ;; dependency readiness invalidation, quarantine retention & trial ACT-FAIL-SYSTEM.
   (def init-on-exit ((sup InitSup) (dom i64) (inst i64) (old-gen i64) (new-gen i64) (exit-kind i64) (now-ms i64))
     -> (res/Result InitSup str)
-    (let* ((rt (init-rt-of sup dom)) (sv (init-svc-of (initplan-svcs (initsup-plan sup)) dom)))
+    (let* ((rt (rt-find (initsup-rts sup) dom)) (sv (init-svc-of (initplan-svcs (initsup-plan sup)) dom)))
       (cond
         ((or (null rt) (null sv)) (res/Err (sys/os-err "ERR_ENOENT" "unknown service dom_id")))
-        ((or (not (ba/os-ba-valid-id-p new-gen)) (fx<= new-gen old-gen) (not (ba/os-ba-valid-id-p now-ms)) (fx< exit-kind 0) (fx> exit-kind 4))
+        ((or (fx< new-gen 1) (fx> new-gen 4503599627370495) (fx<= new-gen old-gen) (fx< now-ms 1) (fx> now-ms 4503599627370495) (fx< exit-kind 0) (fx> exit-kind 4))
          (res/Err (sys/os-err "ERR_ARG" "invalid exit event parameters")))
         ((and (initsup-stopping sup) (fx< now-ms (initsup-stop-now-ms sup)))
          (res/Err (sys/os-err "ERR_ARG" "non-monotonic timestamp during shutdown")))
         ((or (not (fx= (svcrt-inst-id rt) inst)) (not (fx= (svcrt-gen rt) old-gen)))
          (res/Ok (add-notice sup (make-initnotice "stale-dropped" dom dom inst old-gen "stale exit event dropped"))))
-        ((fx= (svcrt-state rt) 6)
-         (handle-stopping-exit sup rt inst new-gen now-ms))
-        ((and (svcrt-action-claimed rt) (fx= (svcrt-state rt) 1))
-         (init-action-abort-quarantine sup dom inst new-gen now-ms))
-        ((or (fx= (svcrt-state rt) 1) (fx= (svcrt-state rt) 2))
-         (handle-active-exit sup sv rt inst new-gen exit-kind now-ms))
+        ((fx= (svcrt-state rt) 6) (handle-stopping-exit sup rt inst new-gen now-ms))
+        ((and (svcrt-action-claimed rt) (fx= (svcrt-state rt) 1)) (init-action-abort-quarantine sup dom inst new-gen now-ms))
+        ((or (fx= (svcrt-state rt) 1) (fx= (svcrt-state rt) 2)) (handle-active-exit sup sv rt inst new-gen exit-kind now-ms))
         (t (res/Ok (add-notice sup (make-initnotice "stale-dropped" dom dom inst old-gen "exit ignored in non-active state")))))))
 
   ;; Complete a clean stop (STOPPING + EXIT -> STOPPED via Root 16; advances next reverse-topo stop wave if stopping).
   (def- handle-stopping-exit ((sup InitSup) (rt SvcRt) (inst i64) (new-gen i64) (now-ms i64)) -> (res/Result InitSup str)
-    (let ((ns (ba/os-ba-svc-step 6 3 1)))
-      (if (fx< ns 0) (res/Err (sys/os-err "ERR_STATE" "Root 16 rejected STOPPING exit"))
-        (let* ((d (svcrt-dom-id rt))
-               (rt1 (make-svcrt d ns inst new-gen (fx+ (svcrt-ready-ver rt) 1) 0 0 0 0
-                                (svcrt-win-count rt) (svcrt-win-start-ms rt) (svcrt-total-restarts rt)
-                                nil (svcrt-pending-conf-id rt) (svcrt-pending-kind rt)
-                                0 0 0 nil nil nil))
-               (dep (notify-dependents (initplan-svcs (initsup-plan sup)) d inst new-gen now-ms
-                                       (rt-put (initsup-rts sup) rt1) (initsup-notices sup)))
-               (in-hs (mem-i d (initsup-health-set sup)))
-               (s1 (sup-with sup (car dep) (if in-hs 0 (initsup-ready-since sup))
-                             (if in-hs (fx+ (initsup-exits-since sup) 1) (initsup-exits-since sup))
-                             (initsup-meas sup) (initsup-stopping sup) (initsup-failed-system sup)
-                             (cdr dep) (initsup-next-conf-id sup))))
-          (if (initsup-stopping s1) (res/Ok (advance-stop-wave s1 now-ms)) (res/Ok s1))))))
+    (if (or (fx< now-ms (svcrt-start-ms rt)) (fx< now-ms (svcrt-last-hb-ms rt)))
+        (res/Err (sys/os-err "ERR_ARG" "non-monotonic exit timestamp before service start_ms or last_hb_ms"))
+      (let ((ns (ba/os-ba-svc-step 6 3 1)))
+        (if (fx< ns 0) (res/Err (sys/os-err "ERR_STATE" "Root 16 rejected STOPPING exit"))
+          (let* ((d (svcrt-dom-id rt))
+                 (rt1 (make-svcrt d ns inst new-gen (fx+ (svcrt-ready-ver rt) 1) 0 0 0 0
+                                  (svcrt-win-count rt) (svcrt-win-start-ms rt) (svcrt-total-restarts rt)
+                                  nil (svcrt-pending-conf-id rt) (svcrt-pending-kind rt)
+                                  0 0 0 nil nil nil))
+                 (dep (notify-dependents (initplan-svcs (initsup-plan sup)) d inst new-gen now-ms
+                                         (rt-put (initsup-rts sup) rt1) (initsup-notices sup)))
+                 (in-hs (mem-i d (initsup-health-set sup)))
+                 (s1 (sup-with sup (car dep) (if in-hs 0 (initsup-ready-since sup))
+                               (if in-hs (fx+ (initsup-exits-since sup) 1) (initsup-exits-since sup))
+                               (initsup-meas sup) (initsup-stopping sup) (initsup-failed-system sup)
+                               (cdr dep) (initsup-next-conf-id sup))))
+            (if (initsup-stopping s1) (res/Ok (advance-stop-wave s1 now-ms)) (res/Ok s1)))))))
 
   ;; Evaluate Roots 18, 19, 17, 20, 16 on an active service exit.
   (def- handle-active-exit ((sup InitSup) (sv InitSvc) (rt SvcRt) (inst i64) (new-gen i64) (ek i64) (now i64))
     -> (res/Result InitSup str)
-    (let* ((d (svcrt-dom-id rt))
-           (n1 (ba/os-ba-win-count-next (svcrt-win-count rt) (svcrt-win-start-ms rt) now (initsvc-window-ms sv)))
-           (st1 (ba/os-ba-win-start-next (svcrt-win-count rt) (svcrt-win-start-ms rt) now (initsvc-window-ms sv)))
-           (act (ba/os-ba-restart-action (initsvc-policy sv) ek (initsvc-crit sv) (initsup-trial sup) n1 (initsvc-max-restarts sv)))
-           (ns (ba/os-ba-svc-step (svcrt-state rt) 3 act))
-           (delay (if (fx= act 0) (ba/os-ba-backoff-ms (fx- n1 1) (initsvc-backoff-base-ms sv) (initsvc-backoff-max-ms sv)) 0)))
-      (if (or (fx< n1 0) (fx< st1 0) (fx< act 0) (fx< ns 0) (fx< delay 0))
-          (res/Err (sys/os-err "ERR_STATE" "supervisor root domain violation on active exit"))
-        (let* ((b-until (if (fx= act 0) (fx+ now delay) 0))
-               (qi (if (fx= ns 4) inst 0)) (qg (if (fx= ns 4) new-gen 0))
-               (rt1 (make-svcrt d ns inst new-gen (fx+ (svcrt-ready-ver rt) 1) 0 0 0 b-until
-                                n1 st1 (fx+ (svcrt-total-restarts rt) (if (fx= act 0) 1 0))
-                                nil 0 0 qi qg 0 nil nil nil))
-               (dep (notify-dependents (initplan-svcs (initsup-plan sup)) d inst new-gen now
-                                       (rt-put (initsup-rts sup) rt1) (initsup-notices sup)))
-               (in-hs (mem-i d (initsup-health-set sup)))
-               (es (if in-hs (fx+ (initsup-exits-since sup) 1) (initsup-exits-since sup)))
-               (rs (if in-hs 0 (compute-health-ready-since (car dep) (initsup-health-set sup) 0))))
-          (res/Ok (sup-with sup (car dep) rs es (initsup-meas sup) (initsup-stopping sup)
-                            (or (initsup-failed-system sup) (fx= act 3)) (cdr dep) (initsup-next-conf-id sup)))))))
+    (if (or (fx< now (svcrt-start-ms rt)) (fx< now (svcrt-last-hb-ms rt)))
+        (res/Err (sys/os-err "ERR_ARG" "non-monotonic exit timestamp before service start_ms or last_hb_ms"))
+      (let* ((d (svcrt-dom-id rt)) (wc (svcrt-win-count rt)) (ws (svcrt-win-start-ms rt)) (wm (initsvc-window-ms sv))
+             (n1 (ba/os-ba-win-count-next wc ws now wm)) (st1 (ba/os-ba-win-start-next wc ws now wm))
+             (act (ba/os-ba-restart-action (initsvc-policy sv) ek (initsvc-crit sv) (initsup-trial sup) n1 (initsvc-max-restarts sv)))
+             (ns (ba/os-ba-svc-step (svcrt-state rt) 3 act))
+             (delay (if (fx= act 0) (ba/os-ba-backoff-ms (fx- n1 1) (initsvc-backoff-base-ms sv) (initsvc-backoff-max-ms sv)) 0)))
+        (if (or (fx< n1 0) (fx< st1 0) (fx< act 0) (fx< ns 0) (fx< delay 0))
+            (res/Err (sys/os-err "ERR_STATE" "supervisor root domain violation on active exit"))
+          (let* ((b-until (if (fx= act 0) (fx+ now delay) 0))
+                 (qi (if (fx= ns 4) inst 0)) (qg (if (fx= ns 4) new-gen 0))
+                 (rt1 (make-svcrt d ns inst new-gen (fx+ (svcrt-ready-ver rt) 1) 0 0 0 b-until
+                                  n1 st1 (fx+ (svcrt-total-restarts rt) (if (fx= act 0) 1 0))
+                                  nil 0 0 qi qg 0 nil nil nil))
+                 (dep (notify-dependents (initplan-svcs (initsup-plan sup)) d inst new-gen now
+                                         (rt-put (initsup-rts sup) rt1) (initsup-notices sup)))
+                 (in-hs (mem-i d (initsup-health-set sup))) (stp (initsup-stopping sup))
+                 (es (if in-hs (fx+ (initsup-exits-since sup) 1) (initsup-exits-since sup)))
+                 (rs (if (or in-hs stp) 0 (compute-health-ready-since (car dep) (initsup-health-set sup) 0)))
+                 (s1 (sup-with sup (car dep) rs es (initsup-meas sup) stp
+                               (or (initsup-failed-system sup) (fx= act 3)) (cdr dep) (initsup-next-conf-id sup))))
+            (res/Ok (if (and stp (or (fx= ns 0) (fx= ns 4) (fx= ns 5))) (advance-stop-wave s1 now) s1)))))))
 
   ;; Handle EV-KFAILED (Section 9.3, 9.4, 9.5): validates cause in 1..4 and now-ms; drops stale (inst, old-gen);
   ;; drops KF-SUPERVISOR on matching QUARANTINED; on KF-VERIFY/KF-HYDRATION completes STOPPING cleanly, quarantines
@@ -644,7 +660,7 @@
       (cond
         ((or (null rt) (null sv)) (res/Err (sys/os-err "ERR_ENOENT" "unknown service dom_id")))
         ((or (fx< cause 1) (fx> cause 4)) (res/Err (sys/os-err "ERR_ARG" "EV-KFAILED cause must be in 1..4")))
-        ((or (not (ba/os-ba-valid-id-p new-gen)) (fx<= new-gen old-gen) (not (ba/os-ba-valid-id-p now-ms)))
+        ((or (fx< new-gen 1) (fx> new-gen 4503599627370495) (fx<= new-gen old-gen) (fx< now-ms 1) (fx> now-ms 4503599627370495))
          (res/Err (sys/os-err "ERR_ARG" "invalid new-gen or timestamp")))
         ((and (initsup-stopping sup) (fx< now-ms (initsup-stop-now-ms sup)))
          (res/Err (sys/os-err "ERR_ARG" "non-monotonic timestamp during shutdown")))
@@ -652,6 +668,8 @@
          (res/Ok (add-notice sup (make-initnotice "kfailed-sup-dropped" dom dom inst old-gen "supervisor domain_fail dropped"))))
         ((or (not (fx= (svcrt-inst-id rt) inst)) (not (fx= (svcrt-gen rt) old-gen)))
          (res/Ok (add-notice sup (make-initnotice "stale-dropped" dom dom inst old-gen "stale EV-KFAILED dropped"))))
+        ((or (fx< now-ms (svcrt-start-ms rt)) (fx< now-ms (svcrt-last-hb-ms rt)) (fx< now-ms (svcrt-win-start-ms rt)))
+         (res/Err (sys/os-err "ERR_ARG" "non-monotonic EV-KFAILED timestamp before service start_ms, last_hb_ms, or win_start_ms")))
         ((fx= cause 2) (res/Err (sys/os-err "ERR_STATE" "KF-SUPERVISOR only valid for QUARANTINED service")))
         ((and (or (fx= cause 3) (fx= cause 4)) (fx= (svcrt-state rt) 6))
          (handle-stopping-exit sup rt inst new-gen now-ms))
@@ -706,7 +724,10 @@
         ((or (null rt) (null sv)) (res/Err (sys/os-err "ERR_ENOENT" "unknown service dom_id")))
         ((or (initsup-stopping sup) (initsup-failed-system sup))
          (res/Err (sys/os-err "ERR_STATE" "ERR_LIMIT retry refused while stopping or failed")))
-        ((not (ba/os-ba-valid-id-p now-ms)) (res/Err (sys/os-err "ERR_ARG" "invalid timestamp")))
+        ((not (valid-id-p now-ms)) (res/Err (sys/os-err "ERR_ARG" "invalid timestamp")))
+        ((or (fx< now-ms (svcrt-start-ms rt)) (fx< now-ms (svcrt-last-hb-ms rt)) (fx< now-ms (svcrt-win-start-ms rt))
+             (and (fx> (svcrt-backoff-until-ms rt) 0) (fx< now-ms (svcrt-backoff-until-ms rt))))
+         (res/Err (sys/os-err "ERR_ARG" "non-monotonic ERR_LIMIT timestamp before active backoff or window")))
         ((not (or (fx= (svcrt-state rt) 0) (fx= (svcrt-state rt) 3)))
          (res/Err (sys/os-err "ERR_STATE" "ERR_LIMIT retry applies to STOPPED/BACKOFF launch attempts")))
         (t (let* ((att (if (fx> (svcrt-win-count rt) 0) (fx- (svcrt-win-count rt) 1) 0))
@@ -715,20 +736,24 @@
                                    (fx+ now-ms (if (fx< dly 0) (initsvc-backoff-base-ms sv) dly))
                                    (svcrt-win-count rt) (svcrt-win-start-ms rt) (svcrt-total-restarts rt)
                                    (svcrt-action-claimed rt) (svcrt-pending-conf-id rt) (svcrt-pending-kind rt)
-                                   (svcrt-q-inst rt) (svcrt-q-gen rt) 0 nil (svcrt-start-eligible rt) nil)))
-             (res/Ok (add-notice (sup-with sup (rt-put (initsup-rts sup) rt1) (initsup-ready-since sup)
-                                           (initsup-exits-since sup) (initsup-meas sup) (initsup-stopping sup)
-                                           (initsup-failed-system sup) (initsup-notices sup) (initsup-next-conf-id sup))
-                                 (make-initnotice "err-limit-retry" dom dom (svcrt-inst-id rt) (svcrt-gen rt)
-                                                  "ERR_LIMIT retry scheduled with unchanged restart count"))))))))
+                                   (svcrt-q-inst rt) (svcrt-q-gen rt) 0 nil (svcrt-start-eligible rt) nil))
+                  (nt (make-initnotice "err-limit-retry" dom dom (svcrt-inst-id rt) (svcrt-gen rt)
+                                       "ERR_LIMIT retry scheduled with unchanged restart count")))
+             (res/Ok (sup-with sup (rt-put (initsup-rts sup) rt1) (initsup-ready-since sup)
+                               (initsup-exits-since sup) (initsup-meas sup) (initsup-stopping sup)
+                               (initsup-failed-system sup) (append (initsup-notices sup) (list nt))
+                               (initsup-next-conf-id sup))))))))
 
   ;; ---------------------------------------------------------------------------
   ;; 7. Single-owner quarantine, confirmation requests & claimed RELEASE/RESTART
   ;; ---------------------------------------------------------------------------
 
   ;; Canonical action digest for a RELEASE or RESTART confirmation request (Section 9.5).
-  (def- confirm-digest ((boot-idx i64) (dom i64) (inst i64) (gen i64) (kind i64) (cid i64)) -> str
-    (sha256 (cat "AOSCONF1" (u8-s 0) (u8-s kind) (u64-le boot-idx) (u64-le dom) (u64-le inst) (u64-le gen) (u64-le cid))))
+  (def init-confirm-digest ((boot-idx i64) (dom i64) (inst i64) (gen i64) (kind i64) (cid i64)) -> str
+    (let* (((sb !strbuf) (strbuf-push-str! (strbuf-new 50) "AOSCONF1"))
+           ((sb !strbuf) (strbuf-push-byte! (strbuf-push-byte! sb 0) (fxand kind 255)))
+           ((sb !strbuf) (push-u64-le (push-u64-le (push-u64-le (push-u64-le (push-u64-le sb boot-idx) dom) inst) gen) cid)))
+      (sha256 (strbuf-to-str sb))))
 
   ;; Issue a unique confirmation request bound to the service's current incarnation (refuses during stop/fail & RESTART on QUARANTINED).
   (def init-issue-confirm ((sup InitSup) (dom i64) (kind i64)) -> (res/Result (pair InitSup ConfirmReq) str)
@@ -748,7 +773,7 @@
         (t (let* ((cid (initsup-next-conf-id sup))
                   (ti (if (fx= kind 1) (svcrt-q-inst rt) (svcrt-inst-id rt)))
                   (tg (if (fx= kind 1) (svcrt-q-gen rt) (svcrt-gen rt)))
-                  (dig (confirm-digest (initsup-boot-index sup) dom ti tg kind cid))
+                  (dig (init-confirm-digest (initsup-boot-index sup) dom ti tg kind cid))
                   (req (make-confirmreq cid (initsup-boot-index sup) dom ti tg kind dig))
                   (rt1 (make-svcrt dom (svcrt-state rt) (svcrt-inst-id rt) (svcrt-gen rt) (svcrt-ready-ver rt)
                                    (svcrt-ready-at-ms rt) (svcrt-start-ms rt) (svcrt-last-hb-ms rt)
@@ -849,8 +874,10 @@
     (let* ((rt (init-rt-of sup dom)) (sv (init-svc-of (initplan-svcs (initsup-plan sup)) dom)))
       (cond
         ((or (null rt) (null sv)) (res/Err (sys/os-err "ERR_ENOENT" "unknown service dom_id")))
-        ((or (not (ba/os-ba-valid-id-p gen)) (not (ba/os-ba-valid-id-p now-ms)))
+        ((or (fx< gen 1) (fx> gen 4503599627370495) (fx< now-ms 1) (fx> now-ms 4503599627370495))
          (res/Err (sys/os-err "ERR_ARG" "invalid abort gen or timestamp")))
+        ((or (fx< now-ms (svcrt-start-ms rt)) (fx< now-ms (svcrt-last-hb-ms rt)) (fx< now-ms (svcrt-win-start-ms rt)))
+         (res/Err (sys/os-err "ERR_ARG" "non-monotonic abort timestamp before service start_ms, last_hb_ms, or win_start_ms")))
         ((and (initsup-stopping sup) (fx< now-ms (initsup-stop-now-ms sup)))
          (res/Err (sys/os-err "ERR_ARG" "non-monotonic timestamp during shutdown")))
         ((or (not (fx= (svcrt-state rt) 1)) (not (svcrt-action-claimed rt))
@@ -899,18 +926,27 @@
                     (initsup-stop-dl-map sup) (initsup-stop-default-dl sup) now-ms
                     (initsup-failed-system sup) (cdr st) (initsup-next-conf-id sup))))
 
+  ;; Fold predicate validating one per-service stop deadline in [1, 4294967295] without closure allocation.
+  (def- dl-entry-ok ((ok bool) (k i64) (v i64)) -> bool (and ok (fx>= v 1) (fx<= v 4294967295)))
+
+  ;; True when every per-service stop deadline in dl-map fits u32 [1, 4294967295] (prevents fixnum wraparound).
+  (def- dl-map-ok-p ((dl-map (map i64 i64))) -> bool
+    (if (fx= (len dl-map) 0) t (map-fold dl-entry-ok t dl-map)))
+
   ;; Begin wave-by-wave reverse-topological orderly shutdown with per-service deadline map (refuses re-entry while already stopping).
   (def init-begin-stop-per-svc ((sup InitSup) (now-ms i64) (dl-map (map i64 i64)) (default-dl i64)) -> (res/Result InitSup str)
     (cond
       ((initsup-stopping sup) (res/Err (sys/os-err "ERR_STATE" "orderly shutdown already in progress")))
-      ((or (not (ba/os-ba-valid-id-p now-ms)) (fx< default-dl 1) (fx> default-dl 4294967295))
-       (res/Err (sys/os-err "ERR_ARG" "invalid stop timestamp or default deadline")))
-      (t (let ((s0 (make-initsup (initsup-plan sup) (initsup-boot-index sup) (initsup-boot-nonce sup) (initsup-choice sup)
+      ((or (not (valid-id-p now-ms)) (fx< default-dl 1) (fx> default-dl 4294967295) (not (dl-map-ok-p dl-map)))
+       (res/Err (sys/os-err "ERR_ARG" "invalid stop timestamp, default deadline, or per-service deadline")))
+      (t (let* ((ord (reverse (initsup-start-order sup)))
+                (st (stop-wave (initplan-svcs (initsup-plan sup)) ord (initsup-rts sup) (initsup-notices sup)
+                               now-ms dl-map default-dl)))
+           (res/Ok (make-initsup (initsup-plan sup) (initsup-boot-index sup) (initsup-boot-nonce sup) (initsup-choice sup)
                                  (initsup-aosu1 sup) (initsup-handoff-ms sup) (initsup-c3-state sup) (initsup-reset-ran sup)
-                                 (initsup-reset-digest sup) (initsup-trial sup) (initsup-rts sup) (initsup-start-order sup)
+                                 (initsup-reset-digest sup) (initsup-trial sup) (car st) (initsup-start-order sup)
                                  (initsup-health-set sup) 0 (initsup-exits-since sup) (initsup-meas sup) t
-                                 dl-map default-dl now-ms (initsup-failed-system sup) (initsup-notices sup) (initsup-next-conf-id sup))))
-           (res/Ok (advance-stop-wave s0 now-ms))))))
+                                 dl-map default-dl now-ms (initsup-failed-system sup) (cdr st) (initsup-next-conf-id sup)))))))
 
   ;; Begin wave-by-wave reverse-topological orderly shutdown with a default per-service deadline.
   (def init-begin-stop ((sup InitSup) (now-ms i64) (deadline-ms i64)) -> (res/Result InitSup str)
@@ -925,7 +961,7 @@
                 (not (dependents-stopped-p svcs rts d)))
             (stop-wave svcs (cdr ord) rts ns now-ms dl-map def-dl)
           (let* ((nst (ba/os-ba-svc-step (svcrt-state rt) 5 0))
-                 (dly0 (get-or dl-map d def-dl)) (dly (if (fx>= dly0 1) dly0 def-dl))
+                 (dly0 (get-or dl-map d def-dl)) (dly (if (and (fx>= dly0 1) (fx<= dly0 4294967295)) dly0 def-dl))
                  (rt1 (make-svcrt d nst (svcrt-inst-id rt) (svcrt-gen rt) (svcrt-ready-ver rt) 0
                                   (svcrt-start-ms rt) (svcrt-last-hb-ms rt) 0 (svcrt-win-count rt)
                                   (svcrt-win-start-ms rt) (svcrt-total-restarts rt)
@@ -957,8 +993,9 @@
 
   ;; Mark any STOPPING service past its stop deadline as kill-pending, advancing stop-now-ms; returns (sup' . kill-doms).
   (def init-step-stop-deadlines ((sup InitSup) (now-ms i64)) -> (pair InitSup (list i64))
-    (let* ((r (scan-kill-pending (initsup-rts sup) now-ms nil nil (initsup-notices sup)))
-           (sn (if (fx> now-ms (initsup-stop-now-ms sup)) now-ms (initsup-stop-now-ms sup))))
+    (let* ((eff (if (and (fx>= now-ms 1) (fx<= now-ms 4503599627370495)) now-ms 0))
+           (r (scan-kill-pending (initsup-rts sup) eff nil nil (initsup-notices sup)))
+           (sn0 (initsup-stop-now-ms sup)) (sn (if (fx> eff sn0) eff sn0)))
       (cons (make-initsup (initsup-plan sup) (initsup-boot-index sup) (initsup-boot-nonce sup) (initsup-choice sup)
                           (initsup-aosu1 sup) (initsup-handoff-ms sup) (initsup-c3-state sup) (initsup-reset-ran sup)
                           (initsup-reset-digest sup) (initsup-trial sup) (car (car r)) (initsup-start-order sup)
@@ -1010,12 +1047,13 @@
     (let* ((pl (initsup-plan sup)) (hs (initsup-health-set sup)) (nc (len hs))
            (nr (count-hs-ready (initsup-rts sup) hs 0))
            (rs (initsup-ready-since sup)) (es (initsup-exits-since sup))
+           (is-trial (or (fx= (initsup-trial sup) 1) (fx= st-run 1)))
            (dl (fx+ (initsup-handoff-ms sup) (initplan-trial-deadline-ms pl))))
       (and (not (initsup-stopping sup)) (not (initsup-failed-system sup))
-           (if (and (fx= nc 0) (fx= (initsup-trial sup) 0) (not (initplan-has-ab pl)))
+           (if (and (fx= nc 0) (not is-trial) (not (initplan-has-ab pl)))
                (ba/os-ba-confirm-ok st-run 1 1 0 now-ms (initsup-handoff-ms sup) (initplan-trial-settle-ms pl))
              (and (fx>= nc 1) (fx>= rs 1)
-                  (or (not first-issuance) (fx= (initsup-trial sup) 0) (fx< now-ms dl))
+                  (or (not first-issuance) (not is-trial) (fx< now-ms dl))
                   (ba/os-ba-confirm-ok st-run nc nr es now-ms rs (initplan-trial-settle-ms pl)))))))
 
   ;; Authoritative Section 9.7 capability table minted to os_init (dom=2) for plan (commit-req true on every system boot).
