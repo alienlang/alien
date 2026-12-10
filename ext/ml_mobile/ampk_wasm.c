@@ -465,6 +465,11 @@ static int complete_structure_stage(ampk_err *e) {
         ampk_tok_build_vocab_idx(&m->tok, r1 + m->lay.vocab_idx_off, m->lay.vocab_idx_size);
         m->has_tok = 1u;
     }
+    if (ampk_meta32(&m->pi, AMPK_M_MODEL_KIND) == AMPK_KIND_WHISPER) {
+        uint64_t tail_len = (meta_end > AMPK_PREFIX_BYTES) ? (meta_end - AMPK_PREFIX_BYTES) : 0u;
+        int wrc = ampk_whisper_parse_meta(m, r1 + m->lay.meta_off + AMPK_META_PREFIX_BYTES, tail_len, e);
+        if (wrc != AMPK_OK) return wrc;
+    }
     /* Re-verify host did not externally grow linear memory past the admitted ceiling between stages. */
     uint64_t cur_bytes = ampk_wasm_retained_bytes();
     if (cur_bytes > g_pending.ceiling || g_pending.budget_b > g_pending.ceiling) {
@@ -570,6 +575,7 @@ int ampk_wasm_open_finish(uint32_t generation, uint64_t final_length, ampk_model
     m->weights_base = slab + m->lay.r5_off;
     m->weights_size = m->lay.r5_size;
     m->state = AMPK_STATE_EMPTY;
+    m->enc_state = AMPK_ENC_NONE;
     m->committed_pos = 0u;
     g_pending.active = 0;
     g_open_model = m;

@@ -4,29 +4,8 @@
 #include "ampk_math.h"
 #include "ampk_rt_internal.h"
 
-typedef struct {
-    uint32_t dt;
-    uint32_t layout;
-    uint32_t d0;
-    uint32_t rows;
-    const uint8_t *q;
-    const uint8_t *s;
-} ten_ref;
-
-/* Resolve a validated buffer view `vid` to its byte pointer at row `r`. */
-static inline uint8_t *view_buf_row(const ampk_model *m, uint32_t vid, uint32_t r) {
-    uint32_t np = ampk_le32(m->plan_sec + AMPK_P_PROGRAMS);
-    const uint8_t *v = m->plan_sec + AMPK_PLAN_HEADER + 16ull * np + 32ull * vid;
-    uint32_t bid = ampk_le32(v + AMPK_V_TARGET);
-    uint64_t voff = ampk_le64(v + AMPK_V_OFFSET);
-    uint32_t stride = ampk_le32(v + AMPK_V_STRIDE);
-    const uint8_t *b = m->memplan_sec + AMPK_MEMPLAN_HEADER + 32ull * bid;
-    uint64_t boff = ampk_le64(b + AMPK_B_OFFSET);
-    return m->r2_static + boff + voff + (uint64_t)r * stride;
-}
-
 /* Resolve a validated tensor view `vid` (including layout-0 row slices). */
-static void view_ten(const ampk_model *m, uint32_t vid, ten_ref *out) {
+void ampk_view_ten(const ampk_model *m, uint32_t vid, ampk_ten_ref *out) {
     uint32_t np = ampk_le32(m->plan_sec + AMPK_P_PROGRAMS);
     const uint8_t *v = m->plan_sec + AMPK_PLAN_HEADER + 16ull * np + 32ull * vid;
     uint32_t tid = ampk_le32(v + AMPK_V_TARGET) & ~AMPK_VIEW_TENSOR;
@@ -41,6 +20,10 @@ static void view_ten(const ampk_model *m, uint32_t vid, ten_ref *out) {
     out->q = m->weights_base + qoff + voff;
     out->s = m->weights_base + soff;
 }
+
+#define view_buf_row ampk_view_buf_row
+#define view_ten ampk_view_ten
+#define ten_ref ampk_ten_ref
 
 #if defined(__clang__)
 #define AMPK_COLD_OP __attribute__((noinline, minsize))
@@ -200,8 +183,8 @@ static int exec_embed(const ampk_model *m, const uint32_t *v, uint32_t n) {
 
 /* Ops 2 & 3: RMSNORM and LAYERNORM (with optional bias and optional fused A8_32 / A8_256 quantization). */
 AMPK_COLD_OP
-static int exec_norm(const ampk_model *m, uint32_t op, uint32_t fl, const uint32_t *v,
-                     uint32_t dim, float eps, uint32_t n) {
+int ampk_op_norm(const ampk_model *m, uint32_t op, uint32_t fl, const uint32_t *v,
+                 uint32_t dim, float eps, uint32_t n) {
     ten_ref wt, bt;
     view_ten(m, v[1], &wt);
     const float *w = (const float *)(const void *)wt.q;
@@ -280,7 +263,7 @@ static int exec_head_rmsnorm(const ampk_model *m, const uint32_t *v, uint32_t n_
 }
 
 /* Op 5: QUANT_A8 (A8_32 or A8_256). */
-static int exec_quant_a8(const ampk_model *m, uint32_t fl, const uint32_t *v, uint32_t dim, uint32_t n) {
+int ampk_op_quant_a8(const ampk_model *m, uint32_t fl, const uint32_t *v, uint32_t dim, uint32_t n) {
     int q32 = (fl & AMPK_OPF_QUANT_A8_32) != 0u;
     int q256 = (fl & AMPK_OPF_QUANT_A8_256) != 0u;
     if (!q32 && !q256) return AMPK_ERR_UNSUPPORTED;
@@ -394,13 +377,15 @@ static int matmul_worker(void *p, uint32_t tid, uint32_t begin, uint32_t end) {
 }
 
 /* Dispatch parallel work through pool if multi-threaded, or directly inline on thread 0. */
-static int run_par(const ampk_model *m, uint32_t total, ampk_par_task_fn fn, void *ctx) {
+int ampk_run_par(const ampk_model *m, uint32_t total, ampk_par_task_fn fn, void *ctx) {
     if (total == 0u) return AMPK_OK;
     if (m->par_run && m->pool && m->eff_threads > 1u && total > 1u) {
         return m->par_run(m->pool, total, fn, ctx);
     }
     return fn(ctx, 0u, 0u, total);
 }
+
+#define run_par ampk_run_par
 
 /* Work-item count for a matrix of rows and layout (row groups of 4 for L1, 8 for L2, else rows). */
 static inline uint32_t matmul_items(uint32_t rows, uint32_t layout) {
@@ -410,7 +395,7 @@ static inline uint32_t matmul_items(uint32_t rows, uint32_t layout) {
 }
 
 /* Op 6: MATMUL (supports F32, F16, Q8_0, Q4_0, Q4_K, Q6_K across layouts 0..3, optional bias). */
-static int exec_matmul(const ampk_model *m, uint32_t fl, const uint32_t *v, uint32_t n) {
+int ampk_op_matmul(const ampk_model *m, uint32_t fl, const uint32_t *v, uint32_t n) {
     matmul_ctx c;
     c.m = m;
     view_ten(m, v[0], &c.wt);
@@ -431,8 +416,8 @@ static int exec_matmul(const ampk_model *m, uint32_t fl, const uint32_t *v, uint
 
 /* Ops 7, 8, 9, 10, 11, 17: ADD, MUL, SILU, SWIGLU, GELU, POS_EMBED. */
 AMPK_COLD_OP
-static int exec_elem_op(const ampk_model *m, uint32_t op, uint32_t fl, const uint32_t *v,
-                        uint32_t i0, uint32_t i1, uint32_t pos, uint32_t n) {
+int ampk_op_elem(const ampk_model *m, uint32_t op, uint32_t fl, const uint32_t *v,
+                 uint32_t i0, uint32_t i1, uint32_t pos, uint32_t n) {
     if (op == AMPK_OP_ADD || op == AMPK_OP_MUL) {
         for (uint32_t r = 0; r < n; r++) {
             const float *a = (const float *)(const void *)view_buf_row(m, v[0], r);
@@ -560,8 +545,9 @@ static int exec_rope(const ampk_model *m, const uint32_t *v, uint32_t n_heads, u
     return AMPK_OK;
 }
 
-/* Write one KV head row `src` (length hd) into Region 3 at `dst` in F16 or Q8_0 (Section 5.7 check point 4). */
-static int store_kv_row(const ampk_model *m, const float *src, uint8_t *dst, uint32_t hd, uint32_t kv_fmt) {
+/* Write one KV head row `src` (length hd) into Region 3 or ENCODER_KV at `dst` in F16 or Q8_0
+ * (Section 5.7 check point 4). */
+int ampk_store_kv_row(const ampk_model *m, const float *src, uint8_t *dst, uint32_t hd, uint32_t kv_fmt) {
     for (uint32_t j = 0; j < hd; j++) {
         if (!ampk_is_finite(src[j])) return AMPK_ERR_NONFINITE;
     }
@@ -616,9 +602,9 @@ static int exec_kv_write(const ampk_model *m, uint32_t fl, const uint32_t *v, ui
                 kp = krot;
             }
             uint64_t off = (uint64_t)h * m->lay.kv_head_stride + (uint64_t)(pos + r) * m->lay.kv_row_bytes;
-            int rc = store_kv_row(m, kp, k_layer + off, hd, kv_fmt);
+            int rc = ampk_store_kv_row(m, kp, k_layer + off, hd, kv_fmt);
             if (rc != AMPK_OK) return rc;
-            rc = store_kv_row(m, vrow + (uint64_t)h * hd, v_layer + off, hd, kv_fmt);
+            rc = ampk_store_kv_row(m, vrow + (uint64_t)h * hd, v_layer + off, hd, kv_fmt);
             if (rc != AMPK_OK) return rc;
         }
     }
@@ -627,15 +613,22 @@ static int exec_kv_write(const ampk_model *m, uint32_t fl, const uint32_t *v, ui
 
 typedef struct {
     const ampk_model *m;
+    const uint8_t *kv_base;
+    uint64_t layer_stride;
+    uint64_t side_stride;
+    uint64_t head_stride;
     uint32_t v_q;
     uint32_t v_out;
     uint32_t layer;
     uint32_t pos;
     uint32_t n;
+    int is_causal;
+    uint32_t vis_fixed;
     float scale;
 } attn_ctx;
 
-/* Causal grouped-query attention work items (Section 5.6): item = row * kv_heads + kvh. */
+/* Causal or cross-attention work items over packed F16/Q8_0 KV storage (Section 5.6):
+ * item = row * kv_heads + kvh. */
 static int attn_worker(void *p, uint32_t tid, uint32_t begin, uint32_t end) {
     const attn_ctx *c = (const attn_ctx *)p;
     const ampk_model *m = c->m;
@@ -650,17 +643,17 @@ static int attn_worker(void *p, uint32_t tid, uint32_t begin, uint32_t end) {
     float *M_arr = scores + (uint64_t)qpk * 64u;                    /* qpk floats */
     float *L_arr = M_arr + qpk;                                     /* qpk floats */
     float *O_arr = L_arr + qpk;                                     /* qpk * hd floats */
-    const uint8_t *k_layer = m->r3_kv + (uint64_t)c->layer * m->lay.kv_layer_stride;
-    const uint8_t *v_layer = k_layer + m->lay.kv_side_stride;
+    const uint8_t *k_layer = c->kv_base + (uint64_t)c->layer * c->layer_stride;
+    const uint8_t *v_layer = k_layer + c->side_stride;
 
     for (uint32_t item = begin; item < end; item++) {
         uint32_t row = item / kvh;
         uint32_t kh = item % kvh;
-        uint32_t vis = c->pos + row + 1u;
+        uint32_t vis = c->is_causal ? (c->pos + row + 1u) : c->vis_fixed;
         const float *q_row = (const float *)(const void *)view_buf_row(m, c->v_q, row);
         float *out_row = (float *)(void *)view_buf_row(m, c->v_out, row);
-        const uint8_t *k_head = k_layer + (uint64_t)kh * m->lay.kv_head_stride;
-        const uint8_t *v_head = v_layer + (uint64_t)kh * m->lay.kv_head_stride;
+        const uint8_t *k_head = k_layer + (uint64_t)kh * c->head_stride;
+        const uint8_t *v_head = v_layer + (uint64_t)kh * c->head_stride;
         uint8_t q_a8[8u * AMPK_A8_32_BYTES]; /* per query head when kv_fmt == Q8_0 */
 
         for (uint32_t qi = 0; qi < qpk; qi++) {
@@ -734,18 +727,32 @@ static int attn_worker(void *p, uint32_t tid, uint32_t begin, uint32_t end) {
     return AMPK_OK;
 }
 
-/* Op 20: causal ATTN over Region 3. */
-static int exec_attn(const ampk_model *m, const uint32_t *v, uint32_t layer, float scale, uint32_t pos, uint32_t n) {
+/* Shared KV-backed attention dispatcher for causal ATTN (Region 3) and CROSS_ATTN (ENCODER_KV). */
+int ampk_op_kv_attn(const ampk_model *m, const uint32_t *v, const uint8_t *kv_base,
+                    uint64_t layer_stride, uint64_t side_stride, uint64_t head_stride,
+                    uint32_t layer, float scale, uint32_t pos, uint32_t n, int is_causal, uint32_t vis_fixed) {
     attn_ctx c;
     c.m = m;
+    c.kv_base = kv_base;
+    c.layer_stride = layer_stride;
+    c.side_stride = side_stride;
+    c.head_stride = head_stride;
     c.v_q = v[0];
     c.v_out = v[1];
     c.layer = layer;
     c.pos = pos;
     c.n = n;
+    c.is_causal = is_causal;
+    c.vis_fixed = vis_fixed;
     c.scale = scale;
     uint32_t kvh = ampk_meta32(&m->pi, AMPK_M_KV_HEADS);
     return run_par(m, n * kvh, attn_worker, &c);
+}
+
+/* Op 20: causal ATTN over Region 3. */
+static int exec_attn(const ampk_model *m, const uint32_t *v, uint32_t layer, float scale, uint32_t pos, uint32_t n) {
+    return ampk_op_kv_attn(m, v, m->r3_kv, m->lay.kv_layer_stride, m->lay.kv_side_stride,
+                           m->lay.kv_head_stride, layer, scale, pos, n, 1, 0u);
 }
 
 /* Op 21: LOGITS (projects ONLY row n - 1 into LOGITS_OUT and checks every logit finite). */
@@ -793,20 +800,22 @@ int ampk_exec_step(ampk_model *m, uint32_t pos, uint32_t n, int run_terminal) {
         switch (op) {
             case AMPK_OP_EMBED: rc = exec_embed(m, v, n); break;
             case AMPK_OP_RMSNORM:
-            case AMPK_OP_LAYERNORM: rc = exec_norm(m, op, fl, v, i0, f0, n); break;
+            case AMPK_OP_LAYERNORM: rc = ampk_op_norm(m, op, fl, v, i0, f0, n); break;
             case AMPK_OP_HEAD_RMSNORM: rc = exec_head_rmsnorm(m, v, i0, f0, n); break;
-            case AMPK_OP_QUANT_A8: rc = exec_quant_a8(m, fl, v, i0, n); break;
-            case AMPK_OP_MATMUL: rc = exec_matmul(m, fl, v, n); break;
+            case AMPK_OP_QUANT_A8: rc = ampk_op_quant_a8(m, fl, v, i0, n); break;
+            case AMPK_OP_MATMUL: rc = ampk_op_matmul(m, fl, v, n); break;
             case AMPK_OP_ADD:
             case AMPK_OP_MUL:
             case AMPK_OP_SILU:
             case AMPK_OP_SWIGLU:
             case AMPK_OP_GELU:
-            case AMPK_OP_POS_EMBED: rc = exec_elem_op(m, op, fl, v, i0, i1, pos, n); break;
+            case AMPK_OP_POS_EMBED: rc = ampk_op_elem(m, op, fl, v, i0, i1, pos, n); break;
             case AMPK_OP_ROPE: rc = exec_rope(m, v, i0, i1, pos, n); break;
             case AMPK_OP_KV_WRITE: rc = exec_kv_write(m, fl, v, i0, pos, n); break;
             case AMPK_OP_ATTN: rc = exec_attn(m, v, i0, f0, pos, n); break;
+            case AMPK_OP_CROSS_ATTN: rc = ampk_exec_cross_attn(m, v, i0, f0, n); break;
             case AMPK_OP_LOGITS: rc = run_terminal ? exec_logits(m, v, n) : AMPK_OK; break;
+            case AMPK_OP_LOGIT_RULES: rc = run_terminal ? ampk_exec_logit_rules(m, pos + n) : AMPK_OK; break;
             default: rc = AMPK_ERR_UNSUPPORTED; break;
         }
         if (rc != AMPK_OK) return rc;

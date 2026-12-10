@@ -354,6 +354,70 @@ JNIEXPORT jint JNICALL Java_com_alienlang_ampk_Ampk_nativeImageEmbed(
     return (rc == AMPK_OK) ? (jint)dim : -(jint)rc;
 }
 
+#if !defined(AMPK_JNI_IMG_PROBE)
+/* Encode Whisper 16 kHz PCM samples from a 4-byte aligned direct ByteBuffer (zero copy). */
+JNIEXPORT jint JNICALL Java_com_alienlang_ampk_Ampk_nativeAudioEncode(
+    JNIEnv *env, jclass cls, jlong h, jobject pcm_buf, jint n_samples) {
+    (void)cls;
+    jni_set_err("");
+    if (!pcm_buf || n_samples <= 0) { jni_set_err("invalid audioEncode args"); return AMPK_ERR_ARG; }
+    void *ptr = (*env)->GetDirectBufferAddress(env, pcm_buf);
+    jlong cap = (*env)->GetDirectBufferCapacity(env, pcm_buf);
+    if (!ptr || !ptr_aligned4(ptr) || cap < (jlong)n_samples * 4) {
+        jni_set_err("audioEncode requires 4-byte aligned direct ByteBuffer of >= 4*n_samples bytes");
+        return AMPK_ERR_ARG;
+    }
+    uint32_t slot = 0u;
+    ampk_model *m = jni_acquire(h, &slot);
+    if (!m) return AMPK_ERR_ARG;
+    ampk_err err = {0, NULL};
+    int rc = ampk_audio_encode(m, (const float *)ptr, (int32_t)n_samples, &err);
+    jni_release(slot);
+    if (rc != AMPK_OK) jni_set_err(err.message ? err.message : "audioEncode failed");
+    return (jint)rc;
+}
+
+/* Run one 512-sample Silero VAD v5 step; writes f32 speech probability into out_prob_buf only on AMPK_OK. */
+JNIEXPORT jint JNICALL Java_com_alienlang_ampk_Ampk_nativeVadStep(
+    JNIEnv *env, jclass cls, jlong h, jobject pcm_buf, jobject out_prob_buf) {
+    (void)cls;
+    jni_set_err("");
+    if (!pcm_buf || !out_prob_buf) { jni_set_err("null pcm or out_prob ByteBuffer"); return AMPK_ERR_ARG; }
+    void *pcm = (*env)->GetDirectBufferAddress(env, pcm_buf);
+    jlong pcap = (*env)->GetDirectBufferCapacity(env, pcm_buf);
+    void *outp = (*env)->GetDirectBufferAddress(env, out_prob_buf);
+    jlong ocap = (*env)->GetDirectBufferCapacity(env, out_prob_buf);
+    if (!pcm || !ptr_aligned4(pcm) || pcap < 512 * 4 || !outp || !ptr_aligned4(outp) || ocap < 4) {
+        jni_set_err("vadStep requires 4-byte aligned direct ByteBuffers (pcm >= 2048 B, out >= 4 B)");
+        return AMPK_ERR_ARG;
+    }
+    uint32_t slot = 0u;
+    ampk_model *m = jni_acquire(h, &slot);
+    if (!m) return AMPK_ERR_ARG;
+    float prob = 0.0f;
+    ampk_err err = {0, NULL};
+    int rc = ampk_vad_step(m, (const float *)pcm, &prob, &err);
+    if (rc == AMPK_OK) memcpy(outp, &prob, sizeof(float));
+    else jni_set_err(err.message ? err.message : "vadStep failed");
+    jni_release(slot);
+    return (jint)rc;
+}
+
+/* Reset Silero VAD v5 recurrent state. */
+JNIEXPORT jint JNICALL Java_com_alienlang_ampk_Ampk_nativeVadReset(JNIEnv *env, jclass cls, jlong h) {
+    (void)env; (void)cls;
+    jni_set_err("");
+    uint32_t slot = 0u;
+    ampk_model *m = jni_acquire(h, &slot);
+    if (!m) return AMPK_ERR_ARG;
+    ampk_err err = {0, NULL};
+    int rc = ampk_vad_reset(m, &err);
+    jni_release(slot);
+    if (rc != AMPK_OK) jni_set_err(err.message ? err.message : "vadReset failed");
+    return (jint)rc;
+}
+#endif
+
 JNIEXPORT jstring JNICALL Java_com_alienlang_ampk_Ampk_nativeLastError(JNIEnv *env, jclass cls) {
     (void)cls;
     return (*env)->NewStringUTF(env, g_jni_err);

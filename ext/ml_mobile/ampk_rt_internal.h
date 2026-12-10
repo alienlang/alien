@@ -15,6 +15,7 @@
 #include "ampk_kernels.h"
 #include "ampk_metal.h"
 #include "ampk_plan.h"
+#include "ampk_speech_abi.h"
 #include "ampk_validate.h"
 
 /* Text state machine states (Section 7.2). */
@@ -139,14 +140,21 @@ struct ampk_model {
     void *pool;
     ampk_par_run_fn par_run;
     void (*record_sp)(void *pool, uint32_t tid, uintptr_t leaf_addr);
-    /* Program slice for STEP (first_op, op_count), vision WASM ingress, and FFI tokenize result count. */
+    /* Program slices for STEP, AUDIO_ENCODE, VAD_STEP; Whisper encoder state & META inventory. */
     uint32_t step_first_op;
     uint32_t step_op_count;
+    uint32_t audio_first_op;
+    uint32_t audio_op_count;
+    uint32_t vad_first_op;
+    uint32_t vad_op_count;
+    uint32_t enc_state;
+    ampk_whisper_meta wm;
     uint8_t *wasm_ingress_ptr;
     uint32_t wasm_ingress_cap;
     uint32_t wasm_max_input;
     uint32_t wasm_ingress_valid;
     int32_t ffi_tok_count;
+    float ffi_vad_prob;
     /* Metal backend state (Sections 6.3, 7.3 step 9, 8.4). */
     void *metal_ctx;
     uint32_t metal_active;
@@ -216,11 +224,60 @@ AMPK_INTERNAL int ampk_wasm_is_open_model(const ampk_model *m);
 typedef int (*ampk_tok_iter_fn)(const void *ctx, uint32_t idx, int32_t *out);
 AMPK_INTERNAL int ampk_prefill_iter(ampk_model *m, int32_t n, ampk_tok_iter_fn iter, const void *ctx, ampk_err *e);
 
-/* Text STEP executor (ampk_ops_text.c). */
+/* Resolved tensor view reference shared between ampk_ops_text.c and ampk_ops_speech.c. */
+typedef struct {
+    uint32_t dt;
+    uint32_t layout;
+    uint32_t d0;
+    uint32_t rows;
+    const uint8_t *q;
+    const uint8_t *s;
+} ampk_ten_ref;
+
+/* Resolve a validated buffer view `vid` to its byte pointer at row `r`. */
+static inline uint8_t *ampk_view_buf_row(const ampk_model *m, uint32_t vid, uint32_t r) {
+    uint32_t np = ampk_le32(m->plan_sec + AMPK_P_PROGRAMS);
+    const uint8_t *v = m->plan_sec + AMPK_PLAN_HEADER + 16ull * np + 32ull * vid;
+    uint32_t bid = ampk_le32(v + AMPK_V_TARGET);
+    uint64_t voff = ampk_le64(v + AMPK_V_OFFSET);
+    uint32_t stride = ampk_le32(v + AMPK_V_STRIDE);
+    const uint8_t *b = m->memplan_sec + AMPK_MEMPLAN_HEADER + 32ull * bid;
+    uint64_t boff = ampk_le64(b + AMPK_B_OFFSET);
+    return m->r2_static + boff + voff + (uint64_t)r * stride;
+}
+
+/* Text STEP executor & shared op helpers (ampk_ops_text.c). */
+void ampk_view_ten(const ampk_model *m, uint32_t vid, ampk_ten_ref *out);
+int ampk_run_par(const ampk_model *m, uint32_t total, ampk_par_task_fn fn, void *ctx);
+int ampk_store_kv_row(const ampk_model *m, const float *src, uint8_t *dst, uint32_t hd, uint32_t kv_fmt);
+int ampk_op_norm(const ampk_model *m, uint32_t op, uint32_t fl, const uint32_t *v,
+                 uint32_t dim, float eps, uint32_t n);
+int ampk_op_quant_a8(const ampk_model *m, uint32_t fl, const uint32_t *v, uint32_t dim, uint32_t n);
+int ampk_op_matmul(const ampk_model *m, uint32_t fl, const uint32_t *v, uint32_t n);
+int ampk_op_elem(const ampk_model *m, uint32_t op, uint32_t fl, const uint32_t *v,
+                 uint32_t i0, uint32_t i1, uint32_t pos, uint32_t n);
+int ampk_op_kv_attn(const ampk_model *m, const uint32_t *v, const uint8_t *kv_base,
+                    uint64_t layer_stride, uint64_t side_stride, uint64_t head_stride,
+                    uint32_t layer, float scale, uint32_t pos, uint32_t n, int is_causal, uint32_t vis_fixed);
 int ampk_exec_step(ampk_model *m, uint32_t pos, uint32_t n, int run_terminal);
 
+/* Whisper META/grammar/LOGIT_RULES (ampk_whisper.c; weak fallbacks in ampk_run.c for text-only builds). */
+int ampk_whisper_parse_meta(ampk_model *m, const uint8_t *tail, uint64_t tail_len, ampk_err *e);
+uint32_t ampk_whisper_grammar_step(const ampk_whisper_meta *wm, uint32_t st, int32_t tok,
+                                   uint32_t idx, uint32_t *io_hdr_len, int *io_has_nots);
+uint32_t ampk_whisper_grammar_state(const ampk_whisper_meta *wm, const int32_t *hist, uint32_t len,
+                                    uint32_t *out_hdr_len, int *out_has_nots);
+int ampk_whisper_grammar_accept(const ampk_whisper_meta *wm, const int32_t *hist, uint32_t cur_len,
+                                const int32_t *add, uint32_t n_add);
+int ampk_exec_logit_rules(ampk_model *m, uint32_t total_len);
+
+/* Speech & VAD op executors (ampk_ops_speech.c; weak fallbacks in ampk_run.c for text-only builds). */
+int ampk_exec_cross_attn(const ampk_model *m, const uint32_t *v, uint32_t layer, float scale, uint32_t n);
+int ampk_exec_audio_encode(ampk_model *m);
+int ampk_exec_vad_step(ampk_model *m);
+
 /* Sampler core (ampk_sample.c), executed under ampk_fenv_call. */
-AMPK_INTERNAL int ampk_validate_sampling_params(const ampk_sampling *s, uint32_t vocab);
+int ampk_validate_sampling_params(const ampk_sampling *s, uint32_t vocab);
 int ampk_sample_core(const float *logits, uint32_t vocab, const uint8_t *mask,
                      const int32_t *hist, uint32_t hist_len, uint64_t philox_pos,
                      uint8_t *scratch, uint64_t scratch_size,

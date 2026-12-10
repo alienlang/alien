@@ -649,6 +649,11 @@ static int open_validate_structure(ampk_model *m, stream_cursor *cur, uint8_t *r
         ampk_tok_build_vocab_idx(&m->tok, r1 + m->lay.vocab_idx_off, m->lay.vocab_idx_size);
         m->has_tok = 1u;
     }
+    if (ampk_meta32(&m->pi, AMPK_M_MODEL_KIND) == AMPK_KIND_WHISPER) {
+        uint64_t tail_len = (meta_end > AMPK_PREFIX_BYTES) ? (meta_end - AMPK_PREFIX_BYTES) : 0u;
+        int wrc = ampk_whisper_parse_meta(m, meta_dst + AMPK_META_PREFIX_BYTES, tail_len, e);
+        if (wrc != AMPK_OK) return wrc;
+    }
     int rc = ampk_init_roles(m, e);
     if (rc != AMPK_OK) return rc;
     if (m->lay.r2_size > 0u) AMPK_MEMSET(m->r2_static, 0, (size_t)m->lay.r2_size);
@@ -868,6 +873,7 @@ static int open_core(const ampk_reader *r, int map_fd, const ampk_open_opts *opt
     rc = open_step9_metal(m, admitted_metal, req_metal, mtl_reason, &qe, &cpu_bi, &metal_bi, e);
     if (rc != AMPK_OK) goto fail_cleanup;
     m->state = AMPK_STATE_EMPTY;
+    m->enc_state = AMPK_ENC_NONE;
     *out = m;
     return AMPK_OK;
 
