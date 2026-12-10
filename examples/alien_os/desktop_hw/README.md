@@ -1,60 +1,68 @@
-# AlienOS Bare-Metal KVM Graphical Desktop Dev-Fixture & `T3-HW` Bridge
+# AlienOS Bare-Metal `1280 x 800` KVM Desktop (`T3-HW`)
 
-Bare-metal x86-64 graphical desktop integration running on Linux `/dev/kvm` via the native zero-external-dependency VMM ([`kvm_unified.c`](../unified_x64/kvm_unified.c)), live VirtIO-GPU 2D scanout, live VirtIO-Input event streams, and the pure hardware-adapter stack ([`lib/os_ui_hw.aln`](../../../lib/os_ui_hw.aln) and [`lib/os_display_paint.aln`](../../../lib/os_display_paint.aln)).
+Bare-metal x86-64 `1280 x 800` graphical desktop executing live on Linux `/dev/kvm` via a dedicated zero-external-runtime-dependency C11 VMM ([`desktop_hw_vmm.c`](desktop_hw_vmm.c)) and freestanding 64-bit guest kernel ([`desktop_hw_guest.c`](desktop_hw_guest.c)), paired with the Appendix B.5 `T3-HW` profile vector ([`t3_hw_profile_vector.aln`](t3_hw_profile_vector.aln)) and pure hardware-adapter stack ([`lib/os_ui_hw.aln`](../../../lib/os_ui_hw.aln), [`lib/os_display_paint.aln`](../../../lib/os_display_paint.aln)).
 
-## Honest Profile vs Dev-Fixture Scope
+## Architecture & Live `/dev/kvm` Scope
 
-This directory maintains an explicit boundary between the live `/dev/kvm` guest image and the separately attested Appendix B.5 `T3-HW` profile vector, recorded in `desktop_hw_manifest.sexp` and in runner output:
+All four scenarios (A, B, C, and D) execute real x86-64 guest machine instructions inside `KVM_RUN` on a 32 MiB identity-mapped 64-bit guest VM (`image_kind = "bare_metal_t3_hw_1280x800"`):
 
-- **Live KVM Guest Dev-Fixture (`image_kind = "dev_fixture_capstone_w2_320x200"`):**
-  - `desktop_hw_w2.img` embeds Capstone's 5-row demo `AOSD1` policy and boots the 4-vCPU x86-64 microkernel (`unified.elf`) plus Ring-3 trusted display server ([`user_cap_display.c`](../unified_x64/user_cap_display.c)) on a `320 x 200` VirtIO-GPU 2D scanout (`[0, 168)` untrusted client area, `[168, 200)` kernel-owned trusted overlay band).
-  - Live KVM runs are labeled `[KVM-GUEST: dev_fixture_capstone_w2_320x200]`.
-- **Separately Attested Appendix B.5 `T3-HW` Profile Vector (`t3_hw_profile_aosd1`):**
-  - [`t3_hw_profile_vector.aln`](t3_hw_profile_vector.aln) pins the canonical 7-row, 882-byte `1280 x 800` Appendix B.5 `T3-HW` `AOSD1` profile (`strip_h = 40`, `sak_chord = 2`, `privacy_led_class = 1`, `UI-SCENE-RING = 32`, `UI-MAX-INPUT-LAG-MS = 100`, `EV-L`, `takeover_credits = 2`, hardware keystore required, zero network/FS boot grants for system domains `11`, `14`, `16`, and `17`).
-  - Pins `t3_hw_profile_aosd1 = e944e1c5c5208aaecfea67adf203f7dbba2371d6d95c12fcdc7460f4743b93ec` and validates `AOSD1` + `AOSP1` cross-confinement via `os_ui_profiles` and `os_ui_cert`.
-- **Manifest & Binary Authentication:**
-  - `desktop_hw_manifest.sexp` binds `image_kind`, `t3_hw_profile_aosd1`, `vmm_sha256` (actual SHA-256 of `kvm_unified`), `image_sha256` (actual SHA-256 of `desktop_hw_w2.img`), and all ELF artifact digests.
-  - Both `build_desktop_hw.aln --check-only` and `desktop_hw_runner.aln` authenticate `kvm_unified`, `unified.elf`, and `desktop_hw_w2.img` against `desktop_hw_manifest.sexp` before executing `kvm_unified`.
-- **Private Work Directories & Fresh Per-Invocation Outputs:**
-  - Both scripts default to a freshly created private `mktemp -d` (`chmod 0700`) directory owned by the current UID and reject user-supplied symlinks, non-owner directories, or world-writable directories via `stat`.
-  - Mutable FloorPort and scanout PPM files are always written inside a fresh per-invocation `mktemp -d` subdirectory (`chmod 0700`) and verified absent before launch and non-empty after exit so stale PPMs are never reused.
+- **Guest Physical Memory & MMIO Contract ([`desktop_hw_abi.h`](desktop_hw_abi.h)):**
+  - `0x00100000`: freestanding 64-bit guest kernel ELF (`desktop_hw_guest.elf`, entered via [`desktop_hw_entry.S`](desktop_hw_entry.S) and [`desktop_hw_guest.ld`](desktop_hw_guest.ld)).
+  - `0x01000000`: `1280 x 800 x 4` (`4,096,000 B`) RGBA8 VirtIO-GPU framebuffer written directly by guest code and dumped by the VMM as a binary `P6` PPM (`3,072,016 B`).
+  - `0xD0002000`: VirtIO-GPU MMIO aperture (`KVM_EXIT_MMIO`) for framebuffer registration and tagged scanout flushes (`UNLOCKED_A`, `CONSENT_PEND`, `CONSENT_ALLOW`, `LOCKED_C`, `UNLOCKED_D`).
+  - `0xD0003000`: VirtIO-Input MMIO aperture (`KVM_EXIT_MMIO`) delivering sequenced keyboard and passphrase events with millisecond timestamps into the running guest.
+  - `0xD0004000`: P8 Hardware Keystore MMIO aperture (`KVM_EXIT_MMIO`) enforcing in-guest monotonic `wctr` sealing backed by an atomically written (`tmp + fsync + rename + dir fsync`) CRC32C-checked local FloorPort file (`AOSF`), rejecting stale `wctr <= cur_wctr` replays with `DHW_KS_ERR_ROLLBACK` and supporting `--require-floor` fail-closed startup. Note: the local host CRC32C FloorPort file provides crash-consistent persistence and in-guest `wctr` monotonic enforcement; adversarial host-file rollback defense requires hardware TPM NV storage as in `examples/alien_os/unified_x64/ktpm.c` + `kkeystore.c`.
+  - `0x3F8` / `0x604`: COM1 serial telemetry and clean VMM shutdown via `KVM_EXIT_IO`.
+- **Byte-Exact `1280 x 40` TCB Strip Proof:**
+  - The guest embeds the exact 95-glyph `5 x 8 -> 8 x 16` bitmap table from [`lib/os_ui_font.aln`](../../../lib/os_ui_font.aln) ([`desktop_hw_font.h`](desktop_hw_font.h)) and implements the exact `draw-strip-into!` algorithm of [`lib/os_display_paint.aln`](../../../lib/os_display_paint.aln).
+  - For every captured `1280 x 800` guest PPM, [`desktop_hw_runner.aln`](desktop_hw_runner.aln) verifies all `204,800` RGBA8 bytes of `[0, 1280) x [0, 40)` via `paint/os-paint-strip-verify` AND enforces a 3-way 52-bit FNV-1a lockstep between the guest's COM1-reported `strip_fnv`, the captured PPM strip, and `paint/os-paint-strip-scratch`.
+- **Appendix B.5 `T3-HW` Profile & Binary Authentication:**
+  - [`t3_hw_profile_vector.aln`](t3_hw_profile_vector.aln) pins the canonical 7-row, 882-byte `1280 x 800` Appendix B.5 `T3-HW` `AOSD1` profile (`e944e1c5c5208aaecfea67adf203f7dbba2371d6d95c12fcdc7460f4743b93ec`) and validates `AOSD1` + `AOSP1` cross-confinement.
+  - `desktop_hw_manifest.sexp` pins `image_kind`, `t3_hw_profile_aosd1`, `vmm_sha256`, and `guest_sha256`. Both `build_desktop_hw.aln --check-only` and `desktop_hw_runner.aln` authenticate every artifact via `stat` (owner/type/mode, rejecting symlinks and group-/world-writable paths) and SHA-256 before executing `desktop_hw_vmm`. Callers can additionally bind an external trust anchor via `--pin-vmm-sha256 <hex>` and `--pin-guest-sha256 <hex>`.
+  - `build_desktop_hw.aln` compiles `desktop_hw_guest.elf` with `-mgeneral-regs-only -mno-sse -mno-sse2 -mno-mmx -mno-avx` (verified at build time via `objdump -d` to contain 0 `xmm`/`ymm` instructions) so the freestanding guest never triggers `#UD` on GCC 12+ or Clang without `CR4.OSFXSR`.
+  - Both scripts default to a private `mktemp -d` (`chmod 0700`) work directory owned by the current UID, reject symlinks and group-/world-writable paths, and write FloorPort and PPM outputs into fresh per-invocation subdirectories so stale PPMs are never reused.
 
-## Verification Coverage
+## Live `/dev/kvm` Scenarios
 
-- **Pure P6 PPM Parser & Full-Band Trusted Overlay Verifier ([`t3_hw_profile_vector.aln`](t3_hw_profile_vector.aln)):**
-  - `parse-ppm-p6` supports full Netpbm whitespace (`SP`, `HT`, `LF`, `VT`, `FF`, `CR`), LF- and CR-terminated `#` comments, strict bounds (`<= 3840 x 2160`, `maxval = 255`), exact payload sizing, and untouched byte-0 binary raster preservation.
-  - `ppm-verify-w2-consent-scanout` exhaustively checks every pixel of all `32 x 320` pixels in `[0, 320) x [168, 200)` (full border rows/columns, zero spoofed red pixels, exact button geometry, per-character glyph coverage across the full disclosure string plus `DENY` and `ALLOW` labels, and deterministic full-band + client SHA-256 pins).
-- **Scenarios ([`desktop_hw_runner.aln`](desktop_hw_runner.aln)):**
-  - **Scenario A (Live KVM Consent + Coupled Software Bridges):** Boots 4-vCPU KVM with `--scanout-ppm` (fresh per-invocation path) and `--tab-delay-ms 250 --input-delay-ms 900`, verifies `CAPSTONE_W2_OK`, FloorPort `1 -> 2`, and full-band `320 x 200` PPM integrity (`[KVM-GUEST]`), then feeds real measured `elapsed_ms`, `first_flush_us`, `floor_after`, and PPM-derived submission ID into `lib/os_ui_hw.aln` P3/P7 bridges and `lib/os_display_paint.aln` TCB strip sealing (`[BRIDGE-SW]`).
-  - **Scenario B (Live KVM Premature Enter `< 400 ms` + P7 Quiet-Window Parity):** Boots 4-vCPU KVM with `--input-delay-ms 100` and fresh `--scanout-ppm`, verifies `CAPSTONE_W2_CONSENT_ERR src=14 err=9`, `CAPSTONE_DOM_END dom_id=6 why=1 code=7`, and Allow-focused overlay presentation (`[KVM-GUEST]`), then verifies exact quiet-window rejection (`ERR_STATE: competing event/loss/auth inside conservative quiet window`) in `lib/os_ui_hw.aln` P7 (`[BRIDGE-SW]`).
-  - **Scenario C (Live App Clearing + SAK Lock Fence + 100% Pixel Scan):** Composes a visible non-black app surface (`320 x 160`) into a `1280 x 800` framebuffer, asserts non-black client pixels exist, drives `SAK -> LOCKING -> keystore barrier -> LOCKED` on that live display state, and checks all `972,800` pixels in `[0, 1280) x [40, 800)` row-by-row via `u8-vec-eq-range` against an opaque-black row (`0` residual pixels, zero striding).
-  - **Scenario D (P3 Vblank Gap Custody + P6 Sensor/LED Power-Off):** Verifies `os-ui-hw-scanout-vblank` gap custody pinning/reconciliation and `os-ui-hw-sensor-power-ack` / `power-off-obs` LED readback enforcement.
-- **Strict CLI & Isolation Invariants:**
-  - `--scenario` is restricted to `all|a|b|c|d|offline` (exit `2` otherwise), `--require-kvm` is rejected on non-KVM modes (`offline`, `c`, `d`, `--check-profile`, `--check-ppm`, `--verify-ppm`), and exit `0` requires at least one passing scenario.
-  - Group 1 of [`tests/run_os_desktop_hw_kvm_test.aln`](../../../tests/run_os_desktop_hw_kvm_test.aln) performs a `parse-lisp` AST transitive import audit across `t3_hw_profile_vector.aln`, `build_desktop_hw.aln`, and `desktop_hw_runner.aln` (failing closed on unresolved imports or any transitive `desktop_wasm`, `os_keystore_fixture`, or `os_keystore_sim` import).
+- **Scenario A (Unlocked `1280 x 800` Desktop Scanout + Byte-Exact Strip + P3 Latch):**
+  - Guest renders the `1280 x 40` unlocked TCB strip (`Keys: AlienPic` / `app` / `12:00`) and live app windows (`AlienPic` + `AlienFiles`) in `[0, 1280) x [40, 800)`.
+  - Host verifies `3,072,016 B` fresh `P6` PPM, byte-exact `os-paint-strip-verify`, 3-way FNV-1a match (`1170699308421657`), live non-black app pixels, and `os_ui_hw` P3 scanout latch.
+  - Set `ALIEN_HW_KVM_OUT_PPM=<path>` (or pass `--save-ppm-dir DIR`) to save the captured `1280 x 800` bare-metal KVM desktop PPM for inspection.
+- **Scenario B (VirtIO-Input 400 ms Quiet-Window Consent inside Guest + Differential P7 Parity):**
+  - Guest anchors its 400 ms quiet window at the actual overlay-commit timestamp read from `DHW_GPU_REG_CLOCK_MS`, resets the quiet window on every competing input event, and requires an observed focus anchor before accepting `KEY_ENTER`.
+  - VMM injects `KEY_TAB` (`100..110 ms`), premature `KEY_ENTER` (`250..260 ms`, `dt = 140 ms < 400 ms`), and post-quiet-window `KEY_ENTER` (`700..710 ms`, `dt = 440 ms >= 400 ms`) into the running guest.
+  - Guest rejects premature `Enter` (`DESKTOP_HW_CONSENT_REJECT reason=quiet_window elapsed_ms=140`), commits `ALLOW` at `440 ms` (`DESKTOP_HW_CONSENT_ALLOW elapsed_ms=440`), updates the overlay `GRANTED` badge, and seals the secure consent strip (`strip_fnv=2374355733402381`). Host feeds the exact same event list and guest-reported `overlay_commit_ms` through `lib/os_ui_hw.aln` (`os-ui-hw-input-commit-act`) for differential parity, including negative checks that Tab-press-50ms-before-Enter (`1:15:1:600, 1:28:1:650`) and lone Enter without a focus anchor are rejected by both guest and `os_ui_hw`.
+- **Scenario C (SAK Lock Barrier + P8 `wctr` Anti-Rollback + 100% App-Region Blanking):**
+  - VMM injects hardware SAK (`KEY_SYSRQ`) into the running guest. Guest tests and verifies rejection of stale `wctr` replays (`rollback_rejects=2`), seals monotonic `wctr` (`1 -> 2`, persisted to FloorPort), blanks all `972,800` app pixels in `[0, 1280) x [40, 800)` to opaque black, and latches the `LOCKED` strip (`strip_fnv=375728849693417`).
+  - Host scans 100% of all `972,800` pixels row-by-row via `string-eq-at` (`0` leaked pixels, zero striding, verified by corner-pixel tamper self-check) and couples `os_ui_hw` P3/P7 lock fence transitions.
+- **Scenario D (Passphrase Unlock + P3 Gap Custody + P6 LED):**
+  - While locked and 100% blanked, VMM injects a wrong passphrase (`wrong-pass`) followed by the valid passphrase (`alien-hw-unlock`).
+  - Guest verifies SHA-256 against the provisioned digest (rejecting the wrong attempt while remaining locked, unlocking on the valid attempt), restores live `1280 x 800` app windows and the `12:02` strip (`strip_fnv=3644438029601`), and host verifies both locked and unlocked PPMs plus `os_ui_hw` P3 vblank gap custody and P6 LED power-off enforcement.
 
 ## Files
 
-- [`t3_hw_profile_vector.aln`](t3_hw_profile_vector.aln): pure Appendix B.5 `T3-HW` profile vector, `AOSD1` certificate check, Netpbm `P6` PPM parser, and full-band `[0, 320) x [168, 200)` TCB overlay verifiers.
-- [`build_desktop_hw.aln`](build_desktop_hw.aln): executable builder emitting `kvm_unified`, `unified.elf`, Ring-3 ELFs, `desktop_hw_w2.img`, and authenticated `desktop_hw_manifest.sexp` into a private `0700` directory (never touching `build/`).
-- [`desktop_hw_runner.aln`](desktop_hw_runner.aln): executable runner authenticating manifest SHA-256s and driving live `/dev/kvm` Scenarios A and B plus software-bridge Scenarios C and D (supports `--save-ppm-dir DIR` and `--verify-ppm FILE`).
-- [`tests/run_os_desktop_hw_kvm_test.aln`](../../../tests/run_os_desktop_hw_kvm_test.aln): 5-group test suite covering AST MOD isolation, PPM/CLI/work-dir guards, live KVM Scenarios A and B, full-band tamper, binary authentication, stale-PPM rejection, and full `T3-HW` lock/custody/LED lifecycles.
+- [`desktop_hw_abi.h`](desktop_hw_abi.h): shared guest/VMM physical memory map and VirtIO-GPU / VirtIO-Input / P8 Keystore MMIO ABI.
+- [`desktop_hw_font.h`](desktop_hw_font.h): exact 95-glyph `5 x 8` bitmap table from `lib/os_ui_font.aln`.
+- [`desktop_hw_entry.S`](desktop_hw_entry.S) and [`desktop_hw_guest.ld`](desktop_hw_guest.ld): minimal 64-bit bare-metal entry and linker script.
+- [`desktop_hw_guest.c`](desktop_hw_guest.c): freestanding x86-64 `1280 x 800` KVM guest implementing Scenarios A, B, C, and D.
+- [`desktop_hw_vmm.c`](desktop_hw_vmm.c): zero-external-runtime-dep C11 Linux `/dev/kvm` VMM.
+- [`t3_hw_profile_vector.aln`](t3_hw_profile_vector.aln): pure Appendix B.5 `T3-HW` profile vector, Netpbm `P6` PPM parser, strip RGBA extractor, and zero-striding blanking scanner.
+- [`build_desktop_hw.aln`](build_desktop_hw.aln): executable builder emitting `desktop_hw_vmm`, `desktop_hw_guest.elf`, and authenticated `desktop_hw_manifest.sexp` into a private `0700` directory.
+- [`desktop_hw_runner.aln`](desktop_hw_runner.aln): executable runner authenticating manifest SHA-256s and driving live `/dev/kvm` Scenarios A, B, C, and D (plus `--scenario offline`, `--check-profile`, `--check-ppm`, `--verify-ppm`).
 
 ## Build, Run & Test
 
 ```sh
-export PATH="$PWD/build:$PATH"
-
-# 1. Create a private 0700 work directory and build the KVM dev-fixture & manifest
+# 1. Build the bare-metal 1280x800 KVM VMM, guest ELF, and authenticated manifest
 WORK_DIR=$(mktemp -d /tmp/alien-desktop-hw-XXXXXX)
 chmod 0700 "$WORK_DIR"
 ./build/alien-run --lib-dir lib examples/alien_os/desktop_hw/build_desktop_hw.aln "$WORK_DIR"
 
-# 2. Run all 4 scenarios (and optionally save the live VirtIO-GPU scanout PPM)
+# 2. Run all 4 live /dev/kvm scenarios (and optionally save captured 1280x800 PPMs)
 ./build/alien-run --lib-dir lib examples/alien_os/desktop_hw/desktop_hw_runner.aln \
   --work-dir "$WORK_DIR" --save-ppm-dir "$WORK_DIR/ppms" --require-kvm
 
-# 3. Run the 5-group KVM & T3-HW desktop test suite (fails closed on missing /dev/kvm with --require-kvm)
+# 3. Run the 6-group bare-metal KVM desktop test suite (fails closed on missing /dev/kvm)
 ./build/alien-run --lib-dir lib tests/run_os_desktop_hw_kvm_test.aln --require-kvm
 
 # 4. Run the companion pure T3-HW adapter unit suite

@@ -1,7 +1,7 @@
 ;;; lib/os_ui_service.aln -- T3 stateful desktop service implementing the versioned desktop
 ;;; service ABI (ui_version = 1) over os_k_boot / os_k_exec / os_k_read without modifying os_service.
 ;;;
-;;; Pure (--caps none); imports ONLY result, json, os_sys, os_ui_svc (exact Section 2.2 item 14).
+;;; Pure (--caps none); imports ONLY result, os_ui_json_lite, os_sys, os_ui_svc (exact Section 2.2 item 14).
 ;;; Enforces broker-owned outer envelopes, pre-parse request-credit debits (malformed JSON ->
 ;;; committed ERR_ARG), per-endpoint isolated 16-record / 64 KiB response retention, strict req_id
 ;;; high-water marks, typed dependency revalidation on replays and deferred os_k_read, minimal
@@ -40,7 +40,7 @@
     os-ui-service-k-exec os-ui-service-k-read os-ui-service-update-kst)
 
   (import result :as res)
-  (import json :as json)
+  (import os_ui_json_lite :as json)
   (import os_sys :as y)
   (import os_consent :as con)
   (import os_ui_svc :as svc)

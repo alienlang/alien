@@ -1392,6 +1392,7 @@ test-os-desktop: build/alien-compiler build/alien build/alien-lean build/alien-r
 	build/alien-run --lib-dir lib tests/run_os_desktop_hw_test.aln; \
 	build/alien-run --lib-dir lib tests/run_os_desktop_hw_kvm_test.aln; \
 	build/alien-run --lib-dir lib examples/alien_os/desktop/apps/test_desktop_apps.aln; \
+	build/alien-run --lib-dir lib examples/alien_os/desktop/render_showcase_gif.aln --check; \
 	d=$$(mktemp -d); trap 'rm -rf "$$d"' EXIT; \
 	ALIEN_DESKTOP_DIST="$$d" build/alien-run --lib-dir lib examples/alien_os/desktop/build_desktop.aln; \
 	if command -v node >/dev/null 2>&1; then ALIEN_DESKTOP_DIST="$$d" node tests/web/desktop_e2e_test.mjs; else echo "[SKIP] tests/web/desktop_e2e_test.mjs: node not found"; fi

@@ -40,17 +40,35 @@
         "invalid wasm magic")
   (scan-wasm-secs b 8 0 0))
 
-;; Generate a tiny TC1 worker entry module importing app_ui (or os_ui_decode) with exact 3 port imports.
+;; Generate a TC1 worker entry module importing app_ui (or os_ui_decode) with exact 3 port imports.
 (def- worker-entry-src ((app-mod str) (mode-id i64)) -> str
-  (cat "(import " app-mod " :as app)\n"
-       "(extern-c port-exec \"port_exec\" ((op i64) (arg i64)) -> i64)\n"
-       "(extern-c port-read \"port_read\" ((slot i64)) -> i64)\n"
-       "(extern-c port-wait \"port_wait\" ((ms i64)) -> i64)\n"
-       "(def worker-step ((w i64) (h i64)) -> i64 !ffi\n"
-       "  (let* ((r1 (port-exec " (str mode-id) " (fx+ w h)))\n"
-       "         (r2 (port-read r1)))\n"
-       "    (port-wait r2)))\n"
-       "(export-c \"worker_step\" worker-step ((w i64) (h i64)) -> i64)\n"))
+  (if (fx= mode-id 17)
+    (cat "(import " app-mod " :as app)\n"
+         "(extern-c port-exec \"port_exec\" ((op i64) (arg i64)) -> i64)\n"
+         "(extern-c port-read \"port_read\" ((slot i64)) -> i64)\n"
+         "(extern-c port-wait \"port_wait\" ((ms i64)) -> i64)\n"
+         "(def worker-step ((w i64) (h i64)) -> i64 !ffi\n"
+         "  (let* ((r1 (port-exec 17 (fx+ w h)))\n"
+         "         (r2 (port-read r1)))\n"
+         "    (port-wait r2)))\n"
+         "(def worker-check-png ((hi i64) (lo i64) (w i64) (h i64)) -> i64\n"
+         "  (if (and (fx= hi 2303741511) (fx= lo 218765834) (fx>= w 1) (fx<= w 2048) (fx>= h 1) (fx<= h 2048))\n"
+         "    (fx* w h) 0))\n"
+         "(export-c \"worker_step\" worker-step ((w i64) (h i64)) -> i64)\n"
+         "(export-c \"worker_check_png\" worker-check-png ((hi i64) (lo i64) (w i64) (h i64)) -> i64)\n")
+    (cat "(import " app-mod " :as app)\n"
+         "(extern-c port-exec \"port_exec\" ((op i64) (arg i64)) -> i64)\n"
+         "(extern-c port-read \"port_read\" ((slot i64)) -> i64)\n"
+         "(extern-c port-wait \"port_wait\" ((ms i64)) -> i64)\n"
+         "(def worker-step ((w i64) (h i64)) -> i64 !ffi\n"
+         "  (let* ((cols (app/ui-grid-cols w 8 140))\n"
+         "         (r1 (port-exec " (str mode-id) " (fx+ (fx+ w h) cols)))\n"
+         "         (r2 (port-read r1)))\n"
+         "    (port-wait r2)))\n"
+         "(def worker-layout-cols ((w i64) (gap i64) (min-w i64)) -> i64\n"
+         "  (app/ui-grid-cols w gap min-w))\n"
+         "(export-c \"worker_step\" worker-step ((w i64) (h i64)) -> i64)\n"
+         "(export-c \"worker_layout_cols\" worker-layout-cols ((w i64) (gap i64) (min-w i64)) -> i64)\n")))
 
 ;; Compile one TC1 --wasm-import-memory worker module, verify zero Section 5 memory, and return (map cid bytes gzip).
 (def- build-worker ((tdir str) (out-dir str) (name str) (lib-dir str) (app-mod str) (mode-id i64) (max-pages i64))

@@ -14,6 +14,7 @@
     T3-HW-AOSD1-WIRE-LEN T3-HW-AOSD1-SHA256-PIN T3-HW-AOSD1-HEADER-HEX
     T3-HW-VIRTIO-W T3-HW-VIRTIO-H T3-HW-VIRTIO-CLIENT-H T3-HW-VIRTIO-BAND-Y0 T3-HW-VIRTIO-BAND-Y1
     T3-HW-W2-OVL-BAND-SHA256-PIN T3-HW-W2-CLIENT-SHA256-PIN T3-HW-W2-DISCLOSURE-TEXT
+    T3-HW-KVM-PPM-BYTES
     ;; T3-HW platform descriptor & Appendix B.5 profile builders
     T3HwPlatformDesc make-t3hwplatformdesc t3hwplatformdesc-p
     t3hwplatformdesc-tier t3hwplatformdesc-max-refresh-hz t3hwplatformdesc-takeover-credits
@@ -28,6 +29,7 @@
     PpmImage make-ppmimage ppmimage-p ppmimage-w ppmimage-h ppmimage-maxval ppmimage-rgb
     parse-ppm-p6 ppm-pixel-at ppm-pixel-eq-p ppm-band-sha256
     ppm-region-nonblack-count ppm-region-color-count ppm-region-all-black-p
+    ppm-rows-all-black-fast-p ppm-strip-to-rgba-u8
     ppm-verify-tcb-overlay-band ppm-verify-w2-band-semantic ppm-verify-w2-consent-scanout ppm-make-synthetic)
 
   (import result :as res)
@@ -91,6 +93,8 @@
   ;; Expected consent disclosure text rendered across [8, 242) x [172, 179) in the Capstone W2 trusted band.
   (def T3-HW-W2-DISCLOSURE-TEXT () -> str
     "EXPORT sunset.ppm -> 10.42.0.1:4242 UDP")
+  ;; Exact byte size of a 1280x800 P6 PPM ("P6\n1280 800\n255\n" = 16 B + 1280*800*3 = 3,072,000 B).
+  (def T3-HW-KVM-PPM-BYTES () -> i64 3072016)
 
   ;; ---------------------------------------------------------------------------
   ;; 2. Appendix B.5 T3-HW Platform Descriptor & Profile Vector
@@ -370,6 +374,50 @@
   ;; True when every pixel in [x0, x1) x [y0, y1) is pure black (0, 0, 0).
   (def ppm-region-all-black-p ((img PpmImage) (x0 i64) (y0 i64) (x1 i64) (y1 i64)) -> bool
     (fx= (ppm-region-nonblack-count img x0 y0 x1 y1) 0))
+
+  ;; Build a string of n zero bytes by repeated doubling.
+  (def- make-zero-bytes ((acc str) (n i64)) -> str
+    (cond
+      ((fx<= n 0) "")
+      ((fx>= (len acc) n) (sub acc 0 n))
+      (t (make-zero-bytes (cat acc acc) n))))
+
+  ;; Check every row y in [y, y1) of rgb against zero-row using zero-alloc string-eq-at (zero striding).
+  (def- scan-zero-rows ((rgb str) (rbytes i64) (zero-row str) (y i64) (y1 i64)) -> bool
+    (cond
+      ((fx>= y y1) t)
+      ((not (string-eq-at rgb (fx* y rbytes) zero-row)) nil)
+      (t (scan-zero-rows rgb rbytes zero-row (fx+ y 1) y1))))
+
+  ;; Fast 100% exhaustive check that every pixel in [0, w) x [y0, y1) is pure black (0, 0, 0) with zero striding.
+  (def ppm-rows-all-black-fast-p ((img PpmImage) (y0 i64) (y1 i64)) -> bool
+    (let ((w (ppmimage-w img)) (h (ppmimage-h img)))
+      (if (or (fx< y0 0) (fx> y0 y1) (fx> y1 h))
+        nil
+        (let* ((rbytes (fx* w 3))
+               (zero-row (make-zero-bytes (bytes-byte 0) rbytes)))
+          (scan-zero-rows (ppmimage-rgb img) rbytes zero-row y0 y1)))))
+
+  ;; Convert n RGB pixels from rgb string into opaque RGBA8 u8-vec buf in place ([r, g, b, 255]).
+  (def- rgb-to-rgba-loop! ((rgb str) (buf !u8-vec) (i i64) (n i64)) -> !u8-vec
+    (if (fx>= i n)
+      buf
+      (let* ((si (fx* i 3))
+             (r (byte rgb si))
+             (g (byte rgb (fx+ si 1)))
+             (b (byte rgb (fx+ si 2)))
+             (le (fxor r (fxor (fxshl g 8) (fxor (fxshl b 16) (fxshl 255 24)))))
+             ((b1 !u8-vec) (u8-vec-set-u32 buf (fxshl i 2) le)))
+        (rgb-to-rgba-loop! rgb b1 (fx+ i 1) n))))
+
+  ;; Extract top strip [0, w) x [0, strip-h) of a P6 PpmImage as opaque RGBA8 u8-vec for os_display_paint verification.
+  (def ppm-strip-to-rgba-u8 ((img PpmImage) (strip-h i64)) -> u8-vec
+    (let ((w (ppmimage-w img)) (h (ppmimage-h img)))
+      (if (or (fx<= strip-h 0) (fx> strip-h h) (fx<= w 0))
+        (u8-vec-make 0 0)
+        (let* ((npix (fx* w strip-h))
+               ((b0 !u8-vec) (u8-vec-make (fxshl npix 2) 0)))
+          (rgb-to-rgba-loop! (ppmimage-rgb img) b0 0 npix)))))
 
   ;; Verify kernel-owned TCB overlay band [band-y0, band-y1): non-blank TCB content, full top/bottom white
   ;; border rows (every column), and zero spoofed untrusted red (255, 0, 0) pixels inside the trusted band.

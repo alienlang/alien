@@ -175,6 +175,10 @@
                        (fx= (sm/os-ui-sm-p3-recovery-allowed tcls tcls live-qs 999 901 2030 dl) 0)
                        (res/err-p (hw/os-ui-hw-scanout-submit sr 21 tcls t 901 0 (fx+ dl 1)))
                        (fx= (sm/os-ui-sm-p3-recovery-allowed tcls tcls live-qs 901 901 (fx+ dl 1) dl) 0)
+                       (res/err-p (hw/os-ui-hw-scanout-submit sr 21 tcls t 901 0 -1))
+                       (fx= (sm/os-ui-sm-p3-recovery-allowed tcls tcls live-qs 901 901 -1 -1) 0)
+                       (fx= (sm/os-ui-sm-p3-recovery-allowed tcls tcls live-qs 901 901 -1 dl) 0)
+                       (fx= (sm/os-ui-sm-p3-recovery-allowed tcls tcls live-qs 901 901 2030 -1) 0)
                        (res/ok-p (hw/os-ui-hw-scanout-submit sr 21 tcls t 901 0 2030))
                        (fx= (sm/os-ui-sm-p3-recovery-allowed tcls tcls live-qs 901 901 2030 dl) 1)
                        (fx= (sm/os-ui-sm-p3-next-quarantine-gen (hw/HW-QSTATE-RUNNING) 1 1) 2)
@@ -414,21 +418,130 @@
     (if ok (print "[PASS] Gate 1d (LF): live os_ui_svc confinement, 2^40 revoke & Wasm MAC parity OK") nil)
     ok))
 
+;; Family 5+6 parity: live os_ui_hw + os_ui_svc hardening (bounds, tick-reset, blank-serial,
+;; att-epochs, monotonic last-loss, stale sub_rev & KIND-SUB dom=100 parent binding).
+(def- test-parity-hardening () -> bool !io
+  (let* ((ok t)
+         ;; P3 submit timestamp bounds, blank-serial positivity/monotonicity, tick-reset-terminal & retry cap
+         (s0 (hw/os-ui-hw-scanout-new 7 1))
+         (s1 (res/ok-val (hw/os-ui-hw-scanout-baseline s0 7 1 1 10 100)))
+         (ok (chk (and (res/err-p (hw/os-ui-hw-scanout-submit s1 5 (hw/HW-FC-LOCK) t 0 0 -1))
+                       (fx= (sm/os-ui-sm-p3-can-submit-time 5 -1 1 1) 0)
+                       (fx= (sm/os-ui-sm-p3-can-submit-time 5 1000 1 1) 1)
+                       (fx= (sm/os-ui-sm-p3-can-submit-time 5 (fx+ (sm/SM-MAX-ID) 1) 1 1) 0))
+                  "hardening parity: P3 submit timestamp 52-bit nat bounds" ok))
+         (sq (hw/os-ui-hw-scanout-quarantine s1))
+         (sq-req (res/ok-val (hw/os-ui-hw-scanout-request-blank sq t t 77)))
+         (ok (chk (and (res/err-p (hw/os-ui-hw-scanout-blank sq-req 77 0))
+                       (fx= (sm/os-ui-sm-p3-can-blank-complete (hw/HW-QSTATE-QUARANTINED) 77 77 0 100) 0)
+                       (res/err-p (hw/os-ui-hw-scanout-blank sq-req 77 100))
+                       (fx= (sm/os-ui-sm-p3-can-blank-complete (hw/HW-QSTATE-QUARANTINED) 77 77 100 100) 0)
+                       (res/ok-p (hw/os-ui-hw-scanout-blank sq-req 77 101))
+                       (fx= (sm/os-ui-sm-p3-can-blank-complete (hw/HW-QSTATE-QUARANTINED) 77 77 101 100) 1))
+                  "hardening parity: P3 blank-complete positive monotonic serial" ok))
+         ;; Recovery retry increment + tick-reset-terminal monotonic & 2,000 ms window parity
+         (sq-em (res/ok-val (hw/os-ui-hw-scanout-submit sq 20 (hw/HW-FC-EMERGENCY) t 0 0 2000)))
+         (sq-tk (res/ok-val (hw/os-ui-hw-scanout-vblank sq-em 1 11 101 20 2010)))
+         (sr1 (res/ok-val (hw/os-ui-hw-scanout-begin-recovery sq-tk 7 2 (hw/uihwscanout-scanout-gen sq-tk)
+                            (hw/uihwscanout-fence-gen sq-tk) 901 0 2020)))
+         (sr1-sub (res/ok-val (hw/os-ui-hw-scanout-submit sr1 21 (hw/uihwscanout-recovery-target-class sr1) t 901 0 2030)))
+         (sr1-run (res/ok-val (hw/os-ui-hw-scanout-vblank sr1-sub 1 12 102 21 2040)))
+         (tr-arm (hw/os-ui-hw-scanout-tick-reset-terminal sr1-run 5000 t))
+         (tr-back (hw/os-ui-hw-scanout-tick-reset-terminal tr-arm 4000 t))
+         (tr-short (hw/os-ui-hw-scanout-tick-reset-terminal tr-arm 6999 t))
+         (tr-clear (hw/os-ui-hw-scanout-tick-reset-terminal tr-arm 7000 t))
+         (ok (chk (and (fx= (hw/uihwscanout-recovery-retries sr1-run) 1)
+                       (fx= (sm/os-ui-sm-p3-next-recovery-retries (hw/HW-QSTATE-QUARANTINED) 0 0 1 2020 1) 1)
+                       (fx= (sm/os-ui-sm-p3-next-qstate (hw/HW-QSTATE-QUARANTINED) 0 1 2020 1) (hw/HW-QSTATE-RECOVERING))
+                       (fx= (sm/os-ui-sm-p3-can-begin-recovery (hw/HW-QSTATE-QUARANTINED) 1 3 901 2020) 0)
+                       (fx= (sm/os-ui-sm-p3-next-qstate (hw/HW-QSTATE-QUARANTINED) 3 1 2020 1) (hw/HW-QSTATE-QUARANTINED))
+                       (fx= (hw/uihwscanout-reset-terminal-since-ms tr-arm) 5000)
+                       (fx= (sm/os-ui-sm-p3-tick-reset-since (hw/HW-QSTATE-RUNNING) 0 5000 1) 5000)
+                       (fx= (hw/uihwscanout-recovery-retries tr-back) 1)
+                       (fx= (sm/os-ui-sm-p3-tick-reset-retries (hw/HW-QSTATE-RUNNING) 1 5000 4000 1) 1)
+                       (fx= (hw/uihwscanout-recovery-retries tr-short) 1)
+                       (fx= (sm/os-ui-sm-p3-tick-reset-retries (hw/HW-QSTATE-RUNNING) 1 5000 6999 1) 1)
+                       (fx= (hw/uihwscanout-recovery-retries tr-clear) 0)
+                       (fx= (sm/os-ui-sm-p3-tick-reset-retries (hw/HW-QSTATE-RUNNING) 1 5000 7000 1) 0))
+                  "hardening parity: P3 tick-reset-terminal monotonicity, 2000ms window & retry cap" ok))
+         ;; P7 live att-epochs check & monotonic seq-reset last-loss-us
+         (b0 (hw/os-ui-hw-input-set-lock (hw/os-ui-hw-input-new 7 t 1) (hw/HW-LOCK-UNLOCKED) 1000))
+         (d0 (hw/uihwinputbridge-inputd b0))
+         (ra1 (inpd/inputd-attach d0 1 (inpd/INPUT-CLASS-KBD) t 16 1 2000))
+         (b1 (ingest-all b0 (inpd/inputdres-records ra1) 2500))
+         (br1 (res/ok-val (hw/os-ui-hw-input-seq-reset b1 1 2 5000)))
+         (br2 (res/ok-val (hw/os-ui-hw-input-seq-reset br1 2 3 3000)))
+         (ok (chk (and (fx= (hw/uihwinputbridge-last-loss-us br1) 5000)
+                       (fx= (hw/uihwinputbridge-last-loss-us br2) 5000)
+                       (fx= (sm/os-ui-sm-p7-next-last-loss 0 5000) 5000)
+                       (fx= (sm/os-ui-sm-p7-next-last-loss 5000 3000) 5000)
+                       (fx= (sm/os-ui-sm-p7-rec-event-authorized 1 1 1 1 1 3000 3050) 1)
+                       (fx= (sm/os-ui-sm-p7-rec-event-authorized 0 1 1 1 1 3000 3050) 0)
+                       (fx= (sm/os-ui-sm-p7-rec-event-authorized 1 1 2 1 1 3000 3050) 0)
+                       (fx= (sm/os-ui-sm-p7-rec-event-authorized 1 1 1 1 1 -1 3050) 0))
+                  "hardening parity: P7 att-epochs stale rejection & monotonic seq-reset last-loss-us" ok))
+         ;; LF stale sub_rev guard & KIND-SUB dom=100 c_in_mask=0/1 + dom=11/17 rejection against live os_ui_svc
+         (st0 (make-unlocked-svc 1000))
+         (st-t1 (res/ok-val (uisvc/os-ui-svc-register-supervised-tab st0 5 1 100 0)))
+         (p5 (y/make-principal 7 "alien-browser" 1))
+         (rc5 (uisvc/os-ui-svc-dispatch st-t1 p5 "ui_surface_create" (vec 1 (ui/KIND-WINDOW) 400 300 0)))
+         (st-w5 (car rc5))
+         (sh5 (get (uisvc/uioutcome-payload (cdr rc5)) "surface_handle"))
+         (rd1 (uisvc/os-ui-svc-dispatch st-w5 p5 "ui_surface_derive" (vec sh5 100 (vec 10 10 100 100) 1 0 5000)))
+         (rev1 (get (uisvc/uioutcome-payload (cdr rd1)) "revoke_handle"))
+         (rd2 (uisvc/os-ui-svc-dispatch (car rd1) p5 "ui_surface_derive" (vec sh5 100 (vec 10 10 100 100) 1 0 5000)))
+         (rev2 (get (uisvc/uioutcome-payload (cdr rd2)) "revoke_handle"))
+         (rd-in1 (uisvc/os-ui-svc-dispatch st-w5 p5 "ui_surface_derive" (vec sh5 100 (vec 10 10 100 100) 1 1 5000)))
+         (rd-d11 (uisvc/os-ui-svc-dispatch st-w5 p5 "ui_surface_derive" (vec sh5 11 (vec 10 10 100 100) 1 0 5000)))
+         (rd-d17 (uisvc/os-ui-svc-dispatch st-w5 p5 "ui_surface_derive" (vec sh5 17 (vec 10 10 100 100) 1 0 5000)))
+         (rr1 (uisvc/os-ui-svc-dispatch (car rd2) p5 "ui_surface_revoke" (vec rev1)))
+         (gen-after-1 (get (uisvc/uioutcome-payload (cdr rr1)) "tab_gen"))
+         (rr2 (uisvc/os-ui-svc-dispatch (car rr1) p5 "ui_surface_revoke" (vec rev2)))
+         (gen-after-2 (get (uisvc/uioutcome-payload (cdr rr2)) "tab_gen"))
+         (ok (chk (and (fx= gen-after-1 2)
+                       (fx= (sm/os-ui-sm-lf-sub-revoke-next-gen 1 1) 2)
+                       (fx= gen-after-2 2)
+                       (fx= (sm/os-ui-sm-lf-sub-revoke-next-gen 2 1) 2)
+                       (equal (uisvc/uioutcome-status (cdr rd1)) "OK")
+                       (fx= (sm/os-ui-sm-lf-can-derive-sub 1 100 5 5 1 1 0 1 0 0) 1)
+                       (not (equal (uisvc/uioutcome-status (cdr rd-in1)) "OK"))
+                       (fx= (sm/os-ui-sm-lf-can-derive-sub 1 100 5 5 1 1 0 1 1 1) 0)
+                       (not (equal (uisvc/uioutcome-status (cdr rd-d11)) "OK"))
+                       (fx= (sm/os-ui-sm-lf-can-derive-sub 1 11 5 5 1 1 0 0 1 0) 0)
+                       (not (equal (uisvc/uioutcome-status (cdr rd-d17)) "OK"))
+                       (fx= (sm/os-ui-sm-lf-can-derive-sub 1 17 5 5 1 1 0 0 1 0) 0)
+                       (fx= (sm/os-ui-sm-lf-can-derive-sub 1 6 5 5 1 1 0 0 1 1) 1)
+                       (fx= (sm/os-ui-sm-lf-can-derive-sub 1 6 5 5 1 1 0 0 0 1) 0)
+                       (fx= (sm/os-ui-sm-lf-can-derive-sub 1 99 5 5 1 1 0 1 0 0) 0)
+                       (fx= (sm/os-ui-sm-lf-can-derive-sub 1 100 6 5 1 1 0 1 0 0) 0))
+                  "hardening parity: LF stale sub_rev no-bump, subset in-mask & dom=11/17/100 derivation" ok)))
+    (if ok (print "[PASS] Gate 1e (Hardening): live os_ui_hw + os_ui_svc bounds/tick/epoch/sub_rev parity OK") nil)
+    ok))
+
 ;; ---------------------------------------------------------------------------
 ;; Gate 2: Zero-Drift Re-Extraction via build/alien-lean
 ;; ---------------------------------------------------------------------------
 
-;; Comma-separated list of all 22 extracted decision/transition roots in lib/os_ui_hw_sm.aln.
+;; Comma-separated list of all 33 extracted decision/transition roots in lib/os_ui_hw_sm.aln.
 (def- sm-roots () -> str
   (cat "os_ui_hw_sm/os-ui-sm-p3-can-release-sub,"
        "os_ui_hw_sm/os-ui-sm-p3-next-lock-latched-gen,"
        "os_ui_hw_sm/os-ui-sm-p3-can-complete-lock,"
        "os_ui_hw_sm/os-ui-sm-p3-next-quarantine-gen,"
        "os_ui_hw_sm/os-ui-sm-p3-recovery-allowed,"
+       "os_ui_hw_sm/os-ui-sm-p3-can-submit-time,"
+       "os_ui_hw_sm/os-ui-sm-p3-can-blank-complete,"
+       "os_ui_hw_sm/os-ui-sm-p3-tick-reset-retries,"
+       "os_ui_hw_sm/os-ui-sm-p3-tick-reset-since,"
+       "os_ui_hw_sm/os-ui-sm-p3-can-begin-recovery,"
+       "os_ui_hw_sm/os-ui-sm-p3-next-recovery-retries,"
+       "os_ui_hw_sm/os-ui-sm-p3-next-qstate,"
        "os_ui_hw_sm/os-ui-sm-p7-ev-kind-activating,"
        "os_ui_hw_sm/os-ui-sm-p7-can-activate,"
        "os_ui_hw_sm/os-ui-sm-p7-sak-reclaim-active,"
        "os_ui_hw_sm/os-ui-sm-p7-next-trunc-floor,"
+       "os_ui_hw_sm/os-ui-sm-p7-rec-event-authorized,"
+       "os_ui_hw_sm/os-ui-sm-p7-next-last-loss,"
        "os_ui_hw_sm/os-ui-sm-p6-on-power-loss-epoch,"
        "os_ui_hw_sm/os-ui-sm-p6-resync-valid-state,"
        "os_ui_hw_sm/os-ui-sm-p6-hw-power-state-valid,"
@@ -441,7 +554,9 @@
        "os_ui_hw_sm/os-ui-sm-lf-mac-app-handle,"
        "os_ui_hw_sm/os-ui-sm-lf-can-burn-receipt,"
        "os_ui_hw_sm/os-ui-sm-lf-can-materialize-outcome,"
-       "os_ui_hw_sm/os-ui-sm-lf-can-focus-request"))
+       "os_ui_hw_sm/os-ui-sm-lf-can-focus-request,"
+       "os_ui_hw_sm/os-ui-sm-lf-sub-revoke-next-gen,"
+       "os_ui_hw_sm/os-ui-sm-lf-can-derive-sub"))
 
 ;; Expand and extract Alien source text src into dir/OsUiHwSmExtracted.lean; returns t on success.
 (def- extract-sm-into ((root str) (src str) (dir str)) -> bool (!io !fs !exec !try)
@@ -518,7 +633,7 @@
          nil)
         (t (no-escape-tokens-p (cdr lines) nil))))))
 
-;; All 39 public theorem names required in OsUiHwSmSafety.lean and its #print axioms output.
+;; All 55 public theorem names required in OsUiHwSmSafety.lean and its #print axioms output.
 (def- required-theorems () -> (list str)
   (list "p3_release_sub_iff" "p3_custody_required_for_release"
         "p3_next_lock_latched_gen_resets_on_fault_or_quarantine"
@@ -542,7 +657,21 @@
         "lf_decode_dom17_never_reads_result"
         "lf_locked_or_quarantined_never_burns_receipt_or_materializes"
         "lf_can_focus_request_iff"
-        "lf_secure_mode_or_locked_or_hidden_blocks_focus_request"))
+        "lf_secure_mode_or_locked_or_hidden_blocks_focus_request"
+        "p3_can_submit_time_iff" "p3_can_blank_complete_iff"
+        "p3_blank_complete_requires_positive_monotonic_serial"
+        "p3_tick_reset_retries_no_premature_clear"
+        "p3_tick_reset_retries_clears_after_window"
+        "p3_can_begin_recovery_iff"
+        "p7_rec_event_authorized_iff" "p7_rec_event_rejects_stale_att_epoch"
+        "p7_next_last_loss_monotonic"
+        "lf_sub_revoke_stale_gen_no_bump"
+        "lf_can_derive_sub_iff"
+        "lf_derive_sub_requires_parent_binding_and_zero_input"
+        "lf_derive_sub_zero_parent_input_forces_zero_child"
+        "p3_trace_retries_never_decrease_without_reset_window"
+        "p3_trace_exhausted_retries_never_reenters_recovering"
+        "p3_trace_post_fault_never_completes_lock_without_fresh_latch"))
 
 ;; True iff every comma-separated axiom token inside a `#print axioms` bracket list is standard Lean.
 (def- axiom-tokens-ok-p ((toks (list str))) -> bool
@@ -653,7 +782,31 @@
     (list "LF: drop dom=17 ui-decode confinement in can-materialize-outcome"
           "(fx= gen-match 1)\n             (not (fx= dom-id 17))"
           "(fx= gen-match 1)\n             t"
-          "lf_decode_dom17_never_reads_result")))
+          "lf_decode_dom17_never_reads_result")
+    (list "P3: drop blank-serial strict monotonicity in can-blank-complete"
+          "(fx> blank-serial last-latch-serial))"
+          "(fx>= blank-serial last-latch-serial))"
+          "p3_blank_complete_requires_positive_monotonic_serial")
+    (list "P3: clear retries prematurely before 2000ms in tick-reset-retries"
+          "((fx>= (fx- now-ms since-ms) 2000) 0)\n      (t retries)))"
+          "((fx>= (fx- now-ms since-ms) 1000) 0)\n      (t retries)))"
+          "p3_tick_reset_retries_no_premature_clear")
+    (list "P3-inductive: drop retries < 3 budget cap in next-qstate BEGIN-RECOVERY"
+          "(fx= step-kind 1)\n       (if (and (fx= qstate 2) (fx= arg 1) (fx>= retries 0) (fx< retries 3)\n                (fx>= now-ms 0) (fx<= now-ms 4503599627370495))\n         3"
+          "(fx= step-kind 1)\n       (if (and (fx= qstate 2) (fx= arg 1) (fx>= retries 0) t\n                (fx>= now-ms 0) (fx<= now-ms 4503599627370495))\n         3"
+          "p3_trace_exhausted_retries_never_reenters_recovering")
+    (list "P7: drop live att-epochs match in rec-event-authorized"
+          "(fx= rec-att-ep live-att-ep)\n             (fx> live-auth-gen 0)"
+          "t\n             (fx> live-auth-gen 0)"
+          "p7_rec_event_rejects_stale_att_epoch")
+    (list "LF: drop stale sub_rev gen match in sub-revoke-next-gen"
+          "(if (and (fx= live-tab-gen revoked-tab-gen)\n             (fx>= live-tab-gen 0)"
+          "(if (and t\n             (fx>= live-tab-gen 0)"
+          "lf_sub_revoke_stale_gen_no_bump")
+    (list "LF: drop c_in_mask == 0 check in can-derive-sub"
+          "(fx= net-recv-ok 0)\n                    (fx= c-in-mask 0))"
+          "(fx= net-recv-ok 0)\n                    t)"
+          "lf_derive_sub_requires_parent_binding_and_zero_input")))
 
 ;; True when needle occurs exactly once in hay.
 (def- once-p ((hay str) (needle str)) -> bool
@@ -736,7 +889,7 @@
              (sout (cat (at r-saf 1) (at r-saf 2)))
              (ok (chk (fx= (at r-saf 0) 0) (cat "compile OsUiHwSmSafety.lean: " sout) ok))
              (ok (chk (all-theorems-printed-p sout (required-theorems))
-                      "all 39 public theorems audited by #print axioms" ok))
+                      "all 55 public theorems audited by #print axioms" ok))
              (ok (chk (and (only-std-axioms-p sout)
                            (not (s/contains sout "sorryAx"))
                            (not (s/contains sout "ofReduceBool"))
@@ -744,7 +897,7 @@
                       "all #print axioms entries use only standard Lean axioms (0 sorryAx)" ok)))
         (if ok
           (progn
-            (print "[PASS] Gate 3: Lean 4.36.0 verified 39 public theorems (0 sorry, 0 sorryAx, strict imports)")
+            (print "[PASS] Gate 3: Lean 4.36.0 verified 55 public theorems (0 sorry, 0 sorryAx, strict imports)")
             (let* ((src (read-file (sh/path-join root "lib/os_ui_hw_sm.aln")))
                    (mok (run-mutations-loop root src saf-lines (sm-mutations) 1 odir lean-bin tdir t)))
               (if mok 1 -1)))
@@ -761,13 +914,14 @@
          (ok2 (test-parity-p7))
          (ok3 (test-parity-p6))
          (ok4 (test-parity-lf))
+         (ok4b (test-parity-hardening))
          (ok5 (test-zero-drift root tdir))
          (lg (test-lean-gates root tdir req-lean))
          (_ (sh/rm-rf tdir)))
-    (if (and ok1 ok2 ok3 ok4 ok5 (fx>= lg 0))
+    (if (and ok1 ok2 ok3 ok4 ok4b ok5 (fx>= lg 0))
       (progn
         (print (if (fx= lg 1)
-                 "[PASS] run_os_ui_hw_sm_test: 4-family live parity, zero-drift, 39 Lean 4.36.0 theorems & 8 targeted mutations OK"
-                 "[PASS] run_os_ui_hw_sm_test: 4-family live parity & zero-drift OK (Lean gate SKIPPED)"))
+                 "[PASS] run_os_ui_hw_sm_test: 5-family live parity, zero-drift, 55 Lean 4.36.0 theorems & 14 targeted mutations OK"
+                 "[PASS] run_os_ui_hw_sm_test: 5-family live parity & zero-drift OK (Lean gate SKIPPED)"))
         0)
       1)))

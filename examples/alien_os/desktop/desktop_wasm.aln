@@ -18,7 +18,7 @@
 ;;; Specification: docs/ALIEN-OS-DESKTOP-SHELL-DESIGN.md Sections 3.4, 7.7, 10.1, 10.2, 11.3.
 
 (import result :as res)
-(import json :as json)
+(import os_ui_json_lite :as json)
 (import os_sys :as y)
 (import os_access :as acc)
 (import os_ui_access :as ui)
@@ -924,6 +924,77 @@
               (put-host-resp (put g "svc" sv1) (json/stringify (map "ok" t "sid" sid "x" nx "y" ny "w" sw "h" sh)))
               (recompose-and-reply (put g "svc" sv1) st1 nil (map "sid" sid "x" nx "y" ny "w" sw "h" sh)))))))))
 
+;; Find bound dom=100 SUB surface id for AlienBrowser parent window psid (0 if none).
+(def- find-browser-sub ((ks (list i64)) (bs (map i64 i64)) (psid i64)) -> i64
+  (cond
+    ((null ks) 0)
+    ((fx= (get bs (car ks)) psid) (car ks))
+    (t (find-browser-sub (cdr ks) bs psid))))
+
+;; Recreate bound dom=100 KIND-SUB child inside resized dom=5 AlienBrowser window.
+(def- rebind-browser-sub ((d0 disp/UiDisplay) (psid i64) (sx i64) (sy i64) (nw i64) (nh i64)
+                          (raw str) (now-us i64)) -> (res/Result (vec any) str)
+  (let* ((sub-w (let ((v (fx- nw 20))) (if (fx< v 120) 120 v)))
+         (sub-h (let ((v (fx- nh 76))) (if (fx< v 60) 60 v)))
+         (rs (disp/os-display-create-sub d0 psid 100 1 (ui/KIND-SUB) 5 8 (fx+ sx 10) (fx+ sy 50) sub-w sub-h)))
+    (if (res/err-p rs)
+      (res/Err (res/err-err rs))
+      (let* ((made (res/ok-val rs)) (nsid (disp/uisurfacemade-surface-id made))
+             (d1 (res/ok-val (disp/os-display-configure (disp/uisurfacemade-display made) nsid)))
+             (sf (res/ok-val (disp/os-display-surface d1 nsid)))
+             (d2 (res/ok-val (disp/os-display-ack-configure d1 nsid (disp/surface-configure-seq sf))))
+             (rc (if (fx> (len raw) 0) (disp/os-display-commit-compact d2 nsid 100 1 1 raw now-us) (res/Ok d2))))
+        (if (res/err-p rc) (res/Err (res/err-err rc)) (res/Ok (vec (res/ok-val rc) nsid sub-w sub-h)))))))
+
+;; Handle host_wm_resize: clamp (w, h) to valid bounds below TCB strip and preserve bound dom=100 SUB geometry.
+(def- do-host-wm-resize ((g (map str any)) (sv uisvc/UiServiceState) (kst svc/UiKernelState) (m (map str any)))
+    -> (pair (map str any) i64)
+  (if (not (equal (jm-str g "overlay_mode" "none") "none"))
+    (put-host-resp g (json/stringify (map "ok" nil "code" "ERR_STATE" "detail" "active overlay refuses resize")))
+    (let* ((sid (jm-i64 m "sid" 0)) (d0 (svc/uikernelstate-display kst))
+           (cw (let ((v (get g "w")) (sw0 (disp/uidisplay-screen-w d0))) (if (fx< v sw0) v sw0)))
+           (ch (let ((v (get g "h")) (sh0 (disp/uidisplay-screen-h d0))) (if (fx< v sh0) v sh0)))
+           (sr (disp/os-display-surface d0 sid)))
+      (if (res/err-p sr)
+        (put-host-resp g (json/stringify (map "ok" nil "code" "ERR_ARG" "detail" (res/err-err sr))))
+        (let* ((s (res/ok-val sr)) (sx (disp/surface-x s)) (sy (disp/surface-y s))
+               (avail-w (fx- cw sx)) (avail-h (fx- ch sy)))
+          (if (or (fx< avail-w 320) (fx< avail-h 150))
+            (put-host-resp g (json/stringify (map "ok" nil "code" "ERR_ARG" "detail" "insufficient viewport room for resize")))
+            (let* ((rw (jm-i64 m "w" (disp/surface-w s))) (rh (jm-i64 m "h" (disp/surface-h s)))
+                   (nw (cond ((fx< rw 320) 320) ((fx> rw avail-w) avail-w) (t rw)))
+                   (nh (cond ((fx< rh 150) 150) ((fx> rh avail-h) avail-h) (t rh)))
+                   (bs0 (get g "browser_subs"))
+                   (old-sub (find-browser-sub (map-keys bs0) bs0 sid))
+                   (d1 (if (fx> old-sub 0)
+                         (let ((rd (disp/os-display-destroy d0 old-sub))) (if (res/ok-p rd) (res/ok-val rd) d0))
+                         d0))
+                   (rg (disp/os-display-set-geometry d1 sid sx sy nw nh)))
+              (if (res/err-p rg)
+                (put-host-resp g (json/stringify (map "ok" nil "code" "ERR_ARG" "detail" (res/err-err rg))))
+                (let* ((d2 (res/ok-val rg))
+                       (sf2 (res/ok-val (disp/os-display-surface d2 sid)))
+                       (ncfg (disp/surface-configure-seq sf2))
+                       (d3 (if (fx= (disp/surface-owner-dom sf2) 11)
+                             (let ((ra (disp/os-display-ack-configure d2 sid ncfg))) (if (res/ok-p ra) (res/ok-val ra) d2))
+                             d2))
+                       (sub-res (if (fx> old-sub 0)
+                                  (rebind-browser-sub d3 sid sx sy nw nh (jm-str m "sub_compact" "")
+                                                      (fx* (svc/uikernelstate-now-ms kst) 1000))
+                                  (res/Ok (vec d3 0 0 0)))))
+                  (if (res/err-p sub-res)
+                    (put-host-resp g (json/stringify (map "ok" nil "code" "ERR_STATE" "detail" (res/err-err sub-res))))
+                    (let* ((svv (res/ok-val sub-res)) (dfin (vec-ref svv 0)) (nsid (vec-ref svv 1))
+                           (bs1 (if (fx> nsid 0) (put (del bs0 old-sub) nsid sid) bs0))
+                           (st1 (kst-with-disp-wm-focus kst dfin (svc/uikernelstate-wm kst) (svc/uikernelstate-focus kst)))
+                           (sv1 (uisvc/os-ui-service-update-kst sv st1))
+                           (g1 (put (put g "svc" sv1) "browser_subs" bs1))
+                           (extra (map "sid" sid "x" sx "y" sy "w" nw "h" nh "configure_seq" ncfg
+                                       "sub_sid" nsid "sub_w" (vec-ref svv 2) "sub_h" (vec-ref svv 3))))
+                      (if (jm-bool m "no_compose" nil)
+                        (put-host-resp g1 (json/stringify (put extra "ok" t)))
+                        (recompose-and-reply g1 st1 nil extra)))))))))))))
+
 ;; Remove browser SUB bindings whose sub_sid or parent_sid equals closed sid.
 (def- prune-browser-subs ((ks (list i64)) (bs (map i64 i64)) (dead-sid i64) (acc (map i64 i64))) -> (map i64 i64)
   (if (null ks) acc
@@ -1209,6 +1280,7 @@
        (put-host-resp g (json/stringify (map "ok" nil "code" "ERR_STATE" "detail" "requires unlocked non-framed non-quarantined session"))))
       ((equal op "host_wm_focus") (do-host-wm-focus g sv kst m))
       ((equal op "host_wm_move") (do-host-wm-move g sv kst m))
+      ((equal op "host_wm_resize") (do-host-wm-resize g sv kst m))
       ((equal op "host_wm_close") (do-host-wm-close g sv kst m))
       ((equal op "host_mint_gesture") (do-host-mint-gesture g sv kst m))
       ((equal op "host_create_inspector_window") (do-host-create-inspector g sv kst m))
@@ -1334,6 +1406,14 @@
   (let* ((epr (json/parse-capped ex-js 16))
          (st-code (if (and (car epr) (mapp (cdr epr))) (jm-str (cdr epr) "status" "") ""))
          (cur-cnt (get g "input_count"))
+         (kst1 (uisvc/uiservicestate-kst sv1))
+         (foc (if (null kst1) nil (svc/uikernelstate-focus kst1)))
+         (sa (if (null kst1) nil (con/uiconsentledger-scanout (svc/uikernelstate-ledger kst1))))
+         (fsid (if (null foc) 0 (svc/kernelfocusrecord-surface foc)))
+         (fdom (if (null foc) 0 (svc/kernelfocusrecord-dom foc)))
+         (routed (and (not (null sa)) (not (get g "framed_ro")) (not (con/os-consent-locked-p sa))
+                      (not (con/os-consent-quarantined-p sa)) (equal (jm-str g "overlay_mode" "none") "none")
+                      (fx> fsid 0)))
          (g0 (put g "svc" sv1)))
     (cond
       ((equal st-code "OK")
@@ -1347,12 +1427,18 @@
                                                    "committed" t "result" (map "code" "ERR_ARG" "detail" "invalid ui_host_input args")))))
            (is-replay
             (put-host-resp g0 (json/stringify (map "ui_version" 1 "req_id" rid "status" "OK" "committed" t
-                                                   "result" (map "accepted" t "replayed" t "input_count" cur-cnt)))))
+                                                   "result" (map "accepted" t "replayed" t "input_count" cur-cnt
+                                                                 "routed" (json/json-false)
+                                                                 "focused_dom" 0
+                                                                 "focused_sid" 0)))))
            (t
             (let ((cnt (fx+ cur-cnt 1)))
               (put-host-resp (put g0 "input_count" cnt)
                              (json/stringify (map "ui_version" 1 "req_id" rid "status" "OK" "committed" t
-                                                  "result" (map "accepted" t "input_count" cnt)))))))))
+                                                  "result" (map "accepted" t "input_count" cnt
+                                                                "routed" (if routed t (json/json-false))
+                                                                "focused_dom" (if routed fdom 0)
+                                                                "focused_sid" (if routed fsid 0))))))))))
       (t (put-host-resp g0 ex-js)))))
 
 ;; Execute an authenticated ui_host_* service envelope (routes ui_host_input & ui_host_sak through os-ui-service-k-exec).
