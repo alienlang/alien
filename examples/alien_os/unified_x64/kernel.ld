@@ -17,7 +17,7 @@ SECTIONS {
     . = 0x100000;
     __kernel_text_start = .;
     .note.Xen : { KEEP(*(.note.Xen)) } :text :note
-    .text : { *(.text.boot) *(.text .text.*) } :text
+    .text : { *(.text.boot) *(.text) *(EXCLUDE_FILE(*mldsa65-leaf.x64.o) .text.*) } :text
     . = ALIGN(4096);
     __kernel_text_end = .;
     .rodata : { *(.rodata .rodata.*) } :rodata
@@ -34,7 +34,7 @@ SECTIONS {
     } :data
     ASSERT(__bss_end <= 0x400000, "kernel data overlaps the Alien-S leaves")
     ASSERT(__alien_leaves_vma == 0x4000b0 || __alien_leaves_vma == 0x4000c0, "unexpected Alien-S leaves VMA")
-    .alien.leaves __alien_leaves_vma : { *(.alien.leaves) . = ALIGN(16); *(.alien.isa) . = ALIGN(16); *(.alien.capstone) } :leaves
+    .alien.leaves __alien_leaves_vma : { *(.alien.leaves) . = ALIGN(16); *(.alien.isa) . = ALIGN(16); *(.alien.capstone) . = ALIGN(32); *(.text.alien_mldsa65) } :leaves
     __alien_leaves_end = .;
     ASSERT(__alien_leaves_end <= 0x600000, "Alien-S leaves exceed their 2 MiB W^X window")
     __image_end = .;
