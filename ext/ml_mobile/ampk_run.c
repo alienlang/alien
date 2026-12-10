@@ -710,11 +710,6 @@ static void fail_audio_encode_reset(ampk_model *m) {
     reset_decoder_empty(m);
 }
 
-static __attribute__((noinline)) int stub_unsup(const ampk_model *m, const char *msg, ampk_err *e) {
-    if (!m) return ampk_set_err(e, AMPK_ERR_ARG, "null model");
-    return ampk_set_err(e, AMPK_ERR_UNSUPPORTED, msg);
-}
-
 int ampk_audio_encode(ampk_model *m, const float *pcm_16k, int32_t n_samples, ampk_err *e) {
     if (!m) return ampk_set_err(e, AMPK_ERR_ARG, "null model");
     if (ampk_meta32(&m->pi, AMPK_M_MODEL_KIND) != AMPK_KIND_WHISPER || m->audio_op_count == 0u) {
@@ -801,7 +796,8 @@ int ampk_vad_reset(ampk_model *m, ampk_err *e) {
 int ampk_image_embed(ampk_model *m, const uint8_t *rgb8, size_t len, int32_t w, int32_t h,
                      int32_t stride, const float **out_embedding, int32_t *out_dim, ampk_err *e) {
     (void)rgb8; (void)len; (void)w; (void)h; (void)stride; (void)out_embedding; (void)out_dim;
-    return stub_unsup(m, "vision encoder lands in Wave 6", e);
+    if (!m) return ampk_set_err(e, AMPK_ERR_ARG, "null model");
+    return ampk_set_err(e, AMPK_ERR_UNSUPPORTED, "vision encoder lands in Wave 6");
 }
 
 /* Active Metal precision profile (AMPK_MTL_PROF_*): production non-Apple and WebAssembly
