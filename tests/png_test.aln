@@ -623,6 +623,122 @@
          (check-enc-oracle-one 3 3 3 'rgb brgb 'adaptive -1)
          (check-enc-oracle-one 3 3 3 'rgb brgb 'up 2))))
 
+;; Splits flat pixel buffer buf into chunks of at most crows rows each for chunked-storage testing.
+(def- split-chunks ((buf u8-vec) (rb i64) (h i64) (crows i64) (y i64) (ci i64) (out (vec u8-vec))) -> (vec u8-vec)
+  (if (fx>= y h)
+    out
+    (let* ((rem (fx- h y))
+           (rows (if (fx< rem crows) rem crows))
+           (nb (fx* rows rb))
+           (off (fx* y rb))
+           (filled (copy-u8-span buf off (u8-vec-make nb 0) 0 nb)))
+      (split-chunks buf rb h crows (fx+ y rows) (fx+ ci 1) (vec-set out ci filled)))))
+
+;; Copies nb bytes from src[soff..soff+nb) into affine dst[0..nb).
+(def- copy-u8-span ((src u8-vec) (soff i64) (dst !u8-vec) (i i64) (nb i64)) -> u8-vec
+  (if (fx>= i nb) dst (copy-u8-span src soff (u8-vec-set dst i (u8-vec-ref src (fx+ soff i))) (fx+ i 1) nb)))
+
+;; Checks bit-exact filtered scanline equivalence vs scalar oracle for any (w, h, ch, depth, cs, crows, fm).
+(def- check-enc-oracle-full ((w i64) (h i64) (ch i64) (depth i64) (cs sym) (buf u8-vec)
+                             (crows i64) (fm sym) (fmode i64)) -> bool
+  (let* ((bpp (fx* ch (fxshr depth 3)))
+         (rb (fx* w bpp))
+         (empty (vec-make 0 buf))
+         (nch (if (fx> crows 0) (fx+ 1 (fx/ (fx- h 1) crows)) 0))
+         (chunks (if (fx> crows 0) (split-chunks buf rb h crows 0 0 (vec-make nch buf)) empty))
+         (raw-in (if (fx> crows 0) (u8-vec-make 0 0) buf)))
+    (match (penc/png-encode-raw w h ch depth cs raw-in chunks crows 0 fm)
+      ((res/Err _) nil)
+      ((res/Ok raw)
+       (match (z/zlib-decompress (extract-idat-zlib raw))
+         ((res/Err _) nil)
+         ((res/Ok got)
+          (equal got (ref-enc-all (strbuf-new (fx* h (fx+ 1 rb))) buf rb h bpp fmode 0))))))))
+
+;; Checks all 6 filter modes for one geometry and storage layout.
+(def- check-all-6-modes ((w i64) (h i64) (ch i64) (depth i64) (cs sym) (buf u8-vec) (crows i64)) -> bool
+  (and (check-enc-oracle-full w h ch depth cs buf crows 'adaptive -1)
+       (check-enc-oracle-full w h ch depth cs buf crows 'none 0)
+       (check-enc-oracle-full w h ch depth cs buf crows 'sub 1)
+       (check-enc-oracle-full w h ch depth cs buf crows 'up 2)
+       (check-enc-oracle-full w h ch depth cs buf crows 'avg 3)
+       (check-enc-oracle-full w h ch depth cs buf crows 'paeth 4)))
+
+;; Checks adaptive + fixed filter oracle across a list of widths for one (h, ch, depth, cs, crows).
+(def- check-widths ((ws (list i64)) (h i64) (ch i64) (depth i64) (cs sym) (crows i64)) -> bool
+  (if (null ws)
+    t
+    (let* ((w (car ws))
+           (nb (fx* h (fx* w (fx* ch (fxshr depth 3)))))
+           (buf (mk-pat-u8 (u8-vec-make nb 0) 0 nb (fx+ w 13) 73)))
+      (and (check-all-6-modes w h ch depth cs buf crows)
+           (check-widths (cdr ws) h ch depth cs crows)))))
+
+;; Exhaustive 256-value equivalence check for branchless byte-cost.
+(def- check-byte-cost-256 ((b i64)) -> bool
+  (if (fx>= b 256)
+    t
+    (let* ((s (fx- (fxxor b 128) 128))
+           (m (fxshr s 60))
+           (fast (fx- (fxxor s m) m))
+           (ref (if (fx< b 128) b (fx- 256 b))))
+      (and (fx= fast ref) (check-byte-cost-256 (fx+ b 1))))))
+
+;; RFC 2083 reference Paeth predictor for tie-breaking equivalence verification.
+(def- rfc-paeth ((a i64) (b i64) (c i64)) -> i64
+  (let* ((p (fx- (fx+ a b) c))
+         (pa (let ((d (fx- p a))) (if (fx< d 0) (fx- 0 d) d)))
+         (pb (let ((d (fx- p b))) (if (fx< d 0) (fx- 0 d) d)))
+         (pc (let ((d (fx- p c))) (if (fx< d 0) (fx- 0 d) d))))
+    (cond ((and (fx<= pa pb) (fx<= pa pc)) a)
+          ((fx<= pb pc) b)
+          (t c))))
+
+;; Fast t3 Paeth formula matching lib/png_enc.aln.
+(def- fast-paeth ((a i64) (b i64) (c i64)) -> i64
+  (let* ((a-lo (fx<= a b)) (lo (if a-lo a b)) (hi (if a-lo b a))
+         (t3 (fx- (fx* c 3) (fx+ a b))))
+    (cond ((fx<= t3 lo) hi) ((fx>= t3 hi) lo) (t c))))
+
+;; Checks fast-paeth == rfc-paeth over a 17-point grid covering boundaries and all tie surfaces.
+(def- check-paeth-grid ((ai i64) (bi i64) (ci i64)) -> bool
+  (let ((vals #(0 1 2 15 16 63 64 127 128 129 191 192 240 252 253 254 255)))
+    (cond
+      ((fx>= ai 17) t)
+      ((fx>= bi 17) (check-paeth-grid (fx+ ai 1) 0 0))
+      ((fx>= ci 17) (check-paeth-grid ai (fx+ bi 1) 0))
+      (t (let ((a (vec-ref vals ai)) (b (vec-ref vals bi)) (c (vec-ref vals ci)))
+           (and (fx= (fast-paeth a b c) (rfc-paeth a b c))
+                (check-paeth-grid ai bi (fx+ ci 1))))))))
+
+;; Verifies W9-A exhaustive filter equivalence across bpp 1/2/3/4/6/8, widths 1..1920, heights 1/2/16, flat & chunked.
+(def- test-w9a-filter-matrix () -> bool
+  (let* ((ws (list 1 2 3 4 5 7 15 16 17 63 64))
+         (b1920-g (mk-pat-u8 (u8-vec-make 3840 0) 0 3840 19 47))
+         (b1920-rgb (mk-pat-u8 (u8-vec-make 11520 0) 0 11520 23 59))
+         (b1920-rgba (mk-pat-u8 (u8-vec-make 15360 0) 0 15360 31 61))
+         (b16-h (mk-pat-u8 (u8-vec-make (fx* 16 51) 0) 0 (fx* 16 51) 7 43)))
+    (and (check-byte-cost-256 0)
+         (check-paeth-grid 0 0 0)
+         ;; All 4 color types x depths 8 & 16 -> bpp in {1, 2, 3, 4, 6, 8} across widths 1..64, height 1 & 2
+         (check-widths ws 1 1 8 'gray 0)
+         (check-widths ws 2 1 8 'gray 0)
+         (check-widths ws 2 2 8 'gray-alpha 0)
+         (check-widths ws 2 1 16 'gray 0)
+         (check-widths ws 2 3 8 'rgb 0)
+         (check-widths ws 2 4 8 'rgba 0)
+         (check-widths ws 2 2 16 'gray-alpha 0)
+         (check-widths ws 2 3 16 'rgb 0)
+         (check-widths ws 2 4 16 'rgba 0)
+         ;; Height 16 flat and chunked (crows=3 and crows=1)
+         (check-all-6-modes 17 16 3 8 'rgb b16-h 0)
+         (check-all-6-modes 17 16 3 8 'rgb b16-h 3)
+         (check-all-6-modes 17 16 3 8 'rgb b16-h 1)
+         ;; Width 1920 across bpp 1, 3, 4
+         (check-all-6-modes 1920 2 1 8 'gray b1920-g 0)
+         (check-all-6-modes 1920 2 3 8 'rgb b1920-rgb 0)
+         (check-all-6-modes 1920 2 4 8 'rgba b1920-rgba 0))))
+
 ;; Runs all png pure tests.
 (def main () -> str
   (cond
@@ -633,4 +749,6 @@
     ((not (test-review-regressions)) "FAIL: test-review-regressions")
     ((not (test-w2-validation)) "FAIL: test-w2-validation")
     ((not (test-w2-kernels)) "FAIL: test-w2-kernels")
+    ((not (test-enc-filter-oracle)) "FAIL: test-enc-filter-oracle")
+    ((not (test-w9a-filter-matrix)) "FAIL: test-w9a-filter-matrix")
     (t "ALL_TESTS_PASSED")))

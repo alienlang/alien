@@ -786,6 +786,48 @@
       (check "w4a invalid BTYPE==3 zlib with 64 KiB suffix rejected"
              (err-is (z/zlib-decompress-limit bad-btype3 67108864) "deflate: invalid block type")))))
 
+;; Builds a 10,945-byte Fibonacci-weighted stream (19 symbols with frequencies F_1..F_19, LCG-permuted)
+;; whose literal histogram forces unconstrained Huffman depth 18 > 15 inside a single 16 KiB block.
+(def- w9-fill-fib ((v !u8-vec) (pos i64) (sym i64) (a i64) (b i64)) -> u8-vec
+  (if (fx>= sym 19)
+    v
+    (w9-fill-fib (w9-fill-run v pos (fx+ pos a) (fx+ 65 sym)) (fx+ pos a) (fx+ sym 1) b (fx+ a b))))
+
+;; Fills v[i..end) with byte val.
+(def- w9-fill-run ((v !u8-vec) (i i64) (end i64) (val i64)) -> !u8-vec
+  (if (fx>= i end) v (w9-fill-run (u8-vec-set v i val) (fx+ i 1) end val)))
+
+;; Permutes n-byte buffer v by coprime stride 4099 into a string so LZ77 does not collapse literal frequencies.
+(def- w9-permute-str ((v u8-vec) (i i64) (n i64) (sb !strbuf)) -> str
+  (if (fx>= i n)
+    (strbuf-to-str sb)
+    (w9-permute-str v (fx+ i 1) n (strbuf-push-byte! sb (u8-vec-ref v (fxmod (fx* i 4099) n))))))
+
+;; Checks round-trip across levels 0..9 for both deflate-compress-level and zlib-compress-filtered-level.
+(def- w9-check-levels ((data str) (lv i64)) -> bool
+  (if (fx> lv 9)
+    t
+    (let ((d-raw (z/deflate-compress-level data lv))
+          (z-flt (z/zlib-compress-filtered-level data lv)))
+      (and (ok-is (z/deflate-decompress d-raw) data)
+           (ok-is (z/zlib-decompress z-flt) data)
+           (if (fx= lv 0) (equal z-flt (z/zlib-compress-level data 0)) t)
+           (w9-check-levels data (fx+ lv 1))))))
+
+;; W9-B regression checks: Fibonacci-weighted Huffman depth-limit overflow (> 15) and Z_FILTERED levels 0..9.
+(def- t-w9b ((tl Tally)) -> Tally
+  (let* ((fib-raw (w9-fill-fib (u8-vec-make 10945 0) 0 0 1 1))
+         (fib-str (w9-permute-str fib-raw 0 10945 (strbuf-new 10945)))
+         (rle-str (rep (bytes-byte 0) 2048))
+         (tiny-str "hi"))
+    (->> tl
+      (check "w9b Fibonacci-weighted Huffman depth > 15 round-trips across levels 0..9 (raw & filtered)"
+             (w9-check-levels fib-str 0))
+      (check "w9b Z_FILTERED RLE and tiny-input round-trips across levels 0..9"
+             (and (w9-check-levels rle-str 0)
+                  (w9-check-levels tiny-str 0)
+                  (w9-check-levels "" 0))))))
+
 ;; Pure suite entry.
 (def main () -> str
   (let ((tl (->> (make-tally nil 0)
@@ -800,7 +842,8 @@
               (t-zlib)
               (t-gzip)
               (t-limits)
-              (t-w4a))))
+              (t-w4a)
+              (t-w9b))))
     (if (null (tally-fails tl))
       (cat "ALL_TESTS_PASSED " (str (tally-count tl)))
       (cat "FAIL: " (string-join (reverse (tally-fails tl)) "; ")))))

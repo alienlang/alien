@@ -21,7 +21,7 @@
           DeflateCtx deflate-fixed-ctx
           deflate-decompress deflate-decompress-limit deflate-decompress-at-limit deflate-compress deflate-compress-level
           zlib-decompress zlib-decompress-limit zlib-decompress-at-limit zlib-decompress-at-ctx
-          zlib-compress zlib-compress-level
+          zlib-compress zlib-compress-level zlib-compress-filtered-level
           gzip-decompress gzip-decompress-limit gzip-compress gzip-compress-level
           GzipOpts make-gzipopts gzipopts-name gzipopts-comment gzipopts-extra gzipopts-mtime gzipopts-hcrc
           gzip-compress-opts gzip-decompress-single zlib-decompress-budget
@@ -869,46 +869,48 @@
                  ((f2 !i32-vec) (i32-vec-set f li (fx+ (i32-vec-ref f li) 1))))
             (sym-freqs syms j n (i32-vec-set f2 di (fx+ (i32-vec-ref f2 di) 1))))))))
 
-  ;; Keys freq * 512 + sym of the symbols of f[off .. off+m) with nonzero frequency.
-  (def- hz-keys ((f i32-vec) (off i64) (i i64) (m i64) (acc (list i64))) -> (list i64)
-    (cond
-      ((fx>= i m) acc)
-      ((fx> (i32-vec-ref f (fx+ off i)) 0) (hz-keys f off (fx+ i 1) m (cons (fxor (fxshl (i32-vec-ref f (fx+ off i)) 9) i) acc)))
-      (t (hz-keys f off (fx+ i 1) m acc))))
+  ;; Writes (freq << 9) | sym for nonzero f[off..off+m) into kv[0..k) and stores k at kv[m].
+  (def- hz-keys-vec ((f i32-vec) (off i64) (i i64) (m i64) (kv !i64-vec) (k i64)) -> !i64-vec
+    (if (fx>= i m)
+      (i64-vec-set kv m k)
+      (let ((c (i32-vec-ref f (fx+ off i))))
+        (if (fx> c 0)
+          (hz-keys-vec f off (fx+ i 1) m (i64-vec-set kv k (fxor (fxshl c 9) i)) (fx+ k 1))
+          (hz-keys-vec f off (fx+ i 1) m kv k)))))
 
   ;; Adds frequency-1 dummy symbols until at least two are coded, so every code is complete.
-  (def- hz-pad ((keys (list i64))) -> (list i64)
-    (cond
-      ((null keys) (list 512 513))
-      ((null (cdr keys)) (cons (if (fx= (fxand (car keys) 511) 0) 513 512) keys))
-      (t keys)))
+  (def- hz-pad-vec ((kv !i64-vec) (m i64)) -> !i64-vec
+    (let ((k (i64-vec-ref kv m)))
+      (cond
+        ((fx= k 0)
+         (let* (((k1 !i64-vec) (i64-vec-set kv 0 512))
+                ((k2 !i64-vec) (i64-vec-set k1 1 513)))
+           (i64-vec-set k2 m 2)))
+        ((fx= k 1)
+         (let* ((s0 (fxand (i64-vec-ref kv 0) 511))
+                ((k1 !i64-vec) (i64-vec-set kv 1 (if (fx= s0 0) 513 512))))
+           (i64-vec-set k1 m 2)))
+        (t kv))))
 
-  ;; Merges two ascending lists.
-  (def- merge-asc ((a (list i64)) (b (list i64)) (acc (list i64))) -> (list i64)
-    (cond
-      ((null a) (append (reverse acc) b))
-      ((null b) (append (reverse acc) a))
-      ((fx<= (car a) (car b)) (merge-asc (cdr a) b (cons (car a) acc)))
-      (t (merge-asc a (cdr b) (cons (car b) acc)))))
+  ;; Shifts kv[j] right while kv[j] > key, then inserts key at kv[j + 1].
+  (def- hz-ins ((kv !i64-vec) (j i64) (key i64)) -> !i64-vec
+    (if (fx< j 0)
+      (i64-vec-set kv 0 key)
+      (let ((v (i64-vec-ref kv j)))
+        (if (fx> v key)
+          (hz-ins (i64-vec-set kv (fx+ j 1) v) (fx- j 1) key)
+          (i64-vec-set kv (fx+ j 1) key)))))
 
-  ;; The first k elements of xs, reversed onto acc.
-  (def- take-rev ((xs (list i64)) (k i64) (acc (list i64))) -> (list i64)
-    (if (or (fx= k 0) (null xs)) acc (take-rev (cdr xs) (fx- k 1) (cons (car xs) acc))))
+  ;; Sorts kv[0..k) ascending in place via iterative insertion sort (k <= 286, zero cons allocations).
+  (def- hz-sort-vec ((kv !i64-vec) (i i64) (k i64)) -> !i64-vec
+    (if (fx>= i k)
+      kv
+      (let ((key (i64-vec-ref kv i)))
+        (hz-sort-vec (hz-ins kv (fx- i 1) key) (fx+ i 1) k))))
 
-  ;; xs without its first k elements.
-  (def- drop-n ((xs (list i64)) (k i64)) -> (list i64)
-    (if (or (fx= k 0) (null xs)) xs (drop-n (cdr xs) (fx- k 1))))
-
-  ;; Ascending merge sort of the n-element list xs (recursion depth log2 n).
-  (def- sort-asc ((xs (list i64)) (n i64)) -> (list i64)
-    (if (fx<= n 1)
-      xs
-      (let ((h (fxshr n 1)))
-        (merge-asc (sort-asc (take-rev xs h nil) h) (sort-asc (drop-n xs h) (fx- n h)) nil))))
-
-  ;; Stores the leaf weights (sorted keys / 512) at tv[0 .. m).
-  (def- hz-leaves ((tv !i32-vec) (keys (list i64)) (j i64)) -> !i32-vec
-    (if (null keys) tv (hz-leaves (i32-vec-set tv j (fxshr (car keys) 9)) (cdr keys) (fx+ j 1))))
+  ;; Stores the leaf weights (sorted keys / 512) at tv[0 .. k).
+  (def- hz-leaves ((tv !i32-vec) (kv i64-vec) (j i64) (k i64)) -> !i32-vec
+    (if (fx>= j k) tv (hz-leaves (i32-vec-set tv j (fxshr (i64-vec-ref kv j) 9)) kv (fx+ j 1) k)))
 
   ;; Two-queue Huffman merge: leaves tv[0 .. m) ascending, internal nodes appended at m.., parents at tv[2m + id].
   (def- hz-merge ((tv !i32-vec) (m i64) (i1 i64) (i2 i64) (nx i64)) -> !i32-vec
@@ -936,27 +938,50 @@
     (if (fx>= j m) acc (hz-maxdep dv (fx+ j 1) m (imax acc (i32-vec-ref dv j)))))
 
   ;; Writes each leaf depth as the code length of its symbol.
-  (def- hz-assign ((lens !i32-vec) (keys (list i64)) (dv i32-vec) (j i64)) -> !i32-vec
-    (if (null keys) lens (hz-assign (i32-vec-set lens (fxand (car keys) 511) (i32-vec-ref dv j)) (cdr keys) dv (fx+ j 1))))
+  (def- hz-assign ((lens !i32-vec) (kv i64-vec) (dv i32-vec) (j i64) (k i64)) -> !i32-vec
+    (if (fx>= j k) lens
+      (hz-assign (i32-vec-set lens (fxand (i64-vec-ref kv j) 511) (i32-vec-ref dv j)) kv dv (fx+ j 1) k)))
 
-  ;; Halves every nonzero frequency (rounding up) to flatten a tree that is too deep.
-  (def- hz-flatten ((f i32-vec) (off i64) (out !i32-vec) (i i64) (m i64)) -> !i32-vec
-    (if (fx>= i m)
-      out
-      (let ((x (i32-vec-ref f (fx+ off i))))
-        (hz-flatten f off (i32-vec-set out i (if (fx> x 0) (fxshr (fx+ x 1) 1) 0)) (fx+ i 1) m))))
+  ;; Counts clamped leaf depths min(dv[j], lmax) into bl[1..lmax] and stores scaled Kraft sum in bl[0].
+  (def- hz-clamp-bl ((dv i32-vec) (j i64) (k i64) (lmax i64) (bl !i32-vec) (kraft i64)) -> !i32-vec
+    (if (fx>= j k)
+      (i32-vec-set bl 0 kraft)
+      (let ((d (imin (i32-vec-ref dv j) lmax)))
+        (hz-clamp-bl dv (fx+ j 1) k lmax (i32-vec-set bl d (fx+ (i32-vec-ref bl d) 1))
+                     (fx+ kraft (fxshl 1 (fx- lmax d)))))))
 
-  ;; Huffman code lengths of at most lmax bits for the frequencies f[off .. off+m): unused symbols get 0 and at
-  ;; least two symbols are coded. A tree deeper than lmax is rebuilt from halved frequencies until it fits.
+  ;; Restores exact Kraft completeness (sum == 2^lmax) in ov unit steps matching zlib gen_bitlen.
+  (def- hz-fix-ov ((bl !i32-vec) (lmax i64) (ov i64) (b i64)) -> !i32-vec
+    (cond
+      ((fx<= ov 0) bl)
+      ((and (fx> b 1) (fx= (i32-vec-ref bl b) 0)) (hz-fix-ov bl lmax ov (fx- b 1)))
+      (t (let* (((b1 !i32-vec) (i32-vec-set bl b (fx- (i32-vec-ref bl b) 1)))
+                (bp (fx+ b 1))
+                ((b2 !i32-vec) (i32-vec-set b1 bp (fx+ (i32-vec-ref b1 bp) 2)))
+                ((b3 !i32-vec) (i32-vec-set b2 lmax (fx- (i32-vec-ref b2 lmax) 1))))
+           (hz-fix-ov b3 lmax (fx- ov 1) (fx- lmax 1))))))
+
+  ;; Assigns bounded lengths from bl[lmax..1] to ascending-frequency symbols kv[0..k).
+  (def- hz-assign-bl ((lens !i32-vec) (kv i64-vec) (bl i32-vec) (d i64) (rem i64) (j i64) (k i64)) -> !i32-vec
+    (cond
+      ((fx>= j k) lens)
+      ((fx<= rem 0) (let ((d1 (fx- d 1))) (hz-assign-bl lens kv bl d1 (i32-vec-ref bl d1) j k)))
+      (t (hz-assign-bl (i32-vec-set lens (fxand (i64-vec-ref kv j) 511) d) kv bl d (fx- rem 1) (fx+ j 1) k))))
+
+  ;; Huffman code lengths of at most lmax bits for frequencies f[off .. off+m): unused symbols get 0, at least
+  ;; two symbols are coded, and trees deeper than lmax are redistributed in one pass to Kraft-complete lengths.
   (def- huff-lens ((f i32-vec) (off i64) (m i64) (lmax i64)) -> i32-vec
-    (let* ((keys (hz-pad (hz-keys f off 0 m nil)))
-           (k (length keys))
-           (sorted (sort-asc keys k))
-           (tv (hz-merge (hz-leaves (i32-vec-make (fx* 4 k) 0) sorted 0) k 0 k k))
+    (let* (((kv0 !i64-vec) (hz-pad-vec (hz-keys-vec f off 0 m (i64-vec-make (fx+ m 1) 0) 0) m))
+           (k (i64-vec-ref kv0 m))
+           (kv (hz-sort-vec kv0 1 k))
+           (tv (hz-merge (hz-leaves (i32-vec-make (fx* 4 k) 0) kv 0 k) k 0 k k))
            (dv (hz-depth tv k (i32-vec-make (fx* 2 k) 0) (fx- (fx* 2 k) 3))))
       (if (fx> (hz-maxdep dv 0 k 0) lmax)
-        (huff-lens (hz-flatten f off (i32-vec-make m 0) 0 m) 0 m lmax)
-        (hz-assign (i32-vec-make m 0) sorted dv 0))))
+        (let* (((bl0 !i32-vec) (hz-clamp-bl dv 0 k lmax (i32-vec-make (fx+ lmax 1) 0) 0))
+               (ov (fx- (i32-vec-ref bl0 0) (fxshl 1 lmax)))
+               (bl (hz-fix-ov bl0 lmax ov (fx- lmax 1))))
+          (hz-assign-bl (i32-vec-make m 0) kv bl lmax (i32-vec-ref bl lmax) 0 k))
+        (hz-assign (i32-vec-make m 0) kv dv 0 k))))
 
   ;; First canonical code of each length (RFC 1951 3.2.2) into nc[1..15].
   (def- hc-next ((c i32-vec) (nc !i32-vec) (l i64) (code i64)) -> !i32-vec
@@ -985,14 +1010,17 @@
   (def- lit-bits ((f i32-vec) (ll i32-vec) (s i64) (acc i64)) -> i64
     (if (fx>= s 286)
       acc
-      (lit-bits f ll (fx+ s 1)
-                (fx+ acc (fx* (i32-vec-ref f s) (fx+ (i32-vec-ref ll s) (if (fx> s 256) (vec-ref (len-extra) (fx- s 257)) 0)))))))
+      (let ((c (i32-vec-ref f s)))
+        (lit-bits f ll (fx+ s 1)
+                  (if (fx= c 0) acc (fx+ acc (fx* c (fx+ (i32-vec-ref ll s) (if (fx> s 256) (vec-ref (len-extra) (fx- s 257)) 0)))))))))
 
   ;; Bits of the distance codes (plus extra bits) under the lengths dl.
   (def- dist-bits ((f i32-vec) (dl i32-vec) (d i64) (acc i64)) -> i64
     (if (fx>= d 30)
       acc
-      (dist-bits f dl (fx+ d 1) (fx+ acc (fx* (i32-vec-ref f (fx+ 286 d)) (fx+ (i32-vec-ref dl d) (vec-ref (dist-extra) d)))))))
+      (let ((c (i32-vec-ref f (fx+ 286 d))))
+        (dist-bits f dl (fx+ d 1)
+                   (if (fx= c 0) acc (fx+ acc (fx* c (fx+ (i32-vec-ref dl d) (vec-ref (dist-extra) d)))))))))
 
   ;; Index of the last nonzero entry of v below i, or lo - 1 when none is at or above lo.
   (def- last-nz ((v i32-vec) (i i64) (lo i64)) -> i64
@@ -1551,6 +1579,88 @@
       ((> level 9) 9)
       (t level)))
 
+  ;; 6-byte hash for Z_FILTERED strategy (matches of length >= 6 only, cutting residual hash collisions).
+  (defmacro hash6 (w48 base mask)
+    `(fx+ ,base (fxand (fxshr (fx* (fxxor (fxand ,w48 4294967295) (fx* (fxshr ,w48 32) 40503)) 2654435761) 16) ,mask)))
+
+  ;; Packs position + 1 and a 4-bit fingerprint from w48 for Z_FILTERED chain filtering.
+  (defmacro chain-link6 (i w48)
+    `(fxor (fxand (fxshr ,w48 9) 2013265920) (fx+ ,i 1)))
+
+  ;; Walks the 6-byte hash chain for Z_FILTERED (min match length 6), filtering by tag and 48-bit word equality.
+  (def- enc-search-filt ((s str) (i i64) (min-p i64) (dict !i32-vec) (w48 i64) (tag i64) (cand i64)
+                         (chain i64) (bl i64) (bd i64) (mx i64) (stop i64)) -> !i32-vec
+    (let ((p (fx- (fxand cand 134217727) 1)))
+      (if (fx< p min-p)
+        (i32-vec-set dict 0 (fxor (fxshl bl 16) bd))
+        (let* ((hit (and (fx= (fxand cand 2013265920) tag)
+                         (fx= (fxand (fxxor w48 (bytes-u56-at s p)) 281474976710655) 0)
+                         (or (fx<= bl 5) (fx= (byte s (fx+ p bl)) (byte s (fx+ i bl))))))
+               (ml (if hit (match-len s p i 6 mx) 0))
+               (better (fx> ml bl))
+               (bl1 (if better ml bl)) (bd1 (if better (fx- i p) bd)))
+          (if (or (fx>= bl1 stop) (fx= chain 1))
+            (i32-vec-set dict 0 (fxor (fxshl bl1 16) bd1))
+            (let ((next (i32-vec-ref dict (fx+ 1 (fxand p 32767)))))
+              (if (fx= next 0)
+                (i32-vec-set dict 0 (fxor (fxshl bl1 16) bd1))
+                (enc-search-filt s i min-p dict w48 tag next (fx- chain 1) bl1 bd1 mx stop))))))))
+
+  ;; Inserts positions j..e into the 6-byte Z_FILTERED hash chain.
+  (def- enc-ins-filt ((s str) (n i64) (j i64) (e i64) (dict !i32-vec) (base i64) (mask i64)) -> !i32-vec
+    (if (or (fx>= j e) (fx< (fx- n j) 7))
+      dict
+      (let* ((w48 (fxand (bytes-u56-at s j) 281474976710655))
+             (h (hash6 w48 base mask))
+             (old (i32-vec-ref dict h)))
+        (enc-ins-filt s n (fx+ j 1) e (push-chain dict j h old (chain-link6 j w48)) base mask))))
+
+  ;; Lazy Z_FILTERED parser (6-byte hash, min match 6) tailored for filtered residual streams like PNG scanlines.
+  (def- enc-pos-filt ((s str) (n i64) (i i64) (dict !i32-vec) (syms !i32-vec) (ns i64) (bs i64)
+                      (w BitW) (pending i64) (cfg i64) (base i64) (mask i64) (fin bool)) -> BitW
+    (let ((left (fx- n i)) (pl (fxshr pending 16)))
+      (cond
+        ((fx>= ns 16384)
+         (let* ((be (if (fx> pl 0) (fx- i 1) i))
+                (w2 (compact-block s syms ns bs be w)))
+           (enc-pos-filt s n i dict (i32-vec-make 16384 0) 0 be w2 pending cfg base mask fin)))
+        ((fx>= i n) (if (and (fx= ns 0) (not fin)) w (flush-block s syms ns bs n w fin)))
+        ((fx< left 7)
+         (if (fx>= pl 6)
+           (enc-pos-filt s n (fx+ i (fx- pl 1)) dict (i32-vec-set syms ns (match-sym pl (fxand pending 65535)))
+                         (fx+ ns 1) bs w 0 cfg base mask fin)
+           (enc-pos-filt s n (fx+ i 1) dict (i32-vec-set syms ns (byte s i)) (fx+ ns 1) bs w 0 cfg base mask fin)))
+        (t (let* ((w48 (fxand (bytes-u56-at s i) 281474976710655))
+                  (h (hash6 w48 base mask)) (old (i32-vec-ref dict h))
+                  (min-p (imax 0 (fx- i 32768)))
+                  (mx (imin left 258))
+                  (stop (imin mx (fxand (fxshr cfg 10) 511)))
+                  (bl-init (imax pl 5))
+                  (do-search (and (fx> old 0) (fx< pl (fxand cfg 511)) (fx< bl-init stop)
+                                  (fx>= (fx- (fxand old 134217727) 1) min-p)))
+                  (chain0 (fxshr cfg 25))
+                  (chain (if (fx>= pl (fxand (fxshr cfg 19) 63)) (fxshr chain0 2) chain0))
+                  ((d1 !i32-vec) (if do-search
+                                   (enc-search-filt s i min-p dict w48 (fxand (fxshr w48 9) 2013265920)
+                                                    old chain bl-init 0 mx stop)
+                                   dict))
+                  (b (if do-search (i32-vec-ref d1 0) 0))
+                  ((d2 !i32-vec) (push-chain d1 i h old (chain-link6 i w48)))
+                  (bd (fxand b 65535))
+                  (bl (if (fx= bd 0) 0 (fxshr b 16))))
+             (cond
+               ((and (fx>= pl 6) (fx<= bl pl))
+                (let* ((nx (fx+ i (fx- pl 1)))
+                       ((d3 !i32-vec) (if (and (fx<= (fxand cfg 511) 16) (fx> pl 32))
+                                        (let (((da !i32-vec) (enc-ins-filt s n (fx+ i 1) (imin nx (fx+ i 9)) d2 base mask)))
+                                          (enc-ins-filt s n (imax (fx+ i 9) (fx- nx 2)) nx da base mask))
+                                        (enc-ins-filt s n (fx+ i 1) nx d2 base mask))))
+                  (enc-pos-filt s n nx d3 (i32-vec-set syms ns (match-sym pl (fxand pending 65535)))
+                                (fx+ ns 1) bs w 0 cfg base mask fin)))
+               ((fx>= pl 6) (enc-pos-filt s n (fx+ i 1) d2 (i32-vec-set syms ns (byte s (fx- i 1))) (fx+ ns 1) bs w b cfg base mask fin))
+               ((fx>= bl 6) (enc-pos-filt s n (fx+ i 1) d2 syms ns bs w b cfg base mask fin))
+               (t (enc-pos-filt s n (fx+ i 1) d2 (i32-vec-set syms ns (fxand w48 255)) (fx+ ns 1) bs w 0 cfg base mask fin))))))))
+
   ;; Encode data into a BitW starting from w0 with stream-final flag fin.
   (def- encode-raw-bitw ((data str) (lv i64) (w0 BitW) (fin bool)) -> BitW
     (if (fx= lv 0)
@@ -1614,6 +1724,21 @@
            (f0 (fxshl (cond ((fx< lv 2) 0) ((fx< lv 6) 1) ((fx= lv 6) 2) (t 3)) 6))
            (flg (fx+ f0 (fx- 31 (fxmod (fx+ 30720 f0) 31)))))
       (bytes-concat (list (bytes-byte 120) (bytes-byte flg) (deflate-compress-level data lv) (be32-str (adler32 data))))))
+
+  ;; Compresses filtered residual data (such as PNG scanlines) to a zlib stream using Z_FILTERED strategy.
+  (def zlib-compress-filtered-level ((data str) (level i64)) -> str
+    (let ((lv (norm-level level)))
+      (if (fx= lv 0)
+        (zlib-compress-level data 0)
+        (let* ((n (len data))
+               (base (fx+ 1 (imin n 32768)))
+               (mask (head-mask n))
+               ((dict !i32-vec) (i32-vec-make (fx+ base (fx+ mask 1)) 0))
+               ((syms !i32-vec) (i32-vec-make (imin n 16384) 0))
+               (raw (bw-finish (enc-pos-filt data n 0 dict syms 0 0 (make-bitw nil 0 0) 0 (level-cfg lv) base mask t)))
+               (f0 (fxshl (cond ((fx< lv 2) 0) ((fx< lv 6) 1) ((fx= lv 6) 2) (t 3)) 6))
+               (flg (fx+ f0 (fx- 31 (fxmod (fx+ 30720 f0) 31)))))
+          (bytes-concat (list (bytes-byte 120) (bytes-byte flg) raw (be32-str (adler32 data))))))))
 
   ;; Compresses data to a zlib stream at the default level 6.
   (def zlib-compress ((data str)) -> str
