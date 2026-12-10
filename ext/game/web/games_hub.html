@@ -44,28 +44,28 @@
         <p>
           Pilot Zorp's hovering <code>(( ))</code> plasma saucer across all 6 Alien worlds
           (Europa, Mars, Kepler, Pandora, Titan, Gliese). Includes multiball orbs, powerup capsules,
-          WebAudio procedural SFX, live mid-gameplay AGOV v1 parameter sliders, and bit-exact AGST v1 save/restore.
+          real-time <code>audio_rt</code> Wasm synth SFX, live in-browser <code>AGMP v1</code> code mutation, and bit-exact <code>AGST v1</code> save/restore.
         </p>
         <ul class="meta-list">
           <li>12-export ag_* Wasm32 ABI (0 imports)</li>
-          <li>Self-verifying SHA-256 AGST v1 snapshots</li>
-          <li>Live 16-param AGOV v1 tuner drawer</li>
+          <li>Live in-browser .aln &rarr; audited Wasm 1.0 mutator (1.7 ms p50)</li>
+          <li>64-voice audio_rt Wasm synth + persistent Best Score</li>
         </ul>
         <a class="btn btn-primary" href="./saucer_breaker/">Play Saucer Breaker</a>
       </article>
 
-      <article class="game-card">
-        <h3>Nebula Drop <span class="tag">Wave 3</span></h3>
+      <article class="game-card live">
+        <h3>Nebula Drop <span class="tag tag-live">Play Now</span></h3>
         <p>
-          Alien crystal physics &amp; merge puzzler powered by <code>lib/audio_rt</code> WebAudio Wasm synth kernels,
-          <code>lib/game/collide</code>, and persistent <code>db_mobile</code> leaderboards.
+          Suika-style Alien orbital gravity-well merger across 10 expressive Alien tiers
+          (Spore &rarr; Jelly &rarr; Ice Comet &rarr; Mini-Zorp &rarr; Blue Ramen &rarr; Twin Moon &rarr; Ringed Titan &rarr; Europa Giant &rarr; Alien Core &rarr; Cosmic Supernova).
         </p>
         <ul class="meta-list">
-          <li>Real-time Wasm audio_rt synthesis</li>
-          <li>Deterministic 2D circle &amp; polygon physics</li>
-          <li>Offline mobile high-score persistence</li>
+          <li>Deterministic 2D circle physics (48 orbs, 4 solver iters)</li>
+          <li>4.1 KiB audio_rt synth64 Wasm harmonic merge chimes</li>
+          <li>Live AGMP v1 code mutator + db_mobile-aligned storage</li>
         </ul>
-        <span class="btn" style="opacity:0.55;cursor:default;">Coming in Wave 3</span>
+        <a class="btn btn-primary" href="./nebula_drop/">Play Nebula Drop</a>
       </article>
 
       <article class="game-card">
