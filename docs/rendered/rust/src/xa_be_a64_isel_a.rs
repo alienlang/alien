@@ -1,4 +1,4 @@
-// [Alien pure view (rust) | 128 fns, 0 structs | 0 effectful]
+// [Alien pure view (rust) | 132 fns, 0 structs | 0 effectful]
 fn cons<A, B, A0: Into<A>, B0: Into<B>>(a: A0, b: B0) -> (A, B) { (a.into(), b.into()) }
 fn concat(a: impl AsRef<str>, b: impl AsRef<str>) -> String { format!("{}{}", a.as_ref(), b.as_ref()) }
 // Alien semantics helpers used below
@@ -625,9 +625,90 @@ pub fn xa_be_a64_wrap_reg_width(reg: Val, wty: Val, signed_p: Val, st: Val) -> V
     }
 }
 
+/// Return `k` in `1..59` when fixnum `v` equals `2^k`, else `-1`.
+// local
+fn xa_be_a64_pow2_shift_loop(v: i64, k: i64) -> i64 {
+    if (v == 1) {
+        k
+    } else if (k >= 59) {
+        -1
+    } else {
+        xa_be_a64_pow2_shift_loop((v >> 1), al_wrap((k + 1)))
+    }
+}
+
+/// Return exact shift count `k` in `1..59` when integer `c` is an exact power of two `2^k`, else `-1`.
+pub fn xa_be_a64_imm_pow2_k(c: Val) -> i64 {
+    if (numberp(c) &&
+        (!f64p(c)) &&
+        (c >= 2) &&
+        (c <= 576460752303423488) &&
+        ((c & al_wrap((c - 1))) == 0)) {
+        xa_be_a64_pow2_shift_loop(c, 0)
+    } else {
+        -1
+    }
+}
+
+/// Emit a single-instruction ARMv8 strength-reduced multiply by `imm` (`0`, `±1`, `2^k`, `2^k+1`, `1-2^k`), or return nil.
+// local
+fn xa_be_a64_try_mul_imm(r_d: Val, ra: Val, imm: Val, st: Val) -> Val {
+    if (imm == 0) {
+        xa_be_a64_emit(vec![sym("movz"), r_d, 0, 0], st)
+    } else if (imm == 1) {
+        if (r_d == ra) {
+            st
+        } else {
+            xa_be_a64_emit(vec![sym("mov-rr"), r_d, ra], st)
+        }
+    } else if (imm == -1) {
+        xa_be_a64_emit(vec![sym("neg-r"), r_d, ra], st)
+    } else {
+        let k0 = xa_be_a64_imm_pow2_k(imm);
+        if (k0 > 0) {
+            xa_be_a64_emit(vec![sym("ubfm"), r_d, ra, al_wrap((64 - k0)), al_wrap((63 - k0))], st)
+        } else {
+            let k1 = (if (imm > 2) { xa_be_a64_imm_pow2_k((imm - 1)) } else { -1 });
+            if (k1 > 0) {
+                xa_be_a64_emit(vec![sym("add-r-lsl"), r_d, ra, ra, k1], st)
+            } else {
+                let k2 = (if (imm < -1) { xa_be_a64_imm_pow2_k((1 - imm)) } else { -1 });
+                if (k2 > 0) {
+                    xa_be_a64_emit(vec![sym("sub-r-lsl"), r_d, ra, ra, k2], st)
+                } else {
+                    None
+                }
+            }
+        }
+    }
+}
+
+/// Emit 2-instruction 24-bit `add-i12 + add-i` / `sub-i12 + sub-i` when `|imm|` in `(65535, 16777215]` avoids 3-insn `movz+movk+add`.
+// local
+fn xa_be_a64_try_addsub24(kind: Val, r_d: Val, ra: Val, imm: Val, st: Val) -> Val {
+    let neg_p = (imm < 0);
+    let mag = (if al_truthy(&(neg_p)) { (0 - imm) } else { imm });
+    if ((mag > 65535) && (mag <= 16777215) && (!(al_mod(mag, 4096) == 0))) {
+        let sub_p = (if al_eq(kind, sym("add")) { neg_p } else { (!al_truthy(&(neg_p))) });
+        let hi = al_div(mag, 4096);
+        let lo = al_mod(mag, 4096);
+        let __th_1 = st;
+        let __th_2 = xa_be_a64_emit(
+            vec![(if al_truthy(&(sub_p)) { sym("sub-i12") } else { sym("add-i12") }), r_d, ra, hi],
+            __th_1
+        );
+        xa_be_a64_emit(
+            vec![(if al_truthy(&(sub_p)) { sym("sub-i") } else { sym("add-i") }), r_d, r_d, lo],
+            __th_2
+        )
+    } else {
+        None
+    }
+}
+
 /// Helper for 3-address GPR ALU
 /// Lower 3-address GPR ALU ops (`l.add/sub/mul/and/or/xor`), exploiting commuted immediates,
-/// 12-bit/shifted ADD/SUB immediates, and ARMv8 logical bitmask encodings before falling back to register ops.
+/// 12-bit/shifted/24-bit ADD/SUB immediates, 1-insn MUL strength reduction, and ARMv8 bitmask encodings.
 pub fn xa_be_a64_emit_alu_gpr(rr_op: Val, kind: Val, dst_xloc: Val, op_a: Val, op_b: Val, dty: Val, loc_map: Val, vmap: Val, fr: Val, data_map: Val, st: Val) -> Val {
     let swap_p = (
         al_eq(xa_air_v_op_tag(op_a), sym("imm-i")) &&
@@ -635,7 +716,10 @@ pub fn xa_be_a64_emit_alu_gpr(rr_op: Val, kind: Val, dst_xloc: Val, op_a: Val, o
             (!(al_eq(xa_air_v_op_tag(op_b), sym("imm-i")))) &&
             (
                 al_eq(kind, sym("add")) ||
-                (al_eq(kind, sym("and")) || (al_eq(kind, sym("or")) || al_eq(kind, sym("xor"))))
+                (
+                    al_eq(kind, sym("mul")) ||
+                    (al_eq(kind, sym("and")) || (al_eq(kind, sym("or")) || al_eq(kind, sym("xor"))))
+                )
             )
         )
     );
@@ -707,6 +791,48 @@ pub fn xa_be_a64_emit_alu_gpr(rr_op: Val, kind: Val, dst_xloc: Val, op_a: Val, o
         let __th_2 = xa_be_a64_emit(vec![head(as_imm), r_d, ra, tail(as_imm)], __th_1);
         let __th_3 = xa_be_a64_wrap_reg_width(r_d, dty, true, __th_2);
         xa_be_a64_store_gpr(dst_xloc, r_d, __th_3)
+    } else if (al_truthy(&(is_addsub)) &&
+        al_truthy(&(r_imm_p)) &&
+        al_truthy(&({
+            let mag = (if (r_imm < 0) { (0 - r_imm) } else { r_imm });
+            ((mag >= 65536) && ((mag <= 16777215) && (!(al_mod(mag, 4096) == 0))))
+        }))) {
+        let ra = (if (lg >= 0) { lg } else { 16 });
+        let s0 = if (lg >= 0) {
+            st
+        } else {
+            xa_be_a64_load_op_gpr(lhs, ra, loc_map, vmap, fr, None, data_map, st)
+        };
+        let __th_1 = xa_be_a64_try_addsub24(kind, r_d, ra, r_imm, s0);
+        let __th_2 = xa_be_a64_wrap_reg_width(r_d, dty, true, __th_1);
+        xa_be_a64_store_gpr(dst_xloc, r_d, __th_2)
+    } else if (al_eq(kind, sym("mul")) && al_truthy(&(r_imm_p)) && (r_imm == 0)) {
+        let __th_1 = st;
+        let __th_2 = xa_be_a64_emit(vec![sym("movz"), r_d, 0, 0], __th_1);
+        let __th_3 = xa_be_a64_wrap_reg_width(r_d, dty, true, __th_2);
+        xa_be_a64_store_gpr(dst_xloc, r_d, __th_3)
+    } else if (al_eq(kind, sym("mul")) &&
+        al_truthy(&(r_imm_p)) &&
+        al_truthy(&({
+            let ra = (if (lg >= 0) { lg } else { 16 });
+            let __th_1 = if (lg >= 0) {
+                st
+            } else {
+                xa_be_a64_load_op_gpr(lhs, ra, loc_map, vmap, fr, None, data_map, st)
+            };
+            let __th_2 = xa_be_a64_try_mul_imm(r_d, ra, r_imm, __th_1);
+            let __th_3 = __th_2.is_none();
+            (!al_truthy(&(__th_3)))
+        }))) {
+        let ra = (if (lg >= 0) { lg } else { 16 });
+        let s0 = if (lg >= 0) {
+            st
+        } else {
+            xa_be_a64_load_op_gpr(lhs, ra, loc_map, vmap, fr, None, data_map, st)
+        };
+        let __th_1 = xa_be_a64_try_mul_imm(r_d, ra, r_imm, s0);
+        let __th_2 = xa_be_a64_wrap_reg_width(r_d, dty, true, __th_1);
+        xa_be_a64_store_gpr(dst_xloc, r_d, __th_2)
     } else if (!bm.is_none()) {
         let ra = (if (lg >= 0) { lg } else { 16 });
         let base_bm = {
@@ -2480,13 +2606,20 @@ pub fn xa_be_a64_stage_argv_loop(args: Val, j: Val, argc: Val, fr: Val, loc_map:
     }
 }
 
-/// Tail-recursively overwrite staged GC slots with tagged nil (`x16 = 7`).
+/// Tail-recursively overwrite staged GC slots with tagged nil (`x16 = 7`), pairing adjacent slots into `stp-off` when in range.
 pub fn xa_be_a64_scrub_stage_slots_loop(idx: Val, cnt: Val, fr: Val, st: Val) -> Val {
     if (idx >= cnt) {
         st
     } else {
         let off = xa_be_a64_stage_slot_off(fr, idx);
-        xa_be_a64_scrub_stage_slots_loop(al_wrap((idx + 1)), cnt, fr, xa_be_a64_emit_store_off(sym("x"), 16, 29, off, 17, st))
+        if ((al_wrap((idx + 1)) < cnt) &&
+            (al_wrap((off - 8)) >= -512) &&
+            (al_wrap((off - 8)) <= 504) &&
+            (al_mod(off, 8) == 0)) {
+            xa_be_a64_scrub_stage_slots_loop(al_wrap((idx + 2)), cnt, fr, xa_be_a64_emit(vec![sym("stp-off"), 16, 16, 29, al_div(al_wrap((off - 8)), 8)], st))
+        } else {
+            xa_be_a64_scrub_stage_slots_loop(al_wrap((idx + 1)), cnt, fr, xa_be_a64_emit_store_off(sym("x"), 16, 29, off, 17, st))
+        }
     }
 }
 
