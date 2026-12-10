@@ -1,7 +1,7 @@
 ;;; audio_rt.nodes_reverb -- W5 Freeverb algorithmic reverb (matching JUCE `Reverb`: 8 parallel damped comb
-;;; filters + 4 series allpass filters per channel with stereo spread, SIMD128 `TF32x4` comb lowpass feedback)
-;;; and W10a music chain (64-voice polyphonic synth + SVF -> Freeverb -> stereo lookahead limiter at 128 fr).
-;;; Pure (`--caps none --strict-types`), zero libm, zero allocations, recurrence-guarded, 100% bounds/audit clean.
+;;; filters + 4 series allpass filters per channel with stereo spread, 4-wide `TF32x4` interleaved comb
+;;; ring buffers sharing a single write cursor) and W10a music chain (64-voice synth + SVF -> Freeverb ->
+;;; stereo lookahead limiter at 128 fr). Pure (`--caps none --strict-types`), zero libm, zero allocations.
 (module audio_rt.nodes_reverb
   (export
     freeverb-delay-specs freeverb-regions lower-freeverb
@@ -52,115 +52,117 @@
   ;; Freeverb 48 kHz right-channel allpass delay lengths (`+25` stereo spread).
   (def- ap-lens-r () -> (list i64) (list 630 505 396 269))
 
-  ;; Build delay region names for `pfx` + channel tag + count `n`.
-  (def- mk-names ((pfx str) (tag str) (i i64) (n i64) (acc (list str))) -> (list str)
-    (if (fx>= i n) (reverse acc) (mk-names pfx tag (fx+ i 1) n (cons (cat pfx "_" tag (str i)) acc))))
-
-  ;; Build `KState` delay regions of capacity `cap` owned by `owner`.
-  (def- mk-dl-regs ((ns (list str)) (cap i64) (owner str) (acc (list ir/Region))) -> (list ir/Region)
-    (if (null ns) (reverse acc)
-      (mk-dl-regs (cdr ns) cap owner (cons (ir/make-region (car ns) (ir/EF32) cap 16 (ir/KState) owner) acc))))
-
-  ;; Build `DelaySpec` entries for delay region names owned by `owner`.
-  (def- mk-dl-specs ((ns (list str)) (owner str) (acc (list sc/DelaySpec))) -> (list sc/DelaySpec)
-    (if (null ns) (reverse acc) (mk-dl-specs (cdr ns) owner (cons (sc/make-delayspec (car ns) owner) acc))))
-
-  ;; All 24 Freeverb delay line names: 8 L combs, 8 R combs, 4 L allpasses, 4 R allpasses.
-  (def- freeverb-dl-names ((pfx str)) -> (list str)
-    (append (mk-names pfx "cl" 0 8 nil)
-      (append (mk-names pfx "cr" 0 8 nil)
-        (append (mk-names pfx "al" 0 4 nil) (mk-names pfx "ar" 0 4 nil)))))
-
-  ;; `Region` list for a Freeverb node owned by `owner` (`st` = 16 comb LP filter states + 24 delay lines).
+  ;; Build `KState` regions for one Freeverb node owned by `owner`:
+  ;; `st` (16 comb LP floats), `wp` (shared ring cursor in `0..2047`), 4 interleaved `TF32x4` comb ring buffers
+  ;; (`cl03`, `cl47`, `cr03`, `cr47`, each `2048 * 4 = 8192` floats), and 4 stereo-paired allpass buffers (`ap0..3`,
+  ;; each `1024 * 2 = 2048` floats, lane 0 = L, lane 1 = R).
   (def freeverb-regions ((pfx str) (owner str)) -> (list ir/Region)
-    (append (list (ir/make-region (cat pfx "_st") (ir/EF32) 16 16 (ir/KState) owner))
-      (append (mk-dl-regs (mk-names pfx "cl" 0 8 nil) 2048 owner nil)
-        (append (mk-dl-regs (mk-names pfx "cr" 0 8 nil) 2048 owner nil)
-          (append (mk-dl-regs (mk-names pfx "al" 0 4 nil) 1024 owner nil)
-                  (mk-dl-regs (mk-names pfx "ar" 0 4 nil) 1024 owner nil))))))
+    (list
+      (ir/make-region (cat pfx "_st") (ir/EF32) 16 16 (ir/KState) owner)
+      (ir/make-region (cat pfx "_wp") (ir/EI32) 4 16 (ir/KState) owner)
+      (ir/make-region (cat pfx "_cl03") (ir/EF32) 8192 16 (ir/KState) owner)
+      (ir/make-region (cat pfx "_cl47") (ir/EF32) 8192 16 (ir/KState) owner)
+      (ir/make-region (cat pfx "_cr03") (ir/EF32) 8192 16 (ir/KState) owner)
+      (ir/make-region (cat pfx "_cr47") (ir/EF32) 8192 16 (ir/KState) owner)
+      (ir/make-region (cat pfx "_al0") (ir/EF32) 1024 16 (ir/KState) owner)
+      (ir/make-region (cat pfx "_al1") (ir/EF32) 1024 16 (ir/KState) owner)
+      (ir/make-region (cat pfx "_al2") (ir/EF32) 1024 16 (ir/KState) owner)
+      (ir/make-region (cat pfx "_al3") (ir/EF32) 1024 16 (ir/KState) owner)
+      (ir/make-region (cat pfx "_ar0") (ir/EF32) 1024 16 (ir/KState) owner)
+      (ir/make-region (cat pfx "_ar1") (ir/EF32) 1024 16 (ir/KState) owner)
+      (ir/make-region (cat pfx "_ar2") (ir/EF32) 1024 16 (ir/KState) owner)
+      (ir/make-region (cat pfx "_ar3") (ir/EF32) 1024 16 (ir/KState) owner)))
 
-  ;; `DelaySpec` list for a Freeverb node owned by `owner`.
+  ;; `DelaySpec` list for Freeverb (empty: all 24 circular buffers share the single `wp` cursor).
   (def freeverb-delay-specs ((pfx str) (owner str)) -> (list sc/DelaySpec)
-    (mk-dl-specs (freeverb-dl-names pfx) owner nil))
+    (let ((_ (cat pfx owner))) nil))
 
-  ;; Pack 4 comb delay reads (`ln0..ln3` at `d0..d3`) into one `TF32x4` SIMD vector `vname`, run damped LP
-  ;; feedback in `TF32x4`, update `st[st-off..st-off+3]`, and write 4 lanes back to their delay lines.
-  (def- emit-comb-group4 ((fused bool) (st str) (st-off i64) (vname str)
-                          (ln0 str) (ln1 str) (ln2 str) (ln3 str)
+  ;; Read one lane `lane` (`0..3`) from interleaved `TF32x4` comb ring buffer `buf` at delay `d` behind `wp`.
+  (def- comb-rd ((buf str) (d i64) (lane i64)) -> ir/Expr
+    (let ((slot (ir/IMask 11 (ir/IAdd (ir/IVar "wp") (ir/IConst (fx- 2048 d))))))
+      (ir/XLoad (ir/TF32) buf (ir/IAdd (ir/IMulc 4 slot) (ir/IConst lane)))))
+
+  ;; Pack 4 comb reads from interleaved buffer `buf` at `(d0..d3)`, run damped LP feedback in `TF32x4`,
+  ;; update `st[st-off..+3]`, and write all 4 lanes back in one single aligned `TF32x4` store at `4 * (wp & 2047)`.
+  (def- emit-comb-group4 ((fused bool) (st str) (st-off i64) (vname str) (buf str)
                           (d0 i64) (d1 i64) (d2 i64) (d3 i64)) -> (list ir/Stmt)
-    (let* ((v4 (ir/TF32x4)) (i32 (ir/TI32))
-           (r0 (ir/XDelayRead ln0 (ir/XInt i32 d0)))
-           (r1 (ir/XDelayRead ln1 (ir/XInt i32 d1)))
-           (r2 (ir/XDelayRead ln2 (ir/XInt i32 d2)))
-           (r3 (ir/XDelayRead ln3 (ir/XInt i32 d3)))
+    (let* ((v4 (ir/TF32x4))
+           (r0 (comb-rd buf d0 0)) (r1 (comb-rd buf d1 1))
+           (r2 (comb-rd buf d2 2)) (r3 (comb-rd buf d3 3))
            (ov (ir/XInsert v4 3 (ir/XInsert v4 2 (ir/XInsert v4 1 (ir/XSplat v4 r0) r1) r2) r3))
            (fv (cat vname "_f"))
-           (wv (cat vname "_w")))
+           (wv (cat vname "_w"))
+           (wr-ix (ir/IMulc 4 (ir/IMask 11 (ir/IVar "wp")))))
       (list
         (ir/SLet vname v4 ov)
         (ir/SLet fv v4
                  (safe-t v4 (fmac fused v4 (ir/XLoad v4 st (ir/IConst st-off)) (ir/XVar "vd1")
                                   (ir/XFBin (ir/FMul) v4 (ir/XVar vname) (ir/XVar "vd2")))))
         (ir/SStore v4 st (ir/IConst st-off) (ir/XVar fv))
-        (ir/SLet wv v4 (fmac fused v4 (ir/XVar fv) (ir/XVar "vfb") (ir/XVar "vin")))
-        (ir/SDelayWrite ln0 (safe-t (ir/TF32) (ir/XExtract v4 0 (ir/XVar wv))))
-        (ir/SDelayWrite ln1 (safe-t (ir/TF32) (ir/XExtract v4 1 (ir/XVar wv))))
-        (ir/SDelayWrite ln2 (safe-t (ir/TF32) (ir/XExtract v4 2 (ir/XVar wv))))
-        (ir/SDelayWrite ln3 (safe-t (ir/TF32) (ir/XExtract v4 3 (ir/XVar wv)))))))
+        (ir/SLet wv v4 (safe-t v4 (fmac fused v4 (ir/XVar fv) (ir/XVar "vfb") (ir/XVar "vin"))))
+        (ir/SStore v4 buf wr-ix (ir/XVar wv)))))
 
-  ;; Emit 4 series allpass filters (`al0..al3` at `d0..d3`, feedback `0.5`) mutating scalar local `xname`.
+  ;; Emit 4 series allpass filters (`tag0..3` at `d0..d3`, feedback `0.5`) sharing `wp & 1023`, mutating `xname`.
   (def- emit-allpass4 ((fused bool) (xname str) (pfx str) (tag str) (lens (list i64)) (i i64) (acc (list ir/Stmt)))
       -> (list ir/Stmt)
     (if (null lens)
       acc
-      (let* ((f32 (ir/TF32)) (i32 (ir/TI32))
+      (let* ((f32 (ir/TF32))
              (ln (cat pfx "_" tag (str i)))
-             (bv (cat xname "_b" (str i))))
+             (bv (cat xname "_b" (str i)))
+             (rd-ix (ir/IMask 10 (ir/IAdd (ir/IVar "wp") (ir/IConst (fx- 1024 (car lens))))))
+             (wr-ix (ir/IMask 10 (ir/IVar "wp"))))
         (emit-allpass4 fused xname pfx tag (cdr lens) (fx+ i 1)
           (append acc
             (list
-              (ir/SLet bv f32 (ir/XDelayRead ln (ir/XInt i32 (car lens))))
-              (ir/SDelayWrite ln (safe-t f32 (fmac fused f32 (ir/XVar bv) (kf32 0.5) (ir/XVar xname))))
+              (ir/SLet bv f32 (ir/XLoad f32 ln rd-ix))
+              (ir/SStore f32 ln wr-ix (safe-t f32 (fmac fused f32 (ir/XVar bv) (kf32 0.5) (ir/XVar xname))))
               (ir/SSet xname (safe-t f32 (ir/XFBin (ir/FSub) f32 (ir/XVar bv) (ir/XVar xname))))))))))
 
   ;; Lower Freeverb (2 in -> 2 out) with parameters `room-p`, `damp-p`, `wet-p`, `dry-p`, `width-p`, `freeze-p`.
+  ;; All parameter-only calculations sit in `head` before any `SStore` so `opt_licm` hoists them out of frame loops.
   (def lower-freeverb ((fused bool) (pfx str) (room-p i64) (damp-p i64) (wet-p i64) (dry-p i64)
                        (width-p i64) (freeze-p i64)) -> (list ir/Stmt)
-    (let* ((f32 (ir/TF32)) (v4 (ir/TF32x4))
+    (let* ((f32 (ir/TF32)) (i32 (ir/TI32)) (v4 (ir/TF32x4))
            (st (cat pfx "_st"))
+           (wp-rn (cat pfx "_wp"))
            (cl (comb-lens-l)) (cr (comb-lens-r))
-           (frz (ir/XFCmp (ir/FLe) f32 (kf32 0.5) (ld-param freeze-p)))
            (head
              (list
-               (ir/SLet "inl" f32 (safe-t f32 (ir/XIn 0)))
-               (ir/SLet "inr" f32 (safe-t f32 (ir/XIn 1)))
+               (ir/SLet "frz" (ir/TMask) (ir/XFCmp (ir/FLe) f32 (kf32 0.5) (ld-param freeze-p)))
                (ir/SLet "room" f32 (clamp-f (ld-param room-p) 0.0 1.0 0.5))
                (ir/SLet "dmp" f32 (clamp-f (ld-param damp-p) 0.0 1.0 0.5))
                (ir/SLet "wet" f32 (clamp-f (ld-param wet-p) 0.0 1.0 0.33))
                (ir/SLet "dry" f32 (clamp-f (ld-param dry-p) 0.0 1.0 0.4))
                (ir/SLet "wid" f32 (clamp-f (ld-param width-p) 0.0 1.0 1.0))
-               (ir/SLet "fb" f32 (ir/XSelect f32 frz (kf32 1.0)
+               (ir/SLet "fb" f32 (ir/XSelect f32 (ir/XVar "frz") (kf32 1.0)
                                              (fmac fused f32 (ir/XVar "room") (kf32 0.28) (kf32 0.7))))
-               (ir/SLet "d1" f32 (ir/XSelect f32 frz (kf32 0.0)
+               (ir/SLet "d1" f32 (ir/XSelect f32 (ir/XVar "frz") (kf32 0.0)
                                              (ir/XFBin (ir/FMul) f32 (ir/XVar "dmp") (kf32 0.4))))
                (ir/SLet "d2" f32 (ir/XFBin (ir/FSub) f32 (kf32 1.0) (ir/XVar "d1")))
+               (ir/SLet "vfb" v4 (ir/XSplat v4 (ir/XVar "fb")))
+               (ir/SLet "vd1" v4 (ir/XSplat v4 (ir/XVar "d1")))
+               (ir/SLet "vd2" v4 (ir/XSplat v4 (ir/XVar "d2")))
+               (ir/SLet "ws" f32 (ir/XFBin (ir/FMul) f32 (ir/XVar "wet") (kf32 3.0)))
+               (ir/SLet "w1" f32 (ir/XFBin (ir/FMul) f32 (ir/XVar "ws")
+                                           (fmac fused f32 (ir/XVar "wid") (kf32 0.5) (kf32 0.5))))
+               (ir/SLet "w2" f32 (ir/XFBin (ir/FMul) f32 (ir/XVar "ws")
+                                           (ir/XFBin (ir/FMul) f32 (ir/XFBin (ir/FSub) f32 (kf32 1.0) (ir/XVar "wid"))
+                                                     (kf32 0.5))))
+               (ir/SLet "dg" f32 (ir/XFBin (ir/FMul) f32 (ir/XVar "dry") (kf32 2.0)))
+               (ir/SLet "inl" f32 (safe-t f32 (ir/XIn 0)))
+               (ir/SLet "inr" f32 (safe-t f32 (ir/XIn 1)))
                ;; Select literal 0.0 when frozen so `FLT_MAX + FLT_MAX -> Inf * 0.0 -> NaN` cannot corrupt tail!
                (ir/SLet "mono" f32
-                        (ir/XSelect f32 frz (kf32 0.0)
+                        (ir/XSelect f32 (ir/XVar "frz") (kf32 0.0)
                                     (ir/XFBin (ir/FMul) f32 (ir/XFBin (ir/FAdd) f32 (ir/XVar "inl") (ir/XVar "inr"))
                                               (kf32 0.015))))
                (ir/SLet "vin" v4 (ir/XSplat v4 (ir/XVar "mono")))
-               (ir/SLet "vfb" v4 (ir/XSplat v4 (ir/XVar "fb")))
-               (ir/SLet "vd1" v4 (ir/XSplat v4 (ir/XVar "d1")))
-               (ir/SLet "vd2" v4 (ir/XSplat v4 (ir/XVar "d2")))))
-           (cl0 (emit-comb-group4 fused st 0 "ol0" (cat pfx "_cl0") (cat pfx "_cl1") (cat pfx "_cl2") (cat pfx "_cl3")
-                                  (nth 0 cl) (nth 1 cl) (nth 2 cl) (nth 3 cl)))
-           (cl1 (emit-comb-group4 fused st 4 "ol1" (cat pfx "_cl4") (cat pfx "_cl5") (cat pfx "_cl6") (cat pfx "_cl7")
-                                  (nth 4 cl) (nth 5 cl) (nth 6 cl) (nth 7 cl)))
-           (cr0 (emit-comb-group4 fused st 8 "or0" (cat pfx "_cr0") (cat pfx "_cr1") (cat pfx "_cr2") (cat pfx "_cr3")
-                                  (nth 0 cr) (nth 1 cr) (nth 2 cr) (nth 3 cr)))
-           (cr1 (emit-comb-group4 fused st 12 "or1" (cat pfx "_cr4") (cat pfx "_cr5") (cat pfx "_cr6") (cat pfx "_cr7")
-                                  (nth 4 cr) (nth 5 cr) (nth 6 cr) (nth 7 cr)))
+               (ir/SLet "wp" i32 (ir/XLoad i32 wp-rn (ir/IConst 0)))))
+           (cl0 (emit-comb-group4 fused st 0 "ol0" (cat pfx "_cl03") (nth 0 cl) (nth 1 cl) (nth 2 cl) (nth 3 cl)))
+           (cl1 (emit-comb-group4 fused st 4 "ol1" (cat pfx "_cl47") (nth 4 cl) (nth 5 cl) (nth 6 cl) (nth 7 cl)))
+           (cr0 (emit-comb-group4 fused st 8 "or0" (cat pfx "_cr03") (nth 0 cr) (nth 1 cr) (nth 2 cr) (nth 3 cr)))
+           (cr1 (emit-comb-group4 fused st 12 "or1" (cat pfx "_cr47") (nth 4 cr) (nth 5 cr) (nth 6 cr) (nth 7 cr)))
            (sum-ap
              (append
                (list
@@ -170,13 +172,9 @@
                        (emit-allpass4 fused "yr" pfx "ar" (ap-lens-r) 0 nil))))
            (mix-out
              (list
-               (ir/SLet "ws" f32 (ir/XFBin (ir/FMul) f32 (ir/XVar "wet") (kf32 3.0)))
-               (ir/SLet "w1" f32 (ir/XFBin (ir/FMul) f32 (ir/XVar "ws")
-                                           (fmac fused f32 (ir/XVar "wid") (kf32 0.5) (kf32 0.5))))
-               (ir/SLet "w2" f32 (ir/XFBin (ir/FMul) f32 (ir/XVar "ws")
-                                           (ir/XFBin (ir/FMul) f32 (ir/XFBin (ir/FSub) f32 (kf32 1.0) (ir/XVar "wid"))
-                                                     (kf32 0.5))))
-               (ir/SLet "dg" f32 (ir/XFBin (ir/FMul) f32 (ir/XVar "dry") (kf32 2.0)))
+               (ir/SStore i32 wp-rn (ir/IConst 0)
+                          (ir/XIBin (ir/IAnd) i32 (ir/XIBin (ir/IAddW) i32 (ir/XVar "wp") (ir/XInt i32 1))
+                                    (ir/XInt i32 2047)))
                (ir/SOut 0 (safe-t f32 (fmac fused f32 (ir/XVar "yl") (ir/XVar "w1")
                                             (fmac fused f32 (ir/XVar "yr") (ir/XVar "w2")
                                                   (ir/XFBin (ir/FMul) f32 (ir/XVar "inl") (ir/XVar "dg"))))))
