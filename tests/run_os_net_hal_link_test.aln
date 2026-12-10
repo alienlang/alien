@@ -282,7 +282,32 @@
                        (hlink/hal-link-all-fenced-and-released-p l-c2-fresh)
                        (fx= (hlink/halbufslot-buf-gen (car (hlink/hallinkstate-rx-bufs l-c2-fresh))) 3)
                        (tcp/os-net-tcp-tw-busy-p tw1 1 4 lip 50000 pip 443 5000))
-                  "M2: 2-cycle recovery re-lends buffers at new epoch (rejecting stale ep-1 acts, bumping buf_gen 2->3)" ok)))
+                  "M2: 2-cycle recovery re-lends buffers at new epoch (rejecting stale ep-1 acts, bumping buf_gen 2->3)" ok))
+         ;; Merge-review MEDIUM-1 regression: ACT-LOST on UP or FENCING interface MUST fail closed ERR_STATE
+         ;; without jumping directly to DEAD or bypassing fence/connection teardown!
+         (lost-act-up (hc/make-halact (hc/ACT-LOST) 1 1 100 (hlink/hallinkstate-ifc-epoch l-up) 0))
+         (l-up-lost (hlink/hal-link-apply-hal-acts l-up (list lost-act-up)))
+         (r-up-lost (hlink/hal-link-attempt-recovery l-up-lost reg-fenced
+                                                     (hlink/hallinkstepout-broker r-up)
+                                                     (hlink/hallinkstepout-ifc r-up)
+                                                     (hlink/hallinkstepout-tbl r-up)
+                                                     1 t (lambda ((rg hc/HalReg) (gid i64) (eg i64)) t)))
+         (r-fbl-up (ifc/net-ifc-on-fatal-buf-loss (hlink/hallinkstepout-broker r-up)
+                                                  (hlink/hallinkstepout-ifc r-up)
+                                                  (hlink/hallinkstepout-tbl r-up) "ERR_STATE"))
+         (r-fbl-fencing (ifc/net-ifc-on-fatal-buf-loss (hlink/hallinkstepout-broker r-il-fail)
+                                                       (hlink/hallinkstepout-ifc r-il-fail)
+                                                       (hlink/hallinkstepout-tbl r-il-fail) "ERR_STATE"))
+         (ok (chk (and (not (hlink/hallinkstepout-ok r-up-lost))
+                       (equal (hlink/hallinkstepout-code r-up-lost) "ERR_STATE")
+                       (fx= (ifc/ifclifecycle-fsm-state (hlink/hallinkstepout-ifc r-up-lost)) (ifc/IFC-FSM-UP))
+                       (not (ifc/ifcfsmresult-ok r-fbl-up))
+                       (equal (ifc/ifcfsmresult-code r-fbl-up) "ERR_STATE")
+                       (fx= (ifc/ifclifecycle-fsm-state (ifc/ifcfsmresult-ifc r-fbl-up)) (ifc/IFC-FSM-UP))
+                       (not (ifc/ifcfsmresult-ok r-fbl-fencing))
+                       (equal (ifc/ifcfsmresult-code r-fbl-fencing) "ERR_STATE")
+                       (fx= (ifc/ifclifecycle-fsm-state (ifc/ifcfsmresult-ifc r-fbl-fencing)) (ifc/IFC-FSM-FENCING)))
+                  "Merge-review M1: ACT-LOST/fatal-buf-loss refuses UP & FENCING fail-closed (no DEAD bypass)" ok)))
     ok))
 
 ;; Group 4: os_net_timed HW-HAL Section 5.2 IETF Roughtime draft-12 verifier, verbatim os_time_auth interop & r - f hull.
