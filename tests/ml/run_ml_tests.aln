@@ -1809,6 +1809,12 @@
       (run-marker-check repo-dir "MSL-13 TP4 OpenAI server & engine soundness hardening"
         (list "build/alien" "-O1" "--lib-dir" "lib" "--file" "tests/ml/m15_tp4_oai_hardening_test.aln" "--run" "main") nil
         "M15_TP4_OAI_HARDENING_PASS")
+      (run-marker-check repo-dir "MSL-13b 4-GPU 235B MoE live HTTP/SSE serving parity, 16:1 GQA & KV churn check (GPU / CPU-SKIP)"
+        (list "build/alien-run" "--lib-dir" "lib" "tests/ml/m15_msl_4gpu_235b_live_serving_oss_parity_test.aln") nil
+        "m15_msl_4gpu_235b_live_serving_oss")
+      (run-marker-check repo-dir "MSL-16 4-GPU single-process 70B GRPO/DPO RL parity & schema check (GPU / CPU-SKIP)"
+        (list "build/alien-run" "--lib-dir" "lib" "tests/ml/m15_msl_4gpu_70b_grpo_oss_parity_test.aln") nil
+        "m15_msl_4gpu_70b_grpo_oss")
       (run-marker-check repo-dir "m13_ffi_inproc_rt_test (runtime_ffi --link-exe drivers, C ABI self-tests)"
         (list "build/alien-run" "--lib-dir" "lib" "tests/ml/m13_ffi_inproc_rt_test.aln") nil
         "[PASS] m13_ffi_inproc_rt_test")
