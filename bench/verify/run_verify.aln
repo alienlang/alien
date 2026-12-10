@@ -9031,7 +9031,7 @@
           "hit_owner_top_wins_over_bottom" "hit_owner_hidden_top_falls_through_to_bottom"
           "hit_owner_miss_both_returns_tcb" "hit_owner_strip_overrides_even_covering_untrusted_windows")))
 
-;; Required qualified theorem names for OsUiSessionSmSafety.lean (54 public session/boot/clock/handoff/SAK theorems).
+;; Required qualified theorem names for OsUiSessionSmSafety.lean (55 public session/boot/clock/handoff/SAK theorems).
 (def rv-os-ui-session-sm-required ()
   (rv-prefix-names "OsUiSessionSmSafety."
     (list "id_ok_iff" "ts_ok_iff" "flag_p_iff" "hex_lower_p_iff" "hex_lower_rejects_uppercase"
@@ -9059,7 +9059,7 @@
           "overlay_action_cancel_allowed_when_active"
           "overlay_action_positive_requires_400ms_and_match" "overlay_action_rejects_early_click"
           "overlay_action_rejects_scheduling_gap" "overlay_action_rejects_mismatched_epoch_or_gen"
-          "sak_barrier_needed_iff" "sak_next_lock_always_locking"
+          "sak_barrier_needed_iff" "sak_next_lock_always_locking" "sak_next_lock_always_fenced"
           "sak_transition_triggers_barrier_from_unlocked" "framed_ro_irreversible_trace"
           "clock_monotonic_trace" "honest_two_step_unlock_and_sak_teardown")))
 

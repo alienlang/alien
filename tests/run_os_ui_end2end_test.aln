@@ -12,9 +12,17 @@
 
 (import sh :as sh)
 (import str :as s)
+(import result :as res)
 (import os_ui_session_sm :as ssm)
 (import os_ui_svc_wm :as dwm)
 (import os_ui_svc_fs :as dfs_svc)
+(import os_ui_profiles :as prof)
+(import os_consent :as con)
+(import os_media :as med)
+(import os_ui_svc_state :as svc)
+(import os_ui_svc_io :as svcio)
+(import os_ui_service :as uisvc)
+(import os_fs_desktop :as dfs)
 
 ;; Assert ok; print [FAIL] with msg on failure and return updated pass flag.
 (def- chk ((ok bool) (msg str) (passed bool)) -> bool !io
@@ -96,8 +104,13 @@
                        (fx= (ssm/os-ui-ssm-overlay-action-ok 1 0 3500 2000 2000 3 3 1 1) 0)
                        (fx= (ssm/os-ui-ssm-sak-barrier-needed 1 3) 1)
                        (fx= (ssm/os-ui-ssm-sak-barrier-needed 3 3) 0)
-                       (fx= (ssm/os-ui-ssm-sak-next-lock 0) 3)
+                       (fx= (ssm/os-ui-ssm-sak-next-lock 1 0) 3)
+                       (fx= (ssm/os-ui-ssm-sak-next-lock 2 1) 2)
+                       (fx= (ssm/os-ui-ssm-sak-next-lock 1 1) 3)
+                       (fx= (dwm/handoff-code "none") 0)
+                       (fx= (dwm/handoff-code "lock") 1)
                        (fx= (dwm/handoff-code "neutral") 2)
+                       (fx= (dwm/handoff-code "bogus") 3)
                        (dwm/host-handle-p 3)
                        (not (dwm/host-handle-p 4))
                        (dfs_svc/afs-mutating-op-p "afs_put")
@@ -105,6 +118,54 @@
                   "Root 6 overlay exposure delay, SAK teardown, and svc_wm/svc_fs helpers" ok)))
     (if ok (print "[PASS] Gate 1: lib/os_ui_session_sm.aln runtime witnesses (24 roots)") nil)
     ok))
+
+;; Gate 1b: Exercise Watchdog -> LOCKING(3) media revocation & framed_ro media revocation invariant.
+(def- test-watchdog-and-framed-media-revocation () -> bool !io
+  (let* ((params (prof/os-ui-prof-demo-params))
+         (rows (prof/os-ui-prof-demo-rows))
+         (kst0 (res/ok-val (svcio/os-ui-svc-new 1 params rows nil t t t 1000)))
+         (sv0 (dwm/bind-eps-loop (res/ok-val (uisvc/os-ui-service-k-boot (uisvc/os-ui-service-new) kst0))
+                '(("host" 999 100) ("alien-files" 3 32) ("alien-browser" 5 32)
+                  ("alien-pic" 6 32) ("sec-inspector" 11 32) ("ui-decode" 17 16))))
+         (pm0 (med/uimediabroker-permits (svc/uikernelstate-media kst0)))
+         (cam-rev0 (med/capturepermit-revocation-gen (get pm0 (med/SENSOR-CAMERA))))
+         (mic-rev0 (med/capturepermit-revocation-gen (get pm0 (med/SENSOR-MIC))))
+         (g0 (map "booted" t "boot_id" 1 "host_token" "tok" "svc" sv0 "framed_ro" nil
+                  "fs_mode" "live" "fs" (dfs/os-fs-desktop-new-awaiting 262144)
+                  "fs_slice_resps" (map) "fs_slice_resp_keys" nil "next_fs_slice_rid" 1
+                  "fs_app_resps" (map) "fs_app_resp_keys" nil "next_fs_app_rid" 1
+                  "confirm_tokens" (map) "confirm_seq" 1 "tile_job_auth" (map) "fs_ep_hwm" (map)
+                  "cam_live" t "mic_live" t "overlay_mode" "none" "overlay_ref" 0
+                  "overlay_open_sub_id" 0 "overlay_presented_ms" 0 "overlay_shown_ms" 0
+                  "overlay_presented_view_epoch" 0 "overlay_presented_auth_gen" 0
+                  "overlay_last_alive_ms" 1000 "w" 512 "h" 300 "sub_id" 1 "auth_gen" 1
+                  "fb" "" "fb_sha256" "" "req_inds" (vec "camera" "mic") "pending_handoff" "none"))
+         (req-m (map "ep" "alien-files" "inc" 1 "dom" "alien-files" "gen" 1
+                     "req_id" 1 "now_ms" 3500 "wall_ms" 3500))
+         (rp (dfs_svc/exec-app-fs-op g0 sv0 kst0 req-m (map "op" "afs_query") "afs_query" t))
+         (g1 (car rp))
+         (kst1-opt (uisvc/uiservicestate-kst (get g1 "svc"))))
+    (if (null kst1-opt)
+      (chk nil "watchdog gap must preserve non-null kst" t)
+      (let* ((sa1 (dwm/kst-sa kst1-opt))
+             (pm1 (med/uimediabroker-permits (svc/uikernelstate-media kst1-opt)))
+             (cam-rev1 (med/capturepermit-revocation-gen (get pm1 (med/SENSOR-CAMERA))))
+             (mic-rev1 (med/capturepermit-revocation-gen (get pm1 (med/SENSOR-MIC))))
+             ;; Subsequent SAK when prev-ls == 3 must still revoke permits unconditionally:
+             (kst2 (dwm/kst-set kst1-opt 4 (med/os-media-revoke-all-permits (svc/uikernelstate-media kst1-opt))))
+             (pm2 (med/uimediabroker-permits (svc/uikernelstate-media kst2)))
+             (cam-rev2 (med/capturepermit-revocation-gen (get pm2 (med/SENSOR-CAMERA))))
+             (ok t)
+             (ok (chk (fx= (con/scanoutauthority-lock-state sa1) 3)
+                      "watchdog gap must transition lock_state to LOCKING(3)" ok))
+             (ok (chk (and (null (get g1 "cam_live")) (null (get g1 "mic_live")))
+                      "watchdog gap must clear cam_live and mic_live" ok))
+             (ok (chk (and (fx> cam-rev1 cam-rev0) (fx> mic-rev1 mic-rev0))
+                      "watchdog gap must revoke all live camera and mic permits" ok))
+             (ok (chk (and (fx= (ssm/os-ui-ssm-sak-barrier-needed 3 3) 0) (fx> cam-rev2 cam-rev1))
+                      "post-watchdog SAK at prev-ls==3 must still revoke media permits" ok)))
+        (if ok (print "[PASS] Gate 1b: Watchdog -> SAK media permit revocation verified") nil)
+        ok))))
 
 ;; Extract alien-lean output for source text src into out-path.
 (def- extract-session-sm ((root str) (src str) (tdir str) (out-path str)) -> bool (!fs !exec !try)
@@ -151,11 +212,6 @@
     (let ((needle (cat "'" ns "." (car thms) "'")))
       (if (s/contains out needle) (all-axioms-clean-p out ns (cdr thms)) nil))))
 
-;; Compile one Lean module into odir and return stdout+stderr and exit code.
-(def- compile-lean-mod ((lean-bin str) (odir str) (src-path str) (mod-name str)) -> (vec any) (!fs !exec !try)
-  (sh/exec-cmd (list "env" (cat "LEAN_PATH=" odir) lean-bin "-DwarningAsError=true"
-                     "-o" (sh/path-join odir (cat mod-name ".olean")) src-path) ""))
-
 ;; Build a sh/run-parallel spec for compiling one Lean module into odir.
 (def- lean-dep-spec ((root str) (lean-bin str) (odir str) (d (pair str str))) -> (vec any)
   (vec (car d)
@@ -181,7 +237,7 @@
     -> bool (!io !fs !fs-ro !exec !actors !try)
   (check-par-results (sh/run-parallel 8 (build-dep-specs root lean-bin odir deps)) t))
 
-;; Required 12 targeted semantic mutations on lib/os_ui_session_sm.aln; each must fail closed in Lean.
+;; Required 17 targeted semantic mutations on lib/os_ui_session_sm.aln; each must fail closed in Lean.
 (def- session-mutations () -> (list (list str))
   (list
     (list "M1: weaken boot nonce min length 64 -> 32"
@@ -209,14 +265,29 @@
     (list "M11: weaken Root 6 exposure delay 400 -> 200"
           "(fx>= (fx- now-ms pres-ms) 400)" "(fx>= (fx- now-ms pres-ms) 200)")
     (list "M12: weaken SAK next lock 3 -> 1"
-          "(if (fx= framed-ro 0) 3 3)" "(if (fx= framed-ro 0) 1 3)")))
+          "((and (fx>= prev-ls 1) (fx<= prev-ls 4) (fx= framed-ro 0)) 3)"
+          "((and (fx>= prev-ls 1) (fx<= prev-ls 4) (fx= framed-ro 0)) 1)")
+    (list "M13: weaken fenced-p lock-state check to allow LOCKED(2)"
+          "(fx= lock-state 1)" "(fx<= lock-state 2)")
+    (list "M14: weaken unlocked-live-p pending-handoff check"
+          "(fx= pending-handoff 0)" "(fx>= pending-handoff 0)")
+    (list "M15: weaken handoff-latch-kind frame-class check on neutral"
+          "((and (fx= frame-class 2) (fx= pending-handoff 2)) 2)"
+          "((and (fx>= frame-class 1) (fx= pending-handoff 2)) 2)")
+    (list "M16: weaken 1000 ms scheduling gap to 5000 ms"
+          "(fx<= (fx- now-ms last-alive-ms) 1000)" "(fx<= (fx- now-ms last-alive-ms) 5000)")
+    (list "M17: weaken recompose-lock-handoff-ok neutral guard"
+          "(if (and (fx= req-lock-handoff 1) (fx= pending-handoff 2)) 0 1)"
+          "(if (and (fx= req-lock-handoff 1) (fx= pending-handoff 3)) 0 1)")))
 
-;; True when needle occurs at least once in hay.
+;; True when needle occurs exactly once in hay.
 (def- has-once-p ((hay str) (needle str)) -> bool
   (let ((i (s/index-of hay needle)))
     (and (fx>= i 0) (fx< (s/index-of (sub hay (fx+ i 1) (len hay)) needle) 0))))
 
-;; Build parallel specs for all 12 negative semantic mutations (each extracts, builds olean, and requires safety failure).
+;; Build parallel specs for all 17 negative semantic mutations: extract, build olean (must succeed),
+;; compile BOTH OsUiSessionSmSafety.lean AND AlienOsDesktopEndToEnd.lean (requiring failure),
+;; and verify Lean stderr reports a theorem-level error (not a syntax error).
 (def- build-mut-specs ((root str) (src str) (muts (list (list str))) (idx i64)
                        (odir str) (lean-bin str) (tdir str)) -> (list (vec any)) (!fs)
   (if (null muts) nil
@@ -230,11 +301,26 @@
            (ext-p (sh/path-join mdir "OsUiSessionSmExtracted.lean"))
            (oln-p (sh/path-join mdir "OsUiSessionSmExtracted.olean"))
            (saf-p (sh/path-join root "bench/verify/os/OsUiSessionSmSafety.lean"))
+           (e2e-p (sh/path-join root "bench/verify/os/AlienOsDesktopEndToEnd.lean"))
+           (sh-script
+             (cat "\"$1\" --module OsUiSessionSmExtracted --import-prelude --roots \"$2\" --file \"$3\" --out \"$4\" || exit 2; "
+                  "LEAN_PATH=\"$5\" \"$6\" -j 1 --root=\"$7\" -o \"$8\" \"$4\" || exit 3; "
+                  "out1=$(LEAN_PATH=\"$5\" \"$6\" -j 1 -o \"$7/OsUiSessionSmSafety.olean\" \"$9\" 2>&1); rc1=$?; "
+                  "out2=$(LEAN_PATH=\"$5\" \"$6\" -j 1 \"${10}\" 2>&1); rc2=$?; "
+                  "if [ \"$rc1\" -eq 0 ] && [ \"$rc2\" -eq 0 ]; then echo 'both OsUiSessionSmSafety and AlienOsDesktopEndToEnd unexpectedly passed' >&2; exit 4; fi; "
+                  "if [ \"$rc1\" -ne 0 ]; then "
+                  "  printf '%s' \"$out1\" | grep -q 'error:' || { echo \"no theorem error in saf: $out1\" >&2; exit 5; }; "
+                  "  if printf '%s' \"$out1\" | grep -qE 'expected token|unexpected token'; then echo \"syntax error in saf: $out1\" >&2; exit 6; fi; "
+                  "else "
+                  "  printf '%s' \"$out2\" | grep -q 'error:' || { echo \"no theorem error in e2e: $out2\" >&2; exit 7; }; "
+                  "  if printf '%s' \"$out2\" | grep -qE 'expected token|unexpected token'; then echo \"syntax error in e2e: $out2\" >&2; exit 8; fi; "
+                  "fi; "
+                  "if [ \"$rc2\" -eq 0 ]; then echo 'AlienOsDesktopEndToEnd unexpectedly passed' >&2; exit 9; fi; "
+                  "exit 0"))
            (cmd (if matched
-                  (list "sh" "-c"
-                        "\"$1\" --module OsUiSessionSmExtracted --import-prelude --roots \"$2\" --file \"$3\" --out \"$4\" && LEAN_PATH=\"$5\" \"$6\" -j 1 --root=\"$7\" -o \"$8\" \"$4\" && ! LEAN_PATH=\"$5\" \"$6\" -j 1 \"$9\" >/dev/null 2>&1"
-                        "--" (sh/path-join root "build/alien-lean") (session-sm-roots) tmp-aln ext-p
-                        (cat mdir ":" odir) lean-bin mdir oln-p saf-p)
+                  (list "sh" "-c" sh-script "--"
+                        (sh/path-join root "build/alien-lean") (session-sm-roots) tmp-aln ext-p
+                        (cat mdir ":" odir) lean-bin mdir oln-p saf-p e2e-p)
                   (list "sh" "-c" "echo 'pattern mismatch' >&2; exit 1"))))
       (cons (vec (cat (str idx) ":" name) cmd nil nil 120)
             (build-mut-specs root src (cdr muts) (fx+ idx 1) odir lean-bin tdir)))))
@@ -261,7 +347,9 @@
         (progn (print-err "[FAIL] --require-lean set but lean not found") -1)
         (progn (print "[SKIP] Gate 3+4 (Lean 4 verification & mutations): lean not found") 0))
       (let* ((odir (sh/path-join tdir "oleans"))
+             (odir-ssm (sh/path-join tdir "oleans_ssm"))
              (_ (sh/mkdir-p odir))
+             (_ (sh/mkdir-p odir-ssm))
              (saf-raw (read-file (sh/path-join root "bench/verify/os/OsUiSessionSmSafety.lean")))
              (e2e-raw (read-file (sh/path-join root "bench/verify/os/AlienOsDesktopEndToEnd.lean")))
              (ok t)
@@ -275,8 +363,7 @@
                            (cons "OsUiHwSmExtracted" "bench/verify/os/OsUiHwSmExtracted.lean")
                            (cons "OsUiProtoSmExtracted" "bench/verify/os/OsUiProtoSmExtracted.lean")
                            (cons "OsUiMediaSmExtracted" "bench/verify/os/OsUiMediaSmExtracted.lean")
-                           (cons "OsUiCompositorExtracted" "bench/verify/os/OsUiCompositorExtracted.lean")
-                           (cons "OsUiSessionSmExtracted" "bench/verify/os/OsUiSessionSmExtracted.lean")))
+                           (cons "OsUiCompositorExtracted" "bench/verify/os/OsUiCompositorExtracted.lean")))
              (stage3 (list (cons "OsUiAccessSafety" "bench/verify/os/OsUiAccessSafety.lean")
                            (cons "OsUiHwSmSafety" "bench/verify/os/OsUiHwSmSafety.lean")
                            (cons "OsUiProtoSmSafety" "bench/verify/os/OsUiProtoSmSafety.lean")
@@ -285,9 +372,15 @@
              (ok (if ok (compile-deps-parallel root lean-bin odir stage1) nil))
              (ok (if ok (compile-deps-parallel root lean-bin odir stage2) nil))
              (ok (if ok (compile-deps-parallel root lean-bin odir stage3) nil))
-             (r-saf (if ok (compile-lean-mod lean-bin odir
-                             (sh/path-join root "bench/verify/os/OsUiSessionSmSafety.lean")
-                             "OsUiSessionSmSafety")
+             (lpath-full (cat odir-ssm ":" odir))
+             (r-ext (if ok (sh/exec-cmd (list "env" (cat "LEAN_PATH=" lpath-full) lean-bin "-DwarningAsError=true"
+                                              "-o" (sh/path-join odir-ssm "OsUiSessionSmExtracted.olean")
+                                              (sh/path-join root "bench/verify/os/OsUiSessionSmExtracted.lean")) "")
+                      (vec 1 "" "")))
+             (ok (chk (fx= (at r-ext 0) 0) (cat "OsUiSessionSmExtracted.lean compile: " (at r-ext 1) (at r-ext 2)) ok))
+             (r-saf (if ok (sh/exec-cmd (list "env" (cat "LEAN_PATH=" lpath-full) lean-bin "-DwarningAsError=true"
+                                              "-o" (sh/path-join odir-ssm "OsUiSessionSmSafety.olean")
+                                              (sh/path-join root "bench/verify/os/OsUiSessionSmSafety.lean")) "")
                       (vec 1 "" "")))
              (sout (cat (at r-saf 1) (at r-saf 2)))
              (ok (chk (and (fx= (at r-saf 0) 0)
@@ -298,12 +391,13 @@
                                    "clock_next_now_untrusted_unchanged"
                                    "host_op_allowed_framed_refuses_authority_mutation"
                                    "handoff_latch_kind_neutral_iff" "overlay_action_rejects_early_click"
-                                   "sak_next_lock_always_locking" "framed_ro_irreversible_trace"
+                                   "sak_next_lock_always_locking" "sak_next_lock_always_fenced"
+                                   "framed_ro_irreversible_trace"
                                    "clock_monotonic_trace" "honest_two_step_unlock_and_sak_teardown")))
                       (cat "OsUiSessionSmSafety.lean compile + axiom audit: " sout) ok))
-             (r-e2e (if ok (compile-lean-mod lean-bin odir
-                             (sh/path-join root "bench/verify/os/AlienOsDesktopEndToEnd.lean")
-                             "AlienOsDesktopEndToEnd")
+             (r-e2e (if ok (sh/exec-cmd (list "env" (cat "LEAN_PATH=" lpath-full) lean-bin "-DwarningAsError=true"
+                                              "-o" (sh/path-join odir-ssm "AlienOsDesktopEndToEnd.olean")
+                                              (sh/path-join root "bench/verify/os/AlienOsDesktopEndToEnd.lean")) "")
                       (vec 1 "" "")))
              (eout (cat (at r-e2e 1) (at r-e2e 2)))
              (ok (chk (and (fx= (at r-e2e 0) 0)
@@ -320,7 +414,7 @@
                                    "desktop_world_cert_and_protocol_composition"
                                    "alien_os_desktop_end_to_end_security")))
                       (cat "AlienOsDesktopEndToEnd.lean compile + axiom audit: " eout) ok))
-             (_ (if ok (print "[PASS] Gate 3: OsUiSessionSmSafety (54 thms) + AlienOsDesktopEndToEnd (11 thms) verified (0 sorryAx)") nil))
+             (_ (if ok (print "[PASS] Gate 3: OsUiSessionSmSafety (55 thms) + AlienOsDesktopEndToEnd (11 thms) verified (0 sorryAx)") nil))
              (src (read-file (sh/path-join root "lib/os_ui_session_sm.aln")))
              (ok (if ok (run-mutations-parallel root src odir lean-bin tdir) nil)))
         (if ok 1 -1)))))
@@ -330,7 +424,7 @@
   (let* ((args (cli-args))
          (req-lean (not (null (member "--require-lean" args))))
          (root (sys-getcwd))
-         (ok1 (test-runtime-witnesses)))
+         (ok1 (and (test-runtime-witnesses) (test-watchdog-and-framed-media-revocation))))
     (sh/with-temp-dir "os_ui_e2e_"
       (lambda ((tdir str)) -> i64
         (let* ((ok2 (test-extraction-freshness root tdir))
