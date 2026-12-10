@@ -151,7 +151,11 @@
     (check "no 2-pass L_ep_p1:" (not (s/contains fwd-ptx "L_ep_p1:")))
     (check "wide train plan uses LT_GEMM_ACC" (any-line-contains-p (d/dcntcdynplan-lines p-tr) "LT_GEMM_ACC"))
     (check "wide train plan uses 4 kernels" (fx= (length ks-tr) 4))
-    (check "params-only train plan uses 2 kernels" (fx= (length ks-po) 2))
+    (check "params-only train plan (L=16, L%4==0) uses 3 kernels (+zero_db4)" (fx= (length ks-po) 3))
+    (check "params-only train plan (L=3, L<4) uses 3 kernels (+zero_db1)"
+           (fx= (length (d/dcn-tc-dyn-kernels-params-only (d/make-dcntcdyncfg 2048 4096 3 'bf16 t t 'f32))) 3))
+    (check "params-only train plan (L=5, L>4 & L%4!=0) uses 4 kernels (+zero_db4+zero_db1)"
+           (fx= (length (d/dcn-tc-dyn-kernels-params-only (d/make-dcntcdyncfg 2048 4096 5 'bf16 t t 'f32))) 4))
     (check "params-only train plan outputs 33 regs (out + 16x dw/db)" (fx= (length (d/dcntcdynplan-out-regs p-po)) 33))
     (check "params-only train plan uses LT_GEMM_ACC" (any-line-contains-p (d/dcntcdynplan-lines p-po) "LT_GEMM_ACC"))
     (check "det-dx train plan omits LT_GEMM_ACC" (not (any-line-contains-p (d/dcntcdynplan-lines p-det) "LT_GEMM_ACC")))

@@ -21,7 +21,12 @@
           dcn-tc-wide-fwd-name dcn-tc-wide-fwd-train-name dcn-tc-wide-bwd-dx-prep-name
           dcn-tc-wide-ptx-module
           dcn-tc-wide-fwd-ptx-for dcn-tc-wide-fwd-train-ptx-for dcn-tc-wide-bwd-dx-prep-ptx-for
-          dcn-tc-wide-fwd-ptx dcn-tc-wide-fwd-train-ptx dcn-tc-wide-bwd-dx-prep-ptx)
+          dcn-tc-wide-fwd-ptx dcn-tc-wide-fwd-train-ptx dcn-tc-wide-bwd-dx-prep-ptx
+          dcn-tc-wide-zero-db-name dcn-tc-wide-zero-db-grid-x dcn-tc-wide-zero-db-block
+          dcn-tc-wide-zero-db-ptx-for dcn-tc-wide-zero-db-ptx
+          dcn-tc-wide-zero-db1-name dcn-tc-wide-zero-db1-ptx-for dcn-tc-wide-zero-db1-ptx
+          dcn-f32-fused-fwd-eligible-p dcn-f32-fused-fwd-grid-x dcn-f32-fused-fwd-block
+          dcn-f32-fused-fwd-name dcn-f32-fused-fwd-ptx-for dcn-f32-fused-fwd-ptx)
 
   ;; ---------------------------------------------------------------------------
   ;; Validation & Launch Geometry
@@ -529,7 +534,7 @@
        (for-range 0 2 (lambda ((ks i64)) (ksub-body dt tb stg ks nil)) nil)
        (list (ins "add.u32 %r60, %r60, 1")))))
 
-  ;; Emits the 3-stage (36 KiB, wait_group 1) unrolled 64x128x32 128T mainloop (L_kfast + L_ktail).
+  ;; Emits the 3-stage (36 KiB, wait_group 1) unrolled 64x128x32 128T mainloop (fast interior prologue + L_kfast + L_ktail).
   (def- mainloop ((dt sym) (tb bool)) -> (list str)
     (cat-lines
      (list
@@ -541,9 +546,13 @@
             (ins "and.pred %p10, %p10, %p11")
             (ins "setp.ge.u32 %p11, %r76, 5") (ins "and.pred %p10, %p10, %p11")
             (ins "sub.u32 %r50, %r76, 2") (ins "div.u32 %r50, %r50, 3") (ins "mul.lo.u32 %r50, %r50, 3")
-            (ins "selp.u32 %r77, %r50, 0, %p10"))
-      ;; Prefetch K-tiles 0 and 1 into stages 0 and 1 (always committing 2 groups so wait_group 1 stays exact).
-      (list (ins "mov.u32 %r58, 0"))
+            (ins "selp.u32 %r77, %r50, 0, %p10")
+            (ins "@!%p10 bra L_pre_tail"))
+      (emit-cp-fast t tb 0) (emit-cp-fast nil tb 0)
+      (emit-cp-fast t tb 1) (emit-cp-fast nil tb 1)
+      (list (ins "bra L_pre_go")
+            "L_pre_tail:"
+            (ins "mov.u32 %r58, 0"))
       (emit-cp-tail tb "%r58" 0 "pre0")
       (list (ins "cp.async.commit_group")
             (ins "mov.u32 %r58, 1")
@@ -552,6 +561,7 @@
       (emit-cp-tail tb "%r58" 1 "pre1")
       (list "L_pre_sk_1:"
             (ins "cp.async.commit_group")
+            "L_pre_go:"
             (ins "cp.async.wait_group 1") (ins "bar.sync 0")
             (ins "mov.u32 %r60, 0")
             (emit-ldm4 nil 80 "%r22" 0) (emit-ldm4 nil 84 "%r22" 1024)
@@ -1117,4 +1127,384 @@
 
   ;; Generates sm_80 PTX module for fused wide TC bwd_dx_prep.
   (def dcn-tc-wide-bwd-dx-prep-ptx ((dt sym) (tb bool) (write-gprev bool)) -> str
-    (dcn-tc-wide-bwd-dx-prep-ptx-for "sm_80" dt tb write-gprev)))
+    (dcn-tc-wide-bwd-dx-prep-ptx-for "sm_80" dt tb write-gprev))
+
+  ;; ---------------------------------------------------------------------------
+  ;; Zero-DB4 / Zero-DB1 Kernels (Replace per-layer cuMemsetD8Async Graph Bubbles)
+  ;; ---------------------------------------------------------------------------
+
+  ;; Kernel entry name for 4-buffer f32 bias-grad zeroing.
+  (def dcn-tc-wide-zero-db-name () -> str "alien_dcn_tc_wide_zero_db4")
+
+  ;; Kernel entry name for 1-buffer f32 bias-grad zeroing (remainder layers when L mod 4 != 0).
+  (def dcn-tc-wide-zero-db1-name () -> str "alien_dcn_tc_wide_zero_db1")
+
+  ;; Grid X for zero_db4 / zero_db1 (128 threads x 4 f32 = 512 f32/CTA).
+  (def dcn-tc-wide-zero-db-grid-x ((d i64)) -> i64 (ceil-div d 512))
+
+  ;; Block thread count for zero_db4 / zero_db1 (128 threads).
+  (def dcn-tc-wide-zero-db-block () -> i64 128)
+
+  ;; Emits a 1-buffer or 4-buffer f32 zeroing kernel (1-CTA for D <= 512, 16B v4.f32 fast path + scalar fallback).
+  (def- zero-db-entry ((nb i64)) -> (list str)
+    (let* ((nm (if (fx= nb 4) "alien_dcn_tc_wide_zero_db4" "alien_dcn_tc_wide_zero_db1"))
+           (pnames (if (fx= nb 4) (list "p0" "p1" "p2" "p3") (list "p0")))
+           (plens (if (fx= nb 4) (list "p0_len" "p1_len" "p2_len" "p3_len") (list "p0_len"))))
+      (cat-lines
+       (list
+        (append
+         (list (cat ".visible .entry " nm "("))
+         (if (fx= nb 4)
+           (list "  .param .u64 p0, .param .u64 p0_len,"
+                 "  .param .u64 p1, .param .u64 p1_len,"
+                 "  .param .u64 p2, .param .u64 p2_len,"
+                 "  .param .u64 p3, .param .u64 p3_len,"
+                 "  .param .u32 p_d)")
+           (list "  .param .u64 p0, .param .u64 p0_len,"
+                 "  .param .u32 p_d)"))
+         (list ".maxntid 128, 1, 1"
+               "{"
+               "  .reg .pred %p<8>;"
+               "  .reg .b32 %r<12>;"
+               "  .reg .b64 %rd<12>;"
+               "  .reg .f32 %f<4>;"
+               (ins "mov.u32 %r0, %ntid.x") (ins "setp.ne.u32 %p0, %r0, 128")
+               (ins "mov.u32 %r0, %ntid.y") (ins "setp.ne.u32 %p1, %r0, 1") (ins "or.pred %p0, %p0, %p1")
+               (ins "mov.u32 %r0, %ntid.z") (ins "setp.ne.u32 %p1, %r0, 1") (ins "or.pred %p0, %p0, %p1")
+               (ins "mov.u32 %r0, %nctaid.y") (ins "setp.ne.u32 %p1, %r0, 1") (ins "or.pred %p0, %p0, %p1")
+               (ins "mov.u32 %r0, %nctaid.z") (ins "setp.ne.u32 %p1, %r0, 1") (ins "or.pred %p0, %p0, %p1")
+               (ins "@%p0 trap")
+               (ins "ld.param.u32 %r1, [p_d]")))
+        (guard-dim "%r1" "%p0" "%p1")
+        (list (ins "add.u32 %r2, %r1, 511") (ins "shr.u32 %r2, %r2, 9")
+              (ins "mov.u32 %r0, %nctaid.x") (ins "setp.ne.u32 %p0, %r0, %r2") (ins "@%p0 trap")
+              (ins "cvt.u64.u32 %rd7, %r1") (ins "shl.b64 %rd8, %rd7, 2"))
+        (for-range 0 nb (lambda ((i i64)) (guard-len (at plens i) "%rd7" "%p0" "%rd9")) nil)
+        (for-range 0 nb (lambda ((i i64)) (guard-align (at pnames i) 3 "%p0" "%rd9")) nil)
+        (or-ptrs pnames "%rd9" "%rd10" t)
+        (list (ins "and.b64 %rd9, %rd9, 15") (ins "setp.ne.u64 %p7, %rd9, 0")
+              (ins "and.b32 %r3, %r1, 3") (ins "setp.ne.u32 %p1, %r3, 0") (ins "or.pred %p7, %p7, %p1"))
+        (for-range 0 nb
+          (lambda ((i i64))
+            (let ((rd (cat "%rd" (str i))))
+              (list (ins (cat "ld.param.u64 " rd ", [" (at pnames i) "]"))
+                    (ins (cat "cvta.to.global.u64 " rd ", " rd)))))
+          nil)
+        (list (ins "mov.f32 %f0, 0f00000000") (ins "mov.f32 %f1, 0f00000000")
+              (ins "mov.f32 %f2, 0f00000000") (ins "mov.f32 %f3, 0f00000000")
+              (ins "mov.u32 %r4, %ctaid.x") (ins "mov.u32 %r5, %tid.x")
+              (ins "@%p7 bra L_z_sc")
+              (ins "shl.b32 %r6, %r4, 7") (ins "add.u32 %r6, %r6, %r5")
+              (ins "cvt.u64.u32 %rd4, %r6") (ins "shl.b64 %rd4, %rd4, 4")
+              (ins "setp.ge.u64 %p2, %rd4, %rd8") (ins "@%p2 bra L_z_done"))
+        (for-range 0 nb
+          (lambda ((i i64))
+            (list (ins (cat "add.u64 %rd5, %rd" (str i) ", %rd4"))
+                  (ins "st.global.v4.f32 [%rd5], {%f0, %f1, %f2, %f3}")))
+          nil)
+        (list (ins "ret")
+              "L_z_sc:"
+              (ins "shl.b32 %r6, %r4, 9") (ins "add.u32 %r6, %r6, %r5")
+              (ins "mov.u32 %r7, 0")
+              "L_z_lp:"
+              (ins "setp.ge.u32 %p2, %r6, %r1") (ins "@%p2 bra L_z_done")
+              (ins "cvt.u64.u32 %rd4, %r6") (ins "shl.b64 %rd4, %rd4, 2"))
+        (for-range 0 nb
+          (lambda ((i i64))
+            (list (ins (cat "add.u64 %rd5, %rd" (str i) ", %rd4"))
+                  (ins "st.global.f32 [%rd5], %f0")))
+          nil)
+        (list (ins "add.u32 %r6, %r6, 128") (ins "add.u32 %r7, %r7, 1")
+              (ins "setp.lt.u32 %p3, %r7, 4") (ins "@%p3 bra L_z_lp")
+              "L_z_done:"
+              (ins "ret")
+              "}")))))
+
+  ;; Generates full PTX module for zero_db4 for target arch.
+  (def dcn-tc-wide-zero-db-ptx-for ((arch str)) -> str
+    (dcn-tc-wide-ptx-module (list (zero-db-entry 4)) arch))
+
+  ;; Generates sm_80 PTX module for zero_db4.
+  (def dcn-tc-wide-zero-db-ptx () -> str
+    (dcn-tc-wide-zero-db-ptx-for "sm_80"))
+
+  ;; Generates full PTX module for zero_db1 for target arch.
+  (def dcn-tc-wide-zero-db1-ptx-for ((arch str)) -> str
+    (dcn-tc-wide-ptx-module (list (zero-db-entry 1)) arch))
+
+  ;; Generates sm_80 PTX module for zero_db1.
+  (def dcn-tc-wide-zero-db1-ptx () -> str
+    (dcn-tc-wide-zero-db1-ptx-for "sm_80"))
+
+  ;; ---------------------------------------------------------------------------
+  ;; Fused Strict-FP32 SIMT DCN-V2 Cross Forward (64x64x8, 2-Stage 8,704 B (8.5 KiB) SMEM)
+  ;; ---------------------------------------------------------------------------
+
+  ;; True when fused strict-FP32 SIMT DCN-V2 cross forward is eligible (beats cuBLAS + transpose + cross
+  ;; at large batch m >= 1024 and medium width 128 <= d <= 1024, e.g. B=4096, D=512).
+  (def dcn-f32-fused-fwd-eligible-p ((m i64) (d i64)) -> bool
+    (and (fx>= m 1024) (fx>= d 128) (fx<= d 1024) (fx= (fxmod d 8) 0)
+         (index-ok-p m d) (index-ok-p d d)))
+
+  ;; 1D serpentine L2-swizzled grid width for 64x64x8 FP32 fused cross forward (512 CTAs at 4096x512).
+  (def dcn-f32-fused-fwd-grid-x ((m i64) (n i64)) -> i64
+    (fx* (ceil-div m 64) (ceil-div n 64)))
+
+  ;; Block thread count for fused FP32 cross forward (128 threads = 4 warps).
+  (def dcn-f32-fused-fwd-block () -> i64 128)
+
+  ;; Kernel entry name for fused strict-FP32 DCN-V2 cross forward (W_nk [N, K]).
+  (def dcn-f32-fused-fwd-name () -> str "alien_dcn_f32_fused_fwd_nk")
+
+  ;; Emits 3 ld.shared.v4.f32 loading A[8] into fbase..+7 and B[4] into fbase+8..+11.
+  (def- f32-ld-ab ((fbase i64) (a-off i64) (b-off i64)) -> (list str)
+    (list (ins (cat "ld.shared.v4.f32 {" (fg fbase) ", " (fg (fx+ fbase 1)) ", " (fg (fx+ fbase 2)) ", " (fg (fx+ fbase 3)) "}, [%r22+" (str a-off) "]"))
+          (ins (cat "ld.shared.v4.f32 {" (fg (fx+ fbase 4)) ", " (fg (fx+ fbase 5)) ", " (fg (fx+ fbase 6)) ", " (fg (fx+ fbase 7)) "}, [%r22+" (str (fx+ a-off 64)) "]"))
+          (ins (cat "ld.shared.v4.f32 {" (fg (fx+ fbase 8)) ", " (fg (fx+ fbase 9)) ", " (fg (fx+ fbase 10)) ", " (fg (fx+ fbase 11)) "}, [%r23+" (str b-off) "]"))))
+
+  ;; Emits 32 fma.rn.f32 for 1 k-step using preloaded A[fbase..+7] and B[fbase+8..+11].
+  (def- f32-fma32 ((fbase i64)) -> (list str)
+    (for-range 0 8
+      (lambda ((i i64))
+        (let ((fa (fg (fx+ fbase i))))
+          (for-range 0 4
+            (lambda ((j i64))
+              (let ((fc (fg (fx+ (fx* i 4) j))) (fb (fg (fx+ (fx+ fbase 8) j))))
+                (list (ins (cat "fma.rn.f32 " fc ", " fa ", " fb ", " fc)))))
+            nil)))
+      nil))
+
+  ;; Emits all 8 k-steps of stage stg (4352 B/stage = 2176 A + 2176 B) with ping-pong SMEM->reg double-buffering.
+  (def- f32-stage-k8 ((stg i64) (pref-gmem bool)) -> (list str)
+    (let ((ab (fx* stg 4352)) (bb (fx+ (fx* stg 4352) 2176)))
+      (cat-lines
+       (list
+        (f32-ld-ab 32 ab bb)
+        (for-range 0 8
+          (lambda ((k i64))
+            (let ((cur (if (fx= (fxand k 1) 0) 32 44))
+                  (nxt (if (fx= (fxand k 1) 0) 44 32)))
+              (cat-lines
+               (list
+                (if (and pref-gmem (fx= k 0)) (f32-load-gmem-fast) nil)
+                (if (fx< k 7) (f32-ld-ab nxt (fx+ ab (fx* (fx+ k 1) 272)) (fx+ bb (fx* (fx+ k 1) 272))) nil)
+                (f32-fma32 cur)))))
+          nil)))))
+
+  ;; Stores prefetched A (%f56..59) and B (%f60..63) into stage stg (0 or 1; 4352 B/stage) transposed.
+  (def- f32-store-smem ((stg i64)) -> (list str)
+    (let ((ao (fx* stg 4352)) (bo (fx+ (fx* stg 4352) 2176)))
+      (list (ins (cat "st.shared.f32 [%r20+" (str ao) "], %f56"))
+            (ins (cat "st.shared.f32 [%r20+" (str (fx+ ao 272)) "], %f57"))
+            (ins (cat "st.shared.f32 [%r20+" (str (fx+ ao 544)) "], %f58"))
+            (ins (cat "st.shared.f32 [%r20+" (str (fx+ ao 816)) "], %f59"))
+            (ins (cat "st.shared.f32 [%r20+" (str bo) "], %f60"))
+            (ins (cat "st.shared.f32 [%r20+" (str (fx+ bo 272)) "], %f61"))
+            (ins (cat "st.shared.f32 [%r20+" (str (fx+ bo 544)) "], %f62"))
+            (ins (cat "st.shared.f32 [%r20+" (str (fx+ bo 816)) "], %f63")))))
+
+  ;; Emits global v4.f32 prefetch for A (1 row) and B (1 row) into %f56..63 (interior fast path).
+  (def- f32-load-gmem-fast () -> (list str)
+    (list (ins "ld.global.v4.f32 {%f56, %f57, %f58, %f59}, [%rd10]")
+          (ins "add.u64 %rd10, %rd10, 32")
+          (ins "ld.global.v4.f32 {%f60, %f61, %f62, %f63}, [%rd14]")
+          (ins "add.u64 %rd14, %rd14, 32")))
+
+  ;; Emits predicated global v4.f32 load for boundary tiles into %f56..63 (zero-fill OOB).
+  (def- f32-load-gmem-bnd ((tag str)) -> (list str)
+    (list (ins "mov.f32 %f56, 0f00000000") (ins "mov.f32 %f57, 0f00000000")
+          (ins "mov.f32 %f58, 0f00000000") (ins "mov.f32 %f59, 0f00000000")
+          (ins "mov.f32 %f60, 0f00000000") (ins "mov.f32 %f61, 0f00000000")
+          (ins "mov.f32 %f62, 0f00000000") (ins "mov.f32 %f63, 0f00000000")
+          (ins (cat "@!%p5 bra L_f32_sa_" tag))
+          (ins "ld.global.v4.f32 {%f56, %f57, %f58, %f59}, [%rd10]")
+          (cat "L_f32_sa_" tag ":") (ins "add.u64 %rd10, %rd10, 32")
+          (ins (cat "@!%p6 bra L_f32_sb0_" tag))
+          (ins "ld.global.v4.f32 {%f60, %f61, %f62, %f63}, [%rd14]")
+          (cat "L_f32_sb0_" tag ":") (ins "add.u64 %rd14, %rd14, 32")))
+
+  ;; Emits fused FP32 64x64x8 cross header + fail-closed launch guards (sets %p15 for scalar fallback).
+  (def- f32-fwd-head-guards ((name str)) -> (list str)
+    (cat-lines
+     (list
+      (append (list (cat ".visible .entry " name "("))
+              (param-lines nil)
+              (list ".maxntid 128, 1, 1"
+                    ".minnctapersm 5"
+                    "{"
+                    "  .shared .align 16 .b8 smem[8704];"
+                    "  .reg .pred %p<16>;"
+                    "  .reg .b32 %r<64>;"
+                    "  .reg .b64 %rd<28>;"
+                    "  .reg .f32 %f<72>;"
+                    (ins "mov.u32 %r0, %ntid.x") (ins "setp.ne.u32 %p0, %r0, 128") (ins "@%p0 trap")
+                    (ins "mov.u32 %r0, %ntid.y") (ins "setp.ne.u32 %p0, %r0, 1") (ins "@%p0 trap")
+                    (ins "mov.u32 %r0, %ntid.z") (ins "setp.ne.u32 %p0, %r0, 1") (ins "@%p0 trap")
+                    (ins "mov.u32 %r0, %nctaid.y") (ins "setp.ne.u32 %p0, %r0, 1") (ins "@%p0 trap")
+                    (ins "mov.u32 %r0, %nctaid.z") (ins "setp.ne.u32 %p0, %r0, 1") (ins "@%p0 trap")
+                    (ins "ld.param.u32 %r1, [p_m]") (ins "ld.param.u32 %r2, [p_n]") (ins "ld.param.u32 %r3, [p_k]")))
+      (guard-dim "%r1" "%p0" "%p1") (guard-dim "%r2" "%p0" "%p1") (guard-dim "%r3" "%p0" "%p1")
+      (list (ins "add.u32 %r5, %r1, 63") (ins "shr.u32 %r5, %r5, 6")
+            (ins "add.u32 %r6, %r2, 63") (ins "shr.u32 %r6, %r6, 6")
+            (ins "mul.wide.u32 %rd24, %r5, %r6")
+            (ins "mov.u32 %r0, %nctaid.x") (ins "cvt.u64.u32 %rd25, %r0")
+            (ins "setp.ne.u64 %p0, %rd25, %rd24") (ins "@%p0 trap")
+            (ins "mul.wide.u32 %rd24, %r1, %r3") (ins "setp.gt.u64 %p0, %rd24, 1073741823") (ins "@%p0 trap")
+            (ins "mul.wide.u32 %rd25, %r2, %r3") (ins "setp.gt.u64 %p0, %rd25, 1073741823") (ins "@%p0 trap")
+            (ins "mul.wide.u32 %rd26, %r1, %r2") (ins "setp.gt.u64 %p0, %rd26, 1073741823") (ins "@%p0 trap")
+            (ins "cvt.u64.u32 %rd23, %r2"))
+      (guard-len "p_a_len" "%rd24" "%p0" "%rd27") (guard-len "p_b_len" "%rd25" "%p0" "%rd27")
+      (guard-len "p_bias_len" "%rd23" "%p0" "%rd27") (guard-len "p_x0_len" "%rd26" "%p0" "%rd27")
+      (guard-len "p_res_len" "%rd26" "%p0" "%rd27") (guard-len "p_out_len" "%rd26" "%p0" "%rd27")
+      (or-ptrs (list "p_a" "p_b" "p_bias" "p_x0" "p_res" "p_out") "%rd24" "%rd25" t)
+      (list (ins "and.b64 %rd25, %rd24, 3") (ins "setp.ne.u64 %p0, %rd25, 0") (ins "@%p0 trap")
+            (ins "and.b64 %rd25, %rd24, 15") (ins "setp.ne.u64 %p15, %rd25, 0")
+            (ins "or.b32 %r0, %r2, %r3") (ins "and.b32 %r0, %r0, 7")
+            (ins "setp.ne.u32 %p1, %r0, 0") (ins "or.pred %p15, %p15, %p1")))))
+
+  ;; Emits software-pipelined 2-stage 64x64x8 FP32 SIMT mainloop (32 FMAs/k-step, 5-6 CTAs/SM, 0 bank conflicts).
+  (def- f32-fwd-mainloop () -> (list str)
+    (cat-lines
+     (list
+      (for-range 0 32 (lambda ((i i64)) (list (ins (cat "mov.f32 " (fg i) ", 0f00000000")))) nil)
+      (list (ins "mov.u32 %r34, smem")
+            (ins "shr.u32 %r17, %r4, 1") (ins "and.b32 %r18, %r4, 1") (ins "shl.b32 %r18, %r18, 2")
+            (ins "add.u32 %r19, %r10, %r17") (ins "setp.lt.u32 %p5, %r19, %r1")
+            (ins "mul.wide.u32 %rd10, %r19, %r3") (ins "cvt.u64.u32 %rd20, %r18")
+            (ins "add.u64 %rd10, %rd10, %rd20") (ins "shl.b64 %rd10, %rd10, 2") (ins "add.u64 %rd10, %rd1, %rd10")
+            (ins "add.u32 %r24, %r11, %r17") (ins "setp.lt.u32 %p6, %r24, %r2")
+            (ins "mul.wide.u32 %rd14, %r24, %r3") (ins "add.u64 %rd14, %rd14, %rd20")
+            (ins "shl.b64 %rd14, %rd14, 2") (ins "add.u64 %rd14, %rd2, %rd14")
+            (ins "mul.lo.u32 %r20, %r18, 272") (ins "shl.b32 %r30, %r17, 2")
+            (ins "add.u32 %r20, %r20, %r30") (ins "add.u32 %r20, %r20, %r34")
+            ;; Warp 2x2 thread tile: row0 = warp_m*32 + lm*4, col0 = warp_n*32 + ln*4 (4 cols/thread).
+            (ins "shr.u32 %r40, %r4, 5") (ins "and.b32 %r42, %r4, 31")
+            (ins "shr.u32 %r41, %r40, 1") (ins "shl.b32 %r41, %r41, 5")
+            (ins "and.b32 %r40, %r40, 1") (ins "shl.b32 %r40, %r40, 5")
+            (ins "shr.u32 %r43, %r42, 3") (ins "shl.b32 %r43, %r43, 2") (ins "add.u32 %r41, %r41, %r43")
+            (ins "and.b32 %r44, %r42, 7") (ins "shl.b32 %r44, %r44, 2") (ins "add.u32 %r40, %r40, %r44")
+            (ins "shl.b32 %r22, %r41, 2") (ins "add.u32 %r22, %r22, %r34")
+            (ins "shl.b32 %r23, %r40, 2") (ins "add.u32 %r23, %r23, %r34")
+            (ins "shr.u32 %r7, %r3, 3")
+            (ins "add.u32 %r50, %r10, 64") (ins "setp.le.u32 %p10, %r50, %r1")
+            (ins "add.u32 %r51, %r11, 64") (ins "setp.le.u32 %p11, %r51, %r2")
+            (ins "and.pred %p10, %p10, %p11") (ins "setp.ge.u32 %p11, %r7, 2")
+            (ins "and.pred %p10, %p10, %p11") (ins "@!%p10 bra L_f32_bnd_init"))
+      (f32-load-gmem-fast) (f32-store-smem 0)
+      (list (ins "bar.sync 0") (ins "mov.u32 %r52, 1") "L_f32_fast:")
+      (f32-stage-k8 0 t) (f32-store-smem 1)
+      (list (ins "bar.sync 0") (ins "add.u32 %r52, %r52, 1")
+            (ins "setp.ge.u32 %p11, %r52, %r7") (ins "@%p11 bra L_f32_dr1"))
+      (f32-stage-k8 1 t) (f32-store-smem 0)
+      (list (ins "bar.sync 0") (ins "add.u32 %r52, %r52, 1")
+            (ins "setp.lt.u32 %p11, %r52, %r7") (ins "@%p11 bra L_f32_fast"))
+      (f32-stage-k8 0 nil)
+      (list (ins "bra L_f32_ep") "L_f32_dr1:")
+      (f32-stage-k8 1 nil)
+      (list (ins "bra L_f32_ep")
+            "L_f32_bnd_init:" (ins "mov.u32 %r52, 0") "L_f32_bnd:")
+      (f32-load-gmem-bnd "b") (f32-store-smem 0) (list (ins "bar.sync 0"))
+      (f32-stage-k8 0 nil)
+      (list (ins "bar.sync 0") (ins "add.u32 %r52, %r52, 1")
+            (ins "setp.lt.u32 %p11, %r52, %r7") (ins "@%p11 bra L_f32_bnd")))))
+
+  ;; Emits direct coalesced v4.f32 fused cross epilogue for 64x64x8 (out = x0 * (acc + b) + res; ZERO SMEM).
+  (def- f32-fwd-epilogue () -> (list str)
+    (cat-lines
+     (list
+      (list "L_f32_ep:"
+            (ins "ld.param.u64 %rd3, [p_bias]") (ins "ld.param.u64 %rd4, [p_x0]")
+            (ins "ld.param.u64 %rd5, [p_res]") (ins "ld.param.u64 %rd6, [p_out]")
+            (ins "cvta.to.global.u64 %rd3, %rd3") (ins "cvta.to.global.u64 %rd4, %rd4")
+            (ins "cvta.to.global.u64 %rd5, %rd5") (ins "cvta.to.global.u64 %rd6, %rd6")
+            (ins "add.u32 %r50, %r10, %r41") (ins "add.u32 %r51, %r11, %r40")
+            (ins "setp.lt.u32 %p10, %r51, %r2") (ins "@!%p10 bra L_f32_ep_done")
+            (ins "mul.wide.u32 %rd22, %r51, 4") (ins "add.u64 %rd22, %rd3, %rd22")
+            (ins "ld.global.v4.f32 {%f32, %f33, %f34, %f35}, [%rd22]"))
+      (for-range 0 8
+        (lambda ((i i64))
+          (let ((roff (if (fx< i 4) i (fx+ i 12)))
+                (fb (fx* i 4)) (l0 (cat "L_fep_" (str i))))
+            (list (ins (cat "add.u32 %r53, %r50, " (str roff)))
+                  (ins "setp.lt.u32 %p12, %r53, %r1") (ins (cat "@!%p12 bra " l0))
+                  (ins "mul.wide.u32 %rd23, %r53, %r2") (ins "cvt.u64.u32 %rd22, %r51")
+                  (ins "add.u64 %rd23, %rd23, %rd22") (ins "shl.b64 %rd23, %rd23, 2")
+                  (ins "add.u64 %rd24, %rd4, %rd23") (ins "ld.global.v4.f32 {%f36, %f37, %f38, %f39}, [%rd24]")
+                  (ins "add.u64 %rd25, %rd5, %rd23") (ins "ld.global.cs.v4.f32 {%f40, %f41, %f42, %f43}, [%rd25]")
+                  (ins (cat "add.f32 " (fg fb) ", " (fg fb) ", %f32"))
+                  (ins (cat "add.f32 " (fg (fx+ fb 1)) ", " (fg (fx+ fb 1)) ", %f33"))
+                  (ins (cat "add.f32 " (fg (fx+ fb 2)) ", " (fg (fx+ fb 2)) ", %f34"))
+                  (ins (cat "add.f32 " (fg (fx+ fb 3)) ", " (fg (fx+ fb 3)) ", %f35"))
+                  (ins (cat "fma.rn.f32 %f36, %f36, " (fg fb) ", %f40"))
+                  (ins (cat "fma.rn.f32 %f37, %f37, " (fg (fx+ fb 1)) ", %f41"))
+                  (ins (cat "fma.rn.f32 %f38, %f38, " (fg (fx+ fb 2)) ", %f42"))
+                  (ins (cat "fma.rn.f32 %f39, %f39, " (fg (fx+ fb 3)) ", %f43"))
+                  (ins "add.u64 %rd26, %rd6, %rd23") (ins "st.global.v4.f32 [%rd26], {%f36, %f37, %f38, %f39}")
+                  (cat l0 ":"))))
+        nil)
+      (list "L_f32_ep_done:" (ins "ret")))))
+
+  ;; Emits scalar FP32 fallback for 64x64 fused strict-FP32 DCN-V2 cross forward.
+  (def- f32-fwd-scalar () -> (list str)
+    (list "L_tc_scalar:"
+          (ins "ld.param.u64 %rd3, [p_bias]") (ins "ld.param.u64 %rd4, [p_x0]")
+          (ins "ld.param.u64 %rd5, [p_res]") (ins "ld.param.u64 %rd6, [p_out]")
+          (ins "cvta.to.global.u64 %rd3, %rd3") (ins "cvta.to.global.u64 %rd4, %rd4")
+          (ins "cvta.to.global.u64 %rd5, %rd5") (ins "cvta.to.global.u64 %rd6, %rd6")
+          (ins "mov.u32 %r60, %r4") "L_sc_e:"
+          (ins "setp.ge.u32 %p10, %r60, 4096") (ins "@%p10 bra L_sc_done")
+          (ins "shr.u32 %r61, %r60, 6") (ins "add.u32 %r61, %r10, %r61")
+          (ins "and.b32 %r62, %r60, 63") (ins "add.u32 %r62, %r11, %r62")
+          (ins "setp.lt.u32 %p11, %r61, %r1") (ins "setp.lt.u32 %p12, %r62, %r2")
+          (ins "and.pred %p11, %p11, %p12") (ins "@!%p11 bra L_sc_nxt")
+          (ins "mov.f32 %f0, 0f00000000")
+          (ins "mul.wide.u32 %rd10, %r61, %r3") (ins "shl.b64 %rd10, %rd10, 2") (ins "add.u64 %rd10, %rd1, %rd10")
+          (ins "mul.wide.u32 %rd14, %r62, %r3") (ins "shl.b64 %rd14, %rd14, 2") (ins "add.u64 %rd14, %rd2, %rd14")
+          (ins "mov.u32 %r63, 0") "L_sc_k:"
+          (ins "setp.ge.u32 %p12, %r63, %r3") (ins "@%p12 bra L_sc_ep")
+          (ins "ld.global.f32 %f1, [%rd10]") (ins "ld.global.f32 %f2, [%rd14]")
+          (ins "fma.rn.f32 %f0, %f1, %f2, %f0")
+          (ins "add.u64 %rd10, %rd10, 4") (ins "add.u64 %rd14, %rd14, 4")
+          (ins "add.u32 %r63, %r63, 1") (ins "bra L_sc_k")
+          "L_sc_ep:"
+          (ins "mul.wide.u32 %rd22, %r62, 4") (ins "add.u64 %rd22, %rd3, %rd22") (ins "ld.global.f32 %f3, [%rd22]")
+          (ins "add.f32 %f0, %f0, %f3")
+          (ins "mul.wide.u32 %rd23, %r61, %r2") (ins "cvt.u64.u32 %rd22, %r62")
+          (ins "add.u64 %rd23, %rd23, %rd22") (ins "shl.b64 %rd23, %rd23, 2")
+          (ins "add.u64 %rd24, %rd4, %rd23") (ins "ld.global.f32 %f4, [%rd24]")
+          (ins "add.u64 %rd25, %rd5, %rd23") (ins "ld.global.f32 %f5, [%rd25]")
+          (ins "fma.rn.f32 %f6, %f4, %f0, %f5")
+          (ins "add.u64 %rd26, %rd6, %rd23") (ins "st.global.f32 [%rd26], %f6")
+          "L_sc_nxt:" (ins "add.u32 %r60, %r60, 128") (ins "bra L_sc_e")
+          "L_sc_done:" (ins "ret")))
+
+  ;; Computes serpentine Group-M=16 CTA origin for 64x64 FP32 tiles.
+  (def- f32-cta-origin () -> (list str)
+    (list (ins "mov.u32 %r8, %ctaid.x") (ins "shl.b32 %r9, %r6, 4")
+          (ins "div.u32 %r12, %r8, %r9") (ins "rem.u32 %r13, %r8, %r9")
+          (ins "shl.b32 %r14, %r12, 4") (ins "sub.u32 %r15, %r5, %r14") (ins "min.u32 %r15, %r15, 16")
+          (ins "rem.u32 %r16, %r13, %r15") (ins "add.u32 %r10, %r14, %r16")
+          (ins "div.u32 %r11, %r13, %r15")
+          (ins "and.b32 %r16, %r12, 1") (ins "setp.ne.u32 %p0, %r16, 0")
+          (ins "sub.u32 %r16, %r6, 1") (ins "sub.u32 %r16, %r16, %r11")
+          (ins "selp.u32 %r11, %r16, %r11, %p0")
+          (ins "shl.b32 %r10, %r10, 6") (ins "shl.b32 %r11, %r11, 6")))
+
+  ;; Emits complete fused strict-FP32 SIMT DCN-V2 cross forward kernel entry.
+  (def- f32-fwd-entry ((name str)) -> (list str)
+    (cat-lines
+     (list (f32-fwd-head-guards name)
+           (list (ins "ld.param.u64 %rd1, [p_a]") (ins "ld.param.u64 %rd2, [p_b]")
+                 (ins "cvta.to.global.u64 %rd1, %rd1") (ins "cvta.to.global.u64 %rd2, %rd2")
+                 (ins "mov.u32 %r4, %tid.x"))
+           (f32-cta-origin)
+           (list (ins "@%p15 bra L_tc_scalar"))
+           (f32-fwd-mainloop) (f32-fwd-epilogue) (f32-fwd-scalar) (list "}"))))
+
+  ;; Generates full PTX module for fused strict-FP32 DCN-V2 cross forward for target arch.
+  (def dcn-f32-fused-fwd-ptx-for ((arch str)) -> str
+    (dcn-tc-wide-ptx-module (list (f32-fwd-entry (dcn-f32-fused-fwd-name))) arch))
+
+  ;; Generates sm_80 PTX module for fused strict-FP32 DCN-V2 cross forward.
+  (def dcn-f32-fused-fwd-ptx () -> str
+    (dcn-f32-fused-fwd-ptx-for "sm_80")))

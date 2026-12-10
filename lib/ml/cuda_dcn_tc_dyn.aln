@@ -1445,6 +1445,17 @@
   (def dcn-tc-dyn-kernels ((c DcnTcDynCfg)) -> (list DcnTcDynKSpec)
     (dcn-tc-dyn-kernels-ex c nil))
 
+  ;; Builds DcnTcDynKSpecs for zero_db4 / zero_db1 kernels (replaces per-layer cuMemsetD8Async bubbles).
+  (def- wide-zero-db-kspecs ((layers i64)) -> (list DcnTcDynKSpec)
+    (append (if (fx>= layers 4)
+              (list (make-dcntcdynkspec (twide/dcn-tc-wide-zero-db-name) (twide/dcn-tc-wide-zero-db-ptx)
+                                        (twide/dcn-tc-wide-zero-db-block) 0))
+              nil)
+            (if (not (fx= (fxmod layers 4) 0))
+              (list (make-dcntcdynkspec (twide/dcn-tc-wide-zero-db1-name) (twide/dcn-tc-wide-zero-db1-ptx)
+                                        (twide/dcn-tc-wide-zero-db-block) 0))
+              nil)))
+
   ;; Every PTX kernel required by dcn-tc-dyn-plan-compile-params-only! (no dx0/yb; matches x0.requires_grad=False).
   (def dcn-tc-dyn-kernels-params-only ((c DcnTcDynCfg)) -> (list DcnTcDynKSpec)
     (let* ((_c (check-cfg! "dcn-tc-dyn-kernels-params-only" c))
@@ -1467,8 +1478,9 @@
                        (fast nil)
                        (t (list (kspec (dcn-tc-dyn-general-bwd-dx-name dt bwd-tb nil)
                                        (dcn-tc-dyn-general-bwd-dx-ptx dt bwd-tb nil) 256 0)))))
-               (k-p (kspec (tbwd/dcn-tc-bwd-prep8w-nodx0-name dt) (tbwd/dcn-tc-bwd-prep8w-nodx0-ptx dt) 256 0)))
-          (append (list k-fwd) k-dx (list k-p))))))
+               (k-p (kspec (tbwd/dcn-tc-bwd-prep8w-nodx0-name dt) (tbwd/dcn-tc-bwd-prep8w-nodx0-ptx dt) 256 0))
+               (k-z (wide-zero-db-kspecs layers)))
+          (append (list k-fwd) k-dx (list k-p) k-z)))))
 
   ;; Builds layer parameter keys ("w.0" "b.0" ... "w.(L-1)" "b.(L-1)").
   (def- layer-param-keys ((i i64) (l i64) (pre-w str) (pre-b str) (acc (list str))) -> (list str)
@@ -1614,11 +1626,36 @@
   (def dcn-tc-dyn-plan-compile! ((c DcnTcDynCfg) (kids (map str i64)) (refs (map str str))) -> DcnTcDynPlan
     (dcn-tc-dyn-plan-compile-ex! c kids refs nil))
 
+  ;; Pre-allocates n uninit f32[d] bias-grad buffers (returned in reverse layer order L-1..0).
+  (def- alloc-db-regs ((p Pe) (d i64) (n i64) (acc (list i64))) -> (pair Pe (list i64))
+    (if (fx<= n 0) (cons p (reverse acc))
+      (let ((p1 (pe-alloc p 'f32 d nil)))
+        (alloc-db-regs p1 d (fx- n 1) (cons (last-reg p1) acc)))))
+
+  ;; Emits zero_db4 (full groups of 4) and zero_db1 (remainder) launches with zero aliasing.
+  (def- emit-zero-dbs ((p Pe) (kids (map str i64)) (d i64) (regs (list i64))) -> Pe
+    (if (null regs) p
+      (let ((gx (twide/dcn-tc-wide-zero-db-grid-x d))
+            (bx (twide/dcn-tc-wide-zero-db-block)))
+        (if (fx>= (length regs) 4)
+          (let* ((r0 (car regs)) (r1 (car (cdr regs)))
+                 (r2 (car (cdr (cdr regs)))) (r3 (car (cdr (cdr (cdr regs)))))
+                 (rest (cdr (cdr (cdr (cdr regs)))))
+                 (p1 (pe-klaunch p kids (twide/dcn-tc-wide-zero-db-name) gx 1 bx 0
+                                 (list (cat "w:f32:" (rref r0)) (cat "w:f32:" (rref r1))
+                                       (cat "w:f32:" (rref r2)) (cat "w:f32:" (rref r3))
+                                       (cat "s:u32:" (str d))))))
+            (emit-zero-dbs p1 kids d rest))
+          (let ((p1 (pe-klaunch p kids (twide/dcn-tc-wide-zero-db1-name) gx 1 bx 0
+                                (list (cat "w:f32:" (rref (car regs))) (cat "s:u32:" (str d))))))
+            (emit-zero-dbs p1 kids d (cdr regs)))))))
+
   ;; Emits params-only (no dx0/yb) backward layers l down to 0; skips l=0 dX GEMM (matches x0.requires_grad=False).
   ;; When wide is eligible, fuses bwd_dx + next-layer prep_nodx0 into one wide TC kernel (eliminating L-1 prep launches).
   (def- emit-dcn-bwd-params-only ((c DcnTcDynCfg) (kids (map str i64)) (refs (map str str)) (l i64)
-                                  (g-ref str) (dy-reg i64) (db-reg i64) (xs (list str)) (p Pe)
-                                  (dws (list i64)) (dbs (list i64))) -> (pair Pe (pair (list i64) (list i64)))
+                                  (g-ref str) (dy-reg i64) (db-regs (list i64))
+                                  (xs (list str)) (p Pe) (dws (list i64)) (dbs (list i64)))
+    -> (pair Pe (pair (list i64) (list i64)))
     (if (fx< l 0)
       (cons p (cons dws dbs))
       (let* ((dt (dcntcdyncfg-prec c))
@@ -1634,16 +1671,16 @@
              (x0-ref (ref-of refs "x0"))
              (w-ref (ref-of refs (cat "w." (str l))))
              (xl-ref (car xs))
+             (r-db (car db-regs))
+             (next-dbs (cdr db-regs))
              (have-prep (fx>= dy-reg 0))
              (p1 (if have-prep p (pe-alloc p dt bd nil)))
              (r-dy (if have-prep dy-reg (last-reg p1)))
-             (p2 (if have-prep p1 (pe-alloc p1 'f32 d t)))
-             (r-db (if have-prep db-reg (last-reg p2)))
              (kp (tbwd/dcn-tc-bwd-prep8w-nodx0-name dt))
              (pgx (tbwd/dcn-tc-bwd-prep8w-grid-x d))
              (pgy (tbwd/dcn-tc-bwd-prep8w-grid-y b d))
-             (p3 (if have-prep p2
-                   (pe-klaunch p2 kids kp pgx pgy 256 0
+             (p3 (if have-prep p1
+                   (pe-klaunch p1 kids kp pgx pgy 256 0
                                (list (cat "r:" dts ":" g-ref) (cat "r:" dts ":" x0-ref)
                                      (cat "w:" dts ":" (rref r-dy)) (cat "w:f32:" (rref r-db))
                                      (cat "s:u32:" (str b)) (cat "s:u32:" (str d))))))
@@ -1653,15 +1690,14 @@
              (r-dw (last-reg p4)))
         (cond
           (last-p
-           (emit-dcn-bwd-params-only c kids refs (fx- l 1) "" -1 -1 (cdr xs) p4 (cons r-dw dws) (cons r-db dbs)))
+           (emit-dcn-bwd-params-only c kids refs (fx- l 1) "" -1 next-dbs (cdr xs) p4 (cons r-dw dws) (cons r-db dbs)))
           (wide
            (let* ((wg (fx> l 1))
                   (pa (if wg (pe-alloc p4 dt bd nil) p4))
                   (r-gp (if wg (last-reg pa) -1))
                   (pb (pe-alloc pa dt bd nil))
                   (r-dyn (last-reg pb))
-                  (pc (pe-alloc pb 'f32 d t))
-                  (r-dbn (last-reg pc))
+                  (r-dbn (car next-dbs))
                   (kdx (twide/dcn-tc-wide-bwd-dx-prep-name dt bwd-tb wg))
                   (gx (twide/dcn-tc-wide-grid-x b d))
                   (args (append (list (cat "r:" dts ":" (rref r-dy)) (cat "r:" dts ":" w-ref)
@@ -1669,13 +1705,13 @@
                                 (if wg (list (cat "w:" dts ":" (rref r-gp))) nil)
                                 (list (cat "w:" dts ":" (rref r-dyn)) (cat "w:f32:" (rref r-dbn))
                                       (cat "s:u32:" (str b)) (cat "s:u32:" (str d)) (cat "s:u32:" (str d)))))
-                  (pd (pe-klaunch pc kids kdx gx 1 (twide/dcn-tc-wide-block) 0 args)))
-             (emit-dcn-bwd-params-only c kids refs (fx- l 1) (if wg (rref r-gp) "") r-dyn r-dbn
+                  (pd (pe-klaunch pb kids kdx gx 1 (twide/dcn-tc-wide-block) 0 args)))
+             (emit-dcn-bwd-params-only c kids refs (fx- l 1) (if wg (rref r-gp) "") r-dyn next-dbs
                                        (cdr xs) pd (cons r-dw dws) (cons r-db dbs))))
           (fast
            (let* ((p5 (pe-lt-gemm-acc p4 (rref r-dy) w-ref g-ref b d d nil bwd-tb dt))
                   (r-gprev (last-reg p5)))
-             (emit-dcn-bwd-params-only c kids refs (fx- l 1) (rref r-gprev) -1 -1
+             (emit-dcn-bwd-params-only c kids refs (fx- l 1) (rref r-gprev) -1 next-dbs
                                        (cdr xs) p5 (cons r-dw dws) (cons r-db dbs))))
           (t
            (let* ((pa (pe-alloc p4 dt bd nil)) (r-gp (last-reg pa))
@@ -1685,7 +1721,7 @@
                                  (cat "r:" dts ":" g-ref) (cat "w:" dts ":" (rref r-gp))
                                  (cat "s:u32:" (str b)) (cat "s:u32:" (str d)) (cat "s:u32:" (str d))))
                   (p5 (pe-klaunch pa kids kdx gx gy 256 0 dx-args)))
-             (emit-dcn-bwd-params-only c kids refs (fx- l 1) (rref r-gp) -1 -1
+             (emit-dcn-bwd-params-only c kids refs (fx- l 1) (rref r-gp) -1 next-dbs
                                        (cdr xs) p5 (cons r-dw dws) (cons r-db dbs))))))))
 
   ;; Compiles an L-layer DCN-V2 params-only training plan (no dx0/yb, outputs: out, dw.0, db.0, ...).
@@ -1701,9 +1737,12 @@
            (xs-all (car (cdr (cdr fwd)))))
       (if (not (dcntcdyncfg-train c))
         (make-dcntcdynplan (reverse (pe-rev pf)) (list r-fwd-out) (list "out") (pe-next pf))
-        (let* ((bwd (emit-dcn-bwd-params-only c kids refs (fx- (dcntcdyncfg-layers c) 1)
-                                              (ref-of refs "d_out") -1 -1 (cdr xs-all) pf nil nil))
+        (let* ((d (dcntcdyncfg-d c)) (layers (dcntcdyncfg-layers c))
+               (dba (alloc-db-regs pf d layers nil))
+               (pz (emit-zero-dbs (car dba) kids d (cdr dba)))
+               (bwd (emit-dcn-bwd-params-only c kids refs (fx- layers 1)
+                                              (ref-of refs "d_out") -1 (cdr dba) (cdr xs-all) pz nil nil))
                (pb (car bwd)) (dws (car (cdr bwd))) (dbs (cdr (cdr bwd)))
                (out-regs (cons r-fwd-out (interleave-regs dws dbs nil)))
-               (out-keys (cons "out" (layer-param-keys 0 (dcntcdyncfg-layers c) "dw." "db." nil))))
+               (out-keys (cons "out" (layer-param-keys 0 layers "dw." "db." nil))))
           (make-dcntcdynplan (reverse (pe-rev pb)) out-regs out-keys (pe-next pb)))))))
