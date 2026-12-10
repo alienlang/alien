@@ -368,6 +368,8 @@
         ("ffi_handle_new" 1 "rt_ffi_handle_new")
         ("ffi_handle_get" 1 "rt_ffi_handle_get")
         ("ffi_handle_set" 2 "rt_ffi_handle_set")
+        ("ffi_handle_take" 1 "rt_ffi_handle_take")
+        ("ffi_handle_put" 2 "rt_ffi_handle_put")
         ("ffi_handle_poison" 1 "rt_ffi_handle_poison")
         ("ffi_handle_free" 1 "rt_ffi_handle_free")
         ("ffi_handle_valid_p" 1 "rt_ffi_handle_valid_p")
@@ -2160,7 +2162,7 @@
                         "rt_cli_argc" "rt_cli_argv" "rt_cli_envp" "rt_main_stk_limit"
                         "rt_const_frozen" "rt_perm_lock" "rt_perm_ptr" "rt_perm_end"
                         "rt_sym_lock" "rt_sym_buckets" "rt_hash_seed" "rt_semi_size" "rt_multicore_active" "rt_weak_swept"
-                        "rt_node_id" "rt_next_local_id" "rt_actor_lock" "rt_actor_buckets"
+                        "rt_node_id" "rt_next_local_id" "rt_ffi_handle_next_gen" "rt_actor_lock" "rt_actor_buckets"
                         "rt_mon_fl_lock" "rt_mon_freelist" "rt_msg_slab_lock"
                         "rt_msg_slab_head" "rt_msg_slab_cnt" "rt_xf_blk_lock" "rt_xf_blk_head"
                         "rt_xf_blk_cnt" "rt_dead_thr_lock"
