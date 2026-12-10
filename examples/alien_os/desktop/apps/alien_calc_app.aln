@@ -149,13 +149,22 @@
   (def- op-key-p ((k str)) -> bool
     (or (equal k "+") (equal k "-") (equal k "*") (equal k "/") (equal k "%")))
 
+  ;; Return updated CalcApp replacing entry and clearing error with status "entry".
+  (def- with-entry ((a CalcApp) (nxt str)) -> CalcApp
+    (make-calcapp (calcapp-w a) (calcapp-h a) (calcapp-frame-seq a) (calcapp-acc a) nxt
+                  (calcapp-pending-op a) (calcapp-has-acc a) "" (calcapp-history a) "entry" (calcapp-pad-page a)))
+
+  ;; Return updated CalcApp in reset error state carrying error code err.
+  (def- with-err ((a CalcApp) (err str)) -> CalcApp
+    (make-calcapp (calcapp-w a) (calcapp-h a) (calcapp-frame-seq a) 0 "0" "" nil
+                  err (calcapp-history a) "err" (calcapp-pad-page a)))
+
   ;; Commit pending binary operation if present, returning updated CalcApp.
   (def- commit-op ((a CalcApp) (next-op str)) -> CalcApp
     (let ((ev (parse-entry (calcapp-entry a)))
           (pg (calcapp-pad-page a)))
       (if (not (calcval-ok ev))
-        (make-calcapp (calcapp-w a) (calcapp-h a) (calcapp-frame-seq a) 0 "0" "" nil
-                      (calcval-err ev) (calcapp-history a) "err" pg)
+        (with-err a (calcval-err ev))
         (let ((v (calcval-val ev)) (pop (calcapp-pending-op a)))
           (if (or (not (calcapp-has-acc a)) (equal pop ""))
             (make-calcapp (calcapp-w a) (calcapp-h a) (calcapp-frame-seq a) v
@@ -163,8 +172,7 @@
                           "" (calcapp-history a) "ok" pg)
             (let ((r (eval-bin-raw (calcapp-acc a) pop v)))
               (if (not (calcval-ok r))
-                (make-calcapp (calcapp-w a) (calcapp-h a) (calcapp-frame-seq a) 0 "0" "" nil
-                              (calcval-err r) (calcapp-history a) "err" pg)
+                (with-err a (calcval-err r))
                 (let* ((rv (calcval-val r))
                        (hist-line (cat (str (calcapp-acc a)) " " pop " " (str v) " = " (str rv)))
                        (nh (trim-hist (append (calcapp-history a) (list hist-line)))))
@@ -174,7 +182,8 @@
 
   ;; Apply one calculator key press ("0".."9", "+", "-", "*", "/", "%", "=", "C", "BS", "+/-", "PG").
   (def calc-app-press ((a CalcApp) (key str)) -> CalcApp
-    (let ((pg (calcapp-pad-page a)))
+    (let ((pg (calcapp-pad-page a))
+          (cur (if (not (equal (calcapp-err a) "")) "0" (calcapp-entry a))))
       (cond
         ((equal key "PG")
          (let* ((lay (calc-layout a))
@@ -186,26 +195,21 @@
          (make-calcapp (calcapp-w a) (calcapp-h a) (calcapp-frame-seq a) 0 "0" "" nil ""
                        (calcapp-history a) "cleared" pg))
         ((digit-key-p key)
-         (let* ((cur (if (not (equal (calcapp-err a) "")) "0" (calcapp-entry a)))
+         (let* ((max-len (if (and (fx> (len cur) 0) (fx= (byte cur 0) 45)) 20 19))
                 (nxt (cond ((equal cur "0") key)
                            ((equal cur "-0") (cat "-" key))
-                           ((fx>= (len cur) 19) cur)
+                           ((fx>= (len cur) max-len) cur)
                            (t (cat cur key)))))
-           (make-calcapp (calcapp-w a) (calcapp-h a) (calcapp-frame-seq a) (calcapp-acc a) nxt
-                         (calcapp-pending-op a) (calcapp-has-acc a) "" (calcapp-history a) "entry" pg)))
+           (with-entry a nxt)))
         ((equal key "BS")
-         (let* ((cur (calcapp-entry a))
-                (nxt (if (fx<= (len cur) 1) "0" (sub cur 0 (fx- (len cur) 1)))))
-           (make-calcapp (calcapp-w a) (calcapp-h a) (calcapp-frame-seq a) (calcapp-acc a)
-                         (if (equal nxt "-") "0" nxt)
-                         (calcapp-pending-op a) (calcapp-has-acc a) "" (calcapp-history a) "entry" pg)))
+         (let ((nxt (if (fx<= (len cur) 1) "0" (sub cur 0 (fx- (len cur) 1)))))
+           (with-entry a (if (equal nxt "-") "0" nxt))))
         ((equal key "+/-")
-         (let* ((cur (calcapp-entry a))
-                (nxt (cond ((equal cur "0") "0")
-                           ((fx= (byte cur 0) 45) (sub cur 1 (len cur)))
-                           (t (cat "-" cur)))))
-           (make-calcapp (calcapp-w a) (calcapp-h a) (calcapp-frame-seq a) (calcapp-acc a) nxt
-                         (calcapp-pending-op a) (calcapp-has-acc a) "" (calcapp-history a) "entry" pg)))
+         (if (equal cur "-1152921504606846976")
+           (with-err a "ERR_OVERFLOW")
+           (with-entry a (cond ((or (fx= (len cur) 0) (equal cur "0") (equal cur "-0")) "0")
+                               ((fx= (byte cur 0) 45) (sub cur 1 (len cur)))
+                               (t (cat "-" cur))))))
         ((op-key-p key) (commit-op a key))
         ((equal key "=") (commit-op a ""))
         (t a))))
@@ -220,13 +224,13 @@
              "1" "2" "3" "-"
              "C" "0" "=" "+"))
       ((fx= mode 2)
-       (if (fx= (fxmod page 2) 0)
+       (if (fx= (fxmod (fx+ (fxmod page 2) 2) 2) 0)
          (list "7" "8" "9" "/" "+"
                "4" "5" "6" "*" "PG")
          (list "1" "2" "3" "-" "C"
                "0" "+/-" "BS" "=" "PG")))
       (t
-       (let ((p (fxmod page 4)))
+       (let ((p (fxmod (fx+ (fxmod page 4) 4) 4)))
          (cond
            ((fx= p 0) (list "7" "8" "9" "0" "+" "PG"))
            ((fx= p 1) (list "4" "5" "6" "-" "*" "PG"))
