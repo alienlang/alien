@@ -1,15 +1,18 @@
 ;;; ADME v1 authenticated encryption (`seal` add-on) for AlienDB Mobile.
 ;;; Pure (--caps none --strict-types), target-agnostic over SealBackend (native SecretSlot or wasm32 Option 6A).
 ;;; Implements suite 1 (ChaCha20-Poly1305 + HKDF-Expand-SHA256) across all four object classes:
-;;; ADMN 64 KiB sealed manifest slots, ADMS chunked segments (full and random-access chunk open),
+;;; ADMN 64 KiB sealed manifest slots, ADMS chunked segments (full, ADMS-validated, and random-access chunk open),
 ;;; ADML sealed log headers and per-frame AEAD with bounded tail scanning, and ADMC sealed sync envelopes.
+;;; Ownership contract: SealKeyRing is linear (single-owner); callers must thread sealout-ring and discard
+;;; pre-wipe aliases. Under Wasm32 Option 6A, Web shells terminate the Worker on close/lock to clear Wasm linear
+;;; memory (Option 6B SecretSlot is available if in-Worker wipe is required).
 (module db_mobile.seal
   (export ADME-MAGIC ADME-VERSION ADME-SUITE-CHACHA20-POLY1305
     ADME-ROLE-SEGMENT ADME-ROLE-LOG ADME-ROLE-SYNC
     ADMN-FLAG-SEALED ADMN-FLAGS-SEALED-V1
     ADME-SALT-HISTORY-CAP
-    ADME-SEG-HEADER-BYTES ADME-SEG-DEFAULT-CHUNK ADME-SEG-MIN-CHUNK ADME-SEG-MAX-CHUNK
-    ADME-SEG-MAX-OVERHEAD ADME-MAX-SEG-BYTES
+    ADME-SEG-HEADER-BYTES ADME-MIN-SEG-BYTES ADME-SEG-DEFAULT-CHUNK ADME-SEG-MIN-CHUNK ADME-SEG-MAX-CHUNK
+    ADME-SEG-MAX-OVERHEAD ADME-MAX-SEG-PT-BYTES ADME-MAX-SEG-BYTES
     ADME-LOG-HEADER-BYTES ADME-LOG-FRAME-OVERHEAD ADME-SEALED-LOG-ENTRY-BYTES
     ADME-MAX-LOG-PAYLOAD-BYTES ADME-MAX-LOG-FRAME-BYTES ADME-MAX-LOG-BYTES
     ADME-SYNC-HEADER-BYTES ADME-MAX-SYNC-PT-BYTES ADME-SYNC-DIR-REQ ADME-SYNC-DIR-RESP
@@ -47,6 +50,7 @@
     seal-keyring-new seal-keyring-wipe!
     seal-manifest open-manifest seal-select-and-open-manifest
     seal-segment open-segment-header open-segment open-segment-chunk seal-segment-chunk-range
+    seal-adms-segment open-adms-segment
     seal-log-header open-log-header seal-log-frame open-log-frame scan-sealed-log
     seal-sync-msg open-sync-msg seal-self-test)
 
@@ -90,6 +94,9 @@
   ;; Fixed 80-byte outer header size of a sealed ADMS segment envelope.
   (def ADME-SEG-HEADER-BYTES () -> i64 80)
 
+  ;; Minimum on-disk byte length of a sealed ADMS segment file (80 B header + 16 B tag + 4 B outer CRC32C).
+  (def ADME-MIN-SEG-BYTES () -> i64 (fx+ (ADME-SEG-HEADER-BYTES) 20))
+
   ;; Default plaintext chunk size (64 KiB) for sealed ADMS segments.
   (def ADME-SEG-DEFAULT-CHUNK () -> i64 65536)
 
@@ -102,9 +109,13 @@
   ;; Maximum sealed ADMS envelope overhead (84 B header+CRC + 16,385 chunks * 16 B tag at 4 KiB chunks).
   (def ADME-SEG-MAX-OVERHEAD () -> i64 262244)
 
+  ;; Maximum plaintext byte length of a sealed ADMS segment (ADMS header + max payload + trailing CRC32C).
+  (def ADME-MAX-SEG-PT-BYTES () -> i64
+    (fx+ (sg/ADMS-MIN-BYTES) (sg/ADMS-MAX-PAYLOAD-BYTES)))
+
   ;; Maximum on-disk byte length of a sealed ADMS segment file (max plaintext + max chunk/header overhead).
   (def ADME-MAX-SEG-BYTES () -> i64
-    (fx+ (fx+ (sg/ADMS-MIN-BYTES) (sg/ADMS-MAX-PAYLOAD-BYTES)) (ADME-SEG-MAX-OVERHEAD)))
+    (fx+ (ADME-MAX-SEG-PT-BYTES) (ADME-SEG-MAX-OVERHEAD)))
 
   ;; Fixed 100-byte outer header size of a sealed ADML log (80 B hdr + 16 B tag + 4 B CRC32C).
   (def ADME-LOG-HEADER-BYTES () -> i64 100)
@@ -235,7 +246,8 @@
   ;; Linear single-owner key ring holding derived role PRKs and a bounded 64-salt history guardrail.
   ;; Callers MUST thread sealout-ring into subsequent calls and replace kr with the wiped ring returned by
   ;; seal-keyring-wipe! (stale pre-wipe aliases must never be reused: native SecretSlot wipes the slab
-  ;; deterministically, while Wasm32 Option 6A immutable closures rely on replacing the ring reference).
+  ;; deterministically, while Web shells under Wasm32 Option 6A terminate the Worker on close/lock to clear
+  ;; Wasm linear memory, with Option 6B SecretSlot available if in-Worker wipe is required).
   (struct SealKeyRing
     (backend SealBackend)
     (suite-id i64)
@@ -390,7 +402,7 @@
     (cond
       ((fx= flags 0) (res/Ok 0))
       ((fx= flags (ADMN-FLAGS-SEALED-V1)) (res/Ok 1))
-      ((or (fx< flags 0) (not (fx= (fxand flags 65520) 0))) (res/Err (SealBadHeader)))
+      ((or (fx< flags 0) (fx> flags 65535) (not (fx= (fxand flags 65520) 0))) (res/Err (SealBadHeader)))
       ((fx= (fxand flags (ADMN-FLAG-SEALED)) 0) (res/Err (SealBadHeader)))
       (t (res/Err (SealUnsupportedSuite)))))
 
@@ -428,8 +440,10 @@
         ((and (not has-ar) (not has-sy)) (res/Err (SealBadKey)))
         ((and (not (null dek-atrest)) (or (null db-id) (not (fx= (len db-id) 32)) (not (ct-nonzero-p db-id))))
          (res/Err (SealBadDbId)))
-        ((and (not (null dek-atrest)) (not (fx= (len dek-atrest) 32))) (res/Err (SealBadKey)))
-        ((and (not (null k-sync)) (or (not (fx= (len k-sync) 32)) (fx< group-id 1) (not (u60-valid-p group-id))))
+        ((and (not (null dek-atrest)) (or (not (fx= (len dek-atrest) 32)) (not (ct-nonzero-p dek-atrest))))
+         (res/Err (SealBadKey)))
+        ((and (not (null k-sync))
+              (or (not (fx= (len k-sync) 32)) (not (ct-nonzero-p k-sync)) (fx< group-id 1) (not (u60-valid-p group-id))))
          (res/Err (SealBadKey)))
         (t (let* ((imp (sealbackend-from-bytes be))
                   (dek-k (if (not (null dek-atrest)) (funcall imp dek-atrest) (seal-key-empty)))
@@ -559,7 +573,8 @@
              (owned (or (fx= k (sg/SEG-KIND-SEARCH)) (fx= k (sg/SEG-KIND-SEARCH-DEL)) (fx= k (sg/SEG-KIND-VECTOR)))))
         (cond
           ((not (sg/seg-filename-valid-p k nm)) (SealBadHeader))
-          ((or (fx< ln 1) (fx> ln (ADME-MAX-SEG-BYTES)) (fx< crc 0) (fx> crc 4294967295)) (SealBadHeader))
+          ((or (fx< ln (ADME-MIN-SEG-BYTES)) (fx> ln (ADME-MAX-SEG-BYTES)) (fx< crc 0) (fx> crc 4294967295))
+           (SealBadHeader))
           ((or (not (u60-valid-p ecut)) (fx> ecut cut)) (SealBadHeader))
           ((and owned (or (fx< oid 1) (fx> oid 4294967295) (fx< dv 1) (fx> dv 4294967295))) (SealBadHeader))
           ((and (not owned) (or (not (fx= oid 0)) (not (fx= dv 0)))) (SealBadHeader))
@@ -887,33 +902,36 @@
   ;; fails closed immediately and NEVER silently falls back to the older slot.
   (def seal-select-and-open-manifest ((kr SealKeyRing) (slot0 str) (slot1 str)
                                       (min-gen i64)) -> (res/Result SealedSlotPick SealErr)
-    (let ((v0 (sg/admn-structurally-valid-p slot0))
-          (v1 (sg/admn-structurally-valid-p slot1)))
-      (cond
-        ((and (not v0) (not v1)) (res/Err (SealNoValidSlot)))
-        ((and v0 (not v1))
-         (match (open-manifest kr slot0 min-gen)
-           ((res/Err e) (res/Err e))
-           ((res/Ok m) (res/Ok (make-sealedslotpick 0 m)))))
-        ((and (not v0) v1)
-         (match (open-manifest kr slot1 min-gen)
-           ((res/Err e) (res/Err e))
-           ((res/Ok m) (res/Ok (make-sealedslotpick 1 m)))))
-        (t (let ((g0 (read-u60 slot0 8))
-                 (g1 (read-u60 slot1 8)))
-             (cond
-               ((fx> g0 g1)
-                (match (open-manifest kr slot0 min-gen)
-                  ((res/Err e) (res/Err e))
-                  ((res/Ok m) (res/Ok (make-sealedslotpick 0 m)))))
-               ((fx> g1 g0)
-                (match (open-manifest kr slot1 min-gen)
-                  ((res/Err e) (res/Err e))
-                  ((res/Ok m) (res/Ok (make-sealedslotpick 1 m)))))
-               ((not (equal slot0 slot1)) (res/Err (SealSlotConflict)))
-               (t (match (open-manifest kr slot0 min-gen)
-                    ((res/Err e) (res/Err e))
-                    ((res/Ok m) (res/Ok (make-sealedslotpick 0 m)))))))))))
+    (let ((ae (check-atrest-live kr)))
+      (if (not (null ae))
+        (res/Err ae)
+        (let ((v0 (sg/admn-structurally-valid-p slot0))
+              (v1 (sg/admn-structurally-valid-p slot1)))
+          (cond
+            ((and (not v0) (not v1)) (res/Err (SealNoValidSlot)))
+            ((and v0 (not v1))
+             (match (open-manifest kr slot0 min-gen)
+               ((res/Err e) (res/Err e))
+               ((res/Ok m) (res/Ok (make-sealedslotpick 0 m)))))
+            ((and (not v0) v1)
+             (match (open-manifest kr slot1 min-gen)
+               ((res/Err e) (res/Err e))
+               ((res/Ok m) (res/Ok (make-sealedslotpick 1 m)))))
+            (t (let ((g0 (read-u60 slot0 8))
+                     (g1 (read-u60 slot1 8)))
+                 (cond
+                   ((fx> g0 g1)
+                    (match (open-manifest kr slot0 min-gen)
+                      ((res/Err e) (res/Err e))
+                      ((res/Ok m) (res/Ok (make-sealedslotpick 0 m)))))
+                   ((fx> g1 g0)
+                    (match (open-manifest kr slot1 min-gen)
+                      ((res/Err e) (res/Err e))
+                      ((res/Ok m) (res/Ok (make-sealedslotpick 1 m)))))
+                   ((not (equal slot0 slot1)) (res/Err (SealSlotConflict)))
+                   (t (match (open-manifest kr slot0 min-gen)
+                        ((res/Err e) (res/Err e))
+                        ((res/Ok m) (res/Ok (make-sealedslotpick 0 m)))))))))))))
 
   ;; ---------------------------------------------------------------------------
   ;; 7. Object Class 2: Sealed Segment (ADMS Chunked ADME Envelope)
@@ -929,9 +947,22 @@
   (def- seg-chunk-count ((pt-len i64) (csz i64)) -> i64
     (if (fx<= pt-len 0) 1 (fx/ (fx+ pt-len (fx- csz 1)) csz)))
 
-  ;; Maximum plaintext byte length of a sealed segment.
-  (def- max-seg-pt-len () -> i64
-    (fx+ (sg/ADMS-MIN-BYTES) (sg/ADMS-MAX-PAYLOAD-BYTES)))
+  ;; Validate all invariants of a SealedSegHeader before chunk range calculation, HKDF, or AEAD open.
+  (def- validate-seg-header ((hdr SealedSegHeader)) -> (? SealErr)
+    (let ((sk (sealedsegheader-seg-kind hdr))
+          (did (sealedsegheader-db-id hdr))
+          (salt (sealedsegheader-salt hdr))
+          (csz (sealedsegheader-chunk-size hdr))
+          (cnt (sealedsegheader-chunk-count hdr))
+          (plen (sealedsegheader-plaintext-len hdr)))
+      (cond
+        ((or (fx< sk 1) (fx> sk 6)) (SealBadHeader))
+        ((or (not (fx= (len did) 32)) (not (ct-nonzero-p did))) (SealBadDbId))
+        ((or (not (fx= (len salt) 24)) (not (ct-nonzero-p salt))) (SealBadSalt))
+        ((not (valid-chunk-size-p csz)) (SealBadHeader))
+        ((or (fx< plen 0) (fx> plen (ADME-MAX-SEG-PT-BYTES))) (SealBadLength))
+        ((not (fx= cnt (seg-chunk-count plen csz))) (SealBadHeader))
+        (t nil))))
 
   ;; Build per-chunk AAD: header[0..80] || u16le(len(filename)) || filename || LE64(i) || u8(is_final).
   (def- seg-chunk-aad ((hdr80 str) (fname str) (idx i64) (is-final i64)) -> str
@@ -970,7 +1001,7 @@
         ((or (fx< seg-kind 1) (fx> seg-kind 6)) (res/Err (SealBadHeader)))
         ((not (sg/seg-filename-valid-p seg-kind filename)) (res/Err (SealBadHeader)))
         ((not (valid-chunk-size-p chunk-size)) (res/Err (SealBadHeader)))
-        ((fx> plen (max-seg-pt-len)) (res/Err (SealBadLength)))
+        ((fx> plen (ADME-MAX-SEG-PT-BYTES)) (res/Err (SealBadLength)))
         (t (match (check-seal-salt kr seg-salt)
              ((res/Err e) (res/Err e))
              ((res/Ok kr1)
@@ -1012,33 +1043,26 @@
       ((not (fx= (byte raw 4) (ADME-VERSION))) (res/Err (SealBadVersion)))
       ((not (fx= (byte raw 5) (ADME-ROLE-SEGMENT))) (res/Err (SealBadRole)))
       ((not (fx= (byte raw 6) (ADME-SUITE-CHACHA20-POLY1305))) (res/Err (SealUnsupportedSuite)))
-      (t (let ((sk (byte raw 7))
-               (did (sub raw 8 40))
-               (salt (sub raw 40 64))
-               (csz (bytes-u32-at raw 64))
-               (cnt (bytes-u32-at raw 68))
-               (plen (read-u60 raw 72)))
-           (cond
-             ((or (fx< sk 1) (fx> sk 6)) (res/Err (SealBadHeader)))
-             ((not (ct-nonzero-p did)) (res/Err (SealBadDbId)))
-             ((not (ct-nonzero-p salt)) (res/Err (SealBadSalt)))
-             ((not (valid-chunk-size-p csz)) (res/Err (SealBadHeader)))
-             ((or (fx< plen 0) (fx> plen (max-seg-pt-len))) (res/Err (SealBadLength)))
-             ((not (fx= cnt (seg-chunk-count plen csz))) (res/Err (SealBadHeader)))
-             (t (res/Ok (make-sealedsegheader sk did salt csz cnt plen))))))))
+      (t (let* ((hdr (make-sealedsegheader (byte raw 7) (sub raw 8 40) (sub raw 40 64)
+                                           (bytes-u32-at raw 64) (bytes-u32-at raw 68) (read-u60 raw 72)))
+                (ve (validate-seg-header hdr)))
+           (if (not (null ve)) (res/Err ve) (res/Ok hdr))))))
 
-  ;; Compute exact (file-offset . ciphertext-and-tag-len) for chunk chunk-idx in a sealed segment.
+  ;; Compute exact (file-offset . ciphertext-and-tag-len) for chunk chunk-idx in a validated sealed segment header.
   (def seal-segment-chunk-range ((hdr SealedSegHeader) (chunk-idx i64)) -> (res/Result (pair i64 i64) SealErr)
-    (let ((cnt (sealedsegheader-chunk-count hdr))
-          (csz (sealedsegheader-chunk-size hdr))
-          (plen (sealedsegheader-plaintext-len hdr)))
-      (if (or (fx< chunk-idx 0) (fx>= chunk-idx cnt))
-        (res/Err (SealBadHeader))
-        (let* ((off (fx+ (ADME-SEG-HEADER-BYTES) (fx* chunk-idx (fx+ csz 16))))
-               (pt-chunk (if (fx= chunk-idx (fx- cnt 1))
-                           (fx- plen (fx* chunk-idx csz))
-                           csz)))
-          (res/Ok (cons off (fx+ pt-chunk 16)))))))
+    (let ((ve (validate-seg-header hdr)))
+      (if (not (null ve))
+        (res/Err ve)
+        (let ((cnt (sealedsegheader-chunk-count hdr))
+              (csz (sealedsegheader-chunk-size hdr))
+              (plen (sealedsegheader-plaintext-len hdr)))
+          (if (or (fx< chunk-idx 0) (fx>= chunk-idx cnt))
+            (res/Err (SealBadHeader))
+            (let* ((off (fx+ (ADME-SEG-HEADER-BYTES) (fx* chunk-idx (fx+ csz 16))))
+                   (pt-chunk (if (fx= chunk-idx (fx- cnt 1))
+                               (fx- plen (fx* chunk-idx csz))
+                               csz)))
+              (res/Ok (cons off (fx+ pt-chunk 16)))))))))
 
   ;; Re-encode a validated SealedSegHeader back to its exact 80-byte wire form for chunk AAD.
   (def- encode-seg-hdr80 ((h SealedSegHeader)) -> str
@@ -1061,13 +1085,17 @@
                            (sealedsegheader-plaintext-len h))))
       (strbuf-to-str h1)))
 
-  ;; Random-access decrypt of a single chunk (chunk-idx) given its pre-validated SealedSegHeader and ct||tag bytes.
-  (def open-segment-chunk ((kr SealKeyRing) (filename str) (hdr SealedSegHeader) (chunk-idx i64)
-                           (chunk-ct-tag str)) -> (res/Result str SealErr)
-    (let ((ae (check-atrest-live kr)))
+  ;; Random-access decrypt of a single chunk (chunk-idx) enforcing header invariants and expected-seg-kind binding.
+  (def open-segment-chunk ((kr SealKeyRing) (expected-seg-kind i64) (filename str) (hdr SealedSegHeader)
+                           (chunk-idx i64) (chunk-ct-tag str)) -> (res/Result str SealErr)
+    (let ((ae (check-atrest-live kr))
+          (ve (validate-seg-header hdr)))
       (cond
         ((not (null ae)) (res/Err ae))
-        ((not (sg/seg-filename-valid-p (sealedsegheader-seg-kind hdr) filename)) (res/Err (SealBadHeader)))
+        ((not (null ve)) (res/Err ve))
+        ((or (fx< expected-seg-kind 1) (fx> expected-seg-kind 6)) (res/Err (SealBadHeader)))
+        ((not (fx= (sealedsegheader-seg-kind hdr) expected-seg-kind)) (res/Err (SealBadHeader)))
+        ((not (sg/seg-filename-valid-p expected-seg-kind filename)) (res/Err (SealBadHeader)))
         ((not (ct-bytes-eq (sealedsegheader-db-id hdr) (sealkeyring-db-id kr))) (res/Err (SealBadDbId)))
         (t (match (seal-segment-chunk-range hdr chunk-idx)
              ((res/Err e) (res/Err e))
@@ -1097,11 +1125,12 @@
           (res/Err (SealAuthFailed))
           (open-seg-chunks! be k-seg hdr80 fname raw csz plen (fx+ idx 1) count (strbuf-push-str! sb pt))))))
 
-  ;; Authenticate and decrypt a complete sealed ADMS segment file.
-  (def open-segment ((kr SealKeyRing) (filename str) (raw str)) -> (res/Result str SealErr)
+  ;; Authenticate and decrypt a complete sealed ADMS segment file, enforcing expected-seg-kind binding.
+  (def open-segment ((kr SealKeyRing) (expected-seg-kind i64) (filename str) (raw str)) -> (res/Result str SealErr)
     (let ((ae (check-atrest-live kr)))
       (cond
         ((not (null ae)) (res/Err ae))
+        ((or (fx< expected-seg-kind 1) (fx> expected-seg-kind 6)) (res/Err (SealBadHeader)))
         ((or (fx< (len filename) 1) (fx> (len filename) 32)) (res/Err (SealBadHeader)))
         (t (match (open-segment-header raw)
              ((res/Err e) (res/Err e))
@@ -1110,7 +1139,8 @@
                      (cnt (sealedsegheader-chunk-count hdr))
                      (want (fx+ (fx+ 84 plen) (fx* cnt 16))))
                 (cond
-                  ((not (sg/seg-filename-valid-p (sealedsegheader-seg-kind hdr) filename)) (res/Err (SealBadHeader)))
+                  ((not (fx= (sealedsegheader-seg-kind hdr) expected-seg-kind)) (res/Err (SealBadHeader)))
+                  ((not (sg/seg-filename-valid-p expected-seg-kind filename)) (res/Err (SealBadHeader)))
                   ((not (fx= (len raw) want)) (res/Err (SealBadLength)))
                   ((not (ct-bytes-eq (sealedsegheader-db-id hdr) (sealkeyring-db-id kr))) (res/Err (SealBadDbId)))
                   ((not (fx= (bytes-crc32c raw 0 (fx- want 4)) (bytes-u32-at raw (fx- want 4))))
@@ -1123,6 +1153,72 @@
                                                    (sealedsegheader-chunk-size hdr) plen 0 cnt (strbuf-new plen)))
                             (_w (funcall (sealbackend-wipe! be) k-seg)))
                        res))))))))))
+
+  ;; Map an inner ADMS codec SegErr to the corresponding ADME SealErr.
+  (def- map-seg-err ((e sg/SegErr)) -> SealErr
+    (match e
+      ((sg/SegBadLength) (SealBadLength))
+      ((sg/SegPayloadTooLarge) (SealBadLength))
+      ((sg/SegBadMagic) (SealBadMagic))
+      ((sg/SegBadVersion) (SealBadVersion))
+      ((sg/SegBadCrc) (SealBadCrc))
+      ((sg/SegBadPadding) (SealBadPadding))
+      (_ (SealBadHeader))))
+
+  ;; Parse decimal u60 checkpoint_id from s[i..end) up to the next '-' separator, or -1 on invalid input.
+  (def- parse-u60-until-dash ((s str) (i i64) (end i64) (acc i64)) -> i64
+    (if (fx>= i end)
+      -1
+      (let ((b (byte s i)))
+        (if (fx= b 45)
+          acc
+          (let ((d (fx- b 48)))
+            (if (or (fx< d 0) (fx> d 9)
+                    (fx> acc 115292150460684697)
+                    (and (fx= acc 115292150460684697) (fx> d 5)))
+              -1
+              (parse-u60-until-dash s (fx+ i 1) end (fx+ (fx* acc 10) d))))))))
+
+  ;; Extract expected checkpoint_id from a validated segment filename: 0 for "genesis.adms", <c> for "seg-<c>-<n>.adms".
+  (def- seg-filename-checkpoint-id ((seg-kind i64) (filename str)) -> i64
+    (cond
+      ((not (sg/seg-filename-valid-p seg-kind filename)) -1)
+      ((fx= seg-kind (sg/SEG-KIND-GENESIS)) 0)
+      (t (parse-u60-until-dash filename 4 (fx- (len filename) 5) 0))))
+
+  ;; Validate inner ADMS v1 envelope (header, exact length, trailing CRC32C) and cross-check seg_kind and checkpoint_id.
+  (def- validate-inner-adms ((raw-adms str) (expected-seg-kind i64) (filename str)) -> (? SealErr)
+    (let ((want-cid (seg-filename-checkpoint-id expected-seg-kind filename)))
+      (if (fx< want-cid 0)
+        (SealBadHeader)
+        (match (sg/adms-decode raw-adms)
+          ((res/Err e) (map-seg-err e))
+          ((res/Ok seg)
+           (let ((hdr (sg/segment-header seg)))
+             (cond
+               ((not (fx= (sg/segheader-kind hdr) expected-seg-kind)) (SealBadHeader))
+               ((not (fx= (sg/segheader-checkpoint-id hdr) want-cid)) (SealBadHeader))
+               (t nil))))))))
+
+  ;; Validate an inner ADMS v1 segment (header, trailing CRC32C, seg_kind, checkpoint_id vs filename) and seal it.
+  (def seal-adms-segment ((kr SealKeyRing) (seg-kind i64) (filename str) (seg-salt str)
+                          (chunk-size i64) (raw-adms str)) -> (res/Result SealOut SealErr)
+    (let ((ae (check-atrest-live kr)))
+      (if (not (null ae))
+        (res/Err ae)
+        (let ((ie (validate-inner-adms raw-adms seg-kind filename)))
+          (if (not (null ie))
+            (res/Err ie)
+            (seal-segment kr seg-kind filename seg-salt chunk-size raw-adms))))))
+
+  ;; Open a sealed ADMS segment and cross-check outer/inner seg_kind, inner ADMS CRC32C, and checkpoint_id vs filename.
+  (def open-adms-segment ((kr SealKeyRing) (expected-seg-kind i64) (filename str)
+                          (raw str)) -> (res/Result str SealErr)
+    (match (open-segment kr expected-seg-kind filename raw)
+      ((res/Err e) (res/Err e))
+      ((res/Ok pt)
+       (let ((ie (validate-inner-adms pt expected-seg-kind filename)))
+         (if (not (null ie)) (res/Err ie) (res/Ok pt))))))
 
   ;; ---------------------------------------------------------------------------
   ;; 8. Object Class 3: Sealed Log (ADML Header + Per-Frame AEAD + Bounded Scan)
@@ -1230,6 +1326,7 @@
         ((or (fx< file-offset (ADME-LOG-HEADER-BYTES)) (not (u60-valid-p file-offset))) (res/Err (SealBadHeader)))
         ((not (log-op-valid-p opcode)) (res/Err (SealBadHeader)))
         ((fx> (fx+ ct-len (ADME-LOG-FRAME-OVERHEAD)) (ADME-MAX-LOG-FRAME-BYTES)) (res/Err (SealBadLength)))
+        ((fx> (fx+ file-offset (fx+ ct-len (ADME-LOG-FRAME-OVERHEAD))) (ADME-MAX-LOG-BYTES)) (res/Err (SealBadLength)))
         (t (let* ((be (sealkeyring-backend kr))
                   (did (sealkeyring-db-id kr))
                   (k-log (funcall (sealbackend-hkdf-expand-32 be) (sealkeyring-prk-log kr)
@@ -1495,28 +1592,33 @@
              ((res/Err _) (res/Err 3))
              ((res/Ok _) (res/Ok kr1))))))))
 
-  ;; Self-test helper: seal, full-open, and random-access chunk-open an ADMS segment.
+  ;; Self-test helper: seal, ADMS-validate, full-open, and random-access chunk-open an ADMS segment.
   (def- st-check-segment ((kr SealKeyRing) (ssalt str)) -> (res/Result SealKeyRing i64)
-    (match (seal-segment kr 2 "seg-1-0.adms" ssalt 4096 "sealed-segment-payload")
-      ((res/Err _) (res/Err 4))
-      ((res/Ok out)
-       (let ((kr1 (sealout-ring out))
-             (env (sealout-bytes out)))
-         (match (open-segment kr1 "seg-1-0.adms" env)
-           ((res/Err _) (res/Err 5))
-           ((res/Ok pt)
-            (if (not (equal pt "sealed-segment-payload"))
-              (res/Err 6)
-              (match (open-segment-header env)
-                ((res/Err _) (res/Err 7))
-                ((res/Ok hdr)
-                 (match (seal-segment-chunk-range hdr 0)
-                   ((res/Err _) (res/Err 8))
-                   ((res/Ok rng)
-                    (match (open-segment-chunk kr1 "seg-1-0.adms" hdr 0
-                                               (sub env (car rng) (fx+ (car rng) (cdr rng))))
-                      ((res/Err _) (res/Err 9))
-                      ((res/Ok cpt) (if (equal cpt pt) (res/Ok kr1) (res/Err 10)))))))))))))))
+    (let ((adms-res (sg/adms-encode (sg/make-segheader 2 "0123456789abcdef0123456789abcdef" 1 0 0 10 22 1)
+                                    "sealed-segment-payload")))
+      (match adms-res
+        ((res/Err _) (res/Err 4))
+        ((res/Ok raw-adms)
+         (match (seal-adms-segment kr 2 "seg-1-0.adms" ssalt 4096 raw-adms)
+           ((res/Err _) (res/Err 4))
+           ((res/Ok out)
+            (let ((kr1 (sealout-ring out))
+                  (env (sealout-bytes out)))
+              (match (open-adms-segment kr1 2 "seg-1-0.adms" env)
+                ((res/Err _) (res/Err 5))
+                ((res/Ok pt)
+                 (if (not (equal pt raw-adms))
+                   (res/Err 6)
+                   (match (open-segment-header env)
+                     ((res/Err _) (res/Err 7))
+                     ((res/Ok hdr)
+                      (match (seal-segment-chunk-range hdr 0)
+                        ((res/Err _) (res/Err 8))
+                        ((res/Ok rng)
+                         (match (open-segment-chunk kr1 2 "seg-1-0.adms" hdr 0
+                                                    (sub env (car rng) (fx+ (car rng) (cdr rng))))
+                           ((res/Err _) (res/Err 9))
+                           ((res/Ok cpt) (if (equal cpt pt) (res/Ok kr1) (res/Err 10))))))))))))))))))
 
   ;; Self-test helper: seal log header + frame and scan the sealed ADML log.
   (def- st-check-log ((kr SealKeyRing) (lsalt str)) -> (res/Result SealKeyRing i64)

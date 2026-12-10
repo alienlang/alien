@@ -1,6 +1,9 @@
 ;;; Wasm32 Option 6A key adapter for AlienDB Mobile ADME v1 (`seal`).
 ;;; Pure (--caps none --strict-types). Uses direct bytes-chacha20-poly1305-{seal,open}, hmac-sha256 for
 ;;; RFC 5869 HKDF-Expand-SHA256, and constant-time byte comparison with zero SecretSlot or lib/crypto bloat.
+;;; Linear single-owner contract: callers must thread sealout-ring and replace kr with the wiped ring returned
+;;; by seal-keyring-wipe!. Web shells under Option 6A terminate the Worker on close/lock to clear Wasm linear
+;;; memory (Option 6B SecretSlot is available if in-Worker wipe is required).
 (module db_mobile.seal_key_wasm
   (export seal-backend-wasm)
 
@@ -35,9 +38,11 @@
   (def- wasm-ct-eq ((a sl/SealKey) (b sl/SealKey)) -> bool
     (sl/ct-bytes-eq (funcall (sl/sealkey-box a)) (funcall (sl/sealkey-box b))))
 
-  ;; Logical wipe marker for immutable Wasm32 closure handles.
-  ;; Wasm32 strings are immutable, so bytes cannot be overwritten in-place; callers must use SealKeyRing
-  ;; linearly and replace their reference with the wiped ring returned by seal-keyring-wipe! (dropping closures).
+  ;; Logical wipe marker for immutable Wasm32 closure handles (Option 6A).
+  ;; Wasm32 strings are immutable, so bytes cannot be overwritten in-place; callers must treat SealKeyRing as
+  ;; linear (single-owner), replace their reference with the wiped ring returned by seal-keyring-wipe!, and
+  ;; Web shells terminate the Worker on close/lock to clear Wasm linear memory (Option 6B SecretSlot is
+  ;; available if in-Worker wipe is required).
   (def- wasm-wipe! ((k sl/SealKey)) -> bool
     (fx> (sl/sealkey-id k) 0))
 
