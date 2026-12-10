@@ -5,7 +5,7 @@
 ;;;
 ;;; Workloads (identical data, written once by the PyTorch worker and uploaded byte for byte):
 ;;;   DLRM  : 26 tables x rows x 64, multi-hot bags, bottom MLP 13-512-256-64, dot interaction,
-;;;           top MLP 415-512-256-1; inference f32 and INT8 (TBE_QUANT_FWD) plus a full train step
+;;;           top MLP 415-512-256-1; inference f32 and INT8 (dlrm_tbe_u8_v4_fwd_f32) plus a full train step
 ;;;           (BCE, SGD MLP, sparse row-wise Adagrad tables) at B = 32 and 256.
 ;;;   HSTU  : jagged 2-layer causal ranker (Dm 128, 2 heads x 64, SiLU attention, U gating, residual,
 ;;;           sigmoid head) inference and train step at (B, S) = (16, 32) and (64, 128).
@@ -28,6 +28,9 @@
 (import sh :as sh)
 (import ml.bin_codec :as bc)
 (import ml.rt_ffi_gpu :as g)
+(import ml.cuda_dlrm_small_mlp :as sbm)
+(import ml.cuda_hstu_small_fused :as hsf)
+(import ml.cuda_dlrm_fused :as df)
 
 ;; Unwraps (ok . v) or raises with a label.
 (def- must-ok ((name str) (res any)) -> any
@@ -120,6 +123,46 @@
                    (join-ints out-regs) ";NOPS " (str (length ops)) ";"))
          (cmd (cat hdr (string-join ops ";"))))
     (parse-i64! "PLAN_CREATE_INLINE" (must-ok "PLAN_CREATE_INLINE" (g/ffi-gpu-cmd ctx cmd)))))
+
+;; Loads a raw PTX kernel into ctx via BLOB_ALLOC + KERNEL_LOAD and returns its kernel id.
+(def- ffi-load-ptx! ((ctx g/FfiGpuCtx) (name str) (ptx str) (bx i64)) -> i64 (!fs !ffi)
+  (let* ((ba (must-ok "BLOB_ALLOC" (g/ffi-gpu-cmd ctx (cat "BLOB_ALLOC " (str (len ptx))))))
+         (sp (string-find ba " " 0))
+         (bid (sub ba 0 sp))
+         (path (strx/trim (sub ba (fx+ sp 1) (len ba))))
+         (_w (write-file path ptx))
+         (kr (g/ffi-gpu-cmd ctx (cat "KERNEL_LOAD ptx " name " " (str bx) " 1 1 0 0 " bid))))
+    (if (and (pairp kr) (eq (car kr) 'ok))
+      (parse-i64! (cat "KERNEL_LOAD " name) (cdr kr))
+      (let ((_a (g/ffi-gpu-cmd ctx (cat "BLOB_ACK " bid))))
+        (error (cat "KERNEL_LOAD " name " failed: " (format-sexp kr)))))))
+
+;; Loads all pure-PTX small-batch DLRM and HSTU kernels once per session.
+(def- load-fused-kids! ((ctx g/FfiGpuCtx)) -> (list i64) (!fs !ffi)
+  (let ((k-sig (ffi-load-ptx! ctx (sbm/sb-sig-name) (sbm/sb-sig-ptx) 128))
+        (k-tbe (ffi-load-ptx! ctx (sbm/sb-tbe-u8-name) (sbm/sb-tbe-u8-ptx) 128))
+        (k-dot (ffi-load-ptx! ctx (df/dlrm-dot-interact-concat-name 'f32 'f32 'f32)
+                              (df/dlrm-dot-interact-concat-ptx 'f32 'f32 'f32) 256))
+        (k-pack4 (ffi-load-ptx! ctx (hsf/hstu-pack4w-name) (hsf/hstu-pack4w-ptx) 128))
+        (k-split4 (ffi-load-ptx! ctx (hsf/hstu-split4-name) (hsf/hstu-split4-ptx) 128))
+        (k-g8 (ffi-load-ptx! ctx (sbm/sb-gemm16-name) (sbm/sb-gemm16-ptx) 128))
+        (k-g4 (ffi-load-ptx! ctx (sbm/sb-gemm32-name) (sbm/sb-gemm32-ptx) 128)))
+    (list k-sig k-tbe k-dot k-pack4 k-split4 k-g8 k-g4)))
+
+;; Packs 4 [dm, hd] HSTU projection weights into one [dm, 4*hd] GPU tensor handle (setup-time only).
+(def- pack-hstu-qkvu-w! ((ctx g/FfiGpuCtx) (k-pack4 i64) (ws (list i64)) (w0 i64) (dm i64) (hd i64))
+  -> i64 (!ffi)
+  (let* ((ops (list (cat "ALLOC f32 " (str (fx* dm (fx* 4 hd))) " UNINIT")
+                    (hsf/hstu-pack4w-launch-line k-pack4
+                                                 (cat "h:" (str (nth w0 ws)))
+                                                 (cat "h:" (str (nth (fx+ w0 1) ws)))
+                                                 (cat "h:" (str (nth (fx+ w0 2) ws)))
+                                                 (cat "h:" (str (nth (fx+ w0 3) ws)))
+                                                 "r:0" dm hd)))
+         (pid (ffi-plan-create! ctx 0 (list 0) ops))
+         (out (must-ok "pack-qkvu" (g/ffi-gpu-plan-run-handles! ctx pid nil nil 1 0)))
+         (_fp (g/ffi-gpu-cmd ctx (cat "PLAN_FREE " (str pid)))))
+    (car out)))
 
 ;; Queries PLAN_INFO for pid and returns the info string.
 (def- ffi-plan-info! ((ctx g/FfiGpuCtx) (pid i64)) -> str (!ffi)
@@ -625,8 +668,115 @@
     (let (((v1 !f32-vec) (put v (fx+ (fx* i d) i) 1.0)))
       (eye-fill! v1 (fx+ i 1) d))))
 
-;; Runs the DLRM suite at batch b; returns JSON rows.
-(def- run-dlrm! ((ctx g/FfiGpuCtx) (pt (pair i64 i64)) (dir str) (b i64) (rows i64) (iters i64) (reps i64))
+;; Appends fused PTX split-K GEMM (for K<=16 or B<=32 & N<=64), LT_GEMM otherwise, and PTX sigmoid head.
+(def- dlrm-fused-mlp-ops ((b i64) (layers (list (pair i64 i64))) (li i64) (lend i64) (prev str)
+                          (wrefs (list str)) (brefs (list str)) (k-sig i64) (k-g8 i64) (k-g4 i64) (ops (list str)))
+  -> (pair (list str) i64)
+  (if (fx>= li lend)
+    (cons ops (fx- (length ops) 1))
+    (let* ((ab (nth li layers))
+           (k (car ab))
+           (n (cdr ab)))
+      (cond
+        ((fx= li 5)
+         (let* ((ea (emit ops (cat "ALLOC f32 " (str b) " UNINIT")))
+                (aidx (fx- (length (car ea)) 1))
+                (ek (emit (car ea) (sbm/sb-sig-launch-line k-sig prev (nth li wrefs) (nth li brefs) (cdr ea) b k))))
+           (cons (car ek) aidx)))
+        ((or (fx<= k 16) (and (fx<= b 32) (fx<= n 64)))
+         (let* ((ea (emit ops (cat "ALLOC f32 " (str (fx* b n)) " UNINIT")))
+                (aidx (fx- (length (car ea)) 1))
+                (ek (emit (car ea) (sbm/sb-gemm-launch-line k-g8 k-g4 prev (nth li wrefs) (nth li brefs) (cdr ea) b n k))))
+           (if (fx= (fx+ li 1) lend)
+             (cons (car ek) aidx)
+             (dlrm-fused-mlp-ops b layers (fx+ li 1) lend (cdr ea) wrefs brefs k-sig k-g8 k-g4 (car ek)))))
+        (t
+         (let* ((el (emit ops (cat "LT_GEMM relu_bias " prev " " (nth li wrefs) " " (nth li brefs) " "
+                                   (str b) " " (str n) " " (str k) " 0 0")))
+                (ridx (fx- (length (car el)) 1)))
+           (if (fx= (fx+ li 1) lend)
+             (cons (car el) ridx)
+             (dlrm-fused-mlp-ops b layers (fx+ li 1) lend (cdr el) wrefs brefs k-sig k-g8 k-g4 (car el)))))))))
+
+;; Builds fused pure-PTX + cuBLASLt DLRM inference ops (FP32 or vectorized INT8 TBE); returns (ops . out-reg).
+(def- dlrm-infer-fused-ops ((b i64) (nt i64) (d i64) (rows i64) (is-int8 bool) (hw i64) (hro i64)
+                            (qp (pair i64 i64)) (wrefs (list str)) (brefs (list str)) (kids (list i64)))
+  -> (pair (list str) i64)
+  (let* ((k-sig (nth 0 kids))
+         (k-tbe (nth 1 kids))
+         (k-dot (nth 2 kids))
+         (k-g8 (nth 5 kids))
+         (k-g4 (nth 6 kids))
+         (layers (dlrm-layers nt d))
+         (inter (fx+ d (fx/ (fx* nt (fx+ nt 1)) 2)))
+         (tbe-pair (if is-int8
+                     (let* ((ea (emit nil (cat "ALLOC f32 " (str (fx* (fx* b nt) d)) " UNINIT")))
+                            (kl (sbm/sb-tbe-u8-launch-line k-tbe (cat "h:" (str (car qp)))
+                                                           (cat "h:" (str (cdr qp))) (cat "h:" (str hro))
+                                                           "p:1" "p:2" (cdr ea) b nt (fx* nt rows) d))
+                            (ek (emit (car ea) kl)))
+                       (cons (car ek) (cdr ea)))
+                     (let ((et (emit nil (cat "TBE_FWD h:" (str hw) " h:" (str hro) " p:1 p:2 none "
+                                              (str b) " " (str nt) " " (str d) " 0"))))
+                       (cons (car et) (cdr et)))))
+         (bot (dlrm-fused-mlp-ops b layers 0 3 "p:0" wrefs brefs k-sig k-g8 k-g4 (car tbe-pair)))
+         (ed-a (emit (car bot) (cat "ALLOC f32 " (str (fx* b inter)) " UNINIT")))
+         (ed-k (emit (car ed-a) (cat "KERNEL_LAUNCH " (str k-dot) " " (str b) " 1 1 256 1 1 0 7 "
+                                     "r:f32:r:" (str (cdr bot)) " r:f32:" (cdr tbe-pair) " w:f32:" (cdr ed-a) " "
+                                     "s:u32:" (str b) " s:u32:" (str nt) " s:u32:" (str d) " s:u32:" (str inter))))
+         (top (dlrm-fused-mlp-ops b layers 3 6 (cdr ed-a) wrefs brefs k-sig k-g8 k-g4 (car ed-k))))
+    top))
+
+;; Builds fused HSTU inference ops (packed QKVU + PTX split4 when L<=1024, plus PTX sigmoid head).
+(def- hstu-infer-fused-ops ((b i64) (s i64) (dm i64) (h i64) (d i64) (l i64)
+                            (wrefs (list str)) (w4refs (list str)) (kids (list i64))) -> (pair (list str) i64)
+  (let* ((hd (fx* h d))
+         (ops0 (list (cat "PADDED_TO_JAGGED p:0 p:1 " (str b) " " (str s) " " (str dm) " " (str l))))
+         (r (if (fx<= l 1024)
+              (hstu-infer-fused-layers b s dm h d l hd wrefs w4refs (nth 4 kids) 0 ops0 "r:0")
+              (let ((hr (hstu-layers b s dm h d l hd wrefs 0 ops0 "r:0" nil)))
+                (cons (car hr) (car (cdr hr))))))
+         (ea (emit (car r) (cat "ALLOC f32 " (str l) " UNINIT")))
+         (aidx (fx- (length (car ea)) 1))
+         (ek (emit (car ea) (sbm/sb-sig-launch-line (nth 0 kids) (cdr r) (nth 10 wrefs)
+                                                    (nth 11 wrefs) (cdr ea) l dm))))
+    (cons (car ek) aidx)))
+
+;; Emits two fused HSTU inference layers using packed [dm, 4*hd] QKVU GEMM + v4 split; returns (ops . out-ref).
+(def- hstu-infer-fused-layers ((b i64) (s i64) (dm i64) (h i64) (d i64) (l i64) (hd i64)
+                               (wrefs (list str)) (w4refs (list str)) (k-split4 i64)
+                               (li i64) (ops (list str)) (x str))
+  -> (pair (list str) str)
+  (if (fx>= li 2)
+    (cons ops x)
+    (let* ((w0 (fx* 5 li))
+           (n-hd (fx* l hd))
+           (eg4 (emit ops (cat "GEMM_EPI none " x " " (nth li w4refs) " none none "
+                               (str l) " " (str (fx* 4 hd)) " " (str dm) " 0 0")))
+           (aq (emit (car eg4) (cat "ALLOC f32 " (str n-hd) " UNINIT")))
+           (ak (emit (car aq) (cat "ALLOC f32 " (str n-hd) " UNINIT")))
+           (av (emit (car ak) (cat "ALLOC f32 " (str n-hd) " UNINIT")))
+           (au (emit (car av) (cat "ALLOC f32 " (str n-hd) " UNINIT")))
+           (es (emit (car au) (hsf/hstu-split4-launch-line k-split4 (cdr eg4) (cdr aq) (cdr ak)
+                                                           (cdr av) (cdr au) l hd)))
+           (ea (emit (car es) (cat "HSTU_ATTN_FWD " (cdr aq) " " (cdr ak) " " (cdr av) " p:1 none "
+                                   (str b) " " (str l) " " (str h) " " (str d) " " (str s)
+                                   " 0 " (hstu-scale d) " 0 1")))
+           (em (emit (car ea) (cat "EW_BINARY mul " (cdr ea) " " (cdr au))))
+           (ey (emit (car em) (cat "GEMM_EPI none " (cdr em) " " (nth (fx+ w0 4) wrefs) " none " x " "
+                                   (str l) " " (str dm) " " (str hd) " 0 0"))))
+      (hstu-infer-fused-layers b s dm h d l hd wrefs w4refs k-split4 (fx+ li 1) (car ey) (cdr ey)))))
+
+;; Frees a list of compiled plan ids via PLAN_FREE.
+(def- free-plans! ((ctx g/FfiGpuCtx) (pids (list i64))) -> bool (!ffi)
+  (if (null pids)
+    t
+    (let ((_r (g/ffi-gpu-cmd ctx (cat "PLAN_FREE " (str (car pids))))))
+      (free-plans! ctx (cdr pids)))))
+
+;; Runs the DLRM suite at batch b; returns JSON rows and frees all plans and device handles.
+(def- run-dlrm! ((ctx g/FfiGpuCtx) (pt (pair i64 i64)) (dir str) (b i64) (rows i64) (iters i64)
+                 (reps i64) (kids (list i64)))
   -> (list str) (!io !fs !fs-ro !net !try !ffi)
   (let* ((nt 26) (d 64)
          (_g (pt-cmd! pt (cat "GEN_DLRM " dir " " (str b) " " (str nt) " " (str rows) " " (str d) " 7")))
@@ -644,13 +794,10 @@
          (_dq (write-file (sh/path-join dir "q.u8") (must-ok "dl q" (g/ffi-gpu-download-raw! ctx (car qp)))))
          (_dp (write-file (sh/path-join dir "qp.f32") (must-ok "dl qp" (g/ffi-gpu-download-raw! ctx (cdr qp)))))
          (_s (pt-cmd! pt (cat "SETUP_DLRM " dir " " (str b) " " (str nt) " " (str rows) " " (str d))))
-         (tbe (cat "TBE_FWD h:" (str hw) " h:" (str hro) " p:1 p:2 none " (str b) " " (str nt) " " (str d) " 0"))
-         (tbeq (cat "TBE_QUANT_FWD h:" (str (car qp)) " h:" (str (cdr qp)) " h:" (str hro) " p:1 p:2 none "
-                    (str b) " " (str nt) " " (str d) " 8 0"))
-         (f-ops (dlrm-fwd-ops b nt d tbe (href-list wh) (href-list bh)))
-         (q-ops (dlrm-fwd-ops b nt d tbeq (href-list wh) (href-list bh)))
-         (pf (ffi-plan-create! ctx 3 (list (nth 6 (cdr f-ops))) (car f-ops)))
-         (pq (ffi-plan-create! ctx 3 (list (nth 6 (cdr q-ops))) (car q-ops)))
+         (f-ops (dlrm-infer-fused-ops b nt d rows nil hw hro qp (href-list wh) (href-list bh) kids))
+         (q-ops (dlrm-infer-fused-ops b nt d rows t hw hro qp (href-list wh) (href-list bh) kids))
+         (pf (ffi-plan-create! ctx 3 (list (cdr f-ops)) (car f-ops)))
+         (pq (ffi-plan-create! ctx 3 (list (cdr q-ops)) (car q-ops)))
          (ins (list hx hi hbo))
          (cgf (g/ffi-plan-flag-cg-patch))
          ;; parity: fp32 and INT8 forward
@@ -678,33 +825,38 @@
          (_p4 (pt-cmd! pt (cat "DUMP dlrm_train_eager " (sh/path-join dir "pt.f32"))))
          (e3 (max-rel (dl-f32! ctx (car ot)) (f32-of-bytes (read-file (sh/path-join dir "pt.f32")))))
          (_c3 (parity! (cat "DLRM B=" (str b) " step-2 prob after SGD + row-wise Adagrad vs PyTorch") e3 1.0e-4))
-         (tag (cat "dlrm_b" (str b))))
-    (if (fx<= reps 0)
-      (let ((_f (free-all! ctx (append of (append oq ot))))) nil)
-      (let* ((names (list "eager" "cudagraph" "compile_default" "compile_max_autotune" "compile_reduce_overhead"
-                          "compile_cudagraph"))
-             (rf (bench-pair! ctx pf ins of pt
-                              (list "dlrm_fwd_eager" "dlrm_fwd_cudagraph" "dlrm_fwd_compile_default"
-                                    "dlrm_fwd_compile_max_autotune" "dlrm_fwd_compile_reduce_overhead"
-                                    "dlrm_fwd_compile_cudagraph")
-                              iters reps))
-             (rq (bench-pair! ctx pq ins oq pt
-                              (list "dlrm_int8_eager" "dlrm_int8_cudagraph" "dlrm_int8_compile_default"
-                                    "dlrm_int8_compile_max_autotune" "dlrm_int8_compile_reduce_overhead"
-                                    "dlrm_int8_compile_cudagraph")
-                              iters reps))
-             (rt-tr (bench-pair! ctx pt-train (append tbase (cdr ot)) ot pt (list "dlrm_train_eager") iters reps))
-             (j1 (report! (cat tag "_infer_f32") (car rf) (cdr rf) names e1))
-             (j2 (report! (cat tag "_infer_int8") (car rq) (cdr rq) names e2))
-             (j3 (report! (cat tag "_train_step") (car rt-tr) (cdr rt-tr) (list "eager") e3))
-             (ifwd (ffi-plan-info! ctx pf))
-             (iq (ffi-plan-info! ctx pq))
-             (itr (ffi-plan-info! ctx pt-train))
-             (_v1 (verify-cgraph! (cat tag "_infer_f32") ifwd))
-             (_v2 (verify-cgraph! (cat tag "_infer_int8") iq))
-             (_v3 (verify-cgraph! (cat tag "_train_step") itr))
-             (_i (print (cat "    plan info fwd: " ifwd "\n    plan info int8: " iq "\n    plan info train: " itr))))
-        (list j1 j2 j3)))))
+         (tag (cat "dlrm_b" (str b)))
+         (out-rows
+           (if (fx<= reps 0)
+             nil
+             (let* ((names (list "eager" "cudagraph" "compile_default" "compile_max_autotune" "compile_reduce_overhead"
+                                 "compile_cudagraph"))
+                    (rf (bench-pair! ctx pf ins of pt
+                                     (list "dlrm_fwd_eager" "dlrm_fwd_cudagraph" "dlrm_fwd_compile_default"
+                                           "dlrm_fwd_compile_max_autotune" "dlrm_fwd_compile_reduce_overhead"
+                                           "dlrm_fwd_compile_cudagraph")
+                                     iters reps))
+                    (rq (bench-pair! ctx pq ins oq pt
+                                     (list "dlrm_int8_eager" "dlrm_int8_cudagraph" "dlrm_int8_compile_default"
+                                           "dlrm_int8_compile_max_autotune" "dlrm_int8_compile_reduce_overhead"
+                                           "dlrm_int8_compile_cudagraph")
+                                     iters reps))
+                    (rt-tr (bench-pair! ctx pt-train (append tbase (cdr ot)) ot pt (list "dlrm_train_eager") iters reps))
+                    (j1 (report! (cat tag "_infer_f32") (car rf) (cdr rf) names e1))
+                    (j2 (report! (cat tag "_infer_int8") (car rq) (cdr rq) names e2))
+                    (j3 (report! (cat tag "_train_step") (car rt-tr) (cdr rt-tr) (list "eager") e3))
+                    (ifwd (ffi-plan-info! ctx pf))
+                    (iq (ffi-plan-info! ctx pq))
+                    (itr (ffi-plan-info! ctx pt-train))
+                    (_v1 (verify-cgraph! (cat tag "_infer_f32") ifwd))
+                    (_v2 (verify-cgraph! (cat tag "_infer_int8") iq))
+                    (_v3 (verify-cgraph! (cat tag "_train_step") itr))
+                    (_i (print (cat "    plan info fwd: " ifwd "\n    plan info int8: " iq "\n    plan info train: " itr))))
+               (list j1 j2 j3))))
+         (_fp (free-plans! ctx (list pf pq pt-train)))
+         (_fh (free-all! ctx (append (list hw hro hx hi hbo hny (car qp) (cdr qp) hacc hinv hone hneg hid)
+                                     (append wh (append bh (append of (append oq ot))))))))
+    out-rows))
 
 ;; ---------------------------------------------------------------------------
 ;; HSTU workload
@@ -717,7 +869,8 @@
     (up-hstu-w! ctx dir (fx+ i 1) (cons (up-file! ctx (sh/path-join dir (cat "w" (str i) ".f32")) "f32" 4) acc))))
 
 ;; Runs the HSTU suite at (b, s); returns JSON rows.
-(def- run-hstu! ((ctx g/FfiGpuCtx) (pt (pair i64 i64)) (dir str) (b i64) (s i64) (iters i64) (reps i64))
+(def- run-hstu! ((ctx g/FfiGpuCtx) (pt (pair i64 i64)) (dir str) (b i64) (s i64) (iters i64)
+                 (reps i64) (kids (list i64)))
   -> (list str) (!io !fs !fs-ro !net !try !ffi)
   (let* ((dm 128) (h 2) (d 64)
          (lv (strx/parse-int-strict (strx/trim (pt-cmd! pt (cat "GEN_HSTU " dir " " (str b) " " (str s) " "
@@ -727,9 +880,14 @@
          (ho (up-file! ctx (sh/path-join dir "offs.i64") "i64" 8))
          (hny (up-file! ctx (sh/path-join dir "negy.f32") "f32" 4))
          (ws (up-hstu-w! ctx dir 0 nil))
+         (w4hs (if (fx<= l 1024)
+                 (list (pack-hstu-qkvu-w! ctx (nth 3 kids) ws 0 dm (fx* h d))
+                       (pack-hstu-qkvu-w! ctx (nth 3 kids) ws 5 dm (fx* h d)))
+                 nil))
+         (w4refs (href-list w4hs))
          (_s (pt-cmd! pt (cat "SETUP_HSTU " dir " " (str b) " " (str s) " " (str dm) " " (str h) " " (str d))))
-         (fw (hstu-fwd-ops b s dm h d l (href-list ws)))
-         (pf (ffi-plan-create! ctx 2 (list (nth 2 (cdr fw))) (car fw)))
+         (fw (hstu-infer-fused-ops b s dm h d l (href-list ws) w4refs kids))
+         (pf (ffi-plan-create! ctx 2 (list (cdr fw)) (car fw)))
          (ins (list hx ho))
          (cgf (g/ffi-plan-flag-cg-patch))
          (of (must-ok "run hstu fwd" (g/ffi-gpu-plan-run-handles! ctx pf ins nil 1 cgf)))
@@ -749,29 +907,34 @@
          (_p3 (pt-cmd! pt (cat "DUMP hstu_train_eager " (sh/path-join dir "ht.f32"))))
          (e2 (max-rel (dl-f32! ctx (car ot)) (f32-of-bytes (read-file (sh/path-join dir "ht.f32")))))
          (_c2 (parity! (cat "HSTU B=" (str b) " S=" (str s) " step-2 prob after SGD vs PyTorch") e2 1.0e-4))
-         (tag (cat "hstu_b" (str b) "_s" (str s))))
-    (if (fx<= reps 0)
-      (let ((_f (free-all! ctx (append of ot)))) nil)
-      (let* ((names (list "eager" "cudagraph" "compile_default" "compile_max_autotune" "compile_reduce_overhead"
-                          "compile_cudagraph"))
-             (rf (bench-pair! ctx pf ins of pt
-                              (list "hstu_fwd_eager" "hstu_fwd_cudagraph" "hstu_fwd_compile_default"
-                                    "hstu_fwd_compile_max_autotune" "hstu_fwd_compile_reduce_overhead"
-                                    "hstu_fwd_compile_cudagraph")
-                              iters reps))
-             (rtr (bench-pair! ctx ptr (append tbase (cdr ot)) ot pt
-                               (list "hstu_train_eager" "hstu_train_cudagraph" "hstu_train_compile_default"
-                                     "hstu_train_compile_max_autotune" "hstu_train_compile_reduce_overhead"
-                                     "hstu_train_compile_cudagraph")
-                               iters reps))
-             (j1 (report! (cat tag "_infer") (car rf) (cdr rf) names e1))
-             (j2 (report! (cat tag "_train_step") (car rtr) (cdr rtr) names e2))
-             (ifwd (ffi-plan-info! ctx pf))
-             (itr (ffi-plan-info! ctx ptr))
-             (_v1 (verify-cgraph! (cat tag "_infer") ifwd))
-             (_v2 (verify-cgraph! (cat tag "_train_step") itr))
-             (_i (print (cat "    plan info fwd: " ifwd "\n    plan info train: " itr))))
-        (list j1 j2)))))
+         (tag (cat "hstu_b" (str b) "_s" (str s)))
+         (out-rows
+           (if (fx<= reps 0)
+             nil
+             (let* ((names (list "eager" "cudagraph" "compile_default" "compile_max_autotune" "compile_reduce_overhead"
+                                 "compile_cudagraph"))
+                    (rf (bench-pair! ctx pf ins of pt
+                                     (list "hstu_fwd_eager" "hstu_fwd_cudagraph" "hstu_fwd_compile_default"
+                                           "hstu_fwd_compile_max_autotune" "hstu_fwd_compile_reduce_overhead"
+                                           "hstu_fwd_compile_cudagraph")
+                                     iters reps))
+                    (rtr (bench-pair! ctx ptr (append tbase (cdr ot)) ot pt
+                                      (list "hstu_train_eager" "hstu_train_cudagraph" "hstu_train_compile_default"
+                                            "hstu_train_compile_max_autotune" "hstu_train_compile_reduce_overhead"
+                                            "hstu_train_compile_cudagraph")
+                                      iters reps))
+                    (j1 (report! (cat tag "_infer") (car rf) (cdr rf) names e1))
+                    (j2 (report! (cat tag "_train_step") (car rtr) (cdr rtr) names e2))
+                    (ifwd (ffi-plan-info! ctx pf))
+                    (itr (ffi-plan-info! ctx ptr))
+                    (_v1 (verify-cgraph! (cat tag "_infer") ifwd))
+                    (_v2 (verify-cgraph! (cat tag "_train_step") itr))
+                    (_i (print (cat "    plan info fwd: " ifwd "\n    plan info train: " itr))))
+               (list j1 j2))))
+         (_fp (free-plans! ctx (list pf ptr)))
+         (_fh (free-all! ctx (append (list hx ho hny hinv hone hneg)
+                                     (append ws (append w4hs (append of ot)))))))
+    out-rows))
 
 ;; ---------------------------------------------------------------------------
 ;; Entry point
@@ -796,10 +959,18 @@
                 (print (cat "=== GPU RecSys PLAN_RUN in-process FFI benchmark (reps " (str reps)
                             ", iters " (str iters) ", rows/table " (str rows)
                             ", cuda " (if (g/ffi-gpu-is-cuda ctx) "1" "0") ") ==="))
-                (let* ((d1 (run-dlrm! ctx pt (sh/path-join tmpdir "dlrm32") 32 rows iters reps))
-                       (d2 (run-dlrm! ctx pt (sh/path-join tmpdir "dlrm256") 256 rows iters reps))
-                       (h1 (run-hstu! ctx pt (sh/path-join tmpdir "hstu16") 16 32 iters reps))
-                       (h2 (run-hstu! ctx pt (sh/path-join tmpdir "hstu64") 64 128 iters reps)))
+                (let* ((kids (load-fused-kids! ctx))
+                       (d1 (run-dlrm! ctx pt (sh/path-join tmpdir "dlrm32") 32 rows iters reps kids))
+                       (d2 (run-dlrm! ctx pt (sh/path-join tmpdir "dlrm256") 256 rows iters reps kids))
+                       (h1 (run-hstu! ctx pt (sh/path-join tmpdir "hstu16") 16 32 iters reps kids))
+                       (h2 (run-hstu! ctx pt (sh/path-join tmpdir "hstu64") 64 128 iters reps kids))
+                       (ah (g/ffi-gpu-active-handles ctx))
+                       (info (must-ok "INFO" (g/ffi-gpu-cmd ctx "INFO")))
+                       (_ck (if (and (fx= ah 0)
+                                     (fx>= (string-find info "active_handles=0" 0) 0)
+                                     (fx>= (string-find info "live_graphs=0" 0) 0))
+                              (print "  [teardown OK] active_handles=0 live_graphs=0")
+                              (error (cat "teardown leak: active_handles=" (str ah) " INFO=" info)))))
                   (append d1 (append d2 (append h1 h2))))))))
     (pt-stop! pt)
     (xa-try (lambda () (g/ffi-gpu-close ctx)))
