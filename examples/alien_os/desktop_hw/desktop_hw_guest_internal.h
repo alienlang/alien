@@ -65,9 +65,11 @@ typedef struct {
     const char *owner;
 } StripSlot;
 
-/* Persistent VirtIO-Blk manifest stored in sector 0 (512 B) bound to TPM 2.0 CRB NV epoch. */
+/* Persistent VirtIO-Blk A/B manifest slots (Slot 0: sectors 0..7, Slot 1: sectors 8..15)
+ * cryptographically bound to BOTH TPM 2.0 CRB NV epoch (0x01A1B00E) and digest (0x01400002). */
 #define DHW_BLK_MANIFEST_MAGIC   0x414F424Bu /* "AOBK" */
 #define DHW_BLK_MANIFEST_VER     1u
+#define DHW_BLK_SLOT_SECTORS     8u
 #define DHW_BLK_STILL_SECTOR     1u
 #define DHW_BLK_STILL_BYTES      1024u
 
@@ -83,10 +85,11 @@ typedef struct {
 } DhwBlkManifest;
 
 /* Blk verification result codes. */
-#define DHW_BLK_VFY_OK           0
-#define DHW_BLK_VFY_IO_ERR       1
-#define DHW_BLK_VFY_TAMPER       2
-#define DHW_BLK_VFY_ROLLBACK     3
+#define DHW_BLK_VFY_OK              0
+#define DHW_BLK_VFY_IO_ERR          1
+#define DHW_BLK_VFY_TAMPER          2
+#define DHW_BLK_VFY_ROLLBACK        3
+#define DHW_BLK_VFY_DIGEST_MISMATCH 4
 
 /* ---- Inline low-level primitives ---- */
 static inline uint64_t read_rflags(void) {
