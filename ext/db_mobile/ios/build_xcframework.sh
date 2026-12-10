@@ -35,7 +35,7 @@ while [ "$#" -gt 0 ]; do
             shift 2
             ;;
         -h|--help)
-            printf "Usage: %s [--profile core|search|full] [--minos 17.0] [--macos-min 14.0] [--out path/Name.xcframework]\n" "$0"
+            printf "Usage: %s [--profile local|core|search|full] [--minos 17.0] [--macos-min 14.0] [--out path/Name.xcframework]\n" "$0"
             exit 0
             ;;
         *)
@@ -46,9 +46,9 @@ while [ "$#" -gt 0 ]; do
 done
 
 case "$PROFILE" in
-    core|search|full) ;;
+    local|core|search|full) ;;
     *)
-        printf "build_xcframework: invalid --profile '%s' (expected core|search|full)\n" "$PROFILE" >&2
+        printf "build_xcframework: invalid --profile '%s' (expected local|core|search|full)\n" "$PROFILE" >&2
         exit 2
         ;;
 esac

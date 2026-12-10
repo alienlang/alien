@@ -44,6 +44,7 @@ export const DUR_CLASS_NONE = 0;
 export const DUR_CLASS_TERM = 1;
 export const DUR_CLASS_POWER = 2;
 
+export const PROFILE_LOCAL = 0;
 export const PROFILE_CORE = 1;
 export const PROFILE_SEARCH = 2;
 export const PROFILE_FULL = 3;
