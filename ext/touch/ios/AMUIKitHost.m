@@ -181,6 +181,10 @@ static UIFontWeight weight(int32_t w) {
 @end
 
 /* Enforces host allowlist on every HTTP redirect for remote image fetches. */
+@interface AMUIKitViewController (AMImageAllowlist)
+- (NSSet<NSString *> *)allowedImageHostSet;
+@end
+
 @interface AMAllowlistedImageSessionDelegate : NSObject <NSURLSessionTaskDelegate>
 @property(nonatomic, weak) AMUIKitViewController *controller;
 @end
@@ -193,10 +197,10 @@ willPerformHTTPRedirection:(NSHTTPURLResponse *)response
   (void)session; (void)task; (void)response;
   AMUIKitViewController *vc = self.controller;
   NSURL *u = request.URL;
+  NSSet<NSString *> *hosts = [vc allowedImageHostSet];
   BOOL allowed = (vc != nil && u != nil && u.host != nil &&
                   ([u.scheme.lowercaseString isEqualToString:@"https"]) &&
-                  vc.allowedImageHostSet != nil &&
-                  [vc.allowedImageHostSet containsObject:u.host]);
+                  hosts != nil && [hosts containsObject:u.host]);
   completionHandler(allowed ? request : nil);
 }
 @end
