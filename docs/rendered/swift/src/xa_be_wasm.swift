@@ -4562,7 +4562,8 @@ func xaBeWasmCompileModOpts(_ cmod: Any?, _ lmod: Any?, _ topFn: Any?, _ fnLblMa
         let __th_15 = xaBeWasmMput("typelist", [[nil, nil], [[126, 127, 127], [126]]], __th_14)
         let __th_16 = xaBeWasmMput("flm-any", fnLblMap, __th_15)
         let __th_17 = xaBeWasmMput("wo", nth(8, td), __th_16)
-        return xaBeWasmMput("nursery", (numberp(nurseryBytes) ? nurseryBytes : 4194304), __th_17)
+        let __th_18 = xaBeWasmMput("par-workers", xaBeWasmReadParWorkers(), __th_17)
+        return xaBeWasmMput("nursery", (numberp(nurseryBytes) ? nurseryBytes : 4194304), __th_18)
     }())
     let mc0b = ({
         if wasi != nil {
@@ -4617,9 +4618,9 @@ func xaBeWasmCompileModOpts(_ cmod: Any?, _ lmod: Any?, _ topFn: Any?, _ fnLblMa
         let __th_2 = xaBeWasmMput("lbl2name", lbl2, __th_1)
         return xaBeWasmMput("data-lbls", dlbls2, __th_2)
     }())
-    let cu = xaBeWasmCompileFns(ufns, dataMap, fnLblMap, nil, mc1, nil)
-    let cr = xaBeWasmCompileFns(rfns, rtDm, rtLblMap, true, cu.1, nil)
-    let co = xaBeWasmCompileFns(ownFns, rtDm, rtLblMap, true, cr.1, nil)
+    let cu = xaBeWasmCompileFnsPar(ufns, dataMap, fnLblMap, nil, mc1)
+    let cr = xaBeWasmCompileFnsPar(rfns, rtDm, rtLblMap, true, cu.1)
+    let co = xaBeWasmCompileFnsPar(ownFns, rtDm, rtLblMap, true, cr.1)
     let mc2 = co.1
     let stubs = xaBeWasmStubRecs(stubSpecs, mc2, nil)
     let gi = xaBeWasmGenInitProgramDiet(topFn, xaAppendFast(cu.0, xaAppendFast(cr.0, co.0)), mc2)
@@ -4654,7 +4655,7 @@ func xaBeWasmCompileModOpts(_ cmod: Any?, _ lmod: Any?, _ topFn: Any?, _ fnLblMa
     let _vstubs = xaBeWasmVerifyLiveStubs(stubSpecs, liveSeen, mc4)
     let thunks = xaBeWasmThunkRecs(mc4["thunk-ord"], mc4, nil)
     let allRecs = xaAppendFast(preRecs, thunks)
-    let fin = xaBeWasmFinishFuncsLive(allRecs, nimp, thunkBase, liveSeen, amap, mc4, nil, nil)
+    let fin = xaBeWasmFinishFuncsLivePar(allRecs, nimp, thunkBase, liveSeen, amap, mc4)
     let mc5 = nth(1, fin)
     let impR = xaBeWasmImportTypes(imports, mc5, nil)
     let mc6 = impR.1

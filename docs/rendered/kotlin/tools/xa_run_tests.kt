@@ -2867,6 +2867,14 @@ fun xrtMtMlJobs(cfg: Any?): Any? {
             120L
         ),
         xrtCmdJob(
+            "p5-wasm-par-size",
+            "",
+            xrtAlnScript(repo, "tests/multi_target/p5_wasm_par_size_test.aln", null),
+            env,
+            wd,
+            120L
+        ),
+        xrtCmdJob(
             "wasm32-rt-diet",
             "",
             xrtAlnScript(repo, "tests/multi_target/wasm32_rt_diet_test.aln", null),
