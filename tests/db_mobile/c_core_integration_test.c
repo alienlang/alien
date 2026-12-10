@@ -1043,6 +1043,70 @@ static void run_core_tests(AdmShell *sh, const char *root, const char *tmpdir) {
                       "sync: both replicas hold pk=1 and pk=2 after checkpoint+reopen");
             }
         }
+        /* LOW-4 & LOW-5 pins: adm_db_sync_step_durable and adm_db_maintain_checkpoint must clear stale
+         * pending_pump_resp and preserve non-OK ADMR responses on undersized and NULL/0 buffers! */
+        {
+            uint8_t tiny[4];
+            size_t need_w = 0u, need_s = 0u, need_s0 = 0u, need_c = 0u, need_c0 = 0u;
+            /* Seed stale OK pending_pump_resp on dba via undersized write of pk=3. */
+            body.len = 0u;
+            mv_list(&body, 3u);
+            mv_list(&body, 1u);
+              mv_list(&body, 3u); mv_int(&body, 1); mv_int(&body, 1);
+              mv_list(&body, 2u); mv_int(&body, 3);
+                mv_list(&body, 2u); mv_int(&body, 3); mv_str(&body, "stale-seed-sync");
+            mv_int(&body, INT64_C(100) * 1024 * 1024);
+            mv_int(&body, 3000);
+            finish_admq(&msg, 16u, &body);
+            CHECK(adm_db_write_raw(dba, msg.data, msg.len, 1, tiny, sizeof(tiny), &need_w) ==
+                      ADM_ERR_CAPACITY_EXCEEDED && need_w >= 16u,
+                  "sync: seed stale pending_pump_resp via undersized write");
+            /* Duplicate OP-SYNC-CREATE-GROUP returns non-OK ADMR: undersized & NULL/0 must preserve it. */
+            body.len = 0u;
+            mv_list(&body, 2u); mv_int(&body, 888); mv_int(&body, INT64_C(100) * 1024 * 1024);
+            finish_admq(&msg, 48u, &body);
+            CHECK(adm_db_sync_step_durable(dba, msg.data, msg.len, tiny, sizeof(tiny), &need_s) ==
+                      ADM_ERR_CAPACITY_EXCEEDED && need_s >= 16u,
+                  "sync: undersized non-OK adm_db_sync_step_durable returns CAPACITY_EXCEEDED");
+            CHECK(adm_db_read_response(dba, resp, 262144u, &rlen) == ADM_OK && rlen == need_s &&
+                      admr_header_ok(resp, rlen, &sst, &cur) && sst != 0u,
+                  "sync: adm_db_read_response delivers non-OK sync status, never stale OK status=0");
+            CHECK(adm_db_sync_step_durable(dba, msg.data, msg.len, NULL, 0u, &need_s0) ==
+                      ADM_ERR_CAPACITY_EXCEEDED && need_s0 == need_s,
+                  "sync: NULL/0 non-OK adm_db_sync_step_durable preserves response");
+            CHECK(adm_db_read_response(dba, resp, 262144u, &rlen) == ADM_OK && rlen == need_s &&
+                      admr_header_ok(resp, rlen, &sst, &cur) && sst != 0u,
+                  "sync: adm_db_read_response drains NULL/0 non-OK sync status");
+            /* Seed stale OK pending_pump_resp on dba, then inject 0 free_space so adm_db_maintain_checkpoint
+             * receives non-OK ADMR (STATUS-STORAGE-FULL) from ckpt-start and preserves it on undersized & NULL/0! */
+            body.len = 0u;
+            mv_list(&body, 3u);
+            mv_list(&body, 1u);
+              mv_list(&body, 3u); mv_int(&body, 1); mv_int(&body, 1);
+              mv_list(&body, 2u); mv_int(&body, 4);
+                mv_list(&body, 2u); mv_int(&body, 4); mv_str(&body, "stale-seed-ckpt");
+            mv_int(&body, INT64_C(100) * 1024 * 1024);
+            mv_int(&body, 3001);
+            finish_admq(&msg, 16u, &body);
+            CHECK(adm_db_write_raw(dba, msg.data, msg.len, 1, tiny, sizeof(tiny), &need_w) ==
+                      ADM_ERR_CAPACITY_EXCEEDED && need_w >= 16u,
+                  "ckpt: seed stale pending_pump_resp via undersized write");
+            AdmStore *cstore = adm_shell_store(sh);
+            cstore->faults.override_free_space = 0;
+            CHECK(adm_db_maintain_checkpoint(dba, tiny, sizeof(tiny), &need_c) == ADM_ERR_CAPACITY_EXCEEDED &&
+                      need_c >= 16u,
+                  "ckpt: undersized non-OK adm_db_maintain_checkpoint returns CAPACITY_EXCEEDED");
+            CHECK(adm_db_read_response(dba, resp, 262144u, &rlen) == ADM_OK && rlen == need_c &&
+                      admr_header_ok(resp, rlen, &sst, &cur) && sst != 0u,
+                  "ckpt: adm_db_read_response delivers non-OK ckpt status, never stale OK status=0");
+            CHECK(adm_db_maintain_checkpoint(dba, NULL, 0u, &need_c0) == ADM_ERR_CAPACITY_EXCEEDED &&
+                      need_c0 == need_c,
+                  "ckpt: NULL/0 non-OK adm_db_maintain_checkpoint preserves response");
+            CHECK(adm_db_read_response(dba, resp, 262144u, &rlen) == ADM_OK && rlen == need_c &&
+                      admr_header_ok(resp, rlen, &sst, &cur) && sst != 0u,
+                  "ckpt: adm_db_read_response drains NULL/0 non-OK ckpt status");
+            cstore->faults.override_free_space = -1;
+        }
         CHECK(adm_db_close(dba) == ADM_OK, "sync: final close A");
         CHECK(adm_db_close(dbb) == ADM_OK, "sync: final close B");
         CHECK(adm_db_destroy(sh, "sync_rep_a") == ADM_OK, "sync: destroy A");
@@ -1474,9 +1538,40 @@ static void run_full_tests(AdmShell *sh) {
     CHECK(adm_db_read_response(db, tiny, sizeof(tiny), &need_len2) == ADM_ERR_CAPACITY_EXCEEDED &&
               need_len2 == need_len,
           "full: undersized adm_db_read_response keeps preserved pump response");
+    size_t probe_len = 0u;
+    CHECK(adm_db_read_response(db, NULL, 0u, &probe_len) == ADM_ERR_CAPACITY_EXCEEDED &&
+              probe_len == need_len,
+          "full: NULL/0 adm_db_read_response size-probe keeps preserved pump response");
     CHECK(adm_db_read_response(db, resp, 262144u, &rlen) == ADM_OK && rlen == need_len &&
               admr_header_ok(resp, rlen, &fst, &cur) && fst == 0u,
           "full: adm_db_read_response drains preserved committed pump response cleanly");
+    /* Stale pending_pump_resp must be cleared & non-OK undersized ADMR preserved on duplicate-key write! */
+    body.len = 0u;
+    mv_list(&body, 2u);
+    mv_list(&body, 1u);
+      mv_list(&body, 3u); mv_int(&body, 1); mv_int(&body, 1);
+      mv_list(&body, 2u); mv_int(&body, 31);
+        mv_list(&body, 3u); mv_int(&body, 31); mv_str(&body, "stale-pump-seed"); mv_int(&body, 31);
+    mv_int(&body, INT64_C(100) * 1024 * 1024);
+    finish_admq(&msg, 16u, &body);
+    CHECK(adm_db_write_raw(db, msg.data, msg.len, 1, tiny, sizeof(tiny), &need_len) == ADM_ERR_CAPACITY_EXCEEDED &&
+              need_len >= 16u,
+          "full: seed pk=31 with undersized buf preserves OK pump response");
+    /* Re-send duplicate pk=31 with undersized buf: engine returns STATUS-DUPLICATE-KEY (911). */
+    size_t dup_need = 0u;
+    CHECK(adm_db_write_raw(db, msg.data, msg.len, 1, tiny, sizeof(tiny), &dup_need) == ADM_ERR_CAPACITY_EXCEEDED &&
+              dup_need >= 16u,
+          "full: duplicate pk=31 with undersized buf returns CAPACITY_EXCEEDED");
+    CHECK(adm_db_read_response(db, resp, 262144u, &rlen) == ADM_OK && rlen == dup_need &&
+              admr_header_ok(resp, rlen, &fst, &cur) && fst == 911u,
+          "full: adm_db_read_response delivers duplicate-key status=911, never stale OK status=0");
+    size_t null_need = 0u;
+    CHECK(adm_db_write_raw(db, msg.data, msg.len, 1, NULL, 0u, &null_need) == ADM_ERR_CAPACITY_EXCEEDED &&
+              null_need == dup_need,
+          "full: NULL/0 adm_db_write_raw preserves the duplicate-key response, never a false ADM_OK");
+    CHECK(adm_db_read_response(db, resp, 262144u, &rlen) == ADM_OK && rlen == dup_need &&
+              admr_header_ok(resp, rlen, &fst, &cur) && fst == 911u,
+          "full: adm_db_read_response drains the NULL/0 adm_db_write_raw duplicate-key response");
     body.len = 0u; mv_list(&body, 2u); mv_int(&body, 1); mv_int(&body, 30);
     CHECK(exec_ok(db, 18u, &body, resp, 262144u, &rlen, &cur), "full: OP-GET pk=30 after pump recovery");
     found = false;
