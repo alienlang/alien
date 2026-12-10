@@ -488,7 +488,7 @@ Every detail below defines what a Lean 4 theorem over extracted Alien code **doe
 
 ### Complete Lean 4 Verification Inventory
 
-Across `bench/verify/**/*.lean` (excluding negative refutation fixtures `*_neg_*.lean`), **132** Lean 4 proof files prove **8,559 public / 10,414 total deduplicated theorems** with **`0 sorry`** and **`0 axiom`** (shared `alien-lean` prelude theorems live once in [`bench/verify/AlienPrelude.lean`](../bench/verify/AlienPrelude.lean); totals include private helpers).
+Across `bench/verify/**/*.lean` (excluding negative refutation fixtures `*_neg_*.lean`), **132** Lean 4 proof files prove **8,563 public / 10,418 total deduplicated theorems** with **`0 sorry`** and **`0 axiom`** (shared `alien-lean` prelude theorems live once in [`bench/verify/AlienPrelude.lean`](../bench/verify/AlienPrelude.lean); totals include private helpers).
 
 `make verify` runs the core suites and live compiler gates together with:
 - **Runtime, ML, crypto & MVC:** `make verify-acr`, `make verify-ml`, `make verify-crypto`, `make verify-mvc`
@@ -500,12 +500,12 @@ Across `bench/verify/**/*.lean` (excluding negative refutation fixtures `*_neg_*
   - **Public Theorems:** 49
   - **Total Theorems:** 80
   - **Make Target / Notes:** `make verify-os-unified-extract` (also run by `make verify`; 0-drift extraction from `examples/alien_os/unified_x64/{kernel_emit,virtio_gpu_input,capstone_leaves,capstone_net_leaves}.aln` + 49 `#print axioms`-audited theorems; see [AlienOS Extracted-Code & SMP Proofs](ALIEN-OS-FORMAL-EXTRACT.md))
-- **AlienOS Capstone Compositional Bridge Proofs (`C1..C10` + Boot Stage-1, IPC32 & A64 Class (c)):**
+- **AlienOS Capstone Compositional Bridge Proofs (`C1..C10` + Boot Stage-1, IPC32 & A64 Tier-2):**
   - **Directory / Files:** [`bench/verify/os/OsCapstoneBridge.lean`](../bench/verify/os/OsCapstoneBridge.lean)
   - **Files:** 1
-  - **Public Theorems:** 59
-  - **Total Theorems:** 78
-  - **Make Target / Notes:** `make verify-os-capstone` (also run by `make verify` and `make check`; Init-only Lean 4.36.0 compositional bridge over `ExtractedUnified` + `UnifiedRefinementProofs` covering `C1..C10`, direct Boot Stage-1 `AOSC`/`AOSSLOT1`/Root-3/egress & `IpcDesc32` proofs, `C4b` AlienNet parity, `C5` structural policy join with live `CAP_SVC_TABLE`/`CAP_NET_GRANTS`/`kernel.h` `OBJ_*` parity + `OBJ_KEYSTORE = 14`, `C6a`/`C6b` consent & export admission with post-burn/replay + mutation witnesses, `C7` dial/export SSRF impossibility, and `C8..C10` vTPM 2.0 / KeystoreCap / AOSKBLK1 CoW / C-PQ1 hybrid signature soundness, 59/59 `#print axioms`-audited; see [AlienOS Capstone V2 Integration Design](ALIEN-OS-CAPSTONE-DESIGN.md))
+  - **Public Theorems:** 63
+  - **Total Theorems:** 82
+  - **Make Target / Notes:** `make verify-os-capstone` (also run by `make verify` and `make check`; Init-only Lean 4.36.0 compositional bridge over `ExtractedUnified` + `UnifiedRefinementProofs` covering `C1..C10`, direct Boot Stage-1 `AOSC`/`AOSSLOT1`/Root-3/egress & `IpcDesc32` proofs, `C4b` AlienNet parity, `C5` structural policy join with live `CAP_SVC_TABLE`/`CAP_NET_GRANTS`/`kernel.h` `OBJ_*` parity + `OBJ_KEYSTORE = 14`, `C6a`/`C6b` consent & export admission with post-burn/replay + mutation witnesses, `C7` dial/export SSRF impossibility, `C8..C10` vTPM 2.0 / KeystoreCap / AOSKBLK1 CoW / C-PQ1 hybrid signature soundness, and `A64-C8..C11` `AOSFLR1` pure dual-mirror selection model, extracted `a64_pte_*` three-state algebraic disjointness, sequential ASID/generation slot model, and floor-advance admission predicate invariants, 63/63 `#print axioms`-audited; see [AlienOS Capstone V2 Integration Design](ALIEN-OS-CAPSTONE-DESIGN.md))
 
 - **Shared Extracted Prelude:**
   - **Directory / Files:** [`bench/verify/AlienPrelude.lean`](../bench/verify/AlienPrelude.lean)
@@ -667,8 +667,8 @@ Across `bench/verify/**/*.lean` (excluding negative refutation fixtures `*_neg_*
 - **Total:**
   - **Directory / Files:** `bench/verify/**/*.lean`
   - **Files:** **132**
-  - **Public Theorems:** **8,559**
-  - **Total Theorems:** **10,414**
+  - **Public Theorems:** **8,563**
+  - **Total Theorems:** **10,418**
   - **Make Target / Notes:** **`0 sorry`, `0 axiom`**
 
 **Additional AlienWeb safety proofs:**

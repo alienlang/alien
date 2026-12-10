@@ -2640,7 +2640,7 @@ def elf_hdr_check_a64.loop_25 : Nat -> Slice -> W -> W -> W -> W -> W -> W -> Op
   let lo_39 : W := (vaddr_34 &&& (-4096 : W))
   let end_40 : W := (vaddr_34 + memsz_38)
   let hi_41 : W := ((end_40 + (4095 : W)) &&& (-4096 : W))
-  if ((BitVec.ult end_40 vaddr_34) || ((BitVec.ult hi_41 end_40) || ((BitVec.ule hi_41 lo_39) || ((BitVec.ult lo_39 (1073741824 : W)) || (BitVec.ult (1074790400 : W) hi_41))))) then
+  if ((BitVec.ult end_40 vaddr_34) || ((BitVec.ult hi_41 end_40) || ((BitVec.ule hi_41 lo_39) || ((BitVec.ult lo_39 (4194304 : W)) || (BitVec.ult (5242880 : W) hi_41))))) then
   some (Flow.ret ((-5 : W)))
   else
   let j_42 : W := (0 : W)

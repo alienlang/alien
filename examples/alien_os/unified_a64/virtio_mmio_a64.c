@@ -1,7 +1,45 @@
-/* examples/alien_os/unified_a64/virtio_mmio_a64.c -- EL1-mediated VirtIO-MMIO v2 wrapper delegating
- * all MMIO probing, role classification, reset/barrier/poll, and SYS_BLK_IO admission to
- * MIR-verified, compiled Typed Alien-S EM_AARCH64 HW-HAL leaves (a64_hal_leaves.aln). */
+/* examples/alien_os/unified_a64/virtio_mmio_a64.c -- EL1-mediated VirtIO-MMIO v2 transport & wrapper
+ * delegating MMIO probing, role classification, reset/barrier/poll, and SYS_BLK_IO admission to
+ * MIR-verified, compiled Typed Alien-S EM_AARCH64 HW-HAL leaves (a64_hal_leaves.aln).
+ * Uses zero raw asm/volatile tokens, dedicated kernel-only Stage-1 & floor DMA apertures,
+ * VIRTIO_F_VERSION_1 + VIRTIO_BLK_F_FLUSH negotiation, used->ring[].id validation, clean
+ * pre-handoff device reset, and permanent VIRTIO_QUARANTINED on timeout. */
 #include "unified_a64.h"
+
+#define A64_VIO_REG_DEV_FEAT       0x010U
+#define A64_VIO_REG_DEV_FEAT_SEL   0x014U
+#define A64_VIO_REG_DRV_FEAT       0x020U
+#define A64_VIO_REG_DRV_FEAT_SEL   0x024U
+#define A64_VIO_REG_QUEUE_SEL      0x030U
+#define A64_VIO_REG_QUEUE_MAX      0x034U
+#define A64_VIO_REG_QUEUE_NUM      0x038U
+#define A64_VIO_REG_QUEUE_READY    0x044U
+#define A64_VIO_REG_QUEUE_NOTIFY   0x050U
+#define A64_VIO_REG_INT_STATUS     0x060U
+#define A64_VIO_REG_INT_ACK        0x064U
+#define A64_VIO_REG_STATUS         0x070U
+#define A64_VIO_REG_DESC_LO        0x080U
+#define A64_VIO_REG_DESC_HI        0x084U
+#define A64_VIO_REG_AVAIL_LO       0x090U
+#define A64_VIO_REG_AVAIL_HI       0x094U
+#define A64_VIO_REG_USED_LO        0x0a0U
+#define A64_VIO_REG_USED_HI        0x0a4U
+
+#define A64_VIO_STATUS_ACK         1U
+#define A64_VIO_STATUS_DRIVER      2U
+#define A64_VIO_STATUS_DRIVER_OK   4U
+#define A64_VIO_STATUS_FEATURES_OK 8U
+
+#define A64_VIO_BLK_F_FLUSH        (1U << 9)
+#define A64_VIO_F_VERSION_1_HI     (1U << 0)
+
+#define A64_VIO_BLK_T_IN           0U
+#define A64_VIO_BLK_T_OUT          1U
+#define A64_VIO_BLK_T_FLUSH        4U
+
+#define A64_VRING_DESC_F_NEXT      1U
+#define A64_VRING_DESC_F_WRITE     2U
+#define A64_VIO_POLL_LIMIT         2000000U
 
 typedef struct {
   uint64_t mmio_base;
@@ -9,8 +47,48 @@ typedef struct {
   uint32_t bound;
 } a64_blk_cand_t;
 
+typedef struct {
+  uint64_t addr;
+  uint32_t len;
+  uint16_t flags;
+  uint16_t next;
+} a64_vq_desc_t;
+
+typedef struct {
+  uint16_t flags;
+  uint16_t idx;
+  uint16_t ring[8];
+} a64_vq_avail_t;
+
+typedef struct {
+  uint32_t id;
+  uint32_t len;
+} a64_vq_used_elem_t;
+
+typedef struct {
+  uint16_t flags;
+  uint16_t idx;
+  a64_vq_used_elem_t ring[8];
+} a64_vq_used_t;
+
+typedef struct {
+  uint32_t type;
+  uint32_t reserved;
+  uint64_t sector;
+} a64_vblk_req_hdr_t;
+
+typedef struct {
+  uint32_t ready;
+  uint32_t handed_off;
+  uint16_t avail_idx;
+  uint16_t last_used;
+  uint64_t kernel_dma_pa;
+} a64_kblk_ring_t;
+
 static a64_blk_cand_t g_blk_cands[4];
 static uint32_t g_blk_cand_cnt = 0U;
+static uint32_t g_virtio_topology_ok = 0U;
+uint32_t g_stage1_dma_quarantined = 0U;
 
 static a64_virtio_slot_t g_vslots[A64_VIRTIO_SLOTS] = {
   { 0ULL, 0U, 2U, 4,                0U, A64_DMA_BLK_PA,   1ULL },
@@ -18,18 +96,271 @@ static a64_virtio_slot_t g_vslots[A64_VIRTIO_SLOTS] = {
   { 0ULL, 0U, 2U, A64_OWNER_KERNEL, 0U, A64_DMA_FLOOR_PA, 1ULL },
 };
 
+/* Kernel block virtqueues use strictly kernel-only DMA apertures (Stage-1 uses A64_DMA_STAGE1_PA,
+ * NEVER sharing blk_drv's A64_DMA_BLK_PA; floor uses A64_DMA_FLOOR_PA). */
+static a64_kblk_ring_t g_kblk_rings[A64_VIRTIO_SLOTS] = {
+  { 0U, 0U, 0U, 0U, A64_DMA_STAGE1_PA },
+  { 0U, 0U, 0U, 0U, 0ULL },
+  { 0U, 0U, 0U, 0U, A64_DMA_FLOOR_PA },
+};
+
+static void a64_vio_copy(uint8_t *dst, const uint8_t *src, uint32_t n) {
+  for (uint32_t i = 0U; i < n; i++) {
+    dst[i] = src[i];
+  }
+}
+
+static void a64_vio_zero(uint8_t *dst, uint32_t n) {
+  for (uint32_t i = 0U; i < n; i++) {
+    dst[i] = 0U;
+  }
+}
+
+static uint64_t a64_vio_rd_u64_le(const uint8_t *p) {
+  uint64_t lo = (uint64_t)p[0] | ((uint64_t)p[1] << 8) |
+                ((uint64_t)p[2] << 16) | ((uint64_t)p[3] << 24);
+  uint64_t hi = (uint64_t)p[4] | ((uint64_t)p[5] << 8) |
+                ((uint64_t)p[6] << 16) | ((uint64_t)p[7] << 24);
+  return lo | (hi << 32);
+}
+
+#ifdef A64_HOST_TEST
+static a64_host_blk_fn_t g_host_blk_fn = NULL;
+static uint8_t g_host_mmio_slots[A64_VIRTIO_SCAN_MAX][A64_VIRTIO_STRIDE];
+static uint32_t g_host_mmio_count = 0U;
+static uint32_t g_host_release_resets = 0U;
+static int g_host_inject_reset_fail = 0;
+
+void a64_host_virtio_install_mock(a64_host_blk_fn_t fn,
+                                  const uint8_t *mmio_slots, uint32_t num_slots) {
+  g_host_blk_fn = fn;
+  g_host_mmio_count = (num_slots > A64_VIRTIO_SCAN_MAX) ? A64_VIRTIO_SCAN_MAX : num_slots;
+  a64_vio_zero((uint8_t *)g_host_mmio_slots, (uint32_t)sizeof(g_host_mmio_slots));
+  if (mmio_slots != NULL && g_host_mmio_count > 0U) {
+    a64_vio_copy((uint8_t *)g_host_mmio_slots, mmio_slots,
+                 g_host_mmio_count * (uint32_t)A64_VIRTIO_STRIDE);
+  }
+  g_host_release_resets = 0U;
+  g_host_inject_reset_fail = 0;
+  g_virtio_topology_ok = 0U;
+  g_stage1_dma_quarantined = 0U;
+  for (uint32_t i = 0U; i < A64_VIRTIO_SLOTS; i++) {
+    g_vslots[i].mmio_base = 0ULL;
+    g_vslots[i].intid = 0U;
+    g_vslots[i].dma_quarantined = 0U;
+    g_kblk_rings[i].ready = 0U;
+    g_kblk_rings[i].handed_off = 0U;
+    g_kblk_rings[i].avail_idx = 0U;
+    g_kblk_rings[i].last_used = 0U;
+  }
+  g_blk_cand_cnt = 0U;
+}
+
+void a64_host_virtio_inject_reset_fail(int fail) {
+  g_host_inject_reset_fail = fail ? 1 : 0;
+}
+
+uint32_t a64_host_virtio_release_reset_count(void) {
+  return g_host_release_resets;
+}
+
+static uint8_t *a64_virtio_mmio_ptr(uint64_t phys_base) {
+  if (phys_base < A64_VIRTIO_BASE) {
+    return NULL;
+  }
+  uint64_t idx = (phys_base - A64_VIRTIO_BASE) / A64_VIRTIO_STRIDE;
+  if (idx >= A64_VIRTIO_SCAN_MAX) {
+    return NULL;
+  }
+  return g_host_mmio_slots[idx];
+}
+#else
+static uint8_t *a64_virtio_mmio_ptr(uint64_t phys_base) {
+  return (uint8_t *)(uintptr_t)A64_PA_TO_KVA(phys_base);
+}
+
+static uint32_t a64_vio_reg_rd32(uint64_t phys_base, uint32_t off) {
+  uint32_t *reg = (uint32_t *)(uintptr_t)(A64_PA_TO_KVA(phys_base) + (uint64_t)off);
+  return __atomic_load_n(reg, __ATOMIC_ACQUIRE);
+}
+
+static void a64_vio_reg_wr32(uint64_t phys_base, uint32_t off, uint32_t val) {
+  uint32_t *reg = (uint32_t *)(uintptr_t)(A64_PA_TO_KVA(phys_base) + (uint64_t)off);
+  __atomic_store_n(reg, val, __ATOMIC_RELEASE);
+  __atomic_thread_fence(__ATOMIC_SEQ_CST);
+}
+
+/* Initializes VirtIO-MMIO v2 split virtqueue 0 with strict VIRTIO_F_VERSION_1 + VIRTIO_BLK_F_FLUSH
+ * feature negotiation over a dedicated kernel-only DMA aperture. */
+static int a64_virtio_v2_queue_init(uint64_t phys_base, uint64_t dma_pa, a64_kblk_ring_t *ring) {
+  uint8_t *mmio = a64_virtio_mmio_ptr(phys_base);
+  if (hal_a64_virtio_probe_slot(mmio, A64_VIRTIO_STRIDE) != 2LL) {
+    return -1;
+  }
+  if (hal_a64_virtio_reset_slot(mmio, A64_VIRTIO_STRIDE) != 0LL) {
+    return -2;
+  }
+  a64_vio_reg_wr32(phys_base, A64_VIO_REG_STATUS, A64_VIO_STATUS_ACK | A64_VIO_STATUS_DRIVER);
+
+  /* Negotiate VIRTIO_BLK_F_FLUSH (word 0 bit 9) and VIRTIO_F_VERSION_1 (word 1 bit 0). */
+  a64_vio_reg_wr32(phys_base, A64_VIO_REG_DEV_FEAT_SEL, 0U);
+  uint32_t dev_f0 = a64_vio_reg_rd32(phys_base, A64_VIO_REG_DEV_FEAT);
+  a64_vio_reg_wr32(phys_base, A64_VIO_REG_DEV_FEAT_SEL, 1U);
+  uint32_t dev_f1 = a64_vio_reg_rd32(phys_base, A64_VIO_REG_DEV_FEAT);
+  if ((dev_f0 & A64_VIO_BLK_F_FLUSH) == 0U || (dev_f1 & A64_VIO_F_VERSION_1_HI) == 0U) {
+    (void)hal_a64_virtio_reset_slot(mmio, A64_VIRTIO_STRIDE);
+    return -3;
+  }
+  a64_vio_reg_wr32(phys_base, A64_VIO_REG_DRV_FEAT_SEL, 0U);
+  a64_vio_reg_wr32(phys_base, A64_VIO_REG_DRV_FEAT, A64_VIO_BLK_F_FLUSH);
+  a64_vio_reg_wr32(phys_base, A64_VIO_REG_DRV_FEAT_SEL, 1U);
+  a64_vio_reg_wr32(phys_base, A64_VIO_REG_DRV_FEAT, A64_VIO_F_VERSION_1_HI);
+
+  a64_vio_reg_wr32(phys_base, A64_VIO_REG_STATUS,
+                   A64_VIO_STATUS_ACK | A64_VIO_STATUS_DRIVER | A64_VIO_STATUS_FEATURES_OK);
+  if ((a64_vio_reg_rd32(phys_base, A64_VIO_REG_STATUS) & A64_VIO_STATUS_FEATURES_OK) == 0U) {
+    (void)hal_a64_virtio_reset_slot(mmio, A64_VIRTIO_STRIDE);
+    return -4;
+  }
+
+  a64_vio_reg_wr32(phys_base, A64_VIO_REG_QUEUE_SEL, 0U);
+  if (a64_vio_reg_rd32(phys_base, A64_VIO_REG_QUEUE_MAX) < 8U) {
+    (void)hal_a64_virtio_reset_slot(mmio, A64_VIRTIO_STRIDE);
+    return -5;
+  }
+
+  uint8_t *dma_kva = (uint8_t *)(uintptr_t)A64_PA_TO_KVA(dma_pa);
+  a64_vio_zero(dma_kva, 8192U);
+  uint64_t desc_pa = dma_pa;
+  uint64_t avail_pa = dma_pa + 0x100ULL;
+  uint64_t used_pa = dma_pa + 0x200ULL;
+  a64_vio_reg_wr32(phys_base, A64_VIO_REG_QUEUE_NUM, 8U);
+  a64_vio_reg_wr32(phys_base, A64_VIO_REG_DESC_LO, (uint32_t)(desc_pa & 0xffffffffULL));
+  a64_vio_reg_wr32(phys_base, A64_VIO_REG_DESC_HI, (uint32_t)(desc_pa >> 32));
+  a64_vio_reg_wr32(phys_base, A64_VIO_REG_AVAIL_LO, (uint32_t)(avail_pa & 0xffffffffULL));
+  a64_vio_reg_wr32(phys_base, A64_VIO_REG_AVAIL_HI, (uint32_t)(avail_pa >> 32));
+  a64_vio_reg_wr32(phys_base, A64_VIO_REG_USED_LO, (uint32_t)(used_pa & 0xffffffffULL));
+  a64_vio_reg_wr32(phys_base, A64_VIO_REG_USED_HI, (uint32_t)(used_pa >> 32));
+  a64_vio_reg_wr32(phys_base, A64_VIO_REG_QUEUE_READY, 1U);
+  a64_vio_reg_wr32(phys_base, A64_VIO_REG_STATUS,
+                   A64_VIO_STATUS_ACK | A64_VIO_STATUS_DRIVER |
+                   A64_VIO_STATUS_FEATURES_OK | A64_VIO_STATUS_DRIVER_OK);
+
+  ring->avail_idx = 0U;
+  ring->last_used = 0U;
+  ring->ready = 1U;
+  return 0;
+}
+
+/* Executes one synchronous VirtIO-Blk request (IN/OUT/FLUSH), validating used->ring[].id == head_desc.
+ * Returns 0 on success, -3 on timeout/ring-id mismatch (caller MUST quarantine slot). */
+static int a64_virtio_v2_xfer_raw(uint64_t phys_base, uint64_t dma_pa, a64_kblk_ring_t *ring,
+                                  uint32_t type, uint64_t sector, uint8_t *buf, uint32_t len) {
+  if (!ring->ready && a64_virtio_v2_queue_init(phys_base, dma_pa, ring) != 0) {
+    return -2;
+  }
+  uint64_t dma_kva = A64_PA_TO_KVA(dma_pa);
+  a64_vq_desc_t *desc = (a64_vq_desc_t *)(uintptr_t)dma_kva;
+  a64_vq_avail_t *avail = (a64_vq_avail_t *)(uintptr_t)(dma_kva + 0x100ULL);
+  a64_vq_used_t *used = (a64_vq_used_t *)(uintptr_t)(dma_kva + 0x200ULL);
+  a64_vblk_req_hdr_t *hdr = (a64_vblk_req_hdr_t *)(uintptr_t)(dma_kva + 0x300ULL);
+  uint8_t *status = (uint8_t *)(uintptr_t)(dma_kva + 0x340ULL);
+  uint8_t *dma_data = (uint8_t *)(uintptr_t)(dma_kva + 0x1000ULL);
+
+  const uint16_t head_desc = 0U;
+  __atomic_store_n(&hdr->type, type, __ATOMIC_RELAXED);
+  __atomic_store_n(&hdr->reserved, 0U, __ATOMIC_RELAXED);
+  __atomic_store_n(&hdr->sector, (type == A64_VIO_BLK_T_FLUSH) ? 0ULL : sector, __ATOMIC_RELAXED);
+  __atomic_store_n(status, (uint8_t)0xffU, __ATOMIC_RELAXED);
+  if (type == A64_VIO_BLK_T_OUT && len > 0U) {
+    a64_vio_copy(dma_data, buf, len);
+  }
+
+  desc[0].addr = dma_pa + 0x300ULL;
+  desc[0].len = 16U;
+  desc[0].flags = A64_VRING_DESC_F_NEXT;
+  desc[0].next = 1U;
+  if (type == A64_VIO_BLK_T_FLUSH) {
+    desc[1].addr = dma_pa + 0x340ULL;
+    desc[1].len = 1U;
+    desc[1].flags = A64_VRING_DESC_F_WRITE;
+    desc[1].next = 0U;
+  } else {
+    desc[1].addr = dma_pa + 0x1000ULL;
+    desc[1].len = len;
+    desc[1].flags = (uint16_t)(A64_VRING_DESC_F_NEXT |
+                               ((type == A64_VIO_BLK_T_IN) ? A64_VRING_DESC_F_WRITE : 0U));
+    desc[1].next = 2U;
+    desc[2].addr = dma_pa + 0x340ULL;
+    desc[2].len = 1U;
+    desc[2].flags = A64_VRING_DESC_F_WRITE;
+    desc[2].next = 0U;
+  }
+
+  __atomic_thread_fence(__ATOMIC_SEQ_CST);
+  __atomic_store_n(&avail->ring[ring->avail_idx & 7U], head_desc, __ATOMIC_RELEASE);
+  ring->avail_idx++;
+  __atomic_store_n(&avail->idx, ring->avail_idx, __ATOMIC_RELEASE);
+  a64_vio_reg_wr32(phys_base, A64_VIO_REG_QUEUE_NOTIFY, 0U);
+
+  for (uint32_t spin = 0U; spin < A64_VIO_POLL_LIMIT; spin++) {
+    uint16_t cur_used = __atomic_load_n(&used->idx, __ATOMIC_ACQUIRE);
+    if (cur_used != ring->last_used) {
+      uint16_t delta = (uint16_t)(cur_used - ring->last_used);
+      uint32_t used_id = __atomic_load_n(&used->ring[ring->last_used & 7U].id, __ATOMIC_ACQUIRE);
+      ring->last_used = cur_used;
+      uint32_t isr = a64_vio_reg_rd32(phys_base, A64_VIO_REG_INT_STATUS);
+      if (isr != 0U) {
+        a64_vio_reg_wr32(phys_base, A64_VIO_REG_INT_ACK, isr);
+      }
+      if (delta != 1U || used_id != (uint32_t)head_desc) {
+        return -3; /* mismatched or spurious completion: trigger permanent quarantine */
+      }
+      if (__atomic_load_n(status, __ATOMIC_ACQUIRE) != 0U) {
+        return -4;
+      }
+      if (type == A64_VIO_BLK_T_IN && len > 0U) {
+        a64_vio_copy(buf, dma_data, len);
+      }
+      return 0;
+    }
+    __atomic_thread_fence(__ATOMIC_ACQUIRE);
+  }
+  return -3; /* timeout: caller must permanently quarantine slot */
+}
+#endif
+
+static int64_t a64_vio_reset_slot(uint8_t *mmio) {
+#ifdef A64_HOST_TEST
+  if (g_host_inject_reset_fail) {
+    return -2LL;
+  }
+#endif
+  return hal_a64_virtio_reset_slot(mmio, A64_VIRTIO_STRIDE);
+}
+
+static void a64_virtio_clear_bindings(void) {
+  __atomic_store_n(&g_virtio_topology_ok, 0U, __ATOMIC_RELEASE);
+  for (uint32_t i = 0U; i < A64_VIRTIO_SLOTS; i++) {
+    g_vslots[i].mmio_base = 0ULL;
+    g_vslots[i].intid = 0U;
+    g_kblk_rings[i].ready = 0U;
+  }
+}
+
 /* Probes QEMU virt MMIO slots via hal_a64_virtio_probe_slot, rejecting legacy v1 on blk/net,
  * binding net immediately and collecting block candidates for role binding. */
 int a64_virtio_probe_all(void) {
   uint32_t found_net = 0U;
   g_blk_cand_cnt = 0U;
-  for (uint32_t i = 0; i < A64_VIRTIO_SLOTS; i++) {
-    g_vslots[i].mmio_base = 0ULL;
-    g_vslots[i].intid = 0U;
+  a64_virtio_clear_bindings();
+  for (uint32_t i = 0U; i < A64_VIRTIO_SLOTS; i++) {
+    g_kblk_rings[i].handed_off = 0U;
   }
-  for (uint32_t k = 0; k < A64_VIRTIO_SCAN_MAX; k++) {
+  for (uint32_t k = 0U; k < A64_VIRTIO_SCAN_MAX; k++) {
     uint64_t base = A64_VIRTIO_BASE + ((uint64_t)k * A64_VIRTIO_STRIDE);
-    int64_t rc = hal_a64_virtio_probe_slot((const uint8_t *)(uintptr_t)base, A64_VIRTIO_STRIDE);
+    uint8_t *mmio = a64_virtio_mmio_ptr(base);
+    int64_t rc = hal_a64_virtio_probe_slot(mmio, A64_VIRTIO_STRIDE);
     if (rc == -2LL) {
       return -2; /* fail closed on legacy VirtIO v1 for target blk/net device */
     }
@@ -67,7 +398,7 @@ int a64_virtio_bind_blk_role(uint32_t cand_idx, uint64_t sector0_magic_le) {
     return (int)role; /* reject unknown/swapped role magic */
   }
   uint32_t target_slot = (uint32_t)role;
-  if (g_vslots[target_slot].mmio_base != 0ULL) {
+  if (target_slot >= A64_VIRTIO_SLOTS || g_vslots[target_slot].mmio_base != 0ULL) {
     return -3; /* reject duplicate role binding */
   }
   if (a64_gicv3_bind_spi(g_blk_cands[cand_idx].intid, g_vslots[target_slot].owner_slot) != 0) {
@@ -81,6 +412,74 @@ int a64_virtio_bind_blk_role(uint32_t cand_idx, uint64_t sector0_magic_le) {
   return 0;
 }
 
+/* Probes sector 0 of each discovered block candidate using kernel-only A64_DMA_STAGE1_PA,
+ * binds roles via a64_virtio_bind_blk_role, and verifies exact AOSH1-A64 topology/INTID match
+ * BEFORE any Stage-1 or floor I/O proceeds. On any probe timeout, ring-ID mismatch, or reset
+ * failure, permanently latches g_stage1_dma_quarantined = 1 so A64_DMA_STAGE1_PA is never reused. */
+int a64_virtio_bind_all_roles(void) {
+  __atomic_store_n(&g_virtio_topology_ok, 0U, __ATOMIC_RELEASE);
+  if (__atomic_load_n(&g_stage1_dma_quarantined, __ATOMIC_ACQUIRE) != 0U) {
+    a64_virtio_clear_bindings();
+    return -5;
+  }
+  if (g_blk_cand_cnt < 2U) {
+    a64_virtio_clear_bindings();
+    return -1;
+  }
+  for (uint32_t i = 0U; i < g_blk_cand_cnt; i++) {
+    if (g_blk_cands[i].bound) {
+      continue;
+    }
+    if (__atomic_load_n(&g_stage1_dma_quarantined, __ATOMIC_ACQUIRE) != 0U) {
+      a64_virtio_clear_bindings();
+      return -5;
+    }
+    uint8_t sec0[512];
+    a64_vio_zero(sec0, 512U);
+#ifdef A64_HOST_TEST
+    if (g_host_blk_fn == NULL) {
+      a64_virtio_clear_bindings();
+      return -2;
+    }
+    uint32_t probe_slot = (g_blk_cands[i].mmio_base == A64_FLOOR_MMIO_BASE) ?
+                          A64_VSLOT_FLOOR : A64_VSLOT_RELEASE;
+    int rc = g_host_blk_fn(probe_slot, A64_VIO_BLK_T_IN, 0ULL, sec0, 512U);
+#else
+    a64_kblk_ring_t probe_ring = { 0U, 0U, 0U, 0U, A64_DMA_STAGE1_PA };
+    int rc = a64_virtio_v2_xfer_raw(g_blk_cands[i].mmio_base, A64_DMA_STAGE1_PA, &probe_ring,
+                                    A64_VIO_BLK_T_IN, 0ULL, sec0, 512U);
+#endif
+    int64_t reset_rc = a64_vio_reset_slot(a64_virtio_mmio_ptr(g_blk_cands[i].mmio_base));
+    if (rc == -3 || reset_rc != 0LL) {
+      /* Permanent quarantine of A64_DMA_STAGE1_PA on timeout, ring-ID mismatch, or reset failure. */
+      __atomic_store_n(&g_stage1_dma_quarantined, 1U, __ATOMIC_SEQ_CST);
+      a64_virtio_clear_bindings();
+      return -2;
+    }
+    if (rc != 0) {
+      a64_virtio_clear_bindings();
+      return -2;
+    }
+    uint64_t magic_le = a64_vio_rd_u64_le(sec0);
+    if (a64_virtio_bind_blk_role(i, magic_le) != 0) {
+      a64_virtio_clear_bindings();
+      return -3;
+    }
+  }
+  /* Verify bound devices match signed AOSH1-A64 topology and pinned INTIDs (48/49/50). */
+  if (g_vslots[A64_VSLOT_RELEASE].mmio_base != A64_VIRTIO_BASE ||
+      g_vslots[A64_VSLOT_RELEASE].intid != A64_INTID_BLK ||
+      g_vslots[A64_VSLOT_NET].mmio_base != (A64_VIRTIO_BASE + A64_VIRTIO_STRIDE) ||
+      g_vslots[A64_VSLOT_NET].intid != A64_INTID_NET ||
+      g_vslots[A64_VSLOT_FLOOR].mmio_base != A64_FLOOR_MMIO_BASE ||
+      g_vslots[A64_VSLOT_FLOOR].intid != A64_INTID_FLOOR) {
+    a64_virtio_clear_bindings();
+    return -4;
+  }
+  __atomic_store_n(&g_virtio_topology_ok, 1U, __ATOMIC_RELEASE);
+  return 0;
+}
+
 /* Resets device (STATUS = 0, fence-seq, bounded poll) via hal_a64_virtio_reset_slot and PERMANENTLY
  * quarantines its DMA aperture (zero reuse). */
 void a64_virtio_reset_and_quarantine(uint32_t slot_idx) {
@@ -89,10 +488,100 @@ void a64_virtio_reset_and_quarantine(uint32_t slot_idx) {
   }
   a64_virtio_slot_t *s = &g_vslots[slot_idx];
   if (s->mmio_base != 0ULL) {
-    (void)hal_a64_virtio_reset_slot((uint8_t *)(uintptr_t)s->mmio_base, A64_VIRTIO_STRIDE);
+    (void)a64_vio_reset_slot(a64_virtio_mmio_ptr(s->mmio_base));
   }
-  /* Permanent quarantine under stock qemu-system-aarch64 (aio=threads): never reuse retired aperture. */
-  s->dma_quarantined = 1U;
+  g_kblk_rings[slot_idx].ready = 0U;
+  /* Permanent quarantine: never reuse a retired or timed-out aperture. */
+  __atomic_store_n(&s->dma_quarantined, 1U, __ATOMIC_SEQ_CST);
+  if (slot_idx == A64_VSLOT_RELEASE) {
+    __atomic_store_n(&g_stage1_dma_quarantined, 1U, __ATOMIC_SEQ_CST);
+  }
+}
+
+/* Resets the Stage-1 release block device via hal_a64_virtio_reset_slot and scrubs the kernel-only
+ * Stage-1 DMA aperture before handing off device ownership to blk_drv (40). */
+int a64_virtio_stage1_handoff_blk(void) {
+  a64_virtio_slot_t *s = &g_vslots[A64_VSLOT_RELEASE];
+  if (__atomic_load_n(&g_virtio_topology_ok, __ATOMIC_ACQUIRE) == 0U ||
+      __atomic_load_n(&g_stage1_dma_quarantined, __ATOMIC_ACQUIRE) != 0U ||
+      s->mmio_base == 0ULL || __atomic_load_n(&s->dma_quarantined, __ATOMIC_ACQUIRE) != 0U) {
+    return -1;
+  }
+  if (a64_vio_reset_slot(a64_virtio_mmio_ptr(s->mmio_base)) != 0LL) {
+    a64_virtio_reset_and_quarantine(A64_VSLOT_RELEASE);
+    return -2;
+  }
+#ifdef A64_HOST_TEST
+  g_host_release_resets++;
+#else
+  a64_vio_zero((uint8_t *)(uintptr_t)A64_PA_TO_KVA(A64_DMA_STAGE1_PA), 8192U);
+#endif
+  g_kblk_rings[A64_VSLOT_RELEASE].ready = 0U;
+  g_kblk_rings[A64_VSLOT_RELEASE].handed_off = 1U;
+  return 0;
+}
+
+int a64_virtio_slot_quarantined(uint32_t slot_idx) {
+  if (slot_idx >= A64_VIRTIO_SLOTS) {
+    return 1;
+  }
+  return (__atomic_load_n(&g_vslots[slot_idx].dma_quarantined, __ATOMIC_ACQUIRE) != 0U) ? 1 : 0;
+}
+
+int a64_virtio_stage1_dma_quarantined(void) {
+  return (__atomic_load_n(&g_stage1_dma_quarantined, __ATOMIC_ACQUIRE) != 0U) ? 1 : 0;
+}
+
+int a64_virtio_topology_valid(void) {
+  return (__atomic_load_n(&g_virtio_topology_ok, __ATOMIC_ACQUIRE) != 0U) ? 1 : 0;
+}
+
+static int a64_virtio_blk_xfer(uint32_t slot_idx, uint32_t type, uint64_t sector,
+                               uint8_t *buf, uint32_t len) {
+  if (slot_idx != A64_VSLOT_RELEASE && slot_idx != A64_VSLOT_FLOOR) {
+    return -1;
+  }
+  if (len > 8192U || (type != A64_VIO_BLK_T_FLUSH && (len == 0U || (len & 511U) != 0U))) {
+    return -1;
+  }
+  a64_virtio_slot_t *s = &g_vslots[slot_idx];
+  a64_kblk_ring_t *ring = &g_kblk_rings[slot_idx];
+  if (__atomic_load_n(&g_virtio_topology_ok, __ATOMIC_ACQUIRE) == 0U ||
+      s->mmio_base == 0ULL || __atomic_load_n(&s->dma_quarantined, __ATOMIC_ACQUIRE) != 0U) {
+    return (int)AOS_ESTALE;
+  }
+  if (slot_idx == A64_VSLOT_RELEASE &&
+      __atomic_load_n(&g_stage1_dma_quarantined, __ATOMIC_ACQUIRE) != 0U) {
+    return (int)AOS_ESTALE;
+  }
+  if (slot_idx == A64_VSLOT_RELEASE && ring->handed_off) {
+    return (int)AOS_EPERM;
+  }
+#ifdef A64_HOST_TEST
+  if (g_host_blk_fn == NULL) {
+    return -2;
+  }
+  int rc = g_host_blk_fn(slot_idx, type, sector, buf, len);
+#else
+  int rc = a64_virtio_v2_xfer_raw(s->mmio_base, ring->kernel_dma_pa, ring, type, sector, buf, len);
+#endif
+  if (rc == -3) {
+    /* Timeout or mismatched used->ring[].id -> permanent VIRTIO_QUARANTINED. */
+    a64_virtio_reset_and_quarantine(slot_idx);
+  }
+  return rc;
+}
+
+int a64_virtio_blk_read(uint32_t slot_idx, uint64_t sector, uint8_t *buf, uint32_t len) {
+  return a64_virtio_blk_xfer(slot_idx, A64_VIO_BLK_T_IN, sector, buf, len);
+}
+
+int a64_virtio_blk_write(uint32_t slot_idx, uint64_t sector, const uint8_t *buf, uint32_t len) {
+  return a64_virtio_blk_xfer(slot_idx, A64_VIO_BLK_T_OUT, sector, (uint8_t *)(uintptr_t)buf, len);
+}
+
+int a64_virtio_blk_flush(uint32_t slot_idx) {
+  return a64_virtio_blk_xfer(slot_idx, A64_VIO_BLK_T_FLUSH, 0ULL, NULL, 0U);
 }
 
 /* EL1-mediated SYS_BLK_IO (19): routes BLK_OP_* (1..5) to blk and NET_OP_TX_IDX(7)/NET_OP_RX_IDX(8)
@@ -111,5 +600,5 @@ int64_t a64_virtio_sys_blk_io(uint32_t caller_slot, uint64_t op, uint64_t a1, ui
   (void)a2;
   return hal_a64_virtio_io_admit((int64_t)caller_slot, (int64_t)op,
                                  (int64_t)s->mmio_base, (int64_t)s->owner_slot,
-                                 (int64_t)s->dma_quarantined);
+                                 (int64_t)__atomic_load_n(&s->dma_quarantined, __ATOMIC_ACQUIRE));
 }
