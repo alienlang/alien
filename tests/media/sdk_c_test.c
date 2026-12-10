@@ -291,6 +291,26 @@ static void test_profile_full(void) {
     amm_image_free(&dec);
     amm_buffer_free(enc);
 
+    /* Large (128 MiB) & tight (512 B) max_output_bytes + JPEG quality=0 across JPEG & WebP-VP8 */
+    {
+        AmmLimits lbig = amm_limits_default();
+        lbig.max_output_bytes = 128u * 1024u * 1024u;
+        CHECK(amm_encode(rgb, sizeof(rgb), w, h, AMM_PIX_RGB8, AMM_FMT_JPEG, 0u, &lbig,
+                         &enc, &enc_len) == AMM_OK);
+        CHECK(enc != NULL && enc_len > 0u);
+        amm_buffer_free(enc);
+        CHECK(amm_encode(rgb, sizeof(rgb), w, h, AMM_PIX_RGB8, AMM_FMT_WEBP_VP8, 75u, &lbig,
+                         &enc, &enc_len) == AMM_OK);
+        CHECK(enc != NULL && enc_len > 0u);
+        amm_buffer_free(enc);
+
+        AmmLimits lsmall = amm_limits_default();
+        lsmall.max_output_bytes = 512u;
+        CHECK(amm_encode(rgb, sizeof(rgb), w, h, AMM_PIX_RGB8, AMM_FMT_JPEG, 95u, &lsmall,
+                         &enc, &enc_len) == AMM_ERR_LIMIT_EXCEEDED);
+        CHECK(enc == NULL && enc_len == 0u);
+    }
+
     /* Encode JPEG, inject EXIF orientation 6, verify auto_orient=1 vs auto_orient=0 parity */
     CHECK(amm_encode(rgb, sizeof(rgb), w, h, AMM_PIX_RGB8, AMM_FMT_JPEG, 85u, NULL,
                      &enc, &enc_len) == AMM_OK);
