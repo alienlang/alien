@@ -1,4 +1,4 @@
-// [Alien pure view (ts) | 217 fns, 0 structs | 21 effectful]
+// [Alien pure view (ts) | 218 fns, 0 structs | 21 effectful]
 // integer model: every Alien integer is a BigInt (123n; exact, arbitrary precision); f64 values are Numbers;
 // mixing the two throws TypeError as in Alien. String(x) prints an integer without the n suffix.
 function mapPut(m: any, k: any, v: any): any { const out = new Map(m); out.set(k, v); return out; }
@@ -332,8 +332,7 @@ export function xaQsStaticQuos(rquos: unknown, acc: unknown): unknown {
 }
 
 /** Build a map of static quote IDs for O(1) filtering in `xa-qs-eager-quos`. */
-// local
-function xaQsQidSet(sq: unknown, m: unknown): unknown {
+export function xaQsQidSet(sq: unknown, m: unknown): unknown {
   if ((sq === null)) {
     return m;
   } else {
@@ -542,7 +541,18 @@ export function xaQsRoutinesIr(): unknown {
     pop(3n),
     pop(0n),
     ascii(popfq),
-    ret(),
+    ret()
+  );
+  return xaQsFixIr(a0);
+}
+
+/**
+ * Append leaf `xa_qs_fix` IR onto reversed accumulator `a0` and return the combined forward IR list.
+ * Unpacks `xqp_all` into `.bss` `xa_qs_cells` and populates `xa_qs_roots` without touching `rsp`/`rbp`/XMM.
+ */
+export function xaQsFixIr(a0: unknown): unknown {
+  const a1 = xaAsm(
+    a0,
     label("xa_qs_fix"),
     leaRip(6n, "xa_qs_cells"),
     movRr(2n, 6n),
@@ -555,10 +565,10 @@ export function xaQsRoutinesIr(): unknown {
     jcc("e", ".Lxa_qs_roots"),
     movMr(2n, 0n, 11n)
   );
-  const a1 = xaQsFixFieldIr(4n, 16n, "d", xaQsFixFieldIr(0n, 8n, "a", a0));
+  const a2 = xaQsFixFieldIr(4n, 16n, "d", xaQsFixFieldIr(0n, 8n, "a", a1));
   return reverse(
     xaAsm(
-      a1,
+      a2,
       addRi(7n, 8n),
       addRi(2n, 24n),
       subRi(1n, 1n),

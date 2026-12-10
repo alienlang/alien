@@ -15,7 +15,12 @@
   (export p256-fe-add p256-fe-sub p256-fe-neg p256-fe-mul p256-fe-sqr p256-fe-inv p256-fe-cond-sel
           p256-scalar-add-n p256-scalar-mul-n p256-scalar-inv-n
           p256-scalar-ok? p256-public-key p256-sign-digest p256-sign p256-verify-digest
-          p256-base-mul-comb p256-base-mul-ladder p256-comb-entry p256-godd-entry)
+          p256-base-mul-comb p256-base-mul-ladder p256-comb-entry p256-godd-entry
+          P256SignKey P256VerifyKey
+          p256-sign-key p256-verify-key p256-verify-key-of p256-verify-key-bytes
+          p256-sign-key-ct-eq p256-verify-key-ct-eq
+          sign-p256 sign-p256-digest sign-p256-der sign-p256-digest-der
+          verify-p256 verify-p256-digest verify-p256-der verify-p256-digest-der)
 
   ;; ---------------------------------------------------------------------------
   ;; 1. Branch-free limb helpers
@@ -1245,4 +1250,165 @@
 
   ;; Constant-time standard-domain scalar inverse a^-1 mod N of a canonical scalar 1 <= a < N.
   (def p256-scalar-inv-n ((a0 i64) (a1 i64) (a2 i64) (a3 i64) (a4 i64)) -> (values i64 i64 i64 i64 i64)
-    (sn-inv-std a0 a1 a2 a3 a4)))
+    (sn-inv-std a0 a1 a2 a3 a4))
+
+  ;; ---------------------------------------------------------------------------
+  ;; 9. Opaque typed keys and canonical low-S ASN.1 DER signing / verification
+  ;; ---------------------------------------------------------------------------
+
+  ;; Opaque P-256 signing key: 32-byte private scalar hidden behind a closure, plus canonical 65-byte SEC1 public key.
+  (struct P256SignKey (priv (fn () str)) (pub str))
+
+  ;; Opaque on-curve validated P-256 verification key stored in canonical 65-byte uncompressed SEC1 form.
+  (struct P256VerifyKey (pub str))
+
+  ;; Half of the P-256 group order floor(N / 2) for canonical low-S ECDSA normalization.
+  (def- half-n-int () -> int
+    57896044605178124381348723474703786764998477612067880171211129530534256022184)
+
+  ;; Decode big-endian unsigned bytes s[i..end) into an exact non-negative integer.
+  (def- be-slice->int ((s str) (i i64) (end i64) (acc int)) -> int
+    (if (fx>= i end) acc (be-slice->int s (fx+ i 1) end (+ (* acc 256) (byte s i)))))
+
+  ;; Normalize a raw 32-byte big-endian ECDSA scalar s to canonical low-S (1 <= s <= floor(N / 2)).
+  (def- low-s-be32 ((s32 str)) -> str
+    (let ((sv (be-slice->int s32 0 32 0)))
+      (if (> sv (half-n-int)) (int-be32 (- (n-int) sv) 8 nil) s32)))
+
+  ;; Index of the first non-zero byte in a 32-byte big-endian positive integer (at most 31).
+  (def- first-nz32 ((b str) (i i64)) -> i64
+    (if (or (fx>= i 31) (not (fx= (byte b i) 0))) i (first-nz32 b (fx+ i 1))))
+
+  ;; Encode a 32-byte big-endian positive integer as a minimal canonical ASN.1 DER INTEGER TLV.
+  (def- der-encode-u256 ((b32 str)) -> str
+    (let* ((i (first-nz32 b32 0))
+           (pad (fx>= (byte b32 i) 128))
+           (clen (fx+ (fx- 32 i) (if pad 1 0)))
+           (head (cat (bytes-byte 2) (bytes-byte clen))))
+      (if pad (cat head (bytes-byte 0) (sub b32 i 32)) (cat head (sub b32 i 32)))))
+
+  ;; Wrap positive 32-byte big-endian (r, s) into canonical ASN.1 DER SEQUENCE { INTEGER r, INTEGER s }.
+  (def- der-encode-rs ((r32 str) (s32 str)) -> str
+    (let ((body (cat (der-encode-u256 r32) (der-encode-u256 s32))))
+      (cat (bytes-byte 48) (bytes-byte (len body)) body)))
+
+  ;; Strictly parse one minimal positive ASN.1 DER INTEGER (< 2^256) at der[off..end), returning Ok (val . next-off).
+  (def- der-parse-u256 ((der str) (off i64) (end i64)) -> (r/Result (pair int i64) str)
+    (if (or (fx> (fx+ off 2) end) (not (fx= (byte der off) 2)))
+      (r/Err "crypto_p256: expected DER INTEGER tag")
+      (let* ((ilen (byte der (fx+ off 1)))
+             (vs (fx+ off 2))
+             (ve (fx+ vs ilen)))
+        (cond
+          ((or (fx< ilen 1) (fx> ilen 33) (fx> ve end)) (r/Err "crypto_p256: invalid DER INTEGER length"))
+          ((not (fx= (fxand (byte der vs) 128) 0)) (r/Err "crypto_p256: negative DER INTEGER"))
+          ((and (fx> ilen 1) (fx= (byte der vs) 0) (fx= (fxand (byte der (fx+ vs 1)) 128) 0))
+           (r/Err "crypto_p256: non-minimal DER INTEGER"))
+          (t
+           (let* ((ds (if (fx= (byte der vs) 0) (fx+ vs 1) vs))
+                  (dlen (fx- ve ds)))
+             (if (or (fx< dlen 1) (fx> dlen 32))
+               (r/Err "crypto_p256: DER INTEGER out of range")
+               (let ((v (be-slice->int der ds ve 0)))
+                 (if (or (<= v 0) (>= v (n-int)))
+                   (r/Err "crypto_p256: DER INTEGER outside [1, N-1]")
+                   (r/Ok (cons v ve)))))))))))
+
+  ;; Strictly parse canonical ASN.1 DER ECDSA signature SEQUENCE { INTEGER r, INTEGER s } with zero trailing bytes.
+  (def- der-decode-rs ((der str)) -> (r/Result (pair int int) str)
+    (let ((n (len der)))
+      (if (or (fx< n 8) (fx> n 72) (not (fx= (byte der 0) 48)))
+        (r/Err "crypto_p256: expected DER SEQUENCE")
+        (let ((slen (byte der 1)))
+          (if (or (fx>= slen 128) (not (fx= (fx+ 2 slen) n)))
+            (r/Err "crypto_p256: non-canonical DER SEQUENCE length")
+            (match (der-parse-u256 der 2 n)
+              ((r/Err e) (r/Err e))
+              ((r/Ok pr)
+               (match (der-parse-u256 der (cdr pr) n)
+                 ((r/Err e) (r/Err e))
+                 ((r/Ok ps)
+                  (if (fx= (cdr ps) n)
+                    (r/Ok (cons (car pr) (car ps)))
+                    (r/Err "crypto_p256: trailing bytes in DER signature")))))))))))
+
+  ;; Convert an affine Montgomery P256Pt into canonical 65-byte uncompressed SEC1 (0x04 || X || Y).
+  (def- pt->sec1 ((q P256Pt)) -> str
+    (fe-let* ()
+      ((qx (fe-from-mont (at q 0) (at q 1) (at q 2) (at q 3) (at q 4)))
+       (qy (fe-from-mont (at q 5) (at q 6) (at q 7) (at q 8) (at q 9))))
+      (cat (bytes-byte 4) (limbs-be32 qx-0 qx-1 qx-2 qx-3 qx-4) (limbs-be32 qy-0 qy-1 qy-2 qy-3 qy-4))))
+
+  ;; Construct a validated opaque P256SignKey from a 32-byte big-endian private scalar in [1, N-1].
+  (def p256-sign-key ((priv32 str)) -> (r/Result P256SignKey str)
+    (match (p256-public-key priv32)
+      ((r/Err e) (r/Err e))
+      ((r/Ok pub) (r/Ok (make-p256signkey (lambda () -> str priv32) pub)))))
+
+  ;; Construct an on-curve validated opaque P256VerifyKey from 65-byte uncompressed or 33-byte compressed SEC1 bytes.
+  (def p256-verify-key ((pub-sec1 str)) -> (r/Result P256VerifyKey str)
+    (match (decode-point pub-sec1)
+      ((r/Err e) (r/Err e))
+      ((r/Ok q) (r/Ok (make-p256verifykey (pt->sec1 q))))))
+
+  ;; Return the verification key corresponding to sk.
+  (def p256-verify-key-of ((sk P256SignKey)) -> P256VerifyKey
+    (make-p256verifykey (p256signkey-pub sk)))
+
+  ;; Return the canonical 65-byte uncompressed SEC1 public key bytes of vk.
+  (def p256-verify-key-bytes ((vk P256VerifyKey)) -> str
+    (p256verifykey-pub vk))
+
+  ;; Constant-time equality over opaque P256SignKey private scalars.
+  (def p256-sign-key-ct-eq ((a P256SignKey) (b P256SignKey)) -> bool
+    (crypto/ct-eq (funcall (p256signkey-priv a)) (funcall (p256signkey-priv b))))
+
+  ;; Constant-time equality over canonical P256VerifyKey public keys.
+  (def p256-verify-key-ct-eq ((a P256VerifyKey) (b P256VerifyKey)) -> bool
+    (crypto/ct-eq (p256verifykey-pub a) (p256verifykey-pub b)))
+
+  ;; Deterministically sign a 32-byte digest via RFC 6979, returning 64-byte raw canonical low-S (r32 || s32).
+  (def sign-p256-digest ((sk P256SignKey) (digest32 str)) -> (r/Result str str)
+    (match (p256-sign-digest (funcall (p256signkey-priv sk)) digest32)
+      ((r/Err e) (r/Err e))
+      ((r/Ok rs) (r/Ok (cat (car rs) (low-s-be32 (cdr rs)))))))
+
+  ;; Hash msg with SHA-256 and deterministically sign via RFC 6979, returning 64-byte raw canonical low-S (r32 || s32).
+  (def sign-p256 ((sk P256SignKey) (msg str)) -> (r/Result str str)
+    (sign-p256-digest sk (crypto/sha256 msg)))
+
+  ;; Deterministically sign a 32-byte digest via RFC 6979, returning canonical low-S ASN.1 DER bytes.
+  (def sign-p256-digest-der ((sk P256SignKey) (digest32 str)) -> (r/Result str str)
+    (match (p256-sign-digest (funcall (p256signkey-priv sk)) digest32)
+      ((r/Err e) (r/Err e))
+      ((r/Ok rs) (r/Ok (der-encode-rs (car rs) (low-s-be32 (cdr rs)))))))
+
+  ;; Hash msg with SHA-256 and deterministically sign via RFC 6979, returning canonical low-S ASN.1 DER (WebAuthn ES256).
+  (def sign-p256-der ((sk P256SignKey) (msg str)) -> (r/Result str str)
+    (sign-p256-digest-der sk (crypto/sha256 msg)))
+
+  ;; Verify a 64-byte raw (r32 || s32) ECDSA P-256 signature over an already-computed hash digest.
+  (def verify-p256-digest ((vk P256VerifyKey) (digest str) (sig64 str)) -> bool
+    (if (not (fx= (len sig64) 64))
+      nil
+      (match (p256-verify-digest (p256verifykey-pub vk) digest
+               (be-slice->int sig64 0 32 0) (be-slice->int sig64 32 64 0))
+        ((r/Ok ok) ok)
+        ((r/Err _) nil))))
+
+  ;; Hash msg with SHA-256 and verify a 64-byte raw (r32 || s32) ECDSA P-256 signature.
+  (def verify-p256 ((vk P256VerifyKey) (msg str) (sig64 str)) -> bool
+    (verify-p256-digest vk (crypto/sha256 msg) sig64))
+
+  ;; Verify a strictly canonical ASN.1 DER ECDSA P-256 signature over an already-computed hash digest.
+  (def verify-p256-digest-der ((vk P256VerifyKey) (digest str) (der str)) -> bool
+    (match (der-decode-rs der)
+      ((r/Err _) nil)
+      ((r/Ok rs)
+       (match (p256-verify-digest (p256verifykey-pub vk) digest (car rs) (cdr rs))
+         ((r/Ok ok) ok)
+         ((r/Err _) nil)))))
+
+  ;; Hash msg with SHA-256 and verify a strictly canonical ASN.1 DER ECDSA P-256 signature (WebAuthn ES256).
+  (def verify-p256-der ((vk P256VerifyKey) (msg str) (der str)) -> bool
+    (verify-p256-digest-der vk (crypto/sha256 msg) der)))

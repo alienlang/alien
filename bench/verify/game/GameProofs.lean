@@ -638,6 +638,147 @@ theorem gp5_rb_valid_window_rejects_excess_horizon :
     game_rollback_rb_valid_window_p_typed 10 11 = false := by
   decide
 
+-- ===========================================================================
+-- G-P6: 3D Perspective Projection, Near-Plane & Budget Safety (lib/game/math3d_guard.aln)
+-- ===========================================================================
+
+theorem gp6_m3g_frustum_positive :
+    0 < game_math3d_guard_m3g_near_mm_typed ∧
+    game_math3d_guard_m3g_near_mm_typed < game_math3d_guard_m3g_far_mm_typed ∧
+    game_math3d_guard_m3g_max_tris_typed = 1024 := by
+  decide
+
+theorem gp6_m3g_z_visible_positive_denom (z : Int)
+    (hz0 : -10000000 ≤ z) (hz1 : z ≤ 10000000)
+    (hvis : game_math3d_guard_m3g_z_visible_p_typed z = true) :
+    500 ≤ z ∧ z ≤ 120000 := by
+  unfold game_math3d_guard_m3g_z_visible_p_typed at hvis
+  rw [wrap_id z (by omega) (by omega), wrap_id 500 (by decide) (by decide),
+      wrap_id 120000 (by decide) (by decide)] at hvis
+  simp only [Bool.and_eq_true, decide_eq_true_eq] at hvis
+  omega
+
+theorem gp6_m3g_z_visible_rejects_behind_camera :
+    game_math3d_guard_m3g_z_visible_p_typed (-5000) = false ∧
+    game_math3d_guard_m3g_z_visible_p_typed 0 = false ∧
+    game_math3d_guard_m3g_z_visible_p_typed 499 = false ∧
+    game_math3d_guard_m3g_z_visible_p_typed 120001 = false := by
+  decide
+
+theorem gp6_m3g_clamp_focal_bounds (f : Int)
+    (hf0 : -10000000 ≤ f) (hf1 : f ≤ 10000000) :
+    120000 ≤ game_math3d_guard_m3g_clamp_focal_mm_typed f ∧
+    game_math3d_guard_m3g_clamp_focal_mm_typed f ≤ 420000 := by
+  unfold game_math3d_guard_m3g_clamp_focal_mm_typed
+  rw [wrap_id f (by omega) (by omega), wrap_id 120000 (by decide) (by decide),
+      wrap_id 420000 (by decide) (by decide)]
+  by_cases h1 : f < 120000
+  · simp only [h1, ↓reduceDIte]; omega
+  · simp only [h1, ↓reduceDIte]
+    by_cases h2 : f > 420000
+    · simp only [h2, ↓reduceDIte]; omega
+    · simp only [h2, ↓reduceDIte]; omega
+
+theorem gp6_m3g_clamp_focal_idempotent (f : Int)
+    (hf0 : 120000 ≤ f) (hf1 : f ≤ 420000) :
+    game_math3d_guard_m3g_clamp_focal_mm_typed f = f := by
+  unfold game_math3d_guard_m3g_clamp_focal_mm_typed
+  rw [wrap_id f (by omega) (by omega), wrap_id 120000 (by decide) (by decide),
+      wrap_id 420000 (by decide) (by decide)]
+  have h1 : ¬ (f < 120000) := by omega
+  have h2 : ¬ (f > 420000) := by omega
+  simp only [h1, h2, ↓reduceDIte]
+
+theorem gp6_m3g_clamp_screen_px_bounds (px dim : Int)
+    (hp0 : -1000000 ≤ px) (hp1 : px ≤ 1000000)
+    (hd0 : 1 ≤ dim) (hd1 : dim ≤ 8192) :
+    -(2 * dim) ≤ game_math3d_guard_m3g_clamp_screen_px_typed px dim ∧
+    game_math3d_guard_m3g_clamp_screen_px_typed px dim ≤ 3 * dim := by
+  unfold game_math3d_guard_m3g_clamp_screen_px_typed
+  rw [wrap_id dim (by omega) (by omega), wrap_id 0 (by decide) (by decide)]
+  have hpos : ¬ (dim ≤ 0) := by omega
+  simp only [hpos, ↓reduceDIte]
+  rw [mul_id dim 2 (by omega) (by omega) (by decide) (by decide) (by omega) (by omega),
+      sub_id 0 (dim * 2) (by decide) (by decide) (by omega) (by omega) (by omega) (by omega),
+      mul_id dim 3 (by omega) (by omega) (by decide) (by decide) (by omega) (by omega),
+      wrap_id px (by omega) (by omega),
+      wrap_id (0 - dim * 2) (by omega) (by omega),
+      wrap_id (dim * 3) (by omega) (by omega)]
+  by_cases h1 : px < 0 - dim * 2
+  · simp only [h1, ↓reduceDIte]; omega
+  · simp only [h1, ↓reduceDIte]
+    by_cases h2 : px > dim * 3
+    · simp only [h2, ↓reduceDIte]; omega
+    · simp only [h2, ↓reduceDIte]; omega
+
+theorem gp6_m3g_depth_ordered_implies_visible (zFar zNear : Int)
+    (hf0 : -10000000 ≤ zFar) (hf1 : zFar ≤ 10000000)
+    (hn0 : -10000000 ≤ zNear) (hn1 : zNear ≤ 10000000)
+    (hord : game_math3d_guard_m3g_depth_ordered_p_typed zFar zNear = true) :
+    game_math3d_guard_m3g_z_visible_p_typed zFar = true ∧
+    game_math3d_guard_m3g_z_visible_p_typed zNear = true ∧
+    zNear ≤ zFar := by
+  unfold game_math3d_guard_m3g_depth_ordered_p_typed at hord
+  unfold game_math3d_guard_m3g_z_visible_p_typed
+  rw [wrap_id zFar (by omega) (by omega), wrap_id zNear (by omega) (by omega),
+      wrap_id 500 (by decide) (by decide), wrap_id 120000 (by decide) (by decide)] at hord ⊢
+  simp only [Bool.and_eq_true, decide_eq_true_eq] at hord ⊢
+  omega
+
+theorem gp6_m3g_can_emit_tri_preserves_cap (cnt blen : Int)
+    (hc0 : -10000 ≤ cnt) (hc1 : cnt ≤ 10000)
+    (hb0 : -10000 ≤ blen) (hb1 : blen ≤ 200000)
+    (hok : game_math3d_guard_m3g_can_emit_tri_p_typed cnt blen = true) :
+    cnt + 1 ≤ 1024 ∧ blen + 32 ≤ 131072 := by
+  unfold game_math3d_guard_m3g_can_emit_tri_p_typed at hok
+  rw [wrap_id cnt (by omega) (by omega), wrap_id 0 (by decide) (by decide),
+      wrap_id 1024 (by decide) (by decide), wrap_id blen (by omega) (by omega),
+      wrap_id 40 (by decide) (by decide), wrap_id 131072 (by decide) (by decide),
+      add_id blen 32 (by omega) (by omega) (by decide) (by decide) (by omega) (by omega),
+      wrap_id (blen + 32) (by omega) (by omega)] at hok
+  simp only [Bool.and_eq_true, decide_eq_true_eq] at hok
+  omega
+
+theorem gp6_m3g_fog_q8_bounds (z : Int)
+    (hz0 : -1000000 ≤ z) (hz1 : z ≤ 1000000) :
+    0 ≤ game_math3d_guard_m3g_fog_q8_typed z ∧
+    game_math3d_guard_m3g_fog_q8_typed z ≤ 255 := by
+  unfold game_math3d_guard_m3g_fog_q8_typed
+  rw [wrap_id z (by omega) (by omega), wrap_id 500 (by decide) (by decide),
+      wrap_id 120000 (by decide) (by decide)]
+  by_cases h1 : z ≤ 500
+  · simp only [h1, ↓reduceDIte]; omega
+  · simp only [h1, ↓reduceDIte]
+    by_cases h2 : z ≥ 120000
+    · simp only [h2, ↓reduceDIte]; omega
+    · simp only [h2, ↓reduceDIte]
+      have hsub := sub_id z 500 (by omega) (by omega) (by decide) (by decide) (by omega) (by omega)
+      have hmul := mul_id (z - 500) 255 (by omega) (by omega) (by decide) (by decide) (by omega) (by omega)
+      have hdiv := div_id ((z - 500) * 255) 119500 (by omega) (by omega) (by decide) (by decide)
+      rw [hsub, hmul, hdiv]
+      have hq0 : 0 ≤ (z - 500) * 255 / 119500 := by omega
+      have hq1 : (z - 500) * 255 / 119500 ≤ 255 := by omega
+      rw [wrap_id ((z - 500) * 255 / 119500) (by omega) (by omega),
+          wrap_id 0 (by decide) (by decide), wrap_id 255 (by decide) (by decide)]
+      have hn1 : ¬ ((z - 500) * 255 / 119500 < 0) := by omega
+      have hn2 : ¬ ((z - 500) * 255 / 119500 > 255) := by omega
+      simp only [hn1, hn2, ↓reduceDIte]
+      omega
+
+theorem gp6_m3g_clamp_shade_q8_bounds (s : Int)
+    (hs0 : -100000 ≤ s) (hs1 : s ≤ 100000) :
+    32 ≤ game_math3d_guard_m3g_clamp_shade_q8_typed s ∧
+    game_math3d_guard_m3g_clamp_shade_q8_typed s ≤ 255 := by
+  unfold game_math3d_guard_m3g_clamp_shade_q8_typed
+  rw [wrap_id s (by omega) (by omega), wrap_id 32 (by decide) (by decide),
+      wrap_id 255 (by decide) (by decide)]
+  by_cases h1 : s < 32
+  · simp only [h1, ↓reduceDIte]; omega
+  · simp only [h1, ↓reduceDIte]
+    by_cases h2 : s > 255
+    · simp only [h2, ↓reduceDIte]; omega
+    · simp only [h2, ↓reduceDIte]; omega
+
 end GameProofs
 
 -- ===========================================================================
@@ -683,3 +824,13 @@ end GameProofs
 #print axioms GameProofs.gp5_rb_mispredict_reflexive_false
 #print axioms GameProofs.gp5_rb_ghost_next_idx_bounded
 #print axioms GameProofs.gp5_rb_valid_window_rejects_excess_horizon
+#print axioms GameProofs.gp6_m3g_frustum_positive
+#print axioms GameProofs.gp6_m3g_z_visible_positive_denom
+#print axioms GameProofs.gp6_m3g_z_visible_rejects_behind_camera
+#print axioms GameProofs.gp6_m3g_clamp_focal_bounds
+#print axioms GameProofs.gp6_m3g_clamp_focal_idempotent
+#print axioms GameProofs.gp6_m3g_clamp_screen_px_bounds
+#print axioms GameProofs.gp6_m3g_depth_ordered_implies_visible
+#print axioms GameProofs.gp6_m3g_can_emit_tri_preserves_cap
+#print axioms GameProofs.gp6_m3g_fog_q8_bounds
+#print axioms GameProofs.gp6_m3g_clamp_shade_q8_bounds

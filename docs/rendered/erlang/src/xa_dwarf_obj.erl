@@ -1,6 +1,6 @@
-% [Alien pure view (erlang) | 69 fns, 0 structs | 5 effectful]
+% [Alien pure view (erlang) | 72 fns, 0 structs | 5 effectful]
 -module(alien_mod).
--export([xa_dwo_rd/3, xa_dwo_rd_loop/4, xa_dwo_cstr_at/2, xa_dwo_shdr/3, xa_dwo_shdrs/5, xa_dwo_sec_data/2, xa_dwo_sec_names/4, xa_dwo_layout_ok_p/2, xa_dwo_syms/4, xa_dwo_code_labels/2, xa_dwo_fid_names/3, xa_dwo_sym_names/2, xa_dwo_dies/4, xa_dwo_cu_info/6, xa_dwo_line_rows/5, xa_dwo_line/3, xa_dwo_aranges/3, xa_dwo_aranges_rel/3, xa_dwo_frame_rel/2, xa_dwo_bytes/1, xa_dwo_debug_sections/6, xa_dwo_zero/2, xa_dwo_field_map/2, xa_dwo_zero_loop/5, xa_dwo_rel_runs/1, xa_dwo_sym_index/1, xa_dwo_target_sym/1, xa_dwo_rela/3, xa_dwo_shift_rela/3, xa_dwo_new_name/2, xa_dwo_symtab/5, xa_dwo_symtab_rest/7, xa_dwo_rec_map/2, xa_dwo_keep/3, xa_dwo_sections/8, xa_dwo_assemble/2, xa_dwo_set_nth/5, xa_dw_patch_ehdr_n/4, xa_dwarf_obj_add/2, xa_dwo_add_checked/4, xa_dwo_m_layout_ok_p/1, xa_dwo_m_nlists/6, xa_dwo_m_rel1/1, xa_dwo_m_bundle_syms/5, xa_dwo_m_symtab_lmap/2, xa_dwo_m_dies/5, xa_dwo_m_cu_info/7, xa_dwo_m_line_rows/6, xa_dwo_m_line/4, xa_dwo_m_ranges/5, xa_dwo_m_aranges/4, xa_dwo_m_aranges_tuples/5, xa_dwo_m_frame_rels/3, xa_dwo_m_debug_sections/7, xa_dwo_m_sym_name_set/2, xa_dwo_m_rename_map/7, xa_dwo_m_shift_bss_syms/3, xa_dwo_m_drop/2, xa_dwo_m_syms_to_list/4, xa_dwo_m_enc_rel/1, xa_dwo_m_header/10, xa_dwo_m_push_sects/2, xa_dwo_m_assemble/3, xa_dwarf_obj_macho_add/3, xa_dwarf_obj_cli_dbg/1, xa_dwo_apple_target_p/1, xa_dwarf_obj_cli_opt/3, xa_dwarf_obj_add_file/2, xa_dwarf_obj_cli_post/2]).
+-export([xa_dwo_rd/3, xa_dwo_rd_loop/4, xa_dwo_cstr_at/2, xa_dwo_shdr/3, xa_dwo_shdrs/5, xa_dwo_sec_data/2, xa_dwo_sec_names/4, xa_dwo_layout_ok_p/2, xa_dwo_syms/4, xa_dwo_code_labels/2, xa_dwo_fid_names/3, xa_dwo_sym_names/2, xa_dwo_dies_pm/6, xa_dwo_dies/4, xa_dwo_cu_info_pm/7, xa_dwo_cu_info/6, xa_dwo_line_rows/5, xa_dwo_line/3, xa_dwo_aranges/3, xa_dwo_aranges_rel/3, xa_dwo_frame_rel/2, xa_dwo_bytes/1, xa_dwo_debug_sections/6, xa_dwo_zero/2, xa_dwo_field_map/2, xa_dwo_zero_loop/5, xa_dwo_rel_runs/1, xa_dwo_sym_index/1, xa_dwo_target_sym/1, xa_dwo_rela/3, xa_dwo_shift_rela/3, xa_dwo_new_name/2, xa_dwo_symtab/5, xa_dwo_symtab_rest/7, xa_dwo_rec_map/2, xa_dwo_keep/3, xa_dwo_sections/8, xa_dwo_assemble/2, xa_dwo_set_nth/5, xa_dw_patch_ehdr_n/4, xa_dwarf_obj_add/2, xa_dwo_add_checked/4, xa_dwo_m_layout_ok_p/1, xa_dwo_m_nlists/6, xa_dwo_m_rel1/1, xa_dwo_m_bundle_syms/5, xa_dwo_m_symtab_lmap/2, xa_dwo_m_dies/5, xa_dwo_m_cu_info/7, xa_dwo_m_line_rows/6, xa_dwo_m_line/4, xa_dwo_m_ranges/5, xa_dwo_m_aranges/4, xa_dwo_m_aranges_tuples/5, xa_dwo_m_frame_rels/3, xa_dwo_m_debug_sections/7, xa_dwo_m_sym_name_set/2, xa_dwo_m_rename_map/7, xa_dwo_m_shift_bss_syms/3, xa_dwo_m_drop/2, xa_dwo_m_syms_to_list/4, xa_dwo_m_enc_rel/1, xa_dwo_m_header/10, xa_dwo_m_push_sects/2, xa_dwo_m_assemble/3, xa_dwarf_obj_macho_add/3, xa_dwarf_obj_cli_dbg/1, xa_dwo_apple_target_p/1, xa_dwarf_obj_cli_opt/3, xa_dwarf_obj_add_file/2, xa_dwarf_obj_cli_post/2]).
 
 %% Unsigned little-endian integer of `n` bytes at `off`.
 xa_dwo_rd(B, Off, N) ->
@@ -160,29 +160,59 @@ xa_dwo_sym_names(Syms, Acc) ->
         false -> xa_dwo_sym_names(al_cdr(Syms), al_cons(al_at(al_car(Syms), 0), Acc))
     end.
 
-%% Subprogram DIEs of the records from DIE offset `pos`: `(bytes-list . relocs)` with a `.text` relocation on every
-%% low_pc.
-xa_dwo_dies(Fs, Pos, Parts, Rel) ->
+%% Collect section-relative (logical type 10, target `'loc`) relocs for abbrev-5 formal parameter DIEs from `pos`.
+% local
+xa_dwo_param_rels(Ps, Pos, Acc) ->
+    case (Ps =:= nil orelse Ps =:= []) of
+        true -> Acc;
+        false ->
+            P = al_car(Ps),
+            Nlen = al_len(al_car(P)),
+            LocOff = al_cdr(P),
+            case (LocOff =:= nil orelse LocOff =:= []) of
+                true -> xa_dwo_param_rels(al_cdr(Ps), al_wrap((Pos + al_wrap((Nlen + 6)))), Acc);
+                false ->
+                    xa_dwo_param_rels(
+                        al_cdr(Ps),
+                        al_wrap((Pos + al_wrap((Nlen + 10)))),
+                        al_cons([al_wrap((Pos + al_wrap((Nlen + 6)))), 10, loc, LocOff], Acc)
+                    )
+            end
+    end.
+
+%% Subprogram DIEs of the records from DIE offset `pos` with optional parameter map `pm` and base type offset `ty`:
+%% returns `(bytes-list . relocs)` with a `.text` relocation on every low_pc and `.debug_loc` relocs on parameters.
+xa_dwo_dies_pm(Fs, Pm, Ty, Pos, Parts, Rel) ->
     case (Fs =:= nil orelse Fs =:= []) of
         true -> al_cons(lists:reverse(Parts), Rel);
         false ->
             F = al_car(Fs),
-            Die = xa_dw_subprogram_die(F),
+            Ps = case (al_truthy(Pm) andalso (al_at(F, 5) > 0)) of
+                true -> maps:get(al_at(F, 0), Pm, nil);
+                false -> nil
+            end,
+            Die = case (Ps =:= nil orelse Ps =:= []) of
+                true -> xa_dw_subprogram_die(F);
+                false -> xa_dw_subprogram_die_params(F, Ps, Ty)
+            end,
             Lp = al_wrap((al_wrap((2 + al_len(al_at(F, 2)))) + case (al_at(F, 5) > 0) of
     true -> al_wrap((al_len(xa_dw_uleb(al_at(F, 4))) + al_len(xa_dw_uleb(al_at(F, 5)))));
     false -> 0
 end)),
-            xa_dwo_dies(
-                al_cdr(Fs),
-                al_wrap((Pos + al_len(Die))),
-                al_cons(Die, Parts),
-                al_cons([al_wrap((Pos + Lp)), 1, text, al_at(F, 0)], Rel)
-            )
+            Rel1 = al_cons([al_wrap((Pos + Lp)), 1, text, al_at(F, 0)], Rel),
+            Rel2 = case (Ps =:= nil orelse Ps =:= []) of
+                true -> Rel1;
+                false -> xa_dwo_param_rels(Ps, al_wrap((Pos + al_wrap((Lp + 12)))), Rel1)
+            end,
+            xa_dwo_dies_pm(al_cdr(Fs), Pm, Ty, al_wrap((Pos + al_len(Die))), al_cons(Die, Parts), Rel2)
     end.
 
-%% One compile unit at `.debug_info` offset `base`: `(bytes . relocs)`, with relocations for the abbreviation offset,
-%% the CU base address, the range list and the line program.
-xa_dwo_cu_info(Fs, Name, CompDir, RangesOff, LineOff, Base) ->
+%% Subprogram DIEs of the records from DIE offset `pos` without parameter children: `(bytes-list . relocs)`.
+xa_dwo_dies(Fs, Pos, Parts, Rel) ->
+    xa_dwo_dies_pm(Fs, nil, 0, Pos, Parts, Rel).
+
+%% One compile unit at `.debug_info` offset `base` with optional parameter map `pm`: `(bytes . relocs)`.
+xa_dwo_cu_info_pm(Fs, Name, CompDir, RangesOff, LineOff, Base, Pm) ->
     Pre = xa_dw_join(
         [
             xa_dw_u8(1),
@@ -194,8 +224,29 @@ xa_dwo_cu_info(Fs, Name, CompDir, RangesOff, LineOff, Base) ->
     ),
     Lowpc = al_wrap((al_wrap((Base + 11)) + al_len(Pre))),
     Cu = xa_dw_join([Pre, xa_dw_u64(0), xa_dw_u32(RangesOff), xa_dw_u32(LineOff)]),
-    Dies = xa_dwo_dies(Fs, al_wrap((al_wrap((Base + 11)) + al_len(Cu))), nil, nil),
-    Body = xa_dw_join(al_cons(Cu, (al_car(Dies) ++ [xa_dw_u8(0)]))),
+    HasPm = ((not (Pm =:= nil orelse Pm =:= [])) andalso (not al_null(maps:keys(Pm)))),
+    Ty = al_wrap((11 + al_len(Cu))),
+    Bt = case al_truthy(HasPm) of
+        true -> xa_dw_base_type_die();
+        false -> ""
+    end,
+    Dies = xa_dwo_dies_pm(
+        Fs,
+        case al_truthy(HasPm) of
+            true -> Pm;
+            false -> nil
+        end,
+        Ty,
+        al_wrap((al_wrap((Base + 11)) + al_wrap((al_len(Cu) + al_len(Bt))))),
+        nil,
+        nil
+    ),
+    Body = xa_dw_join(
+        al_cons(Cu, case al_truthy(HasPm) of
+            true -> al_cons(Bt, (al_car(Dies) ++ [xa_dw_u8(0)]));
+            false -> (al_car(Dies) ++ [xa_dw_u8(0)])
+        end)
+    ),
     Hdr = xa_dw_join([xa_dw_u16(4), xa_dw_u32(0), xa_dw_u8(8)]),
     al_cons(xa_dw_join([xa_dw_u32(al_wrap((al_len(Hdr) + al_len(Body)))), Hdr, Body]), ([
     [al_wrap((Base + 6)), 10, abbrev, 0],
@@ -203,6 +254,10 @@ xa_dwo_cu_info(Fs, Name, CompDir, RangesOff, LineOff, Base) ->
     [al_wrap((Lowpc + 8)), 10, ranges, RangesOff],
     [al_wrap((Lowpc + 12)), 10, line, LineOff]
 ] ++ al_cdr(Dies))).
+
+%% One compile unit at `.debug_info` offset `base` without parameter DIEs: `(bytes . relocs)`.
+xa_dwo_cu_info(Fs, Name, CompDir, RangesOff, LineOff, Base) ->
+    xa_dwo_cu_info_pm(Fs, Name, CompDir, RangesOff, LineOff, Base, nil).
 
 %% Line-program rows with relocations: like `xa-dw-line-rows`, tracking the byte position `pos` so every sequence
 %% start's address operand gets a `.text` relocation. Returns `(reversed-parts . relocs)`.

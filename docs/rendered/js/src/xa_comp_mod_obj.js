@@ -1,4 +1,4 @@
-// [Alien pure view (js) | 192 fns, 0 structs | 18 effectful]
+// [Alien pure view (js) | 193 fns, 0 structs | 19 effectful]
 // integer model: every Alien integer is a BigInt (123n; exact, arbitrary precision); f64 values are Numbers;
 // mixing the two throws TypeError as in Alien. String(x) prints an integer without the n suffix.
 // Alien semantics helpers used below
@@ -450,7 +450,7 @@ function xaObjPickEntryLbl(fnLblMap) {
  * builds re-check each peepholed function, since the post-emission check inside the backend precedes the peephole.
  */
 // local
-function xaObjX64CompileFnsTdLoop(funcs, fnLblMap, dataMap, cmod, raTgt, td, checkP, nogc, nhrCtx, fpre, acc) {
+function xaObjX64CompileFnsTdLoop(funcs, fnLblMap, dataMap, cmod, raTgt, td, checkP, nogc, nhrCtx, fpre, qsP, acc) {
   if ((funcs === null)) {
     return cons(cmod, reverse(acc));
   } else {
@@ -476,12 +476,15 @@ function xaObjX64CompileFnsTdLoop(funcs, fnLblMap, dataMap, cmod, raTgt, td, che
       throw new Error(tail(res));
     } else {
       const pl = tail(res);
-      const ir = xaPeepholeForMod(nth(0n, pl), nth(1n, pl));
-      const e = (al_truthy(checkP) ? xaBeX64FinalIrErr(xaAirFnName(head(funcs)), ir, nth(2n, pl)) : null);
+      const newMod = nth(1n, pl);
+      const ir0 = xaPeepholeForMod(nth(0n, pl), newMod);
+      const e = (al_truthy(checkP) ? xaBeX64FinalIrErr(xaAirFnName(head(funcs)), ir0, nth(2n, pl)) : null);
+      const qsl = (al_truthy(qsP) ? xaQsNewLbls(xaCmodXcmquos(newMod), xaCmodXcmquos(cmod), newMod, null) : null);
+      const ir = ((qsl === null) ? ir0 : xaQsRewriteIr(ir0, qsl, null));
       if (al_truthy(e)) {
         throw new Error(e);
       } else {
-        return xaObjX64CompileFnsTdLoop(tail(funcs), fnLblMap, dataMap, xaCmodUpd(nth(1n, pl), _code, null), raTgt, td, checkP, nogc, nhrCtx, fpre, cons(ir, acc));
+        return xaObjX64CompileFnsTdLoop(tail(funcs), fnLblMap, dataMap, xaCmodUpd(newMod, _code, null), raTgt, td, checkP, nogc, nhrCtx, fpre, qsP, cons(ir, acc));
       }
     }
   }
@@ -494,12 +497,17 @@ function xaObjX64CompileFnsTd(funcs, fnLblMap, dataMap, cmod, raTgt, td, acc) {
 
 /** Compile x86-64 user functions with optional backend IR checks. */
 function xaObjX64CompileFnsTdIr(funcs, fnLblMap, dataMap, cmod, raTgt, td, checkP, acc) {
-  return xaObjX64CompileFnsTdLoop(funcs, xaBeX64FpxLabelMap(fnLblMap), dataMap, cmod, raTgt, td, checkP, xaBeX64ComputeNogcFns(funcs), xaBeX64MkNhrCtx(funcs, raTgt), null, acc);
+  const qsP = (
+    (!(td === null))
+      ? (al_truthy(xaTgtCoffP(td)) ? al_bool((!al_truthy(xaCmodSandboxP(cmod)))) : null)
+      : null
+  );
+  return xaObjX64CompileFnsTdLoop(funcs, xaBeX64FpxLabelMap(fnLblMap), dataMap, cmod, raTgt, td, checkP, xaBeX64ComputeNogcFns(funcs), xaBeX64MkNhrCtx(funcs, raTgt), null, qsP, acc);
 }
 
 /** Runtime object bodies inherit checked whole-runtime FP feature preconditions from the template shards. */
 function xaObjX64CompileRtTd(funcs, fnLblMap, dataMap, cmod, raTgt, td) {
-  return xaObjX64CompileFnsTdLoop(funcs, fnLblMap, dataMap, cmod, raTgt, td, null, xaBeX64ComputeNogcFns(funcs), xaBeX64MkNhrCtx(funcs, raTgt), xaBeX64FpxUserTable(), null);
+  return xaObjX64CompileFnsTdLoop(funcs, fnLblMap, dataMap, cmod, raTgt, td, null, xaBeX64ComputeNogcFns(funcs), xaBeX64MkNhrCtx(funcs, raTgt), xaBeX64FpxUserTable(), null, null);
 }
 
 /** Compile a list of AIR-L functions to x86-64 peepholed IR lists, threading cmod. */
@@ -553,12 +561,10 @@ function xaObjX64EpiR15(acc) {
   return xaAsm(acc, movRm(14n, 5n, -24n), movRm(3n, 5n, -16n), movRr(4n, 5n), pop(5n), ret());
 }
 
-/** Emit x86-64 xa_init_program IR list for relocatable object builds with optional tc-r15 2-root mode. */
-function xaObjX64InitProgramIrOpts(cmod, topFn, tcR15P) {
+/** Emit x86-64 xa_init_program IR over explicit emission-ordered quotes `rquos` for relocatable object builds. */
+function xaObjX64InitProgramIrFor(qmod0, rquos, topFn, tcR15P) {
   const initregs = (al_truthy(tcR15P) ? [3n, 14n] : [3n, 14n, 15n]);
   const ctx0 = makeXaFnctx("", "", null, null, 0n, 0n, null, null, null, null, null, initregs, 0n, null);
-  const qmod0 = xaCmodUpd(cmod, _code, null, _cold, null);
-  const rquos = reverse(xaCmodXcmquos(qmod0));
   const rq = xaInitQuotesLoop(rquos, ctx0, qmod0);
   const ctx2 = head(rq);
   const qmod1 = tail(rq);
@@ -579,6 +585,12 @@ function xaObjX64InitProgramIrOpts(cmod, topFn, tcR15P) {
   const buf_7 = (al_truthy(tcR15P) ? xaObjX64EpiR15(head(tpr)) : xaRtEpiOnto(head(tpr)));
   const opt = xaPeepholeForMod(reverse(buf_7), smod2b);
   return cons(xaCmodUpd(smod2b, _code, null), opt);
+}
+
+/** Emit x86-64 xa_init_program IR list for relocatable object builds with optional tc-r15 2-root mode. */
+function xaObjX64InitProgramIrOpts(cmod, topFn, tcR15P) {
+  const qmod0 = xaCmodUpd(cmod, _code, null, _cold, null);
+  return xaObjX64InitProgramIrFor(qmod0, reverse(xaCmodXcmquos(qmod0)), topFn, tcR15P);
 }
 
 /** Emit x86-64 xa_init_program IR list for relocatable object builds, returning (cmod . ir-list). */
@@ -1672,6 +1684,7 @@ function xaObjFinishX64Tmpl(cmod0, topFn, libP, libPfx, exps, exts, tgtDesc, raT
 }
 
 /** Emit x86-64 relocatable ELF64 or PE/COFF .obj bytes from prepared cmod, user lmod, and target options. */
+/** @caps (!fs-ro !try) */
 function xaObjFinishX64(cmod0, lmod, topFn, fnLblMap, dataMap, libP, libPfx, exps, exts, tgtDesc, nurseryBytes, checkP) {
   const tcR15P = ((!(tgtDesc === null)) ? xaTgtTcR15P(tgtDesc) : null);
   const win64P = ((!(tgtDesc === null)) ? xaTgtWin64AbiP(tgtDesc) : null);
@@ -1732,11 +1745,19 @@ function xaObjFinishX64(cmod0, lmod, topFn, fnLblMap, dataMap, libP, libPfx, exp
     const rr = xaObjX64CompileRtTd(head(pswap), rtLblMap, rtDm, cmod2, raTgt, tgtDesc);
     const cmod3 = head(rr);
     const rtIrs = tail(rr);
-    const ipr = xaObjX64InitProgramIrOpts(cmod3, topFn, tcR15P);
-    const modf = head(ipr);
-    const initIr = tail(ipr);
+    const ipr = (
+      ((!(tgtDesc === null)) && al_truthy(xaTgtCoffP(tgtDesc)))
+        ? xaObjCoffInitProgramIrQs(cmod3, topFn, tcR15P)
+        : (() => {
+          const p = xaObjX64InitProgramIrOpts(cmod3, topFn, tcR15P);
+          return [head(p), tail(p), null];
+        })()
+    );
+    const modf = nth(0n, ipr);
+    const initIr = nth(1n, ipr);
+    const qsData = nth(2n, ipr);
     const bcloRefs = xaAirM4bMergeBclos(bcloRefs1, xaAirRtCollectBcloRefs(null, modf));
-    const udata0 = xaBuildUserDataPooled(modf);
+    const udata0 = xaAirM4bUserDataQs(modf, qsData);
     const udata = (al_truthy(saP) ? xaAppendFast(udata0, xaObjX64SaAnchorData()) : udata0);
     const preRefs = (() => {
       const __th_1 = xaObjX64CollectRefLbls(udata, new Map());
@@ -1792,9 +1813,9 @@ function xaObjFinishX64(cmod0, lmod, topFn, fnLblMap, dataMap, libP, libPfx, exp
     );
     const rtPal0 = xaAirM4bRtDataPalFor(tgtDesc);
     const rtPal = (al_truthy(usesJitP) ? rtPal0 : xaObjX64ShakePalData(rtPal0, liveLbls, null, null, null));
-    const rtSplit = xaRtBssSplit(xaAppendFast(rtBase, rtPal), 0n, 49n);
+    const rtSplit = xaRtBssSplit(xaAppendFast(xaAppendFast(rtBase, rtPal), udata), 0n, 49n);
     const rtBssLabels = tail(tail(rtSplit));
-    const ndata = xaNormInsts(xaAppendFast(head(rtSplit), udata));
+    const ndata = xaNormInsts(head(rtSplit));
     const watch = xaObjStrSetLoop((al_truthy(libP) ? xaFfiLifecycleNames(libPfx) : ["main"]), xaObjStrSetLoop(xaObjExportCSyms(exps, null), new Map()));
     const _dup = xaObjX64CheckDupLabels(ndata, watch, xaObjX64CheckDupLabels(ncode, watch, new Map()));
     const defM = (() => {
@@ -1818,7 +1839,13 @@ function xaObjFinishX64(cmod0, lmod, topFn, fnLblMap, dataMap, libP, libPfx, exp
     ];
     const bundle = xaEmitX64ObjBundleOpts(ncode, ndata, head(tail(rtSplit)), gdefs, extSyms, bopts);
     if (((!(tgtDesc === null)) && al_truthy(xaTgtCoffP(tgtDesc)))) {
-      return xaObjCoffEmit(bundle);
+      const dbg = ((xaListLen(tgtDesc) > 8n) ? nth(8n, tgtDesc) : null);
+      if ((dbg === null)) {
+        return xaObjCoffEmit(bundle);
+      } else {
+        const tt = xaCmodTyptbl(cmod0);
+        return xaObjCoffEmitDbg(bundle, dbg, xaCmodXcmfuns(cmod0), (pairp(tt) ? head(tt) : null));
+      }
     } else {
       return xaObjElfEmit(bundle);
     }
@@ -3017,7 +3044,8 @@ function xaCompileAirObjCli() {
       : true
   );
   const adbg = (
-    (al_truthy(xaTgtAppleP(td0)) && (!((opts.get("debug-comp-dir") ?? null) === null)))
+    ((al_truthy(xaTgtAppleP(td0)) || al_truthy(xaTgtCoffP(td0))) &&
+      (!((opts.get("debug-comp-dir") ?? null) === null)))
       ? xaDwarfObjCliDbg(opts)
       : null
   );
@@ -3042,7 +3070,11 @@ function xaCompileAirObjCli() {
   );
   const nurseryBytes = xaObjMainNurseryBytesTd(gcsz, td);
   xaCompileAirObjOptsIrFpc(xaObjReadFormsLoop(paths, null), td, outObj, libP, libPfx, hdr, modmap, minos, sdk, caps, shk, o2, contracts, tcMode, nurseryBytes, (opts.get("eval-host") ?? null), (opts.get("verify-ir") ?? null), (opts.get("fp-contract") ?? null));
-  return xaDwarfObjCliPost(opts, outObj);
+  if (al_truthy(xaTgtCoffP(td0))) {
+    return 0n;
+  } else {
+    return xaDwarfObjCliPost(opts, outObj);
+  }
 }
 
 /**

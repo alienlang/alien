@@ -259,11 +259,15 @@
                  (ir/XSelect (ir/TMask) (ir/XVar "act_p")
                              (ir/XFCmp (ir/FLt) f32 (ir/XVar "rho_n") (ir/XFBin (ir/FMul) f32 (kf32 0.72) (ir/XVar "rho_d")))
                              (ir/XICmp (ir/IEqI) i32 (ki32 0) (ki32 1))))
-        ;; Freeze main once converged (`sm_em0 < 0.25 * sm_mic0`) whenever mic jumps above `3 * e_yh` (syllabic trough DT).
+        ;; Freeze main once adapted (`sm_yh0 > 1e-5` or `sm_em0 < 0.25 * sm_mic0`) whenever mic jumps above
+        ;; `3 * e_yh` (sustained & syllabic-trough double-talk; shadow handles echo-path shifts via `copy_s2m`).
+        (ir/SLet "adapted_p" (ir/TMask)
+                 (ir/XSelect (ir/TMask) (ir/XFCmp (ir/FLt) f32 (kf32 1.0e-5) (ir/XVar "sm_yh0"))
+                             (ir/XICmp (ir/IEqI) i32 (ki32 1) (ki32 1))
+                             (ir/XFCmp (ir/FLt) f32 (ir/XVar "sm_em0") (ir/XFBin (ir/FMul) f32 (kf32 0.25) (ir/XVar "sm_mic0")))))
         (ir/SLet "dt_trough" (ir/TMask)
                  (ir/XSelect (ir/TMask) (ir/XFCmp (ir/FLt) f32 (kf32 1.0e-5) (ir/XVar "e_mic"))
-                             (ir/XSelect (ir/TMask)
-                                         (ir/XFCmp (ir/FLt) f32 (ir/XVar "sm_em0") (ir/XFBin (ir/FMul) f32 (kf32 0.25) (ir/XVar "sm_mic0")))
+                             (ir/XSelect (ir/TMask) (ir/XVar "adapted_p")
                                          (ir/XFCmp (ir/FLt) f32 (ir/XFBin (ir/FMul) f32 (kf32 3.0) (ir/XVar "e_yh")) (ir/XVar "e_mic"))
                                          (ir/XICmp (ir/IEqI) i32 (ki32 0) (ki32 1)))
                              (ir/XICmp (ir/IEqI) i32 (ki32 0) (ki32 1))))

@@ -1,4 +1,4 @@
-// [Alien pure view (rust) | 69 fns, 0 structs | 5 effectful]
+// [Alien pure view (rust) | 72 fns, 0 structs | 5 effectful]
 // Alien semantics helpers used below
 // al_truthy(v): false only for nil (0, "", empty vec are true); al_or(a, f): first non-nil
 // al_eq(a, b): identity (numbers by value); al_equal: structural; al_at(v, i): string -> byte, i < 0 counts from the end
@@ -171,26 +171,54 @@ pub fn xa_dwo_sym_names(syms: Val, acc: Val) -> Val {
     }
 }
 
-/// Subprogram DIEs of the records from DIE offset `pos`: `(bytes-list . relocs)` with a `.text` relocation on every
-/// low_pc.
-pub fn xa_dwo_dies(fs: Val, pos: Val, parts: Val, rel: Val) -> Val {
+/// Collect section-relative (logical type 10, target `'loc`) relocs for abbrev-5 formal parameter DIEs from `pos`.
+// local
+fn xa_dwo_param_rels(ps: Val, pos: Val, acc: Val) -> Val {
+    if ps.is_none() {
+        acc
+    } else {
+        let p = head(ps);
+        let nlen = head(p).len();
+        let loc_off = tail(p);
+        if loc_off.is_none() {
+            xa_dwo_param_rels(tail(ps), al_wrap((pos + al_wrap((nlen + 6)))), acc)
+        } else {
+            xa_dwo_param_rels(tail(ps), al_wrap((pos + al_wrap((nlen + 10)))), cons(vec![al_wrap((pos + al_wrap((nlen + 6)))), 10, sym("loc"), loc_off], acc))
+        }
+    }
+}
+
+/// Subprogram DIEs of the records from DIE offset `pos` with optional parameter map `pm` and base type offset `ty`:
+/// returns `(bytes-list . relocs)` with a `.text` relocation on every low_pc and `.debug_loc` relocs on parameters.
+pub fn xa_dwo_dies_pm(fs: Val, pm: Val, ty: Val, pos: Val, parts: Val, rel: Val) -> Val {
     if fs.is_none() {
         cons(reverse(parts), rel)
     } else {
         let f = head(fs);
-        let die = xa_dw_subprogram_die(f);
+        let ps = (if (al_truthy(&(pm)) && (al_at(f, 5) > 0)) { pm.get(al_at(f, 0)) } else { None });
+        let die = (if ps.is_none() { xa_dw_subprogram_die(f) } else { xa_dw_subprogram_die_params(f, ps, ty) });
         let lp = al_wrap((al_wrap((2 + (al_at(f, 2)).len())) + if (al_at(f, 5) > 0) {
             al_wrap(((xa_dw_uleb(al_at(f, 4))).len() + (xa_dw_uleb(al_at(f, 5))).len()))
         } else {
             0
         }));
-        xa_dwo_dies(tail(fs), al_wrap((pos + die.len())), cons(die, parts), cons(vec![al_wrap((pos + lp)), 1, sym("text"), al_at(f, 0)], rel))
+        let rel1 = cons(vec![al_wrap((pos + lp)), 1, sym("text"), al_at(f, 0)], rel);
+        let rel2 = if ps.is_none() {
+            rel1
+        } else {
+            xa_dwo_param_rels(ps, al_wrap((pos + al_wrap((lp + 12)))), rel1)
+        };
+        xa_dwo_dies_pm(tail(fs), pm, ty, al_wrap((pos + die.len())), cons(die, parts), rel2)
     }
 }
 
-/// One compile unit at `.debug_info` offset `base`: `(bytes . relocs)`, with relocations for the abbreviation offset,
-/// the CU base address, the range list and the line program.
-pub fn xa_dwo_cu_info(fs: Val, name: Val, comp_dir: Val, ranges_off: Val, line_off: Val, base: Val) -> Val {
+/// Subprogram DIEs of the records from DIE offset `pos` without parameter children: `(bytes-list . relocs)`.
+pub fn xa_dwo_dies(fs: Val, pos: Val, parts: Val, rel: Val) -> Val {
+    xa_dwo_dies_pm(fs, None, 0, pos, parts, rel)
+}
+
+/// One compile unit at `.debug_info` offset `base` with optional parameter map `pm`: `(bytes . relocs)`.
+pub fn xa_dwo_cu_info_pm(fs: Val, name: Val, comp_dir: Val, ranges_off: Val, line_off: Val, base: Val, pm: Val) -> Val {
     let pre = xa_dw_join(
         vec![
             xa_dw_u8(1),
@@ -202,8 +230,20 @@ pub fn xa_dwo_cu_info(fs: Val, name: Val, comp_dir: Val, ranges_off: Val, line_o
     );
     let lowpc = al_wrap((al_wrap((base + 11)) + pre.len()));
     let cu = xa_dw_join(vec![pre, xa_dw_u64(0), xa_dw_u32(ranges_off), xa_dw_u32(line_off)]);
-    let dies = xa_dwo_dies(fs, al_wrap((al_wrap((base + 11)) + cu.len())), None, None);
-    let body = xa_dw_join(cons(cu, append(head(dies), vec![xa_dw_u8(0)])));
+    let has_pm = ((!pm.is_none()) && (!map_keys(pm).is_none()));
+    let ty = al_wrap((11 + cu.len()));
+    let bt = (if al_truthy(&(has_pm)) { xa_dw_base_type_die() } else { "" });
+    let dies = xa_dwo_dies_pm(fs, (if al_truthy(&(has_pm)) { pm } else { None }), ty, al_wrap((al_wrap((base + 11)) + al_wrap((cu.len() + bt.len())))), None, None);
+    let body = xa_dw_join(
+        cons(
+            cu,
+            if al_truthy(&(has_pm)) {
+                cons(bt, append(head(dies), vec![xa_dw_u8(0)]))
+            } else {
+                append(head(dies), vec![xa_dw_u8(0)])
+            }
+        )
+    );
     let hdr = xa_dw_join(vec![xa_dw_u16(4), xa_dw_u32(0), xa_dw_u8(8)]);
     cons(
         xa_dw_join(vec![xa_dw_u32(al_wrap((hdr.len() + body.len()))), hdr, body]),
@@ -217,6 +257,11 @@ pub fn xa_dwo_cu_info(fs: Val, name: Val, comp_dir: Val, ranges_off: Val, line_o
             tail(dies)
         )
     )
+}
+
+/// One compile unit at `.debug_info` offset `base` without parameter DIEs: `(bytes . relocs)`.
+pub fn xa_dwo_cu_info(fs: Val, name: Val, comp_dir: Val, ranges_off: Val, line_off: Val, base: Val) -> Val {
+    xa_dwo_cu_info_pm(fs, name, comp_dir, ranges_off, line_off, base, None)
 }
 
 /// Line-program rows with relocations: like `xa-dw-line-rows`, tracking the byte position `pos` so every sequence

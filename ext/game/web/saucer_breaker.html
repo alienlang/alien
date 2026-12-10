@@ -109,7 +109,6 @@
     ];
 
     const canvas = document.getElementById('game-canvas');
-    const ctx = canvas.getContext('2d', { alpha: false });
     const fatalBanner = document.getElementById('fatal-banner');
     const fatalMsg = document.getElementById('fatal-msg');
     const wasmPill = document.getElementById('wasm-pill');
@@ -246,7 +245,6 @@
       const dpr = Math.min(3, window.devicePixelRatio || 1);
       canvas.width = Math.round(360 * dpr);
       canvas.height = Math.round(640 * dpr);
-      ctx.setTransform(dpr, 0, 0, dpr, 0, 0);
     }
     resizeCanvas();
     window.addEventListener('resize', resizeCanvas);

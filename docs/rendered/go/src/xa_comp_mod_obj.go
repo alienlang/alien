@@ -1,4 +1,4 @@
-// [Alien pure view (go) | 192 fns, 0 structs | 18 effectful]
+// [Alien pure view (go) | 193 fns, 0 structs | 19 effectful]
 package alien
 
 // Alien semantics helpers used below
@@ -553,7 +553,7 @@ func xaObjPickEntryLbl(fnLblMap any) any {
 // Compile a list of AIR-L functions to x86-64 peepholed IR lists for target descriptor td, threading cmod; checked
 // builds re-check each peepholed function, since the post-emission check inside the backend precedes the peephole.
 // local
-func xaObjX64CompileFnsTdLoop(funcs any, fnLblMap any, dataMap any, cmod any, raTgt any, td any, checkP any, nogc any, nhrCtx any, fpre any, acc any) any {
+func xaObjX64CompileFnsTdLoop(funcs any, fnLblMap any, dataMap any, cmod any, raTgt any, td any, checkP any, nogc any, nhrCtx any, fpre any, qsP any, acc any) any {
 	if (funcs == nil) {
 		return alCons(cmod, reverse(acc))
 	} else {
@@ -592,8 +592,11 @@ func xaObjX64CompileFnsTdLoop(funcs any, fnLblMap any, dataMap any, cmod any, ra
 			panic(alTail(res))
 		} else {
 			pl := alTail(res)
-			ir := xaPeepholeForMod(nth(0, pl), nth(1, pl))
-			e := func() any { if alTruthy(checkP) { return xaBeX64FinalIrErr(xaAirFnName(alHead(funcs)), ir, nth(2, pl)) }; return nil }()
+			newMod := nth(1, pl)
+			ir0 := xaPeepholeForMod(nth(0, pl), newMod)
+			e := func() any { if alTruthy(checkP) { return xaBeX64FinalIrErr(xaAirFnName(alHead(funcs)), ir0, nth(2, pl)) }; return nil }()
+			qsl := func() any { if alTruthy(qsP) { return xaQsNewLbls(xaCmodXcmquos(newMod), xaCmodXcmquos(cmod), newMod, nil) }; return nil }()
+			ir := func() any { if (qsl == nil) { return ir0 }; return xaQsRewriteIr(ir0, qsl, nil) }()
 			if alTruthy(e) {
 				panic(e)
 			} else {
@@ -601,13 +604,14 @@ func xaObjX64CompileFnsTdLoop(funcs any, fnLblMap any, dataMap any, cmod any, ra
 					alTail(funcs),
 					fnLblMap,
 					dataMap,
-					xaCmodUpd(nth(1, pl), _code, nil),
+					xaCmodUpd(newMod, _code, nil),
 					raTgt,
 					td,
 					checkP,
 					nogc,
 					nhrCtx,
 					fpre,
+					qsP,
 					alCons(ir, acc),
 				)
 			}
@@ -622,6 +626,12 @@ func xaObjX64CompileFnsTd(funcs any, fnLblMap any, dataMap any, cmod any, raTgt 
 
 // Compile x86-64 user functions with optional backend IR checks.
 func xaObjX64CompileFnsTdIr(funcs any, fnLblMap any, dataMap any, cmod any, raTgt any, td any, checkP any, acc any) any {
+	qsP := alAnd(
+		(!(td == nil)),
+		func() any {
+			return alAnd(xaTgtCoffP(td), func() any { return (!alTruthy(xaCmodSandboxP(cmod))) })
+		},
+	)
 	return xaObjX64CompileFnsTdLoop(
 		funcs,
 		xaBeX64FpxLabelMap(fnLblMap),
@@ -633,6 +643,7 @@ func xaObjX64CompileFnsTdIr(funcs any, fnLblMap any, dataMap any, cmod any, raTg
 		xaBeX64ComputeNogcFns(funcs),
 		xaBeX64MkNhrCtx(funcs, raTgt),
 		nil,
+		qsP,
 		acc,
 	)
 }
@@ -650,6 +661,7 @@ func xaObjX64CompileRtTd(funcs any, fnLblMap any, dataMap any, cmod any, raTgt a
 		xaBeX64ComputeNogcFns(funcs),
 		xaBeX64MkNhrCtx(funcs, raTgt),
 		xaBeX64FpxUserTable(),
+		nil,
 		nil,
 	)
 }
@@ -703,12 +715,10 @@ func xaObjX64EpiR15(acc any) any {
 	return xaAsm(acc, movRm(14, 5, -24), movRm(3, 5, -16), movRr(4, 5), pop(5), ret())
 }
 
-// Emit x86-64 xa_init_program IR list for relocatable object builds with optional tc-r15 2-root mode.
-func xaObjX64InitProgramIrOpts(cmod any, topFn any, tcR15P any) any {
+// Emit x86-64 xa_init_program IR over explicit emission-ordered quotes `rquos` for relocatable object builds.
+func xaObjX64InitProgramIrFor(qmod0 any, rquos any, topFn any, tcR15P any) any {
 	initregs := func() any { if alTruthy(tcR15P) { return []any{3, 14} }; return []any{3, 14, 15} }()
 	ctx0 := makeXaFnctx("", "", nil, nil, 0, 0, nil, nil, nil, nil, nil, initregs, 0, nil)
-	qmod0 := xaCmodUpd(cmod, _code, nil, _cold, nil)
-	rquos := reverse(xaCmodXcmquos(qmod0))
 	rq := xaInitQuotesLoop(rquos, ctx0, qmod0)
 	ctx2 := alHead(rq)
 	qmod1 := alTail(rq)
@@ -729,6 +739,12 @@ func xaObjX64InitProgramIrOpts(cmod any, topFn any, tcR15P any) any {
 	buf_7 := func() any { if alTruthy(tcR15P) { return xaObjX64EpiR15(alHead(tpr)) }; return xaRtEpiOnto(alHead(tpr)) }()
 	opt := xaPeepholeForMod(reverse(buf_7), smod2b)
 	return alCons(xaCmodUpd(smod2b, _code, nil), opt)
+}
+
+// Emit x86-64 xa_init_program IR list for relocatable object builds with optional tc-r15 2-root mode.
+func xaObjX64InitProgramIrOpts(cmod any, topFn any, tcR15P any) any {
+	qmod0 := xaCmodUpd(cmod, _code, nil, _cold, nil)
+	return xaObjX64InitProgramIrFor(qmod0, reverse(xaCmodXcmquos(qmod0)), topFn, tcR15P)
 }
 
 // Emit x86-64 xa_init_program IR list for relocatable object builds, returning (cmod . ir-list).
@@ -2015,6 +2031,7 @@ func xaObjFinishX64Tmpl(cmod0 any, topFn any, libP any, libPfx any, exps any, ex
 }
 
 // Emit x86-64 relocatable ELF64 or PE/COFF .obj bytes from prepared cmod, user lmod, and target options.
+// !caps: (!fs-ro !try)
 func xaObjFinishX64(cmod0 any, lmod any, topFn any, fnLblMap any, dataMap any, libP any, libPfx any, exps any, exts any, tgtDesc any, nurseryBytes any, checkP any) any {
 	tcR15P := alAnd((!(tgtDesc == nil)), func() any { return xaTgtTcR15P(tgtDesc) })
 	win64P := alAnd((!(tgtDesc == nil)), func() any { return xaTgtWin64AbiP(tgtDesc) })
@@ -2109,11 +2126,19 @@ func xaObjFinishX64(cmod0 any, lmod any, topFn any, fnLblMap any, dataMap any, l
 		rr := xaObjX64CompileRtTd(alHead(pswap), rtLblMap, rtDm, cmod2, raTgt, tgtDesc)
 		cmod3 := alHead(rr)
 		rtIrs := alTail(rr)
-		ipr := xaObjX64InitProgramIrOpts(cmod3, topFn, tcR15P)
-		modf := alHead(ipr)
-		initIr := alTail(ipr)
+		ipr := func() any {
+			if ((!(tgtDesc == nil)) && alTruthy(xaTgtCoffP(tgtDesc))) {
+				return xaObjCoffInitProgramIrQs(cmod3, topFn, tcR15P)
+			} else {
+				p := xaObjX64InitProgramIrOpts(cmod3, topFn, tcR15P)
+				return []any{alHead(p), alTail(p), nil}
+			}
+		}()
+		modf := nth(0, ipr)
+		initIr := nth(1, ipr)
+		qsData := nth(2, ipr)
 		bcloRefs := xaAirM4bMergeBclos(bcloRefs1, xaAirRtCollectBcloRefs(nil, modf))
-		udata0 := xaBuildUserDataPooled(modf)
+		udata0 := xaAirM4bUserDataQs(modf, qsData)
 		udata := func() any { if alTruthy(saP) { return xaAppendFast(udata0, xaObjX64SaAnchorData()) }; return udata0 }()
 		preRefs := func() any {
 			__th_1 := xaObjX64CollectRefLbls(udata, map[any]any{})
@@ -2168,9 +2193,9 @@ func xaObjFinishX64(cmod0 any, lmod any, topFn any, fnLblMap any, dataMap any, l
 		rtBase := func() any { if alTruthy(usesJitP) { return xaAirM4bRtDataOpts(bcloRefs, nil) }; return xaAirM4bRtDataShaken(bcloRefs, nil, liveLbls) }()
 		rtPal0 := xaAirM4bRtDataPalFor(tgtDesc)
 		rtPal := func() any { if alTruthy(usesJitP) { return rtPal0 }; return xaObjX64ShakePalData(rtPal0, liveLbls, nil, nil, nil) }()
-		rtSplit := xaRtBssSplit(xaAppendFast(rtBase, rtPal), 0, 49)
+		rtSplit := xaRtBssSplit(xaAppendFast(xaAppendFast(rtBase, rtPal), udata), 0, 49)
 		rtBssLabels := alTail(alTail(rtSplit))
-		ndata := xaNormInsts(xaAppendFast(alHead(rtSplit), udata))
+		ndata := xaNormInsts(alHead(rtSplit))
 		watch := xaObjStrSetLoop(
 			func() any { if alTruthy(libP) { return xaFfiLifecycleNames(libPfx) }; return []any{"main"} }(),
 			xaObjStrSetLoop(xaObjExportCSyms(exps, nil), map[any]any{}),
@@ -2197,7 +2222,18 @@ func xaObjFinishX64(cmod0 any, lmod any, topFn any, fnLblMap any, dataMap any, l
 		}
 		bundle := xaEmitX64ObjBundleOpts(ncode, ndata, alHead(alTail(rtSplit)), gdefs, extSyms, bopts)
 		if ((!(tgtDesc == nil)) && alTruthy(xaTgtCoffP(tgtDesc))) {
-			return xaObjCoffEmit(bundle)
+			dbg := func() any { if (xaListLen(tgtDesc) > 8) { return nth(8, tgtDesc) }; return nil }()
+			if (dbg == nil) {
+				return xaObjCoffEmit(bundle)
+			} else {
+				tt := xaCmodTyptbl(cmod0)
+				return xaObjCoffEmitDbg(
+					bundle,
+					dbg,
+					xaCmodXcmfuns(cmod0),
+					func() any { if pairp(tt) { return alHead(tt) }; return nil }(),
+				)
+			}
 		} else {
 			return xaObjElfEmit(bundle)
 		}
@@ -3638,7 +3674,14 @@ func xaCompileAirObjCli() any {
 			return true
 		}
 	}()
-	adbg := func() any { if (alTruthy(xaTgtAppleP(td0)) && (!(alGet(opts, "debug-comp-dir") == nil))) { return xaDwarfObjCliDbg(opts) }; return nil }()
+	adbg := func() any {
+		if ((alTruthy(xaTgtAppleP(td0)) || alTruthy(xaTgtCoffP(td0))) &&
+			(!(alGet(opts, "debug-comp-dir") == nil))) {
+			return xaDwarfObjCliDbg(opts)
+		} else {
+			return nil
+		}
+	}()
 	td := func() any {
 		if (!(wo == nil)) {
 			return xaAppendFast(td0, []any{wo})
@@ -3681,7 +3724,11 @@ func xaCompileAirObjCli() any {
 		alGet(opts, "verify-ir"),
 		alGet(opts, "fp-contract"),
 	)
-	return xaDwarfObjCliPost(opts, outObj)
+	if alTruthy(xaTgtCoffP(td0)) {
+		return 0
+	} else {
+		return xaDwarfObjCliPost(opts, outObj)
+	}
 }
 
 // Lowercase names of the functions an embedded-stdlib form list defines (the `(__xa_std_begin)` region that

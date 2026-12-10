@@ -41,7 +41,7 @@ Explore the Alien Stack at a glance: click any pillar icon or link below to jump
     <td valign="middle">
       <strong><a href="#2-machine-learning-alien-ml">2. Machine Learning (Alien-ML)</a></strong> (<a href="docs/ML-GUIDE.md">Guide</a> · <a href="https://alienlang.github.io/alien/playground/">Live Playground</a>)<br>
       • A unified ML stack with pure autodiff, direct PTX GPU kernels, and LLM serving.<br>
-      • Up to <strong>4.18x</strong> PyTorch on A100 Llama-3, <strong>1.49x</strong> 8xA100 70B TP8, <strong>4.69x-6.49x</strong> faster live 70B &amp; <strong>3.71x-4.36x</strong> faster 235B MoE cold start vs vLLM/SGLang, <strong>352</strong> Lean proofs.
+      • Up to <strong>4.18x</strong> PyTorch on A100 Llama-3, <strong>695x-14,590x</strong> faster graph compilation vs <code>torch.compile</code>, <strong>1.49x</strong> 8xA100 70B TP8, <strong>4.69x-6.49x</strong> faster live 70B &amp; <strong>3.71x-4.36x</strong> faster 235B MoE cold start vs vLLM/SGLang, <strong>352</strong> Lean proofs.
     </td>
   </tr>
   <tr>
@@ -109,7 +109,7 @@ Explore the Alien Stack at a glance: click any pillar icon or link below to jump
       <a href="#9-browser-alienbrowser"><picture><source media="(prefers-color-scheme: dark)" srcset="docs/assets/alien-browser-icon-dark.svg"><source media="(prefers-color-scheme: light)" srcset="docs/assets/alien-browser-icon.svg"><img src="docs/assets/alien-browser-icon.svg" alt="9. Browser (AlienBrowser)" width="48" height="48"></picture></a>
     </td>
     <td valign="middle">
-      <strong><a href="#9-browser-alienbrowser">9. Browser (AlienBrowser)</a></strong> (<a href="docs/ALIEN-BROWSER-GUIDE.md">Guide</a> · <a href="https://alienlang.github.io/alien/browser/">Live Wasm Demo</a>)<br>
+      <strong><a href="#9-browser-alienbrowser">9. Browser (AlienBrowser)</a></strong> (<a href="docs/ALIEN-BROWSER-GUIDE.md">Guide</a> · <a href="https://alienlang.github.io/alien/browser/">Live Wasm Demo</a> · <a href="docs/assets/alien-browser-showcase.gif">Live GIF</a>)<br>
       • An early-stage capability-isolated browser aiming to be the fastest, most secure browser.<br>
       • <strong>98 us</strong> 720p render (2.27x C11, 16.6x V8), <strong>191 us</strong> cold load (<strong>3.3x</strong> faster cold TTFR than Apple WebKit on M4 Pro), <strong>507 KiB</strong> cold Wasm32, <strong>683</strong> public Lean proofs.
     </td>
@@ -298,6 +298,11 @@ export function debitSafe(balance: bigint, spend: bigint): bigint {
   - **3.05x-218.22x** faster GPU GBDT training (oblivious, leaf-wise `48.2 ms/tree` at 5M rows, and `T=4/8` multi-task) and **11.60x-73.60x** faster 100-tree inference ([oblivious](bench/ml/results_a100_gbdt_oblivious.json) · [leaf-wise](bench/ml/results_a100_gbdt_hist_leafwise.json) · [multi-task](bench/ml/results_a100_gbdt_multitask.json))
   - **11.5x-22.7x** faster Whisper Large v3, **1.13x-1.77x** Qwen3-VL ViT, and **1.07x-1.20x** Flux.1-Schnell ([results](bench/ml/results_a100_multimodal_oss.json))
   - Fused RecSys (`HSTU`, `EmbeddingBag`, `MMoE`, `DCN-V2`), tabular (`PLE`/`Flash-NODE`), `QKV+RoPE`, `SwiGLU`, `AdamW`, FP8 quant, and norm kernels beat PyTorch 2.8 Manual CUDAGraph by **1.2x-15.7x** ([all kernel benchmarks](docs/benchmarks.md#55-multi-gpu-70b-live-serving-rl-speculative-decoding-sparse-moe-ep4ep8--multimodal-scorecards))
+- **Graph compilation & cold-start speed vs PyTorch `torch.compile`:**
+  - **14,590x** faster fused RMSNorm+GELU graph compile (**0.117 ms** vs PyTorch `torch.compile` `1,711 ms`, `29 -> 1` fused launch; [results](bench/ml/results.json))
+  - **695x** faster first cold graph plan (**0.086 ms** vs PyTorch `59.6 ms`) and **1,686x** faster median graph plan (**0.031 ms** vs `52.8 ms`; **2,438x-2,500x** faster than `jax.jit` `71.9-73.0 ms` and **31.8x-50.6x** faster than ONNX Runtime `0.94-1.48 ms`, [CPU framework results](bench/ml/results_cpu_oss_frameworks.json))
+  - **3.17x** faster A100 500-step real-corpus `BF16` training from cold start (`llama-6L-105M`: **6.90 s** total vs PyTorch `21.88 s`, where `torch.compile` warmup alone takes `10.37 s`; [results](bench/ml/results_msl_real_weights_convergence_oss.json))
+  - **4.69x-6.49x** faster live 4xA100 70B cold start (**19.3 s** vs vLLM `90.6 s` / SGLang `125.5 s`) and **3.71x-4.36x** faster 235B MoE cold start (**43.9 s** vs `163.1-191.7 s`)
 - **CPU LLM serving & training:**
   - **1.07x-2.70x** faster single-stream Llama-3 serving than PyTorch (**70.0 tok/s** `Q4_G32`)
   - **1.08x-4.27x** faster GGUF inference than `llama.cpp` at roughly half the RAM
@@ -515,22 +520,22 @@ fun view(s: State): Any? {
 
 ## 4. Games (AlienGames)
 
-**AlienGames (`lib/game/`, 22 modules; `ext/game/`)** is a pure, deterministic 2D & 3D game SDK for WebAssembly, iOS, and Android with zero external toolchains, WebGL2 HDR bloom, synthesized audio, rollback netcode, and sub-frame live code mutation.
+**AlienGames (`lib/game/`, 23 modules; `ext/game/`)** is a pure, deterministic 2D & 3D game SDK for WebAssembly, iOS, and Android with zero external toolchains, unified WebGL2 HDR bloom, off-thread `AudioWorklet` synthesis, zero-server rollback P2P netcode, and sub-frame live code mutation.
 
 - **Zero-import Wasm32 performance & footprint ([benchmarks](docs/benchmarks.md#stack-charts-nvidia-a100-gpu-aliendb-alienweb--aliendw), [raw JSON](bench/games/results.json)):**
-  - **13.33 ms** (`44.45 us/tick`, min `11.76 ms`) across `6,512` entities x 300 ticks in Node V8 (**1.12x** faster than Go Wasm `14.91 ms`; `0.98x` vs JS `Float64Array` `13.13 ms`)
-  - **28.4 KiB** gz9 benchmark kernel (**20.5x** smaller than Go Wasm `583.2 KiB`) and **67.9-98.6 KiB** gz9 across 7 live 2D & 3D arcade titles (*Plasma Rift* 2D, *Hyperion 3D*, *Saucer Breaker*, *Nebula Drop*, *Swarm of Gliese*, *Kepler Dash*, *Titan Defense*)
-  - **102.57 us/tick** on 200-circle pairwise collision (`162x` under 60 Hz budget; JS and Go lead due to per-write Wasm vector checks)
-- **In-browser live coding, native mobile hosts & verification:**
-  - **2.14 ms** p50 live `.aln` -> audited Wasm 1.0 mid-gameplay hot-reload (`0.22 ms` compile, `100%` within `16.67 ms`) via a **44.4 KiB** gz9 zero-import in-browser compiler with shareable `?agmp=` live-mod & `?replay=` Ghost Racing links
-  - Unified WebGL2 HDR-bloom + 3D-triangle renderer (`8.7 KiB` gz9), lazy `audio_rt` 64-voice synth (`4.2 KiB` gz9), signed remote `AGMP1` AI Dungeon Master streaming, and native arm64 iOS (`UIKit`/Metal) & Android (`JNI`) hosts
-  - **40** public (**47** total) `0 sorry` Lean 4 proofs over extracted fixed-timestep, framing, fuel-metering, snapshot-commit, and rollback-netcode kernels ([proofs](bench/verify/game/GameProofs.lean))
+  - **14.02 ms** (`46.73 us/tick`, min `12.97 ms`) across `6,512` entities x 300 ticks in Bun JSC (**#1, 1.08x** faster than JS `Float64Array` `15.14 ms`, **1.61x** faster than Go Wasm `22.56 ms`; Node V8 `16.50 ms` / `0.95x` vs JS)
+  - **26.1 KiB** gz9 benchmark kernel (**22.36x** smaller than Go Wasm `583.2 KiB`) and **65.3-94.1 KiB** gz9 across 7 live 2D & 3D arcade titles (*Plasma Rift* 2D, *Hyperion 3D*, *Saucer Breaker*, *Nebula Drop*, *Swarm of Gliese*, *Kepler Dash*, *Titan Defense*)
+  - **28.39 ms** (`94.62 us/tick`) on 200-circle pairwise collision in Node V8 (**1.09x** faster than Go Wasm `30.87 ms`, `0.95x` vs JS `27.10 ms`, `176x` under 60 Hz budget)
+- **In-browser live coding, rollback netcode, native mobile hosts & verification:**
+  - **2.82 ms** p50 live `.aln` -> audited Wasm 1.0 mid-gameplay hot-reload (`0.40 ms` compile, `100%` within `16.67 ms`) via a **42.9 KiB** gz9 zero-import in-browser compiler with shareable `?agmp=` live-mod & `?replay=` Ghost Racing links
+  - Unified WebGL2 HDR-bloom + 3D-triangle renderer (`8.7 KiB` gz9), off-thread `AudioWorklet` `audio_rt` 64-voice synth + reactive synthwave (`4.2 KiB` gz9), playable zero-server Rollback P2P Lab, signed remote `AGMP1` AI Dungeon Master streaming, and native arm64 Apple Silicon/iOS (Swift/Metal) & Android (`JNI`) hosts
+  - **50** public (**57** total) `0 sorry` Lean 4 proofs over extracted fixed-timestep, framing, fuel-metering, snapshot-commit, rollback-netcode, and 3D-projection safety kernels ([proofs](bench/verify/game/GameProofs.lean))
 
 ![AlienGames: Live 60 Hz Zero-Import Wasm32 2D & 3D Showcase](docs/assets/alien-games-showcase.gif)
 
 *Live 60 Hz Wasm32 capture (`640x400`, rendered by [`render_showcase_gif.aln`](examples/games/render_showcase_gif.aln)) running Flagship 2D **Plasma Rift** and Flagship 3D **Hyperion 3D** side by side with a live mid-gameplay `AGMP v1` `.aln` hot-reload (`GEN 0 -> GEN 1` in `2.1 ms`, zero state reset, zero Wasm imports).*
 
-**Start here:** **[AlienGames User Guide](docs/ALIEN-GAMES-GUIDE.md)** · **[Play 7 Live 2D & 3D Games](https://alienlang.github.io/alien/games/)** · **[Plasma Rift (2D)](https://alienlang.github.io/alien/games/plasma_rift/)** · **[Hyperion 3D](https://alienlang.github.io/alien/games/hyperion_3d/)** · **[Live Remote Mutator](https://alienlang.github.io/alien/games/live-remote/)** · **[Game Examples](examples/games/)**
+**Start here:** **[AlienGames User Guide](docs/ALIEN-GAMES-GUIDE.md)** · **[Play 7 Live 2D & 3D Games](https://alienlang.github.io/alien/games/)** · **[Plasma Rift (2D)](https://alienlang.github.io/alien/games/plasma_rift/)** · **[Hyperion 3D](https://alienlang.github.io/alien/games/hyperion_3d/)** · **[Rollback P2P Lab](https://alienlang.github.io/alien/games/rollback-lab/)** · **[Live Remote Mutator](https://alienlang.github.io/alien/games/live-remote/)** · **[Game Examples](examples/games/)**
 
 **Alien** (pure fixed-timestep accumulator from [`lib/game/core_step.aln`](lib/game/core_step.aln), extracted into Lean 4):
 
@@ -1049,6 +1054,11 @@ pub fn read_motd(ctx: os::Appctx) -> os::Osprog {
 **AlienBrowser (`lib/browser/`)** is an early-stage, pure-Alien, capability-isolated web and **AML (Alien Markup Language)** browser platform aiming to become the world's fastest, most secure browser.
 It runs across **AlienOS**, native CLI/desktop hosts, **AlienTouch** shared UI, and zero-server `wasm32-web` embedding with zero `!dyn` closures and zero ambient authority.
 
+<p align="center">
+  <img src="docs/assets/alien-browser-showcase.gif" alt="AlienBrowser Obsidian Bioluminescence and Glacial Porcelain live-rendered showcase GIF" width="640"><br>
+  <em>Live-rendered AlienBrowser showcase (Obsidian Bioluminescence dark &amp; Glacial Porcelain light themes, smooth scrolling, real JS-DOM click execution, and Shield Inspector; rendered natively via AlienBrowser's engine with measured render timings in <code>examples/alien_browser/render_showcase_gif.aln</code>).</em>
+</p>
+
 - **End-to-end rendering, cold load & tab isolation ([full benchmarks](bench/browser/README.md)):**
   - **98 us** full-fidelity 720p page render (**10,204 FPS**: **2.27x** C11 `-O3`, **2.85x** Rust `-O3`, **13.5x** Bun JSC, **16.6x** Node V8)
   - **9 us** dirty-tile repaint (**1.22x** faster than flat C11/Rust, **3.33x-23.7x** full-fidelity rivals)
@@ -1127,7 +1137,7 @@ make check        # Full gate: test + examples + formal proof verification
 - **[AlienWeb User Guide](docs/ALIEN-WEB-GUIDE.md):** Native HTTP/1.1, TLS 1.3 + HTTP/2, `ALNR` v1 RPC, `SafeHtml`, WebSockets/SSE, `wasm32` RPC, and live CDC.
 - **[AlienMVC User Guide](docs/ALIEN-MVC-GUIDE.md):** Compile-time MVC (`lib/mvc/`, 58 modules) across Web, AlienTouch, Desktop, and AlienOS (143 Lean proofs).
 - **[AlienTouch Guide](docs/TOUCH.md):** Native iOS UIKit, Android View, and Web/PWA UI (`lib/touch/`), `AMBC v1` hot reload, AOT, and [`AlienPic`](examples/alienpic/README.md).
-- **[AlienAudio DSP Guide](docs/AUDIO-DSP.md):** Zero-alloc real-time audio DSP (`lib/audio_rt/`), freestanding C11, direct AArch64 NEON, Wasm32 SIMD128, and WebRTC-parity voice stack.
+- **[AlienAudio DSP Guide](docs/AUDIO-DSP.md):** Zero-alloc real-time audio DSP (`lib/audio_rt/`), freestanding C11, direct AArch64 NEON, Wasm32 SIMD128, WebRTC-parity voice stack (**7.05x** faster than WebRTC 1.3 AEC3), `217` Lean proofs, [Live DSP Studio](https://alienlang.github.io/alien/audio/), and [Showcase GIF](docs/assets/alien-audio-dsp-showcase.gif).
 - **[AlienGames User Guide](docs/ALIEN-GAMES-GUIDE.md):** Deterministic 2D & 3D Wasm32 & iOS/Android game SDK (`lib/game/`), zero-import `44.4 KiB` gz9 live compiler (`2.14 ms` p50 hot-reload), `20.5x` smaller Wasm than Go, `40` public Lean proofs, and [Live 7-Game Showcase](https://alienlang.github.io/alien/games/).
 - **[AlienBrowser User Guide](docs/ALIEN-BROWSER-GUIDE.md):** Capability-isolated AML & Legacy browser (`lib/browser/`, 77 modules; [Design](docs/ALIEN-BROWSER-DESIGN.md)), CSS 2D Grid/scroll/transforms/filters, Async JS-DOM + `CAP_CANVAS` 2D, OPFS persistence, ADMC v2 3-table Merkle sync, Pike VM RegExp, `507 KiB` cold Wasm32, and 683 Lean proofs.
 - **[Alien-ML User Guide](docs/ML-GUIDE.md):** Pure `nn`/`autograd`, direct PTX 7.x & `deftile` GPU kernels, DDP/FSDP/TP training, quantized serving, and 352 proofs.

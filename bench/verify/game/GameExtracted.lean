@@ -587,4 +587,95 @@ def game_rollback_rb_valid_window_p (__xal_var_cur_45_tick : AVal) (__xal_var_co
 @[simp] def game_rollback_rb_valid_window_p_typed (__xal_var_cur_45_tick : Int) (__xal_var_confirmed_45_tick : Int) : Bool :=
   ((((decide ((aFxWrap __xal_var_cur_45_tick) >= (aFxWrap 0))) && (decide ((aFxWrap __xal_var_confirmed_45_tick) >= (aFxWrap 0)))) && (decide ((aFxWrap __xal_var_confirmed_45_tick) <= (aFxWrap __xal_var_cur_45_tick)))) && (decide ((aFxWrap (aFxSubInt __xal_var_cur_45_tick __xal_var_confirmed_45_tick)) <= (aFxWrap 16))))
 
+/-- Alien type: Int -/
+def game_math3d_guard_m3g_near_mm : AVal :=
+  (aRet61 (AVal.int 500))
+
+def game_math3d_guard_m3g_near_mm_int : Int :=
+  500
+
+@[simp] def game_math3d_guard_m3g_near_mm_typed : Int :=
+  500
+
+/-- Alien type: Int -/
+def game_math3d_guard_m3g_far_mm : AVal :=
+  (aRet61 (AVal.int 120000))
+
+def game_math3d_guard_m3g_far_mm_int : Int :=
+  120000
+
+@[simp] def game_math3d_guard_m3g_far_mm_typed : Int :=
+  120000
+
+/-- Alien type: Int -/
+def game_math3d_guard_m3g_max_tris : AVal :=
+  (aRet61 (AVal.int 1024))
+
+def game_math3d_guard_m3g_max_tris_int : Int :=
+  1024
+
+@[simp] def game_math3d_guard_m3g_max_tris_typed : Int :=
+  1024
+
+/-- Alien type: (z_mm : Int) -> Bool -/
+def game_math3d_guard_m3g_z_visible_p (__xal_var_z_45_mm : AVal) : AVal :=
+  (aGuard (aIn61 __xal_var_z_45_mm) (if aTruth (aFxGe __xal_var_z_45_mm (AVal.int 500)) then (aFxLe __xal_var_z_45_mm (AVal.int 120000)) else AVal.nil))
+
+@[simp] def game_math3d_guard_m3g_z_visible_p_typed (__xal_var_z_45_mm : Int) : Bool :=
+  ((decide ((aFxWrap __xal_var_z_45_mm) >= (aFxWrap 500))) && (decide ((aFxWrap __xal_var_z_45_mm) <= (aFxWrap 120000))))
+
+/-- Alien type: (f_mm : Int) -> Int -/
+def game_math3d_guard_m3g_clamp_focal_mm (__xal_var_f_45_mm : AVal) : AVal :=
+  (aGuard (aIn61 __xal_var_f_45_mm) (aRet61 (if aTruth (aFxLt __xal_var_f_45_mm (AVal.int 120000)) then (AVal.int 120000) else (if aTruth (aFxGt __xal_var_f_45_mm (AVal.int 420000)) then (AVal.int 420000) else __xal_var_f_45_mm))))
+
+def game_math3d_guard_m3g_clamp_focal_mm_int (__xal_var_f_45_mm : Int) : Int :=
+  (if (aFxWrap __xal_var_f_45_mm) < (aFxWrap 120000) then 120000 else (if (aFxWrap __xal_var_f_45_mm) > (aFxWrap 420000) then 420000 else __xal_var_f_45_mm))
+
+@[simp] def game_math3d_guard_m3g_clamp_focal_mm_typed (__xal_var_f_45_mm : Int) : Int :=
+  (if _h : (aFxWrap __xal_var_f_45_mm) < (aFxWrap 120000) then 120000 else (if _h : (aFxWrap __xal_var_f_45_mm) > (aFxWrap 420000) then 420000 else __xal_var_f_45_mm))
+
+/-- Alien type: (px : Int) -> (dim : Int) -> Int -/
+def game_math3d_guard_m3g_clamp_screen_px (__xal_var_px : AVal) (__xal_var_dim : AVal) : AVal :=
+  (aGuard (aIn61 __xal_var_px) (aGuard (aIn61 __xal_var_dim) (aRet61 (if aTruth (aFxLe __xal_var_dim (AVal.int 0)) then (AVal.int 0) else ((fun __xal_var_lo __xal_var_hi => (if aTruth (aFxLt __xal_var_px __xal_var_lo) then __xal_var_lo else (if aTruth (aFxGt __xal_var_px __xal_var_hi) then __xal_var_hi else __xal_var_px))) (aFxSub (AVal.int 0) (aFxMul __xal_var_dim (AVal.int 2))) (aFxMul __xal_var_dim (AVal.int 3)))))))
+
+def game_math3d_guard_m3g_clamp_screen_px_int (__xal_var_px : Int) (__xal_var_dim : Int) : Int :=
+  (if (aFxWrap __xal_var_dim) <= (aFxWrap 0) then 0 else ((fun __xal_var_lo __xal_var_hi => (if (aFxWrap __xal_var_px) < (aFxWrap __xal_var_lo) then __xal_var_lo else (if (aFxWrap __xal_var_px) > (aFxWrap __xal_var_hi) then __xal_var_hi else __xal_var_px))) (aFxSubInt 0 (aFxMulInt __xal_var_dim 2)) (aFxMulInt __xal_var_dim 3)))
+
+@[simp] def game_math3d_guard_m3g_clamp_screen_px_typed (__xal_var_px : Int) (__xal_var_dim : Int) : Int :=
+  (if _h : (aFxWrap __xal_var_dim) <= (aFxWrap 0) then 0 else (let __xal_pb_0 := (aFxSubInt 0 (aFxMulInt __xal_var_dim 2)); (let __xal_pb_1 := (aFxMulInt __xal_var_dim 3); (let __xal_var_lo := __xal_pb_0; (let __xal_var_hi := __xal_pb_1; (if _h : (aFxWrap __xal_var_px) < (aFxWrap __xal_var_lo) then __xal_var_lo else (if _h : (aFxWrap __xal_var_px) > (aFxWrap __xal_var_hi) then __xal_var_hi else __xal_var_px)))))))
+
+/-- Alien type: (z_far_mm : Int) -> (z_near_mm : Int) -> Bool -/
+def game_math3d_guard_m3g_depth_ordered_p (__xal_var_z_45_far_45_mm : AVal) (__xal_var_z_45_near_45_mm : AVal) : AVal :=
+  (aGuard (aIn61 __xal_var_z_45_far_45_mm) (aGuard (aIn61 __xal_var_z_45_near_45_mm) (if aTruth (aFxGe __xal_var_z_45_near_45_mm (AVal.int 500)) then (if aTruth (aFxLe __xal_var_z_45_far_45_mm (AVal.int 120000)) then (aFxGe __xal_var_z_45_far_45_mm __xal_var_z_45_near_45_mm) else AVal.nil) else AVal.nil)))
+
+@[simp] def game_math3d_guard_m3g_depth_ordered_p_typed (__xal_var_z_45_far_45_mm : Int) (__xal_var_z_45_near_45_mm : Int) : Bool :=
+  (((decide ((aFxWrap __xal_var_z_45_near_45_mm) >= (aFxWrap 500))) && (decide ((aFxWrap __xal_var_z_45_far_45_mm) <= (aFxWrap 120000)))) && (decide ((aFxWrap __xal_var_z_45_far_45_mm) >= (aFxWrap __xal_var_z_45_near_45_mm))))
+
+/-- Alien type: (tri_count : Int) -> (byte_len : Int) -> Bool -/
+def game_math3d_guard_m3g_can_emit_tri_p (__xal_var_tri_45_count : AVal) (__xal_var_byte_45_len : AVal) : AVal :=
+  (aGuard (aIn61 __xal_var_tri_45_count) (aGuard (aIn61 __xal_var_byte_45_len) (if aTruth (aFxGe __xal_var_tri_45_count (AVal.int 0)) then (if aTruth (aFxLt __xal_var_tri_45_count (AVal.int 1024)) then (if aTruth (aFxGe __xal_var_byte_45_len (AVal.int 40)) then (aFxLe (aFxAdd __xal_var_byte_45_len (AVal.int 32)) (AVal.int 131072)) else AVal.nil) else AVal.nil) else AVal.nil)))
+
+@[simp] def game_math3d_guard_m3g_can_emit_tri_p_typed (__xal_var_tri_45_count : Int) (__xal_var_byte_45_len : Int) : Bool :=
+  ((((decide ((aFxWrap __xal_var_tri_45_count) >= (aFxWrap 0))) && (decide ((aFxWrap __xal_var_tri_45_count) < (aFxWrap 1024)))) && (decide ((aFxWrap __xal_var_byte_45_len) >= (aFxWrap 40)))) && (decide ((aFxWrap (aFxAddInt __xal_var_byte_45_len 32)) <= (aFxWrap 131072))))
+
+/-- Alien type: (z_mm : Int) -> Int -/
+def game_math3d_guard_m3g_fog_q8 (__xal_var_z_45_mm : AVal) : AVal :=
+  (aGuard (aIn61 __xal_var_z_45_mm) (aRet61 (if aTruth (aFxLe __xal_var_z_45_mm (AVal.int 500)) then (AVal.int 0) else (if aTruth (aFxGe __xal_var_z_45_mm (AVal.int 120000)) then (AVal.int 255) else (let __xal_var_q := (aFxDiv (aFxMul (aFxSub __xal_var_z_45_mm (AVal.int 500)) (AVal.int 255)) (AVal.int 119500)); (if aTruth (aFxLt __xal_var_q (AVal.int 0)) then (AVal.int 0) else (if aTruth (aFxGt __xal_var_q (AVal.int 255)) then (AVal.int 255) else __xal_var_q)))))))
+
+def game_math3d_guard_m3g_fog_q8_int (__xal_var_z_45_mm : Int) : Int :=
+  (if (aFxWrap __xal_var_z_45_mm) <= (aFxWrap 500) then 0 else (if (aFxWrap __xal_var_z_45_mm) >= (aFxWrap 120000) then 255 else (let __xal_var_q := (aFxDivInt (aFxMulInt (aFxSubInt __xal_var_z_45_mm 500) 255) 119500); (if (aFxWrap __xal_var_q) < (aFxWrap 0) then 0 else (if (aFxWrap __xal_var_q) > (aFxWrap 255) then 255 else __xal_var_q)))))
+
+@[simp] def game_math3d_guard_m3g_fog_q8_typed (__xal_var_z_45_mm : Int) : Int :=
+  (if _h : (aFxWrap __xal_var_z_45_mm) <= (aFxWrap 500) then 0 else (if _h : (aFxWrap __xal_var_z_45_mm) >= (aFxWrap 120000) then 255 else (let __xal_var_q := (aFxDivInt (aFxMulInt (aFxSubInt __xal_var_z_45_mm 500) 255) 119500); (if _h : (aFxWrap __xal_var_q) < (aFxWrap 0) then 0 else (if _h : (aFxWrap __xal_var_q) > (aFxWrap 255) then 255 else __xal_var_q)))))
+
+/-- Alien type: (s : Int) -> Int -/
+def game_math3d_guard_m3g_clamp_shade_q8 (__xal_var_s : AVal) : AVal :=
+  (aGuard (aIn61 __xal_var_s) (aRet61 (if aTruth (aFxLt __xal_var_s (AVal.int 32)) then (AVal.int 32) else (if aTruth (aFxGt __xal_var_s (AVal.int 255)) then (AVal.int 255) else __xal_var_s))))
+
+def game_math3d_guard_m3g_clamp_shade_q8_int (__xal_var_s : Int) : Int :=
+  (if (aFxWrap __xal_var_s) < (aFxWrap 32) then 32 else (if (aFxWrap __xal_var_s) > (aFxWrap 255) then 255 else __xal_var_s))
+
+@[simp] def game_math3d_guard_m3g_clamp_shade_q8_typed (__xal_var_s : Int) : Int :=
+  (if _h : (aFxWrap __xal_var_s) < (aFxWrap 32) then 32 else (if _h : (aFxWrap __xal_var_s) > (aFxWrap 255) then 255 else __xal_var_s))
+
 end GameExtracted

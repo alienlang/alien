@@ -1,8 +1,9 @@
 # Debug Info (`alien -g`): DWARF Lines, CFI, Parameters & Symbols
 
 `alien -g` (long form `--debug-info`) makes x86-64 Linux, AArch64 Linux (static ELF, `--out-obj` objects and
-`--link-*` builds) and Apple Silicon Mach-O 64 (`aarch64-apple-darwin`, `aarch64-apple-ios`, `aarch64-apple-ios-sim`
-`--out-obj` objects and `--link-staticlib` archives) debuggable and profilable with standard tools:
+`--link-*` builds), Apple Silicon Mach-O 64 (`aarch64-apple-darwin`, `aarch64-apple-ios`, `aarch64-apple-ios-sim`
+`--out-obj` objects and `--link-staticlib` archives), and Windows x64 PE/COFF (`x86-64-pc-windows-msvc` `--out-obj`
+objects and `--link-staticlib` archives) debuggable and profilable with standard tools:
 `gdb` and `lldb` break on functions and lines, step a function statement by statement with `next`/`step`, show
 parameters with `info args`, and unwind through Alien frames; `addr2line` maps addresses to functions and source lines;
 and `perf report --sort srcline` attributes the samples of a hot loop to the exact source lines inside a large function.
@@ -16,6 +17,7 @@ addr2line -f -e prog 0x429dfb
 perf record ./prog && perf report --sort srcline
 build/alien --file prog.aln --bin prog-a64 -g --target aarch64-linux
 build/alien --file prog.aln --out-obj prog-mac.o -g --target aarch64-apple-darwin
+build/alien --file prog.aln --out-obj prog-win64.obj -g --target x86_64-pc-windows-msvc
 ```
 
 ## Table of Contents
@@ -286,14 +288,26 @@ for Apple Silicon ARM64 Mach-O 64), so object code generation is untouched as we
     `_` per Darwin ABI) whenever that name does not collide with any existing symbol (skipping collisions with `_main`,
     `export-c` globals, libc undefs, or earlier renames) without altering `nsyms`, `LC_DYSYMTAB` partitions, or any
     exported or relocated symbol index.
+- **Windows x64 PE/COFF relocatable objects (`x86-64-pc-windows-msvc`)**:
+  - **Discardable DWARF 4 sections**: keeps `.text`, `.rdata`, `.data`, `.bss`, `.xdata`, and `.pdata` section bytes
+    bit-for-bit identical to non-`-g` builds, appending seven `IMAGE_SCN_MEM_DISCARDABLE` DWARF 4
+    sections (`.debug_abbrev`, `.debug_info`, `.debug_line`, `.debug_ranges`, `.debug_aranges`, `.debug_frame`, and
+    `.debug_loc`) named via COFF `/offset` string-table references.
+  - **COFF AMD64 relocations & parameters**: emits `IMAGE_REL_AMD64_ADDR64` (type `1`) against `.text` for code
+    addresses and `IMAGE_REL_AMD64_SECREL` (type `11`) against target `.debug_*` section symbols for cross-section
+    offsets, with in-place addends, formal parameter DIEs (`DW_TAG_formal_parameter` + `.debug_loc`), and full
+    `llvm-dwarfdump --verify` conformance on `--out-obj -g` and `--link-staticlib -g` builds.
 
 On Linux ELF, `--link-exe`, `--link-shared` and `--link-staticlib` compile through the same object, so the host linker
 carries the debug info into the final binary; gdb, lldb, addr2line and perf work on it as on a static `-g` build. On
 Apple Silicon Mach-O, DWARF debug info lives in the `.o` (or inside a `.a` archive created by `--link-staticlib -g`)
 for `clang`/`ld64`/`dsymutil`/`lldb`; temporary-object `--link-exe`, `--link-shared` and temporary Darwin runs reject
 `-g` with a clear diagnostic instead of silently discarding the `.o` debug info (compile with `--out-obj <path.o> -g`
-and link with `clang` so the `.o` remains on disk for `dsymutil`/`lldb`). Objects carry function-level lines and no
-parameters: statement rows and location lists are static-ELF features ([section 10](#10-scope-limits--next-steps)).
+and link with `clang` so the `.o` remains on disk for `dsymutil`/`lldb`). Similarly, Windows x64 COFF `--link-exe` and
+`--link-shared` reject `-g` with a clear diagnostic instead of silently stripping discardable `.debug_*` sections
+(compile with `--out-obj <path.obj> -g` and link with `lld-link /debug:dwarf`, or use `--link-staticlib <path.lib> -g`).
+Objects carry function-level lines and no parameters on ELF/Mach-O (Windows COFF also emits formal parameters via
+`.debug_loc`): statement rows are static-ELF features ([section 10](#10-scope-limits--next-steps)).
 
 ## 7. Paths & Reproducible Builds (`--debug-prefix-map`)
 
@@ -459,7 +473,8 @@ reports no errors on static `-g` binaries (x86-64 and AArch64, the compiler itse
 - **Covered**: x86-64 and AArch64 Linux static ELF (`-O1`, `-O2`, `--caps`, `--check-contracts`, `--trace`,
   `--no-shake`, `--profile`, `--run`), x86-64 and AArch64 Linux ELF objects and `--link-*` builds, Apple Silicon
   Mach-O 64 `--out-obj` objects and `--link-staticlib` archives (`aarch64-apple-darwin`, `aarch64-apple-ios`,
-  `aarch64-apple-ios-sim`), single files with imports, and manifests.
+  `aarch64-apple-ios-sim`), Windows x64 PE/COFF `--out-obj` objects and `--link-staticlib` archives
+  (`x86-64-pc-windows-msvc`), single files with imports, and manifests.
 - **`--acr` green-actor builds** (x86-64 and AArch64 Linux static ELF, with `-O2`, `--acr-coop`, `--acr-rt-qos`,
   `--caps`, `--check-contracts`): the same sections over the unchanged ACR image. The ACR runtime routines are
   lined to their `src/xa_acr_*.aln` sources, and the green-stack entry trampolines (`rt_acr_ctx_trampoline`,
@@ -473,8 +488,9 @@ reports no errors on static `-g` binaries (x86-64 and AArch64, the compiler itse
   beyond `aln_value`.
 - **Callee-saved CFI** for x86-64 root registers (`rbx`, `r14`, `r15`) and AArch64 callee-saved GPRs (`x19`..`x28`,
   `x29`, `x30`); not yet for the C callee-saved registers the FFI wrappers save ([section 4](#4-cfi-model-for-alien-frames)).
-- **Rejected with a clear message**: `--target` outside Linux ELF (`x86-64-linux`, `aarch64-linux`) and Apple Silicon
-  Mach-O (`aarch64-apple-darwin`, `aarch64-apple-ios`, `aarch64-apple-ios-sim`), temporary-object Apple `--link-exe` /
+- **Rejected with a clear message**: `--target` outside Linux ELF (`x86-64-linux`, `aarch64-linux`), Apple Silicon
+  Mach-O (`aarch64-apple-darwin`, `aarch64-apple-ios`, `aarch64-apple-ios-sim`), and Windows x64 COFF
+  (`x86-64-pc-windows-msvc`), temporary-object Apple `--link-exe` /
   `--link-shared` / Darwin temp-link builds, `--acr` objects, `--xao-cache` / `--auto-xao`, and `-g` in any mode that
   builds nothing (`--render`, `--lean`, `--verify`, `--verify-native`, `--emit-air`, `--fmt`, `--expand-macros`,
   `--jit-aln`, `--compile-daemon`, `--daemon-*`, `--eval-fast`). The `--fast` daemon is skipped (a cold compile serves

@@ -2,6 +2,11 @@
 
 `audio_rt` is Alien's zero-allocation, zero-GC, formally certified real-time audio DSP compiler and runtime library. Audio graphs compile from pure Alien (`lib/audio_rt/`) into deterministic, bounded-work ADSP IR and emit freestanding native artifacts directly across four backends with zero runtime dependencies:
 
+<p align="center">
+  <img src="assets/alien-audio-dsp-showcase.gif" alt="AlienAudio Real-Time DSP Studio Showcase GIF" width="640"><br>
+  <em><a href="https://alienlang.github.io/alien/audio/">Live AudioWorklet DSP Studio</a> showcase (real-time synth, effects, voice chain, and spectrum telemetry; built via <code>examples/audio_rt/studio/render_showcase_gif.aln</code>).</em>
+</p>
+
 - **Direct AArch64 NEON (`audio_rt.emit_a64`)**: freestanding `arm64` Mach-O (macOS 14+, iOS 17+, iOS Simulator 17+) and ELF64 (Android API 29+) relocatable objects with structured linear-scan register allocation (`audio_rt.a64_regalloc`), pure-NEON denormal/NaN guarding, and fail-closed decoded section 6.5/6.6 verification (`audio_rt.a64_audit`).
 - **Direct `wasm32` SIMD128 (`audio_rt.emit_wasm`)**: zero-import WebAssembly SIMD128 modules in both `shared` (`SharedArrayBuffer` atomics) and `unshared` (MessagePort single-grant) AudioWorklet variants with fail-closed decoded verification (`audio_rt.wasm_audit`).
 - **Freestanding C11 (`audio_rt.emit_c11`)**: portable `-ffreestanding -fno-builtin` C11 fallback with `vector_size(16)` SIMD and zero libc calls (`nm -u` = 0 undefined symbols).
@@ -11,7 +16,7 @@
 
 - **Zero heap allocation, zero locks, zero syscalls on the audio thread**: every kernel operates on a single caller-provided, 128-byte aligned, prefaulted slab (`slab_bytes`, `slab_align`). Verified under Linux `LD_PRELOAD` RT interposer (`ext/audio_rt/linux/adsp_rt_interpose.c`), Valgrind memcheck, trap-mode UBSan, ASan+UBSan, and TSan.
 - **Static bounds, alignment, recurrence guards, and work ceilings**: `audio_rt.bounds`, `audio_rt.check`, `audio_rt.guards`, and `audio_rt.work` prove every memory access in bounds, every cyclic float state guarded and denormal-flushed, and every callback strictly bounded by `W_max` IR ops.
-- **Lean 4 formal verification (`make verify-audio-rt`)**: 194 verified Lean 4 theorems (0 `sorry`, 0 `sorryAx`) across `bench/verify/audio_rt/AdspCertificates.lean` (151 shared-model + per-kernel `layout_ok`/`access_in_bounds`/`work_bound` certificates), `bench/verify/audio_rt/AdspHelpers.lean` (16 mechanically extracted `audio_rt.voice_alloc` proofs), and `bench/verify/audio_rt/AdspWave345.lean` (27 frozen-contract transition-system and bounds proofs covering AArch64 register allocation, SIMD FFT/convolution/3-band DCT, Freeverb, u32-wrapping SPSC FIFO, full-duplex callback conservation + bounded xrun drain, and W9 AEC state bounds).
+- **Lean 4 formal verification (`make verify-audio-rt`)**: 217 verified Lean 4 theorems (0 `sorry`, 0 `sorryAx`) across `bench/verify/audio_rt/AdspCertificates.lean` (151 shared-model + per-kernel `layout_ok`/`access_in_bounds`/`work_bound` certificates), `bench/verify/audio_rt/AdspHelpers.lean` (16 mechanically extracted `audio_rt.voice_alloc` proofs), `bench/verify/audio_rt/AdspWave345.lean` (27 frozen-contract transition-system and bounds proofs covering AArch64 register allocation, SIMD FFT/convolution/3-band DCT, Freeverb, u32-wrapping SPSC FIFO, full-duplex callback conservation + bounded xrun drain, and W9 AEC state bounds), and `bench/verify/audio_rt/AdspPhase2.lean` (23 proofs covering whole-step `SFor` interchange and disjoint `KState` indexing, x86-64 AVX2/FMA register allocator / `MXCSR = 0x1F80` / ISA-probe bounds, RNN-VAD 480-pt FFT / LUT / Dense-GRU / cepstral-ring bounds, and binaural HRTF / STFT Phase-Vocoder / 3-band LR4 multiband latency invariants).
 - **Decoded object auditors**: every emitted AArch64 ELF64/Mach-O and `wasm32` binary is decoded and checked fail-closed against a closed opcode allowlist, AAPCS64 frame/register invariants (`x18` untouched, `x29` frame records intact for macOS `SIGPROF` profiling), and interval-dataflow slab bounds before bytes are returned.
 
 ## Built-In Node and Workload Catalog
@@ -78,6 +83,7 @@ build/alien-run --lib-dir lib examples/audio_rt/emit_kernel.aln --kernel w6_comp
   - `W4 1s Stereo Conv`: `37.54 us` Alien C11 (`71.0x` RT) and `34.47 us` in direct `wasm32` SIMD128 (`77.4x` RT); dynamic `KTable` variant runs at `37.22 / 34.33 us` in a `14.4 KB` `.wasm` (`56x` smaller) and `26.5 KB` arm64 Mach-O (`31x` smaller).
   - `W5 Stereo Freeverb`: `3.18 us` Alien C11 (`839x` RT) and `3.24 us` in `6.0 KB` direct `wasm32` (`823x` RT).
   - `W9 AEC 16 kHz`: `8.42 us` Alien C11 (`950.2x` RT) and `14.14 us` in `39.7 KB` direct `wasm32` (`565.9x` RT), achieving `50.84 dB` far-end ERLE and `37.38 dB` double-talk SI-SDR.
+  - `W9 AEC vs WebRTC 1.3 AEC3` (speech-like head-to-head, `bench/audio_rt/bench_aec3.cc`): `11.05 us` vs WebRTC AEC3 `77.93 us/10ms` (**7.05x** faster), achieving `59.17 dB` vs `29.51 dB` speech ERLE and `15.31 dB` vs `10.22 dB` speech double-talk SI-SDR.
 
 ## Running Tests and Verification
 

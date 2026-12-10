@@ -1,4 +1,4 @@
-# [Alien pure view (python) | 217 fns, 0 structs | 21 effectful]
+# [Alien pure view (python) | 218 fns, 0 structs | 21 effectful]
 from __future__ import annotations
 # Alien semantics helpers used below
 class _AlSym:  # an Alien symbol: interned by name, so == / is / case compare symbols by name (never equal to a string)
@@ -256,7 +256,6 @@ def xa_qs_static_quos(rquos, acc):
         return xa_qs_static_quos(tail(rquos), acc)
 
 # Build a map of static quote IDs for O(1) filtering in `xa-qs-eager-quos`.
-# local
 def xa_qs_qid_set(sq, m):
     if (sq is None):
         return m
@@ -460,7 +459,15 @@ def xa_qs_routines_ir():
         pop(3),
         pop(0),
         ascii(popfq),
-        ret(),
+        ret()
+    )
+    return xa_qs_fix_ir(a0)
+
+# Append leaf `xa_qs_fix` IR onto reversed accumulator `a0` and return the combined forward IR list.
+# Unpacks `xqp_all` into `.bss` `xa_qs_cells` and populates `xa_qs_roots` without touching `rsp`/`rbp`/XMM.
+def xa_qs_fix_ir(a0):
+    a1 = xa_asm(
+        a0,
         label("xa_qs_fix"),
         lea_rip(6, "xa_qs_cells"),
         mov_rr(2, 6),
@@ -473,10 +480,10 @@ def xa_qs_routines_ir():
         jcc("e", ".Lxa_qs_roots"),
         mov_mr(2, 0, 11)
     )
-    a1 = xa_qs_fix_field_ir(4, 16, "d", xa_qs_fix_field_ir(0, 8, "a", a0))
+    a2 = xa_qs_fix_field_ir(4, 16, "d", xa_qs_fix_field_ir(0, 8, "a", a1))
     return reverse(
         xa_asm(
-            a1,
+            a2,
             add_ri(7, 8),
             add_ri(2, 24),
             sub_ri(1, 1),

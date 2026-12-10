@@ -335,9 +335,9 @@ xac_air_dbg_args(Opts, Spec) ->
     Full = xac_air_full_prof_args(Opts),
     (al_sub(Full, 0, al_wrap((al_len(Full) - 1))) ++ " " ++ Spec ++ ")").
 
-%% Why `-g` cannot serve these build options (x86-64/AArch64 Linux static ELF/objects and Apple Silicon Mach-O
-%% `--out-obj` / `--link-staticlib`), or nil when it can or was not given. A `--debug-prefix-map` needs `-g` and the
-%% form OLD=NEW with a non-empty OLD.
+%% Why `-g` cannot serve these build options (x86-64/AArch64 Linux static ELF/objects, Apple Silicon Mach-O
+%% `--out-obj` / `--link-staticlib`, and Windows x64 COFF `--out-obj` / `--link-staticlib`), or nil when it can
+%% or was not given. A `--debug-prefix-map` needs `-g` and the form OLD=NEW with a non-empty OLD.
 % -spec xac_debug_info_err(xac_opts()) -> any().
 xac_debug_info_err(Opts) ->
     BadMap = xac_debug_bad_map(maps:get("debug-prefix-map-rev", Opts, nil)),
@@ -350,8 +350,9 @@ xac_debug_info_err(Opts) ->
                 true -> nil;
                 false -> case (al_truthy(xac_non_x64_target_p(Opts)) andalso
                     (not al_truthy(xac_a64_target_p(Opts))) andalso
-                    (not al_truthy(xac_apple_target_p(Opts)))) of
-                    true -> ("-g is not supported for --target " ++ maps:get("target", Opts, nil) ++ " yet (x86-64/AArch64 Linux and Apple Silicon Mach-O only, see docs/DEBUG-INFO.md)");
+                    (not al_truthy(xac_apple_target_p(Opts))) andalso
+                    (not al_truthy(xac_windows_target_p(Opts)))) of
+                    true -> ("-g is not supported for --target " ++ maps:get("target", Opts, nil) ++ " yet (x86-64/AArch64 Linux, Apple Silicon Mach-O, and Windows x64 COFF only, see docs/DEBUG-INFO.md)");
                     false -> case (al_truthy(xac_apple_target_p(Opts)) andalso
                         ((not al_null(maps:get("link-exe", Opts, nil))) orelse
                             (not al_null(maps:get("link-shared", Opts, nil))) orelse
@@ -363,9 +364,17 @@ xac_debug_info_err(Opts) ->
         false -> "temporary linking"
     end
 end ++ " on Apple targets (Mach-O debug info lives in the .o for dsymutil/lldb; use --out-obj <path.o> -g and link with clang, or --link-staticlib <path.a> -g)");
-                        false -> case (al_truthy(maps:get("xao-cache", Opts, nil)) orelse al_truthy(maps:get("auto-xao", Opts, nil))) of
-                            true -> "-g is not supported with --xao-cache or --auto-xao yet";
-                            false -> nil
+                        false -> case (al_truthy(xac_windows_target_p(Opts)) andalso
+                            ((not al_null(maps:get("link-exe", Opts, nil))) orelse
+                                (not al_null(maps:get("link-shared", Opts, nil))))) of
+                            true -> ("-g is not supported with " ++ case (not al_null(maps:get("link-shared", Opts, nil))) of
+    true -> "--link-shared";
+    false -> "--link-exe"
+end ++ " on Windows targets (use --out-obj <path.obj> -g and link with lld-link /debug:dwarf, or --link-staticlib <path.lib> -g)");
+                            false -> case (al_truthy(maps:get("xao-cache", Opts, nil)) orelse al_truthy(maps:get("auto-xao", Opts, nil))) of
+                                true -> "-g is not supported with --xao-cache or --auto-xao yet";
+                                false -> nil
+                            end
                         end
                     end
                 end
