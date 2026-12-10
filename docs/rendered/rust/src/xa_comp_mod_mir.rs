@@ -1770,22 +1770,33 @@ fn xa_m4b_rt_bss_objs(lbls: Val, base: Val, tot: Val, acc: Val) -> Val {
 }
 
 /// Derive the complete static RW (data-objs ...) list in VA coordinates: file-backed runtime+user objects, user BSS
-/// (`xa_bss_base`), and every relocated runtime BSS buffer (e.g. `rt_mmap_tab`).
+/// (`xa_bss_base`), and every relocated runtime and user BSS buffer (e.g. `rt_mmap_tab`, `xa_qs_cells`).
 pub fn xa_m4b_data_objs_from_parts(rtdata: Val, udata: Val, bsssize: Val, datavaddr: Val) -> Val {
     let rt_split = xa_rt_bss_split(rtdata, 0, 49);
+    let u_split = xa_rt_bss_split(udata, 0, 49);
     let prd = xa_pass1_data(head(rt_split), 0, datavaddr, HashMap::new());
     let rtdsz = head(tail(prd));
-    let pud = xa_pass1_data(udata, rtdsz, datavaddr, tail(tail(prd)));
+    let pud = xa_pass1_data(head(u_split), rtdsz, datavaddr, tail(tail(prd)));
     let datasz = head(tail(pud));
     let bssbase = al_wrap((datasz + xa_align8_pad(datasz)));
     let bssend = al_wrap((bssbase + bsssize));
     let rt_bss_size = head(tail(rt_split));
     let rt_bss_base = (if (rt_bss_size == 0) { bssend } else { al_wrap((bssend + xa_align16_pad(bssend))) });
+    let u_bss_size = head(tail(u_split));
+    let u_bss_base = {
+        let e = al_wrap((rt_bss_base + rt_bss_size));
+        if (u_bss_size == 0) {
+            e
+        } else {
+            al_wrap((e + xa_align16_pad(e)))
+        }
+    };
     let __th_1 = xa_m4b_data_objs_walk(head(prd), 0, datavaddr, None, 0, None);
     let __th_2 = xa_m4b_data_objs_walk(head(pud), rtdsz, datavaddr, None, rtdsz, __th_1);
     let __th_3 = cons(vec!["xa_bss_base", al_wrap((datavaddr + bssbase)), bsssize], __th_2);
     let __th_4 = xa_m4b_rt_bss_objs(tail(tail(rt_split)), al_wrap((datavaddr + rt_bss_base)), rt_bss_size, __th_3);
-    reverse(__th_4)
+    let __th_5 = xa_m4b_rt_bss_objs(tail(tail(u_split)), al_wrap((datavaddr + u_bss_base)), u_bss_size, __th_4);
+    reverse(__th_5)
 }
 
 /// Read a little-endian 64-bit unsigned word from byte string `s` at `off`.

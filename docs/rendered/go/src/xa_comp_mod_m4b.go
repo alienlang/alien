@@ -267,6 +267,7 @@ func xaQsSrcWord(lbl any, tag any, st any) any {
 	hit := xaSbGetVal(lbl, alAt(st, 1))
 	if (hit == nil) {
 		idx := alAt(st, 3)
+		_chk := func() any { if (idx >= 536870912) { return func() any { panic("xa-qs-src-word: source table index overflow") }() }; return nil }()
 		st1 := alPut(alPut(alPut(st, 1, xaSbPut(lbl, idx, alAt(st, 1))), 2, alCons(lbl, alAt(st, 2))), 3, alWrap((idx + 1)))
 		return alCons((alWrap(alShl(idx, 3)) | tag), st1)
 	} else {

@@ -179,6 +179,11 @@ export function xaQsSrcWord(lbl: unknown, tag: unknown, st: unknown): unknown {
   const hit = xaSbGetVal(lbl, al_at(st, 1n));
   if ((hit === null)) {
     const idx = al_at(st, 3n);
+    const _chk = (
+      (idx >= 536870912n)
+        ? (() => { throw new Error("xa-qs-src-word: source table index overflow"); })()
+        : null
+    );
     const st1 = mapPut(mapPut(mapPut(st, 1n, xaSbPut(lbl, idx, al_at(st, 1n))), 2n, cons(lbl, al_at(st, 2n))), 3n, al_wrap((idx + 1n)));
     return cons((al_wrap((idx << 3n)) | tag), st1);
   } else {

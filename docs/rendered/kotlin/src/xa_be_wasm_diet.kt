@@ -3802,20 +3802,37 @@ private fun xaBeWasmBparamLoop(ps: Any?, k: Any?, iedges: Any?, sm: Any?, eff: A
     }
 }
 
-// One pass marking block parameters of reachable non-entry blocks whose every incoming edge arg is proven string.
-private fun xaBeWasmBparamPass(blks: Any?, bi: Any?, nb: Any?, reach: Any?, rincs: Any?, eff: Any?, sm: Any?): Any? {
+// One pass marking block parameters of reachable non-entry, non-handler blocks whose every incoming edge carries a proven string.
+private fun xaBeWasmBparamPass(blks: Any?, bi: Any?, nb: Any?, reach: Any?, inCnt: Any?, rincs: Any?, eff: Any?, sm: Any?): Any? {
     if (bi >= nb) {
         return sm
     } else {
         val b = xaAirVBlkAt(blks, bi)
         val bn = xaAirBlkName(b)
         val ps = xaAirBlkParams(b)
-        val iedges = if (bi == 0L || ps == null || reach[bn] == null) null else rincs[bn]
+        val ic = inCnt[bn]
+        val iedges = run {
+            if (bi == 0L ||
+                ps == null ||
+                reach[bn] == null ||
+                ic == null ||
+                xaAirVHasAttrP(xaAirBlkAttrs(b), "handler") != null) {
+                null
+            } else {
+                val es = rincs[bn]
+                if (es != null && xaListLen(es) == ic) {
+                    es
+                } else {
+                    null
+                }
+            }
+        }
         return xaBeWasmBparamPass(
             blks,
             bi + 1L,
             nb,
             reach,
+            inCnt,
             rincs,
             eff,
             if (iedges == null) sm else xaBeWasmBparamLoop(ps, 0L, iedges, sm, eff)
@@ -3824,10 +3841,10 @@ private fun xaBeWasmBparamPass(blks: Any?, bi: Any?, nb: Any?, reach: Any?, rinc
 }
 
 // Propagate string-proven block parameters across reachable blocks to fixed point.
-private fun xaBeWasmBparamStrs(blks: Any?, nb: Any?, reach: Any?, rincs: Any?, eff: Any?, sm: Any?): Any? {
-    val sm1 = xaBeWasmBparamPass(blks, 0L, nb, reach, rincs, eff, sm)
+private fun xaBeWasmBparamStrs(blks: Any?, nb: Any?, reach: Any?, inCnt: Any?, rincs: Any?, eff: Any?, sm: Any?): Any? {
+    val sm1 = xaBeWasmBparamPass(blks, 0L, nb, reach, inCnt, rincs, eff, sm)
     if (sm1.size > sm.size) {
-        return xaBeWasmBparamStrs(blks, nb, reach, rincs, eff, sm1)
+        return xaBeWasmBparamStrs(blks, nb, reach, inCnt, rincs, eff, sm1)
     } else {
         return sm1
     }
@@ -4040,7 +4057,7 @@ private fun xaBeWasmSpecPrintFns(fns: Any?, dm: Any?, acc: Any?): Any? {
                     val rcfg = xaBeWasmBuildReachCfg(blks, 0L, nb, reach, nth(3L, st), emptyMap(), emptyMap(), emptyMap())
                     val sg = xaBeWasmSeedGuards(blks, 0L, nb, entry, reach, nth(0L, rcfg), emptyMap())
                     val eff = xaBeWasmComputeEff(blks, nb, entry, reach, nth(1L, rcfg), sg)
-                    val sm = xaBeWasmBparamStrs(blks, nb, reach, nth(2L, rcfg), eff, nth(0L, st))
+                    val sm = xaBeWasmBparamStrs(blks, nb, reach, nth(0L, rcfg), nth(2L, rcfg), eff, nth(0L, st))
                     xaAirMkFn(
                         xaAirFnName(fn),
                         xaAirFnParams(fn),

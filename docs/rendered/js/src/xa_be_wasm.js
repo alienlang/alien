@@ -3656,6 +3656,9 @@ function xaBeWasmOwnData() {
     [46n, 0n],
     [0n, "rt_wasm_crc32c_tab"],
     [49n, 4096n],
+    [0n, "rt_wasm_sp_nl"],
+    [48n, " \n"],
+    [50n],
     [0n, "rt_wasm_static_str_t"],
     [46n, 6160n],
     [46n, 1n],
@@ -3681,8 +3684,6 @@ function xaBeWasmOwnData() {
     [48n, xaBeWasmMsgOob()],
     [0n, "rt_wasm_msg_stk"],
     [48n, xaBeWasmMsgStk()],
-    [0n, "rt_wasm_sp_nl"],
-    [48n, " \n"],
     [50n],
     [0n, "rt_wasm_image_end"]
   ];
