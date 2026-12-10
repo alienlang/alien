@@ -77,6 +77,7 @@
 (def- x64-leaves () -> (list str)
   (list "rt_aead_hw_probe" "rt_aead_aes128_ecb_hw" "rt_aead_aes128_gcm_hw" "rt_aead_aes256_gcm_hw"
         "rt_aead_chacha20_avx2" "rt_aead_chacha20_avx512" "rt_aead_aes256_gcm_siv_hw"
+        "rt_argon2_fill_block_avx512" "rt_argon2_fill_block_avx2"
         "rt_sha512_hw_probe" "rt_sha512_blocks_hw" "rt_sha512_blocks_avx512"
         "rt_pqc_hw_probe" "rt_keccak1x_hw" "rt_keccak1x_avx512" "rt_keccak1x_absorb_avx512"
         "rt_keccak4x_hw" "rt_ntt_avx2" "rt_pqmul_avx2" "rt_sha256_blocks_shani" "rt_sha1_blocks_shani" "rt_ecc_hw_probe"

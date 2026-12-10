@@ -152,7 +152,85 @@
     (assert-fails "param-salt-17" "bytes-blake2b" (lambda () -> str (bytes-blake2b-param "abc" 32 "" s17 "")))
     (assert-fails "param-pers-17" "bytes-blake2b" (lambda () -> str (bytes-blake2b-param "abc" 32 "" "" p17)))))
 
-;; Run all RFC 7693 BLAKE2b KATs, differential sweeps, parity checks and error checks.
+;; Fill an affine !i32-vec with deterministic non-zero words, returning !i32-vec so callers exercise FBIP paths.
+(def- a2-fill-pat-mut ((v !i32-vec) (i i64) (n i64) (seed i64)) -> !i32-vec
+  (if (fx= i n) v
+    (a2-fill-pat-mut (put v i (fx- (fxmod (fx+ (fx* i 1103515245) seed) 65536) 32768)) (fx+ i 1) n seed)))
+
+;; Fill a fresh immutable i32-vec with deterministic non-zero words for Argon2 fill-block edge tests.
+(def- a2-fill-pat ((n i64) (seed i64)) -> i32-vec
+  (a2-fill-pat-mut (i32-vec-make n 0) 0 n seed))
+
+;; Hash all words of an i32-vec via SHA-256 hex for concise cross-path parity checks.
+(def- a2-vec-hash-loop ((v i32-vec) (i i64) (n i64) (sb !strbuf)) -> str
+  (if (fx= i n) (c/hex-encode (sha256 (strbuf-to-str sb)))
+    (a2-vec-hash-loop v (fx+ i 1) n (strbuf-push-u32! sb (fxand (at v i) 4294967295)))))
+
+;; Verify i32-vec-argon2-fill-block purity, true affine FBIP, aliasing, nil ZERO inputs, closure call, and fail-closed errors.
+(def- check-argon2-fill-block () -> bool !try
+  (let* ((a (a2-fill-pat 512 17))
+         (b (a2-fill-pat 512 91))
+         (a-hash-before (a2-vec-hash-loop a 0 512 (strbuf-new 2048)))
+         ;; Non-affine shared calls preserve original dst untouched while producing valid output.
+         (out-pure (i32-vec-argon2-fill-block a 0 a 0 b 0 0))
+         (out-pure-x (i32-vec-argon2-fill-block a 0 a 0 b 0 1))
+         (out-clo (funcall i32-vec-argon2-fill-block a 0 a 0 b 0 0))
+         ;; True affine !i32-vec FBIP calls (lowered to rt_fbip_i32_vec_argon2_fill_block) for xorp=0, xorp=1, and overlap.
+         ((af0 !i32-vec) (a2-fill-pat-mut (i32-vec-make 512 0) 0 512 17))
+         (fbip0 (i32-vec-argon2-fill-block af0 0 af0 0 b 0 0))
+         ((af1 !i32-vec) (a2-fill-pat-mut (i32-vec-make 512 0) 0 512 17))
+         (fbip1 (i32-vec-argon2-fill-block af1 0 af1 0 b 0 1))
+         ((af-ov !i32-vec) (a2-fill-pat-mut (i32-vec-make 512 0) 0 512 17))
+         (fbip-ov (i32-vec-argon2-fill-block af-ov 1 af-ov 0 af-ov 2 1))
+         ;; Self-alias & partial overlap (dst overlaps prev and ref) + nil ZERO blocks.
+         (ov1 (i32-vec-argon2-fill-block a 1 a 0 a 2 0))
+         (ov2 (i32-vec-argon2-fill-block a 1 a 0 a 2 1))
+         (z-prev (i32-vec-argon2-fill-block a 0 nil 0 b 0 0))
+         (z-ref (i32-vec-argon2-fill-block a 0 b 0 nil 0 0))
+         (z-both (i32-vec-argon2-fill-block a 0 nil 0 nil 0 0))
+         (short (i32-vec-make 255 0)))
+    (check "a2-pure-dst-unchanged" a-hash-before (a2-vec-hash-loop a 0 512 (strbuf-new 2048)))
+    (check "a2-pure-vs-clo" (a2-vec-hash-loop out-pure 0 512 (strbuf-new 2048))
+      (a2-vec-hash-loop out-clo 0 512 (strbuf-new 2048)))
+    (check "a2-pure-vs-fbip0" (a2-vec-hash-loop out-pure 0 512 (strbuf-new 2048))
+      (a2-vec-hash-loop fbip0 0 512 (strbuf-new 2048)))
+    (check "a2-pure-vs-fbip1" (a2-vec-hash-loop out-pure-x 0 512 (strbuf-new 2048))
+      (a2-vec-hash-loop fbip1 0 512 (strbuf-new 2048)))
+    (check "a2-pure-vs-fbip-ov" (a2-vec-hash-loop ov2 0 512 (strbuf-new 2048))
+      (a2-vec-hash-loop fbip-ov 0 512 (strbuf-new 2048)))
+    (check "a2-xor-differs" "t"
+      (if (equal (a2-vec-hash-loop out-pure 0 512 (strbuf-new 2048))
+                 (a2-vec-hash-loop out-pure-x 0 512 (strbuf-new 2048))) "nil" "t"))
+    (check "a2-overlap-differs" "t"
+      (if (equal (a2-vec-hash-loop ov1 0 512 (strbuf-new 2048))
+                 (a2-vec-hash-loop ov2 0 512 (strbuf-new 2048))) "nil" "t"))
+    (check "a2-zero-commutes" (a2-vec-hash-loop z-prev 0 512 (strbuf-new 2048))
+      (a2-vec-hash-loop z-ref 0 512 (strbuf-new 2048)))
+    (check "a2-zero-both-is-zero" "0" (str (at z-both 0)))
+    (assert-fails "a2-short-dst" "bounds" (lambda () -> str (str (len (i32-vec-argon2-fill-block short 0 a 0 b 0 0)))))
+    (assert-fails "a2-neg-doff" "bounds" (lambda () -> str (str (len (i32-vec-argon2-fill-block a -1 a 0 b 0 0)))))
+    (assert-fails "a2-oob-doff" "bounds" (lambda () -> str (str (len (i32-vec-argon2-fill-block a 257 a 0 b 0 0)))))
+    (assert-fails "a2-oob-poff" "bounds" (lambda () -> str (str (len (i32-vec-argon2-fill-block a 0 a 257 b 0 0)))))
+    (assert-fails "a2-oob-roff" "bounds" (lambda () -> str (str (len (i32-vec-argon2-fill-block a 0 a 0 b 257 0)))))
+    (assert-fails "a2-nil-poff" "i32-vec-argon2-fill-block"
+      (lambda () -> str (str (len (i32-vec-argon2-fill-block a 0 nil 1 b 0 0)))))
+    (assert-fails "a2-nil-roff" "i32-vec-argon2-fill-block"
+      (lambda () -> str (str (len (i32-vec-argon2-fill-block a 0 a 0 nil 1 0)))))
+    (assert-fails "a2-bad-xor-hi" "i32-vec-argon2-fill-block"
+      (lambda () -> str (str (len (i32-vec-argon2-fill-block a 0 a 0 b 0 2)))))
+    (assert-fails "a2-bad-xor-neg" "i32-vec-argon2-fill-block"
+      (lambda () -> str (str (len (i32-vec-argon2-fill-block a 0 a 0 b 0 -1)))))
+    (assert-fails "a2-bad-dst-type" "i32-vec"
+      (lambda () -> str (str (funcall i32-vec-argon2-fill-block "bad" 0 a 0 b 0 0))))
+    (assert-fails "a2-bad-prev-type" "i32-vec"
+      (lambda () -> str (str (len (i32-vec-argon2-fill-block a 0 "bad" 0 b 0 0)))))
+    (assert-fails "a2-bad-ref-type" "i32-vec"
+      (lambda () -> str (str (len (i32-vec-argon2-fill-block a 0 a 0 "bad" 0 0)))))
+    (assert-fails "a2-bad-num-type" "integer"
+      (lambda () -> str (str (funcall i32-vec-argon2-fill-block a "bad" a 0 b 0 0))))
+    t))
+
+;; Run all RFC 7693 BLAKE2b KATs, differential sweeps, Argon2 block-fill checks, parity checks and error checks.
 (def main () -> str !try
   (let* ((p1000 (pattern (strbuf-new 1000) 0 1000))
          (lens (list 0 1 63 64 127 128 129 255 256 257 1000))
@@ -168,6 +246,7 @@
     (check "sweep-sha256" "9fd0a8ed95fa8f5b96584f97f601e1ebc794222741d6d14ff089f33d025e43cc"
       (c/hex-encode (sha256 transcript)))
     (check-errors)
-    "PASS BLAKE2b: RFC 7693 KATs, 650-case sweep (21102 B), closures, and 9 error checks"))
+    (check-argon2-fill-block)
+    "PASS BLAKE2b: RFC 7693 KATs, 650-case sweep (21102 B), Argon2 fill-block, closures, and 18 error checks"))
 
 (print (main))

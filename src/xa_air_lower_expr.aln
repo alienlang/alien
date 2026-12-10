@@ -566,7 +566,7 @@
     ((and (fx= argc 8) (equal bn "f32-vec-dot-batch")) 7)
     ((and (fx= argc 8) (equal bn "u8-vec-byte-op")) 1)
     ((or (and (fx= argc 8) (or (equal bn "u8-vec-blit-2d") (equal bn "u8-vec-macc-u8") (equal bn "u8-vec-resample-h") (equal bn "u8-vec-resample-v16")))
-         (and (fx= argc 7) (or (equal bn "u8-vec-deinterleave") (equal bn "u8-vec-interleave") (equal bn "secret-slot-aead-seal-into") (equal bn "secret-slot-aead-open-into")))
+         (and (fx= argc 7) (or (equal bn "u8-vec-deinterleave") (equal bn "u8-vec-interleave") (equal bn "secret-slot-aead-seal-into") (equal bn "secret-slot-aead-open-into") (equal bn "i32-vec-argon2-fill-block")))
          (and (fx= argc 6) (or (equal bn "u8-vec-lut256") (equal bn "u8-vec-swizzle4")))
          (and (fx= argc 5) (equal bn "u8-vec-copy"))) 0)
     ((and (fx= argc 7) (equal bn "f32-vec-dot-rows")) 6)
@@ -589,7 +589,7 @@
 ;; `i64-vec-ntt`, `i64-vec-pqmul` and `i64-vec-ecc`, u8-vec for `u8-vec-blit-2d` and `u8-vec-copy`, else f64-vec.
 (def xa-air-l-ro-upd-base (bn)
   (cond
-    ((or (equal bn "f32-vec-rng-select") (equal bn "u8-vec-resample-h")) "i32-vec")
+    ((or (equal bn "f32-vec-rng-select") (equal bn "u8-vec-resample-h") (equal bn "i32-vec-argon2-fill-block")) "i32-vec")
     ((or (equal bn "u8-vec-blit-2d") (equal bn "u8-vec-copy") (equal bn "u8-vec-byte-op") (equal bn "u8-vec-lut256")
          (equal bn "u8-vec-swizzle4") (equal bn "u8-vec-deinterleave") (equal bn "u8-vec-interleave")
          (equal bn "u8-vec-macc-u8") (equal bn "u8-vec-resample-v16")
