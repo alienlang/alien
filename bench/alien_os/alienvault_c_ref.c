@@ -8,8 +8,8 @@
  *   2. siv       : RFC 8452 KAT-verified AES-256-GCM-SIV 256 B seal+open + HKDF-Expand-Only DEK
  *                  (reused EVP_KDF_CTX) + OPENSSL_cleanse (checked decrypt + memcmp).
  *   3. gcm       : Separate labeled OpenSSL 3.5.9 AES-256-GCM 256 B reference row.
- *   4. blind     : Two-phase blind auth cut (Phase 1 Root 12 + Phase 2 custody SHA-256 + Phase 3
- *                  Root 17 + SHA-256 hash-chained audit head update) with runtime-varying inputs.
+ *   4. blind     : Two-phase blind auth cut (Phase 1 Root 12 + prefetched-ctx EVP SHA-256 + Phase 3
+ *                  Root 17 + prefetched-ctx EVP SHA-256 hash-chained audit head update) with runtime-varying inputs.
  *   5. argon2    : OpenSSL 3.5.9 EVP_KDF ARGON2ID (19456 KiB, t=2, p=1, single-threaded).
  *   6. version   : Prints OpenSSL_version(OPENSSL_VERSION).
  *
@@ -28,7 +28,6 @@
 #include <openssl/evp.h>
 #include <openssl/kdf.h>
 #include <openssl/params.h>
-#include <openssl/sha.h>
 
 #define VLT_MAX_ID 4503599627370495LL
 
@@ -228,19 +227,25 @@ static int verify_rfc8452_kat(EVP_CIPHER *siv) {
     return ok && memcmp(ct, exp_ct, 24) == 0;
 }
 
-/* Fair expand-only HKDF-SHA256 matching Alien gcm-siv256-slot-key-derive (reused EVP_KDF_CTX). */
-static int hkdf_expand_32(EVP_KDF_CTX *kctx, const uint8_t prk[32], uint64_t eid, uint8_t out[32]) {
+/* Fair expand-only HKDF-SHA256 matching Alien gcm-siv256-slot-key-derive (reused EVP_KDF_CTX, static params set once). */
+static int hkdf_expand_32(EVP_KDF_CTX *kctx, uint64_t eid, uint8_t out[32]) {
     uint8_t info[16];
     memcpy(info, "entry:", 6);
     memcpy(info + 6, &eid, 8);
     info[14] = 0; info[15] = 0;
-    OSSL_PARAM params[5];
-    params[0] = OSSL_PARAM_construct_utf8_string(OSSL_KDF_PARAM_MODE, "EXPAND_ONLY", 0);
-    params[1] = OSSL_PARAM_construct_utf8_string(OSSL_KDF_PARAM_DIGEST, "SHA256", 0);
-    params[2] = OSSL_PARAM_construct_octet_string(OSSL_KDF_PARAM_KEY, (void *)prk, 32);
-    params[3] = OSSL_PARAM_construct_octet_string(OSSL_KDF_PARAM_INFO, info, sizeof(info));
-    params[4] = OSSL_PARAM_construct_end();
+    OSSL_PARAM params[2];
+    params[0] = OSSL_PARAM_construct_octet_string(OSSL_KDF_PARAM_INFO, info, sizeof(info));
+    params[1] = OSSL_PARAM_construct_end();
     return EVP_KDF_derive(kctx, out, 32, params) == 1;
+}
+
+static inline void sha256_once(EVP_MD_CTX *mctx, const EVP_MD *md, const uint8_t *d, size_t n, uint8_t out[32]) {
+    unsigned int ol = 0;
+    if (EVP_DigestInit_ex2(mctx, md, NULL) != 1 || EVP_DigestUpdate(mctx, d, n) != 1 ||
+        EVP_DigestFinal_ex(mctx, out, &ol) != 1 || ol != 32) {
+        fprintf(stderr, "SHA256 EVP digest failed\n");
+        exit(2);
+    }
 }
 
 /* Execute ALL 18 roots with runtime-varying inputs matching alienvault_bench.aln byte-for-byte. */
@@ -295,12 +300,17 @@ static uint64_t run_aead_once(EVP_KDF *hkdf, EVP_CIPHER *cipher, int iters, doub
     EVP_KDF_CTX *kctx = EVP_KDF_CTX_new(hkdf);
     EVP_CIPHER_CTX *ec = EVP_CIPHER_CTX_new();
     EVP_CIPHER_CTX *dc = EVP_CIPHER_CTX_new();
-    if (!kctx || !ec || !dc) { fprintf(stderr, "EVP alloc failed\n"); exit(2); }
+    OSSL_PARAM kp[4];
+    kp[0] = OSSL_PARAM_construct_utf8_string(OSSL_KDF_PARAM_MODE, "EXPAND_ONLY", 0);
+    kp[1] = OSSL_PARAM_construct_utf8_string(OSSL_KDF_PARAM_DIGEST, "SHA256", 0);
+    kp[2] = OSSL_PARAM_construct_octet_string(OSSL_KDF_PARAM_KEY, (void *)vmk, 32);
+    kp[3] = OSSL_PARAM_construct_end();
+    if (!kctx || !ec || !dc || EVP_KDF_CTX_set_params(kctx, kp) != 1) { fprintf(stderr, "EVP setup failed\n"); exit(2); }
     uint64_t acc = 0;
     double t0 = now_ns();
     for (int i = 0; i < iters; i++) {
         nonce[0] = (uint8_t)(i & 255);
-        if (!hkdf_expand_32(kctx, vmk, (uint64_t)(i + 1), dek)) { fprintf(stderr, "HKDF fail\n"); exit(2); }
+        if (!hkdf_expand_32(kctx, (uint64_t)(i + 1), dek)) { fprintf(stderr, "HKDF fail\n"); exit(2); }
         int l1 = 0, l2 = 0, d1 = 0, d2 = 0;
         if (EVP_EncryptInit_ex2(ec, cipher, dek, nonce, NULL) != 1 ||
             EVP_EncryptUpdate(ec, NULL, &l1, aad, (int)sizeof(aad)) != 1 ||
@@ -323,10 +333,12 @@ static uint64_t run_aead_once(EVP_KDF *hkdf, EVP_CIPHER *cipher, int iters, doub
     return acc;
 }
 
-static uint64_t run_blind_once(int iters, double *dt_out) {
+static uint64_t run_blind_once(const EVP_MD *sha256, int iters, double *dt_out) {
     uint8_t sec[32], dig[32], ah[32], buf[64];
     memset(sec, 0x55, sizeof(sec));
     memset(ah, 0, sizeof(ah));
+    EVP_MD_CTX *mctx = EVP_MD_CTX_new();
+    if (!mctx) { fprintf(stderr, "EVP_MD_CTX_new failed\n"); exit(2); }
     uint64_t acc = 0;
     double t0 = now_ns();
     for (int i = 0; i < iters; i++) {
@@ -336,15 +348,16 @@ static uint64_t run_blind_once(int iters, double *dt_out) {
         int o1 = r12_blind_browser(1, 1, ep, ep, 3, 3, 4, 4, 1, 13, 13, 5, 5, eid, eid, 1, 1, 1, 1, 0, 3, nm, 500000,
                                    1, 1, 0, 0, 1, 1, 1, 1, 1, 1, 1, 1, 0, 1, 1, 1, 1, 1, 0, 0, 0, 0);
         sec[0] = (uint8_t)(i & 255);
-        SHA256(sec, sizeof(sec), dig);
+        sha256_once(mctx, sha256, sec, sizeof(sec), dig);
         int o3 = r17_publish_commit(1, 1, 1, ep, ep, 3, 3, 1, 1, 0, 0, 0, nm, 500000,
                                     13, 13, 5, 5, 6, 6, eid, eid, 1, 1, 4, 4, 5, 5, 2, 2, 7, 7, 1, 1, 0);
         memcpy(buf, ah, 32);
         memcpy(buf + 32, dig, 32);
-        SHA256(buf, 64, ah);
+        sha256_once(mctx, sha256, buf, 64, ah);
         acc += (uint64_t)((o1 & o3) + ah[0]);
     }
     *dt_out = now_ns() - t0;
+    EVP_MD_CTX_free(mctx);
     g_sink ^= acc;
     return acc;
 }
@@ -408,8 +421,11 @@ int main(int argc, char **argv) {
         return 0;
     }
     if (strcmp(mode, "blind") == 0) {
-        (void)run_blind_once(2000, &dt);
-        sum = run_blind_once(10000, &dt);
+        EVP_MD *sha256 = EVP_MD_fetch(NULL, "SHA256", NULL);
+        if (!sha256) return 2;
+        (void)run_blind_once(sha256, 2000, &dt);
+        sum = run_blind_once(sha256, 10000, &dt);
+        EVP_MD_free(sha256);
         printf("%.0f %llu\n", dt, (unsigned long long)sum);
         return 0;
     }
