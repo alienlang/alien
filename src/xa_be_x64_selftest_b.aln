@@ -255,9 +255,27 @@
 (def xa-be-x64-emit-export-c-tramp (export-decl lib-pfx)
   (xa-be-x64-emit-export-c-tramp-lbl export-decl lib-pfx (str (xa-ffi-exp-alien-fn export-decl))))
 
-;; Emit the 5 C-ABI library lifecycle wrappers plus rt_lib_enter and rt_lib_run_init_on_tc.
+;; Emit the 13 R2 ext-bytes C-ABI tail-jump wrappers with `--lib-prefix` applied.
+(def xa-be-x64-emit-eb-lifecycle-wrappers (pfx)
+  (list
+    (list 0 (cat pfx "alien_ext_bytes_registry_init"))       (list 7 "rt_lib_ext_bytes_registry_init")
+    (list 0 (cat pfx "alien_ext_bytes_bind_registry"))       (list 7 "rt_lib_ext_bytes_bind_registry")
+    (list 0 (cat pfx "alien_ext_bytes_disable_host_reg"))    (list 7 "rt_lib_ext_bytes_disable_host_reg")
+    (list 0 (cat pfx "alien_ext_bytes_set_va_cap"))          (list 7 "rt_lib_ext_bytes_set_va_cap")
+    (list 0 (cat pfx "alien_ext_bytes_va_reserve"))          (list 7 "rt_lib_ext_bytes_va_reserve")
+    (list 0 (cat pfx "alien_ext_bytes_va_release"))          (list 7 "rt_lib_ext_bytes_va_release")
+    (list 0 (cat pfx "alien_ext_bytes_va_quarantine_raw"))   (list 7 "rt_lib_ext_bytes_va_quarantine_raw")
+    (list 0 (cat pfx "alien_ext_bytes_register"))            (list 7 "rt_lib_ext_bytes_register")
+    (list 0 (cat pfx "alien_ext_bytes_pin"))                 (list 7 "rt_lib_ext_bytes_pin")
+    (list 0 (cat pfx "alien_ext_bytes_unpin"))               (list 7 "rt_lib_ext_bytes_unpin")
+    (list 0 (cat pfx "alien_ext_bytes_revoke"))              (list 7 "rt_lib_ext_bytes_revoke")
+    (list 0 (cat pfx "alien_ext_bytes_force_revoke_tag"))    (list 7 "rt_lib_ext_bytes_force_revoke_tag")
+    (list 0 (cat pfx "alien_ext_bytes_force_revoke_thread")) (list 7 "rt_lib_ext_bytes_force_revoke_thread")))
+
+;; Emit the 5 C-ABI library lifecycle wrappers plus R2 ext-bytes wrappers, rt_lib_enter, and rt_lib_run_init_on_tc.
 (def xa-be-x64-emit-lib-lifecycle-wrappers (lib-pfx)
   (let ((pfx (if (stringp lib-pfx) lib-pfx "")))
+    (xa-append-fast (xa-be-x64-emit-eb-lifecycle-wrappers pfx)
     (list
       (list 0 (cat pfx "alien_abi_version"))
       (list 4 0 1)
@@ -390,7 +408,7 @@
       (list 1 0 3)
       (list 11 4 24)
       (list 19 15) (list 19 14) (list 19 13) (list 19 12) (list 19 5) (list 19 3)
-      (list 21))))
+      (list 21)))))
 
 ;; Link a newly started standalone pthread's TC (`rbx`) into `rt_sa_thr_head` under `rt_sa_thr_lock`.
 (def- xa-be-x64-pthread-sa-link-ir ()

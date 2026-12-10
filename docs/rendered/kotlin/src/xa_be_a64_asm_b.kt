@@ -4820,6 +4820,11 @@ fun xaBeA64PeepAligned8LblP(lbl: Any?): Any? {
                             100L -> {
                                 return (n == 16L && (lbl == "rt_dead_thr_head" || lbl == "rt_dead_thr_lock"))
                             }
+                            101L -> {
+                                return ((n == 18L && lbl == "rt_ext_bytes_state") ||
+                                    (n == 20L && lbl == "rt_ext_bytes_reg_ptr") ||
+                                    (n == 24L && lbl == "rt_ext_bytes_default_reg"))
+                            }
                             102L -> {
                                 return ((n == 17L && lbl == "rt_ffi_state_root") || (n == 22L && lbl == "rt_ffi_handle_next_gen"))
                             }

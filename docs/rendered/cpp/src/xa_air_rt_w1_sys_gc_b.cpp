@@ -1193,7 +1193,7 @@ inline AlVal al_unquote_splice(AlVal x) { return x; }
             al_sym("=="),
             sexp(
               al_sym("and"),
-              sexp(al_sym("shr"), int64_t{577282104}, sexp(al_sym("shr"), al_sym("sub"), int64_t{3})),
+              sexp(al_sym("shr"), int64_t{577282360}, sexp(al_sym("shr"), al_sym("sub"), int64_t{3})),
               int64_t{1}
             ),
             int64_t{0}
@@ -5981,6 +5981,7 @@ inline AlVal al_unquote_splice(AlVal x) { return x; }
               al_sym("or"),
               sexp(al_sym("=="), al_sym("sub"), int64_t{24}),
               sexp(al_sym("=="), al_sym("sub"), int64_t{40}),
+              sexp(al_sym("=="), al_sym("sub"), int64_t{64}),
               sexp(al_sym("=="), al_sym("sub"), int64_t{120}),
               sexp(al_sym("=="), al_sym("sub"), int64_t{152}),
               sexp(al_sym("=="), al_sym("sub"), int64_t{176}),
@@ -7606,6 +7607,7 @@ inline AlVal al_unquote_splice(AlVal x) { return x; }
               al_sym("or"),
               sexp(al_sym("=="), al_sym("sub"), int64_t{24}),
               sexp(al_sym("=="), al_sym("sub"), int64_t{40}),
+              sexp(al_sym("=="), al_sym("sub"), int64_t{64}),
               sexp(al_sym("=="), al_sym("sub"), int64_t{120}),
               sexp(al_sym("=="), al_sym("sub"), int64_t{152}),
               sexp(al_sym("=="), al_sym("sub"), int64_t{176}),
@@ -10815,7 +10817,7 @@ inline AlVal al_unquote_splice(AlVal x) { return x; }
                   al_sym("!="),
                   sexp(
                     al_sym("and"),
-                    sexp(al_sym("shr"), int64_t{577282106}, sexp(al_sym("shr"), al_sym("sub"), int64_t{3})),
+                    sexp(al_sym("shr"), int64_t{577282362}, sexp(al_sym("shr"), al_sym("sub"), int64_t{3})),
                     int64_t{1}
                   ),
                   int64_t{0}
@@ -11073,7 +11075,7 @@ inline AlVal al_unquote_splice(AlVal x) { return x; }
                             al_sym("!="),
                             sexp(
                               al_sym("and"),
-                              sexp(al_sym("shr"), int64_t{38305832}, sexp(al_sym("shr"), al_sym("sub"), int64_t{3})),
+                              sexp(al_sym("shr"), int64_t{38306088}, sexp(al_sym("shr"), al_sym("sub"), int64_t{3})),
                               int64_t{1}
                             ),
                             int64_t{0}
@@ -11308,6 +11310,14 @@ inline AlVal al_unquote_splice(AlVal x) { return x; }
             sexp(al_sym("=="), al_sym("v"), int64_t{7})
           ),
           sexp(al_sym("ret"), al_sym("v"))
+        ),
+        sexp(
+          al_sym("impl"),
+          sexp(al_sym("wasm32"), sexp(al_sym("progn"))),
+          sexp(
+            al_sym("portable"),
+            sexp(al_sym("call-void"), "rt_ext_bytes_prescan_no_host", al_sym("v"))
+          )
         ),
         sexp(
           al_sym("let*"),
@@ -12092,7 +12102,7 @@ inline AlVal al_unquote_splice(AlVal x) { return x; }
               al_sym("!="),
               sexp(
                 al_sym("and"),
-                sexp(al_sym("shr"), int64_t{38305832}, sexp(al_sym("shr"), al_sym("sub"), int64_t{3})),
+                sexp(al_sym("shr"), int64_t{38306088}, sexp(al_sym("shr"), al_sym("sub"), int64_t{3})),
                 int64_t{1}
               ),
               int64_t{0}

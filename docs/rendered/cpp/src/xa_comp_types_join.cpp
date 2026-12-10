@@ -1425,6 +1425,8 @@ inline std::string al_string_downcase(std::string s) {
     return al_equal(k, "slice");
   } else if (al_equal(bn, "strbufp")) {
     return al_equal(k, "strbuf");
+  } else if (al_equal(bn, "ext-bytes-p")) {
+    return al_equal(k, "ext-bytes");
   } else if (al_equal(bn, "pidp")) {
     return al_equal(k, "pid");
   } else if (al_equal(bn, "pairp")) {
@@ -1839,6 +1841,7 @@ inline std::string al_string_downcase(std::string s) {
         (al_equal(bn, "symbolp") && al_equal(inner, "sym")) ||
         (al_equal(bn, "slicep") && al_equal(inner, "slice")) ||
         (al_equal(bn, "strbufp") && al_equal(inner, "strbuf")) ||
+        (al_equal(bn, "ext-bytes-p") && al_equal(inner, "ext-bytes")) ||
         (al_equal(bn, "pidp") &&
           (al_equal(inner, "pid") ||
             (al_is_pair(inner) &&
@@ -1944,6 +1947,12 @@ inline std::string al_string_downcase(std::string s) {
   } else if (al_equal(bn, "strbufp")) {
     if (al_truthy(xa_gtyp_narrow_scalar_ok_p(inner, "strbuf"))) {
       return al_cons(true, "strbuf");
+    } else {
+      return al_cons(true, "__err__");
+    }
+  } else if (al_equal(bn, "ext-bytes-p")) {
+    if (al_truthy(xa_gtyp_narrow_scalar_ok_p(inner, "ext-bytes"))) {
+      return al_cons(true, "ext-bytes");
     } else {
       return al_cons(true, "__err__");
     }
@@ -3579,6 +3588,7 @@ inline std::string al_string_downcase(std::string s) {
             "sym",
             "slice",
             "strbuf",
+            "ext-bytes",
             "pid",
             "fn",
             "future",
@@ -3708,7 +3718,7 @@ inline std::string al_string_downcase(std::string s) {
   if (al_is_pair(t0) && al_equal(al_head(t0), "?")) {
     return xa_gtyp_nolen_known_p(al_nth(int64_t{1}, t0));
   } else if (al_is_str(t0)) {
-    return xa_str_in(t0, "i64", "f64", "bool", "sym", "strbuf", "pid", "fn", "future");
+    return xa_str_in(t0, "i64", "f64", "bool", "sym", "strbuf", "ext-bytes", "pid", "fn", "future");
   } else if (al_is_pair(t0) && al_equal(al_head(t0), "fn")) {
     return true;
   } else if (al_is_pair(t0) && (al_equal(al_head(t0), "g") || al_equal(al_head(t0), "m"))) {
@@ -3725,7 +3735,19 @@ inline std::string al_string_downcase(std::string s) {
 /// vectors stay legal.
 [[nodiscard]] AlVal xa_gtyp_noidx_known_p(auto t0) {
   if (al_is_str(t0)) {
-    return xa_str_in(t0, "i64", "f64", "bool", "sym", "strbuf", "pid", "fn", "future", "map");
+    return xa_str_in(
+      t0,
+      "i64",
+      "f64",
+      "bool",
+      "sym",
+      "strbuf",
+      "ext-bytes",
+      "pid",
+      "fn",
+      "future",
+      "map"
+    );
   } else if (al_is_pair(t0) && al_equal(al_head(t0), "fn")) {
     return true;
   } else if (al_is_pair(t0) && (al_equal(al_head(t0), "g") || al_equal(al_head(t0), "m"))) {

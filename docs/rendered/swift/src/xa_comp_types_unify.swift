@@ -2208,7 +2208,22 @@ func xaGtypSubstStrictP(_ subst: Any?) -> Any? {
 /// function type (`"fn"` and `"__het__"` are excluded, and unknown atoms fail closed).
 func xaGtypEffOpaqueAtomOkP(_ s: Any?) -> Any? {
     return (xaSymLitP(s) != nil ||
-        xaStrIn(s, "i64", "f64", "f32", "i32", "u8", "bool", "str", "sym", "nil", "slice", "pid") != nil ||
+        xaStrIn(
+            s,
+            "i64",
+            "f64",
+            "f32",
+            "i32",
+            "u8",
+            "bool",
+            "str",
+            "sym",
+            "nil",
+            "slice",
+            "strbuf",
+            "ext-bytes",
+            "pid"
+        ) != nil ||
         xaStrIn(s, "i64-vec", "f64-vec", "f32-vec", "i32-vec", "u8-vec") != nil ||
         xaStrIn(s, "vec", "list", "pvec", "map", "pair", "tuple", "future", "__err__") != nil)
 }

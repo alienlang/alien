@@ -1145,6 +1145,34 @@ func xaBuiltinInfoE(name any) any {
 		return []any{2, "rt_b_elt", "rt_clo_elt"}
 	} else if alEqual(name, "error") {
 		return []any{-1, "rt_b_error", "rt_clo_error"}
+	} else if alEqual(name, "ext-bytes-p") {
+		return []any{1, "rt_ext_bytes_p", "rt_clo_ext_bytes_p"}
+	} else if alEqual(name, "ext-bytes-from-str") {
+		return []any{1, "rt_ext_bytes_from_str", "rt_clo_ext_bytes_from_str"}
+	} else if alEqual(name, "ext-bytes-len") {
+		return []any{1, "rt_ext_bytes_len", "rt_clo_ext_bytes_len"}
+	} else if alEqual(name, "ext-bytes-u8-at") {
+		return []any{2, "rt_ext_bytes_u8_at", "rt_clo_ext_bytes_u8_at"}
+	} else if alEqual(name, "ext-bytes-u16-at") {
+		return []any{2, "rt_ext_bytes_u16_at", "rt_clo_ext_bytes_u16_at"}
+	} else if alEqual(name, "ext-bytes-u32-at") {
+		return []any{2, "rt_ext_bytes_u32_at", "rt_clo_ext_bytes_u32_at"}
+	} else if alEqual(name, "ext-bytes-i64-at") {
+		return []any{2, "rt_ext_bytes_i64_at", "rt_clo_ext_bytes_i64_at"}
+	} else if alEqual(name, "ext-bytes-u64-at") {
+		return []any{2, "rt_ext_bytes_u64_at", "rt_clo_ext_bytes_u64_at"}
+	} else if alEqual(name, "ext-bytes-slice") {
+		return []any{3, "rt_ext_bytes_slice", "rt_clo_ext_bytes_slice"}
+	} else if alEqual(name, "ext-bytes-to-str") {
+		return []any{3, "rt_ext_bytes_to_str", "rt_clo_ext_bytes_to_str"}
+	} else if alEqual(name, "ext-bytes-crc32c") {
+		return []any{4, "rt_ext_bytes_crc32c", "rt_clo_ext_bytes_crc32c"}
+	} else if alEqual(name, "ext-bytes-eq") {
+		return []any{2, "rt_ext_bytes_eq", "rt_clo_ext_bytes_eq"}
+	} else if alEqual(name, "ext-bytes-eq-str-at") {
+		return []any{3, "rt_ext_bytes_eq_str_at", "rt_clo_ext_bytes_eq_str_at"}
+	} else if alEqual(name, "ext-bytes-cmp-str-range") {
+		return []any{4, "rt_ext_bytes_cmp_str_range", "rt_clo_ext_bytes_cmp_str_range"}
 	} else {
 		return nil
 	}
@@ -1373,6 +1401,8 @@ func xaBuiltinInfoFfi(name any) any {
 		return []any{1, "rt_ffi_handle_free", "rt_clo_ffi_handle_free"}
 	} else if alEqual(name, "ffi-handle-valid-p") {
 		return []any{1, "rt_ffi_handle_valid_p", "rt_clo_ffi_handle_valid_p"}
+	} else if alEqual(name, "ffi-ext-bytes-wrap") {
+		return []any{1, "rt_ffi_ext_bytes_wrap", "rt_clo_ffi_ext_bytes_wrap"}
 	} else if alEqual(name, "ffi-secret-alloc") {
 		return []any{1, "rt_ffi_secret_alloc", "rt_clo_ffi_secret_alloc"}
 	} else if alEqual(name, "ffi-zeroize!") {
@@ -2362,6 +2392,7 @@ func xaBuiltinTypeNameP(s any) any {
 		"symbol",
 		"slice",
 		"strbuf",
+		"ext-bytes",
 		"f64-vec",
 		"i64-vec",
 		"f32-vec",
@@ -3916,6 +3947,8 @@ func xaNormSymType(s any) any {
 		return "slice"
 	} else if alEqual(s, "strbuf") {
 		return "strbuf"
+	} else if alEqual(s, "ext-bytes") {
+		return "ext-bytes"
 	} else if (alEqual(s, "f64-vec") ||
 		alEqual(s, "i64-vec") ||
 		alEqual(s, "f32-vec") ||
@@ -4277,6 +4310,7 @@ func xaTypBuiltinRetFix(hname any, argc any) any {
 			"ffi-handle-poison",
 			"ffi-handle-free",
 			"ffi-handle-valid-p",
+			"ext-bytes-len",
 			"i64-popcnt",
 			"i64-ctz",
 			"i64-clz",
@@ -4318,6 +4352,9 @@ func xaTypBuiltinRetFix(hname any, argc any) any {
 				"ffi-zeroize!",
 				"ffi-handle-set",
 				"ffi-handle-put",
+				"ext-bytes-u8-at",
+				"ext-bytes-u16-at",
+				"ext-bytes-u32-at",
 			))) {
 			return 1
 		} else {
@@ -4361,6 +4398,8 @@ func xaTypBuiltinRetFix(hname any, argc any) any {
 			"ffi-write-leb128",
 			"ffi-write-zigzag",
 			"ffi-write-i64-dec",
+			"ext-bytes-crc32c",
+			"ext-bytes-cmp-str-range",
 		)) {
 			return 1
 		} else {
@@ -4388,7 +4427,8 @@ func xaTypBuiltinRetFix(hname any, argc any) any {
 
 // Builtin gradual-type return table partition for boolean (`"bool"`) predicates and comparisons by arity.
 func xaTypBuiltinRetBool(hname any, argc any) any {
-	if (alEqual(argc, 3) && alTruthy(xaStrIn(hname, "bytes-span-eq", "ffi-span-eq"))) {
+	if (alEqual(argc, 3) &&
+		alTruthy(xaStrIn(hname, "bytes-span-eq", "ffi-span-eq", "ext-bytes-eq-str-at"))) {
 		return "bool"
 	} else if (alEqual(argc, 5) && alEqual(hname, "ffi-memeq")) {
 		return "bool"
@@ -4415,6 +4455,7 @@ func xaTypBuiltinRetBool(hname any, argc any) any {
 			"i32-vecp",
 			"u8-vecp",
 			"strbufp",
+			"ext-bytes-p",
 			"functionp",
 			"futurep",
 			"unix-close",
@@ -4433,6 +4474,7 @@ func xaTypBuiltinRetBool(hname any, argc any) any {
 			"map-has",
 			"has",
 			"slice-eq",
+			"ext-bytes-eq",
 			"unix-write",
 			"fx<",
 			"fx>",
@@ -4488,7 +4530,7 @@ func xaTypBuiltinRetStr(hname any, argc any) any {
 			return 0
 		}
 	} else if alEqual(argc, 3) {
-		if alTruthy(xaStrIn(hname, "substring", "sub", "bytes-from-tvec")) {
+		if alTruthy(xaStrIn(hname, "substring", "sub", "bytes-from-tvec", "ext-bytes-to-str")) {
 			return "str"
 		} else {
 			return 0
@@ -4511,8 +4553,12 @@ func xaTypBuiltinRet(hname any, argc any) any {
 			sr := xaTypBuiltinRetStr(hname, argc)
 			if (!(alEqual(sr, 0))) {
 				return sr
-			} else if (alEqual(argc, 2) && alEqual(hname, "ffi-read-u64-be")) {
+			} else if (alEqual(argc, 2) &&
+				alTruthy(xaStrIn(hname, "ffi-read-u64-be", "ext-bytes-i64-at", "ext-bytes-u64-at"))) {
 				return "int"
+			} else if ((alEqual(argc, 1) && alTruthy(xaStrIn(hname, "ext-bytes-from-str", "ffi-ext-bytes-wrap"))) ||
+				(alEqual(argc, 3) && alEqual(hname, "ext-bytes-slice"))) {
+				return "ext-bytes"
 			} else if ((alEqual(argc, 1) && alTruthy(xaStrIn(hname, "strbuf-new", "strbuf-clear!"))) ||
 				alTruthy(xaStrbufUpdateP(hname, argc))) {
 				return "strbuf"

@@ -3810,7 +3810,10 @@ func xaAcrCompileX64ObjTdFpc(forms any, td any, o2P any, preemptP any, libP any,
 			exps := func() any { if pairp(ffi) { return alTail(ffi) }; return nil }()
 			cbs := xaFfiCollectCallbacks(cmod0b)
 			hasFfi := ((!(exps == nil)) || (!(exts == nil)) || (!(cbs == nil)))
-			extraRoots := xaAppendFast(uRefs, xaObjRtRootsFor(cmod0c, libP, hasFfi, bcloFlbls))
+			extraRoots := xaAppendFast(
+				func() any { if alTruthy(libP) { return xaFfiEbRtRoots() }; return nil }(),
+				xaAppendFast(uRefs, xaObjRtRootsFor(cmod0c, libP, hasFfi, bcloFlbls)),
+			)
 			rtPr := xaAirRtShakenModAndLblMapOpts(td1, nil, extraRoots, nil)
 			rtMod := alHead(rtPr)
 			rtLblMap := xaAcrLibRtLbls(libP, mergedLbls, alTail(rtPr))
@@ -3884,7 +3887,7 @@ func xaAcrCompileX64ObjTdFpc(forms any, td any, o2P any, preemptP any, libP any,
 			ncode := xaNormInsts(codeAll)
 			ndata := xaNormInsts(xaAppendFast(alHead(rtSplit), xaAppendFast(acrData, udata)))
 			watch := xaObjStrSetLoop(
-				func() any { if alTruthy(libP) { return xaFfiLifecycleNames(pfx) }; return []any{"main"} }(),
+				func() any { if alTruthy(libP) { return xaFfiLifecycleNamesForTgt(pfx, td1) }; return []any{"main"} }(),
 				xaObjStrSetLoop(xaObjExportCSyms(exps, nil), map[any]any{}),
 			)
 			_dup := xaObjX64CheckDupLabels(ndata, watch, xaObjX64CheckDupLabels(ncode, watch, map[any]any{}))
@@ -3899,7 +3902,7 @@ func xaAcrCompileX64ObjTdFpc(forms any, td any, o2P any, preemptP any, libP any,
 			acrExts := xaAirRtPalExtNamesLoop(optRforms0, nil)
 			_xchk := xaObjCheckExts(extSyms, xaObjStrSetLoop(acrExts, xaObjAllowedExtsTd(exts, td1)))
 			expCsyms := xaObjExportCSyms(exps, nil)
-			gdefs := func() any { if alTruthy(libP) { return xaAppendFast(xaFfiLifecycleNames(pfx), expCsyms) }; return alCons("main", expCsyms) }()
+			gdefs := func() any { if alTruthy(libP) { return xaAppendFast(xaFfiLifecycleNamesForTgt(pfx, td1), expCsyms) }; return alCons("main", expCsyms) }()
 			return alCons(xaObjElfEmit(
 				xaEmitX64ObjBundleOpts(
 					ncode,

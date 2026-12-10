@@ -892,6 +892,45 @@ fn xa_air_rt_w2s_iso_codec_part_02() -> Val {
                         ],
                         vec![
                             sym("if"),
+                            vec![sym("=="), sym("sub"), 64],
+                            vec![
+                                sym("let"),
+                                vec![vec![sym("bk"), sym("i64"), vec![sym("load"), sym("i64"), vec![sym("i64->ptr"), sym("obj")], 8]]],
+                                vec![sym("if"), vec![sym("=="), sym("bk"), 7], vec![sym("ret"), -1]],
+                                vec![
+                                    sym("let"),
+                                    vec![
+                                        vec![sym("off"), sym("i64"), vec![sym("load"), sym("i64"), vec![sym("i64->ptr"), sym("obj")], 16]],
+                                        vec![sym("slen"), sym("i64"), vec![sym("load"), sym("i64"), vec![sym("i64->ptr"), sym("obj")], 24]],
+                                        vec![sym("bko"), sym("i64"), vec![sym("-"), sym("bk"), 2]]
+                                    ],
+                                    vec![
+                                        sym("if"),
+                                        vec![sym("or"), vec![sym("<"), sym("slen"), 0], vec![sym("u>"), sym("slen"), 4194304]],
+                                        vec![sym("ret"), -1]
+                                    ],
+                                    vec![
+                                        sym("if"),
+                                        vec![sym("<"), vec![sym("call"), "rt_w2s_iso_enc_u8", sym("cur_ptr"), 22], 0],
+                                        vec![sym("ret"), -1]
+                                    ],
+                                    vec![
+                                        sym("if"),
+                                        vec![sym("<"), vec![sym("call"), "rt_w2s_iso_enc_u32", sym("cur_ptr"), sym("slen")], 0],
+                                        vec![sym("ret"), -1]
+                                    ],
+                                    vec![
+                                        sym("tailcall"),
+                                        "rt_w2s_iso_enc_bytes",
+                                        sym("cur_ptr"),
+                                        vec![sym("+"), sym("bko"), 16, sym("off")],
+                                        sym("slen")
+                                    ]
+                                ]
+                            ]
+                        ],
+                        vec![
+                            sym("if"),
                             vec![sym("=="), sym("sub"), 200],
                             vec![
                                 sym("let*"),
@@ -1203,6 +1242,35 @@ fn xa_air_rt_w2s_iso_dec_val_tags_a() -> Val {
                             vec![sym("ret"), vec![sym("i64->val"), vec![sym("or"), sym("vp"), 5]]]
                         ]
                     ]
+                ]
+            ]
+        ],
+        vec![
+            sym("if"),
+            vec![sym("=="), sym("tag"), 22],
+            vec![
+                sym("let*"),
+                vec![
+                    vec![sym("slen"), sym("i64"), vec![sym("call"), "rt_w2s_iso_dec_u32", sym("cur_ptr")]],
+                    vec![sym("cp"), sym("ptr"), vec![sym("i64->ptr"), sym("cur_ptr")]],
+                    vec![sym("p"), sym("i64"), vec![sym("load"), sym("i64"), sym("cp"), 0]],
+                    vec![sym("e"), sym("i64"), vec![sym("load"), sym("i64"), sym("cp"), 8]]
+                ],
+                vec![
+                    sym("if"),
+                    vec![
+                        sym("or"),
+                        vec![sym("=="), vec![sym("load"), sym("i64"), sym("cp"), 16], 0],
+                        vec![sym("u>"), sym("slen"), vec![sym("-"), sym("e"), sym("p")]],
+                        vec![sym("u>"), sym("slen"), 4194304]
+                    ],
+                    vec![sym("progn"), vec![sym("store"), sym("i64"), sym("cp"), 16, 0], vec![sym("ret"), vec![None]]]
+                ],
+                vec![sym("store"), sym("i64"), sym("cp"), 0, vec![sym("+"), sym("p"), sym("slen")]],
+                vec![
+                    sym("let"),
+                    vec![vec![sym("sv"), sym("val"), vec![sym("call"), "rt_w2s_str_from_buf", sym("p"), sym("slen")]]],
+                    vec![sym("ret"), vec![sym("call"), "rt_ext_bytes_from_str", sym("sv")]]
                 ]
             ]
         ],
@@ -3567,6 +3635,7 @@ fn xa_air_rt_w2s_iso_part_04() -> Val {
                             vec![sym("storex"), sym("val"), sym("req_pp"), 2, 8, 16, sym("fn_args")],
                             vec![sym("storex"), sym("val"), sym("req_pp"), 3, 8, 16, sym("mem_v")],
                             vec![sym("storex"), sym("val"), sym("req_pp"), 4, 8, 16, sym("steps_v")],
+                            vec![sym("call-void"), "rt_ext_bytes_prescan_no_host", vec![sym("val->i64"), sym("fn_args")]],
                             vec![
                                 sym("let*"),
                                 vec![

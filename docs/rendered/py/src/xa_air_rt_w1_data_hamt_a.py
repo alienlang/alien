@@ -1069,6 +1069,15 @@ def xa_air_rt_w1d_hash_d_piece_2():
                         ]
                     ]
                 ],
+                [
+                    sym("if"),
+                    [sym("=="), sym("sub"), 64],
+                    [
+                        sym("progn"),
+                        [sym("call-void"), "rt_fatal_str", [sym("data"), "rt_d_msg_eb_nothash"]],
+                        [sym("ret"), 0]
+                    ]
+                ],
                 [sym("tailcall"), "rt_w1d_mix_i64", sym("sub")]
             ]
         ],

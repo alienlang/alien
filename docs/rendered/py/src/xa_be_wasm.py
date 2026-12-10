@@ -835,6 +835,11 @@ def xa_be_wasm_rt_sys_routines():
                     [sym("=="), sym("code"), 21],
                     [sym("if"), [sym("=="), sym("kd"), 152], [sym("ret"), sym("v")]]
                 ],
+                [
+                    sym("if"),
+                    [sym("=="), sym("code"), 22],
+                    [sym("if"), [sym("=="), sym("kd"), 64], [sym("ret"), sym("v")]]
+                ],
                 [sym("call-void"), "rt_err_type"],
                 [sym("ret"), sym("v")]
             ]

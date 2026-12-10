@@ -1,4 +1,4 @@
-// [Alien pure view (js) | 157 fns, 0 structs | 0 effectful]
+// [Alien pure view (js) | 162 fns, 0 structs | 0 effectful]
 // integer model: every Alien integer is a BigInt (123n; exact, arbitrary precision); f64 values are Numbers;
 // mixing the two throws TypeError as in Alien. String(x) prints an integer without the n suffix.
 // Alien semantics helpers used below
@@ -3148,6 +3148,110 @@ function xaO2CseRwCont(val, kstk, rhs, repl, watched) {
   }
 }
 
+/** Collect RHS expressions of binding list `bnds` (each `(var rhs)` or `((var : T) rhs)`), prepending onto `acc`. */
+// local
+function xaO2CseBndRhses(bnds, acc) {
+  if ((bnds === null)) {
+    return acc;
+  } else {
+    const b = head(bnds);
+    return xaO2CseBndRhses(tail(bnds), ((pairp(b) && pairp(tail(b))) ? cons(nth(1n, b), acc) : acc));
+  }
+}
+
+/** Collect RHS expressions of parallel-`let` sibling bindings evaluated strictly after index `idx`. */
+// local
+function xaO2CseLaterRhses(allb, idx, cur, acc) {
+  if ((allb === null)) {
+    return reverse(acc);
+  } else {
+    const b = head(allb);
+    return xaO2CseLaterRhses(tail(allb), idx, al_wrap((cur + 1n)), (((cur > idx) && pairp(b) && pairp(tail(b))) ? cons(nth(1n, b), acc) : acc));
+  }
+}
+
+/** Collect expression lists from `cond` clauses onto `acc` without treating clause heads as call symbols. */
+// local
+function xaO2CseCondExprs(clauses, acc) {
+  if ((clauses === null)) {
+    return acc;
+  } else {
+    const cl = head(clauses);
+    return xaO2CseCondExprs(tail(clauses), (pairp(cl) ? xaRevPrepend(cl, acc) : acc));
+  }
+}
+
+/** Collect body expressions from `case` clauses onto `acc` without treating datum lists as calls. */
+// local
+function xaO2CseCaseExprs(clauses, acc) {
+  if ((clauses === null)) {
+    return acc;
+  } else {
+    const cl = head(clauses);
+    return xaO2CseCaseExprs(tail(clauses), ((pairp(cl) && pairp(tail(cl))) ? xaRevPrepend(tail(cl), acc) : acc));
+  }
+}
+
+/**
+ * Explicit-stack check returning `t` when `stk` contains any `!ffi`, `extern-c`, indirect, or impure user call that
+ * could alter external host state (such as revoking an `ext-bytes` mapping), invalidating pure user-fn CSE.
+ */
+// local
+function xaO2CseScopeHasFfiP(stk, funs, ctxinfo) {
+  if ((stk === null)) {
+    return null;
+  } else {
+    const x = head(stk);
+    const rem = tail(stk);
+    if ((pairp(x) === null)) {
+      return xaO2CseScopeHasFfiP(rem, funs, ctxinfo);
+    } else if ((symbolp(head(x)) &&
+      (al_equal(al_str(head(x)), "quote") || al_equal(al_str(head(x)), "__xa_vec_lit")))) {
+      return xaO2CseScopeHasFfiP(rem, funs, ctxinfo);
+    } else if (symbolp(head(x))) {
+      const hn = al_str(head(x));
+      const cap = xaOpRequiredCap(hn);
+      const frec = xaSbGetVal(hn, funs);
+      if ((al_equal(hn, "let") || al_equal(hn, "let*"))) {
+        const bnds = (pairp(tail(x)) ? nth(1n, x) : null);
+        const body = (pairp(tail(x)) ? tail(tail(x)) : null);
+        return xaO2CseScopeHasFfiP(xaO2CseBndRhses(bnds, xaRevPrepend(body, rem)), funs, ctxinfo);
+      } else if (al_equal(hn, "mv-let")) {
+        const rhs = ((pairp(tail(x)) && pairp(tail(tail(x)))) ? nth(2n, x) : null);
+        const body = ((pairp(tail(x)) && pairp(tail(tail(x)))) ? tail(tail(tail(x))) : null);
+        return xaO2CseScopeHasFfiP(cons(rhs, xaRevPrepend(body, rem)), funs, ctxinfo);
+      } else if (al_equal(hn, "cond")) {
+        return xaO2CseScopeHasFfiP(xaO2CseCondExprs(tail(x), rem), funs, ctxinfo);
+      } else if (al_equal(hn, "case")) {
+        const scr = (pairp(tail(x)) ? nth(1n, x) : null);
+        const cls = (pairp(tail(x)) ? tail(tail(x)) : null);
+        return xaO2CseScopeHasFfiP(cons(scr, xaO2CseCaseExprs(cls, rem)), funs, ctxinfo);
+      } else if ((al_equal(hn, "lambda") || al_equal(hn, "fn"))) {
+        return xaO2CseScopeHasFfiP(rem, funs, ctxinfo);
+      } else if (al_equal(hn, "set!")) {
+        const val = ((pairp(tail(x)) && pairp(tail(tail(x)))) ? nth(2n, x) : null);
+        return xaO2CseScopeHasFfiP(cons(val, rem), funs, ctxinfo);
+      } else if ((al_equal(hn, "funcall") || al_equal(hn, "apply"))) {
+        return true;
+      } else if ((al_equal(cap, "ffi") || al_equal(cap, "io+ffi"))) {
+        return true;
+      } else if (((!(frec === null)) &&
+        (xaO2FunsPureRawP(hn, funs, xaNthSafe(6n, ctxinfo), xaNthSafe(7n, ctxinfo), nth(2n, ctxinfo)) === null))) {
+        return true;
+      } else if (((frec === null) &&
+        (xaO2SpecialHeadP(hn) === null) &&
+        (xaO2NoncallHeadP(hn) === null) &&
+        (xaBuiltinInfo(hn) === null))) {
+        return true;
+      } else {
+        return xaO2CseScopeHasFfiP(xaRevPrepend(tail(x), rem), funs, ctxinfo);
+      }
+    } else {
+      return xaO2CseScopeHasFfiP(xaRevPrepend(x, rem), funs, ctxinfo);
+    }
+  }
+}
+
 /**
  * Attempts dominating CSE for one `let`/`let*` binding: checks eligibility, verifies recurrence, and
  * rewrites the scope.
@@ -3174,6 +3278,13 @@ function xaO2TryCseIn(vname, rhs, scope, allb, idx, isstar, oshad, rtenv, mset, 
       } else {
         const watched = tail(ai);
         if (((isstar === null) && al_truthy(xaO2CseOtherBindsP(watched, allb, idx, 0n)))) {
+          return null;
+        } else if (((!(ctxinfo === null)) &&
+          (!(xaSbGetVal(opname, nth(1n, ctxinfo)) === null)) &&
+          al_truthy((() => {
+            const chk = ((isstar === null) ? xaAppendFast(xaO2CseLaterRhses(allb, idx, 0n, null), scope) : scope);
+            return xaO2CseScopeHasFfiP(chk, nth(1n, ctxinfo), ctxinfo);
+          })()))) {
           return null;
         } else if (al_truthy(xaO2CseOccursLoop(xaPushExprsWith(null, null, scope), rhs, watched))) {
           return xaO2CseRwList(scope, null, null, rhs, stringToSymbol(vname), watched);

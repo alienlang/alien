@@ -260,6 +260,7 @@ inline AlVal al_unquote(AlVal x) { return x; }
     sexp(al_sym("data"), "rt_d_type_i32v", "string", "i32-vec"),
     sexp(al_sym("data"), "rt_d_type_slice", "string", "slice"),
     sexp(al_sym("data"), "rt_d_type_strbuf", "string", "strbuf"),
+    sexp(al_sym("data"), "rt_d_type_eb", "string", "ext-bytes"),
     sexp(al_sym("data"), "rt_d_type_f64", "string", "f64"),
     sexp(al_sym("data"), "rt_d_type_u8v", "string", "u8-vec"),
     sexp(al_sym("data"), "rt_d_type_f64v", "string", "f64-vec"),
@@ -1484,6 +1485,11 @@ inline AlVal al_unquote(AlVal x) { return x; }
                 al_sym("if"),
                 sexp(al_sym("=="), al_sym("kind"), int64_t{208}),
                 sexp(al_sym("ret"), sexp(al_sym("data"), "rt_d_type_strbuf"))
+              ),
+              sexp(
+                al_sym("if"),
+                sexp(al_sym("=="), al_sym("kind"), int64_t{64}),
+                sexp(al_sym("ret"), sexp(al_sym("data"), "rt_d_type_eb"))
               ),
               sexp(
                 al_sym("if"),
@@ -2974,7 +2980,7 @@ inline AlVal al_unquote(AlVal x) { return x; }
               al_sym("!="),
               sexp(
                 al_sym("and"),
-                sexp(al_sym("shr"), int64_t{38305832}, sexp(al_sym("shr"), al_sym("sub"), int64_t{3})),
+                sexp(al_sym("shr"), int64_t{38306088}, sexp(al_sym("shr"), al_sym("sub"), int64_t{3})),
                 int64_t{1}
               ),
               int64_t{0}

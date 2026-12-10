@@ -1,4 +1,4 @@
-// [Alien pure view (cpp) | 159 fns, 0 structs | 0 effectful]
+// [Alien pure view (cpp) | 160 fns, 0 structs | 0 effectful]
 
 #include <any>
 #include <cstddef>
@@ -2700,6 +2700,22 @@ inline std::string al_string_downcase(std::string s) {
   }
 }
 
+/// True when `rt-name` is a provably non-allocating `ext-bytes` runtime leaf eligible for `(attr nogc t)`.
+// local
+[[nodiscard]] AlVal xa_air_l_ext_bytes_nogc_rt_p(auto rt_name) {
+  return xa_str_in(
+    rt_name,
+    "rt_ext_bytes_len",
+    "rt_ext_bytes_u8_at",
+    "rt_ext_bytes_u16_at",
+    "rt_ext_bytes_u32_at",
+    "rt_ext_bytes_eq",
+    "rt_ext_bytes_eq_str_at",
+    "rt_ext_bytes_cmp_str_range",
+    "rt_ext_bytes_crc32c"
+  );
+}
+
 /// Runtime call completion for finished call arguments, choosing tail, multi-value, FFI, and plain call emission.
 // local
 [[nodiscard]] AlVal xa_air_l_finish_args_call_rt(auto data, auto vnames, auto kstk, auto st) {
@@ -2707,7 +2723,8 @@ inline std::string al_string_downcase(std::string s) {
   const auto cap = al_nth(int64_t{1}, data);
   const auto in_tail = al_nth(int64_t{2}, data);
   const auto want_mv = al_nth(int64_t{3}, data);
-  const auto xattrs = xa_air_l_nth_or_nil(data, int64_t{4});
+  const auto xattrs0 = xa_air_l_nth_or_nil(data, int64_t{4});
+  const auto xattrs = al_if(al_truthy(xa_air_l_ext_bytes_nogc_rt_p(rt_name)), [&]() { return al_cons(al_list("nogc", true), xattrs0); }, [&]() { return xattrs0; });
   const auto attrs = al_if(al_is_null(cap), [&]() { return xattrs; }, [&]() { return al_cons(al_list("cap", cap), xattrs); });
   const auto st1 = al_if(al_is_null(cap), [&]() { return st; }, [&]() { return xa_air_l_st_add_cap(st, xa_air_cap_bit(cap)); });
   const auto mv_rt_p = (al_equal(rt_name, "rt_b_apply") ||
@@ -2719,7 +2736,14 @@ inline std::string al_string_downcase(std::string s) {
   const auto call_args = al_cons(al_list(al_sym("imm-sym"), rt_name), xa_air_l_map_vars(vnames, nullptr));
   const auto tg = xa_air_l_tail_retguard_kind(st1);
   const auto tg_ok = (al_is_null(tg) || al_is_str(tg));
-  if (al_equal(rt_name, "rt_b_funcall") &&
+  if (al_equal(rt_name, "rt_ffi_ext_bytes_wrap") &&
+    al_truthy(xa_sb_has_p(" ?wasm", xa_air_l_st_fnsigs(st1)))) {
+    return xa_air_l_cont(
+      al_list(al_sym("err"), "ffi-ext-bytes-wrap is not supported on wasm32"),
+      kstk,
+      st1
+    );
+  } else if (al_equal(rt_name, "rt_b_funcall") &&
     al_is_pair(vnames) &&
     (xa_list_len(al_tail(vnames)) > int64_t{1030})) {
     return xa_air_l_cont(al_list(al_sym("err"), "Too many call arguments (max 1030)"), kstk, st1);

@@ -3397,6 +3397,7 @@ function xaAirRtW2sJevPart06(): unknown {
                   [sym("=="), sym("sub"), 232n],
                   [sym("=="), sym("sub"), 168n],
                   [sym("=="), sym("sub"), 40n],
+                  [sym("=="), sym("sub"), 64n],
                   [sym("=="), sym("sub"), 120n],
                   [sym("=="), sym("sub"), 152n],
                   [sym("=="), sym("sub"), 176n],
@@ -3440,6 +3441,11 @@ function xaAirRtW2sJevPart06(): unknown {
       [[sym("v"), sym("val")], [sym("lo"), sym("i64")], [sym("hi"), sym("i64")]],
       sym("->"),
       [sym("val")],
+      [
+        sym("if"),
+        [sym("!="), [sym("call"), "rt_ext_bytes_prescan_no_host_chk", [sym("val->i64"), sym("v")]], 0n],
+        [sym("ret"), [null]]
+      ],
       [
         sym("let*"),
         [
