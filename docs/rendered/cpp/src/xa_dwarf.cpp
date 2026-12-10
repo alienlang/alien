@@ -1,4 +1,4 @@
-// [Alien pure view (cpp) | 131 fns, 0 structs | 5 effectful]
+// [Alien pure view (cpp) | 142 fns, 0 structs | 5 effectful]
 
 #include <any>
 #include <cstddef>
@@ -336,6 +336,11 @@ template <typename T> inline bool al_is_int(const T& x) {
   else if constexpr (requires { x.has_value(); *x; }) return x.has_value() && al_is_int(*x);
   else { (void)x; return false; }
 }
+template <typename T> inline bool al_is_map(const T& x) {
+  if constexpr (requires { typename std::decay_t<T>::mapped_type; }) { (void)x; return true; }
+  else if constexpr (requires { x.has_value(); *x; }) return x.has_value() && al_is_map(*x);
+  else { (void)x; return false; }
+}
 template <typename T> inline int64_t al_int(const T& x) {
   using D = std::decay_t<T>;
   if constexpr (std::is_integral_v<D> && !std::is_same_v<D, bool>) return static_cast<int64_t>(x);
@@ -508,6 +513,8 @@ inline std::string al_read_file(const std::string&) { return {}; }
 [[nodiscard]] AlVal xa_dw_norm_segs(auto p, auto i, auto n, auto acc);
 [[nodiscard]] AlVal xa_dw_norm_join(auto segs, auto acc);
 [[nodiscard]] AlVal xa_dw_dir_prefix_p(auto p, auto old);
+[[nodiscard]] AlVal xa_dw_collect_inl_callees(auto nodes, auto seen, auto acc);
+[[nodiscard]] AlVal xa_dw_inl_dies(auto nodes, auto abs_map, auto acc);
 [[nodiscard]] AlVal xa_dw_aranges_tuples(auto runs, auto acc);
 [[nodiscard]] AlVal xa_dw_label_syms(auto lbls, auto addr, auto size, auto acc);
 [[nodiscard]] AlVal xa_dw_butlast(auto xs, auto acc);
@@ -1163,6 +1170,7 @@ inline std::string al_read_file(const std::string&) { return {}; }
     (al_len(lbl) > int64_t{0}) &&
     (!(al_at_c<0>(lbl) == int64_t{46})) &&
     (!(al_truthy(xa_dw_prefix_p(lbl, "xjta_")))) &&
+    (!(al_truthy(xa_dw_prefix_p(lbl, "xjtb_")))) &&
     (!(al_truthy(xa_dw_prefix_p(lbl, "xjtd_")))) &&
     (!(al_truthy(xa_dw_prefix_p(lbl, "xdbg_")))));
 }
@@ -1946,9 +1954,11 @@ inline std::string al_read_file(const std::string&) { return {}; }
   return int64_t{32768};
 }
 
-/// The abbreviation table: 1 compile unit, 2 subprogram with declaration file/line, 3 subprogram without, 4
-/// subprogram with declaration and parameter children, 5 parameter with a location list, 6 parameter without a
-/// location, 7 base type.
+/// The abbreviation table:
+/// 1 CU, 2 subprogram (decl, no kids), 3 subprogram (no decl, no kids), 4 subprogram (decl, frame_base, kids),
+/// 5 formal_parameter (loclist), 6 formal_parameter (no loc), 7 base_type,
+/// 8 variable (loclist), 9 variable (exprloc), 10 abstract subprogram (DW_INL_inlined),
+/// 11 inlined_subroutine (no kids), 12 inlined_subroutine (with kids), 13 lexical_block (with kids).
 [[nodiscard]] AlVal xa_dw_abbrev() {
   return xa_dwc_bytes(
     al_reverse(al_list(
@@ -2010,6 +2020,8 @@ inline std::string al_read_file(const std::string&) { return {}; }
       int64_t{1},
       int64_t{18},
       int64_t{6},
+      int64_t{64},
+      int64_t{24},
       int64_t{0},
       int64_t{0},
       int64_t{5},
@@ -2043,42 +2055,192 @@ inline std::string al_read_file(const std::string&) { return {}; }
       int64_t{11},
       int64_t{0},
       int64_t{0},
+      int64_t{8},
+      int64_t{52},
+      int64_t{0},
+      int64_t{3},
+      int64_t{8},
+      int64_t{58},
+      int64_t{15},
+      int64_t{59},
+      int64_t{15},
+      int64_t{73},
+      int64_t{19},
+      int64_t{2},
+      int64_t{23},
+      int64_t{0},
+      int64_t{0},
+      int64_t{9},
+      int64_t{52},
+      int64_t{0},
+      int64_t{3},
+      int64_t{8},
+      int64_t{58},
+      int64_t{15},
+      int64_t{59},
+      int64_t{15},
+      int64_t{73},
+      int64_t{19},
+      int64_t{2},
+      int64_t{24},
+      int64_t{0},
+      int64_t{0},
+      int64_t{10},
+      int64_t{46},
+      int64_t{0},
+      int64_t{3},
+      int64_t{8},
+      int64_t{58},
+      int64_t{15},
+      int64_t{59},
+      int64_t{15},
+      int64_t{32},
+      int64_t{11},
+      int64_t{0},
+      int64_t{0},
+      int64_t{11},
+      int64_t{29},
+      int64_t{0},
+      int64_t{49},
+      int64_t{19},
+      int64_t{17},
+      int64_t{1},
+      int64_t{18},
+      int64_t{6},
+      int64_t{88},
+      int64_t{15},
+      int64_t{89},
+      int64_t{15},
+      int64_t{0},
+      int64_t{0},
+      int64_t{12},
+      int64_t{29},
+      int64_t{1},
+      int64_t{49},
+      int64_t{19},
+      int64_t{17},
+      int64_t{1},
+      int64_t{18},
+      int64_t{6},
+      int64_t{88},
+      int64_t{15},
+      int64_t{89},
+      int64_t{15},
+      int64_t{0},
+      int64_t{0},
+      int64_t{13},
+      int64_t{11},
+      int64_t{1},
+      int64_t{17},
+      int64_t{1},
+      int64_t{18},
+      int64_t{6},
+      int64_t{0},
+      int64_t{0},
       int64_t{0}
     ))
   );
 }
 
-/// DIE of the `aln_value` base type every parameter has: a signed 64-bit word (the location expressions untag
-/// fixnums).
-[[nodiscard]] AlVal xa_dw_base_type_die() {
-  return xa_dw_join(
-    al_list(
-      xa_dw_u8(int64_t{7}),
-      xa_dw_cstr("aln_value"),
-      xa_dw_u8(int64_t{5}),
-      xa_dw_u8(int64_t{8})
-    )
-  );
+/// DIE of one DWARF 4 base type (`DW_TAG_base_type`, abbrev 7).
+[[nodiscard]] AlVal xa_dw_one_base_type(auto name, auto enc, auto sz) {
+  return xa_dw_join(al_list(xa_dw_u8(int64_t{7}), xa_dw_cstr(name), xa_dw_u8(enc), xa_dw_u8(sz)));
 }
 
-/// DIEs of the parameter entries `ps` (`(name . loclist-offset-or-nil)`), typed by the DIE at CU offset `ty`.
-[[nodiscard]] AlVal xa_dw_param_dies(auto ps, auto ty, auto acc) {
+/// Emit the four Alien DWARF base types (`aln_value`, `i64`, `f64`, `b1`) starting at CU offset `off`:
+/// returns `(bytes . type-key->cu-offset-map)`.
+[[nodiscard]] AlVal xa_dw_base_types(auto off) {
+  const auto b_val = xa_dw_one_base_type("aln_value", int64_t{5}, int64_t{8});
+  const auto o_i64 = al_fx_add(off, al_len(b_val));
+  const auto b_i64 = xa_dw_one_base_type("i64", int64_t{5}, int64_t{8});
+  const auto o_f64 = al_fx_add(o_i64, al_len(b_i64));
+  const auto b_f64 = xa_dw_one_base_type("f64", int64_t{4}, int64_t{8});
+  const auto o_b1 = al_fx_add(o_f64, al_len(b_f64));
+  const auto b_b1 = xa_dw_one_base_type("b1", int64_t{2}, int64_t{1});
+  const auto tm = al_put(al_put(al_put(al_put(AlMap{}, "val", off), "i64", o_i64), "f64", o_f64), "b1", o_b1);
+  return al_cons(xa_dw_join(al_list(b_val, b_i64, b_f64, b_b1)), tm);
+}
+
+/// Collect all distinct callee names from an inline node list (using mutual helper for nested children).
+[[nodiscard]] AlVal xa_dw_collect_inl_callees_kids(auto kids, auto seen, auto acc) {
+  if (al_is_null(kids)) {
+    return al_cons(seen, acc);
+  } else {
+    return xa_dw_collect_inl_callees(kids, seen, acc);
+  }
+}
+
+/// Collect all distinct callee names referenced by inline span nodes `nodes`.
+[[nodiscard]] AlVal xa_dw_collect_inl_callees(auto nodes, auto seen, auto acc) {
+  if (al_is_null(nodes)) {
+    return al_cons(seen, acc);
+  } else {
+    const auto nd = al_head(nodes);
+    const auto nm = al_at_c<0>(nd);
+    const auto s1 = al_if(al_has(seen, nm), [&]() { return seen; }, [&]() { return al_put(seen, nm, true); });
+    const auto a1 = al_if(al_has(seen, nm), [&]() { return acc; }, [&]() { return al_cons(nm, acc); });
+    const auto kr = xa_dw_collect_inl_callees_kids(al_at_c<5>(nd), s1, a1);
+    return xa_dw_collect_inl_callees(al_tail(nodes), al_head(kr), al_tail(kr));
+  }
+}
+
+/// Collect all distinct callee names across all functions in `inl-spans` (`fn-start -> node-list`).
+[[nodiscard]] AlVal xa_dw_all_inl_callees(auto ks, auto inl_spans, auto seen, auto acc) {
+  if (al_is_null(ks)) {
+    return al_reverse(acc);
+  } else {
+    const auto r = xa_dw_collect_inl_callees(al_get(inl_spans, al_head(ks)), seen, acc);
+    return xa_dw_all_inl_callees(al_tail(ks), inl_spans, al_head(r), al_tail(r));
+  }
+}
+
+/// Emit abstract `DW_TAG_subprogram` DIEs (abbrev 10, `DW_INL_inlined`) for `callees` starting at CU offset `off`:
+/// returns `(bytes . callee-name->cu-offset-map)`.
+[[nodiscard]] AlVal xa_dw_abstract_subs(auto callees, auto lmap, auto off, auto parts, auto m) {
+  if (al_is_null(callees)) {
+    return al_cons(xa_dw_join(al_reverse(parts)), m);
+  } else {
+    const auto nm = al_head(callees);
+    const auto fl = al_if(al_is_map(lmap), [&]() { return al_get(lmap, nm); }, [&]() { return nullptr; });
+    const auto file = al_if(al_is_pair(fl), [&]() { return al_head(fl); }, [&]() { return int64_t{1}; });
+    const auto line = al_if(al_is_pair(fl), [&]() { return al_tail(fl); }, [&]() { return int64_t{1}; });
+    const auto die = xa_dw_join(
+      al_list(
+        xa_dw_u8(int64_t{10}),
+        xa_dw_cstr(nm),
+        xa_dw_uleb(file),
+        xa_dw_uleb(line),
+        xa_dw_u8(int64_t{1})
+      )
+    );
+    return xa_dw_abstract_subs(
+      al_tail(callees),
+      lmap,
+      al_fx_add(off, al_len(die)),
+      al_cons(die, parts),
+      al_put(m, nm, off)
+    );
+  }
+}
+
+/// DIEs of the parameter entries `ps` (`(name . loclist-offset-or-nil)`), typed by `ty-val`.
+[[nodiscard]] AlVal xa_dw_param_dies(auto ps, auto ty_val, auto acc) {
   if (al_is_null(ps)) {
     return xa_dw_join(al_reverse(acc));
   } else {
     const auto p = al_head(ps);
     return xa_dw_param_dies(
       al_tail(ps),
-      ty,
+      ty_val,
       al_cons([&]() -> AlVal {
         if (al_is_null(al_tail(p))) {
-          return xa_dw_join(al_list(xa_dw_u8(int64_t{6}), xa_dw_cstr(al_head(p)), xa_dw_u32(ty)));
+          return xa_dw_join(al_list(xa_dw_u8(int64_t{6}), xa_dw_cstr(al_head(p)), xa_dw_u32(ty_val)));
         } else {
           return xa_dw_join(
             al_list(
               xa_dw_u8(int64_t{5}),
               xa_dw_cstr(al_head(p)),
-              xa_dw_u32(ty),
+              xa_dw_u32(ty_val),
               xa_dw_u32(al_tail(p))
             )
           );
@@ -2088,7 +2250,119 @@ inline std::string al_read_file(const std::string&) { return {}; }
   }
 }
 
-/// DIE bytes of one function record.
+/// DIEs of local variable entries `vs` (`#(nm file line vty loc-off expr-or-nil block-p saddr eaddr)`),
+/// wrapping shadowed inner bindings in `DW_TAG_lexical_block` (abbrev 13).
+[[nodiscard]] AlVal xa_dw_var_dies(auto vs, auto ty_map, auto acc) {
+  if (al_is_null(vs)) {
+    return xa_dw_join(al_reverse(acc));
+  } else {
+    const auto v = al_head(vs);
+    const auto ty0 = al_get(ty_map, al_at_c<3>(v));
+    const auto ty = al_if(al_is_int(ty0), [&]() { return ty0; }, [&]() { return al_get(ty_map, "val"); });
+    const auto file = al_if((al_at_c<1>(v) > int64_t{0}), [&]() { return al_at_c<1>(v); }, [&]() { return int64_t{1}; });
+    const auto line = al_if((al_at_c<2>(v) > int64_t{0}), [&]() { return al_at_c<2>(v); }, [&]() { return int64_t{1}; });
+    const auto expr = al_at_c<5>(v);
+    const auto vdie = [&]() -> AlVal {
+      if (al_is_str(expr)) {
+        return xa_dw_join(
+          al_list(
+            xa_dw_u8(int64_t{9}),
+            xa_dw_cstr(al_at_c<0>(v)),
+            xa_dw_uleb(file),
+            xa_dw_uleb(line),
+            xa_dw_u32(ty),
+            xa_dw_uleb(al_len(expr)),
+            expr
+          )
+        );
+      } else {
+        return xa_dw_join(
+          al_list(
+            xa_dw_u8(int64_t{8}),
+            xa_dw_cstr(al_at_c<0>(v)),
+            xa_dw_uleb(file),
+            xa_dw_uleb(line),
+            xa_dw_u32(ty),
+            xa_dw_u32(al_at_c<4>(v))
+          )
+        );
+      }
+    }();
+    const auto die = [&]() -> AlVal {
+      if ((al_len(v) > int64_t{8}) && al_truthy(al_at_c<6>(v))) {
+        return xa_dw_join(
+          al_list(
+            xa_dw_u8(int64_t{13}),
+            xa_dw_u64(al_at_c<7>(v)),
+            xa_dw_u32(al_fx_sub(al_at_c<8>(v), al_at_c<7>(v))),
+            vdie,
+            xa_dw_u8(int64_t{0})
+          )
+        );
+      } else {
+        return vdie;
+      }
+    }();
+    return xa_dw_var_dies(al_tail(vs), ty_map, al_cons(die, acc));
+  }
+}
+
+/// Mutual helper for nested `DW_TAG_inlined_subroutine` children.
+[[nodiscard]] AlVal xa_dw_inl_dies_kids(auto kids, auto abs_map) {
+  return xa_dw_inl_dies(kids, abs_map, nullptr);
+}
+
+/// DIEs of `DW_TAG_inlined_subroutine` nodes `#(callee call-file call-line lo hi kids)`.
+[[nodiscard]] AlVal xa_dw_inl_dies(auto nodes, auto abs_map, auto acc) {
+  if (al_is_null(nodes)) {
+    return xa_dw_join(al_reverse(acc));
+  } else {
+    const auto nd = al_head(nodes);
+    const auto aoff = al_get(abs_map, al_at_c<0>(nd));
+    const auto kids = al_at_c<5>(nd);
+    const auto cf = al_if((al_at_c<1>(nd) > int64_t{0}), [&]() { return al_at_c<1>(nd); }, [&]() { return int64_t{1}; });
+    const auto cl = al_if((al_at_c<2>(nd) > int64_t{0}), [&]() { return al_at_c<2>(nd); }, [&]() { return int64_t{1}; });
+    const auto lo = al_at_c<3>(nd);
+    const auto hi = al_at_c<4>(nd);
+    if ((!al_is_int(aoff)) || (lo >= hi)) {
+      return xa_dw_inl_dies(al_tail(nodes), abs_map, acc);
+    } else {
+      return xa_dw_inl_dies(
+        al_tail(nodes),
+        abs_map,
+        al_cons([&]() -> AlVal {
+          if (al_is_null(kids)) {
+            return xa_dw_join(
+              al_list(
+                xa_dw_u8(int64_t{11}),
+                xa_dw_u32(aoff),
+                xa_dw_u64(lo),
+                xa_dw_u32(al_fx_sub(hi, lo)),
+                xa_dw_uleb(cf),
+                xa_dw_uleb(cl)
+              )
+            );
+          } else {
+            return xa_dw_join(
+              al_list(
+                xa_dw_u8(int64_t{12}),
+                xa_dw_u32(aoff),
+                xa_dw_u64(lo),
+                xa_dw_u32(al_fx_sub(hi, lo)),
+                xa_dw_uleb(cf),
+                xa_dw_uleb(cl),
+                xa_dw_inl_dies_kids(kids, abs_map),
+                xa_dw_u8(int64_t{0})
+              )
+            );
+          }
+        }(), acc)
+      );
+    }
+  }
+}
+
+/// DIE bytes of one function record without children.
 [[nodiscard]] AlVal xa_dw_subprogram_die(auto f) {
   if (al_at_c<5>(f) > int64_t{0}) {
     return xa_dw_join(
@@ -2113,8 +2387,65 @@ inline std::string al_read_file(const std::string&) { return {}; }
   }
 }
 
-/// DIE of a function record with a line and parameters `ps`, typed by the DIE at CU offset `ty`.
-[[nodiscard]] AlVal xa_dw_subprogram_die_params(auto f, auto ps, auto ty) {
+/// Collect top-level `(lo . hi)` PC intervals of inline nodes `inls`.
+[[nodiscard]] AlVal xa_dw_inl_ranges(auto inls, auto acc) {
+  if (al_is_null(inls)) {
+    return acc;
+  } else {
+    const auto nd = al_head(inls);
+    return xa_dw_inl_ranges(al_tail(inls), al_cons(al_cons(al_at_c<3>(nd), al_at_c<4>(nd)), acc));
+  }
+}
+
+/// True when `[s, e)` overlaps any `(lo . hi)` interval in `rs`.
+[[nodiscard]] AlVal xa_dw_range_overlaps_p(auto s, auto e, auto rs) {
+  if (al_is_null(rs)) {
+    return nullptr;
+  } else if ((s < al_tail(al_head(rs))) && (e > al_head(al_head(rs)))) {
+    return true;
+  } else {
+    return xa_dw_range_overlaps_p(s, e, al_tail(rs));
+  }
+}
+
+/// Clear `block-p` on any shadowed local variable whose `[saddr, eaddr)` overlaps an inline range or an earlier
+/// lexical block in the same subprogram so sibling DWARF scope ranges are strictly disjoint.
+[[nodiscard]] AlVal xa_dw_filter_var_blocks(auto vs, auto used, auto acc) {
+  if (al_is_null(vs)) {
+    return al_reverse(acc);
+  } else {
+    const auto v = al_head(vs);
+    if ((al_len(v) > int64_t{8}) && al_truthy(al_at_c<6>(v))) {
+      const auto s = al_at_c<7>(v);
+      const auto e = al_at_c<8>(v);
+      if (al_truthy(xa_dw_range_overlaps_p(s, e, used))) {
+        return xa_dw_filter_var_blocks(
+          al_tail(vs),
+          used,
+          al_cons(std::vector<AlVal>{
+            al_at_c<0>(v),
+            al_at_c<1>(v),
+            al_at_c<2>(v),
+            al_at_c<3>(v),
+            al_at_c<4>(v),
+            al_at_c<5>(v),
+            nullptr,
+            s,
+            e,
+          }, acc)
+        );
+      } else {
+        return xa_dw_filter_var_blocks(al_tail(vs), al_cons(al_cons(s, e), used), al_cons(v, acc));
+      }
+    } else {
+      return xa_dw_filter_var_blocks(al_tail(vs), used, al_cons(v, acc));
+    }
+  }
+}
+
+/// DIE of a function record with children (`ps` parameters, `vs` local variables, `inls` inlined subroutines).
+[[nodiscard]] AlVal xa_dw_subprogram_die_kids(auto f, auto ps, auto vs, auto inls, auto ty_map, auto abs_map) {
+  const auto vs1 = al_if(al_is_null(vs), [&]() { return nullptr; }, [&]() { return xa_dw_filter_var_blocks(vs, xa_dw_inl_ranges(inls, nullptr), nullptr); });
   return xa_dw_join(
     al_list(
       xa_dw_u8(int64_t{4}),
@@ -2123,33 +2454,41 @@ inline std::string al_read_file(const std::string&) { return {}; }
       xa_dw_uleb(al_at_c<5>(f)),
       xa_dw_u64(al_at_c<0>(f)),
       xa_dw_u32(al_fx_sub(al_at_c<1>(f), al_at_c<0>(f))),
-      xa_dw_param_dies(ps, ty, nullptr),
+      xa_dw_u8(int64_t{1}),
+      xa_dw_u8(int64_t{156}),
+      al_if(al_is_null(ps), [&]() { return ""; }, [&]() { return xa_dw_param_dies(ps, al_get(ty_map, "val"), nullptr); }),
+      al_if(al_is_null(vs1), [&]() { return ""; }, [&]() { return xa_dw_var_dies(vs1, ty_map, nullptr); }),
+      al_if(al_is_null(inls), [&]() { return ""; }, [&]() { return xa_dw_inl_dies(inls, abs_map, nullptr); }),
       xa_dw_u8(int64_t{0})
     )
   );
 }
 
-/// DIE byte strings of the function records, in order; `pm` maps a record start to its parameter entries (nil when
-/// the CU has no parameter information).
-[[nodiscard]] AlVal xa_dw_subprogram_dies(auto fs, auto pm, auto ty, auto acc) {
+/// DIE byte strings of the function records, in order; `pm`/`vm`/`inlm` map record start to params/vars/inlines.
+[[nodiscard]] AlVal xa_dw_subprogram_dies(auto fs, auto pm, auto vm, auto inlm, auto ty_map, auto abs_map, auto acc) {
   if (al_is_null(fs)) {
     return al_reverse(acc);
   } else {
     const auto f = al_head(fs);
-    const auto ps = al_if((al_truthy(pm) && (al_at_c<5>(f) > int64_t{0})), [&]() { return al_get(pm, al_at_c<0>(f)); }, [&]() { return nullptr; });
+    const auto has_line = (al_at_c<5>(f) > int64_t{0});
+    const auto ps = al_if((al_truthy(has_line) && al_is_map(pm)), [&]() { return al_get(pm, al_at_c<0>(f)); }, [&]() { return nullptr; });
+    const auto vs = al_if((al_truthy(has_line) && al_is_map(vm)), [&]() { return al_get(vm, al_at_c<0>(f)); }, [&]() { return nullptr; });
+    const auto inls = al_if((al_truthy(has_line) && al_is_map(inlm)), [&]() { return al_get(inlm, al_at_c<0>(f)); }, [&]() { return nullptr; });
     return xa_dw_subprogram_dies(
       al_tail(fs),
       pm,
-      ty,
-      al_cons(al_if(al_is_null(ps), [&]() { return xa_dw_subprogram_die(f); }, [&]() { return xa_dw_subprogram_die_params(f, ps, ty); }), acc)
+      vm,
+      inlm,
+      ty_map,
+      abs_map,
+      al_cons(al_if((al_is_null(ps) && al_is_null(vs) && al_is_null(inls)), [&]() { return xa_dw_subprogram_die(f); }, [&]() { return xa_dw_subprogram_die_kids(f, ps, vs, inls, ty_map, abs_map); }), acc)
     );
   }
 }
 
-/// One compile unit of `.debug_info`: header (version 4, abbrev offset 0, 8-byte addresses), the CU DIE (its range
-/// list at `ranges-off`, its line program at `line-off`), the `aln_value` base type when parameter map `pm` is given,
-/// and the subprograms of `fs`.
-[[nodiscard]] AlVal xa_dw_cu_info(auto fs, auto name, auto comp_dir, auto ranges_off, auto line_off, auto pm) {
+/// One compile unit of `.debug_info`: header (version 4, abbrev offset 0, 8-byte addresses), the CU DIE, optional
+/// base types and abstract inlined subprograms when `extra` (`#(pm vm inlm lmap)`) is given, and the subprograms.
+[[nodiscard]] AlVal xa_dw_cu_info(auto fs, auto name, auto comp_dir, auto ranges_off, auto line_off, auto extra) {
   const auto cu = xa_dw_join(
     al_list(
       xa_dw_u8(int64_t{1}),
@@ -2162,9 +2501,19 @@ inline std::string al_read_file(const std::string&) { return {}; }
       xa_dw_u32(line_off)
     )
   );
-  const auto ty = al_fx_add(int64_t{11}, al_len(cu));
-  const auto bt = al_if(al_is_null(pm), [&]() { return nullptr; }, [&]() { return al_list(xa_dw_base_type_die()); });
-  const auto body = xa_dw_join(al_cons(cu, al_append(bt, al_append(xa_dw_subprogram_dies(fs, pm, ty, nullptr), al_list(xa_dw_u8(int64_t{0}))))));
+  const auto pm = al_if(al_is_vec(extra), [&]() { return al_at_c<0>(extra); }, [&]() { return nullptr; });
+  const auto vm = al_if(al_is_vec(extra), [&]() { return al_at_c<1>(extra); }, [&]() { return nullptr; });
+  const auto inlm = al_if(al_is_vec(extra), [&]() { return al_at_c<2>(extra); }, [&]() { return nullptr; });
+  const auto lmap = al_if(al_is_vec(extra), [&]() { return al_at_c<3>(extra); }, [&]() { return nullptr; });
+  const auto off0 = al_fx_add(int64_t{11}, al_len(cu));
+  const auto need_bt = ((al_is_map(pm) && (al_len(pm) > int64_t{0})) ||
+    (al_is_map(vm) && (al_len(vm) > int64_t{0})));
+  const auto bt = al_if(al_truthy(need_bt), [&]() { return xa_dw_base_types(off0); }, [&]() { return al_cons("", AlMap{}); });
+  const auto off1 = al_fx_add(off0, al_len(al_head(bt)));
+  const auto callees = al_if((al_is_map(inlm) && (al_len(inlm) > int64_t{0})), [&]() { return xa_dw_all_inl_callees(al_map_keys(inlm), inlm, AlMap{}, nullptr); }, [&]() { return nullptr; });
+  const auto ab = al_if(al_is_null(callees), [&]() { return al_cons("", AlMap{}); }, [&]() { return xa_dw_abstract_subs(callees, lmap, off1, nullptr, AlMap{}); });
+  const auto subs = xa_dw_subprogram_dies(fs, pm, vm, inlm, al_tail(bt), al_tail(ab), nullptr);
+  const auto body = xa_dw_join(al_cons(cu, al_cons(al_head(bt), al_cons(al_head(ab), al_append(subs, al_list(xa_dw_u8(int64_t{0})))))));
   const auto hdr = xa_dw_join(al_list(xa_dw_u16(int64_t{4}), xa_dw_u32(int64_t{0}), xa_dw_u8(int64_t{8})));
   return xa_dw_join(al_list(xa_dw_u32(al_fx_add(al_len(hdr), al_len(body))), hdr, body));
 }
@@ -2391,10 +2740,10 @@ inline std::string al_read_file(const std::string&) { return {}; }
   return al_cat(xa_dw_u32(al_len(after_len)), after_len);
 }
 
-/// The DWARF sections for the program CU (records `ufs`, statement rows `uss`, parameter information `upar` =
-/// `(start->entries . debug-loc)` or nil, displayed sources `usrcs`, directory `comp-dir`) and the runtime CU (records
-/// `rfs`, displayed sources `rsrcs`, directory `rt-comp-dir`): `#(info line ranges aranges loc)`.
-[[nodiscard]] AlVal xa_dw_debug_sections(auto ufs, auto uss, auto upar, auto usrcs, auto rfs, auto rsrcs, auto comp_dir, auto rt_comp_dir) {
+/// The DWARF sections for the program CU (records `ufs`, statement rows `uss`, extra `#(pm vm inlm lmap loc-bytes)`
+/// or nil, displayed sources `usrcs`, directory `comp-dir`) and the runtime CU (records `rfs`, displayed sources
+/// `rsrcs`, directory `rt-comp-dir`): `#(info line ranges aranges loc)`.
+[[nodiscard]] AlVal xa_dw_debug_sections(auto ufs, auto uss, auto uext, auto usrcs, auto rfs, auto rsrcs, auto comp_dir, auto rt_comp_dir) {
   const auto l1 = xa_dw_line(ufs, usrcs, uss);
   const auto l2 = xa_dw_line(rfs, rsrcs, nullptr);
   const auto u_runs = xa_dw_runs(ufs, int64_t{0}, nullptr, nullptr);
@@ -2406,7 +2755,7 @@ inline std::string al_read_file(const std::string&) { return {}; }
     comp_dir,
     int64_t{0},
     int64_t{0},
-    al_if(al_is_null(upar), [&]() { return nullptr; }, [&]() { return al_head(upar); })
+    uext
   );
   const auto i2 = xa_dw_cu_info(rfs, "<alien-runtime>", rt_comp_dir, al_len(rg1), al_len(l1), nullptr);
   return std::vector<AlVal>{
@@ -2414,7 +2763,7 @@ inline std::string al_read_file(const std::string&) { return {}; }
     al_cat(l1, l2),
     al_cat(rg1, xa_dw_ranges(r_runs, nullptr)),
     al_cat(xa_dw_aranges(u_runs, int64_t{0}), xa_dw_aranges(r_runs, al_len(i1))),
-    al_if(al_is_null(upar), [&]() { return ""; }, [&]() { return al_tail(upar); }),
+    al_if(al_is_vec(uext), [&]() { return al_at_c<4>(uext); }, [&]() { return ""; }),
   };
 }
 
@@ -2704,8 +3053,8 @@ inline std::string al_read_file(const std::string&) { return {}; }
 }
 
 /// ELF finisher of every M4b x86-64 codegen path: an ordinary build gets `xa-stream-finish-elf-opts` unchanged; a
-/// module flagged `:dbg` gets `#(xa-dwarf-capture layout funs)` instead, carrying the finisher's layout and the
-/// module's function table up to `xa-compile-air-m4b-elf-dbg`.
+/// module flagged `:dbg` gets `#(xa-dwarf-capture layout funs ftypes dbg-ctx)` instead, carrying the finisher's
+/// layout, function table, type table, and `:dbg` metadata up to `xa-compile-air-m4b-elf-dbg`.
 [[nodiscard]] AlVal xa_dwarf_finish_elf(auto cmod, auto sst, auto rtdata, auto udata, auto note_desc) {
   if (al_is_null(xa_cmod_xcmdbg(cmod))) {
     return xa_stream_finish_elf_opts(sst, rtdata, udata, int64_t{0}, note_desc);
@@ -2722,6 +3071,7 @@ inline std::string al_read_file(const std::string&) { return {}; }
           return nullptr;
         }
       }(),
+      xa_cmod_xcmdbg(cmod),
     };
   }
 }
@@ -3001,20 +3351,34 @@ inline std::string al_read_file(const std::string&) { return {}; }
   );
   const auto disp = xa_dw_display(dbg);
   const auto ufs = xa_dw_filter_user(fs, true, nullptr);
+  const auto dctx = al_if((al_len(cap) > int64_t{4}), [&]() { return al_at_c<4>(cap); }, [&]() { return nullptr; });
+  const auto inl_map = al_if((al_is_vec(dctx) && (al_len(dctx) > int64_t{3}) && al_is_vec(al_at_c<3>(dctx))), [&]() { return al_at_c<1>(al_at_c<3>(dctx)); }, [&]() { return nullptr; });
+  const auto fn_locs = al_if((al_is_vec(dctx) && (al_len(dctx) > int64_t{4})), [&]() { return al_at_c<4>(dctx); }, [&]() { return nullptr; });
+  const auto vstarts = xa_dws_var_starts(al_map_keys(tbl), tbl, lo, hi, AlMap{});
+  const auto jts = xa_dwl_jt_addrs(al_map_keys(tbl), tbl, lo, hi, nullptr);
+  const auto inlm = xa_dws_inline_spans(tbl, inl_map, ufs, lo, hi);
+  const auto va = xa_dwl_cu_all(
+    ufs,
+    funs,
+    al_if((al_len(cap) > int64_t{3}), [&]() { return al_at_c<3>(cap); }, [&]() { return nullptr; }),
+    img,
+    int64_t{4194304},
+    fn_locs,
+    vstarts,
+    jts,
+    a64,
+    nullptr,
+    AlMap{},
+    AlMap{},
+    int64_t{0},
+    nullptr,
+    nullptr
+  );
+  const auto uext = std::vector<AlVal>{al_at_c<0>(va), al_at_c<1>(va), inlm, al_at_c<0>(sc), al_at_c<2>(va)};
   const auto dw = xa_dw_debug_sections(
     ufs,
     xa_dws_label_rows(tbl, lo, hi),
-    xa_dwl_cu_params(
-      ufs,
-      funs,
-      al_if((al_len(cap) > int64_t{3}), [&]() { return al_at_c<3>(cap); }, [&]() { return nullptr; }),
-      img,
-      int64_t{4194304},
-      AlMap{},
-      int64_t{0},
-      nullptr,
-      a64
-    ),
+    uext,
     al_at_c<1>(disp),
     xa_dw_filter_user(fs, nullptr, nullptr),
     al_append(al_at_c<3>(disp), al_list("<alien-runtime>")),

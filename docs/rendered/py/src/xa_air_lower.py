@@ -3235,7 +3235,8 @@ def xa_air_l_lookup_var(vh, st):
 # Bind a lexical variable in the environment, allocating a threaded `(mut key)` slot when the name is
 # mutated by `__xa_setq`.
 def xa_air_l_bind_lex(nm, ssa_var, env, st0):
-    st = (st0 if (xa_air_l_st_fbip(st0) is None) else xa_air_l_uniq_bind(st0, nm, ssa_var))
+    st_d = (st0 if (xa_air_l_st_dbg(st0) is None) else xa_dws_l_record_local(st0, nm, ssa_var))
+    st = (st_d if (xa_air_l_st_fbip(st_d) is None) else xa_air_l_uniq_bind(st_d, nm, ssa_var))
     sq = xa_air_l_st_setqnames(st)
     if ((sq is None) or (xa_sb_has_p(nm, sq) is None)):
         return cons(xa_sb_put(nm, ssa_var, env), st)

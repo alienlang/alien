@@ -2333,7 +2333,7 @@ fun xaParMergeChunksRange(resVec: Any?, idx: Any?, endIdx: Any?, mod1b: Any?, vb
             resVec,
             idx + 1L,
             endIdx,
-            mod1b,
+            xaDwsMergeDbgCmod(mod1b, cres, 11L),
             vbase,
             pos + cpos,
             gtbl1,

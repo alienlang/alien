@@ -3445,7 +3445,8 @@ func xaAirLLookupVar(_ vh: Any?, _ st: Any?) -> Any? {
 /// Bind a lexical variable in the environment, allocating a threaded `(mut key)` slot when the name is
 /// mutated by `__xa_setq`.
 func xaAirLBindLex(_ nm: Any?, _ ssaVar: Any?, _ env: Any?, _ st0: Any?) -> Any? {
-    let st = (xaAirLStFbip(st0) == nil ? st0 : xaAirLUniqBind(st0, nm, ssaVar))
+    let stD = (xaAirLStDbg(st0) == nil ? st0 : xaDwsLRecordLocal(st0, nm, ssaVar))
+    let st = (xaAirLStFbip(stD) == nil ? stD : xaAirLUniqBind(stD, nm, ssaVar))
     let sq = xaAirLStSetqnames(st)
     if (sq == nil || (xaSbHasP(nm, sq)) == nil) {
         return (xaSbPut(nm, ssaVar, env), st)

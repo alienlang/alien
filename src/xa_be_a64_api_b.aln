@@ -2276,12 +2276,14 @@
              (min-guard (if (xa-be-a64-fr-frameless-p fr) 0 (fx+ tot-bytes 16)))
              (chk (if check-p
                     (xa-be-a64-check-ir-full ir-list (xa-be-a64-fr-counted-p fr) n-gc-slots noguard-p min-guard)
-                    (cons t nil))))
+                    (cons t nil)))
+             (dfin (xa-dws-a64-finish-fn ir-list (cdr em) (xa-be-a64-fn-lbl fname fn-lbl-map) air-l-fn loc-map vmap fr
+                     (not (eq ir-rcs ir-tco)) (not (eq ir-list ir-pp)) new-cmod ev-p)))
         (if (null (car chk))
           (xa-air-err (cat "Post-emission A64 IR check failed in "
                         (cat fname (cat ": " (xa-be-a64-join-errs (cdr chk))))))
           (xa-air-ok
-            (xa-be-a64-ev-payload ev-p (if ev-p ir-list (xa-dws-a64-label ir-list (cdr em) (xa-be-a64-fn-lbl fname fn-lbl-map))) (xa-dws-x64-reset new-cmod) (list n-vregs n-gc-slots tot-bytes (xa-air-ra-res-mode ra-res))
+            (xa-be-a64-ev-payload ev-p (car dfin) (cdr dfin) (list n-vregs n-gc-slots tot-bytes (xa-air-ra-res-mode ra-res))
               (vec air-l-fn mfn ra-res emit-ord fn-lbl-map (car emr) (car em) vmap loc-map blk-lbl-map
                 (xa-be-a64-own-chain ev-p (if ev-p (cdr (xa-be-a64-ev-split (car emr) -1 -1 nil nil nil nil)) nil)
                   (list (car em) ir-pre ir-peep ir-tco ir-rcs ir-dss ir-trim ir-ccsw (car sw-res) ir-scm ir-thr ir-post
@@ -2344,7 +2346,7 @@
 ;; Fork a clean per-worker `cmod` with a disjoint label-id base and empty local intern logs for parallel compilation.
 (def xa-be-a64-cmod-chunk-init (mod base-id)
   (let* ((v (cdr (cdr (cdr mod))))
-         (nv (put (put (put (put (put (put v 5 nil) 7 nil) 9 nil) 11 nil) 12 nil) 13 nil)))
+         (nv (put (put (put (put (put (put (put v 5 nil) 7 nil) 9 nil) 11 nil) 12 nil) 13 nil) 23 (xa-dws-dbg-worker (at v 23) base-id))))
     (cons nil (cons nil (cons base-id nv)))))
 
 ;; Write merged symbol/string/bigint/quote/data intern tables and advanced id counter back into `cmod`.
@@ -2420,7 +2422,7 @@
                (cbigord (xa-cmod-xcmbigord cm))
                (cquos (xa-cmod-xcmquos cm))
                (cdata (xa-cmod-xcmdata cm)))
-          (xa-be-a64-par-merge-res res-vec (fx+ idx 1) nchunks cmod new-id
+          (xa-be-a64-par-merge-res res-vec (fx+ idx 1) nchunks (xa-dws-merge-dbg-cm cmod cm) new-id
             (xa-rev-prepend cirs irs-rev)
             (xa-be-a64-par-merge-intern csymord syms)
             (xa-append-fast csymord symord)
@@ -2504,7 +2506,7 @@
                (cbigord (xa-cmod-xcmbigord cm))
                (cquos (xa-cmod-xcmquos cm))
                (cdata (xa-cmod-xcmdata cm)))
-          (xa-be-a64-par-merge-packed-res res-vec (fx+ idx 1) nchunks cmod new-id
+          (xa-be-a64-par-merge-packed-res res-vec (fx+ idx 1) nchunks (xa-dws-merge-dbg-cm cmod cm) new-id
             (cons ch chunks-rev)
             (xa-be-a64-par-merge-intern csymord syms)
             (xa-append-fast csymord symord)
@@ -2942,7 +2944,7 @@
                (cbigord (xa-cmod-xcmbigord cm))
                (cquos (xa-cmod-xcmquos cm))
                (cdata (xa-cmod-xcmdata cm)))
-          (xa-be-a64-par-merge-fused-res res-vec (fx+ idx 1) nchunks cmod new-id
+          (xa-be-a64-par-merge-fused-res res-vec (fx+ idx 1) nchunks (xa-dws-merge-dbg-cm cmod cm) new-id
             (cons ch chunks-rev)
             (xa-rev-prepend curefs urefs-rev)
             (xa-be-a64-merge-bclos bclo-refs cbclos)
