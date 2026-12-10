@@ -453,6 +453,120 @@
       (ck "control: http2_fields accepts clean host without :authority" (equal e-ok ""))
       (ck "repro: padded empty DATA frames trip max-empty-frames ENHANCE_YOUR_CALM" pad-flood))))
 
+;; Regressions for HTTP/2 H2StreamErr flood-gate accounting, closed-conn RST_STREAM, and WebSocket handshake smuggling.
+(def- t-stream-err-and-ws-smuggle ((tl Tally)) -> Tally
+  (let* ((k "dGhlIHNhbXBsZSBub25jZQ==")
+         (acc (ws/ws-accept-key k))
+         (req-cl (cat "GET /ws HTTP/1.1\r\nHost: example.com\r\nUpgrade: websocket\r\nConnection: Upgrade\r\n"
+                      "Sec-WebSocket-Key: " k "\r\nSec-WebSocket-Version: 13\r\nContent-Length: 50\r\n\r\n" (rep "A" 50)))
+         (req-cl0 (cat "GET /ws HTTP/1.1\r\nHost: example.com\r\nUpgrade: websocket\r\nConnection: Upgrade\r\n"
+                       "Sec-WebSocket-Key: " k "\r\nSec-WebSocket-Version: 13\r\nContent-Length: 0\r\n\r\n"))
+         (req-te (cat "GET /ws HTTP/1.1\r\nHost: example.com\r\nUpgrade: websocket\r\nConnection: Upgrade\r\n"
+                      "Sec-WebSocket-Key: " k "\r\nSec-WebSocket-Version: 13\r\nTransfer-Encoding: chunked\r\n\r\n0\r\n\r\n"))
+         (resp-10 (cat "HTTP/1.0 101 Switching Protocols\r\nUpgrade: websocket\r\nConnection: Upgrade\r\n"
+                       "Sec-WebSocket-Accept: " acc "\r\n\r\n"))
+         (resp-11 (cat "HTTP/1.1 101 Switching Protocols\r\nUpgrade: websocket\r\nConnection: Upgrade\r\n"
+                       "Sec-WebSocket-Accept: " acc "\r\n\r\n"))
+         (lim (h2/h2limits-with-max-control-frames (h2/h2-limits-default) 8))
+         (s0 (srv-with (h2/h2-settings-default) lim))
+         (prio-flood (bind ((s1 h2/H2Conn) (_ev (list h2/H2Event)) (o1 str))
+                           (h2/h2-conn-feed s0 (rep (fr/h2-frame-header 0 2 0 1) 20))
+                       (and (h2/h2-conn-closed s1) (fx= (goaway-code o1) 11))))
+         (wu0-flood (bind ((s1 h2/H2Conn) (_e1 (list h2/H2Event)) (_o1 str))
+                          (h2/h2-conn-feed s0 (cat (hdrs 1 (get-req) t) (fr/h2-encode-rst-stream 1 8)))
+                      (bind ((s2 h2/H2Conn) (_e2 (list h2/H2Event)) (o2 str))
+                            (h2/h2-conn-feed s1 (rep (fr/h2-encode-window-update 1 0) 20))
+                        (and (h2/h2-conn-closed s2) (fx= (goaway-code o2) 11)))))
+         (dead (bind ((s1 h2/H2Conn) (_e1 (list h2/H2Event)) (_o1 str))
+                     (h2/h2-conn-feed (srv0) (cat (hdrs 1 (get-req) nil) (fr/h2-encode-ping "12345678" nil)
+                                                  (fr/h2-frame-header 0 1 0 0)))
+                 s1))
+         (rst-dead (h2/h2-send-rst-stream dead 1 8)))
+    (->> tl
+      (ck "repro: malformed PRIORITY flood trips max-control-frames ENHANCE_YOUR_CALM" prio-flood)
+      (ck "repro: closed-stream zero WINDOW_UPDATE flood trips max-control-frames ENHANCE_YOUR_CALM" wu0-flood)
+      (ck "repro: h2-send-rst-stream on closed connection emits no bytes"
+          (and (h2/h2-conn-closed dead) (equal (cdr rst-dead) "")))
+      (ck "repro: ws-accept-handshake rejects non-zero Content-Length smuggling" (res/err-p (ws/ws-accept-handshake req-cl)))
+      (ck "repro: ws-accept-handshake rejects Transfer-Encoding smuggling" (res/err-p (ws/ws-accept-handshake req-te)))
+      (ck "control: ws-accept-handshake allows Content-Length: 0" (res/ok-p (ws/ws-accept-handshake req-cl0)))
+      (ck "repro: ws-verify-handshake rejects HTTP/1.0 101 response" (res/err-p (ws/ws-verify-handshake resp-10 k)))
+      (ck "control: ws-verify-handshake accepts HTTP/1.1 101 response" (res/ok-p (ws/ws-verify-handshake resp-11 k)))
+      (ck "repro: ws-handshake-request rejects duplicate Host in extra"
+          (res/err-p (ws/ws-handshake-request "good.example" "/" k (list (cons "Host" "evil.example")))))
+      (ck "repro: ws-handshake-request rejects Content-Length in extra"
+          (res/err-p (ws/ws-handshake-request "good.example" "/" k (list (cons "Content-Length" "42")))))
+      (ck "repro: ws-handshake-request rejects Transfer-Encoding in extra"
+          (res/err-p (ws/ws-handshake-request "good.example" "/" k (list (cons "Transfer-Encoding" "chunked")))))
+      (ck "repro: ws-handshake-response rejects duplicate Sec-WebSocket-Accept in extra"
+          (res/err-p (ws/ws-handshake-response acc (list (cons "Sec-WebSocket-Accept" "AAAAAAAAAAAAAAAAAAAAAAAAAAA=")))))
+      (ck "repro: ws-check-response rejects Content-Length on 101"
+          (res/err-p (ws/ws-check-response 101
+                                           (list (cons "Upgrade" "websocket") (cons "Connection" "Upgrade")
+                                                 (cons "Sec-WebSocket-Accept" acc) (cons "Content-Length" "0"))
+                                           k))))))
+
+;; Opening-request headers plus extra pairs.
+(def- ws-hs-with ((k str) (extra (list (pair str str)))) -> (list (pair str str))
+  (append (list (cons "Host" "a.example") (cons "Upgrade" "websocket") (cons "Connection" "Upgrade")
+                (cons "Sec-WebSocket-Key" k) (cons "Sec-WebSocket-Version" "13"))
+          extra))
+
+;; True when ws-handshake-request refuses every name as an extra header.
+(def- all-req-refused ((k str) (names (list str))) -> bool
+  (cond
+    ((null names) t)
+    ((res/ok-p (ws/ws-handshake-request "good.example" "/" k (list (cons (car names) "v")))) nil)
+    (t (all-req-refused k (cdr names)))))
+
+;; True when ws-handshake-response refuses every name as an extra header.
+(def- all-resp-refused ((acc str) (names (list str))) -> bool
+  (cond
+    ((null names) t)
+    ((res/ok-p (ws/ws-handshake-response acc (list (cons (car names) "v")))) nil)
+    (t (all-resp-refused acc (cdr names)))))
+
+;; Number of GOAWAY frames among frames.
+(def- goaway-count ((fs (list fr/H2Frame)) (n i64)) -> i64
+  (if (null fs) n (goaway-count (cdr fs) (match (car fs) ((fr/FGoaway _ _ _) (fx+ n 1)) (_ n)))))
+
+;; Pins each branch of the H2StreamErr gate and of the WebSocket framing and reserved-name checks on its own.
+(def- t-stream-err-and-ws-pins ((tl Tally)) -> Tally
+  (let* ((k "dGhlIHNhbXBsZSBub25jZQ==")
+         (acc (ws/ws-accept-key k))
+         (lim (h2/h2limits-with-max-control-frames (h2/h2-limits-default) 8))
+         ;; SETTINGS and its ACK leave the no-progress run at 2, six dropped PRIORITY frames take it to 8, then a zero
+         ;; WINDOW_UPDATE on an idle stream is a connection error: one GOAWAY (PROTOCOL_ERROR), not a second one.
+         (edge (bind ((s1 h2/H2Conn) (_e (list h2/H2Event)) (o str))
+                     (h2/h2-conn-feed (srv-with (h2/h2-settings-default) lim)
+                                      (cat (rep (fr/h2-frame-header 0 2 0 1) 6) (fr/h2-encode-window-update 7 0)))
+                 (let ((fs (frames-of o 0 nil)))
+                   (and (h2/h2-conn-closed s1) (fx= (goaway-count fs 0) 1) (fx= (goaway-in fs) 1))))))
+    (->> tl
+      (ck "repro: a stream error that closes the connection at the no-progress limit sends one GOAWAY" edge)
+      (ck "repro: ws-check-request refuses Transfer-Encoding"
+          (res/err-p (ws/ws-check-request "GET" "HTTP/1.1" (ws-hs-with k (list (cons "Transfer-Encoding" "chunked"))))))
+      (ck "repro: ws-check-request refuses a non-zero Content-Length"
+          (res/err-p (ws/ws-check-request "GET" "HTTP/1.1" (ws-hs-with k (list (cons "Content-Length" "7"))))))
+      (ck "repro: ws-check-request refuses a repeated Content-Length"
+          (res/err-p (ws/ws-check-request "GET" "HTTP/1.1"
+                                          (ws-hs-with k (list (cons "Content-Length" "0") (cons "content-length" "0"))))))
+      (ck "control: ws-check-request accepts Content-Length: 0"
+          (res/ok-p (ws/ws-check-request "GET" "HTTP/1.1" (ws-hs-with k (list (cons "content-length" " 0 "))))))
+      (ck "repro: ws-check-response refuses Transfer-Encoding on 101"
+          (res/err-p (ws/ws-check-response 101
+                                           (list (cons "Upgrade" "websocket") (cons "Connection" "Upgrade")
+                                                 (cons "Sec-WebSocket-Accept" acc) (cons "transfer-encoding" "chunked"))
+                                           k)))
+      (ck "repro: ws-handshake-request refuses every reserved extra header name"
+          (all-req-refused k (list "host" "UPGRADE" "Connection" "sec-websocket-key" "Sec-WebSocket-Version"
+                                   "Content-Length" "TRANSFER-ENCODING")))
+      (ck "repro: ws-handshake-response refuses every reserved extra header name"
+          (all-resp-refused acc (list "Upgrade" "connection" "Sec-WebSocket-Accept" "content-length" "Transfer-Encoding")))
+      (ck "control: ws-handshake-request keeps Origin and Sec-WebSocket-Protocol"
+          (res/ok-p (ws/ws-handshake-request "good.example" "/" k (list (cons "Origin" "https://good.example")
+                                                                       (cons "Sec-WebSocket-Protocol" "chat"))))))))
+
 ;; ---------------------------------------------------------------------------
 ;; Entry point
 ;; ---------------------------------------------------------------------------
@@ -478,7 +592,9 @@
               (t-huffman)
               (t-edges)
               (t-lows)
-              (t-hardening))))
+              (t-hardening)
+              (t-stream-err-and-ws-smuggle)
+              (t-stream-err-and-ws-pins))))
     (if (null (tally-fails tl))
       (cat "ALL_TESTS_PASSED (" (str (tally-n tl)) " checks)")
       (error (cat "h2_ws_regress_test failed (" (str (len (tally-fails tl))) "/" (str (tally-n tl)) "):\n"

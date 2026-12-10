@@ -1,0 +1,379 @@
+;;; lib/os_vault_hw_uv.aln -- AlienKey v2 COSE-Verified Hardware Unlock Factor (WebAuthn PRF / CTAP2),
+;;; Static-AAD RK1 Live-VMK Wrapper & Split-Cut Single-Use UV=1 (flags=0x05) Passkey Assertions.
+;;;
+;;; Pure (--caps none --strict-types), CRYPTO_HITS = 0 (read-only crypto/crypto_safe/crypto_p256/argon2).
+;;; Specification: docs/ALIEN-OS-VAULT-V2-DESIGN.md (Approved v6.1, Sections 1, 2, 3, 4.2).
+
+(module os_vault_hw_uv
+  (import result :as res)
+  (import crypto :as cr)
+  (import crypto_safe :as cs)
+  (import crypto_p256 :as p256)
+  (import argon2 :as a2)
+  (import os_vault_ui_abi :as ui)
+  (import os_vault_abi :as abi)
+  (import os_vault_store :as vs)
+  (import os_vault_v2_access :as v2a)
+
+  (export
+    HW-ALG-ED25519 HW-ALG-ES256
+    COUNTER-POLICY-ALLOW-ZERO COUNTER-POLICY-STRICT-MONO
+    VaultHwFactor make-vaulthwfactor
+    vaulthwfactor-factor-id vaulthwfactor-rp-id vaulthwfactor-cred-id
+    vaulthwfactor-hw-alg vaulthwfactor-hw-pub-key vaulthwfactor-counter-policy
+    vaulthwfactor-last-hw-sc vaulthwfactor-wrapped-vmk vaulthwfactor-active
+    VaultRk1Wrap make-vaultrk1wrap vaultrk1wrap-rk1-gen vaultrk1wrap-wrap-nonce vaultrk1wrap-wrapped-vmk
+    VaultHwUnlockChallenge make-vaulthwunlockchallenge
+    vaulthwunlockchallenge-attempt-id vaulthwunlockchallenge-challenge32
+    vaulthwunlockchallenge-boot-id vaulthwunlockchallenge-lock-ep vaulthwunlockchallenge-input-ev-gen
+    VaultHwAssertion make-vaulthwassertion
+    vaulthwassertion-auth-data vaulthwassertion-client-data-json vaulthwassertion-signature
+    vaulthwassertion-prf-out32
+    VaultUvEvidence make-vaultuvevidence
+    vaultuvevidence-boot-id vaultuvevidence-lock-ep vaultuvevidence-caller-dom
+    vaultuvevidence-rp-id-sha256 vaultuvevidence-mono-ts-ms vaultuvevidence-unused
+    vlt-hw-enroll-factor
+    vlt-hw-revoke-factor
+    vlt-hw-rk1-wrap-vmk
+    vlt-hw-rk1-unwrap-vmk
+    vlt-hw-begin-unlock
+    vlt-hw-complete-unlock
+    vlt-hw-verify-rp-uv
+    vlt-hw-passkey-assert-uv1)
+
+  (def HW-ALG-ED25519 () -> i64 1)
+  (def HW-ALG-ES256 () -> i64 2)
+  (def COUNTER-POLICY-ALLOW-ZERO () -> i64 0)
+  (def COUNTER-POLICY-STRICT-MONO () -> i64 1)
+
+  (def- u32-le ((v i64)) -> str
+    (cat (bytes-byte (fxand v 255)) (bytes-byte (fxand (fxshr v 8) 255))
+         (bytes-byte (fxand (fxshr v 16) 255)) (bytes-byte (fxand (fxshr v 24) 255))))
+
+  (def- u32-be ((v i64)) -> str
+    (cat (bytes-byte (fxand (fxshr v 24) 255)) (bytes-byte (fxand (fxshr v 16) 255))
+         (bytes-byte (fxand (fxshr v 8) 255)) (bytes-byte (fxand v 255))))
+
+  (def- u32-be-at ((b str) (pos i64)) -> i64
+    (fxor (fxshl (byte b pos) 24) (fxor (fxshl (byte b (fx+ pos 1)) 16)
+                                        (fxor (fxshl (byte b (fx+ pos 2)) 8) (byte b (fx+ pos 3))))))
+
+  (struct VaultHwFactor
+    (factor-id i64) (rp-id str) (cred-id str) (hw-alg i64) (hw-pub-key str)
+    (counter-policy i64) (last-hw-sc i64)
+    (kdf-mem i64) (kdf-passes i64) (kdf-lanes i64) (kdf-salt str) (prf-salt str)
+    (wrap-nonce str) (wrapped-vmk str) (active bool))
+
+  (struct VaultRk1Wrap (rk1-gen i64) (wrap-nonce str) (wrapped-vmk str))
+
+  (struct VaultHwUnlockChallenge
+    (attempt-id i64) (challenge32 str) (boot-id i64) (lock-ep i64) (input-ev-gen i64))
+
+  (struct VaultHwAssertion
+    (auth-data str) (client-data-json str) (signature str) (prf-out32 str))
+
+  (struct VaultUvEvidence
+    (boot-id i64) (lock-ep i64) (caller-dom i64) (rp-id-sha256 str) (mono-ts-ms i64) (unused bool))
+
+  ;; Static per-factor AAD (Section 2: excludes mutable last_hw_sc and active!).
+  (def- hw-wrap-aad ((uuid str) (fid i64) (cid str) (pub str) (km i64) (kp i64) (kl i64)
+                     (ksalt str) (psalt str)) -> str
+    (cat "AOSVLT2-HW-WRAP" (bytes-byte 0) uuid (u32-le fid) (cr/sha256 cid) (cr/sha256 pub)
+         (u32-le km) (u32-le kp) (u32-le kl) ksalt psalt))
+
+  (def- derive-hw-kek-slot ((pass str) (prf32 str) (uuid str) (fid i64)
+                            (km i64) (kp i64) (kl i64) (ksalt str) (psalt str))
+      -> (res/Result cs/GcmSiv256SlotKey str)
+    (if (or (fx< (len pass) 1) (fx> (len pass) 128) (not (fx= (len prf32) 32)))
+      (res/Err "ERR_ARG: invalid passphrase or 32-B PRF secret")
+      (match (a2/argon2id pass ksalt km kp kl 32)
+        ((res/Err e) (res/Err (cat "ERR_CRYPTO: " e)))
+        ((res/Ok raw-kdf)
+         (let ((info (cat "AOSVLT2-HW-KEK" (bytes-byte 0) uuid (u32-le fid) ksalt psalt)))
+           (match (cr/hkdf-sha256 "alien.vault.v2.hwkek" (cat raw-kdf prf32) info 32)
+             ((res/Err e) (res/Err (cat "ERR_CRYPTO: " e)))
+             ((res/Ok kb) (cs/gcm-siv256-slot-key kb))))))))
+
+  (def- verify-hw-cose-sig ((alg i64) (pub str) (sig-base str) (sig str)) -> bool
+    (cond
+      ((fx= alg (HW-ALG-ED25519))
+       (match (cs/ed25519-verify-key pub) ((res/Err _e) nil) ((res/Ok vk) (cs/verify-ed25519 vk sig-base sig))))
+      ((fx= alg (HW-ALG-ES256))
+       (match (p256/p256-verify-key pub) ((res/Err _e) nil) ((res/Ok vk) (p256/verify-p256-der vk sig-base sig))))
+      (t nil)))
+
+  ;; Enroll hardware authenticator wrapping 32-B VMK with static AAD (wipes temporary KEK_hw immediately!).
+  (def vlt-hw-enroll-factor ((factor-id i64) (uuid str) (rp-id str) (cred-id str)
+                             (hw-alg i64) (hw-pub-key str) (counter-policy i64)
+                             (pass str) (prf32 str) (vmk32 str)
+                             (km i64) (kp i64) (kl i64) (allow-test-kdf bool)
+                             (rng (fn (i64 str) (res/Result str str)))) -> (res/Result VaultHwFactor str)
+    (cond
+      ((or (not (fx= (len uuid) 16)) (not (fx= (len vmk32) 32)) (not (fx= (len prf32) 32)))
+       (res/Err "ERR_ARG: invalid uuid/vmk/prf length"))
+      ((not (or (fx= hw-alg (HW-ALG-ED25519)) (fx= hw-alg (HW-ALG-ES256))))
+       (res/Err "ERR_ARG: unsupported hw_alg"))
+      ((or (fx< km (if allow-test-kdf 64 19456)) (fx> km 32768)
+           (fx< kp (if allow-test-kdf 1 2)) (fx> kp 8) (fx< kl 1) (fx> kl 4))
+       (res/Err "ERR_POLICY: hardware KDF outside CS-V1 ceilings"))
+      (t
+       (match (rng 16 (cat "hw-ks:" (str factor-id)))
+         ((res/Err e) (res/Err e))
+         ((res/Ok ksalt)
+          (match (rng 32 (cat "hw-ps:" (str factor-id)))
+            ((res/Err e) (res/Err e))
+            ((res/Ok psalt)
+             (match (rng 12 (cat "hw-wn:" (str factor-id)))
+               ((res/Err e) (res/Err e))
+               ((res/Ok wnonce)
+                (match (derive-hw-kek-slot pass prf32 uuid factor-id km kp kl ksalt psalt)
+                  ((res/Err e) (res/Err e))
+                  ((res/Ok kslot)
+                   (let* ((aad (hw-wrap-aad uuid factor-id cred-id hw-pub-key km kp kl ksalt psalt))
+                          (wr (cs/gcm-siv256-slot-seal kslot wnonce aad vmk32))
+                          (_w (cs/gcm-siv256-slot-key-wipe! kslot)))
+                     (match wr
+                       ((res/Err e) (res/Err (cat "ERR_CRYPTO: " e)))
+                       ((res/Ok wvmk)
+                        (res/Ok (make-vaulthwfactor factor-id rp-id cred-id hw-alg hw-pub-key
+                                                    counter-policy 0 km kp kl ksalt psalt wnonce wvmk t))))))))))))))))
+
+  ;; Revoke a hardware factor: immediately sets active=nil AND clears wrapped_vmk to "" (V2R4-03!).
+  (def vlt-hw-revoke-factor ((f VaultHwFactor)) -> VaultHwFactor
+    (make-vaulthwfactor (vaulthwfactor-factor-id f) (vaulthwfactor-rp-id f) (vaulthwfactor-cred-id f)
+                        (vaulthwfactor-hw-alg f) (vaulthwfactor-hw-pub-key f)
+                        (vaulthwfactor-counter-policy f) (vaulthwfactor-last-hw-sc f)
+                        (vaulthwfactor-kdf-mem f) (vaulthwfactor-kdf-passes f) (vaulthwfactor-kdf-lanes f)
+                        (vaulthwfactor-kdf-salt f) (vaulthwfactor-prf-salt f)
+                        (vaulthwfactor-wrap-nonce f) "" nil))
+
+  ;; Static-AAD RK1 live-VMK wrap (survives mutable last_hw_sc & factor changes!).
+  ;; Pure inline AOSVLT-RK1 canonical 56-char decoder (zero json dependency for --strict-types!).
+  (def- b32-val ((c i64)) -> i64
+    (cond ((and (fx>= c 65) (fx<= c 90)) (fx- c 65))
+          ((and (fx>= c 50) (fx<= c 55)) (fx+ 26 (fx- c 50)))
+          (t -1)))
+  (def- b32-dec-52 ((s str) (i i64) (buf i64) (bits i64) (sb !strbuf)) -> (res/Result str str)
+    (if (fx< i 52)
+      (let ((v (b32-val (byte s i))))
+        (if (fx< v 0) (res/Err "ERR_FORMAT: bad RK1 char")
+          (let ((b1 (fxor (fxshl buf 5) v)) (bi1 (fx+ bits 5)))
+            (if (fx>= bi1 8)
+              (let ((bi2 (fx- bi1 8)))
+                (b32-dec-52 s (fx+ i 1) (fxand b1 (fx- (fxshl 1 bi2) 1)) bi2
+                            (strbuf-push-byte! sb (fxand (fxshr b1 bi2) 255))))
+              (b32-dec-52 s (fx+ i 1) b1 bi1 sb)))))
+      (if (not (fx= (fxand buf 15) 0)) (res/Err "ERR_FORMAT: bad RK1 pad") (res/Ok (strbuf-to-str sb)))))
+  (def- rk1-strip ((s str) (i i64) (n i64) (sb !strbuf)) -> (res/Result str str)
+    (if (fx>= i n) (res/Ok (strbuf-to-str sb))
+      (let ((c (byte s i)))
+        (cond ((fx= c 45) (rk1-strip s (fx+ i 1) n sb))
+              ((fx>= (b32-val c) 0) (rk1-strip s (fx+ i 1) n (strbuf-push-byte! sb c)))
+              (t (res/Err "ERR_FORMAT: bad RK1 char"))))))
+  (def- rk1-decode-32 ((kit str)) -> (res/Result str str)
+    (if (or (fx< (len kit) 67) (not (equal (sub kit 0 11) "AOSVLT-RK1-")))
+      (res/Err "ERR_FORMAT: missing AOSVLT-RK1- prefix")
+      (match (rk1-strip kit 11 (len kit) (strbuf-new 56))
+        ((res/Err e) (res/Err e))
+        ((res/Ok s56)
+         (if (not (fx= (len s56) 56)) (res/Err "ERR_FORMAT: RK1 must be 56 chars")
+           (match (b32-dec-52 s56 0 0 0 (strbuf-new 32))
+             ((res/Err e) (res/Err e))
+             ((res/Ok raw32)
+              (let* ((h (cr/sha256 (cat "AOSVLT-RK1-CHK" (bytes-byte 0) raw32)))
+                     (v20 (fxor (fxshl (byte h 0) 12) (fxor (fxshl (byte h 1) 4) (fxshr (byte h 2) 4))))
+                     (al "ABCDEFGHIJKLMNOPQRSTUVWXYZ234567")
+                     (chk (cat (sub al (fxand (fxshr v20 15) 31) (fx+ (fxand (fxshr v20 15) 31) 1))
+                               (sub al (fxand (fxshr v20 10) 31) (fx+ (fxand (fxshr v20 10) 31) 1))
+                               (sub al (fxand (fxshr v20 5) 31) (fx+ (fxand (fxshr v20 5) 31) 1))
+                               (sub al (fxand v20 31) (fx+ (fxand v20 31) 1)))))
+                (if (not (cr/ct-eq chk (sub s56 52 56))) (res/Err "ERR_AUTH: RK1 checksum mismatch")
+                  (res/Ok raw32))))))))))
+
+  (def vlt-hw-rk1-wrap-vmk ((uuid str) (rk1-gen i64) (rk1-kit str) (vmk32 str)
+                            (rng (fn (i64 str) (res/Result str str)))) -> (res/Result VaultRk1Wrap str)
+    (if (or (not (fx= (len uuid) 16)) (not (fx= (len vmk32) 32)))
+      (res/Err "ERR_ARG: invalid uuid or vmk length")
+      (match (rk1-decode-32 rk1-kit)
+        ((res/Err e) (res/Err e))
+        ((res/Ok rk1-32)
+         (match (rng 12 (cat "rk1-wn:" (str rk1-gen)))
+           ((res/Err e) (res/Err e))
+           ((res/Ok wn)
+            (let ((info (cat "AOSVLT2-RK1-VMK" (bytes-byte 0) uuid (u32-le rk1-gen)))
+                  (aad (cat "AOSVLT2-RK1-WRAP" (bytes-byte 0) uuid (u32-le rk1-gen))))
+              (match (cr/hkdf-sha256 "alien.vault.v2.vmk.rk1" rk1-32 info 32)
+                ((res/Err e) (res/Err (cat "ERR_CRYPTO: " e)))
+                ((res/Ok kb)
+                 (match (cs/gcm-siv256-slot-key kb)
+                   ((res/Err e) (res/Err (cat "ERR_CRYPTO: " e)))
+                   ((res/Ok ks)
+                    (let* ((wr (cs/gcm-siv256-slot-seal ks wn aad vmk32))
+                           (_w (cs/gcm-siv256-slot-key-wipe! ks)))
+                      (match wr
+                        ((res/Err e) (res/Err (cat "ERR_CRYPTO: " e)))
+                        ((res/Ok wvmk) (res/Ok (make-vaultrk1wrap rk1-gen wn wvmk))))))))))))))))
+
+  (def vlt-hw-rk1-unwrap-vmk ((uuid str) (rw VaultRk1Wrap) (rk1-kit str)) -> (res/Result cs/GcmSiv256SlotKey str)
+    (match (rk1-decode-32 rk1-kit)
+      ((res/Err e) (res/Err e))
+      ((res/Ok rk1-32)
+       (let* ((rg (vaultrk1wrap-rk1-gen rw))
+              (info (cat "AOSVLT2-RK1-VMK" (bytes-byte 0) uuid (u32-le rg)))
+              (aad (cat "AOSVLT2-RK1-WRAP" (bytes-byte 0) uuid (u32-le rg))))
+         (match (cr/hkdf-sha256 "alien.vault.v2.vmk.rk1" rk1-32 info 32)
+           ((res/Err e) (res/Err (cat "ERR_CRYPTO: " e)))
+           ((res/Ok kb)
+            (match (cs/gcm-siv256-slot-key kb)
+              ((res/Err e) (res/Err (cat "ERR_CRYPTO: " e)))
+              ((res/Ok ks)
+               (let* ((op (cs/gcm-siv256-slot-open ks (vaultrk1wrap-wrap-nonce rw) aad (vaultrk1wrap-wrapped-vmk rw)))
+                      (_w (cs/gcm-siv256-slot-key-wipe! ks)))
+                 (match op
+                   ((res/Err _e) (res/Err "ERR_AUTH: RK1 unwrap failed"))
+                   ((res/Ok vmk32) (cs/gcm-siv256-slot-key vmk32))))))))))))
+
+  (def vlt-hw-begin-unlock ((attempt-id i64) (boot-id i64) (lock-ep i64) (input-ev-gen i64)
+                            (rng (fn (i64 str) (res/Result str str)))) -> (res/Result VaultHwUnlockChallenge str)
+    (match (rng 32 (cat "hw-chal:" (str attempt-id)))
+      ((res/Err e) (res/Err e))
+      ((res/Ok ch32) (res/Ok (make-vaulthwunlockchallenge attempt-id ch32 boot-id lock-ep input-ev-gen)))))
+
+  ;; Verify hardware COSE signature + Root V2-4 + unwrap VMK into GcmSiv256SlotKey & return updated factor!
+  (def vlt-hw-complete-unlock ((f VaultHwFactor) (uuid str) (chal VaultHwUnlockChallenge)
+                               (asrt VaultHwAssertion) (pass str)
+                               (now-ms i64) (backoff-ms i64) (fail-streak i64)
+                               (live-attempt-id i64) (live-boot i64) (live-lock-ep i64) (live-iev i64)
+                               (desktop-state i64) (vault-state i64) (qstate i64) (framed-ro i64))
+      -> (res/Result (pair cs/GcmSiv256SlotKey VaultHwFactor) str)
+    (let ((ad (vaulthwassertion-auth-data asrt))
+          (cdj (vaulthwassertion-client-data-json asrt)))
+      (if (fx< (len ad) 37) (res/Err "ERR_FORMAT: authData < 37 B")
+        (let* ((rph-ok (if (cr/ct-eq (sub ad 0 32) (cr/sha256 (vaulthwfactor-rp-id f))) 1 0))
+               (fl (byte ad 32))
+               (up-ok (if (not (fx= (fxand fl 1) 0)) 1 0))
+               (uv-ok (if (not (fx= (fxand fl 4) 0)) 1 0))
+               (sc-new (u32-be-at ad 33))
+               (ch-b64 (vs/vlt-b64url-encode (vaulthwunlockchallenge-challenge32 chal)))
+               (ch-ok (if (fx>= (string-find cdj (cat "\"challenge\":\"" ch-b64 "\"") 0) 0) 1 0))
+               (sig-ok (if (verify-hw-cose-sig (vaulthwfactor-hw-alg f) (vaulthwfactor-hw-pub-key f)
+                                               (cat ad (cr/sha256 cdj)) (vaulthwassertion-signature asrt)) 1 0))
+               (ok4 (v2a/os-vlt-v2-hw-unlock-ok
+                      now-ms backoff-ms fail-streak (len pass) 1
+                      (vaulthwunlockchallenge-attempt-id chal) live-attempt-id 1 1
+                      (if (fx= (vaulthwunlockchallenge-boot-id chal) live-boot) 1 0)
+                      (if (fx= (vaulthwunlockchallenge-lock-ep chal) live-lock-ep) 1 0)
+                      1 (if (fx= (vaulthwunlockchallenge-input-ev-gen chal) live-iev) 1 0)
+                      1 1 1 desktop-state vault-state qstate framed-ro
+                      (if (vaulthwfactor-active f) 1 0) sig-ok up-ok uv-ok ch-ok rph-ok
+                      (len (vaulthwassertion-prf-out32 asrt))
+                      (vaulthwfactor-counter-policy f) (vaulthwfactor-last-hw-sc f) sc-new)))
+          (if (not ok4)
+            (res/Err "ERR_AUTH: hardware unlock rejected by COSE sig / Root V2-4")
+            (match (derive-hw-kek-slot pass (vaulthwassertion-prf-out32 asrt) uuid
+                                       (vaulthwfactor-factor-id f) (vaulthwfactor-kdf-mem f)
+                                       (vaulthwfactor-kdf-passes f) (vaulthwfactor-kdf-lanes f)
+                                       (vaulthwfactor-kdf-salt f) (vaulthwfactor-prf-salt f))
+              ((res/Err e) (res/Err e))
+              ((res/Ok kslot)
+               (let* ((aad (hw-wrap-aad uuid (vaulthwfactor-factor-id f) (vaulthwfactor-cred-id f)
+                                        (vaulthwfactor-hw-pub-key f) (vaulthwfactor-kdf-mem f)
+                                        (vaulthwfactor-kdf-passes f) (vaulthwfactor-kdf-lanes f)
+                                        (vaulthwfactor-kdf-salt f) (vaulthwfactor-prf-salt f)))
+                      (op (cs/gcm-siv256-slot-open kslot (vaulthwfactor-wrap-nonce f) aad (vaulthwfactor-wrapped-vmk f)))
+                      (_w (cs/gcm-siv256-slot-key-wipe! kslot)))
+                 (match op
+                   ((res/Err _e) (res/Err "ERR_AUTH: hardware VMK unwrap failed"))
+                   ((res/Ok vmk32)
+                    (match (cs/gcm-siv256-slot-key vmk32)
+                      ((res/Err e) (res/Err (cat "ERR_CRYPTO: " e)))
+                      ((res/Ok vslot)
+                       (let ((f1 (make-vaulthwfactor
+                                   (vaulthwfactor-factor-id f) (vaulthwfactor-rp-id f) (vaulthwfactor-cred-id f)
+                                   (vaulthwfactor-hw-alg f) (vaulthwfactor-hw-pub-key f)
+                                   (vaulthwfactor-counter-policy f) sc-new
+                                   (vaulthwfactor-kdf-mem f) (vaulthwfactor-kdf-passes f) (vaulthwfactor-kdf-lanes f)
+                                   (vaulthwfactor-kdf-salt f) (vaulthwfactor-prf-salt f)
+                                   (vaulthwfactor-wrap-nonce f) (vaulthwfactor-wrapped-vmk f) t)))
+                         (res/Ok (cons vslot f1)))))))))))))))
+
+  ;; Post-unlock per-RP hardware UV verification minting single-use VaultUvEvidence (<= 300s)!
+  (def vlt-hw-verify-rp-uv ((f VaultHwFactor) (target-rp-id str) (chal32 str) (asrt VaultHwAssertion)
+                            (boot-id i64) (lock-ep i64) (caller-dom i64) (now-mono-ms i64))
+      -> (res/Result VaultUvEvidence str)
+    (let ((ad (vaulthwassertion-auth-data asrt))
+          (cdj (vaulthwassertion-client-data-json asrt)))
+      (cond
+        ((not (vaulthwfactor-active f)) (res/Err "ERR_PERM: hardware factor revoked"))
+        ((not (fx= caller-dom (ui/VLT-DOM-ALIEN-KEY))) (res/Err "ERR_PERM: UV ceremony restricted to dom=19"))
+        ((fx< (len ad) 37) (res/Err "ERR_FORMAT: authData truncated"))
+        (t
+         (let* ((fl (byte ad 32))
+                (up (not (fx= (fxand fl 1) 0)))
+                (uv (not (fx= (fxand fl 4) 0)))
+                (rph-ok (cr/ct-eq (sub ad 0 32) (cr/sha256 (vaulthwfactor-rp-id f))))
+                (ch-ok (fx>= (string-find cdj (cat "\"challenge\":\"" (vs/vlt-b64url-encode chal32) "\"") 0) 0))
+                (sig-ok (verify-hw-cose-sig (vaulthwfactor-hw-alg f) (vaulthwfactor-hw-pub-key f)
+                                            (cat ad (cr/sha256 cdj)) (vaulthwassertion-signature asrt))))
+           (if (not (and up uv rph-ok ch-ok sig-ok))
+             (res/Err "ERR_UV_REQUIRED: hardware UV assertion verification failed")
+             (res/Ok (make-vaultuvevidence boot-id lock-ep caller-dom (cr/sha256 target-rp-id) now-mono-ms t))))))))
+
+  (def- sign-pk-uv1 ((alg i64) (priv32 str) (sbase str)) -> (res/Result str str)
+    (cond
+      ((fx= alg (abi/VLT-PK-ED25519))
+       (match (cs/ed25519-sign-key priv32) ((res/Err e) (res/Err e)) ((res/Ok sk) (res/Ok (cs/sign-ed25519 sk sbase)))))
+      ((fx= alg (abi/VLT-PK-ES256))
+       (match (p256/p256-sign-key priv32) ((res/Err e) (res/Err e)) ((res/Ok sk) (p256/sign-p256-der sk sbase))))
+      (t (res/Err "ERR_FORMAT: unsupported passkey_alg"))))
+
+  ;; Split-cut single-use UV=1 (flags=0x05, UP=1|UV=1) Passkey assertion (Roots V2-6 & V2-7; forbids agents!).
+  (def vlt-hw-passkey-assert-uv1 ((be vs/VaultSlotBackend) (sess vs/VaultUnlockedSession)
+                                  (eid i64) (caller-dom i64) (is-agent bool)
+                                  (rp-id str) (origin-str str) (rp-challenge str) (expected-cred-id str)
+                                  (chrome-cdj-built bool) (uv VaultUvEvidence)
+                                  (live-boot i64) (live-lock-ep i64) (now-mono-ms i64) (rcpt-valid bool)
+                                  (rng (fn (i64 str) (res/Result str str))))
+      -> (res/Result (pair (pair vs/VaultWebAuthnAssertResult VaultUvEvidence)
+                           (pair vs/VaultSlotBackend vs/VaultUnlockedSession)) str)
+    (match (vs/vlt-store-open-entry sess eid)
+      ((res/Err e) (res/Err e))
+      ((res/Ok re)
+       (let* ((rec (car re)) (ent (cdr re))
+              (sc (abi/vaultwirerecord-sign-count rec))
+              (rp-ok (if (equal (abi/vaultplainentry-rp-id ent) rp-id) 1 0))
+              (uv-rp-ok (if (cr/ct-eq (vaultuvevidence-rp-id-sha256 uv) (cr/sha256 rp-id)) 1 0))
+              (ok6 (v2a/os-vlt-v2-passkey-uv1-admit-ok
+                     caller-dom 0 (if is-agent 1 0) (if (vs/vaultunlockedsession-wiped sess) 0 1)
+                     (abi/vaultplainentry-cred-kind ent) (if chrome-cdj-built 1 0) rp-ok
+                     1 (if (vaultuvevidence-unused uv) 1 0)
+                     (if (fx= (vaultuvevidence-boot-id uv) live-boot) 1 0)
+                     (vaultuvevidence-caller-dom uv) (vaultuvevidence-lock-ep uv) live-lock-ep uv-rp-ok
+                     (vaultuvevidence-mono-ts-ms uv) now-mono-ms 1 1 sc
+                     (if rcpt-valid 1 0) (if rcpt-valid 1 0) 18 7 2048 1 1 1 1 1 1 now-mono-ms (fx+ now-mono-ms 15000))))
+         (if (not ok6)
+           (res/Err "ERR_UV_REQUIRED: UV=1 Passkey denied by Root V2-6 pre-CAS cut")
+           (let ((uv-burned (make-vaultuvevidence (vaultuvevidence-boot-id uv) (vaultuvevidence-lock-ep uv)
+                              (vaultuvevidence-caller-dom uv) (vaultuvevidence-rp-id-sha256 uv)
+                              (vaultuvevidence-mono-ts-ms uv) nil)))
+             (match (vs/vlt-passkey-assert be sess eid rp-id origin-str rp-challenge expected-cred-id nil rng)
+               ((res/Err e) (res/Err e))
+               ((res/Ok cas-r)
+                (let* ((ar0 (car (car cas-r))) (be1 (cdr (car cas-r))) (s1 (cdr cas-r))
+                       (new-sc (vs/vaultwebauthnassertresult-sign-count ar0))
+                       (ok7 (v2a/os-vlt-v2-passkey-uv1-sign-ok
+                              (if (vs/vaultunlockedsession-wiped s1) 0 1)
+                              (vaultuvevidence-lock-ep uv-burned) live-lock-ep
+                              (vaultuvevidence-mono-ts-ms uv-burned) now-mono-ms 1 1 sc new-sc)))
+                  (if (not ok7)
+                    (res/Err "ERR_REVOKED: UV=1 Passkey cancelled by Root V2-7 post-CAS cut")
+                    (let* ((cdj (vs/vaultwebauthnassertresult-client-data-json ar0))
+                           (cdh (cr/sha256 cdj))
+                           (ad (cat (cr/sha256 rp-id) (bytes-byte 5) (u32-be new-sc)))
+                           (sbase (cat ad cdh)))
+                      (match (sign-pk-uv1 (abi/vaultplainentry-passkey-alg ent) (abi/vaultplainentry-secret ent) sbase)
+                        ((res/Err e) (res/Err e))
+                        ((res/Ok sig)
+                         (let ((ar-uv1 (vs/make-vaultwebauthnassertresult eid new-sc ad cdj cdh sig)))
+                           (res/Ok (cons (cons ar-uv1 uv-burned) (cons be1 s1)))))))))))))))))
+)
