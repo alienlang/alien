@@ -1,4 +1,4 @@
-// [Alien pure view (ts) | 145 fns, 0 structs | 8 effectful]
+// [Alien pure view (ts) | 172 fns, 0 structs | 8 effectful]
 // integer model: every Alien integer is a BigInt (123n; exact, arbitrary precision); f64 values are Numbers;
 // mixing the two throws TypeError as in Alien. String(x) prints an integer without the n suffix.
 // Alien semantics helpers used below
@@ -617,8 +617,52 @@ export function xaCompTmplPieces(lut: unknown, s: unknown, i: unknown, end: unkn
   }
 }
 
-/** Fast template shard decoder with the same record and feature metadata as the reference decoder. */
-export function xaCompTmplShard(lut: unknown, text: unknown, shard: unknown, o1: unknown, o2: unknown, fpre: unknown): unknown {
+/** Fast two-character base64 dictionary/pool index decoder with inline LUT checks. */
+// local
+function xaCompTmplIdx2(lut: unknown, s: unknown, i: unknown): unknown {
+  const a = al_at(lut, al_at(s, i));
+  const b = al_at(lut, al_at(s, al_wrap((i + 1n))));
+  if (((a | b) > 63n)) {
+    return xaAirM4bTmplCorrupt();
+  } else {
+    return (a | al_wrap((b << 6n)));
+  }
+}
+
+/** Map each routine name in shard `shard` to its packed start, skipping `*` -O2 variant lines when `o2-p` is nil. */
+// local
+function xaCompTmplRecords(lut: unknown, s: unknown, i: unknown, n: unknown, dict_2: unknown, shard: unknown, o2P: unknown, acc: unknown, acc2: unknown): unknown {
+  if ((i >= n)) {
+    return cons(acc, acc2);
+  } else {
+    const eol = stringFind(s, "\n", i);
+    const o2 = al_bool((al_at(s, i) === 42n));
+    if ((al_truthy(o2) && (!al_truthy(o2P)))) {
+      if ((eol < al_wrap((i + 4n)))) {
+        return xaAirM4bTmplCorrupt();
+      } else {
+        return xaCompTmplRecords(lut, s, al_wrap((eol + 1n)), n, dict_2, shard, o2P, acc, acc2);
+      }
+    } else {
+      const st = (al_truthy(o2) ? al_wrap((i + 1n)) : i);
+      if ((eol < al_wrap((st + 3n)))) {
+        return xaAirM4bTmplCorrupt();
+      } else {
+        const name = al_at(dict_2, xaCompTmplIdx2(lut, s, st));
+        const start = al_wrap((al_wrap((st << 4n)) + shard));
+        if (al_truthy(o2)) {
+          return xaCompTmplRecords(lut, s, al_wrap((eol + 1n)), n, dict_2, shard, o2P, acc, mapPut(acc2, name, start));
+        } else {
+          return xaCompTmplRecords(lut, s, al_wrap((eol + 1n)), n, dict_2, shard, o2P, mapPut(acc, name, start), acc2);
+        }
+      }
+    }
+  }
+}
+
+/** Fast template shard decoder supporting optional -O2 skipping (`o2-p`) and deferred pool decoding (`lazy-p`). */
+// local
+function xaCompTmplShardOpts(lut: unknown, text: unknown, shard: unknown, o1: unknown, o2: unknown, fpre: unknown, o2P: unknown, lazyP: unknown): unknown {
   const n = al_len(text);
   if ((n === 0n)) {
     return [[text, [], [], -1n], o1, o2, fpre];
@@ -632,32 +676,372 @@ export function xaCompTmplShard(lut: unknown, text: unknown, shard: unknown, o1:
       const r0 = ((lk < 0n) ? al_wrap((e2 + 1n)) : al_wrap((stringFind(text, "\n", lk) + 1n)));
       const dict_2 = xaCompTmplWords(text, 0n, e1, null);
       const features = xaAirM4bTmplReadFpre(text, r0, n, fpre);
-      const recs = xaAirM4bTmplRecords(lut, text, head(features), n, dict_2, shard, o1, o2);
-      return [
-        [text, dict_2, xaCompTmplPieces(lut, text, al_wrap((e1 + 1n)), e2, null), lk],
-        head(recs),
-        tail(recs),
-        tail(features)
-      ];
+      const recs = xaCompTmplRecords(lut, text, head(features), n, dict_2, shard, o2P, o1, o2);
+      const pcs = (
+        al_truthy(lazyP)
+          ? cons(al_wrap((e1 + 1n)), e2)
+          : xaCompTmplPieces(lut, text, al_wrap((e1 + 1n)), e2, null)
+      );
+      return [[text, dict_2, pcs, lk], head(recs), tail(recs), tail(features)];
     }
   }
 }
 
-/** Parse the shard tables in order with the single-pass decoders, numbering them as the record starts encode them. */
-export function xaCompTmplIndexLoop(lut: unknown, texts: unknown, shard: unknown, subs: unknown, o1: unknown, o2: unknown, fpre: unknown): unknown {
+/** Fast template shard decoder with the same record and feature metadata as the reference decoder. */
+export function xaCompTmplShard(lut: unknown, text: unknown, shard: unknown, o1: unknown, o2: unknown, fpre: unknown): unknown {
+  return xaCompTmplShardOpts(lut, text, shard, o1, o2, fpre, true, null);
+}
+
+/** Parse shard tables in order using `o2-p` and `lazy-p` flags. */
+// local
+function xaCompTmplIndexOpts(lut: unknown, texts: unknown, shard: unknown, subs: unknown, o1: unknown, o2: unknown, fpre: unknown, o2P: unknown, lazyP: unknown): unknown {
   if ((texts === null)) {
     return [xaAirListToVec(reverse(subs)), null, null, o1, lut, o2, fpre];
   } else if ((shard >= xaAirM4bTmplMaxShards())) {
     return xaAirM4bTmplCorrupt();
   } else {
-    const r = xaCompTmplShard(lut, head(texts), shard, o1, o2, fpre);
-    return xaCompTmplIndexLoop(lut, tail(texts), al_wrap((shard + 1n)), cons(head(r), subs), nth(1n, r), nth(2n, r), nth(3n, r));
+    const r = xaCompTmplShardOpts(lut, head(texts), shard, o1, o2, fpre, o2P, lazyP);
+    return xaCompTmplIndexOpts(lut, tail(texts), al_wrap((shard + 1n)), cons(head(r), subs), nth(1n, r), nth(2n, r), nth(3n, r), o2P, lazyP);
   }
+}
+
+/** Parse the shard tables in order with the single-pass decoders, numbering them as the record starts encode them. */
+export function xaCompTmplIndexLoop(lut: unknown, texts: unknown, shard: unknown, subs: unknown, o1: unknown, o2: unknown, fpre: unknown): unknown {
+  return xaCompTmplIndexOpts(lut, texts, shard, subs, o1, o2, fpre, true, null);
 }
 
 /** Fast drop-in replacement for `xa-air-m4b-tmpl-index`, including the computed feature precondition set. */
 export function xaCompTmplIndex(texts: unknown): unknown {
-  return xaCompTmplIndexLoop(xaAirM4bTmplLut(255n, null), texts, 0n, null, new Map(), new Map(), new Map());
+  return xaCompTmplIndexOpts(xaAirM4bTmplLut(255n, null), texts, 0n, null, new Map(), new Map(), new Map(), true, null);
+}
+
+/** Lazy template index skipping -O2 variant indexing when `o2-p` is nil and deferring pool decoding until link time. */
+export function xaCompTmplIndexFast(texts: unknown, o2P: unknown): unknown {
+  return xaCompTmplIndexOpts(xaAirM4bTmplLut(255n, null), texts, 0n, null, new Map(), new Map(), new Map(), o2P, true);
+}
+
+/** Collect `#XX` pool piece indices referenced in one template record `[i, end)` into `need` (or `'all` on malformed token). */
+// local
+function xaCompTmplScanRecPieces(lut: unknown, s: unknown, i: unknown, end: unknown, need: unknown): unknown {
+  if ((al_eq(need, sym("all")) || (i >= end))) {
+    return need;
+  } else {
+    const p = stringFind(s, " #", i);
+    if (((p < 0n) || (p >= end))) {
+      return need;
+    } else {
+      const j = al_wrap((p + 4n));
+      if (((j <= end) && ((j === end) || (al_at(s, j) === 32n)))) {
+        const a = al_at(lut, al_at(s, al_wrap((p + 2n))));
+        const b = al_at(lut, al_at(s, al_wrap((p + 3n))));
+        if (((a | b) > 63n)) {
+          return sym("all");
+        } else {
+          return xaCompTmplScanRecPieces(lut, s, j, end, mapPut(need, (a | al_wrap((b << 6n))), true));
+        }
+      } else {
+        return sym("all");
+      }
+    }
+  }
+}
+
+/** Scan all selected routine starts to build `shard -> piece-idx-set` of pool pieces actually referenced by this link. */
+// local
+function xaCompTmplScanStartsPieces(starts: unknown, subs: unknown, lut: unknown, needM: unknown): unknown {
+  if ((starts === null)) {
+    return needM;
+  } else {
+    const st = head(starts);
+    const sh = (st & 15n);
+    const sub = al_at(subs, sh);
+    const pcs = al_at(sub, 2n);
+    if (vecp(pcs)) {
+      return xaCompTmplScanStartsPieces(tail(starts), subs, lut, needM);
+    } else {
+      const s = al_at(sub, 0n);
+      const off = (st >> 4n);
+      const end = stringFind(s, "\n", off);
+      const cur0 = (needM.get(sh) ?? null);
+      const cur = ((cur0 === null) ? new Map() : cur0);
+      const nxt = xaCompTmplScanRecPieces(lut, s, off, end, cur);
+      return xaCompTmplScanStartsPieces(tail(starts), subs, lut, mapPut(needM, sh, nxt));
+    }
+  }
+}
+
+/** Decode only pool pieces whose indices appear in `need` (or all when `need` is `'all`), skipping unused tokens in place. */
+// local
+function xaCompTmplPiecesSel(lut: unknown, s: unknown, i: unknown, end: unknown, need: unknown, idx: unknown, acc: unknown): unknown {
+  if ((i >= end)) {
+    return xaAirListToVec(reverse(acc));
+  } else if ((al_eq(need, sym("all")) || need.has(idx))) {
+    const r = xaCompTmplRunDirect(lut, s, i, end, 0n, null);
+    return xaCompTmplPiecesSel(lut, s, nth(0n, r), end, need, al_wrap((idx + 1n)), cons(cons(nth(1n, r), reverse(nth(2n, r))), acc));
+  } else {
+    const j = xaCompTmplSkipToSp(s, i, end);
+    return xaCompTmplPiecesSel(lut, s, al_wrap((j + 1n)), end, need, al_wrap((idx + 1n)), cons(null, acc));
+  }
+}
+
+/** Materialize deferred pool vectors across shards `k..n-1`, decoding only pieces needed by `need-m` (or all pieces when `need-m` is `'all`). */
+// local
+function xaCompTmplMatSubs(subs: unknown, k: unknown, n: unknown, lut: unknown, needM: unknown, acc: unknown): unknown {
+  if ((k >= n)) {
+    return xaAirListToVec(reverse(acc));
+  } else {
+    const sub = al_at(subs, k);
+    const pcs = al_at(sub, 2n);
+    if (vecp(pcs)) {
+      return xaCompTmplMatSubs(subs, al_wrap((k + 1n)), n, lut, needM, cons(sub, acc));
+    } else {
+      const need = (al_eq(needM, sym("all")) ? sym("all") : (needM.get(k) ?? null));
+      const pv = (
+        ((need === null) || ((!(al_eq(need, sym("all")))) && (al_len(need) === 0n)))
+          ? []
+          : xaCompTmplPiecesSel(lut, al_at(sub, 0n), head(pcs), tail(pcs), need, 0n, null)
+      );
+      return xaCompTmplMatSubs(subs, al_wrap((k + 1n)), n, lut, needM, cons([al_at(sub, 0n), al_at(sub, 1n), pv, al_at(sub, 3n)], acc));
+    }
+  }
+}
+
+/** Materialize every deferred pool shard eagerly so fallback paths calling `xa-air-m4b-tmpl-code` always see pool vectors. */
+// local
+function xaCompTmplMaterializeAll(index: unknown): unknown {
+  const subs = al_at(index, 0n);
+  const n = al_len(subs);
+  const lut = al_at(index, 4n);
+  if (((n > 0n) && vecp(al_at(al_at(subs, 0n), 2n)))) {
+    return index;
+  } else {
+    return [
+      xaCompTmplMatSubs(subs, 0n, n, lut, sym("all"), null),
+      al_at(index, 1n),
+      al_at(index, 2n),
+      al_at(index, 3n),
+      lut,
+      al_at(index, 5n),
+      al_at(index, 6n)
+    ];
+  }
+}
+
+/** Materialize only the pool pieces referenced by `starts` into `index`, returning `index` unchanged when already eager. */
+export function xaCompTmplMaterializePieces(index: unknown, starts: unknown): unknown {
+  const subs = al_at(index, 0n);
+  const n = al_len(subs);
+  const lut = al_at(index, 4n);
+  const needM = xaCompTmplScanStartsPieces(starts, subs, lut, new Map());
+  if ((al_len(needM) === 0n)) {
+    if (((n > 0n) && vecp(al_at(al_at(subs, 0n), 2n)))) {
+      return index;
+    } else {
+      return [
+        xaCompTmplMatSubs(subs, 0n, n, lut, needM, null),
+        al_at(index, 1n),
+        al_at(index, 2n),
+        al_at(index, 3n),
+        lut,
+        al_at(index, 5n),
+        al_at(index, 6n)
+      ];
+    }
+  } else {
+    return [
+      xaCompTmplMatSubs(subs, 0n, n, lut, needM, null),
+      al_at(index, 1n),
+      al_at(index, 2n),
+      al_at(index, 3n),
+      lut,
+      al_at(index, 5n),
+      al_at(index, 6n)
+    ];
+  }
+}
+
+/**
+ * Direct-streaming template label decoder inserting `(label -> vbase + pos + off)` straight into `gtbl`
+ * (preserving first-definition precedence identically to `xa-par-shift-defs`).
+ */
+// local
+function xaCompTmplDefsDirect(lut: unknown, s: unknown, i: unknown, end: unknown, dict_2: unknown, labels: unknown, vbase: unknown, pos: unknown, gtbl: unknown): unknown {
+  if (((i >= end) || (!(al_at(s, i) === 33n)))) {
+    return cons(i, gtbl);
+  } else if ((al_wrap((i + 3n)) > end)) {
+    return xaAirM4bTmplCorrupt();
+  } else {
+    const j = xaCompTmplSkipToSp(s, al_wrap((i + 3n)), end);
+    const g = al_at(dict_2, xaCompTmplIdx2(lut, s, al_wrap((i + 1n))));
+    const label = (
+      (labels === null)
+        ? g
+        : (() => {
+          const h = xaSbGetVal(g, labels);
+          if ((h === null)) {
+            return g;
+          } else {
+            return h;
+          }
+        })()
+    );
+    const addr = al_wrap((vbase + al_wrap((pos + xaAirM4bTmplNum(s, al_wrap((i + 3n)), j)))));
+    const gtbl1 = ((xaLblGetVal(label, gtbl) === null) ? xaLblPut(label, addr, gtbl) : gtbl);
+    return xaCompTmplDefsDirect(lut, s, al_wrap((j + 1n)), end, dict_2, labels, vbase, pos, gtbl1);
+  }
+}
+
+/** Direct-streaming template code decoder emitting relocations `(label . vbase + next)` and packed bytes straight onto `acc`. */
+// local
+function xaCompTmplCodeDirect(lut: unknown, s: unknown, i: unknown, end: unknown, sdict: unknown, pieces: unknown, vbase: unknown, pos: unknown, labels: unknown, acc: unknown): unknown {
+  if ((i >= end)) {
+    return cons(pos, acc);
+  } else {
+    const c = al_at(s, i);
+    if ((c === 64n)) {
+      const j = al_wrap((i + 3n));
+      if (((j <= end) && ((j === end) || (al_at(s, j) === 32n)))) {
+        const g = al_at(sdict, xaCompTmplIdx2(lut, s, al_wrap((i + 1n))));
+        const label = (
+          (labels === null)
+            ? g
+            : (() => {
+              const h = xaSbGetVal(g, labels);
+              if ((h === null)) {
+                return g;
+              } else {
+                return h;
+              }
+            })()
+        );
+        const next = al_wrap((pos + 4n));
+        return xaCompTmplCodeDirect(lut, s, al_wrap((j + 1n)), end, sdict, pieces, vbase, next, labels, cons(cons(label, al_wrap((vbase + next))), acc));
+      } else {
+        return xaAirM4bTmplCorrupt();
+      }
+    } else if ((c === 35n)) {
+      const j = al_wrap((i + 3n));
+      if (((j <= end) && ((j === end) || (al_at(s, j) === 32n)))) {
+        const piece = al_at(pieces, xaCompTmplIdx2(lut, s, al_wrap((i + 1n))));
+        return xaCompTmplCodeDirect(lut, s, al_wrap((j + 1n)), end, sdict, pieces, vbase, al_wrap((pos + head(piece))), labels, xaRevPrepend(tail(piece), acc));
+      } else {
+        return xaAirM4bTmplCorrupt();
+      }
+    } else {
+      const r = xaCompTmplRunDirect(lut, s, i, end, pos, acc);
+      return xaCompTmplCodeDirect(lut, s, nth(0n, r), end, sdict, pieces, vbase, nth(1n, r), labels, nth(2n, r));
+    }
+  }
+}
+
+/** Direct-streaming template linker writing labels into `gtbl` and code directly onto `acc` (zero `xa-par-pack-cacc`). */
+// local
+function xaCompTmplLinkDirect(index: unknown, start: unknown, curId: unknown, mod: unknown, vbase: unknown, pos: unknown, acc: unknown, gtbl: unknown): unknown {
+  const sub = al_at(al_at(index, 0n), (start & 15n));
+  const s = al_at(sub, 0n);
+  const dict_2 = al_at(sub, 1n);
+  const pieces = al_at(sub, 2n);
+  const lut = al_at(index, 4n);
+  const off = (start >> 4n);
+  const end = stringFind(s, "\n", off);
+  const h = al_wrap((off + 3n));
+  const hend = xaCompTmplSkipToSp(s, h, end);
+  const kind = al_at(s, h);
+  const i0 = xaAirM4bTmplSkipDeps(s, al_wrap((hend + 1n)), end);
+  const c0 = ((i0 < end) ? al_at(s, i0) : 0n);
+  const hasEv = (al_bool((c0 === 36n)) || (al_bool((c0 === 39n)) || al_bool((c0 === 38n))));
+  const ev = (
+    al_truthy(hasEv)
+      ? xaAirM4bTmplEvents(lut, s, i0, end, dict_2, 1n, xaAirM4bCmodSetId(mod, curId), null)
+      : null
+  );
+  const i1 = (al_truthy(hasEv) ? head(ev) : i0);
+  const m0 = (al_truthy(hasEv) ? nth(1n, ev) : mod);
+  const id1 = (al_truthy(hasEv) ? xaCmodXcmid(m0) : curId);
+  const labels = (al_truthy(hasEv) ? nth(2n, ev) : null);
+  const nextId = (al_truthy(hasEv) ? nth(3n, ev) : 1n);
+  const hasBc = (al_bool((i1 < end)) && al_bool((al_at(s, i1) === 37n)));
+  const bc = (al_truthy(hasBc) ? xaAirM4bTmplBclos(lut, s, i1, end, dict_2, null) : null);
+  const i2 = (al_truthy(hasBc) ? head(bc) : i1);
+  const bclos = (al_truthy(hasBc) ? tail(bc) : null);
+  const pad = ((kind === 65n) ? xaAlign16Pad(pos) : ((kind === 85n) ? 0n : xaAirM4bTmplCorrupt()));
+  const pos1 = al_wrap((pos + pad));
+  const acc1 = ((pad === 0n) ? acc : xaPushNopsRaw(pad, acc));
+  const df = xaCompTmplDefsDirect(lut, s, i2, end, dict_2, labels, vbase, pos1, gtbl);
+  const i3 = head(df);
+  const hasDt = (al_bool((i3 < end)) && al_bool((al_at(s, i3) === 46n)));
+  const dt = (al_truthy(hasDt) ? xaAirM4bTmplData(lut, s, i3, end, dict_2, labels, m0) : null);
+  const i4 = (al_truthy(hasDt) ? head(dt) : i3);
+  const m1 = (al_truthy(hasDt) ? tail(dt) : m0);
+  const code = xaCompTmplCodeDirect(lut, s, i4, end, dict_2, pieces, vbase, pos1, labels, acc1);
+  const gap = al_wrap((xaAirM4bTmplNum(s, al_wrap((h + 1n)), hend) - nextId));
+  if ((gap < 0n)) {
+    return xaAirM4bTmplCorrupt();
+  } else {
+    return [al_wrap((id1 + gap)), m1, head(code), tail(code), tail(df), bclos];
+  }
+}
+
+/** Link one bucket of template start offsets straight into `(pos acc gtbl)` without intermediate packing. */
+// local
+function xaCompRtStreamChunkLoop(starts: unknown, curId: unknown, mod: unknown, vbase: unknown, pos: unknown, acc: unknown, gtbl: unknown, collectBcP: unknown, bacc: unknown, tmpl: unknown): unknown {
+  if ((starts === null)) {
+    return [mod, pos, acc, gtbl, (al_truthy(collectBcP) ? xaAirListToVec(reverse(bacc)) : null)];
+  } else {
+    const res = xaCompTmplLinkDirect(tmpl, head(starts), curId, mod, vbase, pos, acc, gtbl);
+    return xaCompRtStreamChunkLoop(tail(starts), nth(0n, res), nth(1n, res), vbase, nth(2n, res), nth(3n, res), nth(4n, res), collectBcP, (al_truthy(collectBcP) ? cons(nth(5n, res), bacc) : bacc), tmpl);
+  }
+}
+
+/**
+ * Stream all `nworkers` round-robin template buckets directly into `(cmodp sst0)` in exact chunk order `0..nworkers-1`,
+ * preserving bit-identical 16-byte chunk padding, label IDs, and module metadata with zero `xa-par-pack-cacc` copies.
+ */
+// local
+function xaCompRtStreamBuckets(bmap: unknown, k: unknown, nworkers: unknown, id0: unknown, cmodp: unknown, cmodEmpty: unknown, tmpl: unknown, vbase: unknown, pos: unknown, gtbl: unknown, acc: unknown, cold: unknown, syms: unknown, symord: unknown, strs: unknown, strord: unknown, bigs: unknown, bigord: unknown, quos: unknown, data: unknown, collectBcP: unknown, bvecs: unknown): unknown {
+  if ((k >= nworkers)) {
+    const mod2 = xaCmodUpd(
+      cmodp,
+      _code,
+      null,
+      _cold,
+      cold,
+      _id,
+      (id0 + ((nworkers + 1n) * 10000000n)),
+      _lams,
+      null,
+      _syms,
+      syms,
+      _symord,
+      symord,
+      _strs,
+      strs,
+      _strord,
+      strord,
+      _bigs,
+      bigs,
+      _bigord,
+      bigord,
+      _quos,
+      quos,
+      _data,
+      data
+    );
+    return [mod2, [pos, gtbl, acc], (al_truthy(collectBcP) ? xaAirListToVec(reverse(bvecs)) : null)];
+  } else {
+    const baseId = (id0 + ((k + 1n) * 10000000n));
+    const st = reverse(xaSbGetVal(k, bmap));
+    const r = xaCompRtStreamChunkLoop(st, baseId, xaAirM4bCmodSetId(cmodEmpty, baseId), vbase, pos, acc, gtbl, collectBcP, null, tmpl);
+    const mf = nth(0n, r);
+    const pos1 = nth(1n, r);
+    const cpad = xaAlign16Pad(pos1);
+    const pos2 = al_wrap((pos1 + cpad));
+    const acc2 = xaPushNops(cpad, nth(2n, r));
+    const csyms = xaCmodXcmsymord(mf);
+    const cstrs = xaCmodXcmstrord(mf);
+    const cbigs = xaCmodXcmbigord(mf);
+    return xaCompRtStreamBuckets(bmap, al_wrap((k + 1n)), nworkers, id0, cmodp, cmodEmpty, tmpl, vbase, pos2, nth(3n, r), acc2, xaAppendFast(xaCmodXcmcold(mf), cold), ((csyms === null) ? syms : xaParMergeInternMap(csyms, syms)), xaAppendFast(csyms, symord), ((cstrs === null) ? strs : xaParMergeInternMap(cstrs, strs)), xaAppendFast(cstrs, strord), ((cbigs === null) ? bigs : xaParMergeInternMap(cbigs, bigs)), xaAppendFast(cbigs, bigord), xaAppendFast(xaCmodXcmquos(mf), quos), xaAppendFast(xaCmodXcmdata(mf), data), collectBcP, (al_truthy(collectBcP) ? cons(nth(4n, r), bvecs) : bvecs));
+  }
 }
 
 /** Fast template string-label definition decoder appending `(label . addr)` directly to `sdefs` (workers do not use `gtbl`). */
@@ -668,7 +1052,7 @@ export function xaCompTmplDefs(lut: unknown, s: unknown, i: unknown, end: unknow
     return xaAirM4bTmplCorrupt();
   } else {
     const j = xaCompTmplSkipToSp(s, al_wrap((i + 3n)), end);
-    const g = al_at(dict_2, xaAirM4bTmplIdx(lut, s, al_wrap((i + 1n))));
+    const g = al_at(dict_2, xaCompTmplIdx2(lut, s, al_wrap((i + 1n))));
     const label = (
       (labels === null)
         ? g
@@ -695,7 +1079,7 @@ export function xaCompTmplCode(lut: unknown, s: unknown, i: unknown, end: unknow
     if ((c === 64n)) {
       const j = al_wrap((i + 3n));
       if (((j <= end) && ((j === end) || (al_at(s, j) === 32n)))) {
-        const g = al_at(sdict, xaAirM4bTmplIdx(lut, s, al_wrap((i + 1n))));
+        const g = al_at(sdict, xaCompTmplIdx2(lut, s, al_wrap((i + 1n))));
         const label = (
           (labels === null)
             ? g
@@ -716,7 +1100,7 @@ export function xaCompTmplCode(lut: unknown, s: unknown, i: unknown, end: unknow
     } else if ((c === 35n)) {
       const j = al_wrap((i + 3n));
       if (((j <= end) && ((j === end) || (al_at(s, j) === 32n)))) {
-        const piece = al_at(pieces, xaAirM4bTmplIdx(lut, s, al_wrap((i + 1n))));
+        const piece = al_at(pieces, xaCompTmplIdx2(lut, s, al_wrap((i + 1n))));
         return xaCompTmplCode(lut, s, al_wrap((j + 1n)), end, sdict, pieces, al_wrap((pos + head(piece))), labels, xaRevPrepend(tail(piece), acc));
       } else {
         return xaAirM4bTmplCorrupt();
@@ -913,6 +1297,547 @@ export function xaCompRtParTmplChunk(task: unknown): unknown {
   ];
 }
 
+/** Filter raw `(data lbl kind payload)` forms against `visited` (and optional `pal-m`), parsing only live records. */
+// local
+function xaCompRtLiveFromForms(forms: unknown, palM: unknown, visited: unknown, checkFfiP: unknown, acc: unknown, em: unknown): unknown {
+  if ((forms === null)) {
+    return cons(acc, em);
+  } else {
+    const f = head(forms);
+    const lbl = ((pairp(f) && pairp(tail(f))) ? head(tail(f)) : null);
+    if ((stringp(lbl) &&
+      visited.has(lbl) &&
+      ((palM === null) || (!palM.has(lbl))) &&
+      ((!al_truthy(checkFfiP)) ||
+        (!al_truthy(xaAirRtPalFfiStrP(lbl))) ||
+        visited.has("rt_ffi_trap_msg")))) {
+      const dr = xaAirParseData(f);
+      if (al_truthy(xaAirErrP(dr))) {
+        throw new Error(tail(dr));
+      } else {
+        return xaCompRtLiveFromForms(tail(forms), palM, visited, checkFfiP, cons(tail(dr), acc), mapPut(em, lbl, true));
+      }
+    } else {
+      return xaCompRtLiveFromForms(tail(forms), palM, visited, checkFfiP, acc, em);
+    }
+  }
+}
+
+/** Append a parsed `(lbl kind payload)` record onto `(acc . em)` when `lbl` is live in `visited`. */
+// local
+function xaCompRtAddRaw(lbl: unknown, payload: unknown, visited: unknown, acc: unknown, em: unknown): unknown {
+  if (visited.has(lbl)) {
+    const dr = xaAirParseData([sym("data"), lbl, "raw", payload]);
+    if (al_truthy(xaAirErrP(dr))) {
+      throw new Error(tail(dr));
+    } else {
+      return cons(cons(tail(dr), acc), mapPut(em, lbl, true));
+    }
+  } else {
+    return cons(acc, em);
+  }
+}
+
+/** Scan `visited` keys once to collect `rt_d_*` labels and compute a bitmask of active optional runtime data groups. */
+// local
+function xaCompRtScanVisited(ks: unknown, gmask: unknown, rtds: unknown): unknown {
+  if ((ks === null)) {
+    return cons(gmask, rtds);
+  } else {
+    const k = head(ks);
+    if ((!stringp(k))) {
+      return xaCompRtScanVisited(tail(ks), gmask, rtds);
+    } else if (al_equal(k, "rt_ffi_trap_msg")) {
+      return xaCompRtScanVisited(tail(ks), (gmask | 32n), rtds);
+    } else if (al_truthy(stringEqAt(k, 0n, "rt_d_"))) {
+      const m1 = ((al_truthy(stringEqAt(k, 5n, "w1n_")) ||
+        al_truthy(stringEqAt(k, 5n, "ryu_")) ||
+        al_equal(k, "rt_d_digits100") ||
+        al_equal(k, "rt_d_f64_pow10") ||
+        al_equal(k, "rt_d_zero_str") ||
+        al_equal(k, "rt_d_nan") ||
+        al_equal(k, "rt_d_inf") ||
+        al_equal(k, "rt_d_neg_inf") ||
+        al_equal(k, "rt_d_pos_zero") ||
+        al_equal(k, "rt_d_neg_zero") ||
+        al_equal(k, "rt_d_msg_f64_int") ||
+        al_equal(k, "rt_d_msg_bits_f64")) ? (gmask | 1n) : (al_truthy(stringEqAt(k, 5n, "w1s_")) ? (gmask | 2n) : (al_truthy(stringEqAt(k, 5n, "w1f_")) ? (gmask | 4n) : (al_truthy(stringEqAt(k, 5n, "w1u_")) ? (gmask | 8n) : (al_truthy(stringEqAt(k, 5n, "w2p_")) ? (gmask | 16n) : gmask)))));
+      return xaCompRtScanVisited(tail(ks), m1, cons(k, rtds));
+    } else {
+      return xaCompRtScanVisited(tail(ks), gmask, rtds);
+    }
+  }
+}
+
+/** Materialize only the live `w1n` numeric runtime data records in exact `xa-air-rt-w1n-data` order. */
+// local
+function xaCompRtLiveW1n(visited: unknown, acc: unknown, em: unknown): unknown {
+  const s0 = xaCompRtLiveFromForms([
+    [
+      sym("data"),
+      "rt_d_msg_f64_int",
+      "string",
+      "f64->int: value is NaN, infinite, or outside the 64-bit integer range\n"
+    ],
+    [
+      sym("data"),
+      "rt_d_msg_bits_f64",
+      "string",
+      "bits->f64 expects an integer from 0 to 18446744073709551615\n"
+    ],
+    [sym("data"), "rt_d_nan", "string", "nan"],
+    [sym("data"), "rt_d_inf", "string", "inf"],
+    [sym("data"), "rt_d_neg_inf", "string", "-inf"],
+    [sym("data"), "rt_d_pos_zero", "string", "0.0"],
+    [sym("data"), "rt_d_neg_zero", "string", "-0.0"],
+    [sym("data"), "rt_d_zero_str", "string", "0"],
+    [sym("data"), "rt_d_w1n_sb_mem", "string", "Sandbox memory limit exceeded"],
+    [
+      sym("data"),
+      "rt_d_digits100",
+      "string",
+      "00010203040506070809101112131415161718192021222324252627282930313233343536373839404142434445464748495051525354555657585960616263646566676869707172737475767778798081828384858687888990919293949596979899"
+    ]
+  ], null, visited, null, acc, em);
+  const s1 = (
+    visited.has("rt_d_w1n_i100_strs")
+      ? xaCompRtAddRaw("rt_d_w1n_i100_strs", xaAirRtW1nI100StrsRev(99n, null), visited, head(s0), tail(s0))
+      : s0
+  );
+  const s2 = (
+    visited.has("rt_d_f64_pow10")
+      ? xaCompRtAddRaw("rt_d_f64_pow10", xaAirRtW1nU64sBytes(xaAirRtW1nF64Pow10List(), null), visited, head(s1), tail(s1))
+      : s1
+  );
+  const s3 = (
+    visited.has("rt_d_w1n_ryu_hot_pos")
+      ? xaCompRtAddRaw("rt_d_w1n_ryu_hot_pos", xaAirRtW1nU64sBytes(xaAirRtW1nRyuHot(0n, 1n, 1n, null, null), null), visited, head(s2), tail(s2))
+      : s2
+  );
+  const s4 = (
+    visited.has("rt_d_w1n_ryu_hot_inv")
+      ? xaCompRtAddRaw("rt_d_w1n_ryu_hot_inv", xaAirRtW1nU64sBytes(xaAirRtW1nRyuHot(0n, 1n, 1n, true, null), null), visited, head(s3), tail(s3))
+      : s3
+  );
+  const s5 = (
+    visited.has("rt_d_ryu_pow10_u64")
+      ? xaCompRtAddRaw("rt_d_ryu_pow10_u64", xaAirRtW1nU64sBytes(xaAirRtW1nPow10U64List(), null), visited, head(s4), tail(s4))
+      : s4
+  );
+  const s6 = (
+    visited.has("rt_d_w1n_p5div")
+      ? xaCompRtAddRaw("rt_d_w1n_p5div", xaAirRtW1nU64sBytes(xaAirRtW1nP5divList(0n, 1n, 1n, null), null), visited, head(s5), tail(s5))
+      : s5
+  );
+  const s7 = (
+    visited.has("rt_d_ryu_p5")
+      ? xaCompRtAddRaw("rt_d_ryu_p5", xaAirRtW1nU64sBytes(xaAirRtW1nP5ListLoop(26n, 1n, null), null), visited, head(s6), tail(s6))
+      : s6
+  );
+  const s8 = (
+    visited.has("rt_d_ryu_bsp")
+      ? xaCompRtAddRaw("rt_d_ryu_bsp", xaAirRtW1nU64sBytes(xaAirRtW1nRyuBspList(), null), visited, head(s7), tail(s7))
+      : s7
+  );
+  const s9 = (
+    visited.has("rt_d_ryu_binv")
+      ? xaCompRtAddRaw("rt_d_ryu_binv", xaAirRtW1nU64sBytes(xaAirRtW1nRyuBinvList(), null), visited, head(s8), tail(s8))
+      : s8
+  );
+  const s10 = (
+    visited.has("rt_d_ryu_csp")
+      ? xaCompRtAddRaw("rt_d_ryu_csp", xaAirRtW1nU64sBytes(xaAirRtW1nRyuCspList(), null), visited, head(s9), tail(s9))
+      : s9
+  );
+  if (visited.has("rt_d_ryu_cinv")) {
+    return xaCompRtAddRaw("rt_d_ryu_cinv", xaAirRtW1nU64sBytes(xaAirRtW1nRyuCinvList(), null), visited, head(s10), tail(s10));
+  } else {
+    return s10;
+  }
+}
+
+/** Materialize only the live `w1d` primary raw tables in exact `xa-air-rt-w1d-data` order. */
+// local
+function xaCompRtLiveW1dRaws(visited: unknown, acc: unknown, em: unknown): unknown {
+  const s0 = (
+    visited.has("rt_d_empty_map_raw")
+      ? xaCompRtAddRaw("rt_d_empty_map_raw", [168n, 24n, 0n, 0n, 0n, 0n, 0n, 0n, 0n, 0n, 0n, 0n, 0n, 0n, 0n, 0n, 7n, 0n, 0n, 0n, 0n, 0n, 0n, 0n], visited, acc, em)
+      : cons(acc, em)
+  );
+  const s1 = (
+    visited.has("rt_d_byte_strs")
+      ? xaCompRtAddRaw("rt_d_byte_strs", xaAirRtW1dByteStrsRev(255n, null), visited, head(s0), tail(s0))
+      : s0
+  );
+  const s2 = (
+    visited.has("rt_d_sha_h0")
+      ? xaCompRtAddRaw("rt_d_sha_h0", xaAirRtW1dU32sToLe(
+        [
+          1779033703n,
+          3144134277n,
+          1013904242n,
+          2773480762n,
+          1359893119n,
+          2600822924n,
+          528734635n,
+          1541459225n
+        ]
+      ), visited, head(s1), tail(s1))
+      : s1
+  );
+  const s3 = (
+    visited.has("rt_d_sha_k")
+      ? xaCompRtAddRaw("rt_d_sha_k", xaAirRtW1dU32sToLe(xaRtActShaKList()), visited, head(s2), tail(s2))
+      : s2
+  );
+  const s4 = (
+    visited.has("rt_d_sha_k64")
+      ? xaCompRtAddRaw("rt_d_sha_k64", xaAirRtW1dU32sToU64Le(xaRtActShaKList()), visited, head(s3), tail(s3))
+      : s3
+  );
+  const s5 = (
+    visited.has("rt_d_lut_ws")
+      ? xaCompRtAddRaw("rt_d_lut_ws", xaAirRtW1dLut256Rev(255n, [9n, 10n, 13n, 32n], null), visited, head(s4), tail(s4))
+      : s4
+  );
+  const s6 = (
+    visited.has("rt_d_lut_delim")
+      ? xaCompRtAddRaw("rt_d_lut_delim", xaAirRtW1dLut256Rev(255n, [9n, 10n, 13n, 32n, 34n, 39n, 40n, 41n, 44n, 59n, 96n], null), visited, head(s5), tail(s5))
+      : s5
+  );
+  const s7 = (
+    visited.has("rt_d_simd_ws")
+      ? xaCompRtAddRaw("rt_d_simd_ws", xaAirRtW1dSplats32Rev([32n, 13n, 10n, 9n], null), visited, head(s6), tail(s6))
+      : s6
+  );
+  const s8 = (
+    visited.has("rt_d_simd_hmask")
+      ? xaCompRtAddRaw("rt_d_simd_hmask", xaAirRtW1dHmaskRev(32n, null), visited, head(s7), tail(s7))
+      : s7
+  );
+  const s9 = (
+    visited.has("rt_d_simd_delim")
+      ? xaCompRtAddRaw("rt_d_simd_delim", xaAirRtW1dSplats32Rev([96n, 59n, 44n, 41n, 40n, 39n, 34n, 32n, 13n, 10n, 9n], null), visited, head(s8), tail(s8))
+      : s8
+  );
+  const s10 = (
+    visited.has("rt_d_simd_atom_k")
+      ? xaCompRtAddRaw("rt_d_simd_atom_k", xaAirRtW1dSplats32Rev([96n, 59n, 211n], null), visited, head(s9), tail(s9))
+      : s9
+  );
+  const s11 = (
+    visited.has("rt_d_bit32")
+      ? xaCompRtAddRaw("rt_d_bit32", xaAirRtW1dU32sToLe(
+        [
+          1n,
+          2n,
+          4n,
+          8n,
+          16n,
+          32n,
+          64n,
+          128n,
+          256n,
+          512n,
+          1024n,
+          2048n,
+          4096n,
+          8192n,
+          16384n,
+          32768n,
+          65536n,
+          131072n,
+          262144n,
+          524288n,
+          1048576n,
+          2097152n,
+          4194304n,
+          8388608n,
+          16777216n,
+          33554432n,
+          67108864n,
+          134217728n,
+          268435456n,
+          536870912n,
+          1073741824n,
+          2147483648n
+        ]
+      ), visited, head(s10), tail(s10))
+      : s10
+  );
+  const s12 = (
+    visited.has("rt_d_hmac_consts")
+      ? xaCompRtAddRaw("rt_d_hmac_consts", [
+        54n,
+        54n,
+        54n,
+        54n,
+        54n,
+        54n,
+        54n,
+        54n,
+        54n,
+        54n,
+        54n,
+        54n,
+        54n,
+        54n,
+        54n,
+        54n,
+        92n,
+        92n,
+        92n,
+        92n,
+        92n,
+        92n,
+        92n,
+        92n,
+        92n,
+        92n,
+        92n,
+        92n,
+        92n,
+        92n,
+        92n,
+        92n,
+        128n,
+        0n,
+        0n,
+        0n,
+        0n,
+        0n,
+        0n,
+        0n,
+        0n,
+        0n,
+        0n,
+        0n,
+        0n,
+        0n,
+        0n,
+        0n,
+        0n,
+        0n,
+        0n,
+        0n,
+        0n,
+        0n,
+        0n,
+        0n,
+        0n,
+        0n,
+        0n,
+        0n,
+        0n,
+        0n,
+        3n,
+        0n
+      ], visited, head(s11), tail(s11))
+      : s11
+  );
+  const s13 = (
+    visited.has("rt_d_crc32c_s8")
+      ? xaCompRtAddRaw("rt_d_crc32c_s8", xaAirRtW1dCrc32cS8Bytes(), visited, head(s12), tail(s12))
+      : s12
+  );
+  if (visited.has("rt_d_mask8_idx")) {
+    return xaCompRtAddRaw("rt_d_mask8_idx", xaAirRtW1dMask8Bytes(), visited, head(s13), tail(s13));
+  } else {
+    return s13;
+  }
+}
+
+/** Materialize only the live `w1d` crypto/html sub-group data records in exact `xa-air-rt-w1d-data` order. */
+// local
+function xaCompRtLiveW1dSubs(visited: unknown, acc: unknown, em: unknown): unknown {
+  const s0 = (
+    visited.has("rt_d_simd_html")
+      ? xaCompRtLiveFromForms(xaAirRtW1dHtmlData(), null, visited, null, acc, em)
+      : cons(acc, em)
+  );
+  const s1 = xaCompRtLiveFromForms([
+    [sym("data"), "rt_d_aead_hw_flags", "raw", [0n, 0n, 0n, 0n, 0n, 0n, 0n, 0n]],
+    [sym("data"), "rt_d_aead_bad_key", "string", "AEAD: invalid key length\n"],
+    [sym("data"), "rt_d_aead_bad_nonce", "string", "AEAD: invalid nonce length\n"],
+    [sym("data"), "rt_d_aead_bad_blk", "string", "AES-128-ECB: block must be 16 bytes\n"],
+    [
+      sym("data"),
+      "rt_d_aead_too_long",
+      "string",
+      "AEAD: plaintext exceeds the per-nonce length limit\n"
+    ],
+    [
+      sym("data"),
+      "rt_d_aes_rcon",
+      "raw",
+      [1n, 2n, 4n, 8n, 16n, 32n, 64n, 128n, 27n, 54n, 0n, 0n, 0n, 0n, 0n, 0n]
+    ]
+  ], null, visited, null, head(s0), tail(s0));
+  const s2 = (
+    (visited.has("rt_d_keccak_rc") ||
+      visited.has("rt_d_keccak_bad") ||
+      visited.has("rt_d_pqc_hw_flags"))
+      ? xaCompRtLiveFromForms(xaAirRtW1dKeccakData(), null, visited, null, head(s1), tail(s1))
+      : s1
+  );
+  const s3 = (
+    (visited.has("rt_d_mldsa_zeta") ||
+      visited.has("rt_d_mlkem_zeta") ||
+      visited.has("rt_d_pq_ntt_aux") ||
+      visited.has("rt_d_pq_mul_zeta") ||
+      visited.has("rt_d_pq_ntt_bad") ||
+      visited.has("rt_d_pq_mul_bad"))
+      ? xaCompRtLiveFromForms(xaAirRtW1dPqData(), null, visited, null, head(s2), tail(s2))
+      : s2
+  );
+  const s4 = (
+    (visited.has("rt_d_sha512_k") ||
+      visited.has("rt_d_sha512_iv") ||
+      visited.has("rt_d_sha384_iv") ||
+      visited.has("rt_d_sha512_hw_flags"))
+      ? xaCompRtLiveFromForms(xaAirRtW1dSha512Data(), null, visited, null, head(s3), tail(s3))
+      : s3
+  );
+  const s5 = (
+    (visited.has("rt_d_ecc_hw_flags") || visited.has("rt_d_ecc_bad"))
+      ? xaCompRtLiveFromForms(xaAirRtW1dEccData(), null, visited, null, head(s4), tail(s4))
+      : s4
+  );
+  const s6 = (
+    (visited.has("rt_d_blake2b_iv") || visited.has("rt_d_blake2b_bad"))
+      ? xaCompRtLiveFromForms(xaAirRtW1dBlake2bData(), null, visited, null, head(s5), tail(s5))
+      : s5
+  );
+  const s7 = (
+    visited.has("rt_d_sha1_iv")
+      ? xaCompRtLiveFromForms(xaAirRtW1dSha1Data(), null, visited, null, head(s6), tail(s6))
+      : s6
+  );
+  const s8 = (
+    visited.has("rt_d_hmac_sha256_bad_st")
+      ? xaCompRtLiveFromForms(xaAirRtW1dHmacData(), null, visited, null, head(s7), tail(s7))
+      : s7
+  );
+  const s9 = (
+    (visited.has("rt_d_modexp_hw_flags") || visited.has("rt_d_modexp_bad"))
+      ? xaCompRtLiveFromForms(xaAirRtW1dModexpData(), null, visited, null, head(s8), tail(s8))
+      : s8
+  );
+  if ((visited.has("rt_d_sslot_hdr") || visited.has("rt_d_sslot_bad"))) {
+    return xaCompRtLiveFromForms(xaAirRtW1dSivData(), null, visited, null, head(s9), tail(s9));
+  } else {
+    return s9;
+  }
+}
+
+/** Materialize only the live `w1d` data records in exact `xa-air-rt-w1d-data` order. */
+// local
+function xaCompRtLiveW1d(visited: unknown, acc: unknown, em: unknown): unknown {
+  const s0 = xaCompRtLiveW1dRaws(visited, acc, em);
+  const s1 = xaCompRtLiveFromForms([
+    [sym("data"), "rt_d_msg_not_map", "string", "Expected map\n"],
+    [sym("data"), "rt_d_msg_not_slice", "string", "Expected slice\n"],
+    [sym("data"), "rt_d_msg_depth", "string", "Maximum recursion depth exceeded\n"],
+    [
+      sym("data"),
+      "rt_d_msg_i32_rng",
+      "string",
+      "i32 element out of range (expected -2147483648..2147483647)\n"
+    ],
+    [sym("data"), "rt_d_msg_u8_rng", "string", "u8 element out of range (expected 0..255)\n"],
+    [sym("data"), "rt_d_msg_f32add_len", "string", "f32-vec-add length mismatch\n"],
+    [sym("data"), "rt_d_msg_i32add_len", "string", "i32-vec-add length mismatch\n"],
+    [sym("data"), "rt_d_msg_nul", "string", "Path contains interior NUL byte\n"],
+    [sym("data"), "rt_d_msg_map_odd", "string", "map expects even number of key/value arguments\n"],
+    [sym("data"), "rt_d_fmt_map_pfx", "string", "#<map:"],
+    [sym("data"), "rt_d_fmt_pid_pfx", "string", "#<pid:"],
+    [sym("data"), "rt_d_fmt_fut", "string", "#<future>"],
+    [sym("data"), "rt_d_fmt_f64v_pfx", "string", "#<f64-vec:"],
+    [sym("data"), "rt_d_fmt_i64v_pfx", "string", "#<i64-vec:"],
+    [sym("data"), "rt_d_fmt_f32v_pfx", "string", "#<f32-vec:"],
+    [sym("data"), "rt_d_fmt_i32v_pfx", "string", "#<i32-vec:"],
+    [sym("data"), "rt_d_fmt_u8v_pfx", "string", "#<u8-vec:"],
+    [sym("data"), "rt_d_ef_strbuf", "string", "strbuf: expected builder, got "],
+    [sym("data"), "rt_d_fmt_gt", "string", ">"],
+    [sym("data"), "rt_d_fmt_squote", "string", "'"],
+    [sym("data"), "rt_d_fmt_dotch", "string", "."],
+    [sym("data"), "rt_d_fmt_bar", "string", "|"],
+    [sym("data"), "rt_d_fmt_esc_nl", "string", "\\n"],
+    [sym("data"), "rt_d_fmt_esc_tab", "string", "\\t"],
+    [sym("data"), "rt_d_fmt_esc_cr", "string", "\\r"],
+    [sym("data"), "rt_d_w1d_io", "string", "File I/O error\n"]
+  ], null, visited, null, head(s0), tail(s0));
+  return xaCompRtLiveW1dSubs(visited, head(s1), tail(s1));
+}
+
+/** Verify every visited `rt_d_*` label (excluding static-dropped PAL labels) was accounted for by the lazy selector. */
+// local
+function xaCompRtRtdsCompleteP(rtds: unknown, em: unknown, hasFfiP: unknown): unknown {
+  if ((rtds === null)) {
+    return true;
+  } else {
+    const lbl = head(rtds);
+    if ((em.has(lbl) ||
+      al_equal(lbl, "rt_d_sym_t") ||
+      al_truthy(stringEqAt(lbl, 0n, "rt_d_lib_")) ||
+      ((!al_truthy(hasFfiP)) && al_truthy(xaAirRtPalFfiStrP(lbl))))) {
+      return xaCompRtRtdsCompleteP(tail(rtds), em, hasFfiP);
+    } else {
+      return null;
+    }
+  }
+}
+
+/**
+ * Lazily materialize live static x86-64 portable data records in exact merged order, skipping dead Ryu/PQ/AEAD/CRC/PAL
+ * table generators and falling back automatically to the full walk if any unrecognized `rt_d_*` label appears.
+ */
+export function xaCompRtLiveDataSelect(visited: unknown): unknown {
+  const sc = xaCompRtScanVisited(mapKeys(visited), 0n, null);
+  const gm = head(sc);
+  const rtds = tail(sc);
+  const s0 = xaCompRtLiveFromForms(xaAirRtCoreData(), null, visited, null, null, new Map());
+  const s1 = (((gm & 1n) === 0n) ? s0 : xaCompRtLiveW1n(visited, head(s0), tail(s0)));
+  const s2 = xaCompRtLiveW1d(visited, head(s1), tail(s1));
+  const s3 = (
+    ((gm & 2n) === 0n)
+      ? s2
+      : xaCompRtLiveFromForms(xaAirRtW1sData(), null, visited, null, head(s2), tail(s2))
+  );
+  const s4 = (
+    ((gm & 4n) === 0n)
+      ? s3
+      : xaCompRtLiveFromForms(xaAirRtW1fData(), null, visited, null, head(s3), tail(s3))
+  );
+  const s5 = (
+    ((gm & 8n) === 0n)
+      ? s4
+      : xaCompRtLiveFromForms(xaAirRtW1uData(), null, visited, null, head(s4), tail(s4))
+  );
+  const s6 = xaCompRtLiveFromForms(xaAirRtW2sData(), null, visited, null, head(s5), tail(s5));
+  const s7 = (
+    ((gm & 16n) === 0n)
+      ? s6
+      : xaCompRtLiveFromForms(xaAirRtW2pData(), null, visited, null, head(s6), tail(s6))
+  );
+  const hasFfiP = al_bool((!((gm & 32n) === 0n)));
+  const s8 = (
+    al_truthy(hasFfiP)
+      ? (() => {
+        const pal = xaAirRtPalData();
+        const palM = xaAirM4bStaticPalLabels(pal);
+        return xaCompRtLiveFromForms(pal, palM, visited, true, head(s7), tail(s7));
+      })()
+      : s7
+  );
+  if (al_truthy(xaCompRtRtdsCompleteP(rtds, tail(s8), hasFfiP))) {
+    return reverse(head(s8));
+  } else {
+    const pal = xaAirRtPalData();
+    return xaAirRtLiveDataForms(xaAirRtFullDataFormsPal(pal), xaAirM4bStaticPalLabels(pal), visited, null);
+  }
+}
+
 /** Build a vector of lean template-only RT worker tasks from round-robin buckets of start offsets. */
 export function xaCompRtBuildTmplTasks(bmap: unknown, k: unknown, nworkers: unknown, id0: unknown, idStep: unknown, cmodw: unknown, tmpl: unknown, collectBcP: unknown, acc: unknown): unknown {
   if ((k >= nworkers)) {
@@ -933,66 +1858,88 @@ export function xaAirParLowerCompileRt(rforms: unknown, targetS: unknown, sigs: 
   const n = xaListLen(rforms);
   if (((n >= 1n) && (xaCmodSandboxP(cmod) === null))) {
     const cmodp = xaAirPreinternDataLoop(modData, cmod);
-    const cmodw = xaAirStripCmodWorker(cmodp, xaCmodXcmprof(cmodp));
     const nworkers = ((n >= 48n) ? 8n : 1n);
     const id0 = xaCmodXcmid(cmodp);
     const starts = xaCompRtTmplStarts(rforms, tmpl, cmodp, null);
-    const resVec = (
-      (!(starts === null))
-        ? (() => {
-          const bmap = xaAirRrDealLoop(starts, 0n, nworkers, new Map());
-          const tasks = xaCompRtBuildTmplTasks(bmap, 0n, nworkers, id0, 10000000n, cmodw, tmpl, al_bool((!(bcloTbl === null))), null);
-          if ((nworkers === 1n)) {
-            return [xaCompRtParTmplChunk(al_at(tasks, 0n))];
-          } else {
-            return pmapVec(xaCompRtParTmplChunk, tasks);
-          }
-        })()
-        : (() => {
-          const fullForms = xaAirRtFullMergedForms();
-          const sigs1 = ((sigs === null) ? xaAirRtScanModSigs(fullForms, xaAirRtDefaultSigs()) : sigs);
-          const flm1 = ((sigs === null) ? xaAirRtAddTrampLbls(xaAirRtHdrLblLoop(fullForms, new Map())) : fnLblMap);
-          const dm1 = ((dataMap === null) ? xaBeX64BuildDataMapLoop(modData, new Map()) : dataMap);
-          const tasks = xaAirSplitChunksRr(xaAirRtNamedForms(rforms), nworkers, id0, 10000000n, cmodw, flm1, dm1, sigs1, [targetS, bcloTbl, tmpl, xaAirRtFpreTable()]);
-          if ((nworkers === 1n)) {
-            return [xaAirParRtLowerCompileChunk(al_at(tasks, 0n))];
-          } else {
-            return pmapVec(xaAirParRtLowerCompileChunk, tasks);
-          }
-        })()
-    );
-    const pos0 = head(sst0);
-    const pad0 = xaAlign16Pad(pos0);
-    const pos0a = al_wrap((pos0 + pad0));
-    const acc0a = xaPushNops(pad0, nth(2n, sst0));
-    const mpr = xaParMergeChunksOpts(
-      resVec,
-      0n,
-      cmodp,
-      4194304n,
-      pos0a,
-      nth(1n, sst0),
-      acc0a,
-      xaCmodXcmcold(cmodp),
-      xaCmodXcmsyms(cmodp),
-      xaCmodXcmsymord(cmodp),
-      xaCmodXcmstrs(cmodp),
-      xaCmodXcmstrord(cmodp),
-      xaCmodXcmbigs(cmodp),
-      xaCmodXcmbigord(cmodp),
-      xaCmodXcmquos(cmodp),
-      xaCmodXcmdata(cmodp),
-      true
-    );
-    return [
-      head(mpr),
-      tail(mpr),
-      (
-        (bcloTbl === null)
-          ? null
-          : xaAirRrUnchunkLoop(xaAirRrChunkVecsLoop(resVec, 0n, null), 0n, n, nworkers, null)
-      )
-    ];
+    if ((!(starts === null))) {
+      const tmpl1 = xaCompTmplMaterializePieces(tmpl, starts);
+      const bmap = xaAirRrDealLoop(starts, 0n, nworkers, new Map());
+      const pos0 = head(sst0);
+      const pad0 = xaAlign16Pad(pos0);
+      const pos0a = al_wrap((pos0 + pad0));
+      const acc0a = xaPushNops(pad0, nth(2n, sst0));
+      const cmodEmpty = xaCmodUpd(
+        cmodp,
+        _code,
+        null,
+        _cold,
+        null,
+        _lams,
+        null,
+        _symord,
+        null,
+        _strord,
+        null,
+        _bigord,
+        null,
+        _quos,
+        null,
+        _data,
+        null
+      );
+      const collectBcP = al_bool((!(bcloTbl === null)));
+      const sr = xaCompRtStreamBuckets(bmap, 0n, nworkers, id0, cmodp, cmodEmpty, tmpl1, 4194304n, pos0a, nth(1n, sst0), acc0a, xaCmodXcmcold(cmodp), xaCmodXcmsyms(cmodp), xaCmodXcmsymord(cmodp), xaCmodXcmstrs(cmodp), xaCmodXcmstrord(cmodp), xaCmodXcmbigs(cmodp), xaCmodXcmbigord(cmodp), xaCmodXcmquos(cmodp), xaCmodXcmdata(cmodp), collectBcP, null);
+      return [
+        nth(0n, sr),
+        nth(1n, sr),
+        (al_truthy(collectBcP) ? xaAirRrUnchunkLoop(nth(2n, sr), 0n, n, nworkers, null) : null)
+      ];
+    } else {
+      const cmodw = xaAirStripCmodWorker(cmodp, xaCmodXcmprof(cmodp));
+      const tmplFull = ((tmpl === null) ? null : xaCompTmplMaterializeAll(tmpl));
+      const fullForms = xaAirRtFullMergedForms();
+      const sigs1 = ((sigs === null) ? xaAirRtScanModSigs(fullForms, xaAirRtDefaultSigs()) : sigs);
+      const flm1 = ((sigs === null) ? xaAirRtAddTrampLbls(xaAirRtHdrLblLoop(fullForms, new Map())) : fnLblMap);
+      const dm1 = ((dataMap === null) ? xaBeX64BuildDataMapLoop(modData, new Map()) : dataMap);
+      const tasks = xaAirSplitChunksRr(xaAirRtNamedForms(rforms), nworkers, id0, 10000000n, cmodw, flm1, dm1, sigs1, [targetS, bcloTbl, tmplFull, xaAirRtFpreTable()]);
+      const resVec = (
+        (nworkers === 1n)
+          ? [xaAirParRtLowerCompileChunk(al_at(tasks, 0n))]
+          : pmapVec(xaAirParRtLowerCompileChunk, tasks)
+      );
+      const pos0 = head(sst0);
+      const pad0 = xaAlign16Pad(pos0);
+      const pos0a = al_wrap((pos0 + pad0));
+      const acc0a = xaPushNops(pad0, nth(2n, sst0));
+      const mpr = xaParMergeChunksOpts(
+        resVec,
+        0n,
+        cmodp,
+        4194304n,
+        pos0a,
+        nth(1n, sst0),
+        acc0a,
+        xaCmodXcmcold(cmodp),
+        xaCmodXcmsyms(cmodp),
+        xaCmodXcmsymord(cmodp),
+        xaCmodXcmstrs(cmodp),
+        xaCmodXcmstrord(cmodp),
+        xaCmodXcmbigs(cmodp),
+        xaCmodXcmbigord(cmodp),
+        xaCmodXcmquos(cmodp),
+        xaCmodXcmdata(cmodp),
+        true
+      );
+      return [
+        head(mpr),
+        tail(mpr),
+        (
+          (bcloTbl === null)
+            ? null
+            : xaAirRrUnchunkLoop(xaAirRrChunkVecsLoop(resVec, 0n, null), 0n, n, nworkers, null)
+        )
+      ];
+    }
   } else {
     const fullForms = ((sigs === null) ? xaAirRtFullMergedForms() : null);
     const sigs1 = ((sigs === null) ? xaAirRtScanModSigs(fullForms, xaAirRtDefaultSigs()) : sigs);
@@ -1611,8 +2558,8 @@ function xaAirM4bShakeRtDataLoop(xs: unknown, liveLbls: unknown, pin: unknown, k
   }
 }
 
-/** Assemble the complete M4b runtime `.data` section: GC root ranges, hash buckets, scalars, strings, builtin closures, and JIT symtab. */
-export function xaAirM4bRtDataOpts(bcloRefs: unknown, jitSyms: unknown): unknown {
+/** Assemble the complete M4b runtime `.data` section using a pre-built `bclo-tbl` (avoids rebuilding the closure table). */
+export function xaAirM4bRtDataOptsTbl(bcloRefs: unknown, jitSyms: unknown, bcloTbl: unknown): unknown {
   const __th_1 = xaAsm(
     null,
     align8(),
@@ -1670,9 +2617,24 @@ export function xaAirM4bRtDataOpts(bcloRefs: unknown, jitSyms: unknown): unknown
   );
   const __th_2 = xaAirM4bRtDataScalars(__th_1);
   const __th_3 = xaAirM4bRtDataCstrs(__th_2);
-  const __th_4 = xaAirM4bDataBclos(bcloRefs, xaAirRtBcloTable(), __th_3);
+  const __th_4 = xaAirM4bDataBclos(bcloRefs, ((bcloTbl === null) ? xaAirRtBcloTable() : bcloTbl), __th_3);
   const __th_5 = xaAirM4bRtSymtabOnto(jitSyms, __th_4);
   return reverse(__th_5);
+}
+
+/** Assemble the complete M4b runtime `.data` section: GC root ranges, hash buckets, scalars, strings, builtin closures, and JIT symtab. */
+export function xaAirM4bRtDataOpts(bcloRefs: unknown, jitSyms: unknown): unknown {
+  return xaAirM4bRtDataOptsTbl(bcloRefs, jitSyms, null);
+}
+
+/** Assemble M4b runtime `.data` shaken directly by `live-lbls` using a pre-built `bclo-tbl`. */
+export function xaAirM4bRtDataShakenTbl(bcloRefs: unknown, jitSyms: unknown, liveLbls: unknown, bcloTbl: unknown): unknown {
+  const base = xaAirM4bRtDataOptsTbl(bcloRefs, jitSyms, bcloTbl);
+  if (((!(jitSyms === null)) || (liveLbls === null))) {
+    return base;
+  } else {
+    return xaAirM4bShakeRtDataLoop(base, liveLbls, null, null, null, null);
+  }
 }
 
 /**
@@ -1680,12 +2642,7 @@ export function xaAirM4bRtDataOpts(bcloRefs: unknown, jitSyms: unknown): unknown
  * hosts or when `live-lbls` is nil). Both the ELF linker and `xa-m4b-verify-grounding` feed identical label sets.
  */
 export function xaAirM4bRtDataShaken(bcloRefs: unknown, jitSyms: unknown, liveLbls: unknown): unknown {
-  const base = xaAirM4bRtDataOpts(bcloRefs, jitSyms);
-  if (((!(jitSyms === null)) || (liveLbls === null))) {
-    return base;
-  } else {
-    return xaAirM4bShakeRtDataLoop(base, liveLbls, null, null, null, null);
-  }
+  return xaAirM4bRtDataShakenTbl(bcloRefs, jitSyms, liveLbls, null);
 }
 
 /**
