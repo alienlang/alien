@@ -12,11 +12,10 @@
 
 (module markdown
   (import result :as res)
-  (import markdown_text :only (hard-max-output-bytes max-url-bytes fail-sb sb-push-byte sb-push-str
-    sb-push-slice sb-push-escaped sb-push-escaped-range escape-html-unbounded digit-p alpha-p hws-p ws-p ctrl-p
+  (import markdown_text :only (hard-max-output-bytes max-url-bytes encode-utf8-cp digit-p alpha-p hws-p ws-p ctrl-p
     ascii-punct-p ltrim-hws rtrim-hws trim-hws skip-hws-fwd join-rev-lines count-byte-run all-hws-p
     slugify alloc-unique-slug first-info-word try-decode-entity unescape-md safe-url-fixedpoint-p))
-  (import markdown_lines :only (LineView LineBuf lb-len lb-at lb-empty-at? normalize-input split-lines lv-list->buf
+  (import markdown_lines :only (LineView LineBuf lb-len lb-at lb-empty-at? split-lines lv-list->buf
     lv-blank-p lv-after-indent lv-indent-info lv-strip-cols lv-to-str try-atx-heading thematic-break-p
     setext-underline-level fence-close-p lv-strip-bq try-list-marker has-unescaped-pipe-p split-table-cells
     split-table-cells-range all-dash-p pad-table-row collect-fenced-code collect-indented-code lv-lazy-chunk-p
@@ -28,7 +27,7 @@
     try-parse-autolink parse-inline-link-tail))
   (import markdown_inline :only (BacktickMap build-bt-map build-bt-map-from drop-bt-before match-backtick-span
     rfind-byte normalize-code-span inline-special-p scan-plain-inline count-trailing-spaces repeat-byte-loop d-base
-    match-delims-loop has-inline-syntax-p flat-inline-ok? all-space-p render-flat-inline))
+    match-delims-loop has-inline-syntax-p flat-inline-ok? all-space-p))
   (import markdown_toks :only (InlineTok ITokText ITokCode ITokHardBreak ITokSoftBreak ITokDelim ITokLinkOpen
     ITokLinkClose ITokImgOpen ITokImgClose ITokSimpleLink BrkEntry make-brkentry brkentry-raw-start brkentry-is-image
     brkentry-id trail-sp count-closers closer-p pending-p text-tok pend-commit close-commit rev-apply-toks
@@ -110,57 +109,187 @@
   (def md-default-opts () -> MdOpts (make-mdopts (md-default-max-bytes) (md-default-max-depth) (md-default-max-output-bytes) nil nil))
 
   ;; ---------------------------------------------------------------------------
-  ;; Options, error signaling, and the bounded rendering macro
+  ;; Options, pure error codes, SIMD HTML escaping, and bounded rendering macro
   ;; ---------------------------------------------------------------------------
 
-  ;; Aborts the active catch-return boundary with a prefixed markdown error payload.
-  (def- (fail a) ((msg str)) -> a
-    (return-val (res/Err (cat "markdown: " msg))))
+  ;; Maps an internal error code (1=output cap, 2=max depth, 3=table cells, 4=delims) to its exact Result Err.
+  (def- (md-err a) ((code i64)) -> (res/Result a str)
+    (case code
+      (1 (res/Err "markdown: output exceeds max-output-bytes"))
+      (2 (res/Err "markdown: max depth exceeded"))
+      (3 (res/Err "markdown: table cell limit exceeded"))
+      (else (res/Err "markdown: too many emphasis delimiters"))))
 
-  ;; Validates option bounds and clamps max-output-bytes to the 64 MiB hard ceiling.
-  (def- validate-opts ((opts MdOpts)) -> MdOpts
-    (let ((mb (mdopts-max-bytes opts))
-          (md (mdopts-max-depth opts))
-          (mo (mdopts-max-output-bytes opts)))
+  ;; Validates option bounds and clamps max-output-bytes to the 64 MiB hard ceiling (zero catch-return).
+  (def- validate-opts ((opts MdOpts)) -> (res/Result MdOpts str)
+    (let ((mb (mdopts-max-bytes opts)) (md (mdopts-max-depth opts)) (mo (mdopts-max-output-bytes opts)))
       (cond
-        ((or (fx< mb 0) (fx> mb (hard-max-output-bytes))) (fail "invalid max-bytes"))
-        ((or (fx< md 1) (fx> md (hard-max-depth))) (fail "invalid max-depth"))
-        ((fx< mo 0) (fail "invalid max-output-bytes"))
-        (t
-         (let ((clamped-mo (if (fx> mo (hard-max-output-bytes)) (hard-max-output-bytes) mo)))
-           (make-mdopts mb md clamped-mo (mdopts-heading-ids opts) (mdopts-hard-breaks opts)))))))
+        ((or (fx< mb 0) (fx> mb (hard-max-output-bytes))) (res/Err "markdown: invalid max-bytes"))
+        ((or (fx< md 1) (fx> md (hard-max-depth))) (res/Err "markdown: invalid max-depth"))
+        ((fx< mo 0) (res/Err "markdown: invalid max-output-bytes"))
+        (t (res/Ok (make-mdopts mb md (if (fx> mo (hard-max-output-bytes)) (hard-max-output-bytes) mo)
+                                (mdopts-heading-ids opts) (mdopts-hard-breaks opts)))))))
 
-  ;; Threads the bounded buffer through raw, escaped, byte, or buffer-producing steps in order.
-  ;; Inlines literal-string and single-byte cap checks directly to avoid cross-module helper calls per HTML tag.
+  ;; Aborts an affine strbuf renderer with sentinel length 0 (output cap), 1 (max depth), or 2 (delimiters).
+  (def- sb-err-cap ((sb !strbuf)) -> !strbuf (strbuf-clear! sb))
+
+  ;; Aborts an affine strbuf renderer with sentinel length 1 (max depth exceeded).
+  (def- sb-err-depth ((sb !strbuf)) -> !strbuf (strbuf-push-byte! (strbuf-clear! sb) 0))
+
+  ;; Aborts an affine strbuf renderer with sentinel length 2 (too many emphasis delimiters).
+  (def- sb-err-delims ((sb !strbuf)) -> !strbuf (strbuf-push-byte! (strbuf-push-byte! (strbuf-clear! sb) 0) 0))
+
+  ;; HTML entity for one escapable byte found by bytes-find-html-special (& < > " or ').
+  (def- html-entity ((c i64)) -> str
+    (case c (38 "&amp;") (60 "&lt;") (62 "&gt;") (34 "&quot;") (else "&#39;")))
+
+  ;; Appends one byte to sb within cap, clearing sb to len 0 on overflow.
+  (def- sb-push-byte ((sb !strbuf) (b i64) (cap i64)) -> !strbuf
+    (if (fx>= (strbuf-len sb) cap) (sb-err-cap sb) (strbuf-push-byte! sb b)))
+
+  ;; Appends string s to sb within cap, clearing sb to len 0 on overflow.
+  (def- sb-push-str ((sb !strbuf) (s str) (cap i64)) -> !strbuf
+    (let ((n (len s)))
+      (cond ((fx= n 0) sb) ((fx> n (fx- cap (strbuf-len sb))) (sb-err-cap sb)) (t (strbuf-push-str! sb s)))))
+
+  ;; Broadcasts an 8-bit byte across seven lanes of an Alien fixnum for bounded SWAR7 HTML scanning.
+  (defmacro swar7 (b)
+    (* b 282578800148737))
+
+  ;; Pushes one possibly-HTML-escapable byte c onto sb within cap, clearing sb to len 0 on overflow.
+  (def- sb-push-esc-byte ((sb !strbuf) (c i64) (cap i64)) -> !strbuf
+    (let ((rem (fx- cap (strbuf-len sb))))
+      (cond
+        ((or (fx= c 38) (fx= c 60) (fx= c 62) (fx= c 34) (fx= c 39))
+         (let* ((ent (html-entity c)) (en (len ent)))
+           (if (fx> en rem) (sb-err-cap sb) (strbuf-push-str! sb ent))))
+        ((fx< rem 1) (sb-err-cap sb))
+        (t (strbuf-push-byte! sb c)))))
+
+  ;; Scalar bounded scan for HTML special bytes (& < > " ') inside s[i..end) with 1-compare > 62 fast skip.
+  (def- scan-html-tail ((s str) (i i64) (end i64)) -> i64
+    (if (fx>= i end) end
+      (let ((c (byte s i)))
+        (cond ((fx> c 62) (scan-html-tail s (fx+ i 1) end))
+              ((or (fx= c 38) (fx= c 60) (fx= c 62) (fx= c 34) (fx= c 39)) i)
+              (t (scan-html-tail s (fx+ i 1) end))))))
+
+  ;; Bounded SWAR7 + i64-ctz scan for HTML special bytes (& < > " ') inside slice s[i..end) (never reads past end).
+  (def- scan-html-swar7 ((s str) (i i64) (end i64)) -> i64
+    (if (fx<= (fx+ i 7) end)
+      (let ((w (bytes-u56-at s i)))
+        ;; Fast 3-op reject when all 7 bytes are in 63..127 (all ASCII letters): zero HTML specials possible.
+        (if (fx= (fxand (fxor (fx- w (swar7 63)) w) (swar7 128)) 0)
+          (scan-html-swar7 s (fx+ i 7) end)
+          (let* ((x0 (fxxor w (swar7 38))) (h0 (fxand (fx- x0 (swar7 1)) (fxxor x0 -1)))
+                 (x1 (fxxor w (swar7 60))) (h1 (fxand (fx- x1 (swar7 1)) (fxxor x1 -1)))
+                 (x2 (fxxor w (swar7 62))) (h2 (fxand (fx- x2 (swar7 1)) (fxxor x2 -1)))
+                 (x3 (fxxor w (swar7 34))) (h3 (fxand (fx- x3 (swar7 1)) (fxxor x3 -1)))
+                 (x4 (fxxor w (swar7 39))) (h4 (fxand (fx- x4 (swar7 1)) (fxxor x4 -1)))
+                 (m (fxand (fxor (fxor (fxor h0 h1) (fxor h2 h3)) h4) (swar7 128))))
+            (if (fx= m 0) (scan-html-swar7 s (fx+ i 7) end) (fx+ i (fxshr (i64-ctz m) 3))))))
+      (scan-html-tail s i end)))
+
+  ;; Escapes s[i..n) into sb using SIMD bytes-find-html-special (full-string >= 16 B) or bounded SWAR7 (sub-slices).
+  (def- sb-push-esc-loop ((sb !strbuf) (s str) (i i64) (n i64) (rem i64) (full? bool)) -> !strbuf
+    (if (fx>= i n) sb
+      (let* ((j (cond ((and full? (fx>= (fx- n i) 16)) (let ((h0 (bytes-find-html-special s i))) (if (fx< h0 0) n h0)))
+                      ((fx>= (fx- n i) 7) (scan-html-swar7 s i n)) (t (scan-html-tail s i n))))
+             (span (fx- j i)))
+        (if (fx> span rem) (sb-err-cap sb)
+          (let* (((sb1 !strbuf) (if (fx> span 0) (if (and full? (fx= i 0) (fx= j n)) (strbuf-push-str! sb s) (strbuf-push-slice! sb s i j)) sb))
+                 (rem1 (fx- rem span)))
+            (if (fx>= j n) sb1
+              (let* ((ent (html-entity (byte s j))) (en (len ent)))
+                (if (fx> en rem1) (sb-err-cap sb1)
+                  (sb-push-esc-loop (strbuf-push-str! sb1 ent) s (fx+ j 1) n (fx- rem1 en) full?)))))))))
+
+  ;; Escapes &, <, >, ", and ' from s[lo..hi) directly into sb within cap (O(1) for 1-byte slices, bounded SWAR7/SIMD).
+  (def- sb-push-escaped-range ((sb !strbuf) (s str) (lo i64) (hi i64) (cap i64)) -> !strbuf
+    (cond ((fx>= lo hi) sb) ((fx= (fx+ lo 1) hi) (sb-push-esc-byte sb (byte s lo) cap))
+          (t (let ((l0 (strbuf-len sb))) (sb-push-esc-loop sb s lo hi (fx- cap l0) (fx= hi (len s)))))))
+
+  ;; Escapes &, <, >, ", and ' from whole string s directly into sb within cap.
+  (def- sb-push-escaped ((sb !strbuf) (s str) (cap i64)) -> !strbuf
+    (let ((n (len s)))
+      (cond ((fx= n 0) sb) ((fx= n 1) (sb-push-esc-byte sb (byte s 0) cap))
+            (t (let ((l0 (strbuf-len sb))) (sb-push-esc-loop sb s 0 n (fx- cap l0) t))))))
+
+  ;; Continuation variant of sb-push-str reading strbuf-len once to both guard abort sentinel <= 2 and enforce cap.
+  (def- sb-push-str-c ((sb !strbuf) (s str) (cap i64)) -> !strbuf
+    (let ((n (len s)) (l0 (strbuf-len sb)))
+      (cond ((fx<= l0 2) sb) ((fx= n 0) sb) ((fx> n (fx- cap l0)) (sb-err-cap sb)) (t (strbuf-push-str! sb s)))))
+
+  ;; Continuation variant of sb-push-escaped reading strbuf-len once to both guard abort sentinel <= 2 and enforce cap.
+  (def- sb-push-esc-c ((sb !strbuf) (s str) (cap i64)) -> !strbuf
+    (let ((l0 (strbuf-len sb)) (n (len s)))
+      (cond ((or (fx<= l0 2) (fx= n 0)) sb) ((fx= n 1) (sb-push-esc-byte sb (byte s 0) cap))
+            (t (sb-push-esc-loop sb s 0 n (fx- cap l0) t)))))
+
+  ;; Threads the bounded buffer through raw, escaped, byte, or buffer-producing steps, aborting when strbuf-len <= 2.
   (defmacro sb-seq (sb cap &rest steps)
-    (let* ((step (lambda (x)
+    (let* ((step (lambda (first x)
                    (cond
                      ((stringp x)
                       (let ((ln (length x)))
-                        (if (= ln 0) sb
-                          `(if (fx> (fx+ (strbuf-len ,sb) ,ln) ,cap)
-                             (fail-sb "output exceeds max-output-bytes")
-                             (strbuf-push-str! ,sb ,x)))))
-                     ((and (pairp x) (eq (car x) 'raw)) (list 'sb-push-str sb (car (cdr x)) cap))
-                     ((and (pairp x) (eq (car x) 'esc)) (list 'sb-push-escaped sb (car (cdr x)) cap))
+                        (cond ((= ln 0) sb)
+                              (first `(if (fx> ,ln (fx- ,cap (strbuf-len ,sb))) (sb-err-cap ,sb) (strbuf-push-str! ,sb ,x)))
+                              (t `(let ((__l (strbuf-len ,sb)))
+                                    (cond ((fx<= __l 2) ,sb) ((fx> ,ln (fx- ,cap __l)) (sb-err-cap ,sb))
+                                          (t (strbuf-push-str! ,sb ,x))))))))
                      ((and (pairp x) (eq (car x) 'byte))
-                      `(if (fx> (fx+ (strbuf-len ,sb) 1) ,cap)
-                         (fail-sb "output exceeds max-output-bytes")
-                         (strbuf-push-byte! ,sb ,(car (cdr x)))))
-                     (t x))))
-           (go (lambda (self xs acc)
-                 (cond
-                   ((pairp (cdr xs)) (self self (cdr xs) (cons (list (list sb '!strbuf) (step (car xs))) acc)))
-                   ((null acc) (step (car xs)))
-                   (t (list 'let* (reverse acc) (step (car xs))))))))
-      (go go steps nil)))
+                      (if first `(if (fx>= (strbuf-len ,sb) ,cap) (sb-err-cap ,sb) (strbuf-push-byte! ,sb ,(car (cdr x))))
+                        `(let ((__l (strbuf-len ,sb)))
+                           (cond ((fx<= __l 2) ,sb) ((fx>= __l ,cap) (sb-err-cap ,sb))
+                                 (t (strbuf-push-byte! ,sb ,(car (cdr x))))))))
+                     ((and (pairp x) (eq (car x) 'raw)) (list (if first 'sb-push-str 'sb-push-str-c) sb (car (cdr x)) cap))
+                     ((and (pairp x) (eq (car x) 'esc)) (list (if first 'sb-push-escaped 'sb-push-esc-c) sb (car (cdr x)) cap))
+                     (t (if first x `(if (fx<= (strbuf-len ,sb) 2) ,sb ,x))))))
+           (go (lambda (self xs first acc)
+                 (cond ((pairp (cdr xs)) (self self (cdr xs) nil (cons (list (list sb '!strbuf) (step first (car xs))) acc)))
+                       ((null acc) (step first (car xs))) (t (list 'let* (reverse acc) (step first (car xs))))))))
+      (go go steps t nil)))
 
-  ;; Escapes HTML-significant characters (&, <, >, ", ') to prevent raw HTML or attribute injection.
+  ;; Unbounded SIMD HTML escape loop for md-escape-html.
+  (def- escape-html-loop ((sb !strbuf) (s str) (i i64) (n i64)) -> !strbuf
+    (if (fx>= i n) sb
+      (let* ((h0 (bytes-find-html-special s i)) (j (if (or (fx< h0 0) (fx> h0 n)) n h0))
+             ((sb1 !strbuf) (if (fx> j i) (strbuf-push-slice! sb s i j) sb)))
+        (if (fx>= j n) sb1 (escape-html-loop (strbuf-push-str! sb1 (html-entity (byte s j))) s (fx+ j 1) n)))))
+
+  ;; Escapes HTML-significant characters (&, <, >, ", ') via SIMD scan (zero-copy when clean).
   (def md-escape-html ((s str)) -> str
-    (let* ((n (len s))
-           ((sb !strbuf) (strbuf-new n))
-           ((sb !strbuf) (escape-html-unbounded sb s 0 n)))
-      (strbuf-to-str sb)))
+    (let ((h0 (bytes-find-html-special s 0)))
+      (if (fx< h0 0) s
+        (let* ((n (len s)) ((sb !strbuf) (strbuf-new (fx+ n 8)))
+               ((sb1 !strbuf) (if (fx> h0 0) (strbuf-push-slice! sb s 0 h0) sb)))
+          (strbuf-to-str (escape-html-loop (strbuf-push-str! sb1 (html-entity (byte s h0))) s (fx+ h0 1) n))))))
+
+  ;; Pure CRLF/CR->LF and NUL->U+FFFD normalizer without catch-return; clears sb to len 0 on > 64 MiB.
+  (def- normalize-loop ((sb !strbuf) (s str) (i i64) (n i64) (rem i64) (cr i64) (nul i64)) -> !strbuf
+    (if (fx>= i n) sb
+      (let* ((cr1 (if (and (fx>= cr 0) (fx< cr i)) (bytes-find-byte-in s i n 13) cr))
+             (nul1 (if (and (fx>= nul 0) (fx< nul i)) (bytes-find-byte-in s i n 0) nul))
+             (j (cond ((and (fx>= cr1 0) (fx>= nul1 0)) (if (fx< cr1 nul1) cr1 nul1))
+                      ((fx>= cr1 0) cr1) ((fx>= nul1 0) nul1) (t n)))
+             (span (fx- j i)))
+        (if (fx> span rem) (strbuf-clear! sb)
+          (let* (((sb1 !strbuf) (if (fx> span 0) (strbuf-push-slice! sb s i j) sb)) (rem1 (fx- rem span)))
+            (cond
+              ((fx>= j n) sb1)
+              ((fx= (byte s j) 13)
+               (if (fx< rem1 1) (strbuf-clear! sb1)
+                 (let ((nxt (if (and (fx< (fx+ j 1) n) (fx= (byte s (fx+ j 1)) 10)) (fx+ j 2) (fx+ j 1))))
+                   (normalize-loop (strbuf-push-byte! sb1 10) s nxt n (fx- rem1 1) cr1 nul1))))
+              ((fx< rem1 3) (strbuf-clear! sb1))
+              (t (normalize-loop (strbuf-push-str! sb1 (encode-utf8-cp 65533)) s (fx+ j 1) n (fx- rem1 3) cr1 nul1))))))))
+
+  ;; Normalizes line endings to LF and NUL to U+FFFD (zero-copy when clean); returns (values norm ok?).
+  (def- normalize-input-local ((s str)) -> (values str bool)
+    (let* ((n (len s)) (cr (bytes-find-byte-in s 0 n 13)) (nul (bytes-find-byte-in s 0 n 0)))
+      (if (and (fx< cr 0) (fx< nul 0)) (values s t)
+        (let (((sb !strbuf) (normalize-loop (strbuf-new n) s 0 n (hard-max-output-bytes) cr nul)))
+          (if (fx= (strbuf-len sb) 0) (values "" nil) (values (strbuf-to-str sb) t))))))
 
   ;; Returns t iff url is <= 64 KiB and uses only http://, https://, mailto:, #fragment, or a safe relative path
   ;; with no control/NUL/leading-whitespace smuggling, protocol-relative //, or entity-encoded scheme bypass.
@@ -180,9 +309,9 @@
   ;; Intermediate list item holding raw unparsed block children prior to Pass 2 inline resolution.
   (struct RawListItem (task MdTask) (tight bool) (blocks (list RawBlock)))
 
-  ;; Intermediate block AST keeping raw inline text until all link reference definitions are collected.
+  ;; Intermediate block AST keeping raw inline text until Pass 2 (hid carries optional precomputed slug id).
   (data RawBlock
-    (RHeading (level i64) (raw str))
+    (RHeading (level i64) (raw str) (hid str))
     (RParagraph (raw str))
     (RCodeBlock (info str) (code str))
     (RBlockQuote (blocks (list RawBlock)))
@@ -200,112 +329,67 @@
   ;; Parses one GFM delimiter cell (:---, :---:, ---:, ---) into MdAlign, or returns nil when invalid.
   (def- parse-align-cell ((cell str)) -> (? MdAlign)
     (let ((n (len cell)))
-      (if (fx= n 0)
-        nil
-        (let* ((left-c (fx= (byte cell 0) 58))
-               (right-c (fx= (byte cell (fx- n 1)) 58))
-               (lo (if left-c 1 0))
-               (hi (if right-c (fx- n 1) n)))
-          (cond
-            ((or (fx<= hi lo) (not (all-dash-p cell lo hi))) nil)
-            ((and left-c right-c) (AlignCenter))
-            (left-c (AlignLeft))
-            (right-c (AlignRight))
-            (t (AlignNone)))))))
+      (if (fx= n 0) nil
+        (let* ((lc (fx= (byte cell 0) 58)) (rc (fx= (byte cell (fx- n 1)) 58))
+               (lo (if lc 1 0)) (hi (if rc (fx- n 1) n)))
+          (cond ((or (fx<= hi lo) (not (all-dash-p cell lo hi))) nil)
+                ((and lc rc) (AlignCenter)) (lc (AlignLeft)) (rc (AlignRight)) (t (AlignNone)))))))
 
   ;; Validates all delimiter cells and collects their MdAlign values, returning nil if any cell is invalid.
   (def- parse-align-cells ((cells (list str)) (acc (list MdAlign))) -> (? (list MdAlign))
-    (if (null cells)
-      (reverse acc)
+    (if (null cells) (reverse acc)
       (let ((al (parse-align-cell (car cells))))
-        (if (null al)
-          nil
-          (parse-align-cells (cdr cells) (cons al acc))))))
+        (if (null al) nil (parse-align-cells (cdr cells) (cons al acc))))))
 
   ;; True when lv is a valid GFM pipe table delimiter row (indent <= 3, contains '|'), returning its alignments.
   (def- try-table-delim ((lv LineView)) -> (? (list MdAlign))
     (bind (ind p _c) (lv-indent-info lv)
       (let ((s (lineview-s lv)) (e (lineview-end lv)))
-        (if (or (fx> ind 3) (fx>= p e) (not (has-unescaped-pipe-p s p e)))
-          nil
-          (let ((cells (split-table-cells-range s p e)))
-            (if (null cells) nil (parse-align-cells cells nil)))))))
+        (if (or (fx> ind 3) (fx>= p e) (not (has-unescaped-pipe-p s p e))) nil
+          (let ((cells (split-table-cells-range s p e))) (if (null cells) nil (parse-align-cells cells nil)))))))
 
   ;; Checks whether lines[i] + lines[i+1] start a valid GFM table, returning (aligns, header-cells) or nil.
   (def- try-table-start ((lines LineBuf) (i i64) (end i64)) -> (? (tuple (list MdAlign) (list str)))
-    (if (fx>= (fx+ i 1) end)
-      nil
+    (if (fx>= (fx+ i 1) end) nil
       (let ((lv0 (lb-at lines i)))
         (bind (ind0 p0 _c0) (lv-indent-info lv0)
-          (if (fx> ind0 3)
-            nil
+          (if (fx> ind0 3) nil
             (let ((aligns (try-table-delim (lb-at lines (fx+ i 1)))))
-              (if (null aligns)
-                nil
+              (if (null aligns) nil
                 (let ((hcells (split-table-cells-range (lineview-s lv0) p0 (lineview-end lv0))))
-                  (if (fx= (len hcells) (len aligns))
-                    (vec aligns hcells)
-                    nil)))))))))
+                  (if (fx= (len hcells) (len aligns)) (vec aligns hcells) nil)))))))))
 
-  ;; ---------------------------------------------------------------------------
-  ;; Link reference definitions
-  ;; ---------------------------------------------------------------------------
-
-  ;; Parses a single-line or multi-line link reference definition starting at lines[i], or returns nil; cont accepts
-  ;; any indentation (a paragraph continuation line after an earlier definition).
+  ;; Parses a single-line or multi-line link reference definition starting at lines[i], or returns nil.
   (def- try-parse-ref-def ((lines LineBuf) (i i64) (end i64) (cont bool)) -> (? (tuple i64 str str str))
-    (let* ((lv0 (lb-at lines i))
-           (ai0 (lv-after-indent lv0))
-           (ind0 (at ai0 0))
-           (s0 (lv-to-str (at ai0 1)))
-           (n0 (len s0)))
-      (if (or (and (fx> ind0 3) (not cont)) (fx< n0 4) (not (fx= (byte s0 0) 91)))
-        nil
+    (let* ((ai0 (lv-after-indent (lb-at lines i))) (ind0 (at ai0 0)) (s0 (lv-to-str (at ai0 1))) (n0 (len s0)))
+      (if (or (and (fx> ind0 3) (not cont)) (fx< n0 4) (not (fx= (byte s0 0) 91))) nil
         (let ((lbl (scan-link-label-loop s0 1 n0 1 1000 nil)))
-          (if (null lbl)
-            nil
-            (let* ((raw-lbl (at lbl 0))
-                   (after-r (at lbl 1)))
-              (if (or (fx>= after-r n0) (not (fx= (byte s0 after-r) 58)))
-                nil
-                (let* ((norm (normalize-label raw-lbl))
-                       (p-dest (skip-hws-fwd s0 (fx+ after-r 1) n0)))
-                  (cond
-                    ((fx< p-dest n0)
-                     (finish-ref-def-same-line lines i end s0 p-dest n0 norm))
-                    ((fx< (fx+ i 1) end)
-                     (let* ((lv1 (lb-at lines (fx+ i 1)))
-                            (s1 (trim-hws (lv-to-str lv1))))
-                       (if (fx= (len s1) 0)
-                         nil
-                         (finish-ref-def-same-line lines (fx+ i 1) end s1 0 (len s1) norm))))
-                    (t nil))))))))))
+          (if (null lbl) nil
+            (let ((raw-lbl (at lbl 0)) (after-r (at lbl 1)))
+              (if (or (fx>= after-r n0) (not (fx= (byte s0 after-r) 58))) nil
+                (let ((norm (normalize-label raw-lbl)) (p-dest (skip-hws-fwd s0 (fx+ after-r 1) n0)))
+                  (cond ((fx< p-dest n0) (finish-ref-def-same-line lines i end s0 p-dest n0 norm))
+                        ((fx< (fx+ i 1) end)
+                         (let ((s1 (trim-hws (lv-to-str (lb-at lines (fx+ i 1))))))
+                           (if (fx= (len s1) 0) nil (finish-ref-def-same-line lines (fx+ i 1) end s1 0 (len s1) norm))))
+                        (t nil))))))))))
 
   ;; Completes destination and optional same-line or next-line title for a link reference definition.
   (def- finish-ref-def-same-line ((lines LineBuf) (cur-line i64) (end i64)
                                   (s str) (pos i64) (n i64) (norm str)) -> (? (tuple i64 str str str))
     (let ((dr (parse-link-dest s pos n)))
-      (if (null dr)
-        nil
-        (let* ((url (at dr 0))
-               (after-d (at dr 1))
-               (p-t (skip-hws-fwd s after-d n)))
+      (if (null dr) nil
+        (let* ((url (at dr 0)) (after-d (at dr 1)) (p-t (skip-hws-fwd s after-d n)))
           (cond
             ((fx= p-t n)
              (if (fx< (fx+ cur-line 1) end)
-               (let* ((s2 (trim-hws (lv-to-str (lb-at lines (fx+ cur-line 1)))))
-                      (n2 (len s2))
-                      (tr (parse-link-title s2 0 n2)))
-                 (if (and (not (null tr)) (all-hws-p s2 (at tr 1) n2))
-                   (vec (fx+ cur-line 2) norm url (at tr 0))
+               (let* ((s2 (trim-hws (lv-to-str (lb-at lines (fx+ cur-line 1))))) (n2 (len s2)) (tr (parse-link-title s2 0 n2)))
+                 (if (and (not (null tr)) (all-hws-p s2 (at tr 1) n2)) (vec (fx+ cur-line 2) norm url (at tr 0))
                    (vec (fx+ cur-line 1) norm url "")))
                (vec (fx+ cur-line 1) norm url "")))
             ((fx= p-t after-d) nil)
-            (t
-             (let ((tr (parse-link-title s p-t n)))
-               (if (and (not (null tr)) (all-hws-p s (at tr 1) n))
-                 (vec (fx+ cur-line 1) norm url (at tr 0))
-                 nil))))))))
+            (t (let ((tr (parse-link-title s p-t n)))
+                 (if (and (not (null tr)) (all-hws-p s (at tr 1) n)) (vec (fx+ cur-line 1) norm url (at tr 0)) nil))))))))
 
   ;; ---------------------------------------------------------------------------
   ;; Block collection routines (code, blockquote, list, table, paragraph)
@@ -369,32 +453,31 @@
                     t)
                    (t nil))))))))))
 
-  ;; Collapses a contiguous run of lazy continuation lines into one pre-joined LazyChunk in O(lines).
+  ;; Collapses a contiguous run of lazy continuation lines into one pre-joined LazyChunk in O(lines); returns nil lv on > 64 MiB.
   (def- collect-lazy-run ((lines LineBuf) (i i64) (end i64) (stop-col i64) (setext-stop bool)
-                          (sb !strbuf) (first bool) (cap i64)) -> (tuple i64 LineView)
+                          (sb !strbuf) (first bool) (rem i64)) -> (values i64 (? LineView))
     (if (or (fx>= i end) (lazy-stop-p lines i end stop-col setext-stop))
-      (let ((joined (strbuf-to-str sb)))
-        (vec i (make-lineview joined 0 (len joined) 0 -1)))
-      (let* ((lv (lb-at lines i))
-             (s (lineview-s lv))
-             (e (lineview-end lv))
+      (let ((joined (strbuf-to-str sb))) (values i (make-lineview joined 0 (len joined) 0 -1)))
+      (let* ((lv (lb-at lines i)) (s (lineview-s lv)) (e (lineview-end lv))
              (lo (skip-hws-fwd s (lineview-pos lv) e))
-             ((sb !strbuf) (if first sb (sb-push-byte sb 10 cap)))
-             ((sb !strbuf) (sb-push-slice sb s lo e cap)))
-        (collect-lazy-run lines (fx+ i 1) end stop-col setext-stop sb nil cap))))
+             (need (fx+ (fx- e lo) (if first 0 1))))
+        (if (fx> need rem)
+          (values i nil)
+          (let* (((sb1 !strbuf) (if first sb (strbuf-push-byte! sb 10)))
+                 ((sb2 !strbuf) (if (fx> e lo) (strbuf-push-slice! sb1 s lo e) sb1)))
+            (collect-lazy-run lines (fx+ i 1) end stop-col setext-stop sb2 nil (fx- rem need)))))))
 
-  ;; Collects contiguous blockquote lines into a flat LineBuf without pvec-push churn; st is the para-state of the
-  ;; content so far, so a line without '>' joins as lazy continuation only while a paragraph is open.
+  ;; Collects contiguous blockquote lines into a flat LineBuf without pvec-push churn; returns nil LineBuf on lazy cap overflow.
   (def- collect-blockquote ((lines LineBuf) (i i64) (end i64)
                             (acc (list LineView)) (cnt i64) (st i64) (in-fch i64) (in-flen i64)
-                            (rem-depth i64)) -> (tuple i64 LineBuf)
+                            (rem-depth i64)) -> (values i64 (? LineBuf))
     (if (fx>= i end)
-      (vec i (lv-list->buf acc cnt))
+      (values i (lv-list->buf acc cnt))
       (let ((lv (lb-at lines i)))
         (if (lv-lazy-chunk-p lv)
           (if (and (st-open? st) (fx= in-fch 0))
             (collect-blockquote lines (fx+ i 1) end (cons lv acc) (fx+ cnt 1) st 0 0 rem-depth)
-            (vec i (lv-list->buf acc cnt)))
+            (values i (lv-list->buf acc cnt)))
           (let ((stripped (lv-strip-bq lv)) (setext (not (fx= st 1))))
             (cond
               ((not (null stripped))
@@ -408,18 +491,17 @@
                        (collect-blockquote lines i2 end acc2 cnt2 (st-closed st) (at fo 0) (at fo 1) rem-depth)
                        (collect-blockquote lines i2 end acc2 cnt2 (para-state stripped rem-depth st) 0 0 rem-depth))))))
               ((and (st-open? st) (fx= in-fch 0) (not (lazy-stop-p lines i end 1073741824 setext)))
-               (let ((lr (collect-lazy-run lines i end 1073741824 setext (strbuf-new 64) t (hard-max-output-bytes))))
-                 (collect-blockquote lines (at lr 0) end (cons (at lr 1) acc) (fx+ cnt 1) st 0 0 rem-depth)))
-              (t (vec i (lv-list->buf acc cnt)))))))))
+               (bind (ni llv) (collect-lazy-run lines i end 1073741824 setext (strbuf-new 64) t (hard-max-output-bytes))
+                 (if (null llv) (values ni nil)
+                   (collect-blockquote lines ni end (cons llv acc) (fx+ cnt 1) st 0 0 rem-depth))))
+              (t (values i (lv-list->buf acc cnt)))))))))
 
   ;; Indentation from which a lazy run inside a list item stops (the line is item content again): content-col while
   ;; the item's own paragraph is tracked open (st 1 or 0), else never, as the item's nested structure is not tracked.
   (def- lazy-col ((st i64) (content-col i64)) -> i64
     (if (fx>= st 0) content-col 1073741824))
 
-  ;; Collects body lines of one list item into reversed acc/cnt without pvec overhead; st is the para-state of the
-  ;; item content so far and rem the nesting levels left from it. Returns (values next-line rev-lvs cnt
-  ;; trailing-blank-before-next end-blanks).
+  ;; Collects body lines of one list item into reversed acc/cnt; returns cnt=-1 on lazy cap overflow.
   (def- collect-list-item ((lines LineBuf) (i i64) (end i64) (content-col i64) (acc (list LineView))
                            (cnt i64) (empty-first bool) (st i64) (in-fch i64) (in-flen i64) (rem i64))
     -> (values i64 (list LineView) i64 bool i64)
@@ -435,8 +517,7 @@
            (let ((k (skip-blank-lines lines i end)))
              (cond
                ((fx>= k end) (values k acc cnt nil (fx- k i)))
-               ((and empty-first (fx= cnt 1))
-                (values k acc cnt t 0))
+               ((and empty-first (fx= cnt 1)) (values k acc cnt t 0))
                (t
                 (let ((next-lv (lb-at lines k)))
                   (bind (next-ind _np _nc) (if (lv-lazy-chunk-p next-lv) (values 0 0 0) (lv-indent-info next-lv))
@@ -457,32 +538,28 @@
                                      (cond (closed 0) (in-fence in-fch) ((null fo) 0) (t (at fo 0)))
                                      (cond (closed 0) (in-fence in-flen) ((null fo) 0) (t (at fo 1))) rem)))
                ((and (st-open? st) (fx= in-fch 0) (not (lazy-stop-p lines i end (lazy-col st content-col) (not (fx= st 1)))))
-                (let ((lr (collect-lazy-run lines i end (lazy-col st content-col) (not (fx= st 1)) (strbuf-new 64) t
-                                           (hard-max-output-bytes))))
-                  (collect-list-item lines (at lr 0) end content-col (cons (at lr 1) acc) (fx+ cnt 1) nil st 0 0 rem)))
+                (bind (ni llv) (collect-lazy-run lines i end (lazy-col st content-col) (not (fx= st 1)) (strbuf-new 64) t
+                                                 (hard-max-output-bytes))
+                  (if (null llv) (values ni acc -1 nil 0)
+                    (collect-list-item lines ni end content-col (cons llv acc) (fx+ cnt 1) nil st 0 0 rem))))
                (t (values i acc cnt nil 0)))))))))
 
   ;; Extracts a leading GFM task checkbox ([ ] / [x] / [X]) from a list item's first paragraph, if present.
-  (def- extract-task-checkbox ((blocks (list RawBlock))) -> (tuple MdTask (list RawBlock))
-    (if (null blocks)
-      (vec (TaskNone) blocks)
+  (def- extract-task-checkbox ((blocks (list RawBlock))) -> (values MdTask (list RawBlock))
+    (if (null blocks) (values (TaskNone) blocks)
       (match (car blocks)
         ((RParagraph raw)
          (let ((n (len raw)))
-           (if (and (fx>= n 3)
-                    (fx= (byte raw 0) 91)
-                    (fx= (byte raw 2) 93)
+           (if (and (fx>= n 3) (fx= (byte raw 0) 91) (fx= (byte raw 2) 93)
                     (or (fx= (byte raw 1) 32) (fx= (byte raw 1) 120) (fx= (byte raw 1) 88))
                     (or (fx= n 3) (ws-p (byte raw 3))))
              (let* ((task (if (fx= (byte raw 1) 32) (TaskUnchecked) (TaskChecked)))
-                    (rest-start (if (and (fx> n 3) (hws-p (byte raw 3))) 4 3))
-                    (rest-str (sub raw rest-start n)))
-               (vec task (cons (RParagraph rest-str) (cdr blocks))))
-             (vec (TaskNone) blocks))))
-        (_ (vec (TaskNone) blocks)))))
+                    (rs (if (and (fx> n 3) (hws-p (byte raw 3))) 4 3)))
+               (values task (cons (RParagraph (sub raw rs n)) (cdr blocks))))
+             (values (TaskNone) blocks))))
+        (_ (values (TaskNone) blocks)))))
 
-  ;; True when a list item's first line is only a GFM task box ([ ], [x] or [X]) and trailing whitespace, which
-  ;; cmark-gfm consumes as the item's marker in some contexts only, so its paragraph state is left untracked.
+  ;; True when a list item's first line is only a GFM task box ([ ], [x] or [X]) and trailing whitespace.
   (def- empty-task-p ((lv LineView)) -> bool
     (let* ((s (lineview-s lv)) (p (lineview-pos lv)) (e (lineview-end lv)))
       (and (fx= (lineview-vspaces lv) 0) (fx>= (fx- e p) 4) (fx= (byte s p) 91) (fx= (byte s (fx+ p 2)) 93)
@@ -491,40 +568,29 @@
 
   ;; Marks every collected RawListItem with the list's final tight boolean.
   (def- apply-list-tight ((items (list RawListItem)) (tight bool) (acc (list RawListItem))) -> (list RawListItem)
-    (if (null items)
-      (reverse acc)
+    (if (null items) (reverse acc)
       (let ((it (car items)))
-        (apply-list-tight (cdr items) tight
-          (cons (make-rawlistitem (rawlistitem-task it) tight (rawlistitem-blocks it)) acc)))))
+        (apply-list-tight (cdr items) tight (cons (make-rawlistitem (rawlistitem-task it) tight (rawlistitem-blocks it)) acc)))))
 
   ;; Fast-path parser for a single-line list item (cnt == 1) when its sole line is a plain paragraph without block openers.
-  ;; Recognizes inline **bold**, `code`, and GFM task checkboxes ([ ] / [x]) as paragraphs directly.
   (def- parse-single-item-lv ((lv LineView)) -> (? (list RawBlock))
-    (if (lv-lazy-chunk-p lv)
-      nil
+    (if (lv-lazy-chunk-p lv) nil
       (bind (ind p _c) (lv-indent-info lv)
         (let ((s (lineview-s lv)) (e (lineview-end lv)))
-          (cond
-            ((or (fx>= p e) (fx>= ind 4)) nil)
-            (t
-             (let ((ch (byte s p)))
-               (cond
-                 ((or (fx= ch 35) (fx= ch 126) (fx= ch 62) (fx= ch 45) (fx= ch 95) (fx= ch 43) (digit-p ch)) nil)
-                 ((fx= ch 42)
-                  (if (or (fx>= (fx+ p 1) e) (hws-p (byte s (fx+ p 1))) (thematic-break-p lv))
-                    nil
-                    (list (RParagraph (rtrim-hws (sub s p e))))))
-                 ((fx= ch 96)
-                  (if (and (fx< (fx+ p 2) e) (fx= (byte s (fx+ p 1)) 96) (fx= (byte s (fx+ p 2)) 96))
-                    nil
-                    (list (RParagraph (rtrim-hws (sub s p e))))))
-                 ((fx= ch 91)
-                  (if (and (fx< (fx+ p 2) e) (fx= (byte s (fx+ p 2)) 93)
-                           (or (fx= (byte s (fx+ p 1)) 32) (fx= (byte s (fx+ p 1)) 120) (fx= (byte s (fx+ p 1)) 88))
-                           (or (fx= (fx+ p 3) e) (ws-p (byte s (fx+ p 3)))))
-                    (list (RParagraph (rtrim-hws (sub s p e))))
-                    nil))
-                 (t (list (RParagraph (rtrim-hws (sub s p e)))))))))))))
+          (if (or (fx>= p e) (fx>= ind 4)) nil
+            (let ((ch (byte s p)))
+              (cond
+                ((or (fx= ch 35) (fx= ch 126) (fx= ch 62) (fx= ch 45) (fx= ch 95) (fx= ch 43) (digit-p ch)) nil)
+                ((fx= ch 42)
+                 (if (or (fx>= (fx+ p 1) e) (hws-p (byte s (fx+ p 1))) (thematic-break-p lv)) nil (list (RParagraph (rtrim-hws (sub s p e))))))
+                ((fx= ch 96)
+                 (if (and (fx< (fx+ p 2) e) (fx= (byte s (fx+ p 1)) 96) (fx= (byte s (fx+ p 2)) 96)) nil (list (RParagraph (rtrim-hws (sub s p e))))))
+                ((fx= ch 91)
+                 (if (and (fx< (fx+ p 2) e) (fx= (byte s (fx+ p 2)) 93)
+                          (or (fx= (byte s (fx+ p 1)) 32) (fx= (byte s (fx+ p 1)) 120) (fx= (byte s (fx+ p 1)) 88))
+                          (or (fx= (fx+ p 3) e) (ws-p (byte s (fx+ p 3)))))
+                   (list (RParagraph (rtrim-hws (sub s p e)))) nil))
+                (t (list (RParagraph (rtrim-hws (sub s p e))))))))))))
 
   ;; Appends n newlines to the unclosed fence ending blocks or its nested list's last item (blank lines ending an item).
   (def- absorb-blanks ((blocks (list RawBlock)) (n i64)) -> (list RawBlock)
@@ -537,74 +603,67 @@
            (reverse (cons (RList ord st (reverse (cons it2 (cdr ir)))) (cdr rev)))))
         (_ blocks))))
 
-  ;; Collects all consecutive compatible list items into one RList block while tracking global table-cell usage.
+  ;; Collects all consecutive compatible list items into one RList block; negative tcells propagates Pass-1 error codes.
   (def- collect-list-items ((lines LineBuf) (i i64) (end i64) (ordered bool) (delim i64)
                             (depth i64) (max-depth i64) (refs RefMap) (tcells i64) (acc (list RawListItem))
-                            (loose bool) (prev-trail-blank bool) (tail bool)) -> (tuple i64 (list RawListItem) RefMap bool i64 bool)
+                            (loose bool) (prev-trail-blank bool) (tail bool))
+    -> (values i64 (list RawListItem) RefMap bool i64 bool)
     (if (fx>= i end)
-      (vec i (reverse acc) refs loose tcells tail)
+      (values i (reverse acc) refs loose tcells tail)
       (let ((lm (try-list-marker (lb-at lines i))))
-        (if (or (null lm)
-                (not (eq (listmarker-ordered lm) ordered))
-                (not (fx= (listmarker-delim lm) delim)))
-          (vec i (reverse acc) refs loose tcells tail)
+        (if (or (null lm) (not (eq (listmarker-ordered lm) ordered)) (not (fx= (listmarker-delim lm) delim)))
+          (values i (reverse acc) refs loose tcells tail)
           (let* ((first-lv (listmarker-first-lv lm))
                  (empty-first (listmarker-empty-first lm))
                  (ccol (listmarker-content-col lm))
                  (fo (if empty-first nil (try-fence-open first-lv)))
                  (init-fch (if (not (null fo)) (at fo 0) 0))
                  (init-flen (if (not (null fo)) (at fo 1) 0))
-                 ;; The exact para-state of the first line matters only when the next line is blank, item content or
-                 ;; could be lazy; otherwise (EOF, bullet/list marker) the item ends, so -3 stands in. rem counts the
-                 ;; nesting levels left from the item content (at depth) down to max-depth.
                  (rem (fx+ (fx- max-depth depth) 1))
                  (need-st (and (not empty-first) (null fo) (fx< (fx+ i 1) end)
                                (let ((nlv (lb-at lines (fx+ i 1))))
-                                 (if (lv-lazy-chunk-p nlv)
-                                   t
+                                 (if (lv-lazy-chunk-p nlv) t
                                    (bind (nind np _nc) (lv-indent-info nlv)
                                      (let ((ns (lineview-s nlv)) (ne (lineview-end nlv)))
-                                       (or (fx>= np ne)
-                                           (fx>= nind ccol)
+                                       (or (fx>= np ne) (fx>= nind ccol)
                                            (and (let ((nb (byte ns np)))
-                                                  (not (and (fx<= nind 3)
-                                                            (or (fx= nb 45) (fx= nb 42) (fx= nb 43))
+                                                  (not (and (fx<= nind 3) (or (fx= nb 45) (fx= nb 42) (fx= nb 43))
                                                             (or (fx= (fx+ np 1) ne) (hws-p (byte ns (fx+ np 1)))))))
                                                 (not (lazy-stop-p lines (fx+ i 1) end ccol nil))))))))))
-                 (init-st (cond ((or empty-first (not (null fo))) -1)
-                                ((not need-st) -3)
-                                ((empty-task-p first-lv) -2)
-                                (t (para-state first-lv rem -1)))))
+                 (init-st (cond ((or empty-first (not (null fo))) -1) ((not need-st) -3)
+                                ((empty-task-p first-lv) -2) (t (para-state first-lv rem -1)))))
             (bind (next-i rev-lvs lcnt trail-blank-raw end-blanks)
                   (collect-list-item lines (fx+ i 1) end ccol (list first-lv) 1 empty-first init-st init-fch init-flen rem)
-              (let ((fast-blks (if (fx= lcnt 1) (parse-single-item-lv first-lv) nil)))
-                (if (not (null fast-blks))
-                  (let* ((task-res (extract-task-checkbox fast-blks))
-                         (item (make-rawlistitem (at task-res 0) t (at task-res 1))))
-                    (collect-list-items lines next-i end ordered delim depth max-depth refs tcells
-                                        (cons item acc) (or loose prev-trail-blank) trail-blank-raw nil))
-                  (let* ((item-lvs (lv-list->buf rev-lvs lcnt))
-                         (parsed (parse-blocks-range item-lvs 0 lcnt depth max-depth refs tcells nil 0 nil))
-                         (ptail (at parsed 4))
-                         (trail-blank (and trail-blank-raw (not ptail)))
-                         (raw-blocks (if (and (fx> end-blanks 0) ptail) (absorb-blanks (at parsed 0) end-blanks) (at parsed 0)))
-                         (task-res (extract-task-checkbox raw-blocks))
-                         (item (make-rawlistitem (at task-res 0) t (at task-res 1))))
-                    (collect-list-items lines next-i end ordered delim depth max-depth (at parsed 1) (at parsed 2)
-                                        (cons item acc) (or loose prev-trail-blank (at parsed 3)) trail-blank ptail))))))))))
+              (if (fx< lcnt 0)
+                (values next-i nil refs nil -1 nil)
+                (let ((fast-blks (if (fx= lcnt 1) (parse-single-item-lv first-lv) nil)))
+                  (if (not (null fast-blks))
+                    (bind (tk tb) (extract-task-checkbox fast-blks)
+                      (collect-list-items lines next-i end ordered delim depth max-depth refs tcells
+                                          (cons (make-rawlistitem tk t tb) acc) (or loose prev-trail-blank) trail-blank-raw nil))
+                    (let ((item-lvs (lv-list->buf rev-lvs lcnt)))
+                      (bind (pblks prefs ptcells ploose ptail)
+                            (parse-blocks-range item-lvs 0 lcnt depth max-depth refs tcells nil 0 nil)
+                        (if (fx< ptcells 0)
+                          (values next-i nil prefs nil ptcells nil)
+                          (let* ((trail-blank (and trail-blank-raw (not ptail)))
+                                 (raw-blocks (if (and (fx> end-blanks 0) ptail) (absorb-blanks pblks end-blanks) pblks)))
+                            (bind (tk tb) (extract-task-checkbox raw-blocks)
+                              (collect-list-items lines next-i end ordered delim depth max-depth prefs ptcells
+                                                  (cons (make-rawlistitem tk t tb) acc) (or loose prev-trail-blank ploose) trail-blank ptail)))))))))))))))
 
-  ;; Collects body rows of a GFM pipe table until a blank line or block-level interrupt, enforcing max-table-cells.
+  ;; Collects body rows of a GFM pipe table until a blank line or block-level interrupt; returns tcells=-3 on overflow.
   (def- collect-table-rows ((lines LineBuf) (i i64) (end i64) (ncols i64) (tcells i64)
-                            (acc (list (list str)))) -> (tuple i64 (list (list str)) i64)
+                            (acc (list (list str)))) -> (values i64 (list (list str)) i64)
     (if (fx>= i end)
-      (vec i (reverse acc) tcells)
+      (values i (reverse acc) tcells)
       (let ((lv (lb-at lines i)))
         (if (lv-lazy-chunk-p lv)
-          (vec i (reverse acc) tcells)
+          (values i (reverse acc) tcells)
           (bind (ind p _c) (lv-indent-info lv)
             (let ((s (lineview-s lv)) (e (lineview-end lv)))
               (cond
-                ((fx>= p e) (vec i (reverse acc) tcells))
+                ((fx>= p e) (values i (reverse acc) tcells))
                 ((and (fx<= ind 3)
                       (let ((ch (byte s p)))
                         (cond
@@ -616,19 +675,19 @@
                           ((fx= ch 95) (thematic-break-p lv))
                           ((or (fx= ch 43) (digit-p ch)) (not (null (try-list-marker lv))))
                           (t nil))))
-                 (vec i (reverse acc) tcells))
+                 (values i (reverse acc) tcells))
                 (t
                  (let ((next-cells (fx+ tcells ncols)))
                    (if (fx> next-cells (max-table-cells))
-                     (fail "table cell limit exceeded")
+                     (values i nil -3)
                      (let ((cells (pad-table-row (split-table-cells-range s p e) ncols nil)))
                        (collect-table-rows lines (fx+ i 1) end ncols next-cells (cons cells acc)))))))))))))
 
   ;; Collects paragraph lines until EOF, blank line, Setext underline, or block-level interrupt.
-  (def- collect-paragraph ((lines LineBuf) (i i64) (end i64) (acc (list str))) -> (tuple i64 i64 str)
+  (def- collect-paragraph ((lines LineBuf) (i i64) (end i64) (acc (list str))) -> (values i64 i64 str)
     (cond
       ((or (fx>= i end) (lb-empty-at? lines i))
-       (vec i 0 (rtrim-hws (if (null (cdr acc)) (car acc) (join-rev-lines acc "\n")))))
+       (values i 0 (rtrim-hws (if (null (cdr acc)) (car acc) (join-rev-lines acc "\n")))))
       (t
        (let ((lv (lb-at lines i)))
          (if (lv-lazy-chunk-p lv)
@@ -636,9 +695,9 @@
            (let ((slvl (setext-underline-level lv)))
              (cond
                ((fx> slvl 0)
-                (vec (fx+ i 1) slvl (rtrim-hws (if (null (cdr acc)) (car acc) (join-rev-lines acc "\n")))))
+                (values (fx+ i 1) slvl (rtrim-hws (if (null (cdr acc)) (car acc) (join-rev-lines acc "\n")))))
                ((interrupts-paragraph-p lines i end)
-                (vec i 0 (rtrim-hws (if (null (cdr acc)) (car acc) (join-rev-lines acc "\n")))))
+                (values i 0 (rtrim-hws (if (null (cdr acc)) (car acc) (join-rev-lines acc "\n")))))
                (t
                 (bind (_ind p _c) (lv-indent-info lv)
                   (collect-paragraph lines (fx+ i 1) end (cons (sub (lineview-s lv) p (lineview-end lv)) acc)))))))))))
@@ -646,32 +705,27 @@
   ;; Fallback from parse-blocks-range: checks GFM table start (when next line can be a delim row), else collects paragraph.
   (def- parse-table-or-para ((lines LineBuf) (i i64) (end i64) (depth i64) (max-depth i64)
                              (refs RefMap) (tcells i64) (acc (list RawBlock)) (s2 i64) (s str) (p i64) (e i64))
-    -> (tuple (list RawBlock) RefMap i64 bool bool)
+    -> (values (list RawBlock) RefMap i64 bool bool)
     (let ((tbl (if (and (fx< (fx+ i 1) end) (table-delim-possible-p (lb-at lines (fx+ i 1))))
-                 (try-table-start lines i end)
-                 nil)))
+                 (try-table-start lines i end) nil)))
       (if (not (null tbl))
         (let* ((aligns (at tbl 0)) (hcells (at tbl 1)) (ncols (len aligns)) (tcells1 (fx+ tcells ncols)))
           (if (fx> tcells1 (max-table-cells))
-            (fail "table cell limit exceeded")
-            (let ((rres (collect-table-rows lines (fx+ i 2) end ncols tcells1 nil)))
-              (parse-blocks-range lines (at rres 0) end depth max-depth refs (at rres 2)
-                                  (cons (RTable aligns hcells (at rres 1)) acc) s2 nil))))
-        (let* ((first-txt (sub s p e))
-               (pres (collect-paragraph lines (fx+ i 1) end (list first-txt)))
-               (blk (if (fx> (at pres 1) 0) (RHeading (at pres 1) (at pres 2)) (RParagraph (at pres 2)))))
-          (parse-blocks-range lines (at pres 0) end depth max-depth refs tcells (cons blk acc) s2 nil)))))
+            (values nil refs -3 nil nil)
+            (bind (ni rows tc2) (collect-table-rows lines (fx+ i 2) end ncols tcells1 nil)
+              (if (fx< tc2 0) (values nil refs tc2 nil nil)
+                (parse-blocks-range lines ni end depth max-depth refs tc2 (cons (RTable aligns hcells rows) acc) s2 nil)))))
+        (bind (ni slvl ptxt) (collect-paragraph lines (fx+ i 1) end (list (sub s p e)))
+          (let ((blk (if (fx> slvl 0) (RHeading slvl ptxt "") (RParagraph ptxt))))
+            (parse-blocks-range lines ni end depth max-depth refs tcells (cons blk acc) s2 nil))))))
 
   ;; refs with the definition rdef added unless its label is already defined (the first definition wins).
   (def- add-ref-def ((refs RefMap) (rdef (tuple i64 str str str))) -> RefMap
     (let ((lbl (at rdef 1))) (if (has refs lbl) refs (put refs lbl (cons (md-sanitize-url (at rdef 2)) (at rdef 3))))))
 
-  ;; Continues after link reference definitions, which began a paragraph: a next non-blank line indented 4+ columns
-  ;; (another definition or paragraph text) or a list marker that cannot interrupt a paragraph (an empty item, an
-  ;; ordered start other than 1) is paragraph continuation, never an indented code block or a list; a lazy line may
-  ;; be one more definition when it holds the whole definition.
+  ;; Continues after link reference definitions, which began a paragraph.
   (def- after-ref-defs ((lines LineBuf) (i i64) (end i64) (depth i64) (max-depth i64) (refs RefMap) (tcells i64)
-                        (acc (list RawBlock)) (s2 i64)) -> (tuple (list RawBlock) RefMap i64 bool bool)
+                        (acc (list RawBlock)) (s2 i64)) -> (values (list RawBlock) RefMap i64 bool bool)
     (if (fx>= i end)
       (parse-blocks-range lines i end depth max-depth refs tcells acc s2 nil)
       (let* ((lv (lb-at lines i)) (lazy (lv-lazy-chunk-p lv)))
@@ -689,21 +743,20 @@
               ((null rdef) (parse-table-or-para lines i end depth max-depth refs tcells acc s2 (lineview-s lv) p e))
               (t (after-ref-defs lines (at rdef 0) end depth max-depth (add-ref-def refs rdef) tcells acc s2))))))))
 
-  ;; Main Pass-1 block parser over lines[i..end) using single lv-indent-info + 1-byte dispatch per line;
-  ;; sep: 0=no child yet, 1=child seen, 2=blank between children; tail: last child ended in an unclosed fence.
+  ;; Main Pass-1 block parser over lines[i..end) using single lv-indent-info + 1-byte dispatch; negative tcells is error.
   (def- parse-blocks-range ((lines LineBuf) (i i64) (end i64) (depth i64) (max-depth i64)
                             (refs RefMap) (tcells i64) (acc (list RawBlock)) (sep i64) (tail bool))
-    -> (tuple (list RawBlock) RefMap i64 bool bool)
+    -> (values (list RawBlock) RefMap i64 bool bool)
     (cond
-      ((fx>= i end) (vec (reverse acc) refs tcells (fx= sep 2) tail))
+      ((fx>= i end) (values (reverse acc) refs tcells (fx= sep 2) tail))
       ((lb-empty-at? lines i) (parse-blocks-range lines (fx+ i 1) end depth max-depth refs tcells acc sep tail))
       (t
        (let ((lv (lb-at lines i)))
          (if (lv-lazy-chunk-p lv)
-           (let* ((s2 (cond ((fx= sep 2) 2) ((and (fx= sep 1) (not tail) (or (lb-empty-at? lines (fx- i 1)) (lv-blank-p (lb-at lines (fx- i 1))))) 2) (t 1)))
-                  (pres (collect-paragraph lines (fx+ i 1) end (list (lineview-s lv))))
-                  (blk (if (fx> (at pres 1) 0) (RHeading (at pres 1) (at pres 2)) (RParagraph (at pres 2)))))
-             (parse-blocks-range lines (at pres 0) end depth max-depth refs tcells (cons blk acc) s2 nil))
+           (let ((s2 (cond ((fx= sep 2) 2) ((and (fx= sep 1) (not tail) (or (lb-empty-at? lines (fx- i 1)) (lv-blank-p (lb-at lines (fx- i 1))))) 2) (t 1))))
+             (bind (ni slvl ptxt) (collect-paragraph lines (fx+ i 1) end (list (lineview-s lv)))
+               (let ((blk (if (fx> slvl 0) (RHeading slvl ptxt "") (RParagraph ptxt))))
+                 (parse-blocks-range lines ni end depth max-depth refs tcells (cons blk acc) s2 nil))))
            (bind (ind p _c) (lv-indent-info lv)
              (let ((s (lineview-s lv)) (e (lineview-end lv)))
                (if (fx>= p e)
@@ -719,7 +772,7 @@
                           (let ((atx (try-atx-heading lv)))
                             (if (not (null atx))
                               (parse-blocks-range lines (fx+ i 1) end depth max-depth refs tcells
-                                                  (cons (RHeading (at atx 0) (at atx 1)) acc) s2 nil)
+                                                  (cons (RHeading (at atx 0) (at atx 1) "") acc) s2 nil)
                               (parse-table-or-para lines i end depth max-depth refs tcells acc s2 s p e))))
                          ((or (fx= ch 96) (fx= ch 126))
                           (let ((fo (try-fence-open lv)))
@@ -730,13 +783,15 @@
                               (parse-table-or-para lines i end depth max-depth refs tcells acc s2 s p e))))
                          ((fx= ch 62)
                           (if (fx>= depth max-depth)
-                            (fail "max depth exceeded")
-                            (let* ((col (collect-blockquote lines i end nil 0 -1 0 0 (fx- max-depth depth)))
-                                   (inner-lvs (at col 1))
-                                   (inner (parse-blocks-range inner-lvs 0 (lb-len inner-lvs)
-                                                              (fx+ depth 1) max-depth refs tcells nil 0 nil)))
-                              (parse-blocks-range lines (at col 0) end depth max-depth (at inner 1) (at inner 2)
-                                                  (cons (RBlockQuote (at inner 0)) acc) s2 nil))))
+                            (values nil refs -2 nil nil)
+                            (bind (ni inner-lvs) (collect-blockquote lines i end nil 0 -1 0 0 (fx- max-depth depth))
+                              (if (null inner-lvs)
+                                (values nil refs -1 nil nil)
+                                (bind (iblks irefs itc _il _it)
+                                      (parse-blocks-range inner-lvs 0 (lb-len inner-lvs) (fx+ depth 1) max-depth refs tcells nil 0 nil)
+                                  (if (fx< itc 0) (values nil irefs itc nil nil)
+                                    (parse-blocks-range lines ni end depth max-depth irefs itc
+                                                        (cons (RBlockQuote iblks) acc) s2 nil)))))))
                          ((or (fx= ch 45) (fx= ch 42) (fx= ch 95) (fx= ch 43) (digit-p ch))
                           (cond
                             ((and (or (fx= ch 45) (fx= ch 42) (fx= ch 95)) (thematic-break-p lv))
@@ -745,12 +800,13 @@
                              (let ((lm (if (fx= ch 95) nil (try-list-marker lv))))
                                (if (not (null lm))
                                  (if (fx>= depth max-depth)
-                                   (fail "max depth exceeded")
-                                   (let* ((ord (listmarker-ordered lm)) (st (listmarker-start lm)) (dlm (listmarker-delim lm))
-                                          (lres (collect-list-items lines i end ord dlm (fx+ depth 1) max-depth refs tcells nil nil nil nil))
-                                          (items (apply-list-tight (at lres 1) (not (at lres 3)) nil)))
-                                     (parse-blocks-range lines (at lres 0) end depth max-depth (at lres 2) (at lres 4)
-                                                         (cons (RList ord st items) acc) s2 (at lres 5))))
+                                   (values nil refs -2 nil nil)
+                                   (let ((ord (listmarker-ordered lm)) (st (listmarker-start lm)) (dlm (listmarker-delim lm)))
+                                     (bind (ni litems lrefs lloose ltc ltail)
+                                           (collect-list-items lines i end ord dlm (fx+ depth 1) max-depth refs tcells nil nil nil nil)
+                                       (if (fx< ltc 0) (values nil lrefs ltc nil nil)
+                                         (parse-blocks-range lines ni end depth max-depth lrefs ltc
+                                                             (cons (RList ord st (apply-list-tight litems (not lloose) nil)) acc) s2 ltail)))))
                                  (parse-table-or-para lines i end depth max-depth refs tcells acc s2 s p e))))))
                          ((fx= ch 91)
                           (let ((rdef (try-parse-ref-def lines i end nil)))
@@ -828,13 +884,14 @@
          (scan-next (pos ,lstart) (slice b0 ,lstart) (brks nil) (bdepth 0) (next-id (fx+ next-id 1)) (rb-left rb)
            (lk-left lk)))))
 
-  ;; Stage A inline scanner: tokenizes s left-to-right in O(N) time with zero pvec allocations and lazy on-demand
-  ;; backtick map / patch map creation. Returns (rev-toks, tlen, patches, dcnt, has-open).
+  ;; Stage A inline scanner: tokenizes s left-to-right in O(N) time with zero tuple allocations.
+  ;; Returns (values rev-toks tlen patches dcnt has-open), with dcnt=-4 signaling too many emphasis delimiters.
   (def- scan-inline-toks ((s str) (pos i64) (n i64) (bt-map (? BacktickMap)) (last-rp i64) (last-gt i64) (refs RefMap)
                           (toks (list InlineTok)) (tlen i64) (patches (? (map i64 InlineTok))) (brks (list BrkEntry))
                           (next-id i64) (deact-up-to i64) (dcnt i64) (has-open bool) (last-rk (? str))
                           (last-rv (? (pair str str))) (rb-left i64) (lk-left i64) (bdepth i64) (last-sp i64)
-                          (plo i64) (phi i64) (pend !strbuf) (tok (? InlineTok))) -> (tuple (list InlineTok) i64 (? (map i64 InlineTok)) i64 bool)
+                          (plo i64) (phi i64) (pend !strbuf) (tok (? InlineTok)))
+    -> (values (list InlineTok) i64 (? (map i64 InlineTok)) i64 bool)
     (cond
       ((not (null tok))
        (if (and (fx= phi plo) (fx= (strbuf-len pend) 0))
@@ -853,27 +910,23 @@
       ((fx>= pos n)
        (cond
          ((fx> (strbuf-len pend) 0)
-          (vec (cons (ITokText (strbuf-to-str (strbuf-push-slice! pend s plo phi))) toks) (fx+ tlen 1) patches dcnt has-open))
+          (values (cons (ITokText (strbuf-to-str (strbuf-push-slice! pend s plo phi))) toks) (fx+ tlen 1) patches dcnt has-open))
          ((fx< plo phi)
-          (vec (cons (ITokText (sub s plo phi)) toks) (fx+ tlen 1) patches dcnt has-open))
-         (t (vec toks tlen patches dcnt has-open))))
+          (values (cons (ITokText (sub s plo phi)) toks) (fx+ tlen 1) patches dcnt has-open))
+         (t (values toks tlen patches dcnt has-open))))
       (t
        (let ((c (byte s pos)))
          (cond
            ((not (inline-special-p c))
-            (let ((j (scan-plain-inline s pos n)))
-              (scan-next (pos j) (slice pos j))))
+            (let ((j (scan-plain-inline s pos n))) (scan-next (pos j) (slice pos j))))
            ((fx= c 92)
             (let ((nxt (if (fx< (fx+ pos 1) n) (byte s (fx+ pos 1)) 0)))
               (cond
-                ((fx= nxt 10)
-                 (let ((p2 (skip-hws-fwd s (fx+ pos 2) n)))
-                   (scan-next (pos p2) (push (ITokHardBreak)))))
+                ((fx= nxt 10) (scan-next (pos (skip-hws-fwd s (fx+ pos 2) n)) (push (ITokHardBreak))))
                 ((ascii-punct-p nxt) (scan-next (pos (fx+ pos 2)) (slice (fx+ pos 1) (fx+ pos 2))))
                 (t (scan-next (pos (fx+ pos 1)) (slice pos (fx+ pos 1)))))))
            ((fx= c 96)
-            (let* ((k (count-byte-run s pos n 96))
-                   (run-end (fx+ pos k)))
+            (let* ((k (count-byte-run s pos n 96)) (run-end (fx+ pos k)))
               (bind (ok code nxt bt2) (match-backtick-span s run-end n k bt-map)
                 (if ok
                   (scan-next (pos nxt) (bt-map bt2) (push (ITokCode code)))
@@ -889,10 +942,8 @@
                        (end (fx- (if flat phi (len ps)) last-sp)))
                   (bind (t1 l1 b1)
                     (cond
-                      ((pending-p brks)
-                       (pend-commit toks tlen ps base end brks))
-                      ((fx> end base)
-                       (values (cons (text-tok ps base end) toks) (fx+ tlen 1) brks))
+                      ((pending-p brks) (pend-commit toks tlen ps base end brks))
+                      ((fx> end base) (values (cons (text-tok ps base end) toks) (fx+ tlen 1) brks))
                       (t (values toks tlen brks)))
                     (scan-next (pos p2)
                       (toks (cons (if (fx>= last-sp 2) (ITokHardBreak) (ITokSoftBreak)) t1))
@@ -900,8 +951,7 @@
            ((fx= c 38)
             (let ((ent (try-decode-entity s pos n)))
               (if (not (null ent))
-                (let ((et (at ent 0)))
-                  (scan-next (pos (at ent 1)) (text et)))
+                (scan-next (pos (at ent 1)) (text (at ent 0)))
                 (scan-next (pos (fx+ pos 1)) (slice pos (fx+ pos 1))))))
            ((fx= c 60)
             (let ((al (try-parse-autolink s pos n last-gt)))
@@ -909,27 +959,17 @@
                 (scan-next (pos (at al 2)) (push (ITokSimpleLink (at al 0) "" (at al 1))) (deact-up-to (fx- next-id 1)))
                 (scan-next (pos (fx+ pos 1)) (slice pos (fx+ pos 1))))))
            ((or (fx= c 42) (fx= c 95) (fx= c 126))
-            (let* ((k (count-byte-run s pos n c))
-                   (run-end (fx+ pos k))
+            (let* ((k (count-byte-run s pos n c)) (run-end (fx+ pos k))
                    (bc (if (fx> pos 0) (byte s (fx- pos 1)) 32))
                    (ac (if (fx< run-end n) (byte s run-end) 32))
-                   (b-ws (ws-p bc))
-                   (a-ws (ws-p ac))
-                   (b-p (ascii-punct-p bc))
-                   (a-p (ascii-punct-p ac))
+                   (b-ws (ws-p bc)) (a-ws (ws-p ac)) (b-p (ascii-punct-p bc)) (a-p (ascii-punct-p ac))
                    (lf (and (not a-ws) (or (not a-p) b-ws b-p)))
                    (rf (and (not b-ws) (or (not b-p) a-ws a-p)))
-                   (can-open (cond
-                               ((fx= c 126) (and (fx<= k 2) lf))
-                               ((fx= c 95) (and lf (or (not rf) b-p)))
-                               (t lf)))
-                   (can-close (cond
-                                ((fx= c 126) (and (fx<= k 2) rf))
-                                ((fx= c 95) (and rf (or (not lf) a-p)))
-                                (t rf))))
+                   (can-open (cond ((fx= c 126) (and (fx<= k 2) lf)) ((fx= c 95) (and lf (or (not rf) b-p))) (t lf)))
+                   (can-close (cond ((fx= c 126) (and (fx<= k 2) rf)) ((fx= c 95) (and rf (or (not lf) a-p))) (t rf))))
               (cond
                 ((not (or can-open can-close)) (scan-next (pos run-end) (slice pos run-end)))
-                ((fx>= dcnt (max-inline-delims)) (fail "too many emphasis delimiters"))
+                ((fx>= dcnt (max-inline-delims)) (values nil 0 nil -4 nil))
                 (t (scan-next (pos run-end) (push (ITokDelim c k can-open can-close)) (dcnt (fx+ dcnt 1)))))))
            ((fx= c 33)
             (if (and (fx< (fx+ pos 1) n) (fx= (byte s (fx+ pos 1)) 91))
@@ -942,8 +982,7 @@
                        (or (fx>= (fx+ j 1) n)
                            (let ((nc (byte s (fx+ j 1)))) (and (not (fx= nc 40)) (not (fx= nc 91))))))
                 (let* ((raw-lbl (sub s lstart j))
-                       (hit-memo (and (not (null last-rk)) (equal raw-lbl last-rk)))
-                       (pair (if hit-memo last-rv (get refs (normalize-label raw-lbl)))))
+                       (pair (if (and (not (null last-rk)) (equal raw-lbl last-rk)) last-rv (get refs (normalize-label raw-lbl)))))
                   (if (not (null pair))
                     (scan-next (pos (fx+ j 1)) (push (ITokSimpleLink (car pair) (cdr pair) raw-lbl))
                       (next-id (fx+ next-id 1)) (deact-up-to next-id) (last-rk raw-lbl) (last-rv pair))
@@ -954,12 +993,9 @@
                   (lk2 (if (and (fx> lk-left 0) (closer-p s pos n (fx> (len refs) 0))) (fx- lk-left 1) lk-left)))
               (if (null brks)
                 (scan-next (pos (fx+ pos 1)) (slice pos (fx+ pos 1)) (rb-left rb2) (lk-left lk2))
-                (let* ((brk (car brks))
-                       (bid (brkentry-id brk))
-                       (is-img (brkentry-is-image brk))
+                (let* ((brk (car brks)) (bid (brkentry-id brk)) (is-img (brkentry-is-image brk))
                        (mres (if (or is-img (fx> bid deact-up-to))
-                               (match-bracket-tail s pos n (brkentry-raw-start brk) last-rp refs)
-                               nil)))
+                               (match-bracket-tail s pos n (brkentry-raw-start brk) last-rp refs) nil)))
                   (if (null mres)
                     (scan-next (pos (fx+ pos 1)) (slice pos (fx+ pos 1)) (brks (cdr brks)) (bdepth (fx- bdepth 1))
                       (rb-left rb2) (lk-left lk2))
@@ -975,27 +1011,28 @@
                           (tlen (fx+ l1 1)) (patches p1) (brks b1) (bdepth (fx- bdepth 1))
                           (deact-up-to deact2) (has-open t) (rb-left rb2) (lk-left lk2) (last-sp 0) (plo 0) (phi 0)
                           (pend (strbuf-clear! pb))))))))))
-           (t
-            (scan-next (pos (fx+ pos 1)) (slice pos (fx+ pos 1)))))))))
+           (t (scan-next (pos (fx+ pos 1)) (slice pos (fx+ pos 1)))))))))
 
   ;; ---------------------------------------------------------------------------
   ;; Stage B/C: O(N) CommonMark openers_bottom Emphasis/Strikethrough + AST Build
   ;; ---------------------------------------------------------------------------
 
+  ;; Joins a non-empty text run without allocating a copy when it holds a single string.
+  (def- join-text-run ((xs (list str))) -> str
+    (if (null (cdr xs)) (car xs) (bytes-concat xs)))
+
   ;; Prepends one MdInline onto a reversed accumulator in O(1), filtering empty MdText nodes.
   (def- push-inline-raw ((node MdInline) (acc (list MdInline))) -> (list MdInline)
-    (match node
-      ((MdText t2) (if (fx= (len t2) 0) acc (cons node acc)))
-      (_ (cons node acc))))
+    (match node ((MdText t2) (if (fx= (len t2) 0) acc (cons node acc))) (_ (cons node acc))))
 
   ;; Coalesces adjacent MdText nodes while reversing a reversed inline list in strictly O(N) time.
   (def- coalesce-rev-inlines ((rev-xs (list MdInline)) (text-run (list str)) (out (list MdInline))) -> (list MdInline)
     (if (null rev-xs)
-      (if (null text-run) out (cons (MdText (bytes-concat text-run)) out))
+      (if (null text-run) out (cons (MdText (join-text-run text-run)) out))
       (match (car rev-xs)
         ((MdText s) (coalesce-rev-inlines (cdr rev-xs) (cons s text-run) out))
         (other
-         (let ((out1 (if (null text-run) out (cons (MdText (bytes-concat text-run)) out))))
+         (let ((out1 (if (null text-run) out (cons (MdText (join-text-run text-run)) out))))
            (coalesce-rev-inlines (cdr rev-xs) nil (cons other out1)))))))
 
   ;; Reverses a reversed inline accumulator and merges adjacent MdText runs in a single linear pass.
@@ -1005,14 +1042,13 @@
   ;; Fast path when a level contains zero emphasis delimiters: converts reversed LevelItems directly in one pass.
   (def- collect-nodes-fast-rev ((rev-items (list LevelItem)) (text-run (list str)) (out (list MdInline))) -> (list MdInline)
     (if (null rev-items)
-      (if (null text-run) out (cons (MdText (bytes-concat text-run)) out))
+      (if (null text-run) out (cons (MdText (join-text-run text-run)) out))
       (match (car rev-items)
         ((LNode (MdText s))
-         (if (fx= (len s) 0)
-           (collect-nodes-fast-rev (cdr rev-items) text-run out)
+         (if (fx= (len s) 0) (collect-nodes-fast-rev (cdr rev-items) text-run out)
            (collect-nodes-fast-rev (cdr rev-items) (cons s text-run) out)))
         ((LNode nd)
-         (let ((out1 (if (null text-run) out (cons (MdText (bytes-concat text-run)) out))))
+         (let ((out1 (if (null text-run) out (cons (MdText (join-text-run text-run)) out))))
            (collect-nodes-fast-rev (cdr rev-items) nil (cons nd out1))))
         ((LDelim ch orig _ _)
          (collect-nodes-fast-rev (cdr rev-items) (cons (repeat-byte-loop (strbuf-new orig) ch orig) text-run) out)))))
@@ -1040,10 +1076,7 @@
 
   ;; Wraps an inline list in MdEmph (1), MdStrong (2), or MdStrike (3).
   (def- wrap-style ((kind i64) (xs (list MdInline))) -> MdInline
-    (cond
-      ((fx= kind 2) (MdStrong xs))
-      ((fx= kind 3) (MdStrike xs))
-      (t (MdEmph xs))))
+    (cond ((fx= kind 2) (MdStrong xs)) ((fx= kind 3) (MdStrike xs)) (t (MdEmph xs))))
 
   ;; Applies k close pops onto the style stack in zero allocations.
   (def- apply-close-word ((k i64) (acc (list MdInline))
@@ -1052,69 +1085,59 @@
     (if (or (fx<= k 0) (null stk))
       (values acc stk sdepth)
       (let* ((top (car stk))
-             (wrapped (wrap-style (car top) (finalize-inlines acc)))
-             (next-acc (push-inline-raw wrapped (cdr top))))
-        (apply-close-word (fx- k 1) next-acc (cdr stk) (fx- sdepth 1)))))
+             (wrapped (wrap-style (car top) (finalize-inlines acc))))
+        (apply-close-word (fx- k 1) (push-inline-raw wrapped (cdr top)) (cdr stk) (fx- sdepth 1)))))
 
-  ;; Applies k LSB-first packed 2-bit open tags from w onto the style stack, enforcing max-depth.
+  ;; Applies k LSB-first packed 2-bit open tags from w onto the style stack; returns sdepth=-2 on max-depth exceeded.
   (def- apply-open-word ((w i64) (k i64) (acc (list MdInline))
                          (stk (list (pair i64 (list MdInline)))) (sdepth i64) (base-depth i64) (max-depth i64))
     -> (values (list MdInline) (list (pair i64 (list MdInline))) i64)
-    (if (fx<= k 0)
-      (values acc stk sdepth)
-      (let ((nd (fx+ base-depth (fx+ sdepth 1))))
-        (if (fx> nd max-depth)
-          (fail "max depth exceeded")
-          (apply-open-word (fxshr w 2) (fx- k 1) nil (cons (cons (fxand w 3) acc) stk)
-                           (fx+ sdepth 1) base-depth max-depth)))))
+    (cond
+      ((fx<= k 0) (values acc stk sdepth))
+      ((fx> (fx+ base-depth (fx+ sdepth 1)) max-depth) (values nil nil -2))
+      (t (apply-open-word (fxshr w 2) (fx- k 1) nil (cons (cons (fxand w 3) acc) stk)
+                          (fx+ sdepth 1) base-depth max-depth))))
 
-  ;; Applies overflow list open tags onto the style stack when > 28 tags open at one delimiter.
+  ;; Applies overflow list open tags onto the style stack when > 28 tags open at one delimiter; returns sdepth=-2 on max-depth.
   (def- apply-open-tags ((tags (list i64)) (acc (list MdInline))
                          (stk (list (pair i64 (list MdInline)))) (sdepth i64) (base-depth i64) (max-depth i64))
     -> (values (list MdInline) (list (pair i64 (list MdInline))) i64)
-    (if (null tags)
-      (values acc stk sdepth)
-      (let ((nd (fx+ base-depth (fx+ sdepth 1))))
-        (if (fx> nd max-depth)
-          (fail "max depth exceeded")
-          (apply-open-tags (cdr tags) nil (cons (cons (car tags) acc) stk)
-                           (fx+ sdepth 1) base-depth max-depth)))))
+    (cond
+      ((null tags) (values acc stk sdepth))
+      ((fx> (fx+ base-depth (fx+ sdepth 1)) max-depth) (values nil nil -2))
+      (t (apply-open-tags (cdr tags) nil (cons (cons (car tags) acc) stk)
+                          (fx+ sdepth 1) base-depth max-depth))))
 
-  ;; Single left-to-right stack assembly pass turning matched bit-packed arena tags and fwd LevelItems into MdInlines.
+  ;; Single left-to-right stack assembly pass turning matched bit-packed arena tags and fwd LevelItems into (values inlines err).
   (def- assemble-emphasis ((items (list LevelItem)) (d i64) (a i64-vec) (ov-open (? (map i64 (list i64))))
                            (acc (list MdInline)) (stk (list (pair i64 (list MdInline))))
-                           (sdepth i64) (base-depth i64) (max-depth i64)) -> (list MdInline)
+                           (sdepth i64) (base-depth i64) (max-depth i64)) -> (values (list MdInline) i64)
     (if (null items)
-      (finalize-inlines acc)
+      (values (finalize-inlines acc) 0)
       (match (car items)
         ((LNode nd)
-         (assemble-emphasis (cdr items) d a ov-open
-                            (push-inline-raw nd acc) stk sdepth base-depth max-depth))
+         (assemble-emphasis (cdr items) d a ov-open (push-inline-raw nd acc) stk sdepth base-depth max-depth))
         ((LDelim ch _ _ _)
-         (let* ((b (d-base d))
-                (rem (at a (fx+ b 2)))
-                (ow (at a (fx+ b 6)))
-                (cnts (at a (fx+ b 7)))
-                (oc (fxand cnts 268435455))
-                (cc (fxshr cnts 28)))
+         (let* ((b (d-base d)) (rem (at a (fx+ b 2))) (ow (at a (fx+ b 6)))
+                (cnts (at a (fx+ b 7))) (oc (fxand cnts 268435455)) (cc (fxshr cnts 28)))
            (bind (acc1 stk1 sd1) (apply-close-word cc acc stk sdepth)
-             (let ((acc2 (if (fx> rem 0)
-                           (push-inline-raw (MdText (repeat-byte-loop (strbuf-new rem) ch rem)) acc1)
-                           acc1)))
+             (let ((acc2 (if (fx> rem 0) (push-inline-raw (MdText (repeat-byte-loop (strbuf-new rem) ch rem)) acc1) acc1)))
                (bind (acc3 stk3 sd3)
                      (if (and (fx> oc 28) (not (null ov-open)))
                        (apply-open-tags (get-or ov-open d nil) acc2 stk1 sd1 base-depth max-depth)
                        (values acc2 stk1 sd1))
-                 (bind (acc4 stk4 sd4) (apply-open-word ow (if (fx> oc 28) 28 oc) acc3 stk3 sd3 base-depth max-depth)
-                   (assemble-emphasis (cdr items) (fx+ d 1) a ov-open acc4 stk4 sd4 base-depth max-depth))))))))))
+                 (if (fx< sd3 0) (values nil 2)
+                   (bind (acc4 stk4 sd4) (apply-open-word ow (if (fx> oc 28) 28 oc) acc3 stk3 sd3 base-depth max-depth)
+                     (if (fx< sd4 0) (values nil 2)
+                       (assemble-emphasis (cdr items) (fx+ d 1) a ov-open acc4 stk4 sd4 base-depth max-depth))))))))))))
 
   ;; Zero-arena fast path for the common m == 2 single matched pair (*x*, **x**, ~~x~~) in reversed LevelItems.
-  ;; Returns nil if the two delimiters do not form an exact full-consumed single pair (falling back to full arena).
+  ;; Returns (values inlines-or-nil err) where err=2 signals max depth exceeded.
   (def- try-resolve-pair2 ((rev-items (list LevelItem)) (st i64) (c-ch i64) (c-orig i64)
                            (post (list MdInline)) (mid (list MdInline)) (pre (list MdInline))
-                           (depth i64) (max-depth i64)) -> (? (list MdInline))
+                           (depth i64) (max-depth i64)) -> (values (? (list MdInline)) i64)
     (if (null rev-items)
-      nil
+      (values nil 0)
       (match (car rev-items)
         ((LNode nd)
          (cond
@@ -1126,53 +1149,48 @@
            ((fx= st 0)
             (if (and cc (fx<= orig 2))
               (try-resolve-pair2 (cdr rev-items) 1 ch orig post nil nil depth max-depth)
-              nil))
+              (values nil 0)))
            ((fx= st 1)
             (if (and co (fx= ch c-ch) (fx= orig c-orig))
               (if (fx>= depth max-depth)
-                (fail "max depth exceeded")
+                (values nil 2)
                 (let* ((kind (cond ((fx= ch 126) 3) ((fx= orig 2) 2) (t 1)))
                        (wrapped (wrap-style kind (coalesce-rev-inlines (reverse mid) nil nil)))
                        (pre-fwd (cdr-nodes-rev (cdr rev-items) nil)))
-                  (coalesce-rev-inlines (append (reverse post) (cons wrapped (reverse pre-fwd))) nil nil)))
-              nil))
-           (t nil))))))
+                  (values (coalesce-rev-inlines (append (reverse post) (cons wrapped (reverse pre-fwd))) nil nil) 0)))
+              (values nil 0)))
+           (t (values nil 0)))))))
 
   ;; Extracts LNode items from a delimiter-free reversed tail into forward order for try-resolve-pair2.
   (def- cdr-nodes-rev ((rev-items (list LevelItem)) (acc (list MdInline))) -> (list MdInline)
-    (if (null rev-items)
-      acc
-      (match (car rev-items)
-        ((LNode nd) (cdr-nodes-rev (cdr rev-items) (push-inline-raw nd acc)))
-        ((LDelim _ _ _ _) acc))))
+    (if (null rev-items) acc
+      (match (car rev-items) ((LNode nd) (cdr-nodes-rev (cdr rev-items) (push-inline-raw nd acc))) ((LDelim _ _ _ _) acc))))
 
-  ;; Resolves all emphasis, strong, and strikethrough delimiters in one flat level in strictly O(N) time.
-  (def- resolve-emphasis ((rev-items (list LevelItem)) (m i64) (depth i64) (max-depth i64)) -> (list MdInline)
+  ;; Resolves all emphasis, strong, and strikethrough delimiters in one flat level; returns (values inlines err).
+  (def- resolve-emphasis ((rev-items (list LevelItem)) (m i64) (depth i64) (max-depth i64)) -> (values (list MdInline) i64)
     (cond
-      ((fx= m 0) (collect-nodes-fast-rev rev-items nil nil))
+      ((fx= m 0) (values (collect-nodes-fast-rev rev-items nil nil) 0))
       ((fx= m 2)
-       (let ((fast (try-resolve-pair2 rev-items 0 0 0 nil nil nil depth max-depth)))
-         (if (not (null fast))
-           fast
-           (let* (((a !i64-vec) (fill-delim-arena-rev rev-items 1 2 (i64-vec-make 35 -1)))
-                  (mres (match-delims-loop a 0 nil (fx- max-depth depth))))
-             (if (at mres 2)
-               (fail "max depth exceeded")
-               (assemble-emphasis (reverse rev-items) 0 (at mres 0) (at mres 1) nil nil 0 depth max-depth))))))
-      ((or (fx> m (max-inline-delims)) (fx> (fx+ 19 (fx* m 8)) 33554432))
-       (fail "too many emphasis delimiters"))
+       (bind (fast ferr) (try-resolve-pair2 rev-items 0 0 0 nil nil nil depth max-depth)
+         (cond
+           ((fx> ferr 0) (values nil ferr))
+           ((not (null fast)) (values fast 0))
+           (t (let* (((a !i64-vec) (fill-delim-arena-rev rev-items 1 2 (i64-vec-make 35 -1)))
+                     (mres (match-delims-loop a 0 nil (fx- max-depth depth))))
+                (if (at mres 2) (values nil 2)
+                  (assemble-emphasis (reverse rev-items) 0 (at mres 0) (at mres 1) nil nil 0 depth max-depth)))))))
+      ((or (fx> m (max-inline-delims)) (fx> (fx+ 19 (fx* m 8)) 33554432)) (values nil 4))
       (t
        (let* (((a !i64-vec) (fill-delim-arena-rev rev-items (fx- m 1) m (i64-vec-make (fx+ 19 (fx* m 8)) -1)))
               (mres (match-delims-loop a 0 nil (fx- max-depth depth))))
-         (if (at mres 2)
-           (fail "max depth exceeded")
+         (if (at mres 2) (values nil 2)
            (assemble-emphasis (reverse rev-items) 0 (at mres 0) (at mres 1) nil nil 0 depth max-depth))))))
 
-  ;; Builds nested MdLink/MdImage trees and resolves emphasis per nesting level over forward token list toks.
+  ;; Builds nested MdLink/MdImage trees and resolves emphasis per nesting level; returns (values inlines rem-toks err).
   (def- build-inline-level ((toks (list InlineTok)) (depth i64) (max-depth i64)
-                            (items (list LevelItem)) (m i64)) -> (values (list MdInline) (list InlineTok))
+                            (items (list LevelItem)) (m i64)) -> (values (list MdInline) (list InlineTok) i64)
     (if (null toks)
-      (values (resolve-emphasis items m depth max-depth) nil)
+      (bind (inls err) (resolve-emphasis items m depth max-depth) (values inls nil err))
       (let ((rest (cdr toks)))
         (match (car toks)
           ((ITokText s) (build-inline-level rest depth max-depth (cons (LNode (MdText s)) items) m))
@@ -1184,42 +1202,36 @@
           ((ITokDelim ch orig co cc)
            (build-inline-level rest depth max-depth (cons (LDelim ch orig co cc) items) (fx+ m 1)))
           ((ITokLinkOpen url title)
-           (if (fx>= depth max-depth)
-             (fail "max depth exceeded")
-             (bind (sub-inls rem) (build-inline-level rest (fx+ depth 1) max-depth nil 0)
-               (build-inline-level rem depth max-depth (cons (LNode (MdLink url title sub-inls)) items) m))))
+           (if (fx>= depth max-depth) (values nil nil 2)
+             (bind (sub-inls rem err) (build-inline-level rest (fx+ depth 1) max-depth nil 0)
+               (if (fx> err 0) (values nil nil err)
+                 (build-inline-level rem depth max-depth (cons (LNode (MdLink url title sub-inls)) items) m)))))
           ((ITokImgOpen url title)
-           (if (fx>= depth max-depth)
-             (fail "max depth exceeded")
-             (bind (sub-inls rem) (build-inline-level rest (fx+ depth 1) max-depth nil 0)
-               (let ((alt (md-inlines-plain-text sub-inls)))
-                 (build-inline-level rem depth max-depth (cons (LNode (MdImage url alt title)) items) m)))))
-          ((ITokLinkClose) (values (resolve-emphasis items m depth max-depth) rest))
-          ((ITokImgClose) (values (resolve-emphasis items m depth max-depth) rest))))))
+           (if (fx>= depth max-depth) (values nil nil 2)
+             (bind (sub-inls rem err) (build-inline-level rest (fx+ depth 1) max-depth nil 0)
+               (if (fx> err 0) (values nil nil err)
+                 (build-inline-level rem depth max-depth (cons (LNode (MdImage url (md-inlines-plain-text sub-inls) title)) items) m)))))
+          ((ITokLinkClose) (bind (inls err) (resolve-emphasis items m depth max-depth) (values inls rest err)))
+          ((ITokImgClose) (bind (inls err) (resolve-emphasis items m depth max-depth) (values inls rest err)))))))
 
   ;; Direct single-pass parser for plain text containing only optional LF soft/hard breaks (zero token list).
   (def- parse-plain-nl-loop ((s str) (i i64) (n i64) (acc (list MdInline))) -> (list MdInline)
-    (if (fx>= i n)
-      (reverse acc)
+    (if (fx>= i n) (reverse acc)
       (let ((nl (bytes-find-byte-in s i n 10)))
         (if (fx< nl 0)
           (reverse (push-inline-raw (MdText (sub s i n)) acc))
           (let* ((sp (count-trailing-spaces s nl 0))
                  (sp-clamped (if (fx> sp (fx- nl i)) (fx- nl i) sp))
-                 (txt-end (cond
-                            ((fx>= sp-clamped 2) (fx- nl sp-clamped))
-                            ((fx= sp-clamped 1) (fx- nl 1))
-                            (t nl)))
+                 (txt-end (cond ((fx>= sp-clamped 2) (fx- nl sp-clamped)) ((fx= sp-clamped 1) (fx- nl 1)) (t nl)))
                  (acc1 (if (fx> txt-end i) (push-inline-raw (MdText (sub s i txt-end)) acc) acc))
-                 (brk (if (fx>= sp-clamped 2) (MdHardBreak) (MdSoftBreak)))
-                 (nxt (skip-hws-fwd s (fx+ nl 1) n)))
-            (parse-plain-nl-loop s nxt n (cons brk acc1)))))))
+                 (brk (if (fx>= sp-clamped 2) (MdHardBreak) (MdSoftBreak))))
+            (parse-plain-nl-loop s (skip-hws-fwd s (fx+ nl 1) n) n (cons brk acc1)))))))
 
-  ;; Fast-path AST builder when a token list contains zero emphasis delimiters (avoids LevelItem list).
+  ;; Fast-path AST builder when a token list contains zero emphasis delimiters; returns (values inlines rem-toks err).
   (def- build-inlines-nodelim ((toks (list InlineTok)) (depth i64) (max-depth i64)
-                               (acc (list MdInline))) -> (values (list MdInline) (list InlineTok))
+                               (acc (list MdInline))) -> (values (list MdInline) (list InlineTok) i64)
     (if (null toks)
-      (values (finalize-inlines acc) nil)
+      (values (finalize-inlines acc) nil 0)
       (let ((rest (cdr toks)))
         (match (car toks)
           ((ITokText s) (build-inlines-nodelim rest depth max-depth (push-inline-raw (MdText s) acc)))
@@ -1229,28 +1241,26 @@
           ((ITokSimpleLink url title lbl)
            (build-inlines-nodelim rest depth max-depth (cons (MdLink url title (list (MdText lbl))) acc)))
           ((ITokLinkOpen url title)
-            (cond
-              ((fx>= depth max-depth) (fail "max depth exceeded"))
-              ((and (pairp rest) (pairp (cdr rest))
-                    (match (car (cdr rest)) ((ITokLinkClose) t) (_ nil)))
-               (match (car rest)
-                 ((ITokText lbl)
-                  (let ((children (if (fx= (len lbl) 0) nil (list (MdText lbl)))))
-                    (build-inlines-nodelim (cdr (cdr rest)) depth max-depth (cons (MdLink url title children) acc))))
-                 (_
-                  (bind (sub-inls rem) (build-inlines-nodelim rest (fx+ depth 1) max-depth nil)
-                    (build-inlines-nodelim rem depth max-depth (cons (MdLink url title sub-inls) acc))))))
-              (t
-               (bind (sub-inls rem) (build-inlines-nodelim rest (fx+ depth 1) max-depth nil)
-                 (build-inlines-nodelim rem depth max-depth (cons (MdLink url title sub-inls) acc))))))
+           (cond
+             ((fx>= depth max-depth) (values nil nil 2))
+             ((and (pairp rest) (pairp (cdr rest)) (match (car (cdr rest)) ((ITokLinkClose) t) (_ nil)))
+              (match (car rest)
+                ((ITokText lbl)
+                 (build-inlines-nodelim (cdr (cdr rest)) depth max-depth
+                                        (cons (MdLink url title (if (fx= (len lbl) 0) nil (list (MdText lbl)))) acc)))
+                (_ (bind (sub-inls rem err) (build-inlines-nodelim rest (fx+ depth 1) max-depth nil)
+                     (if (fx> err 0) (values nil nil err)
+                       (build-inlines-nodelim rem depth max-depth (cons (MdLink url title sub-inls) acc)))))))
+             (t (bind (sub-inls rem err) (build-inlines-nodelim rest (fx+ depth 1) max-depth nil)
+                  (if (fx> err 0) (values nil nil err)
+                    (build-inlines-nodelim rem depth max-depth (cons (MdLink url title sub-inls) acc)))))))
           ((ITokImgOpen url title)
-           (if (fx>= depth max-depth)
-             (fail "max depth exceeded")
-             (bind (sub-inls rem) (build-inlines-nodelim rest (fx+ depth 1) max-depth nil)
-               (let ((alt (md-inlines-plain-text sub-inls)))
-                 (build-inlines-nodelim rem depth max-depth (cons (MdImage url alt title) acc))))))
-          ((ITokLinkClose) (values (finalize-inlines acc) rest))
-          ((ITokImgClose) (values (finalize-inlines acc) rest))
+           (if (fx>= depth max-depth) (values nil nil 2)
+             (bind (sub-inls rem err) (build-inlines-nodelim rest (fx+ depth 1) max-depth nil)
+               (if (fx> err 0) (values nil nil err)
+                 (build-inlines-nodelim rem depth max-depth (cons (MdImage url (md-inlines-plain-text sub-inls) title) acc))))))
+          ((ITokLinkClose) (values (finalize-inlines acc) rest 0))
+          ((ITokImgClose) (values (finalize-inlines acc) rest 0))
           ((ITokDelim ch orig _ _)
            (build-inlines-nodelim rest depth max-depth
                                   (push-inline-raw (MdText (repeat-byte-loop (strbuf-new orig) ch orig)) acc)))))))
@@ -1258,97 +1268,97 @@
   ;; Single-pass backward builder over reversed token list with zero delimiters and zero nested brackets (zero reversal).
   (def- build-inlines-flat-bwd ((rev-toks (list InlineTok)) (text-run (list str)) (out (list MdInline))) -> (list MdInline)
     (if (null rev-toks)
-      (if (null text-run) out (cons (MdText (bytes-concat text-run)) out))
+      (if (null text-run) out (cons (MdText (join-text-run text-run)) out))
       (match (car rev-toks)
         ((ITokText s)
-         (if (fx= (len s) 0)
-           (build-inlines-flat-bwd (cdr rev-toks) text-run out)
+         (if (fx= (len s) 0) (build-inlines-flat-bwd (cdr rev-toks) text-run out)
            (build-inlines-flat-bwd (cdr rev-toks) (cons s text-run) out)))
         (other
-         (let* ((out1 (if (null text-run) out (cons (MdText (bytes-concat text-run)) out)))
+         (let* ((out1 (if (null text-run) out (cons (MdText (join-text-run text-run)) out)))
                 (nd (match other
-                      ((ITokCode s) (MdCode s))
-                      ((ITokHardBreak) (MdHardBreak))
-                      ((ITokSoftBreak) (MdSoftBreak))
-                      ((ITokSimpleLink url title lbl) (MdLink url title (list (MdText lbl))))
-                      (_ (MdText "")))))
+                      ((ITokCode s) (MdCode s)) ((ITokHardBreak) (MdHardBreak)) ((ITokSoftBreak) (MdSoftBreak))
+                      ((ITokSimpleLink url title lbl) (MdLink url title (list (MdText lbl)))) (_ (MdText "")))))
            (build-inlines-flat-bwd (cdr rev-toks) nil (cons nd out1)))))))
 
-  ;; Parses inline string s starting from known first syntax offset first (avoids rescanning [0, first)).
-  (def- parse-inlines-from ((s str) (first i64) (n i64) (refs RefMap) (depth i64) (max-depth i64)) -> (list MdInline)
+  ;; Parses inline string s starting from known first syntax offset first; returns (values inlines err).
+  (def- parse-inlines-from ((s str) (first i64) (n i64) (refs RefMap) (depth i64) (max-depth i64)) -> (values (list MdInline) i64)
     (cond
-      ((fx>= first n) (list (MdText s)))
+      ((fx>= first n) (values (list (MdText s)) 0))
       ((and (fx= (byte s first) 10) (not (has-inline-syntax-p s (fx+ first 1) n)))
-       (parse-plain-nl-loop s 0 n nil))
+       (values (parse-plain-nl-loop s 0 n nil) 0))
       (t
        (let* ((last-rp (if (fx>= (bytes-find-byte-in s first n 91) 0) (rfind-byte s (fx- n 1) 41) -1))
               (last-gt (if (fx>= (bytes-find-byte-in s first n 60) 0) (rfind-byte s (fx- n 1) 62) -1))
-              (sp0 (if (and (fx> first 0) (fx= (byte s (fx- first 1)) 32)) (trail-sp s 0 first 0) 0))
-              (sr (scan-inline-toks s first n nil last-rp last-gt refs nil 0 nil nil 0 -1 0 nil nil nil
-                                    -1 -1 0 sp0 0 first (strbuf-new 32) nil))
-              (rev-toks (at sr 0))
-              (tlen (at sr 1))
-              (patches (at sr 2))
-              (dcnt (at sr 3))
-              (has-open (at sr 4)))
-         (cond
-           ((and (fx= dcnt 0) (not has-open))
-            (build-inlines-flat-bwd rev-toks nil nil))
-           ((fx= dcnt 0)
-            (bind (inls _rem) (build-inlines-nodelim (rev-apply-toks rev-toks tlen patches) depth max-depth nil)
-              inls))
-           (t
-            (bind (inls _rem) (build-inline-level (rev-apply-toks rev-toks tlen patches) depth max-depth nil 0)
-              inls)))))))
+              (sp0 (if (and (fx> first 0) (fx= (byte s (fx- first 1)) 32)) (trail-sp s 0 first 0) 0)))
+         (bind (rev-toks tlen patches dcnt has-open)
+               (scan-inline-toks s first n nil last-rp last-gt refs nil 0 nil nil 0 -1 0 nil nil nil
+                                 -1 -1 0 sp0 0 first (strbuf-new 32) nil)
+           (cond
+             ((fx< dcnt 0) (values nil 4))
+             ((and (fx= dcnt 0) (not has-open)) (values (build-inlines-flat-bwd rev-toks nil nil) 0))
+             ((fx= dcnt 0)
+              (bind (inls _rem err) (build-inlines-nodelim (rev-apply-toks rev-toks tlen patches) depth max-depth nil)
+                (values inls err)))
+             (t
+              (bind (inls _rem err) (build-inline-level (rev-apply-toks rev-toks tlen patches) depth max-depth nil 0)
+                (values inls err)))))))))
 
-  ;; Parses an inline Markdown string into typed MdInline nodes in strictly linear time with zero pvec allocations.
-  (def- parse-inlines ((s str) (refs RefMap) (depth i64) (max-depth i64)) -> (list MdInline)
+  ;; Parses an inline Markdown string into typed MdInline nodes; returns (values inlines err).
+  (def- parse-inlines ((s str) (refs RefMap) (depth i64) (max-depth i64)) -> (values (list MdInline) i64)
     (let ((n (len s)))
-      (if (fx= n 0) nil (parse-inlines-from s (scan-plain-inline s 0 n) n refs depth max-depth))))
+      (if (fx= n 0) (values nil 0) (parse-inlines-from s (scan-plain-inline s 0 n) n refs depth max-depth))))
 
-  ;; Resolves raw table cells in one row into lists of MdInline nodes.
+  ;; Resolves raw table cells in one row into (values cells err).
   (def- resolve-row-cells ((cells (list str)) (refs RefMap) (depth i64) (max-depth i64)
-                           (acc (list (list MdInline)))) -> (list (list MdInline))
-    (if (null cells)
-      (reverse acc)
-      (resolve-row-cells (cdr cells) refs depth max-depth
-                         (cons (parse-inlines (car cells) refs depth max-depth) acc))))
+                           (acc (list (list MdInline)))) -> (values (list (list MdInline)) i64)
+    (if (null cells) (values (reverse acc) 0)
+      (bind (inls err) (parse-inlines (car cells) refs depth max-depth)
+        (if (fx> err 0) (values nil err) (resolve-row-cells (cdr cells) refs depth max-depth (cons inls acc))))))
 
-  ;; Resolves all raw table body rows into parsed inline cell grids.
+  ;; Resolves all raw table body rows into (values rows err).
   (def- resolve-table-rows ((rows (list (list str))) (refs RefMap) (depth i64) (max-depth i64)
-                            (acc (list (list (list MdInline))))) -> (list (list (list MdInline)))
-    (if (null rows)
-      (reverse acc)
-      (resolve-table-rows (cdr rows) refs depth max-depth
-                          (cons (resolve-row-cells (car rows) refs depth max-depth nil) acc))))
+                            (acc (list (list (list MdInline))))) -> (values (list (list (list MdInline))) i64)
+    (if (null rows) (values (reverse acc) 0)
+      (bind (rc err) (resolve-row-cells (car rows) refs depth max-depth nil)
+        (if (fx> err 0) (values nil err) (resolve-table-rows (cdr rows) refs depth max-depth (cons rc acc))))))
 
-  ;; Resolves Pass-1 RawListItems into typed MdListItems.
+  ;; Resolves Pass-1 RawListItems into (values items err).
   (def- resolve-list-items ((items (list RawListItem)) (refs RefMap) (depth i64) (max-depth i64)
-                            (acc (list MdListItem))) -> (list MdListItem)
-    (if (null items)
-      (reverse acc)
-      (let* ((it (car items))
-             (blks (resolve-blocks (rawlistitem-blocks it) refs depth max-depth nil)))
-        (resolve-list-items (cdr items) refs depth max-depth
-                            (cons (make-mdlistitem (rawlistitem-task it) (rawlistitem-tight it) blks) acc)))))
+                            (acc (list MdListItem))) -> (values (list MdListItem) i64)
+    (if (null items) (values (reverse acc) 0)
+      (let ((it (car items)))
+        (bind (blks err) (resolve-blocks (rawlistitem-blocks it) refs depth max-depth nil)
+          (if (fx> err 0) (values nil err)
+            (resolve-list-items (cdr items) refs depth max-depth
+                                (cons (make-mdlistitem (rawlistitem-task it) (rawlistitem-tight it) blks) acc)))))))
 
-  ;; Pass 2: walks RawBlocks to MdBlocks, running linear-time inline parsing with the full RefMap.
+  ;; Pass 2: walks RawBlocks to (values MdBlocks err), running linear-time inline parsing with the full RefMap.
   (def- resolve-blocks ((blocks (list RawBlock)) (refs RefMap) (depth i64) (max-depth i64)
-                        (acc (list MdBlock))) -> (list MdBlock)
-    (if (null blocks)
-      (reverse acc)
-      (let ((node (match (car blocks)
-                    ((RHeading lvl raw) (MdHeading lvl (parse-inlines raw refs depth max-depth)))
-                    ((RParagraph raw) (MdParagraph (parse-inlines raw refs depth max-depth)))
-                    ((RCodeBlock info code) (MdCodeBlock info code))
-                    ((RBlockQuote inner) (MdBlockQuote (resolve-blocks inner refs (fx+ depth 1) max-depth nil)))
-                    ((RList ord st items) (MdList ord st (resolve-list-items items refs (fx+ depth 1) max-depth nil)))
-                    ((RTable aligns hdr rows)
-                     (MdTable aligns
-                              (resolve-row-cells hdr refs depth max-depth nil)
-                              (resolve-table-rows rows refs depth max-depth nil)))
-                    ((RThematicBreak) (MdThematicBreak)))))
-        (resolve-blocks (cdr blocks) refs depth max-depth (cons node acc)))))
+                        (acc (list MdBlock))) -> (values (list MdBlock) i64)
+    (if (null blocks) (values (reverse acc) 0)
+      (match (car blocks)
+        ((RHeading lvl raw _hid)
+         (bind (inls err) (parse-inlines raw refs depth max-depth)
+           (if (fx> err 0) (values nil err) (resolve-blocks (cdr blocks) refs depth max-depth (cons (MdHeading lvl inls) acc)))))
+        ((RParagraph raw)
+         (bind (inls err) (parse-inlines raw refs depth max-depth)
+           (if (fx> err 0) (values nil err) (resolve-blocks (cdr blocks) refs depth max-depth (cons (MdParagraph inls) acc)))))
+        ((RCodeBlock info code)
+         (resolve-blocks (cdr blocks) refs depth max-depth (cons (MdCodeBlock info code) acc)))
+        ((RBlockQuote inner)
+         (bind (bs err) (resolve-blocks inner refs (fx+ depth 1) max-depth nil)
+           (if (fx> err 0) (values nil err) (resolve-blocks (cdr blocks) refs depth max-depth (cons (MdBlockQuote bs) acc)))))
+        ((RList ord st items)
+         (bind (its err) (resolve-list-items items refs (fx+ depth 1) max-depth nil)
+           (if (fx> err 0) (values nil err) (resolve-blocks (cdr blocks) refs depth max-depth (cons (MdList ord st its) acc)))))
+        ((RTable aligns hdr rows)
+         (bind (hc err1) (resolve-row-cells hdr refs depth max-depth nil)
+           (if (fx> err1 0) (values nil err1)
+             (bind (rs err2) (resolve-table-rows rows refs depth max-depth nil)
+               (if (fx> err2 0) (values nil err2)
+                 (resolve-blocks (cdr blocks) refs depth max-depth (cons (MdTable aligns hc rs) acc)))))))
+        ((RThematicBreak)
+         (resolve-blocks (cdr blocks) refs depth max-depth (cons (MdThematicBreak) acc))))))
 
   ;; ---------------------------------------------------------------------------
   ;; Heading slugifier, TOC extractor, and plain text extraction
@@ -1371,38 +1381,39 @@
                ((MdSoftBreak) (strbuf-push-byte! sb 32)))))
         (inlines-plain-loop (cdr inlines) sb depth))))
 
-  ;; Extracts concatenated plain text from a list of MdInline nodes.
+  ;; Extracts concatenated plain text from a list of MdInline nodes (zero-copy for empty or single-leaf lists).
   (def md-inlines-plain-text ((inlines (list MdInline))) -> str
-    (strbuf-to-str (inlines-plain-loop inlines (strbuf-new 32) 0)))
+    (cond
+      ((null inlines) "")
+      ((null (cdr inlines))
+       (match (car inlines)
+         ((MdText s) s) ((MdCode s) s) ((MdImage _ alt _) alt) ((MdHardBreak) " ") ((MdSoftBreak) " ")
+         (_ (strbuf-to-str (inlines-plain-loop inlines (strbuf-new 32) 0)))))
+      (t (strbuf-to-str (inlines-plain-loop inlines (strbuf-new 32) 0)))))
 
   ;; Appends plain text of table cells separated by spaces.
   (def- cells-plain-loop ((cells (list (list MdInline))) (sb !strbuf) (first bool)) -> !strbuf
-    (if (null cells)
-      sb
+    (if (null cells) sb
       (let* (((sb !strbuf) (if first sb (strbuf-push-byte! sb 32)))
              ((sb !strbuf) (inlines-plain-loop (car cells) sb 0)))
         (cells-plain-loop (cdr cells) sb nil))))
 
   ;; Appends plain text of table rows separated by newlines.
   (def- rows-plain-loop ((rows (list (list (list MdInline)))) (sb !strbuf)) -> !strbuf
-    (if (null rows)
-      sb
-      (let* (((sb !strbuf) (strbuf-push-byte! sb 10))
-             ((sb !strbuf) (cells-plain-loop (car rows) sb t)))
+    (if (null rows) sb
+      (let* (((sb !strbuf) (strbuf-push-byte! sb 10)) ((sb !strbuf) (cells-plain-loop (car rows) sb t)))
         (rows-plain-loop (cdr rows) sb))))
 
   ;; Appends plain text of list items into sb.
   (def- items-plain-loop ((items (list MdListItem)) (sb !strbuf) (first bool) (depth i64)) -> !strbuf
-    (if (or (null items) (fx> depth (hard-max-depth)))
-      sb
+    (if (or (null items) (fx> depth (hard-max-depth))) sb
       (let* (((sb !strbuf) (if first sb (strbuf-push-byte! sb 10)))
              ((sb !strbuf) (blocks-plain-loop (mdlistitem-blocks (car items)) sb t (fx+ depth 1))))
         (items-plain-loop (cdr items) sb nil depth))))
 
   ;; Appends plain text of block nodes separated by newlines into sb.
   (def- blocks-plain-loop ((blocks (list MdBlock)) (sb !strbuf) (first bool) (depth i64)) -> !strbuf
-    (if (or (null blocks) (fx> depth (hard-max-depth)))
-      sb
+    (if (or (null blocks) (fx> depth (hard-max-depth))) sb
       (let* (((sb !strbuf) (if first sb (strbuf-push-byte! sb 10)))
              ((sb !strbuf)
               (match (car blocks)
@@ -1411,146 +1422,126 @@
                 ((MdCodeBlock _ code) (strbuf-push-str! sb code))
                 ((MdBlockQuote bs) (blocks-plain-loop bs sb t (fx+ depth 1)))
                 ((MdList _ _ items) (items-plain-loop items sb t (fx+ depth 1)))
-                ((MdTable _ hdr rows)
-                 (let (((sb !strbuf) (cells-plain-loop hdr sb t)))
-                   (rows-plain-loop rows sb)))
+                ((MdTable _ hdr rows) (rows-plain-loop rows (cells-plain-loop hdr sb t)))
                 ((MdThematicBreak) sb))))
         (blocks-plain-loop (cdr blocks) sb nil depth))))
 
   ;; Extracts plain text across an entire parsed Markdown document.
-  (def md-plain-text ((blocks (list MdBlock))) -> str
-    (strbuf-to-str (blocks-plain-loop blocks (strbuf-new 64) t 0)))
+  (def md-plain-text ((blocks (list MdBlock))) -> str (strbuf-to-str (blocks-plain-loop blocks (strbuf-new 64) t 0)))
 
   ;; Converts heading plain text into a lowercase URL-safe anchor slug (falling back to "section").
-  (def md-slugify ((s str)) -> str
-    (slugify s))
+  (def md-slugify ((s str)) -> str (slugify s))
 
   ;; Walks list items extracting headings in document order.
-  (def- extract-headings-items ((items (list MdListItem)) (used (map str i64))
-                                (acc (list MdHeadingInfo)) (depth i64))
-    -> (tuple (list MdHeadingInfo) (map str i64))
-    (if (or (null items) (fx> depth (hard-max-depth)))
-      (vec acc used)
-      (let ((r (extract-headings-loop (mdlistitem-blocks (car items)) used acc (fx+ depth 1))))
-        (extract-headings-items (cdr items) (at r 1) (at r 0) depth))))
+  (def- extract-headings-items ((items (list MdListItem)) (used (map str i64)) (acc (list MdHeadingInfo)) (depth i64))
+    -> (values (list MdHeadingInfo) (map str i64))
+    (if (or (null items) (fx> depth (hard-max-depth))) (values acc used)
+      (bind (a1 u1) (extract-headings-loop (mdlistitem-blocks (car items)) used acc (fx+ depth 1))
+        (extract-headings-items (cdr items) u1 a1 depth))))
 
   ;; Walks blocks extracting headings in document order with deduplicated slugs.
-  (def- extract-headings-loop ((blocks (list MdBlock)) (used (map str i64))
-                               (acc (list MdHeadingInfo)) (depth i64))
-    -> (tuple (list MdHeadingInfo) (map str i64))
-    (if (or (null blocks) (fx> depth (hard-max-depth)))
-      (vec acc used)
+  (def- extract-headings-loop ((blocks (list MdBlock)) (used (map str i64)) (acc (list MdHeadingInfo)) (depth i64))
+    -> (values (list MdHeadingInfo) (map str i64))
+    (if (or (null blocks) (fx> depth (hard-max-depth))) (values acc used)
       (match (car blocks)
         ((MdHeading lvl xs)
          (let* ((clamped (cond ((fx< lvl 1) 1) ((fx> lvl 6) 6) (t lvl)))
                 (txt (md-inlines-plain-text xs))
                 (sr (alloc-unique-slug txt used)))
-           (extract-headings-loop (cdr blocks) (at sr 1)
-                                  (cons (make-mdheadinginfo clamped (at sr 0) txt) acc) depth)))
+           (extract-headings-loop (cdr blocks) (at sr 1) (cons (make-mdheadinginfo clamped (at sr 0) txt) acc) depth)))
         ((MdBlockQuote bs)
-         (let ((r (extract-headings-loop bs used acc (fx+ depth 1))))
-           (extract-headings-loop (cdr blocks) (at r 1) (at r 0) depth)))
+         (bind (a1 u1) (extract-headings-loop bs used acc (fx+ depth 1)) (extract-headings-loop (cdr blocks) u1 a1 depth)))
         ((MdList _ _ items)
-         (let ((r (extract-headings-items items used acc (fx+ depth 1))))
-           (extract-headings-loop (cdr blocks) (at r 1) (at r 0) depth)))
+         (bind (a1 u1) (extract-headings-items items used acc (fx+ depth 1)) (extract-headings-loop (cdr blocks) u1 a1 depth)))
         (_ (extract-headings-loop (cdr blocks) used acc depth)))))
 
   ;; Extracts every heading (level, unique slug id, plain text) from a parsed document in order.
   (def md-extract-headings ((blocks (list MdBlock))) -> (list MdHeadingInfo)
-    (reverse (at (extract-headings-loop blocks (map) nil 0) 0)))
+    (bind (acc _used) (extract-headings-loop blocks (map) nil 0) (reverse acc)))
 
   ;; ---------------------------------------------------------------------------
   ;; Security-first XSS-safe HTML renderer (bounded <= 64 MiB streaming strbuf)
   ;; ---------------------------------------------------------------------------
 
-  ;; Returns the HTML attribute suffix for a GFM table cell alignment.
-  (def- align-attr ((al MdAlign)) -> str
-    (match al
-      ((AlignLeft) " align=\"left\"")
-      ((AlignCenter) " align=\"center\"")
-      ((AlignRight) " align=\"right\"")
-      ((AlignNone) "")))
-
   ;; Returns the disabled HTML checkbox prefix for a GFM task item, or "" for non-task items.
   (def- task-checkbox-html ((task MdTask)) -> str
-    (match task
-      ((TaskNone) "")
-      ((TaskUnchecked) "<input type=\"checkbox\" disabled=\"\" /> ")
-      ((TaskChecked) "<input type=\"checkbox\" checked=\"\" disabled=\"\" /> ")))
+    (match task ((TaskNone) "") ((TaskUnchecked) "<input type=\"checkbox\" disabled=\"\" /> ")
+                ((TaskChecked) "<input type=\"checkbox\" checked=\"\" disabled=\"\" /> ")))
 
-  ;; md-safe-url? of url, answered without a rescan when url is the very string (pointer identity) last found safe
-  ;; (last-ok) or unsafe (last-bad) among its siblings.
+  ;; md-safe-url? of url, answered without rescan when url is pointer-identical to last-ok or last-bad.
   (def- cached-safe-url? ((url str) (last-ok (? str)) (last-bad (? str))) -> bool
-    (cond
-      ((and (not (null last-ok)) (eq url last-ok)) t)
-      ((and (not (null last-bad)) (eq url last-bad)) nil)
-      (t (md-safe-url? url))))
+    (cond ((and (not (null last-ok)) (eq url last-ok)) t) ((and (not (null last-bad)) (eq url last-bad)) nil) (t (md-safe-url? url))))
 
   ;; Appends an escaped title="..." attribute when title is nonempty.
   (def- push-title-attr ((sb !strbuf) (cap i64) (title str)) -> !strbuf
     (if (fx> (len title) 0) (sb-seq sb cap " title=\"" (esc title) (byte 34)) sb))
 
+  ;; Pre-built table cell opening tag ("<th>" / "<th align=...>" / "<td>" / "<td align=...>") for 1-push rendering.
+  (def- cell-open ((th? bool) (al MdAlign)) -> str
+    (if th?
+      (match al ((AlignLeft) "<th align=\"left\">") ((AlignCenter) "<th align=\"center\">") ((AlignRight) "<th align=\"right\">") (_ "<th>"))
+      (match al ((AlignLeft) "<td align=\"left\">") ((AlignCenter) "<td align=\"center\">") ((AlignRight) "<td align=\"right\">") (_ "<td>"))))
+
+  ;; Heading plain opening tag "<h1>".."<h6>" (4 bytes in one push when no id attribute is present).
+  (def- h-open-plain ((lvl i64)) -> str
+    (cond ((fx<= lvl 1) "<h1>") ((fx= lvl 2) "<h2>") ((fx= lvl 3) "<h3>") ((fx= lvl 4) "<h4>") ((fx= lvl 5) "<h5>") (t "<h6>")))
+
+  ;; Heading opening tag prefix "<h1".."<h6" when an id attribute follows.
+  (def- h-open ((lvl i64)) -> str
+    (cond ((fx<= lvl 1) "<h1") ((fx= lvl 2) "<h2") ((fx= lvl 3) "<h3") ((fx= lvl 4) "<h4") ((fx= lvl 5) "<h5") (t "<h6")))
+
+  ;; Heading closing tag "</h1>\n".."</h6>\n".
+  (def- h-close ((lvl i64)) -> str
+    (cond ((fx<= lvl 1) "</h1>\n") ((fx= lvl 2) "</h2>\n") ((fx= lvl 3) "</h3>\n") ((fx= lvl 4) "</h4>\n") ((fx= lvl 5) "</h5>\n") (t "</h6>\n")))
+
   ;; Renders a list of MdInline nodes into sb with O(1) pointer-identity URL check caching across siblings.
   (def- render-inlines-cached ((inlines (list MdInline)) (sb !strbuf) (opts MdOpts) (depth i64)
                                (last-ok (? str)) (last-bad (? str))) -> !strbuf
-    (let ((cap (mdopts-max-output-bytes opts))
-          (md (mdopts-max-depth opts)))
+    (let ((cap (mdopts-max-output-bytes opts)) (md (mdopts-max-depth opts)))
       (cond
-        ((fx> depth md) (fail-sb "max depth exceeded"))
+        ((fx> depth md) (sb-err-depth sb))
         ((null inlines) sb)
         (t
          (match (car inlines)
            ((MdText s)
-            (render-inlines-cached (cdr inlines) (sb-push-escaped sb s cap) opts depth last-ok last-bad))
+            (let (((s1 !strbuf) (sb-push-escaped sb s cap)))
+              (if (fx<= (strbuf-len s1) 2) s1 (render-inlines-cached (cdr inlines) s1 opts depth last-ok last-bad))))
            ((MdCode s)
             (sb-seq sb cap "<code>" (esc s) "</code>"
               (render-inlines-cached (cdr inlines) sb opts depth last-ok last-bad)))
            ((MdEmph xs)
-            (if (fx>= depth md)
-              (fail-sb "max depth exceeded")
-              (sb-seq sb cap "<em>"
-                (render-inlines-cached xs sb opts (fx+ depth 1) last-ok last-bad)
-                "</em>"
+            (if (fx>= depth md) (sb-err-depth sb)
+              (sb-seq sb cap "<em>" (render-inlines-cached xs sb opts (fx+ depth 1) last-ok last-bad) "</em>"
                 (render-inlines-cached (cdr inlines) sb opts depth last-ok last-bad))))
            ((MdStrong xs)
-            (if (fx>= depth md)
-              (fail-sb "max depth exceeded")
-              (sb-seq sb cap "<strong>"
-                (render-inlines-cached xs sb opts (fx+ depth 1) last-ok last-bad)
-                "</strong>"
+            (if (fx>= depth md) (sb-err-depth sb)
+              (sb-seq sb cap "<strong>" (render-inlines-cached xs sb opts (fx+ depth 1) last-ok last-bad) "</strong>"
                 (render-inlines-cached (cdr inlines) sb opts depth last-ok last-bad))))
            ((MdStrike xs)
-            (if (fx>= depth md)
-              (fail-sb "max depth exceeded")
-              (sb-seq sb cap "<del>"
-                (render-inlines-cached xs sb opts (fx+ depth 1) last-ok last-bad)
-                "</del>"
+            (if (fx>= depth md) (sb-err-depth sb)
+              (sb-seq sb cap "<del>" (render-inlines-cached xs sb opts (fx+ depth 1) last-ok last-bad) "</del>"
                 (render-inlines-cached (cdr inlines) sb opts depth last-ok last-bad))))
            ((MdLink url title xs)
-             (if (fx>= depth md)
-               (fail-sb "max depth exceeded")
-               (let* ((is-ok (cached-safe-url? url last-ok last-bad))
-                      (safe (if is-ok url ""))
-                      (next-ok (if is-ok url last-ok))
-                      (next-bad (if is-ok last-bad url)))
-                 (sb-seq sb cap
-                   (if (fx= (len safe) 0)
-                     (sb-push-str sb "<a href=\"\"" cap)
-                     (sb-seq sb cap "<a href=\"" (esc safe) (byte 34)))
-                   (push-title-attr sb cap title)
-                   (byte 62)
-                   (render-inlines-cached xs sb opts (fx+ depth 1) next-ok next-bad)
-                   "</a>"
-                   (render-inlines-cached (cdr inlines) sb opts depth next-ok next-bad)))))
+            (if (fx>= depth md) (sb-err-depth sb)
+              (let* ((is-ok (cached-safe-url? url last-ok last-bad))
+                     (safe (if is-ok url ""))
+                     (next-ok (if is-ok url last-ok))
+                     (next-bad (if is-ok last-bad url)))
+                (sb-seq sb cap
+                  (if (fx= (len safe) 0) (sb-push-str sb "<a href=\"\"" cap) (sb-seq sb cap "<a href=\"" (esc safe) (byte 34)))
+                  (push-title-attr sb cap title) (byte 62)
+                  (render-inlines-cached xs sb opts (fx+ depth 1) next-ok next-bad) "</a>"
+                  (render-inlines-cached (cdr inlines) sb opts depth next-ok next-bad)))))
            ((MdImage url alt title)
-             (let* ((is-ok (cached-safe-url? url last-ok last-bad))
-                    (next-ok (if is-ok url last-ok))
-                    (next-bad (if is-ok last-bad url)))
-               (sb-seq sb cap "<img src=\"" (esc (if is-ok url "")) "\" alt=\"" (esc alt) (byte 34)
-                 (push-title-attr sb cap title) " />"
-                 (render-inlines-cached (cdr inlines) sb opts depth next-ok next-bad))))
+            (let* ((is-ok (cached-safe-url? url last-ok last-bad))
+                   (next-ok (if is-ok url last-ok))
+                   (next-bad (if is-ok last-bad url)))
+              (sb-seq sb cap "<img src=\"" (esc (if is-ok url "")) "\" alt=\"" (esc alt) (byte 34)
+                (push-title-attr sb cap title) " />"
+                (render-inlines-cached (cdr inlines) sb opts depth next-ok next-bad))))
            ((MdHardBreak)
-            (render-inlines-cached (cdr inlines) (sb-push-str sb "<br />\n" cap) opts depth last-ok last-bad))
+            (let (((s1 !strbuf) (sb-push-str sb "<br />\n" cap)))
+              (if (fx<= (strbuf-len s1) 2) s1 (render-inlines-cached (cdr inlines) s1 opts depth last-ok last-bad))))
            ((MdSoftBreak)
             (sb-seq sb cap (raw (if (mdopts-hard-breaks opts) "<br />\n" "\n"))
               (render-inlines-cached (cdr inlines) sb opts depth last-ok last-bad))))))))
@@ -1559,29 +1550,21 @@
   (def- render-inlines ((inlines (list MdInline)) (sb !strbuf) (opts MdOpts) (depth i64)) -> !strbuf
     (render-inlines-cached inlines sb opts depth nil nil))
 
-  ;; Renders one row of table cells (<th> or <td>) with column alignment attributes.
-  (def- render-table-cells ((cells (list (list MdInline))) (aligns (list MdAlign)) (tag str)
+  ;; Renders one row of table cells (<th> or <td>) with column alignment attributes in 3 sb-seq steps per cell.
+  (def- render-table-cells ((cells (list (list MdInline))) (aligns (list MdAlign)) (th? bool)
                             (sb !strbuf) (opts MdOpts) (depth i64)) -> !strbuf
-    (if (null cells)
-      sb
-      (let* ((cap (mdopts-max-output-bytes opts))
-             (al (if (pairp aligns) (car aligns) (AlignNone)))
-             (rest-al (if (pairp aligns) (cdr aligns) nil)))
-        (sb-seq sb cap (byte 60) (raw tag) (raw (align-attr al)) (byte 62)
-          (render-inlines (car cells) sb opts depth)
-          "</" (raw tag) ">\n"
-          (render-table-cells (cdr cells) rest-al tag sb opts depth)))))
+    (if (null cells) sb
+      (let* ((cap (mdopts-max-output-bytes opts)) (al (if (pairp aligns) (car aligns) (AlignNone))))
+        (sb-seq sb cap (raw (cell-open th? al)) (render-inlines (car cells) sb opts depth)
+          (raw (if th? "</th>\n" "</td>\n"))
+          (render-table-cells (cdr cells) (if (pairp aligns) (cdr aligns) nil) th? sb opts depth)))))
 
   ;; Renders all body rows of a GFM table inside <tbody>.
   (def- render-table-rows ((rows (list (list (list MdInline)))) (aligns (list MdAlign))
                            (sb !strbuf) (opts MdOpts) (depth i64)) -> !strbuf
-    (if (null rows)
-      sb
-      (let* ((cap (mdopts-max-output-bytes opts)))
-        (sb-seq sb cap "<tr>\n"
-          (render-table-cells (car rows) aligns "td" sb opts depth)
-          "</tr>\n"
-          (render-table-rows (cdr rows) aligns sb opts depth)))))
+    (if (null rows) sb
+      (sb-seq sb (mdopts-max-output-bytes opts) "<tr>\n" (render-table-cells (car rows) aligns nil sb opts depth) "</tr>\n"
+        (render-table-rows (cdr rows) aligns sb opts depth))))
 
   ;; Heading-annotated list item carrying precomputed unique heading slug ids.
   (struct HListItem (task MdTask) (tight bool) (blocks (list HBlock)))
@@ -1593,86 +1576,64 @@
     (HList (ordered bool) (start i64) (items (list HListItem)))
     (HLeaf (block MdBlock)))
 
-  ;; Annotates list items with unique heading slug ids in document order.
+  ;; Annotates list items with unique heading slug ids in document order; returns (values items used err).
   (def- annotate-hitems ((items (list MdListItem)) (used (map str i64)) (depth i64) (max-depth i64)
-                         (acc (list HListItem))) -> (tuple (list HListItem) (map str i64))
-    (if (null items)
-      (vec (reverse acc) used)
-      (let* ((it (car items))
-             (r (annotate-hblocks (mdlistitem-blocks it) used depth max-depth nil)))
-        (annotate-hitems (cdr items) (at r 1) depth max-depth
-                         (cons (make-hlistitem (mdlistitem-task it) (mdlistitem-tight it) (at r 0)) acc)))))
+                         (acc (list HListItem))) -> (values (list HListItem) (map str i64) i64)
+    (if (null items) (values (reverse acc) used 0)
+      (let ((it (car items)))
+        (bind (blks used1 err) (annotate-hblocks (mdlistitem-blocks it) used depth max-depth nil)
+          (if (fx> err 0) (values nil used1 err)
+            (annotate-hitems (cdr items) used1 depth max-depth
+                             (cons (make-hlistitem (mdlistitem-task it) (mdlistitem-tight it) blks) acc)))))))
 
-  ;; Annotates MdBlocks with unique heading slug ids in document order, enforcing max-depth.
+  ;; Annotates MdBlocks with unique heading slug ids in document order; returns (values hblocks used err).
   (def- annotate-hblocks ((blocks (list MdBlock)) (used (map str i64)) (depth i64) (max-depth i64)
-                          (acc (list HBlock))) -> (tuple (list HBlock) (map str i64))
+                          (acc (list HBlock))) -> (values (list HBlock) (map str i64) i64)
     (cond
-      ((fx> depth max-depth) (fail "max depth exceeded"))
-      ((null blocks) (vec (reverse acc) used))
+      ((fx> depth max-depth) (values nil used 2))
+      ((null blocks) (values (reverse acc) used 0))
       (t
        (match (car blocks)
          ((MdHeading lvl xs)
           (let ((sr (alloc-unique-slug (md-inlines-plain-text xs) used)))
-            (annotate-hblocks (cdr blocks) (at sr 1) depth max-depth
-                              (cons (HHeading (at sr 0) lvl xs) acc))))
+            (annotate-hblocks (cdr blocks) (at sr 1) depth max-depth (cons (HHeading (at sr 0) lvl xs) acc))))
          ((MdBlockQuote inner)
-          (if (fx>= depth max-depth)
-            (fail "max depth exceeded")
-            (let ((r (annotate-hblocks inner used (fx+ depth 1) max-depth nil)))
-              (annotate-hblocks (cdr blocks) (at r 1) depth max-depth
-                                (cons (HBlockQuote (at r 0)) acc)))))
+          (if (fx>= depth max-depth) (values nil used 2)
+            (bind (hb used1 err) (annotate-hblocks inner used (fx+ depth 1) max-depth nil)
+              (if (fx> err 0) (values nil used1 err)
+                (annotate-hblocks (cdr blocks) used1 depth max-depth (cons (HBlockQuote hb) acc))))))
          ((MdList ord st items)
-          (if (fx>= depth max-depth)
-            (fail "max depth exceeded")
-            (let ((r (annotate-hitems items used (fx+ depth 1) max-depth nil)))
-              (annotate-hblocks (cdr blocks) (at r 1) depth max-depth
-                                (cons (HList ord st (at r 0)) acc)))))
-         (other
-          (annotate-hblocks (cdr blocks) used depth max-depth (cons (HLeaf other) acc)))))))
+          (if (fx>= depth max-depth) (values nil used 2)
+            (bind (hi used1 err) (annotate-hitems items used (fx+ depth 1) max-depth nil)
+              (if (fx> err 0) (values nil used1 err)
+                (annotate-hblocks (cdr blocks) used1 depth max-depth (cons (HList ord st hi) acc))))))
+         (other (annotate-hblocks (cdr blocks) used depth max-depth (cons (HLeaf other) acc)))))))
 
   ;; Renders one heading opening tag, inlines, and closing tag (with optional id attribute).
   (def- render-heading-el ((lvl i64) (hid str) (xs (list MdInline)) (sb !strbuf) (opts MdOpts) (depth i64)) -> !strbuf
-    (let* ((cap (mdopts-max-output-bytes opts))
-           (clamped (cond ((fx< lvl 1) 1) ((fx> lvl 6) 6) (t lvl)))
-           (tag (str clamped)))
-      (sb-seq sb cap "<h" (raw tag)
-        (if (fx> (len hid) 0)
-          (sb-seq sb cap " id=\"" (esc hid) "\">")
-          (sb-push-byte sb 62 cap))
-        (render-inlines xs sb opts depth)
-        "</h" (raw tag) ">\n")))
+    (let ((cap (mdopts-max-output-bytes opts)))
+      (sb-seq sb cap
+        (if (fx> (len hid) 0) (sb-seq sb cap (raw (h-open lvl)) " id=\"" (esc hid) "\">") (sb-push-str sb (h-open-plain lvl) cap))
+        (render-inlines xs sb opts depth) (raw (h-close lvl)))))
 
   ;; Renders non-container leaf blocks (paragraph, code block, table, thematic break) into sb.
   (def- render-leaf-block ((blk MdBlock) (sb !strbuf) (opts MdOpts) (depth i64)) -> !strbuf
     (let ((cap (mdopts-max-output-bytes opts)))
       (match blk
-        ((MdParagraph xs)
-         (sb-seq sb cap "<p>"
-           (render-inlines xs sb opts depth)
-           "</p>\n"))
+        ((MdParagraph xs) (sb-seq sb cap "<p>" (render-inlines xs sb opts depth) "</p>\n"))
         ((MdCodeBlock info code)
-         (let* ((lang (first-info-word info)))
+         (let ((lang (first-info-word info)))
            (sb-seq sb cap "<pre><code"
-             (if (fx> (len lang) 0)
-               (sb-seq sb cap " class=\"language-" (esc lang) (byte 34))
-               sb)
-             (byte 62) (esc code) "</code></pre>\n")))
+             (if (fx> (len lang) 0) (sb-seq sb cap " class=\"language-" (esc lang) "\">") (sb-push-byte sb 62 cap))
+             (esc code) "</code></pre>\n")))
         ((MdTable aligns hdr rows)
-         (sb-seq sb cap "<table>\n<thead>\n<tr>\n"
-           (render-table-cells hdr aligns "th" sb opts depth)
-           "</tr>\n</thead>\n"
-           (if (null rows)
-             sb
-             (sb-seq sb cap "<tbody>\n"
-               (render-table-rows rows aligns sb opts depth)
-               "</tbody>\n"))
+         (sb-seq sb cap "<table>\n<thead>\n<tr>\n" (render-table-cells hdr aligns t sb opts depth) "</tr>\n</thead>\n"
+           (if (null rows) sb (sb-seq sb cap "<tbody>\n" (render-table-rows rows aligns sb opts depth) "</tbody>\n"))
            "</table>\n"))
-        ((MdThematicBreak)
-         (sb-push-str sb "<hr />\n" cap))
+        ((MdThematicBreak) (sb-push-str sb "<hr />\n" cap))
         (_ sb))))
 
-  ;; Opens a list item with its checkbox html cb and, when it starts with a paragraph (para), that paragraph's
-  ;; inlines xs: bare in a tight item (then a newline when more blocks follow), else wrapped in <p>.
+  ;; Opens a list item with its checkbox html cb and, when para holds, that first paragraph's inlines xs.
   (def- push-item-open ((sb !strbuf) (cap i64) (cb str) (para bool) (tight bool) (xs (list MdInline)) (more bool)
                         (opts MdOpts) (depth i64)) -> !strbuf
     (cond
@@ -1682,19 +1643,14 @@
 
   ;; Opens an ordered list (with a start attribute unless it starts at 1) or an unordered list.
   (def- push-list-open ((sb !strbuf) (cap i64) (ord bool) (st i64)) -> !strbuf
-    (cond
-      ((not ord) (sb-push-str sb "<ul>\n" cap))
-      ((fx= st 1) (sb-push-str sb "<ol>\n" cap))
-      (t (sb-seq sb cap "<ol start=\"" (raw (str (if (fx< st 0) 0 st))) "\">\n"))))
+    (cond ((not ord) (sb-push-str sb "<ul>\n" cap)) ((fx= st 1) (sb-push-str sb "<ol>\n" cap))
+          (t (sb-seq sb cap "<ol start=\"" (raw (str (if (fx< st 0) 0 st))) "\">\n"))))
 
   ;; Renders one list item without heading IDs directly into sb.
   (def- render-list-item ((item MdListItem) (sb !strbuf) (opts MdOpts) (depth i64)) -> !strbuf
-    (let* ((cap (mdopts-max-output-bytes opts))
-           (blks (mdlistitem-blocks item))
-           (tight (mdlistitem-tight item))
-           (cb (task-checkbox-html (mdlistitem-task item))))
-      (if (null blks)
-        (sb-seq sb cap "<li>" (raw cb) "</li>\n")
+    (let* ((cap (mdopts-max-output-bytes opts)) (blks (mdlistitem-blocks item))
+           (tight (mdlistitem-tight item)) (cb (task-checkbox-html (mdlistitem-task item))))
+      (if (null blks) (sb-seq sb cap "<li>" (raw cb) "</li>\n")
         (match (car blks)
           ((MdParagraph xs)
            (sb-seq sb cap (push-item-open sb cap cb t tight xs (pairp (cdr blks)) opts depth)
@@ -1702,51 +1658,40 @@
           (_ (sb-seq sb cap (push-item-open sb cap cb nil tight nil t opts depth)
                (render-blocks blks sb opts depth tight) "</li>\n"))))))
 
-  ;; Renders all items of an ordered or unordered list directly into sb.
+  ;; Renders all items of an ordered or unordered list directly into sb, stopping on abort sentinel.
   (def- render-list-items ((items (list MdListItem)) (sb !strbuf) (opts MdOpts) (depth i64)) -> !strbuf
-    (if (null items)
-      sb
-      (let (((sb !strbuf) (render-list-item (car items) sb opts depth)))
-        (render-list-items (cdr items) sb opts depth))))
+    (if (null items) sb
+      (let (((s1 !strbuf) (render-list-item (car items) sb opts depth)))
+        (if (fx<= (strbuf-len s1) 2) s1 (render-list-items (cdr items) s1 opts depth)))))
 
-  ;; Renders a sequence of MdBlock nodes without heading IDs directly into sb; bare (a tight item's own blocks) drops
-  ;; the <p> tags of every paragraph, ending one with a newline only when another block follows (as commonmark.js).
+  ;; Renders a sequence of MdBlock nodes without heading IDs directly into sb.
   (def- render-blocks ((blocks (list MdBlock)) (sb !strbuf) (opts MdOpts) (depth i64) (bare bool)) -> !strbuf
-    (let ((cap (mdopts-max-output-bytes opts))
-          (md (mdopts-max-depth opts)))
+    (let ((cap (mdopts-max-output-bytes opts)) (md (mdopts-max-depth opts)))
       (cond
-        ((fx> depth md) (fail-sb "max depth exceeded"))
+        ((fx> depth md) (sb-err-depth sb))
         ((null blocks) sb)
         (t
-         (let (((sb !strbuf)
+         (let (((s1 !strbuf)
                 (match (car blocks)
                   ((MdHeading lvl xs) (render-heading-el lvl "" xs sb opts depth))
                   ((MdBlockQuote inner)
-                   (if (fx>= depth md)
-                     (fail-sb "max depth exceeded")
-                     (sb-seq sb cap "<blockquote>\n"
-                       (render-blocks inner sb opts (fx+ depth 1) nil)
-                       "</blockquote>\n")))
+                   (if (fx>= depth md) (sb-err-depth sb)
+                     (sb-seq sb cap "<blockquote>\n" (render-blocks inner sb opts (fx+ depth 1) nil) "</blockquote>\n")))
                   ((MdList ord st items)
-                   (if (fx>= depth md)
-                     (fail-sb "max depth exceeded")
-                     (sb-seq sb cap (push-list-open sb cap ord st)
-                       (render-list-items items sb opts (fx+ depth 1))
+                   (if (fx>= depth md) (sb-err-depth sb)
+                     (sb-seq sb cap (push-list-open sb cap ord st) (render-list-items items sb opts (fx+ depth 1))
                        (raw (if ord "</ol>\n" "</ul>\n")))))
                   ((MdParagraph xs)
                    (if bare (sb-seq sb cap (render-inlines xs sb opts depth) (if (pairp (cdr blocks)) (sb-push-byte sb 10 cap) sb))
                      (render-leaf-block (car blocks) sb opts depth)))
                   (leaf (render-leaf-block leaf sb opts depth)))))
-           (render-blocks (cdr blocks) sb opts depth bare))))))
+           (if (fx<= (strbuf-len s1) 2) s1 (render-blocks (cdr blocks) s1 opts depth bare)))))))
 
   ;; Renders one heading-annotated list item directly into sb.
   (def- render-hlist-item ((item HListItem) (sb !strbuf) (opts MdOpts) (depth i64)) -> !strbuf
-    (let* ((cap (mdopts-max-output-bytes opts))
-           (blks (hlistitem-blocks item))
-           (tight (hlistitem-tight item))
-           (cb (task-checkbox-html (hlistitem-task item))))
-      (if (null blks)
-        (sb-seq sb cap "<li>" (raw cb) "</li>\n")
+    (let* ((cap (mdopts-max-output-bytes opts)) (blks (hlistitem-blocks item))
+           (tight (hlistitem-tight item)) (cb (task-checkbox-html (hlistitem-task item))))
+      (if (null blks) (sb-seq sb cap "<li>" (raw cb) "</li>\n")
         (match (car blks)
           ((HLeaf (MdParagraph xs))
            (sb-seq sb cap (push-item-open sb cap cb t tight xs (pairp (cdr blks)) opts depth)
@@ -1754,49 +1699,82 @@
           (_ (sb-seq sb cap (push-item-open sb cap cb nil tight nil t opts depth)
                (render-hblocks blks sb opts depth tight) "</li>\n"))))))
 
-  ;; Renders all heading-annotated list items directly into sb.
+  ;; Renders all heading-annotated list items directly into sb, stopping on abort sentinel.
   (def- render-hlist-items ((items (list HListItem)) (sb !strbuf) (opts MdOpts) (depth i64)) -> !strbuf
-    (if (null items)
-      sb
-      (let (((sb !strbuf) (render-hlist-item (car items) sb opts depth)))
-        (render-hlist-items (cdr items) sb opts depth))))
+    (if (null items) sb
+      (let (((s1 !strbuf) (render-hlist-item (car items) sb opts depth)))
+        (if (fx<= (strbuf-len s1) 2) s1 (render-hlist-items (cdr items) s1 opts depth)))))
 
-  ;; Renders a sequence of heading-annotated HBlock nodes directly into sb; bare renders paragraphs as render-blocks.
+  ;; Renders a sequence of heading-annotated HBlock nodes directly into sb.
   (def- render-hblocks ((blocks (list HBlock)) (sb !strbuf) (opts MdOpts) (depth i64) (bare bool)) -> !strbuf
-    (let ((cap (mdopts-max-output-bytes opts))
-          (md (mdopts-max-depth opts)))
+    (let ((cap (mdopts-max-output-bytes opts)) (md (mdopts-max-depth opts)))
       (cond
-        ((fx> depth md) (fail-sb "max depth exceeded"))
+        ((fx> depth md) (sb-err-depth sb))
         ((null blocks) sb)
         (t
-         (let (((sb !strbuf)
+         (let (((s1 !strbuf)
                 (match (car blocks)
                   ((HHeading hid lvl xs) (render-heading-el lvl hid xs sb opts depth))
                   ((HBlockQuote inner)
-                   (if (fx>= depth md)
-                     (fail-sb "max depth exceeded")
-                     (sb-seq sb cap "<blockquote>\n"
-                       (render-hblocks inner sb opts (fx+ depth 1) nil)
-                       "</blockquote>\n")))
+                   (if (fx>= depth md) (sb-err-depth sb)
+                     (sb-seq sb cap "<blockquote>\n" (render-hblocks inner sb opts (fx+ depth 1) nil) "</blockquote>\n")))
                   ((HList ord st items)
-                   (if (fx>= depth md)
-                     (fail-sb "max depth exceeded")
-                     (sb-seq sb cap (push-list-open sb cap ord st)
-                       (render-hlist-items items sb opts (fx+ depth 1))
+                   (if (fx>= depth md) (sb-err-depth sb)
+                     (sb-seq sb cap (push-list-open sb cap ord st) (render-hlist-items items sb opts (fx+ depth 1))
                        (raw (if ord "</ol>\n" "</ul>\n")))))
                   ((HLeaf (MdParagraph xs))
                    (if bare (sb-seq sb cap (render-inlines xs sb opts depth) (if (pairp (cdr blocks)) (sb-push-byte sb 10 cap) sb))
                      (render-leaf-block (MdParagraph xs) sb opts depth)))
                   ((HLeaf leaf) (render-leaf-block leaf sb opts depth)))))
-           (render-hblocks (cdr blocks) sb opts depth bare))))))
+           (if (fx<= (strbuf-len s1) 2) s1 (render-hblocks (cdr blocks) s1 opts depth bare)))))))
+
+  ;; Pure Wasm32-clean zero-allocation streaming HTML renderer for flat inline strings using SIMD escaping.
+  (def- render-flat-inline-local ((s str) (pos i64) (n i64) (last-gt i64) (sb !strbuf) (cap i64)) -> !strbuf
+    (cond
+      ((or (fx>= pos n) (fx<= (strbuf-len sb) 2)) sb)
+      (t
+       (let ((c (byte s pos)))
+         (cond
+           ((not (inline-special-p c))
+            (let ((j (scan-plain-inline s pos n)))
+              (render-flat-inline-local s j n last-gt (sb-push-escaped-range sb s pos j cap) cap)))
+           ((fx= c 42)
+            (let* ((k (count-byte-run s pos n 42)) (r1 (fx+ pos k)) (q (bytes-find-byte-in s r1 n 42)))
+              (sb-seq sb cap (raw (if (fx= k 2) "<strong>" "<em>"))
+                (render-flat-inline-local s r1 q last-gt sb cap)
+                (raw (if (fx= k 2) "</strong>" "</em>"))
+                (render-flat-inline-local s (fx+ q k) n last-gt sb cap))))
+           ((fx= c 96)
+            (let ((q (if (fx< (fx+ pos 1) n) (bytes-find-byte-in s (fx+ pos 1) n 96) -1)))
+              (if (fx< q 0)
+                (render-flat-inline-local s (fx+ pos 1) n last-gt (sb-push-byte sb 96 cap) cap)
+                (let* ((c0 (fx+ pos 1))
+                       (trim? (and (fx>= (fx- q c0) 2) (fx= (byte s c0) 32) (fx= (byte s (fx- q 1)) 32) (not (all-space-p s c0 q))))
+                       (lo (if trim? (fx+ c0 1) c0)) (hi (if trim? (fx- q 1) q)))
+                  (sb-seq sb cap "<code>" (sb-push-escaped-range sb s lo hi cap) "</code>"
+                    (render-flat-inline-local s (fx+ q 1) n last-gt sb cap))))))
+           ((fx= c 38)
+            (let ((ent (try-decode-entity s pos n)))
+              (if (not (null ent))
+                (render-flat-inline-local s (at ent 1) n last-gt (sb-push-escaped sb (at ent 0) cap) cap)
+                (render-flat-inline-local s (fx+ pos 1) n last-gt (sb-push-str sb "&amp;" cap) cap))))
+           ((fx= c 92)
+            (if (and (fx< (fx+ pos 1) n) (ascii-punct-p (byte s (fx+ pos 1))))
+              (render-flat-inline-local s (fx+ pos 2) n last-gt (sb-push-esc-byte sb (byte s (fx+ pos 1)) cap) cap)
+              (render-flat-inline-local s (fx+ pos 1) n last-gt (sb-push-byte sb 92 cap) cap)))
+           ((fx= c 60)
+            (let ((al (try-parse-autolink s pos n last-gt)))
+              (if (not (null al))
+                (sb-seq sb cap "<a href=\"" (esc (at al 0)) "\">" (esc (at al 1)) "</a>"
+                  (render-flat-inline-local s (at al 2) n last-gt sb cap))
+                (render-flat-inline-local s (fx+ pos 1) n last-gt (sb-push-str sb "&lt;" cap) cap))))
+           (t (render-flat-inline-local s (fx+ pos 1) n last-gt (sb-push-esc-byte sb c cap) cap)))))))
 
   ;; Renders a raw inline string directly into sb, streaming plain and flat-syntax strings with zero allocations.
   (def- render-raw-inline ((raw str) (refs RefMap) (sb !strbuf) (opts MdOpts) (depth i64)) -> !strbuf
-    (let ((n (len raw))
-          (cap (mdopts-max-output-bytes opts))
-          (md (mdopts-max-depth opts)))
+    (let ((n (len raw)) (cap (mdopts-max-output-bytes opts)) (md (mdopts-max-depth opts)))
       (cond
-        ((fx> depth md) (fail-sb "max depth exceeded"))
+        ((fx> depth md) (sb-err-depth sb))
         ((fx= n 0) sb)
         (t
          (let ((first (scan-plain-inline raw 0 n)))
@@ -1805,41 +1783,32 @@
              ((and (fx< depth md) (flat-inline-ok? raw first n))
               (let* ((last-gt (if (fx>= (bytes-find-byte-in raw first n 60) 0) (rfind-byte raw (fx- n 1) 62) -1))
                      ((sb1 !strbuf) (if (fx> first 0) (sb-push-escaped-range sb raw 0 first cap) sb)))
-                (render-flat-inline raw first n last-gt sb1 cap)))
-             (t (render-inlines (parse-inlines-from raw first n refs depth md) sb opts depth))))))))
+                (render-flat-inline-local raw first n last-gt sb1 cap)))
+             (t (bind (inls err) (parse-inlines-from raw first n refs depth md)
+                  (cond ((fx= err 2) (sb-err-depth sb)) ((fx= err 4) (sb-err-delims sb))
+                        (t (render-inlines inls sb opts depth)))))))))))
 
-  ;; Renders one row of raw GFM table cells directly into sb without intermediate MdInline lists.
-  (def- render-raw-table-cells ((cells (list str)) (aligns (list MdAlign)) (tag str)
+  ;; Renders one row of raw GFM table cells directly into sb in 3 sb-seq steps per cell.
+  (def- render-raw-table-cells ((cells (list str)) (aligns (list MdAlign)) (th? bool)
                                 (refs RefMap) (sb !strbuf) (opts MdOpts) (depth i64)) -> !strbuf
-    (if (null cells)
-      sb
-      (let* ((cap (mdopts-max-output-bytes opts))
-             (al (if (pairp aligns) (car aligns) (AlignNone)))
-             (rest-al (if (pairp aligns) (cdr aligns) nil)))
-        (sb-seq sb cap (byte 60) (raw tag) (raw (align-attr al)) (byte 62)
-          (render-raw-inline (car cells) refs sb opts depth)
-          "</" (raw tag) ">\n"
-          (render-raw-table-cells (cdr cells) rest-al tag refs sb opts depth)))))
+    (if (null cells) sb
+      (let* ((cap (mdopts-max-output-bytes opts)) (al (if (pairp aligns) (car aligns) (AlignNone))))
+        (sb-seq sb cap (raw (cell-open th? al)) (render-raw-inline (car cells) refs sb opts depth)
+          (raw (if th? "</th>\n" "</td>\n"))
+          (render-raw-table-cells (cdr cells) (if (pairp aligns) (cdr aligns) nil) th? refs sb opts depth)))))
 
   ;; Renders all raw body rows of a GFM table directly into sb.
   (def- render-raw-table-rows ((rows (list (list str))) (aligns (list MdAlign))
                                (refs RefMap) (sb !strbuf) (opts MdOpts) (depth i64)) -> !strbuf
-    (if (null rows)
-      sb
-      (let ((cap (mdopts-max-output-bytes opts)))
-        (sb-seq sb cap "<tr>\n"
-          (render-raw-table-cells (car rows) aligns "td" refs sb opts depth)
-          "</tr>\n"
-          (render-raw-table-rows (cdr rows) aligns refs sb opts depth)))))
+    (if (null rows) sb
+      (sb-seq sb (mdopts-max-output-bytes opts) "<tr>\n" (render-raw-table-cells (car rows) aligns nil refs sb opts depth) "</tr>\n"
+        (render-raw-table-rows (cdr rows) aligns refs sb opts depth))))
 
   ;; Renders one RawListItem directly into sb without building intermediate MdListItem/MdBlock trees.
   (def- render-raw-list-item ((item RawListItem) (refs RefMap) (sb !strbuf) (opts MdOpts) (depth i64)) -> !strbuf
-    (let* ((cap (mdopts-max-output-bytes opts))
-           (blks (rawlistitem-blocks item))
-           (tight (rawlistitem-tight item))
-           (cb (task-checkbox-html (rawlistitem-task item))))
-      (if (null blks)
-        (sb-seq sb cap "<li>" (raw cb) "</li>\n")
+    (let* ((cap (mdopts-max-output-bytes opts)) (blks (rawlistitem-blocks item))
+           (tight (rawlistitem-tight item)) (cb (task-checkbox-html (rawlistitem-task item))))
+      (if (null blks) (sb-seq sb cap "<li>" (raw cb) "</li>\n")
         (match (car blks)
           ((RParagraph raw)
            (let ((more (pairp (cdr blks))))
@@ -1849,133 +1818,167 @@
                    (if more (sb-push-byte sb 10 cap) sb))
                  (sb-seq sb cap "<li>\n<p>" (raw cb) (render-raw-inline raw refs sb opts depth) "</p>\n"))
                (render-raw-blocks (cdr blks) refs sb opts depth tight) "</li>\n")))
-          (_ (sb-seq sb cap "<li>\n" (raw cb)
-               (render-raw-blocks blks refs sb opts depth tight) "</li>\n"))))))
+          (_ (sb-seq sb cap "<li>\n" (raw cb) (render-raw-blocks blks refs sb opts depth tight) "</li>\n"))))))
 
-  ;; Renders all RawListItems directly into sb.
+  ;; Renders all RawListItems directly into sb, stopping on abort sentinel.
   (def- render-raw-list-items ((items (list RawListItem)) (refs RefMap) (sb !strbuf) (opts MdOpts) (depth i64)) -> !strbuf
-    (if (null items)
-      sb
-      (let (((sb !strbuf) (render-raw-list-item (car items) refs sb opts depth)))
-        (render-raw-list-items (cdr items) refs sb opts depth))))
+    (if (null items) sb
+      (let (((s1 !strbuf) (render-raw-list-item (car items) refs sb opts depth)))
+        (if (fx<= (strbuf-len s1) 2) s1 (render-raw-list-items (cdr items) refs s1 opts depth)))))
 
-  ;; Direct single-pass Pass-1 RawBlock -> HTML renderer for md-to-html-opts (heading-ids = nil), avoiding MdBlock AST.
+  ;; Annotates only RHeading nodes in RawListItems with unique slug ids, keeping all other RawBlocks untouched.
+  (def- annotate-raw-items ((items (list RawListItem)) (refs RefMap) (used (map str i64)) (depth i64) (max-depth i64)
+                            (acc (list RawListItem))) -> (values (list RawListItem) (map str i64) i64)
+    (if (null items) (values (reverse acc) used 0)
+      (let ((it (car items)))
+        (bind (blks used1 err) (annotate-raw-blocks (rawlistitem-blocks it) refs used depth max-depth nil)
+          (if (fx> err 0) (values nil used1 err)
+            (annotate-raw-items (cdr items) refs used1 depth max-depth
+                                (cons (make-rawlistitem (rawlistitem-task it) (rawlistitem-tight it) blks) acc)))))))
+
+  ;; Annotates only RHeading nodes in RawBlocks with unique slug ids for zero-AST md-to-html-opts with heading-ids.
+  (def- annotate-raw-blocks ((blocks (list RawBlock)) (refs RefMap) (used (map str i64)) (depth i64) (max-depth i64)
+                             (acc (list RawBlock))) -> (values (list RawBlock) (map str i64) i64)
+    (cond
+      ((fx> depth max-depth) (values nil used 2))
+      ((null blocks) (values (reverse acc) used 0))
+      (t
+       (match (car blocks)
+         ((RHeading lvl raw _)
+          (let* ((n (len raw)) (first (scan-plain-inline raw 0 n)))
+            (if (fx>= first n)
+              (let ((sr (alloc-unique-slug raw used)))
+                (annotate-raw-blocks (cdr blocks) refs (at sr 1) depth max-depth (cons (RHeading lvl raw (at sr 0)) acc)))
+              (bind (inls err) (parse-inlines-from raw first n refs depth max-depth)
+                (if (fx> err 0) (values nil used err)
+                  (let ((sr (alloc-unique-slug (md-inlines-plain-text inls) used)))
+                    (annotate-raw-blocks (cdr blocks) refs (at sr 1) depth max-depth (cons (RHeading lvl raw (at sr 0)) acc))))))))
+         ((RBlockQuote inner)
+          (if (fx>= depth max-depth) (values nil used 2)
+            (bind (rb used1 err) (annotate-raw-blocks inner refs used (fx+ depth 1) max-depth nil)
+              (if (fx> err 0) (values nil used1 err)
+                (annotate-raw-blocks (cdr blocks) refs used1 depth max-depth (cons (RBlockQuote rb) acc))))))
+         ((RList ord st items)
+          (if (fx>= depth max-depth) (values nil used 2)
+            (bind (ri used1 err) (annotate-raw-items items refs used (fx+ depth 1) max-depth nil)
+              (if (fx> err 0) (values nil used1 err)
+                (annotate-raw-blocks (cdr blocks) refs used1 depth max-depth (cons (RList ord st ri) acc))))))
+         (other (annotate-raw-blocks (cdr blocks) refs used depth max-depth (cons other acc)))))))
+
+  ;; Direct single-pass Pass-1 RawBlock -> HTML renderer (supports both plain headings and precomputed heading slug ids).
   (def- render-raw-blocks ((blocks (list RawBlock)) (refs RefMap) (sb !strbuf) (opts MdOpts) (depth i64) (bare bool)) -> !strbuf
-    (let ((cap (mdopts-max-output-bytes opts))
-          (md (mdopts-max-depth opts)))
+    (let ((cap (mdopts-max-output-bytes opts)) (md (mdopts-max-depth opts)))
       (cond
-        ((fx> depth md) (fail-sb "max depth exceeded"))
+        ((fx> depth md) (sb-err-depth sb))
         ((null blocks) sb)
         (t
-         (let (((sb !strbuf)
+         (let (((s1 !strbuf)
                 (match (car blocks)
-                  ((RHeading lvl raw)
-                   (let ((tag (str (cond ((fx< lvl 1) 1) ((fx> lvl 6) 6) (t lvl)))))
-                     (sb-seq sb cap "<h" (raw tag) (byte 62) (render-raw-inline raw refs sb opts depth) "</h" (raw tag) ">\n")))
+                  ((RHeading lvl raw hid)
+                   (sb-seq sb cap
+                     (if (fx> (len hid) 0) (sb-seq sb cap (raw (h-open lvl)) " id=\"" (esc hid) "\">") (sb-push-str sb (h-open-plain lvl) cap))
+                     (render-raw-inline raw refs sb opts depth) (raw (h-close lvl))))
                   ((RParagraph raw)
                    (if bare
-                     (sb-seq sb cap (render-raw-inline raw refs sb opts depth)
-                       (if (pairp (cdr blocks)) (sb-push-byte sb 10 cap) sb))
+                     (sb-seq sb cap (render-raw-inline raw refs sb opts depth) (if (pairp (cdr blocks)) (sb-push-byte sb 10 cap) sb))
                      (sb-seq sb cap "<p>" (render-raw-inline raw refs sb opts depth) "</p>\n")))
                   ((RCodeBlock info code)
                    (let ((lang (first-info-word info)))
                      (sb-seq sb cap "<pre><code"
-                       (if (fx> (len lang) 0) (sb-seq sb cap " class=\"language-" (esc lang) (byte 34)) sb)
-                       (byte 62) (esc code) "</code></pre>\n")))
+                       (if (fx> (len lang) 0) (sb-seq sb cap " class=\"language-" (esc lang) "\">") (sb-push-byte sb 62 cap))
+                       (esc code) "</code></pre>\n")))
                   ((RBlockQuote inner)
-                   (if (fx>= depth md)
-                     (fail-sb "max depth exceeded")
+                   (if (fx>= depth md) (sb-err-depth sb)
                      (sb-seq sb cap "<blockquote>\n" (render-raw-blocks inner refs sb opts (fx+ depth 1) nil) "</blockquote>\n")))
                   ((RList ord st items)
-                   (if (fx>= depth md)
-                     (fail-sb "max depth exceeded")
-                     (sb-seq sb cap (push-list-open sb cap ord st)
-                       (render-raw-list-items items refs sb opts (fx+ depth 1))
+                   (if (fx>= depth md) (sb-err-depth sb)
+                     (sb-seq sb cap (push-list-open sb cap ord st) (render-raw-list-items items refs sb opts (fx+ depth 1))
                        (raw (if ord "</ol>\n" "</ul>\n")))))
                   ((RTable aligns hdr rows)
-                   (sb-seq sb cap "<table>\n<thead>\n<tr>\n"
-                     (render-raw-table-cells hdr aligns "th" refs sb opts depth)
+                   (sb-seq sb cap "<table>\n<thead>\n<tr>\n" (render-raw-table-cells hdr aligns t refs sb opts depth)
                      "</tr>\n</thead>\n"
-                     (if (null rows) sb
-                       (sb-seq sb cap "<tbody>\n" (render-raw-table-rows rows aligns refs sb opts depth) "</tbody>\n"))
+                     (if (null rows) sb (sb-seq sb cap "<tbody>\n" (render-raw-table-rows rows aligns refs sb opts depth) "</tbody>\n"))
                      "</table>\n"))
-                  ((RThematicBreak) (sb-seq sb cap "<hr />\n")))))
-           (render-raw-blocks (cdr blocks) refs sb opts depth bare))))))
+                  ((RThematicBreak) (sb-push-str sb "<hr />\n" cap)))))
+           (if (fx<= (strbuf-len s1) 2) s1 (render-raw-blocks (cdr blocks) refs s1 opts depth bare)))))))
 
   ;; ---------------------------------------------------------------------------
-  ;; Public parse and render entrypoints
+  ;; Public parse and render entrypoints (100% pure, zero catch-return, Wasm32 ready)
   ;; ---------------------------------------------------------------------------
+
+  ;; Decodes the renderer strbuf sentinel (0=output cap, 1=depth, 2=delims) or freezes valid HTML (>= 3 B).
+  (def- finish-html-sb ((sb !strbuf)) -> (res/Result str str)
+    (let ((n (strbuf-len sb)))
+      (cond ((fx= n 0) (md-err 1)) ((fx= n 1) (md-err 2)) ((fx= n 2) (md-err 4)) (t (res/Ok (strbuf-to-str sb))))))
 
   ;; Parses Markdown source under explicit limits and options, returning typed AST blocks or Err.
   (def md-parse-opts ((src str) (opts MdOpts)) -> (res/Result (list MdBlock) str)
-    (catch-return
-      (let* ((vopts (validate-opts opts))
-             (mb (mdopts-max-bytes vopts))
-             (md (mdopts-max-depth vopts)))
-        (if (fx> (len src) mb)
-          (fail "input exceeds max-bytes")
-          (let* ((norm (normalize-input src))
-                 (lines (split-lines norm))
-                 (p1 (parse-blocks-range lines 0 (lb-len lines) 0 md (map) 0 nil 0 nil))
-                 (blocks (resolve-blocks (at p1 0) (at p1 1) 0 md nil)))
-            (res/Ok blocks))))))
+    (match (validate-opts opts)
+      ((res/Err e) (res/Err e))
+      ((res/Ok vopts)
+       (if (fx> (len src) (mdopts-max-bytes vopts))
+         (res/Err "markdown: input exceeds max-bytes")
+         (bind (norm ok) (normalize-input-local src)
+           (if (not ok) (md-err 1)
+             (let ((lines (split-lines norm)) (md (mdopts-max-depth vopts)))
+               (bind (raws refs tc _l _t) (parse-blocks-range lines 0 (lb-len lines) 0 md (map) 0 nil 0 nil)
+                 (if (fx< tc 0) (md-err (fx- 0 tc))
+                   (bind (blocks err) (resolve-blocks raws refs 0 md nil)
+                     (if (fx> err 0) (md-err err) (res/Ok blocks))))))))))))
 
   ;; Parses Markdown source with default resource limits (16 MiB input, depth 64).
-  (def md-parse ((src str)) -> (res/Result (list MdBlock) str)
-    (md-parse-opts src (md-default-opts)))
+  (def md-parse ((src str)) -> (res/Result (list MdBlock) str) (md-parse-opts src (md-default-opts)))
 
   ;; Internal HTML renderer accepting an initial strbuf capacity hint (bounded by max-output-bytes).
   (def- render-html-sized ((blocks (list MdBlock)) (opts MdOpts) (init-cap i64)) -> (res/Result str str)
-    (catch-return
-      (let* ((vopts (validate-opts opts))
-             (cap (mdopts-max-output-bytes vopts))
-             (sz
-               (cond
-                 ((fx> init-cap cap) cap)
-                 ((fx< init-cap 64) 64)
-                 (t init-cap))))
-        (if (mdopts-heading-ids vopts)
-          (let* ((ann (annotate-hblocks blocks (map) 0 (mdopts-max-depth vopts) nil))
-                 ((sb !strbuf) (render-hblocks (at ann 0) (strbuf-new sz) vopts 0 nil)))
-            (res/Ok (strbuf-to-str sb)))
-          (let (((sb !strbuf) (render-blocks blocks (strbuf-new sz) vopts 0 nil)))
-            (res/Ok (strbuf-to-str sb)))))))
+    (match (validate-opts opts)
+      ((res/Err e) (res/Err e))
+      ((res/Ok vopts)
+       (if (null blocks) (res/Ok "")
+         (let* ((cap (mdopts-max-output-bytes vopts))
+                (sz (cond ((fx> init-cap cap) cap) ((fx< init-cap 64) 64) (t init-cap))))
+           (if (mdopts-heading-ids vopts)
+             (bind (hbs _used err) (annotate-hblocks blocks (map) 0 (mdopts-max-depth vopts) nil)
+               (if (fx> err 0) (md-err err) (finish-html-sb (render-hblocks hbs (strbuf-new sz) vopts 0 nil))))
+             (finish-html-sb (render-blocks blocks (strbuf-new sz) vopts 0 nil))))))))
 
   ;; Renders typed Markdown AST blocks to XSS-safe HTML under explicit options and output cap.
-  (def md-render-html-opts ((blocks (list MdBlock)) (opts MdOpts)) -> (res/Result str str)
-    (render-html-sized blocks opts 256))
+  (def md-render-html-opts ((blocks (list MdBlock)) (opts MdOpts)) -> (res/Result str str) (render-html-sized blocks opts 256))
 
   ;; Renders typed Markdown AST blocks to XSS-safe HTML with default options and 64 MiB cap.
-  (def md-render-html ((blocks (list MdBlock))) -> (res/Result str str)
-    (render-html-sized blocks (md-default-opts) 256))
+  (def md-render-html ((blocks (list MdBlock))) -> (res/Result str str) (render-html-sized blocks (md-default-opts) 256))
 
   ;; Parses and renders Markdown source directly to XSS-safe HTML under explicit options.
   (def md-to-html-opts ((src str) (opts MdOpts)) -> (res/Result str str)
-    (catch-return
-      (let* ((vopts (validate-opts opts))
-             (mb (mdopts-max-bytes vopts))
-             (md (mdopts-max-depth vopts))
-             (cap (mdopts-max-output-bytes vopts)))
-        (if (fx> (len src) mb)
-          (fail "input exceeds max-bytes")
-          (let* ((norm (normalize-input src))
-                 (lines (split-lines norm))
-                 (p1 (parse-blocks-range lines 0 (lb-len lines) 0 md (map) 0 nil 0 nil))
-                 (est (fx+ (fx+ (len src) (fxshr (len src) 1)) (fxshr (len src) 2)))
-                 (hint (if (fx> est 4194304) 4194304 est))
-                 (sz
-                   (cond
-                     ((fx> hint cap) cap)
-                     ((fx< hint 64) 64)
-                     (t hint))))
-            (if (mdopts-heading-ids vopts)
-              (let* ((blocks (resolve-blocks (at p1 0) (at p1 1) 0 md nil))
-                     (ann (annotate-hblocks blocks (map) 0 md nil))
-                     ((sb !strbuf) (render-hblocks (at ann 0) (strbuf-new sz) vopts 0 nil)))
-                (res/Ok (strbuf-to-str sb)))
-              (let (((sb !strbuf) (render-raw-blocks (at p1 0) (at p1 1) (strbuf-new sz) vopts 0 nil)))
-                (res/Ok (strbuf-to-str sb)))))))))
+    (match (validate-opts opts)
+      ((res/Err e) (res/Err e))
+      ((res/Ok vopts)
+       (if (fx> (len src) (mdopts-max-bytes vopts))
+         (res/Err "markdown: input exceeds max-bytes")
+         (bind (norm ok) (normalize-input-local src)
+           (if (not ok) (md-err 1)
+             (let ((lines (split-lines norm)) (md (mdopts-max-depth vopts)) (cap (mdopts-max-output-bytes vopts)))
+               (bind (raws refs tc _l _t) (parse-blocks-range lines 0 (lb-len lines) 0 md (map) 0 nil 0 nil)
+                 (cond
+                   ((fx< tc 0) (md-err (fx- 0 tc)))
+                   ((null raws) (res/Ok ""))
+                   (t
+                    (let* ((est (fx+ (fx+ (len src) (fxshr (len src) 1)) (fxshr (len src) 2)))
+                           (hint (if (fx> est 4194304) 4194304 est))
+                           (sz (cond ((fx> hint cap) cap) ((fx< hint 64) 64) (t hint))))
+                      (if (mdopts-heading-ids vopts)
+                        (bind (araws _used aerr) (annotate-raw-blocks raws refs (map) 0 md nil)
+                          (if (fx= aerr 0)
+                            (let (((sb !strbuf) (render-raw-blocks araws refs (strbuf-new sz) vopts 0 nil)))
+                              (if (fx= (strbuf-len sb) 0)
+                                (bind (_b err1) (resolve-blocks raws refs 0 md nil) (md-err (if (fx> err1 0) err1 1)))
+                                (finish-html-sb sb)))
+                            (bind (blocks err1) (resolve-blocks raws refs 0 md nil)
+                              (if (fx> err1 0) (md-err err1)
+                                (bind (hbs _u2 err2) (annotate-hblocks blocks (map) 0 md nil)
+                                  (if (fx> err2 0) (md-err err2)
+                                    (finish-html-sb (render-hblocks hbs (strbuf-new sz) vopts 0 nil))))))))
+                        (finish-html-sb (render-raw-blocks raws refs (strbuf-new sz) vopts 0 nil))))))))))))))
 
   ;; Parses and renders Markdown source directly to XSS-safe HTML with default safe options.
-  (def md-to-html ((src str)) -> (res/Result str str)
-    (md-to-html-opts src (md-default-opts))))
+  (def md-to-html ((src str)) -> (res/Result str str) (md-to-html-opts src (md-default-opts))))
