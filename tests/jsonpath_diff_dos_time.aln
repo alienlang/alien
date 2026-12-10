@@ -130,6 +130,13 @@
       (check-faster "int2arr65536" (one zero) (one (jp/jval-array (copies ten 65536 nil))) 1
                     (one (jp/jval-array (copies ten 65536 nil)))))))
 
+;; Two-element arrays whose second object has the first one's member count but not its names, nested d levels deep
+;; (a sibling key hint misses at the last name, so re-interning the members already seen tripled the work per level).
+(def- hint-miss ((d i64)) -> jp/JVal
+  (if (fx<= d 0) (jp/JInt 0)
+    (let ((x (hint-miss (fx- d 1))))
+      (jp/jval-array (list (jp/JObj (put (map "a" x) "b" (jp/JInt 0))) (jp/JObj (put (map "a" x) "c" (jp/JInt 0))))))))
+
 ;; Runs the diff timings and prints JPATH_DIFF_DOS_OK with the measured times.
 (def main () -> str !io
   (let* ((zero (jp/JInt 0))
@@ -140,5 +147,6 @@
               (check "renames50k" (same-obj "a" 50000 zero (map)) (same-obj "b" 50000 zero (map)) 50000 2000000)
               (check "chain1000" (chain 1000 pa) (chain 1000 pb) 1 1000000)
               (check "alt500" (alt 500 pa) (alt 500 pb) 1 1000000)
+              (check "hintmiss16" (hint-miss 16) (hint-miss 16) 0 1000000)
               (check-wide))))
     (if (equal (cdr r) "") (cat "JPATH_DIFF_DOS_OK best_us:" (car r)) (cdr r))))
