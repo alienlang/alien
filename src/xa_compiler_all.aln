@@ -258937,12 +258937,25 @@ gG U2 ^ !gG0 xA8w
                                                        (xa-be-wasm-num-ty-p (nth k fts)))))))))))))
           (xa-be-wasm-nm-insts insts (fx+ i 1) n nvp1 km agm (if is-n (put nm dn t) nm)))))))
 
-;; Compute dominating ADT variant maps `ag-eff` (map bn -> map var -> ftypes) via forward must-analysis.
-(def- xa-be-wasm-ag-inter (ks m2 acc)
+;; True when every key in `ks` maps to an `equal` value in `m1` and `m2` (value-aware map equality for ADT fact maps).
+(def- xa-be-wasm-ag-map-vals-eq-p (ks m1 m2)
+  (cond
+    ((null ks) t)
+    ((equal (get m1 (car ks)) (get m2 (car ks)))
+     (xa-be-wasm-ag-map-vals-eq-p (cdr ks) m1 m2))
+    (t nil)))
+
+;; True when two ADT variant maps have identical keys and equal field-type lists.
+(def- xa-be-wasm-ag-map-eq-p (m1 m2)
+  (and (fx= (map-len m1) (map-len m2)) (xa-be-wasm-ag-map-vals-eq-p (map-keys m1) m1 m2)))
+
+;; Intersect two dominating ADT variant maps `m1` and `m2`, retaining a key ONLY when both agree on the exact field-type list.
+(def- xa-be-wasm-ag-inter (ks m1 m2 acc)
   (if (null ks)
     acc
-    (let* ((k (car ks)) (v2 (get m2 k)))
-      (xa-be-wasm-ag-inter (cdr ks) m2 (if (null v2) acc (put acc k v2))))))
+    (let* ((k (car ks)) (v1 (get m1 k)) (v2 (get m2 k)))
+      (xa-be-wasm-ag-inter (cdr ks) m1 m2
+        (if (and (not (null v2)) (equal v1 v2)) (put acc k v1) acc)))))
 
 ;; Intersect predecessor ADT maps across `preds` in `eff` (missing entry = `'top`).
 (def- xa-be-wasm-ag-pred-inter (preds eff acc)
@@ -258952,7 +258965,7 @@ gG U2 ^ !gG0 xA8w
       (cond
         ((null pv) (xa-be-wasm-ag-pred-inter (cdr preds) eff acc))
         ((eq acc 'top) (xa-be-wasm-ag-pred-inter (cdr preds) eff pv))
-        (t (xa-be-wasm-ag-pred-inter (cdr preds) eff (xa-be-wasm-ag-inter (map-keys acc) pv (map))))))))
+        (t (xa-be-wasm-ag-pred-inter (cdr preds) eff (xa-be-wasm-ag-inter (map-keys acc) acc pv (map))))))))
 
 ;; One forward pass for per-block dominating ADT variant maps.
 (def- xa-be-wasm-ag-pass (blks bi nb entry reach rpreds ag eff changed)
@@ -258967,7 +258980,7 @@ gG U2 ^ !gG0 xA8w
             (let* ((gv (get ag bn))
                    (nxt (if (null gv) inter (put inter (car gv) (cdr gv))))
                    (old (get eff bn))
-                   (diff (or (null old) (not (xa-be-wasm-map-eq-p old nxt)))))
+                   (diff (or (null old) (not (xa-be-wasm-ag-map-eq-p old nxt)))))
               (xa-be-wasm-ag-pass blks (fx+ bi 1) nb entry reach rpreds ag
                 (if diff (put eff bn nxt) eff) (or changed diff)))))))))
 

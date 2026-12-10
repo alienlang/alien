@@ -1002,6 +1002,28 @@ class AlienDB private constructor(
                     "raw storage-pump/storage-report opcode $op disallowed in execRaw"
                 )
             }
+            if (op == 70 && request.size >= 30 &&
+                request[0] == 0x41.toByte() && request[1] == 0x44.toByte() &&
+                request[2] == 0x4D.toByte() && request[3] == 0x51.toByte() &&
+                request[16] == 7.toByte()
+            ) {
+                val cnt = (request[17].toInt() and 0xFF) or
+                    ((request[18].toInt() and 0xFF) shl 8) or
+                    ((request[19].toInt() and 0xFF) shl 16) or
+                    ((request[20].toInt() and 0xFF) shl 24)
+                if (cnt >= 1 && request[21] == 2.toByte()) {
+                    var act = 0L
+                    for (i in 0 until 8) {
+                        act = act or ((request[22 + i].toLong() and 0xFFL) shl (i * 8))
+                    }
+                    if (act == 1L || act == 2L) {
+                        throw AlienDBException(
+                            AlienDBStatus.BAD_ARG,
+                            "raw OP-MAINTAIN action $act disallowed in execRaw; use maintainCheckpoint()"
+                        )
+                    }
+                }
+            }
         }
         val outStatus = IntArray(1)
         val resp = AlienDBNative.nativeDbExecRaw(dbHandle, request, outStatus)
