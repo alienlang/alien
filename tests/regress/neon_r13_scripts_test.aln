@@ -1711,7 +1711,9 @@
          (_dr (write-file (cat repo "/docs/README.md")
                 (cat "# Docs\n\n"
                      "- [ML Guide](ML-GUIDE.md)\n"
-                     "- Landed across 5 modules in `lib/db_mobile/`.\n")))
+                     "- Landed across 5 modules in `lib/db_mobile/`.\n"
+                     "- Mobile (`lib/db_mobile/`, 4 pure `--caps none` modules).\n"
+                     "- Extensions + 6 `lib/db_mobile/` modules.\n")))
          (_rm (write-file (cat repo "/README.md")
                 (cat "# Repo\n\n"
                      "- Directories: `lib/ml/`, `lib/db_mobile/`\n"
@@ -1729,6 +1731,8 @@
                               (r13-contains e-bad "[SUBSYS-MOD-COUNT] README.md:5: stale `lib/os*.aln` module count '1' (live lib/ has 2)")
                               (r13-contains e-bad "[SUBSYS-MOD-COUNT] README.md:6: stale `lib/ml/` module count '1000000000' (live lib/ has 3)")
                               (r13-contains e-bad "[SUBSYS-MOD-COUNT] docs/README.md:4: stale `lib/db_mobile/` module count '5' (live lib/ has 2)")
+                              (r13-contains e-bad "[SUBSYS-MOD-COUNT] docs/README.md:5: stale `lib/db_mobile/` module count '4' (live lib/ has 2)")
+                              (r13-contains e-bad "[SUBSYS-MOD-COUNT] docs/README.md:6: stale `lib/db_mobile/` module count '6' (live lib/ has 2)")
                               (r13-contains e-bad "[SUBSYS-MOD-COUNT] docs/ML-GUIDE.md:3: stale `lib/ml/` module count '2' (live lib/ has 3)")
                               (r13-contains e-bad "[COMPILER-MOD-COUNT] AGENTS.md:3: stale compiler module count '4'")
                               (r13-contains e-bad "[COMPILER-MOD-COUNT] AGENTS.md:3: stale core compiler module count '3'"))
@@ -1738,7 +1742,8 @@
          (_dr2 (write-file (cat repo "/docs/README.md")
                  (cat "# Docs\n\n"
                       "- [ML Guide](ML-GUIDE.md)\n"
-                      "- Landed across **2** modules in `lib/db_mobile/`.\n")))
+                      "- Landed across **2** modules in `lib/db_mobile/`.\n"
+                      "- Mobile (`lib/db_mobile/`, 2 pure `--caps none` modules; 2 `lib/db_mobile/` modules; 3.5 `lib/db_mobile/` modules).\n")))
          (_rm2 (write-file (cat repo "/README.md")
                  (cat "# Repo\n\n"
                       "- Directories: `lib/ml/`, `lib/db_mobile/`\n"
@@ -2286,6 +2291,43 @@
                (cat (nth 1 r-fail) (nth 2 r-fail)))))
     t))
 
+;; Verify [BENCH-OUTPUT-COUNT] includes bench/audio_rt/gen_charts.aln sync-one outputs and guards 'all N managed outputs'.
+(def- test-sync-bench-output-audio-rt ((root str) (work str)) -> bool (!io !fs !exec)
+  (let* ((runner (cat root "/build/alien-run"))
+         (script (cat root "/tools/scripts/sync-doc-links.aln"))
+         (repo (cat work "/bench_audio_cnt_repo"))
+         (_mk (r13-exec (list "mkdir" "-p" (cat repo "/docs") (cat repo "/tools/scripts") (cat repo "/bench/audio_rt"))))
+         (_dr (write-file (cat repo "/docs/README.md") "# Docs\n\n- [Benchmarks](benchmarks.md)\n"))
+         (_ubd (write-file (cat repo "/tools/scripts/update-bench-docs.aln")
+                 ";;; (136 managed outputs total):\n"))
+         (_gen (write-file (cat repo "/tools/scripts/gen-recsys-svgs.aln")
+                 "(def- f () (bresp/emit-pair bdir \"p1\" a))\n"))
+         (_aud (write-file (cat repo "/bench/audio_rt/gen_charts.aln")
+                 ";; (sync-one \"commented\" s0 nil)\n(def- f () (let ((x \"(sync-one fake)\")) (list (sync-one p1 s1 nil) (sync-one p2 s2 nil))))\n"))
+         (_ag-bad (write-file (cat repo "/AGENTS.md") "# Agents\n\n`update-bench-docs.aln` manages 138 outputs.\n"))
+         (_bm-bad (write-file (cat repo "/docs/benchmarks.md") "# Benchmarks\n\nRefreshes all 138 managed outputs.\n"))
+         (r-bad (r13-exec (list runner script "--root" repo "--check")))
+         (e-bad (nth 2 r-bad))
+         (_0 (r13-assert (and (fx= (nth 0 r-bad) 1)
+                              (r13-contains e-bad "[BENCH-OUTPUT-COUNT] AGENTS.md:3: stale managed benchmark output count '138' (live bench scripts emit '140')")
+                              (r13-contains e-bad "[BENCH-OUTPUT-COUNT] docs/benchmarks.md:3: stale managed benchmark output count '138' (live bench scripts emit '140')"))
+               "sync-doc-links includes audio_rt gen_charts.aln outputs and guards 'all N managed outputs'"
+               (cat (nth 1 r-bad) e-bad)))
+         (_ag-ok (write-file (cat repo "/AGENTS.md") "# Agents\n\n`update-bench-docs.aln` manages 140 outputs.\n"))
+         (_bm-ok (write-file (cat repo "/docs/benchmarks.md") "# Benchmarks\n\nRefreshes all 140 managed outputs.\n"))
+         (r-ok (r13-exec (list runner script "--root" repo "--check")))
+         (_1 (r13-assert (fx= (nth 0 r-ok) 0)
+               "sync-doc-links passes when managed output counts include audio_rt charts"
+               (cat (nth 1 r-ok) (nth 2 r-ok))))
+         (_aud-bad (write-file (cat repo "/bench/audio_rt/gen_charts.aln")
+                     ";; (sync-one \"only-comment\" s0 nil)\n(def- f () \"(sync-one only-str)\")\n"))
+         (r-fail (r13-exec (list runner script "--root" repo "--check")))
+         (_2 (r13-assert (and (fx= (nth 0 r-fail) 1)
+                              (r13-contains (nth 2 r-fail) "[BENCH-OUTPUT-COUNT] bench/audio_rt/gen_charts.aln: failed to count"))
+               "sync-doc-links fails closed when bench/audio_rt/gen_charts.aln has zero live sync-one calls"
+               (cat (nth 1 r-fail) (nth 2 r-fail)))))
+    t))
+
 ;; Verify [BROWSER-BENCH-SYNC] checks AlienBrowser export, gate, assertion, and iOS Mach-O counts against results.json.
 (def test-sync-browser-bench-sync ((root str) (work str)) -> bool (!io !fs !exec !try)
   (let* ((repo (cat work "/browser-bench-sync-repo"))
@@ -2374,6 +2416,7 @@
                  (test-sync-code-home-leaks root work)
                  (test-sync-x64-opcode-max root work)
                  (test-sync-bench-output-count root work)
+                 (test-sync-bench-output-audio-rt root work)
                  (test-sync-browser-bench-sync root work)
                  (test-readme-icon-table root work)
                  (test-readme-icon-table-hardening root work)

@@ -2445,23 +2445,28 @@
 ;; Verifies managed benchmark output totals and A100/H100 chart counts against live bench scripts when present.
 (def- check-bench-output-counts ((root str)) -> StrList (!fs-ro !try)
   (let ((ur (read-non-symlink-under root "tools/scripts/update-bench-docs.aln" "script"))
-        (gr (read-non-symlink-under root "tools/scripts/gen-recsys-svgs.aln" "script")))
+        (gr (read-non-symlink-under root "tools/scripts/gen-recsys-svgs.aln" "script"))
+        (ar (read-non-symlink-under root "bench/audio_rt/gen_charts.aln" "script")))
     (cond
       ((or (eq (car ur) 'absent) (eq (car gr) 'absent)) nil)
       ((eq (car ur) 'err) (list (cdr ur)))
       ((eq (car gr) 'err) (list (cdr gr)))
+      ((eq (car ar) 'err) (list (cdr ar)))
       (t
        (let ((core-n (sde/sde-extract-bench-core-total (cdr ur)))
-             (ml-n (sde/sde-extract-recsys-svg-count (cdr gr))))
+             (ml-n (sde/sde-extract-recsys-svg-count (cdr gr)))
+             (audio-n (if (eq (car ar) 'absent) 0 (sde/sde-extract-audio-rt-svg-count (cdr ar)))))
          (cond
            ((fx< core-n 0)
             (list "[BENCH-OUTPUT-COUNT] tools/scripts/update-bench-docs.aln: failed to parse core managed output total"))
            ((fx< ml-n 0)
             (list "[BENCH-OUTPUT-COUNT] tools/scripts/gen-recsys-svgs.aln: failed to count live bresp/emit-pair SVG pairs"))
+           ((fx< audio-n 0)
+            (list "[BENCH-OUTPUT-COUNT] bench/audio_rt/gen_charts.aln: failed to count live sync-one SVG outputs"))
            (t
             (check-bench-output-docs-loop root
               (list "AGENTS.md" "README.md" "docs/benchmarks.md" "docs/cli-and-tooling.md")
-              (fx+ core-n ml-n) ml-n nil))))))))
+              (fx+ (fx+ core-n ml-n) audio-n) ml-n nil))))))))
 
 ;; Checks AlienBrowser benchmark metric parity across companion docs against bench/browser/results.json.
 (def- check-browser-bench-docs-loop ((root str) (rels StrList) (metrics (vec i64)) (errs-rev StrList)) -> StrList (!fs-ro !try)
