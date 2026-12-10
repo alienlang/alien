@@ -325,6 +325,53 @@ static void alien_insert_batch(AdmDbHandle *db, uint64_t log_seq, int64_t start_
     alien_exec(db, 65u, body, msg, resp, rcap, &cur);
 }
 
+static void alien_checkpoint(AdmDbHandle *db, int64_t ckpt_id, Buf *body, Buf *msg,
+                             uint8_t *resp, size_t rcap) {
+    body->len = 0u;
+    mv_list(body, 3u);
+    mv_int(body, 1); /* action 1 = ckpt-start */
+    mv_int(body, ckpt_id);
+    mv_int(body, INT64_C(256) * 1024 * 1024);
+
+    MvCur cur;
+    alien_exec(db, 70u, body, msg, resp, rcap, &cur);
+    uint32_t cnt = 0u;
+    const uint8_t *sname_p = NULL, *seg_p = NULL, *man_p = NULL;
+    size_t sname_n = 0u, seg_n = 0u, man_n = 0u;
+    int64_t target_slot = 0, man_gen = 0;
+    if (!mv_rd_list(&cur, &cnt) || cnt < 5u ||
+        !mv_rd_span(&cur, 5u, &sname_p, &sname_n) || sname_n == 0u || sname_n >= 64u ||
+        !mv_rd_span(&cur, 6u, &seg_p, &seg_n) ||
+        !mv_rd_int(&cur, &target_slot) || !mv_rd_int(&cur, &man_gen) ||
+        !mv_rd_span(&cur, 6u, &man_p, &man_n)) {
+        die("decode OP-MAINTAIN ckpt-start response");
+    }
+    char sname[64];
+    memcpy(sname, sname_p, sname_n);
+    sname[sname_n] = '\0';
+
+    AdmStoreHandle *dh = adm_db_store_handle(db);
+    if (adm_store_handle_write_file(dh, sname, 0u, seg_p, seg_n, true) != ADM_OK) {
+        die("adm_store_handle_write_file ckpt seg");
+    }
+    if (adm_store_handle_flush_file(dh, sname) != ADM_OK) {
+        die("adm_store_handle_flush_file ckpt seg");
+    }
+
+    body->len = 0u;
+    mv_list(body, 0u);
+    alien_exec(db, 67u, body, msg, resp, rcap, &cur); /* OP-WRITTEN */
+
+    if (adm_store_handle_write_manifest_slot(dh, (int)target_slot, man_p, man_n) != ADM_OK) {
+        die("adm_store_handle_write_manifest_slot ckpt");
+    }
+
+    body->len = 0u;
+    mv_list(body, 1u);
+    mv_int(body, man_gen);
+    alien_exec(db, 68u, body, msg, resp, rcap, &cur); /* OP-MANIFEST-PUBLISHED */
+}
+
 static void run_alien(const char *wdir) {
     char root[512];
     snprintf(root, sizeof(root), "%s/AlienDB-Mobile-v1", wdir);
@@ -495,7 +542,8 @@ static void run_alien(const char *wdir) {
     double bc_ms = (double)(now_ns() - t_bc0) / 1e6;
     double bc_rows_s = (double)BATCH_COMMIT_N / (bc_ms / 1000.0);
 
-    /* 5. Cold reopen from disk + verify final committed row PK=11100. */
+    /* 5. Checkpoint to ADRS v2 row segment (matching sqlite3_close WAL checkpoint), close, cold reopen + verify PK=11100. */
+    alien_checkpoint(db, 1, &body, &msg, resp, rcap);
     if (adm_db_close(db) != ADM_OK) die("adm_db_close");
     db = NULL;
 
