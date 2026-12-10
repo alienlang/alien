@@ -1326,7 +1326,7 @@
         ((or (fx< file-offset (ADME-LOG-HEADER-BYTES)) (not (u60-valid-p file-offset))) (res/Err (SealBadHeader)))
         ((not (log-op-valid-p opcode)) (res/Err (SealBadHeader)))
         ((fx> (fx+ ct-len (ADME-LOG-FRAME-OVERHEAD)) (ADME-MAX-LOG-FRAME-BYTES)) (res/Err (SealBadLength)))
-        ((fx> (fx+ file-offset (fx+ ct-len (ADME-LOG-FRAME-OVERHEAD))) (ADME-MAX-LOG-BYTES)) (res/Err (SealBadLength)))
+        ((fx> file-offset (fx- (ADME-MAX-LOG-BYTES) (fx+ ct-len (ADME-LOG-FRAME-OVERHEAD)))) (res/Err (SealBadLength)))
         (t (let* ((be (sealkeyring-backend kr))
                   (did (sealkeyring-db-id kr))
                   (k-log (funcall (sealbackend-hkdf-expand-32 be) (sealkeyring-prk-log kr)

@@ -655,8 +655,9 @@
          (oversize-sync (cat "ADME" (bytes-byte 1) (bytes-byte 3) (bytes-byte 1) (bytes-byte 1)
                              (bytes-u64 42) (fx-msg-salt-req)
                              (bytes-u32 (fx+ (sl/ADME-MAX-SYNC-PT-BYTES) 1)) (bytes-u32 0) (zeros 16))))
-    (and ;; LOW-2: seal-log-frame rejects frame crossing ADME-MAX-LOG-BYTES
+    (and ;; LOW-2 + Delta Audit: seal-log-frame rejects frame crossing ADME-MAX-LOG-BYTES (incl. U60-MAX wraparound!)
          (fx= (err-code (sl/seal-log-frame kr 2 (fx-log-salt) (fx- (sl/ADME-MAX-LOG-BYTES) 10) 11 1 "abc")) 9)
+         (fx= (err-code (sl/seal-log-frame kr 2 (fx-log-salt) 1152921504606846975 11 1 "hi")) 9)
          ;; LOW-4: scan-sealed-log rejects raw log > ADME-MAX-LOG-BYTES
          (fx= (err-code (sl/scan-sealed-log kr huge-log 2 (fx-log-salt) 11 10 12 -1 nil 16)) 9)
          ;; LOW-4: scan-sealed-log with cut >= first-lsn (cut=11 skips frame 11, keeps 12..13)
