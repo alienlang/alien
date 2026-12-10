@@ -95,6 +95,11 @@ function isAmlSource(src) {
 }
 
 function prefersDark() {
+  if (typeof document !== "undefined" && document.documentElement) {
+    const forced = document.documentElement.dataset && document.documentElement.dataset.theme;
+    if (forced === "dark") return true;
+    if (forced === "light") return false;
+  }
   return typeof window !== "undefined" && !!(window.matchMedia && window.matchMedia("(prefers-color-scheme: dark)").matches);
 }
 
@@ -201,104 +206,122 @@ function buildDemoWavBytes() {
 
 function themeColors() {
   return prefersDark()
-    ? { bg: "#101216", fg: "#e6e8eb", muted: "#9aa3ad", card: "#181b21", border: "#2d3139", accent: "#8ab4f8", btn: "#2f6fde" }
-    : { bg: "#ffffff", fg: "#1f2328", muted: "#59636e", card: "#f6f8fa", border: "#d8dee4", accent: "#0b57d0", btn: "#0b57d0" };
+    ? {
+        bg: "#071117", fg: "#e8faf6", muted: "#86b4ae", card: "#0d1e27", cardAlt: "#102632",
+        border: "#193644", accent: "#2dd4bf", btn: "#0f766e", btnBdr: "#5eead4",
+        heroGrad: "linear-gradient(135deg, #0a2a35, #0e4d50, #0c3547)", heroBdr: "#14b8a6",
+        heroSub: "#99f6e4", heroInputBg: "#050d12", heroInputFg: "#f0fdfa",
+        cTeal: "#2dd4bf", cGreen: "#34d399", cCyan: "#22d3ee", cAmber: "#fbbf24"
+      }
+    : {
+        bg: "#f4fbfa", fg: "#0c2026", muted: "#3f6368", card: "#ffffff", cardAlt: "#edf7f5",
+        border: "#c5dfd9", accent: "#0f766e", btn: "#0f766e", btnBdr: "#5eead4",
+        heroGrad: "linear-gradient(135deg, #0f766e, #0e7490, #115e59)", heroBdr: "#0d9488",
+        heroSub: "#ccfbf1", heroInputBg: "#ffffff", heroInputFg: "#0c2026",
+        cTeal: "#0f766e", cGreen: "#047857", cCyan: "#0e7490", cAmber: "#9a3412"
+      };
 }
 
 export function homeHtml() {
   const c = themeColors();
+  const demoTile = (href, name, note, strip) =>
+    `<a class="tile demo" style="border-left: 3px solid ${strip}" href="${href}"><b>${name}</b><span>${note}</span></a>`;
   const link = (href, name, note) =>
     `<a class="tile" href="${href}"><b>${name}</b><span>${note}</span></a>`;
   return `<!doctype html>
 <html lang="en">
 <head>
 <meta charset="utf-8">
-<title>New Tab</title>
+<title>AlienBrowser</title>
 <style>
 body { margin: 0; background: ${c.bg}; color: ${c.fg}; font-family: sans-serif; font-size: 16px; line-height: 1.5; }
-main { max-width: 760px; margin: 0 auto; padding: 48px 24px 64px; }
-h1 { font-size: 40px; line-height: 1.15; margin: 0 0 8px; font-weight: bold; }
-p.lead { color: ${c.muted}; font-size: 18px; margin: 0 0 24px; }
-h2 { font-size: 20px; margin: 28px 0 12px; }
-.grid { display: grid; grid-template-columns: repeat(auto-fit, minmax(200px, 1fr)); gap: 12px; }
-.grid4 { display: grid; grid-template-columns: repeat(4, 1fr); gap: 12px; }
-.grid4 .cell:nth-child(odd) { border: 2px solid ${c.border}; }
-.v13-tag::before { content: "[V13] "; }
-.v13-stage { position: relative; padding: 14px 16px; background: ${c.card}; border: 1px solid ${c.border}; border-radius: 10px; margin: 14px 0; }
-.v13-abs { position: absolute; top: 8px; right: 12px; z-index: 5; background: #1a7f37; color: #ffffff; padding: 3px 10px; border-radius: 8px; font-size: 12px; font-weight: bold; }
-.v13-ul { text-decoration: underline; }
-.v13-del { text-decoration: line-through; color: ${c.muted}; }
-textarea { width: 100%; padding: 8px 10px; border: 1px solid ${c.border}; border-radius: 8px; background: ${c.bg}; color: ${c.fg}; font-family: monospace; font-size: 14px; }
+main { max-width: 780px; margin: 0 auto; padding: 28px 24px 56px; }
+.hero { background: ${c.heroGrad}; border: 1px solid ${c.heroBdr}; border-radius: 14px; padding: 24px 24px 22px; margin-bottom: 18px; }
+.kicker { display: inline-block; font-family: monospace; font-size: 12px; font-weight: bold; color: #ccfbf1; background: #072630; border: 1px solid #2dd4bf; border-radius: 999px; padding: 3px 10px; margin-bottom: 10px; }
+.hero h1 { font-size: 34px; line-height: 1.15; margin: 0 0 8px; font-weight: bold; color: #ffffff; }
+.hero p.lead { color: ${c.heroSub}; font-size: 16px; margin: 0 0 18px; }
+.search { margin: 0; }
+.search input, .search select { padding: 10px 12px; border: 1px solid #2dd4bf; border-radius: 10px; background: ${c.heroInputBg}; color: ${c.heroInputFg}; font-size: 15px; margin-right: 8px; }
+.search input { width: 320px; }
+.search select { width: 150px; }
+.search button { background: ${c.btn}; color: #ffffff; border: 1px solid ${c.btnBdr}; border-radius: 10px; padding: 10px 20px; font-size: 15px; font-weight: bold; }
+.stats { display: grid; grid-template-columns: repeat(4, 1fr); gap: 10px; margin: 0 0 24px; }
+.stat { padding: 12px 14px; background: ${c.card}; border: 1px solid ${c.border}; border-radius: 10px; }
+.stat b { display: block; font-family: monospace; font-size: 18px; color: ${c.fg}; margin-bottom: 2px; }
+.stat span { display: block; font-size: 12px; color: ${c.muted}; }
+h2 { font-size: 15px; text-transform: uppercase; letter-spacing: 0.8px; color: ${c.muted}; margin: 24px 0 10px; font-family: monospace; }
+.grid2 { display: grid; grid-template-columns: repeat(2, 1fr); gap: 12px; }
+.grid { display: grid; grid-template-columns: repeat(auto-fit, minmax(210px, 1fr)); gap: 12px; }
+.grid4 { display: grid; grid-template-columns: repeat(4, 1fr); gap: 10px; }
 .tile { display: block; padding: 14px 16px; background: ${c.card}; border: 1px solid ${c.border}; border-radius: 10px; color: ${c.fg}; text-decoration: none; }
-.tile b { display: block; color: ${c.accent}; font-size: 16px; }
-.tile span { display: block; color: ${c.muted}; font-size: 14px; }
-.card { padding: 16px; background: ${c.card}; border: 1px solid ${c.border}; border-radius: 10px; }
-details { padding: 14px 16px; background: ${c.card}; border: 1px solid ${c.border}; border-radius: 10px; margin: 16px 0; }
-summary { font-weight: bold; color: ${c.accent}; cursor: pointer; }
-button { background: ${c.btn}; color: #ffffff; border: 0; border-radius: 8px; padding: 10px 18px; font-size: 16px; }
-.count { font-size: 28px; font-weight: bold; font-family: monospace; }
-.cell { padding: 14px; border-radius: 8px; color: #ffffff; text-align: center; font-weight: bold; }
-.search { margin: 0 0 12px; }
-.search input, .search select { padding: 10px 12px; border: 1px solid ${c.border}; border-radius: 8px; background: ${c.bg}; color: ${c.fg}; font-size: 16px; }
-.search input { width: 220px; }
-.badges { margin: 8px 0 0; color: ${c.muted}; font-size: 14px; }
-code { font-family: monospace; font-size: 14px; }
-footer { color: ${c.muted}; font-size: 13px; margin-top: 40px; }
+.tile b { display: block; color: ${c.accent}; font-size: 15px; margin-bottom: 3px; }
+.tile span { display: block; color: ${c.muted}; font-size: 13px; }
+.cell { padding: 13px 10px; border-radius: 10px; color: #ffffff; text-align: center; font-weight: bold; font-family: monospace; font-size: 14px; }
+details { padding: 14px 16px; background: ${c.card}; border: 1px solid ${c.border}; border-radius: 10px; margin: 18px 0 0; }
+summary { font-weight: bold; color: ${c.accent}; cursor: pointer; font-size: 15px; }
+.lab-stage { position: relative; padding: 14px 16px; background: ${c.cardAlt}; border: 1px solid ${c.border}; border-radius: 10px; margin: 12px 0 0; }
+.lab-badge { position: absolute; top: 10px; right: 12px; z-index: 5; background: #0f766e; color: #ffffff; padding: 3px 10px; border-radius: 999px; font-size: 12px; font-weight: bold; font-family: monospace; }
+textarea { width: 100%; padding: 8px 10px; border: 1px solid ${c.border}; border-radius: 8px; background: ${c.bg}; color: ${c.fg}; font-family: monospace; font-size: 13px; margin-top: 6px; }
+code { font-family: monospace; font-size: 13px; color: ${c.accent}; }
+footer { color: ${c.muted}; font-size: 13px; margin-top: 28px; text-align: center; }
 </style>
 </head>
 <body>
 <main>
-<h1>AlienBrowser V16</h1>
-<p class="lead">OS-integrated browser engine compiled to Sub-512 KiB 3-Tier Lazy WebAssembly (0 imports, universal Safari/Chrome/Firefox): cold boot loads only <code>alien_browser_web.wasm</code> (510 KiB gz9, zero JS VM, zero media codecs, zero PNG/Unicode/AML bloat), loading <code>alien_browser_js.wasm</code>, <code>alien_browser_media.wasm</code>, AlienFS OPFS A/B persistence, and opt-in Reader AI strictly on demand.</p>
-<div style="background:linear-gradient(90deg, #0b5fff, #6d28d9, #1a7f37);color:#ffffff;padding:12px 16px;border-radius:10px;box-shadow:0 4px 12px rgba(0,0,0,0.22);margin:10px 0 14px"><b>CSS V16 Live 2D Grid + Gradients + Box-Shadow + Exact Straight-Alpha Compositing</b></div>
+<div class="hero">
+<div class="kicker">(( )) ALIEN BROWSER</div>
+<h1>Native speed, verified by math.</h1>
+<p class="lead">Memory-safe HTML5, CSS4, and JS engine compiled to sub-512 KiB zero-import WebAssembly.</p>
 <form class="search" action="https://lite.duckduckgo.com/lite/">
-<input name="q" id="home-q" placeholder="Search the web (tap to type)">
+<input name="q" id="home-q" placeholder="Search the web or enter any URL">
 <select name="kl" id="home-preset">
-<option value="">Quick jump: Web</option>
+<option value="">Web Search</option>
 <option value="us-en">DuckDuckGo US</option>
-<option value="wt-wt">Global No-Region</option>
+<option value="wt-wt">Global</option>
 </select>
 <button type="submit">Search</button>
 </form>
-<div style="background:#1a7f37;color:#ffffff;padding:7px 14px;border-radius:10px;font-weight:bold;font-size:13px;margin:10px 0 8px">510 KiB Cold Wasm32 &middot; 0 Imports &middot; 683 Lean 4 Proofs &middot; 1,185 Security Checks &middot; 12M Fuzz</div>
-<p class="badges">New in V16: Sub-512 KiB Cold Wasm32 &middot; 2D CSS Grid + Inner Scroll + Sticky + Transforms + Isolated Filters &middot; Async Promise JS-DOM + CAP_CANVAS 2D &middot; Live Web Audio &middot; 3.3x Faster Cold TTFR than Safari/WebKit on Apple Silicon</p>
-<details>
-<summary>AlienOS V16 Architecture (ANET-v2 + AlienFS A/B + 683 Lean 4 Proofs)</summary>
-<p>20 isolated microkernel domains, 60-object / 218-cap ANET-v2 capability manifest, AOSN1 network backend #3 with CSP connect-src + BYOB safe fetch, AOSD1 tab SUB surface confinement, 1,185 security assertions, 683 public (704 total) Lean 4.36.0 0-sorry proofs, 12.0M fuzz trials, UTF-8 Pike VM RegExp, Async JS-DOM + CAP_CANVAS 2D with irreversible cross-origin tainting, AlienFS AOSOPFS1 crash-atomic A/B CRC32C persistence, live Web Audio PCM playback, and sub-512 KiB 3-tier zero-import lazy Wasm32.</p>
-</details>
-<div class="v13-stage">
-<div class="v13-abs">z-index: 5</div>
-<p class="v13-tag"><b>Pure CSS V16 Gauges, Math &amp; Layering</b> (<span class="v13-ul">underlined</span>, <span class="v13-del">deprecated</span>)</p>
-<p>Diet Progress: <progress value="98" max="100"></progress> &nbsp; Shield Health: <meter value="99" min="0" max="100" low="30" high="70" optimum="98"></meter></p>
-<p>Press <code>Tab</code> to cycle focus onto the multi-line <code>&lt;textarea&gt;</code> below and type with zero JS loaded:</p>
-<textarea id="v13-notes" name="notes">AlienBrowser V16 script-free start page (510 KiB cold Wasm32, 0 KB JS/Media Wasm loaded).</textarea>
 </div>
-<h2>V16 Demos (Lazy JS &amp; Lazy Media Wasm32)</h2>
-<div class="grid">
-${link("aml://html-js-demo", "V15 Lazy JS-DOM Demo", "Live Realm, UTF-8 Pike RegExp, fetch(), Promise, Map/Set, insertBefore")}
-${link("about:pdf", "Zero-Cap PDF Viewer", "Lazy alien_browser_media.wasm PDF viewer")}
-${link("about:audio", "Pure-Alien WAV Player", "440 Hz C-major WAV decoded in Wasm PCM")}
-${link("aml://aml-demo", "AML Tier-1 Demo", "Pure S-expression reactive page")}
+<div class="stats">
+<div class="stat" style="border-left: 3px solid ${c.cTeal}"><b>507 KiB</b><span>Cold Wasm32</span></div>
+<div class="stat" style="border-left: 3px solid ${c.cGreen}"><b>0 Imports</b><span>Zero-Cap Sandbox</span></div>
+<div class="stat" style="border-left: 3px solid ${c.cCyan}"><b>683 Proofs</b><span>Lean 4 Verified</span></div>
+<div class="stat" style="border-left: 3px solid ${c.cAmber}"><b>3.3x Faster</b><span>Cold TTFR</span></div>
 </div>
-<h2>Visit the web</h2>
+<h2>Interactive Demos</h2>
+<div class="grid2">
+${demoTile("aml://html-js-demo", "Interactive JS-DOM", "Lazy JS engine, Promise, RegExp, live DOM updates", c.cTeal)}
+${demoTile("aml://aml-demo", "Native AML Reactive", "Pure S-expression UI with zero ambient authority", c.cGreen)}
+${demoTile("about:audio", "Zero-Trust Audio", "Pure-Alien WAV PCM decoding inside Wasm32", c.cCyan)}
+${demoTile("about:pdf", "Zero-Cap PDF Viewer", "Lazy media codec parsing untrusted PDFs safely", c.cAmber)}
+</div>
+<h2>Explore the Web</h2>
 <div class="grid">
-${link("https://example.com/", "example.com", "The classic reserved domain")}
+${link("https://example.com/", "example.com", "Classic minimal web standard")}
 ${link("http://info.cern.ch/hypertext/WWW/TheProject.html", "info.cern.ch", "The first website (1991)")}
-${link("https://en.wikipedia.org/wiki/WebAssembly", "Wikipedia: WebAssembly", "Direct Wikipedia REST HTML5")}
+${link("https://en.wikipedia.org/wiki/WebAssembly", "Wikipedia: WebAssembly", "Direct REST HTML5 article")}
+${link("https://news.ycombinator.com/", "Hacker News", "Fast classic table layout")}
+${link("https://text.npr.org/", "text.npr.org", "Clean text-first news edition")}
 ${link("https://httpbin.org/html", "httpbin.org/html", "Direct CORS HTML5 page")}
-${link("https://news.ycombinator.com/", "Hacker News", "Classic table layout")}
-${link("https://text.npr.org/", "text.npr.org", "NPR text edition")}
-${link("https://en.wikipedia.org/wiki/Cat", "Wikipedia: Cat", "Real photos decoded into Wasm")}
-${link("https://lite.duckduckgo.com/lite/?q=webassembly", "DuckDuckGo Lite", "Live search form")}
 </div>
-<h2>CSS Grid (:nth-child)</h2>
+<h2>Rendering Pipeline</h2>
 <div class="grid4">
-<div class="cell" style="background: #0b57d0">Parse</div>
-<div class="cell" style="background: #1a7f37">Style</div>
-<div class="cell" style="background: #8250df">Layout</div>
-<div class="cell" style="background: #cf222e">Paint</div>
+<div class="cell" style="background: #0f766e">Parse</div>
+<div class="cell" style="background: #0e7490">Style</div>
+<div class="cell" style="background: #1d4ed8">Layout</div>
+<div class="cell" style="background: #6d28d9">Paint</div>
 </div>
-<footer>Type any address above, drag-and-drop a <code>.pdf</code>, or open <code>&lt;/&gt;</code> to edit this page live.</footer>
+<details>
+<summary>Engine Architecture &amp; Live Controls</summary>
+<p>Capability-isolated microkernel tabs with <code>683</code> public Lean 4.36.0 proofs, <code>1,185</code> security checks, <code>12M</code> fuzz trials, crash-atomic AlienFS OPFS A/B persistence, and 3-tier lazy WebAssembly (cold boot loads only <code>alien_browser_web.wasm</code> with zero JS or media codecs).</p>
+<div class="lab-stage">
+<div class="lab-badge">Verified</div>
+<p><b>Pure CSS Controls</b> (no scripts loaded)</p>
+<p>Cold Diet: <progress value="98" max="100"></progress> &nbsp; Shield: <meter value="99" min="0" max="100" low="30" high="70" optimum="98"></meter></p>
+<textarea id="v13-notes" name="notes">AlienBrowser script-free start page (507 KiB cold Wasm32, 0 KB JS/Media Wasm loaded).</textarea>
+</div>
+</details>
+<footer>Type any address above, drag-and-drop a <code>.pdf</code>, or open <code>&lt;/&gt;</code> to edit live.</footer>
 </main>
 </body>
 </html>`;
@@ -310,24 +333,24 @@ function audioDemoHtml() {
 <html lang="en">
 <head>
 <meta charset="utf-8">
-<title>Pure-Alien WAV Audio Player</title>
+<title>Zero-Trust WAV Audio</title>
 <style>
 body { margin: 0; padding: 48px 24px; background: ${c.bg}; color: ${c.fg}; font-family: sans-serif; font-size: 16px; line-height: 1.55; }
 main { max-width: 680px; margin: 0 auto; }
 h1 { font-size: 32px; margin: 0 0 12px; }
 p { color: ${c.muted}; }
-.card { padding: 16px; background: ${c.card}; border: 1px solid ${c.border}; border-radius: 10px; margin: 16px 0; }
-code { font-family: monospace; font-size: 14px; color: ${c.fg}; }
+.card { padding: 16px; background: ${c.card}; border: 1px solid ${c.border}; border-left: 3px solid ${c.accent}; border-radius: 10px; margin: 16px 0; }
+code { font-family: monospace; font-size: 14px; color: ${c.accent}; }
 a { color: ${c.accent}; }
 </style>
 </head>
 <body>
 <main>
-<h1>Pure-Alien WAV PCM Player</h1>
-<p>The synthesized 440 Hz + C-major chord WAV buffer below was decoded strictly inside <code>alien_browser.wasm</code> via <code>browser_web_decode_audio_wav_json</code> and <code>browser_web_decode_audio_wav_pcm</code> with zero browser codec parsing.</p>
+<h1>Zero-Trust WAV PCM Player</h1>
+<p>The synthesized 440 Hz + C-major chord WAV buffer below is decoded strictly inside <code>alien_browser_media.wasm</code> with zero browser codec parsing.</p>
 <div class="card">
-<p><b>Zero-Trust Audio Pipeline:</b> Untrusted WAV bytes -&gt; Lean-verified <code>sec-audio-pcm-ok</code> bounds (&lt;= 8 MiB, 8-96 kHz, 1-2 ch, &lt;= 4.8M frames) -&gt; contiguous s16le PCM -&gt; minimal WebAudio <code>AudioBufferSourceNode</code>.</p>
-<p>Use the compact player pill at the bottom of the viewport to play or pause the decoded PCM stream.</p>
+<p><b>Verified Audio Pipeline:</b> Untrusted WAV bytes -&gt; Lean-verified bounds (&lt;= 8 MiB, 8-96 kHz, 1-2 ch, &lt;= 4.8M frames) -&gt; contiguous s16le PCM -&gt; minimal WebAudio playback.</p>
+<p>Use the player pill at the bottom of the viewport to play or pause the decoded stream.</p>
 </div>
 <p><a href="aml://home">Back to Home</a> &middot; <a href="about:pdf">Try Zero-Cap PDF Viewer</a></p>
 </main>
@@ -340,33 +363,40 @@ function htmlJsDemo() {
   return `<!doctype html>
 <html>
 <head>
-<title>V13 Lazy JS-DOM Demo</title>
+<title>Interactive JS-DOM Demo</title>
 <style>
-body { margin: 0; padding: 32px 24px; background: ${c.bg}; color: ${c.fg}; font-family: sans-serif; font-size: 16px; line-height: 1.5; }
-h1 { font-size: 32px; margin: 0 0 12px; }
-.row { display: flex; gap: 10px; margin: 16px 0; }
-button { background: ${c.btn}; color: #ffffff; border: 0; border-radius: 8px; padding: 10px 16px; font-size: 16px; }
-#out { padding: 16px; border: 1px solid ${c.border}; border-radius: 10px; background: ${c.card}; font-family: monospace; }
-.chip { display: inline-block; padding: 4px 10px; margin: 4px; border-radius: 6px; border: 1px solid ${c.border}; }
-.active { background: #1a7f37; color: #ffffff; }
+body { margin: 0; padding: 36px 24px; background: ${c.bg}; color: ${c.fg}; font-family: sans-serif; font-size: 16px; line-height: 1.5; }
+main { max-width: 700px; margin: 0 auto; }
+h1 { font-size: 32px; margin: 0 0 10px; }
+p { color: ${c.muted}; }
+.row { display: flex; gap: 10px; flex-wrap: wrap; margin: 18px 0; }
+button { background: ${c.btn}; color: #ffffff; border: 1px solid ${c.btnBdr}; border-radius: 10px; padding: 10px 16px; font-size: 15px; font-weight: bold; }
+#out { padding: 16px; border: 1px solid ${c.border}; border-left: 3px solid ${c.accent}; border-radius: 10px; background: ${c.card}; font-family: monospace; color: ${c.fg}; }
+.chips { display: grid; grid-template-columns: repeat(4, 1fr); gap: 8px; margin: 14px 0; }
+.chip { display: block; padding: 6px 10px; text-align: center; border-radius: 999px; border: 1px solid ${c.border}; background: ${c.card}; font-family: monospace; font-size: 13px; color: ${c.accent}; }
+.active { background: #0f766e; color: #ffffff; border-color: #2dd4bf; }
+code { font-family: monospace; color: ${c.accent}; }
+a { color: ${c.accent}; }
 </style>
 </head>
 <body>
-<h1>V13 Lazy JS-DOM Demo</h1>
-<p>This page triggers lazy <code>alien_browser_js.wasm</code> (0 imports) and showcases <code>classList</code>, <code>dataset</code>, <code>querySelectorAll</code>, <code>JSON.parse/stringify</code>, <code>setTimeout</code>, and CSP-gated <code>fetch()</code>.</p>
+<main>
+<h1>Interactive JS-DOM Demo</h1>
+<p>Triggers lazy <code>alien_browser_js.wasm</code> (0 imports) on demand for <code>classList</code>, <code>dataset</code>, <code>querySelectorAll</code>, <code>JSON</code>, <code>setTimeout</code>, and CSP-gated <code>fetch()</code>.</p>
 <div class="row">
 <button id="a">Toggle classList + dataset</button>
-<button id="b">Count querySelectorAll(.chip)</button>
+<button id="b">Count .chip elements</button>
 <button id="c">Reset</button>
 </div>
-<div id="out" data-clicks="0">Booting lazy JS-DOM V13...</div>
-<div><span class="chip">classList</span><span class="chip">dataset</span><span class="chip">setTimeout</span><span class="chip">fetch()</span></div>
-<p><a href="aml://home">Back to the start page</a></p>
+<div id="out" data-clicks="0">Booting lazy JS-DOM engine...</div>
+<div class="chips"><div class="chip">classList</div><div class="chip">dataset</div><div class="chip">setTimeout</div><div class="chip">fetch()</div></div>
+<p><a href="aml://home">Back to Home</a></p>
+</main>
 <script>
 var n = 0;
 var out = document.getElementById("out");
 setTimeout(function() {
-  var cfg = JSON.parse('{"tier":"3-tier-lazy","admc":"v1"}');
+  var cfg = JSON.parse('{"tier":"3-tier-lazy","sandbox":"0-imports"}');
   out.textContent = "Ready: " + JSON.stringify(cfg);
 }, 0);
 document.getElementById("a").addEventListener("click", function() {
@@ -374,7 +404,7 @@ document.getElementById("a").addEventListener("click", function() {
   out.classList.toggle("active");
   out.dataset.clicks = String(n);
   out.textContent = "clicks=" + out.dataset.clicks + " active=" + out.classList.contains("active");
-  console.log("v13 toggle n=" + n);
+  console.log("js-dom toggle n=" + n);
 });
 document.getElementById("b").addEventListener("click", function() {
   var chips = document.querySelectorAll(".chip");
@@ -386,23 +416,25 @@ document.getElementById("c").addEventListener("click", function() {
   out.dataset.clicks = "0";
   out.textContent = "Reset complete";
 });
-console.log("v13-html-js-demo ready");
+console.log("html-js-demo ready");
 </script>
 </body>
 </html>`;
 }
 
-const AML_DEMO = `(aml 1
+function amlDemoSrc() {
+  const c = themeColors();
+  return `(aml 1
   (head
-    (title "AML demo")
+    (title "AML Reactive Demo")
     (caps none)
     (theme
-      (token bg #0e1116)
-      (token card #161b22)
-      (token fg #e6edf3)
-      (style root (bg @bg) (fg @fg) (pad 20px) (gap 12px))
-      (style tile (bg @card) (fg @fg) (pad 14px) (radius 8px) (border 1px #30363d))
-      (style btn (bg #238636) (fg #ffffff) (pad 10px) (radius 6px))))
+      (token bg ${c.bg})
+      (token card ${c.card})
+      (token fg ${c.fg})
+      (style root (bg @bg) (fg @fg) (pad 24px) (gap 14px))
+      (style tile (bg @card) (fg @fg) (pad 16px) (radius 10px) (border 1px ${c.border}))
+      (style btn (bg ${c.btn}) (fg #ffffff) (pad 10px) (radius 8px))))
   (state (clicks i64 0))
   (update (on (Inc) (set clicks (+ clicks 1))))
   (view
@@ -411,14 +443,15 @@ const AML_DEMO = `(aml 1
       (p "Pure S-expressions, formally audited, zero ambient authority.")
       (btn :style btn :on-tap (Inc) "Click +1")
       (grid :cols (auto-fit 240px) :gap 12px
-        (box :style tile (h2 "Tier 1") (p "Zero network, zero storage, zero auto-fetch."))
-        (box :style tile (h2 "Reactive") (p (bind-text (cat "Clicks: " (int->str clicks)))))))))`;
+        (box :style tile (h2 "Tier 1 Sandbox") (p "Zero network, zero storage, zero auto-fetch."))
+        (box :style tile (h2 "Reactive State") (p (bind-text (cat "Clicks: " (int->str clicks)))))))))`;
+}
 
 function builtinPage(url) {
   const key = url.replace(/^aml:\/\//, "").replace(/\/+$/, "");
   if (key === "" || key === "home" || key === "newtab") return { kind: "html", src: homeHtml() };
   if (key === "html-js-demo") return { kind: "html", src: htmlJsDemo() };
-  if (key === "aml-demo" || key === "dashboard") return { kind: "aml", src: AML_DEMO };
+  if (key === "aml-demo" || key === "dashboard") return { kind: "aml", src: amlDemoSrc() };
   return null;
 }
 
@@ -429,19 +462,21 @@ function errorPage(url, heading, detail, code) {
   return `<!doctype html><html><head><title>${escapeHtml(heading)}</title><style>
 body { margin: 0; padding: 72px 28px; background: ${c.bg}; color: ${c.fg}; font-family: sans-serif; font-size: 16px; line-height: 1.55; }
 main { max-width: 600px; margin: 0 auto; }
+.card { padding: 20px; background: ${c.card}; border: 1px solid ${c.border}; border-left: 3px solid ${c.accent}; border-radius: 12px; }
 h1 { font-size: 28px; margin: 0 0 12px; }
 p { color: ${c.muted}; }
-code { font-family: monospace; font-size: 14px; color: ${c.fg}; background: ${c.card}; border: 1px solid ${c.border}; padding: 2px 6px; border-radius: 5px; }
-a.btn { display: block; max-width: 150px; text-align: center; margin-top: 14px; background: ${c.btn}; color: #ffffff; padding: 10px 18px; border-radius: 8px; text-decoration: none; font-weight: bold; }
-</style></head><body><main>
+code { font-family: monospace; font-size: 14px; color: ${c.accent}; background: ${c.cardAlt}; border: 1px solid ${c.border}; padding: 2px 6px; border-radius: 5px; }
+a { color: ${c.accent}; }
+a.btn { display: block; max-width: 150px; text-align: center; margin-top: 14px; background: ${c.btn}; color: #ffffff; padding: 10px 18px; border-radius: 10px; text-decoration: none; font-weight: bold; }
+</style></head><body><main><div class="card">
 <h1>${escapeHtml(heading)}</h1>
 <p><b>${escapeHtml(url)}</b></p>
 <p>${escapeHtml(detail)}</p>
 ${code ? `<p><code>${escapeHtml(code)}</code></p>` : ""}
 ${retry}
-<p>Tip: you can paste any HTML (or AML) into the <code>&lt;/&gt;</code> live markup drawer and it renders instantly.</p>
+<p>Tip: paste any HTML (or AML) into the <code>&lt;/&gt;</code> live markup drawer to render instantly.</p>
 <p><a href="aml://home">Open the start page</a></p>
-</main></body></html>`;
+</div></main></body></html>`;
 }
 
 // ---------------------------------------------------------------------------
@@ -1470,6 +1505,8 @@ async function boot() {
   const btnReader = $("btn-reader");
   const btnStar = $("btn-star");
   const btnLibrary = $("btn-library");
+  const btnHomeBrand = $("btn-home-brand");
+  const btnTheme = $("btn-theme");
   const btnMarkup = $("btn-markup");
   const btnDev = $("btn-devtools");
   const drawerLibrary = $("library-drawer");
@@ -2258,7 +2295,9 @@ async function boot() {
       S.urlAudit = { ok: true, canonical: url, origin: "aml://", builtin: true };
       const page = builtinPage(url);
       commit(page ? { ...page, url, title: "", via: "builtin" } :
-        { kind: "html", url, title: "", via: "error", src: errorPage(url, "Page not found", "There is no built-in page at this address.", "ERR_AML_NOT_FOUND") });
+        { kind: "html", url, title: "", via: "error", themed: true,
+          errMeta: { url, heading: "Page not found", detail: "There is no built-in page at this address.", code: "ERR_AML_NOT_FOUND" },
+          src: errorPage(url, "Page not found", "There is no built-in page at this address.", "ERR_AML_NOT_FOUND") });
       return;
     }
 
@@ -2267,7 +2306,10 @@ async function boot() {
     if (!audit || !audit.ok) {
       setLoading(false);
       S.nav = null;
-      commit({ kind: "html", url, base: "aml://blocked", title: "Blocked", via: "blocked", src: errorPage(url, "Blocked by AlienBrowser", "This address was rejected by the URL security policy (scheme allowlist, SSRF and homograph guards).", audit ? audit.error : "ERR_URL") });
+      const errCode = audit ? audit.error : "ERR_URL";
+      commit({ kind: "html", url, base: "aml://blocked", title: "Blocked", via: "blocked", themed: true,
+        errMeta: { url, heading: "Blocked by AlienBrowser", detail: "This address was rejected by the URL security policy (scheme allowlist, SSRF and homograph guards).", code: errCode },
+        src: errorPage(url, "Blocked by AlienBrowser", "This address was rejected by the URL security policy (scheme allowlist, SSRF and homograph guards).", errCode) });
       return;
     }
     const canonical = audit.canonical || url;
@@ -2338,8 +2380,10 @@ async function boot() {
       }
     } catch (err) {
       if (ctl.signal.aborted || seq !== S.navSeq) return;
+      const errDetail = String(err && err.message ? err.message : err);
       commit({ kind: "html", url: canonical, title: "Can't reach this page", via: "error", themed: true,
-        src: errorPage(canonical, "This site can't be reached", "The page could not be fetched directly or through the public CORS gateways. It may block cross-origin reads, or you may be offline.", String(err && err.message ? err.message : err)) });
+        errMeta: { url: canonical, heading: "This site can't be reached", detail: "The page could not be fetched directly or through the public CORS gateways. It may block cross-origin reads, or you may be offline.", code: errDetail },
+        src: errorPage(canonical, "This site can't be reached", "The page could not be fetched directly or through the public CORS gateways. It may block cross-origin reads, or you may be offline.", errDetail) });
     } finally {
       if (seq === S.navSeq) {
         setLoading(false);
@@ -2783,10 +2827,10 @@ async function boot() {
       if (u) pushDoc("tab", u, tt, 5);
     }
     const builtins = [
-      ["aml://home", "AlienBrowser V13 Home"],
+      ["aml://home", "AlienBrowser Home"],
       ["about:pdf", "Pure Alien Zero-Cap PDF Viewer Demo"],
       ["about:audio", "Pure Alien WAV/FLAC PCM Audio Demo"],
-      ["aml://html-js-demo", "V13 Lazy JS-DOM Demo (classList, dataset, setTimeout, fetch)"],
+      ["aml://html-js-demo", "Interactive JS-DOM Demo (classList, dataset, setTimeout, fetch)"],
       ["aml://aml-demo", "Native AML v1 Binary (.amlb) Demo"],
       ["https://example.com/", "Example Domain"],
       ["https://en.wikipedia.org/wiki/WebAssembly", "WebAssembly - Wikipedia"],
@@ -3578,6 +3622,68 @@ async function boot() {
       if (toggleDrawer(drawerLibrary, btnLibrary, [[drawerMarkup, btnMarkup], [drawerDev, btnDev]])) {
         renderLibraryDrawer();
       }
+    });
+  }
+  async function rethemeCurrentDoc() {
+    const d = S.doc;
+    if (!d || d.live) return;
+    const keepY = S.scrollY;
+    if (d.readerOn && d.readerOrig) {
+      const startNavSeq = S.navSeq;
+      const startGen = d.loadGen || 0;
+      const MW = await loadMediaWasm().catch(() => null);
+      if (S.navSeq !== startNavSeq || S.doc !== d || (d.loadGen || 0) !== startGen || !d.readerOn) return;
+      if (MW && MW.e.browser_media_reader_mode_json) {
+        const r = MW.withStrings([capBytes(TE.encode(d.readerOrig.src), 2 * 1024 * 1024), capBytes(TE.encode(d.readerOrig.title || "Reader"), 1024)],
+          (hs, ts) => MW.callJson("browser_media_reader_mode_json", [...hs, ...ts, BigInt(S.cssW), BigInt(prefersDark() ? 1 : 0)]));
+        if (r && r.ok && r.html && S.doc === d && d.readerOn) {
+          d.src = r.html;
+          S.scrollY = keepY;
+          renderDoc();
+        }
+      }
+      return;
+    }
+    if (d.kind === "pdf") {
+      S.scrollY = keepY;
+      renderDoc();
+      return;
+    }
+    if (d.errMeta) {
+      const m = d.errMeta;
+      d.src = errorPage(m.url, m.heading, m.detail, m.code);
+      S.scrollY = keepY;
+      renderDoc();
+      return;
+    }
+    if (d.url === "about:audio") {
+      d.src = audioDemoHtml();
+      S.scrollY = keepY;
+      renderDoc();
+      return;
+    }
+    if (d.url && d.url.startsWith("aml://")) {
+      const page = builtinPage(d.url);
+      if (page) {
+        d.kind = page.kind;
+        d.src = page.src;
+        S.scrollY = keepY;
+        renderDoc();
+      }
+    }
+  }
+
+  if (btnHomeBrand) {
+    btnHomeBrand.addEventListener("click", () => navigate(HOME_URL));
+  }
+  if (btnTheme) {
+    const syncThemeBtn = () => btnTheme.setAttribute("aria-pressed", String(prefersDark()));
+    syncThemeBtn();
+    btnTheme.addEventListener("click", () => {
+      const next = prefersDark() ? "light" : "dark";
+      document.documentElement.dataset.theme = next;
+      syncThemeBtn();
+      rethemeCurrentDoc();
     });
   }
   btnMarkup.addEventListener("click", () => {
@@ -4586,7 +4692,9 @@ async function boot() {
   }
 
   window.matchMedia("(prefers-color-scheme: dark)").addEventListener("change", () => {
-    if (S.doc && S.doc.url.startsWith("aml://") && !S.doc.live) navigate(S.doc.url, { push: false });
+    if (document.documentElement && document.documentElement.dataset && document.documentElement.dataset.theme) return;
+    if (btnTheme) btnTheme.setAttribute("aria-pressed", String(prefersDark()));
+    rethemeCurrentDoc();
   });
 
   loadLibraryFromWal();

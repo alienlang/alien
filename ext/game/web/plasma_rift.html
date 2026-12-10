@@ -137,7 +137,8 @@
 
     btnMute.addEventListener('click', () => {
       audio.muted = !audio.muted;
-      btnMute.textContent = audio.muted ? 'SFX Off' : 'SFX On';
+      audio.setMusicEnabled(!audio.muted);
+      btnMute.textContent = audio.muted ? 'SFX Off' : 'Synth On';
       if (!audio.muted) ensureAudioRt();
     });
     btnLive.addEventListener('click', () => { agmpDrawer.hidden = !agmpDrawer.hidden; });
@@ -220,6 +221,15 @@
 
       const sharedSrc = decodeAgmpFromLocation(window.location.search);
       if (sharedSrc) { agmpDrawer.hidden = false; agmpCode.value = sharedSrc; compileLive(sharedSrc).catch(() => {}); }
+      else if (new URLSearchParams(window.location.search).get('demo_reload') === '1') {
+        setTimeout(() => {
+          agmpDrawer.hidden = false;
+          compileLive(agmpCode.value).then(() => {
+            glPill.textContent = 'GEN 1 LIVE!';
+            statusText.textContent = 'HOT RELOAD GEN 1 LIVE (WebKit Worker -> Audited Wasm 1.0, 0 state reset)';
+          }).catch(() => {});
+        }, 900);
+      }
 
       let lastTs = performance.now(), fpsF = 0, fpsA = 0;
       async function frame(now) {
