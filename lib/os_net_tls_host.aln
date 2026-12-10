@@ -36,7 +36,18 @@
     ;; Effectful TLS 1.3 & TCP transport operations (Section 6.2)
     os-net-tls-now-ms
     os-net-tls-connect os-net-tls-write-unit os-net-tls-read-once os-net-tls-close
-    os-net-tcp-connect os-net-tcp-read os-net-tcp-write os-net-tcp-close)
+    os-net-tcp-connect os-net-tcp-read os-net-tcp-write os-net-tcp-close
+    ;; v2 IPv6 TCP, fail-closed IPv6 TLS & scheme-aware duplex TLS handoff/retirement (v2 Sections 4.2, 5.1)
+    DuplexTlsLanePair make-duplextlslanepair duplextlslanepair-p
+    duplextlslanepair-tx-conn duplextlslanepair-rx-conn duplextlslanepair-facts
+    duplextlslanepair-peer-ip duplextlslanepair-peer-port duplextlslanepair-scheme-bit
+    duplextlslanepair-spill
+    DuplexTlsRetireResult make-duplextlsretireresult duplextlsretireresult-p
+    duplextlsretireresult-tx-conn duplextlsretireresult-rx-conn
+    duplextlsretireresult-both-scrubbed duplextlsretireresult-fd-closed-once
+    os-net-tls-ipv6-literal-p os-net-tcp6-connect os-net-tls-connect-v6
+    os-net-tls-duplex-alpn-ok-p os-net-tls-connect-duplex
+    os-net-tls-handoff-duplex os-net-tls-duplex-retire-both)
 
   (import os_net_abi :as abi)
   (import acr_tls :as tls)
@@ -374,7 +385,7 @@
                                       (tls-mode i64) (kex-policy i64) (pins (list str))
                                       (alpn str) (resumed bool)) -> TlsSessionFacts
     (let* ((kex-hyb (if (fx= kex-policy (NET-TLS-KEX-HYBRID)) 1 0))
-           (alpn-ok (if (or (equal alpn "http/1.1") (equal alpn "")) 1 0))
+           (alpn-ok (if (or (equal alpn "http/1.1") (equal alpn "alnr/1") (equal alpn "")) 1 0))
            (res-flag (if resumed 1 0)))
       (if (null leaf-opt)
         (failed-session-facts kex-hyb alpn-ok res-flag alpn)
@@ -648,4 +659,117 @@
        (let ((eff-ms (if (fx< timeout-ms 1) 1 timeout-ms))
              (t0 (net/acr-monotonic-ns)))
          (tcp-write-loop h data 0 (len data) t0 eff-ms)))))
-)
+
+  ;; ---------------------------------------------------------------------------
+  ;; 7. v2 IPv6 TCP, Fail-Closed IPv6 TLS & Scheme-Aware Duplex TLS Handoff
+  ;; ---------------------------------------------------------------------------
+
+  ;; Split duplex TLS 1.3 lane pair with preserved SecretSlot ownership and optional 101 spill.
+  (struct DuplexTlsLanePair
+    (tx-conn tls/TLSConnection)
+    (rx-conn tls/TLSConnection)
+    (facts TlsSessionFacts)
+    (peer-ip str)
+    (peer-port i64)
+    (scheme-bit i64)
+    (spill str))
+
+  ;; Outcome of joined duplex TLS retirement scrubbing both latest TX and RX lane states.
+  (struct DuplexTlsRetireResult
+    (tx-conn tls/TLSConnection)
+    (rx-conn tls/TLSConnection)
+    (both-scrubbed bool)
+    (fd-closed-once bool))
+
+  ;; Scan characters of an IPv6 literal (hex digits, colons, dots) and count colons.
+  (def- scan-ipv6-lit-loop ((s str) (i i64) (n i64) (colons i64)) -> i64
+    (if (fx>= i n)
+      colons
+      (let ((b (byte s i)))
+        (cond
+          ((fx= b 58) (scan-ipv6-lit-loop s (fx+ i 1) n (fx+ colons 1)))
+          ((or (and (fx>= b 48) (fx<= b 57))
+               (and (fx>= b 97) (fx<= b 102))
+               (and (fx>= b 65) (fx<= b 70))
+               (fx= b 46))
+           (scan-ipv6-lit-loop s (fx+ i 1) n colons))
+          (t -1)))))
+
+  ;; True iff s is a syntactic IPv6 literal (2..45 chars, at least 2 colons, hex/colon/dot only).
+  (def os-net-tls-ipv6-literal-p ((s str)) -> bool
+    (let ((n (len s)))
+      (and (fx>= n 2) (fx<= n 45) (fx>= (scan-ipv6-lit-loop s 0 n 0) 2))))
+
+  ;; Connect an IPv6 TCP socket for PLAIN tcp/http on ZONE-LAN ULA via acr-tcp6-connect-opt (v2 Section 4.2).
+  (def os-net-tcp6-connect ((peer-ip6 str) (port i64) (timeout-ms i64))
+    -> (res/Result TcpConnHandle str) !io
+    (if (or (not (os-net-tls-ipv6-literal-p peer-ip6)) (fx< port 1) (fx> port 65535) (fx<= timeout-ms 0))
+      (res/Err "ERR_ARG")
+      (let* ((t0 (net/acr-monotonic-ns))
+             (fd (net/acr-tcp6-connect-opt peer-ip6 port timeout-ms)))
+        (if (null fd)
+          (res/Err (deadline-error-code t0 timeout-ms))
+          (res/Ok (make-tcpconnhandle fd peer-ip6 port nil))))))
+
+  ;; Host IPv6 TLS fails closed with ERR_NOSYS until crypto exposes IPv6/fd TLS connect (v2 Section 4.2).
+  (def os-net-tls-connect-v6 ((peer-ip6 str) (port i64) (host str) (tls-mode i64) (kex-policy i64)
+                              (ca-pem str) (pins (list str)) (alpn str) (timeout-ms i64)
+                              (ephemeral-seed str)) -> (res/Result TlsConnHandle str)
+    (if (or (not (os-net-tls-ipv6-literal-p peer-ip6)) (fx< port 1) (fx> port 65535) (fx<= timeout-ms 0))
+      (res/Err "ERR_ARG")
+      (res/Err "ERR_NOSYS")))
+
+  ;; Validate negotiated ALPN for duplex TLS scheme: wss (2) allows "" or "http/1.1"; alnr (4) requires "alnr/1".
+  (def os-net-tls-duplex-alpn-ok-p ((scheme-bit i64) (neg-alpn str)) -> bool
+    (cond
+      ((fx= scheme-bit 2) (or (equal neg-alpn "") (equal neg-alpn "http/1.1")))
+      ((fx= scheme-bit 4) (equal neg-alpn "alnr/1"))
+      (t nil)))
+
+  ;; Scheme-aware duplex TLS 1.3 dial preserving K15 and scheme-specific ALPN (v2 Section 5.1).
+  (def os-net-tls-connect-duplex ((scheme-bit i64) (peer-ip str) (port i64) (host str)
+                                  (tls-mode i64) (kex-policy i64) (ca-pem str) (pins (list str))
+                                  (timeout-ms i64) (ephemeral-seed str))
+    -> (res/Result TlsConnHandle str) (!io !fs-ro !try)
+    (let ((req-alpn (cond ((fx= scheme-bit 2) "http/1.1") ((fx= scheme-bit 4) "alnr/1") (t ""))))
+      (if (equal req-alpn "")
+        (res/Err "ERR_ARG")
+        (match (os-net-tls-connect peer-ip port host tls-mode kex-policy ca-pem pins req-alpn
+                                   timeout-ms ephemeral-seed)
+          ((res/Err e) (res/Err e))
+          ((res/Ok h)
+           (let ((neg-alpn (tlssessionfacts-alpn (tlsconnhandle-facts h))))
+             (if (not (os-net-tls-duplex-alpn-ok-p scheme-bit neg-alpn))
+               (let ((_closed (os-net-tls-close h)))
+                 (res/Err "ERR_RIGHTS"))
+               (res/Ok h))))))))
+
+  ;; Atomically split a live TlsConnHandle into exclusive TX and RX lanes via acr-tls-handoff-duplex.
+  ;; NEVER calls acr-tls-scrub(latest-conn) after success so transferred SecretSlot keys stay live!
+  (def os-net-tls-handoff-duplex ((h TlsConnHandle) (scheme-bit i64) (spill str))
+    -> (res/Result DuplexTlsLanePair str) !io
+    (cond
+      ((tlsconnhandle-closed h) (res/Err "ERR_STATE"))
+      ((fx> (len spill) 65536) (res/Err "ERR_SIZE"))
+      (t
+       (let* ((latest (tlsconnhandle-conn h))
+              (split (tls/acr-tls-handoff-duplex latest)))
+         (if (null split)
+           (let ((_scrubbed (tls/acr-tls-close-scrub latest)))
+             (res/Err (abi/net-err-reset)))
+           (res/Ok (make-duplextlslanepair (car split) (cdr split) (tlsconnhandle-facts h)
+                                           (tlsconnhandle-peer-ip h) (tlsconnhandle-peer-port h)
+                                           scheme-bit spill)))))))
+
+  ;; Joined duplex TLS retirement separating socket retirement from key retirement (v2 Section 5.1):
+  ;; unconditionally scrubs BOTH latest-tx and latest-rx across TX-first and RX-first abort without double-close.
+  (def os-net-tls-duplex-retire-both ((latest-tx tls/TLSConnection) (latest-rx tls/TLSConnection)
+                                      (tx-already-aborted bool) (rx-already-aborted bool))
+    -> DuplexTlsRetireResult !io
+    (if (or tx-already-aborted rx-already-aborted)
+      (let ((tx2 (tls/acr-tls-scrub latest-tx))
+            (rx2 (tls/acr-tls-scrub latest-rx)))
+        (make-duplextlsretireresult tx2 rx2 t t))
+      (let ((tx2 (tls/acr-tls-close-scrub latest-tx))
+            (rx2 (tls/acr-tls-scrub latest-rx)))
+        (make-duplextlsretireresult tx2 rx2 t t)))))
