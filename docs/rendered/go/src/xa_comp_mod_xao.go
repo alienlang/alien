@@ -1,4 +1,5 @@
-// [Alien pure view (go) | 163 fns, 0 structs | 13 effectful]
+// [Alien pure view (go) | 171 fns, 0 structs | 19 effectful]
+// effects: sys-exec=1
 package alien
 
 // Alien semantics helpers used below
@@ -3377,5 +3378,171 @@ func xaXaoAbiDescEmit(cmod any, lmod any, xao7P any, obj any) any {
 // XIF1 `abi-entry` record that went stale, so the importer is rebuilt once with the record disabled; the stub keeps all.
 func xaXaoAbiEntryStaleRebuild(items any) any {
 	return xaXifAbiEntryStaleItems(items)
+}
+
+// Verify that `s` is a valid 64-character lowercase hexadecimal digest.
+func xaMcHex64Loop(s any, i any) any {
+	if (i >= 64) {
+		return true
+	} else {
+		c := alAt(s, i)
+		if (((c >= 48) && (c <= 57)) || ((c >= 97) && (c <= 102))) {
+			return xaMcHex64Loop(s, alWrap((i + 1)))
+		} else {
+			return nil
+		}
+	}
+}
+
+// Return true when `s` is a 64-char lowercase hex string (verified compiler fingerprint).
+func xaMcValidFpP(s any) any {
+	return alAnd(
+		stringp(s),
+		func() any {
+			return alAnd((alLen(s) == 64), func() any { return xaMcHex64Loop(s, 0) })
+		},
+	)
+}
+
+// Verify that `mc-dir` is a private, searchable mode-0700 non-symlink directory.
+// !caps: (!fs-ro !try)
+func xaMcDirSafeP(mcDir any) any {
+	r := xaTry(
+		func() any {
+			st := sysLstat(mcDir)
+			return alAnd(
+				pairp(st),
+				func() any {
+					return alAnd(
+						nth(3, st),
+						func() any {
+							return (((nth(2, st) & 4095) == 448) && pairp(sysLstat(alCat(mcDir, "/."))))
+						},
+					)
+				},
+			)
+		},
+	)
+	return (alEq(alAt(r, 0), alSym("ok")) && (!(alAt(r, 1) == nil)))
+}
+
+// Read a random kernel UUID for unpredictable private temp filenames, or nil if unavailable.
+// !caps: (!fs-ro !try)
+func xaMcRandUuid() any {
+	r := xaTry(
+		func() any {
+			return readFile("/proc/sys/kernel/random/uuid")
+		},
+	)
+	if (alEq(alAt(r, 0), alSym("ok")) && stringp(alAt(r, 1)) && (alLen(alAt(r, 1)) >= 36)) {
+		return alSub(alAt(r, 1), 0, 36)
+	} else {
+		return nil
+	}
+}
+
+// Read and verify a private 0600 `ALNMC2` cache entry bound to `key`; returns `(hit . forms)` or nil.
+// !caps: (!fs-ro !try)
+func xaModcacheRead(path any, key any) any {
+	sr := xaTry(
+		func() any {
+			return sysLstat(path)
+		},
+	)
+	if (!(alEq(alAt(sr, 0), alSym("ok")) &&
+		pairp(alAt(sr, 1)) &&
+		(nth(2, alAt(sr, 1)) == 33152) &&
+		(alHead(alAt(sr, 1)) <= 33554432))) {
+		return nil
+	} else {
+		r := xaTry(
+			func() any {
+				return readFile(path)
+			},
+		)
+		if (!(alEq(alAt(r, 0), alSym("ok")) && stringp(alAt(r, 1)))) {
+			return nil
+		} else {
+			raw := alAt(r, 1)
+			n := alLen(raw)
+			if ((n < 74) || (!(alEqual(alSub(raw, 0, 7), "ALNMC2\n"))) || (!(alAt(raw, 71) == 10))) {
+				return nil
+			} else {
+				csum := alSub(raw, 7, 71)
+				payload := alSub(raw, 72, n)
+				want := xaXifSha256Hex(alCat("ALNMC2-SUM\n", alCat(key, alCat("\n", payload))))
+				if (!(alEqual(want, csum))) {
+					return nil
+				} else {
+					pr := xaStdParseLispTry(payload)
+					if (alEq(alAt(pr, 0), alSym("ok")) && pairp(alAt(pr, 1)) && (alTail(alAt(pr, 1)) == nil)) {
+						return alCons(alSym("hit"), alHead(alAt(pr, 1)))
+					} else {
+						return nil
+					}
+				}
+			}
+		}
+	}
+}
+
+// Atomically write a key-bound mode-0600 `ALNMC2` cache entry via random UUID temp inside private `mc-dir`.
+// !caps: (!fs !exec !try)
+func xaModcacheWrite(mcDir any, path any, key any, payload any) any {
+	id := xaMcRandUuid()
+	if (id == nil) {
+		return nil
+	} else {
+		csum := xaXifSha256Hex(alCat("ALNMC2-SUM\n", alCat(key, alCat("\n", payload))))
+		body := alCat("ALNMC2\n", alCat(csum, alCat("\n", payload)))
+		tmp := alCat(mcDir, alCat("/.tmp.", alCat(id, ".mc2")))
+		wr := xaTry(
+			func() any {
+				r := sysExec(
+					[]any{"/bin/sh", "-c", "umask 077; cat > \"$1\" && mv -f -- \"$1\" \"$2\"", "_", tmp, path},
+					body,
+				)
+				return (alHead(r) == 0)
+			},
+		)
+		if (alEq(alAt(wr, 0), alSym("ok")) && alTruthy(alAt(wr, 1))) {
+			return true
+		} else {
+			xaTry(
+				func() any {
+					return sysUnlink(tmp)
+				},
+			)
+			return nil
+		}
+	}
+}
+
+// Read parsed forms for one file `fpath`, using the SHA-256 content-addressed cache under `mc-dir`.
+// !caps: (!fs !exec !try)
+func xaModcacheReadFormsFile(mcDir any, compFp any, fpath any) any {
+	raw := readFile(fpath)
+	srcH := xaXifSha256Hex(raw)
+	key := xaXifSha256Hex(alCat("ALNMC2-FORMS\n", alCat(compFp, alCat("\n", alCat(alStr(alLen(raw)), alCat("\n", srcH))))))
+	cpath := alCat(mcDir, alCat("/pf_", alCat(key, ".mc2")))
+	hit := xaModcacheRead(cpath, key)
+	if (pairp(hit) && alEq(alHead(hit), alSym("hit"))) {
+		return alTail(hit)
+	} else {
+		forms := xaStdParseLisp(raw)
+		xaModcacheWrite(mcDir, cpath, key, xaStdFormatSexp(forms))
+		return forms
+	}
+}
+
+// Read and concatenate parsed forms across `paths`, using the content-addressed `mc-dir` cache per file.
+// !caps: (!fs !exec !try)
+func xaModcacheReadFormsLoop(mcDir any, compFp any, paths any, acc any) any {
+	if (paths == nil) {
+		return acc
+	} else {
+		fs := xaModcacheReadFormsFile(mcDir, compFp, alHead(paths))
+		return xaModcacheReadFormsLoop(mcDir, compFp, alTail(paths), xaAppendFast(acc, fs))
+	}
 }
 

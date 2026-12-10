@@ -1,4 +1,4 @@
-// [Alien pure view (ts) | 174 fns, 0 structs | 52 effectful]
+// [Alien pure view (ts) | 175 fns, 0 structs | 52 effectful]
 // effects: sys-exec=7
 // integer model: every Alien integer is a BigInt (123n; exact, arbitrary precision); f64 values are Numbers;
 // mixing the two throws TypeError as in Alien. String(x) prints an integer without the n suffix.
@@ -1883,6 +1883,7 @@ export function xacPrintHelp(): bigint {
   print("  --timeout-ms <N>          Wall-clock timeout in ms for --safe-jit (default: 5000)");
   print("  --xao-cache <dir>         Incremental .xao object cache via native alien-link (xa_xao_linker)");
   print("  --auto-xao                Auto incremental .xao cache in <entry_dir>/.alien_xao_cache");
+  print("  --mod-cache [dir]         All-target content-addressed module frontend cache (or ALIEN_MOD_CACHE)");
   print("  --lib-dir <dir>           Additional trusted search root for (import ...) modules");
   print("  --xao-linker <path>       Path to native alien-link (xa_xao_linker) binary");
   print("  --workers <N>             Parallel compile workers for --xao-cache");
@@ -2567,6 +2568,15 @@ export function xacTakeAssemble(rest: XacStrList, opts: XacOpts): XacResult<unkn
   }
 }
 
+/** Consume the --mod-cache flag and its optional directory argument ("" means auto-default dir). */
+export function xacTakeModCache(rest: XacStrList, opts: XacOpts): XacResult<unknown> {
+  if (((!(rest === null)) && (!al_truthy(xacStartsWithDash(head(rest)))))) {
+    return xacParseArgsLoop(tail(rest), mapPut(opts, "mod-cache", head(rest)));
+  } else {
+    return xacParseArgsLoop(rest, mapPut(opts, "mod-cache", ""));
+  }
+}
+
 /** Map simple single-key boolean CLI flags to their options map key, or nil when not a simple boolean flag. */
 // local
 function xacBoolFlagKey(a: string): unknown {
@@ -2798,6 +2808,8 @@ export function xacParseArgsLoop(args: XacStrList, opts: XacOpts): XacResult<unk
       return xacTakeUint(a, rest, opts, uk);
     } else if (al_equal(a, "--assemble")) {
       return xacTakeAssemble(rest, opts);
+    } else if (al_equal(a, "--mod-cache")) {
+      return xacTakeModCache(rest, opts);
     } else if (al_equal(a, "--setup-git-diff")) {
       return xacTakeGitDiff(rest, opts);
     } else if (al_equal(a, "--caps")) {

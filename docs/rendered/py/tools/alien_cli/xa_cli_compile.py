@@ -1,4 +1,4 @@
-# [Alien pure view (python) | 155 fns, 0 structs | 66 effectful]
+# [Alien pure view (python) | 166 fns, 0 structs | 71 effectful]
 # effects: sys-exec=14
 from __future__ import annotations
 # Alien semantics helpers used below
@@ -400,7 +400,7 @@ def xac_abs_paths(cwd: str, paths: XacStrlist, acc: XacStrlist) -> XacStrlist:
         return xac_abs_paths(cwd, tail(paths), cons(xac_caller_path(cwd, head(paths)), acc))
 
 # Paths of the modules an entry file imports (after the entry itself, without duplicates), or nil when it has none.
-# !caps: (!fs-ro !exec !try)
+# !caps: (!fs !exec !try)
 def xac_debug_import_paths(opts: XacOpts, cwd: str, entry: str) -> XacStrlist:
     r = xa_try((lambda : xac_resolve_entry_deps_ex(opts, entry, True)))
     if (al_eq(al_at(r, 0), sym("ok")) and pairp(al_at(r, 1)) and al_eq(head(al_at(r, 1)), sym("mods"))):
@@ -483,7 +483,7 @@ def xac_lisp_str_list(xs: XacStrlist, acc: XacStrlist) -> str:
 # `-g` source description `(comp-dir program-sources runtime-sources prefix-maps runtime-root)`: the original entry
 # file (not its bundle or macro-expanded copy) and its imports, or the manifest's files, then the runtime sources,
 # the `--debug-prefix-map` pairs and the checkout root the runtime sources are named relative to.
-# !caps: (!fs-ro !exec !try)
+# !caps: (!fs !exec !try)
 def xac_debug_parts(opts: XacOpts, compiler: str) -> list[Any]:
     cwd = al_or(xac_current_dir(), lambda: "/")
     man = opts.get("manifest")
@@ -507,7 +507,7 @@ def xac_lisp_pair_list(ps: Any, acc: XacStrlist) -> str:
         ))
 
 # The `-g` source description as the Alien source text `xa-compile-air-m4b-elf-dbg` takes.
-# !caps: (!fs-ro !exec !try)
+# !caps: (!fs !exec !try)
 def xac_debug_spec(opts: XacOpts, compiler: str) -> str:
     p = xac_debug_parts(opts, compiler)
     return ("(" + xac_lisp_str(nth(0, p)) + " " + xac_lisp_str_list(nth(1, p), None) + " " + xac_lisp_str_list(nth(2, p), None) + " " + xac_lisp_pair_list(nth(3, p), None) + " " + ("nil" if (nth(4, p) is None) else xac_lisp_str(nth(4, p))) + ")")
@@ -1231,10 +1231,15 @@ def xac_stock_obj_compile_argv(opts: XacOpts, compiler: str, obj_path: str) -> X
     fpc = opts.get("fp-contract")
     r10b = (r10a if (fpc is None) else cons(("--fp-contract=" + fpc), r10a))
     man = opts.get("manifest")
+    r10c = xac_push_opt_kv(
+        xac_push_opt_kv(r10b, "--mod-cache", opts.get("_mc-dir")),
+        "--mod-cache-comp-fp",
+        opts.get("_mc-comp-fp")
+    )
     r11 = (
-        xac_push_opt_kv(r10b, "--aln-manifest", man)
+        xac_push_opt_kv(r10c, "--aln-manifest", man)
         if (not (man is None))
-        else xac_push_opt_kv(r10b, "--file", opts.get("file"))
+        else xac_push_opt_kv(r10c, "--file", opts.get("file"))
     )
     return reverse(xac_debug_obj_flags(opts.get("debug-parts"), r11))
 
@@ -2324,6 +2329,236 @@ def xac_xao_pair_paths_loop(pairs: list[XacStrpair], acc: XacStrlist) -> Any:
         else:
             return xac_xao_pair_paths_loop(tail(pairs), cons(p, acc))
 
+# Ordered list of all output-affecting option keys hashed into `--mod-cache` Layer-3 keys.
+# local
+def xac_mc_hashed_opt_keys() -> XacStrlist:
+    return [
+        "target",
+        "o2",
+        "o1-set",
+        "shake",
+        "no-shake",
+        "caps",
+        "pure",
+        "strict-types",
+        "no-typecheck",
+        "strict-c-abi",
+        "check-contracts",
+        "lib",
+        "lib-prefix",
+        "minos",
+        "sdk-version",
+        "android-api",
+        "a64-lse",
+        "gc-size",
+        "fp-contract",
+        "acr",
+        "runtime-set",
+        "acr-coop",
+        "acr-rt-qos",
+        "acr-workers",
+        "no-actor-fastpath",
+        "acr-fastpath",
+        "opt",
+        "opt-laws",
+        "opt-bin",
+        "trace",
+        "wasm-no-eh",
+        "wasm-no-simd",
+        "wasm-no-tail-call",
+        "wasm-compact",
+        "wasm-strip",
+        "wasm-import-memory",
+        "wasm-embedded",
+        "wasm-min-pages",
+        "wasm-max-pages"
+    ]
+
+# Driver/routing option keys that do not alter compiled output bytes (safe to ignore in Layer-3 keys).
+# local
+def xac_mc_driver_opt_keys() -> XacStrlist:
+    return [
+        "file",
+        "bin",
+        "out-obj",
+        "mod-cache",
+        "lib-dir",
+        "compiler",
+        "json",
+        "no-macro-cache",
+        "fast",
+        "native",
+        "orig-file",
+        "target-set",
+        "_mc-dir",
+        "_mc-comp-fp"
+    ]
+
+# Deny-by-default check: every active option in `opts` must be explicitly allowlisted for Layer-3 caching.
+# local
+def xac_mc_opts_allowed_loop(opts: XacOpts, ks: XacStrlist, hashed: XacStrlist, driver: XacStrlist) -> bool:
+    if (ks is None):
+        return True
+    else:
+        k = head(ks)
+        if (opts.get(k) is None):
+            return xac_mc_opts_allowed_loop(opts, tail(ks), hashed, driver)
+        elif (al_truthy(xac_str_list_contains_p(hashed, k)) or al_truthy(xac_str_list_contains_p(driver, k))):
+            return xac_mc_opts_allowed_loop(opts, tail(ks), hashed, driver)
+        else:
+            return None
+
+# True when `opts` is a pure single-output build with only allowlisted keys (fails closed on `--opt-stats`, `--run`, `-g`, etc.).
+# local
+def xac_mc_art_eligible_p(opts: XacOpts) -> bool:
+    out_p = al_or(opts.get("out-obj"), lambda: opts.get("bin"))
+    return (
+        (
+            xac_mc_opts_allowed_loop(opts, map_keys(opts), xac_mc_hashed_opt_keys(), xac_mc_driver_opt_keys())
+            if (al_len(out_p) > 0)
+            else None
+        )
+        if stringp(out_p)
+        else None
+    )
+
+# Canonical string encoding of one option key/value pair for `--mod-cache` key derivation.
+# local
+def xac_mc_opt_str(opts: XacOpts, k: str) -> str:
+    v = opts.get(k)
+    if (v is None):
+        return ""
+    elif al_eq(v, True):
+        return (k + "=1\n")
+    elif stringp(v):
+        return (k + "=" + v + "\n")
+    else:
+        return (k + "=" + str(v) + "\n")
+
+# Build the canonical frontend/target/codegen flags digest string for `--mod-cache` Layer-3 isolation.
+# local
+def xac_mc_art_flags_loop(opts: XacOpts, ks: XacStrlist, acc: XacStrlist) -> str:
+    if (ks is None):
+        return bytes_concat(reverse(acc))
+    else:
+        return xac_mc_art_flags_loop(opts, tail(ks), cons(xac_mc_opt_str(opts, head(ks)), acc))
+
+# Digest `--opt` external inputs (`alien-opt` binary SHA-256 and `--opt-laws` file content SHA-256); nil fails closed.
+# local
+# !caps: (!fs !exec !try)
+def xac_mc_opt_extra_fp(opts: XacOpts, mc_dir: str, self_dir: str) -> Any:
+    if (opts.get("opt") is None):
+        return ""
+    else:
+        ob = xac_resolve_opt_bin(opts, self_dir)
+        if (head(ob) is None):
+            return None
+        else:
+            ofp = xac_mc_comp_fp(mc_dir, tail(ob))
+            if (not stringp(ofp)):
+                return None
+            else:
+                lp = opts.get("opt-laws")
+                if (lp is None):
+                    return ("opt-bin-fp=" + ofp + "\n")
+                else:
+                    lr = xa_try((lambda : read_file(lp)))
+                    if (al_eq(al_at(lr, 0), sym("ok")) and stringp(al_at(lr, 1))):
+                        return ("opt-bin-fp=" + ofp + "\nopt-laws-sha=" + xac_macro_digest(al_at(lr, 1)) + "\n")
+                    else:
+                        return None
+
+# Compute the strict SHA-256 Layer-3 cache key (binding CLI self-fp, compiler fp, opt inputs, all flags, and source bytes), or nil.
+# local
+# !caps: (!fs !exec !try)
+def xac_mc_art_key(opts: XacOpts, mc_dir: str, self_fp: str, comp_fp: str, self_dir: str, src: str) -> Any:
+    opt_extra = xac_mc_opt_extra_fp(opts, mc_dir, self_dir)
+    if (opt_extra is None):
+        return None
+    else:
+        fstr = xac_mc_art_flags_loop(opts, xac_mc_hashed_opt_keys(), [("kind=obj\n" if (not (opts.get("out-obj") is None)) else "kind=elf\n")])
+        return xac_macro_digest(("ALNMC3\n" + self_fp + "\n" + comp_fp + "\n" + opt_extra + fstr + "\n" + str(al_len(src)) + "\n" + xac_macro_digest(src)))
+
+# Read and verify a private mode-0600 `ALNMC3` cached binary artifact bound to `key`; returns raw bytes or nil.
+# local
+# !caps: (!fs-ro !try)
+def xac_mc_art_read(path: str, key: str) -> Any:
+    st = xac_try_lstat(path)
+    if (not (al_truthy(st) and al_num_eq(nth(2, st), 33152) and (head(st) <= 134217728))):
+        return None
+    else:
+        r = xa_try((lambda : read_file(path)))
+        if (not (al_eq(al_at(r, 0), sym("ok")) and stringp(al_at(r, 1)))):
+            return None
+        else:
+            raw = al_at(r, 1)
+            n = al_len(raw)
+            if ((n < 74) or
+                (not al_equal(al_sub(raw, 0, 7), "ALNMC3\n")) or
+                (not al_num_eq(al_at(raw, 71), 10))):
+                return None
+            else:
+                csum = al_sub(raw, 7, 71)
+                nl3 = bytes_find_byte(raw, 72, 10)
+                if ((nl3 < 73) or (al_wrap((nl3 + 1)) >= n)):
+                    return None
+                else:
+                    dlen = al_sub(raw, 72, nl3)
+                    payload = al_sub(raw, al_wrap((nl3 + 1)), n)
+                    want = xac_macro_digest(("ALNMC3-SUM\n" + key + "\n" + payload))
+                    if (al_equal(str(al_len(payload)), dlen) and al_equal(want, csum)):
+                        return payload
+                    else:
+                        return None
+
+# Atomically write a key-bound mode-0600 `ALNMC3` artifact via random UUID temp + `sys-rename` + bounded pruning.
+# local
+# !caps: (!fs !try)
+def xac_mc_art_write(dir: str, path: str, key: str, payload: str) -> Any:
+    id = xac_read_proc_uuid()
+    if (id is None):
+        return None
+    else:
+        csum = xac_macro_digest(("ALNMC3-SUM\n" + key + "\n" + payload))
+        hdr = ("ALNMC3\n" + csum + "\n" + str(al_len(payload)) + "\n")
+        body = bytes_concat([hdr, payload])
+        tmp = xac_path_join(dir, (".tmp." + id + ".mc3"))
+        wr = xa_try((lambda : (sys_rename(tmp, path) if al_truthy(bytes_write_file(body, tmp, 384)) else None)))
+        if (al_eq(al_at(wr, 0), sym("ok")) and al_truthy(al_at(wr, 1))):
+            return xac_mc_prune_dir(dir, path)
+        else:
+            xa_try((lambda : sys_unlink(tmp)))
+            return None
+
+# Atomically publish a Layer-3 cache hit via a private staging dir + `sys-rename` (never following output symlinks).
+# local
+# !caps: (!io !fs !exec !try)
+def xac_mc_publish_hit(opts: XacOpts, art_hit: str, bpair: Any, t0: int) -> int:
+    is_obj = al_bool((not (opts.get("out-obj") is None)))
+    out_p = (opts.get("out-obj") if al_truthy(is_obj) else opts.get("bin"))
+    mode = (420 if al_truthy(is_obj) else 493)
+    return xac_let_ok_with(
+        e((xac_cleanup_bundle(bpair), xac_err_opts(opts, "compile", e, 1, t0))[-1]),
+        tmp_dir(xac_build_staging_dir(out_p))(),
+        (
+            lambda staged:
+                (
+                    lambda wr:
+                        (
+                            lambda _rm:
+                                (
+                                    lambda _cb:
+                                        (
+                                            (xac_emit_build_ok_sized(opts, out_p, "mod-cache", "", t0, al_len(art_hit)), 0)[-1]
+                                            if (al_eq(al_at(wr, 0), sym("ok")) and al_truthy(al_at(wr, 1)))
+                                            else xac_err_opts(opts, "compile", ("could not publish output: " + out_p), 1, t0)
+                                        )
+                                )(xac_cleanup_bundle(bpair))
+                        )(xac_rm_temp_dir(tmp_dir))
+                )(xa_try((lambda : (sys_rename(staged, out_p) if al_truthy(bytes_write_file(art_hit, staged, mode)) else None))))
+        )(xac_path_join(tmp_dir, "out.bin"))
+    )
+
 # Compile a single --file input, routing through XAO dependency caching or import bundling + optional macro/E-Graph passes.
 # local
 # !caps: (!io !fs !net !exec !try)
@@ -2395,47 +2630,121 @@ def xac_do_compile_file_ex(opts: XacOpts, file_p: str, compiler: str, self_dir: 
                         xac_do_compile_with(map_put(map_put(map_put(eff_opts, "orig-file", xac_orig_label(eff_opts, "file")), "xao-files", [cached]), "xao-nan-fallback", True), compiler, self_dir, t0)
                     )
     else:
-        return xac_let_tagged(
-            e(xac_err_opts(eff_opts, "compile", e, 1, t0)),
-            sym("bundled"),
-            work_path,
-            bpair,
-            xac_prepare_bundled_file_ex(eff_opts, file_p, lib_ok, self_dir, cons(None, compiler)),
-            (
-                lambda opts_w:
-                    (
-                        xac_let_tagged(
-                            e((xac_cleanup_bundle(bpair), xac_err_opts(opts_w, "opt", e, 1, t0))[-1]),
-                            sym("expanded"),
-                            mac_path,
-                            mpair,
-                            xac_macro_source_input(opts_w, cons(None, compiler), work_path, bpair, True),
-                            xac_let_ok_with(
-                                e((xac_cleanup_mac(mpair), xac_cleanup_bundle(bpair), xac_err_opts(opts_w, "opt", e, 1, t0))[-1]),
-                                (opt_pair(xac_run_egraph_opt(opts_w, self_dir, mac_path)))(),
+        mc_res = xac_mc_resolve_dir_checked(eff_opts)
+        if al_eq(head(mc_res), sym("err")):
+            return xac_err_opts(eff_opts, "compile", tail(mc_res), 1, t0)
+        else:
+            return xac_let_tagged(
+                e(xac_err_opts(eff_opts, "compile", e, 1, t0)),
+                sym("bundled"),
+                work_path,
+                bpair,
+                xac_prepare_bundled_file_ex(eff_opts, file_p, lib_ok, self_dir, cons(None, compiler)),
+                (
+                    lambda mc_dir:
+                        (
+                            lambda comp_fp:
                                 (
-                                    lambda rc:
-                                        (xac_cleanup_opt_pair(opt_pair), xac_cleanup_mac(mpair), xac_cleanup_bundle(bpair), rc)[-1]
-                                )(xac_do_compile_with(map_put(opts_w, "file", tail(opt_pair)), compiler, self_dir, t0))
-                            )
-                        )
-                        if al_truthy(opts_w.get("opt"))
-                        else (
-                            lambda mac:
-                                (
-                                    lambda mpair:
+                                    lambda self_fp:
                                         (
-                                            lambda run_opts:
+                                            lambda work_src:
                                                 (
-                                                    lambda rc:
-                                                        (xac_cleanup_mac(mpair), xac_cleanup_bundle(bpair), rc)[-1]
-                                                )(xac_do_compile_with(run_opts, compiler, self_dir, t0))
-                                        )((map_put(opts_w, "file", tail(mpair)) if al_truthy(mpair) else opts_w))
-                                )((tail(mac) if al_eq(head(mac), sym("expanded")) else None))
-                        )(xac_macro_compile_input(opts_w, cons(None, compiler), work_path, bpair))
-                    )
-            )(map_put(map_put(eff_opts, "orig-file", xac_orig_label(eff_opts, "file")), "file", work_path))
-        )
+                                                    lambda art_key:
+                                                        (
+                                                            lambda art_path:
+                                                                (
+                                                                    lambda art_hit:
+                                                                        (
+                                                                            xac_mc_publish_hit(eff_opts, art_hit, bpair, t0)
+                                                                            if stringp(art_hit)
+                                                                            else (
+                                                                                lambda st_res:
+                                                                                    (
+                                                                                        xac_err_opts(eff_opts, "compile", tail(st_res), 1, t0)
+                                                                                        if (not al_truthy(head(st_res)))
+                                                                                        else (
+                                                                                            lambda direct_stage:
+                                                                                                (
+                                                                                                    lambda eff_work_path:
+                                                                                                        (
+                                                                                                            lambda opts_mc:
+                                                                                                                (
+                                                                                                                    lambda opts_w:
+                                                                                                                        (
+                                                                                                                            lambda rc:
+                                                                                                                                ((
+                                                                                                                                    (
+                                                                                                                                        lambda out_p:
+                                                                                                                                            (
+                                                                                                                                                lambda rd:
+                                                                                                                                                    (
+                                                                                                                                                        xac_mc_art_write(mc_dir, art_path, art_key, al_at(rd, 1))
+                                                                                                                                                        if (al_eq(al_at(rd, 0), sym("ok")) and stringp(al_at(rd, 1)))
+                                                                                                                                                        else None
+                                                                                                                                                    )
+                                                                                                                                            )(xa_try((lambda : read_file(out_p))))
+                                                                                                                                    )(al_or(eff_opts.get("out-obj"), lambda: eff_opts.get("bin")))
+                                                                                                                                    if (al_num_eq(rc, 0) and stringp(art_path))
+                                                                                                                                    else None
+                                                                                                                                ), rc)[-1]
+                                                                                                                        )((
+                                                                                                                                xac_let_tagged(
+                                                                                                                                    e((xac_cleanup_source_stage(direct_stage), xac_cleanup_bundle(bpair), xac_err_opts(opts_w, "opt", e, 1, t0))[-1]),
+                                                                                                                                    sym("expanded"),
+                                                                                                                                    mac_path,
+                                                                                                                                    mpair,
+                                                                                                                                    xac_macro_source_input(opts_w, cons(None, compiler), eff_work_path, bpair, True),
+                                                                                                                                    xac_let_ok_with(
+                                                                                                                                        e((xac_cleanup_mac(mpair), xac_cleanup_source_stage(direct_stage), xac_cleanup_bundle(bpair), xac_err_opts(opts_w, "opt", e, 1, t0))[-1]),
+                                                                                                                                        (opt_pair(xac_run_egraph_opt(opts_w, self_dir, mac_path)))(),
+                                                                                                                                        (
+                                                                                                                                            lambda r2:
+                                                                                                                                                (xac_cleanup_opt_pair(opt_pair), xac_cleanup_mac(mpair), xac_cleanup_source_stage(direct_stage), xac_cleanup_bundle(bpair), r2)[-1]
+                                                                                                                                        )(xac_do_compile_with(map_put(opts_w, "file", tail(opt_pair)), compiler, self_dir, t0))
+                                                                                                                                    )
+                                                                                                                                )
+                                                                                                                                if al_truthy(opts_w.get("opt"))
+                                                                                                                                else (
+                                                                                                                                    lambda mac:
+                                                                                                                                        (
+                                                                                                                                            lambda mpair:
+                                                                                                                                                (
+                                                                                                                                                    lambda run_opts:
+                                                                                                                                                        (
+                                                                                                                                                            lambda r2:
+                                                                                                                                                                (xac_cleanup_mac(mpair), xac_cleanup_source_stage(direct_stage), xac_cleanup_bundle(bpair), r2)[-1]
+                                                                                                                                                        )(xac_do_compile_with(run_opts, compiler, self_dir, t0))
+                                                                                                                                                )((map_put(opts_w, "file", tail(mpair)) if al_truthy(mpair) else opts_w))
+                                                                                                                                        )((tail(mac) if al_eq(head(mac), sym("expanded")) else None))
+                                                                                                                                )(xac_macro_compile_input(opts_w, cons(None, compiler), eff_work_path, bpair))
+                                                                                                                            ))
+                                                                                                                )(map_put(map_put(opts_mc, "orig-file", xac_orig_label(eff_opts, "file")), "file", eff_work_path))
+                                                                                                        )((
+                                                                                                                map_put(map_put(eff_opts, "_mc-dir", mc_dir), "_mc-comp-fp", comp_fp)
+                                                                                                                if (stringp(mc_dir) and stringp(comp_fp))
+                                                                                                                else eff_opts
+                                                                                                            ))
+                                                                                                )((tail(direct_stage) if al_truthy(direct_stage) else work_path))
+                                                                                        )(tail(st_res))
+                                                                                    )
+                                                                            )((xac_stage_source(work_src) if ((bpair is None) and stringp(art_key)) else cons(True, None)))
+                                                                        )
+                                                                )((xac_mc_art_read(art_path, art_key) if stringp(art_path) else None))
+                                                        )((xac_path_join(mc_dir, ("art_" + art_key + ".mc3")) if stringp(art_key) else None))
+                                                )((
+                                                        xac_mc_art_key(eff_opts, mc_dir, self_fp, comp_fp, self_dir, work_src)
+                                                        if stringp(work_src)
+                                                        else None
+                                                    ))
+                                        )((
+                                                read_file(work_path)
+                                                if (stringp(self_fp) and al_truthy(xac_mc_art_eligible_p(eff_opts)))
+                                                else None
+                                            ))
+                                )((xac_mc_self_fp(mc_dir) if stringp(comp_fp) else None))
+                        )((xac_mc_comp_fp(mc_dir, compiler) if stringp(mc_dir) else None))
+                )((tail(mc_res) if al_eq(head(mc_res), sym("ok")) else None))
+            )
 
 # Compile a single --file input, routing through XAO dependency caching or import bundling + optional macro/E-Graph passes.
 # !caps: (!io !fs !net !exec !try)

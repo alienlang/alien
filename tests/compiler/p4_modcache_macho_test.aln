@@ -1,0 +1,502 @@
+#!/usr/bin/env alien-run
+;;; tests/compiler/p4_modcache_macho_test.aln -- Track 3 verification:
+;;; All-target content-addressed `--mod-cache` (security, key isolation, Layer 1/2/3 parity)
+;;; + Apple Silicon Mach-O dead-strip atom safety
+;;; + `alien-link --target aarch64-apple-darwin` incremental Mach-O cache & BSD `__.SYMDEF SORTED` archive.
+
+(import str :as s)
+(import sh :as sh)
+
+;; Print one test result line and return 1 on failure, 0 on pass.
+(def- report ((ok bool) (label str) (detail str)) -> i64 !io
+  (if ok
+    (progn (print (cat "[PASS] " label)) 0)
+    (progn (print (cat "[FAIL] " label ": " detail)) 1)))
+
+;; Trim trailing CR/LF from command output.
+(def- trim-nl ((txt str)) -> str
+  (s/trim-right txt))
+
+;; SHA-256 hex digest of file bytes at `path`, or "" on failure.
+(def- file-sha ((path str)) -> str (!fs-ro !try)
+  (let ((r (xa-try (lambda () (read-file path)))))
+    (if (eq (vec-ref r 0) 'ok)
+      (bytes-to-hex (sha256 (vec-ref r 1)))
+      "")))
+
+;; Convert nibble 0..15 to lowercase ASCII hex byte.
+(def- hex-nib ((v i64)) -> i64
+  (if (fx< v 10) (fx+ 48 v) (fx+ 87 v)))
+
+;; Tail-recursive byte-to-hex encoder for SHA-256 digests.
+(def- bytes-to-hex-loop ((bs str) (i i64) (n i64) (acc (list str))) -> str
+  (if (fx>= i n)
+    (bytes-concat (reverse acc))
+    (let ((b (at bs i)))
+      (bytes-to-hex-loop bs (fx+ i 1) n
+        (cons (bytes-byte (hex-nib (fxand b 15)))
+          (cons (bytes-byte (hex-nib (fxand (fxshr b 4) 15))) acc))))))
+
+;; Encode raw bytes `bs` as a lowercase hex string.
+(def- bytes-to-hex ((bs str)) -> str
+  (bytes-to-hex-loop bs 0 (len bs) nil))
+
+;; Measure elapsed wall milliseconds for one `sys-exec` call, returning `(vec rc out err ms)`.
+(def- run-timed ((argv (list str))) -> vec (!io !exec)
+  (let* ((t0 (sys-time-ns))
+         (r (sys-exec argv ""))
+         (ms (fx/ (fx- (sys-time-ns) t0) 1000000)))
+    (vec (car r) (cadr r) (nth 2 r) ms)))
+
+;; Locate `/opt/llvm/bin/<name>` or `<name>` in PATH, returning "" when absent.
+(def- find-llvm-tool ((name str)) -> str (!fs-ro !exec)
+  (let ((opt-p (cat "/opt/llvm/bin/" name)))
+    (if (sys-stat opt-p)
+      opt-p
+      (let ((w (sh/which name)))
+        (if (and (stringp w) (fx> (len w) 0)) w "")))))
+
+;; Write `n` synthetic modules `m0..m<n-1>` plus an `entry.aln` importing all of them into `proj-dir`.
+(def- gen-syn-mods ((proj-dir str) (i i64) (n i64) (imp-acc (list str)) (sum-acc (list str))) -> str (!fs)
+  (if (fx>= i n)
+    (let* ((ep (cat proj-dir "/entry.aln"))
+           (body (cat (bytes-concat (reverse imp-acc))
+                   "(def compute-all () -> i64 (+ 0 " (bytes-concat (reverse sum-acc)) "))\n"
+                   "(def xa-cli-main () -> i64 !io (print (compute-all)) 0)\n")))
+      (write-file ep body)
+      ep)
+    (let* ((si (str i))
+           (mp (cat proj-dir "/m" si ".aln"))
+           (mbody (cat "(module m" si " (export f" si ")\n"
+                    "  (def- helper" si " ((x i64) (k i64)) -> i64\n"
+                    "    (if (<= k 0) x (helper" si " (+ (* x 3) " si ") (- k 1))))\n"
+                    "  (def f" si " ((x i64)) -> i64 (helper" si " (+ x " si ") 4)))\n")))
+      (write-file mp mbody)
+      (gen-syn-mods proj-dir (fx+ i 1) n
+        (cons (cat "(import m" si ")\n") imp-acc)
+        (cons (cat " (m" si "/f" si " " si ")") sum-acc)))))
+
+;; Corrupt every `.mc1`, `.mc2`, and `.mc3` file inside `mc-dir` to test fail-closed cache recovery.
+(def- corrupt-mc-entries ((mc-dir str) (names (list str))) -> i64 (!fs)
+  (if (null names)
+    0
+    (let* ((nm (car names))
+           (p (cat mc-dir "/" nm))
+           (n (len nm))
+           (is-mc (and (fx>= n 4)
+                    (or (equal (sub nm (fx- n 4) n) ".mc1")
+                        (equal (sub nm (fx- n 4) n) ".mc2")
+                        (equal (sub nm (fx- n 4) n) ".mc3")))))
+      (if is-mc
+        (progn (bytes-write-file "ALNMC1\nCORRUPT_PAYLOAD_0000\n((bad" p 384)
+               (fx+ 1 (corrupt-mc-entries mc-dir (cdr names))))
+        (corrupt-mc-entries mc-dir (cdr names))))))
+
+;; Verify every `.mc1`/`.mc2`/`.mc3` file in `mc-dir` has private mode 0600 (33152).
+(def- all-mc-mode-0600-p ((mc-dir str) (names (list str))) -> bool (!fs-ro)
+  (if (null names)
+    t
+    (let* ((nm (car names))
+           (n (len nm))
+           (is-mc (and (fx>= n 4)
+                    (or (equal (sub nm (fx- n 4) n) ".mc1")
+                        (equal (sub nm (fx- n 4) n) ".mc2")
+                        (equal (sub nm (fx- n 4) n) ".mc3")))))
+      (if (not is-mc)
+        (all-mc-mode-0600-p mc-dir (cdr names))
+        (let ((st (sys-lstat (cat mc-dir "/" nm))))
+          (and (pairp st) (fx= (nth 2 st) 33152) (all-mc-mode-0600-p mc-dir (cdr names))))))))
+
+;; Count `pf_*.mc2` Layer-2 parsed-forms cache files inside `mc-dir`.
+(def- count-mc2-files ((names (list str)) (acc i64)) -> i64
+  (if (null names)
+    acc
+    (let* ((nm (car names))
+           (n (len nm))
+           (is-mc2 (and (fx>= n 7) (equal (sub nm 0 3) "pf_") (equal (sub nm (fx- n 4) n) ".mc2"))))
+      (count-mc2-files (cdr names) (if is-mc2 (fx+ acc 1) acc)))))
+
+;; Find byte offset of 64-bit Mach-O little-endian magic `0xFEEDFACF` (`CF FA ED FE`) in `bs`, or -1.
+(def- find-macho64-magic ((bs str) (i i64) (lim i64)) -> i64
+  (cond
+    ((fx> i lim) -1)
+    ((and (fx= (at bs i) 207)
+          (fx= (at bs (fx+ i 1)) 250)
+          (fx= (at bs (fx+ i 2)) 237)
+          (fx= (at bs (fx+ i 3)) 254))
+     i)
+    (t (find-macho64-magic bs (fx+ i 1) lim))))
+
+;; Check 1: all-target `--mod-cache` cold vs warm parity + warm Layer 1/2 frontend parity + 0700/0600 perms.
+(def- check-modcache-all-targets ((repo str) (wd str)) -> i64 (!io !fs !exec !try)
+  (let* ((alien (cat repo "/build/alien"))
+         (proj (cat wd "/syn25"))
+         (mc (cat wd "/mc_all"))
+         (_mk1 (sys-mkdir proj))
+         (entry (gen-syn-mods proj 0 25 nil nil))
+         (x64-c (cat wd "/syn25_x64_cold"))
+         (x64-w (cat wd "/syn25_x64_warm"))
+         (rx1 (run-timed (list alien "--file" entry "--mod-cache" mc "-O1" "--bin" x64-c)))
+         (rx2 (run-timed (list alien "--file" entry "--mod-cache" mc "-O1" "--bin" x64-w)))
+         (sx1 (file-sha x64-c))
+         (sx2 (file-sha x64-w))
+         (rx-run (if (fx= (at rx2 0) 0) (run-timed (list x64-w)) (vec 1 "" "" 0)))
+         (out-orig (trim-nl (at rx-run 1)))
+         (mc-st (sys-lstat mc))
+         (perms-ok (and (pairp mc-st) (nth 3 mc-st) (fx= (fxand (nth 2 mc-st) 4095) 448)
+                        (all-mc-mode-0600-p mc (sys-readdir mc))))
+         (f0 (report (and (fx= (at rx1 0) 0) (fx= (at rx2 0) 0) (fx> (len sx1) 0) (equal sx1 sx2)
+                          (fx= (at rx-run 0) 0) (fx> (len out-orig) 0) perms-ok)
+               (cat "25-mod Linux x64 ELF --mod-cache bit-exact + 0700/0600 perms (" (str (at rx1 3)) " ms -> " (str (at rx2 3)) " ms)")
+               (cat "rc1=" (str (at rx1 0)) " rc2=" (str (at rx2 0)) " perms=" (str perms-ok) " err1=" (at rx1 2))))
+         ;; Apple Silicon Mach-O .o cold vs warm + warm Layer 1/2 parity with -O2 vs uncached -O2
+         (mo-c (cat wd "/syn25_arm64_cold.o"))
+         (mo-w (cat wd "/syn25_arm64_warm.o"))
+         (rm1 (run-timed (list alien "--file" entry "--target" "aarch64-apple-darwin" "--mod-cache" mc "-O1" "--out-obj" mo-c)))
+         (rm2 (run-timed (list alien "--file" entry "--target" "aarch64-apple-darwin" "--mod-cache" mc "-O1" "--out-obj" mo-w)))
+         (sm1 (file-sha mo-c))
+         (sm2 (file-sha mo-w))
+         (mc2-cnt1 (count-mc2-files (sys-readdir mc) 0))
+         (mo-o2-mc (cat wd "/syn25_arm64_o2_mc.o"))
+         (mo-o2-nc (cat wd "/syn25_arm64_o2_nc.o"))
+         ;; Warm Layer 1 + Layer 2 frontend cache hit while Layer 3 misses (-O1 -> -O2) vs clean uncached build
+         (rm-o2-mc (run-timed (list alien "--file" entry "--target" "aarch64-apple-darwin" "--mod-cache" mc "-O2" "--out-obj" mo-o2-mc)))
+         (rm-o2-nc (run-timed (list alien "--file" entry "--target" "aarch64-apple-darwin" "-O2" "--out-obj" mo-o2-nc)))
+         (mc2-cnt2 (count-mc2-files (sys-readdir mc) 0))
+         (f1 (report (and (fx= (at rm1 0) 0) (fx= (at rm2 0) 0) (fx> (len sm1) 0) (equal sm1 sm2)
+                          (fx> mc2-cnt1 0) (fx= mc2-cnt2 mc2-cnt1)
+                          (fx= (at rm-o2-mc 0) 0) (fx= (at rm-o2-nc 0) 0)
+                          (equal (file-sha mo-o2-mc) (file-sha mo-o2-nc)))
+               (cat "25-mod Apple Mach-O .o --mod-cache bit-exact + warm L1/L2 -O2 parity (pf_*.mc2=" (str mc2-cnt1) ", " (str (at rm1 3)) " ms -> " (str (at rm2 3)) " ms)")
+               (cat "rc1=" (str (at rm1 0)) " rc2=" (str (at rm2 0)) " rc_o2=" (str (at rm-o2-mc 0)) " mc2=" (str mc2-cnt1) "/" (str mc2-cnt2))))
+         ;; Wasm32 cold vs warm on 25-mod + saucer_breaker_wasm.aln
+         (wa-c (cat wd "/syn25_cold.wasm"))
+         (wa-w (cat wd "/syn25_warm.wasm"))
+         (rw1 (run-timed (list alien "--file" entry "--target" "wasm32-wasi" "--mod-cache" mc "-O1" "--out-obj" wa-c)))
+         (rw2 (run-timed (list alien "--file" entry "--target" "wasm32-wasi" "--mod-cache" mc "-O1" "--out-obj" wa-w)))
+         (f2 (report (and (fx= (at rw1 0) 0) (fx= (at rw2 0) 0) (fx> (len (file-sha wa-c)) 0)
+                          (equal (file-sha wa-c) (file-sha wa-w)))
+               (cat "25-mod Wasm32 --mod-cache bit-exact (" (str (at rw1 3)) " ms -> " (str (at rw2 3)) " ms)")
+               (cat "rc1=" (str (at rw1 0)) " rc2=" (str (at rw2 0)))))
+         (sb-c (cat wd "/sb_cold.wasm"))
+         (sb-w (cat wd "/sb_warm.wasm"))
+         (sb-src (cat repo "/examples/games/saucer_breaker/saucer_breaker_wasm.aln"))
+         (rs1 (run-timed (list alien "--file" sb-src "--lib-dir" (cat repo "/lib") "--target" "wasm32-wasi" "--mod-cache" mc "-O1" "--out-obj" sb-c)))
+         (rs2 (run-timed (list alien "--file" sb-src "--lib-dir" (cat repo "/lib") "--target" "wasm32-wasi" "--mod-cache" mc "-O1" "--out-obj" sb-w)))
+         (f3 (report (and (fx= (at rs1 0) 0) (fx= (at rs2 0) 0) (fx> (len (file-sha sb-c)) 0)
+                          (equal (file-sha sb-c) (file-sha sb-w)))
+               (cat "saucer_breaker_wasm --mod-cache bit-exact (" (str (at rs1 3)) " ms -> " (str (at rs2 3)) " ms)")
+               (cat "rc1=" (str (at rs1 0)) " rc2=" (str (at rs2 0))))))
+    (fx+ f0 (fx+ f1 (fx+ f2 f3)))))
+
+;; Check 2: flag isolation (`--no-actor-fastpath`, `--opt-laws`), symlink output safety, unsafe cache rejection, corruption & edit invalidation.
+(def- check-modcache-security ((repo str) (wd str)) -> i64 (!io !fs !exec !try)
+  (let* ((alien (cat repo "/build/alien"))
+         (proj (cat wd "/syn25"))
+         (mc (cat wd "/mc_all"))
+         (entry (cat proj "/entry.aln"))
+         (x64-o1 (cat wd "/syn25_x64_cold"))
+         (so1 (file-sha x64-o1))
+         ;; 2a. Symlinked output path with warm Layer-3 cache must NOT overwrite target!
+         (prec (cat wd "/precious.txt"))
+         (_wp (write-file prec "DO_NOT_OVERWRITE\n"))
+         (lnk (cat wd "/out_symlink"))
+         (_ln (sys-exec (list "/bin/ln" "-s" prec lnk) ""))
+         (r-lnk (run-timed (list alien "--file" entry "--mod-cache" mc "-O1" "--bin" lnk)))
+         (prec-after (read-file prec))
+         (lnk-st (sys-lstat lnk))
+         (f0 (report (and (fx= (at r-lnk 0) 0) (equal prec-after "DO_NOT_OVERWRITE\n")
+                          (pairp lnk-st) (fx= (fxand (nth 2 lnk-st) 61440) 32768)
+                          (equal (file-sha lnk) so1))
+               "--mod-cache warm hit replaces output symlink atomically (target untouched)"
+               (cat "rc=" (str (at r-lnk 0)) " prec=" prec-after)))
+         ;; 2b. Missing output parent dir on warm hit returns clean JSON error (no uncaught LispError)
+         (r-nodir (run-timed (list alien "--file" entry "--mod-cache" mc "-O1" "--json"
+                                   "--bin" (cat wd "/no_such_dir/out.elf"))))
+         (f1 (report (and (not (fx= (at r-nodir 0) 0))
+                          (fx>= (string-find (at r-nodir 1) "\"ok\":false" 0) 0))
+               "--mod-cache warm hit with missing parent dir returns clean --json error"
+               (cat "rc=" (str (at r-nodir 0)) " out=" (at r-nodir 1) " err=" (at r-nodir 2))))
+         ;; 2c. Untrusted 0755 dir and symlinked --mod-cache dir are rejected cleanly
+         (bad-dir (cat wd "/bad_0755"))
+         (_mb (sys-exec (list "/bin/sh" "-c" "mkdir -m 0755 -- \"$1\"" "_" bad-dir) ""))
+         (sym-mc (cat wd "/sym_mc"))
+         (_sm (sys-exec (list "/bin/ln" "-s" mc sym-mc) ""))
+         (r-bad (run-timed (list alien "--file" entry "--mod-cache" bad-dir "-O1" "--bin" (cat wd "/bad_out"))))
+         (r-sym (run-timed (list alien "--file" entry "--mod-cache" sym-mc "-O1" "--bin" (cat wd "/sym_out"))))
+         (r-dot (run-timed (list alien "--file" entry "--mod-cache" "../bad_mc_dotdot" "-O1" "--bin" (cat wd "/dot_out"))))
+         (dot-msg (cat (at r-dot 1) (at r-dot 2)))
+         (f2 (report (and (not (fx= (at r-bad 0) 0)) (not (fx= (at r-sym 0) 0))
+                          (not (fx= (at r-dot 0) 0))
+                          (fx>= (string-find dot-msg "must not contain '..'" 0) 0)
+                          (null (sys-readdir bad-dir)))
+               "--mod-cache rejects mode-0755, symlinked, and '..' cache directories cleanly"
+               (cat "rc_bad=" (str (at r-bad 0)) " rc_sym=" (str (at r-sym 0)) " rc_dot=" (str (at r-dot 0)) " dot=" dot-msg)))
+         ;; 2d. `--acr` vs `--acr --no-actor-fastpath` key isolation
+         (af-src (cat wd "/acr_fp.aln"))
+         (_waf (write-file af-src "(def xa-cli-main () -> i64 !io (print 42) 0)\n"))
+         (b-fp (cat wd "/acr_fp_bin"))
+         (b-nofp (cat wd "/acr_nofp_bin"))
+         (ra1 (run-timed (list alien "--file" af-src "--acr" "--mod-cache" mc "-O1" "--bin" b-fp)))
+         (ra2 (run-timed (list alien "--file" af-src "--acr" "--no-actor-fastpath" "--mod-cache" mc "-O1" "--bin" b-nofp)))
+         (f3 (report (and (fx= (at ra1 0) 0) (fx= (at ra2 0) 0)
+                          (not (equal (file-sha b-fp) (file-sha b-nofp))))
+               "--mod-cache isolates --acr vs --acr --no-actor-fastpath"
+               (cat "rc1=" (str (at ra1 0)) " rc2=" (str (at ra2 0)))))
+         ;; 2e. `--opt --opt-laws` content-change key isolation
+         (f4 (check-opt-laws-isolation repo wd alien mc))
+         ;; 2f. Corrupted entries fail-closed recovery + 1-byte imported module edit invalidation
+         (ncorr (corrupt-mc-entries mc (sys-readdir mc)))
+         (x64-rec (cat wd "/syn25_x64_rec"))
+         (rrec (run-timed (list alien "--file" entry "--mod-cache" mc "-O1" "--bin" x64-rec)))
+         (f5 (report (and (fx> ncorr 0) (fx= (at rrec 0) 0) (equal (file-sha x64-rec) so1))
+               (cat "--mod-cache corrupted entry fail-closed recovery (" (str ncorr) " files -> bit-exact)")
+               (cat "ncorr=" (str ncorr) " rc=" (str (at rrec 0)))))
+         (m12-p (cat proj "/m12.aln"))
+         (m12-old (read-file m12-p))
+         (pos (string-find m12-old ") 4)" 0))
+         (_w12 (write-file m12-p (cat (sub m12-old 0 pos) ") 5)" (sub m12-old (fx+ pos 4) (len m12-old)))))
+         (x64-ed (cat wd "/syn25_x64_edited"))
+         (red (run-timed (list alien "--file" entry "--mod-cache" mc "-O1" "--bin" x64-ed)))
+         (r-old (run-timed (list x64-o1)))
+         (r-new (if (fx= (at red 0) 0) (run-timed (list x64-ed)) (vec 1 "" "" 0)))
+         (f6 (report (and (fx= (at red 0) 0) (not (equal (file-sha x64-ed) so1))
+                          (fx= (at r-new 0) 0) (not (equal (trim-nl (at r-old 1)) (trim-nl (at r-new 1)))))
+               (cat "--mod-cache 1-byte imported-module edit invalidation (" (trim-nl (at r-old 1)) " -> " (trim-nl (at r-new 1)) ")")
+               (cat "rc=" (str (at red 0))))))
+    (fx+ f0 (fx+ f1 (fx+ f2 (fx+ f3 (fx+ f4 (fx+ f5 f6))))))))
+
+;; Verify `--opt --opt-laws <file>` invalidates Layer 3 when the laws file content changes.
+(def- check-opt-laws-isolation ((repo str) (wd str) (alien str) (mc str)) -> i64 (!io !fs !exec !try)
+  (if (null (sys-stat (cat repo "/build/alien-opt")))
+    (progn (print "[SKIP] --mod-cache --opt-laws isolation: build/alien-opt not found") 0)
+    (let* ((src (cat wd "/opt_laws_prog.aln"))
+           (laws (cat wd "/laws.aln"))
+           (b1 (cat wd "/opt_b1"))
+           (b2 (cat wd "/opt_b2"))
+           (_ws (write-file src "(def f ((x i64)) -> i64 (* x 2))\n(def xa-cli-main () -> i64 !io (print (f 10)) 0)\n"))
+           (_wl1 (write-file laws ""))
+           (r1 (run-timed (list alien "--file" src "--opt" "--opt-laws" laws "--mod-cache" mc "-O1" "--bin" b1)))
+           (_wl2 (write-file laws "(law custom-mul2-add (x) (* x 2) (+ x x))\n"))
+           (r2 (run-timed (list alien "--file" src "--opt" "--opt-laws" laws "--mod-cache" mc "-O1" "--bin" b2)))
+           (s1 (file-sha b1))
+           (s2 (file-sha b2))
+           (o1 (if (fx= (at r1 0) 0) (trim-nl (at (run-timed (list b1)) 1)) ""))
+           (o2 (if (fx= (at r2 0) 0) (trim-nl (at (run-timed (list b2)) 1)) "")))
+      (report (and (fx= (at r1 0) 0) (fx= (at r2 0) 0)
+                   (equal o1 "20") (equal o2 "20") (not (equal s1 s2)))
+        "--mod-cache --opt-laws content-change invalidation (distinct ELF, same value 20)"
+        (cat "rc1=" (str (at r1 0)) " rc2=" (str (at r2 0)) " o1=" o1 " o2=" o2 " same=" (str (equal s1 s2)))))))
+
+;; Check 3: Apple Silicon Mach-O `MH_SUBSECTIONS_VIA_SYMBOLS` atom & relocation safety audit via `llvm-readobj` + `llvm-objdump`.
+(def- check-macho-deadstrip-audit ((wd str)) -> i64 (!io !fs !exec !try)
+  (let ((readobj (find-llvm-tool "llvm-readobj"))
+        (objdump (find-llvm-tool "llvm-objdump")))
+    (if (or (equal readobj "") (equal objdump ""))
+      (progn (print "[SKIP] Mach-O dead-strip llvm-readobj/llvm-objdump audit: llvm tools not found") 0)
+      (let* ((mo (cat wd "/syn25_arm64_cold.o"))
+             (rh (run-timed (list readobj "--file-headers" "--sections" "--relocations" "--symbols" mo)))
+             (out (at rh 1))
+             (ok-hdr (and (fx= (at rh 0) 0)
+                          (fx>= (string-find out "Magic64 (0xFEEDFACF)" 0) 0)
+                          (fx>= (string-find out "CpuType: Arm64 (0x100000C)" 0) 0)
+                          (fx>= (string-find out "MH_SUBSECTIONS_VIA_SYMBOLS (0x2000)" 0) 0)
+                          (fx>= (string-find out "AltEntry (0x200)" 0) 0)
+                          (fx>= (string-find out "ARM64_RELOC_BRANCH26" 0) 0)
+                          (fx>= (string-find out "ARM64_RELOC_PAGE21" 0) 0)
+                          (fx>= (string-find out "ARM64_RELOC_PAGEOFF12" 0) 0)
+                          (fx>= (string-find out "ARM64_RELOC_UNSIGNED" 0) 0)))
+             (f0 (report ok-hdr
+                   "Mach-O arm64 MH_SUBSECTIONS_VIA_SYMBOLS + N_ALT_ENTRY + ARM64 relocs (llvm-readobj)"
+                   (cat "rc=" (str (at rh 0)))))
+             (rd (run-timed (list objdump "-d" "--start-address=0x0" "--stop-address=0x40" mo)))
+             (f1 (report (and (fx= (at rd 0) 0) (fx>= (string-find (at rd 1) "mach-o arm64" 0) 0))
+                   "Mach-O arm64 disassembly check (llvm-objdump)"
+                   (cat "rc=" (str (at rd 0)) " err=" (trim-nl (at rd 2))))))
+        (fx+ f0 f1)))))
+
+;; Check 4: `alien-link --target aarch64-apple-darwin` topological ordering, parse/obj cache, BSD `__.SYMDEF SORTED` TOC, and flag validation.
+(def- check-alien-link-darwin ((repo str) (wd str)) -> i64 (!io !fs !exec !try)
+  (let* ((alink (cat repo "/build/alien-link"))
+         (acomp (cat repo "/build/alien-compiler"))
+         (d (cat wd "/darwin_link"))
+         (cdir (cat wd "/shared_xao_cache"))
+         (_mk (sys-mkdir d))
+         (m0 (cat d "/m0.aln"))
+         (m1 (cat d "/m1.aln"))
+         (m2 (cat d "/m2.aln"))
+         (ent (cat d "/entry.aln"))
+         (_w0 (write-file m0 "(module m0 (export f0) (def f0 ((x i64)) -> i64 (+ x 10)))\n"))
+         (_w1 (write-file m1 "(module m1 (export f1) (def f1 ((x i64)) -> i64 (* x 3)))\n"))
+         (_w2 (write-file m2 "(module m2 (export f2) (def f2 ((x i64)) -> i64 (+ x 7)))\n"))
+         (_we (write-file ent "(import m0)\n(import m1)\n(import m2)\n(def main () -> i64 (+ (m0/f0 1) (+ (m1/f1 2) (m2/f2 3))))\n"))
+         ;; Intentionally list `entry.aln` BEFORE its dependencies to verify order-independent topological sorting!
+         (man (cat d "/app.manifest"))
+         (_wm (write-file man (cat ent "\n" m2 "\n" m1 "\n" m0 "\n")))
+         (out-a (cat d "/libapp.a"))
+         ;; 4a. Cold Darwin build
+         (r1 (run-timed (list alink "--manifest" man "--compiler" acomp "--target" "aarch64-apple-darwin"
+                              "--cache-dir" cdir "--out" out-a "--json")))
+         (sha1 (file-sha out-a))
+         (f0 (report (and (fx= (at r1 0) 0) (fx> (len sha1) 0)
+                          (fx>= (string-find (at r1 1) "\"mod_parse_misses\": 4," 0) 0)
+                          (fx>= (string-find (at r1 1) "\"obj_hit\": false," 0) 0))
+               (cat "alien-link aarch64-apple-darwin cold + reverse-order topo build (" (str (at r1 3)) " ms)")
+               (cat "rc=" (str (at r1 0)) " out=" (at r1 1) " err=" (at r1 2))))
+         ;; 4b. Warm build via alias `arm64-darwin` -> 4 parse hits + obj_hit=true
+         (r2 (run-timed (list alink "--manifest" man "--compiler" acomp "--target" "arm64-darwin"
+                              "--cache-dir" cdir "--out" out-a "--json")))
+         (f1 (report (and (fx= (at r2 0) 0) (equal (file-sha out-a) sha1)
+                          (fx>= (string-find (at r2 1) "\"mod_parse_hits\": 4," 0) 0)
+                          (fx>= (string-find (at r2 1) "\"obj_hit\": true," 0) 0))
+               (cat "alien-link arm64-darwin warm hit (mod_parse_hits=4, obj_hit=true, " (str (at r2 3)) " ms)")
+               (cat "rc=" (str (at r2 0)) " out=" (at r2 1))))
+         ;; 4c. Edit leaf dependency m0.aln -> 3 parse hits, 1 parse miss, obj_hit=false, archive SHA changes!
+         (_w0b (write-file m0 "(module m0 (export f0) (def f0 ((x i64)) -> i64 (+ x 99)))\n"))
+         (r3 (run-timed (list alink "--manifest" man "--compiler" acomp "--target" "macos-arm64"
+                              "--cache-dir" cdir "--out" out-a "--json")))
+         (sha3 (file-sha out-a))
+         (f2 (report (and (fx= (at r3 0) 0) (not (equal sha3 sha1))
+                          (fx>= (string-find (at r3 1) "\"mod_parse_hits\": 3," 0) 0)
+                          (fx>= (string-find (at r3 1) "\"mod_parse_misses\": 1," 0) 0)
+                          (fx>= (string-find (at r3 1) "\"obj_hit\": false," 0) 0))
+               (cat "alien-link Darwin leaf-dependency edit invalidates obj (parse 3/4 hits, " (str (at r3 3)) " ms)")
+               (cat "rc=" (str (at r3 0)) " out=" (at r3 1))))
+         ;; 4d. Shared cache isolation with x86_64-linux + aarch64-linux + --acr rejection + --fp-contract=fast
+         (man-lin (cat d "/lin.manifest"))
+         (_wml (write-file man-lin (cat m0 "\n" m1 "\n" m2 "\n" ent "\n")))
+         (rx (run-timed (list alink "--manifest" man-lin "--compiler" acomp "--target" "x86_64-linux"
+                              "--cache-dir" cdir "--out-elf" (cat d "/app_x64.elf") "--json")))
+         (ra (run-timed (list alink "--manifest" man-lin "--compiler" acomp "--target" "aarch64-linux"
+                              "--cache-dir" cdir "--out-elf" (cat d "/app_a64.elf") "--json")))
+         (r4 (run-timed (list alink "--manifest" man "--compiler" acomp "--target" "aarch64-apple-darwin"
+                              "--cache-dir" cdir "--out" out-a "--json")))
+         (r-acr (run-timed (list alink "--manifest" man "--compiler" acomp "--target" "aarch64-apple-darwin"
+                                 "--acr" "--cache-dir" cdir "--out" out-a)))
+         (r-fpc (run-timed (list alink "--manifest" man "--compiler" acomp "--target" "aarch64-apple-darwin"
+                                 "--fp-contract=fast" "--a64-lse" "--cache-dir" cdir "--out" (cat d "/libapp_fpc.a") "--json")))
+         (f3 (report (and (fx= (at rx 0) 0) (fx= (at ra 0) 0) (fx= (at r4 0) 0)
+                          (fx>= (string-find (at r4 1) "\"obj_hit\": true," 0) 0)
+                          (not (fx= (at r-acr 0) 0))
+                          (fx= (at r-fpc 0) 0) (fx>= (string-find (at r-fpc 1) "\"obj_hit\": false," 0) 0))
+               "alien-link shared-cache isolation + --acr rejected + --fp-contract=fast/--a64-lse isolated"
+               (cat "rcx=" (str (at rx 0)) " rca=" (str (at ra 0)) " rc4=" (str (at r4 0))
+                    " rc_acr=" (str (at r-acr 0)) " rc_fpc=" (str (at r-fpc 0)))))
+         ;; 4e. Verify BSD `__.SYMDEF SORTED` TOC via `llvm-nm --print-armap` + link plan JSON `-o` does not overwrite `.a`
+         (f4 (check-darwin-archive-toc out-a)))
+    (fx+ f0 (fx+ f1 (fx+ f2 (fx+ f3 f4))))))
+
+;; Verify the emitted Darwin archive has a valid BSD `__.SYMDEF SORTED` TOC (`llvm-nm --print-armap`) and valid `.darwin-link.json`.
+(def- check-darwin-archive-toc ((out-a str)) -> i64 (!io !fs !exec !try)
+  (let* ((plan-p (cat out-a ".darwin-link.json"))
+         (pr (xa-try (lambda () (read-file plan-p))))
+         (ptxt (if (eq (at pr 0) 'ok) (at pr 1) ""))
+         (plan-ok (and (fx>= (string-find ptxt "\"target\": \"aarch64-apple-darwin\"" 0) 0)
+                       (fx>= (string-find ptxt "-Wl,-dead_strip" 0) 0)
+                       (fx< (string-find ptxt (cat "\"-o\", \"" out-a "\"") 0) 0)))
+         (nm (find-llvm-tool "llvm-nm"))
+         (readobj (find-llvm-tool "llvm-readobj"))
+         (nm-ok (if (equal nm "")
+                  (progn (print "[SKIP] Darwin archive TOC llvm-nm check: llvm-nm not found") t)
+                  (let ((rn (run-timed (list nm "--print-armap" out-a))))
+                    (and (fx= (at rn 0) 0)
+                         (fx>= (string-find (at rn 1) "Archive map" 0) 0)
+                         (fx>= (string-find (at rn 1) "_main in app.o" 0) 0)))))
+         (ro-ok (if (equal readobj "")
+                  t
+                  (let ((rr (run-timed (list readobj "--file-headers" out-a))))
+                    (and (fx= (at rr 0) 0)
+                         (fx>= (string-find (at rr 1) "libapp.a(app.o)" 0) 0)
+                         (fx>= (string-find (at rr 1) "MH_SUBSECTIONS_VIA_SYMBOLS (0x2000)" 0) 0)))))
+         (ar-bs (or (let ((ar-r (xa-try (lambda () (read-file out-a)))))
+                      (if (eq (at ar-r 0) 'ok) (at ar-r 1) ""))
+                    ""))
+         (m64-off (if (fx>= (len ar-bs) 4) (find-macho64-magic ar-bs 0 (fx- (len ar-bs) 4)) -1))
+         (align8-ok (and (fx>= m64-off 0) (fx= (fxand m64-off 7) 0))))
+    (report (and plan-ok nm-ok ro-ok align8-ok)
+      (cat "alien-link Darwin BSD __.SYMDEF SORTED TOC (llvm-nm) + 8-byte aligned Mach-O (off=" (str m64-off) ")")
+      (cat "plan-ok=" (str plan-ok) " nm-ok=" (str nm-ok) " ro-ok=" (str ro-ok) " m64-off=" (str m64-off)))))
+
+;; Check 5: Mid-build TOCTOU resistance for both single-file `--mod-cache` and Darwin `alien-link`.
+;; Uses wrapper compilers that mutate the live source mid-build and revert it before exiting.
+(def- check-toctou-resistance ((repo str) (wd str)) -> i64 (!io !fs !exec !try)
+  (let* ((alien (cat repo "/build/alien"))
+         (alink (cat repo "/build/alien-link"))
+         (acomp (cat repo "/build/alien-compiler"))
+         ;; 5a. Single-file `--mod-cache` TOCTOU: wrapper edits p.aln (111 -> 999) mid-build and reverts to 111.
+         (p-src (cat wd "/toctou_p.aln"))
+         (_wp (write-file p-src "(def xa-cli-main () -> i64 !io (print 111) 0)\n"))
+         (w1 (cat wd "/wrap_mc.sh"))
+         (_ww1 (bytes-write-file
+                 (cat "#!/bin/sh\n"
+                      "printf '(def xa-cli-main () -> i64 !io (print 999) 0)\\n' > \"" p-src "\"\n"
+                      "\"" acomp "\" \"$@\"\n"
+                      "rc=$?\n"
+                      "printf '(def xa-cli-main () -> i64 !io (print 111) 0)\\n' > \"" p-src "\"\n"
+                      "exit $rc\n")
+                 w1 493))
+         (mc-t (cat wd "/mc_toctou"))
+         (b1 (cat wd "/toctou_b1"))
+         (b2 (cat wd "/toctou_b2"))
+         (r1 (run-timed (list alien "--file" p-src "--compiler" w1 "--mod-cache" mc-t "-O1" "--bin" b1)))
+         (r2 (run-timed (list alien "--file" p-src "--compiler" w1 "--mod-cache" mc-t "-O1" "--bin" b2)))
+         (o1 (if (fx= (at r1 0) 0) (trim-nl (at (run-timed (list b1)) 1)) ""))
+         (o2 (if (fx= (at r2 0) 0) (trim-nl (at (run-timed (list b2)) 1)) ""))
+         (f0 (report (and (fx= (at r1 0) 0) (fx= (at r2 0) 0) (equal o1 "111") (equal o2 "111"))
+               "single-file --mod-cache immune to mid-build source edit+revert TOCTOU (111 == 111)"
+               (cat "rc1=" (str (at r1 0)) " rc2=" (str (at r2 0)) " o1=" o1 " o2=" o2)))
+         ;; 5b. Darwin `alien-link` TOCTOU: wrapper edits m0.aln (+10 -> +99) mid-build and reverts to +10.
+         (dd (cat wd "/darwin_toctou"))
+         (_mk (sys-mkdir dd))
+         (dm0 (cat dd "/m0.aln"))
+         (dent (cat dd "/ent.aln"))
+         (dman (cat dd "/d.manifest"))
+         (_wd0 (write-file dm0 "(module m0 (export f0) (def f0 ((x i64)) -> i64 (+ x 10)))\n"))
+         (_wde (write-file dent "(import m0)\n(def main () -> i64 (m0/f0 5))\n"))
+         (_wdm (write-file dman (cat dent "\n" dm0 "\n")))
+         (c-clean (cat wd "/darwin_clean_cache"))
+         (a-clean (cat dd "/clean.a"))
+         (rclean (run-timed (list alink "--manifest" dman "--compiler" acomp "--target" "aarch64-apple-darwin"
+                                  "--cache-dir" c-clean "--out" a-clean "--json")))
+         (sha-clean (file-sha a-clean))
+         (w2 (cat wd "/wrap_darwin.sh"))
+         (_ww2 (bytes-write-file
+                 (cat "#!/bin/sh\n"
+                      "printf '(module m0 (export f0) (def f0 ((x i64)) -> i64 (+ x 99)))\\n' > \"" dm0 "\"\n"
+                      "\"" acomp "\" \"$@\"\n"
+                      "rc=$?\n"
+                      "printf '(module m0 (export f0) (def f0 ((x i64)) -> i64 (+ x 10)))\\n' > \"" dm0 "\"\n"
+                      "exit $rc\n")
+                 w2 493))
+         (c-race (cat wd "/darwin_race_cache"))
+         (a-r1 (cat dd "/raced1.a"))
+         (a-r2 (cat dd "/raced2.a"))
+         (rr1 (run-timed (list alink "--manifest" dman "--compiler" w2 "--target" "aarch64-apple-darwin"
+                               "--cache-dir" c-race "--out" a-r1 "--json")))
+         (rr2 (run-timed (list alink "--manifest" dman "--compiler" w2 "--target" "aarch64-apple-darwin"
+                               "--cache-dir" c-race "--out" a-r2 "--json")))
+         (f1 (report (and (fx= (at rclean 0) 0) (fx= (at rr1 0) 0) (fx= (at rr2 0) 0)
+                          (fx> (len sha-clean) 0)
+                          (equal (file-sha a-r1) sha-clean)
+                          (equal (file-sha a-r2) sha-clean)
+                          (fx>= (string-find (at rr2 1) "\"obj_hit\": true," 0) 0))
+               "alien-link Darwin immune to mid-build source edit+revert TOCTOU (byte-identical to clean)"
+               (cat "rc_c=" (str (at rclean 0)) " rc1=" (str (at rr1 0)) " rc2=" (str (at rr2 0))
+                    " eq1=" (str (equal (file-sha a-r1) sha-clean))
+                    " eq2=" (str (equal (file-sha a-r2) sha-clean))))))
+    (fx+ f0 f1)))
+
+;; Script entrypoint running all Track 3 verification checks inside an isolated temp directory.
+(def xa-cli-main () -> i64 (!io !fs !exec !try)
+  (let ((repo (sys-getcwd)))
+    (sh/with-temp-dir "p4_modcache_macho"
+      (lambda (wd)
+        (let* ((f1 (check-modcache-all-targets repo wd))
+               (f2 (check-modcache-security repo wd))
+               (f3 (check-macho-deadstrip-audit wd))
+               (f4 (check-alien-link-darwin repo wd))
+               (f5 (check-toctou-resistance repo wd))
+               (tot (fx+ f1 (fx+ f2 (fx+ f3 (fx+ f4 f5))))))
+          (if (fx= tot 0)
+            (progn (print "[PASS] p4_modcache_macho_test: all checks passed") 0)
+            (progn (print (cat "[FAIL] p4_modcache_macho_test: " (str tot) " failure(s)")) 1)))))))

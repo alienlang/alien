@@ -1,4 +1,4 @@
-// [Alien pure view (cpp) | 160 fns, 0 structs | 58 effectful]
+// [Alien pure view (cpp) | 177 fns, 0 structs | 71 effectful]
 // effects: sys-exec=6
 
 #include <any>
@@ -554,6 +554,7 @@ inline int64_t al_bytes_u32_at(const std::string& s, int64_t i) {
     (static_cast<uint32_t>(static_cast<unsigned char>(s[k + 3])) << 24));
 }
 template <typename F> inline std::vector<AlVal> al_try(F&& fn) { return {AlVal(fn())}; }
+inline std::vector<AlVal> al_try_parse_lisp(const std::string&) { return {}; }
 inline std::string al_read_file(const std::string&) { return {}; }
 inline AlVal al_write_file(const std::string&, const std::string&) { return nullptr; }
 inline std::vector<AlVal> al_sys_exec(const AlVal&, const std::string&) { return {}; }
@@ -563,6 +564,7 @@ inline int64_t al_sys_unlink(const std::string&) { return 0; }
 [[nodiscard]] AlVal xac_getenv(std::string name);
 [[nodiscard]] bool xac_has_dot_seg_p(XacStrlist segs);
 [[nodiscard]] AlVal xac_path_symlink_hit(AlVal path);
+[[nodiscard]] XacResult<AlVal> xac_scan_file_imports(std::string path, std::string txt);
 [[nodiscard]] bool xac_mac_any_outside_p(XacStrlist syms, XacStrset local, XacStrset target);
 [[nodiscard]] bool xac_mac_match_cls_nullary_p(AlVal cls, XacStrset m_defs, XacStrset amb_nulls);
 [[nodiscard]] XacTagged<AlVal> xac_prepare_bundled_file(XacOpts opts, std::string entry_path, std::string self_dir);
@@ -944,7 +946,6 @@ inline int64_t al_sys_unlink(const std::string&) { return 0; }
 }
 
 /// Format the SHA-256 of source bytes without delegating to a subprocess.
-// local
 [[nodiscard]] std::string xac_macro_digest(std::string src) {
   return xac_macro_hex_loop(al_sha256(src), int64_t{0}, nullptr);
 }
@@ -1333,7 +1334,6 @@ inline int64_t al_sys_unlink(const std::string&) { return 0; }
 }
 
 /// Delete only private staging files or directories. Cache entries are never passed to cleanup.
-// local
 // effects: (!fs !exec !try)
 [[nodiscard]] AlVal xac_cleanup_source_stage(AlVal pair) {
   if (al_truthy(pair)) {
@@ -1352,7 +1352,6 @@ inline int64_t al_sys_unlink(const std::string&) { return 0; }
 }
 
 /// Snapshot source in private staging so a later cache replacement or prune cannot change compiler input.
-// local
 // effects: (!fs !exec !try)
 [[nodiscard]] XacResult<AlVal> xac_stage_source(std::string src) {
   const auto sf = xac_alloc_staging_file(xac_tmp_base(), src);
@@ -1601,6 +1600,7 @@ inline int64_t al_sys_unlink(const std::string&) { return 0; }
     al_equal(k, "lean-out") ||
     al_equal(k, "compiler") ||
     al_equal(k, "lib-dir") ||
+    al_equal(k, "mod-cache") ||
     al_equal(k, "no-macro-cache") ||
     al_equal(k, "json") ||
     al_equal(k, "assemble"));
@@ -1771,6 +1771,7 @@ inline int64_t al_sys_unlink(const std::string&) { return 0; }
     al_equal(k, "emit-air") ||
     al_equal(k, "emit-air-l") ||
     al_equal(k, "no-macro-cache") ||
+    al_equal(k, "mod-cache") ||
     al_equal(k, "file") ||
     al_equal(k, "orig-file") ||
     al_equal(k, "compiler") ||
@@ -2590,6 +2591,455 @@ inline int64_t al_sys_unlink(const std::string&) { return 0; }
   }
 }
 
+/// Return true when `--mod-cache` is not disabled by global or script cache bypass env vars.
+// local
+// effects: (!fs-ro !exec !try)
+[[nodiscard]] bool xac_mc_enabled_p() {
+  return ((!(al_equal(xac_getenv("NO_CACHE"), "1"))) &&
+    (!(al_equal(xac_getenv("ALIEN_NO_MOD_CACHE"), "1"))) &&
+    (!(al_equal(xac_getenv("ALIEN_NO_DERIVED_CACHE"), "1"))) &&
+    (!(al_equal(xac_getenv("ALIEN_SCRIPT_NO_CACHE"), "1"))));
+}
+
+/// Build private user-owned candidate roots for bare `--mod-cache` (never falling back to world-shared `/tmp`).
+// local
+// effects: (!fs-ro !exec !try)
+[[nodiscard]] std::vector<AlVal> xac_mc_default_roots() {
+  const auto direct = xac_macro_cache_env("ALIEN_MOD_CACHE");
+  if (al_truthy(direct)) {
+    if (al_truthy(xac_abs_path_p(direct))) {
+      return std::vector<AlVal>{al_cons(direct, nullptr)};
+    } else {
+      return {};
+    }
+  } else {
+    const auto derived = xac_macro_cache_env("ALIEN_DERIVED_CACHE");
+    if (al_truthy(derived)) {
+      if (al_truthy(xac_abs_path_p(derived))) {
+        return std::vector<AlVal>{al_cons(xac_path_join(derived, "modcache"), true)};
+      } else {
+        return {};
+      }
+    } else {
+      const auto xdg = xac_macro_cache_env("XDG_CACHE_HOME");
+      if (al_truthy(xac_abs_path_p(xdg))) {
+        return std::vector<AlVal>{al_cons(xac_path_join(xdg, "alien-modcache"), nullptr)};
+      } else {
+        const auto home = xac_macro_cache_env("HOME");
+        const auto rt = xac_macro_cache_env("XDG_RUNTIME_DIR");
+        const auto c2 = al_if(al_truthy(xac_abs_path_p(rt)), [&]() { return al_list(al_cons(xac_path_join(rt, "alien-modcache"), nullptr)); }, [&]() { return nullptr; });
+        if (al_truthy(xac_abs_path_p(home))) {
+          return al_cons(al_cons(xac_path_join(home, ".cache/alien-modcache"), true), al_cons(al_cons(xac_path_join(home, ".alien-modcache"), nullptr), c2));
+        } else {
+          return c2;
+        }
+      }
+    }
+  }
+}
+
+/// Filter out `.` segments while rejecting `..` segments; returns `(cons t segs)` or `(cons nil nil)`.
+// local
+[[nodiscard]] std::pair<bool, AlVal> xac_mc_clean_segs(XacStrlist segs, XacStrlist acc) {
+  if (al_is_null(segs)) {
+    return std::pair<bool, AlVal>{true, al_reverse(acc)};
+  } else if (al_equal(al_head(segs), ".")) {
+    return xac_mc_clean_segs(al_tail(segs), acc);
+  } else if (al_equal(al_head(segs), "..")) {
+    return std::pair<bool, AlVal>{nullptr, nullptr};
+  } else {
+    return xac_mc_clean_segs(al_tail(segs), al_cons(al_head(segs), acc));
+  }
+}
+
+/// Normalize an explicit `--mod-cache` directory to a clean absolute path (resolving relative paths against CWD).
+// local
+// effects: (!fs-ro !try)
+[[nodiscard]] AlVal xac_mc_norm_abs(std::string raw) {
+  if ((al_len(raw) == int64_t{0}) || al_truthy(xac_has_bad_path_ctrl_p(raw))) {
+    return nullptr;
+  } else {
+    const auto abs = [&]() -> AlVal {
+      if (al_truthy(xac_abs_path_p(raw))) {
+        return raw;
+      } else {
+        const auto cr = al_try([=]() -> AlVal {
+          return sys_getcwd();
+        });
+        if (al_eq(al_at_c<0>(cr), al_sym("ok")) &&
+          al_is_str(al_at_c<1>(cr)) &&
+          al_truthy(xac_abs_path_p(al_at_c<1>(cr)))) {
+          return xac_path_join(al_at_c<1>(cr), raw);
+        } else {
+          return nullptr;
+        }
+      }
+    }();
+    const auto segs = al_if(al_is_str(abs), [&]() { return xac_split_path_segs(abs); }, [&]() { return nullptr; });
+    const auto cln = al_if(al_is_pair(segs), [&]() { return xac_mc_clean_segs(segs, nullptr); }, [&]() { return al_cons(nullptr, nullptr); });
+    if (al_truthy(al_head(cln)) && al_is_pair(al_tail(cln))) {
+      return al_cons(al_cat("/", al_string_join(al_tail(cln), "/")), al_tail(cln));
+    } else {
+      return nullptr;
+    }
+  }
+}
+
+/// Resolve and strictly validate the `--mod-cache` directory via mode-0700 non-symlink DAC checks.
+/// Returns `('ok . abs-dir)`, `('off . nil)` when disabled/unavailable, or `('err . msg)` on unsafe explicit `--mod-cache`.
+// effects: (!fs !exec !try)
+[[nodiscard]] XacTagged<AlVal> xac_mc_resolve_dir_checked(XacOpts opts) {
+  if (!xac_mc_enabled_p()) {
+    return al_cons(al_sym("off"), nullptr);
+  } else {
+    const auto opt_v = al_get(opts, "mod-cache");
+    if (al_is_str(opt_v) && (al_len(opt_v) > int64_t{0})) {
+      if (!(al_truthy(al_head(xac_mc_clean_segs(xac_split_path_segs(opt_v), nullptr))))) {
+        return al_cons(al_sym("err"), al_cat("unsafe --mod-cache directory: ", opt_v, " (--mod-cache path must not contain '..')"));
+      } else {
+        const auto norm = al_if(xac_macro_cache_dac_p(), [&]() { return xac_mc_norm_abs(opt_v); }, [&]() { return nullptr; });
+        if (al_is_null(norm)) {
+          return al_cons(al_sym("err"), al_cat("unsafe --mod-cache directory: ", opt_v, " (must be a private mode-0700 non-symlink directory)"));
+        } else {
+          const auto ready = xac_macro_ensure_dir(al_head(norm), al_tail(norm), false);
+          if (al_is_str(ready)) {
+            return al_cons(al_sym("ok"), ready);
+          } else {
+            return al_cons(al_sym("err"), al_cat("unsafe --mod-cache directory: ", opt_v, " (must be a private mode-0700 non-symlink directory)"));
+          }
+        }
+      }
+    } else if (al_is_str(opt_v)) {
+      const auto ready = al_if(xac_macro_cache_dac_p(), [&]() { return xac_macro_try_roots(xac_mc_default_roots()); }, [&]() { return nullptr; });
+      if (al_is_str(ready)) {
+        return al_cons(al_sym("ok"), ready);
+      } else {
+        return al_cons(al_sym("off"), nullptr);
+      }
+    } else {
+      const auto env_v = xac_macro_cache_env("ALIEN_MOD_CACHE");
+      const auto roots = al_if((al_truthy(env_v) && al_truthy(xac_abs_path_p(env_v))), [&]() { return al_list(al_cons(env_v, nullptr)); }, [&]() { return nullptr; });
+      const auto ready = al_if(((!al_list_empty(roots)) && xac_macro_cache_dac_p()), [&]() { return xac_macro_try_roots(roots); }, [&]() { return nullptr; });
+      if (al_is_str(ready)) {
+        return al_cons(al_sym("ok"), ready);
+      } else {
+        return al_cons(al_sym("off"), nullptr);
+      }
+    }
+  }
+}
+
+/// Compute a verified compiler binary SHA-256 fingerprint cached inside `mc-dir`, failing closed (nil) on any error.
+// effects: (!fs !exec !try)
+[[nodiscard]] AlVal xac_mc_comp_fp(std::string mc_dir, AlVal compiler) {
+  if (!(al_is_str(compiler) && (al_len(compiler) > int64_t{0}))) {
+    return nullptr;
+  } else {
+    const auto path = xac_realpath(compiler);
+    const auto st = al_if(al_is_str(path), [&]() { return xac_try_stat(path); }, [&]() { return nullptr; });
+    const auto dig = al_if(al_truthy(xac_stat_regular_p(st)), [&]() { return xac_macro_compiler_digest(mc_dir, path, al_head(st)); }, [&]() { return nullptr; });
+    if (al_is_str(dig) && (al_len(dig) == int64_t{64}) && al_equal(st, xac_try_stat(path))) {
+      return dig;
+    } else {
+      return nullptr;
+    }
+  }
+}
+
+/// Resolve the running CLI binary path via `/proc/self/exe` (zero `!io`, Linux) or `argv0` fallback (macOS).
+// local
+// effects: (!fs-ro !try)
+[[nodiscard]] AlVal xac_mc_self_exe_path(AlVal argv0) {
+  const auto out = sys_readlink("/proc/self/exe");
+  if (al_is_str(out) && (al_len(out) > int64_t{1}) && al_truthy(xac_abs_path_p(out))) {
+    return out;
+  } else if (al_is_str(argv0) && (al_len(argv0) > int64_t{0})) {
+    return xac_realpath(argv0);
+  } else {
+    return nullptr;
+  }
+}
+
+/// Compute the verified SHA-256 fingerprint of the running `alien` CLI driver binary, failing closed (nil) on error.
+// effects: (!fs !exec !try)
+[[nodiscard]] AlVal xac_mc_self_fp(std::string mc_dir) {
+  return xac_mc_comp_fp(mc_dir, xac_mc_self_exe_path(nullptr));
+}
+
+/// Build a Layer-1 `--mod-cache` metadata context keyed on the CLI self-exe digest, propagating unsafe explicit dir errors.
+// local
+// effects: (!fs !exec !try)
+[[nodiscard]] XacTagged<AlVal> xac_mc_meta_context(XacOpts opts) {
+  const auto dr = xac_mc_resolve_dir_checked(opts);
+  if (al_eq(al_head(dr), al_sym("err"))) {
+    return dr;
+  } else if (!(al_eq(al_head(dr), al_sym("ok")))) {
+    return al_cons(al_sym("off"), nullptr);
+  } else {
+    const auto dir = al_tail(dr);
+    const auto sfp = xac_mc_self_fp(dir);
+    if (al_is_str(sfp)) {
+      return al_cons(al_sym("ok"), al_cons(dir, sfp));
+    } else {
+      return al_cons(al_sym("off"), nullptr);
+    }
+  }
+}
+
+/// Collect `--mod-cache` artifact filenames (`.mc1`, `.mc2`, `.mc3`) for bounded pruning.
+// local
+[[nodiscard]] XacStrlist xac_mc_prune_files(XacStrlist names, XacStrlist acc) {
+  if (al_is_null(names)) {
+    return acc;
+  } else {
+    const auto nm = al_head(names);
+    const auto n = al_len(nm);
+    const auto ok = al_or(
+      al_and(
+        (n == int64_t{72}),
+        [&]() -> AlVal {
+          return al_and(
+            xac_starts_with_p(nm, "mod_"),
+            [&]() -> AlVal {
+              return al_and(
+                xac_str_ends_with_p(nm, ".mc1"),
+                [&]() -> AlVal {
+                  return xac_macro_hex64_loop(al_sub(nm, int64_t{4}, int64_t{68}), int64_t{0});
+                }
+              );
+            }
+          );
+        }
+      ),
+      [&]() -> AlVal {
+        return al_or(
+          al_and(
+            (n == int64_t{71}),
+            [&]() -> AlVal {
+              return al_and(
+                xac_starts_with_p(nm, "pf_"),
+                [&]() -> AlVal {
+                  return al_and(
+                    xac_str_ends_with_p(nm, ".mc2"),
+                    [&]() -> AlVal {
+                      return xac_macro_hex64_loop(al_sub(nm, int64_t{3}, int64_t{67}), int64_t{0});
+                    }
+                  );
+                }
+              );
+            }
+          ),
+          [&]() -> AlVal {
+            return al_and(
+              (n == int64_t{72}),
+              [&]() -> AlVal {
+                return al_and(
+                  xac_starts_with_p(nm, "art_"),
+                  [&]() -> AlVal {
+                    return al_and(
+                      xac_str_ends_with_p(nm, ".mc3"),
+                      [&]() -> AlVal {
+                        return xac_macro_hex64_loop(al_sub(nm, int64_t{4}, int64_t{68}), int64_t{0});
+                      }
+                    );
+                  }
+                );
+              }
+            );
+          }
+        );
+      }
+    );
+    return xac_mc_prune_files(
+      al_tail(names),
+      al_if(al_truthy(ok), [&]() { return al_cons(nm, acc); }, [&]() { return acc; })
+    );
+  }
+}
+
+/// Unlink excess `--mod-cache` files beyond the per-directory cap, never removing `keep`.
+// local
+// effects: !fs
+[[nodiscard]] AlVal xac_mc_prune_loop(std::string dir, XacStrlist files, std::string keep, int64_t excess) {
+  if (al_is_null(files) || (excess <= int64_t{0})) {
+    return nullptr;
+  } else {
+    const auto p = xac_path_join(dir, al_head(files));
+    const auto rm = [&]() -> AlVal {
+      if (al_equal(p, keep)) {
+        return int64_t{0};
+      } else if (al_truthy(al_sys_unlink(p))) {
+        return int64_t{1};
+      } else {
+        return int64_t{0};
+      }
+    }();
+    return xac_mc_prune_loop(dir, al_tail(files), keep, al_fx_sub(excess, rm));
+  }
+}
+
+/// Best-effort bounded pruning of `--mod-cache` entries (cap 1024 entries) after publication.
+// effects: (!fs !try)
+[[nodiscard]] AlVal xac_mc_prune_dir(std::string dir, std::string keep) {
+  (void)(al_try([=]() -> AlVal {
+    const auto names = sys_readdir(dir);
+    const auto files = xac_mc_prune_files(names, nullptr);
+    const auto n = al_len(files);
+    if (n > int64_t{1024}) {
+      return xac_mc_prune_loop(dir, files, keep, al_fx_sub(n, int64_t{1024}));
+    } else {
+      return nullptr;
+    }
+  }));
+  return nullptr;
+}
+
+/// Verify that every element of `xs` is a string.
+// local
+[[nodiscard]] bool xac_mc_str_list_p(AlVal xs) {
+  if (al_is_null(xs)) {
+    return true;
+  } else if (al_is_pair(xs) && al_is_str(al_head(xs))) {
+    return xac_mc_str_list_p(al_tail(xs));
+  } else {
+    return false;
+  }
+}
+
+/// Convert a list of strings into a `xac-StrSet` map.
+// local
+[[nodiscard]] XacStrset xac_mc_strs_to_set(XacStrlist xs, XacStrset acc) {
+  if (al_is_null(xs)) {
+    return acc;
+  } else {
+    return xac_mc_strs_to_set(al_tail(xs), al_put(acc, al_head(xs), true));
+  }
+}
+
+/// Read and verify a private mode-0600 `ALNMC1` per-module metadata entry bound to `key`; returns vec or nil.
+// local
+// effects: (!fs-ro !try)
+[[nodiscard]] AlVal xac_mc_read_meta(std::string path, std::string key) {
+  const auto st = xac_try_lstat(path);
+  if (!(al_truthy(st) &&
+    (al_nth(int64_t{2}, st) == int64_t{33152}) &&
+    (al_head(st) <= int64_t{4194304}))) {
+    return nullptr;
+  } else {
+    const auto r = al_try([=]() -> AlVal {
+      return al_read_file(path);
+    });
+    if (!(al_eq(al_at_c<0>(r), al_sym("ok")) && al_is_str(al_at_c<1>(r)))) {
+      return nullptr;
+    } else {
+      const auto raw = al_at_c<1>(r);
+      const auto n = al_len(raw);
+      if ((n < int64_t{74}) ||
+        (!(al_equal(al_sub(raw, int64_t{0}, int64_t{7}), "ALNMC1\n"))) ||
+        (!(al_at(raw, int64_t{71}) == int64_t{10}))) {
+        return nullptr;
+      } else {
+        const auto csum = al_sub(raw, int64_t{7}, int64_t{71});
+        const auto payload = al_sub(raw, int64_t{72}, n);
+        const auto want = xac_macro_digest(al_cat("ALNMC1-SUM\n", key, "\n", payload));
+        if (!(al_equal(want, csum))) {
+          return nullptr;
+        } else {
+          const auto pr = al_try_parse_lisp(payload);
+          if (!(al_eq(al_at_c<0>(pr), al_sym("ok")) &&
+            al_is_pair(al_at_c<1>(pr)) &&
+            al_is_null(al_tail(al_at_c<1>(pr))))) {
+            return nullptr;
+          } else {
+            const auto rec = al_head(al_at_c<1>(pr));
+            if (al_is_pair(rec) &&
+              al_is_pair(al_tail(rec)) &&
+              al_is_pair(al_tail(al_tail(rec))) &&
+              al_is_null(al_tail(al_tail(al_tail(rec)))) &&
+              xac_mc_str_list_p(al_head(rec)) &&
+              xac_mc_str_list_p(al_head(al_tail(rec)))) {
+              return std::vector<AlVal>{
+                xac_mc_strs_to_set(al_head(rec), AlMap{}),
+                al_head(al_tail(rec)),
+                (!(al_is_null(al_nth(int64_t{2}, rec)))),
+              };
+            } else {
+              return nullptr;
+            }
+          }
+        }
+      }
+    }
+  }
+}
+
+/// Atomically write a key-bound mode-0600 `ALNMC1` metadata entry via random UUID temp + `sys-rename` + pruning.
+// local
+// effects: (!fs !try)
+[[nodiscard]] AlVal xac_mc_write_meta(std::string dir, std::string path, std::string key, XacStrset inlines, XacStrlist imps, bool single_p) {
+  const auto id = xac_read_proc_uuid();
+  if (al_is_null(id)) {
+    return nullptr;
+  } else {
+    const auto payload = al_format_sexp(al_list(
+      al_map_keys(inlines),
+      imps,
+      al_if(single_p, [&]() { return true; }, [&]() { return nullptr; })
+    ));
+    const auto csum = xac_macro_digest(al_cat("ALNMC1-SUM\n", key, "\n", payload));
+    const auto body = al_cat("ALNMC1\n", csum, "\n", payload);
+    const auto tmp = xac_path_join(dir, al_cat(".tmp.", id, ".mc1"));
+    const auto wr = al_try([=]() -> AlVal {
+      return al_and(
+        bytes_write_file(body, tmp, int64_t{384}),
+        [&]() -> AlVal {
+          return sys_rename(tmp, path);
+        }
+      );
+    });
+    if (al_eq(al_at_c<0>(wr), al_sym("ok")) && al_truthy(al_at_c<1>(wr))) {
+      return xac_mc_prune_dir(dir, path);
+    } else {
+      (void)(al_try([=]() -> AlVal {
+        return al_sys_unlink(tmp);
+      }));
+      return nullptr;
+    }
+  }
+}
+
+/// Scan imports for one file, serving from `--mod-cache` when `mc-ctx` is active and valid.
+// local
+// effects: (!fs !try)
+[[nodiscard]] XacResult<AlVal> xac_mc_scan_file_imports(AlVal mc_ctx, std::string path, std::string txt) {
+  if (al_is_null(mc_ctx)) {
+    return xac_scan_file_imports(path, txt);
+  } else {
+    const auto key = xac_macro_digest(al_cat("ALNMC1-META\n", al_tail(mc_ctx), "\n", al_str(al_len(txt)), "\n", txt));
+    const auto cpath = xac_path_join(al_head(mc_ctx), al_cat("mod_", key, ".mc1"));
+    const auto hit = xac_mc_read_meta(cpath, key);
+    if (!al_is_null(hit)) {
+      return al_cons(true, hit);
+    } else {
+      const auto res = xac_scan_file_imports(path, txt);
+      if (al_truthy(al_head(res))) {
+        const auto info = al_tail(res);
+        (void)(xac_mc_write_meta(
+          al_head(mc_ctx),
+          cpath,
+          key,
+          al_at_c<0>(info),
+          al_at_c<1>(info),
+          al_truthy(al_at_c<2>(info))
+        ));
+        return res;
+      } else {
+        return res;
+      }
+    }
+  }
+}
+
 /// Parse an Alien source file and extract its inline module names and external import list.
 [[nodiscard]] XacResult<AlVal> xac_scan_file_imports(std::string path, std::string txt) {
   return xac_let_ok_with(
@@ -2610,8 +3060,8 @@ inline int64_t al_sys_unlink(const std::string&) { return 0; }
 }
 
 /// Resolve dependencies in topological order, retaining each file's name, imports and single-module flag for Tier 1.
-// effects: (!fs-ro !exec !try)
-[[nodiscard]] XacResult<AlVal> xac_resolve_dfs_loop(std::vector<AlVal> stack, XacStrset visiting, XacStrlist active, XacStrset visited, int64_t cnt, std::vector<AlVal> ordered_rev, std::string entry_dir, AlVal lib_dir) {
+// effects: (!fs !exec !try)
+[[nodiscard]] XacResult<AlVal> xac_resolve_dfs_loop(std::vector<AlVal> stack, XacStrset visiting, XacStrlist active, XacStrset visited, int64_t cnt, std::vector<AlVal> ordered_rev, std::string entry_dir, AlVal lib_dir, AlVal mc_ctx) {
   if (al_list_empty(stack)) {
     return al_cons(true, al_reverse(ordered_rev));
   } else {
@@ -2628,7 +3078,8 @@ inline int64_t al_sys_unlink(const std::string&) { return 0; }
         cnt,
         al_cons(al_nth(int64_t{2}, fr), ordered_rev),
         entry_dir,
-        lib_dir
+        lib_dir,
+        mc_ctx
       );
     } else {
       const auto depth = al_nth(int64_t{2}, fr);
@@ -2641,7 +3092,8 @@ inline int64_t al_sys_unlink(const std::string&) { return 0; }
           cnt,
           ordered_rev,
           entry_dir,
-          lib_dir
+          lib_dir,
+          mc_ctx
         );
       } else if (al_has(visiting, mname)) {
         return al_cons(nullptr, al_cat("Module error: circular import detected: ", xac_format_cycle_loop(active, mname, al_list(mname))));
@@ -2656,7 +3108,7 @@ inline int64_t al_sys_unlink(const std::string&) { return 0; }
           [&]() -> AlVal {
             const auto mtxt = al_read_file(mpath);
             return xac_let_ok(
-              (info(xac_scan_file_imports(mpath, mtxt)))(),
+              (info(xac_mc_scan_file_imports(mc_ctx, mpath, mtxt)))(),
               [&]() -> AlVal {
                 const auto inlines = al_at_c<0>(info);
                 const auto imps = al_at_c<1>(info);
@@ -2677,7 +3129,8 @@ inline int64_t al_sys_unlink(const std::string&) { return 0; }
                     al_fx_add(cnt, int64_t{1}),
                     ordered_rev,
                     entry_dir,
-                    lib_dir
+                    lib_dir,
+                    mc_ctx
                   );
                 }
               }()
@@ -2731,64 +3184,71 @@ inline int64_t al_sys_unlink(const std::string&) { return 0; }
 
 /// Resolve transitive imports and retain their metadata for macro expansion, with the entry record last.
 // local
-// effects: (!fs-ro !exec !try)
+// effects: (!fs !exec !try)
 [[nodiscard]] XacTagged<AlVal> xac_resolve_entry_deps_info(XacOpts opts, std::string entry_path, bool lib_ok) {
   const auto lib_err = al_if(lib_ok, [&]() { return nullptr; }, [&]() { return xac_validate_lib_dir(opts); });
   if (!al_is_null(lib_err)) {
     return al_cons(al_sym("err"), lib_err);
   } else {
-    const auto src = al_read_file(entry_path);
-    if (!xac_src_may_have_import_code_p(src)) {
-      return al_cons(al_sym("direct"), al_cons(entry_path, src));
+    const auto mc_res = xac_mc_meta_context(opts);
+    if (al_eq(al_head(mc_res), al_sym("err"))) {
+      return mc_res;
     } else {
-      return xac_let_ok_with(
-        e(al_cons(al_sym("err"), e)),
-        (info(xac_scan_file_imports(entry_path, src)))(),
-        [&]() -> AlVal {
-          const auto inlines = al_at_c<0>(info);
-          const auto imps = al_at_c<1>(info);
-          const auto ext_imps = xac_filter_ext_imports_loop(imps, inlines, nullptr);
-          if (al_is_null(ext_imps)) {
-            return al_cons(al_sym("direct"), al_cons(entry_path, src));
-          } else {
-            const auto entry_dir = xac_dirname(entry_path);
-            const auto lib_dir = al_get(opts, "lib-dir");
-            const auto init_st = xac_push_visit_frames(al_reverse(ext_imps), int64_t{1}, {});
-            return xac_let_ok_with(
-              e(al_cons(al_sym("err"), e)),
-              (mods(
-                xac_resolve_dfs_loop(
-                  init_st,
-                  AlMap{},
-                  nullptr,
-                  AlMap{},
-                  int64_t{0},
-                  {},
-                  entry_dir,
-                  lib_dir
-                )
-              ))(),
-              [&]() -> AlVal {
-                const auto pairs = xac_dep_source_pairs(mods, {});
-                if (xac_module_output_alias_p(al_get(opts, "bin"), pairs) ||
-                  (al_truthy(al_get(opts, "expand-macros")) &&
-                    xac_module_output_alias_p(al_get(opts, "lean-out"), pairs))) {
-                  return al_cons(al_sym("err"), "output aliases an imported source");
-                } else {
-                  return al_cons(al_sym("mods"), al_append(mods, al_list(std::vector<AlVal>{al_cons(entry_path, src), nullptr, nullptr, nullptr})));
-                }
-              }()
-            );
-          }
-        }()
-      );
+      const auto src = al_read_file(entry_path);
+      const auto mc_ctx = al_if(al_eq(al_head(mc_res), al_sym("ok")), [&]() { return al_tail(mc_res); }, [&]() { return nullptr; });
+      if (!xac_src_may_have_import_code_p(src)) {
+        return al_cons(al_sym("direct"), al_cons(entry_path, src));
+      } else {
+        return xac_let_ok_with(
+          e(al_cons(al_sym("err"), e)),
+          (info(xac_mc_scan_file_imports(mc_ctx, entry_path, src)))(),
+          [&]() -> AlVal {
+            const auto inlines = al_at_c<0>(info);
+            const auto imps = al_at_c<1>(info);
+            const auto ext_imps = xac_filter_ext_imports_loop(imps, inlines, nullptr);
+            if (al_is_null(ext_imps)) {
+              return al_cons(al_sym("direct"), al_cons(entry_path, src));
+            } else {
+              const auto entry_dir = xac_dirname(entry_path);
+              const auto lib_dir = al_get(opts, "lib-dir");
+              const auto init_st = xac_push_visit_frames(al_reverse(ext_imps), int64_t{1}, {});
+              return xac_let_ok_with(
+                e(al_cons(al_sym("err"), e)),
+                (mods(
+                  xac_resolve_dfs_loop(
+                    init_st,
+                    AlMap{},
+                    nullptr,
+                    AlMap{},
+                    int64_t{0},
+                    {},
+                    entry_dir,
+                    lib_dir,
+                    mc_ctx
+                  )
+                ))(),
+                [&]() -> AlVal {
+                  const auto pairs = xac_dep_source_pairs(mods, {});
+                  if (xac_module_output_alias_p(al_get(opts, "bin"), pairs) ||
+                    (al_truthy(al_get(opts, "expand-macros")) &&
+                      xac_module_output_alias_p(al_get(opts, "lean-out"), pairs))) {
+                    return al_cons(al_sym("err"), "output aliases an imported source");
+                  } else {
+                    return al_cons(al_sym("mods"), al_append(mods, al_list(std::vector<AlVal>{al_cons(entry_path, src), nullptr, nullptr, nullptr})));
+                  }
+                }()
+              );
+            }
+          }()
+        );
+      }
     }
   }
 }
 
 /// Return the original source pairs to callers that do not need Tier 1 dependency metadata.
 // local
-// effects: (!fs-ro !exec !try)
+// effects: (!fs !exec !try)
 [[nodiscard]] XacTagged<AlVal> xac_resolve_entry_deps_ex(XacOpts opts, std::string entry_path, bool lib_ok) {
   const auto r = xac_resolve_entry_deps_info(opts, entry_path, lib_ok);
   if (al_eq(al_head(r), al_sym("mods"))) {
@@ -2799,7 +3259,7 @@ inline int64_t al_sys_unlink(const std::string&) { return 0; }
 }
 
 /// Resolve transitive external imports for an entry file, guarding --lib-dir and output aliasing.
-// effects: (!fs-ro !exec !try)
+// effects: (!fs !exec !try)
 [[nodiscard]] XacTagged<AlVal> xac_resolve_entry_deps(XacOpts opts, std::string entry_path) {
   return xac_resolve_entry_deps_ex(opts, entry_path, false);
 }

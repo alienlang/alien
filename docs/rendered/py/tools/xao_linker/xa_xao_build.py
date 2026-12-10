@@ -1915,7 +1915,8 @@ def xal_output_input_alias(output, inputs):
         else:
             return xal_output_input_alias_loop(output, inputs, 16)
 
-# Normalize target triples (x86-64-linux/x86_64-linux, aarch64-linux/arm64-linux/aarch64/arm64) or return nil on invalid targets.
+# Normalize target triples (x86-64-linux/x86_64-linux, aarch64-linux/arm64-linux/aarch64/arm64,
+# aarch64-apple-darwin/arm64-darwin/macos-arm64) or return nil on invalid targets.
 def xal_norm_target(tgt: str):
     if (al_equal(tgt, "x86_64-linux") or al_equal(tgt, "x86-64-linux")):
         return "x86_64-linux"
@@ -1924,6 +1925,11 @@ def xal_norm_target(tgt: str):
         al_equal(tgt, "aarch64") or
         al_equal(tgt, "arm64")):
         return "aarch64-linux"
+    elif (al_equal(tgt, "aarch64-apple-darwin") or
+        al_equal(tgt, "arm64-darwin") or
+        al_equal(tgt, "macos-arm64") or
+        al_equal(tgt, "arm64-apple-darwin")):
+        return "aarch64-apple-darwin"
     else:
         return None
 
@@ -2131,7 +2137,7 @@ def xal_build_manifest_target_tc(manifest_path, out_elf, compiler_bin, cache_dir
         else xal_cache_dir_access_err(cache_dir)
     )
     if (ntgt is None):
-        return (None, ("Invalid target (expected x86_64-linux or aarch64-linux): " + target))
+        return (None, ("Invalid target (expected x86_64-linux, aarch64-linux, or aarch64-apple-darwin): " + target))
     elif al_truthy(cacc):
         return (None, cacc)
     else:
@@ -2537,11 +2543,13 @@ def xal_build_manifest_private(manifest_path: str, out_elf: str, compiler: list[
     target = xal_norm_target(("x86_64-linux" if ((raw_target is None) or al_equal(raw_target, "")) else raw_target))
     is_a64 = al_equal(target, "aarch64-linux")
     if (target is None):
-        return xal_fail_staged(stage_info, ("Invalid target (expected x86_64-linux or aarch64-linux): " + raw_target))
+        return xal_fail_staged(stage_info, ("Invalid target (expected x86_64-linux, aarch64-linux, or aarch64-apple-darwin): " + raw_target))
     elif ((workers < 0) or (workers > 64)):
         return xal_fail_staged(stage_info, "Invalid workers (must be 0..64)")
     elif ((bss_size < 0) or (bss_size > 268435456)):
         return xal_fail_staged(stage_info, "Invalid bss-size (must be 0..268435456)")
+    elif al_equal(target, "aarch64-apple-darwin"):
+        return xal_build_macho_manifest(manifest_path, out_elf, compiler, cache_dir, wb_pair, t_tot0)
     else:
         return xal_let_chain(
             xal_fail_staged(stage_info),

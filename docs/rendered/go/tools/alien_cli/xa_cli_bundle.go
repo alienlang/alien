@@ -1,4 +1,4 @@
-// [Alien pure view (go) | 160 fns, 0 structs | 58 effectful]
+// [Alien pure view (go) | 177 fns, 0 structs | 71 effectful]
 // effects: sys-exec=6
 package alien
 
@@ -542,7 +542,6 @@ func xacMacroHexLoop(raw string, i int64, acc XacStrlist) string {
 }
 
 // Format the SHA-256 of source bytes without delegating to a subprocess.
-// local
 func xacMacroDigest(src string) string {
 	return xacMacroHexLoop(sha256(src), 0, nil)
 }
@@ -919,7 +918,6 @@ func xacMacroPublish(ctx any, entry string, body string) any {
 }
 
 // Delete only private staging files or directories. Cache entries are never passed to cleanup.
-// local
 // !caps: (!fs !exec !try)
 func xacCleanupSourceStage(pair any) any {
 	if alTruthy(pair) {
@@ -940,7 +938,6 @@ func xacCleanupSourceStage(pair any) any {
 }
 
 // Snapshot source in private staging so a later cache replacement or prune cannot change compiler input.
-// local
 // !caps: (!fs !exec !try)
 func xacStageSource(src string) XacResult[any] {
 	sf := xacAllocStagingFile(xacTmpBase(), src)
@@ -1192,6 +1189,7 @@ func xacExpandMacrosAllowedKeyP(k string) bool {
 		alEqual(k, "lean-out") ||
 		alEqual(k, "compiler") ||
 		alEqual(k, "lib-dir") ||
+		alEqual(k, "mod-cache") ||
 		alEqual(k, "no-macro-cache") ||
 		alEqual(k, "json") ||
 		alEqual(k, "assemble"))
@@ -1353,6 +1351,7 @@ func xacEmitAirAllowedKeyP(k string) bool {
 		alEqual(k, "emit-air") ||
 		alEqual(k, "emit-air-l") ||
 		alEqual(k, "no-macro-cache") ||
+		alEqual(k, "mod-cache") ||
 		alEqual(k, "file") ||
 		alEqual(k, "orig-file") ||
 		alEqual(k, "compiler") ||
@@ -2141,6 +2140,422 @@ func xacPushVisitFrames(imps XacStrlist, depth int64, stack []any) []any {
 	}
 }
 
+// Return true when `--mod-cache` is not disabled by global or script cache bypass env vars.
+// local
+// !caps: (!fs-ro !exec !try)
+func xacMcEnabledP() bool {
+	return ((!(alEqual(xacGetenv("NO_CACHE"), "1"))) &&
+		(!(alEqual(xacGetenv("ALIEN_NO_MOD_CACHE"), "1"))) &&
+		(!(alEqual(xacGetenv("ALIEN_NO_DERIVED_CACHE"), "1"))) &&
+		(!(alEqual(xacGetenv("ALIEN_SCRIPT_NO_CACHE"), "1"))))
+}
+
+// Build private user-owned candidate roots for bare `--mod-cache` (never falling back to world-shared `/tmp`).
+// local
+// !caps: (!fs-ro !exec !try)
+func xacMcDefaultRoots() []any {
+	direct := xacMacroCacheEnv("ALIEN_MOD_CACHE")
+	if alTruthy(direct) {
+		if alTruthy(xacAbsPathP(direct)) {
+			return []any{alCons(direct, nil)}
+		} else {
+			panic("non-exhaustive")
+		}
+	} else {
+		derived := xacMacroCacheEnv("ALIEN_DERIVED_CACHE")
+		if alTruthy(derived) {
+			if alTruthy(xacAbsPathP(derived)) {
+				return []any{alCons(xacPathJoin(derived, "modcache"), true)}
+			} else {
+				panic("non-exhaustive")
+			}
+		} else {
+			xdg := xacMacroCacheEnv("XDG_CACHE_HOME")
+			if alTruthy(xacAbsPathP(xdg)) {
+				return []any{alCons(xacPathJoin(xdg, "alien-modcache"), nil)}
+			} else {
+				home := xacMacroCacheEnv("HOME")
+				rt := xacMacroCacheEnv("XDG_RUNTIME_DIR")
+				c2 := func() any { if alTruthy(xacAbsPathP(rt)) { return []any{alCons(xacPathJoin(rt, "alien-modcache"), nil)} }; return nil }()
+				if alTruthy(xacAbsPathP(home)) {
+					return alCons(alCons(xacPathJoin(home, ".cache/alien-modcache"), true), alCons(alCons(xacPathJoin(home, ".alien-modcache"), nil), c2))
+				} else {
+					return c2
+				}
+			}
+		}
+	}
+}
+
+// Filter out `.` segments while rejecting `..` segments; returns `(cons t segs)` or `(cons nil nil)`.
+// local
+func xacMcCleanSegs(segs XacStrlist, acc XacStrlist) struct{ Head bool; Tail any } {
+	if (segs == nil) {
+		return struct{ Head bool; Tail any }{Head: true, Tail: reverse(acc)}
+	} else if alEqual(alHead(segs), ".") {
+		return xacMcCleanSegs(alTail(segs), acc)
+	} else if alEqual(alHead(segs), "..") {
+		return struct{ Head bool; Tail any }{Head: nil, Tail: nil}
+	} else {
+		return xacMcCleanSegs(alTail(segs), alCons(alHead(segs), acc))
+	}
+}
+
+// Normalize an explicit `--mod-cache` directory to a clean absolute path (resolving relative paths against CWD).
+// local
+// !caps: (!fs-ro !try)
+func xacMcNormAbs(raw string) any {
+	if ((alLen(raw) == 0) || alTruthy(xacHasBadPathCtrlP(raw))) {
+		return nil
+	} else {
+		abs := func() any {
+			if alTruthy(xacAbsPathP(raw)) {
+				return raw
+			} else {
+				cr := xaTry(
+					func() any {
+						return sysGetcwd()
+					},
+				)
+				if (alEq(alAt(cr, 0), alSym("ok")) && stringp(alAt(cr, 1)) && alTruthy(xacAbsPathP(alAt(cr, 1)))) {
+					return xacPathJoin(alAt(cr, 1), raw)
+				} else {
+					return nil
+				}
+			}
+		}()
+		segs := func() any { if stringp(abs) { return xacSplitPathSegs(abs) }; return nil }()
+		cln := func() any { if pairp(segs) { return xacMcCleanSegs(segs, nil) }; return alCons(nil, nil) }()
+		if (alTruthy(alHead(cln)) && pairp(alTail(cln))) {
+			return alCons(alCat("/", stringJoin(alTail(cln), "/")), alTail(cln))
+		} else {
+			return nil
+		}
+	}
+}
+
+// Resolve and strictly validate the `--mod-cache` directory via mode-0700 non-symlink DAC checks.
+// Returns `('ok . abs-dir)`, `('off . nil)` when disabled/unavailable, or `('err . msg)` on unsafe explicit `--mod-cache`.
+// !caps: (!fs !exec !try)
+func xacMcResolveDirChecked(opts XacOpts) XacTagged[any] {
+	if (!alTruthy(xacMcEnabledP())) {
+		return alCons(alSym("off"), nil)
+	} else {
+		optV := alGet(opts, "mod-cache")
+		if (stringp(optV) && (alLen(optV) > 0)) {
+			if (!(alTruthy(alHead(xacMcCleanSegs(xacSplitPathSegs(optV), nil))))) {
+				return alCons(alSym("err"), alCat("unsafe --mod-cache directory: ", optV, " (--mod-cache path must not contain '..')"))
+			} else {
+				norm := func() any { if alTruthy(xacMacroCacheDacP()) { return xacMcNormAbs(optV) }; return nil }()
+				if (norm == nil) {
+					return alCons(alSym("err"), alCat("unsafe --mod-cache directory: ", optV, " (must be a private mode-0700 non-symlink directory)"))
+				} else {
+					ready := xacMacroEnsureDir(alHead(norm), alTail(norm), nil)
+					if stringp(ready) {
+						return alCons(alSym("ok"), ready)
+					} else {
+						return alCons(alSym("err"), alCat("unsafe --mod-cache directory: ", optV, " (must be a private mode-0700 non-symlink directory)"))
+					}
+				}
+			}
+		} else if stringp(optV) {
+			ready := func() any { if alTruthy(xacMacroCacheDacP()) { return xacMacroTryRoots(xacMcDefaultRoots()) }; return nil }()
+			if stringp(ready) {
+				return alCons(alSym("ok"), ready)
+			} else {
+				return alCons(alSym("off"), nil)
+			}
+		} else {
+			envV := xacMacroCacheEnv("ALIEN_MOD_CACHE")
+			roots := func() any { if (alTruthy(envV) && alTruthy(xacAbsPathP(envV))) { return []any{alCons(envV, nil)} }; return nil }()
+			ready := func() any { if (alTruthy(roots) && alTruthy(xacMacroCacheDacP())) { return xacMacroTryRoots(roots) }; return nil }()
+			if stringp(ready) {
+				return alCons(alSym("ok"), ready)
+			} else {
+				return alCons(alSym("off"), nil)
+			}
+		}
+	}
+}
+
+// Compute a verified compiler binary SHA-256 fingerprint cached inside `mc-dir`, failing closed (nil) on any error.
+// !caps: (!fs !exec !try)
+func xacMcCompFp(mcDir string, compiler any) any {
+	if (!(stringp(compiler) && (alLen(compiler) > 0))) {
+		return nil
+	} else {
+		path := xacRealpath(compiler)
+		st := func() any { if stringp(path) { return xacTryStat(path) }; return nil }()
+		dig := func() any { if alTruthy(xacStatRegularP(st)) { return xacMacroCompilerDigest(mcDir, path, alHead(st)) }; return nil }()
+		if (stringp(dig) && (alLen(dig) == 64) && alEqual(st, xacTryStat(path))) {
+			return dig
+		} else {
+			return nil
+		}
+	}
+}
+
+// Resolve the running CLI binary path via `/proc/self/exe` (zero `!io`, Linux) or `argv0` fallback (macOS).
+// local
+// !caps: (!fs-ro !try)
+func xacMcSelfExePath(argv0 any) any {
+	out := sysReadlink("/proc/self/exe")
+	if (stringp(out) && (alLen(out) > 1) && alTruthy(xacAbsPathP(out))) {
+		return out
+	} else if (stringp(argv0) && (alLen(argv0) > 0)) {
+		return xacRealpath(argv0)
+	} else {
+		return nil
+	}
+}
+
+// Compute the verified SHA-256 fingerprint of the running `alien` CLI driver binary, failing closed (nil) on error.
+// !caps: (!fs !exec !try)
+func xacMcSelfFp(mcDir string) any {
+	return xacMcCompFp(mcDir, xacMcSelfExePath(nil))
+}
+
+// Build a Layer-1 `--mod-cache` metadata context keyed on the CLI self-exe digest, propagating unsafe explicit dir errors.
+// local
+// !caps: (!fs !exec !try)
+func xacMcMetaContext(opts XacOpts) XacTagged[any] {
+	dr := xacMcResolveDirChecked(opts)
+	if alEq(alHead(dr), alSym("err")) {
+		return dr
+	} else if (!(alEq(alHead(dr), alSym("ok")))) {
+		return alCons(alSym("off"), nil)
+	} else {
+		dir := alTail(dr)
+		sfp := xacMcSelfFp(dir)
+		if stringp(sfp) {
+			return alCons(alSym("ok"), alCons(dir, sfp))
+		} else {
+			return alCons(alSym("off"), nil)
+		}
+	}
+}
+
+// Collect `--mod-cache` artifact filenames (`.mc1`, `.mc2`, `.mc3`) for bounded pruning.
+// local
+func xacMcPruneFiles(names XacStrlist, acc XacStrlist) XacStrlist {
+	if (names == nil) {
+		return acc
+	} else {
+		nm := alHead(names)
+		n := alLen(nm)
+		ok := alOr(
+			alAnd(
+				(n == 72),
+				func() any {
+					return alAnd(
+						xacStartsWithP(nm, "mod_"),
+						func() any {
+							return alAnd(xacStrEndsWithP(nm, ".mc1"), func() any { return xacMacroHex64Loop(alSub(nm, 4, 68), 0) })
+						},
+					)
+				},
+			),
+			func() any {
+				return alOr(
+					alAnd(
+						(n == 71),
+						func() any {
+							return alAnd(
+								xacStartsWithP(nm, "pf_"),
+								func() any {
+									return alAnd(xacStrEndsWithP(nm, ".mc2"), func() any { return xacMacroHex64Loop(alSub(nm, 3, 67), 0) })
+								},
+							)
+						},
+					),
+					func() any {
+						return alAnd(
+							(n == 72),
+							func() any {
+								return alAnd(
+									xacStartsWithP(nm, "art_"),
+									func() any {
+										return alAnd(xacStrEndsWithP(nm, ".mc3"), func() any { return xacMacroHex64Loop(alSub(nm, 4, 68), 0) })
+									},
+								)
+							},
+						)
+					},
+				)
+			},
+		)
+		return xacMcPruneFiles(
+			alTail(names),
+			func() any { if alTruthy(ok) { return alCons(nm, acc) }; return acc }(),
+		)
+	}
+}
+
+// Unlink excess `--mod-cache` files beyond the per-directory cap, never removing `keep`.
+// local
+// !caps: !fs
+func xacMcPruneLoop(dir string, files XacStrlist, keep string, excess int64) any {
+	if ((files == nil) || (excess <= 0)) {
+		return nil
+	} else {
+		p := xacPathJoin(dir, alHead(files))
+		rm := func() any {
+			if alEqual(p, keep) {
+				return 0
+			} else if alTruthy(sysUnlink(p)) {
+				return 1
+			} else {
+				return 0
+			}
+		}()
+		return xacMcPruneLoop(dir, alTail(files), keep, alWrap((excess - rm)))
+	}
+}
+
+// Best-effort bounded pruning of `--mod-cache` entries (cap 1024 entries) after publication.
+// !caps: (!fs !try)
+func xacMcPruneDir(dir string, keep string) any {
+	xaTry(
+		func() any {
+			names := sysReaddir(dir)
+			files := xacMcPruneFiles(names, nil)
+			n := alLen(files)
+			if (n > 1024) {
+				return xacMcPruneLoop(dir, files, keep, alWrap((n - 1024)))
+			} else {
+				return nil
+			}
+		},
+	)
+	return nil
+}
+
+// Verify that every element of `xs` is a string.
+// local
+func xacMcStrListP(xs any) bool {
+	if (xs == nil) {
+		return true
+	} else if (pairp(xs) && stringp(alHead(xs))) {
+		return xacMcStrListP(alTail(xs))
+	} else {
+		return nil
+	}
+}
+
+// Convert a list of strings into a `xac-StrSet` map.
+// local
+func xacMcStrsToSet(xs XacStrlist, acc XacStrset) XacStrset {
+	if (xs == nil) {
+		return acc
+	} else {
+		return xacMcStrsToSet(alTail(xs), alPut(acc, alHead(xs), true))
+	}
+}
+
+// Read and verify a private mode-0600 `ALNMC1` per-module metadata entry bound to `key`; returns vec or nil.
+// local
+// !caps: (!fs-ro !try)
+func xacMcReadMeta(path string, key string) any {
+	st := xacTryLstat(path)
+	if (!(alTruthy(st) && (nth(2, st) == 33152) && (alHead(st) <= 4194304))) {
+		return nil
+	} else {
+		r := xaTry(
+			func() any {
+				return readFile(path)
+			},
+		)
+		if (!(alEq(alAt(r, 0), alSym("ok")) && stringp(alAt(r, 1)))) {
+			return nil
+		} else {
+			raw := alAt(r, 1)
+			n := alLen(raw)
+			if ((n < 74) || (!(alEqual(alSub(raw, 0, 7), "ALNMC1\n"))) || (!(alAt(raw, 71) == 10))) {
+				return nil
+			} else {
+				csum := alSub(raw, 7, 71)
+				payload := alSub(raw, 72, n)
+				want := xacMacroDigest(alCat("ALNMC1-SUM\n", key, "\n", payload))
+				if (!(alEqual(want, csum))) {
+					return nil
+				} else {
+					pr := tryParseLisp(payload)
+					if (!(alEq(alAt(pr, 0), alSym("ok")) && pairp(alAt(pr, 1)) && (alTail(alAt(pr, 1)) == nil))) {
+						return nil
+					} else {
+						rec := alHead(alAt(pr, 1))
+						if (pairp(rec) &&
+							pairp(alTail(rec)) &&
+							pairp(alTail(alTail(rec))) &&
+							(alTail(alTail(alTail(rec))) == nil) &&
+							alTruthy(xacMcStrListP(alHead(rec))) &&
+							alTruthy(xacMcStrListP(alHead(alTail(rec))))) {
+							return []any{xacMcStrsToSet(alHead(rec), map[any]any{}), alHead(alTail(rec)), (!(nth(2, rec) == nil))}
+						} else {
+							return nil
+						}
+					}
+				}
+			}
+		}
+	}
+}
+
+// Atomically write a key-bound mode-0600 `ALNMC1` metadata entry via random UUID temp + `sys-rename` + pruning.
+// local
+// !caps: (!fs !try)
+func xacMcWriteMeta(dir string, path string, key string, inlines XacStrset, imps XacStrlist, singleP bool) any {
+	id := xacReadProcUuid()
+	if (id == nil) {
+		return nil
+	} else {
+		payload := formatSexp([]any{mapKeys(inlines), imps, func() any { if alTruthy(singleP) { return true }; return nil }()})
+		csum := xacMacroDigest(alCat("ALNMC1-SUM\n", key, "\n", payload))
+		body := alCat("ALNMC1\n", csum, "\n", payload)
+		tmp := xacPathJoin(dir, alCat(".tmp.", id, ".mc1"))
+		wr := xaTry(
+			func() any {
+				return alAnd(bytesWriteFile(body, tmp, 384), func() any { return sysRename(tmp, path) })
+			},
+		)
+		if (alEq(alAt(wr, 0), alSym("ok")) && alTruthy(alAt(wr, 1))) {
+			return xacMcPruneDir(dir, path)
+		} else {
+			xaTry(
+				func() any {
+					return sysUnlink(tmp)
+				},
+			)
+			return nil
+		}
+	}
+}
+
+// Scan imports for one file, serving from `--mod-cache` when `mc-ctx` is active and valid.
+// local
+// !caps: (!fs !try)
+func xacMcScanFileImports(mcCtx any, path string, txt string) XacResult[any] {
+	if (mcCtx == nil) {
+		return xacScanFileImports(path, txt)
+	} else {
+		key := xacMacroDigest(alCat("ALNMC1-META\n", alTail(mcCtx), "\n", alStr(alLen(txt)), "\n", txt))
+		cpath := xacPathJoin(alHead(mcCtx), alCat("mod_", key, ".mc1"))
+		hit := xacMcReadMeta(cpath, key)
+		if (!(hit == nil)) {
+			return alCons(true, hit)
+		} else {
+			res := xacScanFileImports(path, txt)
+			if alTruthy(alHead(res)) {
+				info := alTail(res)
+				xacMcWriteMeta(alHead(mcCtx), cpath, key, alAt(info, 0), alAt(info, 1), alAt(info, 2))
+				return res
+			} else {
+				return res
+			}
+		}
+	}
+}
+
 // Parse an Alien source file and extract its inline module names and external import list.
 func xacScanFileImports(path string, txt string) XacResult[any] {
 	return xacLetOkWith(
@@ -2161,8 +2576,8 @@ func xacScanFileImports(path string, txt string) XacResult[any] {
 }
 
 // Resolve dependencies in topological order, retaining each file's name, imports and single-module flag for Tier 1.
-// !caps: (!fs-ro !exec !try)
-func xacResolveDfsLoop(stack []any, visiting XacStrset, active XacStrlist, visited XacStrset, cnt int64, orderedRev []any, entryDir string, libDir any) XacResult[any] {
+// !caps: (!fs !exec !try)
+func xacResolveDfsLoop(stack []any, visiting XacStrset, active XacStrlist, visited XacStrset, cnt int64, orderedRev []any, entryDir string, libDir any, mcCtx any) XacResult[any] {
 	if (stack == nil) {
 		return alCons(true, reverse(orderedRev))
 	} else {
@@ -2180,11 +2595,12 @@ func xacResolveDfsLoop(stack []any, visiting XacStrset, active XacStrlist, visit
 				alCons(nth(2, fr), orderedRev),
 				entryDir,
 				libDir,
+				mcCtx,
 			)
 		} else {
 			depth := nth(2, fr)
 			if alHas(visited, mname) {
-				return xacResolveDfsLoop(rem, visiting, active, visited, cnt, orderedRev, entryDir, libDir)
+				return xacResolveDfsLoop(rem, visiting, active, visited, cnt, orderedRev, entryDir, libDir, mcCtx)
 			} else if alHas(visiting, mname) {
 				return alCons(nil, alCat("Module error: circular import detected: ", xacFormatCycleLoop(active, mname, []any{mname})))
 			} else if (depth > 64) {
@@ -2198,7 +2614,7 @@ func xacResolveDfsLoop(stack []any, visiting XacStrset, active XacStrlist, visit
 					func() any {
 						mtxt := readFile(mpath)
 						return xacLetOk(
-							(info(xacScanFileImports(mpath, mtxt)))(),
+							(info(xacMcScanFileImports(mcCtx, mpath, mtxt)))(),
 							func() any {
 								inlines := alAt(info, 0)
 								imps := alAt(info, 1)
@@ -2220,6 +2636,7 @@ func xacResolveDfsLoop(stack []any, visiting XacStrset, active XacStrlist, visit
 										orderedRev,
 										entryDir,
 										libDir,
+										mcCtx,
 									)
 								}
 							}(),
@@ -2273,53 +2690,59 @@ func xacDepSourcePairs(parts []any, acc []XacStrpair) []XacStrpair {
 
 // Resolve transitive imports and retain their metadata for macro expansion, with the entry record last.
 // local
-// !caps: (!fs-ro !exec !try)
+// !caps: (!fs !exec !try)
 func xacResolveEntryDepsInfo(opts XacOpts, entryPath string, libOk bool) XacTagged[any] {
 	libErr := func() any { if alTruthy(libOk) { return nil }; return xacValidateLibDir(opts) }()
 	if (!(libErr == nil)) {
 		return alCons(alSym("err"), libErr)
 	} else {
-		src := readFile(entryPath)
-		if (!alTruthy(xacSrcMayHaveImportCodeP(src))) {
-			return alCons(alSym("direct"), alCons(entryPath, src))
+		mcRes := xacMcMetaContext(opts)
+		if alEq(alHead(mcRes), alSym("err")) {
+			return mcRes
 		} else {
-			return xacLetOkWith(
-				e(alCons(alSym("err"), e)),
-				(info(xacScanFileImports(entryPath, src)))(),
-				func() any {
-					inlines := alAt(info, 0)
-					imps := alAt(info, 1)
-					extImps := xacFilterExtImportsLoop(imps, inlines, nil)
-					if (extImps == nil) {
-						return alCons(alSym("direct"), alCons(entryPath, src))
-					} else {
-						entryDir := xacDirname(entryPath)
-						libDir := alGet(opts, "lib-dir")
-						initSt := xacPushVisitFrames(reverse(extImps), 1, nil)
-						return xacLetOkWith(
-							e(alCons(alSym("err"), e)),
-							(mods(xacResolveDfsLoop(initSt, map[any]any{}, nil, map[any]any{}, 0, nil, entryDir, libDir)))(),
-							func() any {
-								pairs := xacDepSourcePairs(mods, nil)
-								if (alTruthy(xacModuleOutputAliasP(alGet(opts, "bin"), pairs)) ||
-									(alTruthy(alGet(opts, "expand-macros")) &&
-										alTruthy(xacModuleOutputAliasP(alGet(opts, "lean-out"), pairs)))) {
-									return alCons(alSym("err"), "output aliases an imported source")
-								} else {
-									return alCons(alSym("mods"), append(mods, []any{[]any{alCons(entryPath, src), nil, nil, nil}}))
-								}
-							}(),
-						)
-					}
-				}(),
-			)
+			src := readFile(entryPath)
+			mcCtx := func() any { if alEq(alHead(mcRes), alSym("ok")) { return alTail(mcRes) }; return nil }()
+			if (!alTruthy(xacSrcMayHaveImportCodeP(src))) {
+				return alCons(alSym("direct"), alCons(entryPath, src))
+			} else {
+				return xacLetOkWith(
+					e(alCons(alSym("err"), e)),
+					(info(xacMcScanFileImports(mcCtx, entryPath, src)))(),
+					func() any {
+						inlines := alAt(info, 0)
+						imps := alAt(info, 1)
+						extImps := xacFilterExtImportsLoop(imps, inlines, nil)
+						if (extImps == nil) {
+							return alCons(alSym("direct"), alCons(entryPath, src))
+						} else {
+							entryDir := xacDirname(entryPath)
+							libDir := alGet(opts, "lib-dir")
+							initSt := xacPushVisitFrames(reverse(extImps), 1, nil)
+							return xacLetOkWith(
+								e(alCons(alSym("err"), e)),
+								(mods(xacResolveDfsLoop(initSt, map[any]any{}, nil, map[any]any{}, 0, nil, entryDir, libDir, mcCtx)))(),
+								func() any {
+									pairs := xacDepSourcePairs(mods, nil)
+									if (alTruthy(xacModuleOutputAliasP(alGet(opts, "bin"), pairs)) ||
+										(alTruthy(alGet(opts, "expand-macros")) &&
+											alTruthy(xacModuleOutputAliasP(alGet(opts, "lean-out"), pairs)))) {
+										return alCons(alSym("err"), "output aliases an imported source")
+									} else {
+										return alCons(alSym("mods"), append(mods, []any{[]any{alCons(entryPath, src), nil, nil, nil}}))
+									}
+								}(),
+							)
+						}
+					}(),
+				)
+			}
 		}
 	}
 }
 
 // Return the original source pairs to callers that do not need Tier 1 dependency metadata.
 // local
-// !caps: (!fs-ro !exec !try)
+// !caps: (!fs !exec !try)
 func xacResolveEntryDepsEx(opts XacOpts, entryPath string, libOk bool) XacTagged[any] {
 	r := xacResolveEntryDepsInfo(opts, entryPath, libOk)
 	if alEq(alHead(r), alSym("mods")) {
@@ -2330,7 +2753,7 @@ func xacResolveEntryDepsEx(opts XacOpts, entryPath string, libOk bool) XacTagged
 }
 
 // Resolve transitive external imports for an entry file, guarding --lib-dir and output aliasing.
-// !caps: (!fs-ro !exec !try)
+// !caps: (!fs !exec !try)
 func xacResolveEntryDeps(opts XacOpts, entryPath string) XacTagged[any] {
 	return xacResolveEntryDepsEx(opts, entryPath, nil)
 }

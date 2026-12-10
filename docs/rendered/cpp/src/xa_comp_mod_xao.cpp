@@ -1,4 +1,5 @@
-// [Alien pure view (cpp) | 163 fns, 0 structs | 13 effectful]
+// [Alien pure view (cpp) | 171 fns, 0 structs | 19 effectful]
+// effects: sys-exec=1
 
 #include <any>
 #include <cstddef>
@@ -493,7 +494,11 @@ inline std::string al_bytes_byte(int64_t b) { return std::string(1, static_cast<
 inline std::string al_bytes_u32(int64_t) { return std::string(4, '\0'); }
 inline std::string al_bytes_u64(int64_t) { return std::string(8, '\0'); }
 template <typename F> inline std::vector<AlVal> al_try(F&& fn) { return {AlVal(fn())}; }
+inline std::vector<AlVal> al_try_parse_lisp(const std::string&) { return {}; }
+inline std::string al_read_file(const std::string&) { return {}; }
+inline std::vector<AlVal> al_sys_exec(const AlVal&, const std::string&) { return {}; }
 inline std::vector<std::string> al_sys_argv() { return {}; }
+inline int64_t al_sys_unlink(const std::string&) { return 0; }
 
 [[nodiscard]] AlVal xa_xao_text_jcc_ext(auto cc, auto lbl, auto pos, auto rem, auto tbl, auto chs, auto defs, auto rels);
 [[nodiscard]] AlVal xa_xao_text_ripop_ext(auto opc, auto r, auto lbl, auto pos, auto rem, auto tbl, auto chs, auto defs, auto rels);
@@ -4290,5 +4295,175 @@ template <typename Tk = AlVal, typename Tv = AlVal>
 /// XIF1 `abi-entry` record that went stale, so the importer is rebuilt once with the record disabled; the stub keeps all.
 [[nodiscard]] AlVal xa_xao_abi_entry_stale_rebuild(auto items) {
   return xa_xif_abi_entry_stale_items(items);
+}
+
+/// Verify that `s` is a valid 64-character lowercase hexadecimal digest.
+[[nodiscard]] AlVal xa_mc_hex64_loop(auto s, auto i) {
+  if (i >= int64_t{64}) {
+    return true;
+  } else {
+    const auto c = al_at(s, i);
+    if (((c >= int64_t{48}) && (c <= int64_t{57})) || ((c >= int64_t{97}) && (c <= int64_t{102}))) {
+      return xa_mc_hex64_loop(s, al_fx_add(i, int64_t{1}));
+    } else {
+      return nullptr;
+    }
+  }
+}
+
+/// Return true when `s` is a 64-char lowercase hex string (verified compiler fingerprint).
+[[nodiscard]] AlVal xa_mc_valid_fp_p(auto s) {
+  return al_and(
+    al_is_str(s),
+    [&]() -> AlVal {
+      return al_and(
+        (al_len(s) == int64_t{64}),
+        [&]() -> AlVal {
+          return xa_mc_hex64_loop(s, int64_t{0});
+        }
+      );
+    }
+  );
+}
+
+/// Verify that `mc-dir` is a private, searchable mode-0700 non-symlink directory.
+// effects: (!fs-ro !try)
+[[nodiscard]] AlVal xa_mc_dir_safe_p(auto mc_dir) {
+  const auto r = al_try([=]() -> AlVal {
+    const auto st = sys_lstat(mc_dir);
+    return al_and(
+      al_is_pair(st),
+      [&]() -> AlVal {
+        return al_and(
+          al_nth(int64_t{3}, st),
+          [&]() -> AlVal {
+            return (((al_nth(int64_t{2}, st) & int64_t{4095}) == int64_t{448}) &&
+              al_is_pair(sys_lstat(al_cat(mc_dir, "/."))));
+          }
+        );
+      }
+    );
+  });
+  return (al_eq(al_at_c<0>(r), al_sym("ok")) && (!al_is_null(al_at_c<1>(r))));
+}
+
+/// Read a random kernel UUID for unpredictable private temp filenames, or nil if unavailable.
+// effects: (!fs-ro !try)
+[[nodiscard]] AlVal xa_mc_rand_uuid() {
+  const auto r = al_try([=]() -> AlVal {
+    return al_read_file("/proc/sys/kernel/random/uuid");
+  });
+  if (al_eq(al_at_c<0>(r), al_sym("ok")) &&
+    al_is_str(al_at_c<1>(r)) &&
+    (al_len(al_at_c<1>(r)) >= int64_t{36})) {
+    return al_sub(al_at_c<1>(r), int64_t{0}, int64_t{36});
+  } else {
+    return nullptr;
+  }
+}
+
+/// Read and verify a private 0600 `ALNMC2` cache entry bound to `key`; returns `(hit . forms)` or nil.
+// effects: (!fs-ro !try)
+[[nodiscard]] AlVal xa_modcache_read(auto path, auto key) {
+  const auto sr = al_try([=]() -> AlVal {
+    return sys_lstat(path);
+  });
+  if (!(al_eq(al_at_c<0>(sr), al_sym("ok")) &&
+    al_is_pair(al_at_c<1>(sr)) &&
+    (al_nth(int64_t{2}, al_at_c<1>(sr)) == int64_t{33152}) &&
+    (al_head(al_at_c<1>(sr)) <= int64_t{33554432}))) {
+    return nullptr;
+  } else {
+    const auto r = al_try([=]() -> AlVal {
+      return al_read_file(path);
+    });
+    if (!(al_eq(al_at_c<0>(r), al_sym("ok")) && al_is_str(al_at_c<1>(r)))) {
+      return nullptr;
+    } else {
+      const auto raw = al_at_c<1>(r);
+      const auto n = al_len(raw);
+      if ((n < int64_t{74}) ||
+        (!(al_equal(al_sub(raw, int64_t{0}, int64_t{7}), "ALNMC2\n"))) ||
+        (!(al_at(raw, int64_t{71}) == int64_t{10}))) {
+        return nullptr;
+      } else {
+        const auto csum = al_sub(raw, int64_t{7}, int64_t{71});
+        const auto payload = al_sub(raw, int64_t{72}, n);
+        const auto want = xa_xif_sha256_hex(al_cat("ALNMC2-SUM\n", al_cat(key, al_cat("\n", payload))));
+        if (!(al_equal(want, csum))) {
+          return nullptr;
+        } else {
+          const auto pr = al_try_parse_lisp(payload);
+          if (al_eq(al_at_c<0>(pr), al_sym("ok")) &&
+            al_is_pair(al_at_c<1>(pr)) &&
+            al_is_null(al_tail(al_at_c<1>(pr)))) {
+            return al_cons(al_sym("hit"), al_head(al_at_c<1>(pr)));
+          } else {
+            return nullptr;
+          }
+        }
+      }
+    }
+  }
+}
+
+/// Atomically write a key-bound mode-0600 `ALNMC2` cache entry via random UUID temp inside private `mc-dir`.
+// effects: (!fs !exec !try)
+[[nodiscard]] AlVal xa_modcache_write(auto mc_dir, auto path, auto key, auto payload) {
+  const auto id = xa_mc_rand_uuid();
+  if (al_is_null(id)) {
+    return nullptr;
+  } else {
+    const auto csum = xa_xif_sha256_hex(al_cat("ALNMC2-SUM\n", al_cat(key, al_cat("\n", payload))));
+    const auto body = al_cat("ALNMC2\n", al_cat(csum, al_cat("\n", payload)));
+    const auto tmp = al_cat(mc_dir, al_cat("/.tmp.", al_cat(id, ".mc2")));
+    const auto wr = al_try([=]() -> AlVal {
+      const auto r = al_sys_exec(al_list(
+        "/bin/sh",
+        "-c",
+        "umask 077; cat > \"$1\" && mv -f -- \"$1\" \"$2\"",
+        "_",
+        tmp,
+        path
+      ), body);
+      return (al_head(r) == int64_t{0});
+    });
+    if (al_eq(al_at_c<0>(wr), al_sym("ok")) && al_truthy(al_at_c<1>(wr))) {
+      return true;
+    } else {
+      (void)(al_try([=]() -> AlVal {
+        return al_sys_unlink(tmp);
+      }));
+      return nullptr;
+    }
+  }
+}
+
+/// Read parsed forms for one file `fpath`, using the SHA-256 content-addressed cache under `mc-dir`.
+// effects: (!fs !exec !try)
+[[nodiscard]] AlVal xa_modcache_read_forms_file(auto mc_dir, auto comp_fp, auto fpath) {
+  const auto raw = al_read_file(fpath);
+  const auto src_h = xa_xif_sha256_hex(raw);
+  const auto key = xa_xif_sha256_hex(al_cat("ALNMC2-FORMS\n", al_cat(comp_fp, al_cat("\n", al_cat(al_str(al_len(raw)), al_cat("\n", src_h))))));
+  const auto cpath = al_cat(mc_dir, al_cat("/pf_", al_cat(key, ".mc2")));
+  const auto hit = xa_modcache_read(cpath, key);
+  if (al_is_pair(hit) && al_eq(al_head(hit), al_sym("hit"))) {
+    return al_tail(hit);
+  } else {
+    const auto forms = xa_std_parse_lisp(raw);
+    (void)(xa_modcache_write(mc_dir, cpath, key, xa_std_format_sexp(forms)));
+    return forms;
+  }
+}
+
+/// Read and concatenate parsed forms across `paths`, using the content-addressed `mc-dir` cache per file.
+// effects: (!fs !exec !try)
+[[nodiscard]] AlVal xa_modcache_read_forms_loop(auto mc_dir, auto comp_fp, auto paths, auto acc) {
+  if (al_is_null(paths)) {
+    return acc;
+  } else {
+    const auto fs = xa_modcache_read_forms_file(mc_dir, comp_fp, al_head(paths));
+    return xa_modcache_read_forms_loop(mc_dir, comp_fp, al_tail(paths), xa_append_fast(acc, fs));
+  }
 }
 
