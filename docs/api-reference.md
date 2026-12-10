@@ -557,7 +557,7 @@ Use `len`, `at`, and `put` from [Section 1](#1-1-token-type-directed-polymorphic
   - **Signature:** `(vec x ...)`
   - **Cap:** `pure`
   - **Description:** Construct a flat vector or fixed-arity `(tuple T1 T2 ...)` from 0+ elements (inlined up to 12 elements in `-O2`; unbounded via `apply`). **Uniqueness**: `(vec ...)` and `(apply vec xs)` (when `vec` is the builtin, not a local or user definition) always allocate a fresh vector, `n = 0` included, so `(let (((v (!vec T)) (apply vec xs))) ...)` binds an affine `!vec` that updates in place.
-- **[`vec-make`](../src/xa_air_rt_w1_data_str.aln#L1322):**
+- **[`vec-make`](../src/xa_air_rt_w1_data_str.aln#L1307):**
   - **Signature:** `(vec-make n init)`
   - **Cap:** `pure`
   - **Description:** `i64 a -> (vec a)`, or `(vec a N)` for a literal count `N`. Allocates a fresh `n`-slot flat vector with every slot holding `init` (shared, not copied). `0 <= n <= 33554432`; raises `Expected integer` for a non-integer count and `Vector size out of range` past the cap. **Uniqueness**: the result is a fresh `!vec`; a `!T` `init` (a unique variable or a fresh unique value) is rejected at compile time, since every slot would alias one unique handle.
@@ -1077,19 +1077,19 @@ uniquely owned `!f64-vec` / `!i32-vec` in mutable memory, otherwise a copy is re
   - **Signature:** `(f32-beam-step s b q fl stride ids off cnt skip sl)`
   - **Cap:** `pure`
   - **Description:** One best-first expansion: stamp the listed rows not yet visited (generation in `s[sl-1]`, `i32` stamps from lane `sl`), score them with one gather-dot over `stride` lanes, merge them, then pop the best candidate into `s[b-1]` (`-1` when the search is over).
-- **[`f32-vec-rng-select`](../src/xa_air_rt_w1_data_str.aln#L2121):**
+- **[`f32-vec-rng-select`](../src/xa_air_rt_w1_data_str.aln#L2106):**
   - **Signature:** `(f32-vec-rng-select g ob mt s b qadd fl dim stride mc)`
   - **Cap:** `pure`
   - **Description:** Diversity (relative-neighborhood) pruning: walk the sorted results of beam `b` (key + `qadd` = distance to the query) and keep up to `mt` rows of the augmented slab `fl` (vector lanes then a weighted norm lane) unless a kept row is closer to the candidate than the query (`mc` 0 = L2, 1 = cosine, 2 = inner product); writes the count to `g[ob]` and the ids after it.
-- **[`f32-beam-search`](../src/xa_air_rt_w1_data_str.aln#L1618):**
+- **[`f32-beam-search`](../src/xa_air_rt_w1_data_str.aln#L1603):**
   - **Signature:** `(f32-beam-search s b q fl stride g gb gs skip sl)`
   - **Cap:** `pure`
   - **Description:** A whole best-first graph walk in one call: from the candidate in `s[b-1]`, repeat `f32-beam-step` over slot `u`'s adjacency block `[cnt, ids...]` at `g[gb + u*gs]` (every slot, count and id checked per hop) until the search is over. Without a skip mask and with no pending candidate the frontier is kept as one sorted pool in the result entries, and the walk ends with a descending (max-heap) result block, no candidates and `-1` in `s[b-1]`.
-- **[`u8-vec-hamming-rows`](../src/xa_air_rt_w1_data_str.aln#L1754):**
+- **[`u8-vec-hamming-rows`](../src/xa_air_rt_w1_data_str.aln#L1739):**
   - **Signature:** `(u8-vec-hamming-rows q codes nb start cnt out)`
   - **Cap:** `pure`
   - **Description:** `out[i]` = Hamming distance (XOR + popcount) of `q[0..nb)` and code row `start+i` (bytes `[r*nb, r*nb+nb)`) as an `f64`, for `i < cnt`; returns `out`.
-- **[`u8-vec-adc-rows`](../src/xa_air_rt_w1_data_str.aln#L1770):**
+- **[`u8-vec-adc-rows`](../src/xa_air_rt_w1_data_str.aln#L1755):**
   - **Signature:** `(u8-vec-adc-rows codes m lut start cnt out)`
   - **Cap:** `pure`
   - **Description:** Product-quantization ADC: `out[i]` = sum over `j < m` of `lut[256*j + row[j]]` for code row `start+i` (`m` bytes), in four interleaved partial sums; an `out` that is `lut` itself is copied first.
@@ -1231,11 +1231,11 @@ uniquely owned `!f64-vec` / `!i32-vec` in mutable memory, otherwise a copy is re
   - **Signature:** `(u8-vec-copy-str v offset s)`
   - **Cap:** `pure`
   - **Description:** Replace `len(s)` bytes at a nonnegative offset. Shared vectors are unchanged; an affine destination can be reused. The entire range must fit before any byte is written.
-- **[`u8-vec-copy-str-2d`](../src/xa_air_rt_w1_data_str.aln#L1936):**
+- **[`u8-vec-copy-str-2d`](../src/xa_air_rt_w1_data_str.aln#L1921):**
   - **Signature:** `(u8-vec-copy-str-2d v offset stride rows s)`
   - **Cap:** `pure`
   - **Description:** Write `s` into `rows` rows of `v`, row `r` at `offset + r * stride`, in ascending order (an overlapping later row wins). Same checks, errors and sharing as `u8-vec-copy-str`: the whole rectangle must fit before any byte is written, and `rows = 0` or an empty `s` only checks `offset <= len(v)`.
-- **[`u8-vec-blit-2d`](../src/xa_air_rt_w1_data_str.aln#L1996):**
+- **[`u8-vec-blit-2d`](../src/xa_air_rt_w1_data_str.aln#L1981):**
   - **Signature:** `(u8-vec-blit-2d dst dst-off dst-stride src src-off src-stride row-bytes rows)`
   - **Cap:** `pure`
   - **Description:** Copy a `rows` by `row-bytes` rectangle of `src` (row `r` at `src-off + r * src-stride`) into `dst` (row `r` at `dst-off + r * dst-stride`) and return the updated `dst`. Both rectangles must fit before any byte is written. `src` is read as it was before the call even when it is `dst` itself, so an affine `!u8-vec` scrolls in place when named as both.
@@ -1338,7 +1338,7 @@ Fixed-width integer loads (`bytes-u16-at`, `bytes-u32-at`, `bytes-u56-at`, `byte
   - **Signature:** `(bytes-find-byte s idx byte)`
   - **Cap:** `pure`
   - **Description:** Find next occurrence of `byte` (`0..255`) in `s` starting at `idx`, or `-1`.
-- **[`bytes-find-html-special`](../src/xa_air_rt_w1_data_str.aln#L2661):**
+- **[`bytes-find-html-special`](../src/xa_air_rt_w1_data_str.aln#L2646):**
   - **Signature:** `(bytes-find-html-special s idx)`
   - **Cap:** `pure`
   - **Description:** Index of the first HTML special byte (`"`, `&`, `'`, `<`, `>`) at or after `idx`, or `-1`; no other byte matches. Same checks as `bytes-find-byte` (a negative `idx` scans from 0). Zero-allocation SSE2/AVX2/NEON scan with a SWAR path for short ranges and `wasm32`.
@@ -1609,11 +1609,11 @@ The pure `strbuf-push-backref!` byte-builder operation takes `(builder distance 
 
 These cryptographic primitives are implemented in Alien-S runtime IR, verified in `make test` against FIPS 180-4 and RFC 4231 test vectors, fuel-metered inside `xa-jit-sandbox`, and power Alien's authenticated TCP actor transport.
 
-- **[`sha256`](../src/xa_air_rt_w1_data_str.aln#L999):**
+- **[`sha256`](../src/xa_air_rt_w1_data_str.aln#L992):**
   - **Signature:** `(sha256 s)`
   - **Cap:** `pure`
   - **Description:** Return the 32-byte raw SHA-256 digest of byte string `s` as an immutable string (FIPS 180-4). Available in `xa-jit-sandbox`.
-- **[`hmac-sha256`](../src/xa_air_rt_w1_data_str.aln#L1234):**
+- **[`hmac-sha256`](../src/xa_air_rt_w1_data_str.aln#L1219):**
   - **Signature:** `(hmac-sha256 key msg)`
   - **Cap:** `pure`
   - **Description:** Return the 32-byte raw HMAC-SHA256 digest as an immutable string; accepts keys of any length per RFC 2104 / RFC 4231. Available in `xa-jit-sandbox`.
@@ -1710,7 +1710,7 @@ These cryptographic primitives are implemented in Alien-S runtime IR, verified i
   - **Signature:** `(bytes-hmac-sha256-init key)`
   - **Cap:** `pure`
   - **Description:** Precompute a reusable 64-byte opaque RFC 2104 HMAC-SHA256 midstate (`ipad_st[32] || opad_st[32]`, internal native-endian layout, non-portable across targets) for arbitrary-length `key` (hashing keys longer than 64 bytes per RFC 2104), dispatching to `rt_sha256_blocks_shani` when hardware SHA-256 is available or the constant-time scalar compressor otherwise, with explicit stack scratch buffers zeroized before return. Treat the returned midstate as secret key-equivalent material (do not log, serialize, or compare with `equal`).
-- **[`bytes-hmac-sha256-mac`](../src/xa_air_rt_w1_data_hmac.aln#L256):**
+- **[`bytes-hmac-sha256-mac`](../src/xa_air_rt_w1_data_hmac.aln#L250):**
   - **Signature:** `(bytes-hmac-sha256-mac state64 msg)`
   - **Cap:** `pure`
   - **Description:** Compute the 32-byte RFC 2104 HMAC-SHA256 tag over `msg` using a 64-byte midstate `state64` produced by `bytes-hmac-sha256-init` (passing an uninitialized 64-byte raw key instead produces a different tag), skipping ipad/opad re-compression (2 SHA-256 blocks total for messages up to 55 bytes). Validates that `state64` is a 64-byte string (raising a runtime error otherwise), dispatches to hardware SHA-256 or scalar compression, and zeroizes explicit stack scratch buffers before return.
