@@ -108,8 +108,6 @@ static inline i64 cap_sys_recv(int wait, u64 *out_rdx, u64 *out_page, u64 *out_s
 #define BOOT_ERR_INDET        2u
 #define BOOT_COMMITTED_REPAIR 3u
 
-#define OP_FS_ATTACH_KEYSTORE 0x0107u
-
 static inline i64 cap_sys_floor(u64 cap, u64 op, u64 *out_outcome) {
     u64 rdx = 0;
     i64 ret;
