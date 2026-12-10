@@ -698,7 +698,7 @@ typedef struct {
         CUdeviceptr scratch_O, scratch_M, scratch_S;
         size_t scratch_O_bytes, scratch_meta_bytes;
         bool used_in_cgraph;
-        int8_t force_gqa8_tc; /* 0 = unqueried, 1 = off, 2 = forced on */
+        int8_t force_gqa8_tc; /* 0 = unqueried; else 1 | 2 (ALIEN_ML_FORCE_GQA8_TC=1) | 4 (ALIEN_ML_FA_GQA_DECODE=1 single-pass) */
     } splitk;
     /* Built-in PTX 7.0 Mixed-Precision (bf16/f16) RecSys v2 kernels */
     CUmodule recsys_v2_mod;
@@ -1201,6 +1201,10 @@ typedef struct {
     struct RtCudaProfile *profile;
     bool prof_enabled;
     void *mxfp4_state; /* RtMxfp4State* (rt_cuda_mxfp4.h): native MXFP4 + sink-attn + MoE module */
+    void *fp4_lt_state; /* RtFp4LtState* (rt_cublaslt_fp4.h): Blackwell hardware FP4 cuBLASLt + GEMV */
+    void (*fp4_lt_teardown)(void *);
+    void *flash_b128_state; /* RtFlashB128State* (rt_cuda_flash_b128.h): Br=128 BF16 + FP8 FlashAttn */
+    void (*flash_b128_teardown)(void *);
     uint64_t cgraph_clock;
     struct RtLlama3Model *llama3_aux; /* W7: parked second engine (LLAMA3_AUX_SWAP), e.g. the lender of a share twin */
     /* Per-context Elastic Giant-TBE state (RtEtbeState*, rt_cuda_elastic_tbe.h): module, scratch, gather
@@ -1597,6 +1601,16 @@ static inline bool rt_parse_int(const char *s, int *out) {
     int64_t n;
     if (!rt_parse_i64(s, &n) || n < INT_MIN || n > INT_MAX) return false;
     *out = (int)n;
+    return true;
+}
+
+static inline bool rt_parse_f64_str(const char *s, double *out) {
+    if (!s || !s[0] || isspace((unsigned char)s[0])) return false;
+    char *end = NULL;
+    errno = 0;
+    double v = strtod(s, &end);
+    if (!end || *end != '\0' || !isfinite(v)) return false;
+    *out = v;
     return true;
 }
 
