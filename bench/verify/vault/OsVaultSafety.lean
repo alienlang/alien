@@ -605,4 +605,151 @@ theorem V14_unlock_install_fence
     rcases hres with ⟨r1, r2, r3, r4, r5, r6, r7, _, r8, _, r9, _, r10, _, r11, _, r12, _, r13, _, r14⟩
     omega
 
+/-- V15: Root 5 (os-vlt-state-unlocked-ok) strictly requires matching boot/lock_ep, desktop=1, vault=1, qstate=0, framed_ro=0. -/
+theorem V15_state_unlocked_gate
+    (b lb ds vs le lle qs fro : Int)
+    (hb : inFix61 b) (hlb : inFix61 lb) (hds : inFix61 ds) (hvs : inFix61 vs)
+    (hle : inFix61 le) (hlle : inFix61 lle) (hqs : inFix61 qs) (hfro : inFix61 fro)
+    (hbad : b ≠ lb \/ le ≠ lle \/ ds ≠ 1 \/ vs ≠ 1 \/ qs ≠ 0 \/ fro ≠ 0) :
+    os_vault_access_os_vlt_state_unlocked_ok_typed b lb ds vs le lle qs fro = false := by
+  cases hres : os_vault_access_os_vlt_state_unlocked_ok_typed b lb ds vs le lle qs fro
+  · rfl
+  · unfold os_vault_access_os_vlt_state_unlocked_ok_typed at hres
+    simp only [dite_true_iff, decide_eq_true_eq, W hb, W hlb, W hds, W hvs, W hle, W hlle, W hqs, W hfro] at hres
+    have w0 : aFxWrap 0 = 0 := rfl
+    have w1 : aFxWrap 1 = 1 := rfl
+    rw [w0, w1] at hres
+    rcases hres with ⟨_, r1, r2, r3, _, r4, r5, r6⟩
+    omega
+
+/-- V16: Root 7 rejects UPDATE-META(2) whenever meta_only_unchanged != 1 or target_valid != 1. -/
+theorem V16_root7_meta_only_and_target_gate
+    (cd cu op unl oc c ck od d tv mou rv ru rcd rtk ro ram rem rbe rle rde rdec nm rexp : Int)
+    (hcd : inFix61 cd) (hcu : inFix61 cu) (hop : inFix61 op) (hunl : inFix61 unl)
+    (hoc : inFix61 oc) (hc : inFix61 c) (hck : inFix61 ck) (hod : inFix61 od) (hd : inFix61 d)
+    (htv : inFix61 tv) (hmou : inFix61 mou) (h1 : inFix61 rv) (h2 : inFix61 ru) (h3 : inFix61 rcd)
+    (h4 : inFix61 rtk) (h5 : inFix61 ro) (h6 : inFix61 ram) (h7 : inFix61 rem) (h8 : inFix61 rbe)
+    (h9 : inFix61 rle) (h10 : inFix61 rde) (h11 : inFix61 rdec) (h12 : inFix61 nm) (h13 : inFix61 rexp)
+    (hbad : tv ≠ 1 \/ (op = 2 /\ mou ≠ 1)) :
+    os_vault_access_os_vlt_entry_crud_ok_typed cd cu op unl oc c ck od d tv mou
+      rv ru rcd rtk ro ram rem rbe rle rde rdec nm rexp = false := by
+  cases hres : os_vault_access_os_vlt_entry_crud_ok_typed cd cu op unl oc c ck od d tv mou
+      rv ru rcd rtk ro ram rem rbe rle rde rdec nm rexp
+  · rfl
+  · unfold os_vault_access_os_vlt_entry_crud_ok_typed at hres
+    simp only [dite_true_iff, Bool.or_eq_true, Bool.not_eq_true', decide_eq_false_iff_not, decide_eq_true_eq,
+               W hcd, W hcu, W hop, W hunl, W hoc, W hc, W hck, W hod, W hd, W htv, W hmou] at hres
+    have w1 : aFxWrap 1 = 1 := rfl
+    have w2 : aFxWrap 2 = 2 := rfl
+    rw [w1, w2] at hres
+    rcases hres with ⟨_, _, _, _, _, _, _, _, rtv, _, rmou, _⟩
+    omega
+
+/-- V17: Root 8 rejects TOTP (kind=10) reveal whenever totp_interval_ok != 1. -/
+theorem V17_root8_totp_step_gate
+    (cd cu unl ti rv ru rcd rtk ro ram rem rbe rle rde rdec nm rexp : Int)
+    (hcd : inFix61 cd) (hcu : inFix61 cu) (hunl : inFix61 unl) (hti : inFix61 ti)
+    (h1 : inFix61 rv) (h2 : inFix61 ru) (h3 : inFix61 rcd) (h4 : inFix61 rtk)
+    (h5 : inFix61 ro) (h6 : inFix61 ram) (h7 : inFix61 rem) (h8 : inFix61 rbe)
+    (h9 : inFix61 rle) (h10 : inFix61 rde) (h11 : inFix61 rdec) (h12 : inFix61 nm) (h13 : inFix61 rexp)
+    (hbad : ti ≠ 1) :
+    os_vault_access_os_vlt_reveal_ok_typed cd cu unl 10 ti rv ru rcd rtk ro ram rem rbe rle rde rdec nm rexp = false := by
+  cases hres : os_vault_access_os_vlt_reveal_ok_typed cd cu unl 10 ti rv ru rcd rtk ro ram rem rbe rle rde rdec nm rexp
+  · rfl
+  · unfold os_vault_access_os_vlt_reveal_ok_typed at hres
+    simp only [dite_true_iff, Bool.or_eq_true, Bool.and_eq_true, Bool.not_eq_true',
+               decide_eq_false_iff_not, decide_eq_true_eq,
+               W hcd, W hcu, W hunl, W hti] at hres
+    have w1 : aFxWrap 1 = 1 := rfl
+    have w10 : aFxWrap 10 = 10 := rfl
+    rw [w1, w10] at hres
+    rcases hres with ⟨_, _, _, _, _, rti, _⟩
+    simp at rti
+    omega
+
+/-- V18: Root 15 enforces strict recipient/kind pinning across ALL OS kinds (1..4) and rejects non-OS kinds. -/
+theorem V18_root15_os_kinds_gate
+    (cd unl ck om oa rv ru rcd rtk ro ram rem rbe rle rde rdec nm rexp : Int)
+    (hcd : inFix61 cd) (hunl : inFix61 unl) (hck : inFix61 ck) (hom : inFix61 om) (hoa : inFix61 oa)
+    (h1 : inFix61 rv) (h2 : inFix61 ru) (h3 : inFix61 rcd) (h4 : inFix61 rtk)
+    (h5 : inFix61 ro) (h6 : inFix61 ram) (h7 : inFix61 rem) (h8 : inFix61 rbe)
+    (h9 : inFix61 rle) (h10 : inFix61 rde) (h11 : inFix61 rdec) (h12 : inFix61 nm) (h13 : inFix61 rexp)
+    (hbad : ck < 1 \/ ck > 4 \/ (ck = 1 /\ cd ≠ 1) \/ (ck = 2 /\ ((cd ≠ 1 /\ cd ≠ 3) \/ om ≠ 1)) \/
+            (ck = 3 /\ (cd ≠ 43 \/ om ≠ 1))) :
+    os_vault_access_os_vlt_os_cred_use_ok_typed cd unl ck om oa rv ru rcd rtk ro ram rem rbe rle rde rdec nm rexp = false := by
+  cases hres : os_vault_access_os_vlt_os_cred_use_ok_typed cd unl ck om oa rv ru rcd rtk ro ram rem rbe rle rde rdec nm rexp
+  · rfl
+  · unfold os_vault_access_os_vlt_os_cred_use_ok_typed at hres
+    simp only [dite_true_iff, dite_true_left_iff, Bool.or_eq_true, Bool.and_eq_true, decide_eq_true_eq,
+               W hcd, W hunl, W hck, W hom, W hoa] at hres
+    have w1 : aFxWrap 1 = 1 := rfl
+    have w2 : aFxWrap 2 = 2 := rfl
+    have w3 : aFxWrap 3 = 3 := rfl
+    have w4 : aFxWrap 4 = 4 := rfl
+    have w18 : aFxWrap 18 = 18 := rfl
+    have w43 : aFxWrap 43 = 43 := rfl
+    rw [w1, w2, w3, w4, w18, w43] at hres
+    rcases hres with ⟨_, _, _, rbr⟩
+    rcases rbr with r1 | r2 | r3 | r4
+    · omega
+    · omega
+    · omega
+    · rcases r4 with ⟨hck4, _⟩; omega
+
+/-- V19: Root 13 (blind_net) rejects boot_id mismatch, respawn, policy_ver rotation, mode mismatch, or infinite expiry (em=0). -/
+theorem V19_blind_net_boot_respawn_expiry_fence
+    (b lb le lle de lde pe lpe la ad lad ag lag eid leid pv lpv lm rm uc mu nm em ds vs qs fro
+     tm sni do0 so rh mr om pm mo nca bo : Int)
+    (hb : inFix61 b) (hlb : inFix61 lb) (hle : inFix61 le) (hlle : inFix61 lle)
+    (hde : inFix61 de) (hlde : inFix61 lde) (hpe : inFix61 pe) (hlpe : inFix61 lpe)
+    (hla : inFix61 la) (had : inFix61 ad) (hlad : inFix61 lad)
+    (hag : inFix61 ag) (hlag : inFix61 lag) (heid : inFix61 eid) (hleid : inFix61 leid)
+    (hpv : inFix61 pv) (hlpv : inFix61 lpv) (hlm : inFix61 lm) (hrm : inFix61 rm)
+    (huc : inFix61 uc) (hmu : inFix61 mu) (hnm : inFix61 nm) (hem : inFix61 em)
+    (hds : inFix61 ds) (hvs : inFix61 vs) (hqs : inFix61 qs) (hfro : inFix61 fro)
+    (htm : inFix61 tm) (hsni : inFix61 sni) (hdo0 : inFix61 do0) (hso : inFix61 so)
+    (hrh : inFix61 rh) (hmr : inFix61 mr) (hom : inFix61 om) (hpm : inFix61 pm)
+    (hmo : inFix61 mo) (hnca : inFix61 nca) (hbo : inFix61 bo)
+    (hbad : b ≠ lb \/ ag ≠ lag \/ pv ≠ lpv \/ lm ≠ 4 \/ lm ≠ rm \/ em <= 0) :
+    os_vault_access_os_vlt_blind_net_ok_typed b lb le lle de lde pe lpe la ad lad ag lag eid leid pv lpv lm rm uc mu nm em ds vs qs fro
+      tm sni do0 so rh mr om pm mo nca bo = false := by
+  cases hres : os_vault_access_os_vlt_blind_net_ok_typed b lb le lle de lde pe lpe la ad lad ag lag eid leid pv lpv lm rm uc mu nm em ds vs qs fro
+      tm sni do0 so rh mr om pm mo nca bo
+  · rfl
+  · unfold os_vault_access_os_vlt_blind_net_ok_typed at hres
+    simp only [dite_true_iff, Bool.and_eq_true, decide_eq_true_eq, W hlm, W hrm] at hres
+    have w4 : aFxWrap 4 = 4 := rfl
+    have h4 : inFix61 4 := by unfold inFix61; omega
+    rw [w4] at hres
+    rcases hres with ⟨⟨⟨⟨⟨⟨⟨⟨⟨⟨⟨⟨hll, hrm4⟩, _⟩, _⟩, _⟩, _⟩, _⟩, _⟩, _⟩, _⟩, _⟩, _⟩, _⟩
+    have hlive := lease_live_imp hb hlb hle hlle hde hlde hpe hlpe hla had hlad hag hlag heid hleid hpv hlpv hlm h4 huc hmu hnm hem hds hvs hqs hfro hll
+    omega
+
+/-- V20: Root 14 (blind_app) rejects boot_id mismatch, respawn, policy_ver rotation, mode mismatch, or infinite expiry (em=0). -/
+theorem V20_blind_app_boot_respawn_expiry_fence
+    (b lb le lle de lde pe lpe la ad lad ag lag eid leid pv lpv lm rm uc mu nm em ds vs qs fro
+     td ltd tg ltg tu tc am sr cb : Int)
+    (hb : inFix61 b) (hlb : inFix61 lb) (hle : inFix61 le) (hlle : inFix61 lle)
+    (hde : inFix61 de) (hlde : inFix61 lde) (hpe : inFix61 pe) (hlpe : inFix61 lpe)
+    (hla : inFix61 la) (had : inFix61 ad) (hlad : inFix61 lad)
+    (hag : inFix61 ag) (hlag : inFix61 lag) (heid : inFix61 eid) (hleid : inFix61 leid)
+    (hpv : inFix61 pv) (hlpv : inFix61 lpv) (hlm : inFix61 lm) (hrm : inFix61 rm)
+    (huc : inFix61 uc) (hmu : inFix61 mu) (hnm : inFix61 nm) (hem : inFix61 em)
+    (hds : inFix61 ds) (hvs : inFix61 vs) (hqs : inFix61 qs) (hfro : inFix61 fro)
+    (htd : inFix61 td) (hltd : inFix61 ltd) (htg : inFix61 tg) (hltg : inFix61 ltg)
+    (htu : inFix61 tu) (htc : inFix61 tc) (ham : inFix61 am) (hsr : inFix61 sr) (hcb : inFix61 cb)
+    (hbad : b ≠ lb \/ ag ≠ lag \/ pv ≠ lpv \/ lm ≠ 5 \/ lm ≠ rm \/ em <= 0) :
+    os_vault_access_os_vlt_blind_app_ok_typed b lb le lle de lde pe lpe la ad lad ag lag eid leid pv lpv lm rm uc mu nm em ds vs qs fro
+      td ltd tg ltg tu tc am sr cb = false := by
+  cases hres : os_vault_access_os_vlt_blind_app_ok_typed b lb le lle de lde pe lpe la ad lad ag lag eid leid pv lpv lm rm uc mu nm em ds vs qs fro
+      td ltd tg ltg tu tc am sr cb
+  · rfl
+  · unfold os_vault_access_os_vlt_blind_app_ok_typed at hres
+    simp only [dite_true_iff, Bool.and_eq_true, decide_eq_true_eq, W hlm, W hrm] at hres
+    have w5 : aFxWrap 5 = 5 := rfl
+    have h5 : inFix61 5 := by unfold inFix61; omega
+    rw [w5] at hres
+    have hlive := lease_live_imp hb hlb hle hlle hde hlde hpe hlpe hla had hlad hag hlag heid hleid hpv hlpv hlm h5 huc hmu hnm hem hds hvs hqs hfro hres.1
+    omega
+
 end OsVaultSafety

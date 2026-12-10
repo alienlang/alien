@@ -1743,7 +1743,7 @@ inline AlVal al_write_file(const std::string&, const std::string&) { return null
   return (al_eq(sec, al_sym("bss")) || al_equal(sec, "bss"));
 }
 
-/// True when `nm` is one of the standalone 16-byte-aligned runtime `.bss` buffers moved by `xa-rt-bss-split`.
+/// True when `nm` is one of the standalone 16-byte-aligned runtime or static-quote `.bss` buffers moved by `xa-rt-bss-split`.
 // local
 [[nodiscard]] AlVal xa_obj_rt_bss_prunable_p(auto nm) {
   return (al_is_str(nm) &&
@@ -1760,7 +1760,8 @@ inline AlVal al_write_file(const std::string&, const std::string&) { return null
       al_equal(nm, "rt_uring_tab") ||
       al_equal(nm, "rt_pal_futex_table") ||
       al_equal(nm, "rt_lib_init_errbuf") ||
-      al_equal(nm, "rt_lib_pool_thr")));
+      al_equal(nm, "rt_lib_pool_thr") ||
+      al_equal(nm, "xa_qs_cells")));
 }
 
 /// Mark every target symbol referenced by `.text` relocations regardless of `skind` so no backend tagging quirk drops a `.bss` target.

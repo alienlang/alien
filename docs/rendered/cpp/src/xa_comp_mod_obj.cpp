@@ -1,4 +1,4 @@
-// [Alien pure view (cpp) | 194 fns, 0 structs | 21 effectful]
+// [Alien pure view (cpp) | 198 fns, 0 structs | 21 effectful]
 
 #include <any>
 #include <cstddef>
@@ -480,6 +480,7 @@ inline std::vector<AlVal> al_pmap(const AlVal&, const AlVal&) { return {}; }
 [[nodiscard]] AlVal xa_obj_rt_extra_roots_opts(auto lib_p, auto has_ffi_p, auto exact_ffi_p, auto bclo_flbls);
 [[nodiscard]] AlVal xa_obj_str_set_loop(auto xs, auto m);
 [[nodiscard]] AlVal xa_obj_extern_c_syms(auto exts, auto acc);
+[[nodiscard]] AlVal xa_obj_init_rt_roots_qs(auto cmod, auto f64_p, auto qs_p);
 [[nodiscard]] AlVal xa_obj_init_rt_roots_for(auto cmod, auto f64_p);
 [[nodiscard]] AlVal xa_obj_init_rt_roots(auto cmod);
 [[nodiscard]] AlVal xa_obj_x64_compile_fns_td_ir(auto funcs, auto fn_lbl_map, auto data_map, auto cmod, auto ra_tgt, auto td, auto check_p, auto acc);
@@ -753,15 +754,31 @@ inline std::vector<AlVal> al_pmap(const AlVal&, const AlVal&) { return {}; }
   );
 }
 
-/// Option-taking `xa-obj-rt-roots-for` accepting exact scanned IR `rt_*` refs and `f64-p` (`t` on x86-64, `nil` on AArch64).
+/// Option-taking `xa-obj-rt-roots-for` accepting exact scanned IR `rt_*` refs, `f64-p` (`t` on x86-64, `nil` on AArch64),
+/// and `qs-p` (when static pair quotes unpack lazily in `.bss` instead of calling `rt_b_cons` at startup).
 // local
-[[nodiscard]] AlVal xa_obj_rt_roots_for_opts(auto cmod, auto lib_p, auto has_ffi_p, auto exact_ffi_p, auto f64_p, auto ir_refs, auto bclo_flbls) {
+[[nodiscard]] AlVal xa_obj_rt_roots_for_opts_qs(auto cmod, auto lib_p, auto has_ffi_p, auto exact_ffi_p, auto f64_p, auto qs_p, auto ir_refs, auto bclo_flbls) {
   return xa_append_fast(
-    xa_obj_init_rt_roots_for(cmod, f64_p),
+    xa_obj_init_rt_roots_qs(cmod, f64_p, qs_p),
     xa_append_fast(
       ir_refs,
       xa_obj_rt_extra_roots_opts(lib_p, has_ffi_p, exact_ffi_p, bclo_flbls)
     )
+  );
+}
+
+/// Option-taking `xa-obj-rt-roots-for` accepting exact scanned IR `rt_*` refs and `f64-p` (`t` on x86-64, `nil` on AArch64).
+// local
+[[nodiscard]] AlVal xa_obj_rt_roots_for_opts(auto cmod, auto lib_p, auto has_ffi_p, auto exact_ffi_p, auto f64_p, auto ir_refs, auto bclo_flbls) {
+  return xa_obj_rt_roots_for_opts_qs(
+    cmod,
+    lib_p,
+    has_ffi_p,
+    exact_ffi_p,
+    f64_p,
+    nullptr,
+    ir_refs,
+    bclo_flbls
   );
 }
 
@@ -887,6 +904,48 @@ inline std::vector<AlVal> al_pmap(const AlVal&, const AlVal&) { return {}; }
       al_tail(forms),
       al_if((al_is_pair(f) && al_eq(al_head(f), al_sym("lbl"))), [&]() { return al_put(m, al_nth(int64_t{1}, f), true); }, [&]() { return m; })
     );
+  }
+}
+
+/// Drop `"rt_b_cons"` from a quote root list: static-quote DAGs unpack cons cells in `.bss` via `xa_qs_fix` instead.
+// local
+[[nodiscard]] AlVal xa_obj_drop_cons_root(auto rs, auto acc) {
+  if (al_is_null(rs)) {
+    return al_reverse(acc);
+  } else if (al_equal(al_head(rs), "rt_b_cons")) {
+    return xa_obj_drop_cons_root(al_tail(rs), acc);
+  } else {
+    return xa_obj_drop_cons_root(al_tail(rs), al_cons(al_head(rs), acc));
+  }
+}
+
+/// Partition `(qid . datum)` quotes into `(eager . static)` for lazy static-quote DAG root scanning.
+// local
+[[nodiscard]] AlVal xa_obj_split_qs_quos(auto quos, auto eager, auto static_) {
+  if (al_is_null(quos)) {
+    return al_cons(eager, static_);
+  } else {
+    const auto ent = al_head(quos);
+    if (al_truthy(xa_qs_static_p(al_tail(ent)))) {
+      return xa_obj_split_qs_quos(al_tail(quos), eager, al_cons(ent, static_));
+    } else {
+      return xa_obj_split_qs_quos(al_tail(quos), al_cons(ent, eager), static_);
+    }
+  }
+}
+
+/// Runtime roots `xa_init_program` needs beyond the user module when `qs-p` offloads static pair quotes to the `.bss`
+/// DAG: eager quotes keep all roots while static quotes keep only atom initializers (f64, BigInt, symbol).
+// local
+[[nodiscard]] AlVal xa_obj_init_rt_roots_qs(auto cmod, auto f64_p, auto qs_p) {
+  if (!al_truthy(qs_p)) {
+    return xa_obj_init_rt_roots_for(cmod, f64_p);
+  } else {
+    const auto r0 = al_if(al_is_null(xa_cmod_xcmbigord(cmod)), [&]() { return nullptr; }, [&]() { return al_list("rt_cstr_to_num"); });
+    const auto sp = xa_obj_split_qs_quos(xa_cmod_xcmquos(cmod), nullptr, nullptr);
+    const auto r1 = xa_air_rt_scan_quos_roots(al_head(sp), f64_p, r0);
+    const auto sr = xa_obj_drop_cons_root(xa_air_rt_scan_quos_roots(al_tail(sp), f64_p, nullptr), nullptr);
+    return xa_append_fast(sr, r1);
   }
 }
 
@@ -2753,9 +2812,29 @@ inline std::vector<AlVal> al_pmap(const AlVal&, const AlVal&) { return {}; }
     }
   }();
   const auto eb_roots = al_if((al_truthy(lib_p) && al_truthy(xa_ffi_tgt_has_eb_host_p(tgt_desc))), [&]() { return xa_ffi_eb_rt_roots(); }, [&]() { return nullptr; });
+  const auto qs_p = al_and(
+    (!al_is_null(tgt_desc)),
+    [&]() -> AlVal {
+      return al_and(
+        xa_tgt_coff_p(tgt_desc),
+        [&]() -> AlVal {
+          return (!al_truthy(xa_cmod_sandbox_p(cmod2)));
+        }
+      );
+    }
+  );
   const auto extra_roots = xa_append_fast(
     eb_roots,
-    xa_obj_rt_roots_for_opts(cmod2, lib_p, has_ffi, exact_p, true, ir_refs, bclo_flbls)
+    xa_obj_rt_roots_for_opts_qs(
+      cmod2,
+      lib_p,
+      has_ffi,
+      exact_p,
+      true,
+      qs_p,
+      ir_refs,
+      bclo_flbls
+    )
   );
   const auto u_refs0 = al_if(al_truthy(uses_jit_p), [&]() { return nullptr; }, [&]() { return xa_air_rt_shake_scan_mod_fns(xa_air_mod_funcs(lmod), nullptr); });
   const auto ffi_fl = al_if(al_truthy(uses_jit_p), [&]() { return al_cons(true, true); }, [&]() { return xa_obj_ffi_ty_flags(exps, exts, cbs); });
