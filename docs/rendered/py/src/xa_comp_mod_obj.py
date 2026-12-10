@@ -1817,8 +1817,10 @@ def xa_obj_finish_x64(cmod0, lmod, top_fn, fn_lbl_map, data_map, lib_p, lib_pfx,
             if (dbg is None):
                 return xa_obj_coff_emit(bundle)
             else:
-                tt = xa_cmod_typtbl(cmod0)
-                return xa_obj_coff_emit_dbg(bundle, dbg, xa_cmod_xcmfuns(cmod0), (head(tt) if pairp(tt) else None))
+                sp = xa_dwo_split_xdbg_bundle(bundle)
+                tt = xa_cmod_typtbl(modf)
+                extra = [tail(sp), xa_cmod_xcmdbg(modf), xa_cmod_xcmfuns(modf), (head(tt) if pairp(tt) else None)]
+                return xa_obj_coff_emit_dbg(head(sp), dbg, extra)
         else:
             return xa_obj_emit_elf_with_dbg(bundle, modf, tgt_desc)
 
@@ -2924,8 +2926,10 @@ def xa_compile_air_obj_cli():
     )
     tname = xa_tgt_name(td0)
     adbg = (None if (opts.get("debug-comp-dir") is None) else ((lambda d0: append(d0, [xa_dws_ctx(nth(1, d0))]))(xa_dwarf_obj_cli_dbg(opts)) if (al_truthy(xa_tgt_apple_p(td0)) or
+        al_truthy(xa_tgt_android_p(td0)) or
+        al_truthy(xa_tgt_coff_p(td0)) or
         al_equal(tname, "x86-64-linux") or
-        al_equal(tname, "aarch64-linux")) else (xa_dwarf_obj_cli_dbg(opts) if al_truthy(xa_tgt_coff_p(td0)) else None)))
+        al_equal(tname, "aarch64-linux")) else None))
     wdbg = (
         xa_dwarf_obj_cli_dbg(opts)
         if (al_truthy(xa_tgt_wasm_p(td0)) and (not (opts.get("debug-comp-dir") is None)))

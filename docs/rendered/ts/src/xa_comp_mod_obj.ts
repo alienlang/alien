@@ -1933,8 +1933,10 @@ export function xaObjFinishX64(cmod0: unknown, lmod: unknown, topFn: unknown, fn
       if ((dbg === null)) {
         return xaObjCoffEmit(bundle);
       } else {
-        const tt = xaCmodTyptbl(cmod0);
-        return xaObjCoffEmitDbg(bundle, dbg, xaCmodXcmfuns(cmod0), (pairp(tt) ? head(tt) : null));
+        const sp = xaDwoSplitXdbgBundle(bundle);
+        const tt = xaCmodTyptbl(modf);
+        const extra = [tail(sp), xaCmodXcmdbg(modf), xaCmodXcmfuns(modf), (pairp(tt) ? head(tt) : null)];
+        return xaObjCoffEmitDbg(head(sp), dbg, extra);
       }
     } else {
       return xaObjEmitElfWithDbg(bundle, modf, tgtDesc);
@@ -3165,11 +3167,13 @@ export function xaCompileAirObjCli(): unknown {
   );
   const tname = xaTgtName(td0);
   const adbg = (((opts.get("debug-comp-dir") ?? null) === null) ? null : ((al_truthy(xaTgtAppleP(td0)) ||
+    al_truthy(xaTgtAndroidP(td0)) ||
+    al_truthy(xaTgtCoffP(td0)) ||
     al_equal(tname, "x86-64-linux") ||
     al_equal(tname, "aarch64-linux")) ? (() => {
     const d0 = xaDwarfObjCliDbg(opts);
     return append(d0, [xaDwsCtx(nth(1n, d0))]);
-  })() : (al_truthy(xaTgtCoffP(td0)) ? xaDwarfObjCliDbg(opts) : null)));
+  })() : null));
   const wdbg = (
     (al_truthy(xaTgtWasmP(td0)) && (!((opts.get("debug-comp-dir") ?? null) === null)))
       ? xaDwarfObjCliDbg(opts)

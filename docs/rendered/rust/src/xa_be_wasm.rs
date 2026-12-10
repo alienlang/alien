@@ -4284,6 +4284,7 @@ pub fn xa_be_wasm_compile_mod_opts(cmod: Val, lmod: Val, top_fn: Val, fn_lbl_map
     let shk_fns = head(shk);
     let remap = (if dbg.is_none() { tail(shk) } else { nth(1, shk) });
     let dbg_rows = (if dbg.is_none() { None } else { nth(2, shk) });
+    let dbg_lmaps = (if dbg.is_none() { None } else { nth(3, shk) });
     let exports = xa_be_wasm_remap_exports(exports0, remap, None);
     let all_nms = xa_append_fast(xa_be_wasm_import_names(imports, None), nth(2, fin));
     let types = xa_obj_wasm_pp_types(reverse(mc6.get("typelist")), head(imp_r), shk_fns);
@@ -4323,7 +4324,19 @@ pub fn xa_be_wasm_compile_mod_opts(cmod: Val, lmod: Val, top_fn: Val, fn_lbl_map
         ),
         cons(
             sym("customs"),
-            xa_be_wasm_dwarf_customs(nth(2, types), all_nms, dbg_rows, nimp, tail(r0), tail(r1), remap, dbg)
+            xa_obj_wasm_dwarf_customs(
+                nth(2, types),
+                all_nms,
+                dbg_rows,
+                dbg_lmaps,
+                nimp,
+                tail(r0),
+                tail(r1),
+                remap,
+                dbg,
+                cmod,
+                mc6.get("dbg-vmaps")
+            )
         )
     ];
     xa_obj_wasm_emit(spec)

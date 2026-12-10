@@ -1,4 +1,4 @@
-# [Alien pure view (python) | 142 fns, 0 structs | 5 effectful]
+# [Alien pure view (python) | 172 fns, 0 structs | 7 effectful]
 from __future__ import annotations
 # Alien semantics helpers used below
 class _AlSym:  # an Alien symbol: interned by name, so == / is / case compare symbols by name (never equal to a string)
@@ -1049,11 +1049,407 @@ def xa_dw_producer():
 def xa_dw_lang():
     return 32768
 
-# The abbreviation table:
+# Initialize a deduplicated `.debug_str` builder `#(str->off chunks-rev next-off)` with the empty string at 0.
+def xa_dw_strtab_new():
+    return [map_put({}, "", 0), [xa_dw_u8(0)], 1]
+
+# Intern string `s` in `.debug_str` builder `st`, returning `(offset . new-st)`.
+def xa_dw_strtab_add(s, st):
+    m = al_at(st, 0)
+    hit = m.get(s)
+    if numberp(hit):
+        return cons(hit, st)
+    else:
+        off = al_at(st, 2)
+        return cons(
+            off,
+            [map_put(m, s, off), cons(xa_dw_cstr(s), al_at(st, 1)), al_wrap((off + al_wrap((al_len(s) + 1))))]
+        )
+
+# Finalize `.debug_str` builder `st` into one byte string.
+def xa_dw_strtab_bytes(st):
+    return xa_dw_join(reverse(al_at(st, 1)))
+
+# Module prefix up to and including the last `/` in `s`, or `""` when unqualified.
+def xa_dw_mod_pfx(s, i, last):
+    if (i >= al_len(s)):
+        if (last < 0):
+            return ""
+        else:
+            return al_sub(s, 0, al_wrap((last + 1)))
+    else:
+        return xa_dw_mod_pfx(s, al_wrap((i + 1)), (i if al_num_eq(al_at(s, i), 47) else last))
+
+# Resolve non-generic `(type Name Target)` alias chains up to `depth` steps (cycle-safe), honoring module prefix `pfx`.
+def xa_dw_resolve_alias(nm, aliases, pfx, depth):
+    if ((depth <= 0) or (aliases is None)):
+        return nm
+    else:
+        q = (al_bool((al_len(pfx) > 0)) and al_bool((string_find(nm, "/", 0) < 0)))
+        hit = (aliases.get((pfx + nm)) if al_truthy(q) else None)
+        tgt = (hit if stringp(hit) else aliases.get(nm))
+        if ((not stringp(tgt)) or al_equal(tgt, nm)):
+            return nm
+        else:
+            npfx = (xa_dw_mod_pfx(nm, 0, -1) if (string_find(nm, "/", 0) >= 0) else pfx)
+            return xa_dw_resolve_alias(tgt, aliases, npfx, al_wrap((depth - 1)))
+
+# Map a declared struct field type name (resolving `(type ...)` aliases) to a raw-unbox key (`"i64"`, `"f64"`, `"val"`).
+def xa_dw_field_ty(tname, aliases, pfx):
+    s = xa_dw_resolve_alias(string_downcase(tname), aliases, pfx, 16)
+    if (al_equal(s, "i64") or al_equal(s, "fixnum")):
+        return "i64"
+    elif (al_equal(s, "f64") or al_equal(s, "float")):
+        return "f64"
+    else:
+        return "val"
+
+# True when lowercased symbol `s` is a built-in type name or `!T` unique container type.
+def xa_dw_builtin_ty_p(s):
+    if ((al_len(s) > 1) and al_num_eq(al_at(s, 0), 33)):
+        return xa_type_fbip_base_p(al_sub(s, 1, al_len(s)))
+    elif al_truthy(xa_num_prim_name_p(s)):
+        return True
+    elif al_truthy(xa_builtin_type_name_p(s)):
+        return al_bool((not (al_equal(s, "values") or
+            al_equal(s, "struct") or
+            al_equal(s, "data") or
+            al_equal(s, "type") or
+            al_equal(s, "module") or
+            al_equal(s, "import") or
+            al_equal(s, "t") or
+            al_equal(s, "nil") or
+            al_equal(s, "_") or
+            al_equal(s, "?") or
+            al_equal(s, "or") or
+            al_equal(s, "tuple"))))
+    else:
+        return None
+
+# True when lowercased symbol `s` is a type expression in a 2-element struct field spec `(a b)`.
+# Mirrors `xa-mac-field-texpr-p-in`: built-in type, qualified `mod/Type`, generic type param, or declared type name.
+def xa_dw_texpr_sym_p(s, tnames, tpset, pfx):
+    return al_or(
+        xa_dw_builtin_ty_p(s),
+        lambda: (
+            al_bool((string_find(s, "/", 0) >= 0)) or
+            (
+                al_bool((s in tpset)) or
+                (al_bool((s in tnames)) or (al_bool((al_len(pfx) > 0)) and al_bool(((pfx + s) in tnames))))
+            )
+        )
+    )
+
+# True when every `(fname . fty)` pair in `fs` has field type `want`.
+def xa_dw_all_field_ty_p(fs, want):
+    if (fs is None):
+        return True
+    elif al_equal(tail(head(fs)), want):
+        return xa_dw_all_field_ty_p(tail(fs), want)
+    else:
+        return None
+
+# Read items inside a parenthesized list from `i` up to `)` as forward `(sym-str . is-list-p)` pairs.
+def xa_dw_list_items(s, i, n, acc):
+    j = xa_dw_skip_ws(s, i, n)
+    if ((j >= n) or al_num_eq(al_at(s, j), 41)):
+        return reverse(acc)
+    elif al_num_eq(al_at(s, j), 40):
+        r = xa_dw_read_sym(s, al_wrap((j + 1)), n)
+        return xa_dw_list_items(s, xa_dw_skip_datum(s, j, n, 0), n, cons(cons(("any" if (r is None) else head(r)), True), acc))
+    else:
+        r = xa_dw_read_sym(s, j, n)
+        return xa_dw_list_items(s, xa_dw_skip_datum(s, j, n, 0), n, (acc if (r is None) else cons(cons(head(r), None), acc)))
+
+# Build a map of generic type parameter names from `(Name a ...)` header items `cdr-items`.
+def xa_dw_tparams_map(items, m):
+    if (items is None):
+        return m
+    else:
+        return xa_dw_tparams_map(tail(items), map_put(m, head(head(items)), True))
+
+# Append untyped `(name . "val")` pairs for each `(sym . is-list-p)` item in `xs` onto `acc`.
+def xa_dw_untyped_items(xs, acc):
+    if (xs is None):
+        return acc
+    else:
+        return xa_dw_untyped_items(tail(xs), cons(cons(head(head(xs)), "val"), acc))
+
+# Parse struct/variant field specs from `i` to `)` into ordered `(field-name . type-key)` pairs.
+# Mirrors `xa-mac-field-texpr-p-in`: a sole parenthesized form `(a b ...)` is a single typed field only when
+# its tail is empty or a refinement list and `b` is a list or recognized type name; otherwise it is a grouped
+# untyped field list `(defstruct pt (x y))`. ADT variants (`data-p` non-nil) never use grouped lists.
+def xa_dw_struct_field_specs(s, i, n, data_p, tnames, aliases, tpset, pfx, acc):
+    j = xa_dw_skip_ws(s, i, n)
+    if ((j >= n) or al_num_eq(al_at(s, j), 41)):
+        return reverse(acc)
+    elif al_num_eq(al_at(s, j), 40):
+        nxt = xa_dw_skip_datum(s, j, n, 0)
+        more = (
+            lambda k:
+                (al_bool((k < n)) and al_bool((not al_num_eq(al_at(s, k), 41))))
+        )(xa_dw_skip_ws(s, nxt, n))
+        items = xa_dw_list_items(s, al_wrap((j + 1)), n, None)
+        nxs = al_len(items)
+        tail_ok = (
+            True
+            if al_num_eq(nxs, 2)
+            else al_or(
+                (tail(nth(2, items)) if al_num_eq(nxs, 3) else None),
+                lambda: (al_bool((nxs >= 3)) and al_equal(head(nth(2, items)), ":where"))
+            )
+        )
+        texpr_ok = (
+            al_or(tail(nth(1, items)), lambda: xa_dw_texpr_sym_p(head(nth(1, items)), tnames, tpset, pfx))
+            if (nxs >= 2)
+            else None
+        )
+        if (items is None):
+            return xa_dw_struct_field_specs(s, nxt, n, data_p, tnames, aliases, tpset, pfx, acc)
+        elif al_truthy(data_p):
+            return xa_dw_struct_field_specs(s, nxt, n, data_p, tnames, aliases, tpset, pfx, cons(cons(head(nth(0, items)), "val"), acc))
+        elif (al_truthy(more) or (not (acc is None)) or (al_truthy(tail_ok) and al_truthy(texpr_ok))):
+            return xa_dw_struct_field_specs(s, nxt, n, data_p, tnames, aliases, tpset, pfx, cons(
+                cons(
+                    head(nth(0, items)),
+                    (xa_dw_field_ty(head(nth(1, items)), aliases, pfx) if pairp(tail(items)) else "val")
+                ),
+                acc
+            ))
+        else:
+            return xa_dw_struct_field_specs(s, nxt, n, data_p, tnames, aliases, tpset, pfx, xa_dw_untyped_items(items, acc))
+    else:
+        r = xa_dw_read_sym(s, j, n)
+        return xa_dw_struct_field_specs(s, xa_dw_skip_datum(s, j, n, 0), n, data_p, tnames, aliases, tpset, pfx, (acc if (r is None) else cons(cons(head(r), "val"), acc)))
+
+# Convert `(fname . fty)` pairs into `#(fname fty byte-offset)` records starting at `off` (8-byte stride).
+# When `force-val` is non-nil (boxed structs and ADTs), every field has type `"val"` (`aln_value`).
+def xa_dw_make_field_recs(fs, off, force_val, acc):
+    if (fs is None):
+        return reverse(acc)
+    else:
+        fty = ("val" if al_truthy(force_val) else tail(head(fs)))
+        return xa_dw_make_field_recs(tail(fs), al_wrap((off + 8)), force_val, cons([head(head(fs)), fty, off], acc))
+
+# Collect compound struct specs for a `data` ADT's variants from `i` to `)`.
+def xa_dw_data_struct_specs(s, i, n, pfx, tnames, aliases, acc):
+    j = xa_dw_skip_ws(s, i, n)
+    if ((j >= n) or al_num_eq(al_at(s, j), 41)):
+        return acc
+    elif al_num_eq(al_at(s, j), 40):
+        nxt = xa_dw_skip_datum(s, j, n, 0)
+        r = xa_dw_read_sym(s, al_wrap((j + 1)), n)
+        if (r is None):
+            return xa_dw_data_struct_specs(s, nxt, n, pfx, tnames, aliases, acc)
+        else:
+            vn = (pfx + head(r))
+            fs = xa_dw_struct_field_specs(s, tail(r), n, True, tnames, aliases, {}, pfx, None)
+            frecs = cons(["_tag", "val", 16], xa_dw_make_field_recs(fs, 24, True, None))
+            bsz = al_wrap((24 + al_wrap((8 * al_len(fs)))))
+            return xa_dw_data_struct_specs(s, nxt, n, pfx, tnames, aliases, cons([vn, ("data-var:" + string_downcase(vn)), bsz, frecs], acc))
+    else:
+        return xa_dw_data_struct_specs(s, xa_dw_skip_datum(s, j, n, 0), n, pfx, tnames, aliases, acc)
+
+# Extract struct/ADT specs from one list form starting at `j` with head `hd` ending at `he`.
+# Non-generic structs with 1..6 all-`i64` or all-`f64` fields (after resolving `(type ...)` aliases) use
+# unboxed layout at offset 16; all other structs and ADTs use boxed `vec` layout at offset 24 (ADT `_tag` at 16).
+def xa_dw_form_structs(s, n, hd, he, pfx, tnames, aliases, acc):
+    if (al_equal(hd, "struct") or al_equal(hd, "defstruct")):
+        k = xa_dw_skip_ws(s, he, n)
+        is_gen = (al_bool((k < n)) and al_bool(al_num_eq(al_at(s, k), 40)))
+        nm = xa_dw_read_def_name(s, he, n)
+        tpset = (
+            xa_dw_tparams_map(tail(xa_dw_list_items(s, al_wrap((k + 1)), n, None)), {})
+            if al_truthy(is_gen)
+            else {}
+        )
+        after = xa_dw_skip_datum(s, k, n, 0)
+        if (nm is None):
+            return acc
+        else:
+            qn = (pfx + nm)
+            fs = xa_dw_struct_field_specs(s, after, n, None, tnames, aliases, tpset, pfx, None)
+            nf = al_len(fs)
+            is_raw = (
+                (
+                    (
+                        al_or(xa_dw_all_field_ty_p(fs, "i64"), lambda: xa_dw_all_field_ty_p(fs, "f64"))
+                        if (nf <= 6)
+                        else None
+                    )
+                    if (nf >= 1)
+                    else None
+                )
+                if (not al_truthy(is_gen))
+                else None
+            )
+            frecs = (
+                xa_dw_make_field_recs(fs, 16, None, None)
+                if al_truthy(is_raw)
+                else xa_dw_make_field_recs(fs, 24, True, None)
+            )
+            bsz = al_wrap(((16 if al_truthy(is_raw) else 24) + al_wrap((8 * nf))))
+            return cons([qn, ("struct:" + string_downcase(qn)), bsz, frecs], acc)
+    elif al_equal(hd, "data"):
+        k = xa_dw_skip_ws(s, he, n)
+        nm = xa_dw_read_def_name(s, he, n)
+        after = xa_dw_skip_datum(s, k, n, 0)
+        if (nm is None):
+            return acc
+        else:
+            qn = (pfx + nm)
+            base = [qn, ("struct:" + string_downcase(qn)), 24, [["_tag", "val", 16]]]
+            return xa_dw_data_struct_specs(s, after, n, pfx, tnames, aliases, cons(base, acc))
+    else:
+        return acc
+
+# Record declared type names (`struct`/`defstruct`/`data`/`newtype`/`type`) and non-generic `(type Name Target)`
+# aliases from one list form into `(tnames . aliases)`.
+def xa_dw_tdecl_form(s, n, hd, he, pfx, st):
+    if (al_equal(hd, "struct") or
+        al_equal(hd, "defstruct") or
+        al_equal(hd, "data") or
+        al_equal(hd, "newtype")):
+        nm = xa_dw_read_def_name(s, he, n)
+        if (nm is None):
+            return st
+        else:
+            return cons(map_put(head(st), (pfx + nm), True), tail(st))
+    elif al_equal(hd, "type"):
+        k = xa_dw_skip_ws(s, he, n)
+        is_gen = (al_bool((k < n)) and al_bool(al_num_eq(al_at(s, k), 40)))
+        nm = xa_dw_read_def_name(s, he, n)
+        if (nm is None):
+            return st
+        else:
+            qn = (pfx + nm)
+            tn1 = map_put(head(st), qn, True)
+            after = xa_dw_skip_datum(s, k, n, 0)
+            tgt = (None if al_truthy(is_gen) else xa_dw_read_def_name(s, after, n))
+            return cons(tn1, (map_put(tail(st), qn, tgt) if stringp(tgt) else tail(st)))
+    else:
+        return st
+
+# Scan `(module m ...)` body forms from `i` to `)` for type declarations and aliases into `(tnames . aliases)`.
+def xa_dw_tdecl_mod(s, i, n, pfx, st):
+    j = xa_dw_skip_ws(s, i, n)
+    if ((j >= n) or al_num_eq(al_at(s, j), 41)):
+        return st
+    elif al_num_eq(al_at(s, j), 40):
+        h = xa_dw_read_sym(s, al_wrap((j + 1)), n)
+        return xa_dw_tdecl_mod(s, xa_dw_skip_datum(s, j, n, 0), n, pfx, (st if (h is None) else xa_dw_tdecl_form(s, n, head(h), tail(h), pfx, st)))
+    else:
+        return xa_dw_tdecl_mod(s, xa_dw_skip_datum(s, j, n, 0), n, pfx, st)
+
+# Scan top-level forms of source text `s` from `i` for type declarations and aliases into `(tnames . aliases)`.
+def xa_dw_tdecl_top(s, i, n, st):
+    j = xa_dw_skip_ws(s, i, n)
+    if (j >= n):
+        return st
+    else:
+        e = xa_dw_skip_datum(s, j, n, 0)
+        h = (xa_dw_read_sym(s, al_wrap((j + 1)), n) if al_num_eq(al_at(s, j), 40) else None)
+        hd = ("" if (h is None) else head(h))
+        if al_equal(hd, "module"):
+            m = xa_dw_read_sym(s, tail(h), n)
+            return xa_dw_tdecl_top(s, e, n, (st if (m is None) else xa_dw_tdecl_mod(s, tail(m), n, (head(m) + "/"), st)))
+        elif (h is None):
+            return xa_dw_tdecl_top(s, e, n, st)
+        else:
+            return xa_dw_tdecl_top(s, e, n, xa_dw_tdecl_form(s, n, hd, tail(h), "", st))
+
+# Scan `(module m ...)` body forms from `i` to `)` for `defstruct`/`struct`/`data` declarations.
+def xa_dw_scan_structs_mod(s, i, n, pfx, tnames, aliases, acc):
+    j = xa_dw_skip_ws(s, i, n)
+    if ((j >= n) or al_num_eq(al_at(s, j), 41)):
+        return acc
+    elif al_num_eq(al_at(s, j), 40):
+        h = xa_dw_read_sym(s, al_wrap((j + 1)), n)
+        return xa_dw_scan_structs_mod(s, xa_dw_skip_datum(s, j, n, 0), n, pfx, tnames, aliases, (acc if (h is None) else xa_dw_form_structs(s, n, head(h), tail(h), pfx, tnames, aliases, acc)))
+    else:
+        return xa_dw_scan_structs_mod(s, xa_dw_skip_datum(s, j, n, 0), n, pfx, tnames, aliases, acc)
+
+# Scan top-level forms of source text `s` from `i` for `defstruct`/`struct`/`data` declarations.
+def xa_dw_scan_structs_top(s, i, n, tnames, aliases, acc):
+    j = xa_dw_skip_ws(s, i, n)
+    if (j >= n):
+        return acc
+    else:
+        e = xa_dw_skip_datum(s, j, n, 0)
+        h = (xa_dw_read_sym(s, al_wrap((j + 1)), n) if al_num_eq(al_at(s, j), 40) else None)
+        hd = ("" if (h is None) else head(h))
+        if al_equal(hd, "module"):
+            m = xa_dw_read_sym(s, tail(h), n)
+            return xa_dw_scan_structs_top(s, e, n, tnames, aliases, (
+                acc
+                if (m is None)
+                else xa_dw_scan_structs_mod(s, tail(m), n, (head(m) + "/"), tnames, aliases, acc)
+            ))
+        elif (h is None):
+            return xa_dw_scan_structs_top(s, e, n, tnames, aliases, acc)
+        else:
+            return xa_dw_scan_structs_top(s, e, n, tnames, aliases, xa_dw_form_structs(s, n, hd, tail(h), "", tnames, aliases, acc))
+
+# Read readable source files from `paths` into a forward list of texts.
+# !caps: (!fs-ro !try)
+def xa_dw_read_texts(paths, acc):
+    if (paths is None):
+        return reverse(acc)
+    else:
+        r = xa_try((lambda : read_file(head(paths))))
+        txt = (al_at(r, 1) if (al_eq(al_at(r, 0), sym("ok")) and stringp(al_at(r, 1))) else None)
+        return xa_dw_read_texts(tail(paths), (acc if (txt is None) else cons(txt, acc)))
+
+# Pass 1 over source texts `txts`: collect `(tnames . aliases)`.
+def xa_dw_tdecl_texts(txts, st):
+    if (txts is None):
+        return st
+    else:
+        txt = head(txts)
+        n = al_len(txt)
+        s0 = (xa_std_tok_comment(txt, 2, n) if ((n >= 2) and al_truthy(string_eq_at(txt, 0, "#!"))) else 0)
+        return xa_dw_tdecl_texts(tail(txts), xa_dw_tdecl_top(txt, s0, n, st))
+
+# Pass 2 over source texts `txts`: collect reversed `#(name key byte-size fields)` struct/ADT specs.
+def xa_dw_scan_structs_texts(txts, tnames, aliases, acc):
+    if (txts is None):
+        return acc
+    else:
+        txt = head(txts)
+        n = al_len(txt)
+        s0 = (xa_std_tok_comment(txt, 2, n) if ((n >= 2) and al_truthy(string_eq_at(txt, 0, "#!"))) else 0)
+        return xa_dw_scan_structs_texts(tail(txts), tnames, aliases, xa_dw_scan_structs_top(txt, s0, n, tnames, aliases, acc))
+
+# Deduplicate reversed struct/ADT specs by key (later definition wins) and return in declaration order.
+def xa_dw_dedup_structs(rev, seen, acc):
+    if (rev is None):
+        return acc
+    else:
+        sp = head(rev)
+        k = al_at(sp, 1)
+        if (k in seen):
+            return xa_dw_dedup_structs(tail(rev), seen, acc)
+        else:
+            return xa_dw_dedup_structs(tail(rev), map_put(seen, k, True), cons(sp, acc))
+
+# Scan all program source files `paths` for `defstruct`/`struct`/`data` specs (main source last so it wins).
+# !caps: (!fs-ro !try)
+def xa_dw_scan_structs(paths):
+    if (paths is None):
+        return None
+    else:
+        ordered = append(tail(paths), [head(paths)])
+        txts = xa_dw_read_texts(ordered, None)
+        td = xa_dw_tdecl_texts(txts, cons({}, {}))
+        a2 = xa_dw_scan_structs_texts(txts, head(td), tail(td), None)
+        return xa_dw_dedup_structs(a2, {}, None)
+
+# The abbreviation table (all string attributes use `DW_FORM_strp` = 14 into `.debug_str`):
 # 1 CU, 2 subprogram (decl, no kids), 3 subprogram (no decl, no kids), 4 subprogram (decl, frame_base, kids),
 # 5 formal_parameter (loclist), 6 formal_parameter (no loc), 7 base_type,
 # 8 variable (loclist), 9 variable (exprloc), 10 abstract subprogram (DW_INL_inlined),
-# 11 inlined_subroutine (no kids), 12 inlined_subroutine (with kids), 13 lexical_block (with kids).
+# 11 inlined_subroutine (no kids), 12 inlined_subroutine (with kids), 13 lexical_block (with kids),
+# 14 structure_type (with member kids), 15 member, 16 pointer_type.
 def xa_dw_abbrev():
     return xa_dwc_bytes(
         reverse(
@@ -1062,13 +1458,13 @@ def xa_dw_abbrev():
                 17,
                 1,
                 37,
-                8,
+                14,
                 19,
                 5,
                 3,
-                8,
+                14,
                 27,
-                8,
+                14,
                 17,
                 1,
                 85,
@@ -1081,7 +1477,7 @@ def xa_dw_abbrev():
                 46,
                 0,
                 3,
-                8,
+                14,
                 58,
                 15,
                 59,
@@ -1096,7 +1492,7 @@ def xa_dw_abbrev():
                 46,
                 0,
                 3,
-                8,
+                14,
                 17,
                 1,
                 18,
@@ -1107,7 +1503,7 @@ def xa_dw_abbrev():
                 46,
                 1,
                 3,
-                8,
+                14,
                 58,
                 15,
                 59,
@@ -1124,7 +1520,7 @@ def xa_dw_abbrev():
                 5,
                 0,
                 3,
-                8,
+                14,
                 73,
                 19,
                 2,
@@ -1135,7 +1531,7 @@ def xa_dw_abbrev():
                 5,
                 0,
                 3,
-                8,
+                14,
                 73,
                 19,
                 0,
@@ -1144,7 +1540,7 @@ def xa_dw_abbrev():
                 36,
                 0,
                 3,
-                8,
+                14,
                 62,
                 11,
                 11,
@@ -1155,7 +1551,7 @@ def xa_dw_abbrev():
                 52,
                 0,
                 3,
-                8,
+                14,
                 58,
                 15,
                 59,
@@ -1170,7 +1566,7 @@ def xa_dw_abbrev():
                 52,
                 0,
                 3,
-                8,
+                14,
                 58,
                 15,
                 59,
@@ -1185,7 +1581,7 @@ def xa_dw_abbrev():
                 46,
                 0,
                 3,
-                8,
+                14,
                 58,
                 15,
                 59,
@@ -1233,27 +1629,100 @@ def xa_dw_abbrev():
                 6,
                 0,
                 0,
+                14,
+                19,
+                1,
+                3,
+                14,
+                11,
+                15,
+                0,
+                0,
+                15,
+                13,
+                0,
+                3,
+                14,
+                73,
+                19,
+                56,
+                15,
+                0,
+                0,
+                16,
+                15,
+                0,
+                11,
+                11,
+                73,
+                19,
+                0,
+                0,
                 0
             ]
         )
     )
 
-# DIE of one DWARF 4 base type (`DW_TAG_base_type`, abbrev 7).
-def xa_dw_one_base_type(name, enc, sz):
-    return xa_dw_join([xa_dw_u8(7), xa_dw_cstr(name), xa_dw_u8(enc), xa_dw_u8(sz)])
+# Emit one DWARF 4 base type (`DW_TAG_base_type`, abbrev 7) into `st`, returning `#(bytes st1 rels1)`.
+def xa_dw_one_base_type(name, enc, sz, pos, st, elf_rel, rels):
+    sr = xa_dw_strtab_add(name, st)
+    b = xa_dw_join([xa_dw_u8(7), xa_dw_u32(head(sr)), xa_dw_u8(enc), xa_dw_u8(sz)])
+    r1 = (cons([al_wrap((pos + 1)), 10, sym("str"), head(sr)], rels) if al_truthy(elf_rel) else rels)
+    return [b, tail(sr), r1]
 
-# Emit the four Alien DWARF base types (`aln_value`, `i64`, `f64`, `b1`) starting at CU offset `off`:
-# returns `(bytes . type-key->cu-offset-map)`.
-def xa_dw_base_types(off):
-    b_val = xa_dw_one_base_type("aln_value", 5, 8)
-    o_i64 = al_wrap((off + al_len(b_val)))
-    b_i64 = xa_dw_one_base_type("i64", 5, 8)
-    o_f64 = al_wrap((o_i64 + al_len(b_i64)))
-    b_f64 = xa_dw_one_base_type("f64", 4, 8)
-    o_b1 = al_wrap((o_f64 + al_len(b_f64)))
-    b_b1 = xa_dw_one_base_type("b1", 2, 1)
-    tm = map_put(map_put(map_put(map_put({}, "val", off), "i64", o_i64), "f64", o_f64), "b1", o_b1)
-    return cons(xa_dw_join([b_val, b_i64, b_f64, b_b1]), tm)
+# Emit the four Alien DWARF base types (`aln_value`, `i64`, `f64`, `b1`) starting at CU offset `off` (section
+# offset `pos`): returns `#(bytes type-key->cu-offset-map st1 rels1)`.
+def xa_dw_base_types_st(off, pos, st, elf_rel, rels):
+    r0 = xa_dw_one_base_type("aln_value", 5, 8, pos, st, elf_rel, rels)
+    o1 = al_wrap((off + 7))
+    p1 = al_wrap((pos + 7))
+    r1 = xa_dw_one_base_type("i64", 5, 8, p1, al_at(r0, 1), elf_rel, al_at(r0, 2))
+    o2 = al_wrap((o1 + 7))
+    p2 = al_wrap((p1 + 7))
+    r2 = xa_dw_one_base_type("f64", 4, 8, p2, al_at(r1, 1), elf_rel, al_at(r1, 2))
+    o3 = al_wrap((o2 + 7))
+    p3 = al_wrap((p2 + 7))
+    r3 = xa_dw_one_base_type("b1", 2, 1, p3, al_at(r2, 1), elf_rel, al_at(r2, 2))
+    tm = map_put(map_put(map_put(map_put({}, "val", off), "i64", o1), "f64", o2), "b1", o3)
+    return [
+        xa_dw_join([al_at(r0, 0), al_at(r1, 0), al_at(r2, 0), al_at(r3, 0)]),
+        tm,
+        al_at(r3, 1),
+        al_at(r3, 2)
+    ]
+
+# Emit `DW_TAG_member` DIEs (abbrev 15) for struct fields `fs` at section offset `pos`, returning `#(bytes st1 rels1)`.
+def xa_dw_struct_members(fs, ty_map, pos, st, elf_rel, rels, parts):
+    if (fs is None):
+        return [xa_dw_join(reverse(parts)), st, rels]
+    else:
+        f = head(fs)
+        sr = xa_dw_strtab_add(al_at(f, 0), st)
+        t0 = ty_map.get(al_at(f, 1))
+        ty = (t0 if numberp(t0) else ty_map.get("val"))
+        die = xa_dw_join([xa_dw_u8(15), xa_dw_u32(head(sr)), xa_dw_u32(ty), xa_dw_uleb(al_at(f, 2))])
+        r1 = (cons([al_wrap((pos + 1)), 10, sym("str"), head(sr)], rels) if al_truthy(elf_rel) else rels)
+        return xa_dw_struct_members(tail(fs), ty_map, al_wrap((pos + al_len(die))), tail(sr), elf_rel, r1, cons(die, parts))
+
+# Emit `DW_TAG_structure_type` + `DW_TAG_member` + `DW_TAG_pointer_type` DIEs for struct/ADT specs `specs`
+# starting at CU offset `off` (section offset `pos`), updating `ty-map` with `key -> ptr-die-off`.
+# Returns `#(bytes ty-map1 st1 rels1)`.
+def xa_dw_struct_types_st(specs, ty_map, off, pos, ptr_sz, st, elf_rel, rels, parts):
+    if (specs is None):
+        return [xa_dw_join(reverse(parts)), ty_map, st, rels]
+    else:
+        sp = head(specs)
+        sr = xa_dw_strtab_add(al_at(sp, 0), st)
+        head_2 = xa_dw_join([xa_dw_u8(14), xa_dw_u32(head(sr)), xa_dw_uleb(al_at(sp, 2))])
+        r1 = (cons([al_wrap((pos + 1)), 10, sym("str"), head(sr)], rels) if al_truthy(elf_rel) else rels)
+        mr = xa_dw_struct_members(al_at(sp, 3), ty_map, al_wrap((pos + al_len(head_2))), tail(sr), elf_rel, r1, None)
+        sdie = xa_dw_join([head_2, al_at(mr, 0), xa_dw_u8(0)])
+        slen = al_len(sdie)
+        poff = al_wrap((off + slen))
+        pdie = xa_dw_join([xa_dw_u8(16), xa_dw_u8(ptr_sz), xa_dw_u32(off)])
+        tlen = al_wrap((slen + al_len(pdie)))
+        tm1 = map_put(ty_map, al_at(sp, 1), poff)
+        return xa_dw_struct_types_st(tail(specs), tm1, al_wrap((off + tlen)), al_wrap((pos + tlen)), ptr_sz, al_at(mr, 1), elf_rel, al_at(mr, 2), cons(pdie, cons(sdie, parts)))
 
 # Collect all distinct callee names from an inline node list (using mutual helper for nested children).
 def xa_dw_collect_inl_callees_kids(kids, seen, acc):
@@ -1282,41 +1751,64 @@ def xa_dw_all_inl_callees(ks, inl_spans, seen, acc):
         r = xa_dw_collect_inl_callees(inl_spans.get(head(ks)), seen, acc)
         return xa_dw_all_inl_callees(tail(ks), inl_spans, head(r), tail(r))
 
-# Emit abstract `DW_TAG_subprogram` DIEs (abbrev 10, `DW_INL_inlined`) for `callees` starting at CU offset `off`:
-# returns `(bytes . callee-name->cu-offset-map)`.
-def xa_dw_abstract_subs(callees, lmap, off, parts, m):
+# Emit abstract `DW_TAG_subprogram` DIEs (abbrev 10, `DW_INL_inlined`) for `callees` starting at CU offset `off`
+# (section offset `pos`): returns `#(bytes callee-name->cu-offset-map st1 rels1)`.
+def xa_dw_abstract_subs_st(callees, lmap, off, pos, st, elf_rel, rels, parts, m):
     if (callees is None):
-        return cons(xa_dw_join(reverse(parts)), m)
+        return [xa_dw_join(reverse(parts)), m, st, rels]
     else:
         nm = head(callees)
         fl = (xa_dw_get2(lmap, nm, xa_dw_line_key(nm)) if mapp(lmap) else None)
         file = (head(fl) if pairp(fl) else 1)
         line = (tail(fl) if pairp(fl) else 1)
-        die = xa_dw_join([xa_dw_u8(10), xa_dw_cstr(nm), xa_dw_uleb(file), xa_dw_uleb(line), xa_dw_u8(1)])
-        return xa_dw_abstract_subs(tail(callees), lmap, al_wrap((off + al_len(die))), cons(die, parts), map_put(m, nm, off))
+        sr = xa_dw_strtab_add(nm, st)
+        die = xa_dw_join([xa_dw_u8(10), xa_dw_u32(head(sr)), xa_dw_uleb(file), xa_dw_uleb(line), xa_dw_u8(1)])
+        r1 = (cons([al_wrap((pos + 1)), 10, sym("str"), head(sr)], rels) if al_truthy(elf_rel) else rels)
+        dlen = al_len(die)
+        return xa_dw_abstract_subs_st(tail(callees), lmap, al_wrap((off + dlen)), al_wrap((pos + dlen)), tail(sr), elf_rel, r1, cons(die, parts), map_put(m, nm, off))
 
-# DIEs of the parameter entries `ps` (`(name . loclist-offset-or-nil)`), typed by `ty-val`.
-def xa_dw_param_dies(ps, ty_val, acc):
+# Resolve a parameter entry `(list name loc-off ty-key)` or legacy `(name . loc-off)` into its CU type offset.
+def xa_dw_param_ty(p, ty_map):
+    tk = (nth(2, p) if (pairp(tail(p)) and pairp(tail(tail(p)))) else "val")
+    hit = ty_map.get(tk)
+    if numberp(hit):
+        return hit
+    else:
+        return ty_map.get("val")
+
+# Extract the optional `.debug_loc` offset from a parameter entry `(list name loc-off ty-key)` or `(name . loc-off)`.
+def xa_dw_param_loc(p):
+    if pairp(tail(p)):
+        return nth(1, p)
+    else:
+        return tail(p)
+
+# DIEs of parameter entries `ps`, threading `.debug_str` builder `st`; returns `(bytes . st1)`.
+def xa_dw_param_dies(ps, ty_map, st, acc):
     if (ps is None):
-        return xa_dw_join(reverse(acc))
+        return cons(xa_dw_join(reverse(acc)), st)
     else:
         p = head(ps)
-        return xa_dw_param_dies(tail(ps), ty_val, cons(
+        sr = xa_dw_strtab_add(head(p), st)
+        ty = xa_dw_param_ty(p, ty_map)
+        lo = xa_dw_param_loc(p)
+        return xa_dw_param_dies(tail(ps), ty_map, tail(sr), cons(
             (
-                xa_dw_join([xa_dw_u8(6), xa_dw_cstr(head(p)), xa_dw_u32(ty_val)])
-                if (tail(p) is None)
-                else xa_dw_join([xa_dw_u8(5), xa_dw_cstr(head(p)), xa_dw_u32(ty_val), xa_dw_u32(tail(p))])
+                xa_dw_join([xa_dw_u8(6), xa_dw_u32(head(sr)), xa_dw_u32(ty)])
+                if (lo is None)
+                else xa_dw_join([xa_dw_u8(5), xa_dw_u32(head(sr)), xa_dw_u32(ty), xa_dw_u32(lo)])
             ),
             acc
         ))
 
-# DIEs of local variable entries `vs` (`#(nm file line vty loc-off expr-or-nil block-p saddr eaddr)`),
-# wrapping shadowed inner bindings in `DW_TAG_lexical_block` (abbrev 13).
-def xa_dw_var_dies(vs, ty_map, acc):
+# DIEs of local variable entries `vs`, wrapping shadowed inner bindings in `DW_TAG_lexical_block` (abbrev 13),
+# threading `.debug_str` builder `st`; returns `(bytes . st1)`.
+def xa_dw_var_dies(vs, ty_map, st, acc):
     if (vs is None):
-        return xa_dw_join(reverse(acc))
+        return cons(xa_dw_join(reverse(acc)), st)
     else:
         v = head(vs)
+        sr = xa_dw_strtab_add(al_at(v, 0), st)
         ty0 = ty_map.get(al_at(v, 3))
         ty = (ty0 if numberp(ty0) else ty_map.get("val"))
         file = (al_at(v, 1) if (al_at(v, 1) > 0) else 1)
@@ -1325,7 +1817,7 @@ def xa_dw_var_dies(vs, ty_map, acc):
         vdie = (
             xa_dw_join([
                 xa_dw_u8(9),
-                xa_dw_cstr(al_at(v, 0)),
+                xa_dw_u32(head(sr)),
                 xa_dw_uleb(file),
                 xa_dw_uleb(line),
                 xa_dw_u32(ty),
@@ -1335,7 +1827,7 @@ def xa_dw_var_dies(vs, ty_map, acc):
             if stringp(expr)
             else xa_dw_join([
                 xa_dw_u8(8),
-                xa_dw_cstr(al_at(v, 0)),
+                xa_dw_u32(head(sr)),
                 xa_dw_uleb(file),
                 xa_dw_uleb(line),
                 xa_dw_u32(ty),
@@ -1353,7 +1845,7 @@ def xa_dw_var_dies(vs, ty_map, acc):
             if ((al_len(v) > 8) and al_truthy(al_at(v, 6)))
             else vdie
         )
-        return xa_dw_var_dies(tail(vs), ty_map, cons(die, acc))
+        return xa_dw_var_dies(tail(vs), ty_map, tail(sr), cons(die, acc))
 
 # Mutual helper for nested `DW_TAG_inlined_subroutine` children.
 def xa_dw_inl_dies_kids(kids, abs_map):
@@ -1399,24 +1891,29 @@ def xa_dw_inl_dies(nodes, abs_map, acc):
                 acc
             ))
 
-# DIE bytes of one function record without children.
-def xa_dw_subprogram_die(f):
-    if (al_at(f, 5) > 0):
-        return xa_dw_join([
-            xa_dw_u8(2),
-            xa_dw_cstr(al_at(f, 2)),
-            xa_dw_uleb(al_at(f, 4)),
-            xa_dw_uleb(al_at(f, 5)),
-            xa_dw_u64(al_at(f, 0)),
-            xa_dw_u32(al_wrap((al_at(f, 1) - al_at(f, 0))))
-        ])
-    else:
-        return xa_dw_join([
-            xa_dw_u8(3),
-            xa_dw_cstr(al_at(f, 2)),
-            xa_dw_u64(al_at(f, 0)),
-            xa_dw_u32(al_wrap((al_at(f, 1) - al_at(f, 0))))
-        ])
+# DIE bytes of one function record without children, threading `.debug_str` builder `st`; returns `(bytes . st1)`.
+def xa_dw_subprogram_die(f, st):
+    sr = xa_dw_strtab_add(al_at(f, 2), st)
+    return cons(
+        (
+            xa_dw_join([
+                xa_dw_u8(2),
+                xa_dw_u32(head(sr)),
+                xa_dw_uleb(al_at(f, 4)),
+                xa_dw_uleb(al_at(f, 5)),
+                xa_dw_u64(al_at(f, 0)),
+                xa_dw_u32(al_wrap((al_at(f, 1) - al_at(f, 0))))
+            ])
+            if (al_at(f, 5) > 0)
+            else xa_dw_join([
+                xa_dw_u8(3),
+                xa_dw_u32(head(sr)),
+                xa_dw_u64(al_at(f, 0)),
+                xa_dw_u32(al_wrap((al_at(f, 1) - al_at(f, 0))))
+            ])
+        ),
+        tail(sr)
+    )
 
 # Collect top-level `(lo . hi)` PC intervals of inline nodes `inls`.
 def xa_dw_inl_ranges(inls, acc):
@@ -1455,52 +1952,59 @@ def xa_dw_filter_var_blocks(vs, used, acc):
         else:
             return xa_dw_filter_var_blocks(tail(vs), used, cons(v, acc))
 
-# DIE of a function record with children (`ps` parameters, `vs` local variables, `inls` inlined subroutines).
-def xa_dw_subprogram_die_kids(f, ps, vs, inls, ty_map, abs_map):
+# DIE of a function record with children (`ps`, `vs`, `inls`), threading `.debug_str` builder `st`: `(bytes . st1)`.
+def xa_dw_subprogram_die_kids(f, ps, vs, inls, ty_map, abs_map, st):
     vs1 = (None if (vs is None) else xa_dw_filter_var_blocks(vs, xa_dw_inl_ranges(inls, None), None))
-    return xa_dw_join([
-        xa_dw_u8(4),
-        xa_dw_cstr(al_at(f, 2)),
-        xa_dw_uleb(al_at(f, 4)),
-        xa_dw_uleb(al_at(f, 5)),
-        xa_dw_u64(al_at(f, 0)),
-        xa_dw_u32(al_wrap((al_at(f, 1) - al_at(f, 0)))),
-        xa_dw_u8(1),
-        xa_dw_u8(156),
-        ("" if (ps is None) else xa_dw_param_dies(ps, ty_map.get("val"), None)),
-        ("" if (vs1 is None) else xa_dw_var_dies(vs1, ty_map, None)),
-        ("" if (inls is None) else xa_dw_inl_dies(inls, abs_map, None)),
-        xa_dw_u8(0)
-    ])
+    sr = xa_dw_strtab_add(al_at(f, 2), st)
+    pr = (cons("", tail(sr)) if (ps is None) else xa_dw_param_dies(ps, ty_map, tail(sr), None))
+    vr = (cons("", tail(pr)) if (vs1 is None) else xa_dw_var_dies(vs1, ty_map, tail(pr), None))
+    return cons(
+        xa_dw_join([
+            xa_dw_u8(4),
+            xa_dw_u32(head(sr)),
+            xa_dw_uleb(al_at(f, 4)),
+            xa_dw_uleb(al_at(f, 5)),
+            xa_dw_u64(al_at(f, 0)),
+            xa_dw_u32(al_wrap((al_at(f, 1) - al_at(f, 0)))),
+            xa_dw_u8(1),
+            xa_dw_u8(156),
+            head(pr),
+            head(vr),
+            ("" if (inls is None) else xa_dw_inl_dies(inls, abs_map, None)),
+            xa_dw_u8(0)
+        ]),
+        tail(vr)
+    )
 
-# DIE byte strings of the function records, in order; `pm`/`vm`/`inlm` map record start to params/vars/inlines.
-def xa_dw_subprogram_dies(fs, pm, vm, inlm, ty_map, abs_map, acc):
+# DIE byte strings of the function records, threading `.debug_str` builder `st`: `(bytes-list . st1)`.
+def xa_dw_subprogram_dies(fs, pm, vm, inlm, ty_map, abs_map, st, acc):
     if (fs is None):
-        return reverse(acc)
+        return cons(reverse(acc), st)
     else:
         f = head(fs)
         has_line = al_bool((al_at(f, 5) > 0))
         ps = (pm.get(al_at(f, 0)) if (al_truthy(has_line) and mapp(pm)) else None)
         vs = (vm.get(al_at(f, 0)) if (al_truthy(has_line) and mapp(vm)) else None)
         inls = (inlm.get(al_at(f, 0)) if (al_truthy(has_line) and mapp(inlm)) else None)
-        return xa_dw_subprogram_dies(tail(fs), pm, vm, inlm, ty_map, abs_map, cons(
-            (
-                xa_dw_subprogram_die(f)
-                if ((ps is None) and (vs is None) and (inls is None))
-                else xa_dw_subprogram_die_kids(f, ps, vs, inls, ty_map, abs_map)
-            ),
-            acc
-        ))
+        r = (
+            xa_dw_subprogram_die(f, st)
+            if ((ps is None) and (vs is None) and (inls is None))
+            else xa_dw_subprogram_die_kids(f, ps, vs, inls, ty_map, abs_map, st)
+        )
+        return xa_dw_subprogram_dies(tail(fs), pm, vm, inlm, ty_map, abs_map, tail(r), cons(head(r), acc))
 
-# One compile unit of `.debug_info`: header (version 4, abbrev offset 0, 8-byte addresses), the CU DIE, optional
-# base types and abstract inlined subprograms when `extra` (`#(pm vm inlm lmap)`) is given, and the subprograms.
-def xa_dw_cu_info(fs, name, comp_dir, ranges_off, line_off, extra):
+# One compile unit of `.debug_info` threading `.debug_str` builder `st`: returns `(bytes . st1)`.
+# `extra` is `#(pm vm inlm lmap loc-bytes structs)` (or nil for runtime CU).
+def xa_dw_cu_info(fs, name, comp_dir, ranges_off, line_off, extra, st):
+    sp0 = xa_dw_strtab_add(xa_dw_producer(), st)
+    sp1 = xa_dw_strtab_add(name, tail(sp0))
+    sp2 = xa_dw_strtab_add(comp_dir, tail(sp1))
     cu = xa_dw_join([
         xa_dw_u8(1),
-        xa_dw_cstr(xa_dw_producer()),
+        xa_dw_u32(head(sp0)),
         xa_dw_u16(xa_dw_lang()),
-        xa_dw_cstr(name),
-        xa_dw_cstr(comp_dir),
+        xa_dw_u32(head(sp1)),
+        xa_dw_u32(head(sp2)),
         xa_dw_u64(0),
         xa_dw_u32(ranges_off),
         xa_dw_u32(line_off)
@@ -1509,20 +2013,41 @@ def xa_dw_cu_info(fs, name, comp_dir, ranges_off, line_off, extra):
     vm = (al_at(extra, 1) if vecp(extra) else None)
     inlm = (al_at(extra, 2) if vecp(extra) else None)
     lmap = (al_at(extra, 3) if vecp(extra) else None)
+    structs = (al_at(extra, 5) if (vecp(extra) and (al_len(extra) > 5)) else None)
     off0 = al_wrap((11 + al_len(cu)))
-    need_bt = ((mapp(pm) and al_bool((al_len(pm) > 0))) or (mapp(vm) and al_bool((al_len(vm) > 0))))
-    bt = (xa_dw_base_types(off0) if al_truthy(need_bt) else cons("", {}))
-    off1 = al_wrap((off0 + al_len(head(bt))))
+    need_bt = (
+        al_bool((not (structs is None))) or
+        ((mapp(pm) and al_bool((al_len(pm) > 0))) or (mapp(vm) and al_bool((al_len(vm) > 0))))
+    )
+    bt = (
+        xa_dw_base_types_st(off0, 0, tail(sp2), None, None)
+        if al_truthy(need_bt)
+        else ["", {}, tail(sp2), None]
+    )
+    off1 = al_wrap((off0 + al_len(al_at(bt, 0))))
+    st_ty = (
+        ["", al_at(bt, 1), al_at(bt, 2), None]
+        if (structs is None)
+        else xa_dw_struct_types_st(structs, al_at(bt, 1), off1, 0, 8, al_at(bt, 2), None, None, None)
+    )
+    off2 = al_wrap((off1 + al_len(al_at(st_ty, 0))))
     callees = (
         xa_dw_all_inl_callees(xa_dwc_isort(map_keys(inlm)), inlm, {}, None)
         if (mapp(inlm) and (al_len(inlm) > 0))
         else None
     )
-    ab = (cons("", {}) if (callees is None) else xa_dw_abstract_subs(callees, lmap, off1, None, {}))
-    subs = xa_dw_subprogram_dies(fs, pm, vm, inlm, tail(bt), tail(ab), None)
-    body = xa_dw_join(cons(cu, cons(head(bt), cons(head(ab), append(subs, [xa_dw_u8(0)])))))
+    ab = (
+        ["", {}, al_at(st_ty, 2), None]
+        if (callees is None)
+        else xa_dw_abstract_subs_st(callees, lmap, off2, 0, al_at(st_ty, 2), None, None, None, {})
+    )
+    sr = xa_dw_subprogram_dies(fs, pm, vm, inlm, al_at(st_ty, 1), al_at(ab, 1), al_at(ab, 2), None)
+    body = xa_dw_join(cons(
+        cu,
+        cons(al_at(bt, 0), cons(al_at(st_ty, 0), cons(al_at(ab, 0), append(head(sr), [xa_dw_u8(0)]))))
+    ))
     hdr = xa_dw_join([xa_dw_u16(4), xa_dw_u32(0), xa_dw_u8(8)])
-    return xa_dw_join([xa_dw_u32(al_wrap((al_len(hdr) + al_len(body)))), hdr, body])
+    return cons(xa_dw_join([xa_dw_u32(al_wrap((al_len(hdr) + al_len(body)))), hdr, body]), tail(sr))
 
 # Maximal contiguous runs `(start . end)` of the records `fs` (ascending), keeping only those passing `keep`
 # (0 = all, 1 = with a known line).
@@ -1645,23 +2170,26 @@ def xa_dw_line(fs, paths, ss):
     after_len = xa_dw_join([xa_dw_u16(4), xa_dw_u32(al_len(hrest)), hrest, prog])
     return (xa_dw_u32(al_len(after_len)) + after_len)
 
-# The DWARF sections for the program CU (records `ufs`, statement rows `uss`, extra `#(pm vm inlm lmap loc-bytes)`
+# The DWARF sections for the program CU (records `ufs`, statement rows `uss`, extra `#(pm vm inlm lmap loc-bytes structs)`
 # or nil, displayed sources `usrcs`, directory `comp-dir`) and the runtime CU (records `rfs`, displayed sources
-# `rsrcs`, directory `rt-comp-dir`): `#(info line ranges aranges loc)`.
+# `rsrcs`, directory `rt-comp-dir`): `#(info line ranges aranges loc str)`.
 def xa_dw_debug_sections(ufs, uss, uext, usrcs, rfs, rsrcs, comp_dir, rt_comp_dir):
     l1 = xa_dw_line(ufs, usrcs, uss)
     l2 = xa_dw_line(rfs, rsrcs, None)
     u_runs = xa_dw_runs(ufs, 0, None, None)
     r_runs = xa_dw_runs(rfs, 0, None, None)
     rg1 = xa_dw_ranges(u_runs, None)
-    i1 = xa_dw_cu_info(ufs, ("<unknown>" if (usrcs is None) else head(usrcs)), comp_dir, 0, 0, uext)
-    i2 = xa_dw_cu_info(rfs, "<alien-runtime>", rt_comp_dir, al_len(rg1), al_len(l1), None)
+    i1r = xa_dw_cu_info(ufs, ("<unknown>" if (usrcs is None) else head(usrcs)), comp_dir, 0, 0, uext, xa_dw_strtab_new())
+    i1 = head(i1r)
+    i2r = xa_dw_cu_info(rfs, "<alien-runtime>", rt_comp_dir, al_len(rg1), al_len(l1), None, tail(i1r))
+    i2 = head(i2r)
     return [
         (i1 + i2),
         (l1 + l2),
         (rg1 + xa_dw_ranges(r_runs, None)),
         (xa_dw_aranges(u_runs, 0) + xa_dw_aranges(r_runs, al_len(i1))),
-        (al_at(uext, 4) if vecp(uext) else "")
+        (al_at(uext, 4) if vecp(uext) else ""),
+        xa_dw_strtab_bytes(tail(i2r))
     ]
 
 # Section record constructor.
@@ -1882,7 +2410,8 @@ def xa_dw_elf_sections(lay, dw, fs, frames):
         xa_dw_sec(".debug_aranges", 1, 0, 0, 0, 0, 0, 0, 1, 0, al_at(dw, 3)),
         xa_dw_sec(".debug_frame", 1, 0, 0, 0, 0, 0, 0, 8, 0, frames),
         xa_dw_sec(".debug_loc", 1, 0, 0, 0, 0, 0, 0, 1, 0, al_at(dw, 4)),
-        xa_dw_sec(".symtab", 2, 0, 0, 0, 0, 12, al_wrap((al_len(syms) + 1)), 8, 24, head(st)),
+        xa_dw_sec(".debug_str", 1, 48, 0, 0, 0, 0, 0, 1, 1, al_at(dw, 5)),
+        xa_dw_sec(".symtab", 2, 0, 0, 0, 0, 13, al_wrap((al_len(syms) + 1)), 8, 24, head(st)),
         xa_dw_sec(".strtab", 3, 0, 0, 0, 0, 0, 0, 1, 0, tail(st)),
         xa_dw_sec(".shstrtab", 3, 0, 0, 0, 0, 0, 0, 1, 0, "")
     ]
@@ -1943,7 +2472,7 @@ def xa_dwarf_elf_from_capture(cap, dbg, a64):
         None,
         None
     )
-    uext = [al_at(va, 0), al_at(va, 1), inlm, al_at(sc, 0), al_at(va, 2)]
+    uext = [al_at(va, 0), al_at(va, 1), inlm, al_at(sc, 0), al_at(va, 2), xa_dw_scan_structs(usrcs)]
     dw = xa_dw_debug_sections(ufs, xa_dws_label_rows(tbl, lo, hi), uext, al_at(disp, 1), xa_dw_filter_user(fs, None, None), append(al_at(disp, 3), ["<alien-runtime>"]), al_at(disp, 0), al_at(disp, 2))
     lay = [
         codeoff,

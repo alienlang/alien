@@ -1887,8 +1887,10 @@ func xaObjFinishX64(_ cmod0: Any?, _ lmod: Any?, _ topFn: Any?, _ fnLblMap: Any?
             if dbg == nil {
                 return xaObjCoffEmit(bundle)
             } else {
-                let tt = xaCmodTyptbl(cmod0)
-                return xaObjCoffEmitDbg(bundle, dbg, xaCmodXcmfuns(cmod0), (pairp(tt) ? tt.0 : nil))
+                let sp = xaDwoSplitXdbgBundle(bundle)
+                let tt = xaCmodTyptbl(modf)
+                let extra = [sp.1, xaCmodXcmdbg(modf), xaCmodXcmfuns(modf), (pairp(tt) ? tt.0 : nil)]
+                return xaObjCoffEmitDbg(sp.0, dbg, extra)
             }
         } else {
             return xaObjEmitElfWithDbg(bundle, modf, tgtDesc)
@@ -3254,11 +3256,13 @@ func xaCompileAirObjCli() -> Any? {
     let adbg = ({
         if opts["debug-comp-dir"] == nil {
             return nil
-        } else if (xaTgtAppleP(td0) != nil || tname == "x86-64-linux" || tname == "aarch64-linux") {
+        } else if (xaTgtAppleP(td0) != nil ||
+            xaTgtAndroidP(td0) != nil ||
+            xaTgtCoffP(td0) != nil ||
+            tname == "x86-64-linux" ||
+            tname == "aarch64-linux") {
             let d0 = xaDwarfObjCliDbg(opts)
             return append(d0, [xaDwsCtx(nth(1, d0))])
-        } else if xaTgtCoffP(td0) != nil {
-            return xaDwarfObjCliDbg(opts)
         } else {
             return nil
         }

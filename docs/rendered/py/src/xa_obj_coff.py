@@ -763,7 +763,7 @@ def xa_obj_coff_as_str(payload):
     else:
         return xa_dwc_bytes(reverse(payload))
 
-# Map logical DWARF relocation target symbol to its COFF section symbol table index (sections 7..13 = syms 12..24).
+# Map logical DWARF relocation target symbol to its COFF section symbol table index (sections 7..14 = syms 12..26).
 # local
 def xa_obj_coff_dw_target_sym(k):
     if al_eq(k, sym("text")):
@@ -780,6 +780,8 @@ def xa_obj_coff_dw_target_sym(k):
         return 22
     elif al_eq(k, sym("loc")):
         return 24
+    elif al_eq(k, sym("str")):
+        return 26
     else:
         raise RuntimeError(("xa-obj-coff-emit-dbg: unknown DWARF reloc target: " + str(k)))
 
@@ -813,11 +815,12 @@ def xa_obj_coff_proc_dw_rels(rels, sec_sz, patch_m, acc):
 def xa_obj_coff_dw_rels_check(rels, sec_sz):
     return xa_obj_coff_proc_dw_rels(rels, sec_sz, {}, None)
 
-# Build all 7 DWARF 4 section records for Win64 COFF from assembled `.text`/`.data`, ObjBundle symbols and `-g` spec.
-# Returns a list of 7 records `(name payload patch-map relocs align-chars)` for `.debug_abbrev`..`.debug_loc`.
+# Build all 8 DWARF 4 section records for Win64 COFF from assembled `.text`/`.data`, ObjBundle symbols, `-g` spec
+# and optional `extra` (`#(xdbg-tbl dctx funs ftypes)` for locals, statement lines, inlined frames and structs).
+# Returns a list of 8 records `(name payload patch-map relocs align-chars)` for `.debug_abbrev`..`.debug_str`.
 # local
 # !caps: (!fs-ro !try)
-def xa_obj_coff_build_dwarf(text_s, data_s, locals, globals, dbg, funs, ftypes):
+def xa_obj_coff_build_dwarf(text_s, data_s, locals, globals, dbg, extra):
     bs = xa_dwo_m_bundle_syms(append(locals, globals), data_s, {}, {}, None)
     lmap = al_at(bs, 0)
     usrcs = nth(1, dbg)
@@ -839,46 +842,46 @@ def xa_obj_coff_build_dwarf(text_s, data_s, locals, globals, dbg, funs, ftypes):
     ufs = xa_dw_filter_user(fs, True, None)
     rfs = xa_dw_filter_user(fs, None, None)
     disp = xa_dw_display(dbg)
-    ppr = (
-        cons({}, "")
-        if (funs is None)
-        else xa_dwl_cu_params(ufs, funs, ftypes, text_s, 0, {}, 0, None, None)
-    )
-    pm = head(ppr)
-    loc_s = tail(ppr)
-    l1 = xa_dwo_line(ufs, al_at(disp, 1), None, 0)
+    ex = xa_dwo_build_extra(ufs, text_s, sc, extra, None, None, xa_dw_scan_structs(usrcs))
+    uss = head(ex)
+    uext = tail(ex)
+    loc_s = (al_at(uext, 4) if vecp(uext) else "")
+    l1 = xa_dwo_line(ufs, al_at(disp, 1), uss, 0)
     l1b = xa_dwo_bytes(l1)
     l2 = xa_dwo_line(rfs, append(al_at(disp, 3), ["<alien-runtime>"]), None, al_len(l1b))
     line_s = (l1b + xa_dwo_bytes(l2))
     rg1 = xa_dw_ranges(xa_dwo_rel_runs(ufs), None)
     rg_s = (rg1 + xa_dw_ranges(xa_dwo_rel_runs(rfs), None))
-    i1 = xa_dwo_cu_info_pm(
+    i1 = xa_dwo_cu_info(
         ufs,
         ("<unknown>" if (al_at(disp, 1) is None) else head(al_at(disp, 1))),
         al_at(disp, 0),
         0,
         0,
         0,
-        pm
+        uext,
+        xa_dw_strtab_new()
     )
-    i1b = xa_dwo_bytes(i1)
-    i2 = xa_dwo_cu_info_pm(
+    i1b = al_at(i1, 0)
+    i2 = xa_dwo_cu_info(
         rfs,
         "<alien-runtime>",
         al_at(disp, 2),
         al_len(rg1),
         al_len(l1b),
         al_len(i1b),
-        None
+        None,
+        al_at(i1, 1)
     )
-    info_s = (i1b + xa_dwo_bytes(i2))
+    info_s = (i1b + al_at(i2, 0))
+    str_s = xa_dw_strtab_bytes(al_at(i2, 1))
     a1 = xa_dwo_aranges(xa_dw_runs(ufs, 0, None, None), 0, 0)
     a1b = xa_dwo_bytes(a1)
     a2 = xa_dwo_aranges(xa_dw_runs(rfs, 0, None, None), al_len(i1b), al_len(a1b))
     ar_s = (a1b + xa_dwo_bytes(a2))
     fr = xa_dwc_debug_frame(text_s, 0, xa_dw_cfi_funcs(fs, 0, None), None)
     fr_s = al_at(fr, 0)
-    ir = xa_obj_coff_proc_dw_rels(append(tail(i1), tail(i2)), al_len(info_s), {}, None)
+    ir = xa_obj_coff_proc_dw_rels(append(al_at(i1, 2), al_at(i2, 2)), al_len(info_s), {}, None)
     lr = xa_obj_coff_proc_dw_rels(append(tail(l1), tail(l2)), al_len(line_s), {}, None)
     ar = xa_obj_coff_proc_dw_rels(append(tail(a1), tail(a2)), al_len(ar_s), {}, None)
     frr = xa_obj_coff_proc_dw_rels(xa_dwo_frame_rel(al_at(fr, 3), None), al_len(fr_s), {}, None)
@@ -891,7 +894,8 @@ def xa_obj_coff_build_dwarf(text_s, data_s, locals, globals, dbg, funs, ftypes):
         [".debug_ranges", rg_s, {}, None, c1],
         [".debug_aranges", ar_s, tail(ar), head(ar), c1],
         [".debug_frame", fr_s, tail(frr), head(frr), c8],
-        [".debug_loc", loc_s, {}, None, c1]
+        [".debug_loc", loc_s, {}, None, c1],
+        [".debug_str", str_s, {}, None, c1]
     ]
 
 # Emit COFF section + aux symbol entries for DWARF sections `dsecs` from section number `secn`, returning
@@ -956,11 +960,11 @@ def xa_obj_coff_push_dw_bodies(dsecs, lays, acc):
         __th_4 = xa_obj_coff_push_reloc_tbl(nth(3, ds), nth(3, l), __th_3)
         return xa_obj_coff_push_dw_bodies(tail(dsecs), tail(lays), __th_4)
 
-# Emit a PE/COFF AMD64 .obj byte list with DWARF 4 debug sections (`.debug_abbrev`..`.debug_loc`) and 0-byte
+# Emit a PE/COFF AMD64 .obj byte list with DWARF 4 debug sections (`.debug_abbrev`..`.debug_str`) and 0-byte
 # `.text`/`.data`/`.bss`/`.xdata`/`.pdata` section drift vs `xa-obj-coff-emit`.
 # !caps: (!fs-ro !try)
-def xa_obj_coff_emit_dbg(bundle0, dbg, funs, ftypes):
+def xa_obj_coff_emit_dbg(bundle0, dbg, extra):
     bundle = xa_obj_prune_bss_bundle(bundle0)
-    dsecs = xa_obj_coff_build_dwarf(xa_obj_coff_as_str(xa_obj_b_text(bundle)), xa_obj_coff_as_str(xa_obj_b_data(bundle)), xa_obj_b_locals(bundle), xa_obj_b_globals(bundle), dbg, funs, ftypes)
+    dsecs = xa_obj_coff_build_dwarf(xa_obj_coff_as_str(xa_obj_b_text(bundle)), xa_obj_coff_as_str(xa_obj_b_data(bundle)), xa_obj_b_locals(bundle), xa_obj_b_globals(bundle), dbg, extra)
     return xa_obj_coff_emit_with_dsecs(bundle, dsecs)
 

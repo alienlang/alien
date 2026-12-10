@@ -1,4 +1,4 @@
-// [Alien pure view (cpp) | 74 fns, 0 structs | 0 effectful]
+// [Alien pure view (cpp) | 78 fns, 0 structs | 0 effectful]
 // effects: pmap=1
 
 #include <any>
@@ -446,6 +446,10 @@ template <typename C> inline auto al_reverse(const C& xs) {
   using D = std::decay_t<C>;
   if constexpr (requires { xs.rbegin(); xs.rend(); } && !std::is_same_v<D, std::string>) return D(xs.rbegin(), xs.rend());
   else return AlVal(xs);
+}
+inline std::string al_string_downcase(std::string s) {
+  for (char& c : s) { if (c >= 'A' && c <= 'Z') c = static_cast<char>(c + 32); }
+  return s;
 }
 
 [[nodiscard]] AlVal xa_dwl_any_f64_p(auto tys);
@@ -1253,6 +1257,16 @@ template <typename C> inline auto al_reverse(const C& xs) {
   }
 }
 
+/// True when DWARF type key `ty` names a tagged heap struct/ADT pointer (`struct:*` or `data:*`).
+[[nodiscard]] AlVal xa_dwl_ptr_type_p(auto ty) {
+  return al_and(
+    al_is_str(ty),
+    [&]() -> AlVal {
+      return al_or(xa_dw_prefix_p(ty, "struct:"), [&]() -> AlVal { return xa_dw_prefix_p(ty, "data:"); });
+    }
+  );
+}
+
 /// Location expression of a value in register `r`: the tagged word, shown untagged (`word >> 3`) when it is a fixnum
 /// (low three bits clear), as a computed value.
 [[nodiscard]] AlVal xa_dwl_expr(auto r, auto a64) {
@@ -1273,13 +1287,28 @@ template <typename C> inline auto al_reverse(const C& xs) {
   );
 }
 
+/// Location expression of a tagged heap pointer in register `r`: clears the 3-bit low heap tag (`word & ~7`)
+/// before `DW_OP_stack_value` so `DW_TAG_pointer_type` dereferences (`p *p`) read the real heap object.
+[[nodiscard]] AlVal xa_dwl_expr_ptr(auto r, auto a64) {
+  return xa_dwc_bytes(
+    al_reverse(al_list(
+      al_fx_add(int64_t{112}, xa_dwl_dwreg(r, a64)),
+      int64_t{0},
+      int64_t{55},
+      int64_t{32},
+      int64_t{26},
+      int64_t{159}
+    ))
+  );
+}
+
 /// Location-list bytes of ranges `rs` in a function at address `base`, terminated by the end-of-list entry.
-[[nodiscard]] AlVal xa_dwl_loclist(auto rs, auto base, auto acc, auto a64) {
+[[nodiscard]] AlVal xa_dwl_loclist(auto rs, auto base, auto acc, auto a64, auto ptr_p) {
   if (al_is_null(rs)) {
     return xa_dw_join(al_reverse(al_cons(xa_dw_join(al_list(xa_dw_u64(int64_t{0}), xa_dw_u64(int64_t{0}))), acc)));
   } else {
     const auto r = al_head(rs);
-    const auto e = xa_dwl_expr(al_nth(int64_t{2}, r), a64);
+    const auto e = al_if(al_truthy(ptr_p), [&]() { return xa_dwl_expr_ptr(al_nth(int64_t{2}, r), a64); }, [&]() { return xa_dwl_expr(al_nth(int64_t{2}, r), a64); });
     return xa_dwl_loclist(
       al_tail(rs),
       base,
@@ -1291,7 +1320,8 @@ template <typename C> inline auto al_reverse(const C& xs) {
           e
         )
       ), acc),
-      a64
+      a64,
+      ptr_p
     );
   }
 }
@@ -1314,7 +1344,7 @@ template <typename C> inline auto al_reverse(const C& xs) {
         a64
       );
     } else {
-      const auto ll = xa_dwl_loclist(rs, base, nullptr, a64);
+      const auto ll = xa_dwl_loclist(rs, base, nullptr, a64, nullptr);
       return xa_dwl_fn_params(
         al_tail(names),
         al_tail(ranges),
@@ -1370,13 +1400,16 @@ template <typename C> inline auto al_reverse(const C& xs) {
   }
 }
 
-/// DWARF 4 location expression bytes for local variable type `vty` (`"val"`, `"i64"`, `"f64"`, `"b1"`) at resolved
-/// location `xloc` (`(gpr . r)`, `(xmm . r)`, `(fpr . r)`, or `(mem . fp-off)`).
+/// DWARF 4 location expression bytes for local variable type `vty` (`"val"`, `"i64"`, `"f64"`, `"b1"`, or
+/// `"struct:*"`/`"data:*"`) at resolved location `xloc` (`(gpr . r)`, `(xmm . r)`, `(fpr . r)`, or `(mem . fp-off)`).
 [[nodiscard]] AlVal xa_dwl_local_expr(auto vty, auto xloc, auto a64) {
   const auto tag = al_head(xloc);
   const auto val = al_tail(xloc);
+  const auto ptr_p = xa_dwl_ptr_type_p(vty);
   if (al_eq(tag, al_sym("gpr"))) {
-    if (al_equal(vty, "val")) {
+    if (al_truthy(ptr_p)) {
+      return xa_dwl_expr_ptr(val, a64);
+    } else if (al_equal(vty, "val")) {
       return xa_dwl_expr(val, a64);
     } else {
       return xa_dw_u8(al_fx_add(int64_t{80}, xa_dwl_dwreg(val, a64)));
@@ -1390,7 +1423,9 @@ template <typename C> inline auto al_reverse(const C& xs) {
     }
   } else if (al_eq(tag, al_sym("mem"))) {
     const auto fb = al_cat(xa_dw_u8(int64_t{145}), xa_dw_sleb(al_fx_sub(val, int64_t{16})));
-    if (al_equal(vty, "val")) {
+    if (al_truthy(ptr_p)) {
+      return al_cat(fb, xa_dwc_bytes(al_reverse(al_list(int64_t{6}, int64_t{55}, int64_t{32}, int64_t{26}, int64_t{159}))));
+    } else if (al_equal(vty, "val")) {
       return al_cat(fb, xa_dwc_bytes(
         al_reverse(al_list(
           int64_t{6},
@@ -2397,51 +2432,86 @@ template <typename C> inline auto al_reverse(const C& xs) {
 }
 
 /// Parameter location-list relocations for Mach-O 64 (`rel1` non-nil) across ranges `rs` starting at `pos`.
-[[nodiscard]] AlVal xa_dwl_param_loc_rels(auto rs, auto pos, auto rel1, auto acc) {
+[[nodiscard]] AlVal xa_dwl_param_loc_rels(auto rs, auto pos, auto rel1, auto ptr_p, auto acc) {
   if (al_is_null(rs) || al_is_null(rel1)) {
     return acc;
   } else {
     const auto r = al_head(rs);
-    const auto e = xa_dwl_expr(al_nth(int64_t{2}, r), true);
+    const auto e = al_if(al_truthy(ptr_p), [&]() { return xa_dwl_expr_ptr(al_nth(int64_t{2}, r), true); }, [&]() { return xa_dwl_expr(al_nth(int64_t{2}, r), true); });
     const auto esz = al_fx_add(int64_t{18}, al_len(e));
     return xa_dwl_param_loc_rels(
       al_tail(rs),
       al_fx_add(pos, esz),
       rel1,
+      ptr_p,
       al_cons(al_cons(al_fx_add(pos, int64_t{8}), rel1), al_cons(al_cons(pos, rel1), acc))
     );
   }
 }
 
-/// Like `xa-dwl-fn-params`, also collecting Mach-O 64 `rel1` relocations on `.debug_loc` range entries.
-[[nodiscard]] AlVal xa_dwl_fn_params_rel(auto names, auto ranges, auto base, auto pos, auto loc, auto rels, auto acc, auto a64, auto rel1) {
+/// Normalize a type-table parameter type into a DWARF type-map key (`"struct:<name>"`, `"data:<name>"`, or `"val"`).
+[[nodiscard]] AlVal xa_dwl_param_type_key(auto ty) {
+  if (al_is_str(ty)) {
+    const auto s = al_string_downcase(ty);
+    if (al_truthy(xa_dw_prefix_p(s, "struct:")) || al_truthy(xa_dw_prefix_p(s, "data:"))) {
+      return s;
+    } else {
+      return "val";
+    }
+  } else if (al_is_sym(ty)) {
+    return xa_dwl_param_type_key(al_str(ty));
+  } else if (al_is_pair(ty)) {
+    return xa_dwl_param_type_key(al_head(ty));
+  } else {
+    return "val";
+  }
+}
+
+/// Parameter type-key list for function `name` from `ftypes` (nil when unavailable).
+[[nodiscard]] AlVal xa_dwl_fn_ptypes(auto name, auto ftypes) {
+  const auto hit = al_if(al_is_null(ftypes), [&]() { return nullptr; }, [&]() { return xa_sb_get(name, ftypes); });
+  if (al_is_pair(hit) && al_is_pair(al_tail(hit)) && al_is_pair(al_head(al_tail(hit)))) {
+    return al_head(al_tail(hit));
+  } else {
+    return nullptr;
+  }
+}
+
+/// Like `xa-dwl-fn-params`, also collecting Mach-O 64 `rel1` relocations on `.debug_loc` range entries and
+/// carrying per-parameter type keys `(list name loc-off-or-nil ty-key)`.
+[[nodiscard]] AlVal xa_dwl_fn_params_rel(auto names, auto ptys, auto ranges, auto base, auto pos, auto loc, auto rels, auto acc, auto a64, auto rel1) {
   if (al_is_null(names)) {
     return al_list(al_reverse(acc), pos, loc, rels);
   } else {
     const auto rs = al_if(al_is_pair(ranges), [&]() { return al_head(ranges); }, [&]() { return nullptr; });
+    const auto tk = al_if(al_is_pair(ptys), [&]() { return xa_dwl_param_type_key(al_head(ptys)); }, [&]() { return "val"; });
+    const auto pt1 = al_if(al_is_pair(ptys), [&]() { return al_tail(ptys); }, [&]() { return nullptr; });
     if (al_is_null(rs)) {
       return xa_dwl_fn_params_rel(
         al_tail(names),
+        pt1,
         al_if(al_is_pair(ranges), [&]() { return al_tail(ranges); }, [&]() { return nullptr; }),
         base,
         pos,
         loc,
         rels,
-        al_cons(al_cons(al_head(names), nullptr), acc),
+        al_cons(al_list(al_head(names), nullptr, tk), acc),
         a64,
         rel1
       );
     } else {
-      const auto ll = xa_dwl_loclist(rs, base, nullptr, a64);
-      const auto pr = xa_dwl_param_loc_rels(rs, pos, rel1, rels);
+      const auto ptr_p = xa_dwl_ptr_type_p(tk);
+      const auto ll = xa_dwl_loclist(rs, base, nullptr, a64, ptr_p);
+      const auto pr = xa_dwl_param_loc_rels(rs, pos, rel1, ptr_p, rels);
       return xa_dwl_fn_params_rel(
         al_tail(names),
+        pt1,
         al_tail(ranges),
         base,
         al_fx_add(pos, al_len(ll)),
         al_cons(ll, loc),
         pr,
-        al_cons(al_cons(al_head(names), pos), acc),
+        al_cons(al_list(al_head(names), pos, tk), acc),
         a64,
         rel1
       );
@@ -2469,12 +2539,14 @@ template <typename C> inline auto al_reverse(const C& xs) {
         return nullptr;
       }
     }();
+    const auto ptys = al_if(al_is_null(pnames), [&]() { return nullptr; }, [&]() { return xa_dwl_fn_ptypes(al_at_c<2>(f), ftypes); });
     const auto pr = [&]() -> AlVal {
       if (al_is_null(pnames)) {
         return al_list(nullptr, pos, loc, rels);
       } else {
         return xa_dwl_fn_params_rel(
           pnames,
+          ptys,
           xa_dwl_fn_locs(img, al_fx_sub(flo, vb), al_fx_sub(fhi, flo), al_len(pnames), a64),
           flo,
           pos,

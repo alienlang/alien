@@ -782,45 +782,389 @@
 ;; unknown language instead of applying C or assembler conventions.
 (def xa-dw-lang () 32768)
 
-;; The abbreviation table:
+;; Initialize a deduplicated `.debug_str` builder `#(str->off chunks-rev next-off)` with the empty string at 0.
+(def xa-dw-strtab-new ()
+  (vec (put (map) "" 0) (list (xa-dw-u8 0)) 1))
+
+;; Intern string `s` in `.debug_str` builder `st`, returning `(offset . new-st)`.
+(def xa-dw-strtab-add (s st)
+  (let* ((m (at st 0))
+         (hit (get m s)))
+    (if (numberp hit)
+      (cons hit st)
+      (let ((off (at st 2)))
+        (cons off (vec (put m s off) (cons (xa-dw-cstr s) (at st 1)) (fx+ off (fx+ (string-length s) 1))))))))
+
+;; Finalize `.debug_str` builder `st` into one byte string.
+(def xa-dw-strtab-bytes (st)
+  (xa-dw-join (reverse (at st 1))))
+
+;; Module prefix up to and including the last `/` in `s`, or `""` when unqualified.
+(def xa-dw-mod-pfx (s i last)
+  (if (fx>= i (string-length s))
+    (if (fx< last 0) "" (substring s 0 (fx+ last 1)))
+    (xa-dw-mod-pfx s (fx+ i 1) (if (fx= (char-code-at s i) 47) i last))))
+
+;; Resolve non-generic `(type Name Target)` alias chains up to `depth` steps (cycle-safe), honoring module prefix `pfx`.
+(def xa-dw-resolve-alias (nm aliases pfx depth)
+  (if (or (fx<= depth 0) (null aliases))
+    nm
+    (let* ((q (and (fx> (string-length pfx) 0) (fx< (string-find nm "/" 0) 0)))
+           (hit (if q (get aliases (string-append pfx nm)) nil))
+           (tgt (if (stringp hit) hit (get aliases nm))))
+      (if (or (not (stringp tgt)) (equal tgt nm))
+        nm
+        (let ((npfx (if (fx>= (string-find nm "/" 0) 0) (xa-dw-mod-pfx nm 0 -1) pfx)))
+          (xa-dw-resolve-alias tgt aliases npfx (fx- depth 1)))))))
+
+;; Map a declared struct field type name (resolving `(type ...)` aliases) to a raw-unbox key (`"i64"`, `"f64"`, `"val"`).
+(def xa-dw-field-ty (tname aliases pfx)
+  (let ((s (xa-dw-resolve-alias (string-downcase tname) aliases pfx 16)))
+    (cond
+      ((or (equal s "i64") (equal s "fixnum")) "i64")
+      ((or (equal s "f64") (equal s "float")) "f64")
+      (t "val"))))
+
+;; True when lowercased symbol `s` is a built-in type name or `!T` unique container type.
+(def xa-dw-builtin-ty-p (s)
+  (cond
+    ((and (fx> (string-length s) 1) (fx= (char-code-at s 0) 33))
+     (xa-type-fbip-base-p (substring s 1 (string-length s))))
+    ((xa-num-prim-name-p s) t)
+    ((xa-builtin-type-name-p s)
+     (not (or (equal s "values") (equal s "struct") (equal s "data") (equal s "type")
+              (equal s "module") (equal s "import") (equal s "t") (equal s "nil")
+              (equal s "_") (equal s "?") (equal s "or") (equal s "tuple"))))
+    (t nil)))
+
+;; True when lowercased symbol `s` is a type expression in a 2-element struct field spec `(a b)`.
+;; Mirrors `xa-mac-field-texpr-p-in`: built-in type, qualified `mod/Type`, generic type param, or declared type name.
+(def xa-dw-texpr-sym-p (s tnames tpset pfx)
+  (or (xa-dw-builtin-ty-p s)
+      (fx>= (string-find s "/" 0) 0)
+      (has tpset s)
+      (has tnames s)
+      (and (fx> (string-length pfx) 0) (has tnames (string-append pfx s)))))
+
+;; True when every `(fname . fty)` pair in `fs` has field type `want`.
+(def xa-dw-all-field-ty-p (fs want)
+  (cond
+    ((null fs) t)
+    ((equal (cdr (car fs)) want) (xa-dw-all-field-ty-p (cdr fs) want))
+    (t nil)))
+
+;; Read items inside a parenthesized list from `i` up to `)` as forward `(sym-str . is-list-p)` pairs.
+(def xa-dw-list-items (s i n acc)
+  (let ((j (xa-dw-skip-ws s i n)))
+    (cond
+      ((or (fx>= j n) (fx= (char-code-at s j) 41)) (reverse acc))
+      ((fx= (char-code-at s j) 40)
+       (let ((r (xa-dw-read-sym s (fx+ j 1) n)))
+         (xa-dw-list-items s (xa-dw-skip-datum s j n 0) n (cons (cons (if (null r) "any" (car r)) t) acc))))
+      (t
+       (let ((r (xa-dw-read-sym s j n)))
+         (xa-dw-list-items s (xa-dw-skip-datum s j n 0) n (if (null r) acc (cons (cons (car r) nil) acc))))))))
+
+;; Build a map of generic type parameter names from `(Name a ...)` header items `cdr-items`.
+(def xa-dw-tparams-map (items m)
+  (if (null items) m (xa-dw-tparams-map (cdr items) (put m (car (car items)) t))))
+
+;; Append untyped `(name . "val")` pairs for each `(sym . is-list-p)` item in `xs` onto `acc`.
+(def xa-dw-untyped-items (xs acc)
+  (if (null xs) acc (xa-dw-untyped-items (cdr xs) (cons (cons (car (car xs)) "val") acc))))
+
+;; Parse struct/variant field specs from `i` to `)` into ordered `(field-name . type-key)` pairs.
+;; Mirrors `xa-mac-field-texpr-p-in`: a sole parenthesized form `(a b ...)` is a single typed field only when
+;; its tail is empty or a refinement list and `b` is a list or recognized type name; otherwise it is a grouped
+;; untyped field list `(defstruct pt (x y))`. ADT variants (`data-p` non-nil) never use grouped lists.
+(def xa-dw-struct-field-specs (s i n data-p tnames aliases tpset pfx acc)
+  (let ((j (xa-dw-skip-ws s i n)))
+    (cond
+      ((or (fx>= j n) (fx= (char-code-at s j) 41)) (reverse acc))
+      ((fx= (char-code-at s j) 40)
+       (let* ((nxt (xa-dw-skip-datum s j n 0))
+              (more (let ((k (xa-dw-skip-ws s nxt n))) (and (fx< k n) (not (fx= (char-code-at s k) 41)))))
+              (items (xa-dw-list-items s (fx+ j 1) n nil))
+              (nxs (length items))
+              (tail-ok (or (fx= nxs 2)
+                           (and (fx= nxs 3) (cdr (nth 2 items)))
+                           (and (fx>= nxs 3) (equal (car (nth 2 items)) ":where"))))
+              (texpr-ok (and (fx>= nxs 2)
+                             (or (cdr (nth 1 items))
+                                 (xa-dw-texpr-sym-p (car (nth 1 items)) tnames tpset pfx)))))
+         (cond
+           ((null items) (xa-dw-struct-field-specs s nxt n data-p tnames aliases tpset pfx acc))
+           (data-p
+            (xa-dw-struct-field-specs s nxt n data-p tnames aliases tpset pfx
+              (cons (cons (car (nth 0 items)) "val") acc)))
+           ((or more (not (null acc)) (and tail-ok texpr-ok))
+            (xa-dw-struct-field-specs s nxt n data-p tnames aliases tpset pfx
+              (cons (cons (car (nth 0 items))
+                          (if (pairp (cdr items)) (xa-dw-field-ty (car (nth 1 items)) aliases pfx) "val"))
+                    acc)))
+           (t (xa-dw-struct-field-specs s nxt n data-p tnames aliases tpset pfx
+                (xa-dw-untyped-items items acc))))))
+      (t
+       (let ((r (xa-dw-read-sym s j n)))
+         (xa-dw-struct-field-specs s (xa-dw-skip-datum s j n 0) n data-p tnames aliases tpset pfx
+           (if (null r) acc (cons (cons (car r) "val") acc))))))))
+
+;; Convert `(fname . fty)` pairs into `#(fname fty byte-offset)` records starting at `off` (8-byte stride).
+;; When `force-val` is non-nil (boxed structs and ADTs), every field has type `"val"` (`aln_value`).
+(def xa-dw-make-field-recs (fs off force-val acc)
+  (if (null fs)
+    (reverse acc)
+    (let ((fty (if force-val "val" (cdr (car fs)))))
+      (xa-dw-make-field-recs (cdr fs) (fx+ off 8) force-val (cons (vec (car (car fs)) fty off) acc)))))
+
+;; Collect compound struct specs for a `data` ADT's variants from `i` to `)`.
+(def xa-dw-data-struct-specs (s i n pfx tnames aliases acc)
+  (let ((j (xa-dw-skip-ws s i n)))
+    (cond
+      ((or (fx>= j n) (fx= (char-code-at s j) 41)) acc)
+      ((fx= (char-code-at s j) 40)
+       (let* ((nxt (xa-dw-skip-datum s j n 0))
+              (r (xa-dw-read-sym s (fx+ j 1) n)))
+         (if (null r)
+           (xa-dw-data-struct-specs s nxt n pfx tnames aliases acc)
+           (let* ((vn (string-append pfx (car r)))
+                  (fs (xa-dw-struct-field-specs s (cdr r) n t tnames aliases (map) pfx nil))
+                  (frecs (cons (vec "_tag" "val" 16) (xa-dw-make-field-recs fs 24 t nil)))
+                  (bsz (fx+ 24 (fx* 8 (length fs)))))
+             (xa-dw-data-struct-specs s nxt n pfx tnames aliases
+               (cons (vec vn (string-append "data-var:" (string-downcase vn)) bsz frecs) acc))))))
+      (t (xa-dw-data-struct-specs s (xa-dw-skip-datum s j n 0) n pfx tnames aliases acc)))))
+
+;; Extract struct/ADT specs from one list form starting at `j` with head `hd` ending at `he`.
+;; Non-generic structs with 1..6 all-`i64` or all-`f64` fields (after resolving `(type ...)` aliases) use
+;; unboxed layout at offset 16; all other structs and ADTs use boxed `vec` layout at offset 24 (ADT `_tag` at 16).
+(def xa-dw-form-structs (s n hd he pfx tnames aliases acc)
+  (cond
+    ((or (equal hd "struct") (equal hd "defstruct"))
+     (let* ((k (xa-dw-skip-ws s he n))
+            (is-gen (and (fx< k n) (fx= (char-code-at s k) 40)))
+            (nm (xa-dw-read-def-name s he n))
+            (tpset (if is-gen (xa-dw-tparams-map (cdr (xa-dw-list-items s (fx+ k 1) n nil)) (map)) (map)))
+            (after (xa-dw-skip-datum s k n 0)))
+       (if (null nm)
+         acc
+         (let* ((qn (string-append pfx nm))
+                (fs (xa-dw-struct-field-specs s after n nil tnames aliases tpset pfx nil))
+                (nf (length fs))
+                (is-raw (and (not is-gen) (fx>= nf 1) (fx<= nf 6)
+                             (or (xa-dw-all-field-ty-p fs "i64") (xa-dw-all-field-ty-p fs "f64"))))
+                (frecs (if is-raw (xa-dw-make-field-recs fs 16 nil nil) (xa-dw-make-field-recs fs 24 t nil)))
+                (bsz (fx+ (if is-raw 16 24) (fx* 8 nf))))
+           (cons (vec qn (string-append "struct:" (string-downcase qn)) bsz frecs) acc)))))
+    ((equal hd "data")
+     (let* ((k (xa-dw-skip-ws s he n))
+            (nm (xa-dw-read-def-name s he n))
+            (after (xa-dw-skip-datum s k n 0)))
+       (if (null nm)
+         acc
+         (let* ((qn (string-append pfx nm))
+                (base (vec qn (string-append "struct:" (string-downcase qn)) 24 (list (vec "_tag" "val" 16)))))
+           (xa-dw-data-struct-specs s after n pfx tnames aliases (cons base acc))))))
+    (t acc)))
+
+;; Record declared type names (`struct`/`defstruct`/`data`/`newtype`/`type`) and non-generic `(type Name Target)`
+;; aliases from one list form into `(tnames . aliases)`.
+(def xa-dw-tdecl-form (s n hd he pfx st)
+  (cond
+    ((or (equal hd "struct") (equal hd "defstruct") (equal hd "data") (equal hd "newtype"))
+     (let ((nm (xa-dw-read-def-name s he n)))
+       (if (null nm) st (cons (put (car st) (string-append pfx nm) t) (cdr st)))))
+    ((equal hd "type")
+     (let* ((k (xa-dw-skip-ws s he n))
+            (is-gen (and (fx< k n) (fx= (char-code-at s k) 40)))
+            (nm (xa-dw-read-def-name s he n)))
+       (if (null nm)
+         st
+         (let* ((qn (string-append pfx nm))
+                (tn1 (put (car st) qn t))
+                (after (xa-dw-skip-datum s k n 0))
+                (tgt (if is-gen nil (xa-dw-read-def-name s after n))))
+           (cons tn1 (if (stringp tgt) (put (cdr st) qn tgt) (cdr st)))))))
+    (t st)))
+
+;; Scan `(module m ...)` body forms from `i` to `)` for type declarations and aliases into `(tnames . aliases)`.
+(def xa-dw-tdecl-mod (s i n pfx st)
+  (let ((j (xa-dw-skip-ws s i n)))
+    (cond
+      ((or (fx>= j n) (fx= (char-code-at s j) 41)) st)
+      ((fx= (char-code-at s j) 40)
+       (let ((h (xa-dw-read-sym s (fx+ j 1) n)))
+         (xa-dw-tdecl-mod s (xa-dw-skip-datum s j n 0) n pfx
+           (if (null h) st (xa-dw-tdecl-form s n (car h) (cdr h) pfx st)))))
+      (t (xa-dw-tdecl-mod s (xa-dw-skip-datum s j n 0) n pfx st)))))
+
+;; Scan top-level forms of source text `s` from `i` for type declarations and aliases into `(tnames . aliases)`.
+(def xa-dw-tdecl-top (s i n st)
+  (let ((j (xa-dw-skip-ws s i n)))
+    (if (fx>= j n)
+      st
+      (let* ((e (xa-dw-skip-datum s j n 0))
+             (h (if (fx= (char-code-at s j) 40) (xa-dw-read-sym s (fx+ j 1) n) nil))
+             (hd (if (null h) "" (car h))))
+        (cond
+          ((equal hd "module")
+           (let ((m (xa-dw-read-sym s (cdr h) n)))
+             (xa-dw-tdecl-top s e n
+               (if (null m) st (xa-dw-tdecl-mod s (cdr m) n (string-append (car m) "/") st)))))
+          ((null h) (xa-dw-tdecl-top s e n st))
+          (t (xa-dw-tdecl-top s e n (xa-dw-tdecl-form s n hd (cdr h) "" st))))))))
+
+;; Scan `(module m ...)` body forms from `i` to `)` for `defstruct`/`struct`/`data` declarations.
+(def xa-dw-scan-structs-mod (s i n pfx tnames aliases acc)
+  (let ((j (xa-dw-skip-ws s i n)))
+    (cond
+      ((or (fx>= j n) (fx= (char-code-at s j) 41)) acc)
+      ((fx= (char-code-at s j) 40)
+       (let ((h (xa-dw-read-sym s (fx+ j 1) n)))
+         (xa-dw-scan-structs-mod s (xa-dw-skip-datum s j n 0) n pfx tnames aliases
+           (if (null h) acc (xa-dw-form-structs s n (car h) (cdr h) pfx tnames aliases acc)))))
+      (t (xa-dw-scan-structs-mod s (xa-dw-skip-datum s j n 0) n pfx tnames aliases acc)))))
+
+;; Scan top-level forms of source text `s` from `i` for `defstruct`/`struct`/`data` declarations.
+(def xa-dw-scan-structs-top (s i n tnames aliases acc)
+  (let ((j (xa-dw-skip-ws s i n)))
+    (if (fx>= j n)
+      acc
+      (let* ((e (xa-dw-skip-datum s j n 0))
+             (h (if (fx= (char-code-at s j) 40) (xa-dw-read-sym s (fx+ j 1) n) nil))
+             (hd (if (null h) "" (car h))))
+        (cond
+          ((equal hd "module")
+           (let ((m (xa-dw-read-sym s (cdr h) n)))
+             (xa-dw-scan-structs-top s e n tnames aliases
+               (if (null m) acc (xa-dw-scan-structs-mod s (cdr m) n (string-append (car m) "/") tnames aliases acc)))))
+          ((null h) (xa-dw-scan-structs-top s e n tnames aliases acc))
+          (t (xa-dw-scan-structs-top s e n tnames aliases (xa-dw-form-structs s n hd (cdr h) "" tnames aliases acc))))))))
+
+;; Read readable source files from `paths` into a forward list of texts.
+(def xa-dw-read-texts (paths acc) (!fs-ro !try)
+  (if (null paths)
+    (reverse acc)
+    (let* ((r (xa-try (lambda () (read-file (car paths)))))
+           (txt (if (and (eq (at r 0) 'ok) (stringp (at r 1))) (at r 1) nil)))
+      (xa-dw-read-texts (cdr paths) (if (null txt) acc (cons txt acc))))))
+
+;; Pass 1 over source texts `txts`: collect `(tnames . aliases)`.
+(def xa-dw-tdecl-texts (txts st)
+  (if (null txts)
+    st
+    (let* ((txt (car txts))
+           (n (string-length txt))
+           (s0 (if (and (fx>= n 2) (string-eq-at txt 0 "#!")) (xa-std-tok-comment txt 2 n) 0)))
+      (xa-dw-tdecl-texts (cdr txts) (xa-dw-tdecl-top txt s0 n st)))))
+
+;; Pass 2 over source texts `txts`: collect reversed `#(name key byte-size fields)` struct/ADT specs.
+(def xa-dw-scan-structs-texts (txts tnames aliases acc)
+  (if (null txts)
+    acc
+    (let* ((txt (car txts))
+           (n (string-length txt))
+           (s0 (if (and (fx>= n 2) (string-eq-at txt 0 "#!")) (xa-std-tok-comment txt 2 n) 0)))
+      (xa-dw-scan-structs-texts (cdr txts) tnames aliases (xa-dw-scan-structs-top txt s0 n tnames aliases acc)))))
+
+;; Deduplicate reversed struct/ADT specs by key (later definition wins) and return in declaration order.
+(def xa-dw-dedup-structs (rev seen acc)
+  (if (null rev)
+    acc
+    (let* ((sp (car rev))
+           (k (at sp 1)))
+      (if (has seen k)
+        (xa-dw-dedup-structs (cdr rev) seen acc)
+        (xa-dw-dedup-structs (cdr rev) (put seen k t) (cons sp acc))))))
+
+;; Scan all program source files `paths` for `defstruct`/`struct`/`data` specs (main source last so it wins).
+(def xa-dw-scan-structs (paths) (!fs-ro !try)
+  (if (null paths)
+    nil
+    (let* ((ordered (append (cdr paths) (list (car paths))))
+           (txts (xa-dw-read-texts ordered nil))
+           (td (xa-dw-tdecl-texts txts (cons (map) (map))))
+           (a2 (xa-dw-scan-structs-texts txts (car td) (cdr td) nil)))
+      (xa-dw-dedup-structs a2 (map) nil))))
+
+;; The abbreviation table (all string attributes use `DW_FORM_strp` = 14 into `.debug_str`):
 ;; 1 CU, 2 subprogram (decl, no kids), 3 subprogram (no decl, no kids), 4 subprogram (decl, frame_base, kids),
 ;; 5 formal_parameter (loclist), 6 formal_parameter (no loc), 7 base_type,
 ;; 8 variable (loclist), 9 variable (exprloc), 10 abstract subprogram (DW_INL_inlined),
-;; 11 inlined_subroutine (no kids), 12 inlined_subroutine (with kids), 13 lexical_block (with kids).
+;; 11 inlined_subroutine (no kids), 12 inlined_subroutine (with kids), 13 lexical_block (with kids),
+;; 14 structure_type (with member kids), 15 member, 16 pointer_type.
 (def xa-dw-abbrev ()
   (xa-dwc-bytes
     (reverse
-      (list 1 17 1 37 8 19 5 3 8 27 8 17 1 85 23 16 23 0 0
-            2 46 0 3 8 58 15 59 15 17 1 18 6 0 0
-            3 46 0 3 8 17 1 18 6 0 0
-            4 46 1 3 8 58 15 59 15 17 1 18 6 64 24 0 0
-            5 5 0 3 8 73 19 2 23 0 0
-            6 5 0 3 8 73 19 0 0
-            7 36 0 3 8 62 11 11 11 0 0
-            8 52 0 3 8 58 15 59 15 73 19 2 23 0 0
-            9 52 0 3 8 58 15 59 15 73 19 2 24 0 0
-            10 46 0 3 8 58 15 59 15 32 11 0 0
+      (list 1 17 1 37 14 19 5 3 14 27 14 17 1 85 23 16 23 0 0
+            2 46 0 3 14 58 15 59 15 17 1 18 6 0 0
+            3 46 0 3 14 17 1 18 6 0 0
+            4 46 1 3 14 58 15 59 15 17 1 18 6 64 24 0 0
+            5 5 0 3 14 73 19 2 23 0 0
+            6 5 0 3 14 73 19 0 0
+            7 36 0 3 14 62 11 11 11 0 0
+            8 52 0 3 14 58 15 59 15 73 19 2 23 0 0
+            9 52 0 3 14 58 15 59 15 73 19 2 24 0 0
+            10 46 0 3 14 58 15 59 15 32 11 0 0
             11 29 0 49 19 17 1 18 6 88 15 89 15 0 0
             12 29 1 49 19 17 1 18 6 88 15 89 15 0 0
             13 11 1 17 1 18 6 0 0
+            14 19 1 3 14 11 15 0 0
+            15 13 0 3 14 73 19 56 15 0 0
+            16 15 0 11 11 73 19 0 0
             0))))
 
-;; DIE of one DWARF 4 base type (`DW_TAG_base_type`, abbrev 7).
-(def xa-dw-one-base-type (name enc sz)
-  (xa-dw-join (list (xa-dw-u8 7) (xa-dw-cstr name) (xa-dw-u8 enc) (xa-dw-u8 sz))))
+;; Emit one DWARF 4 base type (`DW_TAG_base_type`, abbrev 7) into `st`, returning `#(bytes st1 rels1)`.
+(def xa-dw-one-base-type (name enc sz pos st elf-rel rels)
+  (let* ((sr (xa-dw-strtab-add name st))
+         (b (xa-dw-join (list (xa-dw-u8 7) (xa-dw-u32 (car sr)) (xa-dw-u8 enc) (xa-dw-u8 sz))))
+         (r1 (if elf-rel (cons (list (fx+ pos 1) 10 'str (car sr)) rels) rels)))
+    (vec b (cdr sr) r1)))
 
-;; Emit the four Alien DWARF base types (`aln_value`, `i64`, `f64`, `b1`) starting at CU offset `off`:
-;; returns `(bytes . type-key->cu-offset-map)`.
-(def xa-dw-base-types (off)
-  (let* ((b-val (xa-dw-one-base-type "aln_value" 5 8))
-         (o-i64 (fx+ off (string-length b-val)))
-         (b-i64 (xa-dw-one-base-type "i64" 5 8))
-         (o-f64 (fx+ o-i64 (string-length b-i64)))
-         (b-f64 (xa-dw-one-base-type "f64" 4 8))
-         (o-b1 (fx+ o-f64 (string-length b-f64)))
-         (b-b1 (xa-dw-one-base-type "b1" 2 1))
-         (tm (put (put (put (put (map) "val" off) "i64" o-i64) "f64" o-f64) "b1" o-b1)))
-    (cons (xa-dw-join (list b-val b-i64 b-f64 b-b1)) tm)))
+;; Emit the four Alien DWARF base types (`aln_value`, `i64`, `f64`, `b1`) starting at CU offset `off` (section
+;; offset `pos`): returns `#(bytes type-key->cu-offset-map st1 rels1)`.
+(def xa-dw-base-types-st (off pos st elf-rel rels)
+  (let* ((r0 (xa-dw-one-base-type "aln_value" 5 8 pos st elf-rel rels))
+         (o1 (fx+ off 7)) (p1 (fx+ pos 7))
+         (r1 (xa-dw-one-base-type "i64" 5 8 p1 (at r0 1) elf-rel (at r0 2)))
+         (o2 (fx+ o1 7)) (p2 (fx+ p1 7))
+         (r2 (xa-dw-one-base-type "f64" 4 8 p2 (at r1 1) elf-rel (at r1 2)))
+         (o3 (fx+ o2 7)) (p3 (fx+ p2 7))
+         (r3 (xa-dw-one-base-type "b1" 2 1 p3 (at r2 1) elf-rel (at r2 2)))
+         (tm (put (put (put (put (map) "val" off) "i64" o1) "f64" o2) "b1" o3)))
+    (vec (xa-dw-join (list (at r0 0) (at r1 0) (at r2 0) (at r3 0))) tm (at r3 1) (at r3 2))))
+
+;; Emit `DW_TAG_member` DIEs (abbrev 15) for struct fields `fs` at section offset `pos`, returning `#(bytes st1 rels1)`.
+(def xa-dw-struct-members (fs ty-map pos st elf-rel rels parts)
+  (if (null fs)
+    (vec (xa-dw-join (reverse parts)) st rels)
+    (let* ((f (car fs))
+           (sr (xa-dw-strtab-add (at f 0) st))
+           (t0 (get ty-map (at f 1)))
+           (ty (if (numberp t0) t0 (get ty-map "val")))
+           (die (xa-dw-join (list (xa-dw-u8 15) (xa-dw-u32 (car sr)) (xa-dw-u32 ty) (xa-dw-uleb (at f 2)))))
+           (r1 (if elf-rel (cons (list (fx+ pos 1) 10 'str (car sr)) rels) rels)))
+      (xa-dw-struct-members (cdr fs) ty-map (fx+ pos (string-length die)) (cdr sr) elf-rel r1 (cons die parts)))))
+
+;; Emit `DW_TAG_structure_type` + `DW_TAG_member` + `DW_TAG_pointer_type` DIEs for struct/ADT specs `specs`
+;; starting at CU offset `off` (section offset `pos`), updating `ty-map` with `key -> ptr-die-off`.
+;; Returns `#(bytes ty-map1 st1 rels1)`.
+(def xa-dw-struct-types-st (specs ty-map off pos ptr-sz st elf-rel rels parts)
+  (if (null specs)
+    (vec (xa-dw-join (reverse parts)) ty-map st rels)
+    (let* ((sp (car specs))
+           (sr (xa-dw-strtab-add (at sp 0) st))
+           (head (xa-dw-join (list (xa-dw-u8 14) (xa-dw-u32 (car sr)) (xa-dw-uleb (at sp 2)))))
+           (r1 (if elf-rel (cons (list (fx+ pos 1) 10 'str (car sr)) rels) rels))
+           (mr (xa-dw-struct-members (at sp 3) ty-map (fx+ pos (string-length head)) (cdr sr) elf-rel r1 nil))
+           (sdie (xa-dw-join (list head (at mr 0) (xa-dw-u8 0))))
+           (slen (string-length sdie))
+           (poff (fx+ off slen))
+           (pdie (xa-dw-join (list (xa-dw-u8 16) (xa-dw-u8 ptr-sz) (xa-dw-u32 off))))
+           (tlen (fx+ slen (string-length pdie)))
+           (tm1 (put ty-map (at sp 1) poff)))
+      (xa-dw-struct-types-st (cdr specs) tm1 (fx+ off tlen) (fx+ pos tlen) ptr-sz (at mr 1) elf-rel (at mr 2)
+        (cons pdie (cons sdie parts))))))
 
 ;; Collect all distinct callee names from an inline node list (using mutual helper for nested children).
 (def xa-dw-collect-inl-callees-kids (kids seen acc)
@@ -844,50 +1188,68 @@
     (let ((r (xa-dw-collect-inl-callees (get inl-spans (car ks)) seen acc)))
       (xa-dw-all-inl-callees (cdr ks) inl-spans (car r) (cdr r)))))
 
-;; Emit abstract `DW_TAG_subprogram` DIEs (abbrev 10, `DW_INL_inlined`) for `callees` starting at CU offset `off`:
-;; returns `(bytes . callee-name->cu-offset-map)`.
-(def xa-dw-abstract-subs (callees lmap off parts m)
+;; Emit abstract `DW_TAG_subprogram` DIEs (abbrev 10, `DW_INL_inlined`) for `callees` starting at CU offset `off`
+;; (section offset `pos`): returns `#(bytes callee-name->cu-offset-map st1 rels1)`.
+(def xa-dw-abstract-subs-st (callees lmap off pos st elf-rel rels parts m)
   (if (null callees)
-    (cons (xa-dw-join (reverse parts)) m)
+    (vec (xa-dw-join (reverse parts)) m st rels)
     (let* ((nm (car callees))
            (fl (if (mapp lmap) (xa-dw-get2 lmap nm (xa-dw-line-key nm)) nil))
            (file (if (pairp fl) (car fl) 1))
            (line (if (pairp fl) (cdr fl) 1))
-           (die (xa-dw-join (list (xa-dw-u8 10) (xa-dw-cstr nm) (xa-dw-uleb file) (xa-dw-uleb line) (xa-dw-u8 1)))))
-      (xa-dw-abstract-subs (cdr callees) lmap (fx+ off (string-length die)) (cons die parts) (put m nm off)))))
+           (sr (xa-dw-strtab-add nm st))
+           (die (xa-dw-join (list (xa-dw-u8 10) (xa-dw-u32 (car sr)) (xa-dw-uleb file) (xa-dw-uleb line) (xa-dw-u8 1))))
+           (r1 (if elf-rel (cons (list (fx+ pos 1) 10 'str (car sr)) rels) rels))
+           (dlen (string-length die)))
+      (xa-dw-abstract-subs-st (cdr callees) lmap (fx+ off dlen) (fx+ pos dlen) (cdr sr) elf-rel r1
+        (cons die parts) (put m nm off)))))
 
-;; DIEs of the parameter entries `ps` (`(name . loclist-offset-or-nil)`), typed by `ty-val`.
-(def xa-dw-param-dies (ps ty-val acc)
+;; Resolve a parameter entry `(list name loc-off ty-key)` or legacy `(name . loc-off)` into its CU type offset.
+(def xa-dw-param-ty (p ty-map)
+  (let* ((tk (if (and (pairp (cdr p)) (pairp (cddr p))) (nth 2 p) "val"))
+         (hit (get ty-map tk)))
+    (if (numberp hit) hit (get ty-map "val"))))
+
+;; Extract the optional `.debug_loc` offset from a parameter entry `(list name loc-off ty-key)` or `(name . loc-off)`.
+(def xa-dw-param-loc (p)
+  (if (pairp (cdr p)) (nth 1 p) (cdr p)))
+
+;; DIEs of parameter entries `ps`, threading `.debug_str` builder `st`; returns `(bytes . st1)`.
+(def xa-dw-param-dies (ps ty-map st acc)
   (if (null ps)
-    (xa-dw-join (reverse acc))
-    (let ((p (car ps)))
-      (xa-dw-param-dies (cdr ps) ty-val
-        (cons (if (null (cdr p))
-                (xa-dw-join (list (xa-dw-u8 6) (xa-dw-cstr (car p)) (xa-dw-u32 ty-val)))
-                (xa-dw-join (list (xa-dw-u8 5) (xa-dw-cstr (car p)) (xa-dw-u32 ty-val) (xa-dw-u32 (cdr p)))))
+    (cons (xa-dw-join (reverse acc)) st)
+    (let* ((p (car ps))
+           (sr (xa-dw-strtab-add (car p) st))
+           (ty (xa-dw-param-ty p ty-map))
+           (lo (xa-dw-param-loc p)))
+      (xa-dw-param-dies (cdr ps) ty-map (cdr sr)
+        (cons (if (null lo)
+                (xa-dw-join (list (xa-dw-u8 6) (xa-dw-u32 (car sr)) (xa-dw-u32 ty)))
+                (xa-dw-join (list (xa-dw-u8 5) (xa-dw-u32 (car sr)) (xa-dw-u32 ty) (xa-dw-u32 lo))))
               acc)))))
 
-;; DIEs of local variable entries `vs` (`#(nm file line vty loc-off expr-or-nil block-p saddr eaddr)`),
-;; wrapping shadowed inner bindings in `DW_TAG_lexical_block` (abbrev 13).
-(def xa-dw-var-dies (vs ty-map acc)
+;; DIEs of local variable entries `vs`, wrapping shadowed inner bindings in `DW_TAG_lexical_block` (abbrev 13),
+;; threading `.debug_str` builder `st`; returns `(bytes . st1)`.
+(def xa-dw-var-dies (vs ty-map st acc)
   (if (null vs)
-    (xa-dw-join (reverse acc))
+    (cons (xa-dw-join (reverse acc)) st)
     (let* ((v (car vs))
+           (sr (xa-dw-strtab-add (at v 0) st))
            (ty0 (get ty-map (at v 3)))
            (ty (if (numberp ty0) ty0 (get ty-map "val")))
            (file (if (fx> (at v 1) 0) (at v 1) 1))
            (line (if (fx> (at v 2) 0) (at v 2) 1))
            (expr (at v 5))
            (vdie (if (stringp expr)
-                   (xa-dw-join (list (xa-dw-u8 9) (xa-dw-cstr (at v 0)) (xa-dw-uleb file) (xa-dw-uleb line)
+                   (xa-dw-join (list (xa-dw-u8 9) (xa-dw-u32 (car sr)) (xa-dw-uleb file) (xa-dw-uleb line)
                                      (xa-dw-u32 ty) (xa-dw-uleb (string-length expr)) expr))
-                   (xa-dw-join (list (xa-dw-u8 8) (xa-dw-cstr (at v 0)) (xa-dw-uleb file) (xa-dw-uleb line)
+                   (xa-dw-join (list (xa-dw-u8 8) (xa-dw-u32 (car sr)) (xa-dw-uleb file) (xa-dw-uleb line)
                                      (xa-dw-u32 ty) (xa-dw-u32 (at v 4))))))
            (die (if (and (fx> (vec-len v) 8) (at v 6))
                   (xa-dw-join (list (xa-dw-u8 13) (xa-dw-u64 (at v 7)) (xa-dw-u32 (fx- (at v 8) (at v 7)))
                                     vdie (xa-dw-u8 0)))
                   vdie)))
-      (xa-dw-var-dies (cdr vs) ty-map (cons die acc)))))
+      (xa-dw-var-dies (cdr vs) ty-map (cdr sr) (cons die acc)))))
 
 ;; Mutual helper for nested `DW_TAG_inlined_subroutine` children.
 (def xa-dw-inl-dies-kids (kids abs-map)
@@ -914,12 +1276,15 @@
                                     (xa-dw-uleb cf) (xa-dw-uleb cl) (xa-dw-inl-dies-kids kids abs-map) (xa-dw-u8 0))))
                 acc))))))
 
-;; DIE bytes of one function record without children.
-(def xa-dw-subprogram-die (f)
-  (if (fx> (at f 5) 0)
-    (xa-dw-join (list (xa-dw-u8 2) (xa-dw-cstr (at f 2)) (xa-dw-uleb (at f 4)) (xa-dw-uleb (at f 5))
-                      (xa-dw-u64 (at f 0)) (xa-dw-u32 (fx- (at f 1) (at f 0)))))
-    (xa-dw-join (list (xa-dw-u8 3) (xa-dw-cstr (at f 2)) (xa-dw-u64 (at f 0)) (xa-dw-u32 (fx- (at f 1) (at f 0)))))))
+;; DIE bytes of one function record without children, threading `.debug_str` builder `st`; returns `(bytes . st1)`.
+(def xa-dw-subprogram-die (f st)
+  (let ((sr (xa-dw-strtab-add (at f 2) st)))
+    (cons
+      (if (fx> (at f 5) 0)
+        (xa-dw-join (list (xa-dw-u8 2) (xa-dw-u32 (car sr)) (xa-dw-uleb (at f 4)) (xa-dw-uleb (at f 5))
+                          (xa-dw-u64 (at f 0)) (xa-dw-u32 (fx- (at f 1) (at f 0)))))
+        (xa-dw-join (list (xa-dw-u8 3) (xa-dw-u32 (car sr)) (xa-dw-u64 (at f 0)) (xa-dw-u32 (fx- (at f 1) (at f 0))))))
+      (cdr sr))))
 
 ;; Collect top-level `(lo . hi)` PC intervals of inline nodes `inls`.
 (def xa-dw-inl-ranges (inls acc)
@@ -950,52 +1315,67 @@
             (xa-dw-filter-var-blocks (cdr vs) (cons (cons s e) used) (cons v acc))))
         (xa-dw-filter-var-blocks (cdr vs) used (cons v acc))))))
 
-;; DIE of a function record with children (`ps` parameters, `vs` local variables, `inls` inlined subroutines).
-(def xa-dw-subprogram-die-kids (f ps vs inls ty-map abs-map)
-  (let ((vs1 (if (null vs) nil (xa-dw-filter-var-blocks vs (xa-dw-inl-ranges inls nil) nil))))
-    (xa-dw-join
-      (list (xa-dw-u8 4) (xa-dw-cstr (at f 2)) (xa-dw-uleb (at f 4)) (xa-dw-uleb (at f 5))
-            (xa-dw-u64 (at f 0)) (xa-dw-u32 (fx- (at f 1) (at f 0)))
-            (xa-dw-u8 1) (xa-dw-u8 156)
-            (if (null ps) "" (xa-dw-param-dies ps (get ty-map "val") nil))
-            (if (null vs1) "" (xa-dw-var-dies vs1 ty-map nil))
-            (if (null inls) "" (xa-dw-inl-dies inls abs-map nil))
-            (xa-dw-u8 0)))))
+;; DIE of a function record with children (`ps`, `vs`, `inls`), threading `.debug_str` builder `st`: `(bytes . st1)`.
+(def xa-dw-subprogram-die-kids (f ps vs inls ty-map abs-map st)
+  (let* ((vs1 (if (null vs) nil (xa-dw-filter-var-blocks vs (xa-dw-inl-ranges inls nil) nil)))
+         (sr (xa-dw-strtab-add (at f 2) st))
+         (pr (if (null ps) (cons "" (cdr sr)) (xa-dw-param-dies ps ty-map (cdr sr) nil)))
+         (vr (if (null vs1) (cons "" (cdr pr)) (xa-dw-var-dies vs1 ty-map (cdr pr) nil))))
+    (cons
+      (xa-dw-join
+        (list (xa-dw-u8 4) (xa-dw-u32 (car sr)) (xa-dw-uleb (at f 4)) (xa-dw-uleb (at f 5))
+              (xa-dw-u64 (at f 0)) (xa-dw-u32 (fx- (at f 1) (at f 0)))
+              (xa-dw-u8 1) (xa-dw-u8 156)
+              (car pr) (car vr)
+              (if (null inls) "" (xa-dw-inl-dies inls abs-map nil))
+              (xa-dw-u8 0)))
+      (cdr vr))))
 
-;; DIE byte strings of the function records, in order; `pm`/`vm`/`inlm` map record start to params/vars/inlines.
-(def xa-dw-subprogram-dies (fs pm vm inlm ty-map abs-map acc)
+;; DIE byte strings of the function records, threading `.debug_str` builder `st`: `(bytes-list . st1)`.
+(def xa-dw-subprogram-dies (fs pm vm inlm ty-map abs-map st acc)
   (if (null fs)
-    (reverse acc)
+    (cons (reverse acc) st)
     (let* ((f (car fs))
            (has-line (fx> (at f 5) 0))
            (ps (if (and has-line (mapp pm)) (get pm (at f 0)) nil))
            (vs (if (and has-line (mapp vm)) (get vm (at f 0)) nil))
-           (inls (if (and has-line (mapp inlm)) (get inlm (at f 0)) nil)))
-      (xa-dw-subprogram-dies (cdr fs) pm vm inlm ty-map abs-map
-        (cons (if (and (null ps) (null vs) (null inls))
-                (xa-dw-subprogram-die f)
-                (xa-dw-subprogram-die-kids f ps vs inls ty-map abs-map))
-              acc)))))
+           (inls (if (and has-line (mapp inlm)) (get inlm (at f 0)) nil))
+           (r (if (and (null ps) (null vs) (null inls))
+                (xa-dw-subprogram-die f st)
+                (xa-dw-subprogram-die-kids f ps vs inls ty-map abs-map st))))
+      (xa-dw-subprogram-dies (cdr fs) pm vm inlm ty-map abs-map (cdr r) (cons (car r) acc)))))
 
-;; One compile unit of `.debug_info`: header (version 4, abbrev offset 0, 8-byte addresses), the CU DIE, optional
-;; base types and abstract inlined subprograms when `extra` (`#(pm vm inlm lmap)`) is given, and the subprograms.
-(def xa-dw-cu-info (fs name comp-dir ranges-off line-off extra)
-  (let* ((cu (xa-dw-join (list (xa-dw-u8 1) (xa-dw-cstr (xa-dw-producer)) (xa-dw-u16 (xa-dw-lang)) (xa-dw-cstr name)
-                               (xa-dw-cstr comp-dir) (xa-dw-u64 0) (xa-dw-u32 ranges-off) (xa-dw-u32 line-off))))
+;; One compile unit of `.debug_info` threading `.debug_str` builder `st`: returns `(bytes . st1)`.
+;; `extra` is `#(pm vm inlm lmap loc-bytes structs)` (or nil for runtime CU).
+(def xa-dw-cu-info (fs name comp-dir ranges-off line-off extra st)
+  (let* ((sp0 (xa-dw-strtab-add (xa-dw-producer) st))
+         (sp1 (xa-dw-strtab-add name (cdr sp0)))
+         (sp2 (xa-dw-strtab-add comp-dir (cdr sp1)))
+         (cu (xa-dw-join (list (xa-dw-u8 1) (xa-dw-u32 (car sp0)) (xa-dw-u16 (xa-dw-lang)) (xa-dw-u32 (car sp1))
+                               (xa-dw-u32 (car sp2)) (xa-dw-u64 0) (xa-dw-u32 ranges-off) (xa-dw-u32 line-off))))
          (pm (if (vecp extra) (at extra 0) nil))
          (vm (if (vecp extra) (at extra 1) nil))
          (inlm (if (vecp extra) (at extra 2) nil))
          (lmap (if (vecp extra) (at extra 3) nil))
+         (structs (if (and (vecp extra) (fx> (vec-len extra) 5)) (at extra 5) nil))
          (off0 (fx+ 11 (string-length cu)))
-         (need-bt (or (and (mapp pm) (fx> (map-len pm) 0)) (and (mapp vm) (fx> (map-len vm) 0))))
-         (bt (if need-bt (xa-dw-base-types off0) (cons "" (map))))
-         (off1 (fx+ off0 (string-length (car bt))))
-         (callees (if (and (mapp inlm) (fx> (map-len inlm) 0)) (xa-dw-all-inl-callees (xa-dwc-isort (map-keys inlm)) inlm (map) nil) nil))
-         (ab (if (null callees) (cons "" (map)) (xa-dw-abstract-subs callees lmap off1 nil (map))))
-         (subs (xa-dw-subprogram-dies fs pm vm inlm (cdr bt) (cdr ab) nil))
-         (body (xa-dw-join (cons cu (cons (car bt) (cons (car ab) (append subs (list (xa-dw-u8 0))))))))
+         (need-bt (or (not (null structs)) (and (mapp pm) (fx> (map-len pm) 0)) (and (mapp vm) (fx> (map-len vm) 0))))
+         (bt (if need-bt (xa-dw-base-types-st off0 0 (cdr sp2) nil nil) (vec "" (map) (cdr sp2) nil)))
+         (off1 (fx+ off0 (string-length (at bt 0))))
+         (st-ty (if (null structs)
+                  (vec "" (at bt 1) (at bt 2) nil)
+                  (xa-dw-struct-types-st structs (at bt 1) off1 0 8 (at bt 2) nil nil nil)))
+         (off2 (fx+ off1 (string-length (at st-ty 0))))
+         (callees (if (and (mapp inlm) (fx> (map-len inlm) 0))
+                    (xa-dw-all-inl-callees (xa-dwc-isort (map-keys inlm)) inlm (map) nil)
+                    nil))
+         (ab (if (null callees)
+               (vec "" (map) (at st-ty 2) nil)
+               (xa-dw-abstract-subs-st callees lmap off2 0 (at st-ty 2) nil nil nil (map))))
+         (sr (xa-dw-subprogram-dies fs pm vm inlm (at st-ty 1) (at ab 1) (at ab 2) nil))
+         (body (xa-dw-join (cons cu (cons (at bt 0) (cons (at st-ty 0) (cons (at ab 0) (append (car sr) (list (xa-dw-u8 0)))))))))
          (hdr (xa-dw-join (list (xa-dw-u16 4) (xa-dw-u32 0) (xa-dw-u8 8)))))
-    (xa-dw-join (list (xa-dw-u32 (fx+ (string-length hdr) (string-length body))) hdr body))))
+    (cons (xa-dw-join (list (xa-dw-u32 (fx+ (string-length hdr) (string-length body))) hdr body)) (cdr sr))))
 
 ;; Maximal contiguous runs `(start . end)` of the records `fs` (ascending), keeping only those passing `keep`
 ;; (0 = all, 1 = with a known line).
@@ -1092,22 +1472,25 @@
          (after-len (xa-dw-join (list (xa-dw-u16 4) (xa-dw-u32 (string-length hrest)) hrest prog))))
     (string-append (xa-dw-u32 (string-length after-len)) after-len)))
 
-;; The DWARF sections for the program CU (records `ufs`, statement rows `uss`, extra `#(pm vm inlm lmap loc-bytes)`
+;; The DWARF sections for the program CU (records `ufs`, statement rows `uss`, extra `#(pm vm inlm lmap loc-bytes structs)`
 ;; or nil, displayed sources `usrcs`, directory `comp-dir`) and the runtime CU (records `rfs`, displayed sources
-;; `rsrcs`, directory `rt-comp-dir`): `#(info line ranges aranges loc)`.
+;; `rsrcs`, directory `rt-comp-dir`): `#(info line ranges aranges loc str)`.
 (def xa-dw-debug-sections (ufs uss uext usrcs rfs rsrcs comp-dir rt-comp-dir)
   (let* ((l1 (xa-dw-line ufs usrcs uss))
          (l2 (xa-dw-line rfs rsrcs nil))
          (u-runs (xa-dw-runs ufs 0 nil nil))
          (r-runs (xa-dw-runs rfs 0 nil nil))
          (rg1 (xa-dw-ranges u-runs nil))
-         (i1 (xa-dw-cu-info ufs (if (null usrcs) "<unknown>" (car usrcs)) comp-dir 0 0 uext))
-         (i2 (xa-dw-cu-info rfs "<alien-runtime>" rt-comp-dir (string-length rg1) (string-length l1) nil)))
+         (i1r (xa-dw-cu-info ufs (if (null usrcs) "<unknown>" (car usrcs)) comp-dir 0 0 uext (xa-dw-strtab-new)))
+         (i1 (car i1r))
+         (i2r (xa-dw-cu-info rfs "<alien-runtime>" rt-comp-dir (string-length rg1) (string-length l1) nil (cdr i1r)))
+         (i2 (car i2r)))
     (vec (string-append i1 i2)
          (string-append l1 l2)
          (string-append rg1 (xa-dw-ranges r-runs nil))
          (string-append (xa-dw-aranges u-runs 0) (xa-dw-aranges r-runs (string-length i1)))
-         (if (vecp uext) (at uext 4) ""))))
+         (if (vecp uext) (at uext 4) "")
+         (xa-dw-strtab-bytes (cdr i2r)))))
 
 ;; ---------------------------------------------------------------------------
 ;; ELF64 section table, `.symtab` and image assembly
@@ -1289,7 +1672,8 @@
       (xa-dw-sec ".debug_aranges" 1 0 0 0 0 0 0 1 0 (at dw 3))
       (xa-dw-sec ".debug_frame" 1 0 0 0 0 0 0 8 0 frames)
       (xa-dw-sec ".debug_loc" 1 0 0 0 0 0 0 1 0 (at dw 4))
-      (xa-dw-sec ".symtab" 2 0 0 0 0 12 (fx+ (length syms) 1) 8 24 (car st))
+      (xa-dw-sec ".debug_str" 1 48 0 0 0 0 0 1 1 (at dw 5))
+      (xa-dw-sec ".symtab" 2 0 0 0 0 13 (fx+ (length syms) 1) 8 24 (car st))
       (xa-dw-sec ".strtab" 3 0 0 0 0 0 0 1 0 (cdr st))
       (xa-dw-sec ".shstrtab" 3 0 0 0 0 0 0 1 0 ""))))
 
@@ -1323,7 +1707,7 @@
          (inlm (xa-dws-inline-spans tbl inl-map ufs lo hi))
          (va (xa-dwl-cu-all ufs funs (if (fx> (vec-len cap) 3) (at cap 3) nil) img 4194304 fn-locs vstarts jts a64 nil
                (map) (map) 0 nil nil))
-         (uext (vec (at va 0) (at va 1) inlm (at sc 0) (at va 2)))
+         (uext (vec (at va 0) (at va 1) inlm (at sc 0) (at va 2) (xa-dw-scan-structs usrcs)))
          (dw (xa-dw-debug-sections ufs (xa-dws-label-rows tbl lo hi) uext (at disp 1)
                (xa-dw-filter-user fs nil nil)
                (append (at disp 3) (list "<alien-runtime>")) (at disp 0) (at disp 2)))

@@ -1,4 +1,4 @@
-% [Alien pure view (erlang) | 157 fns, 0 structs | 4 effectful]
+% [Alien pure view (erlang) | 159 fns, 0 structs | 4 effectful]
 -module(alien_mod).
 -export([xa_be_wasm_scfg_plan/3, xa_be_wasm_scfg_depth/4, xa_be_wasm_scfg_emit_body/3, xa_be_wasm_scfg_selftest_cli/0, xa_be_wasm_may_grow_p/2, xa_be_wasm_mchk_plan/6, xa_be_wasm_inline_mem_p/3, xa_be_wasm_chk_limit_fx/3, xa_be_wasm_addr_inline/6, xa_be_wasm_addrx_inline/8, xa_be_wasm_emit_load_opt/6, xa_be_wasm_emit_store_opt/6, xa_be_wasm_emit_loadx_opt/6, xa_be_wasm_emit_storex_opt/6, xa_be_wasm_emit_call_inline/5, xa_be_wasm_q_vec_fill/4, xa_be_wasm_q_check_cap/2, xa_be_wasm_q_need_slots/1, xa_be_wasm_qs_build/2, xa_be_wasm_qs_unpack_body/0, xa_be_wasm_dwarf_customs/8, xa_be_wasm_p4_selftest_cli/0, xa_be_wasm_read_par_workers/0, xa_be_wasm_par_compile_chunk/1, xa_be_wasm_compile_fns_par/5, xa_be_wasm_peep_opt/2, xa_be_wasm_color_locals/3, xa_be_wasm_finish_chunk/1, xa_be_wasm_finish_funcs_live_par/6]).
 
@@ -3691,10 +3691,11 @@ xa_be_wasm_clr_rewrite(Rev, Np, Cmap, Acc) ->
             end
     end.
 
-%% Color non-interfering same-type Wasm locals in post-`pp-body-rw` reversed body `body-rev`.
-xa_be_wasm_color_locals(BodyRev, Np, Locals) ->
+%% Color non-interfering same-type Wasm locals in post-`pp-body-rw` reversed body `body-rev`, returning `(crev . cmap)`.
+% local
+xa_be_wasm_color_locals_map(BodyRev, Np, Locals) ->
     case ((Locals =:= nil orelse Locals =:= []) orelse al_null(al_cdr(Locals))) of
-        true -> BodyRev;
+        true -> [BodyRev];
         false ->
             Lvt = xa_be_wasm_clr_lvt_map(Locals, Np, #{}),
             Sc = xa_be_wasm_clr_scan(
@@ -3710,15 +3711,41 @@ xa_be_wasm_color_locals(BodyRev, Np, Locals) ->
             ),
             Linfo = al_cdr(Sc),
             case (al_len(Linfo) =< 1) of
-                true -> BodyRev;
+                true -> [BodyRev];
                 false ->
                     ByVt = xa_be_wasm_clr_group_ivs(maps:keys(Linfo), Linfo, al_car(Sc), Lvt, #{}),
                     Asgn = xa_be_wasm_clr_assign_all([127, 126, 125, 124, 123], ByVt, #{}, nil),
                     case (not al_truthy(al_cdr(Asgn))) of
-                        true -> BodyRev;
-                        false -> xa_be_wasm_clr_rewrite(BodyRev, Np, al_car(Asgn), nil)
+                        true -> [BodyRev];
+                        false -> al_cons(xa_be_wasm_clr_rewrite(BodyRev, Np, al_car(Asgn), nil), al_car(Asgn))
                     end
             end
+    end.
+
+%% Color non-interfering same-type Wasm locals in post-`pp-body-rw` reversed body `body-rev`.
+xa_be_wasm_color_locals(BodyRev, Np, Locals) ->
+    al_car(xa_be_wasm_color_locals_map(BodyRev, Np, Locals)).
+
+%% Compose coloring map `cmap` (`old -> colored`) into relocal map `lmap` (`colored -> final`) for `-g` local lookup.
+% local
+xa_be_wasm_clr_compose_lmap(Ks, Cmap, Lmap) ->
+    case (Ks =:= nil orelse Ks =:= []) of
+        true -> Lmap;
+        false ->
+            K = al_car(Ks),
+            C = maps:get(K, Cmap, nil),
+            F = case (C =:= nil orelse C =:= []) of
+                true -> nil;
+                false -> maps:get(C, Lmap, nil)
+            end,
+            xa_be_wasm_clr_compose_lmap(
+                al_cdr(Ks),
+                Cmap,
+                case (F =:= nil orelse F =:= []) of
+                    true -> Lmap;
+                    false -> al_put(Lmap, K, F)
+                end
+            )
     end.
 
 %% Finish one live function record through resolve, peepholes, `pp-body-rw`, local coloring, and relocal.
@@ -3728,9 +3755,15 @@ xa_be_wasm_finish_one(R, Tidx, Amap, Thunks, TrapFn) ->
     Res0 = xa_be_wasm_resolve_body(al_nth(4, R), Amap, Thunks, nil),
     Res1 = xa_be_wasm_peep_opt(Res0, Np),
     Rw = xa_obj_wasm_pp_body_rw(Res1, Np, al_nth(3, R), al_nth(2, R), TrapFn),
-    Crev = xa_be_wasm_color_locals(al_car(Rw), Np, al_nth(3, R)),
+    Cp = xa_be_wasm_color_locals_map(al_car(Rw), Np, al_nth(3, R)),
+    Crev = al_car(Cp),
+    Cmap = al_cdr(Cp),
     Lr = xa_obj_wasm_pp_relocal(Crev, Np, al_nth(3, R)),
-    [Tidx, al_car(Lr), Crev, al_cdr(Rw), al_cdr(Lr)].
+    Lmap = case is_map(Cmap) of
+        true -> xa_be_wasm_clr_compose_lmap(maps:keys(Cmap), Cmap, al_cdr(Lr));
+        false -> al_cdr(Lr)
+    end,
+    [Tidx, al_car(Lr), Crev, al_cdr(Rw), Lmap].
 
 %% Pre-intern function types sequentially and tag live records as `(weight . (pos tidx rec))` for LPT finishing.
 % local

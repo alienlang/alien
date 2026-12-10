@@ -1,4 +1,4 @@
-// [Alien pure view (go) | 171 fns, 0 structs | 2 effectful]
+// [Alien pure view (go) | 195 fns, 0 structs | 3 effectful]
 package alien
 
 // Alien semantics helpers used below
@@ -2029,12 +2029,12 @@ func xaObjWasmPpShake(fs any, nimp any, roots any) any {
 	}
 }
 
-// Like `xa-obj-wasm-pp-keep`, returning `(cons funcs-fwd exact-dbg-rows-fwd)`.
-func xaObjWasmPpKeepDbg(fs any, i any, seen any, remap any, acc any, dacc any) any {
+// Like `xa-obj-wasm-pp-keep`, returning `(list funcs-fwd exact-dbg-rows-fwd lmaps-fwd)`.
+func xaObjWasmPpKeepDbg(fs any, i any, seen any, remap any, acc any, dacc any, lacc any) any {
 	if (fs == nil) {
-		return alCons(reverse(acc), reverse(dacc))
+		return []any{reverse(acc), reverse(dacc), reverse(lacc)}
 	} else if (alGet(seen, i) == nil) {
-		return xaObjWasmPpKeepDbg(alTail(fs), alWrap((i + 1)), seen, remap, acc, dacc)
+		return xaObjWasmPpKeepDbg(alTail(fs), alWrap((i + 1)), seen, remap, acc, dacc, lacc)
 	} else {
 		f := alHead(fs)
 		fxr := xaObjWasmPpFixDbg(nth(2, f), remap, nth(4, f), nil, 0, nil)
@@ -2045,14 +2045,15 @@ func xaObjWasmPpKeepDbg(fs any, i any, seen any, remap any, acc any, dacc any) a
 			remap,
 			alCons([]any{nth(0, f), nth(1, f), alHead(fxr)}, acc),
 			alCons(alTail(fxr), dacc),
+			alCons(nth(4, f), lacc),
 		)
 	}
 }
 
-// Like `xa-obj-wasm-pp-hot-keep`, returning `(cons funcs-fwd exact-dbg-rows-fwd)`.
-func xaObjWasmPpHotKeepDbg(es any, remap any, acc any, dacc any) any {
+// Like `xa-obj-wasm-pp-hot-keep`, returning `(list funcs-fwd exact-dbg-rows-fwd lmaps-fwd)`.
+func xaObjWasmPpHotKeepDbg(es any, remap any, acc any, dacc any, lacc any) any {
 	if (es == nil) {
-		return alCons(reverse(acc), reverse(dacc))
+		return []any{reverse(acc), reverse(dacc), reverse(lacc)}
 	} else {
 		f := alTail(alTail(alHead(es)))
 		fxr := xaObjWasmPpFixDbg(nth(2, f), remap, nth(4, f), nil, 0, nil)
@@ -2061,24 +2062,792 @@ func xaObjWasmPpHotKeepDbg(es any, remap any, acc any, dacc any) any {
 			remap,
 			alCons([]any{nth(0, f), nth(1, f), alHead(fxr)}, acc),
 			alCons(alTail(fxr), dacc),
+			alCons(nth(4, f), lacc),
 		)
 	}
 }
 
-// Like `xa-obj-wasm-pp-shake`, returning `(list funcs remap exact-dbg-rows)` with exact post-shake byte offsets.
+// Like `xa-obj-wasm-pp-shake`, returning `(list funcs remap exact-dbg-rows lmaps)` with exact post-shake byte offsets.
 func xaObjWasmPpShakeDbg(fs any, nimp any, roots any) any {
 	seen := xaObjWasmPpReach(roots, xaObjWasmPpCallmap(fs, nimp, map[any]any{}), map[any]any{})
 	impM := xaObjWasmPpImpMap(0, nimp, map[any]any{})
 	if (alWrap((nimp + alLen(seen))) <= 128) {
 		remap := xaObjWasmPpRenum(fs, nimp, nimp, seen, impM)
-		kr := xaObjWasmPpKeepDbg(fs, nimp, seen, remap, nil, nil)
-		return []any{alHead(kr), remap, alTail(kr)}
+		kr := xaObjWasmPpKeepDbg(fs, nimp, seen, remap, nil, nil, nil)
+		return []any{nth(0, kr), remap, nth(1, kr), nth(2, kr)}
 	} else {
 		cnts := xaObjWasmPpCallCounts(fs, nimp, seen, map[any]any{})
 		sorted := xaObjWasmPpSortHot(xaObjWasmPpHotEnts(fs, nimp, seen, cnts, nil))
 		remap := xaObjWasmPpHotRenum(sorted, nimp, impM)
-		kr := xaObjWasmPpHotKeepDbg(sorted, remap, nil, nil)
-		return []any{alHead(kr), remap, alTail(kr)}
+		kr := xaObjWasmPpHotKeepDbg(sorted, remap, nil, nil, nil)
+		return []any{nth(0, kr), remap, nth(1, kr), nth(2, kr)}
+	}
+}
+
+// Record per-user-function Wasm local map, local types, param types and `dbg-locals` on `mc` when `-g` is active.
+func xaObjWasmRecDbgVmap(mc any, rtP any, nm any, fn any, fx_2 any, pv any) any {
+	if (alTruthy(rtP) || (xaBeWasmO(mc, "dbg") == nil)) {
+		return mc
+	} else {
+		vm0 := alGet(mc, "dbg-vmaps")
+		dl := xaAirVGetAttr(xaAirFnAttrs(fn), "dbg-locals")
+		rec := []any{
+			alGet(fx_2, "loc"),
+			alGet(fx_2, "lvt"),
+			pv,
+			func() any { if pairp(dl) { return alTail(dl) }; return nil }(),
+		}
+		return alPut(mc, "dbg-vmaps", alPut(func() any { if mapp(vm0) { return vm0 }; return map[any]any{} }(), alStr(nm), rec))
+	}
+}
+
+// Map final user function index -> t for original user range `[i, end)` through `remap`.
+// local
+func xaObjWasmDwUserSet(i any, end any, remap any, m any) any {
+	if (i >= end) {
+		return m
+	} else {
+		ni := alGet(remap, i)
+		return xaObjWasmDwUserSet(
+			alWrap((i + 1)),
+			end,
+			remap,
+			func() any { if (ni == nil) { return m }; return alPut(m, ni, true) }(),
+		)
+	}
+}
+
+// Look up `(file . line)` for Wasm debug function name `nm` in source scan `lmap`.
+// local
+func xaObjWasmDwFl(nm any, lmap any) any {
+	k := xaDwLineKey(nm)
+	h := alGet(lmap, nm)
+	if (h == nil) {
+		return alGet(lmap, k)
+	} else {
+		return h
+	}
+}
+
+// Build DWARF subprogram records `(list name file line low sz stmts lmap)` for resolved user functions.
+// local
+func xaObjWasmDwSubs(spans any, names any, drows any, lmaps any, userSet any, lmap any, idx any, acc any) any {
+	if (spans == nil) {
+		return reverse(acc)
+	} else {
+		sp := alHead(spans)
+		low := alHead(sp)
+		sz := alTail(sp)
+		nm := func() any { if pairp(names) { return alHead(names) }; return nil }()
+		stmts := func() any { if pairp(drows) { return alHead(drows) }; return nil }()
+		lm := func() any { if pairp(lmaps) { return alHead(lmaps) }; return nil }()
+		fl := func() any { if ((!(alGet(userSet, idx) == nil)) && stringp(nm) && (sz > 0)) { return xaObjWasmDwFl(nm, lmap) }; return nil }()
+		return xaObjWasmDwSubs(
+			alTail(spans),
+			func() any { if pairp(names) { return alTail(names) }; return nil }(),
+			func() any { if pairp(drows) { return alTail(drows) }; return nil }(),
+			func() any { if pairp(lmaps) { return alTail(lmaps) }; return nil }(),
+			userSet,
+			lmap,
+			alWrap((idx + 1)),
+			func() any { if (fl == nil) { return acc }; return alCons([]any{nm, alHead(fl), alTail(fl), low, sz, stmts, lm}, acc) }(),
+		)
+	}
+}
+
+// Compute `(cons min-low max-end)` across subprogram records `subs`.
+// local
+func xaObjWasmDwBounds(subs any, lo any, hi any) any {
+	if (subs == nil) {
+		return alCons(lo, hi)
+	} else {
+		s := alHead(subs)
+		a := nth(3, s)
+		b := alWrap((a + nth(4, s)))
+		return xaObjWasmDwBounds(
+			alTail(subs),
+			func() any { if (a < lo) { return a }; return lo }(),
+			func() any { if (b > hi) { return b }; return hi }(),
+		)
+	}
+}
+
+// DWARF v4 `.debug_abbrev` for WebAssembly (`addr_size = 4`, params/locals via `DW_OP_WASM_location`, inlines, structs).
+// local
+func xaObjWasmDwAbbrev() any {
+	return xaDwcBytes(
+		reverse(
+			[]any{
+				1,
+				17,
+				1,
+				37,
+				14,
+				19,
+				5,
+				3,
+				14,
+				27,
+				14,
+				16,
+				23,
+				17,
+				1,
+				18,
+				6,
+				0,
+				0,
+				2,
+				46,
+				0,
+				3,
+				14,
+				58,
+				6,
+				59,
+				6,
+				17,
+				1,
+				18,
+				6,
+				0,
+				0,
+				3,
+				46,
+				1,
+				3,
+				14,
+				58,
+				6,
+				59,
+				6,
+				17,
+				1,
+				18,
+				6,
+				0,
+				0,
+				4,
+				36,
+				0,
+				3,
+				14,
+				62,
+				11,
+				11,
+				11,
+				0,
+				0,
+				5,
+				5,
+				0,
+				3,
+				14,
+				73,
+				19,
+				2,
+				24,
+				0,
+				0,
+				6,
+				52,
+				0,
+				3,
+				14,
+				58,
+				15,
+				59,
+				15,
+				73,
+				19,
+				2,
+				24,
+				0,
+				0,
+				7,
+				46,
+				0,
+				3,
+				14,
+				58,
+				15,
+				59,
+				15,
+				32,
+				11,
+				0,
+				0,
+				8,
+				29,
+				0,
+				49,
+				19,
+				17,
+				1,
+				18,
+				6,
+				88,
+				15,
+				89,
+				15,
+				0,
+				0,
+				9,
+				29,
+				1,
+				49,
+				19,
+				17,
+				1,
+				18,
+				6,
+				88,
+				15,
+				89,
+				15,
+				0,
+				0,
+				10,
+				19,
+				1,
+				3,
+				14,
+				11,
+				15,
+				0,
+				0,
+				11,
+				13,
+				0,
+				3,
+				14,
+				73,
+				19,
+				56,
+				15,
+				0,
+				0,
+				12,
+				15,
+				0,
+				11,
+				11,
+				73,
+				19,
+				0,
+				0,
+				0,
+			},
+		),
+	)
+}
+
+// Encode `DW_OP_WASM_location 0x00 <uleb128 idx>, DW_OP_stack_value` as a `DW_FORM_exprloc` byte string.
+// local
+func xaObjWasmDwLocExpr(idx any) any {
+	e := xaDwJoin([]any{xaDwU8(237), xaDwU8(0), xaDwUleb(idx), xaDwU8(159)})
+	return alCat(xaDwUleb(alLen(e)), e)
+}
+
+// Emit one Wasm DWARF base type (abbrev 4) into `st`, returning `(bytes . st1)`.
+// local
+func xaObjWasmDwOneBt(name any, enc any, sz any, st any) any {
+	sr := xaDwStrtabAdd(name, st)
+	return alCons(xaDwJoin([]any{xaDwU8(4), xaDwU32(alHead(sr)), xaDwU8(enc), xaDwU8(sz)}), alTail(sr))
+}
+
+// Emit the four Wasm base types (`aln_value`, `i64`, `f64`, `b1`) from CU offset `off`: `#(bytes ty-map st1)`.
+// local
+func xaObjWasmDwBaseTypes(off any, st any) any {
+	r0 := xaObjWasmDwOneBt("aln_value", 5, 8, st)
+	o1 := alWrap((off + 7))
+	r1 := xaObjWasmDwOneBt("i64", 5, 8, alTail(r0))
+	o2 := alWrap((o1 + 7))
+	r2 := xaObjWasmDwOneBt("f64", 4, 8, alTail(r1))
+	o3 := alWrap((o2 + 7))
+	r3 := xaObjWasmDwOneBt("b1", 2, 1, alTail(r2))
+	tm := alPut(alPut(alPut(alPut(map[any]any{}, "val", off), "i64", o1), "f64", o2), "b1", o3)
+	return []any{xaDwJoin([]any{alHead(r0), alHead(r1), alHead(r2), alHead(r3)}), tm, alTail(r3)}
+}
+
+// Emit Wasm `DW_TAG_member` DIEs (abbrev 11) for struct fields `fs`: `(bytes . st1)`.
+// local
+func xaObjWasmDwMembers(fs any, tyMap any, st any, parts any) any {
+	if (fs == nil) {
+		return alCons(xaDwJoin(reverse(parts)), st)
+	} else {
+		f := alHead(fs)
+		sr := xaDwStrtabAdd(alAt(f, 0), st)
+		t0 := alGet(tyMap, alAt(f, 1))
+		ty := func() any { if numberp(t0) { return t0 }; return alGet(tyMap, "val") }()
+		die := xaDwJoin([]any{xaDwU8(11), xaDwU32(alHead(sr)), xaDwU32(ty), xaDwUleb(alAt(f, 2))})
+		return xaObjWasmDwMembers(alTail(fs), tyMap, alTail(sr), alCons(die, parts))
+	}
+}
+
+// Emit Wasm `DW_TAG_structure_type` + `DW_TAG_member` + `DW_TAG_pointer_type` DIEs: `#(bytes ty-map1 st1)`.
+// local
+func xaObjWasmDwStructs(specs any, tyMap any, off any, st any, parts any) any {
+	if (specs == nil) {
+		return []any{xaDwJoin(reverse(parts)), tyMap, st}
+	} else {
+		sp := alHead(specs)
+		sr := xaDwStrtabAdd(alAt(sp, 0), st)
+		head := xaDwJoin([]any{xaDwU8(10), xaDwU32(alHead(sr)), xaDwUleb(alAt(sp, 2))})
+		mr := xaObjWasmDwMembers(alAt(sp, 3), tyMap, alTail(sr), nil)
+		sdie := xaDwJoin([]any{head, alHead(mr), xaDwU8(0)})
+		slen := alLen(sdie)
+		poff := alWrap((off + slen))
+		pdie := xaDwJoin([]any{xaDwU8(12), xaDwU8(4), xaDwU32(off)})
+		tlen := alWrap((slen + alLen(pdie)))
+		return xaObjWasmDwStructs(
+			alTail(specs),
+			alPut(tyMap, alAt(sp, 1), poff),
+			alWrap((off + tlen)),
+			alTail(mr),
+			alCons(pdie, alCons(sdie, parts)),
+		)
+	}
+}
+
+// Emit Wasm abstract `DW_TAG_subprogram` DIEs (abbrev 7) for inlined `callees`: `#(bytes abs-map st1)`.
+// local
+func xaObjWasmDwAbsSubs(callees any, lmap any, off any, st any, parts any, m any) any {
+	if (callees == nil) {
+		return []any{xaDwJoin(reverse(parts)), m, st}
+	} else {
+		nm := alHead(callees)
+		fl := func() any { if mapp(lmap) { return xaDwGet2(lmap, nm, xaDwLineKey(nm)) }; return nil }()
+		file := func() any { if pairp(fl) { return alHead(fl) }; return 1 }()
+		line := func() any { if pairp(fl) { return alTail(fl) }; return 1 }()
+		sr := xaDwStrtabAdd(nm, st)
+		die := xaDwJoin([]any{xaDwU8(7), xaDwU32(alHead(sr)), xaDwUleb(file), xaDwUleb(line), xaDwU8(1)})
+		return xaObjWasmDwAbsSubs(
+			alTail(callees),
+			lmap,
+			alWrap((off + alLen(die))),
+			alTail(sr),
+			alCons(die, parts),
+			alPut(m, nm, off),
+		)
+	}
+}
+
+// Build `#(abs-lo abs-hi chain)` segments for inline tree construction from one Wasm function's `(rel-off . src)` rows.
+// local
+func xaObjWasmDwInlSegs(stmts any, low any, sz any, acc any) any {
+	if (stmts == nil) {
+		return reverse(acc)
+	} else {
+		r := alHead(stmts)
+		rest := alTail(stmts)
+		ro := alHead(r)
+		ch := xaDwsSrcChain(alTail(r))
+		nxt := func() any { if (pairp(rest) && (alHead(alHead(rest)) < sz)) { return alHead(alHead(rest)) }; return sz }()
+		return xaObjWasmDwInlSegs(
+			rest,
+			low,
+			sz,
+			func() any { if ((ro >= 0) && (ro < nxt)) { return alCons([]any{alWrap((low + ro)), alWrap((low + nxt)), ch}, acc) }; return acc }(),
+		)
+	}
+}
+
+// Build map `sub-low -> inline-tree-nodes` across all Wasm user subprograms `subs`.
+// local
+func xaObjWasmDwInlm(subs any, m any) any {
+	if (subs == nil) {
+		return m
+	} else {
+		s := alHead(subs)
+		low := nth(3, s)
+		segs := xaObjWasmDwInlSegs(nth(5, s), low, nth(4, s), nil)
+		nodes := func() any { if (segs == nil) { return nil }; return xaDwsInlBuildLevel(segs, 0, nil) }()
+		return xaObjWasmDwInlm(
+			alTail(subs),
+			func() any { if (nodes == nil) { return m }; return alPut(m, low, nodes) }(),
+		)
+	}
+}
+
+// Mutual helper for nested Wasm `DW_TAG_inlined_subroutine` DIEs (32-bit `low_pc` / `high_pc`).
+// local
+func xaObjWasmDwInlDiesKids(kids any, absMap any) any {
+	return xaObjWasmDwInlDies(kids, absMap, nil)
+}
+
+// Encode Wasm `DW_TAG_inlined_subroutine` DIEs (abbrevs 8/9, 32-bit PCs) for inline tree `nodes`.
+// local
+func xaObjWasmDwInlDies(nodes any, absMap any, acc any) any {
+	if (nodes == nil) {
+		return xaDwJoin(reverse(acc))
+	} else {
+		nd := alHead(nodes)
+		aoff := alGet(absMap, alAt(nd, 0))
+		kids := alAt(nd, 5)
+		cf := func() any { if (alAt(nd, 1) > 0) { return alAt(nd, 1) }; return 1 }()
+		cl := func() any { if (alAt(nd, 2) > 0) { return alAt(nd, 2) }; return 1 }()
+		lo := alAt(nd, 3)
+		hi := alAt(nd, 4)
+		if ((!numberp(aoff)) || (lo >= hi)) {
+			return xaObjWasmDwInlDies(alTail(nodes), absMap, acc)
+		} else {
+			return xaObjWasmDwInlDies(
+				alTail(nodes),
+				absMap,
+				alCons(func() any {
+					if (kids == nil) {
+						return xaDwJoin(
+							[]any{
+								xaDwU8(8),
+								xaDwU32(aoff),
+								xaDwU32(lo),
+								xaDwU32(alWrap((hi - lo))),
+								xaDwUleb(cf),
+								xaDwUleb(cl),
+							},
+						)
+					} else {
+						return xaDwJoin(
+							[]any{
+								xaDwU8(9),
+								xaDwU32(aoff),
+								xaDwU32(lo),
+								xaDwU32(alWrap((hi - lo))),
+								xaDwUleb(cf),
+								xaDwUleb(cl),
+								xaObjWasmDwInlDiesKids(kids, absMap),
+								xaDwU8(0),
+							},
+						)
+					}
+				}(), acc),
+			)
+		}
+	}
+}
+
+// Emit Wasm `DW_TAG_formal_parameter` DIEs (abbrev 5) for parameter names `pnames` at Wasm locals `k..`: `(bytes . st1)`.
+// Wasm32 Alien values are 64-bit tagged `i64` words (or unboxed `f64`), so parameters stay typed `aln_value`/`f64`
+// to match the Wasm local's exact width while compound `DW_TAG_structure_type` DIEs live in the CU.
+// local
+func xaObjWasmDwParamDies(pnames any, pv any, k any, tyMap any, st any, acc any) any {
+	if ((pnames == nil) || (pv == nil)) {
+		return alCons(xaDwJoin(reverse(acc)), st)
+	} else {
+		sr := xaDwStrtabAdd(alHead(pnames), st)
+		tk := func() any { if (alHead(pv) == 124) { return "f64" }; return "val" }()
+		t0 := alGet(tyMap, tk)
+		ty := func() any { if numberp(t0) { return t0 }; return alGet(tyMap, "val") }()
+		die := xaDwJoin([]any{xaDwU8(5), xaDwU32(alHead(sr)), xaDwU32(ty), xaObjWasmDwLocExpr(k)})
+		return xaObjWasmDwParamDies(
+			alTail(pnames),
+			alTail(pv),
+			alWrap((k + 1)),
+			tyMap,
+			alTail(sr),
+			alCons(die, acc),
+		)
+	}
+}
+
+// Map AIR/Wasm local type `vty` and Wasm value type `lvt` to a DWARF type-map key.
+// local
+func xaObjWasmDwVty(vty any, lvt any) any {
+	if (alEqual(vty, "f64") || alEqual(lvt, "f64")) {
+		return "f64"
+	} else if (alEqual(vty, "i64") || alEqual(lvt, "i64")) {
+		return "i64"
+	} else if (alEqual(vty, "b1") || alEqual(lvt, "b1")) {
+		return "b1"
+	} else {
+		return "val"
+	}
+}
+
+// Emit Wasm `DW_TAG_variable` DIEs (abbrev 6) for live `dbg-locals` entries `dlocs`: `(bytes . st1)`.
+// local
+func xaObjWasmDwVarDies(dlocs any, vmap any, lvt any, lmap any, np any, tyMap any, seen any, st any, acc any) any {
+	if (dlocs == nil) {
+		return alCons(xaDwJoin(reverse(acc)), st)
+	} else {
+		d := alHead(dlocs)
+		vnm := alAt(d, 0)
+		dsrc := alAt(d, 1)
+		ssa := alAt(d, 2)
+		vty := alAt(d, 3)
+		pre := func() any { if mapp(vmap) { return alGet(vmap, ssa) }; return nil }()
+		fin := func() any {
+			if (!numberp(pre)) {
+				return nil
+			} else if (pre < np) {
+				return pre
+			} else if mapp(lmap) {
+				return alGet(lmap, pre)
+			} else {
+				return nil
+			}
+		}()
+		if ((fin == nil) || alHas(seen, vnm)) {
+			return xaObjWasmDwVarDies(alTail(dlocs), vmap, lvt, lmap, np, tyMap, seen, st, acc)
+		} else {
+			sr := xaDwStrtabAdd(vnm, st)
+			f := func() any { if numberp(dsrc) { return xaDwsSrcFile(dsrc) }; return 1 }()
+			l := func() any { if numberp(dsrc) { return xaDwsSrcLine(dsrc) }; return 1 }()
+			tk := xaObjWasmDwVty(vty, func() any { if mapp(lvt) { return alGet(lvt, ssa) }; return nil }())
+			t0 := alGet(tyMap, tk)
+			ty := func() any { if numberp(t0) { return t0 }; return alGet(tyMap, "val") }()
+			die := xaDwJoin(
+				[]any{
+					xaDwU8(6),
+					xaDwU32(alHead(sr)),
+					xaDwUleb(func() any { if (f > 0) { return f }; return 1 }()),
+					xaDwUleb(func() any { if (l > 0) { return l }; return 1 }()),
+					xaDwU32(ty),
+					xaObjWasmDwLocExpr(fin),
+				},
+			)
+			return xaObjWasmDwVarDies(
+				alTail(dlocs),
+				vmap,
+				lvt,
+				lmap,
+				np,
+				tyMap,
+				alPut(seen, vnm, true),
+				alTail(sr),
+				alCons(die, acc),
+			)
+		}
+	}
+}
+
+// Encode all Wasm `DW_TAG_subprogram` DIEs (with params, locals and inlined children): `(bytes-list . st1)`.
+// local
+func xaObjWasmDwSubDies(subs any, funs any, ftypes any, dbgVmaps any, inlm any, tyMap any, absMap any, st any, acc any) any {
+	if (subs == nil) {
+		return alCons(reverse(acc), st)
+	} else {
+		s := alHead(subs)
+		nm := nth(0, s)
+		low := nth(3, s)
+		sz := nth(4, s)
+		lmap := nth(6, s)
+		sr := xaDwStrtabAdd(nm, st)
+		vmr := func() any { if mapp(dbgVmaps) { return alGet(dbgVmaps, nm) }; return nil }()
+		pv := func() any { if vecp(vmr) { return alAt(vmr, 2) }; return nil }()
+		np := xaListLen(pv)
+		pnames := func() any { if ((!(funs == nil)) && (np > 0)) { return xaDwlParams(xaSbGetVal(nm, funs)) }; return nil }()
+		pr := func() any { if (pnames == nil) { return alCons("", alTail(sr)) }; return xaObjWasmDwParamDies(pnames, pv, 0, tyMap, alTail(sr), nil) }()
+		dlocs := func() any { if (vecp(vmr) && (alLen(vmr) > 3)) { return alAt(vmr, 3) }; return nil }()
+		vr := func() any {
+			if (dlocs == nil) {
+				return alCons("", alTail(pr))
+			} else {
+				return xaObjWasmDwVarDies(
+					dlocs,
+					alAt(vmr, 0),
+					alAt(vmr, 1),
+					lmap,
+					np,
+					tyMap,
+					map[any]any{},
+					alTail(pr),
+					nil,
+				)
+			}
+		}()
+		inls := func() any { if mapp(inlm) { return alGet(inlm, low) }; return nil }()
+		ib := func() any { if (inls == nil) { return "" }; return xaObjWasmDwInlDies(inls, absMap, nil) }()
+		kids := xaDwJoin([]any{alHead(pr), alHead(vr), ib})
+		hasKids := (alLen(kids) > 0)
+		die := func() any {
+			if alTruthy(hasKids) {
+				return xaDwJoin(
+					[]any{
+						xaDwU8(3),
+						xaDwU32(alHead(sr)),
+						xaDwU32(nth(1, s)),
+						xaDwU32(nth(2, s)),
+						xaDwU32(low),
+						xaDwU32(sz),
+						kids,
+						xaDwU8(0),
+					},
+				)
+			} else {
+				return xaDwJoin(
+					[]any{
+						xaDwU8(2),
+						xaDwU32(alHead(sr)),
+						xaDwU32(nth(1, s)),
+						xaDwU32(nth(2, s)),
+						xaDwU32(low),
+						xaDwU32(sz),
+					},
+				)
+			}
+		}()
+		return xaObjWasmDwSubDies(
+			alTail(subs),
+			funs,
+			ftypes,
+			dbgVmaps,
+			inlm,
+			tyMap,
+			absMap,
+			alTail(vr),
+			alCons(die, acc),
+		)
+	}
+}
+
+// Emit statement-level `.debug_line` opcodes for one Wasm subprogram's exact `(rel-off . src)` list.
+// local
+func xaObjWasmDwLineStmts(stmts any, sz any, curRel any, curFile any, curLine any, acc any) any {
+	if (stmts == nil) {
+		return alCons(curRel, acc)
+	} else {
+		r := alHead(stmts)
+		ro := alHead(r)
+		src := alTail(r)
+		f := xaDwsSrcFile(src)
+		l := xaDwsSrcLine(src)
+		if ((ro <= curRel) || (ro >= sz) || (f <= 0) || (l <= 0) || ((f == curFile) && (l == curLine))) {
+			return xaObjWasmDwLineStmts(alTail(stmts), sz, curRel, curFile, curLine, acc)
+		} else {
+			a1 := func() any { if (f == curFile) { return acc }; return alCons(xaDwUleb(f), alCons(xaDwU8(4), acc)) }()
+			a2 := func() any { if (l == curLine) { return a1 }; return alCons(xaDwSleb(alWrap((l - curLine))), alCons(xaDwU8(3), a1)) }()
+			a3 := alCons(xaDwU8(1), alCons(xaDwUleb(alWrap((ro - curRel))), alCons(xaDwU8(2), a2)))
+			return xaObjWasmDwLineStmts(alTail(stmts), sz, ro, f, l, a3)
+		}
+	}
+}
+
+// Emit `.debug_line` sequences for all Wasm user subprograms `subs` (`addr_size = 4`, Code-section-relative PCs).
+// local
+func xaObjWasmDwLineSeqs(subs any, acc any) any {
+	if (subs == nil) {
+		return xaDwJoin(reverse(acc))
+	} else {
+		s := alHead(subs)
+		f := nth(1, s)
+		l := nth(2, s)
+		low := nth(3, s)
+		sz := nth(4, s)
+		stmts := nth(5, s)
+		a0 := alCons(xaDwU8(1), alCons(xaDwSleb(alWrap((l - 1))), alCons(xaDwU8(3), alCons(xaDwUleb(f), alCons(xaDwU8(4), alCons(xaDwU32(low), alCons(xaDwU8(2), alCons(xaDwU8(5), alCons(xaDwU8(0), acc)))))))))
+		sr := xaObjWasmDwLineStmts(stmts, sz, 0, f, l, a0)
+		a1 := alCons(xaDwU8(1), alCons(xaDwU8(1), alCons(xaDwU8(0), alCons(xaDwUleb(alWrap((sz - alHead(sr)))), alCons(xaDwU8(2), alTail(sr))))))
+		return xaObjWasmDwLineSeqs(alTail(subs), a1)
+	}
+}
+
+// Build DWARF v4 `.debug_line` payload for Wasm user subprograms `subs` and source file list `usrcs`.
+// local
+func xaObjWasmDwLine(subs any, usrcs any) any {
+	files := func() any { if (usrcs == nil) { return []any{"<alien>"} }; return usrcs }()
+	pro := xaDwJoin(
+		[]any{
+			xaDwU8(1),
+			xaDwU8(1),
+			xaDwU8(1),
+			xaDwU8(251),
+			xaDwU8(14),
+			xaDwU8(13),
+			xaDwU8(0),
+			xaDwU8(1),
+			xaDwU8(1),
+			xaDwU8(1),
+			xaDwU8(1),
+			xaDwU8(0),
+			xaDwU8(0),
+			xaDwU8(0),
+			xaDwU8(1),
+			xaDwU8(0),
+			xaDwU8(0),
+			xaDwU8(1),
+			xaDwU8(0),
+			xaDwLineFiles(files, nil),
+		},
+	)
+	prog := xaObjWasmDwLineSeqs(subs, nil)
+	ulen := alWrap((alWrap((6 + alLen(pro))) + alLen(prog)))
+	return xaDwJoin([]any{xaDwU32(ulen), xaDwU16(4), xaDwU32(alLen(pro)), pro, prog})
+}
+
+// Build WebAssembly DWARF v4 custom sections (`.debug_abbrev`, `.debug_info`, `.debug_line`, `.debug_str`)
+// with formal parameters, locals (`DW_OP_WASM_location`), inlined subroutines, and struct/ADT DIEs.
+// !caps: (!fs-ro !try)
+func xaObjWasmDwarfCustoms(funcs any, allNames any, dbgRows any, dbgLmaps any, nimp any, uStart any, uEnd any, remap any, dbg any, cmod any, dbgVmaps any) any {
+	if (dbg == nil) {
+		return nil
+	} else {
+		disp := xaDwDisplay(dbg)
+		cdir := alAt(disp, 0)
+		usrcs := alAt(disp, 1)
+		scan := xaDwScanSources(nth(1, dbg))
+		lmap := alAt(scan, 0)
+		structs := xaDwScanStructs(nth(1, dbg))
+		spans := xaObjWasmCodeSpans(funcs)
+		kept := xaBeWasmKeepNames(allNames, 0, remap, nil)
+		fnames := xaBeWasmDropN(kept, nimp)
+		uset := xaObjWasmDwUserSet(uStart, uEnd, remap, map[any]any{})
+		subs := xaObjWasmDwSubs(spans, fnames, dbgRows, dbgLmaps, uset, lmap, nimp, nil)
+		bnds := func() any { if (subs == nil) { return alCons(0, 0) }; return xaObjWasmDwBounds(subs, nth(3, alHead(subs)), 0) }()
+		cuLo := alHead(bnds)
+		cuSz := alWrap((alTail(bnds) - cuLo))
+		p0 := xaDwStrtabAdd(xaDwProducer(), xaDwStrtabNew())
+		p1 := xaDwStrtabAdd(
+			func() any { if pairp(usrcs) { return alHead(usrcs) }; return "<alien>" }(),
+			alTail(p0),
+		)
+		p2 := xaDwStrtabAdd(cdir, alTail(p1))
+		cuDie := xaDwJoin(
+			[]any{
+				xaDwU8(1),
+				xaDwU32(alHead(p0)),
+				xaDwU16(xaDwLang()),
+				xaDwU32(alHead(p1)),
+				xaDwU32(alHead(p2)),
+				xaDwU32(0),
+				xaDwU32(cuLo),
+				xaDwU32(cuSz),
+			},
+		)
+		off0 := alWrap((11 + alLen(cuDie)))
+		bt := xaObjWasmDwBaseTypes(off0, alTail(p2))
+		off1 := alWrap((off0 + alLen(alAt(bt, 0))))
+		stTy := func() any { if (structs == nil) { return []any{"", alAt(bt, 1), alAt(bt, 2)} }; return xaObjWasmDwStructs(structs, alAt(bt, 1), off1, alAt(bt, 2), nil) }()
+		off2 := alWrap((off1 + alLen(alAt(stTy, 0))))
+		inlm := xaObjWasmDwInlm(subs, map[any]any{})
+		callees := func() any { if (alLen(inlm) > 0) { return xaDwAllInlCallees(xaDwcIsort(mapKeys(inlm)), inlm, map[any]any{}, nil) }; return nil }()
+		ab := func() any { if (callees == nil) { return []any{"", map[any]any{}, alAt(stTy, 2)} }; return xaObjWasmDwAbsSubs(callees, lmap, off2, alAt(stTy, 2), nil, map[any]any{}) }()
+		funs := func() any { if (cmod == nil) { return nil }; return xaCmodXcmfuns(cmod) }()
+		tt := func() any { if (cmod == nil) { return nil }; return xaCmodTyptbl(cmod) }()
+		ftypes := func() any { if pairp(tt) { return alHead(tt) }; return nil }()
+		sd := xaObjWasmDwSubDies(
+			subs,
+			funs,
+			ftypes,
+			dbgVmaps,
+			inlm,
+			alAt(stTy, 1),
+			alAt(ab, 1),
+			alAt(ab, 2),
+			nil,
+		)
+		body := xaDwJoin(alCons(cuDie, alCons(alAt(bt, 0), alCons(alAt(stTy, 0), alCons(alAt(ab, 0), xaAppendFast(alHead(sd), []any{xaDwU8(0)}))))))
+		info := xaDwJoin([]any{xaDwU32(alWrap((7 + alLen(body)))), xaDwU16(4), xaDwU32(0), xaDwU8(4), body})
+		abbrev := xaObjWasmDwAbbrev()
+		line := xaObjWasmDwLine(subs, usrcs)
+		dstr := xaDwStrtabBytes(alTail(sd))
+		return []any{
+			[]any{".debug_abbrev", abbrev},
+			[]any{".debug_info", info},
+			[]any{".debug_line", line},
+			[]any{".debug_str", dstr},
+		}
 	}
 }
 

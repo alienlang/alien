@@ -4048,6 +4048,10 @@ xa_be_wasm_compile_mod_opts(Cmod, Lmod, TopFn, FnLblMap, DataMap, LibP, LibPfx, 
         true -> nil;
         false -> al_nth(2, Shk)
     end,
+    DbgLmaps = case (Dbg =:= nil orelse Dbg =:= []) of
+        true -> nil;
+        false -> al_nth(3, Shk)
+    end,
     Exports = xa_be_wasm_remap_exports(Exports0, Remap, nil),
     AllNms = xa_append_fast(xa_be_wasm_import_names(Imports, nil), al_nth(2, Fin)),
     Types = xa_obj_wasm_pp_types(lists:reverse(maps:get("typelist", Mc6, nil)), al_car(ImpR), ShkFns),
@@ -4080,15 +4084,18 @@ xa_be_wasm_compile_mod_opts(Cmod, Lmod, TopFn, FnLblMap, DataMap, LibP, LibPfx, 
             true -> nil;
             false -> xa_be_wasm_keep_names(AllNms, 0, Remap, nil)
         end),
-        al_cons(customs, xa_be_wasm_dwarf_customs(
+        al_cons(customs, xa_obj_wasm_dwarf_customs(
             al_nth(2, Types),
             AllNms,
             DbgRows,
+            DbgLmaps,
             Nimp,
             al_cdr(R0),
             al_cdr(R1),
             Remap,
-            Dbg
+            Dbg,
+            Cmod,
+            maps:get("dbg-vmaps", Mc6, nil)
         ))
     ],
     xa_obj_wasm_emit(Spec).
