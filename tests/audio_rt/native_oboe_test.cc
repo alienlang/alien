@@ -101,6 +101,26 @@ int main() {
     return 9;
   }
 
+  /* F10: invalid chans/h_max fail closed (no 32-bit wrap), and positive nonzero rc fails closed! */
+  adsp::OboeComparatorCallback bad_ch_cb(cpp_ref_arm, &ref_st, &cpp_gate, &st_cpp, 65536u, 65536u);
+  if (bad_ch_cb.dispatch(out_c, 64) != ADSP_AA_STOP || bad_ch_cb.teardown_requested() != 1) {
+    std::fprintf(stderr, "[FAIL] oboe_test: huge chans did not fail closed\n");
+    return 10;
+  }
+  adsp::OboeComparatorCallback zero_ch_cb(cpp_ref_arm, &ref_st, &cpp_gate, &st_cpp, 512u, 0u);
+  if (zero_ch_cb.dispatch(out_c, 64) != ADSP_AA_STOP || zero_ch_cb.teardown_requested() != 1) {
+    std::fprintf(stderr, "[FAIL] oboe_test: zero chans did not fail closed\n");
+    return 11;
+  }
+  auto pos_err_fn = [](void *, float *, uint32_t, uint32_t) -> int32_t { return 1; };
+  adsp::OboeComparatorCallback pos_cb(pos_err_fn, nullptr, &cpp_gate, &st_cpp, 512u, 2u);
+  out_c[0] = 3.5f;
+  uint64_t ce0 = st_cpp.chunk_errors;
+  if (pos_cb.dispatch(out_c, 16) != ADSP_AA_CONTINUE || out_c[0] != 0.0f || st_cpp.chunk_errors != ce0 + 1u) {
+    std::fprintf(stderr, "[FAIL] oboe_test: positive rc did not fail closed as chunk error\n");
+    return 12;
+  }
+
   adsp_aa_ctx_destroy(actx);
   adsp_slab_free(slab1, vt.slab_bytes(), ml1);
   adsp_slab_free(slab2, vt.slab_bytes(), ml2);

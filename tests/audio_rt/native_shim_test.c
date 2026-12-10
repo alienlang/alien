@@ -816,6 +816,152 @@ static void test_concurrent_restart_stress(void) {
   adsp_ca_manager_destroy(&mgr);
 }
 
+static uint32_t g_dyn_ch_out = 2u;
+static uint32_t dyn_channels_out(void) { return g_dyn_ch_out; }
+static uint32_t huge_slab_align(void) { return 0x80000000u; }
+
+static int32_t wrap_process_pos_err(void *slab, const float *const *in, float *const *out, uint32_t frames) {
+  (void)slab; (void)in; (void)out; (void)frames;
+  return 1; /* Positive non-ADSP_OK status must fail closed as chunk error. */
+}
+
+static int32_t wrap_process_extra_idx(void *slab, const float *const *in, float *const *out, uint32_t frames) {
+  int32_t rc = adsp_w1_gain_mix_process(slab, in, out, frames);
+  if (rc == ADSP_OK && out && out[1]) {
+    int call = __atomic_fetch_add(&g_chunk_calls, 1, __ATOMIC_RELAXED);
+    float mark = (float)(call + 1) * 10.0f;
+    for (uint32_t f = 0u; f < frames; f++) out[1][f] = mark;
+  }
+  return rc;
+}
+
+static int fail_selector_cb(void *u, uint32_t eff_rate, struct adsp_kernel_vtable *out_vt) {
+  (void)u; (void)eff_rate; (void)out_vt;
+  return -1;
+}
+
+static int64_t g_last_wait_tmo = 0;
+static int32_t mock_aa_req_stop_open_strict(void *u, void *s) {
+  (void)s;
+  struct mock_aa_plat *m = (struct mock_aa_plat *)u;
+  m->stop_calls++;
+  if (m->state == ADSP_AA_STATE_OPEN) return ADSP_AA_ERR_INVALID_STATE;
+  return m->req_stop_ret;
+}
+static int32_t mock_aa_wait_rec_tmo(void *u, void *s, int32_t in_st, int32_t *nxt, int64_t tmo) {
+  (void)s; (void)in_st;
+  g_last_wait_tmo = tmo;
+  struct mock_aa_plat *m = (struct mock_aa_plat *)u;
+  if (nxt) *nxt = m->wait_next_state;
+  return m->wait_ret;
+}
+
+/* ---- Test 8: Regression pins for extra_out chunking, OPEN abort, stop_unit/failed quarantine,
+ *              negotiated sample_rate, immutable output_chans, positive rc error, huge align, tmo clamp ---- */
+static void test_hardening_regressions(void) {
+  struct adsp_kernel_vtable vt = ADSP_KERNEL_VTABLE(adsp_w1_gain_mix);
+
+  /* F11: huge slab_align / slab_bytes rejected. */
+  struct adsp_kernel_vtable vt_ha = vt;
+  vt_ha.slab_align = huge_slab_align;
+  CHECK(!adsp_validate_kernel_vtable(&vt_ha, 4096u), "huge slab_align rejected by validator");
+  int ml = 0;
+  CHECK(adsp_slab_alloc(4096u, 0x80000000u, &ml) == NULL, "huge slab_align rejected by slab_alloc");
+  CHECK(adsp_slab_alloc(67108865u, 128u, &ml) == NULL, "oversized slab_bytes rejected by slab_alloc");
+
+  void *slab = adsp_slab_alloc(vt.slab_bytes(), vt.slab_align(), &ml);
+  CHECK(slab != NULL && vt.init(slab, 48000u) == ADSP_OK, "slab alloc/init");
+  struct adsp_shim_stats st;
+  adsp_shim_stats_init(&st);
+
+  /* F6: CoreAudio 3-chunk render (384 frames, max_frames=128) must advance extra_out_buf by +off! */
+  struct adsp_kernel_vtable vt_ex = vt;
+  vt_ex.process = wrap_process_extra_idx;
+  struct adsp_ca_ctx *cctx = adsp_ca_ctx_create(&vt_ex, slab, 48000u, 512u, 1u, 0u, &st);
+  CHECK(cctx != NULL, "CA extra_out ctx");
+  adsp_gate_publish_ready(&cctx->gate);
+  adsp_gate_open(&cctx->gate);
+  float out0[384];
+  memset(out0, 0, sizeof(out0));
+  struct adsp_ca_buffer ob = { 1u, 384u * 4u, out0 };
+  struct adsp_ca_buffer_list obl = { 1u, &ob };
+  uint32_t fl = 0u;
+  g_chunk_calls = 0;
+  CHECK(adsp_ca_render_callback(cctx, &fl, NULL, 384u, NULL, &obl) == ADSP_CA_OK && g_chunk_calls == 3,
+        "CA 3-chunk extra_out render");
+  CHECK(cctx->extra_out_buf[0] == 10.0f && cctx->extra_out_buf[127] == 10.0f &&
+        cctx->extra_out_buf[128] == 20.0f && cctx->extra_out_buf[255] == 20.0f &&
+        cctx->extra_out_buf[256] == 30.0f && cctx->extra_out_buf[383] == 30.0f,
+        "CA extra_out_buf preserves all 3 chunks at +off");
+  adsp_ca_ctx_destroy(cctx);
+
+  /* F9: Dynamic channels_out() mutating to > MAX_CHANS after ctx_create cannot overflow callback,
+   * and positive nonzero rc fails closed as chunk error! */
+  struct adsp_kernel_vtable vt_dyn = vt;
+  g_dyn_ch_out = 2u;
+  vt_dyn.channels_out = dyn_channels_out;
+  vt_dyn.process = wrap_process_pos_err;
+  struct adsp_ca_ctx *cctx2 = adsp_ca_ctx_create(&vt_dyn, slab, 48000u, 256u, 1u, 0u, &st);
+  struct adsp_aa_ctx *actx2 = adsp_aa_ctx_create(&vt_dyn, slab, 48000u, 256u, 1u, 0u, &st);
+  CHECK(cctx2 != NULL && actx2 != NULL, "dyn ctx create");
+  g_dyn_ch_out = 64u; /* Would stack-overflow out_ptrs[32] if callback re-called vt.channels_out()! */
+  adsp_gate_publish_ready(&cctx2->gate); adsp_gate_open(&cctx2->gate);
+  adsp_gate_publish_ready(&actx2->gate); adsp_gate_open(&actx2->gate);
+  for (int i = 0; i < 64; i++) out0[i] = 5.0f;
+  uint64_t ce0 = st.chunk_errors;
+  CHECK(adsp_ca_render_callback(cctx2, &fl, NULL, 64u, NULL, &obl) == ADSP_CA_OK &&
+        out0[0] == 0.0f && st.chunk_errors == ce0 + 1u, "CA immutable output_chans + pos rc error");
+  for (int i = 0; i < 64; i++) out0[i] = 5.0f;
+  CHECK(adsp_aa_data_callback(actx2, out0, 64) == ADSP_AA_CONTINUE &&
+        out0[0] == 0.0f && st.chunk_errors == ce0 + 2u, "AA immutable output_chans + pos rc error");
+  adsp_ca_ctx_destroy(cctx2);
+  adsp_aa_ctx_destroy(actx2);
+  adsp_slab_free(slab, vt.slab_bytes(), ml);
+
+  /* F8 (CoreAudio): eff_rate mismatch + stop_unit failure must NOT dispose, must set failed=1 & keep prod paused! */
+  struct mock_ca_plat cmp;
+  memset(&cmp, 0, sizeof(cmp));
+  cmp.bad_eff_rate = 1;
+  cmp.fail_stop = 1;
+  struct adsp_ca_platform_ops cops = { &cmp, mock_ca_create, mock_ca_stop, mock_ca_dispose };
+  struct adsp_ca_manager cmgr;
+  adsp_ca_manager_init(&cmgr, &cops, 512u, 2u, 0u, 50000000ull);
+  CHECK(adsp_ca_manager_start_or_restart(&cmgr, &vt, 48000u, NULL, NULL) == -8 &&
+        cmgr.failed == 1 && cmgr.retired_ctx != NULL && cmp.dispose_calls == 0 &&
+        adsp_producer_try_enter(&cmgr.prod_gate) == 0,
+        "CA mismatch stop_unit fail skips dispose, sets failed=1, keeps producer paused");
+  adsp_ca_ctx_destroy(cmgr.retired_ctx);
+  adsp_slab_free(cmgr.slab, cmgr.slab_bytes, cmgr.slab_mlocked);
+
+  /* F7 + F8 (AAudio): OPEN stream abort skips request_stop, closes cleanly, keeps mgr usable;
+   * selector==NULL syncs negotiated eff_rate; STOPPING skips request_stop; UINT64_MAX tmo clamps to INT64_MAX;
+   * failed close keeps producer paused! */
+  struct mock_aa_plat amp = { 44100u, 256, ADSP_AA_STATE_OPEN, ADSP_AA_OK, ADSP_AA_OK, ADSP_AA_STATE_STOPPED, ADSP_AA_OK, 0, 0, 0, 0 };
+  struct adsp_aa_platform_ops aops = { &amp, mock_aa_open, mock_aa_start, mock_aa_get_state, mock_aa_req_stop_open_strict, mock_aa_wait_rec_tmo, mock_aa_close, NULL };
+  struct adsp_aa_manager amgr;
+  adsp_aa_manager_init(&amgr, &aops, 512u, 2u, 0u, 50000000ull, UINT64_MAX);
+  CHECK(adsp_aa_manager_start_or_restart(&amgr, &vt, 48000u, fail_selector_cb, NULL, NULL, NULL) == -7 &&
+        amp.stop_calls == 0 && amp.close_calls == 1 && amgr.failed == 0 && amgr.retired_ctx == NULL,
+        "AA OPEN abort skips request_stop, closes stream, stays healthy");
+  /* Now start with selector==NULL and negotiated eff_rate=44100 != req_rate=48000 -> sample_rate must sync to 44100! */
+  CHECK(adsp_aa_manager_start_or_restart(&amgr, &vt, 48000u, NULL, NULL, NULL, NULL) == 0 &&
+        amgr.active_ctx != NULL && amgr.active_ctx->sample_rate == 44100u,
+        "AA selector==NULL updates ctx->sample_rate to negotiated eff_rate");
+  /* Stop from STOPPING state skips request_stop and clamps UINT64_MAX timeout to INT64_MAX (> 0). */
+  amp.state = ADSP_AA_STATE_STOPPING;
+  g_last_wait_tmo = -1;
+  CHECK(adsp_aa_manager_stop(&amgr) == 0 && amp.stop_calls == 0 && g_last_wait_tmo == INT64_MAX,
+        "AA STOPPING skips request_stop and clamps timeout to INT64_MAX");
+  /* Failed close on cap>H_max sets failed=1 and keeps producer paused! */
+  amp.cap = 1024;
+  amp.close_ret = ADSP_AA_ERR_INVALID_HANDLE;
+  CHECK(adsp_aa_manager_start_or_restart(&amgr, &vt, 48000u, NULL, NULL, NULL, NULL) == -6 &&
+        amgr.failed == 1 && amgr.retired_ctx != NULL && adsp_producer_try_enter(&amgr.prod_gate) == 0,
+        "AA failed close sets failed=1 and keeps producer paused");
+  adsp_aa_ctx_destroy(amgr.retired_ctx);
+  adsp_slab_free(amgr.slab, amgr.slab_bytes, amgr.slab_mlocked);
+}
+
 int main(void) {
   test_startup_unready_and_signal_accuracy();
   test_validity_bus_and_planar_bridge();
@@ -824,6 +970,7 @@ int main(void) {
   test_ca_manager_full();
   test_aa_manager_full();
   test_concurrent_restart_stress();
+  test_hardening_regressions();
   if (g_fails == 0) {
     printf("[OK] native_shim_test: all CoreAudio, AAudio, validity-bus, and section 8.6 checks passed\n");
     return 0;
