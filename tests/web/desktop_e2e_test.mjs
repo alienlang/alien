@@ -3370,9 +3370,26 @@ async function testWave3ModularAppsUxAndPages() {
         }
       }
       assert.equal(retries, 8, 'handoff edge retry must cap at 8');
+      // DPR flip at unchanged clamped dims must also reset handoff retry counter, clear overlayPress, and allow retry latch.
+      sAsync.overlayPress = { id: 1 };
+      aq = false;
+      const rDprReset = sAsync.syncViewportChange(512, 300, { ...mkAsyncView(), dpr: 2 });
+      assert.equal(rDprReset.reason, 'resize', 'DPR flip at clamped dims must report resize');
+      while (asyncQueue.length > 0) asyncQueue.shift()();
+      assert.equal(sAsync._handoffRetryCount, 0, 'DPR flip at clamped dims must reset handoff retry counter');
+      assert.equal(sAsync.overlayPress, null, 'DPR flip at clamped dims must clear active overlayPress');
+      // Exhaust 8 retries again at dpr=2, then verify dimension resize also resets and latches cleanly.
+      for (let i = 0; i < 8; i++) {
+        sAsync._lastViewQualified = false;
+        aq = true;
+        assert.equal(sAsync.syncViewportChange(512, 300, { ...mkAsyncView(), dpr: 2 }).reason, 'handoff_retry');
+        aq = false;
+        while (asyncQueue.length > 0) asyncQueue.shift()();
+      }
+      assert.equal(sAsync._handoffRetryCount, 8);
       // Resizing resets the retry counter and lets a qualified handoff latch cleanly.
       aq = true;
-      const rRes = sAsync.syncViewportChange(640, 360, { ...mkAsyncView(), w: 640, h: 360, backingW: 640, backingH: 360, cssW: 640, cssH: 360 });
+      const rRes = sAsync.syncViewportChange(640, 360, { ...mkAsyncView(), dpr: 2, w: 640, h: 360, backingW: 640, backingH: 360, cssW: 640, cssH: 360 });
       assert.equal(rRes.reason, 'resize');
       while (asyncQueue.length > 0) asyncQueue.shift()();
       assert.equal(sAsync._handoffRetryCount, 0, 'dimsChanged resize must reset handoff retry counter');

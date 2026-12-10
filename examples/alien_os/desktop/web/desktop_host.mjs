@@ -505,7 +505,7 @@ export class DesktopHostShim {
     const handoffEdgeRetry = handoffPending && curQ && prevQ === false && this.gate.activeDrawId === 0 && this._handoffRetryCount < 8;
     if (dimsChanged || handoffEdgeRetry) {
       if (!dimsChanged) this._handoffRetryCount++;
-      const rec = this.recomposeViewport(isSafeInt(w) && isSafeInt(h) ? w : this.curW, isSafeInt(w) && isSafeInt(h) ? h : this.curH);
+      const rec = this.recomposeViewport(isSafeInt(w) && isSafeInt(h) ? w : this.curW, isSafeInt(w) && isSafeInt(h) ? h : this.curH, dprChanged ? { viewEpochBumped: true } : {});
       this.input.measureView(this.measureViewFn());
       return { ok: true, recomposed: true, reason: dimsChanged ? 'resize' : 'handoff_retry', rec };
     }

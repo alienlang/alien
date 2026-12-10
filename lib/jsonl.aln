@@ -101,9 +101,17 @@
   (def- (encode-lines-erased v) ((vals (ValueList v))) -> str
     (json/stringify-lines vals))
 
+  ;; Checks that vals is a proper nil-terminated list without inspecting element types (no per-cell erasure).
+  (def- (proper-list-p a) ((xs0 a)) -> bool
+    (let ((xs (if (fx= 0 1) 'xs xs0)))
+      (cond
+        ((null xs) t)
+        ((pairp xs) (proper-list-p (cdr xs)))
+        (t nil))))
+
   ;; Serializes a list of values (including heterogeneous lists) into a multi-line JSON Lines (JSONL) document string,
   ;; every record LF-terminated, through one shared string builder.
   (def (encode-lines a) ((vals a)) -> str
-    (if (or (null vals) (pairp vals))
+    (if (proper-list-p vals)
       (encode-lines-erased (jsonl-node vals))
       (error "jsonl/encode-lines: expected a list"))))
